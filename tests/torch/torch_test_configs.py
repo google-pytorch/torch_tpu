@@ -20,10 +20,36 @@ https://github.com/pytorch/pytorch/blob/main/docs/source/accelerator/testing.md.
 
 from collections.abc import Mapping, Sequence
 from typing import Final, TypeAlias, TypeVar
+import unittest
 
 import torch
 from torch.testing._internal.opinfo import core as opinfo_core
 from torch_tpu._internal.utils import hardware
+
+
+def _xfail(
+    cls_name: str,
+    test_name: str,
+    *,
+    dtypes: Sequence[torch.dtype] | None = None,
+) -> opinfo_core.DecorateInfo:
+  """Marks TPU variants of `@ops` / `@modules` tests as expected failures."""
+  return opinfo_core.DecorateInfo(
+      unittest.expectedFailure, cls_name, test_name, dtypes=dtypes
+  )
+
+
+def _skip(
+    cls_name: str,
+    test_name: str,
+    *,
+    dtypes: Sequence[torch.dtype] | None = None,
+) -> opinfo_core.DecorateInfo:
+  """Skips TPU variants of `@ops` / `@modules` tests, e.g. crashing ones."""
+  return opinfo_core.DecorateInfo(
+      unittest.skip("Skipped on TPU"), cls_name, test_name, dtypes=dtypes
+  )
+
 
 # Decorators applied to OpInfo-based tests, i.e. tests parametrized by `@ops`,
 # for TPU.
@@ -41,6 +67,15 @@ from torch_tpu._internal.utils import hardware
 # Unlike `TEST_EXCLUSIONS`, which cannot tell apart the ops of an `@ops` test,
 # this targets individual ops and dtypes of a test method.
 OP_OVERRIDES: Final[
+    Mapping[str, Mapping[str, Sequence[opinfo_core.DecorateInfo]]]
+] = {}
+
+# Decorators applied to ModuleInfo-based tests, i.e. tests parametrized by
+# `@modules`, for TPU.
+#
+# Same as `OP_OVERRIDES`, but keyed by test module and then by
+# `ModuleInfo.name`, e.g. "nn.Linear".
+MODULE_OVERRIDES: Final[
     Mapping[str, Mapping[str, Sequence[opinfo_core.DecorateInfo]]]
 ] = {}
 
