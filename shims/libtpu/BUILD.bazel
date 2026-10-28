@@ -16,14 +16,22 @@
 # jialei-chen
 # pganssle-google
 
+load("@rules_python//python:py_library.bzl", "py_library")
 load("//:visibility.bzl", "PACKAGE_DEFAULT_VISIBILITY")
 
 package(default_visibility = PACKAGE_DEFAULT_VISIBILITY)
 
 alias(
     name = "libtpu",
-    actual = "@pypi//libtpu",
+    actual = select({
+        # No libtpu wheel exists for aarch64. TPU8i hosts (arm64) run the TPU runtime's libtpu.so, found
+        # through TPU_LIBRARY_PATH, so the build only needs the Python dependency to resolve.
+        "@platforms//cpu:aarch64": ":no_libtpu_wheel",
+        "//conditions:default": "@pypi//libtpu",
+    }),
 )
+
+py_library(name = "no_libtpu_wheel")
 
 alias(
     name = "pypi_libtpu_whl",
