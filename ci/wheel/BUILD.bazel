@@ -187,7 +187,11 @@ py_wheel(
     entry_points = ENTRY_POINTS,
     homepage = "https://github.com/google-pytorch/torch_tpu",
     license = "Apache 2.0",
-    platform = "manylinux_2_31_x86_64",
+    # aarch64 (TPU8i hosts are arm64): same glibc floor, the rules_ml_toolchain aarch64 sysroot.
+    platform = select({
+        "@platforms//cpu:aarch64": "manylinux_2_31_aarch64",
+        "//conditions:default": "manylinux_2_31_x86_64",
+    }),
     python_requires = select({
         ":python_3_11": ">=3.11",
         ":python_3_12": ">=3.12",
