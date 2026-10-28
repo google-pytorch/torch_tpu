@@ -24,6 +24,7 @@
 #include "csrc/common/env_vars.h"
 #include "csrc/common/error_utils.h"
 #include "csrc/common/status_test_utils.h"
+#include "csrc/common/tpu_hardware.h"
 #include "csrc/pjrt/pjrt_state.h"
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
@@ -62,7 +63,22 @@ void VerifySingleDevicePjRtInit() {
   TT_ASSERT_OK_AND_ASSIGN(int device_count,
                           PjrtBackend::GetInstance().GetGlobalDeviceCount());
   EXPECT_EQ(device_count, 1);
+  EXPECT_THAT(PjrtBackend::GetInstance().GetWorldSize(), IsOkAndHolds(1));
+  EXPECT_THAT(PjrtBackend::GetInstance().IsVirtualMultiHost(),
+              IsOkAndHolds(false));
   PjrtBackend::GetInstance().Shutdown();
+}
+
+void SetSingleHostDistributedEnvVars(const char* world_size) {
+  setenv(kRankEnvVar, "0", /*overwrite=*/1);
+  setenv(kLocalRankEnvVar, "0", /*overwrite=*/1);
+  setenv(kWorldSizeEnvVar, world_size, /*overwrite=*/1);
+  setenv(kMasterAddrEnvVar, "127.0.0.1", /*overwrite=*/1);
+  setenv(kMasterPortEnvVar, "29500", /*overwrite=*/1);
+  setenv(kTorchTpuSlicebuilderAddressesEnvVar, "127.0.0.1:54321",
+         /*overwrite=*/1);
+  const std::string topology = GetSingleDeviceTpuBoundsString();
+  setenv(kTorchTpuTopologyEnvVar, topology.c_str(), /*overwrite=*/1);
 }
 
 TEST(PjRtInitDeathTest,
@@ -72,6 +88,7 @@ TEST(PjRtInitDeathTest,
         setenv(kWorldSizeEnvVar, "1", /*overwrite=*/1);
         unsetenv(kTorchTpuSlicebuilderAddressesEnvVar);
         unsetenv(kTorchTpuTopologyEnvVar);
+        unsetenv(kTorchTpuInternalVirtualMultiHostEnvVar);
         VerifySingleDevicePjRtInit();
         _exit(testing::Test::HasFailure() ? 1 : 0);
       },
@@ -85,7 +102,64 @@ TEST(PjRtInitDeathTest,
         unsetenv(kWorldSizeEnvVar);
         unsetenv(kTorchTpuSlicebuilderAddressesEnvVar);
         unsetenv(kTorchTpuTopologyEnvVar);
+        unsetenv(kTorchTpuInternalVirtualMultiHostEnvVar);
         VerifySingleDevicePjRtInit();
+        _exit(testing::Test::HasFailure() ? 1 : 0);
+      },
+      ExitedWithCode(0), "");
+}
+
+TEST(PjRtInitDeathTest,
+     EnsureInitializedReportsNonVirtualStateWhenVirtualMultiHostDisabled) {
+  EXPECT_EXIT(
+      {
+        setenv(kWorldSizeEnvVar, "1", /*overwrite=*/1);
+        setenv(kTorchTpuInternalVirtualMultiHostEnvVar, "0", /*overwrite=*/1);
+        unsetenv(kTorchTpuSlicebuilderAddressesEnvVar);
+        unsetenv(kTorchTpuTopologyEnvVar);
+        VerifySingleDevicePjRtInit();
+        _exit(testing::Test::HasFailure() ? 1 : 0);
+      },
+      ExitedWithCode(0), "");
+}
+
+TEST(PjRtInitDeathTest, EnsureInitializedSetsVirtualMultiHostStateWhenEnabled) {
+  EXPECT_EXIT(
+      {
+        SetSingleHostDistributedEnvVars("2");
+        setenv(kTorchTpuInternalVirtualMultiHostEnvVar, "1", /*overwrite=*/1);
+        PjrtBackend::GetInstance().SetPjRtInitializationOptions(
+            {.device_type = "tpu"});
+        ASSERT_EQ(PjrtBackend::GetInstance().EnsureInitialized(),
+                  absl::OkStatus());
+        EXPECT_THAT(PjrtBackend::GetInstance().GetGlobalDeviceCount(),
+                    IsOkAndHolds(1));
+        EXPECT_THAT(PjrtBackend::GetInstance().GetWorldSize(), IsOkAndHolds(2));
+        EXPECT_THAT(PjrtBackend::GetInstance().IsVirtualMultiHost(),
+                    IsOkAndHolds(true));
+        PjrtBackend::GetInstance().Shutdown();
+        _exit(testing::Test::HasFailure() ? 1 : 0);
+      },
+      ExitedWithCode(0), "");
+}
+
+TEST(PjRtInitDeathTest,
+     EnsureInitializedRejectsOversizedWorldWhenVirtualMultiHostDisabled) {
+  EXPECT_EXIT(
+      {
+        SetSingleHostDistributedEnvVars("2");
+        setenv(kTorchTpuInternalVirtualMultiHostEnvVar, "0", /*overwrite=*/1);
+        PjrtBackend::GetInstance().SetPjRtInitializationOptions(
+            {.device_type = "tpu"});
+        EXPECT_THAT(
+            PjrtBackend::GetInstance().EnsureInitialized(),
+            StatusIs(error::kInvalidArgument,
+                     HasSubstr(kTorchTpuInternalVirtualMultiHostEnvVar)));
+        EXPECT_THAT(PjrtBackend::GetInstance().GetWorldSize(),
+                    StatusIs(error::kInvalidArgument));
+        EXPECT_THAT(PjrtBackend::GetInstance().IsVirtualMultiHost(),
+                    StatusIs(error::kInvalidArgument));
+        PjrtBackend::GetInstance().Shutdown();
         _exit(testing::Test::HasFailure() ? 1 : 0);
       },
       ExitedWithCode(0), "");

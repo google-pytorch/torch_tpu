@@ -48,7 +48,9 @@ absl::StatusOr<mlir::MlirOp> BuildDistributedAllToAllBaseShlo(
   // From PyTorch docs, all_to_all_single splits and concats on dimension 0
   const int64_t split_dimension = 0;
   const int64_t concat_dimension = 0;
-  const int64_t split_count = device_groups[0].size();
+  // Virtual multi-host: exchange among the local slice's members only (the
+  // input is split into as many chunks as there are physical members).
+  const int64_t split_count = PhysicalGroupSize(device_groups);
 
   auto replica_groups_attr = BuildReplicaGroupsAttr(builder, device_groups);
 
@@ -102,7 +104,8 @@ absl::StatusOr<mlir::MlirOp> BuildDistributedAllToAllBaseUnevenSplitsShlo(
 
   return BuildRaggedAllToAllShlo(input, output, input_offsets_op, send_sizes_op,
                                  output_offsets_op, recv_sizes_op,
-                                 replica_groups_attr);
+                                 replica_groups_attr, /*channel_id=*/1,
+                                 device_groups.virtual_fold());
 }
 
 absl::StatusOr<mlir::SmallVector<mlir::MlirOp>> BuildDistributedAllToAllShlo(
