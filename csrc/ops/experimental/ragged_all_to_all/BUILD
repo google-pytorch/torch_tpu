@@ -29,12 +29,16 @@ torch_tpu_cc_library(
     srcs = ["ragged_all_to_all_builder.cc"],
     hdrs = ["ragged_all_to_all_builder.h"],
     deps = [
+        "//csrc/common:error_utils",
         "//csrc/ops:op_builder_utils",
         "//csrc/pjrt:pjrt_utils",
+        "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
         "@llvm-project//mlir:IR",
         "@stablehlo//:stablehlo_ops",
         "@stablehlo//stablehlo/integrations/cpp/builder:mlir_builder",
+        "@stablehlo//stablehlo/integrations/cpp/builder:stablehlo_builder",
     ],
 )
 
@@ -52,6 +56,7 @@ torch_tpu_cc_library(
         "//csrc/common:to_string",
         "//csrc/common:utils",
         "//csrc/distributed:process_group_tpu",
+        "//csrc/distributed:types",
         "//csrc/distributed:utils",
         "//csrc/eager:device_buffer",
         "//csrc/eager:op_dispatcher",

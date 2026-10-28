@@ -46,6 +46,7 @@
 #include "csrc/common/to_string.h"
 #include "csrc/common/utils.h"
 #include "csrc/distributed/process_group_tpu.h"
+#include "csrc/distributed/types.h"
 #include "csrc/distributed/utils.h"
 #include "csrc/eager/device_buffer.h"
 #include "csrc/eager/op_dispatcher.h"
@@ -114,9 +115,11 @@ static absl::StatusOr<DeviceBufferRef> RaggedAllToAllCommon(
 
   TT_ASSIGN_OR_RETURN(ProcessGroupTpu * pg,
                       GetProcessGroupTpu(process_group_name));
+  const DeviceGroupList& device_groups = pg->GetReplicaGroups();
+  TT_RETURN_IF_ERROR(
+      param_keys.SetParam("subgroups_fingerprint", device_groups));
 
-  auto op_builder = [device_groups = pg->GetReplicaGroups()](
-                        FixedSizeSpan<mlir::MlirOp, 6> inputs)
+  auto op_builder = [device_groups](FixedSizeSpan<mlir::MlirOp, 6> inputs)
       -> absl::StatusOr<mlir::MlirOp> {
     auto& [operand, output, input_offsets, send_sizes, output_offsets,
            recv_sizes] = inputs;
@@ -124,9 +127,9 @@ static absl::StatusOr<DeviceBufferRef> RaggedAllToAllCommon(
     mlir::DenseIntElementsAttr replica_groups_attr =
         BuildReplicaGroupsAttr(builder, device_groups);
 
-    return BuildRaggedAllToAllShlo(operand, output, input_offsets, send_sizes,
-                                   output_offsets, recv_sizes,
-                                   replica_groups_attr);
+    return BuildRaggedAllToAllShlo(
+        operand, output, input_offsets, send_sizes, output_offsets, recv_sizes,
+        replica_groups_attr, /*channel_id=*/1, device_groups.virtual_fold());
   };
 
   return DispatchOp<6>(
