@@ -66,6 +66,48 @@ print(
 )
 ```
 
+## Memory
+
+TorchTPU implements PyTorch's device-agnostic memory APIs. There is no
+`torch.tpu.memory_allocated()`; use `torch.accelerator` as you would for CUDA.
+Values are bytes for the current device.
+
+<!-- mdformat off(reason: standard GFM table rendering in Critique and Code Search) -->
+| CUDA API | TPU / Accelerator API | Description |
+| :--- | :--- | :--- |
+| `torch.cuda.memory_allocated()` | `torch.accelerator.memory_allocated()` | Bytes in use by device buffers plus the memory the TPU runtime reserves, e.g. for the temporaries of compiled programs. |
+| `torch.cuda.max_memory_allocated()` | `torch.accelerator.max_memory_allocated()` | Peak of `memory_allocated()` since the start of the process or the last `reset_peak_memory_stats()`. |
+| `torch.cuda.reset_peak_memory_stats()` | `torch.accelerator.reset_peak_memory_stats()` | Resets the peak to the current allocation. |
+| `torch.cuda.mem_get_info()` | `torch.accelerator.get_memory_info()` | `(free, total)` HBM bytes of the device. `total` is the runtime's allocation limit; `free` excludes the allocated memory, including the memory the runtime reserves. |
+| `torch.cuda.memory_stats()` | `torch.accelerator.memory_stats()` | Allocator statistics with CUDA's keys (`allocated_bytes.all.peak`, ...). Only the aggregate (`all`) allocated, active and reserved bytes and the allocation count are filled in. |
+| `torch.cuda.memory_reserved()` | `torch.accelerator.memory_reserved()` | Equal to `memory_allocated()`, and `max_memory_reserved()` to `max_memory_allocated()`: PJRT does not cache freed memory, so the memory the allocator holds is the allocated memory. |
+| `torch.cuda.empty_cache()` | `torch.accelerator.empty_cache()` | No-op: there is no cache of freed memory to release. |
+| `torch.cuda.reset_accumulated_memory_stats()` | `torch.accelerator.reset_accumulated_memory_stats()` | Not implemented; warns and returns. |
+<!-- mdformat on -->
+
+Operations run asynchronously in every execution mode, and an operation's output
+buffer is allocated when the operation runs on the device, so call
+`torch.accelerator.synchronize()` before reading a value that must include the
+work issued so far. As with `torch.cuda`, these calls report no memory and do
+not initialize the TPU runtime when it is not initialized yet. The static HBM
+capacity of the device is also available without allocating anything, as
+`torch.tpu.get_device_properties().hbm_bytes_per_device`.
+
+```python
+import torch
+
+x = torch.randn(1024, 1024, device="tpu")
+torch.accelerator.synchronize()
+print(f"allocated: {torch.accelerator.memory_allocated() / 2**20:.1f} MiB")
+print(f"peak:      {torch.accelerator.max_memory_allocated() / 2**20:.1f} MiB")
+free, total = torch.accelerator.get_memory_info()
+print(f"free HBM:  {free / 2**30:.1f} of {total / 2**30:.1f} GiB")
+```
+
+For how memory is used over time, including the HBM footprint of each compiled
+program, see the Memory Profile tool in
+[Performance Profiling with XProf](performance_profiling_with_xprof.md).
+
 ## Random Number Generation (RNG)
 
 <!-- mdformat off(reason: standard GFM table rendering in Critique and Code Search) -->
