@@ -18,9 +18,12 @@
 #define TORCH_TPU_CSRC_DISTRIBUTED_ALLTOALL_H_
 
 #include <cstdint>
+#include <vector>
 
+#include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/types/span.h"
+#include "csrc/common/cache_key.h"
 #include "csrc/distributed/types.h"
 #include "mlir/Support/LLVM.h"
 #include "stablehlo/integrations/cpp/builder/AttrTypeBuilderUtil.h"
@@ -28,40 +31,34 @@
 
 namespace torch_tpu {
 
+struct RaggedAllToAllOffsets {
+  std::vector<int32_t> input_offsets;
+  std::vector<int32_t> send_sizes;
+  std::vector<int32_t> output_offsets;
+  std::vector<int32_t> recv_sizes;
+  // Greatest common divisor of all ranks' split sizes and dim-0 capacities.
+  // Every replica computes the same value so all ranks make the same 1D
+  // tile-factoring decision.
+  int64_t group_split_gcd = 0;
+};
+
+// Populates kernel cache parameter keys for uneven `all_to_all_single`.
+absl::Status SetRaggedAllToAllParamKeys(OpParamCacheKeys& param_keys,
+                                        const RaggedAllToAllOffsets& offsets);
+
 absl::StatusOr<mlir::MlirOp> BuildDistributedAllToAllBaseShlo(
     mlir::MlirOp input, const DeviceGroupList& device_groups);
 
-// Builds and emits a StableHLO ragged all-to-all custom call for
-// `all_to_all_single` with uneven / non-uniform split sizes across ranks.
+// Builds StableHLO ops for `all_to_all_single` with uneven split sizes.
 //
-// Uneven all-to-all communicates non-uniform slices of `input` across devices
-// in `device_groups`, where each rank sends dynamic slice sizes specified by
-// `send_sizes` and receives dynamic slice sizes specified by `recv_sizes`.
-//
-// Args:
-//   input: The local input tensor containing slices to send to peer ranks.
-//   output: The output tensor providing shape, rank, and element type for the
-//     destination buffer where incoming slices will be written.
-//   input_offsets: Starting offsets (in elements along dimension 0) of each
-//     outgoing slice in `input`.
-//   send_sizes: Number of elements along dimension 0 to send to each peer rank.
-//   output_offsets: Starting offsets (in elements along dimension 0) in the
-//     destination rank's output buffer where this rank's sent slice should be
-//     placed.
-//   recv_sizes: Number of elements along dimension 0 to receive from each peer
-//     rank.
-//   device_groups: List of process group device IDs participating in the
-//     collective communication.
-//
-// Returns:
-//   An `mlir::MlirOp` representing the result of the ragged_all_to_all custom
-//   call operation, or an error status on failure.
+// Emits `offsets` vectors as compile-time `stablehlo.constant` tensors. When
+// `input` and `output` are 1D tensors with a tile-factorable dtype and
+// `offsets.group_split_gcd` aligns to a TPU tile, reshapes `[N]` to
+// `[N / 1024, 8, 128]` and scales metadata by 1024 so the XLA:TPU backend
+// avoids rank-1 lane padding.
 absl::StatusOr<mlir::MlirOp> BuildDistributedAllToAllBaseUnevenSplitsShlo(
     mlir::MlirOp input, mlir::MlirOp output,
-    absl::Span<const int32_t> input_offsets,
-    absl::Span<const int32_t> send_sizes,
-    absl::Span<const int32_t> output_offsets,
-    absl::Span<const int32_t> recv_sizes, const DeviceGroupList& device_groups);
+    const RaggedAllToAllOffsets& offsets, const DeviceGroupList& device_groups);
 
 absl::StatusOr<mlir::SmallVector<mlir::MlirOp>> BuildDistributedAllToAllShlo(
     absl::Span<mlir::MlirOp> inputs, const DeviceGroupList& device_groups);
