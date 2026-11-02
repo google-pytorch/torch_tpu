@@ -19185,7 +19185,7 @@ Note: this function is intended to be used with the output produced by torch.lin
     out = torch.empty(2, device=et.device(), dtype=torch.float32)
     with et.assert_raises_message(
         NotImplementedError,
-        tpu=""""logaddexp" not implemented for 'int64'""",
+        tpu="""logaddexp(): "logaddexp" not implemented for 'int64'""",
         gpu=""""logaddexp_cuda" not implemented for 'Long'""",
     ):
       torch.ops.aten.logaddexp.out(x, x, out=out)
