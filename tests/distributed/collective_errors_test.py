@@ -1152,10 +1152,94 @@ def run_all_to_all_single_asymmetric_cross_rank_output_buffer_error() -> None:
     )
 
 
+def run_all_to_all_single_cross_rank_dtype_mismatch_error() -> None:
+  rank = dist.get_rank()
+  world_size = dist.get_world_size()
+  input_split_sizes = [2 if peer == rank else 1 for peer in range(world_size)]
+  output_split_sizes = [2 if peer == rank else 1 for peer in range(world_size)]
+  dtype = torch.bfloat16 if rank == 0 else torch.float32
+  input_tensor = torch.ones((world_size + 1,), dtype=dtype, device="tpu")
+  output_tensor = torch.empty((world_size + 1,), dtype=dtype, device="tpu")
+  if rank == 0:
+    expected_msg = (
+        "distributed.all_to_all_single(): expected matching element dtype"
+        " across ranks, got bfloat16 on rank 0 and float32 on peer rank 1"
+    )
+  else:
+    expected_msg = (
+        "distributed.all_to_all_single(): expected matching element dtype"
+        f" across ranks, got float32 on rank {rank} and bfloat16 on peer rank 0"
+    )
+  with et.assert_raises_message(RuntimeError, tpu=expected_msg):
+    torch.distributed.all_to_all_single(
+        output_tensor, input_tensor, output_split_sizes, input_split_sizes
+    )
+
+
+def run_all_to_all_single_cross_rank_shape_mismatch_error() -> None:
+  rank = dist.get_rank()
+  world_size = dist.get_world_size()
+  unit = 1024
+  input_split_sizes = [
+      2 * unit if peer == rank else unit for peer in range(world_size)
+  ]
+  output_split_sizes = [
+      2 * unit if peer == rank else unit for peer in range(world_size)
+  ]
+  total = sum(input_split_sizes)
+
+  # Cross-rank tensor rank mismatch: 1D on rank 0 vs 2D on peers.
+  shape = (total,) if rank == 0 else (total, 1)
+  input_tensor = torch.ones(shape, dtype=torch.bfloat16, device="tpu")
+  output_tensor = torch.empty(shape, dtype=torch.bfloat16, device="tpu")
+  if rank == 0:
+    expected_rank_msg = (
+        "distributed.all_to_all_single(): expected matching tensor"
+        " dimensionality across ranks, got 1D on rank 0 and 2D on peer rank 1"
+    )
+  else:
+    expected_rank_msg = (
+        "distributed.all_to_all_single(): expected matching tensor"
+        f" dimensionality across ranks, got 2D on rank {rank} and 1D on peer"
+        " rank 0"
+    )
+  with et.assert_raises_message(RuntimeError, tpu=expected_rank_msg):
+    torch.distributed.all_to_all_single(
+        output_tensor, input_tensor, output_split_sizes, input_split_sizes
+    )
+
+  # Equal tensor rank with mismatched trailing dimensions across ranks.
+  trailing_shape = (total, 2) if rank == 0 else (total, 4)
+  trailing_input = torch.ones(
+      trailing_shape, dtype=torch.bfloat16, device="tpu"
+  )
+  trailing_output = torch.empty(
+      trailing_shape, dtype=torch.bfloat16, device="tpu"
+  )
+  if rank == 0:
+    expected_trailing_msg = (
+        "distributed.all_to_all_single(): expected matching trailing dimensions"
+        " across ranks, got mismatched trailing dimensions for 2D tensors on"
+        " rank 0 and peer rank 1"
+    )
+  else:
+    expected_trailing_msg = (
+        "distributed.all_to_all_single(): expected matching trailing dimensions"
+        " across ranks, got mismatched trailing dimensions for 2D tensors on"
+        f" rank {rank} and peer rank 0"
+    )
+  with et.assert_raises_message(RuntimeError, tpu=expected_trailing_msg):
+    torch.distributed.all_to_all_single(
+        trailing_output, trailing_input, output_split_sizes, input_split_sizes
+    )
+
+
 def run_all_to_all_single_errors() -> None:
   run_all_to_all_single_send_recv_mismatch_error()
   run_all_to_all_single_asymmetric_cross_rank_buffer_error()
   run_all_to_all_single_asymmetric_cross_rank_output_buffer_error()
+  run_all_to_all_single_cross_rank_dtype_mismatch_error()
+  run_all_to_all_single_cross_rank_shape_mismatch_error()
   run_all_to_all_single_negative_split_size_error()
   run_all_to_all_single_dtype_error()
   run_all_to_all_single_invalid_tensor_size_error()
