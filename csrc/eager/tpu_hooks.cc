@@ -52,10 +52,12 @@
 #include "csrc/eager/device_buffer_utils.h"
 #include "csrc/eager/device_gen_impl.h"
 #include "csrc/eager/events_queue.h"
+#include "csrc/eager/graph_capture_state.h"
 #include "csrc/eager/host_allocator.h"
 #include "csrc/eager/materialize.h"
 #include "csrc/eager/structured_log_buffer.h"
 #include "csrc/eager/tensor_to_buffer.h"
+#include "csrc/eager/tpu_graph.h"
 #include "csrc/ops/macros/kernel.h"
 #include "csrc/ops/op_names.h"
 #include "csrc/pjrt/pjrt_state.h"
@@ -296,34 +298,67 @@ c10::Stream TpuDeviceGuardImpl::ExchangeStream(c10::Stream s) const {
     return s;
   }
 
-  if (GetBooleanEnvOnce<kTorchTpuInternalBlockOnStreamExitEnvVar>().value_or(
-          true)) {
-    // Defensively block the calling thread until all deferred ops on the old
-    // stream have started execution. This ensures that any distributed
-    // collectives issued by the calling thread will be executed in the exact
-    // order as they were issued, even if they are on different streams.
-    //
-    // Normally this is not necessary in eager mode; collectives have waits
-    // inserted automatically (see GlobalCollectivesOrder in events_queue.cc).
-    // But it can be enabled for safety at the cost of performance for users
-    // with both compiled collectives and multiple uncoordinated streams.
-    TT_ASSIGN_OR_THROW(EventSnapshot snapshot,
-                       MaterializeStream(s.device_index(), old_stream_id,
-                                         MaterializationReason::kExplicitSync));
-    TT_THROW_IF_ERROR(snapshot.BlockUntilStarted());
-    // Because we're dropping this snapshot without returning it to the user,
-    // any errors would be lost if we only chained the OkCallback. To ensure all
-    // errors are raised correctly we inject the full completion future into
-    // the stream so errors are picked up by the next snapshot.
-    internal::MarkStreamActive(s.device_index(), old_stream_id,
-                               snapshot.completion_future());
-  } else {
-    // Exiting a stream context acts as a natural graph break; this ensures that
-    // the work created on the old stream will eventually be executed.
-    TT_THROW_IF_ERROR(EagerlyExecuteStream(
-        s.device_index(), old_stream_id, MaterializationReason::kExplicitSync));
+  // Explanation: CUDA users expect that work on a stream begins as soon as
+  // the op or transfer is called.
+  //
+  // Strictly speaking, anything which depends on the completion of another
+  // stream should use syncs or waits, to avoid reading uninitialized data
+  // (on CUDA) or crashing due to unresolved dependencies (on TPU).
+  //
+  // In practice though, users may not be this defensive and assume that work on
+  // stream that was started sufficiently long ago has completed. In TorchTPU's
+  // DeferAndFuse mode, work on a stream can remain deferred indefinitely until
+  // something forces it to materialize.
+  //
+  // Defensively materializing on exiting a stream means that any cross-stream
+  // dependencies after this point will have the ability to await the result,
+  // even without an explicit wait or sync.
+  //
+  // Additionally, we block until materialization starts to prevent a race:
+  //   - Op X is dispatched on stream 1, and a MaterializeStream is queued on 1
+  //   - Op Y is dispatched on stream 2, and a MaterializeStream is queued on 2
+  //   - Op Z, which depends on Y, is dispatched on stream 1, and another
+  //     MaterializeStream is queued on 1
+  //   - The MaterializationWorker wakes up, and sees that stream 1 needs to
+  //     be materialized. It attempts to materialize both X and Z, but fails,
+  //     because Z depends on Y, which has not yet been started.
+  // By blocking on the exit from stream 2 until Y's materialization is queued,
+  // Z's materialization cannot race its inputs, even if Y hasn't finished.
+  //
+  // A thread that captures a graph switches streams without materializing:
+  // the deferred ops on the capture stream belong to the graph, so they must
+  // not run, and the thread cannot issue operations on other streams.
+  if (!IsCurrentThreadCapturingGraph()) {
+    if (GetBooleanEnvOnce<kTorchTpuInternalBlockOnStreamExitEnvVar>().value_or(
+            true)) {
+      // Defensively block the calling thread until all deferred ops on the old
+      // stream have started execution. This ensures that any distributed
+      // collectives issued by the calling thread will be executed in the exact
+      // order as they were issued, even if they are on different streams.
+      //
+      // Normally this is not necessary in eager mode; collectives have waits
+      // inserted automatically (see GlobalCollectivesOrder in events_queue.cc).
+      // But it can be enabled for safety at the cost of performance for users
+      // with both compiled collectives and multiple uncoordinated streams.
+      TT_ASSIGN_OR_THROW(
+          EventSnapshot snapshot,
+          MaterializeStream(s.device_index(), old_stream_id,
+                            MaterializationReason::kExplicitSync));
+      TT_THROW_IF_ERROR(snapshot.BlockUntilStarted());
+      // Because we're dropping this snapshot without returning it to the user,
+      // any errors would be lost if we only chained the OkCallback. To ensure
+      // all errors are raised correctly we inject the full completion future
+      // into the stream so errors are picked up by the next snapshot.
+      internal::MarkStreamActive(s.device_index(), old_stream_id,
+                                 snapshot.completion_future());
+    } else {
+      // Exiting a stream context acts as a natural graph break; this ensures
+      // that the work created on the old stream will eventually be executed.
+      TT_THROW_IF_ERROR(
+          EagerlyExecuteStream(s.device_index(), old_stream_id,
+                               MaterializationReason::kExplicitSync));
+    }
   }
-
   return c10::Stream(c10::Stream::UNSAFE, s.device(), old_stream_id);
 }
 
@@ -560,6 +595,7 @@ at::PrivateUse1HooksInterface* GetTpuHooks() {
 
 absl::Status AddTpuHooks() {
   at::RegisterPrivateUse1HooksInterface(GetTpuHooks());
+  RegisterTpuGraphImpl();
 
   return absl::OkStatus();
 }
