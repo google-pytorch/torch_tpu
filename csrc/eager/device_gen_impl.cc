@@ -56,6 +56,7 @@
 #include "csrc/eager/device_buffer.h"
 #include "csrc/eager/eager_mode.h"
 #include "csrc/eager/events_queue.h"
+#include "csrc/eager/graph_capture_state.h"
 #include "csrc/eager/materialize.h"
 #include "csrc/eager/op_dispatcher.h"
 #include "csrc/eager/structured_log_buffer.h"
@@ -146,6 +147,9 @@ absl::StatusOr<at::Tensor> CreateDeviceRngStateTensor(c10::Device device,
       << "cannot initialize or seed a TPU generator inside "
          "`set_eager_mode(EagerMode._INTERNAL_COMPILE_FX_GRAPH)`; move "
          "generator creation or seeding outside this context";
+  MaybeEndOrphanedGraphCaptures();
+  TT_RET_CHECK(!IsCurrentThreadCapturingGraph(), error::kFailedPrecondition)
+      << "random number generation is not supported while capturing a graph";
   const uint64_t host_data[2] = {seed, offset};
   std::vector<uint8_t> host_data_bytes(
       reinterpret_cast<const uint8_t*>(host_data),
@@ -273,6 +277,11 @@ absl::Status DeviceGeneratorState::MaybeMaterializeDeviceStateTensor(
     // materialization is possible.
     return absl::OkStatus();
   }
+  if (IsCurrentThreadCapturingGraph()) {
+    // Likewise, nothing can be materialized while the current thread captures
+    // a graph: only the replays of the graph compute the state.
+    return absl::OkStatus();
+  }
 
   // Materialize if:
   // - force_materialization is true, or
@@ -369,6 +378,9 @@ DeviceGenerators::GetEagerDefaultGenerator(at::DeviceIndex idx) {
   ABSL_VLOG(1) << "[DeviceGenerators::GetEagerDefaultGenerator] idx: "
                << static_cast<int>(idx);
   TT_ASSIGN_OR_RETURN(idx, NormalizeDeviceIndex(idx));
+  MaybeEndOrphanedGraphCaptures();
+  TT_RET_CHECK(!IsCurrentThreadCapturingGraph(), error::kFailedPrecondition)
+      << "random number generation is not supported while capturing a graph";
 
   auto& generator = generators_[idx];
   c10::call_once(generator_init_flags_[idx],
@@ -521,6 +533,8 @@ EagerModeDeviceGeneratorImpl::EagerModeDeviceGeneratorImpl(
     : DeviceGeneratorImplBase(device_index), state_(std::move(state)) {}
 
 at::Tensor EagerModeDeviceGeneratorImpl::DeviceStateTensor() const {
+  TT_CHECK_THROW(!IsCurrentThreadCapturingGraph(), error::kFailedPrecondition)
+      << "random number generation is not supported while capturing a graph";
   return state_->DeviceStateTensor();
 }
 
@@ -540,6 +554,10 @@ void EagerModeDeviceGeneratorImpl::set_offset(uint64_t offset) {
   // set_offset() is invoked by PyTorch and behaves like an op.
   TT_KERNEL(OpName::kRngSetOffset, _,
             (IgnoreInCacheKey(offset, "delegates to UpdateRngOffset()")), {
+              TT_CHECK_THROW(!IsCurrentThreadCapturingGraph(),
+                             error::kFailedPrecondition)
+                  << "cannot set the offset of a generator while capturing a "
+                     "graph";
               TT_ASSIGN_OR_THROW(
                   auto rng_state_buffer,
                   UpdateDeviceRngOffset(state_->DeviceStateTensor(), offset));
