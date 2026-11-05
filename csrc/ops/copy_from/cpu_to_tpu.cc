@@ -34,6 +34,7 @@
 #include "csrc/common/to_string.h"
 #include "csrc/eager/device_buffer.h"
 #include "csrc/eager/events_queue.h"
+#include "csrc/eager/graph_capture_state.h"
 #include "csrc/eager/host_allocator.h"
 #include "csrc/eager/materialize.h"
 #include "csrc/eager/structured_log_buffer.h"
@@ -169,8 +170,19 @@ absl::Status CopyCpuToTpu(const at::Tensor& src, const at::Tensor& dest,
 
   // Schedule the transfer on the stream in either kEagerBlocking or
   // kEagerNonBlocking mode, but only block if kEagerBlocking.
+  MaybeEndOrphanedGraphCaptures();
   TT_ASSIGN_OR_RETURN(DeviceBufferRef tpu_buf,
                       ScheduleHostToDeviceTransfer(std::move(transfer)));
+  absl::Cleanup await_blocking_transfer =
+      [tpu_buf, await_before_free =
+                    transfer_sync_mode == TransferSyncMode::kEagerBlocking] {
+        if (await_before_free) {
+          // Wait for an already-scheduled H2D read of `effective_src` to finish
+          // if a subsequent stream operation fails (e.g., because another
+          // thread reserved the stream for graph capture).
+          tpu_buf.Synchronize().IgnoreError();  // IGNORE_ERROR_OK=see above
+        }
+      };
   TT_RETURN_IF_ERROR(AssignBufferToAtTensor(std::move(tpu_buf), dest));
 
   if (transfer_sync_mode == TransferSyncMode::kEagerBlocking) {
@@ -178,6 +190,7 @@ absl::Status CopyCpuToTpu(const at::Tensor& src, const at::Tensor& dest,
         EventSnapshot snapshot,
         MaterializeCurrentStream(MaterializationReason::kCpuTransfer));
     TT_RETURN_IF_ERROR(snapshot.Synchronize());
+    std::move(await_blocking_transfer).Cancel();
   }
   return absl::OkStatus();
 }

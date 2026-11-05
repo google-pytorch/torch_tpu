@@ -28,6 +28,7 @@
 #include "absl/base/nullability.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
+#include "absl/types/span.h"
 #include "c10/core/Device.h"
 #include "c10/core/Stream.h"
 #include "csrc/common/cache_key.h"
@@ -38,39 +39,52 @@
 #include "csrc/eager/execution_task.h"
 #include "csrc/eager/split_traversal.h"
 #include "csrc/eager/structured_log_buffer.h"
+#include "csrc/eager/traversal.h"
 #include "csrc/pjrt/pjrt_transfer.h"
 #include "xla/future.h"
 
 namespace torch_tpu {
 
 // Records on the events queue that a new deferred op has been created.
-void RecordDeferredOpCreated(const SharedDeviceBufferList& device_buffer_list);
+absl::Status RecordDeferredOpCreated(
+    const SharedDeviceBufferList& device_buffer_list);
+
+// Whether `RecordDeferredOpAndDetectRepetition` suspends repeated-ops graph
+// breaks on the stream before evaluating the heuristic. Suspending breaks
+// keeps the heuristic from splitting deferred ops that must be compiled into
+// the same graph (such as in-place updates that donate a destination buffer
+// before its c10::DataPtr is updated) until ResumeRepeatedOpsGraphBreaks() is
+// called or a graph break is inserted on that stream.
+enum class RepeatedOpsBreakPolicy {
+  kPreserve,
+  kSuspend,
+};
 
 // Records on the events queue that a new deferred op has been created, and
-// applies the repeated ops heuristic.
+// applies the repeated ops heuristic. When `insert_break_mode` is set and a
+// non-suspended repetition completes, atomically inserts the
+// `kRepeatedOpDetection` graph break on the stream under the same stream lock.
 // Returns true if the stream should be materialized. While the heuristic's
-// graph breaks are suspended on the stream (see SuspendRepeatedOpsGraphBreaks),
-// returns false instead, and the stream remembers that a graph break was
-// requested.
-bool RecordDeferredOpAndDetectRepetition(
-    const SharedDeviceBufferList& device_buffer_list);
+// graph breaks are suspended (`RepeatedOpsBreakPolicy::kSuspend`), returns
+// false instead, and the stream remembers that a graph break was requested.
+absl::StatusOr<bool> RecordDeferredOpAndDetectRepetition(
+    const SharedDeviceBufferList& device_buffer_list,
+    RepeatedOpsBreakPolicy break_policy = RepeatedOpsBreakPolicy::kPreserve,
+    std::optional<GraphSplitMode> insert_break_mode = std::nullopt);
 
-// Suspends the graph breaks requested by the repeated ops heuristic on the
-// stream of `device_buffer_list`, until ResumeRepeatedOpsGraphBreaks() is
-// called for that stream or a graph break is inserted on it for any reason.
-//
-// This keeps the heuristic from splitting a sequence of deferred ops that must
-// be compiled into the same graph, such as the ops of an in-place update that
-// donates the destination tensor's buffer before the tensor's c10::DataPtr is
-// updated to the result.
-void SuspendRepeatedOpsGraphBreaks(
-    const SharedDeviceBufferList& device_buffer_list);
+// Atomically records `device_buffer_list` on its stream and inserts a graph
+// break materializing `device_buffer_list` under the same stream lock.
+absl::Status RecordDeferredOpAndInsertGraphBreak(
+    const SharedDeviceBufferList& device_buffer_list,
+    MaterializationReason reason, GraphSplitMode mode);
 
 // Resumes the graph breaks requested by the repeated ops heuristic on the given
 // stream. Returns true if the heuristic requested a graph break while they were
-// suspended, in which case the caller should insert one.
-[[nodiscard]] bool ResumeRepeatedOpsGraphBreaks(c10::DeviceIndex device_index,
-                                                c10::StreamId stream_id);
+// suspended; when `insert_break_mode` is set, atomically inserts that graph
+// break under the same stream lock.
+[[nodiscard]] bool ResumeRepeatedOpsGraphBreaks(
+    c10::DeviceIndex device_index, c10::StreamId stream_id,
+    std::optional<GraphSplitMode> insert_break_mode = std::nullopt);
 
 // Resets the state of the repeated ops heuristic for all streams, including
 // any graph break it requested while suspended, but leaves all events in the
@@ -82,9 +96,10 @@ void ResetRepeatedOpsHeuristicState();
 void ClearAllStreams();
 
 // Tracks that a compiled mode execution task has been created.
-void RecordCompiledExecutionTask(ExecutionTask&& execution_task,
-                                 c10::DeviceIndex device_index,
-                                 c10::StreamId stream_id, EagerMode eager_mode);
+absl::Status RecordCompiledExecutionTask(ExecutionTask&& execution_task,
+                                         c10::DeviceIndex device_index,
+                                         c10::StreamId stream_id,
+                                         EagerMode eager_mode);
 
 // Schedules a host-to-device transfer to be executed on the current stream as
 // soon as it is valid to do so. This will wait for any prior blocking waits
@@ -104,7 +119,8 @@ absl::StatusOr<DeviceBufferRef> ScheduleHostToDeviceTransfer(
 // The future for the transfer is recorded on the stream; the next-created Event
 // on the current stream will wait for the transfer to complete and report any
 // error.
-void ScheduleDeviceToHostTransfer(DeviceToHostTransfer device_to_host_transfer);
+absl::Status ScheduleDeviceToHostTransfer(
+    DeviceToHostTransfer device_to_host_transfer);
 
 // An EventSnapshot is a joined XLA future that represents the state of
 // a stream at a particular point in time.
@@ -129,6 +145,16 @@ class EventSnapshot {
   // Records an EventSnapshot for the given device and stream.
   // The snapshot is not yet started.
   static absl::StatusOr<EventSnapshot> Record(
+      c10::DeviceIndex device_index, c10::StreamId stream_id,
+      std::vector<SharedDeviceBufferList> must_materialize = {},
+      MaterializationReason reason = MaterializationReason::kUnknown,
+      GraphSplitMode mode = GraphSplitMode::kSplitGraph);
+
+  // Atomically checks whether another thread reserved or is capturing a graph
+  // on `(device_index, stream_id)`, returning `std::nullopt` if so; otherwise
+  // records an EventSnapshot as Record() does.
+  static absl::StatusOr<std::optional<EventSnapshot>>
+  RecordIfNotCapturedByAnotherThread(
       c10::DeviceIndex device_index, c10::StreamId stream_id,
       std::vector<SharedDeviceBufferList> must_materialize = {},
       MaterializationReason reason = MaterializationReason::kUnknown,
@@ -245,10 +271,34 @@ class EventSnapshot {
   absl_nonnull std::shared_ptr<State> state_;
 };
 
+// Atomically records `device_buffer_list` on its stream and requests an
+// `EventSnapshot` materializing `device_buffer_list` under the same stream
+// lock.
+absl::StatusOr<EventSnapshot> RecordDeferredOpAndRequestSnapshot(
+    const SharedDeviceBufferList& device_buffer_list,
+    MaterializationReason reason, GraphSplitMode mode);
+
+// Result of atomically scheduling a device-to-host transfer together with a
+// completion snapshot on the current stream.
+struct DeviceToHostTransferSnapshot {
+  EventSnapshot snapshot;
+  xla::Future<void> transfer_future;
+};
+
+// Atomically schedules `device_to_host_transfer` on the current stream and
+// records a completion `EventSnapshot` (materializing `must_materialize`) under
+// the same stream lock.
+absl::StatusOr<DeviceToHostTransferSnapshot>
+ScheduleDeviceToHostTransferAndRecordSnapshot(
+    DeviceToHostTransfer device_to_host_transfer,
+    std::vector<SharedDeviceBufferList> must_materialize,
+    MaterializationReason reason,
+    GraphSplitMode mode = GraphSplitMode::kSplitGraph);
+
 // Instructs the stream specified by device_index and stream_id to wait for the
 // given EventSnapshot to complete before starting any subsequent work.
-void InsertStreamWait(c10::DeviceIndex device_index, c10::StreamId stream_id,
-                      EventSnapshot snapshot);
+absl::Status InsertStreamWait(c10::DeviceIndex device_index,
+                              c10::StreamId stream_id, EventSnapshot snapshot);
 
 // Records one EventSnapshot for each stream on the given device.
 std::vector<EventSnapshot> RecordDeviceSnapshots(
@@ -331,26 +381,124 @@ absl::Status InsertGraphBreak(
     std::vector<SharedDeviceBufferList> must_materialize,
     MaterializationReason reason, GraphSplitMode mode);
 
-// Records that a graph capture begins on the given stream, which then reports
-// that it is capturing (see IsStreamCapturing()) until EndStreamGraphCapture().
-// Returns false, and records nothing, if a graph capture is already in progress
-// on the stream, if the device index is invalid, or if `stream_id` is not the
-// ID of a non-default stream: like on CUDA, the default stream cannot be
-// captured.
-[[nodiscard]] bool TryBeginStreamGraphCapture(c10::DeviceIndex device_index,
-                                              c10::StreamId stream_id);
+// Atomically skips inserting a graph break (returning false) when another
+// thread reserved or is capturing a graph on `(device_index, stream_id)`.
+absl::StatusOr<bool> InsertGraphBreakIfNotCapturedByAnotherThread(
+    c10::DeviceIndex device_index, c10::StreamId stream_id,
+    std::vector<SharedDeviceBufferList> must_materialize,
+    MaterializationReason reason, GraphSplitMode mode);
+
+// Like InsertGraphBreak(), except that if another thread reserved or is
+// capturing a graph on `stream_id`, reroutes pre-capture constant ops in
+// `must_materialize` onto the default stream (returning 0) and rejects any
+// capture-owned ops atomically under the stream lock. Returns the stream ID on
+// which the work was queued.
+absl::StatusOr<c10::StreamId> InsertMaterializeGraphBreak(
+    c10::DeviceIndex device_index, c10::StreamId stream_id,
+    std::vector<SharedDeviceBufferList> must_materialize,
+    MaterializationReason reason, GraphSplitMode mode);
+// Records that the current thread reserves the given stream to capture a graph
+// on it, and owns the capture: other threads cannot use the stream (see
+// IsStreamCapturedByAnotherThread()) until EndStreamGraphCapture(). The stream
+// reports that it is capturing (see IsStreamCapturing()) once the capture
+// begins (see ActivateStreamGraphCapture()). Returns false, and records
+// nothing, if a graph capture is already in progress on the stream, if the
+// device index is invalid, or if `stream_id` is not the ID of a non-default
+// stream: like on CUDA, the default stream cannot be captured.
+[[nodiscard]] bool TryReserveStreamGraphCapture(c10::DeviceIndex device_index,
+                                                c10::StreamId stream_id);
+
+// Records that the graph capture that the current thread reserved the given
+// stream for begins, and returns the unique ID of the capture session. The
+// capture records the operations of the current thread on the stream until
+// EndStreamGraphCapture().
+uint64_t ActivateStreamGraphCapture(c10::DeviceIndex device_index,
+                                    c10::StreamId stream_id);
 
 // Records that the graph capture in progress on the given stream, if any, has
 // ended.
 void EndStreamGraphCapture(c10::DeviceIndex device_index,
                            c10::StreamId stream_id);
 
+// Ends the graph capture with `capture_id` on the given stream if it is still
+// the capture in progress on that stream, dropping any captured deferred ops
+// first. Returns true if the matching capture was active and ended.
+bool AbortStreamGraphCaptureIfId(c10::DeviceIndex device_index,
+                                 c10::StreamId stream_id, uint64_t capture_id);
+
 // Returns whether a graph capture is in progress on the given stream, as
-// `c10::Stream::is_capturing()` reports. Returns false for an invalid device
-// index or stream ID. Unlike the functions that record work on a stream, this
-// never creates the state of the stream.
+// `c10::Stream::is_capturing()` reports, including a capture that an error
+// invalidated (see InvalidateStreamGraphCapture()). Returns false for an
+// invalid device index or stream ID. Unlike the functions that record work on a
+// stream, this never creates the state of the stream.
 [[nodiscard]] bool IsStreamCapturing(c10::DeviceIndex device_index,
                                      c10::StreamId stream_id);
+
+// Returns whether the current thread owns the graph capture in progress on the
+// given stream. Never creates the state of the stream.
+[[nodiscard]] bool IsStreamCapturedByCurrentThread(
+    c10::DeviceIndex device_index, c10::StreamId stream_id);
+
+// Returns whether a thread other than the current one reserved the given stream
+// for a graph capture, or is capturing a graph on it. Graph capture records the
+// operations of the capturing thread only, so the operations of other threads
+// on that stream would neither run nor be captured. Never creates the state of
+// the stream.
+[[nodiscard]] bool IsStreamCapturedByAnotherThread(
+    c10::DeviceIndex device_index, c10::StreamId stream_id);
+
+// Returns the error for running an operation on a stream that another thread
+// captures a graph on.
+absl::Status StreamCapturedByAnotherThreadError();
+
+// Records that the thread that owns the graph capture in progress on the given
+// stream exits, if it is the current thread. Never creates the state of the
+// stream.
+void MarkStreamGraphCaptureOwnerExited(c10::DeviceIndex device_index,
+                                       c10::StreamId stream_id);
+
+// Returns whether the thread that owns the graph capture in progress on the
+// given stream exited. Never creates the state of the stream.
+[[nodiscard]] bool HasStreamGraphCaptureOwnerExited(
+    c10::DeviceIndex device_index, c10::StreamId stream_id);
+
+// Invalidates the graph capture in progress on the given stream, if any:
+// records `error` as the reason why the capture failed, unless an earlier error
+// did. Like a CUDA graph capture after an operation that is not permitted
+// during capture, the capture continues, and the stream reports that it is
+// capturing, until EndStreamGraphCapture(); ending the capture then fails.
+void InvalidateStreamGraphCapture(c10::DeviceIndex device_index,
+                                  c10::StreamId stream_id, absl::Status error);
+
+// Like InvalidateStreamGraphCapture(), except it invalidates only if
+// `capture_id` is still the capture in progress on the given stream.
+void InvalidateStreamGraphCaptureIfId(c10::DeviceIndex device_index,
+                                      c10::StreamId stream_id,
+                                      uint64_t capture_id, absl::Status error);
+
+// Returns the error that invalidated the graph capture in progress on the given
+// stream, or OK if no error invalidated it or no capture is in progress.
+absl::Status GetStreamGraphCaptureError(c10::DeviceIndex device_index,
+                                        c10::StreamId stream_id);
+
+// Extracts the deferred ops recorded on the given stream since the last
+// synchronization, and builds the Traversals that produce `must_materialize`
+// and the side-effecting ops, with `GraphSplitMode::kFullGraph`, without
+// enqueueing them for materialization. Used by `torch.accelerator.Graph`.
+std::vector<absl_nonnull std::unique_ptr<Traversal>> ExtractCapturedTraversals(
+    c10::DeviceIndex device_index, c10::StreamId stream_id,
+    absl::Span<const SharedDeviceBufferList> must_materialize);
+
+// Returns the error for using the contents of a tensor that a graph capture in
+// progress read or wrote: until the capture ends, they are only known to the
+// captured graph.
+absl::Status TensorAccessedByGraphCaptureError();
+
+// Returns whether `node` is a deferred op belonging to a graph capture owned by
+// a thread other than the current one. Pre-capture constant ops (such as
+// `torch.empty`) that remain unmaterialized on the stream return false.
+[[nodiscard]] bool IsDeferredNodeOfAnotherThreadGraphCapture(
+    const DeviceBufferList& node);
 
 void WriteBackMaterializationFutures(
     c10::DeviceIndex device_index, c10::StreamId stream_id,
@@ -362,9 +510,18 @@ namespace internal {
 // Injects a future representing some conceptual "work" onto the stream.
 // This is only used for testing and debugging purposes; actual work should be
 // recorded using ScheduleHostToDeviceTransfer, RecordDeferredOpCreated, or
-// ScheduleDeviceToHostTransfer as appropriate.
-void MarkStreamActive(c10::DeviceIndex device_index, c10::StreamId stream_id,
-                      xla::Future<void> future);
+// ScheduleDeviceToHostTransfer as appropriate. Fails if another thread reserved
+// or is capturing a graph on the stream.
+[[nodiscard]] absl::Status MarkStreamActive(c10::DeviceIndex device_index,
+                                            c10::StreamId stream_id,
+                                            xla::Future<void> future);
+
+// Re-attaches the completion future of work already flushed on the stream so
+// the next sync raises its errors. Succeeds even if another thread concurrently
+// reserved or started a graph capture on the stream.
+void ReattachStreamCompletionFuture(c10::DeviceIndex device_index,
+                                    c10::StreamId stream_id,
+                                    xla::Future<void> future);
 
 }  // namespace internal
 
