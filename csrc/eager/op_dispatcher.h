@@ -27,6 +27,7 @@
 
 #include "ATen/core/ATen_fwd.h"
 #include "absl/base/optimization.h"
+#include "absl/cleanup/cleanup.h"
 #include "absl/log/absl_check.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
@@ -301,6 +302,10 @@ absl::Span<const at::Tensor> GetTensorSpan(const OpInputs<kSize>& tensors) {
   }
 }
 
+// Validates that none of the defined TPU output tensors hold a copy-on-write
+// storage that cannot be overwritten.
+absl::Status ValidateOutputsWritable(absl::Span<const at::Tensor> outputs);
+
 // Resizes `output` (if shape differs) and assigns `result_buffer` to it.
 // If `enable_autodonation` is true, then the assignment will attempt to donate
 // the input buffer to the in-place write if it safe to do so. Donation is not
@@ -501,10 +506,17 @@ absl::Status DispatchOpOut(NAryMlirOpBuilder<kArity, kNumOutputs> op_builder,
       internal::GetTensorSpan<kArity>(inputs);
   const absl::Span<const at::Tensor> outputs_span =
       internal::GetTensorSpan<kNumOutputs>(outputs);
+  TT_RETURN_IF_ERROR(internal::ValidateOutputsWritable(outputs_span));
 
   // Use a vector of bytes to avoid problematic vector<bool> specialization.
   std::vector<uint8_t> output_donated(outputs_span.size(), 0);
   bool autodonated = false;
+  absl::Cleanup resume_graph_breaks = [&autodonated] {
+    if (autodonated) {
+      absl::Status status = internal::RunPostponedMaterialization();
+      status.IgnoreError();  // IGNORE_ERROR_OK=best-effort error cleanup
+    }
+  };
   if (options.donated_indices.empty()) {
     if constexpr (kNumOutputs == 1) {
       autodonated = internal::AutoDonateInPlaceBuffers(
@@ -531,6 +543,7 @@ absl::Status DispatchOpOut(NAryMlirOpBuilder<kArity, kNumOutputs> op_builder,
         outputs_span, absl::MakeSpan(result_bufs), output_donated));
   }
   if (autodonated) {
+    std::move(resume_graph_breaks).Cancel();
     TT_RETURN_IF_ERROR(internal::RunPostponedMaterialization());
   }
   return absl::OkStatus();
