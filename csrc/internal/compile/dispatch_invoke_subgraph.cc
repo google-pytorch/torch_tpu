@@ -94,9 +94,7 @@ std::string SanitizeIdentifier(const std::string_view identifier) {
 // error for unranked or unbounded types.
 absl::StatusOr<Shape> ArgumentShapeFromMlirType(const mlir::Type type) {
   const auto ranked = mlir::dyn_cast<mlir::RankedTensorType>(type);
-  // TODO: b/556849778 - Remove ERROR_COV_INFEASIBLE once bound to Python.
-  TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=Not yet bound to Python.
-      ranked != nullptr, error::kInvalidArgument)
+  TT_RET_CHECK(ranked != nullptr, error::kInvalidArgument)
       << "must be a ranked tensor type";
   TT_ASSIGN_OR_RETURN(const mlir::ElementType dtype,
                       ConvertTo<mlir::ElementType>(ranked.getElementType()));
@@ -105,9 +103,7 @@ absl::StatusOr<Shape> ArgumentShapeFromMlirType(const mlir::Type type) {
   }
   const auto ext = mlir::dyn_cast_or_null<mlir::stablehlo::TypeExtensionsAttr>(
       ranked.getEncoding());
-  // TODO: b/556849778 - Remove ERROR_COV_INFEASIBLE once bound to Python.
-  TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=Not yet bound to Python.
-      ext != nullptr, error::kInvalidArgument)
+  TT_RET_CHECK(ext != nullptr, error::kInvalidArgument)
       << "has unbounded dynamic dimensions, which are not supported";
   const mlir::ArrayRef<int64_t> bounds = ext.getBounds();
   ABSL_CHECK_EQ(bounds.size(), ranked.getRank());  // CRASH_OK=Verified by
@@ -120,18 +116,14 @@ absl::StatusOr<Shape> ArgumentShapeFromMlirType(const mlir::Type type) {
       dims.push_back(ranked.getDimSize(d));
     } else {
       const int64_t bound = bounds[d];
-      // TODO: b/556849778 - Remove ERROR_COV_INFEASIBLE once bound to Python.
-      TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=Not yet bound to Python.
-          !mlir::ShapedType::isDynamic(bound), error::kInvalidArgument)
+      TT_RET_CHECK(!mlir::ShapedType::isDynamic(bound), error::kInvalidArgument)
           << "has an unbounded dynamic dimension at axis " << d;
       // StableHLO type extensions only carry upper bounds, so dynamic
       // dimensions default to lower_bound = 2. TorchTPU requires
       // lower_bound >= 2 (and lower_bound <= upper_bound) because 0/1-sized
       // dimensions are treated specially (e.g., empty/no-data or
       // broadcastable dimensions).
-      // TODO: b/556849778 - Remove ERROR_COV_INFEASIBLE once bound to Python.
-      TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=Not yet bound to Python.
-          bound >= 2, error::kInvalidArgument)
+      TT_RET_CHECK(bound >= 2, error::kInvalidArgument)
           << "expected bounded dynamic dimension upper bound at axis " << d
           << " to be >= 2, got " << bound;
       dims.push_back(bound);
@@ -146,13 +138,9 @@ absl::StatusOr<Shape> ArgumentShapeFromMlirType(const mlir::Type type) {
 // an error for unranked or dynamic result types.
 absl::StatusOr<Shape> OutputShapeFromMlirType(const mlir::Type type) {
   const auto ranked = mlir::dyn_cast<mlir::RankedTensorType>(type);
-  // TODO: b/556849778 - Remove ERROR_COV_INFEASIBLE once bound to Python.
-  TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=Not yet bound to Python.
-      ranked != nullptr, error::kInvalidArgument)
+  TT_RET_CHECK(ranked != nullptr, error::kInvalidArgument)
       << "must be a ranked tensor type";
-  // TODO: b/556849778 - Remove ERROR_COV_INFEASIBLE once bound to Python.
-  TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=Not yet bound to Python.
-      ranked.hasStaticShape(), error::kInvalidArgument)
+  TT_RET_CHECK(ranked.hasStaticShape(), error::kInvalidArgument)
       << "has dynamic dimensions, which are not supported";
   TT_ASSIGN_OR_RETURN(const mlir::ElementType dtype,
                       ConvertTo<mlir::ElementType>(ranked.getElementType()));
@@ -178,27 +166,20 @@ absl::Status ValidateInputShapeMatches(const Shape& actual,
   TT_ASSIGN_OR_RETURN(
       const Shape expected, ArgumentShapeFromMlirType(type),
       _.SetPrepend() << "failed to parse subgraph_module @main argument: ");
-  // TODO: b/556849778 - Remove ERROR_COV_INFEASIBLE once bound to Python.
-  TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=Not yet bound to Python.
-      actual.dtype() == expected.dtype(), error::kInvalidArgument)
+  TT_RET_CHECK(actual.dtype() == expected.dtype(), error::kInvalidArgument)
       << "expected dtype to be " << ToString(expected.dtype()) << ", got "
       << ToString(actual.dtype());
-  // TODO: b/556849778 - Remove ERROR_COV_INFEASIBLE once bound to Python.
-  TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=Not yet bound to Python.
-      actual.dimensions().size() == expected.dimensions().size(),
-      error::kInvalidArgument)
+  TT_RET_CHECK(actual.dimensions().size() == expected.dimensions().size(),
+               error::kInvalidArgument)
       << "expected rank to be " << expected.dimensions().size() << ", got "
       << actual.dimensions().size();
 
   if (expected.dynamic_dimensions().empty()) {
-    // TODO: b/556849778 - Remove ERROR_COV_INFEASIBLE once bound to Python.
-    TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=Not yet bound to Python.
-        actual.dynamic_dimensions().empty(), error::kInvalidArgument)
+    TT_RET_CHECK(actual.dynamic_dimensions().empty(), error::kInvalidArgument)
         << "expected shape to be static " << ToString(expected.dimensions())
         << ", got dynamic shape";
-    // TODO: b/556849778 - Remove ERROR_COV_INFEASIBLE once bound to Python.
-    TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=Not yet bound to Python.
-        actual.dimensions() == expected.dimensions(), error::kInvalidArgument)
+    TT_RET_CHECK(actual.dimensions() == expected.dimensions(),
+                 error::kInvalidArgument)
         << "expected shape to be " << ToString(expected.dimensions())
         << ", got " << ToString(actual.dimensions());
     return absl::OkStatus();
@@ -211,25 +192,19 @@ absl::Status ValidateInputShapeMatches(const Shape& actual,
     const std::optional<int64_t> expected_dynamic_ub =
         FindDynamicUpperBound(expected, d);
     if (!expected_dynamic_ub.has_value()) {
-      // TODO: b/556849778 - Remove ERROR_COV_INFEASIBLE once bound to Python.
-      TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=Not yet bound to Python.
-          !actual_dynamic_ub.has_value(), error::kInvalidArgument)
+      TT_RET_CHECK(!actual_dynamic_ub.has_value(), error::kInvalidArgument)
           << "expected dimension " << d << " to be static "
           << expected.dimensions()[d]
           << ", got dynamic dimension with upper bound " << *actual_dynamic_ub;
-      // TODO: b/556849778 - Remove ERROR_COV_INFEASIBLE once bound to Python.
-      TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=Not yet bound to Python.
-          actual.dimensions()[d] == expected.dimensions()[d],
-          error::kInvalidArgument)
+      TT_RET_CHECK(actual.dimensions()[d] == expected.dimensions()[d],
+                   error::kInvalidArgument)
           << "expected dimension " << d << " to be " << expected.dimensions()[d]
           << ", got " << actual.dimensions()[d];
     } else {
       const int64_t actual_bound =
           actual_dynamic_ub.value_or(actual.dimensions()[d]);
       const int64_t max_actual = std::max(actual.dimensions()[d], actual_bound);
-      // TODO: b/556849778 - Remove ERROR_COV_INFEASIBLE once bound to Python.
-      TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=Not yet bound to Python.
-          max_actual <= *expected_dynamic_ub, error::kInvalidArgument)
+      TT_RET_CHECK(max_actual <= *expected_dynamic_ub, error::kInvalidArgument)
           << "expected dimension " << d << " to be at most "
           << *expected_dynamic_ub << ", got " << max_actual;
     }
@@ -352,10 +327,8 @@ absl::StatusOr<mlir::MlirOp> AdaptInvokeSubgraphInput(
   if (input.getType() == expected_type) {
     return input;
   }
-  // TODO: b/556849778 - Remove ERROR_COV_INFEASIBLE once bound to Python.
-  TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=Not yet bound to Python.
-      CanAdaptInputType(input.getType(), expected_type),
-      error::kInvalidArgument)
+  TT_RET_CHECK(CanAdaptInputType(input.getType(), expected_type),
+               error::kInvalidArgument)
       << "MLIR type " << mlir::debugString(input.getType())
       << " is incompatible with subgraph_module @main argument type "
       << mlir::debugString(expected_type)
@@ -569,8 +542,7 @@ std::vector<at::Tensor> PyCreateInvokeSubgraphOp(
     const std::string_view identifier) {
   ScopedPythonContextCapturer capturer(OpName::kTorchTpuInternalInvokeSubgraph);
 
-  // TODO: b/556849778 - Remove ERROR_COV_INFEASIBLE once bound to Python.
-  TT_CHECK_THROW(  // ERROR_COV_INFEASIBLE=Not yet bound to Python.
+  TT_CHECK_THROW(
       subgraph_module != nullptr && subgraph_module->get() != nullptr,
       error::kInvalidArgument)
       << "subgraph_module must not be null";
@@ -578,15 +550,12 @@ std::vector<at::Tensor> PyCreateInvokeSubgraphOp(
   mlir::ModuleOp src_module = subgraph_module->get();
   mlir::func::FuncOp main_func =
       src_module.lookupSymbol<mlir::func::FuncOp>("main");
-  // TODO: b/556849778 - Remove ERROR_COV_INFEASIBLE once bound to Python.
-  TT_CHECK_THROW(  // ERROR_COV_INFEASIBLE=Not yet bound to Python.
-      main_func != nullptr && !main_func.isDeclaration(),
-      error::kInvalidArgument)
+  TT_CHECK_THROW(main_func != nullptr && !main_func.isDeclaration(),
+                 error::kInvalidArgument)
       << "subgraph_module must define a @main function";
 
-  // TODO: b/556849778 - Remove ERROR_COV_INFEASIBLE once bound to Python.
-  TT_CHECK_THROW(  // ERROR_COV_INFEASIBLE=Not yet bound to Python.
-      inputs.size() == main_func.getNumArguments(), error::kInvalidArgument)
+  TT_CHECK_THROW(inputs.size() == main_func.getNumArguments(),
+                 error::kInvalidArgument)
       << "expected " << main_func.getNumArguments() << " inputs, got "
       << inputs.size();
 

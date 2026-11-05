@@ -739,6 +739,20 @@ def fx_to_mlir(
     An `ExportedMlir` object containing the MLIR representation of the graph and
     FX output reconstruction information.
   """
+  device = torch.accelerator.current_accelerator()
+  # pyrefly: ignore[missing-attribute]
+  device_module = getattr(torch, device.type)
+  # pyrefly: ignore[missing-attribute]
+  default_device_index = device.index or 0
+  argument_generators = [a for a in args if isinstance(a, torch.Generator)]
+  # Resolve before entering _INTERNAL_COMPILE_FX_GRAPH so identity checks
+  # match eager arguments without initializing eager RNG when none are passed.
+  default_generator = (
+      device_module.default_generators[default_device_index]
+      if argument_generators
+      else None
+  )
+
   with (
       xprof_adapter.TraceMe("export.fx_to_mlir"),
       execution_mode.set_eager_mode(EagerMode._INTERNAL_COMPILE_FX_GRAPH),
@@ -758,16 +772,12 @@ def fx_to_mlir(
       # Run the module through the EagerLikeFxInterpreter with MLIR location
       # tracebacks enabled by default so that the MLIR we generate has file
       # location info.
-      device = torch.accelerator.current_accelerator()
-      device_module = getattr(torch, device.type)  # pyrefly: ignore[missing-attribute]
-
       # Add the default RNG generator for the device to the args if not already
       # present.
-      default_device_index = device.index or 0  # pyrefly: ignore[missing-attribute]
-      default_generator = device_module.default_generators[default_device_index]
-      argument_generators = [
-          arg for arg in args if isinstance(arg, torch.Generator)
-      ]
+      if default_generator is None:
+        default_generator = device_module.default_generators[
+            default_device_index
+        ]
       has_implicit_default_generator = (
           default_generator not in argument_generators
       )
