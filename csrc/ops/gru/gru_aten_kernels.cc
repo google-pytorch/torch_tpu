@@ -54,6 +54,7 @@
 #include "csrc/common/op_name_stack.h"
 #include "csrc/common/to_string.h"
 #include "csrc/eager/device_buffer.h"
+#include "csrc/eager/eager_mode.h"
 #include "csrc/eager/op_dispatcher.h"
 #include "csrc/eager/tensor_to_buffer.h"
 #include "csrc/ops/gru/gru_common.h"
@@ -6900,20 +6901,27 @@ AtenGruInputForwardCached(const at::Tensor& input, const at::Tensor& hx,
          bidirectional, batch_first),
         {
           std::optional<at::Tensor> saved_rng_state;
-          TT_ASSIGN_OR_THROW(const std::vector<DeviceBufferRef> result_buffers,
-                             DispatchRngOpGeneral(
-                                 /*generator=*/std::nullopt,
-                                 [&]  // REF_CAPTURE_OK=called synchronously
-                                 (at::Tensor rng_state) {
-                                   saved_rng_state = rng_state;
-                                   return GruInputImpl(
-                                       input, hx, params, has_biases,
-                                       num_layers, dropout, train,
-                                       bidirectional, batch_first,
-                                       std::move(param_keys),
-                                       /*cache_activations=*/true, rng_state);
-                                 },
-                                 RngUsage{num_elements, bit_width}));
+          TT_ASSIGN_OR_THROW(
+              const std::vector<DeviceBufferRef> result_buffers,
+              DispatchRngOpGeneral(
+                  /*generator=*/std::nullopt,
+                  [&]  // REF_CAPTURE_OK=called synchronously
+                  (at::Tensor rng_state)
+                      -> absl::StatusOr<std::vector<DeviceBufferRef>> {
+                    if (GetEagerMode() != EagerMode::kInternalCompileFxGraph) {
+                      TT_ASSIGN_OR_RETURN(DeviceBufferRef rng_state_buf,
+                                          GetBuffer(rng_state));
+                      saved_rng_state = MakeTensor(std::move(rng_state_buf));
+                    } else {
+                      saved_rng_state = rng_state;
+                    }
+                    return GruInputImpl(input, hx, params, has_biases,
+                                        num_layers, dropout, train,
+                                        bidirectional, batch_first,
+                                        std::move(param_keys),
+                                        /*cache_activations=*/true, rng_state);
+                  },
+                  RngUsage{num_elements, bit_width}));
           at::Tensor output = MakeTensor(result_buffers[0]);
           at::Tensor hy = MakeTensor(result_buffers[1]);
           std::vector<at::Tensor> cached_acts;
