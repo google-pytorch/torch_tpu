@@ -21226,6 +21226,254 @@ class OpsUnitTest(TorchTpuVsCpuTestBase):
     op(x_cpu.to("tpu"), (1, 1), out=base_tpu[:, :, 1:7])
     utils.assert_close(base_tpu.cpu(), base_cpu)
 
+  @parameterized.named_parameters(
+      ("drop_dim", False),
+      ("keep_dim", True),
+  )
+  def test_median_out_matching_shape(self, keepdim):
+    # OpInfo('median') sets supports_out=False, so ops_test.py does not cover
+    # out=(values, indices) variants.
+    x_cpu = torch.tensor(
+        [[5.0, 1.0, 4.0, 2.0], [9.0, 3.0, 7.0, 6.0], [8.0, 0.0, 2.0, 4.0]]
+    )
+    x_tpu = x_cpu.to("tpu")
+    expected_vals, expected_inds = torch.median(x_cpu, dim=1, keepdim=keepdim)
+    out_vals = torch.empty_like(expected_vals, device="tpu")
+    out_inds = torch.empty_like(expected_inds, device="tpu")
+    ret_vals, ret_inds = torch.median(
+        x_tpu, dim=1, keepdim=keepdim, out=(out_vals, out_inds)
+    )
+    self.assertIs(ret_vals, out_vals)
+    self.assertIs(ret_inds, out_inds)
+    self.assert_close(
+        golden_result=expected_vals, torch_tpu_result=out_vals.cpu()
+    )
+    self.assert_close(
+        golden_result=expected_inds, torch_tpu_result=out_inds.cpu()
+    )
+
+  def test_median_out_resize_empty(self):
+    x_cpu = torch.tensor(
+        [[5.0, 1.0, 4.0, 2.0], [9.0, 3.0, 7.0, 6.0], [8.0, 0.0, 2.0, 4.0]]
+    )
+    x_tpu = x_cpu.to("tpu")
+    expected_vals, expected_inds = torch.median(x_cpu, dim=1)
+    out_vals = torch.empty((0,), dtype=x_tpu.dtype, device="tpu")
+    out_inds = torch.empty((0,), dtype=torch.int64, device="tpu")
+    torch.median(x_tpu, dim=1, out=(out_vals, out_inds))
+    self.assert_close(
+        golden_result=expected_vals, torch_tpu_result=out_vals.cpu()
+    )
+    self.assert_close(
+        golden_result=expected_inds, torch_tpu_result=out_inds.cpu()
+    )
+
+  def test_median_out_non_contiguous_view(self):
+    x_cpu = torch.tensor(
+        [[5.0, 1.0, 4.0, 2.0], [9.0, 3.0, 7.0, 6.0], [8.0, 0.0, 2.0, 4.0]]
+    )
+    x_tpu = x_cpu.to("tpu")
+    expected_vals, expected_inds = torch.median(x_cpu, dim=1)
+    vals_base = torch.zeros(6, dtype=x_tpu.dtype, device="tpu")
+    inds_base = torch.zeros(6, dtype=torch.int64, device="tpu")
+    torch.median(x_tpu, dim=1, out=(vals_base[::2], inds_base[::2]))
+    self.assert_close(
+        golden_result=expected_vals, torch_tpu_result=vals_base[::2].cpu()
+    )
+    self.assert_close(
+        golden_result=expected_inds, torch_tpu_result=inds_base[::2].cpu()
+    )
+    self.assert_close(
+        golden_result=torch.zeros(3), torch_tpu_result=vals_base[1::2].cpu()
+    )
+    self.assert_close(
+        golden_result=torch.zeros(3, dtype=torch.int64),
+        torch_tpu_result=inds_base[1::2].cpu(),
+    )
+
+  def test_median_out_aliases_input(self):
+    x_cpu = torch.tensor(
+        [[5.0, 1.0, 4.0, 2.0], [9.0, 3.0, 7.0, 6.0], [8.0, 0.0, 2.0, 4.0]]
+    )
+    expected_vals, expected_inds = torch.median(x_cpu, dim=1)
+    aliased_tpu = x_cpu.clone().to("tpu")
+    out_inds = torch.empty(3, dtype=torch.int64, device="tpu")
+    torch.median(aliased_tpu, dim=1, out=(aliased_tpu[:, 0], out_inds))
+    self.assert_close(
+        golden_result=expected_vals, torch_tpu_result=aliased_tpu[:, 0].cpu()
+    )
+    self.assert_close(
+        golden_result=expected_inds, torch_tpu_result=out_inds.cpu()
+    )
+
+  def test_median_out_scalar(self):
+    scalar_tpu = torch.tensor(3.5, device="tpu")
+    out_vals = torch.empty((), dtype=torch.float32, device="tpu")
+    out_inds = torch.empty((), dtype=torch.int64, device="tpu")
+    torch.median(scalar_tpu, dim=0, keepdim=True, out=(out_vals, out_inds))
+    self.assert_close(
+        golden_result=torch.tensor(3.5), torch_tpu_result=out_vals.cpu()
+    )
+    self.assert_close(
+        golden_result=torch.tensor(0, dtype=torch.int64),
+        torch_tpu_result=out_inds.cpu(),
+    )
+
+  def test_median_bool_even_tie_lower(self):
+    x_tpu = torch.tensor(
+        [True, False, True, False], dtype=torch.bool, device="tpu"
+    )
+    res = torch.median(x_tpu).cpu()
+    self.assertEqual(res.shape, torch.Size([]))
+    self.assertEqual(res.dtype, torch.bool)
+    self.assertFalse(res.item())
+
+  def test_median_non_contiguous(self):
+    x_cpu = torch.arange(12, dtype=torch.float32).reshape(3, 4).t()
+    x_tpu = x_cpu.to("tpu")
+    self.assert_close(
+        golden_result=torch.median(x_cpu),
+        torch_tpu_result=torch.median(x_tpu).cpu(),
+    )
+    vals_cpu, inds_cpu = torch.median(x_cpu, dim=1)
+    vals_tpu, inds_tpu = torch.median(x_tpu, dim=1)
+    self.assert_close(golden_result=vals_cpu, torch_tpu_result=vals_tpu.cpu())
+    self.assert_close(golden_result=inds_cpu, torch_tpu_result=inds_tpu.cpu())
+
+  @parameterized.named_parameters(
+      ("float32", torch.float32),
+      ("int32", torch.int32),
+  )
+  def test_median_duplicates_first_index(self, dtype):
+    x_tpu = torch.tensor(
+        [[5, 2, 2, 2, 9], [2, 2, 2, 8, 9], [9, 8, 2, 2, 1]],
+        dtype=dtype,
+        device="tpu",
+    )
+    vals_tpu, inds_tpu = torch.median(x_tpu, dim=1)
+    self.assert_close(
+        golden_result=torch.tensor([2, 2, 2], dtype=dtype),
+        torch_tpu_result=vals_tpu.cpu(),
+    )
+    self.assert_close(
+        golden_result=torch.tensor([1, 0, 2], dtype=torch.int64),
+        torch_tpu_result=inds_tpu.cpu(),
+    )
+
+  @parameterized.named_parameters(
+      ("float32", torch.float32),
+      ("bfloat16", torch.bfloat16),
+      ("float16", torch.float16),
+      ("float64", torch.float64),
+      ("bool", torch.bool),
+  )
+  def test_median_empty_global(self, dtype):
+    res = torch.median(torch.empty((0,), dtype=dtype, device="tpu")).cpu()
+    self.assertEqual(res.shape, torch.Size([]))
+    self.assertEqual(res.dtype, dtype)
+    if dtype == torch.bool:
+      self.assertTrue(res.item())
+    else:
+      self.assertTrue(torch.isnan(res).item())
+
+  @parameterized.named_parameters(
+      ("float32", torch.float32),
+      ("bool", torch.bool),
+  )
+  def test_median_empty_with_bounded_dynamic_dim(self, dtype):
+    x_tpu = torch.ones((2, 4), dtype=dtype, device="tpu")
+    dynamism.mark_dynamic(x_tpu, dimension=1, lower_bound=2, upper_bound=8)
+    res = torch.median(x_tpu[:0]).cpu()
+    self.assertEqual(res.shape, torch.Size([]))
+    self.assertEqual(res.dtype, dtype)
+    if dtype == torch.bool:
+      self.assertTrue(res.item())
+    else:
+      self.assertTrue(torch.isnan(res).item())
+
+  @parameterized.named_parameters(
+      ("drop_dim", False),
+      ("keep_dim", True),
+  )
+  def test_median_empty_non_reduced_dim(self, keepdim):
+    empty_cpu = torch.empty((0, 4), dtype=torch.float32)
+    vals_cpu, inds_cpu = torch.median(empty_cpu, dim=1, keepdim=keepdim)
+    vals_tpu, inds_tpu = torch.median(
+        empty_cpu.to("tpu"), dim=1, keepdim=keepdim
+    )
+    self.assertEqual(vals_tpu.shape, vals_cpu.shape)
+    self.assertEqual(inds_tpu.shape, inds_cpu.shape)
+    self.assertEqual(vals_tpu.dtype, torch.float32)
+    self.assertEqual(inds_tpu.dtype, torch.int64)
+
+  @parameterized.named_parameters(
+      ("float32", torch.float32),
+      ("bfloat16", torch.bfloat16),
+      ("float16", torch.float16),
+      ("float64", torch.float64),
+  )
+  def test_median_nan_inf_signed_zero(self, dtype):
+    nan = float("nan")
+    neg_nan = -float("nan")
+    inf = float("inf")
+    ninf = float("-inf")
+    x_tpu = torch.tensor(
+        [
+            [1.0, nan, 3.0, nan],
+            [neg_nan, 2.0, 3.0, 4.0],
+            [ninf, 1.0, inf, 2.0],
+            [ninf, ninf, inf, inf],
+            [0.0, -0.0, 1.0, 2.0],
+        ],
+        dtype=dtype,
+        device="tpu",
+    )
+    self.assertTrue(torch.isnan(torch.median(x_tpu).cpu()).item())
+    vals_tpu, inds_tpu = torch.median(x_tpu, dim=1)
+    vals_cpu = vals_tpu.cpu()
+    self.assertTrue(torch.isnan(vals_cpu[0]).item())
+    self.assertTrue(torch.isnan(vals_cpu[1]).item())
+    self.assertEqual(vals_cpu[2].item(), 1.0)
+    self.assertEqual(vals_cpu[3].item(), ninf)
+    self.assertEqual(vals_cpu[4].item(), 0.0)
+    self.assertGreater(math.copysign(1.0, vals_cpu[4].item()), 0)
+    self.assert_close(
+        golden_result=torch.tensor([1, 0, 1, 0, 0], dtype=torch.int64),
+        torch_tpu_result=inds_tpu.cpu(),
+    )
+
+    signed_zero_tpu = torch.tensor([0.0, -0.0], dtype=dtype, device="tpu")
+    sz_val, sz_ind = torch.median(signed_zero_tpu, dim=0)
+    self.assertEqual(sz_val.cpu().item(), 0.0)
+    # TPU X64 (f32, f32) float64 emulation does not preserve -0.0 signbits.
+    if dtype != torch.float64:
+      self.assertLess(math.copysign(1.0, sz_val.cpu().item()), 0)
+    self.assertEqual(sz_ind.cpu().item(), 0)
+
+  def test_median_bounded_dynamic_ninf_and_nan(self):
+    nan = float("nan")
+    inf = float("inf")
+    ninf = float("-inf")
+    dyn_tpu = torch.tensor(
+        [
+            [ninf, ninf, 1.0, 2.0],
+            [1.0, nan, 3.0, 4.0],
+            [ninf, 1.0, inf, 2.0],
+        ],
+        dtype=torch.float32,
+        device="tpu",
+    )
+    dynamism.mark_dynamic(dyn_tpu, dimension=1, lower_bound=2, upper_bound=8)
+    vals_tpu, inds_tpu = torch.median(dyn_tpu, dim=1)
+    vals_cpu = vals_tpu.cpu()
+    self.assertEqual(vals_cpu[0].item(), ninf)
+    self.assertTrue(torch.isnan(vals_cpu[1]).item())
+    self.assertEqual(vals_cpu[2].item(), 1.0)
+    self.assert_close(
+        golden_result=torch.tensor([0, 1, 1], dtype=torch.int64),
+        torch_tpu_result=inds_tpu.cpu(),
+    )
+
 
 class OpsCustomOpUnitTest(TorchTpuVsCpuTestBase):
   """Tests for custom ops."""

@@ -559,7 +559,6 @@ TEST_EXCLUSIONS: Final[_TestExclusions] = {
     },
     "test_legacy_vmap": {
         "TestVmapBatchedGradientLegacyDevice": [
-            "test_median",
             "test_sigmoid",
             "test_trace",
         ],

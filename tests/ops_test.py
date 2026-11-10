@@ -3583,6 +3583,9 @@ class TestOps(op_testing.OpInfoTestBase):
   def test_mean(self):
     self.do_test_op("mean")
 
+  def test_median(self):
+    self.do_test_op("median")
+
   def test_min(self):
     self.do_test_op("min")
 
@@ -5631,10 +5634,6 @@ class TestOps(op_testing.OpInfoTestBase):
   @op_testing.unimplemented_on_tpu
   def test_max_pool2d_with_indices_backward(self):
     self.do_test_op("max_pool2d_with_indices_backward")
-
-  @op_testing.unimplemented_on_tpu
-  def test_median(self):
-    self.do_test_op("median")
 
   @op_testing.unimplemented_on_tpu
   def test_meshgrid_list_of_tensors(self):
