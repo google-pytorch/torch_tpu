@@ -24,12 +24,18 @@
 
 #include "ATen/core/ATen_fwd.h"
 #include "absl/cleanup/cleanup.h"
+#include "absl/status/status.h"
 #include "absl/types/span.h"
+#include "c10/core/Allocator.h"
 #include "c10/core/Storage.h"
+#include "c10/core/StorageImpl.h"
 #include "c10/core/TensorImpl.h"
+#include "c10/util/UniqueVoidPtr.h"
 #include "c10/util/intrusive_ptr.h"
 #include "csrc/common/dimension_types.h"
+#include "csrc/common/shape.h"
 #include "csrc/common/status_test_utils.h"
+#include "csrc/eager/current_stream.h"
 #include "csrc/eager/device_buffer.h"
 #include "csrc/eager/device_buffer_utils.h"
 #include "csrc/eager/eager_mode.h"
@@ -39,6 +45,7 @@
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
 #include "stablehlo/integrations/cpp/builder/AttrTypeBuilderUtil.h"
+#include "xla/future.h"
 #include "xla/tsl/framework/allocator.h"
 
 namespace torch_tpu {
@@ -486,6 +493,390 @@ TEST(GetFreeAndTotalMemoryTest, IsZeroWithoutLimit) {
   stats.bytes_in_use = 300;
 
   EXPECT_THAT(internal::GetFreeAndTotalMemory(stats), testing::Pair(0, 0));
+}
+
+TEST(TensorToBufferTest,
+     GraphCaptureTracksPreexistingStoragesAndRestoresOriginalBuffers) {
+  ScopedPythonContextCapturer capturer(OpName::kAdd);
+  const EagerMode prev_mode = GetEagerMode();
+  SetEagerMode(EagerMode::kInternalDeferAll);
+  const auto cleanup_mode =
+      absl::MakeCleanup([prev_mode]() { SetEagerMode(prev_mode); });
+  constexpr auto f32_type = mlir::ElementType::F32;
+
+  TT_ASSERT_OK_AND_ASSIGN(DeviceBufferRef init_read_only,
+                          CreateEmptyDeviceBufferRef({4}, f32_type));
+  ASSERT_TRUE(init_read_only.MarkDynamic(0, 2, 8).ok());
+  TT_ASSERT_OK_AND_ASSIGN(const DeviceBufferRef init_pinned,
+                          CreateEmptyDeviceBufferRef({4}, f32_type));
+  init_pinned.set_is_pinned_host();
+  TT_ASSERT_OK_AND_ASSIGN(const DeviceBufferRef init_write_first_base,
+                          CreateEmptyDeviceBufferRef({4}, f32_type));
+  TT_ASSERT_OK_AND_ASSIGN(const DeviceBufferRef init_write_first_assign,
+                          CreateEmptyDeviceBufferRef({4}, f32_type));
+  TT_ASSERT_OK_AND_ASSIGN(const DeviceBufferRef init_read_then_write,
+                          CreateEmptyDeviceBufferRef({4}, f32_type));
+
+  at::Tensor read_only = MakeTensor(init_read_only);
+  c10::Storage borrowed_read_only_storage(c10::make_intrusive<c10::StorageImpl>(
+      c10::StorageImpl::use_byte_size_t(), read_only.storage().nbytes(),
+      c10::DataPtr(read_only.storage().data_ptr().get(),
+                   /*ctx=*/nullptr, &c10::detail::deleteNothing,
+                   read_only.device()),
+      /*allocator=*/nullptr, /*resizable=*/false));
+  at::Tensor borrowed_read_only(c10::make_intrusive<c10::TensorImpl>(
+      std::move(borrowed_read_only_storage), read_only.key_set(),
+      read_only.dtype()));
+  borrowed_read_only.unsafeGetTensorImpl()->set_sizes_contiguous(
+      read_only.sizes());
+
+  at::Tensor pinned_read_only = MakeTensor(init_pinned);
+  at::Tensor write_first_base = MakeTensor(init_write_first_base);
+  at::Tensor write_first_assign = MakeTensor(init_write_first_assign);
+  at::Tensor read_then_write = MakeTensor(init_read_then_write);
+
+  const DeviceStreamId capture_stream{
+      .device_index = 0, .stream_id = NextStreamId(/*device_index=*/0)};
+  const StreamId prev_stream = ExchangeCurrentStreamId(
+      capture_stream.device_index, capture_stream.stream_id);
+  const auto restore_stream = absl::MakeCleanup([capture_stream, prev_stream] {
+    ExchangeCurrentStreamId(capture_stream.device_index, prev_stream);
+  });
+  TT_ASSERT_OK_AND_ASSIGN(const DeviceBufferRef written_first_base_buf,
+                          CreateEmptyDeviceBufferRef({4}, f32_type));
+  TT_ASSERT_OK_AND_ASSIGN(const DeviceBufferRef written_first_assign_buf,
+                          CreateEmptyDeviceBufferRef({4}, f32_type));
+  TT_ASSERT_OK_AND_ASSIGN(const DeviceBufferRef written_after_read_buf,
+                          CreateEmptyDeviceBufferRef({4}, f32_type));
+  const auto state = BeginGraphCaptureStorageTracking(capture_stream);
+  absl::Cleanup end_tracking = [&state] {
+    EndGraphCaptureStorageTracking(*state);
+  };
+
+  // First read installs a static-shape placeholder on `capture_stream`; reading
+  // again or through a second storage borrowing the same DeviceBufferRef slot
+  // returns the same placeholder without installing another or marking a write.
+  TT_ASSERT_OK_AND_ASSIGN(const DeviceBufferRef placeholder_ro_1,
+                          GetBuffer(read_only));
+  TT_ASSERT_OK_AND_ASSIGN(const DeviceBufferRef placeholder_ro_2,
+                          GetBuffer(read_only));
+  TT_ASSERT_OK_AND_ASSIGN(const DeviceBufferRef placeholder_ro_borrowed,
+                          GetBuffer(borrowed_read_only));
+  EXPECT_NE(placeholder_ro_1, init_read_only);
+  EXPECT_EQ(placeholder_ro_1, placeholder_ro_2);
+  EXPECT_EQ(placeholder_ro_1, placeholder_ro_borrowed);
+  EXPECT_EQ(placeholder_ro_1.device_index(), capture_stream.device_index);
+  EXPECT_EQ(placeholder_ro_1.stream_id(), capture_stream.stream_id);
+  EXPECT_TRUE(placeholder_ro_1.is_materializing());
+  EXPECT_FALSE(placeholder_ro_1.is_deferred());
+  EXPECT_TRUE(placeholder_ro_1.dynamic_dimensions().empty());
+
+  // Placeholders preserve pinned-host status from the pre-existing buffer.
+  TT_ASSERT_OK_AND_ASSIGN(const DeviceBufferRef placeholder_pinned,
+                          GetBuffer(pinned_read_only));
+  EXPECT_TRUE(placeholder_pinned.is_pinned_host());
+
+  // Contiguously overwriting a pre-existing storage before any read (via either
+  // AssignBufferAsStorageBase or AssignBufferToAtTensor) records the write
+  // without installing an unused capture placeholder.
+  ASSERT_TRUE(
+      AssignBufferAsStorageBase(written_first_base_buf, write_first_base).ok());
+  TT_ASSERT_OK_AND_ASSIGN(const DeviceBufferRef read_after_base_write,
+                          GetBuffer(write_first_base));
+  EXPECT_EQ(read_after_base_write, written_first_base_buf);
+
+  ASSERT_TRUE(
+      AssignBufferToAtTensor(written_first_assign_buf, write_first_assign)
+          .ok());
+  TT_ASSERT_OK_AND_ASSIGN(const DeviceBufferRef read_after_assign_write,
+                          GetBuffer(write_first_assign));
+  EXPECT_EQ(read_after_assign_write, written_first_assign_buf);
+
+  // Reading then writing records both the placeholder and the final write.
+  TT_ASSERT_OK_AND_ASSIGN(const DeviceBufferRef placeholder_rtw,
+                          GetBuffer(read_then_write));
+  EXPECT_NE(placeholder_rtw, init_read_then_write);
+  ASSERT_TRUE(
+      AssignBufferToAtTensor(written_after_read_buf, read_then_write).ok());
+
+  std::move(end_tracking).Cancel();
+  const CapturedGraphStorages captured = EndGraphCaptureStorageTracking(*state);
+
+  ASSERT_EQ(captured.placeholder_to_storage.size(), 3);
+  EXPECT_TRUE(captured.placeholder_to_storage.contains(placeholder_ro_1));
+  EXPECT_TRUE(captured.placeholder_to_storage.contains(placeholder_pinned));
+  EXPECT_TRUE(captured.placeholder_to_storage.contains(placeholder_rtw));
+
+  ASSERT_EQ(captured.writes.size(), 3);
+  EXPECT_EQ(captured.writes[0].storage.unsafeGetStorageImpl(),
+            write_first_base.storage().unsafeGetStorageImpl());
+  EXPECT_EQ(captured.writes[0].final_buffer, written_first_base_buf);
+  EXPECT_FALSE(captured.writes[0].created);
+  EXPECT_EQ(captured.writes[1].storage.unsafeGetStorageImpl(),
+            write_first_assign.storage().unsafeGetStorageImpl());
+  EXPECT_EQ(captured.writes[1].final_buffer, written_first_assign_buf);
+  EXPECT_FALSE(captured.writes[1].created);
+  EXPECT_EQ(captured.writes[2].storage.unsafeGetStorageImpl(),
+            read_then_write.storage().unsafeGetStorageImpl());
+  EXPECT_EQ(captured.writes[2].final_buffer, written_after_read_buf);
+  EXPECT_FALSE(captured.writes[2].created);
+
+  // All pre-existing storages (including pre-marked dynamic bounds) are
+  // restored to their pre-capture buffers.
+  TT_ASSERT_OK_AND_ASSIGN(const DeviceBufferRef restored_ro,
+                          GetBuffer(read_only));
+  EXPECT_EQ(restored_ro, init_read_only);
+  TT_ASSERT_OK_AND_ASSIGN(const DeviceBufferRef restored_ro_borrowed,
+                          GetBuffer(borrowed_read_only));
+  EXPECT_EQ(restored_ro_borrowed, init_read_only);
+  ASSERT_EQ(restored_ro.dynamic_dimensions().size(), 1);
+  EXPECT_EQ(restored_ro.dynamic_dimensions()[0].upper_bound, 8);
+  TT_ASSERT_OK_AND_ASSIGN(const DeviceBufferRef restored_pinned,
+                          GetBuffer(pinned_read_only));
+  EXPECT_EQ(restored_pinned, init_pinned);
+  TT_ASSERT_OK_AND_ASSIGN(const DeviceBufferRef restored_wf_base,
+                          GetBuffer(write_first_base));
+  EXPECT_EQ(restored_wf_base, init_write_first_base);
+  TT_ASSERT_OK_AND_ASSIGN(const DeviceBufferRef restored_wf_assign,
+                          GetBuffer(write_first_assign));
+  EXPECT_EQ(restored_wf_assign, init_write_first_assign);
+  TT_ASSERT_OK_AND_ASSIGN(const DeviceBufferRef restored_rtw,
+                          GetBuffer(read_then_write));
+  EXPECT_EQ(restored_rtw, init_read_then_write);
+}
+
+TEST(TensorToBufferTest,
+     GraphCaptureTracksLiveCreatedStoragesAndClearsDeferredBuffers) {
+  ScopedPythonContextCapturer capturer(OpName::kAdd);
+  const EagerMode prev_mode = GetEagerMode();
+  SetEagerMode(EagerMode::kInternalDeferAll);
+  const auto cleanup_mode =
+      absl::MakeCleanup([prev_mode]() { SetEagerMode(prev_mode); });
+  constexpr auto f32_type = mlir::ElementType::F32;
+
+  TT_ASSERT_OK_AND_ASSIGN(const DeviceBufferRef init_preexisting_read,
+                          CreateEmptyDeviceBufferRef({2, 3}, f32_type));
+  TT_ASSERT_OK_AND_ASSIGN(const DeviceBufferRef init_preexisting_written,
+                          CreateEmptyDeviceBufferRef({2, 3}, f32_type));
+  TT_ASSERT_OK_AND_ASSIGN(const DeviceBufferRef preexisting_new_buf,
+                          CreateEmptyDeviceBufferRef({2, 3}, f32_type));
+  TT_ASSERT_OK_AND_ASSIGN(const DeviceBufferRef deferred_live,
+                          CreateEmptyDeviceBufferRef({2, 3}, f32_type));
+  TT_ASSERT_OK_AND_ASSIGN(const DeviceBufferRef non_deferred_live,
+                          DeviceBufferList::CreatePendingExecution(
+                              Shape({2, 3}, f32_type), /*device_index=*/0,
+                              /*stream_id=*/0));
+  TT_ASSERT_OK_AND_ASSIGN(const DeviceBufferRef deferred_freed,
+                          CreateEmptyDeviceBufferRef({2, 3}, f32_type));
+  TT_ASSERT_OK_AND_ASSIGN(const DeviceBufferRef deferred_freed_written,
+                          CreateEmptyDeviceBufferRef({2, 3}, f32_type));
+
+  at::Tensor preexisting_read = MakeTensor(init_preexisting_read);
+  at::Tensor preexisting_written = MakeTensor(init_preexisting_written);
+
+  const auto state =
+      BeginGraphCaptureStorageTracking(GetCurrentDeviceStreamId());
+  absl::Cleanup end_tracking = [&state] {
+    EndGraphCaptureStorageTracking(*state);
+  };
+
+  TT_ASSERT_OK_AND_ASSIGN(const DeviceBufferRef captured_placeholder,
+                          GetBuffer(preexisting_read));
+  ASSERT_TRUE(
+      AssignBufferToAtTensor(preexisting_new_buf, preexisting_written).ok());
+
+  at::Tensor live_deferred_tensor = MakeTensor(deferred_live);
+  at::Tensor live_placeholder_tensor = MakeTensor(captured_placeholder);
+  at::Tensor live_materialized_tensor = MakeTensor(non_deferred_live);
+  {
+    at::Tensor freed_tensor = MakeTensor(deferred_freed);
+    TT_ASSERT_OK_AND_ASSIGN(const DeviceBufferRef freed_read,
+                            GetBuffer(freed_tensor));
+    EXPECT_EQ(freed_read, deferred_freed);
+    ASSERT_TRUE(
+        AssignBufferToAtTensor(deferred_freed_written, freed_tensor).ok());
+  }
+
+  std::move(end_tracking).Cancel();
+  const CapturedGraphStorages captured = EndGraphCaptureStorageTracking(*state);
+
+  ASSERT_EQ(captured.placeholder_to_storage.size(), 1);
+  EXPECT_TRUE(captured.placeholder_to_storage.contains(captured_placeholder));
+  ASSERT_EQ(captured.writes.size(), 4);
+  EXPECT_EQ(captured.writes[0].storage.unsafeGetStorageImpl(),
+            live_deferred_tensor.storage().unsafeGetStorageImpl());
+  EXPECT_EQ(captured.writes[0].final_buffer, deferred_live);
+  EXPECT_TRUE(captured.writes[0].created);
+  EXPECT_EQ(captured.writes[1].storage.unsafeGetStorageImpl(),
+            live_placeholder_tensor.storage().unsafeGetStorageImpl());
+  EXPECT_EQ(captured.writes[1].final_buffer, captured_placeholder);
+  EXPECT_TRUE(captured.writes[1].created);
+  EXPECT_EQ(captured.writes[2].storage.unsafeGetStorageImpl(),
+            live_materialized_tensor.storage().unsafeGetStorageImpl());
+  EXPECT_EQ(captured.writes[2].final_buffer, non_deferred_live);
+  EXPECT_TRUE(captured.writes[2].created);
+  EXPECT_EQ(captured.writes[3].storage.unsafeGetStorageImpl(),
+            preexisting_written.storage().unsafeGetStorageImpl());
+  EXPECT_EQ(captured.writes[3].final_buffer, preexisting_new_buf);
+  EXPECT_FALSE(captured.writes[3].created);
+
+  ASSERT_TRUE(ClearCapturedDeferredStorages(captured).ok());
+
+  // Created storages holding captured deferred ops or placeholders are replaced
+  // with fresh empty buffers.
+  TT_ASSERT_OK_AND_ASSIGN(const DeviceBufferRef cleared_deferred,
+                          GetBaseBuffer(live_deferred_tensor.storage()));
+  EXPECT_NE(cleared_deferred, deferred_live);
+  EXPECT_THAT(cleared_deferred.dimensions(), testing::ElementsAre(2, 3));
+  EXPECT_EQ(cleared_deferred.element_type(), f32_type);
+
+  TT_ASSERT_OK_AND_ASSIGN(const DeviceBufferRef cleared_placeholder,
+                          GetBaseBuffer(live_placeholder_tensor.storage()));
+  EXPECT_NE(cleared_placeholder, captured_placeholder);
+  EXPECT_TRUE(cleared_placeholder.is_deferred());
+  EXPECT_THAT(cleared_placeholder.dimensions(), testing::ElementsAre(2, 3));
+  EXPECT_EQ(cleared_placeholder.element_type(), f32_type);
+
+  // Created storages holding non-deferred buffers and pre-existing written
+  // storages (already restored) are left untouched by
+  // ClearCapturedDeferredStorages.
+  TT_ASSERT_OK_AND_ASSIGN(const DeviceBufferRef kept_materialized,
+                          GetBaseBuffer(live_materialized_tensor.storage()));
+  EXPECT_EQ(kept_materialized, non_deferred_live);
+  TT_ASSERT_OK_AND_ASSIGN(const DeviceBufferRef kept_preexisting,
+                          GetBaseBuffer(preexisting_written.storage()));
+  EXPECT_EQ(kept_preexisting, init_preexisting_written);
+}
+
+TEST(TensorToBufferTest,
+     AssignBufferToStorageUpdatesSlotAndAllocateGraphMempoolIdIsUnique) {
+  ScopedPythonContextCapturer capturer(OpName::kAdd);
+  const EagerMode prev_mode = GetEagerMode();
+  SetEagerMode(EagerMode::kInternalDeferAll);
+  const auto cleanup_mode =
+      absl::MakeCleanup([prev_mode]() { SetEagerMode(prev_mode); });
+  constexpr auto f32_type = mlir::ElementType::F32;
+
+  TT_ASSERT_OK_AND_ASSIGN(const DeviceBufferRef buf0,
+                          CreateEmptyDeviceBufferRef({2, 3}, f32_type));
+  TT_ASSERT_OK_AND_ASSIGN(const DeviceBufferRef buf1,
+                          CreateEmptyDeviceBufferRef({2, 3}, f32_type));
+  TT_ASSERT_OK_AND_ASSIGN(const DeviceBufferRef wrong_size_buf,
+                          CreateEmptyDeviceBufferRef({4, 3}, f32_type));
+
+  at::Tensor tensor = MakeTensor(buf0);
+  ASSERT_TRUE(AssignBufferToStorage(buf1, tensor.storage()).ok());
+  TT_ASSERT_OK_AND_ASSIGN(const DeviceBufferRef read_buf, GetBuffer(tensor));
+  EXPECT_EQ(read_buf, buf1);
+  EXPECT_FALSE(AssignBufferToStorage(wrong_size_buf, tensor.storage()).ok());
+
+  const c10::MempoolId_t pool1 = AllocateGraphMempoolId();
+  const c10::MempoolId_t pool2 = AllocateGraphMempoolId();
+  EXPECT_NE(pool1.first, 0);
+  EXPECT_EQ(pool1.second, 0);
+  EXPECT_NE(pool2.first, pool1.first);
+}
+
+TEST(TensorToBufferTest, PhysicalByteSizeAndAssignBufferToStorageHandlesFp4) {
+  ScopedPythonContextCapturer capturer(OpName::kAdd);
+  const EagerMode prev_mode = GetEagerMode();
+  SetEagerMode(EagerMode::kInternalDeferAll);
+  const auto cleanup_mode =
+      absl::MakeCleanup([prev_mode]() { SetEagerMode(prev_mode); });
+
+  TT_ASSERT_OK_AND_ASSIGN(
+      const DeviceBufferRef fp4_buf,
+      CreateEmptyDeviceBufferRef({8}, mlir::ElementType::F4E2M1FN));
+  EXPECT_EQ(PhysicalByteSize(fp4_buf), 4);
+  at::Tensor fp4_tensor = MakeTensor(fp4_buf);
+
+  TT_ASSERT_OK_AND_ASSIGN(
+      const DeviceBufferRef u8_buf,
+      CreateEmptyDeviceBufferRef({4}, mlir::ElementType::UI8));
+  EXPECT_EQ(PhysicalByteSize(u8_buf), 4);
+  ASSERT_TRUE(AssignBufferToStorage(u8_buf, fp4_tensor.storage()).ok());
+  TT_ASSERT_OK_AND_ASSIGN(const DeviceBufferRef read_buf,
+                          PeekBaseBuffer(fp4_tensor));
+  EXPECT_EQ(read_buf, u8_buf);
+
+  TT_ASSERT_OK_AND_ASSIGN(
+      const DeviceBufferRef wrong_u8_buf,
+      CreateEmptyDeviceBufferRef({5}, mlir::ElementType::UI8));
+  EXPECT_FALSE(AssignBufferToStorage(wrong_u8_buf, fp4_tensor.storage()).ok());
+}
+
+TEST(TensorToBufferTest,
+     PeekBaseBufferReadsDynamicInfoWithoutInstallingPlaceholder) {
+  ScopedPythonContextCapturer capturer(OpName::kAdd);
+  const EagerMode prev_mode = GetEagerMode();
+  SetEagerMode(EagerMode::kInternalDeferAll);
+  const auto cleanup_mode =
+      absl::MakeCleanup([prev_mode]() { SetEagerMode(prev_mode); });
+
+  TT_ASSERT_OK_AND_ASSIGN(
+      DeviceBufferRef dyn_buf,
+      CreateEmptyDeviceBufferRef({4}, mlir::ElementType::F32));
+  ASSERT_TRUE(dyn_buf.MarkDynamic(0, 2, 8).ok());
+  at::Tensor dyn_tensor = MakeTensor(dyn_buf);
+
+  const auto state =
+      BeginGraphCaptureStorageTracking(GetCurrentDeviceStreamId());
+  absl::Cleanup end_tracking = [&state] {
+    EndGraphCaptureStorageTracking(*state);
+  };
+
+  TT_ASSERT_OK_AND_ASSIGN(const DeviceBufferRef peeked,
+                          PeekBaseBuffer(dyn_tensor));
+  EXPECT_EQ(peeked, dyn_buf);
+  EXPECT_FALSE(peeked.is_placeholder());
+  ASSERT_EQ(peeked.dynamic_dimensions().size(), 1);
+  EXPECT_EQ(peeked.dynamic_dimensions()[0].upper_bound, 8);
+
+  std::move(end_tracking).Cancel();
+  const CapturedGraphStorages captured = EndGraphCaptureStorageTracking(*state);
+  EXPECT_TRUE(captured.placeholder_to_storage.empty());
+  EXPECT_TRUE(captured.writes.empty());
+}
+
+TEST(TensorToBufferTest, ClearCapturedDeferredStoragesAbortedSetsErrorBuffers) {
+  ScopedPythonContextCapturer capturer(OpName::kAdd);
+  const EagerMode prev_mode = GetEagerMode();
+  SetEagerMode(EagerMode::kInternalDeferAll);
+  const auto cleanup_mode =
+      absl::MakeCleanup([prev_mode]() { SetEagerMode(prev_mode); });
+
+  TT_ASSERT_OK_AND_ASSIGN(
+      const DeviceBufferRef deferred_one,
+      CreateEmptyDeviceBufferRef({2, 3}, mlir::ElementType::F32));
+  TT_ASSERT_OK_AND_ASSIGN(
+      const DeviceBufferRef deferred_two,
+      CreateEmptyDeviceBufferRef({2, 3}, mlir::ElementType::F32));
+
+  const auto state =
+      BeginGraphCaptureStorageTracking(GetCurrentDeviceStreamId());
+  absl::Cleanup end_tracking = [&state] {
+    EndGraphCaptureStorageTracking(*state);
+  };
+
+  at::Tensor t1 = MakeTensor(deferred_one);
+  at::Tensor t2 = MakeTensor(deferred_two);
+
+  std::move(end_tracking).Cancel();
+  const CapturedGraphStorages captured = EndGraphCaptureStorageTracking(*state);
+  ASSERT_EQ(captured.writes.size(), 2);
+
+  ASSERT_TRUE(
+      ClearCapturedDeferredStorages(captured, StorageClearMode::kAborted).ok());
+  for (const at::Tensor& tensor : {t1, t2}) {
+    TT_ASSERT_OK_AND_ASSIGN(const DeviceBufferRef buf, PeekBaseBuffer(tensor));
+    const xla::Future<> future =
+        buf.device_buffer_list()->GetMaterializationFuture();
+    ASSERT_TRUE(future.IsValid());
+    ASSERT_TRUE(future.IsKnownReady());
+    const absl::Status status = future.Await();
+    EXPECT_FALSE(status.ok());
+    EXPECT_THAT(status.message(), testing::HasSubstr("aborted graph capture"));
+  }
 }
 
 }  // namespace
