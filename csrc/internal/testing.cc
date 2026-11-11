@@ -26,10 +26,10 @@
 #include "csrc/common/warnings.h"
 #include "csrc/eager/device_gen_impl.h"
 #include "csrc/eager/events_queue.h"
+#include "csrc/eager/graph_capture_storage.h"
 #include "csrc/eager/op_dispatcher.h"
 #include "csrc/eager/structured_log_buffer.h"
 #include "csrc/eager/tensor_to_buffer.h"
-#include "csrc/ops/python_context.h"
 #include "csrc/pjrt/pjrt_state.h"
 #include "pybind11/pybind11.h"
 #include "pybind11/stl.h"
@@ -44,6 +44,7 @@ namespace {
 
 void ResetEagerState() {
   ResetRepeatedOpsHeuristicState();
+  internal::ResetGraphCaptureStorageTrackingForTesting();
   ClearAllStreams();
 }
 

@@ -45,6 +45,7 @@ csrc/eager/device_buffer_utils.cc: {total: 12, infeasible: 10}
 csrc/eager/device_gen_impl.cc: {total: 18, infeasible: 10}
 csrc/eager/events_queue.cc: {total: 9, infeasible: 7}
 csrc/eager/execution_task.cc: {total: 8, infeasible: 8}
+csrc/eager/graph_capture_storage.cc: {total: 3, infeasible: 3}
 csrc/eager/host_allocator.cc: {total: 1, infeasible: 0}
 csrc/eager/materialize.cc: {total: 5, infeasible: 3}
 csrc/eager/op_dispatcher.cc: {total: 1, infeasible: 1}
@@ -254,7 +255,7 @@ csrc/ops/shrink/shrink_aten_kernels.cc: {total: 4, infeasible: 0}
 csrc/ops/sigmoid/sigmoid_aten_kernels.cc: {total: 3, infeasible: 0}
 csrc/ops/silu/silu_aten_kernels.cc: {total: 3, infeasible: 0}
 csrc/ops/slice_backward/slice_backward_aten_kernels.cc: {total: 6, infeasible: 0}
-csrc/ops/slice_scatter/slice_scatter_aten_kernels.cc: {total: 7, infeasible: 0}
+csrc/ops/slice_scatter/slice_scatter_aten_kernels.cc: {total: 9, infeasible: 0}
 csrc/ops/softmax/_masked_softmax_aten_kernels.cc: {total: 11, infeasible: 0}
 csrc/ops/softmax/softmax.cc: {total: 2, infeasible: 2}
 csrc/ops/softmax/softmax_aten_kernels.cc: {total: 3, infeasible: 0}
