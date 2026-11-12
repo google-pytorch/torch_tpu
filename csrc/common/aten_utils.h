@@ -17,14 +17,14 @@
 #ifndef TORCH_TPU_CSRC_COMMON_ATEN_UTILS_H_
 #define TORCH_TPU_CSRC_COMMON_ATEN_UTILS_H_
 
-#include <cmath>
-#include <limits>
+#include <cstdint>
 #include <optional>
 #include <string_view>
 #include <utility>
 
 #include "ATen/core/ATen_fwd.h"
 #include "ATen/core/TensorBody.h"
+#include "absl/base/casts.h"
 #include "absl/log/absl_check.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
@@ -40,6 +40,7 @@
 #include "stablehlo/integrations/cpp/builder/AttrTypeBuilderUtil.h"
 #include "torch/headeronly/core/DeviceType.h"
 #include "torch/headeronly/core/ScalarType.h"
+#include "torch/headeronly/util/complex.h"
 
 namespace torch_tpu {
 
@@ -327,24 +328,17 @@ H AbslHashValue(H h, const HashableScalar& hashable_scalar) {
   const c10::ScalarType desired_scalar_type = hashable_scalar.scalar_type;
 
   switch (host_scalar_type) {
+    // Hash raw IEEE-754 bits to match operator== (identical NaNs hash equal,
+    // ±0 and NaN signs stay distinct, matching compiled EncodeParamCacheKey).
     case c10::ScalarType::ComplexDouble: {
-      double real = scalar.toComplexDouble().real();
-      double imag = scalar.toComplexDouble().imag();
-      if (std::isnan(real)) {
-        real = std::numeric_limits<double>::quiet_NaN();
-      }
-      if (std::isnan(imag)) {
-        imag = std::numeric_limits<double>::quiet_NaN();
-      }
-      return H::combine(std::move(h), desired_scalar_type, real, imag);
+      const c10::complex<double> complex_value = scalar.toComplexDouble();
+      return H::combine(std::move(h), desired_scalar_type,
+                        absl::bit_cast<uint64_t>(complex_value.real()),
+                        absl::bit_cast<uint64_t>(complex_value.imag()));
     }
-    case c10::ScalarType::Double: {
-      double val = scalar.toDouble();
-      if (std::isnan(val)) {
-        val = std::numeric_limits<double>::quiet_NaN();
-      }
-      return H::combine(std::move(h), desired_scalar_type, val);
-    }
+    case c10::ScalarType::Double:
+      return H::combine(std::move(h), desired_scalar_type,
+                        absl::bit_cast<uint64_t>(scalar.toDouble()));
     case c10::ScalarType::UInt64:
       return H::combine(std::move(h), desired_scalar_type, scalar.toUInt64());
     case c10::ScalarType::Long:

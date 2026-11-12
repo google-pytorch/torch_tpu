@@ -141,11 +141,10 @@ class RunStarts {
     kiln::PipelineOperand in_op = {
         .hbm = x_,
         .block_shape = {kCompactionWindow},
-        .region =
-            [this](Scalar window) {
-              const TileWindow w = WideWindow(window);
-              return kiln::BlockRegion{.offsets = {w.base}, .sizes = {w.n_pad}};
-            },
+        .region = [this](Scalar window) {
+          const TileWindow w = WideWindow(window);
+          return kiln::BlockRegion{.offsets = {w.base}, .sizes = {w.n_pad}};
+        },
     };
     kiln::EmitPipeline(
         0, windows, {std::move(in_op)}, /*outputs=*/{},
@@ -440,27 +439,25 @@ template <mlir::ElementType kDtype, UniqueOutput kOutputType,
 UnboundedDynamicKernelRegistration GetUniqueKernel(const UniqueKernelId id) {
   const bool counts = kOutputType == UniqueOutput::kCounts;
   return {
-      .kernel =
-          UnboundedDynamicKernel{
-              .build =
-                  BuildUniqueExecutableFn<kDtype, kOutputType, kInputTileMinor>,
-              .metadata = MakeUniqueMetadata(
-                  kDtype, kOutputType, kInputTileMinor,
-                  [](absl::Span<const Shape> input_shapes,
-                     absl::Span<const Shape> output_shapes) {
-                    return IsCompatible(ConvertTo<xla::PrimitiveType>(kDtype),
-                                        kInputTileMinor, input_shapes,
-                                        output_shapes);
-                  }),
-              .key = MakeUnboundedDynamicKernelCacheKey(
-                  UnaryOpExtentlessKey(
-                      counts ? OpName::kUniqueCountsFromSorted
-                             : OpName::kUniqueValuesFromSorted,
-                      /*in_rank=*/1, kDtype, /*out_rank=*/1,
-                      counts ? mlir::ElementType::I64 : kDtype),
-                  static_cast<int>(id)),
-              .enabled_by_default = true,
-          },
+      .kernel = UnboundedDynamicKernel{
+          .build =
+              BuildUniqueExecutableFn<kDtype, kOutputType, kInputTileMinor>,
+          .metadata = MakeUniqueMetadata(
+              kDtype, kOutputType, kInputTileMinor,
+              [](absl::Span<const Shape> input_shapes,
+                 absl::Span<const Shape> output_shapes) {
+                return IsCompatible(ConvertTo<xla::PrimitiveType>(kDtype),
+                                    kInputTileMinor, input_shapes,
+                                    output_shapes);
+              }),
+          .key = MakeUnboundedDynamicKernelCacheKey(
+              UnaryOpExtentlessKey(counts ? OpName::kUniqueCountsFromSorted
+                                          : OpName::kUniqueValuesFromSorted,
+                                   /*in_rank=*/1, kDtype, /*out_rank=*/1,
+                                   counts ? mlir::ElementType::I64 : kDtype),
+              static_cast<int>(id)),
+          .enabled_by_default = true,
+      },
   };
 }
 
