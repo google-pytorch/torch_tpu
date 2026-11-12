@@ -27,6 +27,7 @@
 #include <variant>
 #include <vector>
 
+#include "absl/base/optimization.h"
 #include "absl/log/absl_check.h"
 #include "absl/log/absl_log.h"
 #include "absl/status/status.h"
@@ -46,6 +47,7 @@
 #include "csrc/eager/device_buffer.h"
 #include "csrc/eager/eager_mode.h"
 #include "csrc/eager/events_queue.h"
+#include "csrc/eager/graph_capture_state.h"
 #include "csrc/eager/materialize.h"
 #include "csrc/eager/split_traversal.h"
 #include "csrc/eager/structured_log_buffer.h"
@@ -171,27 +173,33 @@ absl::Status ExecuteCurrentStreamForDeferNever(
                                      must_materialize);
 }
 
-// Handles post-op creation events for the kDeferNever and
-// kDeferNeverAndLaunchBlocking eager modes.
-absl::Status DeferNeverDispatch(absl::Span<const DeviceBufferRef> results,
-                                const OpName op_name,
-                                const EagerMode eager_mode,
-                                const bool allow_materialization) {
-  if (IsMetadataOnly(op_name)) {
-    // Don't eagerly materialize metadata-only ops.
-    return absl::OkStatus();
+// Records `device_buffer_list` on its stream and, unless `op_name` is
+// metadata-only or `!allow_materialization`, atomically inserts the
+// `kDeferNever` / `kDeferNeverAndLaunchBlocking` graph break or snapshot.
+absl::Status RecordAndDispatchForDeferNever(
+    const SharedDeviceBufferList& device_buffer_list, const OpName op_name,
+    const EagerMode eager_mode, const bool allow_materialization) {
+  ABSL_DCHECK(IsDeferNeverMode(eager_mode));
+  if (IsMetadataOnly(op_name) || !allow_materialization) {
+    // Metadata-only ops are not materialized eagerly, and postponed ops
+    // materialize in RunPostponedMaterialization().
+    return RecordDeferredOpCreated(device_buffer_list);
   }
-
-  if (!allow_materialization) {
-    // The caller materializes the op later (see RunPostponedMaterialization).
-    return absl::OkStatus();
+  const MaterializationReason reason = MaterializationReason::kDebugMode;
+  const GraphSplitMode graph_split_mode = GraphSplitMode::kFullGraph;
+  if (eager_mode == EagerMode::kDeferNeverAndLaunchBlocking) {
+    TT_ASSIGN_OR_RETURN(EventSnapshot snapshot,
+                        RecordDeferredOpAndRequestSnapshot(
+                            device_buffer_list, reason, graph_split_mode));
+    NotifyMaterializationWorker(device_buffer_list->device_index(),
+                                device_buffer_list->stream_id());
+    return snapshot.Synchronize();
   }
-
-  // The outputs of the new op are not referenced by any tensor yet, so they
-  // must be materialized explicitly.
-  const auto& device_buffer_list = results[0].device_buffer_list();
-  return ExecuteCurrentStreamForDeferNever(
-      eager_mode, absl::MakeConstSpan(&device_buffer_list, 1));
+  TT_RETURN_IF_ERROR(RecordDeferredOpAndInsertGraphBreak(
+      device_buffer_list, reason, graph_split_mode));
+  NotifyMaterializationWorker(device_buffer_list->device_index(),
+                              device_buffer_list->stream_id());
+  return absl::OkStatus();
 }
 
 constexpr std::string_view kRepeatedOpSafeMode = "safe";
@@ -220,25 +228,74 @@ absl::Status DeferAndFuseDispatch(absl::Span<const DeviceBufferRef> results,
   const auto& device_buffer_list = results[0].device_buffer_list();
 
   if (MustApplyRepeatedOpsHeuristic()) {
-    if (!allow_materialization) {
-      // Keep the heuristic from splitting the sequence of ops that this op
-      // belongs to, until RunPostponedMaterialization() is called.
-      SuspendRepeatedOpsGraphBreaks(device_buffer_list);
-    }
-    // Record the deferred op and detect any repetitions.
-    // If a repetition is detected, materialize the current stream (unless the
-    // heuristic's graph breaks are suspended on it).
-    if (RecordDeferredOpAndDetectRepetition(device_buffer_list)) {
+    // Keep the heuristic from splitting the sequence of ops that this op
+    // belongs to when `!allow_materialization`, until
+    // RunPostponedMaterialization() is called.
+    const RepeatedOpsBreakPolicy break_policy =
+        allow_materialization ? RepeatedOpsBreakPolicy::kPreserve
+                              : RepeatedOpsBreakPolicy::kSuspend;
+    // Record the deferred op and detect any repetitions, atomically inserting
+    // the graph break on the stream if a repetition completes while graph
+    // breaks are not suspended.
+    TT_ASSIGN_OR_RETURN(
+        const bool should_materialize,
+        RecordDeferredOpAndDetectRepetition(device_buffer_list, break_policy,
+                                            GetRepeatedOpsGraphSplitMode()));
+    if (should_materialize) {
       // Start a background materialization of the current stream; don't
       // wait for it to complete.
-      TT_RETURN_IF_ERROR(EagerlyExecuteCurrentStream(
-          MaterializationReason::kRepeatedOpDetection,
-          GetRepeatedOpsGraphSplitMode()));
+      NotifyMaterializationWorker(device_buffer_list->device_index(),
+                                  device_buffer_list->stream_id());
     }
   } else {
-    RecordDeferredOpCreated(device_buffer_list);
+    TT_RETURN_IF_ERROR(RecordDeferredOpCreated(device_buffer_list));
   }
   return absl::OkStatus();
+}
+
+// Returns an error if a thread other than the current one captures a graph on
+// the current stream, or on the stream of a deferred input. Graph capture
+// records the operations of the capturing thread only, and the deferred ops on
+// a stream being captured belong to the graph and never run on their own.
+absl::Status ValidateNoGraphCaptureOnAnotherThread(
+    absl::Span<const DeviceBufferRef> inputs) {
+  const auto [device_index, stream_id] = GetCurrentDeviceStreamId();
+  if (ABSL_PREDICT_FALSE(
+          IsStreamCapturedByAnotherThread(device_index, stream_id))) {
+    return StreamCapturedByAnotherThreadError();
+  }
+  for (const DeviceBufferRef& input : inputs) {
+    if (ABSL_PREDICT_FALSE(IsDeferredNodeOfAnotherThreadGraphCapture(
+            *input.device_buffer_list()))) {
+      return TensorAccessedByGraphCaptureError();
+    }
+  }
+  return absl::OkStatus();
+}
+
+// Creates the deferred op of `params` for the graph that the current thread
+// captures on `capture_stream`, and records it on the capture stream without
+// running it, whatever the eager mode: only the replays of the graph run it.
+absl::StatusOr<std::vector<DeviceBufferRef>> CreateCapturedDeferredOp(
+    internal::DeferredOpParams&& params, const DeviceStreamId capture_stream) {
+  // The deferred op would be recorded on the current stream, so the graph
+  // would miss it if the current stream is not the capture stream.
+  TT_RETURN_IF_ERROR(
+      ValidateGraphCaptureStream(capture_stream, GetCurrentDeviceStreamId()));
+  // Every replay reads the buffers that the tensors read during capture hold
+  // at replay time, which other tensors can share, so the graph must not
+  // donate them. Without donation, XLA writes the outputs to new buffers.
+  params.donated_indices.clear();
+  TT_ASSIGN_OR_RETURN(
+      std::vector<DeviceBufferRef> results,
+      DeviceBufferList::CreateDeferred(
+          params.op_name, std::move(params.op_builder),
+          std::move(params.inputs), std::move(params.op_param_cache_keys),
+          std::move(params.output_shapes), params.split_mode,
+          std::move(params.donated_indices),
+          std::move(params.device_assignment)));
+  TT_RETURN_IF_ERROR(RecordDeferredOpCreated(results[0].device_buffer_list()));
+  return results;
 }
 
 }  // namespace
@@ -249,6 +306,18 @@ absl::StatusOr<std::vector<DeviceBufferRef>> CreateDeferredDeviceBufferList(
     DeferredOpParams&& params) {
   ApplyComputationDtype(params);
 
+  const EagerMode eager_mode = GetEagerMode();
+  // An explicit FX trace, such as the tracing of a higher-order op like `scan`
+  // during capture, records nothing on device.
+  if (eager_mode != EagerMode::kInternalCompileFxGraph) {
+    TT_RETURN_IF_ERROR(ValidateNoGraphCaptureOnAnotherThread(params.inputs));
+    if (const std::optional<DeviceStreamId> capture_stream =
+            GetCurrentThreadGraphCaptureStream();
+        ABSL_PREDICT_FALSE(capture_stream.has_value())) {
+      return CreateCapturedDeferredOp(std::move(params), *capture_stream);
+    }
+  }
+
   TT_ASSIGN_OR_RETURN(
       std::vector<DeviceBufferRef> results,
       DeviceBufferList::CreateDeferred(
@@ -258,13 +327,12 @@ absl::StatusOr<std::vector<DeviceBufferRef>> CreateDeferredDeviceBufferList(
           std::move(params.donated_indices),
           std::move(params.device_assignment)));
 
-  const EagerMode eager_mode = GetEagerMode();
   switch (eager_mode) {
     case EagerMode::kDeferNever:
     case EagerMode::kDeferNeverAndLaunchBlocking:
-      RecordDeferredOpCreated(results[0].device_buffer_list());
-      TT_RETURN_IF_ERROR(DeferNeverDispatch(results, params.op_name, eager_mode,
-                                            params.allow_materialization));
+      TT_RETURN_IF_ERROR(RecordAndDispatchForDeferNever(
+          results[0].device_buffer_list(), params.op_name, eager_mode,
+          params.allow_materialization));
       break;
     case EagerMode::kDeferAndFuse:
       TT_RETURN_IF_ERROR(
@@ -272,7 +340,8 @@ absl::StatusOr<std::vector<DeviceBufferRef>> CreateDeferredDeviceBufferList(
       break;
     case EagerMode::kInternalDeferAll:
       // Record the deferred op, but leave it deferred.
-      RecordDeferredOpCreated(results[0].device_buffer_list());
+      TT_RETURN_IF_ERROR(
+          RecordDeferredOpCreated(results[0].device_buffer_list()));
       break;
     case EagerMode::kInternalCompileFxGraph:
       // Do not record the deferred op.
@@ -282,6 +351,11 @@ absl::StatusOr<std::vector<DeviceBufferRef>> CreateDeferredDeviceBufferList(
 }
 
 absl::Status RunPostponedMaterialization() {
+  // The ops that a thread records while capturing a graph run only when the
+  // graph replays.
+  if (IsCurrentThreadCapturingGraph()) {
+    return absl::OkStatus();
+  }
   const EagerMode eager_mode = GetEagerMode();
   switch (eager_mode) {
     case EagerMode::kDeferNever:
@@ -293,13 +367,11 @@ absl::Status RunPostponedMaterialization() {
                                                /*must_materialize=*/{});
     case EagerMode::kDeferAndFuse: {
       const auto [device_index, stream_id] = GetCurrentDeviceStreamId();
-      if (ResumeRepeatedOpsGraphBreaks(device_index, stream_id)) {
+      if (ResumeRepeatedOpsGraphBreaks(device_index, stream_id,
+                                       GetRepeatedOpsGraphSplitMode())) {
         // Start a background materialization of the current stream; don't
         // wait for it to complete.
-        TT_RETURN_IF_ERROR(
-            EagerlyExecuteStream(device_index, stream_id,
-                                 MaterializationReason::kRepeatedOpDetection,
-                                 GetRepeatedOpsGraphSplitMode()));
+        NotifyMaterializationWorker(device_index, stream_id);
       }
       return absl::OkStatus();
     }

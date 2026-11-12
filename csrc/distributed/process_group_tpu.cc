@@ -182,7 +182,8 @@ absl::StatusOr<xla::Future<void>> FlushAndGetCompletionFuture(
         promise.Set(snapshot.completion_future().Await());
       });
   // The snapshot took the stream's failures; the next sync must report them.
-  internal::MarkStreamActive(stream.device_index, stream.stream_id, future);
+  internal::ReattachStreamCompletionFuture(stream.device_index,
+                                           stream.stream_id, future);
   return future;
 }
 
@@ -307,7 +308,8 @@ class TpuWork : public c10d::Work {
         EventSnapshot snapshot(issuing_stream_->device_index,
                                issuing_stream_->stream_id);
         snapshot.Start(std::move(completion));
-        InsertStreamWait(current.device_index, current.stream_id, snapshot);
+        TT_THROW_IF_ERROR(InsertStreamWait(current.device_index,
+                                           current.stream_id, snapshot));
       }
     }
     c10d::Work::synchronize();
