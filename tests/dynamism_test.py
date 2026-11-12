@@ -1361,6 +1361,101 @@ class DynamismTest(seed_test_utils.RepeatableTest):
     self.assertEqual(act_dynamism_info[0].lower_bound, 2)
     self.assertEqual(act_dynamism_info[0].upper_bound, upper_bound)
 
+  def _assert_svd_close(
+      self,
+      u: torch.Tensor,
+      s: torch.Tensor,
+      vh: torch.Tensor,
+      a_cpu: torch.Tensor,
+      full_matrices: bool,
+      *,
+      rtol: float = 1e-4,
+      atol: float = 1e-4,
+  ) -> None:
+    u_ref, s_ref, vh_ref = torch.linalg.svd(a_cpu, full_matrices=full_matrices)
+    self.assertEqual(u.shape, u_ref.shape)
+    self.assertEqual(s.shape, s_ref.shape)
+    self.assertEqual(vh.shape, vh_ref.shape)
+    utils.assert_close(s, s_ref, rtol=rtol, atol=atol)
+    # `U` and `Vh` have sign ambiguity across backends (and are skipped by
+    # `ops_test`), so check reconstruction and orthonormality instead.
+    k = s.shape[-1]
+    utils.assert_close(
+        u[..., :k] @ torch.diag_embed(s) @ vh[..., :k, :],
+        a_cpu,
+        rtol=rtol,
+        atol=atol,
+    )
+    eye_u = torch.eye(u.shape[-1], dtype=a_cpu.dtype).expand(
+        a_cpu.shape[0], -1, -1
+    )
+    eye_vh = torch.eye(vh.shape[-2], dtype=a_cpu.dtype).expand(
+        a_cpu.shape[0], -1, -1
+    )
+    utils.assert_close(u.mH @ u, eye_u, rtol=rtol, atol=atol)
+    utils.assert_close(vh @ vh.mH, eye_vh, rtol=rtol, atol=atol)
+
+  @parameterized.product(
+      shape=((3, 5, 3), (3, 3, 5)),
+      full_matrices=(True, False),
+      dyn_dim=(0, 1, 2),
+  )
+  def test_linalg_svd_dynamic_dim(self, shape, full_matrices, dyn_dim):
+    a_cpu = torch.randn(*shape, dtype=torch.float32)
+    a_tpu = a_cpu.to(self.device)
+    dynamism.mark_dynamic(a_tpu, dyn_dim, 2, 8)
+
+    u, s, vh = torch.linalg.svd(a_tpu, full_matrices=full_matrices)
+    self._assert_svd_close(u.cpu(), s.cpu(), vh.cpu(), a_cpu, full_matrices)
+
+  @parameterized.product(
+      shape_and_dim=(
+          ((4, 5, 3), (2, 5, 3), 0),
+          ((3, 5, 3), (3, 2, 3), 1),
+          ((3, 3, 5), (3, 3, 2), 2),
+      ),
+      full_matrices=(True, False),
+  )
+  def test_linalg_svd_compiled_dynamic_dim(self, shape_and_dim, full_matrices):
+    shape, small_shape, dyn_dim = shape_and_dim
+
+    def svd_fn(x: torch.Tensor):
+      return torch.linalg.svd(x, full_matrices=full_matrices)
+
+    a_cpu = torch.randn(*shape, dtype=torch.float32)
+    a_tpu = a_cpu.to(self.device)
+    torch._dynamo.mark_dynamic(a_tpu, dyn_dim, min=2, max=8)
+    compiled = torch.compile(svd_fn, backend="tpu", dynamic=None)
+    u, s, vh = compiled(a_tpu)
+    self._assert_svd_close(u.cpu(), s.cpu(), vh.cpu(), a_cpu, full_matrices)
+
+    # A smaller extent reuses the graph compiled for the bounded dim.
+    small_cpu = torch.randn(*small_shape, dtype=torch.float32)
+    with torch._dynamo.config.patch(error_on_recompile=True):
+      u_s, s_s, vh_s = compiled(small_cpu.to(self.device))
+    self._assert_svd_close(
+        u_s.cpu(), s_s.cpu(), vh_s.cpu(), small_cpu, full_matrices
+    )
+
+  @parameterized.parameters(True, False)
+  def test_linalg_svd_float64_deferred_dynamic_dim(self, full_matrices):
+    self.assertEqual(execution_mode.eager_mode, EagerMode.DEFER_AND_FUSE)
+    a_cpu = torch.randn(3, 5, 3, dtype=torch.float64)
+    a_tpu = a_cpu.to(self.device)
+    dynamism.mark_dynamic(a_tpu, 1, 2, 8)
+    # Use a deferred-op tensor so `SvdOut` must inspect the deferred graph to
+    # route away from static-only `SvdF64Out`.
+    deferred = a_tpu + 0.0
+    u, s, vh = torch.linalg.svd(deferred, full_matrices=full_matrices)
+    self._assert_svd_close(
+        u.cpu(), s.cpu(), vh.cpu(), a_cpu, full_matrices, rtol=1e-6, atol=1e-6
+    )
+    if not full_matrices:
+      s_vals = torch.linalg.svdvals(deferred).cpu()
+      utils.assert_close(
+          s_vals, torch.linalg.svdvals(a_cpu), rtol=1e-6, atol=1e-6
+      )
+
   def test_avg_pool_ceil_mode_stride_one_dynamic_spatial(self) -> None:
     def pool_fn(tensor: torch.Tensor) -> torch.Tensor:
       return torch.nn.functional.avg_pool2d(

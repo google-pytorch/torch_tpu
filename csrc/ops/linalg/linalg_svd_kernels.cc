@@ -125,8 +125,12 @@ absl::StatusOr<mlir::MlirOp> BuildMatMulShlo(mlir::MlirOp lhs,
       /*rhs_batching_dimensions=*/batch_dims,
       /*lhs_contracting_dimensions=*/{lhs_rank - 1},
       /*rhs_contracting_dimensions=*/{rhs_rank - 2});
+  const auto precision =
+      mlir::stablehlo::Precision::HIGHEST;  // EXPLICIT_PRECISION_OK=svd
+  const auto precision_config = mlir::stablehlo::PrecisionConfigAttr::get(
+      &lhs.getContext(), {precision, precision});
 
-  return mlir::stablehlo::DotGeneral(lhs, rhs, dot_dims);
+  return mlir::stablehlo::DotGeneral(lhs, rhs, dot_dims, precision_config);
 }
 
 absl::StatusOr<mlir::MlirOp> ConvertToComplexIfNeeded(mlir::MlirOp scalar,
@@ -1369,9 +1373,9 @@ absl::StatusOr<MlirOpResults<3>> BuildSvdStage5FinalizeUv(
   return MlirOpResults<3>{{u_final, s_final, vh_final}};
 }
 
-absl::StatusOr<MlirOpResults<3>> BuildSvdShlo(mlir::MlirOp input,
-                                              bool full_matrices,
-                                              bool compute_uv) {
+absl::StatusOr<MlirOpResults<3>> BuildStaticSvdShlo(mlir::MlirOp input,
+                                                    bool full_matrices,
+                                                    bool compute_uv) {
   const mlir::RankedTensorType input_type = GetTensorTypeOrDie(input);
   const int64_t rank = input_type.getRank();
   const llvm::ArrayRef<int64_t> input_shape = input_type.getShape();
@@ -1412,6 +1416,35 @@ absl::StatusOr<MlirOpResults<3>> BuildSvdShlo(mlir::MlirOp input,
       preprocess_result.u_out_null, transpose_input, input);
 }
 
+absl::StatusOr<MlirOpResults<3>> BuildSvdShlo(mlir::MlirOp input,
+                                              bool full_matrices,
+                                              bool compute_uv) {
+  // `U` and `Vh` are rank-1 `{0}` placeholders when `compute_uv` is false.
+  const MatrixOutputSpec empty_placeholder_spec{
+      .trailing_dims = {MatrixDimKind::kStatic},
+      .batch_mode = MatrixBatchMode::kNoBatchDims};
+  const MatrixOutputSpec u_spec =
+      compute_uv
+          ? MatrixOutputSpec{.trailing_dims = {
+                                 MatrixDimKind::kRows,
+                                 full_matrices ? MatrixDimKind::kRows
+                                               : MatrixDimKind::kMinRowsCols}}
+          : empty_placeholder_spec;
+  const MatrixOutputSpec s_spec{.trailing_dims = {MatrixDimKind::kMinRowsCols}};
+  const MatrixOutputSpec vh_spec =
+      compute_uv
+          ? MatrixOutputSpec{.trailing_dims = {
+                                 full_matrices ? MatrixDimKind::kCols
+                                               : MatrixDimKind::kMinRowsCols,
+                                 MatrixDimKind::kCols}}
+          : empty_placeholder_spec;
+  return RunBatchedMatrixOpAtStaticBounds<3>(
+      input, {u_spec, s_spec, vh_spec},
+      [full_matrices, compute_uv](mlir::MlirOp static_input) {
+        return BuildStaticSvdShlo(static_input, full_matrices, compute_uv);
+      });
+}
+
 enum class SvdMatricesMode {
   kReduced,
   kFull,
@@ -1421,7 +1454,6 @@ enum class SvdUvMode {
   kValuesOnly,
   kComputeUv,
 };
-
 struct SvdOutDims {
   Dimensions u;
   Dimensions s;
@@ -1953,6 +1985,23 @@ absl::Status DispatchSvdSingleModuleOut(
        .op_param_cache_keys = std::move(param_keys)});
 }
 
+// Returns true if `tensor` has symbolic sizes (`torch.compile` dynamic shapes)
+// or if its base buffer (or any upstream deferred input) may have bounded
+// dynamic dimensions, without mutating graph-capture state or materializing.
+bool HasBoundedDynamicInput(const at::Tensor& tensor) {
+  if (!tensor.defined()) {
+    return false;
+  }
+  if (tensor.unsafeGetTensorImpl()->has_symbolic_sizes_strides()) {
+    return true;
+  }
+  if (!IsPrivateUse1Device(tensor) || !tensor.has_storage()) {
+    return false;
+  }
+  const absl::StatusOr<DeviceBufferRef> base = PeekBaseBuffer(tensor);
+  return base.ok() && MayHaveDynamicShapeInDeferredGraph(*base);
+}
+
 absl::Status SvdOut(const at::Tensor& self, const SvdMatricesMode matrices_mode,
                     const SvdUvMode uv_mode, const SvdOutDims& expected_dims,
                     OpParamCacheKeys param_keys, at::Tensor& u, at::Tensor& s,
@@ -1984,12 +2033,15 @@ absl::Status SvdOut(const at::Tensor& self, const SvdMatricesMode matrices_mode,
     return UpcastToComplexDoubleOut(vh_c64, expected_dims.vh, vh);
   }
 
-  // For F64 only, split SVD into smaller cached executables. Without splitting,
-  // F64 compiles all stages into one large HLO module, making compile time the
-  // bottleneck. Splitting cuts peak HLO by ~2.7x and reuses cached core
-  // executables across shapes, while the extra launch overhead is negligible
-  // compared to software-emulated F64 compute.
-  if (self.scalar_type() == at::ScalarType::Double) {
+  // For static F64 only, split SVD into smaller cached executables. Without
+  // splitting, F64 compiles all stages into one large HLO module, making
+  // compile time the bottleneck. Splitting cuts peak HLO by ~2.7x and reuses
+  // cached core executables across shapes, while the extra launch overhead is
+  // negligible compared to software-emulated F64 compute. Bounded-dynamic F64
+  // inputs route through `DispatchSvdSingleModuleOut` so they use
+  // `RunBatchedMatrixOpAtStaticBounds`.
+  if (self.scalar_type() == at::ScalarType::Double &&
+      !HasBoundedDynamicInput(self)) {
     return SvdF64Out(self, matrices_mode, uv_mode, expected_dims, u, s, vh);
   }
 
