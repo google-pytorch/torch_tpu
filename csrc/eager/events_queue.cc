@@ -26,6 +26,7 @@
 #include <iterator>
 #include <memory>
 #include <optional>
+#include <thread>  // NOLINT(build/c++11)
 #include <utility>
 #include <variant>
 #include <vector>
@@ -54,6 +55,8 @@
 #include "csrc/eager/execution_task.h"
 #include "csrc/eager/split_traversal.h"
 #include "csrc/eager/structured_log_buffer.h"
+#include "csrc/eager/traversal.h"
+#include "csrc/eager/traversal_utils.h"
 #include "csrc/ops/op_builder_utils.h"
 #include "csrc/ops/op_names.h"
 #include "csrc/ops/python_context.h"
@@ -316,11 +319,11 @@ class StreamState {
     futures_.clear();
     last_device_output_.reset();
     transfer_blocks_.clear();
-    if (is_capturing_graph_) {
+    if (graph_capture_state_ != GraphCaptureState::kNone) {
       ABSL_LOG(WARNING)
           << "clearing the state of a stream that a graph capture "
              "is in progress on, which ends the capture";
-      SetCapturingGraphLocked(false);
+      EndGraphCaptureLocked();
     }
   }
 
@@ -337,7 +340,6 @@ class StreamState {
   struct DeferredOpEvent {
     static std::optional<DeferredOpEvent> FromDeferredOp(
         const SharedDeviceBufferList& device_buffer_list,
-        CollectiveDataDependency& implied_data_dependency,
         bool compute_hash = false) {
       if (device_buffer_list->is_constant()) {
         // Compiled mode constants and empty tensors are handled specially;
@@ -358,10 +360,7 @@ class StreamState {
                      << device_buffer_list.get() << "("
                      << ToString(deferred_op->op_name()) << ")";
         event.side_effects = device_buffer_list;
-        const bool is_split_before = IsSplitBefore(deferred_op->split_mode());
-        implied_data_dependency =
-            GlobalCollectivesOrder::Get().GetImpliedDataDependency(
-                device_buffer_list, is_split_before);
+        event.is_split_before = IsSplitBefore(deferred_op->split_mode());
       } else {
         ABSL_VLOG(3)
             << "[DeferredOpEvent] Created non-side-effecting event for "
@@ -383,6 +382,7 @@ class StreamState {
     // If neither is valid, that indicates the DeviceBufferList has been freed.
     std::weak_ptr<DeviceBufferList> no_side_effects;
     absl_nullable std::shared_ptr<DeviceBufferList> side_effects;
+    bool is_split_before = false;
 
     // If compute_hash is true, this will contain a minimal hash of the
     // deferred op. This is used for heuristically detecting repeated ops, and
@@ -390,34 +390,127 @@ class StreamState {
     size_t deferred_op_hash = 0;
   };
 
-  void RecordDeferredOpCreated(const SharedDeviceBufferList& device_buffer_list,
-                               const EagerMode eager_mode) {
-    CollectiveDataDependency implied_data_dependency = NoDataDependency{};
-    if (auto event = DeferredOpEvent::FromDeferredOp(device_buffer_list,
-                                                     implied_data_dependency,
-                                                     /*compute_hash=*/false);
-        event.has_value()) {
-      absl::MutexLock lock(mu_);
-      HandleCollectiveDataDependency(implied_data_dependency, eager_mode);
-      deferred_ops_.push_back(std::move(*event));
-    }
-  }
-
-  bool RecordDeferredOpAndDetectRepetition(
+  absl::Status RecordDeferredOpCreated(
       const SharedDeviceBufferList& device_buffer_list,
       const EagerMode eager_mode) {
-    CollectiveDataDependency implied_data_dependency = NoDataDependency{};
-    auto maybe_event = DeferredOpEvent::FromDeferredOp(
-        device_buffer_list, implied_data_dependency, /*compute_hash=*/true);
+    auto event = DeferredOpEvent::FromDeferredOp(device_buffer_list,
+                                                 /*compute_hash=*/false);
+    if (!event.has_value() &&
+        ABSL_PREDICT_TRUE(
+            g_active_graph_captures.load(std::memory_order_acquire) == 0)) {
+      return absl::OkStatus();
+    }
+    absl::MutexLock lock(mu_);
+    if (IsGraphCapturedByAnotherThreadLocked()) {
+      return StreamCapturedByAnotherThreadError();
+    }
+    if (event.has_value()) {
+      RecordCollectiveDataDependencyLocked(*event, eager_mode);
+      deferred_ops_.push_back(std::move(*event));
+    }
+    return absl::OkStatus();
+  }
+
+  absl::Status RecordDeferredOpAndInsertGraphBreak(
+      const SharedDeviceBufferList& device_buffer_list,
+      const MaterializationReason reason, const GraphSplitMode mode,
+      const EagerMode eager_mode) {
+    auto event = DeferredOpEvent::FromDeferredOp(device_buffer_list,
+                                                 /*compute_hash=*/false);
+    absl::MutexLock lock(mu_);
+    if (IsGraphCapturedByAnotherThreadLocked()) {
+      return StreamCapturedByAnotherThreadError();
+    }
+    if (graph_capture_state_ == GraphCaptureState::kActive) {
+      return ActiveGraphCaptureErrorLocked();
+    }
+    std::vector<SharedDeviceBufferList> must_materialize;
+    if (device_buffer_list->is_deferred() &&
+        (!event.has_value() || device_buffer_list->live_data_ptrs() == 0)) {
+      must_materialize.push_back(device_buffer_list);
+    }
+    if (event.has_value()) {
+      RecordCollectiveDataDependencyLocked(*event, eager_mode);
+      deferred_ops_.push_back(std::move(*event));
+    }
+    InsertGraphBreakLocked(std::move(must_materialize), reason, mode,
+                           eager_mode,
+                           /*execution_task=*/std::nullopt);
+    return absl::OkStatus();
+  }
+
+  absl::StatusOr<EventSnapshot> RecordDeferredOpAndRequestSnapshot(
+      const SharedDeviceBufferList& device_buffer_list,
+      const MaterializationReason reason, const GraphSplitMode mode,
+      const EagerMode eager_mode) {
+    auto event = DeferredOpEvent::FromDeferredOp(device_buffer_list,
+                                                 /*compute_hash=*/false);
+    absl::MutexLock lock(mu_);
+    if (IsGraphCapturedByAnotherThreadLocked()) {
+      return StreamCapturedByAnotherThreadError();
+    }
+    if (graph_capture_state_ == GraphCaptureState::kActive) {
+      return ActiveGraphCaptureErrorLocked();
+    }
+    std::vector<SharedDeviceBufferList> must_materialize;
+    if (device_buffer_list->is_deferred() &&
+        (!event.has_value() || device_buffer_list->live_data_ptrs() == 0)) {
+      must_materialize.push_back(device_buffer_list);
+    }
+    if (event.has_value()) {
+      RecordCollectiveDataDependencyLocked(*event, eager_mode);
+      deferred_ops_.push_back(std::move(*event));
+    }
+    return RequestEventSnapshotLocked(
+        device_buffer_list->device_index(), device_buffer_list->stream_id(),
+        std::move(must_materialize), reason, mode, eager_mode);
+  }
+
+  absl::StatusOr<bool> RecordDeferredOpAndDetectRepetition(
+      const SharedDeviceBufferList& device_buffer_list,
+      const RepeatedOpsBreakPolicy break_policy,
+      const std::optional<GraphSplitMode> insert_break_mode,
+      const EagerMode eager_mode) {
+    auto maybe_event = DeferredOpEvent::FromDeferredOp(device_buffer_list,
+                                                       /*compute_hash=*/true);
+    if (!maybe_event.has_value() &&
+        break_policy == RepeatedOpsBreakPolicy::kPreserve &&
+        ABSL_PREDICT_TRUE(
+            g_active_graph_captures.load(std::memory_order_acquire) == 0)) {
+      return false;
+    }
+
+    absl::MutexLock lock(mu_);
+    if (IsGraphCapturedByAnotherThreadLocked()) {
+      return StreamCapturedByAnotherThreadError();
+    }
+    if (break_policy == RepeatedOpsBreakPolicy::kSuspend) {
+      repeated_ops_graph_breaks_suspended_ = true;
+    }
     if (!maybe_event.has_value()) {
       return false;
     }
     auto& event = *maybe_event;
+    RecordCollectiveDataDependencyLocked(event, eager_mode);
     const size_t new_hash = event.deferred_op_hash;
-
-    absl::MutexLock lock(mu_);
-    HandleCollectiveDataDependency(implied_data_dependency, eager_mode);
     deferred_ops_.push_back(std::move(event));
+
+    auto maybe_insert_repeated_ops_break =
+        [this, insert_break_mode, eager_mode]()
+            ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_) {
+              if (graph_capture_state_ == GraphCaptureState::kActive ||
+                  !RequestRepeatedOpsGraphBreakLocked()) {
+                return false;
+              }
+              if (insert_break_mode.has_value()) {
+                InsertGraphBreakLocked(
+                    /*must_materialize=*/{},
+                    MaterializationReason::kRepeatedOpDetection,
+                    *insert_break_mode, eager_mode,
+                    /*execution_task=*/std::nullopt);
+              }
+              return true;
+            };
 
     // Fast path: assume that the last sequence is still repeating.
     // For example, if the last six ops were [A, B, C, A, B, C], check if we're
@@ -429,7 +522,7 @@ class StreamState {
       case StreamState::CheckLastRepeatedSequenceResult::kRepetitionComplete:
         // We expected to see [A, B, C] and just completed [A, B, C];
         // materialize C to take advantage of the already compiled loop region.
-        return RequestRepeatedOpsGraphBreakLocked();
+        return maybe_insert_repeated_ops_break();
       case StreamState::CheckLastRepeatedSequenceResult::kPatternBreak:
         // We expected to see [A, B, C] but just saw op D.
         // Reset and scan for a new repeated pattern.
@@ -441,7 +534,7 @@ class StreamState {
     if (repetition_length == 0) {
       // The deferred op queue does not end with a repeated sequence within
       // the min/max sequence length range. No early materializations here.
-      return {};
+      return false;
     }
 
     // The last `repetition_length` ops have been repeated at least twice.
@@ -450,34 +543,134 @@ class StreamState {
 
     // Get the last node of each loop of the repeated sequence, and the last
     // node in the non-looping prefix (if any).
-    return RequestRepeatedOpsGraphBreakLocked();
+    return maybe_insert_repeated_ops_break();
   }
 
-  void SuspendRepeatedOpsGraphBreaks() {
+  bool ResumeRepeatedOpsGraphBreaks(
+      const std::optional<GraphSplitMode> insert_break_mode,
+      const EagerMode eager_mode) {
     absl::MutexLock lock(mu_);
-    repeated_ops_graph_breaks_suspended_ = true;
-  }
-
-  bool ResumeRepeatedOpsGraphBreaks() {
-    absl::MutexLock lock(mu_);
+    if (IsGraphCapturedByAnotherThreadLocked()) {
+      return false;
+    }
     repeated_ops_graph_breaks_suspended_ = false;
-    return std::exchange(repeated_ops_graph_break_requested_, false);
+    const bool break_requested =
+        std::exchange(repeated_ops_graph_break_requested_, false);
+    if (!break_requested ||
+        graph_capture_state_ == GraphCaptureState::kActive) {
+      return false;
+    }
+    if (insert_break_mode.has_value()) {
+      InsertGraphBreakLocked(/*must_materialize=*/{},
+                             MaterializationReason::kRepeatedOpDetection,
+                             *insert_break_mode, eager_mode,
+                             /*execution_task=*/std::nullopt);
+    }
+    return true;
   }
 
-  void InsertGraphBreak(std::vector<SharedDeviceBufferList> must_materialize,
-                        MaterializationReason reason, GraphSplitMode mode,
-                        EagerMode eager_mode) {
+  absl::Status InsertGraphBreak(
+      std::vector<SharedDeviceBufferList> must_materialize,
+      MaterializationReason reason, GraphSplitMode mode, EagerMode eager_mode) {
     absl::MutexLock lock(mu_);
+    if (IsGraphCapturedByAnotherThreadLocked()) {
+      return StreamCapturedByAnotherThreadError();
+    }
+    if (graph_capture_state_ == GraphCaptureState::kActive) {
+      return ActiveGraphCaptureErrorLocked();
+    }
     InsertGraphBreakLocked(std::move(must_materialize), reason, mode,
                            eager_mode,
                            /*execution_task=*/std::nullopt);
+    return absl::OkStatus();
   }
 
-  EventSnapshot RequestEventSnapshot(
+  absl::StatusOr<bool> InsertGraphBreakIfNotCapturedByAnotherThread(
+      std::vector<SharedDeviceBufferList> must_materialize,
+      MaterializationReason reason, GraphSplitMode mode, EagerMode eager_mode) {
+    absl::MutexLock lock(mu_);
+    if (IsGraphCapturedByAnotherThreadLocked()) {
+      return false;
+    }
+    if (graph_capture_state_ == GraphCaptureState::kActive) {
+      return ActiveGraphCaptureErrorLocked();
+    }
+    InsertGraphBreakLocked(std::move(must_materialize), reason, mode,
+                           eager_mode,
+                           /*execution_task=*/std::nullopt);
+    return true;
+  }
+
+  // Queues `must_materialize` on this stream if no capture is active, or
+  // returns `must_materialize` unqueued when another thread owns a capture on
+  // this stream and every node is a pre-capture constant op so the caller can
+  // queue them on the default stream instead.
+  absl::StatusOr<std::optional<std::vector<SharedDeviceBufferList>>>
+  TryInsertMaterializeGraphBreak(
+      std::vector<SharedDeviceBufferList> must_materialize,
+      MaterializationReason reason, GraphSplitMode mode, EagerMode eager_mode)
+      ABSL_LOCKS_EXCLUDED(mu_) {
+    absl::MutexLock lock(mu_);
+    if (IsGraphCapturedByAnotherThreadLocked()) {
+      for (const SharedDeviceBufferList& node : must_materialize) {
+        if (node != nullptr &&
+            IsDeferredNodeOfAnotherThreadGraphCaptureLocked(*node)) {
+          return TensorAccessedByGraphCaptureError();
+        }
+      }
+      return std::move(must_materialize);
+    }
+    ABSL_CHECK(  // CRASH_OK=MaterializeSpan rejects current-thread capture
+        graph_capture_state_ == GraphCaptureState::kNone)
+        << "MaterializeSpan reached a stream owned by current-thread capture."
+           " This is a TorchTPU bug.";
+    InsertGraphBreakLocked(std::move(must_materialize), reason, mode,
+                           eager_mode, /*execution_task=*/std::nullopt);
+    return std::optional<std::vector<SharedDeviceBufferList>>();
+  }
+  absl::StatusOr<EventSnapshot> RequestEventSnapshot(
       c10::DeviceIndex device_index, c10::StreamId stream_id,
       std::vector<SharedDeviceBufferList> must_materialize,
       MaterializationReason reason, GraphSplitMode mode, EagerMode eager_mode) {
     absl::MutexLock lock(mu_);
+    if (IsGraphCapturedByAnotherThreadLocked()) {
+      return TT_ERROR(error::kFailedPrecondition)
+             << "cannot synchronize a stream that another thread is capturing "
+                "a graph on";
+    }
+    return RequestEventSnapshotLocked(device_index, stream_id,
+                                      std::move(must_materialize), reason, mode,
+                                      eager_mode);
+  }
+
+  std::optional<EventSnapshot> RequestEventSnapshotIfNotCapturedByAnotherThread(
+      c10::DeviceIndex device_index, c10::StreamId stream_id,
+      std::vector<SharedDeviceBufferList> must_materialize,
+      MaterializationReason reason, GraphSplitMode mode, EagerMode eager_mode)
+      ABSL_LOCKS_EXCLUDED(mu_) {
+    absl::MutexLock lock(mu_);
+    if (IsGraphCapturedByAnotherThreadLocked()) {
+      return std::nullopt;
+    }
+    return RequestEventSnapshotLocked(device_index, stream_id,
+                                      std::move(must_materialize), reason, mode,
+                                      eager_mode);
+  }
+
+  std::variant<EventSnapshot, std::vector<SharedDeviceBufferList>>
+  RequestEventSnapshotIfNotActivelyCapturedByAnotherThread(
+      c10::DeviceIndex device_index, c10::StreamId stream_id,
+      std::vector<SharedDeviceBufferList> must_materialize,
+      MaterializationReason reason, GraphSplitMode mode, EagerMode eager_mode)
+      ABSL_LOCKS_EXCLUDED(mu_) {
+    absl::MutexLock lock(mu_);
+    // Skip streams where another thread is actively recording graph ops;
+    // streams in `kReserved` are still flushing pre-capture eager work and
+    // must be synchronized by device-wide syncs.
+    if (graph_capture_state_ == GraphCaptureState::kActive &&
+        graph_capture_owner_ != std::this_thread::get_id()) {
+      return std::move(must_materialize);
+    }
     return RequestEventSnapshotLocked(device_index, stream_id,
                                       std::move(must_materialize), reason, mode,
                                       eager_mode);
@@ -529,28 +722,147 @@ class StreamState {
     return {std::move(ready_work_items), std::move(blocked_after)};
   }
 
-  // Records that a graph capture begins on this stream. Returns false, and
-  // records nothing, if a graph capture is already in progress on it.
-  [[nodiscard]] bool TryBeginGraphCapture() ABSL_LOCKS_EXCLUDED(mu_) {
+  // Records that the current thread reserves this stream to capture a graph on
+  // it, and owns the capture. Returns false, and records nothing, if a graph
+  // capture is already in progress on this stream.
+  [[nodiscard]] bool TryReserveGraphCapture() ABSL_LOCKS_EXCLUDED(mu_) {
     absl::MutexLock lock(mu_);
-    if (is_capturing_graph_) {
+    if (graph_capture_state_ != GraphCaptureState::kNone) {
       return false;
     }
-    SetCapturingGraphLocked(true);
+    graph_capture_owner_ = std::this_thread::get_id();
+    SetGraphCaptureStateLocked(GraphCaptureState::kReserved);
     return true;
+  }
+
+  // Records that the graph capture that the current thread reserved this stream
+  // for begins, and returns the unique ID of the capture session.
+  uint64_t ActivateGraphCapture() ABSL_LOCKS_EXCLUDED(mu_) {
+    static ABSL_CONST_INIT std::atomic<uint64_t> next_capture_id{1};
+    absl::MutexLock lock(mu_);
+    ABSL_CHECK(  // CRASH_OK=only TpuGraphImpl activates the captures it
+                 // reserved
+        graph_capture_state_ == GraphCaptureState::kReserved &&
+        graph_capture_owner_ == std::this_thread::get_id())
+        << "Cannot activate graph capture on an unreserved or unowned stream. "
+           "This is a TorchTPU bug.";
+    graph_capture_start_creation_index_ = DeviceBufferList::NextCreationIndex();
+    graph_capture_id_ = next_capture_id.fetch_add(1, std::memory_order_relaxed);
+    SetGraphCaptureStateLocked(GraphCaptureState::kActive);
+    return graph_capture_id_;
   }
 
   // Records that the graph capture in progress on this stream, if any, has
   // ended.
   void EndGraphCapture() ABSL_LOCKS_EXCLUDED(mu_) {
     absl::MutexLock lock(mu_);
-    SetCapturingGraphLocked(false);
+    EndGraphCaptureLocked();
   }
 
-  // Returns whether a graph capture is in progress on this stream.
+  // Drops captured deferred ops and ends the graph capture if `capture_id`
+  // is still the capture in progress on this stream. Returns true if it
+  // matched and ended.
+  bool AbortGraphCaptureIfId(const uint64_t capture_id)
+      ABSL_LOCKS_EXCLUDED(mu_) {
+    std::vector<SharedDeviceBufferList> dropped_ops;
+    {
+      absl::MutexLock lock(mu_);
+      if (graph_capture_state_ == GraphCaptureState::kNone ||
+          graph_capture_id_ != capture_id) {
+        return false;
+      }
+      dropped_ops = ExtractDeferredOpsLocked();
+      EndGraphCaptureLocked();
+    }
+    return true;
+  }
+
+  // Returns whether a graph capture is in progress on this stream, including a
+  // capture that an error invalidated.
   [[nodiscard]] bool IsCapturingGraph() ABSL_LOCKS_EXCLUDED(mu_) {
     absl::MutexLock lock(mu_);
-    return is_capturing_graph_;
+    return graph_capture_state_ == GraphCaptureState::kActive;
+  }
+
+  // Returns whether the current thread owns the graph capture in progress on
+  // this stream.
+  [[nodiscard]] bool IsGraphCapturedByCurrentThread() ABSL_LOCKS_EXCLUDED(mu_) {
+    absl::MutexLock lock(mu_);
+    return graph_capture_state_ == GraphCaptureState::kActive &&
+           graph_capture_owner_ == std::this_thread::get_id();
+  }
+
+  // Returns whether a thread other than the current one reserved this stream
+  // for a graph capture, or is capturing a graph on it.
+  [[nodiscard]] bool IsGraphCapturedByAnotherThread() ABSL_LOCKS_EXCLUDED(mu_) {
+    absl::MutexLock lock(mu_);
+    return IsGraphCapturedByAnotherThreadLocked();
+  }
+
+  // Returns whether `node` (on this stream) belongs to a graph capture owned by
+  // a thread other than the current one.
+  [[nodiscard]] bool IsDeferredNodeOfAnotherThreadGraphCapture(
+      const DeviceBufferList& node) ABSL_LOCKS_EXCLUDED(mu_) {
+    absl::MutexLock lock(mu_);
+    return IsDeferredNodeOfAnotherThreadGraphCaptureLocked(node);
+  }
+
+  // Records that the thread that owns the graph capture in progress on this
+  // stream exits, if it is the current thread. Then no thread owns the capture.
+  void MarkGraphCaptureOwnerExited() ABSL_LOCKS_EXCLUDED(mu_) {
+    absl::MutexLock lock(mu_);
+    if (graph_capture_state_ != GraphCaptureState::kNone &&
+        graph_capture_owner_ == std::this_thread::get_id()) {
+      graph_capture_owner_exited_ = true;
+      // A thread created later can get the id of the exited thread.
+      graph_capture_owner_ = std::thread::id();
+    }
+  }
+
+  // Returns whether the thread that owns the graph capture in progress on this
+  // stream exited.
+  [[nodiscard]] bool HasGraphCaptureOwnerExited() ABSL_LOCKS_EXCLUDED(mu_) {
+    absl::MutexLock lock(mu_);
+    return graph_capture_state_ != GraphCaptureState::kNone &&
+           graph_capture_owner_exited_;
+  }
+  // Records `error` as the reason why the graph capture in progress on this
+  // stream failed, unless an earlier error did. Does nothing if no graph
+  // capture is in progress on this stream.
+  void InvalidateGraphCapture(absl::Status error) ABSL_LOCKS_EXCLUDED(mu_) {
+    ABSL_DCHECK(!error.ok());
+    absl::MutexLock lock(mu_);
+    if (graph_capture_state_ == GraphCaptureState::kActive &&
+        graph_capture_error_.ok()) {
+      graph_capture_error_ = std::move(error);
+    }
+  }
+
+  // Like InvalidateGraphCapture(), except it invalidates only if `capture_id`
+  // matches the capture in progress on this stream.
+  void InvalidateGraphCaptureIfId(const uint64_t capture_id, absl::Status error)
+      ABSL_LOCKS_EXCLUDED(mu_) {
+    ABSL_DCHECK(!error.ok());
+    absl::MutexLock lock(mu_);
+    if (graph_capture_state_ == GraphCaptureState::kActive &&
+        graph_capture_id_ == capture_id && graph_capture_error_.ok()) {
+      graph_capture_error_ = std::move(error);
+    }
+  }
+
+  // Returns the error that invalidated the graph capture in progress on this
+  // stream, or OK.
+  absl::Status GraphCaptureError() ABSL_LOCKS_EXCLUDED(mu_) {
+    absl::MutexLock lock(mu_);
+    return graph_capture_error_;
+  }
+
+  // Removes the deferred ops recorded on this stream, and returns those that
+  // are still alive in recording order.
+  std::vector<SharedDeviceBufferList> ExtractDeferredOps()
+      ABSL_LOCKS_EXCLUDED(mu_) {
+    absl::MutexLock lock(mu_);
+    return ExtractDeferredOpsLocked();
   }
 
   // Returns the core pinning mode of this events queue.
@@ -578,6 +890,9 @@ class StreamState {
     std::vector<xla::Future<void>> transfer_blocks;
     {
       absl::MutexLock lock(mu_);
+      if (IsGraphCapturedByAnotherThreadLocked()) {
+        return StreamCapturedByAnotherThreadError();
+      }
       PruneCompletedFutures(transfer_blocks_);
       transfer_blocks = transfer_blocks_;
       futures_.push_back(std::move(error_map_future));
@@ -604,24 +919,44 @@ class StreamState {
     return device_buffer_ref;
   }
 
-  void ScheduleDeviceToHostTransfer(DeviceToHostTransfer transfer) {
-    // Copy the transfer-blocking futures so that the transfer start can start
-    // without holding the mutex.
-    std::vector<xla::Future<void>> transfer_blocks;
-    {
-      absl::MutexLock lock(mu_);
-      PruneCompletedFutures(transfer_blocks_);
-      transfer_blocks = transfer_blocks_;
-    }
-    xla::Future<void> transfer_future = transfer.RunAfter(transfer_blocks);
-    {
-      absl::MutexLock lock(mu_);
-      futures_.push_back(std::move(transfer_future));
-    }
+  absl::Status ScheduleDeviceToHostTransfer(DeviceToHostTransfer transfer) {
+    TT_RETURN_IF_ERROR(
+        ScheduleDeviceToHostTransferImpl(std::move(transfer), std::nullopt)
+            .status());
+    return absl::OkStatus();
   }
 
-  void InsertStreamWait(EventSnapshot snapshot, EagerMode eager_mode) {
+  absl::StatusOr<DeviceToHostTransferSnapshot>
+  ScheduleDeviceToHostTransferAndRecordSnapshot(
+      const c10::DeviceIndex device_index, const c10::StreamId stream_id,
+      DeviceToHostTransfer transfer,
+      std::vector<SharedDeviceBufferList> must_materialize,
+      const MaterializationReason reason, const GraphSplitMode mode,
+      const EagerMode eager_mode) {
+    TT_ASSIGN_OR_RETURN(
+        std::optional<DeviceToHostTransferSnapshot> result,
+        ScheduleDeviceToHostTransferImpl(
+            std::move(transfer),
+            D2HSnapshotRequest{.device_index = device_index,
+                               .stream_id = stream_id,
+                               .must_materialize = std::move(must_materialize),
+                               .reason = reason,
+                               .mode = mode,
+                               .eager_mode = eager_mode}));
+    return std::move(*result);
+  }
+
+  absl::Status InsertStreamWait(EventSnapshot snapshot,
+                                const EagerMode eager_mode) {
     absl::MutexLock lock(mu_);
+    if (IsGraphCapturedByAnotherThreadLocked()) {
+      return TT_ERROR(error::kFailedPrecondition)
+             << "cannot make a stream wait on an event while another thread is "
+                "capturing a graph on the stream";
+    }
+    if (graph_capture_state_ == GraphCaptureState::kActive) {
+      return ActiveGraphCaptureErrorLocked();
+    }
     xla::Future<void> snapshot_ok_callback = snapshot.OkCallback();
     // The next event will not be ready until the awaited snapshot is ready.
     futures_.push_back(snapshot_ok_callback);  // intentional copy
@@ -643,27 +978,33 @@ class StreamState {
                            graph_split_mode, eager_mode,
                            /*execution_task=*/std::nullopt);
     work_queue_.push_back(std::move(snapshot));
+    return absl::OkStatus();
   }
 
-  void MarkActive(std::vector<xla::Future<void>>&& new_futures) {
-    if (new_futures.empty()) {
-      return;
-    }
+  [[nodiscard]] absl::Status MarkActive(xla::Future<void> future) {
     absl::MutexLock lock(mu_);
-    if (futures_.size() + new_futures.size() > futures_.capacity()) {
-      PruneCompletedFutures(futures_);
+    if (IsGraphCapturedByAnotherThreadLocked()) {
+      return StreamCapturedByAnotherThreadError();
     }
-    futures_.insert(futures_.end(),
-                    std::make_move_iterator(new_futures.begin()),
-                    std::make_move_iterator(new_futures.end()));
+    AppendActiveFutureLocked(std::move(future));
+    return absl::OkStatus();
   }
 
-  void RecordCompiledExecutionTask(ExecutionTask&& execution_task,
-                                   EagerMode eager_mode) {
+  void ReattachCompletionFuture(xla::Future<void> future) {
     absl::MutexLock lock(mu_);
-    (void)InsertGraphBreakLocked(
+    AppendActiveFutureLocked(std::move(future));
+  }
+
+  absl::Status RecordCompiledExecutionTask(ExecutionTask&& execution_task,
+                                           EagerMode eager_mode) {
+    absl::MutexLock lock(mu_);
+    if (IsGraphCapturedByAnotherThreadLocked()) {
+      return StreamCapturedByAnotherThreadError();
+    }
+    InsertGraphBreakLocked(
         /*must_materialize=*/{}, MaterializationReason::kCompileModeExecution,
         GraphSplitMode::kSplitGraph, eager_mode, std::move(execution_task));
+    return absl::OkStatus();
   }
 
   void WriteBackMaterializationFutures(
@@ -696,15 +1037,80 @@ class StreamState {
   }
 
  private:
-  // Sets whether a graph capture is in progress on this stream, and keeps the
-  // number of streams that a graph capture is in progress on up to date.
-  void SetCapturingGraphLocked(const bool is_capturing)
+  // The state of graph capture on a stream.
+  enum class GraphCaptureState {
+    // No graph capture is reserved or in progress on the stream.
+    kNone,
+    // A thread reserved the stream to capture a graph on it, and flushes the
+    // work recorded on the stream before the capture begins.
+    kReserved,
+    // A graph capture is in progress on the stream, including a capture that an
+    // error invalidated (see `graph_capture_error_`).
+    kActive,
+  };
+
+  // Sets the state of graph capture on this stream, and keeps the number of
+  // streams reserved for or capturing a graph up to date.
+  void SetGraphCaptureStateLocked(const GraphCaptureState state)
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_) {
-    if (is_capturing != is_capturing_graph_) {
-      is_capturing_graph_ = is_capturing;
-      g_active_graph_captures.fetch_add(is_capturing ? 1 : -1,
+    const bool was_in_progress =
+        graph_capture_state_ != GraphCaptureState::kNone;
+    const bool in_progress = state != GraphCaptureState::kNone;
+    graph_capture_state_ = state;
+    if (in_progress != was_in_progress) {
+      g_active_graph_captures.fetch_add(in_progress ? 1 : -1,
                                         std::memory_order_acq_rel);
     }
+  }
+
+  // Ends the graph capture in progress on this stream, if any.
+  void EndGraphCaptureLocked() ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_) {
+    SetGraphCaptureStateLocked(GraphCaptureState::kNone);
+    graph_capture_owner_ = std::thread::id();
+    graph_capture_owner_exited_ = false;
+    graph_capture_error_ = absl::OkStatus();
+    graph_capture_start_creation_index_ = 0;
+    graph_capture_id_ = 0;
+  }
+
+  std::vector<SharedDeviceBufferList> ExtractDeferredOpsLocked()
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_) {
+    std::vector<SharedDeviceBufferList> deferred_ops;
+    deferred_ops.reserve(deferred_ops_.size());
+    for (const DeferredOpEvent& deferred_op_event : deferred_ops_) {
+      absl_nullable std::shared_ptr<DeviceBufferList> deferred_op =
+          deferred_op_event.lock();
+      if (deferred_op != nullptr) {
+        deferred_ops.push_back(std::move(deferred_op));
+      }
+    }
+    deferred_ops_.clear();
+    repetition_i_ = 0;
+    repeated_ops_graph_breaks_suspended_ = false;
+    repeated_ops_graph_break_requested_ = false;
+    return deferred_ops;
+  }
+
+  [[nodiscard]] bool IsGraphCapturedByAnotherThreadLocked() const
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_) {
+    return graph_capture_state_ != GraphCaptureState::kNone &&
+           graph_capture_owner_ != std::this_thread::get_id();
+  }
+
+  [[nodiscard]] bool IsDeferredNodeOfAnotherThreadGraphCaptureLocked(
+      const DeviceBufferList& node) const ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_) {
+    if (!IsGraphCapturedByAnotherThreadLocked()) {
+      return false;
+    }
+    // Constant ops (e.g. `torch.empty`) are omitted from `deferred_ops_`, so
+    // pre-capture constant buffers remain deferred after `capture_begin()`
+    // flushes the stream. Only constant buffers created after capture became
+    // active belong to the capture.
+    if (node.is_constant()) {
+      return graph_capture_state_ == GraphCaptureState::kActive &&
+             node.creation_index() >= graph_capture_start_creation_index_;
+    }
+    return true;
   }
 
   // Result of CheckLastRepeatedSequence, representing the relationship of the
@@ -861,6 +1267,84 @@ class StreamState {
     return new_snapshot;
   }
 
+  struct D2HSnapshotRequest {
+    c10::DeviceIndex device_index;
+    c10::StreamId stream_id;
+    std::vector<SharedDeviceBufferList> must_materialize;
+    MaterializationReason reason;
+    GraphSplitMode mode;
+    EagerMode eager_mode;
+  };
+
+  absl::Status ActiveGraphCaptureErrorLocked()
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_) {
+    // The deferred ops recorded on a stream that a graph capture is in
+    // progress on belong to the captured graph, so they must not run.
+    absl::Status error = TT_ERROR(  // ERROR_COV_INFEASIBLE=callers raise first
+                             error::kFailedPrecondition)
+                         << "cannot run the operations of a stream while "
+                            "capturing a graph on it";
+    if (graph_capture_owner_ == std::this_thread::get_id() &&
+        graph_capture_error_.ok()) {
+      graph_capture_error_ = error;
+    }
+    return error;
+  }
+
+  void AppendActiveFutureLocked(xla::Future<void> future)
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_) {
+    if (futures_.size() == futures_.capacity()) {
+      PruneCompletedFutures(futures_);
+    }
+    futures_.push_back(std::move(future));
+  }
+
+  absl::StatusOr<std::optional<DeviceToHostTransferSnapshot>>
+  ScheduleDeviceToHostTransferImpl(
+      DeviceToHostTransfer transfer,
+      std::optional<D2HSnapshotRequest> snapshot_request) {
+    // Reserve the completion future on the stream before starting `transfer` so
+    // a concurrent stream sync or graph capture awaits `dest_ptr` writes
+    // without holding `mu_` across `RunAfter`.
+    auto [transfer_done_promise, transfer_done_future] =
+        xla::MakePromise<void>();
+    std::optional<xla::Future<void>> caller_transfer_future;
+    if (snapshot_request.has_value()) {
+      caller_transfer_future = transfer_done_future;
+    }
+    std::vector<xla::Future<void>> transfer_blocks;
+    std::optional<EventSnapshot> snapshot;
+    {
+      absl::MutexLock lock(mu_);
+      if (IsGraphCapturedByAnotherThreadLocked()) {
+        return StreamCapturedByAnotherThreadError();
+      }
+      PruneCompletedFutures(transfer_blocks_);
+      transfer_blocks = transfer_blocks_;
+      futures_.push_back(std::move(transfer_done_future));
+      if (snapshot_request.has_value()) {
+        snapshot.emplace(RequestEventSnapshotLocked(
+            snapshot_request->device_index, snapshot_request->stream_id,
+            std::move(snapshot_request->must_materialize),
+            snapshot_request->reason, snapshot_request->mode,
+            snapshot_request->eager_mode));
+      }
+    }
+    xla::Future<void> transfer_future = transfer.RunAfter(transfer_blocks);
+    transfer_future.OnReady(
+        [transfer_done_promise =
+             std::move(transfer_done_promise)](absl::Status status) mutable {
+          transfer_done_promise.Set(std::move(status));
+        });
+    if (!snapshot.has_value()) {
+      return std::nullopt;
+    }
+    return DeviceToHostTransferSnapshot{
+        .snapshot = std::move(*snapshot),
+        .transfer_future = std::move(*caller_transfer_future),
+    };
+  }
+
   absl::Mutex mu_;
   std::vector<xla::Future<void>> futures_ ABSL_GUARDED_BY(mu_);
   std::optional<DeviceBufferRef> last_device_output_ ABSL_GUARDED_BY(mu_);
@@ -893,9 +1377,19 @@ class StreamState {
     }
   }
 
-  void HandleCollectiveDataDependency(CollectiveDataDependency& dependency,
-                                      const EagerMode eager_mode)
+  void RecordCollectiveDataDependencyLocked(const DeferredOpEvent& event,
+                                            const EagerMode eager_mode)
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_) {
+    // Captured ops do not materialize or execute during capture, so registering
+    // them in GlobalCollectivesOrder would leave an unresolved dependency
+    // future and could trigger InsertGraphBreakLocked on captured ops.
+    if (event.side_effects == nullptr ||
+        graph_capture_state_ == GraphCaptureState::kActive) {
+      return;
+    }
+    CollectiveDataDependency dependency =
+        GlobalCollectivesOrder::Get().GetImpliedDataDependency(
+            event.side_effects, event.is_split_before);
     if (auto* graph_break =
             std::get_if<GraphBreakThenDataDependency>(&dependency)) {
       GraphSplitMode graph_split_mode =
@@ -921,7 +1415,7 @@ class StreamState {
   int64_t repetition_i_ = 0;
 
   // Whether graph breaks requested by the repeated ops heuristic are suspended
-  // (see SuspendRepeatedOpsGraphBreaks).
+  // (see RepeatedOpsBreakPolicy::kSuspend).
   bool repeated_ops_graph_breaks_suspended_ ABSL_GUARDED_BY(mu_) = false;
   // Whether the repeated ops heuristic requested a graph break while graph
   // breaks were suspended.
@@ -929,7 +1423,26 @@ class StreamState {
 
   std::atomic<CorePinningMode> core_pinning_mode_ = CorePinningMode::kUnpinned;
 
-  bool is_capturing_graph_ ABSL_GUARDED_BY(mu_) = false;
+  GraphCaptureState graph_capture_state_ ABSL_GUARDED_BY(mu_) =
+      GraphCaptureState::kNone;
+  // The OS/C++ thread that owns the graph capture in progress on this stream.
+  // Keyed by `std::thread::id` rather than a Python-thread context
+  // (`c10::ThreadLocalDebugInfo` or `PyThreadState`) so that C++ worker-pool
+  // threads do not inherit single-threaded capture ownership, GIL-free C++
+  // callers work, and C++ `thread_local` destructors can still match the owner
+  // after `PyThreadState` teardown; backward passes still run on this thread
+  // because capture disables autograd multithreading.
+  std::thread::id graph_capture_owner_ ABSL_GUARDED_BY(mu_);
+  // Whether the thread that owns the graph capture in progress on this stream
+  // exited.
+  bool graph_capture_owner_exited_ ABSL_GUARDED_BY(mu_) = false;
+  // The error that invalidated the graph capture in progress on this stream.
+  absl::Status graph_capture_error_ ABSL_GUARDED_BY(mu_);
+  // The global DeviceBufferList creation index when the active graph capture
+  // began on this stream.
+  uint64_t graph_capture_start_creation_index_ ABSL_GUARDED_BY(mu_) = 0;
+  // Unique ID identifying the active capture session on this stream.
+  uint64_t graph_capture_id_ ABSL_GUARDED_BY(mu_) = 0;
 };
 StreamState::CheckLastRepeatedSequenceResult
 StreamState::CheckLastRepeatedSequence(size_t new_hash)
@@ -1167,42 +1680,42 @@ StreamState* absl_nonnull GetStreamFor(
 }  // namespace
 
 namespace internal {
-namespace {
-void MarkStreamActive(c10::DeviceIndex device_index, int64_t stream_id,
-                      std::vector<xla::Future<void>>&& new_futures) {
-  GetOrCreateStreamState(device_index, stream_id)
-      ->MarkActive(std::move(new_futures));
-}
-}  // namespace
 
-void MarkStreamActive(c10::DeviceIndex device_index, int64_t stream_id,
-                      xla::Future<void> future) {
-  std::vector<xla::Future<void>> futures;
-  futures.reserve(1);
-  futures.push_back(std::move(future));
-  MarkStreamActive(device_index, stream_id, std::move(futures));
+absl::Status MarkStreamActive(c10::DeviceIndex device_index,
+                              c10::StreamId stream_id,
+                              xla::Future<void> future) {
+  return GetOrCreateStreamState(device_index, stream_id)
+      ->MarkActive(std::move(future));
+}
+
+void ReattachStreamCompletionFuture(c10::DeviceIndex device_index,
+                                    c10::StreamId stream_id,
+                                    xla::Future<void> future) {
+  GetOrCreateStreamState(device_index, stream_id)
+      ->ReattachCompletionFuture(std::move(future));
 }
 
 }  // namespace internal
 
-void RecordDeferredOpCreated(const SharedDeviceBufferList& device_buffer_list) {
+absl::Status RecordDeferredOpCreated(
+    const SharedDeviceBufferList& device_buffer_list) {
   const EagerMode eager_mode = GetEagerMode();
   if (eager_mode == EagerMode::kInternalCompileFxGraph) {
     // In FX trace mode, nothing happens on device, so we don't add anything to
     // any stream.
-    return;
+    return absl::OkStatus();
   }
-  GetStreamFor(device_buffer_list)
+  return GetStreamFor(device_buffer_list)
       ->RecordDeferredOpCreated(device_buffer_list, eager_mode);
 }
 
-void RecordCompiledExecutionTask(ExecutionTask&& execution_task,
-                                 c10::DeviceIndex device_index,
-                                 c10::StreamId stream_id,
-                                 EagerMode eager_mode) {
+absl::Status RecordCompiledExecutionTask(ExecutionTask&& execution_task,
+                                         c10::DeviceIndex device_index,
+                                         c10::StreamId stream_id,
+                                         EagerMode eager_mode) {
   ABSL_CHECK_NE(  // CRASH_OK=Must exit trace before executing
       eager_mode, EagerMode::kInternalCompileFxGraph);
-  GetOrCreateStreamState(device_index, stream_id)
+  return GetOrCreateStreamState(device_index, stream_id)
       ->RecordCompiledExecutionTask(std::move(execution_task), eager_mode);
 }
 
@@ -1227,20 +1740,37 @@ absl::StatusOr<DeviceBufferRef> ScheduleHostToDeviceTransfer(
       ->ScheduleHostToDeviceTransfer(std::move(host_to_device_transfer));
 }
 
-void ScheduleDeviceToHostTransfer(
+absl::Status ScheduleDeviceToHostTransfer(
     DeviceToHostTransfer device_to_host_transfer) {
   const auto [device_index, stream_id] = GetCurrentDeviceStreamId();
-  GetOrCreateStreamState(device_index, stream_id)
+  return GetOrCreateStreamState(device_index, stream_id)
       ->ScheduleDeviceToHostTransfer(std::move(device_to_host_transfer));
 }
 
-void InsertStreamWait(c10::DeviceIndex device_index, c10::StreamId stream_id,
-                      EventSnapshot snapshot) {
+absl::StatusOr<DeviceToHostTransferSnapshot>
+ScheduleDeviceToHostTransferAndRecordSnapshot(
+    DeviceToHostTransfer device_to_host_transfer,
+    std::vector<SharedDeviceBufferList> must_materialize,
+    const MaterializationReason reason, const GraphSplitMode mode) {
+  const EagerMode eager_mode = GetEagerMode();
+  ABSL_CHECK_NE(  // CRASH_OK=Must exit FX trace before D2H transfer
+      eager_mode, EagerMode::kInternalCompileFxGraph)
+      << "Must exit FX trace before scheduling D2H transfer. This is a "
+         "TorchTPU bug.";
+  const auto [device_index, stream_id] = GetCurrentDeviceStreamId();
+  return GetOrCreateStreamState(device_index, stream_id)
+      ->ScheduleDeviceToHostTransferAndRecordSnapshot(
+          device_index, stream_id, std::move(device_to_host_transfer),
+          std::move(must_materialize), reason, mode, eager_mode);
+}
+
+absl::Status InsertStreamWait(c10::DeviceIndex device_index,
+                              c10::StreamId stream_id, EventSnapshot snapshot) {
   const auto eager_mode = GetEagerMode();
   if (eager_mode == EagerMode::kInternalCompileFxGraph) {
-    return;
+    return absl::OkStatus();
   }
-  GetOrCreateStreamState(device_index, stream_id)
+  return GetOrCreateStreamState(device_index, stream_id)
       ->InsertStreamWait(std::move(snapshot), eager_mode);
 }
 
@@ -1256,7 +1786,8 @@ std::vector<EventSnapshot> RecordDeviceSnapshots(
   }
   auto device_streams = GetDeviceStreamStates(device_index);
   std::vector<EventSnapshot> snapshots;
-  snapshots.reserve(device_streams.size());
+  snapshots.reserve(device_streams.size() + 1);
+  std::vector<SharedDeviceBufferList> rerouted_constants;
   for (c10::StreamId stream_id = 0; stream_id < device_streams.size();
        ++stream_id) {
     auto* stream_state = device_streams[stream_id];
@@ -1267,25 +1798,71 @@ std::vector<EventSnapshot> RecordDeviceSnapshots(
         stream_must_materialize.push_back(std::move(node));
       }
     }
-    snapshots.push_back(stream_state->RequestEventSnapshot(
-        device_index, stream_id, std::move(stream_must_materialize), reason,
-        mode, eager_mode));
+    // The deferred ops on a stream that another thread captures a graph on
+    // belong to the graph, so they must not run; pre-capture constant ops have
+    // no stream dependencies and reroute to the default stream instead.
+    std::variant<EventSnapshot, std::vector<SharedDeviceBufferList>> result =
+        stream_state->RequestEventSnapshotIfNotActivelyCapturedByAnotherThread(
+            device_index, stream_id, std::move(stream_must_materialize), reason,
+            mode, eager_mode);
+    if (auto* snapshot = std::get_if<EventSnapshot>(&result)) {
+      snapshots.push_back(std::move(*snapshot));
+    } else {
+      for (SharedDeviceBufferList& node :
+           std::get<std::vector<SharedDeviceBufferList>>(result)) {
+        if (node != nullptr && node->is_constant()) {
+          rerouted_constants.push_back(std::move(node));
+        }
+      }
+    }
+  }
+  if (!rerouted_constants.empty()) {
+    absl::StatusOr<EventSnapshot> default_snapshot =
+        GetOrCreateStreamState(device_index, /*stream_id=*/0)
+            ->RequestEventSnapshot(device_index, /*stream_id=*/0,
+                                   std::move(rerouted_constants), reason, mode,
+                                   eager_mode);
+    ABSL_CHECK_OK(default_snapshot);  // CRASH_OK=stream 0 cannot be captured
+    snapshots.push_back(*std::move(default_snapshot));
   }
   return snapshots;
 }
+
+namespace {
+
+absl::StatusOr<EagerMode> GetEagerModeForEventSnapshot() {
+  const EagerMode eager_mode = GetEagerMode();
+  TT_RET_CHECK(eager_mode != EagerMode::kInternalCompileFxGraph,
+               error::kInvalidArgument)
+      << "cannot record EventSnapshot during an FX trace";
+  return eager_mode;
+}
+
+}  // namespace
 
 absl::StatusOr<EventSnapshot> EventSnapshot::Record(
     c10::DeviceIndex device_index, c10::StreamId stream_id,
     std::vector<SharedDeviceBufferList> must_materialize,
     MaterializationReason reason, GraphSplitMode mode) {
-  auto eager_mode = GetEagerMode();
-  TT_RET_CHECK(eager_mode != EagerMode::kInternalCompileFxGraph,
-               error::kInvalidArgument)
-      << "cannot record EventSnapshot during an FX trace";
+  TT_ASSIGN_OR_RETURN(const EagerMode eager_mode,
+                      GetEagerModeForEventSnapshot());
   return GetOrCreateStreamState(device_index, stream_id)
       ->RequestEventSnapshot(device_index, stream_id,
                              std::move(must_materialize), reason, mode,
                              eager_mode);
+}
+
+absl::StatusOr<std::optional<EventSnapshot>>
+EventSnapshot::RecordIfNotCapturedByAnotherThread(
+    c10::DeviceIndex device_index, c10::StreamId stream_id,
+    std::vector<SharedDeviceBufferList> must_materialize,
+    MaterializationReason reason, GraphSplitMode mode) {
+  TT_ASSIGN_OR_RETURN(const EagerMode eager_mode,
+                      GetEagerModeForEventSnapshot());
+  return GetOrCreateStreamState(device_index, stream_id)
+      ->RequestEventSnapshotIfNotCapturedByAnotherThread(
+          device_index, stream_id, std::move(must_materialize), reason, mode,
+          eager_mode);
 }
 
 EventSnapshot::State::State() {
@@ -1372,8 +1949,10 @@ void SetCorePinningMode(c10::DeviceIndex device_index, c10::StreamId stream_id,
   GetOrCreateStreamState(device_index, stream_id)->SetCorePinningMode(pinned);
 }
 
-bool RecordDeferredOpAndDetectRepetition(
-    const SharedDeviceBufferList& device_buffer_list) {
+absl::StatusOr<bool> RecordDeferredOpAndDetectRepetition(
+    const SharedDeviceBufferList& device_buffer_list,
+    const RepeatedOpsBreakPolicy break_policy,
+    const std::optional<GraphSplitMode> insert_break_mode) {
   const EagerMode eager_mode = GetEagerMode();
   if (eager_mode == EagerMode::kInternalCompileFxGraph) {
     // In FX trace mode, nothing happens on device, so we don't add anything to
@@ -1381,18 +1960,45 @@ bool RecordDeferredOpAndDetectRepetition(
     return false;
   }
   return GetStreamFor(device_buffer_list)
-      ->RecordDeferredOpAndDetectRepetition(device_buffer_list, eager_mode);
+      ->RecordDeferredOpAndDetectRepetition(device_buffer_list, break_policy,
+                                            insert_break_mode, eager_mode);
 }
 
-void SuspendRepeatedOpsGraphBreaks(
-    const SharedDeviceBufferList& device_buffer_list) {
-  GetStreamFor(device_buffer_list)->SuspendRepeatedOpsGraphBreaks();
+absl::Status RecordDeferredOpAndInsertGraphBreak(
+    const SharedDeviceBufferList& device_buffer_list,
+    const MaterializationReason reason, const GraphSplitMode mode) {
+  const EagerMode eager_mode = GetEagerMode();
+  ABSL_CHECK_NE(  // CRASH_OK=Must exit FX trace before inserting graph break
+      eager_mode, EagerMode::kInternalCompileFxGraph)
+      << "Must exit FX trace before inserting graph break. This is a "
+         "TorchTPU bug.";
+  return GetStreamFor(device_buffer_list)
+      ->RecordDeferredOpAndInsertGraphBreak(device_buffer_list, reason, mode,
+                                            eager_mode);
 }
 
-bool ResumeRepeatedOpsGraphBreaks(c10::DeviceIndex device_index,
-                                  c10::StreamId stream_id) {
+absl::StatusOr<EventSnapshot> RecordDeferredOpAndRequestSnapshot(
+    const SharedDeviceBufferList& device_buffer_list,
+    const MaterializationReason reason, const GraphSplitMode mode) {
+  const EagerMode eager_mode = GetEagerMode();
+  ABSL_CHECK_NE(  // CRASH_OK=Must exit FX trace before requesting snapshot
+      eager_mode, EagerMode::kInternalCompileFxGraph)
+      << "Must exit FX trace before requesting snapshot. This is a "
+         "TorchTPU bug.";
+  return GetStreamFor(device_buffer_list)
+      ->RecordDeferredOpAndRequestSnapshot(device_buffer_list, reason, mode,
+                                           eager_mode);
+}
+
+bool ResumeRepeatedOpsGraphBreaks(
+    c10::DeviceIndex device_index, c10::StreamId stream_id,
+    const std::optional<GraphSplitMode> insert_break_mode) {
+  const EagerMode eager_mode = GetEagerMode();
+  if (eager_mode == EagerMode::kInternalCompileFxGraph) {
+    return false;
+  }
   return GetOrCreateStreamState(device_index, stream_id)
-      ->ResumeRepeatedOpsGraphBreaks();
+      ->ResumeRepeatedOpsGraphBreaks(insert_break_mode, eager_mode);
 }
 
 void ResetRepeatedOpsHeuristicState() {
@@ -1413,10 +2019,9 @@ CompilationMode GetCompilationMode(EagerMode eager_mode) {
   };
 }
 
-absl::Status InsertGraphBreak(
-    c10::DeviceIndex device_index, c10::StreamId stream_id,
-    std::vector<SharedDeviceBufferList> must_materialize,
-    MaterializationReason reason, GraphSplitMode mode) {
+namespace {
+
+absl::StatusOr<EagerMode> GetEagerModeForGraphBreak() {
   const EagerMode eager_mode = GetEagerMode();
   if (eager_mode == EagerMode::kInternalCompileFxGraph) {
     return TT_ERROR(error::kFailedPrecondition)
@@ -1424,19 +2029,67 @@ absl::Status InsertGraphBreak(
               "ops must have graph breaks inserted in the FX graph before "
               "tracing";
   }
-  GetOrCreateStreamState(device_index, stream_id)
-      ->InsertGraphBreak(std::move(must_materialize), reason, mode, eager_mode);
-  return absl::OkStatus();
+  return eager_mode;
 }
 
-bool TryBeginStreamGraphCapture(const c10::DeviceIndex device_index,
-                                const c10::StreamId stream_id) {
+}  // namespace
+
+absl::Status InsertGraphBreak(
+    c10::DeviceIndex device_index, c10::StreamId stream_id,
+    std::vector<SharedDeviceBufferList> must_materialize,
+    MaterializationReason reason, GraphSplitMode mode) {
+  TT_ASSIGN_OR_RETURN(const EagerMode eager_mode, GetEagerModeForGraphBreak());
+  return GetOrCreateStreamState(device_index, stream_id)
+      ->InsertGraphBreak(std::move(must_materialize), reason, mode, eager_mode);
+}
+
+absl::StatusOr<bool> InsertGraphBreakIfNotCapturedByAnotherThread(
+    c10::DeviceIndex device_index, c10::StreamId stream_id,
+    std::vector<SharedDeviceBufferList> must_materialize,
+    MaterializationReason reason, GraphSplitMode mode) {
+  TT_ASSIGN_OR_RETURN(const EagerMode eager_mode, GetEagerModeForGraphBreak());
+  return GetOrCreateStreamState(device_index, stream_id)
+      ->InsertGraphBreakIfNotCapturedByAnotherThread(
+          std::move(must_materialize), reason, mode, eager_mode);
+}
+
+absl::StatusOr<c10::StreamId> InsertMaterializeGraphBreak(
+    c10::DeviceIndex device_index, c10::StreamId stream_id,
+    std::vector<SharedDeviceBufferList> must_materialize,
+    MaterializationReason reason, GraphSplitMode mode) {
+  const EagerMode eager_mode = GetEagerMode();
+  if (eager_mode == EagerMode::kInternalCompileFxGraph) {
+    TT_RETURN_IF_ERROR(InsertGraphBreak(
+        device_index, stream_id, std::move(must_materialize), reason, mode));
+    return stream_id;
+  }
+  TT_ASSIGN_OR_RETURN(
+      std::optional<std::vector<SharedDeviceBufferList>> rerouted,
+      GetOrCreateStreamState(device_index, stream_id)
+          ->TryInsertMaterializeGraphBreak(std::move(must_materialize), reason,
+                                           mode, eager_mode));
+  if (rerouted.has_value()) {
+    TT_RETURN_IF_ERROR(
+        GetOrCreateStreamState(device_index, /*stream_id=*/0)
+            ->InsertGraphBreak(std::move(*rerouted), reason, mode, eager_mode));
+    return c10::StreamId{0};
+  }
+  return stream_id;
+}
+bool TryReserveStreamGraphCapture(const c10::DeviceIndex device_index,
+                                  const c10::StreamId stream_id) {
   // Like on CUDA, the default stream (stream 0) cannot be captured.
   if (device_index < 0 || device_index >= kMaxTorchDevices || stream_id <= 0) {
     return false;
   }
   return GetOrCreateStreamState(device_index, stream_id)
-      ->TryBeginGraphCapture();
+      ->TryReserveGraphCapture();
+}
+
+uint64_t ActivateStreamGraphCapture(const c10::DeviceIndex device_index,
+                                    const c10::StreamId stream_id) {
+  return GetOrCreateStreamState(device_index, stream_id)
+      ->ActivateGraphCapture();
 }
 
 void EndStreamGraphCapture(const c10::DeviceIndex device_index,
@@ -1448,6 +2101,14 @@ void EndStreamGraphCapture(const c10::DeviceIndex device_index,
   }
 }
 
+bool AbortStreamGraphCaptureIfId(const c10::DeviceIndex device_index,
+                                 const c10::StreamId stream_id,
+                                 const uint64_t capture_id) {
+  StreamState* const stream_state = FindStreamState(device_index, stream_id);
+  return stream_state != nullptr &&
+         stream_state->AbortGraphCaptureIfId(capture_id);
+}
+
 bool IsStreamCapturing(const c10::DeviceIndex device_index,
                        const c10::StreamId stream_id) {
   if (ABSL_PREDICT_TRUE(
@@ -1456,6 +2117,119 @@ bool IsStreamCapturing(const c10::DeviceIndex device_index,
   }
   StreamState* const stream_state = FindStreamState(device_index, stream_id);
   return stream_state != nullptr && stream_state->IsCapturingGraph();
+}
+
+bool IsStreamCapturedByCurrentThread(const c10::DeviceIndex device_index,
+                                     const c10::StreamId stream_id) {
+  if (ABSL_PREDICT_TRUE(
+          g_active_graph_captures.load(std::memory_order_acquire) == 0)) {
+    return false;
+  }
+  StreamState* const stream_state = FindStreamState(device_index, stream_id);
+  return stream_state != nullptr &&
+         stream_state->IsGraphCapturedByCurrentThread();
+}
+
+bool IsStreamCapturedByAnotherThread(const c10::DeviceIndex device_index,
+                                     const c10::StreamId stream_id) {
+  // The default stream cannot be captured.
+  if (ABSL_PREDICT_TRUE(
+          g_active_graph_captures.load(std::memory_order_acquire) == 0 ||
+          stream_id == 0)) {
+    return false;
+  }
+  StreamState* const stream_state = FindStreamState(device_index, stream_id);
+  return stream_state != nullptr &&
+         stream_state->IsGraphCapturedByAnotherThread();
+}
+
+absl::Status StreamCapturedByAnotherThreadError() {
+  return TT_ERROR(error::kFailedPrecondition)
+         << "cannot run operations on a stream that another thread is "
+            "capturing a graph on";
+}
+
+void MarkStreamGraphCaptureOwnerExited(const c10::DeviceIndex device_index,
+                                       const c10::StreamId stream_id) {
+  if (StreamState* const stream_state =
+          FindStreamState(device_index, stream_id);
+      stream_state != nullptr) {
+    stream_state->MarkGraphCaptureOwnerExited();
+  }
+}
+
+bool HasStreamGraphCaptureOwnerExited(const c10::DeviceIndex device_index,
+                                      const c10::StreamId stream_id) {
+  StreamState* const stream_state = FindStreamState(device_index, stream_id);
+  return stream_state != nullptr && stream_state->HasGraphCaptureOwnerExited();
+}
+
+void InvalidateStreamGraphCapture(const c10::DeviceIndex device_index,
+                                  const c10::StreamId stream_id,
+                                  absl::Status error) {
+  if (StreamState* const stream_state =
+          FindStreamState(device_index, stream_id);
+      stream_state != nullptr) {
+    stream_state->InvalidateGraphCapture(std::move(error));
+  }
+}
+
+void InvalidateStreamGraphCaptureIfId(const c10::DeviceIndex device_index,
+                                      const c10::StreamId stream_id,
+                                      const uint64_t capture_id,
+                                      absl::Status error) {
+  if (StreamState* const stream_state =
+          FindStreamState(device_index, stream_id);
+      stream_state != nullptr) {
+    stream_state->InvalidateGraphCaptureIfId(capture_id, std::move(error));
+  }
+}
+
+absl::Status GetStreamGraphCaptureError(const c10::DeviceIndex device_index,
+                                        const c10::StreamId stream_id) {
+  StreamState* const stream_state = FindStreamState(device_index, stream_id);
+  return stream_state != nullptr ? stream_state->GraphCaptureError()
+                                 : absl::OkStatus();
+}
+
+std::vector<absl_nonnull std::unique_ptr<Traversal>> ExtractCapturedTraversals(
+    const c10::DeviceIndex device_index, const c10::StreamId stream_id,
+    absl::Span<const SharedDeviceBufferList> must_materialize) {
+  StreamState* const stream_state =
+      GetOrCreateStreamState(device_index, stream_id);
+  std::vector<SharedDeviceBufferList> must_execute =
+      stream_state->ExtractDeferredOps();
+  if (must_execute.empty() && must_materialize.empty()) {
+    return {};
+  }
+  return PrepareTraversals(
+      std::move(must_execute), must_materialize,
+      PrepareTraversalsOptions{
+          .graph_split_mode = GraphSplitMode::kFullGraph,
+          .core_pinning_mode = stream_state->core_pinning_mode(),
+          .skinny_sparse_core_offload_mode = GetSkinnySparseCoreOffloadMode(),
+      });
+}
+
+absl::Status TensorAccessedByGraphCaptureError() {
+  return TT_ERROR(error::kFailedPrecondition)
+         << "cannot use a tensor accessed by a graph capture in progress";
+}
+
+bool IsDeferredNodeOfAnotherThreadGraphCapture(const DeviceBufferList& node) {
+  if (!node.is_deferred()) {
+    return false;
+  }
+  const c10::StreamId stream_id = node.stream_id();
+  if (ABSL_PREDICT_TRUE(
+          g_active_graph_captures.load(std::memory_order_acquire) == 0 ||
+          stream_id == 0)) {
+    return false;
+  }
+  StreamState* const stream_state =
+      FindStreamState(node.device_index(), stream_id);
+  return stream_state != nullptr &&
+         stream_state->IsDeferredNodeOfAnotherThreadGraphCapture(node);
 }
 
 void WriteBackMaterializationFutures(

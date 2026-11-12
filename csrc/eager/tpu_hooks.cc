@@ -52,10 +52,12 @@
 #include "csrc/eager/device_buffer_utils.h"
 #include "csrc/eager/device_gen_impl.h"
 #include "csrc/eager/events_queue.h"
+#include "csrc/eager/graph_capture_state.h"
 #include "csrc/eager/host_allocator.h"
 #include "csrc/eager/materialize.h"
 #include "csrc/eager/structured_log_buffer.h"
 #include "csrc/eager/tensor_to_buffer.h"
+#include "csrc/eager/tpu_graph.h"
 #include "csrc/ops/macros/kernel.h"
 #include "csrc/ops/op_names.h"
 #include "csrc/pjrt/pjrt_state.h"
@@ -289,6 +291,7 @@ c10::Stream TpuDeviceGuardImpl::GetNewStream(c10::Device d,
 
 c10::Stream TpuDeviceGuardImpl::ExchangeStream(c10::Stream s) const {
   ValidateDevice(s.device());
+  MaybeEndOrphanedGraphCaptures();
   c10::StreamId old_stream_id =
       ExchangeCurrentStreamId(s.device_index(), s.id());
   if (s.id() == old_stream_id) {
@@ -296,34 +299,71 @@ c10::Stream TpuDeviceGuardImpl::ExchangeStream(c10::Stream s) const {
     return s;
   }
 
-  if (GetBooleanEnvOnce<kTorchTpuInternalBlockOnStreamExitEnvVar>().value_or(
-          true)) {
-    // Defensively block the calling thread until all deferred ops on the old
-    // stream have started execution. This ensures that any distributed
-    // collectives issued by the calling thread will be executed in the exact
-    // order as they were issued, even if they are on different streams.
-    //
-    // Normally this is not necessary in eager mode; collectives have waits
-    // inserted automatically (see GlobalCollectivesOrder in events_queue.cc).
-    // But it can be enabled for safety at the cost of performance for users
-    // with both compiled collectives and multiple uncoordinated streams.
-    TT_ASSIGN_OR_THROW(EventSnapshot snapshot,
-                       MaterializeStream(s.device_index(), old_stream_id,
-                                         MaterializationReason::kExplicitSync));
-    TT_THROW_IF_ERROR(snapshot.BlockUntilStarted());
-    // Because we're dropping this snapshot without returning it to the user,
-    // any errors would be lost if we only chained the OkCallback. To ensure all
-    // errors are raised correctly we inject the full completion future into
-    // the stream so errors are picked up by the next snapshot.
-    internal::MarkStreamActive(s.device_index(), old_stream_id,
-                               snapshot.completion_future());
-  } else {
-    // Exiting a stream context acts as a natural graph break; this ensures that
-    // the work created on the old stream will eventually be executed.
-    TT_THROW_IF_ERROR(EagerlyExecuteStream(
-        s.device_index(), old_stream_id, MaterializationReason::kExplicitSync));
+  // Explanation: CUDA users expect that work on a stream begins as soon as
+  // the op or transfer is called.
+  //
+  // Strictly speaking, anything which depends on the completion of another
+  // stream should use syncs or waits, to avoid reading uninitialized data
+  // (on CUDA) or crashing due to unresolved dependencies (on TPU).
+  //
+  // In practice though, users may not be this defensive and assume that work on
+  // stream that was started sufficiently long ago has completed. In TorchTPU's
+  // DeferAndFuse mode, work on a stream can remain deferred indefinitely until
+  // something forces it to materialize.
+  //
+  // Defensively materializing on exiting a stream means that any cross-stream
+  // dependencies after this point will have the ability to await the result,
+  // even without an explicit wait or sync.
+  //
+  // Additionally, we block until materialization starts to prevent a race:
+  //   - Op X is dispatched on stream 1, and a MaterializeStream is queued on 1
+  //   - Op Y is dispatched on stream 2, and a MaterializeStream is queued on 2
+  //   - Op Z, which depends on Y, is dispatched on stream 1, and another
+  //     MaterializeStream is queued on 1
+  //   - The MaterializationWorker wakes up, and sees that stream 1 needs to
+  //     be materialized. It attempts to materialize both X and Z, but fails,
+  //     because Z depends on Y, which has not yet been started.
+  // By blocking on the exit from stream 2 until Y's materialization is queued,
+  // Z's materialization cannot race its inputs, even if Y hasn't finished.
+  //
+  // A thread that captures a graph switches streams without materializing:
+  // the deferred ops on the capture stream belong to the graph, so they must
+  // not run, and the thread cannot issue operations on other streams. Likewise,
+  // other threads leave the stream that a thread captures a graph on without
+  // materializing it.
+  if (!IsCurrentThreadCapturingGraph()) {
+    if (GetBooleanEnvOnce<kTorchTpuInternalBlockOnStreamExitEnvVar>().value_or(
+            true)) {
+      // Defensively block the calling thread until all deferred ops on the old
+      // stream have started execution. This ensures that any distributed
+      // collectives issued by the calling thread will be executed in the exact
+      // order as they were issued, even if they are on different streams.
+      //
+      // Normally this is not necessary in eager mode; collectives have waits
+      // inserted automatically (see GlobalCollectivesOrder in events_queue.cc).
+      // But it can be enabled for safety at the cost of performance for users
+      // with both compiled collectives and multiple uncoordinated streams.
+      TT_ASSIGN_OR_THROW(std::optional<EventSnapshot> snapshot,
+                         MaterializeStreamIfNotCapturedByAnotherThread(
+                             s.device_index(), old_stream_id,
+                             MaterializationReason::kExplicitSync));
+      if (snapshot.has_value()) {
+        TT_THROW_IF_ERROR(snapshot->BlockUntilStarted());
+        // Because we're dropping this snapshot without returning it to the
+        // user, any errors would be lost if we only chained the OkCallback. To
+        // ensure all errors are raised correctly we inject the full completion
+        // future into the stream so errors are picked up by the next snapshot.
+        internal::ReattachStreamCompletionFuture(
+            s.device_index(), old_stream_id, snapshot->completion_future());
+      }
+    } else {
+      // Exiting a stream context acts as a natural graph break; this ensures
+      // that the work created on the old stream will eventually be executed.
+      TT_THROW_IF_ERROR(EagerlyExecuteStreamIfNotCapturedByAnotherThread(
+          s.device_index(), old_stream_id,
+          MaterializationReason::kExplicitSync));
+    }
   }
-
   return c10::Stream(c10::Stream::UNSAFE, s.device(), old_stream_id);
 }
 
@@ -364,19 +404,19 @@ c10::Stream TpuDeviceGuardImpl::GetDefaultStream(c10::Device d) const {
 void TpuDeviceGuardImpl::Record(void** event, const c10::Stream& stream,
                                 const c10::DeviceIndex device_index,
                                 const c10::EventFlag flag) const {
-  if (*event != nullptr) {
-    this->destroyEvent(*event, device_index);
-  }
   TT_ASSIGN_OR_THROW(EventSnapshot snapshot,
                      MaterializeStream(stream.device_index(), stream.id(),
                                        MaterializationReason::kExplicitSync));
+  if (*event != nullptr) {
+    this->destroyEvent(*event, device_index);
+  }
   *event = new EventSnapshot(std::move(snapshot));
 }
 void TpuDeviceGuardImpl::Block(void* event, const c10::Stream& stream) const {
+  MaybeEndOrphanedGraphCaptures();
   EventSnapshot* snapshot = reinterpret_cast<EventSnapshot*>(event);
-  c10::DeviceIndex device_index = stream.device_index();
-  c10::StreamId stream_id = stream.id();
-  InsertStreamWait(device_index, stream_id, *snapshot);
+  TT_THROW_IF_ERROR(
+      InsertStreamWait(stream.device_index(), stream.id(), *snapshot));
 }
 
 bool TpuDeviceGuardImpl::QueryEvent(void* event) const {
@@ -385,6 +425,11 @@ bool TpuDeviceGuardImpl::QueryEvent(void* event) const {
   return ready;
 }
 bool TpuDeviceGuardImpl::QueryStream(const c10::Stream& stream) const {
+  MaybeEndOrphanedGraphCaptures();
+  TT_CHECK_THROW(
+      !IsStreamCapturedByAnotherThread(stream.device_index(), stream.id()),
+      error::kFailedPrecondition)
+      << "cannot query a stream that another thread is capturing a graph on";
   TT_WARN_ONCE(WarningCategory::kTorchTpu, "queryStream not yet implemented.");
   return true;
 }
@@ -433,8 +478,11 @@ double TpuDeviceGuardImpl::ElapsedTime(
 }
 
 bool TpuDeviceGuardImpl::IsStreamCapturing(const c10::Stream& stream) const {
-  // A pure query: unlike the other methods, this does not validate the device,
-  // so that querying any stream neither raises nor initializes the runtime.
+  // Unlike the other methods, this does not validate the device, so that
+  // querying any stream neither raises nor initializes the runtime. It ends the
+  // orphaned graph captures that the current thread can end first, so that the
+  // stream of such a capture stops capturing once its owner thread exited.
+  MaybeEndOrphanedGraphCaptures();
   return torch_tpu::IsStreamCapturing(stream.device_index(), stream.id());
 }
 
@@ -482,6 +530,8 @@ struct TORCH_API TpuHooksInterface : public at::PrivateUse1HooksInterface {
         (IgnoreInCacheKey(storage, "Doesn't affect SHLO"),
          IgnoreInCacheKey(new_bytes, "Doesn't affect SHLO")),
         {
+          TT_THROW_IF_ERROR(
+              ValidateStorageResizableDuringGraphCapture(storage));
           const size_t current_bytes = storage.nbytes();
           TT_ASSIGN_OR_THROW(const DeviceBufferRef old_buffer_ref,
                              GetBaseBuffer(storage));
@@ -502,7 +552,7 @@ struct TORCH_API TpuHooksInterface : public at::PrivateUse1HooksInterface {
                 CreateEmptyDeviceBufferRef({new_numel}, element_type));
             c10::DataPtr data_ptr =
                 MakeDataPtr(std::move(buffer_ref), storage.device().index());
-            storage.set_data_ptr(std::move(data_ptr));
+            ReplaceStorageDataPtr(storage, std::move(data_ptr));
             storage.set_nbytes(new_bytes);
             return;
           }
@@ -535,7 +585,7 @@ struct TORCH_API TpuHooksInterface : public at::PrivateUse1HooksInterface {
           new_tensor.copy_(
               dummy_tensor.slice(/*dim=*/0, /*start=*/0, /*end=*/new_numel));
           // Transfers the new tensor's storage pointer to the original storage.
-          storage.set_data_ptr(new_tensor.storage().set_data_ptr({}));
+          ReplaceStorageDataPtr(storage, new_tensor.storage().set_data_ptr({}));
           storage.set_nbytes(new_bytes);
         });
   }
@@ -560,6 +610,7 @@ at::PrivateUse1HooksInterface* GetTpuHooks() {
 
 absl::Status AddTpuHooks() {
   at::RegisterPrivateUse1HooksInterface(GetTpuHooks());
+  RegisterTpuGraphImpl();
 
   return absl::OkStatus();
 }
