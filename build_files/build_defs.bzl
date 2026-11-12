@@ -23,6 +23,13 @@ load(
     "use_pywrap_rules",
 )
 load("//bazel:supported_python_versions.bzl", "DEFAULT_PYTHON_VERSION", "SUPPORTED_PYTHON_VERSIONS")
+load(
+    "//build_files:accelerator_specification_internal.bzl",
+    "OSS_TPU_RUNNER_CHIPS",
+    "TPU_GENERATION_PREFERENCES",
+    "TPU_MODEL_TO_GENERATION",
+    "specification_error",
+)
 load("//build_files:rbe.bzl", "add_rbe_exec_properties", "has_rbe_pool", "select_rbe_shard_count")
 load(
     "//build_files:tpu_tags.bzl",
@@ -31,7 +38,11 @@ load(
     "required_tpu_chip_count",
 )
 load("//shims/build_cleaner:build_defs.bzl", "register_extension_info")
-load("//shims/build_files:build_defs.bzl", "process_accelerator_tags")
+load(
+    "//shims/build_files:build_defs.bzl",
+    "get_target_placements",
+    "process_accelerator_tags",
+)
 load("//shims/build_files:torch_version.bzl", "is_backend_dep", "reset_torch_config")
 load("//shims/py_platform_test:py_platform_test.bzl", "py_platform_test")
 load("//shims/py_rules:py_library.bzl", "py_library")
@@ -67,17 +78,6 @@ _TORCH_TPU_COPTS = [
     # We must explicitly enable them for TorchTPU headers.
     "--no-system-header-prefix=third_party/py/torch_tpu/",
 ]
-
-# The default ranking of which hardware generations to prioritize when automatically
-# assigning an OSS presubmit runner to a test.
-TPU_GENERATION_PREFERENCES = ["v5", "v7", "v6"]
-
-# Number of TPU chips available on a single OSS CI runner VM per generation.
-OSS_TPU_RUNNER_CHIPS = {
-    "v5": 8,
-    "v6": 8,
-    "v7": 4,
-}
 
 # What an exclusive OSS TPU test asks for in its `resources:tpu` tag. It locks
 # every chip on its runner, so it asks for the biggest runner. On a smaller
@@ -377,7 +377,8 @@ def _check_and_adjust_test_tags(
         nonightly_oss,
         oss_presubmit_tpu_generation,
         tags,
-        shard_count = None):
+        shard_count = None,
+        target_placement = None):
     """Validates and adjusts the test tags and calculates build test requirements.
 
     Args:
@@ -414,6 +415,9 @@ def _check_and_adjust_test_tags(
             test on in OSS presubmit.
         tags: The tags to add to the test.
         shard_count: Optional integer specifying the number of test shards.
+        target_placement: Optional target placement from `get_target_placements()`, for a test
+            that uses `compatible_accelerators`. The workflows that it does not run in are skipped,
+            and its TPU model gives the TPU generation in OSS.
 
     Returns:
         A struct with fields:
@@ -534,6 +538,21 @@ def _check_and_adjust_test_tags(
             # nopresubmit test green.
             skip_local = True
 
+    # Skip the workflows that `run_on` leaves the accelerator target out of.
+    skip_postsubmit_oss = False
+    if target_placement != None:
+        if not target_placement.presubmit:
+            if "nopresubmit" not in tags:
+                tags.append("nopresubmit")
+
+            # As with the `nopresubmit` parameter, skip local runs. Not in OSS, where "manual"
+            # also skips postsubmit.
+            if not is_oss:
+                skip_local = True
+        if is_oss and not target_placement.nightly and "nonightly" not in tags:
+            tags.append("nonightly")
+        skip_postsubmit_oss = is_oss and not target_placement.postsubmit
+
     # Add a companion _build_test, unless nobuild is set, for tests that would otherwise not be
     # built: notap and nopresubmit tests internally, and notest/nonightly/nopresubmit/ops-test
     # tests in OSS. Internally, this makes sure that e.g. strict deps, visibility and build-action
@@ -544,8 +563,19 @@ def _check_and_adjust_test_tags(
     create_build_test = False
     build_test_tags = []
     if is_oss:
-        # Only nopresubmit_oss (not nopresubmit) generates a build_test in OSS.
-        create_build_test = ("notest" in tags or "nonightly" in tags or nopresubmit_oss != None or "ops-test" in tags) and "nobuild" not in tags
+        # Only nopresubmit_oss (not nopresubmit) generates a build_test in OSS, and so does an
+        # accelerator target with the same schedule: no presubmit, but postsubmit.
+        skips_presubmit_only = nopresubmit_oss != None or (
+            target_placement != None and
+            not target_placement.presubmit and
+            target_placement.postsubmit
+        )
+        create_build_test = (
+            "notest" in tags or
+            "nonightly" in tags or
+            skips_presubmit_only or
+            "ops-test" in tags
+        ) and "nobuild" not in tags
     else:
         skip_presubmit = "notap" in tags or "nopresubmit" in tags  # NOTAP_OK=for implementing notap logic
         create_build_test = skip_presubmit and "nobuild" not in tags
@@ -568,6 +598,8 @@ def _check_and_adjust_test_tags(
                 tag not in _BUILD_TEST_EXCLUDED_TAGS and
                 not tag.startswith("cpu:") and
                 not _is_tpu_tag(tag) and
+                not tag.startswith("fails-on-tpu-") and
+                not tag.startswith("ok-to-wait-for-") and
                 not tag.startswith("requires-gpu") and
                 not tag.startswith("requires-accel-")
             )
@@ -594,6 +626,9 @@ def _check_and_adjust_test_tags(
         # This tag causes the test to be skipped when a user runs
         # `blaze test //src/torch_tpu/...`.
         tags.append("manual")
+    elif skip_postsubmit_oss:
+        # OSS postsubmit runs `bazel test //...`, which leaves out "manual" targets.
+        tags.append("manual")
 
     if "oss_ready_cpu" in tags or "oss_ready_tpu" in tags:
         fail("The 'oss_ready_cpu' and 'oss_ready_tpu' tags no longer have any " +
@@ -608,7 +643,10 @@ def _check_and_adjust_test_tags(
 
     tpu_generation = None
     if is_oss:
-        if oss_presubmit_tpu_generation != None:
+        if target_placement != None:
+            tpu_generation = TPU_MODEL_TO_GENERATION[target_placement.model]
+            tags.append("presubmit-" + tpu_generation)
+        elif oss_presubmit_tpu_generation != None:
             if type(oss_presubmit_tpu_generation) != "dict" or "generation" not in oss_presubmit_tpu_generation or "reason" not in oss_presubmit_tpu_generation:
                 fail("oss_presubmit_tpu_generation must be a dict generated by tpu_gen().")
             if not oss_presubmit_tpu_generation["reason"]:
@@ -675,7 +713,8 @@ def check_and_adjust_test_tags_for_testing(
         nonightly_oss = None,
         oss_presubmit_tpu_generation = None,
         tags = None,
-        shard_count = None):
+        shard_count = None,
+        target_placement = None):
     """Public wrapper for testing."""
     if tags == None:
         tags = []
@@ -695,7 +734,118 @@ def check_and_adjust_test_tags_for_testing(
         oss_presubmit_tpu_generation = oss_presubmit_tpu_generation,
         tags = tags,
         shard_count = shard_count,
+        target_placement = target_placement,
     )
+
+def _runs_in_ci(is_oss, nobuild, notap, notest_oss, nobuild_oss):
+    """Returns whether a test runs in the CI that the build is for.
+
+    `notap` keeps a test out of both CIs. In OSS, `nobuild`, `notest_oss` and `nobuild_oss` keep it
+    out too, mirroring `_check_and_adjust_test_tags`, where `nobuild` implies `nobuild_oss`, `notap`
+    implies `notest_oss`, and `nobuild_oss` implies `notest_oss`.
+
+    Args:
+        is_oss: Whether the build is for OSS. Normally `is_oss()`; tests for this .bzl file pass
+            both values.
+        nobuild: Optional reason string for `nobuild`.
+        notap: Optional reason string for `notap`.
+        notest_oss: Whether OSS test execution is disabled.
+        nobuild_oss: Whether OSS building is disabled.
+
+    Returns:
+        `True` if the test executes in that CI, else `False`.
+    """
+    if is_oss:
+        return not (nobuild or notap or notest_oss or nobuild_oss)
+    return notap == None
+
+def _check_compatible_accelerators_tags(tags):
+    """Checks whether `tags` directly selects TPU hardware or scheduling.
+
+    Args:
+        tags: List of target tag strings.
+
+    Returns:
+        An error message string if conflicting TPU tags are present, or `None`.
+    """
+    conflicting_tags = [
+        t
+        for t in tags
+        if (
+            _is_tpu_tag(t) or
+            t.startswith("fails-on-tpu-") or
+            t.startswith("presubmit-v") or
+            t.startswith("ok-to-wait-for-")
+        )
+    ]
+    if not conflicting_tags:
+        return None
+    return (
+        "Do not pass TPU hardware or scheduling tags %s in 'tags' when using " +
+        "'compatible_accelerators'; configure compatibility via tpus() and workflow " +
+        "selection via 'run_on' instead."
+    ) % (conflicting_tags,)
+
+def _accelerator_target_placements(
+        *,
+        name,
+        compatible_accelerators,
+        run_on,
+        runs_in_ci,
+        oss_presubmit_tpu_generation,
+        run_on_accelerators,
+        tags):
+    """Returns the target placements of a test that uses `compatible_accelerators`.
+
+    Args:
+        name: Base name of the test target.
+        compatible_accelerators: Struct returned by `tpus()`, or `None`.
+        run_on: Struct returned by `run_on_config()`, or `None`.
+        runs_in_ci: Whether the test runs in the CI that the build is for; see `_runs_in_ci`.
+        oss_presubmit_tpu_generation: Legacy `tpu_gen()` dict, or `None`.
+        run_on_accelerators: Legacy multi-accelerator tag list, or `None`.
+        tags: Existing tag list on the target.
+
+    Returns:
+        A list of target placements from `get_target_placements()`, or `None` if the test does
+        not use `compatible_accelerators`.
+    """
+    if compatible_accelerators == None and run_on == None:
+        return None
+
+    if run_on_accelerators:
+        fail("'compatible_accelerators' and 'run_on_accelerators' are mutually exclusive.")
+    if oss_presubmit_tpu_generation != None:
+        fail("'compatible_accelerators' and 'oss_presubmit_tpu_generation' are mutually exclusive. " +
+             "Configure workflow accelerators via 'run_on' instead.")
+    tags_error = _check_compatible_accelerators_tags(tags)
+    if tags_error:
+        fail(tags_error)
+    error = specification_error(compatible_accelerators, run_on)
+    if error:
+        fail("%s: %s" % (name, error))
+
+    target_placements, error = get_target_placements(compatible_accelerators, run_on)
+
+    # A test that this CI runs must have a specification that this CI can schedule. Any other
+    # test is still created and built, from the one target placement returned with the error.
+    if error and runs_in_ci:
+        fail(("%s: %s. Use if_oss(...) to give each CI its own 'compatible_accelerators' or " +
+              "'run_on', or keep the test out of this CI (notap, or notest_oss for OSS only).") % (
+            name,
+            error,
+        ))
+    return target_placements
+
+def _target_placement_name(name, target_placements, target_placement):
+    """Returns the name of a test target: `name`, or `<name>_<TPU version>` if the test has several."""
+    if len(target_placements) == 1:
+        return name
+    return name + "_" + _get_tpu_version(target_placement.hardware_tag)
+
+# Exported for build_defs_test.bzl.
+check_compatible_accelerators_tags_for_testing = _check_compatible_accelerators_tags
+runs_in_ci_for_testing = _runs_in_ci
 
 def torch_tpu_cc_test(
         name,
@@ -717,6 +867,8 @@ def torch_tpu_cc_test(
         nopresubmit_oss = None,
         nonightly_oss = None,
         oss_presubmit_tpu_generation = None,
+        compatible_accelerators = None,
+        run_on = None,
         tags = None,
         requires_libtpu = None,
         use_tcmalloc = False,
@@ -759,8 +911,13 @@ def torch_tpu_cc_test(
             non-nightly OSS, and it will be built and run in the nightly OSS.
         nonightly_oss: If a string is provided, the test will be built but not run in the nightly
             OSS.
-        oss_presubmit_tpu_generation: Optional integer specifying the TPU generation to run this
+        oss_presubmit_tpu_generation: Optional tpu_gen() specifying the TPU generation to run this
             test on in OSS presubmit.
+        compatible_accelerators: Optional struct returned by `tpus()` declaring TPU compatibility
+            and minimum chip count. Mutually exclusive with TPU hardware or scheduling tags and
+            `oss_presubmit_tpu_generation`.
+        run_on: Optional struct returned by `run_on_config()` configuring which compatible
+            accelerators run across CI workflows. Requires `compatible_accelerators`.
         requires_libtpu: If True, wraps the C++ test inside an sh_test wrapper
             in OSS to load libtpu.so cleanly. If None (default), the value is set
             depending on whether the test is declared as running on TPUs (`True`)
@@ -799,8 +956,33 @@ def torch_tpu_cc_test(
     # user can override it in the `args` field (the last arg wins).
     if not is_oss():
         args = ["--suppress_failure_output"] + args
-    tags = tags or []
+    tags = list(tags) if tags else []
     _fail_on_generic_requires_tpu_tag(tags)
+    target_placements = _accelerator_target_placements(
+        name = name,
+        compatible_accelerators = compatible_accelerators,
+        run_on = run_on,
+        runs_in_ci = _runs_in_ci(
+            is_oss = is_oss(),
+            nobuild = nobuild,
+            notap = notap,
+            notest_oss = notest_oss,  # NOTEST_OSS_OK=Forwarding parameter in torch_tpu_cc_test macro
+            nobuild_oss = nobuild_oss,  # NOBUILD_OSS_OK=Forwarding parameter in torch_tpu_cc_test macro
+        ),
+        oss_presubmit_tpu_generation = oss_presubmit_tpu_generation,
+        run_on_accelerators = None,
+        tags = tags,
+    )
+    target_placement = None
+    if target_placements != None:
+        if len(target_placements) > 1:
+            fail(("%s: torch_tpu_cc_test creates one target, but 'compatible_accelerators' and " +
+                  "'run_on' ask for one on each of %s.") % (
+                name,
+                [placement.model for placement in target_placements],
+            ))
+        target_placement = target_placements[0]
+        tags = tags + [tag for tag in target_placement.tags if tag not in tags]
     data = list(kwargs.pop("data", []))
     if is_oss():
         data = data + ["@bazel_tools//tools/bash/runfiles"]
@@ -827,6 +1009,7 @@ def torch_tpu_cc_test(
         oss_presubmit_tpu_generation = oss_presubmit_tpu_generation,
         tags = effective_tags,
         shard_count = raw_shard_count,
+        target_placement = target_placement,
     )
     if result.shard_count != None:
         kwargs["shard_count"] = select_rbe_shard_count(
@@ -1047,6 +1230,8 @@ def torch_tpu_py_test(
         nonightly_oss = None,
         oss_presubmit_tpu_generation = None,
         run_on_accelerators = None,
+        compatible_accelerators = None,
+        run_on = None,
         tags = None,
         **kwargs):
     """Creates a py_test for torch_tpu.
@@ -1110,6 +1295,11 @@ def torch_tpu_py_test(
             2. It is rare that a test fails on `requires-tpu-v6e` or `requires-tpu-v7x` but
                succeeds on `requires-tpu-v5lite` or `requires-tpu-v5p`, so it is wasteful to test
                for both in presubmit.
+        compatible_accelerators: Optional struct returned by `tpus()` declaring TPU compatibility
+            and minimum chip count. Mutually exclusive with TPU hardware or scheduling tags,
+            `oss_presubmit_tpu_generation`, `run_on_accelerators`, and `platform`.
+        run_on: Optional struct returned by `run_on_config()` configuring which compatible
+            accelerators run across CI workflows. Requires `compatible_accelerators`.
         tags: The tags to add to the test.
         use_tcmalloc: Whether to preload hermetic Bazel-built libtcmalloc.so in OSS runs.
         **kwargs: Any additional arguments.
@@ -1130,8 +1320,27 @@ def torch_tpu_py_test(
         # Python tests in OSS don't support flags, so we only do this for the
         # internal build.
         args = ["--suppress_failure_output"] + args
-    tags = tags or []
+    tags = list(tags) if tags else []
     _fail_on_generic_requires_tpu_tag(tags)
+
+    # `py_platform_test` adds its own accelerator tags after the tag checks below have run.
+    if platform != None and compatible_accelerators != None:
+        fail("'compatible_accelerators' and 'platform' are mutually exclusive.")
+    target_placements = _accelerator_target_placements(
+        name = name,
+        compatible_accelerators = compatible_accelerators,
+        run_on = run_on,
+        runs_in_ci = _runs_in_ci(
+            is_oss = is_oss(),
+            nobuild = nobuild,
+            notap = notap,
+            notest_oss = notest_oss,  # NOTEST_OSS_OK=Forwarding parameter in torch_tpu_py_test macro
+            nobuild_oss = nobuild_oss,  # NOBUILD_OSS_OK=Forwarding parameter in torch_tpu_py_test macro
+        ),
+        oss_presubmit_tpu_generation = oss_presubmit_tpu_generation,
+        run_on_accelerators = run_on_accelerators,
+        tags = tags,
+    )
     data = list(kwargs.pop("data", []))
     if is_wheel_test:
         if ":torch_tpu_wheel" not in data:
@@ -1152,13 +1361,17 @@ def torch_tpu_py_test(
 
     # For wheel-only tests (is_wheel_test = True), skip enforcing
     # //src/torch_tpu dependency and automatic environment setup.
+    is_exclusive = "exclusive" in tags or any([
+        "exclusive" in target_placement.tags
+        for target_placement in target_placements or []
+    ])
     if is_wheel_test:
         test_env = existing_env or {}
-        if "exclusive" in tags:
+        if is_exclusive:
             test_env = test_env | _EXCLUSIVE_TEST_ENV
     else:
         existing_env = dict(existing_env) if existing_env else {}
-        if "exclusive" in tags:
+        if is_exclusive:
             existing_env.update(_EXCLUSIVE_TEST_ENV)
 
         # Opt-in to autoloading on a per-test basis
@@ -1327,8 +1540,21 @@ def torch_tpu_py_test(
     else:
         rule = py_test
 
+    # Each target spec is (name, additional tags, OSS presubmit TPU generation, nopresubmit,
+    # target placement).
     run_on_accelerators = run_on_accelerators or []
-    if run_on_accelerators:
+    if target_placements != None:
+        target_specs = [
+            (
+                _target_placement_name(name, target_placements, target_placement),
+                [tag for tag in target_placement.tags if tag not in tags],
+                None,
+                nopresubmit,
+                target_placement,
+            )
+            for target_placement in target_placements
+        ]
+    elif run_on_accelerators:
         if oss_presubmit_tpu_generation != None:
             fail("'run_on_accelerators' and 'oss_presubmit_tpu_generation' are mutually exclusive. " +
                  "The TPU generation is derived from each accelerator tag.")
@@ -1362,12 +1588,13 @@ def torch_tpu_py_test(
                     "Requested via run_on_accelerators = [\"%s\"]." % requires_acc,
                 ),
                 target_nopresubmit,
+                None,
             ))
     else:
-        target_specs = [(name, [], oss_presubmit_tpu_generation, nopresubmit)]
+        target_specs = [(name, [], oss_presubmit_tpu_generation, nopresubmit, None)]
 
     raw_shard_count = kwargs.get("shard_count", None)
-    for target_name, additional_tags, target_tpu_generation, target_nopresubmit in target_specs:
+    for target_name, additional_tags, target_tpu_generation, target_nopresubmit, target_placement in target_specs:
         target_tags = tags + additional_tags
         result = _check_and_adjust_test_tags(
             name = target_name,
@@ -1385,6 +1612,7 @@ def torch_tpu_py_test(
             oss_presubmit_tpu_generation = target_tpu_generation,
             tags = target_tags,
             shard_count = raw_shard_count,
+            target_placement = target_placement,
         )
         if result.create_build_test:
             build_test(
@@ -1394,6 +1622,14 @@ def torch_tpu_py_test(
             )
 
         target_kwargs = dict(kwargs)
+
+        # A rule infers `main` from the target name, which no longer matches the source file once
+        # the name has a TPU suffix.
+        if target_name != name and "main" not in target_kwargs:
+            if len(srcs) == 1 and type(srcs[0]) == "string" and srcs[0].endswith(".py"):
+                target_kwargs["main"] = srcs[0]
+            else:
+                target_kwargs["main"] = name + ".py"
         if result.shard_count != None:
             target_kwargs["shard_count"] = select_rbe_shard_count(
                 raw_shard_count,

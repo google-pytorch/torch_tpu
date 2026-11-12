@@ -28,6 +28,10 @@ bzl_library(
     name = "build_defs_bzl",
     srcs = ["build_defs.bzl"],
     visibility = ["//:__subpackages__"],
+    deps = [
+        "//build_files:accelerator_specification_bzl",
+        "//build_files:accelerator_specification_internal_bzl",
+    ],
 )
 
 bzl_library(
