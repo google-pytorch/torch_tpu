@@ -12,7 +12,17 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-load("//build_files:build_defs.bzl", "if_oss", "torch_tpu_cc_library", "torch_tpu_cc_test", "torch_tpu_package_end")
+load(
+    "//build_files:accelerator_specification.bzl",
+    "tpus",
+)
+load(
+    "//build_files:build_defs.bzl",
+    "if_oss",
+    "torch_tpu_cc_library",
+    "torch_tpu_cc_test",
+    "torch_tpu_package_end",
+)
 
 package(
     default_applicable_licenses = ["//:license"],
@@ -68,11 +78,11 @@ torch_tpu_cc_test(
 torch_tpu_cc_test(
     name = "device_assignment_pipeline_test",
     srcs = ["device_assignment_pipeline_test.cc"],
+    compatible_accelerators = if_oss(tpus()),
     exec_properties = {
         "cpp_link.mem": "16g",  # Needed for asan.
     },
     requires_libtpu = True,
-    tags = if_oss(["requires-tpu-v5lite"]),
     deps = [
         ":device_assignment",
         ":device_assignment_pipeline",
@@ -103,13 +113,13 @@ torch_tpu_cc_test(
 torch_tpu_cc_test(
     name = "traversal_test",
     srcs = ["traversal_test.cc"],
+    # Route to OSS TPU runners and exclude from OSS CPU runners
+    # (running on CPU took 600+ sec due to emulated device init).
+    compatible_accelerators = if_oss(tpus()),
     exec_properties = {
         "cpp_link.mem": "16g",  # Needed for asan.
     },
     requires_libtpu = True,
-    # Route to OSS TPU runners and exclude from OSS CPU runners
-    # (running on CPU took 600+ sec due to emulated device init).
-    tags = if_oss(["requires-tpu-v5lite"]),
     deps = [
         ":device_buffer",
         ":structured_log_buffer",
@@ -151,10 +161,10 @@ torch_tpu_cc_test(
 torch_tpu_cc_test(
     name = "materialize_test",
     srcs = ["materialize_test.cc"],
+    compatible_accelerators = tpus(),
     exec_properties = {
         "cpp_link.mem": "16g",  # Needed for asan.
     },
-    tags = ["requires-tpu-v5lite"],
     deps = [
         ":current_stream",
         ":device_buffer",
@@ -238,12 +248,10 @@ torch_tpu_cc_test(
 torch_tpu_cc_test(
     name = "shutdown_test",
     srcs = ["shutdown_test.cc"],
+    compatible_accelerators = tpus(),
     exec_properties = {
         "cpp_link.mem": "16g",  # Needed for asan.
     },
-    tags = [
-        "requires-tpu-v5lite",
-    ],
     deps = [
         ":device_buffer",
         ":materialize",
@@ -1104,8 +1112,8 @@ torch_tpu_cc_library(
 torch_tpu_cc_test(
     name = "tpu_graph_test",
     srcs = ["tpu_graph_test.cc"],
+    compatible_accelerators = tpus(),
     exec_properties = {"cpp_link.mem": "16g"},
-    tags = ["requires-tpu-v5lite"],
     deps = [
         ":current_stream",
         ":device_buffer",
@@ -1415,11 +1423,11 @@ torch_tpu_cc_library(
 torch_tpu_cc_test(
     name = "events_queue_test",
     srcs = ["events_queue_test.cc"],
+    compatible_accelerators = tpus(),
     env = {"TORCH_TPU_INTERNAL_BLOCK_ON_STREAM_EXIT": "0"},
     exec_properties = {
         "cpp_link.mem": "16g",  # Needed for asan.
     },
-    tags = ["requires-tpu-v5lite"],
     deps = [
         ":current_stream",
         ":device_buffer",
@@ -1641,10 +1649,10 @@ torch_tpu_cc_library(
 torch_tpu_cc_test(
     name = "graph_capture_storage_test",
     srcs = ["graph_capture_storage_test.cc"],
+    compatible_accelerators = tpus(),
     exec_properties = {
         "cpp_link.mem": "16g",  # Needed for asan.
     },
-    tags = ["requires-tpu-v5lite"],
     deps = [
         ":current_stream",
         ":device_buffer",
