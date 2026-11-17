@@ -266,6 +266,9 @@ its `SKILL.md` and follow it.
 *   [`tt-support-dynamism`](.agents/skills/tt-support-dynamism/SKILL.md):
     bounded dynamic shape support in op lowerings and `torch.compile` FX passes,
     and fixing ops in `DYNAMISM_DENY_LISTS`.
+*   [`tt-test-errors-on-gpu`](.agents/skills/tt-test-errors-on-gpu/SKILL.md):
+    adapting and analyzing tests from `tpu_errors_test.py` on GPU to check if
+    they can be moved to `errors_test.py`.
 *   [`tt-update-error-coverage-data`](.agents/skills/tt-update-error-coverage-data/SKILL.md):
     updating the `tests/error_coverage_data.yaml` baseline.
 *   [`tt-update-tolerances`](.agents/skills/tt-update-tolerances/SKILL.md):
