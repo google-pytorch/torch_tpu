@@ -120,14 +120,16 @@ mlir::ElementType GetDefaultMlirDType() {
   return *default_dtype;
 }
 
-// Returns an f32 function argument of `shape` with `bound_dims` made bounded
-// dynamic by set_dimension_size with runtime size arguments.
-mlir::MlirOp MakeBoundedArg(mlir::func::FunctionBuilder& fb,
-                            const Dimensions& shape,
-                            absl::Span<const int64_t> bound_dims) {
+// Returns an `element_type` function argument of `shape` with `bound_dims` made
+// bounded dynamic by set_dimension_size with runtime size arguments.
+mlir::MlirOp MakeBoundedArg(
+    mlir::func::FunctionBuilder& fb, const Dimensions& shape,
+    absl::Span<const int64_t> bound_dims,
+    const mlir::ElementType element_type = mlir::ElementType::F32) {
   mlir::OpBuilder& op_builder = fb.getOpBuilder();
   mlir::MlirOp op = mlir::func::Argument(
-      fb, mlir::RankedTensorType::get(shape, op_builder.getF32Type()));
+      fb, mlir::RankedTensorType::get(
+              shape, mlir::getElementType(fb.getContext(), element_type)));
   for (int64_t dim : bound_dims) {
     mlir::MlirOp size = mlir::func::Argument(
         fb, mlir::RankedTensorType::get({}, op_builder.getI32Type()));
@@ -5138,5 +5140,70 @@ TEST(GuardIndicesI64Test, BoundedDynamicMultiDimAndDynamicLimit) {
   EXPECT_TRUE(mlir::succeeded(mlir::verify(module.get())));
 }
 
+TEST(OffsetsToGroupSizes, StaticAndBoundedOffsetsPreserveShapeAndBounds) {
+  OpBuilderUtilsBuilder op_builder_utils_builder;
+  mlir::ModuleBuilder& mb = op_builder_utils_builder.get();
+  mlir::func::FunctionBuilder fb(mb, "main");
+  mlir::MlirOp static_offs =
+      MakeBoundedArg(fb, {4}, {}, mlir::ElementType::I64);
+  mlir::MlirOp unsigned_offs =
+      MakeBoundedArg(fb, {4}, {}, mlir::ElementType::UI32);
+  mlir::MlirOp bounded_offs =
+      MakeBoundedArg(fb, {6}, {0}, mlir::ElementType::I32);
+  mlir::MlirOp empty_offs = MakeBoundedArg(fb, {0}, {}, mlir::ElementType::I64);
+
+  TT_ASSERT_OK_AND_ASSIGN(mlir::MlirOp static_sizes,
+                          OffsetsToGroupSizes(static_offs));
+  TT_ASSERT_OK_AND_ASSIGN(mlir::MlirOp unsigned_sizes,
+                          OffsetsToGroupSizes(unsigned_offs));
+  TT_ASSERT_OK_AND_ASSIGN(mlir::MlirOp bounded_sizes,
+                          OffsetsToGroupSizes(bounded_offs));
+  TT_ASSERT_OK_AND_ASSIGN(mlir::MlirOp empty_sizes,
+                          OffsetsToGroupSizes(empty_offs));
+  mlir::func::Return(
+      fb, {static_sizes, unsigned_sizes, bounded_sizes, empty_sizes});
+  const mlir::OwningOpRef<mlir::ModuleOp> module = mb.build();
+  ASSERT_TRUE(mlir::succeeded(mlir::verify(module.get())))
+      << DebugString(module.get());
+
+  EXPECT_EQ(GetTensorTypeOrDie(static_sizes),
+            mlir::RankedTensorType::get({4}, fb.getOpBuilder().getI32Type()));
+  EXPECT_EQ(GetTensorTypeOrDie(unsigned_sizes),
+            mlir::RankedTensorType::get({4}, fb.getOpBuilder().getI32Type()));
+  EXPECT_THAT(GetStaticShape(bounded_sizes), ElementsAre(6));
+  EXPECT_THAT(GetBoundedDims(bounded_sizes), ElementsAre(0));
+  EXPECT_TRUE(GetElementTypeOrSelf(bounded_sizes).isSignlessInteger(32));
+  EXPECT_EQ(GetTensorTypeOrDie(empty_sizes),
+            mlir::RankedTensorType::get({0}, fb.getOpBuilder().getI32Type()));
+}
+
+TEST(OffsetsToGroupSizes, RejectsBoundExceedingInt32Max) {
+  OpBuilderUtilsBuilder op_builder_utils_builder;
+  mlir::ModuleBuilder& mb = op_builder_utils_builder.get();
+  mlir::func::FunctionBuilder fb(mb, "main");
+  const int64_t too_large =
+      static_cast<int64_t>(std::numeric_limits<int32_t>::max()) + 1;
+  const auto encoding = mlir::stablehlo::TypeExtensionsAttr::get(
+      &fb.getContext(), llvm::ArrayRef<int64_t>{too_large});
+  mlir::MlirOp offs = mlir::func::Argument(
+      fb,
+      mlir::RankedTensorType::get({mlir::ShapedType::kDynamic},
+                                  fb.getOpBuilder().getI32Type(), encoding));
+
+  EXPECT_THAT(
+      OffsetsToGroupSizes(offs),
+      StatusIs(error::kInvalidArgument, HasSubstr("exceeds int32 maximum")));
+}
+
+TEST(OffsetsToGroupSizes, RejectsNon1DOffsets) {
+  OpBuilderUtilsBuilder op_builder_utils_builder;
+  mlir::ModuleBuilder& mb = op_builder_utils_builder.get();
+  mlir::func::FunctionBuilder fb(mb, "main");
+  mlir::MlirOp offs = MakeBoundedArg(fb, {2, 2}, {}, mlir::ElementType::I32);
+
+  EXPECT_THAT(
+      OffsetsToGroupSizes(offs),
+      StatusIs(error::kInvalidArgument, HasSubstr("expected offs to be 1D")));
+}
 }  // namespace
 }  // namespace torch_tpu

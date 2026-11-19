@@ -266,35 +266,37 @@ bool UnwrapTransposed3dMat2(mlir::MlirOp& mat2_op) {
   return false;
 }
 
-mlir::MlirOp ComputeGroupSizesFromOffsets(mlir::MlirOp offs_op) {
-  mlir::MlirBuilder& builder = offs_op.getBuilder();
-  if (!GetTensorTypeOrDie(offs_op).getElementType().isInteger(32)) {
-    offs_op = mlir::stablehlo::ConvertElementType(
-        offs_op, builder.getOpBuilder().getI32Type());
+// ChloLegalizeToStablehlo (run on the outlined @chlo.ragged_dot.impl
+// decomposition during PJRT serialization) does not support a dynamic group
+// dimension `g`. Freeze `g` at its static upper bound in `rhs` and
+// `group_sizes`, zeroing `group_sizes` past its runtime size so padded groups
+// contribute nothing.
+absl::Status FreezeGroupDimAtBound(mlir::MlirOp& rhs,
+                                   mlir::MlirOp& group_sizes) {
+  mlir::MlirBuilder& builder = group_sizes.getBuilder();
+  const mlir::Type i32_type = builder.getOpBuilder().getI32Type();
+  if (GetTensorTypeOrDie(group_sizes).isDynamicDim(0)) {
+    TT_RETURN_IF_ERROR(ValidateDynamicBoundsFitInt32(group_sizes));
+    StaticAtBounds static_group_sizes = MakeStaticAtBounds(group_sizes);
+    mlir::MlirOp zero = MakeScalarConstant(builder, 0, i32_type);
+    group_sizes = FillPastRuntimeSizes(static_group_sizes.op, zero,
+                                       static_group_sizes.runtime_sizes);
   }
-  const mlir::RankedTensorType offs_type = GetTensorTypeOrDie(offs_op);
-  const int64_t num_groups = offs_type.getShape()[0];
-  mlir::MlirOp zero_op =
-      MakeConstant(builder, 0, offs_type.getElementType(), {1});
-  const Strides strides(1, 1);
-  const Indices start_indices(1, 0);
-  const Indices limit_indices(1, std::max<int64_t>(0, num_groups - 1));
-  mlir::MlirOp offs_slice =
-      mlir::stablehlo::Slice(offs_op, start_indices, limit_indices, strides);
-  mlir::MlirOp concat_op =
-      mlir::stablehlo::Concatenate(builder, {zero_op, offs_slice}, 0);
-  return mlir::stablehlo::Subtract(offs_op, concat_op);
+  if (GetTensorTypeOrDie(rhs).isDynamicDim(0)) {
+    TT_RETURN_IF_ERROR(ValidateDynamicBoundsFitInt32(rhs));
+    const int64_t rhs_g = GetStaticShape(rhs)[0];
+    mlir::MlirOp bound_g = MakeScalarConstant(builder, rhs_g, i32_type);
+    rhs = mlir::stablehlo::SetDimensionSize(rhs, bound_g, 0);
+  }
+  return absl::OkStatus();
 }
 
-mlir::MlirOp BuildRaggedDot2d3d(mlir::MlirOp self_op, mlir::MlirOp mat2_op,
-                                mlir::MlirOp offs_op, bool transpose_mat2,
-                                mlir::ElementType comp_dtype,
-                                mlir::ArrayAttr precision_config) {
-  const mlir::RankedTensorType self_type = GetTensorTypeOrDie(self_op);
-  const mlir::RankedTensorType mat2_type = GetTensorTypeOrDie(mat2_op);
-  mlir::MlirOp group_sizes = ComputeGroupSizesFromOffsets(offs_op);
+absl::StatusOr<mlir::MlirOp> BuildRaggedDot2d3d(
+    mlir::MlirOp self_op, mlir::MlirOp mat2_op, mlir::MlirOp offs_op,
+    bool transpose_mat2, mlir::ElementType comp_dtype,
+    mlir::ArrayAttr precision_config) {
+  TT_ASSIGN_OR_RETURN(mlir::MlirOp group_sizes, OffsetsToGroupSizes(offs_op));
   const int64_t rhs_contracting_dim = transpose_mat2 ? 2 : 1;
-  const int64_t rhs_out_dim = transpose_mat2 ? 1 : 2;
   const mlir::chlo::RaggedDotDimensionNumbersAttr dimension_numbers =
       mlir::chlo::RaggedDotDimensionNumbersAttr::get(
           &self_op.getContext(), /*lhsBatchingDimensions=*/{},
@@ -303,11 +305,9 @@ mlir::MlirOp BuildRaggedDot2d3d(mlir::MlirOp self_op, mlir::MlirOp mat2_op,
           /*rhsContractingDimensions=*/{rhs_contracting_dim},
           /*lhsRaggedDimensions=*/{0},
           /*rhsGroupDimensions=*/{0});
-  const mlir::Type out_type = mlir::makeTensorType(
-      self_op.getContext(),
-      {self_type.getShape()[0], mat2_type.getShape()[rhs_out_dim]}, comp_dtype);
-  return mlir::chlo::RaggedDot(out_type, self_op, mat2_op, group_sizes,
-                               dimension_numbers, precision_config);
+  TT_RETURN_IF_ERROR(FreezeGroupDimAtBound(mat2_op, group_sizes));
+  return mlir::chlo::RaggedDot(self_op, mat2_op, group_sizes, dimension_numbers,
+                               precision_config, comp_dtype);
 }
 
 mlir::MlirOp BuildBatchedDot3d3d(mlir::MlirOp self_op, mlir::MlirOp mat2_op,
@@ -341,14 +341,13 @@ mlir::MlirOp AppendZeroRows(mlir::MlirOp op, int64_t num_rows) {
                               /*interior_padding=*/Dimensions{0, 0});
 }
 
-mlir::MlirOp BuildRaggedDot2d2d(mlir::MlirOp self_op, mlir::MlirOp mat2_op,
-                                mlir::MlirOp offs_op,
-                                mlir::ElementType comp_dtype,
-                                mlir::ArrayAttr precision_config) {
+absl::StatusOr<mlir::MlirOp> BuildRaggedDot2d2d(
+    mlir::MlirOp self_op, mlir::MlirOp mat2_op, mlir::MlirOp offs_op,
+    mlir::ElementType comp_dtype, mlir::ArrayAttr precision_config) {
   const mlir::RankedTensorType self_type = GetTensorTypeOrDie(self_op);
   const mlir::RankedTensorType mat2_type = GetTensorTypeOrDie(mat2_op);
   const int64_t num_groups = GetTensorTypeOrDie(offs_op).getShape()[0];
-  mlir::MlirOp group_sizes = ComputeGroupSizesFromOffsets(offs_op);
+  TT_ASSIGN_OR_RETURN(mlir::MlirOp group_sizes, OffsetsToGroupSizes(offs_op));
 
   // Put the ragged dimension first in both operands ([T, m] x [T, n]). This
   // is the grad_y form that XLA:TPU lowers to its Gmm kernel. With
@@ -533,13 +532,15 @@ absl::StatusOr<mlir::MlirOp> BuildGroupedMmShlo(
   if (a_is_2d && !b_is_2d) {
     // Case 1 (2D x 3D with offs): lhs first dimension is ragged (Mode 1).
     ABSL_CHECK(offs_op.has_value());  // CRASH_OK
-    result = BuildRaggedDot2d3d(prepared.self_op, prepared.mat2_op, *offs_op,
-                                transpose_mat2, prepared.comp_dtype,
-                                prepared.chlo_precision_config);
+    TT_ASSIGN_OR_RETURN(
+        result, BuildRaggedDot2d3d(prepared.self_op, prepared.mat2_op, *offs_op,
+                                   transpose_mat2, prepared.comp_dtype,
+                                   prepared.chlo_precision_config));
   } else if (!a_is_2d && b_is_2d) {
     // Case 2 (3D x 2D with offs): rhs tailing dimension is ragged (Mode 1).
     ABSL_CHECK(offs_op.has_value());  // CRASH_OK
-    mlir::MlirOp group_sizes = ComputeGroupSizesFromOffsets(*offs_op);
+    TT_ASSIGN_OR_RETURN(mlir::MlirOp group_sizes,
+                        OffsetsToGroupSizes(*offs_op));
 
     mlir::MlirOp mat2_transposed =
         mlir::stablehlo::Transpose(prepared.mat2_op, {1, 0});
@@ -555,22 +556,20 @@ absl::StatusOr<mlir::MlirOp> BuildGroupedMmShlo(
             /*lhsRaggedDimensions=*/{0},
             /*rhsGroupDimensions=*/{0});
 
-    const mlir::Type ragged_out_type =
-        mlir::makeTensorType(prepared.self_op.getContext(),
-                             {mat2_type.getShape()[1], self_type.getShape()[1]},
-                             prepared.comp_dtype);
+    TT_RETURN_IF_ERROR(FreezeGroupDimAtBound(self_transposed, group_sizes));
     mlir::MlirOp ragged_dot = mlir::chlo::RaggedDot(
-        ragged_out_type, mat2_transposed, self_transposed, group_sizes,
-        dimension_numbers, prepared.chlo_precision_config);
+        mat2_transposed, self_transposed, group_sizes, dimension_numbers,
+        prepared.chlo_precision_config, prepared.comp_dtype);
     result = mlir::stablehlo::Transpose(ragged_dot, {1, 0});
   } else if (a_is_2d && b_is_2d) {
     // Case 3 (2D x 2D with offs): contracting dimension is ragged (Mode 2).
     // The trailing dimension of lhs and the leading dimension of rhs are
     // partitioned according to the same offs tensor.
     ABSL_CHECK(offs_op.has_value());  // CRASH_OK
-    result =
-        BuildRaggedDot2d2d(prepared.self_op, prepared.mat2_op, *offs_op,
-                           prepared.comp_dtype, prepared.chlo_precision_config);
+    TT_ASSIGN_OR_RETURN(
+        result, BuildRaggedDot2d2d(prepared.self_op, prepared.mat2_op, *offs_op,
+                                   prepared.comp_dtype,
+                                   prepared.chlo_precision_config));
   } else {
     // Case 4 (3D x 3D without offs): fallback to standard batched matrix
     // multiplication (DotGeneral).
@@ -771,6 +770,8 @@ absl::StatusOr<Dimensions> GetGroupedMmOutputSize(
     TT_RET_CHECK(has_offs, error::kInvalidArgument)
         << "offsets must be provided when at least one of self or mat2 is a 2D "
            "tensor";
+    TT_RET_CHECK(offs->dim() == 1, error::kInvalidArgument)
+        << "expected offs to be 1D, got " << offs->dim() << "D";
   } else {
     TT_RET_CHECK(!has_offs, error::kInvalidArgument)
         << "offsets must not be provided when both self and mat2 are 3D "

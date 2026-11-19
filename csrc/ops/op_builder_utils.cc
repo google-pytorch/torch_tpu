@@ -1318,6 +1318,38 @@ absl::StatusOr<stablehlo::Dimensions> InferBroadcastDimensions(
   return result;
 }
 
+absl::StatusOr<mlir::MlirOp> OffsetsToGroupSizes(mlir::MlirOp offs) {
+  mlir::MlirBuilder& builder = offs.getBuilder();
+  const mlir::RankedTensorType raw_type = GetTensorTypeOrDie(offs);
+  TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=covered in op_builder_utils_test.
+      raw_type.getRank() == 1, error::kInvalidArgument)
+      << "expected offs to be 1D, got " << raw_type.getRank() << "D";
+  if (!raw_type.getElementType().isSignlessInteger(32)) {
+    offs = mlir::stablehlo::ConvertElementType(
+        offs, builder.getOpBuilder().getI32Type());
+  }
+  const int64_t num_groups = GetStaticShape(offs)[0];
+  if (num_groups == 0) {
+    return offs;
+  }
+  const mlir::RankedTensorType offs_type = GetTensorTypeOrDie(offs);
+  if (!offs_type.hasStaticShape()) {
+    TT_RETURN_IF_ERROR(ValidateDynamicBoundsFitInt32(offs));
+  }
+  StaticAtBounds static_offs = MakeStaticAtBounds(offs);
+  mlir::MlirOp zero_op = MakeConstant(
+      builder, 0, GetTensorTypeOrDie(static_offs.op).getElementType(), {1});
+  const Strides strides(1, 1);
+  const Indices start_indices(1, 0);
+  const Indices limit_indices(1, num_groups - 1);
+  mlir::MlirOp offs_slice = mlir::stablehlo::Slice(
+      static_offs.op, start_indices, limit_indices, strides);
+  mlir::MlirOp concat_op =
+      mlir::stablehlo::Concatenate(builder, {zero_op, offs_slice}, 0);
+  mlir::MlirOp group_sizes =
+      mlir::stablehlo::Subtract(static_offs.op, concat_op);
+  return RestoreDynamicDimSizes(group_sizes, static_offs.runtime_sizes);
+}
 absl::StatusOr<mlir::MlirOp> BroadcastIfNeeded(
     mlir::MlirOp input, absl::Span<const int64_t> shape) {
   ABSL_VLOG(1) << "[BroadcastIfNeeded] input: " << input.ToString()

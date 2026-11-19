@@ -611,6 +611,11 @@ absl::StatusOr<mlir::MlirOp> ConvolutionLike(
 mlir::MlirOp ClampLike(mlir::MlirOp min, mlir::MlirOp operand,
                        mlir::MlirOp max);
 
+// Converts a 1D cumulative-offset tensor `offs` of shape `[G]` (or `[<=G]`) to
+// i32 group sizes `[offs[0], offs[1] - offs[0], ..., offs[G-1] - offs[G-2]]`,
+// preserving any bounded dynamic dimension. Returns kInvalidArgument if `offs`
+// is not 1D or a bounded dynamic upper bound exceeds int32 maximum.
+absl::StatusOr<mlir::MlirOp> OffsetsToGroupSizes(mlir::MlirOp offs);
 // Returns an mlir::MlirOp representing the number of elements in the input
 // tensor with the given element type, only counting the dimensions specified.
 // If dims is empty, all dimensions are counted.

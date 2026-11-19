@@ -6779,6 +6779,19 @@ module {
           a, b, scale_a, scale_b, scale_result=scale_result, offs=offs
       )
 
+  @et.why_tpu_only("torch._scaled_grouped_mm is not supported on GPU.")
+  def test_scaled_grouped_mm_invalid_offs_dim(self):
+    a = torch.randn(3, 4, device=et.device())
+    b = torch.randn(3, 4, 8, device=et.device())
+    scale_a = torch.tensor(1.0, device=et.device())
+    scale_b = torch.tensor(1.0, device=et.device())
+    offs = torch.tensor([[1, 2, 3]], dtype=torch.int32, device=et.device())
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""scaled_grouped_mm(): expected offs to be 1D, got 2D""",
+    ):
+      torch._scaled_grouped_mm(a, b, scale_a, scale_b, offs=offs)
+
   @et.why_tpu_only(
       "GPU supports BlockWise1x32 (3) and BlockWise1x16 (2) scaling recipes."
       " TPU only supports TensorWise (0) and RowWise (1)."
