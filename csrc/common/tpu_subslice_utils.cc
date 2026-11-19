@@ -140,6 +140,28 @@ absl::StatusOr<std::optional<Subslice>> MaybeMakeSubslice(
   return subslice;
 }
 
+// Returns whether `client` is a multi-slice (MegaScale) client. MegaScale
+// devices publish a `slice_index` attribute. As a fallback, a multi-slice
+// client reports more devices than its topology description, which describes a
+// single slice.
+bool IsMegaScaleClient(const xla::PjRtClient& client) {
+  for (const xla::PjRtDevice* const device : client.addressable_devices()) {
+    if (device != nullptr && device->Attributes().contains("slice_index")) {
+      return true;
+    }
+  }
+  const absl::StatusOr<const xla::PjRtTopologyDescription*> topology =
+      client.GetTopologyDescription();
+  if (topology.ok() && *topology != nullptr) {
+    const absl::StatusOr<int> num_devices =
+        (*topology)->LogicalDeviceCountOfDefaultType();
+    if (num_devices.ok() && client.device_count() > *num_devices) {
+      return true;
+    }
+  }
+  return false;
+}
+
 }  // namespace
 
 absl::StatusOr<std::optional<xla::PjRtDeviceDimensions>> GetSubsliceOrigin(
@@ -158,19 +180,42 @@ CompileAndLoadMaybeSubslice(xla::PjRtClient& client,
                             xla::CompileOptions options) {
   TT_ASSIGN_OR_RETURN(std::optional<Subslice> subslice,
                       MaybeMakeSubslice(client, options));
-  if (!subslice.has_value()) {
-    return client.CompileAndLoad(std::move(module), std::move(options));
+  xla::PjRtExecutableRef executable;
+  std::optional<xla::PjRtDeviceDimensions> subslice_origin;
+  if (subslice.has_value()) {
+    options.executable_build_options.set_device_assignment(
+        subslice->device_assignment);
+    subslice_origin = subslice->origin;
+    TT_ASSIGN_OR_RETURN(executable,
+                        xla::PjRtCompile(std::move(options), std::move(module),
+                                         *subslice->topology, &client));
+  } else {
+    // Non-TPU clients keep CompileAndLoad(): the serialize-reset-load path
+    // below is specific to TPU.
+    //
+    // MegaScale multi-slice clients have the same compile-time Host DRAM
+    // retention, but cannot use Compile() -> serialize -> load yet because
+    // MegaScalePjRtClient does not implement Compile() (multi_slice_config is
+    // only populated in CompileAndLoad()).
+    // TODO(b/592255922): Release compile-time Host DRAM on MegaScale.
+    if (client.platform_id() != xla::TpuId() || IsMegaScaleClient(client)) {
+      return client.CompileAndLoad(std::move(module), std::move(options));
+    }
+    TT_ASSIGN_OR_RETURN(executable,
+                        client.Compile(std::move(module), std::move(options)));
   }
-  options.executable_build_options.set_device_assignment(
-      subslice->device_assignment);
-  TT_ASSIGN_OR_RETURN(const xla::PjRtExecutableRef executable,
-                      xla::PjRtCompile(std::move(options), std::move(module),
-                                       *subslice->topology, &client));
-  // PjRtCApiClient::Load() drops LoadOptions, so load via serialization, which
-  // honors computation_origin.
+  // Serialize, drop the compile-time executable, and load from serialized bytes
+  // so the Host DRAM held by the compile-time executable is released. The PJRT
+  // C API provides no way to release it in place. Also honors
+  // `computation_origin` on subslice loads because PjRtCApiClient::Load() drops
+  // LoadOptions.
+  // TODO(b/589846005): Reuse `serialized` for Tier-2/Tier-3 cache writes
+  // instead of serializing a second time. The second serialization also fails
+  // when `--xla_tpu_compiler_metadata_on_load` strips metadata on load.
   TT_ASSIGN_OR_RETURN(const std::string serialized,
                       executable->SerializeExecutable());
-  return LoadSerializedExecutableAtOrigin(client, serialized, subslice->origin);
+  executable.reset();
+  return LoadSerializedExecutableAtOrigin(client, serialized, subslice_origin);
 }
 
 absl::StatusOr<std::unique_ptr<xla::PjRtLoadedExecutable>>
