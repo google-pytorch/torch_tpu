@@ -58,6 +58,7 @@
 #include "mlir/IR/Types.h"
 #include "mlir/IR/Value.h"
 #include "mlir/Support/LLVM.h"
+#include "stablehlo/dialect/ChloOps.h"
 #include "stablehlo/dialect/StablehloOps.h"
 #include "stablehlo/integrations/cpp/builder/AttrTypeBuilderUtil.h"
 #include "stablehlo/integrations/cpp/builder/ChloBuilder.h"
@@ -610,6 +611,26 @@ absl::StatusOr<mlir::MlirOp> ConvolutionLike(
 // result type without the bounds of operand.
 mlir::MlirOp ClampLike(mlir::MlirOp min, mlir::MlirOp operand,
                        mlir::MlirOp max);
+
+// Builds a chlo.ragged_dot directly on `lhs`, `rhs`, and `group_sizes`,
+// inferring the result type (including `#stablehlo.bounds<...>` encoding for
+// any bounded dynamic output dimensions) from the operands and
+// `dimension_numbers`.
+//
+// Precondition: paired dimensions across lhs, rhs and group_sizes (batching,
+// contracting and group dimensions) must have matching boundedness and upper
+// bounds.
+//
+// If preferred_element_type is omitted, the result uses the element type of
+// lhs.
+//
+// Returns a kInvalidArgument if dimension_numbers, precision_config or operand
+// shapes are invalid for chlo.ragged_dot.
+absl::StatusOr<mlir::MlirOp> RaggedDotLike(
+    mlir::MlirOp lhs, mlir::MlirOp rhs, mlir::MlirOp group_sizes,
+    mlir::chlo::RaggedDotDimensionNumbersAttr dimension_numbers,
+    mlir::ArrayAttr precision_config = {},
+    std::optional<mlir::ElementType> preferred_element_type = std::nullopt);
 
 // Returns an mlir::MlirOp representing the number of elements in the input
 // tensor with the given element type, only counting the dimensions specified.
