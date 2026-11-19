@@ -33,6 +33,7 @@
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
 #include "xla/layout.h"
+#include "xla/pjrt/maybe_owning_mlir_module.h"
 #include "xla/pjrt/pjrt_client.h"
 #include "xla/pjrt/pjrt_common.h"
 #include "xla/pjrt/pjrt_compiler.h"
@@ -46,6 +47,7 @@
 namespace torch_tpu {
 namespace {
 
+using absl_testing::IsOk;
 using absl_testing::IsOkAndHolds;
 using testing::Eq;
 using testing::Optional;
@@ -207,6 +209,49 @@ TEST(TpuSubsliceUtilsTest,
               IsOkAndHolds(Eq(std::nullopt)));
   EXPECT_THAT(GetSubsliceOrigin(client, MakeCompileOptions({100000, 100001})),
               IsOkAndHolds(Eq(std::nullopt)));
+}
+
+// Fake client that implements CompileAndLoad() and leaves Compile()
+// unimplemented, so CompileAndLoadMaybeSubslice() succeeds only if it stays on
+// CompileAndLoad().
+class FakeCompileAndLoadOnlyClient : public FakeTpuClient {
+ public:
+  using FakeTpuClient::CompileAndLoad;
+  absl::StatusOr<std::unique_ptr<xla::PjRtLoadedExecutable>> CompileAndLoad(
+      xla::MaybeOwningMlirModule module, xla::CompileOptions options) override {
+    return nullptr;
+  }
+};
+
+// Fake multi-slice (MegaScale) TPU client: reports 8 devices across 2 slices
+// over a 4-device single-slice topology (the real MegaScalePjRtClient does not
+// implement Compile() either).
+class FakeMegaScaleTpuClient final : public FakeCompileAndLoadOnlyClient {
+ public:
+  int device_count() const override { return 8; }
+};
+
+// Fake non-TPU client.
+class FakeNonTpuClient final : public FakeCompileAndLoadOnlyClient {
+ public:
+  xla::PjRtPlatformId platform_id() const override { return xla::CpuId(); }
+  std::string_view platform_name() const override { return xla::CpuName(); }
+};
+
+TEST(TpuSubsliceUtilsTest, MultiSliceMegaScaleTpuSucceedsWithoutCompile) {
+  FakeMegaScaleTpuClient client;
+  EXPECT_THAT(CompileAndLoadMaybeSubslice(
+                  client, xla::MaybeOwningMlirModule{},
+                  MakeCompileOptions({100000, 100001, 100002, 100003, 200000,
+                                      200001, 200002, 200003})),
+              IsOk());
+}
+
+TEST(TpuSubsliceUtilsTest, NonTpuClientSucceedsWithoutCompile) {
+  FakeNonTpuClient client;
+  EXPECT_THAT(CompileAndLoadMaybeSubslice(client, xla::MaybeOwningMlirModule{},
+                                          xla::CompileOptions()),
+              IsOk());
 }
 
 }  // namespace

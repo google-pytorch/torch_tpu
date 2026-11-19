@@ -61,4 +61,32 @@ xla::MaybeOwningMlirModule MakeSumOfArgumentsModule(
   return xla::MaybeOwningMlirModule(std::move(context), std::move(module));
 }
 
+xla::MaybeOwningMlirModule MakeDotChainModule(const int num_layers,
+                                              const int dim) {
+  ABSL_CHECK_GE(num_layers, 1);  // CRASH_OK
+  ABSL_CHECK_GE(dim, 1);         // CRASH_OK
+  const std::string type = absl::StrCat("tensor<", dim, "x", dim, "xbf16>");
+  std::string arguments = absl::StrCat("%x: ", type);
+  std::string body;
+  std::string cur = "%x";
+  for (int i = 0; i < num_layers; ++i) {
+    absl::StrAppend(&arguments, ", %w", i, ": ", type);
+    absl::StrAppend(&body, "    %d", i, " = stablehlo.dot_general ", cur,
+                    ", %w", i, ", contracting_dims = [1] x [0] : (", type, ", ",
+                    type, ") -> ", type, "\n");
+    absl::StrAppend(&body, "    %a", i, " = stablehlo.tanh %d", i, " : ", type,
+                    "\n");
+    cur = absl::StrCat("%a", i);
+  }
+  const std::string text =
+      absl::StrCat("func.func public @main(", arguments, ") -> ", type, " {\n",
+                   body, "    return ", cur, " : ", type, "\n}\n");
+
+  std::shared_ptr<mlir::MLIRContext> context = MakeMlirContext();
+  mlir::OwningOpRef<mlir::ModuleOp> module =
+      mlir::parseSourceString<mlir::ModuleOp>(text, context.get());
+  ABSL_CHECK(module) << "failed to parse:\n" << text;  // CRASH_OK
+  return xla::MaybeOwningMlirModule(std::move(context), std::move(module));
+}
+
 }  // namespace torch_tpu

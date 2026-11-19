@@ -552,6 +552,7 @@ torch_tpu_cc_test(
         "@com_google_absl//absl/types:span",
         "@xla//xla:shape_util",
         "@xla//xla:xla_data_proto_cc",
+        "@xla//xla/pjrt:maybe_owning_mlir_module",
         "@xla//xla/pjrt:pjrt_client",
         "@xla//xla/pjrt:pjrt_common",
         "@xla//xla/pjrt:pjrt_compiler",
@@ -560,6 +561,36 @@ torch_tpu_cc_test(
         "@xla//xla/pjrt:pjrt_executable",
         "@xla//xla/runtime:device_id",
         "@xla//xla/service:device_assignment",
+    ],
+)
+
+# Standalone TPU test target so live host-heap measurements run in an
+# isolated process without allocator noise from unrelated test suites, while
+# keeping `tpu_subslice_utils_test` fast and CPU-only.
+torch_tpu_cc_test(
+    name = "tpu_subslice_utils_tpu_test",
+    srcs = ["tpu_subslice_utils_tpu_test.cc"],
+    # go/cppdebugflags#increasing-your-size-limits
+    exec_properties = {"cpp_link.mem": "16g"},  # multiline select
+    notest_oss = True,  # NOTEST_OSS_OK=Requires libtpu > 0.0.50 with --xla_tpu_compiler_metadata_on_load support
+    requires_libtpu = True,
+    tags = ["requires-tpu-v5lite"],
+    use_tcmalloc = True,
+    deps = [
+        ":error_utils",
+        ":mlir_test_modules",
+        ":status_test_utils",
+        ":tpu_subslice_utils",
+        ":utils",
+        "//csrc/common:oss_test_main",
+        "//csrc/pjrt:pjrt_state",
+        "@com_google_absl//absl/algorithm:container",
+        "@com_google_absl//absl/base:core_headers",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
+        "@xla//xla/pjrt:pjrt_client",
+        "@xla//xla/pjrt:pjrt_executable",
+        "@xla//xla/pjrt/plugin/xla_tpu:xla_tpu_pjrt_client",  # buildcleaner: keep
     ],
 )
 
