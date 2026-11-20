@@ -25,6 +25,7 @@
 #include <optional>
 #include <ostream>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -289,6 +290,15 @@ class DeviceBufferRef {
   // ready data; this means that either the buffer has successfully finished
   // execution, or has finished a host-to-device transfer.
   [[nodiscard]] xla::Future<void> GetReadyFuture() const;
+
+  // Records an in-place device write (e.g., from a resident execution graph
+  // replay) that overwrites this materialized buffer's contents, superseding
+  // `PjRtBuffer::GetReadyFuture()` (which `PjRtCApiBuffer` memoizes on first
+  // call) for subsequent `Synchronize()`, `GetReadyFuture()`, and transfer
+  // readiness checks.
+  void RecordInPlaceWrite(
+      xla::Future<void> ready_future,
+      std::optional<c10::StreamId> stream_id = std::nullopt) const;
 
   // The DeviceBufferList that holds the referenced buffer.
   [[nodiscard]] const SharedDeviceBufferList& device_buffer_list() const {
@@ -765,14 +775,28 @@ class DeviceBufferList {
   }
 
   // Returns true if Synchronize() has already completed successfully on this
-  // DeviceBufferList.
+  // DeviceBufferList for the latest recorded in-place write epoch.
   [[nodiscard]] bool is_synchronized() const {
-    return is_synchronized_.load(std::memory_order_acquire);
+    const uint64_t synced = synced_epoch_.load(std::memory_order_acquire);
+    return synced != 0 && synced == data_.in_place_write_epoch();
   }
 
   // Awaits for the device buffer to be ready to read. If the buffer is the
   // output of computation, then also waits for the computation to be done.
   absl::Status Synchronize() const;
+
+  // Records an in-place device write onto this materialized `DeviceBufferList`,
+  // optionally updating `stream_id_` to the writing stream, and resets
+  // `is_synchronized()`.
+  void RecordInPlaceWrite(
+      xla::Future<void> ready_future,
+      std::optional<c10::StreamId> stream_id = std::nullopt);
+
+  // Returns the latest ready future recorded by `RecordInPlaceWrite()`, or
+  // `std::nullopt` if no in-place write has been recorded on this list.
+  [[nodiscard]] std::optional<xla::Future<void>> GetInPlaceReadyFuture() const {
+    return data_.GetInPlaceReadyFuture();
+  }
 
   // Awaits the PjRtBuffer to be materialized, and then returns either the
   // error encountered during materialization, or a pointer to the
@@ -849,7 +873,9 @@ class DeviceBufferList {
   // Note: two streams on different devices can have the same ID, so this must
   // be combined with device_index() to get a unique identifier.
   // 0 indicates the default stream for the device.
-  [[nodiscard]] c10::StreamId stream_id() const { return stream_id_; }
+  [[nodiscard]] c10::StreamId stream_id() const {
+    return stream_id_.load(std::memory_order_acquire);
+  }
 
  private:
   // Private constructor for a DeviceBufferList wrapping a single materialized
@@ -863,7 +889,7 @@ class DeviceBufferList {
       : data_(std::move(buffer)) {
     const auto [device_index, stream_id] = GetCurrentDeviceStreamId();
     device_index_ = device_index;
-    stream_id_ = stream_id;
+    stream_id_.store(stream_id, std::memory_order_relaxed);
     creation_index_ = g_creation_index_.fetch_add(1);
 
     auto buffer_or = data_[0];
@@ -915,7 +941,7 @@ class DeviceBufferList {
         data_(std::move(deferred_op)) {
     const auto [device_index, stream_id] = GetCurrentDeviceStreamId();
     device_index_ = device_index;
-    stream_id_ = stream_id;
+    stream_id_.store(stream_id, std::memory_order_relaxed);
     creation_index_ = g_creation_index_.fetch_add(1);
 
     {
@@ -971,7 +997,8 @@ class DeviceBufferList {
     const auto [current_device_index, current_stream_id] =
         GetCurrentDeviceStreamId();
     device_index_ = device_index_override.value_or(current_device_index);
-    stream_id_ = stream_id_override.value_or(current_stream_id);
+    stream_id_.store(stream_id_override.value_or(current_stream_id),
+                     std::memory_order_relaxed);
     creation_index_ = g_creation_index_.fetch_add(1);
 
     shapes_.emplace_back(std::move(dimensions), element_type);
@@ -988,7 +1015,8 @@ class DeviceBufferList {
     const auto [current_device_index, current_stream_id] =
         GetCurrentDeviceStreamId();
     device_index_ = device_index_override.value_or(current_device_index);
-    stream_id_ = stream_id_override.value_or(current_stream_id);
+    stream_id_.store(stream_id_override.value_or(current_stream_id),
+                     std::memory_order_relaxed);
     creation_index_ = g_creation_index_.fetch_add(1);
 
     shapes_.push_back(shape);
@@ -1053,12 +1081,11 @@ class DeviceBufferList {
   // `live_data_ptrs_` is exact for slot 0.
   std::unique_ptr<std::atomic_int64_t[]> live_data_ptrs_per_buffer_;
 
-  // Tracks whether all buffers in this DeviceBufferList have already been
-  // awaited to completion via Synchronize(). Once set to true (with release
-  // semantics), subsequent synchronization checks can short-circuit (with
-  // acquire semantics) without releasing the Python GIL or re-awaiting PJRT
-  // ready futures.
-  mutable std::atomic<bool> is_synchronized_{false};
+  // Tracks the latest completed `Synchronize()` epoch against
+  // `Data::in_place_write_epoch()`. When non-zero and equal to
+  // `data_.in_place_write_epoch()`, subsequent `Synchronize()` calls
+  // short-circuit without re-awaiting PJRT futures.
+  mutable std::atomic<uint64_t> synced_epoch_{0};
 
   // A DeviceBufferList::Data is the data backing a DeviceBufferList. It is a
   // thread-safe class that allows for deferred ops (or placeholders) to later
@@ -1231,6 +1258,16 @@ class DeviceBufferList {
     // Prints a debug string for the DeviceBufferList::Data into the ostream.
     std::ostream& PrintDebug(std::ostream& os) const;
 
+    void RecordInPlaceWrite(
+        xla::Future<void> ready_future,
+        std::atomic<c10::StreamId>* absl_nonnull stream_id_out,
+        std::optional<c10::StreamId> stream_id);
+    [[nodiscard]] std::optional<xla::Future<void>> GetInPlaceReadyFuture()
+        const;
+    [[nodiscard]] uint64_t in_place_write_epoch() const {
+      return in_place_write_epoch_.load(std::memory_order_acquire);
+    }
+
    private:
     void ValidateMaterializedBuffers(int64_t index) const;
 
@@ -1306,6 +1343,15 @@ class DeviceBufferList {
     // be set by the first thread to set materialization_started_ to true,
     // and only after populating the materialized_buffers_ field.
     xla::Promise<> materialization_promise_;
+
+    // Even when quiescent, odd while `RecordInPlaceWrite()` updates
+    // `stream_id_` / `in_place_ready_future_` under
+    // `in_place_ready_future_mu_`.
+    std::atomic<uint64_t> in_place_write_epoch_{2};
+    std::atomic_bool has_in_place_ready_future_{false};
+    mutable absl::Mutex in_place_ready_future_mu_;
+    xla::Future<void> in_place_ready_future_
+        ABSL_GUARDED_BY(in_place_ready_future_mu_);
   };
 
   // The data backing the DeviceBufferList.
@@ -1320,7 +1366,7 @@ class DeviceBufferList {
   // In TorchTPU, our "data" object is a DeviceBufferList, and so every
   // DeviceBufferList is associated with a device and stream by their IDs.
   c10::DeviceIndex device_index_;
-  c10::StreamId stream_id_;
+  std::atomic<c10::StreamId> stream_id_{0};
 };
 
 inline void DeviceBufferRef::set_layout(CustomLayout layout) const {
@@ -1395,6 +1441,13 @@ class PinnedDeviceBufferRef {
 
   std::optional<DeviceBufferRef> ref_;
 };
+
+// Returns a future that maps any non-OK status of `future` through
+// `WrapXlaError(status, context)`. When `keepalive` is non-null, keeps it
+// alive until `future` becomes ready.
+[[nodiscard]] xla::Future<void> WrapXlaErrorFuture(
+    const xla::Future<void>& future, std::string_view context,
+    absl_nullable std::shared_ptr<DeviceBufferList> keepalive = nullptr);
 
 }  // namespace torch_tpu
 

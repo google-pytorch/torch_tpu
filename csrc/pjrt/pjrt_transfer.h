@@ -176,6 +176,13 @@ class DeviceToHostTransfer {
   // RunAfter with an empty span) are idempotent and return the same future.
   xla::Future<> RunAfter(absl::Span<const xla::Future<void>> wait_for);
 
+  // Returns a future that becomes ready with `absl::OkStatus()` once the
+  // underlying PJRT transfer has been submitted (`PjRtBuffer::ToLiteral`) or
+  // once pre-transfer validation fails and completes `future()`.
+  [[nodiscard]] xla::Future<void> submission_future() const {
+    return submission_future_;
+  }
+
  private:
   // Private constructor. Use static methods to create DeviceToHostTransfer
   // objects. dst_ptr is the final write destination; dst_pinned_ptr is the
@@ -199,6 +206,9 @@ class DeviceToHostTransfer {
     const void* dst_pinned_ptr = nullptr;
     // The promise to be set when the transfer completes (or fails).
     xla::Promise<void> promise;
+    // The promise fulfilled right after submitting the transfer to PJRT (or
+    // on pre-transfer setup failure).
+    xla::Promise<void> submission_promise;
   };
 
   // Verifies that the materialization of the buffer_ref succeeded.
@@ -231,6 +241,9 @@ class DeviceToHostTransfer {
 
   // The future that will be set when the transfer completes.
   xla::Future<void> future_;
+
+  // The future that will be set once the transfer has been submitted to PJRT.
+  xla::Future<void> submission_future_;
 };
 
 // Owns a prepared PJRT raw buffer alias and its underlying DeviceBufferRef for
