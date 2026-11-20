@@ -20505,6 +20505,38 @@ module {
         golden_result=expected, torch_tpu_result=out.cpu().flatten()[:9]
     )
 
+  def test_dynamic_reshape_flatten_3d_all_dims_dynamic(self):
+    device = torch.device("tpu")
+    x = torch.arange(120, device=device, dtype=torch.float32).reshape(4, 5, 6)
+    d0 = torch.tensor(2, device=device, dtype=torch.int32)
+    d1 = torch.tensor(3, device=device, dtype=torch.int32)
+    d2 = torch.tensor(4, device=device, dtype=torch.int32)
+    shape = [torch.tensor(24, device=device, dtype=torch.int32)]
+
+    with execution_mode.set_eager_mode(execution_mode.EagerMode.DEFER_AND_FUSE):
+      x_dyn = torch.ops.tpu._set_dimension_logical_size(x, 0, d0)
+      x_dyn = torch.ops.tpu._set_dimension_logical_size(x_dyn, 1, d1)
+      x_dyn = torch.ops.tpu._set_dimension_logical_size(x_dyn, 2, d2)
+      out = torch.ops.tpu._dynamic_reshape(x_dyn, shape, [120], [True])
+
+    expected = x.cpu()[:2, :3, :4].flatten()
+    self.assert_close(
+        golden_result=expected, torch_tpu_result=out.cpu().flatten()[:24]
+    )
+
+  def test_dynamic_reshape_flatten_zero_dynamic_dim(self):
+    device = torch.device("tpu")
+    x = torch.arange(1, 25, device=device, dtype=torch.float32).reshape(2, 3, 4)
+    d1 = torch.tensor(0, device=device, dtype=torch.int32)
+    shape = [torch.tensor(0, device=device, dtype=torch.int32)]
+
+    with execution_mode.set_eager_mode(execution_mode.EagerMode.DEFER_AND_FUSE):
+      x_dyn = torch.ops.tpu._set_dimension_logical_size(x, 1, d1)
+      out = torch.ops.tpu._dynamic_reshape(x_dyn, shape, [24], [True])
+      out_sum = out.sum()
+
+    self.assertEqual(out_sum.cpu().item(), 0.0)
+
   def test_dynamic_reshape_change_dims(self):
     """Tests dynamic_reshape changing dimensions of a 2D dynamic input to another 2D dynamic shape."""
     device = torch.device("tpu")
