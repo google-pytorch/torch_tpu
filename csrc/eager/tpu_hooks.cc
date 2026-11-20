@@ -297,6 +297,13 @@ c10::Stream TpuDeviceGuardImpl::ExchangeStream(c10::Stream s) const {
     return s;
   }
 
+  if (!HasPendingUnmaterializedWork(s.device_index(), old_stream_id)) {
+    // Skip enqueuing an idle graph break when `old_stream_id` has no pending
+    // unmaterialized work (e.g., it was already materialized or had no deferred
+    // ops).
+    return c10::Stream(c10::Stream::UNSAFE, s.device(), old_stream_id);
+  }
+
   if (GetBooleanEnvOnce<kTorchTpuInternalBlockOnStreamExitEnvVar>().value_or(
           true)) {
     // Defensively block the calling thread until all deferred ops on the old
@@ -324,7 +331,6 @@ c10::Stream TpuDeviceGuardImpl::ExchangeStream(c10::Stream s) const {
     TT_THROW_IF_ERROR(EagerlyExecuteStream(
         s.device_index(), old_stream_id, MaterializationReason::kExplicitSync));
   }
-
   return c10::Stream(c10::Stream::UNSAFE, s.device(), old_stream_id);
 }
 
