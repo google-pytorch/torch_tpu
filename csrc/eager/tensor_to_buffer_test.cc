@@ -29,6 +29,10 @@
 #include "absl/types/span.h"
 #include "c10/core/Allocator.h"
 #include "c10/core/Device.h"
+#include "c10/core/DispatchKey.h"
+#include "c10/core/DispatchKeySet.h"
+#include "c10/core/ScalarType.h"
+#include "c10/core/ScalarTypeToTypeMeta.h"
 #include "c10/core/Storage.h"
 #include "c10/core/StorageImpl.h"
 #include "c10/core/TensorImpl.h"
@@ -642,6 +646,46 @@ TEST(TensorToBufferTest,
                           GetBaseBuffer(owner));
   ASSERT_TRUE(updated_base.deferred_op() != nullptr);
   EXPECT_THAT(updated_base.deferred_op()->donated_indices(), IsEmpty());
+}
+
+TEST(TensorToBufferTest,
+     AssignBufferToStorageSelfAssignNoOpsAndPreservesUniqueCowUnwrap) {
+  ScopedPythonContextCapturer capturer(OpName::kAdd);
+  const EagerMode prev_mode = GetEagerMode();
+  SetEagerMode(EagerMode::kInternalDeferAll);
+  const auto cleanup_mode =
+      absl::MakeCleanup([prev_mode]() { SetEagerMode(prev_mode); });
+
+  TT_ASSERT_OK_AND_ASSIGN(
+      const DeviceBufferRef buf,
+      CreateEmptyDeviceBufferRef({4}, mlir::ElementType::F32));
+  const at::Tensor tensor = MakeTensor(buf);
+  EXPECT_EQ(buf.live_data_ptrs(), 1);
+
+  // Re-assigning the identical DeviceBufferRef onto the same storage is a
+  // no-op and preserves the slot and live pointer count.
+  AssignBufferToStorage(buf, tensor.storage());
+  EXPECT_EQ(buf.live_data_ptrs(), 1);
+  TT_ASSERT_OK_AND_ASSIGN(const DeviceBufferRef read_buf,
+                          GetBaseBuffer(tensor));
+  EXPECT_EQ(read_buf, buf);
+
+  // Self-assigning on a unique COW storage still unwraps the COW wrapper
+  // before hitting the `slot == buffer_ref` fast path.
+  {
+    const c10::intrusive_ptr<c10::StorageImpl> cow_impl =
+        c10::impl::cow::lazy_clone_storage(
+            *tensor.storage().unsafeGetStorageImpl());
+    ASSERT_NE(cow_impl, nullptr);
+  }
+  const c10::Storage& storage = tensor.storage();
+  ASSERT_TRUE(c10::impl::cow::is_cow_data_ptr(storage.data_ptr()));
+  AssignBufferToStorage(buf, storage);
+  EXPECT_FALSE(c10::impl::cow::is_cow_data_ptr(storage.data_ptr()));
+  EXPECT_EQ(buf.live_data_ptrs(), 1);
+  TT_ASSERT_OK_AND_ASSIGN(const DeviceBufferRef after_unwrap,
+                          GetBaseBuffer(tensor));
+  EXPECT_EQ(after_unwrap, buf);
 }
 
 }  // namespace

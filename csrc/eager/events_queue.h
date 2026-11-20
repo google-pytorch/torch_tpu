@@ -341,11 +341,33 @@ struct SnapshotRequest {
 // `Event.wait(stream)`).
 using CrossStreamWait = EventSnapshot;
 
+// A pinned CPU host-to-device copy recorded on a stream during graph capture.
+struct CapturedHostCopy {
+  DeviceBufferRef placeholder;
+};
+
+// Marks an in-place non-empty storage overwrite on a stream during graph
+// capture so copy-only forked streams participate in fork-join causal ordering
+// and cross-stream storage read-after-write and buffer-visibility validation
+// without splitting surrounding deferred ops.
+struct StorageWriteMarker {
+  uint64_t write_id = 0;
+  DeviceBufferRef written_buffer;
+};
+
+// Marks a cross-stream read of a storage slot previously overwritten on another
+// stream during graph capture, validated against `StorageWriteMarker` clocks.
+struct StorageReadMarker {
+  uint64_t write_id = 0;
+};
+
 using ReadyWorkItem =
     std::variant<EagerExecution, CompiledExecution, SnapshotRequest>;
 
-using CapturedWorkItem = std::variant<EagerExecution, CompiledExecution,
-                                      SnapshotRequest, CrossStreamWait>;
+using CapturedWorkItem =
+    std::variant<EagerExecution, CompiledExecution, SnapshotRequest,
+                 CrossStreamWait, CapturedHostCopy, StorageWriteMarker,
+                 StorageReadMarker>;
 
 struct ReadyWork {
   std::vector<ReadyWorkItem> ready_work_items;
@@ -371,6 +393,24 @@ ReadyWork GetReadyWork(c10::DeviceIndex device_index, c10::StreamId stream_id);
 // tracking on those streams. Returns empty for an invalid device index.
 std::vector<StreamWork> DrainCapturedDeviceWork(c10::DeviceIndex device_index);
 
+// Records a pinned host-to-device copy placeholder onto the capturing stream's
+// work queue without flushing deferred ops (preserving single-stream XLA
+// fusion across host copies).
+void RecordCapturedHostCopy(c10::DeviceIndex device_index,
+                            c10::StreamId stream_id,
+                            DeviceBufferRef placeholder);
+
+// Records an in-place storage write marker (`write_id`, `written_buffer`) onto
+// the capturing stream's work queue without flushing deferred ops.
+void RecordCapturedStorageWrite(c10::DeviceIndex device_index,
+                                c10::StreamId stream_id, uint64_t write_id,
+                                DeviceBufferRef written_buffer);
+
+// Records a cross-stream storage read marker referencing `write_id` onto the
+// capturing stream's work queue without flushing deferred ops.
+void RecordCapturedStorageRead(c10::DeviceIndex device_index,
+                               c10::StreamId stream_id, uint64_t write_id);
+
 // Sets the core pinning mode for the given stream.
 void SetCorePinningMode(c10::DeviceIndex device_index, c10::StreamId stream_id,
                         CorePinningMode pinned);
@@ -379,6 +419,23 @@ void SetCorePinningMode(c10::DeviceIndex device_index, c10::StreamId stream_id,
 // `CorePinningMode::kUnpinned` if the stream has no state.
 [[nodiscard]] CorePinningMode GetCorePinningMode(c10::DeviceIndex device_index,
                                                  c10::StreamId stream_id);
+
+// Pending stream state captured before direct PJRT execution graph enqueueing.
+struct StreamDirectExecutionBarrier {
+  // True when deferred ops were flushed into `StreamState::work_queue_` or
+  // `StreamState::work_queue_` is non-empty on the stream.
+  bool needs_worker_flush = false;
+  // Unresolved futures indicating deferred H2D/D2H transfers that have not yet
+  // been submitted to PJRT.
+  std::vector<xla::Future<void>> wait_futures;
+};
+
+// Flushes any unqueued deferred ops on `(device_index, stream_id)` into
+// `StreamState::work_queue_` and returns whether `MaterializationWorker` must
+// be flushed and any pending deferred transfer-submission futures to await
+// before directly enqueueing work onto PJRT.
+[[nodiscard]] StreamDirectExecutionBarrier PrepareStreamForDirectExecution(
+    c10::DeviceIndex device_index, c10::StreamId stream_id);
 
 // Indicates that the current stream of unexecuted DeferredOps should be split
 // here and queued for async eager background materialization.
@@ -417,6 +474,11 @@ void EndStreamGraphCapture(c10::DeviceIndex device_index,
 [[nodiscard]] bool IsStreamCapturing(c10::DeviceIndex device_index,
                                      c10::StreamId stream_id);
 
+// Returns an error, which does not invalidate the capture, if `stream` is
+// neither `capture_stream` nor a secondary stream forked into the active graph
+// capture via `Stream.wait_event()` / `Stream.wait_stream()`.
+absl::Status ValidateGraphCaptureStream(DeviceStreamId capture_stream,
+                                        DeviceStreamId stream);
 void WriteBackMaterializationFutures(
     c10::DeviceIndex device_index, c10::StreamId stream_id,
     std::vector<xla::Future<void>>&& futures,

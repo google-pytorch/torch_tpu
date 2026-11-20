@@ -165,7 +165,21 @@ torch_tpu_cc_library(
         "@xla//xla:shape_util",
         "@xla//xla:xla_data_proto_cc",
         "@xla//xla/pjrt:pjrt_client",
-        "@xla//xla/pjrt:pjrt_executable",
+        "@xla//xla/pjrt/c:pjrt_c_api_hdrs",
+        "@xla//xla/pjrt/c:pjrt_c_api_status_utils",
+    ],
+)
+
+torch_tpu_cc_test(
+    name = "pjrt_utils_test",
+    srcs = ["pjrt_utils_test.cc"],
+    deps = [
+        ":pjrt_utils",
+        "//csrc/common:error_utils",
+        "//csrc/common:oss_test_main",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_matchers",
+        "@xla//xla/pjrt/c:pjrt_c_api_hdrs",
     ],
 )
 
@@ -232,6 +246,7 @@ torch_tpu_cc_library(
         "//csrc/eager:host_allocator",
         "//shims/torch:torch_headers",
         "@com_google_absl//absl/base:nullability",
+        "@com_google_absl//absl/container:inlined_vector",
         "@com_google_absl//absl/log:absl_check",
         "@com_google_absl//absl/log:absl_log",
         "@com_google_absl//absl/log:absl_vlog_is_on",
@@ -309,6 +324,43 @@ torch_tpu_cc_test(
         "@xla//xla/hlo/ir:hlo",
         "@xla//xla/pjrt:pjrt_client",
         "@xla//xla/pjrt:pjrt_executable",
+    ],
+)
+
+torch_tpu_cc_test(
+    name = "pjrt_transfer_test",
+    srcs = ["pjrt_transfer_test.cc"],
+    exec_properties = {
+        "cpp_link.mem": "16g",  # Needed for asan.
+    },
+    requires_libtpu = True,
+    tags = ["requires-tpu-v5lite"],
+    deps = [
+        ":pjrt_state",
+        ":pjrt_transfer",
+        "//csrc/common:error_utils",
+        "//csrc/common:oss_test_main",
+        "//csrc/common:status_test_utils",
+        "//csrc/common:thread_pool",
+        "//csrc/eager:current_stream",
+        "//csrc/eager:device_buffer",
+        "//csrc/eager:events_queue",
+        "//csrc/eager:materialize",
+        "//csrc/eager:split_traversal",
+        "//csrc/eager:structured_log_buffer",
+        "//shims/torch/c10/core:base_headers",
+        "@com_google_absl//absl/cleanup",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_matchers",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/synchronization",
+        "@com_google_absl//absl/time",
+        "@com_google_absl//absl/types:span",
+        "@stablehlo//stablehlo/integrations/cpp/builder:attr_type_builder_util",
+        "@xla//xla:future",
+        "@xla//xla:shape_util",
+        "@xla//xla:xla_data_proto_cc",
+        "@xla//xla/pjrt:pjrt_client",
     ],
 )
 
