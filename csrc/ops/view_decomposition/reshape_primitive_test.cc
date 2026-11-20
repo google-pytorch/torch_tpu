@@ -37,12 +37,11 @@ TEST(UpdateLayoutReshape, ScalarToVector) {
   ReshapePrimitive reshape{.base_sizes = {}, .new_sizes = {1, 1, 1}};
   EXPECT_TRUE(UpdateLayout(layout, reshape));
   StridedLayout expected = {
-      .strided_dims =
-          {
-              {.size = 1, .stride = 1},
-              {.size = 1, .stride = 1},
-              {.size = 1, .stride = 1},
-          },
+      .strided_dims = {
+          {.size = 1, .stride = 1},
+          {.size = 1, .stride = 1},
+          {.size = 1, .stride = 1},
+      },
       .storage_offset = 0,
   };
   EXPECT_EQ(layout, expected);

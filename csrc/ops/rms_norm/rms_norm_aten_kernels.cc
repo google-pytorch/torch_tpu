@@ -44,6 +44,7 @@
 #include "c10/core/SymIntArrayRef.h"
 #include "c10/core/impl/LocalDispatchKeySet.h"
 #include "csrc/common/aten_utils.h"
+#include "csrc/common/cache_key.h"
 #include "csrc/common/const_tensor.h"
 #include "csrc/common/device_type.h"
 #include "csrc/common/dimension_types.h"
@@ -484,7 +485,9 @@ std::tuple<at::Tensor, at::Tensor> AtenFusedRmsNormBackward(
   // (Tensor, Tensor)
   TT_KERNEL(
       OpName::kFusedRmsNormBackward, param_keys,
-      (grad_out, input, normalized_shape, rstd, weight, output_mask), {
+      (grad_out, input, normalized_shape, rstd, weight,
+       IgnoreInCacheKey(output_mask, "Each gradient is its own op")),
+      {
         TT_THROW_IF_ERROR(ValidateRmsNormBackwardInputs(
             grad_out, input, normalized_shape, rstd, weight));
 
@@ -552,18 +555,13 @@ std::tuple<at::Tensor, at::Tensor> AtenFusedRmsNormBackward(
           return std::make_tuple(std::move(grad_in), std::move(grad_w));
         }
 
-        const Dimensions empty_dims = {0};
-        const Dimensions grad_in_dims =
-            output_mask[0] ? input_dims : empty_dims;
-        const Dimensions grad_w_dims =
-            output_mask[1] ? weight_dims : empty_dims;
-
         Dimensions normalized_shape_vec = CopyIntVector(normalized_shape);
-        auto op_builder = [normalized_shape_vec =
-                               std::move(normalized_shape_vec),
-                           output_mask](absl::Span<const mlir::MlirOp> inputs,
-                                        mlir::MlirBuilder& builder)
-            -> absl::StatusOr<MlirOpResults<2>> {
+        // Builds the gradients enabled in `mask`.
+        const auto build_gradients = [normalized_shape_vec =
+                                          std::move(normalized_shape_vec)](
+                                         absl::Span<const mlir::MlirOp> inputs,
+                                         const std::array<bool, 2> mask)
+            -> absl::StatusOr<RmsNormBackwardShloResults> {
           TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=The inputs sequence is always
                          // constructed with the output grad, this op's input,
                          // the rstd tensor, and possibly followed by the
@@ -579,11 +577,9 @@ std::tuple<at::Tensor, at::Tensor> AtenFusedRmsNormBackward(
             weight_op = inputs[3];
           }
 
-          TT_ASSIGN_OR_RETURN(RmsNormBackwardShloResults results,
-                              BuildRmsNormBackwardShlo(
-                                  grad_out_op, input_op, rstd_op, weight_op,
-                                  normalized_shape_vec, output_mask));
-          return MlirOpResults<2>{results.grad_input, results.grad_weight};
+          return BuildRmsNormBackwardShlo(grad_out_op, input_op, rstd_op,
+                                          weight_op, normalized_shape_vec,
+                                          mask);
         };
 
         std::vector<at::Tensor> inputs = {grad_out, input, rstd};
@@ -596,18 +592,58 @@ std::tuple<at::Tensor, at::Tensor> AtenFusedRmsNormBackward(
         TT_ASSIGN_OR_THROW(const auto weight_dtype,
                            ConvertTo<mlir::ElementType>(w_dtype));
 
-        TT_ASSIGN_OR_THROW(
-            auto output_bufs,
-            (DispatchOp<kDynamicSize, 2>(
-                std::move(op_builder), inputs,
-                {.out_dtypes = {elem_dtype, weight_dtype},
-                 .out_dims_list = {grad_in_dims, grad_w_dims},
-                 .op_param_cache_keys = std::move(param_keys)})));
+        // Each gradient is dispatched as its own op. The outputs of one op
+        // share a `DeviceBufferList`, which frees its device memory only when
+        // all of them are dead, so a single op would keep the activation-sized
+        // `grad_in` allocated for as long as the weight's `.grad` lives.
+        at::Tensor grad_in;  // UNINITIALIZED_TENSOR_OK
+        if (output_mask[0]) {
+          // The "gradient" key tells the two ops apart in the compilation
+          // cache. Without it, they have the same cache key when the input has
+          // no batch dimensions, because both then map the same inputs to an
+          // output of the weight's shape.
+          OpParamCacheKeys grad_in_keys = param_keys.Clone();
+          TT_THROW_IF_ERROR(grad_in_keys.SetParam("gradient", "input"));
+          auto op_builder =
+              [build_gradients](
+                  absl::Span<const mlir::MlirOp> mlir_inputs,
+                  mlir::MlirBuilder& builder) -> absl::StatusOr<mlir::MlirOp> {
+            TT_ASSIGN_OR_RETURN(RmsNormBackwardShloResults results,
+                                build_gradients(mlir_inputs, {true, false}));
+            return results.grad_input;
+          };
+          TT_ASSIGN_OR_THROW(
+              DeviceBufferRef grad_in_buf,
+              DispatchOp<kDynamicSize>(
+                  std::move(op_builder), inputs,
+                  {.out_dtype = elem_dtype,
+                   .out_dims = input_dims,
+                   .op_param_cache_keys = std::move(grad_in_keys)}));
+          grad_in = MakeTensor(std::move(grad_in_buf));
+        }
 
-        return {output_mask[0] ? MakeTensor(std::move(output_bufs[0]))
-                               : at::Tensor(),
-                output_mask[1] ? MakeTensor(std::move(output_bufs[1]))
-                               : at::Tensor()};
+        at::Tensor grad_w;  // UNINITIALIZED_TENSOR_OK
+        if (output_mask[1]) {
+          TT_THROW_IF_ERROR(param_keys.SetParam("gradient", "weight"));
+          auto op_builder =
+              [build_gradients](
+                  absl::Span<const mlir::MlirOp> mlir_inputs,
+                  mlir::MlirBuilder& builder) -> absl::StatusOr<mlir::MlirOp> {
+            TT_ASSIGN_OR_RETURN(RmsNormBackwardShloResults results,
+                                build_gradients(mlir_inputs, {false, true}));
+            return results.grad_weight;
+          };
+          TT_ASSIGN_OR_THROW(
+              DeviceBufferRef grad_w_buf,
+              DispatchOp<kDynamicSize>(
+                  std::move(op_builder), inputs,
+                  {.out_dtype = weight_dtype,
+                   .out_dims = weight_dims,
+                   .op_param_cache_keys = std::move(param_keys)}));
+          grad_w = MakeTensor(std::move(grad_w_buf));
+        }
+
+        return {std::move(grad_in), std::move(grad_w)};
       });
 }
 

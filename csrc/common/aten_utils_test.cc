@@ -23,6 +23,7 @@
 #include "ATen/core/ATen_fwd.h"
 #include "ATen/core/TensorBody.h"
 #include "ATen/ops/empty.h"
+#include "absl/hash/hash_testing.h"
 #include "absl/status/status_matchers.h"
 #include "c10/core/SymInt.h"
 #include "c10/core/SymIntArrayRef.h"
@@ -419,5 +420,55 @@ TEST(AtenUtilsTest, ValidateNoOutOverlapRejectsInternalAndInputOverlap) {
                     "written-to tensor refer to a single memory location")));
 }
 
+TEST(AtenUtilsTest, HashableScalarDistinguishesSignedZeroAndNaNSign) {
+  const double qnan = std::numeric_limits<double>::quiet_NaN();
+  const double neg_qnan = std::copysign(qnan, -1.0);
+  const HashableScalar pos_zero{at::Scalar(0.0), at::ScalarType::Double};
+  const HashableScalar neg_zero{at::Scalar(-0.0), at::ScalarType::Double};
+  const HashableScalar pos_nan{at::Scalar(qnan), at::ScalarType::Double};
+  const HashableScalar pos_nan_copy{at::Scalar(qnan), at::ScalarType::Double};
+  const HashableScalar neg_nan{at::Scalar(neg_qnan), at::ScalarType::Double};
+
+  const HashableScalar complex_pos_zero{
+      at::Scalar(c10::complex<double>(0.0, 0.0)),
+      at::ScalarType::ComplexDouble};
+  const HashableScalar complex_neg_real_zero{
+      at::Scalar(c10::complex<double>(-0.0, 0.0)),
+      at::ScalarType::ComplexDouble};
+  const HashableScalar complex_neg_imag_zero{
+      at::Scalar(c10::complex<double>(0.0, -0.0)),
+      at::ScalarType::ComplexDouble};
+  const HashableScalar complex_pos_nan{
+      at::Scalar(c10::complex<double>(qnan, 1.0)),
+      at::ScalarType::ComplexDouble};
+  const HashableScalar complex_pos_nan_copy{
+      at::Scalar(c10::complex<double>(qnan, 1.0)),
+      at::ScalarType::ComplexDouble};
+  const HashableScalar complex_neg_nan{
+      at::Scalar(c10::complex<double>(neg_qnan, 1.0)),
+      at::ScalarType::ComplexDouble};
+
+  EXPECT_NE(pos_zero, neg_zero);
+  EXPECT_EQ(pos_nan, pos_nan_copy);
+  EXPECT_NE(pos_nan, neg_nan);
+  EXPECT_NE(complex_pos_zero, complex_neg_real_zero);
+  EXPECT_NE(complex_pos_zero, complex_neg_imag_zero);
+  EXPECT_EQ(complex_pos_nan, complex_pos_nan_copy);
+  EXPECT_NE(complex_pos_nan, complex_neg_nan);
+
+  EXPECT_TRUE(absl::VerifyTypeImplementsAbslHashCorrectly({
+      pos_zero,
+      neg_zero,
+      pos_nan,
+      pos_nan_copy,
+      neg_nan,
+      complex_pos_zero,
+      complex_neg_real_zero,
+      complex_neg_imag_zero,
+      complex_pos_nan,
+      complex_pos_nan_copy,
+      complex_neg_nan,
+  }));
+}
 }  // namespace
 }  // namespace torch_tpu
