@@ -448,7 +448,8 @@ class DeferredOp {
              std::vector<Shape> output_shapes,
              OpSplitMode split_mode = OpSplitMode::kNone,
              Indices donated_indices = {},
-             DeviceAssignment device_assignment = {})
+             DeviceAssignment device_assignment = {},
+             OpSideEffects side_effects = OpSideEffects::kNone)
       : op_name_(op_name),
         op_builder_(std::move(op_builder)),
         inputs_(std::move(inputs)),
@@ -457,7 +458,11 @@ class DeferredOp {
         output_shapes_(std::move(output_shapes)),
         op_param_cache_keys_(std::move(op_param_cache_keys)),
         op_context_(ScopedPythonContextCapturer::GetContext()),
-        split_mode_(split_mode) {}
+        split_mode_(split_mode),
+        side_effects_(MergeOpSideEffects(IsDistributedOp(op_name_)
+                                             ? OpSideEffects::kCollective
+                                             : OpSideEffects::kNone,
+                                         side_effects)) {}
 
   // DeferredOps are copyable and movable. Per "rule of five"
   // (https://en.cppreference.com/w/cpp/language/rule_of_three.html), we should
@@ -516,6 +521,11 @@ class DeferredOp {
     return device_assignment_.contains_pallas_kernel;
   }
 
+  // Side-effect and collective classification of executing this op (direct
+  // distributed ops, wrapped subgraphs/scans/loops/custom kernels containing
+  // collectives or local effects, or multi-device SparseCore ops).
+  [[nodiscard]] OpSideEffects side_effects() const { return side_effects_; }
+
  private:
   // The name of the deferred op.
   OpName op_name_;
@@ -554,9 +564,22 @@ class DeferredOp {
   // subgraphs for compilation.
   const OpSplitMode split_mode_ = OpSplitMode::kNone;
 
+  // Side-effect and collective classification of this op.
+  const OpSideEffects side_effects_ = OpSideEffects::kNone;
+
   friend std::ostream& operator<<(std::ostream& os,
                                   const DeferredOp& deferred_op);
 };
+
+// Returns true if executing `op` can observe or produce effects beyond its
+// returned `DeviceBufferList` or must stay globally ordered across ranks and
+// streams (distributed collectives, custom calls with communication/side
+// effects, effectful subgraphs/Pallas kernels, or multi-device SparseCore ops).
+// These ops are retained across both eager DCE and captured liveness pruning
+// even when their returned tensor references are dropped.
+[[nodiscard]] inline bool IsSideEffectingOp(const DeferredOp& op) {
+  return HasSideEffects(op.side_effects());
+}
 
 // A DeviceBufferList contains the data backing one or more tensors.
 //
@@ -617,7 +640,8 @@ class DeviceBufferList {
       std::vector<DeviceBufferRef> inputs, OpParamCacheKeys op_param_cache_keys,
       std::vector<Shape> output_shapes,
       OpSplitMode split_mode = OpSplitMode::kNone, Indices donated_indices = {},
-      DeviceAssignment device_assignment = {});
+      DeviceAssignment device_assignment = {},
+      OpSideEffects side_effects = OpSideEffects::kNone);
 
   // Creates a DeviceBufferList that represents a compiled-mode placeholder.
   // This is a buffer that is not backed by any data, but is used to represent

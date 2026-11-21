@@ -210,24 +210,6 @@ absl::Status GetActiveGraphCaptureError() {
   return GetActiveGraphCapture().Error();
 }
 
-absl::Status ValidateGraphCaptureStream(const DeviceStreamId capture_stream,
-                                        const DeviceStreamId stream) {
-  if (stream.device_index == capture_stream.device_index &&
-      stream.stream_id == capture_stream.stream_id) {
-    return absl::OkStatus();
-  }
-  // TODO(cbasile): Support multi-stream fork-join graph capture once
-  // event-based stream enrollment lands.
-  // DeviceIndex is a char type, so it is cast to int to print as a number.
-  return TT_ERROR(error::kPythonNotImplementedError)
-         << "multi-stream graph capture is not yet implemented; capture began "
-            "on (device "
-         << static_cast<int>(capture_stream.device_index) << ", stream "
-         << capture_stream.stream_id << "), but an operation ran on device "
-         << static_cast<int>(stream.device_index) << ", stream "
-         << stream.stream_id;
-}
-
 absl::Status TensorAccessedByGraphCaptureError() {
   // Clear the creation-time root op name so callers that later await the
   // placeholder do not see an unrelated op prefix from when it was installed.
@@ -236,5 +218,4 @@ absl::Status TensorAccessedByGraphCaptureError() {
           << "cannot use a tensor accessed by a graph capture in progress",
       "");
 }
-
 }  // namespace torch_tpu

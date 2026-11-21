@@ -1681,5 +1681,56 @@ TEST_F(DispatchScanTest, RepeatedDispatchReusesCachedModuleBytecode) {
   EXPECT_EQ(assoc_bc_before.get(), assoc_bc_after.get());
 }
 
+TEST_F(DispatchScanTest, PropagatesSideEffectsForScanAndAssociativeScan) {
+  const auto [input, carry_init, dummy_output, pure_body] =
+      GetStandard1DInputs();
+  pure_body->set_device_assignment(
+      DeviceAssignment(/*local=*/{0, 1}, /*global=*/{0, 1, 2, 3}));
+  const std::vector<at::Tensor> pure_scan_out = PyCreateScanOp(
+      {carry_init}, {input}, pure_body, ScanDirection::kForward, {dummy_output},
+      /*num_scan_inputs=*/1);
+  TT_ASSERT_OK_AND_ASSIGN(const DeviceBufferRef pure_scan_buf,
+                          GetBuffer(pure_scan_out[0]));
+  EXPECT_EQ(pure_scan_buf.deferred_op()->side_effects(), OpSideEffects::kNone);
+
+  const auto [eff_in, eff_carry, eff_dummy, effectful_body] =
+      GetStandard1DInputs();
+  effectful_body->MarkSideEffects(OpSideEffects::kLocal);
+  const std::vector<at::Tensor> eff_scan_out = PyCreateScanOp(
+      {eff_carry}, {eff_in}, effectful_body, ScanDirection::kForward,
+      {eff_dummy}, /*num_scan_inputs=*/1);
+  TT_ASSERT_OK_AND_ASSIGN(const DeviceBufferRef eff_scan_buf,
+                          GetBuffer(eff_scan_out[0]));
+  EXPECT_EQ(eff_scan_buf.deferred_op()->side_effects(), OpSideEffects::kLocal);
+  TT_ASSERT_OK_AND_ASSIGN(
+      const ContextedModule extracted_scan,
+      ExtractMlirFromGraph({eff_carry, eff_in}, eff_scan_out,
+                           /*use_stablehlo_bounds=*/false));
+  EXPECT_EQ(extracted_scan.side_effects(), OpSideEffects::kLocal);
+
+  const at::Tensor assoc_in = MakePlaceholderI32({4, 3});
+  const std::shared_ptr<ContextedModule> pure_combine =
+      CreateBodyModule(kAssociativeAddCombineMlir);
+  pure_combine->set_device_assignment(
+      DeviceAssignment(/*local=*/{0, 1}, /*global=*/{0, 1, 2, 3}));
+  const std::vector<at::Tensor> pure_assoc_out = PyCreateAssociativeScanOp(
+      {assoc_in}, pure_combine, ScanDirection::kForward, /*dim=*/0,
+      /*num_scan_inputs=*/1);
+  TT_ASSERT_OK_AND_ASSIGN(const DeviceBufferRef pure_assoc_buf,
+                          GetBuffer(pure_assoc_out[0]));
+  EXPECT_EQ(pure_assoc_buf.deferred_op()->side_effects(), OpSideEffects::kNone);
+
+  const std::shared_ptr<ContextedModule> eff_combine =
+      CreateBodyModule(kAssociativeAddCombineMlir);
+  eff_combine->MarkSideEffects(OpSideEffects::kCollective);
+  const std::vector<at::Tensor> eff_assoc_out = PyCreateAssociativeScanOp(
+      {assoc_in}, eff_combine, ScanDirection::kForward, /*dim=*/0,
+      /*num_scan_inputs=*/1);
+  TT_ASSERT_OK_AND_ASSIGN(const DeviceBufferRef eff_assoc_buf,
+                          GetBuffer(eff_assoc_out[0]));
+  EXPECT_EQ(eff_assoc_buf.deferred_op()->side_effects(),
+            OpSideEffects::kCollective);
+}
+
 }  // namespace
 }  // namespace torch_tpu
