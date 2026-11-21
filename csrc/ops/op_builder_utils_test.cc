@@ -4600,5 +4600,54 @@ TEST_F(FingerprintModuleForCacheKeyTest,
             FingerprintModuleForCacheKey(*sym_b));
 }
 
+TEST(ComputePhiloxStepCountTest, RoundsUpTo128BitStepsAndRejectsOverflow) {
+  using absl_testing::IsOkAndHolds;
+
+  EXPECT_THAT(ComputePhiloxStepCount(/*num_elements=*/0, /*bit_width=*/32),
+              IsOkAndHolds(uint64_t{0}));
+  EXPECT_THAT(ComputePhiloxStepCount(/*num_elements=*/1, /*bit_width=*/32),
+              IsOkAndHolds(uint64_t{1}));
+  EXPECT_THAT(ComputePhiloxStepCount(/*num_elements=*/4, /*bit_width=*/32),
+              IsOkAndHolds(uint64_t{1}));
+  EXPECT_THAT(ComputePhiloxStepCount(/*num_elements=*/5, /*bit_width=*/32),
+              IsOkAndHolds(uint64_t{2}));
+  EXPECT_THAT(ComputePhiloxStepCount(/*num_elements=*/8, /*bit_width=*/64),
+              IsOkAndHolds(uint64_t{4}));
+  EXPECT_THAT(ComputePhiloxStepCount(std::numeric_limits<int64_t>::max(),
+                                     /*bit_width=*/2),
+              IsOkAndHolds(uint64_t{1} << 57));
+  EXPECT_THAT(ComputePhiloxStepCount(std::numeric_limits<int64_t>::max(),
+                                     /*bit_width=*/64),
+              Not(IsOk()));
+}
+
+TEST(BuildRngStepOffsetShloTest, EmitsUi64StepIncrement) {
+  OpBuilderUtilsBuilder op_builder_utils_builder;
+  mlir::ModuleBuilder& mb = op_builder_utils_builder.get();
+  mlir::func::FunctionBuilder fb(mb, "main");
+  const mlir::RankedTensorType state_type = mlir::makeTensorType(
+      *fb.getOpBuilder().getContext(), {2}, mlir::ElementType::UI64);
+  mlir::MlirOp state = mlir::func::Argument(fb, state_type);
+
+  mlir::MlirOp direct_offset = BuildRngStepOffsetShlo(state, /*step_offset=*/5);
+
+  auto add_op = mlir::dyn_cast_or_null<mlir::stablehlo::AddOp>(
+      direct_offset.getValue().getDefiningOp());
+  ASSERT_TRUE(add_op);
+  EXPECT_EQ(add_op.getLhs(), state.getValue());
+  auto cst_op = mlir::dyn_cast_or_null<mlir::stablehlo::ConstantOp>(
+      add_op.getRhs().getDefiningOp());
+  ASSERT_TRUE(cst_op);
+  EXPECT_EQ(cst_op.getType(), state_type);
+  const auto attr = mlir::cast<mlir::DenseElementsAttr>(cst_op.getValue());
+  const std::vector<uint64_t> values(attr.value_begin<uint64_t>(),
+                                     attr.value_end<uint64_t>());
+  EXPECT_THAT(values, ElementsAre(uint64_t{0}, uint64_t{5}));
+
+  mlir::func::Return(fb, direct_offset);
+  const mlir::OwningOpRef<mlir::ModuleOp> module = mb.build();
+  EXPECT_TRUE(mlir::succeeded(mlir::verify(module.get())));
+}
+
 }  // namespace
 }  // namespace torch_tpu
