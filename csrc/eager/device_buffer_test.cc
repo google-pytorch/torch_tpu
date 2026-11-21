@@ -144,5 +144,45 @@ TEST(DeviceBufferRefTest,
   EXPECT_TRUE(MayHaveDynamicShapeInDeferredGraph(root_refs[0]));
 }
 
+TEST(DeferredOpTest, IsSideEffectingOpTracksDistributedAndExplicitSideEffects) {
+  ScopedPythonContextCapturer capturer(OpName::kEmpty);
+  const Shape shape(Dimensions{4}, mlir::ElementType::F32);
+
+  TT_ASSERT_OK_AND_ASSIGN(
+      std::vector<DeviceBufferRef> multi_device_pure_refs,
+      DeviceBufferList::CreateDeferred(
+          OpName::kCustomKernel, DummyMlirBuilder, {},
+          OpParamCacheKeys::Empty(), {shape}, OpSplitMode::kNone,
+          /*donated_indices=*/{},
+          DeviceAssignment(/*local=*/{0, 1}, /*global=*/{0, 1, 2, 3},
+                           /*contains_pallas_kernel=*/true),
+          OpSideEffects::kNone));
+  EXPECT_EQ(multi_device_pure_refs[0].deferred_op()->side_effects(),
+            OpSideEffects::kNone);
+  EXPECT_FALSE(IsSideEffectingOp(*multi_device_pure_refs[0].deferred_op()));
+
+  TT_ASSERT_OK_AND_ASSIGN(
+      std::vector<DeviceBufferRef> explicit_effect_refs,
+      DeviceBufferList::CreateDeferred(
+          OpName::kCustomKernel, DummyMlirBuilder, {},
+          OpParamCacheKeys::Empty(), {shape}, OpSplitMode::kNone,
+          /*donated_indices=*/{}, DeviceAssignment{}, OpSideEffects::kLocal));
+  EXPECT_EQ(explicit_effect_refs[0].deferred_op()->side_effects(),
+            OpSideEffects::kLocal);
+  EXPECT_TRUE(IsSideEffectingOp(*explicit_effect_refs[0].deferred_op()));
+
+  for (const OpName op_name :
+       {OpName::kDistributedAllReduce, OpName::kRaggedAllToAll,
+        OpName::kRaggedAllToAllOut}) {
+    TT_ASSERT_OK_AND_ASSIGN(
+        std::vector<DeviceBufferRef> distributed_refs,
+        DeviceBufferList::CreateDeferred(op_name, DummyMlirBuilder, {},
+                                         OpParamCacheKeys::Empty(), {shape}));
+    EXPECT_EQ(distributed_refs[0].deferred_op()->side_effects(),
+              OpSideEffects::kCollective);
+    EXPECT_TRUE(IsSideEffectingOp(*distributed_refs[0].deferred_op()));
+  }
+}
+
 }  // namespace
 }  // namespace torch_tpu

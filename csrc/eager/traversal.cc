@@ -945,6 +945,22 @@ absl::StatusOr<DeviceAssignment> Traversal::ResolveDeviceAssignment() const {
   return *resolved_da_;
 }
 
+OpSideEffects Traversal::DetectSideEffects() const {
+  OpSideEffects side_effects = OpSideEffects::kNone;
+  for (const auto& buffer_list : execution_order_) {
+    const auto& deferred_op = buffer_list->deferred_op();
+    if (deferred_op == nullptr) {
+      continue;
+    }
+    side_effects =
+        MergeOpSideEffects(side_effects, deferred_op->side_effects());
+    if (side_effects == OpSideEffects::kCollective) {
+      return OpSideEffects::kCollective;
+    }
+  }
+  return side_effects;
+}
+
 absl::Status Traversal::ApplyDeviceAssignmentToCompileSpec(
     CompilationSpec& spec, absl::Span<const int64_t> resolved_da) const {
   // A non-empty resolved device assignment (collectives, Pallas, SparseCore)

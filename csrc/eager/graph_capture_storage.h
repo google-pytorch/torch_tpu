@@ -91,7 +91,7 @@ struct CapturedGraphStorages {
 // each slot, and every storage created during capture, is kept alive until
 // tracking ends. Tracked reads, writes, `MakeDataPtr` allocations, and
 // `ReplaceStorageDataPtr` replacements fail if the current stream or target
-// device does not match `capture_stream`. Reading, writing, or replacing a
+// device is not an enrolled capture stream. Reading, writing, or replacing a
 // copy-on-write storage, or replacing a storage that existed before capture,
 // also fails. An explicit FX trace during capture does not track new storages,
 // while tracked reads (except compile-mode placeholders), writes, and resizes
@@ -118,7 +118,7 @@ CapturedGraphStorages EndGraphCaptureStorageTracking(uint64_t capture_id);
 // the active graph capture copies to the TPU device `device_index`, so that
 // every replay copies the contents that `host` has at replay time. Preserves
 // `custom_layout` on the placeholder when provided. Returns an error if the
-// copy is not on a capturing stream.
+// copy is not on an enrolled capture stream.
 absl::StatusOr<DeviceBufferRef> CreateCapturedHostInput(
     const at::Tensor& host, c10::DeviceIndex device_index,
     std::optional<CustomLayout> custom_layout = std::nullopt);
@@ -168,6 +168,12 @@ enum class FxTraceStorageAccess {
 // tracked by that capture.
 absl::Status ValidateFxTraceStorageAccessDuringGraphCapture(
     const c10::Storage& storage, FxTraceStorageAccess access);
+
+// Validates capture stream, FX-trace, and COW/owning-storage preconditions for
+// a zero-element TPU-to-TPU copy during an active graph capture without
+// emitting any storage write or read markers.
+absl::Status ValidateNoOpStorageCopyDuringGraphCapture(
+    const c10::Storage& src_storage, const c10::Storage& dest_storage);
 
 namespace internal {
 

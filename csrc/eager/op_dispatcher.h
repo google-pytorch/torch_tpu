@@ -135,6 +135,7 @@ struct DispatchOpOptions {
   OpSplitMode split_mode = OpSplitMode::kNone;
   Indices donated_indices = {};
   DeviceAssignment device_assignment = {};
+  OpSideEffects side_effects = OpSideEffects::kNone;
   // Set by DispatchOpOut when it has automatically donated input buffers to the
   // outputs (see AutoDonateInPlaceBuffers). The bases of the donated inputs are
   // then donated to any views created for them, and the op is created with
@@ -157,6 +158,7 @@ struct DispatchOpOptions<kDynamicSize> {
   OpSplitMode split_mode = OpSplitMode::kNone;
   Indices donated_indices = {};
   DeviceAssignment device_assignment = {};
+  OpSideEffects side_effects = OpSideEffects::kNone;
   // Set by DispatchOpOut when it has automatically donated input buffers to the
   // outputs (see AutoDonateInPlaceBuffers). The bases of the donated inputs are
   // then donated to any views created for them, and the op is created with
@@ -179,6 +181,7 @@ struct DispatchOpOptions<1> {
   OpSplitMode split_mode = OpSplitMode::kNone;
   Indices donated_indices = {};
   DeviceAssignment device_assignment = {};
+  OpSideEffects side_effects = OpSideEffects::kNone;
   VersionBump version_bump = VersionBump::kBump;
   // Set by DispatchOpOut when it has automatically donated input buffers to the
   // outputs (see AutoDonateInPlaceBuffers). The bases of the donated inputs are
@@ -386,6 +389,7 @@ DeferredOpParams MakeDeferredOpParams(
       .split_mode = options.split_mode,
       .donated_indices = std::move(options.donated_indices),
       .device_assignment = std::move(options.device_assignment),
+      .side_effects = options.side_effects,
       .allow_materialization = !options.autodonated,
   };
 
