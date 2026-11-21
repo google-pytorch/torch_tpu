@@ -24,7 +24,9 @@ Handles the following details for per-op unit testing:
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 import dataclasses
 import enum
+import functools
 import itertools
+import operator
 from typing import Any
 
 from absl import logging
@@ -132,21 +134,41 @@ def _format_plan_label(tensor_dims: Sequence[TensorDim]) -> str:
 
 
 @dataclasses.dataclass(frozen=True)
+class SizeArgSubstitution:
+  """Replaces an int argument of an op with a product of dimension sizes.
+
+  Attributes:
+    path: Location of the int in the op's `(args, kwargs)`: `("args", i, ...)`
+      or `("kwargs", name, ...)`, where trailing indices select elements of
+      nested lists or tuples.
+    tensor_dims: Dimensions whose sizes multiply to the int, at least one of
+      which is dynamic (e.g., `(t0d0, t0d1)` for the `25` in reshaping a `(5, 5,
+      5)` tensor to `(25, 5)`).
+  """
+
+  path: tuple[str | int, ...]
+  tensor_dims: tuple[TensorDim, ...]
+
+
+@dataclasses.dataclass(frozen=True)
 class DynamicMarkingPlan:
   """A deterministic plan describing which tensor dimensions to mark dynamic.
 
   Attributes:
     label: Identifier used in subtest names and `--dynamism_plan_filter` (e.g.,
-      `"t0d0"`, `"t0d0_t0d1"`).
+      `"t0d0"`, `"t0d0_t0d1"`, `"t0d0_symint_args"`).
     tensor_dims: Strictly ascending, duplicate-free `TensorDim` targets to mark
       dynamic on the primary input.
     coupled_dims: Validated dimensions across all input tensors to mark dynamic
       together when executing this plan.
+    size_arg_substitutions: Int arguments to pass as the sizes of dynamic
+      dimensions (i.e., as SymInts in compiled modes) instead of as constants.
   """
 
   label: str
   tensor_dims: tuple[TensorDim, ...] = ()
   coupled_dims: tuple[TensorDim, ...] = ()
+  size_arg_substitutions: tuple[SizeArgSubstitution, ...] = ()
 
   def __post_init__(self) -> None:
     if any(td.tensor_index < 0 or td.dim < 0 for td in self.tensor_dims) or any(
@@ -186,6 +208,193 @@ def _collect_tensors(op_args: _OpArgs) -> list[torch.Tensor]:
       )
       if isinstance(x, torch.Tensor)
   ]
+
+
+def _replace_at(container: Any, path: Sequence[str | int], value: Any) -> Any:
+  """Returns a copy of nested `container` with the item at `path` replaced."""
+  key, rest = path[0], path[1:]
+  child = _replace_at(container[key], rest, value) if rest else value
+  if isinstance(container, Mapping):
+    return {**container, key: child}
+  items = list(container)
+  items[key] = child  # pyrefly: ignore[unsupported-operation]
+  return tuple(items) if isinstance(container, tuple) else items
+
+
+def _substitute_size_args(
+    op_args: _OpArgs, substitutions: Sequence[SizeArgSubstitution]
+) -> _OpArgs:
+  """Returns `op_args` with each substituted int replaced by tensor sizes."""
+  tensors = _collect_tensors(op_args)
+  args_and_kwargs: dict[str, Any] = {
+      "args": tuple(op_args.args),
+      "kwargs": dict(op_args.kwargs),
+  }
+  for substitution in substitutions:
+    sizes = [
+        tensors[td.tensor_index].size(td.dim) for td in substitution.tensor_dims
+    ]
+    args_and_kwargs = _replace_at(
+        args_and_kwargs,
+        substitution.path,
+        functools.reduce(operator.mul, sizes),
+    )
+  return _OpArgs(
+      op_args.input_value, args_and_kwargs["args"], args_and_kwargs["kwargs"]
+  )
+
+
+def with_size_args(
+    op_func: Callable[..., Any],
+    substitutions: Sequence[SizeArgSubstitution],
+) -> Callable[..., Any]:
+  """Returns `op_func` with the substituted int args computed from tensor sizes.
+
+  Under `torch.compile`, the sizes of dimensions marked dynamic are SymInts, so
+  the op receives these args as SymInts (or SymInt expressions such as
+  `s0 * s1`). The values are unchanged, so the results match those of
+  `op_func`.
+
+  Args:
+    op_func: Callable for the active op variant.
+    substitutions: Int arguments to replace with tensor sizes.
+  """
+
+  def wrapped(input_value: Any, *args: Any, **kwargs: Any) -> Any:
+    op_args = _substitute_size_args(
+        _OpArgs(input_value, args, kwargs), substitutions
+    )
+    return op_func(op_args.input_value, *op_args.args, **op_args.kwargs)
+
+  return wrapped
+
+
+def _group_consecutive_dims(
+    shape: Sequence[int], target: Sequence[int]
+) -> list[tuple[int, ...]] | None:
+  """Maps each entry of `target` to the consecutive dims of `shape` it spans.
+
+  This is how `view` and `reshape` map dimensions: e.g., `(5, 5, 5)` to
+  `(25, 5)` gives `[(0, 1), (2,)]`. Size-1 dims are attached to the current
+  entry.
+
+  Args:
+    shape: Shape of the tensor.
+    target: Candidate target shape with non-negative entries.
+
+  Returns:
+    The dims of `shape` spanned by each entry of `target`, or None if `target`
+    is not a regrouping of consecutive dims of `shape`.
+  """
+  groups: list[tuple[int, ...]] = []
+  dim = 0
+  for entry in target:
+    group: list[int] = []
+    product = 1
+    while dim < len(shape) and (product < entry or shape[dim] == 1):
+      product *= shape[dim]
+      group.append(dim)
+      dim += 1
+    if product != entry:
+      return None
+    groups.append(tuple(group))
+  if any(shape[d] != 1 for d in range(dim, len(shape))):
+    return None
+  return groups
+
+
+_MIN_1BYTE_MULTI_DIM_LAYOUT_LIBTPU_RELEASE = (0, 0, 54)
+_TILE_LAYOUT_1BYTE_DENY_REASON = (
+    "XLA fails layout verification with 'layout does not match any allowed"
+    " tile kind'"
+)
+
+
+def supports_1byte_multi_dim_layout() -> bool:
+  """Returns whether XLA/PJRT preserves dynamic dims in 1-byte entry layouts."""
+  return (
+      ver := utils.libtpu_version()
+  ) is None or ver >= _MIN_1BYTE_MULTI_DIM_LAYOUT_LIBTPU_RELEASE
+
+
+def _is_non_bool_int(obj: Any) -> bool:
+  return isinstance(obj, int) and not isinstance(obj, bool)
+
+
+def _match_regrouped_shape(
+    target: Sequence[int],
+    path: tuple[str | int, ...],
+    tensors: Sequence[torch.Tensor],
+    dynamic: set[TensorDim],
+) -> list[SizeArgSubstitution]:
+  """Matches `target` as a consecutive-dim regrouping of a tensor in `dynamic`."""
+  for tensor_index in sorted({td.tensor_index for td in dynamic}):
+    groups = _group_consecutive_dims(
+        [int(sz) for sz in tensors[tensor_index].shape], target
+    )
+    if groups is None:
+      continue
+    matches = []
+    for i, group in enumerate(groups):
+      tds = tuple(TensorDim(tensor_index, d) for d in group)
+      if any(td in dynamic for td in tds):
+        matches.append(SizeArgSubstitution(path=path + (i,), tensor_dims=tds))
+    if matches:
+      return matches
+  return []
+
+
+def _find_size_arg_substitutions(
+    op_args: _OpArgs, coupled_dims: Sequence[TensorDim]
+) -> tuple[SizeArgSubstitution, ...]:
+  """Returns substitutions for shape/size sequence args derived from dynamic dims.
+
+  Scans list/tuple arguments in `op_args.args` and `op_args.kwargs` (skipping
+  bare scalar ints, which are often unrelated to tensor shapes):
+    1. Shape regrouping: an int sequence that partitions consecutive dims of a
+       tensor with dynamic dims has each entry spanning a dynamic dim replaced
+       by the product of the spanned dim sizes.
+       Example: `reshape(x[5, 5, 5], (25, 5))` with all dims dynamic ->
+       `25` becomes `x.size(0) * x.size(1)` and `5` becomes `x.size(2)`.
+    2. Element match (fallback): for any other int sequence (e.g. `expand` or
+       `reshape` with `-1`), elements equal to a dynamic dim's size are
+       replaced by that dim's size.
+       Example: `expand(x[5, 5], (2, 5, 5))` with `t0d0` dynamic -> each `5`
+       becomes `x.size(0)`, while `2` stays constant.
+
+  Args:
+    op_args: Operator inputs.
+    coupled_dims: Dimensions marked dynamic by the plan.
+  """
+  tensors = _collect_tensors(op_args)
+  dynamic = set(coupled_dims)
+  dim_for_size: dict[int, TensorDim] = {}
+  for td in coupled_dims:
+    dim_for_size.setdefault(int(tensors[td.tensor_index].shape[td.dim]), td)
+
+  substitutions: list[SizeArgSubstitution] = []
+
+  def visit(obj: Any, path: tuple[str | int, ...]) -> None:
+    if not isinstance(obj, (list, tuple)):
+      return
+    if obj and all(_is_non_bool_int(x) and x >= 0 for x in obj):
+      if matches := _match_regrouped_shape(obj, path, tensors, dynamic):
+        substitutions.extend(matches)
+        return
+    for i, item in enumerate(obj):
+      if _is_non_bool_int(item):
+        if (td := dim_for_size.get(item)) is not None:
+          substitutions.append(
+              SizeArgSubstitution(path=path + (i,), tensor_dims=(td,))
+          )
+      elif isinstance(item, (list, tuple)):
+        visit(item, path + (i,))
+
+  for i, arg in enumerate(op_args.args):
+    visit(arg, ("args", i))
+  for name, value in _normalize_kwargs(op_args.kwargs).items():
+    visit(value, ("kwargs", name))
+  return tuple(substitutions)
 
 
 # Exceptions indicating `FakeTensorMode` cannot trace the op at all.
@@ -307,6 +516,7 @@ def _run_fake_op(
     *,
     mode: DynamismMode,
     dynamic_dims: Collection[TensorDim],
+    size_arg_substitutions: Sequence[SizeArgSubstitution] = (),
 ) -> tuple[symbolic_shapes.ShapeEnv, dict[TensorDim, sympy.Basic]]:
   """Traces `op_func` (and backward in `COMPILE_GRAD`) on `FakeTensor`s.
 
@@ -315,6 +525,8 @@ def _run_fake_op(
     op_args: Operator inputs (`input_value`, `args`, `kwargs`).
     mode: Dynamism execution mode (`EAGER`, `COMPILE`, or `COMPILE_GRAD`).
     dynamic_dims: Set of `TensorDim`s to mark dynamic.
+    size_arg_substitutions: Int args to pass as the (symbolic) sizes of dynamic
+      dimensions.
 
   Returns:
     A `(shape_env, initial_syms)` pair with the populated `ShapeEnv` and a map
@@ -333,6 +545,8 @@ def _run_fake_op(
       mode=mode,
       dynamic_dims=dynamic_dims,
   )
+  if size_arg_substitutions:
+    fake_op_args = _substitute_size_args(fake_op_args, size_arg_substitutions)
 
   # Run the op symbolically to record unifications and guards on `shape_env`.
   with fake_mode:
@@ -592,10 +806,10 @@ DYNAMISM_DENY_LISTS: DenyList = {
         "gather": ALL_MODES,
         # Compiled backward loses grad_fn when hidden size is dynamic.
         "gru.input": {COMPILE_GRAD},
-        # Fails to inline MLIR functions on bounded inputs. COMPILE is triaged
-        # under "XLA fails layout verification with 'layout does not match any
-        # allowed tile kind'".
-        "index_copy": {COMPILE_GRAD},
+        # TensorType::clone() preserves rank-2 bounds on a rank-0 scalar
+        # tensor, aborting in builds with MLIR assertions enabled (compile),
+        # and fails to inline MLIR functions on bounded inputs (compile_grad).
+        "index_copy": {COMPILE, COMPILE_GRAD},
         # BuildMlirModule fails to inline MLIR functions on bounded inputs.
         "index_fill": ALL_MODES,
         # XLA customCall "Cholesky" does not support bounded dynamic shapes.
@@ -708,9 +922,9 @@ DYNAMISM_DENY_LISTS: DenyList = {
         "unsqueeze": {COMPILE, COMPILE_GRAD},
         "unsqueeze_copy": {COMPILE, COMPILE_GRAD},
     },
-    # Fix XLA TPU tile layout verification for multi-dim
-    # <=128 bounded 1-byte (pred/s8/u8/f8) shapes.
-    "XLA fails layout verification with 'layout does not match any allowed tile kind'": {
+    # Only enforced on libtpu < 0.0.54 (see `supports_1byte_multi_dim_layout`).
+    # TODO: b/449736443 - Remove once OSS requires libtpu >= 0.0.54.
+    _TILE_LAYOUT_1BYTE_DENY_REASON: {
         "__lshift__": {COMPILE},
         "__rshift__": {COMPILE},
         # The bool `mask` output has the bounded dimensions of the input.
@@ -723,10 +937,10 @@ DYNAMISM_DENY_LISTS: DenyList = {
         "clamp": {COMPILE, COMPILE_GRAD},
         "clone": {COMPILE},
         "eq": {COMPILE},
+        "expand": {COMPILE},
         "flip": {COMPILE},
         "floor": {COMPILE},
         "full_like": {COMPILE},
-        "index_copy": {COMPILE},
         # COMPILE is triaged under "untriaged: buffer dimension mismatch".
         "isinf": {COMPILE_GRAD},
         "isnan": {COMPILE, COMPILE_GRAD},
@@ -896,6 +1110,8 @@ DYNAMISM_DENY_LISTS: DenyList = {
     "untriaged: unknown failure": {
         # Input SymInt is not present in example_inputs.
         "_thnn_fused_gru_cell": {COMPILE_GRAD},
+        # Unhandled SymInt repeats in the compiled FX graph (`_symint_args`).
+        "repeat": {COMPILE},
         # Compiled backward graph codegen emits invalid Python.
         "std": {COMPILE_GRAD},
         "var": {COMPILE_GRAD},
@@ -971,6 +1187,11 @@ def verify_op_supports_dynamism(
         SkipCategory.NOT_APPLICABLE,
     )
   reason = _find_reason(DYNAMISM_DENY_LISTS, op_info, mode)
+  if (
+      reason == _TILE_LAYOUT_1BYTE_DENY_REASON
+      and supports_1byte_multi_dim_layout()
+  ):
+    reason = None
   if reason is not None:
     return DynamismSkip(
         f"Op {display_name} is not supported in {mode.value} dynamism mode:"
@@ -1101,6 +1322,7 @@ class DynamicOpInfo:
       op_args: _OpArgs,
       coupled: Sequence[TensorDim],
       mode: DynamismMode,
+      size_arg_substitutions: Sequence[SizeArgSubstitution] = (),
   ) -> bool:
     """Returns True if `coupled` stays dynamic and satisfies shape guards.
 
@@ -1109,6 +1331,8 @@ class DynamicOpInfo:
       op_args: Operator inputs.
       coupled: `TensorDim`s to mark dynamic together for validation.
       mode: Dynamism execution mode.
+      size_arg_substitutions: Int args to pass as the sizes of dynamic
+        dimensions while tracing.
 
     Returns:
       `True` if tracing succeeds with every dimension in `coupled` remaining
@@ -1133,6 +1357,7 @@ class DynamicOpInfo:
           op_args,
           mode=mode,
           dynamic_dims=set(coupled),
+          size_arg_substitutions=size_arg_substitutions,
       )
     except _UNTRACEABLE_FAKE_OP_EXCEPTIONS:
       raise
@@ -1404,7 +1629,7 @@ class DynamicOpInfo:
       proposed_by_candidate = self._discover_coupled_dims(
           candidates, tensors, op_args, effective_op_func, mode
       )
-      return self._validate_coupled_plans(
+      plans = self._validate_coupled_plans(
           candidates, proposed_by_candidate, op_args, effective_op_func, mode
       )
     except _UNTRACEABLE_FAKE_OP_EXCEPTIONS as e:
@@ -1412,6 +1637,75 @@ class DynamicOpInfo:
           f"FakeTensorMode cannot trace {self.op_info.name} in {mode.value}"
           f" mode: {type(e).__name__}: {e}"
       ) from e
+    plans += self._symint_args_plans(
+        candidates, proposed_by_candidate, op_args, effective_op_func, mode
+    )
+    return plans
+
+  def _symint_args_plans(
+      self,
+      candidates: Sequence[TensorDim],
+      proposed_by_candidate: Mapping[TensorDim, tuple[TensorDim, ...]],
+      op_args: _OpArgs,
+      op_func: Callable[..., Any],
+      mode: DynamismMode,
+  ) -> tuple[DynamicMarkingPlan, ...]:
+    """Returns plans that pass shape/size sequence args as dynamic dim sizes.
+
+    In compiled modes, for each group of coupled dims (and all candidates
+    merged), shape/size sequence args derived from the dynamic dims (e.g., the
+    target shape of `view`, `reshape`, or `expand`) are passed as SymInt
+    expressions. Groups without such args, or whose substitutions do not trace
+    or make a dim static, get no plan.
+
+    Args:
+      candidates: Candidate `TensorDim`s on the primary input tensor.
+      proposed_by_candidate: Mapping from each candidate to the coupled
+        `TensorDim` group.
+      op_args: Operator inputs (`input_value`, `args`, `kwargs`).
+      op_func: Callable for the active op variant.
+      mode: Dynamism execution mode (`EAGER`, `COMPILE`, or `COMPILE_GRAD`).
+    """
+    if mode not in (DynamismMode.COMPILE, DynamismMode.COMPILE_GRAD):
+      return ()
+
+    # Candidates whose dims specialize (e.g., by a constant `view` shape) have
+    # no proposed group, so try them on their own with SymInt args.
+    groups: dict[tuple[TensorDim, ...], tuple[TensorDim, ...]] = {}
+    for candidate in candidates:
+      groups.setdefault(
+          proposed_by_candidate.get(candidate) or (candidate,), (candidate,)
+      )
+    # Also mark all candidates together, e.g. `(s0 * s1, s2)` for `reshape`.
+    if len(candidates) >= 2:
+      merged = tuple(sorted({td for group in groups for td in group}))
+      groups.setdefault(merged, tuple(candidates))
+
+    symint_args_plans = []
+    for coupled, tensor_dims in groups.items():
+      substitutions = _find_size_arg_substitutions(op_args, coupled)
+      if not substitutions:
+        continue
+      try:
+        is_valid = self._is_valid_coupled_plan(
+            op_func,
+            op_args,
+            coupled,
+            mode,
+            size_arg_substitutions=substitutions,
+        )
+      except _UNTRACEABLE_FAKE_OP_EXCEPTIONS:
+        is_valid = False
+      if is_valid:
+        symint_args_plans.append(
+            DynamicMarkingPlan(
+                label=f"{_format_plan_label(tensor_dims)}_symint_args",
+                tensor_dims=tensor_dims,
+                coupled_dims=coupled,
+                size_arg_substitutions=substitutions,
+            )
+        )
+    return tuple(symint_args_plans)
 
   def mark_dynamic(
       self,
