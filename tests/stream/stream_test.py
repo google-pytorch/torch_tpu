@@ -575,6 +575,81 @@ class TpuStreamsTest(seed_test_utils.RepeatableTest):
           torch.equal(sparse, cpu_x + 1), msg=f'runtime_size={runtime_size}'
       )
 
+  @parameterized.named_parameters(
+      ('dense_root_sparse_fork', 'dense', 'sparse'),
+      ('sparse_root_dense_fork', 'sparse', 'dense'),
+  )
+  @absltest.skipIf(
+      utils.get_torch_version() < (2, 12),
+      'torch.accelerator.Graph requires PyTorch >= 2.12.',
+  )
+  @oss_utils.skip_in_oss(
+      'OSS libtpu version not high enough to support pinning'
+  )
+  def test_graph_multi_stream_pinned_dense_and_sparse_fork_join(
+      self, root_pinned, fork_pinned
+  ):
+    """Tests graph capture and replay across dense and sparse pinned streams."""
+    root_stream = torch.tpu.Stream(pinned=root_pinned)
+    fork_stream = torch.tpu.Stream(pinned=fork_pinned)
+    self.assertEqual(root_stream.is_dense, root_pinned == 'dense')
+    self.assertEqual(root_stream.is_sparse, root_pinned == 'sparse')
+    self.assertEqual(fork_stream.is_dense, fork_pinned == 'dense')
+    self.assertEqual(fork_stream.is_sparse, fork_pinned == 'sparse')
+
+    x_cpu = torch.tensor([10, 20, -5, (1 << 40) + 7], dtype=torch.int64)
+    y_stem_cpu = torch.tensor([1, 2, 3, 4], dtype=torch.int64)
+    y_root_cpu = torch.tensor([5, -3, 8, 11], dtype=torch.int64)
+    y_fork_cpu = torch.tensor([2, 7, -4, 3], dtype=torch.int64)
+    x = x_cpu.to('tpu')
+    y_stem = y_stem_cpu.to('tpu')
+    y_root = y_root_cpu.to('tpu')
+    y_fork = y_fork_cpu.to('tpu')
+
+    graph = torch.accelerator.Graph(keep_graph=True)
+    with root_stream, graph:
+      stem = x + y_stem
+      fork_stream.wait_stream(root_stream)
+      root_out = stem + y_root
+      with fork_stream:
+        fork_out = stem - y_fork
+      root_stream.wait_stream(fork_stream)
+      out = root_out + fork_out
+
+    dump_path = self.create_tempfile().full_path
+    graph.debug_dump(dump_path)
+    with open(dump_path, 'r', encoding='utf-8') as f:
+      dump_text = f.read()
+
+    expected_compute_type = {
+        'dense': 'dense',
+        'sparse': 'sparseoffload',
+    }
+    root_compute_type = expected_compute_type[root_pinned]
+    fork_compute_type = expected_compute_type[fork_pinned]
+    modules = [f'module {chunk}' for chunk in dump_text.split('module ')[1:]]
+    add_modules = [m for m in modules if 'stablehlo.add' in m]
+    sub_modules = [m for m in modules if 'stablehlo.subtract' in m]
+    self.assertNotEmpty(add_modules)
+    self.assertLen(sub_modules, 1)
+    for add_module in add_modules:
+      self.assertIn(f'_xla_compute_type = "{root_compute_type}"', add_module)
+    self.assertIn(f'_xla_compute_type = "{fork_compute_type}"', sub_modules[0])
+
+    graph.replay()
+    expected1 = (x_cpu + y_stem_cpu + y_root_cpu) + (
+        x_cpu + y_stem_cpu - y_fork_cpu
+    )
+    self.assertTrue(torch.equal(out.cpu(), expected1))
+
+    x_cpu2 = torch.tensor([-9, 42, 0, (1 << 35) - 3], dtype=torch.int64)
+    x.copy_(x_cpu2)
+    graph.replay()
+    expected2 = (x_cpu2 + y_stem_cpu + y_root_cpu) + (
+        x_cpu2 + y_stem_cpu - y_fork_cpu
+    )
+    self.assertTrue(torch.equal(out.cpu(), expected2))
+
 
 class TorchStreamsTest(seed_test_utils.RepeatableTest):
   """Tests for torch.Stream and torch.Event.

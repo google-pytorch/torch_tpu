@@ -66,6 +66,7 @@
 #include "torch/headeronly/core/Layout.h"
 #include "torch/headeronly/core/MemoryFormat.h"
 #include "torch/headeronly/core/ScalarType.h"
+#include "xla/tsl/framework/allocator.h"
 #if !TT_TORCH_VERSION_GE(2, 16)
 #include <variant>
 #endif
@@ -150,8 +151,11 @@ absl::Status OverwriteNonCapturedStorageSlot(const c10::Storage& storage,
     }
 #endif
   }
-  internal::ReplaceSlotBuffer(internal::GetStorageSlot(storage),
-                              std::move(buffer_ref));
+  DeviceBufferRef& slot = internal::GetStorageSlot(storage);
+  if (slot == buffer_ref) {
+    return absl::OkStatus();
+  }
+  internal::ReplaceSlotBuffer(slot, std::move(buffer_ref));
   return absl::OkStatus();
 }
 

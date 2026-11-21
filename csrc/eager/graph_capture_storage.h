@@ -118,7 +118,7 @@ CapturedGraphStorages EndGraphCaptureStorageTracking(uint64_t capture_id);
 // the active graph capture copies to the TPU device `device_index`, so that
 // every replay copies the contents that `host` has at replay time. Preserves
 // `custom_layout` on the placeholder when provided. Returns an error if the
-// copy is not on a capturing stream.
+// copy is not on an enrolled capture stream.
 absl::StatusOr<DeviceBufferRef> CreateCapturedHostInput(
     const at::Tensor& host, c10::DeviceIndex device_index,
     std::optional<CustomLayout> custom_layout = std::nullopt);

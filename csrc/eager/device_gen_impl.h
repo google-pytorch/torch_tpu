@@ -171,8 +171,8 @@ class DeviceGeneratorImplBase : public c10::GeneratorImpl {
 
   // Advances the underlying RNG state tensor by the specified number of random
   // bits consumed by a kernel execution.
-  absl::Status AdvanceDeviceStateTensor(int64_t num_elements,
-                                        int64_t bit_width);
+  virtual absl::Status AdvanceDeviceStateTensor(int64_t num_elements,
+                                                int64_t bit_width);
 
   // Returns the active TPU RNG state tensor {seed, offset}.
   virtual at::Tensor DeviceStateTensor() const = 0;
@@ -232,6 +232,8 @@ class EagerModeDeviceGeneratorImpl : public DeviceGeneratorImplBase {
                                c10::intrusive_ptr<DeviceGeneratorState> state);
 
   [[nodiscard]] at::Tensor DeviceStateTensor() const override;
+  absl::Status AdvanceDeviceStateTensor(int64_t num_elements,
+                                        int64_t bit_width) override;
 
   // Implement eager RNG read accessors.
   [[nodiscard]] uint64_t get_offset() const override;
@@ -394,6 +396,15 @@ absl::Status SetManualSeed(uint64_t seed, c10::DeviceIndex idx = -1);
 // This initializes the TPU. If that fails, seeding is skipped with a warning;
 // the initialization error is raised when the TPU is used.
 absl::Status SetManualSeedAll(uint64_t seed);
+
+// Emits the final RNG state tensor advancement on the current capture stream
+// for all generators whose offsets were accumulated during the active graph
+// capture.
+absl::Status FinalizeActiveGraphCaptureGenerators();
+
+// Drops any accumulated RNG state offsets for `capture_id` without modifying
+// generator state tensors.
+void DiscardActiveGraphCaptureGenerators(uint64_t capture_id);
 
 }  // namespace torch_tpu
 

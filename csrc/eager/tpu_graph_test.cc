@@ -35,6 +35,8 @@
 #include "absl/strings/match.h"
 #include "absl/strings/str_cat.h"
 #include "absl/synchronization/barrier.h"
+#include "absl/time/clock.h"
+#include "absl/time/time.h"
 #include "absl/types/span.h"
 #include "csrc/common/macro_utils.h"
 #include "gmock/gmock.h"
@@ -43,9 +45,14 @@
 #include "ATen/core/GraphImplInterface.h"
 #endif
 #include "ATen/core/TensorBody.h"
+#include "c10/core/Allocator.h"
+#include "c10/core/Device.h"
+#include "c10/core/Event.h"
 #include "c10/core/Storage.h"
 #include "c10/core/Stream.h"
 #include "c10/core/TensorImpl.h"
+#include "c10/core/impl/DeviceGuardImplInterface.h"
+#include "c10/core/impl/VirtualGuardImpl.h"
 #include "c10/util/Exception.h"
 #include "c10/util/intrusive_ptr.h"
 #include "csrc/common/cache_key.h"
@@ -55,15 +62,18 @@
 #include "csrc/common/error_utils.h"
 #include "csrc/common/shape.h"
 #include "csrc/common/status_test_utils.h"
+#include "csrc/common/thread_pool.h"
 #include "csrc/common/unbounded_dynamic_kernel_registry.h"
 #include "csrc/common/utils.h"
 #include "csrc/eager/current_stream.h"
 #include "csrc/eager/device_buffer.h"
 #include "csrc/eager/device_buffer_utils.h"
+#include "csrc/eager/device_gen_impl.h"
 #include "csrc/eager/eager_mode.h"
 #include "csrc/eager/events_queue.h"
 #include "csrc/eager/materialize.h"
 #include "csrc/eager/op_dispatcher.h"
+#include "csrc/eager/split_traversal.h"
 #include "csrc/eager/structured_log_buffer.h"
 #include "csrc/eager/tensor_to_buffer.h"
 #include "csrc/eager/tpu_hooks.h"
@@ -76,6 +86,8 @@
 #include "stablehlo/integrations/cpp/builder/AttrTypeBuilderUtil.h"
 #include "stablehlo/integrations/cpp/builder/MlirBuilder.h"
 #include "stablehlo/integrations/cpp/builder/StablehloBuilder.h"
+#include "torch/headeronly/core/DeviceType.h"
+#include "xla/future.h"
 #include "xla/pjrt/pjrt_client.h"
 #include "xla/pjrt/pjrt_executable.h"
 
@@ -313,6 +325,47 @@ TEST_F(TpuGraphTest,
                   testing::HasSubstr("capture stream state was cleared")));
   TT_ASSERT_OK_AND_ASSIGN(const DeviceBufferRef restored_x, GetBaseBuffer(x));
   EXPECT_EQ(restored_x, init_x);
+}
+
+TEST_F(TpuGraphTest,
+       StaleCaptureCleanupAfterClearAllStreamsPreservesNewCaptureRngSteps) {
+  ScopedPythonContextCapturer capturer(OpName::kAdd);
+  TT_ASSERT_OK_AND_ASSIGN(at::Generator gen_holder,
+                          MakeDeviceGenerator(/*idx=*/0));
+  auto* gen = gen_holder.get<EagerModeDeviceGeneratorImpl>();
+  ASSERT_NE(gen, nullptr);
+  ASSERT_TRUE(gen->DeviceStateTensor().defined());
+
+  const c10::StreamId capture_stream = NextStreamId(/*device_index=*/0);
+  const StreamId prev_stream =
+      ExchangeCurrentStreamId(/*device_index=*/0, capture_stream);
+  const absl::Cleanup restore_stream = [prev_stream] {
+    ExchangeCurrentStreamId(/*device_index=*/0, prev_stream);
+  };
+
+  auto stale_graph = std::make_unique<TpuGraphImpl>();
+  stale_graph->capture_begin(/*pool=*/{0, 0}, at::GraphCaptureMode::Default);
+  ASSERT_EQ(
+      gen->AdvanceDeviceStateTensor(/*num_elements=*/128, /*bit_width=*/32),
+      absl::OkStatus());
+
+  ClearAllStreams();
+
+  TpuGraphImpl fresh_graph;
+  fresh_graph.capture_begin(/*pool=*/{0, 0}, at::GraphCaptureMode::Default);
+  ASSERT_EQ(
+      gen->AdvanceDeviceStateTensor(/*num_elements=*/256, /*bit_width=*/32),
+      absl::OkStatus());
+
+  // Destroying the stale pre-ClearAllStreams graph while `fresh_graph` is
+  // actively capturing must not clear `fresh_graph`'s accumulated RNG steps.
+  stale_graph.reset();
+
+  TT_ASSERT_OK_AND_ASSIGN(const DeviceBufferRef shifted_after_stale_cleanup,
+                          GetBaseBuffer(gen->DeviceStateTensor()));
+  EXPECT_TRUE(shifted_after_stale_cleanup.is_deferred());
+
+  fresh_graph.capture_end();
 }
 
 TEST_F(TpuGraphTest, ConstantWriteSourcePinnedAgainstAutodonation) {
@@ -756,6 +809,268 @@ TEST_F(TpuGraphTest, NonZeroPoolWarnsOnceAndExperimentalWarningEmitted) {
                 testing::Contains(testing::StartsWith(
                     "//TorchTpu/ApiStage/ExperimentalApi// ")));
   }
+}
+
+TEST_F(TpuGraphTest, CrossDeviceCapturedEventWaitInvalidatesCapture) {
+  const c10::StreamId capture_stream = NextStreamId(/*device_index=*/0);
+  const StreamId prev_stream =
+      ExchangeCurrentStreamId(/*device_index=*/0, capture_stream);
+  const absl::Cleanup restore_stream = [prev_stream] {
+    ExchangeCurrentStreamId(/*device_index=*/0, prev_stream);
+  };
+
+  const c10::Device device0(c10::DeviceType::PrivateUse1, /*index=*/0);
+  const c10::Stream stream0(c10::Stream::UNSAFE, device0, capture_stream);
+  const c10::Device device1(c10::DeviceType::PrivateUse1, /*index=*/1);
+  const c10::Stream stream1(c10::Stream::UNSAFE, device1,
+                            NextStreamId(/*device_index=*/1));
+  c10::Event captured_event(c10::DeviceType::PrivateUse1,
+                            c10::EventFlag::BACKEND_DEFAULT);
+
+  TpuGraphImpl graph;
+  graph.capture_begin(/*pool=*/{0, 0}, at::GraphCaptureMode::Default);
+  captured_event.record(stream0);
+  const c10::impl::VirtualGuardImpl guard(c10::DeviceType::PrivateUse1);
+  EXPECT_THAT([&] { guard.block(captured_event.eventId(), stream1); },
+              testing::ThrowsMessage<c10::Error>(testing::HasSubstr(
+                  "cannot fork graph capture onto a stream on device 1")));
+  EXPECT_THROW(graph.capture_end(), c10::Error);
+  graph.reset();
+}
+
+TEST_F(TpuGraphTest, CapturedEventDirectGuardElapsedTimeFails) {
+  const c10::StreamId capture_stream = NextStreamId(/*device_index=*/0);
+  const StreamId prev_stream =
+      ExchangeCurrentStreamId(/*device_index=*/0, capture_stream);
+  const absl::Cleanup restore_stream = [prev_stream] {
+    ExchangeCurrentStreamId(/*device_index=*/0, prev_stream);
+  };
+
+  const c10::Device device(c10::DeviceType::PrivateUse1, /*index=*/0);
+  const c10::Stream stream(c10::Stream::UNSAFE, device, capture_stream);
+  c10::Event eager_event(c10::DeviceType::PrivateUse1,
+                         c10::EventFlag::BACKEND_DEFAULT);
+  eager_event.record(stream);
+  eager_event.synchronize();
+
+  c10::Event captured_event(c10::DeviceType::PrivateUse1,
+                            c10::EventFlag::BACKEND_DEFAULT);
+  TpuGraphImpl graph;
+  graph.capture_begin(/*pool=*/{0, 0}, at::GraphCaptureMode::Default);
+  captured_event.record(stream);
+  graph.capture_end();
+
+  const c10::impl::VirtualGuardImpl guard(c10::DeviceType::PrivateUse1);
+  const auto expect_elapsed_time_fails = [&guard](void* first, void* second) {
+    EXPECT_THAT(
+        [&] { return guard.elapsedTime(first, second, /*device_index=*/0); },
+        testing::ThrowsMessage<c10::Error>(testing::HasSubstr(
+            "cannot compute elapsed time for an event recorded during graph "
+            "capture")));
+  };
+  expect_elapsed_time_fails(captured_event.eventId(), eager_event.eventId());
+  expect_elapsed_time_fails(eager_event.eventId(), captured_event.eventId());
+}
+
+TEST_F(TpuGraphTest, ForkedStreamFlushesPendingUncapturedWaitBeforeEnrolling) {
+  const c10::StreamId capture_stream_id = NextStreamId(/*device_index=*/0);
+  const c10::StreamId fork_stream_id = NextStreamId(/*device_index=*/0);
+  const StreamId prev_stream =
+      ExchangeCurrentStreamId(/*device_index=*/0, capture_stream_id);
+  const absl::Cleanup restore_stream = [prev_stream] {
+    ExchangeCurrentStreamId(/*device_index=*/0, prev_stream);
+  };
+
+  const c10::Device device(c10::DeviceType::PrivateUse1, /*index=*/0);
+  const c10::Stream capture_stream(c10::Stream::UNSAFE, device,
+                                   capture_stream_id);
+  const c10::Stream fork_stream(c10::Stream::UNSAFE, device, fork_stream_id);
+  const c10::impl::VirtualGuardImpl guard(c10::DeviceType::PrivateUse1);
+
+  TpuGraphImpl graph;
+  graph.capture_begin(/*pool=*/{0, 0}, at::GraphCaptureMode::Default);
+
+  // Enqueue uncompleted pre-enrollment work onto `fork_stream` after
+  // `capture_begin()` (which synchronizes pre-existing work), so removing
+  // `FlushStreamBeforeGraphCapture()` would leave `fork_stream` with a
+  // non-ready `CrossStreamWait` / `SnapshotRequest` and fail enrollment.
+  auto [promise, future] = xla::MakePromise<void>();
+  internal::MarkStreamActive(/*device_index=*/0, fork_stream_id,
+                             std::move(future));
+  TT_ASSERT_OK_AND_ASSIGN(
+      EventSnapshot external_snapshot,
+      EventSnapshot::Record(/*device_index=*/0, fork_stream_id,
+                            /*must_materialize=*/{},
+                            MaterializationReason::kExplicitSync,
+                            GraphSplitMode::kSplitGraph));
+  InsertStreamWait(/*device_index=*/0, fork_stream_id, external_snapshot);
+  ASSERT_FALSE(external_snapshot.OkCallback().IsReady());
+
+  torch_tpu::ThreadPool pool("graph_test", /*num_threads=*/1);
+  pool.Schedule([promise = std::move(promise)]() mutable {
+    absl::SleepFor(absl::Milliseconds(50));
+    promise.Set(absl::OkStatus());
+  });
+
+  c10::Event fork_event(c10::DeviceType::PrivateUse1,
+                        c10::EventFlag::BACKEND_DEFAULT);
+  fork_event.record(capture_stream);
+  guard.block(fork_event.eventId(), fork_stream);
+  EXPECT_TRUE(IsStreamCapturing(/*device_index=*/0, fork_stream_id));
+
+  c10::Event join_event(c10::DeviceType::PrivateUse1,
+                        c10::EventFlag::BACKEND_DEFAULT);
+  join_event.record(fork_stream);
+  guard.block(join_event.eventId(), capture_stream);
+  graph.capture_end();
+}
+
+TEST_F(TpuGraphTest, SameBufferCrossStreamOverwriteRequiresSync) {
+  ScopedPythonContextCapturer capturer(OpName::kAdd);
+  TT_ASSERT_OK_AND_ASSIGN(at::Tensor dst, CreateFloatTensor({0.0f, 0.0f}));
+  TT_ASSERT_OK_AND_ASSIGN(at::Tensor src, CreateFloatTensor({1.0f, 2.0f}));
+  TT_ASSERT_OK_AND_ASSIGN(const DeviceBufferRef shared_buf, GetBaseBuffer(src));
+
+  const c10::StreamId capture_stream_id = NextStreamId(/*device_index=*/0);
+  const c10::StreamId fork_stream_id = NextStreamId(/*device_index=*/0);
+  const StreamId prev_stream =
+      ExchangeCurrentStreamId(/*device_index=*/0, capture_stream_id);
+  const absl::Cleanup restore_stream = [prev_stream] {
+    ExchangeCurrentStreamId(/*device_index=*/0, prev_stream);
+  };
+
+  const c10::Device device(c10::DeviceType::PrivateUse1, /*index=*/0);
+  const c10::Stream capture_stream(c10::Stream::UNSAFE, device,
+                                   capture_stream_id);
+  const c10::Stream fork_stream(c10::Stream::UNSAFE, device, fork_stream_id);
+  const c10::impl::VirtualGuardImpl guard(c10::DeviceType::PrivateUse1);
+  c10::Event fork_event(c10::DeviceType::PrivateUse1,
+                        c10::EventFlag::BACKEND_DEFAULT);
+  c10::Event join_event(c10::DeviceType::PrivateUse1,
+                        c10::EventFlag::BACKEND_DEFAULT);
+
+  // Unsynchronized same-buffer overwrite across streams must fail capture.
+  {
+    TpuGraphImpl graph;
+    graph.capture_begin(/*pool=*/{0, 0}, at::GraphCaptureMode::Default);
+    fork_event.record(capture_stream);
+    guard.block(fork_event.eventId(), fork_stream);
+    ASSERT_EQ(AssignBufferToAtTensor(shared_buf, dst), absl::OkStatus());
+
+    ExchangeCurrentStreamId(/*device_index=*/0, fork_stream_id);
+    ASSERT_EQ(AssignBufferToAtTensor(shared_buf, dst), absl::OkStatus());
+    join_event.record(fork_stream);
+    ExchangeCurrentStreamId(/*device_index=*/0, capture_stream_id);
+    guard.block(join_event.eventId(), capture_stream);
+
+    EXPECT_THAT([&] { graph.capture_end(); },
+                testing::ThrowsMessage<c10::Error>(testing::HasSubstr(
+                    "cross-stream tensor dependency during graph capture")));
+    graph.reset();
+  }
+
+  // Synchronizing the forked stream after the first write allows capture.
+  {
+    TpuGraphImpl graph;
+    graph.capture_begin(/*pool=*/{0, 0}, at::GraphCaptureMode::Default);
+    ASSERT_EQ(AssignBufferToAtTensor(shared_buf, dst), absl::OkStatus());
+    fork_event.record(capture_stream);
+    guard.block(fork_event.eventId(), fork_stream);
+
+    ExchangeCurrentStreamId(/*device_index=*/0, fork_stream_id);
+    ASSERT_EQ(AssignBufferToAtTensor(shared_buf, dst), absl::OkStatus());
+    join_event.record(fork_stream);
+    ExchangeCurrentStreamId(/*device_index=*/0, capture_stream_id);
+    guard.block(join_event.eventId(), capture_stream);
+
+    graph.capture_end();
+    graph.replay();
+    TT_ASSERT_OK_AND_ASSIGN(std::vector<float> vals, ReadFloatTensor(dst));
+    EXPECT_THAT(vals, testing::ElementsAre(1.0f, 2.0f));
+  }
+}
+
+TEST_F(TpuGraphTest, DeadOpsPrunedWhileSideEffectingChainRetained) {
+  ScopedPythonContextCapturer capturer(OpName::kAdd);
+  TT_ASSERT_OK_AND_ASSIGN(at::Tensor live_in, CreateFloatTensor({1.0f, 2.0f}));
+  TT_ASSERT_OK_AND_ASSIGN(at::Tensor dead_in, CreateFloatTensor({3.0f, 4.0f}));
+  TT_ASSERT_OK_AND_ASSIGN(at::Tensor side_in, CreateFloatTensor({5.0f, 6.0f}));
+
+  const c10::StreamId capture_stream = NextStreamId(/*device_index=*/0);
+  const StreamId prev_stream =
+      ExchangeCurrentStreamId(/*device_index=*/0, capture_stream);
+  const absl::Cleanup restore_stream = [prev_stream] {
+    ExchangeCurrentStreamId(/*device_index=*/0, prev_stream);
+  };
+
+  auto capture_side_effect_double =
+      [](const at::Tensor& input) -> absl::StatusOr<at::Tensor> {
+    TT_ASSIGN_OR_RETURN(DeviceBufferRef in_buf, GetBuffer(input));
+    Shape out_shape(CopyIntVector(in_buf.dimensions()), in_buf.element_type());
+    auto op_builder = [](mlir::MlirBuilder&, absl::Span<mlir::MlirOp> inputs)
+        -> absl::StatusOr<DynamicMlirOpResults> {
+      TT_RET_CHECK(inputs.size() == 1, error::kInternal)
+          << "expected 1 input, got " << inputs.size();
+      return DynamicMlirOpResults{mlir::stablehlo::Add(inputs[0], inputs[0])};
+    };
+    TT_ASSIGN_OR_RETURN(std::vector<DeviceBufferRef> results,
+                        internal::CreateDeferredDeviceBufferList({
+                            .op_name = OpName::kDistributedAllReduce,
+                            .op_builder = std::move(op_builder),
+                            .op_param_cache_keys = OpParamCacheKeys::Empty(),
+                            .inputs = {std::move(in_buf)},
+                            .output_shapes = {std::move(out_shape)},
+                            .split_mode = OpSplitMode::kSplitAfter,
+                        }));
+    return MakeTensor(std::move(results[0]), /*device_idx=*/0);
+  };
+
+  TpuGraphImpl graph(at::GraphImplArgs{.keep_graph = true});
+  graph.capture_begin(/*pool=*/{0, 0}, at::GraphCaptureMode::Default);
+  {
+    TT_ASSERT_OK_AND_ASSIGN(at::Tensor dead1,
+                            CaptureDoubleOp(dead_in, OpSplitMode::kSplitAfter));
+    TT_ASSERT_OK_AND_ASSIGN(at::Tensor dead2,
+                            CaptureDoubleOp(dead1, OpSplitMode::kSplitAfter));
+    (void)dead2;
+  }
+  {
+    TT_ASSERT_OK_AND_ASSIGN(at::Tensor side_dep,
+                            CaptureDoubleOp(side_in, OpSplitMode::kSplitAfter));
+    TT_ASSERT_OK_AND_ASSIGN(at::Tensor side_eff,
+                            capture_side_effect_double(side_dep));
+    (void)side_eff;
+  }
+  TT_ASSERT_OK_AND_ASSIGN(at::Tensor live_out, CaptureDoubleOp(live_in));
+  graph.capture_end();
+
+  const std::string dump_path =
+      absl::StrCat(testing::TempDir(), "pruned_dead_ops_graph_dump.mlir");
+  graph.debug_dump(dump_path);
+  const std::string mlir = ReadFileContents(dump_path);
+  EXPECT_THAT(mlir, testing::StartsWith("// Stage 0 of 3\n"));
+  EXPECT_THAT(mlir, testing::HasSubstr("\n// -----\n// Stage 1 of 3\n"));
+  EXPECT_THAT(mlir, testing::HasSubstr("\n// -----\n// Stage 2 of 3\n"));
+  EXPECT_THAT(mlir, testing::Not(testing::HasSubstr("Stage 3 of")));
+
+  // `dead_in` was pruned from captured graph inputs, so marking its buffer as
+  // host-pinned after capture still lets replay succeed.
+  TT_ASSERT_OK_AND_ASSIGN(at::Tensor replacement,
+                          CreateFloatTensor({7.0f, 8.0f}));
+  TT_ASSERT_OK_AND_ASSIGN(DeviceBufferRef pinned_buf,
+                          GetBaseBuffer(replacement));
+  pinned_buf.set_is_pinned_host();
+  ASSERT_EQ(AssignBufferToAtTensor(pinned_buf, dead_in), absl::OkStatus());
+  graph.replay();
+  TT_ASSERT_OK_AND_ASSIGN(std::vector<float> vals, ReadFloatTensor(live_out));
+  EXPECT_THAT(vals, testing::ElementsAre(2.0f, 4.0f));
+
+  // `side_in` stayed live via the retained side-effecting chain.
+  ASSERT_EQ(AssignBufferToAtTensor(pinned_buf, side_in), absl::OkStatus());
+  EXPECT_THAT(
+      [&] { graph.replay(); },
+      testing::ThrowsMessage<std::exception>(testing::HasSubstr(
+          "input tensor's host-pinning placement changed after capture")));
 }
 
 #else  // !TT_TORCH_VERSION_GE(2, 12)
