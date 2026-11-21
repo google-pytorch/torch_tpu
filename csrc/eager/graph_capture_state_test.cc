@@ -178,27 +178,42 @@ TEST(GraphCaptureStateTest,
 TEST(GraphCaptureStateTest, ValidatesTheCaptureStream) {
   using absl_testing::IsOk;
   using absl_testing::StatusIs;
+  using testing::AllOf;
   using testing::HasSubstr;
 
-  const DeviceStreamId capture_stream{.device_index = 0, .stream_id = 3};
+  const DeviceStreamId capture_stream = NewNonDefaultStream();
+  ASSERT_TRUE(TryBeginActiveGraphCapture(capture_stream).has_value());
+  const absl::Cleanup end_capture = [capture_stream] {
+    EndCapture(capture_stream);
+  };
   EXPECT_THAT(ValidateGraphCaptureStream(capture_stream, capture_stream),
               IsOk());
 
-  const absl::Status other_stream_status = ValidateGraphCaptureStream(
-      capture_stream, DeviceStreamId{.device_index = 0, .stream_id = 4});
-  EXPECT_THAT(other_stream_status,
-              StatusIs(error::kPythonNotImplementedError,
-                       HasSubstr("multi-stream graph capture is not yet "
-                                 "implemented; capture began on (device 0, "
-                                 "stream 3), but an operation ran on device "
-                                 "0, stream 4")));
+  const StreamId forked_stream_id = NextStreamId(/*device_index=*/0);
+  const DeviceStreamId uncaptured_stream{.device_index = 0,
+                                         .stream_id = forked_stream_id};
+  const absl::Status other_stream_status =
+      ValidateGraphCaptureStream(capture_stream, uncaptured_stream);
+  EXPECT_THAT(
+      other_stream_status,
+      StatusIs(error::kFailedPrecondition,
+               AllOf(HasSubstr("operations captured into a graph must run on "
+                               "the stream the capture began on"),
+                     HasSubstr("or a stream forked from it"))));
+
+  ASSERT_TRUE(TryBeginStreamGraphCapture(/*device_index=*/0, forked_stream_id));
+  const absl::Cleanup end_forked = [forked_stream_id] {
+    EndStreamGraphCapture(/*device_index=*/0, forked_stream_id);
+  };
+  EXPECT_THAT(ValidateGraphCaptureStream(capture_stream, uncaptured_stream),
+              IsOk());
 
   const absl::Status other_device_status = ValidateGraphCaptureStream(
-      capture_stream, DeviceStreamId{.device_index = 1, .stream_id = 3});
-  EXPECT_THAT(
-      other_device_status,
-      StatusIs(error::kPythonNotImplementedError,
-               HasSubstr("but an operation ran on device 1, stream 3")));
+      capture_stream,
+      DeviceStreamId{.device_index = 1, .stream_id = capture_stream.stream_id});
+  EXPECT_THAT(other_device_status,
+              StatusIs(error::kFailedPrecondition,
+                       HasSubstr("but an operation ran on device 1")));
 }
 
 TEST(GraphCaptureStateTest, AllowsHostSyncValidationAndDebugChecks) {

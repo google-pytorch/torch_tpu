@@ -16,6 +16,7 @@
 
 #include "csrc/eager/tpu_graph.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <iterator>
@@ -92,6 +93,57 @@ namespace torch_tpu {
 
 namespace {
 
+struct CapturedQueueState {
+  CorePinningMode core_pinning_mode = CorePinningMode::kUnpinned;
+  uint64_t latest_step = 0;
+  std::vector<uint64_t> clock;
+};
+
+struct PrecompiledCaptureSegment {
+  SharedLoadedExecutableWithMetadata executable;
+  std::vector<DeviceBufferRef> arguments;
+  std::vector<DeviceBufferRef> outputs;
+  std::string task_name;
+  uint32_t queue_id = 0;
+  uint64_t step = 0;
+  std::vector<uint64_t> clock;
+};
+
+struct EagerCaptureSegment {
+  std::vector<SharedDeviceBufferList> deferred_ops;
+  uint32_t queue_id = 0;
+  uint64_t step = 0;
+  std::vector<uint64_t> clock;
+};
+
+struct HostCopyCaptureSegment {
+  DeviceBufferRef placeholder;
+  uint32_t queue_id = 0;
+  uint64_t step = 0;
+  std::vector<uint64_t> clock;
+};
+
+using CaptureSegment =
+    std::variant<EagerCaptureSegment, PrecompiledCaptureSegment,
+                 HostCopyCaptureSegment>;
+
+struct ProducerLoc {
+  uint32_t queue_id = 0;
+  uint64_t step = 0;
+};
+
+struct StorageReadCheck {
+  uint64_t write_id = 0;
+  uint32_t queue_id = 0;
+  std::vector<uint64_t> clock;
+};
+
+struct WrittenBufferCheck {
+  DeviceBufferRef buffer;
+  uint32_t queue_id = 0;
+  std::vector<uint64_t> clock;
+};
+
 // Records all output buffers produced by drained `CompiledExecution` tasks so
 // `ClearCapturedDeferredStorages()` can clear created storages holding them.
 void CollectCapturedExecutableOutputs(
@@ -106,6 +158,50 @@ void CollectCapturedExecutableOutputs(
       }
     }
   }
+}
+
+// Splits `segment` at hard `OpSplitMode` boundaries so each returned block has
+// no internal split boundary under `GraphSplitMode::kFullGraph`, preserving
+// `segment`'s queue and causal vector clock.
+std::vector<EagerCaptureSegment> SplitEagerSegmentAtOpBoundaries(
+    EagerCaptureSegment&& segment) {
+  std::vector<EagerCaptureSegment> split_segments;
+  std::vector<SharedDeviceBufferList> current;
+  for (SharedDeviceBufferList& node : segment.deferred_ops) {
+    const std::shared_ptr<DeferredOp> deferred_op = node->deferred_op();
+    if (deferred_op == nullptr) {
+      continue;
+    }
+    const OpSplitMode split_mode = deferred_op->split_mode();
+    if (IsSplitBefore(split_mode) && !current.empty()) {
+      split_segments.push_back(EagerCaptureSegment{
+          .deferred_ops = std::move(current),
+          .queue_id = segment.queue_id,
+          .step = segment.step,
+          .clock = segment.clock,
+      });
+      current.clear();
+    }
+    current.push_back(std::move(node));
+    if (IsSplitAfter(split_mode)) {
+      split_segments.push_back(EagerCaptureSegment{
+          .deferred_ops = std::move(current),
+          .queue_id = segment.queue_id,
+          .step = segment.step,
+          .clock = segment.clock,
+      });
+      current.clear();
+    }
+  }
+  if (!current.empty()) {
+    split_segments.push_back(EagerCaptureSegment{
+        .deferred_ops = std::move(current),
+        .queue_id = segment.queue_id,
+        .step = segment.step,
+        .clock = segment.clock,
+    });
+  }
+  return split_segments;
 }
 
 // Returns the current buffer of `storage`, an input of the graph, interpreted
@@ -170,12 +266,19 @@ struct EndedCaptureSession {
 EndedCaptureSession EndCaptureSessionImpl(DeviceStreamId stream,
                                           uint64_t capture_id) {
   EndedCaptureSession ended;
+  DiscardActiveGraphCaptureGenerators(capture_id);
+  // Drain stream work before ending storage tracking so discarded non-`Out`
+  // tensors kept alive only in `state_->created` still keep their `DeferredOp`
+  // weak references valid when draining `StreamState` (pure host-side deferred
+  // constants still have zero steps and do not enqueue device work).
+  if (GetActiveGraphCaptureId() == capture_id) {
+    ended.drained_streams = DrainCapturedDeviceWork(stream.device_index);
+  }
   ended.captured = EndGraphCaptureStorageTracking(capture_id);
-  // Drop captured operations and clear active capture state only if this
+  // Collect executable outputs and clear active capture state only if this
   // session is still the active capture (e.g. not cleared by
   // `ClearAllStreams()`).
   if (GetActiveGraphCaptureId() == capture_id) {
-    ended.drained_streams = DrainCapturedDeviceWork(stream.device_index);
     CollectCapturedExecutableOutputs(ended.drained_streams, ended.captured);
     EndActiveGraphCapture();
   }
@@ -356,9 +459,11 @@ TpuGraphImpl::ArgSource TpuGraphImpl::ResolveCapturedBufferLocked(
       host_layout = std::make_shared<const xla::Layout>(
           ToXlaLayout(*buffer.shape().layout()));
     }
-    inputs_.push_back(HostInput{.host = host_it->second,
-                                .placeholder = buffer,
-                                .layout = std::move(host_layout)});
+    inputs_.push_back(HostInput{
+        .host = host_it->second,
+        .placeholder = buffer,
+        .layout = std::move(host_layout),
+    });
   } else {
     return PinnedDeviceBufferRef(buffer);
   }
@@ -414,91 +519,403 @@ TpuGraphImpl::Stage TpuGraphImpl::BuildPrecompiledCapturedStageLocked(
 
 namespace {
 
-// A block of eager ops that capture recorded between precompiled executables.
-struct EagerCaptureSegment {
-  std::vector<SharedDeviceBufferList> deferred_ops;
+struct StitchedCaptureWork {
+  std::vector<CapturedQueueState> queues;
+  std::vector<CaptureSegment> raw_segments;
+  absl::flat_hash_map<uint64_t, ProducerLoc> storage_write_locs;
+  std::vector<StorageReadCheck> storage_reads;
+  std::vector<WrittenBufferCheck> written_buffer_checks;
 };
 
-// A precompiled executable that capture recorded.
-struct PrecompiledCaptureSegment {
-  SharedLoadedExecutableWithMetadata executable;
-  std::vector<DeviceBufferRef> arguments;
-  std::vector<DeviceBufferRef> outputs;
-  std::string task_name;
+struct StreamStitchState {
+  StitchedCaptureWork result;
+  absl::flat_hash_map<EventSnapshot, uint32_t> event_to_id;
+  std::vector<bool> event_emitted;
+  std::vector<std::vector<uint64_t>> sync_clocks;
 };
 
-using CaptureSegment =
-    std::variant<EagerCaptureSegment, PrecompiledCaptureSegment>;
-
-// Returns the eager blocks and precompiled executables that capture recorded,
-// in order. The first segment is always eager, so that it can also materialize
-// the deferred constants that precompiled executables or storage writes read.
-[[nodiscard]] std::vector<CaptureSegment> CollectCaptureSegments(
+// Reorders `drained_streams` so `root_stream_id` is queue 0 and all secondary
+// streams follow in ascending stream-ID order.
+std::vector<StreamWork> OrderDrainedStreams(
+    const c10::DeviceIndex device_index, const c10::StreamId root_stream_id,
     std::vector<StreamWork> drained_streams) {
-  std::vector<CaptureSegment> segments;
-  for (StreamWork& sw : drained_streams) {
-    for (CapturedWorkItem& item : sw.work_items) {
-      if (auto* eager = std::get_if<EagerExecution>(&item)) {
-        if (!eager->must_execute.empty()) {
-          segments.push_back(EagerCaptureSegment{
-              .deferred_ops = std::move(eager->must_execute)});
-        }
-      } else if (const auto* compiled = std::get_if<CompiledExecution>(&item)) {
-        TT_ASSIGN_OR_THROW(
-            SharedLoadedExecutableWithMetadata executable,
-            compiled->compiled_kernel().fixed_shape_kernel.get());
-        segments.push_back(PrecompiledCaptureSegment{
-            .executable = std::move(executable),
-            .arguments = std::vector<DeviceBufferRef>(
-                compiled->arguments().begin(), compiled->arguments().end()),
-            .outputs = std::vector<DeviceBufferRef>(compiled->outputs().begin(),
-                                                    compiled->outputs().end()),
-            .task_name = compiled->name(),
-        });
-      } else {
-        // TODO(cbasile): Support captured events and cross-stream waits.
-        ABSL_DCHECK(false)
-            << "Unexpected non-eager, non-compiled work item during capture. "
-               "This is a TorchTPU bug.";
+  std::vector<StreamWork> ordered;
+  ordered.reserve(drained_streams.size() + 1);
+  std::optional<size_t> root_idx;
+  for (size_t i = 0; i < drained_streams.size(); ++i) {
+    if (drained_streams[i].stream_id == root_stream_id) {
+      root_idx = i;
+      ordered.push_back(std::move(drained_streams[i]));
+      break;
+    }
+  }
+  if (!root_idx.has_value()) {
+    ordered.push_back(StreamWork{
+        .stream_id = root_stream_id,
+        .core_pinning_mode = GetCorePinningMode(device_index, root_stream_id),
+    });
+  }
+  for (size_t i = 0; i < drained_streams.size(); ++i) {
+    if (i != root_idx) {
+      ordered.push_back(std::move(drained_streams[i]));
+    }
+  }
+  return ordered;
+}
+
+uint64_t AdvanceQueueStep(const uint32_t q, CapturedQueueState& qs) {
+  ++qs.latest_step;
+  qs.clock[q] = qs.latest_step;
+  return qs.latest_step;
+}
+
+absl::flat_hash_map<EventSnapshot, uint32_t> AssignRawEventIds(
+    const absl::Span<const StreamWork> ordered) {
+  absl::flat_hash_map<EventSnapshot, uint32_t> event_to_id;
+  for (const StreamWork& sw : ordered) {
+    for (const CapturedWorkItem& item : sw.work_items) {
+      if (const auto* snap = std::get_if<SnapshotRequest>(&item)) {
+        const uint32_t raw_id = static_cast<uint32_t>(event_to_id.size());
+        event_to_id.emplace(snap->snapshot_to_start, raw_id);
       }
     }
   }
-  if (segments.empty() ||
-      !std::holds_alternative<EagerCaptureSegment>(segments.front())) {
-    segments.insert(segments.begin(), EagerCaptureSegment{});
-  }
-  return segments;
+  return event_to_id;
 }
 
-// How a reader of a deferred constant uses it.
-enum class ConstantRead {
-  // An eager op embeds the constant into its traversal.
-  kEmbedded,
-  // A precompiled executable or a storage write reads the constant's buffer.
-  kBuffer,
+bool TryProcessCrossStreamWait(const uint32_t q, const CrossStreamWait& wait,
+                               StreamStitchState& stitch) {
+  const auto it = stitch.event_to_id.find(wait);
+  ABSL_CHECK(it != stitch.event_to_id.end())  // CRASH_OK
+      << "CrossStreamWait during capture references an unrecorded "
+         "EventSnapshot. This is a TorchTPU bug.";
+  const uint32_t raw_id = it->second;
+  if (!stitch.event_emitted[raw_id]) {
+    return false;
+  }
+  CapturedQueueState& dst_q = stitch.result.queues[q];
+  const std::vector<uint64_t>& clock_snapshot = stitch.sync_clocks[raw_id];
+  for (size_t i = 0; i < clock_snapshot.size(); ++i) {
+    dst_q.clock[i] = std::max(dst_q.clock[i], clock_snapshot[i]);
+  }
+  return true;
+}
+
+void ProcessReadyCapturedItem(const uint32_t q, CapturedWorkItem& item,
+                              StreamStitchState& stitch) {
+  CapturedQueueState& qs = stitch.result.queues[q];
+  if (const auto* snap = std::get_if<SnapshotRequest>(&item)) {
+    const uint32_t raw_id = stitch.event_to_id.at(snap->snapshot_to_start);
+    stitch.sync_clocks[raw_id] = qs.clock;
+    stitch.event_emitted[raw_id] = true;
+    return;
+  }
+  if (auto* eager = std::get_if<EagerExecution>(&item)) {
+    if (!eager->must_execute.empty()) {
+      const uint64_t step = AdvanceQueueStep(q, qs);
+      stitch.result.raw_segments.push_back(EagerCaptureSegment{
+          .deferred_ops = std::move(eager->must_execute),
+          .queue_id = q,
+          .step = step,
+          .clock = qs.clock,
+      });
+    }
+    return;
+  }
+  if (auto* compiled = std::get_if<CompiledExecution>(&item)) {
+    TT_ASSIGN_OR_THROW(SharedLoadedExecutableWithMetadata executable,
+                       compiled->compiled_kernel().fixed_shape_kernel.get());
+    const uint64_t step = AdvanceQueueStep(q, qs);
+    stitch.result.raw_segments.push_back(PrecompiledCaptureSegment{
+        .executable = std::move(executable),
+        .arguments = std::vector<DeviceBufferRef>(compiled->arguments().begin(),
+                                                  compiled->arguments().end()),
+        .outputs = std::vector<DeviceBufferRef>(compiled->outputs().begin(),
+                                                compiled->outputs().end()),
+        .task_name = compiled->name(),
+        .queue_id = q,
+        .step = step,
+        .clock = qs.clock,
+    });
+    return;
+  }
+  if (auto* host_copy = std::get_if<CapturedHostCopy>(&item)) {
+    const uint64_t step = AdvanceQueueStep(q, qs);
+    stitch.result.raw_segments.push_back(HostCopyCaptureSegment{
+        .placeholder = std::move(host_copy->placeholder),
+        .queue_id = q,
+        .step = step,
+        .clock = qs.clock,
+    });
+    return;
+  }
+  if (auto* write_marker = std::get_if<StorageWriteMarker>(&item)) {
+    const uint64_t step = AdvanceQueueStep(q, qs);
+    stitch.result.storage_write_locs.emplace(
+        write_marker->write_id, ProducerLoc{.queue_id = q, .step = step});
+    stitch.result.written_buffer_checks.push_back(WrittenBufferCheck{
+        .buffer = std::move(write_marker->written_buffer),
+        .queue_id = q,
+        .clock = qs.clock,
+    });
+    return;
+  }
+  const auto& read_marker = std::get<StorageReadMarker>(item);
+  stitch.result.storage_reads.push_back(StorageReadCheck{
+      .write_id = read_marker.write_id,
+      .queue_id = q,
+      .clock = qs.clock,
+  });
+}
+
+bool AdvanceQueueCursor(const uint32_t q, StreamWork& sw, size_t& cursor,
+                        StreamStitchState& stitch) {
+  bool progressed = false;
+  while (cursor < sw.work_items.size()) {
+    CapturedWorkItem& item = sw.work_items[cursor];
+    if (const auto* wait = std::get_if<CrossStreamWait>(&item)) {
+      if (!TryProcessCrossStreamWait(q, *wait, stitch)) {
+        break;
+      }
+    } else {
+      ProcessReadyCapturedItem(q, item, stitch);
+    }
+    ++cursor;
+    progressed = true;
+  }
+  return progressed;
+}
+
+// Stitches per-stream `work_queue_` timelines drained from `events_queue` into
+// a single causally ordered sequence of `CaptureSegment`s using the recorded
+// `SnapshotRequest` / `CrossStreamWait` event dependencies.
+StitchedCaptureWork StitchDrainedStreams(
+    const c10::DeviceIndex device_index, const c10::StreamId root_stream_id,
+    std::vector<StreamWork> drained_streams) {
+  std::vector<StreamWork> ordered = OrderDrainedStreams(
+      device_index, root_stream_id, std::move(drained_streams));
+  const size_t num_queues = ordered.size();
+
+  StreamStitchState stitch;
+  stitch.result.queues.reserve(num_queues);
+  for (const StreamWork& sw : ordered) {
+    stitch.result.queues.push_back(CapturedQueueState{
+        .core_pinning_mode = sw.core_pinning_mode,
+        .latest_step = 0,
+        .clock = std::vector<uint64_t>(num_queues, 0),
+    });
+  }
+  stitch.event_to_id = AssignRawEventIds(ordered);
+  const size_t num_raw_events = stitch.event_to_id.size();
+  stitch.event_emitted.assign(num_raw_events, false);
+  stitch.sync_clocks.resize(num_raw_events);
+
+  std::vector<size_t> cursors(num_queues, 0);
+  bool progressed = true;
+  while (progressed) {
+    progressed = false;
+    for (uint32_t q = 0; q < num_queues; ++q) {
+      progressed |= AdvanceQueueCursor(q, ordered[q], cursors[q], stitch);
+    }
+  }
+
+  for (size_t q = 0; q < num_queues; ++q) {
+    ABSL_CHECK_EQ(cursors[q], ordered[q].work_items.size())  // CRASH_OK
+        << "Cycle detected while stitching captured stream queues. "
+           "This is a TorchTPU bug.";
+  }
+  return std::move(stitch.result);
+}
+std::vector<CaptureSegment> ExpandAtomicCaptureSegments(
+    std::vector<CaptureSegment> raw_segments) {
+  // Expand eager segments at hard OpSplitMode boundaries and keep a leading
+  // eager slot at index 0 on queue 0 to materialize any standalone constant
+  // buffers consumed directly by precompiled executables, forked streams, or
+  // storage writes.
+  std::vector<CaptureSegment> atomic_segments;
+  atomic_segments.push_back(
+      EagerCaptureSegment{.queue_id = 0, .step = 0, .clock = {0}});
+  for (CaptureSegment& segment : raw_segments) {
+    auto* eager = std::get_if<EagerCaptureSegment>(&segment);
+    if (eager == nullptr) {
+      atomic_segments.push_back(std::move(segment));
+      continue;
+    }
+    std::vector<EagerCaptureSegment> split =
+        SplitEagerSegmentAtOpBoundaries(std::move(*eager));
+    for (EagerCaptureSegment& subsegment : split) {
+      if (atomic_segments.size() == 1 && subsegment.queue_id == 0 &&
+          std::get<EagerCaptureSegment>(atomic_segments[0])
+              .deferred_ops.empty()) {
+        atomic_segments[0] = std::move(subsegment);
+      } else {
+        atomic_segments.push_back(std::move(subsegment));
+      }
+    }
+  }
+  return atomic_segments;
+}
+
+using ProducerLocMap =
+    absl::flat_hash_map<const DeviceBufferList*, ProducerLoc>;
+
+ProducerLocMap BuildSegmentProducerLocations(
+    absl::Span<const CaptureSegment> atomic_segments) {
+  ProducerLocMap producer_locs;
+  for (const CaptureSegment& segment : atomic_segments) {
+    if (const auto* eager = std::get_if<EagerCaptureSegment>(&segment)) {
+      for (const SharedDeviceBufferList& node : eager->deferred_ops) {
+        if (!node->is_constant()) {
+          producer_locs.emplace(
+              node.get(),
+              ProducerLoc{.queue_id = eager->queue_id, .step = eager->step});
+        }
+      }
+    } else if (const auto* precompiled =
+                   std::get_if<PrecompiledCaptureSegment>(&segment)) {
+      for (const DeviceBufferRef& out : precompiled->outputs) {
+        producer_locs.emplace(out.device_buffer_list().get(),
+                              ProducerLoc{.queue_id = precompiled->queue_id,
+                                          .step = precompiled->step});
+      }
+    } else if (const auto* host_seg =
+                   std::get_if<HostCopyCaptureSegment>(&segment)) {
+      producer_locs.emplace(
+          host_seg->placeholder.device_buffer_list().get(),
+          ProducerLoc{.queue_id = host_seg->queue_id, .step = host_seg->step});
+    }
+  }
+  return producer_locs;
+}
+
+bool IsProducerLocCausallyVisible(
+    const ProducerLoc producer_loc, const uint32_t consumer_q,
+    const absl::Span<const uint64_t> consumer_clock) {
+  if (producer_loc.queue_id == consumer_q) {
+    return true;
+  }
+  return producer_loc.queue_id < consumer_clock.size() &&
+         consumer_clock[producer_loc.queue_id] >= producer_loc.step;
+}
+
+bool IsBufferCausallyVisible(const ProducerLocMap& producer_locs,
+                             const DeviceBufferRef& ref,
+                             const uint32_t consumer_q,
+                             const absl::Span<const uint64_t> consumer_clock) {
+  const auto it = producer_locs.find(ref.device_buffer_list().get());
+  if (it == producer_locs.end()) {
+    return true;
+  }
+  return IsProducerLocCausallyVisible(it->second, consumer_q, consumer_clock);
+}
+
+bool EagerInputsCausallyVisible(const ProducerLocMap& producer_locs,
+                                const EagerCaptureSegment& eager) {
+  for (const SharedDeviceBufferList& node : eager.deferred_ops) {
+    const std::shared_ptr<DeferredOp> op = node->deferred_op();
+    if (op == nullptr) {
+      continue;
+    }
+    for (const DeviceBufferRef& input : op->inputs()) {
+      if (!IsBufferCausallyVisible(producer_locs, input, eager.queue_id,
+                                   eager.clock)) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+bool SegmentInputsCausallyVisible(const ProducerLocMap& producer_locs,
+                                  const CaptureSegment& segment) {
+  if (const auto* eager = std::get_if<EagerCaptureSegment>(&segment)) {
+    return EagerInputsCausallyVisible(producer_locs, *eager);
+  }
+  if (const auto* precompiled =
+          std::get_if<PrecompiledCaptureSegment>(&segment)) {
+    for (const DeviceBufferRef& arg : precompiled->arguments) {
+      if (!IsBufferCausallyVisible(producer_locs, arg, precompiled->queue_id,
+                                   precompiled->clock)) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+bool HasUnsynchronizedCrossStreamDep(
+    const absl::Span<const CaptureSegment> atomic_segments,
+    const absl::flat_hash_map<uint64_t, ProducerLoc>& storage_write_locs,
+    const absl::Span<const StorageReadCheck> storage_reads,
+    const absl::Span<const WrittenBufferCheck> written_buffer_checks) {
+  const ProducerLocMap producer_locs =
+      BuildSegmentProducerLocations(atomic_segments);
+  for (const CaptureSegment& segment : atomic_segments) {
+    if (!SegmentInputsCausallyVisible(producer_locs, segment)) {
+      return true;
+    }
+  }
+  for (const StorageReadCheck& read : storage_reads) {
+    const auto it = storage_write_locs.find(read.write_id);
+    if (it != storage_write_locs.end() &&
+        !IsProducerLocCausallyVisible(it->second, read.queue_id, read.clock)) {
+      return true;
+    }
+  }
+  for (const WrittenBufferCheck& check : written_buffer_checks) {
+    if (!IsBufferCausallyVisible(producer_locs, check.buffer, check.queue_id,
+                                 check.clock)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+enum class ConstantMaterialization {
+  kInlineOk,
+  kPhysicalBuffer,
 };
 
-// The deferred buffers that later segments or storage writes read, which the
-// eager segments producing them must output.
+struct SegmentLivenessResult {
+  std::vector<std::vector<SharedDeviceBufferList>> eager_must_materialize;
+  absl::flat_hash_set<DeviceBufferRef> needed_host_placeholders;
+};
+
 struct SegmentLivenessTracker {
+  const CapturedGraphStorages* absl_nonnull captured;
   absl::flat_hash_map<const DeviceBufferList*, SharedDeviceBufferList>
       needed_ops;
   absl::flat_hash_map<const DeviceBufferList*, SharedDeviceBufferList>
       needed_constants;
+  absl::flat_hash_set<DeviceBufferRef> needed_host_placeholders;
 
-  void MarkNeeded(const DeviceBufferRef& ref,
-                  const ConstantRead constant_read) {
+  void MarkNeeded(const DeviceBufferRef& ref, ConstantMaterialization mode) {
     if (!ref.is_deferred()) {
+      if (captured->placeholder_to_host_tensor.contains(ref)) {
+        needed_host_placeholders.insert(ref);
+      }
       return;
     }
     const SharedDeviceBufferList& list = ref.device_buffer_list();
     if (!list->is_constant()) {
       needed_ops.try_emplace(list.get(), list);
-    } else if (constant_read == ConstantRead::kBuffer) {
+    } else if (mode == ConstantMaterialization::kPhysicalBuffer) {
       needed_constants.try_emplace(list.get(), list);
     }
   }
 };
+
+void MarkExternalOpInputsNeeded(
+    const DeferredOp& op,
+    const absl::flat_hash_set<const DeviceBufferList*>& segment_defs,
+    SegmentLivenessTracker& tracker) {
+  for (const DeviceBufferRef& input : op.inputs()) {
+    if (segment_defs.contains(input.device_buffer_list().get())) {
+      continue;
+    }
+    tracker.MarkNeeded(input, ConstantMaterialization::kInlineOk);
+  }
+}
 
 void PropagateEagerSegmentLiveness(
     const EagerCaptureSegment& eager, SegmentLivenessTracker& tracker,
@@ -513,13 +930,8 @@ void PropagateEagerSegmentLiveness(
   }
   for (const SharedDeviceBufferList& node : eager.deferred_ops) {
     const std::shared_ptr<DeferredOp> op = node->deferred_op();
-    if (op == nullptr) {
-      continue;
-    }
-    for (const DeviceBufferRef& input : op->inputs()) {
-      if (!segment_defs.contains(input.device_buffer_list().get())) {
-        tracker.MarkNeeded(input, ConstantRead::kEmbedded);
-      }
+    if (op != nullptr) {
+      MarkExternalOpInputsNeeded(*op, segment_defs, tracker);
     }
   }
 }
@@ -545,35 +957,33 @@ void AppendSortedConstantsToMaterialize(
                            std::make_move_iterator(constants.end()));
 }
 
-// Returns, for each eager segment of `segments`, the deferred ops it must
-// output because a later segment or a storage write reads them. The first
-// segment also outputs the deferred constants that precompiled executables or
-// storage writes read.
-[[nodiscard]] std::vector<std::vector<SharedDeviceBufferList>>
-ComputeEagerMustMaterialize(absl::Span<const CaptureSegment> segments,
-                            const CapturedGraphStorages& captured) {
-  // Propagate liveness backward from final storage writes across precompiled
-  // and eager segment boundaries so every cross-segment intermediate is
-  // materialized while intra-segment intermediates remain fused.
-  SegmentLivenessTracker tracker;
+SegmentLivenessResult ComputeSegmentLiveness(
+    absl::Span<const CaptureSegment> atomic_segments,
+    const CapturedGraphStorages& captured) {
+  // Propagate liveness backward from final storage writes across precompiled,
+  // multi-stream, and eager segment boundaries so every cross-segment
+  // intermediate is materialized while intra-segment intermediates remain
+  // fused.
+  SegmentLivenessTracker tracker{.captured = &captured};
   for (const CapturedStorageWrite& write : captured.writes) {
-    tracker.MarkNeeded(write.final_buffer, ConstantRead::kBuffer);
+    tracker.MarkNeeded(write.final_buffer,
+                       ConstantMaterialization::kPhysicalBuffer);
   }
 
   std::vector<std::vector<SharedDeviceBufferList>> eager_must_materialize(
-      segments.size());
-  for (size_t rev_idx = segments.size(); rev_idx > 0; --rev_idx) {
+      atomic_segments.size());
+  for (size_t rev_idx = atomic_segments.size(); rev_idx > 0; --rev_idx) {
     const size_t seg_idx = rev_idx - 1;
     if (const auto* precompiled =
-            std::get_if<PrecompiledCaptureSegment>(&segments[seg_idx])) {
+            std::get_if<PrecompiledCaptureSegment>(&atomic_segments[seg_idx])) {
       for (const DeviceBufferRef& arg : precompiled->arguments) {
-        tracker.MarkNeeded(arg, ConstantRead::kBuffer);
+        tracker.MarkNeeded(arg, ConstantMaterialization::kPhysicalBuffer);
       }
-      continue;
+    } else if (const auto* eager = std::get_if<EagerCaptureSegment>(
+                   &atomic_segments[seg_idx])) {
+      PropagateEagerSegmentLiveness(*eager, tracker,
+                                    eager_must_materialize[seg_idx]);
     }
-    PropagateEagerSegmentLiveness(
-        std::get<EagerCaptureSegment>(segments[seg_idx]), tracker,
-        eager_must_materialize[seg_idx]);
   }
 
   ABSL_DCHECK(tracker.needed_ops.empty())
@@ -581,46 +991,73 @@ ComputeEagerMustMaterialize(absl::Span<const CaptureSegment> segments,
          "any captured eager segment. This is a TorchTPU bug.";
   AppendSortedConstantsToMaterialize(std::move(tracker.needed_constants),
                                      eager_must_materialize[0]);
-  return eager_must_materialize;
+  return SegmentLivenessResult{
+      .eager_must_materialize = std::move(eager_must_materialize),
+      .needed_host_placeholders = std::move(tracker.needed_host_placeholders),
+  };
 }
 
 }  // namespace
 
-void TpuGraphImpl::BuildCapturedStagesLocked(
-    std::vector<StreamWork> drained_streams,
-    const CorePinningMode core_pinning_mode,
-    const CapturedGraphStorages& captured, SourceMap& sources) {
-  std::vector<CaptureSegment> segments =
-      CollectCaptureSegments(std::move(drained_streams));
-  const std::vector<std::vector<SharedDeviceBufferList>> must_materialize =
-      ComputeEagerMustMaterialize(segments, captured);
+struct TpuGraphImpl::CaptureFinalizeContext {
+  absl::Span<const CapturedQueueState> queues;
+  std::vector<CaptureSegment> atomic_segments;
+  SegmentLivenessResult liveness;
+  SkinnySparseCoreOffload skinny_offload;
+  const CapturedGraphStorages* absl_nonnull captured;
+  SourceMap sources;
+};
+
+void TpuGraphImpl::AppendEagerSegmentLocked(const size_t seg_idx,
+                                            CaptureFinalizeContext& ctx) {
+  auto& eager = std::get<EagerCaptureSegment>(ctx.atomic_segments[seg_idx]);
+  const absl::Span<const SharedDeviceBufferList> must_materialize =
+      ctx.liveness.eager_must_materialize[seg_idx];
+  if (eager.deferred_ops.empty() && must_materialize.empty()) {
+    return;
+  }
   const PrepareTraversalsOptions traversal_options{
       .graph_split_mode = GraphSplitMode::kFullGraph,
-      .core_pinning_mode = core_pinning_mode,
-      .skinny_sparse_core_offload_mode = GetSkinnySparseCoreOffloadMode(),
+      .core_pinning_mode = ctx.queues[eager.queue_id].core_pinning_mode,
+      .skinny_sparse_core_offload_mode = ctx.skinny_offload,
   };
-  stages_.clear();
-  for (size_t seg_idx = 0; seg_idx < segments.size(); ++seg_idx) {
-    if (auto* precompiled =
-            std::get_if<PrecompiledCaptureSegment>(&segments[seg_idx])) {
-      const size_t stage_idx = stages_.size();
-      stages_.push_back(BuildPrecompiledCapturedStageLocked(
-          stage_idx, std::move(precompiled->executable), precompiled->arguments,
-          precompiled->outputs, precompiled->task_name, captured, sources));
-      continue;
+  std::vector<absl_nonnull std::unique_ptr<Traversal>> traversals =
+      PrepareTraversals(std::move(eager.deferred_ops), must_materialize,
+                        traversal_options);
+  for (std::unique_ptr<Traversal>& traversal : traversals) {
+    const size_t stage_idx = stages_.size();
+    stages_.push_back(BuildCapturedStageLocked(stage_idx, std::move(traversal),
+                                               *ctx.captured, ctx.sources));
+    timeline_.push_back(StageTimelineItem{.stage_idx = stage_idx});
+  }
+}
+
+void TpuGraphImpl::AppendCapturedSegmentLocked(const size_t seg_idx,
+                                               CaptureFinalizeContext& ctx) {
+  CaptureSegment& segment = ctx.atomic_segments[seg_idx];
+  if (std::holds_alternative<EagerCaptureSegment>(segment)) {
+    AppendEagerSegmentLocked(seg_idx, ctx);
+    return;
+  }
+  if (auto* precompiled = std::get_if<PrecompiledCaptureSegment>(&segment)) {
+    const size_t stage_idx = stages_.size();
+    stages_.push_back(BuildPrecompiledCapturedStageLocked(
+        stage_idx, std::move(precompiled->executable), precompiled->arguments,
+        precompiled->outputs, precompiled->task_name, *ctx.captured,
+        ctx.sources));
+    timeline_.push_back(StageTimelineItem{.stage_idx = stage_idx});
+    return;
+  }
+  if (const auto* host_seg = std::get_if<HostCopyCaptureSegment>(&segment)) {
+    if (!ctx.liveness.needed_host_placeholders.contains(
+            host_seg->placeholder)) {
+      return;
     }
-    // Like eager execution, this splits the segment only at hard `OpSplitMode`
-    // boundaries and outputs the ops that later traversals of the segment read.
-    std::vector<absl_nonnull std::unique_ptr<Traversal>> traversals =
-        PrepareTraversals(
-            std::move(
-                std::get<EagerCaptureSegment>(segments[seg_idx]).deferred_ops),
-            must_materialize[seg_idx], traversal_options);
-    for (std::unique_ptr<Traversal>& traversal : traversals) {
-      const size_t stage_idx = stages_.size();
-      stages_.push_back(BuildCapturedStageLocked(
-          stage_idx, std::move(traversal), captured, sources));
-    }
+    const ArgSource src = ResolveCapturedBufferLocked(
+        host_seg->placeholder, *ctx.captured, ctx.sources);
+    timeline_.push_back(
+        HostCopyTimelineItem{.input_idx = std::get<InputRef>(src).input_idx});
+    return;
   }
 }
 
@@ -630,7 +1067,7 @@ void TpuGraphImpl::FinishCaptureEndLocked() {
   EndedCaptureSession ended =
       EndCaptureSessionImpl(session.stream, session.capture_id);
 
-  // If extracting segments, clearing deferred storages, or compiling throws,
+  // If stitching, validating, clearing deferred storages, or compiling throws,
   // poison created storages (including precompiled executable outputs) and
   // clear partial graph state while keeping `has_attempted_capture_` set so
   // `reset()` is still required before recapturing.
@@ -648,14 +1085,46 @@ void TpuGraphImpl::FinishCaptureEndLocked() {
                  error::kPythonNotImplementedError)
       << "cannot capture a graph that lazily clones a tensor";
 
+  StitchedCaptureWork stitched =
+      StitchDrainedStreams(capture_device_index_, session.stream.stream_id,
+                           std::move(ended.drained_streams));
+
+  for (uint32_t q = 1; q < stitched.queues.size(); ++q) {
+    TT_CHECK_THROW(
+        stitched.queues[0].clock[q] >= stitched.queues[q].latest_step,
+        error::kFailedPrecondition)
+        << "all forked streams must join back to the capture stream before "
+           "capture_end()";
+  }
+
+  std::vector<CaptureSegment> atomic_segments =
+      ExpandAtomicCaptureSegments(std::move(stitched.raw_segments));
+  TT_CHECK_THROW(!HasUnsynchronizedCrossStreamDep(
+                     atomic_segments, stitched.storage_write_locs,
+                     stitched.storage_reads, stitched.written_buffer_checks),
+                 error::kFailedPrecondition)
+      << "cross-stream tensor dependency during graph capture requires "
+         "synchronizing streams via Event.record() and Stream.wait_event()";
+
+  SegmentLivenessResult liveness =
+      ComputeSegmentLiveness(atomic_segments, ended.captured);
+  CaptureFinalizeContext ctx{
+      .queues = stitched.queues,
+      .atomic_segments = std::move(atomic_segments),
+      .liveness = std::move(liveness),
+      .skinny_offload = GetSkinnySparseCoreOffloadMode(),
+      .captured = &ended.captured,
+  };
+
+  timeline_.clear();
+  inputs_.clear();
+  stages_.clear();
+
   // Build stages before clearing deferred storages so deferred outputs still
   // reflect their captured state.
-  SourceMap sources;
-  inputs_.clear();
-  BuildCapturedStagesLocked(
-      std::move(ended.drained_streams),
-      GetCorePinningMode(session.stream.device_index, session.stream.stream_id),
-      ended.captured, sources);
+  for (size_t seg_idx = 0; seg_idx < ctx.atomic_segments.size(); ++seg_idx) {
+    AppendCapturedSegmentLocked(seg_idx, ctx);
+  }
   TT_THROW_IF_ERROR(
       ClearCapturedDeferredStorages(ended.captured, StorageClearMode::kNormal));
 
@@ -664,7 +1133,7 @@ void TpuGraphImpl::FinishCaptureEndLocked() {
   for (const CapturedStorageWrite& write : ended.captured.writes) {
     writes_.push_back(
         StorageWrite{.source = ResolveCapturedBufferLocked(
-                         write.final_buffer, ended.captured, sources),
+                         write.final_buffer, ended.captured, ctx.sources),
                      .target = write.storage,
                      .size_bytes = PhysicalByteSize(write.final_buffer)});
   }
@@ -714,6 +1183,14 @@ void TpuGraphImpl::CaptureEndImpl() {
         TT_ERROR(error::kFailedPrecondition)
         << "graph capture failed because of an earlier error during capture: "
         << capture_error.message());
+  }
+
+  if (const absl::Status rng_status = FinalizeActiveGraphCaptureGenerators();
+      !rng_status.ok()) {
+    AbortGraphCapture(*capture_);
+    capture_.reset();
+    TT_THROW_IF_ERROR(rng_status);
+    return;
   }
 
   FinishCaptureEndLocked();
@@ -811,8 +1288,8 @@ void TpuGraphImpl::InstantiateLocked() {
   instantiated_ = true;
 }
 
-std::vector<DeviceBufferRef> TpuGraphImpl::ReadInputsAndValidateTargetsLocked()
-    const {
+std::vector<std::optional<DeviceBufferRef>>
+TpuGraphImpl::ValidateAndStageStorageInputsLocked() const {
   std::vector<std::optional<DeviceBufferRef>> staged(inputs_.size());
   for (size_t i = 0; i < inputs_.size(); ++i) {
     if (const auto* storage_input = std::get_if<StorageInput>(&inputs_[i])) {
@@ -835,25 +1312,12 @@ std::vector<DeviceBufferRef> TpuGraphImpl::ReadInputsAndValidateTargetsLocked()
         << " bytes after capture";
   }
 
-  std::vector<DeviceBufferRef> buffers;
-  buffers.reserve(inputs_.size());
-  for (size_t i = 0; i < inputs_.size(); ++i) {
-    if (staged[i].has_value()) {
-      buffers.push_back(std::move(*staged[i]));
-    } else {
-      const auto& host_input = std::get<HostInput>(inputs_[i]);
-      TT_ASSIGN_OR_THROW(
-          DeviceBufferRef buffer,
-          ScheduleHostInput(host_input.host, host_input.placeholder,
-                            host_input.layout));
-      buffers.push_back(std::move(buffer));
-    }
-  }
-  return buffers;
+  return staged;
 }
 
 void TpuGraphImpl::CollectDeferredArgSource(
-    const ArgSource& source, absl::Span<const DeviceBufferRef> inputs,
+    const ArgSource& source,
+    absl::Span<const std::optional<DeviceBufferRef>> staged_inputs,
     std::vector<bool>& seen_input,
     std::vector<DeviceBufferRef>& deferred_inputs) {
   if (const auto* input_ref = std::get_if<InputRef>(&source)) {
@@ -861,8 +1325,9 @@ void TpuGraphImpl::CollectDeferredArgSource(
       return;
     }
     seen_input[input_ref->input_idx] = true;
-    if (inputs[input_ref->input_idx].is_deferred()) {
-      deferred_inputs.push_back(inputs[input_ref->input_idx]);
+    if (staged_inputs[input_ref->input_idx].has_value() &&
+        staged_inputs[input_ref->input_idx]->is_deferred()) {
+      deferred_inputs.push_back(*staged_inputs[input_ref->input_idx]);
     }
     return;
   }
@@ -873,12 +1338,13 @@ void TpuGraphImpl::CollectDeferredArgSource(
 }
 
 void TpuGraphImpl::MaterializeStageInputsLocked(
-    absl::Span<const DeviceBufferRef> inputs) const {
+    absl::Span<const std::optional<DeviceBufferRef>> staged_inputs) const {
   std::vector<DeviceBufferRef> deferred_inputs;
-  std::vector<bool> seen_input(inputs.size(), false);
+  std::vector<bool> seen_input(staged_inputs.size(), false);
   for (const Stage& stage : stages_) {
     for (const ArgSource& source : stage.arg_sources) {
-      CollectDeferredArgSource(source, inputs, seen_input, deferred_inputs);
+      CollectDeferredArgSource(source, staged_inputs, seen_input,
+                               deferred_inputs);
     }
   }
   if (!deferred_inputs.empty()) {
@@ -888,10 +1354,15 @@ void TpuGraphImpl::MaterializeStageInputsLocked(
 }
 
 DeviceBufferRef TpuGraphImpl::ResolveSingleArg(
-    const ArgSource& source, absl::Span<const DeviceBufferRef> inputs,
+    const ArgSource& source,
+    absl::Span<const std::optional<DeviceBufferRef>> resolved_inputs,
     const std::vector<std::vector<DeviceBufferRef>>& stage_outputs) {
   if (const auto* input_ref = std::get_if<InputRef>(&source)) {
-    return inputs[input_ref->input_idx];
+    ABSL_CHECK(resolved_inputs[input_ref->input_idx].has_value())  // CRASH_OK
+        << "Expected resolved input " << input_ref->input_idx
+        << " to be populated before resolving graph arguments. This is a "
+           "TorchTPU bug.";
+    return *resolved_inputs[input_ref->input_idx];
   }
   if (const auto* stage_ref = std::get_if<StageOutputRef>(&source)) {
     return stage_outputs[stage_ref->stage_idx][stage_ref->output_idx];
@@ -900,22 +1371,24 @@ DeviceBufferRef TpuGraphImpl::ResolveSingleArg(
 }
 
 std::vector<DeviceBufferRef> TpuGraphImpl::ResolveStageArgs(
-    const Stage& stage, absl::Span<const DeviceBufferRef> inputs,
+    const Stage& stage,
+    absl::Span<const std::optional<DeviceBufferRef>> resolved_inputs,
     const std::vector<std::vector<DeviceBufferRef>>& stage_outputs) {
   std::vector<DeviceBufferRef> args;
   args.reserve(stage.arg_sources.size());
   for (const ArgSource& source : stage.arg_sources) {
-    args.push_back(ResolveSingleArg(source, inputs, stage_outputs));
+    args.push_back(ResolveSingleArg(source, resolved_inputs, stage_outputs));
   }
   return args;
 }
 
 void TpuGraphImpl::ApplyWritesLocked(
-    absl::Span<const DeviceBufferRef> inputs,
+    const absl::Span<const std::optional<DeviceBufferRef>> resolved_inputs,
     const std::vector<std::vector<DeviceBufferRef>>& stage_outputs) const {
   for (const StorageWrite& write : writes_) {
-    AssignBufferToStorage(ResolveSingleArg(write.source, inputs, stage_outputs),
-                          write.target);
+    AssignBufferToStorage(
+        ResolveSingleArg(write.source, resolved_inputs, stage_outputs),
+        write.target);
   }
 }
 
@@ -946,14 +1419,26 @@ void TpuGraphImpl::ReplayImpl() {
   // Validates every input and write target before scheduling any host-to-device
   // transfer, so a replay that fails validation leaves both streams and tensors
   // unchanged.
-  const std::vector<DeviceBufferRef> inputs =
-      ReadInputsAndValidateTargetsLocked();
-  MaterializeStageInputsLocked(inputs);
-  std::vector<std::vector<DeviceBufferRef>> stage_outputs;
-  stage_outputs.reserve(stages_.size());
-  for (const Stage& stage : stages_) {
+  std::vector<std::optional<DeviceBufferRef>> resolved_inputs =
+      ValidateAndStageStorageInputsLocked();
+  MaterializeStageInputsLocked(resolved_inputs);
+  std::vector<std::vector<DeviceBufferRef>> stage_outputs(stages_.size());
+  for (const TimelineItem& item : timeline_) {
+    if (const auto* host_item = std::get_if<HostCopyTimelineItem>(&item)) {
+      const size_t inp_idx = host_item->input_idx;
+      const auto& host_input = std::get<HostInput>(inputs_[inp_idx]);
+      TT_ASSIGN_OR_THROW(
+          DeviceBufferRef buffer,
+          ScheduleHostInput(host_input.host, host_input.placeholder,
+                            host_input.layout));
+      resolved_inputs[inp_idx] = std::move(buffer);
+      continue;
+    }
+    const auto& stage_item = std::get<StageTimelineItem>(item);
+    const size_t stage_idx = stage_item.stage_idx;
+    const Stage& stage = stages_[stage_idx];
     std::vector<DeviceBufferRef> args =
-        ResolveStageArgs(stage, inputs, stage_outputs);
+        ResolveStageArgs(stage, resolved_inputs, stage_outputs);
     TT_ASSIGN_OR_THROW(
         std::vector<DeviceBufferRef> outputs,
         stage.output_shapes.empty()
@@ -963,9 +1448,9 @@ void TpuGraphImpl::ReplayImpl() {
             : EnqueueExecutable(*stage.executable, std::move(args),
                                 stage.output_shapes, stage.task_name,
                                 BufferDonationPolicy::kSuppress));
-    stage_outputs.push_back(std::move(outputs));
+    stage_outputs[stage_idx] = std::move(outputs);
   }
-  ApplyWritesLocked(inputs, stage_outputs);
+  ApplyWritesLocked(resolved_inputs, stage_outputs);
 }
 
 void TpuGraphImpl::reset() {
@@ -989,6 +1474,7 @@ void TpuGraphImpl::ClearCapturedGraphDataLocked() {
   has_captured_graph_ = false;
   instantiated_ = false;
   compilation_context_.reset();
+  timeline_.clear();
   inputs_.clear();
   writes_.clear();
   stages_.clear();
