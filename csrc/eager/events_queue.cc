@@ -319,7 +319,8 @@ class GlobalCollectivesOrder {
 using CrossStreamDataDependency = xla::Future<void>;
 using WorkQueueItem =
     std::variant<EagerExecution, CompiledExecution, SnapshotRequest,
-                 CrossStreamWait, CrossStreamDataDependency>;
+                 CrossStreamWait, CrossStreamDataDependency, CapturedHostCopy,
+                 StorageWriteMarker, StorageReadMarker>;
 
 class StreamState {
  public:
@@ -369,6 +370,7 @@ class StreamState {
       dropped_last_device_output =
           std::exchange(last_device_output_, std::nullopt);
       transfer_blocks_.clear();
+      pending_transfer_submissions_.clear();
       if (is_capturing_graph_) {
         ABSL_LOG(WARNING)
             << "clearing the state of a stream that a graph capture "
@@ -609,6 +611,14 @@ class StreamState {
         blocked_after = *data_dependency;
         break;
       }
+      if (std::holds_alternative<CapturedHostCopy>(work_queue_.front()) ||
+          std::holds_alternative<StorageWriteMarker>(work_queue_.front()) ||
+          std::holds_alternative<StorageReadMarker>(work_queue_.front())) {
+        // Capture-only items should be drained by `DrainCapturedWork`; discard
+        // defensively if capture ended without draining.
+        work_queue_.pop_front();
+        continue;
+      }
       ready_work_items.push_back(
           ExtractReadyWorkItem(std::move(work_queue_.front())));
       work_queue_.pop_front();
@@ -676,6 +686,22 @@ class StreamState {
     core_pinning_mode_.store(core_pinning_mode, std::memory_order_release);
   }
 
+  StreamDirectExecutionBarrier PrepareForDirectExecution(
+      const EagerMode eager_mode) ABSL_LOCKS_EXCLUDED(mu_) {
+    absl::MutexLock lock(mu_);
+    if (!deferred_ops_.empty()) {
+      InsertGraphBreakLocked(
+          /*must_materialize=*/{}, MaterializationReason::kCompileModeExecution,
+          GraphSplitMode::kSplitGraph, eager_mode,
+          /*execution_task=*/std::nullopt);
+    }
+    PruneCompletedFutures(pending_transfer_submissions_);
+    return StreamDirectExecutionBarrier{
+        .needs_worker_flush = !work_queue_.empty(),
+        .wait_futures = pending_transfer_submissions_,
+    };
+  }
+
   void ResetRepeatedOpsHeuristicState() {
     absl::MutexLock lock(mu_);
     repetition_hashes_.clear();
@@ -716,6 +742,17 @@ class StreamState {
                              /*context=*/"failed to copy buffer from host to "
                                          "device"));
           });
+      xla::Future<void> materialization_future =
+          device_buffer_ref->GetMaterializationFuture();
+      if (!materialization_future.IsKnownReady()) {
+        absl::MutexLock lock(mu_);
+        if (pending_transfer_submissions_.size() + 1 >
+            pending_transfer_submissions_.capacity()) {
+          PruneCompletedFutures(pending_transfer_submissions_);
+        }
+        pending_transfer_submissions_.push_back(
+            std::move(materialization_future));
+      }
     }
     return device_buffer_ref;
   }
@@ -729,10 +766,18 @@ class StreamState {
       PruneCompletedFutures(transfer_blocks_);
       transfer_blocks = transfer_blocks_;
     }
+    xla::Future<void> submission_future = transfer.submission_future();
     xla::Future<void> transfer_future = transfer.RunAfter(transfer_blocks);
     {
       absl::MutexLock lock(mu_);
       futures_.push_back(std::move(transfer_future));
+      if (!submission_future.IsKnownReady()) {
+        if (pending_transfer_submissions_.size() + 1 >
+            pending_transfer_submissions_.capacity()) {
+          PruneCompletedFutures(pending_transfer_submissions_);
+        }
+        pending_transfer_submissions_.push_back(std::move(submission_future));
+      }
     }
   }
 
@@ -797,6 +842,36 @@ class StreamState {
             .task = std::move(execution_task),
             .stream = {.device_index = device_index, .stream_id = stream_id},
         });
+  }
+
+  void RecordCapturedHostCopy(DeviceBufferRef placeholder)
+      ABSL_LOCKS_EXCLUDED(mu_) {
+    absl::MutexLock lock(mu_);
+    if (!is_capturing_graph_) {
+      return;
+    }
+    work_queue_.push_back(
+        CapturedHostCopy{.placeholder = std::move(placeholder)});
+  }
+
+  void RecordCapturedStorageWrite(const uint64_t write_id,
+                                  DeviceBufferRef written_buffer)
+      ABSL_LOCKS_EXCLUDED(mu_) {
+    absl::MutexLock lock(mu_);
+    if (!is_capturing_graph_) {
+      return;
+    }
+    work_queue_.push_back(StorageWriteMarker{
+        .write_id = write_id, .written_buffer = std::move(written_buffer)});
+  }
+
+  void RecordCapturedStorageRead(const uint64_t write_id)
+      ABSL_LOCKS_EXCLUDED(mu_) {
+    absl::MutexLock lock(mu_);
+    if (!is_capturing_graph_) {
+      return;
+    }
+    work_queue_.push_back(StorageReadMarker{.write_id = write_id});
   }
 
   void WriteBackMaterializationFutures(
@@ -1147,7 +1222,11 @@ class StreamState {
     // IsDeleted() are called, the deletion will not update the ready future;
     // it will reflect the pre-deletion state. This is appropriate for a
     // point-in-time query.
-    xla::Future<void> ready_future = buffer_or.value()->GetReadyFuture();
+    const std::optional<xla::Future<void>> in_place_ready =
+        last_device_output_->device_buffer_list()->GetInPlaceReadyFuture();
+    xla::Future<void> ready_future = in_place_ready.has_value()
+                                         ? *in_place_ready
+                                         : buffer_or.value()->GetReadyFuture();
 
     if (buffer->IsDeleted()) {
       // Buffers are only donated or deleted after materialization is complete.
@@ -1214,6 +1293,8 @@ class StreamState {
   std::vector<xla::Future<void>> futures_ ABSL_GUARDED_BY(mu_);
   std::optional<DeviceBufferRef> last_device_output_ ABSL_GUARDED_BY(mu_);
   std::vector<xla::Future<void>> transfer_blocks_ ABSL_GUARDED_BY(mu_);
+  std::vector<xla::Future<void>> pending_transfer_submissions_
+      ABSL_GUARDED_BY(mu_);
 
   std::deque<DeferredOpEvent> deferred_ops_ ABSL_GUARDED_BY(mu_);
 
@@ -1252,11 +1333,23 @@ class StreamState {
     if (auto* snapshot_request = std::get_if<SnapshotRequest>(&work_item)) {
       return std::move(*snapshot_request);
     }
+    if (auto* captured_host_copy = std::get_if<CapturedHostCopy>(&work_item)) {
+      return std::move(*captured_host_copy);
+    }
+    if (auto* storage_write_marker =
+            std::get_if<StorageWriteMarker>(&work_item)) {
+      return std::move(*storage_write_marker);
+    }
+    if (auto* storage_read_marker =
+            std::get_if<StorageReadMarker>(&work_item)) {
+      return std::move(*storage_read_marker);
+    }
     auto* cross_stream_wait = std::get_if<CrossStreamWait>(&work_item);
     ABSL_CHECK(cross_stream_wait != nullptr)  // CRASH_OK=graph capture never
                                               // enqueues
                                               // CrossStreamDataDependency
-        << "unexpected CrossStreamDataDependency in captured work queue";
+        << "Unexpected CrossStreamDataDependency in captured work queue. "
+           "This is a TorchTPU bug.";
     return std::move(*cross_stream_wait);
   }
 
@@ -1682,7 +1775,7 @@ absl::StatusOr<EventSnapshot> EventSnapshot::Record(
   auto eager_mode = GetEagerMode();
   TT_RET_CHECK(eager_mode != EagerMode::kInternalCompileFxGraph,
                error::kInvalidArgument)
-      << "cannot record EventSnapshot during an FX trace";
+      << "cannot record event during an FX trace";
   return GetOrCreateStreamState(device_index, stream_id)
       ->RequestEventSnapshot(device_index, stream_id,
                              std::move(must_materialize), reason, mode,
@@ -1693,19 +1786,16 @@ absl::StatusOr<EventSnapshot> EventSnapshot::RecordForGraphCapture(
     const c10::DeviceIndex device_index, const c10::StreamId stream_id,
     const uint64_t graph_capture_id) {
   const EagerMode eager_mode = GetEagerMode();
-  TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=RecordForGraphCapture is not yet wired
-                 // to Python
-      eager_mode != EagerMode::kInternalCompileFxGraph, error::kInvalidArgument)
-      << "cannot record EventSnapshot during an FX trace";
+  TT_RET_CHECK(eager_mode != EagerMode::kInternalCompileFxGraph,
+               error::kInvalidArgument)
+      << "cannot record event during an FX trace";
   StreamState* const stream_state = FindStreamState(device_index, stream_id);
   std::optional<EventSnapshot> snapshot =
       stream_state != nullptr
           ? stream_state->RequestGraphCaptureEventSnapshot(
                 device_index, stream_id, graph_capture_id, eager_mode)
           : std::nullopt;
-  TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=RecordForGraphCapture is not yet wired
-                 // to Python
-      snapshot.has_value(), error::kFailedPrecondition)
+  TT_RET_CHECK(snapshot.has_value(), error::kFailedPrecondition)
       << "cannot record an event on an uncaptured stream while capturing a "
          "graph";
   return *std::move(snapshot);
@@ -1766,9 +1856,7 @@ void EventSnapshot::State::Start(xla::Future<void> future) {
 
 absl::Status EventSnapshot::Synchronize() const {
   if (is_graph_captured()) {
-    return TT_ERROR(  // ERROR_COV_INFEASIBLE=RecordForGraphCapture is not yet
-                      // wired to Python
-               error::kFailedPrecondition)
+    return TT_ERROR(error::kFailedPrecondition)
            << "cannot synchronize an event recorded during graph capture";
   }
   TT_RETURN_IF_ERROR(state_->ok_callback_future().Await());
@@ -1779,9 +1867,7 @@ absl::Status EventSnapshot::Synchronize() const {
 
 absl::StatusOr<bool> EventSnapshot::Query() const {
   if (is_graph_captured()) {
-    return TT_ERROR(  // ERROR_COV_INFEASIBLE=RecordForGraphCapture is not yet
-                      // wired to Python
-               error::kFailedPrecondition)
+    return TT_ERROR(error::kFailedPrecondition)
            << "cannot query an event recorded during graph capture";
   }
   if (!state_->ok_callback_future().IsReady()) {
@@ -1816,6 +1902,47 @@ void ClearAllStreams() {
   });
 }
 
+void RecordCapturedHostCopy(const c10::DeviceIndex device_index,
+                            const c10::StreamId stream_id,
+                            DeviceBufferRef placeholder) {
+  if (GetEagerMode() == EagerMode::kInternalCompileFxGraph) {
+    return;
+  }
+  if (StreamState* const stream_state =
+          FindStreamState(device_index, stream_id);
+      stream_state != nullptr) {
+    stream_state->RecordCapturedHostCopy(std::move(placeholder));
+  }
+}
+
+void RecordCapturedStorageWrite(const c10::DeviceIndex device_index,
+                                const c10::StreamId stream_id,
+                                const uint64_t write_id,
+                                DeviceBufferRef written_buffer) {
+  if (GetEagerMode() == EagerMode::kInternalCompileFxGraph) {
+    return;
+  }
+  if (StreamState* const stream_state =
+          FindStreamState(device_index, stream_id);
+      stream_state != nullptr) {
+    stream_state->RecordCapturedStorageWrite(write_id,
+                                             std::move(written_buffer));
+  }
+}
+
+void RecordCapturedStorageRead(const c10::DeviceIndex device_index,
+                               const c10::StreamId stream_id,
+                               const uint64_t write_id) {
+  if (GetEagerMode() == EagerMode::kInternalCompileFxGraph) {
+    return;
+  }
+  if (StreamState* const stream_state =
+          FindStreamState(device_index, stream_id);
+      stream_state != nullptr) {
+    stream_state->RecordCapturedStorageRead(write_id);
+  }
+}
+
 void SetCorePinningMode(c10::DeviceIndex device_index, c10::StreamId stream_id,
                         CorePinningMode pinned) {
   GetOrCreateStreamState(device_index, stream_id)->SetCorePinningMode(pinned);
@@ -1826,6 +1953,15 @@ CorePinningMode GetCorePinningMode(const c10::DeviceIndex device_index,
   StreamState* const stream_state = FindStreamState(device_index, stream_id);
   return stream_state != nullptr ? stream_state->core_pinning_mode()
                                  : CorePinningMode::kUnpinned;
+}
+
+StreamDirectExecutionBarrier PrepareStreamForDirectExecution(
+    const c10::DeviceIndex device_index, const c10::StreamId stream_id) {
+  StreamState* const stream_state = FindStreamState(device_index, stream_id);
+  if (stream_state == nullptr) {
+    return {};
+  }
+  return stream_state->PrepareForDirectExecution(GetEagerMode());
 }
 
 bool RecordDeferredOpAndDetectRepetition(
@@ -1921,6 +2057,23 @@ bool IsStreamCapturing(const c10::DeviceIndex device_index,
   return stream_state != nullptr && stream_state->IsCapturingGraph();
 }
 
+absl::Status ValidateGraphCaptureStream(const DeviceStreamId capture_stream,
+                                        const DeviceStreamId stream) {
+  if (stream.device_index == capture_stream.device_index &&
+      (stream.stream_id == capture_stream.stream_id ||
+       IsStreamCapturing(stream.device_index, stream.stream_id))) {
+    return absl::OkStatus();
+  }
+  // DeviceIndex is a char type, so it is cast to int to print as a number.
+  return TT_ERROR(error::kFailedPrecondition)
+         << "operations captured into a graph must run on the stream the "
+            "capture began on (device "
+         << static_cast<int>(capture_stream.device_index) << ", stream "
+         << capture_stream.stream_id
+         << ") or a stream forked from it, but an operation ran on device "
+         << static_cast<int>(stream.device_index) << ", stream "
+         << stream.stream_id;
+}
 void WriteBackMaterializationFutures(
     c10::DeviceIndex device_index, c10::StreamId stream_id,
     std::vector<xla::Future<void>>&& futures,
