@@ -839,8 +839,11 @@ ACCURACY_OVERRIDES_VS_GPU_COMPILED = {
         torch.int8: {"rtol": 2.8e-5},
         torch.uint8: {"rtol": 2.8e-5},
     },
+    # TODO(b/584809741): Investigate compiled addcmul bfloat16/float16 precision
+    # gap vs. eager under allow_excess_precision=False.
     "addcmul": {
-        torch.float16: {"rtol": 1.4e-3, "atol": 1.2e-3},
+        torch.bfloat16: {"rtol": 8.4e-3, "atol": 8.8e-3},
+        torch.float16: {"rtol": 2.1e-3, "atol": 3.1e-3},
     },
     "addmm": {
         torch.float16: {"rtol": 1.4e-2},
@@ -871,7 +874,7 @@ ACCURACY_OVERRIDES_VS_GPU_COMPILED = {
         torch.float32: {"rtol": 5.8e-5, "atol": 7.7e-5},
     },
     "baddbmm": {
-        torch.bfloat16: {"atol": 4.7e-3},
+        torch.bfloat16: {"rtol": 1.7e-2, "atol": 1.5e-2},
         torch.complex64: {"rtol": 7.7e-2},
         torch.float16: {"rtol": 2.8e-1, "atol": 3.3e-1},
         torch.float32: {"rtol": 3.4e-1, "atol": 3.6e-1},
@@ -918,6 +921,7 @@ ACCURACY_OVERRIDES_VS_GPU_COMPILED = {
         torch.uint8: {"rtol": 4.7e-5, "atol": 3.6e-5},
     },
     "einsum": {
+        torch.bfloat16: {"rtol": 3.9e-2},
         torch.complex64: {"rtol": 2.7e-2},
         torch.float16: {"rtol": 1.4e-2, "atol": 1.5e-1},
         torch.float32: {"rtol": 1.1e-2, "atol": 1.6e-1},
@@ -993,8 +997,8 @@ ACCURACY_OVERRIDES_VS_GPU_COMPILED = {
         torch.float32: {"rtol": 3.9e-6},
     },
     "linspace": {
-        torch.bfloat16: {"atol": 4.7e-3},
-        torch.float16: {"atol": 5.9e-4},
+        torch.bfloat16: {"atol": 9.4e-3},
+        torch.float16: {"rtol": 1.2e-3, "atol": 1.8e-3},
     },
     "log": {
         torch.complex64: {"rtol": 4.7e-5},
@@ -1054,6 +1058,7 @@ ACCURACY_OVERRIDES_VS_GPU_COMPILED = {
         torch.float32: {"atol": 1.4e-4},
     },
     "matmul": {
+        torch.bfloat16: {"rtol": 1.2e-1, "atol": 1.9e-1},
         torch.complex64: {"rtol": 1.4e-1},
         torch.float16: {"rtol": 3e-1, "atol": 4.7e-1},
         torch.float32: {"rtol": 2.7e-1, "atol": 3.9e-1},
@@ -1099,6 +1104,9 @@ ACCURACY_OVERRIDES_VS_GPU_COMPILED = {
         torch.bfloat16: {"rtol": 2.4e-1, "atol": 2.3e-1},
         torch.float16: {"rtol": 1.1, "atol": 8.2e-1},
         torch.float32: {"rtol": 6.2e-1, "atol": 1.1},
+    },
+    "nn.functional.cross_entropy": {
+        torch.float16: {"rtol": 1.3e-3},
     },
     "nn.functional.embedding": {
         torch.float16: {"rtol": 3.9e-3, "atol": 3e-3},
@@ -6514,12 +6522,7 @@ def setUpModule() -> None:
 
   op_testing.set_up_test_module()
 
-  if (
-      op_testing._torch_tpu_vs_gpu_mode() or op_testing._gen_gpu_golden_mode()
-  ) and op_testing.is_compiled_mode():
-    assert torch.tpu.allow_excess_precision  # pytype: disable=module-attr
-  else:
-    assert not torch.tpu.allow_excess_precision  # pytype: disable=module-attr
+  assert not torch.tpu.allow_excess_precision  # pytype: disable=module-attr
 
 
 def tearDownModule() -> None:

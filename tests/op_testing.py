@@ -9554,15 +9554,6 @@ def set_up_test_module() -> None:
     # the test output that CI shows.
     logging.getLogger(fake_tensor.__name__).setLevel(logging.CRITICAL)
 
-  # Note that global APIs must be configured before seeding PyTorch RNGs on TPU
-  # as it triggers compilation of the seed modules.
-  #
-  # The very first invocation of `CompilationCache::GetOrCompile` will determine
-  # the globally shared default compilation context.
-  if _torch_tpu_vs_gpu_mode() or _gen_gpu_golden_mode():
-    if is_compiled_mode():
-      torch.tpu.allow_excess_precision = True
-
   # Assert that `torch.get_default_dtype()` returns `torch.float` when `setUp`
   # and `tearDown` are called.
   TestCase._default_dtype_check_enabled = True  # pylint: disable=protected-access
