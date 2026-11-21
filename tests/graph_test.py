@@ -964,18 +964,25 @@ class GraphTest(seed_test_utils.RepeatableTest):
 
   def test_recording_event_during_capture_raises(self):
     x = torch.tensor([1.0, 2.0], device="tpu")
-    other_stream = torch.Stream(device=self.device)
+    uncaptured_stream = torch.Stream(device=self.device)
     pre_event = torch.Event(device="tpu")
-    pre_event.record(other_stream)
+    pre_event.record(uncaptured_stream)
     g = torch.accelerator.Graph()
     with self.stream, g:
-      # Recording events during capture is not supported yet and raises
-      # without invalidating the capture.
-      with self.assertRaises(NotImplementedError):  # ASSERT_RAISES_OK=state
-        torch.Event(device="tpu").record()
+      # Recording an event on the capture stream succeeds, whereas recording on
+      # an uncaptured stream raises without invalidating the capture.
+      captured_event = torch.Event(device="tpu")
+      captured_event.record()
+      with uncaptured_stream:
+        with self.assertRaisesRegex(  # ASSERT_RAISES_OK=capture continues
+            RuntimeError,
+            "cannot record an event on an uncaptured stream while capturing a"
+            " graph",
+        ):
+          torch.Event(device="tpu").record()
       # Making a non-capturing stream wait on an event must not invalidate
       # capture (the wait check is per stream).
-      other_stream.wait_event(pre_event)
+      uncaptured_stream.wait_event(pre_event)
       y = x + 1.0
     g.replay()
     utils.assert_close(y.cpu(), torch.tensor([2.0, 3.0]))
@@ -1890,6 +1897,513 @@ class GraphTest(seed_test_utils.RepeatableTest):
     used.copy_(torch.tensor([10.0, 20.0, 30.0, 40.0]))
     graph.replay()
     utils.assert_close(out.cpu(), torch.tensor([[11.0, 21.0], [31.0, 41.0]]))
+
+  def _assert_pairwise_distinct(self, tensors, label):
+    for first_idx, first in enumerate(tensors):
+      for second in tensors[first_idx + 1 :]:
+        self.assertFalse(torch.equal(first, second), msg=label)
+
+  def test_captured_eager_rng_accumulates_and_finalizes(self):
+    x = torch.zeros(16, device=self.device)
+    generator = torch.tpu.default_generators[
+        torch.accelerator.current_device_index()
+    ]
+    saved_state = generator.get_state().clone()
+    offset_before = generator.get_offset()
+
+    # Record uncaptured reference draws from the same RNG state: 3 graph
+    # draws (replay1), 1 interleaved eager draw, and 3 graph draws (replay2).
+    with self.stream:
+      ref_replay1 = [torch.rand_like(x).cpu().clone() for _ in range(3)]
+    offset_after_ref_replay1 = generator.get_offset()
+    with self.stream:
+      ref_post = torch.rand_like(x).cpu().clone()
+      ref_replay2 = [torch.rand_like(x).cpu().clone() for _ in range(3)]
+    offset_after_ref_replay2 = generator.get_offset()
+    torch.accelerator.synchronize()
+
+    generator.set_state(saved_state)
+    self.assertEqual(generator.get_offset(), offset_before)
+
+    # Aborting after accumulating multiple eager RNG ops must discard
+    # accumulated capture steps without shifting the persistent offset.
+    aborted_graph = torch.accelerator.Graph()
+    with self.stream:
+      aborted_graph.capture_begin()
+      _ = torch.rand_like(x)
+      _ = torch.rand_like(x)
+      aborted_graph.reset()
+    self.assertEqual(generator.get_offset(), offset_before)
+
+    graph = torch.accelerator.Graph()
+    with self.stream, graph:
+      first = torch.rand_like(x)
+      second = torch.rand_like(x)
+      third = torch.rand_like(x)
+      combined = first + second + third
+
+    # Capture must not mutate eager generator state before replay.
+    self.assertEqual(generator.get_offset(), offset_before)
+
+    graph.replay()
+    replay1 = [first.cpu().clone(), second.cpu().clone(), third.cpu().clone()]
+    utils.assert_close(combined.cpu(), sum(replay1))
+    self._assert_pairwise_distinct(replay1, "replay1 draws")
+    for actual, expected in zip(replay1, ref_replay1, strict=True):
+      utils.assert_close(actual, expected)
+    self.assertEqual(generator.get_offset(), offset_after_ref_replay1)
+
+    with self.stream:
+      post_replay = torch.rand_like(x).cpu().clone()
+    utils.assert_close(post_replay, ref_post)
+    self._assert_pairwise_distinct(
+        [*replay1, post_replay], "replay1 vs post-replay eager draw"
+    )
+
+    graph.replay()
+    replay2 = [first.cpu().clone(), second.cpu().clone(), third.cpu().clone()]
+    utils.assert_close(combined.cpu(), sum(replay2))
+    self._assert_pairwise_distinct(replay2, "replay2 draws")
+    self._assert_pairwise_distinct(
+        [*replay2, post_replay], "replay2 vs post-replay eager draw"
+    )
+    for actual, expected in zip(replay2, ref_replay2, strict=True):
+      utils.assert_close(actual, expected)
+    self.assertEqual(generator.get_offset(), offset_after_ref_replay2)
+    for idx, tensor in enumerate(replay2):
+      self.assertFalse(torch.equal(tensor, replay1[idx]))
+
+  def test_captured_eager_and_compiled_rng_mixed(self):
+    @torch.compile(backend="tpu", fullgraph=True)
+    def compiled_rand_add(tensor):
+      return tensor + torch.rand_like(tensor)
+
+    x = torch.zeros(16, device=self.device)
+    _ = compiled_rand_add(x)
+    torch.accelerator.synchronize()
+
+    generator = torch.tpu.default_generators[
+        torch.accelerator.current_device_index()
+    ]
+    saved_state = generator.get_state().clone()
+    offset_before = generator.get_offset()
+
+    with self.stream:
+      ref_replay1 = [
+          torch.rand_like(x).cpu().clone(),
+          torch.rand_like(x).cpu().clone(),
+          compiled_rand_add(x).cpu().clone(),
+          torch.rand_like(x).cpu().clone(),
+      ]
+    offset_after_ref_replay1 = generator.get_offset()
+    with self.stream:
+      ref_replay2 = [
+          torch.rand_like(x).cpu().clone(),
+          torch.rand_like(x).cpu().clone(),
+          compiled_rand_add(x).cpu().clone(),
+          torch.rand_like(x).cpu().clone(),
+      ]
+    offset_after_ref_replay2 = generator.get_offset()
+    torch.accelerator.synchronize()
+
+    generator.set_state(saved_state)
+    self.assertEqual(generator.get_offset(), offset_before)
+
+    graph = torch.accelerator.Graph()
+    with self.stream, graph:
+      eager_before_1 = torch.rand_like(x)
+      eager_before_2 = torch.rand_like(x)
+      compiled_out = compiled_rand_add(x)
+      eager_after = torch.rand_like(x)
+      combined = eager_before_1 + eager_before_2 + compiled_out + eager_after
+
+    graph.replay()
+    replay1 = [
+        eager_before_1.cpu().clone(),
+        eager_before_2.cpu().clone(),
+        compiled_out.cpu().clone(),
+        eager_after.cpu().clone(),
+    ]
+    utils.assert_close(combined.cpu(), sum(replay1))
+    self._assert_pairwise_distinct(replay1, "mixed replay1 draws")
+    for actual, expected in zip(replay1, ref_replay1, strict=True):
+      utils.assert_close(actual, expected)
+    self.assertEqual(generator.get_offset(), offset_after_ref_replay1)
+
+    graph.replay()
+    replay2 = [
+        eager_before_1.cpu().clone(),
+        eager_before_2.cpu().clone(),
+        compiled_out.cpu().clone(),
+        eager_after.cpu().clone(),
+    ]
+    utils.assert_close(combined.cpu(), sum(replay2))
+    self._assert_pairwise_distinct(replay2, "mixed replay2 draws")
+    for actual, expected in zip(replay2, ref_replay2, strict=True):
+      utils.assert_close(actual, expected)
+    self.assertEqual(generator.get_offset(), offset_after_ref_replay2)
+    for idx, tensor in enumerate(replay2):
+      self.assertFalse(torch.equal(tensor, replay1[idx]))
+
+  def test_single_stream_pinned_host_copy_after_compiled_stage(self):
+    @torch.compile(backend="tpu", fullgraph=True)
+    def stage_fn(tensor, scale):
+      return tensor * scale
+
+    x = torch.tensor([1.0, 2.0], device=self.device)
+    pinned = torch.tensor([3.0, 4.0]).pin_memory()
+    staged = torch.zeros(2, device=self.device)
+    scale_a = torch.tensor(2.0, device=self.device)
+    scale_b = torch.tensor(10.0, device=self.device)
+
+    # Warm up compiled stages prior to capture.
+    _ = stage_fn(x, scale_a)
+    torch.accelerator.synchronize()
+
+    graph = torch.accelerator.Graph(keep_graph=True)
+    with self.stream, graph:
+      stage0_out = stage_fn(x, scale_a)
+      staged.copy_(pinned, non_blocking=True)
+      out = stage_fn(stage0_out + staged, scale_b)
+
+    dump_text = self._debug_dump(graph)
+    self.assertIn("// Precompiled executable:", dump_text)
+    self.assertIn("\n// -----\n// Stage 1 of ", dump_text)
+
+    graph.replay()
+    utils.assert_close(out.cpu(), torch.tensor([50.0, 80.0]))
+    pinned.copy_(torch.tensor([5.0, 6.0]))
+    x.copy_(torch.tensor([4.0, 5.0]))
+    graph.replay()
+    utils.assert_close(out.cpu(), torch.tensor([130.0, 160.0]))
+
+  def test_single_stream_pinned_host_copy_preserves_eager_fusion(self):
+    # A pinned host copy between eager ops on a single stream must not insert a
+    # graph break, keeping surrounding eager ops fused in a single stage. Also
+    # verify a dead host copy overwritten inside the same capture is skipped on
+    # replay.
+    x = torch.tensor([1.0, 2.0], device=self.device)
+    pinned = torch.tensor([3.0, 4.0]).pin_memory()
+    dst = torch.zeros(2, device=self.device)
+    dead_pinned = torch.tensor([99.0, 100.0]).pin_memory()
+    overwritten = torch.zeros(2, device=self.device)
+
+    graph = torch.accelerator.Graph(keep_graph=True)
+    with self.stream, graph:
+      a = x + 1.0
+      dst.copy_(pinned, non_blocking=True)
+      overwritten.copy_(dead_pinned, non_blocking=True)
+      overwritten.fill_(7.0)
+      out = a + dst
+
+    dump_text = self._debug_dump(graph)
+    self.assertNotIn("// -----", dump_text)
+    self.assertNotIn("// Stage ", dump_text)
+
+    # Unpinning `dead_pinned` would fail `ValidateHostInput` on replay if the
+    # skipped dead host copy were still emitted in `inputs_`.
+    dead_pinned.share_memory_()
+
+    graph.replay()
+    utils.assert_close(out.cpu(), torch.tensor([5.0, 7.0]))
+    utils.assert_close(overwritten.cpu(), torch.tensor([7.0, 7.0]))
+    pinned.copy_(torch.tensor([10.0, 20.0]))
+    graph.replay()
+    utils.assert_close(out.cpu(), torch.tensor([12.0, 23.0]))
+
+  def test_host_copy_only_captured_graph(self):
+    pinned = torch.tensor([3.0, 4.0]).pin_memory()
+    dst = torch.zeros(2, device=self.device)
+
+    graph = torch.accelerator.Graph(keep_graph=True)
+    with self.stream, graph:
+      dst.copy_(pinned, non_blocking=True)
+
+    dump_text = self._debug_dump(graph)
+    self.assertNotIn("// Stage ", dump_text)
+
+    graph.replay()
+    utils.assert_close(dst.cpu(), torch.tensor([3.0, 4.0]))
+
+    dst.fill_(99.0)
+    torch.accelerator.synchronize()
+    pinned.copy_(torch.tensor([11.0, 12.0]))
+    graph.replay()
+    utils.assert_close(dst.cpu(), torch.tensor([11.0, 12.0]))
+
+  def test_multi_stream_pinned_dense_and_torch_compile(self):
+    @torch.compile(backend="tpu", fullgraph=True)
+    def compiled_scale_bias(a, b):
+      return a * 2.0 + b
+
+    x = torch.tensor([1.0, 2.0, 3.0, 4.0], device="tpu")
+    bias = torch.tensor([0.5, 1.5, 2.5, 3.5], device="tpu")
+    _ = compiled_scale_bias(x, bias)
+    torch.accelerator.synchronize()
+
+    dense_stream = torch.tpu.Stream(device=self.device, pinned="dense")
+    side_stream = torch.tpu.Stream(device=self.device)
+    self.assertTrue(dense_stream.is_dense)
+    self.assertFalse(side_stream.is_dense)
+
+    graph = torch.accelerator.Graph(keep_graph=True)
+    with dense_stream, graph:
+      stem = x + 1.0
+      side_stream.wait_stream(dense_stream)
+      dense_out = compiled_scale_bias(stem, bias)
+      with side_stream:
+        side_const = torch.ones((4,), dtype=torch.float32, device="tpu")
+        side_out = stem * 3.0 - side_const
+      dense_stream.wait_stream(side_stream)
+      out = dense_out + side_out
+
+    dump_text = self._debug_dump(graph)
+    self.assertIn("// Precompiled executable:", dump_text)
+
+    graph.replay()
+    expected_stem = torch.tensor([2.0, 3.0, 4.0, 5.0])
+    expected_out = (expected_stem * 2.0 + bias.cpu()) + (
+        expected_stem * 3.0 - 1.0
+    )
+    utils.assert_close(out.cpu(), expected_out)
+
+    x.copy_(torch.tensor([2.0, -1.0, 0.0, 3.0]))
+    bias.fill_(1.0)
+    graph.replay()
+    expected_stem2 = torch.tensor([3.0, 0.0, 1.0, 4.0])
+    expected_out2 = (expected_stem2 * 2.0 + 1.0) + (expected_stem2 * 3.0 - 1.0)
+    utils.assert_close(out.cpu(), expected_out2)
+
+  def test_multi_stream_prunes_empty_fork_and_remaps_active_events(self):
+    x = torch.tensor([1.0, 2.0], device="tpu")
+    empty_branch = torch.Stream(device=self.device)
+    active_branch = torch.Stream(device=self.device)
+    graph = torch.accelerator.Graph()
+    with self.stream, graph:
+      a = x + 1.0
+      # An empty forked stream never rejoins queue 0; its sync event should be
+      # pruned while subsequent active sync events are remapped cleanly.
+      empty_branch.wait_stream(self.stream)
+      active_branch.wait_stream(self.stream)
+      with active_branch:
+        b = a * 2.0
+      self.stream.wait_stream(active_branch)
+      out = b + 3.0
+
+    graph.replay()
+    utils.assert_close(out.cpu(), torch.tensor([7.0, 9.0]))
+    x.copy_(torch.tensor([4.0, -1.0]))
+    graph.replay()
+    utils.assert_close(out.cpu(), torch.tensor([13.0, 3.0]))
+
+  def test_multi_stream_pinned_host_copy_uses_multi_queue(self):
+    pinned_main = torch.tensor([1.0, 2.0]).pin_memory()
+    pinned_side = torch.tensor([3.0, 4.0]).pin_memory()
+    dst_main = torch.zeros(2, device=self.device)
+    dst_side = torch.zeros(2, device=self.device)
+    side_stream = torch.Stream(device=self.device)
+
+    graph = torch.accelerator.Graph()
+    with self.stream, graph:
+      dst_main.copy_(pinned_main, non_blocking=True)
+      side_stream.wait_stream(self.stream)
+      with side_stream:
+        dst_side.copy_(pinned_side, non_blocking=True)
+        side_out = dst_side * 2.0
+      self.stream.wait_stream(side_stream)
+      out = dst_main + side_out
+
+    graph.replay()
+    utils.assert_close(out.cpu(), torch.tensor([7.0, 10.0]))
+
+    pinned_main.copy_(torch.tensor([10.0, 20.0]))
+    pinned_side.copy_(torch.tensor([5.0, 6.0]))
+    graph.replay()
+    utils.assert_close(out.cpu(), torch.tensor([20.0, 32.0]))
+
+  def test_multi_stream_compiled_rng_synchronized(self):
+    @torch.compile(backend="tpu", fullgraph=True)
+    def compiled_rand_add(tensor):
+      return tensor + torch.rand_like(tensor)
+
+    x = torch.zeros(16, device=self.device)
+    _ = compiled_rand_add(x)
+    torch.accelerator.synchronize()
+
+    side_stream = torch.Stream(device=self.device)
+    graph = torch.accelerator.Graph()
+    with self.stream, graph:
+      side_stream.wait_stream(self.stream)
+      with side_stream:
+        compiled_out = compiled_rand_add(x)
+      self.stream.wait_stream(side_stream)
+      eager_out = torch.rand_like(x)
+      combined = compiled_out + eager_out
+
+    graph.replay()
+    c1 = compiled_out.cpu().clone()
+    e1 = eager_out.cpu().clone()
+    utils.assert_close(combined.cpu(), c1 + e1)
+    self.assertFalse(torch.equal(c1, e1))
+
+    graph.replay()
+    c2 = compiled_out.cpu().clone()
+    e2 = eager_out.cpu().clone()
+    utils.assert_close(combined.cpu(), c2 + e2)
+    self.assertFalse(torch.equal(c1, c2))
+    self.assertFalse(torch.equal(e1, e2))
+
+  def test_multi_stream_eager_rng_accumulates_and_finalizes(self):
+    x = torch.zeros(16, device=self.device)
+    branch_stream = torch.Stream(device=self.device)
+    graph = torch.accelerator.Graph()
+    generator = torch.tpu.default_generators[
+        torch.accelerator.current_device_index()
+    ]
+    offset_before = generator.get_offset()
+
+    with self.stream, graph:
+      branch_stream.wait_stream(self.stream)
+      # Multiple eager RNG calls on both concurrent branches exercise nonzero
+      # `accumulated_steps` in `DeviceStateTensor()` without creating false
+      # cross-stream generator dependencies.
+      root_first = torch.rand_like(x)
+      root_second = torch.rand_like(x)
+      with branch_stream:
+        branch_first = torch.rand_like(x)
+        branch_second = torch.rand_like(x)
+      self.stream.wait_stream(branch_stream)
+      joined = torch.rand_like(x)
+      combined = (
+          root_first + root_second + branch_first + branch_second + joined
+      )
+
+    # Capture itself must not execute on device, while finalizing capture must
+    # schedule the total accumulated step update onto each replay.
+    self.assertEqual(generator.get_offset(), offset_before)
+
+    graph.replay()
+    replay1 = [
+        root_first.cpu().clone(),
+        root_second.cpu().clone(),
+        branch_first.cpu().clone(),
+        branch_second.cpu().clone(),
+        joined.cpu().clone(),
+    ]
+    utils.assert_close(combined.cpu(), sum(replay1))
+    self._assert_pairwise_distinct(replay1, "replay1 draws")
+    offset_after_replay1 = generator.get_offset()
+    self.assertGreater(offset_after_replay1, offset_before)
+
+    with self.stream:
+      post_replay = torch.rand_like(x).cpu().clone()
+    self._assert_pairwise_distinct(
+        [*replay1, post_replay], "replay1 vs post-replay eager draw"
+    )
+
+    graph.replay()
+    replay2 = [
+        root_first.cpu().clone(),
+        root_second.cpu().clone(),
+        branch_first.cpu().clone(),
+        branch_second.cpu().clone(),
+        joined.cpu().clone(),
+    ]
+    utils.assert_close(combined.cpu(), sum(replay2))
+    self._assert_pairwise_distinct(replay2, "replay2 draws")
+    self._assert_pairwise_distinct(
+        [*replay2, post_replay], "replay2 vs post-replay eager draw"
+    )
+    for idx, tensor in enumerate(replay2):
+      self.assertFalse(torch.equal(tensor, replay1[idx]))
+
+  def test_multi_stream_eager_and_compiled_rng_mixed(self):
+    @torch.compile(backend="tpu", fullgraph=True)
+    def compiled_rand_add(tensor):
+      return tensor + torch.rand_like(tensor)
+
+    x = torch.zeros(16, device=self.device)
+    _ = compiled_rand_add(x)
+    torch.accelerator.synchronize()
+
+    generator = torch.tpu.default_generators[
+        torch.accelerator.current_device_index()
+    ]
+    saved_state = generator.get_state().clone()
+    offset_before = generator.get_offset()
+
+    side_stream = torch.Stream(device=self.device)
+    with self.stream:
+      ref_before_1 = torch.rand_like(x).cpu().clone()
+      ref_before_2 = torch.rand_like(x).cpu().clone()
+      side_stream.wait_stream(self.stream)
+      with side_stream:
+        ref_compiled = compiled_rand_add(x).cpu().clone()
+      self.stream.wait_stream(side_stream)
+      ref_after = torch.rand_like(x).cpu().clone()
+    offset_after_ref_replay1 = generator.get_offset()
+    with self.stream:
+      ref_before_1_r2 = torch.rand_like(x).cpu().clone()
+      ref_before_2_r2 = torch.rand_like(x).cpu().clone()
+      side_stream.wait_stream(self.stream)
+      with side_stream:
+        ref_compiled_r2 = compiled_rand_add(x).cpu().clone()
+      self.stream.wait_stream(side_stream)
+      ref_after_r2 = torch.rand_like(x).cpu().clone()
+    offset_after_ref_replay2 = generator.get_offset()
+    torch.accelerator.synchronize()
+    ref_replay1 = [ref_before_1, ref_before_2, ref_compiled, ref_after]
+    ref_replay2 = [
+        ref_before_1_r2,
+        ref_before_2_r2,
+        ref_compiled_r2,
+        ref_after_r2,
+    ]
+
+    generator.set_state(saved_state)
+    self.assertEqual(generator.get_offset(), offset_before)
+
+    graph = torch.accelerator.Graph()
+    with self.stream, graph:
+      eager_before_1 = torch.rand_like(x)
+      eager_before_2 = torch.rand_like(x)
+      side_stream.wait_stream(self.stream)
+      with side_stream:
+        # Running compiled RNG after eager RNG exercises
+        # `DeviceStateTensor()` and `ResetAccumulatedSteps()` with nonzero
+        # accumulated steps.
+        compiled_out = compiled_rand_add(x)
+      self.stream.wait_stream(side_stream)
+      eager_after = torch.rand_like(x)
+      combined = eager_before_1 + eager_before_2 + compiled_out + eager_after
+
+    graph.replay()
+    replay1 = [
+        eager_before_1.cpu().clone(),
+        eager_before_2.cpu().clone(),
+        compiled_out.cpu().clone(),
+        eager_after.cpu().clone(),
+    ]
+    utils.assert_close(combined.cpu(), sum(replay1))
+    self._assert_pairwise_distinct(replay1, "mixed replay1 draws")
+    for actual, expected in zip(replay1, ref_replay1, strict=True):
+      utils.assert_close(actual, expected)
+    self.assertEqual(generator.get_offset(), offset_after_ref_replay1)
+
+    graph.replay()
+    replay2 = [
+        eager_before_1.cpu().clone(),
+        eager_before_2.cpu().clone(),
+        compiled_out.cpu().clone(),
+        eager_after.cpu().clone(),
+    ]
+    utils.assert_close(combined.cpu(), sum(replay2))
+    self._assert_pairwise_distinct(replay2, "mixed replay2 draws")
+    for actual, expected in zip(replay2, ref_replay2, strict=True):
+      utils.assert_close(actual, expected)
+    self.assertEqual(generator.get_offset(), offset_after_ref_replay2)
+    for idx, tensor in enumerate(replay2):
+      self.assertFalse(torch.equal(tensor, replay1[idx]))
 
 
 if __name__ == "__main__":

@@ -2211,18 +2211,16 @@ absl::StatusOr<mlir::MlirOp> PromoteFloatDtype(
   return CastIfNeeded(op, min_precision);
 }
 
-absl::StatusOr<mlir::MlirOp> BuildRngStateUpdateShlo(mlir::MlirOp state,
-                                                     int64_t num_elements,
-                                                     int64_t bit_width) {
+absl::StatusOr<uint64_t> ComputePhiloxStepCount(const int64_t num_elements,
+                                                const int64_t bit_width) {
   ABSL_CHECK_GE(num_elements, 0)  // CRASH_OK
-      << "num_elements must be non-negative.";
-  ABSL_CHECK_GE(bit_width, 0) << "bit_width must be non-negative.";  // CRASH_OK
+      << "Expected num_elements >= 0. This is a TorchTPU bug.";
+  ABSL_CHECK_GE(bit_width, 0)  // CRASH_OK
+      << "Expected bit_width >= 0. This is a TorchTPU bug.";
 
   // Do the computation as unsigned numbers to match CUDA behavior.
   const uint64_t num_elements_u64 = static_cast<uint64_t>(num_elements);
   const uint64_t bit_width_u64 = static_cast<uint64_t>(bit_width);
-
-  auto& builder = state.getBuilder();
 
   // Note that num_bits = num_elements * bit_width.
   // Each Philox step consumes 128 bits of randomness and increments the offset
@@ -2231,19 +2229,30 @@ absl::StatusOr<mlir::MlirOp> BuildRngStateUpdateShlo(mlir::MlirOp state,
                       SafeMultiply(num_elements_u64, bit_width_u64));
   // Round up to the nearest multiple of 128. We deliberately want overflows to
   // wrap around, matching CUDA behavior.
-  const uint64_t increment_val_u64 = (num_bits_u64 + 127u) / 128u;
+  return (num_bits_u64 + 127u) / 128u;
+}
 
-  // Create a constant tensor [0, increment_val]
-  mlir::RankedTensorType tensor_ui64_type =
+mlir::MlirOp BuildRngStepOffsetShlo(mlir::MlirOp state,
+                                    const uint64_t step_offset) {
+  auto& builder = state.getBuilder();
+  const mlir::RankedTensorType tensor_ui64_type =
       mlir::makeTensorType(builder.getContext(), {2}, mlir::ElementType::UI64);
-  mlir::DenseElementsAttr value_attr = mlir::DenseElementsAttr::get(
-      tensor_ui64_type, llvm::ArrayRef<uint64_t>({0, increment_val_u64}));
+  const mlir::DenseElementsAttr value_attr = mlir::DenseElementsAttr::get(
+      tensor_ui64_type, llvm::ArrayRef<uint64_t>({0, step_offset}));
   mlir::MlirOp increment_tensor =
       mlir::stablehlo::Constant(builder, value_attr);
 
   // output_state[0] = initial_state[0] + 0
-  // output_state[1] = initial_state[1] + increment_val_u64
-  return {{mlir::stablehlo::Add(state, increment_tensor)}};
+  // output_state[1] = initial_state[1] + step_offset
+  return mlir::stablehlo::Add(state, increment_tensor);
+}
+
+absl::StatusOr<mlir::MlirOp> BuildRngStateUpdateShlo(mlir::MlirOp state,
+                                                     int64_t num_elements,
+                                                     int64_t bit_width) {
+  TT_ASSIGN_OR_RETURN(const uint64_t increment_val_u64,
+                      ComputePhiloxStepCount(num_elements, bit_width));
+  return {{BuildRngStepOffsetShlo(state, increment_val_u64)}};
 }
 
 //////
