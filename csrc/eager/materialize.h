@@ -17,6 +17,7 @@
 #ifndef TORCH_TPU_CSRC_EAGER_MATERIALIZE_H_
 #define TORCH_TPU_CSRC_EAGER_MATERIALIZE_H_
 
+#include <optional>
 #include <string_view>
 #include <vector>
 
@@ -31,6 +32,8 @@
 #include "csrc/eager/events_queue.h"
 #include "csrc/eager/split_traversal.h"
 #include "csrc/eager/structured_log_buffer.h"
+#include "csrc/pjrt/pjrt_execute.h"
+#include "csrc/pjrt/pjrt_transfer.h"
 
 // When an aten op is dispatched, we always create a DeviceBufferList to contain
 // the result. This DeviceBufferList will contain a DeferredOp, which describes
@@ -92,11 +95,32 @@ inline absl::Status Materialize(
 // the execution completes.
 absl::StatusOr<std::vector<DeviceBufferRef>> EnqueueExecutable(
     SharedLoadedExecutableWithMetadata executable,
-    std::vector<DeviceBufferRef> arguments, std::string_view task_name = "");
+    std::vector<DeviceBufferRef> arguments, std::string_view task_name = "",
+    BufferDonationPolicy donation_policy = BufferDonationPolicy::kAllow);
 absl::StatusOr<std::vector<DeviceBufferRef>> EnqueueExecutable(
     SharedLoadedExecutableWithMetadata executable,
     std::vector<DeviceBufferRef> arguments,
-    absl::Span<const Shape> output_shapes, std::string_view task_name = "");
+    absl::Span<const Shape> output_shapes, std::string_view task_name = "",
+    BufferDonationPolicy donation_policy = BufferDonationPolicy::kAllow);
+
+// Hook invoked by `EnqueueExecutable` when the current thread is capturing a
+// `torch.accelerator.Graph`, recording the precompiled executable instead of
+// launching it eagerly.
+using CaptureExecutableHook = absl::Status (*)(
+    SharedLoadedExecutableWithMetadata executable,
+    std::vector<DeviceBufferRef> arguments,
+    absl::Span<const DeviceBufferRef> outputs, c10::DeviceIndex device_index,
+    c10::StreamId stream_id, std::string_view task_name);
+
+// Registers the callback invoked by `EnqueueExecutable` during graph capture.
+void RegisterCaptureExecutableHook(CaptureExecutableHook hook);
+
+// Ensures all deferred ops, background materialization/execution tasks, and
+// stream event waits queued on `(device_index, stream_id)` have been host-side
+// enqueued onto PJRT before `TpuGraphImpl` directly enqueues a resident
+// execution graph replay. Fast no-op when the stream and worker are idle.
+absl::Status FlushStreamForGraphReplay(c10::DeviceIndex device_index,
+                                       c10::StreamId stream_id);
 
 // Shuts down the materialization worker and joins its threads.
 void ShutDownMaterializationState();
@@ -111,6 +135,15 @@ absl::StatusOr<EventSnapshot> MaterializeStream(
     MaterializationReason reason,
     GraphSplitMode mode = GraphSplitMode::kSplitGraph,
     absl::Span<const SharedDeviceBufferList> must_materialize = {});
+
+// Like MaterializeStream, except it atomically returns `std::nullopt` without
+// materializing when the current thread captures a graph or another thread
+// reserved or is capturing `(device_index, stream_id)`.
+absl::StatusOr<std::optional<EventSnapshot>>
+MaterializeStreamIfNotCapturedByAnotherThread(
+    c10::DeviceIndex device_index, c10::StreamId stream_id,
+    MaterializationReason reason,
+    GraphSplitMode mode = GraphSplitMode::kSplitGraph);
 
 // Materializes all live tensors on the current stream.
 // This is an async operation; after the live tensor state has been evaluated,
@@ -138,10 +171,36 @@ absl::Status EagerlyExecuteStream(
     GraphSplitMode mode = GraphSplitMode::kSplitGraph,
     absl::Span<const SharedDeviceBufferList> must_materialize = {});
 
+// Like EagerlyExecuteStream, except it atomically skips execution when the
+// current thread captures a graph or another thread reserved or is capturing
+// `(device_index, stream_id)`.
+absl::Status EagerlyExecuteStreamIfNotCapturedByAnotherThread(
+    c10::DeviceIndex device_index, c10::StreamId stream_id,
+    MaterializationReason reason,
+    GraphSplitMode mode = GraphSplitMode::kSplitGraph);
+
 absl::Status EagerlyExecuteCurrentStream(
     MaterializationReason reason,
     GraphSplitMode mode = GraphSplitMode::kSplitGraph,
     absl::Span<const SharedDeviceBufferList> must_materialize = {});
+
+// Wakes the background materialization worker to process ready work already
+// queued on `(device_index, stream_id)`.
+void NotifyMaterializationWorker(c10::DeviceIndex device_index,
+                                 c10::StreamId stream_id);
+
+// Atomically schedules `transfer` and a completion snapshot on the current
+// stream (materializing `must_materialize`), then waits for both the stream
+// snapshot and `transfer` to finish before returning.
+absl::Status ExecuteBlockingDeviceToHostTransfer(
+    DeviceToHostTransfer transfer, MaterializationReason reason,
+    GraphSplitMode mode = GraphSplitMode::kSplitGraph,
+    absl::Span<const SharedDeviceBufferList> must_materialize = {});
+
+// Returns the error for materializing tensors or synchronizing streams on a
+// thread that is capturing a graph. Like a synchronization during the capture
+// of a CUDA graph, it invalidates the capture.
+absl::Status MaterializeWhileCapturingGraphError();
 
 }  // namespace torch_tpu
 

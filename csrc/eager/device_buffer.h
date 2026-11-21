@@ -290,6 +290,13 @@ class DeviceBufferRef {
   // execution, or has finished a host-to-device transfer.
   [[nodiscard]] xla::Future<void> GetReadyFuture() const;
 
+  // Records an in-place device write (e.g., from a resident execution graph
+  // replay) that overwrites this materialized buffer's contents, so subsequent
+  // `Synchronize()` and `GetReadyFuture()` calls await `ready_future` even
+  // though `PjRtCApiBuffer::GetReadyFuture()` memoizes the initial readiness
+  // future on the client.
+  void RecordInPlaceWrite(xla::Future<void> ready_future) const;
+
   // The DeviceBufferList that holds the referenced buffer.
   [[nodiscard]] const SharedDeviceBufferList& device_buffer_list() const {
     return device_buffer_list_;
@@ -753,14 +760,26 @@ class DeviceBufferList {
   }
 
   // Returns true if Synchronize() has already completed successfully on this
-  // DeviceBufferList.
+  // DeviceBufferList for the latest recorded in-place write epoch.
   [[nodiscard]] bool is_synchronized() const {
-    return is_synchronized_.load(std::memory_order_acquire);
+    const uint64_t synced = synced_epoch_.load(std::memory_order_acquire);
+    return synced != 0 &&
+           synced == in_place_write_epoch_.load(std::memory_order_acquire);
   }
 
   // Awaits for the device buffer to be ready to read. If the buffer is the
   // output of computation, then also waits for the computation to be done.
   absl::Status Synchronize() const;
+
+  // Records an in-place device write onto this materialized `DeviceBufferList`
+  // and resets `is_synchronized()`.
+  void RecordInPlaceWrite(xla::Future<void> ready_future);
+
+  // Returns the latest ready future recorded by `RecordInPlaceWrite()`, or
+  // `std::nullopt` if no in-place write has been recorded on this list.
+  [[nodiscard]] std::optional<xla::Future<void>> GetInPlaceReadyFuture() const {
+    return data_.GetInPlaceReadyFuture();
+  }
 
   // Awaits the PjRtBuffer to be materialized, and then returns either the
   // error encountered during materialization, or a pointer to the
@@ -794,6 +813,12 @@ class DeviceBufferList {
   // Returns the global index of the creation of this DeviceBufferList.  Lower
   // means earlier.
   [[nodiscard]] uint64_t creation_index() const { return creation_index_; }
+
+  // Returns the global creation index that the next constructed
+  // DeviceBufferList will receive (or exceed).
+  [[nodiscard]] static uint64_t NextCreationIndex() {
+    return g_creation_index_.load(std::memory_order_acquire);
+  }
 
   std::string DebugString() const;
 
@@ -1034,12 +1059,13 @@ class DeviceBufferList {
   // `live_data_ptrs_` is exact for slot 0.
   std::unique_ptr<std::atomic_int64_t[]> live_data_ptrs_per_buffer_;
 
-  // Tracks whether all buffers in this DeviceBufferList have already been
-  // awaited to completion via Synchronize(). Once set to true (with release
-  // semantics), subsequent synchronization checks can short-circuit (with
-  // acquire semantics) without releasing the Python GIL or re-awaiting PJRT
-  // ready futures.
-  mutable std::atomic<bool> is_synchronized_{false};
+  // Tracks the latest completed `Synchronize()` epoch against
+  // `in_place_write_epoch_` (even when quiescent, odd while
+  // `RecordInPlaceWrite()` is updating `in_place_ready_future_`). When
+  // `synced_epoch_` is non-zero and equals `in_place_write_epoch_`, subsequent
+  // `Synchronize()` calls short-circuit without re-awaiting PJRT futures.
+  std::atomic<uint64_t> in_place_write_epoch_{2};
+  mutable std::atomic<uint64_t> synced_epoch_{0};
 
   // A DeviceBufferList::Data is the data backing a DeviceBufferList. It is a
   // thread-safe class that allows for deferred ops (or placeholders) to later
@@ -1212,6 +1238,10 @@ class DeviceBufferList {
     // Prints a debug string for the DeviceBufferList::Data into the ostream.
     std::ostream& PrintDebug(std::ostream& os) const;
 
+    void RecordInPlaceWrite(xla::Future<void> ready_future);
+    [[nodiscard]] std::optional<xla::Future<void>> GetInPlaceReadyFuture()
+        const;
+
    private:
     void ValidateMaterializedBuffers(int64_t index) const;
 
@@ -1287,6 +1317,11 @@ class DeviceBufferList {
     // be set by the first thread to set materialization_started_ to true,
     // and only after populating the materialized_buffers_ field.
     xla::Promise<> materialization_promise_;
+
+    std::atomic_bool has_in_place_ready_future_{false};
+    mutable absl::Mutex in_place_ready_future_mu_;
+    xla::Future<void> in_place_ready_future_
+        ABSL_GUARDED_BY(in_place_ready_future_mu_);
   };
 
   // The data backing the DeviceBufferList.
