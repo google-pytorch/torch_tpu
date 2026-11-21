@@ -587,6 +587,53 @@ class TpuStreamsTest(seed_test_utils.RepeatableTest):
           torch.equal(sparse, cpu_x + 1), msg=f'runtime_size={runtime_size}'
       )
 
+  @absltest.skipIf(
+      utils.get_torch_version() < (2, 12),
+      'torch.accelerator.Graph requires PyTorch >= 2.12.',
+  )
+  @oss_utils.skip_in_oss(
+      'OSS libtpu version not high enough to support pinning'
+  )
+  def test_graph_multi_stream_pinned_dense_and_sparse_fork_join(self):
+    """Tests graph capture and replay across dense and sparse pinned streams."""
+    dense_stream = torch.tpu.Stream(pinned='dense')
+    sparse_stream = torch.tpu.Stream(pinned='sparse')
+    self.assertTrue(dense_stream.is_dense)
+    self.assertTrue(sparse_stream.is_sparse)
+
+    x_cpu = torch.tensor([10, 20, -5, (1 << 40) + 7], dtype=torch.int64)
+    y_stem_cpu = torch.tensor([1, 2, 3, 4], dtype=torch.int64)
+    y_dense_cpu = torch.tensor([5, -3, 8, 11], dtype=torch.int64)
+    y_sparse_cpu = torch.tensor([2, 7, -4, 3], dtype=torch.int64)
+    x = x_cpu.to('tpu')
+    y_stem = y_stem_cpu.to('tpu')
+    y_dense = y_dense_cpu.to('tpu')
+    y_sparse = y_sparse_cpu.to('tpu')
+
+    g = torch.accelerator.Graph()
+    with dense_stream, g:
+      stem = x + y_stem
+      sparse_stream.wait_stream(dense_stream)
+      dense_out = stem + y_dense
+      with sparse_stream:
+        sparse_out = stem - y_sparse
+      dense_stream.wait_stream(sparse_stream)
+      out = dense_out + sparse_out
+
+    g.replay()
+    expected1 = (x_cpu + y_stem_cpu + y_dense_cpu) + (
+        x_cpu + y_stem_cpu - y_sparse_cpu
+    )
+    self.assertTrue(torch.equal(out.cpu(), expected1))
+
+    x_cpu2 = torch.tensor([-9, 42, 0, (1 << 35) - 3], dtype=torch.int64)
+    x.copy_(x_cpu2)
+    g.replay()
+    expected2 = (x_cpu2 + y_stem_cpu + y_dense_cpu) + (
+        x_cpu2 + y_stem_cpu - y_sparse_cpu
+    )
+    self.assertTrue(torch.equal(out.cpu(), expected2))
+
 
 class TorchStreamsTest(seed_test_utils.RepeatableTest):
   """Tests for torch.Stream and torch.Event.

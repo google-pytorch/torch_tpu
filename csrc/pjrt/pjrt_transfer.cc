@@ -489,6 +489,12 @@ absl::StatusOr<PreparedRawDmaBuffer> PreparedRawDmaBuffer::Prepare(
   TT_RETURN_IF_ERROR(
       WrapXlaError(buffer->GetReadyFuture().Await(),
                    "TPU buffer computation failed or not ready"));
+  if (const std::optional<xla::Future<void>> in_place_ready =
+          buffer_ref.device_buffer_list()->GetInPlaceReadyFuture();
+      in_place_ready.has_value()) {
+    TT_RETURN_IF_ERROR(WrapXlaError(
+        in_place_ready->Await(), "TPU buffer computation failed or not ready"));
+  }
 
   // Ensure the buffer is backed by the PjRt C API client.
   auto* capi_buffer = dynamic_cast<xla::PjRtCApiBuffer*>(buffer);
