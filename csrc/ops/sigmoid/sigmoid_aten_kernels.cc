@@ -79,8 +79,8 @@ absl::Status LogSigmoidForward(const at::Tensor& self, at::Tensor& out,
   TT_RETURN_IF_ERROR(ValidateOutDtype(buffer, self.scalar_type(),
                                       /*allow_out_dtype_cast=*/false));
 
-  TT_RETURN_IF_ERROR(ResizeTensor(out, self.sizes()));
-  TT_RETURN_IF_ERROR(ResizeTensor(buffer, self.sizes()));
+  TT_RETURN_IF_ERROR(ResizeTensorIfShapeDiffers(out, self.sizes()));
+  TT_RETURN_IF_ERROR(ResizeTensorIfShapeDiffers(buffer, self.sizes()));
 
   auto op_builder =
       [](mlir::MlirOp self_op) -> absl::StatusOr<MlirOpResults<2>> {

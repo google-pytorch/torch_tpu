@@ -24,6 +24,7 @@
 #include "ATen/core/ATen_fwd.h"
 #include "ATen/core/TensorBody.h"
 #include "ATen/ops/empty.h"
+#include "absl/base/optimization.h"
 #include "absl/cleanup/cleanup.h"
 #include "absl/log/absl_check.h"
 #include "absl/log/absl_log.h"
@@ -39,6 +40,7 @@
 #include "csrc/eager/current_stream.h"
 #include "csrc/eager/device_buffer.h"
 #include "csrc/eager/events_queue.h"
+#include "csrc/eager/graph_capture_state.h"
 #include "csrc/eager/host_allocator.h"
 #include "csrc/eager/materialize.h"
 #include "csrc/eager/split_traversal.h"
@@ -123,30 +125,43 @@ absl::Status CopyDeviceBufferRefToCpuPtrImpl(
          "depends on a placeholder. \nPlaceholder tensors should only "
          "appear in compiled mode, which should never try to "
          "materialize tensors";
+  if (transfer_sync_mode == TransferSyncMode::kIsolated) {
+    TT_RET_CHECK(src_buffer_ref.is_materializing(), error::kFailedPrecondition)
+        << "cannot materialize a tensor during a stream-isolated copy, "
+           "materialization requires an active stream";
+    auto transfer =
+        (dst_pinned_ptr != nullptr
+             ? DeviceToHostTransfer::IntoTensor(src_buffer_ref, dest_ptr,
+                                                dst_pinned_ptr)
+             : DeviceToHostTransfer::IntoBytes(src_buffer_ref, dest_ptr));
+    return transfer.Run().Await();
+  }
+
+  if (ABSL_PREDICT_FALSE(IsCurrentThreadCapturingGraph())) {
+    return MaterializeWhileCapturingGraphError();
+  }
+  const auto [device_index, stream_id] = GetCurrentDeviceStreamId();
+  if (ABSL_PREDICT_FALSE(
+          IsStreamCapturedByAnotherThread(device_index, stream_id))) {
+    return StreamCapturedByAnotherThreadError();
+  }
+
   auto transfer =
       (dst_pinned_ptr != nullptr
            ? DeviceToHostTransfer::IntoTensor(src_buffer_ref, dest_ptr,
                                               dst_pinned_ptr)
            : DeviceToHostTransfer::IntoBytes(src_buffer_ref, dest_ptr));
-  if (transfer_sync_mode == TransferSyncMode::kIsolated) {
-    TT_RET_CHECK(src_buffer_ref.is_materializing(), error::kFailedPrecondition)
-        << "cannot materialize a tensor during a stream-isolated copy, "
-           "materialization requires an active stream";
-    return transfer.Run().Await();
-  }
 
   if (transfer_sync_mode == TransferSyncMode::kEagerNonBlocking) {
     // Start a background materialization of src_buffer_ref (unless it's already
     // started), then start a non-blocking copy and record it on the stream.
     TT_RETURN_IF_ERROR(
         Materialize(src_buffer_ref, MaterializationReason::kCpuTransfer));
-    ScheduleDeviceToHostTransfer(std::move(transfer));
-    return absl::OkStatus();
+    return ScheduleDeviceToHostTransfer(std::move(transfer));
   }
 
   // Ensure that src_buffer_ref is materialized.
   std::vector<SharedDeviceBufferList> must_materialize;
-  const auto [device_index, stream_id] = GetCurrentDeviceStreamId();
   if (src_buffer_ref.device_index() == device_index &&
       src_buffer_ref.stream_id() == stream_id) {
     // The source buffer is on the same stream as the transfer. We can start the
@@ -161,16 +176,11 @@ absl::Status CopyDeviceBufferRefToCpuPtrImpl(
     TT_RETURN_IF_ERROR(src_buffer_ref.Synchronize());
   }
 
-  // Schedule the copy from TPU to CPU.
-  ScheduleDeviceToHostTransfer(std::move(transfer));
-
-  // Then wait for the copy (and materialization, if on the same stream) to
-  // complete, returning any errors.
-  TT_ASSIGN_OR_RETURN(
-      EventSnapshot snapshot,
-      MaterializeCurrentStream(MaterializationReason::kCpuTransfer,
-                               GraphSplitMode::kSplitGraph, must_materialize));
-  return snapshot.Synchronize();
+  // Atomically schedule the D2H transfer and stream materialization snapshot,
+  // then wait for completion before returning to the caller.
+  return ExecuteBlockingDeviceToHostTransfer(
+      std::move(transfer), MaterializationReason::kCpuTransfer,
+      GraphSplitMode::kSplitGraph, must_materialize);
 }
 
 // Materializes the base buffer of src, and copies it byte-for-byte into dest's

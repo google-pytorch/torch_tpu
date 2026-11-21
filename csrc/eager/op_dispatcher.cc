@@ -51,6 +51,7 @@
 #include "csrc/eager/device_buffer.h"
 #include "csrc/eager/eager_mode.h"
 #include "csrc/eager/events_queue.h"
+#include "csrc/eager/graph_capture_state.h"
 #include "csrc/eager/tensor_to_buffer.h"
 #include "csrc/ops/macros/kernel.h"
 #include "csrc/ops/op_builder_utils.h"
@@ -89,8 +90,12 @@ absl::StatusOr<DeviceBufferRef> MakeBuffer(
   // In eager modes (DeferNever, DeferAndFuse, or DeferAll) scalars are treated
   // as arguments to increase code reuse, as the benefit of constant folding
   // is not justified at the risk of over-specialization and recompilation.
+  // The scalars of a captured graph are constants too: the graph is compiled
+  // once, and a scalar argument would need a host-to-device copy during
+  // capture.
   const bool constant_mode =
-      GetEagerMode() == EagerMode::kInternalCompileFxGraph;
+      GetEagerMode() == EagerMode::kInternalCompileFxGraph ||
+      IsCurrentThreadCapturingGraph();
 
   if (!constant_mode) {
     // Variable execution mode: materialize the scalar to a DeviceBufferRef.
@@ -164,6 +169,7 @@ absl::StatusOr<DeviceBufferRef> MakeBuffer(
                 scalar_tensor.storage().nbytes());
 
     // Then asynchronously copy it to device as a materialized DeviceBufferRef.
+    MaybeEndOrphanedGraphCaptures();
     TT_ASSIGN_OR_RETURN(mlir::ElementType element_type,
                         ConvertTo<mlir::ElementType>(scalar_type));
     auto transfer = HostToDeviceTransfer::FromBytesVector(
@@ -343,6 +349,9 @@ BaseDonation GetBaseDonation(const at::Tensor& out, mlir::ElementType out_dtype,
   if (out.device().type() != GetPrivateUse1DeviceType()) {
     return BaseDonation::kToOp;
   }
+  if (!out.has_storage() || !ValidateStorageWritable(out.storage()).ok()) {
+    return BaseDonation::kNone;
+  }
   const absl::StatusOr<DeviceBufferRef> base_buf = GetBaseBuffer(out);
   if (!base_buf.ok() || !IsBaseWritableInPlace(*base_buf, out_dtype)) {
     return BaseDonation::kNone;
@@ -493,8 +502,11 @@ bool AutoDonateInPlaceBuffers(
     absl::Span<const absl::Span<const int64_t>> out_dims_list,
     absl::Span<const at::Tensor> inputs, OpSplitMode split_mode,
     Indices& donated_indices, std::vector<uint8_t>& output_donated) {
+  // A captured graph must not donate the buffers of tensors that existed
+  // before capture (see internal::CreateDeferredDeviceBufferList).
   if (!donated_indices.empty() || !IsInplaceBufferDonationEnabled() ||
-      !SupportsInplaceBufferDonation(GetEagerMode())) {
+      !SupportsInplaceBufferDonation(GetEagerMode()) ||
+      IsCurrentThreadCapturingGraph()) {
     return false;
   }
 
@@ -548,6 +560,17 @@ bool CanDonateBaseToWriteBack(const at::Tensor& out,
          SupportsInplaceBufferDonation(GetEagerMode()) &&
          GetBaseDonation(out, out_dtype, out.sizes()) ==
              BaseDonation::kToOpOrWriteBack;
+}
+
+absl::Status ValidateOutputsWritable(absl::Span<const at::Tensor> outputs) {
+  for (const at::Tensor& output : outputs) {
+    if (output.defined() &&
+        output.device().type() == GetPrivateUse1DeviceType() &&
+        output.has_storage()) {
+      TT_RETURN_IF_ERROR(ValidateStorageWritable(output.storage()));
+    }
+  }
+  return absl::OkStatus();
 }
 
 absl::Status AssignBufferToOutput(const at::Tensor& output,
