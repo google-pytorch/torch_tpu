@@ -2494,6 +2494,7 @@ torch_tpu_py_test(
         "//shims/torch:pytorch",
         "//src/torch_tpu",
         "//src/torch_tpu/_internal/compile:compiler",
+        "//src/torch_tpu/_internal/compile:tpu_torch_compile",  # build_cleaner: keep
         "//src/torch_tpu/_internal/device:_device_ops_backend",
         "//src/torch_tpu/_internal/device_utils:annotations",
         "//src/torch_tpu/_internal/dynamism",

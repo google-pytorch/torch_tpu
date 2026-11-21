@@ -17,9 +17,11 @@
 #include <vector>
 
 #include "absl/status/status.h"
+#include "absl/status/status_matchers.h"
 #include "absl/status/statusor.h"
 #include "absl/types/span.h"
 #include "csrc/common/cache_key.h"
+#include "csrc/common/error_utils.h"
 #include "csrc/common/shape.h"
 #include "csrc/common/status_test_utils.h"
 #include "csrc/eager/device_buffer.h"
@@ -31,12 +33,17 @@
 #include "csrc/ops/op_names.h"
 #include "csrc/ops/python_context.h"
 #include "csrc/pjrt/pjrt_state.h"
+#include "gmock/gmock.h"
 #include "gtest/gtest.h"
 #include "stablehlo/integrations/cpp/builder/AttrTypeBuilderUtil.h"
 #include "stablehlo/integrations/cpp/builder/MlirBuilder.h"
 
 namespace torch_tpu {
 namespace {
+
+using ::absl_testing::IsOk;
+using ::absl_testing::StatusIs;
+using ::testing::HasSubstr;
 
 TEST(ShutdownTest, E2EShutdownCompletes) {
   // 1. Set up PjrtBackend initialization to run using TPU.
@@ -71,8 +78,15 @@ TEST(ShutdownTest, E2EShutdownCompletes) {
   ASSERT_EQ(Materialize(refs, MaterializationReason::kExplicitSync),
             absl::OkStatus());
 
+  // Verify FlushStreamForGraphReplay succeeds before shutdown and fails with
+  // the shutdown error afterward.
+  EXPECT_THAT(FlushStreamForGraphReplay(/*device_index=*/0, /*stream_id=*/0),
+              IsOk());
+
   // 4. Call ShutDownMaterializationState().
   ShutDownMaterializationState();
+  EXPECT_THAT(FlushStreamForGraphReplay(/*device_index=*/0, /*stream_id=*/0),
+              StatusIs(error::kCancelled, HasSubstr("shutting down")));
 
   // Clean up backend to avoid impacting other tests in the same process.
   PjrtBackend::GetInstance().Shutdown();
