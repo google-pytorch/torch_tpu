@@ -22,13 +22,17 @@
 #include <cstdint>
 #include <exception>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <thread>  // NOLINT - needed for async send test thread
 #include <utility>
 #include <vector>
 
+#include "ATen/core/ivalue.h"
+#include "ATen/core/jit_type.h"
 #include "absl/base/thread_annotations.h"
+#include "absl/functional/any_invocable.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
@@ -36,10 +40,12 @@
 #include "absl/synchronization/mutex.h"
 #include "absl/synchronization/notification.h"
 #include "absl/time/time.h"
+#include "absl/types/span.h"
 #include "c10/util/Exception.h"
 #include "c10/util/intrusive_ptr.h"
 #include "csrc/common/error_utils.h"
 #include "csrc/distributed/types.h"
+#include "csrc/eager/device_buffer.h"
 #include "csrc/pjrt/pjrt_state.h"
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
@@ -48,7 +54,13 @@
 #include "torch/csrc/distributed/c10d/PrefixStore.hpp"
 #include "torch/csrc/distributed/c10d/Store.hpp"
 #include "torch/csrc/distributed/c10d/TCPStore.hpp"
+#include "xla/future.h"
+#include "xla/layout.h"
+#include "xla/literal.h"
 #include "xla/pjrt/pjrt_client.h"
+#include "xla/shape.h"
+#include "xla/shape_util.h"
+#include "xla/xla_data.pb.h"
 
 namespace torch_tpu {
 namespace {
@@ -1297,6 +1309,128 @@ TEST(ProcessGroupTpuTest, P2pSendQueueTCPStorePreservesDescriptorNamespace) {
   EXPECT_EQ(*received, (std::vector<std::vector<uint8_t>>{{3, 4}, {0, 255}}));
   EXPECT_FALSE(root->check({absl::StrCat(prefix, "first")}));
   EXPECT_FALSE(root->check({absl::StrCat(prefix, "second")}));
+}
+
+class FakeRemoteSendPjRtBuffer final : public xla::PjRtBuffer {
+ public:
+  const xla::Shape& on_device_shape() const override { return shape_; }
+  xla::PjRtMemorySpace* memory_space() const override { return nullptr; }
+  xla::PjRtDevice* device() const override { return nullptr; }
+  xla::PjRtClient* client() const override { return nullptr; }
+  absl::StatusOr<std::unique_ptr<ExternalReference>> AcquireExternalReference()
+      override {
+    return TT_ERROR(error::kPythonNotImplementedError) << "unused";
+  }
+  xla::Future<> ToLiteral(xla::MutableLiteralBase*) override {
+    return xla::Future<>(TT_ERROR(error::kPythonNotImplementedError)
+                         << "unused");
+  }
+  xla::Future<> LazyToLiteral(
+      absl::AnyInvocable<xla::Future<xla::MutableLiteralBase*>() &&>) override {
+    return xla::Future<>(TT_ERROR(error::kPythonNotImplementedError)
+                         << "unused");
+  }
+  absl::StatusOr<size_t> GetOnDeviceSizeInBytes() const override {
+    return TT_ERROR(error::kPythonNotImplementedError) << "unused";
+  }
+  xla::Future<> CopyRawToHost(void*, int64_t, int64_t) override {
+    return xla::Future<>(TT_ERROR(error::kPythonNotImplementedError)
+                         << "unused");
+  }
+  xla::Future<> CopyRawToHostFuture(xla::Future<void*>, int64_t,
+                                    int64_t) override {
+    return xla::Future<>(TT_ERROR(error::kPythonNotImplementedError)
+                         << "unused");
+  }
+  void Delete() override {}
+  absl::StatusOr<std::unique_ptr<ExternalReference>>
+  ReleaseDeviceMemoryOwnership(bool) override {
+    return TT_ERROR(error::kPythonNotImplementedError) << "unused";
+  }
+  bool IsDeleted() const override { return false; }
+  absl::StatusOr<std::unique_ptr<xla::PjRtBuffer>> CopyToMemorySpace(
+      xla::PjRtMemorySpace*) override {
+    return TT_ERROR(error::kPythonNotImplementedError) << "unused";
+  }
+  absl::StatusOr<std::unique_ptr<xla::PjRtBuffer>> CopyToMemorySpace(
+      xla::PjRtBuffer*) override {
+    return TT_ERROR(error::kPythonNotImplementedError) << "unused";
+  }
+  void CopyToRemoteDevice(xla::Future<std::string> serialized_descriptor,
+                          RemoteSendCallback on_done) override {
+    absl::StatusOr<std::string> desc = serialized_descriptor.Await();
+    {
+      absl::MutexLock lock(mu_);
+      copy_calls_ += 1;
+      if (desc.ok()) {
+        descriptors_.push_back(*desc);
+      }
+    }
+    std::move(on_done)(absl::OkStatus(), /*sends_were_enqueued=*/true);
+  }
+  absl::StatusOr<std::unique_ptr<xla::PjRtBuffer>> Bitcast(
+      xla::PrimitiveType, absl::Span<const int64_t>,
+      const xla::Layout*) override {
+    return TT_ERROR(error::kPythonNotImplementedError) << "unused";
+  }
+  xla::Future<> GetReadyFuture() override {
+    return xla::Future<>(absl::OkStatus());
+  }
+  bool IsOnCpu() const override { return false; }
+
+  int copy_calls() const {
+    absl::MutexLock lock(mu_);
+    return copy_calls_;
+  }
+  std::vector<std::string> descriptors() const {
+    absl::MutexLock lock(mu_);
+    return descriptors_;
+  }
+
+ private:
+  xla::Shape shape_ = xla::ShapeUtil::MakeShape(xla::F32, {1});
+  mutable absl::Mutex mu_;
+  int copy_calls_ ABSL_GUARDED_BY(mu_) = 0;
+  std::vector<std::string> descriptors_ ABSL_GUARDED_BY(mu_);
+};
+
+TEST(ProcessGroupTpuTest,
+     StartCrossHostSendCopiesWaitsOnAndFailsWithInPlaceReadyFuture) {
+  // 1. Pending in-place write delays CopyToRemoteDevice until ready.
+  FakeRemoteSendPjRtBuffer ok_buf;
+  auto [ok_promise, ok_future] = xla::MakePromise<void>();
+  auto ok_sent = c10::make_intrusive<c10::ivalue::Future>(c10::NoneType::get());
+  std::vector<std::vector<uint8_t>> ok_descs = {{'d', 'e', 's', 'c', '_', '0'}};
+  internal::StartCrossHostSendCopies(
+      ok_descs, std::make_shared<std::vector<DeviceBufferRef>>(), {&ok_buf},
+      {std::optional<xla::Future<void>>(std::move(ok_future))}, ok_sent);
+
+  EXPECT_EQ(ok_buf.copy_calls(), 0);
+  EXPECT_FALSE(ok_sent->completed());
+  ok_promise.Set(absl::OkStatus());
+  ok_sent->wait();
+  EXPECT_EQ(ok_buf.copy_calls(), 1);
+  EXPECT_THAT(ok_buf.descriptors(), testing::ElementsAre("desc_0"));
+
+  // 2. Failed in-place write skips CopyToRemoteDevice and fails future.
+  FakeRemoteSendPjRtBuffer skipped_buf;
+  FakeRemoteSendPjRtBuffer peer_buf;
+  auto [fail_promise, fail_future] = xla::MakePromise<void>();
+  auto failed_sent =
+      c10::make_intrusive<c10::ivalue::Future>(c10::NoneType::get());
+  std::vector<std::vector<uint8_t>> two_descs = {{'a'}, {'b'}};
+  internal::StartCrossHostSendCopies(
+      two_descs, std::make_shared<std::vector<DeviceBufferRef>>(),
+      {&skipped_buf, &peer_buf},
+      {std::optional<xla::Future<void>>(std::move(fail_future)), std::nullopt},
+      failed_sent);
+
+  fail_promise.Set(TT_ERROR(error::kAborted) << "in-place write failed");
+  failed_sent->wait();
+  EXPECT_TRUE(failed_sent->hasError());
+  EXPECT_THAT(failed_sent->tryRetrieveErrorMessage(),
+              testing::HasSubstr("in-place write failed"));
+  EXPECT_EQ(skipped_buf.copy_calls(), 0);
 }
 
 }  // namespace
