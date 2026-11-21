@@ -59,8 +59,8 @@ absl::StatusOr<mlir::MlirOp> BuildRandpermShlo(mlir::MlirOp state, int64_t n,
   auto key_type = makeTensorType(ctx, {n}, mlir::ElementType::UI64);
 
   // Call rng bit generator using Philox algorithm to generate UI64.
-  // We ignore the updated state returned by this op because we compute it
-  // independently in BuildRngStateUpdateShlo.
+  // We ignore the updated state returned by this op because the generator state
+  // offset is updated independently via `BuildRngStepOffsetShlo`.
   auto rng_op = mlir::stablehlo::RngBitGeneratorOp::create(
       op_builder, state.getValue().getLoc(), rng_input_state_type, key_type,
       mlir::stablehlo::RngAlgorithmAttr::get(

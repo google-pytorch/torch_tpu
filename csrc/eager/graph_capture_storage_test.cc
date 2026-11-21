@@ -23,9 +23,11 @@
 #include <optional>
 #include <thread>  // NOLINT(build/c++11)
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include "ATen/core/TensorBody.h"
+#include "ATen/ops/ones.h"
 #include "absl/cleanup/cleanup.h"
 #include "absl/log/absl_check.h"
 #include "absl/status/status.h"
@@ -34,6 +36,7 @@
 #include "absl/types/span.h"
 #include "c10/core/Allocator.h"
 #include "c10/core/Device.h"
+#include "c10/core/ScalarType.h"
 #include "c10/core/Storage.h"
 #include "c10/core/StorageImpl.h"
 #include "c10/core/TensorImpl.h"
@@ -191,7 +194,7 @@ TEST(GraphCaptureStorageTest,
   // Reading on a stream other than `capture_stream` fails without installing
   // a placeholder.
   EXPECT_THAT(GetBuffer(read_only).status(),
-              absl_testing::StatusIs(error::kPythonNotImplementedError));
+              absl_testing::StatusIs(error::kFailedPrecondition));
 
   const StreamId prev_stream = ExchangeCurrentStreamId(
       capture_stream.device_index, capture_stream.stream_id);
@@ -893,7 +896,7 @@ TEST(GraphCaptureStorageTest,
              << static_cast<int>(bad_device);
     } catch (const TtError& e) {
       EXPECT_THAT(e.status(),
-                  absl_testing::StatusIs(error::kPythonNotImplementedError));
+                  absl_testing::StatusIs(error::kFailedPrecondition));
     }
   }
 }
@@ -1001,7 +1004,7 @@ TEST(GraphCaptureStorageTest,
     c10::DataPtr wrong_stream_ptr(nullptr, created.device());
     EXPECT_THAT(
         ReplaceStorageDataPtr(created.storage(), std::move(wrong_stream_ptr)),
-        StatusIs(error::kPythonNotImplementedError));
+        StatusIs(error::kFailedPrecondition));
     EXPECT_THAT(PeekBaseBuffer(created.storage()),
                 IsOkAndHolds(replacement_buf));
   }
@@ -1315,6 +1318,67 @@ TEST(GraphCaptureStorageTest,
   EndGraphCaptureStorageTracking(capture_id);
   EndActiveGraphCapture();
   EXPECT_EQ(GetCapturedPlaceholderInitialBuffer(placeholder), std::nullopt);
+}
+
+TEST(
+    GraphCaptureStorageTest,
+    CreateCapturedHostInputPoisonsPlaceholderPreservesLayoutAndRecordsHostCopy) {
+  using absl_testing::StatusIs;
+  using testing::ElementsAre;
+  using testing::HasSubstr;
+
+  const DeviceStreamId capture_stream{
+      .device_index = 0, .stream_id = NextStreamId(/*device_index=*/0)};
+  const std::optional<uint64_t> capture_id =
+      TryBeginActiveGraphCapture(capture_stream);
+  ASSERT_TRUE(capture_id.has_value());
+  BeginGraphCaptureStorageTracking(capture_stream, *capture_id);
+  absl::Cleanup end_capture = [capture_id] {
+    DrainCapturedDeviceWork(/*device_index=*/0);
+    EndGraphCaptureStorageTracking(*capture_id);
+    EndActiveGraphCapture();
+  };
+
+  const StreamId prev_stream = ExchangeCurrentStreamId(
+      capture_stream.device_index, capture_stream.stream_id);
+  const absl::Cleanup restore_stream = [capture_stream, prev_stream] {
+    ExchangeCurrentStreamId(capture_stream.device_index, prev_stream);
+  };
+
+  const at::Tensor host =
+      at::ones({2, 3}, at::TensorOptions().dtype(at::kFloat));
+  const CustomLayout custom_layout{
+      .minor_to_major = {0, 1},
+      .tiles = {{8, 128}},
+  };
+  TT_ASSERT_OK_AND_ASSIGN(
+      const DeviceBufferRef placeholder,
+      CreateCapturedHostInput(host, capture_stream.device_index,
+                              custom_layout));
+
+  EXPECT_THAT(placeholder.dimensions(), ElementsAre(2, 3));
+  EXPECT_EQ(placeholder.shape().layout(), custom_layout);
+  EXPECT_THAT(placeholder.AwaitBuffer().status(),
+              StatusIs(error::kFailedPrecondition, HasSubstr("graph capture")));
+
+  const std::vector<StreamWork> drained =
+      DrainCapturedDeviceWork(capture_stream.device_index);
+  ASSERT_EQ(drained.size(), 1);
+  EXPECT_EQ(drained[0].stream_id, capture_stream.stream_id);
+  ASSERT_EQ(drained[0].work_items.size(), 1);
+  const auto* host_copy =
+      std::get_if<CapturedHostCopy>(&drained[0].work_items[0]);
+  ASSERT_NE(host_copy, nullptr);
+  EXPECT_EQ(host_copy->placeholder, placeholder);
+
+  std::move(end_capture).Cancel();
+  const CapturedGraphStorages captured =
+      EndGraphCaptureStorageTracking(*capture_id);
+  EndActiveGraphCapture();
+
+  const auto it = captured.placeholder_to_host_tensor.find(placeholder);
+  ASSERT_NE(it, captured.placeholder_to_host_tensor.end());
+  EXPECT_EQ(it->second.unsafeGetTensorImpl(), host.unsafeGetTensorImpl());
 }
 
 }  // namespace
