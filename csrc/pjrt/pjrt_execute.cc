@@ -205,11 +205,39 @@ bool HloModuleContainsCollective(const xla::HloModule* hlo_module) {
   return false;
 }
 
-// Returns an error if an argument's on-device layout isn't the one the
-// executable was compiled for. For static parameters and arguments, PJRT only
-// checks an argument's size, so it would silently misread a same-size argument
-// with another layout. Each non-null `known_argument_shapes[i]` supplies
-// `argument_buffers[i]->on_device_shape()` without querying PJRT.
+// Like `executable.Execute` with one argument list. A portable executable, e.g.
+// a precompiled unbounded dynamic kernel, has no device assignment and so no
+// addressable devices: it runs on the device of this process.
+absl::StatusOr<std::vector<std::vector<std::unique_ptr<xla::PjRtBuffer>>>>
+ExecuteOnLocalDevices(
+    const xla::PjRtLoadedExecutable& executable,
+    const std::vector<xla::PjRtBuffer* absl_nullable>& argument_buffers,
+    const xla::ExecuteOptions& options,
+    std::optional<std::vector<xla::Future<>>>& returned_futures) {
+  if (!executable.addressable_devices().empty()) {
+    return WrapXlaError(
+        executable.Execute(absl::MakeConstSpan(&argument_buffers, 1), options,
+                           returned_futures),
+        /* context= */ "failed to run executable");
+  }
+  TT_ASSIGN_OR_RETURN(xla::PjRtDevice* const device,
+                      PjrtBackend::GetInstance().GetDevice());
+  std::optional<xla::Future<>> returned_future;
+  std::vector<std::vector<std::unique_ptr<xla::PjRtBuffer>>> results(1);
+  TT_ASSIGN_OR_RETURN(
+      results[0],
+      WrapXlaError(executable.ExecutePortable(
+                       argument_buffers, device, options, returned_future,
+                       /*fill_future=*/returned_futures.has_value()),
+                   /* context= */ "failed to run portable executable"));
+  if (returned_future.has_value()) {
+    returned_futures->push_back(*std::move(returned_future));
+  }
+  return results;
+}
+
+}  // namespace
+
 absl::Status ValidateArgumentLayouts(
     const LoadedExecutableWithMetadata& executable,
     absl::Span<xla::PjRtBuffer* const> argument_buffers,
@@ -258,45 +286,13 @@ absl::Status ValidateArgumentLayouts(
   return absl::OkStatus();
 }
 
-// Like `executable.Execute` with one argument list. A portable executable, e.g.
-// a precompiled unbounded dynamic kernel, has no device assignment and so no
-// addressable devices: it runs on the device of this process.
-absl::StatusOr<std::vector<std::vector<std::unique_ptr<xla::PjRtBuffer>>>>
-ExecuteOnLocalDevices(
-    const xla::PjRtLoadedExecutable& executable,
-    const std::vector<xla::PjRtBuffer* absl_nullable>& argument_buffers,
-    const xla::ExecuteOptions& options,
-    std::optional<std::vector<xla::Future<>>>& returned_futures) {
-  if (!executable.addressable_devices().empty()) {
-    return WrapXlaError(
-        executable.Execute(absl::MakeConstSpan(&argument_buffers, 1), options,
-                           returned_futures),
-        /* context= */ "failed to run executable");
-  }
-  TT_ASSIGN_OR_RETURN(xla::PjRtDevice* const device,
-                      PjrtBackend::GetInstance().GetDevice());
-  std::optional<xla::Future<>> returned_future;
-  std::vector<std::vector<std::unique_ptr<xla::PjRtBuffer>>> results(1);
-  TT_ASSIGN_OR_RETURN(
-      results[0],
-      WrapXlaError(executable.ExecutePortable(
-                       argument_buffers, device, options, returned_future,
-                       /*fill_future=*/returned_futures.has_value()),
-                   /* context= */ "failed to run portable executable"));
-  if (returned_future.has_value()) {
-    returned_futures->push_back(*std::move(returned_future));
-  }
-  return results;
-}
-
-}  // namespace
-
 absl::StatusOr<PjRtBufferPointers> Execute(
     const SharedLoadedExecutableWithMetadata& executable,
     std::vector<xla::PjRtBuffer* absl_nullable> argument_buffers,
     absl::Span<const Shape> logical_output_shapes,
     const ArgumentLayoutValidation layout_validation,
-    absl::Span<const xla::Shape* absl_nullable const> known_argument_shapes) {
+    absl::Span<const xla::Shape* absl_nullable const> known_argument_shapes,
+    const BufferDonationPolicy donation_policy) {
   tsl::profiler::TraceMe trace("Execute");
   xla::ExecuteOptions execute_options{.strict_shape_checking = true};
 
@@ -309,6 +305,13 @@ absl::StatusOr<PjRtBufferPointers> Execute(
       unbounded_dynamic_meta =
           executable->unbounded_dynamic_execution_metadata();
   if (unbounded_dynamic_meta) {
+    if (donation_policy == BufferDonationPolicy::kSuppress) {
+      for (const int64_t pjrt_idx :
+           unbounded_dynamic_meta->logical_input_to_pjrt_param) {
+        execute_options.non_donatable_input_indices.insert(
+            static_cast<int>(pjrt_idx));
+      }
+    }
     TT_ASSIGN_OR_RETURN(
         DynamicExecutionArguments dynamic_args,
         PrepareDynamicExecutionArguments(
@@ -316,6 +319,10 @@ absl::StatusOr<PjRtBufferPointers> Execute(
     argument_buffers = std::move(dynamic_args.full_args);
     ephemeral_buffers = std::move(dynamic_args.ephemeral_buffers);
     known_argument_shapes = {};
+  } else if (donation_policy == BufferDonationPolicy::kSuppress) {
+    for (size_t i = 0; i < argument_buffers.size(); ++i) {
+      execute_options.non_donatable_input_indices.insert(static_cast<int>(i));
+    }
   }
   if (layout_validation == ArgumentLayoutValidation::kValidate) {
     TT_RETURN_IF_ERROR(ValidateArgumentLayouts(*executable, argument_buffers,
