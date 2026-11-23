@@ -49,9 +49,6 @@ on:
           - 'auto'
           - 'us-west1'
           - 'us-central1'
-  pull_request:
-    branches:
-      - main
 
 permissions:
   contents: read
