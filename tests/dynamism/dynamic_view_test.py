@@ -14,14 +14,50 @@
 
 """Test demonstrating dynamic execution through torch.compile() with input/output as dynamic views."""
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
+from typing import Any
 
 from absl.testing import absltest
+from absl.testing import parameterized
 import torch
+from torch._dynamo import testing as dynamo_testing
 from torch_tpu._internal import testing as tt_testing
 from torch_tpu._internal.compile.dynamic import view_decomposition
 from torch_tpu._internal.utils import test_utils as utils
 from tests import seed_test_utils
+
+
+def _make_qkv_split_inputs(
+    seq_len: int, device: torch.device
+) -> tuple[tuple[torch.Tensor, ...], tuple[torch.Tensor, ...]]:
+  qkv_cpu = torch.arange(2 * 3 * seq_len * 4, dtype=torch.float32).reshape(
+      2, 3 * seq_len, 4
+  )
+  qkv_tpu = qkv_cpu.to(device)
+  return qkv_cpu.split(seq_len, dim=1), qkv_tpu.split(seq_len, dim=1)
+
+
+def _make_single_k_split_input(
+    seq_len: int, device: torch.device
+) -> tuple[tuple[torch.Tensor, ...], tuple[torch.Tensor, ...]]:
+  qkv_cpu = torch.arange(2 * 3 * seq_len * 4, dtype=torch.float32).reshape(
+      2, 3 * seq_len, 4
+  )
+  _, k_cpu, _ = qkv_cpu.split(seq_len, dim=1)
+  _, k_tpu, _ = qkv_cpu.to(device).split(seq_len, dim=1)
+  return (k_cpu,), (k_tpu,)
+
+
+def _make_sliding_window_input(
+    batch_and_seq: tuple[int, int], device: torch.device
+) -> tuple[tuple[torch.Tensor, ...], tuple[torch.Tensor, ...]]:
+  batch, seq_len = batch_and_seq
+  cache_cpu = torch.arange(batch * seq_len * 8, dtype=torch.float32).reshape(
+      batch, seq_len, 8
+  )
+  win_cpu = cache_cpu[:, -4:, :]
+  win_tpu = cache_cpu.to(device)[:, -4:, :]
+  return (win_cpu,), (win_tpu,)
 
 
 class DynamicViewTest(seed_test_utils.RepeatableTest):
@@ -369,6 +405,294 @@ class DynamicViewTest(seed_test_utils.RepeatableTest):
     self._check_dynamic_multi_op_view_input(
         (2, 20, 8), 1, lambda x: x[:, 1:3, 2:6], ["slice", "slice"]
     )
+
+  @parameterized.named_parameters(
+      ("2d_expand", lambda b, n: b.expand(n, 8), (1, 8)),
+      ("4d_expand", lambda b, n: b.expand(2, 4, n, 8), (2, 1, None, 8)),
+  )
+  @absltest.skip("TODO(b/582377587): Enable with general view decomposition.")
+  def test_broadcast_view_input_2d_and_4d_no_recompile(
+      self,
+      view_fn: Callable[[torch.Tensor, int], torch.Tensor],
+      template: tuple[int | None, ...],
+  ):
+    """Tests 2D and 4D broadcast views (`expand`) as compiled graph inputs."""
+    torch._dynamo.reset()
+    counter = dynamo_testing.CompileCounterWithBackend("tpu")
+    fn_tpu = torch.compile(lambda v: v + 1.0, backend=counter, dynamic=None)
+    compilations: list[int] = []
+    with torch.no_grad():
+      for n in (10, 15, 20, 25):
+        base_shape = [n if d is None else d for d in template]
+        base_cpu = torch.randn(base_shape)
+        view_cpu = view_fn(base_cpu, n)
+        view_tpu = view_fn(base_cpu.to(self.device), n)
+        before = counter.frame_count
+        out_tpu = fn_tpu(view_tpu)
+        compilations.append(counter.frame_count - before)
+        utils.assert_close(out_tpu.cpu(), view_cpu + 1.0)
+    self.assertEqual(compilations, [1, 1, 0, 0])
+
+  @parameterized.named_parameters(
+      ("unaligned_2d", lambda buf, s: buf[4103 : 4103 + s * 64].view(s, 64)),
+      (
+          "unaligned_2d_t",
+          lambda buf, s: buf[4103 : 4103 + s * 64].view(s, 64).t(),
+      ),
+  )
+  @absltest.skip("TODO(b/582377587): Enable with general view decomposition.")
+  def test_unaligned_flat_buffer_view_input_no_recompile(
+      self,
+      view_fn: Callable[[torch.Tensor, int], torch.Tensor],
+  ):
+    """Tests unaligned 1D buffer slices reshaped into compiled graph inputs."""
+    flat_cpu = torch.arange(20000, dtype=torch.float32)
+    flat_tpu = flat_cpu.to(self.device)
+    torch._dynamo.reset()
+    counter = dynamo_testing.CompileCounterWithBackend("tpu")
+    fn_tpu = torch.compile(lambda w: w + 1.0, backend=counter, dynamic=None)
+    compilations: list[int] = []
+    with torch.no_grad():
+      for s in (8, 12, 16, 20):
+        w_cpu = view_fn(flat_cpu, s)
+        w_tpu = view_fn(flat_tpu, s)
+        before = counter.frame_count
+        out_tpu = fn_tpu(w_tpu)
+        compilations.append(counter.frame_count - before)
+        utils.assert_close(out_tpu.cpu(), w_cpu + 1.0)
+    self.assertEqual(compilations, [1, 1, 0, 0])
+
+  @absltest.skip("TODO(b/582377587): Enable with general view decomposition.")
+  def test_zero_dim_scalar_view_input_no_recompile(self):
+    """Tests offset 0-d scalar tensor view input without recompilation."""
+    torch._dynamo.reset()
+    counter = dynamo_testing.CompileCounterWithBackend("tpu")
+    fn_tpu = torch.compile(
+        lambda x, scalar: x + scalar, backend=counter, dynamic=None
+    )
+    compilations: list[int] = []
+    scalar_buf_cpu = torch.arange(20, dtype=torch.float32)
+    scalar_buf_tpu = scalar_buf_cpu.to(self.device)
+    scalar_cpu = scalar_buf_cpu[17]
+    scalar_tpu = scalar_buf_tpu[17]
+    with torch.no_grad():
+      for seq_len in (10, 11, 15, 20):
+        x_cpu = torch.arange(seq_len * 8, dtype=torch.float32).reshape(
+            seq_len, 8
+        )
+        x_tpu = x_cpu.to(self.device)
+        before = counter.frame_count
+        out_tpu = fn_tpu(x_tpu, scalar_tpu)
+        compilations.append(counter.frame_count - before)
+        utils.assert_close(out_tpu.cpu(), x_cpu + scalar_cpu)
+    self.assertEqual(compilations, [1, 1, 0, 0])
+
+  @absltest.skip("TODO(b/582377587): Enable with strided dynamic view support.")
+  def test_rope_cache_select_view_input_no_recompile(self):
+    """Tests innermost stride != 1 RoPE select view input without recompile."""
+    torch._dynamo.reset()
+    counter = dynamo_testing.CompileCounterWithBackend("tpu")
+    fn_tpu = torch.compile(lambda r: r + 1.0, backend=counter, dynamic=None)
+    compilations: list[int] = []
+    with torch.no_grad():
+      for seq_len in (10, 11, 15, 20):
+        rope_cpu = torch.arange(seq_len * 32 * 2, dtype=torch.float32).reshape(
+            seq_len, 32, 2
+        )
+        rope_tpu = rope_cpu.to(self.device)
+        view_cpu = rope_cpu[..., 1]
+        view_tpu = rope_tpu[..., 1]
+        before = counter.frame_count
+        out_tpu = fn_tpu(view_tpu)
+        compilations.append(counter.frame_count - before)
+        utils.assert_close(out_tpu.cpu(), view_cpu + 1.0)
+    self.assertEqual(compilations, [1, 1, 0, 0])
+
+  @parameterized.named_parameters(
+      ("slice_mid_step2", (2, 10, 4), 1, lambda b: b[:, ::2, :]),
+      (
+          "transpose_slice_step2",
+          (2, 8, 10, 4),
+          2,
+          lambda b: b.transpose(1, 2)[:, :, ::2, :],
+      ),
+      (
+          "transpose_slice_dyn_step2",
+          (2, 4, 10),
+          2,
+          lambda b: b.transpose(1, 2)[:, ::2, :],
+      ),
+  )
+  @absltest.skip("TODO(b/582377587): Enable with strided dynamic view support.")
+  def test_dynamic_strided_view_as_graph_input_no_recompile(
+      self,
+      base_shape: tuple[int, ...],
+      dyn_dim: int,
+      view_fn: Callable[[torch.Tensor], torch.Tensor],
+  ) -> None:
+    """Tests step=2 strided dynamic view graph inputs without recompilation."""
+
+    def fn(v: torch.Tensor) -> torch.Tensor:
+      return v + 1.0
+
+    torch._dynamo.reset()
+    counter = dynamo_testing.CompileCounterWithBackend("tpu")
+    fn_tpu = torch.compile(fn, backend=counter, dynamic=None)
+    compilations: list[int] = []
+    with torch.no_grad():
+      for n in (10, 11, 12, 13, 15, 16):
+        shape = list(base_shape)
+        shape[dyn_dim] = n
+        base_cpu = torch.arange(
+            torch.Size(shape).numel(), dtype=torch.float32
+        ).reshape(shape)
+        view_cpu = view_fn(base_cpu)
+        view_tpu = view_fn(base_cpu.to(self.device))
+        before = counter.frame_count
+        out_tpu = fn_tpu(view_tpu)
+        compilations.append(counter.frame_count - before)
+        utils.assert_close(out_tpu.cpu(), fn(view_cpu))
+    # Call 0 compiles static, call 1 compiles dynamic, calls 2..5 must not
+    # recompile across even or odd lengths.
+    self.assertEqual(compilations, [1, 1, 0, 0, 0, 0])
+
+  @absltest.skip("TODO(b/582377587): Enable with strided dynamic view support.")
+  def test_step3_strided_view_as_graph_input_no_recompile(self) -> None:
+    """Verifies step=3 dynamic view graph input for n % 3 in {0, 1, 2}."""
+    torch._dynamo.reset()
+    in_counter = dynamo_testing.CompileCounterWithBackend("tpu")
+    in_tpu = torch.compile(lambda v: v + 5.0, backend=in_counter, dynamic=None)
+    in_compiles: list[int] = []
+    with torch.no_grad():
+      for n in (8, 11, 12, 13, 14, 15):
+        b_cpu = torch.arange(2 * n * 4, dtype=torch.float32).reshape(2, n, 4)
+        v_cpu = b_cpu[:, 1::3, :]
+        v_tpu = b_cpu.to(self.device)[:, 1::3, :]
+        before = in_counter.frame_count
+        out_in_tpu = in_tpu(v_tpu)
+        in_compiles.append(in_counter.frame_count - before)
+        utils.assert_close(out_in_tpu.cpu(), v_cpu + 5.0)
+    self.assertEqual(in_compiles, [1, 1, 0, 0, 0, 0])
+
+  @parameterized.named_parameters(
+      (
+          "prefix_slice",
+          lambda n: (2, 64, 4),
+          lambda base, n: base[:, :n, :],
+      ),
+      (
+          "transposed",
+          lambda n: (2, 4, n),
+          lambda base, n: base.transpose(1, 2),
+      ),
+      (
+          "strided_slice",
+          lambda n: (2, n, 4),
+          lambda base, n: base[:, ::2, :],
+      ),
+  )
+  @absltest.skip("TODO(b/582377587): Enable with strided dynamic view support.")
+  def test_inplace_mutation_on_dynamic_view_input_no_recompile(
+      self,
+      shape_fn: Callable[[int], tuple[int, ...]],
+      view_fn: Callable[[torch.Tensor, int], torch.Tensor],
+  ):
+    """Tests in-place mutation write-back on dynamic non-contiguous views."""
+
+    def mutate_view(v: torch.Tensor) -> torch.Tensor:
+      v.add_(1.0)
+      return v * 2.0
+
+    torch._dynamo.reset()
+    counter = dynamo_testing.CompileCounterWithBackend("tpu")
+    fn_tpu = torch.compile(mutate_view, backend=counter, dynamic=None)
+    compilations: list[int] = []
+    with torch.no_grad():
+      for n in (20, 31, 40, 51):
+        base_cpu = torch.arange(
+            torch.Size(shape_fn(n)).numel(), dtype=torch.float32
+        ).reshape(shape_fn(n))
+        base_tpu = base_cpu.clone().to(self.device)
+        view_cpu = view_fn(base_cpu, n)
+        view_tpu = view_fn(base_tpu, n)
+        before = counter.frame_count
+        out_tpu = fn_tpu(view_tpu)
+        compilations.append(counter.frame_count - before)
+        out_cpu = mutate_view(view_cpu)
+        utils.assert_close(out_tpu.cpu(), out_cpu)
+        utils.assert_close(view_tpu.cpu(), view_cpu)
+        utils.assert_close(base_tpu.cpu(), base_cpu)
+    self.assertEqual(compilations, [1, 1, 0, 0])
+
+  @parameterized.named_parameters(
+      # q, k, v = qkv.split(s, dim=1) passed together as 3 aliased views.
+      (
+          "qkv_split_aliased_inputs",
+          lambda q, k, v: q + k * 2.0 + v * 3.0,
+          (8, 12, 14, 16),
+          _make_qkv_split_inputs,
+      ),
+      # Single split slice with symbolic storage_offset = s * D.
+      (
+          "single_split_slice",
+          lambda k: k + 1.0,
+          (8, 12, 16, 20),
+          _make_single_k_split_input,
+      ),
+      # Sliding window suffix cache[:, -4:, :] with growing storage_offset and
+      # dynamic batch (so Dynamo tracks storage_offset symbolically instead of
+      # forcing DimDynamic.STATIC when all view dimensions are static).
+      (
+          "sliding_window_dynamic_batch",
+          lambda w: w + 1.0,
+          ((2, 18), (3, 22), (4, 26), (5, 30)),
+          _make_sliding_window_input,
+      ),
+  )
+  @absltest.skip("TODO(b/582377587): Enable with general view decomposition.")
+  def test_dynamic_storage_offset_views_no_recompile(
+      self,
+      fn: Callable[..., torch.Tensor],
+      step_args: Sequence[Any],
+      make_inputs_fn: Callable[
+          [Any, torch.device],
+          tuple[tuple[torch.Tensor, ...], tuple[torch.Tensor, ...]],
+      ],
+  ):
+    """Tests dynamic storage_offset views across split and sliding windows."""
+    torch._dynamo.reset()
+    counter = dynamo_testing.CompileCounterWithBackend("tpu")
+    fn_tpu = torch.compile(fn, backend=counter, dynamic=None)
+    compilations: list[int] = []
+    with torch.no_grad():
+      for step_arg in step_args:
+        cpu_args, tpu_args = make_inputs_fn(step_arg, self.device)
+        before = counter.frame_count
+        out_tpu = fn_tpu(*tpu_args)
+        compilations.append(counter.frame_count - before)
+        utils.assert_close(out_tpu.cpu(), fn(*cpu_args))
+    self.assertEqual(compilations, [1, 1, 0, 0])
+
+  @absltest.skip("TODO(b/582377587): Enable with general view decomposition.")
+  def test_static_view_varying_storage_offset_recompiles(self):
+    """Tests static-shape sliding window recompiles on varying offset."""
+    # When every dim of the view is static (2, 4, 8), Dynamo forces a static
+    # storage_offset; _guard_input_storage_offsets must recompile rather than
+    # silently reading the stale trace-time offset.
+    torch._dynamo.reset()
+    static_counter = dynamo_testing.CompileCounterWithBackend("tpu")
+    fn_static_win = torch.compile(
+        lambda w: w + 1.0, backend=static_counter, dynamic=None
+    )
+    with torch.no_grad():
+      for s in (18, 22, 26):
+        cache_cpu = torch.arange(2 * s * 8, dtype=torch.float32).reshape(
+            2, s, 8
+        )
+        win_cpu = cache_cpu[:, -4:, :]
+        win_tpu = cache_cpu.to(self.device)[:, -4:, :]
+        utils.assert_close(fn_static_win(win_tpu).cpu(), win_cpu + 1.0)
+    self.assertEqual(static_counter.frame_count, 3)
 
 
 def _storage_numel(tensor: torch.Tensor) -> int:
