@@ -588,8 +588,8 @@ DYNAMISM_DENY_LISTS: DenyList = {
         # Fails the getDotResultType assertion on bounded 1D operands. Aborts
         # the test process in builds with MLIR assertions enabled.
         "dot": ALL_MODES,
-        # embedding_renorm_ uses static BroadcastInDim and Scatter shapes.
-        # Aborts the test process.
+        # embedding_renorm_ validates static shapes via ValidateStaticShape and
+        # raises RuntimeError on bounded dynamic inputs.
         "embedding_renorm_": {EAGER, COMPILE},
         # RFFT requires innermost dimension to be static.
         "fft.rfft": {COMPILE},
