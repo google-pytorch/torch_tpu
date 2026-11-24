@@ -26,6 +26,7 @@
 // "non-functional" ones, but as some point we may want to specialize.
 
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <deque>
 #include <exception>
@@ -48,6 +49,7 @@
 #include "absl/strings/str_format.h"
 #include "absl/synchronization/mutex.h"
 #include "absl/types/span.h"
+#include "c10/util/ArrayRef.h"
 #include "c10/util/intrusive_ptr.h"
 #include "csrc/common/cache_key.h"
 #include "csrc/common/macro_utils.h"
@@ -141,7 +143,8 @@ absl::Status GatherSubgroupsViaNodeLocalStore(
     int64_t world_rank, absl::Span<const int64_t> global_rank_to_device_id,
     absl::Span<const int64_t> global_rank_to_topo_order, int64_t gather_id,
     DeviceGroup& out_member_world_ranks,
-    DeviceGroupList& out_subgroup_member_world_ranks);
+    DeviceGroupList& out_subgroup_member_world_ranks,
+    std::string_view key_scope = "");
 
 // Asynchronous queue for two-sided P2P send operations. Decouples the caller
 // thread from blocking Store calls by executing blocking Store::multiGet on
@@ -204,6 +207,17 @@ class P2pSendQueue {
 
 class ProcessGroupTpu : public c10d::Backend {
  public:
+  // Identifies how a ProcessGroupTpu participates in world topology tracking.
+  enum class GroupKind {
+    // Default torch.distributed WORLD group (initializes WorldTopology).
+    kDefaultWorld,
+    // SPMD subgroup partitioning the default WORLD across all world ranks.
+    kWorldSubgroup,
+    // Standalone group (custom store or use_local_synchronization=True) that
+    // resolves member devices directly via its own store.
+    kIndependent,
+  };
+
   // The standard pattern for PyTorch distributed backend initialization is
   // to use a distributed key-value store to exchange various information
   // required to set up a particular communication backend.
@@ -214,7 +228,7 @@ class ProcessGroupTpu : public c10d::Backend {
   //
   // Note that PyTorch rank is not necessarily the same as TPU global device id.
   ProcessGroupTpu(c10::intrusive_ptr<c10d::Store> store, int rank,
-                  int group_size);
+                  int group_size, GroupKind kind);
 
   // This class is neither copyable nor movable.
   ProcessGroupTpu(const ProcessGroupTpu&) = delete;
@@ -414,7 +428,8 @@ class ProcessGroupTpu : public c10d::Backend {
 #endif
 
  private:
-  void Init(int rank, int group_size);
+  void Init(int rank, int group_size, GroupKind kind);
+  void InitIndependentGroup(int64_t pg_id, int64_t ctor_t0);
   c10::intrusive_ptr<c10d::Work> ExperimentalSendImpl(
       std::vector<at::Tensor>& tensors, int dst_rank, int tag);
   c10::intrusive_ptr<c10d::Work> ExperimentalRecvImpl(

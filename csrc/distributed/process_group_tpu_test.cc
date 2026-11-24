@@ -1299,5 +1299,56 @@ TEST(ProcessGroupTpuTest, P2pSendQueueTCPStorePreservesDescriptorNamespace) {
   EXPECT_FALSE(root->check({absl::StrCat(prefix, "second")}));
 }
 
+TEST(ProcessGroupTpuTest,
+     GatherSubgroupsViaNodeLocalStoreIsolatesScopedJobsOnSharedRootStore) {
+  auto root_store = c10::make_intrusive<c10d::HashStore>();
+  root_store->setTimeout(kTestStoreTimeout);
+
+  const std::vector<int64_t>  // INT_VEC_OK
+      job0_rank_to_device_id = {0};
+  const std::vector<int64_t>  // INT_VEC_OK
+      job1_rank_to_device_id = {4};
+  const std::vector<int64_t>  // INT_VEC_OK
+      rank_to_topo_order = {0};
+
+  auto job0_root = c10::make_intrusive<c10d::PrefixStore>("job0", root_store);
+  auto job0_pg_store = c10::make_intrusive<c10d::PrefixStore>("sub", job0_root);
+  DeviceGroup job0_members;
+  DeviceGroupList job0_subgroups;
+  const absl::Status job0_status = GatherSubgroupsViaNodeLocalStore(
+      job0_pg_store.get(), /*local_store=*/nullptr, /*local_rank=*/0,
+      /*local_world_size=*/1, /*pg_rank=*/0, /*pg_size=*/1, /*world_rank=*/0,
+      job0_rank_to_device_id, rank_to_topo_order, /*gather_id=*/0, job0_members,
+      job0_subgroups, "job0");
+  ASSERT_TRUE(job0_status.ok()) << job0_status;
+  EXPECT_EQ(job0_members, (DeviceGroup{0}));
+  EXPECT_EQ(job0_subgroups.groups(), (std::vector<DeviceGroup>{{0}}));
+
+  // A second job with a distinct key_scope succeeds on the same root_store and
+  // gather_id without colliding with job0's keys.
+  auto job1_root = c10::make_intrusive<c10d::PrefixStore>("job1", root_store);
+  auto job1_pg_store =
+      c10::make_intrusive<c10d::PrefixStore>("world", job1_root);
+  DeviceGroup job1_members;
+  DeviceGroupList job1_subgroups;
+  const absl::Status job1_status = GatherSubgroupsViaNodeLocalStore(
+      job1_pg_store.get(), /*local_store=*/nullptr, /*local_rank=*/0,
+      /*local_world_size=*/1, /*pg_rank=*/0, /*pg_size=*/1, /*world_rank=*/0,
+      job1_rank_to_device_id, rank_to_topo_order, /*gather_id=*/0, job1_members,
+      job1_subgroups, "job4");
+  ASSERT_TRUE(job1_status.ok()) << job1_status;
+  EXPECT_EQ(job1_members, (DeviceGroup{0}));
+  EXPECT_EQ(job1_subgroups.groups(), (std::vector<DeviceGroup>{{0}}));
+
+  // Reusing the same key_scope and gather_id on the shared root_store collides.
+  DeviceGroup dup_members;
+  DeviceGroupList dup_subgroups;
+  const absl::Status dup_status = GatherSubgroupsViaNodeLocalStore(
+      job0_pg_store.get(), /*local_store=*/nullptr, /*local_rank=*/0,
+      /*local_world_size=*/1, /*pg_rank=*/0, /*pg_size=*/1, /*world_rank=*/0,
+      job0_rank_to_device_id, rank_to_topo_order, /*gather_id=*/0, dup_members,
+      dup_subgroups, "job0");
+  EXPECT_EQ(dup_status.code(), error::kFailedPrecondition);
+}
 }  // namespace
 }  // namespace torch_tpu

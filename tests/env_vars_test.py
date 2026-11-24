@@ -224,14 +224,12 @@ class EnvVarsTest(seed_test_utils.RepeatableTest):
       res.cpu()
 
       matching_warnings = [
-          w
-          for w in recorded_warnings
-          if "TORCH_SHOW_CPP_STACKTRACES" in str(w.message)
+          w for w in recorded_warnings if "NPROC" in str(w.message)
       ]
       self.assertEmpty(
           matching_warnings,
           "Expected no warning for non-experimental env var"
-          f" TORCH_SHOW_CPP_STACKTRACES, got: {matching_warnings}",
+          f" NPROC, got: {matching_warnings}",
       )
 
 
@@ -285,7 +283,7 @@ class ParentEnvVarsTest(
     """Tests that non-experimental env vars do not warn in isolated subprocess."""
     self.run_sub_test(
         TestMode.NON_EXPERIMENTAL,
-        env_updates={"TORCH_SHOW_CPP_STACKTRACES": "1"},
+        env_updates={"NPROC": "2"},
         env_removals=[
             "TORCH_TPU_TIER2_COMPILATION_CACHE",
             "TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT",

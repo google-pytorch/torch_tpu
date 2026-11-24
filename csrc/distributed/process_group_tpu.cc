@@ -1273,15 +1273,18 @@ const std::vector<int64_t>& GetGlobalRankToDeviceId() {  // INT_VEC_OK
 }
 
 absl::StatusOr<std::vector<int64_t>> GetWorldDeviceAssignment() {  // INT_VEC_OK
+  const std::vector<int64_t>& world_rank_to_device_id =            // INT_VEC_OK
+      GetGlobalRankToDeviceId();
+  if (!world_rank_to_device_id.empty()) {
+    if (world_rank_to_device_id.size() <= 1) {
+      return std::vector<int64_t>();  // INT_VEC_OK
+    }
+    return world_rank_to_device_id;
+  }
   TT_ASSIGN_OR_RETURN(const int num_devices,
                       PjrtBackend::GetInstance().GetGlobalDeviceCount());
   if (num_devices <= 1) {
     return std::vector<int64_t>();  // INT_VEC_OK
-  }
-  const std::vector<int64_t>& world_rank_to_device_id =  // INT_VEC_OK
-      GetGlobalRankToDeviceId();
-  if (!world_rank_to_device_id.empty()) {
-    return world_rank_to_device_id;
   }
   std::vector<int64_t> device_assignment(num_devices);  // INT_VEC_OK
   std::iota(device_assignment.begin(), device_assignment.end(), 0);
@@ -1823,6 +1826,11 @@ struct NodeLocalStoreConfig {
 // node layout (LOCAL_RANK and TORCH_TPU_DEVICES_PER_HOST) is unknown or the
 // store is unavailable.
 absl::StatusOr<NodeLocalStoreConfig> GetNodeLocalStore(int64_t world_size) {
+  TT_ASSIGN_OR_RETURN(const xla::PjRtClient* const pjrt_client,
+                      PjrtBackend::GetInstance().GetClient());
+  if (world_size != static_cast<int64_t>(pjrt_client->devices().size())) {
+    return NodeLocalStoreConfig{};
+  }
   const std::optional<int64_t> local_rank =
       GetIntegerEnvOnce<kLocalRankEnvVar>();
   const std::optional<int64_t> local_world_size =
@@ -1880,20 +1888,23 @@ absl::Status GatherSubgroupsViaNodeLocalStore(
     int64_t world_rank, absl::Span<const int64_t> global_rank_to_device_id,
     absl::Span<const int64_t> global_rank_to_topo_order, int64_t gather_id,
     DeviceGroup& out_member_world_ranks,
-    DeviceGroupList& out_subgroup_member_world_ranks) {
+    DeviceGroupList& out_subgroup_member_world_ranks,
+    std::string_view key_scope) {
   const UnwrappedStoreChain unwrapped = UnwrapPrefixStoreChain(store);
   TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=internal store chain invariant
       unwrapped.root_store != nullptr, error::kInternal)
       << "root store is null when unwrapping the store chain";
   const int64_t world_size =
       static_cast<int64_t>(global_rank_to_device_id.size());
-  const std::string my_key =
-      absl::StrFormat("pg_sub:%d:%d", gather_id, world_rank);
+  const std::string key_prefix =
+      key_scope.empty() ? absl::StrFormat("pg_sub:%d", gather_id)
+                        : absl::StrFormat("pg_sub:%s:%d", key_scope, gather_id);
+  const std::string my_key = absl::StrFormat("%s:%d", key_prefix, world_rank);
   const std::string my_val =
       absl::StrFormat("%d,%d:%s", pg_rank, world_rank, unwrapped.full_prefix);
   std::vector<std::string> peer_keys(world_size);
   for (int64_t r = 0; r < world_size; ++r) {
-    peer_keys[r] = absl::StrFormat("pg_sub:%d:%d", gather_id, r);
+    peer_keys[r] = absl::StrFormat("%s:%d", key_prefix, r);
   }
 
   TT_ASSIGN_OR_RETURN(
@@ -2218,16 +2229,37 @@ absl::StatusOr<DeviceGroupList> ProcessGroupTpu::GatherAllSubgroups(
   return DeviceGroupList(std::move(unique_subgroups), /*normalize=*/false);
 }
 
+namespace {
+
+int64_t ResolveWorldSize(ProcessGroupTpu::GroupKind kind, int64_t size,
+                         int64_t slice_size) {
+  if (kind != ProcessGroupTpu::GroupKind::kDefaultWorld) {
+    return static_cast<int64_t>(WorldTopology().rank_to_device_id.size());
+  }
+  if (GetIntegerEnvOnce<kTorchTpuSliceRankEnvVar>().has_value()) {
+    return size;
+  }
+  return slice_size;
+}
+
+std::string SubgroupKeyScope(int64_t world_size, int64_t slice_size,
+                             int64_t leader_device_id) {
+  return (world_size == slice_size) ? ""
+                                    : absl::StrCat("job", leader_device_id);
+}
+
+}  // namespace
+
 ProcessGroupTpu::ProcessGroupTpu(c10::intrusive_ptr<c10d::Store> store,
-                                 int rank, int group_size)
+                                 int rank, int group_size, GroupKind kind)
     : c10d::Backend(rank, group_size),
       store_(std::move(store)),
       p2p_send_queue_(store_) {
   RunWithApiErrorHandling("ProcessGroupTpu", &ProcessGroupTpu::Init, this, rank,
-                          group_size);
+                          group_size, kind);
 }
 
-void ProcessGroupTpu::Init(int rank, int group_size) {
+void ProcessGroupTpu::Init(int rank, int group_size, GroupKind kind) {
   static std::atomic<int64_t> next_pg_id{0};
   const int64_t pg_id = next_pg_id.fetch_add(1);
   const int64_t ctor_t0 = NowMs();
@@ -2237,7 +2269,7 @@ void ProcessGroupTpu::Init(int rank, int group_size) {
   TT_ASSIGN_OR_THROW(const xla::PjRtClient* const pjrt_client,
                      PjrtBackend::GetInstance().GetClient());
 
-  const int64_t world_size = pjrt_client->devices().size();
+  const int64_t slice_size = pjrt_client->devices().size();
 
   // Addressable device "assigned" to this process/rank:
   TT_CHECK_THROW(  // ERROR_COV_INFEASIBLE=PjrtBackend always initializes with 1
@@ -2247,6 +2279,23 @@ void ProcessGroupTpu::Init(int rank, int group_size) {
   addressable_device_id_ =
       pjrt_client->addressable_devices()[0]->global_device_id().value();
 
+  TT_CHECK_THROW(size_ >= 1 && size_ <= slice_size, error::kInvalidArgument)
+      << "expected process group size to be in [1, " << slice_size << "], got "
+      << size_;
+  TT_CHECK_THROW(  // ERROR_COV_INFEASIBLE=validated by c10d callers
+      rank_ >= 0 && rank_ < size_, error::kInvalidArgument)
+      << "expected rank to be in [0, " << size_ << "), got " << rank_;
+
+  if (kind == GroupKind::kIndependent ||
+      (kind == GroupKind::kWorldSubgroup &&
+       WorldTopology().rank_to_device_id.empty())) {
+    InitIndependentGroup(pg_id, ctor_t0);
+    return;
+  }
+
+  const bool is_default_world = (kind == GroupKind::kDefaultWorld);
+  const int64_t world_size = ResolveWorldSize(kind, size_, slice_size);
+
   // We support creating "flat" process groups, as well as "2D+ mesh" process
   // (sub)groups. The (sub)group size must evenly divide the world size, i.e.
   // the total number of devices.
@@ -2254,13 +2303,12 @@ void ProcessGroupTpu::Init(int rank, int group_size) {
       << "expected TPU slice size (" << world_size
       << ") to be divisible by process group size, got " << group_size;
 
-  const bool is_initial_world_pg = WorldTopology().rank_to_device_id.empty();
-  if (is_initial_world_pg) {
+  if (is_default_world) {
     TT_THROW_IF_ERROR(InitializeRankToDeviceMappings(world_size));
   }
   const auto& topo = WorldTopology();
   DeviceGroupList subgroup_member_world_ranks;
-  if (is_initial_world_pg) {
+  if (is_default_world) {
     member_world_ranks_.resize(size_);
     std::iota(member_world_ranks_.begin(), member_world_ranks_.end(), 0);
     subgroup_member_world_ranks = DeviceGroupList({member_world_ranks_});
@@ -2288,6 +2336,8 @@ void ProcessGroupTpu::Init(int rank, int group_size) {
         DeviceGroupList(std::move(unique_subgroups), /*normalize=*/false);
   } else if (size_ == world_size ||
              dynamic_cast<c10d::PrefixStore*>(store_.get()) != nullptr) {
+    const std::string key_scope =
+        SubgroupKeyScope(world_size, slice_size, topo.rank_to_device_id[0]);
     TT_ASSIGN_OR_THROW(const NodeLocalStoreConfig local,
                        GetNodeLocalStore(world_size));
     const int64_t gather_id = next_subgroup_gather_id.fetch_add(1);
@@ -2295,7 +2345,7 @@ void ProcessGroupTpu::Init(int rank, int group_size) {
         store_.get(), local.store, local.local_rank, local.local_world_size,
         rank_, size_, topo.world_rank, topo.rank_to_device_id,
         topo.rank_to_topo_order, gather_id, member_world_ranks_,
-        subgroup_member_world_ranks));
+        subgroup_member_world_ranks, key_scope));
   } else {
     TT_ASSIGN_OR_THROW(member_world_ranks_, GatherMemberWorldRanks());
     TT_ASSIGN_OR_THROW(subgroup_member_world_ranks,
@@ -2333,6 +2383,41 @@ void ProcessGroupTpu::Init(int rank, int group_size) {
                << ", device id: " << addressable_device_id_
                << ", group device ids: " << ToString(member_device_ids_)
                << ", replica groups: " << ToString(replica_groups_);
+}
+
+void ProcessGroupTpu::InitIndependentGroup(int64_t pg_id, int64_t ctor_t0) {
+  const std::string my_key = absl::StrFormat("pg_device:%d", rank_);
+  TT_THROW_IF_ERROR(
+      CallStore(absl::StrCat("store set ", my_key),
+                [&] {  // REF_CAPTURE_OK=called synchronously
+                  store_->set(my_key, absl::StrCat(addressable_device_id_));
+                }));
+  std::vector<std::string> peer_keys;
+  peer_keys.reserve(size_);
+  for (int i = 0; i < size_; ++i) {
+    peer_keys.push_back(absl::StrFormat("pg_device:%d", i));
+  }
+  TT_ASSIGN_OR_THROW(const std::vector<std::vector<uint8_t>> peer_values,
+                     CallStore("store multiGet pg_device:*",
+                               [&] {  // REF_CAPTURE_OK=called synchronously
+                                 return store_->multiGet(peer_keys);
+                               }));
+  member_device_ids_.resize(size_);
+  for (int i = 0; i < size_; ++i) {
+    const std::string value(peer_values[i].begin(), peer_values[i].end());
+    TT_CHECK_THROW(  // ERROR_COV_INFEASIBLE=peers write integer device ids
+        absl::SimpleAtoi(value, &member_device_ids_[i]), error::kInternal)
+        << "unparsable device id '" << value << "' for rank " << i;
+  }
+  device_assignment_.local.assign(member_device_ids_.begin(),
+                                  member_device_ids_.end());
+  device_assignment_.global = device_assignment_.local;
+  DeviceGroup local_partitions(size_);
+  std::iota(local_partitions.begin(), local_partitions.end(), 0);
+  replica_groups_ = DeviceGroupList({std::move(local_partitions)});
+  ABSL_VLOG(1) << "[ProcessGroupTpu] independent ctor done: pg_id=" << pg_id
+               << ", elapsed=" << NowMs() - ctor_t0
+               << " ms, member_device_ids=" << ToString(member_device_ids_);
 }
 
 void ProcessGroupTpu::shutdown() { p2p_send_queue_.Shutdown(); }
