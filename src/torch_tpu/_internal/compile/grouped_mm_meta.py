@@ -106,10 +106,12 @@ def _get_grouped_mm_output_size(
         op_name,
     )
     out_size = [self.size(0), self.size(1), mat2.size(-1)]
+  self_k = self.size(-1) * (2 if self.dtype == torch.float4_e2m1fn_x2 else 1)
+  mat2_k = mat2.size(-2) * (2 if mat2.dtype == torch.float4_e2m1fn_x2 else 1)
   _check(
-      self.size(-1) == mat2.size(-2),
+      self_k == mat2_k,
       "expected the contraction dimension of self and mat2 to match, got"
-      f" {self.size(-1)} and {mat2.size(-2)}",
+      f" {self_k} and {mat2_k}",
       op_name,
   )
   return out_size
@@ -250,6 +252,14 @@ def _tpu_scaled_grouped_mm_meta(
         op_name,
     )
   target_dtype = out_dtype or self.dtype
+  if target_dtype == torch.float4_e2m1fn_x2:
+    _check(
+        out_size[-1] % 2 == 0,
+        "expected even column size for float4_e2m1fn_x2 output, got"
+        f" {out_size[-1]}",
+        op_name,
+    )
+    out_size = [*out_size[:-1], out_size[-1] // 2]
   return self.new_empty(out_size, dtype=target_dtype)
 
 

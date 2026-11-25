@@ -36,6 +36,7 @@
 #include "csrc/common/dimension_types.h"
 #include "csrc/common/dtype.h"
 #include "csrc/common/error_utils.h"
+#include "csrc/common/layout_utils.h"
 #include "csrc/common/libtpu_version.h"
 #include "csrc/common/macro_utils.h"
 #include "csrc/common/to_string.h"
@@ -466,9 +467,10 @@ struct GroupedMmPreparedInputs {
 // Upcasts inputs to `comp_dtype` prior to RaggedDot/DotGeneral because CHLO
 // RaggedDot does not natively handle sub-byte types like FP4/MXFP8 or mixed
 // precision without explicit casts, and TPU Mosaic RaggedDot fails to legalize
-// F16 pack_subelements. Cases 1-3 keep FP8 x FP8 operands (Gmm consumes f8
-// natively on the MXU with DEFAULT precision), and all cases keep BF16 x BF16
-// operands so bf16 -> f32 widening runs in a single native MXU pass.
+// F16 pack_subelements. FP8 x FP8 operands are kept uncast across all cases
+// (Gmm for Cases 1-3 with DEFAULT precision and MXU DotGeneral for Case 4), and
+// all cases keep BF16 x BF16 operands so bf16 -> f32 widening runs in a single
+// native MXU pass.
 GroupedMmPreparedInputs PrepareGroupedMmInputs(
     mlir::MlirOp self_op, mlir::MlirOp mat2_op, mlir::ElementType out_dtype,
     mlir::stablehlo::Precision precision) {
@@ -482,8 +484,8 @@ GroupedMmPreparedInputs PrepareGroupedMmInputs(
   };
   const bool is_ragged_dot =
       self_type.getRank() == 2 || mat2_type.getRank() == 2;
-  const bool is_native_fp8 = is_f8(self_type.getElementType()) &&
-                             is_f8(mat2_type.getElementType()) && is_ragged_dot;
+  const bool is_native_fp8 =
+      is_f8(self_type.getElementType()) && is_f8(mat2_type.getElementType());
   const bool is_bf16 =
       mlir::isa<mlir::BFloat16Type>(self_type.getElementType()) &&
       mlir::isa<mlir::BFloat16Type>(mat2_type.getElementType());
@@ -492,13 +494,14 @@ GroupedMmPreparedInputs PrepareGroupedMmInputs(
     mat2_op = mlir::stablehlo::ConvertElementType(mat2_op, comp_dtype);
   }
 
-  // Gmm kernel requires DEFAULT precision when consuming native FP8 operands.
-  const mlir::stablehlo::Precision effective_precision =
-      is_native_fp8
+  // Gmm kernel requires DEFAULT precision when consuming native FP8 operands
+  // (HIGHEST lowers to kFP32 in Gmm and fails LLO lowering for FP8).
+  const mlir::stablehlo::Precision ragged_precision =
+      (is_native_fp8 && is_ragged_dot)
           ? mlir::stablehlo::Precision::DEFAULT  // EXPLICIT_PRECISION_OK
           : precision;
   const mlir::chlo::Precision chlo_precision =
-      static_cast<mlir::chlo::Precision>(effective_precision);
+      static_cast<mlir::chlo::Precision>(ragged_precision);
   auto precision_attr =
       mlir::chlo::PrecisionAttr::get(&self_op.getContext(), chlo_precision);
   auto chlo_precision_config = mlir::ArrayAttr::get(
@@ -802,11 +805,21 @@ absl::StatusOr<Dimensions> GetGroupedMmOutputSize(
   }
 
   // Checked after batch sizes (upstream checks it first) so existing batch
-  // errors are unchanged. Without it, a bad K crashes the lowering. Unlike
-  // upstream, 2D x 2D (ragged K) is checked too.
-  TT_RET_CHECK(self.size(-1) == mat2.size(-2), error::kInvalidArgument)
+  // errors are unchanged. Validate FP4 K-packing before doubling contracting
+  // dimensions so non-K-packed inputs report the layout error rather than a
+  // misleading unpacked-K mismatch. Without the K check, a bad K crashes the
+  // lowering. Unlike upstream, 2D x 2D (ragged K) is checked too.
+  TT_RETURN_IF_ERROR(ValidateFp4KPacked(self, "self", self.dim() - 1,
+                                        EmptyFp4Policy::kReject));
+  TT_RETURN_IF_ERROR(ValidateFp4KPacked(mat2, "mat2", mat2.dim() - 2,
+                                        EmptyFp4Policy::kReject));
+  TT_ASSIGN_OR_RETURN(const int64_t k_a,
+                      UnpackedContractingSize(self, self.dim() - 1));
+  TT_ASSIGN_OR_RETURN(const int64_t k_b,
+                      UnpackedContractingSize(mat2, mat2.dim() - 2));
+  TT_RET_CHECK(k_a == k_b, error::kInvalidArgument)
       << "expected the contraction dimension of self and mat2 to match, got "
-      << self.size(-1) << " and " << mat2.size(-2);
+      << k_a << " and " << k_b;
   return out_size;
 }
 
@@ -893,6 +906,7 @@ absl::StatusOr<DeviceBufferRef> ScaledGroupedMm(
   }
 
   const at::ScalarType target_dtype = out_dtype.value_or(self.scalar_type());
+  TT_RETURN_IF_ERROR(ValidateFp4OutputShape(target_dtype, out_dims.back()));
   TT_ASSIGN_OR_RETURN(mlir::ElementType output_elem_type,
                       ConvertTo<mlir::ElementType>(target_dtype));
 
