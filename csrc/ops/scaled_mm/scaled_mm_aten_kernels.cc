@@ -88,6 +88,23 @@ template <typename ScaleList>
   return 0;
 }
 
+// Returns true for FP8 types that XLA:TPU lowers directly from dot_general
+// without pre-upcasting operands to F32.
+[[nodiscard]] bool IsNativeFp8Type(const mlir::Type type) {
+  return mlir::isa<mlir::Float8E4M3FNType, mlir::Float8E5M2Type>(type);
+}
+
+absl::StatusOr<mlir::ElementType> ResolveDotCompDtype(
+    const mlir::Type lhs_elem_type,
+    const std::optional<mlir::ElementType> result_elem_type) {
+  if (result_elem_type.has_value()) {
+    return *result_elem_type;
+  }
+  TT_ASSIGN_OR_RETURN(const mlir::ElementType elem_type,
+                      ConvertTo<mlir::ElementType>(lhs_elem_type));
+  return InferComputationDtype(elem_type);
+}
+
 absl::StatusOr<mlir::MlirOp> BuildStablehloDotGeneral(
     mlir::MlirOp lhs, mlir::MlirOp rhs,
     const mlir::stablehlo::Precision precision,
@@ -96,17 +113,23 @@ absl::StatusOr<mlir::MlirOp> BuildStablehloDotGeneral(
   const auto dot_dims = mlir::stablehlo::DotDimensionNumbersAttr::get(
       &ctx, /*lhs_batching_dimensions=*/{}, /*rhs_batching_dimensions=*/{},
       /*lhs_contracting_dimensions=*/{1}, /*rhs_contracting_dimensions=*/{0});
+
+  const mlir::RankedTensorType lhs_type = GetTensorTypeOrDie(lhs);
+  const mlir::RankedTensorType rhs_type = GetTensorTypeOrDie(rhs);
+  TT_ASSIGN_OR_RETURN(
+      const mlir::ElementType comp_dtype,
+      ResolveDotCompDtype(lhs_type.getElementType(), result_elem_type));
+
+  const bool keep_native = IsNativeFp8Type(lhs_type.getElementType()) &&
+                           IsNativeFp8Type(rhs_type.getElementType());
+  if (!keep_native) {
+    TT_ASSIGN_OR_RETURN(lhs, CastIfNeeded(lhs, comp_dtype));
+    TT_ASSIGN_OR_RETURN(rhs, CastIfNeeded(rhs, comp_dtype));
+  }
+
   const auto precision_config =
       mlir::stablehlo::PrecisionConfigAttr::get(&ctx, {precision, precision});
-  mlir::ElementType comp_dtype;
-  if (result_elem_type.has_value()) {
-    comp_dtype = *result_elem_type;
-  } else {
-    TT_ASSIGN_OR_RETURN(
-        const mlir::ElementType lhs_elem_type,
-        ConvertTo<mlir::ElementType>(GetTensorTypeOrDie(lhs).getElementType()));
-    TT_ASSIGN_OR_RETURN(comp_dtype, InferComputationDtype(lhs_elem_type));
-  }
+
   return mlir::stablehlo::DotGeneral(lhs, rhs, dot_dims, precision_config,
                                      comp_dtype);
 }
@@ -143,9 +166,11 @@ absl::StatusOr<mlir::MlirOp> BuildScaledMmShlo(
   TT_ASSIGN_OR_RETURN(mlir::MlirOp mm_result,
                       BuildStablehloDotGeneral(lhs, rhs, precision));
 
-  // Cast mm_result to F32 to avoid type mismatch with scales (which are F32).
+  // Cast mm_result and scales to F32 to avoid element type mismatches.
   TT_ASSIGN_OR_RETURN(mm_result,
                       CastIfNeeded(mm_result, mlir::ElementType::F32));
+  TT_ASSIGN_OR_RETURN(scale_a, CastIfNeeded(scale_a, mlir::ElementType::F32));
+  TT_ASSIGN_OR_RETURN(scale_b, CastIfNeeded(scale_b, mlir::ElementType::F32));
 
   // Normalize row-wise / per-channel scales to [M, 1] / [1, N] so they
   // broadcast along the correct axis of the [M, N] result. Scalar (tensorwise)
@@ -171,9 +196,11 @@ absl::StatusOr<mlir::MlirOp> BuildScaledMmShlo(
   // further reduce multiplications.
   bool folded_scale_result = false;
   if (!bias.has_value() && scale_result.has_value()) {
+    TT_ASSIGN_OR_RETURN(mlir::MlirOp scale_result_f32,
+                        CastIfNeeded(*scale_result, mlir::ElementType::F32));
     TT_ASSIGN_OR_RETURN(
         auto bcast_scale_result,
-        ApplyBroadcastIfNeeded<2>({combined_scale, *scale_result}));
+        ApplyBroadcastIfNeeded<2>({combined_scale, scale_result_f32}));
 
     combined_scale =
         mlir::stablehlo::Mul(bcast_scale_result[0], bcast_scale_result[1]);
@@ -793,16 +820,6 @@ absl::StatusOr<mlir::MlirOp> BuildScaledMmV2CoreF32Shlo(
                                                 Operand::kRhs, spec_b));
   }
 
-  const mlir::ElementType lhs_et = GetElementTypeOrDie(lhs_dot);
-  const mlir::ElementType rhs_et = GetElementTypeOrDie(rhs_dot);
-  const bool native_fp8 = (lhs_et == mlir::ElementType::F8E4M3FN ||
-                           lhs_et == mlir::ElementType::F8E5M2) &&
-                          lhs_et == rhs_et;
-  if (!native_fp8) {
-    TT_ASSIGN_OR_RETURN(lhs_dot, CastIfNeeded(lhs_dot, mlir::ElementType::F32));
-    TT_ASSIGN_OR_RETURN(rhs_dot, CastIfNeeded(rhs_dot, mlir::ElementType::F32));
-  }
-
   TT_ASSIGN_OR_RETURN(mlir::MlirOp mm_f32,
                       BuildStablehloDotGeneral(lhs_dot, rhs_dot, precision,
                                                mlir::ElementType::F32));
@@ -935,11 +952,6 @@ absl::Status ScaledMmOut(const at::Tensor& self, const at::Tensor& mat2,
   TT_ASSIGN_OR_RETURN(mlir::ElementType target_elem_dtype,
                       ConvertTo<mlir::ElementType>(target_scalar_type));
 
-  TT_ASSIGN_OR_RETURN(mlir::ElementType self_elem_dtype,
-                      ConvertTo<mlir::ElementType>(self.scalar_type()));
-  TT_ASSIGN_OR_RETURN(mlir::ElementType comp_dtype,
-                      InferComputationDtype(self_elem_dtype));
-
   const mlir::stablehlo::Precision current_precision =
       GetAndAddPrecisionTo(param_keys);
 
@@ -957,7 +969,6 @@ absl::Status ScaledMmOut(const at::Tensor& self, const at::Tensor& mat2,
       std::move(op_builder), inputs, out,
       {.out_dtype = target_elem_dtype,
        .out_dims = output_dims,
-       .computation_dtype = comp_dtype,
        .op_param_cache_keys = std::move(param_keys)});
 }
 
