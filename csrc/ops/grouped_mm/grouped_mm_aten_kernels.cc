@@ -312,6 +312,7 @@ mlir::MlirOp BuildRaggedDot2d3d(mlir::MlirOp self_op, mlir::MlirOp mat2_op,
 
 mlir::MlirOp BuildBatchedDot3d3d(mlir::MlirOp self_op, mlir::MlirOp mat2_op,
                                  bool transpose_mat2,
+                                 mlir::ElementType comp_dtype,
                                  mlir::stablehlo::Precision precision) {
   auto precision_config = mlir::stablehlo::PrecisionConfigAttr::get(
       &self_op.getContext(), {precision, precision});
@@ -324,7 +325,7 @@ mlir::MlirOp BuildBatchedDot3d3d(mlir::MlirOp self_op, mlir::MlirOp mat2_op,
           /*lhs_contracting_dimensions=*/{2},
           /*rhs_contracting_dimensions=*/{rhs_contracting_dim});
   return mlir::stablehlo::DotGeneral(self_op, mat2_op, dot_dimension_numbers,
-                                     precision_config);
+                                     precision_config, comp_dtype);
 }
 
 // XLA:TPU's grouped matmul (Gmm) kernel tiles the ragged token dimension by
@@ -478,7 +479,8 @@ absl::StatusOr<mlir::MlirOp> BuildGroupedMmShlo(
   // prior to RaggedDot/DotGeneral because CHLO RaggedDot does not natively
   // handle sub-byte types like FP4/MXFP8 or mixed precision without explicit
   // casts, and TPU Mosaic RaggedDot fails to legalize F16 pack_subelements.
-  // Cases 1-3 keep FP8 x FP8 operands: Gmm consumes f8 natively on the MXU.
+  // FP8 x FP8 operands are kept uncast across all cases (Gmm for Cases 1-3 and
+  // MXU DotGeneral for Case 4).
   const mlir::ElementType comp_dtype = (out_dtype == mlir::ElementType::F16)
                                            ? mlir::ElementType::F32
                                            : out_dtype;
@@ -486,20 +488,21 @@ absl::StatusOr<mlir::MlirOp> BuildGroupedMmShlo(
     return mlir::isa<mlir::Float8E4M3FNType, mlir::Float8E5M2Type>(t);
   };
   const bool is_ragged_dot = a_is_2d || b_is_2d;
-  const bool skip_upcast = is_f8(self_type.getElementType()) &&
-                           is_f8(mat2_type.getElementType()) && is_ragged_dot;
+  const bool skip_upcast =
+      is_f8(self_type.getElementType()) && is_f8(mat2_type.getElementType());
   if (!skip_upcast) {
     self_op = mlir::stablehlo::ConvertElementType(self_op, comp_dtype);
     mat2_op = mlir::stablehlo::ConvertElementType(mat2_op, comp_dtype);
   }
 
-  // Gmm kernel requires DEFAULT precision when consuming native FP8 operands.
-  const mlir::stablehlo::Precision effective_precision =
-      skip_upcast
+  // Gmm kernel requires DEFAULT precision when consuming native FP8 operands
+  // (HIGHEST lowers to kFP32 in Gmm and fails LLO lowering for FP8).
+  const mlir::stablehlo::Precision ragged_precision =
+      (skip_upcast && is_ragged_dot)
           ? mlir::stablehlo::Precision::DEFAULT  // EXPLICIT_PRECISION_OK
           : precision;
   const mlir::chlo::Precision chlo_precision =
-      static_cast<mlir::chlo::Precision>(effective_precision);
+      static_cast<mlir::chlo::Precision>(ragged_precision);
   auto precision_attr =
       mlir::chlo::PrecisionAttr::get(&self_op.getContext(), chlo_precision);
   auto precision_config = mlir::ArrayAttr::get(
@@ -546,7 +549,8 @@ absl::StatusOr<mlir::MlirOp> BuildGroupedMmShlo(
   } else {
     // Case 4 (3D x 3D without offs): fallback to standard batched matrix
     // multiplication (DotGeneral).
-    result = BuildBatchedDot3d3d(self_op, mat2_op, transpose_mat2, precision);
+    result = BuildBatchedDot3d3d(self_op, mat2_op, transpose_mat2, comp_dtype,
+                                 precision);
   }
   if (comp_dtype != out_dtype) {
     result = mlir::stablehlo::ConvertElementType(result, out_dtype);
