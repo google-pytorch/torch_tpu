@@ -88,6 +88,23 @@ template <typename ScaleList>
   return 0;
 }
 
+// Returns true for FP8 types that XLA:TPU lowers directly from dot_general
+// without pre-upcasting operands to F32.
+[[nodiscard]] bool IsNativeFp8Type(const mlir::Type type) {
+  return mlir::isa<mlir::Float8E4M3FNType, mlir::Float8E5M2Type>(type);
+}
+
+absl::StatusOr<mlir::ElementType> ResolveDotCompDtype(
+    const mlir::Type lhs_elem_type,
+    const std::optional<mlir::ElementType> result_elem_type) {
+  if (result_elem_type.has_value()) {
+    return *result_elem_type;
+  }
+  TT_ASSIGN_OR_RETURN(const mlir::ElementType elem_type,
+                      ConvertTo<mlir::ElementType>(lhs_elem_type));
+  return InferComputationDtype(elem_type);
+}
+
 absl::StatusOr<mlir::MlirOp> BuildStablehloDotGeneral(
     mlir::MlirOp lhs, mlir::MlirOp rhs,
     const mlir::stablehlo::Precision precision,
@@ -96,17 +113,23 @@ absl::StatusOr<mlir::MlirOp> BuildStablehloDotGeneral(
   const auto dot_dims = mlir::stablehlo::DotDimensionNumbersAttr::get(
       &ctx, /*lhs_batching_dimensions=*/{}, /*rhs_batching_dimensions=*/{},
       /*lhs_contracting_dimensions=*/{1}, /*rhs_contracting_dimensions=*/{0});
+
+  const mlir::RankedTensorType lhs_type = GetTensorTypeOrDie(lhs);
+  const mlir::RankedTensorType rhs_type = GetTensorTypeOrDie(rhs);
+  TT_ASSIGN_OR_RETURN(
+      const mlir::ElementType comp_dtype,
+      ResolveDotCompDtype(lhs_type.getElementType(), result_elem_type));
+
+  const bool keep_native = IsNativeFp8Type(lhs_type.getElementType()) &&
+                           IsNativeFp8Type(rhs_type.getElementType());
+  if (!keep_native) {
+    TT_ASSIGN_OR_RETURN(lhs, CastIfNeeded(lhs, comp_dtype));
+    TT_ASSIGN_OR_RETURN(rhs, CastIfNeeded(rhs, comp_dtype));
+  }
+
   const auto precision_config =
       mlir::stablehlo::PrecisionConfigAttr::get(&ctx, {precision, precision});
-  mlir::ElementType comp_dtype;
-  if (result_elem_type.has_value()) {
-    comp_dtype = *result_elem_type;
-  } else {
-    TT_ASSIGN_OR_RETURN(
-        const mlir::ElementType lhs_elem_type,
-        ConvertTo<mlir::ElementType>(GetTensorTypeOrDie(lhs).getElementType()));
-    TT_ASSIGN_OR_RETURN(comp_dtype, InferComputationDtype(lhs_elem_type));
-  }
+
   return mlir::stablehlo::DotGeneral(lhs, rhs, dot_dims, precision_config,
                                      comp_dtype);
 }
@@ -143,9 +166,11 @@ absl::StatusOr<mlir::MlirOp> BuildScaledMmShlo(
   TT_ASSIGN_OR_RETURN(mlir::MlirOp mm_result,
                       BuildStablehloDotGeneral(lhs, rhs, precision));
 
-  // Cast mm_result to F32 to avoid type mismatch with scales (which are F32).
+  // Cast mm_result and scales to F32 to avoid element type mismatches.
   TT_ASSIGN_OR_RETURN(mm_result,
                       CastIfNeeded(mm_result, mlir::ElementType::F32));
+  TT_ASSIGN_OR_RETURN(scale_a, CastIfNeeded(scale_a, mlir::ElementType::F32));
+  TT_ASSIGN_OR_RETURN(scale_b, CastIfNeeded(scale_b, mlir::ElementType::F32));
 
   // Normalize row-wise / per-channel scales to [M, 1] / [1, N] so they
   // broadcast along the correct axis of the [M, N] result. Scalar (tensorwise)
@@ -171,9 +196,11 @@ absl::StatusOr<mlir::MlirOp> BuildScaledMmShlo(
   // further reduce multiplications.
   bool folded_scale_result = false;
   if (!bias.has_value() && scale_result.has_value()) {
+    TT_ASSIGN_OR_RETURN(mlir::MlirOp scale_result_f32,
+                        CastIfNeeded(*scale_result, mlir::ElementType::F32));
     TT_ASSIGN_OR_RETURN(
         auto bcast_scale_result,
-        ApplyBroadcastIfNeeded<2>({combined_scale, *scale_result}));
+        ApplyBroadcastIfNeeded<2>({combined_scale, scale_result_f32}));
 
     combined_scale =
         mlir::stablehlo::Mul(bcast_scale_result[0], bcast_scale_result[1]);
@@ -421,26 +448,6 @@ absl::StatusOr<ScaledOperandSpec> ParseAndValidateOperandScaling(
                            .primary_swizzle = primary_swizzle};
 }
 
-absl::Status ValidateFp4KPacked(const at::Tensor& mat,
-                                const std::string_view name,
-                                const int64_t k_dim) {
-  if (mat.scalar_type() != at::kFloat4_e2m1fn_x2 || mat.numel() == 0) {
-    return absl::OkStatus();
-  }
-  TT_ASSIGN_OR_RETURN(const TpuLayout layout, ResolveTpuLayout(mat));
-  TT_ASSIGN_OR_RETURN(const int64_t unpacked_k,
-                      SafeMultiply(mat.size(k_dim), int64_t{2}));
-  const Dimensions expected_unpacked =
-      (k_dim == 1) ? Dimensions{mat.size(0), unpacked_k}
-                   : Dimensions{unpacked_k, mat.size(1)};
-  TT_RET_CHECK(layout.sizes == expected_unpacked, error::kInvalidArgument)
-      << "expected float4_e2m1fn_x2 " << name
-      << " to be packed along contraction dimension " << k_dim
-      << " (unpacked shape " << ToString(expected_unpacked) << "), got "
-      << ToString(layout.sizes);
-  return absl::OkStatus();
-}
-
 struct ScaledMmV2Specs {
   ScaledOperandSpec spec_a;
   ScaledOperandSpec spec_b;
@@ -469,8 +476,10 @@ absl::StatusOr<ScaledMmV2Specs> ValidateScaledMmV2CommonInputs(
       << "expected column size of first matrix to match row size of second "
          "matrix, got shapes "
       << ToString(mat1.sizes()) << " and " << ToString(mat2.sizes());
-  TT_RETURN_IF_ERROR(ValidateFp4KPacked(mat1, mat1_name, /*k_dim=*/1));
-  TT_RETURN_IF_ERROR(ValidateFp4KPacked(mat2, "mat2", /*k_dim=*/0));
+  TT_RETURN_IF_ERROR(
+      ValidateFp4KPacked(mat1, mat1_name, /*k_dim=*/1, EmptyFp4Policy::kAllow));
+  TT_RETURN_IF_ERROR(
+      ValidateFp4KPacked(mat2, "mat2", /*k_dim=*/0, EmptyFp4Policy::kAllow));
 
   TT_ASSIGN_OR_RETURN(
       ScaledOperandSpec spec_a,
@@ -793,16 +802,6 @@ absl::StatusOr<mlir::MlirOp> BuildScaledMmV2CoreF32Shlo(
                                                 Operand::kRhs, spec_b));
   }
 
-  const mlir::ElementType lhs_et = GetElementTypeOrDie(lhs_dot);
-  const mlir::ElementType rhs_et = GetElementTypeOrDie(rhs_dot);
-  const bool native_fp8 = (lhs_et == mlir::ElementType::F8E4M3FN ||
-                           lhs_et == mlir::ElementType::F8E5M2) &&
-                          lhs_et == rhs_et;
-  if (!native_fp8) {
-    TT_ASSIGN_OR_RETURN(lhs_dot, CastIfNeeded(lhs_dot, mlir::ElementType::F32));
-    TT_ASSIGN_OR_RETURN(rhs_dot, CastIfNeeded(rhs_dot, mlir::ElementType::F32));
-  }
-
   TT_ASSIGN_OR_RETURN(mlir::MlirOp mm_f32,
                       BuildStablehloDotGeneral(lhs_dot, rhs_dot, precision,
                                                mlir::ElementType::F32));
@@ -822,19 +821,38 @@ absl::StatusOr<mlir::stablehlo::Precision> ResolveScaledDotPrecision(
   return GetAndAddPrecisionTo(param_keys);
 }
 
-absl::Status ValidateScaledMmInputs(
-    const at::Tensor& self, const at::Tensor& mat2, const at::Tensor& scale_a,
-    const at::Tensor& scale_b, const std::optional<at::Tensor>& bias,
-    const std::optional<at::Tensor>& scale_result) {
+absl::Status ValidateFp4OutputShape(const at::ScalarType target_scalar_type,
+                                    const int64_t n) {
+  if (target_scalar_type == at::kFloat4_e2m1fn_x2) {
+    TT_RET_CHECK(n % 2 == 0, error::kInvalidArgument)
+        << "expected even column size for float4_e2m1fn_x2 output, got " << n;
+  }
+  return absl::OkStatus();
+}
+
+absl::Status ValidateScaledMmOperands(const at::Tensor& self,
+                                      const at::Tensor& mat2) {
   TT_RETURN_IF_ERROR(ValidateIsMatrix(self, "self"));
   TT_RETURN_IF_ERROR(ValidateIsMatrix(mat2, "mat2"));
+  TT_RETURN_IF_ERROR(
+      ValidateFp4KPacked(self, "self", /*k_dim=*/1, EmptyFp4Policy::kReject));
+  TT_RETURN_IF_ERROR(
+      ValidateFp4KPacked(mat2, "mat2", /*k_dim=*/0, EmptyFp4Policy::kReject));
 
-  const int64_t k_a = self.size(1);
-  const int64_t k_b = mat2.size(0);
+  TT_ASSIGN_OR_RETURN(const int64_t k_a, UnpackedContractingSize(self, 1));
+  TT_ASSIGN_OR_RETURN(const int64_t k_b, UnpackedContractingSize(mat2, 0));
   TT_RET_CHECK(k_a == k_b, error::kInvalidArgument)
       << "expected column size of first matrix to match row size of second "
          "matrix, got shapes "
       << ToString(self.sizes()) << " and " << ToString(mat2.sizes());
+  return absl::OkStatus();
+}
+
+absl::Status ValidateScaledMmInputs(
+    const at::Tensor& self, const at::Tensor& mat2, const at::Tensor& scale_a,
+    const at::Tensor& scale_b, const std::optional<at::Tensor>& bias,
+    const std::optional<at::Tensor>& scale_result) {
+  TT_RETURN_IF_ERROR(ValidateScaledMmOperands(self, mat2));
 
   const int64_t m_dim = self.size(0);
   const int64_t n_dim = mat2.size(1);
@@ -930,15 +948,11 @@ absl::Status ScaledMmOut(const at::Tensor& self, const at::Tensor& mat2,
   Dimensions output_dims = {self.size(0), mat2.size(1)};
   at::ScalarType target_scalar_type =
       out_dtype.has_value() ? *out_dtype : self.scalar_type();
+  TT_RETURN_IF_ERROR(ValidateFp4OutputShape(target_scalar_type, mat2.size(1)));
   TT_RETURN_IF_ERROR(ValidateOutDtype(out, target_scalar_type,
                                       /*allow_out_dtype_cast=*/false));
   TT_ASSIGN_OR_RETURN(mlir::ElementType target_elem_dtype,
                       ConvertTo<mlir::ElementType>(target_scalar_type));
-
-  TT_ASSIGN_OR_RETURN(mlir::ElementType self_elem_dtype,
-                      ConvertTo<mlir::ElementType>(self.scalar_type()));
-  TT_ASSIGN_OR_RETURN(mlir::ElementType comp_dtype,
-                      InferComputationDtype(self_elem_dtype));
 
   const mlir::stablehlo::Precision current_precision =
       GetAndAddPrecisionTo(param_keys);
@@ -957,7 +971,6 @@ absl::Status ScaledMmOut(const at::Tensor& self, const at::Tensor& mat2,
       std::move(op_builder), inputs, out,
       {.out_dtype = target_elem_dtype,
        .out_dims = output_dims,
-       .computation_dtype = comp_dtype,
        .op_param_cache_keys = std::move(param_keys)});
 }
 

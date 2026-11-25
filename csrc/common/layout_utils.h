@@ -19,6 +19,7 @@
 
 #include <cstdint>
 #include <optional>
+#include <string_view>
 #include <vector>
 
 #include "ATen/core/TensorBody.h"
@@ -56,6 +57,26 @@ struct TpuLayout {
 // configurations to expose them as unpacked 1-byte elements with doubled
 // physical dimensions, adjusting sizes, strides, and offsets accordingly.
 absl::StatusOr<TpuLayout> ResolveTpuLayout(const at::Tensor& tensor);
+
+// Returns the logical size of `tensor` along `dim`, doubling packed
+// `float4_e2m1fn_x2` dimensions with overflow checking.
+absl::StatusOr<int64_t> UnpackedContractingSize(const at::Tensor& tensor,
+                                                int64_t dim);
+
+// Controls how `ValidateFp4KPacked` handles empty `float4_e2m1fn_x2` tensors.
+enum class EmptyFp4Policy {
+  kReject,
+  kAllow,
+};
+
+// Validates that a `float4_e2m1fn_x2` tensor is packed along contraction
+// dimension `k_dim` (negative dimensions wrap via `SafeWrapDim`, so
+// `ResolveTpuLayout` doubles the wrapped `k_dim`). Non-FP4 tensors pass
+// immediately; empty FP4 tensors pass when `empty_policy` is `kAllow` (for ops
+// that short-circuit empty GEMMs before lowering).
+absl::Status ValidateFp4KPacked(
+    const at::Tensor& tensor, std::string_view name, int64_t k_dim,
+    EmptyFp4Policy empty_policy = EmptyFp4Policy::kReject);
 
 // Resolves the on-device `xla::Layout` for each `Shape` in `shapes`: starts
 // from `PjRtClient::GetDefaultLayout` for the shape's dtype and dimensions, and

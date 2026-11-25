@@ -20,6 +20,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -137,6 +138,37 @@ absl::StatusOr<TpuLayout> ResolveTpuLayout(const at::Tensor& tensor) {
     TT_ASSIGN_OR_RETURN(offset, SafeMultiply(offset, 2));
   }
   return TpuLayout{std::move(sizes), std::move(strides), offset, dtype};
+}
+
+absl::StatusOr<int64_t> UnpackedContractingSize(const at::Tensor& tensor,
+                                                const int64_t dim) {
+  if (tensor.scalar_type() == at::kFloat4_e2m1fn_x2) {
+    return SafeMultiply(tensor.size(dim), int64_t{2});
+  }
+  return tensor.size(dim);
+}
+
+absl::Status ValidateFp4KPacked(const at::Tensor& tensor,
+                                const std::string_view name,
+                                const int64_t k_dim,
+                                const EmptyFp4Policy empty_policy) {
+  if (tensor.scalar_type() != at::kFloat4_e2m1fn_x2 ||
+      (empty_policy == EmptyFp4Policy::kAllow && tensor.numel() == 0)) {
+    return absl::OkStatus();
+  }
+  TT_ASSIGN_OR_RETURN(const TpuLayout layout, ResolveTpuLayout(tensor));
+  TT_ASSIGN_OR_RETURN(const int64_t wrapped_k_dim,
+                      SafeWrapDim(k_dim, tensor.dim()));
+  Dimensions expected_unpacked = CopyIntVector(tensor.sizes());
+  TT_ASSIGN_OR_RETURN(
+      expected_unpacked[wrapped_k_dim],
+      SafeMultiply(expected_unpacked[wrapped_k_dim], int64_t{2}));
+  TT_RET_CHECK(layout.sizes == expected_unpacked, error::kInvalidArgument)
+      << "expected float4_e2m1fn_x2 " << name
+      << " to be packed along contraction dimension " << wrapped_k_dim
+      << " (unpacked shape " << ToString(expected_unpacked) << "), got "
+      << ToString(layout.sizes);
+  return absl::OkStatus();
 }
 
 absl::StatusOr<std::vector<xla::Layout>> ResolveXlaLayouts(
