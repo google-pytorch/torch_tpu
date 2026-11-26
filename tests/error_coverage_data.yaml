@@ -167,7 +167,7 @@ csrc/ops/cat/cat.cc: {total: 2, infeasible: 2}
 csrc/ops/cat/cat_aten_kernels.cc: {total: 7, infeasible: 4}
 csrc/ops/channel_shuffle/channel_shuffle_aten_kernels.cc: {total: 3, infeasible: 0}
 csrc/ops/chunk_cat/chunk_cat_aten_kernels.cc: {total: 4, infeasible: 0}
-csrc/ops/clamp/clamp_aten_kernels.cc: {total: 1, infeasible: 0}
+csrc/ops/clamp/clamp_aten_kernels.cc: {total: 4, infeasible: 0}
 csrc/ops/col2im/col2im_aten_kernels.cc: {total: 16, infeasible: 0}
 csrc/ops/constant_pad/constant_pad_aten_kernels.cc: {total: 3, infeasible: 0}
 csrc/ops/convert_indices/convert_indices_aten_kernels.cc: {total: 10, infeasible: 0}
