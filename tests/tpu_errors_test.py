@@ -8758,13 +8758,12 @@ class FlexAttentionErrorsTest(et.TpuOnlyErrorTestBase):
 
   @et.why_tpu_only("The flex_attention Kiln kernel only exists on TPU.")
   def test_non_tile_aligned_sequence(self):
-    q, k, v = self._inputs(1024)
-    block_mask = self._causal_mask()
+    # flex_attention_fwd pads to the blocks, but the op needs multiples.
     with et.assert_raises_message(
         RuntimeError,
-        tpu="""flex_attention_fwd(): sequence lengths must be multiples of the block sizes (got q_len=1000, kv_len=1024, q_block=128, kv_block=1024)""",
+        tpu="""flex_attention_fwd(): sequence lengths must be multiples of the block sizes (got q_len=200, kv_len=200, q_block=128, kv_block=128)""",
     ):
-      tpu_flex_attention.flex_attention_fwd(q[:, :, :1000], k, v, block_mask)
+      self._fwd(q_shape=(1, 1, 200, 128))
 
   def _fwd(self, q_shape=(1, 1, 256, 128), k_shape=None, **overrides):
     """Calls the op directly with valid arguments, except for `overrides`."""
