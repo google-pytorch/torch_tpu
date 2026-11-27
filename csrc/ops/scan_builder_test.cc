@@ -16,6 +16,9 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <limits>
+#include <optional>
+#include <string>
 #include <utility>
 
 // We disable clang-format here to force the StableHLO Reference headers to
@@ -51,6 +54,7 @@
 #include "mlir/IR/Types.h"
 #include "mlir/IR/Value.h"
 #include "mlir/IR/ValueRange.h"
+#include "mlir/IR/Verifier.h"
 #include "mlir/Pass/PassManager.h"
 #include "mlir/Support/LLVM.h"
 #include "stablehlo/dialect/ChloOps.h"
@@ -79,12 +83,9 @@ mlir::MlirOp MakeDenseConstant(mlir::MlirBuilder& builder,
 }
 using testing::HasSubstr;
 
-// Parameterized over the scan lowering: false = StableHLO while loop, true =
-// chlo.ScanOp (native scan emitter). Every (associative) scenario must produce
-// identical results on both paths.
-class ScanBuilderTest : public testing::TestWithParam<bool> {
+class ScanBuilderTestBase : public testing::Test {
  protected:
-  ScanBuilderTest()
+  ScanBuilderTestBase()
       : context_(), module_builder_(context_, mlir::unknownLoc(context_)) {
     mlir::DialectRegistry registry;
     mlir::stablehlo::registerAllDialects(registry);
@@ -174,6 +175,17 @@ class ScanBuilderTest : public testing::TestWithParam<bool> {
     };
   }
 
+ private:
+  mlir::MLIRContext context_;
+  mlir::ModuleBuilder module_builder_;
+};
+
+// Parameterized over the scan lowering: false = StableHLO while loop, true =
+// chlo.ScanOp (native scan emitter). Every (associative) scenario must produce
+// identical results on both paths.
+class ScanBuilderTest : public ScanBuilderTestBase,
+                        public testing::WithParamInterface<bool> {
+ protected:
   bool IsEmitter() const { return GetParam(); }
 
   // Lowers to chlo.ScanOp only for static inputs on the emitter path; falls
@@ -332,10 +344,6 @@ class ScanBuilderTest : public testing::TestWithParam<bool> {
       EXPECT_THAT(res_vals, testing::ElementsAreArray(expected_outputs[i]));
     }
   }
-
- private:
-  mlir::MLIRContext context_;
-  mlir::ModuleBuilder module_builder_;
 };
 
 using MultiScanBuilderTest = ScanBuilderTest;
@@ -1397,6 +1405,132 @@ TEST_F(CreateRankReducedConstantLikeTest, BoundedDynamicShapeUsesConstantLike) {
   EXPECT_TRUE(result_type.isDynamicDim(0));
   EXPECT_TRUE(
       mlir::isa<mlir::chlo::ConstantLikeOp>(result.getValue().getDefiningOp()));
+}
+
+struct ScanDimLimitCase {
+  std::string name;
+  llvm::SmallVector<int64_t> shape;
+  llvm::SmallVector<int64_t> bound_dims;
+  int64_t dim = 0;
+  std::optional<int32_t> expected_static_bound;
+};
+
+class ScanBuilderDimLimitTest
+    : public ScanBuilderTestBase,
+      public testing::WithParamInterface<ScanDimLimitCase> {};
+
+TEST_P(ScanBuilderDimLimitTest, ValidDimLowersWithI32Counter) {
+  const ScanDimLimitCase& param = GetParam();
+  mlir::func::FunctionBuilder fb(module_builder(), "main");
+  const mlir::Type i32 = op_builder().getI32Type();
+
+  auto make_tensor_arg = [&](const llvm::ArrayRef<int64_t> shape,
+                             const llvm::ArrayRef<int64_t> bound_dims) {
+    if (!bound_dims.empty()) {
+      return CreateBoundedTensorArg(fb, shape, bound_dims, i32);
+    }
+    return mlir::func::Argument(fb, mlir::RankedTensorType::get(shape, i32));
+  };
+
+  llvm::SmallVector<int64_t> carry_shape(param.shape.begin(),
+                                         param.shape.end());
+  carry_shape[param.dim] = 1;
+
+  mlir::MlirOp input = make_tensor_arg(param.shape, param.bound_dims);
+  mlir::MlirOp carry = make_tensor_arg(carry_shape, /*bound_dims=*/{});
+  mlir::MlirOp output = make_tensor_arg(param.shape, param.bound_dims);
+
+  TT_ASSERT_OK_AND_ASSIGN(const DynamicMlirOpResults results,
+                          BuildScanShlo(fb, input, param.dim, {carry}, {output},
+                                        CreateAddBodyBuilder(),
+                                        ScanOptions{.is_associative = false}));
+  mlir::func::Return(fb, mlir::MlirOp(fb, results[0].getValue()));
+  mlir::OwningOpRef<mlir::ModuleOp> module = module_builder().build();
+  ASSERT_TRUE(mlir::succeeded(mlir::verify(*module)));
+
+  mlir::stablehlo::WhileOp while_op = nullptr;
+  module->walk([&](mlir::stablehlo::WhileOp op) { while_op = op; });
+  ASSERT_NE(while_op, nullptr);
+  EXPECT_EQ(while_op->getOperand(0).getType(),
+            mlir::RankedTensorType::get({}, i32));
+
+  if (param.expected_static_bound.has_value()) {
+    mlir::stablehlo::CompareOp cond_cmp = nullptr;
+    while_op.getCond().front().walk(
+        [&](mlir::stablehlo::CompareOp op) { cond_cmp = op; });
+    ASSERT_NE(cond_cmp, nullptr);
+    auto bound_const =
+        cond_cmp.getRhs().getDefiningOp<mlir::stablehlo::ConstantOp>();
+    ASSERT_NE(bound_const, nullptr);
+    const auto bound_attr =
+        mlir::cast<mlir::DenseElementsAttr>(bound_const.getValue());
+    EXPECT_EQ(bound_attr.getSplatValue<int32_t>(),
+              *param.expected_static_bound);
+  }
+}
+
+constexpr int64_t kInt32MaxDim = std::numeric_limits<int32_t>::max();
+constexpr int64_t kAboveInt32MaxDim = kInt32MaxDim + 1;
+
+INSTANTIATE_TEST_SUITE_P(
+    ScanDimLimits, ScanBuilderDimLimitTest,
+    testing::Values(
+        ScanDimLimitCase{
+            .name = "StaticScanDimAtInt32Max",
+            .shape = {kInt32MaxDim, 2},
+            .bound_dims = {},
+            .dim = 0,
+            .expected_static_bound = std::numeric_limits<int32_t>::max(),
+        },
+        ScanDimLimitCase{
+            .name = "BoundedDynamicScanDimAboveInt32Max",
+            .shape = {kAboveInt32MaxDim, 2},
+            .bound_dims = {0},
+            .dim = 0,
+            .expected_static_bound = std::nullopt,
+        },
+        ScanDimLimitCase{
+            .name = "LargeNonScanDim",
+            .shape = {2, kAboveInt32MaxDim},
+            .bound_dims = {},
+            .dim = 0,
+            .expected_static_bound = std::nullopt,
+        }),
+    [](const testing::TestParamInfo<ScanDimLimitCase>& info) {
+      return info.param.name;
+    });
+
+TEST_F(ScanBuilderTestBase, StaticScanDimAboveInt32MaxReturnsNotImplemented) {
+  mlir::func::FunctionBuilder fb(module_builder(), "main");
+  const mlir::Type i32 = op_builder().getI32Type();
+
+  mlir::MlirOp input = mlir::func::Argument(
+      fb, mlir::RankedTensorType::get({kAboveInt32MaxDim, 2}, i32));
+  mlir::MlirOp dynamic_input = CreateBoundedTensorArg(
+      fb, {kAboveInt32MaxDim, 2}, /*bound_dims=*/{0}, i32);
+  mlir::MlirOp carry =
+      mlir::func::Argument(fb, mlir::RankedTensorType::get({1, 2}, i32));
+  mlir::MlirOp output = mlir::func::Argument(
+      fb, mlir::RankedTensorType::get({kAboveInt32MaxDim, 2}, i32));
+
+  const auto expect_not_implemented = StatusIs(
+      error::kPythonNotImplementedError,
+      HasSubstr("expected scan dimension size to be <= 2147483647, got "
+                "2147483648"));
+  for (const bool is_associative : {false, true}) {
+    const ScanOptions options{.is_associative = is_associative};
+    EXPECT_THAT(BuildScanShlo(fb, input, /*dim=*/0, {carry}, {output},
+                              CreateAddBodyBuilder(), options),
+                expect_not_implemented);
+    EXPECT_THAT(
+        BuildScanShlo(fb, {input}, /*dim=*/0, /*num_scan_inputs=*/1, {carry},
+                      {output}, CreateMultiAddBodyBuilder(), options),
+        expect_not_implemented);
+    EXPECT_THAT(BuildScanShlo(fb, {dynamic_input, input}, /*dim=*/0,
+                              /*num_scan_inputs=*/2, {carry}, {output},
+                              CreateMultiAddBodyBuilder(), options),
+                expect_not_implemented);
+  }
 }
 
 }  // namespace

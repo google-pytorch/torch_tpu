@@ -878,8 +878,15 @@ def _probe_accelerator_callable(
         and hasattr(res, "__enter__")
         and hasattr(res, "__exit__")
     ):
-      with res:
-        pass
+      # PyTorch 2.12 added torch._C._acceleratorGraph; graphs must be captured
+      # on a non-default stream.
+      accelerator_graph = getattr(torch._C, "_acceleratorGraph", None)
+      if accelerator_graph is not None and isinstance(res, accelerator_graph):
+        with torch.Stream(), res:
+          pass
+      else:
+        with res:
+          pass
     return res
 
   supported = True
