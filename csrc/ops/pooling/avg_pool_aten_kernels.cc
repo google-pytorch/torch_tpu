@@ -616,6 +616,9 @@ absl::StatusOr<at::Tensor> BuildAvgPoolOutNd(
     std::optional<int64_t> divisor_override, at::Tensor& out,
     int64_t spatial_dim_count, OpParamCacheKeys param_keys,
     SpatialDimMode spatial_dim_mode) {
+  TT_RET_CHECK(!divisor_override.has_value() || divisor_override.value() != 0,
+               error::kInvalidArgument)
+      << "expected divisor_override to be non-zero, got 0";
   TT_ASSIGN_OR_RETURN(
       const Dimensions output_size,
       GetPoolingOutputSize(self.sizes(), kernel_size, stride, padding,
@@ -648,8 +651,13 @@ absl::StatusOr<at::Tensor> BuildAvgPoolBackwardGradInputNd(
     std::optional<int64_t> divisor_override, at::Tensor& grad_input,
     int64_t spatial_dim_count, OpParamCacheKeys param_keys,
     SpatialDimMode spatial_dim_mode) {
-  TT_RETURN_IF_ERROR(ValidatePoolingParams(
-      spatial_dim_count, kernel_size, stride, padding, at::IntArrayRef({1})));
+  TT_RET_CHECK(!divisor_override.has_value() || divisor_override.value() != 0,
+               error::kInvalidArgument)
+      << "expected divisor_override to be non-zero, got 0";
+  TT_RETURN_IF_ERROR(GetPoolingOutputSize(self.sizes(), kernel_size, stride,
+                                          padding, at::IntArrayRef({1}),
+                                          ceil_mode, spatial_dim_count)
+                         .status());
   TT_RETURN_IF_ERROR(ValidateOutDtype(grad_input, self.scalar_type(),
                                       /*allow_out_dtype_cast=*/false));
   if (spatial_dim_mode == SpatialDimMode::kRequireStatic) {
