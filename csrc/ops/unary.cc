@@ -201,6 +201,18 @@ absl::StatusOr<mlir::MlirOp> BuildAbsShlo(mlir::MlirOp input) {
     return mlir::stablehlo::ConvertElementType(res, base_type);
   }
 
+  if (element_type.isF64()) {
+    // XLA:TPU's DF64 rewriter lowers `abs` as `select(hi < 0.0f, neg(x), x)`,
+    // which leaves `-0.0` with a negative `hi` limb (`-0.0f`). Normalize zero
+    // to `+0.0` explicitly so downstream sign-sensitive f64 ops (such as `pow`)
+    // see `+0.0`.
+    mlir::MlirOp pos_zero = MakeConstantLike(input, 0.0);
+    mlir::MlirOp is_zero =
+        stablehlo::Compare(input, pos_zero, stablehlo::ComparisonDirection::EQ);
+    mlir::MlirOp abs_input = stablehlo::Abs(input);
+    return stablehlo::Select(is_zero, pos_zero, abs_input);
+  }
+
   auto res = mlir::stablehlo::Abs(input);
 
   return res;
