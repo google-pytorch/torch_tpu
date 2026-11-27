@@ -86,10 +86,9 @@ namespace torch_tpu {
 //      All effective index tensors are broadcast against each other using
 //      NumPy-style broadcasting rules. This results in a common shape 'B'.
 //      -  If the shapes are not mutually broadcastable, an error is raised
-//      -  Index tensors can index non-contiguously in 'self'. In that case,
-//         they are made contiguous by permuting 'self'. With permuting, index
-//         tensors become contiguous in 'self' and move to the beginning of the
-//         'self' tensor.
+//      -  Index tensors can index non-contiguously in 'self'. Non-contiguous
+//         indexed dimensions are lowered directly via stablehlo.scatter
+//         without permuting 'self'.
 //
 // II.  Indexed Dimensions:
 //      These are the dimensions in the 'self' tensor that the indices tensor
@@ -103,24 +102,26 @@ namespace torch_tpu {
 //      the indices. In above example, Unindexed dims = {0, 3}.
 //
 // IV.  Shape of the Indexed View (S_view):
-//      The shape of the view into 'self' that is being written to is
-//      constructed by concatenating:
-//.     a) The sizes of unindexed dimensions of 'self' before indexing taken
-//         in their original ascending order. This forms the slice shape before
-//         indexing (S_before). This can be empty if indexing starts from
-//         dimension 0 of 'self'.
-//      a) The index broadcast shape 'B'.
-//      b) The sizes of the unindexed dimensions of 'self' after indexing taken
-//         in their original ascending order. This forms the slice shape after
-//         indexing (S_after). This can be empty if indexing ends at the last
-//         dimension of 'self'.
+//      -  When indexed dimensions are contiguous, S_view = (S_before, B,
+//         S_after), formed by concatenating:
+//         a) The sizes of unindexed dimensions of 'self' before indexing in
+//            their original ascending order (S_before). Empty if indexing
+//            starts at dimension 0 of 'self'.
+//         b) The index broadcast shape 'B'.
+//         c) The sizes of unindexed dimensions of 'self' after indexing in
+//            their original ascending order (S_after). Empty if indexing ends
+//            at the last dimension of 'self'.
+//      -  When indexed dimensions are non-contiguous, PyTorch places 'B' at the
+//         front followed by all unindexed dimensions of 'self' in their
+//         original ascending order (S_unindexed): S_view = (B, S_unindexed).
 //
-//      The shape S_view = (S_before, B, S_after)
-//
-//      Example1: self.shape=(D0, D1, D2, D3), Indexed dims={1, 2}. B=(B0, B1).
-//               Unindexed dims={0, 3}. S_view = (D0, B0, B1, D3).
-//      Example2: self.shape=(D0, D1, D2, D3), Indexed dims={1, 2}. B=(B0,).
-//               Unindexed dims={0, 3}. S_view = (D0, B0, D3).
+//      Example1 (contiguous): self.shape=(D0, D1, D2, D3), Indexed dims={1, 2},
+//               B=(B0, B1). Unindexed dims={0, 3}. S_view = (D0, B0, B1, D3).
+//      Example2 (contiguous): self.shape=(D0, D1, D2, D3), Indexed dims={1, 2},
+//               B=(B0,). Unindexed dims={0, 3}. S_view = (D0, B0, D3).
+//      Example3 (non-contiguous): self.shape=(D0, D1, D2, D3),
+//               Indexed dims={1, 3}, B=(B0, B1). Unindexed dims={0, 2}.
+//               S_view = (B0, B1, D0, D2).
 //
 // V.   'values' Tensor Broadcasting:
 //      The 'values' tensor must be broadcastable to the shape S_view, otherwise
