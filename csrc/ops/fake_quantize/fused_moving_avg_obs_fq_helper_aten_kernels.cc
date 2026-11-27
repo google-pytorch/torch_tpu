@@ -26,6 +26,7 @@
 
 #include "ATen/core/ATen_fwd.h"
 #include "ATen/core/TensorBody.h"
+#include "absl/algorithm/container.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "c10/core/ScalarType.h"
@@ -78,6 +79,40 @@ absl::StatusOr<int64_t> ValidateFusedMovingAvgObsFqInputs(
   return norm_ch_axis;
 }
 
+// Initializes running min/max to +/-inf when a reduced dimension is empty,
+// preserving any bounded dynamic channel dimension from `self_op`.
+std::array<mlir::MlirOp, 2> BuildUninitializedEmptyReductionStatsShlo(
+    mlir::MlirOp self_op, mlir::MlirOp running_min_op,
+    mlir::MlirOp running_max_op, int64_t norm_ch_axis,
+    bool per_row_fake_quant) {
+  if (per_row_fake_quant && GetTensorTypeOrDie(self_op).getRank() > 0) {
+    const mlir::stablehlo::DimensionInfo ch_dim =
+        GetDimensions(self_op)[norm_ch_axis];
+    if (ch_dim.boundOp.has_value()) {
+      mlir::MlirOp rmin_init = MakeConstant(
+          self_op.getBuilder(), std::numeric_limits<double>::infinity(),
+          mlir::RankedTensorType::get(
+              {ch_dim.size},
+              GetTensorTypeOrDie(running_min_op).getElementType()));
+      mlir::MlirOp rmax_init = MakeConstant(
+          self_op.getBuilder(), -std::numeric_limits<double>::infinity(),
+          mlir::RankedTensorType::get(
+              {ch_dim.size},
+              GetTensorTypeOrDie(running_max_op).getElementType()));
+      mlir::MlirOp bound_op(self_op.getBuilder(), *ch_dim.boundOp);
+      mlir::MlirOp ch_size =
+          mlir::stablehlo::GetDimensionSize(bound_op, ch_dim.boundOpDim);
+      rmin_init = mlir::stablehlo::SetDimensionSize(rmin_init, ch_size, 0);
+      rmax_init = mlir::stablehlo::SetDimensionSize(rmax_init, ch_size, 0);
+      return {rmin_init, rmax_init};
+    }
+  }
+  return {
+      MakeConstantLike(running_min_op, std::numeric_limits<double>::infinity()),
+      MakeConstantLike(running_max_op,
+                       -std::numeric_limits<double>::infinity())};
+}
+
 // Builds the StableHLO graph for updating running min and max using exponential
 // moving average when the scalar predicate is_observer_on is true.
 absl::StatusOr<std::array<mlir::MlirOp, 2>> BuildMinMaxObservationShlo(
@@ -91,6 +126,20 @@ absl::StatusOr<std::array<mlir::MlirOp, 2>> BuildMinMaxObservationShlo(
   const Dimensions reduce_dims = !per_row_fake_quant || rank == 0
                                      ? GetAllDimensions(self_op)
                                      : GetBatchDimensions(rank, norm_ch_axis);
+
+  // When any reduced dimension is empty, skip min/max observation so reducing
+  // over 0 elements cannot corrupt running statistics with +/-inf or NaN.
+  const bool has_empty_reduce_dim = absl::c_any_of(
+      reduce_dims,
+      [self_type](int64_t dim) { return self_type.getDimSize(dim) == 0; });
+  if (has_empty_reduce_dim) {
+    if (is_uninitialized_observer) {
+      return BuildUninitializedEmptyReductionStatsShlo(
+          self_op, running_min_op, running_max_op, norm_ch_axis,
+          per_row_fake_quant);
+    }
+    return std::array<mlir::MlirOp, 2>{running_min_op, running_max_op};
+  }
 
   // Compute min/max of the input tensor along the reduction dimensions.
   mlir::MlirOp curr_min = self_op;
