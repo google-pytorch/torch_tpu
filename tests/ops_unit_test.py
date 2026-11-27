@@ -18740,33 +18740,160 @@ class OpsUnitTest(TorchTpuVsCpuTestBase):
     self.assertEqual(tpu_out.cpu(), cpu_out, rtol=0, atol=0)
     self.assertEqual(tpu_mask.cpu(), cpu_mask)
 
-  def test_embedding_bag_max_indices(self):
-    """Tests that max_indices is computed correctly in _embedding_bag."""
-    weight = torch.tensor(
-        [[1.0, 5.0], [10.0, 2.0], [10.0, 8.0]], dtype=torch.float32
-    )
-    indices = torch.tensor([0, 1, 2], dtype=torch.long)
-    offsets = torch.tensor([0], dtype=torch.long)
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="vocab_row_indices",
+          weight_values=[
+              [0.0, 0.0],
+              [10.0, 1.0],
+              [2.0, 2.0],
+              [5.0, 20.0],
+              [8.0, 3.0],
+          ],
+          indices_values=[3, 1, 4],
+          offsets_values=[0],
+          include_last_offset=False,
+      ),
+      dict(
+          testcase_name="tie_breaking_smallest_position_wins",
+          weight_values=[
+              [0.0, 0.0],
+              [10.0, 1.0],
+              [2.0, 20.0],
+              [5.0, 20.0],
+              [10.0, 3.0],
+          ],
+          indices_values=[4, 1, 3, 2],
+          offsets_values=[0],
+          include_last_offset=False,
+      ),
+      dict(
+          testcase_name="include_last_offset_with_empty_bag",
+          weight_values=[
+              [0.0, 0.0],
+              [10.0, 1.0],
+              [2.0, 20.0],
+              [5.0, 20.0],
+              [10.0, 3.0],
+          ],
+          indices_values=[4, 1, 3, 2],
+          offsets_values=[0, 2, 2, 4],
+          include_last_offset=True,
+      ),
+  )
+  def test_embedding_bag_max_indices(
+      self,
+      weight_values,
+      indices_values,
+      offsets_values,
+      include_last_offset,
+  ):
+    """Tests that max_indices stores vocabulary row indices in _embedding_bag."""
+    weight = torch.tensor(weight_values, dtype=torch.float32)
+    indices = torch.tensor(indices_values, dtype=torch.long)
+    offsets = torch.tensor(offsets_values, dtype=torch.long)
 
     def test_fn(device):
-      # returns output, grad_input, grad_weight, max_indices
       output, _, _, max_indices = torch.ops.aten._embedding_bag(
-          weight.to(device), indices.to(device), offsets.to(device), mode=2
-      )
-
-      expected_output = torch.tensor([[10.0, 8.0]])
-      expected_max_indices = torch.tensor([[1, 2]], dtype=torch.long)
-      self.assert_close(
-          golden_result=expected_output.cpu(),
-          torch_tpu_result=output.cpu(),
-      )
-      self.assert_close(
-          golden_result=expected_max_indices.cpu(),
-          torch_tpu_result=max_indices.cpu(),
+          weight.to(device),
+          indices.to(device),
+          offsets.to(device),
+          mode=2,
+          include_last_offset=include_last_offset,
       )
       return output, max_indices
 
     self.assert_close_tpu_vs_cpu(test_fn)
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="neg_inf_preserved",
+          weight_values=[[-float("inf"), 1.0], [-2.0, 3.0]],
+          indices_values=[0],
+          offsets_values=[0],
+          padding_idx=-1,
+      ),
+      dict(
+          testcase_name="nan_second_ignored",
+          weight_values=[[float("nan"), 1.0], [2.0, 3.0]],
+          indices_values=[1, 0],
+          offsets_values=[0],
+          padding_idx=-1,
+      ),
+      dict(
+          testcase_name="nan_first_propagates",
+          weight_values=[[float("nan"), 1.0], [2.0, 3.0]],
+          indices_values=[0, 1],
+          offsets_values=[0],
+          padding_idx=-1,
+      ),
+      dict(
+          testcase_name="padding_before_neg_inf",
+          weight_values=[[99.0, 99.0], [-float("inf"), 2.0]],
+          indices_values=[0, 1],
+          offsets_values=[0],
+          padding_idx=0,
+      ),
+      dict(
+          testcase_name="padding_before_nan",
+          weight_values=[[99.0, 99.0], [float("nan"), 2.0], [1.0, 3.0]],
+          indices_values=[0, 1, 2],
+          offsets_values=[0],
+          padding_idx=0,
+      ),
+      dict(
+          testcase_name="all_padding_bag_after_nan",
+          weight_values=[[99.0, 99.0], [float("nan"), 2.0], [1.0, 3.0]],
+          indices_values=[1, 0, 0],
+          offsets_values=[0, 1],
+          padding_idx=0,
+      ),
+  )
+  def test_embedding_bag_max_neg_inf_and_nan(
+      self,
+      weight_values,
+      indices_values,
+      offsets_values,
+      padding_idx,
+  ):
+    """Tests -inf preservation, NaN ordering, and padding_idx in mode=max."""
+    weight_init = torch.tensor(weight_values, dtype=torch.float32)
+    indices = torch.tensor(indices_values, dtype=torch.long)
+    offsets = torch.tensor(offsets_values, dtype=torch.long)
+
+    def run(device):
+      weight = weight_init.detach().clone().to(device).requires_grad_(True)
+      output, _, _, max_indices = torch.ops.aten._embedding_bag(
+          weight,
+          indices.to(device),
+          offsets.to(device),
+          mode=2,
+          padding_idx=padding_idx,
+      )
+      output.sum().backward()
+      return output, max_indices, weight.grad
+
+    self.assert_close_tpu_vs_cpu(run)
+
+  def test_embedding_bag_max_scale_grad_by_freq_ignored(self):
+    """Tests that mode=max ignores scale_grad_by_freq in backward."""
+    weight_init = torch.tensor([[1.0, 2.0], [5.0, 6.0], [3.0, 4.0]])
+    indices = torch.tensor([1, 1, 2], dtype=torch.long)
+    offsets = torch.tensor([0, 2], dtype=torch.long)
+
+    def run(device):
+      weight = weight_init.detach().clone().to(device).requires_grad_(True)
+      output, _, _, _ = torch.ops.aten._embedding_bag(
+          weight,
+          indices.to(device),
+          offsets.to(device),
+          scale_grad_by_freq=True,
+          mode=2,
+      )
+      output.sum().backward()
+      return output, weight.grad
+
+    self.assert_close_tpu_vs_cpu(run)
 
   @parameterized.named_parameters(
       dict(
