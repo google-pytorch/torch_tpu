@@ -24489,6 +24489,126 @@ Note: this function is intended to be used with the output produced by torch.lin
       t = torch.tensor([1 + 1j, 2 + 2j], device=et.device())
       torch.threshold(t, 0.5, 0.0)
 
+  def test_threshold_invalid_out_and_scalars(self):
+    x_f32 = torch.tensor([1.0, 2.0], dtype=torch.float32, device=et.device())
+    out_i32 = torch.empty(2, dtype=torch.int32, device=et.device())
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""threshold(): result type float32 can't be cast to the desired output type int32""",
+        gpu="""result type Float can't be cast to the desired output type Int""",
+    ):
+      torch.threshold(x_f32, 0.5, 0.0, out=out_i32)
+
+    out_cpu = torch.empty(2, dtype=torch.float32, device="cpu")
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""threshold(): expected out tensor to be on tpu, got cpu""",
+        gpu="""Expected all tensors to be on the same device, but found at least two devices, cuda:0 and cpu!""",
+    ):
+      torch.threshold(x_f32, 0.5, 0.0, out=out_cpu)
+
+    x_i8 = torch.tensor([1, 2], dtype=torch.int8, device=et.device())
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""threshold(): expected threshold to be representable as int8, got 1000""",
+        gpu="""value cannot be converted to type int8_t without overflow""",
+    ):
+      torch.threshold(x_i8, 1000, 0)
+
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""threshold(): expected value to be representable as int8, got 1000""",
+        gpu="""value cannot be converted to type int8_t without overflow""",
+    ):
+      torch.threshold(x_i8, 0, 1000)
+
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""threshold_backward(): expected threshold to be representable as int8, got 1000""",
+        gpu="""value cannot be converted to type int8_t without overflow""",
+    ):
+      torch.ops.aten.threshold_backward(x_i8, x_i8, 1000)
+
+    grad = torch.tensor([1.0, 2.0], dtype=torch.float32, device=et.device())
+    grad_in_i32 = torch.empty(2, dtype=torch.int32, device=et.device())
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""threshold_backward(): result type float32 can't be cast to the desired output type int32""",
+        gpu="""result type Float can't be cast to the desired output type Int""",
+    ):
+      torch.ops.aten.threshold_backward.grad_input(
+          grad, x_f32, 0.5, grad_input=grad_in_i32
+      )
+
+    grad_in_cpu = torch.empty(2, dtype=torch.float32, device="cpu")
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""threshold_backward(): expected grad_input tensor to be on tpu, got cpu""",
+        gpu="""Expected all tensors to be on the same device, but got grad_output is on cuda:0, different from other tensors on cpu (when checking argument in method wrapper_CUDA_threshold_backward_out_grad_input)""",
+    ):
+      torch.ops.aten.threshold_backward.grad_input(
+          grad, x_f32, 0.5, grad_input=grad_in_cpu
+      )
+
+  def test_threshold_backward_grad_input_broadcast_alias(self):
+    grad_small = torch.ones((2, 1), dtype=torch.float32, device=et.device())
+    self_large = torch.ones((2, 3), dtype=torch.float32, device=et.device())
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""threshold_backward(): output with shape [2, 1] doesn't match the broadcast shape of the tensor being operated on in-place, which has shape [2, 3]""",
+        gpu="""output with shape [2, 1] doesn't match the broadcast shape [2, 3]""",
+    ):
+      torch.ops.aten.threshold_backward.grad_input(
+          grad_small, self_large, 0.5, grad_input=grad_small
+      )
+    self.assertEqual(grad_small.shape, (2, 1))
+
+    grad_large = torch.ones((2, 3), dtype=torch.float32, device=et.device())
+    self_small = torch.ones((2, 1), dtype=torch.float32, device=et.device())
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""threshold_backward(): output with shape [2, 1] doesn't match the broadcast shape of the tensor being operated on in-place, which has shape [2, 3]""",
+        gpu="""output with shape [2, 1] doesn't match the broadcast shape [2, 3]""",
+    ):
+      torch.ops.aten.threshold_backward.grad_input(
+          grad_large, self_small, 0.5, grad_input=self_small
+      )
+    self.assertEqual(self_small.shape, (2, 1))
+
+  def test_threshold_float8_e4m3fn_not_implemented(self):
+    fp8 = torch.empty((2, 2), dtype=torch.float8_e4m3fn, device=et.device())
+    f32 = torch.ones((2, 2), dtype=torch.float32, device=et.device())
+
+    with et.assert_raises_message(
+        NotImplementedError,
+        tpu="""threshold(): not implemented for float8_e4m3fn""",
+        gpu=""""threshold_cuda" not implemented for 'Float8_e4m3fn'""",
+    ):
+      torch.threshold(fp8, 0.5, 0.0)
+
+    with et.assert_raises_message(
+        NotImplementedError,
+        tpu="""threshold(): not implemented for float8_e4m3fn""",
+        gpu=""""threshold_cuda" not implemented for 'Float8_e4m3fn'""",
+    ):
+      torch.threshold(f32, 0.5, 0.0, out=fp8)
+
+    with et.assert_raises_message(
+        NotImplementedError,
+        tpu="""threshold_backward(): not implemented for float8_e4m3fn""",
+        gpu=""""threshold_cuda" not implemented for 'Float8_e4m3fn'""",
+    ):
+      torch.ops.aten.threshold_backward(fp8, fp8, 0.5)
+
+    with et.assert_raises_message(
+        NotImplementedError,
+        tpu="""threshold_backward(): not implemented for float8_e4m3fn""",
+        gpu=""""threshold_cuda" not implemented for 'Float8_e4m3fn'""",
+    ):
+      torch.ops.aten.threshold_backward.grad_input(
+          f32, f32, 0.5, grad_input=fp8
+      )
+
   def test_aminmax_invalid_output_device(self):
     tensor = torch.ones(5, device=et.device(), dtype=torch.float32)
     out = _get_aminmax_outputs(torch.aminmax, device="cpu", dtype=torch.float32)
@@ -24759,6 +24879,17 @@ Note: this function is intended to be used with the output produced by torch.lin
           False,
           [True, True],
       )
+
+  def test_threshold_backward_unsupported_dtype_bool(self):
+    grad_output = torch.tensor([True, False], device=et.device())
+    self_tensor = torch.tensor([True, False], device=et.device())
+
+    with et.assert_raises_message(
+        NotImplementedError,
+        tpu="""threshold_backward(): expected the input dtype to be non-bool and non-complex, got bool""",
+        gpu=""""threshold_cuda" not implemented for 'Bool'""",
+    ):
+      torch.ops.aten.threshold_backward(grad_output, self_tensor, 0.5)
 
   def test_threshold_backward_unsupported_dtype_complex(self):
     grad_output = torch.ones(2, device=et.device())

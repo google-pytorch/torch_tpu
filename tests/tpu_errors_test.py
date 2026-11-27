@@ -2422,17 +2422,6 @@ Please use clone() or contiguous() to copy the tensor before writing""",
     ):
       t.resize_((1, 2, 3, 4), memory_format=torch.channels_last)
 
-  @et.why_tpu_only("TODO: make the behavior consistent between TPU and CPU.")
-  def test_threshold_backward_unsupported_dtype_bool(self):
-    grad_output = torch.ones(2, device=et.device())
-    self_tensor = torch.tensor([True, False], device=et.device())
-
-    with et.assert_raises_message(
-        NotImplementedError,
-        tpu="""threshold_backward(): expected the input dtype to be non-bool and non-complex, got bool""",
-    ):
-      torch.ops.aten.threshold_backward(grad_output, self_tensor, 0.5)
-
   @et.why_tpu_only("TODO: investigate why this is TPU-only.")
   def test_set_dimension_logical_size_size_not_0d(self):
     inp = torch.ones(2, 2, device=et.device())
