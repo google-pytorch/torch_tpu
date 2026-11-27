@@ -210,18 +210,17 @@ absl::StatusOr<mlir::MlirOp> BuildRmsNormDgamma(
 absl::StatusOr<mlir::MlirOp> BuildRmsNormDx(
     mlir::MlirBuilder& builder, mlir::MlirOp dy_f32, mlir::MlirOp x_hat,
     mlir::MlirOp rstd_f32_bcast, std::optional<mlir::MlirOp> weight,
-    at::IntArrayRef normalized_shape, mlir::RankedTensorType compute_x_type,
-    mlir::FloatType compute_float_type, mlir::Type orig_elem_type,
-    const Dimensions& norm_dims, const Dimensions& batch_dims,
-    mlir::MlirOp zero) {
+    at::IntArrayRef normalized_shape, mlir::FloatType compute_float_type,
+    mlir::Type orig_elem_type, const Dimensions& norm_dims,
+    const Dimensions& batch_dims, mlir::MlirOp zero) {
   mlir::MlirOp dy_gamma_f32 = dy_f32;
   if (weight.has_value()) {
     mlir::MlirOp weight_f32 =
         (GetTensorTypeOrDie(*weight).getElementType() != compute_float_type)
             ? mlir::stablehlo::ConvertElementType(*weight, compute_float_type)
             : *weight;
-    mlir::MlirOp gamma_bcast =
-        mlir::stablehlo::BroadcastInDim(compute_x_type, weight_f32, norm_dims);
+    TT_ASSIGN_OR_RETURN(mlir::MlirOp gamma_bcast,
+                        BroadcastIfNeeded(weight_f32, x_hat, norm_dims));
     dy_gamma_f32 = mlir::stablehlo::Mul(dy_f32, gamma_bcast);
   }
 
@@ -239,8 +238,9 @@ absl::StatusOr<mlir::MlirOp> BuildRmsNormDx(
       MakeConstantLike(sum_dy_gamma_times_x_hat, 1.0 / static_cast<double>(n));
   mlir::MlirOp reduced_grad_factor =
       mlir::stablehlo::Mul(sum_dy_gamma_times_x_hat, inv_n);
-  mlir::MlirOp reduced_grad_factor_bcast = mlir::stablehlo::BroadcastInDim(
-      compute_x_type, reduced_grad_factor, batch_dims);
+  TT_ASSIGN_OR_RETURN(
+      mlir::MlirOp reduced_grad_factor_bcast,
+      BroadcastIfNeeded(reduced_grad_factor, x_hat, batch_dims));
 
   mlir::MlirOp x_hat_times_grad_factor =
       mlir::stablehlo::Mul(x_hat, reduced_grad_factor_bcast);
@@ -331,10 +331,8 @@ absl::StatusOr<RmsNormBackwardShloResults> BuildRmsNormBackwardShlo(
       (GetTensorTypeOrDie(rstd).getElementType() != compute_float_type)
           ? mlir::stablehlo::ConvertElementType(rstd, compute_float_type)
           : rstd;
-  const auto compute_x_type =
-      mlir::RankedTensorType::get(x_type.getShape(), compute_float_type);
-  mlir::MlirOp rstd_f32_bcast =
-      mlir::stablehlo::BroadcastInDim(compute_x_type, rstd_f32, all_dims);
+  TT_ASSIGN_OR_RETURN(mlir::MlirOp rstd_f32_bcast,
+                      BroadcastIfNeeded(rstd_f32, x_f32, all_dims));
 
   // x_hat = x * rstd in compute_float_type (F32).
   // Exactly matches forward pass Mul(compute_input, rstd_broadcasted) for XLA
@@ -362,8 +360,8 @@ absl::StatusOr<RmsNormBackwardShloResults> BuildRmsNormBackwardShlo(
   if (output_mask[0]) {
     TT_ASSIGN_OR_RETURN(
         dx, BuildRmsNormDx(builder, dy_f32, x_hat, rstd_f32_bcast, weight,
-                           normalized_shape, compute_x_type, compute_float_type,
-                           orig_elem_type, norm_dims, batch_dims, zero));
+                           normalized_shape, compute_float_type, orig_elem_type,
+                           norm_dims, batch_dims, zero));
   } else {
     TT_ASSIGN_OR_RETURN(dx, MakeZeroSizedTensor(builder, orig_elem_type));
   }
