@@ -581,10 +581,12 @@ ACCURACY_OVERRIDES_VS_GPU = {
         torch.float32: {"rtol": 4.2e-1, "atol": 4.6e-1},
     },
     "nn.functional.conv3d": {
+        torch.bfloat16: {"atol": 1.9e-2},
         torch.float16: {"rtol": 6.5e-1, "atol": 6.6e-1},
         torch.float32: {"rtol": 5e-1, "atol": 7e-1},
     },
     "nn.functional.conv_transpose1d": {
+        torch.bfloat16: {"atol": 8.3e-3},
         torch.float16: {"rtol": 6.7e-2, "atol": 1.6e-1},
         torch.float32: {"rtol": 7.1e-2, "atol": 2.1e-1},
     },
@@ -1340,8 +1342,12 @@ ACCURACY_OVERRIDES_GRAD_VS_GPU: dict[
             torch.float16: {"atol": 1.4e-3},
         },
         "nn.functional.conv3d": {
+            torch.bfloat16: {"atol": 1e-5},  # Keep PyTorch default for grad.
             torch.float16: {"rtol": 3.9e-2, "atol": 6.6e-2},
             torch.float32: {"rtol": 4.5e-2, "atol": 8.8e-2},
+        },
+        "nn.functional.conv_transpose1d": {
+            torch.bfloat16: {"atol": 1e-5},  # Keep PyTorch default for grad.
         },
         "nn.functional.conv_transpose3d": {
             torch.float16: {"rtol": 5e-2, "atol": 5.6e-2},
