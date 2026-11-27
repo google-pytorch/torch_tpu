@@ -1404,12 +1404,14 @@ TORCH_LIBRARY(tpu, m) {
       "_flex_attention_bwd_dkv(Tensor q, Tensor k, Tensor v, Tensor grad_out, "
       "Tensor lse, Tensor di, Tensor q_num_blocks, Tensor q_indices, "
       "int mask_batch, int mask_heads, int q_block, int kv_block, "
-      "float scale, str mask_mod_mlir) -> (Tensor, Tensor)");
+      "float scale, str score_mod_mlir, str mask_mod_mlir, "
+      "str score_mod_vjp_mlir) -> (Tensor, Tensor)");
   m.def(
       "_flex_attention_bwd_dq(Tensor q, Tensor k, Tensor v, Tensor grad_out, "
       "Tensor lse, Tensor di, Tensor kv_num_blocks, Tensor kv_indices, "
       "int mask_batch, int mask_heads, int q_block, int kv_block, "
-      "float scale, str mask_mod_mlir) -> Tensor");
+      "float scale, str score_mod_mlir, str mask_mod_mlir, "
+      "str score_mod_vjp_mlir) -> Tensor");
   m.def(
       "_flex_attention_fwd(Tensor q, Tensor k, Tensor v, "
       "Tensor kv_num_blocks, Tensor kv_indices, int mask_batch, "

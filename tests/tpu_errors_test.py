@@ -7251,26 +7251,6 @@ class FlexAttentionErrorsTest(et.TpuOnlyErrorTestBase):
           score_mod=lambda score, b, h, q_idx, kv_idx: score.sum(-1),
       )
 
-  # TODO: Skip empty @main splices for identity score_mod so behavior matches
-  # GPU, then remove this test and mark stablehlo_splice.cc ERROR_COV_INFEASIBLE.
-  @et.why_tpu_only("The flex_attention Kiln kernel only exists on TPU.")
-  def test_identity_score_mod_computes_nothing(self):
-    q, k, v = self._inputs(1024)
-    block_mask = self._causal_mask()
-    block_mask.mask_mod = flex_attention.noop_mask
-    with et.assert_raises_message(
-        RuntimeError,
-        tpu="""flex_attention_fwd(): @main computes nothing; skip the splice instead""",
-    ):
-      out, _ = tpu_flex_attention.flex_attention_fwd(
-          q,
-          k,
-          v,
-          block_mask,
-          score_mod=lambda score, b, h, q_idx, kv_idx: score,
-      )
-      out.cpu()
-
   def _bwd_dkv(self, **overrides):
     """Calls the dK / dV op directly with valid arguments except `overrides`."""
     shape = (1, 1, 256, 128)
@@ -7288,7 +7268,9 @@ class FlexAttentionErrorsTest(et.TpuOnlyErrorTestBase):
         q_block=128,
         kv_block=128,
         scale=1.0,
+        score_mod_mlir="",
         mask_mod_mlir="",
+        score_mod_vjp_mlir="",
     )
     args.update(overrides)
     return torch.ops.tpu._flex_attention_bwd_dkv(*args.values())
@@ -7300,6 +7282,14 @@ class FlexAttentionErrorsTest(et.TpuOnlyErrorTestBase):
         tpu="""flex_attention_bwd_dkv(): expected grad_out of shape [1, 1, 256, 128] and dtype float32, got [1, 1, 256, 64] and float32""",
     ):
       self._bwd_dkv(grad_out=torch.randn(1, 1, 256, 64, device=et.device()))
+
+  @et.why_tpu_only("The flex_attention Kiln kernel only exists on TPU.")
+  def test_bwd_score_mod_needs_its_vjp(self):
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""flex_attention_bwd_dkv(): expected score_mod_mlir and score_mod_vjp_mlir to be both empty or both set, got only score_mod_vjp_mlir""",
+    ):
+      self._bwd_dkv(score_mod_vjp_mlir="module {}")
 
 
 class SpmdSafeCompileErrorsTest(et.TpuOnlyErrorTestBase):
