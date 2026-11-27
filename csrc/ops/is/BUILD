@@ -25,8 +25,10 @@ torch_tpu_cc_library(
     hdrs = ["is_aten_kernels.h"],
     deps = [
         ":is",
+        "//csrc/common:aten_utils",
         "//csrc/common:cache_key",
         "//csrc/common:error_utils",
+        "//csrc/common:to_string",
         "//csrc/ops:op_names",
         "//csrc/ops:unary_aten_kernels",
         "//csrc/ops/macros:kernel",
@@ -44,6 +46,7 @@ torch_tpu_cc_library(
         "//csrc/ops:op_builder_utils",
         "@com_google_absl//absl/status:statusor",
         "@llvm-project//mlir:IR",
+        "@stablehlo//:stablehlo_ops",
         "@stablehlo//stablehlo/integrations/cpp/builder:attr_type_builder_util",
         "@stablehlo//stablehlo/integrations/cpp/builder:chlo_builder",
         "@stablehlo//stablehlo/integrations/cpp/builder:mlir_builder",

@@ -20,24 +20,13 @@
 #include "csrc/common/macro_utils.h"
 #include "csrc/ops/op_builder_utils.h"
 #include "mlir/IR/BuiltinTypes.h"
+#include "stablehlo/dialect/StablehloOps.h"
 #include "stablehlo/integrations/cpp/builder/AttrTypeBuilderUtil.h"
 #include "stablehlo/integrations/cpp/builder/ChloBuilder.h"
 #include "stablehlo/integrations/cpp/builder/MlirBuilder.h"
 #include "stablehlo/integrations/cpp/builder/StablehloBuilder.h"
 
 namespace torch_tpu {
-
-namespace {
-
-mlir::MlirOp IsNanImpl(mlir::MlirOp input_op) {
-  // Neither StableHLO nor CHLO has an IsNan op, but we can compose
-  // IsFinite and IsInf to check for NaN as !(is_finite || is_inf)
-  auto is_finite = mlir::stablehlo::IsFinite(input_op);
-  auto is_inf = mlir::chlo::IsInf(input_op);
-  auto is_not_nan = mlir::stablehlo::Or(is_finite, is_inf);
-  return mlir::stablehlo::Not(is_not_nan);
-}
-}  // namespace
 
 // Defines a function named FctName that calls FctCall on the input if it is a
 // float type, or returns a Boolean tensor with the same shape as the input
@@ -54,8 +43,19 @@ mlir::MlirOp IsNanImpl(mlir::MlirOp input_op) {
   }                                                                \
   TT_REQUIRE_SEMICOLON_
 
+absl::StatusOr<mlir::MlirOp> BuildIsNanShlo(mlir::MlirOp input_op) {
+  const mlir::RankedTensorType input_type =
+      ::torch_tpu::GetTensorTypeOrDie(input_op);
+  if (::torch_tpu::IsFloatType(input_type) ||
+      ::torch_tpu::IsComplexType(input_type)) {
+    return mlir::stablehlo::Compare(input_op, input_op,
+                                    mlir::stablehlo::ComparisonDirection::NE);
+  }
+  return ::torch_tpu::MakeConstantLike(input_op, false,
+                                       mlir::ElementType::PRED);
+}
+
 // go/keep-sorted start
-TT_FLOAT_IS_OP_BUILDER_(BuildIsNanShlo, IsNanImpl, false);
 TT_FLOAT_IS_OP_BUILDER_(BuildIsNegInfShlo, mlir::chlo::IsNegInf, false);
 TT_FLOAT_IS_OP_BUILDER_(BuildIsPosInfShlo, mlir::chlo::IsPosInf, false);
 // go/keep-sorted end
