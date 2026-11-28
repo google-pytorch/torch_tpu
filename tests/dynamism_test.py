@@ -2671,6 +2671,188 @@ class DynamismTest(seed_test_utils.RepeatableTest):
     utils.assert_close(a_dyn.cpu(), a_ref_cpu, rtol=1e-4, atol=1e-4)
     utils.assert_close(tau_dyn.cpu(), tau_ref_cpu, rtol=1e-4, atol=1e-4)
 
+  def test_group_norm_eager_dynamic_backward_partial_output_mask(self) -> None:
+    num_groups = 2
+    x_cpu = torch.randn(2, 4, dtype=torch.float32)
+    w_cpu = torch.randn(4, dtype=torch.float32)
+    b_cpu = torch.randn(4, dtype=torch.float32)
+    go_cpu = torch.randn(2, 4, dtype=torch.float32)
+
+    _, mean_cpu, rstd_cpu = torch.ops.aten.native_group_norm(
+        x_cpu, w_cpu, b_cpu, 2, 4, 1, num_groups, 1e-5
+    )
+    dx_cpu, dw_cpu, db_cpu = torch.ops.aten.native_group_norm_backward(
+        go_cpu,
+        x_cpu,
+        mean_cpu,
+        rstd_cpu,
+        w_cpu,
+        2,
+        4,
+        1,
+        num_groups,
+        [True, True, True],
+    )
+
+    x_tpu = x_cpu.to(self.device)
+    w_tpu = w_cpu.to(self.device)
+    go_tpu = go_cpu.to(self.device)
+    mean_tpu = mean_cpu.to(self.device)
+    rstd_tpu = rstd_cpu.to(self.device)
+    dynamism.mark_dynamic(x_tpu, 0, 2, 4)
+    dynamism.mark_dynamic(go_tpu, 0, 2, 4)
+    dynamism.mark_dynamic(mean_tpu, 0, 2, 4)
+    dynamism.mark_dynamic(rstd_tpu, 0, 2, 4)
+
+    dx_only, dw_none, db_none = torch.ops.aten.native_group_norm_backward(
+        go_tpu,
+        x_tpu,
+        mean_tpu,
+        rstd_tpu,
+        w_tpu,
+        2,
+        4,
+        1,
+        num_groups,
+        [True, False, False],
+    )
+    utils.assert_close(dx_only.cpu(), dx_cpu)
+    self.assertIsNone(dw_none)
+    self.assertIsNone(db_none)
+
+    dx_none, dw_only, db_only = torch.ops.aten.native_group_norm_backward(
+        go_tpu,
+        x_tpu,
+        mean_tpu,
+        rstd_tpu,
+        w_tpu,
+        2,
+        4,
+        1,
+        num_groups,
+        [False, True, True],
+    )
+    self.assertIsNone(dx_none)
+    utils.assert_close(dw_only.cpu(), dw_cpu)
+    utils.assert_close(db_only.cpu(), db_cpu)
+
+  def test_group_norm_eager_dynamic_backward_mixed_dtype(self) -> None:
+    num_groups = 2
+    x_cpu = torch.randn(2, 4, 5, 3, dtype=torch.bfloat16)
+    w_cpu = torch.randn(4, dtype=torch.float32)
+    b_cpu = torch.randn(4, dtype=torch.float32)
+    go_cpu = torch.randn(2, 4, 5, 3, dtype=torch.bfloat16)
+
+    _, mean_cpu, rstd_cpu = torch.ops.aten.native_group_norm(
+        x_cpu, w_cpu, b_cpu, 2, 4, 15, num_groups, 1e-5
+    )
+    dx_cpu, dw_cpu, db_cpu = torch.ops.aten.native_group_norm_backward(
+        go_cpu,
+        x_cpu,
+        mean_cpu,
+        rstd_cpu,
+        w_cpu,
+        2,
+        4,
+        15,
+        num_groups,
+        [True, True, True],
+    )
+
+    x_tpu = x_cpu.to(self.device)
+    w_tpu = w_cpu.to(self.device)
+    go_tpu = go_cpu.to(self.device)
+    mean_tpu = mean_cpu.to(self.device)
+    rstd_tpu = rstd_cpu.to(self.device)
+    dynamism.mark_dynamic(x_tpu, 0, 2, 4)
+    dynamism.mark_dynamic(go_tpu, 0, 2, 4)
+    dynamism.mark_dynamic(mean_tpu, 0, 2, 4)
+    dynamism.mark_dynamic(rstd_tpu, 0, 2, 4)
+
+    dx_tpu, dw_tpu, db_tpu = torch.ops.aten.native_group_norm_backward(
+        go_tpu,
+        x_tpu,
+        mean_tpu,
+        rstd_tpu,
+        w_tpu,
+        2,
+        4,
+        15,
+        num_groups,
+        [True, True, True],
+    )
+    self.assertEqual(dx_tpu.dtype, x_tpu.dtype)
+    self.assertEqual(dw_tpu.dtype, w_tpu.dtype)
+    self.assertEqual(db_tpu.dtype, w_tpu.dtype)
+    utils.assert_close(dx_tpu.cpu(), dx_cpu, rtol=2e-2, atol=2e-2)
+    utils.assert_close(dw_tpu.cpu(), dw_cpu, rtol=2e-2, atol=2e-2)
+    utils.assert_close(db_tpu.cpu(), db_cpu, rtol=2e-2, atol=2e-2)
+
+  def test_group_norm_eager_dynamic_backward_empty_spatial(self) -> None:
+    num_groups = 2
+    x_tpu = torch.empty(2, 4, 0, dtype=torch.float32, device=self.device)
+    go_tpu = torch.empty(2, 4, 0, dtype=torch.float32, device=self.device)
+    mean_tpu = torch.zeros(
+        2, num_groups, dtype=torch.float32, device=self.device
+    )
+    rstd_tpu = torch.zeros(
+        2, num_groups, dtype=torch.float32, device=self.device
+    )
+    dynamism.mark_dynamic(x_tpu, 1, 2, 8)
+    dynamism.mark_dynamic(go_tpu, 1, 2, 8)
+
+    dx_tpu, dw_tpu, db_tpu = torch.ops.aten.native_group_norm_backward(
+        go_tpu,
+        x_tpu,
+        mean_tpu,
+        rstd_tpu,
+        None,
+        2,
+        4,
+        0,
+        num_groups,
+        [True, True, True],
+    )
+    self.assertEqual(dx_tpu.shape, torch.Size([2, 4, 0]))
+    self.assertEqual(dw_tpu.shape, torch.Size([4]))
+    self.assertEqual(db_tpu.shape, torch.Size([4]))
+    utils.assert_close(dw_tpu.cpu(), torch.zeros(4, dtype=torch.float32))
+    utils.assert_close(db_tpu.cpu(), torch.zeros(4, dtype=torch.float32))
+
+  def test_group_norm_eager_dynamic_forward_empty_batch(self) -> None:
+    x_tpu = torch.empty(0, 4, 3, 3, dtype=torch.float32, device=self.device)
+    w_tpu = torch.ones(4, dtype=torch.float32, device=self.device)
+    b_tpu = torch.zeros(4, dtype=torch.float32, device=self.device)
+    dynamism.mark_dynamic(w_tpu, 0, 2, 8)
+    dynamism.mark_dynamic(b_tpu, 0, 2, 8)
+
+    y_tpu, mean_tpu, rstd_tpu = torch.ops.aten.native_group_norm(
+        x_tpu, w_tpu, b_tpu, 0, 4, 9, 2, 1e-5
+    )
+    self.assertEqual(y_tpu.cpu().shape, torch.Size([0, 4, 3, 3]))
+    self.assertEqual(mean_tpu.cpu().shape, torch.Size([0, 2]))
+    self.assertEqual(rstd_tpu.cpu().shape, torch.Size([0, 2]))
+
+    out_y = torch.empty(0, dtype=torch.float32, device=self.device)
+    out_mean = torch.empty(0, dtype=torch.float32, device=self.device)
+    out_rstd = torch.empty(0, dtype=torch.float32, device=self.device)
+    torch.ops.aten.native_group_norm.out(
+        x_tpu,
+        w_tpu,
+        b_tpu,
+        0,
+        4,
+        9,
+        2,
+        1e-5,
+        out0=out_y,
+        out1=out_mean,
+        out2=out_rstd,
+    )
+    self.assertEqual(out_y.cpu().shape, torch.Size([0, 4, 3, 3]))
+    self.assertEqual(out_mean.cpu().shape, torch.Size([0, 2]))
+    self.assertEqual(out_rstd.cpu().shape, torch.Size([0, 2]))
+
 
 if __name__ == "__main__":
   absltest.main()
