@@ -696,8 +696,9 @@ DYNAMISM_DENY_LISTS: DenyList = {
         "scatter": {EAGER, COMPILE},
         # AtenSelectScatter checks static src shape against padded self slice.
         "select_scatter": {COMPILE, COMPILE_GRAD},
-        # Lowers via sort with %iota, which lacks XLA dynamic_padder support.
-        "topk": ALL_MODES,
+        # topk backward lowers via scatter, which fails MLIR function inlining
+        # on multi-dim bounded shapes.
+        "topk": {COMPILE_GRAD},
         # Calls getNumElements() and static scale checks on bounded operands.
         # torch._scaled_mm_v2 aborts the test process; torch._scaled_addmm
         # SWIZZLE_32_4_4 samples require static swizzled scale shapes (dynamic
@@ -790,6 +791,7 @@ DYNAMISM_DENY_LISTS: DenyList = {
         "squeeze": {COMPILE},
         "squeeze_copy": {COMPILE},
         "stack": {COMPILE},
+        "topk": {COMPILE},
         "transpose": {COMPILE},
         "tril": {COMPILE},
         "triu": {COMPILE},
@@ -830,10 +832,6 @@ DYNAMISM_DENY_LISTS: DenyList = {
         "erfinv": {COMPILE_GRAD},  # bfloat16 compiled backward tolerance
         "nn.functional.nll_loss": {COMPILE},
         "tanh": {COMPILE_GRAD},  # float16/bfloat16 compiled backward tolerance
-    },
-    "untriaged: materialization failure (negative dimension size)": {
-        # Aborts the test process.
-        "isin": ALL_MODES,
     },
     "untriaged: expected all dimensions to be static": {
         # TODO: b/449736443 - FFT ATen kernels enforce FFTValidateStaticShape.
