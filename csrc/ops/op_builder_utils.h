@@ -624,6 +624,23 @@ absl::StatusOr<mlir::MlirOp> Unsqueeze(mlir::MlirOp input, int64_t dim);
 absl::StatusOr<mlir::MlirOp> Squeeze(mlir::MlirOp input,
                                      absl::Span<const int64_t> dims);
 
+// Splits axis `dim` of `input` (of size or upper bound `D`) into two adjacent
+// axes `[outer_size, D / outer_size]`. Requires `0 <= dim < rank`,
+// `outer_size > 0`, and `D % outer_size == 0` (returns an error if `D` is not
+// divisible by `outer_size`). Preserves bounded dynamic dimensions on `input`,
+// including when `dim` itself is bounded dynamic (with runtime inner size
+// `GetDimensionSize(input, dim) / outer_size`).
+absl::StatusOr<mlir::MlirOp> SplitDim(mlir::MlirOp input, int64_t dim,
+                                      int64_t outer_size);
+
+// Merges inclusive adjacent axes `[start_dim, end_dim]` of `input` into a
+// single axis whose size is the product of their sizes. Requires
+// `0 <= start_dim <= end_dim < rank`. Preserves bounded dynamic dimensions on
+// `input`, including when one or more merged axes are bounded dynamic.
+[[nodiscard]] mlir::MlirOp MergeAdjacentDims(mlir::MlirOp input,
+                                             int64_t start_dim,
+                                             int64_t end_dim);
+
 // Flattens the input tensor to a single dimension.
 // Supports bounded dynamic flatten.
 mlir::MlirOp Flatten(mlir::MlirOp input);
