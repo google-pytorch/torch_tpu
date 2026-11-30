@@ -14904,13 +14904,6 @@ class OpsUnitTest(TorchTpuVsCpuTestBase):
   )
   def test_linalg_cross(self, shape_and_dim, dtype):
     shape, dim = shape_and_dim
-    if shape == (4, 3) and dim == -1 and dtype == torch.complex128:
-      # TODO(b/589559770): Re-enable once XLA:TPU complex128 concatenate
-      # layout assignment regression is fixed.
-      self.skipTest(
-          "Temporarily skipped due to XLA:TPU complex128 concatenate layout "
-          "regression (b/589559770)."
-      )
     if dtype.is_floating_point or dtype.is_complex:
       a = torch.randn(shape, dtype=dtype)
       b = torch.randn(shape, dtype=dtype)
