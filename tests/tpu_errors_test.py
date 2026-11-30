@@ -42,7 +42,8 @@ import contextlib
 import os
 import re
 import tempfile
-from typing import Any, TypeAlias
+import types
+from typing import Any, Final, TypeAlias
 from unittest import mock
 from absl.testing import absltest
 from absl.testing import parameterized
@@ -7346,6 +7347,83 @@ class OpsTpuOnlyErrorCoverageTest(et.TpuOnlyErrorTestBase):
       dynamism.mark_dynamic(x, dynamic_dim, 2, 8)
       with et.assert_raises_message(RuntimeError, tpu=expected_msg):
         (x.reshape(*target_shape) + 1.0).cpu()
+
+
+def _trigger_discovery_in_fresh_process(
+    local_rank: int, env_overrides: Mapping[str, str | None]
+) -> None:
+  """Worker that configures distributed env vars and initializes the TPU."""
+  del local_rank  # Unused.
+  for key, val in env_overrides.items():
+    if val is None:
+      os.environ.pop(key, None)
+    else:
+      os.environ[key] = val
+  torch.ones(1, device="tpu")
+
+
+class SlicebuilderDiscoveryErrorsTest(et.TpuOnlyErrorTestBase):
+  """Tests distributed worker discovery environment validation errors."""
+
+  _BASE_ENV: Final[Mapping[str, str | None]] = types.MappingProxyType({
+      "RANK": "0",
+      "LOCAL_RANK": "0",
+      "WORLD_SIZE": "2",
+      "MASTER_ADDR": "localhost",
+      "MASTER_PORT": "12345",
+      "TORCH_TPU_SLICEBUILDER_ADDRESSES": "localhost:54321,localhost:54322",
+      "TORCH_TPU_TOPOLOGY": "1x1x1",
+  })
+
+  def _assert_discovery_error(
+      self, overrides: Mapping[str, str | None], expected_msg: str
+  ) -> None:
+    env_overrides = dict(self._BASE_ENV)
+    env_overrides.update(overrides)
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu=re.compile(r".*" + re.escape(expected_msg) + r".*", re.DOTALL),
+    ):
+      try:
+        mp.spawn(
+            _trigger_discovery_in_fresh_process,
+            args=(env_overrides,),
+            nprocs=1,
+            join=True,
+        )
+      except mp.ProcessRaisedException as e:
+        raise RuntimeError(str(e)) from e
+
+  @parameterized.named_parameters(
+      (
+          "missing_required_distributed_env_vars",
+          {
+              "TORCH_TPU_SLICEBUILDER_ADDRESSES": None,
+              "TORCH_TPU_TOPOLOGY": None,
+          },
+          """missing or invalid required environment variables for distributed training: TORCH_TPU_SLICEBUILDER_ADDRESSES, TORCH_TPU_TOPOLOGY; please call torch.tpu.distributed.set_tpu_launch_env() before spawning workers or export eval "$(python3 -m torch.tpu.distributed)" before launching""",
+      ),
+      (
+          "empty_slicebuilder_addresses",
+          {"TORCH_TPU_SLICEBUILDER_ADDRESSES": ""},
+          """the TORCH_TPU_SLICEBUILDER_ADDRESSES environment variable must not be empty""",
+      ),
+      (
+          "negative_rank",
+          {"RANK": "-1"},
+          """expected environment variable RANK to be >= 0, got -1""",
+      ),
+      (
+          "invalid_slicebuilder_address_format",
+          {"TORCH_TPU_SLICEBUILDER_ADDRESSES": "invalid_address"},
+          """expected the TORCH_TPU_SLICEBUILDER_ADDRESSES environment variable to be in the '<host>:<port>' format for rank 0, got 'invalid_address'""",
+      ),
+  )
+  @et.why_tpu_only("Slicebuilder distributed worker discovery is TPU-specific.")
+  def test_discovery_error(
+      self, overrides: Mapping[str, str | None], expected_msg: str
+  ):
+    self._assert_discovery_error(overrides, expected_msg)
 
 
 if __name__ == "__main__":

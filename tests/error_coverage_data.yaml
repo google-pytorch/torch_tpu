@@ -35,10 +35,10 @@ csrc/common/tier2_compilation_cache.cc: {remaining: 0, total: 3, infeasible: 3}
 csrc/common/tpu_hardware.cc: {remaining: 0, total: 1, infeasible: 1}
 csrc/common/unbounded_dynamic_kernel_registry.cc: {remaining: 0, total: 1, infeasible: 1}
 csrc/common/version.cc: {remaining: 0, total: 2, infeasible: 0}
-csrc/distributed/process_group_tpu.cc: {remaining: 25, total: 105, infeasible: 41}
-csrc/distributed/slicebuilder/discovery.cc: {remaining: 4, total: 4, infeasible: 0}
-csrc/distributed/utils.cc: {remaining: 1, total: 3, infeasible: 0}
-csrc/distributed/window_tpu.cc: {remaining: 10, total: 13, infeasible: 1}
+csrc/distributed/process_group_tpu.cc: {remaining: 0, total: 105, infeasible: 48}
+csrc/distributed/slicebuilder/discovery.cc: {remaining: 0, total: 4, infeasible: 0}
+csrc/distributed/utils.cc: {remaining: 0, total: 3, infeasible: 0}
+csrc/distributed/window_tpu.cc: {remaining: 0, total: 13, infeasible: 1}
 csrc/eager/device_assignment_pipeline.cc: {remaining: 0, total: 5, infeasible: 4}
 csrc/eager/device_buffer.cc: {remaining: 0, total: 16, infeasible: 11}
 csrc/eager/device_buffer_utils.cc: {remaining: 0, total: 12, infeasible: 10}
