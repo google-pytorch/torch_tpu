@@ -19374,7 +19374,7 @@ Note: this function is intended to be used with the output produced by torch.lin
   def test_logcumsumexp_with_unsupported_dtype(
       self, dtype: torch.dtype, tpu_dtype: str, gpu_dtype: str
   ):
-    """Tests logcumsumexp rejects non-floating-point inputs.
+    """Tests logcumsumexp rejects non-floating-point, non-complex inputs.
 
     Only the functional path is exercised. The out= path decomposes through the
     functional _logcumsumexp under functionalization, so AtenLogcumsumexpOut's
@@ -19385,8 +19385,9 @@ Note: this function is intended to be used with the output produced by torch.lin
         RuntimeError,
         tpu=re.compile(
             r"(logcumsumexp\(\): expected the input dtype to be floating"
-            rf" point, got {tpu_dtype}|logcumsumexp\(\): input dtype should be"
-            rf" either floating point or complex\. Got {gpu_dtype} instead\.)"
+            rf" point or complex, got {tpu_dtype}|logcumsumexp\(\): input"
+            r" dtype should be either floating point or complex\. Got"
+            rf" {gpu_dtype} instead\.)"
         ),
         gpu=re.compile(
             r'("logcumsumexp_cuda" not implemented for'
@@ -19398,7 +19399,7 @@ Note: this function is intended to be used with the output produced by torch.lin
 
     with et.assert_raises_message(
         RuntimeError,
-        tpu=f"""logcumsumexp(): expected the input dtype to be floating point, got {tpu_dtype}""",
+        tpu=f"""logcumsumexp(): expected the input dtype to be floating point or complex, got {tpu_dtype}""",
         gpu=f""""logcumsumexp_cuda" not implemented for '{gpu_dtype}'""",
     ):
       torch.ops.aten._logcumsumexp(t, 1)
@@ -26003,7 +26004,7 @@ class OpsErrorCoverageTest(et.ErrorTestBase):
     out = torch.empty(4, device=et.device(), dtype=torch.float32)
     with et.assert_raises_message(
         RuntimeError,
-        tpu="""logcumsumexp(): expected the input dtype to be floating point, got int32""",
+        tpu="""logcumsumexp(): expected the input dtype to be floating point or complex, got int32""",
         gpu=""""logcumsumexp_cuda" not implemented for 'Int'""",
     ):
       torch.ops.aten._logcumsumexp.out(t, 0, out=out)
