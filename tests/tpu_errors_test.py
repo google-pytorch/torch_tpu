@@ -4808,6 +4808,71 @@ module {
             -1,
         )
 
+  @et.why_tpu_only(
+      "CUDA reads grad/offset2bag as flat pointers without rank checks and does"
+      " not recompute empty offset2bag from offsets; TPU validates tensor ranks"
+      " and offsets length."
+  )
+  def test_embedding_bag_backward_tpu_shape_checks(self):
+    grad = torch.randn(2, 3, device="tpu")
+    weight = torch.randn(5, 3, device="tpu")
+    indices = torch.tensor([0, 1], dtype=torch.long, device="tpu")
+    offsets = torch.tensor([0, 1], dtype=torch.long, device="tpu")
+    o2b = torch.tensor([0, 1], dtype=torch.long, device="tpu")
+    o2b_2d = torch.tensor([[0, 1]], dtype=torch.long, device="tpu")
+    bs = torch.tensor([1, 1], dtype=torch.long, device="tpu")
+    maxi = torch.tensor([0, 1], dtype=torch.long, device="tpu")
+
+    with self.subTest("dense_backward_grad_not_2d"):
+      grad_1d = torch.randn(3, device="tpu")
+      with et.assert_raises_message(
+          RuntimeError,
+          tpu="""embedding_bag_dense_backward(): expected grad to be 2D, got 1D""",
+      ):
+        torch.ops.aten._embedding_bag_dense_backward(
+            grad_1d, indices, o2b, bs, maxi, 5, False, 0, None, -1
+        )
+
+    with self.subTest("dense_backward_offset2bag_not_1d"):
+      with et.assert_raises_message(
+          RuntimeError,
+          tpu="""embedding_bag_dense_backward(): expected offset2bag to be 1D, got 2D""",
+      ):
+        torch.ops.aten._embedding_bag_dense_backward(
+            grad, indices, o2b_2d, bs, maxi, 5, False, 0, None, -1
+        )
+
+    with self.subTest("psw_backward_offset2bag_not_1d"):
+      with et.assert_raises_message(
+          RuntimeError,
+          tpu="""embedding_bag_per_sample_weights_backward(): expected offset2bag to be 1D, got 2D""",
+      ):
+        torch.ops.aten._embedding_bag_per_sample_weights_backward(
+            grad, weight, indices, offsets, o2b_2d, 0, -1
+        )
+
+    with self.subTest("psw_backward_empty_o2b_offsets_not_1d"):
+      empty_o2b = torch.empty(0, dtype=torch.long, device="tpu")
+      offsets_2d = torch.tensor([[0, 1]], dtype=torch.long, device="tpu")
+      with et.assert_raises_message(
+          RuntimeError,
+          tpu="""embedding_bag_per_sample_weights_backward(): expected offsets to be 1D, got 2D""",
+      ):
+        torch.ops.aten._embedding_bag_per_sample_weights_backward(
+            grad, weight, indices, offsets_2d, empty_o2b, 0, -1
+        )
+
+    with self.subTest("psw_backward_empty_o2b_offsets_too_short"):
+      empty_o2b = torch.empty(0, dtype=torch.long, device="tpu")
+      short_offsets = torch.tensor([0], dtype=torch.long, device="tpu")
+      with et.assert_raises_message(
+          RuntimeError,
+          tpu="""embedding_bag_per_sample_weights_backward(): expected offsets length >= batch size (2), got 1""",
+      ):
+        torch.ops.aten._embedding_bag_per_sample_weights_backward(
+            grad, weight, indices, short_offsets, empty_o2b, 0, -1
+        )
+
   @et.why_tpu_only("PReLU weight shape broadcastability check on TPU.")
   def test_prelu_kernel_weight_shape_not_broadcastable(self):
     self_tensor = torch.ones(2, 3, device=et.device(), dtype=torch.float32)

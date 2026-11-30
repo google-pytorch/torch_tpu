@@ -39,7 +39,6 @@ torch_tpu_cc_library(
         "//csrc/ops/reductions",
         "//csrc/ops/reductions:sum",
         "//shims/torch:aten_headers",
-        "//shims/torch/c10/core:base_headers",
         "@com_google_absl//absl/status:statusor",
         "@llvm-project//llvm:Support",
         "@llvm-project//mlir:IR",

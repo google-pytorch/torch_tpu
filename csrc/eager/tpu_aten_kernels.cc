@@ -522,7 +522,11 @@ TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
   ImplStable<OpName::kEmbeddingBackward>(m, AtenEmbeddingBackward);
   ImplStable<OpName::kEmbeddingBag>(m, AtenEmbeddingBag);
   ImplStable<OpName::kEmbeddingBagBackward>(m, AtenEmbeddingBagBackward);
+  ImplStable<OpName::kEmbeddingBagDenseBackward>(m,
+                                                 AtenEmbeddingBagDenseBackward);
   ImplStable<OpName::kEmbeddingBagForwardOnly>(m, AtenEmbeddingBagForwardOnly);
+  ImplStable<OpName::kEmbeddingBagPerSampleWeightsBackward>(
+      m, AtenEmbeddingBagPerSampleWeightsBackward);
   ImplStable<OpName::kEmbeddingDenseBackward>(m, AtenEmbeddingDenseBackward);
   ImplStable<OpName::kEmbeddingOut>(m, AtenEmbeddingOut);
   ImplStable<OpName::kEmbeddingRenorm_>(m, AtenEmbeddingRenorm_);
