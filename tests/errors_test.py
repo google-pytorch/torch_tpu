@@ -23182,6 +23182,129 @@ Got a.dtype()=Float8_e4m3fn, scale_a.dtype()=Float, scale_a.size()=[1], scale_a.
     ):
       torch._scaled_grouped_mm(a, b, scale_a, scale_b, offs=offs)
 
+  @parameterized.named_parameters(
+      dict(testcase_name="0d", offs_val=8, ndim=0),
+      dict(testcase_name="2d", offs_val=[[8, 16]], ndim=2),
+  )
+  def test_scaled_grouped_mm_invalid_offs_dim(self, offs_val, ndim: int):
+    a = torch.ones(16, 16, device=et.device()).to(torch.float8_e4m3fn)
+    b = (
+        torch.ones(2, 16, 16, device=et.device())
+        .to(torch.float8_e4m3fn)
+        .transpose(-2, -1)
+    )
+    scale_a = torch.ones(16, device=et.device())
+    scale_b = torch.ones(2, 16, device=et.device())
+    offs = torch.tensor(offs_val, dtype=torch.int32, device=et.device())
+    with et.assert_raises_message(
+        RuntimeError if et.is_on_tpu() else ValueError,
+        tpu=f"""scaled_grouped_mm(): expected offs to be 1D, got {ndim}D""",
+        gpu="""offs has to be 1D""",
+    ):
+      torch._scaled_grouped_mm(
+          a, b, scale_a, scale_b, offs=offs, out_dtype=torch.bfloat16
+      )
+
+  @parameterized.named_parameters(
+      dict(testcase_name="int16", offs_dtype=torch.int16, tpu_dtype="int16"),
+      dict(
+          testcase_name="float32", offs_dtype=torch.float32, tpu_dtype="float32"
+      ),
+  )
+  def test_scaled_grouped_mm_invalid_offs_dtype(
+      self, offs_dtype: torch.dtype, tpu_dtype: str
+  ):
+    a = torch.ones(16, 16, device=et.device()).to(torch.float8_e4m3fn)
+    b = (
+        torch.ones(2, 16, 16, device=et.device())
+        .to(torch.float8_e4m3fn)
+        .transpose(-2, -1)
+    )
+    scale_a = torch.ones(16, device=et.device())
+    scale_b = torch.ones(2, 16, device=et.device())
+    offs = torch.tensor([8, 16], dtype=offs_dtype, device=et.device())
+    with et.assert_raises_message(
+        RuntimeError if et.is_on_tpu() else ValueError,
+        tpu=f"""scaled_grouped_mm(): expected offs to be int32 or int64, got {tpu_dtype}""",
+        gpu="""Offsets have to be int32""",
+    ):
+      torch._scaled_grouped_mm(
+          a, b, scale_a, scale_b, offs=offs, out_dtype=torch.bfloat16
+      )
+
+  def test_scaled_grouped_mm_invalid_offs_stride(self):
+    a = torch.ones(16, 16, device=et.device()).to(torch.float8_e4m3fn)
+    b = (
+        torch.ones(2, 16, 16, device=et.device())
+        .to(torch.float8_e4m3fn)
+        .transpose(-2, -1)
+    )
+    scale_a = torch.ones(16, device=et.device())
+    scale_b = torch.ones(2, 16, device=et.device())
+    offs = torch.tensor([8, 0, 16, 0], dtype=torch.int32, device=et.device())[
+        ::2
+    ]
+    with et.assert_raises_message(
+        RuntimeError if et.is_on_tpu() else ValueError,
+        tpu="""scaled_grouped_mm(): expected offs to have stride 1 along dim 0, got 2""",
+        gpu="""Offsets have to be contiguous""",
+    ):
+      torch._scaled_grouped_mm(
+          a, b, scale_a, scale_b, offs=offs, out_dtype=torch.bfloat16
+      )
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="int32",
+          dtype=torch.int32,
+          tpu_dtype="int32",
+          gpu_dtype="Int",
+      ),
+      dict(
+          testcase_name="complex64",
+          dtype=torch.complex64,
+          tpu_dtype="complex64",
+          gpu_dtype="ComplexFloat",
+      ),
+  )
+  def test_scaled_grouped_mm_unsupported_self_dtype(
+      self, dtype: torch.dtype, tpu_dtype: str, gpu_dtype: str
+  ):
+    a = torch.ones(16, 16, dtype=dtype, device=et.device())
+    b = (
+        torch.ones(2, 16, 16, device=et.device())
+        .to(torch.float8_e4m3fn)
+        .transpose(-2, -1)
+    )
+    scale_a = torch.ones(16, device=et.device())
+    scale_b = torch.ones(2, 16, device=et.device())
+    offs = torch.tensor([8, 16], dtype=torch.int32, device=et.device())
+    with et.assert_raises_message(
+        RuntimeError if et.is_on_tpu() else ValueError,
+        tpu=f"""scaled_grouped_mm(): expected self to have a floating-point dtype, got {tpu_dtype}""",
+        gpu=f"""Expected mat_a to be Float8_e4m3 matrix got {gpu_dtype}""",
+    ):
+      torch._scaled_grouped_mm(
+          a, b, scale_a, scale_b, offs=offs, out_dtype=torch.bfloat16
+      )
+
+  def test_scaled_grouped_mm_unsupported_mat2_dtype(self):
+    a = torch.ones(16, 16, device=et.device()).to(torch.float8_e4m3fn)
+    b = torch.ones(2, 16, 16, dtype=torch.int32, device=et.device()).transpose(
+        -2, -1
+    )
+    scale_a = torch.ones(16, device=et.device())
+    scale_b = torch.ones(2, 16, device=et.device())
+    offs = torch.tensor([8, 16], dtype=torch.int32, device=et.device())
+    with et.assert_raises_message(
+        RuntimeError if et.is_on_tpu() else ValueError,
+        tpu="""scaled_grouped_mm(): expected mat2 to have a floating-point dtype, got int32""",
+        gpu="""Expected mat_b to be Float8_e4m3 matrix got Int""",
+    ):
+      torch._scaled_grouped_mm(
+          a, b, scale_a, scale_b, offs=offs, out_dtype=torch.bfloat16
+      )
+
   def test_scaled_mm_v2_non_standard_contraction_dim(self):
     (
         self_mat,
@@ -23931,6 +24054,58 @@ Got a.dtype()=Float8_e4m3fn, scale_a.dtype()=Float, scale_a.size()=[1], scale_a.
         gpu="""Expected out tensor to have dtype c10::BFloat16, but got int instead""",
     ):
       torch.ops.aten._scaled_grouped_mm_v2.out(*inputs.values(), out=out)
+
+  def test_scaled_grouped_mm_v2_rowwise_rowwise_out_wrong_device(self):
+    if utils.parse_version(torch.__version__) < (2, 14, 0):
+      self.skipTest("_scaled_grouped_mm_v2.out requires PyTorch >= 2.14.")
+
+    inputs = et.get_scaled_grouped_mm_v2_rowwise_rowwise_inputs()
+    inputs["out_dtype"] = torch.bfloat16
+    out = torch.empty(0, dtype=torch.bfloat16, device="cpu")
+
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""scaled_grouped_mm_v2(): expected the output tensor to be on tpu, got cpu""",
+        gpu="""Expected all tensors to be on the same device, but got self is on cuda:0, different from other tensors on cpu (when checking argument in method wrapper_CUDA__scaled_grouped_mm_v2_out_out)""",
+    ):
+      torch.ops.aten._scaled_grouped_mm_v2.out(*inputs.values(), out=out)
+    self.assertEqual(out.shape, torch.Size([0]))
+
+  def test_scaled_grouped_mm_v2_rowwise_rowwise_invalid_offs_dim(self):
+    inputs = et.get_scaled_grouped_mm_v2_rowwise_rowwise_inputs()
+    inputs["offs"] = torch.tensor(
+        [[8, 16]], dtype=torch.int32, device=et.device()
+    )
+    with et.assert_raises_message(
+        RuntimeError if et.is_on_tpu() else ValueError,
+        tpu="""scaled_grouped_mm_v2(): expected offs to be 1D, got 2D""",
+        gpu="""offs has to be 1D""",
+    ):
+      torch.ops.aten._scaled_grouped_mm_v2(*inputs.values())
+
+  def test_scaled_grouped_mm_v2_rowwise_rowwise_invalid_offs_dtype(self):
+    inputs = et.get_scaled_grouped_mm_v2_rowwise_rowwise_inputs()
+    inputs["offs"] = torch.tensor(
+        [8, 16], dtype=torch.int16, device=et.device()
+    )
+    with et.assert_raises_message(
+        RuntimeError if et.is_on_tpu() else ValueError,
+        tpu="""scaled_grouped_mm_v2(): expected offs to be int32 or int64, got int16""",
+        gpu="""Offsets have to be int32""",
+    ):
+      torch.ops.aten._scaled_grouped_mm_v2(*inputs.values())
+
+  def test_scaled_grouped_mm_v2_rowwise_rowwise_invalid_offs_stride(self):
+    inputs = et.get_scaled_grouped_mm_v2_rowwise_rowwise_inputs()
+    inputs["offs"] = torch.tensor(
+        [8, 0, 16, 0], dtype=torch.int32, device=et.device()
+    )[::2]
+    with et.assert_raises_message(
+        RuntimeError if et.is_on_tpu() else ValueError,
+        tpu="""scaled_grouped_mm_v2(): expected offs to have stride 1 along dim 0, got 2""",
+        gpu="""Offsets have to be contiguous""",
+    ):
+      torch.ops.aten._scaled_grouped_mm_v2(*inputs.values())
 
 
 class InputPreprocessingErrorTest(et.ErrorTestBase):
