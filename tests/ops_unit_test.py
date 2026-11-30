@@ -11198,6 +11198,29 @@ class OpsUnitTest(TorchTpuVsCpuTestBase):
     self.assert_close_tpu_vs_cpu(run)
 
   @parameterized.named_parameters(
+      ("zero_num_weights_empty_indices", (0, 8), [], 0),
+      ("zero_dim_indices_1d_grad", (8,), 2, 5),
+      ("reshaped_grad_3d_with_1d_indices", (2, 2, 8), [0, 1, 2, 1], 5),
+      ("reshaped_grad_2d_with_2d_indices", (4, 8), [[0, 1], [2, 1]], 5),
+  )
+  def test_embedding_dense_backward_edge_cases(
+      self, grad_shape, indices_data, num_weights
+  ):
+    grad_cpu = torch.arange(math.prod(grad_shape), dtype=torch.float32).reshape(
+        grad_shape
+    )
+    indices_cpu = torch.tensor(indices_data, dtype=torch.int64)
+
+    def run(device):
+      grad = to(grad_cpu.clone(), device=device)
+      indices = to(indices_cpu.clone(), device=device)
+      return torch.ops.aten.embedding_dense_backward(
+          grad, indices, num_weights, -1, False
+      )
+
+    self.assert_close_tpu_vs_cpu(run)
+
+  @parameterized.named_parameters(
       ("float32", torch.float32),
       ("bfloat16", torch.bfloat16),
       ("float16", torch.float16),

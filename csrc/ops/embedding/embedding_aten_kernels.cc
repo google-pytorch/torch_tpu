@@ -94,6 +94,35 @@ absl::Status ValidateEmbeddingArgs(const at::Tensor& weight,
   return absl::OkStatus();
 }
 
+absl::Status ValidateEmbeddingBackwardArgs(const at::Tensor& grad_output,
+                                           const at::Tensor& indices,
+                                           const int64_t num_weights) {
+  TT_RET_CHECK(
+      indices.scalar_type() == at::kLong || indices.scalar_type() == at::kInt,
+      error::kInvalidArgument)
+      << "expected indices to be int64 or int32, got "
+      << ToString(indices.scalar_type());
+  // The device shape of float4_e2m1fn_x2 doesn't match its PyTorch shape, and
+  // CUDA doesn't support low-precision floats either.
+  TT_RETURN_IF_ERROR(ValidateNotLowPrecisionFloat(grad_output));
+  TT_RETURN_IF_ERROR(ValidateStaticShape(grad_output, "grad_output"));
+  TT_RETURN_IF_ERROR(ValidateStaticShape(indices, "indices"));
+  TT_RET_CHECK(grad_output.dim() >= 1, error::kPythonIndexError)
+      << "expected grad_output to have at least 1 dimension, got 0D";
+  TT_RET_CHECK(num_weights >= 0, error::kInvalidArgument)
+      << "expected num_weights to be >= 0, got " << num_weights;
+  int64_t grad_leading_numel = 1;
+  for (int64_t i = 0; i < grad_output.dim() - 1; ++i) {
+    TT_ASSIGN_OR_RETURN(grad_leading_numel,
+                        SafeMultiply(grad_leading_numel, grad_output.size(i)));
+  }
+  TT_RET_CHECK(grad_leading_numel == indices.numel(), error::kInvalidArgument)
+      << "expected grad_output leading dimensions to have " << indices.numel()
+      << " elements matching indices shape " << ToString(indices.sizes())
+      << ", got grad_output shape " << ToString(grad_output.sizes());
+  return absl::OkStatus();
+}
+
 Dimensions GetEmbeddingOutputDims(const at::Tensor& weight,
                                   const at::Tensor& indices) {
   if (indices.dim() == 0) {
@@ -525,6 +554,15 @@ at::Tensor AtenEmbeddingDenseBackward(const at::Tensor& grad_output,
       (grad_output, indices, num_weights, padding_idx, scale_grad_by_freq), {
         int64_t nw_val = num_weights.expect_int();
         int64_t pi_val = padding_idx.expect_int();
+        TT_THROW_IF_ERROR(
+            ValidateEmbeddingBackwardArgs(grad_output, indices, nw_val));
+        // CUDA only implements these floating-point dtypes.
+        const at::ScalarType grad_dtype = grad_output.scalar_type();
+        TT_CHECK_THROW(grad_dtype == at::kHalf || grad_dtype == at::kBFloat16 ||
+                           grad_dtype == at::kFloat ||
+                           grad_dtype == at::kDouble,
+                       error::kPythonNotImplementedError)
+            << "not implemented for " << ToString(grad_dtype);
 
         auto builder_fn = [nw_val, pi_val, scale_grad_by_freq](
                               FixedSizeSpan<mlir::MlirOp, 2> inputs) {
@@ -589,11 +627,8 @@ at::Tensor AtenEmbeddingSparseBackward(const at::Tensor& grad,
             (grad, indices, num_weights, padding_idx, scale_grad_by_freq), {
               TT_CHECK_THROW(!scale_grad_by_freq, error::kInvalidArgument)
                   << "scale_grad_by_freq not supported with sparse gradients";
-              TT_CHECK_THROW(indices.scalar_type() == at::kLong ||
-                                 indices.scalar_type() == at::kInt,
-                             error::kInvalidArgument)
-                  << "expected indices to be int64 or int32, got "
-                  << ToString(indices.scalar_type());
+              TT_THROW_IF_ERROR(
+                  ValidateEmbeddingBackwardArgs(grad, indices, num_weights));
               return DispatchEmbeddingSparseBackward(
                   grad, indices, num_weights, padding_idx, scale_grad_by_freq,
                   std::move(pk));
