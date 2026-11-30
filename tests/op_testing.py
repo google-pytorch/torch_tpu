@@ -7816,6 +7816,10 @@ class OpInfoTestBase(TorchTpuTestBase):
           use_compiled=use_compiled,
           marking_plan=marking_plan,
       )
+      if marking_plan.size_arg_substitutions:
+        op_func = dynamism_test_utils.with_size_args(
+            op_func, marking_plan.size_arg_substitutions
+        )
     if use_compiled:
       op_func = self._compile(
           op_func,
