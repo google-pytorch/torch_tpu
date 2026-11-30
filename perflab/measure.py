@@ -948,6 +948,134 @@ def _measure_pipelined_step_time(
   return pipelined_step_time, num_pipelined_steps
 
 
+def _measure_event_device_time(
+    step_fn: step_lib.StepFn,
+    stepper: step_lib.Stepper,
+    device_ops: device_ops_lib.DeviceOps,
+    *,
+    name: str,
+    expected_compile_count: int,
+    profiling_time: _ProfilingTime | None,
+    clock: Callable[[], float],
+) -> float:
+  """Measures per-step device time via backend device events (e.g. CUDA).
+
+  Args:
+    step_fn: The step function.
+    stepper: The stepper, whose post-warmup hook runs after each step.
+    device_ops: The device operations to use.
+    name: The name of the benchmark, used in logs.
+    expected_compile_count: The compile count that the steps must not change.
+    profiling_time: If set, accumulates wall time spent in this profiling phase.
+    clock: Returns the current time in seconds.
+
+  Returns:
+    Average active device execution time in seconds across `--xprof_steps`
+    event-timed steps, or `-1.0` if skipped or unavailable.
+  """
+  num_steps = XPROF_STEPS.value
+  if num_steps <= 0:
+    return -1.0
+  profiling_start_time = clock()
+  event_device_timings = np.zeros(num_steps, dtype=np.float64)
+  with gc_disabled():
+    for event_step in range(num_steps):
+      device_elapsed = device_ops.measure_step_device_time(step_fn)
+      stepper.post_warmup_hook()
+      _check_no_recompile(device_ops, expected_compile_count)
+      event_device_timings[event_step] = device_elapsed
+  if profiling_time is not None:
+    profiling_time.seconds += clock() - profiling_start_time
+  avg_device_time = -1.0
+  valid_event_timings = event_device_timings[event_device_timings >= 0.0]
+  if valid_event_timings.size == num_steps:
+    avg_device_time = float(np.mean(valid_event_timings))
+  logging.info(
+      "Post Warmup Event Device Timings for %s: %s",
+      name,
+      event_device_timings,
+  )
+  return avg_device_time
+
+
+def _measure_xprof_device_time(
+    step_fn: step_lib.StepFn,
+    stepper: step_lib.Stepper,
+    device_ops: device_ops_lib.DeviceOps,
+    *,
+    name: str,
+    expected_compile_count: int,
+    enable_xprof: bool,
+    capture_xprof: bool,
+    profiling_time: _ProfilingTime | None,
+    clock: Callable[[], float],
+) -> tuple[float, str | None]:
+  """Measures per-step device time and trace URL via an XProf capture window.
+
+  Args:
+    step_fn: The step function.
+    stepper: The stepper, whose post-warmup hook runs after each step.
+    device_ops: The device operations to use.
+    name: The name of the benchmark, used in logs.
+    expected_compile_count: The compile count that the steps must not change.
+    enable_xprof: Whether all ranks run the XProf-profiled steps.
+    capture_xprof: Whether this rank opens the XProf session and emits TraceMe
+      scopes.
+    profiling_time: If set, accumulates wall time spent in this profiling phase.
+    clock: Returns the current time in seconds.
+
+  Returns:
+    A tuple of `(average_device_time_seconds, post_warmup_xprof_url)`, where
+    unavailable device time is `-1.0` and an uncaptured URL is `None`.
+  """
+  num_steps = XPROF_STEPS.value
+  if not enable_xprof or num_steps <= 0:
+    return -1.0, None
+
+  xprof_timings = np.zeros(num_steps, dtype=np.float64)
+  post_warmup_run_session_xprof_url = None
+  avg_device_time = -1.0
+  profiling_start_time = clock()
+  with gc_disabled():
+    with XprofContext(
+        name="post_warmup_run",
+        enable_xprof=capture_xprof,
+        trace_only_host=False,
+        clock=clock,
+    ) as xprof_context:
+      # Align all ranks to host barrier-RPC granularity before each profiled
+      # step (both after rank 0 starts XProf and after rank 0's slower
+      # Python-traced post-step work) without dispatching a TPU collective into
+      # the XProf trace.
+      for xprof_step in range(num_steps):
+        device_ops.host_barrier()
+        xprof_timings[xprof_step] = _run_single_step(
+            step_fn,
+            stepper,
+            device_ops,
+            expected_compile_count=expected_compile_count,
+            clock=clock,
+            run_post_hook=(xprof_step < num_steps - 1),
+            trace_step_num=xprof_step if capture_xprof else None,
+        )
+    stepper.post_warmup_hook()
+    _check_no_recompile(device_ops, expected_compile_count)
+  if profiling_time is not None:
+    profiling_time.seconds += clock() - profiling_start_time
+
+  if capture_xprof:
+    if xprof_context.session_id:
+      post_warmup_run_session_xprof_url = (
+          f"http://xprof/?session_id={xprof_context.session_id}"
+      )
+    avg_device_time = _calculate_avg_device_time(
+        device_ops, xprof_context.xspace, num_steps
+    )
+
+  logging.info("Post Warmup Xprof Timings for %s: %s", name, xprof_timings)
+  return avg_device_time, post_warmup_run_session_xprof_url
+
+
 def _post_warmup_run(
     stepper: step_lib.Stepper,
     device_ops: device_ops_lib.DeviceOps,
@@ -958,7 +1086,19 @@ def _post_warmup_run(
     clock: Callable[[], float] = time.perf_counter,
     capture_xprof: bool | None = None,
 ) -> metrics.PostWarmupRunResult:
-  """Runs the model once after the warmup is complete.
+  """Executes the post-warmup measurement phases in strict isolation.
+
+  Runs Phases 2-5 sequentially after warmup completes:
+    - Phase 2 (`_measure_sync_step_time`): untimed cache-warming steps followed
+      by synchronized timed steps (median latency) and window diagnostics.
+    - Phase 3 (`_measure_peak_memory`): isolated single-step peak-memory probe,
+      executed strictly before pipelined steps and reading `peak_memory_mb()`
+      before `stepper.post_warmup_hook()`.
+    - Phase 4 (`_measure_pipelined_step_time`): back-to-back pipelined
+      throughput window for steppers that support it.
+    - Phase 5 (`_measure_event_device_time` / `_measure_xprof_device_time`):
+      per-step active device time excluded from `e2e_wall_time_seconds`, with
+      host-only rank synchronization before each XProf-profiled step.
 
   Args:
     stepper: The stepper to run.
@@ -974,24 +1114,17 @@ def _post_warmup_run(
       `enable_xprof` is False.
 
   Returns:
-    A PostWarmupRunResult instance containing the median step time and peak
-    device memory usage.
+    A PostWarmupRunResult instance containing the median step time, steady-state
+    peak device memory usage, pipelined throughput time, and device time.
   """
 
   capture_xprof = enable_xprof and capture_xprof is not False
-  xprof_timings = np.zeros(XPROF_STEPS.value, dtype=np.float64)
   # The first agreement on a step count compiles its collective (on TPU), so
   # run one before reading the compile count that the steps must not change.
   device_ops.agree_on_step_count(POST_WARMUP_STEPS.value)
 
   compile_count_before = device_ops.compile_count()
   step_fn = stepper.get_step_fn()
-
-  def _run_single_event_timed_step(expected_compile_count: int) -> float:
-    device_elapsed = device_ops.measure_step_device_time(step_fn)
-    stepper.post_warmup_hook()
-    _check_no_recompile(device_ops, expected_compile_count)
-    return device_elapsed
 
   sync_step_time, num_sync_steps, diagnostics = _measure_sync_step_time(
       step_fn,
@@ -1051,62 +1184,31 @@ def _post_warmup_run(
   else:
     throughput_step_time = None
 
-  post_warmup_run_session_xprof_url = None
-  xspace = None
-  avg_device_time = -1.0
-  if device_ops.supports_event_device_time() and XPROF_STEPS.value > 0:
-    profiling_start_time = clock()
-    event_device_timings = np.zeros(XPROF_STEPS.value, dtype=np.float64)
-    with gc_disabled():
-      for xprof_step in range(XPROF_STEPS.value):
-        event_device_timings[xprof_step] = _run_single_event_timed_step(
-            compile_count_before
-        )
-    if profiling_time is not None:
-      profiling_time.seconds += clock() - profiling_start_time
-    valid_event_timings = event_device_timings[event_device_timings >= 0.0]
-    if valid_event_timings.size == XPROF_STEPS.value:
-      avg_device_time = float(np.mean(valid_event_timings))
-    logging.info(
-        "Post Warmup Event Device Timings for %s: %s",
-        name,
-        event_device_timings,
+  if device_ops.supports_event_device_time():
+    avg_device_time = _measure_event_device_time(
+        step_fn,
+        stepper,
+        device_ops,
+        name=name,
+        expected_compile_count=compile_count_before,
+        profiling_time=profiling_time,
+        clock=clock,
     )
-  elif enable_xprof and XPROF_STEPS.value > 0:
-    profiling_start_time = clock()
-    with gc_disabled():
-      with XprofContext(
-          name="post_warmup_run",
-          enable_xprof=capture_xprof,
-          trace_only_host=False,
-          clock=clock,
-      ) as xprof_context:
-        for xprof_step in range(XPROF_STEPS.value):
-          xprof_timings[xprof_step] = _run_single_step(
-              step_fn,
-              stepper,
-              device_ops,
-              expected_compile_count=compile_count_before,
-              clock=clock,
-              run_post_hook=(xprof_step < XPROF_STEPS.value - 1),
-              trace_step_num=xprof_step if capture_xprof else None,
-          )
-      stepper.post_warmup_hook()
-    if profiling_time is not None:
-      profiling_time.seconds += clock() - profiling_start_time
-
-    if capture_xprof:
-      xspace = xprof_context.xspace
-      if xprof_context.session_id:
-        post_warmup_run_session_xprof_url = (
-            f"http://xprof/?session_id={xprof_context.session_id}"
+    post_warmup_run_session_xprof_url = None
+  else:
+    avg_device_time, post_warmup_run_session_xprof_url = (
+        _measure_xprof_device_time(
+            step_fn,
+            stepper,
+            device_ops,
+            name=name,
+            expected_compile_count=compile_count_before,
+            enable_xprof=enable_xprof,
+            capture_xprof=capture_xprof,
+            profiling_time=profiling_time,
+            clock=clock,
         )
-      avg_device_time = _calculate_avg_device_time(
-          device_ops, xspace, XPROF_STEPS.value
-      )
-
-  if enable_xprof and not device_ops.supports_event_device_time():
-    logging.info("Post Warmup Xprof Timings for %s: %s", name, xprof_timings)
+    )
 
   return metrics.PostWarmupRunResult(
       post_warmup_step_time_seconds=sync_step_time,

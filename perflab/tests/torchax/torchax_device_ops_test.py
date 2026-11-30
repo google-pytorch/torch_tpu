@@ -222,6 +222,10 @@ class TorchaxDeviceOpsTest(seed_test_utils.RepeatableTest):
     ops = _cpu_ops()
     self.assertEqual(ops.compile_count(), 0)
 
+  def test_host_barrier_is_noop(self):
+    ops = _cpu_ops()
+    ops.host_barrier()
+
   def test_event_device_time_unsupported(self):
     class _FakeLeaf:
 

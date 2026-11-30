@@ -158,6 +158,9 @@ class _DeviceOps:
   def agree_on_step_count(self, steps):
     return steps
 
+  def host_barrier(self) -> None:
+    pass
+
   def peak_memory_mb(self):
     return 1.0
 

@@ -98,6 +98,19 @@ class DeviceOps(Protocol):
     """
     ...
 
+  def host_barrier(self) -> None:
+    """Blocks on the host until all processes of the benchmark reach this point.
+
+    Unlike `agree_on_step_count`, this must synchronize purely on the host (e.g.
+    through `torch.distributed`'s TCPStore) without dispatching any device
+    collectives, so `measure()` can align distributed ranks inside an active
+    XProf session without injecting extra XLA modules into the trace. Every
+    distributed rank must call `host_barrier()` the same number of times per
+    process-group store lifecycle. Backends that run in a single process may
+    implement this as a no-op.
+    """
+    ...
+
   def peak_memory_mb(self) -> float | None:
     """Peak device memory in MB since the last reset, or None if unsupported.
 

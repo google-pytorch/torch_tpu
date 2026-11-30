@@ -168,6 +168,7 @@ class RecordingOps:
     self.calls = 0
     self.session_id_lookups = 0
     self.released = 0
+    self.host_barriers = 0
     self._recompiles = 0
 
   def await_result(self, out):
@@ -192,6 +193,9 @@ class RecordingOps:
 
   def agree_on_step_count(self, steps):
     return steps
+
+  def host_barrier(self) -> None:
+    self.host_barriers += 1
 
   def peak_memory_mb(self):
     return self.peak_mb

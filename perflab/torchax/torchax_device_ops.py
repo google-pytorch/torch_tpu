@@ -100,6 +100,9 @@ class TorchaxDeviceOps:
     """Returns `steps`: torchax benchmarks run in a single process."""
     return steps
 
+  def host_barrier(self) -> None:
+    """No-op: torchax benchmarks run in a single process."""
+
   def get_device_time(self, session_id: str | None = None) -> float:
     """Total active device time in seconds across profiling steps from XSpace."""
     if not session_id:

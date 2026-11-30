@@ -2048,6 +2048,69 @@ class MeasurePostWarmupXprofTest(_XprofTestCase):
     self.assertEqual(hooks_inside_xprof, 1)
     self.assertEqual(hooks_after_xprof, 1)
 
+  def test_post_warmup_xprof_runs_host_barrier_after_start_and_before_steps(
+      self,
+  ):
+    events = []
+
+    class BarrierStep(fakes.CountingStep):
+
+      def __call__(self):
+        events.append("step")
+        return super().__call__()
+
+    class BarrierTrackingOps(fakes.RecordingOps):
+
+      def agree_on_step_count(self, steps):
+        events.append("agree")
+        return super().agree_on_step_count(steps)
+
+      def host_barrier(self) -> None:
+        events.append("host_barrier")
+        super().host_barrier()
+
+    ops = BarrierTrackingOps()
+    self.install_xprof(
+        fakes.FakeXprofSessionFactory(
+            _EventLoggingXprofSession(events, "post_warmup"),
+        )
+    )
+    with flagsaver.flagsaver(post_warmup_steps=2, xprof_steps=2):
+      measure_lib._post_warmup_run(
+          BarrierStep(), ops, name="test_barrier_order", enable_xprof=True
+      )
+
+    xprof_start_idx = events.index("post_warmup_xprof_start")
+    xprof_end_idx = events.index("post_warmup_xprof_end")
+    inside_xprof = events[xprof_start_idx + 1 : xprof_end_idx]
+    self.assertEqual(
+        inside_xprof, ["host_barrier", "step", "host_barrier", "step"]
+    )
+    self.assertEqual(ops.host_barriers, 2)
+
+  def test_post_warmup_recompile_in_final_xprof_post_warmup_hook_raises(self):
+    ops = fakes.RecordingOps()
+
+    class RecompilingFinalHookStep(fakes.CountingStep):
+
+      def post_warmup_hook(self):
+        super().post_warmup_hook()
+        # 3 timed + 2 profiled = 5th step's hook runs after XprofContext exits.
+        if self.calls == 5:
+          ops._recompiles += 1  # pylint: disable=protected-access
+
+    self.install_xprof(fakes.FakeXprofSessionFactory())
+    with flagsaver.flagsaver(post_warmup_steps=3, xprof_steps=2):
+      with self.assertRaises(  # ASSERT_RAISES_OK=benchmark
+          measure_lib.PostWarmupRecompileError
+      ):
+        measure_lib._post_warmup_run(
+            RecompilingFinalHookStep(),
+            ops,
+            name="test_final_xprof_hook_recompile",
+            enable_xprof=True,
+        )
+
 
 class _ThreadLocalClock:
   """Per-thread `time.perf_counter` fake for independent rank clocks."""
@@ -2094,8 +2157,10 @@ class _CollectiveStep(fakes.CountingStep):
     super().__init__(clock=clock, step_seconds=step_seconds)
     self._barrier = barrier
     self._exit_barrier = exit_barrier
+    self.call_durations = []
 
   def __call__(self):
+    start = self.clock()
     self._barrier.wait()
     out = super().__call__()
     # Wait for all ranks to advance their own clocks before syncing to the
@@ -2103,6 +2168,7 @@ class _CollectiveStep(fakes.CountingStep):
     if self._exit_barrier.wait() == 0:
       self.clock.sync_all()
     self._exit_barrier.wait()
+    self.call_durations.append(self.clock() - start)
     return out
 
 
@@ -2153,7 +2219,9 @@ class MeasureDistributedXprofTest(seed_test_utils.RepeatableTest):
           errors.append((rank, exc))
 
     threads = [
-        threading.Thread(target=_worker, args=(r,), name=f"rank-{r}")
+        threading.Thread(
+            target=_worker, args=(r,), name=f"rank-{r}", daemon=True
+        )
         for r in range(world_size)
     ]
     for t in threads:
@@ -2167,7 +2235,16 @@ class MeasureDistributedXprofTest(seed_test_utils.RepeatableTest):
     return results
 
   def test_all_ranks_run_xprof_steps_when_only_rank_0_captures(self):
+    host_sync_barrier = threading.Barrier(2, timeout=5.0)
+    clock = self.clock
+
     class _XspaceDeviceOps(fakes.RecordingOps):
+
+      def host_barrier(self) -> None:
+        super().host_barrier()
+        if host_sync_barrier.wait() == 0:
+          clock.sync_all()
+        host_sync_barrier.wait()
 
       def get_device_time_from_xspace(self, xspace, expected_steps=None):
         del xspace
@@ -2228,6 +2305,15 @@ class MeasureDistributedXprofTest(seed_test_utils.RepeatableTest):
     # 2 warmup + 2 timed steps of 1.0s = 4.0s; rank 0's xprof startup/teardown
     # and profiled steps are excluded.
     self.assertAlmostEqual(metrics_by_rank[0].e2e_wall_time_seconds, 4.0)
+    # Because host_barrier() aligns all ranks after rank 0 starts XprofContext
+    # (5.0s overhead), rank 1 does not enter profiled step 0 early and stall at
+    # its collective: both profiled steps take 1.0s on every rank.
+    self.assertSequenceAlmostEqual(
+        steps_by_rank[0].call_durations[-2:], [1.0, 1.0]
+    )
+    self.assertSequenceAlmostEqual(
+        steps_by_rank[1].call_durations[-2:], [1.0, 1.0]
+    )
 
 
 if __name__ == "__main__":
