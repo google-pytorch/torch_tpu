@@ -27,6 +27,8 @@
 namespace torch_tpu {
 namespace {
 
+constexpr int64_t kZeroRows = 512;  // Storage rows per high-word zeroing DMA.
+
 // Shifts an (8, 128) tile left by `stride` lanes, pulling wrapped lanes from
 // the next sublane.
 kiln::Tile ShiftLanesLeft(const kiln::Tile tile, const int64_t stride,
@@ -101,6 +103,29 @@ kiln::Tile CompactTile(kiln::Tile control, const int distance_shift,
     control = Select(arriving, src_control & ~bit, Select(leaving, 0, control));
   }
   return control;
+}
+
+void ZeroHighWords(const kiln::HbmRef output) {
+  // Scoped so that the zero buffer is freed before the caller allocates the
+  // rest of its scratch.
+  kiln::RunScoped([&output] {  // REF_CAPTURE_OK=called inline
+    const kiln::VmemRef zeros = kiln::AllocaVmem(kiln::i32(kZeroRows, kLanes));
+    kiln::Store(zeros, kiln::Zeros(kiln::i32(kZeroRows, kLanes)));
+    const kiln::Semaphore sem = kiln::AllocaDmaSemaphore();
+    const kiln::Scalar rows = output.Dim(0);
+    const kiln::Scalar half = rows >> 1;
+    // Start every DMA before waiting for any, so that they overlap.
+    const auto copy = [&output, &zeros, &sem, &rows](const kiln::Scalar q) {
+      const kiln::Scalar n = Min(rows - q, kZeroRows);
+      return kiln::MakeAsyncCopy(
+          zeros(kiln::Slice(0, n)),
+          output(kiln::Slice(q, n), kiln::Slice(0, kLanes)), sem);
+    };
+    kiln::For(half, rows, kZeroRows,
+              [&copy](const kiln::Scalar q) { copy(q).Start(); });
+    kiln::For(half, rows, kZeroRows,
+              [&copy](const kiln::Scalar q) { copy(q).Wait(); });
+  });
 }
 
 StagedOutput::StagedOutput(const kiln::HbmRef output, const int64_t planes,
