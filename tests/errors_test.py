@@ -15331,6 +15331,289 @@ Note: this function is intended to be used with the output produced by torch.lin
     ):
       torch._scaled_mm(mat1, mat2, scale_a, scale_b)
 
+  def test_scaled_mm_0d_self(self):
+    """Tests that scaled_mm validates rank before indexing self.size(0)."""
+    device = et.device()
+    mat1 = torch.tensor(1.0, dtype=torch.float32, device=device).to(
+        torch.float8_e4m3fn
+    )
+    mat2 = (
+        torch.randn(16, 16, dtype=torch.float32, device=device)
+        .to(torch.float8_e4m3fn)
+        .t()
+    )
+    scale_a = torch.tensor([1.0], dtype=torch.float32, device=device)
+    scale_b = torch.tensor([1.0], dtype=torch.float32, device=device)
+
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""scaled_mm(): expected the self argument to be a 2D tensor (matrix), got 0D of shape []""",
+        gpu="""_scaled_mm: self must be a matrix, got 0-D tensor""",
+    ):
+      torch._scaled_mm(mat1, mat2, scale_a, scale_b)
+
+  @parameterized.named_parameters(
+      ("default", False),
+      ("out", True),
+  )
+  def test_scaled_mm_non_2d_mat2(self, use_out):
+    """Tests that scaled_mm validates rank before indexing mat2.size(1)."""
+    device = et.device()
+    mat1 = torch.randn(16, 16, dtype=torch.float32, device=device).to(
+        torch.float8_e4m3fn
+    )
+    mat2 = torch.randn(16, dtype=torch.float32, device=device).to(
+        torch.float8_e4m3fn
+    )
+    scale_a = torch.tensor([1.0], dtype=torch.float32, device=device)
+    scale_b = torch.tensor([1.0], dtype=torch.float32, device=device)
+    out = (
+        torch.empty((16, 16), dtype=torch.float8_e4m3fn, device=device)
+        if use_out
+        else None
+    )
+
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""scaled_mm(): expected the mat2 argument to be a 2D tensor (matrix), got 1D of shape [16]""",
+        gpu="""_scaled_mm: mat2 must be a matrix, got 1-D tensor""",
+    ):
+      if use_out:
+        torch.ops.aten._scaled_mm.out(mat1, mat2, scale_a, scale_b, out=out)
+      else:
+        torch._scaled_mm(mat1, mat2, scale_a, scale_b)
+
+  def test_scaled_mm_invalid_self_dtype(self):
+    """Tests that scaled_mm rejects non-FP8/FP4 self dtype."""
+    device = et.device()
+    mat1 = torch.randn(16, 16, dtype=torch.float32, device=device)
+    mat2 = (
+        torch.randn(16, 16, dtype=torch.float32, device=device)
+        .to(torch.float8_e4m3fn)
+        .t()
+    )
+    scale_a = torch.tensor([1.0], dtype=torch.float32, device=device)
+    scale_b = torch.tensor([1.0], dtype=torch.float32, device=device)
+
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""scaled_mm(): expected self to have dtype float8_e4m3fn, float8_e5m2, or float4_e2m1fn_x2, got float32""",
+        gpu="""Invalid scaling configuration.
+- For TensorWise scaling, a and b should be float8, scales should be float and singletons.
+- For RowWise scaling, a and b should be float8, scales should be float, scale_a should be (16, 1) and scale_b should be (1, 16), and both should be contiguous.
+- For BlockWise 1x128 scaling, a and b should be float8, scales should be float, scale_a should be (16, 1) and scale_b should be (1, 16), and both should be outer-dim-major.
+- For BlockWise 128x128 scaling, a and b should be float8, scales should be float, scale_a should be (1, 1) and scale_b should be (1, 1), and both should be near-inner-dim-major (with 16-byte aligned strides).
+- For Blockwise 1x32 scaling, a and b should be float8, scales should be float8_e8m0fnu, scale_a should have 512 elements and scale_b should have 512 elements, and both should be contiguous.
+- For Blockwise 1x16 scaling, a and b should be float4 (packed 2x), scales should be float8_e4m3fn, scale_a should have 512 elements and scale_b should have 512 elements, and both should be contiguous.
+Got a.dtype()=Float, scale_a.dtype()=Float, scale_a.size()=[1], scale_a.stride()=[1], b.dtype()=Float8_e4m3fn, scale_b.dtype()=Float, scale_b.size()=[1] and scale_b.stride()=[1]""",
+    ):
+      torch._scaled_mm(mat1, mat2, scale_a, scale_b, out_dtype=torch.bfloat16)
+
+  def test_scaled_mm_invalid_mat2_dtype(self):
+    """Tests that scaled_mm rejects non-FP8/FP4 mat2 dtype."""
+    device = et.device()
+    mat1 = torch.randn(16, 16, dtype=torch.float32, device=device).to(
+        torch.float8_e4m3fn
+    )
+    mat2 = torch.randn(16, 16, dtype=torch.bfloat16, device=device).t()
+    scale_a = torch.tensor([1.0], dtype=torch.float32, device=device)
+    scale_b = torch.tensor([1.0], dtype=torch.float32, device=device)
+
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""scaled_mm(): expected mat2 to have dtype float8_e4m3fn, float8_e5m2, or float4_e2m1fn_x2, got bfloat16""",
+        gpu="""Invalid scaling configuration.
+- For TensorWise scaling, a and b should be float8, scales should be float and singletons.
+- For RowWise scaling, a and b should be float8, scales should be float, scale_a should be (16, 1) and scale_b should be (1, 16), and both should be contiguous.
+- For BlockWise 1x128 scaling, a and b should be float8, scales should be float, scale_a should be (16, 1) and scale_b should be (1, 16), and both should be outer-dim-major.
+- For BlockWise 128x128 scaling, a and b should be float8, scales should be float, scale_a should be (1, 1) and scale_b should be (1, 1), and both should be near-inner-dim-major (with 16-byte aligned strides).
+- For Blockwise 1x32 scaling, a and b should be float8, scales should be float8_e8m0fnu, scale_a should have 512 elements and scale_b should have 512 elements, and both should be contiguous.
+- For Blockwise 1x16 scaling, a and b should be float4 (packed 2x), scales should be float8_e4m3fn, scale_a should have 512 elements and scale_b should have 512 elements, and both should be contiguous.
+Got a.dtype()=Float8_e4m3fn, scale_a.dtype()=Float, scale_a.size()=[1], scale_a.stride()=[1], b.dtype()=BFloat16, scale_b.dtype()=Float, scale_b.size()=[1] and scale_b.stride()=[1]""",
+    ):
+      torch._scaled_mm(mat1, mat2, scale_a, scale_b, out_dtype=torch.bfloat16)
+
+  def test_scaled_mm_mixed_fp8_and_fp4_dtypes(self):
+    """Tests that scaled_mm rejects mixing float8 and float4_e2m1fn_x2."""
+    device = et.device()
+    mat1 = torch.randn(16, 16, dtype=torch.float32, device=device).to(
+        torch.float8_e4m3fn
+    )
+    mat2 = (
+        torch.zeros(16, 16, dtype=torch.uint8, device=device)
+        .view(torch.float4_e2m1fn_x2)
+        .t()
+    )
+    scale_a = torch.tensor([1.0], dtype=torch.float32, device=device)
+    scale_b = torch.tensor([1.0], dtype=torch.float32, device=device)
+
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""scaled_mm(): expected self and mat2 to be both float8 or both float4_e2m1fn_x2, got float8_e4m3fn and float4_e2m1fn_x2""",
+        gpu="""Invalid scaling configuration.
+- For TensorWise scaling, a and b should be float8, scales should be float and singletons.
+- For RowWise scaling, a and b should be float8, scales should be float, scale_a should be (16, 1) and scale_b should be (1, 16), and both should be contiguous.
+- For BlockWise 1x128 scaling, a and b should be float8, scales should be float, scale_a should be (16, 1) and scale_b should be (1, 16), and both should be outer-dim-major.
+- For BlockWise 128x128 scaling, a and b should be float8, scales should be float, scale_a should be (1, 1) and scale_b should be (1, 1), and both should be near-inner-dim-major (with 16-byte aligned strides).
+- For Blockwise 1x32 scaling, a and b should be float8, scales should be float8_e8m0fnu, scale_a should have 512 elements and scale_b should have 512 elements, and both should be contiguous.
+- For Blockwise 1x16 scaling, a and b should be float4 (packed 2x), scales should be float8_e4m3fn, scale_a should have 512 elements and scale_b should have 512 elements, and both should be contiguous.
+Got a.dtype()=Float8_e4m3fn, scale_a.dtype()=Float, scale_a.size()=[1], scale_a.stride()=[1], b.dtype()=Float4_e2m1fn_x2, scale_b.dtype()=Float, scale_b.size()=[1] and scale_b.stride()=[1]""",
+    ):
+      torch._scaled_mm(mat1, mat2, scale_a, scale_b, out_dtype=torch.bfloat16)
+
+  def test_scaled_mm_invalid_bias_dim(self):
+    """Tests that scaled_mm rejects 3D bias."""
+    device = et.device()
+    mat1 = torch.randn(16, 16, dtype=torch.float32, device=device).to(
+        torch.float8_e4m3fn
+    )
+    mat2 = (
+        torch.randn(16, 16, dtype=torch.float32, device=device)
+        .to(torch.float8_e4m3fn)
+        .t()
+    )
+    scale_a = torch.tensor([1.0], dtype=torch.float32, device=device)
+    scale_b = torch.tensor([1.0], dtype=torch.float32, device=device)
+    bias = torch.zeros(1, 1, 1, dtype=torch.bfloat16, device=device)
+
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""scaled_mm(): expected bias to be 1D or 2D tensor, got 3D""",
+        gpu="""Bias must be size 16 but got 1""",
+    ):
+      torch._scaled_mm(
+          mat1, mat2, scale_a, scale_b, bias=bias, out_dtype=torch.bfloat16
+      )
+
+  @parameterized.named_parameters(
+      ("1d_wrong_len", (5,), "[5]", 5),
+      ("2d_wrong_rows", (2, 16), "[2, 16]", 32),
+  )
+  def test_scaled_mm_invalid_bias_shape(self, shape, shape_str, numel):
+    """Tests that scaled_mm rejects bias with mismatched shape."""
+    device = et.device()
+    mat1 = torch.randn(16, 16, dtype=torch.float32, device=device).to(
+        torch.float8_e4m3fn
+    )
+    mat2 = (
+        torch.randn(16, 16, dtype=torch.float32, device=device)
+        .to(torch.float8_e4m3fn)
+        .t()
+    )
+    scale_a = torch.tensor([1.0], dtype=torch.float32, device=device)
+    scale_b = torch.tensor([1.0], dtype=torch.float32, device=device)
+    bias = torch.zeros(shape, dtype=torch.bfloat16, device=device)
+
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu=f"""scaled_mm(): expected bias to have shape [16], [1, 16], or [16, 16], got {shape_str}""",
+        gpu=f"""Bias must be size 16 but got {numel}""",
+    ):
+      torch._scaled_mm(
+          mat1, mat2, scale_a, scale_b, bias=bias, out_dtype=torch.bfloat16
+      )
+
+  def test_scaled_mm_invalid_scale_dtype(self):
+    """Tests that scaled_mm rejects non-float32 scale_a dtype."""
+    device = et.device()
+    mat1 = torch.randn(16, 16, dtype=torch.float32, device=device).to(
+        torch.float8_e4m3fn
+    )
+    mat2 = (
+        torch.randn(16, 16, dtype=torch.float32, device=device)
+        .to(torch.float8_e4m3fn)
+        .t()
+    )
+    scale_a = torch.ones(1, dtype=torch.bfloat16, device=device)
+    scale_b = torch.ones(1, dtype=torch.float32, device=device)
+
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""scaled_mm(): expected scale_a dtype to be float32, got bfloat16""",
+        gpu="""Invalid scaling configuration.
+- For TensorWise scaling, a and b should be float8, scales should be float and singletons.
+- For RowWise scaling, a and b should be float8, scales should be float, scale_a should be (16, 1) and scale_b should be (1, 16), and both should be contiguous.
+- For BlockWise 1x128 scaling, a and b should be float8, scales should be float, scale_a should be (16, 1) and scale_b should be (1, 16), and both should be outer-dim-major.
+- For BlockWise 128x128 scaling, a and b should be float8, scales should be float, scale_a should be (1, 1) and scale_b should be (1, 1), and both should be near-inner-dim-major (with 16-byte aligned strides).
+- For Blockwise 1x32 scaling, a and b should be float8, scales should be float8_e8m0fnu, scale_a should have 512 elements and scale_b should have 512 elements, and both should be contiguous.
+- For Blockwise 1x16 scaling, a and b should be float4 (packed 2x), scales should be float8_e4m3fn, scale_a should have 512 elements and scale_b should have 512 elements, and both should be contiguous.
+Got a.dtype()=Float8_e4m3fn, scale_a.dtype()=BFloat16, scale_a.size()=[1], scale_a.stride()=[1], b.dtype()=Float8_e4m3fn, scale_b.dtype()=Float, scale_b.size()=[1] and scale_b.stride()=[1]""",
+    ):
+      torch._scaled_mm(mat1, mat2, scale_a, scale_b, out_dtype=torch.bfloat16)
+
+  def test_scaled_mm_invalid_out_dtype(self):
+    """Tests that scaled_mm rejects unsupported out_dtype."""
+    device = et.device()
+    mat1 = torch.randn(16, 16, dtype=torch.float32, device=device).to(
+        torch.float8_e4m3fn
+    )
+    mat2 = (
+        torch.randn(16, 16, dtype=torch.float32, device=device)
+        .to(torch.float8_e4m3fn)
+        .t()
+    )
+    scale_a = torch.ones(1, dtype=torch.float32, device=device)
+    scale_b = torch.ones(1, dtype=torch.float32, device=device)
+
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""scaled_mm(): expected out dtype to be float32, bfloat16, float16, float8_e4m3fn, float8_e5m2, or float4_e2m1fn_x2, got int32""",
+        gpu="""CUDA error: CUBLAS_STATUS_NOT_SUPPORTED when calling `cublasLtMatmulAlgoGetHeuristic( ltHandle, computeDesc.descriptor(), Adesc.descriptor(), Bdesc.descriptor(), Cdesc.descriptor(), Ddesc.descriptor(), preference.descriptor(), 1, &heuristicResult, &returnedResult)`""",
+    ):
+      torch._scaled_mm(mat1, mat2, scale_a, scale_b, out_dtype=torch.int32)
+
+  def test_scaled_mm_invalid_bias_dtype(self):
+    """Tests that scaled_mm rejects unsupported bias dtype."""
+    device = et.device()
+    mat1 = torch.randn(16, 16, dtype=torch.float32, device=device).to(
+        torch.float8_e4m3fn
+    )
+    mat2 = (
+        torch.randn(16, 16, dtype=torch.float32, device=device)
+        .to(torch.float8_e4m3fn)
+        .t()
+    )
+    scale_a = torch.tensor([1.0], dtype=torch.float32, device=device)
+    scale_b = torch.tensor([1.0], dtype=torch.float32, device=device)
+    bias = torch.zeros(16, dtype=torch.int32, device=device)
+
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""scaled_mm(): expected bias dtype to be float32, bfloat16, or float16, got int32""",
+        gpu="""Bias must be BFloat16 or Half, but got Int""",
+    ):
+      torch._scaled_mm(
+          mat1, mat2, scale_a, scale_b, bias=bias, out_dtype=torch.bfloat16
+      )
+
+  def test_scaled_mm_invalid_3d_rowwise_scale_a(self):
+    """Tests that scaled_mm rejects 3D row-wise scale_a."""
+    device = et.device()
+    mat1 = torch.randn(16, 16, dtype=torch.float32, device=device).to(
+        torch.float8_e4m3fn
+    )
+    mat2 = (
+        torch.randn(16, 16, dtype=torch.float32, device=device)
+        .to(torch.float8_e4m3fn)
+        .t()
+    )
+    scale_a = torch.ones(16, 1, 1, dtype=torch.float32, device=device)
+    scale_b = torch.ones(1, 16, dtype=torch.float32, device=device)
+
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""scaled_mm(): expected row-wise scale_a to have shape [16, 1], got [16, 1, 1]""",
+        gpu="""Invalid scaling configuration.
+- For TensorWise scaling, a and b should be float8, scales should be float and singletons.
+- For RowWise scaling, a and b should be float8, scales should be float, scale_a should be (16, 1) and scale_b should be (1, 16), and both should be contiguous.
+- For BlockWise 1x128 scaling, a and b should be float8, scales should be float, scale_a should be (16, 1) and scale_b should be (1, 16), and both should be outer-dim-major.
+- For BlockWise 128x128 scaling, a and b should be float8, scales should be float, scale_a should be (1, 1) and scale_b should be (1, 1), and both should be near-inner-dim-major (with 16-byte aligned strides).
+- For Blockwise 1x32 scaling, a and b should be float8, scales should be float8_e8m0fnu, scale_a should have 512 elements and scale_b should have 512 elements, and both should be contiguous.
+- For Blockwise 1x16 scaling, a and b should be float4 (packed 2x), scales should be float8_e4m3fn, scale_a should have 512 elements and scale_b should have 512 elements, and both should be contiguous.
+Got a.dtype()=Float8_e4m3fn, scale_a.dtype()=Float, scale_a.size()=[16, 1, 1], scale_a.stride()=[1, 1, 1], b.dtype()=Float8_e4m3fn, scale_b.dtype()=Float, scale_b.size()=[1, 16] and scale_b.stride()=[16, 1]""",
+    ):
+      torch._scaled_mm(mat1, mat2, scale_a, scale_b, out_dtype=torch.bfloat16)
+
   def test_scaled_mm_invalid_scale_a_size(self):
     """Tests that scaled_mm fails if scale_a has numel > 1."""
     device = et.device()
@@ -15467,6 +15750,362 @@ Note: this function is intended to be used with the output produced by torch.lin
           swizzle_b,
           None,
           None,
+      )
+
+  def test_scaled_mm_v2_0d_self(self):
+    """Tests that _scaled_mm_v2 validates rank before indexing self.size(0)."""
+    (
+        _,
+        mat2_tpu,
+        scale_a_tpu,
+        recipe_a,
+        swizzle_a,
+        scale_b_tpu,
+        recipe_b,
+        swizzle_b,
+    ) = et.get_scaled_mm_v2_default_inputs()
+    dev = et.device()
+    self_0d = torch.tensor(1.0, dtype=torch.float32, device=dev).to(
+        torch.float8_e4m3fn
+    )
+    err_type = RuntimeError if et.is_on_tpu() else ValueError
+    with et.assert_raises_message(
+        err_type,
+        tpu="""scaled_mm_v2(): expected the self argument to be a 2D tensor (matrix), got 0D of shape []""",
+        gpu="""mat_a must be a matrix""",
+    ):
+      torch._scaled_mm_v2(
+          self_0d,
+          mat2_tpu.t(),
+          scale_a_tpu,
+          recipe_a,
+          swizzle_a,
+          scale_b_tpu,
+          recipe_b,
+          swizzle_b,
+          None,
+          torch.bfloat16,
+      )
+
+  @parameterized.named_parameters(
+      ("default", False),
+      ("out", True),
+  )
+  def test_scaled_mm_v2_non_2d_mat2(self, use_out):
+    """Tests that _scaled_mm_v2 validates rank before indexing mat2.size(1)."""
+    (
+        self_tpu,
+        _,
+        scale_a_tpu,
+        recipe_a,
+        swizzle_a,
+        scale_b_tpu,
+        recipe_b,
+        swizzle_b,
+    ) = et.get_scaled_mm_v2_default_inputs()
+    dev = et.device()
+    mat2_1d = torch.randn(16, dtype=torch.float32, device=dev).to(
+        torch.float8_e4m3fn
+    )
+    out = (
+        torch.empty((16, 16), dtype=torch.bfloat16, device=dev)
+        if use_out
+        else None
+    )
+    err_type = RuntimeError if et.is_on_tpu() else ValueError
+    with et.assert_raises_message(
+        err_type,
+        tpu="""scaled_mm_v2(): expected the mat2 argument to be a 2D tensor (matrix), got 1D of shape [16]""",
+        gpu="""mat_b must be a matrix""",
+    ):
+      if use_out:
+        torch.ops.aten._scaled_mm_v2.out(
+            self_tpu,
+            mat2_1d,
+            scale_a_tpu,
+            recipe_a,
+            swizzle_a,
+            scale_b_tpu,
+            recipe_b,
+            swizzle_b,
+            None,
+            torch.bfloat16,
+            out=out,
+        )
+      else:
+        torch._scaled_mm_v2(
+            self_tpu,
+            mat2_1d,
+            scale_a_tpu,
+            recipe_a,
+            swizzle_a,
+            scale_b_tpu,
+            recipe_b,
+            swizzle_b,
+            None,
+            torch.bfloat16,
+        )
+
+  def test_scaled_mm_v2_invalid_operand_dtype(self):
+    """Tests that _scaled_mm_v2 rejects non-FP8/FP4 operand dtypes."""
+    (
+        self_tpu,
+        _,
+        scale_a_tpu,
+        recipe_a,
+        swizzle_a,
+        scale_b_tpu,
+        recipe_b,
+        swizzle_b,
+    ) = et.get_scaled_mm_v2_default_inputs()
+    dev = et.device()
+    mat2_bf16 = torch.randn(16, 16, dtype=torch.bfloat16, device=dev).t()
+    err_type = RuntimeError if et.is_on_tpu() else ValueError
+    with et.assert_raises_message(
+        err_type,
+        tpu="""scaled_mm_v2(): expected mat2 to have dtype float8_e4m3fn, float8_e5m2, or float4_e2m1fn_x2, got bfloat16""",
+        gpu="""Expected both inputs to be fp8 or fp4 types but got mat_a.dtype=Float8_e4m3fn and mat_b.dtype=BFloat16""",
+    ):
+      torch._scaled_mm_v2(
+          self_tpu,
+          mat2_bf16,
+          scale_a_tpu,
+          recipe_a,
+          swizzle_a,
+          scale_b_tpu,
+          recipe_b,
+          swizzle_b,
+          None,
+          torch.bfloat16,
+      )
+
+  def test_scaled_mm_v2_invalid_bias_shape(self):
+    """Tests that _scaled_mm_v2 rejects bias with mismatched shape."""
+    (
+        self_tpu,
+        mat2_tpu,
+        scale_a_tpu,
+        recipe_a,
+        swizzle_a,
+        scale_b_tpu,
+        recipe_b,
+        swizzle_b,
+    ) = et.get_scaled_mm_v2_default_inputs()
+    dev = et.device()
+    bias = torch.zeros(5, dtype=torch.bfloat16, device=dev)
+    err_type = RuntimeError if et.is_on_tpu() else ValueError
+    with et.assert_raises_message(
+        err_type,
+        tpu="""scaled_mm_v2(): expected bias to have shape [16], [1, 16], or [16, 16], got [5]""",
+        gpu="""Bias must be size 16 but got 5""",
+    ):
+      torch._scaled_mm_v2(
+          self_tpu,
+          mat2_tpu.t(),
+          scale_a_tpu,
+          recipe_a,
+          swizzle_a,
+          scale_b_tpu,
+          recipe_b,
+          swizzle_b,
+          bias,
+          torch.bfloat16,
+      )
+
+  def test_scaled_mm_v2_invalid_tensorwise_scale_numel(self):
+    """Tests that _scaled_mm_v2 rejects non-unit scale for TensorWise recipe."""
+    (
+        self_tpu,
+        mat2_tpu,
+        _,
+        recipe_a,
+        swizzle_a,
+        scale_b_tpu,
+        recipe_b,
+        swizzle_b,
+    ) = et.get_scaled_mm_v2_default_inputs()
+    dev = et.device()
+    bad_scale_a = [torch.ones(2, dtype=torch.float32, device=dev)]
+    err_type = RuntimeError if et.is_on_tpu() else ValueError
+    with et.assert_raises_message(
+        err_type,
+        tpu="""scaled_mm_v2(): expected scale_a to have 1 element for TensorWise scaling, got 2""",
+        gpu="""scale_a must have 1 Float element""",
+    ):
+      torch._scaled_mm_v2(
+          self_tpu,
+          mat2_tpu.t(),
+          bad_scale_a,
+          recipe_a,
+          swizzle_a,
+          scale_b_tpu,
+          recipe_b,
+          swizzle_b,
+          None,
+          torch.bfloat16,
+      )
+
+  def test_scaled_mm_v2_invalid_rowwise_scale_numel(self):
+    """Tests that _scaled_mm_v2 rejects mismatched numel for RowWise recipe."""
+    (
+        self_tpu,
+        mat2_tpu,
+        _,
+        _,
+        swizzle_a,
+        _,
+        _,
+        swizzle_b,
+    ) = et.get_scaled_mm_v2_default_inputs()
+    dev = et.device()
+    bad_scale_a = [torch.ones(2, dtype=torch.float32, device=dev)]
+    scale_b_row = [torch.ones(1, 16, dtype=torch.float32, device=dev)]
+    err_type = RuntimeError if et.is_on_tpu() else ValueError
+    with et.assert_raises_message(
+        err_type,
+        tpu="""scaled_mm_v2(): expected scale_a to have 16 elements for RowWise scaling, got 2""",
+        gpu="""scale_a must have 16 Float elements, got 2""",
+    ):
+      torch._scaled_mm_v2(
+          self_tpu,
+          mat2_tpu.t(),
+          bad_scale_a,
+          [1],  # RowWise
+          swizzle_a,
+          scale_b_row,
+          [1],  # RowWise
+          swizzle_b,
+          None,
+          torch.bfloat16,
+      )
+
+  def test_scaled_mm_v2_invalid_rowwise_scale_orientation(self):
+    """Tests that _scaled_mm_v2 rejects wrong 2D orientation for RowWise."""
+    (
+        self_tpu,
+        mat2_tpu,
+        _,
+        _,
+        swizzle_a,
+        _,
+        _,
+        swizzle_b,
+    ) = et.get_scaled_mm_v2_default_inputs()
+    dev = et.device()
+    bad_scale_a = [torch.ones(1, 16, dtype=torch.float32, device=dev)]
+    scale_b_row = [torch.ones(1, 16, dtype=torch.float32, device=dev)]
+    err_type = RuntimeError if et.is_on_tpu() else ValueError
+    with et.assert_raises_message(
+        err_type,
+        tpu="""scaled_mm_v2(): expected row-wise scale_a to have shape [16, 1], got [1, 16]""",
+        gpu="""scale_a must have shape [16, 1], got [[1, 16]]""",
+    ):
+      torch._scaled_mm_v2(
+          self_tpu,
+          mat2_tpu.t(),
+          bad_scale_a,
+          [1],  # RowWise
+          swizzle_a,
+          scale_b_row,
+          [1],  # RowWise
+          swizzle_b,
+          None,
+          torch.bfloat16,
+      )
+
+  def test_scaled_mm_v2_blockwise_k_not_divisible_by_32(self):
+    """Tests _scaled_mm_v2 rejects K not divisible by 32 for BlockWise1x32."""
+    dev = et.device()
+    mat1 = torch.randn(128, 16, dtype=torch.float32, device=dev).to(
+        torch.float8_e4m3fn
+    )
+    mat2 = (
+        torch.randn(128, 16, dtype=torch.float32, device=dev)
+        .to(torch.float8_e4m3fn)
+        .t()
+    )
+    scale_a = [torch.ones(512, dtype=torch.float8_e8m0fnu, device=dev)]
+    scale_b = [torch.ones(512, dtype=torch.float8_e8m0fnu, device=dev)]
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""scaled_mm_v2(): expected contracting dimension to be divisible by 32 for BlockWise1x32 scaling, got 16""",
+        gpu="""CUDA error: CUBLAS_STATUS_NOT_SUPPORTED when calling `cublasLtMatmulAlgoGetHeuristic( ltHandle, computeDesc.descriptor(), Adesc.descriptor(), Bdesc.descriptor(), Cdesc.descriptor(), Ddesc.descriptor(), preference.descriptor(), 1, &heuristicResult, &returnedResult)`""",
+    ):
+      torch._scaled_mm_v2(
+          mat1,
+          mat2,
+          scale_a,
+          [3],  # BlockWise1x32
+          [1],  # SWIZZLE_32_4_4
+          scale_b,
+          [3],  # BlockWise1x32
+          [1],  # SWIZZLE_32_4_4
+          None,
+          torch.bfloat16,
+      )
+
+  def test_scaled_mm_v2_invalid_blockwise_scale_dtype(self):
+    """Tests that _scaled_mm_v2 rejects unsupported BlockWise1x32 scale dtype."""
+    dev = et.device()
+    mat1 = torch.randn(128, 128, dtype=torch.float32, device=dev).to(
+        torch.float8_e4m3fn
+    )
+    mat2 = (
+        torch.randn(128, 128, dtype=torch.float32, device=dev)
+        .to(torch.float8_e4m3fn)
+        .t()
+    )
+    bad_scale_a = [torch.ones(512, dtype=torch.int32, device=dev)]
+    scale_b = [torch.ones(512, dtype=torch.float8_e8m0fnu, device=dev)]
+    err_type = RuntimeError if et.is_on_tpu() else ValueError
+    with et.assert_raises_message(
+        err_type,
+        tpu="""scaled_mm_v2(): expected scale_a dtype to be float32 or float8_e8m0fnu for BlockWise1x32 scaling, got int32""",
+        gpu="""For Blockwise scaling with SWIZZLE_32_4_4 scale_a should have 512 elements, got: 512""",
+    ):
+      torch._scaled_mm_v2(
+          mat1,
+          mat2,
+          bad_scale_a,
+          [3],  # BlockWise1x32
+          [1],  # SWIZZLE_32_4_4
+          scale_b,
+          [3],  # BlockWise1x32
+          [1],  # SWIZZLE_32_4_4
+          None,
+          torch.bfloat16,
+      )
+
+  def test_scaled_mm_v2_invalid_blockwise_scale_shape(self):
+    """Tests _scaled_mm_v2 rejects bad NO_SWIZZLE BlockWise1x32 scale shape."""
+    dev = et.device()
+    mat1 = torch.randn(32, 64, dtype=torch.float32, device=dev).to(
+        torch.float8_e4m3fn
+    )
+    mat2 = (
+        torch.randn(32, 64, dtype=torch.float32, device=dev)
+        .to(torch.float8_e4m3fn)
+        .t()
+    )
+    bad_scale_a = [torch.ones(1, dtype=torch.float8_e8m0fnu, device=dev)]
+    scale_b = [torch.ones(2, 32, dtype=torch.float8_e8m0fnu, device=dev)]
+    err_type = RuntimeError if et.is_on_tpu() else ValueError
+    with et.assert_raises_message(
+        err_type,
+        tpu="""scaled_mm_v2(): expected scale_a to have shape [32, 2] for BlockWise1x32 scaling, got [1]""",
+        gpu="""For Blockwise scaling with SWIZZLE_32_4_4 scale_a should have 512 elements, got: 1""",
+    ):
+      torch._scaled_mm_v2(
+          mat1,
+          mat2,
+          bad_scale_a,
+          [3],  # BlockWise1x32
+          [0],  # NO_SWIZZLE
+          scale_b,
+          [3],  # BlockWise1x32
+          [0],  # NO_SWIZZLE
+          None,
+          torch.bfloat16,
       )
 
   def test_scaled_mm_v2_incompatible_shapes(self):
@@ -15952,7 +16591,7 @@ Note: this function is intended to be used with the output produced by torch.lin
     err_type = RuntimeError if et.is_on_tpu() else Exception
     with et.assert_raises_message(
         err_type,
-        tpu="""scaled_mm_v2(): expected bias dtype to be float32 or bfloat16, got int32""",
+        tpu="""scaled_mm_v2(): expected bias dtype to be float32, bfloat16, or float16, got int32""",
         gpu=re.compile(
             r".*(Bias must be|bias|torch\._scaled_mm.*is only supported on CUDA"
             r" devices).*",

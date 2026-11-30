@@ -235,7 +235,7 @@ csrc/ops/scaled_dot_product_attention/flash_attention_kernel_builder.cc: {remain
 csrc/ops/scaled_dot_product_attention/scaled_dot_product_attention_aten_kernels.cc: {remaining: 0, total: 1, infeasible: 0}
 csrc/ops/scaled_dot_product_attention/scaled_dot_product_attention_shlo.cc: {remaining: 0, total: 5, infeasible: 0}
 csrc/ops/scaled_dot_product_attention/util.cc: {remaining: 0, total: 3, infeasible: 3}
-csrc/ops/scaled_mm/scaled_mm_aten_kernels.cc: {remaining: 0, total: 21, infeasible: 0}
+csrc/ops/scaled_mm/scaled_mm_aten_kernels.cc: {remaining: 0, total: 31, infeasible: 0}
 csrc/ops/scan_builder.cc: {remaining: 0, total: 8, infeasible: 8}
 csrc/ops/scatter/scatter.cc: {remaining: 0, total: 1, infeasible: 1}
 csrc/ops/scatter/scatter_aten_kernels.cc: {remaining: 0, total: 4, infeasible: 0}

@@ -4696,6 +4696,63 @@ class OpsUnitTest(TorchTpuVsCpuTestBase):
 
     self.assert_close_tpu_vs_cpu(compute, rtol=1.6e-2, atol=5e-2)
 
+  @parameterized.named_parameters(
+      ("no_bias", False),
+      ("with_fp16_bias", True),
+  )
+  def test_scaled_mm_unit_numel_3d_scales(self, use_bias):
+    """Tests 3D unit-numel scales and fp16 bias produce 2D output."""
+    m, k, n = 16, 16, 16
+    a_fp8 = torch.randn(m, k, dtype=torch.float32).to(torch.float8_e4m3fn)
+    b_fp8 = torch.randn(n, k, dtype=torch.float32).to(torch.float8_e4m3fn).t()
+    scale_a = torch.full((1, 1, 1), 1.5, dtype=torch.float32)
+    scale_b = torch.full((1, 1, 1), 0.5, dtype=torch.float32)
+    scale_result = torch.full((1, 1, 1), 2.0, dtype=torch.float32)
+    bias = torch.randn(n, dtype=torch.float16) if use_bias else None
+
+    def compute_v1(device):
+      if device == "cpu":
+        out = torch.mm(a_fp8.float(), b_fp8.float()) * 1.5 * 0.5
+        if bias is not None:
+          out = out + bias.float()
+        return (out * 2.0).to(torch.bfloat16)
+      res = torch._scaled_mm(
+          a_fp8.to(device),
+          b_fp8.to(device),
+          scale_a.to(device),
+          scale_b.to(device),
+          bias=bias.to(device) if bias is not None else None,
+          scale_result=scale_result.to(device),
+          out_dtype=torch.bfloat16,
+      )
+      self.assertEqual(res.shape, (m, n))
+      return res
+
+    self.assert_close_tpu_vs_cpu(compute_v1, rtol=1.6e-2, atol=5e-2)
+
+    def compute_v2(device):
+      if device == "cpu":
+        out = torch.mm(a_fp8.float(), b_fp8.float()) * 1.5 * 0.5
+        if bias is not None:
+          out = out + bias.float()
+        return out.to(torch.bfloat16)
+      res = torch._scaled_mm_v2(
+          a_fp8.to(device),
+          b_fp8.to(device),
+          [scale_a.to(device)],
+          [0],
+          [0],
+          [scale_b.to(device)],
+          [0],
+          [0],
+          bias.to(device) if bias is not None else None,
+          torch.bfloat16,
+      )
+      self.assertEqual(res.shape, (m, n))
+      return res
+
+    self.assert_close_tpu_vs_cpu(compute_v2, rtol=1.6e-2, atol=5e-2)
+
   @parameterized.product(
       out_dtype=[torch.bfloat16, torch.float32],
       dtype=[torch.float8_e4m3fn, torch.float8_e5m2],

@@ -6054,6 +6054,93 @@ class PyBindErrorUtilsErrorsTest(et.TpuOnlyErrorTestBase):
           grad_out, inp, [4], rstd_1d, None, [True, False]
       )
 
+  @et.why_tpu_only(
+      "Upstream CUDA _scaled_mm_v2 RowWise only checks scale_b.stride(1) == 1"
+      " and accepts [N, 1], whereas TorchTPU enforces [1, N] orientation."
+  )
+  def test_scaled_mm_v2_invalid_rowwise_scale_b_orientation(self):
+    (
+        self_tpu,
+        mat2_tpu,
+        _,
+        _,
+        swizzle_a,
+        _,
+        _,
+        swizzle_b,
+    ) = et.get_scaled_mm_v2_default_inputs()
+    dev = et.device()
+    scale_a_row = [torch.ones(16, 1, dtype=torch.float32, device=dev)]
+    bad_scale_b = [torch.ones(16, 1, dtype=torch.float32, device=dev)]
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""scaled_mm_v2(): expected row-wise scale_b to have shape [1, 16], got [16, 1]""",
+    ):
+      torch._scaled_mm_v2(
+          self_tpu,
+          mat2_tpu.t(),
+          scale_a_row,
+          [1],  # RowWise
+          swizzle_a,
+          bad_scale_b,
+          [1],  # RowWise
+          swizzle_b,
+          None,
+          torch.bfloat16,
+      )
+
+  @parameterized.named_parameters(
+      ("default", False),
+      ("out", True),
+  )
+  @et.why_tpu_only(
+      "TorchTPU _scaled_mm_v2 rejects float4_e2m1fn_x2 output (including when"
+      " out_dtype is omitted) because float4_e2m1fn_x2 is stored packed 2x"
+      " along its last dimension."
+  )
+  def test_scaled_mm_v2_fp4_omitted_out_dtype(self, use_out):
+    dev = et.device()
+    mat1 = torch.empty((16, 16), dtype=torch.float4_e2m1fn_x2, device=dev)
+    mat2 = torch.empty((16, 16), dtype=torch.float4_e2m1fn_x2, device=dev).t()
+    scale_a = [torch.ones(1, dtype=torch.float32, device=dev)]
+    scale_b = [torch.ones(1, dtype=torch.float32, device=dev)]
+    out = (
+        torch.empty((16, 16), dtype=torch.float4_e2m1fn_x2, device=dev)
+        if use_out
+        else None
+    )
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""scaled_mm_v2(): expected out dtype to be float32, bfloat16, or float16, got float4_e2m1fn_x2""",
+    ):
+      if use_out:
+        torch.ops.aten._scaled_mm_v2.out(
+            mat1,
+            mat2,
+            scale_a,
+            [0],
+            [0],
+            scale_b,
+            [0],
+            [0],
+            None,
+            None,
+            out=out,
+        )
+      else:
+        torch._scaled_mm_v2(
+            mat1,
+            mat2,
+            scale_a,
+            [0],
+            [0],
+            scale_b,
+            [0],
+            [0],
+            None,
+            None,
+        )
+
 
 def _tensor_too_large_for_the_device() -> torch.Tensor:
   """Returns a tensor that runs out of memory when it is materialized."""
