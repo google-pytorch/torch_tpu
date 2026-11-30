@@ -8411,6 +8411,100 @@ class OpsUnitTest(TorchTpuVsCpuTestBase):
 
     self.assert_close_tpu_vs_cpu(compute, check_value=CheckValueMode.SKIP)
 
+  @parameterized.named_parameters(
+      ("bfloat16", torch.bfloat16),
+      ("float16", torch.float16),
+      ("float32", torch.float32),
+      ("float64", torch.float64),
+  )
+  def test_uniform_support_and_precision(self, dtype: torch.dtype) -> None:
+    """Tests uniform_ opmath resolution, [from, to) clamping, and RNG offset."""
+    tpu_device = torch.device("tpu")
+    torch.manual_seed(42)
+
+    u = torch.empty(10_000, device=tpu_device, dtype=dtype).uniform_(
+        -100.0, 100.0
+    )
+    self.assertTrue(torch.all(u >= -100.0).item())
+    self.assertTrue(torch.all(u < 100.0).item())
+    self.assert_close(
+        golden_result=torch.tensor(0.0, dtype=torch.float32),
+        torch_tpu_result=u.float().mean().cpu(),
+        atol=5.0,
+    )
+    if dtype == torch.bfloat16:
+      self.assertGreater(u.unique().numel(), 1000)
+    elif dtype == torch.float16:
+      self.assertGreater(u.unique().numel(), 4000)
+
+    # Half-open [0, 1) must never leak 1.0 even after float32 -> dtype rounding.
+    u01 = torch.empty(10_000, device=tpu_device, dtype=dtype).uniform_(0.0, 1.0)
+    self.assertTrue(torch.all(u01 >= 0.0).item())
+    self.assertTrue(torch.all(u01 < 1.0).item())
+
+    # Tight negative interval must never leak the upper bound `to`.
+    # For bfloat16/float16/float32, test a 1-ULP interval where every output
+    # must clamp back to `from_val`. TPU emulates float64 via DF64 (pair of
+    # float32 limbs), which can represent intermediate values between 1-ULP
+    # IEEE float64 endpoints before host conversion, so use a wider negative
+    # interval for float64.
+    from_val = -10.0
+    if dtype == torch.float64:
+      to_val = -9.9375
+    else:
+      to_val = torch.nextafter(
+          torch.tensor(from_val, dtype=dtype), torch.tensor(0.0, dtype=dtype)
+      ).item()
+    u_tight = (
+        torch.empty(4096, device=tpu_device, dtype=dtype)
+        .uniform_(from_val, to_val)
+        .cpu()
+    )
+    self.assertTrue(torch.all(u_tight >= from_val).item())
+    self.assertTrue(torch.all(u_tight < to_val).item())
+    if dtype != torch.float64:
+      self.assertTrue(
+          torch.equal(u_tight, torch.full((4096,), from_val, dtype=dtype))
+      )
+
+    # Equal bounds [c, c] return c.
+    u_eq = torch.empty(16, device=tpu_device, dtype=dtype).uniform_(3.5, 3.5)
+    self.assertTrue(
+        torch.equal(u_eq.cpu(), torch.full((16,), 3.5, dtype=dtype))
+    )
+
+    # Generator offset advancement must match compute_dtype bitwidth (32 for
+    # bfloat16/float16/float32, 64 for float64).
+    gen = torch.Generator(device=tpu_device).manual_seed(1234)
+    self.assertEqual(gen.get_offset(), 0)
+    n_gen = 256
+    torch.empty(n_gen, device=tpu_device, dtype=dtype).uniform_(
+        0.0, 1.0, generator=gen
+    )
+    compute_bits = 64 if dtype == torch.float64 else 32
+    expected_offset = (n_gen * compute_bits + 127) // 128
+    self.assertEqual(gen.get_offset(), expected_offset)
+
+    # Verify bernoulli_ also advances offset using the uniform compute bitwidth
+    # (32 bits for bfloat16/float16/float32, 64 bits for float64).
+    gen_bern = torch.Generator(device=tpu_device).manual_seed(1234)
+    torch.empty(n_gen, device=tpu_device, dtype=dtype).bernoulli_(
+        0.5, generator=gen_bern
+    )
+    self.assertEqual(gen_bern.get_offset(), expected_offset)
+
+    # Complex uniform_ draws 2 real elements per complex element.
+    if dtype in (torch.float32, torch.float64):
+      complex_dtype = (
+          torch.complex64 if dtype == torch.float32 else torch.complex128
+      )
+      gen_c = torch.Generator(device=tpu_device).manual_seed(1234)
+      torch.empty(n_gen, device=tpu_device, dtype=complex_dtype).uniform_(
+          0.0, 1.0, generator=gen_c
+      )
+      expected_complex_offset = (2 * n_gen * compute_bits + 127) // 128
+      self.assertEqual(gen_c.get_offset(), expected_complex_offset)
+
   def test_random_reproducible(self):
     t = torch.zeros(
         10,
@@ -10579,6 +10673,103 @@ class OpsUnitTest(TorchTpuVsCpuTestBase):
       )
 
     self.assert_close_tpu_vs_cpu(compute_tensor_tensor_out)
+
+  @parameterized.named_parameters(
+      ("bfloat16", torch.bfloat16),
+      ("float16", torch.float16),
+  )
+  def test_normal_low_precision_resolution_and_tails(
+      self, dtype: torch.dtype
+  ) -> None:
+    """Tests normal_/normal fp32 opmath resolution, tails, and RNG offset."""
+    tpu_device = torch.device("tpu")
+    torch.manual_seed(42)
+
+    n = torch.empty(200_000, device=tpu_device, dtype=dtype).normal_(0.0, 1.0)
+    self.assertTrue(torch.isfinite(n).all().item())
+    self.assertGreater(n.unique().numel(), 500)
+    self.assertGreater(n.float().abs().max().item(), 3.5)
+    self.assert_close(
+        golden_result=torch.tensor(0.0, dtype=torch.float32),
+        torch_tpu_result=n.float().mean().cpu(),
+        atol=0.05,
+    )
+    self.assert_close(
+        golden_result=torch.tensor(1.0, dtype=torch.float32),
+        torch_tpu_result=n.float().std().cpu(),
+        atol=0.05,
+    )
+
+    # Verify tensor-parameterized normal variants also compute in float32.
+    mean_val = 2.5
+    std_val = 0.5
+    mean_t = torch.full((50_000,), mean_val, device=tpu_device, dtype=dtype)
+    std_t = torch.full((50_000,), std_val, device=tpu_device, dtype=dtype)
+    for variant, fn in (
+        ("tensor_float", lambda: torch.normal(mean_t, std_val)),
+        ("float_tensor", lambda: torch.normal(mean_val, std_t)),
+        ("tensor_tensor", lambda: torch.normal(mean_t, std_t)),
+    ):
+      with self.subTest(variant=variant):
+        sample = fn()
+        self.assertEqual(sample.dtype, dtype)
+        self.assertTrue(torch.isfinite(sample).all().item())
+        self.assertGreater(sample.unique().numel(), 200)
+        z_max = ((sample.float() - mean_val).abs() / std_val).max().item()
+        self.assertGreater(z_max, 3.5)
+        self.assert_close(
+            golden_result=torch.tensor(mean_val, dtype=torch.float32),
+            torch_tpu_result=sample.float().mean().cpu(),
+            atol=0.05,
+        )
+        self.assert_close(
+            golden_result=torch.tensor(std_val, dtype=torch.float32),
+            torch_tpu_result=sample.float().std().cpu(),
+            atol=0.05,
+        )
+
+    # Generator offset advancement must use compute_dtype bitwidth (32 for
+    # bfloat16/float16) across in-place, functional, and out= variants.
+    n_gen = 256
+    expected_offset = (n_gen * 32 + 127) // 128
+    zeros = torch.zeros(n_gen, device=tpu_device, dtype=dtype)
+    ones = torch.ones(n_gen, device=tpu_device, dtype=dtype)
+    out_buf = torch.empty(n_gen, device=tpu_device, dtype=dtype)
+    for name, fn in (
+        (
+            "inplace",
+            lambda g: torch.empty(
+                n_gen, device=tpu_device, dtype=dtype
+            ).normal_(0.0, 1.0, generator=g),
+        ),
+        ("tensor_float", lambda g: torch.normal(zeros, 1.0, generator=g)),
+        (
+            "tensor_float_out",
+            lambda g: torch.normal(zeros, 1.0, generator=g, out=out_buf),
+        ),
+        (
+            "float_tensor_out",
+            lambda g: torch.normal(0.0, ones, generator=g, out=out_buf),
+        ),
+        (
+            "tensor_tensor_out",
+            lambda g: torch.normal(zeros, ones, generator=g, out=out_buf),
+        ),
+    ):
+      with self.subTest(offset_variant=name):
+        gen = torch.Generator(device=tpu_device).manual_seed(1234)
+        fn(gen)
+        self.assertEqual(gen.get_offset(), expected_offset)
+
+  def test_normal_complex_rng_offset(self) -> None:
+    """Tests that complex64 normal_ advances RNG offset by 64 bits/element."""
+    tpu_device = torch.device("tpu")
+    n_gen = 256
+    gen = torch.Generator(device=tpu_device).manual_seed(1234)
+    torch.empty(n_gen, device=tpu_device, dtype=torch.complex64).normal_(
+        0.0, 1.0, generator=gen
+    )
+    self.assertEqual(gen.get_offset(), (n_gen * 64 + 127) // 128)
 
   def test_normal_complex_scalar_mean_parity(self):
     # Complex in-place normal_(mean, std) and torch.normal(mean, std, size=...)

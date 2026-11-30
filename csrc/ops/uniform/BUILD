@@ -58,6 +58,8 @@ torch_tpu_cc_library(
     srcs = ["uniform.cc"],
     hdrs = ["uniform.h"],
     deps = [
+        "//csrc/common:aten_utils",
+        "//csrc/common:dtype",
         "//csrc/common:error_utils",
         "//csrc/common:to_string",
         "//csrc/ops:op_builder_utils",

@@ -95,35 +95,43 @@ absl::StatusOr<MlirOpResults<1>> BuildStandardNormalShlo(
 // Scales and shifts the standard normal distribution to match the requested
 // mean and standard deviation for real-valued outputs:
 // Y = std * X_std + mean.
+//
+// Computations run in `InferComputationDtype(out_dtype)` (`F32` for
+// `BF16`/`F16`/`F32`, `F64` for `F64`) before casting to `out_dtype`, matching
+// PyTorch's `normal_kernel` so reduced-precision outputs retain full mantissa
+// resolution and Gaussian tail reach.
 absl::StatusOr<MlirOpResults<1>> BuildNormalRealShlo(
     mlir::MlirOp rng_state, std::optional<mlir::MlirOp> mean_op,
     std::optional<mlir::MlirOp> std_op, double mean_val, double std_val,
     llvm::ArrayRef<int64_t> out_dims, mlir::ElementType out_dtype) {
-  TT_ASSIGN_OR_RETURN(auto std_normal_res,
-                      BuildStandardNormalShlo(rng_state, out_dims, out_dtype));
+  TT_ASSIGN_OR_RETURN(const mlir::ElementType compute_dtype,
+                      InferComputationDtype(out_dtype));
+  TT_ASSIGN_OR_RETURN(
+      auto std_normal_res,
+      BuildStandardNormalShlo(rng_state, out_dims, compute_dtype));
   auto std_normal = std_normal_res;
 
   mlir::MlirOp mean;
   if (mean_op.has_value()) {
     mean = *mean_op;
     TT_ASSIGN_OR_RETURN(mean, BroadcastIfNeeded(mean, out_dims));
-    TT_ASSIGN_OR_RETURN(mean, CastIfNeeded(mean, out_dtype));
+    TT_ASSIGN_OR_RETURN(mean, CastIfNeeded(mean, compute_dtype));
   } else {
-    mean = MakeConstantLike(std_normal, mean_val, out_dtype);
+    mean = MakeConstantLike(std_normal, mean_val, compute_dtype);
   }
 
   mlir::MlirOp std;
   if (std_op.has_value()) {
     std = *std_op;
     TT_ASSIGN_OR_RETURN(std, BroadcastIfNeeded(std, out_dims));
-    TT_ASSIGN_OR_RETURN(std, CastIfNeeded(std, out_dtype));
+    TT_ASSIGN_OR_RETURN(std, CastIfNeeded(std, compute_dtype));
   } else {
-    std = MakeConstantLike(std_normal, std_val, out_dtype);
+    std = MakeConstantLike(std_normal, std_val, compute_dtype);
   }
 
   auto normal_with_variance = mlir::stablehlo::Mul(std_normal, std);
   auto normal = mlir::stablehlo::Add(normal_with_variance, mean);
-  return normal;
+  return CastIfNeeded(normal, out_dtype);
 }
 
 enum class ComplexScalarMeanMode {
@@ -265,6 +273,7 @@ absl::Status ValidateNormalPreconditions(const at::Tensor& tensor,
       << "expected the " << arg_name
       << " tensor to be floating point or complex type, got "
       << ToString(tensor.scalar_type());
+  TT_RETURN_IF_ERROR(ValidateNotLowPrecisionFloat(tensor));
   return absl::OkStatus();
 }
 
@@ -290,6 +299,7 @@ absl::Status ValidateNormalStdPreconditions(
       << "expected the std tensor to be "
       << (allow_integer ? "non-complex" : "floating point") << ", got "
       << ToString(std.scalar_type());
+  TT_RETURN_IF_ERROR(ValidateNotLowPrecisionFloat(std));
   if (std.numel() == 0) {
     return absl::OkStatus();
   }
@@ -333,10 +343,21 @@ NAryMlirOpBuilder<1, 1> GetNormalScalarScalarBuilder(
   };
 }
 
+absl::StatusOr<RngUsage> GetNormalRngUsage(
+    const llvm::ArrayRef<int64_t> out_dims, const mlir::ElementType out_dtype) {
+  TT_ASSIGN_OR_RETURN(const int64_t num_elements, NumElements(out_dims));
+  TT_ASSIGN_OR_RETURN(const mlir::ElementType compute_dtype,
+                      InferComputationDtype(out_dtype));
+  return RngUsage{.num_elements = num_elements,
+                  .bit_width = TorchEquivalentBitwidth(compute_dtype)};
+}
+
 absl::StatusOr<DeviceBufferRef> DispatchNormal1(
     c10::optional<at::Generator> generator, NAryMlirOpBuilder<1, 1> builder,
     const mlir::ElementType mlir_type, llvm::ArrayRef<int64_t> out_dims,
     OpParamCacheKeys param_keys) {
+  TT_ASSIGN_OR_RETURN(const RngUsage usage,
+                      GetNormalRngUsage(out_dims, mlir_type));
   return DispatchRngOpAndReturnBuffer(
       generator,
       [builder = std::move(builder), mlir_type, out_dims,
@@ -349,7 +370,8 @@ absl::StatusOr<DeviceBufferRef> DispatchNormal1(
                                .out_dims = out_dims,
                                .op_param_cache_keys = std::move(param_keys)})));
         return std::vector<DeviceBufferRef>{std::move(buf)};
-      });
+      },
+      usage);
 }
 
 absl::StatusOr<DeviceBufferRef> DispatchNormal2(
@@ -357,6 +379,8 @@ absl::StatusOr<DeviceBufferRef> DispatchNormal2(
     const at::Tensor& input_tensor, const mlir::ElementType mlir_type,
     llvm::ArrayRef<int64_t> out_dims, OpParamCacheKeys param_keys,
     Indices donated_indices = {}) {
+  TT_ASSIGN_OR_RETURN(const RngUsage usage,
+                      GetNormalRngUsage(out_dims, mlir_type));
   return DispatchRngOpAndReturnBuffer(
       generator,
       [builder = std::move(builder), input_tensor, mlir_type, out_dims,
@@ -372,7 +396,8 @@ absl::StatusOr<DeviceBufferRef> DispatchNormal2(
                            .op_param_cache_keys = std::move(param_keys),
                            .donated_indices = std::move(donated_indices)})));
         return std::vector<DeviceBufferRef>{std::move(buf)};
-      });
+      },
+      usage);
 }
 
 absl::Status DispatchNormal2Out(c10::optional<at::Generator> generator,
@@ -381,16 +406,19 @@ absl::Status DispatchNormal2Out(c10::optional<at::Generator> generator,
                                 const mlir::ElementType mlir_type,
                                 llvm::ArrayRef<int64_t> out_dims,
                                 OpParamCacheKeys param_keys) {
-  return DispatchRngOpOut(out, generator, mlir_type,
-                          [&]  // REF_CAPTURE_OK=called synchronously
-                          (at::Tensor rng_input_state) -> absl::Status {
-                            return DispatchOpOut<2, 1>(
-                                std::move(builder),
-                                {input_tensor, rng_input_state}, out,
-                                {.out_dtype = mlir_type,
-                                 .out_dims = CopyIntVector(out_dims),
-                                 .op_param_cache_keys = std::move(param_keys)});
-                          });
+  TT_ASSIGN_OR_RETURN(const RngUsage usage,
+                      GetNormalRngUsage(out_dims, mlir_type));
+  return DispatchRngOpOut(
+      out, generator, mlir_type,
+      [&]  // REF_CAPTURE_OK=called synchronously
+      (at::Tensor rng_input_state) -> absl::Status {
+        return DispatchOpOut<2, 1>(
+            std::move(builder), {input_tensor, rng_input_state}, out,
+            {.out_dtype = mlir_type,
+             .out_dims = CopyIntVector(out_dims),
+             .op_param_cache_keys = std::move(param_keys)});
+      },
+      usage);
 }
 
 NAryMlirOpBuilder<2, 1> GetNormalFloatTensorBuilder(
@@ -430,6 +458,8 @@ absl::StatusOr<DeviceBufferRef> DispatchNormal3(
     const at::Tensor& input_tensor1, const at::Tensor& input_tensor2,
     const mlir::ElementType mlir_type, llvm::ArrayRef<int64_t> out_dims,
     OpParamCacheKeys param_keys, Indices donated_indices = {}) {
+  TT_ASSIGN_OR_RETURN(const RngUsage usage,
+                      GetNormalRngUsage(out_dims, mlir_type));
   return DispatchRngOpAndReturnBuffer(
       generator,
       [builder = std::move(builder), input_tensor1, input_tensor2, mlir_type,
@@ -446,7 +476,8 @@ absl::StatusOr<DeviceBufferRef> DispatchNormal3(
                            .op_param_cache_keys = std::move(param_keys),
                            .donated_indices = std::move(donated_indices)})));
         return std::vector<DeviceBufferRef>{std::move(buf)};
-      });
+      },
+      usage);
 }
 
 absl::Status DispatchNormal3Out(
@@ -454,17 +485,20 @@ absl::Status DispatchNormal3Out(
     const at::Tensor& input_tensor1, const at::Tensor& input_tensor2,
     at::Tensor& out, const mlir::ElementType mlir_type,
     llvm::ArrayRef<int64_t> out_dims, OpParamCacheKeys param_keys) {
-  return DispatchRngOpOut(out, generator, mlir_type,
-                          [&]  // REF_CAPTURE_OK=called synchronously
-                          (at::Tensor rng_input_state) -> absl::Status {
-                            return DispatchOpOut<3, 1>(
-                                std::move(builder),
-                                {input_tensor1, input_tensor2, rng_input_state},
-                                out,
-                                {.out_dtype = mlir_type,
-                                 .out_dims = CopyIntVector(out_dims),
-                                 .op_param_cache_keys = std::move(param_keys)});
-                          });
+  TT_ASSIGN_OR_RETURN(const RngUsage usage,
+                      GetNormalRngUsage(out_dims, mlir_type));
+  return DispatchRngOpOut(
+      out, generator, mlir_type,
+      [&]  // REF_CAPTURE_OK=called synchronously
+      (at::Tensor rng_input_state) -> absl::Status {
+        return DispatchOpOut<3, 1>(
+            std::move(builder), {input_tensor1, input_tensor2, rng_input_state},
+            out,
+            {.out_dtype = mlir_type,
+             .out_dims = CopyIntVector(out_dims),
+             .op_param_cache_keys = std::move(param_keys)});
+      },
+      usage);
 }
 
 NAryMlirOpBuilder<3, 1> GetNormalTensorTensorBuilder(
