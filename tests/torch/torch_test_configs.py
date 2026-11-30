@@ -57,8 +57,8 @@ OP_OVERRIDES: Final[
 #       "test_broadcast": "*",
 #       "test_bytes_to_scalar": { "dtypes": [torch.complex64] }
 #   }
-# TODO(b/579965801): Inline `[torch.float8_e5m3fnu]` once all 2.16 pins include
-# PR #201269.
+# `torch.float8_e5m3fnu` was added in PyTorch 2.16; guard the lookup so this
+# module still imports on older supported PyTorch releases (e.g., 2.15).
 _FLOAT8_E5M3FNU_DTYPES: Final[Sequence[torch.dtype]] = (
     (getattr(torch, "float8_e5m3fnu"),)
     if hasattr(torch, "float8_e5m3fnu")

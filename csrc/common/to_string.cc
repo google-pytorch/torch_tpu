@@ -310,7 +310,7 @@ std::string_view ToString(const at::ScalarType scalar_type) {
       return "float8_e5m2fnuz";
     case at::ScalarType::Float8_e8m0fnu:
       return "float8_e8m0fnu";
-#if TT_HAS_FLOAT8_E5M3FNU
+#if TT_TORCH_VERSION_GE(2, 16)
     case at::ScalarType::Float8_e5m3fnu:
       return "float8_e5m3fnu";
 #endif

@@ -117,8 +117,7 @@ absl::Status TransposeToRowMajorDest(at::Tensor& src, at::Tensor& dest) {
 
 [[nodiscard]] bool IsUncastableShellType(at::ScalarType t) {
   switch (t) {
-#if TT_HAS_FLOAT8_E5M3FNU
-    // TODO(b/579965801): Remove guard once all 2.16 pins include PR #201269.
+#if TT_TORCH_VERSION_GE(2, 16)
     case at::ScalarType::Float8_e5m3fnu:
 #endif
     // go/keep-sorted start

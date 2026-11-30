@@ -184,7 +184,7 @@ TEST(ToStringScalarTypeTest, ScalarTypes) {
   EXPECT_EQ(ToString(at::ScalarType::Float), "float32");
   EXPECT_EQ(ToString(at::ScalarType::BFloat16), "bfloat16");
   EXPECT_EQ(ToString(at::ScalarType::Float8_e8m0fnu), "float8_e8m0fnu");
-#if TT_HAS_FLOAT8_E5M3FNU
+#if TT_TORCH_VERSION_GE(2, 16)
   EXPECT_EQ(ToString(at::ScalarType::Float8_e5m3fnu), "float8_e5m3fnu");
 #endif
 }

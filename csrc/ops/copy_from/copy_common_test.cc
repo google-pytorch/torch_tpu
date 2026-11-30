@@ -91,7 +91,7 @@ TEST(ValidateShellDtypeCastTest, CastToOrFromShellDtypeRejected) {
       at::ScalarType::Int3,           at::ScalarType::Int4,
       at::ScalarType::Int5,           at::ScalarType::Int6,
       at::ScalarType::Int7,
-#if TT_HAS_FLOAT8_E5M3FNU
+#if TT_TORCH_VERSION_GE(2, 16)
       at::ScalarType::Float8_e5m3fnu,
 #endif
   };
