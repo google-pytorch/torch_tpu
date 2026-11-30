@@ -16924,6 +16924,502 @@ class OpsUnitTest(TorchTpuVsCpuTestBase):
 
     self.assert_close_tpu_vs_cpu(fn)
 
+  @parameterized.named_parameters(
+      ("float32", torch.float32, 1e-5),
+      ("float64", torch.float64, 1e-12),
+      ("float16", torch.float16, 1e-2),
+      ("bfloat16", torch.bfloat16, 2e-2),
+  )
+  def test_embedding_bag_dense_backward(self, dtype, tol):
+    """Tests aten._embedding_bag_dense_backward across modes and options."""
+    num_weights = 6
+    emb_dim = 4
+    grad = torch.randn(3, emb_dim, dtype=dtype)
+    indices = torch.tensor([1, 2, 1, 4, 0, 2], dtype=torch.long)
+    offset2bag = torch.tensor([0, 0, 1, 1, 2, 2], dtype=torch.long)
+    bag_size = torch.tensor([2, 2, 2], dtype=torch.long)
+    max_indices = torch.zeros(3, dtype=torch.long)
+    psw = torch.tensor([0.5, 1.5, 2.0, 0.25, 1.25, 0.75], dtype=dtype)
+
+    for mode, scale_freq, use_psw, pad_idx in [
+        (0, False, False, -1),
+        (0, True, False, -1),
+        (0, False, True, -1),
+        (0, False, True, 2),
+        (0, True, True, 1),
+        (1, False, False, -1),
+        (1, True, False, 1),
+    ]:
+      with self.subTest(
+          mode=mode, scale_freq=scale_freq, use_psw=use_psw, pad_idx=pad_idx
+      ):
+
+        def run_dense_bwd(
+            device,
+            mode=mode,
+            scale_freq=scale_freq,
+            use_psw=use_psw,
+            pad_idx=pad_idx,
+        ):
+          return torch.ops.aten._embedding_bag_dense_backward(
+              grad.to(device),
+              indices.to(device),
+              offset2bag.to(device),
+              bag_size.to(device),
+              max_indices.to(device),
+              num_weights,
+              scale_freq,
+              mode,
+              psw.to(device) if use_psw else None,
+              pad_idx,
+          )
+
+        if scale_freq:
+          # Work around upstream PyTorch CPU bug
+          # (https://github.com/pytorch/pytorch/issues/190063) where
+          # _embedding_bag_dense_backward_cpu divides by the wrong frequency
+          # count for mixed-count indices on PyTorch < 2.14.
+          ref_dtype = (
+              torch.float32
+              if dtype in (torch.float16, torch.bfloat16)
+              else dtype
+          )
+          unscaled = torch.ops.aten._embedding_bag_dense_backward(
+              grad.to(ref_dtype),
+              indices,
+              offset2bag,
+              bag_size,
+              max_indices,
+              num_weights,
+              False,
+              mode,
+              psw.to(ref_dtype) if use_psw else None,
+              pad_idx,
+          )
+          counts = (
+              torch.bincount(indices, minlength=num_weights)
+              .clamp(min=1)
+              .to(ref_dtype)
+              .unsqueeze(1)
+          )
+          expected = (unscaled / counts).to(dtype)
+          self.assert_close(
+              golden_result=expected,
+              torch_tpu_result=run_dense_bwd("tpu").cpu(),
+              atol=tol,
+              rtol=tol,
+          )
+        else:
+          self.assert_close_tpu_vs_cpu(run_dense_bwd, atol=tol, rtol=tol)
+
+    if dtype != torch.bfloat16:
+      for scale_freq, pad_idx, offsets_max in [
+          (False, -1, torch.tensor([0, 2, 4], dtype=torch.long)),
+          (True, -1, torch.tensor([0, 2, 4], dtype=torch.long)),
+          (False, 2, torch.tensor([0, 0, 4], dtype=torch.long)),
+      ]:
+        with self.subTest(
+            "max_mode",
+            scale_freq=scale_freq,
+            pad_idx=pad_idx,
+            offsets=offsets_max.tolist(),
+        ):
+          weight = torch.randn(num_weights, emb_dim, dtype=dtype)
+
+          def run_max_dense_bwd(
+              device,
+              scale_freq=scale_freq,
+              pad_idx=pad_idx,
+              offsets_max=offsets_max,
+          ):
+            _, o2b, bs, maxi = torch.ops.aten._embedding_bag(
+                weight.to(device),
+                indices.to(device),
+                offsets_max.to(device),
+                scale_freq,
+                2,
+                False,
+                None,
+                False,
+                pad_idx,
+            )
+            return torch.ops.aten._embedding_bag_dense_backward(
+                grad.to(device),
+                indices.to(device),
+                o2b,
+                bs,
+                maxi,
+                num_weights,
+                scale_freq,
+                2,
+                None,
+                pad_idx,
+            )
+
+          self.assert_close_tpu_vs_cpu(run_max_dense_bwd, atol=tol, rtol=tol)
+
+  def test_embedding_bag_dense_backward_edge_cases(self):
+    """Tests dtype-independent edge cases for _embedding_bag_dense_backward."""
+    num_weights = 6
+    emb_dim = 4
+    tol = 1e-5
+    grad = torch.randn(3, emb_dim, dtype=torch.float32)
+    indices = torch.tensor([1, 2, 1, 4, 0, 2], dtype=torch.long)
+    offset2bag = torch.tensor([0, 0, 1, 1, 2, 2], dtype=torch.long)
+    bag_size = torch.tensor([2, 2, 2], dtype=torch.long)
+    max_indices = torch.zeros(3, dtype=torch.long)
+    psw = torch.tensor([0.5, 1.5, 2.0, 0.25, 1.25, 0.75], dtype=torch.float32)
+
+    with self.subTest("int32_indices"):
+      self.assert_close_tpu_vs_cpu(
+          lambda device: torch.ops.aten._embedding_bag_dense_backward(
+              grad.to(device),
+              indices.to(torch.int32).to(device),
+              offset2bag.to(torch.int32).to(device),
+              bag_size.to(torch.int32).to(device),
+              max_indices.to(torch.int32).to(device),
+              num_weights,
+              False,
+              0,
+              psw.to(device),
+              -1,
+          ),
+          atol=tol,
+          rtol=tol,
+      )
+
+    with self.subTest("empty_indices"):
+      empty_i = torch.empty(0, dtype=torch.long)
+      empty_bs = torch.zeros(2, dtype=torch.long)
+      grad2 = torch.randn(2, emb_dim, dtype=torch.float32)
+      self.assert_close_tpu_vs_cpu(
+          lambda device: torch.ops.aten._embedding_bag_dense_backward(
+              grad2.to(device),
+              empty_i.to(device),
+              empty_i.to(device),
+              empty_bs.to(device),
+              empty_bs.to(device),
+              num_weights,
+              False,
+              0,
+              None,
+              -1,
+          ),
+          atol=tol,
+          rtol=tol,
+      )
+
+    with self.subTest("zero_emb_dim"):
+      grad_z = torch.empty(3, 0, dtype=torch.float32)
+      self.assert_close_tpu_vs_cpu(
+          lambda device: torch.ops.aten._embedding_bag_dense_backward(
+              grad_z.to(device),
+              indices.to(device),
+              offset2bag.to(device),
+              bag_size.to(device),
+              max_indices.to(device),
+              num_weights,
+              False,
+              0,
+              None,
+              -1,
+          ),
+          atol=tol,
+          rtol=tol,
+      )
+
+    with self.subTest("zero_weights"):
+      empty_i = torch.empty(0, dtype=torch.long)
+      empty_bs = torch.zeros(2, dtype=torch.long)
+      grad2 = torch.randn(2, emb_dim, dtype=torch.float32)
+      self.assert_close_tpu_vs_cpu(
+          lambda device: torch.ops.aten._embedding_bag_dense_backward(
+              grad2.to(device),
+              empty_i.to(device),
+              empty_i.to(device),
+              empty_bs.to(device),
+              empty_bs.to(device),
+              0,
+              False,
+              0,
+              None,
+              -1,
+          ),
+          atol=tol,
+          rtol=tol,
+      )
+
+    with self.subTest("zero_batch_size"):
+      grad_empty = torch.empty(0, emb_dim, dtype=torch.float32)
+      empty_i = torch.empty(0, dtype=torch.long)
+      self.assert_close_tpu_vs_cpu(
+          lambda device: torch.ops.aten._embedding_bag_dense_backward(
+              grad_empty.to(device),
+              empty_i.to(device),
+              empty_i.to(device),
+              empty_i.to(device),
+              empty_i.to(device),
+              num_weights,
+              False,
+              0,
+              None,
+              -1,
+          ),
+          atol=tol,
+          rtol=tol,
+      )
+
+    with self.subTest("noncontiguous_grad_and_psw"):
+      g_nc = grad.t().contiguous().t()
+      psw_nc = torch.stack([psw, psw], dim=1)[:, 0]
+      self.assert_close_tpu_vs_cpu(
+          lambda device: torch.ops.aten._embedding_bag_dense_backward(
+              g_nc.to(device),
+              indices.to(device),
+              offset2bag.to(device),
+              bag_size.to(device),
+              max_indices.to(device),
+              num_weights,
+              False,
+              0,
+              psw_nc.to(device),
+              -1,
+          ),
+          atol=tol,
+          rtol=tol,
+      )
+
+    with self.subTest("padding_idx_masks_nan_and_inf"):
+      # pad_idx=2 should receive zero grad even when grad[0] contains NaN/Inf.
+      grad_pad = torch.randn(2, emb_dim, dtype=torch.float32)
+      grad_pad[0, 0] = float("nan")
+      grad_pad[0, 1] = float("inf")
+      idx_pad = torch.tensor([2, 2, 1, 3], dtype=torch.long)
+      o2b_pad = torch.tensor([0, 0, 1, 1], dtype=torch.long)
+      bs_pad = torch.tensor([0, 2], dtype=torch.long)
+      maxi_pad = torch.zeros(2, dtype=torch.long)
+      self.assert_close_tpu_vs_cpu(
+          lambda device: torch.ops.aten._embedding_bag_dense_backward(
+              grad_pad.to(device),
+              idx_pad.to(device),
+              o2b_pad.to(device),
+              bs_pad.to(device),
+              maxi_pad.to(device),
+              num_weights,
+              False,
+              0,
+              None,
+              2,
+          ),
+          atol=tol,
+          rtol=tol,
+      )
+
+    with self.subTest("2d_indices"):
+      idx_2d = indices.reshape(3, 2)
+      expected = torch.ops.aten._embedding_bag_dense_backward(
+          grad,
+          indices,
+          offset2bag,
+          bag_size,
+          max_indices,
+          num_weights,
+          False,
+          0,
+          None,
+          -1,
+      )
+      actual = torch.ops.aten._embedding_bag_dense_backward(
+          grad.to("tpu"),
+          idx_2d.to("tpu"),
+          offset2bag.to("tpu"),
+          bag_size.to("tpu"),
+          max_indices.to("tpu"),
+          num_weights,
+          False,
+          0,
+          None,
+          -1,
+      )
+      self.assert_close(
+          golden_result=expected,
+          torch_tpu_result=actual.cpu(),
+          atol=tol,
+          rtol=tol,
+      )
+
+  @parameterized.named_parameters(
+      ("float32", torch.float32, 1e-5),
+      ("float64", torch.float64, 1e-12),
+      ("float16", torch.float16, 1e-2),
+      ("bfloat16", torch.bfloat16, 2e-2),
+  )
+  def test_embedding_bag_per_sample_weights_backward(self, dtype, tol):
+    """Tests aten._embedding_bag_per_sample_weights_backward across dtypes."""
+    num_weights = 6
+    emb_dim = 5
+    weight = torch.randn(num_weights, emb_dim, dtype=dtype)
+    indices = torch.tensor([1, 2, 3, 0, 2], dtype=torch.long)
+    offsets = torch.tensor([0, 2, 2], dtype=torch.long)  # bag 1 is empty
+    offset2bag = torch.tensor([0, 0, 2, 2, 2], dtype=torch.long)
+    grad_out = torch.randn(3, emb_dim, dtype=dtype)
+
+    self.assert_close_tpu_vs_cpu(
+        lambda device: torch.ops.aten._embedding_bag_per_sample_weights_backward(
+            grad_out.to(device),
+            weight.to(device),
+            indices.to(device),
+            offsets.to(device),
+            offset2bag.to(device),
+            0,
+            2,
+        ),
+        atol=tol,
+        rtol=tol,
+    )
+
+  def test_embedding_bag_per_sample_weights_backward_edge_cases(self):
+    """Tests dtype-independent edge cases for per_sample_weights_backward."""
+    num_weights = 6
+    emb_dim = 5
+    tol = 1e-5
+    weight = torch.randn(num_weights, emb_dim, dtype=torch.float32)
+    indices = torch.tensor([1, 2, 3, 0, 2], dtype=torch.long)
+    offsets = torch.tensor([0, 2, 2], dtype=torch.long)  # bag 1 is empty
+    psw = torch.tensor([0.5, 1.5, 2.0, 0.25, 0.75], dtype=torch.float32)
+    grad_out = torch.randn(3, emb_dim, dtype=torch.float32)
+
+    # 1. End-to-end autograd with per_sample_weights.requires_grad=True.
+    for pad_idx, include_last in [
+        (None, False),
+        (2, False),
+        (2, True),
+    ]:
+      with self.subTest(
+          autograd=True, pad_idx=pad_idx, include_last=include_last
+      ):
+        cur_offsets = (
+            torch.tensor([0, 2, 2, 5], dtype=torch.long)
+            if include_last
+            else offsets
+        )
+
+        def run_autograd(
+            device, pad_idx=pad_idx, include_last=include_last, off=cur_offsets
+        ):
+          w = weight.to(device).detach().requires_grad_(True)
+          p = psw.to(device).detach().requires_grad_(True)
+          out = torch.nn.functional.embedding_bag(
+              indices.to(device),
+              w,
+              off.to(device),
+              mode="sum",
+              per_sample_weights=p,
+              include_last_offset=include_last,
+              padding_idx=pad_idx,
+          )
+          out.backward(grad_out.to(device))
+          return out, w.grad, p.grad
+
+        self.assert_close_tpu_vs_cpu(run_autograd, atol=tol, rtol=tol)
+
+    # 2. Direct op call with empty offset2bag, int32 indices, and
+    #    non-contiguous weight/grad.
+    offset2bag = torch.tensor([0, 0, 2, 2, 2], dtype=torch.long)
+    empty_o2b = torch.empty(0, dtype=torch.long)
+    for name, o2b_in, idx_dtype, off_in in [
+        ("empty_o2b", empty_o2b, torch.long, offsets),
+        (
+            "empty_o2b_include_last",
+            empty_o2b,
+            torch.long,
+            torch.tensor([0, 2, 2, 5], dtype=torch.long),
+        ),
+        ("int32_indices", offset2bag, torch.int32, offsets),
+    ]:
+      with self.subTest(direct=name):
+
+        def run_direct(device, o2b=o2b_in, idx_dt=idx_dtype, off=off_in):
+          return torch.ops.aten._embedding_bag_per_sample_weights_backward(
+              grad_out.to(device),
+              weight.to(device),
+              indices.to(idx_dt).to(device),
+              off.to(idx_dt).to(device),
+              o2b.to(idx_dt).to(device),
+              0,
+              2,
+          )
+
+        self.assert_close_tpu_vs_cpu(run_direct, atol=tol, rtol=tol)
+
+    with self.subTest("noncontiguous_weight_and_grad"):
+      w_nc = weight.t().contiguous().t()
+      g_nc = grad_out.t().contiguous().t()
+      self.assert_close_tpu_vs_cpu(
+          lambda device: torch.ops.aten._embedding_bag_per_sample_weights_backward(
+              g_nc.to(device),
+              w_nc.to(device),
+              indices.to(device),
+              offsets.to(device),
+              offset2bag.to(device),
+              0,
+              -1,
+          ),
+          atol=tol,
+          rtol=tol,
+      )
+
+    with self.subTest("padding_idx_masks_nan_and_inf"):
+      w_special = weight.clone()
+      w_special[2, 0] = float("nan")
+      w_special[2, 1] = float("inf")
+      self.assert_close_tpu_vs_cpu(
+          lambda device: torch.ops.aten._embedding_bag_per_sample_weights_backward(
+              grad_out.to(device),
+              w_special.to(device),
+              indices.to(device),
+              offsets.to(device),
+              offset2bag.to(device),
+              0,
+              2,
+          ),
+          atol=tol,
+          rtol=tol,
+      )
+
+    with self.subTest("empty_indices"):
+      empty_i = torch.empty(0, dtype=torch.long)
+      self.assert_close_tpu_vs_cpu(
+          lambda device: torch.ops.aten._embedding_bag_per_sample_weights_backward(
+              grad_out.to(device),
+              weight.to(device),
+              empty_i.to(device),
+              offsets.to(device),
+              empty_i.to(device),
+              0,
+              -1,
+          ),
+          atol=tol,
+          rtol=tol,
+      )
+
+    with self.subTest("zero_emb_dim"):
+      g_zero = torch.empty(3, 0, dtype=torch.float32)
+      w_zero = torch.empty(num_weights, 0, dtype=torch.float32)
+      self.assert_close_tpu_vs_cpu(
+          lambda device: torch.ops.aten._embedding_bag_per_sample_weights_backward(
+              g_zero.to(device),
+              w_zero.to(device),
+              indices.to(device),
+              offsets.to(device),
+              offset2bag.to(device),
+              0,
+              -1,
+          ),
+          atol=tol,
+          rtol=tol,
+      )
+
   def test_zero_sized_to_device(self):
     tensor = torch.ones(2, 0, 3, dtype=torch.int32, device="cpu")
     tensor_tpu = tensor.to(torch.device("tpu"))
@@ -32448,6 +32944,59 @@ class OpsGradUnitTest(TorchTpuVsCpuTestBase):
         )
     )
 
+    # Real-to-complex and complex-to-real/bool src conversions
+    for self_dtype, src_tensor in (
+        (torch.complex64, torch.arange(12, dtype=torch.float32).reshape(2, 6)),
+        (torch.complex64, torch.arange(12, dtype=torch.int32).reshape(2, 6)),
+        (torch.complex128, torch.arange(12, dtype=torch.float64).reshape(2, 6)),
+        (
+            torch.float32,
+            torch.complex(
+                torch.arange(12, dtype=torch.float32).reshape(2, 6),
+                torch.ones(2, 6, dtype=torch.float32),
+            ),
+        ),
+        (
+            torch.int32,
+            torch.complex(
+                torch.arange(12, dtype=torch.float32).reshape(2, 6),
+                torch.ones(2, 6, dtype=torch.float32),
+            ),
+        ),
+        (
+            torch.bool,
+            torch.tensor(
+                [
+                    [0.0 + 0.0j, 0.0 + 1.0j, 2.0 + 0.0j, 0.0 - 3.0j, 0.0, 1.0],
+                    [0.0 + 2.0j, 0.0 + 0.0j, -1.0 + 0.0j, 0.0, 0.0 + 5.0j, 0.0],
+                ],
+                dtype=torch.complex64,
+            ),
+        ),
+    ):
+      with self.subTest(self_dtype=self_dtype, src_dtype=src_tensor.dtype):
+        t_conv = torch.zeros(4, 6, dtype=self_dtype)
+        self.assert_close_tpu_vs_cpu(
+            lambda device, t=t_conv, src=src_tensor: torch.slice_scatter(
+                to(t, device=device),
+                to(src, device=device),
+                dim=0,
+                start=1,
+                end=3,
+                step=1,
+            )
+        )
+        self.assert_close_tpu_vs_cpu(
+            lambda device, t=t_conv, src=src_tensor: torch.slice_scatter(
+                to(t, device=device),
+                to(src, device=device),
+                dim=0,
+                start=0,
+                end=4,
+                step=2,
+            )
+        )
+
   def test_select_scatter(self):
     # Fast-path: total_len == 1
     t_len1 = torch.randn(3, 1, 4)
@@ -32539,6 +33088,56 @@ class OpsGradUnitTest(TorchTpuVsCpuTestBase):
             to(src, device=device),
             dim=0,
             index=1,
+        )
+    )
+
+    # Real-to-complex and complex-to-real/bool src conversions
+    for self_dtype, src_tensor in (
+        (torch.complex64, torch.arange(6, dtype=torch.float32)),
+        (torch.complex64, torch.arange(6, dtype=torch.int32)),
+        (torch.complex128, torch.arange(6, dtype=torch.float64)),
+        (
+            torch.float32,
+            torch.complex(
+                torch.arange(6, dtype=torch.float32),
+                torch.ones(6, dtype=torch.float32),
+            ),
+        ),
+        (
+            torch.int32,
+            torch.complex(
+                torch.arange(6, dtype=torch.float32),
+                torch.ones(6, dtype=torch.float32),
+            ),
+        ),
+        (
+            torch.bool,
+            torch.tensor(
+                [0.0 + 0.0j, 0.0 + 1.0j, 2.0 + 0.0j, 0.0 - 3.0j, 0.0, 1.0],
+                dtype=torch.complex64,
+            ),
+        ),
+    ):
+      with self.subTest(self_dtype=self_dtype, src_dtype=src_tensor.dtype):
+        t_conv = torch.zeros(4, 6, dtype=self_dtype)
+        self.assert_close_tpu_vs_cpu(
+            lambda device, t=t_conv, src=src_tensor: torch.select_scatter(
+                to(t, device=device),
+                to(src, device=device),
+                dim=0,
+                index=1,
+            )
+        )
+
+    # Empty self with complex64 src into float32 self matches CPU copy_ rules.
+    t_empty_f32 = torch.zeros(0, 3, dtype=torch.float32)
+    src_empty_c64 = torch.zeros(0, dtype=torch.complex64)
+    self.assert_close_tpu_vs_cpu(
+        lambda device, t=t_empty_f32, src=src_empty_c64: torch.select_scatter(
+            to(t, device=device),
+            to(src, device=device),
+            dim=1,
+            index=0,
         )
     )
 
@@ -32637,6 +33236,17 @@ class OpsGradUnitTest(TorchTpuVsCpuTestBase):
 
     self.assert_close_tpu_vs_cpu(run_slice_inplace)
 
+    # Partial aliasing overlap between self and out (allowed in PyTorch).
+    def run_slice_partial_overlap(device):
+      base = torch.arange(18.0, device=device).reshape(6, 3)
+      src_val = torch.full((2, 3), 99.0, device=device)
+      torch.ops.aten.slice_scatter.out(
+          base[:4], src_val, dim=0, start=1, end=3, step=1, out=base[2:]
+      )
+      return base
+
+    self.assert_close_tpu_vs_cpu(run_slice_partial_overlap)
+
   def test_select_scatter_out(self):
     # Functional equivalence vs CPU with preallocated out
     t = torch.randn(3, 5, 4)
@@ -32719,6 +33329,17 @@ class OpsGradUnitTest(TorchTpuVsCpuTestBase):
       return res
 
     self.assert_close_tpu_vs_cpu(run_select_inplace)
+
+    # Partial aliasing overlap between self and out (allowed in PyTorch).
+    def run_select_partial_overlap(device):
+      base = torch.arange(18.0, device=device).reshape(6, 3)
+      src_val = torch.full((3,), 99.0, device=device)
+      torch.ops.aten.select_scatter.out(
+          base[:4], src_val, dim=0, index=1, out=base[2:]
+      )
+      return base
+
+    self.assert_close_tpu_vs_cpu(run_select_partial_overlap)
 
   @parameterized.product(
       layout=[

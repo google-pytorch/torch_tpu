@@ -2568,5 +2568,198 @@ class DynamicCdistTest(seed_test_utils.RepeatableTest):
       mock_dc.assert_called_once()
 
 
+class DynamicEmbeddingBagBackwardTest(seed_test_utils.RepeatableTest):
+
+  def setUp(self):
+    super().setUp()
+    if not torch.accelerator.is_available():
+      self.skipTest("TPU accelerator not available in this test environment.")
+    tt_testing.reset_eager_state()
+    self.device = torch.accelerator.current_accelerator()
+
+  @parameterized.named_parameters(
+      dict(testcase_name="sum_psw", mode=0, scale_freq=False, use_psw=True),
+      dict(
+          testcase_name="sum_scale_freq", mode=0, scale_freq=True, use_psw=False
+      ),
+      dict(testcase_name="mean", mode=1, scale_freq=False, use_psw=False),
+  )
+  def test_embedding_bag_dense_backward_dynamic(
+      self, mode: int, scale_freq: bool, use_psw: bool
+  ):
+    num_weights = 6
+
+    def fn(grad, indices, offset2bag, bag_size, max_indices, psw):
+      return torch.ops.aten._embedding_bag_dense_backward(
+          grad,
+          indices,
+          offset2bag,
+          bag_size,
+          max_indices,
+          num_weights,
+          scale_freq,
+          mode,
+          psw if use_psw else None,
+          2,
+      )
+
+    compile_counter = dynamo_testing.CompileCounterWithBackend("tpu")
+    compiled = torch.compile(fn, backend=compile_counter)
+    for n_idx, emb_dim in ((4, 3), (6, 5)):
+      with self.subTest(num_indices=n_idx, emb_dim=emb_dim):
+        grad_cpu = torch.randn(2, emb_dim, dtype=torch.float32)
+        indices_cpu = torch.tensor([1, 2, 0, 3, 2, 4][:n_idx], dtype=torch.long)
+        o2b_cpu = torch.tensor([0, 0, 1, 1, 1, 1][:n_idx], dtype=torch.long)
+        bs_cpu = torch.tensor([2, n_idx - 2], dtype=torch.long)
+        maxi_cpu = torch.zeros(2, dtype=torch.long)
+        psw_cpu = torch.linspace(0.5, 2.0, n_idx, dtype=torch.float32)
+        if scale_freq:
+          # Work around upstream PyTorch CPU bug
+          # (https://github.com/pytorch/pytorch/issues/190063) where
+          # _embedding_bag_dense_backward_cpu divides by the wrong frequency
+          # count for mixed-count indices on PyTorch < 2.14.
+          unscaled = torch.ops.aten._embedding_bag_dense_backward(
+              grad_cpu,
+              indices_cpu,
+              o2b_cpu,
+              bs_cpu,
+              maxi_cpu,
+              num_weights,
+              False,
+              mode,
+              psw_cpu if use_psw else None,
+              2,
+          )
+          counts = (
+              torch.bincount(indices_cpu, minlength=num_weights)
+              .clamp(min=1)
+              .to(torch.float32)
+              .unsqueeze(1)
+          )
+          expected = unscaled / counts
+        else:
+          expected = fn(
+              grad_cpu, indices_cpu, o2b_cpu, bs_cpu, maxi_cpu, psw_cpu
+          )
+
+        grad_tpu = grad_cpu.to(self.device)
+        indices_tpu = indices_cpu.to(self.device)
+        o2b_tpu = o2b_cpu.to(self.device)
+        psw_tpu = psw_cpu.to(self.device)
+        torch._dynamo.mark_dynamic(grad_tpu, 1, min=2, max=8)
+        torch._dynamo.mark_dynamic(indices_tpu, 0, min=2, max=8)
+        torch._dynamo.mark_dynamic(o2b_tpu, 0, min=2, max=8)
+        torch._dynamo.mark_dynamic(psw_tpu, 0, min=2, max=8)
+        actual = compiled(
+            grad_tpu,
+            indices_tpu,
+            o2b_tpu,
+            bs_cpu.to(self.device),
+            maxi_cpu.to(self.device),
+            psw_tpu,
+        )
+        utils.assert_close(actual.to("cpu"), expected)
+    self.assertEqual(compile_counter.frame_count, 1)
+
+  def test_embedding_bag_dense_backward_max_dynamic_batch(self):
+    num_weights = 6
+    emb_dim = 4
+
+    def fn(grad, indices, offset2bag, bag_size, max_indices):
+      return torch.ops.aten._embedding_bag_dense_backward(
+          grad,
+          indices,
+          offset2bag,
+          bag_size,
+          max_indices,
+          num_weights,
+          False,
+          2,
+          None,
+          -1,
+      )
+
+    compile_counter = dynamo_testing.CompileCounterWithBackend("tpu")
+    compiled = torch.compile(fn, backend=compile_counter)
+    # Use indices = [0, 1, 2, 3] so sample position == weight index for CPU
+    # parity.
+    indices_cpu = torch.tensor([0, 1, 2, 3], dtype=torch.long)
+    o2b_cpu = torch.tensor([0, 0, 1, 1], dtype=torch.long)
+    for num_bags in (2, 3):
+      with self.subTest(num_bags=num_bags):
+        grad_cpu = torch.randn(num_bags, emb_dim, dtype=torch.float32)
+        bs_cpu = torch.tensor([2, 2, 0][:num_bags], dtype=torch.long)
+        maxi_cpu = torch.tensor(
+            [[0, 1, 0, 1], [2, 3, 2, 3], [0, 0, 0, 0]][:num_bags],
+            dtype=torch.long,
+        )
+        expected = fn(grad_cpu, indices_cpu, o2b_cpu, bs_cpu, maxi_cpu)
+
+        grad_tpu = grad_cpu.to(self.device)
+        bs_tpu = bs_cpu.to(self.device)
+        maxi_tpu = maxi_cpu.to(self.device)
+        torch._dynamo.mark_dynamic(grad_tpu, 0, min=2, max=6)
+        torch._dynamo.mark_dynamic(bs_tpu, 0, min=2, max=6)
+        torch._dynamo.mark_dynamic(maxi_tpu, 0, min=2, max=6)
+        actual = compiled(
+            grad_tpu,
+            indices_cpu.to(self.device),
+            o2b_cpu.to(self.device),
+            bs_tpu,
+            maxi_tpu,
+        )
+        utils.assert_close(actual.to("cpu"), expected)
+    self.assertEqual(compile_counter.frame_count, 1)
+
+  @parameterized.named_parameters(
+      dict(testcase_name="populated_o2b", empty_o2b=False),
+      dict(testcase_name="empty_o2b", empty_o2b=True),
+  )
+  def test_embedding_bag_per_sample_weights_backward_dynamic(
+      self, empty_o2b: bool
+  ):
+    def fn(grad, weight, indices, offsets, offset2bag):
+      return torch.ops.aten._embedding_bag_per_sample_weights_backward(
+          grad, weight, indices, offsets, offset2bag, 0, 2
+      )
+
+    compile_counter = dynamo_testing.CompileCounterWithBackend("tpu")
+    compiled = torch.compile(fn, backend=compile_counter)
+    for n_idx, emb_dim in ((4, 3), (6, 5)):
+      with self.subTest(num_indices=n_idx, emb_dim=emb_dim):
+        grad_cpu = torch.randn(2, emb_dim, dtype=torch.float32)
+        weight_cpu = torch.randn(6, emb_dim, dtype=torch.float32)
+        indices_cpu = torch.tensor([1, 2, 0, 3, 2, 4][:n_idx], dtype=torch.long)
+        offsets_cpu = torch.tensor([0, 2], dtype=torch.long)
+        o2b_cpu = (
+            torch.empty(0, dtype=torch.long)
+            if empty_o2b
+            else torch.tensor([0, 0, 1, 1, 1, 1][:n_idx], dtype=torch.long)
+        )
+        expected = fn(grad_cpu, weight_cpu, indices_cpu, offsets_cpu, o2b_cpu)
+
+        grad_tpu = grad_cpu.to(self.device)
+        weight_tpu = weight_cpu.to(self.device)
+        indices_tpu = indices_cpu.to(self.device)
+        offsets_tpu = offsets_cpu.to(self.device)
+        o2b_tpu = o2b_cpu.to(self.device)
+        torch._dynamo.mark_dynamic(grad_tpu, 1, min=2, max=8)
+        torch._dynamo.mark_dynamic(weight_tpu, 1, min=2, max=8)
+        torch._dynamo.mark_dynamic(indices_tpu, 0, min=2, max=8)
+        if empty_o2b:
+          torch._dynamo.mark_dynamic(offsets_tpu, 0, min=2, max=4)
+        else:
+          torch._dynamo.mark_dynamic(o2b_tpu, 0, min=2, max=8)
+        actual = compiled(
+            grad_tpu,
+            weight_tpu,
+            indices_tpu,
+            offsets_tpu,
+            o2b_tpu,
+        )
+        utils.assert_close(actual.to("cpu"), expected)
+    self.assertEqual(compile_counter.frame_count, 1)
+
+
 if __name__ == "__main__":
   absltest.main()
