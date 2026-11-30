@@ -16,13 +16,19 @@ import concurrent.futures
 import functools
 import math
 import operator
+import os
 import time
 
 from absl.testing import absltest
 from absl.testing import parameterized
+import jax
+from jax.experimental import pallas as pl
+from jax.experimental.pallas import tpu as pltpu
+from jax.experimental.pallas import tpu_sc as plsc
 import torch
 from torch_tpu._internal import dynamism
 from torch_tpu._internal import execution_mode
+from torch_tpu._internal import pallas
 from torch_tpu._internal import sync
 from torch_tpu._internal.utils import test_utils as utils
 from tests import oss_utils
@@ -58,6 +64,28 @@ def _wait_until_materializing(
       timeout_sec,
       f'tensor did not start materializing within {timeout_sec} seconds',
   )
+
+
+def _make_sparsecore_slot_copy_op(op_name: str, num_cores: int):
+  """Builds a Pallas ScalarSubcoreMesh op where each active core copies its slot."""
+
+  def _slot_copy(src: jax.Array, dst: jax.Array) -> jax.Array:
+    mesh = plsc.ScalarSubcoreMesh(axis_name='core', num_cores=num_cores)
+    src_ref = jax.new_ref(src, memory_space=pltpu.HBM)
+    dst_ref = jax.new_ref(dst, memory_space=pltpu.HBM)
+
+    @pl.kernel(
+        mesh=mesh,
+        scratch_types=(pltpu.SemaphoreType.DMA(()),),
+    )
+    def copy_core_slot(dma_sem):
+      core_id = jax.lax.axis_index('core')
+      pltpu.async_copy(src_ref.at[core_id], dst_ref.at[core_id], dma_sem).wait()
+
+    copy_core_slot()
+    return jax.freeze(dst_ref)
+
+  return pallas.jax_op(op_name, _slot_copy, donate_argnums=(1,))
 
 
 class TpuStreamsTest(seed_test_utils.RepeatableTest):
@@ -574,6 +602,187 @@ class TpuStreamsTest(seed_test_utils.RepeatableTest):
       self.assertTrue(
           torch.equal(sparse, cpu_x + 1), msg=f'runtime_size={runtime_size}'
       )
+
+  @oss_utils.skip_in_oss(
+      'OSS libtpu version not high enough to support pinning'
+  )
+  def test_stream_sparse_core_ids_out_of_range(self):
+    """Tests compiler validation of out-of-range SparseCore pinned core IDs."""
+    num_sc = torch.tpu.get_device_properties().sparse_cores_per_device
+    if num_sc == 0:
+      self.skipTest('SparseCore is not supported on this TPU device.')
+    oob_stream = torch.tpu.Stream(pinned=f'sparse:{num_sc}')
+    x = torch.ones(8, device='tpu')
+    with torch.tpu.stream(oob_stream):
+      _ = x + 1
+    with self.assertRaisesRegex(  # ASSERT_RAISES_OK=tests stream compile error
+        RuntimeError, 'out of range'
+    ):
+      oob_stream.synchronize()
+
+  @absltest.skipIf(
+      utils.get_torch_version() < (2, 12),
+      'torch.accelerator.Graph requires PyTorch >= 2.12.',
+  )
+  @oss_utils.skip_in_oss(
+      'OSS libtpu version not high enough to support pinning'
+  )
+  def test_graph_capture_on_sparse_core_subset_stream(self):
+    """Tests that torch.accelerator.Graph preserves SparseCore subset pinning."""
+    if torch.tpu.get_device_properties().sparse_cores_per_device == 0:
+      self.skipTest('SparseCore is not supported on this TPU device.')
+
+    sc_stream = torch.tpu.Stream(pinned='sparse:0')
+    x_cpu = torch.arange(16, dtype=torch.float32)
+    x = x_cpu.to('tpu')
+    graph = torch.accelerator.Graph(keep_graph=True)
+    with sc_stream, graph:
+      out = x + 1.0
+
+    dump_path = os.path.join(self.create_tempdir().full_path, 'graph.mlir')
+    graph.debug_dump(dump_path)
+    with open(dump_path, 'r', encoding='utf-8') as f:
+      mlir_dump = f.read()
+    self.assertIn(r'{\22sparse_core_config\22:{\22core_ids\22:[0]}}', mlir_dump)
+
+    graph.replay()
+    utils.assert_close(out.cpu(), x_cpu + 1.0)
+
+  @oss_utils.skip_in_oss(
+      'OSS libtpu version not high enough to support pinning'
+  )
+  def test_stream_pinned_to_sparse_core_subsets(self):
+    """Tests executing ops on single, multi-core, and disjoint SparseCore subsets."""
+    num_sc = torch.tpu.get_device_properties().sparse_cores_per_device
+    if num_sc < 2:
+      self.skipTest('Test requires at least 2 SparseCores per device.')
+
+    subsets: list[str] = ['sparse:0', 'sparse:1', 'sparse:0,1']
+    if num_sc >= 4:
+      subsets.append('sparse:3,1')  # Unsorted non-contiguous subset -> [1, 3].
+
+    x_cpu = torch.arange(256, dtype=torch.float32)
+    y_cpu = torch.full((256,), 3.0, dtype=torch.float32)
+    x = x_cpu.to('tpu')
+    y = y_cpu.to('tpu')
+    for pinned in subsets:
+      sc_stream = torch.tpu.Stream(pinned=pinned)
+      self.assertTrue(sc_stream.is_sparse)
+      self.assertFalse(sc_stream.is_dense)
+      with torch.tpu.stream(sc_stream):
+        out = x + y
+      sc_stream.synchronize()
+      utils.assert_close(out.cpu(), x_cpu + y_cpu)
+
+    # Concurrent execution on disjoint SparseCore subsets alongside TensorCore.
+    sc0_stream = torch.tpu.Stream(pinned='sparse:0')
+    sc1_stream = torch.tpu.Stream(
+        pinned='sparse:2,3' if num_sc >= 4 else 'sparse:1'
+    )
+    tc_stream = torch.tpu.Stream(pinned='dense')
+
+    mat = torch.full((512, 512), 1.0 / 512.0, device='tpu')
+    with torch.tpu.stream(tc_stream):
+      tc_out = mat @ mat
+    with torch.tpu.stream(sc0_stream):
+      sc0_out = x + 10.0
+    with torch.tpu.stream(sc1_stream):
+      sc1_out = x + 20.0
+
+    tc_stream.synchronize()
+    sc0_stream.synchronize()
+    sc1_stream.synchronize()
+    utils.assert_close(tc_out.cpu(), torch.full((512, 512), 1.0 / 512.0))
+    utils.assert_close(sc0_out.cpu(), x_cpu + 10.0)
+    utils.assert_close(sc1_out.cpu(), x_cpu + 20.0)
+
+  @oss_utils.skip_in_oss(
+      'OSS libtpu version not high enough to support pinning'
+  )
+  def test_sparsecore_kernel_exceeding_subset_cores_raises(self):
+    """Tests that a SparseCore kernel needing more cores than launched fails compilation."""
+    props = torch.tpu.get_device_properties()
+    if props.sparse_cores_per_device < 2:
+      self.skipTest('Test requires at least 2 SparseCores per device.')
+    if props.name == 'TPU v8i':
+      self.skipTest('ScalarSubcoreMesh is not supported on TPU v8i.')
+
+    chunk_size = 128
+    two_core_op = _make_sparsecore_slot_copy_op(
+        'test_stream::sc_slot_copy_exceed_2', num_cores=2
+    )
+    src = torch.ones((2, chunk_size), dtype=torch.int32, device='tpu')
+    dst = torch.zeros((2, chunk_size), dtype=torch.int32, device='tpu')
+
+    single_sc_stream = torch.tpu.Stream(pinned='sparse:0')
+    with torch.tpu.stream(single_sc_stream):
+      _ = two_core_op(src, dst)
+    with self.assertRaisesRegex(  # ASSERT_RAISES_OK=tests stream compile error
+        RuntimeError, 'greater than the number of active cores'
+    ):
+      single_sc_stream.synchronize()
+
+    if props.sparse_cores_per_device >= 4:
+      three_core_op = _make_sparsecore_slot_copy_op(
+          'test_stream::sc_slot_copy_exceed_3', num_cores=3
+      )
+      src3 = torch.ones((3, chunk_size), dtype=torch.int32, device='tpu')
+      dst3 = torch.zeros((3, chunk_size), dtype=torch.int32, device='tpu')
+      two_sc_stream = torch.tpu.Stream(pinned='sparse:1,3')
+      with torch.tpu.stream(two_sc_stream):
+        _ = three_core_op(src3, dst3)
+      with self.assertRaisesRegex(  # ASSERT_RAISES_OK=tests stream compile error
+          RuntimeError, 'greater than the number of active cores'
+      ):
+        two_sc_stream.synchronize()
+
+  @oss_utils.skip_in_oss(
+      'OSS libtpu version not high enough to support pinning'
+  )
+  def test_sparsecore_kernel_fewer_cores_predicates_unused_cores(self):
+    """Tests that a SparseCore kernel needing fewer cores predicates off unused cores."""
+    props = torch.tpu.get_device_properties()
+    if props.sparse_cores_per_device < 2:
+      self.skipTest('Test requires at least 2 SparseCores per device.')
+    if props.name == 'TPU v8i':
+      self.skipTest('ScalarSubcoreMesh is not supported on TPU v8i.')
+
+    subset_pinned = (
+        'sparse:1,3' if props.sparse_cores_per_device >= 4 else 'sparse:0,1'
+    )
+    subset_stream = torch.tpu.Stream(pinned=subset_pinned)
+    chunk_size = 128
+
+    src_cpu = torch.stack([
+        torch.full((chunk_size,), 100, dtype=torch.int32),
+        torch.full((chunk_size,), 101, dtype=torch.int32),
+    ])
+    src = src_cpu.to('tpu')
+
+    # Matching core count (K == N == 2): both launched SparseCores execute.
+    two_core_op = _make_sparsecore_slot_copy_op(
+        'test_stream::sc_slot_copy_equal_2', num_cores=2
+    )
+    dst_both = torch.full((2, chunk_size), -1, dtype=torch.int32, device='tpu')
+    with torch.tpu.stream(subset_stream):
+      out_both = two_core_op(src, dst_both)
+    subset_stream.synchronize()
+    self.assertTrue(torch.equal(out_both.cpu(), src_cpu))
+
+    # Fewer cores than launched (K = 1 < N = 2): CKE predicates off the unused
+    # second SparseCore, leaving slot 1 untouched (-1).
+    one_core_op = _make_sparsecore_slot_copy_op(
+        'test_stream::sc_slot_copy_fewer_1', num_cores=1
+    )
+    dst_one = torch.full((2, chunk_size), -1, dtype=torch.int32, device='tpu')
+    with torch.tpu.stream(subset_stream):
+      out_one = one_core_op(src, dst_one)
+    subset_stream.synchronize()
+    expected_one = torch.stack([
+        torch.full((chunk_size,), 100, dtype=torch.int32),
+        torch.full((chunk_size,), -1, dtype=torch.int32),
+    ])
+    self.assertTrue(torch.equal(out_one.cpu(), expected_one))
 
 
 class TorchStreamsTest(seed_test_utils.RepeatableTest):

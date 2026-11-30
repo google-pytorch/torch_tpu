@@ -26,6 +26,7 @@
 #include "absl/log/absl_log.h"
 #include "absl/status/statusor.h"
 #include "absl/time/time.h"
+#include "absl/types/span.h"
 #include "c10/core/Device.h"
 #include "c10/core/Stream.h"
 #include "c10/core/TensorImpl.h"
@@ -579,9 +580,19 @@ TT_PYBIND11_MODULE(_device_ops_backend, m) {
       .export_values()
       .finalize();
 
-  m.def("_set_core_pinning_mode", &SetCorePinningMode, py::arg("device_index"),
-        py::arg("stream_id"), py::arg("pinned"),
-        "Sets the pinning mode for the specified stream.");
+  m.def(
+      "_set_core_pinning_mode",
+      [](const c10::DeviceIndex device_index, const c10::StreamId stream_id,
+         const CorePinningMode pinned,
+         const std::vector<int64_t>& core_ids) {  // INT_VEC_OK=pybind11 binding
+        SetCorePinningMode(device_index, stream_id, pinned,
+                           absl::MakeConstSpan(core_ids));
+      },
+      py::arg("device_index"), py::arg("stream_id"), py::arg("pinned"),
+      py::arg("core_ids") =
+          std::vector<int64_t>{},  // INT_VEC_OK=pybind11 default arg
+      "Sets the pinning mode (and optional SparseCore subset) for the "
+      "specified stream.");
 
   m.def("_set_window_num_stripes", &PySetWindowNumStripes,
         py::arg("num_stripes"),

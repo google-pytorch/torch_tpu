@@ -17,6 +17,7 @@
 #ifndef TORCH_TPU_CSRC_COMMON_CACHE_KEY_H_
 #define TORCH_TPU_CSRC_COMMON_CACHE_KEY_H_
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -984,6 +985,8 @@ enum class CorePinningMode {
   kSparseCore = 2,
 };
 
+using SparseCoreIds = Indices;
+
 // A GraphSignature holds all information necessary to uniquely identify and
 // describe a graph of DeferredOps.
 // This is *not* intended to be a long-lived object; it is only intended to be
@@ -1049,6 +1052,12 @@ class GraphSignature {
     core_pinning_mode_ = core_pinning_mode;
   }
 
+  // Sets the sorted device-local SparseCore IDs when pinned to SparseCore.
+  void SetSparseCoreIds(absl::Span<const int64_t> sparse_core_ids) {
+    sparse_core_ids_.assign(sparse_core_ids.begin(), sparse_core_ids.end());
+    std::sort(sparse_core_ids_.begin(), sparse_core_ids_.end());
+  }
+
   // Computes the key for this graph. Note that this computes the final
   // key which involves sorting some properties, so it shouldn't be called
   // before the graph is fully constructed.
@@ -1062,6 +1071,7 @@ class GraphSignature {
   int num_inputs_ = 0;
   bool has_ops_ = false;
   CorePinningMode core_pinning_mode_ = CorePinningMode::kUnpinned;
+  SparseCoreIds sparse_core_ids_;
 
   // Adds a tensor to the graph, returning its topological index.
   int AddTensor(absl::Span<const int64_t> dimensions, mlir::ElementType dtype);

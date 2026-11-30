@@ -328,6 +328,17 @@ TEST(PrepareTraversalsTest, ExplicitCorePinning) {
   EXPECT_THAT(actual[0]->execution_order(), testing::ElementsAre(list_a));
   EXPECT_THAT(actual[0]->outputs(), testing::ElementsAre(ref_a));
   EXPECT_EQ(actual[0]->core_pinning_mode(), CorePinningMode::kSparseCore);
+  EXPECT_THAT(actual[0]->sparse_core_ids(), testing::IsEmpty());
+
+  const auto subset_actual =
+      PrepareTraversals({list_a}, {},
+                        PrepareTraversalsOptions{
+                            .core_pinning_mode = CorePinningMode::kSparseCore,
+                            .sparse_core_ids = {3, 1}});
+  ASSERT_EQ(subset_actual.size(), 1);
+  EXPECT_EQ(subset_actual[0]->core_pinning_mode(),
+            CorePinningMode::kSparseCore);
+  EXPECT_THAT(subset_actual[0]->sparse_core_ids(), testing::ElementsAre(1, 3));
 }
 
 TEST(PrepareTraversalsTest, AutoSkinnySparseCoreOffload) {

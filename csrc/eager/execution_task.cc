@@ -844,11 +844,17 @@ void PruneTraversalPlaceholderOutputs(
     stopping_points.insert(arg.device_buffer_list().get());
   }
   const auto core_pinning_mode = traversal->core_pinning_mode();
+  const SparseCoreIds sparse_core_ids(traversal->sparse_core_ids().begin(),
+                                      traversal->sparse_core_ids().end());
   auto clean_traversal_or =
       Traversal::Create(std::move(clean_outputs), stopping_points);
   if (clean_traversal_or.ok()) {
     if (core_pinning_mode != CorePinningMode::kUnpinned) {
       (*clean_traversal_or)->SetCorePinningMode(core_pinning_mode);
+      if (core_pinning_mode == CorePinningMode::kSparseCore &&
+          !sparse_core_ids.empty()) {
+        (*clean_traversal_or)->SetSparseCoreIds(sparse_core_ids);
+      }
     }
     clean_traversals.push_back(std::move(*clean_traversal_or));
   } else if (first_error.ok()) {

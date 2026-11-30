@@ -11207,5 +11207,68 @@ class LinearCrossEntropyTpuErrorsTest(et.TpuOnlyErrorTestBase):
       torch.nn.functional.linear_cross_entropy(x, w, t, options=options)
 
 
+class TpuStreamPinningErrorsTest(et.TpuOnlyErrorTestBase):
+  """Tests error messages for invalid SparseCore subset pinning on Stream."""
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="unknown_pinning_mode",
+          pinned="bogus",
+          expected_tpu="unknown device pinning mode: 'bogus'",
+      ),
+      dict(
+          testcase_name="dense_with_core_id",
+          pinned="dense:0",
+          expected_tpu=(
+              "expected sparse pinning when specifying core IDs, got 'dense:0'"
+          ),
+      ),
+      dict(
+          testcase_name="unpinned_with_core_id",
+          pinned="unpinned:0",
+          expected_tpu=(
+              "expected sparse pinning when specifying core IDs, got"
+              " 'unpinned:0'"
+          ),
+      ),
+      dict(
+          testcase_name="empty_core_ids",
+          pinned="sparse:",
+          expected_tpu="expected non-empty core IDs, got pinned='sparse:'",
+      ),
+      dict(
+          testcase_name="trailing_comma",
+          pinned="sparse:0,",
+          expected_tpu="empty core ID in pinned='sparse:0,'",
+      ),
+      dict(
+          testcase_name="non_integer",
+          pinned="sparse:abc",
+          expected_tpu="invalid core ID 'abc' in pinned='sparse:abc'",
+      ),
+      dict(
+          testcase_name="extra_colon",
+          pinned="sparse:0:1",
+          expected_tpu="invalid core ID '0:1' in pinned='sparse:0:1'",
+      ),
+      dict(
+          testcase_name="negative_core_id",
+          pinned="sparse:-1",
+          expected_tpu="expected core IDs >= 0 in pinned='sparse:-1', got -1",
+      ),
+      dict(
+          testcase_name="duplicate_core_id",
+          pinned="sparse:1,1",
+          expected_tpu="duplicate SparseCore ID 1 in pinned='sparse:1,1'",
+      ),
+  )
+  @et.why_tpu_only("torch.tpu.Stream core pinning is TPU-specific.")
+  def test_stream_sparse_core_ids_invalid_syntax(
+      self, pinned: str, expected_tpu: str
+  ):
+    with et.assert_raises_message(ValueError, tpu=f"Stream(): {expected_tpu}"):
+      torch.tpu.Stream(pinned=pinned)
+
+
 if __name__ == "__main__":
   multiprocessing.handle_test_main(absltest.main)

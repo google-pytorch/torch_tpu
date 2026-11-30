@@ -674,9 +674,27 @@ class StreamState {
   CorePinningMode core_pinning_mode() const {
     return core_pinning_mode_.load(std::memory_order_acquire);
   }
-  // Sets the device pinning mode of this events queue.
-  void SetCorePinningMode(CorePinningMode core_pinning_mode) {
+  // Returns a consistent snapshot of the core pinning mode and device-local
+  // SparseCore subset configured on this events queue.
+  CorePinningConfig core_pinning_config() ABSL_LOCKS_EXCLUDED(mu_) {
+    absl::MutexLock lock(mu_);
+    return {
+        .mode = core_pinning_mode_.load(std::memory_order_acquire),
+        .sparse_core_ids = sparse_core_ids_,
+    };
+  }
+  // Sets the device pinning mode (and optional SparseCore subset) of this
+  // events queue.
+  void SetCorePinningMode(const CorePinningMode core_pinning_mode,
+                          const absl::Span<const int64_t> sparse_core_ids = {})
+      ABSL_LOCKS_EXCLUDED(mu_) {
+    absl::MutexLock lock(mu_);
     core_pinning_mode_.store(core_pinning_mode, std::memory_order_release);
+    if (core_pinning_mode == CorePinningMode::kSparseCore) {
+      sparse_core_ids_.assign(sparse_core_ids.begin(), sparse_core_ids.end());
+    } else {
+      sparse_core_ids_.clear();
+    }
   }
 
   void ResetRepeatedOpsHeuristicState() {
@@ -1007,10 +1025,14 @@ class StreamState {
       }
       EnqueueCrossStreamDependenciesLocked(cross_stream_data_dependencies);
       work_queue_.push_back(EagerExecution{
-          std::move(must_execute), std::move(must_materialize),
-          core_pinning_mode_.load(std::memory_order_acquire),
-          MaterializationSettings(reason, effective_mode, eager_mode),
-          trace_context_id});
+          .must_execute = std::move(must_execute),
+          .must_materialize = std::move(must_materialize),
+          .core_pinning_mode =
+              core_pinning_mode_.load(std::memory_order_acquire),
+          .sparse_core_ids = sparse_core_ids_,
+          .settings =
+              MaterializationSettings(reason, effective_mode, eager_mode),
+          .trace_context_id = trace_context_id});
     }
     if (execution_task.has_value()) {
       std::optional<tsl::profiler::TraceMeProducer> trace_producer;
@@ -1324,6 +1346,7 @@ class StreamState {
   bool repeated_ops_graph_break_requested_ ABSL_GUARDED_BY(mu_) = false;
 
   std::atomic<CorePinningMode> core_pinning_mode_ = CorePinningMode::kUnpinned;
+  SparseCoreIds sparse_core_ids_ ABSL_GUARDED_BY(mu_);
 
   bool is_capturing_graph_ ABSL_GUARDED_BY(mu_) = false;
 };
@@ -1632,9 +1655,11 @@ std::vector<StreamWork> DrainCapturedDeviceWork(
     if (!work_items.has_value()) {
       continue;
     }
+    CorePinningConfig pinning = stream_state->core_pinning_config();
     captured_streams.push_back(StreamWork{
         .stream_id = stream_id,
-        .core_pinning_mode = stream_state->core_pinning_mode(),
+        .core_pinning_mode = pinning.mode,
+        .sparse_core_ids = std::move(pinning.sparse_core_ids),
         .work_items = std::move(*work_items),
     });
   }
@@ -1836,9 +1861,12 @@ void ClearAllStreams() {
   });
 }
 
-void SetCorePinningMode(c10::DeviceIndex device_index, c10::StreamId stream_id,
-                        CorePinningMode pinned) {
-  GetOrCreateStreamState(device_index, stream_id)->SetCorePinningMode(pinned);
+void SetCorePinningMode(const c10::DeviceIndex device_index,
+                        const c10::StreamId stream_id,
+                        const CorePinningMode pinned,
+                        const absl::Span<const int64_t> sparse_core_ids) {
+  GetOrCreateStreamState(device_index, stream_id)
+      ->SetCorePinningMode(pinned, sparse_core_ids);
 }
 
 CorePinningMode GetCorePinningMode(const c10::DeviceIndex device_index,
@@ -1846,6 +1874,13 @@ CorePinningMode GetCorePinningMode(const c10::DeviceIndex device_index,
   StreamState* const stream_state = FindStreamState(device_index, stream_id);
   return stream_state != nullptr ? stream_state->core_pinning_mode()
                                  : CorePinningMode::kUnpinned;
+}
+
+CorePinningConfig GetCorePinningConfig(const c10::DeviceIndex device_index,
+                                       const c10::StreamId stream_id) {
+  StreamState* const stream_state = FindStreamState(device_index, stream_id);
+  return stream_state != nullptr ? stream_state->core_pinning_config()
+                                 : CorePinningConfig{};
 }
 
 bool RecordDeferredOpAndDetectRepetition(

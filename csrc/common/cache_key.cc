@@ -637,11 +637,16 @@ GraphKey GraphSignature::GetKey() const {
   auto sorted_donated_indices = donated_indices_;
   std::sort(sorted_donated_indices.begin(), sorted_donated_indices.end());
 
-  const ExtentlessKey extentless_key(FingerprintCat(
+  FingerprintType fp = FingerprintCat(
       graph_output_indices_, tensor_dimensions_starts_, tensor_element_types_,
       sorted_donated_indices, op_inputs_starts_, op_inputs_indices_, op_names_,
       op_param_cache_keys_starts_, op_param_cache_keys_, op_outputs_indices_,
-      static_cast<int>(core_pinning_mode_)));
+      static_cast<int>(core_pinning_mode_));
+  if (core_pinning_mode_ == CorePinningMode::kSparseCore &&
+      !sparse_core_ids_.empty()) {
+    fp = FingerprintCat(fp, sparse_core_ids_);
+  }
+  const ExtentlessKey extentless_key(fp);
   const DimensionsKey dimensions_key(tensor_dimensions_);
   return GraphKey(extentless_key, dimensions_key);
 }

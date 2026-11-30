@@ -589,7 +589,7 @@ ComputeEagerMustMaterialize(absl::Span<const CaptureSegment> segments,
 
 void TpuGraphImpl::BuildCapturedStagesLocked(
     std::vector<StreamWork> drained_streams,
-    const CorePinningMode core_pinning_mode,
+    const CorePinningMode core_pinning_mode, SparseCoreIds sparse_core_ids,
     const CapturedGraphStorages& captured, SourceMap& sources) {
   std::vector<CaptureSegment> segments =
       CollectCaptureSegments(std::move(drained_streams));
@@ -598,6 +598,7 @@ void TpuGraphImpl::BuildCapturedStagesLocked(
   const PrepareTraversalsOptions traversal_options{
       .graph_split_mode = GraphSplitMode::kFullGraph,
       .core_pinning_mode = core_pinning_mode,
+      .sparse_core_ids = std::move(sparse_core_ids),
       .skinny_sparse_core_offload_mode = GetSkinnySparseCoreOffloadMode(),
   };
   stages_.clear();
@@ -653,10 +654,11 @@ void TpuGraphImpl::FinishCaptureEndLocked() {
   // reflect their captured state.
   SourceMap sources;
   inputs_.clear();
-  BuildCapturedStagesLocked(
-      std::move(ended.drained_streams),
-      GetCorePinningMode(session.stream.device_index, session.stream.stream_id),
-      ended.captured, sources);
+  CorePinningConfig root_pinning = GetCorePinningConfig(
+      session.stream.device_index, session.stream.stream_id);
+  BuildCapturedStagesLocked(std::move(ended.drained_streams), root_pinning.mode,
+                            std::move(root_pinning.sparse_core_ids),
+                            ended.captured, sources);
   TT_THROW_IF_ERROR(
       ClearCapturedDeferredStorages(ended.captured, StorageClearMode::kNormal));
 

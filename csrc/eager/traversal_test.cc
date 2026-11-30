@@ -52,6 +52,7 @@
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/IR/Block.h"
 #include "mlir/IR/Builders.h"
+#include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/DialectRegistry.h"
@@ -1098,6 +1099,90 @@ TEST_F(TraversalUnboundedDynamicTest, PinnedHostInputFallsBackToTracing) {
       tr->Compile(MakeCompileSpec(), UnboundedKernelPolicy::kAllow));
   kernel.fixed_shape_kernel.wait();
   EXPECT_FALSE(kernel.is_unbounded_dynamic);
+}
+
+TEST_F(TraversalTest, SparseCoreIdsAffectCacheKeyAndEmitBackendConfigAttr) {
+  TT_ASSERT_OK_AND_ASSIGN(
+      const DeviceBufferRef input_ref,
+      DeviceBufferList::CreatePlaceholder(shape_.dimensions(), shape_.dtype()));
+  TT_ASSERT_OK_AND_ASSIGN(
+      const std::vector<DeviceBufferRef> refs,
+      DeviceBufferList::CreateDeferred(OpName::kNeg, NegBuilder, {input_ref},
+                                       OpParamCacheKeys::Empty(), {shape_}));
+  TT_ASSERT_OK_AND_ASSIGN(const std::unique_ptr<Traversal> all_sc_traversal,
+                          Traversal::Create({refs[0]}));
+  all_sc_traversal->SetCorePinningMode(CorePinningMode::kSparseCore);
+
+  TT_ASSERT_OK_AND_ASSIGN(const std::unique_ptr<Traversal> subset_0_traversal,
+                          Traversal::Create({refs[0]}));
+  subset_0_traversal->SetCorePinningMode(CorePinningMode::kSparseCore);
+  subset_0_traversal->SetSparseCoreIds({0});
+
+  TT_ASSERT_OK_AND_ASSIGN(const std::unique_ptr<Traversal> subset_1_traversal,
+                          Traversal::Create({refs[0]}));
+  subset_1_traversal->SetCorePinningMode(CorePinningMode::kSparseCore);
+  subset_1_traversal->SetSparseCoreIds({1});
+
+  TT_ASSERT_OK_AND_ASSIGN(const std::unique_ptr<Traversal> subset_13_traversal,
+                          Traversal::Create({refs[0]}));
+  subset_13_traversal->SetCorePinningMode(CorePinningMode::kSparseCore);
+  subset_13_traversal->SetSparseCoreIds({1, 3});
+
+  TT_ASSERT_OK_AND_ASSIGN(const std::unique_ptr<Traversal> subset_31_traversal,
+                          Traversal::Create({refs[0]}));
+  subset_31_traversal->SetCorePinningMode(CorePinningMode::kSparseCore);
+  subset_31_traversal->SetSparseCoreIds({3, 1});
+
+  const CompileOptionsKey kCompileOptionsKey(0);
+  const CompilationCacheKey all_sc_key =
+      all_sc_traversal->GetCacheKey(kCompileOptionsKey, {}, {});
+  const CompilationCacheKey subset_0_key =
+      subset_0_traversal->GetCacheKey(kCompileOptionsKey, {}, {});
+  const CompilationCacheKey subset_1_key =
+      subset_1_traversal->GetCacheKey(kCompileOptionsKey, {}, {});
+  const CompilationCacheKey subset_13_key =
+      subset_13_traversal->GetCacheKey(kCompileOptionsKey, {}, {});
+  const CompilationCacheKey subset_31_key =
+      subset_31_traversal->GetCacheKey(kCompileOptionsKey, {}, {});
+
+  EXPECT_NE(all_sc_key, subset_0_key);
+  EXPECT_NE(subset_0_key, subset_1_key);
+  EXPECT_NE(subset_0_key, subset_13_key);
+  EXPECT_EQ(subset_13_key, subset_31_key);
+
+  mlir::MLIRContext mlir_context;
+  mlir::DialectRegistry registry;
+  mlir::stablehlo::registerAllDialects(registry);
+  mlir_context.appendDialectRegistry(registry);
+  mlir_context.loadAllAvailableDialects();
+
+  TT_ASSERT_OK_AND_ASSIGN(mlir::OwningOpRef<mlir::ModuleOp> all_sc_module,
+                          all_sc_traversal->BuildMlirModule(mlir_context));
+  const auto all_sc_attrs =
+      all_sc_module.get()->getAttrOfType<mlir::DictionaryAttr>(
+          "mhlo.frontend_attributes");
+  ASSERT_NE(all_sc_attrs, nullptr);
+  ASSERT_NE(all_sc_attrs.getAs<mlir::StringAttr>("_xla_compute_type"), nullptr);
+  EXPECT_EQ(
+      all_sc_attrs.getAs<mlir::StringAttr>("_xla_compute_type").getValue(),
+      "sparseoffload");
+  EXPECT_EQ(all_sc_attrs.get("backend_config"), nullptr);
+
+  TT_ASSERT_OK_AND_ASSIGN(mlir::OwningOpRef<mlir::ModuleOp> subset_31_module,
+                          subset_31_traversal->BuildMlirModule(mlir_context));
+  const auto subset_31_attrs =
+      subset_31_module.get()->getAttrOfType<mlir::DictionaryAttr>(
+          "mhlo.frontend_attributes");
+  ASSERT_NE(subset_31_attrs, nullptr);
+  ASSERT_NE(subset_31_attrs.getAs<mlir::StringAttr>("_xla_compute_type"),
+            nullptr);
+  EXPECT_EQ(
+      subset_31_attrs.getAs<mlir::StringAttr>("_xla_compute_type").getValue(),
+      "sparseoffload");
+  ASSERT_NE(subset_31_attrs.getAs<mlir::StringAttr>("backend_config"), nullptr);
+  EXPECT_EQ(
+      subset_31_attrs.getAs<mlir::StringAttr>("backend_config").getValue(),
+      R"({"sparse_core_config":{"core_ids":[1,3]}})");
 }
 
 }  // namespace

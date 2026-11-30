@@ -318,6 +318,7 @@ void ProcessEagerExecution(
   PrepareTraversalsOptions options{
       .graph_split_mode = eager_execution.settings.graph_split_mode,
       .core_pinning_mode = eager_execution.core_pinning_mode,
+      .sparse_core_ids = std::move(eager_execution.sparse_core_ids),
       .skinny_sparse_core_offload_mode = GetSkinnySparseCoreOffloadMode(),
   };
   auto traversals =
