@@ -169,6 +169,35 @@ TorchTPU.
         `Expm1` / `Log1p` near zero instead of `Exp(x) - 1`, and guard `±inf`
         (`0 * inf -> NaN`) and size-0 reduction/batch divisions
         (`0 / 0 -> NaN`).
+    *   **Avoid 64-bit (`i64`/`u64`/`f64`/`c128`) X64-rewriter HLO blowup**: TPU
+        lacks native 64-bit arithmetic, so XLA's X64 rewriter splits
+        `i64`/`u64`/`f64` into `(low, high)` 32-bit pairs (and complex rewriting
+        first splits `c128` into two `f64`s) and inlines thousands of flat HLO
+        ops for `i64`/`u64` div/rem (~7.3k ops each; ~14.7k for div+rem) and
+        `f64` transcendentals (`power` ~2.6k, `atan2` ~1.85k), inflating compile
+        time:
+        *   **Narrow `i64`/`u64` div/rem to `i32` whenever safe**: For index or
+            bin math where values are guaranteed to fit in 32 bits (e.g.,
+            `numel <= INT32_MAX` in `UnravelIndices` in
+            `csrc/ops/nonzero/nonzero.cc`, `range * bins <= INT32_MAX` in
+            `BuildIndices` in `csrc/ops/histc/histc_aten_kernels.cc`), downcast
+            to `i32` before dividing and cast back, keeping an `i64` fallback
+            only for inputs exceeding `INT32_MAX`. When true 64-bit arithmetic
+            is required, prefer `stablehlo.while` loops or bit/algebraic methods
+            over general `stablehlo.divide`/`remainder` (e.g., binary GCD +
+            64-bit modular inverse in `BuildLcmI64Shlo` in
+            `csrc/ops/lcm/lcm_aten_kernels.cc`).
+        *   **Avoid general `f64` `stablehlo.power` when a simpler exact
+            lowering exists**: Use binary exponentiation (repeated `multiply`)
+            for known/small integer exponents (e.g., `BuildZeta` in
+            `csrc/ops/polygamma/polygamma_aten_kernels.cc`), and IEEE-754
+            exponent bitcasts (`BitcastConvert`) for scaling by powers of 2
+            (e.g., `BuildLdexpShlo` in `csrc/ops/binary_aten_kernels.cc`).
+        *   **Split monolithic multi-stage `f64` ops**: For large multi-stage
+            `f64` ops, factor stages into modular cached `DispatchOp` calls
+            (`OpSplitMode::kSplitBoth`) so each stage compiles faster and can be
+            reused across shapes (e.g., `DispatchCompleteQrF64` and the `F64`
+            stage helpers in `csrc/ops/linalg/linalg_svd_kernels.cc`).
 
 See [Minimal Example](references/example_aten_kernels.cc) for a reference
 implementation.
@@ -185,6 +214,10 @@ implementation.
 *   Remove `@op_testing.unimplemented_on_tpu` from the existing `test_<op>` stub
     in `tests/ops_test.py` once the op is implemented, and follow
     [testing skill](../tt-write-tests/SKILL.md) for TDD and test locations.
+*   **Run sanitizer tests and monitor for timeouts**: Run targeted tests for new
+    ops (and changes touching 64-bit lowerings) under ASAN when available before
+    landing to verify they do not time out. Sanitizers amplify host compile time
+    ~10×–30×, serving as an early warning signal for hidden HLO blowups.
 
 ### 4. Code Health and Formatting
 
