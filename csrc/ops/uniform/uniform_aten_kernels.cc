@@ -16,6 +16,7 @@
 
 #include "csrc/ops/uniform/uniform_aten_kernels.h"
 
+#include <cstdint>
 #include <limits>
 #include <optional>
 #include <utility>
@@ -147,6 +148,8 @@ at::Tensor& AtenUniform_(at::Tensor& self, double from, double to,
 
     TT_ASSIGN_OR_THROW(mlir::ElementType output_dtype,
                        ConvertTo<mlir::ElementType>(self_real.scalar_type()));
+    TT_ASSIGN_OR_THROW(const int64_t rng_bit_width,
+                       UniformRngBitWidth(output_dtype));
     auto dims = CopyIntVector(self_real.sizes());
 
     TT_THROW_IF_ERROR(DispatchRngOp(
@@ -161,7 +164,9 @@ at::Tensor& AtenUniform_(at::Tensor& self, double from, double to,
                              .out_dims = self_real.sizes(),
                              .op_param_cache_keys = std::move(param_keys)})));
           return std::vector<DeviceBufferRef>{std::move(buf)};
-        }));
+        },
+        RngUsage{.num_elements = self_real.numel(),
+                 .bit_width = rng_bit_width}));
     return self;
   });
 }
