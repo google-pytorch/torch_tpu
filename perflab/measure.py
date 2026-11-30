@@ -375,33 +375,21 @@ def gc_disabled() -> Iterator[None]:
       gc.enable()
 
 
-def _get_warmup_overhead(timings: np.ndarray, num_warmup_steps: int) -> float:
-  """Calculates the warmup overhead in seconds from the timings of the warmup runs.
+def _get_warmup_overhead(
+    warmup_seconds: float, num_warmup_steps: int, warm_step_seconds: float
+) -> float:
+  """Returns the extra time that the warmup steps took over warm steps.
 
   Args:
-    timings: An array with size max warmup steps that contains the time it took
-      to run individual steps.
-    num_warmup_steps: The length of the timings array to use for warmup overhead
-      calculations.
+    warmup_seconds: The total time of the warmup steps.
+    num_warmup_steps: The number of warmup steps.
+    warm_step_seconds: The time of a warm step.
 
   Returns:
-    The warmup overhead in seconds.
+    The warmup overhead in seconds, at least 0: a warmup can only add time,
+    so a negative difference is noise in the estimate of a warm step.
   """
-
-  if _is_warmup_only():
-    return timings[0]
-
-  if len(timings) < num_warmup_steps:
-    raise RuntimeError(
-        "Timings array is smaller than the number of warmup steps. Timings"
-        f" array has length {len(timings)}, but num_warmup_steps is"
-        f" {num_warmup_steps}"
-    )
-
-  return (
-      np.sum(timings[:num_warmup_steps])
-      - timings[num_warmup_steps - 1] * num_warmup_steps
-  )
+  return max(0.0, warmup_seconds - warm_step_seconds * num_warmup_steps)
 
 
 def _warmup_run(
@@ -413,7 +401,7 @@ def _warmup_run(
     profiling_time: _ProfilingTime | None = None,
     clock: Callable[[], float] = time.perf_counter,
     capture_xprof: bool | None = None,
-) -> metrics.WarmupRunResult:
+) -> tuple[metrics.WarmupRunResult, float]:
   """Runs the model to warmup the caches.
 
   The number of iteration is controlled by the flags MIN_WARMUP_STEPS and
@@ -436,8 +424,10 @@ def _warmup_run(
       `enable_xprof`; ignored when `enable_xprof` is False.
 
   Returns:
-    A WarmupRunResult instance containing the number of warmup steps, the time
-    taken for the first step, and the warmup overhead in seconds.
+    `(warmup_result, warmup_seconds)`, where `warmup_seconds` is the total wall
+    time of the timed warmup steps so `measure()` can recompute the warmup
+    overhead against the post-warmup steps without adding fields to the shared
+    `WarmupRunResult` dataclass.
   """
   capture_xprof = enable_xprof and capture_xprof is not False
   timings = np.zeros(MAX_WARMUP_STEPS.value, dtype=np.float64)
@@ -510,13 +500,23 @@ def _warmup_run(
         f"http://xprof/?session_id={warmup_run_context.session_id}"
     )
 
-  return metrics.WarmupRunResult(
-      num_warmup_steps=num_warmup_steps,
-      first_step_time_seconds=float(timings[0]),
-      warmup_overhead_seconds=float(
-          _get_warmup_overhead(timings, num_warmup_steps)
+  warmup_seconds = float(np.sum(timings[:num_warmup_steps]))
+  if _is_warmup_only():
+    warmup_overhead_seconds = float(timings[0])
+  else:
+    # The last warmup step stands in for a warm step until `measure()` has
+    # timed the post-warmup steps.
+    warmup_overhead_seconds = _get_warmup_overhead(
+        warmup_seconds, num_warmup_steps, float(timings[num_warmup_steps - 1])
+    )
+  return (
+      metrics.WarmupRunResult(
+          num_warmup_steps=num_warmup_steps,
+          first_step_time_seconds=float(timings[0]),
+          warmup_overhead_seconds=warmup_overhead_seconds,
+          warmup_session_xprof_url=warmup_session_xprof_url,
       ),
-      warmup_session_xprof_url=warmup_session_xprof_url,
+      warmup_seconds,
   )
 
 
@@ -1269,30 +1269,37 @@ def measure(
   gc.collect()
   gc.freeze()
   try:
-    result_kwargs |= dataclasses.asdict(
-        _warmup_run(
-            stepper,
-            device_ops,
-            name=name,
-            enable_xprof=enable_xprof,
-            profiling_time=profiling_time,
-            clock=clock,
-            capture_xprof=capture_xprof,
-        )
+    warmup, warmup_seconds = _warmup_run(
+        stepper,
+        device_ops,
+        name=name,
+        enable_xprof=enable_xprof,
+        profiling_time=profiling_time,
+        clock=clock,
+        capture_xprof=capture_xprof,
     )
+    result_kwargs |= dataclasses.asdict(warmup)
 
     if _do_post_warmup():
-      result_kwargs |= dataclasses.asdict(
-          _post_warmup_run(
-              stepper,
-              device_ops,
-              name=name,
-              enable_xprof=enable_xprof,
-              profiling_time=profiling_time,
-              clock=clock,
-              capture_xprof=capture_xprof,
-          )
+      post_warmup = _post_warmup_run(
+          stepper,
+          device_ops,
+          name=name,
+          enable_xprof=enable_xprof,
+          profiling_time=profiling_time,
+          clock=clock,
+          capture_xprof=capture_xprof,
       )
+      result_kwargs |= dataclasses.asdict(post_warmup)
+      # The median of the post-warmup steps, which run for at least
+      # --post_warmup_min_seconds, estimates a warm step far better than the
+      # last warmup step alone.
+      if post_warmup.num_post_warmup_steps > 0:
+        result_kwargs["warmup_overhead_seconds"] = _get_warmup_overhead(
+            warmup_seconds,
+            warmup.num_warmup_steps,
+            post_warmup.post_warmup_step_time_seconds,
+        )
   finally:
     gc.unfreeze()
 

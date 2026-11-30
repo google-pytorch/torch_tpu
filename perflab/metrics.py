@@ -34,12 +34,9 @@ class WarmupRunResult:
     num_warmup_steps: The number of warmup steps taken for the cache misses to
       stabilize
     first_step_time_seconds: The time taken for the first step.
-    warmup_overhead_seconds: This is the extra time taken to run the benchmark
-      to warmup the caches. If it takes n steps for cache misses to stabilize,
-      then the warmup overhead is (wall time of n steps) - (wall time of 1 warm
-      step) * n. For example, if the cache misses are [100, 120, 130, 130] and
-      wall times are [15, 10, 10, 2], then the warmup overhead is (15 + 10 + 10)
-      - 2*3 = 29 seconds.
+    warmup_overhead_seconds: The extra time taken by the warmup steps over as
+      many warm steps (see `PerformanceMetrics.warmup_overhead_seconds`), here
+      with the last warmup step standing in for a warm step.
     warmup_session_xprof_url: The URL of the xprof session for the warmup run.
   """
 
@@ -108,12 +105,14 @@ class PerformanceMetrics(MetricsInterface):
     num_warmup_steps: The number of warmup steps taken for the cache misses to
       stabilize
     first_step_time_seconds: The time taken for the first step.
-    warmup_overhead_seconds: This is the extra time taken to run the benchmark
-      to warmup the caches. If it takes n steps for cache misses to stabilize,
-      then the warmup overhead is (wall time of n steps) - (wall time of 1 warm
-      step) * n. For example, if the cache misses are [100, 120, 130, 130] and
-      wall times are [15, 10, 10, 2], then the warmup overhead is (15 + 10 + 10)
-      - 2*3 = 29 seconds.
+    warmup_overhead_seconds: The extra time taken by the warmup steps, which run
+      until the cache misses stabilize, over as many warm steps: (wall time of
+      the n warmup steps) - n * (wall time of a warm step), at least 0. A warm
+      step takes `post_warmup_step_time_seconds` when post-warmup steps ran, or
+      the time of the last warmup step if there are no post-warmup steps. For
+      example, if warmup takes the 3 steps [15, 10, 10] and the post-warmup
+      steps have median 2, the warmup overhead is (15 + 10 + 10) - 2 * 3 = 29
+      seconds.
     post_warmup_step_time_seconds: The run time of a benchmark step after warmup
       is complete (median across timed steps in `perflab.measure`).
     num_post_warmup_steps: The number of timed post-warmup steps measured.

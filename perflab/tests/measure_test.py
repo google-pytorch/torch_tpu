@@ -15,6 +15,7 @@
 """Tests for measure()."""
 
 import contextlib
+import dataclasses
 import gc
 import resource
 import threading
@@ -1445,11 +1446,11 @@ class MeasureMetricsTest(_XprofTestCase):
     )
 
     self.assertEqual(m.first_step_time_seconds, 10.0)
-    # Post warmup timings: 2.0, 3.0, 4.0 -> mean = 3.0
+    # Post warmup timings: 2.0, 3.0, 4.0 -> median = 3.0
     self.assertEqual(m.post_warmup_step_time_seconds, 3.0)
-    # Warmup timings: 10.0, 2.0, 2.0. Stabilized time is 2.0.
-    # overhead = (10.0 + 2.0 + 2.0) - (2.0 * 3) = 8.0
-    self.assertEqual(m.warmup_overhead_seconds, 8.0)
+    # Warmup timings: 10.0, 2.0, 2.0, against warm steps of 3.0.
+    # overhead = (10.0 + 2.0 + 2.0) - (3.0 * 3) = 5.0
+    self.assertEqual(m.warmup_overhead_seconds, 5.0)
     # The end-to-end time also covers pre_warmup_init.
     self.assertEqual(m.e2e_wall_time_seconds, 1.0 + 14.0 + 9.0)
 
@@ -1466,6 +1467,31 @@ class MeasureMetricsTest(_XprofTestCase):
     # Warmup timings: 101.0, 1.0 -> overhead = 102.0 - 1.0 * 2 = 100.0
     self.assertEqual(m.warmup_overhead_seconds, 100.0)
     self.assertEqual(m.post_warmup_step_time_seconds, 1.0)
+
+  def _warmup_overhead(self, step_seconds, steps=3):
+    clock = fakes.FakeClock()
+    step = fakes.CountingStep(clock=clock, step_seconds=step_seconds)
+    return _run_measure(
+        step, fakes.RecordingOps(), steps=steps, min_warmup=3, clock=clock
+    ).warmup_overhead_seconds
+
+  def test_warmup_overhead_is_measured_against_median_post_warmup_steps(self):
+    # Neither a slow last warmup step (5.0s) nor a single post-warmup outlier
+    # stall (20.0s across [2.0, 2.0, 20.0] -> median 2.0s) skews the warm step
+    # baseline: (10.0 + 2.0 + 5.0) - 2.0 * 3 = 11.0.
+    self.assertEqual(
+        self._warmup_overhead([10.0, 2.0, 5.0, 2.0, 2.0, 20.0]), 11.0
+    )
+
+  def test_warmup_overhead_is_never_negative(self):
+    # Warmup steps faster than the post-warmup steps, as noise can make them.
+    self.assertEqual(self._warmup_overhead([1.0, 1.0, 1.0, 2.0]), 0.0)
+
+  def test_warmup_overhead_without_post_warmup_steps(self):
+    # The last warmup step stands in for a warm step.
+    self.assertEqual(
+        self._warmup_overhead([10.0, 2.0, 3.0], steps=0), 15.0 - 3.0 * 3
+    )
 
   def test_e2e_wall_time_excludes_profiling(self):
     def run(enable_xprof):
@@ -1514,8 +1540,7 @@ class MeasureMetricsTest(_XprofTestCase):
     )
 
   def test_negative_durations_are_converted_to_milliseconds(self):
-    # The warmup overhead is negative when the last warmup step is slower than
-    # the average warmup step.
+    # Negative durations passed directly to PerformanceMetrics convert cleanly.
     metric_map = metrics_lib.PerformanceMetrics(
         warmup_overhead_seconds=-0.25
     ).metric_map()
@@ -1805,7 +1830,7 @@ class MeasureWarmupXprofTest(_XprofTestCase):
     )
 
     with flagsaver.flagsaver(min_warmup_steps=2, max_warmup_steps=10):
-      result = measure_lib._warmup_run(
+      result, _ = measure_lib._warmup_run(
           step, ops, name="test_warmup", enable_xprof=True
       )
 
@@ -1823,12 +1848,26 @@ class MeasureWarmupXprofTest(_XprofTestCase):
     step, ops = fakes.CountingStep(), fakes.RecordingOps()
     xprof = self.install_xprof(fakes.FakeXprofSessionFactory())
     with flagsaver.flagsaver(min_warmup_steps=2, max_warmup_steps=10):
-      result = measure_lib._warmup_run(
+      result, _ = measure_lib._warmup_run(
           step, ops, name="test_warmup", enable_xprof=False
       )
     self.assertEmpty(xprof.created)
     self.assertIsNone(result.warmup_session_xprof_url)
     self.assertEqual(step.calls, 2)
+
+  def test_warmup_run_result_unpacks_into_performance_metrics(self):
+    # Legacy callers (google/examples/benchmarks/e2e/benchmark_utils.py) unpack
+    # dataclasses.asdict(WarmupRunResult) directly into PerformanceMetrics.
+    step, ops = fakes.CountingStep(), fakes.RecordingOps()
+    with flagsaver.flagsaver(min_warmup_steps=2, max_warmup_steps=10):
+      warmup_result, _ = measure_lib._warmup_run(
+          step, ops, name="test_warmup", enable_xprof=False
+      )
+    perf_metrics = metrics_lib.PerformanceMetrics(
+        e2e_wall_time_seconds=1.0,
+        **dataclasses.asdict(warmup_result),
+    )
+    self.assertEqual(perf_metrics.num_warmup_steps, 2)
 
 
 class MeasurePostWarmupXprofTest(_XprofTestCase):
