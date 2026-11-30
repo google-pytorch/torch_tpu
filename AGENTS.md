@@ -250,6 +250,9 @@ its `SKILL.md` and follow it.
 *   [`tt-fix-op-lowering-tolerances`](.agents/skills/tt-fix-op-lowering-tolerances/SKILL.md):
     diagnosing and fixing numerical accuracy gaps and loose tolerances in
     operator lowerings.
+*   [`tt-fix-test-timeouts`](.agents/skills/tt-fix-test-timeouts/SKILL.md):
+    diagnosing and fixing repeatable Bazel test timeouts, including sanitizer
+    runs, without masking stalls or deadlocks.
 *   [`tt-implement-ops`](.agents/skills/tt-implement-ops/SKILL.md): implementing
     a new ATen operator or StableHLO lowering, including C++ registration and
     tests.

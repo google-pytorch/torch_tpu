@@ -2,7 +2,8 @@
 name: tt-create-change
 description: >-
   Prepares and describes a TorchTPU change as a GitHub pull request (PR).
-  Use when committing a TorchTPU change, recording moved or renamed files, opening or updating a pull request, writing or revising its description, or addressing reviewer comments on a pull request (keeping the change scoped to the comments).
+  MUST be read before committing, pushing, or opening a pull request for any TorchTPU change, including config-only and docs-only changes.
+  Also use when recording moved or renamed files, opening or updating a pull request, writing or revising its description, or addressing reviewer comments on a pull request (keeping the change scoped to the comments).
   Don't use for general git usage.
 ---
 
