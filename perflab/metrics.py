@@ -57,7 +57,8 @@ class PostWarmupRunResult:
     post_warmup_step_time_seconds: The step time in seconds after warmup is
       complete (median across timed steps in `perflab.measure`).
     peak_device_memory_mb: The peak device memory usage in MB for a benchmark
-      step.
+      step (median across isolated post-warmup probe steps excluding
+      `post_warmup_hook()` in `perflab.measure`, when supported).
     post_warmup_run_session_xprof_url: The URL of the xprof session for the post
       warmup run.
     average_post_warmup_device_time_seconds: The average device execution time.
@@ -68,8 +69,8 @@ class PostWarmupRunResult:
     throughput_step_time_seconds: The step time that the throughput, achieved
       TFLOP/s and MFU come from, or None if they are not reported (see
       `PerformanceMetrics`).
-    diagnostics: Optional distribution and preemption diagnostics logged only in
-      `PERFLAB_RESULT_JSON` records and excluded from `metric_map()`.
+    diagnostics: Optional step-timing, preemption, and memory diagnostics logged
+      only in `PERFLAB_RESULT_JSON` records and excluded from `metric_map()`.
   """
 
   post_warmup_step_time_seconds: float = 0.0
@@ -131,7 +132,8 @@ class PerformanceMetrics(MetricsInterface):
       step time for steppers that do not support pipelined steps yet (decode and
       torchax). The `device_*` variants come from the device time instead.
     peak_device_memory_mb: The peak device memory usage in MB for a benchmark
-      step.
+      step (median across isolated post-warmup probe steps excluding
+      `post_warmup_hook()` in `perflab.measure`, when supported).
     warmup_session_xprof_url: The URL of the xprof session for the warmup run.
     post_warmup_run_session_xprof_url: The URL of the xprof session for the post
       warmup run.
@@ -148,8 +150,8 @@ class PerformanceMetrics(MetricsInterface):
       exported if both it and `model_flops_per_step` are known.
     step_work: The work of one step (see perflab/workload.py), or None if it is
       unknown. Only exported, with the throughput derived from it, if known.
-    diagnostics: Optional distribution and preemption diagnostics logged only in
-      `PERFLAB_RESULT_JSON` records and excluded from `metric_map()`.
+    diagnostics: Optional step-timing, preemption, and memory diagnostics logged
+      only in `PERFLAB_RESULT_JSON` records and excluded from `metric_map()`.
   """
 
   num_warmup_steps: int = 0

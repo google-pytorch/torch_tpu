@@ -83,6 +83,16 @@ PIPELINED_STEPS = flags.DEFINE_bool(  # PYTHON_FLAG_OK=benchmark
 # steady state for three steps, then settle. A fixed count runs the same steps
 # on every rank of a distributed run and in every run.
 _POST_WARMUP_UNTIMED_STEPS = 4
+# Number of isolated single-step peak-memory probes run after a long
+# synchronized timing window (> _PEAK_MEMORY_SHORT_WINDOW_MAX_STEPS) and
+# strictly before pipelined steps. Taking the median across isolated resets
+# decouples peak_device_memory_mb from rare host preemption stalls that deepen
+# async execution queues across multi-hundred-step windows. Short windows run 1
+# isolated step instead so slow models do not pay a 5-step wall-time tax.
+_PEAK_MEMORY_PROBE_STEPS = 5
+_PEAK_MEMORY_SHORT_WINDOW_MAX_STEPS = 15
+_SYNC_WINDOW_PEAK_MEMORY_KEY = "sync_window_peak_device_memory_mb"
+_ALLOCATED_MEMORY_DRIFT_KEY = "allocated_memory_drift_mb"
 # Windows of up to this many timed steps log every step time at the default
 # verbosity.
 _MAX_LOGGED_TIMINGS = 50
@@ -691,6 +701,7 @@ def _run_single_step(
     clock: Callable[[], float],
     run_post_hook: bool = True,
     trace_step_num: int | None = None,
+    phase: str = "the post warmup loop",
 ) -> float:
   """Runs one synchronized step and returns its wall time in seconds."""
   trace_ctx = (
@@ -708,7 +719,7 @@ def _run_single_step(
   del out
   if run_post_hook:
     stepper.post_warmup_hook()
-  _check_no_recompile(device_ops, expected_compile_count)
+  _check_no_recompile(device_ops, expected_compile_count, phase)
   return elapsed
 
 
@@ -733,20 +744,23 @@ def _measure_sync_step_time(
 
   Returns:
     `(median_step_time_seconds, num_timed_steps, diagnostics)`, where
-    `diagnostics` records sync-window `mean`, `p10`, `p90`, `max`, and the
+    `diagnostics` records sync-window `mean`, `p10`, `p90`, `max`, the
     process-wide (`resource.RUSAGE_SELF`) involuntary context switch delta
-    (`ru_nivcsw`) across the timed window.
+    (`ru_nivcsw`), and (when supported by `device_ops`) the timed-window peak
+    memory (`sync_window_peak_device_memory_mb`) and live allocation drift
+    (`allocated_memory_drift_mb`).
   """
   # gc is explicitly disabled below to prevent GC pauses from affecting the
   # measurements. Collect garbage and reset peak memory once before the window.
   gc.collect()
   device_ops.reset_peak_memory()
+  alloc_before = device_ops.allocated_memory_mb()
   with gc_disabled():
     # A pause of a few tenths of a second in the step stream, such as a full
     # garbage collection, lets the host's caches lose the step's working set,
     # so that host-bound steps run slower for a few steps. Run a fixed number
     # of untimed steps first, so that the timed steps start warm. They count
-    # towards the peak memory, as the timed steps do.
+    # towards the sync-window peak memory, as the timed steps do.
     for _ in range(_POST_WARMUP_UNTIMED_STEPS):
       _run_single_step(
           step_fn,
@@ -770,6 +784,10 @@ def _measure_sync_step_time(
         device_ops,
     )
     ru_nivcsw_after = resource.getrusage(resource.RUSAGE_SELF).ru_nivcsw
+
+  sync_window_peak_mb = device_ops.peak_memory_mb()
+  gc.collect()
+  alloc_after = device_ops.allocated_memory_mb()
 
   if not timings.size:
     return 0.0, 0, {}
@@ -798,7 +816,79 @@ def _measure_sync_step_time(
       "post_warmup_step_time_max_seconds": float(np.max(timings)),
       "ru_nivcsw": float(ru_nivcsw_after - ru_nivcsw_before),
   }
+  if sync_window_peak_mb is not None:
+    diagnostics[_SYNC_WINDOW_PEAK_MEMORY_KEY] = float(sync_window_peak_mb)
+  if alloc_before is not None and alloc_after is not None:
+    diagnostics[_ALLOCATED_MEMORY_DRIFT_KEY] = float(alloc_after - alloc_before)
   return median_step_time, int(timings.size), diagnostics
+
+
+def _measure_peak_memory(
+    step_fn: step_lib.StepFn,
+    stepper: step_lib.Stepper,
+    device_ops: device_ops_lib.DeviceOps,
+    *,
+    expected_compile_count: int,
+    num_synchronized_steps: int,
+    clock: Callable[[], float],
+) -> float | None:
+  """Measures steady-state single-step peak device memory across isolated steps.
+
+  Runs strictly before pipelined steps, resetting the peak-memory counter before
+  each step, reading `peak_memory_mb()` strictly before
+  `stepper.post_warmup_hook()`, and returning the median peak across the probe
+  steps. Short synchronized windows (`<= _PEAK_MEMORY_SHORT_WINDOW_MAX_STEPS`)
+  run 1 isolated step; longer windows run `_PEAK_MEMORY_PROBE_STEPS` steps.
+  Because `num_synchronized_steps` comes from `agree_on_step_count()`, all ranks
+  run the same number of probe steps so distributed collectives stay in
+  lockstep.
+
+  Note: Per-step isolation requires backend `reset_peak_memory()` support; on
+  backends whose runtime cannot reset peak stats (e.g. JAX PJRT without
+  `reset_memory_stats`), each probe read repeats the process high-water mark.
+
+  Args:
+    step_fn: The step function.
+    stepper: The stepper, whose post-warmup hook runs after each step peak read.
+    device_ops: The device operations to use.
+    expected_compile_count: The compile count that the steps must not change.
+    num_synchronized_steps: Agreed number of timed synchronized steps completed.
+    clock: Returns the current time in seconds.
+
+  Returns:
+    Median single-step peak device memory in MB across the probe steps, or None
+    if `device_ops.peak_memory_mb()` is unsupported on any probe step.
+  """
+  probe_steps = (
+      1
+      if num_synchronized_steps <= _PEAK_MEMORY_SHORT_WINDOW_MAX_STEPS
+      else _PEAK_MEMORY_PROBE_STEPS
+  )
+  probe_peaks: list[float | None] = []
+  for probe_idx in range(probe_steps):
+    # _measure_sync_step_time already collected garbage right before returning,
+    # so skip a back-to-back collection before the first probe step.
+    if probe_idx > 0:
+      gc.collect()
+    device_ops.reset_peak_memory()
+    with gc_disabled():
+      _run_single_step(
+          step_fn,
+          stepper,
+          device_ops,
+          expected_compile_count=expected_compile_count,
+          clock=clock,
+          run_post_hook=False,
+          phase="the peak-memory probe",
+      )
+    probe_peaks.append(device_ops.peak_memory_mb())
+    stepper.post_warmup_hook()
+    _check_no_recompile(
+        device_ops, expected_compile_count, "the peak-memory probe"
+    )
+  if not probe_peaks or any(p is None for p in probe_peaks):
+    return None
+  return float(np.median(np.asarray(probe_peaks, dtype=np.float64)))
 
 
 def _measure_pipelined_step_time(
@@ -912,9 +1002,28 @@ def _post_warmup_run(
       clock=clock,
   )
 
-  # The peak memory is that of the synchronized steps: the pipelined steps can
-  # have several steps' outputs in flight.
-  memory_usage = device_ops.peak_memory_mb()
+  # Measure single-step steady-state peak memory strictly before pipelined
+  # steps, which can keep several steps' outputs in flight.
+  # _measure_sync_step_time populates _ALLOCATED_MEMORY_DRIFT_KEY iff
+  # DeviceOps.allocated_memory_mb() is supported (uniform across ranks),
+  # skipping the probe on CPU without an extra device sync; TorchAx on TPU
+  # reports live allocations without reset_memory_stats and therefore still runs
+  # 1-5 probe steps returning the process high-water mark.
+  if (
+      _PEAK_MEMORY_PROBE_STEPS > 0
+      and num_sync_steps > 0
+      and _ALLOCATED_MEMORY_DRIFT_KEY in diagnostics
+  ):
+    memory_usage = _measure_peak_memory(
+        step_fn,
+        stepper,
+        device_ops,
+        expected_compile_count=compile_count_before,
+        num_synchronized_steps=num_sync_steps,
+        clock=clock,
+    )
+  else:
+    memory_usage = diagnostics.get(_SYNC_WINDOW_PEAK_MEMORY_KEY)
 
   pipelined_step_time, num_pipelined_steps = _measure_pipelined_step_time(
       step_fn,
