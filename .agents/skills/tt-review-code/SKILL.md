@@ -55,10 +55,14 @@ You MUST manually evaluate the following gates.
         to review cleanly, ask to cut low-value or speculative code first and
         split what remains into smaller pull requests.
 *   **Conventions**: check the change against the code style rules in
-    `AGENTS.md` ("Code Style & Conventions"), in particular const correctness,
-    `[[nodiscard]]` usage, enum-instead-of-`bool` parameters, no `sys.path`
-    manipulation or `ImportError` fallback shims in Python files, and comments
-    that explain *why* rather than *how*.
+    `AGENTS.md` ("Code Style & Conventions"), in particular `const` correctness
+    (on local variables, reference parameters, and by-value parameters in
+    function definitions, omitting top-level `const` on by-value parameters in
+    `.h` declarations per [Tip of the Week #109](https://abseil.io/tips/109)),
+    `[[nodiscard]]` usage, enum-instead-of-`bool` parameters, searchable
+    identifiers, fine-grained build rules, no `sys.path` manipulation or
+    `ImportError` fallback shims in Python files, and comments that explain
+    *why* rather than *how*.
 *   **`BUILD` Test Targets & CI Jobs**: When the pull request adds or modifies
     test rules in `BUILD` files or CI job configs in `.bazelrc`, verify
     compliance with
@@ -77,7 +81,8 @@ Check for deep C++ pitfalls and correct library usage:
     outlive referenced objects. Be careful with `[&]` and `[this]`.
 *   **Null Pointers**: Check for potential dereferences. Use `absl::Status` or
     `absl::StatusOr`.
-*   **Logging**: Use of `ABSL_LOG` macros. Do NOT use `LOG` macros.
+*   **Logging**: Use `ABSL_LOG` and `ABSL_CHECK` macros. Do NOT use bare `LOG`
+    or `CHECK` macros.
 *   **Initialization**: Ensure all primitive types and pointers are initialized.
 *   **Custom Utilities**: Prefer TorchTPU specific utilities over raw Torch,
     MLIR, `absl`, or other standard library APIs: `csrc/common/aten_utils.h`,
@@ -195,6 +200,11 @@ shows only the delta from the original.
 *   **All links must be accessible to external readers.** A reference or URL in
     the description that they can't open is a blocking finding; ask for it to be
     removed or replaced with a public one (e.g. a GitHub issue).
+*   **GitHub issue links**: Require full clickable issue URLs
+    (`https://github.com/google-pytorch/torch_tpu/issues/<number>`) with a
+    linking verb (`Fixes`, `Closes`, or `Part of`) rather than bare `#<number>`.
+*   **High-level style**: Describe what changed, why, and its impact concisely;
+    flag verbose line-by-line implementation walkthroughs that repeat the diff.
 *   **Don't repeat CI.** Skip anything CI already enforces with an actionable
     error (e.g. formatting or lint). The author sees those failures without a
     review comment.
