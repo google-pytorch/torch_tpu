@@ -13526,6 +13526,16 @@ Note: this function is intended to be used with the output produced by torch.lin
     ):
       torch.add(a, b, alpha=2.0, out=out)
 
+  def test_add_out_float4_e2m1fn_x2_cast_raises(self):
+    lhs = torch.ones(4, device=et.device())
+    out = torch.empty(4, dtype=torch.float4_e2m1fn_x2, device=et.device())
+    with et.assert_raises_message(
+        NotImplementedError,
+        tpu="""add(): casting from float32 to float4_e2m1fn_x2 is not supported""",
+        gpu="""Casting from Float to Float4_e2m1fn_x2 is not supported. torch.float4_e2m1fn_x2 packs two fp4 values per byte, so there is no elementwise conversion. To decode, use .view(torch.uint8) and unpack the nibbles (low 4 bits are the first element, high 4 bits the second); to encode, pack fp4 codes into torch.uint8 and .view(torch.float4_e2m1fn_x2).""",
+    ):
+      torch.add(lhs, 1, out=out)
+
   def test_sub_out_dtype_mismatch(self):
     a = torch.ones(5, device=et.device(), dtype=torch.float32)
     b = torch.ones(5, device=et.device(), dtype=torch.float32)
