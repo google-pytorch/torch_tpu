@@ -28,6 +28,7 @@
 
 #include "ATen/core/TensorBody.h"
 #include "c10/util/intrusive_ptr.h"
+#include "csrc/common/api_error_utils.h"
 #include "csrc/common/macro_utils.h"
 #include "csrc/pjrt/pjrt_transfer.h"
 #include "torch/csrc/distributed/c10d/Backend.hpp"
@@ -126,6 +127,11 @@ WindowTpu::WindowTpu(c10::intrusive_ptr<c10d::Backend> backend, int64_t rank)
     : backend_(std::move(backend)), local_rank_(rank) {}
 
 void WindowTpu::tensor_register(const at::Tensor& tensor, bool owning) {
+  RunWithApiErrorHandling("tensor_register", &WindowTpu::TensorRegisterImpl,
+                          this, tensor, owning);
+}
+
+void WindowTpu::TensorRegisterImpl(const at::Tensor& tensor, bool owning) {
   TT_CHECK_THROW(tensor.is_contiguous(), error::kInvalidArgument)
       << "expected window tensor to be contiguous, got non-contiguous tensor "
          "with shape "
@@ -280,6 +286,13 @@ c10::intrusive_ptr<c10d::Work> WindowTpu::put(const at::Tensor& tensor,
                                               int64_t targetOffsetNelems,
                                               bool asyncOp,
                                               const c10d::PutOptions& opts) {
+  return RunWithApiErrorHandling("put", &WindowTpu::PutImpl, this, tensor,
+                                 dstRank, targetOffsetNelems, asyncOp, opts);
+}
+
+c10::intrusive_ptr<c10d::Work> WindowTpu::PutImpl(
+    const at::Tensor& tensor, int64_t dstRank, int64_t targetOffsetNelems,
+    bool asyncOp, const c10d::PutOptions& opts) {
   TT_CHECK_THROW(registered_tensor_.has_value(), error::kFailedPrecondition)
       << "expected a registered window tensor before calling put(), got "
          "unregistered window";
@@ -309,6 +322,12 @@ c10::intrusive_ptr<c10d::Work> WindowTpu::put(const at::Tensor& tensor,
 // TODO(cbasile): Transition signal and wait_signal to lightweight atomic
 // counters once peer P2P transfers are true one-sided RDMA.
 c10::intrusive_ptr<c10d::Work> WindowTpu::signal(
+    int64_t peerRank, bool asyncOp, const c10d::SignalOptions& opts) {
+  return RunWithApiErrorHandling("signal", &WindowTpu::SignalImpl, this,
+                                 peerRank, asyncOp, opts);
+}
+
+c10::intrusive_ptr<c10d::Work> WindowTpu::SignalImpl(
     int64_t peerRank, bool asyncOp, const c10d::SignalOptions& opts) {
   TT_CHECK_THROW(registered_tensor_.has_value(), error::kFailedPrecondition)
       << "expected a registered window tensor before calling signal(), got "
@@ -343,6 +362,12 @@ c10::intrusive_ptr<c10d::Work> WindowTpu::signal(
 
 c10::intrusive_ptr<c10d::Work> WindowTpu::wait_signal(
     int64_t peerRank, bool asyncOp, const c10d::WaitSignalOptions& opts) {
+  return RunWithApiErrorHandling("wait_signal", &WindowTpu::WaitSignalImpl,
+                                 this, peerRank, asyncOp, opts);
+}
+
+c10::intrusive_ptr<c10d::Work> WindowTpu::WaitSignalImpl(
+    int64_t peerRank, bool asyncOp, const c10d::WaitSignalOptions& opts) {
   TT_CHECK_THROW(registered_tensor_.has_value(), error::kFailedPrecondition)
       << "expected a registered window tensor before calling wait_signal(), "
          "got unregistered window";
@@ -375,6 +400,11 @@ c10::intrusive_ptr<c10d::Work> WindowTpu::wait_signal(
 }
 
 at::Tensor WindowTpu::map_remote_tensor(int64_t rank) {
+  return RunWithApiErrorHandling("map_remote_tensor",
+                                 &WindowTpu::MapRemoteTensorImpl, this, rank);
+}
+
+at::Tensor WindowTpu::MapRemoteTensorImpl(int64_t rank) {
   TT_CHECK_THROW(registered_tensor_.has_value(), error::kFailedPrecondition)
       << "expected a registered window tensor, got unregistered window";
   return *registered_tensor_;

@@ -1614,7 +1614,7 @@ class CollectiveErrorsTest(
     non_contig_tpu = torch.ones((4, 4), dtype=torch.float32, device="tpu").t()
     with et.assert_raises_message(
         RuntimeError,
-        tpu="""expected window tensor to be contiguous, got non-contiguous tensor with shape [4, 4] and strides [1, 4]""",
+        tpu="""tensor_register(): expected window tensor to be contiguous, got non-contiguous tensor with shape [4, 4] and strides [1, 4]""",
     ):
       dist._new_window(non_contig_tpu)
 
@@ -1624,7 +1624,7 @@ class CollectiveErrorsTest(
     win_host = dist._new_window(host_pool)
     with et.assert_raises_message(
         RuntimeError,
-        tpu="""expected source TPU tensor to be contiguous for zero-copy DMA, got non-contiguous tensor with shape [4, 4] and strides [1, 4]""",
+        tpu="""put(): expected source TPU tensor to be contiguous for zero-copy DMA, got non-contiguous tensor with shape [4, 4] and strides [1, 4]""",
     ):
       win_host.put(
           non_contig_tpu,
@@ -1636,7 +1636,7 @@ class CollectiveErrorsTest(
     tpu_src = torch.ones((8,), dtype=torch.float32, device="tpu")
     with et.assert_raises_message(
         RuntimeError,
-        tpu="""expected target offset (64 bytes) + size (32 bytes) to be <= registered window buffer size (64 bytes), got 96 bytes""",
+        tpu="""put(): expected target offset (64 bytes) + size (32 bytes) to be <= registered window buffer size (64 bytes), got 96 bytes""",
     ):
       win_host.put(
           tpu_src, dst_rank=rank, target_offset_nelems=16, async_op=False
@@ -1644,7 +1644,7 @@ class CollectiveErrorsTest(
 
     with et.assert_raises_message(
         RuntimeError,
-        tpu="""expected target offset to be >= 0, got -1""",
+        tpu="""put(): expected target offset to be >= 0, got -1""",
     ):
       win_host.put(
           tpu_src, dst_rank=rank, target_offset_nelems=-1, async_op=False
@@ -1653,7 +1653,7 @@ class CollectiveErrorsTest(
     with et.assert_raises_message(
         RuntimeError,
         tpu=re.compile(
-            r"""target byte offset overflowed for offset 4611686018427387904 elements and element size 4 bytes: .*"""
+            r"""put\(\): target byte offset overflowed for offset 4611686018427387904 elements and element size 4 bytes: .*"""
         ),
     ):
       win_host.put(
@@ -1666,7 +1666,7 @@ class CollectiveErrorsTest(
     with et.assert_raises_message(
         RuntimeError,
         tpu=re.compile(
-            r"""target end byte offset overflowed for offset 9223372036854775804 bytes and size 32 bytes: .*"""
+            r"""put\(\): target end byte offset overflowed for offset 9223372036854775804 bytes and size 32 bytes: .*"""
         ),
     ):
       win_host.put(
@@ -1681,7 +1681,7 @@ class CollectiveErrorsTest(
     non_contig_cpu = torch.ones((4, 4), dtype=torch.float32, device="cpu").t()
     with et.assert_raises_message(
         RuntimeError,
-        tpu="""expected source CPU tensor to be contiguous for zero-copy DMA, got non-contiguous tensor with shape [4, 4] and strides [1, 4]""",
+        tpu="""put(): expected source CPU tensor to be contiguous for zero-copy DMA, got non-contiguous tensor with shape [4, 4] and strides [1, 4]""",
     ):
       win_tpu.put(
           non_contig_cpu,
@@ -1693,7 +1693,7 @@ class CollectiveErrorsTest(
     cpu_src = torch.ones((8,), dtype=torch.float32, device="cpu")
     with et.assert_raises_message(
         RuntimeError,
-        tpu="""expected target offset (64 bytes) + size (32 bytes) to be <= registered window buffer size (64 bytes), got 96 bytes""",
+        tpu="""put(): expected target offset (64 bytes) + size (32 bytes) to be <= registered window buffer size (64 bytes), got 96 bytes""",
     ):
       win_tpu.put(
           cpu_src, dst_rank=rank, target_offset_nelems=16, async_op=False
@@ -1701,7 +1701,7 @@ class CollectiveErrorsTest(
 
     with et.assert_raises_message(
         RuntimeError,
-        tpu="""expected target_offset_nelems to be 0 for remote peer P2P transfers, got 1""",
+        tpu="""put(): expected target_offset_nelems to be 0 for remote peer P2P transfers, got 1""",
     ):
       win_tpu.put(
           tpu_src, dst_rank=peer_rank, target_offset_nelems=1, async_op=False
@@ -1710,7 +1710,7 @@ class CollectiveErrorsTest(
     win_tpu.tensor_deregister()
     with et.assert_raises_message(
         RuntimeError,
-        tpu="""expected a registered window tensor before calling put(), got unregistered window""",
+        tpu="""put(): expected a registered window tensor before calling put(), got unregistered window""",
     ):
       win_tpu.put(
           tpu_src, dst_rank=peer_rank, target_offset_nelems=0, async_op=False
@@ -1718,19 +1718,19 @@ class CollectiveErrorsTest(
 
     with et.assert_raises_message(
         RuntimeError,
-        tpu="""expected a registered window tensor before calling signal(), got unregistered window""",
+        tpu="""signal(): expected a registered window tensor before calling signal(), got unregistered window""",
     ):
       win_tpu.signal(peer_rank=peer_rank, async_op=False)
 
     with et.assert_raises_message(
         RuntimeError,
-        tpu="""expected a registered window tensor before calling wait_signal(), got unregistered window""",
+        tpu="""wait_signal(): expected a registered window tensor before calling wait_signal(), got unregistered window""",
     ):
       win_tpu.wait_signal(peer_rank=peer_rank, async_op=False)
 
     with et.assert_raises_message(
         RuntimeError,
-        tpu="""expected a registered window tensor, got unregistered window""",
+        tpu="""map_remote_tensor(): expected a registered window tensor, got unregistered window""",
     ):
       win_tpu.map_remote_tensor(rank)
 
