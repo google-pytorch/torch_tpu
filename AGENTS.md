@@ -261,6 +261,8 @@ its `SKILL.md` and follow it.
     `tt_apis.yaml`.
 *   [`tt-review-code`](.agents/skills/tt-review-code/SKILL.md): reviewing a
     change for complexity, C++ pitfalls, readability, and style.
+*   [`tt-review-ops`](.agents/skills/tt-review-ops/SKILL.md): reviewing ATen
+    operator kernels and StableHLO lowerings under `csrc/ops/`.
 *   [`tt-support-dtypes`](.agents/skills/tt-support-dtypes/SKILL.md): fixing
     unsupported or excluded dtypes for an op.
 *   [`tt-support-dynamism`](.agents/skills/tt-support-dynamism/SKILL.md):
