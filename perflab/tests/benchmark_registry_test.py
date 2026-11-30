@@ -146,6 +146,9 @@ class _DeviceOps:
   def await_result(self, out):
     del out
 
+  def launch_result(self, out):
+    del out
+
   def check_result(self, out):
     del out
 

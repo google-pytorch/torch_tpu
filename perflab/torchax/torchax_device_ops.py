@@ -72,6 +72,10 @@ class TorchaxDeviceOps:
     """Block until the value-level futures reachable from out complete."""
     _sync_jax_device(out)
 
+  def launch_result(self, out: Any) -> None:
+    """No-op: JAX starts work when it is dispatched."""
+    del out
+
   def check_result(self, out: Any) -> None:
     """No-op: `await_result` already raises if the work for out failed."""
     del out

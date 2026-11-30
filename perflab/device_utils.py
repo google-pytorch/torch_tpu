@@ -542,6 +542,16 @@ def synchronize(
     raise ValueError(f'Unsupported device: {device}')
 
 
+def launch_tpu() -> None:
+  """Starts pending deferred TPU work without waiting for it to finish."""
+  from torch_tpu._internal import sync as tpu_sync  # pylint: disable=g-import-not-at-top
+
+  # Materializes every live deferred tensor on the device, such as the
+  # parameters that a training step's optimizer updated, not only the step's
+  # output. Without waiting, this only waits until the work has started.
+  tpu_sync.synchronize(None, wait=False)
+
+
 def cache_miss_count(device: str) -> int:
   """Get cache miss count for the specified device. Always returns 0 for CUDA.
 

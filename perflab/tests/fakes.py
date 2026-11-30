@@ -148,6 +148,8 @@ class RecordingOps:
     recompile_on_calls: `await_result` call numbers that count as a recompile.
     session_id_lookups: Number of device-time lookups by xprof session id.
     released: Number of `release_cached_memory` calls.
+    launched: Number of `launch_result` calls. The outputs are not kept, so that
+      tests can count the live outputs.
   """
 
   def __init__(
@@ -168,6 +170,7 @@ class RecordingOps:
     self.calls = 0
     self.session_id_lookups = 0
     self.released = 0
+    self.launched = 0
     self.host_barriers = 0
     self._recompiles = 0
 
@@ -177,6 +180,10 @@ class RecordingOps:
     self.calls += 1
     if self.calls in self.recompile_on_calls:
       self._recompiles += 1
+
+  def launch_result(self, out):
+    del out
+    self.launched += 1
 
   def check_result(self, out):
     self.events.append("check")

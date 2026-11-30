@@ -823,6 +823,10 @@ class EventOps(fakes.RecordingOps):
     super().await_result(out)
     self.shared_events.append(f"await {out}")
 
+  def launch_result(self, out):
+    super().launch_result(out)
+    self.shared_events.append(f"launch {out}")
+
   def check_result(self, out):
     super().check_result(out)
     self.shared_events.append(f"check {out}")
@@ -857,7 +861,8 @@ class MeasurePipelinedTest(seed_test_utils.RepeatableTest):
     )
     m = self._measure(step, EventOps(events), steps=3)
 
-    # 2 warmup + 3 synchronized steps, then 3 pipelined steps.
+    # 2 warmup + 3 synchronized steps, then 3 pipelined steps, each launched
+    # but not awaited.
     self.assertEqual(step.calls, 2 + 3 + 3)
     pipelined = events[events.index("step out-5") + 4 :]
     self.assertEqual(
@@ -865,10 +870,13 @@ class MeasurePipelinedTest(seed_test_utils.RepeatableTest):
         [
             "await None",
             "step out-6",
+            "launch out-6",
             "hook",
             "step out-7",
+            "launch out-7",
             "hook",
             "step out-8",
+            "launch out-8",
             "hook",
             "await out-8",
             "check out-8",
@@ -878,6 +886,15 @@ class MeasurePipelinedTest(seed_test_utils.RepeatableTest):
     self.assertAlmostEqual(m.pipelined_step_time_seconds, 0.5)
     self.assertAlmostEqual(m.throughput_step_time_seconds, 0.5)
     self.assertEqual(m.post_warmup_step_time_seconds, 1.0)
+
+  def test_only_pipelined_steps_are_launched(self):
+    # The synchronized steps await every result, so they need no launch.
+    step = PipelinedStep(fakes.FakeClock(), [10.0, 1.0])
+    ops = fakes.RecordingOps()
+    m = self._measure(step, ops, steps=3)
+
+    self.assertEqual(m.num_pipelined_steps, 3)
+    self.assertEqual(ops.launched, 3)
 
   def test_pipelined_steps_sized_from_synchronized_step_time(self):
     # Synchronized steps of 0.25 s: 2 s takes 8 pipelined steps.

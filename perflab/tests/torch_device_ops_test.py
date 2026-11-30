@@ -24,6 +24,7 @@ from absl.testing import absltest
 import torch
 from torch.distributed import distributed_c10d as c10d
 from torch.testing._internal.distributed import fake_pg
+from torch_tpu._internal import sync as tpu_sync
 from torch_tpu._internal.utils import test_utils
 from perflab import device_utils
 from perflab import mode as mode_lib
@@ -189,6 +190,43 @@ class TorchDeviceOpsTest(seed_test_utils.RepeatableTest):
     ops.check_result(None)
 
     mock_synchronize.assert_not_called()
+
+  def test_launch_result_starts_deferred_tpu_work(self):
+    ops = _tpu_ops()
+    # eager_optimized defers ops until their result is needed.
+    with mode_lib.run_mode_context("eager_optimized", ops.target):
+      x = torch.ones(4, device=ops.device)
+      out = {"y": x * 2 + 1, "n": 3}
+      # Live, but not reachable from the output, like a training step's
+      # updated parameters.
+      param = x * 3
+      self.assertFalse(tpu_sync.is_materializing(out["y"]))
+      self.assertFalse(tpu_sync.is_materializing(param))
+
+      ops.launch_result(out)
+
+      # A worker thread reports the materialization shortly after it starts.
+      deadline = time.monotonic() + 30.0
+      while (
+          not all(tpu_sync.is_materializing(t) for t in (out["y"], param))
+          and time.monotonic() < deadline
+      ):
+        time.sleep(0.1)
+      self.assertTrue(tpu_sync.is_materializing(out["y"]))
+      self.assertTrue(tpu_sync.is_materializing(param))
+    test_utils.assert_close(out["y"].cpu(), torch.full((4,), 3.0))
+    test_utils.assert_close(param.cpu(), torch.full((4,), 3.0))
+
+  @mock.patch.object(device_utils, "launch_tpu", autospec=True)
+  def test_launch_result_is_a_noop_off_tpu(self, mock_launch):
+    ops = torch_device_ops.TorchDeviceOps(
+        target_lib.make_target(platform=target_lib.Platform.CPU)
+    )
+
+    ops.launch_result({"logits": torch.ones(4)})
+    ops.launch_result(None)
+
+    mock_launch.assert_not_called()
 
   def test_check_result_succeeds_for_real_tpu_outputs(self):
     target = target_lib.make_target(platform=target_lib.Platform.V5E_1X1)

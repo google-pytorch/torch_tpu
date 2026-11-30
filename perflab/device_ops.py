@@ -52,6 +52,21 @@ class DeviceOps(Protocol):
     """
     ...
 
+  def launch_result(self, out: Any) -> None:
+    """Start the work that produced `out`, without waiting for it to finish.
+
+    measure() calls this on the output of every pipelined step before it
+    releases the output and dispatches the next step. Backends that defer work
+    until its result is needed (e.g. TorchTPU's DEFER_AND_FUSE eager mode,
+    which is the `eager_optimized` run mode) may otherwise never run the work
+    of a step whose output is released unread, so that the pipelined steps
+    time fewer steps than they count.
+
+    Backends that start work as soon as it is dispatched may implement this as
+    a no-op.
+    """
+    ...
+
   def check_result(self, out: Any) -> None:
     """Raise if the work that produced `out` failed.
 

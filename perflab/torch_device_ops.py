@@ -194,6 +194,22 @@ class TorchDeviceOps:
     if self.target.device_kind != target_lib.DeviceKind.CPU:
       torch.accelerator.synchronize()
 
+  def launch_result(self, out: Any) -> None:  # pylint: disable=unused-argument
+    """Start the work that produced out on TPU, without waiting for it.
+
+    TorchTPU defers the ops of the eager_optimized run mode until their result
+    is needed, and drops the deferred ops of outputs that are released unread.
+    Like `await_result`, this acts on the whole device rather than on out: it
+    starts all live deferred work, which includes e.g. the parameter updates of
+    a training step, which its output (the loss) does not reach. CUDA and CPU
+    start work when it is dispatched, so this is a no-op there.
+
+    Args:
+      out: The step's output; unused.
+    """
+    if self.target.device_kind == target_lib.DeviceKind.TPU:
+      device_utils.launch_tpu()
+
   def check_result(self, out: Any) -> None:
     """Raise if the work that produced out failed.
 

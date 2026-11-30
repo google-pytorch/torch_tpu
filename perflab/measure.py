@@ -623,7 +623,9 @@ def _run_pipelined_window(
   the device runs the previous ones, as a training or serving loop does. Each
   round of steps waits only for its last step's result. Each step's output is
   released before the next step is dispatched, so that at most one step's
-  output is alive at a time, as in the synchronized steps.
+  output is alive at a time, as in the synchronized steps. Its work is started
+  first (`launch_result`), as a backend that defers work would otherwise drop
+  the work of an output that is released unread and not run the step at all.
 
   The window grows in rounds like the synchronized window (see
   `_run_timed_window`), until the pipelined steps add up to
@@ -655,6 +657,7 @@ def _run_pipelined_window(
       # step allocates its own would double the peak memory of the outputs.
       out = None
       out = step_fn()
+      device_ops.launch_result(out)
       stepper.post_warmup_hook()
     device_ops.await_result(out)
     elapsed = clock() - start_time
