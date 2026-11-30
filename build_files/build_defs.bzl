@@ -28,8 +28,8 @@ load("//shims/build_cleaner:build_defs.bzl", "register_extension_info")
 load("//shims/build_files:build_defs.bzl", "process_accelerator_tags")
 load("//shims/build_files:torch_version.bzl", "is_backend_dep", "reset_torch_config")
 load("//shims/py_platform_test:py_platform_test.bzl", "py_platform_test")
+load("//shims/py_rules:py_library.bzl", "py_library")
 load("//shims/py_rules:py_test.bzl", "py_test")
-load("//shims/py_rules:pytype.bzl", "pytype_strict_contrib_test", "pytype_strict_library")
 
 # This file is torch_tpu implementation details and should not be imported by
 # other projects.
@@ -957,7 +957,13 @@ def torch_tpu_py_library(name, srcs = [], allow_multiple_srcs = False, **kwargs)
                     "//conditions:default": ["@pypi//" + pkg for pkg in pypi_pkgs],
                 })
 
-    pytype_strict_library(
+    if "pytype_srcs" in kwargs:
+        kwargs["pyi_srcs"] = kwargs.pop("pytype_srcs") or []
+    if "pytype_deps" in kwargs:
+        kwargs["pyi_deps"] = kwargs.pop("pytype_deps") or []
+    kwargs.setdefault("type_checking", True)
+
+    py_library(
         # PY_LIBRARY_OK=for implementing torch_tpu_py_library.
         name = name,
         srcs = srcs,
@@ -1281,7 +1287,12 @@ def torch_tpu_py_test(
         rule = py_platform_test
         kwargs["platform"] = platform
     elif strict:
-        rule = pytype_strict_contrib_test
+        rule = py_test
+        if "pytype_srcs" in kwargs:
+            kwargs["pyi_srcs"] = kwargs.pop("pytype_srcs") or []
+        if "pytype_deps" in kwargs:
+            kwargs["pyi_deps"] = kwargs.pop("pytype_deps") or []
+        kwargs.setdefault("type_checking", True)
     else:
         rule = py_test
 
