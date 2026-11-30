@@ -149,6 +149,14 @@ class MultiProcContinuousTest(
     return object.__new__(cls).device_type
 
   @classmethod
+  def _get_world_size(cls, device_type: str | property) -> int:
+    if isinstance(device_type, property):
+      device_type = cls._get_device_type()
+    if device_type == "tpu":
+      return distributed_utils.get_tpu_device_count()
+    return super()._get_world_size(device_type)
+
+  @classmethod
   def _init_pg(cls, rank: int, world_size: int, rdvz_file: str | None) -> None:
     # Upstream PyTorch passes `rdvz_file` for file-based rendezvous, but we
     # rely on MASTER_ADDR/MASTER_PORT (env://) injected by `_spawn_processes`
@@ -261,7 +269,8 @@ class MultiProcContinuousTest(
 class TpuMultiProcContinuousTest(MultiProcContinuousTest):
   """Runs each test on `world_size` TPU workers that persist across tests.
 
-  Subclasses must set `world_size`.
+  `world_size` defaults to the number of TPU chips on the host; the class is
+  skipped if none are found.
   """
 
   @property

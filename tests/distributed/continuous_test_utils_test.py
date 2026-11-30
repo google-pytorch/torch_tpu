@@ -228,6 +228,21 @@ class GlooMultiProcContinuousTestTest(
         test_instance, seed_test_utils.MultiProcessRepeatableTest
     )
 
+  def test_default_world_size_unwraps_property_device_type(self) -> None:
+    """Leaving world_size unset works with TpuMultiProcContinuousTest.device_type."""
+    with mock.patch.object(
+        continuous_test_utils.distributed_utils,
+        "get_tpu_device_count",
+        return_value=4,
+        autospec=True,
+    ):
+      self.assertEqual(
+          continuous_test_utils.TpuMultiProcContinuousTest._get_world_size(
+              continuous_test_utils.TpuMultiProcContinuousTest.device_type
+          ),
+          4,
+      )
+
 
 if __name__ == "__main__":
   mp.set_start_method("spawn")
