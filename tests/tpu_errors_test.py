@@ -6854,6 +6854,273 @@ class PyBindErrorUtilsErrorsTest(et.TpuOnlyErrorTestBase):
           grad_out, inp, [4], rstd_1d, None, [True, False]
       )
 
+  @et.why_tpu_only(
+      "Upstream CUDA _scaled_mm_v2 RowWise only checks scale_b.stride(1) == 1"
+      " and accepts [N, 1], whereas TorchTPU enforces [1, N] orientation."
+  )
+  def test_scaled_mm_v2_invalid_rowwise_scale_b_orientation(self):
+    (
+        self_tpu,
+        mat2_tpu,
+        _,
+        _,
+        swizzle_a,
+        _,
+        _,
+        swizzle_b,
+    ) = et.get_scaled_mm_v2_default_inputs()
+    dev = et.device()
+    scale_a_row = [torch.ones(16, 1, dtype=torch.float32, device=dev)]
+    bad_scale_b = [torch.ones(16, 1, dtype=torch.float32, device=dev)]
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""scaled_mm_v2(): expected row-wise scale_b to have shape [1, 16], got [16, 1]""",
+    ):
+      torch._scaled_mm_v2(
+          self_tpu,
+          mat2_tpu.t(),
+          scale_a_row,
+          [1],  # RowWise
+          swizzle_a,
+          bad_scale_b,
+          [1],  # RowWise
+          swizzle_b,
+          None,
+          torch.bfloat16,
+      )
+
+  @parameterized.named_parameters(
+      ("default", False),
+      ("out", True),
+  )
+  @et.why_tpu_only(
+      "TorchTPU _scaled_mm_v2 rejects float4_e2m1fn_x2 output (including when"
+      " out_dtype is omitted) because float4_e2m1fn_x2 is stored packed 2x"
+      " along its last dimension."
+  )
+  def test_scaled_mm_v2_fp4_omitted_out_dtype(self, use_out):
+    dev = et.device()
+    mat1 = torch.empty((16, 16), dtype=torch.float4_e2m1fn_x2, device=dev)
+    mat2 = torch.empty((16, 16), dtype=torch.float4_e2m1fn_x2, device=dev).t()
+    scale_a = [torch.ones(1, dtype=torch.float32, device=dev)]
+    scale_b = [torch.ones(1, dtype=torch.float32, device=dev)]
+    out = (
+        torch.empty((16, 16), dtype=torch.float4_e2m1fn_x2, device=dev)
+        if use_out
+        else None
+    )
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""scaled_mm_v2(): expected out dtype to be float32, bfloat16, or float16, got float4_e2m1fn_x2""",
+    ):
+      if use_out:
+        torch.ops.aten._scaled_mm_v2.out(
+            mat1,
+            mat2,
+            scale_a,
+            [0],
+            [0],
+            scale_b,
+            [0],
+            [0],
+            None,
+            None,
+            out=out,
+        )
+      else:
+        torch._scaled_mm_v2(
+            mat1,
+            mat2,
+            scale_a,
+            [0],
+            [0],
+            scale_b,
+            [0],
+            [0],
+            None,
+            None,
+        )
+
+  @parameterized.named_parameters(
+      ("explicit_out_dtype", torch.float4_e2m1fn_x2),
+      ("omitted_out_dtype", None),
+  )
+  @et.why_tpu_only(
+      "TorchTPU stores float4_e2m1fn_x2 packed 2x along its last dimension,"
+      " requiring even N for float4_e2m1fn_x2 output in _scaled_mm."
+  )
+  def test_scaled_mm_fp4_odd_n_output(self, out_dtype):
+    dev = et.device()
+    mat1 = torch.empty((16, 16), dtype=torch.float4_e2m1fn_x2, device=dev)
+    mat2 = torch.empty((3, 16), dtype=torch.float4_e2m1fn_x2, device=dev).t()
+    scale_a = torch.ones(1, dtype=torch.float32, device=dev)
+    scale_b = torch.ones(1, dtype=torch.float32, device=dev)
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""scaled_mm(): expected mat2 column size to be divisible by 2 for float4_e2m1fn_x2 output, got 3""",
+    ):
+      torch._scaled_mm(mat1, mat2, scale_a, scale_b, out_dtype=out_dtype)
+
+  @parameterized.named_parameters(
+      ("v1", False),
+      ("v2", True),
+  )
+  @et.why_tpu_only(
+      "TorchTPU unpacks float4_e2m1fn_x2 along its stride-1 dimension and"
+      " validates that self is packed along dim 1."
+  )
+  def test_scaled_mm_fp4_invalid_self_packing_axis(self, use_v2):
+    dev = et.device()
+    mat1 = torch.empty((16, 16), dtype=torch.float4_e2m1fn_x2, device=dev).t()
+    mat2 = torch.empty((16, 16), dtype=torch.float4_e2m1fn_x2, device=dev).t()
+    scale_a = torch.ones(1, dtype=torch.float32, device=dev)
+    scale_b = torch.ones(1, dtype=torch.float32, device=dev)
+    op = "scaled_mm_v2" if use_v2 else "scaled_mm"
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu=f"""{op}(): expected float4_e2m1fn_x2 self to be packed along dim 1 with unpacked shape [16, 32], got [32, 16]""",
+    ):
+      if use_v2:
+        torch._scaled_mm_v2(
+            mat1,
+            mat2,
+            [scale_a],
+            [0],
+            [0],
+            [scale_b],
+            [0],
+            [0],
+            None,
+            torch.bfloat16,
+        )
+      else:
+        torch._scaled_mm(mat1, mat2, scale_a, scale_b, out_dtype=torch.bfloat16)
+
+  @parameterized.named_parameters(
+      ("v1", False),
+      ("v2_blockwise_swizzled", True),
+  )
+  @et.why_tpu_only(
+      "TorchTPU unpacks float4_e2m1fn_x2 along its stride-1 dimension and"
+      " validates that mat2 is packed along dim 0."
+  )
+  def test_scaled_mm_fp4_invalid_mat2_packing_axis(self, use_v2):
+    dev = et.device()
+    mat1 = torch.empty((128, 64), dtype=torch.float4_e2m1fn_x2, device=dev)
+    mat2 = torch.empty((64, 128), dtype=torch.float4_e2m1fn_x2, device=dev)
+    op = "scaled_mm_v2" if use_v2 else "scaled_mm"
+    if use_v2:
+      scale_a = [torch.ones(512, dtype=torch.float8_e8m0fnu, device=dev)]
+      scale_b = [torch.ones(512, dtype=torch.float8_e8m0fnu, device=dev)]
+    else:
+      scale_a = torch.ones(1, dtype=torch.float32, device=dev)
+      scale_b = torch.ones(1, dtype=torch.float32, device=dev)
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu=f"""{op}(): expected float4_e2m1fn_x2 mat2 to be packed along dim 0 with unpacked shape [128, 128], got [64, 256]""",
+    ):
+      if use_v2:
+        torch._scaled_mm_v2(
+            mat1,
+            mat2,
+            scale_a,
+            [3],
+            [1],
+            scale_b,
+            [3],
+            [1],
+            None,
+            torch.bfloat16,
+        )
+      else:
+        torch._scaled_mm(mat1, mat2, scale_a, scale_b, out_dtype=torch.bfloat16)
+
+  @et.why_tpu_only(
+      "Tests TorchTPU int64 overflow validation for unpacked FP4 K dimension."
+  )
+  def test_scaled_mm_v2_fp4_k_unpacked_overflow(self):
+    dev = et.device()
+    mat1 = torch.empty((0, 1), dtype=torch.float4_e2m1fn_x2, device=dev).expand(
+        0, 1 << 62
+    )
+    mat2 = torch.empty((1, 0), dtype=torch.float4_e2m1fn_x2, device=dev).expand(
+        1 << 62, 0
+    )
+    scale_a = [torch.ones(1, dtype=torch.float32, device=dev)]
+    scale_b = [torch.ones(1, dtype=torch.float32, device=dev)]
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""scaled_mm_v2(): product of 4611686018427387904 and 2 overflows as int64""",
+    ):
+      torch._scaled_mm_v2(
+          mat1,
+          mat2,
+          scale_a,
+          [0],
+          [0],
+          scale_b,
+          [0],
+          [0],
+          None,
+          torch.bfloat16,
+      )
+
+  @parameterized.named_parameters(
+      (
+          "outer_pad_overflow",
+          (1, 0),
+          ((1 << 63) - 1, 0),
+          (0, 16),
+          (0, 16),
+          (
+              "scaled_mm_v2(): sum of 9223372036854775807 and 127 overflows as"
+              " int64"
+          ),
+      ),
+      (
+          "product_overflow",
+          (1, 1),
+          (1, 1 << 62),
+          (1, 0),
+          (1 << 62, 0),
+          (
+              "scaled_mm_v2(): product of 128 and 144115188075855872 overflows"
+              " as int64"
+          ),
+      ),
+  )
+  @et.why_tpu_only(
+      "Tests TorchTPU int64 overflow validation in SwizzledScaleNumel."
+  )
+  def test_scaled_mm_v2_swizzled_scale_numel_overflow(
+      self, base1, shape1, base2, shape2, expected_msg
+  ):
+    dev = et.device()
+    mat1 = torch.empty(base1, dtype=torch.float8_e4m3fn, device=dev).expand(
+        *shape1
+    )
+    mat2 = torch.empty(base2, dtype=torch.float8_e4m3fn, device=dev).expand(
+        *shape2
+    )
+    scale_a = [torch.empty((0,), dtype=torch.float8_e8m0fnu, device=dev)]
+    scale_b = [torch.empty((0,), dtype=torch.float8_e8m0fnu, device=dev)]
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu=expected_msg,
+    ):
+      torch._scaled_mm_v2(
+          mat1,
+          mat2,
+          scale_a,
+          [3],
+          [1],
+          scale_b,
+          [3],
+          [1],
+          None,
+          torch.bfloat16,
+      )
+
 
 def _tensor_too_large_for_the_device() -> torch.Tensor:
   """Returns a tensor that runs out of memory when it is materialized."""
