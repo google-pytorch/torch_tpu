@@ -28,6 +28,7 @@ torch_tpu_cc_library(
     srcs = ["sparse_coo.cc"],
     hdrs = ["sparse_coo.h"],
     deps = [
+        "//csrc/common:aten_utils",
         "//csrc/common:dimension_types",
         "//csrc/common:error_utils",
         "//csrc/common:utils",
