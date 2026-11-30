@@ -23,18 +23,21 @@
 
 namespace torch_tpu {
 
-// Returns the unbounded dynamic Kiln kernels for
-// `OpName::kUniqueValuesFromSorted` graphs with int32 inputs, which compact
-// the sorted input into its unique values. There is one kernel for each of
-// XLA's default 1-D input tiles B_in in {1024, 512, 256, 128}.
+// Returns the unbounded dynamic Kiln kernels for the
+// `OpName::kUniqueValuesFromSorted` and `OpName::kUniqueCountsFromSorted`
+// graphs with int32 inputs, which compute the value and the length of each run
+// of equal values in the sorted input. There is one kernel per graph for each
+// of XLA's default 1-D input tiles B_in in {1024, 512, 256, 128}.
 //
 // Buffer contract:
 // - Input: S32[N]{0:T(B_in)}, sorted in ascending order, 1 <= N <= INT32_MAX -
 //   1024. The caller guarantees N >= 1 (`Unique2` returns early for empty
 //   inputs), hence U >= 1.
-// - Output: S32[U]{0:T(B_out)} with XLA's default 1-D layout for U, 1 <= U <=
-//   N. It is executed via a donated S32[R,128]{1,0:T(1,128)} view, R =
-//   ceil(U/B_out) * (B_out/128), and bitcast back to S32[U].
+// - Output: S32[U] values or S64[U] counts, {0:T(B_out)} with XLA's default
+//   1-D layout for U, 1 <= U <= N. It is executed via a donated
+//   S32[R,128]{1,0:T(1,128)} view and bitcast back. For values,
+//   R = ceil(U/B_out) * (B_out/128). For counts, R is twice that: the low
+//   words fill rows [0, R/2) and the high words rows [R/2, R).
 [[nodiscard]] std::vector<UnboundedDynamicKernelRegistration>
 GetUniqueUnboundedDynamicKernels();
 

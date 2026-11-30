@@ -182,6 +182,8 @@ torch_tpu_cc_library(
         "//csrc/common:unbounded_dynamic_kernel_registry",
         "//csrc/internal/mosaic/kiln",
         "//csrc/ops:op_names",
+        "@com_google_absl//absl/algorithm:container",
+        "@com_google_absl//absl/functional:function_ref",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/types:span",
         "@stablehlo//stablehlo/integrations/cpp/builder:attr_type_builder_util",

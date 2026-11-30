@@ -38,9 +38,17 @@ Shape WithTile(Shape shape, const int64_t tile) {
 }
 
 Shape I32(const int64_t n) { return Shape({n}, ElementType::I32); }
+Shape I64(const int64_t n) { return Shape({n}, ElementType::I64); }
+
+// Indices of the counts kernels in `GetUniqueUnboundedDynamicKernels()`, after
+// the four values kernels.
+constexpr int kCountsT1024 = 4;
+constexpr int kCountsT512 = 5;
 
 struct TestCase {
-  int kernel_idx = 0;  // 0: T(1024), 1: T(512), 2: T(256), 3: T(128).
+  // Values kernels 0: T(1024), 1: T(512), 2: T(256), 3: T(128), then the
+  // counts kernels in the same order.
+  int kernel_idx = 0;
   std::vector<Shape> inputs = {I32(3000)};
   std::vector<Shape> outputs = {I32(700)};
   bool expected = false;
@@ -61,28 +69,45 @@ TEST_P(UniqueTest, IsCompatible) {
             GetParam().expected);
 }
 
-INSTANTIATE_TEST_SUITE_P(UniqueTests, UniqueTest,
-                         testing::ValuesIn<TestCase>({
-                             // Default layouts, implicit or explicit.
-                             {.expected = true},
-                             {.inputs = {WithTile(I32(3000), 1024)},
-                              .outputs = {WithTile(I32(700), 1024)},
-                              .expected = true},
-                             {.inputs = {I32(kMaxSupportedN)},
-                              .outputs = {I32(1)},
-                              .expected = true},
-                             {.kernel_idx = 1,
-                              .inputs = {I32(300)},
-                              .outputs = {I32(200)},
-                              .expected = true},
-                             // Too large for the kernel's int32 indexing.
-                             {.inputs = {I32(kMaxSupportedN + 1)},
-                              .outputs = {I32(1)}},
-                             // Non-default input or output layouts.
-                             {.inputs = {WithTile(I32(3000), 512)}},
-                             {.outputs = {WithTile(I32(700), 512)}},
-                             {.outputs = {WithTile(I32(100), 256)}},
-                         }));
+INSTANTIATE_TEST_SUITE_P(
+    UniqueTests, UniqueTest,
+    testing::ValuesIn<TestCase>({
+        // Default layouts, implicit or explicit.
+        {.expected = true},
+        {.inputs = {WithTile(I32(3000), 1024)},
+         .outputs = {WithTile(I32(700), 1024)},
+         .expected = true},
+        {.inputs = {I32(kMaxSupportedN)},
+         .outputs = {I32(1)},
+         .expected = true},
+        {.kernel_idx = 1,
+         .inputs = {I32(300)},
+         .outputs = {I32(200)},
+         .expected = true},
+        // Too large for the kernel's int32 indexing.
+        {.inputs = {I32(kMaxSupportedN + 1)}, .outputs = {I32(1)}},
+        // Non-default input or output layouts.
+        {.inputs = {WithTile(I32(3000), 512)}},
+        {.outputs = {WithTile(I32(700), 512)}},
+        {.outputs = {WithTile(I32(100), 256)}},
+        // Counts: S64[U] outputs with default layouts.
+        {.kernel_idx = kCountsT1024, .outputs = {I64(700)}, .expected = true},
+        {.kernel_idx = kCountsT1024,
+         .inputs = {I32(kMaxSupportedN)},
+         .outputs = {I64(1)},
+         .expected = true},
+        {.kernel_idx = kCountsT512,
+         .inputs = {I32(300)},
+         .outputs = {I64(200)},
+         .expected = true},
+        {.kernel_idx = kCountsT1024,
+         .inputs = {I32(kMaxSupportedN + 1)},
+         .outputs = {I64(1)}},
+        {.kernel_idx = kCountsT1024,
+         .inputs = {WithTile(I32(3000), 512)},
+         .outputs = {I64(700)}},
+        {.kernel_idx = kCountsT1024, .outputs = {WithTile(I64(700), 512)}},
+    }));
 
 }  // namespace
 }  // namespace torch_tpu
