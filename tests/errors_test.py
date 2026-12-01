@@ -7500,6 +7500,137 @@ Supported combinations for non-constant padding:
       torch._foreach_clamp_max(self_list, True)
 
   @parameterized.named_parameters(
+      dict(
+          testcase_name="maximum_scalar",
+          op=torch._foreach_maximum_,
+          op_name="foreach_maximum_",
+          scalar=2.5,
+      ),
+      dict(
+          testcase_name="maximum_scalarlist",
+          op=torch._foreach_maximum_,
+          op_name="foreach_maximum_",
+          scalar=[2.5],
+      ),
+      dict(
+          testcase_name="minimum_scalar",
+          op=torch._foreach_minimum_,
+          op_name="foreach_minimum_",
+          scalar=2.5,
+      ),
+      dict(
+          testcase_name="minimum_scalarlist",
+          op=torch._foreach_minimum_,
+          op_name="foreach_minimum_",
+          scalar=[2.5],
+      ),
+      dict(
+          testcase_name="clamp_min_scalar",
+          op=torch._foreach_clamp_min_,
+          op_name="foreach_clamp_min_",
+          scalar=2.5,
+      ),
+      dict(
+          testcase_name="clamp_min_scalarlist",
+          op=torch._foreach_clamp_min_,
+          op_name="foreach_clamp_min_",
+          scalar=[2.5],
+      ),
+      dict(
+          testcase_name="clamp_max_scalar",
+          op=torch._foreach_clamp_max_,
+          op_name="foreach_clamp_max_",
+          scalar=2.5,
+      ),
+      dict(
+          testcase_name="clamp_max_scalarlist",
+          op=torch._foreach_clamp_max_,
+          op_name="foreach_clamp_max_",
+          scalar=[2.5],
+      ),
+  )
+  def test_foreach_extrema_inplace_int_float_scalar(
+      self, op: Callable[..., Any], op_name: str, scalar: float | list[float]
+  ):
+    self_list = [torch.tensor([1, 5], dtype=torch.int32, device=et.device())]
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu=f"""{op_name}(): result type float32 can't be cast to the desired output type int32""",
+        gpu="""result type Float can't be cast to the desired output type int""",
+    ):
+      op(self_list, scalar)
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="maximum",
+          op=torch._foreach_maximum_,
+          op_name="foreach_maximum_",
+      ),
+      dict(
+          testcase_name="minimum",
+          op=torch._foreach_minimum_,
+          op_name="foreach_minimum_",
+      ),
+      dict(
+          testcase_name="clamp_min",
+          op=torch._foreach_clamp_min_,
+          op_name="foreach_clamp_min_",
+      ),
+      dict(
+          testcase_name="clamp_max",
+          op=torch._foreach_clamp_max_,
+          op_name="foreach_clamp_max_",
+      ),
+  )
+  def test_foreach_extrema_inplace_bool_int_scalar(
+      self, op: Callable[..., Any], op_name: str
+  ):
+    self_list = [
+        torch.tensor([True, False], dtype=torch.bool, device=et.device())
+    ]
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu=f"""{op_name}(): result type int64 can't be cast to the desired output type bool""",
+        gpu="""result type Long can't be cast to the desired output type bool""",
+    ):
+      op(self_list, 1)
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="maximum",
+          op=torch._foreach_maximum_,
+          op_name="foreach_maximum_",
+      ),
+      dict(
+          testcase_name="minimum",
+          op=torch._foreach_minimum_,
+          op_name="foreach_minimum_",
+      ),
+      dict(
+          testcase_name="clamp_min",
+          op=torch._foreach_clamp_min_,
+          op_name="foreach_clamp_min_",
+      ),
+      dict(
+          testcase_name="clamp_max",
+          op=torch._foreach_clamp_max_,
+          op_name="foreach_clamp_max_",
+      ),
+  )
+  def test_foreach_extrema_inplace_bool_bool_scalar(
+      self, op: Callable[..., Any], op_name: str
+  ):
+    self_list = [
+        torch.tensor([True, False], dtype=torch.bool, device=et.device())
+    ]
+    with et.assert_raises_message(
+        NotImplementedError,
+        tpu=f"""{op_name}(): not implemented for bool""",
+        gpu=""""clamp_scalar_cuda" not implemented for 'Bool'""",
+    ):
+      op(self_list, True)
+
+  @parameterized.named_parameters(
       dict(testcase_name="tensor_list", other_kind="tensor_list"),
       dict(testcase_name="scalar", other_kind="scalar"),
       dict(testcase_name="scalar_list", other_kind="scalar_list"),

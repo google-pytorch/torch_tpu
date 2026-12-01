@@ -658,6 +658,29 @@ absl::StatusOr<at::ScalarType> ForeachScalarResultType(
   return out_dtype;
 }
 
+absl::Status ValidateForeachClampInplaceScalar(const at::Tensor& tensor,
+                                               const at::Scalar& scalar) {
+  TT_ASSIGN_OR_RETURN(const at::ScalarType out_dtype,
+                      ForeachScalarResultType(tensor, scalar));
+  return ValidateOutDtype(tensor, out_dtype);
+}
+
+absl::Status ValidateForeachClampInplaceScalar(at::TensorList self,
+                                               const at::Scalar& scalar) {
+  for (const at::Tensor& tensor : self) {
+    TT_RETURN_IF_ERROR(ValidateForeachClampInplaceScalar(tensor, scalar));
+  }
+  return absl::OkStatus();
+}
+
+absl::Status ValidateForeachClampInplaceScalar(
+    at::TensorList self, at::ArrayRef<at::Scalar> scalars) {
+  for (size_t i = 0; i < self.size(); ++i) {
+    TT_RETURN_IF_ERROR(ValidateForeachClampInplaceScalar(self[i], scalars[i]));
+  }
+  return absl::OkStatus();
+}
+
 absl::Status ValidatePairwiseAddcdivAtLeastOneNotIntegral(
     at::TensorList tensors1, at::TensorList tensors2) {
   const Indices& bad_indices =
@@ -2860,9 +2883,11 @@ void AtenForeachSub_ScalarList(at::TensorList self,
 
 absl::StatusOr<at::Tensor> AtenClampMax(const at::Tensor& self,
                                         const at::Tensor& other) {
-  TT_ASSIGN_OR_RETURN(
-      at::Tensor out,
-      MakeEmptyTensor(self.sizes(), self.scalar_type(), self.device()));
+  TT_ASSIGN_OR_RETURN(const Dimensions out_dims,
+                      InferSize(self.sizes(), other.sizes()));
+  const at::ScalarType out_dtype = at::result_type(self, other);
+  TT_ASSIGN_OR_RETURN(at::Tensor out,
+                      MakeEmptyTensor(out_dims, out_dtype, self.device()));
   AtenClampMaxTensorOut(self, other, out);
   return out;
 }
@@ -2872,7 +2897,11 @@ absl::StatusOr<at::Tensor> AtenClampMax(const at::Tensor& self,
   TT_ASSIGN_OR_RETURN(
       at::Tensor other_tensor,
       other.GetTensor(InferComputationDtype(self.scalar_type())));
-  return AtenClampMax(self, other_tensor);
+  TT_ASSIGN_OR_RETURN(
+      at::Tensor out,
+      MakeEmptyTensor(self.sizes(), self.scalar_type(), self.device()));
+  AtenClampMaxTensorOut(self, other_tensor, out);
+  return out;
 }
 
 std::vector<at::Tensor> AtenForeachClampMaxScalar(at::TensorList self,
@@ -2896,7 +2925,8 @@ std::vector<at::Tensor> AtenForeachClampMaxScalar(at::TensorList self,
 void AtenForeachClampMax_Scalar(at::TensorList self, const at::Scalar& scalar) {
   auto promoted_scalar = PromoteScalar(scalar);
   TT_KERNEL(OpName::kForeachClampMax_Scalar, _, (self, promoted_scalar), {
-    TT_THROW_IF_ERROR(ValidateForeachUnaryNotBool(self));
+    TT_THROW_IF_ERROR(ValidateForeachNonEmpty(self));
+    TT_THROW_IF_ERROR(ValidateForeachClampInplaceScalar(self, scalar));
     for (const auto& tensor : self) {
       TT_ASSIGN_OR_THROW(at::Tensor scalar_tensor,
                          promoted_scalar.GetTensor(
@@ -2955,7 +2985,7 @@ void AtenForeachClampMax_ScalarList(at::TensorList self,
   auto promoted_scalars = PromoteScalar(scalars);
   TT_KERNEL(OpName::kForeachClampMax_ScalarList, _, (self, promoted_scalars), {
     TT_THROW_IF_ERROR(ValidateForeachScalarList(self, scalars));
-    TT_THROW_IF_ERROR(ValidateForeachUnaryNotBool(self));
+    TT_THROW_IF_ERROR(ValidateForeachClampInplaceScalar(self, scalars));
     for (size_t i = 0; i < self.size(); ++i) {
       TT_ASSIGN_OR_THROW(at::Tensor scalar_tensor,
                          promoted_scalars[i].GetTensor(
@@ -2968,9 +2998,11 @@ void AtenForeachClampMax_ScalarList(at::TensorList self,
 
 absl::StatusOr<at::Tensor> AtenClampMin(const at::Tensor& self,
                                         const at::Tensor& other) {
-  TT_ASSIGN_OR_RETURN(
-      at::Tensor out,
-      MakeEmptyTensor(self.sizes(), self.scalar_type(), self.device()));
+  TT_ASSIGN_OR_RETURN(const Dimensions out_dims,
+                      InferSize(self.sizes(), other.sizes()));
+  const at::ScalarType out_dtype = at::result_type(self, other);
+  TT_ASSIGN_OR_RETURN(at::Tensor out,
+                      MakeEmptyTensor(out_dims, out_dtype, self.device()));
   AtenClampMinTensorOut(self, other, out);
   return out;
 }
@@ -2980,7 +3012,11 @@ absl::StatusOr<at::Tensor> AtenClampMin(const at::Tensor& self,
   TT_ASSIGN_OR_RETURN(
       at::Tensor other_tensor,
       other.GetTensor(InferComputationDtype(self.scalar_type())));
-  return AtenClampMin(self, other_tensor);
+  TT_ASSIGN_OR_RETURN(
+      at::Tensor out,
+      MakeEmptyTensor(self.sizes(), self.scalar_type(), self.device()));
+  AtenClampMinTensorOut(self, other_tensor, out);
+  return out;
 }
 
 std::vector<at::Tensor> AtenForeachClampMinScalar(at::TensorList self,
@@ -3004,7 +3040,8 @@ std::vector<at::Tensor> AtenForeachClampMinScalar(at::TensorList self,
 void AtenForeachClampMin_Scalar(at::TensorList self, const at::Scalar& scalar) {
   auto promoted_scalar = PromoteScalar(scalar);
   TT_KERNEL(OpName::kForeachClampMin_Scalar, _, (self, promoted_scalar), {
-    TT_THROW_IF_ERROR(ValidateForeachUnaryNotBool(self));
+    TT_THROW_IF_ERROR(ValidateForeachNonEmpty(self));
+    TT_THROW_IF_ERROR(ValidateForeachClampInplaceScalar(self, scalar));
     for (const auto& tensor : self) {
       TT_ASSIGN_OR_THROW(at::Tensor scalar_tensor,
                          promoted_scalar.GetTensor(
@@ -3063,7 +3100,7 @@ void AtenForeachClampMin_ScalarList(at::TensorList self,
   auto promoted_scalars = PromoteScalar(scalars);
   TT_KERNEL(OpName::kForeachClampMin_ScalarList, _, (self, promoted_scalars), {
     TT_THROW_IF_ERROR(ValidateForeachScalarList(self, scalars));
-    TT_THROW_IF_ERROR(ValidateForeachUnaryNotBool(self));
+    TT_THROW_IF_ERROR(ValidateForeachClampInplaceScalar(self, scalars));
     for (size_t i = 0; i < self.size(); ++i) {
       TT_ASSIGN_OR_THROW(at::Tensor scalar_tensor,
                          promoted_scalars[i].GetTensor(
@@ -3175,9 +3212,11 @@ std::vector<at::Tensor> AtenForeachMax(at::TensorList self) {
 
 absl::StatusOr<at::Tensor> AtenMaximum(const at::Tensor& self,
                                        const at::Tensor& other) {
-  TT_ASSIGN_OR_RETURN(
-      at::Tensor out,
-      MakeEmptyTensor(self.sizes(), self.scalar_type(), self.device()));
+  TT_ASSIGN_OR_RETURN(const Dimensions out_dims,
+                      InferSize(self.sizes(), other.sizes()));
+  const at::ScalarType out_dtype = at::result_type(self, other);
+  TT_ASSIGN_OR_RETURN(at::Tensor out,
+                      MakeEmptyTensor(out_dims, out_dtype, self.device()));
   AtenMaximumOut(self, other, out);
   return out;
 }
@@ -3205,9 +3244,12 @@ std::vector<at::Tensor> AtenForeachMaximumScalar(at::TensorList self,
 void AtenForeachMaximum_Scalar(at::TensorList self, const at::Scalar& scalar) {
   auto promoted_scalar = PromoteScalar(scalar);
   TT_KERNEL(OpName::kForeachMaximum_Scalar, _, (self, promoted_scalar), {
-    TT_THROW_IF_ERROR(ValidateForeachUnaryNotBool(self));
-    TT_ASSIGN_OR_THROW(auto scalar_tensor, promoted_scalar.GetTensor());
+    TT_THROW_IF_ERROR(ValidateForeachNonEmpty(self));
+    TT_THROW_IF_ERROR(ValidateForeachClampInplaceScalar(self, scalar));
     for (const auto& tensor : self) {
+      TT_ASSIGN_OR_THROW(at::Tensor scalar_tensor,
+                         promoted_scalar.GetTensor(
+                             InferComputationDtype(tensor.scalar_type())));
       AtenMaximumOut(tensor, scalar_tensor, const_cast<at::Tensor&>(tensor));
     }
   });
@@ -3262,9 +3304,11 @@ void AtenForeachMaximum_ScalarList(at::TensorList self,
   auto promoted_scalars = PromoteScalar(scalars);
   TT_KERNEL(OpName::kForeachMaximum_ScalarList, _, (self, promoted_scalars), {
     TT_THROW_IF_ERROR(ValidateForeachScalarList(self, scalars));
-    TT_THROW_IF_ERROR(ValidateForeachUnaryNotBool(self));
+    TT_THROW_IF_ERROR(ValidateForeachClampInplaceScalar(self, scalars));
     for (size_t i = 0; i < self.size(); ++i) {
-      TT_ASSIGN_OR_THROW(auto scalar_tensor, promoted_scalars[i].GetTensor());
+      TT_ASSIGN_OR_THROW(at::Tensor scalar_tensor,
+                         promoted_scalars[i].GetTensor(
+                             InferComputationDtype(self[i].scalar_type())));
       AtenMaximumOut(self[i], scalar_tensor, const_cast<at::Tensor&>(self[i]));
     }
   });
@@ -3272,9 +3316,11 @@ void AtenForeachMaximum_ScalarList(at::TensorList self,
 
 absl::StatusOr<at::Tensor> AtenMinimum(const at::Tensor& self,
                                        const at::Tensor& other) {
-  TT_ASSIGN_OR_RETURN(
-      at::Tensor out,
-      MakeEmptyTensor(self.sizes(), self.scalar_type(), self.device()));
+  TT_ASSIGN_OR_RETURN(const Dimensions out_dims,
+                      InferSize(self.sizes(), other.sizes()));
+  const at::ScalarType out_dtype = at::result_type(self, other);
+  TT_ASSIGN_OR_RETURN(at::Tensor out,
+                      MakeEmptyTensor(out_dims, out_dtype, self.device()));
   AtenMinimumOut(self, other, out);
   return out;
 }
@@ -3302,9 +3348,12 @@ std::vector<at::Tensor> AtenForeachMinimumScalar(at::TensorList self,
 void AtenForeachMinimum_Scalar(at::TensorList self, const at::Scalar& scalar) {
   auto promoted_scalar = PromoteScalar(scalar);
   TT_KERNEL(OpName::kForeachMinimum_Scalar, _, (self, promoted_scalar), {
-    TT_THROW_IF_ERROR(ValidateForeachUnaryNotBool(self));
-    TT_ASSIGN_OR_THROW(auto scalar_tensor, promoted_scalar.GetTensor());
+    TT_THROW_IF_ERROR(ValidateForeachNonEmpty(self));
+    TT_THROW_IF_ERROR(ValidateForeachClampInplaceScalar(self, scalar));
     for (const auto& tensor : self) {
+      TT_ASSIGN_OR_THROW(at::Tensor scalar_tensor,
+                         promoted_scalar.GetTensor(
+                             InferComputationDtype(tensor.scalar_type())));
       AtenMinimumOut(tensor, scalar_tensor, const_cast<at::Tensor&>(tensor));
     }
   });
@@ -3359,9 +3408,11 @@ void AtenForeachMinimum_ScalarList(at::TensorList self,
   auto promoted_scalars = PromoteScalar(scalars);
   TT_KERNEL(OpName::kForeachMinimum_ScalarList, _, (self, promoted_scalars), {
     TT_THROW_IF_ERROR(ValidateForeachScalarList(self, scalars));
-    TT_THROW_IF_ERROR(ValidateForeachUnaryNotBool(self));
+    TT_THROW_IF_ERROR(ValidateForeachClampInplaceScalar(self, scalars));
     for (size_t i = 0; i < self.size(); ++i) {
-      TT_ASSIGN_OR_THROW(auto scalar_tensor, promoted_scalars[i].GetTensor());
+      TT_ASSIGN_OR_THROW(at::Tensor scalar_tensor,
+                         promoted_scalars[i].GetTensor(
+                             InferComputationDtype(self[i].scalar_type())));
       AtenMinimumOut(self[i], scalar_tensor, const_cast<at::Tensor&>(self[i]));
     }
   });
