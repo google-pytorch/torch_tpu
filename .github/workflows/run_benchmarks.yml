@@ -46,9 +46,10 @@ on:
       experiment_ref:
         description: >-
           Git ref of this repository to benchmark: a full 40-character SHA,
-          branch, tag, or 'refs/pull/<number>/head' for a pull request,
-          including one from a fork. Defaults to the ref the workflow runs on.
-          Review fork PRs before running.
+          branch, tag, or 'refs/pull/<number>/head' for a same-repo pull
+          request. For fork PRs, pass the reviewed 40-character commit SHA
+          instead of 'refs/pull/<number>/(head|merge)'. Defaults to the ref the
+          workflow runs on.
         required: false
         type: string
         default: ""
@@ -155,6 +156,9 @@ jobs:
     name: Resolve commit and benchmarks
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
     outputs:
       sha: ${{ steps.commit.outputs.sha }}
       base_sha: ${{ steps.commit.outputs.base_sha }}
@@ -169,21 +173,52 @@ jobs:
         id: commit
         shell: bash
         env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
           EXPERIMENT_REF: ${{ inputs.experiment_ref || github.sha }}
           BASELINE_REF: ${{ inputs.baseline_ref }}
         run: |
           set -euo pipefail
-          git fetch --depth=1 -- origin "$EXPERIMENT_REF"
+          err_file="${RUNNER_TEMP}/resolve_error.txt"
+          fail() {
+            printf '%s\n' "$1" | tee "${err_file}" >&2
+            exit 1
+          }
+          check_fork_pr_ref() {
+            local label="$1"
+            local ref="$2"
+            if [[ "${ref}" == +* || "${ref}" == -* || "${ref}" == *:* || "${ref}" == *'*'* || "${ref}" =~ [[:space:]] ]]; then
+              fail "${label} must be a single git ref or commit SHA, not a refspec (got '${ref}')."
+            fi
+            if [[ "${ref}" =~ ^(refs/)?pull/([0-9]+)(/.*)?$ ]]; then
+              local pr_num="${BASH_REMATCH[2]}"
+              local pr_json head_repo base_repo
+              if ! pr_json="$(gh api "repos/${GH_REPO}/pulls/${pr_num}")"; then
+                fail "Could not inspect PR #${pr_num} for ${label} ('${ref}')."
+              fi
+              head_repo="$(printf '%s' "${pr_json}" | jq -r '.head.repo.full_name // ""')"
+              base_repo="$(printf '%s' "${pr_json}" | jq -r '.base.repo.full_name // ""')"
+              if [[ -z "${head_repo}" || "${head_repo}" != "${base_repo}" ]]; then
+                fail "${label} cannot use moving ref '${ref}' for fork PR #${pr_num}; pass the full 40-character commit SHA you reviewed instead."
+              fi
+            fi
+          }
+          check_fork_pr_ref "experiment_ref" "${EXPERIMENT_REF}"
+          if ! git fetch --depth=1 -- origin "$EXPERIMENT_REF"; then
+            fail "Could not fetch experiment_ref '${EXPERIMENT_REF}'."
+          fi
           exp_sha="$(git rev-parse 'FETCH_HEAD^{commit}')"
           echo "sha=${exp_sha}" >> "$GITHUB_OUTPUT"
           git show "${exp_sha}:perflab/benchmark_registry.pbtxt" > "${RUNNER_TEMP}/benchmark_registry.pbtxt"
           git show "${exp_sha}:.github/actions/run-benchmark/action.yml" > "${RUNNER_TEMP}/exp_action.yml" 2>/dev/null || : > "${RUNNER_TEMP}/exp_action.yml"
           if [[ -n "${BASELINE_REF}" ]]; then
-            git fetch --depth=1 -- origin "$BASELINE_REF"
+            check_fork_pr_ref "baseline_ref" "${BASELINE_REF}"
+            if ! git fetch --depth=1 -- origin "$BASELINE_REF"; then
+              fail "Could not fetch baseline_ref '${BASELINE_REF}'."
+            fi
             base_sha="$(git rev-parse 'FETCH_HEAD^{commit}')"
             if [[ "${base_sha}" == "${exp_sha}" ]]; then
-              echo "error: baseline_ref and experiment_ref resolved to the same commit (${exp_sha}); A/B mode requires distinct commits." >&2
-              exit 1
+              fail "error: baseline_ref and experiment_ref resolved to the same commit (${exp_sha}); A/B mode requires distinct commits."
             fi
             echo "base_sha=${base_sha}" >> "$GITHUB_OUTPUT"
             git show "${base_sha}:.github/actions/run-benchmark/action.yml" > "${RUNNER_TEMP}/base_action.yml" 2>/dev/null || : > "${RUNNER_TEMP}/base_action.yml"
@@ -202,13 +237,15 @@ jobs:
           BASELINE_REF: ${{ inputs.baseline_ref }}
           EXP_WHEEL: ${{ inputs.torch_tpu_wheel }}
           BASELINE_WHEEL: ${{ inputs.baseline_torch_tpu_wheel }}
+          PYTHON_VERSION: ${{ inputs.python_version }}
           CUSTOM_METADATA: ${{ inputs.custom_metadata }}
         run: |
           set -euo pipefail
           registry="${RUNNER_TEMP}/benchmark_registry.pbtxt"
           exp_action="${RUNNER_TEMP}/exp_action.yml"
           base_action="${RUNNER_TEMP}/base_action.yml"
-          python3 - "${registry}" "${exp_action}" "${base_action}" "${GITHUB_OUTPUT}" <<'PYTHON'
+          err_file="${RUNNER_TEMP}/resolve_error.txt"
+          if ! python3 - "${registry}" "${exp_action}" "${base_action}" "${GITHUB_OUTPUT}" <<'PYTHON' 2>"${err_file}"
           import json
           import os
           import re
@@ -220,8 +257,30 @@ jobs:
           baseline_ref = os.environ["BASELINE_REF"]
           exp_wheel = os.environ["EXP_WHEEL"]
           baseline_wheel = os.environ["BASELINE_WHEEL"]
+          python_version = os.environ["PYTHON_VERSION"]
           custom_metadata = os.environ["CUSTOM_METADATA"]
           registry_path, exp_action_path, base_action_path, gh_output = sys.argv[1:5]
+
+          # Reject newlines inside values interpolated into BAP's line-oriented
+          # `custom_env_vars` block so inputs cannot inject extra GITHUB_ENV lines.
+          for label, val in (
+              ("test_filter", test_filter),
+              ("torch_tpu_wheel", exp_wheel),
+              ("baseline_torch_tpu_wheel", baseline_wheel),
+              ("python_version", python_version),
+          ):
+            if "\n" in val or "\r" in val:
+              sys.exit(f"{label} must be a single line (no newlines allowed).")
+
+          for label, val in (
+              ("torch_tpu_wheel", exp_wheel),
+              ("baseline_torch_tpu_wheel", baseline_wheel),
+          ):
+            if val and not val.startswith("gs://"):
+              sys.exit(
+                  f"{label} must be a gs:// URI (got {val!r}); refusing"
+                  " http(s):// URLs and local paths."
+              )
 
           def _suite_name(bench_name):
             return re.sub(r"_shard_\d+_of_\d+$", "", bench_name)
@@ -455,6 +514,18 @@ jobs:
             out.write(f"benchmark_filter={resolved_bench_filter}\n")
             out.write(f"environment_filter={resolved_env_filter}\n")
           PYTHON
+          then
+            cat "${err_file}" >&2
+            exit 1
+          fi
+      - name: Upload resolve error for caller workflows
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: artifacts-resolve-error-${{ github.run_id }}
+          path: ${{ runner.temp }}/resolve_error.txt
+          if-no-files-found: ignore
+          retention-days: 7
 
   build_wheel:
     name: Build torch_tpu wheel

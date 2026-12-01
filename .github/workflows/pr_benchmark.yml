@@ -219,9 +219,56 @@ jobs:
             exit 0
           fi
 
+          # Block fork PRs that edit CI/workflow/registry files from running
+          # via /benchmark comment; require manual run_benchmarks.yml dispatch
+          # after reviewing those changes.
+          compare_json=""
+          if [[ "${is_fork}" == "true" ]]; then
+            changed_count="$(printf '%s' "${pr_json}" | jq -r '.changed_files // 0')"
+            if (( changed_count >= 3000 )); then
+              gh api "repos/${GH_REPO}/issues/${PR_NUMBER}/comments" \
+                -f body="Refusing \`/benchmark\`: fork PR #${PR_NUMBER} modifies ${changed_count} files (exceeds GitHub's file-list cap). Use \`run_benchmarks.yml\` manually with the pinned 40-char SHA after reviewing CI changes."
+              echo "run=false" >> "${GITHUB_OUTPUT}"
+              exit 0
+            fi
+            all_files=""
+            used_compare=false
+            if (( changed_count < 300 )); then
+              compare_json="$(gh api "repos/${GH_REPO}/compare/${base_sha}...${head_sha}")"
+              compare_files_count="$(printf '%s' "${compare_json}" | jq -r '.files | length')"
+              if (( compare_files_count < 300 )); then
+                all_files="$(printf '%s' "${compare_json}" | jq -r '.files[] | .filename, (.previous_filename // empty)')"
+                used_compare=true
+              fi
+            fi
+            if [[ "${used_compare}" != "true" ]]; then
+              all_files="$(gh api --paginate "repos/${GH_REPO}/pulls/${PR_NUMBER}/files" --jq '.[] | .filename, (.previous_filename // empty)')"
+              # Re-verify head.sha after listing PR files to close the TOCTOU
+              # window against a force-push during pagination.
+              current_head_sha="$(gh api "repos/${GH_REPO}/pulls/${PR_NUMBER}" --jq '.head.sha')"
+              if [[ "${current_head_sha}" != "${head_sha}" ]]; then
+                gh api "repos/${GH_REPO}/issues/${PR_NUMBER}/comments" \
+                  -f body="Refusing \`/benchmark\`: PR #${PR_NUMBER} head changed while checking modified files. Re-review the new commits before re-triggering."
+                echo "run=false" >> "${GITHUB_OUTPUT}"
+                exit 0
+              fi
+            fi
+            ci_files="$(printf '%s\n' "${all_files}" | grep -E '^(\.github/|ci/build_wheels\.sh$|perflab/benchmark_registry\.pbtxt$)' | sort -u || true)"
+            if [[ -n "${ci_files}" ]]; then
+              formatted_files="$(printf '%s\n' "${ci_files}" | sed 's/^/- `/' | sed 's/$/`/')"
+              gh api "repos/${GH_REPO}/issues/${PR_NUMBER}/comments" \
+                -f body="$(printf "Refusing \`/benchmark\`: fork PR #%s modifies CI or registry files:\n%s\n\nReview those changes carefully and trigger \`run_benchmarks.yml\` manually with the pinned 40-char commit SHA instead." "${PR_NUMBER}" "${formatted_files}")"
+              echo "run=false" >> "${GITHUB_OUTPUT}"
+              exit 0
+            fi
+          fi
+
           baseline_ref=""
           if [[ ! -f "${single_flag}" ]]; then
-            baseline_ref="$(gh api "repos/${GH_REPO}/compare/${base_sha}...${head_sha}" --jq '.merge_base_commit.sha // ""')"
+            if [[ -z "${compare_json}" ]]; then
+              compare_json="$(gh api "repos/${GH_REPO}/compare/${base_sha}...${head_sha}")"
+            fi
+            baseline_ref="$(printf '%s' "${compare_json}" | jq -r '.merge_base_commit.sha // ""')"
             if [[ -z "${baseline_ref}" ]]; then
               gh api "repos/${GH_REPO}/issues/${PR_NUMBER}/comments" \
                 -f body="Could not determine merge base for PR #${PR_NUMBER}; rerun with \`--single\` or check that the branch shares history with \`${base_sha:0:12}\`."
@@ -304,6 +351,7 @@ jobs:
           set -euo pipefail
           comment_file="${RUNNER_TEMP}/pr_comment.md"
           report="bap_artifacts/benchmark_report.md"
+          resolve_err="bap_artifacts/resolve_error.txt"
 
           {
             echo "### PR Benchmark Results"
@@ -316,18 +364,57 @@ jobs:
               echo "- **Commit:** \`${EXPERIMENT_REF:0:12}\`"
             fi
             echo ""
-            if [[ -f "${report}" ]]; then
-              python3 - "${report}" "${RUN_URL}" <<'PYTHON'
+            if [[ ( -f "${report}" && ! -L "${report}" ) || ( -f "${resolve_err}" && ! -L "${resolve_err}" ) ]]; then
+              python3 - "${report}" "${resolve_err}" "${RUN_URL}" <<'PYTHON'
+          import os
+          import re
           import sys
-          text = open(sys.argv[1], encoding="utf-8").read()
-          limit = 60000
-          if len(text) > limit:
-            text = (
-                text[:limit]
-                + "\n\n_Report truncated to fit GitHub's comment size"
-                f" limit; see full report in {sys.argv[2]}_\n"
+
+          report_path, resolve_err_path, run_url = sys.argv[1:4]
+          # Defang @user / @org/team tokens unconditionally with a zero-width
+          # space so PR-generated output cannot trigger GitHub notifications
+          # regardless of surrounding Markdown syntax (fences, inline code, etc.).
+          mention_re = re.compile(
+              r"(?<![A-Za-z0-9_])@([A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:/[A-Za-z0-9_.-]+)?)"
+          )
+          def _defang(src):
+            return mention_re.sub("@\u200b\\1", src)
+
+          if os.path.isfile(report_path) and not os.path.islink(report_path):
+            text = _defang(
+                open(report_path, encoding="utf-8", errors="replace").read()
             )
-          sys.stdout.write(text)
+            limit = 60000
+            if len(text) > limit:
+              text = (
+                  text[:limit]
+                  + "\n\n_Report truncated to fit GitHub's comment size"
+                  f" limit; see full report in {run_url}_\n"
+              )
+            sys.stdout.write("<details>\n<summary>Benchmark report</summary>\n\n")
+            sys.stdout.write(text)
+            if not text.endswith("\n"):
+              sys.stdout.write("\n")
+            sys.stdout.write("\n</details>\n")
+          else:
+            raw = (
+                open(resolve_err_path, "rb")
+                .read(4000)
+                .decode("utf-8", errors="replace")
+            )
+            err = _defang(raw)
+            max_ticks = max(
+                (len(m.group(0)) for m in re.finditer(r"`+", err)), default=0
+            )
+            fence = "`" * max(3, max_ticks + 1)
+            sys.stdout.write(
+                "**Validation failed before running benchmarks:**\n\n"
+            )
+            sys.stdout.write(f"{fence}text\n")
+            sys.stdout.write(err)
+            if not err.endswith("\n"):
+              sys.stdout.write("\n")
+            sys.stdout.write(f"{fence}\n")
           PYTHON
             else
               echo "_Benchmark workflow finished with status \`${BENCHMARK_RESULT}\` and produced no report — inspect the workflow logs above._"
