@@ -639,6 +639,16 @@ class AcceleratorMemoryTest(seed_test_utils.RepeatableTest):
     super().setUp()
     tt_testing.reset_eager_state()
 
+  def _settle_device_memory(self):
+    """Completes pending device work and frees before reading memory stats.
+
+    Buffers dropped earlier (e.g. by previous tests or by `setUp()`) are freed
+    asynchronously once the device work using them completes, so without this,
+    such frees could land between two reads of the memory stats.
+    """
+    gc.collect()
+    torch.accelerator.synchronize()
+
   def test_memory_module_aliases(self):
     self.assertIs(
         torch.accelerator.empty_cache, torch.accelerator.memory.empty_cache
@@ -902,6 +912,7 @@ class AcceleratorMemoryTest(seed_test_utils.RepeatableTest):
   ):
     """Tests that resetting memory stats works correctly."""
     # 1. Reset stats to establish a clean baseline where peak == current
+    self._settle_device_memory()
     reset_peak_fn()
 
     allocated_before = memory_allocated_fn()
@@ -921,7 +932,7 @@ class AcceleratorMemoryTest(seed_test_utils.RepeatableTest):
     self.assertGreaterEqual(max_allocated_after, allocated_after)
     # 4. Free the allocated tensor
     del t
-    gc.collect()
+    self._settle_device_memory()
     allocated_after_free = memory_allocated_fn()
     self.assertLess(allocated_after_free, allocated_after)
 
@@ -954,20 +965,32 @@ class AcceleratorMemoryTest(seed_test_utils.RepeatableTest):
       self, reset_peak_fn, memory_allocated_fn, max_memory_allocated_fn
   ):
     """Tests that memory allocation works with the device."""
+    # Allocate a known amount of memory (4MB).
+    size_in_bytes = 4 * 1024 * 1024
+    num_elements = size_in_bytes // 4
+
+    def allocate():
+      t = torch.randn(
+          num_elements, device=torch.accelerator.current_accelerator()
+      )
+      t = t + 1
+      _ = t.cpu()
+      return t
+
+    # Warm up so that the scalars these ops use are already in the device
+    # scalar cache. Otherwise, caching them could evict other cached scalars
+    # and free their buffers between the measurements below.
+    allocate()
+    self._settle_device_memory()
+
     reset_peak_fn()
     allocated_before = memory_allocated_fn()
     max_allocated_before = max_memory_allocated_fn()
     self.assertGreaterEqual(allocated_before, 0)
     self.assertEqual(max_allocated_before, allocated_before)
 
-    # Allocate a known amount of memory (4MB).
-    size_in_bytes = 4 * 1024 * 1024
-    num_elements = size_in_bytes // 4
-    t = torch.randn(
-        num_elements, device=torch.accelerator.current_accelerator()
-    )
-    t = t + 1
-    _ = t.cpu()
+    t = allocate()
+    self._settle_device_memory()
 
     allocated_after = memory_allocated_fn()
     max_allocated_after = max_memory_allocated_fn()
@@ -985,6 +1008,8 @@ class AcceleratorMemoryTest(seed_test_utils.RepeatableTest):
         self.assertEqual(
             max_memory_allocated_fn(device_arg), max_allocated_after
         )
+    # Keep the tensor alive through the memory reads above.
+    del t
 
     with self.assertRaises(  # ASSERT_RAISES_OK=Positional-only API check
         TypeError
