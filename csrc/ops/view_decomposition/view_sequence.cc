@@ -37,6 +37,7 @@
 #include "absl/types/span.h"
 #include "c10/core/TensorImpl.h"
 #include "csrc/common/cache_key.h"
+#include "csrc/common/dimension_types.h"
 #include "csrc/common/dtype.h"
 #include "csrc/common/error_utils.h"
 #include "csrc/common/to_string.h"
@@ -252,7 +253,7 @@ double TpuTiledElementCount(absl::Span<const int64_t> sizes) {
   constexpr int64_t kSublanes = 8;
   constexpr int64_t kLanes = 128;
   auto round_up = [](int64_t x, int64_t m) { return (x + m - 1) / m * m; };
-  std::vector<int64_t> dims;
+  Dimensions dims;
   for (int64_t size : sizes) {
     if (size == 0) {
       return 0;

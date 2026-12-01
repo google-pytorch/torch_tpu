@@ -331,6 +331,7 @@ torch_tpu_cc_library(
         ":transpose_primitive",
         ":unfold_primitive",
         "//csrc/common:cache_key",
+        "//csrc/common:dimension_types",
         "//csrc/common:dtype",
         "//csrc/common:error_utils",
         "//csrc/common:to_string",
