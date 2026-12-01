@@ -20,6 +20,7 @@ See go/torch-tpu-op-test for more details.
 import builtins
 import collections
 from collections.abc import Callable, Iterable, Iterator, Mapping, MutableMapping, MutableSequence, Sequence, Set
+import contextlib
 import copy
 import dataclasses
 import enum
@@ -141,6 +142,20 @@ class TestMode(enum.Enum):
   DUMP_DTYPE_EXCLUSIONS = (  # Dump dtype exclusions in `do_test_op`.
       "dump_dtype_exclusions"
   )
+
+
+class KilnKernelMode(enum.Enum):
+  """How do_test_op() tests unbounded dynamic (Kiln) kernels."""
+
+  # Enable all registered Kiln kernels; re-run any Kiln-served subtests with
+  # Kiln kernels disabled to cover the SHLO lowering too. Doesn't require any
+  # subtest to hit a Kiln kernel, since most ops only have a SHLO lowering.
+  NOT_REQUIRED = "not_required"
+  # Same as NOT_REQUIRED, but assert that at least one subtest hit a Kiln kernel
+  # (in eager mode when running all dtypes).
+  REQUIRED = "required"
+  # Disable Kiln kernels and test only the SHLO lowering.
+  DISABLED = "disabled"
 
 
 _TEST_MODE: Final[flags.FlagHolder[TestMode]] = flags.DEFINE_enum_class(
@@ -5725,16 +5740,27 @@ def is_tpu_vs_gpu_compiled() -> bool:
   return _torch_tpu_vs_gpu_mode() and is_compiled_mode()
 
 
-def runs_all_samples(max_samples_per_op_dtype: int | None = None) -> bool:
-  """Returns True if neither --dtypes nor a sample limit filter the samples.
+def _is_tpu_available() -> bool:
+  """Returns whether a TPU accelerator is available in this process."""
+  accelerator = torch.accelerator.current_accelerator()
+  return (
+      accelerator is not None
+      and accelerator.type == "tpu"
+      and torch.accelerator.is_available()
+  )
 
-  Args:
-    max_samples_per_op_dtype: The sample limit passed to do_test_op(), if any.
-      If None, --max_samples_per_op_dtype applies.
-  """
-  if max_samples_per_op_dtype is None:
-    max_samples_per_op_dtype = _MAX_SAMPLES_PER_OP_DTYPE.value
-  return "all" in _DTYPES.value and max_samples_per_op_dtype < 0
+
+def _unbounded_dynamic_hits() -> int:
+  """Returns the number of lookups served by unbounded dynamic kernels."""
+  return torch.tpu._get_cache_stats().num_unbounded_dynamic_hits  # pylint: disable=protected-access
+
+
+def _drain_tpu_stream() -> None:
+  """Drains any failed future retained in StreamState by PruneCompletedFutures."""
+  try:
+    torch.accelerator.synchronize()
+  except Exception:  # pylint: disable=broad-except
+    pass
 
 
 def _is_enum(obj: Any) -> bool:
@@ -7087,6 +7113,14 @@ class TorchTpuTestBase(seed_test_utils.RepeatableTest, common_utils.TestCase):
     self._dynamism_subtests_run = 0
     # Dynamism coverage of the current `do_test_op()` call, if any.
     self._dynamism_coverage: DynamismCoverage | None = None
+    # Subtests that triggered an unbounded dynamic (Kiln) kernel in the current
+    # `do_test_op()` call and must be re-run with Kiln kernels disabled (SHLO).
+    # Each entry is `(shlo_subtest_name, run_index, run_subtest)` where
+    # `run_subtest(subtest_name)` executes the subtest with that name.
+    self._kiln_shlo_reruns: list[tuple[str, int, Callable[[str], Any]]] = []
+    # Whether `_test_torch_tpu_vs_golden()` records Kiln-served subtests for a
+    # SHLO re-run.
+    self._record_kiln_shlo_reruns = False
     tt_testing.reset_eager_state()
     # Show long diffs in assertEqual.
     self.maxDiff = None  # pylint: disable=invalid-name
@@ -7873,7 +7907,12 @@ class OpInfoTestBase(TorchTpuTestBase):
       # The op raised an exception. Clear the traceback so frame locals (e.g.
       # CUDA tensors) are not kept alive by retained Exception objects.
       e.__traceback__ = None
-      if device.type != "tpu":
+      if device.type == "tpu":
+        # PruneCompletedFutures() retains failed futures in StreamState even
+        # after to(result, "cpu") surfaces the error; drain now so a later
+        # synchronize() does not re-raise it.
+        _drain_tpu_stream()
+      else:
         print(
             f"Exception caught during golden generation for {op_name}: {e}",
             flush=True,
@@ -8602,24 +8641,41 @@ class OpInfoTestBase(TorchTpuTestBase):
           self._subtests_run += 1
           if marking_plan is not None:
             self._dynamism_subtests_run += 1
+          run_subtest = functools.partial(
+              test,
+              op=op,
+              variant=variant,
+              dtype=dtype,
+              golden_input=golden_input,
+              check_device=check_device,
+              compute_grad=compute_grad,
+              use_compiled=use_compiled,
+              out_dtype_override=out_dtype_override,
+              marking_plan=marking_plan,
+          )
+          hits_before = (
+              _unbounded_dynamic_hits() if self._record_kiln_shlo_reruns else 0
+          )
+          subtest_failed = True
           with self.subTest(
               subtest_name=plan_subtest_name, run_index=perf_run_idx
           ):
             _run_and_print_exception(
-                functools.partial(
-                    test,
-                    plan_subtest_name,
-                    op,
-                    variant,
-                    dtype,
-                    golden_input=golden_input,
-                    check_device=check_device,
-                    compute_grad=compute_grad,
-                    use_compiled=use_compiled,
-                    out_dtype_override=out_dtype_override,
-                    marking_plan=marking_plan,
-                )
+                functools.partial(run_subtest, plan_subtest_name)
             )
+            if self._record_kiln_shlo_reruns:
+              # Synchronize inside subTest so any unsurfaced async TPU error is
+              # attributed to this subtest rather than aborting do_test_op().
+              torch.accelerator.synchronize()
+            subtest_failed = False
+          if self._record_kiln_shlo_reruns:
+            if subtest_failed:
+              _drain_tpu_stream()
+            if _unbounded_dynamic_hits() > hits_before:
+              # A Kiln kernel served this subtest; schedule a SHLO-only re-run.
+              self._kiln_shlo_reruns.append(
+                  (f"{plan_subtest_name}_shlo", perf_run_idx, run_subtest)
+              )
 
   def _check_dynamism_sample_supported(
       self,
@@ -8820,6 +8876,7 @@ class OpInfoTestBase(TorchTpuTestBase):
       skip_if: Callable[[OpVariant, OpInput], bool] | None = None,
       max_samples_per_op_dtype: int | None = None,
       variant_test_name: str | None = None,
+      kiln_kernel_mode: KilnKernelMode = KilnKernelMode.NOT_REQUIRED,
   ) -> None:
     """Does the standard suite of testing for the given op.
 
@@ -8857,6 +8914,12 @@ class OpInfoTestBase(TorchTpuTestBase):
         variant_test_name field of the OpInfo, when named variants are
         available. If None, the base variant set, filtering only on the op_name,
         will be tested.
+      kiln_kernel_mode: Controls how unbounded dynamic (Kiln) kernels are
+        tested. NOT_REQUIRED enables all registered Kiln kernels and re-runs any
+        Kiln-served subtest with Kiln kernels disabled so both Kiln and SHLO
+        lowerings are tested, without requiring a Kiln hit. REQUIRED also
+        asserts that at least one subtest hit a Kiln kernel (in eager mode when
+        all dtypes are run). DISABLED runs only the SHLO lowering.
 
     Raises:
       RuntimeError: If this is called twice in the same test method.
@@ -9023,14 +9086,103 @@ class OpInfoTestBase(TorchTpuTestBase):
               use_compiled=use_compiled, compute_grad=compute_grad
           ).value,
       )
+    # Whether this do_test_op() call should manage the Kiln kernel mode (run
+    # with all Kiln kernels enabled, then re-run any Kiln-served subtest with
+    # Kiln kernels disabled to cover the SHLO lowering too).
+    manage_kiln_mode = (
+        # Golden generation runs on GPU, not TPU.
+        not recording
+        # Perf mode benchmarks whatever kernel mode the caller configured,
+        # without forcing "all", re-running SHLO, or clearing the cache.
+        and not _perf_mode()
+        # Symbolic-shape checks trace FakeTensors on CPU and never execute on
+        # TPU or dispatch to Kiln kernels.
+        and not _CHECK_SYMBOLIC_SHAPES.value
+        # Unit tests in op_testing_test.py call do_test_op() on CPU without a
+        # TPU device, where torch.accelerator.synchronize() cannot run.
+        and _is_tpu_available()
+    )
+    use_kiln_kernels = kiln_kernel_mode != KilnKernelMode.DISABLED
+    kiln_mode_ctx = (
+        torch.tpu._unbounded_dynamic_kernel_mode(  # pylint: disable=protected-access
+            "all" if use_kiln_kernels else "none"
+        )
+        if manage_kiln_mode
+        else contextlib.nullcontext()
+    )
+    self._kiln_shlo_reruns = []
+    self._record_kiln_shlo_reruns = manage_kiln_mode and use_kiln_kernels
+    require_kiln_hit = (
+        # Only enforce when Kiln hit recording is active (reuses the same
+        # manage_kiln_mode guards as Pass 1 above).
+        self._record_kiln_shlo_reruns
+        and kiln_kernel_mode == KilnKernelMode.REQUIRED
+        # UnboundedDynamicKernelRegistry is eager-only; torch.compile lowers
+        # through Inductor/SHLO rather than the eager compilation cache.
+        and not use_compiled
+        # Grad tests only run differentiable samples, which may not hit the
+        # op's Kiln kernel (e.g. integer-output ops like nonzero).
+        and not compute_grad
+        # Bounded dynamism tests exercise bounded-dynamic SHLO compilation
+        # rather than eager unbounded dynamic kernel dispatch.
+        and not _CHECK_DYNAMISM.value
+        # CLI --dtypes filtering may exclude the dtypes that trigger the Kiln
+        # kernel. Do not gate on --max_samples_per_op_dtype because ops_test
+        # always sets a sample limit in CI.
+        and "all" in _DTYPES.value
+    )
     try:
-      _run_and_print_exception(_test_op_variants)
+      with kiln_mode_ctx:
+        _run_and_print_exception(_test_op_variants)
+        if self._kiln_shlo_reruns:
+          with torch.tpu._unbounded_dynamic_kernel_mode("none"):  # pylint: disable=protected-access
+            for (
+                shlo_subtest_name,
+                perf_run_idx,
+                run_subtest,
+            ) in self._kiln_shlo_reruns:
+              hits_before = _unbounded_dynamic_hits()
+              subtest_failed = True
+              with self.subTest(
+                  subtest_name=shlo_subtest_name, run_index=perf_run_idx
+              ):
+                _run_and_print_exception(
+                    functools.partial(run_subtest, shlo_subtest_name)
+                )
+                torch.accelerator.synchronize()
+                self.assertEqual(
+                    _unbounded_dynamic_hits(),
+                    hits_before,
+                    "Unbounded dynamic (Kiln) kernels ran during the SHLO"
+                    " pass.",
+                )
+                subtest_failed = False
+              if subtest_failed:
+                _drain_tpu_stream()
     finally:
+      # Clear the cache after kiln_mode_ctx exits (and synchronizes) so static
+      # entries added by the SHLO pass, by KilnKernelMode.DISABLED, or before an
+      # error in _test_op_variants() cannot shadow Kiln kernels in later tests
+      # sharing ATen cache keys (e.g. mm/matmul, sort/argsort,
+      # nonzero/argwhere).
+      if manage_kiln_mode and (
+          kiln_kernel_mode == KilnKernelMode.DISABLED or self._kiln_shlo_reruns
+      ):
+        torch.tpu._clear_cache()  # pylint: disable=protected-access
       # Record coverage even if the test is skipped or fails.
       if self._dynamism_coverage is not None:
         self._dynamism_coverage.subtests_run = self._dynamism_subtests_run
         _DYNAMISM_COVERAGE.append(self._dynamism_coverage)
         self._dynamism_coverage = None
+
+    # Require at least one Kiln hit only if any subtests actually ran (all
+    # subtests may be skipped by platform or dtype exclusions).
+    if require_kiln_hit and self._subtests_run > 0:
+      self.assertTrue(
+          self._kiln_shlo_reruns,
+          f"No unbounded dynamic (Kiln) kernel served {op_name}, which requires"
+          " Kiln kernel coverage (KilnKernelMode.REQUIRED).",
+      )
 
     if track_dynamism and self._dynamism_subtests_run == 0:
       print(

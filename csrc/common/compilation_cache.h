@@ -23,6 +23,7 @@
 #include <optional>
 #include <ostream>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "absl/base/nullability.h"
@@ -205,6 +206,17 @@ enum class UnboundedDynamicKernelMode {
   kAll,      // Every kernel.
 };
 
+// Parses a mode name ("none", "default", or "all") into an
+// UnboundedDynamicKernelMode, returning kInvalidArgument for any other value.
+// `label` identifies the source in the error message (e.g. an env var name).
+absl::StatusOr<UnboundedDynamicKernelMode> ParseUnboundedDynamicKernelMode(
+    std::string_view value,
+    std::string_view label = "unbounded dynamic kernel mode");
+
+// Returns the canonical string name ("none", "default", or "all") for `mode`.
+[[nodiscard]] std::string_view UnboundedDynamicKernelModeToString(
+    UnboundedDynamicKernelMode mode);
+
 // An in-memory cache for compiled XLA programs. The ownership of cached
 // executables is shared between the cache and the user of the executable.
 // This shared ownership is needed to avoid deleting an executable still in use
@@ -295,6 +307,11 @@ class CompilationCache {
   // errors for all cache misses.
   void SetCacheOnlyMode(bool cache_only = true)
       ABSL_LOCKS_EXCLUDED(cache_mutex_);
+
+  // Overrides which registered unbounded dynamic kernels a cache miss may load,
+  // returning the previous mode.
+  UnboundedDynamicKernelMode SetUnboundedDynamicKernelMode(
+      UnboundedDynamicKernelMode mode) ABSL_LOCKS_EXCLUDED(cache_mutex_);
 
   // Cache statistics.
   [[nodiscard]] int64_t GetCacheRequests() const

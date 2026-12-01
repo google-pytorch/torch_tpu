@@ -209,6 +209,24 @@ class DeviceModuleBase(
     self.assertFalse(stats.peak_compilation_host_memory_bytes)
     self.assertIsInstance(stats.per_entry_stats, list)
 
+  def test_unbounded_dynamic_kernel_mode_restores_previous_mode(self):
+    set_mode = self.device_module._unbounded_dynamic_kernel_mode
+    # Each context yields the previous mode and restores it on exit.
+    with set_mode("none") as initial:
+      with set_mode("all") as prev:
+        self.assertEqual(prev, "none")
+      with set_mode("default") as prev:
+        self.assertEqual(prev, "none")
+    with set_mode(initial) as prev:
+      self.assertEqual(prev, initial)
+
+  def test_unbounded_dynamic_kernel_mode_rejects_invalid_mode(self):
+    with self.assertRaisesRegex(  # ASSERT_RAISES_OK=testing invalid mode.
+        RuntimeError, "got 'bogus'"
+    ):
+      with self.device_module._unbounded_dynamic_kernel_mode("bogus"):
+        pass
+
   def test_rng_validate_device_index(self):
     """Test valid string and int."""
     _device_module._rng_validate_device_index("tpu", 0)

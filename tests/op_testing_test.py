@@ -14,7 +14,8 @@
 
 """Unit tests for the op_testing framework."""
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
+import contextlib
 import dataclasses
 import gzip
 import hashlib
@@ -2742,6 +2743,136 @@ class CoupledDimDiscoveryTest(seed_test_utils.RepeatableTest):
           mode=dynamism_test_utils.DynamismMode.EAGER,
           op_func=untraceable_op,
       )
+
+
+class KilnShloTest(op_testing.OpInfoTestBase):
+  """Tests for dual Kiln + SHLO execution in do_test_op()."""
+
+  @contextlib.contextmanager
+  def _patch_kiln_env(
+      self, *, kiln_hit_suffix: str | None = None
+  ) -> Iterator[tuple[list[tuple[str, str]], list[str], mock.MagicMock]]:
+    golden_data = op_testing.GoldenGpuData()
+    for i in range(2):
+      golden_data.add(
+          self._testMethodName,
+          op_testing.OpVariant.BASE,
+          torch.float32,
+          op_testing.OpInput(
+              FakeSample(f"s{i}", torch.tensor([float(i)]), (), {})
+          ),
+          op_testing.OpOutput(torch.tensor([float(i)])),
+      )
+    mode_state = ["default"]
+    hits = [0]
+    calls: list[tuple[str, str]] = []
+
+    @contextlib.contextmanager
+    def fake_mode_ctx(mode: str) -> Iterator[str]:
+      prev = mode_state[0]
+      mode_state[0] = mode
+      try:
+        yield prev
+      finally:
+        mode_state[0] = prev
+
+    def fake_sub_test(subtest_name: str, *_args: Any, **_kwargs: Any) -> None:
+      calls.append((subtest_name, mode_state[0]))
+      if (
+          kiln_hit_suffix is not None
+          and mode_state[0] != "none"
+          and subtest_name.endswith(kiln_hit_suffix)
+      ):
+        hits[0] += 1
+
+    with (
+        flagsaver.flagsaver(test_mode=op_testing.TestMode.TORCH_TPU_VS_GPU),
+        mock.patch.object(op_testing, "_GOLDEN_GPU_DATA", golden_data),
+        mock.patch.object(
+            op_testing,
+            "_dtypes_to_test_for_op",
+            autospec=True,
+            return_value=(torch.float32,),
+        ),
+        mock.patch.object(
+            op_testing, "_is_tpu_available", autospec=True, return_value=True
+        ),
+        mock.patch.object(
+            op_testing,
+            "_unbounded_dynamic_hits",
+            autospec=True,
+            side_effect=lambda: hits[0],
+        ),
+        mock.patch.object(
+            torch.tpu,
+            "_unbounded_dynamic_kernel_mode",
+            autospec=True,
+            side_effect=fake_mode_ctx,
+        ),
+        mock.patch.object(
+            torch.tpu, "_clear_cache", autospec=True
+        ) as mock_clear_cache,
+        mock.patch.object(torch.accelerator, "synchronize", autospec=True),
+        mock.patch.object(
+            self, "_sub_test", autospec=True, side_effect=fake_sub_test
+        ),
+    ):
+      yield calls, mode_state, mock_clear_cache
+
+  def test_do_test_op_reruns_only_kiln_served_samples_in_shlo_mode(self):
+    with self._patch_kiln_env(kiln_hit_suffix="_s1") as (
+        calls,
+        mode_state,
+        mock_clear_cache,
+    ):
+      self.do_test_op(
+          "abs",
+          check_out_variant=False,
+          exclude_inplace_dtypes=(torch.float32,),
+      )
+
+    # Sample 0 did not hit Kiln (runs once); sample 1 hit Kiln (re-runs SHLO).
+    self.assertEqual(
+        calls,
+        [
+            ("abs_float32_s0", "all"),
+            ("abs_float32_s1", "all"),
+            ("abs_float32_s1_shlo", "none"),
+        ],
+    )
+    mock_clear_cache.assert_called_once()
+    self.assertEqual(mode_state[0], "default")
+
+  def test_do_test_op_kiln_kernel_mode_disabled_runs_shlo_only(self):
+    with self._patch_kiln_env() as (calls, mode_state, mock_clear_cache):
+      self.do_test_op(
+          "abs",
+          check_out_variant=False,
+          exclude_inplace_dtypes=(torch.float32,),
+          kiln_kernel_mode=op_testing.KilnKernelMode.DISABLED,
+      )
+
+    self.assertEqual(
+        calls,
+        [
+            ("abs_float32_s0", "none"),
+            ("abs_float32_s1", "none"),
+        ],
+    )
+    mock_clear_cache.assert_called_once()
+    self.assertEqual(mode_state[0], "default")
+
+  def test_do_test_op_kiln_kernel_mode_required_fails_when_no_kiln_hit(self):
+    with self._patch_kiln_env():
+      with self.assertRaisesRegex(  # ASSERT_RAISES_OK=testing op_testing harness assertion, not C++ error handling.
+          AssertionError, "No unbounded dynamic \\(Kiln\\) kernel served abs"
+      ):
+        self.do_test_op(
+            "abs",
+            check_out_variant=False,
+            exclude_inplace_dtypes=(torch.float32,),
+            kiln_kernel_mode=op_testing.KilnKernelMode.REQUIRED,
+        )
 
 
 if __name__ == "__main__":

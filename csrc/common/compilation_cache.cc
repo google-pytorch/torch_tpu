@@ -113,18 +113,8 @@ GetUnboundedDynamicKernelModeFromEnv() {
   const std::string value =
       GetEnvOnce<kTorchTpuInternalUseUnboundedDynamicKernelsEnvVar>().value_or(
           "default");
-  if (value == "none") {
-    return UnboundedDynamicKernelMode::kNone;
-  }
-  if (value == "all") {
-    return UnboundedDynamicKernelMode::kAll;
-  }
-  if (value == "default") {
-    return UnboundedDynamicKernelMode::kDefault;
-  }
-  return TT_ERROR(error::kInvalidArgument)
-         << "expected " << kTorchTpuInternalUseUnboundedDynamicKernelsEnvVar
-         << " to be \"none\", \"default\" or \"all\", got \"" << value << "\"";
+  return ParseUnboundedDynamicKernelMode(
+      value, kTorchTpuInternalUseUnboundedDynamicKernelsEnvVar);
 }
 
 // Returns true if any shape in `shapes` is bounded-dynamic.
@@ -140,6 +130,34 @@ GetUnboundedDynamicKernelModeFromEnv() {
 }
 
 }  // namespace
+
+absl::StatusOr<UnboundedDynamicKernelMode> ParseUnboundedDynamicKernelMode(
+    const std::string_view value, const std::string_view label) {
+  if (value == "none") {
+    return UnboundedDynamicKernelMode::kNone;
+  }
+  if (value == "all") {
+    return UnboundedDynamicKernelMode::kAll;
+  }
+  if (value == "default") {
+    return UnboundedDynamicKernelMode::kDefault;
+  }
+  return TT_ERROR(error::kInvalidArgument)
+         << "expected " << label << " to be 'none', 'default' or 'all', got '"
+         << value << "'";
+}
+
+std::string_view UnboundedDynamicKernelModeToString(
+    const UnboundedDynamicKernelMode mode) {
+  switch (mode) {
+    case UnboundedDynamicKernelMode::kNone:
+      return "none";
+    case UnboundedDynamicKernelMode::kDefault:
+      return "default";
+    case UnboundedDynamicKernelMode::kAll:
+      return "all";
+  }
+}
 
 // Returns the number of threads to use for compilation.
 //
@@ -398,6 +416,14 @@ void CompilationCache::SetCacheOnlyMode(bool cache_only) {
   absl::MutexLock lock(cache_mutex_);
   cache_only_mode_ = cache_only;
   ABSL_LOG(INFO) << "CompilationCache cache-only mode set to: " << cache_only;
+}
+
+UnboundedDynamicKernelMode CompilationCache::SetUnboundedDynamicKernelMode(
+    const UnboundedDynamicKernelMode mode) {
+  absl::MutexLock lock(cache_mutex_);
+  const UnboundedDynamicKernelMode prev = unbounded_dynamic_kernel_mode_;
+  unbounded_dynamic_kernel_mode_ = mode;
+  return prev;
 }
 
 void CompilationCache::SetDumpOnCacheMissMode(bool enable) {

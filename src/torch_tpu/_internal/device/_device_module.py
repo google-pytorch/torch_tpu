@@ -20,7 +20,8 @@ and runtime.
 
 import abc
 import atexit
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
+import contextlib
 import dataclasses
 import re
 import sys
@@ -982,6 +983,38 @@ class _DeviceModule(abc.ABC, metaclass=_DeviceModuleMeta):
   @classmethod
   def _get_cache_stats(cls):
     return _device_ops_backend._get_cache_stats()  # pylint: disable=protected-access
+
+  @classmethod
+  @contextlib.contextmanager
+  def _unbounded_dynamic_kernel_mode(cls, mode: str) -> Iterator[str]:
+    """Temporarily sets the unbounded dynamic kernel mode, restoring it on exit.
+
+    Synchronizes the current TPU device when the TPU runtime is initialized so
+    deferred ops dispatched before entering compile under the previous mode,
+    and ops dispatched inside the block compile under `mode` before restoring
+    the previous mode.
+    """
+    if cls._public_module().is_initialized():
+      streams.synchronize(None)
+    prev = _device_ops_backend._set_unbounded_dynamic_kernel_mode(mode)  # pylint: disable=protected-access
+    # Track whether the `with` body raised so that if the exit synchronize()
+    # raises an async TPU error, it still drains the stream without replacing
+    # the original body exception.
+    body_failed = False
+    try:
+      yield prev
+    except BaseException:
+      body_failed = True
+      raise
+    finally:
+      try:
+        if cls._public_module().is_initialized():
+          streams.synchronize(None)
+      except Exception:  # pylint: disable=broad-exception-caught
+        if not body_failed:
+          raise
+      finally:
+        _device_ops_backend._set_unbounded_dynamic_kernel_mode(prev)  # pylint: disable=protected-access
 
   @classmethod
   def _shutdown_runtime(cls):

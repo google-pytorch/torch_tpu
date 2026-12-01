@@ -6,7 +6,7 @@ description: >-
   compiling a static kernel per shape. Covers the kernel and its buffer
   contract, adding missing Pallas features to Kiln, the extentless cache key,
   kernel ids and the compatibility predicate, registration, end-to-end tests
-  (dynamic_ops_test.py and @also_run_static in ops_test.py), C++ unit tests
+  (dynamic_ops_test.py and ops_test.py), C++ unit tests
   only for what end-to-end tests can't cover, and retiring
   the dynamic_ops_test.py cases once the op is fully implemented. Use when
   adding, extending or testing a kernel in
@@ -254,18 +254,19 @@ Add, next to existing helpers:
 *   **Mode**: the `dynamic_ops_test` target in `tests/BUILD` runs in the `all`
     mode so all dynamic kernels can be run.
 
-### 6. Mark the Op's Test in `tests/ops_test.py`
+### 6. Ensure the Op Has a Test in `tests/ops_test.py`
 
-*   If the added kernel runs by default, decorate `test_{op}` with
-    `@also_run_static`, above any `@category`, as on `test_nonzero`. The default
-    targets run the op's OpInfo samples on its enabled kernels wherever they are
-    compatible. `ops_test_static` sets the mode to `none` and runs only the
-    marked tests, on static kernels, asserting that no lookup was served
-    dynamically, so the static lowering stays covered.
+*   `do_test_op()` enables all registered Kiln kernels (including opt-in ones)
+    and automatically re-runs any subtest that triggers a Kiln kernel with Kiln
+    kernels disabled, so every `ops_test_*` target covers both the Kiln and
+    StableHLO lowerings.
 *   If the op has no `test_{op}` yet, add one first, following the
     `tt-write-tests` skill.
-*   Raise the `shard_count` of `ops_test_static` in `tests/BUILD` if the target
-    nears its timeout.
+*   Pass `kiln_kernel_mode=KilnKernelMode.REQUIRED` to `do_test_op()` so the
+    test fails if no Kiln kernel serves any of the op's samples.
+*   If a Kiln kernel fails an `ops_test` case temporarily, pass
+    `kiln_kernel_mode=KilnKernelMode.DISABLED` to `do_test_op()` so the
+    StableHLO lowering stays tested while the Kiln kernel is fixed.
 
 ### 7. Check Whether the Op Is Fully Implemented
 
@@ -281,9 +282,9 @@ compile nothing (e.g. nonzero with K = 0, which skips the index graph). Check:
 
 If the op is fully implemented, delete its case helper, case tuples and tests
 from `tests/dynamic_ops_test.py`: from then on, `test_{op}` in
-`tests/ops_test.py` covers the kernels on all its samples, and `ops_test_static`
-covers the static path. If no op is left in `dynamic_ops_test.py`, delete it and
-its target. Otherwise, keep the cases.
+`tests/ops_test.py` covers both the Kiln and StableHLO paths on all its samples.
+If no op is left in `dynamic_ops_test.py`, delete it and its target. Otherwise,
+keep the cases.
 
 ## Verification
 
@@ -299,4 +300,4 @@ variants (e.g. `dynamic_ops_test_tpu-v5lite` on GitHub).
 *   Steps 5 and 7: `dynamic_ops_test` in `tests/BUILD`.
 *   Steps 6 and 7, with `--test_filter=test_{op}`: the `tests/BUILD` target that
     runs `test_{op}` in CI (`ops_test`, or the op's category target, e.g.
-    `nonzero_ops_test`) and `ops_test_static`.
+    `nonzero_ops_test`).
