@@ -49,7 +49,7 @@ csrc/eager/host_allocator.cc: {total: 1, infeasible: 0}
 csrc/eager/materialize.cc: {total: 5, infeasible: 3}
 csrc/eager/op_dispatcher.cc: {total: 1, infeasible: 1}
 csrc/eager/op_dispatcher.h: {total: 1, infeasible: 0}
-csrc/eager/tensor_to_buffer.cc: {total: 11, infeasible: 7}
+csrc/eager/tensor_to_buffer.cc: {total: 12, infeasible: 8}
 csrc/eager/tpu_aten_kernels.cc: {total: 3, infeasible: 0}
 csrc/eager/tpu_hooks.cc: {total: 5, infeasible: 3}
 csrc/eager/traversal.cc: {total: 13, infeasible: 11}
