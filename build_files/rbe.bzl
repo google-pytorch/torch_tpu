@@ -21,10 +21,8 @@ load("//build_files:tpu_tags.bzl", "required_tpu_chip_count")
 
 visibility(["//..."])
 
-# Every RBE region must be listed: a region missing from a pool's select
-# falls through to //conditions:default, i.e. the us-west1 pool.
-# TODO: b/567928058 - Have oss/BUILD.bazel load this list so there's one copy.
-_RBE_REGIONS = (
+# The values of `//:_rbe_region`, which oss/BUILD.bazel loads from here.
+RBE_REGIONS = (
     "asia-southeast1",
     "us-central1",
     "us-east1",
@@ -60,6 +58,13 @@ _RBE_TPU_ENV = {
     ("v5", 4): _rbe_tpu_env("v5e-4"),
 }
 
+# Max shards one test runs on RBE, per pool: half the pool's VM count, so two
+# such tests can run side by side. Both 4-chip pools target 8 VMs (worker pool
+# sizes in the rbe-tpu-oss project).
+_RBE_TPU_POOL_MAX_SHARDS = {
+    ("v5", 4): 4,
+}
+
 # Multi-chip tags whose hardware has no RBE worker pool even when
 # tpu_generation is "v5" (e.g. v5p-4 stays on the self-hosted runner).
 # A denylist, not an allowlist of accelerator tags: an allowlist would also
@@ -72,15 +77,56 @@ _NO_RBE_POOL_TAG_PREFIXES = (
 )
 
 # us-west1 is the default so its action keys, and its remote cache, don't change.
-_DEFAULT_RBE_REGION = "us-west1"
+DEFAULT_RBE_REGION = "us-west1"
+
+def _pool_table_errors(pools, regions, required_tables, optional_tables = ()):
+    """Returns why `pools` and the tables keyed like it disagree, if they do.
+
+    Args:
+        pools: A dict like _RBE_TPU_POOLS.
+        regions: The valid RBE regions.
+        required_tables: Dicts whose keys must match `pools` exactly.
+        optional_tables: Dicts whose keys must be a subset of `pools`.
+
+    Returns:
+        A list of error messages, empty if everything matches.
+    """
+    errors = []
+    for key, pools_by_region in pools.items():
+        for region in pools_by_region:
+            if region not in regions:
+                errors.append("RBE pool %r region %r is not in RBE_REGIONS." % (key, region))
+    for table in required_tables:
+        for key in pools:
+            if key not in table:
+                errors.append("RBE pool %r is missing an entry in a required pool table." % (key,))
+    for table in list(required_tables) + list(optional_tables):
+        for key in table:
+            if key not in pools:
+                errors.append("RBE pool key %r is not in _RBE_TPU_POOLS." % (key,))
+    return errors
+
+def _check_pool_tables():
+    errors = _pool_table_errors(
+        _RBE_TPU_POOLS,
+        RBE_REGIONS,
+        required_tables = [_RBE_TPU_ENV],
+        optional_tables = [_RBE_TPU_POOL_MAX_SHARDS],
+    )
+    if errors:
+        fail("\n".join(errors))
+
+# Catches typos such as ("v5e", 4) and pools missing _RBE_TPU_ENV entries.
+_check_pool_tables()
 
 def _rbe_region_condition(region):
-    if region == _DEFAULT_RBE_REGION:
+    if region == DEFAULT_RBE_REGION:
         return "//conditions:default"
     return "//:rbe_" + region.replace("-", "_")
 
 def _rbe_tpu_pool_key(tags, tpu_generation):
-    if tpu_generation == None:
+    """Returns the test's key into _RBE_TPU_POOLS, or None if no TPU pool can run it."""
+    if tpu_generation == None or "no-remote-exec" in tags:
         return None
     for tag in tags:
         if tag.startswith(_NO_RBE_POOL_TAG_PREFIXES):
@@ -88,29 +134,55 @@ def _rbe_tpu_pool_key(tags, tpu_generation):
     key = (tpu_generation, required_tpu_chip_count(tags))
     return key if key in _RBE_TPU_POOLS else None
 
-def select_rbe_shard_count(raw_shard_count, clamped_shard_count, tags):
+def has_rbe_pool(tags, tpu_generation):
+    """Returns whether some region has an RBE pool that can run the test.
+
+    CPU tests run on the default CPU pool. TPU tests need an RBE TPU pool for
+    their hardware. no-remote-exec tests always run locally. Callers must not
+    send a test to a region without its pool (see ci_rbe_presubmit).
+
+    Args:
+        tags: The list of tags on the test target.
+        tpu_generation: The TPU generation string (e.g. "v5"), or None for a
+            test that doesn't need a TPU.
+
+    Returns:
+        True if an RBE pool can run the test.
+    """
+    if tpu_generation == None:
+        return "no-remote-exec" not in tags
+    return _rbe_tpu_pool_key(tags, tpu_generation) != None
+
+def _rbe_shard_count(raw_shard_count, tags, tpu_generation):
+    """Returns `raw_shard_count` capped by `_RBE_TPU_POOL_MAX_SHARDS`, if any."""
+    cap = _RBE_TPU_POOL_MAX_SHARDS.get(_rbe_tpu_pool_key(tags, tpu_generation))
+    return raw_shard_count if cap == None else min(raw_shard_count, cap)
+
+def select_rbe_shard_count(raw_shard_count, clamped_shard_count, tags, tpu_generation):
     """Picks the shard_count for a test, which may differ on RBE.
 
-    Single-chip tests use raw_shard_count on RBE. Multi-chip tests keep
-    clamped_shard_count everywhere, so high-shard tests don't fill the smaller
-    multi-chip RBE worker pools.
+    Tests with an RBE pool get raw_shard_count on RBE, capped by
+    _RBE_TPU_POOL_MAX_SHARDS for their pool. Local runs, exclusive-if-local
+    tests (which OSS Bazel runs serially even on RBE), and tests with no RBE
+    pool keep clamped_shard_count.
 
     Args:
         raw_shard_count: The shard_count the test asked for.
         clamped_shard_count: The shard_count after `_clamp_shard_count`.
         tags: The list of tags on the test target.
+        tpu_generation: The TPU generation string (e.g. "v5"), or None.
 
     Returns:
-        clamped_shard_count, or a select of raw_shard_count on RBE and
+        clamped_shard_count, or a select of the RBE shard count on RBE and
         clamped_shard_count elsewhere.
     """
-
-    # TODO: b/567928058 - Unclamp multi-chip tests on RBE too, capped by the
-    # pool's size instead of the self-hosted runner's chip count.
-    if clamped_shard_count == raw_shard_count or required_tpu_chip_count(tags) > 1:
+    if "exclusive-if-local" in tags or not has_rbe_pool(tags, tpu_generation):
+        return clamped_shard_count
+    rbe_shard_count = _rbe_shard_count(raw_shard_count, tags, tpu_generation)
+    if rbe_shard_count == clamped_shard_count:
         return clamped_shard_count
     return select({
-        "//:rbe_test_execution": raw_shard_count,
+        "//:rbe_test_execution": rbe_shard_count,
         "//conditions:default": clamped_shard_count,
     })
 
@@ -152,7 +224,7 @@ def add_rbe_exec_properties(kwargs, tags, tpu_generation):
         _rbe_region_condition(region): (
             _rbe_tpu_exec_properties(tags, tpu_generation, region) or {}
         )
-        for region in _RBE_REGIONS
+        for region in RBE_REGIONS
     })
     existing_exec_properties = kwargs.get("exec_properties")
     kwargs["exec_properties"] = (
@@ -167,4 +239,6 @@ def add_rbe_exec_properties(kwargs, tags, tpu_generation):
         existing_env = kwargs.get("env")
         kwargs["env"] = (rbe_env_select | existing_env) if existing_env else rbe_env_select
 
+pool_table_errors_for_testing = _pool_table_errors
+rbe_shard_count_for_testing = _rbe_shard_count
 rbe_tpu_exec_properties_for_testing = _rbe_tpu_exec_properties

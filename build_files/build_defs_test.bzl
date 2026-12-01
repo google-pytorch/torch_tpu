@@ -31,6 +31,10 @@ load(
 )
 load(
     "//build_files:rbe.bzl",
+    "DEFAULT_RBE_REGION",
+    "has_rbe_pool",
+    "pool_table_errors_for_testing",
+    "rbe_shard_count_for_testing",
     "rbe_tpu_exec_properties_for_testing",
 )
 load(
@@ -98,6 +102,35 @@ def _test_py_test_select_env(name):
     analysis_test(
         name = name,
         impl = _test_py_test_select_env_impl,
+        targets = {"subject": name + "_subject"},
+        attrs = {"subject": {"aspects": [tags_aspect]}},
+    )
+
+def _test_py_test_exclusive_env_impl(env, targets):
+    """Verifies that an exclusive pooled TPU py test keeps TORCH_TPU_EXCLUSIVE_TEST after OSS drops its exclusive tags."""
+    info = targets.subject[_TagsInfo]
+    env.expect.that_str(info.env.get("TORCH_TPU_EXCLUSIVE_TEST")).equals("1")
+    if is_oss():
+        env.expect.that_collection(info.tags).contains("resources:tpu:8")
+        env.expect.that_collection(info.tags).contains_none_of(["exclusive", "exclusive-if-local"])
+    else:
+        env.expect.that_collection(info.tags).contains("exclusive")
+
+def _test_py_test_exclusive_env(name):
+    # Not a wheel test: wheel tests skip the env setup this checks.
+    torch_tpu_py_test(
+        name = name + "_subject",
+        srcs = ["build_defs_test.py"],
+        main = "build_defs_test.py",
+        tags = ["exclusive", "requires-tpu-v5lite:4"],
+        deps = ["//src/torch_tpu"],
+        nobuild = "Analysis test subject",
+        nolocal = "Analysis test subject",
+        notap = "Analysis test subject",  # NOTAP_OK=Analysis test subject
+    )
+    analysis_test(
+        name = name,
+        impl = _test_py_test_exclusive_env_impl,
         targets = {"subject": name + "_subject"},
         attrs = {"subject": {"aspects": [tags_aspect]}},
     )
@@ -190,7 +223,7 @@ def _test_py_test_multi_tpu_targets(name):
     if is_oss():
         # Pin `//:_rbe_region` to its default, which _V5_RBE_EXEC_PROPERTIES
         # assumes, so the expectations hold whatever region CI passes.
-        attr["@config_settings"] = {_rbe_region_flag(): _DEFAULT_RBE_REGION}
+        attr["@config_settings"] = {_rbe_region_flag(): DEFAULT_RBE_REGION}
     analysis_test(
         name = name,
         impl = _test_py_test_multi_tpu_targets_impl,
@@ -938,13 +971,86 @@ def _test_tpu_tags(env):
     ]:
         env.expect.where(tags = tags).that_int(required_tpu_chip_count(tags)).equals(expected)
 
+# In these tests "requires-tpu" stands in for the requires-tpu-<version> tag
+# Copybara exports, which is what makes OSS pick a TPU generation.
+
+def _test_oss_rbe_pooled_tpu_test_drops_exclusive_tags(env):
+    """Tests that an exclusive TPU test with an RBE pool gets neither exclusive tag in OSS."""
+    for tags in [
+        ["exclusive", "requires-tpu", "requires-tpu-v5lite"],
+        ["exclusive", "requires-tpu", "requires-tpu-v5lite:4"],
+    ]:
+        original_tags = list(tags)
+        check_and_adjust_test_tags_for_testing(is_oss = True, tags = tags)
+        expect = env.expect.where(tags = original_tags).that_collection(tags)
+        expect.contains_none_of(["exclusive", "exclusive-if-local"])
+
+def _test_oss_exclusive_non_pooled_test_keeps_exclusive_if_local(env):
+    """Tests that exclusive CPU tests and TPU tests without an RBE pool keep exclusive-if-local in OSS."""
+    for tags in [
+        ["exclusive"],
+        ["exclusive", "no-remote-exec"],
+        ["exclusive", "requires-tpu", "requires-tpu-v5lite:8"],
+        ["exclusive", "ok-to-wait-for-v5p-in-presubmit", "requires-tpu", "requires-tpu-v5p:4"],
+        ["exclusive", "no-remote-exec", "requires-tpu", "requires-tpu-v5lite:4"],
+        ["exclusive", "fails-on-tpu-v5", "ok-to-wait-for-v7x-in-presubmit", "requires-tpu-v7x", "requires-tpu"],
+    ]:
+        original_tags = list(tags)
+        check_and_adjust_test_tags_for_testing(is_oss = True, tags = tags)
+        expect = env.expect.where(tags = original_tags).that_collection(tags)
+        expect.contains("exclusive-if-local")
+        expect.not_contains("exclusive")
+
+def _test_oss_tpu_resources_tag(env):
+    """Tests that OSS TPU tests ask for their chips, or the whole runner if exclusive, with resources:tpu."""
+    for tags, expected in [
+        (["requires-tpu", "requires-tpu-v5lite"], "resources:tpu:1"),
+        (["requires-tpu", "requires-tpu-v5lite:4"], "resources:tpu:4"),
+        (["requires-tpu", "requires-tpu-v5lite:8"], "resources:tpu:8"),
+        (["ok-to-wait-for-v5p-in-presubmit", "requires-tpu", "requires-tpu-v5p:4"], "resources:tpu:4"),
+        (["fails-on-tpu-v5", "ok-to-wait-for-v7x-in-presubmit", "requires-tpu-v7x:4", "requires-tpu"], "resources:tpu:4"),
+        (["exclusive", "requires-tpu", "requires-tpu-v5lite"], "resources:tpu:8"),
+        (["exclusive", "requires-tpu", "requires-tpu-v5lite:4"], "resources:tpu:8"),
+        (["exclusive", "no-remote-exec", "requires-tpu", "requires-tpu-v5lite:4"], "resources:tpu:8"),
+        (["exclusive", "fails-on-tpu-v5", "ok-to-wait-for-v7x-in-presubmit", "requires-tpu-v7x:4", "requires-tpu"], "resources:tpu:8"),
+    ]:
+        original_tags = list(tags)
+        check_and_adjust_test_tags_for_testing(is_oss = True, tags = tags)
+        env.expect.where(tags = original_tags).that_collection(
+            [t for t in tags if t.startswith("resources:")],
+        ).contains_exactly([expected])
+
+def _test_tpu_resources_tag_only_on_oss_tpu_tests(env):
+    """Tests that CPU tests and internal builds get no resources:tpu tag."""
+    for is_oss_build, tags in [
+        (True, ["exclusive"]),
+        (True, ["no-remote-exec"]),
+        (False, ["requires-tpu", "requires-tpu-v5lite:4"]),
+        (False, ["exclusive", "requires-tpu", "requires-tpu-v5lite:4"]),
+    ]:
+        original_tags = list(tags)
+        check_and_adjust_test_tags_for_testing(is_oss = is_oss_build, tags = tags)
+        env.expect.where(is_oss = is_oss_build, tags = original_tags).that_collection(
+            [t for t in tags if t.startswith("resources:")],
+        ).contains_exactly([])
+
+def _test_build_test_excludes_tpu_resources_tag(env):
+    """Tests that a TPU test's build_test doesn't inherit its resources:tpu tag."""
+    tags = ["custom_tag", "requires-tpu", "requires-tpu-v5lite:4"]
+    result = check_and_adjust_test_tags_for_testing(
+        is_oss = True,
+        nopresubmit_oss = "reason",
+        tags = tags,
+    )
+    env.expect.that_collection(tags).contains("resources:tpu:4")
+    env.expect.that_bool(result.create_build_test).equals(True)
+    env.expect.that_collection(result.build_test_tags).contains_exactly(["custom_tag"])
+
 # --- OSS RBE routing tests ---
 
 _V5_RBE_TAGS = ["requires-tpu"]
 _V5_4CHIP_RBE_TAGS = ["requires-tpu", "requires-tpu-v5lite:4"]
-
-# The default value of `//:_rbe_region` (OSS only).
-_DEFAULT_RBE_REGION = "us-west1"
+_V5_4CHIP_NO_REMOTE_TAGS = ["no-remote-exec", "requires-tpu", "requires-tpu-v5lite:4"]
 
 def _rbe_region_flag():
     return str(Label("//:_rbe_region"))
@@ -970,10 +1076,10 @@ def _v5_rbe_exec_properties(pool):
     }
 
 # What a single-chip or 4-chip v5 test gets in the default region. Analysis
-# tests that expect it must pin `//:_rbe_region` to _DEFAULT_RBE_REGION, since
+# tests that expect it must pin `//:_rbe_region` to DEFAULT_RBE_REGION, since
 # CI passes --//:_rbe_region=<region> for the region it runs in.
-_V5_RBE_EXEC_PROPERTIES = _v5_rbe_exec_properties(_V5_RBE_POOLS[_DEFAULT_RBE_REGION])
-_V5_4CHIP_RBE_EXEC_PROPERTIES = _v5_rbe_exec_properties(_V5_4CHIP_RBE_POOLS[_DEFAULT_RBE_REGION])
+_V5_RBE_EXEC_PROPERTIES = _v5_rbe_exec_properties(_V5_RBE_POOLS[DEFAULT_RBE_REGION])
+_V5_4CHIP_RBE_EXEC_PROPERTIES = _v5_rbe_exec_properties(_V5_4CHIP_RBE_POOLS[DEFAULT_RBE_REGION])
 
 _V5_RBE_ENV = {
     "TPU_ACCELERATOR_TYPE": "v5e-1",
@@ -981,6 +1087,10 @@ _V5_RBE_ENV = {
     "TPU_WORKER_HOSTNAMES": "127.0.0.1",
     "TPU_WORKER_ID": "0",
 }
+
+# What exclusive tests add to their env, so parallel_accelerator_execute.sh
+# gives them every chip.
+_EXCLUSIVE_ENV = {"TORCH_TPU_EXCLUSIVE_TEST": "1"}
 
 _V5_4CHIP_RBE_ENV = _V5_RBE_ENV | {
     "TPU_ACCELERATOR_TYPE": "v5e-4",
@@ -1026,7 +1136,7 @@ def _test_rbe_internal_test_gets_nothing(env):
         _expect_no_rbe_exec_properties(env, _V5_RBE_TAGS, None, region)
 
 def _test_rbe_test_without_pool_gets_nothing(env):
-    """Tests that CPU, v7, v5p-4, and 8-chip v5e tests don't get a TPU pool."""
+    """Tests that CPU, v7, v5p-4, 8-chip v5e, and no-remote-exec tests don't get a TPU pool."""
     for tpu_generation, tags in [
         (None, []),
         # TODO: b/567928058 - Once v7x and 8-chip v5e RBE worker pools are added
@@ -1041,9 +1151,63 @@ def _test_rbe_test_without_pool_gets_nothing(env):
         ("v5", ["requires-tpu", "requires-tpu-v5p:4"]),
         ("v5", ["requires-tpu", "requires-tpu-v6e:4"]),
         ("v5", ["requires-tpu", "requires-tpu-v7x:4"]),
+        ("v5", _V5_4CHIP_NO_REMOTE_TAGS),
+        ("v5", ["no-remote-exec"] + _V5_RBE_TAGS),
     ]:
         for region in _V5_RBE_POOLS:
             _expect_no_rbe_exec_properties(env, tags, tpu_generation, region)
+
+def _test_has_rbe_pool(env):
+    """Tests which tests an RBE pool can run."""
+    for tags, tpu_generation, expected in [
+        ([], None, True),
+        (["no-remote-exec"], None, False),
+        (_V5_RBE_TAGS, "v5", True),
+        (_V5_4CHIP_RBE_TAGS, "v5", True),
+        (_V5_4CHIP_NO_REMOTE_TAGS, "v5", False),
+        (["requires-tpu", "requires-tpu-v5lite:8"], "v5", False),
+        (["requires-tpu", "requires-tpu-v5p:4"], "v5", False),
+        (["requires-tpu-v7x", "requires-tpu"], "v7", False),
+    ]:
+        env.expect.where(tags = tags, tpu_generation = tpu_generation).that_bool(
+            has_rbe_pool(tags, tpu_generation),
+        ).equals(expected)
+
+def _test_pool_table_errors(env):
+    """Tests that rbe.bzl's load-time check catches regions and keys that don't line up."""
+    pools = {("v5", 4): {"us-west1": "pool"}}
+    regions = ["us-west1"]
+    env.expect.that_collection(
+        pool_table_errors_for_testing(pools, regions, [{("v5", 4): {}}], [{("v5", 4): 4}]),
+    ).contains_exactly([])
+    env.expect.that_collection(
+        pool_table_errors_for_testing(pools, regions, [{("v5", 4): {}}], [{("v5e", 4): 4}]),
+    ).contains_exactly(
+        ['RBE pool key ("v5e", 4) is not in _RBE_TPU_POOLS.'],
+    )
+    env.expect.that_collection(
+        pool_table_errors_for_testing(pools, regions, [{}]),
+    ).contains_exactly(
+        ['RBE pool ("v5", 4) is missing an entry in a required pool table.'],
+    )
+    env.expect.that_collection(
+        pool_table_errors_for_testing(pools, ["us-central1"], [{("v5", 4): {}}]),
+    ).contains_exactly(
+        ['RBE pool ("v5", 4) region "us-west1" is not in RBE_REGIONS.'],
+    )
+
+def _test_rbe_shard_count_capped_per_pool(env):
+    """Tests that the RBE shard count is capped at the 4-chip v5e pool's max shards and left alone elsewhere."""
+    for raw_shard_count, tags, tpu_generation, expected in [
+        (12, _V5_4CHIP_RBE_TAGS, "v5", 4),
+        (4, _V5_4CHIP_RBE_TAGS, "v5", 4),
+        (2, _V5_4CHIP_RBE_TAGS, "v5", 2),
+        (12, _V5_RBE_TAGS, "v5", 12),
+        (12, [], None, 12),
+    ]:
+        env.expect.where(raw_shard_count = raw_shard_count, tags = tags).that_int(
+            rbe_shard_count_for_testing(raw_shard_count, tags, tpu_generation),
+        ).equals(expected)
 
 def _test_rbe_unknown_region_gets_nothing(env):
     """Tests that a v5 test in a region with no v5 pool gets no exec_properties."""
@@ -1065,12 +1229,46 @@ def _test_rbe_macro_exec_properties_impl(env, targets):
     caller_env = {"CUSTOM_VAR": "1", "TPU_ACCELERATOR_TYPE": "custom"}
 
     env.expect.that_dict(targets.py_v5[_TagsInfo].exec_properties).contains_exactly(expected_v5)
-    env.expect.that_dict(targets.py_v5[_TagsInfo].env).contains_exactly({})
+    env.expect.that_dict(targets.py_v5[_TagsInfo].env).contains_exactly(_EXCLUSIVE_ENV)
     env.expect.that_int(targets.py_v5[_TagsInfo].shard_count).equals(1 if is_oss() else 8)
 
     env.expect.that_dict(targets.py_v5_4chip[_TagsInfo].exec_properties).contains_exactly(expected_v5_4chip)
-    env.expect.that_dict(targets.py_v5_4chip[_TagsInfo].env).contains_exactly({})
+    env.expect.that_dict(targets.py_v5_4chip[_TagsInfo].env).contains_exactly(_EXCLUSIVE_ENV)
     env.expect.that_int(targets.py_v5_4chip[_TagsInfo].shard_count).equals(1 if is_oss() else 4)
+
+    # Not exclusive, so OSS clamps to OSS_TPU_RUNNER_CHIPS["v5"] // 4.
+    env.expect.that_dict(targets.py_v5_4chip_nonexclusive[_TagsInfo].exec_properties).contains_exactly(expected_v5_4chip)
+    env.expect.that_int(targets.py_v5_4chip_nonexclusive[_TagsInfo].shard_count).equals(2 if is_oss() else 12)
+
+    for k in ["py_v5p", "py_v5_4chip_no_remote"]:
+        info = getattr(targets, k)[_TagsInfo]
+        expect = env.expect.where(subject = k)
+        expect.that_dict(info.exec_properties).contains_exactly({})
+        expect.that_dict(info.env).contains_exactly(_EXCLUSIVE_ENV)
+        expect.that_int(info.shard_count).equals(1 if is_oss() else 4)
+
+    # Only exclusive CPU tests and exclusive TPU tests without an RBE pool keep
+    # exclusive-if-local.
+    for k, tpu_resources, has_exclusive_if_local in [
+        ("py_v5", 8, False),
+        ("py_v5_4chip", 8, False),
+        ("py_v5_4chip_nonexclusive", 4, False),
+        ("py_v5p", 8, True),
+        ("py_v5_4chip_no_remote", 8, True),
+        ("py_multichip", 8, False),
+        ("py_v7", 1, False),
+        ("py_cpu", None, False),
+        ("py_cpu_exclusive", None, True),
+        ("cc_v5", 8, False),
+    ]:
+        tags = getattr(targets, k)[_TagsInfo].tags
+        expect = env.expect.where(subject = k)
+        expected_resources = ["resources:tpu:%d" % tpu_resources] if is_oss() and tpu_resources else []
+        expect.that_collection([t for t in tags if t.startswith("resources:")]).contains_exactly(expected_resources)
+        if not is_oss():
+            continue
+        expect.that_collection(tags).not_contains("exclusive")
+        expect.that_bool("exclusive-if-local" in tags).equals(has_exclusive_if_local)
 
     env.expect.that_dict(targets.py_v5_net[_TagsInfo].exec_properties).contains_exactly(expected_v5_net)
 
@@ -1094,7 +1292,7 @@ def _test_rbe_macro_exec_properties_impl(env, targets):
     env.expect.that_dict(targets.py_v7[_TagsInfo].env).contains_exactly({})
 
     env.expect.that_dict(targets.cc_v5[_TagsInfo].exec_properties).contains_exactly(expected_v5)
-    env.expect.that_dict(targets.cc_v5[_TagsInfo].env).contains_exactly({})
+    env.expect.that_dict(targets.cc_v5[_TagsInfo].env).contains_exactly(_EXCLUSIVE_ENV)
     env.expect.that_int(targets.cc_v5[_TagsInfo].shard_count).equals(1 if is_oss() else 4)
 
     env.expect.that_dict(targets.cc_override[_TagsInfo].exec_properties).contains_exactly(
@@ -1119,14 +1317,18 @@ def _test_rbe_macro_exec_properties_impl(env, targets):
         tpu_4chip = _v5_rbe_exec_properties(pool_4chip) if pool_4chip != None else {}
         override = tpu | {"test.Pool": "custom_pool", "test.mem": "32g"}
         for k, exec_properties, test_env, shard_count in [
-            ("py_v5", tpu, _V5_RBE_ENV, 8),
-            ("py_v5_4chip", tpu_4chip, _V5_4CHIP_RBE_ENV, 1),
+            ("py_v5", tpu, _V5_RBE_ENV | _EXCLUSIVE_ENV, 8),
+            ("py_v5_4chip", tpu_4chip, _V5_4CHIP_RBE_ENV | _EXCLUSIVE_ENV, 4),
+            ("py_v5_4chip_nonexclusive", tpu_4chip, _V5_4CHIP_RBE_ENV, 4),
+            ("py_v5p", {}, _EXCLUSIVE_ENV, 1),
+            ("py_v5_4chip_no_remote", {}, _EXCLUSIVE_ENV, 1),
             ("py_v5_net", tpu | {"test.dockerNetwork": "standard"}, _V5_RBE_ENV, None),
             ("py_override", override, _V5_RBE_ENV | caller_env, None),
             ("py_cpu", {}, {}, None),
+            ("py_cpu_exclusive", {}, _EXCLUSIVE_ENV, 1),
             ("py_multichip", {}, {}, 1),
             ("py_v7", {}, {}, None),
-            ("cc_v5", tpu, _V5_RBE_ENV, 4),
+            ("cc_v5", tpu, _V5_RBE_ENV | _EXCLUSIVE_ENV, 4),
             ("cc_override", override, _V5_RBE_ENV | caller_env, None),
         ]:
             info = getattr(targets, prefix + k)[_TagsInfo]
@@ -1159,6 +1361,24 @@ def _test_rbe_macro_exec_properties(name):
         **common_py_kwargs
     )
     torch_tpu_py_test(
+        name = name + "_py_v5_4chip_nonexclusive",
+        tags = ["requires-tpu-v5lite:4"],
+        shard_count = 12,
+        **common_py_kwargs
+    )
+    torch_tpu_py_test(
+        name = name + "_py_v5p",
+        tags = ["exclusive", "requires-tpu-v5p:4"],
+        shard_count = 4,
+        **common_py_kwargs
+    )
+    torch_tpu_py_test(
+        name = name + "_py_v5_4chip_no_remote",
+        tags = ["exclusive", "no-remote-exec", "requires-tpu-v5lite:4"],
+        shard_count = 4,
+        **common_py_kwargs
+    )
+    torch_tpu_py_test(
         name = name + "_py_v5_net",
         tags = ["requires-net:external", "requires-tpu-v5lite"],
         **common_py_kwargs
@@ -1172,6 +1392,12 @@ def _test_rbe_macro_exec_properties(name):
     )
     torch_tpu_py_test(
         name = name + "_py_cpu",
+        **common_py_kwargs
+    )
+    torch_tpu_py_test(
+        name = name + "_py_cpu_exclusive",
+        tags = ["exclusive"],
+        shard_count = 4,
         **common_py_kwargs
     )
     torch_tpu_py_test(
@@ -1208,9 +1434,13 @@ def _test_rbe_macro_exec_properties(name):
     subject_names = [
         "py_v5",
         "py_v5_4chip",
+        "py_v5_4chip_nonexclusive",
+        "py_v5p",
+        "py_v5_4chip_no_remote",
         "py_v5_net",
         "py_override",
         "py_cpu",
+        "py_cpu_exclusive",
         "py_multichip",
         "py_v7",
         "cc_v5",
@@ -1226,7 +1456,7 @@ def _test_rbe_macro_exec_properties(name):
             # whatever region CI passes on the command line.
             attrs[k] = {
                 "aspects": [tags_aspect],
-                "@config_settings": {rbe_flag: False, region_flag: _DEFAULT_RBE_REGION},
+                "@config_settings": {rbe_flag: False, region_flag: DEFAULT_RBE_REGION},
             }
             for prefix, config_settings in [
                 ("west1_", {rbe_flag: True, region_flag: "us-west1"}),
@@ -1257,6 +1487,7 @@ def build_defs_test_suite(name):
         tests = [
             # go/keep-sorted start
             _test_macro_tags,
+            _test_py_test_exclusive_env,
             _test_py_test_multi_tpu_targets,
             _test_py_test_multi_tpu_targets_existing_fails_on,
             _test_py_test_non_tpu_requires_tags,
@@ -1272,10 +1503,12 @@ def build_defs_test_suite(name):
             # go/keep-sorted start
             _test_build_test_excludes_cpu_tags,
             _test_build_test_excludes_exclusive_tag,
+            _test_build_test_excludes_tpu_resources_tag,
             _test_build_test_excludes_tpu_tags,
             _test_cuda_build_test,
             _test_cuda_nopresubmit,
             _test_get_tpu_version,
+            _test_has_rbe_pool,
             _test_internal_manual_nonightly_oss_tag,
             _test_internal_manual_nopresubmit_oss_tag,
             _test_internal_nobuild_oss,
@@ -1291,6 +1524,7 @@ def build_defs_test_suite(name):
             _test_nopresubmit_nolocal_build_test_tags,
             _test_notap,
             _test_ops_test_build_test,
+            _test_oss_exclusive_non_pooled_test_keeps_exclusive_if_local,
             _test_oss_manual_nonightly_oss_tag,
             _test_oss_manual_nopresubmit_oss_tag,
             _test_oss_nobuild_oss,
@@ -1304,13 +1538,18 @@ def build_defs_test_suite(name):
             _test_oss_presubmit_tpu_generation_implicit,
             _test_oss_presubmit_tpu_generation_implicit_default_v5,
             _test_oss_presubmit_tpu_generation_implicit_v6,
+            _test_oss_rbe_pooled_tpu_test_drops_exclusive_tags,
+            _test_oss_tpu_resources_tag,
+            _test_pool_table_errors,
             _test_rbe_internal_test_gets_nothing,
             _test_rbe_oss_network_tag_sets_docker_network,
             _test_rbe_oss_v5_4chip_test_gets_pool,
             _test_rbe_oss_v5_test_gets_pool,
+            _test_rbe_shard_count_capped_per_pool,
             _test_rbe_test_without_pool_gets_nothing,
             _test_rbe_unknown_region_gets_nothing,
             _test_shard_count_clamping,
+            _test_tpu_resources_tag_only_on_oss_tpu_tests,
             _test_tpu_tags,
             # go/keep-sorted end
         ],

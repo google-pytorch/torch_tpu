@@ -23,8 +23,13 @@ load(
     "use_pywrap_rules",
 )
 load("//bazel:supported_python_versions.bzl", "DEFAULT_PYTHON_VERSION", "SUPPORTED_PYTHON_VERSIONS")
-load("//build_files:rbe.bzl", "add_rbe_exec_properties", "select_rbe_shard_count")
-load("//build_files:tpu_tags.bzl", "get_tpu_chip_count", "get_tpu_generation")
+load("//build_files:rbe.bzl", "add_rbe_exec_properties", "has_rbe_pool", "select_rbe_shard_count")
+load(
+    "//build_files:tpu_tags.bzl",
+    "get_tpu_chip_count",
+    "get_tpu_generation",
+    "required_tpu_chip_count",
+)
 load("//shims/build_cleaner:build_defs.bzl", "register_extension_info")
 load("//shims/build_files:build_defs.bzl", "process_accelerator_tags")
 load("//shims/build_files:torch_version.bzl", "is_backend_dep", "reset_torch_config")
@@ -74,6 +79,18 @@ OSS_TPU_RUNNER_CHIPS = {
     "v7": 4,
 }
 
+# What an exclusive OSS TPU test asks for in its `resources:tpu` tag. It locks
+# every chip on its runner, so it asks for the biggest runner. On a smaller
+# runner (e.g. 4-chip v7), Bazel still starts it once no other TPU test holds a
+# chip as long as --allow_one_action_on_resource_unavailable is enabled (set on
+# ci_tpu_v7 in oss/.bazelrc so a future default flip in b/405364605 won't break
+# it).
+_OSS_EXCLUSIVE_TEST_TPU_RESOURCES = max(OSS_TPU_RUNNER_CHIPS.values())
+
+# Env for exclusive tests: parallel_accelerator_execute.sh gives a test every
+# chip only when this is set.
+_EXCLUSIVE_TEST_ENV = {"TORCH_TPU_EXCLUSIVE_TEST": "1"}
+
 # Environment variables for `*_test_cov` targets that collect error coverage.
 # Disables addr2line C++ stack trace symbolization to avoid symbolizer overhead
 # and multiprocess hangs while still capturing C++ source locations. Also
@@ -93,10 +110,10 @@ def _clamp_shard_count(is_oss, tags, shard_count):
 
     In OSS CI, all test shards execute locally on a single runner VM rather than
     across independent Forge hosts:
-    - When `"exclusive"` is in `tags`, Bazel schedules every shard strictly
-      sequentially (concurrency = 1) and `parallel_accelerator_execute.sh` locks
-      all TPU chips on the runner, so `shard_count` is clamped to 1 to avoid
-      paying per-shard startup/teardown overhead N times serially.
+    - When `"exclusive"` is in `tags`, every shard needs the whole runner (for
+      TPU tests, `parallel_accelerator_execute.sh` locks all chips), so shards
+      run one at a time and `shard_count` is clamped to 1 to avoid paying
+      per-shard startup/teardown overhead N times serially.
     - When a multi-chip tag (`requires-tpu-<version>:<chips>`) is present,
       `shard_count` is clamped to `max(1, runner_chips // required_chips)`.
     In internal Google3 builds (`is_oss = False`), `shard_count` is left
@@ -612,18 +629,27 @@ def _check_and_adjust_test_tags(
 
     # Bazel forces exclusive tests to run locally, which keeps them off RBE.
     # exclusive-if-local drops that, so every OSS exclusive test (CPU ones too)
-    # can run on RBE, but Bazel still runs these tests one at a time there.
-    # TODO: b/567928058 - Drop the tag for tests with an RBE pool so they run
-    # in parallel.
-    # torch_tpu_py_test sets TORCH_TPU_EXCLUSIVE_TEST from the caller's tags,
-    # so it still sees "exclusive".
-    # One remove() is enough: no target repeats "exclusive", and a leftover copy
-    # would only keep that test local. Nothing writes exclusive-if-local by
-    # hand, so there's no check for it.
-    if is_oss and "exclusive" in tags:
+    # can run on RBE, but OSS Bazel still runs these tests one at a time there.
+    # So TPU tests that run on an RBE pool get neither tag, and their
+    # resources:tpu tag below keeps them from sharing chips on local runs. CPU
+    # tests keep it, since nothing else keeps them apart on local runs.
+    # torch_tpu_py_test and torch_tpu_cc_test set TORCH_TPU_EXCLUSIVE_TEST from
+    # the caller's tags, so they still see "exclusive".
+    is_exclusive = "exclusive" in tags
+    if is_oss and is_exclusive:
         tags.remove("exclusive")
-        tags.append("exclusive-if-local")
+        if tpu_generation == None or not has_rbe_pool(tags, tpu_generation):
+            tags.append("exclusive-if-local")
 
+    # .bazelrc sets --local_resources=tpu to the runner's chip count, so Bazel
+    # only starts a local TPU test when its chips are free. Remote runs ignore
+    # the tag.
+    # parallel_accelerator_execute.sh gives a non-exclusive test one chip, so
+    # tpu:<chips> over-reserves for a multi-chip test that isn't exclusive.
+    # That's safe, and it matches the hardware the test asks for.
+    if is_oss and tpu_generation != None:
+        tpu_resources = _OSS_EXCLUSIVE_TEST_TPU_RESOURCES if is_exclusive else required_tpu_chip_count(tags)
+        tags.append("resources:tpu:%d" % tpu_resources)
     process_accelerator_tags(tags)
     _sort_inplace(tags)
 
@@ -803,7 +829,15 @@ def torch_tpu_cc_test(
         shard_count = raw_shard_count,
     )
     if result.shard_count != None:
-        kwargs["shard_count"] = select_rbe_shard_count(raw_shard_count, result.shard_count, effective_tags)
+        kwargs["shard_count"] = select_rbe_shard_count(
+            raw_shard_count,
+            result.shard_count,
+            effective_tags,
+            result.tpu_generation,
+        )
+
+    if "exclusive" in tags:
+        kwargs["env"] = (kwargs.get("env") or {}) | _EXCLUSIVE_TEST_ENV
 
     if requires_libtpu == None:
         # requires-tpu is a generic tag automatically applied whenever at least
@@ -1120,10 +1154,12 @@ def torch_tpu_py_test(
     # //src/torch_tpu dependency and automatic environment setup.
     if is_wheel_test:
         test_env = existing_env or {}
+        if "exclusive" in tags:
+            test_env = test_env | _EXCLUSIVE_TEST_ENV
     else:
         existing_env = dict(existing_env) if existing_env else {}
         if "exclusive" in tags:
-            existing_env["TORCH_TPU_EXCLUSIVE_TEST"] = "1"
+            existing_env.update(_EXCLUSIVE_TEST_ENV)
 
         # Opt-in to autoloading on a per-test basis
         if autoload:
@@ -1359,7 +1395,12 @@ def torch_tpu_py_test(
 
         target_kwargs = dict(kwargs)
         if result.shard_count != None:
-            target_kwargs["shard_count"] = select_rbe_shard_count(raw_shard_count, result.shard_count, target_tags)
+            target_kwargs["shard_count"] = select_rbe_shard_count(
+                raw_shard_count,
+                result.shard_count,
+                target_tags,
+                result.tpu_generation,
+            )
         target_kwargs["env"] = test_env
         add_rbe_exec_properties(target_kwargs, target_tags, result.tpu_generation)
 
