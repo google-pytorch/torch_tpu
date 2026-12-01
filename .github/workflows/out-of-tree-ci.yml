@@ -237,8 +237,11 @@ jobs:
               echo "::error::Missing client_payload.delivery_id on repository_dispatch."
               exit 1
             fi
-            CRCR_EVENT_TYPE="${EVENT_ACTION}"
-            DELIVERY_ID="${DISPATCH_DELIVERY_ID}"
+            # Leave `delivery-id` and `event-type` empty on `repository_dispatch`
+            # so `cross-repo-ci-relay-callback` reads `client_payload` instead
+            # of entering self-report (`nightly`/`periodic`/`release`) mode.
+            CRCR_EVENT_TYPE=""
+            DELIVERY_ID=""
             SHOULD_REPORT_CRCR="true"
           elif [ "${EVENT_NAME}" = "schedule" ] || { [ "${EVENT_NAME}" = "workflow_dispatch" ] && [ "${REF_NAME}" = "main" ] && [ "${EFFECTIVE_SCOPE}" = "all" ]; }; then
             CRCR_EVENT_TYPE="nightly"
@@ -250,7 +253,7 @@ jobs:
             SHOULD_REPORT_CRCR="false"
           fi
 
-          echo "[INFO] Resolved wheel torch==${WHEEL_VERSION} (wheel_sha=${WHEEL_SHA}, diff_base_sha=${DIFF_BASE_SHA:-none}, target_sha=${PYTORCH_SHA}, scope=${EFFECTIVE_SCOPE}, event_type=${CRCR_EVENT_TYPE}, report_crcr=${SHOULD_REPORT_CRCR})"
+          echo "[INFO] Resolved wheel torch==${WHEEL_VERSION} (wheel_sha=${WHEEL_SHA}, diff_base_sha=${DIFF_BASE_SHA:-none}, target_sha=${PYTORCH_SHA}, scope=${EFFECTIVE_SCOPE}, event_type=${CRCR_EVENT_TYPE:-client_payload}, report_crcr=${SHOULD_REPORT_CRCR})"
           {
             echo "python_version=${PYTHON_VERSION}"
             echo "torch_pip_spec=torch==${WHEEL_VERSION}"
@@ -273,8 +276,6 @@ jobs:
           status: completed
           conclusion: failure
           job-name: "Resolve upstream PyTorch nightly wheel and SHA"
-          delivery-id: ${{ github.event.client_payload.delivery_id }}
-          event-type: ${{ github.event.action }}
 
   compute_impacted:
     needs: resolve_sha
