@@ -58,9 +58,24 @@ class ActiveGraphCapture {
 
   void ClearWithLock(const absl::FunctionRef<void()> clear_streams)
       ABSL_LOCKS_EXCLUDED(mu_) {
+    std::optional<uint64_t> cleared_id;
+    void (*on_clear_hook)(std::optional<uint64_t>) = nullptr;
+    {
+      absl::MutexLock lock(mu_);
+      cleared_id = capture_id_;
+      on_clear_hook = on_clear_hook_;
+      clear_streams();
+      ClearLocked();
+    }
+    if (on_clear_hook != nullptr) {
+      on_clear_hook(cleared_id);
+    }
+  }
+
+  void RegisterClearHook(void (*const hook)(std::optional<uint64_t>))
+      ABSL_LOCKS_EXCLUDED(mu_) {
     absl::MutexLock lock(mu_);
-    clear_streams();
-    ClearLocked();
+    on_clear_hook_ = hook;
   }
 
   void End() ABSL_LOCKS_EXCLUDED(mu_) {
@@ -119,6 +134,8 @@ class ActiveGraphCapture {
   std::optional<uint64_t> capture_id_ ABSL_GUARDED_BY(mu_);
   uint64_t next_capture_id_ ABSL_GUARDED_BY(mu_) = 0;
   absl::Status capture_error_ ABSL_GUARDED_BY(mu_);
+  void (*on_clear_hook_)(std::optional<uint64_t>)
+      ABSL_GUARDED_BY(mu_) = nullptr;
 };
 
 ActiveGraphCapture& GetActiveGraphCapture() {
@@ -139,6 +156,11 @@ std::optional<uint64_t> TryBeginActiveGraphCaptureWithLock(
 void ClearActiveGraphCaptureWithLock(
     const absl::FunctionRef<void()> clear_streams) {
   GetActiveGraphCapture().ClearWithLock(clear_streams);
+}
+
+void RegisterGraphCaptureClearHook(
+    void (*const hook)(std::optional<uint64_t>)) {
+  GetActiveGraphCapture().RegisterClearHook(hook);
 }
 
 }  // namespace internal

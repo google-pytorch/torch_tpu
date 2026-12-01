@@ -272,14 +272,13 @@ absl::StatusOr<at::Tensor> CreateScalarFilledTensor(
     std::string_view op_name_str, OpParamCacheKeys param_keys) {
   ValidateFactoryOptions(out_dtype, layout_opt, device_opt, pin_memory_opt,
                          op_name_str);
-  TT_RET_CHECK(out_dtype != at::ScalarType::ComplexDouble,
-               error::kPythonNotImplementedError)
-      << ToString(at::ScalarType::ComplexDouble) << " dtype is not supported";
   TT_ASSIGN_OR_RETURN(  // ERROR_COV_INFEASIBLE=all dtypes are supported.
       const mlir::ElementType out_mlir_element_type,
       ConvertTo<mlir::ElementType>(out_dtype));
   TT_RETURN_IF_ERROR(  // ERROR_COV_INFEASIBLE=errors inside are covered.
       ValidateTensorByteSize(size, out_mlir_element_type));
+  // TODO(cbasile): Reject complex fill values for real `out_dtype` in eager
+  // mode to match CUDA instead of truncating the imaginary part in MakeBuffer.
   TT_ASSIGN_OR_RETURN(  // ERROR_COV_INFEASIBLE=errors inside are covered.
       at::Tensor fill_value_tensor, promoted_fill_value.GetTensor(out_dtype));
 
