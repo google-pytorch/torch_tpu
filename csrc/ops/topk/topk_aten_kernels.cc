@@ -56,8 +56,7 @@ std::tuple<at::Tensor&, at::Tensor&> AtenTopKValues(
         TT_ASSIGN_OR_THROW(const int64_t wrapped_dim,
                            SafeWrapDim(dim, self.dim()));
 
-        const int64_t slice_size =
-            self.dim() == 0 ? 1 : self.size(wrapped_dim);
+        const int64_t slice_size = self.dim() == 0 ? 1 : self.size(wrapped_dim);
         TT_CHECK_THROW(k >= 0 && k <= slice_size, error::kInvalidArgument)
             << "selected index k out of range";
 
