@@ -100,7 +100,7 @@ def torch_test_target(test_module: str) -> str:
   name = "_".join([*dirs, basename.removeprefix("test_"), "test"])
 
   notap = (
-      '    notap = "b/563402379",  # NOTAP_OK=torch tests\n'
+      '    notap = "b/563402379",\n'
       if test_module in torch_test_module_utils.DISABLED_TEST_MODULES
       else ""
   )

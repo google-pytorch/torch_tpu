@@ -97,7 +97,7 @@ class GenTorchTestsTest(unittest.TestCase):
     expected = textwrap.dedent("""\
         torch_tpu_torch_test(
             name = "binary_ufuncs_test",
-            notap = "b/563402379",  # NOTAP_OK=torch tests
+            notap = "b/563402379",
             shard_count = 8,
             torch_test_module = "test_binary_ufuncs",
         )""")

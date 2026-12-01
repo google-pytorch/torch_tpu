@@ -75,7 +75,7 @@ torch_tpu_torch_test(
 
 torch_tpu_torch_test(
     name = "complex_tensor_complex_tensor_test",
-    notap = "b/563402379",  # NOTAP_OK=torch tests
+    notap = "b/563402379",
     torch_test_module = "complex_tensor/test_complex_tensor",
 )
 
@@ -96,7 +96,7 @@ torch_tpu_torch_test(
 
 torch_tpu_torch_test(
     name = "distributed_fsdp_fsdp_apply_test",
-    notap = "b/563402379",  # NOTAP_OK=torch tests
+    notap = "b/563402379",
     torch_test_module = "distributed/fsdp/test_fsdp_apply",
 )
 
@@ -107,43 +107,43 @@ torch_tpu_torch_test(
 
 torch_tpu_torch_test(
     name = "distributed_fsdp_fsdp_checkpoint_test",
-    notap = "b/563402379",  # NOTAP_OK=torch tests
+    notap = "b/563402379",
     torch_test_module = "distributed/fsdp/test_fsdp_checkpoint",
 )
 
 torch_tpu_torch_test(
     name = "distributed_fsdp_fsdp_clip_grad_norm_test",
-    notap = "b/563402379",  # NOTAP_OK=torch tests
+    notap = "b/563402379",
     torch_test_module = "distributed/fsdp/test_fsdp_clip_grad_norm",
 )
 
 torch_tpu_torch_test(
     name = "distributed_fsdp_fsdp_comm_test",
-    notap = "b/563402379",  # NOTAP_OK=torch tests
+    notap = "b/563402379",
     torch_test_module = "distributed/fsdp/test_fsdp_comm",
 )
 
 torch_tpu_torch_test(
     name = "distributed_fsdp_fsdp_core_test",
-    notap = "b/563402379",  # NOTAP_OK=torch tests
+    notap = "b/563402379",
     torch_test_module = "distributed/fsdp/test_fsdp_core",
 )
 
 torch_tpu_torch_test(
     name = "distributed_fsdp_fsdp_dtensor_state_dict_test",
-    notap = "b/563402379",  # NOTAP_OK=torch tests
+    notap = "b/563402379",
     torch_test_module = "distributed/fsdp/test_fsdp_dtensor_state_dict",
 )
 
 torch_tpu_torch_test(
     name = "distributed_fsdp_fsdp_exec_order_test",
-    notap = "b/563402379",  # NOTAP_OK=torch tests
+    notap = "b/563402379",
     torch_test_module = "distributed/fsdp/test_fsdp_exec_order",
 )
 
 torch_tpu_torch_test(
     name = "distributed_fsdp_fsdp_fine_tune_test",
-    notap = "b/563402379",  # NOTAP_OK=torch tests
+    notap = "b/563402379",
     torch_test_module = "distributed/fsdp/test_fsdp_fine_tune",
 )
 
@@ -154,49 +154,49 @@ torch_tpu_torch_test(
 
 torch_tpu_torch_test(
     name = "distributed_fsdp_fsdp_input_test",
-    notap = "b/563402379",  # NOTAP_OK=torch tests
+    notap = "b/563402379",
     torch_test_module = "distributed/fsdp/test_fsdp_input",
 )
 
 torch_tpu_torch_test(
     name = "distributed_fsdp_fsdp_multiple_forward_test",
-    notap = "b/563402379",  # NOTAP_OK=torch tests
+    notap = "b/563402379",
     torch_test_module = "distributed/fsdp/test_fsdp_multiple_forward",
 )
 
 torch_tpu_torch_test(
     name = "distributed_fsdp_fsdp_multiple_wrapping_test",
-    notap = "b/563402379",  # NOTAP_OK=torch tests
+    notap = "b/563402379",
     torch_test_module = "distributed/fsdp/test_fsdp_multiple_wrapping",
 )
 
 torch_tpu_torch_test(
     name = "distributed_fsdp_fsdp_overlap_test",
-    notap = "b/563402379",  # NOTAP_OK=torch tests
+    notap = "b/563402379",
     torch_test_module = "distributed/fsdp/test_fsdp_overlap",
 )
 
 torch_tpu_torch_test(
     name = "distributed_fsdp_fsdp_pure_fp16_test",
-    notap = "b/563402379",  # NOTAP_OK=torch tests
+    notap = "b/563402379",
     torch_test_module = "distributed/fsdp/test_fsdp_pure_fp16",
 )
 
 torch_tpu_torch_test(
     name = "distributed_fsdp_fsdp_traversal_test",
-    notap = "b/563402379",  # NOTAP_OK=torch tests
+    notap = "b/563402379",
     torch_test_module = "distributed/fsdp/test_fsdp_traversal",
 )
 
 torch_tpu_torch_test(
     name = "distributed_fsdp_fsdp_uneven_test",
-    notap = "b/563402379",  # NOTAP_OK=torch tests
+    notap = "b/563402379",
     torch_test_module = "distributed/fsdp/test_fsdp_uneven",
 )
 
 torch_tpu_torch_test(
     name = "distributed_fsdp_hsdp_dtensor_state_dict_test",
-    notap = "b/563402379",  # NOTAP_OK=torch tests
+    notap = "b/563402379",
     torch_test_module = "distributed/fsdp/test_hsdp_dtensor_state_dict",
 )
 
@@ -232,13 +232,13 @@ torch_tpu_torch_test(
 
 torch_tpu_torch_test(
     name = "distributed_tensor_dtensor_ops_test",
-    notap = "b/563402379",  # NOTAP_OK=torch tests
+    notap = "b/563402379",
     torch_test_module = "distributed/tensor/test_dtensor_ops",
 )
 
 torch_tpu_torch_test(
     name = "distributed_backends_test",
-    notap = "b/563402379",  # NOTAP_OK=torch tests
+    notap = "b/563402379",
     torch_test_module = "distributed/test_backends",
 )
 
@@ -254,13 +254,13 @@ torch_tpu_torch_test(
 
 torch_tpu_torch_test(
     name = "distributed_functional_api_test",
-    notap = "b/563402379",  # NOTAP_OK=torch tests
+    notap = "b/563402379",
     torch_test_module = "distributed/test_functional_api",
 )
 
 torch_tpu_torch_test(
     name = "distributed_functional_differentials_test",
-    notap = "b/563402379",  # NOTAP_OK=torch tests
+    notap = "b/563402379",
     torch_test_module = "distributed/test_functional_differentials",
 )
 
@@ -286,7 +286,7 @@ torch_tpu_torch_test(
 
 torch_tpu_torch_test(
     name = "distributions_distributions_test",
-    notap = "b/563402379",  # NOTAP_OK=torch tests
+    notap = "b/563402379",
     torch_test_module = "distributions/test_distributions",
 )
 
@@ -302,7 +302,7 @@ torch_tpu_torch_test(
 
 torch_tpu_torch_test(
     name = "dynamo_aot_autograd_test",
-    notap = "b/563402379",  # NOTAP_OK=torch tests
+    notap = "b/563402379",
     torch_test_module = "dynamo/test_aot_autograd",
 )
 
@@ -328,13 +328,13 @@ torch_tpu_torch_test(
 
 torch_tpu_torch_test(
     name = "dynamo_dynamo_decompositions_test",
-    notap = "b/563402379",  # NOTAP_OK=torch tests
+    notap = "b/563402379",
     torch_test_module = "dynamo/test_dynamo_decompositions",
 )
 
 torch_tpu_torch_test(
     name = "dynamo_dynamo_ops_test",
-    notap = "b/563402379",  # NOTAP_OK=torch tests
+    notap = "b/563402379",
     torch_test_module = "dynamo/test_dynamo_ops",
 )
 
@@ -466,13 +466,13 @@ torch_tpu_torch_test(
 
 torch_tpu_torch_test(
     name = "export_hop_test",
-    notap = "b/563402379",  # NOTAP_OK=torch tests
+    notap = "b/563402379",
     torch_test_module = "export/test_hop",
 )
 
 torch_tpu_torch_test(
     name = "export_opinfo_schema_test",
-    notap = "b/563402379",  # NOTAP_OK=torch tests
+    notap = "b/563402379",
     torch_test_module = "export/test_opinfo_schema",
 )
 
@@ -488,7 +488,7 @@ torch_tpu_torch_test(
 
 torch_tpu_torch_test(
     name = "export_torchbind_test",
-    notap = "b/563402379",  # NOTAP_OK=torch tests
+    notap = "b/563402379",
     torch_test_module = "export/test_torchbind",
 )
 
@@ -509,7 +509,7 @@ torch_tpu_torch_test(
 
 torch_tpu_torch_test(
     name = "functorch_control_flow_test",
-    notap = "b/563402379",  # NOTAP_OK=torch tests
+    notap = "b/563402379",
     torch_test_module = "functorch/test_control_flow",
 )
 
@@ -531,13 +531,13 @@ torch_tpu_torch_test(
 
 torch_tpu_torch_test(
     name = "functorch_ops_test",
-    notap = "b/563402379",  # NOTAP_OK=torch tests
+    notap = "b/563402379",
     torch_test_module = "functorch/test_ops",
 )
 
 torch_tpu_torch_test(
     name = "functorch_vmap_test",
-    notap = "b/563402379",  # NOTAP_OK=torch tests
+    notap = "b/563402379",
     torch_test_module = "functorch/test_vmap",
 )
 
@@ -548,13 +548,13 @@ torch_tpu_torch_test(
 
 torch_tpu_torch_test(
     name = "higher_order_ops_print_test",
-    notap = "b/563402379",  # NOTAP_OK=torch tests
+    notap = "b/563402379",
     torch_test_module = "higher_order_ops/test_print",
 )
 
 torch_tpu_torch_test(
     name = "higher_order_ops_with_effects_test",
-    notap = "b/563402379",  # NOTAP_OK=torch tests
+    notap = "b/563402379",
     torch_test_module = "higher_order_ops/test_with_effects",
 )
 
@@ -565,38 +565,38 @@ torch_tpu_torch_test(
 
 torch_tpu_torch_test(
     name = "inductor_compiled_autograd_test",
-    notap = "b/563402379",  # NOTAP_OK=torch tests
+    notap = "b/563402379",
     torch_test_module = "inductor/test_compiled_autograd",
 )
 
 torch_tpu_torch_test(
     name = "inductor_compiled_optimizers_test",
-    notap = "b/563402379",  # NOTAP_OK=torch tests
+    notap = "b/563402379",
     shard_count = 8,
     torch_test_module = "inductor/test_compiled_optimizers",
 )
 
 torch_tpu_torch_test(
     name = "inductor_custom_lowering_test",
-    notap = "b/563402379",  # NOTAP_OK=torch tests
+    notap = "b/563402379",
     torch_test_module = "inductor/test_custom_lowering",
 )
 
 torch_tpu_torch_test(
     name = "inductor_debug_trace_test",
-    notap = "b/563402379",  # NOTAP_OK=torch tests
+    notap = "b/563402379",
     torch_test_module = "inductor/test_debug_trace",
 )
 
 torch_tpu_torch_test(
     name = "inductor_decompose_mem_bound_mm_test",
-    notap = "b/563402379",  # NOTAP_OK=torch tests
+    notap = "b/563402379",
     torch_test_module = "inductor/test_decompose_mem_bound_mm",
 )
 
 torch_tpu_torch_test(
     name = "inductor_device_assert_test",
-    notap = "b/563402379",  # NOTAP_OK=torch tests
+    notap = "b/563402379",
     torch_test_module = "inductor/test_device_assert",
 )
 
@@ -607,13 +607,13 @@ torch_tpu_torch_test(
 
 torch_tpu_torch_test(
     name = "inductor_flex_decoding_test",
-    notap = "b/563402379",  # NOTAP_OK=torch tests
+    notap = "b/563402379",
     torch_test_module = "inductor/test_flex_decoding",
 )
 
 torch_tpu_torch_test(
     name = "inductor_fp8_test",
-    notap = "b/563402379",  # NOTAP_OK=torch tests
+    notap = "b/563402379",
     torch_test_module = "inductor/test_fp8",
 )
 
@@ -624,7 +624,7 @@ torch_tpu_torch_test(
 
 torch_tpu_torch_test(
     name = "inductor_inductor_scheduler_test",
-    notap = "b/563402379",  # NOTAP_OK=torch tests
+    notap = "b/563402379",
     torch_test_module = "inductor/test_inductor_scheduler",
 )
 
@@ -655,7 +655,7 @@ torch_tpu_torch_test(
 
 torch_tpu_torch_test(
     name = "inductor_torchbind_test",
-    notap = "b/563402379",  # NOTAP_OK=torch tests
+    notap = "b/563402379",
     torch_test_module = "inductor/test_torchbind",
 )
 
@@ -666,7 +666,7 @@ torch_tpu_torch_test(
 
 torch_tpu_torch_test(
     name = "inductor_torchinductor_opinfo_test",
-    notap = "b/563402379",  # NOTAP_OK=torch tests
+    notap = "b/563402379",
     shard_count = 16,
     torch_test_module = "inductor/test_torchinductor_opinfo",
 )
@@ -679,7 +679,7 @@ torch_tpu_torch_test(
 
 torch_tpu_torch_test(
     name = "inductor_unbacked_symints_test",
-    notap = "b/563402379",  # NOTAP_OK=torch tests
+    notap = "b/563402379",
     torch_test_module = "inductor/test_unbacked_symints",
 )
 
@@ -690,7 +690,7 @@ torch_tpu_torch_test(
 
 torch_tpu_torch_test(
     name = "lazy_ts_opinfo_test",
-    notap = "b/563402379",  # NOTAP_OK=torch tests
+    notap = "b/563402379",
     torch_test_module = "lazy/test_ts_opinfo",
 )
 
@@ -754,13 +754,13 @@ torch_tpu_torch_test(
 
 torch_tpu_torch_test(
     name = "profiler_kineto_registration_test",
-    notap = "b/563402379",  # NOTAP_OK=torch tests
+    notap = "b/563402379",
     torch_test_module = "profiler/test_kineto_registration",
 )
 
 torch_tpu_torch_test(
     name = "profiler_memory_profiler_test",
-    notap = "b/563402379",  # NOTAP_OK=torch tests
+    notap = "b/563402379",
     torch_test_module = "profiler/test_memory_profiler",
 )
 
@@ -772,13 +772,13 @@ torch_tpu_torch_test(
 
 torch_tpu_torch_test(
     name = "profiler_profiler_tree_test",
-    notap = "b/563402379",  # NOTAP_OK=torch tests
+    notap = "b/563402379",
     torch_test_module = "profiler/test_profiler_tree",
 )
 
 torch_tpu_torch_test(
     name = "python_native_tensor_utils_test",
-    notap = "b/563402379",  # NOTAP_OK=torch tests
+    notap = "b/563402379",
     torch_test_module = "python_native/test_tensor_utils",
 )
 
@@ -815,7 +815,7 @@ torch_tpu_torch_test(
 
 torch_tpu_torch_test(
     name = "binary_ufuncs_test",
-    notap = "b/563402379",  # NOTAP_OK=torch tests
+    notap = "b/563402379",
     shard_count = 8,
     torch_test_module = "test_binary_ufuncs",
 )
@@ -837,7 +837,7 @@ torch_tpu_torch_test(
 
 torch_tpu_torch_test(
     name = "complex_test",
-    notap = "b/563402379",  # NOTAP_OK=torch tests
+    notap = "b/563402379",
     torch_test_module = "test_complex",
 )
 
@@ -858,7 +858,7 @@ torch_tpu_torch_test(
 
 torch_tpu_torch_test(
     name = "decomp_test",
-    notap = "b/563402379",  # NOTAP_OK=torch tests
+    notap = "b/563402379",
     shard_count = 50,
     torch_test_module = "test_decomp",
 )
@@ -886,7 +886,7 @@ torch_tpu_torch_test(
 
 torch_tpu_torch_test(
     name = "foreach_test",
-    notap = "b/563402379",  # NOTAP_OK=torch tests
+    notap = "b/563402379",
     shard_count = 4,
     torch_test_module = "test_foreach",
 )
@@ -904,20 +904,20 @@ torch_tpu_torch_test(
 
 torch_tpu_torch_test(
     name = "linalg_test",
-    notap = "b/563402379",  # NOTAP_OK=torch tests
+    notap = "b/563402379",
     shard_count = 4,
     torch_test_module = "test_linalg",
 )
 
 torch_tpu_torch_test(
     name = "masked_test",
-    notap = "b/563402379",  # NOTAP_OK=torch tests
+    notap = "b/563402379",
     torch_test_module = "test_masked",
 )
 
 torch_tpu_torch_test(
     name = "maskedtensor_test",
-    notap = "b/563402379",  # NOTAP_OK=torch tests
+    notap = "b/563402379",
     torch_test_module = "test_maskedtensor",
 )
 
@@ -928,21 +928,21 @@ torch_tpu_torch_test(
 
 torch_tpu_torch_test(
     name = "meta_test",
-    notap = "b/563402379",  # NOTAP_OK=torch tests
+    notap = "b/563402379",
     shard_count = 30,
     torch_test_module = "test_meta",
 )
 
 torch_tpu_torch_test(
     name = "modules_test",
-    notap = "b/563402379",  # NOTAP_OK=torch tests
+    notap = "b/563402379",
     shard_count = 2,
     torch_test_module = "test_modules",
 )
 
 torch_tpu_torch_test(
     name = "multiprocessing_test",
-    notap = "b/563402379",  # NOTAP_OK=torch tests
+    notap = "b/563402379",
     torch_test_module = "test_multiprocessing",
 )
 
@@ -953,7 +953,7 @@ torch_tpu_torch_test(
 
 torch_tpu_torch_test(
     name = "nestedtensor_test",
-    notap = "b/563402379",  # NOTAP_OK=torch tests
+    notap = "b/563402379",
     shard_count = 5,
     torch_test_module = "test_nestedtensor",
 )
@@ -976,21 +976,21 @@ torch_tpu_torch_test(
 
 torch_tpu_torch_test(
     name = "ops_test",
-    notap = "b/563402379",  # NOTAP_OK=torch tests
+    notap = "b/563402379",
     shard_count = 50,
     torch_test_module = "test_ops",
 )
 
 torch_tpu_torch_test(
     name = "ops_fwd_gradients_test",
-    notap = "b/563402379",  # NOTAP_OK=torch tests
+    notap = "b/563402379",
     shard_count = 5,
     torch_test_module = "test_ops_fwd_gradients",
 )
 
 torch_tpu_torch_test(
     name = "ops_gradients_test",
-    notap = "b/563402379",  # NOTAP_OK=torch tests
+    notap = "b/563402379",
     shard_count = 20,
     torch_test_module = "test_ops_gradients",
 )
@@ -1008,7 +1008,7 @@ torch_tpu_torch_test(
 
 torch_tpu_torch_test(
     name = "overrides_test",
-    notap = "b/563402379",  # NOTAP_OK=torch tests
+    notap = "b/563402379",
     shard_count = 15,
     torch_test_module = "test_overrides",
 )
@@ -1035,7 +1035,7 @@ torch_tpu_torch_test(
 
 torch_tpu_torch_test(
     name = "reductions_test",
-    notap = "b/563402379",  # NOTAP_OK=torch tests
+    notap = "b/563402379",
     shard_count = 2,
     torch_test_module = "test_reductions",
 )
@@ -1047,20 +1047,20 @@ torch_tpu_torch_test(
 
 torch_tpu_torch_test(
     name = "scatter_gather_ops_test",
-    notap = "b/563402379",  # NOTAP_OK=torch tests
+    notap = "b/563402379",
     shard_count = 8,
     torch_test_module = "test_scatter_gather_ops",
 )
 
 torch_tpu_torch_test(
     name = "schema_check_test",
-    notap = "b/563402379",  # NOTAP_OK=torch tests
+    notap = "b/563402379",
     torch_test_module = "test_schema_check",
 )
 
 torch_tpu_torch_test(
     name = "segment_reductions_test",
-    notap = "b/563402379",  # NOTAP_OK=torch tests
+    notap = "b/563402379",
     torch_test_module = "test_segment_reductions",
 )
 
@@ -1083,13 +1083,13 @@ torch_tpu_torch_test(
 
 torch_tpu_torch_test(
     name = "sparse_test",
-    notap = "b/563402379",  # NOTAP_OK=torch tests
+    notap = "b/563402379",
     torch_test_module = "test_sparse",
 )
 
 torch_tpu_torch_test(
     name = "sparse_csr_test",
-    notap = "b/563402379",  # NOTAP_OK=torch tests
+    notap = "b/563402379",
     torch_test_module = "test_sparse_csr",
 )
 
@@ -1100,7 +1100,7 @@ torch_tpu_torch_test(
 
 torch_tpu_torch_test(
     name = "spectral_ops_test",
-    notap = "b/563402379",  # NOTAP_OK=torch tests
+    notap = "b/563402379",
     torch_test_module = "test_spectral_ops",
 )
 
@@ -1111,13 +1111,13 @@ torch_tpu_torch_test(
 
 torch_tpu_torch_test(
     name = "stateless_rng_test",
-    notap = "b/563402379",  # NOTAP_OK=torch tests
+    notap = "b/563402379",
     torch_test_module = "test_stateless_rng",
 )
 
 torch_tpu_torch_test(
     name = "stream_test",
-    notap = "b/563402379",  # NOTAP_OK=torch tests
+    notap = "b/563402379",
     torch_test_module = "test_stream",
 )
 
@@ -1128,7 +1128,7 @@ torch_tpu_torch_test(
 
 torch_tpu_torch_test(
     name = "tensor_creation_ops_test",
-    notap = "b/563402379",  # NOTAP_OK=torch tests
+    notap = "b/563402379",
     shard_count = 8,
     torch_test_module = "test_tensor_creation_ops",
 )
@@ -1168,7 +1168,7 @@ torch_tpu_torch_test(
 
 torch_tpu_torch_test(
     name = "unary_ufuncs_test",
-    notap = "b/563402379",  # NOTAP_OK=torch tests
+    notap = "b/563402379",
     shard_count = 50,
     torch_test_module = "test_unary_ufuncs",
 )
