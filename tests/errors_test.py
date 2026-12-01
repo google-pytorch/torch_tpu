@@ -5128,6 +5128,50 @@ class TpuVsGpuErrorTest(et.ErrorTestBase):
     ):
       torch.nn.functional.max_unpool2d(pooled, indices, (0, 4))
 
+  def test_max_unpool2d_output_size_wrong_length(self):
+    pooled = torch.zeros((1, 1, 2, 2), device=et.device())
+    indices = torch.zeros((1, 1, 2, 2), device=et.device(), dtype=torch.int64)
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""max_unpool2d(): expected output_size to have 2 elements, got 3""",
+        gpu="""There should be exactly two elements (height, width) in output_size, but got 3 elements.""",
+    ):
+      torch.ops.aten.max_unpool2d(pooled, indices, [4, 4, 4])
+
+  def test_max_unpool2d_negative_output_size(self):
+    pooled = torch.zeros((1, 1, 2, 2), device=et.device())
+    indices = torch.zeros((1, 1, 2, 2), device=et.device(), dtype=torch.int64)
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""max_unpool2d(): expected output_size elements to be non-negative, got [-1, 4]""",
+        gpu="""max_unpooling2d(): output_size must contain non-negative spatial dimensions, but got output_size=[-1, 4]""",
+    ):
+      torch.ops.aten.max_unpool2d(pooled, indices, [-1, 4])
+
+  def test_max_unpool3d_stride_wrong_length(self):
+    pooled = torch.zeros((1, 1, 2, 2, 2), device=et.device())
+    indices = torch.zeros(
+        (1, 1, 2, 2, 2), device=et.device(), dtype=torch.int64
+    )
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""max_unpool3d(): expected stride to have 3 elements, got 2""",
+        gpu="""There should be exactly three elements (depth, height, width) in stride, but got: 2 elements.""",
+    ):
+      torch.ops.aten.max_unpool3d(pooled, indices, [4, 4, 4], [2, 2], [0, 0, 0])
+
+  def test_max_unpool3d_padding_wrong_length(self):
+    pooled = torch.zeros((1, 1, 2, 2, 2), device=et.device())
+    indices = torch.zeros(
+        (1, 1, 2, 2, 2), device=et.device(), dtype=torch.int64
+    )
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""max_unpool3d(): expected padding to have 3 elements, got 2""",
+        gpu="""There should be exactly three elements (depth, height, width) in padding, but got: 2 elements.""",
+    ):
+      torch.ops.aten.max_unpool3d(pooled, indices, [4, 4, 4], [2, 2, 2], [0, 0])
+
   def test_masked_scatter_invalid_mask_dtype(self):
     device = et.device()
     t = torch.randn(4, 4, device=device, dtype=torch.float32)
