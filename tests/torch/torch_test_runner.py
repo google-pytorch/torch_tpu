@@ -60,14 +60,17 @@ _PYTORCH_TEST_REPO_NAME: Final = "pytorch_test"
 
 # Intentionally keep it close to the latest PyTorch version to leverage
 # newly introduced accelerator testing APIs.
-_MINIMAL_TORCH_VERSION: Final = "2.14"
+_MINIMAL_TORCH_VERSION: Final = "2.15"
 
 # Capabilities declared on TPU for `@requires_capabilities(...)` tests:
 # True runs the test, False skips it. Untriaged capabilities are omitted so
 # new tests fail loudly until triaged.
 _TPU_CAPABILITIES: Final[Mapping[str, Callable[[], bool]]] = {
+    "attention.flash_attention": lambda: True,
     "attention.flex_attention": lambda: True,
     "attention.mem_efficient_attention": lambda: False,
+    "dtype.bf16": lambda: True,
+    "dtype.fp8": lambda: True,
 }
 
 
