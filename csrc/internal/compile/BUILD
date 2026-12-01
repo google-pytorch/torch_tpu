@@ -51,6 +51,7 @@ torch_tpu_cc_library(
         "//csrc/eager:device_assignment",
         "//csrc/eager:device_buffer",
         "//csrc/eager:device_buffer_utils",
+        "//csrc/eager:graph_capture_state",
         "//csrc/eager:materialize",
         "//csrc/eager:split_traversal",
         "//csrc/eager:structured_log_buffer",

@@ -56,6 +56,7 @@
 #include "csrc/eager/device_assignment.h"
 #include "csrc/eager/device_buffer.h"
 #include "csrc/eager/device_buffer_utils.h"
+#include "csrc/eager/graph_capture_state.h"
 #include "csrc/eager/materialize.h"
 #include "csrc/eager/structured_log_buffer.h"
 #include "csrc/eager/tensor_to_buffer.h"
@@ -87,17 +88,41 @@ namespace {
 inline const at::Tensor& DerefTensor(const at::Tensor& t) { return t; }
 inline const at::Tensor& DerefTensor(const at::Tensor* t) { return *t; }
 
-// Checks whether a base DeviceBufferRef requires explicit materialization
-// before being passed to a compiled PJRT executable.
+// Tracks whether any compiled-mode argument buffer is still deferred or is a
+// compile-mode placeholder.
 //
 // In steady-state compiled execution (and when inputs come from previous
 // compiled steps or materialized parameters), `node->is_deferred()` is false.
-// Tracking `has_deferred_or_placeholder` during argument preparation allows us
-// to bypass `Materialize(argument_buffer_refs)` completely when all inputs are
-// already materialized/pending on the device stream.
-bool NeedsMaterialize(const DeviceBufferRef& buffer_ref) {
-  const auto& node = buffer_ref.device_buffer_list();
-  return node != nullptr && (node->is_deferred() || node->is_placeholder());
+// During `torch.accelerator.Graph` capture, deferred arguments (such as eager
+// ops or strided views recorded earlier in the capture) are left unmaterialized
+// so `EnqueueExecutable` captures the precompiled executable alongside its
+// upstream eager stage, whereas compile-mode placeholders still fail through
+// `Materialize`.
+struct ArgumentMaterializationState {
+  bool has_deferred = false;
+  bool has_placeholder = false;
+};
+
+void RecordArgumentMaterializationState(const DeviceBufferRef& buffer_ref,
+                                        ArgumentMaterializationState& state) {
+  const SharedDeviceBufferList& node = buffer_ref.device_buffer_list();
+  if (node == nullptr) {
+    return;
+  }
+  if (node->is_deferred()) {
+    state.has_deferred = true;
+  }
+  if (node->is_placeholder()) {
+    state.has_placeholder = true;
+  }
+}
+
+bool ShouldMaterializeCompiledArguments(
+    const ArgumentMaterializationState& state) {
+  if (state.has_placeholder) {
+    return true;
+  }
+  return state.has_deferred && !IsCurrentThreadCapturingGraph();
 }
 
 // To call a compiled PjRtExecutable, we need to get materialized base buffers
@@ -109,7 +134,7 @@ absl::StatusOr<std::vector<DeviceBufferRef>> PrepareCompiledModeArgumentsImpl(
   // Get each argument buffer ref's expected contiguous base shape.
   std::vector<DeviceBufferRef> argument_buffer_refs;
   argument_buffer_refs.reserve(argument_tensors.size());
-  bool has_deferred_or_placeholder = false;
+  ArgumentMaterializationState materialization_state;
   for (const auto& item : argument_tensors) {
     const at::Tensor& argument_tensor = DerefTensor(item);
     // If argument_tensor is contiguous with offset 0, then we know that
@@ -121,9 +146,7 @@ absl::StatusOr<std::vector<DeviceBufferRef>> PrepareCompiledModeArgumentsImpl(
           DeviceBufferRef buffer_ref, GetBuffer(argument_tensor),
           _.SetPrepend() << "failed to get buffer from argument tensor ("
                          << ToString(argument_tensor) << "): ");
-      if (NeedsMaterialize(buffer_ref)) {
-        has_deferred_or_placeholder = true;
-      }
+      RecordArgumentMaterializationState(buffer_ref, materialization_state);
       argument_buffer_refs.push_back(std::move(buffer_ref));
       continue;
     }
@@ -146,14 +169,12 @@ absl::StatusOr<std::vector<DeviceBufferRef>> PrepareCompiledModeArgumentsImpl(
                         _.SetPrepend()
                             << "failed to get buffer from argument tensor ("
                             << ToString(argument_tensor) << "): ");
-    if (NeedsMaterialize(buffer_ref)) {
-      has_deferred_or_placeholder = true;
-    }
+    RecordArgumentMaterializationState(buffer_ref, materialization_state);
     argument_buffer_refs.push_back(std::move(buffer_ref));
   }
 
-  // Materialize the argument buffers if any are still deferred.
-  if (has_deferred_or_placeholder) {
+  // Materialize the argument buffers if any are still deferred outside capture.
+  if (ShouldMaterializeCompiledArguments(materialization_state)) {
     TT_RETURN_IF_ERROR(Materialize(
         argument_buffer_refs, MaterializationReason::kCompileModeExecution));
   }
@@ -183,7 +204,7 @@ template <typename TensorSpan>
 absl::StatusOr<std::vector<DeviceBufferRef>>
 PrepareCompiledModeArgumentsNonSequentialFallback(
     TensorSpan argument_tensors, const Indices& argument_indices,
-    bool* has_deferred_or_placeholder) {
+    ArgumentMaterializationState& materialization_state) {
   int64_t num_base =
       *std::max_element(argument_indices.begin(), argument_indices.end()) + 1;
   std::vector<std::optional<DeviceBufferRef>> base_buffer_refs(num_base);
@@ -203,9 +224,8 @@ PrepareCompiledModeArgumentsNonSequentialFallback(
   for (int64_t j = 0; j < num_base; ++j) {
     ABSL_CHECK(base_buffer_refs[j].has_value())  // CRASH_OK
         << "base argument " << j << " was not populated";
-    if (NeedsMaterialize(*base_buffer_refs[j])) {
-      *has_deferred_or_placeholder = true;
-    }
+    RecordArgumentMaterializationState(*base_buffer_refs[j],
+                                       materialization_state);
     argument_buffer_refs.push_back(std::move(*base_buffer_refs[j]));
   }
   return argument_buffer_refs;
@@ -226,7 +246,7 @@ absl::StatusOr<std::vector<DeviceBufferRef>> PrepareCompiledModeArgumentsImpl(
 
   std::vector<DeviceBufferRef> argument_buffer_refs;
   argument_buffer_refs.reserve(argument_tensors.size());
-  bool has_deferred_or_placeholder = false;
+  ArgumentMaterializationState materialization_state;
   for (size_t i = 0; i < argument_tensors.size(); ++i) {
     const int64_t base_idx = argument_indices[i];
     if (base_idx == static_cast<int64_t>(argument_buffer_refs.size())) {
@@ -235,23 +255,21 @@ absl::StatusOr<std::vector<DeviceBufferRef>> PrepareCompiledModeArgumentsImpl(
                           _.SetPrepend()
                               << "failed to get buffer from argument tensor ("
                               << ToString(tensor) << "): ");
-      if (NeedsMaterialize(buffer_ref)) {
-        has_deferred_or_placeholder = true;
-      }
+      RecordArgumentMaterializationState(buffer_ref, materialization_state);
       argument_buffer_refs.push_back(std::move(buffer_ref));
     } else if (base_idx > static_cast<int64_t>(argument_buffer_refs.size())) {
       // Fallback if argument_indices are not sequentially assigned on first
       // appearance.
-      TT_ASSIGN_OR_RETURN(argument_buffer_refs,
-                          PrepareCompiledModeArgumentsNonSequentialFallback(
-                              argument_tensors, argument_indices,
-                              &has_deferred_or_placeholder));
+      TT_ASSIGN_OR_RETURN(
+          argument_buffer_refs,
+          PrepareCompiledModeArgumentsNonSequentialFallback(
+              argument_tensors, argument_indices, materialization_state));
       break;
     }
   }
 
-  // Materialize the argument buffers if any are still deferred.
-  if (has_deferred_or_placeholder) {
+  // Materialize the argument buffers if any are still deferred outside capture.
+  if (ShouldMaterializeCompiledArguments(materialization_state)) {
     TT_RETURN_IF_ERROR(Materialize(
         argument_buffer_refs, MaterializationReason::kCompileModeExecution));
   }
