@@ -347,6 +347,25 @@ TEST(Simplify, DoNotMoveSliceBeforeReshapeThatWidensNarrowMinorDim) {
   SimplifyTest({2, 2, 4, 2}, std::move(sequence), std::move(expected));
 }
 
+TEST(Simplify, MoveSliceBeforeReshapeSelectsRowOfLargeBase) {
+  // Equivalent to:
+  // torch.ones(1024, 1024).view(-1)[0:1024]
+  // which is torch.ones(1024, 1024)[0:1, :].view(1024). The (1, 1024) slice is
+  // far smaller on TPU than the whole (1048576) reshape, so it still moves
+  // first.
+  SimplifyTest(
+      {1024, 1024},
+      {ReshapePrimitive{.base_sizes = {1024, 1024}, .new_sizes = {1048576}},
+       SlicePrimitive{.slice_dims = {{.start_index = 0,
+                                      .limit_index = 1024,
+                                      .stride = 1}}}},
+      {SlicePrimitive{
+           .slice_dims =
+               {{.start_index = 0, .limit_index = 1, .stride = 1},
+                {.start_index = 0, .limit_index = 1024, .stride = 1}}},
+       ReshapePrimitive{.base_sizes = {1, 1024}, .new_sizes = {1024}}});
+}
+
 TEST(Simplify, MoveSliceBeforeReshapeIgnoresTrailingUnitDim) {
   // Equivalent to:
   // torch.arange(1024).view(4, 256, 1).view(4, 256)[:2]
