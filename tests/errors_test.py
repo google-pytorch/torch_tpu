@@ -24329,6 +24329,67 @@ Got a.dtype()=Float8_e4m3fn, scale_a.dtype()=Float, scale_a.size()=[1], scale_a.
 
   @parameterized.named_parameters(
       (
+          "native_batch_norm",
+          torch.ops.aten.native_batch_norm,
+          (2, 3, 4, 4),
+          (None, None),
+          False,
+          """native_batch_norm(): running_mean and running_var must be provided when training=False""",
+      ),
+      (
+          "native_batch_norm_empty_input",
+          torch.ops.aten.native_batch_norm,
+          (0, 3, 4, 4),
+          (None, None),
+          False,
+          """native_batch_norm(): running_mean and running_var must be provided when training=False""",
+      ),
+      (
+          "native_batch_norm_out",
+          torch.ops.aten.native_batch_norm.out,
+          (2, 3, 4, 4),
+          (None, None),
+          True,
+          """native_batch_norm(): running_mean and running_var must be provided when training=False""",
+      ),
+      (
+          "legit_no_stats",
+          torch.ops.aten._native_batch_norm_legit.no_stats,
+          (2, 3, 4, 4),
+          (),
+          False,
+          """native_batch_norm_legit(): running_mean and running_var must be provided when training=False""",
+      ),
+      (
+          "legit_no_stats_out",
+          torch.ops.aten._native_batch_norm_legit.no_stats_out,
+          (2, 3, 4, 4),
+          (),
+          True,
+          """native_batch_norm_legit(): running_mean and running_var must be provided when training=False""",
+      ),
+  )
+  def test_native_batch_norm_eval_without_running_stats(
+      self, op, shape, running_stats, has_out, tpu_msg
+  ):
+    inp = torch.ones(shape, device=et.device())
+    weight = torch.ones((3,), device=et.device())
+    bias = torch.zeros((3,), device=et.device())
+    out_kwargs = {}
+    if has_out:
+      out_kwargs = {
+          name: torch.empty(0, device=et.device())
+          for name in ("out", "save_mean", "save_invstd")
+      }
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu=tpu_msg,
+        gpu="""Expected has_running_mean to be true, but got false.  (Could this error message be improved?  If so, please report an enhancement request to PyTorch.)""",
+    ):
+      op(inp, weight, bias, *running_stats, False, 0.1, 1e-5, **out_kwargs)
+
+  @parameterized.named_parameters(
+      (
           "weight_2d",
           "weight",
           (1, 3),

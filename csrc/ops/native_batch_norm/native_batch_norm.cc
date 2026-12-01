@@ -423,15 +423,10 @@ absl::StatusOr<MlirOpResults<3>> BuildBatchNorm(
     return {{output_tensor, output_mean, output_inverted_variance}};
 
   } else {
-    // Inference mode.
-    mlir::MlirOp running_mean =
-        running_mean_opt
-            ? *running_mean_opt
-            : MakeConstant(builder, 0.0, input_dtype, {num_features});
-    mlir::MlirOp running_variance =
-        running_variance_opt
-            ? *running_variance_opt
-            : MakeConstant(builder, 1.0, input_dtype, {num_features});
+    // Inference mode. Running stats are validated to be present before calling
+    // BuildBatchNorm.
+    mlir::MlirOp running_mean = *running_mean_opt;
+    mlir::MlirOp running_variance = *running_variance_opt;
 
     // Promotion to accumulation precision.
     input = mlir::stablehlo::ConvertElementType(input, acc_dtype);

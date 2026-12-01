@@ -96,13 +96,17 @@ absl::Status ValidateBatchNormForwardInputs(
     const at::Tensor& input, const std::optional<at::Tensor>& weight,
     const std::optional<at::Tensor>& bias,
     const std::optional<at::Tensor>& running_mean,
-    const std::optional<at::Tensor>& running_variance) {
+    const std::optional<at::Tensor>& running_variance, const bool training) {
   TT_RETURN_IF_ERROR(ValidateIsFloating(input, /*arg_name=*/"input"));
   TT_RETURN_IF_ERROR(ValidateInputRank(input));
   TT_RET_CHECK(running_mean.has_value() == running_variance.has_value(),
                error::kInvalidArgument)
       << "running_mean and running_var must either both be provided or both be "
          "omitted";
+  // Evaluation mode normalizes with the running stats, so there are no defaults
+  // to fall back on.
+  TT_RET_CHECK(training || running_mean.has_value(), error::kInvalidArgument)
+      << "running_mean and running_var must be provided when training=False";
   const int64_t num_features = input.size(kTorchFeaturesDimensionIndex);
   TT_RETURN_IF_ERROR(ValidateBatchNormParam(weight, "weight", num_features));
   TT_RETURN_IF_ERROR(ValidateBatchNormParam(bias, "bias", num_features));
@@ -191,7 +195,7 @@ absl::StatusOr<BatchNormDispatchParams> PrepareBatchNormDispatch(
     std::optional<at::Tensor> running_variance, bool training, double momentum,
     double eps) {
   TT_RETURN_IF_ERROR(ValidateBatchNormForwardInputs(
-      input, weight, bias, running_mean, running_variance));
+      input, weight, bias, running_mean, running_variance, training));
   ABSL_VLOG(1) << "TpuBatchNorm weight: " << !!weight << ", bias: " << !!bias
                << ", running_mean: " << !!running_mean
                << ", running_variance: " << !!running_variance
@@ -292,7 +296,7 @@ absl::Status TpuBatchNormTrainingUpdateStats(
     const at::Tensor& running_variance, double momentum, double eps,
     OpParamCacheKeys param_keys, std::array<at::Tensor, 3>& outputs) {
   TT_RETURN_IF_ERROR(ValidateBatchNormForwardInputs(
-      input, weight, bias, running_mean, running_variance));
+      input, weight, bias, running_mean, running_variance, /*training=*/true));
   TT_ASSIGN_OR_RETURN(const auto input_dtype,
                       ConvertTo<mlir::ElementType>(input.scalar_type()));
   const auto acc_type = ToAccumulateType(input.scalar_type());
@@ -417,7 +421,7 @@ absl::Status TpuBatchNormOut(const at::Tensor& input,
                              OpParamCacheKeys param_keys, at::Tensor& out,
                              at::Tensor& save_mean, at::Tensor& save_invstd) {
   TT_RETURN_IF_ERROR(ValidateBatchNormForwardInputs(
-      input, weight, bias, running_mean, running_variance));
+      input, weight, bias, running_mean, running_variance, training));
   const auto acc_type = ToAccumulateType(input.scalar_type());
   TT_RETURN_IF_ERROR(ValidateOutDtype(out, input.scalar_type(),
                                       /*allow_out_dtype_cast=*/false));
