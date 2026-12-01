@@ -114,6 +114,25 @@ absl::StatusOr<mlir::MlirOp> BuildUnfoldBackwardShlo(
   const mlir::RankedTensorType conv_output_type = mlir::RankedTensorType::get(
       {batch, 1, normalized_dim_size}, compute_element_type);
 
+  // The weights are exactly 0 or 1, so the convolution only moves and adds the
+  // elements of `grad_in`. The default precision would round float32, float16
+  // and complex64 elements to bfloat16 on the MXU, so keep their full
+  // significand. The weights are exact in bfloat16 and need no extra precision.
+  mlir::ArrayAttr precision_config;
+  const mlir::ElementType real_dtype =
+      RealComponentOf(GetElementTypeOrDie(grad_in));
+  if (real_dtype == mlir::ElementType::F32 ||
+      real_dtype == mlir::ElementType::F16) {
+    const mlir::stablehlo::Precision precisions[2] = {
+        mlir::stablehlo::Precision::
+            HIGHEST,  // EXPLICIT_PRECISION_OK=exact_unfold_backward
+        mlir::stablehlo::Precision::
+            DEFAULT,  // EXPLICIT_PRECISION_OK=zero_one_weights
+    };
+    precision_config = mlir::stablehlo::PrecisionConfigAttr::get(
+        &builder.getContext(), precisions);
+  }
+
   mlir::MlirOp conv = mlir::stablehlo::Convolution(
       conv_output_type, reshaped_grad_in, weights,
       mlir::stablehlo::ConvDimensionNumbersAttr::get(
@@ -134,7 +153,7 @@ absl::StatusOr<mlir::MlirOp> BuildUnfoldBackwardShlo(
       /*lhs_dilation=*/op_builder.getDenseI64ArrayAttr({step}),
       /*rhs_dilation=*/op_builder.getDenseI64ArrayAttr({1}),
       /*window_reversal=*/op_builder.getDenseBoolArrayAttr({true}),
-      /*precision_config=*/{});
+      /*precision_config=*/precision_config);
   if (is_bool) {
     conv = GetNonzeroMask(conv);
   }

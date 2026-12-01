@@ -14,7 +14,7 @@
 
 """Tests for the consensus rules of the collective handshake."""
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from unittest import mock
 
 from absl.testing import absltest
@@ -32,6 +32,7 @@ ProcessGroupId = process_group_utils.ProcessGroupId
 
 # pylint: disable=protected-access
 _Claim = handshake_consensus._ExpectedHandshakeClaim
+_PendingClusterPart = handshake_consensus._PendingClusterPart
 _PendingRequests = handshake_consensus._PendingRequests
 _ProcessGroupState = handshake_consensus._ProcessGroupState
 _ProcessGroupClaim = handshake_consensus._ProcessGroupClaim
@@ -39,6 +40,7 @@ _RejectionHistory = handshake_consensus._RejectionHistory
 _RequestWithProcessGroupClaims = (
     handshake_consensus._RequestWithProcessGroupClaims
 )
+_deadlock_rule_applies_to = handshake_consensus._deadlock_rule_applies_to
 _mismatch_rule_applies = handshake_consensus._mismatch_rule_applies
 # pylint: enable=protected-access
 
@@ -482,6 +484,58 @@ class RejectedProgramsTest(_ConsensusTestCase):
         self.submit(3, {group_0_3: _Claim(0, 1, "across")}), {3: False}
     )
 
+  def test_mismatch_that_leaves_a_matching_graph_deadlocked(self) -> None:
+    # Ranks 0 and 1 run the graph `k`. The graph `c2_c1` of rank 2 has the
+    # collectives of the graphs `c2` of rank 1 and `c1` of rank 0.
+    #
+    #    rank 0      rank 1      rank 2
+    #  +"k"-----+  +"c2"----+  +"c2_c1"-+
+    #  | 0_1[0] |  | 1_2[0] |  | 1_2[0] |
+    #  +--------+  +--------+  | 0_2[0] |
+    #  +"c1"----+  +"k"-----+  +--------+
+    #  | 0_2[0] |  | 0_1[0] |
+    #  +--------+  +--------+
+    group_0_1 = ProcessGroupId([0, 1])
+    group_1_2 = ProcessGroupId([1, 2])
+    group_0_2 = ProcessGroupId([0, 2])
+    c2_c1 = _Claim(0, 1, "c2_c1")
+    self.assertEmpty(self.submit(2, {group_1_2: c2_c1, group_0_2: c2_c1}))
+    self.assertEmpty(self.submit(0, {group_0_1: _Claim(0, 1, "k")}))
+    # R1 rejects `c2` and `c2_c1`, which mismatch on `1_2[0]`. Rank 0 has no
+    # response for `0_2[0]` yet, so it is a lagging rank of ranks 1 and 2. The
+    # `k` request of rank 0 waits for rank 1 and so for rank 0 itself. R3 has
+    # to reject it in the same `submit`.
+    self.assertEqual(
+        self.submit(1, {group_1_2: _Claim(0, 1, "c2")}),
+        {0: False, 1: False, 2: False},
+    )
+
+  def test_settled_ranks_waiting_for_each_other_in_a_cycle(self) -> None:
+    # Rank 0 waits for rank 2, rank 2 waits for rank 1, and rank 1 waits for
+    # rank 0. No rank was rejected before, so all ranks are settled and R3 takes
+    # the settled path.
+    #
+    #    rank 0      rank 1      rank 2
+    #  +"a"-----+  +"c"-----+  +"b"-----+
+    #  | 0_2[0] |  | 0_1[0] |  | 1_2[0] |
+    #  +--------+  +--------+  +--------+
+    #  +"c"-----+  +"b"-----+  +"a"-----+
+    #  | 0_1[0] |  | 1_2[0] |  | 0_2[0] |
+    #  +--------+  +--------+  +--------+
+    group_0_2 = ProcessGroupId([0, 2])
+    group_1_2 = ProcessGroupId([1, 2])
+    group_0_1 = ProcessGroupId([0, 1])
+    claim_a = _Claim(0, 1, "a")
+    claim_b = _Claim(0, 1, "b")
+    claim_c = _Claim(0, 1, "c")
+
+    self.assertEmpty(self.submit(0, {group_0_2: claim_a}))
+    self.assertEmpty(self.submit(2, {group_1_2: claim_b}))
+    # The request of rank 1 closes the cycle.
+    self.assertEqual(
+        self.submit(1, {group_0_1: claim_c}), {0: False, 1: False, 2: False}
+    )
+
 
 class ContractViolationsTest(seed_test_utils.RepeatableTest):
   """Requests that do not continue where the previous ones of the rank ended.
@@ -611,16 +665,6 @@ class ProcessGroupStateTest(seed_test_utils.RepeatableTest):
     self.assertCountEqual(self.state.claimants, [1])
     self.assertTrue(self.state.mismatch_rule_applies(_Claim(0, 2, "b")))
 
-  def test_ranks_without_claim(self) -> None:
-    claim = _Claim(0, 1, "a")
-    self.state.add_claimant(2, claim)
-    self.state.add_claimant(0, claim)
-    self.assertEqual(self.state.ranks_without_claim(), [1])
-
-    self.state.add_claimant(1, claim)
-    self.assertEmpty(self.state.ranks_without_claim())
-    self.assertCountEqual(self.state.claimants, [0, 1, 2])
-
   def test_mismatch_rule_applies_when_first_collective_is_decided(self) -> None:
     self.state.advance_rank(0, 2)
 
@@ -704,7 +748,6 @@ class PendingRequestsTest(seed_test_utils.RepeatableTest):
     # Rank 2 has not claimed `group_1_2` yet.
     pending_part = self.pending.pending_part_of_rank[0]
     self.assertEqual(pending_part.num_missing_claims, 1)
-    self.assertCountEqual(pending_part.missing_ranks(), [2])
     self.assertFalse(pending_part.is_complete())
 
   def test_joined_pending_part_keeps_the_missing_claims_of_both_parts(
@@ -717,7 +760,6 @@ class PendingRequestsTest(seed_test_utils.RepeatableTest):
 
     pending_part = self.pending.pending_part_of_rank[0]
     self.assertEqual(pending_part.num_missing_claims, 1)
-    self.assertCountEqual(pending_part.missing_ranks(), [2])
     self.assertFalse(pending_part.is_complete())
 
   def test_removed_pending_part_leaves_no_request_and_no_claimant(self) -> None:
@@ -731,6 +773,65 @@ class PendingRequestsTest(seed_test_utils.RepeatableTest):
     self.assertEmpty(self.group_0_1.claimants)
     self.assertEqual(self.pending.pending_parts(), [pending_part_2])
     self.assertCountEqual(self.group_1_2.claimants, [2])
+
+  def deadlocked_parts(self) -> Collection[_PendingClusterPart]:
+    """Returns pending parts flagged by R3 when all ranks are settled."""
+    return _deadlock_rule_applies_to(self.pending, _RejectionHistory())
+
+  def test_settled_deadlock_when_join_closes_cycle(self) -> None:
+    group_0_2 = _ProcessGroupState(ProcessGroupId([0, 2]))
+    group_0_3 = _ProcessGroupState(ProcessGroupId([0, 3]))
+    group_1_3 = _ProcessGroupState(ProcessGroupId([1, 3]))
+    # Rank 3 waits for rank 0, and rank 1 waits for rank 3.
+    self.add_request(3, [group_0_3])
+    self.add_request(0, [group_0_2])
+    self.add_request(1, [self.group_1_2, group_1_3])
+
+    # Claim `group_1_2` first so ranks 1 and 2 form the larger part and absorb
+    # rank 0's smaller part, which holds `group_0_3` in `waiting_states`.
+    self.add_request(2, [self.group_1_2, group_0_2])
+
+    self.assertCountEqual(
+        self.deadlocked_parts(),
+        [
+            self.pending.pending_part_of_rank[0],
+            self.pending.pending_part_of_rank[3],
+        ],
+    )
+
+  def test_waiting_parts_ignores_removed_waiting_part(self) -> None:
+    self.add_request(0, [self.group_0_1])
+    self.add_request(1, [self.group_1_2])
+    pending_part_1 = self.pending.pending_part_of_rank[1]
+
+    self.pending.remove_pending_part(self.pending.pending_part_of_rank[0])
+
+    self.assertEmpty(self.pending.waiting_parts(pending_part_1))
+    self.assertEmpty(pending_part_1.waiting_states)
+
+  def test_waiting_parts_tracks_reclaimed_group_after_stale_entry_is_dropped(
+      self,
+  ) -> None:
+    self.add_request(0, [self.group_0_1])
+    self.add_request(1, [self.group_1_2])
+    part_1 = self.pending.pending_part_of_rank[1]
+    self.pending.remove_pending_part(self.pending.pending_part_of_rank[0])
+    # Trigger lazy pruning of the stale `group_0_1` entry.
+    self.pending.waiting_parts(part_1)
+
+    self.add_request(0, [self.group_0_1])
+
+    self.assertEqual(
+        self.pending.waiting_parts(part_1),
+        {self.pending.pending_part_of_rank[0]},
+    )
+
+  def test_removing_pending_part_clears_latest_pending_part(self) -> None:
+    self.add_request(0, [self.group_0_1])
+
+    self.pending.remove_pending_part(self.pending.pending_part_of_rank[0])
+
+    self.assertIsNone(self.pending.latest_pending_part)
 
 
 class MismatchRuleTest(seed_test_utils.RepeatableTest):
@@ -812,9 +913,7 @@ class RulesOnPendingClusterPartsTest(seed_test_utils.RepeatableTest):
           self.consensus._with_process_group_claims(request)
       )
 
-    responses = self.consensus._apply_deadlock_rule(
-        self.consensus._pending.pending_parts()
-    )
+    responses = self.consensus._apply_deadlock_rule()
 
     self.assertEqual(
         _handshake_successes(responses), {0: False, 1: False, 2: False}

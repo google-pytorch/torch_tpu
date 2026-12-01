@@ -77,24 +77,6 @@ namespace torch_tpu {
 
 namespace {
 
-c10::ScalarType GetOutputDtypeFromTensorAndScalar(const at::Tensor& tensor,
-                                                  const at::Scalar& scalar) {
-  if ((IsFloatingPoint(tensor) && scalar.isFloatingPoint()) ||
-      (IsInteger(tensor) && scalar.isIntegral(/*includeBool=*/true))) {
-    // If both tensor and scalar are floating point or integral, then use the
-    // tensor's dtype, unless the tensor is boolean (see below).
-    return tensor.scalar_type();
-  } else if (IsIntegral(tensor) && scalar.isFloatingPoint()) {
-    // If tensor is integral and scalar is floating point, then use the
-    // default floating point dtype.
-    return c10::get_default_dtype_as_scalartype();
-  } else {
-    // If the tensor is boolean and the scalar is integer, just normally
-    // promote the types to the scalar's integer type.
-    return c10::promoteTypes(tensor.scalar_type(), scalar.type());
-  }
-}
-
 absl::StatusOr<mlir::SmallVector<mlir::MlirOp>> BuildForeachShlo(
     absl::Span<const mlir::MlirOp> self, absl::Span<const mlir::MlirOp> other,
     absl::Span<const mlir::ElementType> out_dtypes,
@@ -441,7 +423,7 @@ absl::StatusOr<DtypeVec> GetOutputDtypes(at::TensorList self,
         c10::isIntegralType(scalar.type(), /*includeBool=*/true)) {
       output_scalar_type = default_aten_type;
     } else {
-      output_scalar_type = GetOutputDtypeFromTensorAndScalar(self[i], scalar);
+      output_scalar_type = at::result_type(self[i], scalar);
     }
     TT_ASSIGN_OR_RETURN(const auto output_element_type,
                         ConvertTo<mlir::ElementType>(output_scalar_type));
@@ -464,8 +446,7 @@ absl::StatusOr<DtypeVec> GetOutputDtypes(at::TensorList self,
         c10::isIntegralType(scalars[i].type(), /*includeBool=*/true)) {
       output_scalar_type = default_aten_type;
     } else {
-      output_scalar_type =
-          GetOutputDtypeFromTensorAndScalar(self[i], scalars[i]);
+      output_scalar_type = at::result_type(self[i], scalars[i]);
     }
     TT_ASSIGN_OR_RETURN(const auto output_element_type,
                         ConvertTo<mlir::ElementType>(output_scalar_type));
@@ -510,41 +491,29 @@ absl::Status ValidateForeachScalarList(at::TensorList self,
   return absl::OkStatus();
 }
 
-absl::Status ValidateScalarType(mlir::ElementType out_dtype,
-                                mlir::ElementType compute_dtype,
-                                at::ScalarType tensor_type,
-                                at::ScalarType scalar_type) {
-  TT_RET_CHECK(out_dtype == compute_dtype ||
-                   (IsComplex(out_dtype) && IsComplex(compute_dtype)),
+absl::Status ValidateScalarType(const at::Tensor& tensor,
+                                const at::Scalar& scalar) {
+  const at::ScalarType tensor_type = tensor.scalar_type();
+  TT_RET_CHECK(tensor_type == at::result_type(tensor, scalar),
                error::kInvalidArgument)
       << "expected the scalar dtype to be castable to the tensor dtype "
          "(e.g. bool to int or int to float), got "
-      << ToString(scalar_type) << " and " << ToString(tensor_type);
+      << ToString(scalar.type()) << " and " << ToString(tensor_type);
   return absl::OkStatus();
 }
 
 absl::Status ValidateInplaceScalarType(at::TensorList self,
                                        const at::Scalar& scalar) {
-  TT_ASSIGN_OR_RETURN(auto out_dtypes, GetOutputDtypes(self));
-  TT_ASSIGN_OR_RETURN(const auto result_out_dtypes,
-                      GetOutputDtypes(self, scalar));
-  for (size_t i = 0; i < self.size(); ++i) {
-    TT_RETURN_IF_ERROR(ValidateScalarType(out_dtypes[i], result_out_dtypes[i],
-                                          self[i].scalar_type(),
-                                          scalar.type()));
+  for (const at::Tensor& tensor : self) {
+    TT_RETURN_IF_ERROR(ValidateScalarType(tensor, scalar));
   }
   return absl::OkStatus();
 }
 
 absl::Status ValidateInplaceScalarType(at::TensorList self,
                                        at::ArrayRef<at::Scalar> scalars) {
-  TT_ASSIGN_OR_RETURN(auto out_dtypes, GetOutputDtypes(self));
-  TT_ASSIGN_OR_RETURN(const auto result_out_dtypes,
-                      GetOutputDtypes(self, scalars));
   for (size_t i = 0; i < self.size(); ++i) {
-    TT_RETURN_IF_ERROR(ValidateScalarType(out_dtypes[i], result_out_dtypes[i],
-                                          self[i].scalar_type(),
-                                          scalars[i].type()));
+    TT_RETURN_IF_ERROR(ValidateScalarType(self[i], scalars[i]));
   }
   return absl::OkStatus();
 }
@@ -1280,6 +1249,21 @@ absl::Status ValidateForeachNormInputs(at::TensorList self,
            });
   }
   return ValidateForeachNormDtype(self, dtype);
+}
+
+// Mirrors CUDA's checked weight.to<opmath_t>(); MakeBuffer's cast would
+// silently drop the imaginary part or overflow to inf.
+absl::StatusOr<at::Tensor> GetForeachLerpWeightTensor(
+    PromotedScalar& promoted_weight, const mlir::ElementType out_dtype) {
+  const at::ScalarType weight_dtype =
+      InferComputationDtype(ConvertTo<at::ScalarType>(out_dtype));
+  TT_ASSIGN_OR_RETURN(
+      const bool can_cast_weight,
+      CanCastScalarWithoutOverflow(promoted_weight.scalar(), weight_dtype));
+  TT_RET_CHECK(can_cast_weight, error::kInvalidArgument)
+      << "value cannot be converted to type " << ToString(weight_dtype)
+      << " without overflow";
+  return promoted_weight.GetTensor(weight_dtype);
 }
 
 }  // namespace
@@ -2657,7 +2641,9 @@ std::vector<at::Tensor> AtenForeachLerpScalar(at::TensorList self,
     std::vector<at::Tensor> weight_list;
     weight_list.reserve(self.size());
     for (size_t i = 0; i < self.size(); ++i) {
-      TT_ASSIGN_OR_THROW(at::Tensor weight_tensor, promoted_weight.GetTensor());
+      TT_ASSIGN_OR_THROW(
+          at::Tensor weight_tensor,
+          GetForeachLerpWeightTensor(promoted_weight, out_dtypes[i]));
       weight_list.push_back(weight_tensor);
     }
     return ForeachConvertToTensor(
@@ -2678,8 +2664,9 @@ std::vector<at::Tensor> AtenForeachLerpScalarList(
         std::vector<at::Tensor> weight_list;
         weight_list.reserve(self.size());
         for (size_t i = 0; i < self.size(); ++i) {
-          TT_ASSIGN_OR_THROW(at::Tensor weight_tensor,
-                             promoted_scalars[i].GetTensor());
+          TT_ASSIGN_OR_THROW(
+              at::Tensor weight_tensor,
+              GetForeachLerpWeightTensor(promoted_scalars[i], out_dtypes[i]));
           weight_list.push_back(weight_tensor);
         }
         return ForeachConvertToTensor(
@@ -2708,7 +2695,9 @@ void AtenForeachLerp_Scalar(at::TensorList self, at::TensorList other,
     std::vector<at::Tensor> weight_list;
     weight_list.reserve(self.size());
     for (size_t i = 0; i < self.size(); ++i) {
-      TT_ASSIGN_OR_THROW(at::Tensor weight_tensor, promoted_weight.GetTensor());
+      TT_ASSIGN_OR_THROW(
+          at::Tensor weight_tensor,
+          GetForeachLerpWeightTensor(promoted_weight, out_dtypes[i]));
       weight_list.push_back(weight_tensor);
     }
     TT_THROW_IF_ERROR(ForeachAssignToTensor(
@@ -2728,8 +2717,9 @@ void AtenForeachLerp_ScalarList(at::TensorList self, at::TensorList other,
         std::vector<at::Tensor> weight_list;
         weight_list.reserve(self.size());
         for (size_t i = 0; i < self.size(); ++i) {
-          TT_ASSIGN_OR_THROW(at::Tensor weight_tensor,
-                             promoted_scalars[i].GetTensor());
+          TT_ASSIGN_OR_THROW(
+              at::Tensor weight_tensor,
+              GetForeachLerpWeightTensor(promoted_scalars[i], out_dtypes[i]));
           weight_list.push_back(weight_tensor);
         }
         TT_THROW_IF_ERROR(ForeachAssignToTensor(
@@ -2908,7 +2898,10 @@ std::vector<at::Tensor> AtenForeachSubScalar(at::TensorList self,
     std::vector<at::Tensor> other;
     other.reserve(self.size());
     for (size_t i = 0; i < self.size(); ++i) {
-      TT_ASSIGN_OR_THROW(at::Tensor scalar_tensor, promoted_scalar.GetTensor());
+      const at::ScalarType scalar_type =
+          InferComputationDtype(ConvertTo<at::ScalarType>(out_dtypes[i]));
+      TT_ASSIGN_OR_THROW(at::Tensor scalar_tensor,
+                         promoted_scalar.GetTensor(scalar_type));
       other.push_back(scalar_tensor);
     }
     return ForeachConvertToTensor(
@@ -2927,11 +2920,16 @@ void AtenForeachSub_Scalar(at::TensorList self, const at::Scalar& scalar) {
     // _foreach_add supports bool, but _foreach_sub does not.
     TT_THROW_IF_ERROR(ValidateNotBool(scalar, /* arg_name= */ "scalar"));
     TT_THROW_IF_ERROR(ValidateNotBool(self, /* arg_name= */ "self"));
+    // TODO(cbasile): Add ValidateInplaceScalarType so incompatible scalar
+    // dtypes (e.g. complex scalar into real tensor) are rejected to match CUDA.
     TT_ASSIGN_OR_THROW(auto out_dtypes, GetOutputDtypes(self, scalar));
     std::vector<at::Tensor> other;
     other.reserve(self.size());
     for (size_t i = 0; i < self.size(); ++i) {
-      TT_ASSIGN_OR_THROW(at::Tensor scalar_tensor, promoted_scalar.GetTensor());
+      const at::ScalarType scalar_type =
+          InferComputationDtype(ConvertTo<at::ScalarType>(out_dtypes[i]));
+      TT_ASSIGN_OR_THROW(at::Tensor scalar_tensor,
+                         promoted_scalar.GetTensor(scalar_type));
       other.push_back(scalar_tensor);
     }
     TT_THROW_IF_ERROR(ForeachAssignToTensor(
@@ -2955,8 +2953,10 @@ std::vector<at::Tensor> AtenForeachSubScalarList(
     std::vector<at::Tensor> other;
     other.reserve(self.size());
     for (size_t i = 0; i < self.size(); ++i) {
+      const at::ScalarType scalar_type =
+          InferComputationDtype(ConvertTo<at::ScalarType>(out_dtypes[i]));
       TT_ASSIGN_OR_THROW(at::Tensor scalar_tensor,
-                         promoted_scalars[i].GetTensor());
+                         promoted_scalars[i].GetTensor(scalar_type));
       other.push_back(scalar_tensor);
     }
     return ForeachConvertToTensor(
@@ -2976,12 +2976,16 @@ void AtenForeachSub_ScalarList(at::TensorList self,
     // _foreach_add supports bool, but _foreach_sub does not.
     TT_THROW_IF_ERROR(ValidateNotBool(scalars, /* arg_name= */ "scalars"));
     TT_THROW_IF_ERROR(ValidateNotBool(self, /* arg_name= */ "self"));
+    // TODO(cbasile): Add ValidateInplaceScalarType so incompatible scalar
+    // dtypes (e.g. complex scalar into real tensor) are rejected to match CUDA.
     TT_ASSIGN_OR_THROW(auto out_dtypes, GetOutputDtypes(self, scalars));
     std::vector<at::Tensor> other;
     other.reserve(self.size());
     for (size_t i = 0; i < self.size(); ++i) {
+      const at::ScalarType scalar_type =
+          InferComputationDtype(ConvertTo<at::ScalarType>(out_dtypes[i]));
       TT_ASSIGN_OR_THROW(at::Tensor scalar_tensor,
-                         promoted_scalars[i].GetTensor());
+                         promoted_scalars[i].GetTensor(scalar_type));
       other.push_back(scalar_tensor);
     }
     TT_THROW_IF_ERROR(ForeachAssignToTensor(
