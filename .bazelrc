@@ -341,6 +341,13 @@ test:ci_base --test_output=errors
 common:ci_base --color=yes
 common:ci_base --curses=no
 
+# Hide Starlark print() output, which Bazel reports as DEBUG events.
+#
+# External repositories print a lot of non-actionable messages this way, e.g.,
+# rules_python lock file hash warnings and XLA redistribution download notices,
+# flooding CI logs. It does not affect Bazel's own INFO, WARNING, and ERROR events.
+common:ci_base --ui_event_filters=-debug
+
 # Settings specific to CI runs.
 common:ci --config=ci_base
 common:ci --config=remote_execution_readwrite
@@ -566,6 +573,7 @@ build:wheel_base --//:wheel_build=True
 # Common config for all wheel.
 build:wheel_common --config=remote_execution_readonly
 build:wheel_common --config=wheel_base
+build:wheel_common --ui_event_filters=-debug
 
 # Nightly/postsubmit config for wheel builds. Uses a dedicated cache-silo-key
 # platform to isolate nightly build artifacts from PR builds and release builds,
