@@ -2717,11 +2717,7 @@ class TestOps(op_testing.OpInfoTestBase):
 
   @category("foreach")
   def test_foreach_neg(self):
-    self.do_test_op(
-        "_foreach_neg",
-        exclude_dtypes=(torch.bool,),
-        exclude_inplace_dtypes=(torch.bool,),
-    )
+    self.do_test_op("_foreach_neg")
 
   @category("foreach")
   def test_foreach_norm(self):

@@ -324,6 +324,9 @@ at::Tensor& AtenLgammaOut(const at::Tensor& self, at::Tensor& out) {
 
 at::Tensor& AtenNegOut(const at::Tensor& self, at::Tensor& out) {
   TT_KERNEL(OpName::kNegOut, _, (self, out), {
+    TT_CHECK_THROW(self.scalar_type() != at::kBool,
+                   error::kPythonNotImplementedError)
+        << "not implemented for " << ToString(self.scalar_type());
     TT_THROW_IF_ERROR(
         UnaryOpOut(self, out, BuildNegShlo,
                    {.op_param_cache_keys = OpParamCacheKeys::Empty(),

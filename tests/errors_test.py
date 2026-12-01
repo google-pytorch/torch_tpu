@@ -18718,6 +18718,101 @@ Note: this function is intended to be used with the output produced by torch.lin
       ):
         op(t, out=out)
 
+  _NEG_BOOL_GPU_MSG = (
+      """Negation, the `-` operator, on a bool tensor is not supported."""
+      """ If you are trying to invert a mask, use the `~` or"""
+      """ `logical_not()` operator instead."""
+  )
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="out_of_place",
+          op=torch._foreach_neg,
+          op_name="foreach_neg",
+      ),
+      dict(
+          testcase_name="in_place",
+          op=torch._foreach_neg_,
+          op_name="foreach_neg_",
+      ),
+  )
+  def test_foreach_neg_bool(self, op, op_name: str):
+    tpu_msg = f"""{op_name}(): not implemented for bool"""
+    # Upstream _foreach_neg bool checks switched from TORCH_CHECK
+    # (RuntimeError) to TORCH_CHECK_NOT_IMPLEMENTED (NotImplementedError) in
+    # PyTorch 2.14.
+    expected_err = (
+        NotImplementedError
+        if utils.get_torch_version() >= (2, 14)
+        else RuntimeError
+    )
+
+    t_bool = torch.tensor([True, False], dtype=torch.bool, device=et.device())
+    with self.subTest("single_bool"):
+      with et.assert_raises_message(
+          expected_err, gpu=self._NEG_BOOL_GPU_MSG, tpu=tpu_msg
+      ):
+        op([t_bool])
+
+    t_float = torch.tensor([1.0, 2.0], dtype=torch.float32, device=et.device())
+    with self.subTest("mixed_float_and_bool"):
+      with et.assert_raises_message(
+          expected_err, gpu=self._NEG_BOOL_GPU_MSG, tpu=tpu_msg
+      ):
+        op([t_float, t_bool])
+
+    t_empty_bool = torch.empty((0,), dtype=torch.bool, device=et.device())
+    with self.subTest("empty_bool"):
+      with et.assert_raises_message(
+          expected_err, gpu=self._NEG_BOOL_GPU_MSG, tpu=tpu_msg
+      ):
+        op([t_empty_bool])
+
+  def test_neg_bool(self):
+    t = torch.tensor([True, False], dtype=torch.bool, device=et.device())
+    out_bool = torch.empty(2, dtype=torch.bool, device=et.device())
+    out_float = torch.empty(2, dtype=torch.float32, device=et.device())
+    # Upstream neg bool checks switched from TORCH_CHECK (RuntimeError) to
+    # TORCH_CHECK_NOT_IMPLEMENTED (NotImplementedError) in PyTorch 2.14.
+    expected_err = (
+        NotImplementedError
+        if utils.get_torch_version() >= (2, 14)
+        else RuntimeError
+    )
+
+    with self.subTest("neg"):
+      with et.assert_raises_message(
+          expected_err,
+          gpu=self._NEG_BOOL_GPU_MSG,
+          tpu=self._NEG_BOOL_GPU_MSG,
+      ):
+        torch.neg(t)
+
+    with self.subTest("neg_"):
+      t_inplace = t.clone()
+      with et.assert_raises_message(
+          expected_err,
+          gpu=self._NEG_BOOL_GPU_MSG,
+          tpu=self._NEG_BOOL_GPU_MSG,
+      ):
+        t_inplace.neg_()
+
+    with self.subTest("neg_out_bool"):
+      with et.assert_raises_message(
+          expected_err,
+          gpu=self._NEG_BOOL_GPU_MSG,
+          tpu="""neg(): not implemented for bool""",
+      ):
+        torch.ops.aten.neg.out(t, out=out_bool)
+
+    with self.subTest("neg_out_float"):
+      with et.assert_raises_message(
+          expected_err,
+          gpu=self._NEG_BOOL_GPU_MSG,
+          tpu="""neg(): not implemented for bool""",
+      ):
+        torch.ops.aten.neg.out(t, out=out_float)
+
   @parameterized.named_parameters(
       dict(
           testcase_name="nearest",

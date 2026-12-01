@@ -1634,6 +1634,7 @@ void AtenForeachLog2_(at::TensorList self) {
 
 std::vector<at::Tensor> AtenForeachNeg(at::TensorList self) {
   TT_KERNEL(OpName::kForeachNeg, _, (self), {
+    TT_THROW_IF_ERROR(ValidateForeachUnaryNotBool(self));
     TT_ASSIGN_OR_THROW(auto out_dtypes, GetOutputDtypes(self));
     TT_ASSIGN_OR_THROW(auto result_buffers,
                        ForeachUnaryOp(self, out_dtypes, BuildNegShlo));
@@ -1643,6 +1644,7 @@ std::vector<at::Tensor> AtenForeachNeg(at::TensorList self) {
 
 void AtenForeachNeg_(at::TensorList self) {
   TT_KERNEL(OpName::kForeachNeg_, _, (self), {
+    TT_THROW_IF_ERROR(ValidateForeachUnaryNotBool(self));
     TT_ASSIGN_OR_THROW(auto out_dtypes, GetOutputDtypes(self));
     TT_ASSIGN_OR_THROW(auto result_buffers,
                        ForeachUnaryOp(self, std::move(out_dtypes), BuildNegShlo,
