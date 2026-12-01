@@ -3587,6 +3587,133 @@ module {
 
   @parameterized.named_parameters(
       dict(
+          testcase_name="default_grads",
+          num_params=4,
+          num_grads=1,
+          num_state_sums=4,
+          use_tensor_lr=False,
+          expected_msg="""fused_adagrad_(): expected grads to have size 4, got 1""",
+      ),
+      dict(
+          testcase_name="tensor_lr_grads",
+          num_params=2,
+          num_grads=1,
+          num_state_sums=2,
+          use_tensor_lr=True,
+          expected_msg="""fused_adagrad_(): expected grads to have size 2, got 1""",
+      ),
+      dict(
+          testcase_name="default_state_sums",
+          num_params=2,
+          num_grads=2,
+          num_state_sums=1,
+          use_tensor_lr=False,
+          expected_msg="""fused_adagrad_(): expected state_sums to have size 2, got 1""",
+      ),
+      dict(
+          testcase_name="tensor_lr_state_sums",
+          num_params=2,
+          num_grads=2,
+          num_state_sums=1,
+          use_tensor_lr=True,
+          expected_msg="""fused_adagrad_(): expected state_sums to have size 2, got 1""",
+      ),
+  )
+  @et.why_tpu_only(
+      "GPU missing check: undefined behavior (out-of-bounds read) does not"
+      " consistently crash and leads to flakiness."
+  )
+  def test_fused_adagrad_mismatched_list_size(
+      self, num_params, num_grads, num_state_sums, use_tensor_lr, expected_msg
+  ):
+    device = et.device()
+    params = [
+        torch.tensor([val], dtype=torch.float32, device=device)
+        for val in (1.0, 2.0, 2.0, 2.0)[:num_params]
+    ]
+    grads = [
+        torch.tensor([val], dtype=torch.float32, device=device)
+        for val in (0.1, 0.2)[:num_grads]
+    ]
+    state_sums = [
+        torch.tensor([0.0], dtype=torch.float32, device=device)
+        for _ in range(num_state_sums)
+    ]
+    state_steps = [
+        torch.tensor([val], dtype=torch.float32, device=device)
+        for val in (1.0, 2.0, 2.0, 2.0)[:num_params]
+    ]
+    if use_tensor_lr:
+      op = torch.ops.aten._fused_adagrad_.tensor_lr
+      lr = torch.tensor(0.1, dtype=torch.float32, device=device)
+    else:
+      op = torch.ops.aten._fused_adagrad_.default
+      lr = 0.1
+
+    with et.assert_raises_message(RuntimeError, tpu=expected_msg):
+      op(
+          params,
+          grads,
+          state_sums,
+          state_steps,
+          lr=lr,
+          lr_decay=0.0,
+          weight_decay=0.01,
+          eps=1e-10,
+          maximize=False,
+      )
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="grads",
+          num_grads=1,
+          num_momentum_buffers=2,
+          expected_msg="""fused_sgd_(): expected grads to have the same number of tensors as self, got 1""",
+      ),
+      dict(
+          testcase_name="momentum_buffer_list",
+          num_grads=2,
+          num_momentum_buffers=1,
+          expected_msg="""fused_sgd_(): expected momentum_buffer_list to have the same number of tensors as self, got 1""",
+      ),
+  )
+  @et.why_tpu_only(
+      "GPU missing check: undefined behavior (out-of-bounds read) does not"
+      " consistently crash and leads to flakiness."
+  )
+  def test_fused_sgd_mismatched_list_size(
+      self, num_grads, num_momentum_buffers, expected_msg
+  ):
+    device = et.device()
+    params = [
+        torch.tensor([val], dtype=torch.float32, device=device)
+        for val in (1.0, 2.0)
+    ]
+    grads = [
+        torch.tensor([val], dtype=torch.float32, device=device)
+        for val in (0.1, 0.2)[:num_grads]
+    ]
+    momentum_buffers = [
+        torch.tensor([0.0], dtype=torch.float32, device=device)
+        for _ in range(num_momentum_buffers)
+    ]
+
+    with et.assert_raises_message(RuntimeError, tpu=expected_msg):
+      torch.ops.aten._fused_sgd_.default(
+          params,
+          grads,
+          momentum_buffers,
+          weight_decay=0.01,
+          momentum=0.9,
+          lr=0.1,
+          dampening=0.0,
+          nesterov=False,
+          maximize=False,
+          is_first_step=False,
+      )
+
+  @parameterized.named_parameters(
+      dict(
           testcase_name="adam_state_steps",
           op_kind="adam",
           arg_name="state_steps",
@@ -7334,6 +7461,19 @@ class OpsTpuOnlyErrorCoverageTest(et.TpuOnlyErrorTestBase):
         tpu="""grid_sampler_2d(): expected the padding mode to be 0 (zeros), 1 (border), or 2 (reflection), got 3""",
     ):
       torch.ops.aten.grid_sampler_2d(inp, grid, 0, 3, False)
+
+  @et.why_tpu_only(
+      "GPU missing check: undefined behavior (out-of-bounds read) does not"
+      " consistently crash and leads to flakiness."
+  )
+  def test_reflection_pad2d_backward_invalid_padding_len(self):
+    inp = torch.randn(1, 1, 4, 4, device=et.device())
+    grad_output = torch.randn(1, 1, 6, 6, device=et.device())
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""reflection_pad2d_backward(): expected padding to have 4 elements, got 2""",
+    ):
+      torch.ops.aten.reflection_pad2d_backward(grad_output, inp, [1, 1])
 
   @et.why_tpu_only(
       "GPU supports 3D bicubic interpolation (interpolation_mode=2), whereas"

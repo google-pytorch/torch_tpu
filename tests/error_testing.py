@@ -476,16 +476,21 @@ _GPU_CRASHES_OR_RAISES_ATTR = "_gpu_crashes_or_raises_reason"
 
 
 def gpu_crashes_or_raises(reason: str):
-  """Decorates a test method expected to crash the GPU subprocess.
+  """Decorates a test method expected to deterministically crash or raise on GPU.
 
-  DO NOT use this decorator for tests that are guaranteed to raise some specific
-  error. This should only be used for tests that would definitely crash on, for
-  example, out-of-bounds access.
+  DO NOT use this decorator for tests that are guaranteed to raise a specific
+  error message (assert the exact message via `gpu=...` instead). Also DO NOT
+  use it for host out-of-bounds or uninitialized-memory reads, which invoke
+  undefined behavior that can silently succeed and flake on GPU; place those in
+  `tpu_errors_test.py` with `@et.why_tpu_only` instead.
+
+  This should only be used for tests that deterministically fail on GPU (e.g.,
+  integer division by zero / SIGFPE, null-pointer dereference, or an internal
+  assertion / unstructured error).
 
   When running in GPU mode (`--test_mode=gpu`), tests decorated with
   `@gpu_crashes_or_raises` expect the isolated child process to either
-  terminate abruptly (non-zero exit code) or raise an exception (e.g. read of
-  uninitialized data).
+  terminate abruptly (non-zero exit code) or raise an exception.
 
   If the process crashes or raises an error, the test succeeds.
   If the process completes normally without raising an error, the test fails.
@@ -494,7 +499,7 @@ def gpu_crashes_or_raises(reason: str):
   decorator has no effect and the test runs normally.
 
   Args:
-    reason: Explanation of why the op is expected to crash on GPU.
+    reason: Explanation of why the op is expected to crash or raise on GPU.
 
   Returns:
     The decorated function.
