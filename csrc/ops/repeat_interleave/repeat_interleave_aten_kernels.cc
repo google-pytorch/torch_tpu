@@ -42,6 +42,7 @@
 #include "csrc/common/to_string.h"
 #include "csrc/common/utils.h"
 #include "csrc/eager/eager_mode.h"
+#include "csrc/eager/graph_capture_state.h"
 #include "csrc/eager/op_dispatcher.h"
 #include "csrc/eager/tensor_to_buffer.h"
 #include "csrc/ops/copy_from/copy_common.h"
@@ -528,8 +529,9 @@ void ValidateRepeatsLengthMatchesInputDim(const at::Tensor& repeats,
 // Resolves and validates the total output size along the repeated dimension
 // from the host-synchronized sum of `repeats` (with all elements `>= 0`),
 // verifying that any explicit `output_size` is non-negative and matches the
-// sum of `repeats` (unless running under FX graph compilation or manual-sync
-// deferral where placeholder buffers cannot be materialized on host).
+// sum of `repeats` (unless running under FX graph compilation, manual-sync
+// deferral, or graph capture where placeholder buffers cannot be materialized
+// on host).
 int64_t ResolveAndValidateRepeatsTotal(
     const at::Tensor& repeats, const std::optional<int64_t> output_size) {
   if (repeats.numel() == 0) {
@@ -541,7 +543,8 @@ int64_t ResolveAndValidateRepeatsTotal(
         << "expected output_size to be greater than or equal to zero, got "
         << total;
     if (GetEagerMode() == EagerMode::kInternalCompileFxGraph ||
-        GetEagerMode() == EagerMode::kInternalDeferAll) {
+        GetEagerMode() == EagerMode::kInternalDeferAll ||
+        IsCurrentThreadCapturingGraph()) {
       return total;
     }
   }
@@ -641,7 +644,7 @@ at::Tensor AtenRepeatInterleave(const at::Tensor& self,
         TT_ASSIGN_OR_THROW(const mlir::ElementType out_dtype,
                            ConvertTo<mlir::ElementType>(self.scalar_type()));
 
-        if (repeats.numel() == 1) {
+        if (repeats.numel() == 1 && !IsCurrentThreadCapturingGraph()) {
           TT_ASSIGN_OR_THROW(const RepeatsStats stats,
                              ComputeRepeatsSumAndMinOnHost(repeats));
           const int64_t scalar_repeats = stats.sum;
@@ -684,7 +687,12 @@ at::Tensor AtenRepeatInterleave(const at::Tensor& self,
           resolved_dim = wrapped_dim;
           dim_size = self.size(wrapped_dim);
         }
-        ValidateRepeatsLengthMatchesInputDim(repeats, dim_size);
+        if (repeats.numel() != 1) {
+          ValidateRepeatsLengthMatchesInputDim(repeats, dim_size);
+        } else if (dim_size == 0 && output_size.has_value()) {
+          ValidateRepeatInterleaveSelfInt(self, /*repeats=*/0, dim,
+                                          c10::SymInt(*output_size));
+        }
 
         // Resolve the output size from explicit `output_size` or via host sync
         // (`CopyTpuToCpu`), verifying non-negativity of `output_size` or all
@@ -706,10 +714,12 @@ at::Tensor AtenRepeatInterleave(const at::Tensor& self,
           return empty;
         }
 
-        auto shlo_builder = [resolved_dim, resolved_output_size](
-                                FixedSizeSpan<mlir::MlirOp, 2> inputs)
+        auto shlo_builder = [resolved_dim, resolved_output_size,
+                             dim_size](FixedSizeSpan<mlir::MlirOp, 2> inputs)
             -> absl::StatusOr<mlir::MlirOp> {
-          return BuildRepeatInterleaveShlo(inputs[0], inputs[1], resolved_dim,
+          TT_ASSIGN_OR_RETURN(const mlir::MlirOp repeats_op,
+                              BroadcastIfNeeded(inputs[1], {dim_size}));
+          return BuildRepeatInterleaveShlo(inputs[0], repeats_op, resolved_dim,
                                            resolved_output_size);
         };
 
@@ -1064,6 +1074,11 @@ absl::StatusOr<bool> TryExtractScalarRepeatCount(
     return false;
   }
   if (!IsFakeOrFunctorchTensor(repeats)) {
+    // Do not materialize or invalidate capture when recording; if output_size
+    // is omitted, the variable-length fallback will invalidate capture.
+    if (IsCurrentThreadCapturingGraph()) {
+      return false;
+    }
     // Reading the values of `repeats` needs the underlying tensor. This only
     // happens for real (non-fake) data, whose shapes are concrete.
     const auto stats = ComputeRepeatsSumAndMinOnHost(repeats.UnsafeToTensor());

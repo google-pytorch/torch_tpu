@@ -105,6 +105,7 @@
 #include "csrc/eager/device_buffer.h"
 #include "csrc/eager/eager_mode.h"
 #include "csrc/eager/events_queue.h"
+#include "csrc/eager/graph_capture_state.h"
 #include "csrc/eager/materialize.h"
 #include "csrc/eager/op_dispatcher.h"
 #include "csrc/eager/structured_log_buffer.h"
@@ -182,7 +183,8 @@ absl::StatusOr<xla::Future<void>> FlushAndGetCompletionFuture(
         promise.Set(snapshot.completion_future().Await());
       });
   // The snapshot took the stream's failures; the next sync must report them.
-  internal::MarkStreamActive(stream.device_index, stream.stream_id, future);
+  internal::ReattachStreamCompletionFuture(stream.device_index,
+                                           stream.stream_id, future);
   return future;
 }
 
@@ -299,6 +301,7 @@ class TpuWork : public c10d::Work {
 
  private:
   void SynchronizeImpl() {
+    MaybeEndOrphanedGraphCaptures();
     if (issuing_stream_.has_value()) {
       const DeviceStreamId current = GetCurrentDeviceStreamId();
       if (current.device_index != issuing_stream_->device_index ||
@@ -307,7 +310,8 @@ class TpuWork : public c10d::Work {
         EventSnapshot snapshot(issuing_stream_->device_index,
                                issuing_stream_->stream_id);
         snapshot.Start(std::move(completion));
-        InsertStreamWait(current.device_index, current.stream_id, snapshot);
+        TT_THROW_IF_ERROR(InsertStreamWait(current.device_index,
+                                           current.stream_id, snapshot));
       }
     }
     c10d::Work::synchronize();
