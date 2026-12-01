@@ -25,12 +25,15 @@
 #include "ATen/core/TensorBody.h"
 #include "absl/algorithm/container.h"
 #include "absl/status/status.h"
+#include "absl/status/statusor.h"
 #include "csrc/common/cache_key.h"
 #include "csrc/common/error_utils.h"
 #include "csrc/common/status_builder.h"
 #include "csrc/eager/current_stream.h"
+#include "csrc/eager/device_buffer.h"
 #include "csrc/eager/eager_mode.h"
 #include "csrc/eager/events_queue.h"
+#include "csrc/eager/graph_capture_state.h"
 #include "csrc/eager/structured_log_buffer.h"
 #include "csrc/eager/tensor_to_buffer.h"
 #include "csrc/ops/macros/kernel.h"
@@ -55,28 +58,33 @@ void ValidateAssertionInput(const at::Tensor& self) {
 // Determines whether the assertion check should be scheduled asynchronously on
 // the host. Returns false during graph compilation or when dealing with
 // symbolic / placeholder tensors (e.g. during FX graph tracing or
-// torch.compile).
-bool ShouldScheduleAsyncCheck(const at::Tensor& self) {
+// torch.compile), or while capturing a graph on the current thread. Returns an
+// error if the current stream is captured by another thread or if reading
+// `self` fails (e.g. when another thread is capturing it).
+absl::StatusOr<bool> ShouldScheduleAsyncCheck(const at::Tensor& self) {
   const EagerMode mode = GetEagerMode();
   if (mode == EagerMode::kInternalCompileFxGraph ||
-      mode == EagerMode::kInternalDeferAll) {
+      mode == EagerMode::kInternalDeferAll || IsCurrentThreadCapturingGraph()) {
     return false;
   }
-  const auto buffer_ref_or = GetBuffer(self);
-  if (!buffer_ref_or.ok() || buffer_ref_or->is_placeholder()) {
-    return false;
+  const auto [device_index, stream_id] = GetCurrentDeviceStreamId();
+  if (IsStreamCapturedByAnotherThread(device_index, stream_id)) {
+    return StreamCapturedByAnotherThreadError();
   }
-  return true;
+  TT_ASSIGN_OR_RETURN(const DeviceBufferRef buffer_ref, GetBuffer(self));
+  return !buffer_ref.is_placeholder();
 }
 
 // Schedules an asynchronous assertion check for `self` on the background thread
 // pool. Materializes the tensor's TPU buffer, copies the 1-element scalar to
 // CPU, and evaluates its truth value without blocking the main execution
 // thread.
-void ScheduleAsyncAssertionCheck(const at::Tensor& self,
-                                 const std::string_view assert_msg) {
-  if (!ShouldScheduleAsyncCheck(self)) {
-    return;
+absl::Status ScheduleAsyncAssertionCheck(const at::Tensor& self,
+                                         const std::string_view assert_msg) {
+  TT_ASSIGN_OR_RETURN(const bool should_schedule,
+                      ShouldScheduleAsyncCheck(self));
+  if (!should_schedule) {
+    return absl::OkStatus();
   }
 
   const auto [device_index, stream_id] = GetCurrentDeviceStreamId();
@@ -85,9 +93,12 @@ void ScheduleAsyncAssertionCheck(const at::Tensor& self,
   auto materialized_buf_or =
       MaterializeAndReturn(self, MaterializationReason::kCpuTransfer);
   if (!materialized_buf_or.ok()) {
-    internal::MarkStreamActive(device_index, stream_id,
-                               materialized_buf_or.status());
-    return;
+    if (materialized_buf_or.status().code() == error::kFailedPrecondition) {
+      return materialized_buf_or.status();
+    }
+    return internal::MarkStreamActive(
+        device_index, stream_id,
+        xla::Future<void>(materialized_buf_or.status()));
   }
 
   // Timing details:
@@ -110,8 +121,8 @@ void ScheduleAsyncAssertionCheck(const at::Tensor& self,
 
   // The assertion must be checked on the next stream sync.
   auto [assertion_promise, assertion_future] = xla::MakePromise<void>();
-  internal::MarkStreamActive(device_index, stream_id,
-                             std::move(assertion_future));
+  TT_RETURN_IF_ERROR(internal::MarkStreamActive(device_index, stream_id,
+                                                std::move(assertion_future)));
 
   // Start the transfer immediately but don't record it on the stream;
   // the assertion future is sufficient.
@@ -132,6 +143,7 @@ void ScheduleAsyncAssertionCheck(const at::Tensor& self,
     // The message is the user's, so it is reported as written.
     promise.Set(TT_ERROR(error::kInternal).SetIsUserMessage() << msg);
   });
+  return absl::OkStatus();
 }
 
 }  // namespace
@@ -148,7 +160,7 @@ void AtenAssertAsyncMsg(const at::Tensor& self, std::string_view assert_msg) {
       (self, IgnoreInCacheKey(assert_msg, "message does not affect TPU graph")),
       {
         ValidateAssertionInput(self);
-        ScheduleAsyncAssertionCheck(self, assert_msg);
+        TT_THROW_IF_ERROR(ScheduleAsyncAssertionCheck(self, assert_msg));
       });
 }
 
