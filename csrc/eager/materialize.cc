@@ -59,6 +59,7 @@
 #include "csrc/eager/eager_mode.h"
 #include "csrc/eager/events_queue.h"
 #include "csrc/eager/execution_task.h"
+#include "csrc/eager/graph_capture_state.h"
 #include "csrc/eager/split_traversal.h"
 #include "csrc/eager/structured_log_buffer.h"
 #include "csrc/eager/traversal_utils.h"
@@ -721,6 +722,17 @@ absl::StatusOr<std::vector<SharedDeviceBufferList>> GetUniqueDeferredNodes(
   return nodes_to_materialize;
 }
 
+}  // namespace
+
+absl::Status MaterializeWhileCapturingGraphError() {
+  return InvalidateCurrentThreadGraphCapture(
+      TT_ERROR(error::kFailedPrecondition)
+      << "cannot materialize tensors or synchronize streams while capturing a "
+         "graph");
+}
+
+namespace {
+
 // Dispatches only as many stream materialization tasks as necessary to ensure
 // all deferred nodes in `items` are enqueued for materialization.
 // Note: unlike MaterializeStream (which always enqueues a stream sync, even if
@@ -731,6 +743,9 @@ template <typename T>
 absl::Status MaterializeSpan(absl::Span<const T> items,
                              MaterializationReason reason,
                              GraphSplitMode graph_split_mode) {
+  if (ABSL_PREDICT_FALSE(IsCurrentThreadCapturingGraph())) {
+    return MaterializeWhileCapturingGraphError();
+  }
   if (items.empty()) {
     return absl::OkStatus();
   }
@@ -810,6 +825,12 @@ absl::StatusOr<std::vector<DeviceBufferRef>> EnqueueExecutableWithOutputs(
     std::vector<DeviceBufferRef> outputs, const c10::DeviceIndex device_index,
     const c10::StreamId stream_id, const EagerMode eager_mode,
     const std::string_view task_name) {
+  // A compiled executable would run during capture instead of being captured.
+  if (ABSL_PREDICT_FALSE(IsCurrentThreadCapturingGraph())) {
+    return InvalidateCurrentThreadGraphCapture(
+        TT_ERROR(error::kFailedPrecondition)
+        << "cannot run compiled executables while capturing a graph");
+  }
   TT_RETURN_IF_ERROR(MarkPinnedHostOutputs(outputs, executable));
 
   // FromExecutable will check to make sure all arguments are materializing
@@ -885,6 +906,9 @@ absl::StatusOr<EventSnapshot> MaterializeStream(
     c10::DeviceIndex device_index, c10::StreamId stream_id,
     MaterializationReason reason, GraphSplitMode mode,
     absl::Span<const SharedDeviceBufferList> must_materialize) {
+  if (ABSL_PREDICT_FALSE(IsCurrentThreadCapturingGraph())) {
+    return MaterializeWhileCapturingGraphError();
+  }
 #ifndef NDEBUG
   for (const auto& node : must_materialize) {
     ABSL_CHECK_EQ(node->device_index(),  // CRASH_OK=not visible to Python
@@ -908,6 +932,9 @@ absl::StatusOr<std::vector<EventSnapshot>> MaterializeDevice(
     c10::DeviceIndex device_index, MaterializationReason reason,
     GraphSplitMode mode,
     absl::Span<const SharedDeviceBufferList> must_materialize) {
+  if (ABSL_PREDICT_FALSE(IsCurrentThreadCapturingGraph())) {
+    return MaterializeWhileCapturingGraphError();
+  }
 #ifndef NDEBUG
   for (const auto& node : must_materialize) {
     ABSL_CHECK_EQ(node->device_index(),  // CRASH_OK=not visible to Python
