@@ -242,21 +242,38 @@ bool ComputeStartAndLimit(const StridedLayout& layout_before_reshape,
   return true;
 }
 
-// Number of elements an array of these sizes occupies on TPU when its two
-// minor-most dimensions are padded to an (8, 128) tile. Used only to compare
-// two shapes holding the same elements.
-int64_t TpuTiledElementCount(absl::Span<const int64_t> sizes) {
+// Approximate number of elements an array of these sizes occupies on TPU:
+// size-1 dimensions are dropped (they are not tiled), the two minor-most
+// remaining dimensions are padded to an (8, 128) tile, and a single remaining
+// dimension is padded to 1024. Only used as a relative padded-size heuristic to
+// compare the sliced pre-reshape intermediate against the full reshape output,
+// so it is computed in floating point to avoid overflow.
+double TpuTiledElementCount(absl::Span<const int64_t> sizes) {
   constexpr int64_t kSublanes = 8;
   constexpr int64_t kLanes = 128;
   auto round_up = [](int64_t x, int64_t m) { return (x + m - 1) / m * m; };
-  const int rank = sizes.size();
-  int64_t count = 1;
-  for (int i = 0; i < rank - 2; ++i) {
-    count *= sizes[i];
+  std::vector<int64_t> dims;
+  for (int64_t size : sizes) {
+    if (size == 0) {
+      return 0;
+    }
+    if (size != 1) {
+      dims.push_back(size);
+    }
   }
-  const int64_t minor = rank >= 1 ? sizes[rank - 1] : 1;
-  const int64_t second_minor = rank >= 2 ? sizes[rank - 2] : 1;
-  return count * round_up(second_minor, kSublanes) * round_up(minor, kLanes);
+  if (dims.empty()) {
+    return 1;
+  }
+  if (dims.size() == 1) {
+    return static_cast<double>(round_up(dims[0], kSublanes * kLanes));
+  }
+  double count = 1;
+  for (size_t i = 0; i + 2 < dims.size(); ++i) {
+    count *= static_cast<double>(dims[i]);
+  }
+  return count *
+         static_cast<double>(round_up(dims[dims.size() - 2], kSublanes)) *
+         static_cast<double>(round_up(dims.back(), kLanes));
 }
 
 // Suppose we have a non-overlapping, row-major layout, to which we apply a

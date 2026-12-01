@@ -347,6 +347,25 @@ TEST(Simplify, DoNotMoveSliceBeforeReshapeThatWidensNarrowMinorDim) {
   SimplifyTest({2, 2, 4, 2}, std::move(sequence), std::move(expected));
 }
 
+TEST(Simplify, MoveSliceBeforeReshapeIgnoresTrailingUnitDim) {
+  // Equivalent to:
+  // torch.arange(1024).view(4, 256, 1).view(4, 256)[:2]
+  // The (2, 256, 1) intermediate is no larger on TPU than the (4, 256) reshape
+  // (size-1 dimensions are not tiled), so the slice still moves first.
+  SimplifyTest(
+      {4, 256, 1},
+      {ReshapePrimitive{.base_sizes = {4, 256, 1}, .new_sizes = {4, 256}},
+       SlicePrimitive{
+           .slice_dims =
+               {{.start_index = 0, .limit_index = 2, .stride = 1},
+                {.start_index = 0, .limit_index = 256, .stride = 1}}}},
+      {SlicePrimitive{
+           .slice_dims = {{.start_index = 0, .limit_index = 2, .stride = 1},
+                          {.start_index = 0, .limit_index = 256, .stride = 1},
+                          {.start_index = 0, .limit_index = 1, .stride = 1}}},
+       ReshapePrimitive{.base_sizes = {2, 256, 1}, .new_sizes = {2, 256}}});
+}
+
 TEST(ViewPrimitiveEquality, ConjPrimitive) {
   ViewPrimitive c1 = ConjPrimitive{.is_set = true};
   ViewPrimitive c2 = ConjPrimitive{.is_set = true};
