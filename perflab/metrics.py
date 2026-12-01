@@ -143,7 +143,8 @@ class PerformanceMetrics(MetricsInterface):
       the process, or None if it was not measured. Only exported if measured.
     model_flops_per_step: The model FLOPs of one benchmark step (see
       perflab/flops.py), or None if they were not counted. Only exported, with
-      the achieved TFLOP/s derived from it, if counted.
+      the achieved TFLOP/s derived from it, if counted; the TFLOP/s and MFU are
+      not derived from a count of 0.
     peak_flops_per_second: The peak FLOP/s of the device for the benchmark's
       dtype, or None if unknown. The model FLOPs utilization (MFU) is only
       exported if both it and `model_flops_per_step` are known.
@@ -204,10 +205,16 @@ class PerformanceMetrics(MetricsInterface):
 
     The wall-time achieved TFLOP/s and MFU come from the same step time as the
     throughput (`throughput_step_time_seconds`).
+
+    A count of 0 FLOPs is exported, as it tells that the step's ops have no
+    `FlopCounterMode` formula, but no FLOP rates or MFU are derived from it:
+    they would read as a real utilization of 0 rather than an unknown one.
     """
     if self.model_flops_per_step is None:
       return {}
     res = {"model_flops_per_step": self.model_flops_per_step}
+    if self.model_flops_per_step <= 0:
+      return res
     for prefix, step_time in (
         ("", self.throughput_step_time_seconds),
         ("device_", self.average_post_warmup_device_time_seconds),
