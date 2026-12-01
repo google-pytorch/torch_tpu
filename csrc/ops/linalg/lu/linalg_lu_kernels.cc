@@ -30,18 +30,17 @@
 #include "ATen/ops/_linalg_check_errors.h"
 #include "ATen/ops/add.h"
 #include "ATen/ops/any.h"
-#include "ATen/ops/arange.h"
 #include "ATen/ops/argmax.h"
 #include "ATen/ops/diagonal.h"
 #include "ATen/ops/empty.h"
 #include "ATen/ops/empty_like.h"
 #include "ATen/ops/eq.h"
 #include "ATen/ops/eye.h"
-#include "ATen/ops/gather.h"
-#include "ATen/ops/reshape.h"
 #include "ATen/ops/tril.h"
 #include "ATen/ops/triu.h"
 #include "ATen/ops/where.h"
+#include "absl/log/absl_check.h"
+#include "absl/log/absl_log.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "c10/core/ScalarType.h"
@@ -51,6 +50,7 @@
 #include "csrc/common/dimension_types.h"
 #include "csrc/common/dtype.h"
 #include "csrc/common/error_utils.h"
+#include "csrc/common/fixed_size_span.h"
 #include "csrc/common/to_string.h"
 #include "csrc/common/utils.h"
 #include "csrc/eager/op_dispatcher.h"
@@ -66,6 +66,7 @@
 #include "mlir/IR/TypeRange.h"
 #include "mlir/IR/Types.h"
 #include "mlir/IR/ValueRange.h"
+#include "mlir/Support/LLVM.h"
 #include "stablehlo/dialect/StablehloOps.h"
 #include "stablehlo/integrations/cpp/builder/AttrTypeBuilderUtil.h"
 #include "stablehlo/integrations/cpp/builder/MlirBuilder.h"
@@ -425,47 +426,82 @@ absl::Status ValidatePivotsShape(const at::Tensor& tensor,
   return absl::OkStatus();
 }
 
+absl::StatusOr<int64_t> GetPivotedDimSize(const int64_t rows,
+                                          const int64_t cols,
+                                          const LuPivotTarget target) {
+  switch (target) {
+    case LuPivotTarget::kRows:
+      return rows;
+    case LuPivotTarget::kColumns:
+      return cols;
+    default:
+      return TT_ERROR(  // ERROR_COV_INFEASIBLE=invalid enum
+                 error::kInvalidArgument)
+             << "unsupported LU pivot target: " << static_cast<int>(target);
+  }
+}
+
+absl::StatusOr<std::string_view> PivotTargetCacheKey(
+    const LuPivotTarget target) {
+  switch (target) {
+    case LuPivotTarget::kRows:
+      return "rows";
+    case LuPivotTarget::kColumns:
+      return "columns";
+    default:
+      return TT_ERROR(  // ERROR_COV_INFEASIBLE=invalid enum
+                 error::kInvalidArgument)
+             << "unsupported LU pivot target: " << static_cast<int>(target);
+  }
+}
+
+absl::StatusOr<std::string_view> PivotDirectionCacheKey(
+    const LuPivotDirection direction) {
+  switch (direction) {
+    case LuPivotDirection::kForward:
+      return "forward";
+    case LuPivotDirection::kInverse:
+      return "inverse";
+    default:
+      return TT_ERROR(  // ERROR_COV_INFEASIBLE=invalid enum
+                 error::kInvalidArgument)
+             << "unsupported LU pivot direction: "
+             << static_cast<int>(direction);
+  }
+}
+
 // Applies permutation represented by `pivots` in-place to either rows or
-// columns of `tensor`. If inverse=true, applies the inverse permutation.
+// columns of `tensor`.
 absl::Status ApplyPivotsInPlace(at::Tensor& tensor, const at::Tensor& pivots,
-                                bool to_rows, bool inverse) {
-  const int64_t size = to_rows ? tensor.size(-2) : tensor.size(-1);
+                                const LuPivotOptions& options) {
+  TT_ASSIGN_OR_RETURN(
+      const int64_t size,
+      GetPivotedDimSize(tensor.size(-2), tensor.size(-1), options.target));
+  TT_ASSIGN_OR_RETURN(const std::string_view target_key,
+                      PivotTargetCacheKey(options.target));
+  TT_ASSIGN_OR_RETURN(const std::string_view direction_key,
+                      PivotDirectionCacheKey(options.direction));
   TT_RETURN_IF_ERROR(ValidatePivotsShape(tensor, pivots, size));
 
   if (tensor.numel() == 0 || pivots.numel() == 0) {
     return absl::OkStatus();
   }
 
-  // Flatten batch dimensions.
-  const at::Tensor pivots_flat =
-      at::reshape(pivots, {-1, pivots.size(-1)}).to(at::kLong).sub(1);
-  const int64_t n_batch = pivots_flat.size(0);
-  const int64_t n_pivots = pivots_flat.size(1);
-  at::Tensor permutation = at::arange(size, pivots.options().dtype(at::kLong))
-                               .unsqueeze(0)
-                               .expand({n_batch, size})
-                               .clone();
-  for (int64_t i = 0; i < n_pivots; ++i) {
-    // Forward swaps apply P^T, reverse swaps apply P.
-    const int64_t k = inverse ? i : n_pivots - 1 - i;
-    const at::Tensor pivot_index = pivots_flat.select(1, k).unsqueeze(1);
-    const at::Tensor permutation_at_k =
-        permutation.select(1, k).unsqueeze(1).clone();
-    const at::Tensor permutation_at_pivot =
-        at::gather(permutation, 1, pivot_index);
-    permutation.select(1, k).copy_(permutation_at_pivot.squeeze(1));
-    permutation.scatter_(1, pivot_index, permutation_at_k);
-  }
-  const int64_t rows = tensor.size(-2);
-  const int64_t cols = tensor.size(-1);
-  const at::Tensor tensor_flat = tensor.reshape({n_batch, rows, cols});
-  const at::Tensor gather_indices =
-      to_rows ? permutation.unsqueeze(2).expand({n_batch, rows, cols})
-              : permutation.unsqueeze(1).expand({n_batch, rows, cols});
-  const at::Tensor permuted =
-      at::gather(tensor_flat, to_rows ? 1 : 2, gather_indices);
-  tensor.copy_(permuted.reshape(tensor.sizes()));
-  return absl::OkStatus();
+  TT_ASSIGN_OR_RETURN(const mlir::ElementType out_dtype,
+                      ConvertTo<mlir::ElementType>(tensor.scalar_type()));
+  auto cache_keys = OpParamCacheKeys::Empty();
+  TT_RETURN_IF_ERROR(cache_keys.SetParam("step", "P"));
+  TT_RETURN_IF_ERROR(cache_keys.SetParam("target", target_key));
+  TT_RETURN_IF_ERROR(cache_keys.SetParam("direction", direction_key));
+
+  auto op_builder = [options](FixedSizeSpan<mlir::MlirOp, 2> inputs)
+      -> absl::StatusOr<mlir::MlirOp> {
+    return ApplyLuPivots(inputs[0], inputs[1], options);
+  };
+  return DispatchOpOut<2>(std::move(op_builder), {tensor, pivots}, tensor,
+                          {.out_dtype = out_dtype,
+                           .out_dims = tensor.sizes(),
+                           .op_param_cache_keys = std::move(cache_keys)});
 }
 
 absl::Status ValidateLuUnpackInputs(const at::Tensor& lu_data,
@@ -558,7 +594,9 @@ absl::Status UnpackLuPivots(const at::Tensor& lu_pivots, bool unpack_pivots,
   if (p.numel() > 0) {
     p.copy_(at::eye(m, p.options()));
   }
-  return ApplyPivotsInPlace(p, lu_pivots, /*to_rows=*/true, /*inverse=*/false);
+  return ApplyPivotsInPlace(p, lu_pivots,
+                            {.target = LuPivotTarget::kRows,
+                             .direction = LuPivotDirection::kForward});
 }
 
 absl::Status ValidateLuSolveDtypesAndDevice(const at::Tensor& lu,
@@ -645,7 +683,255 @@ absl::Status ValidateLuFactorExInputs(const at::Tensor& a, const at::Tensor& lu,
   return absl::OkStatus();
 }
 
+// Converts 1-indexed LU pivots into 0-indexed I32 pivots flattened to
+// `{num_batches, num_pivots}`, filling padded positions past runtime `P` with
+// identity swaps and clamping indices to `[0, size - 1]`.
+mlir::MlirOp BuildNormalizedPivots(const StaticAtBounds& static_pivots,
+                                   const int64_t pivots_rank,
+                                   const int64_t num_batches,
+                                   const int64_t num_pivots,
+                                   const int64_t size) {
+  namespace stablehlo = mlir::stablehlo;
+  mlir::MlirOp pivots_i32 =
+      stablehlo::ConvertElementType(static_pivots.op, mlir::ElementType::I32);
+  mlir::MlirOp ones_piv = MakeConstantLike(pivots_i32, 1);
+  mlir::MlirOp pivots_zero_based = stablehlo::Subtract(pivots_i32, ones_piv);
+  mlir::MlirOp identity_pivots = stablehlo::IotaLike(
+      pivots_zero_based, pivots_rank - 1, mlir::ElementType::I32);
+  mlir::MlirOp filled_pivots = FillPastRuntimeSizes(
+      pivots_zero_based, identity_pivots, static_pivots.runtime_sizes);
+  mlir::MlirOp zero_piv = MakeConstantLike(filled_pivots, 0);
+  mlir::MlirOp max_piv = MakeConstantLike(filled_pivots, size - 1);
+  mlir::MlirOp clamped_pivots =
+      stablehlo::Clamp(zero_piv, filled_pivots, max_piv);
+  return stablehlo::Reshape(clamped_pivots, {num_batches, num_pivots});
+}
+
+// Builds the `{num_batches, size}` permutation index map by iteratively
+// applying each step's swap `(k, pivots[k])` to an identity iota.
+absl::StatusOr<mlir::MlirOp> BuildPivotPermutation(
+    mlir::MlirOp pivots_flat, const int64_t num_batches,
+    const int64_t num_pivots, const int64_t size,
+    const LuPivotDirection direction) {
+  namespace stablehlo = mlir::stablehlo;
+  switch (direction) {
+    case LuPivotDirection::kForward:
+    case LuPivotDirection::kInverse:
+      break;
+    default:
+      return TT_ERROR(  // ERROR_COV_INFEASIBLE=invalid enum
+                 error::kInvalidArgument)
+             << "unsupported LU pivot direction: "
+             << static_cast<int>(direction);
+  }
+
+  mlir::MlirBuilder& builder = pivots_flat.getBuilder();
+  const mlir::RankedTensorType perm_type = mlir::makeTensorType(
+      builder.getContext(), {num_batches, size}, mlir::ElementType::I32);
+  mlir::MlirOp init_perm =
+      stablehlo::Iota(builder, perm_type, /*iota_dimension=*/1);
+  mlir::MlirOp zero_i32 =
+      MakeScalarConstant(builder, 0, mlir::ElementType::I32);
+
+  mlir::SmallVector<mlir::MlirOp> while_results = stablehlo::While(
+      builder, {zero_i32, init_perm, pivots_flat},
+      [num_pivots](mlir::RegionBuilder& cond) {
+        mlir::SmallVector<mlir::MlirOp> args =
+            stablehlo::Arguments(cond, cond.getOp<stablehlo::WhileOp>());
+        mlir::MlirOp limit =
+            MakeScalarConstant(cond, num_pivots, mlir::ElementType::I32);
+        mlir::MlirOp cond_val = stablehlo::Compare(
+            args[0], limit, stablehlo::ComparisonDirection::LT);
+        stablehlo::Return(cond, cond_val);
+      },
+      [num_batches, num_pivots, size, direction,
+       perm_type](mlir::RegionBuilder& body) {
+        mlir::SmallVector<mlir::MlirOp> args =
+            stablehlo::Arguments(body, body.getOp<stablehlo::WhileOp>());
+        mlir::MlirOp step = args[0];
+        mlir::MlirOp perm = args[1];
+        mlir::MlirOp pivs = args[2];
+
+        mlir::MlirOp one_i32 =
+            MakeScalarConstant(body, 1, mlir::ElementType::I32);
+        mlir::MlirOp next_step = stablehlo::Add(step, one_i32);
+
+        mlir::MlirOp k = step;
+        switch (direction) {
+          case LuPivotDirection::kForward: {
+            mlir::MlirOp last_idx = MakeScalarConstant(body, num_pivots - 1,
+                                                       mlir::ElementType::I32);
+            k = stablehlo::Subtract(last_idx, step);
+            break;
+          }
+          case LuPivotDirection::kInverse:
+            break;
+          default:
+            ABSL_LOG(FATAL)  // CRASH_OK=validated before stablehlo::While.
+                << "Unsupported LU pivot direction: "
+                << static_cast<int>(direction) << ". This is a TorchTPU bug.";
+        }
+
+        mlir::MlirOp zero_idx =
+            MakeScalarConstant(body, 0, mlir::ElementType::I32);
+        mlir::MlirOp pk_slice =
+            stablehlo::DynamicSlice(pivs, {zero_idx, k}, {num_batches, 1});
+        mlir::MlirOp val_at_k_slice =
+            stablehlo::DynamicSlice(perm, {zero_idx, k}, {num_batches, 1});
+
+        mlir::MlirOp col_iota =
+            stablehlo::Iota(body, perm_type, /*iota_dimension=*/1);
+        mlir::MlirOp pk_bcast =
+            stablehlo::BroadcastInDim(perm_type, pk_slice, {0, 1});
+        mlir::MlirOp k_bcast = stablehlo::BroadcastInDim(perm_type, k, {});
+        mlir::MlirOp val_at_k_bcast =
+            stablehlo::BroadcastInDim(perm_type, val_at_k_slice, {0, 1});
+
+        mlir::MlirOp is_pk = stablehlo::Compare(
+            col_iota, pk_bcast, stablehlo::ComparisonDirection::EQ);
+        mlir::MlirOp zero_perm = MakeConstantLike(perm, 0);
+        mlir::MlirOp masked_at_pk = stablehlo::Select(is_pk, perm, zero_perm);
+        mlir::MlirOp val_at_pk_1d =
+            stablehlo::Reduce(body, {masked_at_pk}, {zero_idx},
+                              [](mlir::RegionBuilder& rb) {
+                                stablehlo::buildReduceBody<stablehlo::AddOp>(
+                                    rb.getOpBuilder().getI32Type(),
+                                    rb.getRegion(), rb.getOpBuilder());
+                              },
+                              {1})[0];
+        mlir::MlirOp val_at_pk_bcast =
+            stablehlo::BroadcastInDim(perm_type, val_at_pk_1d, {0});
+
+        mlir::MlirOp is_k = stablehlo::Compare(
+            col_iota, k_bcast, stablehlo::ComparisonDirection::EQ);
+        mlir::MlirOp after_pk = stablehlo::Select(is_pk, val_at_k_bcast, perm);
+        mlir::MlirOp next_perm =
+            stablehlo::Select(is_k, val_at_pk_bcast, after_pk);
+        if (num_pivots > size) {
+          // When `pivots` has a bounded dynamic upper bound > `size`, loop
+          // steps `k >= size` are past runtime `P <= size`; explicitly keep
+          // `perm` unchanged rather than relying on DynamicSlice/Clamp
+          // clamping.
+          mlir::MlirOp size_i32 =
+              MakeScalarConstant(body, size, mlir::ElementType::I32);
+          mlir::MlirOp k_in_bounds = stablehlo::Compare(
+              k, size_i32, stablehlo::ComparisonDirection::LT);
+          mlir::MlirOp in_bounds_bcast = stablehlo::BroadcastInDim(
+              GetTensorTypeOrDie(is_k), k_in_bounds, {});
+          next_perm = stablehlo::Select(in_bounds_bcast, next_perm, perm);
+        }
+        stablehlo::Return(body, {next_step, next_perm, pivs});
+      });
+  return while_results[1];
+}
+
+// Gathers whole row or column slices of `static_input` according to
+// `final_perm` and restores `static_input`'s bounded dynamic dimensions.
+absl::StatusOr<mlir::MlirOp> GatherPermutedTensor(
+    const StaticAtBounds& static_input, mlir::MlirOp final_perm,
+    const int64_t num_batches, const int64_t rows, const int64_t cols,
+    const int64_t size, const LuPivotTarget target) {
+  namespace stablehlo = mlir::stablehlo;
+  int64_t offset_dim = 0;
+  int64_t collapsed_dim = 0;
+  Dimensions slice_sizes;
+  switch (target) {
+    case LuPivotTarget::kRows:
+      offset_dim = 2;
+      collapsed_dim = 1;
+      slice_sizes = {1, 1, cols};
+      break;
+    case LuPivotTarget::kColumns:
+      offset_dim = 1;
+      collapsed_dim = 2;
+      slice_sizes = {1, rows, 1};
+      break;
+    default:
+      return TT_ERROR(  // ERROR_COV_INFEASIBLE=invalid enum
+                 error::kInvalidArgument)
+             << "unsupported LU pivot target: " << static_cast<int>(target);
+  }
+
+  const mlir::RankedTensorType static_in_type =
+      GetTensorTypeOrDie(static_input.op);
+  mlir::MlirOp flat_input =
+      stablehlo::Reshape(static_input.op, {num_batches, rows, cols});
+  mlir::MlirOp gather_indices =
+      stablehlo::Reshape(final_perm, {num_batches, size, 1});
+
+  const stablehlo::GatherDimensionNumbersAttr gather_dnums =
+      stablehlo::GatherDimensionNumbersAttr::get(
+          static_in_type.getContext(),
+          /*offset_dims=*/{offset_dim},
+          /*collapsed_slice_dims=*/{collapsed_dim},
+          /*operand_batching_dims=*/{0},
+          /*start_indices_batching_dims=*/{0},
+          /*start_index_map=*/{collapsed_dim},
+          /*index_vector_dim=*/2);
+  mlir::MlirOp permuted_flat =
+      stablehlo::Gather(flat_input, gather_indices, gather_dnums, slice_sizes,
+                        /*indices_are_sorted=*/false);
+  mlir::MlirOp permuted =
+      stablehlo::Reshape(permuted_flat, static_in_type.getShape());
+  return RestoreDynamicDimSizes(permuted, static_input.runtime_sizes);
+}
+
 }  // namespace
+
+absl::StatusOr<mlir::MlirOp> ApplyLuPivots(mlir::MlirOp input,
+                                           mlir::MlirOp pivots,
+                                           const LuPivotOptions& options) {
+  const mlir::RankedTensorType input_type = GetTensorTypeOrDie(input);
+  const mlir::RankedTensorType pivots_type = GetTensorTypeOrDie(pivots);
+  const int64_t rank = input_type.getRank();
+  const int64_t pivots_rank = pivots_type.getRank();
+  ABSL_CHECK_GE(rank, 2)  // CRASH_OK=internal invariant.
+      << "Expected rank >= 2, got " << rank << ". This is a TorchTPU bug.";
+  ABSL_CHECK_EQ(pivots_rank, rank - 1)  // CRASH_OK=internal invariant.
+      << "Expected pivots rank (" << pivots_rank << ") == input rank - 1 ("
+      << (rank - 1) << "). This is a TorchTPU bug.";
+
+  // Convert to static upper bounds so multi-dimensional bounded batches can be
+  // reshaped into `{num_batches, ...}`, stepped inside the fixed-type
+  // `stablehlo::While` loop (padding past runtime `P` with identity pivots),
+  // and permuted via whole-slice `stablehlo::Gather` instead of broadcasting
+  // indices for elementwise `BuildGatherShlo`. Dynamic sizes are restored on
+  // return.
+  const StaticAtBounds static_input = MakeStaticAtBounds(input);
+  const StaticAtBounds static_pivots = MakeStaticAtBounds(pivots);
+  const mlir::RankedTensorType static_in_type =
+      GetTensorTypeOrDie(static_input.op);
+  const mlir::RankedTensorType static_piv_type =
+      GetTensorTypeOrDie(static_pivots.op);
+
+  int64_t num_batches = 1;
+  for (int64_t d = 0; d < rank - 2; ++d) {
+    TT_RET_CHECK(static_in_type.getDimSize(d) == static_piv_type.getDimSize(d),
+                 error::kInvalidArgument)
+        << "expected input and pivots to have matching batch upper bounds at "
+           "dimension "
+        << d << ", got " << static_in_type.getDimSize(d) << " and "
+        << static_piv_type.getDimSize(d);
+    num_batches *= static_in_type.getDimSize(d);
+  }
+  const int64_t rows = static_in_type.getDimSize(rank - 2);
+  const int64_t cols = static_in_type.getDimSize(rank - 1);
+  TT_ASSIGN_OR_RETURN(const int64_t size,
+                      GetPivotedDimSize(rows, cols, options.target));
+  const int64_t num_pivots = static_piv_type.getDimSize(pivots_rank - 1);
+  if (num_batches == 0 || rows == 0 || cols == 0 || num_pivots == 0) {
+    return input;
+  }
+
+  const mlir::MlirOp pivots_flat = BuildNormalizedPivots(
+      static_pivots, pivots_rank, num_batches, num_pivots, size);
+  TT_ASSIGN_OR_RETURN(
+      const mlir::MlirOp final_perm,
+      BuildPivotPermutation(pivots_flat, num_batches, num_pivots, size,
+                            options.direction));
+  return GatherPermutedTensor(static_input, final_perm, num_batches, rows, cols,
+                              size, options.target);
+}
 
 std::tuple<at::Tensor&, at::Tensor&, at::Tensor&> AtenLinalgLuFactorExOut(
     const at::Tensor& a, bool pivot, bool check_errors, at::Tensor& lu,
@@ -766,11 +1052,14 @@ at::Tensor& AtenLinalgLuSolveOut(const at::Tensor& lu, const at::Tensor& pivots,
         // This is true in cases 1 and 3.
         const bool inversion_order_is_p_l_u = left ^ adjoint;
 
-        const auto p_inversion = [pivots, inversion_order_is_p_l_u,
-                                  left](at::Tensor& t) -> absl::Status {
-          TT_RETURN_IF_ERROR(
-              ApplyPivotsInPlace(t, pivots, /*to_rows=*/left,
-                                 /*inverse=*/inversion_order_is_p_l_u));
+        const LuPivotOptions pivot_options{
+            .target = left ? LuPivotTarget::kRows : LuPivotTarget::kColumns,
+            .direction = inversion_order_is_p_l_u ? LuPivotDirection::kInverse
+                                                  : LuPivotDirection::kForward,
+        };
+        const auto p_inversion =
+            [pivots, pivot_options](at::Tensor& t) -> absl::Status {
+          TT_RETURN_IF_ERROR(ApplyPivotsInPlace(t, pivots, pivot_options));
           return absl::OkStatus();
         };
 
