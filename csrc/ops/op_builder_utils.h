@@ -889,6 +889,14 @@ absl::StatusOr<mlir::MlirOp> BuildMaybeSlice(mlir::MlirOp op, int64_t dimension,
                                              int64_t left_pad,
                                              int64_t right_pad);
 
+// Slices `[0, k)` along `dim`, producing exact static size `k` along `dim`.
+//
+// Supports both static and bounded dynamic inputs. All bounded dynamic
+// dimensions other than `dim` are preserved on the output; `dim` becomes
+// static with size `k`.
+absl::StatusOr<mlir::MlirOp> SlicePrefixAlongDim(mlir::MlirOp op, int64_t dim,
+                                                 int64_t k);
+
 // Returns a vector containing all dimensions of the given MlirOp.
 Dimensions GetAllDimensions(mlir::MlirOp op);
 
