@@ -19,6 +19,7 @@ import dataclasses
 import datetime
 import json
 import math
+import re
 from typing import Any
 
 from absl import logging
@@ -84,6 +85,8 @@ class BenchmarkData:
       size of the benchmark ran out of device memory. It then exports
       `SKIPPED_METRIC` and its batch size instead of its metrics, so that an
       assumed out of memory is not exported as a measured one.
+    failure_reason: Why a failed case failed, in one line (see
+      `describe_failure`), or None if unknown or the case did not fail.
   """
 
   spec_name: str
@@ -96,6 +99,40 @@ class BenchmarkData:
   batch_size: int | None = None
   out_of_memory: bool = False
   skipped: bool = False
+  failure_reason: str | None = None
+
+
+# The longest failure reason that is exported, in characters.
+_MAX_FAILURE_REASON_LENGTH = 500
+# A line that already starts with an exception class prefix, e.g.
+# "RuntimeError: ..." or "torch.OutOfMemoryError: ...".
+_NAMED_ERROR_RE = re.compile(
+    r"[A-Za-z_][\w.]*(?:Error|Exception|Warning|Interrupt|Exit): "
+)
+
+
+def describe_failure(e: BaseException) -> str:
+  """Returns why `e` failed a case, in one line, e.g. for `BenchmarkData`.
+
+  The last line of the message, which for an exception relayed from another
+  process (e.g. `torch.multiprocessing`) is the original one's, prefixed with
+  the exception type unless the line already names it.
+
+  Args:
+    e: The exception that failed the case.
+  """
+  lines = [line.strip() for line in str(e).strip().splitlines()]
+  lines = [line for line in lines if line]
+  name = type(e).__name__
+  if not lines:
+    reason = name
+  elif _NAMED_ERROR_RE.match(lines[-1]):
+    reason = lines[-1]
+  else:
+    reason = f"{name}: {lines[-1]}"
+  if len(reason) > _MAX_FAILURE_REASON_LENGTH:
+    reason = reason[: _MAX_FAILURE_REASON_LENGTH - 3] + "..."
+  return reason
 
 
 def _microbenchmark_name(
@@ -128,6 +165,7 @@ def make_benchmark_data(
     batch_size: int | None = None,
     out_of_memory: bool = False,
     skipped: bool = False,
+    failure_reason: str | None = None,
 ) -> BenchmarkData:
   """Returns the record of a case of `spec`, keyed by its microbenchmark name.
 
@@ -142,6 +180,7 @@ def make_benchmark_data(
       microbenchmark name of `spec` (`batch_size_key`), or None.
     out_of_memory: See `BenchmarkData.out_of_memory`.
     skipped: See `BenchmarkData.skipped`.
+    failure_reason: See `BenchmarkData.failure_reason`.
   """
   return BenchmarkData(
       spec_name=spec.name,
@@ -154,6 +193,7 @@ def make_benchmark_data(
       batch_size=batch_size,
       out_of_memory=out_of_memory,
       skipped=skipped,
+      failure_reason=failure_reason,
   )
 
 
@@ -200,6 +240,7 @@ def _log_result(
     warmup_xprof_url: str | None = None,
     post_warmup_xprof_url: str | None = None,
     diagnostics: Mapping[str, Any] | None = None,
+    failure_reason: str | None = None,
 ) -> None:
   """Logs a machine-readable JSON record prefixed with `RESULT_LOG_PREFIX`.
 
@@ -218,6 +259,7 @@ def _log_result(
     post_warmup_xprof_url: The XProf URL of the post-warmup run, if profiled.
     diagnostics: Optional run diagnostics written only to `PERFLAB_RESULT_JSON`
       when non-empty.
+    failure_reason: See `BenchmarkData.failure_reason`.
   """
   try:
     record = {
@@ -233,6 +275,7 @@ def _log_result(
         "test_name": test_name,
         "warmup_xprof_url": warmup_xprof_url,
         "post_warmup_xprof_url": post_warmup_xprof_url,
+        "failure_reason": failure_reason,
         "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat(),
     }
     if diagnostics:
@@ -287,6 +330,7 @@ def export(data: BenchmarkData) -> None:
     warmup_xprof_url = None
     post_warmup_xprof_url = None
     diagnostics = None
+  failure_reason = data.failure_reason if not data.succeeded else None
   # Logged first, so that a failed export still leaves a record in the log.
   _log_result(
       spec_name=data.spec_name,
@@ -304,6 +348,7 @@ def export(data: BenchmarkData) -> None:
       warmup_xprof_url=warmup_xprof_url,
       post_warmup_xprof_url=post_warmup_xprof_url,
       diagnostics=diagnostics,
+      failure_reason=failure_reason,
   )
   export_adapter.export_benchmark_results(
       spec_name=data.spec_name,
@@ -316,6 +361,7 @@ def export(data: BenchmarkData) -> None:
       microbenchmark_name=data.microbenchmark_name,
       warmup_xprof_url=warmup_xprof_url,
       post_warmup_xprof_url=post_warmup_xprof_url,
+      failure_reason=failure_reason,
   )
 
 

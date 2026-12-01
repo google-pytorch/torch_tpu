@@ -295,6 +295,7 @@ class ExportTest(seed_test_utils.RepeatableTest):
         microbenchmark_name="bs16",
         warmup_xprof_url=None,
         post_warmup_xprof_url=None,
+        failure_reason=None,
     )
 
   @mock.patch.object(export_adapter, "export_benchmark_results")
@@ -323,6 +324,7 @@ class ExportTest(seed_test_utils.RepeatableTest):
         microbenchmark_name="bs64",
         warmup_xprof_url=None,
         post_warmup_xprof_url=None,
+        failure_reason=None,
     )
 
   @mock.patch.object(export_adapter, "export_benchmark_results")
@@ -353,6 +355,7 @@ class ExportTest(seed_test_utils.RepeatableTest):
         microbenchmark_name="bs128",
         warmup_xprof_url=None,
         post_warmup_xprof_url=None,
+        failure_reason=None,
     )
 
   def test_export_forwards_xprof_urls_to_link_map(self):
@@ -480,6 +483,68 @@ class ResultLogTest(seed_test_utils.RepeatableTest):
       self.assertIsNotNone(timestamp.tzinfo)
     return records
 
+  def test_describe_failure(self):
+    relayed = RuntimeError(
+        "\n\n-- Process 0 terminated with the following error:\nTraceback"
+        " (most recent call last):\n  File x\nValueError: factory failed\n"
+    )
+    for error, reason in (
+        (RuntimeError("out of memory"), "RuntimeError: out of memory"),
+        (relayed, "ValueError: factory failed"),
+        (AssertionError("Expected: 5"), "AssertionError: Expected: 5"),
+        (ValueError(), "ValueError"),
+        (KeyError("platform"), "KeyError: 'platform'"),
+    ):
+      with self.subTest(reason=reason):
+        self.assertEqual(export_lib.describe_failure(error), reason)
+    long_reason = export_lib.describe_failure(RuntimeError("x" * 1000))
+    self.assertLen(long_reason, 500)
+    self.assertTrue(long_reason.endswith("..."))
+
+  @mock.patch.object(export_adapter, "export_benchmark_results", autospec=True)
+  def test_failure_exports_its_reason(self, mock_export_benchmark_results):
+    spec = types.SimpleNamespace(name="model", microbenchmark_name=None)
+    with self.assertLogs(level="INFO") as logs:
+      export_lib.export(
+          export_lib.make_benchmark_data(
+              spec,
+              platform=target_lib.Platform.V7_1X1X1,
+              framework=mode_lib.Framework.TORCH,
+              run_mode=common.RunMode.COMPILED,
+              succeeded=False,
+              failure_reason="RuntimeError: out of memory",
+          )
+      )
+      export_lib.export(
+          export_lib.make_benchmark_data(
+              spec,
+              platform=target_lib.Platform.V7_1X1X1,
+              framework=mode_lib.Framework.TORCH,
+              run_mode=common.RunMode.COMPILED,
+              succeeded=True,
+              metrics=metrics_lib.PerformanceMetrics(),
+              failure_reason="ignored on success",
+          )
+      )
+
+    self.assertEqual(
+        [
+            c.kwargs["failure_reason"]
+            for c in mock_export_benchmark_results.mock_calls
+        ],
+        [
+            "RuntimeError: out of memory",
+            None,
+        ],
+    )
+    self.assertEqual(
+        [r["failure_reason"] for r in self._read_results(logs.output)],
+        [
+            "RuntimeError: out of memory",
+            None,
+        ],
+    )
+
   @mock.patch.object(export_adapter, "export_benchmark_results")
   def test_unmeasured_failure_exports_no_metrics(
       self, mock_export_benchmark_results
@@ -582,6 +647,7 @@ class ResultLogTest(seed_test_utils.RepeatableTest):
             "test_name": "torch_tpu/v7_2x2x1/model/compiled/torch",
             "warmup_xprof_url": "http://xprof/warmup",
             "post_warmup_xprof_url": "http://xprof/post_warmup",
+            "failure_reason": None,
         },
     )
     self.assertEqual((failed["status"], failed["succeeded"]), ("failed", False))
