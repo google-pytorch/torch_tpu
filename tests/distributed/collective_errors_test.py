@@ -1618,6 +1618,43 @@ class CollectiveErrorsTest(
   def test_all_to_all_collective_errors(self):
     run_all_to_all_collective_errors()
 
+  @absltest.skipIf(
+      utils.get_torch_version() < (2, 12),
+      "torch.accelerator.Graph requires PyTorch >= 2.12.",
+  )
+  def test_async_work_wait_during_graph_capture(self):
+    stream_a = torch.tpu.Stream()
+    stream_b = torch.tpu.Stream()
+    with torch.tpu.stream(stream_a):
+      t = torch.ones((4,), dtype=torch.float32, device="tpu")
+      work = dist.all_reduce(t, op=dist.ReduceOp.SUM, async_op=True)
+    # Start and cache completion before graph capture so work.wait() reaches
+    # InsertStreamWait rather than failing on MaterializeStream.
+    work.is_completed()
+    g = torch.accelerator.Graph()
+    with torch.tpu.stream(stream_b):
+      g.capture_begin()
+      ended = False
+      try:
+        with et.assert_raises_message(
+            RuntimeError,
+            tpu="""wait(): cannot run the operations of a stream while capturing a graph on it""",
+        ):
+          work.wait()
+        ended = True
+        with et.assert_raises_message(
+            RuntimeError,
+            tpu="""graph capture failed because of an earlier error during capture: cannot run the operations of a stream while capturing a graph on it""",
+        ):
+          g.capture_end()
+      finally:
+        if not ended:
+          try:
+            g.capture_end()
+          except RuntimeError:
+            pass
+    stream_a.synchronize()
+
   @unittest.skipIf(
       not hasattr(dist, "_supports_window"),
       "PyTorch distributed window API is not available.",

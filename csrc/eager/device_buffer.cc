@@ -22,6 +22,7 @@
 #include <cstdint>
 #include <cstring>
 #include <memory>
+#include <optional>
 #include <ostream>
 #include <sstream>
 #include <string>
@@ -255,6 +256,24 @@ std::ostream& DeviceBufferList::Data::PrintDebug(std::ostream& os) const {
             << pjrt_buffer->on_device_shape().ToString(true);
 }
 
+void DeviceBufferList::Data::RecordInPlaceWrite(
+    xla::Future<void> ready_future) {
+  {
+    absl::MutexLock lock(in_place_ready_future_mu_);
+    in_place_ready_future_ = std::move(ready_future);
+  }
+  has_in_place_ready_future_.store(true, std::memory_order_release);
+}
+
+std::optional<xla::Future<void>> DeviceBufferList::Data::GetInPlaceReadyFuture()
+    const {
+  if (!has_in_place_ready_future_.load(std::memory_order_acquire)) {
+    return std::nullopt;
+  }
+  absl::MutexLock lock(in_place_ready_future_mu_);
+  return in_place_ready_future_;
+}
+
 size_t DeviceBufferList::size_bytes(int64_t index) const {
   ABSL_CHECK(index >= 0 && index < shapes_.size());  // CRASH_OK
   const auto xla_type = ConvertTo<xla::PrimitiveType>(shapes_[index].dtype());
@@ -336,11 +355,14 @@ int64_t DeviceBufferList::num_elements(int64_t index) const {
 }
 
 absl::Status DeviceBufferList::Synchronize() const {
-  // Fast path: if all buffers in this list have already completed execution,
-  // avoid looping over buffers and re-awaiting PJRT futures.
-  if (is_synchronized_.load(std::memory_order_acquire)) {
+  // Fast path: if all buffers in this list have already completed execution for
+  // the current write epoch, avoid looping over buffers and re-awaiting PJRT
+  // futures.
+  if (is_synchronized()) {
     return absl::OkStatus();
   }
+  const uint64_t sync_epoch =
+      in_place_write_epoch_.load(std::memory_order_acquire);
   for (auto i = 0; i < size(); ++i) {
     TT_ASSIGN_OR_RETURN(auto* buffer, AwaitBuffer(i));
     if (buffer->IsDeleted()) {
@@ -351,10 +373,30 @@ absl::Status DeviceBufferList::Synchronize() const {
         WrapXlaError(future.Await(),
                      /* context= */ "failed to synchronize device buffer"));
   }
-  // Mark the list synchronized so subsequent callers (or multi-tensor output
-  // synchronization loops sharing this DeviceBufferList) short-circuit.
-  is_synchronized_.store(true, std::memory_order_release);
+  if (const std::optional<xla::Future<void>> in_place_ready =
+          GetInPlaceReadyFuture();
+      in_place_ready.has_value()) {
+    TT_RETURN_IF_ERROR(
+        WrapXlaError(in_place_ready->Await(),
+                     /* context= */ "failed to synchronize device buffer"));
+  }
+  // Odd epochs indicate an in-flight `RecordInPlaceWrite()`. Only advance
+  // `synced_epoch_` when an even epoch completed with no concurrent write.
+  if ((sync_epoch & 1) == 0 &&
+      in_place_write_epoch_.load(std::memory_order_acquire) == sync_epoch) {
+    uint64_t prev = synced_epoch_.load(std::memory_order_acquire);
+    while (prev < sync_epoch && !synced_epoch_.compare_exchange_weak(
+                                    prev, sync_epoch, std::memory_order_acq_rel,
+                                    std::memory_order_acquire)) {
+    }
+  }
   return absl::OkStatus();
+}
+
+void DeviceBufferList::RecordInPlaceWrite(xla::Future<void> ready_future) {
+  in_place_write_epoch_.fetch_add(1, std::memory_order_acq_rel);
+  data_.RecordInPlaceWrite(std::move(ready_future));
+  in_place_write_epoch_.fetch_add(1, std::memory_order_acq_rel);
 }
 
 absl::StatusOr<xla::PjRtBuffer* absl_nonnull> DeviceBufferList::AwaitBuffer(
@@ -822,6 +864,41 @@ void DeviceBufferList::RecordChildOp(uint64_t child_index) const {
 }
 
 xla::Future<void> DeviceBufferRef::GetReadyFuture() const {
+  auto wrap_with_in_place =
+      [this](xla::Future<void> base_future) -> xla::Future<void> {
+    const std::optional<xla::Future<void>> in_place_ready =
+        device_buffer_list_->GetInPlaceReadyFuture();
+    if (!in_place_ready.has_value()) {
+      return base_future;
+    }
+    if (in_place_ready->IsKnownReady()) {
+      const absl::Status in_place_status = in_place_ready->Await();
+      if (!in_place_status.ok()) {
+        return xla::Future<void>(
+            WrapXlaError(in_place_status, "buffer failed to execute"));
+      }
+      return base_future;
+    }
+    auto [in_place_promise, mapped_in_place_future] = xla::MakePromise<void>();
+    in_place_ready->OnReady([promise = std::move(in_place_promise),
+                             device_buffer_list = device_buffer_list_](
+                                const absl::Status& status) mutable {
+      promise.Set(WrapXlaError(status, "buffer failed to execute"));
+    });
+    if (base_future.IsKnownReady()) {
+      const absl::Status base_status = base_future.Await();
+      if (!base_status.ok()) {
+        return base_future;
+      }
+      return mapped_in_place_future;
+    }
+    std::vector<xla::Future<void>> both;
+    both.reserve(2);
+    both.push_back(std::move(base_future));
+    both.push_back(std::move(mapped_in_place_future));
+    return xla::JoinFutures(both);
+  };
+
   if (GetMaterializationFuture().IsKnownReady()) {
     auto buffer_or = AwaitBuffer();
     if (!buffer_or.ok()) {
@@ -833,7 +910,7 @@ xla::Future<void> DeviceBufferRef::GetReadyFuture() const {
       if (!status.ok()) {
         return WrapXlaError(status, "buffer failed to execute");
       }
-      return ready_future;
+      return wrap_with_in_place(std::move(ready_future));
     }
     auto [promise, future] = xla::MakePromise<void>();
     ready_future.OnReady([promise = std::move(promise),
@@ -841,7 +918,7 @@ xla::Future<void> DeviceBufferRef::GetReadyFuture() const {
                              const absl::Status& status) mutable {
       promise.Set(WrapXlaError(status, "buffer failed to execute"));
     });
-    return future;
+    return wrap_with_in_place(std::move(future));
   }
 
   auto [promise, future] = xla::MakePromise<void>();
@@ -869,7 +946,11 @@ xla::Future<void> DeviceBufferRef::GetReadyFuture() const {
       device_buffer_list.reset();
     });
   });
-  return future;
+  return wrap_with_in_place(std::move(future));
+}
+
+void DeviceBufferRef::RecordInPlaceWrite(xla::Future<void> ready_future) const {
+  device_buffer_list_->RecordInPlaceWrite(std::move(ready_future));
 }
 
 absl::Status DeviceBufferRef::MarkDynamic(int64_t dimension,
