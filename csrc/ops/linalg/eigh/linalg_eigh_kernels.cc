@@ -89,7 +89,11 @@ absl::Status LinalgEighOut(const at::Tensor& self, std::string_view uplo,
       << "expected the input dtype to be float32 or complex64, got "
       << ToString(vector_dtype);
   if (compute_v && eigenvectors.sizes() == self.sizes()) {
-    at::assert_no_partial_overlap(eigenvectors, self);
+    TT_RET_CHECK(at::get_overlap_status(eigenvectors, self) !=
+                     at::MemOverlapStatus::Partial,
+                 error::kInvalidArgument)
+        << "unsupported operation: some elements of the input tensor and the "
+           "written-to tensor refer to a single memory location";
   }
 
   const EighTriangle triangle =

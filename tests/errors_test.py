@@ -20122,6 +20122,18 @@ Note: this function is intended to be used with the output produced by torch.lin
     ):
       torch.linalg.eigh(a, out=(values, vectors))
 
+  def test_linalg_eigh_out_partial_overlap(self):
+    a = torch.eye(3, device=et.device())
+    values = a.new_empty((3,))
+    vectors = a.mT
+
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""linalg_eigh(): unsupported operation: some elements of the input tensor and the written-to tensor refer to a single memory location""",
+        gpu="""unsupported operation: some elements of the input tensor and the written-to tensor refer to a single memory location. Please clone() the tensor before performing the operation.""",
+    ):
+      torch.linalg.eigh(a, out=(values, vectors))
+
   @parameterized.named_parameters(
       ("eigenvalues", torch.int32, torch.float32),
       ("eigenvectors", torch.float32, torch.int32),
