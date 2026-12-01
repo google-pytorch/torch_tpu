@@ -242,6 +242,23 @@ bool ComputeStartAndLimit(const StridedLayout& layout_before_reshape,
   return true;
 }
 
+// Number of elements an array of these sizes occupies on TPU when its two
+// minor-most dimensions are padded to an (8, 128) tile. Used only to compare
+// two shapes holding the same elements.
+int64_t TpuTiledElementCount(absl::Span<const int64_t> sizes) {
+  constexpr int64_t kSublanes = 8;
+  constexpr int64_t kLanes = 128;
+  auto round_up = [](int64_t x, int64_t m) { return (x + m - 1) / m * m; };
+  const int rank = sizes.size();
+  int64_t count = 1;
+  for (int i = 0; i < rank - 2; ++i) {
+    count *= sizes[i];
+  }
+  const int64_t minor = rank >= 1 ? sizes[rank - 1] : 1;
+  const int64_t second_minor = rank >= 2 ? sizes[rank - 2] : 1;
+  return count * round_up(second_minor, kSublanes) * round_up(minor, kLanes);
+}
+
 // Suppose we have a non-overlapping, row-major layout, to which we apply a
 // reshape, and then a slice. Ideally, we would like to apply the slice
 // before the reshape, for several reasons:
@@ -292,6 +309,19 @@ bool ApplySliceBeforeReshape(const StridedLayout& layout_before,
       .new_sizes = GetSizes(desired_layout),
   };
   if (!ValidateReshape(actual_layout, post_slice_reshape)) {
+    return false;
+  }
+  // The rewrite saves work by not reshaping the whole base, but the slice is
+  // then materialized in the pre-reshape shape. TPU pads the two minor-most
+  // dimensions of an array to its tile, so when the pre-reshape shape has a
+  // narrow minor-most dimension that the reshape would have merged, the sliced
+  // intermediate can take more HBM than reshaping the whole base. E.g. the
+  // Qwen-Image VAE decoder reshapes (1, 576, 1, 2, 256, 2, 256, 2) ->
+  // (576, 1024, 512) and slices rows [512, 1024); slicing first yields
+  // (1, 576, 1, 1, 256, 2, 256, 2), which takes 32x the bytes of the whole
+  // (576, 1024, 512) reshape. Keep the original order in that case.
+  if (TpuTiledElementCount(post_slice_reshape.base_sizes) >
+      TpuTiledElementCount(reshape.new_sizes)) {
     return false;
   }
   // The slice only matches the storage offset and the last element of the

@@ -330,6 +330,23 @@ TEST(Simplify, DoNotMoveSliceBeforeReshapeThatSelectsOtherElements) {
   SimplifyTest({8, 2}, std::move(sequence), std::move(expected));
 }
 
+TEST(Simplify, DoNotMoveSliceBeforeReshapeThatWidensNarrowMinorDim) {
+  // Equivalent to:
+  // torch.arange(32).view(2, 2, 4, 2).view(4, 8)[2:4]
+  // The slice [1:2, :, :, :] of the (2, 2, 4, 2) base selects the same
+  // elements, but the (1, 2, 4, 2) intermediate keeps a minor-most dimension of
+  // size 2. With TPU (8, 128) tile padding it takes more space than the whole
+  // (4, 8) reshape, so the slice stays after the reshape.
+  ViewSequence sequence = {
+      ReshapePrimitive{.base_sizes = {2, 2, 4, 2}, .new_sizes = {4, 8}},
+      SlicePrimitive{
+          .slice_dims = {{.start_index = 2, .limit_index = 4, .stride = 1},
+                         {.start_index = 0, .limit_index = 8, .stride = 1}}}};
+  ViewSequence expected = sequence;  // Should not be modified
+
+  SimplifyTest({2, 2, 4, 2}, std::move(sequence), std::move(expected));
+}
+
 TEST(ViewPrimitiveEquality, ConjPrimitive) {
   ViewPrimitive c1 = ConjPrimitive{.is_set = true};
   ViewPrimitive c2 = ConjPrimitive{.is_set = true};
