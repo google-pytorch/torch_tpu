@@ -1585,10 +1585,12 @@ class OpsUnitTest(TorchTpuVsCpuTestBase):
 
     def run(device):
       p, i = pooled.to(device), indices.to(device)
-      default = torch.nn.functional.max_unpool3d(p, i, 2, output_size=(4, 4, 4))
-      other = torch.nn.functional.max_unpool3d(
-          p, i, 2, stride=(3, 1, 2), padding=(1, 0, 1), output_size=(4, 4, 4)
+      default = torch.ops.aten.max_unpool3d(
+          p, i, [4, 4, 4], [2, 2, 2], [0, 0, 0]
       )
+      # Calls ATen directly: torch.nn.functional.max_unpool3d rejects an
+      # output_size that does not match the stride and padding.
+      other = torch.ops.aten.max_unpool3d(p, i, [4, 4, 4], [3, 1, 2], [1, 0, 1])
       return torch.stack([default, other])
 
     self.assert_close_tpu_vs_cpu(run)

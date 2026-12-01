@@ -5114,8 +5114,8 @@ class TpuVsGpuErrorTest(et.ErrorTestBase):
         tpu="""max_unpool3d(): expected stride elements to be positive, got [0, 2, 2]""",
         gpu="""strides should be greater than zero, but got stride: [0, 2, 2]""",
     ):
-      torch.nn.functional.max_unpool3d(
-          pooled, indices, 2, stride=(0, 2, 2), output_size=(4, 4, 4)
+      torch.ops.aten.max_unpool3d(
+          pooled, indices, [4, 4, 4], [0, 2, 2], [0, 0, 0]
       )
 
   def test_max_unpool2d_empty_spatial_dim(self):
