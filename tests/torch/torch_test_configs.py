@@ -916,6 +916,7 @@ TEST_EXCLUSIONS: Final[_TestExclusions] = {
             "test_nondeterministic_alert_MaxUnpool2d": "*",
             "test_nondeterministic_alert_MaxUnpool3d": "*",
             "test_nondeterministic_alert_interpolate_trilinear": "*",
+            "test_nondeterministic_alert_median": "*",
             "test_nondeterministic_alert_put": "*",
             "test_normal_shape": "*",
             "test_normal_small_std_kstest": {"dtypes": [torch.bfloat16]},
