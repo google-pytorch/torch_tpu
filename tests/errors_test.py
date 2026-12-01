@@ -9186,6 +9186,78 @@ Supported combinations for non-constant padding:
       op(inp)
 
   @parameterized.named_parameters(
+      (
+          "min_c64",
+          torch.min,
+          "min",
+          torch.complex64,
+          "complex64",
+          "ComplexFloat",
+      ),
+      (
+          "min_c128",
+          torch.min,
+          "min",
+          torch.complex128,
+          "complex128",
+          "ComplexDouble",
+      ),
+      (
+          "max_c64",
+          torch.max,
+          "max",
+          torch.complex64,
+          "complex64",
+          "ComplexFloat",
+      ),
+      (
+          "max_c128",
+          torch.max,
+          "max",
+          torch.complex128,
+          "complex128",
+          "ComplexDouble",
+      ),
+  )
+  def test_min_max_complex_inputs(
+      self, op, op_name, dtype, dtype_name, gpu_dtype
+  ):
+    inp = torch.tensor(
+        [1.0 + 2.0j, 3.0 + 4.0j], device=et.device(), dtype=dtype
+    )
+    out = torch.empty((), device=et.device(), dtype=dtype)
+    values = torch.empty((), device=et.device(), dtype=dtype)
+    indices = torch.empty((), device=et.device(), dtype=torch.int64)
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu=f"""{op_name}(): expected the input dtype not to be complex, got {dtype_name}""",
+        gpu=f""""{op_name}_all_cuda" not implemented for '{gpu_dtype}'""",
+    ):
+      op(inp)
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu=f"""{op_name}(): expected the input dtype not to be complex, got {dtype_name}""",
+        gpu=f""""{op_name}_all_cuda" not implemented for '{gpu_dtype}'""",
+    ):
+      op(inp, out=out)
+    dim_err_type = (
+        TypeError if utils.get_torch_version() >= (2, 15) else RuntimeError
+    )
+    with et.assert_raises_message(
+        dim_err_type,
+        tpu=f"""{op_name}(): does not support complex input""",
+        gpu=f"""{op_name}(): does not support complex input""",
+    ):
+      op(inp, dim=0)
+    err_type = RuntimeError if et.is_on_tpu() else dim_err_type
+    with et.assert_raises_message(
+        err_type,
+        tpu=f"""{op_name}(): expected the input dtype not to be complex, got {dtype_name}""",
+        gpu=f"""{op_name}(): does not support complex input""",
+    ):
+      op(inp, dim=0, out=(values, indices))
+
+  @parameterized.named_parameters(
       {"testcase_name": "min", "op": torch.min, "op_name": "min"},
       {"testcase_name": "max", "op": torch.max, "op_name": "max"},
   )
