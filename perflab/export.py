@@ -69,7 +69,9 @@ class BenchmarkData:
     run_mode: The execution run mode (e.g. RunMode.EAGER_DEFAULT,
       RunMode.COMPILED).
     succeeded: Whether the benchmark run succeeded.
-    metrics: The benchmark metrics collected during the run.
+    metrics: The benchmark metrics collected during the run, or None if the case
+      measured none (e.g. it failed before measuring), which exports no metrics
+      rather than zeros.
     microbenchmark_name: The name of the microbenchmark if the benchmark is
       composed of multiple microbenchmarks. Batch sweep cases use their batch
       size (`batch_size_key`).
@@ -89,7 +91,7 @@ class BenchmarkData:
   framework: mode_lib.Framework
   run_mode: common.RunMode
   succeeded: bool
-  metrics: metrics_lib.MetricsInterface
+  metrics: metrics_lib.MetricsInterface | None
   microbenchmark_name: str | None = None
   batch_size: int | None = None
   out_of_memory: bool = False
@@ -135,7 +137,7 @@ def make_benchmark_data(
     framework: The execution framework.
     run_mode: The execution run mode.
     succeeded: Whether the case succeeded.
-    metrics: The metrics of the case, if it measured any.
+    metrics: The metrics of the case, or None if it measured none.
     batch_size: The batch size of a batch sweep case, which extends the
       microbenchmark name of `spec` (`batch_size_key`), or None.
     out_of_memory: See `BenchmarkData.out_of_memory`.
@@ -147,7 +149,7 @@ def make_benchmark_data(
       framework=framework,
       run_mode=run_mode,
       succeeded=succeeded,
-      metrics=metrics or metrics_lib.PerformanceMetrics(),
+      metrics=metrics,
       microbenchmark_name=_microbenchmark_name(spec, batch_size),
       batch_size=batch_size,
       out_of_memory=out_of_memory,
@@ -268,6 +270,11 @@ def export(data: BenchmarkData) -> None:
     }
     if data.batch_size is not None:
       metrics["batch_size"] = float(data.batch_size)
+    wall_time = None
+  elif data.metrics is None:
+    # A case that measured nothing has no metrics; exporting default zeros
+    # would read as a real measurement.
+    metrics = {}
     wall_time = None
   else:
     metrics = data.metrics.metric_map()

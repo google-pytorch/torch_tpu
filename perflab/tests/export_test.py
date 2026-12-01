@@ -225,7 +225,7 @@ class ExportTest(seed_test_utils.RepeatableTest):
         ),
     )
 
-  def test_make_benchmark_data_defaults_to_empty_metrics(self):
+  def test_make_benchmark_data_defaults_to_no_metrics(self):
     spec = types.SimpleNamespace(name="model", microbenchmark_name=None)
 
     data = export_lib.make_benchmark_data(
@@ -237,7 +237,7 @@ class ExportTest(seed_test_utils.RepeatableTest):
     )
 
     self.assertFalse(data.succeeded)
-    self.assertEqual(data.metrics, metrics_lib.PerformanceMetrics())
+    self.assertIsNone(data.metrics)
     self.assertIsNone(data.microbenchmark_name)
     self.assertIsNone(data.batch_size)
 
@@ -479,6 +479,50 @@ class ResultLogTest(seed_test_utils.RepeatableTest):
       timestamp = datetime.datetime.fromisoformat(record.pop("timestamp"))
       self.assertIsNotNone(timestamp.tzinfo)
     return records
+
+  @mock.patch.object(export_adapter, "export_benchmark_results")
+  def test_unmeasured_failure_exports_no_metrics(
+      self, mock_export_benchmark_results
+  ):
+    with self.assertLogs(level="INFO") as logs:
+      export_lib.export(
+          export_lib.make_benchmark_data(
+              types.SimpleNamespace(name="model", microbenchmark_name=None),
+              platform=target_lib.Platform.V7_1X1X1,
+              framework=mode_lib.Framework.TORCH,
+              run_mode=common.RunMode.COMPILED,
+              succeeded=False,
+          )
+      )
+
+    kwargs = mock_export_benchmark_results.call_args.kwargs
+    self.assertEqual(kwargs["metrics"], {})
+    self.assertIsNone(kwargs["wall_time"])
+    self.assertFalse(kwargs["succeeded"])
+    (record,) = self._read_results(logs.output)
+    self.assertEqual((record["status"], record["metrics"]), ("failed", {}))
+
+  @mock.patch.object(export_adapter, "export_benchmark_results")
+  def test_measured_failure_still_exports_its_metrics(
+      self, mock_export_benchmark_results
+  ):
+    perf_metrics = metrics_lib.PerformanceMetrics(
+        e2e_wall_time_seconds=2.0, post_warmup_step_time_seconds=0.5
+    )
+    export_lib.export(
+        export_lib.BenchmarkData(
+            spec_name="model",
+            platform=target_lib.Platform.V7_1X1X1,
+            framework=mode_lib.Framework.TORCH,
+            run_mode=common.RunMode.COMPILED,
+            succeeded=False,
+            metrics=perf_metrics,
+        )
+    )
+
+    kwargs = mock_export_benchmark_results.call_args.kwargs
+    self.assertEqual(kwargs["metrics"], perf_metrics.metric_map())
+    self.assertEqual(kwargs["wall_time"], 2.0)
 
   @mock.patch.object(export_adapter, "export_benchmark_results")
   def test_export_logs_structured_json_records(self, unused_mock_export):
