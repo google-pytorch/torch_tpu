@@ -5529,7 +5529,6 @@ class TestOps(op_testing.OpInfoTestBase):
   def test_log_softmax_with_dtype(self):
     self.do_test_op("log_softmax", variant_test_name="with_dtype")
 
-  @op_testing.unimplemented_on_tpu
   def test_logaddexp(self):
     self.do_test_op("logaddexp")
 
