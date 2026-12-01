@@ -22,6 +22,37 @@ from torch_tpu._internal.utils import test_utils as utils
 from tests import seed_test_utils
 
 
+def _record_event_after_long_work(
+    stream: torch.Stream,
+) -> tuple[torch.Event, torch.Tensor]:
+  """Enqueues long-running work on `stream` and records an event after it.
+
+  The work is a chain of large matmuls, which keeps the device busy for far
+  longer than it takes the host to dispatch it and the ops that follow. Many
+  cheap ops (e.g. small in-place adds) do not suffice: the device runs each of
+  them as fast as the host dispatches them, so the work can complete right after
+  the event is recorded, before the host checks that later work is held back.
+
+  Args:
+    stream: The stream to enqueue the work and record the event on.
+
+  Returns:
+    A timing-enabled event recorded on `stream` after the work, and the result
+    of the work, which the caller must keep alive until the event completes.
+  """
+  size = 4096
+  # Each row of x sums to 1, so every power of x has all elements 1 / size and
+  # the chain neither overflows nor underflows.
+  with torch.tpu.stream(stream):
+    x = torch.full((size, size), 1 / size, device='tpu')
+    y = x
+    for _ in range(50):
+      y = y @ x
+    event = torch.tpu.Event(enable_timing=True)
+    event.record(stream)
+  return event, y
+
+
 class AsyncTransferTest(seed_test_utils.RepeatableTest):
 
   def test_non_blocking_returns_immediately(self):
@@ -468,12 +499,7 @@ class AsyncTransferTest(seed_test_utils.RepeatableTest):
     transfer_stream = torch.tpu.Stream()
 
     # Start a bunch of work on the work stream, then take an event at the end
-    with torch.tpu.stream(work_stream):
-      x = torch.zeros(1024, 1024, dtype=torch.int32, device=device)
-      for _ in range(1000):
-        x.add_(1)
-      work_event = torch.tpu.Event(enable_timing=True)
-      work_event.record(work_stream)
+    work_event, work_result = _record_event_after_long_work(work_stream)
 
     # Start a nonblocking H2D transfer, but make it wait for the work event.
     with torch.tpu.stream(transfer_stream):
@@ -482,19 +508,24 @@ class AsyncTransferTest(seed_test_utils.RepeatableTest):
       transfer_event = torch.tpu.Event(enable_timing=True)
       transfer_event.record(transfer_stream)
 
-    # The transfer event should not immediately be ready.
-    self.assertFalse(transfer_event.query())
+      # Check the events before leaving the stream context: exiting it blocks
+      # the host until the work recorded on transfer_stream has started, which
+      # only happens once work_event completes. After that, the tiny transfer
+      # can complete before the host gets to query it.
 
-    # The work event should be ready before the transfer event; equivalently,
-    # there should be no point where the transfer event is complete but the
-    # work event is not.
-    transfer_done = transfer_event.query()
-    work_done = work_event.query()
-    while not (transfer_done and work_done):
+      # The transfer event should not immediately be ready.
+      self.assertFalse(transfer_event.query())
+
+      # The work event should be ready before the transfer event; equivalently,
+      # there should be no point where the transfer event is complete but the
+      # work event is not.
       transfer_done = transfer_event.query()
       work_done = work_event.query()
-      self.assertFalse(transfer_done and not work_done)
-      time.sleep(0.01)  # 10ms sleep
+      while not (transfer_done and work_done):
+        transfer_done = transfer_event.query()
+        work_done = work_event.query()
+        self.assertFalse(transfer_done and not work_done)
+        time.sleep(0.01)  # 10ms sleep
 
     # The elapsed time between the work event and the transfer event should not
     # be negative.
@@ -502,6 +533,7 @@ class AsyncTransferTest(seed_test_utils.RepeatableTest):
         work_event.elapsed_time(transfer_event),
         0,
     )
+    utils.assert_close(work_result[0, :2].to('cpu'), torch.full((2,), 1 / 4096))
 
   def test_event_wait_delays_device_to_host_transfer(self):
     """Verifies that inserting a stream wait delays D2H transfer."""
@@ -516,12 +548,7 @@ class AsyncTransferTest(seed_test_utils.RepeatableTest):
     transfer_stream = torch.tpu.Stream()
 
     # Start a bunch of work on the work stream, then take an event at the end
-    with torch.tpu.stream(work_stream):
-      x = torch.zeros(1024, 1024, dtype=torch.int32, device=device)
-      for _ in range(1000):
-        x.add_(1)
-      work_event = torch.tpu.Event(enable_timing=True)
-      work_event.record(work_stream)
+    work_event, work_result = _record_event_after_long_work(work_stream)
 
     # Start a nonblocking D2H transfer, but make it wait for the work event.
     with torch.tpu.stream(transfer_stream):
@@ -530,19 +557,24 @@ class AsyncTransferTest(seed_test_utils.RepeatableTest):
       transfer_event = torch.tpu.Event(enable_timing=True)
       transfer_event.record(transfer_stream)
 
-    # The transfer event should not immediately be ready.
-    self.assertFalse(transfer_event.query())
+      # Check the events before leaving the stream context: exiting it blocks
+      # the host until the work recorded on transfer_stream has started, which
+      # only happens once work_event completes. After that, the tiny transfer
+      # can complete before the host gets to query it.
 
-    # The work event should be ready before the transfer event; equivalently,
-    # there should be no point where the transfer event is complete but the
-    # work event is not.
-    transfer_done = transfer_event.query()
-    work_done = work_event.query()
-    while not (transfer_done and work_done):
+      # The transfer event should not immediately be ready.
+      self.assertFalse(transfer_event.query())
+
+      # The work event should be ready before the transfer event; equivalently,
+      # there should be no point where the transfer event is complete but the
+      # work event is not.
       transfer_done = transfer_event.query()
       work_done = work_event.query()
-      self.assertFalse(transfer_done and not work_done)
-      time.sleep(0.01)  # 10ms sleep
+      while not (transfer_done and work_done):
+        transfer_done = transfer_event.query()
+        work_done = work_event.query()
+        self.assertFalse(transfer_done and not work_done)
+        time.sleep(0.01)  # 10ms sleep
 
     # The elapsed time between the work event and the transfer event should not
     # be negative.
@@ -550,6 +582,7 @@ class AsyncTransferTest(seed_test_utils.RepeatableTest):
         work_event.elapsed_time(transfer_event),
         0,
     )
+    utils.assert_close(work_result[0, :2].to('cpu'), torch.full((2,), 1 / 4096))
 
 
 if __name__ == '__main__':
