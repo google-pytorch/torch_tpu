@@ -5817,6 +5817,10 @@ class TestOps(op_testing.OpInfoTestBase):
     self.do_test_op("nn.functional.interpolate", variant_test_name="bilinear")
 
   @op_testing.unimplemented_on_tpu
+  def test_nn_functional_interpolate_inter_area(self):
+    self.do_test_op("nn.functional.interpolate", variant_test_name="inter-area")
+
+  @op_testing.unimplemented_on_tpu
   def test_nn_functional_interpolate_nearest(self):
     self.do_test_op("nn.functional.interpolate", variant_test_name="nearest")
 
