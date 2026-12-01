@@ -257,7 +257,9 @@ T ElementwiseOps<T>::Ne(T lhs, T rhs) {
   if (lhs.dtype().IsBool() && rhs.dtype().IsBool()) {
     return lhs ^ rhs;
   }
-  return Compare(lhs, rhs, mlir::arith::CmpFPredicate::ONE,
+  // Unordered, so that NaN differs from everything, as in C++ and StableHLO,
+  // and `a != b` is `!(a == b)`.
+  return Compare(lhs, rhs, mlir::arith::CmpFPredicate::UNE,
                  mlir::arith::CmpIPredicate::ne);
 }
 

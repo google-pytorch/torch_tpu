@@ -352,6 +352,24 @@ INSTANTIATE_TEST_SUITE_P(
                           std::get<2>(info.param) ? "Scratch" : "NoScratch");
     });
 
+// Float `!=` is unordered, so that NaN differs from everything, unlike `==`,
+// which is ordered.
+TEST(KilnTest, FloatNotEqualIsUnordered) {
+  absl::StatusOr<Kernel> kernel = CreateKernel(
+      GridSpec{.name = "float_ne", .grid = {1}}, InSpec{f32(8, 128)},
+      InSpec{f32(8, 128)}, OutSpec{f32(8, 128)},
+      [](VmemRef a_in, VmemRef b_in, VmemRef out) {
+        Tile a = Load(a_in);
+        Tile b = Load(b_in);
+        Store(out, Select(a != b, a, Select(a == b, b, 0.0)));
+      });
+  EXPECT_THAT(kernel, IsOkAndMatchesIr(R"(
+    CHECK-LABEL: func.func @float_ne(
+    CHECK:         arith.cmpf une, %{{.*}}, %{{.*}} : vector<8x128xf32>
+    CHECK:         arith.cmpf oeq, %{{.*}}, %{{.*}} : vector<8x128xf32>
+  )"));
+}
+
 TEST(KilnTest, LiteralOverloads) {
   absl::StatusOr<Kernel> kernel = CreateKernel(
       GridSpec{.name = "literal_ops", .grid = {1}}, InSpec{f32(32, 128)},
