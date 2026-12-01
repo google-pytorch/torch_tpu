@@ -243,16 +243,16 @@ bool ComputeStartAndLimit(const StridedLayout& layout_before_reshape,
   return true;
 }
 
-// Approximate number of elements an array of these sizes occupies on TPU:
-// size-1 dimensions are dropped (they are not tiled), the two minor-most
-// remaining dimensions are padded to an (8, 128) tile, and a single remaining
-// dimension is padded to 1024. Only used as a relative padded-size heuristic to
-// compare the sliced pre-reshape intermediate against the full reshape output,
-// so it is computed in floating point to avoid overflow.
-double TpuTiledElementCount(absl::Span<const int64_t> sizes) {
+// Approximate number of TPU tiles an array of these sizes occupies: size-1
+// dimensions are dropped (they are not tiled), the two minor-most remaining
+// dimensions are split into (8, 128) tiles, and a single remaining dimension
+// into 1024-element tiles. Only used as a relative heuristic to compare the
+// sliced pre-reshape intermediate against the full reshape output. The tile
+// count never exceeds the element count, so it does not overflow int64_t.
+int64_t TpuTileCount(absl::Span<const int64_t> sizes) {
   constexpr int64_t kSublanes = 8;
   constexpr int64_t kLanes = 128;
-  auto round_up = [](int64_t x, int64_t m) { return (x + m - 1) / m * m; };
+  auto ceil_div = [](int64_t x, int64_t m) { return (x + m - 1) / m; };
   Dimensions dims;
   for (int64_t size : sizes) {
     if (size == 0) {
@@ -266,15 +266,14 @@ double TpuTiledElementCount(absl::Span<const int64_t> sizes) {
     return 1;
   }
   if (dims.size() == 1) {
-    return static_cast<double>(round_up(dims[0], kSublanes * kLanes));
+    return ceil_div(dims[0], kSublanes * kLanes);
   }
-  double count = 1;
+  int64_t count = 1;
   for (size_t i = 0; i + 2 < dims.size(); ++i) {
-    count *= static_cast<double>(dims[i]);
+    count *= dims[i];
   }
-  return count *
-         static_cast<double>(round_up(dims[dims.size() - 2], kSublanes)) *
-         static_cast<double>(round_up(dims.back(), kLanes));
+  return count * ceil_div(dims[dims.size() - 2], kSublanes) *
+         ceil_div(dims.back(), kLanes);
 }
 
 // Suppose we have a non-overlapping, row-major layout, to which we apply a
@@ -338,8 +337,8 @@ bool ApplySliceBeforeReshape(const StridedLayout& layout_before,
   // (576, 1024, 512) and slices rows [512, 1024); slicing first yields
   // (1, 576, 1, 1, 256, 2, 256, 2), which takes 32x the bytes of the whole
   // (576, 1024, 512) reshape. Keep the original order in that case.
-  if (TpuTiledElementCount(post_slice_reshape.base_sizes) >
-      TpuTiledElementCount(reshape.new_sizes)) {
+  if (TpuTileCount(post_slice_reshape.base_sizes) >
+      TpuTileCount(reshape.new_sizes)) {
     return false;
   }
   // The slice only matches the storage offset and the last element of the
