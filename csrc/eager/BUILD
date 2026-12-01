@@ -367,6 +367,7 @@ torch_tpu_cc_library(
     srcs = ["host_allocator.cc"],
     hdrs = ["host_allocator.h"],
     deps = [
+        "//csrc/common:api_error_utils",
         "//csrc/common:error_utils",
         "//csrc/common:warnings",
         "//csrc/pjrt:pjrt_state",

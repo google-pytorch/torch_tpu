@@ -152,44 +152,6 @@ absl::StatusOr<mlir::MlirOp> BuildConstantPadNdShlo(mlir::MlirOp input,
 
 at::Tensor AtenConstantPadNd(const at::Tensor& self, at::IntArrayRef pad,
                              const at::Scalar& value) {
-  TT_CHECK_THROW(pad.size() % 2 == 0, error::kInvalidArgument)
-      << "length of pad must be even but instead it equals " << pad.size();
-  const int64_t num_pad_dims = pad.size() / 2;
-  TT_CHECK_THROW(num_pad_dims <= self.dim(), error::kInvalidArgument)
-      << "pad length must be at most twice the input dimension";
-
-  Dimensions out_dims = CopyIntVector(self.sizes());
-  bool has_non_zero_pad = false;
-  for (int64_t i = 0; i < num_pad_dims; ++i) {
-    const int64_t dim = self.dim() - 1 - i;
-    const int64_t left_pad = pad[2 * i];
-    const int64_t right_pad = pad[2 * i + 1];
-    if (left_pad != 0 || right_pad != 0) {
-      has_non_zero_pad = true;
-    }
-    const int64_t cropped_size = self.size(dim) +
-                                 std::min<int64_t>(0, left_pad) +
-                                 std::min<int64_t>(0, right_pad);
-    TT_CHECK_THROW(cropped_size >= 0, error::kInvalidArgument)
-        << "expected length to be >= 0, got " << cropped_size;
-    out_dims[dim] += left_pad + right_pad;
-  }
-
-  // Fast-path no-op padding to a simple clone.
-  if (!has_non_zero_pad) {
-    return self.clone();
-  }
-
-  // Handle zero-volume output or zero-volume input edge cases directly.
-  if (std::any_of(out_dims.begin(), out_dims.end(),
-                  [](const int64_t d) { return d == 0; })) {
-    return at::empty(out_dims, self.options());
-  }
-
-  if (self.numel() == 0) {
-    return at::full(out_dims, value, self.options());
-  }
-
   const Dimensions pad_vec = CopyIntVector(pad);
   // Promote the scalar padding value so that changes to `value` hit the same
   // compiled MLIR module cache key (`DispatchOp<2>`) without recompilation.
@@ -197,11 +159,52 @@ at::Tensor AtenConstantPadNd(const at::Tensor& self, at::IntArrayRef pad,
 
   TT_KERNEL(
       OpName::kConstantPadNd, param_keys, (self, pad_vec, promoted_value), {
-        TT_ASSIGN_OR_THROW(const mlir::ElementType element_type,
-                           ConvertTo<mlir::ElementType>(self.scalar_type()));
+        TT_CHECK_THROW(pad_vec.size() % 2 == 0, error::kInvalidArgument)
+            << "length of pad must be even but instead it equals "
+            << pad_vec.size();
+        const int64_t num_pad_dims = pad_vec.size() / 2;
+        TT_CHECK_THROW(num_pad_dims <= self.dim(), error::kInvalidArgument)
+            << "pad length must be at most twice the input dimension";
+
+        Dimensions out_dims = CopyIntVector(self.sizes());
+        bool has_non_zero_pad = false;
+        for (int64_t i = 0; i < num_pad_dims; ++i) {
+          const int64_t dim = self.dim() - 1 - i;
+          const int64_t left_pad = pad_vec[2 * i];
+          const int64_t right_pad = pad_vec[2 * i + 1];
+          if (left_pad != 0 || right_pad != 0) {
+            has_non_zero_pad = true;
+          }
+          const int64_t cropped_size = self.size(dim) +
+                                       std::min<int64_t>(0, left_pad) +
+                                       std::min<int64_t>(0, right_pad);
+          TT_CHECK_THROW(cropped_size >= 0, error::kInvalidArgument)
+              << "expected length to be >= 0, got " << cropped_size;
+          out_dims[dim] += left_pad + right_pad;
+        }
+
+        // Get the promoted tensor before the fast paths below, as TT_KERNEL
+        // requires it to be used whenever the kernel succeeds.
         TT_ASSIGN_OR_THROW(const at::Tensor val_tensor,
                            promoted_value.GetTensor(self.scalar_type()));
 
+        // Fast-path no-op padding to a simple clone.
+        if (!has_non_zero_pad) {
+          return self.clone();
+        }
+
+        // Handle zero-volume output or zero-volume input edge cases directly.
+        if (std::any_of(out_dims.begin(), out_dims.end(),
+                        [](const int64_t d) { return d == 0; })) {
+          return at::empty(out_dims, self.options());
+        }
+
+        if (self.numel() == 0) {
+          return at::full(out_dims, value, self.options());
+        }
+
+        TT_ASSIGN_OR_THROW(const mlir::ElementType element_type,
+                           ConvertTo<mlir::ElementType>(self.scalar_type()));
         auto op_builder = [pad_vec](FixedSizeSpan<mlir::MlirOp, 2> inputs)
             -> absl::StatusOr<mlir::MlirOp> {
           return BuildConstantPadNdShlo(inputs[0], inputs[1], pad_vec);

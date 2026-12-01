@@ -52,6 +52,7 @@
 #include "absl/time/time.h"
 #include "c10/core/Device.h"
 #include "c10/core/impl/DeviceGuardImplInterface.h"
+#include "csrc/common/api_error_utils.h"
 #include "csrc/common/device_type.h"
 #include "csrc/common/env_vars.h"
 #include "csrc/common/error_utils.h"
@@ -440,6 +441,8 @@ TpuKinetoProfilerSession::TpuKinetoProfilerSession(
       with_stack_(config.isWithStackEnabled()),
       activities_log_file_(config.activitiesLogFile()) {}
 
+// `start()` doesn't need `RunWithApiErrorHandling()`: it never throws (see the
+// header), so there are no errors to translate.
 void TpuKinetoProfilerSession::start() {
   absl::MutexLock lock(mutex_);
   if (session_ != nullptr) {
@@ -814,14 +817,17 @@ void TpuKinetoProfilerSession::processTrace(libkineto::ActivityLogger& logger) {
 
 TpuKinetoProfilerSession::ParsedCustomConfig
 TpuKinetoProfilerSession::ParseCustomConfig(std::string_view custom_config) {
-  ParsedCustomConfig parsed;
-  parsed.opts = tsl::ProfilerSession::DefaultOptions();
-  parsed.opts.set_device_type(tensorflow::ProfileOptions::TPU);
-  parsed.opts.set_raise_error_on_start_failure(true);
-  TT_THROW_IF_ERROR(UpdateProfileOptions(custom_config, parsed.opts,
-                                         parsed.run_dir, parsed.worker_rank,
-                                         parsed.python_tracer_level_set));
-  return parsed;
+  return RunWithApiErrorHandling(
+      "configure", [custom_config]() -> ParsedCustomConfig {
+        ParsedCustomConfig parsed;
+        parsed.opts = tsl::ProfilerSession::DefaultOptions();
+        parsed.opts.set_device_type(tensorflow::ProfileOptions::TPU);
+        parsed.opts.set_raise_error_on_start_failure(true);
+        TT_THROW_IF_ERROR(UpdateProfileOptions(
+            custom_config, parsed.opts, parsed.run_dir, parsed.worker_rank,
+            parsed.python_tracer_level_set));
+        return parsed;
+      });
 }
 
 namespace {

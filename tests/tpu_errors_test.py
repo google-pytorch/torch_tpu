@@ -7222,7 +7222,7 @@ class ProfilerErrorsTest(et.TpuOnlyErrorTestBase):
     )
     with et.assert_raises_message(
         RuntimeError,
-        tpu="""expected the config item to be in the 'key:value' format, got 'invalid_option_missing_colon'""",
+        tpu="""configure(): expected the config item to be in the 'key:value' format, got 'invalid_option_missing_colon'""",
     ):
       with torch.profiler.profile(
           activities=activities, experimental_config=bad_config
@@ -7380,36 +7380,37 @@ class InternalApiTpuErrorsTest(et.TpuOnlyErrorTestBase):
           testcase_name="non_int_tracer_level",
           custom_config="host_tracer_level:abc",
           expected_msg=(
-              "expected the value of parameter host_tracer_level to be an"
-              " integer, got 'abc'"
+              "configure(): expected the value of parameter host_tracer_level"
+              " to be an integer, got 'abc'"
           ),
       ),
       dict(
           testcase_name="invalid_escape_sequence",
           custom_config='foo:"\\a"',
           expected_msg=(
-              r"invalid escape sequence: \a (only \\ and \" are supported)"
+              r"configure(): invalid escape sequence: \a (only \\ and \" are"
+              r" supported)"
           ),
       ),
       dict(
           testcase_name="trailing_backslash",
           custom_config='foo:"abc\\"',
-          expected_msg="trailing backslash in string",
+          expected_msg="configure(): trailing backslash in string",
       ),
       dict(
           testcase_name="invalid_advanced_option",
           custom_config="foo:bar",
           expected_msg=(
-              "expected the advanced option 'foo' to be a quoted string,"
-              " Boolean (true/false), or integer, got 'bar'"
+              "configure(): expected the advanced option 'foo' to be a quoted"
+              " string, Boolean (true/false), or integer, got 'bar'"
           ),
       ),
       dict(
           testcase_name="non_ascii_config",
           custom_config="foo:ü",
           expected_msg=(
-              "expected custom_config to contain only ASCII characters, got"
-              " 'foo:ü' where 'ü' is not ASCII"
+              "configure(): expected custom_config to contain only ASCII"
+              " characters, got 'foo:ü' where 'ü' is not ASCII"
           ),
       ),
   )

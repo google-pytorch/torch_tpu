@@ -22138,7 +22138,7 @@ Note: this function is intended to be used with the output produced by torch.lin
     t = torch.ones(2, 2, device=et.device())
     with et.assert_raises_message(
         RuntimeError,
-        tpu="""length of pad must be even but instead it equals 3""",
+        tpu="""constant_pad_nd(): length of pad must be even but instead it equals 3""",
         gpu="""Length of pad must be even but instead it equals 3""",
     ):
       torch.ops.aten.constant_pad_nd(t, [1, 2, 3], 0.0)
@@ -22147,7 +22147,7 @@ Note: this function is intended to be used with the output produced by torch.lin
     t = torch.ones(2, device=et.device())
     with et.assert_raises_message(
         RuntimeError,
-        tpu="""pad length must be at most twice the input dimension""",
+        tpu="""constant_pad_nd(): pad length must be at most twice the input dimension""",
         gpu="""Length of pad should be no more than twice the number of dimensions of the input. Pad length is 4while the input has 1dimensions.""",
     ):
       torch.ops.aten.constant_pad_nd(t, [1, 1, 1, 1], 0.0)
@@ -22156,7 +22156,7 @@ Note: this function is intended to be used with the output produced by torch.lin
     t = torch.ones(2, device=et.device())
     with et.assert_raises_message(
         RuntimeError,
-        tpu="""expected length to be >= 0, got -1""",
+        tpu="""constant_pad_nd(): expected length to be >= 0, got -1""",
         gpu="""narrow(): length must be non-negative.""",
     ):
       torch.ops.aten.constant_pad_nd(t, [-3, 0], 0.0)
@@ -24033,8 +24033,8 @@ Got a.dtype()=Float8_e4m3fn, scale_a.dtype()=Float, scale_a.size()=[1], scale_a.
     # memory limit.
     too_many_bytes = 1 << 62
     with et.assert_raises_message(
-        RuntimeError,
-        tpu="""failed to allocate 4611686018427387904 bytes of pinned host memory""",
+        torch.OutOfMemoryError,
+        tpu="""allocate(): failed to allocate 4611686018427387904 bytes of pinned host memory""",
     ):
       torch.zeros(
           too_many_bytes, dtype=torch.uint8, device="cpu", pin_memory=True
@@ -25724,7 +25724,7 @@ class InputPreprocessingErrorTest(et.ErrorTestBase):
     off = torch.tensor([0.0, 2.0], dtype=torch.float32)  # invalid dtype
     with et.assert_raises_message(
         RuntimeError,
-        tpu="""offsets must be int32 or int64""",
+        tpu="""preprocess_sparse_dense_matmul_input(): offsets must be int32 or int64""",
     ):
       torch.ops.tpu.preprocess_sparse_dense_matmul_input(
           val,
@@ -25750,7 +25750,7 @@ class InputPreprocessingErrorTest(et.ErrorTestBase):
     off = torch.tensor([0, 2], dtype=torch.int32)
     with et.assert_raises_message(
         RuntimeError,
-        tpu="""indices must be int32 or int64""",
+        tpu="""preprocess_sparse_dense_matmul_input(): indices must be int32 or int64""",
     ):
       torch.ops.tpu.preprocess_sparse_dense_matmul_input(
           val,
@@ -25776,7 +25776,7 @@ class InputPreprocessingErrorTest(et.ErrorTestBase):
     off = torch.tensor([0, 1, 1], dtype=torch.int64)
     with et.assert_raises_message(
         RuntimeError,
-        tpu="""Per-SparseCore shard vocabulary size (2500000001) for feature 'table_0_feature_0' in table 'table_0' exceeds the maximum supported int32 limit (2147483647).""",
+        tpu="""preprocess_sparse_dense_matmul_input(): failed to preprocess sparse-dense matmul inputs -- JAX failed with: Per-SparseCore shard vocabulary size (2500000001) for feature 'table_0_feature_0' in table 'table_0' exceeds the maximum supported int32 limit (2147483647).""",
     ):
       torch.ops.tpu.preprocess_sparse_dense_matmul_input(
           val,
@@ -25805,7 +25805,7 @@ class ComputeStatsErrorTest(et.ErrorTestBase):
     offsets = torch.tensor([0, 2], dtype=torch.int32)
     with et.assert_raises_message(
         RuntimeError,
-        tpu="""indices must be int32 or int64""",
+        tpu="""compute_sparse_dense_matmul_stats(): indices must be int32 or int64""",
     ):
       torch.ops.tpu.compute_sparse_dense_matmul_stats(indices, offsets, 1, 4)
 
@@ -25816,7 +25816,7 @@ class ComputeStatsErrorTest(et.ErrorTestBase):
     offsets = torch.tensor([0.0, 2.0], dtype=torch.float32)
     with et.assert_raises_message(
         RuntimeError,
-        tpu="""offsets must be int32 or int64""",
+        tpu="""compute_sparse_dense_matmul_stats(): offsets must be int32 or int64""",
     ):
       torch.ops.tpu.compute_sparse_dense_matmul_stats(indices, offsets, 1, 4)
 
@@ -25827,7 +25827,7 @@ class ComputeStatsErrorTest(et.ErrorTestBase):
     offsets = torch.tensor([0, 2], dtype=torch.int32)
     with et.assert_raises_message(
         RuntimeError,
-        tpu="""global_device_count must be positive""",
+        tpu="""compute_sparse_dense_matmul_stats(): global_device_count must be positive""",
     ):
       torch.ops.tpu.compute_sparse_dense_matmul_stats(indices, offsets, 0, 4)
 
@@ -25838,7 +25838,7 @@ class ComputeStatsErrorTest(et.ErrorTestBase):
     offsets = torch.tensor([0, 2], dtype=torch.int32)
     with et.assert_raises_message(
         RuntimeError,
-        tpu="""num_sc_per_device must be positive""",
+        tpu="""compute_sparse_dense_matmul_stats(): num_sc_per_device must be positive""",
     ):
       torch.ops.tpu.compute_sparse_dense_matmul_stats(indices, offsets, 1, 0)
 
@@ -25849,7 +25849,7 @@ class ComputeStatsErrorTest(et.ErrorTestBase):
     offsets = torch.tensor([], dtype=torch.int32)
     with et.assert_raises_message(
         RuntimeError,
-        tpu="""offsets cannot be empty""",
+        tpu="""compute_sparse_dense_matmul_stats(): offsets cannot be empty""",
     ):
       torch.ops.tpu.compute_sparse_dense_matmul_stats(indices, offsets, 1, 4)
 
@@ -25860,7 +25860,7 @@ class ComputeStatsErrorTest(et.ErrorTestBase):
     offsets = torch.tensor([0, 10], dtype=torch.int32)
     with et.assert_raises_message(
         RuntimeError,
-        tpu="""Invalid offsets range [0, 10) for indices size 3""",
+        tpu="""compute_sparse_dense_matmul_stats(): invalid offsets range [0, 10) for indices size 3""",
     ):
       torch.ops.tpu.compute_sparse_dense_matmul_stats(indices, offsets, 1, 4)
 
