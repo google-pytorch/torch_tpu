@@ -2595,6 +2595,25 @@ class TestSplashAttention(seed_test_utils.RepeatableTest):
           v_tpu.grad.cpu(), v_ref.grad, rtol=3e-2, atol=3e-2
       )
 
+  def test_splash_sdpa_grad_under_torch_func(self):
+    """torch.func.grad (used by SingleTraceTrainer's trace) matches eager."""
+    torch.manual_seed(0)
+    shape = (2, 4, 512, 128)
+    q_cpu, k_cpu, v_cpu = (torch.randn(shape) for _ in range(3))
+
+    def loss(q, k, v):
+      out = torch.tpu.ops.splash_sdpa(q, k, v, is_causal=True)
+      return out.float().square().mean()
+
+    q, k, v = (t.to("tpu").requires_grad_(True) for t in (q_cpu, k_cpu, v_cpu))
+    loss(q, k, v).backward()
+
+    grads = torch.func.grad(loss, argnums=(0, 1, 2))(
+        *(t.to("tpu") for t in (q_cpu, k_cpu, v_cpu))
+    )
+    for got, want in zip(grads, (q.grad, k.grad, v.grad)):
+      test_utils.assert_close(got.cpu(), want.cpu(), rtol=1e-5, atol=1e-5)
+
   def test_splash_sdpa_cross_attention_invalid_inputs(self):
     q = torch.zeros(2, 4, 256, 128, dtype=torch.bfloat16)
     k_valid = torch.zeros(2, 4, 512, 128, dtype=torch.bfloat16)
