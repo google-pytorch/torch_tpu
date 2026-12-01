@@ -98,6 +98,55 @@ on:
           - "3.14"
           - "3.15"
 
+  # Allow pr_benchmark.yml to reuse this workflow without duplicating wheel
+  # building or BAP wiring.
+  workflow_call:
+    inputs:
+      platform:
+        description: "Comma-separated BENCHMARK_PLATFORM target(s) (e.g. 'v7_1x1x1', 'v7_2x2x1', 'v7_1x1x1,b200_1')."
+        required: true
+        type: string
+      benchmark_filter:
+        description: "Regex to filter by benchmark name (optional when platform uniquely identifies a suite)."
+        required: false
+        type: string
+        default: ""
+      test_filter:
+        description: "TESTBRIDGE_TEST_ONLY filter of the benchmark cases to run."
+        required: false
+        type: string
+        default: ""
+      experiment_ref:
+        description: "Git ref of this repository to benchmark."
+        required: false
+        type: string
+        default: ""
+      baseline_ref:
+        description: "Optional baseline git ref for BAP A/B comparison."
+        required: false
+        type: string
+        default: ""
+      custom_metadata:
+        description: "JSON string of metadata to append to the benchmark result."
+        required: false
+        type: string
+        default: "{}"
+      torch_tpu_wheel:
+        description: "gs:// path to an already-built torch_tpu wheel."
+        required: false
+        type: string
+        default: ""
+      baseline_torch_tpu_wheel:
+        description: "gs:// path to an already-built baseline torch_tpu wheel."
+        required: false
+        type: string
+        default: ""
+      python_version:
+        description: "Python version for wheel build and benchmarks."
+        required: false
+        type: string
+        default: "3.12"
+
 permissions:
   contents: read
 
