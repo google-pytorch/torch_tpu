@@ -56,6 +56,7 @@
 #include "csrc/common/to_string.h"
 #include "csrc/eager/device_buffer.h"
 #include "csrc/eager/device_gen_impl.h"
+#include "csrc/eager/eager_mode.h"
 #include "csrc/eager/op_dispatcher.h"
 #include "csrc/eager/tensor_to_buffer.h"
 #include "csrc/ops/dropout/dropout.h"
@@ -6203,38 +6204,46 @@ AtenLstmInputForwardCached(const at::Tensor& input, const at::TensorList hx,
     TT_ASSIGN_OR_THROW(const mlir::ElementType in_dtype,
                        ConvertTo<mlir::ElementType>(input.scalar_type()));
     const int64_t bit_width = TorchEquivalentBitwidth(in_dtype);
-    TT_KERNEL(OpName::kLstmInputForwardCached, param_keys,
-              (input, hx, params, has_biases, num_layers, dropout, train,
-               bidirectional, batch_first),
-              {
-                std::optional<at::Tensor> saved_rng_state;
-                TT_ASSIGN_OR_THROW(
-                    const std::vector<DeviceBufferRef> result_buffers,
-                    DispatchRngOpGeneral(
-                        /*generator=*/std::nullopt,
-                        [&]  // REF_CAPTURE_OK=called synchronously
-                        (at::Tensor rng_state) {
-                          saved_rng_state = rng_state;
-                          return LstmInputForwardCachedImpl(
-                              input, hx, params, has_biases, num_layers,
-                              dropout, train, bidirectional, batch_first,
-                              std::move(param_keys), rng_state);
-                        },
-                        RngUsage{num_elements, bit_width}));
-                at::Tensor output = MakeTensor(result_buffers[0]);
-                at::Tensor hy = MakeTensor(result_buffers[1]);
-                at::Tensor cy = MakeTensor(result_buffers[2]);
-                std::vector<at::Tensor> cached_acts;
-                cached_acts.reserve(result_buffers.size() - 3 + 1);
-                for (size_t i = 3; i < result_buffers.size(); ++i) {
-                  cached_acts.push_back(MakeTensor(result_buffers[i]));
-                }
-                if (saved_rng_state.has_value()) {
-                  cached_acts.push_back(std::move(*saved_rng_state));
-                }
-                return {std::move(output), std::move(hy), std::move(cy),
-                        std::move(cached_acts)};
-              });
+    TT_KERNEL(
+        OpName::kLstmInputForwardCached, param_keys,
+        (input, hx, params, has_biases, num_layers, dropout, train,
+         bidirectional, batch_first),
+        {
+          std::optional<at::Tensor> saved_rng_state;
+          TT_ASSIGN_OR_THROW(
+              const std::vector<DeviceBufferRef> result_buffers,
+              DispatchRngOpGeneral(
+                  /*generator=*/std::nullopt,
+                  [&]  // REF_CAPTURE_OK=called synchronously
+                  (at::Tensor rng_state)
+                      -> absl::StatusOr<std::vector<DeviceBufferRef>> {
+                    if (GetEagerMode() != EagerMode::kInternalCompileFxGraph) {
+                      TT_ASSIGN_OR_RETURN(DeviceBufferRef rng_state_buf,
+                                          GetBuffer(rng_state));
+                      saved_rng_state = MakeTensor(std::move(rng_state_buf));
+                    } else {
+                      saved_rng_state = rng_state;
+                    }
+                    return LstmInputForwardCachedImpl(
+                        input, hx, params, has_biases, num_layers, dropout,
+                        train, bidirectional, batch_first,
+                        std::move(param_keys), rng_state);
+                  },
+                  RngUsage{num_elements, bit_width}));
+          at::Tensor output = MakeTensor(result_buffers[0]);
+          at::Tensor hy = MakeTensor(result_buffers[1]);
+          at::Tensor cy = MakeTensor(result_buffers[2]);
+          std::vector<at::Tensor> cached_acts;
+          cached_acts.reserve(result_buffers.size() - 3 + 1);
+          for (size_t i = 3; i < result_buffers.size(); ++i) {
+            cached_acts.push_back(MakeTensor(result_buffers[i]));
+          }
+          if (saved_rng_state.has_value()) {
+            cached_acts.push_back(std::move(*saved_rng_state));
+          }
+          return {std::move(output), std::move(hy), std::move(cy),
+                  std::move(cached_acts)};
+        });
   } else {
     TT_KERNEL(OpName::kLstmInputForwardCached, param_keys,
               (input, hx, params, has_biases, num_layers, dropout, train,

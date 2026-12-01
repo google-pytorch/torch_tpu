@@ -48,6 +48,13 @@ enum class ArgumentLayoutValidation {
   kSkip,
 };
 
+// Controls whether PJRT may donate input buffers matching `jax.buffer_donor`
+// annotations during execution.
+enum class BufferDonationPolicy {
+  kAllow,
+  kSuppress,
+};
+
 // Launches the executable. This is a synchronous call, and will block
 // until the execution is fully enqueued (but not completed). Calls for D2H
 // on the returned buffers will block until the execution and transfer from
@@ -69,7 +76,8 @@ absl::StatusOr<PjRtBufferPointers> Execute(
     ArgumentLayoutValidation layout_validation =
         ArgumentLayoutValidation::kValidate,
     absl::Span<const xla::Shape* absl_nullable const> known_argument_shapes =
-        {});
+        {},
+    BufferDonationPolicy donation_policy = BufferDonationPolicy::kAllow);
 
 }  // namespace torch_tpu
 

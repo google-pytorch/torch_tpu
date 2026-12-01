@@ -795,6 +795,12 @@ class DeviceBufferList {
   // means earlier.
   [[nodiscard]] uint64_t creation_index() const { return creation_index_; }
 
+  // Returns the global creation index that the next constructed
+  // DeviceBufferList will receive (or exceed).
+  [[nodiscard]] static uint64_t NextCreationIndex() {
+    return g_creation_index_.load(std::memory_order_acquire);
+  }
+
   std::string DebugString() const;
 
   // Returns the number of other DeferredOps that have been created which depend

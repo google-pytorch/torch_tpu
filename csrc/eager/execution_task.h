@@ -49,6 +49,24 @@ struct CompilationTraceInfo {
   KernelType kernel_type = KernelType::kStatic;
 };
 
+struct CompiledTraversal {
+  CompilationCacheKey compilation_cache_key;
+  CompiledKernel compiled_kernel;
+};
+
+// Builds and serializes the MLIR module for a captured Traversal (including
+// bounded dynamism propagation and layout annotations) without invoking backend
+// executable compilation.
+absl::StatusOr<std::string> BuildCapturedTraversalMlirText(
+    Traversal& traversal, mlir::MLIRContext& mlir_context);
+
+// Compiles a captured Traversal without mutating its outputs or consuming its
+// DeferredOps, allowing `torch.accelerator.Graph` to retain or re-compile the
+// captured graph when `keep_graph=True`.
+absl::StatusOr<CompiledTraversal> CompileCapturedTraversal(
+    Traversal& traversal, mlir::MLIRContext& mlir_context,
+    const CompilationSpec& compilation_spec);
+
 // To materialize a tensor's data, we need to execute it on-device.
 // This requires identifying the arguments to the executable, the MLIR for the
 // executable, both of which may only be available asynchronously due to async
@@ -91,7 +109,8 @@ class ExecutionTask {
   static absl::StatusOr<ExecutionTask> FromExecutable(
       SharedLoadedExecutableWithMetadata executable,
       std::vector<DeviceBufferRef> arguments,
-      std::vector<DeviceBufferRef> outputs, std::string_view task_name = "");
+      std::vector<DeviceBufferRef> outputs, std::string_view task_name = "",
+      BufferDonationPolicy donation_policy = BufferDonationPolicy::kAllow);
 
   // Runs the execution task. This will:
   //   * Wait for all arguments to be materialized
@@ -117,13 +136,15 @@ class ExecutionTask {
       std::vector<DeviceBufferRef> outputs, CompiledKernel compiled_kernel,
       ArgumentLayoutValidation layout_validation =
           ArgumentLayoutValidation::kValidate,
-      CorePinningMode core_pinning_mode = CorePinningMode::kUnpinned)
+      CorePinningMode core_pinning_mode = CorePinningMode::kUnpinned,
+      BufferDonationPolicy donation_policy = BufferDonationPolicy::kAllow)
       : name_(std::move(name)),
         arguments_(std::move(arguments)),
         outputs_(std::move(outputs)),
         compiled_kernel_(std::move(compiled_kernel)),
         layout_validation_(layout_validation),
-        core_pinning_mode_(core_pinning_mode) {}
+        core_pinning_mode_(core_pinning_mode),
+        donation_policy_(donation_policy) {}
 
   // Runs the execution task and early-returns if there is any failure.
   absl::Status RunInternal();
@@ -162,6 +183,7 @@ class ExecutionTask {
   // The core pinning mode of the originating Traversal, or kUnpinned for
   // pre-compiled executables.
   CorePinningMode core_pinning_mode_;
+  BufferDonationPolicy donation_policy_;
 };
 
 // The result of attempting to make a batch of ExecutionTasks from a list of

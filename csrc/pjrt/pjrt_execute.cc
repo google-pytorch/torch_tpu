@@ -296,7 +296,8 @@ absl::StatusOr<PjRtBufferPointers> Execute(
     std::vector<xla::PjRtBuffer* absl_nullable> argument_buffers,
     absl::Span<const Shape> logical_output_shapes,
     const ArgumentLayoutValidation layout_validation,
-    absl::Span<const xla::Shape* absl_nullable const> known_argument_shapes) {
+    absl::Span<const xla::Shape* absl_nullable const> known_argument_shapes,
+    const BufferDonationPolicy donation_policy) {
   tsl::profiler::TraceMe trace("Execute");
   xla::ExecuteOptions execute_options{.strict_shape_checking = true};
 
@@ -309,6 +310,13 @@ absl::StatusOr<PjRtBufferPointers> Execute(
       unbounded_dynamic_meta =
           executable->unbounded_dynamic_execution_metadata();
   if (unbounded_dynamic_meta) {
+    if (donation_policy == BufferDonationPolicy::kSuppress) {
+      for (const int64_t pjrt_idx :
+           unbounded_dynamic_meta->logical_input_to_pjrt_param) {
+        execute_options.non_donatable_input_indices.insert(
+            static_cast<int>(pjrt_idx));
+      }
+    }
     TT_ASSIGN_OR_RETURN(
         DynamicExecutionArguments dynamic_args,
         PrepareDynamicExecutionArguments(
@@ -316,6 +324,10 @@ absl::StatusOr<PjRtBufferPointers> Execute(
     argument_buffers = std::move(dynamic_args.full_args);
     ephemeral_buffers = std::move(dynamic_args.ephemeral_buffers);
     known_argument_shapes = {};
+  } else if (donation_policy == BufferDonationPolicy::kSuppress) {
+    for (size_t i = 0; i < argument_buffers.size(); ++i) {
+      execute_options.non_donatable_input_indices.insert(static_cast<int>(i));
+    }
   }
   if (layout_validation == ArgumentLayoutValidation::kValidate) {
     TT_RETURN_IF_ERROR(ValidateArgumentLayouts(*executable, argument_buffers,
