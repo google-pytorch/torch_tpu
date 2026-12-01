@@ -33,6 +33,7 @@
 #include "absl/types/span.h"
 #include "csrc/common/aten_utils.h"
 #include "csrc/common/cache_key.h"
+#include "csrc/common/device_type.h"
 #include "csrc/common/dimension_types.h"
 #include "csrc/common/dtype.h"
 #include "csrc/common/error_utils.h"
@@ -168,11 +169,14 @@ mlir::MlirOp MaskRaggedTailTokens(mlir::MlirOp scaled, mlir::MlirOp offs_op,
   if (g == 0) {
     return zero_2d;
   }
-  const mlir::Type idx_type = offs_type.getElementType();
+  const mlir::Type idx_type = builder.getOpBuilder().getI32Type();
   const mlir::Type idx_2d_type = mlir::makeTensorType(
       builder.getContext(), scaled_type.getShape(), idx_type);
   mlir::MlirOp last_off =
       mlir::stablehlo::Slice(offs_op, {g - 1}, {g}, {1});  // [1]
+  if (!offs_type.getElementType().isInteger(32)) {
+    last_off = mlir::stablehlo::ConvertElementType(last_off, idx_type);
+  }
   mlir::MlirOp last_off_scalar = mlir::stablehlo::Reshape(last_off, {});
   mlir::MlirOp last_off_2d =
       mlir::stablehlo::BroadcastInDim(idx_2d_type, last_off_scalar, {});
@@ -208,8 +212,7 @@ mlir::MlirOp ApplyRowwiseGroupScales(mlir::MlirOp mm_result,
         mlir::makeTensorType(builder.getContext(), {m, n}, elem_a), sa_reshaped,
         {0, 1});
     mlir::MlirOp combined = mlir::stablehlo::Mul(sa_bcast, sb_rows);
-    mlir::MlirOp scaled = mlir::stablehlo::Mul(mm_result, combined);
-    return MaskRaggedTailTokens(scaled, *offs_op, /*ragged_dim=*/0);
+    return mlir::stablehlo::Mul(mm_result, combined);
   } else if (!a_is_2d && b_is_2d) {
     // Case 2 (3D x 2D): mm_result [M, N], scale_a [G, M], scale_b [N]
     ABSL_CHECK(offs_op.has_value());  // CRASH_OK
@@ -227,8 +230,7 @@ mlir::MlirOp ApplyRowwiseGroupScales(mlir::MlirOp mm_result,
         mlir::makeTensorType(builder.getContext(), {m, n}, elem_b), sb_reshaped,
         {0, 1});
     mlir::MlirOp combined = mlir::stablehlo::Mul(sa_rows, sb_bcast);
-    mlir::MlirOp scaled = mlir::stablehlo::Mul(mm_result, combined);
-    return MaskRaggedTailTokens(scaled, *offs_op, /*ragged_dim=*/1);
+    return mlir::stablehlo::Mul(mm_result, combined);
   } else {
     // Cases 3 & 4 (2D x 2D and 3D x 3D): mm_result [G, M, N],
     // scale_a [G*M] or [G, M], scale_b [G*N] or [G, N].
@@ -274,6 +276,9 @@ mlir::MlirOp ComputeGroupSizesFromOffsets(mlir::MlirOp offs_op) {
   }
   const mlir::RankedTensorType offs_type = GetTensorTypeOrDie(offs_op);
   const int64_t num_groups = offs_type.getShape()[0];
+  if (num_groups == 0) {
+    return offs_op;
+  }
   mlir::MlirOp zero_op =
       MakeConstant(builder, 0, offs_type.getElementType(), {1});
   const Strides strides(1, 1);
@@ -308,6 +313,35 @@ mlir::MlirOp BuildRaggedDot2d3d(mlir::MlirOp self_op, mlir::MlirOp mat2_op,
       {self_type.getShape()[0], mat2_type.getShape()[rhs_out_dim]}, comp_dtype);
   return mlir::chlo::RaggedDot(out_type, self_op, mat2_op, group_sizes,
                                dimension_numbers, precision_config);
+}
+
+mlir::MlirOp BuildRaggedDot3d2d(mlir::MlirOp self_op, mlir::MlirOp mat2_op,
+                                mlir::MlirOp offs_op,
+                                mlir::ElementType comp_dtype,
+                                mlir::ArrayAttr precision_config) {
+  const mlir::RankedTensorType self_type = GetTensorTypeOrDie(self_op);
+  const mlir::RankedTensorType mat2_type = GetTensorTypeOrDie(mat2_op);
+  mlir::MlirOp group_sizes = ComputeGroupSizesFromOffsets(offs_op);
+
+  mlir::MlirOp mat2_transposed = mlir::stablehlo::Transpose(mat2_op, {1, 0});
+  mlir::MlirOp self_transposed = mlir::stablehlo::Transpose(self_op, {0, 2, 1});
+
+  const mlir::chlo::RaggedDotDimensionNumbersAttr dimension_numbers =
+      mlir::chlo::RaggedDotDimensionNumbersAttr::get(
+          &self_op.getContext(), /*lhsBatchingDimensions=*/{},
+          /*rhsBatchingDimensions=*/{},
+          /*lhsContractingDimensions=*/{1},
+          /*rhsContractingDimensions=*/{1},
+          /*lhsRaggedDimensions=*/{0},
+          /*rhsGroupDimensions=*/{0});
+
+  const mlir::Type ragged_out_type = mlir::makeTensorType(
+      self_op.getContext(), {mat2_type.getShape()[1], self_type.getShape()[1]},
+      comp_dtype);
+  mlir::MlirOp ragged_dot =
+      mlir::chlo::RaggedDot(ragged_out_type, mat2_transposed, self_transposed,
+                            group_sizes, dimension_numbers, precision_config);
+  return mlir::stablehlo::Transpose(ragged_dot, {1, 0});
 }
 
 mlir::MlirOp BuildBatchedDot3d3d(mlir::MlirOp self_op, mlir::MlirOp mat2_op,
@@ -435,6 +469,14 @@ enum class RaggedDot2d3dRhsMode {
   kKeepExplicitTranspose,
 };
 
+// Controls whether BuildGroupedMmShlo masks unpartitioned tail tokens past
+// `offs[G - 1]` to zero. Callers that apply post-GEMM scaling skip the
+// pre-scale mask and run a single MaskRaggedTailTokens after scaling.
+enum class TailMaskMode {
+  kMask,
+  kSkip,
+};
+
 // Resolves the 2D x 3D RHS transpose lowering mode on the dispatch thread and
 // records it in `param_keys` so deferred eager lowering and compilation cache
 // lookup observe the exact same libtpu capability decision.
@@ -454,12 +496,66 @@ absl::StatusOr<RaggedDot2d3dRhsMode> GetAndAddRaggedDot2d3dRhsModeTo(
                         : RaggedDot2d3dRhsMode::kKeepExplicitTranspose;
 }
 
+enum class GroupedMmCase {
+  k2d3d,
+  k3d2d,
+  k2d2d,
+  k3d3d,
+};
+
+GroupedMmCase ClassifyGroupedMmCase(mlir::RankedTensorType self_type,
+                                    mlir::RankedTensorType mat2_type) {
+  const bool a_is_2d = self_type.getRank() == 2;
+  const bool b_is_2d = mat2_type.getRank() == 2;
+  if (a_is_2d) {
+    return b_is_2d ? GroupedMmCase::k2d2d : GroupedMmCase::k2d3d;
+  }
+  return b_is_2d ? GroupedMmCase::k3d2d : GroupedMmCase::k3d3d;
+}
+
+// Empty offs (G = 0) has no groups covering any tokens. Returns a zero tensor
+// of the static output shape (grouped_mm does not support bounded dynamic
+// shapes).
+mlir::MlirOp BuildEmptyOffsZeroOutput(mlir::MlirOp self_op,
+                                      mlir::MlirOp mat2_op,
+                                      GroupedMmCase mm_case,
+                                      mlir::ElementType out_dtype) {
+  const mlir::RankedTensorType self_type = GetTensorTypeOrDie(self_op);
+  const mlir::RankedTensorType mat2_type = GetTensorTypeOrDie(mat2_op);
+  Dimensions out_shape;
+  switch (mm_case) {
+    case GroupedMmCase::k2d3d:
+      out_shape = {self_type.getShape()[0], mat2_type.getShape()[2]};
+      break;
+    case GroupedMmCase::k3d2d:
+      out_shape = {self_type.getShape()[1], mat2_type.getShape()[1]};
+      break;
+    case GroupedMmCase::k2d2d:
+    case GroupedMmCase::k3d3d:
+      out_shape = {0, self_type.getShape()[0], mat2_type.getShape()[1]};
+      break;
+  }
+  const mlir::Type out_type = mlir::makeTensorType(
+      self_op.getContext(), AsArrayRef<int64_t>(out_shape), out_dtype);
+  mlir::MlirOp zero = MakeScalarConstant(self_op.getBuilder(), 0, out_dtype);
+  return mlir::stablehlo::BroadcastInDim(out_type, zero, {});
+}
+
 absl::StatusOr<mlir::MlirOp> BuildGroupedMmShlo(
     mlir::MlirOp self_op, mlir::MlirOp mat2_op,
     std::optional<mlir::MlirOp> offs_op, mlir::ElementType out_dtype,
-    mlir::stablehlo::Precision precision, RaggedDot2d3dRhsMode rhs_2d3d_mode) {
+    mlir::stablehlo::Precision precision, RaggedDot2d3dRhsMode rhs_2d3d_mode,
+    TailMaskMode tail_mask_mode) {
   const mlir::RankedTensorType self_type = GetTensorTypeOrDie(self_op);
-  const bool a_is_2d = self_type.getRank() == 2;
+  const mlir::RankedTensorType initial_mat2_type = GetTensorTypeOrDie(mat2_op);
+  const GroupedMmCase mm_case =
+      ClassifyGroupedMmCase(self_type, initial_mat2_type);
+
+  // Short-circuit empty offs (G = 0) before transpose unwrapping and RaggedDot.
+  if (offs_op.has_value() && GetTensorTypeOrDie(*offs_op).getShape()[0] == 0) {
+    return BuildEmptyOffsZeroOutput(self_op, mat2_op, mm_case, out_dtype);
+  }
+
   // On libtpu < 0.0.53.dev20261110, keep a [0, 2, 1] transpose of mat2 explicit
   // in the ragged 2D x 3D case instead of folding it into the RaggedDot rhs
   // contracting dim: older RaggedDotExpander builds fail window search on
@@ -467,12 +563,11 @@ absl::StatusOr<mlir::MlirOp> BuildGroupedMmShlo(
   // slower). Newer libtpu builds handle k-minor 3D rhs natively, avoiding an
   // explicit SparseCore relayout copy of all expert weights.
   const bool keep_explicit_mat2_transpose =
-      a_is_2d && GetTensorTypeOrDie(mat2_op).getRank() == 3 &&
+      mm_case == GroupedMmCase::k2d3d &&
       rhs_2d3d_mode == RaggedDot2d3dRhsMode::kKeepExplicitTranspose;
   const bool transpose_mat2 =
       !keep_explicit_mat2_transpose && UnwrapTransposed3dMat2(mat2_op);
   const mlir::RankedTensorType mat2_type = GetTensorTypeOrDie(mat2_op);
-  const bool b_is_2d = mat2_type.getRank() == 2;
 
   // Upcast input tensors to the computation precision (e.g., F32 or BF16)
   // prior to RaggedDot/DotGeneral because CHLO RaggedDot does not natively
@@ -485,7 +580,7 @@ absl::StatusOr<mlir::MlirOp> BuildGroupedMmShlo(
   const auto is_f8 = [](mlir::Type t) {
     return mlir::isa<mlir::Float8E4M3FNType, mlir::Float8E5M2Type>(t);
   };
-  const bool is_ragged_dot = a_is_2d || b_is_2d;
+  const bool is_ragged_dot = mm_case != GroupedMmCase::k3d3d;
   const bool skip_upcast = is_f8(self_type.getElementType()) &&
                            is_f8(mat2_type.getElementType()) && is_ragged_dot;
   if (!skip_upcast) {
@@ -506,47 +601,38 @@ absl::StatusOr<mlir::MlirOp> BuildGroupedMmShlo(
       &self_op.getContext(), {precision_attr, precision_attr});
 
   mlir::MlirOp result;
-  if (a_is_2d && !b_is_2d) {
-    // Case 1 (2D x 3D with offs): lhs first dimension is ragged (Mode 1).
-    ABSL_CHECK(offs_op.has_value());  // CRASH_OK
-    result = BuildRaggedDot2d3d(self_op, mat2_op, *offs_op, transpose_mat2,
-                                comp_dtype, precision_config);
-  } else if (!a_is_2d && b_is_2d) {
-    // Case 2 (3D x 2D with offs): rhs tailing dimension is ragged (Mode 1).
-    ABSL_CHECK(offs_op.has_value());  // CRASH_OK
-    mlir::MlirOp group_sizes = ComputeGroupSizesFromOffsets(*offs_op);
-
-    mlir::MlirOp mat2_transposed = mlir::stablehlo::Transpose(mat2_op, {1, 0});
-    mlir::MlirOp self_transposed =
-        mlir::stablehlo::Transpose(self_op, {0, 2, 1});
-
-    const mlir::chlo::RaggedDotDimensionNumbersAttr dimension_numbers =
-        mlir::chlo::RaggedDotDimensionNumbersAttr::get(
-            &self_op.getContext(), /*lhsBatchingDimensions=*/{},
-            /*rhsBatchingDimensions=*/{},
-            /*lhsContractingDimensions=*/{1},
-            /*rhsContractingDimensions=*/{1},
-            /*lhsRaggedDimensions=*/{0},
-            /*rhsGroupDimensions=*/{0});
-
-    const mlir::Type ragged_out_type = mlir::makeTensorType(
-        self_op.getContext(),
-        {mat2_type.getShape()[1], self_type.getShape()[1]}, comp_dtype);
-    mlir::MlirOp ragged_dot =
-        mlir::chlo::RaggedDot(ragged_out_type, mat2_transposed, self_transposed,
-                              group_sizes, dimension_numbers, precision_config);
-    result = mlir::stablehlo::Transpose(ragged_dot, {1, 0});
-  } else if (a_is_2d && b_is_2d) {
-    // Case 3 (2D x 2D with offs): contracting dimension is ragged (Mode 2).
-    // The trailing dimension of lhs and the leading dimension of rhs are
-    // partitioned according to the same offs tensor.
-    ABSL_CHECK(offs_op.has_value());  // CRASH_OK
-    result = BuildRaggedDot2d2d(self_op, mat2_op, *offs_op, comp_dtype,
-                                precision_config);
-  } else {
-    // Case 4 (3D x 3D without offs): fallback to standard batched matrix
-    // multiplication (DotGeneral).
-    result = BuildBatchedDot3d3d(self_op, mat2_op, transpose_mat2, precision);
+  std::optional<int64_t> tail_mask_dim;
+  switch (mm_case) {
+    case GroupedMmCase::k2d3d:
+      // Case 1 (2D x 3D with offs): lhs first dimension is ragged (Mode 1).
+      ABSL_CHECK(offs_op.has_value());  // CRASH_OK
+      result = BuildRaggedDot2d3d(self_op, mat2_op, *offs_op, transpose_mat2,
+                                  comp_dtype, precision_config);
+      tail_mask_dim = 0;
+      break;
+    case GroupedMmCase::k3d2d:
+      // Case 2 (3D x 2D with offs): rhs trailing dimension is ragged (Mode 1).
+      ABSL_CHECK(offs_op.has_value());  // CRASH_OK
+      result = BuildRaggedDot3d2d(self_op, mat2_op, *offs_op, comp_dtype,
+                                  precision_config);
+      tail_mask_dim = 1;
+      break;
+    case GroupedMmCase::k2d2d:
+      // Case 3 (2D x 2D with offs): contracting dimension is ragged (Mode 2).
+      // The trailing dimension of lhs and the leading dimension of rhs are
+      // partitioned according to the same offs tensor.
+      ABSL_CHECK(offs_op.has_value());  // CRASH_OK
+      result = BuildRaggedDot2d2d(self_op, mat2_op, *offs_op, comp_dtype,
+                                  precision_config);
+      break;
+    case GroupedMmCase::k3d3d:
+      // Case 4 (3D x 3D without offs): fallback to standard batched matrix
+      // multiplication (DotGeneral).
+      result = BuildBatchedDot3d3d(self_op, mat2_op, transpose_mat2, precision);
+      break;
+  }
+  if (tail_mask_mode == TailMaskMode::kMask && tail_mask_dim.has_value()) {
+    result = MaskRaggedTailTokens(result, *offs_op, *tail_mask_dim);
   }
   if (comp_dtype != out_dtype) {
     result = mlir::stablehlo::ConvertElementType(result, out_dtype);
@@ -617,9 +703,10 @@ absl::StatusOr<mlir::MlirOp> BuildScaledGroupedMmShlo(
     }
   }
 
-  TT_ASSIGN_OR_RETURN(mlir::MlirOp mm_result,
-                      BuildGroupedMmShlo(self_op, mat2_op, offs_op, comp_dtype,
-                                         precision, rhs_2d3d_mode));
+  TT_ASSIGN_OR_RETURN(
+      mlir::MlirOp mm_result,
+      BuildGroupedMmShlo(self_op, mat2_op, offs_op, comp_dtype, precision,
+                         rhs_2d3d_mode, TailMaskMode::kSkip));
   TT_ASSIGN_OR_RETURN(mm_result,
                       CastIfNeeded(mm_result, mlir::ElementType::F32));
 
@@ -641,7 +728,20 @@ absl::StatusOr<mlir::MlirOp> BuildScaledGroupedMmShlo(
         ApplyScalarGroupScales(mm_result, scale_a_f32, scale_b_f32));
   }
 
+  auto mask_tail_if_ragged_output = [a_is_2d, b_is_2d,
+                                     &offs_op](mlir::MlirOp value) {
+    if (a_is_2d != b_is_2d) {
+      ABSL_CHECK(offs_op.has_value())  // CRASH_OK
+          << "Expected offs_op for 2D x 3D or 3D x 2D scaled_grouped_mm. "
+             "This is a TorchTPU bug.";
+      return MaskRaggedTailTokens(value, *offs_op,
+                                  /*ragged_dim=*/a_is_2d ? 0 : 1);
+    }
+    return value;
+  };
+
   if (bias.has_value()) {
+    scaled_result = mask_tail_if_ragged_output(scaled_result);
     TT_ASSIGN_OR_RETURN(auto bias_f32,
                         CastIfNeeded(*bias, mlir::ElementType::F32));
     TT_ASSIGN_OR_RETURN(auto broadcasted_bias,
@@ -660,8 +760,30 @@ absl::StatusOr<mlir::MlirOp> BuildScaledGroupedMmShlo(
                                          broadcasted_scale_result[1]);
   }
 
+  if (!bias.has_value()) {
+    scaled_result = mask_tail_if_ragged_output(scaled_result);
+  }
+
   scaled_result = mlir::stablehlo::ConvertElementType(scaled_result, out_dtype);
   return scaled_result;
+}
+
+absl::Status ValidateGroupedMmOffs(const std::optional<at::Tensor>& offs) {
+  if (offs.has_value() && offs->defined()) {
+    TT_RET_CHECK(offs->dim() == 1, error::kInvalidArgument)
+        << "expected offs to be 1D, got " << offs->dim() << "D";
+    // Unlike upstream (int32 only), int64 is accepted since `cumsum` of int
+    // counts defaults to int64; the lowering narrows it to int32.
+    TT_RET_CHECK(offs->scalar_type() == at::ScalarType::Int ||
+                     offs->scalar_type() == at::ScalarType::Long,
+                 error::kInvalidArgument)
+        << "expected offs to be int32 or int64, got "
+        << ToString(offs->scalar_type());
+    TT_RET_CHECK(offs->stride(0) == 1, error::kInvalidArgument)
+        << "expected offs to have stride 1 along dim 0, got "
+        << offs->stride(0);
+  }
+  return absl::OkStatus();
 }
 
 // Validates the `_grouped_mm` inputs that can be checked without looking at
@@ -700,21 +822,7 @@ absl::Status ValidateGroupedMmInputs(const at::Tensor& self,
       << "expected out_dtype to match self dtype "
       << ToString(self.scalar_type()) << ", got " << ToString(target_dtype);
 
-  if (offs.has_value() && offs->defined()) {
-    TT_RET_CHECK(offs->dim() == 1, error::kInvalidArgument)
-        << "expected offs to be 1D, got " << offs->dim() << "D";
-    // Unlike upstream (int32 only), int64 is accepted since `cumsum` of int
-    // counts defaults to int64; the lowering narrows it to int32.
-    TT_RET_CHECK(offs->scalar_type() == at::ScalarType::Int ||
-                     offs->scalar_type() == at::ScalarType::Long,
-                 error::kInvalidArgument)
-        << "expected offs to be int32 or int64, got "
-        << ToString(offs->scalar_type());
-    TT_RET_CHECK(offs->stride(0) == 1, error::kInvalidArgument)
-        << "expected offs to have stride 1 along dim 0, got "
-        << offs->stride(0);
-  }
-  return absl::OkStatus();
+  return ValidateGroupedMmOffs(offs);
 }
 
 absl::StatusOr<Dimensions> GetGroupedMmOutputSize(
@@ -806,10 +914,10 @@ absl::StatusOr<DeviceBufferRef> GroupedMm(
     auto mat2_op = inputs[1];
     std::optional<mlir::MlirOp> offs_op =
         inputs.size() > 2 ? std::make_optional(inputs[2]) : std::nullopt;
-    TT_ASSIGN_OR_RETURN(
-        auto result,
-        BuildGroupedMmShlo(self_op, mat2_op, offs_op, output_elem_type,
-                           current_precision, rhs_2d3d_mode));
+    TT_ASSIGN_OR_RETURN(auto result,
+                        BuildGroupedMmShlo(self_op, mat2_op, offs_op,
+                                           output_elem_type, current_precision,
+                                           rhs_2d3d_mode, TailMaskMode::kMask));
     return result;
   };
 
@@ -833,6 +941,8 @@ absl::StatusOr<DeviceBufferRef> ScaledGroupedMm(
   const bool has_scale_result =
       scale_result.has_value() && scale_result->defined();
 
+  TT_RETURN_IF_ERROR(ValidateGroupedMmOffs(offs));
+
   TT_ASSIGN_OR_RETURN(Dimensions out_dims,
                       GetGroupedMmOutputSize(self, mat2, offs));
 
@@ -853,6 +963,12 @@ absl::StatusOr<DeviceBufferRef> ScaledGroupedMm(
         << "expected scale_result to be 1D or scalar, got "
         << scale_result->dim() << "D";
   }
+  TT_RET_CHECK(IsFloatingPoint(self), error::kInvalidArgument)
+      << "expected self to have a floating-point dtype, got "
+      << ToString(self.scalar_type());
+  TT_RET_CHECK(IsFloatingPoint(mat2), error::kInvalidArgument)
+      << "expected mat2 to have a floating-point dtype, got "
+      << ToString(mat2.scalar_type());
 
   const at::ScalarType target_dtype = out_dtype.value_or(self.scalar_type());
   TT_ASSIGN_OR_RETURN(mlir::ElementType output_elem_type,
@@ -965,6 +1081,7 @@ absl::Status ValidateScaledGroupedMmV2Inputs(
 
   const at::Tensor& s_a = scale_a.front();
   const at::Tensor& s_b = scale_b.front();
+  TT_RETURN_IF_ERROR(ValidateGroupedMmOffs(offs));
   const bool scale_matches_recipe =
       recipe_a[0] == kTensorWise ? (IsScalar(s_a) && IsScalar(s_b))
                                  : IsRowwiseScales(self, mat2, s_a, s_b, offs);
@@ -1143,14 +1260,17 @@ at::Tensor& AtenScaledGroupedMmV2Out(
       {
         // use_fast_accum is accepted and ignored: the MXU always
         // accumulates in F32.
+        TT_CHECK_THROW(IsPrivateUse1Device(out), error::kInvalidArgument)
+            << "expected the output tensor to be on "
+            << GetPrivateUse1DeviceDebugName() << ", got " << out.device();
+        TT_THROW_IF_ERROR(
+            ValidateOutDtype(out, out_dtype.value_or(self.scalar_type()),
+                             /*allow_out_dtype_cast=*/false));
         TT_ASSIGN_OR_THROW(
             auto result_buffer,
             ScaledGroupedMmV2(self, mat2, scale_a, recipe_a, swizzle_a, scale_b,
                               recipe_b, swizzle_b, offs, bias, out_dtype,
                               contraction_dim, std::move(param_keys)));
-        TT_THROW_IF_ERROR(
-            ValidateOutDtype(out, out_dtype.value_or(self.scalar_type()),
-                             /*allow_out_dtype_cast=*/false));
         TT_THROW_IF_ERROR(internal::AssignBufferToOutput(
             out, std::move(result_buffer), /*enable_autodonation=*/false));
         return out;

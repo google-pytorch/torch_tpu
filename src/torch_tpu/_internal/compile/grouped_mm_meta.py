@@ -118,6 +118,25 @@ def _get_grouped_mm_output_size(
   return out_size
 
 
+def _validate_offs(offs: torch.Tensor | None, op_name: str) -> None:
+  if offs is not None:
+    _check(
+        offs.dim() == 1,
+        f"expected offs to be 1D, got {offs.dim()}D",
+        op_name,
+    )
+    _check(
+        offs.dtype in (torch.int32, torch.int64),
+        f"expected offs to be int32 or int64, got {_name(offs.dtype)}",
+        op_name,
+    )
+    _check(
+        offs.stride(0) == 1,
+        f"expected offs to have stride 1 along dim 0, got {offs.stride(0)}",
+        op_name,
+    )
+
+
 def _tpu_grouped_mm_meta(
     self: torch.Tensor,
     mat2: torch.Tensor,
@@ -147,16 +166,7 @@ def _tpu_grouped_mm_meta(
       f"expected out_dtype to match self dtype {_name(dtype)}, got"
       f" {_name(out_dtype)}",
   )
-  if offs is not None:
-    _check(offs.dim() == 1, f"expected offs to be 1D, got {offs.dim()}D")
-    _check(
-        offs.dtype in (torch.int32, torch.int64),
-        f"expected offs to be int32 or int64, got {_name(offs.dtype)}",
-    )
-    _check(
-        offs.stride(0) == 1,
-        f"expected offs to have stride 1 along dim 0, got {offs.stride(0)}",
-    )
+  _validate_offs(offs, "grouped_mm")
   out_size = _get_grouped_mm_output_size(self, mat2, offs, "grouped_mm")
   return self.new_empty(out_size, dtype=out_dtype)
 
@@ -227,6 +237,7 @@ def _tpu_scaled_grouped_mm_meta(
   """Validates `_scaled_grouped_mm` inputs like the TPU eager kernel."""
   del use_fast_accum
   op_name = "scaled_grouped_mm"
+  _validate_offs(offs, op_name)
   out_size = _get_grouped_mm_output_size(self, mat2, offs, op_name)
   tensorwise = _is_scalar(scale_a) & _is_scalar(scale_b)
   rowwise = _is_rowwise_scales(self, mat2, scale_a, scale_b, offs)
@@ -249,6 +260,16 @@ def _tpu_scaled_grouped_mm_meta(
         f"expected scale_result to be 1D or scalar, got {scale_result.dim()}D",
         op_name,
     )
+  _check(
+      self.dtype.is_floating_point,
+      f"expected self to have a floating-point dtype, got {_name(self.dtype)}",
+      op_name,
+  )
+  _check(
+      mat2.dtype.is_floating_point,
+      f"expected mat2 to have a floating-point dtype, got {_name(mat2.dtype)}",
+      op_name,
+  )
   target_dtype = out_dtype or self.dtype
   return self.new_empty(out_size, dtype=target_dtype)
 
