@@ -61,6 +61,7 @@ torch_tpu_cc_library(
         ":types",
         ":utils",
         ":window_tpu",
+        "//csrc/common:api_error_utils",
         "//csrc/common:aten_utils",
         "//csrc/common:cache_key",
         "//csrc/common:device_type",

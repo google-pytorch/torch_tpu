@@ -83,6 +83,7 @@
 #if TT_TORCH_VERSION_GE(2, 14)
 #include "torch/csrc/distributed/c10d/Window.hpp"
 #endif
+#include "csrc/common/api_error_utils.h"
 #include "csrc/common/cache_key.h"
 #include "csrc/common/device_type.h"
 #include "csrc/common/dimension_types.h"
@@ -185,6 +186,16 @@ absl::StatusOr<xla::Future<void>> FlushAndGetCompletionFuture(
   return future;
 }
 
+// Translates `e` into the corresponding `c10::Error` subclass and returns it
+// as a `std::exception_ptr` for async work handles and futures.
+[[nodiscard]] std::exception_ptr TtErrorToC10ExceptionPtr(const TtError& e) {
+  try {
+    TranslateToC10ErrorAndThrow(e);
+  } catch (...) {
+    return std::current_exception();
+  }
+}
+
 class TpuWork : public c10d::Work {
  public:
   // A Work completed by `future` (P2P), or at once when `future` is null.
@@ -198,12 +209,7 @@ class TpuWork : public c10d::Work {
       future->addCallback([results_future = results_future_,
                            results = results_](c10::ivalue::Future& future) {
         if (future.hasError()) {
-          results_future->setError(std::make_exception_ptr(TtError(
-              TT_ERROR(  // ERROR_COV_INFEASIBLE=wraps inner future error whose
-                         // Exception raised from stops coverage parser
-                  error::kInternal)
-                  << future.tryRetrieveErrorMessage(),
-              TT_SOURCE_LOCATION)));
+          results_future->setError(future.exception_ptr());
         } else {
           results_future->markCompleted(c10::IValue(results));
         }
@@ -257,10 +263,42 @@ class TpuWork : public c10d::Work {
     if (!status.has_value() || status->ok()) {
       return nullptr;
     }
-    return std::make_exception_ptr(TtError(*status, TT_SOURCE_LOCATION));
+    return TtErrorToC10ExceptionPtr(TtError(*status, TT_SOURCE_LOCATION));
   }
 
   void synchronize() override {
+    RunWithApiErrorHandling("synchronize", &TpuWork::SynchronizeImpl, this);
+  }
+
+  void blockCurrentStream() override {
+    RunWithApiErrorHandling("blockCurrentStream", &TpuWork::SynchronizeImpl,
+                            this);
+  }
+
+  bool wait(std::chrono::milliseconds timeout) override {
+    return RunWithApiErrorHandling("wait", &TpuWork::WaitImpl, this, timeout);
+  }
+
+  std::vector<at::Tensor> result() override { return results_; }
+
+  void abort() override {}
+
+  c10::intrusive_ptr<c10::ivalue::Future> getFuture() override {
+    if (!issuing_stream_.has_value()) {
+      return results_future_;
+    }
+    // As on a GPU stream, the future is complete once the collective is issued.
+    absl::MutexLock lock(mu_);
+    if (results_future_ == nullptr) {
+      results_future_ = c10::make_intrusive<c10::ivalue::Future>(
+          c10::ListType::create(c10::TensorType::get()));
+      results_future_->markCompleted(c10::IValue(results_));
+    }
+    return results_future_;
+  }
+
+ private:
+  void SynchronizeImpl() {
     if (issuing_stream_.has_value()) {
       const DeviceStreamId current = GetCurrentDeviceStreamId();
       if (current.device_index != issuing_stream_->device_index ||
@@ -275,18 +313,12 @@ class TpuWork : public c10d::Work {
     c10d::Work::synchronize();
   }
 
-  void blockCurrentStream() override { synchronize(); }
-
-  bool wait(std::chrono::milliseconds timeout) override {
+  bool WaitImpl(std::chrono::milliseconds timeout) {
     if (!issuing_stream_.has_value()) {
-      results_future_->wait();
-      TT_CHECK_THROW(  // ERROR_COV_INFEASIBLE=wraps inner future error whose
-                       // Exception raised from stops coverage parser
-          !results_future_->hasError(), error::kInternal)
-          << results_future_->tryRetrieveErrorMessage();
+      results_future_->waitAndThrow();
       return true;
     }
-    synchronize();
+    SynchronizeImpl();
     if (timeout > kNoTimeout) {
       TT_ASSIGN_OR_THROW(const xla::Future<void> completion, Completion());
       TT_CHECK_THROW(AwaitFutureWithTimeout(completion, timeout),
@@ -310,25 +342,6 @@ class TpuWork : public c10d::Work {
     return true;
   }
 
-  std::vector<at::Tensor> result() override { return results_; }
-
-  void abort() override {}
-
-  c10::intrusive_ptr<c10::ivalue::Future> getFuture() override {
-    if (!issuing_stream_.has_value()) {
-      return results_future_;
-    }
-    // As on a GPU stream, the future is complete once the collective is issued.
-    absl::MutexLock lock(mu_);
-    if (results_future_ == nullptr) {
-      results_future_ = c10::make_intrusive<c10::ivalue::Future>(
-          c10::ListType::create(c10::TensorType::get()));
-      results_future_->markCompleted(c10::IValue(results_));
-    }
-    return results_future_;
-  }
-
- private:
   // Returns the collective's completion, starting the collective if needed.
   absl::StatusOr<xla::Future<void>> Completion() const
       ABSL_LOCKS_EXCLUDED(mu_) {
@@ -924,7 +937,7 @@ void P2pSendQueue::Shutdown() {
 
 void P2pSendQueue::CancelQueuedTasks(std::deque<PendingSend>& tasks) {
   for (auto& task : tasks) {
-    std::move(task.on_error)(std::make_exception_ptr(TtError(
+    std::move(task.on_error)(TtErrorToC10ExceptionPtr(TtError(
         TT_ERROR(  // ERROR_COV_INFEASIBLE=shutdown race with queued send
             error::kCancelled)
             << "process group is shut down",
@@ -994,7 +1007,7 @@ void P2pSendQueue::ExecuteSendTask(PeerChannel* channel, PendingSend task) {
 
   if (is_shutdown) {
     DeleteConsumedKeys(*channel->store, task.descriptor_keys);
-    std::move(task.on_error)(std::make_exception_ptr(TtError(
+    std::move(task.on_error)(TtErrorToC10ExceptionPtr(TtError(
         TT_ERROR(  // ERROR_COV_INFEASIBLE=shutdown race with active send
             error::kCancelled)
             << "process group is shut down",
@@ -1004,7 +1017,7 @@ void P2pSendQueue::ExecuteSendTask(PeerChannel* channel, PendingSend task) {
 
   if (fetch_error) {
     if (absl::StrContainsIgnoreCase(fetch_error_msg, "timeout")) {
-      std::move(task.on_error)(std::make_exception_ptr(
+      std::move(task.on_error)(TtErrorToC10ExceptionPtr(
           TtError(TT_ERROR(error::kDeadlineExceeded)
                       << "p2p send timed out waiting for descriptors: "
                       << fetch_error_msg,
@@ -1072,14 +1085,14 @@ ProcessGroupTpu::CrossHostSendBuffers(
               return;
             }
             if (!status.ok()) {
-              all_sent_future->setErrorIfNeeded(std::make_exception_ptr(
+              all_sent_future->setErrorIfNeeded(TtErrorToC10ExceptionPtr(
                   TtError(TT_ERROR(  // ERROR_COV_INFEASIBLE=internal PJRT
                                      // CopyToRemoteDevice failure
                               error::kInternal)
                               << "PjRtBuffer::CopyToRemoteDevice: " << status,
                           TT_SOURCE_LOCATION)));
             } else if (!sends_were_enqueued) {
-              all_sent_future->setErrorIfNeeded(std::make_exception_ptr(
+              all_sent_future->setErrorIfNeeded(TtErrorToC10ExceptionPtr(
                   TtError(TT_ERROR(  // ERROR_COV_INFEASIBLE=internal PJRT
                                      // CopyToRemoteDevice failure
                               error::kInternal)
@@ -1117,7 +1130,7 @@ ProcessGroupTpu::CrossHostReceiveBuffers(
            transfer_keys.begin(), transfer_keys.end())](
           absl::StatusOr<xla::PjRtCrossHostRecvState> recv_state) -> void {
     if (!recv_state.ok()) {
-      setup_future->setError(std::make_exception_ptr(TtError(
+      setup_future->setError(TtErrorToC10ExceptionPtr(TtError(
           TT_ERROR(  // ERROR_COV_INFEASIBLE=internal PJRT
                      // MakeCrossHostReceiveBuffers failure
               error::kInternal)
@@ -1129,7 +1142,7 @@ ProcessGroupTpu::CrossHostReceiveBuffers(
     }
 
     if (recv_state->descriptors.size() != transfer_keys.size()) {
-      setup_future->setError(std::make_exception_ptr(TtError(
+      setup_future->setError(TtErrorToC10ExceptionPtr(TtError(
           TT_ERROR(  // ERROR_COV_INFEASIBLE=internal PJRT
                      // MakeCrossHostReceiveBuffers invariant
               error::kInternal)
@@ -2165,6 +2178,11 @@ ProcessGroupTpu::ProcessGroupTpu(c10::intrusive_ptr<c10d::Store> store,
     : c10d::Backend(rank, group_size),
       store_(std::move(store)),
       p2p_send_queue_(store_) {
+  RunWithApiErrorHandling("ProcessGroupTpu", &ProcessGroupTpu::Init, this, rank,
+                          group_size);
+}
+
+void ProcessGroupTpu::Init(int rank, int group_size) {
   static std::atomic<int64_t> next_pg_id{0};
   const int64_t pg_id = next_pg_id.fetch_add(1);
   const int64_t ctor_t0 = NowMs();
@@ -2390,7 +2408,26 @@ c10::intrusive_ptr<c10d::Work> ProcessGroupTpu::broadcast(
             });
 }
 
+c10::intrusive_ptr<c10d::Work> ProcessGroupTpu::send(
+    std::vector<at::Tensor>& tensors, int dstRank, int tag) {
+  return RunWithApiErrorHandling("send", &ProcessGroupTpu::ExperimentalSendImpl,
+                                 this, tensors, dstRank, tag);
+}
+
+c10::intrusive_ptr<c10d::Work> ProcessGroupTpu::recv(
+    std::vector<at::Tensor>& tensors, int srcRank, int tag) {
+  return RunWithApiErrorHandling("recv", &ProcessGroupTpu::ExperimentalRecvImpl,
+                                 this, tensors, srcRank, tag);
+}
+
 c10::intrusive_ptr<c10d::Work> ProcessGroupTpu::experimental_send(
+    std::vector<at::Tensor>& tensors, int dst_rank, int tag) {
+  return RunWithApiErrorHandling("experimental_send",
+                                 &ProcessGroupTpu::ExperimentalSendImpl, this,
+                                 tensors, dst_rank, tag);
+}
+
+c10::intrusive_ptr<c10d::Work> ProcessGroupTpu::ExperimentalSendImpl(
     std::vector<at::Tensor>& tensors, int dst_rank, int tag) {
   auto held_buffers = std::make_shared<std::vector<DeviceBufferRef>>();
   held_buffers->reserve(tensors.size());
@@ -2432,6 +2469,13 @@ c10::intrusive_ptr<c10d::Work> ProcessGroupTpu::experimental_send(
 }
 
 c10::intrusive_ptr<c10d::Work> ProcessGroupTpu::experimental_recv(
+    std::vector<at::Tensor>& tensors, int src_rank, int tag) {
+  return RunWithApiErrorHandling("experimental_recv",
+                                 &ProcessGroupTpu::ExperimentalRecvImpl, this,
+                                 tensors, src_rank, tag);
+}
+
+c10::intrusive_ptr<c10d::Work> ProcessGroupTpu::ExperimentalRecvImpl(
     std::vector<at::Tensor>& tensors, int src_rank, int tag) {
   if (tensors.empty()) {
     return c10::make_intrusive<TpuWork>(tensors, getRank(), c10d::OpType::RECV);
@@ -2479,7 +2523,7 @@ c10::intrusive_ptr<c10d::Work> ProcessGroupTpu::experimental_recv(
         [recv_ready_future, remaining_recvs,
          held_buffer = std::move(held_buffer)](const absl::Status& status) {
           if (!status.ok()) {
-            recv_ready_future->setErrorIfNeeded(std::make_exception_ptr(
+            recv_ready_future->setErrorIfNeeded(TtErrorToC10ExceptionPtr(
                 TtError(TT_ERROR(  // ERROR_COV_INFEASIBLE=internal PJRT receive
                                    // completion failure
                             error::kInternal)

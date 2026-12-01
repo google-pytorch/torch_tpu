@@ -612,7 +612,8 @@ def run_async_work_wait_timeout() -> None:
     work = dist.all_reduce(x, op=dist.ReduceOp.SUM, async_op=True)
     try:
       with et.assert_raises_message(
-          RuntimeError, tpu="""timed out waiting for collective after 10 ms"""
+          RuntimeError,
+          tpu="""wait(): timed out waiting for collective after 10 ms""",
       ):
         work.wait(datetime.timedelta(milliseconds=10))
     finally:
@@ -652,7 +653,8 @@ def run_async_work_tracks_collective_with_overwritten_result(
     if rank == 0:
       try:
         with et.assert_raises_message(
-            RuntimeError, tpu="""timed out waiting for collective after 10 ms"""
+            RuntimeError,
+            tpu="""wait(): timed out waiting for collective after 10 ms""",
         ):
           work.wait(datetime.timedelta(milliseconds=10))
         completed_before_peers = work.is_completed()
@@ -686,14 +688,22 @@ def run_async_work_reports_failure() -> None:
     assert work.is_completed(), "failed Work did not report is_completed()"
     assert not work.is_success(), "failed Work reported is_success()"
     if _WORK_EXCEPTION_IS_BOUND:
-      assert work.exception() is not None
+      exc = work.exception()
+      assert isinstance(exc, torch.OutOfMemoryError), type(exc)
+      assert (
+          "the TPU ran out of memory while allocating tensor float32[4]" in str(
+              exc
+          )
+      ), str(
+          exc
+      )
     with et.assert_raises_message(
-        RuntimeError,
+        torch.OutOfMemoryError,
         tpu="""the TPU ran out of memory while allocating tensor float32[4]""",
     ):
       work.wait()
   with et.assert_raises_message(
-      RuntimeError,
+      torch.OutOfMemoryError,
       tpu="""the TPU ran out of memory while allocating tensor float32[4]""",
   ):
     work.wait()
@@ -725,7 +735,7 @@ def run_async_work_queried_during_fx_trace() -> None:
       completed_in_trace = work.is_completed()
       with et.assert_raises_message(
           RuntimeError,
-          tpu="""cannot materialize tensors during an FX trace.
+          tpu="""wait(): cannot materialize tensors during an FX trace.
 Data-dependent ops must have graph breaks inserted in the FX graph before tracing""",
       ):
         work.wait(datetime.timedelta(seconds=1))
@@ -750,18 +760,24 @@ def run_async_work_reports_failure_of_its_stream() -> None:
       # No tensor holds the collective's result now: the Work tracks the stream.
       t.add_(1.0)
       with et.assert_raises_message(
-          RuntimeError,
+          torch.OutOfMemoryError,
           tpu="""the TPU ran out of memory while allocating tensor float32[1024, 1024, 1024, 1024, 1024]""",
       ):
         work.wait(datetime.timedelta(seconds=60))
       assert work.is_completed(), "failed Work did not report is_completed()"
       assert not work.is_success(), "failed Work reported is_success()"
       if _WORK_EXCEPTION_IS_BOUND:
-        assert work.exception() is not None
+        exc = work.exception()
+        assert isinstance(exc, torch.OutOfMemoryError), type(exc)
+        assert (
+            "the TPU ran out of memory while allocating tensor"
+            " float32[1024, 1024, 1024, 1024, 1024]"
+            in str(exc)
+        ), str(exc)
       barrier_work = dist.barrier(async_op=True)
       barrier_work.result()[0].zero_()
       with et.assert_raises_message(
-          RuntimeError,
+          torch.OutOfMemoryError,
           tpu="""the TPU ran out of memory while allocating tensor float32[1024, 1024, 1024, 1024, 1024]""",
       ):
         barrier_work.wait()

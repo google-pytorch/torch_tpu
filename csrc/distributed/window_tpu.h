@@ -65,14 +65,13 @@ class WorkTpu : public c10d::Work {
     return future_.IsReady() && future_.Await().ok();
   }
 
-  bool wait(std::chrono::milliseconds timeout) override {
-    TT_THROW_IF_ERROR(future_.Await()) << "TPU Window DMA Work failed: ";
-    return true;
-  }
+  bool wait(std::chrono::milliseconds timeout) override;
 
-  void synchronize() override { wait(kNoTimeout); }
+  void synchronize() override;
 
  private:
+  bool WaitImpl(std::chrono::milliseconds timeout);
+
   xla::Future<> future_;
 };
 
@@ -107,7 +106,7 @@ class CompositeWorkTpu : public c10d::Work {
   bool wait(std::chrono::milliseconds timeout) override;
 
   // Blocks indefinitely until all sub-stream transfers complete.
-  void synchronize() override { wait(kNoTimeout); }
+  void synchronize() override;
 
   // Returns the first non-null exception reported by any sub-work, or nullptr
   // if all transfers completed without error.
@@ -121,6 +120,8 @@ class CompositeWorkTpu : public c10d::Work {
   }
 
  private:
+  bool WaitImpl(std::chrono::milliseconds timeout);
+
   std::vector<c10::intrusive_ptr<c10d::Work>> sub_works_;
 };
 

@@ -196,6 +196,20 @@ c10::intrusive_ptr<c10d::Work> WindowTpu::PutHostToDeviceDma(
   return work;
 }
 
+bool WorkTpu::wait(std::chrono::milliseconds timeout) {
+  return RunWithApiErrorHandling("wait", &WorkTpu::WaitImpl, this, timeout);
+}
+
+void WorkTpu::synchronize() {
+  RunWithApiErrorHandling("synchronize", &WorkTpu::WaitImpl, this, kNoTimeout);
+}
+
+bool WorkTpu::WaitImpl(std::chrono::milliseconds /*timeout*/) {
+  TT_THROW_IF_ERROR(future_.Await()).SetPrepend()
+      << "failed to wait for TPU window DMA: ";
+  return true;
+}
+
 bool CompositeWorkTpu::isCompleted() {
   for (const auto& w : sub_works_) {
     if (w && !w->isCompleted()) return false;
@@ -204,6 +218,16 @@ bool CompositeWorkTpu::isCompleted() {
 }
 
 bool CompositeWorkTpu::wait(std::chrono::milliseconds timeout) {
+  return RunWithApiErrorHandling("wait", &CompositeWorkTpu::WaitImpl, this,
+                                 timeout);
+}
+
+void CompositeWorkTpu::synchronize() {
+  RunWithApiErrorHandling("synchronize", &CompositeWorkTpu::WaitImpl, this,
+                          kNoTimeout);
+}
+
+bool CompositeWorkTpu::WaitImpl(std::chrono::milliseconds timeout) {
   if (timeout == kNoTimeout) {
     for (auto& w : sub_works_) {
       if (w && !w->wait(kNoTimeout)) {
