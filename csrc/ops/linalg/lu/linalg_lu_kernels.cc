@@ -39,6 +39,7 @@
 #include "ATen/ops/tril.h"
 #include "ATen/ops/triu.h"
 #include "ATen/ops/where.h"
+#include "absl/algorithm/container.h"
 #include "absl/log/absl_check.h"
 #include "absl/log/absl_log.h"
 #include "absl/status/status.h"
@@ -618,9 +619,9 @@ absl::Status ValidateLuSolveDtypesAndDevice(const at::Tensor& lu,
   return absl::OkStatus();
 }
 
-absl::Status ValidateLuSolveShapes(const at::Tensor& lu,
-                                   const at::Tensor& pivots,
-                                   const at::Tensor& b, bool left) {
+absl::StatusOr<Dimensions> ValidateAndInferLuSolveBatchDims(
+    const at::Tensor& lu, const at::Tensor& pivots, const at::Tensor& b,
+    bool left) {
   TT_RET_CHECK(lu.dim() >= 2, error::kInvalidArgument)
       << "expected lu to have at least 2 dimensions, got " << lu.dim();
   TT_RET_CHECK(lu.size(-2) == lu.size(-1), error::kInvalidArgument)
@@ -628,20 +629,8 @@ absl::Status ValidateLuSolveShapes(const at::Tensor& lu,
       << lu.size(-1);
   TT_RET_CHECK(pivots.dim() >= 1, error::kInvalidArgument)
       << "expected pivots to have at least 1 dimension, got " << pivots.dim();
-  // TODO: PyTorch checks that `b` is able to be broadcasted into `lu`
-  // batch dimensions.
-  //
-  // See link below:
-  // https://github.com/pytorch/pytorch/blob/b323a6e5a358588d36e6f797ac81d89bf199546c/aten/src/ATen/native/BatchLinearAlgebra.cpp#L684
-  TT_RET_CHECK(b.dim() == lu.dim(), error::kInvalidArgument)
-      << "expected b to have the same number of dimensions as lu (" << lu.dim()
-      << "), got " << b.dim();
-  TT_RET_CHECK(
-      b.sizes().slice(0, b.dim() - 2) == lu.sizes().slice(0, lu.dim() - 2),
-      error::kInvalidArgument)
-      << "expected b and lu to have the same batch dimensions, got "
-      << ToString(b.sizes().slice(0, b.dim() - 2)) << " and "
-      << ToString(lu.sizes().slice(0, lu.dim() - 2));
+  TT_RET_CHECK(b.dim() >= 2, error::kInvalidArgument)
+      << "expected b to have at least 2 dimensions, got " << b.dim();
   if (left) {
     TT_RET_CHECK(b.size(-2) == lu.size(-2), error::kInvalidArgument)
         << "expected b second-to-last dimension to match the second-to-last "
@@ -656,7 +645,8 @@ absl::Status ValidateLuSolveShapes(const at::Tensor& lu,
   TT_RET_CHECK(pivots.size(-1) == lu.size(-1), error::kInvalidArgument)
       << "expected pivots size to match the size of the matrix (" << lu.size(-1)
       << "), got " << pivots.size(-1);
-  return absl::OkStatus();
+  return InferSize(b.sizes().slice(0, b.dim() - 2),
+                   lu.sizes().slice(0, lu.dim() - 2));
 }
 
 absl::Status ValidateLuFactorExInputs(const at::Tensor& a, const at::Tensor& lu,
@@ -1033,11 +1023,31 @@ at::Tensor& AtenLinalgLuSolveOut(const at::Tensor& lu, const at::Tensor& pivots,
       OpName::kLinalgLuSolveOut, param_keys,
       (lu, pivots, b, left, adjoint, out), {
         TT_THROW_IF_ERROR(ValidateLuSolveDtypesAndDevice(lu, pivots, b, out));
-        TT_THROW_IF_ERROR(ValidateLuSolveShapes(lu, pivots, b, left));
-        const at::Tensor lu_src = out.is_alias_of(lu) ? lu.clone() : lu;
-        TT_THROW_IF_ERROR(ResizeTensorIfShapeDiffers(out, b.sizes()));
+        TT_ASSIGN_OR_THROW(
+            const Dimensions batch_dims,
+            ValidateAndInferLuSolveBatchDims(lu, pivots, b, left));
+        Dimensions b_broad_shape = batch_dims;
+        b_broad_shape.push_back(b.size(-2));
+        b_broad_shape.push_back(b.size(-1));
 
-        if (lu_src.numel() == 0 || b.numel() == 0) return out;
+        if (absl::c_linear_search(b_broad_shape, 0)) {
+          TT_THROW_IF_ERROR(ResizeTensorIfShapeDiffers(out, b_broad_shape));
+          return out;
+        }
+
+        const at::Tensor lu_src = out.is_alias_of(lu) ? lu.clone() : lu;
+        const at::Tensor pivots_src =
+            out.is_alias_of(pivots) ? pivots.clone() : pivots;
+        const bool b_needs_clone =
+            out.is_alias_of(b) &&
+            (!out.is_same(b) || !out.sizes().equals(b_broad_shape));
+        const at::Tensor b_src = b_needs_clone ? b.clone() : b;
+
+        TT_THROW_IF_ERROR(ResizeTensorIfShapeDiffers(out, b_broad_shape));
+
+        const at::Tensor b_expanded = b_src.sizes().equals(b_broad_shape)
+                                          ? b_src
+                                          : b_src.expand(b_broad_shape);
 
         // Note: the four cases we are dealing with here are
         // 1. left=True, adjoint=False: P L U X = B
@@ -1052,14 +1062,22 @@ at::Tensor& AtenLinalgLuSolveOut(const at::Tensor& lu, const at::Tensor& pivots,
         // This is true in cases 1 and 3.
         const bool inversion_order_is_p_l_u = left ^ adjoint;
 
+        Dimensions pivots_broad_shape = batch_dims;
+        pivots_broad_shape.push_back(pivots_src.size(-1));
+        const at::Tensor pivots_expanded =
+            pivots_src.sizes().equals(pivots_broad_shape)
+                ? pivots_src
+                : pivots_src.expand(pivots_broad_shape);
+
         const LuPivotOptions pivot_options{
             .target = left ? LuPivotTarget::kRows : LuPivotTarget::kColumns,
             .direction = inversion_order_is_p_l_u ? LuPivotDirection::kInverse
                                                   : LuPivotDirection::kForward,
         };
         const auto p_inversion =
-            [pivots, pivot_options](at::Tensor& t) -> absl::Status {
-          TT_RETURN_IF_ERROR(ApplyPivotsInPlace(t, pivots, pivot_options));
+            [pivots_expanded, pivot_options](at::Tensor& t) -> absl::Status {
+          TT_RETURN_IF_ERROR(
+              ApplyPivotsInPlace(t, pivots_expanded, pivot_options));
           return absl::OkStatus();
         };
 
@@ -1095,7 +1113,9 @@ at::Tensor& AtenLinalgLuSolveOut(const at::Tensor& lu, const at::Tensor& pivots,
                                            /*unitriangular=*/false, "U");
             };
 
-        out.copy_(b);
+        if (!out.is_same(b_expanded)) {
+          out.copy_(b_expanded);
+        }
         if (inversion_order_is_p_l_u) {
           TT_THROW_IF_ERROR(p_inversion(out));
           TT_THROW_IF_ERROR(l_inversion(out));
