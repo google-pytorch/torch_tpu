@@ -59,6 +59,7 @@
 #include "csrc/pjrt/counting_pjrt_buffer_test_util.h"
 #include "csrc/pjrt/pjrt_execute.h"
 #include "csrc/pjrt/pjrt_state.h"
+#include "csrc/pjrt/pjrt_transfer.h"
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
 #include "mlir/IR/BuiltinAttributes.h"
@@ -75,6 +76,8 @@
 
 namespace torch_tpu {
 namespace {
+
+using ::absl_testing::IsOk;
 
 class MaterializeTest : public testing::Test {
  protected:
@@ -280,7 +283,8 @@ TEST_F(MaterializeTest, OutOfOrderUnexecutedDeferred) {
                 {never_executed_deferred}, OpParamCacheKeys::Empty(),
                 {Shape{Dimensions{0}, mlir::ElementType::F32}}));
   auto depends_on_deferred = refs[0];
-  RecordDeferredOpCreated(depends_on_deferred.device_buffer_list());
+  ASSERT_THAT(RecordDeferredOpCreated(depends_on_deferred.device_buffer_list()),
+              IsOk());
 
   // Try to materialize the dependent buffer in the background.
   // This will fail on synchronization when the execution thread detects that
@@ -323,7 +327,8 @@ TEST_F(MaterializeTest, OutOfOrderUnexecutedPending) {
           {pending_buffer}, OpParamCacheKeys::Empty(),
           {Shape{Dimensions{0}, mlir::ElementType::F32}}));
   auto depends_on_pending = refs[0];
-  RecordDeferredOpCreated(depends_on_pending.device_buffer_list());
+  ASSERT_THAT(RecordDeferredOpCreated(depends_on_pending.device_buffer_list()),
+              IsOk());
 
   // Try to materialize the dependent buffer. This will fail on synchronization
   // when the execution thread detects that the pending buffer wasn't
@@ -442,7 +447,7 @@ absl::StatusOr<DeviceBufferRef> CreateIotaOp(const bool record_on_stream = true,
           /*inputs=*/{}, OpParamCacheKeys::Empty(),
           {Shape(Dimensions{size}, mlir::ElementType::F32)}));
   if (record_on_stream) {
-    RecordDeferredOpCreated(refs[0].device_buffer_list());
+    TT_RETURN_IF_ERROR(RecordDeferredOpCreated(refs[0].device_buffer_list()));
   }
   return std::move(refs[0]);
 }
@@ -1146,6 +1151,51 @@ TEST_F(PinnedHostPropagationTest, ComputeOpIsolation) {
   TT_ASSERT_OK_AND_ASSIGN(const DeviceBufferRef new_multi_input_compute_op,
                           CreateComputeOp({root, view2}));
   EXPECT_FALSE(new_multi_input_compute_op.is_pinned_host());
+}
+
+TEST_F(MaterializeTest,
+       ExecuteBlockingD2HFailsWithoutHangingWhenEarlierOpFailsCompilation) {
+  const EagerMode prev_mode = GetEagerMode();
+  SetEagerMode(EagerMode::kDeferAndFuse);
+  const absl::Cleanup restore_mode = [prev_mode] { SetEagerMode(prev_mode); };
+
+  ScopedPythonContextCapturer capturer(OpName::kAdd);
+  const Shape shape(Dimensions{4}, mlir::ElementType::F32);
+  TT_ASSERT_OK_AND_ASSIGN(
+      std::vector<DeviceBufferRef> failing_refs,
+      DeviceBufferList::CreateDeferred(
+          OpName::kAdd,
+          [](mlir::MlirBuilder&,
+             absl::Span<mlir::MlirOp>) -> absl::StatusOr<DynamicMlirOpResults> {
+            return TT_ERROR(error::kInvalidArgument)
+                   << "injected compilation error";
+          },
+          /*inputs=*/{}, OpParamCacheKeys::Empty(), {shape}));
+  ASSERT_THAT(RecordDeferredOpCreated(failing_refs[0].device_buffer_list()),
+              IsOk());
+
+  TT_ASSERT_OK_AND_ASSIGN(
+      std::vector<DeviceBufferRef> target_refs,
+      DeviceBufferList::CreateDeferred(
+          OpName::kAdd,
+          [](mlir::MlirBuilder& builder, absl::Span<mlir::MlirOp> inputs)
+              -> absl::StatusOr<DynamicMlirOpResults> {
+            return DynamicMlirOpResults{
+                mlir::stablehlo::Add(inputs[0], inputs[0])};
+          },
+          {failing_refs[0]}, OpParamCacheKeys::Empty(), {shape}));
+  ASSERT_THAT(RecordDeferredOpCreated(target_refs[0].device_buffer_list()),
+              IsOk());
+
+  std::vector<float> host_dst(4, 0.0f);
+  auto transfer =
+      DeviceToHostTransfer::IntoBytes(target_refs[0], host_dst.data());
+  const absl::Status status = ExecuteBlockingDeviceToHostTransfer(
+      std::move(transfer), MaterializationReason::kCpuTransfer,
+      GraphSplitMode::kSplitGraph, {target_refs[0].device_buffer_list()});
+  EXPECT_THAT(status, absl_testing::StatusIs(
+                          error::kInvalidArgument,
+                          testing::HasSubstr("injected compilation error")));
 }
 
 }  // namespace

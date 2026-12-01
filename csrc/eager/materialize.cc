@@ -59,9 +59,11 @@
 #include "csrc/eager/eager_mode.h"
 #include "csrc/eager/events_queue.h"
 #include "csrc/eager/execution_task.h"
+#include "csrc/eager/graph_capture_state.h"
 #include "csrc/eager/split_traversal.h"
 #include "csrc/eager/structured_log_buffer.h"
 #include "csrc/eager/traversal_utils.h"
+#include "csrc/pjrt/pjrt_transfer.h"
 #include "mlir/IR/MLIRContext.h"
 #include "xla/future.h"
 #include "xla/pjrt/pjrt_client.h"
@@ -319,9 +321,10 @@ void ProcessEagerExecution(
                          eager_execution.settings.compilation_mode,
                          eager_execution.settings.reason);
 
+  const absl::Status verify_error =
+      VerifyMustMaterialize(eager_execution.must_materialize);
   if (tasks_result.first_error.ok()) {
-    tasks_result.first_error =
-        VerifyMustMaterialize(eager_execution.must_materialize);
+    tasks_result.first_error = verify_error;
   }
   if (!tasks_result.first_error.ok() && materialization_error.ok()) {
     materialization_error = tasks_result.first_error;
@@ -721,6 +724,17 @@ absl::StatusOr<std::vector<SharedDeviceBufferList>> GetUniqueDeferredNodes(
   return nodes_to_materialize;
 }
 
+}  // namespace
+
+absl::Status MaterializeWhileCapturingGraphError() {
+  return InvalidateCurrentThreadGraphCapture(
+      TT_ERROR(error::kFailedPrecondition)
+      << "cannot materialize tensors or synchronize streams while capturing a "
+         "graph");
+}
+
+namespace {
+
 // Dispatches only as many stream materialization tasks as necessary to ensure
 // all deferred nodes in `items` are enqueued for materialization.
 // Note: unlike MaterializeStream (which always enqueues a stream sync, even if
@@ -731,6 +745,10 @@ template <typename T>
 absl::Status MaterializeSpan(absl::Span<const T> items,
                              MaterializationReason reason,
                              GraphSplitMode graph_split_mode) {
+  MaybeEndOrphanedGraphCaptures();
+  if (ABSL_PREDICT_FALSE(IsCurrentThreadCapturingGraph())) {
+    return MaterializeWhileCapturingGraphError();
+  }
   if (items.empty()) {
     return absl::OkStatus();
   }
@@ -756,6 +774,12 @@ absl::Status MaterializeSpan(absl::Span<const T> items,
       continue;
     }
 
+    // The deferred ops recorded on a stream that another thread is capturing a
+    // graph on belong to the graph, so they must not run.
+    if (ABSL_PREDICT_FALSE(IsDeferredNodeOfAnotherThreadGraphCapture(*node))) {
+      return TensorAccessedByGraphCaptureError();
+    }
+
     // This node needs to be materialized. Check if we already enqueued its
     // stream for materialization.
     if (auto it =
@@ -774,11 +798,13 @@ absl::Status MaterializeSpan(absl::Span<const T> items,
     TT_ASSIGN_OR_RETURN(
         std::vector<SharedDeviceBufferList> nodes_on_stream,
         GetUniqueDeferredNodes(items, node->device_index(), node->stream_id()));
-    TT_RETURN_IF_ERROR(InsertGraphBreak(node->device_index(), node->stream_id(),
-                                        std::move(nodes_on_stream), reason,
-                                        graph_split_mode));
+    TT_ASSIGN_OR_RETURN(
+        const c10::StreamId enqueued_stream_id,
+        InsertMaterializeGraphBreak(node->device_index(), node->stream_id(),
+                                    std::move(nodes_on_stream), reason,
+                                    graph_split_mode));
     GetMaterializationWorker().EnqueueStream(node->device_index(),
-                                             node->stream_id());
+                                             enqueued_stream_id);
     // Record that we enqueued this stream.
     device_stream_ids.push_back(DeviceStreamId{
         .device_index = node->device_index(), .stream_id = node->stream_id()});
@@ -810,6 +836,17 @@ absl::StatusOr<std::vector<DeviceBufferRef>> EnqueueExecutableWithOutputs(
     std::vector<DeviceBufferRef> outputs, const c10::DeviceIndex device_index,
     const c10::StreamId stream_id, const EagerMode eager_mode,
     const std::string_view task_name) {
+  MaybeEndOrphanedGraphCaptures();
+  // A compiled executable would run during capture instead of being captured.
+  if (ABSL_PREDICT_FALSE(IsCurrentThreadCapturingGraph())) {
+    return InvalidateCurrentThreadGraphCapture(
+        TT_ERROR(error::kFailedPrecondition)
+        << "cannot run compiled executables while capturing a graph");
+  }
+  if (ABSL_PREDICT_FALSE(
+          IsStreamCapturedByAnotherThread(device_index, stream_id))) {
+    return StreamCapturedByAnotherThreadError();
+  }
   TT_RETURN_IF_ERROR(MarkPinnedHostOutputs(outputs, executable));
 
   // FromExecutable will check to make sure all arguments are materializing
@@ -824,8 +861,8 @@ absl::StatusOr<std::vector<DeviceBufferRef>> EnqueueExecutableWithOutputs(
   // Insert the task into the stream's event queue with a snapshot. This ensures
   // that anything which refers to the output of this task will be enqueued
   // after it.
-  RecordCompiledExecutionTask(std::move(task), device_index, stream_id,
-                              eager_mode);
+  TT_RETURN_IF_ERROR(RecordCompiledExecutionTask(std::move(task), device_index,
+                                                 stream_id, eager_mode));
 
   // Notify the materialization worker that there is work to do on this stream.
   GetMaterializationWorker().EnqueueStream(device_index, stream_id);
@@ -885,6 +922,10 @@ absl::StatusOr<EventSnapshot> MaterializeStream(
     c10::DeviceIndex device_index, c10::StreamId stream_id,
     MaterializationReason reason, GraphSplitMode mode,
     absl::Span<const SharedDeviceBufferList> must_materialize) {
+  MaybeEndOrphanedGraphCaptures();
+  if (ABSL_PREDICT_FALSE(IsCurrentThreadCapturingGraph())) {
+    return MaterializeWhileCapturingGraphError();
+  }
 #ifndef NDEBUG
   for (const auto& node : must_materialize) {
     ABSL_CHECK_EQ(node->device_index(),  // CRASH_OK=not visible to Python
@@ -904,10 +945,48 @@ absl::StatusOr<EventSnapshot> MaterializeStream(
   return snapshot;
 }
 
+absl::StatusOr<std::optional<EventSnapshot>>
+MaterializeStreamIfNotCapturedByAnotherThread(c10::DeviceIndex device_index,
+                                              c10::StreamId stream_id,
+                                              MaterializationReason reason,
+                                              GraphSplitMode mode) {
+  if (ABSL_PREDICT_FALSE(IsCurrentThreadCapturingGraph())) {
+    return std::nullopt;
+  }
+  TT_ASSIGN_OR_RETURN(
+      std::optional<EventSnapshot> snapshot,
+      EventSnapshot::RecordIfNotCapturedByAnotherThread(
+          device_index, stream_id, /*must_materialize=*/{}, reason, mode));
+  if (snapshot.has_value()) {
+    GetMaterializationWorker().EnqueueStream(device_index, stream_id);
+  }
+  return snapshot;
+}
+
+absl::Status EagerlyExecuteStreamIfNotCapturedByAnotherThread(
+    c10::DeviceIndex device_index, c10::StreamId stream_id,
+    MaterializationReason reason, GraphSplitMode mode) {
+  if (ABSL_PREDICT_FALSE(IsCurrentThreadCapturingGraph())) {
+    return absl::OkStatus();
+  }
+  TT_ASSIGN_OR_RETURN(
+      const bool inserted,
+      InsertGraphBreakIfNotCapturedByAnotherThread(
+          device_index, stream_id, /*must_materialize=*/{}, reason, mode));
+  if (inserted) {
+    GetMaterializationWorker().EnqueueStream(device_index, stream_id);
+  }
+  return absl::OkStatus();
+}
+
 absl::StatusOr<std::vector<EventSnapshot>> MaterializeDevice(
     c10::DeviceIndex device_index, MaterializationReason reason,
     GraphSplitMode mode,
     absl::Span<const SharedDeviceBufferList> must_materialize) {
+  MaybeEndOrphanedGraphCaptures();
+  if (ABSL_PREDICT_FALSE(IsCurrentThreadCapturingGraph())) {
+    return MaterializeWhileCapturingGraphError();
+  }
 #ifndef NDEBUG
   for (const auto& node : must_materialize) {
     ABSL_CHECK_EQ(node->device_index(),  // CRASH_OK=not visible to Python
@@ -920,6 +999,13 @@ absl::StatusOr<std::vector<EventSnapshot>> MaterializeDevice(
     // Convert from a single error to a single-element vector of a ready, error
     // future.
     return {must_materialize_vec_or.status()};
+  }
+  // RecordDeviceSnapshots skips the streams that other threads are capturing
+  // graphs on.
+  for (const SharedDeviceBufferList& node : *must_materialize_vec_or) {
+    if (ABSL_PREDICT_FALSE(IsDeferredNodeOfAnotherThreadGraphCapture(*node))) {
+      return TensorAccessedByGraphCaptureError();
+    }
   }
 
   auto device_snapshots = RecordDeviceSnapshots(
@@ -961,6 +1047,42 @@ absl::Status EagerlyExecuteCurrentStream(
   const auto [device_index, stream_id] = GetCurrentDeviceStreamId();
   return EagerlyExecuteStream(device_index, stream_id, reason, mode,
                               must_materialize);
+}
+
+void NotifyMaterializationWorker(const c10::DeviceIndex device_index,
+                                 const c10::StreamId stream_id) {
+  GetMaterializationWorker().EnqueueStream(device_index, stream_id);
+}
+
+absl::Status ExecuteBlockingDeviceToHostTransfer(
+    DeviceToHostTransfer transfer, const MaterializationReason reason,
+    const GraphSplitMode mode,
+    absl::Span<const SharedDeviceBufferList> must_materialize) {
+  if (ABSL_PREDICT_FALSE(IsCurrentThreadCapturingGraph())) {
+    return MaterializeWhileCapturingGraphError();
+  }
+  const auto [device_index, stream_id] = GetCurrentDeviceStreamId();
+#ifndef NDEBUG
+  for (const auto& node : must_materialize) {
+    ABSL_CHECK_EQ(node->device_index(),  // CRASH_OK=not visible to Python
+                  device_index);
+    ABSL_CHECK_EQ(node->stream_id(),  // CRASH_OK=not visible to Python
+                  stream_id);
+  }
+#endif
+  TT_ASSIGN_OR_RETURN(
+      std::vector<SharedDeviceBufferList> must_materialize_vec,
+      GetUniqueDeferredNodes(must_materialize, device_index, stream_id));
+  TT_ASSIGN_OR_RETURN(
+      DeviceToHostTransferSnapshot scheduled,
+      ScheduleDeviceToHostTransferAndRecordSnapshot(
+          std::move(transfer), std::move(must_materialize_vec), reason, mode));
+  GetMaterializationWorker().EnqueueStream(device_index, stream_id);
+  const absl::Status sync_status = scheduled.snapshot.Synchronize();
+  // Ensure `transfer` has finished writing to host memory even if an earlier
+  // operation on the stream failed before `transfer` completed.
+  scheduled.transfer_future.Await().IgnoreError();  // IGNORE_ERROR_OK=see above
+  return sync_status;
 }
 
 }  // namespace torch_tpu
