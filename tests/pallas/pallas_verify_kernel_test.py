@@ -2308,10 +2308,13 @@ class KernelVerifierTest(seed_test_utils.RepeatableTest):
     def emit_pipeline_full(x: jax.Array) -> jax.Array:
       def outer_kernel(x_hbm, y_hbm):
         pltpu.emit_pipeline(
-            lambda x_vmem, y_vmem: y_vmem.__setitem__(Ellipsis, x_vmem[...]),
+            lambda _step, x_vmem, y_vmem: y_vmem.__setitem__(
+                Ellipsis, x_vmem[...]
+            ),
             grid=(2,),
             in_specs=[pl.BlockSpec((8, 128), lambda i: (i, 0))],
             out_specs=pl.BlockSpec((8, 128), lambda i: (i, 0)),
+            _explicit_indices=True,
         )(x_hbm, y_hbm)
 
       return pl.pallas_call(
@@ -2324,10 +2327,13 @@ class KernelVerifierTest(seed_test_utils.RepeatableTest):
     def emit_pipeline_short(x: jax.Array) -> jax.Array:
       def outer_kernel(x_hbm, y_hbm):
         pltpu.emit_pipeline(
-            lambda x_vmem, y_vmem: y_vmem.__setitem__(Ellipsis, x_vmem[...]),
+            lambda _step, x_vmem, y_vmem: y_vmem.__setitem__(
+                Ellipsis, x_vmem[...]
+            ),
             grid=(1,),
             in_specs=[pl.BlockSpec((8, 128), lambda i: (i, 0))],
             out_specs=pl.BlockSpec((8, 128), lambda i: (i, 0)),
+            _explicit_indices=True,
         )(x_hbm, y_hbm)
 
       return pl.pallas_call(
