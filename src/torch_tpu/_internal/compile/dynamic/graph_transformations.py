@@ -18,6 +18,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 import operator
 import re
+import types
 from typing import Any
 import torch
 from torch._inductor.utils import InputType
@@ -223,6 +224,53 @@ class ScanInputsCreatePlaceholdersPass:
         self._transform_context.register_symint_placeholder(
             sym_str, node, size_ph
         )
+
+
+_LCE_BATCH_CHUNK_SIZE_ARG_INDEX = types.MappingProxyType({
+    "torch_nn._linear_cross_entropy_batch_chunked.default": 8,
+    "torch_nn._linear_cross_entropy_batch_chunked_no_reduction.default": 6,
+    "tpu._linear_cross_entropy_batch_chunked_no_reduction_backward.default": 7,
+})
+
+
+class HandleLinearCrossEntropyBatchChunkSizePass:
+  """Replaces symbolic batch_chunk_size in chunked linear_cross_entropy ops.
+
+  Upstream `LinearCrossEntropyOptions.resolve_batch_chunk_size` derives
+  `batch_chunk_size` from symbolic `N`/`C` under dynamic shapes. Because
+  `batch_chunk_size` only controls the compile-time StableHLO loop tile size
+  (never mathematical outputs), replacing any SymInt `batch_chunk_size` with a
+  concrete positive int upper bound keeps the FX graph compatible with static
+  StableHLO loop bounds.
+  """
+
+  def __init__(self, transform_context: GraphTransformContext):
+    self._transform_context = transform_context
+
+  def _resolve_concrete_chunk_size(self, value: Any) -> int:
+    return max(1, int(self._transform_context.get_upper_bound(value)))
+
+  def __call__(self, graph_module: torch.fx.GraphModule) -> None:
+    for node in graph_module.graph.nodes:
+      if node.op != "call_function":
+        continue
+      arg_idx = _LCE_BATCH_CHUNK_SIZE_ARG_INDEX.get(str(node.target))
+      if arg_idx is None:
+        continue
+      if arg_idx < len(node.args) and sym_utils.is_symint(node.args[arg_idx]):
+        new_args = list(node.args)
+        new_args[arg_idx] = self._resolve_concrete_chunk_size(
+            node.args[arg_idx]
+        )
+        node.args = tuple(new_args)
+      elif "batch_chunk_size" in node.kwargs and sym_utils.is_symint(
+          node.kwargs["batch_chunk_size"]
+      ):
+        new_kwargs = dict(node.kwargs)
+        new_kwargs["batch_chunk_size"] = self._resolve_concrete_chunk_size(
+            node.kwargs["batch_chunk_size"]
+        )
+        node.kwargs = new_kwargs
 
 
 class HandleSymIntUsagesPass:
@@ -448,6 +496,11 @@ def apply_dynamism_transformations(
   GraphTransformObserver(graph_module, "handle_slice_like_ops").apply_gm_pass(
       view_ops_passes.HandleSliceLikeOpsPass(transform_context)
   )
+
+  # Replaces symbolic batch_chunk_size in chunked linear_cross_entropy ops.
+  GraphTransformObserver(
+      graph_module, "handle_linear_cross_entropy_batch_chunk_size"
+  ).apply_gm_pass(HandleLinearCrossEntropyBatchChunkSizePass(transform_context))
 
   # Replaces remaining usages of SymInt nodes in standard tensor operations.
   GraphTransformObserver(graph_module, "handle_symint_usages").apply_gm_pass(

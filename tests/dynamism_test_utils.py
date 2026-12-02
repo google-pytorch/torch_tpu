@@ -544,8 +544,10 @@ DenyList = dict[str, dict[str, set[DynamismMode] | frozenset[DynamismMode]]]
 
 # Mode-aware deny lists for bounded dynamism op tests, keyed by the reason for
 # the skip. The reason is included in the skip message. Each inner dict maps an
-# `OpInfo.name` (or `f"{OpInfo.name}.{OpInfo.variant_test_name}"` to narrow to
-# a single variant) to the excluded modes.
+# `OpInfo.name` (matching all variants) or
+# `f"{OpInfo.name}.{OpInfo.variant_test_name}"` (matching a single variant; use
+# a trailing "." like `"op."` to match only the unnamed base variant with
+# `variant_test_name == ""`) to the excluded modes.
 #
 # Policy: every entry is a known bug in a lowering, XLA or TorchTPU, or a gap
 # in the dynamism test harness. The goal is to drive this to empty, so remove
@@ -649,6 +651,18 @@ DYNAMISM_DENY_LISTS: DenyList = {
         # var_mean reshape reassociation fails (eager) and local_scalar_dense
         # cannot materialize a placeholder tensor (compile / compile_grad).
         "nn.functional.group_norm": ALL_MODES,
+        **(
+            {
+                # Unchunked Path A delegates to aten::linear ->
+                # aten::cross_entropy_loss, which inherits cross_entropy's lack
+                # of bounded dynamism support. Trailing "." denies only the
+                # unnamed base variant so chunked / chunked_none variants
+                # execute under bounded dynamism.
+                "nn.functional.linear_cross_entropy.": ALL_MODES,
+            }
+            if hasattr(torch.nn.functional, "linear_cross_entropy")
+            else {}
+        ),
         # Queries static dim size (dimension size -9223372036854775808). Eager
         # aborts the test process, and compile fails to inline MLIR functions.
         "nn.functional.max_pool1d": ALL_MODES,
@@ -667,10 +681,6 @@ DYNAMISM_DENY_LISTS: DenyList = {
         # (-9223372036854775808), and BuildIndexSelectShlo passes static slice
         # sizes to Gather. Aborts the test process when n >= 2.
         "nn.functional.pdist": ALL_MODES,
-        # Calls getNumElements() on a dynamic shaped type, failing an MLIR
-        # assertion that aborts the test process in builds with MLIR
-        # assertions enabled.
-        "norm": {EAGER, COMPILE},
         # Variable repeats fail MLIR function inlining in Cumsum/ScanOp.
         "repeat_interleave": {EAGER},
         # Queries static input shape (limit index -9223372036854775808). Aborts
@@ -939,10 +949,13 @@ def op_deny_list_key(op_info: core.OpInfo) -> str:
 
 
 def _op_deny_list_lookup_keys(op_info: core.OpInfo) -> tuple[str, ...]:
-  """Returns deny-list lookup keys for `op_info`, most specific first."""
-  if op_info.variant_test_name:
-    return (f"{op_info.name}.{op_info.variant_test_name}", op_info.name)
-  return (op_info.name,)
+  """Returns deny-list lookup keys for `op_info`, most specific first.
+
+  Matches an exact variant key `f"{op_info.name}.{op_info.variant_test_name}"`
+  (which has a trailing "." for the unnamed base variant) before falling back
+  to the wildcard `op_info.name` key that applies to all variants.
+  """
+  return (f"{op_info.name}.{op_info.variant_test_name}", op_info.name)
 
 
 def _find_reason(

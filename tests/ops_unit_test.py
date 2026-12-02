@@ -21,6 +21,7 @@ import dataclasses
 import enum
 import functools
 import gc
+import importlib
 import itertools
 import math
 import os
@@ -40,6 +41,8 @@ from absl.testing import parameterized
 from scipy import stats
 import torch
 from torch._dynamo import testing as dynamo_testing
+from torch._dynamo.backends import common as dynamo_common
+from torch._functorch import aot_autograd as functorch_aot
 from torch._subclasses import fake_tensor
 from torch.fx.experimental import symbolic_shapes
 from torch.fx.experimental.proxy_tensor import make_fx
@@ -58,6 +61,9 @@ from tests import op_testing
 from tests import ops_test_data
 from tests import oss_utils
 from tests import quantize_utils
+
+if hasattr(torch.nn.functional, "linear_cross_entropy"):
+  importlib.import_module("torch.nn.modules.linear_cross_entropy")
 
 # In this file, we use the following naming convention for variables:
 # - golden_*: a value for the device used for computing the golden results
@@ -35278,6 +35284,978 @@ class OpTestingFrameworkTest(op_testing.OpInfoTestBase):
 
     compiled_fn = torch.compile(op_fn, backend="tpu", fullgraph=True)
     check(compiled_fn(z_tpu))
+
+
+@absltest.skipUnless(
+    hasattr(torch.nn.functional, "linear_cross_entropy"),
+    "torch.nn.functional.linear_cross_entropy requires PyTorch >= 2.12.",
+)
+class LinearCrossEntropyUnitTest(TorchTpuVsCpuTestBase):
+  """Unit tests for linear_cross_entropy TPU kernels and compilation."""
+
+  @parameterized.named_parameters(
+      ("index_mean", "mean", False),
+      ("index_sum", "sum", False),
+      ("index_none", "none", False),
+      ("prob_mean", "mean", True),
+      ("prob_sum", "sum", True),
+      ("prob_none", "none", True),
+  )
+  def test_linear_cross_entropy_chunk_size_invariance(
+      self, reduction: str, is_prob: bool
+  ):
+    if is_prob and reduction == "none" and utils.get_torch_version() < (2, 15):
+      self.skipTest(
+          "Chunked probability targets with reduction='none' require PyTorch"
+          " >= 2.15."
+      )
+    torch.manual_seed(0)
+    n, d, c = 10, 8, 12
+    x_cpu = torch.randn((n, d), dtype=torch.float32) * 0.25
+    w_cpu = torch.randn((c, d), dtype=torch.float32) * 0.25
+    b_cpu = torch.randn((c,), dtype=torch.float32) * 0.25
+    cw_cpu = torch.rand((c,), dtype=torch.float32) + 0.5
+    if is_prob:
+      t_cpu = torch.softmax(torch.randn((n, c), dtype=torch.float32), dim=1)
+    else:
+      t_cpu = torch.randint(0, c, (n,), dtype=torch.int64)
+      t_cpu[1] = -100
+      t_cpu[7] = -100
+    grad_out_cpu = (
+        torch.linspace(0.5, 1.5, n, dtype=torch.float32)
+        if reduction == "none"
+        else torch.tensor(1.3, dtype=torch.float32)
+    )
+
+    x_ref = x_cpu.clone().requires_grad_(True)
+    w_ref = w_cpu.clone().requires_grad_(True)
+    b_ref = b_cpu.clone().requires_grad_(True)
+    loss_ref = torch.nn.functional.linear_cross_entropy(
+        x_ref,
+        w_ref,
+        t_cpu,
+        linear_bias=b_ref,
+        weight=cw_cpu,
+        reduction=reduction,
+        options=None,
+    )
+    loss_ref.backward(grad_out_cpu)
+
+    for chunk_size in (1, 3, 7, n - 1, n, n + 10):
+      with self.subTest(batch_chunk_size=chunk_size):
+        options = torch.nn.LinearCrossEntropyOptions(
+            batch_chunk_size=chunk_size
+        )
+        x_tpu = x_cpu.to("tpu").detach().requires_grad_(True)
+        w_tpu = w_cpu.to("tpu").detach().requires_grad_(True)
+        b_tpu = b_cpu.to("tpu").detach().requires_grad_(True)
+        loss_tpu = torch.nn.functional.linear_cross_entropy(
+            x_tpu,
+            w_tpu,
+            t_cpu.to("tpu"),
+            linear_bias=b_tpu,
+            weight=cw_cpu.to("tpu"),
+            reduction=reduction,
+            options=options,
+        )
+        loss_tpu.backward(grad_out_cpu.to("tpu"))
+        self.assert_close(
+            golden_result=loss_ref,
+            torch_tpu_result=loss_tpu.cpu(),
+            rtol=1e-2,
+            atol=1e-2,
+        )
+        self.assert_close(
+            golden_result=(x_ref.grad, w_ref.grad, b_ref.grad),
+            torch_tpu_result=(
+                x_tpu.grad.cpu(),
+                w_tpu.grad.cpu(),
+                b_tpu.grad.cpu(),
+            ),
+            rtol=1e-2,
+            atol=1e-2,
+        )
+
+  @parameterized.named_parameters(
+      ("index_mean", "mean", False),
+      ("index_sum", "sum", False),
+      ("index_none", "none", False),
+      ("prob_mean", "mean", True),
+      ("prob_sum", "sum", True),
+      ("prob_none", "none", True),
+  )
+  def test_linear_cross_entropy_empty_batch(
+      self, reduction: str, is_prob: bool
+  ):
+    if is_prob and reduction == "none" and utils.get_torch_version() < (2, 15):
+      self.skipTest(
+          "Chunked probability targets with reduction='none' require PyTorch"
+          " >= 2.15."
+      )
+    d, c = 8, 5
+    x_cpu = torch.empty((0, d), dtype=torch.float32)
+    w_cpu = torch.randn((c, d), dtype=torch.float32)
+    b_cpu = torch.randn((c,), dtype=torch.float32)
+    cw_cpu = torch.ones((c,), dtype=torch.float32)
+    t_cpu = (
+        torch.empty((0, c), dtype=torch.float32)
+        if is_prob
+        else torch.empty((0,), dtype=torch.int64)
+    )
+    grad_out_cpu = (
+        torch.empty((0,), dtype=torch.float32)
+        if reduction == "none"
+        else torch.tensor(1.0, dtype=torch.float32)
+    )
+    options = torch.nn.LinearCrossEntropyOptions(batch_chunk_size=2)
+
+    x_ref = x_cpu.clone().requires_grad_(True)
+    w_ref = w_cpu.clone().requires_grad_(True)
+    b_ref = b_cpu.clone().requires_grad_(True)
+    loss_ref = torch.nn.functional.linear_cross_entropy(
+        x_ref,
+        w_ref,
+        t_cpu,
+        linear_bias=b_ref,
+        weight=cw_cpu,
+        reduction=reduction,
+        options=options,
+    )
+    loss_ref.backward(grad_out_cpu)
+
+    x_tpu = x_cpu.to("tpu").detach().requires_grad_(True)
+    w_tpu = w_cpu.to("tpu").detach().requires_grad_(True)
+    b_tpu = b_cpu.to("tpu").detach().requires_grad_(True)
+    loss_tpu = torch.nn.functional.linear_cross_entropy(
+        x_tpu,
+        w_tpu,
+        t_cpu.to("tpu"),
+        linear_bias=b_tpu,
+        weight=cw_cpu.to("tpu"),
+        reduction=reduction,
+        options=options,
+    )
+    loss_tpu.backward(grad_out_cpu.to("tpu"))
+
+    self.assertEqual(loss_tpu.shape, loss_ref.shape)
+    self.assertEqual(x_tpu.grad.shape, (0, d))
+    self.assertEqual(w_tpu.grad.shape, (c, d))
+    self.assertEqual(b_tpu.grad.shape, (c,))
+    self.assert_close(golden_result=loss_ref, torch_tpu_result=loss_tpu.cpu())
+    self.assert_close(
+        golden_result=(w_ref.grad, b_ref.grad),
+        torch_tpu_result=(w_tpu.grad.cpu(), b_tpu.grad.cpu()),
+    )
+
+  @parameterized.named_parameters(
+      ("mean_with_bias", "mean", True),
+      ("mean_no_bias", "mean", False),
+      ("sum_with_bias", "sum", True),
+      ("none_with_bias", "none", True),
+      ("none_no_bias", "none", False),
+  )
+  def test_linear_cross_entropy_zero_in_features(
+      self, reduction: str, with_bias: bool
+  ):
+    torch.manual_seed(1)
+    n, c = 6, 5
+    x_cpu = torch.empty((n, 0), dtype=torch.float32)
+    w_cpu = torch.empty((c, 0), dtype=torch.float32)
+    b_cpu = torch.randn((c,), dtype=torch.float32) if with_bias else None
+    t_cpu = torch.tensor([0, 2, -100, 4, 1, 3], dtype=torch.int64)
+    grad_out_cpu = (
+        torch.linspace(0.5, 1.5, n, dtype=torch.float32)
+        if reduction == "none"
+        else torch.tensor(1.0, dtype=torch.float32)
+    )
+    options = torch.nn.LinearCrossEntropyOptions(batch_chunk_size=2)
+
+    x_ref = x_cpu.clone().requires_grad_(True)
+    w_ref = w_cpu.clone().requires_grad_(True)
+    b_ref = b_cpu.clone().requires_grad_(True) if b_cpu is not None else None
+    loss_ref = torch.nn.functional.linear_cross_entropy(
+        x_ref,
+        w_ref,
+        t_cpu,
+        linear_bias=b_ref,
+        reduction=reduction,
+        options=None,
+    )
+    loss_ref.backward(grad_out_cpu)
+
+    x_tpu = x_cpu.to("tpu").detach().requires_grad_(True)
+    w_tpu = w_cpu.to("tpu").detach().requires_grad_(True)
+    b_tpu = (
+        b_cpu.to("tpu").detach().requires_grad_(True)
+        if b_cpu is not None
+        else None
+    )
+    loss_tpu = torch.nn.functional.linear_cross_entropy(
+        x_tpu,
+        w_tpu,
+        t_cpu.to("tpu"),
+        linear_bias=b_tpu,
+        reduction=reduction,
+        options=options,
+    )
+    loss_tpu.backward(grad_out_cpu.to("tpu"))
+
+    self.assertEqual(x_tpu.grad.shape, (n, 0))
+    self.assertEqual(w_tpu.grad.shape, (c, 0))
+    self.assert_close(
+        golden_result=loss_ref,
+        torch_tpu_result=loss_tpu.cpu(),
+        rtol=1e-4,
+        atol=1e-4,
+    )
+    if with_bias:
+      self.assert_close(
+          golden_result=b_ref.grad,
+          torch_tpu_result=b_tpu.grad.cpu(),
+          rtol=1e-4,
+          atol=1e-4,
+      )
+
+  @parameterized.named_parameters(
+      ("mean", "mean"),
+      ("sum", "sum"),
+      ("none", "none"),
+  )
+  def test_linear_cross_entropy_all_ignored(self, reduction: str):
+    torch.manual_seed(2)
+    n, d, c = 6, 4, 5
+    x_cpu = torch.randn((n, d), dtype=torch.float32) * 0.25
+    w_cpu = torch.randn((c, d), dtype=torch.float32) * 0.25
+    b_cpu = torch.randn((c,), dtype=torch.float32) * 0.25
+    cw_cpu = torch.rand((c,), dtype=torch.float32) + 0.5
+    t_cpu = torch.full((n,), -100, dtype=torch.int64)
+    grad_out_cpu = (
+        torch.ones((n,), dtype=torch.float32)
+        if reduction == "none"
+        else torch.tensor(1.0, dtype=torch.float32)
+    )
+    options = torch.nn.LinearCrossEntropyOptions(batch_chunk_size=2)
+
+    x_ref = x_cpu.clone().requires_grad_(True)
+    w_ref = w_cpu.clone().requires_grad_(True)
+    b_ref = b_cpu.clone().requires_grad_(True)
+    loss_ref = torch.nn.functional.linear_cross_entropy(
+        x_ref,
+        w_ref,
+        t_cpu,
+        linear_bias=b_ref,
+        weight=cw_cpu,
+        reduction=reduction,
+        options=options,
+    )
+    loss_ref.backward(grad_out_cpu)
+
+    x_tpu = x_cpu.to("tpu").detach().requires_grad_(True)
+    w_tpu = w_cpu.to("tpu").detach().requires_grad_(True)
+    b_tpu = b_cpu.to("tpu").detach().requires_grad_(True)
+    loss_tpu = torch.nn.functional.linear_cross_entropy(
+        x_tpu,
+        w_tpu,
+        t_cpu.to("tpu"),
+        linear_bias=b_tpu,
+        weight=cw_cpu.to("tpu"),
+        reduction=reduction,
+        options=options,
+    )
+    loss_tpu.backward(grad_out_cpu.to("tpu"))
+
+    self.assert_close(golden_result=loss_ref, torch_tpu_result=loss_tpu.cpu())
+    self.assert_close(
+        golden_result=(x_ref.grad, w_ref.grad, b_ref.grad),
+        torch_tpu_result=(
+            x_tpu.grad.cpu(),
+            w_tpu.grad.cpu(),
+            b_tpu.grad.cpu(),
+        ),
+    )
+    if reduction == "mean":
+      self.assertTrue(torch.isnan(loss_tpu.cpu()).all().item())
+      self.assertTrue(torch.isnan(x_tpu.grad.cpu()).all().item())
+      self.assertTrue(torch.isnan(w_tpu.grad.cpu()).all().item())
+      self.assertTrue(torch.isnan(b_tpu.grad.cpu()).all().item())
+    else:
+      self.assertEqual(loss_tpu.cpu().abs().max().item(), 0.0)
+      self.assertEqual(x_tpu.grad.cpu().abs().max().item(), 0.0)
+      self.assertEqual(w_tpu.grad.cpu().abs().max().item(), 0.0)
+      self.assertEqual(b_tpu.grad.cpu().abs().max().item(), 0.0)
+
+  @parameterized.named_parameters(
+      ("mean", "mean"),
+      ("sum", "sum"),
+      ("none", "none"),
+  )
+  def test_linear_cross_entropy_inf_on_ignored_rows(self, reduction: str):
+    torch.manual_seed(3)
+    n, d, c = 6, 4, 5
+    x_clean = torch.randn((n, d), dtype=torch.float32) * 0.25
+    w_cpu = torch.randn((c, d), dtype=torch.float32) * 0.25
+    b_cpu = torch.randn((c,), dtype=torch.float32) * 0.25
+    t_cpu = torch.tensor([0, -100, 2, 3, -100, 1], dtype=torch.int64)
+    options = torch.nn.LinearCrossEntropyOptions(batch_chunk_size=2)
+
+    with self.subTest("inf_input_on_ignored_rows"):
+      x_inf = x_clean.clone()
+      x_inf[1] = float("inf")
+      x_inf[4] = float("-inf")
+      grad_out_cpu = (
+          torch.ones((n,), dtype=torch.float32)
+          if reduction == "none"
+          else torch.tensor(1.0, dtype=torch.float32)
+      )
+
+      # Reference computed with finite inputs on ignored rows.
+      x_ref = x_clean.clone().requires_grad_(True)
+      b_ref = b_cpu.clone().requires_grad_(True)
+      loss_ref = torch.nn.functional.linear_cross_entropy(
+          x_ref,
+          w_cpu,
+          t_cpu,
+          linear_bias=b_ref,
+          reduction=reduction,
+          options=None,
+      )
+      loss_ref.backward(grad_out_cpu)
+
+      x_tpu = x_inf.to("tpu").detach().requires_grad_(True)
+      b_tpu = b_cpu.to("tpu").detach().requires_grad_(True)
+      loss_tpu = torch.nn.functional.linear_cross_entropy(
+          x_tpu,
+          w_cpu.to("tpu"),
+          t_cpu.to("tpu"),
+          linear_bias=b_tpu,
+          reduction=reduction,
+          options=options,
+      )
+      loss_tpu.backward(grad_out_cpu.to("tpu"))
+
+      self.assertTrue(torch.isfinite(loss_tpu.cpu()).all().item())
+      self.assertTrue(torch.isfinite(x_tpu.grad.cpu()).all().item())
+      self.assertTrue(torch.isfinite(b_tpu.grad.cpu()).all().item())
+      self.assert_close(
+          golden_result=loss_ref,
+          torch_tpu_result=loss_tpu.cpu(),
+          rtol=1e-2,
+          atol=1e-2,
+      )
+      self.assert_close(
+          golden_result=(x_ref.grad, b_ref.grad),
+          torch_tpu_result=(x_tpu.grad.cpu(), b_tpu.grad.cpu()),
+          rtol=1e-2,
+          atol=1e-2,
+      )
+
+    if reduction == "none":
+      with self.subTest("inf_grad_output_on_ignored_rows"):
+        grad_out_clean = torch.tensor(
+            [1.0, 0.0, 0.5, 2.0, 0.0, 1.5], dtype=torch.float32
+        )
+        grad_out_inf = grad_out_clean.clone()
+        grad_out_inf[1] = float("inf")
+        grad_out_inf[4] = float("-inf")
+
+        x_ref = x_clean.clone().requires_grad_(True)
+        w_ref = w_cpu.clone().requires_grad_(True)
+        b_ref = b_cpu.clone().requires_grad_(True)
+        loss_ref = torch.nn.functional.linear_cross_entropy(
+            x_ref,
+            w_ref,
+            t_cpu,
+            linear_bias=b_ref,
+            reduction="none",
+            options=None,
+        )
+        loss_ref.backward(grad_out_clean)
+
+        x_tpu = x_clean.to("tpu").detach().requires_grad_(True)
+        w_tpu = w_cpu.to("tpu").detach().requires_grad_(True)
+        b_tpu = b_cpu.to("tpu").detach().requires_grad_(True)
+        loss_tpu = torch.nn.functional.linear_cross_entropy(
+            x_tpu,
+            w_tpu,
+            t_cpu.to("tpu"),
+            linear_bias=b_tpu,
+            reduction="none",
+            options=options,
+        )
+        loss_tpu.backward(grad_out_inf.to("tpu"))
+
+        self.assertTrue(torch.isfinite(x_tpu.grad.cpu()).all().item())
+        self.assertTrue(torch.isfinite(w_tpu.grad.cpu()).all().item())
+        self.assertTrue(torch.isfinite(b_tpu.grad.cpu()).all().item())
+        self.assert_close(
+            golden_result=(x_ref.grad, w_ref.grad, b_ref.grad),
+            torch_tpu_result=(
+                x_tpu.grad.cpu(),
+                w_tpu.grad.cpu(),
+                b_tpu.grad.cpu(),
+            ),
+            rtol=1e-2,
+            atol=1e-2,
+        )
+
+  @parameterized.named_parameters(
+      ("index_acc_fp16", False, torch.float16),
+      ("index_acc_fp32", False, torch.float32),
+      ("prob_acc_fp16", True, torch.float16),
+      ("prob_acc_fp32", True, torch.float32),
+  )
+  def test_linear_cross_entropy_fp16_large_vocab_sumexp_overflow(
+      self, is_prob: bool, acc_dtype: torch.dtype
+  ):
+    torch.manual_seed(0)
+    n, d, v = 4, 8, 1 << 17  # 131072 > fp16 max (65504)
+    x_cpu = (torch.randn((n, d), dtype=torch.float32) * 0.05).to(torch.float16)
+    w_cpu = (torch.randn((v, d), dtype=torch.float32) * 0.05).to(torch.float16)
+    if is_prob:
+      p_f32 = torch.rand((n, v), dtype=torch.float32)
+      t_cpu = (p_f32 / p_f32.sum(dim=1, keepdim=True)).to(torch.float16)
+    else:
+      t_cpu = torch.randint(0, v, (n,), dtype=torch.int64)
+
+    x_ref = x_cpu.double().requires_grad_(True)
+    w_ref = w_cpu.double().requires_grad_(True)
+    t_ref = t_cpu.double() if is_prob else t_cpu
+    loss_ref = torch.nn.functional.linear_cross_entropy(
+        x_ref, w_ref, t_ref, reduction="mean", options=None
+    )
+    loss_ref.backward()
+
+    options = torch.nn.LinearCrossEntropyOptions(
+        batch_chunk_size=2, acc_policy="compact", acc_dtype=acc_dtype
+    )
+    x_tpu = x_cpu.to("tpu").detach().requires_grad_(True)
+    w_tpu = w_cpu.to("tpu").detach().requires_grad_(True)
+    loss_tpu = torch.nn.functional.linear_cross_entropy(
+        x_tpu, w_tpu, t_cpu.to("tpu"), reduction="mean", options=options
+    )
+    loss_tpu.backward()
+
+    loss_actual = loss_tpu.cpu()
+    x_grad_actual = x_tpu.grad.cpu()
+    w_grad_actual = w_tpu.grad.cpu()
+    self.assertTrue(torch.isfinite(loss_actual).all().item())
+    self.assertTrue(torch.isfinite(x_grad_actual).all().item())
+    self.assertTrue(torch.isfinite(w_grad_actual).all().item())
+    # Guard against 0-grad collapse if sumexp > 65504 overflows to +inf in fp16.
+    self.assertGreater(x_grad_actual.abs().max().item(), 0.0)
+    self.assertGreater(w_grad_actual.abs().max().item(), 0.0)
+    self.assert_close(
+        golden_result=loss_ref,
+        torch_tpu_result=loss_actual.double(),
+        rtol=5e-3,
+        atol=0.05,
+    )
+    self.assert_close(
+        golden_result=x_ref.grad,
+        torch_tpu_result=x_grad_actual.double(),
+        rtol=5e-2,
+        atol=5e-3,
+    )
+    self.assert_close(
+        golden_result=w_ref.grad,
+        torch_tpu_result=w_grad_actual.double(),
+        rtol=5e-2,
+        atol=5e-3,
+    )
+
+  @parameterized.named_parameters(
+      ("compact", "compact"),
+      ("auto", "auto"),
+  )
+  def test_linear_cross_entropy_fp16_large_batch_prob_loss_overflow(
+      self, acc_policy: str
+  ):
+    torch.manual_seed(0)
+    n, d, v = 4096, 16, 2048
+    x_cpu = (torch.randn((n, d), dtype=torch.float32) * 8.0).to(torch.float16)
+    w_cpu = (torch.randn((v, d), dtype=torch.float32) * 8.0).to(torch.float16)
+    p_f32 = torch.rand((n, v), dtype=torch.float32)
+    t_cpu = (p_f32 / p_f32.sum(dim=1, keepdim=True)).to(torch.float16)
+
+    z_ref = x_cpu.double() @ w_cpu.double().t()
+    loss_ref = (
+        torch.logsumexp(z_ref, dim=1) - (t_cpu.double() * z_ref).sum(dim=1)
+    ).mean()
+
+    options = torch.nn.LinearCrossEntropyOptions(
+        acc_policy=acc_policy, batch_chunk_size=n
+    )
+    loss_tpu = torch.nn.functional.linear_cross_entropy(
+        x_cpu.to("tpu"),
+        w_cpu.to("tpu"),
+        t_cpu.to("tpu"),
+        reduction="mean",
+        options=options,
+    ).cpu()
+    self.assertTrue(torch.isfinite(loss_tpu).all().item())
+    self.assert_close(
+        golden_result=loss_ref,
+        torch_tpu_result=loss_tpu.double(),
+        rtol=5e-3,
+        atol=0.5,
+    )
+
+  @parameterized.named_parameters(*(
+      (
+          f"{reduction}_x{int(rx)}_w{int(rw)}_b{int(rb)}",
+          reduction,
+          rx,
+          rw,
+          rb,
+      )
+      for reduction in ("mean", "none")
+      for rx, rw, rb in itertools.product((False, True), repeat=3)
+  ))
+  def test_linear_cross_entropy_requires_grad_masks(
+      self, reduction: str, req_x: bool, req_w: bool, req_b: bool
+  ):
+    torch.manual_seed(4)
+    n, d, c = 6, 4, 7
+    x_cpu = torch.randn((n, d), dtype=torch.float32) * 0.25
+    w_cpu = torch.randn((c, d), dtype=torch.float32) * 0.25
+    b_cpu = torch.randn((c,), dtype=torch.float32) * 0.25
+    t_cpu = torch.randint(0, c, (n,), dtype=torch.int64)
+    grad_out_cpu = (
+        torch.linspace(0.5, 1.5, n, dtype=torch.float32)
+        if reduction == "none"
+        else torch.tensor(1.0, dtype=torch.float32)
+    )
+    options = torch.nn.LinearCrossEntropyOptions(batch_chunk_size=2)
+
+    x_ref = x_cpu.clone().requires_grad_(req_x)
+    w_ref = w_cpu.clone().requires_grad_(req_w)
+    b_ref = b_cpu.clone().requires_grad_(req_b)
+    loss_ref = torch.nn.functional.linear_cross_entropy(
+        x_ref,
+        w_ref,
+        t_cpu,
+        linear_bias=b_ref,
+        reduction=reduction,
+        options=None,
+    )
+
+    x_tpu = x_cpu.to("tpu").detach().requires_grad_(req_x)
+    w_tpu = w_cpu.to("tpu").detach().requires_grad_(req_w)
+    b_tpu = b_cpu.to("tpu").detach().requires_grad_(req_b)
+    loss_tpu = torch.nn.functional.linear_cross_entropy(
+        x_tpu,
+        w_tpu,
+        t_cpu.to("tpu"),
+        linear_bias=b_tpu,
+        reduction=reduction,
+        options=options,
+    )
+
+    any_req = req_x or req_w or req_b
+    self.assertEqual(loss_tpu.requires_grad, any_req)
+    self.assert_close(
+        golden_result=loss_ref,
+        torch_tpu_result=loss_tpu.cpu(),
+        rtol=1e-2,
+        atol=1e-2,
+    )
+    if any_req:
+      loss_ref.backward(grad_out_cpu)
+      loss_tpu.backward(grad_out_cpu.to("tpu"))
+      for req, t_tpu, t_ref in (
+          (req_x, x_tpu, x_ref),
+          (req_w, w_tpu, w_ref),
+          (req_b, b_tpu, b_ref),
+      ):
+        if req:
+          self.assertIsNotNone(t_tpu.grad)
+          self.assert_close(
+              golden_result=t_ref.grad,
+              torch_tpu_result=t_tpu.grad.cpu(),
+              rtol=1e-2,
+              atol=1e-2,
+          )
+        else:
+          self.assertIsNone(t_tpu.grad)
+
+  @parameterized.named_parameters(
+      ("mean_false", "mean", False),
+      ("mean_true", "mean", True),
+      ("sum_false", "sum", False),
+      ("sum_true", "sum", True),
+  )
+  def test_linear_cross_entropy_allow_retain_graph(
+      self, reduction: str, allow_retain_graph: bool
+  ):
+    torch.manual_seed(5)
+    n, d, c = 7, 5, 8
+    x_cpu = torch.randn((n, d), dtype=torch.float32) * 0.25
+    w_cpu = torch.randn((c, d), dtype=torch.float32) * 0.25
+    b_cpu = torch.randn((c,), dtype=torch.float32) * 0.25
+    t_cpu = torch.randint(0, c, (n,), dtype=torch.int64)
+
+    x_ref = x_cpu.clone().requires_grad_(True)
+    w_ref = w_cpu.clone().requires_grad_(True)
+    b_ref = b_cpu.clone().requires_grad_(True)
+    loss_ref = torch.nn.functional.linear_cross_entropy(
+        x_ref,
+        w_ref,
+        t_cpu,
+        linear_bias=b_ref,
+        reduction=reduction,
+        options=None,
+    )
+    loss_ref.backward(torch.tensor(1.5, dtype=torch.float32), retain_graph=True)
+    ref_grads_1 = (x_ref.grad.clone(), w_ref.grad.clone(), b_ref.grad.clone())
+
+    options = torch.nn.LinearCrossEntropyOptions(
+        batch_chunk_size=3, allow_retain_graph=allow_retain_graph
+    )
+    x_tpu = x_cpu.to("tpu").detach().requires_grad_(True)
+    w_tpu = w_cpu.to("tpu").detach().requires_grad_(True)
+    b_tpu = b_cpu.to("tpu").detach().requires_grad_(True)
+    loss_tpu = torch.nn.functional.linear_cross_entropy(
+        x_tpu,
+        w_tpu,
+        t_cpu.to("tpu"),
+        linear_bias=b_tpu,
+        reduction=reduction,
+        options=options,
+    )
+    loss_tpu.backward(
+        torch.tensor(1.5, dtype=torch.float32, device="tpu"),
+        retain_graph=allow_retain_graph,
+    )
+    self.assert_close(
+        golden_result=loss_ref,
+        torch_tpu_result=loss_tpu.cpu(),
+        rtol=1e-2,
+        atol=1e-2,
+    )
+    self.assert_close(
+        golden_result=ref_grads_1,
+        torch_tpu_result=(x_tpu.grad.cpu(), w_tpu.grad.cpu(), b_tpu.grad.cpu()),
+        rtol=1e-2,
+        atol=1e-2,
+    )
+
+    if allow_retain_graph:
+      x_ref.grad = w_ref.grad = b_ref.grad = None
+      x_tpu.grad = w_tpu.grad = b_tpu.grad = None
+      loss_ref.backward(torch.tensor(2.5, dtype=torch.float32))
+      loss_tpu.backward(torch.tensor(2.5, dtype=torch.float32, device="tpu"))
+      self.assert_close(
+          golden_result=(x_ref.grad, w_ref.grad, b_ref.grad),
+          torch_tpu_result=(
+              x_tpu.grad.cpu(),
+              w_tpu.grad.cpu(),
+              b_tpu.grad.cpu(),
+          ),
+          rtol=1e-2,
+          atol=1e-2,
+      )
+
+  def test_linear_cross_entropy_none_retain_graph_non_contiguous_grad_output(
+      self,
+  ):
+    torch.manual_seed(6)
+    n, d, c = 7, 5, 9
+    x_cpu = torch.randn((n, d), dtype=torch.float32) * 0.25
+    w_cpu = torch.randn((c, d), dtype=torch.float32) * 0.25
+    b_cpu = torch.randn((c,), dtype=torch.float32) * 0.25
+    cw_cpu = torch.rand((c,), dtype=torch.float32) + 0.5
+    t_cpu = torch.randint(0, c, (n,), dtype=torch.int64)
+    base_cpu = torch.randn((2 * n,), dtype=torch.float32)
+    go1_cpu = base_cpu[::2]
+    go2_cpu = base_cpu[1::2]
+
+    x_ref = x_cpu.clone().requires_grad_(True)
+    w_ref = w_cpu.clone().requires_grad_(True)
+    b_ref = b_cpu.clone().requires_grad_(True)
+    loss_ref = torch.nn.functional.linear_cross_entropy(
+        x_ref,
+        w_ref,
+        t_cpu,
+        linear_bias=b_ref,
+        weight=cw_cpu,
+        reduction="none",
+        options=None,
+    )
+
+    options = torch.nn.LinearCrossEntropyOptions(batch_chunk_size=3)
+    x_tpu = x_cpu.to("tpu").detach().requires_grad_(True)
+    w_tpu = w_cpu.to("tpu").detach().requires_grad_(True)
+    b_tpu = b_cpu.to("tpu").detach().requires_grad_(True)
+    loss_tpu = torch.nn.functional.linear_cross_entropy(
+        x_tpu,
+        w_tpu,
+        t_cpu.to("tpu"),
+        linear_bias=b_tpu,
+        weight=cw_cpu.to("tpu"),
+        reduction="none",
+        options=options,
+    )
+
+    base_tpu = base_cpu.to("tpu")
+    go1_tpu = base_tpu[::2]
+    go2_tpu = base_tpu[1::2]
+    self.assertFalse(go1_tpu.is_contiguous())
+    self.assertFalse(go2_tpu.is_contiguous())
+
+    loss_ref.backward(go1_cpu, retain_graph=True)
+    loss_tpu.backward(go1_tpu, retain_graph=True)
+    self.assert_close(
+        golden_result=(x_ref.grad, w_ref.grad, b_ref.grad),
+        torch_tpu_result=(x_tpu.grad.cpu(), w_tpu.grad.cpu(), b_tpu.grad.cpu()),
+        rtol=1e-2,
+        atol=1e-2,
+    )
+
+    x_ref.grad = w_ref.grad = b_ref.grad = None
+    x_tpu.grad = w_tpu.grad = b_tpu.grad = None
+    loss_ref.backward(go2_cpu)
+    loss_tpu.backward(go2_tpu)
+    self.assert_close(
+        golden_result=(x_ref.grad, w_ref.grad, b_ref.grad),
+        torch_tpu_result=(x_tpu.grad.cpu(), w_tpu.grad.cpu(), b_tpu.grad.cpu()),
+        rtol=1e-2,
+        atol=1e-2,
+    )
+
+  @parameterized.named_parameters(
+      ("mean", "mean"),
+      ("none", "none"),
+  )
+  def test_linear_cross_entropy_func_grad_fallback(self, reduction: str):
+    torch.manual_seed(7)
+    n, d, c = 6, 4, 8
+    x_cpu = torch.randn((n, d), dtype=torch.float32) * 0.25
+    w_cpu = torch.randn((c, d), dtype=torch.float32) * 0.25
+    b_cpu = torch.randn((c,), dtype=torch.float32) * 0.25
+    t_cpu = torch.randint(0, c, (n,), dtype=torch.int64)
+    t_tpu = t_cpu.to("tpu")
+    options = torch.nn.LinearCrossEntropyOptions(
+        batch_chunk_size=3, allow_retain_graph=True
+    )
+
+    # Path A (options=None) supports torch.func.grad natively.
+    def unchunked_loss(x, w, b, target):
+      out = torch.nn.functional.linear_cross_entropy(
+          x, w, target, linear_bias=b, reduction=reduction, options=None
+      )
+      return out.sum() if reduction == "none" else out
+
+    ref_grads = torch.func.grad(unchunked_loss, argnums=(0, 1, 2))(
+        x_cpu, w_cpu, b_cpu, t_cpu
+    )
+    tpu_grads = torch.func.grad(unchunked_loss, argnums=(0, 1, 2))(
+        x_cpu.to("tpu"), w_cpu.to("tpu"), b_cpu.to("tpu"), t_tpu
+    )
+    self.assert_close(
+        golden_result=ref_grads,
+        torch_tpu_result=tuple(g.cpu() for g in tpu_grads),
+        rtol=1e-2,
+        atol=1e-2,
+    )
+
+    # Chunked path supports torch.func.vmap (exercises functorch fallback).
+    x_batched_cpu = torch.randn((2, n, d), dtype=torch.float32) * 0.25
+    t_batched_cpu = torch.randint(0, c, (2, n), dtype=torch.int64)
+
+    def vmap_fn(x_i, t_i, w, b):
+      return torch.nn.functional.linear_cross_entropy(
+          x_i, w, t_i, linear_bias=b, reduction=reduction, options=options
+      )
+
+    vmap_ref = torch.func.vmap(vmap_fn, in_dims=(0, 0, None, None))(
+        x_batched_cpu, t_batched_cpu, w_cpu, b_cpu
+    )
+    vmap_tpu = torch.func.vmap(vmap_fn, in_dims=(0, 0, None, None))(
+        x_batched_cpu.to("tpu"),
+        t_batched_cpu.to("tpu"),
+        w_cpu.to("tpu"),
+        b_cpu.to("tpu"),
+    )
+    self.assert_close(
+        golden_result=vmap_ref,
+        torch_tpu_result=vmap_tpu.cpu(),
+        rtol=1e-2,
+        atol=1e-2,
+    )
+
+    # Upstream chunked custom ops do not support torch.func.grad; verify TPU
+    # raises RuntimeError instead of silently dropping gradients.
+    def chunked_loss(x, w, b):
+      out = torch.nn.functional.linear_cross_entropy(
+          x, w, t_tpu, linear_bias=b, reduction=reduction, options=options
+      )
+      return out.sum() if reduction == "none" else out
+
+    expected_regex = (
+        "override the setup_context staticmethod"
+        if reduction == "mean"
+        else "cannot use C\\+\\+ torch::autograd::Function with functorch"
+    )
+    with self.assertRaisesRegex(  # ASSERT_RAISES_OK=Verifies functorch grad raises RuntimeError instead of silently dropping grads.
+        RuntimeError, expected_regex
+    ):
+      torch.func.grad(chunked_loss, argnums=(0, 1, 2))(
+          x_cpu.to("tpu"), w_cpu.to("tpu"), b_cpu.to("tpu")
+      )
+
+  def test_linear_cross_entropy_no_reduction_forward_ad_raises(self):
+    torch.manual_seed(7)
+    n, d, c = 6, 4, 8
+    x = torch.randn((n, d), dtype=torch.float32, device="tpu") * 0.25
+    w = torch.randn((c, d), dtype=torch.float32, device="tpu") * 0.25
+    t = torch.randint(0, c, (n,), dtype=torch.int64, device="tpu")
+    tx = torch.randn_like(x)
+    tw = torch.randn_like(w)
+    options = torch.nn.LinearCrossEntropyOptions(batch_chunk_size=2)
+
+    with torch.autograd.forward_ad.dual_level():
+      x_dual = torch.autograd.forward_ad.make_dual(x, tx)
+      with self.assertRaises(  # ASSERT_RAISES_OK=Verifies forward AD raises instead of silently dropping tangents.
+          RuntimeError
+      ):
+        torch.nn.functional.linear_cross_entropy(
+            x_dual, w, t, reduction="none", options=options
+        )
+
+    def fn(inp, weight):
+      return torch.nn.functional.linear_cross_entropy(
+          inp, weight, t, reduction="none", options=options
+      )
+
+    with self.assertRaises(  # ASSERT_RAISES_OK=Verifies torch.func.jvp raises instead of silently dropping tangents.
+        RuntimeError
+    ):
+      torch.func.jvp(fn, (x, w), (tx, tw))
+
+  @parameterized.named_parameters(
+      ("path_b_mean", "mean"),
+      ("path_b_sum", "sum"),
+      ("path_c_none", "none"),
+  )
+  def test_linear_cross_entropy_compiled_fx_graph_native_ops(
+      self, reduction: str
+  ):
+    torch.manual_seed(8)
+    n, d, c = 7, 5, 9
+    x_cpu = torch.randn((n, d), dtype=torch.float32) * 0.25
+    w_cpu = torch.randn((c, d), dtype=torch.float32) * 0.25
+    b_cpu = torch.randn((c,), dtype=torch.float32) * 0.25
+    t_cpu = torch.randint(0, c, (n,), dtype=torch.int64)
+    options = torch.nn.LinearCrossEntropyOptions(
+        batch_chunk_size=3, allow_retain_graph=True
+    )
+
+    fw_targets: list[Any] = []
+    bw_targets: list[Any] = []
+
+    def fw_compiler(gm, example_inputs):
+      del example_inputs
+      fw_targets.extend(
+          node.target for node in gm.graph.nodes if node.op == "call_function"
+      )
+      return functorch_aot.make_boxed_func(gm.forward)
+
+    def bw_compiler(gm, example_inputs):
+      del example_inputs
+      bw_targets.extend(
+          node.target for node in gm.graph.nodes if node.op == "call_function"
+      )
+      return functorch_aot.make_boxed_func(gm.forward)
+
+    def fn(x, w, b, t):
+      return torch.nn.functional.linear_cross_entropy(
+          x, w, t, linear_bias=b, reduction=reduction, options=options
+      )
+
+    torch._dynamo.reset()
+    capture_backend = dynamo_common.aot_autograd(
+        fw_compiler=fw_compiler, bw_compiler=bw_compiler
+    )
+    traced_fn = torch.compile(fn, backend=capture_backend, fullgraph=True)
+
+    x_cap = x_cpu.to("tpu").detach().requires_grad_(True)
+    w_cap = w_cpu.to("tpu").detach().requires_grad_(True)
+    b_cap = b_cpu.to("tpu").detach().requires_grad_(True)
+    t_tpu = t_cpu.to("tpu")
+    grad_out_cpu = (
+        torch.linspace(0.5, 1.5, n, dtype=torch.float32)
+        if reduction == "none"
+        else torch.tensor(1.0, dtype=torch.float32)
+    )
+    traced_fn(x_cap, w_cap, b_cap, t_tpu).backward(grad_out_cpu.to("tpu"))
+
+    self.assertNotIn(torch.ops.aten.mm.default, fw_targets)
+    self.assertNotIn(torch.ops.aten.index_add_.default, fw_targets)
+    self.assertNotIn(torch.ops.aten.mm.default, bw_targets)
+    self.assertNotIn(torch.ops.aten.index_add_.default, bw_targets)
+    if reduction == "none":
+      self.assertEqual(
+          fw_targets.count(
+              torch.ops.torch_nn._linear_cross_entropy_batch_chunked_no_reduction.default
+          ),
+          1,
+      )
+      self.assertTrue(
+          hasattr(
+              torch.ops.tpu,
+              "_linear_cross_entropy_batch_chunked_no_reduction_backward",
+          ),
+          "Expected"
+          " tpu::_linear_cross_entropy_batch_chunked_no_reduction_backward to"
+          " be registered.",
+      )
+      self.assertEqual(
+          bw_targets.count(
+              torch.ops.tpu._linear_cross_entropy_batch_chunked_no_reduction_backward.default
+          ),
+          1,
+      )
+    else:
+      self.assertEqual(
+          fw_targets.count(
+              torch.ops.torch_nn._linear_cross_entropy_batch_chunked.default
+          ),
+          1,
+      )
+
+    # Also verify full TPU compilation end-to-end matches CPU reference.
+    torch._dynamo.reset()
+    compiled_tpu = torch.compile(fn, backend="tpu", fullgraph=True)
+    x_ref = x_cpu.clone().requires_grad_(True)
+    w_ref = w_cpu.clone().requires_grad_(True)
+    b_ref = b_cpu.clone().requires_grad_(True)
+    loss_ref = torch.nn.functional.linear_cross_entropy(
+        x_ref,
+        w_ref,
+        t_cpu,
+        linear_bias=b_ref,
+        reduction=reduction,
+        options=None,
+    )
+    loss_ref.backward(grad_out_cpu)
+
+    x_tpu = x_cpu.to("tpu").detach().requires_grad_(True)
+    w_tpu = w_cpu.to("tpu").detach().requires_grad_(True)
+    b_tpu = b_cpu.to("tpu").detach().requires_grad_(True)
+    loss_tpu = compiled_tpu(x_tpu, w_tpu, b_tpu, t_tpu)
+    loss_tpu.backward(grad_out_cpu.to("tpu"))
+    self.assert_close(
+        golden_result=loss_ref,
+        torch_tpu_result=loss_tpu.cpu(),
+        rtol=1e-2,
+        atol=1e-2,
+    )
+    self.assert_close(
+        golden_result=(x_ref.grad, w_ref.grad, b_ref.grad),
+        torch_tpu_result=(x_tpu.grad.cpu(), w_tpu.grad.cpu(), b_tpu.grad.cpu()),
+        rtol=1e-2,
+        atol=1e-2,
+    )
 
 
 if __name__ == "__main__":

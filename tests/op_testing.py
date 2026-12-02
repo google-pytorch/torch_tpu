@@ -98,6 +98,8 @@ _DEFAULT_GPU_GOLDEN_ARCH: Final[str] = GPU_SM100
 _GPU_GOLDEN_ARCH_ATTR: Final[str] = "gpu_golden_arch"
 # Test method attribute set by @unimplemented_on_tpu.
 _UNIMPLEMENTED_ON_TPU_ATTR: Final[str] = "unimplemented_on_tpu"
+# Test method attribute set by @min_torch_version.
+_MIN_TORCH_VERSION_ATTR: Final[str] = "min_torch_version"
 
 _GPU_GOLDEN_HOPPER_SUFFIX: Final[str] = "_hopper"
 
@@ -5881,6 +5883,28 @@ def unimplemented_on_tpu(
   return decorator
 
 
+def min_torch_version(
+    version: tuple[int, ...],
+) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
+  """Tags an op test with the minimum PyTorch version that defines its OpInfo.
+
+  Tags the test method in-place without wrapping it (like
+  `unimplemented_on_tpu`) so test-inspection tools (e.g.
+  `OpTestingTest.test_all_known_ops_have_test_in_ops_test` and
+  `DynamismDenyListsTest`) can check `_MIN_TORCH_VERSION_ATTR` on the method
+  directly. Skipping is enforced in `OpInfoTestBase.setUp()` before
+  `super().setUp()`.
+  """
+  if not version:
+    raise ValueError("min_torch_version must be a non-empty version tuple.")
+
+  def decorator(func: Callable[..., Any]) -> Callable[..., Any]:
+    setattr(func, _MIN_TORCH_VERSION_ATTR, version)
+    return func
+
+  return decorator
+
+
 def _dump_dtype_exclusions_mode() -> bool:
   """Returns true if the test is running in dump_dtype_exclusions mode."""
   return _TEST_MODE.value == TestMode.DUMP_DTYPE_EXCLUSIONS
@@ -7539,6 +7563,14 @@ class OpInfoTestBase(TorchTpuTestBase):
             f"Outside golden partition {_GOLDEN_PARTITION.value}."
         )
     method = getattr(self, self._testMethodName, None)
+    if (min_ver := getattr(method, _MIN_TORCH_VERSION_ATTR, None)) is not None:
+      if utils.get_torch_version() < min_ver:
+        # Raise unittest.SkipTest directly rather than calling self.skipTest()
+        # so DUMP_DTYPE_EXCLUSIONS mode cannot bypass the skip.
+        raise unittest.SkipTest(
+            f"Requires PyTorch >= {'.'.join(map(str, min_ver))}, got"
+            f" {torch.__version__}."
+        )
     if not _records_unimplemented_ops():
       if reason := getattr(method, _UNIMPLEMENTED_ON_TPU_ATTR, None):
         # Raise unittest.SkipTest directly rather than calling self.skipTest()
