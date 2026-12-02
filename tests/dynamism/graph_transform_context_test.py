@@ -16,9 +16,11 @@
 
 from __future__ import annotations
 from absl.testing import absltest
+import sympy
 import torch
 from torch._dynamo.backends.common import aot_autograd
 from torch_tpu._internal.compile.dynamic import graph_transform_context
+from torch_tpu._internal.compile.dynamic import graph_transformations
 from torch_tpu._internal.compile.dynamic import output_sym_shape
 from torch_tpu._internal.compile.dynamic import sym_bounds_manager
 from torch_tpu._internal.compile.dynamic import sym_utils
@@ -144,6 +146,84 @@ class GraphTransformContextTest(seed_test_utils.RepeatableTest):
     f(t1, t2)
 
     self.assertIsNotNone(captured_bm)
+
+  def test_scan_inputs_create_placeholders_digit_and_empty_names(self):
+    """Tests ScanInputsCreatePlaceholdersPass prefixes digit/empty SymInts."""
+    ph_names: list[str] = []
+
+    def fw_compiler(graph_module, example_inputs):
+      shape_env = next(
+          x.node.shape_env
+          for x in example_inputs
+          if isinstance(x, torch.SymInt)
+      )
+      sym = next(x for x in example_inputs if isinstance(x, torch.SymInt))
+      bm = sym_bounds_manager.SymBoundsManager(example_inputs)
+      ctx = graph_transform_context.GraphTransformContext(
+          graph_module, example_inputs, bm.get_fallback_symbol_bounds()
+      )
+      sub_graph = torch.fx.Graph()
+      ph_digit = sub_graph.placeholder("digit_sym")
+      ph_digit.meta["val"] = 4 * sym
+      ph_empty = sub_graph.placeholder("empty_sym")
+      ph_empty.meta["val"] = shape_env.create_symintnode(
+          sympy.Symbol("???"), hint=4
+      )
+      ph_tensor = sub_graph.placeholder("x")
+      ph_tensor.meta["val"] = torch.empty((), device="cpu")
+      sub_graph.output(ph_tensor)
+      sub_gm = torch.fx.GraphModule({}, sub_graph)
+      graph_transformations.ScanInputsCreatePlaceholdersPass(
+          ctx, [ph_digit, ph_empty, ph_tensor]
+      )(sub_gm)
+      ph_names.extend(
+          n.name
+          for n in sub_gm.graph.find_nodes(op="placeholder")
+          if n not in (ph_digit, ph_empty, ph_tensor)
+      )
+      return graph_module
+
+    @torch.compile(backend=aot_autograd(fw_compiler=fw_compiler), dynamic=True)
+    def f(x):
+      return x + 1
+
+    f(torch.ones(6))
+    self.assertLen(ph_names, 2)
+    self.assertRegex(ph_names[0], r"^sym_4_s\d+_size$")
+    self.assertEqual(ph_names[1], "sym_size")
+
+  def test_symexpr_to_aten_mod_and_cleandiv(self):
+    """Tests CUSTOM_SYMPY_FUNCS handles Mod, PythonMod, and CleanDiv."""
+    graph = torch.fx.Graph()
+    s0_ph = graph.placeholder("s0_size")
+    s0_ph.meta["val"] = torch.empty((), dtype=torch.int32)
+    out = graph.output(s0_ph)
+    gm = torch.fx.GraphModule({}, graph)
+
+    s0 = sympy.Symbol("s0")
+    expr = (
+        sympy.Function("CleanDiv")(s0, 2)
+        + sympy.Function("PythonMod")(s0, 3)
+        + sympy.Mod(s0, 4)
+    )
+    node = sym_utils.symexpr_to_aten(gm, out, expr, {"s0": s0_ph})
+    self.assertIsNotNone(node)
+    out.args = (node,)
+    gm.recompile()
+    call_methods = [n.target for n in gm.graph.nodes if n.op == "call_method"]
+    self.assertIn("to", call_methods)
+    call_targets = [n.target for n in gm.graph.nodes if n.op == "call_function"]
+    self.assertNotEmpty(call_targets)
+
+    # For s0=7: 7 // 2 + (7 % 3) + (7 % 4) = 3 + 1 + 3 = 7.
+    res_7 = gm(torch.tensor(7, dtype=torch.int32))
+    self.assertEqual(res_7.dtype, torch.int32)
+    self.assertEqual(res_7.item(), 7)
+
+    # For s0=10: 10 // 2 + (10 % 3) + (10 % 4) = 5 + 1 + 2 = 8.
+    res_10 = gm(torch.tensor(10, dtype=torch.int32))
+    self.assertEqual(res_10.dtype, torch.int32)
+    self.assertEqual(res_10.item(), 8)
 
 
 if __name__ == "__main__":

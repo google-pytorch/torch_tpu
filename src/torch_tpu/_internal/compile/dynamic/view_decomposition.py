@@ -16,15 +16,60 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
+import contextvars
 import functools
 import math
-from typing import Any
+from typing import Any, TypeVar
 
 from absl import logging
 import sympy
 import torch
 from torch.fx.experimental import symbolic_shapes
+
+_T = TypeVar("_T")
+_IN_DEFERRED_GUARD_PROBE: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "_IN_DEFERRED_GUARD_PROBE", default=False
+)
+
+
+def _find_shape_env(*values: Any) -> Any:
+  """Returns first ShapeEnv attached to any SymInt in `values`, or None."""
+  for val in values:
+    items = (
+        val
+        if isinstance(val, Sequence) and not isinstance(val, (str, bytes))
+        else (val,)
+    )
+    for item in items:
+      if isinstance(item, torch.SymInt):
+        shape_env = getattr(item.node, "shape_env", None)
+        if shape_env is not None:
+          return shape_env
+  return None
+
+
+def _try_with_deferred_guards(
+    shape_env: Any,
+    candidate_fn: Callable[[], _T | None],
+) -> _T | None:
+  """Probes `candidate_fn` with guards suppressed, then commits on success.
+
+  Returns:
+    The committed result of `candidate_fn()`, or `None` if `candidate_fn()`
+    returned `None` during the guard-suppressed probe.
+  """
+  if shape_env is None or _IN_DEFERRED_GUARD_PROBE.get():
+    return candidate_fn()
+  with shape_env.suppress_guards():
+    token = _IN_DEFERRED_GUARD_PROBE.set(True)
+    try:
+      probe_result = candidate_fn()
+    finally:
+      _IN_DEFERRED_GUARD_PROBE.reset(token)
+  if probe_result is None:
+    return None
+  return candidate_fn()
 
 
 def _fmt_sym(val: Any) -> str:
@@ -87,18 +132,29 @@ def _div_expr(curr_expr: Any, st_expr: Any) -> tuple[Any, Any]:
     NotImplementedError: If curr_expr cannot be algebraically divided by
     st_expr.
   """
-  gens = list(curr_expr.free_symbols | st_expr.free_symbols)
+  gens = sorted(curr_expr.free_symbols | st_expr.free_symbols, key=str)
   if not gens:
     return curr_expr // st_expr, curr_expr % st_expr
 
   try:
-    res = sympy.div(curr_expr, st_expr, *gens)
-    return res
+    q_expr, r_expr = sympy.div(curr_expr, st_expr, *gens, domain=sympy.ZZ)
   except Exception as e:
     raise NotImplementedError(
         "Unsupported view decomposition: cannot algebraically divide storage"
         f" offset {_fmt_sym(curr_expr)} by stride {_fmt_sym(st_expr)}: {e}"
     ) from e
+
+  if isinstance(st_expr, sympy.Integer) and st_expr > 0:
+    const_term, non_const = r_expr.as_coeff_Add()
+    if (
+        non_const == 0
+        and isinstance(const_term, sympy.Integer)
+        and (const_term < 0 or const_term >= st_expr)
+    ):
+      extra_q, rem = divmod(int(const_term), int(st_expr))
+      q_expr = q_expr + extra_q
+      r_expr = sympy.Integer(rem)
+  return q_expr, r_expr
 
 
 def _is_unit_dim(size: Any) -> bool:
@@ -136,14 +192,25 @@ def _is_contiguous_tensor(val: Any) -> bool:
   if storage_offset != 0:
     return False
 
-  # Check if standard contiguous row-major strides match current strides
+  # Check if standard contiguous row-major strides match current strides.
+  # FakeTensor factory ops (e.g. `new_empty`) clamp empty/symbolic strides with
+  # `sym_max(1, dim)`; check against that clamped form statically first so
+  # `backed_size_oblivious` dims that may be zero do not emit `dim >= 1` guards.
   expected_st = 1
-  for d, st in zip(reversed(shape), reversed(strides)):
-    if _is_unit_dim(d):
+  expected_clamped_st = 1
+  for dim, st in zip(reversed(shape), reversed(strides)):
+    if _is_unit_dim(dim):
       continue
-    if st != expected_st:
+    if not (
+        symbolic_shapes.statically_known_true(st == expected_clamped_st)
+        or st == expected_st
+    ):
       return False
-    expected_st = expected_st * d
+    expected_st = expected_st * dim
+    clamped_dim = (
+        torch.sym_max(1, dim) if isinstance(dim, torch.SymInt) else max(1, dim)
+    )
+    expected_clamped_st = expected_clamped_st * clamped_dim
 
   return True
 
@@ -284,11 +351,7 @@ def _delinearize_storage_offset(
     dim_offsets[-1] = curr
     return dim_offsets
 
-  shape_env = None
-  for item in (storage_offset, *base_strides):
-    if isinstance(item, torch.SymInt):
-      shape_env = item.node.shape_env
-      break
+  shape_env = _find_shape_env(storage_offset, base_strides)
 
   curr_sym = storage_offset
   curr_expr = _to_expr(storage_offset)
@@ -300,12 +363,74 @@ def _delinearize_storage_offset(
       dim_offsets[i] = 0
       continue
 
-    # If the remaining offset is strictly less than this stride, offset along this dim is 0
-    if st > 0 and curr_sym < st:
+    # If the remaining offset is statically less than this stride, offset along
+    # this dim is 0 without installing guards on fallback candidates.
+    if symbolic_shapes.statically_known_true(
+        st > 0
+    ) and symbolic_shapes.statically_known_true(curr_sym < st):
       dim_offsets[i] = 0
       continue
 
-    q_expr, r_expr = _div_expr(curr_expr, _to_expr(st))
+    div_err: NotImplementedError | None = None
+    try:
+      q_expr, r_expr = _div_expr(curr_expr, _to_expr(st))
+    except NotImplementedError as e:
+      q_expr, r_expr = None, None
+      div_err = e
+
+    if (
+        q_expr is not None
+        and q_expr != 0
+        and isinstance(r_expr, sympy.Integer)
+        and r_expr < 0
+        and not isinstance(_to_expr(st), sympy.Integer)
+    ):
+      q_hint = _optional_hint(_to_sym(q_expr, shape_env))
+      shifted_hint = _optional_hint(st + int(r_expr))
+      if (
+          q_hint is not None
+          and q_hint >= 1
+          and shifted_hint is not None
+          and shifted_hint >= 0
+      ):
+        q_expr = q_expr - 1
+        r_expr = _to_expr(st) + r_expr
+
+    if q_expr is None or q_expr == 0:
+      hint_curr = _optional_hint(curr_sym)
+      hint_st = _optional_hint(st)
+      is_symbolic_curr = isinstance(curr_sym, torch.SymInt) and bool(
+          curr_sym.node.expr.free_symbols
+      )
+      if (
+          is_symbolic_curr
+          and hint_curr is not None
+          and hint_st is not None
+          and hint_st > 0
+          and hint_curr >= hint_st
+          and st > 0
+      ):
+        # Algebraic division can return 0 (or fail on FloorDiv) when an opaque
+        # automatic-dynamic symbol (e.g. s23) represents a multiple of stride.
+        dim_offsets[i] = curr_sym // st
+        if hint_curr % hint_st == 0 and bool((curr_sym % st) == 0):
+          curr_sym = 0
+          curr_expr = sympy.Integer(0)
+        else:
+          curr_sym = curr_sym % st
+          curr_expr = _to_expr(curr_sym)
+        continue
+      if hint_curr is None or hint_st is None or hint_curr < hint_st:
+        if st > 0 and curr_sym < st:
+          dim_offsets[i] = 0
+          continue
+      if div_err is not None:
+        raise div_err
+      raise NotImplementedError(
+          "Unsupported view decomposition: cannot delinearize storage"
+          f" offset {_fmt_sym(curr_sym)} by stride {_fmt_sym(st)}."
+      )
+
     curr_expr = r_expr
     dim_offsets[i] = _to_sym(q_expr, shape_env)
     curr_sym = _to_sym(r_expr, shape_env)
@@ -314,31 +439,213 @@ def _delinearize_storage_offset(
   return dim_offsets
 
 
+def _optional_hint(val: Any) -> int | None:
+  """Returns int value or backed SymInt hint, or None if unbacked/non-int."""
+  if isinstance(val, bool):
+    return None
+  if isinstance(val, (int, sympy.Integer)):
+    return int(val)
+  if isinstance(val, torch.SymInt):
+    hint = val.node.hint
+    return None if hint is None else int(hint)
+  return None
+
+
+def _has_floordiv(val: Any) -> bool:
+  """Returns whether `val` is a SymInt containing FloorDiv or CeilDiv."""
+  return isinstance(val, torch.SymInt) and any(
+      type(node).__name__ in ("FloorDiv", "CeilDiv")
+      for node in sympy.preorder_traversal(val.node.expr)
+  )
+
+
+def _extract_dim_step(dim_idx: int, stride: Any, base_stride: Any) -> int:
+  """Extracts positive constant integer slice step `stride / base_stride`."""
+  if symbolic_shapes.statically_known_true(
+      base_stride <= 0
+  ) or symbolic_shapes.statically_known_true(stride == base_stride):
+    return 1
+  try:
+    q_expr, r_expr = _div_expr(_to_expr(stride), _to_expr(base_stride))
+    if r_expr == 0 and hasattr(q_expr, "is_Integer") and q_expr.is_Integer:
+      step = int(q_expr)
+      if step >= 1:
+        return step
+  except NotImplementedError:
+    pass
+
+  # If Dynamo symbolized a non-contiguous stride into an unrelated symbol
+  # (e.g. automatic dynamic creating s89 = 2 for stride()[1]), specialize the
+  # constant slice step with a Dynamo guard so later calls with the same step
+  # reuse the compiled graph.
+  hint_stride = _optional_hint(stride)
+  hint_base = _optional_hint(base_stride)
+  if (
+      hint_stride is not None
+      and hint_base is not None
+      and hint_base > 0
+      and hint_stride >= hint_base
+      and hint_stride % hint_base == 0
+  ):
+    hint_step = hint_stride // hint_base
+    if bool(stride == hint_step * base_stride):
+      return hint_step
+
+  raise NotImplementedError(
+      f"Unsupported view decomposition: stride {_fmt_sym(stride)} at"
+      f" dim_idx={dim_idx} does not match expected contiguous base stride"
+      f" {_fmt_sym(base_stride)} (non-integer slice step or unsupported"
+      " layout)."
+  )
+
+
+def _effective_prev_stride(
+    dim_idx: int,
+    span: Any,
+    base_stride: Any,
+    phys_strides: Sequence[Any],
+    absorb_dim0_stride: bool = True,
+    outer_dim_size: Any = None,
+) -> Any:
+  """Returns the stride limit for `dim_idx`, respecting outer step jumps.
+
+  When `dim_idx - 1` has a non-unit step `k > 1`, `phys_strides[dim_idx - 1]`
+  equals `k * block_stride` while `phys_strides[dim_idx - 2]` is a multiple of
+  `block_stride` rather than `k * block_stride`. Absorbing `k` into
+  `base_shape[dim_idx]` would make `phys_strides[dim_idx - 2]` indivisible at
+  `dim_idx - 1`, so we recover the shared block stride via algebraic GCD
+  (or concrete hint GCD when Dynamo symbolizes an outer stride as an opaque
+  symbol) before falling back to `span * base_stride`.
+  """
+  prev_stride = phys_strides[dim_idx - 1]
+  if symbolic_shapes.statically_known_true(base_stride <= 0):
+    return prev_stride
+  if dim_idx == 1:
+    return prev_stride if absorb_dim0_stride else span * base_stride
+
+  outer_stride = phys_strides[dim_idx - 2]
+  if symbolic_shapes.statically_known_true((outer_stride % prev_stride) == 0):
+    return prev_stride
+
+  shape_env = _find_shape_env(outer_stride, prev_stride, span, base_stride)
+  try:
+    gcd_sym = _to_sym(
+        sympy.gcd(_to_expr(outer_stride), _to_expr(prev_stride)), shape_env
+    )
+  except sympy.PolynomialError:
+    gcd_sym = None
+  min_stride = span * base_stride
+  gcd_hint = _optional_hint(gcd_sym)
+  min_hint = _optional_hint(min_stride)
+  base_hint = _optional_hint(base_stride)
+  both_concrete = not isinstance(outer_stride, torch.SymInt) and not isinstance(
+      prev_stride, torch.SymInt
+  )
+  shares_shape_sym = outer_dim_size is not None and bool(
+      _to_expr(outer_stride).free_symbols
+      & _to_expr(outer_dim_size).free_symbols
+  )
+  if (
+      gcd_sym is not None
+      and gcd_hint is not None
+      and min_hint is not None
+      and base_hint is not None
+      and (gcd_hint > 1 or both_concrete or shares_shape_sym)
+      and gcd_hint >= min_hint
+      and base_hint > 0
+      and gcd_hint % base_hint == 0
+      and symbolic_shapes.statically_known_true((prev_stride % gcd_sym) == 0)
+  ):
+    return gcd_sym
+
+  outer_hint = _optional_hint(outer_stride)
+  prev_hint = _optional_hint(prev_stride)
+  if (
+      outer_hint is not None
+      and prev_hint is not None
+      and outer_hint > 0
+      and prev_hint > 0
+      and min_hint is not None
+      and base_hint is not None
+      and base_hint > 0
+  ):
+    hint_gcd = math.gcd(outer_hint, prev_hint)
+    if hint_gcd == prev_hint:
+      return prev_stride
+    if hint_gcd >= min_hint and hint_gcd % base_hint == 0:
+      step_guess = prev_hint // hint_gcd
+      if bool((prev_stride % step_guess) == 0):
+        return prev_stride // step_guess
+
+  return min_stride
+
+
+def _resolve_dim_base_info(
+    dim_idx: int,
+    size: Any,
+    span: Any,
+    step: int,
+    phys_strides: Sequence[Any],
+    base_stride: Any,
+    absorb_dim0_stride: bool = True,
+    outer_dim_size: Any = None,
+) -> tuple[Any, Any, bool, bool]:
+  """Resolves (prev_stride, base_dim_size, is_reshaped_dim, is_sliced_dim)."""
+  prev_stride = _effective_prev_stride(
+      dim_idx,
+      span,
+      base_stride,
+      phys_strides,
+      absorb_dim0_stride=absorb_dim0_stride,
+      outer_dim_size=outer_dim_size,
+  )
+  base_dim_size = prev_stride // base_stride if base_stride > 0 else size
+  is_reshaped_dim = base_stride > 0 and bool((prev_stride % base_stride) != 0)
+  is_sliced_dim = not is_reshaped_dim and (
+      step > 1 or bool(span < base_dim_size)
+  )
+  return prev_stride, base_dim_size, is_reshaped_dim, is_sliced_dim
+
+
+def _is_symbolic_unit_dim(size: Any, stride: Any) -> bool:
+  """Returns whether `size` is 1 and `stride` is a non-constant SymInt."""
+  return (
+      _is_unit_dim(size)
+      and isinstance(stride, torch.SymInt)
+      and bool(stride.node.expr.free_symbols)
+  )
+
+
 def _compute_base_strides_and_shapes(
     phys_shape: Sequence[Any],
     phys_strides: Sequence[Any],
+    absorb_dim0_stride: bool = True,
 ) -> tuple[list[Any], list[Any]]:
-  """Computes contiguous base strides and shapes assuming slice step=1.
+  """Computes contiguous base strides and shapes supporting slice step >= 1.
 
   Traverses dimensions backwards (innermost to outermost) to compute expected
   contiguous row-major strides (base_strides) and infer un-sliced base buffer
-  shapes. If any stride does not match the expected contiguous stride, raises
-  NotImplementedError (indicating non-unit slice step or unsupported layout).
+  shapes. Each stride must be a positive constant integer multiple `step >= 1`
+  of the expected contiguous stride; otherwise raises NotImplementedError.
 
   Args:
     phys_shape: Sequence of dimension sizes in physical stride order.
     phys_strides: Sequence of dimension strides in physical stride order.
+    absorb_dim0_stride: Whether `dim 1` may absorb `phys_strides[0]`. Setting
+      this to False preserves `dim 1`'s span as its base size so `dim 0` takes
+      the strided slice step instead.
 
   Returns:
     A tuple of (base_shape, base_strides).
 
   Raises:
-    NotImplementedError: If any stride does not match expected contiguous
-      stride (non-unit slice step or unsupported layout).
+    NotImplementedError: If any stride is not a positive integer multiple of
+      expected contiguous stride.
   """
   num_dims = len(phys_shape)
   base_shape = list(phys_shape)
   base_strides = [1] * num_dims
+  exact_parent_stride: Any = None
 
   # Traverse from innermost (stride 1) to outermost dimension.
   for dim_idx in reversed(range(num_dims)):
@@ -346,31 +653,67 @@ def _compute_base_strides_and_shapes(
     stride = phys_strides[dim_idx]
     if dim_idx < num_dims - 1:
       base_strides[dim_idx] = (
-          base_shape[dim_idx + 1] * base_strides[dim_idx + 1]
+          exact_parent_stride
+          if exact_parent_stride is not None
+          else base_shape[dim_idx + 1] * base_strides[dim_idx + 1]
       )
+      exact_parent_stride = None
 
-    # Verify that the stride matches contiguous base stride (step == 1).
-    if base_strides[dim_idx] > 0 and stride != base_strides[dim_idx]:
-      raise NotImplementedError(
-          f"Unsupported view decomposition: stride {_fmt_sym(stride)} at"
-          f" dim_idx={dim_idx} does not match expected contiguous base stride"
-          f" {_fmt_sym(base_strides[dim_idx])} (non-unit slice step or"
-          " unsupported layout)."
-      )
+    step = (
+        1
+        if _is_symbolic_unit_dim(size, stride)
+        else _extract_dim_step(dim_idx, stride, base_strides[dim_idx])
+    )
+    span = (size - 1) * step + 1
 
     # Check if this dimension was sliced or reshaped from an outer stride jump.
     if dim_idx > 0:
-      prev_stride = phys_strides[dim_idx - 1]
-      base_dim_size = (
-          prev_stride // base_strides[dim_idx]
-          if base_strides[dim_idx] > 0
-          else size
+      prev_stride, base_dim_size, is_reshaped_dim, is_sliced_dim = (
+          _resolve_dim_base_info(
+              dim_idx,
+              size,
+              span,
+              step,
+              phys_strides,
+              base_strides[dim_idx],
+              absorb_dim0_stride=absorb_dim0_stride,
+              outer_dim_size=phys_shape[dim_idx - 1],
+          )
       )
-      is_reshaped_dim = bool((prev_stride % base_strides[dim_idx]) != 0)
-      is_sliced_dim = not is_reshaped_dim and bool(size < base_dim_size)
       if is_reshaped_dim or is_sliced_dim:
         base_shape[dim_idx] = base_dim_size
+        # When prev_stride is divisible by base_strides[dim_idx], their product
+        # equals prev_stride without retaining an unsimplified FloorDiv node.
+        if not is_reshaped_dim and base_strides[dim_idx] > 0:
+          exact_parent_stride = prev_stride
+    elif step > 1:
+      base_shape[0] = span
   return base_shape, base_strides
+
+
+def _is_non_negative_offset(dim_offset: Any, step: int) -> bool:
+  """Returns whether `dim_offset >= 0`, using hints for FloorDiv strides."""
+  if symbolic_shapes.statically_known_true(dim_offset >= 0):
+    return True
+  if step > 1 and _has_floordiv(dim_offset):
+    offset_hint = _optional_hint(dim_offset)
+    if offset_hint is None:
+      return False
+    return offset_hint >= 0
+  return not bool(dim_offset < 0)
+
+
+def _fits_base_size(base_size: Any, required_end: Any, step: int) -> bool:
+  """Returns whether `required_end <= base_size`, avoiding FloorDiv guards."""
+  if symbolic_shapes.statically_known_true(base_size >= required_end):
+    return True
+  if step > 1 and (_has_floordiv(base_size) or _has_floordiv(required_end)):
+    base_hint = _optional_hint(base_size)
+    end_hint = _optional_hint(required_end)
+    if base_hint is None or end_hint is None:
+      return False
+    return base_hint >= end_hint
+  return not bool(base_size < required_end)
 
 
 def _validate_dimension_slice(
@@ -381,16 +724,19 @@ def _validate_dimension_slice(
     dim_offset: Any,
     base_size: Any,
     is_reshaped_dim: bool,
+    step: int = 1,
+    base_stride: Any = None,
 ) -> bool:
   """Validates that slice fits within base bounds and enforces divisibility guards.
 
   Performs three validation checks:
   1. Lower bound check: Ensures dim_offset >= 0 (slice start does not precede
   0).
-  2. Upper bound check: Ensures the sliced window (dim_offset + size) does not
-     exceed the reconstructed base dimension size.
+  2. Upper bound check: Ensures the sliced window (dim_offset + span, where
+     span = (size - 1) * step + 1) does not exceed the reconstructed base
+     dimension size.
   3. Divisibility check: For reshaped dimensions, ensures prev_stride is evenly
-     divisible by stride.
+     divisible by base_stride.
 
   Args:
     dim_idx: Index of the dimension being validated.
@@ -400,12 +746,18 @@ def _validate_dimension_slice(
     dim_offset: Starting coordinate offset along this dimension.
     base_size: Reconstructed base buffer size for this dimension.
     is_reshaped_dim: Whether this dimension was created by a reshape.
+    step: Slice step along this dimension (defaults to 1).
+    base_stride: Expected contiguous stride for this dimension; defaults to
+      `stride` when omitted.
 
   Returns:
     True if the dimension slice is valid, False otherwise.
   """
+  if base_stride is None:
+    base_stride = stride
+
   # Check that the slice start offset does not precede the start of the buffer.
-  if dim_offset < 0:
+  if not _is_non_negative_offset(dim_offset, step):
     logging.debug(
         "_build_body [dim_idx=%d]: return False (negative slice offset: %s <"
         " 0)",
@@ -414,9 +766,13 @@ def _validate_dimension_slice(
     )
     return False
 
-  required_end = dim_offset + size
+  span = (size - 1) * step + 1
+  required_end = dim_offset + span
   # Check that the sliced window does not exceed the base buffer dimension.
-  if base_size < required_end:
+  # For strided FloorDiv SymInt expressions (e.g. `(s + 1) // 2`), check hints
+  # so nonlinear FloorDiv guards do not fail PyTorch's ConstraintViolationError
+  # checker.
+  if not _fits_base_size(base_size, required_end, step):
     logging.debug(
         "_build_body [dim_idx=%d]: return False (overlapping view: base_size"
         " %s < required end %s)",
@@ -427,14 +783,14 @@ def _validate_dimension_slice(
     return False
 
   # Enforce divisibility guard for reshaped dimensions.
-  if dim_idx > 0 and is_reshaped_dim:
-    if (prev_stride % stride) != 0:
+  if dim_idx > 0 and is_reshaped_dim and base_stride > 0:
+    if (prev_stride % base_stride) != 0:
       logging.debug(
           "_build_body [dim_idx=%d]: return False (divisibility failed %s %%"
           " %s != 0)",
           dim_idx,
           _fmt_sym(prev_stride),
-          _fmt_sym(stride),
+          _fmt_sym(base_stride),
       )
       return False
 
@@ -448,6 +804,7 @@ def _assemble_slice_ops(
     base_shape: list[Any],
     base_strides: Sequence[Any],
     compute_slice_ops: bool = True,
+    absorb_dim0_stride: bool = True,
 ) -> list[tuple[int, Any, Any, Any]]:
   """Generates canonical slice operations after verifying dimension bounds and divisibility.
 
@@ -463,6 +820,7 @@ def _assemble_slice_ops(
     base_shape: Pre-initialized base shape list (modified in place).
     base_strides: Sequence of expected contiguous base strides.
     compute_slice_ops: Whether to construct and return the slice_ops list.
+    absorb_dim0_stride: Whether `dim 1` may absorb `phys_strides[0]`.
 
   Returns:
     List of slice operation tuples (dim_idx, start, end, step) in forward
@@ -470,8 +828,7 @@ def _assemble_slice_ops(
 
   Raises:
     NotImplementedError: If slice bounds exceed base buffer or divisibility
-    check
-      fails.
+      check fails.
   """
   num_dims = len(phys_shape)
   slice_ops: list[tuple[int, Any, Any, Any]] = []
@@ -480,31 +837,43 @@ def _assemble_slice_ops(
   for dim_idx in reversed(range(num_dims)):
     size = phys_shape[dim_idx]
     stride = phys_strides[dim_idx]
+    step = (
+        1
+        if _is_symbolic_unit_dim(size, stride)
+        else _extract_dim_step(dim_idx, stride, base_strides[dim_idx])
+    )
+    span = (size - 1) * step + 1
     dim_offset = dim_offsets[dim_idx]
     has_offset = bool(dim_offset != 0)
     is_reshaped_dim = False
     is_sliced_dim = False
 
     logging.debug(
-        "_build_body [dim_idx=%d]: size=%s, stride=%s, dim_offset=%s,"
-        " base_strides[%d]=%s",
+        "_build_body [dim_idx=%d]: size=%s, stride=%s, step=%d,"
+        " dim_offset=%s, base_strides[%d]=%s",
         dim_idx,
         _fmt_sym(size),
         _fmt_sym(stride),
+        step,
         _fmt_sym(dim_offset),
         dim_idx,
         _fmt_sym(base_strides[dim_idx]),
     )
 
+    emitted_step = 1 if _is_unit_dim(size) else step
     if dim_idx > 0:
-      prev_stride = phys_strides[dim_idx - 1]
-      base_dim_size = (
-          prev_stride // base_strides[dim_idx]
-          if base_strides[dim_idx] > 0
-          else size
+      prev_stride, base_dim_size, is_reshaped_dim, is_sliced_dim = (
+          _resolve_dim_base_info(
+              dim_idx,
+              size,
+              span,
+              step,
+              phys_strides,
+              base_strides[dim_idx],
+              absorb_dim0_stride=absorb_dim0_stride,
+              outer_dim_size=phys_shape[dim_idx - 1],
+          )
       )
-      is_reshaped_dim = bool((prev_stride % base_strides[dim_idx]) != 0)
-      is_sliced_dim = not is_reshaped_dim and bool(size < base_dim_size)
       logging.debug(
           "_build_body [dim_idx=%d]: prev_stride=%s, base_dim_size=%s ->"
           " is_reshaped_dim=%s, is_sliced_dim=%s",
@@ -531,39 +900,47 @@ def _assemble_slice_ops(
             dim_offset,
             base_shape[dim_idx],
             is_reshaped_dim,
+            step=step,
+            base_stride=base_strides[dim_idx],
         ):
           raise NotImplementedError(
               f"Unsupported view decomposition at dim_idx={dim_idx}: slice"
               f" bounds [offset={_fmt_sym(dim_offset)},"
-              f" end={_fmt_sym(dim_offset + size)}] exceed base dimension size"
-              f" {_fmt_sym(base_shape[dim_idx])} or indivisible stride jump"
-              f" ({_fmt_sym(prev_stride)} % {_fmt_sym(stride)} != 0)."
+              f" end={_fmt_sym(dim_offset + span)}, step={step}] exceed base"
+              f" dimension size {_fmt_sym(base_shape[dim_idx])} or indivisible"
+              f" stride jump ({_fmt_sym(prev_stride)} %"
+              f" {_fmt_sym(base_strides[dim_idx])} != 0)."
           )
-    elif has_offset:
-      if dim_offset < 0:
+    elif has_offset or emitted_step > 1:
+      if not _is_non_negative_offset(dim_offset, step):
         raise NotImplementedError(
             "Unsupported view decomposition at dim_idx=0: negative offset"
             f" {_fmt_sym(dim_offset)}."
         )
-      base_shape[0] = dim_offset + size
+      base_shape[0] = dim_offset + span
       logging.debug(
           "_build_body [dim_idx=0]: updated base_shape[0]=%s",
           _fmt_sym(base_shape[0]),
       )
 
-    # Append slice op if dimension has non-zero offset or is sliced/reshaped.
+    # Append slice op if dim has non-zero offset, step > 1, or is
+    # sliced/reshaped.
     if compute_slice_ops and (
-        has_offset or (dim_idx > 0 and (is_reshaped_dim or is_sliced_dim))
+        has_offset
+        or emitted_step > 1
+        or (dim_idx > 0 and (is_reshaped_dim or is_sliced_dim))
     ):
+      required_end = dim_offset + span
       logging.debug(
           "_build_body [dim_idx=%d]: appended slice_op=(%d, start=%s, end=%s,"
-          " step=1)",
+          " step=%d)",
           dim_idx,
           dim_idx,
           _fmt_sym(dim_offset),
-          _fmt_sym(dim_offset + size),
+          _fmt_sym(required_end),
+          emitted_step,
       )
-      slice_ops.append((dim_idx, dim_offset, dim_offset + size, 1))
+      slice_ops.append((dim_idx, dim_offset, required_end, emitted_step))
 
   if compute_slice_ops:
     # Reverse so that slice operations apply in forward dimension order (0..n-1).
@@ -571,13 +948,14 @@ def _assemble_slice_ops(
   return slice_ops
 
 
-def _build_body(
+def _build_body_and_numel(
     phys_shape: Sequence[Any],
     phys_strides: Sequence[Any],
     storage_offset: Any,
     compute_slice_ops: bool = True,
-) -> tuple[list[Any], list[tuple[int, Any, Any, Any]]]:
-  """Computes per-dimension contiguous base shape and slice operations."""
+    absorb_dim0_stride: bool = True,
+) -> tuple[list[Any], list[tuple[int, Any, Any, Any]], Any]:
+  """Computes contiguous base shape, slice ops, and simplified base numel."""
   num_dims = len(phys_shape)
   for dim_idx in range(1, num_dims):
     if phys_strides[dim_idx] == 0:
@@ -587,7 +965,7 @@ def _build_body(
       )
 
   base_shape, base_strides = _compute_base_strides_and_shapes(
-      phys_shape, phys_strides
+      phys_shape, phys_strides, absorb_dim0_stride=absorb_dim0_stride
   )
   dim_offsets = _delinearize_storage_offset(storage_offset, base_strides)
   slice_ops = _assemble_slice_ops(
@@ -597,6 +975,28 @@ def _build_body(
       base_shape,
       base_strides,
       compute_slice_ops=compute_slice_ops,
+      absorb_dim0_stride=absorb_dim0_stride,
+  )
+  # Use `base_shape[0] * base_strides[0]` so exact divisibility cancellations
+  # folded via `exact_parent_stride` do not retain redundant `FloorDiv` nodes.
+  base_numel = base_shape[0] * base_strides[0] if base_shape else 1
+  return base_shape, slice_ops, base_numel
+
+
+def _build_body(
+    phys_shape: Sequence[Any],
+    phys_strides: Sequence[Any],
+    storage_offset: Any,
+    compute_slice_ops: bool = True,
+    absorb_dim0_stride: bool = True,
+) -> tuple[list[Any], list[tuple[int, Any, Any, Any]]]:
+  """Computes per-dimension contiguous base shape and slice operations."""
+  base_shape, slice_ops, _ = _build_body_and_numel(
+      phys_shape,
+      phys_strides,
+      storage_offset,
+      compute_slice_ops=compute_slice_ops,
+      absorb_dim0_stride=absorb_dim0_stride,
   )
   return base_shape, slice_ops
 
@@ -617,69 +1017,303 @@ def _assemble_canonical_view_ops(
 
 def _hint(val: Any) -> int:
   """Returns the concrete value of an int or the traced example value of a SymInt."""
-  if not isinstance(val, torch.SymInt):
-    return int(val)
-  hint = val.node.hint
-  assert isinstance(
-      hint, int
-  ), f"Expected a backed SymInt with a hint, got {val}"
+  hint = _optional_hint(val)
+  assert (
+      hint is not None
+  ), f"Expected an int or backed SymInt with a hint, got {val}"
   return hint
 
 
-def _decompose_layout(
-    val: torch.Tensor, compute_slice_ops: bool = True
-) -> tuple[list[Any], list[tuple[int, Any, Any, Any]], list[int] | None]:
-  """Computes the base shape, slice ops and permutation of a non-contiguous view.
+def _product(dims: Sequence[Any]) -> Any:
+  """Multiplies concrete/symbolic dimension sizes without dropping SymInts."""
+  acc: Any = 1
+  for d in dims:
+    acc = acc * d
+  return acc
 
-  Uses the stride-sorted layout unless its base exceeds the view's storage.
-  That happens when a size-1 dim has an arbitrary stride, e.g. a transposed
-  `torch.zeros_like` state that copied the stride of its size-1 batch dim.
-  Size-1 dims never advance through storage, so the fallback moves them
-  innermost with stride 1. The storage check is guard-free and evaluated on
-  the traced example values: a guard would relate dynamic strides to the
-  storage size through divisibility constraints that conflict with bounded
-  ranges. At runtime all values are concrete, so `get_base_tensor` takes the
-  same branch as the trace unless the overflow outcome itself changes between
-  calls of one compiled graph.
 
-  Args:
-    val: Non-contiguous tensor or FakeTensor.
-    compute_slice_ops: Whether to construct and return the slice ops.
+def _view_span(
+    shape: Sequence[Any],
+    strides: Sequence[Any],
+    storage_offset: Any,
+) -> Any:
+  """Returns the minimum storage numel implied by a non-empty view."""
+  if not shape:
+    return storage_offset + 1
+  span: Any = storage_offset + 1
+  for size, stride in zip(shape, strides, strict=True):
+    if symbolic_shapes.statically_known_true(size == 0):
+      return 0
+    span = span + (size - 1) * stride
+  return span
+
+
+def _fits_storage_numel(
+    base_shape: Sequence[Any],
+    storage_numel: Any,
+    view_span: Any,
+    base_numel: Any = None,
+) -> bool:
+  """Checks `prod(base_shape) <= storage_numel` without spurious guards."""
+  if base_numel is None:
+    base_numel = _product(base_shape)
+  # PyTorch guarantees every runtime tensor satisfies
+  # `storage_numel >= view_span`. When `base_numel <= view_span` holds
+  # algebraically (e.g. transposed inputs, unaligned 1-D slices, or
+  # unabsorbed dim-0 strided slices `2 * ((s + 1) // 2) - 1`), the base is
+  # sound for all runtime sizes without guarding against trace-time concrete
+  # storage sizes or FloorDiv expressions.
+  if symbolic_shapes.statically_known_true(base_numel <= view_span):
+    return True
+  if math.prod(_hint(d) for d in base_shape) > _hint(storage_numel):
+    return False
+  if symbolic_shapes.statically_known_true(base_numel <= storage_numel):
+    return True
+  return bool(base_numel <= storage_numel)
+
+
+def _try_decompose_dynamic_inner_stride_select(
+    phys_shape: Sequence[Any],
+    phys_strides: Sequence[Any],
+    perm_list: Sequence[int] | None,
+    storage_offset: Any,
+    storage_numel: Any,
+    compute_slice_ops: bool = True,
+    view_span: Any = None,
+) -> tuple[list[Any], list[tuple[str, tuple[Any, ...]]]] | None:
+  """Lifts an innermost dynamic symbolic stride into `(..., s) + select`.
+
+  For views such as `M[:, j]` with shape `(..., k)` and symbolic stride
+  `(..., s)`, appending a synthetic unit inner column `(1, 1)` reconstructs
+  base shape `(..., k, s)` and a unit-step `select` instead of specializing `s`.
 
   Returns:
-    A tuple of (base_shape, slice_ops, perm_list).
-
-  Raises:
-    NotImplementedError: If the base of the unit-free layout also exceeds the
-      view's storage.
+    A tuple `(base_shape, view_ops)` when lifted within `storage_numel`, or
+    `None` if the physical innermost dim is unit/non-symbolic, body building
+    fails, or the reconstructed base would exceed `storage_numel`.
   """
-  shape = list(val.shape)
-  strides = list(val.stride())
-  storage_offset = val.storage_offset()
-  storage_numel = val.untyped_storage().nbytes() // val.element_size()
-  phys_shape, phys_strides, perm_list = _build_tail(shape, strides)
-  base_shape, slice_ops = _build_body(
-      phys_shape, phys_strides, storage_offset, compute_slice_ops
+  if not phys_shape or _is_unit_dim(phys_shape[-1]):
+    return None
+  inner_stride = phys_strides[-1]
+  if not (
+      isinstance(inner_stride, torch.SymInt)
+      and inner_stride.node.expr.free_symbols
+  ):
+    return None
+
+  shape_hints = [_optional_hint(d) for d in phys_shape]
+  inner_hint = _optional_hint(inner_stride)
+  numel_hint = _optional_hint(storage_numel)
+  if (
+      any(h is None for h in shape_hints)
+      or inner_hint is None
+      or numel_hint is None
+      or math.prod(h for h in shape_hints if h is not None) * inner_hint
+      > numel_hint
+  ):
+    return None
+
+  synth_dim = len(phys_shape)
+  aug_shape = [*phys_shape, 1]
+  aug_strides = [*phys_strides, 1]
+  try:
+    base_shape, slice_ops, base_numel = _build_body_and_numel(
+        aug_shape, aug_strides, storage_offset, compute_slice_ops
+    )
+  except NotImplementedError:
+    return None
+
+  if view_span is None:
+    view_span = _view_span(phys_shape, phys_strides, storage_offset)
+  if not _fits_storage_numel(
+      base_shape, storage_numel, view_span, base_numel=base_numel
+  ):
+    return None
+  if not compute_slice_ops:
+    return base_shape, []
+
+  select_index: Any = 0
+  kept_slices: list[tuple[int, Any, Any, Any]] = []
+  for dim_idx, start, end, step in slice_ops:
+    if dim_idx == synth_dim:
+      if step != 1:
+        return None
+      select_index = start
+    else:
+      kept_slices.append((dim_idx, start, end, step))
+
+  view_ops = _assemble_canonical_view_ops(kept_slices, None)
+  view_ops.append(("select", (synth_dim, select_index)))
+  if perm_list is not None:
+    view_ops.append(("permute", (perm_list,)))
+  return base_shape, view_ops
+
+
+def _try_build_unabsorbed_dim0_body(
+    phys_shape: Sequence[Any],
+    phys_strides: Sequence[Any],
+    storage_offset: Any,
+    storage_numel: Any,
+    view_span: Any,
+    compute_slice_ops: bool,
+) -> tuple[list[Any], list[tuple[int, Any, Any, Any]]] | None:
+  """Retries `_build_body` with `absorb_dim0_stride=False` when safe.
+
+  Skips unit-sized outer/inner dims so trailing/stray unit-dim layouts still
+  preserve their expected unit-free layout fallback or error behavior.
+
+  Returns:
+    `(base_shape, slice_ops)` when `dim 0` takes the strided slice step and
+    fits within `storage_numel`, or `None` otherwise.
+  """
+  if (
+      len(phys_shape) < 2
+      or _is_unit_dim(phys_shape[0])
+      or _is_unit_dim(phys_shape[1])
+  ):
+    return None
+  try:
+    alt_base, alt_slices, alt_numel = _build_body_and_numel(
+        phys_shape,
+        phys_strides,
+        storage_offset,
+        compute_slice_ops,
+        absorb_dim0_stride=False,
+    )
+  except NotImplementedError:
+    return None
+  if _fits_storage_numel(
+      alt_base, storage_numel, view_span, base_numel=alt_numel
+  ):
+    return alt_base, alt_slices
+  return None
+
+
+def _finalize_layout_result(
+    base_shape: list[Any],
+    slice_ops: Sequence[tuple[int, Any, Any, Any]],
+    perm_list: Sequence[int] | None,
+    compute_slice_ops: bool,
+) -> tuple[list[Any], list[tuple[str, tuple[Any, ...]]]]:
+  """Packages `base_shape` and canonical FX view ops if requested."""
+  view_ops = (
+      _assemble_canonical_view_ops(slice_ops, perm_list)
+      if compute_slice_ops
+      else []
   )
-  if math.prod(_hint(d) for d in base_shape) <= _hint(storage_numel):
-    return base_shape, slice_ops, perm_list
-  logging.debug(
-      "_decompose_layout: base_shape=%s exceeds storage numel %s",
-      base_shape,
-      storage_numel,
+  return base_shape, view_ops
+
+
+def _decompose_non_broadcast_layout(
+    shape: Sequence[Any],
+    strides: Sequence[Any],
+    storage_offset: Any,
+    storage_numel: Any,
+    compute_slice_ops: bool = True,
+) -> tuple[list[Any], list[tuple[str, tuple[Any, ...]]]]:
+  """Decomposes a view after broadcast dims have been collapsed to size 1."""
+  shape_env = _find_shape_env(shape, strides, storage_offset, storage_numel)
+  view_span = _view_span(shape, strides, storage_offset)
+
+  def _probe_inner_stride_select() -> (
+      tuple[list[Any], list[tuple[str, tuple[Any, ...]]]] | None
+  ):
+    try:
+      phys_shape, phys_strides, perm_list = _build_tail(shape, strides)
+      return _try_decompose_dynamic_inner_stride_select(
+          phys_shape,
+          phys_strides,
+          perm_list,
+          storage_offset,
+          storage_numel,
+          compute_slice_ops,
+          view_span=view_span,
+      )
+    except NotImplementedError:
+      return None
+
+  lifted = _try_with_deferred_guards(shape_env, _probe_inner_stride_select)
+  if lifted is not None:
+    return lifted
+
+  def _probe_absorbed_body() -> (
+      tuple[list[Any], list[tuple[str, tuple[Any, ...]]]] | None
+  ):
+    try:
+      phys_shape, phys_strides, perm_list = _build_tail(shape, strides)
+      base_shape, slice_ops, base_numel = _build_body_and_numel(
+          phys_shape, phys_strides, storage_offset, compute_slice_ops
+      )
+    except NotImplementedError:
+      logging.debug(
+          "_decompose_layout: stride-sorted layout failed for shape=%s"
+          " strides=%s, falling back",
+          shape,
+          strides,
+      )
+      return None
+    fits_storage = _fits_storage_numel(
+        base_shape, storage_numel, view_span, base_numel=base_numel
+    )
+    risky_floordiv_dim0 = (
+        len(base_shape) >= 2
+        and _has_floordiv(base_shape[0])
+        and not symbolic_shapes.statically_known_true(
+            base_numel <= storage_numel
+        )
+    )
+    if not fits_storage or risky_floordiv_dim0:
+      logging.debug(
+          "_decompose_layout: base_shape=%s rejected for storage numel %s",
+          base_shape,
+          storage_numel,
+      )
+      return None
+    return _finalize_layout_result(
+        base_shape, slice_ops, perm_list, compute_slice_ops
+    )
+
+  absorbed = _try_with_deferred_guards(shape_env, _probe_absorbed_body)
+  if absorbed is not None:
+    return absorbed
+
+  def _probe_unabsorbed_dim0_body() -> (
+      tuple[list[Any], list[tuple[str, tuple[Any, ...]]]] | None
+  ):
+    try:
+      phys_shape, phys_strides, perm_list = _build_tail(shape, strides)
+    except NotImplementedError:
+      return None
+    unabsorbed = _try_build_unabsorbed_dim0_body(
+        phys_shape,
+        phys_strides,
+        storage_offset,
+        storage_numel,
+        view_span,
+        compute_slice_ops,
+    )
+    if unabsorbed is None:
+      return None
+    return _finalize_layout_result(
+        unabsorbed[0], unabsorbed[1], perm_list, compute_slice_ops
+    )
+
+  unabsorbed_res = _try_with_deferred_guards(
+      shape_env, _probe_unabsorbed_dim0_body
   )
+  if unabsorbed_res is not None:
+    return unabsorbed_res
+
   phys_shape, phys_strides, perm_list = _build_unit_free_tail(shape, strides)
-  base_shape, slice_ops = _build_body(
+  base_shape, slice_ops, base_numel = _build_body_and_numel(
       phys_shape, phys_strides, storage_offset, compute_slice_ops
   )
-  if math.prod(_hint(d) for d in base_shape) > _hint(storage_numel):
-    # TODO: lizliang - Decompose these once strided slices are supported.
-    # The fallback moves size-1 dims innermost, but their layout can still
-    # imply a base larger than the storage, e.g. a step-2 slice followed by
-    # a trailing size-1 dim: [::2, None] on a 9-element buffer infers a
-    # [5, 2] base. Decline the decomposition like other unsupported
-    # layouts instead of returning a base that get_base_tensor cannot
-    # materialize from the real storage.
+  if not _fits_storage_numel(
+      base_shape, storage_numel, view_span, base_numel=base_numel
+  ):
+    # Even after moving size-1 dims innermost, an unsupported view layout can
+    # imply a base larger than the real storage; decline decomposition instead
+    # of returning a base that get_base_tensor cannot materialize.
     raise NotImplementedError(
         "Unsupported view decomposition: inferred base shape"
         f" {base_shape} requires"
@@ -687,7 +1321,150 @@ def _decompose_layout(
         f" exceeds the view's storage size of {_hint(storage_numel)}"
         " elements."
     )
-  return base_shape, slice_ops, perm_list
+  return _finalize_layout_result(
+      base_shape, slice_ops, perm_list, compute_slice_ops
+  )
+
+
+def _decompose_layout(
+    val: torch.Tensor, compute_slice_ops: bool = True
+) -> tuple[list[Any], list[tuple[str, tuple[Any, ...]]]]:
+  """Computes the contiguous base shape and canonical view op sequence.
+
+  Handles:
+  - 0-d views at non-zero storage offsets via a 1-d base `[offset + 1]` and
+    `("select", (0, offset))`.
+  - Broadcast dims (`stride == 0` with non-unit size) by reducing them to size
+    1 prior to stride sorting and appending `("expand", (orig_shape,))`.
+  - Innermost dynamic symbolic strides via `(..., s) + select` lifting when
+    the inferred base fits within `storage_numel`.
+  - Size-1 stray strides by falling back from stride sorting to unit-free
+    layout.
+  - Unaligned non-zero storage offsets (e.g. `flat[4103:].view(out, in)`) by
+    decomposing at offset 0 over a 1-d `[storage_offset + local_numel]` base
+    followed by 1-d `slice` + `view` + inner ops.
+
+  Args:
+    val: Non-contiguous tensor or FakeTensor metadata to decompose.
+    compute_slice_ops: Whether to construct canonical FX view op tuples.
+
+  Returns:
+    A tuple `(base_shape, view_ops)` describing the contiguous base buffer and
+    canonical view sequence (empty when `compute_slice_ops` is False).
+
+  Raises:
+    NotImplementedError: If the tensor layout cannot be decomposed within its
+      underlying storage bounds.
+  """
+  shape = list(val.shape)
+  strides = list(val.stride())
+  storage_offset = val.storage_offset()
+  storage_numel = val.untyped_storage().nbytes() // val.element_size()
+
+  if not shape:
+    offset_hint = _optional_hint(storage_offset)
+    numel_hint = _optional_hint(storage_numel)
+    if (
+        offset_hint is None
+        or numel_hint is None
+        or offset_hint < 0
+        or offset_hint + 1 > numel_hint
+    ):
+      raise NotImplementedError(
+          "Unsupported 0-d view decomposition: storage offset"
+          f" {_fmt_sym(storage_offset)} out of range for storage size"
+          f" {_fmt_sym(storage_numel)}."
+      )
+    view_ops = [("select", (0, storage_offset))] if compute_slice_ops else []
+    return [storage_offset + 1], view_ops
+
+  is_bcast = [
+      not _is_unit_dim(sz) and symbolic_shapes.statically_known_true(st == 0)
+      for sz, st in zip(shape, strides, strict=True)
+  ]
+  pre_expand_shape = [
+      1 if b else sz for sz, b in zip(shape, is_bcast, strict=True)
+  ]
+  expand_shape = shape if any(is_bcast) else None
+  shape_env = _find_shape_env(
+      pre_expand_shape, strides, storage_offset, storage_numel
+  )
+
+  if symbolic_shapes.statically_known_true(storage_offset == 0):
+    base_shape, view_ops = _decompose_non_broadcast_layout(
+        pre_expand_shape,
+        strides,
+        storage_offset,
+        storage_numel,
+        compute_slice_ops,
+    )
+    if expand_shape is not None and compute_slice_ops:
+      view_ops.append(("expand", (expand_shape,)))
+    return base_shape, view_ops
+
+  first_err: NotImplementedError | None = None
+
+  def _probe_nd_with_offset() -> (
+      tuple[list[Any], list[tuple[str, tuple[Any, ...]]]] | None
+  ):
+    nonlocal first_err
+    try:
+      return _decompose_non_broadcast_layout(
+          pre_expand_shape,
+          strides,
+          storage_offset,
+          storage_numel,
+          compute_slice_ops,
+      )
+    except NotImplementedError as err:
+      first_err = err
+      return None
+
+  nd_result = _try_with_deferred_guards(shape_env, _probe_nd_with_offset)
+  if nd_result is not None:
+    base_shape, view_ops = nd_result
+    if expand_shape is not None and compute_slice_ops:
+      view_ops.append(("expand", (expand_shape,)))
+    return base_shape, view_ops
+
+  assert first_err is not None
+  offset_hint = _optional_hint(storage_offset)
+  numel_hint = _optional_hint(storage_numel)
+  if (
+      offset_hint is None
+      or numel_hint is None
+      or offset_hint < 0
+      or offset_hint > numel_hint
+  ):
+    raise first_err from None
+
+  try:
+    local_base_shape, local_view_ops = _decompose_non_broadcast_layout(
+        pre_expand_shape,
+        strides,
+        0,
+        storage_numel - storage_offset,
+        compute_slice_ops,
+    )
+  except NotImplementedError:
+    raise first_err from None
+
+  local_numel = _product(local_base_shape)
+  local_numel_hint = _optional_hint(local_numel)
+  if local_numel_hint is None or offset_hint + local_numel_hint > numel_hint:
+    raise first_err from None
+
+  base_shape = [storage_offset + local_numel]
+  view_ops: list[tuple[str, tuple[Any, ...]]] = []
+  if compute_slice_ops:
+    view_ops.append(
+        ("slice", (0, storage_offset, storage_offset + local_numel, 1))
+    )
+    view_ops.append(("view", (list(local_base_shape),)))
+    view_ops.extend(local_view_ops)
+    if expand_shape is not None:
+      view_ops.append(("expand", (expand_shape,)))
+  return base_shape, view_ops
 
 
 def decompose_into_view_sequence(
@@ -697,10 +1474,13 @@ def decompose_into_view_sequence(
 
   1. `base_shape`: The contiguous dynamic base buffer shape.
   2. `view_ops`: Sequence of canonical FX view operation specs:
-     - ("permute", (perm_list,))
      - ("slice", (dim_idx, start, end, step))
+     - ("select", (dim_idx, index))
+     - ("view", (target_shape,))
+     - ("permute", (perm_list,))
+     - ("expand", (target_shape,))
 
-  Returns None if layout is already contiguous or ambiguous.
+  Returns None if layout is already contiguous.
   """
   if isinstance(node_or_val, torch.fx.Node):
     val = node_or_val.meta.get("val")
@@ -712,19 +1492,6 @@ def decompose_into_view_sequence(
   ), f"Expected tensor or tensor-typed fx.Node, got {type(node_or_val)}"
 
   if _is_contiguous_tensor(val):
-    return None
-
-  if val.ndim == 0:
-    # TODO: lizliang - Decompose 0-d views once `select` is supported.
-    # A scalar carries no layout to decompose, and slice/permute ops
-    # cannot express selecting the element at a non-zero storage offset
-    # from a 1-d base (a slice of it would have shape (1,), not ()).
-    # Leave the input alone, as with contiguous layouts.
-    logging.debug(
-        "decompose_into_view_sequence: leaving 0-d tensor with storage"
-        " offset %s alone",
-        _fmt_sym(val.storage_offset()),
-    )
     return None
 
   shape = list(val.shape)
@@ -739,8 +1506,7 @@ def decompose_into_view_sequence(
       _fmt_sym(storage_offset),
   )
 
-  base_shape, slice_ops, perm_list = _decompose_layout(val)
-  view_ops = _assemble_canonical_view_ops(slice_ops, perm_list)
+  base_shape, view_ops = _decompose_layout(val)
 
   logging.debug(
       "decompose_into_view_sequence: SUCCESS base_shape=[%s], view_ops=%s",
@@ -750,21 +1516,31 @@ def decompose_into_view_sequence(
   return base_shape, view_ops
 
 
-def get_base_tensor(tensor: torch.Tensor) -> torch.Tensor:
-  """Reconstructs the contiguous base tensor view for a runtime view tensor."""
+def get_base_tensor(
+    tensor: torch.Tensor,
+    base_shape: Sequence[int] | None = None,
+) -> torch.Tensor:
+  """Reconstructs the contiguous base tensor view for a runtime view tensor.
+
+  Args:
+    tensor: Runtime tensor whose underlying contiguous storage to expose.
+    base_shape: Optional explicit shape for the contiguous base view. When
+      `None`, the base shape is inferred via `_decompose_layout` (for
+      non-contiguous views) or `tensor` is returned directly (if already
+      contiguous). Otherwise constructs a `torch.as_strided(...,
+      storage_offset=0)` view with `base_shape`.
+
+  Returns:
+    A contiguous `torch.Tensor` aliasing `tensor`'s storage from offset 0.
+  """
   assert isinstance(
       tensor, torch.Tensor
   ), f"Expected torch.Tensor, got {type(tensor)}"
-  if _is_contiguous_tensor(tensor):
+  if _is_contiguous_tensor(tensor) and base_shape is None:
     return tensor
 
-  if tensor.ndim == 0:
-    # Mirrors decompose_into_view_sequence: a scalar is its own base,
-    # since no slice/permute sequence over a wider base can reproduce
-    # a 0-d result at a non-zero storage offset.
-    return tensor
-
-  base_shape, _, _ = _decompose_layout(tensor, compute_slice_ops=False)
+  if base_shape is None:
+    base_shape, _ = _decompose_layout(tensor, compute_slice_ops=False)
   base_strides = [1] * len(base_shape)
   for i in reversed(range(len(base_shape) - 1)):
     base_strides[i] = base_strides[i + 1] * base_shape[i + 1]

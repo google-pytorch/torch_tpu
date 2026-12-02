@@ -165,7 +165,8 @@ def has_dynamic_symints(args: Any) -> bool:
     args: example program inputs provided for compilation.
 
   Returns:
-    True if any args or tensor dimensions have unresolved symbolic variables.
+    True if any args or tensor shapes, strides, or storage offsets have
+    unresolved symbolic variables.
   """
   flat_args, _ = _pytree.tree_flatten(args)
 
@@ -177,7 +178,10 @@ def has_dynamic_symints(args: Any) -> bool:
       return True
 
     if isinstance(arg, torch.Tensor):
-      if any(_is_dynamic_symint(s) for s in arg.shape):
+      if any(
+          _is_dynamic_symint(s)
+          for s in (*arg.shape, *arg.stride(), arg.storage_offset())
+      ):
         return True
 
   return False
