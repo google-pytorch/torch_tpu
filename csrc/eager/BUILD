@@ -797,6 +797,7 @@ torch_tpu_cc_library(
         "//csrc/ops/clamp:clamp_aten_kernels",
         "//csrc/ops/col2im:col2im_aten_kernels",
         "//csrc/ops/constant_pad:constant_pad_aten_kernels",
+        "//csrc/ops/convert_indices:convert_indices_aten_kernels",
         "//csrc/ops/convolution:convolution_aten_kernels",
         "//csrc/ops/copy_from:copy_from_aten_kernels",
         "//csrc/ops/count_nonzero:count_nonzero_aten_kernels",

@@ -13026,6 +13026,704 @@ class OpsUnitTest(TorchTpuVsCpuTestBase):
       self.assertTrue(sp_inf.cpu().is_inference())
       self.assertTrue(sp_inf.cpu().to("tpu").is_inference())
 
+  @parameterized.product(
+      dtype=[
+          torch.int8,
+          torch.uint8,
+          torch.int16,
+          torch.int32,
+          torch.int64,
+      ],
+      out_int32=[False, True],
+  )
+  def test_convert_indices_from_coo_to_csr(self, dtype, out_int32):
+    def run_fn(device):
+      row = torch.tensor([0, 1, 1, 3, 3, 3], dtype=dtype, device=device)
+      return torch._convert_indices_from_coo_to_csr(
+          row, size=6, out_int32=out_int32
+      )
+
+    self.assert_close_tpu_vs_cpu(run_fn)
+
+  def test_convert_indices_from_coo_to_csr_edge_cases(self):
+    def run_all(device):
+      results = []
+      scalar = torch.tensor(2, dtype=torch.int64, device=device)
+      results.append(torch._convert_indices_from_coo_to_csr(scalar, size=5))
+
+      empty = torch.empty((0,), dtype=torch.int64, device=device)
+      results.append(torch._convert_indices_from_coo_to_csr(empty, size=5))
+      results.append(torch._convert_indices_from_coo_to_csr(empty, size=0))
+
+      size_zero_row = torch.tensor([0], dtype=torch.int64, device=device)
+      results.append(
+          torch._convert_indices_from_coo_to_csr(size_zero_row, size=0)
+      )
+
+      out_size_zero = torch.full((4,), 7, dtype=torch.int64, device=device)
+      torch._convert_indices_from_coo_to_csr(
+          size_zero_row, size=0, out=out_size_zero
+      )
+      results.append(out_size_zero)
+
+      row = torch.tensor([0, 1, 1, 3, 3, 3], dtype=torch.int64, device=device)
+      out_resized = torch.empty((0,), dtype=torch.int32, device=device)
+      torch._convert_indices_from_coo_to_csr(
+          row, size=5, out_int32=True, out=out_resized
+      )
+      results.append(out_resized)
+      return tuple(results)
+
+    self.assert_close_tpu_vs_cpu(run_all)
+
+    # PyTorch 2.11 CPU convert_indices_from_coo_to_csr_cpu omits
+    # expect_contiguous() and reads strided input via raw data_ptr(), which
+    # reads out-of-range strides and corrupts heap memory. Construct the
+    # strided input on TPU and compare against CPU on contiguous input.
+    noncontig_base_cpu = torch.tensor(
+        [[0, 99], [2, 88], [2, 77]], dtype=torch.int64
+    )
+    noncontig_in_tpu = noncontig_base_cpu.to("tpu")[:, 0]
+    self.assertFalse(noncontig_in_tpu.is_contiguous())
+    self.assert_close(
+        golden_result=torch._convert_indices_from_coo_to_csr(
+            noncontig_base_cpu[:, 0].contiguous(), size=4
+        ),
+        torch_tpu_result=torch._convert_indices_from_coo_to_csr(
+            noncontig_in_tpu, size=4
+        ).cpu(),
+    )
+
+    # PyTorch CPU convert_indices_from_coo_to_csr_cpu writes linearly via
+    # data_ptr() ignoring output strides, so compare strided out= against
+    # CPU's contiguous result and verify backing storage through the base.
+    row_cpu = torch.tensor([0, 1, 1, 3, 3, 3], dtype=torch.int64)
+    expected_noncontig = torch._convert_indices_from_coo_to_csr(row_cpu, size=5)
+    out_buf_tpu = torch.full((6, 2), -1, dtype=torch.int64, device="tpu")
+    out_noncontig = out_buf_tpu[:, 1]
+    torch._convert_indices_from_coo_to_csr(
+        row_cpu.to("tpu"), size=5, out=out_noncontig
+    )
+    self.assert_close(
+        golden_result=expected_noncontig,
+        torch_tpu_result=out_buf_tpu[:, 1].cpu(),
+    )
+    self.assert_close(
+        golden_result=torch.full((6,), -1, dtype=torch.int64),
+        torch_tpu_result=out_buf_tpu[:, 0].cpu(),
+    )
+
+    # Strided out= on the zero fast path (empty input / FillZerosOut).
+    empty_tpu = torch.empty((0,), dtype=torch.int64, device="tpu")
+    zero_buf_tpu = torch.full((4, 2), -1, dtype=torch.int64, device="tpu")
+    torch._convert_indices_from_coo_to_csr(
+        empty_tpu, size=3, out=zero_buf_tpu[:, 1]
+    )
+    self.assert_close(
+        golden_result=torch.zeros(4, dtype=torch.int64),
+        torch_tpu_result=zero_buf_tpu[:, 1].cpu(),
+    )
+    self.assert_close(
+        golden_result=torch.full((4,), -1, dtype=torch.int64),
+        torch_tpu_result=zero_buf_tpu[:, 0].cpu(),
+    )
+
+  @parameterized.named_parameters(
+      ("int32", torch.int32),
+      ("int64", torch.int64),
+  )
+  def test_convert_indices_from_coo_to_csr_expanded_size_one(self, dtype):
+    base_cpu = torch.tensor([2], dtype=dtype)
+    expected = torch._convert_indices_from_coo_to_csr(
+        base_cpu.expand(5).contiguous(), size=6
+    )
+    base_tpu = base_cpu.to("tpu")
+    size_tpu = torch.tensor(5, dtype=torch.int32, device="tpu")
+    torch.accelerator.synchronize()
+    with execution_mode.set_eager_mode(execution_mode.EagerMode.DEFER_AND_FUSE):
+      expanded = torch.ops.tpu._dynamic_broadcast(
+          base_tpu, [size_tpu], [0], [5], [False]
+      )
+      actual = torch._convert_indices_from_coo_to_csr(expanded, size=6)
+    self.assert_close(golden_result=expected, torch_tpu_result=actual.cpu())
+
+  def test_convert_indices_from_coo_to_csr_i64_comp_fallback(self):
+    row_ph = tpu_torch_compile.placeholder([2**31], torch.int8, False)
+    with execution_mode.set_eager_mode(
+        execution_mode.EagerMode._INTERNAL_COMPILE_FX_GRAPH
+    ):
+      out_ph = torch._convert_indices_from_coo_to_csr(row_ph, size=4)
+    mlir_text = tpu_torch_compile.serialize_mlir_text(
+        tpu_torch_compile.build_mlir([out_ph], [row_ph])
+    )
+    self.assertIn("stablehlo.scatter", mlir_text)
+    self.assertIn("tensor<4xi64>", mlir_text)
+    self.assertIn("tensor<2147483648xi64>", mlir_text)
+    self.assertNotIn("tensor<4xi32>", mlir_text)
+
+  @parameterized.named_parameters(
+      ("immediate", "immediate"),
+      ("compiled", "compiled"),
+  )
+  def test_convert_indices_from_coo_to_csr_dynamic(self, mode):
+    def fn(row_indices):
+      return torch._convert_indices_from_coo_to_csr(row_indices, size=6)
+
+    compiled_fn = torch.compile(fn, backend="tpu")
+    for row_vals in ([0, 2, 2, 5], [1, 4], [0, 1, 3, 3, 3, 5, 5]):
+      row_cpu = torch.tensor(row_vals, dtype=torch.int64)
+      row_tpu = row_cpu.to("tpu")
+      if mode == "compiled":
+        torch._dynamo.mark_dynamic(row_tpu, 0, min=2, max=16)
+        actual = compiled_fn(row_tpu).cpu()
+      else:
+        dynamism.mark_dynamic(
+            row_tpu, dimension=0, lower_bound=2, upper_bound=16
+        )
+        actual = fn(row_tpu).cpu()
+      self.assert_close(golden_result=fn(row_cpu), torch_tpu_result=actual)
+
+  @parameterized.product(
+      case=[
+          ("nrows1", [0, 3], [2, 0, 4]),
+          ("leading_empty", [0, 0, 0, 2, 3], [1, 3, 2]),
+          ("middle_trailing_empty", [0, 0, 2, 2, 3, 3], [4, 7, 1]),
+          (
+              "batched_2d",
+              [[0, 1, 1, 3, 3], [0, 0, 2, 3, 3]],
+              [[1, 0, 2], [3, 1, 0]],
+          ),
+          (
+              "batched_3d",
+              [
+                  [[0, 2, 2], [0, 1, 2], [0, 0, 2]],
+                  [[0, 1, 2], [0, 2, 2], [0, 1, 2]],
+              ],
+              [
+                  [[0, 1], [2, 3], [1, 4]],
+                  [[5, 0], [1, 2], [3, 4]],
+              ],
+          ),
+      ],
+      dtype=[torch.int32, torch.int64],
+      out_int32=[False, True],
+      transpose=[False, True],
+  )
+  def test_convert_indices_from_csr_to_coo(
+      self, case, dtype, out_int32, transpose
+  ):
+    _, crow_list, col_list = case
+
+    def run_fn(device):
+      crow = torch.tensor(crow_list, dtype=dtype, device=device)
+      col = torch.tensor(col_list, dtype=dtype, device=device)
+      return torch._convert_indices_from_csr_to_coo(
+          crow, col, out_int32=out_int32, transpose=transpose
+      )
+
+    self.assert_close_tpu_vs_cpu(run_fn)
+
+  @parameterized.named_parameters(
+      ("int8", torch.int8),
+      ("uint8", torch.uint8),
+      ("int16", torch.int16),
+      ("int32", torch.int32),
+      ("int64", torch.int64),
+  )
+  def test_convert_indices_from_csr_to_coo_dtypes(self, dtype):
+    def run_fn(device):
+      crow = torch.tensor([0, 1, 1, 3], dtype=dtype, device=device)
+      col = torch.tensor([2, 0, 1], dtype=torch.int32, device=device)
+      return torch._convert_indices_from_csr_to_coo(crow, col)
+
+    self.assert_close_tpu_vs_cpu(run_fn)
+
+  @parameterized.named_parameters(
+      ("bool", torch.bool, [True, False, True]),
+      ("uint16", torch.uint16, [2, 0, 1]),
+      ("float32", torch.float32, [2.0, 0.0, 1.0]),
+      ("float8_e4m3fn", torch.float8_e4m3fn, [2.0, 0.0, 1.0]),
+      ("complex64", torch.complex64, [2 + 3j, 0 - 1j, 1 + 0j]),
+  )
+  def test_convert_indices_from_csr_to_coo_col_dtypes(
+      self, col_dtype, col_vals
+  ):
+    def run_fn(device):
+      crow = torch.tensor([0, 1, 1, 3], dtype=torch.int64, device=device)
+      col = torch.tensor(col_vals, dtype=col_dtype, device=device)
+      return torch._convert_indices_from_csr_to_coo(crow, col)
+
+    self.assert_close_tpu_vs_cpu(run_fn)
+
+  def test_convert_indices_from_csr_to_coo_edge_cases(self):
+    def run_all(device):
+      results = []
+      # nrows == 0 with empty, non-empty, and batched inputs.
+      results.append(
+          torch._convert_indices_from_csr_to_coo(
+              torch.tensor([0], dtype=torch.int64, device=device),
+              torch.empty((0,), dtype=torch.int64, device=device),
+          )
+      )
+      results.append(
+          torch._convert_indices_from_csr_to_coo(
+              torch.tensor([0], dtype=torch.int64, device=device),
+              torch.tensor([0, 1], dtype=torch.int64, device=device),
+          )
+      )
+      results.append(
+          torch._convert_indices_from_csr_to_coo(
+              torch.zeros((2, 1), dtype=torch.int64, device=device),
+              torch.tensor([[0, 1], [1, 0]], dtype=torch.int64, device=device),
+          )
+      )
+
+      # Empty crow_indices + empty col_indices (total_nnz == 0) and zero batch.
+      results.append(
+          torch._convert_indices_from_csr_to_coo(
+              torch.empty((0,), dtype=torch.int64, device=device),
+              torch.empty((0,), dtype=torch.int64, device=device),
+          )
+      )
+      results.append(
+          torch._convert_indices_from_csr_to_coo(
+              torch.tensor([0, 0, 0], dtype=torch.int64, device=device),
+              torch.empty((0,), dtype=torch.int64, device=device),
+          )
+      )
+      results.append(
+          torch._convert_indices_from_csr_to_coo(
+              torch.empty((0, 3), dtype=torch.int64, device=device),
+              torch.empty((0, 2), dtype=torch.int64, device=device),
+          )
+      )
+
+      # Non-contiguous inputs and pre-allocated resized out=.
+      crow_noncontig = torch.tensor(
+          [[0, 9], [1, 9], [3, 9]], dtype=torch.int64, device=device
+      )[:, 0]
+      col_noncontig = torch.tensor(
+          [[2, 9], [0, 9], [1, 9]], dtype=torch.int64, device=device
+      )[:, 0]
+      results.append(
+          torch._convert_indices_from_csr_to_coo(crow_noncontig, col_noncontig)
+      )
+
+      crow_2d = torch.tensor(
+          [[0, 1, 1, 3, 3], [0, 0, 2, 3, 3]], dtype=torch.int64, device=device
+      )
+      col_2d = torch.tensor(
+          [[1, 0, 2], [3, 1, 0]], dtype=torch.int64, device=device
+      )
+      out_resized = torch.empty((0, 0), dtype=torch.int32, device=device)
+      torch._convert_indices_from_csr_to_coo(
+          crow_2d, col_2d, out_int32=True, out=out_resized
+      )
+      results.append(out_resized)
+      return tuple(results)
+
+    self.assert_close_tpu_vs_cpu(run_all)
+
+    # PyTorch CPU convert_indices_from_csr_to_coo_cpu asserts
+    # indices.is_contiguous(), so compare strided out= against CPU's
+    # contiguous result and verify backing storage through the base tensor.
+    crow_noncontig_cpu = torch.tensor(
+        [[0, 9], [1, 9], [3, 9]], dtype=torch.int64
+    )[:, 0]
+    col_noncontig_cpu = torch.tensor(
+        [[2, 9], [0, 9], [1, 9]], dtype=torch.int64
+    )[:, 0]
+    expected_noncontig = torch._convert_indices_from_csr_to_coo(
+        crow_noncontig_cpu, col_noncontig_cpu
+    )
+    out_buf_tpu = torch.full((2, 6), -1, dtype=torch.int64, device="tpu")
+    torch._convert_indices_from_csr_to_coo(
+        crow_noncontig_cpu.to("tpu"),
+        col_noncontig_cpu.to("tpu"),
+        out=out_buf_tpu[:, ::2],
+    )
+    self.assert_close(
+        golden_result=expected_noncontig,
+        torch_tpu_result=out_buf_tpu[:, ::2].cpu(),
+    )
+    self.assert_close(
+        golden_result=torch.full((2, 3), -1, dtype=torch.int64),
+        torch_tpu_result=out_buf_tpu[:, 1::2].cpu(),
+    )
+
+    # Strided out= on nrows == 0 (crow_indices.size(-1) == 1) through
+    # BuildCsrToCooShlo.
+    zero_buf_tpu = torch.full((2, 4), -1, dtype=torch.int64, device="tpu")
+    torch._convert_indices_from_csr_to_coo(
+        torch.tensor([0], dtype=torch.int64, device="tpu"),
+        torch.tensor([0, 1], dtype=torch.int64, device="tpu"),
+        out=zero_buf_tpu[:, ::2],
+    )
+    self.assert_close(
+        golden_result=torch.zeros((2, 2), dtype=torch.int64),
+        torch_tpu_result=zero_buf_tpu[:, ::2].cpu(),
+    )
+    self.assert_close(
+        golden_result=torch.full((2, 2), -1, dtype=torch.int64),
+        torch_tpu_result=zero_buf_tpu[:, 1::2].cpu(),
+    )
+
+  @parameterized.named_parameters(
+      ("row_col", False),
+      ("col_row", True),
+  )
+  def test_convert_indices_from_csr_to_coo_compiled(self, transpose):
+    def fn(crow_indices, col_indices):
+      return torch._convert_indices_from_csr_to_coo(
+          crow_indices, col_indices, transpose=transpose
+      )
+
+    compiled_fn = torch.compile(fn, backend="tpu")
+    cases = (
+        ([0], [2, 0, 4]),
+        ([[0], [0]], [[1, 0, 2], [3, 1, 0]]),
+        ([0, 3], [2, 0, 4]),
+        ([0, 0, 2, 3, 3], [4, 7, 1]),
+        ([0, 1, 1, 4, 6], [0, 1, 2, 3, 4, 5]),
+        ([[0, 1, 1, 3], [0, 2, 2, 3]], [[1, 0, 2], [3, 1, 0]]),
+    )
+    for crow_vals, col_vals in cases:
+      crow_cpu = torch.tensor(crow_vals, dtype=torch.int64)
+      col_cpu = torch.tensor(col_vals, dtype=torch.int64)
+      self.assert_close(
+          golden_result=fn(crow_cpu, col_cpu),
+          torch_tpu_result=compiled_fn(
+              crow_cpu.to("tpu"), col_cpu.to("tpu")
+          ).cpu(),
+      )
+
+    # Bounded-dynamic crow with min=1 (upper bound >= 2) compiled once at
+    # nrows > 0 and invoked with runtime nrows == 0 (crow.size(-1) == 1) masks
+    # col and batch rows to zeros in addition to row_idx. Upstream PyTorch's
+    # TORCH_META_FUNC(_convert_indices_from_csr_to_coo) calls non-symbolic
+    # col_indices.numel(), so keep col static here.
+    torch.compiler.reset()
+    compiled_dyn_crow_fn = torch.compile(fn, backend="tpu", fullgraph=True)
+    crow_dyn_batched = torch.tensor(
+        [[0, 1, 2, 3], [0, 2, 2, 3]], dtype=torch.int64
+    )
+    col_dyn_batched = torch.tensor([[3, 1, 2], [4, 0, 5]], dtype=torch.int64)
+    crow_dyn_batched_tpu = crow_dyn_batched.to("tpu")
+    col_dyn_batched_tpu = col_dyn_batched.to("tpu")
+    torch._dynamo.mark_dynamic(crow_dyn_batched_tpu, 1, min=1, max=6)
+    self.assert_close(
+        golden_result=fn(crow_dyn_batched, col_dyn_batched),
+        torch_tpu_result=compiled_dyn_crow_fn(
+            crow_dyn_batched_tpu, col_dyn_batched_tpu
+        ).cpu(),
+    )
+    crow_empty_rows = torch.zeros((2, 1), dtype=torch.int64)
+    col_empty_rows = torch.tensor([[7, 5, 1], [9, 4, 2]], dtype=torch.int64)
+    self.assert_close(
+        golden_result=fn(crow_empty_rows, col_empty_rows),
+        torch_tpu_result=compiled_dyn_crow_fn(
+            crow_empty_rows.to("tpu"), col_empty_rows.to("tpu")
+        ).cpu(),
+    )
+
+  @parameterized.product(
+      case=[
+          ("empty_rows_1d", [0], [2, 0, 4], 0),
+          ("empty_rows_batched", [[0], [0]], [[1, 0, 2], [3, 1, 0]], 1),
+          ("single_row", [0, 3], [2, 0, 4], 0),
+          ("leading_trailing_empty", [0, 0, 2, 3, 3], [4, 7, 1], 0),
+          ("interior_empty", [0, 1, 1, 4, 6], [0, 1, 2, 3, 4, 5], 0),
+          (
+              "batched_2d",
+              [[0, 1, 1, 3], [0, 2, 2, 3]],
+              [[1, 0, 2], [3, 1, 0]],
+              1,
+          ),
+      ],
+      transpose=[False, True],
+  )
+  def test_convert_indices_from_csr_to_coo_dynamic_col(self, case, transpose):
+    _, crow_vals, col_vals, dyn_dim = case
+    crow_cpu = torch.tensor(crow_vals, dtype=torch.int64)
+    col_cpu = torch.tensor(col_vals, dtype=torch.int64)
+    crow_tpu = crow_cpu.to("tpu")
+    col_dyn = col_cpu.to("tpu")
+    dynamism.mark_dynamic(
+        col_dyn, dimension=dyn_dim, lower_bound=2, upper_bound=16
+    )
+    self.assert_close(
+        golden_result=torch._convert_indices_from_csr_to_coo(
+            crow_cpu, col_cpu, transpose=transpose
+        ),
+        torch_tpu_result=torch._convert_indices_from_csr_to_coo(
+            crow_tpu, col_dyn, transpose=transpose
+        ).cpu(),
+    )
+
+  @parameterized.named_parameters(
+      ("row_col", False),
+      ("col_row", True),
+  )
+  def test_convert_indices_from_csr_to_coo_dynamic_col_no_while_loop(
+      self, transpose
+  ):
+    def fn(crow_indices, col_indices):
+      return torch._convert_indices_from_csr_to_coo(
+          crow_indices, col_indices, transpose=transpose
+      )
+
+    # Verify bounded-dynamic CSR->COO lowers cumsum to native chlo.ScanOp
+    # rather than falling back to a serial O(nnz) stablehlo.while loop.
+    crow_mlir = torch.tensor([0, 0, 2, 3, 3], dtype=torch.int64, device="tpu")
+    col_mlir = torch.tensor([4, 7, 1], dtype=torch.int64, device="tpu")
+    dynamism.mark_dynamic(col_mlir, dimension=0, lower_bound=2, upper_bound=16)
+    torch.accelerator.synchronize()
+    with execution_mode.set_eager_mode(execution_mode.EagerMode.DEFER_AND_FUSE):
+      out_mlir = fn(crow_mlir, col_mlir)
+    mlir_text = tpu_torch_compile.serialize_mlir_text(
+        tpu_torch_compile.build_mlir([out_mlir], [crow_mlir, col_mlir])
+    )
+    self.assertNotIn("stablehlo.while", mlir_text)
+    self.assert_close(
+        golden_result=fn(crow_mlir.cpu(), col_mlir.cpu()),
+        torch_tpu_result=out_mlir.cpu(),
+    )
+
+  @parameterized.named_parameters(
+      ("row_col", False),
+      ("col_row", True),
+  )
+  def test_convert_indices_from_csr_to_coo_dynamic_col_empty_rows_cache_reuse(
+      self, transpose
+  ):
+    def fn(crow_indices, col_indices):
+      return torch._convert_indices_from_csr_to_coo(
+          crow_indices, col_indices, transpose=transpose
+      )
+
+    # Static crow.size(-1) == 1 (nrows == 0) with bounded-dynamic col must
+    # preserve col dynamism in BuildCsrToCooShlo and reuse its cache entry.
+    torch.tpu._clear_cache()  # pylint: disable=protected-access
+    crow_zero_cpu = torch.tensor([0], dtype=torch.int64)
+    crow_zero_tpu = crow_zero_cpu.to("tpu")
+    col_a_cpu = torch.tensor([2, 0, 4], dtype=torch.int64)
+    col_a_dyn = col_a_cpu.to("tpu")
+    dynamism.mark_dynamic(col_a_dyn, dimension=0, lower_bound=2, upper_bound=16)
+    torch.accelerator.synchronize()
+    self.assert_close(
+        golden_result=fn(crow_zero_cpu, col_a_cpu),
+        torch_tpu_result=fn(crow_zero_tpu, col_a_dyn).cpu(),
+    )
+    col_b_cpu = torch.tensor([1, 0, 2, 3, 4], dtype=torch.int64)
+    col_b_dyn = col_b_cpu.to("tpu")
+    dynamism.mark_dynamic(col_b_dyn, dimension=0, lower_bound=2, upper_bound=16)
+    torch.accelerator.synchronize()
+    hits_before = torch.tpu._get_cache_hits()
+    out_b = fn(crow_zero_tpu, col_b_dyn)
+    torch.accelerator.synchronize()
+    self.assertGreaterEqual(torch.tpu._get_cache_hits() - hits_before, 1)
+    self.assert_close(
+        golden_result=fn(crow_zero_cpu, col_b_cpu),
+        torch_tpu_result=out_b.cpu(),
+    )
+
+    crow_ph = tpu_torch_compile.placeholder([1], torch.int64, False)
+    col_ph = tpu_torch_compile.dynamic_placeholder(
+        [2], torch.int64, tpu_torch_compile.TensorBounds(([0], [8]))
+    )
+    with execution_mode.set_eager_mode(
+        execution_mode.EagerMode._INTERNAL_COMPILE_FX_GRAPH
+    ):
+      out_ph = fn(crow_ph, col_ph)
+    empty_rows_mlir = tpu_torch_compile.serialize_mlir_text(
+        tpu_torch_compile.build_mlir(
+            [out_ph], [crow_ph, col_ph], use_stablehlo_bounds=True
+        )
+    )
+    self.assertIn("#stablehlo.bounds<?, 8>", empty_rows_mlir)
+
+  def test_convert_indices_from_csr_to_coo_i64_comp_fallback(self):
+    crow_ph = tpu_torch_compile.placeholder([2**31 + 2], torch.int8, False)
+    col_ph = tpu_torch_compile.placeholder([4], torch.int8, False)
+    with execution_mode.set_eager_mode(
+        execution_mode.EagerMode._INTERNAL_COMPILE_FX_GRAPH
+    ):
+      out_ph = torch._convert_indices_from_csr_to_coo(crow_ph, col_ph)
+    mlir_text = tpu_torch_compile.serialize_mlir_text(
+        tpu_torch_compile.build_mlir([out_ph], [crow_ph, col_ph])
+    )
+    self.assertIn("stablehlo.scatter", mlir_text)
+    self.assertIn("tensor<4xi64>", mlir_text)
+    self.assertIn("tensor<2147483648xi64>", mlir_text)
+    self.assertNotIn("tensor<4xi32>", mlir_text)
+
+  @parameterized.named_parameters(
+      ("row_col_crow_wider", False, 8, 4),
+      ("row_col_col_wider", False, 4, 8),
+      ("col_row_crow_wider", True, 8, 4),
+      ("col_row_col_wider", True, 4, 8),
+  )
+  def test_convert_indices_from_csr_to_coo_asymmetric_dynamic_batch(
+      self, transpose, crow_ub, col_ub
+  ):
+    def fn(crow_indices, col_indices):
+      return torch._convert_indices_from_csr_to_coo(
+          crow_indices, col_indices, transpose=transpose
+      )
+
+    crow_batch = torch.tensor([[0, 1, 3], [0, 2, 3]], dtype=torch.int64)
+    col_batch = torch.tensor([[1, 0, 2], [2, 1, 0]], dtype=torch.int64)
+    crow_dyn = crow_batch.to("tpu")
+    col_dyn = col_batch.to("tpu")
+    dynamism.mark_dynamic(
+        crow_dyn, dimension=0, lower_bound=2, upper_bound=crow_ub
+    )
+    dynamism.mark_dynamic(
+        col_dyn, dimension=0, lower_bound=2, upper_bound=col_ub
+    )
+    self.assert_close(
+        golden_result=fn(crow_batch, col_batch),
+        torch_tpu_result=fn(crow_dyn, col_dyn).cpu(),
+    )
+
+  @parameterized.named_parameters(
+      ("row_col", False),
+      ("col_row", True),
+  )
+  def test_convert_indices_from_csr_to_coo_dynamic_crow_cache_reuse(
+      self, transpose
+  ):
+    def fn(crow_indices, col_indices):
+      return torch._convert_indices_from_csr_to_coo(
+          crow_indices, col_indices, transpose=transpose
+      )
+
+    torch.tpu._clear_cache()  # pylint: disable=protected-access
+    # 1D bounded-dynamic crow: compiling first with nrows == 1 must reuse the
+    # same executable when nrows > 1 (mark_dynamic lazily compiles pad_module
+    # for new runtime shapes, so assert a cache hit rather than 0 misses here).
+    crow1_cpu = torch.tensor([0, 2], dtype=torch.int64)
+    col1_cpu = torch.tensor([1, 0], dtype=torch.int64)
+    crow1_dyn = crow1_cpu.to("tpu")
+    col1_dyn = col1_cpu.to("tpu")
+    dynamism.mark_dynamic(crow1_dyn, dimension=0, lower_bound=2, upper_bound=8)
+    dynamism.mark_dynamic(col1_dyn, dimension=0, lower_bound=2, upper_bound=16)
+    torch.accelerator.synchronize()
+    out1 = fn(crow1_dyn, col1_dyn)
+    self.assert_close(
+        golden_result=fn(crow1_cpu, col1_cpu),
+        torch_tpu_result=out1.cpu(),
+    )
+
+    crow2_cpu = torch.tensor([0, 1, 2, 3], dtype=torch.int64)
+    col2_cpu = torch.tensor([2, 0, 1], dtype=torch.int64)
+    crow2_dyn = crow2_cpu.to("tpu")
+    col2_dyn = col2_cpu.to("tpu")
+    dynamism.mark_dynamic(crow2_dyn, dimension=0, lower_bound=2, upper_bound=8)
+    dynamism.mark_dynamic(col2_dyn, dimension=0, lower_bound=2, upper_bound=16)
+    torch.accelerator.synchronize()
+    hits_before = torch.tpu._get_cache_hits()
+    out2 = fn(crow2_dyn, col2_dyn)
+    torch.accelerator.synchronize()
+    self.assertGreaterEqual(torch.tpu._get_cache_hits() - hits_before, 1)
+    self.assert_close(
+        golden_result=fn(crow2_cpu, col2_cpu),
+        torch_tpu_result=out2.cpu(),
+    )
+
+    # Multi-dimensional bounded-dynamic Flatten path ([?<=4, ?<=8] / [?<=4, ?<=16])
+    # via deferred _set_dimension_logical_size from nrows == 1 to nrows > 1, and
+    # runtime nrows == 0 (crow_cols == 1) masking col and batch rows to zeros.
+    crow_phys_cpu = torch.zeros((4, 8), dtype=torch.int64)
+    col_phys_cpu = torch.zeros((4, 16), dtype=torch.int64)
+    for idx, (crow_vals, col_vals) in enumerate((
+        ([[0, 2], [0, 2]], [[1, 0], [0, 1]]),
+        ([[0], [0]], [[3, 1], [4, 2]]),
+        ([[0, 1, 3], [0, 2, 3]], [[1, 0, 2], [2, 1, 0]]),
+        ([[0, 1, 2, 4], [0, 2, 3, 4], [0, 1, 3, 4]], [[1, 0, 2, 3]] * 3),
+    )):
+      crow_cpu = torch.tensor(crow_vals, dtype=torch.int64)
+      col_cpu = torch.tensor(col_vals, dtype=torch.int64)
+      batch_size, crow_cols = crow_cpu.shape
+      nnz_per_batch = col_cpu.shape[1]
+      crow_buf = crow_phys_cpu.clone()
+      col_buf = col_phys_cpu.clone()
+      crow_buf[:batch_size, :crow_cols] = crow_cpu
+      col_buf[:batch_size, :nnz_per_batch] = col_cpu
+
+      crow_tpu = crow_buf.to("tpu")
+      col_tpu = col_buf.to("tpu")
+      s_batch = torch.tensor(batch_size, dtype=torch.int32, device="tpu")
+      s_crow_cols = torch.tensor(crow_cols, dtype=torch.int32, device="tpu")
+      s_nnz = torch.tensor(nnz_per_batch, dtype=torch.int32, device="tpu")
+      torch.accelerator.synchronize()
+      misses_before = torch.tpu._get_cache_misses()
+      hits_before = torch.tpu._get_cache_hits()
+      with execution_mode.set_eager_mode(
+          execution_mode.EagerMode.DEFER_AND_FUSE
+      ):
+        crow_dyn = torch.ops.tpu._set_dimension_logical_size(
+            torch.ops.tpu._set_dimension_logical_size(crow_tpu, 0, s_batch),
+            1,
+            s_crow_cols,
+        )
+        col_dyn = torch.ops.tpu._set_dimension_logical_size(
+            torch.ops.tpu._set_dimension_logical_size(col_tpu, 0, s_batch),
+            1,
+            s_nnz,
+        )
+        res = fn(crow_dyn, col_dyn)
+      actual = res.cpu()
+      if idx > 0:
+        self.assertEqual(torch.tpu._get_cache_misses() - misses_before, 0)
+        self.assertGreaterEqual(torch.tpu._get_cache_hits() - hits_before, 1)
+      expected = fn(crow_cpu, col_cpu)
+      self.assert_close(
+          golden_result=expected,
+          torch_tpu_result=actual.flatten()[: expected.numel()].reshape(
+              expected.shape
+          ),
+      )
+
+    # Dynamic crow with upper bound 2 ([?<=2], covering the nrows <= 1
+    # BuildCsrRowIndicesShlo fast path) must still zero col at runtime size 1.
+    crow_ub2_phys = torch.zeros((2,), dtype=torch.int64)
+    col_ub2_phys = torch.zeros((4,), dtype=torch.int64)
+    for idx, (crow_vals, col_vals) in enumerate(
+        (([0, 2], [3, 1]), ([0], [3, 1]))
+    ):
+      crow_cpu = torch.tensor(crow_vals, dtype=torch.int64)
+      col_cpu = torch.tensor(col_vals, dtype=torch.int64)
+      crow_buf = crow_ub2_phys.clone()
+      col_buf = col_ub2_phys.clone()
+      crow_buf[: crow_cpu.numel()] = crow_cpu
+      col_buf[: col_cpu.numel()] = col_cpu
+      crow_tpu = crow_buf.to("tpu")
+      col_tpu = col_buf.to("tpu")
+      s_crow = torch.tensor(crow_cpu.numel(), dtype=torch.int32, device="tpu")
+      s_col = torch.tensor(col_cpu.numel(), dtype=torch.int32, device="tpu")
+      torch.accelerator.synchronize()
+      misses_before = torch.tpu._get_cache_misses()
+      hits_before = torch.tpu._get_cache_hits()
+      with execution_mode.set_eager_mode(
+          execution_mode.EagerMode.DEFER_AND_FUSE
+      ):
+        res = fn(
+            torch.ops.tpu._set_dimension_logical_size(crow_tpu, 0, s_crow),
+            torch.ops.tpu._set_dimension_logical_size(col_tpu, 0, s_col),
+        )
+      actual = res.cpu()
+      if idx > 0:
+        self.assertEqual(torch.tpu._get_cache_misses() - misses_before, 0)
+        self.assertGreaterEqual(torch.tpu._get_cache_hits() - hits_before, 1)
+      expected = fn(crow_cpu, col_cpu)
+      self.assert_close(
+          golden_result=expected,
+          torch_tpu_result=actual.flatten()[: expected.numel()].reshape(
+              expected.shape
+          ),
+      )
+
   @parameterized.named_parameters(
       ("bfloat16", torch.bfloat16, 256.0, 384.0),
       ("float16", torch.float16, 2048.0, 2176.0),
@@ -14252,6 +14950,74 @@ class OpsUnitTest(TorchTpuVsCpuTestBase):
     self.assertIn("stablehlo.scatter", mlir_text)
     self.assertIn("update_window_dims = [1]", mlir_text)
     self.assertNotIn("update_window_dims = []", mlir_text)
+
+  @parameterized.named_parameters(
+      ("rank1", (5,)),
+      ("rank2", (5, 3)),
+  )
+  def test_scatter_add_expanded_size_one_index(self, index_shape):
+    out_shape = (6,) + index_shape[1:]
+    out_cpu = torch.zeros(out_shape, dtype=torch.float32)
+    src_cpu = torch.arange(
+        torch.Size(index_shape).numel(), dtype=torch.float32
+    ).reshape(index_shape)
+    ids_cpu = torch.tensor([2], dtype=torch.int64)
+    index_cpu = ids_cpu.reshape((1,) * len(index_shape)).expand(index_shape)
+    expected = out_cpu.scatter_add(0, index_cpu, src_cpu)
+
+    out_tpu = out_cpu.to("tpu")
+    src_tpu = src_cpu.to("tpu")
+    ids_tpu = ids_cpu.to("tpu")
+    shape_tensors = [
+        torch.tensor(dim_size, dtype=torch.int32, device="tpu")
+        for dim_size in index_shape
+    ]
+    torch.accelerator.synchronize()
+    with execution_mode.set_eager_mode(execution_mode.EagerMode.DEFER_AND_FUSE):
+      index_tpu = torch.ops.tpu._dynamic_broadcast(
+          ids_tpu,
+          shape_tensors,
+          [0],
+          list(index_shape),
+          [False] * len(index_shape),
+      )
+      actual = out_tpu.scatter_add(0, index_tpu, src_tpu)
+    self.assert_close(golden_result=expected, torch_tpu_result=actual.cpu())
+
+  def test_scatter_add_dynamic_row_broadcast_index_fallback(self):
+    out_cpu = torch.zeros((6, 3), dtype=torch.float32)
+    src_cpu = torch.arange(15, dtype=torch.float32).reshape(5, 3)
+    ids_cpu = torch.tensor([0, 2, 2, 1, 0], dtype=torch.int64)
+    expected = out_cpu.scatter_add(
+        0, ids_cpu.unsqueeze(1).expand(5, 3), src_cpu
+    )
+
+    out_tpu = out_cpu.to("tpu")
+    src_tpu = src_cpu.to("tpu")
+    ids_tpu = ids_cpu.to("tpu")
+    dynamism.mark_dynamic(ids_tpu, dimension=0, lower_bound=2, upper_bound=5)
+    shape_tensors = [
+        torch.tensor(5, dtype=torch.int32, device="tpu"),
+        torch.tensor(3, dtype=torch.int32, device="tpu"),
+    ]
+    torch.accelerator.synchronize()
+    with execution_mode.set_eager_mode(execution_mode.EagerMode.DEFER_AND_FUSE):
+      index_tpu = torch.ops.tpu._dynamic_broadcast(
+          ids_tpu, shape_tensors, [0], [5, 3], [False, False]
+      )
+      actual = out_tpu.scatter_add(0, index_tpu, src_tpu)
+    mlir_text = tpu_torch_compile.serialize_mlir_text(
+        tpu_torch_compile.build_mlir(
+            [actual],
+            [out_tpu, ids_tpu, src_tpu, *shape_tensors],
+            use_stablehlo_bounds=True,
+        )
+    )
+    self.assertIn("tensor<?xi64, #stablehlo.bounds<5>>", mlir_text)
+    self.assertIn("stablehlo.broadcast_in_dim", mlir_text)
+    self.assertIn("stablehlo.scatter", mlir_text)
+    self.assertNotIn("update_window_dims = [1]", mlir_text)
+    self.assert_close(golden_result=expected, torch_tpu_result=actual.cpu())
 
   def test_index_add_default_alpha_build_mlir(self) -> None:
     """Verifies index_add with alpha=1 traces without the alpha multiply."""
@@ -22047,6 +22813,598 @@ class OpsUnitTest(TorchTpuVsCpuTestBase):
     base_tpu = torch.zeros((1, 1, 8), dtype=torch.float32, device="tpu")
     op(x_cpu.to("tpu"), (1, 1), out=base_tpu[:, :, 1:7])
     utils.assert_close(base_tpu.cpu(), base_cpu)
+
+  @parameterized.named_parameters(
+      ("linspace", torch.linspace, {}),
+      ("logspace", torch.logspace, {"base": 2.0}),
+  )
+  def test_range_out_narrow_view(self, op, extra_kwargs):
+    def run(device):
+      base = torch.zeros(2, 3, dtype=torch.float32, device=device)
+      out = base.narrow(1, 1, 2)
+      ret = op(0, 3, steps=4, out=out, **extra_kwargs)
+      self.assertIs(ret, out)
+      self.assertEqual(ret.shape, (2, 2))
+      return base, ret
+
+    self.assert_close_tpu_vs_cpu(run, check_value=CheckValueMode.STRICT)
+
+  @parameterized.named_parameters(
+      ("linspace", torch.linspace, {}),
+      ("logspace", torch.logspace, {"base": 2.0}),
+  )
+  def test_range_out_reshape_2d(self, op, extra_kwargs):
+    def run(device):
+      out = torch.empty(2, 3, dtype=torch.float32, device=device)
+      ret = op(0, 5, steps=6, out=out, **extra_kwargs)
+      self.assertIs(ret, out)
+      self.assertEqual(ret.shape, (2, 3))
+      return ret
+
+    self.assert_close_tpu_vs_cpu(run, check_value=CheckValueMode.STRICT)
+
+  @parameterized.named_parameters(
+      ("linspace", torch.linspace, {}),
+      ("logspace", torch.logspace, {"base": 2.0}),
+  )
+  def test_range_out_permuted_3d(self, op, extra_kwargs):
+    def run(device):
+      base = torch.zeros(3, 3, 10, dtype=torch.float32, device=device)
+      out = base.permute(2, 0, 1)
+      ret = op(0, 4, steps=90, out=out, **extra_kwargs)
+      self.assertIs(ret, out)
+      self.assertEqual(ret.shape, (10, 3, 3))
+      return base, ret
+
+    self.assert_close_tpu_vs_cpu(run)
+
+  @parameterized.named_parameters(
+      ("linspace", torch.linspace, {}),
+      ("logspace", torch.logspace, {"base": 2.0}),
+  )
+  def test_range_out_strided_1d(self, op, extra_kwargs):
+    def run(device):
+      base = torch.zeros(6, dtype=torch.float32, device=device)
+      out = base[::2]
+      ret = op(0, 2, steps=3, out=out, **extra_kwargs)
+      self.assertIs(ret, out)
+      return base, ret
+
+    self.assert_close_tpu_vs_cpu(run, check_value=CheckValueMode.STRICT)
+
+  @parameterized.named_parameters(
+      ("linspace", torch.linspace, {}),
+      ("logspace", torch.logspace, {"base": 2.0}),
+  )
+  def test_range_out_scalar(self, op, extra_kwargs):
+    def run(device):
+      out_scalar = torch.empty((), dtype=torch.float32, device=device)
+      ret_scalar = op(3, 5, steps=1, out=out_scalar, **extra_kwargs)
+      self.assertIs(ret_scalar, out_scalar)
+      self.assertEqual(ret_scalar.shape, ())
+      return ret_scalar
+
+    self.assert_close_tpu_vs_cpu(run, check_value=CheckValueMode.STRICT)
+
+  @parameterized.named_parameters(
+      ("linspace", torch.linspace, {}),
+      ("logspace", torch.logspace, {"base": 2.0}),
+  )
+  def test_range_out_empty(self, op, extra_kwargs):
+    def run(device):
+      out_empty_2d = torch.empty(0, 3, dtype=torch.float32, device=device)
+      ret_empty_2d = op(0, 2, steps=0, out=out_empty_2d, **extra_kwargs)
+      self.assertIs(ret_empty_2d, out_empty_2d)
+      self.assertEqual(ret_empty_2d.shape, (0, 3))
+
+      out_resized_empty = torch.ones(4, dtype=torch.float32, device=device)
+      ret_resized_empty = op(
+          0, 2, steps=0, out=out_resized_empty, **extra_kwargs
+      )
+      self.assertIs(ret_resized_empty, out_resized_empty)
+      self.assertEqual(ret_resized_empty.shape, (0,))
+      return ret_empty_2d, ret_resized_empty
+
+    self.assert_close_tpu_vs_cpu(run, check_value=CheckValueMode.STRICT)
+
+  @parameterized.named_parameters(
+      ("float32_decades", 0, 3, 4, 10.0, torch.float32),
+      ("float32_descending", 1, 0, 2, 10.0, torch.float32),
+      ("int32_large_powers", 0, 9, 10, 10.0, torch.int32),
+      ("int64_large_powers", 0, 11, 12, 10.0, torch.int64),
+      ("int64_base3_powers", 0, 18, 19, 3.0, torch.int64),
+      ("int64_neg_base", -1, 3, 5, -2.0, torch.int64),
+      ("int8_neg_base", -1, 3, 5, -2.0, torch.int8),
+      ("step1_int32", 0.5, 2.0, 1, 10.0, torch.int32),
+      ("step1_int64", 0.5, 2.0, 1, 10.0, torch.int64),
+      ("step1_bool", -1.0, 1.0, 1, 10.0, torch.bool),
+  )
+  def test_logspace_exact_powers(self, start, end, steps, base, dtype):
+    def test_fn(device):
+      return torch.logspace(
+          start, end, steps=steps, base=base, dtype=dtype, device=device
+      )
+
+    self.assert_close_tpu_vs_cpu(test_fn, check_value=CheckValueMode.STRICT)
+
+  @parameterized.named_parameters(
+      ("int64_10_to_18", 0, 18, 19, 10.0, 1e-11),
+      ("int64_3_to_30", 0, 30, 31, 3.0, 1e-8),
+  )
+  def test_logspace_large_int64_powers(self, start, end, steps, base, rtol):
+    # Beyond ~2^40, TPU X64 double-float (48-bit significand) Pow diverges from
+    # CPU 53-bit IEEE f64 by up to ~1e-9 relative error.
+    def test_fn(device):
+      return torch.logspace(
+          start, end, steps=steps, base=base, dtype=torch.int64, device=device
+      )
+
+    self.assert_close_tpu_vs_cpu(test_fn, rtol=rtol, atol=1)
+
+  @parameterized.named_parameters(
+      ("neg_base_f64", -1, 1, 3, -2.0, torch.float64),
+      ("neg_base_f32", -1, 1, 3, -2.0, torch.float32),
+      ("neg_base_frac_f64", -0.5, 0.5, 3, -2.0, torch.float64),
+      ("neg_base_frac_f32", -0.5, 0.5, 3, -2.0, torch.float32),
+      ("zero_base_f64", -1, 1, 3, 0.0, torch.float64),
+      ("zero_base_f32", -1, 1, 3, 0.0, torch.float32),
+      ("neg_zero_base_f64", -1, 1, 3, -0.0, torch.float64),
+      ("neg_zero_base_f32", -1, 1, 3, -0.0, torch.float32),
+      ("neg_zero_base_odd_exp_f64", 1, 3, 2, -0.0, torch.float64),
+      ("neg_zero_base_odd_exp_f32", 1, 3, 2, -0.0, torch.float32),
+      ("nan_base_exp_zero_f64", -1, 1, 3, float("nan"), torch.float64),
+      ("inf_base_exp_zero_f64", -1, 1, 3, float("inf"), torch.float64),
+      ("inf_base_exp_zero_f32", -1, 1, 3, float("inf"), torch.float32),
+      ("neg_inf_base_neg_odd_f64", -1, 1, 3, float("-inf"), torch.float64),
+      ("neg_inf_base_neg_odd_f32", -1, 1, 3, float("-inf"), torch.float32),
+      (
+          "one_base_pos_inf_exp_f64",
+          float("inf"),
+          float("inf"),
+          2,
+          1.0,
+          torch.float64,
+      ),
+      (
+          "one_base_pos_inf_exp_f32",
+          float("inf"),
+          float("inf"),
+          2,
+          1.0,
+          torch.float32,
+      ),
+      (
+          "one_base_neg_inf_exp_f64",
+          float("-inf"),
+          float("-inf"),
+          2,
+          1.0,
+          torch.float64,
+      ),
+      (
+          "one_base_neg_inf_exp_f32",
+          float("-inf"),
+          float("-inf"),
+          2,
+          1.0,
+          torch.float32,
+      ),
+      (
+          "one_base_nan_exp_f64",
+          float("nan"),
+          float("nan"),
+          2,
+          1.0,
+          torch.float64,
+      ),
+      (
+          "one_base_nan_exp_f32",
+          float("nan"),
+          float("nan"),
+          2,
+          1.0,
+          torch.float32,
+      ),
+  )
+  def test_logspace_special_base_values(self, start, end, steps, base, dtype):
+    def test_fn(device):
+      res = torch.logspace(
+          start, end, steps=steps, base=base, dtype=dtype, device=device
+      )
+      # IEEE 754 does not specify NaN signbits; verify signbit for all non-NaNs
+      # (including -0.0 and -inf).
+      non_nan_signbit = torch.where(torch.isnan(res), False, torch.signbit(res))
+      return res, non_nan_signbit
+
+    self.assert_close_tpu_vs_cpu(test_fn, check_value=CheckValueMode.STRICT)
+
+  @parameterized.named_parameters(
+      ("float32_pos_then_neg", torch.float32, 0.0, -0.0),
+      ("float32_neg_then_pos", torch.float32, -0.0, 0.0),
+      ("float64_pos_then_neg", torch.float64, 0.0, -0.0),
+      ("float64_neg_then_pos", torch.float64, -0.0, 0.0),
+  )
+  def test_logspace_signed_zero_base_cache_isolation(
+      self, dtype, first_base, second_base
+  ):
+    # Run base=+0.0 and base=-0.0 back-to-back on the same thread so
+    # MakeBuffer's thread-local scalar cache cannot mask -0.0/+0.0 conflation
+    # across shards.
+    def test_fn(device):
+      first = torch.logspace(
+          -1, 1, 3, base=first_base, dtype=dtype, device=device
+      )
+      second = torch.logspace(
+          -1, 1, 3, base=second_base, dtype=dtype, device=device
+      )
+      return first, torch.signbit(first), second, torch.signbit(second)
+
+    self.assert_close_tpu_vs_cpu(test_fn, check_value=CheckValueMode.STRICT)
+
+  def test_logspace_neg_one_base_inf_interior_exponents(self):
+    # Overflowing float32 interpolation steps produce +inf/-inf exponents at
+    # interior indices on both CPU and TPU, where (-1.0)**(+/-inf) == 1.0.
+    # (TPU DF64 float64 shares float32's exponent range, so 1e308 bounds
+    # overflow inputs to +/-inf before subtraction.)
+    def test_interior(device):
+      return torch.logspace(
+          -3e38, 3e38, steps=4, base=-1.0, dtype=torch.float32, device=device
+      )[1:-1]
+
+    self.assert_close_tpu_vs_cpu(
+        test_interior, check_value=CheckValueMode.STRICT
+    )
+
+  @parameterized.named_parameters(
+      ("float32_pos_inf", torch.float32, float("inf")),
+      ("float32_neg_inf", torch.float32, float("-inf")),
+      ("float64_pos_inf", torch.float64, float("inf")),
+      ("float64_neg_inf", torch.float64, float("-inf")),
+  )
+  def test_logspace_neg_one_base_inf_exponents(self, dtype, exp_bound):
+    # At index -1 with non-finite start == end, CPU produces NaN (end - NaN*0)
+    # while TPU preserves `end` via `is_last`; verify (-1.0)**(+/-inf) == 1.0
+    # directly on TPU for both float32 and float64.
+    actual = torch.logspace(
+        exp_bound, exp_bound, steps=2, base=-1.0, dtype=dtype, device="tpu"
+    )
+    self.assert_close(
+        golden_result=torch.tensor(1.0, dtype=dtype),
+        torch_tpu_result=actual[1].cpu(),
+        check_value=CheckValueMode.STRICT,
+    )
+
+  @parameterized.named_parameters(
+      ("int32_above_f32_mantissa", 2**24 + 1, torch.int32),
+      ("int32_max", 2**31 - 1, torch.int32),
+      ("int32_min", -(2**31), torch.int32),
+      ("int64_above_f32_mantissa", 2**24 + 1, torch.int64),
+      ("int64_above_f64_mantissa", 2**53 + 1, torch.int64),
+      ("int64_max", 2**63 - 1, torch.int64),
+      ("int64_min", -(2**63), torch.int64),
+      ("uint32_above_f32_mantissa", 2**24 + 1, torch.uint32),
+      ("uint32_max", 2**32 - 1, torch.uint32),
+      ("uint64_above_f32_mantissa", 2**24 + 1, torch.uint64),
+      ("uint64_above_f64_mantissa", 2**53 + 1, torch.uint64),
+      ("uint64_max", 2**64 - 1, torch.uint64),
+  )
+  def test_linspace_step1_large_integer_bounds(self, start, dtype):
+    self.assert_close_tpu_vs_cpu(
+        lambda device: torch.linspace(
+            start, 0, steps=1, dtype=dtype, device=device
+        ),
+        check_value=CheckValueMode.STRICT,
+    )
+
+  @parameterized.named_parameters(
+      ("bool_subnormal_underflow", -50.0, 0.0, 10.0, torch.bool),
+      ("float32_base_one_huge_exp", 1e100, 0.0, 1.0, torch.float32),
+      ("int64_2_pow_50", 50.0, 0.0, 2.0, torch.int64),
+      ("uint64_2_pow_50", 50.0, 0.0, 2.0, torch.uint64),
+  )
+  def test_logspace_step1_host_pow_edge_cases(self, start, end, base, dtype):
+    self.assert_close_tpu_vs_cpu(
+        lambda device: torch.logspace(
+            start, end, steps=1, base=base, dtype=dtype, device=device
+        ),
+        check_value=CheckValueMode.STRICT,
+    )
+
+  @parameterized.named_parameters(
+      ("pos_zero_imag_f32", 1.0 + 0.0j, 10.0, torch.float32),
+      ("neg_zero_imag_f32", complex(1.0, -0.0), 10.0, torch.float32),
+      ("pos_zero_imag_f64", 1.0 + 0.0j, 10.0, torch.float64),
+      ("neg_zero_imag_i64", complex(3.0, -0.0), 2.0, torch.int64),
+  )
+  def test_logspace_step1_complex_zero_imag_real_out(self, start, base, dtype):
+    self.assert_close_tpu_vs_cpu(
+        lambda device: torch.logspace(
+            start,
+            2.0,
+            steps=1,
+            base=base,
+            out=torch.empty(1, dtype=dtype, device=device),
+        ),
+        check_value=CheckValueMode.STRICT,
+    )
+
+  @parameterized.named_parameters(
+      (
+          "logspace_c128_complex_bounds_step1",
+          "logspace",
+          1.1 + 0.3j,
+          2.3 - 0.7j,
+          1,
+          3.0,
+          torch.complex128,
+          1e-12,
+          1e-15,
+      ),
+      (
+          "logspace_c128_complex_bounds_step2",
+          "logspace",
+          1.1 + 0.3j,
+          2.3 - 0.7j,
+          2,
+          3.0,
+          torch.complex128,
+          1e-12,
+          1e-15,
+      ),
+      (
+          "logspace_c128_complex_bounds_step7",
+          "logspace",
+          1.1 + 0.3j,
+          2.3 - 0.7j,
+          7,
+          3.0,
+          torch.complex128,
+          1e-12,
+          1e-15,
+      ),
+      (
+          "logspace_c128_real_bounds_step7",
+          "logspace",
+          1.1,
+          2.3,
+          7,
+          10.0,
+          torch.complex128,
+          1e-12,
+          1e-15,
+      ),
+      (
+          "linspace_c128_complex_bounds_step7",
+          "linspace",
+          1.1 + 0.3j,
+          2.3 - 0.7j,
+          7,
+          None,
+          torch.complex128,
+          1e-12,
+          1e-15,
+      ),
+      (
+          "logspace_c64_step1_complex_bound",
+          "logspace",
+          16.0 + 2.0**-20 + 0.5j,
+          0.0,
+          1,
+          10.0,
+          torch.complex64,
+          None,
+          None,
+      ),
+  )
+  def test_range_high_precision_complex(
+      self, op_name, start, end, steps, base, dtype, rtol, atol
+  ):
+    def test_fn(device):
+      if op_name == "logspace":
+        return torch.logspace(
+            start, end, steps=steps, base=base, dtype=dtype, device=device
+        )
+      return torch.linspace(start, end, steps=steps, dtype=dtype, device=device)
+
+    kwargs = {}
+    if rtol is not None:
+      kwargs["rtol"] = rtol
+      kwargs["atol"] = atol
+    self.assert_close_tpu_vs_cpu(test_fn, **kwargs)
+
+  @parameterized.named_parameters(
+      ("linspace_f8_e4m3_s0", torch.linspace, torch.float8_e4m3fn, 0),
+      ("linspace_f8_e4m3_s1", torch.linspace, torch.float8_e4m3fn, 1),
+      ("linspace_f8_e5m2_s0", torch.linspace, torch.float8_e5m2, 0),
+      ("linspace_f8_e5m2_s1", torch.linspace, torch.float8_e5m2, 1),
+      ("logspace_f8_e4m3_s0", torch.logspace, torch.float8_e4m3fn, 0),
+      ("logspace_f8_e4m3_s1", torch.logspace, torch.float8_e4m3fn, 1),
+      ("logspace_f8_e5m2_s0", torch.logspace, torch.float8_e5m2, 0),
+      ("logspace_f8_e5m2_s1", torch.logspace, torch.float8_e5m2, 1),
+      ("linspace_f4_s0", torch.linspace, torch.float4_e2m1fn_x2, 0),
+      ("logspace_f4_s0", torch.logspace, torch.float4_e2m1fn_x2, 0),
+      ("linspace_uint16_s0", torch.linspace, torch.uint16, 0),
+      ("linspace_uint16_s1", torch.linspace, torch.uint16, 1),
+      ("logspace_uint16_s0", torch.logspace, torch.uint16, 0),
+      ("logspace_uint16_s1", torch.logspace, torch.uint16, 1),
+  )
+  def test_range_small_steps_special_dtypes(self, op, dtype, steps):
+    def test_fn(device):
+      res = op(1, 3, steps=steps, dtype=dtype, device=device)
+      if dtype == torch.float4_e2m1fn_x2:
+        out_2d = torch.empty(0, 3, dtype=dtype, device=device)
+        ret_2d = op(1, 3, steps=0, out=out_2d)
+        self.assertIs(ret_2d, out_2d)
+        self.assertEqual(ret_2d.shape, (0, 3))
+        return res.view(torch.uint8), ret_2d.view(torch.uint8)
+      if dtype in (torch.float8_e4m3fn, torch.float8_e5m2):
+        return res.to(torch.float32)
+      return res
+
+    self.assert_close_tpu_vs_cpu(test_fn, check_value=CheckValueMode.STRICT)
+
+  @parameterized.named_parameters(
+      (
+          "linspace_int32_step1_unused_end",
+          "linspace",
+          0,
+          1e10,
+          1,
+          None,
+          torch.int32,
+      ),
+      (
+          "logspace_int32_step1_unused_end",
+          "logspace",
+          0,
+          1e10,
+          1,
+          10.0,
+          torch.int32,
+      ),
+      (
+          "linspace_f32_step0_unused_huge_start",
+          "linspace",
+          1e300,
+          0,
+          0,
+          None,
+          torch.float32,
+      ),
+      (
+          "logspace_f32_step0_unused_huge_start",
+          "logspace",
+          1e300,
+          0,
+          0,
+          10.0,
+          torch.float32,
+      ),
+      (
+          "linspace_c64_step0_unused_huge_complex",
+          "linspace",
+          1e300 + 0j,
+          0,
+          0,
+          None,
+          torch.complex64,
+      ),
+      (
+          "logspace_c64_step0_unused_huge_complex",
+          "logspace",
+          1e300 + 0j,
+          0,
+          0,
+          10.0,
+          torch.complex64,
+      ),
+      (
+          "linspace_f8_e4m3_step1",
+          "linspace",
+          1.5,
+          2.5,
+          1,
+          None,
+          torch.float8_e4m3fn,
+      ),
+      (
+          "linspace_f8_e5m2_step1",
+          "linspace",
+          1.5,
+          2.5,
+          1,
+          None,
+          torch.float8_e5m2,
+      ),
+      (
+          "logspace_f8_e4m3_step1",
+          "logspace",
+          1.0,
+          2.0,
+          1,
+          2.0,
+          torch.float8_e4m3fn,
+      ),
+      (
+          "logspace_f8_e5m2_step1",
+          "logspace",
+          1.0,
+          2.0,
+          1,
+          2.0,
+          torch.float8_e5m2,
+      ),
+  )
+  def test_range_compiled_small_steps_unused_bounds_and_fp8(
+      self, op_name, start, end, steps, base, dtype
+  ):
+    torch.compiler.reset()
+
+    def make_range(device):
+      if op_name == "logspace":
+        res = torch.logspace(
+            start, end, steps=steps, base=base, dtype=dtype, device=device
+        )
+      else:
+        res = torch.linspace(
+            start, end, steps=steps, dtype=dtype, device=device
+        )
+      if dtype in (torch.float8_e4m3fn, torch.float8_e5m2):
+        return res.to(torch.float32)
+      return res
+
+    def test_fn(device):
+      if device == "cpu":
+        return make_range("cpu")
+      compiled = torch.compile(
+          lambda: make_range(device), backend="tpu", fullgraph=True
+      )
+      return compiled()
+
+    self.assert_close_tpu_vs_cpu(test_fn, check_value=CheckValueMode.STRICT)
+
+  @parameterized.named_parameters(
+      ("logspace_f32_step1_unused_complex_end", "logspace", 0, 1 + 1j, 1, 10.0),
+      (
+          "linspace_f32_step0_unused_complex_bounds",
+          "linspace",
+          1e300 + 0j,
+          0,
+          0,
+          None,
+      ),
+      (
+          "logspace_f32_step0_unused_complex_bounds",
+          "logspace",
+          1e300 + 0j,
+          0,
+          0,
+          10.0,
+      ),
+  )
+  def test_range_fx_compile_out_unused_complex_bounds(
+      self, op_name, start, end, steps, base
+  ):
+    def make_out(device):
+      out = torch.empty(steps, dtype=torch.float32, device=device)
+      if op_name == "logspace":
+        return torch.logspace(start, end, steps=steps, base=base, out=out)
+      return torch.linspace(start, end, steps=steps, out=out)
+
+    self.assert_close_tpu_vs_cpu(make_out, check_value=CheckValueMode.STRICT)
+
+    out_tpu = torch.empty(steps, dtype=torch.float32, device="tpu")
+    with execution_mode.set_eager_mode(
+        execution_mode.EagerMode._INTERNAL_COMPILE_FX_GRAPH
+    ):
+      if op_name == "logspace":
+        torch.logspace(start, end, steps=steps, base=base, out=out_tpu)
+      else:
+        torch.linspace(start, end, steps=steps, out=out_tpu)
+    mlir_text = tpu_torch_compile.serialize_mlir_text(
+        tpu_torch_compile.build_mlir([out_tpu], [])
+    )
+    self.assertTrue(mlir_text)
 
 
 class OpsCustomOpUnitTest(TorchTpuVsCpuTestBase):

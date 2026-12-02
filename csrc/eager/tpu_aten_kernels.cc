@@ -71,6 +71,7 @@
 #include "csrc/ops/clamp/clamp_aten_kernels.h"
 #include "csrc/ops/col2im/col2im_aten_kernels.h"
 #include "csrc/ops/constant_pad/constant_pad_aten_kernels.h"
+#include "csrc/ops/convert_indices/convert_indices_aten_kernels.h"
 #include "csrc/ops/convolution/convolution_aten_kernels.h"
 #include "csrc/ops/copy_from/copy_from_aten_kernels.h"
 #include "csrc/ops/count_nonzero/count_nonzero_aten_kernels.h"
@@ -488,6 +489,10 @@ TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
   ImplStable<OpName::kComplexOut>(m, AtenComplexOut);
   ImplStable<OpName::kConjPhysicalOut>(m, AtenConjPhysicalOut);
   ImplStable<OpName::kConstantPadNd>(m, AtenConstantPadNd);
+  ImplStable<OpName::kConvertIndicesFromCooToCsrOut>(
+      m, AtenConvertIndicesFromCooToCsrOut);
+  ImplStable<OpName::kConvertIndicesFromCsrToCooOut>(
+      m, AtenConvertIndicesFromCsrToCooOut);
   ImplStable<OpName::kConvolution>(m, AtenConvolution);
   ImplStable<OpName::kConvolutionBackward>(m, AtenConvolutionBackward);
   ImplStable<OpName::kConvolutionOut>(m, AtenConvolutionOut);
@@ -863,6 +868,7 @@ TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
   ImplStable<OpName::kLogitBackwardGradInput>(m, AtenLogitBackwardGradInput);
   ImplStable<OpName::kLogitOut>(m, AtenLogitOut);
   ImplStable<OpName::kLogit_>(m, AtenLogit_);
+  ImplStable<OpName::kLogspaceOut>(m, AtenLogspaceOut);
   ImplStable<OpName::kLshiftScalar>(m, AtenLshiftScalar);
   ImplStable<OpName::kLshiftTensor>(m, AtenLshiftTensor);
   ImplStable<OpName::kLstmInput>(m, AtenLstmInput);
