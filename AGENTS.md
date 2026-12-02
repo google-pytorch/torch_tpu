@@ -81,6 +81,12 @@ directory layout check). In addition, follow these conventions:
     possible, split a large change into a series of pull requests.
 *   **Minimalism (No Speculative Bloat)**: Solve only what was asked with the
     smallest clear diff. Reuse and extend existing code when possible.
+*   **Make Intent Clear (Comments & TODOs)**: Make the intent of non-obvious
+    code clear. Whenever code or an omission might look suspicious or
+    inconsistent to a reader (e.g., skipping a check, omitting an option that
+    similar call sites pass, or guarding a condition with subtle invariants),
+    add a brief comment explaining why. If it is temporary and needs to change
+    later, add a `TODO` explaining what should change and what blocks it.
 *   **Format Before Pushing**: Run `nox -s format` before every push, and make
     sure `nox -s lint` passes.
 *   **Error Messages**: When adding or modifying user-facing or internal
