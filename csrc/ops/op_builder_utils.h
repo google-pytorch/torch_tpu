@@ -209,6 +209,15 @@ mlir::MlirOp RestoreDynamicDimSizes(
     mlir::MlirOp operand,
     absl::Span<const std::optional<mlir::MlirOp>> runtime_sizes);
 
+// Slices `input` with static `start_indices`, `limit_indices`, and `strides`,
+// preserving bounded dynamism. When `input` has a static shape, calls
+// `mlir::stablehlo::Slice` directly; otherwise runs `Slice` at static upper
+// bounds and restores bounded dimension sizes from `out_runtime_sizes`.
+mlir::MlirOp Slice(
+    mlir::MlirOp input, absl::Span<const int64_t> start_indices,
+    absl::Span<const int64_t> limit_indices, absl::Span<const int64_t> strides,
+    absl::Span<const std::optional<mlir::MlirOp>> out_runtime_sizes);
+
 // Replaces elements of static `input` at indices >= `runtime_sizes[dim]`
 // with `fill_value` across every non-nullopt dimension in `runtime_sizes`.
 // `fill_value` may be a scalar tensor or match the shape of `input`.

@@ -19,6 +19,7 @@
 #include <cstdint>
 #include <limits>
 #include <numeric>
+#include <optional>
 #include <string_view>
 #include <tuple>
 #include <utility>
@@ -35,9 +36,6 @@
 #include "ATen/ops/empty.h"
 #include "ATen/ops/empty_like.h"
 #include "ATen/ops/eq.h"
-#include "ATen/ops/eye.h"
-#include "ATen/ops/tril.h"
-#include "ATen/ops/triu.h"
 #include "ATen/ops/where.h"
 #include "absl/algorithm/container.h"
 #include "absl/log/absl_check.h"
@@ -72,6 +70,7 @@
 #include "stablehlo/integrations/cpp/builder/AttrTypeBuilderUtil.h"
 #include "stablehlo/integrations/cpp/builder/MlirBuilder.h"
 #include "stablehlo/integrations/cpp/builder/StablehloBuilder.h"
+#include "stablehlo/transforms/StablehloBroadcastLowering.h"
 #include "torch/headeronly/core/ScalarType.h"
 
 namespace torch_tpu {
@@ -505,6 +504,112 @@ absl::Status ApplyPivotsInPlace(at::Tensor& tensor, const at::Tensor& pivots,
                            .op_param_cache_keys = std::move(cache_keys)});
 }
 
+struct LuSliceRuntimeSizes {
+  std::vector<std::optional<mlir::MlirOp>> l_sizes;
+  std::vector<std::optional<mlir::MlirOp>> u_sizes;
+};
+
+LuSliceRuntimeSizes BuildLuSliceRuntimeSizes(mlir::MlirOp lu_op,
+                                             const Dimensions& shape) {
+  const mlir::RankedTensorType lu_type = GetTensorTypeOrDie(lu_op);
+  const int64_t rank = lu_type.getRank();
+  LuSliceRuntimeSizes result{std::vector<std::optional<mlir::MlirOp>>(rank),
+                             std::vector<std::optional<mlir::MlirOp>>(rank)};
+  if (lu_type.hasStaticShape()) {
+    return result;
+  }
+  for (int64_t dim = 0; dim < rank; ++dim) {
+    if (lu_type.isDynamicDim(dim)) {
+      mlir::MlirOp dim_size = mlir::stablehlo::GetDimensionSize(lu_op, dim);
+      result.l_sizes[dim] = dim_size;
+      result.u_sizes[dim] = dim_size;
+    }
+  }
+  const int64_t m_bound = shape[rank - 2];
+  const int64_t n_bound = shape[rank - 1];
+  const int64_t k_bound = std::min(m_bound, n_bound);
+  const std::optional<mlir::MlirOp>& m_runtime = result.l_sizes[rank - 2];
+  const std::optional<mlir::MlirOp>& n_runtime = result.l_sizes[rank - 1];
+  std::optional<mlir::MlirOp> k_runtime;
+  if ((m_runtime.has_value() || n_runtime.has_value()) && k_bound >= 2) {
+    mlir::MlirBuilder& builder = lu_op.getBuilder();
+    mlir::MlirOp m_op =
+        m_runtime.has_value()
+            ? *m_runtime
+            : MakeScalarConstant(builder, m_bound, mlir::ElementType::I32);
+    mlir::MlirOp n_op =
+        n_runtime.has_value()
+            ? *n_runtime
+            : MakeScalarConstant(builder, n_bound, mlir::ElementType::I32);
+    k_runtime = mlir::stablehlo::Min(m_op, n_op);
+  }
+  result.l_sizes[rank - 1] = k_runtime;
+  result.u_sizes[rank - 2] = k_runtime;
+  return result;
+}
+
+absl::StatusOr<MlirOpResults<2>> BuildLuUnpackDataShlo(mlir::MlirOp lu_op) {
+  mlir::MlirBuilder& builder = lu_op.getBuilder();
+  const mlir::RankedTensorType lu_type = GetTensorTypeOrDie(lu_op);
+  const int64_t rank = lu_type.getRank();
+  const mlir::Type i32_type = builder.getOpBuilder().getI32Type();
+  const Dimensions shape = GetStaticShape(lu_op);
+  const int64_t k_bound = std::min(shape[rank - 2], shape[rank - 1]);
+  const Indices zeros(rank, 0);
+  const Indices ones(rank, 1);
+  Indices l_limits = shape;
+  l_limits[rank - 1] = k_bound;
+  Indices u_limits = shape;
+  u_limits[rank - 2] = k_bound;
+
+  const LuSliceRuntimeSizes runtime_sizes =
+      BuildLuSliceRuntimeSizes(lu_op, shape);
+  mlir::MlirOp l_slice =
+      Slice(lu_op, zeros, l_limits, ones, runtime_sizes.l_sizes);
+  mlir::MlirOp u_slice =
+      Slice(lu_op, zeros, u_limits, ones, runtime_sizes.u_sizes);
+
+  TT_ASSIGN_OR_RETURN(mlir::MlirOp row_l, Iota(l_slice, rank - 2, i32_type));
+  TT_ASSIGN_OR_RETURN(mlir::MlirOp col_l, Iota(l_slice, rank - 1, i32_type));
+  mlir::MlirOp zero_l = MakeConstantLike(l_slice, 0);
+  mlir::MlirOp one_l = MakeConstantLike(l_slice, 1);
+  mlir::MlirOp is_strictly_lower = mlir::stablehlo::Compare(
+      row_l, col_l, mlir::stablehlo::ComparisonDirection::GT);
+  mlir::MlirOp is_diag = mlir::stablehlo::Compare(
+      row_l, col_l, mlir::stablehlo::ComparisonDirection::EQ);
+  mlir::MlirOp l_strict =
+      mlir::stablehlo::Select(is_strictly_lower, l_slice, zero_l);
+  mlir::MlirOp l_out = mlir::stablehlo::Select(is_diag, one_l, l_strict);
+
+  TT_ASSIGN_OR_RETURN(mlir::MlirOp row_u, Iota(u_slice, rank - 2, i32_type));
+  TT_ASSIGN_OR_RETURN(mlir::MlirOp col_u, Iota(u_slice, rank - 1, i32_type));
+  mlir::MlirOp zero_u = MakeConstantLike(u_slice, 0);
+  mlir::MlirOp is_upper = mlir::stablehlo::Compare(
+      row_u, col_u, mlir::stablehlo::ComparisonDirection::LE);
+  mlir::MlirOp u_out = mlir::stablehlo::Select(is_upper, u_slice, zero_u);
+  return MlirOpResults<2>{l_out, u_out};
+}
+
+absl::StatusOr<mlir::MlirOp> BuildLuIdentityMatrixShlo(mlir::MlirOp lu_op) {
+  mlir::MlirBuilder& builder = lu_op.getBuilder();
+  const mlir::RankedTensorType lu_type = GetTensorTypeOrDie(lu_op);
+  const int64_t rank = lu_type.getRank();
+  const mlir::Type elem_type = lu_type.getElementType();
+  const mlir::Type i32_type = builder.getOpBuilder().getI32Type();
+
+  mlir::stablehlo::Dimensions p_dims = GetDimensions(lu_op);
+  p_dims[rank - 1] = p_dims[rank - 2];
+  TT_ASSIGN_OR_RETURN(
+      mlir::MlirOp zero,
+      BroadcastIfNeeded(MakeScalarConstant(builder, 0, elem_type), p_dims));
+  mlir::MlirOp one = MakeConstantLike(zero, 1);
+  TT_ASSIGN_OR_RETURN(mlir::MlirOp rows, Iota(zero, rank - 2, i32_type));
+  TT_ASSIGN_OR_RETURN(mlir::MlirOp cols, Iota(zero, rank - 1, i32_type));
+  mlir::MlirOp is_diag = mlir::stablehlo::Compare(
+      rows, cols, mlir::stablehlo::ComparisonDirection::EQ);
+  return mlir::stablehlo::Select(is_diag, one, zero);
+}
+
 absl::Status ValidateLuUnpackInputs(const at::Tensor& lu_data,
                                     const at::Tensor& lu_pivots,
                                     bool unpack_pivots, const at::Tensor& p,
@@ -566,23 +671,30 @@ absl::Status UnpackLuData(const at::Tensor& lu_data, bool unpack_data,
   u_dims.push_back(n);
   TT_RETURN_IF_ERROR(ResizeTensorIfShapeDiffers(u, u_dims));
 
-  l.zero_();
-  u.zero_();
-  if (k > 0) {
-    l.add_(at::tril(lu_src.narrow(-1, 0, k), /*diagonal=*/-1));
-    l.add_(at::eye(m, k, lu_src.options()));
-    u.add_(at::triu(lu_src.narrow(-2, 0, k), /*diagonal=*/0));
+  if (l.numel() == 0 && u.numel() == 0) {
+    l.zero_();
+    u.zero_();
+    return absl::OkStatus();
   }
-  return absl::OkStatus();
+  TT_ASSIGN_OR_RETURN(const mlir::ElementType lu_elem_type,
+                      ConvertTo<mlir::ElementType>(lu_src.scalar_type()));
+  auto data_keys = OpParamCacheKeys::Empty();
+  TT_RETURN_IF_ERROR(data_keys.SetParam("part", "lu_data"));
+  return DispatchOpOut<1, 2>(BuildLuUnpackDataShlo, lu_src, {l, u},
+                             {.out_dtypes = {lu_elem_type, lu_elem_type},
+                              .out_dims_list = {l_dims, u_dims},
+                              .op_param_cache_keys = std::move(data_keys)});
 }
 
-absl::Status UnpackLuPivots(const at::Tensor& lu_pivots, bool unpack_pivots,
+absl::Status UnpackLuPivots(const at::Tensor& lu_data,
+                            const at::Tensor& lu_pivots, bool unpack_pivots,
                             const Dimensions& batch_dims, int64_t m,
                             at::Tensor& p) {
   if (!unpack_pivots) {
     TT_RETURN_IF_ERROR(ResizeTensorIfShapeDiffers(p, {0}));
     return absl::OkStatus();
   }
+  const at::Tensor lu_src = lu_data.is_alias_of(p) ? lu_data.clone() : lu_data;
   Dimensions p_dims = batch_dims;
   p_dims.reserve(p_dims.size() + 2);
   p_dims.push_back(m);
@@ -593,7 +705,15 @@ absl::Status UnpackLuPivots(const at::Tensor& lu_pivots, bool unpack_pivots,
   // pivots[..., i] = j means that in the i-th step of the algorithm, the i-th
   // row was swapped with the j-th row. (So j >= i).
   if (p.numel() > 0) {
-    p.copy_(at::eye(m, p.options()));
+    TT_ASSIGN_OR_RETURN(const mlir::ElementType lu_elem_type,
+                        ConvertTo<mlir::ElementType>(lu_src.scalar_type()));
+    auto eye_keys = OpParamCacheKeys::Empty();
+    TT_RETURN_IF_ERROR(eye_keys.SetParam("part", "eye"));
+    TT_RETURN_IF_ERROR(
+        DispatchOpOut<1>(BuildLuIdentityMatrixShlo, lu_src, p,
+                         {.out_dtype = lu_elem_type,
+                          .out_dims = p_dims,
+                          .op_param_cache_keys = std::move(eye_keys)}));
   }
   return ApplyPivotsInPlace(p, lu_pivots,
                             {.target = LuPivotTarget::kRows,
@@ -1010,8 +1130,8 @@ std::tuple<at::Tensor&, at::Tensor&, at::Tensor&> AtenLuUnpackOut(
 
         TT_THROW_IF_ERROR(
             UnpackLuData(lu_data, unpack_data, batch_dims, m, n, k, l, u));
-        TT_THROW_IF_ERROR(
-            UnpackLuPivots(lu_pivots, unpack_pivots, batch_dims, m, p));
+        TT_THROW_IF_ERROR(UnpackLuPivots(lu_data, lu_pivots, unpack_pivots,
+                                         batch_dims, m, p));
         return {p, l, u};
       });
 }

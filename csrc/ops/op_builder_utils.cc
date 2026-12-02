@@ -560,6 +560,29 @@ mlir::MlirOp RestoreDynamicDimSizes(
   return operand;
 }
 
+mlir::MlirOp Slice(
+    mlir::MlirOp input, absl::Span<const int64_t> start_indices,
+    absl::Span<const int64_t> limit_indices, absl::Span<const int64_t> strides,
+    absl::Span<const std::optional<mlir::MlirOp>> out_runtime_sizes) {
+  const mlir::RankedTensorType input_type = GetTensorTypeOrDie(input);
+  ABSL_CHECK_EQ(  // CRASH_OK
+      static_cast<int64_t>(out_runtime_sizes.size()), input_type.getRank())
+      << "Expected out_runtime_sizes to match input rank. This is a TorchTPU "
+         "bug.";
+  const llvm::ArrayRef<int64_t> starts(start_indices.data(),
+                                       start_indices.size());
+  const llvm::ArrayRef<int64_t> limits(limit_indices.data(),
+                                       limit_indices.size());
+  const llvm::ArrayRef<int64_t> slice_strides(strides.data(), strides.size());
+  if (input_type.hasStaticShape()) {
+    return mlir::stablehlo::Slice(input, starts, limits, slice_strides);
+  }
+  StaticAtBounds static_input = MakeStaticAtBounds(input);
+  mlir::MlirOp sliced =
+      mlir::stablehlo::Slice(static_input.op, starts, limits, slice_strides);
+  return RestoreDynamicDimSizes(sliced, out_runtime_sizes);
+}
+
 mlir::MlirOp FillPastRuntimeSizes(
     mlir::MlirOp input, mlir::MlirOp fill_value,
     absl::Span<const std::optional<mlir::MlirOp>> runtime_sizes) {

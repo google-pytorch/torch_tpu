@@ -1670,6 +1670,56 @@ TEST(RestoreDynamicDimSizes, RestoresBoundedDynamicDims) {
   EXPECT_EQ(set_size.getDimension(), 1);
 }
 
+TEST(Slice, StaticInputCallsSliceDirectly) {
+  OpBuilderUtilsBuilder op_builder_utils_builder;
+  mlir::ModuleBuilder& mb = op_builder_utils_builder.get();
+  mlir::func::FunctionBuilder fb(mb, "main");
+  mlir::MlirOp input = MakeBoundedArg(fb, {4, 6}, /*bound_dims=*/{});
+  std::vector<std::optional<mlir::MlirOp>> out_runtime_sizes(2);
+  mlir::MlirOp sliced =
+      Slice(input, /*start_indices=*/{0, 0}, /*limit_indices=*/{4, 4},
+            /*strides=*/{1, 1}, out_runtime_sizes);
+  mlir::func::Return(fb, sliced);
+  mlir::OwningOpRef<mlir::ModuleOp> module = mb.build();
+  ASSERT_TRUE(mlir::succeeded(mlir::verify(module.get())))
+      << DebugString(module.get());
+
+  EXPECT_TRUE(GetTensorTypeOrDie(sliced).hasStaticShape());
+  EXPECT_THAT(GetStaticShape(sliced), ElementsAre(4, 4));
+  EXPECT_TRUE(sliced.getValue().getDefiningOp<mlir::stablehlo::SliceOp>())
+      << DebugString(module.get());
+}
+
+TEST(Slice, BoundedDynamicInputRestoresRuntimeSizes) {
+  OpBuilderUtilsBuilder op_builder_utils_builder;
+  mlir::ModuleBuilder& mb = op_builder_utils_builder.get();
+  mlir::func::FunctionBuilder fb(mb, "main");
+  mlir::MlirOp input = MakeBoundedArg(fb, {2, 6, 4}, /*bound_dims=*/{0, 1});
+  mlir::MlirOp batch_size = mlir::stablehlo::GetDimensionSize(input, 0);
+  mlir::MlirOp row_size = mlir::stablehlo::GetDimensionSize(input, 1);
+  mlir::MlirOp col_bound = MakeScalarConstant(fb, 4, mlir::ElementType::I32);
+  mlir::MlirOp min_dim = mlir::stablehlo::Min(row_size, col_bound);
+  std::vector<std::optional<mlir::MlirOp>> out_runtime_sizes = {
+      batch_size, min_dim, std::nullopt};
+  mlir::MlirOp sliced = Slice(input, /*start_indices=*/{0, 0, 0},
+                              /*limit_indices=*/{2, 4, 4},
+                              /*strides=*/{1, 1, 1}, out_runtime_sizes);
+  mlir::func::Return(fb, sliced);
+  mlir::OwningOpRef<mlir::ModuleOp> module = mb.build();
+  ASSERT_TRUE(mlir::succeeded(mlir::verify(module.get())))
+      << DebugString(module.get());
+
+  const mlir::RankedTensorType type = GetTensorTypeOrDie(sliced);
+  EXPECT_TRUE(type.isDynamicDim(0));
+  EXPECT_TRUE(type.isDynamicDim(1));
+  EXPECT_FALSE(type.isDynamicDim(2));
+  EXPECT_THAT(GetStaticShape(sliced), ElementsAre(2, 4, 4));
+  auto set_size =
+      sliced.getValue().getDefiningOp<mlir::stablehlo::SetDimensionSizeOp>();
+  ASSERT_TRUE(set_size) << DebugString(module.get());
+  EXPECT_EQ(set_size.getDimension(), 1);
+}
+
 TEST(BuildMaybeSlice, StaticDimTruncated) {
   OpBuilderUtilsBuilder op_builder_utils_builder;
   mlir::ModuleBuilder& mb = op_builder_utils_builder.get();

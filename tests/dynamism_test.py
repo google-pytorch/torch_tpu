@@ -2295,6 +2295,29 @@ class DynamismTest(seed_test_utils.RepeatableTest):
     for a, e in zip(act2, exp2):
       utils.assert_close(a.to("cpu"), e, rtol=1e-5, atol=1e-5)
 
+  @parameterized.named_parameters(
+      dict(testcase_name="tall_m_bounded", batch=3, m=6, n=4, lu_dim=1),
+      dict(testcase_name="wide_m_bounded", batch=4, m=3, n=5, lu_dim=1),
+      dict(testcase_name="tall_n_bounded", batch=3, m=6, n=4, lu_dim=2),
+      dict(testcase_name="wide_n_bounded", batch=4, m=3, n=5, lu_dim=2),
+  )
+  def test_lu_unpack_rectangular_batched_dynamic(
+      self, batch: int, m: int, n: int, lu_dim: int
+  ) -> None:
+    # Exercises `BuildLuUnpackDataShlo`'s `k_runtime = Min(m_op, n_op)` path
+    # on both tall (`m > n`) and wide (`m < n`) rectangular inputs with either
+    # `m` or `n` bounded dynamic.
+    def fn(lu: torch.Tensor, pivots: torch.Tensor):
+      _, l, u = torch.lu_unpack(lu, pivots, unpack_pivots=False)
+      return l, u
+
+    def mark_dynamic(lu: torch.Tensor, unused_pivots: torch.Tensor) -> None:
+      dynamism.mark_dynamic(lu, lu_dim, 2, 8)
+
+    a_cpu = torch.randn(batch, m, n, dtype=torch.float32)
+    lu_cpu, pivots_cpu = torch.linalg.lu_factor(a_cpu)
+    self._run_bounded_dynamism_test(fn, mark_dynamic, lu_cpu, pivots_cpu)
+
 
 if __name__ == "__main__":
   absltest.main()
