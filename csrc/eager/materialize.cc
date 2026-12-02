@@ -428,7 +428,10 @@ std::vector<ExecutionTask> ProcessMaterializationTask(
   if (!materialization_error.ok()) {
     materialization_futures.push_back(xla::Future<void>(materialization_error));
   }
-  if (!materialization_futures.empty() || last_device_output.has_value()) {
+  if (!ready_work.empty()) {
+    // Even in the (unlikely) case that ready_work is entirely no-ops, we still
+    // need to write back a list of 0 futures and nullopt last_device_output
+    // to signal that we have finished processing the work.
     WriteBackMaterializationFutures(task.device_index, task.stream_id,
                                     std::move(materialization_futures),
                                     std::move(last_device_output));
@@ -900,6 +903,10 @@ absl::StatusOr<EventSnapshot> MaterializeStream(
       EventSnapshot snapshot,
       EventSnapshot::Record(device_index, stream_id,
                             std::move(must_materialize_vec), reason, mode));
+  if (absl::StatusOr<bool> done = snapshot.Query(); done.ok() && *done) {
+    // Don't need to wake up the materialization thread for no-op events.
+    return snapshot;
+  }
   GetMaterializationWorker().EnqueueStream(device_index, stream_id);
   return snapshot;
 }
@@ -927,6 +934,11 @@ absl::StatusOr<std::vector<EventSnapshot>> MaterializeDevice(
 
   auto& materialization_worker = GetMaterializationWorker();
   for (auto& pending_stream : device_snapshots) {
+    if (absl::StatusOr<bool> done = pending_stream.Query();
+        done.ok() && *done) {
+      // Don't need to wake up the materialization thread for no-op events.
+      continue;
+    }
     materialization_worker.EnqueueStream(pending_stream.device_index(),
                                          pending_stream.stream_id());
   }

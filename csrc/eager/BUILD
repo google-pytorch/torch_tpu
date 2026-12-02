@@ -996,6 +996,7 @@ torch_tpu_cc_library(
         ":device_buffer",
         ":device_buffer_utils",
         ":device_gen_impl",
+        ":eager_mode",
         ":events_queue",
         ":host_allocator",
         ":materialize",
@@ -1230,6 +1231,7 @@ torch_tpu_cc_library(
         "@stablehlo//stablehlo/integrations/cpp/builder:mlir_builder",
         "@stablehlo//stablehlo/integrations/cpp/builder:stablehlo_builder",
         "@xla//xla:future",
+        "@xla//xla/pjrt:pjrt_client",
     ],
 )
 

@@ -63,6 +63,7 @@
 #include "stablehlo/integrations/cpp/builder/MlirBuilder.h"
 #include "stablehlo/integrations/cpp/builder/StablehloBuilder.h"
 #include "xla/future.h"
+#include "xla/pjrt/pjrt_client.h"
 
 namespace torch_tpu {
 
@@ -300,6 +301,7 @@ class StreamState {
       }
     }
     work_queue_.clear();
+    materializing_ = false;
 
     // At this point, there are no "live nodes" holding onto deferred ops, so
     // all ops that have no side effects (directly or indirectly) should be
@@ -477,10 +479,20 @@ class StreamState {
       c10::DeviceIndex device_index, c10::StreamId stream_id,
       std::vector<SharedDeviceBufferList> must_materialize,
       MaterializationReason reason, GraphSplitMode mode, EagerMode eager_mode) {
-    absl::MutexLock lock(mu_);
-    return RequestEventSnapshotLocked(device_index, stream_id,
-                                      std::move(must_materialize), reason, mode,
-                                      eager_mode);
+    EventSnapshot snapshot(device_index, stream_id);
+    bool immediately_ready = false;
+    std::optional<DeviceBufferRef> dropped_last_device_output = std::nullopt;
+    {
+      absl::MutexLock lock(mu_);
+      RequestEventSnapshotLocked(std::move(must_materialize), reason, mode,
+                                 eager_mode, snapshot, immediately_ready,
+                                 dropped_last_device_output);
+    }
+    dropped_last_device_output.reset();
+    if (immediately_ready) {
+      snapshot.Start(absl::OkStatus());
+    }
+    return snapshot;
   }
 
   ReadyWork GetReadyWork() {
@@ -526,6 +538,7 @@ class StreamState {
           ExtractReadyWorkItem(std::move(work_queue_.front())));
       work_queue_.pop_front();
     }
+    materializing_ = !ready_work_items.empty();
     return {std::move(ready_work_items), std::move(blocked_after)};
   }
 
@@ -673,6 +686,13 @@ class StreamState {
     // `~PjRtCApiBuffer()` while holding `StreamState::mu_` on the hot path.
     std::optional<DeviceBufferRef> old_device_output;
     absl::MutexLock lock(mu_);
+    if (!materializing_) {
+      // This only happens if Clear() was called while this stream was
+      // materializing. If this happens, we drop the futures to respect the
+      // stream-clearing request.
+      return;
+    }
+    materializing_ = false;
     for (auto& work_item : work_queue_) {
       if (auto* snapshot_request = std::get_if<SnapshotRequest>(&work_item)) {
         auto& existing_futures = snapshot_request->futures;
@@ -693,6 +713,17 @@ class StreamState {
       old_device_output =
           std::exchange(last_device_output_, std::move(last_device_output));
     }
+  }
+
+  QueryStreamResult Query() {
+    QueryStreamResult query_result = QueryStreamResult::kError;
+    std::optional<DeviceBufferRef> dropped_last_device_output = std::nullopt;
+    {
+      absl::MutexLock lock(mu_);
+      query_result = QueryLocked(dropped_last_device_output);
+    }
+    dropped_last_device_output.reset();
+    return query_result;
   }
 
  private:
@@ -838,11 +869,25 @@ class StreamState {
     }
   }
 
-  EventSnapshot RequestEventSnapshotLocked(
-      c10::DeviceIndex device_index, c10::StreamId stream_id,
+  void RequestEventSnapshotLocked(
       std::vector<SharedDeviceBufferList> must_materialize,
-      MaterializationReason reason, GraphSplitMode mode, EagerMode eager_mode)
+      MaterializationReason reason, GraphSplitMode mode, EagerMode eager_mode,
+      EventSnapshot& new_snapshot, bool& immediately_ready,
+      std::optional<DeviceBufferRef>& dropped_last_device_output)
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_) {
+    if (must_materialize.empty()) {
+      if (QueryLocked(dropped_last_device_output) ==
+          QueryStreamResult::kSuccess) {
+        // This stream has no errors and nothing to wait for, so the event is
+        // already complete.
+        immediately_ready = true;
+        return;
+      }
+      // If there is work to do, or errors to capture and report, we must
+      // actually insert a real SnapshotRequest into the work queue.
+      // Fall through to the code below.
+    }
+
     InsertGraphBreakLocked(std::move(must_materialize), reason, mode,
                            eager_mode, std::nullopt);
     PruneCompletedFutures(futures_);
@@ -851,14 +896,176 @@ class StreamState {
     // prior EventSnapshots. We achieve this by chaining a promise/future;
     // each event snapshot will have a future that will be set by the prior
     // event snapshot.
-    EventSnapshot new_snapshot(device_index, stream_id);
     work_queue_.push_back(SnapshotRequest{
         .futures = std::move(futures_),
         .last_device_output = std::exchange(last_device_output_, std::nullopt),
         .snapshot_to_start = new_snapshot,  // intentional copy
     });
     futures_.push_back(new_snapshot.OkCallback());
-    return new_snapshot;
+  }
+
+  // Helper function for QueryLocked.
+  // Returns kNeedsMaterialize, kWaitingOnOtherStream, or kSuccess depending on
+  // the state of the work queue.
+  QueryStreamResult QueryWorkQueue() ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_) {
+    while (!work_queue_.empty()) {
+      // If the stream has any blocking cross-stream waits or data
+      // dependencies, it is not done.
+      if (auto* cross_stream_wait =
+              std::get_if<CrossStreamWait>(&work_queue_.front())) {
+        xla::Future<void> wait_ok_callback = cross_stream_wait->OkCallback();
+        if (!wait_ok_callback.IsReady()) {
+          return QueryStreamResult::kWaitingOnOtherStream;
+        }
+        work_queue_.pop_front();
+        continue;
+      }
+      if (auto* data_dependency =
+              std::get_if<CrossStreamDataDependency>(&work_queue_.front())) {
+        if (!data_dependency->IsReady()) {
+          return QueryStreamResult::kWaitingOnOtherStream;
+        }
+        work_queue_.pop_front();
+        continue;
+      }
+      // Found a work item that is not a cross-stream wait or data dependency.
+      // If the work queue is not empty, then we need to ensure it gets
+      // processed by the materialization worker.
+      return QueryStreamResult::kNeedsMaterialize;
+    }
+    return QueryStreamResult::kSuccess;
+  }
+
+  // Helper function for QueryLocked.
+  // Sets result to kNeedsMaterialize if there are any deferred ops with
+  // side effects or with live references.
+  void QueryDeferredOps(QueryStreamResult& result)
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_) {
+    for (const DeferredOpEvent& deferred_op_event : deferred_ops_) {
+      if (deferred_op_event.side_effects ||
+          !deferred_op_event.no_side_effects.expired()) {
+        result = QueryStreamResult::kNeedsMaterialize;
+        return;
+      }
+    }
+  }
+
+  // Helper function for QueryLocked.
+  // Sets result to kWaitingForCompletion if any future is not ready.
+  // Sets result to kError if any future has failed.
+  void QueryFutures(QueryStreamResult& result)
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_) {
+    PruneCompletedFutures(futures_);
+    for (const xla::Future<void>& future : futures_) {
+      if (!future.IsKnownReady()) {
+        result = QueryStreamResult::kWaitingForCompletion;
+        return;
+      }
+      if (!future.Await().ok()) {
+        result = QueryStreamResult::kError;
+      }
+    }
+  }
+
+  // Helper function for QueryLocked.
+  // Checks the status of the last device output and updates the result
+  // accordingly. If the last device output is materialized and ready, it is
+  // swapped with the dropped_last_device_output.
+  void QueryLastDeviceOutput(
+      QueryStreamResult& result,
+      std::optional<DeviceBufferRef>& dropped_last_device_output)
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_) {
+    if (!last_device_output_.has_value()) {
+      // No last device output to check, result is unchanged.
+      return;
+    }
+
+    if (!last_device_output_->is_materialized()) {
+      // Last device output is not yet materialized, waiting for completion.
+      result = QueryStreamResult::kWaitingForCompletion;
+      return;
+    }
+
+    absl::StatusOr<xla::PjRtBuffer*> buffer_or =
+        last_device_output_->AwaitBuffer();
+    if (!buffer_or.ok()) {
+      // The last device output had an error.
+      result = QueryStreamResult::kError;
+      return;
+    }
+
+    xla::PjRtBuffer* buffer = buffer_or.value();
+    // Get the future before checking IsDeleted().
+    // If the buffer is deleted before GetReadyFuture() is called, then the
+    // ready future will contain an error, which we can ignore (donated outputs
+    // are considered to be ready).
+    // If the buffer is deleted after GetReadyFuture and before we check
+    // IsDeleted(), then IsDeleted() will correctly reflect the donation.
+    // If the buffer is deleted after both GetReadyFuture() and
+    // IsDeleted() are called, the deletion will not update the ready future;
+    // it will reflect the pre-deletion state. This is appropriate for a
+    // point-in-time query.
+    xla::Future<void> ready_future = buffer_or.value()->GetReadyFuture();
+
+    if (buffer->IsDeleted()) {
+      // Buffers are only donated or deleted after materialization is complete.
+      // This is not an error.
+      last_device_output_.swap(dropped_last_device_output);
+      return;
+    }
+
+    if (!ready_future.IsKnownReady()) {
+      // The buffer inside the last device output is not yet ready.
+      result = QueryStreamResult::kWaitingForCompletion;
+      return;
+    }
+
+    if (!ready_future.Await().ok()) {
+      // Execution started (we have a PjRtBuffer) but failed to complete
+      // (it has a failed internal future).
+      result = QueryStreamResult::kError;
+      return;
+    }
+    // Once the last device output is materialized and ready, we don't
+    // need it any longer.
+    last_device_output_.swap(dropped_last_device_output);
+  }
+
+  QueryStreamResult QueryLocked(
+      std::optional<DeviceBufferRef>& drop_last_device_output)
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_) {
+    auto result = QueryWorkQueue();
+    // If the work queue is blocked on a cross-stream wait or data dependency,
+    // or if there are any blocks of actual work to do, then the stream is
+    // not done.
+    if (result != QueryStreamResult::kSuccess) {
+      return result;
+    }
+
+    // If there are any deferred ops to execute, the stream is not done, and
+    // we need a Materialize() call to kick off execution.
+    QueryDeferredOps(result);
+    if (result != QueryStreamResult::kSuccess) {
+      return result;
+    }
+
+    // The stream is actively being worked on by the materialization worker;
+    // it is not done.
+    if (materializing_) {
+      return QueryStreamResult::kWaitingForCompletion;
+    }
+
+    // If any future is not ready, the stream is not done.
+    // PruneCompletedFutures retains failed futures, so we still have to check
+    // all futures for done-ness.
+    QueryFutures(result);
+    if (result != QueryStreamResult::kSuccess &&
+        result != QueryStreamResult::kError) {
+      return result;
+    }
+
+    QueryLastDeviceOutput(result, drop_last_device_output);
+    return result;
   }
 
   absl::Mutex mu_;
@@ -878,6 +1085,13 @@ class StreamState {
       std::variant<EagerExecution, CompiledExecution, SnapshotRequest,
                    CrossStreamWait, CrossStreamDataDependency>;
   std::deque<WorkQueueItem> work_queue_ ABSL_GUARDED_BY(mu_);
+
+  // Set to true when GetReadyWork is called, so that concurrent QueryStream()
+  // knows that the stream is not done yet. Set to false when
+  // WriteBackMaterializationFutures is called (even if nothing is actually
+  // written) to indicate the materialization worker is no longer processing
+  // and QueryStream() may return true.
+  bool materializing_ ABSL_GUARDED_BY(mu_) = false;
 
   // Asserts that work_item is not a CrossStreamWait or
   // CrossStreamDataDependency, and returns the underlying item.
@@ -1465,6 +1679,11 @@ void WriteBackMaterializationFutures(
   GetOrCreateStreamState(device_index, stream_id)
       ->WriteBackMaterializationFutures(std::move(futures),
                                         std::move(last_device_output));
+}
+
+QueryStreamResult QueryStreamImpl(c10::DeviceIndex device_index,
+                                  c10::StreamId stream_id) {
+  return GetOrCreateStreamState(device_index, stream_id)->Query();
 }
 
 }  // namespace torch_tpu

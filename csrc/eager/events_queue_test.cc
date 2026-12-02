@@ -625,14 +625,10 @@ TEST_F(EventsQueueTest, PrunesSuccessfulCompletedFutures) {
 
   internal::MarkStreamActive(device_index, stream_id, std::move(ok_future));
 
-  (void)EventSnapshot::Record(device_index, stream_id);
+  ASSERT_TRUE(EventSnapshot::Record(device_index, stream_id).ok());
   auto ready_work = GetReadyWork(device_index, stream_id);
-  ASSERT_EQ(ready_work.ready_work_items.size(), 1);
-  ASSERT_TRUE(
-      std::holds_alternative<SnapshotRequest>(ready_work.ready_work_items[0]));
-  const auto& snapshot_request =
-      std::get<SnapshotRequest>(ready_work.ready_work_items[0]);
-  EXPECT_TRUE(snapshot_request.futures.empty());
+
+  ASSERT_EQ(ready_work.ready_work_items.size(), 0);
 }
 
 TEST_F(EventsQueueTest, StreamMustMaterializeEmptyTensors) {
@@ -697,9 +693,7 @@ TEST_F(EventsQueueTest, DeviceMustMaterializeEmptyTensors) {
   // A normal device materialization does not materialize the empty tensor.
   RecordDeviceSnapshots(device_index);
   auto ready_work = GetReadyWork(device_index, stream_id);
-  ASSERT_EQ(ready_work.ready_work_items.size(), 1);
-  EXPECT_TRUE(
-      std::holds_alternative<SnapshotRequest>(ready_work.ready_work_items[0]));
+  ASSERT_EQ(ready_work.ready_work_items.size(), 0);
 
   // A device materialization that must materialize the empty tensor does so.
   RecordDeviceSnapshots(device_index, {empty_list});
@@ -1386,6 +1380,156 @@ TEST_F(EventsQueueTest, CollectivesOrderBlocksDeferredOpExecution) {
   EXPECT_TRUE(std::holds_alternative<EagerExecution>(
       unblocked_ready_work.ready_work_items[0]));
   EXPECT_FALSE(unblocked_ready_work.blocked_after.has_value());
+}
+
+TEST_F(EventsQueueTest, StreamStateQueryWhileProcessing) {
+  ClearAllStreams();
+  const auto [device_index, stream_id] = GetCurrentDeviceStreamId();
+
+  // The stream is initially not active; query() returns true.
+  EXPECT_EQ(QueryStreamImpl(device_index, stream_id),
+            QueryStreamResult::kSuccess);
+
+  auto [promise, future] = xla::MakePromise<void>();
+  internal::MarkStreamActive(device_index, stream_id, std::move(future));
+
+  // The stream is waiting on the injected future.
+  EXPECT_EQ(QueryStreamImpl(device_index, stream_id),
+            QueryStreamResult::kWaitingForCompletion);
+
+  TT_ASSERT_OK_AND_ASSIGN(auto snapshot,
+                          EventSnapshot::Record(device_index, stream_id));
+  auto ready_work = GetReadyWork(device_index, stream_id);
+  ASSERT_EQ(ready_work.ready_work_items.size(), 1);
+  ASSERT_TRUE(
+      std::holds_alternative<SnapshotRequest>(ready_work.ready_work_items[0]));
+  auto& snapshot_request =
+      std::get<SnapshotRequest>(ready_work.ready_work_items[0]);
+  EXPECT_EQ(snapshot_request.snapshot_to_start, snapshot);
+  ASSERT_EQ(snapshot_request.futures.size(), 1);
+
+  // The stream is still being processed so it is still not active.
+  EXPECT_EQ(QueryStreamImpl(device_index, stream_id),
+            QueryStreamResult::kWaitingForCompletion);
+
+  // Starting the snapshot does not complete it, query is still false.
+  snapshot_request.snapshot_to_start.Start(
+      std::move(snapshot_request.futures[0]));
+  EXPECT_EQ(QueryStreamImpl(device_index, stream_id),
+            QueryStreamResult::kWaitingForCompletion);
+
+  // Finishing the processing does not complete the snapshot.
+  WriteBackMaterializationFutures(device_index, stream_id, {});
+  EXPECT_EQ(QueryStreamImpl(device_index, stream_id),
+            QueryStreamResult::kWaitingForCompletion);
+
+  // Only actually completing all work on the stream makes query return true.
+  promise.Set(absl::OkStatus());
+  EXPECT_EQ(QueryStreamImpl(device_index, stream_id),
+            QueryStreamResult::kSuccess);
+}
+
+TEST_F(EventsQueueTest, NoOpEventsNotProcessed) {
+  ClearAllStreams();
+  const auto [device_index, stream_id] = GetCurrentDeviceStreamId();
+  // We need to do a full sync here (not just ClearAllStreams) in case
+  // the materialization worker is doing work.
+  TT_ASSERT_OK_AND_ASSIGN(auto sync_event,
+                          EventSnapshot::Record(device_index, stream_id));
+  ASSERT_TRUE(sync_event.Synchronize().ok());
+
+  // Create a snapshot on a stream that is 100% empty.
+  TT_ASSERT_OK_AND_ASSIGN(auto snapshot,
+                          EventSnapshot::Record(device_index, stream_id));
+  // It should immediately query as done.
+  TT_ASSERT_OK_AND_ASSIGN(bool done, snapshot.Query());
+  EXPECT_TRUE(done);
+
+  // Later GetReadyWork does not return it as a request.
+  auto ready_work = GetReadyWork(device_index, stream_id);
+  EXPECT_TRUE(ready_work.ready_work_items.empty());
+}
+
+TEST_F(EventsQueueTest, StreamStateQueryWithPendingError) {
+  ClearAllStreams();
+  const auto [device_index, stream_id] = GetCurrentDeviceStreamId();
+
+  // The stream is initially not active; query() returns true.
+  EXPECT_EQ(QueryStreamImpl(device_index, stream_id),
+            QueryStreamResult::kSuccess);
+
+  auto [promise, future] = xla::MakePromise<void>();
+  internal::MarkStreamActive(device_index, stream_id, std::move(future));
+
+  // The stream is waiting on the injected future.
+  EXPECT_EQ(QueryStreamImpl(device_index, stream_id),
+            QueryStreamResult::kWaitingForCompletion);
+
+  // The injected future fails.
+  promise.Set(TT_ERROR(error::kAborted) << "test error");
+
+  // Query returns true, as the stream will report an error on the next sync.
+  EXPECT_EQ(QueryStreamImpl(device_index, stream_id),
+            QueryStreamResult::kError);
+}
+
+TEST_F(EventsQueueTest, StreamStateQueryWithStreamDependency) {
+  ClearAllStreams();
+  ScopedPythonContextCapturer capturer(OpName::kEmpty);
+  Shape shape(Dimensions{8}, mlir::ElementType::F32);
+  const auto [device_index, stream_id] = GetCurrentDeviceStreamId();
+
+  // The stream is initially not active; query() returns true.
+  EXPECT_EQ(QueryStreamImpl(device_index, stream_id),
+            QueryStreamResult::kSuccess);
+
+  // Create some work on this stream.
+  TT_ASSERT_OK_AND_ASSIGN(auto refs_a, DeviceBufferList::CreateDeferred(
+                                           OpName::kAdd, DummyBuilder, {},
+                                           OpParamCacheKeys::Empty(), {shape}));
+  auto ref_a = refs_a[0];
+  RecordDeferredOpCreated(ref_a.device_buffer_list());
+
+  // Querying the current stream shows that a materialization is needed to
+  // resolve the deferred op.
+  EXPECT_EQ(QueryStreamImpl(device_index, stream_id),
+            QueryStreamResult::kNeedsMaterialize);
+
+  // Record an event on the stream.
+  TT_ASSERT_OK_AND_ASSIGN(auto snapshot,
+                          EventSnapshot::Record(device_index, stream_id));
+  // The event needs to be pulled and processed by the materialization worker.
+  EXPECT_EQ(QueryStreamImpl(device_index, stream_id),
+            QueryStreamResult::kNeedsMaterialize);
+
+  // Create a new stream and switch to it.
+  const auto other_stream_id = NextStreamId(device_index);
+  ExchangeCurrentStreamId(device_index, other_stream_id);
+  absl::Cleanup cleanup = [device_index, stream_id] {
+    ExchangeCurrentStreamId(device_index, stream_id);
+  };
+
+  // Record that this new stream is blocked on the previous stream.
+  InsertStreamWait(device_index, other_stream_id, snapshot);
+
+  // Querying the new stream shows that it is blocked on the previous stream.
+  EXPECT_EQ(QueryStreamImpl(device_index, other_stream_id),
+            QueryStreamResult::kWaitingOnOtherStream);
+
+  // Pull the work from the old stream, and mark the event as completed.
+  auto ready_work = GetReadyWork(device_index, stream_id);
+  ASSERT_EQ(ready_work.ready_work_items.size(), 2);
+  ASSERT_TRUE(
+      std::holds_alternative<SnapshotRequest>(ready_work.ready_work_items[1]));
+  auto& snapshot_request =
+      std::get<SnapshotRequest>(ready_work.ready_work_items[1]);
+  snapshot_request.snapshot_to_start.Start(absl::OkStatus());
+  WriteBackMaterializationFutures(device_index, stream_id, {});
+
+  // Querying the new stream now shows that it is done (all blockers resolved
+  // and no work added).
+  EXPECT_EQ(QueryStreamImpl(device_index, other_stream_id),
+            QueryStreamResult::kSuccess);
 }
 
 TEST(CompilationModeTest, GetCompilationMode) {

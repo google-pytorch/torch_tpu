@@ -51,6 +51,7 @@
 #include "csrc/eager/device_buffer.h"
 #include "csrc/eager/device_buffer_utils.h"
 #include "csrc/eager/device_gen_impl.h"
+#include "csrc/eager/eager_mode.h"
 #include "csrc/eager/events_queue.h"
 #include "csrc/eager/host_allocator.h"
 #include "csrc/eager/materialize.h"
@@ -385,8 +386,25 @@ bool TpuDeviceGuardImpl::QueryEvent(void* event) const {
   return ready;
 }
 bool TpuDeviceGuardImpl::QueryStream(const c10::Stream& stream) const {
-  TT_WARN_ONCE(WarningCategory::kTorchTpu, "queryStream not yet implemented.");
-  return true;
+  const QueryStreamResult query_result =
+      QueryStreamImpl(stream.device_index(), stream.id());
+  if (query_result == QueryStreamResult::kNeedsMaterialize) {
+    // If the user is busy-waiting on a stream by calling queryStream() in a
+    // loop, we need to ensure it completes eventually. If there are any
+    // residual DeferredOps in the stream, we need to kick off a background
+    // materialization to ensure they start executing.
+    const EagerMode eager_mode = GetEagerMode();
+    if (eager_mode != EagerMode::kInternalCompileFxGraph &&
+        eager_mode != EagerMode::kInternalDeferAll) {
+      TT_THROW_IF_ERROR(
+          EagerlyExecuteStream(stream.device_index(), stream.id(),
+                               MaterializationReason::kExplicitSync));
+    }
+  }
+  // Both successful and unsuccessful completion states are considered as
+  // "ready".
+  return (query_result == QueryStreamResult::kSuccess ||
+          query_result == QueryStreamResult::kError);
 }
 void TpuDeviceGuardImpl::SynchronizeStream(const c10::Stream& stream) const {
   TT_ASSIGN_OR_THROW(EventSnapshot snapshot,

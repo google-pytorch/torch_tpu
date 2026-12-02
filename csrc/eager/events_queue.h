@@ -368,6 +368,32 @@ void MarkStreamActive(c10::DeviceIndex device_index, c10::StreamId stream_id,
 
 }  // namespace internal
 
+// The result of querying a stream, indicating the current progress of the work
+// on the stream.
+enum class QueryStreamResult {
+  // The stream is blocked waiting on an event from another stream; it can't be
+  // started yet.
+  kWaitingOnOtherStream,
+  // The stream has execution work that needs to be processed by the
+  // materialization worker to start its execution.
+  kNeedsMaterialize,
+  // The stream has started all of its execution work and h2d/d2h transfers, and
+  // is now waiting for completion.
+  kWaitingForCompletion,
+  // The stream has successfully completed all of its execution work and h2d/d2h
+  // transfers.
+  kSuccess,
+  // The stream has completed as much work as possible, but some of the work
+  // failed.
+  kError,
+};
+
+// Returns the state of the given stream.
+// Name has to be "...Impl" because of a name collision in tpu_hooks.cc
+// where TpuDeviceGuardImpl::QueryStream calls this function.
+[[nodiscard]] QueryStreamResult QueryStreamImpl(c10::DeviceIndex device_index,
+                                                c10::StreamId stream_id);
+
 }  // namespace torch_tpu
 
 #endif  // TORCH_TPU_CSRC_EAGER_EVENTS_QUEUE_H_

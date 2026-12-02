@@ -216,9 +216,6 @@ class StreamIntegrationTest(seed_test_utils.RepeatableTest):
       self.assertTrue(sync.is_materialized(out))
     utils.assert_close(out.cpu(), torch.full((2048, 2048), 1 / 2048))
 
-  @absltest.expectedFailureIf(
-      _IS_TPU, 'torch.tpu.Stream.query() is not implemented'
-  )
   def test_stream_query_reports_pending_work(self):
     """Stream.query() is False while work is pending and True afterwards."""
     s = _BACKEND.Stream()
