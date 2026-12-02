@@ -1604,6 +1604,8 @@ presubmit {
   # Internal tooling tests don't use RNGs.
   path_expression_exclusion: "torch_tpu/google/tools/..."
   path_expression_exclusion: "torch_tpu/oss/ci/..."
+  # PyTorch test runner legitimately patches `unittest.TestCase`.
+  path_expression_exclusion: "torch_tpu/tests/torch/..."
   # go/keep-sorted end
   check_contents {
     base {
@@ -1611,7 +1613,10 @@ presubmit {
       disable_tags: "ROLLBACK_OF"
     }
     prohibited_regexp: "\\b(absltest|unittest|parameterized)\\.TestCase"
-    suppression_regexp: "\\b(ABSLTEST_OK|UNITTEST_OK)=.+"
+    suppression_regexp:
+      # Allow suppression with a marker, and ignore mentions in comments.
+      "\\b(ABSLTEST_OK|UNITTEST_OK)=.+|"
+      "#.*\\b(absltest|unittest|parameterized)\\.TestCase"
     failure_message:
       "Instead of absltest.TestCase, unittest.TestCase, or "
       "parameterized.TestCase, please use "

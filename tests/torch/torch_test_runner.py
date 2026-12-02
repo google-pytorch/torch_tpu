@@ -102,7 +102,7 @@ def _filter_device_generic_tests() -> None:
 
   def device_generic_tests(
       self: unittest.TestLoader,
-      testCaseClass: type[unittest.TestCase],  # UNITTEST_OK=torch testing  # pylint: disable=invalid-name
+      testCaseClass: type[unittest.TestCase],  # pylint: disable=invalid-name
   ) -> Sequence[str]:
     """Returns test method names for device-generic test classes only."""
     # Keep classes materialized by `instantiate_device_type_tests` only,
@@ -255,7 +255,7 @@ def _install_skip_on_xfail() -> None:
   xfailed_type = _get_pytest_xfailed_type()
   if xfailed_type is None:
     return
-  test_case_class = unittest.TestCase  # UNITTEST_OK=torch testing
+  test_case_class = unittest.TestCase
   orig_call_test_method = getattr(test_case_class, "_callTestMethod")
   if getattr(orig_call_test_method, "_handles_pytest_xfail", False):
     return
