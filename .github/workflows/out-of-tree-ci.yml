@@ -21,14 +21,22 @@
 #      (`--config=local_torch` + `@pytorch_test`), warming the RBE build
 #      (`tensorflow-testing`) and test (`ml-oss-rbe-testing`) caches and
 #      reporting `event-type: nightly` to the PyTorch CRCR HUD.
-#   2. Upstream `pytorch/pytorch` CRCR `repository_dispatch` (`push` to
-#      `refs/heads/main` and opt-in `ciflow/crcr*` `pull_request` events,
+#   2. Upstream `pytorch/pytorch` CRCR `repository_dispatch` (`pull_request`
+#      merged to `main` — `action == 'closed'`, `base.ref == 'main'`, and the
+#      `Merged` label, gated by `vars.CRCR_DIFF_PR_ENABLED != 'false'` — opt-in
+#      `ciflow/crcr*` `pull_request` events, and opt-in `push` to
+#      `refs/heads/main` via `vars.CRCR_DIFF_PUSH_ENABLED == 'true'`;
 #      `effective_scope=diff`): runs `ci/tools/oot_impacted_targets.py`
 #      (git-diff over `@pytorch_test` declared inputs) on `ubuntu-latest` first.
-#      Note: diff mode tests upstream `test/` at the head SHA against the latest
-#      nightly CPU wheel (`test_files_only` scope), so upstream library-only API
-#      changes may fail due to wheel skew until the next nightly wheel is built;
-#      daily `scope=all` runs provide the full-suite backstop.
+#      Note: requiring `base.ref == 'main'` intentionally excludes ghstack PRs
+#      (which target `gh/<user>/<id>/base`, ~50% of merged PyTorch PRs) during
+#      initial rollout to keep TPU runner load bounded (matching `torch-spyre`).
+#      Note: diff mode tests upstream `test/` against the latest nightly CPU
+#      wheel (`test_files_only` scope; merged PRs check out `refs/heads/main`
+#      to avoid reverse wheel skew on un-rebased PR branches), so upstream
+#      library-only API changes may fail due to wheel skew until the next
+#      nightly wheel is built; daily `scope=all` runs provide the full-suite
+#      backstop.
 #      When 0 TPU targets are impacted, TPU VMs are never claimed and
 #      `completed` (`success`, 0 impacted) callbacks are posted to CRCR; if
 #      `compute_impacted` fails at any step (including timeout), `run_tests`
@@ -81,23 +89,30 @@ env:
   TPU_JOBS_JSON: '[{"name":"TPU v5","runner":"linux-x86-ct5lp-224-8tpu","config":"ci_tpu_v5"},{"name":"TPU v7x","runner":"linux-x86-tpu7x-224-4tpu","config":"ci_tpu_v7"}]'
 
 concurrency:
-  # Upstream `push` events share a single-flight group (cancel-in-progress:
-  # false) and diff against `WHEEL_SHA`, so coalesced pushes never drop
-  # intermediate test edits while bounding TPU runner usage. Only eligible
-  # dispatches (matching `resolve_sha.if`) join the shared groups so skipped
-  # dispatches never cancel or evict active runs.
+  # Upstream `push` events (opt-in via `CRCR_DIFF_PUSH_ENABLED=true`) share a
+  # single-flight group (cancel-in-progress: false) and diff against
+  # `WHEEL_SHA`, so coalesced pushes never drop intermediate test edits while
+  # bounding TPU runner usage. Eligible `pull_request` dispatches (merged PRs
+  # targeting `main` with the `Merged` label, or opt-in `ciflow/crcr*` PRs)
+  # run per-PR with `cancel-in-progress: true`. Only eligible dispatches
+  # (matching `resolve_sha.if`) join the shared groups so skipped dispatches
+  # never cancel or evict active runs.
   group: >-
     ${{ github.workflow }}-${{
       github.event_name == 'repository_dispatch' &&
         github.event.action == 'push' &&
         github.event.client_payload.payload.ref == 'refs/heads/main' &&
-        vars.CRCR_DIFF_PUSH_ENABLED != 'false' &&
+        vars.CRCR_DIFF_PUSH_ENABLED == 'true' &&
         'dispatch-push-main' ||
       github.event_name == 'repository_dispatch' &&
         github.event.action == 'pull_request' &&
-        github.event.client_payload.payload.action != 'unlabeled' &&
-        (contains(github.event.client_payload.payload.pull_request.labels.*.name, 'ciflow/crcr') ||
-         contains(github.event.client_payload.payload.pull_request.labels.*.name, 'ciflow/crcr-torch_tpu')) &&
+        ((github.event.client_payload.payload.action == 'closed' &&
+          github.event.client_payload.payload.pull_request.base.ref == 'main' &&
+          contains(github.event.client_payload.payload.pull_request.labels.*.name, 'Merged') &&
+          vars.CRCR_DIFF_PR_ENABLED != 'false') ||
+         (github.event.client_payload.payload.action != 'unlabeled' &&
+          (contains(github.event.client_payload.payload.pull_request.labels.*.name, 'ciflow/crcr') ||
+           contains(github.event.client_payload.payload.pull_request.labels.*.name, 'ciflow/crcr-torch_tpu')))) &&
         format('dispatch-pull_request-{0}',
                github.event.client_payload.payload.pull_request.number || github.run_id) ||
       github.event_name == 'repository_dispatch' &&
@@ -109,9 +124,13 @@ concurrency:
     ${{ github.event_name == 'pull_request' ||
         (github.event_name == 'repository_dispatch' &&
          github.event.action == 'pull_request' &&
-         github.event.client_payload.payload.action != 'unlabeled' &&
-         (contains(github.event.client_payload.payload.pull_request.labels.*.name, 'ciflow/crcr') ||
-          contains(github.event.client_payload.payload.pull_request.labels.*.name, 'ciflow/crcr-torch_tpu'))) }}
+         ((github.event.client_payload.payload.action == 'closed' &&
+           github.event.client_payload.payload.pull_request.base.ref == 'main' &&
+           contains(github.event.client_payload.payload.pull_request.labels.*.name, 'Merged') &&
+           vars.CRCR_DIFF_PR_ENABLED != 'false') ||
+          (github.event.client_payload.payload.action != 'unlabeled' &&
+           (contains(github.event.client_payload.payload.pull_request.labels.*.name, 'ciflow/crcr') ||
+            contains(github.event.client_payload.payload.pull_request.labels.*.name, 'ciflow/crcr-torch_tpu'))))) }}
 
 permissions:
   contents: read
@@ -126,11 +145,16 @@ jobs:
       (github.event_name == 'repository_dispatch' && (
         (github.event.action == 'push' &&
          github.event.client_payload.payload.ref == 'refs/heads/main' &&
-         vars.CRCR_DIFF_PUSH_ENABLED != 'false') ||
-        (github.event.action == 'pull_request' &&
-         github.event.client_payload.payload.action != 'unlabeled' && (
-          contains(github.event.client_payload.payload.pull_request.labels.*.name, 'ciflow/crcr') ||
-          contains(github.event.client_payload.payload.pull_request.labels.*.name, 'ciflow/crcr-torch_tpu')
+         vars.CRCR_DIFF_PUSH_ENABLED == 'true') ||
+        (github.event.action == 'pull_request' && (
+          (github.event.client_payload.payload.action == 'closed' &&
+           github.event.client_payload.payload.pull_request.base.ref == 'main' &&
+           contains(github.event.client_payload.payload.pull_request.labels.*.name, 'Merged') &&
+           vars.CRCR_DIFF_PR_ENABLED != 'false') ||
+          (github.event.client_payload.payload.action != 'unlabeled' && (
+            contains(github.event.client_payload.payload.pull_request.labels.*.name, 'ciflow/crcr') ||
+            contains(github.event.client_payload.payload.pull_request.labels.*.name, 'ciflow/crcr-torch_tpu')
+          ))
         ))
       ))
     name: "Resolve upstream PyTorch nightly wheel and SHA"
@@ -145,6 +169,7 @@ jobs:
       wheel_sha: ${{ steps.resolve_sha.outputs.wheel_sha }}
       diff_base_sha: ${{ steps.resolve_sha.outputs.diff_base_sha }}
       pytorch_sha: ${{ steps.resolve_sha.outputs.pytorch_sha }}
+      checkout_sha: ${{ steps.resolve_sha.outputs.checkout_sha }}
       effective_scope: ${{ steps.resolve_sha.outputs.effective_scope }}
       crcr_event_type: ${{ steps.resolve_sha.outputs.crcr_event_type }}
       delivery_id: ${{ steps.resolve_sha.outputs.delivery_id }}
@@ -168,8 +193,11 @@ jobs:
           INPUT_PYTORCH_SHA: ${{ inputs.pytorch_sha }}
           INPUT_TEST_SCOPE: ${{ inputs.test_scope || 'auto' }}
           DISPATCH_PUSH_SHA: ${{ github.event.client_payload.payload.after }}
+          DISPATCH_PR_ACTION: ${{ github.event.client_payload.payload.action }}
+          DISPATCH_PR_BASE_REF: ${{ github.event.client_payload.payload.pull_request.base.ref }}
           DISPATCH_PR_BASE_SHA: ${{ github.event.client_payload.payload.pull_request.base.sha }}
           DISPATCH_PR_SHA: ${{ github.event.client_payload.payload.pull_request.head.sha }}
+          DISPATCH_PR_IS_MERGED: ${{ contains(github.event.client_payload.payload.pull_request.labels.*.name, 'Merged') }}
           DISPATCH_DELIVERY_ID: ${{ github.event.client_payload.delivery_id }}
         run: |
           PYTHON_VERSION=$(awk -F'"' '/^DEFAULT_PYTHON_VERSION =/ {print $2}' bazel/supported_python_versions.bzl)
@@ -197,6 +225,25 @@ jobs:
           if [[ ! "${PYTORCH_SHA}" =~ ^[0-9a-f]{40}$ ]]; then
             echo "::error::Invalid or missing target PyTorch SHA: '${PYTORCH_SHA}'."
             exit 1
+          fi
+
+          # For merged PR dispatches, keep `PYTORCH_SHA` (`pull_request.head.sha`)
+          # for `compute_impacted` merge-base diffing, but check out `test/` at
+          # `refs/heads/main` in `run_tests` so un-rebased PR branches do not hit
+          # reverse wheel skew against the newer nightly wheel.
+          CHECKOUT_SHA="${PYTORCH_SHA}"
+          if [ -z "${INPUT_PYTORCH_SHA}" ] &&
+             [ "${EVENT_NAME}" = "repository_dispatch" ] &&
+             [ "${EVENT_ACTION}" = "pull_request" ] &&
+             [ "${DISPATCH_PR_ACTION}" = "closed" ] &&
+             [ "${DISPATCH_PR_BASE_REF}" = "main" ] &&
+             [ "${DISPATCH_PR_IS_MERGED}" = "true" ]; then
+            MAIN_SHA=$(git ls-remote https://github.com/pytorch/pytorch.git refs/heads/main | awk '{print $1}')
+            if [[ "${MAIN_SHA}" =~ ^[0-9a-f]{40}$ ]]; then
+              CHECKOUT_SHA="${MAIN_SHA}"
+            else
+              echo "::warning::Could not resolve refs/heads/main; falling back to pull_request.head.sha (${PYTORCH_SHA}) for test/ checkout."
+            fi
           fi
 
           if [ "${INPUT_TEST_SCOPE}" = "all" ] || [ "${INPUT_TEST_SCOPE}" = "diff" ]; then
@@ -253,13 +300,14 @@ jobs:
             SHOULD_REPORT_CRCR="false"
           fi
 
-          echo "[INFO] Resolved wheel torch==${WHEEL_VERSION} (wheel_sha=${WHEEL_SHA}, diff_base_sha=${DIFF_BASE_SHA:-none}, target_sha=${PYTORCH_SHA}, scope=${EFFECTIVE_SCOPE}, event_type=${CRCR_EVENT_TYPE:-client_payload}, report_crcr=${SHOULD_REPORT_CRCR})"
+          echo "[INFO] Resolved wheel torch==${WHEEL_VERSION} (wheel_sha=${WHEEL_SHA}, diff_base_sha=${DIFF_BASE_SHA:-none}, target_sha=${PYTORCH_SHA}, checkout_sha=${CHECKOUT_SHA}, scope=${EFFECTIVE_SCOPE}, event_type=${CRCR_EVENT_TYPE:-client_payload}, report_crcr=${SHOULD_REPORT_CRCR})"
           {
             echo "python_version=${PYTHON_VERSION}"
             echo "torch_pip_spec=torch==${WHEEL_VERSION}"
             echo "wheel_sha=${WHEEL_SHA}"
             echo "diff_base_sha=${DIFF_BASE_SHA}"
             echo "pytorch_sha=${PYTORCH_SHA}"
+            echo "checkout_sha=${CHECKOUT_SHA}"
             echo "effective_scope=${EFFECTIVE_SCOPE}"
             echo "crcr_event_type=${CRCR_EVENT_TYPE}"
             echo "delivery_id=${DELIVERY_ID}"
@@ -487,7 +535,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           repository: pytorch/pytorch
-          ref: ${{ needs.resolve_sha.outputs.pytorch_sha }}
+          ref: ${{ needs.resolve_sha.outputs.checkout_sha }}
           path: pytorch
           sparse-checkout: test
 
