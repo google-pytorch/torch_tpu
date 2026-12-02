@@ -25,6 +25,7 @@
 #include "ATen/MemoryOverlap.h"
 #include "ATen/OpMathType.h"
 #include "ATen/core/ATen_fwd.h"
+#include "absl/base/casts.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/types/span.h"
@@ -78,6 +79,12 @@ at::Scalar ConvertScalarTo(const at::Scalar& scalar) {
   return scalar;
 }
 
+// Returns whether `lhs` and `rhs` have the same bit pattern. Unlike ==, this is
+// false for -0.0 and 0.0, and true for a NaN and itself.
+bool HaveSameBits(const double lhs, const double rhs) {
+  return absl::bit_cast<uint64_t>(lhs) == absl::bit_cast<uint64_t>(rhs);
+}
+
 }  // namespace
 
 absl::Status ValidateNoOutOverlap(const at::Tensor& out,
@@ -110,24 +117,11 @@ bool operator==(const HashableScalar& lhs, const HashableScalar& rhs) {
     case c10::ScalarType::ComplexDouble: {
       auto l_val = lhs.scalar.toComplexDouble();
       auto r_val = rhs.scalar.toComplexDouble();
-      bool l_real_nan = std::isnan(l_val.real());
-      bool r_real_nan = std::isnan(r_val.real());
-      bool l_imag_nan = std::isnan(l_val.imag());
-      bool r_imag_nan = std::isnan(r_val.imag());
-
-      bool real_equal =
-          (l_real_nan && r_real_nan) || (l_val.real() == r_val.real());
-      bool imag_equal =
-          (l_imag_nan && r_imag_nan) || (l_val.imag() == r_val.imag());
-      return real_equal && imag_equal;
+      return HaveSameBits(l_val.real(), r_val.real()) &&
+             HaveSameBits(l_val.imag(), r_val.imag());
     }
-    case c10::ScalarType::Double: {
-      double l_val = lhs.scalar.toDouble();
-      double r_val = rhs.scalar.toDouble();
-      bool l_nan = std::isnan(l_val);
-      bool r_nan = std::isnan(r_val);
-      return (l_nan && r_nan) || (l_val == r_val);
-    }
+    case c10::ScalarType::Double:
+      return HaveSameBits(lhs.scalar.toDouble(), rhs.scalar.toDouble());
     case c10::ScalarType::UInt64:
       return lhs.scalar.toUInt64() == rhs.scalar.toUInt64();
     case c10::ScalarType::Long:

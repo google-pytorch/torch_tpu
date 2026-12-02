@@ -7916,6 +7916,35 @@ class OpsUnitTest(TorchTpuVsCpuTestBase):
       consumers[i].join()
       self.assertEqual(results[i], i)
 
+  @parameterized.named_parameters(
+      ("defer_and_fuse", execution_mode.EagerMode.DEFER_AND_FUSE),
+      ("defer_never", execution_mode.EagerMode.DEFER_NEVER),
+  )
+  def test_negative_zero_scalar_after_positive_zero(self, mode):
+    """Tests that a -0.0 scalar does not reuse the device buffer of 0.0."""
+
+    def compute(device):
+      ones = torch.ones(4, device=device)
+      # Made on CPU and copied, so that it does not use a scalar buffer.
+      negative_zeros = torch.full((4,), -0.0).to(device)
+      results = []
+      for scalar in (0.0, -0.0):
+        results.append(torch.empty(4, device=device).fill_(scalar))
+        results.append(negative_zeros + scalar)
+        results.append(ones * scalar)
+      return [torch.signbit(result.cpu()) for result in results]
+
+    def compute_on_tpu():
+      with execution_mode.set_eager_mode(mode):
+        return compute("tpu")
+
+    # Each thread caches one device buffer per scalar (MakeBuffer() in
+    # op_dispatcher.cc). Use a new thread, whose cache is empty, so that 0.0
+    # gets a buffer before -0.0 is used.
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
+      actual = executor.submit(compute_on_tpu).result()
+    self.assertEqual(actual, compute("cpu"))
+
   def test_dropout_mean_of_entries(self):
     n = 5000
     p = 0.5

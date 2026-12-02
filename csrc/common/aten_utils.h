@@ -17,14 +17,14 @@
 #ifndef TORCH_TPU_CSRC_COMMON_ATEN_UTILS_H_
 #define TORCH_TPU_CSRC_COMMON_ATEN_UTILS_H_
 
-#include <cmath>
-#include <limits>
+#include <cstdint>
 #include <optional>
 #include <string_view>
 #include <utility>
 
 #include "ATen/core/ATen_fwd.h"
 #include "ATen/core/TensorBody.h"
+#include "absl/base/casts.h"
 #include "absl/log/absl_check.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
@@ -288,7 +288,9 @@ struct HashableScalar {
 };
 
 // at::Scalars also lack an == operator by default, so we need to define one
-// ourselves as well to support absl containers.
+// ourselves as well to support absl containers. Floating-point values compare
+// by bit pattern: -0.0 and 0.0 are different scalars, and a NaN is equal to a
+// NaN with the same bits.
 bool operator==(const HashableScalar& lhs, const HashableScalar& rhs);
 
 // Returns true if `scalar` can be cast to `scalar_type` without overflow,
@@ -313,7 +315,8 @@ absl::StatusOr<bool> CanCastScalarWithoutOverflow(const at::Scalar& scalar,
                                            at::ScalarType target_dtype);
 
 // Make c10::Scalar hashable for absl containers. This encodes both the target
-// type and host value of the scalar.
+// type and host value of the scalar. Like operator==, it uses the bit patterns
+// of floating-point values.
 template <typename H>
 H AbslHashValue(H h, const HashableScalar& hashable_scalar) {
   const c10::Scalar& scalar = hashable_scalar.scalar;
@@ -327,24 +330,14 @@ H AbslHashValue(H h, const HashableScalar& hashable_scalar) {
   const c10::ScalarType desired_scalar_type = hashable_scalar.scalar_type;
 
   switch (host_scalar_type) {
-    case c10::ScalarType::ComplexDouble: {
-      double real = scalar.toComplexDouble().real();
-      double imag = scalar.toComplexDouble().imag();
-      if (std::isnan(real)) {
-        real = std::numeric_limits<double>::quiet_NaN();
-      }
-      if (std::isnan(imag)) {
-        imag = std::numeric_limits<double>::quiet_NaN();
-      }
-      return H::combine(std::move(h), desired_scalar_type, real, imag);
-    }
-    case c10::ScalarType::Double: {
-      double val = scalar.toDouble();
-      if (std::isnan(val)) {
-        val = std::numeric_limits<double>::quiet_NaN();
-      }
-      return H::combine(std::move(h), desired_scalar_type, val);
-    }
+    case c10::ScalarType::ComplexDouble:
+      return H::combine(
+          std::move(h), desired_scalar_type,
+          absl::bit_cast<uint64_t>(scalar.toComplexDouble().real()),
+          absl::bit_cast<uint64_t>(scalar.toComplexDouble().imag()));
+    case c10::ScalarType::Double:
+      return H::combine(std::move(h), desired_scalar_type,
+                        absl::bit_cast<uint64_t>(scalar.toDouble()));
     case c10::ScalarType::UInt64:
       return H::combine(std::move(h), desired_scalar_type, scalar.toUInt64());
     case c10::ScalarType::Long:
