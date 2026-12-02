@@ -1,0 +1,420 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Manual-only workflow for running vllm-project/vllm-torchtpu serving
+# benchmarks (single-arm or colocated single-host A/B) on TPU v7x runners.
+#
+# This workflow intentionally defines ONLY `workflow_dispatch` so it never
+# triggers automatically on push, pull_request, or schedule.
+#
+# Benchmarks and named collections live in `ci/vllm_benchmarks.json`.
+
+name: Manual vLLM TorchTPU Benchmarks
+
+on:
+  workflow_dispatch:
+    inputs:
+      benchmarks:
+        description: >-
+          Comma-separated catalog names, collections (e.g. 'collection:smoke',
+          'collection:guard', 'collection:qwen3.5', 'collection:core_4chip'),
+          or uncataloged vllm-torchtpu configs via 'config:<name>'. Ignored
+          when custom_script is set.
+        required: false
+        type: string
+        default: "collection:smoke"
+      custom_script:
+        description: >-
+          Optional relative script path inside vllm-torchtpu (must start with
+          'scripts/', e.g. 'scripts/vllm/benchmark/inferencex/qwen3.5/sweep.sh')
+          to run a model-specific script not in ci/vllm_benchmarks.json.
+        required: false
+        type: string
+        default: ""
+      custom_args:
+        description: >-
+          Optional shell-quoted CLI flags appended to the benchmark script
+          (supports '{results_dir}' placeholder).
+        required: false
+        type: string
+        default: ""
+      extra_env_json:
+        description: >-
+          Optional JSON object of env var overrides merged on top of catalog
+          defaults (e.g. '{"EXTRA_SERVE_ARGS":"--block-size 256",
+          "CAPTURE_PROFILE":"1","BENCHMARK_WARMUP_RUNS":"1"}').
+        required: false
+        type: string
+        default: "{}"
+      runner_override:
+        description: >-
+          Optional TPU runner override ('default' uses each catalog entry's
+          configured runner, or linux-x86-tpu7x-224-4tpu for ad-hoc runs).
+        required: false
+        type: choice
+        default: "default"
+        options:
+          - "default"
+          - "linux-x86-tpu7x-56-1tpu"
+          - "linux-x86-tpu7x-224-4tpu"
+      experiment_ref:
+        description: >-
+          Git ref of torch_tpu to benchmark (40-char SHA, branch, tag, or
+          same-repo 'refs/pull/<N>/head'). For fork PRs pass the reviewed
+          40-char SHA. Defaults to the ref this workflow runs on.
+        required: false
+        type: string
+        default: ""
+      baseline_ref:
+        description: >-
+          Optional baseline torch_tpu git ref for colocated A/B comparison on
+          the same TPU runner. Builds baseline and experiment wheels in
+          parallel.
+        required: false
+        type: string
+        default: ""
+      torch_tpu_wheel:
+        description: >-
+          Optional pre-built Python 3.12 wheel ('gs://...' or 'container') for
+          the experiment arm. Skips building experiment_ref when set.
+        required: false
+        type: string
+        default: ""
+      baseline_torch_tpu_wheel:
+        description: >-
+          Optional pre-built Python 3.12 wheel ('gs://...' or 'container') for
+          the baseline arm. Enables A/B mode even without baseline_ref.
+        required: false
+        type: string
+        default: ""
+      repeats:
+        description: >-
+          Number of rounds per benchmark (interleaved baseline -> experiment on
+          the same host in A/B mode).
+        required: false
+        type: choice
+        default: "1"
+        options:
+          - "1"
+          - "2"
+          - "3"
+      vllm_image:
+        description: >-
+          vllm-torchtpu container image with an explicit tag and/or digest
+          (default: docker.io/vllm/vllm-torchtpu:nightly). The resolve job pins
+          it to its sha256 digest so every matrix job runs the same image.
+        required: false
+        type: string
+        default: "docker.io/vllm/vllm-torchtpu:nightly"
+      vllm_ref:
+        description: >-
+          Optional vllm-project/vllm-torchtpu branch, tag, or 40-char commit SHA
+          to check out for scripts/configs (empty uses /workspace/vllm-torchtpu
+          from vllm_image). Resolved to a commit SHA once in the resolve job;
+          pull-request refs are rejected, pass the reviewed SHA instead.
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+env:
+  VLLM_TORCHTPU_REPO_URL: https://github.com/vllm-project/vllm-torchtpu.git
+
+jobs:
+  resolve:
+    name: Resolve refs and benchmark matrix
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      sha: ${{ steps.commit.outputs.sha }}
+      base_sha: ${{ steps.commit.outputs.base_sha }}
+      matrix: ${{ steps.select.outputs.matrix }}
+      ab_mode: ${{ steps.select.outputs.ab_mode }}
+      vllm_image: ${{ steps.pin.outputs.vllm_image }}
+      vllm_sha: ${{ steps.pin.outputs.vllm_sha }}
+      repeats: ${{ steps.select.outputs.repeats }}
+      need_exp_wheel_build: ${{ steps.select.outputs.need_exp_wheel_build }}
+      need_base_wheel_build: ${{ steps.select.outputs.need_base_wheel_build }}
+      exp_wheel: ${{ steps.select.outputs.exp_wheel }}
+      base_wheel: ${{ steps.select.outputs.base_wheel }}
+    steps:
+      - name: Checkout TorchTPU
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Validate inputs and expand benchmark matrix
+        id: select
+        shell: bash
+        env:
+          BENCHMARKS: ${{ inputs.benchmarks }}
+          CUSTOM_SCRIPT: ${{ inputs.custom_script }}
+          CUSTOM_ARGS: ${{ inputs.custom_args }}
+          EXTRA_ENV_JSON: ${{ inputs.extra_env_json }}
+          RUNNER_OVERRIDE: ${{ inputs.runner_override }}
+          VLLM_IMAGE: ${{ inputs.vllm_image }}
+          VLLM_REF: ${{ inputs.vllm_ref }}
+          REPEATS: ${{ inputs.repeats }}
+          BASELINE_REF: ${{ inputs.baseline_ref }}
+          EXP_WHEEL: ${{ inputs.torch_tpu_wheel }}
+          BASE_WHEEL: ${{ inputs.baseline_torch_tpu_wheel }}
+        run: |
+          set -euo pipefail
+          python3 ci/tools/vllm_benchmark_runner.py resolve \
+            --catalog ci/vllm_benchmarks.json \
+            --benchmarks="${BENCHMARKS}" \
+            --custom-script="${CUSTOM_SCRIPT}" \
+            --custom-args="${CUSTOM_ARGS}" \
+            --extra-env-json="${EXTRA_ENV_JSON}" \
+            --runner-override="${RUNNER_OVERRIDE}" \
+            --vllm-image="${VLLM_IMAGE}" \
+            --vllm-ref="${VLLM_REF}" \
+            --repeats="${REPEATS}" \
+            --baseline-ref="${BASELINE_REF}" \
+            --torch-tpu-wheel="${EXP_WHEEL}" \
+            --baseline-torch-tpu-wheel="${BASE_WHEEL}" \
+            --github-output="${GITHUB_OUTPUT}"
+
+      - name: Resolve torch_tpu commit(s)
+        id: commit
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          EXPERIMENT_REF: ${{ inputs.experiment_ref || github.sha }}
+          # Normalized (stripped) by the select step so every job agrees on
+          # whether a wheel or baseline ref was supplied.
+          BASELINE_REF: ${{ steps.select.outputs.baseline_ref }}
+          EXP_WHEEL: ${{ steps.select.outputs.exp_wheel }}
+          BASE_WHEEL: ${{ steps.select.outputs.base_wheel }}
+        run: |
+          set -euo pipefail
+          check_fork_pr_ref() {
+            local label="$1"
+            local ref="$2"
+            if [[ "${ref}" == +* || "${ref}" == -* || "${ref}" == *:* || "${ref}" == *'*'* || "${ref}" =~ [[:space:]] ]]; then
+              echo "::error::${label} must be a single git ref or commit SHA (got '${ref}')."
+              exit 1
+            fi
+            if [[ "${ref}" =~ ^(refs/)?pull/([0-9]+)(/.*)?$ ]]; then
+              local pr_num="${BASH_REMATCH[2]}"
+              local pr_json head_repo base_repo
+              if ! pr_json="$(gh api "repos/${GH_REPO}/pulls/${pr_num}")"; then
+                echo "::error::Could not inspect PR #${pr_num} for ${label} ('${ref}')."
+                exit 1
+              fi
+              head_repo="$(printf '%s' "${pr_json}" | jq -r '.head.repo.full_name // ""')"
+              base_repo="$(printf '%s' "${pr_json}" | jq -r '.base.repo.full_name // ""')"
+              if [[ -z "${head_repo}" || "${head_repo}" != "${base_repo}" ]]; then
+                echo "::error::${label} cannot use moving ref '${ref}' for fork PR #${pr_num}; pass the reviewed 40-char commit SHA instead."
+                exit 1
+              fi
+            fi
+          }
+
+          exp_sha=""
+          if [[ -z "${EXP_WHEEL}" ]]; then
+            check_fork_pr_ref "experiment_ref" "${EXPERIMENT_REF}"
+            git fetch --depth=1 -- origin "${EXPERIMENT_REF}"
+            exp_sha="$(git rev-parse 'FETCH_HEAD^{commit}')"
+            echo "sha=${exp_sha}" >> "${GITHUB_OUTPUT}"
+          else
+            echo "sha=${GITHUB_SHA}" >> "${GITHUB_OUTPUT}"
+          fi
+
+          if [[ -n "${BASELINE_REF}" && -z "${BASE_WHEEL}" ]]; then
+            check_fork_pr_ref "baseline_ref" "${BASELINE_REF}"
+            git fetch --depth=1 -- origin "${BASELINE_REF}"
+            base_sha="$(git rev-parse 'FETCH_HEAD^{commit}')"
+            if [[ -z "${EXP_WHEEL}" && "${base_sha}" == "${exp_sha}" ]]; then
+              echo "::error::baseline_ref and experiment_ref resolved to the same commit (${exp_sha}); A/B mode requires distinct commits."
+              exit 1
+            fi
+            echo "base_sha=${base_sha}" >> "${GITHUB_OUTPUT}"
+          else
+            echo "base_sha=" >> "${GITHUB_OUTPUT}"
+          fi
+
+      # Pin the (possibly mutable) image tag and vllm-torchtpu ref exactly once
+      # so every matrix job runs the same immutable image and scripts commit.
+      - name: Pin vllm-torchtpu image digest and scripts commit
+        id: pin
+        shell: bash
+        env:
+          VLLM_IMAGE: ${{ steps.select.outputs.vllm_image }}
+          VLLM_REF: ${{ steps.select.outputs.vllm_ref }}
+        run: |
+          set -euo pipefail
+          digest="$(docker buildx imagetools inspect --format '{{json .Manifest}}' "${VLLM_IMAGE}" | jq -r '.digest')"
+          pinned_image="$(python3 ci/tools/vllm_benchmark_runner.py pin-image --image="${VLLM_IMAGE}" --digest="${digest}")"
+          echo "Pinned ${VLLM_IMAGE} to ${pinned_image}"
+          echo "vllm_image=${pinned_image}" >> "${GITHUB_OUTPUT}"
+
+          vllm_sha=""
+          if [[ -n "${VLLM_REF}" ]]; then
+            ref_dir="${RUNNER_TEMP}/vllm-torchtpu-ref"
+            rm -rf "${ref_dir}"
+            git init --quiet "${ref_dir}"
+            git -C "${ref_dir}" fetch --depth=1 -- "${VLLM_TORCHTPU_REPO_URL}" "${VLLM_REF}"
+            vllm_sha="$(git -C "${ref_dir}" rev-parse 'FETCH_HEAD^{commit}')"
+            echo "Pinned vllm_ref ${VLLM_REF} to ${vllm_sha}"
+          fi
+          echo "vllm_sha=${vllm_sha}" >> "${GITHUB_OUTPUT}"
+
+  build_wheel:
+    name: Build experiment torch_tpu wheel (py3.12)
+    needs: [resolve]
+    if: ${{ needs.resolve.outputs.need_exp_wheel_build == 'true' }}
+    runs-on: linux-x86-n4-16
+    container:
+      image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build@sha256:b2c17f237085d2c4da3934d5b1a3e0c776e032a1e6720050d4fd64b99384e449"  # Tag infrastructure-public-image-ba4c011a794e (built 2026-11-30)
+      options: --ipc=host
+    outputs:
+      gcs_wheel_path: ${{ steps.build.outputs.gcs_wheel_path }}
+    steps:
+      - name: Checkout TorchTPU (experiment)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ needs.resolve.outputs.sha }}
+          persist-credentials: false
+      - name: Build and upload wheel
+        id: build
+        uses: ./.github/actions/build-wheel
+        env:
+          WHEEL_VERSION_EXTRAS: .dev${{ github.run_id }}1
+        with:
+          python_version: "3.12"
+
+  build_baseline_wheel:
+    name: Build baseline torch_tpu wheel (py3.12)
+    needs: [resolve]
+    if: ${{ needs.resolve.outputs.need_base_wheel_build == 'true' }}
+    runs-on: linux-x86-n4-16
+    container:
+      image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build@sha256:b2c17f237085d2c4da3934d5b1a3e0c776e032a1e6720050d4fd64b99384e449"  # Tag infrastructure-public-image-ba4c011a794e (built 2026-11-30)
+      options: --ipc=host
+    outputs:
+      gcs_wheel_path: ${{ steps.build.outputs.gcs_wheel_path }}
+    steps:
+      - name: Checkout TorchTPU (baseline)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ needs.resolve.outputs.base_sha }}
+          persist-credentials: false
+      - name: Build and upload wheel
+        id: build
+        uses: ./.github/actions/build-wheel
+        env:
+          WHEEL_VERSION_EXTRAS: .dev${{ github.run_id }}0
+        with:
+          python_version: "3.12"
+
+  run_vllm_benchmark:
+    name: "vLLM: ${{ matrix.benchmark.name }}"
+    needs: [resolve, build_wheel, build_baseline_wheel]
+    if: >-
+      !cancelled() &&
+      needs.resolve.result == 'success' &&
+      (needs.build_wheel.result == 'success' ||
+       needs.build_wheel.result == 'skipped') &&
+      (needs.build_baseline_wheel.result == 'success' ||
+       needs.build_baseline_wheel.result == 'skipped')
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.resolve.outputs.matrix) }}
+    runs-on: ${{ matrix.benchmark.runner }}
+    timeout-minutes: ${{ matrix.benchmark.timeout_minutes }}
+    container:
+      # Allowlisted and pinned to an immutable sha256 digest in the resolve job.
+      image: ${{ needs.resolve.outputs.vllm_image }}  # zizmor: ignore[unpinned-images]
+      options: --ipc=host
+    steps:
+      - name: Checkout TorchTPU runner scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Fix git workspace ownership
+        shell: bash
+        run: |
+          git config --global --add safe.directory "${GITHUB_WORKSPACE}"
+
+      - name: Resolve vllm-torchtpu scripts directory
+        id: vllm_repo
+        shell: bash
+        env:
+          VLLM_SHA: ${{ needs.resolve.outputs.vllm_sha }}
+        run: |
+          set -euo pipefail
+          vllm_dir="/workspace/vllm-torchtpu"
+          if [[ -n "${VLLM_SHA}" ]]; then
+            if [[ ! "${VLLM_SHA}" =~ ^[0-9a-f]{40}$ ]]; then
+              echo "::error::Resolved vllm-torchtpu commit must be a 40-char SHA (got '${VLLM_SHA}')."
+              exit 1
+            fi
+            if [[ ! -d "${vllm_dir}/.git" ]]; then
+              vllm_dir="${RUNNER_TEMP}/vllm-torchtpu"
+              rm -rf "${vllm_dir}"
+              git init --quiet "${vllm_dir}"
+            fi
+            # Fetch the pinned commit from the canonical repo URL, never from
+            # whatever `origin` the container image configured.
+            git -C "${vllm_dir}" fetch --depth=1 -- "${VLLM_TORCHTPU_REPO_URL}" "${VLLM_SHA}"
+            git -C "${vllm_dir}" checkout --force --detach FETCH_HEAD
+            actual_sha="$(git -C "${vllm_dir}" rev-parse HEAD)"
+            if [[ "${actual_sha}" != "${VLLM_SHA}" ]]; then
+              echo "::error::Checked out ${actual_sha}, expected ${VLLM_SHA}."
+              exit 1
+            fi
+          fi
+          echo "vllm_dir=${vllm_dir}" >> "${GITHUB_OUTPUT}"
+
+      - name: Run vLLM TorchTPU benchmark
+        shell: bash
+        env:
+          SPEC_JSON: ${{ matrix.benchmark.spec_json }}
+          EXP_WHEEL: ${{ needs.resolve.outputs.exp_wheel || needs.build_wheel.outputs.gcs_wheel_path }}
+          BASE_WHEEL: ${{ needs.resolve.outputs.base_wheel || needs.build_baseline_wheel.outputs.gcs_wheel_path }}
+          EXP_DESC: ${{ needs.resolve.outputs.exp_wheel || needs.resolve.outputs.sha }}
+          BASE_DESC: ${{ needs.resolve.outputs.base_wheel || needs.resolve.outputs.base_sha }}
+          REPEATS: ${{ needs.resolve.outputs.repeats }}
+          VLLM_DIR: ${{ steps.vllm_repo.outputs.vllm_dir }}
+          VLLM_IMAGE: ${{ needs.resolve.outputs.vllm_image }}
+          WORK_DIR: ${{ runner.temp }}/vllm_bench
+        run: |
+          set -euo pipefail
+          python3 ci/tools/vllm_benchmark_runner.py run \
+            --spec-json="${SPEC_JSON}" \
+            --exp-wheel="${EXP_WHEEL}" \
+            --base-wheel="${BASE_WHEEL}" \
+            --exp-desc="${EXP_DESC}" \
+            --base-desc="${BASE_DESC}" \
+            --repeats="${REPEATS}" \
+            --vllm-dir="${VLLM_DIR}" \
+            --work-dir="${WORK_DIR}" \
+            --image="${VLLM_IMAGE}"
+
+      - name: Upload benchmark results and logs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: vllm-bench-${{ matrix.benchmark.artifact_name }}-${{ github.run_id }}
+          path: ${{ runner.temp }}/vllm_bench/results
+          if-no-files-found: ignore
+          retention-days: 14
