@@ -663,6 +663,16 @@ DYNAMISM_DENY_LISTS: DenyList = {
         # var_mean reshape reassociation fails (eager) and local_scalar_dense
         # cannot materialize a placeholder tensor (compile / compile_grad).
         "nn.functional.group_norm": ALL_MODES,
+        # Unchunked Path A delegates to aten::linear ->
+        # aten::cross_entropy_loss, which inherits cross_entropy's lack of
+        # bounded dynamism support. Trailing "." denies only the unnamed base
+        # variant so chunked / chunked_none variants execute under bounded
+        # dynamism.
+        **if_torch_ge(
+            (2, 12),
+            {"nn.functional.linear_cross_entropy.": ALL_MODES},
+            require_attr="nn.functional.linear_cross_entropy",
+        ),
         # Queries static dim size (dimension size -9223372036854775808). Eager
         # aborts the test process, and compile fails to inline MLIR functions.
         "nn.functional.max_pool1d": ALL_MODES,

@@ -712,24 +712,29 @@ TEST_EXCLUSIONS: Final[_TestExclusions] = {
             "test_invalid_reduction_strings": "*",
             "test_leaky_relu_inplace_with_neg_slope": "*",
             "test_linear_autograd": "*",
+            # TPU default bf16 MXU precision vs @tf32_on_and_off(0.005) (which
+            # does not widen tolerance on TPU).
             "test_linear_cross_entropy_batch_invariance": "*",
-            "test_linear_cross_entropy_linear_bias_chunked_matches_reference": (
-                "*"
-            ),
+            # TPU default bf16 MXU precision vs strict fp32 3*eps / ULP caps.
             "test_linear_cross_entropy_loss_default": "*",
-            "test_linear_cross_entropy_loss_no_grad": "*",
+            # Uses @parametrize_test("dtype", ...); fp16 exceeds 3*eps on bf16
+            # MXU and bf16 accurate bias=False exceeds 4-ULP cap.
             "test_linear_cross_entropy_loss_none_reduction_with_acc_dtype": "*",
+            # TPU default bf16 MXU precision vs strict fp32 3*eps / 16*eps caps.
             "test_linear_cross_entropy_loss_prob_target": "*",
             "test_linear_cross_entropy_loss_prob_target_none_reduction": "*",
+            # Uses @parametrize_test("dtype", ...); bf16 passes 6/6, fp16
+            # exceeds 3*eps on bf16 MXU.
             "test_linear_cross_entropy_loss_prob_target_none_reduction_with_acc_dtype": (
                 "*"
             ),
+            # Uses @parametrize_test("dtype", ...); fp16 exceeds 3*eps on bf16
+            # MXU and bf16 accurate bias=False exceeds ULP cap.
             "test_linear_cross_entropy_loss_prob_target_with_acc_dtype": "*",
             "test_linear_cross_entropy_loss_with_acc_dtype": "*",
-            "test_linear_cross_entropy_none_reduction_chunked_matches_reference": (
-                "*"
-            ),
-            "test_linear_cross_entropy_none_reduction_retain_graph": "*",
+            # Unchunked dtype-mismatch fallback delegates to
+            # aten::cross_entropy_loss(fp16_logits, fp32_prob_target), which
+            # currently returns fp16 instead of promoted fp32.
             "test_linear_cross_entropy_prob_target_dispatch": "*",
             "test_linear_inplace_activation": "*",
             "test_linear_sparse_inplace_activation": "*",
