@@ -452,12 +452,15 @@ absl::StatusOr<mlir::MlirOp> MakeConstantLike(mlir::MlirOp input,
 //
 // For f32 the test is done on the bit pattern (sign bit cleared, so -0.0 stays
 // zero) because TPU float comparators flush subnormals to zero, unlike CPU and
-// CUDA. Every other type uses a plain compare, which is already correct:
-// TPU widens f16 to f32 on entry, and f16 subnormals are normal f32 values.
+// CUDA.
 //
-// bf16 stays divergent. Its subnormals are f32 subnormals too, so that same
-// widening flushes them before any op of the computation runs and no lowering
-// can see them. See b/562066667.
+// For bf16, TPU flushes subnormals to zero before any op runs (b/562066667),
+// while host constant folding does not. Testing only the exponent bits
+// (`0x7F80` on the i16 bitcast) keeps host constant folding, TPU execution,
+// and the precompiled nonzero kernel consistent on bf16 subnormals and -0.0.
+//
+// Every other type uses a plain compare, which is already correct: TPU widens
+// f16 to f32 on entry, and f16 subnormals are normal f32 values.
 mlir::MlirOp GetNonzeroMask(mlir::MlirOp input);
 
 struct RngBitGeneratorResults {

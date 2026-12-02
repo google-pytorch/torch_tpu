@@ -972,6 +972,20 @@ mlir::MlirOp GetNonzeroMask(mlir::MlirOp input) {
                                     mlir::stablehlo::ComparisonDirection::NE);
   }
 
+  // TPU flushes bf16 subnormals to zero on entry, while host constant folding
+  // does not. Check only the exponent bits so both paths and the precompiled
+  // nonzero kernel agree on bf16 subnormals and -0.0.
+  if (input_type.getElementType().isBF16()) {
+    mlir::Type i16_type = input.getBuilder().getOpBuilder().getI16Type();
+    mlir::MlirOp input_bits =
+        mlir::stablehlo::BitcastConvert(input_type.clone(i16_type), input);
+    mlir::MlirOp exponent_mask = MakeConstantLike(input_bits, 0x7F80);
+    mlir::MlirOp exponent = mlir::stablehlo::And(input_bits, exponent_mask);
+    mlir::MlirOp zero_bits = MakeConstantLike(exponent, 0);
+    return mlir::stablehlo::Compare(exponent, zero_bits,
+                                    mlir::stablehlo::ComparisonDirection::NE);
+  }
+
   mlir::MlirOp zero = MakeConstantLike(input, 0);
   return mlir::stablehlo::Compare(input, zero,
                                   mlir::stablehlo::ComparisonDirection::NE);

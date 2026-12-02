@@ -17,6 +17,7 @@
 from collections.abc import Callable
 import functools
 import math
+import types
 from typing import Any
 
 from absl.testing import absltest
@@ -92,6 +93,32 @@ class UnboundedDynamicKernelTestBase(op_testing.TorchTpuVsCpuTestBase):
 
 _ALL_NONZERO = -1
 
+# Integer dtypes, and the signed dtype of the same width to build values in.
+_NONZERO_SIGNED_VIEWS = types.MappingProxyType({
+    torch.int32: torch.int32,
+    torch.uint32: torch.int32,
+    torch.int16: torch.int16,
+    torch.uint16: torch.int16,
+    torch.int8: torch.int8,
+})
+
+# Dtypes that the Mosaic nonzero kernels read as they are. The kernels of the
+# other dtypes need an unbounded dynamic HLO bitcast, which libtpu supports
+# from 0.0.54.
+_NONZERO_KERNEL_DTYPES = frozenset(
+    {torch.float32, torch.int32, torch.uint16, torch.uint8}
+)
+
+
+def _nonzero_kernels_disabled(dtype: torch.dtype) -> bool:
+  """Returns whether this libtpu is too old for the `dtype` nonzero kernels."""
+  return (
+      dtype not in _NONZERO_KERNEL_DTYPES
+      and oss_utils.is_oss()
+      and (ver := utils.libtpu_version()) is not None
+      and ver < (0, 0, 54)
+  )
+
 
 def _nonzero_case(
     shape: tuple[int, ...], k: int, dtype: torch.dtype = torch.float32
@@ -103,19 +130,38 @@ def _nonzero_case(
   k = size if k == _ALL_NONZERO else k
   i = torch.arange(size)
   selected = (i + 1) * k // size != i * k // size
-  if dtype == torch.float32:
+  if dtype.is_floating_point:
     # Spread inf/-2/subnormal/NaN nonzeros across +0.0 and -0.0 zeros.
+    info = torch.finfo(dtype)
+    subnormal = info.smallest_normal / 2
+    if dtype == torch.bfloat16:
+      # TPU flushes bfloat16 subnormals to zero.
+      subnormal = info.smallest_normal
     x = torch.where(
         selected,
-        torch.tensor([math.inf, -2.0, 1e-40])[i % 3],
+        torch.tensor([math.inf, -2.0, subnormal])[i % 3],
         torch.tensor([0.0, -0.0])[i % 2],
-    )
+    ).to(dtype)
     if k:
       x[-1] = math.nan
+  elif (signed := _NONZERO_SIGNED_VIEWS.get(dtype)) is not None:
+    # Nonzeros with the sign (or high) bit, or only that bit, set.
+    info = torch.iinfo(signed)
+    values = torch.tensor([-1, info.min, info.max, 1], dtype=signed)
+    x = torch.where(selected, values[i % 4], torch.zeros((), dtype=signed))
+    x = x.view(dtype)
   else:
     x = selected.to(dtype)
+  if dtype != torch.float32:
     name += "_" + str(dtype).removeprefix("torch.")
   return name, x.reshape(shape)
+
+
+def _nonzero_golden(x: torch.Tensor) -> torch.Tensor:
+  """Returns `torch.nonzero(x)` for dtypes that CPU torch doesn't support."""
+  if x.dtype in (torch.uint16, torch.uint32):
+    return torch.nonzero(x.view(_NONZERO_SIGNED_VIEWS[x.dtype]))
+  return torch.nonzero(x)
 
 
 _NONZERO_SERVED_CASES = (
@@ -187,12 +233,41 @@ _NONZERO_SERVED_CASES = (
     _nonzero_case((1, 2, 1, 2, 8, 129), _ALL_NONZERO, torch.uint8),
     _nonzero_case((2, 1, 2, 1, 2, 8, 129), 99, torch.uint8),
     _nonzero_case((1, 2, 1, 2, 1, 2, 8, 129), _ALL_NONZERO, torch.uint8),
-    # bool reuses the U8 kernels via an HLO bitcast from PRED to U8; cover
-    # both 1-D tile sizes, 2-D, and N-D without duplicating the U8 edge cases.
+    # S32 uses native S32 kernels; U32 reuses them, and S8 and bool the U8
+    # kernels, via an HLO bitcast and a per-dtype mask: all bits of an integer,
+    # all but the sign of a float.
+    _nonzero_case((9, 1100), 1025, torch.int32),
+    _nonzero_case((3000,), 1025, torch.int32),
+    _nonzero_case((128,), _ALL_NONZERO, torch.int32),
+    _nonzero_case((2, 3, 8, 129), 777, torch.int32),
+    _nonzero_case((9, 129), 1025, torch.uint32),
+    _nonzero_case((513,), 7, torch.uint32),
+    _nonzero_case((5, 5), 3, torch.int8),
+    _nonzero_case((513,), 7, torch.int8),
+    _nonzero_case((2, 8, 129), 1025, torch.int8),
     _nonzero_case((129,), 5, torch.bool),
     _nonzero_case((513,), 7, torch.bool),
     _nonzero_case((9, 129), 10, torch.bool),
     _nonzero_case((2, 8, 129), 10, torch.bool),
+    # 16-bit dtypes share U16 kernels, which pack two rows (of 128 for 1-D) to
+    # a word: odd row counts, several tiles per row, wide rows, flushes, each
+    # default 1-D tile from T(256) to T(1024), then N-D.
+    _nonzero_case((17, 257), 5, torch.bfloat16),
+    _nonzero_case((9, 1100), _ALL_NONZERO, torch.bfloat16),
+    _nonzero_case((5, 16385), 1025, torch.bfloat16),
+    _nonzero_case((16,), 5, torch.bfloat16),
+    _nonzero_case((257,), 3, torch.bfloat16),
+    _nonzero_case((513,), _ALL_NONZERO, torch.bfloat16),
+    _nonzero_case((3000,), 1025, torch.bfloat16),
+    _nonzero_case((40000,), 777, torch.bfloat16),
+    _nonzero_case((2, 3, 8, 129), 777, torch.bfloat16),
+    _nonzero_case((1, 2, 1, 2, 1, 2, 8, 129), _ALL_NONZERO, torch.bfloat16),
+    _nonzero_case((9, 129), 1025, torch.float16),
+    _nonzero_case((300,), 7, torch.float16),
+    _nonzero_case((9, 129), 1025, torch.int16),
+    _nonzero_case((40000,), 777, torch.int16),
+    _nonzero_case((5, 5), 3, torch.uint16),
+    _nonzero_case((2, 8, 129), 99, torch.uint16),
 )
 
 _NONZERO_NOT_SERVED_CASES = (
@@ -201,11 +276,12 @@ _NONZERO_NOT_SERVED_CASES = (
     _nonzero_case((5, 1), 5),
     _nonzero_case((5, 3), 5),
     _nonzero_case((2, 4, 4), 5),
-    # Nor is it T(8,128)(4,1) for U8 or bool, e.g. T(32,128)(4,1) when M is a
-    # multiple of 32.
+    # Nor is it T(8,128)(4,1) for 8-bit dtypes, e.g. T(32,128)(4,1) when M is
+    # a multiple of 32, or T(8,128)(2,1) for 16-bit dtypes.
     _nonzero_case((3, 7), 5, torch.uint8),
     _nonzero_case((32, 129), 5, torch.uint8),
     _nonzero_case((32, 129), 5, torch.bool),
+    _nonzero_case((3, 7), 5, torch.bfloat16),
     # K = 0 skips the index graph; K <= rank rounded up to a power of two uses
     # row-major S64[K,rank] layout.
     _nonzero_case((17, 257), 0),
@@ -215,10 +291,8 @@ _NONZERO_NOT_SERVED_CASES = (
     _nonzero_case((3000,), 1),
     _nonzero_case((16,), 1),
     _nonzero_case((2, 8, 129), 4),
-    # Neither F32, U8, nor bool, or rank above 8.
-    _nonzero_case((17, 257), 5, torch.bfloat16),
-    _nonzero_case((3000,), 5, torch.bfloat16),
-    _nonzero_case((16,), 5, torch.bfloat16),
+    # 64-bit dtype, or rank above 8.
+    _nonzero_case((17, 257), 5, torch.int64),
     _nonzero_case((1,) * 7 + (5, 5), 10),
 )
 
@@ -358,31 +432,33 @@ class DynamicOpsTest(UnboundedDynamicKernelTestBase):
 
   @parameterized.named_parameters(*_NONZERO_SERVED_CASES)
   def test_nonzero_served(self, x: torch.Tensor):
-    if (
-        x.dtype == torch.bool
-        and oss_utils.is_oss()
-        and (ver := utils.libtpu_version()) is not None
-        and ver < (0, 0, 54)
-    ):
+    if _nonzero_kernels_disabled(x.dtype):
       torch.tpu._clear_cache()  # pylint: disable=protected-access
       torch.nonzero(torch.zeros_like(x).to("tpu"))  # Warm up the count graph.
-      self.run_and_check_cache(torch.nonzero, x, served=False)
+      self.run_and_check_cache(
+          torch.nonzero, x, served=False, expected=_nonzero_golden(x)
+      )
       return
 
     # Warm up the dynamic index kernel and this shape's static count graph
     # (a CPU-to-TPU copy avoids fusing constant ops into either graph).
     torch.nonzero(torch.ones_like(x).to("tpu"))
 
-    (x_tpu,), result = self.run_and_check_cache(torch.nonzero, x, served=True)
+    (x_tpu,), result = self.run_and_check_cache(
+        torch.nonzero, x, served=True, expected=_nonzero_golden(x)
+    )
 
-    if x.dtype == torch.float32:
-      # XLA's default 1-D tile: N rounded up to a power of two in [128, 1024].
-      tiles_1d = [[min(max(128, 1 << (x.numel() - 1).bit_length()), 1024)]]
+    # XLA's default 1-D tile: N rounded up to a power of two in
+    # [128 * per_word, 1024]. Narrower dtypes pack `per_word` rows (of 128 for
+    # 1-D) to a word.
+    per_word = 4 // x.element_size()
+    tile_1d = min(max(128 * per_word, 1 << (x.numel() - 1).bit_length()), 1024)
+    if per_word == 1:
+      tiles_1d = [[tile_1d]]
       tiles = [[8, 128]]
     else:
-      # U8 and bool tiles pack four rows (of 128 for 1-D) to a word.
-      tiles_1d = [[512 if x.numel() <= 512 else 1024], [128], [4, 1]]
-      tiles = [[8, 128], [4, 1]]
+      tiles_1d = [[tile_1d], [128], [per_word, 1]]
+      tiles = [[8, 128], [per_word, 1]]
     # (minor_to_major, tiles, element_size_in_bits); see nonzero_indices.h.
     self.assertEqual(
         torch.tpu.get_device_layout_if_materialized(x_tpu),
@@ -393,6 +469,84 @@ class DynamicOpsTest(UnboundedDynamicKernelTestBase):
     self.assertEqual(
         torch.tpu.get_device_layout_if_materialized(result),
         ([0, 1], [[1 << (x.ndim - 1).bit_length(), 128]], 0),
+    )
+
+  @parameterized.named_parameters(("1d", (3000,)), ("2d", (9, 129)))
+  def test_nonzero_bfloat16_subnormals_are_zero(self, shape: tuple[int, ...]):
+    if _nonzero_kernels_disabled(torch.bfloat16):
+      self.skipTest("libtpu is too old for the bfloat16 nonzero kernels.")
+    # TPU computations flush bfloat16 subnormals to zero as they read them, so
+    # the count graph doesn't count them, unlike CPU torch.nonzero, and the
+    # index kernel must not find them either: it only looks at the exponent.
+    # The smallest, the largest and a negative subnormal, the smallest normal,
+    # 1.0, 0.0 and -0.0.
+    bits = torch.tensor(
+        [0x0001, 0x007F, 0x0040 - 0x8000, 0x0080, 0x3F80, 0x0000, -0x8000],
+        dtype=torch.int16,
+    )
+    is_nonzero = torch.tensor([False, False, False, True, True, False, False])
+    i = torch.arange(math.prod(shape)) % len(bits)
+    x = bits[i].view(torch.bfloat16).reshape(shape)
+    # Warm up the dynamic index kernel and this shape's static count graph.
+    torch.nonzero(torch.ones_like(x).to("tpu"))
+
+    self.run_and_check_cache(
+        torch.nonzero,
+        x,
+        served=True,
+        expected=torch.nonzero(is_nonzero[i].reshape(shape)),
+    )
+
+  def test_nonzero_bfloat16_deferred_subnormals_are_zero(self):
+    # Deferred constant-foldable bfloat16 subnormals must fold to zero in
+    # GetNonzeroMask so host HloConstantFolding agrees with TPU and the
+    # precompiled kernel's exponent-only mask (0x7f80).
+    x_all_subnormal = torch.flip(
+        torch.ones((9, 128), dtype=torch.int16, device="tpu").view(
+            torch.bfloat16
+        ),
+        [0],
+    )
+    self.assert_close(
+        golden_result=torch.empty((0, 2), dtype=torch.int64),
+        torch_tpu_result=torch.nonzero(x_all_subnormal).cpu(),
+    )
+
+    expected_hits = 0 if _nonzero_kernels_disabled(torch.bfloat16) else 1
+    # Warm up the 2-D bfloat16 index kernel so the mixed deferred input below
+    # exercises it directly when supported by this libtpu.
+    torch.tpu._clear_cache()  # pylint: disable=protected-access
+    before_warmup = torch.tpu._get_cache_stats()  # pylint: disable=protected-access
+    torch.nonzero(torch.ones((9, 128), dtype=torch.bfloat16).to("tpu"))
+    torch.accelerator.synchronize()
+    after_warmup = torch.tpu._get_cache_stats()  # pylint: disable=protected-access
+    self.assertEqual(
+        after_warmup.num_unbounded_dynamic_hits
+        - before_warmup.num_unbounded_dynamic_hits,
+        expected_hits,
+    )
+
+    before = torch.tpu._get_cache_stats()  # pylint: disable=protected-access
+    x_mixed = torch.cat(
+        [
+            torch.ones((8, 128), dtype=torch.int16, device="tpu").view(
+                torch.bfloat16
+            ),
+            torch.ones((1, 128), dtype=torch.bfloat16, device="tpu"),
+        ],
+        dim=0,
+    )
+    result = torch.nonzero(x_mixed)
+    torch.accelerator.synchronize()
+    after = torch.tpu._get_cache_stats()  # pylint: disable=protected-access
+
+    expected = torch.stack(
+        [torch.full((128,), 8, dtype=torch.int64), torch.arange(128)], dim=1
+    )
+    self.assert_close(golden_result=expected, torch_tpu_result=result.cpu())
+    self.assertEqual(
+        after.num_unbounded_dynamic_hits - before.num_unbounded_dynamic_hits,
+        expected_hits,
     )
 
   @parameterized.named_parameters(*_NONZERO_NOT_SERVED_CASES)

@@ -3274,5 +3274,66 @@ TEST(GetNonzeroMask, ComplexBoundedDynamicPreservesBounds) {
   EXPECT_THAT(GetBoundedDims(mask), ElementsAre(0));
 }
 
+TEST(GetNonzeroMask, Bf16MasksExponentBits) {
+  OpBuilderUtilsBuilder op_builder_utils_builder;
+  mlir::ModuleBuilder& mb = op_builder_utils_builder.get();
+  mlir::func::FunctionBuilder fb(mb, "main");
+  mlir::Type tensor_type =
+      mlir::makeTensorType(fb.getContext(), {2, 3}, mlir::ElementType::BF16);
+  mlir::MlirOp arg = mlir::func::Argument(fb, tensor_type);
+
+  mlir::MlirOp mask = GetNonzeroMask(arg);
+  mlir::func::Return(fb, mask);
+  mlir::OwningOpRef<mlir::ModuleOp> module = mb.build();
+
+  ASSERT_TRUE(mlir::succeeded(mlir::verify(module.get())))
+      << DebugString(module.get());
+  const mlir::RankedTensorType mask_type = GetTensorTypeOrDie(mask);
+  EXPECT_TRUE(IsBooleanType(mask_type));
+  EXPECT_THAT(mask_type.getShape(), ElementsAre(2, 3));
+
+  auto compare_op = mask.getValue().getDefiningOp<mlir::stablehlo::CompareOp>();
+  ASSERT_TRUE(compare_op) << DebugString(module.get());
+  EXPECT_EQ(compare_op.getComparisonDirection(),
+            mlir::stablehlo::ComparisonDirection::NE);
+  auto and_op = compare_op.getLhs().getDefiningOp<mlir::stablehlo::AndOp>();
+  ASSERT_TRUE(and_op) << DebugString(module.get());
+  auto bitcast_op =
+      and_op.getLhs().getDefiningOp<mlir::stablehlo::BitcastConvertOp>();
+  ASSERT_TRUE(bitcast_op) << DebugString(module.get());
+  EXPECT_TRUE(mlir::cast<mlir::RankedTensorType>(bitcast_op.getType())
+                  .getElementType()
+                  .isInteger(16));
+  auto mask_const =
+      and_op.getRhs().getDefiningOp<mlir::stablehlo::ConstantOp>();
+  ASSERT_TRUE(mask_const) << DebugString(module.get());
+  auto mask_attr = mlir::cast<mlir::DenseElementsAttr>(mask_const.getValue());
+  EXPECT_EQ(mask_attr.getSplatValue<int16_t>(), 0x7F80);
+}
+
+TEST(GetNonzeroMask, Bf16BoundedDynamicPreservesBounds) {
+  OpBuilderUtilsBuilder op_builder_utils_builder;
+  mlir::ModuleBuilder& mb = op_builder_utils_builder.get();
+  mlir::func::FunctionBuilder fb(mb, "main");
+  mlir::OpBuilder& op_builder = fb.getOpBuilder();
+  mlir::MlirOp base = mlir::func::Argument(
+      fb, mlir::RankedTensorType::get({8, 3}, op_builder.getBF16Type()));
+  mlir::MlirOp size = mlir::func::Argument(
+      fb, mlir::RankedTensorType::get({}, op_builder.getI32Type()));
+  mlir::MlirOp bounded =
+      mlir::stablehlo::SetDimensionSize(base, size, /*dim=*/0);
+
+  mlir::MlirOp mask = GetNonzeroMask(bounded);
+  mlir::func::Return(fb, mask);
+  mlir::OwningOpRef<mlir::ModuleOp> module = mb.build();
+
+  ASSERT_TRUE(mlir::succeeded(mlir::verify(module.get())))
+      << DebugString(module.get());
+  const mlir::RankedTensorType mask_type = GetTensorTypeOrDie(mask);
+  EXPECT_TRUE(IsBooleanType(mask_type));
+  EXPECT_THAT(GetStaticShape(mask), ElementsAre(8, 3));
+  EXPECT_THAT(GetBoundedDims(mask), ElementsAre(0));
+}
+
 }  // namespace
 }  // namespace torch_tpu
