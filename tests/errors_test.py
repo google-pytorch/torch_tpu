@@ -5578,13 +5578,264 @@ class TpuVsGpuErrorTest(et.ErrorTestBase):
       torch.linspace(0, 10, -1, device=et.device(), out=out)
 
   def test_linspace_bool_error(self):
+    out = torch.empty(5, dtype=torch.bool, device=et.device())
     with et.assert_raises_message(
-        RuntimeError,
-        tpu="""linspace(): expected output dtype to be other than bool, got bool""",
+        NotImplementedError,
+        tpu="""linspace(): not implemented for bool""",
         gpu=""""linspace_cuda" not implemented for 'Bool'""",
     ):
-      out = torch.empty(5, dtype=torch.bool, device=et.device())
       torch.linspace(0, 10, 5, out=out)
+
+  @parameterized.named_parameters(
+      (
+          "float8_e4m3fn_steps2",
+          torch.float8_e4m3fn,
+          2,
+          "float8_e4m3fn",
+          "\"linspace_cuda\" not implemented for 'Float8_e4m3fn'",
+      ),
+      (
+          "float4_e2m1fn_x2_steps2",
+          torch.float4_e2m1fn_x2,
+          2,
+          "float4_e2m1fn_x2",
+          "\"linspace_cuda\" not implemented for 'Float4_e2m1fn_x2'",
+      ),
+      (
+          "float4_e2m1fn_x2_steps1",
+          torch.float4_e2m1fn_x2,
+          1,
+          "float4_e2m1fn_x2",
+          "\"fill_cuda\" not implemented for 'Float4_e2m1fn_x2'",
+      ),
+      (
+          "uint16_steps2",
+          torch.uint16,
+          2,
+          "uint16",
+          "\"linspace_cuda\" not implemented for 'UInt16'",
+      ),
+      (
+          "uint32_steps2",
+          torch.uint32,
+          2,
+          "uint32",
+          "\"linspace_cuda\" not implemented for 'UInt32'",
+      ),
+      (
+          "uint64_steps2",
+          torch.uint64,
+          2,
+          "uint64",
+          "\"linspace_cuda\" not implemented for 'UInt64'",
+      ),
+  )
+  def test_linspace_unsupported_dtype_error(
+      self,
+      dtype: torch.dtype,
+      steps: int,
+      tpu_dtype_str: str,
+      gpu_msg: str,
+  ):
+    with et.assert_raises_message(
+        NotImplementedError,
+        tpu=f"""linspace(): not implemented for {tpu_dtype_str}""",
+        gpu=gpu_msg,
+    ):
+      torch.linspace(0, 10, steps, dtype=dtype, device=et.device())
+
+  @parameterized.named_parameters(
+      (
+          "int32_end_overflow",
+          0,
+          1e10,
+          2,
+          torch.int32,
+          (
+              "linspace(): value cannot be converted to type int32 without"
+              " overflow"
+          ),
+          "value cannot be converted to type int without overflow",
+      ),
+      (
+          "complex_to_real",
+          1 + 1j,
+          2,
+          2,
+          torch.float32,
+          (
+              "linspace(): value cannot be converted to type float32 without"
+              " overflow"
+          ),
+          "value cannot be converted to type float without overflow",
+      ),
+  )
+  def test_linspace_scalar_overflow_error(
+      self,
+      start: float | complex,
+      end: float | complex,
+      steps: int,
+      dtype: torch.dtype,
+      tpu_msg: str,
+      gpu_msg: str,
+  ):
+    out = torch.empty(steps, dtype=dtype, device=et.device())
+    with et.assert_raises_message(RuntimeError, tpu=tpu_msg, gpu=gpu_msg):
+      torch.linspace(start, end, steps, out=out)
+
+  def test_logspace_negative_steps(self):
+    out = torch.empty(5, device=et.device())
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""logspace(): expected steps to be >= 0, got -1""",
+        gpu="""number of steps must be non-negative""",
+    ):
+      torch.logspace(0, 10, -1, device=et.device(), out=out)
+
+  def test_logspace_bool_error(self):
+    out = torch.empty(5, dtype=torch.bool, device=et.device())
+    with et.assert_raises_message(
+        NotImplementedError,
+        tpu="""logspace(): not implemented for bool""",
+        gpu=""""logspace_cuda" not implemented for 'Bool'""",
+    ):
+      torch.logspace(0, 10, 5, out=out)
+
+  @parameterized.named_parameters(
+      (
+          "float8_e4m3fn_steps2",
+          torch.float8_e4m3fn,
+          2,
+          "float8_e4m3fn",
+          "\"logspace_cuda\" not implemented for 'Float8_e4m3fn'",
+      ),
+      (
+          "float4_e2m1fn_x2_steps2",
+          torch.float4_e2m1fn_x2,
+          2,
+          "float4_e2m1fn_x2",
+          "\"logspace_cuda\" not implemented for 'Float4_e2m1fn_x2'",
+      ),
+      (
+          "float4_e2m1fn_x2_steps1",
+          torch.float4_e2m1fn_x2,
+          1,
+          "float4_e2m1fn_x2",
+          "\"fill_cuda\" not implemented for 'Float4_e2m1fn_x2'",
+      ),
+      (
+          "uint16_steps2",
+          torch.uint16,
+          2,
+          "uint16",
+          "\"logspace_cuda\" not implemented for 'UInt16'",
+      ),
+      (
+          "uint32_steps2",
+          torch.uint32,
+          2,
+          "uint32",
+          "\"logspace_cuda\" not implemented for 'UInt32'",
+      ),
+      (
+          "uint64_steps2",
+          torch.uint64,
+          2,
+          "uint64",
+          "\"logspace_cuda\" not implemented for 'UInt64'",
+      ),
+  )
+  def test_logspace_unsupported_dtype_error(
+      self,
+      dtype: torch.dtype,
+      steps: int,
+      tpu_dtype_str: str,
+      gpu_msg: str,
+  ):
+    with et.assert_raises_message(
+        NotImplementedError,
+        tpu=f"""logspace(): not implemented for {tpu_dtype_str}""",
+        gpu=gpu_msg,
+    ):
+      torch.logspace(0, 10, steps, dtype=dtype, device=et.device())
+
+  @parameterized.named_parameters(
+      (
+          "int32_end_overflow",
+          0,
+          1e10,
+          2,
+          torch.int32,
+          (
+              "logspace(): value cannot be converted to type int32 without"
+              " overflow"
+          ),
+          "value cannot be converted to type int without overflow",
+      ),
+      (
+          "float16_steps1_pow_overflow",
+          5,
+          5,
+          1,
+          torch.float16,
+          (
+              "logspace(): value cannot be converted to type float16 without"
+              " overflow"
+          ),
+          "value cannot be converted to type c10::Half without overflow",
+      ),
+      (
+          "complex64_steps1_pow_overflow",
+          100,
+          100,
+          1,
+          torch.complex64,
+          (
+              "logspace(): value cannot be converted to type complex64 without"
+              " overflow"
+          ),
+          (
+              "value cannot be converted to type c10::complex<float> without"
+              " overflow"
+          ),
+      ),
+      (
+          "complex_to_real_steps2",
+          1 + 1j,
+          2,
+          5,
+          torch.float32,
+          (
+              "logspace(): value cannot be converted to type float32 without"
+              " overflow"
+          ),
+          "value cannot be converted to type float without overflow",
+      ),
+      (
+          "complex_to_real_steps1",
+          1 + 1j,
+          2,
+          1,
+          torch.float32,
+          (
+              "logspace(): value cannot be converted to type float64 without"
+              " overflow"
+          ),
+          "value cannot be converted to type double without overflow",
+      ),
+  )
+  def test_logspace_scalar_overflow_error(
+      self,
+      start: float | complex,
+      end: float | complex,
+      steps: int,
+      dtype: torch.dtype,
+      tpu_msg: str,
+      gpu_msg: str,
+  ):
+    out = torch.empty(steps, dtype=dtype, device=et.device())
+    with et.assert_raises_message(RuntimeError, tpu=tpu_msg, gpu=gpu_msg):
+      torch.logspace(start, end, steps, out=out)
 
   def test_arange_infinite_inputs(self):
     """Tests that arange fails on infinite inputs with expected error."""

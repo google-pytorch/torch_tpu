@@ -1046,6 +1046,9 @@ ACCURACY_OVERRIDES_VS_GPU_COMPILED = {
         torch.int8: {"atol": 7.5e-5},
         torch.uint8: {"atol": 7.5e-5},
     },
+    "logspace": {
+        torch.complex64: {"rtol": 4e-6, "atol": 1.3e-8},
+    },
     "lstm.input": {
         torch.bfloat16: {"atol": 1.2e-3},
         torch.float16: {"atol": 3e-4},
@@ -5503,13 +5506,49 @@ class TestOps(op_testing.OpInfoTestBase):
   def test_logdet(self):
     self.do_test_op("logdet")
 
-  @op_testing.unimplemented_on_tpu
   def test_logspace(self):
-    self.do_test_op("logspace")
+    def _skip_if(variant, op_input):
+      del variant
+      if "device" not in op_input.kwargs:
+        # Upstream sample_inputs_logspace yields a sample without a device
+        # kwarg (`SampleInput(1, args=(3, 1, 2.))`), which cannot run on TPU.
+        return True
+      if not op_testing.is_tpu_vs_gpu_compiled():
+        return False
+      dtype = op_input.kwargs.get("dtype")
+      steps = op_input.args[1] if len(op_input.args) >= 2 else None
+      if dtype == torch.bool and steps is not None and steps > 1:
+        # TODO(b/589910660): Eager CUDA rejects bool logspace for steps > 1
+        # (TorchTPU matches eager); compiled CUDA/Inductor decomposes it.
+        return True
+      # TODO(b/589923495): Inductor keeps float start/end (e.g. 4.3) in FP32
+      # while eager CUDA and TorchTPU cast them to output dtype on host.
+      start = op_input.input_value
+      end = op_input.args[0] if op_input.args else None
+      has_non_int_float = any(
+          isinstance(x, float) and not x.is_integer() for x in (start, end)
+      )
+      return (
+          dtype in (torch.float16, torch.bfloat16)
+          and steps is not None
+          and steps > 1
+          and has_non_int_float
+      )
 
-  @op_testing.unimplemented_on_tpu
+    self.do_test_op("logspace", skip_if=_skip_if)
+
   def test_logspace_tensor_overload(self):
-    self.do_test_op("logspace", variant_test_name="tensor_overload")
+    if op_testing.is_tpu_vs_gpu_compiled():
+      self.skipTest(
+          "torch.compile traces 0-D tensor start/end as placeholders whose"
+          " `.item()` call (`local_scalar_dense`) cannot materialize during"
+          " torch.compile."
+      )
+    self.do_test_op(
+        "logspace",
+        variant_test_name="tensor_overload",
+        skip_if=lambda variant, op_input: "device" not in op_input.kwargs,
+    )
 
   @op_testing.unimplemented_on_tpu
   def test_logsumexp(self):
