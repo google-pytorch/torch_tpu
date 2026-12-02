@@ -927,5 +927,98 @@ TEST_F(CompilationCacheTest,
   CompilationCache::ShutDown();
 }
 
+bool IsCompatibleMustNotBeCalled(absl::Span<const Shape>,
+                                 absl::Span<const Shape>) {
+  ADD_FAILURE() << "CompilationCache must not query "
+                   "UnboundedDynamicKernelRegistry with bounded-dynamic shapes";
+  return true;
+}
+
+struct BoundedDynamicSkipTestCase {
+  std::string test_name;
+  bool input_on_device_dynamic = false;
+  bool input_has_dynamic_dims = false;
+  bool output_on_device_dynamic = false;
+  bool output_has_dynamic_dims = false;
+};
+
+class UnboundedDynamicBoundedDynamicSkipTest
+    : public CompilationCacheTest,
+      public testing::WithParamInterface<BoundedDynamicSkipTestCase> {};
+
+TEST_P(UnboundedDynamicBoundedDynamicSkipTest, SkipsRegistryQuery) {
+  const BoundedDynamicSkipTestCase& param = GetParam();
+  CompilationCache& cache = CompilationCache::GetInstance();
+  const CompilationCacheKey kernel_key(
+      GraphKey(ExtentlessKey(Fingerprint(absl::StrCat(
+                   "bounded_dynamic_skips_registry_", param.test_name))),
+               DimensionsKey({})),
+      CompileOptionsKey({}));
+  UnboundedDynamicExecutionMetadata dynamic_meta;
+  dynamic_meta.is_compatible = IsCompatibleMustNotBeCalled;
+  const absl::Status status =
+      UnboundedDynamicKernelRegistry::GetInstance().RegisterKernel(
+          UnboundedDynamicKernelRegistration{
+              .kernel =
+                  UnboundedDynamicKernel{.build = CreateDummyExecutable,
+                                         .metadata = std::move(dynamic_meta),
+                                         .key = kernel_key,
+                                         .enabled_by_default = true}});
+  ASSERT_TRUE(status.ok() || absl::IsAlreadyExists(status)) << status;
+  const CompilationCacheKey lookup_key =
+      LookupKey(kernel_key.graph_key().extentless_key());
+
+  Shape input_shape(Dimensions({128, 128}), mlir::ElementType::F32);
+  if (param.input_on_device_dynamic) {
+    input_shape.set_on_device_shape_is_dynamic(true);
+  }
+  if (param.input_has_dynamic_dims) {
+    input_shape.dynamic_dimensions().push_back(
+        {.dimension = 0, .lower_bound = 2, .upper_bound = 256});
+  }
+  Shape output_shape(Dimensions({128, 128}), mlir::ElementType::F32);
+  if (param.output_on_device_dynamic) {
+    output_shape.set_on_device_shape_is_dynamic(true);
+  }
+  if (param.output_has_dynamic_dims) {
+    output_shape.dynamic_dimensions().push_back(
+        {.dimension = 0, .lower_bound = 2, .upper_bound = 256});
+  }
+
+  TT_ASSERT_OK_AND_ASSIGN(
+      CompiledKernel result,
+      cache.GetOrCompile(lookup_key, {input_shape}, {output_shape}, EmptyModule,
+                         std::make_unique<xla::CompileOptions>(),
+                         UnboundedKernelPolicy::kAllow,
+                         /*use_dynamic_adapters=*/false));
+
+  EXPECT_FALSE(result.fixed_shape_kernel.get().ok());
+  EXPECT_EQ(result.unbounded_dynamic_kernel, nullptr);
+  EXPECT_EQ(cache.GetCacheHits(), 0);
+  EXPECT_EQ(cache.GetCacheMisses(), 1);
+  EXPECT_EQ(cache.GetCacheStats().num_unbounded_dynamic_hits, 0);
+  EXPECT_FALSE(CompilationCacheTestHelper::GetUnboundedDynamicCacheEntryStats(
+                   cache, kernel_key)
+                   .has_value());
+  CompilationCache::ShutDown();
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    UnboundedDynamicBoundedDynamicSkipTests,
+    UnboundedDynamicBoundedDynamicSkipTest,
+    testing::ValuesIn<BoundedDynamicSkipTestCase>({
+        {.test_name = "InputOnDeviceShapeDynamic",
+         .input_on_device_dynamic = true},
+        {.test_name = "InputDynamicDimensions", .input_has_dynamic_dims = true},
+        {.test_name = "OutputOnDeviceShapeDynamic",
+         .output_on_device_dynamic = true},
+        {.test_name = "OutputDynamicDimensions",
+         .output_has_dynamic_dims = true},
+    }),
+    [](const testing::TestParamInfo<
+        UnboundedDynamicBoundedDynamicSkipTest::ParamType>& info) {
+      return info.param.test_name;
+    });
+
 }  // namespace
 }  // namespace torch_tpu

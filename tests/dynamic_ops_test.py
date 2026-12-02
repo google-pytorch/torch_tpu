@@ -22,6 +22,7 @@ from typing import Any
 from absl.testing import absltest
 from absl.testing import parameterized
 import torch
+from torch_tpu._internal.compile import tpu_torch_compile
 from torch_tpu._internal.utils import utils
 from tests import op_testing
 from tests import oss_utils
@@ -405,6 +406,52 @@ class DynamicOpsTest(UnboundedDynamicKernelTestBase):
         served=False,
         static_compilations=1 if x.count_nonzero() else 0,
     )
+
+  def test_nonzero_bounded_dynamic_input_not_served(self):
+    # Bounded-dynamic on-device buffers carry padded upper-bound extents (rows
+    # [9, 16) in the second 8-row tile hold nonzero padding from `x + 1.0`, and
+    # rows [16, 64) hold unwritten HBM contents). CompilationCache must skip
+    # unbounded dynamic kernels for them so torch.nonzero falls back to XLA
+    # instead of scanning past the logical rows.
+    self.addCleanup(torch._dynamo.reset)  # pylint: disable=protected-access
+    torch.tpu._clear_cache()  # pylint: disable=protected-access
+
+    x_cpu = torch.full((9, 129), -1.0)
+    x_cpu[0, :10] = 1.0
+
+    # Warm up the 2-D F32 unbounded dynamic kernel and (9, 129) count graph
+    # via a CPU-to-TPU copy so `ones` does not fuse into `nonzero`.
+    before_warmup = torch.tpu._get_cache_stats()  # pylint: disable=protected-access
+    torch.nonzero(torch.ones_like(x_cpu).to("tpu"))
+    torch.accelerator.synchronize()
+    after_warmup = torch.tpu._get_cache_stats()  # pylint: disable=protected-access
+    self.assertEqual(
+        after_warmup.num_unbounded_dynamic_hits
+        - before_warmup.num_unbounded_dynamic_hits,
+        1,
+    )
+
+    compiled_fn = torch.compile(lambda t: t + 1.0, backend="tpu")
+    x_tpu = x_cpu.to("tpu")
+    torch._dynamo.mark_dynamic(x_tpu, 0, min=2, max=64)  # pylint: disable=protected-access
+    y_tpu = compiled_fn(x_tpu)
+    torch.accelerator.synchronize()
+    self.assertTrue(tpu_torch_compile.is_device_shape_dynamic(y_tpu))
+
+    before = torch.tpu._get_cache_stats()  # pylint: disable=protected-access
+    result = torch.nonzero(y_tpu)
+    torch.accelerator.synchronize()
+    after = torch.tpu._get_cache_stats()  # pylint: disable=protected-access
+
+    self.assert_close(
+        golden_result=torch.nonzero(x_cpu + 1.0),
+        torch_tpu_result=result.cpu(),
+    )
+    self.assertEqual(
+        after.num_unbounded_dynamic_hits - before.num_unbounded_dynamic_hits,
+        0,
+    )
+    self.assertEqual(after.num_compilations - before.num_compilations, 1)
 
   @parameterized.named_parameters(*_SORT_SERVED_CASES)
   def test_sort_served(self, x: torch.Tensor, kwargs: dict[str, Any]):

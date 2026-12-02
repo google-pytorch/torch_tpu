@@ -428,11 +428,15 @@ class CompilationCache {
   std::optional<BoundedDynamicCache::iterator> GetBoundedDynamicCacheEntries(
       ExtentlessKey extentless_key) ABSL_EXCLUSIVE_LOCKS_REQUIRED(cache_mutex_);
 
-  // Looks `key` up against the unbounded dynamic kernel registry. If the first
-  // registered kernel under the key's extentless key that accepts
-  // `input_shapes` / `output_shapes` has a tier-1 entry that is in flight or
-  // succeeded, returns a lookup for it. Otherwise, if
-  // `unbounded_dynamic_kernel_mode_` enables the kernel, returns a newly
+  // Looks `key` up against the unbounded dynamic kernel registry. Returns
+  // nullopt without querying the registry if any shape in `input_shapes` or
+  // `output_shapes` is bounded-dynamic (`on_device_shape_is_dynamic()` or
+  // non-empty `dynamic_dimensions()`), since unbounded dynamic kernels read
+  // physical `on_device_shape()` dimensions and allocate static donated
+  // outputs. Otherwise, if the first registered kernel under the key's
+  // extentless key that accepts `input_shapes` / `output_shapes` has a tier-1
+  // entry that is in flight or succeeded, returns a lookup for it. Otherwise,
+  // if `unbounded_dynamic_kernel_mode_` enables the kernel, returns a newly
   // created pending entry (with `unbounded_dynamic_kernel` set so the kernel is
   // built instead of the traced computation). Returns nullopt in every other
   // case, in which the caller falls back to the other tiers.

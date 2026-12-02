@@ -112,7 +112,9 @@ struct UnboundedDynamicExecutionMetadata {
 
   // Returns whether this executable can serve a call with the given logical
   // input and output shapes. Consulted when scanning cache entries that share
-  // an extentless key.
+  // an extentless key. `CompilationCache` never queries this predicate with
+  // bounded-dynamic shapes (`on_device_shape_is_dynamic()` or non-empty
+  // `dynamic_dimensions()`).
   using CompatibilityFunc = bool (*)(absl::Span<const Shape> input_shapes,
                                      absl::Span<const Shape> output_shapes);
 

@@ -19,6 +19,7 @@
 #include <bit>
 #include <cstdint>
 #include <iterator>
+#include <limits>
 #include <memory>
 #include <numeric>
 #include <utility>
@@ -422,6 +423,8 @@ xla::Layout NonzeroInputLayout() {
                                              : xla::Tile({8, kTileMinorDim})};
   constexpr bool kIsBytePacked =
       kDtype == mlir::ElementType::UI8 || kDtype == mlir::ElementType::PRED;
+  static_assert(kTileMinorDim >= (kRank == 1 && kIsBytePacked ? 4 : 1) * kLanes,
+                "Tile minor dim must be at least the DMA granule.");
   if constexpr (kIsBytePacked && kRank == 1) {
     tiles.push_back(xla::Tile({kLanes}));
   }
@@ -441,6 +444,49 @@ std::vector<xla::Shape> NonzeroParameters() {
           MakeRuntimeDimsShape(2)};
 }
 
+// Whether the kernel serves these shapes: they fit in its signed 32-bit math
+// (with room to round any input dimension up to a whole 1024-element tile) and
+// have the layouts of its buffer contract.
+template <mlir::ElementType kDtype, int kRank, int64_t kTileMinorDim>
+bool IsCompatible(const absl::Span<const Shape> input_shapes,
+                  const absl::Span<const Shape> output_shapes) {
+  // Unbounded dynamic PRED->U8 HLO bitcasts require XLA:TPU support
+  // added in libtpu 0.0.54.dev20261125.
+  // TODO(suzukiryo): Remove when libtpu version updated in OSS
+  if constexpr (kDtype == mlir::ElementType::PRED) {
+    constexpr Version kMinLibtpuForUnboundedDynamicBitcast(
+        0, 0, 54, Version::Dev(20261125));
+    if (GetLibtpuVersion() < kMinLibtpuForUnboundedDynamicBitcast) {
+      return false;
+    }
+  }
+  // The extentless key already fixes the number, ranks and dtypes of the
+  // operands: one rank-kRank kDtype input and one rank-2 S64 output.
+  // `CompilationCache` does not query unbounded dynamic kernels with
+  // bounded-dynamic tensors.
+  constexpr int64_t kMaxInt32 = std::numeric_limits<int32_t>::max();
+  constexpr int64_t kMaxDim = kMaxInt32 - (kTile - 1);
+  const Dimensions& in_dims = input_shapes[0].dimensions();
+  const Dimensions& out_dims = output_shapes[0].dimensions();
+  if (out_dims[1] != kRank || out_dims[0] < 1 || out_dims[0] > kMaxInt32) {
+    return false;
+  }
+  for (const int64_t d : in_dims) {
+    if (d < 1 || d > kMaxDim) return false;
+  }
+  int64_t slices = 1;
+  for (int64_t axis = 0; axis + 2 < kRank; ++axis) {
+    slices *= in_dims[axis];  // Both < 2^31, so int64_t cannot overflow.
+    if (slices > kMaxInt32) return false;
+  }
+  return HasDeviceLayouts(
+             input_shapes,
+             {NonzeroInputLayout<kDtype, kRank, kTileMinorDim>()}) &&
+         HasDeviceLayouts(
+             output_shapes,
+             {xla::Layout({0, 1}, {xla::Tile({TileRows(kRank), 128})})});
+}
+
 // Returns the UnboundedDynamicExecutionMetadata for the nonzero indices
 // kernel.
 template <mlir::ElementType kDtype, int kRank, int64_t kTileMinorDim>
@@ -452,29 +498,7 @@ UnboundedDynamicExecutionMetadata MakeNonzeroDynamicMetadata() {
   return MakeUnaryDonatedOutputMetadata(
       NonzeroParameters<kDtype, kRank, kTileMinorDim>(),
       DestinationPhysicalShape, BitcastToLogicalIndices,
-      [](absl::Span<const Shape> input_shapes,
-         absl::Span<const Shape> output_shapes) {
-        // Unbounded dynamic PRED->U8 HLO bitcasts require XLA:TPU support
-        // added in libtpu 0.0.54.dev20261125.
-        // TODO (suzukiryo): Remove when libtpu version updated in OSS
-        if constexpr (kDtype == mlir::ElementType::PRED) {
-          constexpr Version kMinLibtpuForUnboundedDynamicBitcast(
-              0, 0, 54, Version::Dev(20261125));
-          if (GetLibtpuVersion() < kMinLibtpuForUnboundedDynamicBitcast) {
-            return false;
-          }
-        }
-        // The extentless key already fixes the number, ranks and dtypes of
-        // the operands: one rank-kRank kDtype input and one rank-2 S64
-        // output. The layouts are those of the kernel's buffer contract.
-        return output_shapes[0].dimensions()[1] == kRank &&
-               HasDeviceLayouts(
-                   input_shapes,
-                   {NonzeroInputLayout<kDtype, kRank, kTileMinorDim>()}) &&
-               HasDeviceLayouts(
-                   output_shapes,
-                   {xla::Layout({0, 1}, {xla::Tile({TileRows(kRank), 128})})});
-      });
+      IsCompatible<kDtype, kRank, kTileMinorDim>);
 }
 
 // Returns an HLO operands transform for `kDtype`, or null if the kernel accepts

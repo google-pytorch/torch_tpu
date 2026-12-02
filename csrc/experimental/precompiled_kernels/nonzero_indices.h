@@ -36,6 +36,11 @@ namespace torch_tpu {
 // detour exists only because Mosaic does not support S64 memrefs; callers never
 // see it.
 //
+// Compatibility (`CompilationCache` excludes bounded-dynamic tensors before
+// querying `is_compatible`; checked by `is_compatible` for all ranks): every
+// input dimension is in [1, INT32_MAX - 1023], the leading-dimension product
+// (for rank >= 3) is at most INT32_MAX, and 1 <= K <= INT32_MAX.
+//
 // - 2-D kernel: run through `Execute` with the F32[M,N] input and the logical
 //   output shape S64[K,2], its executable returns the (row, column) coordinates
 //   of the input's nonzero elements, ordered by row, then column.
@@ -45,8 +50,6 @@ namespace torch_tpu {
 //     [R/2, R) hold zeroed high words.
 //     NB: requires K > 2 because the XLA default layout for S64[K,2] switches
 //     to {1,0:T(2,128)} when K <= 2.
-//   - Caller-checked arithmetic bounds: 1 <= M <= INT32_MAX,
-//     1 <= N <= INT32_MAX - 127, and 3 <= K <= min(M*N, INT32_MAX).
 // - 1-D kernel: run through `Execute` with the F32[N] input and the logical
 //   output shape S64[K,1], its executable returns the indices of the input's
 //   nonzero elements in increasing order.
@@ -57,8 +60,6 @@ namespace torch_tpu {
 //     zeroed high words.
 //     NB: requires K > 1 because the XLA default layout for S64[K,1] switches
 //     to {1,0:T(1,128)} when K == 1.
-//   - Caller-checked arithmetic bounds: 2 <= N <= INT32_MAX - 127 and
-//     2 <= K <= N.
 // - N-D kernels, one per rank D in [3, 8]: as the 2-D kernel, with coordinates
 //   in row-major order.
 //   - Input: F32[...,M,N]{D-1,...,0:T(8,128)}. XLA defaults to another layout
@@ -69,8 +70,6 @@ namespace torch_tpu {
 //     hold zeroed high words.
 //     NB: requires K > P because the XLA default layout for S64[K,D] switches
 //     to {1,0} when K <= P.
-//   - Caller-checked arithmetic bounds: every dimension is at most INT32_MAX,
-//     N <= INT32_MAX - 127, and P < K <= min(element count, INT32_MAX).
 // - U8 and PRED (torch.bool) kernels: as the F32 ones, with byte-packed inputs
 //   in their default layouts, which pack four rows (of 128 elements for rank
 //   one) to a word: {U8,PRED}[N]{0:T(B)(128)(4,1)} with B in {1024, 512},

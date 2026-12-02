@@ -127,6 +127,18 @@ GetUnboundedDynamicKernelModeFromEnv() {
          << " to be \"none\", \"default\" or \"all\", got \"" << value << "\"";
 }
 
+// Returns true if any shape in `shapes` is bounded-dynamic.
+[[nodiscard]] bool HasBoundedDynamicShape(
+    const absl::Span<const Shape> shapes) {
+  for (const Shape& shape : shapes) {
+    if (shape.on_device_shape_is_dynamic() ||
+        !shape.dynamic_dimensions().empty()) {
+      return true;
+    }
+  }
+  return false;
+}
+
 }  // namespace
 
 // Returns the number of threads to use for compilation.
@@ -544,6 +556,15 @@ CompilationCache::GetOrCreateUnboundedDynamicCacheEntry(
     const CompilationCacheKey& key, absl::Span<const Shape> input_shapes,
     absl::Span<const Shape> output_shapes) {
   if (unbounded_dynamic_kernel_mode_ == UnboundedDynamicKernelMode::kNone) {
+    return std::nullopt;
+  }
+  // Unbounded dynamic kernels receive physical `on_device_shape().dimensions()`
+  // from `PrepareDynamicExecutionArguments` and static donated outputs, so
+  // bounded-dynamic shapes (which carry padded upper bounds and on-device size
+  // metadata) must bypass the registry and fall back to XLA.
+  const bool input_is_bounded_dynamic = HasBoundedDynamicShape(input_shapes);
+  const bool output_is_bounded_dynamic = HasBoundedDynamicShape(output_shapes);
+  if (input_is_bounded_dynamic || output_is_bounded_dynamic) {
     return std::nullopt;
   }
   const UnboundedDynamicKernel* dynamic_kernel =
