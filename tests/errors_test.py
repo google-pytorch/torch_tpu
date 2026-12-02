@@ -5143,7 +5143,7 @@ class TpuVsGpuErrorTest(et.ErrorTestBase):
     indices = torch.zeros((1, 1, 2, 2), device=et.device(), dtype=torch.int64)
     with et.assert_raises_message(
         RuntimeError,
-        tpu="""max_unpool2d(): expected output_size elements to be non-negative, got [-1, 4]""",
+        tpu="""max_unpool2d(): expected output_size elements to be >= 0, got [-1, 4]""",
         gpu="""max_unpooling2d(): output_size must contain non-negative spatial dimensions, but got output_size=[-1, 4]""",
     ):
       torch.ops.aten.max_unpool2d(pooled, indices, [-1, 4])

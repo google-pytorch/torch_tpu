@@ -129,7 +129,7 @@ absl::StatusOr<Dimensions> ComputeOutputDimensions(
                       ConcreteSizeToDimensions(output_size));
   for (const int64_t size : spatial_dims) {
     TT_RET_CHECK(size >= 0, error::kInvalidArgument)
-        << "expected output_size elements to be non-negative, got "
+        << "expected output_size elements to be >= 0, got "
         << output_size;
   }
   Dimensions out_dims = CopyIntVector(self.sizes());
