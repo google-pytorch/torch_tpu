@@ -88,9 +88,22 @@ std::unique_ptr<sc_preprocessing::AbstractInputBatch> CreateInputBatch(
                                                 contiguous_offsets, table_name);
 }
 
-std::optional<int64_t> InferMaxColId(const at::Tensor& contiguous_indices,
-                                     int64_t global_device_count,
-                                     int64_t num_sc_per_device) {
+// Infers the maximum column ID per SparseCore shard to pass to
+// jax_tpu_embedding as `max_col_id` when int64 embedding IDs exceed int32.
+//
+// Returns:
+//   - `std::nullopt` if no override is needed: `contiguous_indices` isn't
+//     int64, is empty, `global_device_count * num_sc_per_device` <= 0, or all
+//     IDs are < INT32_MAX (jax_tpu_embedding then infers the vocabulary
+//     itself).
+//   - The maximum column ID, `max_id / (global_device_count *
+//     num_sc_per_device)`, if the largest ID is >= INT32_MAX but the resulting
+//     per-SparseCore shard vocabulary size (`max_col_id + 1`) fits in int32.
+//   - A `kInvalidArgument` error if the per-SparseCore shard vocabulary size
+//     doesn't fit in int32.
+absl::StatusOr<std::optional<int64_t>> InferMaxColId(
+    const at::Tensor& contiguous_indices, int64_t global_device_count,
+    int64_t num_sc_per_device, std::string_view table_name) {
   const int64_t num_scs = global_device_count * num_sc_per_device;
   if (contiguous_indices.dtype() != at::kLong ||
       contiguous_indices.numel() == 0 || num_scs <= 0) {
@@ -100,13 +113,17 @@ std::optional<int64_t> InferMaxColId(const at::Tensor& contiguous_indices,
                                  contiguous_indices.numel());
   const int64_t max_id = *std::max_element(vals.begin(), vals.end());
   constexpr int64_t kInt32Max = std::numeric_limits<int32_t>::max();
-  if (max_id <= kInt32Max) {
+  if (max_id < kInt32Max) {
     return std::nullopt;
   }
-  int64_t max_col_id = max_id / num_scs;
-  if (max_col_id == kInt32Max) {
-    max_col_id = kInt32Max + 1;
-  }
+  const int64_t max_col_id = max_id / num_scs;
+  // Each SparseCore shard holds column IDs [0, max_col_id], which must fit in
+  // int32. Check this here rather than leaving it to jax_tpu_embedding, so that
+  // the error describes the user's input.
+  TT_RET_CHECK(max_col_id < kInt32Max, error::kInvalidArgument)
+      << "expected the per-SparseCore shard vocabulary size of table '"
+      << table_name << "' to fit in int32 (<= " << kInt32Max << "), got "
+      << static_cast<uint64_t>(max_col_id) + 1;
   return max_col_id;
 }
 
@@ -170,8 +187,10 @@ TORCH_LIBRARY_FRAGMENT(tpu, m) {
               input_batches;
           input_batches.push_back(CreateInputBatch(
               contiguous_indices, contiguous_offsets, table_name_str));
-          const std::optional<int64_t> max_col_id = InferMaxColId(
-              contiguous_indices, global_device_count, num_sc_per_device);
+          TT_ASSIGN_OR_THROW(
+              const std::optional<int64_t> max_col_id,
+              InferMaxColId(contiguous_indices, global_device_count,
+                            num_sc_per_device, table_name_str));
 
           sc_preprocessing::OutputCsrArrays sc_output_buffers;
 

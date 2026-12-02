@@ -26064,7 +26064,7 @@ class InputPreprocessingErrorTest(et.ErrorTestBase):
     off = torch.tensor([0, 1, 1], dtype=torch.int64)
     with et.assert_raises_message(
         RuntimeError,
-        tpu="""preprocess_sparse_dense_matmul_input(): failed to preprocess sparse-dense matmul inputs -- JAX failed with: Per-SparseCore shard vocabulary size (2500000001) for feature 'table_0_feature_0' in table 'table_0' exceeds the maximum supported int32 limit (2147483647).""",
+        tpu="""preprocess_sparse_dense_matmul_input(): expected the per-SparseCore shard vocabulary size of table 'table_0' to fit in int32 (<= 2147483647), got 2500000001""",
     ):
       torch.ops.tpu.preprocess_sparse_dense_matmul_input(
           val,
@@ -26077,6 +26077,34 @@ class InputPreprocessingErrorTest(et.ErrorTestBase):
           1,
           1,
           2,
+          8,
+          8,  # hbm_word_size_in_4b
+          False,
+          "table_0",
+      )
+
+  def test_input_preprocessing_int32_max_id_on_one_sparse_core(self):
+    if et.is_on_gpu():
+      self.skipTest("TPU only op")
+    # With one SparseCore, ID INT32_MAX needs a vocabulary size of
+    # INT32_MAX + 1.
+    val = torch.tensor([2_147_483_647], dtype=torch.int64)
+    off = torch.tensor([0, 1, 1], dtype=torch.int64)
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""preprocess_sparse_dense_matmul_input(): expected the per-SparseCore shard vocabulary size of table 'table_0' to fit in int32 (<= 2147483647), got 2147483648""",
+    ):
+      torch.ops.tpu.preprocess_sparse_dense_matmul_input(
+          val,
+          off,
+          16,
+          16,
+          64,
+          2,
+          "sum",
+          1,
+          1,
+          1,
           8,
           8,  # hbm_word_size_in_4b
           False,
