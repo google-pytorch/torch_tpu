@@ -556,8 +556,8 @@ class HandshakeDispatchStageE2ETest(
       # filtered.
       self.assertLen(recompiled_bwd.compiled_executables, 1)
       self.assertEqual(
-          recompiled_bwd.fingerprint(),
-          bwd_executable.recompile_fn().fingerprint(),
+          recompiled_bwd.executable_unique_identifier(),
+          bwd_executable.recompile_fn().executable_unique_identifier(),
       )
 
   def test_handshake_pickled_constant_takes_no_device_memory(self) -> None:

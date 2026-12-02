@@ -62,7 +62,7 @@ def _request(
   }
   return CollectiveHandshakeRequest(
       pg_collective_counts=RankCollectiveCounts(counts),
-      executable_fingerprint=fingerprint,
+      executable_unique_identifier=fingerprint,
       rank=rank,
   )
 
@@ -130,7 +130,9 @@ class FusedProgramsTest(_ConsensusTestCase):
           ),
       })
       return CollectiveHandshakeRequest(
-          pg_collective_counts=counts, executable_fingerprint="a", rank=rank
+          pg_collective_counts=counts,
+          executable_unique_identifier="a",
+          rank=rank,
       )
 
     self.assertEmpty(self.consensus.submit(request(0)))

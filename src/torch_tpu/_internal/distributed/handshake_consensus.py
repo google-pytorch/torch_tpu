@@ -76,7 +76,7 @@ def _claims(
       process_group: _ExpectedHandshakeClaim(
           start=count.collective_count_before,
           end=count.collective_count_after,
-          fingerprint=request.executable_fingerprint,
+          fingerprint=request.executable_unique_identifier,
       )
       for process_group, count in request.pg_collective_counts.items()
       if count.num_collectives_in_graph
