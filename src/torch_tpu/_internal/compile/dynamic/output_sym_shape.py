@@ -225,7 +225,7 @@ def _make_compiled_fn(base_fn: Any, param_names: Sequence[str]) -> Any:
   return lambda **kwargs: int(base_fn(*[kwargs[name] for name in param_names]))
 
 
-def _get_output_node_meta_val(
+def get_output_node_meta_val(
     graph_module: torch.fx.GraphModule,
 ) -> Sequence[Any]:
   """Reads output node.meta['val'] from a graph.
@@ -294,7 +294,7 @@ def create_output_sym_shapes(
         symint_to_tensor_dim[dim_str] = (idx, 0)
 
   logging.debug("symint_to_tensor_dim: %s", symint_to_tensor_dim)
-  output_nodes_meta_values = _get_output_node_meta_val(graph_module)
+  output_nodes_meta_values = get_output_node_meta_val(graph_module)
 
   output_sym_shapes = [
       OutputSymShape.from_output_node_meta_value(

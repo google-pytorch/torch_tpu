@@ -211,6 +211,7 @@ torch_tpu_py_test(
         "//src/torch_tpu/_internal/compile/dynamic:dynamic_compiler",
         "//src/torch_tpu/_internal/compile/dynamic:dynamic_executable",
         "//src/torch_tpu/_internal/compile/dynamic:sym_bounds_manager",
+        "//src/torch_tpu/_internal/compile/dynamic:wide_plane_bounds",
         "//src/torch_tpu/_internal/utils:test_utils",
         "//tests:seed_test_utils",
     ],

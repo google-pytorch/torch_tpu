@@ -28,13 +28,14 @@ from torch.fx.passes.graph_transform_observer import GraphTransformObserver
 from torch_tpu._internal.compile import compiler
 from torch_tpu._internal.compile import tpu_torch_compile
 from torch_tpu._internal.compile.dynamic import dynamic_executable
+from torch_tpu._internal.compile.dynamic import output_sym_shape
 from torch_tpu._internal.compile.dynamic import sym_utils
 from torch_tpu._internal.compile.dynamic import view_ops_passes
+from torch_tpu._internal.compile.dynamic import wide_plane_bounds
 from torch_tpu._internal.compile.dynamic.dynamic_executable import BucketCompilationSpec
 from torch_tpu._internal.compile.dynamic.dynamic_executable import DynamicTpuCompiledExecutable
 from torch_tpu._internal.compile.dynamic.graph_transformations import apply_dynamism_transformations
 from torch_tpu._internal.compile.dynamic.graph_transformations import apply_pre_dynamism_transformations
-from torch_tpu._internal.compile.dynamic.output_sym_shape import create_output_sym_shapes
 from torch_tpu._internal.compile.dynamic.sym_bounds_manager import SymBoundsManager
 from torch_tpu._internal.compile.dynamic.symbol_bounds import SymbolBounds
 from torch_tpu._internal.utils import utils
@@ -108,6 +109,68 @@ def supports_wide_pad_real_to_static() -> bool:
   return (
       ver := utils.libtpu_version()
   ) is None or ver >= _MIN_WIDE_PAD_LIBTPU_RELEASE
+
+
+def _trace_input_shape(
+    tensor: torch.Tensor,
+    symbol_bounds: SymbolBounds,
+) -> tuple[int, ...] | None:
+  """Returns clamped traced shape, or None if any dim lacks a positive hint."""
+  shape: list[int] = []
+  for dim in tensor.shape:
+    if sym_utils.is_symint(dim):
+      hint = sym_utils.get_symint_hint(dim)
+      if hint is None or hint <= 0:
+        return None
+      shape.append(min(symbol_bounds.get_upper_bound(dim), hint))
+    else:
+      size = int(dim)
+      if size <= 0:
+        return None
+      shape.append(size)
+  return tuple(shape)
+
+
+def _check_wide_tensor_plane_bound(
+    tensor: Any,
+    role: str,
+    symbol_bounds: SymbolBounds,
+) -> None:
+  """Raises if a 64/128-bit dynamic tensor's 32-bit plane bound hits 2 GiB."""
+  if not (
+      isinstance(tensor, torch.Tensor)
+      and sym_utils.has_dynamic_shape(tensor)
+      and tensor.dtype.itemsize in (8, 16)
+  ):
+    return
+  bounded_shape = [symbol_bounds.get_upper_bound(dim) for dim in tensor.shape]
+  if 0 in bounded_shape:
+    return
+  device_layout = getattr(tensor, "_tpu_device_layout", None)
+  trace_shape = (
+      _trace_input_shape(tensor, symbol_bounds) if role == "input" else None
+  )
+  plane_bytes = wide_plane_bounds.max_padded_plane_bytes(
+      bounded_shape,
+      tensor.dtype,
+      device_layout,
+      trace_shape,
+  )
+  wide_plane_bounds.check_wide_plane_bytes(
+      role, tensor.dtype, bounded_shape, plane_bytes
+  )
+
+
+def _validate_wide_dynamic_plane_bounds(
+    example_inputs: Sequence[Any],
+    graph_module: torch.fx.GraphModule,
+    symbol_bounds: SymbolBounds,
+) -> None:
+  """Rejects wide dynamic inputs or outputs whose plane bound hits 2 GiB."""
+  for arg in example_inputs:
+    _check_wide_tensor_plane_bound(arg, "input", symbol_bounds)
+  for meta_val in output_sym_shape.get_output_node_meta_val(graph_module):
+    _check_wide_tensor_plane_bound(meta_val, "output", symbol_bounds)
 
 
 def _can_use_pad_real_to_static(
@@ -264,9 +327,26 @@ class DynamicCompiler(compiler.Compiler):
 
     # Pre-pass on FX graph and example inputs.
     # Handles view decomposition and constant SymInt conversion.
+    input_device_layouts = [
+        getattr(arg, "_tpu_device_layout", None) for arg in example_inputs
+    ]
     view_arg_indices, example_inputs = apply_pre_dynamism_transformations(
         graph_module, example_inputs
     )
+    for idx, layout in enumerate(input_device_layouts):
+      if (
+          layout is None
+          or idx in view_arg_indices
+          or idx >= len(example_inputs)
+      ):
+        continue
+      arg = example_inputs[idx]
+      if (
+          isinstance(arg, torch.Tensor)
+          and getattr(arg, "_tpu_device_layout", None) is None
+      ):
+        # Preserve device layouts across constant-SymInt tensor replacements.
+        arg._tpu_device_layout = layout  # pylint: disable=protected-access
 
     logging.debug(
         "[DynamicTpuBackend] After pre-dynamism transformations, FX Graph: %s",
@@ -286,7 +366,9 @@ class DynamicCompiler(compiler.Compiler):
     # Create a SymInt bounds manager.
     sym_bounds_manager = SymBoundsManager(example_inputs)
 
-    output_sym_shapes = create_output_sym_shapes(graph_module, example_inputs)
+    output_sym_shapes = output_sym_shape.create_output_sym_shapes(
+        graph_module, example_inputs
+    )
     # Create symbol bound buckets at consecutive multiples of `self._bucket_size`
     # (adjusted for constant output offsets).
     bucketed_symbol_bounds = sym_bounds_manager.get_bucketed_symbol_bounds(
@@ -311,6 +393,10 @@ class DynamicCompiler(compiler.Compiler):
                 for i, bounds in enumerate(bucketed_symbol_bounds)
             )
         ),
+    )
+
+    _validate_wide_dynamic_plane_bounds(
+        example_inputs, graph_module, merged_symbol_bounds
     )
 
     # Add bound checks on symints. This forces dynamo to trigger a recompilation

@@ -16,6 +16,9 @@
 
 from collections.abc import Callable
 import itertools
+import sys
+import types
+from unittest import mock
 
 from absl.testing import absltest
 from absl.testing import parameterized
@@ -514,6 +517,134 @@ class PadRealToStaticTest(seed_test_utils.RepeatableTest):
     mlir_text = debugs[0].stablehlo_forward_text[0]
     self.assertEqual(mlir_text.count("@PadRealToStatic"), 2)
     self.assertNotIn("tf.aliasing_output", mlir_text)
+
+  @parameterized.named_parameters(
+      ("narrow_f32_over_2gib", torch.float32, (1024,), 2, 524288, (4, 6, 3)),
+      ("wide_compact_2nd_minor", torch.int64, (1, 128), 2, 1048576, (4, 6, 3)),
+      ("wide_tall_narrow", torch.int64, (8,), 2, 4194304, (16, 24, 12)),
+  )
+  def test_dynamic_input_below_wide_plane_limit_uses_pad_real_to_static(
+      self,
+      dtype: torch.dtype,
+      trailing_shape: tuple[int, ...],
+      min_bound: int,
+      max_bound: int,
+      row_sizes: tuple[int, int, int],
+  ):
+    def fn(t):
+      return t[:2] + 1
+
+    def make_input(rows: int) -> tuple[torch.Tensor, torch.Tensor]:
+      numel = rows
+      for dim in trailing_shape:
+        numel *= dim
+      cpu_x = torch.arange(numel, dtype=dtype).reshape(rows, *trailing_shape)
+      tpu_x = cpu_x.to(self.device)
+      torch._dynamo.mark_dynamic(tpu_x, 0, min=min_bound, max=max_bound)
+      return cpu_x, tpu_x
+
+    debugs = []
+    compiled = torch.compile(
+        fn,
+        backend="tpu",
+        fullgraph=True,
+        options={"debug_callback": debugs.append},
+    )
+    inputs = [make_input(rows) for rows in row_sizes]
+    out_0 = compiled(inputs[0][1])
+    out_1 = compiled(inputs[1][1])
+    stats_before = torch.tpu._get_cache_stats()
+    out_2 = compiled(inputs[2][1])
+    stats_after = torch.tpu._get_cache_stats()
+
+    self.assertEqual(
+        stats_after.num_compilations - stats_before.num_compilations, 0
+    )
+    for out_tpu, (in_cpu, _) in zip((out_0, out_1, out_2), inputs, strict=True):
+      utils.assert_close(out_tpu.cpu(), fn(in_cpu), rtol=0, atol=0)
+    self.assertEqual(
+        debugs[0].stablehlo_forward_text[0].count("@PadRealToStatic"), 1
+    )
+
+  @parameterized.named_parameters(
+      ("default_libtpu", None),
+      ("legacy_libtpu_0_0_53", "0.0.53.1"),
+  )
+  def test_wide_dynamic_input_over_2gib_plane_bound_is_rejected(
+      self, libtpu_version: str | None
+  ):
+    # pylint: disable=protected-access
+    def fn(t):
+      return t[:2] + 1
+
+    fake_libtpu = (
+        None
+        if libtpu_version is None
+        else types.SimpleNamespace(__version__=libtpu_version)
+    )
+    tpu_x = torch.zeros((4, 1024), dtype=torch.int64, device=self.device)
+    torch._dynamo.mark_dynamic(tpu_x, 0, min=2, max=524288)
+    compiled = torch.compile(fn, backend="tpu", fullgraph=True)
+    with mock.patch.dict(sys.modules, {"libtpu": fake_libtpu}):
+      with self.assertRaisesRegex(  # ASSERT_RAISES_OK=Python backend error.
+          (NotImplementedError, torch._dynamo.exc.BackendCompilerFailed),
+          r"Dynamic input tensor with dtype torch\.int64.*\[524288, 1024\]"
+          r".*2 GiB.*dynamic=False",
+      ):
+        compiled(tpu_x)
+
+  def test_wide_dynamic_output_over_2gib_rejected_without_halting_tpu(self):
+    # pylint: disable=protected-access
+    def fn_wide_out(t):
+      return t.to(torch.int64) + 1
+
+    tpu_f32 = torch.zeros((4, 1024), dtype=torch.float32, device=self.device)
+    torch._dynamo.mark_dynamic(tpu_f32, 0, min=2, max=524288)
+    compiled_wide_out = torch.compile(
+        fn_wide_out, backend="tpu", fullgraph=True
+    )
+    with self.assertRaisesRegex(  # ASSERT_RAISES_OK=Python backend error.
+        (NotImplementedError, torch._dynamo.exc.BackendCompilerFailed),
+        r"Dynamic output tensor with dtype torch\.int64.*\[524288, 1024\]"
+        r".*2 GiB.*dynamic=False",
+    ):
+      compiled_wide_out(tpu_f32)
+
+    cpu_ok = torch.arange(5 * 8, dtype=torch.int64).reshape(5, 8)
+    tpu_ok = cpu_ok.to(self.device)
+    torch._dynamo.mark_dynamic(tpu_ok, 0, min=2, max=32)
+    compiled_ok = torch.compile(lambda z: z + 1, backend="tpu", fullgraph=True)
+    utils.assert_close(compiled_ok(tpu_ok).cpu(), cpu_ok + 1, rtol=0, atol=0)
+
+  def test_wide_tall_narrow_row_major_layout_is_rejected(self):
+    def fn(t):
+      return t[:2] + 1
+
+    pattern = (
+        r"Dynamic input tensor with dtype torch\.int64.*\[4194304, 8\]"
+        r".*2147483648 bytes.*2 GiB.*dynamic=False"
+    )
+    # Compile-time rejection when traced directly at row-major (4, 8).
+    tpu_4 = torch.zeros((4, 8), dtype=torch.int64, device=self.device)
+    torch._dynamo.mark_dynamic(tpu_4, 0, min=2, max=4194304)
+    with self.assertRaisesRegex(  # ASSERT_RAISES_OK=Python backend error.
+        (NotImplementedError, torch._dynamo.exc.BackendCompilerFailed),
+        pattern,
+    ):
+      torch.compile(fn, backend="tpu", fullgraph=True)(tpu_4)
+
+    # Runtime rejection when compiled at (16, 8) ([0, 1]) then called with
+    # (4, 8) ([1, 0]) in the same dynamic bucket.
+    tpu_16 = torch.zeros((16, 8), dtype=torch.int64, device=self.device)
+    torch._dynamo.mark_dynamic(tpu_16, 0, min=2, max=4194304)
+    compiled = torch.compile(fn, backend="tpu", fullgraph=True)
+    utils.assert_close(
+        compiled(tpu_16).cpu(), torch.ones((2, 8), dtype=torch.int64)
+    )
+    with self.assertRaisesRegex(  # ASSERT_RAISES_OK=Python backend error.
+        NotImplementedError, pattern
+    ):
+      compiled(torch.zeros((4, 8), dtype=torch.int64, device=self.device))
 
 
 if __name__ == "__main__":

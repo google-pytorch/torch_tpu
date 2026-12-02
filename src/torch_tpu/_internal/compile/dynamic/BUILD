@@ -179,6 +179,17 @@ torch_tpu_py_library(
 )
 
 torch_tpu_py_library(
+    name = "wide_plane_bounds",
+    srcs = [
+        "wide_plane_bounds.py",
+    ],
+    deps = [
+        "//shims/torch:pytorch",
+        "//src/torch_tpu/_internal/compile:tpu_torch_compile",
+    ],
+)
+
+torch_tpu_py_library(
     name = "dynamic_executable",
     srcs = [
         "dynamic_executable.py",
@@ -188,6 +199,7 @@ torch_tpu_py_library(
         ":sym_utils",
         ":symbol_bounds",
         ":view_decomposition",
+        ":wide_plane_bounds",
         "//shims/absl_py/logging",
         "//shims/torch:pytorch",
         "//src/torch_tpu/_internal/benchmarks:xprof_adapter",
@@ -214,6 +226,7 @@ torch_tpu_py_library(
         ":sym_utils",
         ":symbol_bounds",
         ":view_ops_passes",
+        ":wide_plane_bounds",
         "//shims/absl_py/logging",
         "//shims/torch:pytorch",
         "//src/torch_tpu/_internal/compile:compiler",

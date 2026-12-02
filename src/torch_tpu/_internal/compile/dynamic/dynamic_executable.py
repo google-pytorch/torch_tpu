@@ -29,6 +29,7 @@ from torch_tpu._internal.compile import compiler
 from torch_tpu._internal.compile import tpu_torch_compile
 from torch_tpu._internal.compile.dynamic import sym_utils
 from torch_tpu._internal.compile.dynamic import view_decomposition as decompose
+from torch_tpu._internal.compile.dynamic import wide_plane_bounds
 from torch_tpu._internal.compile.dynamic.output_sym_shape import OutputSymShape
 from torch_tpu._internal.compile.dynamic.symbol_bounds import SymbolBounds
 from torch_tpu._internal.benchmarks import xprof_adapter
@@ -436,12 +437,63 @@ class DynamicTpuCompiledExecutable(compiler.CompiledArtifact):
 
     return tuple(outputs_list) if isinstance(outputs, tuple) else outputs_list
 
+  def _find_wide_bucket_plane_overflow(
+      self,
+      bucket_idx: int,
+      argument_layouts: Sequence[Sequence[int]] | None,
+  ) -> str | None:
+    """Returns an error message if a wide dynamic bucket input hits 2 GiB.
+
+    Args:
+      bucket_idx: Index into `self._bucket_specs`.
+      argument_layouts: Resolved per-tensor minor-to-major layouts aligned with
+        tensor entries in `spec.bounded_model_inputs`, or `None`.
+
+    Returns:
+      The formatted error message for the first overflowing wide dynamic input,
+      or `None` if all wide dynamic inputs fit below 2 GiB.
+    """
+    spec = self._bucket_specs[bucket_idx]
+    tensor_idx = 0
+    for val, bounds in zip(
+        spec.bounded_model_inputs, spec.model_input_bounds, strict=True
+    ):
+      if not isinstance(val, torch.Tensor):
+        continue
+      arg_layout = None
+      if (
+          argument_layouts is not None
+          and tensor_idx < len(argument_layouts)
+          and argument_layouts[tensor_idx]
+      ):
+        arg_layout = list(argument_layouts[tensor_idx])
+      tensor_idx += 1
+      if bounds is None or val.dtype.itemsize not in (8, 16):
+        continue
+      bounded_shape = list(val.shape)
+      plane_bytes = wide_plane_bounds.max_padded_plane_bytes(
+          bounded_shape, val.dtype, arg_layout
+      )
+      if (
+          error := wide_plane_bounds.wide_plane_overflow_error(
+              "input", val.dtype, bounded_shape, plane_bytes
+          )
+      ) is not None:
+        return error
+    return None
+
   def _compile_bucket(
       self,
       bucket_idx: int,
       argument_layouts: Sequence[Sequence[int]] | None = None,
   ) -> compiler.CompiledArtifact:
     """Compiles the pre-transformed FX graph for `bucket_idx` and `argument_layouts`."""
+    if (
+        overflow_error := self._find_wide_bucket_plane_overflow(
+            bucket_idx, argument_layouts
+        )
+    ) is not None:
+      raise NotImplementedError(overflow_error)
     with xprof_adapter.TraceMe(
         "DynamicTpuCompiledExecutable._compile_bucket",
         bucket_idx=bucket_idx,
@@ -494,7 +546,13 @@ class DynamicTpuCompiledExecutable(compiler.CompiledArtifact):
         )
         for lookahead_idx in range(bucket_idx + 1, max_lookahead_idx):
           lookahead_cache_key = (lookahead_idx, layout_key)
-          if lookahead_cache_key not in self._model_executables:
+          if (
+              lookahead_cache_key not in self._model_executables
+              and self._find_wide_bucket_plane_overflow(
+                  lookahead_idx, argument_layouts
+              )
+              is None
+          ):
             logging.debug(
                 "[DynamicTpuBackend] Issuing async lookahead compilation for"
                 " bucket %d, layouts: %s.",
@@ -522,6 +580,11 @@ class DynamicTpuCompiledExecutable(compiler.CompiledArtifact):
         self._unique_output_indices = getattr(
             executable, "unique_output_indices", None
         )
+    except NotImplementedError:
+      self._model_executables.pop(cache_key, None)
+      for lookahead_key in submitted_lookahead_keys:
+        self._model_executables.pop(lookahead_key, None)
+      raise
     except (RuntimeError, ValueError) as e:
       self._model_executables.pop(cache_key, None)
       for lookahead_key in submitted_lookahead_keys:
