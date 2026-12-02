@@ -35,12 +35,14 @@
 #include "absl/strings/str_cat.h"
 #include "absl/types/span.h"
 #include "c10/core/DefaultDtype.h"
+#include "c10/core/Scalar.h"
 #include "c10/core/ScalarType.h"
 #include "csrc/common/aten_utils.h"
 #include "csrc/common/cache_key.h"
 #include "csrc/common/dimension_types.h"
 #include "csrc/common/dtype.h"
 #include "csrc/common/error_utils.h"
+#include "csrc/common/macro_utils.h"
 #include "csrc/common/op_name_stack.h"
 #include "csrc/common/to_string.h"
 #include "csrc/common/utils.h"
@@ -67,6 +69,9 @@
 #include "stablehlo/integrations/cpp/builder/MlirBuilder.h"
 #include "stablehlo/integrations/cpp/builder/StablehloBuilder.h"
 #include "torch/headeronly/core/ScalarType.h"
+#include "torch/headeronly/util/BFloat16.h"
+#include "torch/headeronly/util/Half.h"
+#include "torch/headeronly/util/complex.h"
 
 namespace torch_tpu {
 
@@ -840,6 +845,103 @@ std::vector<DeviceBufferRef> ForeachAddList(
   return result_buffers;
 }
 
+template <typename T>
+std::vector<at::Scalar> UnpackTypedScalars(const void* const raw_data,
+                                           const int64_t num_scalars) {
+  const auto* const data = static_cast<const T*>(raw_data);
+  std::vector<at::Scalar> values;
+  values.reserve(num_scalars);
+  for (int64_t i = 0; i < num_scalars; ++i) {
+    if constexpr (c10::is_complex<T>::value) {
+      values.emplace_back(
+          c10::complex<double>(static_cast<double>(data[i].real()),
+                               static_cast<double>(data[i].imag())));
+    } else {
+      values.emplace_back(data[i]);
+    }
+  }
+  return values;
+}
+
+// Unpacks a validated 1D contiguous CPU tensor of scalars into `at::Scalar`
+// values using non-templated `const_data_ptr()`. Avoids upstream
+// `at::native::convert_tensor_to_scalar_list`, which instantiates out-of-line
+// `TensorBase::const_data_ptr<T>()` and fails to link against older OSS PyTorch
+// wheels. Supports the same dtypes as upstream `convert_tensor_to_scalar_list`.
+absl::StatusOr<std::vector<at::Scalar>> UnpackScalarTensor(
+    const at::Tensor& scalars) {
+  const int64_t num_scalars = scalars.size(0);
+  const void* const raw_data = scalars.const_data_ptr();
+  switch (scalars.scalar_type()) {
+    case at::ScalarType::Byte:
+      return UnpackTypedScalars<uint8_t>(raw_data, num_scalars);
+    case at::ScalarType::Char:
+      return UnpackTypedScalars<int8_t>(raw_data, num_scalars);
+    case at::ScalarType::Short:
+      return UnpackTypedScalars<int16_t>(raw_data, num_scalars);
+    case at::ScalarType::Int:
+      return UnpackTypedScalars<int32_t>(raw_data, num_scalars);
+    case at::ScalarType::Long:
+      return UnpackTypedScalars<int64_t>(raw_data, num_scalars);
+    case at::ScalarType::Half:
+      return UnpackTypedScalars<c10::Half>(raw_data, num_scalars);
+    case at::ScalarType::BFloat16:
+      return UnpackTypedScalars<c10::BFloat16>(raw_data, num_scalars);
+    case at::ScalarType::Float:
+      return UnpackTypedScalars<float>(raw_data, num_scalars);
+    case at::ScalarType::Double:
+      return UnpackTypedScalars<double>(raw_data, num_scalars);
+    case at::ScalarType::Bool:
+      return UnpackTypedScalars<bool>(raw_data, num_scalars);
+    case at::ScalarType::ComplexHalf:
+      return UnpackTypedScalars<c10::complex<c10::Half>>(raw_data, num_scalars);
+#if TT_TORCH_VERSION_GE(2, 14)
+    case at::ScalarType::BComplex32:
+      return UnpackTypedScalars<c10::complex<c10::BFloat16>>(raw_data,
+                                                             num_scalars);
+#endif
+    case at::ScalarType::ComplexFloat:
+      return UnpackTypedScalars<c10::complex<float>>(raw_data, num_scalars);
+    case at::ScalarType::ComplexDouble:
+      return UnpackTypedScalars<c10::complex<double>>(raw_data, num_scalars);
+    default:
+      return TT_ERROR(error::kPythonNotImplementedError)
+             << "not implemented for " << ToString(scalars.scalar_type());
+  }
+}
+
+// Converts `scalars`, the last argument of the Tensor overloads of
+// _foreach_addcdiv and _foreach_addcmul, to one 0D tensor per tensor in `self`,
+// each on TPU and of the computation dtype of that tensor. As on GPU,
+// `scalars` has to be a contiguous 1D CPU tensor with one element per tensor
+// in `self`. Callers validate that `self` is non-empty.
+absl::StatusOr<std::vector<at::Tensor>> MakeValueTensors(
+    const at::Tensor& scalars, at::TensorList self) {
+  TT_RET_CHECK(IsCpuDevice(scalars), error::kInvalidArgument)
+      << "expected scalars to be on CPU, got " << scalars.device();
+  TT_RET_CHECK(scalars.is_contiguous(), error::kInvalidArgument)
+      << "expected scalars to be contiguous, got non-contiguous tensor";
+  TT_RET_CHECK(scalars.dim() == 1, error::kInvalidArgument)
+      << "expected scalars to be a 1D tensor, got " << scalars.dim() << "D";
+  const int64_t num_tensors = self.size();
+  TT_RET_CHECK(scalars.size(0) == num_tensors, error::kInvalidArgument)
+      << "expected scalars to have the same number of elements as the self "
+         "list, got "
+      << scalars.size(0) << " and " << num_tensors;
+
+  TT_ASSIGN_OR_RETURN(const std::vector<at::Scalar> values,
+                      UnpackScalarTensor(scalars));
+  std::vector<at::Tensor> value_list;
+  value_list.reserve(values.size());
+  for (size_t i = 0; i < values.size(); ++i) {
+    TT_ASSIGN_OR_RETURN(at::Tensor value_tensor,
+                        PromoteScalar(values[i]).GetTensor(
+                            InferComputationDtype(self[i].scalar_type())));
+    value_list.push_back(std::move(value_tensor));
+  }
+  return value_list;
+}
+
 std::vector<DeviceBufferRef> ForeachAddcdiv(at::TensorList self,
                                             at::TensorList tensor1,
                                             at::TensorList tensor2,
@@ -875,7 +977,7 @@ std::vector<DeviceBufferRef> ForeachAddcdiv(at::TensorList self,
   DispatchOpOptions<kDynamicSize> options = {
       // Share the same OpName for all ForeachAddcdiv() calls, as the underlying
       // Shlo is the same.
-      .op_name = OpName::kForeachAddcdivTensor,
+      .op_name = OpName::kForeachAddcdivCommon,
       .out_dtypes = out_dtypes,
       .out_dims_list = out_dims_list,
       .op_param_cache_keys = OpParamCacheKeys::Empty(),
@@ -922,7 +1024,7 @@ std::vector<DeviceBufferRef> ForeachAddcmul(at::TensorList self,
   DispatchOpOptions<kDynamicSize> options = {
       // Share the same OpName for all calls ForeachAddcmul(), as the
       // underlying Shlo is the same.
-      .op_name = OpName::kForeachAddcmulTensor,
+      .op_name = OpName::kForeachAddcmulCommon,
       .out_dtypes = out_dtypes,
       .out_dims_list = out_dims_list,
       .op_param_cache_keys = OpParamCacheKeys::Empty(),
@@ -2163,12 +2265,14 @@ std::vector<at::Tensor> AtenForeachAddcdivTensor(at::TensorList self,
                                                  const at::Tensor& scalars) {
   TT_KERNEL(
       OpName::kForeachAddcdivTensor, _, (self, tensor1, tensor2, scalars), {
+        TT_THROW_IF_ERROR(ValidateForeachTensorLists(self, tensor1, tensor2));
         // _foreach_div supports two integral tensors, but _foreach_addcdiv
         // doesn't.
         TT_THROW_IF_ERROR(
             ValidatePairwiseAddcdivAtLeastOneNotIntegral(tensor1, tensor2));
         TT_ASSIGN_OR_THROW(auto out_dtypes, GetOutputDtypes(self));
-        std::vector<at::Tensor> value_list(self.size(), scalars);
+        TT_ASSIGN_OR_THROW(const std::vector<at::Tensor> value_list,
+                           MakeValueTensors(scalars, self));
         return ForeachConvertToTensor(
             ForeachAddcdiv(self, tensor1, tensor2, value_list, out_dtypes),
             out_dtypes);
@@ -2235,12 +2339,14 @@ void AtenForeachAddcdiv_Tensor(at::TensorList self, at::TensorList tensor1,
                                const at::Tensor& scalars) {
   TT_KERNEL(
       OpName::kForeachAddcdiv_Tensor, _, (self, tensor1, tensor2, scalars), {
+        TT_THROW_IF_ERROR(ValidateForeachTensorLists(self, tensor1, tensor2));
         // _foreach_div supports two integral tensors, but _foreach_addcdiv
         // doesn't.
         TT_THROW_IF_ERROR(
             ValidatePairwiseAddcdivAtLeastOneNotIntegral(tensor1, tensor2));
         TT_ASSIGN_OR_THROW(auto out_dtypes, GetOutputDtypes(self));
-        std::vector<at::Tensor> value_list(self.size(), scalars);
+        TT_ASSIGN_OR_THROW(const std::vector<at::Tensor> value_list,
+                           MakeValueTensors(scalars, self));
         TT_THROW_IF_ERROR(ForeachAssignToTensor(
             ForeachAddcdiv(self, tensor1, tensor2, value_list, out_dtypes),
             self, out_dtypes));
@@ -2309,11 +2415,13 @@ std::vector<at::Tensor> AtenForeachAddcmulTensor(at::TensorList self,
                                                  const at::Tensor& scalars) {
   TT_KERNEL(
       OpName::kForeachAddcmulTensor, _, (self, tensor1, tensor2, scalars), {
+        TT_THROW_IF_ERROR(ValidateForeachTensorLists(self, tensor1, tensor2));
         // _foreach_mul and _foreach_add supports bool tensors, but
         // _foreach_addcmul doesn't.
         TT_THROW_IF_ERROR(ValidateNotBool(self, /* arg_name= */ "self"));
         TT_ASSIGN_OR_THROW(auto out_dtypes, GetOutputDtypes(self));
-        std::vector<at::Tensor> value_list(self.size(), scalars);
+        TT_ASSIGN_OR_THROW(const std::vector<at::Tensor> value_list,
+                           MakeValueTensors(scalars, self));
         return ForeachConvertToTensor(
             ForeachAddcmul(self, tensor1, tensor2, value_list, out_dtypes),
             out_dtypes);
@@ -2378,11 +2486,13 @@ void AtenForeachAddcmul_Tensor(at::TensorList self, at::TensorList tensor1,
                                const at::Tensor& scalars) {
   TT_KERNEL(
       OpName::kForeachAddcmul_Tensor, _, (self, tensor1, tensor2, scalars), {
+        TT_THROW_IF_ERROR(ValidateForeachTensorLists(self, tensor1, tensor2));
         // _foreach_mul and _foreach_add supports bool tensors, but
         // _foreach_addcmul doesn't.
         TT_THROW_IF_ERROR(ValidateNotBool(self, /* arg_name= */ "self"));
         TT_ASSIGN_OR_THROW(auto out_dtypes, GetOutputDtypes(self));
-        std::vector<at::Tensor> value_list(self.size(), scalars);
+        TT_ASSIGN_OR_THROW(const std::vector<at::Tensor> value_list,
+                           MakeValueTensors(scalars, self));
         TT_THROW_IF_ERROR(ForeachAssignToTensor(
             ForeachAddcmul(self, tensor1, tensor2, value_list, out_dtypes),
             self, out_dtypes));

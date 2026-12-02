@@ -271,12 +271,14 @@ enum class OpName {
   kForeachAdd_Scalar,
   kForeachAdd_ScalarList,
   kForeachAdd_Tensor,
+  kForeachAddcdivCommon,
   kForeachAddcdivScalar,
   kForeachAddcdivScalarList,
   kForeachAddcdivTensor,
   kForeachAddcdiv_Scalar,
   kForeachAddcdiv_ScalarList,
   kForeachAddcdiv_Tensor,
+  kForeachAddcmulCommon,
   kForeachAddcmulScalar,
   kForeachAddcmulScalarList,
   kForeachAddcmulTensor,
@@ -1413,6 +1415,8 @@ ToString(  // NOLINT(google-readability-function-size)
       return "_foreach_add_.ScalarList";
     case OpName::kForeachAdd_Tensor:
       return "_foreach_add_.Tensor";
+    case OpName::kForeachAddcdivCommon:
+      return "_foreach_addcdiv.common";
     case OpName::kForeachAddcdivScalar:
       return "_foreach_addcdiv.Scalar";
     case OpName::kForeachAddcdivScalarList:
@@ -1425,6 +1429,8 @@ ToString(  // NOLINT(google-readability-function-size)
       return "_foreach_addcdiv_.ScalarList";
     case OpName::kForeachAddcdiv_Tensor:
       return "_foreach_addcdiv_.Tensor";
+    case OpName::kForeachAddcmulCommon:
+      return "_foreach_addcmul.common";
     case OpName::kForeachAddcmulScalar:
       return "_foreach_addcmul.Scalar";
     case OpName::kForeachAddcmulScalarList:
