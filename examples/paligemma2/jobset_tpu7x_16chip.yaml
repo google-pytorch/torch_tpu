@@ -1,0 +1,90 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+#
+# GKE JobSet manifest for 16-chip Cloud TPU v7x (`v7x-32`: 2x2x4, 4 hosts x 8
+# TensorCores = 32 ranks) running PaliGemma 2 10B SimpleFSDP post-training.
+# For a single-host 4-chip (`v7x-8`) run, change `gke-tpu-topology` to `2x2x1`,
+# `parallelism` / `completions` to `1`, `NNODES` to `"1"`, and `--fsdp_mode` to
+# `fully_shard`.
+apiVersion: jobset.x-k8s.io/v1alpha2
+kind: JobSet
+metadata:
+  name: paligemma2-10b-torchtpu-v7x-32
+spec:
+  failurePolicy:
+    maxRestarts: 0
+  replicatedJobs:
+    - name: worker
+      replicas: 1
+      template:
+        spec:
+          parallelism: 4
+          completions: 4
+          completionMode: Indexed
+          template:
+            spec:
+              restartPolicy: Never
+              nodeSelector:
+                cloud.google.com/gke-tpu-accelerator: tpu7x
+                cloud.google.com/gke-tpu-topology: 2x2x4
+              volumes:
+                - name: dshm
+                  emptyDir:
+                    medium: Memory
+                    sizeLimit: 64Gi
+                - name: compile-cache
+                  emptyDir: {}
+              containers:
+                - name: trainer
+                  image: us-central1-docker.pkg.dev/tpu-pytorch-releases/docker/xla:nightly_torch_tpu
+                  resources:
+                    limits:
+                      google.com/tpu: "4"
+                    requests:
+                      google.com/tpu: "4"
+                  env:
+                    - name: NNODES
+                      value: "4"
+                    - name: NPROC_PER_NODE
+                      value: "8"
+                    - name: MASTER_ADDR
+                      value: "paligemma2-10b-torchtpu-v7x-32-worker-0-0.paligemma2-10b-torchtpu-v7x-32"
+                    - name: MASTER_PORT
+                      value: "29500"
+                    - name: TIER3_CACHE_DIR
+                      value: "/cache/torchtpu_tier3"
+                  volumeMounts:
+                    - mountPath: /dev/shm
+                      name: dshm
+                    - mountPath: /cache
+                      name: compile-cache
+                  command:
+                    - bash
+                    - -lc
+                    - |
+                      bash /workspace/examples/paligemma2/launch_torchtpu.sh \
+                        --model_preset=paligemma2_10b_224 \
+                        --synthetic_init=True \
+                        --fsdp_mode=hybrid_shard \
+                        --intra_host_size=8 \
+                        --attn_implementation=eager \
+                        --micro_batch_size=24 \
+                        --grad_accum_steps=8 \
+                        --max_seq_len=304 \
+                        --prompt_text_len=16 \
+                        --loss_chunk_size=1200 \
+                        --activation_checkpointing=True \
+                        --use_compile=True \
+                        --warmup_steps=5 \
+                        --benchmark_steps=25

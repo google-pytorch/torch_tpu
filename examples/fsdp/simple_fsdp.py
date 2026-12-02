@@ -329,6 +329,10 @@ def data_parallel(
     raise ValueError(f"Unsupported mode {mode}")
 
   modules = list(model.modules())
+  # Map (original Parameter object ID, shard_dim) -> distributed DTensor
+  # Parameter so tied weights (e.g., `lm_head.weight` tied to
+  # `embed_tokens.weight`) are sharded once and stay tied across steps.
+  distributed_by_orig_id: dict[tuple[int, int], nn.Parameter] = {}
 
   for mod in modules:
     params_dict = dict(mod.named_parameters(recurse=False))
@@ -358,28 +362,34 @@ def data_parallel(
               f"{p_name} is already a DTensor, so sharding it on dim "
               f"{dim} would be dropped on the EP/TP path"
           )
-        # Check if the parameter is smaller than the device mesh dimension.
-        # If so, replicate it instead of sharding it.
-        actual_sharding = [
-            Shard(dim) if isinstance(pl, Shard) else pl for pl in param_sharding
-        ]
-        for i, placement in enumerate(actual_sharding):
-          if isinstance(placement, Shard) and p.shape[
-              placement.dim
-          ] < device_mesh.size(i):
-            actual_sharding[i] = Replicate()
-        actual_sharding = tuple(actual_sharding)
+        dedup_key = (id(p), dim)
+        sharded_param = distributed_by_orig_id.get(dedup_key)
+        if sharded_param is None:
+          # Check if the parameter is smaller than the device mesh dimension.
+          # If so, replicate it instead of sharding it.
+          actual_sharding = [
+              Shard(dim) if isinstance(pl, Shard) else pl
+              for pl in param_sharding
+          ]
+          for i, placement in enumerate(actual_sharding):
+            if isinstance(placement, Shard) and (
+                p.ndim <= placement.dim
+                or p.shape[placement.dim] < device_mesh.size(i)
+            ):
+              actual_sharding[i] = Replicate()
+          actual_sharding = tuple(actual_sharding)
 
-        distribute_tensor_func = (
-            _distribute_dtensor if isinstance(p, DTensor) else distribute_tensor
-        )
-        mod.register_parameter(
-            p_name,
-            nn.Parameter(
-                distribute_tensor_func(p, device_mesh, actual_sharding),
-                requires_grad=p.requires_grad,
-            ),
-        )
+          distribute_tensor_func = (
+              _distribute_dtensor
+              if isinstance(p, DTensor)
+              else distribute_tensor
+          )
+          sharded_param = nn.Parameter(
+              distribute_tensor_func(p, device_mesh, actual_sharding),
+              requires_grad=p.requires_grad,
+          )
+          distributed_by_orig_id[dedup_key] = sharded_param
+        mod.register_parameter(p_name, sharded_param)
 
         # to be compatible with DCP, we use a customized _register_parametrization
         # instead of nn.utils.parametrize.register_parametrization here

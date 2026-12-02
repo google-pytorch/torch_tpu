@@ -52,6 +52,9 @@ For distributed training examples, refer to `examples/tensor_parallel/` and
 -   [muse_glimmer_30b/pure_pytorch_fsdp_trainloop](muse_glimmer_30b/pure_pytorch_fsdp_trainloop/README.md):
     Pure PyTorch FSDP training loop for a 30B LLM with `torch.compile` and
     activation checkpointing.
+-   [paligemma2](paligemma2/README.md): PaliGemma 2 (3B / 10B / 28B) multimodal
+    post-training with Hugging Face `transformers`, `SimpleFSDP`,
+    `torch.compile`, and prefix-sliced cross-entropy on TPU v7x.
 
 ## Benchmarking
 
