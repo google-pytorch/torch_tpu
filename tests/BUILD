@@ -2244,6 +2244,7 @@ torch_tpu_py_test(
         "//src/torch_tpu/_internal/pallas:tpu_torch_pallas",  # build_cleaner: keep
         "//src/torch_tpu/_internal/sync",
         "//src/torch_tpu/_internal/utils:hardware",
+        "//src/torch_tpu/_internal/utils:test_utils",
         "//tests/distributed:distributed_utils",
     ],
 )
@@ -2319,6 +2320,7 @@ torch_tpu_py_test(
         "//src/torch_tpu/_internal/pallas:tpu_torch_pallas",  # build_cleaner: keep
         "//src/torch_tpu/_internal/sync",
         "//src/torch_tpu/_internal/utils:hardware",
+        "//src/torch_tpu/_internal/utils:test_utils",
         "//tests/distributed:distributed_utils",
     ],
 )
@@ -2468,6 +2470,20 @@ torch_tpu_py_test(
         "//shims/absl_py/testing:absltest",
         "//shims/torch:pytorch",
         "//src/torch_tpu",
+    ],
+)
+
+torch_tpu_py_test(
+    name = "graph_test",
+    srcs = ["graph_test.py"],
+    main = "graph_test.py",
+    tags = ["requires-tpu-v5lite"],
+    deps = [
+        ":seed_test_utils",
+        "//shims/absl_py/testing:absltest",
+        "//shims/torch:pytorch",
+        "//src/torch_tpu",
+        "//src/torch_tpu/_internal/utils:test_utils",
     ],
 )
 
