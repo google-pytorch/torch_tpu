@@ -89,7 +89,8 @@ Operations run asynchronously in every execution mode, and an operation's output
 buffer is allocated when the operation runs on the device, so call
 `torch.accelerator.synchronize()` before reading a value that must include the
 work issued so far. As with `torch.cuda`, these calls report no memory and do
-not initialize the TPU runtime when it is not initialized yet. The static HBM
+not initialize the TPU runtime when it is not initialized yet, except that
+`get_memory_info()` does initialize it. The static HBM
 capacity of the device is also available without allocating anything, as
 `torch.tpu.get_device_properties().hbm_bytes_per_device`.
 
