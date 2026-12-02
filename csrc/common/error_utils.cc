@@ -1316,15 +1316,29 @@ static std::string MakeErrorMessage(const absl::Status& status,
 }
 
 TtError::TtError(absl::Status status, c10::SourceLocation thrown_from)
-    // The std::runtime_error message is used when the TtError is passed to
-    // PyTorch without being intercepted by TT_KERNEL (e.g. for ops that aren't
-    // migrated to TT_KERNEL yet).
+    // The std::runtime_error message is used when the TtError reaches PyTorch
+    // without being translated to a c10::Error (e.g. by TT_KERNEL or
+    // RunWithApiErrorHandling). That only happens when error format checking
+    // is disabled (`!ShouldCheckErrorFormat()`); otherwise `what()` aborts.
     : std::runtime_error(
           MakeErrorMessage(status, thrown_from, ExceptionType::kTtError)),
       status_(std::move(status)),
       thrown_from_(std::move(thrown_from)) {
   ABSL_CHECK(!status_.ok())  // CRASH_OK
       << "TtError must be constructed from a non-OK status.";
+}
+
+const char* TtError::what() const noexcept {
+  if (ShouldCheckErrorFormat()) {
+    ABSL_LOG(FATAL)  // CRASH_OK=Enforcement guard for untranslated TtError.
+        << "TtError escaped without passing through "
+           "TranslateToC10ErrorAndThrow: "
+        << std::runtime_error::what()
+        << ". Wrap the PyTorch/Python boundary with TT_KERNEL, "
+           "PyBindModule, RunWithApiErrorHandling, or "
+           "TranslateTtErrorToC10Error.";
+  }
+  return std::runtime_error::what();
 }
 
 void TranslateToC10ErrorAndThrow(const TtError& e) {

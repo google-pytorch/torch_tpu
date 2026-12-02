@@ -368,6 +368,8 @@ class TtError : public std::runtime_error {
   TtError(const TtError&) = default;
   TtError& operator=(const TtError&) = default;
 
+  const char* what() const noexcept override;
+
   // Getters.
   const absl::Status& status() const { return status_; }
   [[nodiscard]] const c10::SourceLocation& thrown_from() const {

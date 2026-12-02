@@ -485,39 +485,37 @@ class TpuAllocator final : public c10::DeviceAllocator {
 
   c10::DataPtr allocate(size_t nbytes) override {
     ScopedPythonContextCapturer _(OpName::kTorchTpuStorageAllocate);
-    // Propagate the initialization error (e.g. VFIO collision) instead of a
-    // generic one.
-    TT_THROW_IF_ERROR(PjrtBackend::GetInstance().EnsureInitialized());
-    // Check that the size_t does not overflow an int64_t.
-    // This function is only ever called from PyTorch so safe to throw an
-    // exception on failure.
-    TT_CHECK_THROW(  // ERROR_COV_INFEASIBLE=PyTorch checks size overflow before
-                     // TpuAllocator::allocate
-        nbytes <= static_cast<size_t>(std::numeric_limits<int64_t>::max()),
-        error::kResourceExhausted)
-        << "allocation size " << nbytes
-        << " overflows as a signed 64-bit integer";
+    return TranslateTtErrorToC10Error([nbytes]() -> c10::DataPtr {
+      // Propagate the initialization error (e.g. VFIO collision) instead of a
+      // generic one.
+      TT_THROW_IF_ERROR(PjrtBackend::GetInstance().EnsureInitialized());
+      // Check that the size_t does not overflow an int64_t.
+      // This function is only ever called from PyTorch so safe to throw an
+      // exception on failure.
+      TT_CHECK_THROW(  // ERROR_COV_INFEASIBLE=PyTorch checks size overflow
+                       // before TpuAllocator::allocate
+          nbytes <= static_cast<size_t>(std::numeric_limits<int64_t>::max()),
+          error::kResourceExhausted)
+          << "allocation size " << nbytes
+          << " overflows as a signed 64-bit integer";
 
-    // Allocated DeviceBufferRef will be equivalent to
-    // torch.empty(nbytes, dtype=torch.uint8) with
-    // fill_uninitialized_memory=True, which fills the buffer with 0xFF bytes.
-    TT_ASSIGN_OR_THROW(auto buffer_ref, CreateEmptyDeviceBufferRef(
-                                            {static_cast<int64_t>(nbytes)},
-                                            mlir::ElementType::UI8));
-    // Tag the DataPtr with the device index the buffer was created on (the
-    // current device of the calling thread), so that the tensor's device
-    // metadata matches the events queue the buffer belongs to.
-    const c10::DeviceIndex device_idx = buffer_ref.device_index();
-    return MakeDataPtr(std::move(buffer_ref), device_idx);
+      // Allocated DeviceBufferRef will be equivalent to
+      // torch.empty(nbytes, dtype=torch.uint8) with
+      // fill_uninitialized_memory=True, which fills the buffer with 0xFF bytes.
+      TT_ASSIGN_OR_THROW(auto buffer_ref, CreateEmptyDeviceBufferRef(
+                                              {static_cast<int64_t>(nbytes)},
+                                              mlir::ElementType::UI8));
+      // Tag the DataPtr with the device index the buffer was created on (the
+      // current device of the calling thread), so that the tensor's device
+      // metadata matches the events queue the buffer belongs to.
+      const c10::DeviceIndex device_idx = buffer_ref.device_index();
+      return MakeDataPtr(std::move(buffer_ref), device_idx);
+    });
   }
 
   void copy_data(void* dest, const void* src,
                  std::size_t count) const override {
-    TT_CHECK_THROW(  // ERROR_COV_INFEASIBLE=unreachable; TorchTPU overrides
-                     // copy_from instead of using Allocator::copy_data
-        false, error::kPythonNotImplementedError)
-        << "TpuAllocator::copy_data is not implemented and should not be "
-           "called directly for this conceptual allocator type.";
+    TranslateTtErrorToC10Error(&TpuAllocator::CopyDataImpl);
   }
 
   c10::DeleterFnPtr raw_deleter() const override {
@@ -616,6 +614,16 @@ class TpuAllocator final : public c10::DeviceAllocator {
   }
 
  private:
+  // Implements `copy_data()`, which TorchTPU never uses. Throws `TtError`,
+  // which `copy_data()` translates to `c10::Error`.
+  static void CopyDataImpl() {
+    TT_CHECK_THROW(  // ERROR_COV_INFEASIBLE=unreachable; TorchTPU overrides
+                     // copy_from instead of using Allocator::copy_data
+        false, error::kPythonNotImplementedError)
+        << "TpuAllocator::copy_data is not implemented and should not be "
+           "called directly for this conceptual allocator type.";
+  }
+
   static void ValidateDevice(c10::DeviceIndex device) {
     if (c10::impl::hasDeviceGuardImpl(GetPrivateUse1DeviceType())) {
       c10::impl::VirtualGuardImpl guard_impl(GetPrivateUse1DeviceType());

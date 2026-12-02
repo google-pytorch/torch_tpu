@@ -4182,6 +4182,7 @@ module {
 
     with et.assert_raises_message(
         RuntimeError,
+        # No "sparse_gather(): " prefix because the device is "meta".
         tpu="""expected row_pointers to be a 1D tensor, got a 2D tensor of shape [1, 2]""",
     ):
       torch.tpu.ops.sparse_gather(row_pointers_2d, indices, operand, 8)
@@ -4194,6 +4195,7 @@ module {
 
     with et.assert_raises_message(
         RuntimeError,
+        # No "sparse_gather(): " prefix because the device is "meta".
         tpu="""expected indices to be a 1D tensor, got a 2D tensor of shape [1, 8]""",
     ):
       torch.tpu.ops.sparse_gather(row_pointers, indices_2d, operand, 8)
@@ -4206,6 +4208,7 @@ module {
 
     with et.assert_raises_message(
         RuntimeError,
+        # No "sparse_gather(): " prefix because the device is "meta".
         tpu="""expected operand to be a 2D tensor, got a 1D tensor of shape [10]""",
     ):
       torch.tpu.ops.sparse_gather(row_pointers, indices, operand_1d, 8)
@@ -4218,6 +4221,7 @@ module {
 
     with et.assert_raises_message(
         RuntimeError,
+        # No "sparse_gather(): " prefix because the device is "meta".
         tpu="""expected indices length to match the maximum number of non-zeroes, i.e. row_pointers length * maximum number of non-zeroes per row (2 * 8 = 16), got 7""",
     ):
       torch.tpu.ops.sparse_gather(row_pointers, indices_wrong_len, operand, 8)
@@ -4227,6 +4231,7 @@ module {
     row_pointers_2d = torch.tensor([[0, 8]], dtype=torch.int32, device="meta")
     with et.assert_raises_message(
         RuntimeError,
+        # No "sparse_iota(): " prefix because the device is "meta".
         tpu="""expected row_pointers to be a 1D tensor, got a 2D tensor of shape [1, 2]""",
     ):
       torch.tpu.ops.sparse_iota(row_pointers_2d, 2048, 256)
@@ -4238,6 +4243,7 @@ module {
     )
     with et.assert_raises_message(
         RuntimeError,
+        # No "sparse_iota(): " prefix because the device is "meta".
         tpu="""expected row_pointers dtype to be int32, got float32""",
     ):
       torch.tpu.ops.sparse_iota(row_pointers_float, 2048, 256)
@@ -4247,6 +4253,7 @@ module {
     row_pointers = torch.tensor([0, 8], dtype=torch.int32, device="meta")
     with et.assert_raises_message(
         RuntimeError,
+        # No "sparse_iota(): " prefix because the device is "meta".
         tpu="""expected max_non_zeroes to be positive, got 0""",
     ):
       torch.tpu.ops.sparse_iota(row_pointers, 0, 256)
@@ -4256,6 +4263,7 @@ module {
     row_pointers = torch.tensor([0, 8], dtype=torch.int32, device="meta")
     with et.assert_raises_message(
         RuntimeError,
+        # No "sparse_iota(): " prefix because the device is "meta".
         tpu="""expected max_non_zeroes_per_row to be positive, got 0""",
     ):
       torch.tpu.ops.sparse_iota(row_pointers, 2048, 0)
@@ -4267,6 +4275,7 @@ module {
     stacked_1d = torch.empty(64, device="meta", dtype=torch.float32)
     with et.assert_raises_message(
         RuntimeError,
+        # No "sparse_dense_matmul_activation_unstack(): " prefix because the device is "meta".
         tpu="""expected stacked_activations to be a 2D tensor, got a 1D tensor of shape [64]""",
     ):
       torch.tpu.ops.sparse_dense_matmul_activation_unstack(
@@ -4280,6 +4289,7 @@ module {
     stacked_int = torch.empty(64, 32, device="meta", dtype=torch.int32)
     with et.assert_raises_message(
         RuntimeError,
+        # No "sparse_dense_matmul_activation_unstack(): " prefix because the device is "meta".
         tpu="""expected stacked_activations to have float32 dtype, got int32""",
     ):
       torch.tpu.ops.sparse_dense_matmul_activation_unstack(
@@ -4293,7 +4303,8 @@ module {
     stacked_2d = torch.empty(64, 32, device="meta", dtype=torch.float32)
     with et.assert_raises_message(
         RuntimeError,
-        tpu="""expected at least one feature, but per_feature_batch_sizes is empty""",
+        # No "sparse_dense_matmul_activation_unstack(): " prefix because the device is "meta".
+        tpu="""expected at least one feature in per_feature_batch_sizes, got 0""",
     ):
       torch.tpu.ops.sparse_dense_matmul_activation_unstack(stacked_2d, [], [])
 
@@ -4306,6 +4317,7 @@ module {
     stacked_2d = torch.empty(64, 32, device="meta", dtype=torch.float32)
     with et.assert_raises_message(
         RuntimeError,
+        # No "sparse_dense_matmul_activation_unstack(): " prefix because the device is "meta".
         tpu="""expected per_feature_batch_sizes and per_feature_dims to have the same size, got 1 and 2""",
     ):
       torch.tpu.ops.sparse_dense_matmul_activation_unstack(
@@ -4321,6 +4333,7 @@ module {
     stacked_2d = torch.empty(64, 32, device="meta", dtype=torch.float32)
     with et.assert_raises_message(
         RuntimeError,
+        # No "sparse_dense_matmul_activation_unstack(): " prefix because the device is "meta".
         tpu="""expected per_feature_batch_sizes[1] to be positive, got 0""",
     ):
       torch.tpu.ops.sparse_dense_matmul_activation_unstack(
@@ -4334,6 +4347,7 @@ module {
     stacked_2d = torch.empty(64, 32, device="meta", dtype=torch.float32)
     with et.assert_raises_message(
         RuntimeError,
+        # No "sparse_dense_matmul_activation_unstack(): " prefix because the device is "meta".
         tpu="""expected per_feature_dims[0] to be positive, got 0""",
     ):
       torch.tpu.ops.sparse_dense_matmul_activation_unstack(
@@ -4349,7 +4363,8 @@ module {
     stacked_2d = torch.empty(64, 32, device="meta", dtype=torch.float32)
     with et.assert_raises_message(
         RuntimeError,
-        tpu="""expected stacked_activations dim 0 (64) to match total stacked batch size (48)""",
+        # No "sparse_dense_matmul_activation_unstack(): " prefix because the device is "meta".
+        tpu="""expected stacked_activations dim 0 to match total stacked batch size (48), got 64""",
     ):
       torch.tpu.ops.sparse_dense_matmul_activation_unstack(
           stacked_2d, [32, 16], [16, 32]
@@ -4364,7 +4379,8 @@ module {
     stacked_2d = torch.empty(64, 32, device="meta", dtype=torch.float32)
     with et.assert_raises_message(
         RuntimeError,
-        tpu="""expected per_feature_dims[1] (48) to be at most stacked_embedding_dim (32)""",
+        # No "sparse_dense_matmul_activation_unstack(): " prefix because the device is "meta".
+        tpu="""expected per_feature_dims[1] to be at most stacked_embedding_dim (32), got 48""",
     ):
       torch.tpu.ops.sparse_dense_matmul_activation_unstack(
           stacked_2d, [32, 32], [16, 48]
@@ -4375,6 +4391,7 @@ module {
     g_1d = torch.empty(32, device="meta", dtype=torch.float32)
     with et.assert_raises_message(
         RuntimeError,
+        # No "sparse_dense_matmul_gradient_stack(): " prefix because the device is "meta".
         tpu="""expected unstacked_gradients[0] to be a 2D tensor, got a 1D tensor of shape [32]""",
     ):
       torch.tpu.ops.sparse_dense_matmul_gradient_stack([g_1d], 32, 32)
@@ -4385,6 +4402,7 @@ module {
     g2_int = torch.empty(32, 32, device="meta", dtype=torch.int32)
     with et.assert_raises_message(
         RuntimeError,
+        # No "sparse_dense_matmul_gradient_stack(): " prefix because the device is "meta".
         tpu="""expected unstacked_gradients[1] to have float32 dtype, got int32""",
     ):
       torch.tpu.ops.sparse_dense_matmul_gradient_stack([g1, g2_int], 64, 32)
@@ -4395,6 +4413,7 @@ module {
     g2 = torch.empty(32, 32, device="meta", dtype=torch.float32)
     with et.assert_raises_message(
         RuntimeError,
+        # No "sparse_dense_matmul_gradient_stack(): " prefix because the device is "meta".
         tpu="""expected stacked_batch_size to be positive, got 0""",
     ):
       torch.tpu.ops.sparse_dense_matmul_gradient_stack([g1, g2], 0, 32)
@@ -4407,6 +4426,7 @@ module {
     g2 = torch.empty(32, 32, device="meta", dtype=torch.float32)
     with et.assert_raises_message(
         RuntimeError,
+        # No "sparse_dense_matmul_gradient_stack(): " prefix because the device is "meta".
         tpu="""expected stacked_feature_dim to be positive, got 0""",
     ):
       torch.tpu.ops.sparse_dense_matmul_gradient_stack([g1, g2], 64, 0)
@@ -4417,7 +4437,8 @@ module {
     g2 = torch.empty(32, 32, device="meta", dtype=torch.float32)
     with et.assert_raises_message(
         RuntimeError,
-        tpu="""expected sum of unstacked gradient batch sizes (64) to match stacked_batch_size (60)""",
+        # No "sparse_dense_matmul_gradient_stack(): " prefix because the device is "meta".
+        tpu="""expected sum of unstacked gradient batch sizes to match stacked_batch_size (60), got 64""",
     ):
       torch.tpu.ops.sparse_dense_matmul_gradient_stack([g1, g2], 60, 32)
 
@@ -4427,7 +4448,8 @@ module {
     g2 = torch.empty(32, 32, device="meta", dtype=torch.float32)
     with et.assert_raises_message(
         RuntimeError,
-        tpu="""expected unstacked_gradients[1] dim 1 (32) to be at most stacked_feature_dim (24)""",
+        # No "sparse_dense_matmul_gradient_stack(): " prefix because the device is "meta".
+        tpu="""expected unstacked_gradients[1] dim 1 to be at most stacked_feature_dim (24), got 32""",
     ):
       torch.tpu.ops.sparse_dense_matmul_gradient_stack([g1, g2], 64, 24)
 
@@ -5514,6 +5536,7 @@ module {
     embedding_table = torch.empty(16, dtype=torch.float32, device="meta")
     with et.assert_raises_message(
         RuntimeError,
+        # No "_sparse_dense_matmul(): " prefix because the device is "meta".
         tpu="""expected embedding_table to be a 2D tensor, got a 1D tensor of shape [16]""",
     ):
       torch.ops.tpu._sparse_dense_matmul(

@@ -320,6 +320,7 @@ torch_tpu_cc_test(
     deps = [
         ":cache_key",
         ":env_vars",
+        ":error_test_utils",
         ":error_utils",
         ":status_builder",
         ":status_test_utils",
@@ -2139,6 +2140,16 @@ torch_tpu_cc_library(
     testonly = True,
     hdrs = ["status_test_utils.h"],
     deps = ["@com_google_googletest//:gtest"],
+)
+
+torch_tpu_cc_library(
+    name = "error_test_utils",
+    testonly = True,
+    hdrs = ["error_test_utils.h"],
+    deps = [
+        ":error_utils",
+        "@com_google_googletest//:gtest",
+    ],
 )
 
 torch_tpu_cc_test(

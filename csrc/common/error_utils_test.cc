@@ -40,8 +40,10 @@
 #include "absl/strings/str_cat.h"
 #include "absl/types/span.h"
 #include "c10/util/Exception.h"
+#include "c10/util/StringUtil.h"
 #include "csrc/common/cache_key.h"
 #include "csrc/common/env_vars.h"
+#include "csrc/common/error_test_utils.h"
 #include "csrc/common/status_builder.h"
 #include "csrc/common/status_test_utils.h"
 #include "csrc/eager/eager_mode.h"
@@ -54,15 +56,11 @@ namespace torch_tpu {
 namespace {
 
 using testing::AllOf;
-using testing::DescribeMatcher;
 using testing::ElementsAre;
 using testing::HasSubstr;
-using testing::Matcher;
 using testing::Not;
 using testing::Pair;
 using testing::Pointee;
-using testing::Property;
-using testing::Throws;
 
 // Per
 // https://docs.pytorch.org/docs/stable/debugging_environment_variables.html,
@@ -75,18 +73,6 @@ static const auto kInitShowCppContext = []() {
   static_cast<void>(TorchShowCppStacktraces());
   return 0;
 }();
-
-// Matches a callback that throws a TtError whose .what)
-// matches the given message string matcher.
-MATCHER_P(ThrowsTtError, msg_matcher,
-          "throws a TtError with a message that (ignoring backtrace) " +
-              DescribeMatcher<const std::string&>(msg_matcher)) {
-  const Matcher<const std::string&> msg_matcher_string = msg_matcher;
-  return ExplainMatchResult(
-      Throws<TtError>(Property("message (ignoring backtrace)", &TtError::what,
-                               msg_matcher_string)),
-      arg, result_listener);
-}
 
 // Tests for TT_ERROR.
 
@@ -2401,6 +2387,17 @@ TEST(TranslateTtErrorToC10Error, PropagatesNonTtErrorUnchanged) {
     throw std::logic_error("other");  // Tests non-TtError passthrough.
   };
   EXPECT_THROW(TranslateTtErrorToC10Error(throw_non_tt), std::logic_error);
+}
+
+TEST_F(ErrorMessageGuidelinesDeathTest,
+       CrashesWhenWhatCalledWithErrorFormatCheckingEnabled) {
+  EXPECT_DEATH(
+      {
+        TtError err(UserMessageError("some invalid value"),
+                    c10::SourceLocation{"file.cc", "Func", 1});
+        (void)err.what();
+      },
+      "TtError escaped without passing through TranslateToC10ErrorAndThrow");
 }
 
 }  // namespace

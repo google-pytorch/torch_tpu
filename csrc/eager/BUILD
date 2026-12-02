@@ -756,6 +756,7 @@ torch_tpu_cc_library(
         "//shims/torch/c10/util:base_headers",
         "//shims/torch:aten_headers",
         "//shims/torch:torch_headers",
+        "//csrc/common:api_error_utils",
         "//csrc/common:error_utils",
         "//csrc/common:warnings",
         # Ensure that both TORCH_LIBRARY_IMPL values get built together always.

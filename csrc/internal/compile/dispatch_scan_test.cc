@@ -34,6 +34,7 @@
 #include "csrc/common/cache_key.h"
 #include "csrc/common/compilation.h"
 #include "csrc/common/dimension_types.h"
+#include "csrc/common/error_test_utils.h"
 #include "csrc/common/error_utils.h"
 #include "csrc/common/fingerprint_utils.h"
 #include "csrc/common/status_test_utils.h"
@@ -68,8 +69,6 @@ namespace {
 using absl_testing::StatusIs;
 using testing::ElementsAre;
 using testing::HasSubstr;
-using testing::Property;
-using testing::Throws;
 
 // Basic MLIR step-function: next_carry = carry + x, output = carry + x.
 //
@@ -597,8 +596,7 @@ TEST_F(DispatchScanTest, CpuTensorInputsError) {
                    {dummy_output}, /*num_scan_inputs=*/1);
   };
   EXPECT_THAT(create_scan_op,
-              Throws<TtError>(Property(&TtError::what,
-                                       HasSubstr("expected tensor to be on"))));
+              ThrowsTtError(HasSubstr("expected tensor to be on")));
 }
 
 TEST_F(DispatchScanTest, InvalidMlirModuleError) {
@@ -613,9 +611,7 @@ TEST_F(DispatchScanTest, InvalidMlirModuleError) {
     PyCreateScanOp({carry_init}, {input}, body_module, ScanDirection::kForward,
                    {dummy_output}, /*num_scan_inputs=*/1);
   };
-  EXPECT_THAT(create_scan_op,
-              Throws<TtError>(
-                  Property(&TtError::what, HasSubstr("invalid body module"))));
+  EXPECT_THAT(create_scan_op, ThrowsTtError(HasSubstr("invalid body module")));
 }
 
 TEST_F(DispatchScanTest, MissingMainError) {
@@ -626,10 +622,9 @@ TEST_F(DispatchScanTest, MissingMainError) {
     PyCreateScanOp({carry_init}, {input}, body_module, ScanDirection::kForward,
                    {dummy_output}, /*num_scan_inputs=*/1);
   };
-  EXPECT_THAT(create_scan_op,
-              Throws<TtError>(Property(
-                  &TtError::what,
-                  HasSubstr("expected 'main' function in body MLIR module"))));
+  EXPECT_THAT(
+      create_scan_op,
+      ThrowsTtError(HasSubstr("expected 'main' function in body MLIR module")));
 }
 
 TEST_F(DispatchScanTest, EmptyInputsError) {
@@ -641,10 +636,8 @@ TEST_F(DispatchScanTest, EmptyInputsError) {
     PyCreateScanOp({carry_init}, {}, body_module, ScanDirection::kForward,
                    {dummy_output}, /*num_scan_inputs=*/0);
   };
-  EXPECT_THAT(
-      create_scan_op,
-      Throws<TtError>(Property(&TtError::what,
-                               HasSubstr("expected at least 1 input tensor"))));
+  EXPECT_THAT(create_scan_op,
+              ThrowsTtError(HasSubstr("expected at least 1 input tensor")));
 }
 
 TEST_F(DispatchScanTest, MismatchedDummyOutputsError) {
@@ -659,10 +652,8 @@ TEST_F(DispatchScanTest, MismatchedDummyOutputsError) {
     PyCreateScanOp({carry_init}, {input}, body_module, ScanDirection::kForward,
                    {dummy_output1, dummy_output2}, /*num_scan_inputs=*/1);
   };
-  EXPECT_THAT(
-      create_scan_op,
-      Throws<TtError>(Property(&TtError::what,
-                               HasSubstr("expected 1 dummy outputs, got 2"))));
+  EXPECT_THAT(create_scan_op,
+              ThrowsTtError(HasSubstr("expected 1 dummy outputs, got 2")));
 }
 
 TEST_F(DispatchScanTest, TooFewResultsError) {
@@ -679,12 +670,10 @@ TEST_F(DispatchScanTest, TooFewResultsError) {
                    ScanDirection::kForward, {dummy_output},
                    /*num_scan_inputs=*/1);
   };
-  EXPECT_THAT(
-      create_scan_op,
-      Throws<TtError>(Property(
-          &TtError::what,
-          HasSubstr("expected step function to have at least 3 result types "
-                    "(corresponding to carries), but it only has 2"))));
+  EXPECT_THAT(create_scan_op,
+              ThrowsTtError(HasSubstr(
+                  "expected step function to have at least 3 result types "
+                  "(corresponding to carries), but it only has 2")));
 }
 
 TEST_F(DispatchScanTest, MismatchedInputsDuringLowering) {
@@ -758,9 +747,7 @@ TEST_P(DispatchScanNumScanInputsTest, InvalidNumScanInputs) {
     PyCreateScanOp({carry_init}, {input}, body_module, ScanDirection::kForward,
                    {dummy_output}, num_scan_inputs);
   };
-  EXPECT_THAT(create_scan_op,
-              Throws<TtError>(
-                  Property(&TtError::what, HasSubstr(param.expected_error))));
+  EXPECT_THAT(create_scan_op, ThrowsTtError(HasSubstr(param.expected_error)));
 }
 
 INSTANTIATE_TEST_SUITE_P(
@@ -1193,43 +1180,38 @@ TEST_F(DispatchScanTest, AssociativeScanErrorValidation) {
   const std::shared_ptr<ContextedModule> body_module =
       CreateBodyModule(kAssociativeAddCombineMlir);
 
-  EXPECT_THAT(
-      ([&] {
-        PyCreateAssociativeScanOp({}, body_module, ScanDirection::kForward,
-                                  /*dim=*/0, /*num_scan_inputs=*/1);
-      }),
-      Throws<TtError>(Property(&TtError::what,
-                               HasSubstr("expected at least 1 input tensor"))));
+  EXPECT_THAT(([&] {
+                PyCreateAssociativeScanOp({}, body_module,
+                                          ScanDirection::kForward,
+                                          /*dim=*/0, /*num_scan_inputs=*/1);
+              }),
+              ThrowsTtError(HasSubstr("expected at least 1 input tensor")));
 
   EXPECT_THAT(([&] {
                 PyCreateAssociativeScanOp({input}, body_module,
                                           ScanDirection::kForward,
                                           /*dim=*/0, /*num_scan_inputs=*/0);
               }),
-              Throws<TtError>(Property(
-                  &TtError::what,
-                  HasSubstr("expected num_scan_inputs to be greater than 0"))));
+              ThrowsTtError(
+                  HasSubstr("expected num_scan_inputs to be greater than 0")));
+
+  EXPECT_THAT(([&] {
+                PyCreateAssociativeScanOp({input, input}, body_module,
+                                          ScanDirection::kForward,
+                                          /*dim=*/0, /*num_scan_inputs=*/2);
+              }),
+              ThrowsTtError(HasSubstr(
+                  "expected associative combine function to have 2 result "
+                  "types, but it has 1")));
 
   EXPECT_THAT(
       ([&] {
         PyCreateAssociativeScanOp({input, input}, body_module,
                                   ScanDirection::kForward,
-                                  /*dim=*/0, /*num_scan_inputs=*/2);
+                                  /*dim=*/0, /*num_scan_inputs=*/1);
       }),
-      Throws<TtError>(Property(
-          &TtError::what,
-          HasSubstr("expected associative combine function to have 2 result "
-                    "types, but it has 1"))));
-
-  EXPECT_THAT(([&] {
-                PyCreateAssociativeScanOp({input, input}, body_module,
-                                          ScanDirection::kForward,
-                                          /*dim=*/0, /*num_scan_inputs=*/1);
-              }),
-              Throws<TtError>(Property(
-                  &TtError::what,
-                  HasSubstr("expected associative combine function to have 3 "
-                            "arguments, but it has 2"))));
+      ThrowsTtError(HasSubstr("expected associative combine function to have 3 "
+                              "arguments, but it has 2")));
 }
 
 }  // namespace

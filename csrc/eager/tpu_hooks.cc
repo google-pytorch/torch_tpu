@@ -559,8 +559,10 @@ struct TORCH_API TpuHooksInterface : public at::PrivateUse1HooksInterface {
   }
 
   bool isAvailable() const override {
-    TT_THROW_IF_ERROR(PjrtBackend::GetInstance().EnsureInitialized());
-    return true;
+    return TranslateTtErrorToC10Error([]() -> bool {
+      TT_THROW_IF_ERROR(PjrtBackend::GetInstance().EnsureInitialized());
+      return true;
+    });
   }
 };
 
