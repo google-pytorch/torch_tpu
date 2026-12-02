@@ -166,6 +166,7 @@ torch_tpu_py_test(
         "//shims/absl_py/testing:absltest",
         "//src/torch_tpu",
         "//tests/torch:torch_test_runner_lib",
+        "@pypi//pytest",
     ],
 )
 

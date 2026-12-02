@@ -12,14 +12,16 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Unit tests for torch_test_runner runfiles and env var discovery."""
+"""Unit tests for torch test runner."""
 
 import os
 import pathlib
 import tempfile
+import unittest
 from unittest import mock
 
 from absl.testing import absltest
+import pytest
 from tests.torch import torch_test_runner
 
 
@@ -120,6 +122,34 @@ class TorchTestRunnerTest(absltest.TestCase):  # ABSLTEST_OK=runner unit test
             " runfiles.*--repo_env=TORCH_TPU_INTERNAL_PYTORCH_TEST_DIR",
         ):
           torch_test_runner._parse_test_env_vars()
+
+  def test_skip_pytest_xfail(self) -> None:
+
+    class XfailTest(unittest.TestCase):  # UNITTEST_OK=runner unit test
+
+      def test_xfail(self) -> None:
+        pytest.xfail("Triton not available")
+
+      def test_fail(self) -> None:
+        self.fail("__error__")
+
+    result = unittest.TestResult()
+    # Restore the original hook once done, since the runner patches it globally.
+    test_case = unittest.TestCase  # UNITTEST_OK=runner unit test
+    call_test_method = vars(test_case)["_callTestMethod"]
+    with mock.patch.object(test_case, "_callTestMethod", call_test_method):
+      torch_test_runner._skip_pytest_xfail()
+      unittest.defaultTestLoader.loadTestsFromTestCase(XfailTest).run(result)
+
+    self.assertEqual(
+        [
+            (test.id().rsplit(".", 1)[-1], reason)
+            for test, reason in result.skipped
+        ],
+        [("test_xfail", "Triton not available")],
+    )
+    self.assertLen(result.failures, 1)
+    self.assertEmpty(result.errors)
 
 
 if __name__ == "__main__":

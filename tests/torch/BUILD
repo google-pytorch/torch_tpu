@@ -50,6 +50,7 @@ torch_tpu_py_library(
         "//shims/torch:testing_internal",
         "//src/torch_tpu",
         "//src/torch_tpu/_internal/utils:annotations",
+        "@pypi//pytest",
     ],
 )
 
