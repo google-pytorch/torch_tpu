@@ -2216,6 +2216,85 @@ class DynamismTest(seed_test_utils.RepeatableTest):
         fq_fn, mark_dynamic, *args, rtol=2e-2, atol=2e-2
     )
 
+  @parameterized.named_parameters(
+      dict(testcase_name="clamp", is_clamp_min=False),
+      dict(testcase_name="clamp_min", is_clamp_min=True),
+  )
+  def test_clamp_compiled_multi_dim_broadcast_and_grad(
+      self, is_clamp_min: bool
+  ):
+    # Exercises multi-bounded-dimension tensor broadcasting (both rank-expanding
+    # `(s1, s2)` and size-1 `(s0, 1, s2)` into `(s0, s1, s2)`) in forward and
+    # backward graphs without recompilation across shape changes.
+    def run_ref(x, lo, hi, grad_out):
+      x_ref = x.detach().clone().requires_grad_(True)
+      lo_ref = lo.detach().clone().requires_grad_(True)
+      hi_ref = hi.detach().clone().requires_grad_(True)
+      if is_clamp_min:
+        y = torch.clamp_min(torch.clamp_min(x_ref, lo_ref), hi_ref)
+      else:
+        y = torch.clamp(x_ref, lo_ref, hi_ref)
+      y.backward(grad_out)
+      return y.detach(), x_ref.grad, lo_ref.grad, hi_ref.grad
+
+    def step(x, lo, hi, grad_out):
+      if is_clamp_min:
+        y = torch.clamp_min(torch.clamp_min(x, lo), hi)
+      else:
+        y = torch.clamp(x, lo, hi)
+      gx, glo, ghi = torch.autograd.grad(y, (x, lo, hi), grad_out)
+      return y, gx, glo, ghi
+
+    compiled = torch.compile(step, backend="tpu", dynamic=None)
+
+    def make_inputs(s0: int, s1: int, s2: int):
+      # Distinct magnitudes and overlapping lo/hi ranges avoid boundary ties and
+      # ensure both lo and hi receive non-zero gradients in clamp and clamp_min.
+      n = s0 * s1 * s2
+      x = torch.linspace(-3.1, 3.1, n, dtype=torch.float32).reshape(s0, s1, s2)
+      lo = torch.linspace(-1.7, 1.4, s1 * s2, dtype=torch.float32).reshape(
+          s1, s2
+      )
+      hi = torch.linspace(1.3, -1.1, s0 * s2, dtype=torch.float32).reshape(
+          s0, 1, s2
+      )
+      grad_out = torch.randn(s0, s1, s2, dtype=torch.float32)
+      return x, lo, hi, grad_out
+
+    x1, lo1, hi1, go1 = make_inputs(5, 10, 6)
+    exp1 = run_ref(x1, lo1, hi1, go1)
+    self.assertGreater(exp1[2].abs().sum().item(), 0.0)
+    self.assertGreater(exp1[3].abs().sum().item(), 0.0)
+
+    x1_tpu = x1.to(self.device).requires_grad_(True)
+    lo1_tpu = lo1.to(self.device).requires_grad_(True)
+    hi1_tpu = hi1.to(self.device).requires_grad_(True)
+    go1_tpu = go1.to(self.device)
+    for dim, ub in ((0, 15), (1, 20), (2, 15)):
+      torch._dynamo.mark_dynamic(x1_tpu, dim, min=2, max=ub)
+      torch._dynamo.mark_dynamic(go1_tpu, dim, min=2, max=ub)
+    torch._dynamo.mark_dynamic(lo1_tpu, 0, min=2, max=20)
+    torch._dynamo.mark_dynamic(lo1_tpu, 1, min=2, max=15)
+    torch._dynamo.mark_dynamic(hi1_tpu, 0, min=2, max=15)
+    torch._dynamo.mark_dynamic(hi1_tpu, 2, min=2, max=15)
+
+    act1 = compiled(x1_tpu, lo1_tpu, hi1_tpu, go1_tpu)
+    for a, e in zip(act1, exp1):
+      utils.assert_close(a.to("cpu"), e, rtol=1e-5, atol=1e-5)
+
+    # Smaller runtime sizes on all three bounded dimensions reuse the same XLA
+    # graph without recompiling.
+    x2, lo2, hi2, go2 = make_inputs(3, 7, 4)
+    exp2 = run_ref(x2, lo2, hi2, go2)
+    x2_tpu = x2.to(self.device).requires_grad_(True)
+    lo2_tpu = lo2.to(self.device).requires_grad_(True)
+    hi2_tpu = hi2.to(self.device).requires_grad_(True)
+    go2_tpu = go2.to(self.device)
+    with torch._dynamo.config.patch(error_on_recompile=True):
+      act2 = compiled(x2_tpu, lo2_tpu, hi2_tpu, go2_tpu)
+    for a, e in zip(act2, exp2):
+      utils.assert_close(a.to("cpu"), e, rtol=1e-5, atol=1e-5)
+
 
 if __name__ == "__main__":
   absltest.main()

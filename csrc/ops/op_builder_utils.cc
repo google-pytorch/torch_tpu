@@ -70,6 +70,7 @@
 #include "mlir/IR/MLIRContext.h"
 #include "mlir/IR/OperationSupport.h"
 #include "mlir/IR/OwningOpRef.h"
+#include "mlir/IR/Value.h"
 #include "mlir/IR/Verifier.h"
 #include "mlir/Pass/PassManager.h"
 #include "mlir/Support/DebugStringHelper.h"
@@ -1754,6 +1755,98 @@ mlir::ModuleOp GetModuleOp(mlir::MlirBuilder& builder) {
   return parent->getParentOfType<mlir::ModuleOp>();
 }
 
+namespace {
+
+bool NeedsDynamicReshape(mlir::MlirOp input,
+                         const mlir::stablehlo::Dimensions& output_dims) {
+  const mlir::RankedTensorType input_type = GetTensorTypeOrDie(input);
+  if (input_type.hasStaticShape() || output_dims.empty()) {
+    return false;
+  }
+
+  // stablehlo.reshape restricts its result to at most one bounded dimension,
+  // and XLA's HLO reshape shape inference rejects non-outer degenerate bounded
+  // dimensions.
+  const int64_t num_bounded_dims =
+      absl::c_count_if(output_dims, [](const stablehlo::DimensionInfo& dim) {
+        return dim.boundOp.has_value();
+      });
+  if (num_bounded_dims > 1) {
+    return true;
+  }
+  return absl::c_any_of(GetDimensions(input),
+                        [](const stablehlo::DimensionInfo& dim) {
+                          return dim.boundOp.has_value() && dim.size == 1;
+                        });
+}
+
+// Returns the runtime size of each dimension in `dims` as an i32 scalar: the
+// size of its `boundOp` at `boundOpDim` (which must be set) if bounded, or a
+// constant `size` if static.
+std::vector<mlir::MlirOp> GetRuntimeSizes(
+    mlir::MlirBuilder& builder, const mlir::stablehlo::Dimensions& dims) {
+  const mlir::Type i32_type = builder.getOpBuilder().getI32Type();
+  std::vector<mlir::MlirOp> sizes;
+  sizes.reserve(dims.size());
+  for (const mlir::stablehlo::DimensionInfo& dim : dims) {
+    if (!dim.boundOp.has_value()) {
+      sizes.push_back(MakeScalarConstant(builder, dim.size, i32_type));
+      continue;
+    }
+    ABSL_CHECK_GE(  // CRASH_OK=bounded dims need a boundOpDim.
+        dim.boundOpDim, 0);
+    mlir::MlirOp bound_op(builder, *dim.boundOp);
+    sizes.push_back(
+        mlir::stablehlo::GetDimensionSize(bound_op, dim.boundOpDim));
+  }
+  return sizes;
+}
+
+// Reshapes `op` to `output_dims` with `stablehlo.dynamic_reshape` using the
+// provided i32 scalar `output_sizes`.
+mlir::MlirOp DynamicReshapeWithRuntimeSizes(
+    mlir::MlirOp op, const mlir::stablehlo::Dimensions& output_dims,
+    absl::Span<const mlir::MlirOp> output_sizes) {
+  ABSL_CHECK_EQ(  // CRASH_OK=internal invariant.
+      output_dims.size(), output_sizes.size());
+  // A rank-0 result has no bounded dimension, and Concatenate needs at least
+  // one input.
+  ABSL_CHECK(  // CRASH_OK=internal invariant.
+      !output_dims.empty())
+      << "DynamicReshapeWithRuntimeSizes requires a result of rank at least 1";
+  std::vector<mlir::MlirOp> shape_parts;
+  shape_parts.reserve(output_sizes.size());
+  for (mlir::MlirOp size : output_sizes) {
+    shape_parts.push_back(mlir::stablehlo::Reshape(size, {1}));
+  }
+  mlir::MlirOp output_shape =
+      mlir::stablehlo::Concatenate(op.getBuilder(), shape_parts, /*dim=*/0);
+  mlir::RankedTensorType result_type = mlir::stablehlo::getRankedTensorType(
+      output_dims, GetTensorTypeOrDie(op).getElementType());
+  return mlir::stablehlo::DynamicReshape(result_type, op, output_shape);
+}
+
+}  // namespace
+
+mlir::MlirOp Reshape(mlir::MlirOp input,
+                     const mlir::stablehlo::Dimensions& output_dims,
+                     absl::Span<const mlir::MlirOp> output_sizes) {
+  if (!output_sizes.empty()) {
+    ABSL_CHECK_EQ(  // CRASH_OK=internal invariant.
+        output_dims.size(), output_sizes.size());
+  }
+  if (NeedsDynamicReshape(input, output_dims)) {
+    if (output_sizes.empty()) {
+      return DynamicReshapeWithRuntimeSizes(
+          input, output_dims, GetRuntimeSizes(input.getBuilder(), output_dims));
+    }
+    return DynamicReshapeWithRuntimeSizes(input, output_dims, output_sizes);
+  }
+  const mlir::RankedTensorType result_type = stablehlo::getRankedTensorType(
+      output_dims, GetTensorTypeOrDie(input).getElementType());
+  return stablehlo::Reshape(result_type, input);
+}
+
 absl::StatusOr<mlir::MlirOp> Unsqueeze(mlir::MlirOp input, int64_t dim) {
   // Get input dimensions
   auto type = GetTensorTypeOrDie(input);
@@ -1764,11 +1857,7 @@ absl::StatusOr<mlir::MlirOp> Unsqueeze(mlir::MlirOp input, int64_t dim) {
   TT_ASSIGN_OR_RETURN(dim, SafeWrapDim(dim, rank + 1));
   output_dims.insert(output_dims.begin() + dim, {1});
 
-  // Build reshape op
-  // Dim expanding reshapes support dynamic shapes.
-  auto result_type =
-      mlir::stablehlo::getRankedTensorType(output_dims, type.getElementType());
-  return mlir::stablehlo::Reshape(result_type, input);
+  return Reshape(input, output_dims);
 }
 
 absl::StatusOr<mlir::MlirOp> Squeeze(mlir::MlirOp input,
@@ -1803,9 +1892,7 @@ absl::StatusOr<mlir::MlirOp> Squeeze(mlir::MlirOp input,
     }
   }
 
-  auto result_type =
-      mlir::stablehlo::getRankedTensorType(output_dims, type.getElementType());
-  return mlir::stablehlo::Reshape(result_type, input);
+  return Reshape(input, output_dims);
 }
 
 mlir::MlirOp Flatten(mlir::MlirOp input) {
@@ -2222,47 +2309,6 @@ std::vector<mlir::MlirOp> GetReshapeOutputRuntimeSizes(
 
 }  // namespace
 
-mlir::MlirOp DynamicReshapeWithRuntimeSizes(
-    mlir::MlirOp op, const mlir::stablehlo::Dimensions& output_dims,
-    absl::Span<const mlir::MlirOp> output_sizes) {
-  ABSL_CHECK_EQ(  // CRASH_OK=internal invariant.
-      output_dims.size(), output_sizes.size());
-  // A rank-0 result has no bounded dimension, and Concatenate needs at least
-  // one input.
-  ABSL_CHECK(  // CRASH_OK=internal invariant.
-      !output_dims.empty())
-      << "DynamicReshapeWithRuntimeSizes requires a result of rank at least 1";
-  std::vector<mlir::MlirOp> shape_parts;
-  shape_parts.reserve(output_sizes.size());
-  for (mlir::MlirOp size : output_sizes) {
-    shape_parts.push_back(mlir::stablehlo::Reshape(size, {1}));
-  }
-  mlir::MlirOp output_shape =
-      mlir::stablehlo::Concatenate(op.getBuilder(), shape_parts, /*dim=*/0);
-  mlir::RankedTensorType result_type = mlir::stablehlo::getRankedTensorType(
-      output_dims, GetTensorTypeOrDie(op).getElementType());
-  return mlir::stablehlo::DynamicReshape(result_type, op, output_shape);
-}
-
-std::vector<mlir::MlirOp> GetRuntimeSizes(
-    mlir::MlirBuilder& builder, const mlir::stablehlo::Dimensions& dims) {
-  const mlir::Type i32_type = builder.getOpBuilder().getI32Type();
-  std::vector<mlir::MlirOp> sizes;
-  sizes.reserve(dims.size());
-  for (const mlir::stablehlo::DimensionInfo& dim : dims) {
-    if (!dim.boundOp.has_value()) {
-      sizes.push_back(MakeScalarConstant(builder, dim.size, i32_type));
-      continue;
-    }
-    ABSL_CHECK_GE(  // CRASH_OK=bounded dims need a boundOpDim.
-        dim.boundOpDim, 0);
-    mlir::MlirOp bound_op(builder, *dim.boundOp);
-    sizes.push_back(
-        mlir::stablehlo::GetDimensionSize(bound_op, dim.boundOpDim));
-  }
-  return sizes;
-}
-
 // Returns a string representation of the reassociation indices for debugging.
 std::string ReassociationToString(const ReshapeReassociation& reassociation) {
   ReshapeType type = reassociation.type;
@@ -2388,22 +2434,14 @@ absl::StatusOr<mlir::MlirOp> ReshapeFromStaticDimensions(
         op, op_dims, static_shape_before, static_shape_after, output_dims));
   }
 
-  // StableHLO `reshape` results may have at most one bounded dimension. Use
-  // `dynamic_reshape` with the runtime result sizes otherwise, which XLA's
-  // dynamic padder lowers.
-  const int64_t num_bounded_output_dims = absl::c_count_if(
-      output_dims, [](const mlir::stablehlo::DimensionInfo& dim) {
-        return dim.boundOp.has_value();
-      });
-  if (num_bounded_output_dims > 1) {
-    return DynamicReshapeWithRuntimeSizes(
+  // Compute explicit runtime sizes only when dynamic_reshape is required, to
+  // avoid emitting unused size ops for static or single-bounded reshapes.
+  if (NeedsDynamicReshape(op, output_dims)) {
+    return Reshape(
         op, output_dims,
         GetReshapeOutputRuntimeSizes(op, reassociation, output_dims));
   }
-
-  mlir::RankedTensorType dynamic_shape_after =
-      mlir::stablehlo::getRankedTensorType(output_dims, type.getElementType());
-  return mlir::stablehlo::Reshape(dynamic_shape_after, op);
+  return Reshape(op, output_dims);
 }
 
 absl::StatusOr<mlir::MlirOp> ReshapeToStaticDimensions(

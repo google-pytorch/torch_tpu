@@ -51,6 +51,7 @@
 #include "mlir/IR/OperationSupport.h"
 #include "mlir/IR/OwningOpRef.h"
 #include "mlir/IR/Types.h"
+#include "mlir/IR/Value.h"
 #include "mlir/Support/LLVM.h"
 #include "stablehlo/dialect/StablehloOps.h"
 #include "stablehlo/integrations/cpp/builder/AttrTypeBuilderUtil.h"
@@ -584,29 +585,24 @@ absl::StatusOr<mlir::MlirOp> Iota(mlir::MlirOp reference_op,
                                   int64_t iota_dimension,
                                   mlir::Type element_type = nullptr);
 
+// Reshapes `input` to `output_dims`, handling both static and bounded dynamic
+// shapes. Uses `stablehlo.dynamic_reshape` when `output_dims` has multiple
+// bounded dynamic dimensions (or `input` has a degenerate bounded dimension of
+// upper bound 1), and `stablehlo.reshape` otherwise. When `output_sizes` is
+// provided, it supplies the runtime size of each output dimension as an i32
+// scalar; otherwise runtime sizes are derived from `output_dims` (requiring
+// bounded entries to have a valid `boundOp` and `boundOpDim >= 0`, as returned
+// by `GetDimensions`).
+[[nodiscard]] mlir::MlirOp Reshape(
+    mlir::MlirOp input, const mlir::stablehlo::Dimensions& output_dims,
+    absl::Span<const mlir::MlirOp> output_sizes = {});
+
 // Unsqueezes the input tensor by inserting a dimension of size 1 at the
 // given dimension.
 absl::StatusOr<mlir::MlirOp> Unsqueeze(mlir::MlirOp input, int64_t dim);
 // Squeezes the input tensor by removing dimensions of size 1.
 absl::StatusOr<mlir::MlirOp> Squeeze(mlir::MlirOp input,
                                      absl::Span<const int64_t> dims);
-
-// Reshapes `op` to the result dimensions `output_dims` with a
-// `stablehlo.dynamic_reshape`, whose result may have several bounded
-// dimensions (unlike `stablehlo.reshape`). `output_sizes` holds the runtime
-// size of each result dimension as an i32 scalar. XLA's dynamic padder
-// handles the padding of the bounded dimensions. `output_dims` must not be
-// empty (a rank-0 result has no bounded dimension).
-mlir::MlirOp DynamicReshapeWithRuntimeSizes(
-    mlir::MlirOp op, const mlir::stablehlo::Dimensions& output_dims,
-    absl::Span<const mlir::MlirOp> output_sizes);
-
-// Returns the runtime size of each dimension in `dims` as an i32 scalar: the
-// size of its `boundOp` at `boundOpDim` (which must be set) if bounded, or a
-// constant `size` if static. E.g. for the `output_sizes` of
-// `DynamicReshapeWithRuntimeSizes`.
-std::vector<mlir::MlirOp> GetRuntimeSizes(
-    mlir::MlirBuilder& builder, const mlir::stablehlo::Dimensions& dims);
 
 // Flattens the input tensor to a single dimension.
 // Supports bounded dynamic flatten.

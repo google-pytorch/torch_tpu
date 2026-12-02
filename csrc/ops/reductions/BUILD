@@ -220,7 +220,6 @@ torch_tpu_cc_library(
     deps = [
         "//csrc/ops:op_builder_utils",
         "@com_google_absl//absl/functional:any_invocable",
-        "@com_google_absl//absl/log:absl_check",
         "@com_google_absl//absl/types:span",
         "@llvm-project//mlir:IR",
         "@llvm-project//mlir:Support",

@@ -719,7 +719,6 @@ DYNAMISM_DENY_LISTS: DenyList = {
         "addcmul": {COMPILE},
         "cat": {COMPILE},
         "ceil": {COMPILE},
-        # Eager mode is triaged under "untriaged: invalid result".
         "clamp": {COMPILE, COMPILE_GRAD},
         "clone": {COMPILE},
         "eq": {COMPILE},
@@ -786,11 +785,6 @@ DYNAMISM_DENY_LISTS: DenyList = {
     # compute in float32 opmath.
     "compiled backward differs from eager GPU grad goldens in low precision": {
         "atanh": {COMPILE_GRAD},
-    },
-    "untriaged: invalid result": {
-        # TODO: fix clamp() returning enormous errors or nans when dynamism is
-        # enabled.
-        "clamp": {EAGER},
     },
     "untriaged: numerical mismatch": {
         "_foreach_acos": {COMPILE_GRAD},  # float16 compiled backward tolerance

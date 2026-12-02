@@ -21,7 +21,6 @@
 #include <utility>
 
 #include "absl/functional/any_invocable.h"
-#include "absl/log/absl_check.h"
 #include "absl/types/span.h"
 #include "csrc/ops/op_builder_utils.h"
 #include "mlir/IR/BuiltinAttributes.h"
@@ -77,18 +76,11 @@ mlir::MlirOp BuildKeepDimsShlo(mlir::MlirOp reduction_input,
   if (GetTensorTypeOrDie(reduction_input).getRank() == 0) {
     return reduction_output;
   }
-  mlir::FailureOr<mlir::stablehlo::Dimensions> input_dims =
-      mlir::stablehlo::getDimensions(reduction_input.getValue());
-  ABSL_CHECK(mlir::succeeded(input_dims));  // CRASH_OK: Internal invariant.
-  mlir::stablehlo::Dimensions output_dims = std::move(*input_dims);
+  mlir::stablehlo::Dimensions output_dims = GetDimensions(reduction_input);
   for (int64_t dim : dims) {
     output_dims[dim] = {1};
   }
-  mlir::Type output_element_type =
-      GetTensorTypeOrDie(reduction_output).getElementType();
-  return mlir::stablehlo::Reshape(
-      mlir::stablehlo::getRankedTensorType(output_dims, output_element_type),
-      reduction_output);
+  return Reshape(reduction_output, output_dims);
 }
 
 }  // namespace torch_tpu

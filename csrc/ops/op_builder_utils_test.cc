@@ -1099,6 +1099,76 @@ TEST(GetVerifiedMinFiniteValue, RejectsNonFloatAndUnmappedElementTypes) {
                                  "index")));
 }
 
+TEST(BroadcastIfNeeded, MultipleBoundedDimsVerifiesModule) {
+  OpBuilderUtilsBuilder op_builder_utils_builder;
+  mlir::ModuleBuilder& mb = op_builder_utils_builder.get();
+  mlir::func::FunctionBuilder fb(mb, "main");
+
+  // Broadcast [<=20, <=15] into [<=15, <=20, <=15] via explicit dims {1, 2}.
+  mlir::MlirOp input = MakeBoundedArg(fb, {20, 15}, {0, 1});
+  mlir::MlirOp target = MakeBoundedArg(fb, {15, 20, 15}, {0, 1, 2});
+
+  TT_ASSERT_OK_AND_ASSIGN(mlir::MlirOp result,
+                          BroadcastIfNeeded(input, target, {1, 2}));
+  mlir::func::Return(fb, result);
+
+  auto result_type = mlir::cast<mlir::RankedTensorType>(result.getType());
+  ASSERT_EQ(result_type.getRank(), 3);
+  EXPECT_TRUE(result_type.isDynamicDim(0));
+  EXPECT_TRUE(result_type.isDynamicDim(1));
+  EXPECT_TRUE(result_type.isDynamicDim(2));
+
+  const mlir::stablehlo::Dimensions dims = GetDimensions(result);
+  ASSERT_EQ(dims.size(), 3);
+  EXPECT_EQ(dims[0].size, 15);
+  EXPECT_EQ(dims[1].size, 20);
+  EXPECT_EQ(dims[2].size, 15);
+  EXPECT_TRUE(dims[0].boundOp.has_value());
+  EXPECT_TRUE(dims[1].boundOp.has_value());
+  EXPECT_TRUE(dims[2].boundOp.has_value());
+
+  mlir::OwningOpRef<mlir::ModuleOp> module = mb.build();
+  EXPECT_TRUE(mlir::succeeded(mlir::verify(module.get())));
+}
+
+TEST(ApplyBroadcastIfNeeded, TernaryMultipleBoundedDimsVerifiesModule) {
+  OpBuilderUtilsBuilder op_builder_utils_builder;
+  mlir::ModuleBuilder& mb = op_builder_utils_builder.get();
+  mlir::func::FunctionBuilder fb(mb, "main");
+
+  // Matches clamp(self=[<=15, <=20, <=15], min=[<=20, <=15],
+  // max=[<=15, 1, <=15]).
+  mlir::MlirOp self = MakeBoundedArg(fb, {15, 20, 15}, {0, 1, 2});
+  mlir::MlirOp min_op = MakeBoundedArg(fb, {20, 15}, {0, 1});
+  mlir::MlirOp max_op = MakeBoundedArg(fb, {15, 1, 15}, {0, 2});
+
+  TT_ASSERT_OK_AND_ASSIGN(auto bcast,
+                          ApplyBroadcastIfNeeded(self, min_op, max_op));
+  auto [self_b, min_b, max_b] = bcast;
+  TT_ASSERT_OK_AND_ASSIGN(
+      std::vector<mlir::MlirOp> span_bcast,
+      ApplyBroadcastIfNeeded(std::vector<mlir::MlirOp>{self, min_op, max_op}));
+  ASSERT_EQ(span_bcast.size(), 3);
+
+  mlir::MlirOp clamped = mlir::stablehlo::Clamp(min_b, self_b, max_b);
+  mlir::MlirOp span_sum_01 = mlir::stablehlo::Add(span_bcast[0], span_bcast[1]);
+  mlir::MlirOp span_sum = mlir::stablehlo::Add(span_sum_01, span_bcast[2]);
+  mlir::MlirOp ret = mlir::stablehlo::Add(clamped, span_sum);
+  mlir::func::Return(fb, ret);
+
+  const auto expected_type = mlir::cast<mlir::RankedTensorType>(self.getType());
+  EXPECT_EQ(self_b.getType(), expected_type);
+  EXPECT_EQ(min_b.getType(), expected_type);
+  EXPECT_EQ(max_b.getType(), expected_type);
+  EXPECT_EQ(clamped.getType(), expected_type);
+  for (mlir::MlirOp op : span_bcast) {
+    EXPECT_EQ(op.getType(), expected_type);
+  }
+
+  mlir::OwningOpRef<mlir::ModuleOp> module = mb.build();
+  EXPECT_TRUE(mlir::succeeded(mlir::verify(module.get())));
+}
+
 TEST(GetNumElements, StaticShape) {
   OpBuilderUtilsBuilder op_builder_utils_builder;
   mlir::ModuleBuilder& mb = op_builder_utils_builder.get();
@@ -1444,7 +1514,7 @@ TEST(BroadcastIfNeeded, MultipleBoundedResultDimensionsBoundedToStaticFailure) {
 }
 
 // Moves a size-1 dim around two bounded dims: [1, 4, ?8, ?8] -> [4, ?8, ?8, 1].
-TEST(DynamicReshapeWithRuntimeSizes, StaticAndBoundedDimsWithExplicitSizes) {
+TEST(Reshape, StaticAndBoundedDimsWithExplicitSizes) {
   OpBuilderUtilsBuilder op_builder_utils_builder;
   mlir::ModuleBuilder& mb = op_builder_utils_builder.get();
   mlir::func::FunctionBuilder fb(mb, "main");
@@ -1463,8 +1533,7 @@ TEST(DynamicReshapeWithRuntimeSizes, StaticAndBoundedDimsWithExplicitSizes) {
       MakeScalarConstant(fb, 1, i32_type),
   };
 
-  mlir::MlirOp reshaped =
-      DynamicReshapeWithRuntimeSizes(input, output_dims, output_sizes);
+  mlir::MlirOp reshaped = Reshape(input, output_dims, output_sizes);
   mlir::func::Return(fb, reshaped);
   mlir::OwningOpRef<mlir::ModuleOp> module = mb.build();
 
@@ -1479,7 +1548,7 @@ TEST(DynamicReshapeWithRuntimeSizes, StaticAndBoundedDimsWithExplicitSizes) {
 
 // Merges a static dim into a bounded dim, with the runtime size of the merged
 // dim computed by the caller: [?8, ?8, 4] -> [?8, ?32].
-TEST(DynamicReshapeWithRuntimeSizes, MergedBoundedDimWithExplicitSizes) {
+TEST(Reshape, MergedBoundedDimWithExplicitSizes) {
   OpBuilderUtilsBuilder op_builder_utils_builder;
   mlir::ModuleBuilder& mb = op_builder_utils_builder.get();
   mlir::func::FunctionBuilder fb(mb, "main");
@@ -1496,8 +1565,7 @@ TEST(DynamicReshapeWithRuntimeSizes, MergedBoundedDimWithExplicitSizes) {
       mlir::stablehlo::Mul(dim1_size, four),
   };
 
-  mlir::MlirOp reshaped =
-      DynamicReshapeWithRuntimeSizes(input, output_dims, output_sizes);
+  mlir::MlirOp reshaped = Reshape(input, output_dims, output_sizes);
   mlir::func::Return(fb, reshaped);
   mlir::OwningOpRef<mlir::ModuleOp> module = mb.build();
 
@@ -1510,9 +1578,9 @@ TEST(DynamicReshapeWithRuntimeSizes, MergedBoundedDimWithExplicitSizes) {
   EXPECT_THAT(GetBoundedDims(reshaped), ElementsAre(0, 1));
 }
 
-// Same reshape as StaticAndBoundedDimsWithExplicitSizes, with the runtime sizes
-// from GetRuntimeSizes, i.e. each dim's boundOp and boundOpDim.
-TEST(DynamicReshapeWithRuntimeSizes, StaticAndBoundedDimsFromGetRuntimeSizes) {
+// Same reshape as StaticAndBoundedDimsWithExplicitSizes, with runtime sizes
+// inferred from each dim's boundOp and boundOpDim.
+TEST(Reshape, StaticAndBoundedDimsWithInferredRuntimeSizes) {
   OpBuilderUtilsBuilder op_builder_utils_builder;
   mlir::ModuleBuilder& mb = op_builder_utils_builder.get();
   mlir::func::FunctionBuilder fb(mb, "main");
@@ -1524,8 +1592,7 @@ TEST(DynamicReshapeWithRuntimeSizes, StaticAndBoundedDimsFromGetRuntimeSizes) {
       {.size = 1},
   };
 
-  mlir::MlirOp reshaped = DynamicReshapeWithRuntimeSizes(
-      input, output_dims, GetRuntimeSizes(fb, output_dims));
+  mlir::MlirOp reshaped = Reshape(input, output_dims);
   mlir::func::Return(fb, reshaped);
   mlir::OwningOpRef<mlir::ModuleOp> module = mb.build();
 
@@ -1541,15 +1608,6 @@ TEST(DynamicReshapeWithRuntimeSizes, StaticAndBoundedDimsFromGetRuntimeSizes) {
                 dynamic_reshape.getOutputShape().getType())
                 .getShape(),
             llvm::ArrayRef<int64_t>({4}));
-}
-
-TEST(DynamicReshapeWithRuntimeSizesDeathTest, RankZeroResult) {
-  OpBuilderUtilsBuilder op_builder_utils_builder;
-  mlir::func::FunctionBuilder fb(op_builder_utils_builder.get(), "main");
-  mlir::MlirOp input = MakeBoundedArg(fb, {1}, /*bound_dims=*/{0});
-  EXPECT_DEATH(
-      DynamicReshapeWithRuntimeSizes(input, mlir::stablehlo::Dimensions{}, {}),
-      "rank at least 1");
 }
 
 TEST(GetStaticShape, ReturnsUpperBoundsForBoundedDims) {
@@ -2443,6 +2501,97 @@ TEST(OpBuilderUtils, Squeeze_PreservesBoundedDynamism) {
   EXPECT_TRUE(dims[1].boundOp.has_value());
 }
 
+TEST(Reshape, DispatchesStaticAndDynamicReshapeForMultiBoundedModule) {
+  OpBuilderUtilsBuilder op_builder_utils_builder;
+  mlir::ModuleBuilder& mb = op_builder_utils_builder.get();
+  mlir::func::FunctionBuilder fb(mb, "main");
+
+  // Simulate keepdim restoration: [<=20, <=10, <=15] reduced over dim 1 gives
+  // [<=20, <=15], reshaped back to [<=20, 1, <=15].
+  mlir::MlirOp full = MakeBoundedArg(fb, {20, 10, 15}, {0, 1, 2});
+  mlir::MlirOp reduced = MakeBoundedArg(fb, {20, 15}, {0, 1});
+  mlir::stablehlo::Dimensions keepdim_dims = GetDimensions(full);
+  keepdim_dims[1] = {1};
+  mlir::MlirOp kept = Reshape(reduced, keepdim_dims);
+  EXPECT_TRUE(
+      kept.getValue().getDefiningOp<mlir::stablehlo::DynamicReshapeOp>());
+
+  const mlir::stablehlo::Dimensions kept_dims = GetDimensions(kept);
+  ASSERT_EQ(kept_dims.size(), 3);
+  EXPECT_EQ(kept_dims[0].size, 20);
+  EXPECT_TRUE(kept_dims[0].boundOp.has_value());
+  EXPECT_EQ(kept_dims[1].size, 1);
+  EXPECT_FALSE(kept_dims[1].boundOp.has_value());
+  EXPECT_EQ(kept_dims[2].size, 15);
+  EXPECT_TRUE(kept_dims[2].boundOp.has_value());
+
+  // Non-unit-dim reshape: split trailing static dim 6 into [2, 3] alongside
+  // multiple bounded dims [<=20, <=15, 6] -> [<=20, <=15, 2, 3].
+  mlir::MlirOp with_static = MakeBoundedArg(fb, {20, 15, 6}, {0, 1});
+  mlir::stablehlo::Dimensions split_dims = GetDimensions(with_static);
+  split_dims.pop_back();
+  split_dims.push_back({2});
+  split_dims.push_back({3});
+  mlir::MlirOp split = Reshape(with_static, split_dims);
+  EXPECT_TRUE(
+      split.getValue().getDefiningOp<mlir::stablehlo::DynamicReshapeOp>());
+  const mlir::stablehlo::Dimensions split_out_dims = GetDimensions(split);
+  ASSERT_EQ(split_out_dims.size(), 4);
+  EXPECT_EQ(split_out_dims[0].size, 20);
+  EXPECT_TRUE(split_out_dims[0].boundOp.has_value());
+  EXPECT_EQ(split_out_dims[1].size, 15);
+  EXPECT_TRUE(split_out_dims[1].boundOp.has_value());
+  EXPECT_EQ(split_out_dims[2].size, 2);
+  EXPECT_FALSE(split_out_dims[2].boundOp.has_value());
+  EXPECT_EQ(split_out_dims[3].size, 3);
+  EXPECT_FALSE(split_out_dims[3].boundOp.has_value());
+
+  // Single non-degenerate bounded dim uses static stablehlo.reshape.
+  mlir::MlirOp single_bounded = MakeBoundedArg(fb, {20, 6}, {0});
+  mlir::stablehlo::Dimensions single_split = GetDimensions(single_bounded);
+  single_split.pop_back();
+  single_split.push_back({2});
+  single_split.push_back({3});
+  mlir::MlirOp single_reshaped = Reshape(single_bounded, single_split);
+  EXPECT_TRUE(
+      single_reshaped.getValue().getDefiningOp<mlir::stablehlo::ReshapeOp>());
+
+  // Squeeze and Unsqueeze with multiple bounded dimensions and a degenerate
+  // middle bounded dimension [<=20, <=1, <=15] also produce valid StableHLO.
+  TT_ASSERT_OK_AND_ASSIGN(mlir::MlirOp squeezed, Squeeze(kept, {1}));
+  TT_ASSERT_OK_AND_ASSIGN(mlir::MlirOp unsqueezed, Unsqueeze(squeezed, 1));
+  mlir::MlirOp degen = MakeBoundedArg(fb, {20, 1, 15}, {1});
+  TT_ASSERT_OK_AND_ASSIGN(mlir::MlirOp degen_unsq, Unsqueeze(degen, 1));
+  EXPECT_TRUE(
+      degen_unsq.getValue().getDefiningOp<mlir::stablehlo::DynamicReshapeOp>());
+
+  const mlir::stablehlo::Dimensions degen_dims = GetDimensions(degen_unsq);
+  ASSERT_EQ(degen_dims.size(), 4);
+  EXPECT_FALSE(degen_dims[1].boundOp.has_value());
+  EXPECT_TRUE(degen_dims[2].boundOp.has_value());
+  EXPECT_EQ(degen_dims[2].size, 1);
+
+  mlir::MlirOp unit_2d = MakeBoundedArg(fb, {1, 1}, {});
+  TT_ASSERT_OK_AND_ASSIGN(mlir::MlirOp scalar_squeezed,
+                          Squeeze(unit_2d, {0, 1}));
+  EXPECT_TRUE(
+      scalar_squeezed.getValue().getDefiningOp<mlir::stablehlo::ReshapeOp>());
+  EXPECT_EQ(
+      mlir::cast<mlir::RankedTensorType>(scalar_squeezed.getType()).getRank(),
+      0);
+
+  mlir::MlirOp bounded_scalar = Reshape(MakeBoundedArg(fb, {1}, {0}), {});
+  EXPECT_TRUE(
+      bounded_scalar.getValue().getDefiningOp<mlir::stablehlo::ReshapeOp>());
+  EXPECT_EQ(
+      mlir::cast<mlir::RankedTensorType>(bounded_scalar.getType()).getRank(),
+      0);
+
+  mlir::func::Return(fb, {unsqueezed, split, single_reshaped, degen_unsq,
+                          scalar_squeezed, bounded_scalar});
+  mlir::OwningOpRef<mlir::ModuleOp> module = mb.build();
+  EXPECT_TRUE(mlir::succeeded(mlir::verify(module.get())));
+}
 // A convolution of operands and result with configurable dimension numbers and
 // optional result_dims. Operand shapes are the bounds of their bounded
 // dimensions.
