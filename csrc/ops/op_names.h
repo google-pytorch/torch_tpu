@@ -205,7 +205,9 @@ enum class OpName {
   kEmbeddingBackward,
   kEmbeddingBag,
   kEmbeddingBagBackward,
+  kEmbeddingBagDenseBackward,
   kEmbeddingBagForwardOnly,
+  kEmbeddingBagPerSampleWeightsBackward,
   kEmbeddingDenseBackward,
   kEmbeddingOut,
   kEmbeddingRenorm_,
@@ -557,6 +559,7 @@ enum class OpName {
   kLogitBackwardGradInput,
   kLogitOut,
   kLogit_,
+  kLogspaceOut,
   kLshiftScalar,
   kLshiftTensor,
   kLstmInput,
@@ -1290,8 +1293,12 @@ ToString(  // NOLINT(google-readability-function-size)
       return "_embedding_bag";
     case OpName::kEmbeddingBagBackward:
       return "_embedding_bag_backward";
+    case OpName::kEmbeddingBagDenseBackward:
+      return "_embedding_bag_dense_backward";
     case OpName::kEmbeddingBagForwardOnly:
       return "_embedding_bag_forward_only";
+    case OpName::kEmbeddingBagPerSampleWeightsBackward:
+      return "_embedding_bag_per_sample_weights_backward";
     case OpName::kEmbeddingDenseBackward:
       return "embedding_dense_backward";
     case OpName::kEmbeddingOut:
@@ -1994,6 +2001,8 @@ ToString(  // NOLINT(google-readability-function-size)
       return "logit.out";
     case OpName::kLogit_:
       return "logit_";
+    case OpName::kLogspaceOut:
+      return "logspace.out";
     case OpName::kLshiftScalar:
       return "__lshift__.Scalar";
     case OpName::kLshiftTensor:

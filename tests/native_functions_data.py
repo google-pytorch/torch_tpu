@@ -52,8 +52,6 @@ UNREGISTERED_OPS = frozenset([
     '_dyn_quant_pack_4bit_weight',
     '_efficient_attention_backward',
     '_efficient_attention_forward',
-    '_embedding_bag_dense_backward',
-    '_embedding_bag_per_sample_weights_backward',
     '_empty_affine_quantized',
     '_empty_per_channel_affine_quantized',
     '_fake_quantize_learnable_per_channel_affine',
@@ -244,7 +242,6 @@ UNREGISTERED_OPS = frozenset([
     'log_normal_',
     'logaddexp.out',
     'logaddexp2.out',
-    'logspace.out',
     'lstm_mps_backward',
     'matmul_backward',  # No need to register as matmul is an optional op
     'max_pool2d_backward',
