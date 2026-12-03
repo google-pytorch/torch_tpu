@@ -23,6 +23,7 @@ import os
 import pathlib
 import plistlib
 import re
+import sys
 import tempfile
 import types
 from typing import Any
@@ -2074,6 +2075,69 @@ class DynamismDenyListsTest(seed_test_utils.RepeatableTest):
       )
       self.assertIsNotNone(replicate_compile)
       self.assertIn("all pad in compile", replicate_compile.reason)
+
+  @parameterized.named_parameters(
+      ("in_tree_google3", None, True),
+      ("oss_0_0_50", "0.0.50", False),
+      ("oss_0_0_53_1", "0.0.53.1", False),
+      ("oss_0_0_54", "0.0.54", True),
+      ("oss_0_0_55", "0.0.55", True),
+  )
+  def test_supports_1byte_multi_dim_layout_by_libtpu_version(
+      self,
+      version: str | None,
+      expected: bool,
+  ):
+    fake_libtpu = (
+        None if version is None else types.SimpleNamespace(__version__=version)
+    )
+    with mock.patch.dict(sys.modules, {"libtpu": fake_libtpu}):
+      self.assertEqual(
+          dynamism_test_utils.supports_1byte_multi_dim_layout(), expected
+      )
+
+  @parameterized.parameters(
+      ("abs", dynamism_test_utils.COMPILE),
+      ("isnan", dynamism_test_utils.COMPILE),
+      ("clamp", dynamism_test_utils.COMPILE_GRAD),
+  )
+  def test_verify_op_supports_dynamism_denies_1byte_ops_on_old_libtpu(
+      self,
+      op_name: str,
+      mode: dynamism_test_utils.DynamismMode,
+  ):
+    fake_libtpu = types.SimpleNamespace(__version__="0.0.53.1")
+    with mock.patch.dict(sys.modules, {"libtpu": fake_libtpu}):
+      skip = dynamism_test_utils.verify_op_supports_dynamism(
+          op_testing._get_op(op_name), mode=mode
+      )
+    self.assertIsNotNone(skip)
+    self.assertEqual(
+        skip.category, dynamism_test_utils.SkipCategory.DENY_LISTED
+    )
+
+  @parameterized.product(
+      version=(None, "0.0.54"),
+      op_and_mode=(
+          ("abs", dynamism_test_utils.COMPILE),
+          ("isnan", dynamism_test_utils.COMPILE),
+          ("clamp", dynamism_test_utils.COMPILE_GRAD),
+      ),
+  )
+  def test_verify_op_supports_dynamism_allows_1byte_ops_on_new_libtpu(
+      self,
+      version: str | None,
+      op_and_mode: tuple[str, dynamism_test_utils.DynamismMode],
+  ):
+    op_name, mode = op_and_mode
+    fake_libtpu = (
+        None if version is None else types.SimpleNamespace(__version__=version)
+    )
+    with mock.patch.dict(sys.modules, {"libtpu": fake_libtpu}):
+      skip = dynamism_test_utils.verify_op_supports_dynamism(
+          op_testing._get_op(op_name), mode=mode
+      )
+    self.assertIsNone(skip)
 
 
 class CoupledDimDiscoveryTest(seed_test_utils.RepeatableTest):

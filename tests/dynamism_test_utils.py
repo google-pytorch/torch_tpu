@@ -188,6 +188,20 @@ def _collect_tensors(op_args: _OpArgs) -> list[torch.Tensor]:
   ]
 
 
+_MIN_1BYTE_MULTI_DIM_LAYOUT_LIBTPU_RELEASE = (0, 0, 54)
+_TILE_LAYOUT_1BYTE_DENY_REASON = (
+    "XLA fails layout verification with 'layout does not match any allowed"
+    " tile kind'"
+)
+
+
+def supports_1byte_multi_dim_layout() -> bool:
+  """Returns whether XLA/PJRT preserves dynamic dims in 1-byte entry layouts."""
+  return (
+      ver := utils.libtpu_version()
+  ) is None or ver >= _MIN_1BYTE_MULTI_DIM_LAYOUT_LIBTPU_RELEASE
+
+
 # Exceptions indicating `FakeTensorMode` cannot trace the op at all.
 _UNTRACEABLE_FAKE_OP_EXCEPTIONS = (
     fake_tensor.DataDependentOutputException,
@@ -592,10 +606,10 @@ DYNAMISM_DENY_LISTS: DenyList = {
         "gather": ALL_MODES,
         # Compiled backward loses grad_fn when hidden size is dynamic.
         "gru.input": {COMPILE_GRAD},
-        # Fails to inline MLIR functions on bounded inputs. COMPILE is triaged
-        # under "XLA fails layout verification with 'layout does not match any
-        # allowed tile kind'".
-        "index_copy": {COMPILE_GRAD},
+        # TensorType::clone() preserves rank-2 bounds on a rank-0 scalar
+        # tensor, aborting in builds with MLIR assertions enabled (compile),
+        # and fails to inline MLIR functions on bounded inputs (compile_grad).
+        "index_copy": {COMPILE, COMPILE_GRAD},
         # BuildMlirModule fails to inline MLIR functions on bounded inputs.
         "index_fill": ALL_MODES,
         # XLA customCall "Cholesky" does not support bounded dynamic shapes.
@@ -710,9 +724,9 @@ DYNAMISM_DENY_LISTS: DenyList = {
         "unsqueeze": {COMPILE, COMPILE_GRAD},
         "unsqueeze_copy": {COMPILE, COMPILE_GRAD},
     },
-    # Fix XLA TPU tile layout verification for multi-dim
-    # <=128 bounded 1-byte (pred/s8/u8/f8) shapes.
-    "XLA fails layout verification with 'layout does not match any allowed tile kind'": {
+    # Only enforced on libtpu < 0.0.54 (see `supports_1byte_multi_dim_layout`).
+    # TODO: b/449736443 - Remove once OSS requires libtpu >= 0.0.54.
+    _TILE_LAYOUT_1BYTE_DENY_REASON: {
         "__lshift__": {COMPILE},
         "__rshift__": {COMPILE},
         # The bool `mask` output has the bounded dimensions of the input.
@@ -727,7 +741,6 @@ DYNAMISM_DENY_LISTS: DenyList = {
         "flip": {COMPILE},
         "floor": {COMPILE},
         "full_like": {COMPILE},
-        "index_copy": {COMPILE},
         # COMPILE is triaged under "untriaged: buffer dimension mismatch".
         "isinf": {COMPILE_GRAD},
         "isnan": {COMPILE, COMPILE_GRAD},
@@ -963,6 +976,11 @@ def verify_op_supports_dynamism(
         SkipCategory.NOT_APPLICABLE,
     )
   reason = _find_reason(DYNAMISM_DENY_LISTS, op_info, mode)
+  if (
+      reason == _TILE_LAYOUT_1BYTE_DENY_REASON
+      and supports_1byte_multi_dim_layout()
+  ):
+    reason = None
   if reason is not None:
     return DynamismSkip(
         f"Op {display_name} is not supported in {mode.value} dynamism mode:"
