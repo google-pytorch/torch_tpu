@@ -24,11 +24,9 @@
 #include "absl/functional/bind_front.h"
 #include "absl/status/statusor.h"
 #include "csrc/common/aten_utils.h"
-#include "csrc/common/dimension_types.h"
 #include "csrc/common/dtype.h"
 #include "csrc/common/error_utils.h"
 #include "csrc/common/to_string.h"
-#include "csrc/common/utils.h"
 #include "csrc/ops/macros/kernel.h"
 #include "csrc/ops/op_builder_utils.h"
 #include "csrc/ops/op_names.h"
@@ -46,6 +44,7 @@
 #include "stablehlo/integrations/cpp/builder/AttrTypeBuilderUtil.h"
 #include "stablehlo/integrations/cpp/builder/MlirBuilder.h"
 #include "stablehlo/integrations/cpp/builder/StablehloBuilder.h"
+#include "stablehlo/transforms/StablehloBroadcastLowering.h"
 #include "torch/headeronly/core/ScalarType.h"
 
 namespace torch_tpu {
@@ -73,15 +72,14 @@ absl::StatusOr<mlir::MlirOp> BuildCumprodShlo(
   const mlir::Type compute_element_type =
       getElementType(builder.getContext(), compute_dtype);
 
-  const mlir::RankedTensorType promoted_type = GetTensorTypeOrDie(input);
   // chlo.ScanOp carries are rank-reduced (the scan dimension is erased).
-  Dimensions carry_shape = CopyIntVector(promoted_type.getShape());
-  carry_shape.erase(carry_shape.begin() + normalized_dim);
+  mlir::stablehlo::Dimensions carry_dims = GetDimensions(input);
+  carry_dims.erase(carry_dims.begin() + normalized_dim);
 
   const mlir::MlirOp init_value =
       MakeScalarConstant(builder, 1, compute_element_type);
   TT_ASSIGN_OR_RETURN(const mlir::MlirOp carry_init,
-                      BroadcastIfNeeded(init_value, carry_shape));
+                      BroadcastIfNeeded(init_value, carry_dims));
 
   MultiInputScanBodyBuilder body_builder =
       [](mlir::OpBuilder& op_builder, mlir::Location loc,
