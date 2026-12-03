@@ -143,6 +143,25 @@ def run_with_dynamic_dims(
   }
 
 
+def zero_select_scatter(t: torch.Tensor, dim: int, index: int) -> torch.Tensor:
+  """Returns `torch.select_scatter` of zeros into `t` at `index` of `dim`."""
+  return torch.select_scatter(
+      t, torch.zeros_like(t.select(dim, index)), dim, index
+  )
+
+
+def zero_slice_scatter(t: torch.Tensor, dim: int, index: int) -> torch.Tensor:
+  """Returns `torch.slice_scatter` of zeros into `t` at `index` of `dim`."""
+  return torch.slice_scatter(
+      t, torch.zeros_like(t.narrow(dim, index, 1)), dim, index, index + 1
+  )
+
+
+def empty_slice_scatter(t: torch.Tensor, dim: int, index: int) -> torch.Tensor:
+  """Returns `torch.slice_scatter` of an empty slice into `t` at `index`."""
+  return torch.slice_scatter(t, t.narrow(dim, index, 0), dim, index, index)
+
+
 class _BarrierOperandCounts(_python_dispatch.TorchDispatchMode):
   """Records operand counts seen by `tpu::_optimization_barrier`."""
 
@@ -29833,6 +29852,223 @@ class OpsGradUnitTest(TorchTpuVsCpuTestBase):
       return res
 
     self.assert_close_tpu_vs_cpu(run_select_inplace)
+
+  @parameterized.product(
+      layout=[
+          "transposed",
+          "permuted",
+          "expanded_transposed",
+          "offset_transposed",
+          "sliced_transposed",
+          "channels_last",
+      ],
+      scatter=[zero_select_scatter, zero_slice_scatter, empty_slice_scatter],
+  )
+  def test_scatter_output_strides(self, layout, scatter):
+    """Tests the output strides of select_scatter and slice_scatter.
+
+    The kernels lay out their outputs like `self.clone()`, as PyTorch does,
+    except for a `self` with gaps, like `sliced_transposed`: PyTorch keeps its
+    gaps, and the kernels use dense strides in the same dimension order.
+    """
+    x = torch.arange(24, dtype=torch.float32)
+    make_self = {
+        "transposed": lambda t: t.view(4, 6).mT,
+        "permuted": lambda t: t.view(2, 3, 4).permute(2, 0, 1),
+        "expanded_transposed": lambda t: (
+            t.view(4, 1, 6).expand(4, 5, 6).transpose(0, 2)
+        ),
+        "offset_transposed": lambda t: t.view(4, 6)[1:].mT,
+        "sliced_transposed": lambda t: t.view(4, 6)[:, ::2].mT,
+        "channels_last": lambda t: (
+            t.view(1, 2, 3, 4).to(memory_format=torch.channels_last)
+        ),
+    }[layout]
+    cpu_self = make_self(x)
+    cpu_out = scatter(cpu_self, 1, 1)
+    tpu_out = scatter(make_self(x.to("tpu")), 1, 1)
+
+    utils.assert_close(tpu_out.cpu(), cpu_out, rtol=0, atol=0)
+    expected_strides = (
+        cpu_self.clone().stride()
+        if layout == "sliced_transposed"
+        else cpu_out.stride()
+    )
+    self.assertEqual(tpu_out.stride(), expected_strides)
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="mt_then_flatten",
+          shape=(68, 31),
+          dtype=torch.int32,
+          writes=(lambda c: c.mT[..., ::2].zero_(),),
+          read=lambda c: c.flatten(),
+      ),
+      dict(
+          testcase_name="swapaxes_then_reshape",
+          shape=(3, 4, 5),
+          dtype=torch.float32,
+          writes=(lambda c: c.swapaxes(1, 2)[:, 1].add_(1),),
+          read=lambda c: c.reshape(-1, c.shape[-1]),
+      ),
+      dict(
+          testcase_name="movedim_then_as_strided",
+          shape=(63, 9),
+          dtype=torch.float32,
+          writes=(
+              lambda c: c.movedim(1, 0)[:, :40:4].add_(2),
+              lambda c: c.as_strided((6, 9, 3), (64, 1, 9), 0)[
+                  :, -1::3
+              ].zero_(),
+          ),
+          read=lambda c: c,
+      ),
+      dict(
+          testcase_name="select_of_strided_slice",
+          shape=(2, 3, 4),
+          dtype=torch.float32,
+          writes=(lambda c: c[:, ::2, 1].zero_(),),
+          read=lambda c: c,
+      ),
+  )
+  def test_compiled_writes_through_views(self, shape, dtype, writes, read):
+    """Tests compiled writes through views, and later views of the results.
+
+    AOTAutograd turns the writes into slice_scatter, select_scatter and
+    as_strided_scatter ops, and traces the later views of `c` with the strides
+    of their fake kernels, which keep the strides of `self`. With contiguous
+    slice_scatter and select_scatter outputs, a traced `view()` failed at
+    runtime with "view(): cannot create a view of shape ...", and a traced
+    `as_strided` silently read the wrong elements. The select_scatter of
+    `select_of_strided_slice` has a `self` with gaps, `c[:, ::2]`.
+    """
+
+    def fn(x):
+      c = x.clone()
+      for write in writes:
+        write(c)
+      return read(c)
+
+    x = torch.arange(math.prod(shape), dtype=dtype).view(shape)
+    compiled = torch.compile(fn, backend="tpu", fullgraph=True, dynamic=False)
+    utils.assert_close(compiled(x.to("tpu")).cpu(), fn(x), rtol=0, atol=0)
+
+  def test_compiled_augmented_assignment_through_movedim_then_as_strided(self):
+    """Tests `+=` through a transposed view, then a write via `as_strided`.
+
+    Python runs `v[i] += 2` as a read, an in-place add and an assignment, so the
+    graph has a second slice_scatter, and `as_strided` views its output.
+    """
+
+    def fn(x):
+      c = x.clone()
+      c.movedim(1, 0)[:, :40:4] += 2
+      c.as_strided((6, 9, 3), (64, 1, 9), 0)[:, -1::3].zero_()
+      return c
+
+    x = torch.arange(63 * 9, dtype=torch.float32).view(63, 9)
+    compiled = torch.compile(fn, backend="tpu", fullgraph=True, dynamic=False)
+    utils.assert_close(compiled(x.to("tpu")).cpu(), fn(x), rtol=0, atol=0)
+
+  def test_compiled_assignment_through_transposed_view_then_flatten(self):
+    """Tests an assignment through a transposed view, then `flatten()`."""
+
+    def fn(x):
+      c = x.clone()
+      c.mT[..., ::2] = 0
+      return c.flatten()
+
+    x = torch.arange(68 * 31, dtype=torch.float32).view(68, 31)
+    compiled = torch.compile(fn, backend="tpu", fullgraph=True, dynamic=False)
+    utils.assert_close(compiled(x.to("tpu")).cpu(), fn(x), rtol=0, atol=0)
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="select_transposed_then_as_strided",
+          shape=(4, 3),
+          fn=lambda x: zero_select_scatter(x.t(), 1, 1).as_strided(
+              (3,), (1,), 0
+          ),
+      ),
+      dict(
+          testcase_name="slice_permuted_then_reshape",
+          shape=(2, 3, 4),
+          fn=lambda x: zero_slice_scatter(x.permute(2, 0, 1), 1, 1)
+          .permute(1, 2, 0)
+          .reshape(-1),
+      ),
+      dict(
+          testcase_name="select_sliced_chain_then_view",
+          shape=(2, 2, 4),
+          fn=lambda x: zero_select_scatter(
+              zero_select_scatter(x[..., :2].permute(1, 2, 0), 1, 1).permute(
+                  2, 0, 1
+              ),
+              0,
+              0,
+          ).view(4, 2),
+      ),
+      dict(
+          testcase_name="slice_sliced_chain_then_view",
+          shape=(2, 2, 4),
+          fn=lambda x: zero_slice_scatter(
+              zero_slice_scatter(x[..., :2].permute(1, 2, 0), 1, 1).permute(
+                  2, 0, 1
+              ),
+              0,
+              0,
+          ).view(4, 2),
+      ),
+  )
+  def test_compiled_scatters_of_views(self, shape, fn):
+    """Tests compiled slice_scatter and select_scatter calls on views.
+
+    The outputs keep the strides of a dense `self`, so traced views and
+    `as_strided` read the elements they read on CPU. For a `self` with gaps,
+    like `x[..., :2]`, the outputs keep the dimension order of `self`, so a
+    traced `view()` of a later permutation still works.
+    """
+    x = torch.arange(math.prod(shape), dtype=torch.float32).view(shape)
+    compiled = torch.compile(fn, backend="tpu", fullgraph=True, dynamic=False)
+    utils.assert_close(compiled(x.to("tpu")).cpu(), fn(x), rtol=0, atol=0)
+
+  def test_compiled_backward_of_write_through_transposed_view(self):
+    """Tests the compiled backward of a write through a transposed view.
+
+    The backward graph has a slice_scatter on the transposed gradient too, and
+    the linear backward views that gradient as a matrix.
+    """
+
+    def fn(x, w, b):
+      c = torch.nn.functional.linear(x, w, b).clone()
+      c.mT[:, 1:5:2] *= 2
+      return c
+
+    # Small integers, so that matmuls are exact at any precision.
+    leaves = [
+        torch.arange(30, dtype=torch.float32).view(2, 5, 3) % 4,
+        torch.arange(18, dtype=torch.float32).view(6, 3) % 3 - 1,
+        torch.arange(6, dtype=torch.float32),
+    ]
+    grad_out = torch.arange(60, dtype=torch.float32).view(2, 5, 6) % 5 - 2
+
+    def compute(f, device):
+      args = [
+          leaf.clone().detach().to(device).requires_grad_(True)
+          for leaf in leaves
+      ]
+      out = f(*args)
+      out.backward(grad_out.to(device))
+      return out, [a.grad for a in args]
+
+    cpu_out, cpu_grads = compute(fn, "cpu")
+    out, grads = compute(
+        torch.compile(fn, backend="tpu", fullgraph=True, dynamic=False), "tpu"
+    )
+    utils.assert_close(out.cpu(), cpu_out, rtol=0, atol=0)
+    for name, grad, cpu_grad in zip(("x", "w", "b"), grads, cpu_grads):
+      with self.subTest(f"{name}_grad"):
+        utils.assert_close(grad, cpu_grad, rtol=0, atol=0)
 
   def test_polygamma_n_0(self):
     # n = 0 is digamma.
