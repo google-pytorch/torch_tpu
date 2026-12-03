@@ -1888,6 +1888,9 @@ at::Tensor& AtenPowTensorScalarOut(const at::Tensor& self,
           return out;
         }
 
+        // TODO(cbasile): Route exponent == ±0.5 to Sqrt/Rsqrt for CPU/CUDA
+        // parity once f64 rsqrt(-0.0) and sqrt(-0.0) match IEEE sign/inf
+        // semantics on XLA:TPU.
         TT_THROW_IF_ERROR(ValidatePowInputs(self, exponent));
         const at::ScalarType result_type = at::result_type(self, exponent);
         TT_ASSIGN_OR_THROW(const at::Tensor exponent_tensor,

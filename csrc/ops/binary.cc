@@ -16,10 +16,13 @@
 
 #include "csrc/ops/binary.h"
 
+#include <limits>
+
 #include "absl/status/statusor.h"
 #include "csrc/common/aten_utils.h"
 #include "csrc/common/error_utils.h"
 #include "csrc/ops/op_builder_utils.h"
+#include "mlir/IR/Builders.h"
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/Support/DebugStringHelper.h"
 #include "stablehlo/dialect/StablehloOps.h"
@@ -31,6 +34,126 @@
 namespace torch_tpu {
 
 namespace stablehlo = mlir::stablehlo;
+
+namespace {
+
+// XLA:TPU's DF64 `Power` lowering handles finite negative bases with positive
+// integer exponents, but misses negative odd-integer exponent sign handling
+// (`Rem(Floor(exp), 2)` is `-1` for negative odd `exp`, so the odd test fails),
+// ignores `-0.0` (`IsNeg` checks `hi < 0.0f`), and omits IEC 60559
+// special-value rules (`±0`, `±inf`, `1^exp`, `base^0`, `NaN`). Model those
+// special cases explicitly on top of `Pow(abs(base), exp)`.
+//
+// Known XLA:TPU DF64 limitation: when both operands are finite and
+// `|exp * log(|base|)| > FLT_MAX` (e.g., `pow(1e30, 1e37)`), DF64 `Mul`
+// overflows its `f32` `hi` limb and produces `NaN` instead of `±inf` or `0`.
+//
+// TODO(cbasile): File an XLA:TPU bug and remove once XLA:TPU DF64 `Power` is
+// IEEE-correct.
+[[nodiscard]] mlir::MlirOp BuildF64PowShlo(mlir::MlirOp base_op,
+                                           mlir::MlirOp exp_op) {
+  const mlir::IntegerType i64_type =
+      base_op.getBuilder().getOpBuilder().getI64Type();
+
+  // Detect sign bit directly via i64 bitcast so -0.0 is distinguished from
+  // +0.0.
+  mlir::MlirOp base_bits = stablehlo::BitcastConvert(
+      GetTensorTypeOrDie(base_op).clone(i64_type), base_op);
+  mlir::MlirOp zero_i64 = MakeConstantLike(base_bits, 0);
+  mlir::MlirOp base_is_neg = stablehlo::Compare(
+      base_bits, zero_i64, stablehlo::ComparisonDirection::LT);
+
+  mlir::MlirOp pos_zero_op = MakeConstantLike(base_op, 0.0);
+  mlir::MlirOp one_op = MakeConstantLike(base_op, 1.0);
+  mlir::MlirOp neg_one_op = MakeConstantLike(base_op, -1.0);
+  mlir::MlirOp half_op = MakeConstantLike(base_op, 0.5);
+  mlir::MlirOp pos_inf_op =
+      MakeConstantLike(base_op, std::numeric_limits<double>::infinity());
+  mlir::MlirOp nan_op =
+      MakeConstantLike(base_op, std::numeric_limits<double>::quiet_NaN());
+
+  // Determine exact integer and odd-integer exponents in f64 without int64
+  // conversion overflow (values >= 2^53 have floor(exp * 0.5) == exp * 0.5).
+  mlir::MlirOp exp_is_finite = stablehlo::IsFinite(exp_op);
+  mlir::MlirOp floor_exp = stablehlo::Floor(exp_op);
+  mlir::MlirOp exp_eq_floor =
+      stablehlo::Compare(floor_exp, exp_op, stablehlo::ComparisonDirection::EQ);
+  mlir::MlirOp is_int_exp = stablehlo::And(exp_is_finite, exp_eq_floor);
+  mlir::MlirOp half_exp = stablehlo::Mul(exp_op, half_op);
+  mlir::MlirOp floor_half_exp = stablehlo::Floor(half_exp);
+  mlir::MlirOp half_exp_ne_floor = stablehlo::Compare(
+      floor_half_exp, half_exp, stablehlo::ComparisonDirection::NE);
+  mlir::MlirOp is_odd_int_exp = stablehlo::And(is_int_exp, half_exp_ne_floor);
+  mlir::MlirOp base_neg_and_odd = stablehlo::And(base_is_neg, is_odd_int_exp);
+
+  mlir::MlirOp abs_base = stablehlo::Abs(base_op);
+  mlir::MlirOp mag_pow = stablehlo::Pow(abs_base, exp_op);
+
+  mlir::MlirOp exp_lt_zero = stablehlo::Compare(
+      exp_op, pos_zero_op, stablehlo::ComparisonDirection::LT);
+  mlir::MlirOp exp_gt_zero = stablehlo::Compare(
+      exp_op, pos_zero_op, stablehlo::ComparisonDirection::GT);
+
+  // Compute unsigned/magnitude result across Tiers 1..4 using non-negative
+  // constants (`pos_zero_op`, `pos_inf_op`), then apply runtime `Neg` for
+  // negative odd-integer exponents so XLA's DF64 rewriter sets both hi and lo
+  // components to `-0.0f` instead of folding `-0.0` via `SplitF64ToF32(-0.0) =
+  // (-0.0f, +0.0f)` (whose host sum `(-0.0) + (+0.0)` loses the sign bit).
+  //
+  // Tier 1 (lowest priority): finite base < 0.
+  mlir::MlirOp neg_base_pow = stablehlo::Select(is_int_exp, mag_pow, nan_op);
+  mlir::MlirOp res = stablehlo::Select(base_is_neg, neg_base_pow, mag_pow);
+
+  // Tier 2: |base| == inf.
+  mlir::MlirOp is_inf_base = mlir::chlo::IsInf(base_op);
+  mlir::MlirOp inf_base_res =
+      stablehlo::Select(exp_lt_zero, pos_zero_op, pos_inf_op);
+  res = stablehlo::Select(is_inf_base, inf_base_res, res);
+
+  // Tier 3: |exp| == inf.
+  mlir::MlirOp is_inf_exp = mlir::chlo::IsInf(exp_op);
+  mlir::MlirOp abs_base_lt_one =
+      stablehlo::Compare(abs_base, one_op, stablehlo::ComparisonDirection::LT);
+  mlir::MlirOp inf_exp_zero_cond = stablehlo::Compare(
+      abs_base_lt_one, exp_gt_zero, stablehlo::ComparisonDirection::EQ);
+  mlir::MlirOp inf_exp_zero_or_inf =
+      stablehlo::Select(inf_exp_zero_cond, pos_zero_op, pos_inf_op);
+  mlir::MlirOp base_eq_neg_one = stablehlo::Compare(
+      base_op, neg_one_op, stablehlo::ComparisonDirection::EQ);
+  mlir::MlirOp inf_exp_res =
+      stablehlo::Select(base_eq_neg_one, one_op, inf_exp_zero_or_inf);
+  res = stablehlo::Select(is_inf_exp, inf_exp_res, res);
+
+  // Tier 4: base == +/-0.0.
+  mlir::MlirOp base_eq_zero = stablehlo::Compare(
+      base_op, pos_zero_op, stablehlo::ComparisonDirection::EQ);
+  mlir::MlirOp zero_base_res =
+      stablehlo::Select(exp_lt_zero, pos_inf_op, pos_zero_op);
+  res = stablehlo::Select(base_eq_zero, zero_base_res, res);
+
+  // Negate Tiers 1..4 when signbit(base) == 1 and exponent is a finite odd
+  // integer (Tier 3 has `is_odd_int_exp == false`).
+  mlir::MlirOp neg_res = stablehlo::Neg(res);
+  res = stablehlo::Select(base_neg_and_odd, neg_res, res);
+
+  // Tier 5: either operand is NaN.
+  mlir::MlirOp base_is_nan =
+      stablehlo::Compare(base_op, base_op, stablehlo::ComparisonDirection::NE);
+  mlir::MlirOp exp_is_nan =
+      stablehlo::Compare(exp_op, exp_op, stablehlo::ComparisonDirection::NE);
+  mlir::MlirOp either_nan = stablehlo::Or(base_is_nan, exp_is_nan);
+  res = stablehlo::Select(either_nan, nan_op, res);
+
+  // Tier 6 (highest priority): exp == +/-0.0 or base == 1.0 -> 1.0.
+  mlir::MlirOp exp_eq_zero = stablehlo::Compare(
+      exp_op, pos_zero_op, stablehlo::ComparisonDirection::EQ);
+  mlir::MlirOp base_eq_one =
+      stablehlo::Compare(base_op, one_op, stablehlo::ComparisonDirection::EQ);
+  mlir::MlirOp is_one_result = stablehlo::Or(exp_eq_zero, base_eq_one);
+  return stablehlo::Select(is_one_result, one_op, res);
+}
+
+}  // namespace
 
 absl::StatusOr<mlir::MlirOp> BuildAddShlo(mlir::MlirOp lhs_op,
                                           mlir::MlirOp rhs_op) {
@@ -151,6 +274,10 @@ absl::StatusOr<mlir::MlirOp> BuildPowShlo(mlir::MlirOp base_op,
     mlir::MlirOp neg_exp_result_op =
         stablehlo::Select(base_eq_one, one_op, non_unit_or_neg_one_op);
     return stablehlo::Select(exp_lt_zero, neg_exp_result_op, pow_op);
+  }
+
+  if (base_type.getElementType().isF64()) {
+    return BuildF64PowShlo(broadcasted_base_op, broadcasted_exp_op);
   }
 
   return stablehlo::Pow(broadcasted_base_op, broadcasted_exp_op);
