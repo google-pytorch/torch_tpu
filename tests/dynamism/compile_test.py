@@ -1693,6 +1693,102 @@ class DynamicConvolutionTest(seed_test_utils.RepeatableTest):
       self.assertEqual(mock_dc.call_count, 1)
 
 
+class DynamicRmsNormTest(seed_test_utils.RepeatableTest):
+
+  def setUp(self):
+    super().setUp()
+    if not torch.accelerator.is_available():
+      self.skipTest("TPU accelerator not available in this test environment.")
+    tt_testing.reset_eager_state()
+    self.device = torch.accelerator.current_accelerator()
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="batch",
+          shape=(6, 8),
+          normalized_shape=(8,),
+          dynamic_dim=0,
+          has_weight=True,
+          dtype=torch.float32,
+      ),
+      dict(
+          testcase_name="sequence",
+          shape=(2, 6, 8),
+          normalized_shape=(8,),
+          dynamic_dim=1,
+          has_weight=True,
+          dtype=torch.float32,
+      ),
+      dict(
+          testcase_name="sequence_two_normalized_dims",
+          shape=(2, 6, 4, 8),
+          normalized_shape=(4, 8),
+          dynamic_dim=1,
+          has_weight=True,
+          dtype=torch.float32,
+      ),
+      dict(
+          testcase_name="sequence_no_weight",
+          shape=(2, 6, 8),
+          normalized_shape=(8,),
+          dynamic_dim=1,
+          has_weight=False,
+          dtype=torch.float32,
+      ),
+      # bf16 computes in f32, which takes a separate code path.
+      dict(
+          testcase_name="sequence_bf16",
+          shape=(2, 6, 8),
+          normalized_shape=(8,),
+          dynamic_dim=1,
+          has_weight=True,
+          dtype=torch.bfloat16,
+      ),
+  )
+  def test_rms_norm_autograd_dynamic_input(
+      self,
+      shape: tuple[int, ...],
+      normalized_shape: tuple[int, ...],
+      dynamic_dim: int,
+      has_weight: bool,
+      dtype: torch.dtype,
+  ):
+    def rms_norm_fn(
+        x: torch.Tensor, weight: torch.Tensor | None = None
+    ) -> torch.Tensor:
+      return torch.nn.functional.rms_norm(x, list(normalized_shape), weight)
+
+    compiled = torch.compile(rms_norm_fn, backend="tpu", fullgraph=True)
+    weight = [torch.randn(normalized_shape, dtype=dtype)] if has_weight else []
+    tol = 5e-2 if dtype == torch.bfloat16 else 1e-4
+
+    def check(x_shape: Sequence[int], mark_dynamic: bool) -> None:
+      x = torch.randn(x_shape, dtype=dtype)
+      cpu_args = [arg.clone().requires_grad_() for arg in (x, *weight)]
+      expected = rms_norm_fn(*cpu_args)
+      grad_output = torch.randn_like(expected)
+      expected.backward(grad_output)
+
+      device_args = [
+          arg.to(self.device).requires_grad_() for arg in (x, *weight)
+      ]
+      if mark_dynamic:
+        torch._dynamo.mark_dynamic(device_args[0], dynamic_dim, min=2, max=16)
+      out = compiled(*device_args)
+      out.backward(grad_output.to(self.device))
+
+      utils.assert_close(out.detach(), expected.detach(), rtol=tol, atol=tol)
+      for device_arg, cpu_arg in zip(device_args, cpu_args):
+        utils.assert_close(device_arg.grad, cpu_arg.grad, rtol=tol, atol=tol)
+
+    check(shape, mark_dynamic=True)
+    # A smaller dynamic dimension runs the same bounded compilation.
+    smaller_shape = list(shape)
+    smaller_shape[dynamic_dim] -= 2
+    with torch._dynamo.config.patch(error_on_recompile=True):
+      check(smaller_shape, mark_dynamic=False)
+
+
 class DynamicDropoutTest(seed_test_utils.RepeatableTest):
 
   def setUp(self):
