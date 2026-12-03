@@ -126,7 +126,7 @@ def _nonzero_case(
   """Returns a (name, input) case with `k` (or `_ALL_NONZERO`) nonzeros."""
   size = math.prod(shape)
   suffix = "all_nonzero" if k == _ALL_NONZERO else f"k{k}"
-  name = f"{'x'.join(map(str, shape))}_{suffix}"
+  name = f"{'x'.join(map(str, shape)) or 'scalar'}_{suffix}"
   k = size if k == _ALL_NONZERO else k
   i = torch.arange(size)
   selected = (i + 1) * k // size != i * k // size
@@ -268,6 +268,23 @@ _NONZERO_SERVED_CASES = (
     _nonzero_case((40000,), 777, torch.int16),
     _nonzero_case((5, 5), 3, torch.uint16),
     _nonzero_case((2, 8, 129), 99, torch.uint16),
+    # K <= rank rounded up to a power of two P: XLA's default S64[K,rank]
+    # layout is row-major {1,0:T(B,128)}, B = K rounded up to a power of two,
+    # rather than {0,1:T(P,128)}. Cover each B, and K = P at ranks 1 to 8.
+    _nonzero_case((16,), 1),
+    _nonzero_case((3000,), 1),
+    _nonzero_case((17, 257), 1),
+    _nonzero_case((17, 257), 2),
+    _nonzero_case((2, 8, 129), 1),
+    _nonzero_case((2, 8, 129), 3),
+    _nonzero_case((2, 8, 129), 4),
+    _nonzero_case((2, 2, 8, 129), 4),
+    _nonzero_case((2, 1, 3, 8, 129), 5),
+    _nonzero_case((1, 2, 1, 2, 8, 129), 8),
+    _nonzero_case((2, 1, 2, 1, 2, 8, 129), 6),
+    _nonzero_case((1, 2, 1, 2, 1, 2, 8, 129), 8),
+    _nonzero_case((2, 8, 129), 2, torch.uint8),
+    _nonzero_case((9, 129), 2, torch.bfloat16),
 )
 
 _NONZERO_NOT_SERVED_CASES = (
@@ -282,15 +299,12 @@ _NONZERO_NOT_SERVED_CASES = (
     _nonzero_case((32, 129), 5, torch.uint8),
     _nonzero_case((32, 129), 5, torch.bool),
     _nonzero_case((3, 7), 5, torch.bfloat16),
-    # K = 0 skips the index graph; K <= rank rounded up to a power of two uses
-    # row-major S64[K,rank] layout.
+    # K = 0, or a 0-d input, whose (K, 0) result holds no indices, skips the
+    # index graph.
     _nonzero_case((17, 257), 0),
-    _nonzero_case((17, 257), 1),
-    _nonzero_case((17, 257), 2),
     _nonzero_case((3000,), 0),
-    _nonzero_case((3000,), 1),
-    _nonzero_case((16,), 1),
-    _nonzero_case((2, 8, 129), 4),
+    _nonzero_case((), 0),
+    _nonzero_case((), 1),
     # 64-bit dtype, or rank above 8.
     _nonzero_case((17, 257), 5, torch.int64),
     _nonzero_case((1,) * 7 + (5, 5), 10),
@@ -466,9 +480,14 @@ class DynamicOpsTest(UnboundedDynamicKernelTestBase):
         if x.ndim == 1
         else (list(range(x.ndim))[::-1], tiles, 0),
     )
+    # XLA's default S64[K,rank] layout; see nonzero_indices.h.
+    k = result.shape[0]
+    p = 1 << (x.ndim - 1).bit_length()
     self.assertEqual(
         torch.tpu.get_device_layout_if_materialized(result),
-        ([0, 1], [[1 << (x.ndim - 1).bit_length(), 128]], 0),
+        ([0, 1], [[p, 128]], 0)
+        if k > p
+        else ([1, 0], [[1 << (k - 1).bit_length(), 128]], 0),
     )
 
   @parameterized.named_parameters(("1d", (3000,)), ("2d", (9, 129)))
@@ -558,7 +577,7 @@ class DynamicOpsTest(UnboundedDynamicKernelTestBase):
         torch.nonzero,
         x,
         served=False,
-        static_compilations=1 if x.count_nonzero() else 0,
+        static_compilations=1 if x.count_nonzero() and x.ndim else 0,
     )
 
   def test_nonzero_bounded_dynamic_input_not_served(self):

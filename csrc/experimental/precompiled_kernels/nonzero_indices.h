@@ -49,9 +49,9 @@ namespace torch_tpu {
 //   - Input: F32[M,N]{1,0:T(8,128)}.
 //   - Output: S64[K,2]{0,1:T(2,128)}, through the view with
 //     R = 4 * ceil(K/128); rows [0, R/2) hold interleaved row/col low words,
-//     [R/2, R) hold zeroed high words.
-//     NB: requires K > 2 because the XLA default layout for S64[K,2] switches
-//     to {1,0:T(2,128)} when K <= 2.
+//     [R/2, R) hold zeroed high words. If K <= 2, XLA's default layout is
+//     S64[K,2]{1,0:T(K,128)} instead, through the view with R = 2 * K: rows
+//     [0, K) hold one (row, col) pair each in their first two lanes.
 // - 1-D kernel: run through `Execute` with the F32[N] input and the logical
 //   output shape S64[K,1], its executable returns the indices of the input's
 //   nonzero elements in increasing order.
@@ -59,9 +59,8 @@ namespace torch_tpu {
 //     default B is N rounded up to a power of two in [128, 1024].
 //   - Output: S64[K,1]{0,1:T(1,128)}, through the view with
 //     R = 2 * ceil(K/128); rows [0, R/2) hold the low words, [R/2, R) hold
-//     zeroed high words.
-//     NB: requires K > 1 because the XLA default layout for S64[K,1] switches
-//     to {1,0:T(1,128)} when K == 1.
+//     zeroed high words. If K == 1, XLA's default layout is
+//     S64[1,1]{1,0:T(1,128)} instead, with the same bytes.
 // - N-D kernels, one per rank D in [3, 8]: as the 2-D kernel, with coordinates
 //   in row-major order.
 //   - Input: F32[...,M,N]{D-1,...,0:T(8,128)}. XLA defaults to another layout
@@ -69,9 +68,10 @@ namespace torch_tpu {
 //   - Output: S64[K,D]{0,1:T(P,128)}, P = D rounded up to a power of two,
 //     through the view with R = 2 * P * ceil(K/128); rows [0, R/2) hold P rows
 //     per 128 nonzeros, one per coordinate and then tile padding, [R/2, R)
-//     hold zeroed high words.
-//     NB: requires K > P because the XLA default layout for S64[K,D] switches
-//     to {1,0} when K <= P.
+//     hold zeroed high words. If K <= P, XLA's default layout is
+//     S64[K,D]{1,0:T(B,128)} instead, B = K rounded up to a power of two,
+//     through the view with R = 2 * B: rows [0, K) hold one coordinate tuple
+//     each in their first D lanes.
 // - S32 and U32 kernels: as the F32 ones, with S32 or U32 inputs.
 // - 16-bit kernels (BF16, F16, S16, U16): as the F32 ones, with inputs in their
 //   default layouts, which pack two rows (of 128 elements for rank one) to a
