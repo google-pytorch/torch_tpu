@@ -36,12 +36,12 @@ namespace torch_tpu {
 namespace stablehlo = mlir::stablehlo;
 
 namespace {
-// bf16 outputs use tanh, as PyTorch's own kernels do: it costs one
-// transcendental where the exp form costs an exp and a divide, which matters
-// when XLA fuses the activation into the next matmul. Other dtypes keep the exp
-// form, which stays accurate in the negative tail where 1 + tanh(z) cancels;
-// in f16 that cancellation exceeds the f16 test tolerance.
-bool UseTanhForApproximateGelu(const mlir::ElementType output_dtype) {
+// bf16 outputs use tanh, as PyTorch's own kernels do: one transcendental
+// instead of an exp and a divide. Other dtypes keep the exp form, which stays
+// accurate in the negative tail where 1 + tanh(z) cancels; in f16 that
+// cancellation exceeds the f16 test tolerance.
+[[nodiscard]] bool UseTanhForApproximateGelu(
+    const mlir::ElementType output_dtype) {
   return output_dtype == mlir::ElementType::BF16;
 }
 
