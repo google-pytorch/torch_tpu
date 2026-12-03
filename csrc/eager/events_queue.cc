@@ -567,10 +567,12 @@ class StreamState {
   }
 
   // Returns the core pinning mode of this events queue.
-  CorePinningMode core_pinning_mode() const { return core_pinning_mode_; }
+  CorePinningMode core_pinning_mode() const {
+    return core_pinning_mode_.load(std::memory_order_acquire);
+  }
   // Sets the device pinning mode of this events queue.
   void SetCorePinningMode(CorePinningMode core_pinning_mode) {
-    core_pinning_mode_ = core_pinning_mode;
+    core_pinning_mode_.store(core_pinning_mode, std::memory_order_release);
   }
 
   void ResetRepeatedOpsHeuristicState() {
@@ -842,7 +844,7 @@ class StreamState {
       }
       work_queue_.push_back(
           EagerExecution{std::move(must_execute), std::move(must_materialize),
-                         core_pinning_mode_,
+                         core_pinning_mode_.load(std::memory_order_acquire),
                          MaterializationSettings(reason, mode, eager_mode)});
     }
     if (execution_task.has_value()) {
@@ -1511,7 +1513,7 @@ EventSnapshot::State::State() {
   promises_ = Promises{.start = std::move(start_promise),
                        .completion_time = std::move(completion_time_promise),
                        .ok_callback = std::move(ok_callback_promise)};
-  has_promises_ = true;
+  has_promises_.store(true, std::memory_order_release);
 
   started_future_ = std::move(started_future);
   completion_time_future_ = std::move(completion_time_future);
@@ -1524,7 +1526,7 @@ EventSnapshot::State::State() {
 }
 
 void EventSnapshot::State::Start(xla::Future<void> future) {
-  bool can_start = has_promises_.exchange(false);
+  bool can_start = has_promises_.exchange(false, std::memory_order_seq_cst);
   ABSL_CHECK(can_start)  // CRASH_OK=called only once by MaterializationWorker
       << "cannot signal an event has started more than once";
   Promises promises = std::move(promises_.value());
