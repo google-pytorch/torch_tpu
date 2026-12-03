@@ -127,20 +127,34 @@ def default_load_model(
             max(seq_len, config.patch_length) - config.patch_length
         ) // config.patch_stride + 1
     if ctx.run_scope == context_lib.RunScope.PRESUBMIT:
+
+      def _clamp_kv_shared_layers(cfg: Any, num_layers: int) -> None:
+        if isinstance(getattr(cfg, "num_kv_shared_layers", None), int):
+          cfg.num_kv_shared_layers = 0
+          layer_types = getattr(cfg, "layer_types", None)
+          if (
+              isinstance(layer_types, (list, tuple))
+              and len(layer_types) > num_layers
+          ):
+            cfg.layer_types = list(layer_types[:num_layers])
+
       if hasattr(config, "num_hidden_layers"):
-        config.num_hidden_layers = 2
+        new_layers = 2
         # DPT feeds its neck the hidden states of the layers in
         # `backbone_out_indices`, so keep at least one layer per index and read
         # the first ones.
         out_indices = getattr(config, "backbone_out_indices", None)
         if isinstance(out_indices, list):
-          config.num_hidden_layers = max(2, len(out_indices))
+          new_layers = max(2, len(out_indices))
           config.backbone_out_indices = list(range(len(out_indices)))
+        config.num_hidden_layers = new_layers
         _front_load_layer_types(config, config.num_hidden_layers)
+        _clamp_kv_shared_layers(config, new_layers)
       if hasattr(config, "text_config") and config.text_config is not None:
         if hasattr(config.text_config, "num_hidden_layers"):
           config.text_config.num_hidden_layers = 2
           _front_load_layer_types(config.text_config, 2)
+          _clamp_kv_shared_layers(config.text_config, 2)
       if hasattr(config, "vision_config") and config.vision_config is not None:
         if hasattr(config.vision_config, "num_hidden_layers"):
           config.vision_config.num_hidden_layers = 2
