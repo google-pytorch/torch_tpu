@@ -18,6 +18,7 @@
 
 #include <cstdint>
 #include <iterator>
+#include <limits>
 #include <utility>
 
 #include "ATen/core/ATen_fwd.h"
@@ -56,11 +57,8 @@ mlir::Value GetScanDimSize(mlir::MlirBuilder& builder, mlir::MlirOp input,
     return MakeScalarConstant(builder, type.getShape()[scan_dim], i32)
         .getValue();
   }
-  mlir::MlirOp size = mlir::stablehlo::GetDimensionSize(input, scan_dim);
-  if (!size.getType().isInteger(32)) {
-    size = mlir::stablehlo::ConvertElementType(size, i32);
-  }
-  return size.getValue();
+  // stablehlo.get_dimension_size always returns tensor<i32>.
+  return mlir::stablehlo::GetDimensionSize(input, scan_dim).getValue();
 }
 
 llvm::SmallVector<mlir::MlirOp, 4> CreateStartIndices(
@@ -94,8 +92,18 @@ absl::StatusOr<ScanLoopState> PrepareScanLoop(
     const llvm::ArrayRef<mlir::MlirOp> carry_inits,
     const llvm::ArrayRef<mlir::MlirOp> output_inits) {
   mlir::OpBuilder& op_builder = builder.getOpBuilder();
-  TT_ASSIGN_OR_RETURN(const int64_t scan_dim,
-                      SafeWrapDim(dim, GetTensorTypeOrDie(input).getRank()));
+  const mlir::RankedTensorType type = GetTensorTypeOrDie(input);
+  TT_ASSIGN_OR_RETURN(const int64_t scan_dim, SafeWrapDim(dim, type.getRank()));
+
+  // Dynamic scan dims come from s32 get_dimension_size, so runtime sizes always
+  // fit in s32.
+  if (!type.isDynamicDim(scan_dim)) {
+    const int64_t scan_dim_size = type.getDimSize(scan_dim);
+    TT_RET_CHECK(scan_dim_size <= std::numeric_limits<int32_t>::max(),
+                 error::kPythonNotImplementedError)
+        << "expected scan dimension size to be <= "
+        << std::numeric_limits<int32_t>::max() << ", got " << scan_dim_size;
+  }
 
   // s32, as in jax.lax.scan: TPU splits s64 into two u32, which hides the trip
   // count from XLA's loop passes.

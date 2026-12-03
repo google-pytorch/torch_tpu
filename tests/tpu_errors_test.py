@@ -2999,6 +2999,30 @@ Please use clone() or contiguous() to copy the tensor before writing""",
       with execution_mode.set_eager_mode(EagerMode.DEFER_AND_FUSE):
         torch.ops.higher_order.scan(gm, [init], [xs], [])
 
+  @et.why_tpu_only(
+      "TPU scan uses an int32 loop counter and rejects static scan dims >"
+      " INT32_MAX."
+  )
+  def test_scan_static_dim_exceeds_int32_max(self):
+    """Tests higher_order.scan rejects a static scan dim exceeding INT32_MAX."""
+
+    class Step(torch.nn.Module):
+
+      def forward(self, carry: torch.Tensor, x: torch.Tensor):
+        return carry + x, carry - x
+
+    device = et.device()
+    gm = torch.fx.symbolic_trace(Step())
+    init = torch.zeros((1,), dtype=torch.int8, device=device)
+    xs = torch.empty((2**31, 1), dtype=torch.int8, device=device)
+    with et.assert_raises_message(
+        NotImplementedError,
+        tpu="""create_scan_op(): expected scan dimension size to be <= 2147483647, got 2147483648""",
+    ):
+      with execution_mode.set_eager_mode(EagerMode.DEFER_AND_FUSE):
+        carry, _ = torch.ops.higher_order.scan(gm, [init], [xs], [])
+        carry.cpu()
+
   @et.why_tpu_only("For testing TPU compile API validation.")
   def test_missing_input_to_build_mlir(self):
     with execution_mode.set_eager_mode(_EagerMode.INTERNAL_DEFER_ALL):
