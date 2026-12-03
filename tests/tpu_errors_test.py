@@ -7495,7 +7495,7 @@ class OpsTpuOnlyErrorCoverageTest(et.TpuOnlyErrorTestBase):
     grad_output = torch.randn(1, 1, 6, 6, device=et.device())
     with et.assert_raises_message(
         RuntimeError,
-        tpu="""reflection_pad2d_backward(): expected padding to have 4 elements, got 2""",
+        tpu="""reflection_pad2d_backward(): expected padding to have 4 elements, got 2 elements""",
     ):
       torch.ops.aten.reflection_pad2d_backward(grad_output, inp, [1, 1])
 

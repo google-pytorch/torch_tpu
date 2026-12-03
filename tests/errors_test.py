@@ -14635,7 +14635,7 @@ Note: this function is intended to be used with the output produced by torch.lin
 
     with et.assert_raises_message(
         RuntimeError,
-        tpu="""reflection_pad2d_backward(): expected the input shape to match the output (input grad) shape [1, 1, 5, 5] computed by removing the padding from the grad_output, got [1, 1, 4, 4]""",
+        tpu="""reflection_pad2d_backward(): expected grad_output to have shape [1, 1, 6, 6], got [1, 1, 7, 7]""",
         gpu="""grad_output width unexpected. Expected: 6, Got: 7""",
     ):
       torch.ops.aten.reflection_pad2d_backward(grad_output, inp, padding)
@@ -14647,7 +14647,7 @@ Note: this function is intended to be used with the output produced by torch.lin
 
     with et.assert_raises_message(
         RuntimeError,
-        tpu="""replication_pad2d_backward(): expected the input shape to match the output (input grad) shape [1, 1, 5, 5] computed by removing the padding from grad_output, got [1, 1, 4, 4]""",
+        tpu="""replication_pad2d_backward(): expected grad_output to have shape [1, 1, 6, 6], got [1, 1, 7, 7]""",
         gpu="""grad_output width unexpected. Expected: 6, Got: 7""",
     ):
       torch.ops.aten.replication_pad2d_backward(grad_output, inp, padding)
@@ -14659,7 +14659,7 @@ Note: this function is intended to be used with the output produced by torch.lin
 
     with et.assert_raises_message(
         RuntimeError,
-        tpu="""replication_pad3d_backward(): expected the input shape to match the output (input grad) shape [1, 1, 5, 5, 5] computed by removing the padding from the grad_output, got [1, 1, 4, 4, 4]""",
+        tpu="""replication_pad3d_backward(): expected grad_output to have shape [1, 1, 6, 6, 6], got [1, 1, 7, 7, 7]""",
         gpu="""grad_output width unexpected. Expected: 6, Got: 7""",
     ):
       torch.ops.aten.replication_pad3d_backward(grad_output, inp, padding)
@@ -14671,7 +14671,7 @@ Note: this function is intended to be used with the output produced by torch.lin
 
     with et.assert_raises_message(
         RuntimeError,
-        tpu="""replication_pad3d_backward(): expected padding at indices 0 and 1 to sum to a value smaller than the grad_output width (at dimension 4) of 6, got 8 (4 + 4)""",
+        tpu="""replication_pad3d_backward(): expected grad_output to have shape [1, 1, 6, 6, 12], got [1, 1, 6, 6, 6]""",
         gpu="""grad_output width unexpected. Expected: 12, Got: 6""",
     ):
       torch.ops.aten.replication_pad3d_backward(grad_output, inp, padding)
@@ -14683,7 +14683,7 @@ Note: this function is intended to be used with the output produced by torch.lin
 
     with et.assert_raises_message(
         RuntimeError,
-        tpu="""replication_pad3d_backward(): expected padding at indices 2 and 3 to sum to a value smaller than the grad_output height (at dimension 3) of 6, got 8 (4 + 4)""",
+        tpu="""replication_pad3d_backward(): expected grad_output to have shape [1, 1, 6, 12, 6], got [1, 1, 6, 6, 6]""",
         gpu="""grad_output height unexpected. Expected: 12, Got: 6""",
     ):
       torch.ops.aten.replication_pad3d_backward(grad_output, inp, padding)
@@ -14695,10 +14695,731 @@ Note: this function is intended to be used with the output produced by torch.lin
 
     with et.assert_raises_message(
         RuntimeError,
-        tpu="""replication_pad3d_backward(): expected padding at indices 4 and 5 to sum to a value smaller than the grad_output depth (at dimension 2) of 6, got 8 (4 + 4)""",
+        tpu="""replication_pad3d_backward(): expected grad_output to have shape [1, 1, 12, 6, 6], got [1, 1, 6, 6, 6]""",
         gpu="""grad_output depth unexpected. Expected: 12, Got: 6""",
     ):
       torch.ops.aten.replication_pad3d_backward(grad_output, inp, padding)
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="reflection_pad2d_2d_input",
+          op=lambda x, out: torch.ops.aten.reflection_pad2d(x, (1, 1, 1, 1)),
+          shape=(2, 2),
+          tpu_msg=(
+              "reflection_pad2d(): expected a 3D or 4D (batch mode) tensor with"
+              " possibly 0 batch size and other non-zero dimensions for input,"
+              " got shape [2, 2]"
+          ),
+          gpu_msg=(
+              "Expected 3D or 4D (batch mode) tensor with possibly 0 batch size"
+              " and other non-zero dimensions for input, but got: [2, 2]"
+          ),
+      ),
+      dict(
+          testcase_name="reflection_pad2d_zero_spatial",
+          op=lambda x, out: torch.ops.aten.reflection_pad2d(x, (1, 1, 1, 1)),
+          shape=(1, 1, 0, 4),
+          tpu_msg=(
+              "reflection_pad2d(): expected a 3D or 4D (batch mode) tensor with"
+              " possibly 0 batch size and other non-zero dimensions for input,"
+              " got shape [1, 1, 0, 4]"
+          ),
+          gpu_msg=(
+              "Expected 3D or 4D (batch mode) tensor with possibly 0 batch size"
+              " and other non-zero dimensions for input, but got: [1, 1, 0, 4]"
+          ),
+      ),
+      dict(
+          testcase_name="reflection_pad1d_out_1d_input",
+          op=lambda x, out: torch.ops.aten.reflection_pad1d.out(
+              x, (1, 1), out=out
+          ),
+          shape=(4,),
+          tpu_msg=(
+              "reflection_pad1d(): expected a 2D or 3D (batch mode) tensor with"
+              " possibly 0 batch size and other non-zero dimensions for input,"
+              " got shape [4]"
+          ),
+          gpu_msg=(
+              "Expected 2D or 3D (batch mode) tensor with possibly 0 batch size"
+              " and other non-zero dimensions for input, but got: [4]"
+          ),
+      ),
+      dict(
+          testcase_name="replication_pad1d_out_1d_input",
+          op=lambda x, out: torch.ops.aten.replication_pad1d.out(
+              x, (1, 1), out=out
+          ),
+          shape=(4,),
+          tpu_msg=(
+              "replication_pad1d(): expected a 2D or 3D (batch mode) tensor"
+              " with possibly 0 batch size and other non-zero dimensions for"
+              " input, got shape [4]"
+          ),
+          gpu_msg=(
+              "Expected 2D or 3D (batch mode) tensor with possibly 0 batch size"
+              " and other non-zero dimensions for input, but got: [4]"
+          ),
+      ),
+      dict(
+          testcase_name="replication_pad2d_out_zero_spatial",
+          op=lambda x, out: torch.ops.aten.replication_pad2d.out(
+              x, (1, 1, 1, 1), out=out
+          ),
+          shape=(1, 1, 0, 4),
+          tpu_msg=(
+              "replication_pad2d(): expected a 3D or 4D (batch mode) tensor"
+              " with possibly 0 batch size and other non-zero dimensions for"
+              " input, got shape [1, 1, 0, 4]"
+          ),
+          gpu_msg=(
+              "Expected 3D or 4D (batch mode) tensor with possibly 0 batch size"
+              " and other non-zero dimensions for input, but got: [1, 1, 0, 4]"
+          ),
+      ),
+  )
+  def test_pad_invalid_input_shape(self, op, shape, tpu_msg, gpu_msg):
+    x = torch.empty(shape, device=et.device())
+    out = torch.empty(0, device=et.device())
+    with et.assert_raises_message(RuntimeError, tpu=tpu_msg, gpu=gpu_msg):
+      op(x, out)
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="reflection_pad2d_f_pad",
+          op=lambda x, out: torch.nn.functional.pad(
+              x, (2, 2, 2, 2), mode="reflect"
+          ),
+          shape=(1, 1, 2, 2),
+          tpu_msg=(
+              "reflection_pad2d(): expected padding size to be less than the"
+              " corresponding input dimension size 2 at dimension 3, got (2, 2)"
+          ),
+          gpu_msg=(
+              "Argument #4: Padding size should be less than the corresponding"
+              " input dimension, but got: padding (2, 2) at dimension 3 of"
+              " input [1, 1, 2, 2]"
+          ),
+      ),
+      dict(
+          testcase_name="reflection_pad1d_out",
+          op=lambda x, out: torch.ops.aten.reflection_pad1d.out(
+              x, (2, 0), out=out
+          ),
+          shape=(1, 1, 2),
+          tpu_msg=(
+              "reflection_pad1d(): expected padding size to be less than the"
+              " corresponding input dimension size 2 at dimension 2, got (2, 0)"
+          ),
+          gpu_msg=(
+              "Argument #4: Padding size should be less than the corresponding"
+              " input dimension, but got: padding (2, 0) at dimension 2 of"
+              " input [1, 1, 2]"
+          ),
+      ),
+      dict(
+          testcase_name="reflection_pad3d_out",
+          op=lambda x, out: torch.ops.aten.reflection_pad3d.out(
+              x, (0, 2, 0, 0, 0, 0), out=out
+          ),
+          shape=(1, 1, 2, 2, 2),
+          tpu_msg=(
+              "reflection_pad3d(): expected padding size to be less than the"
+              " corresponding input dimension size 2 at dimension 4, got (0, 2)"
+          ),
+          gpu_msg=(
+              "Argument #4: Padding size should be less than the corresponding"
+              " input dimension, but got: padding (0, 2) at dimension 4 of"
+              " input [1, 1, 2, 2, 2]"
+          ),
+      ),
+  )
+  def test_reflection_pad_padding_ge_input_size(
+      self, op, shape, tpu_msg, gpu_msg
+  ):
+    x = torch.randn(shape, device=et.device())
+    out = torch.empty(0, device=et.device())
+    with et.assert_raises_message(RuntimeError, tpu=tpu_msg, gpu=gpu_msg):
+      op(x, out)
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="reflection_pad2d_zero_out",
+          op=lambda x, out: torch.ops.aten.reflection_pad2d(x, (-1, -1, 0, 0)),
+          shape=(1, 1, 2, 2),
+          tpu_msg=(
+              "reflection_pad2d(): expected calculated output size at dimension"
+              " 3 to be >= 1, got 0"
+          ),
+          gpu_msg=(
+              "Calculated output H: 2 W: 0 must be >= 1 in every dimension"
+              " (input H: 2, W: 2)"
+          ),
+      ),
+      dict(
+          testcase_name="reflection_pad1d_out_neg_out",
+          op=lambda x, out: torch.ops.aten.reflection_pad1d.out(
+              x, (-1, -2), out=out
+          ),
+          shape=(1, 1, 2),
+          tpu_msg=(
+              "reflection_pad1d(): expected calculated output size at dimension"
+              " 2 to be >= 1, got -1"
+          ),
+          gpu_msg="input (W: 2) is too small. Calculated output W: -1",
+      ),
+      dict(
+          testcase_name="replication_pad1d_out_zero_out",
+          op=lambda x, out: torch.ops.aten.replication_pad1d.out(
+              x, (-1, -1), out=out
+          ),
+          shape=(1, 1, 2),
+          tpu_msg=(
+              "replication_pad1d(): expected calculated output size at"
+              " dimension 2 to be >= 1, got 0"
+          ),
+          gpu_msg="input (W: 2) is too small. Calculated output W: 0",
+      ),
+      dict(
+          testcase_name="replication_pad3d_out_neg_out",
+          op=lambda x, out: torch.ops.aten.replication_pad3d.out(
+              x, (0, 0, 0, 0, -1, -2), out=out
+          ),
+          shape=(1, 1, 2, 2, 2),
+          tpu_msg=(
+              "replication_pad3d(): expected calculated output size at"
+              " dimension 2 to be >= 1, got -1"
+          ),
+          gpu_msg=(
+              "Calculated output D: -1 H: 2 W: 2 must be >= 1 in every"
+              " dimension (input D: 2, H: 2, W: 2)"
+          ),
+      ),
+  )
+  def test_pad_non_positive_output_size(self, op, shape, tpu_msg, gpu_msg):
+    x = torch.randn(shape, device=et.device())
+    out = torch.empty(0, device=et.device())
+    with et.assert_raises_message(RuntimeError, tpu=tpu_msg, gpu=gpu_msg):
+      op(x, out)
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="reflection_pad1d_out",
+          op=torch.ops.aten.reflection_pad1d.out,
+          shape=(1, 1, 4),
+          padding=(1, 1),
+          tpu_msg=(
+              "reflection_pad1d(): expected the output dtype to be float32, got"
+              " float64"
+          ),
+          gpu_msg=(
+              "Expected out tensor to have dtype float, but got double instead"
+          ),
+      ),
+      dict(
+          testcase_name="reflection_pad2d_out",
+          op=torch.ops.aten.reflection_pad2d.out,
+          shape=(1, 1, 4, 4),
+          padding=(1, 1, 1, 1),
+          tpu_msg=(
+              "reflection_pad2d(): expected the output dtype to be float32, got"
+              " float64"
+          ),
+          gpu_msg="expected scalar type Float but found Double",
+      ),
+      dict(
+          testcase_name="reflection_pad3d_out",
+          op=torch.ops.aten.reflection_pad3d.out,
+          shape=(1, 1, 4, 4, 4),
+          padding=(1, 1, 1, 1, 1, 1),
+          tpu_msg=(
+              "reflection_pad3d(): expected the output dtype to be float32, got"
+              " float64"
+          ),
+          gpu_msg=(
+              "Expected out tensor to have dtype float, but got double instead"
+          ),
+      ),
+      dict(
+          testcase_name="replication_pad1d_out",
+          op=torch.ops.aten.replication_pad1d.out,
+          shape=(1, 1, 4),
+          padding=(1, 1),
+          tpu_msg=(
+              "replication_pad1d(): expected the output dtype to be float32,"
+              " got float64"
+          ),
+          gpu_msg=(
+              "Expected out tensor to have dtype float, but got double instead"
+          ),
+      ),
+      dict(
+          testcase_name="replication_pad2d_out",
+          op=torch.ops.aten.replication_pad2d.out,
+          shape=(1, 1, 4, 4),
+          padding=(1, 1, 1, 1),
+          tpu_msg=(
+              "replication_pad2d(): expected the output dtype to be float32,"
+              " got float64"
+          ),
+          gpu_msg=(
+              "Expected out tensor to have dtype float, but got double instead"
+          ),
+      ),
+      dict(
+          testcase_name="replication_pad3d_out",
+          op=torch.ops.aten.replication_pad3d.out,
+          shape=(1, 1, 4, 4, 4),
+          padding=(1, 1, 1, 1, 1, 1),
+          tpu_msg=(
+              "replication_pad3d(): expected the output dtype to be float32,"
+              " got float64"
+          ),
+          gpu_msg=(
+              "Expected out tensor to have dtype float, but got double instead"
+          ),
+      ),
+  )
+  def test_pad_out_dtype_mismatch(self, op, shape, padding, tpu_msg, gpu_msg):
+    x = torch.randn(shape, dtype=torch.float32, device=et.device())
+    out = torch.empty(0, dtype=torch.float64, device=et.device())
+    with et.assert_raises_message(RuntimeError, tpu=tpu_msg, gpu=gpu_msg):
+      op(x, padding, out=out)
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="reflection_pad1d_bwd_grad_input",
+          op=torch.ops.aten.reflection_pad1d_backward.grad_input,
+          shape=(1, 1, 4),
+          go_shape=(1, 1, 6),
+          padding=(1, 1),
+          tpu_msg=(
+              "reflection_pad1d_backward(): expected the output dtype to be"
+              " float32, got float64"
+          ),
+          gpu_msg=(
+              "Expected out tensor to have dtype float, but got double instead"
+          ),
+      ),
+      dict(
+          testcase_name="reflection_pad2d_bwd_grad_input",
+          op=torch.ops.aten.reflection_pad2d_backward.grad_input,
+          shape=(1, 1, 4, 4),
+          go_shape=(1, 1, 6, 6),
+          padding=(1, 1, 1, 1),
+          tpu_msg=(
+              "reflection_pad2d_backward(): expected the output dtype to be"
+              " float32, got float64"
+          ),
+          gpu_msg="expected scalar type Float but found Double",
+      ),
+      dict(
+          testcase_name="reflection_pad3d_bwd_grad_input",
+          op=torch.ops.aten.reflection_pad3d_backward.grad_input,
+          shape=(1, 1, 4, 4, 4),
+          go_shape=(1, 1, 6, 6, 6),
+          padding=(1, 1, 1, 1, 1, 1),
+          tpu_msg=(
+              "reflection_pad3d_backward(): expected the output dtype to be"
+              " float32, got float64"
+          ),
+          gpu_msg=(
+              "Expected out tensor to have dtype float, but got double instead"
+          ),
+      ),
+      dict(
+          testcase_name="replication_pad1d_bwd_grad_input",
+          op=torch.ops.aten.replication_pad1d_backward.grad_input,
+          shape=(1, 1, 4),
+          go_shape=(1, 1, 6),
+          padding=(1, 1),
+          tpu_msg=(
+              "replication_pad1d_backward(): expected the output dtype to be"
+              " float32, got float64"
+          ),
+          gpu_msg=(
+              "Expected out tensor to have dtype float, but got double instead"
+          ),
+      ),
+      dict(
+          testcase_name="replication_pad2d_bwd_grad_input",
+          op=torch.ops.aten.replication_pad2d_backward.grad_input,
+          shape=(1, 1, 4, 4),
+          go_shape=(1, 1, 6, 6),
+          padding=(1, 1, 1, 1),
+          tpu_msg=(
+              "replication_pad2d_backward(): expected the output dtype to be"
+              " float32, got float64"
+          ),
+          gpu_msg="expected scalar type Float but found Double",
+      ),
+      dict(
+          testcase_name="replication_pad3d_bwd_grad_input",
+          op=torch.ops.aten.replication_pad3d_backward.grad_input,
+          shape=(1, 1, 4, 4, 4),
+          go_shape=(1, 1, 6, 6, 6),
+          padding=(1, 1, 1, 1, 1, 1),
+          tpu_msg=(
+              "replication_pad3d_backward(): expected the output dtype to be"
+              " float32, got float64"
+          ),
+          gpu_msg="expected scalar type Float but found Double",
+      ),
+  )
+  def test_pad_backward_grad_input_dtype_mismatch(
+      self, op, shape, go_shape, padding, tpu_msg, gpu_msg
+  ):
+    inp = torch.randn(shape, dtype=torch.float32, device=et.device())
+    grad_output = torch.randn(go_shape, dtype=torch.float32, device=et.device())
+    grad_input = torch.empty(0, dtype=torch.float64, device=et.device())
+    with et.assert_raises_message(RuntimeError, tpu=tpu_msg, gpu=gpu_msg):
+      op(grad_output, inp, padding, grad_input=grad_input)
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="reflection_pad2d_bwd",
+          op=torch.ops.aten.reflection_pad2d_backward,
+          shape=(1, 1, 4, 4),
+          go_shape=(1, 1, 6, 6),
+          padding=(1, 1, 1, 1),
+          tpu_msg=(
+              "reflection_pad2d_backward(): expected grad_output to have dtype"
+              " float32, got float64"
+          ),
+          gpu_msg="expected scalar type Float but found Double",
+      ),
+      dict(
+          testcase_name="replication_pad2d_bwd",
+          op=torch.ops.aten.replication_pad2d_backward,
+          shape=(1, 1, 4, 4),
+          go_shape=(1, 1, 6, 6),
+          padding=(1, 1, 1, 1),
+          tpu_msg=(
+              "replication_pad2d_backward(): expected grad_output to have dtype"
+              " float32, got float64"
+          ),
+          gpu_msg="expected scalar type Float but found Double",
+      ),
+  )
+  def test_pad_backward_grad_output_dtype_mismatch(
+      self, op, shape, go_shape, padding, tpu_msg, gpu_msg
+  ):
+    inp = torch.randn(shape, dtype=torch.float32, device=et.device())
+    grad_output = torch.randn(go_shape, dtype=torch.float64, device=et.device())
+    with et.assert_raises_message(RuntimeError, tpu=tpu_msg, gpu=gpu_msg):
+      op(grad_output, inp, padding)
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="reflection_pad1d_bwd_grad_input",
+          op=torch.ops.aten.reflection_pad1d_backward.grad_input,
+          shape=(1, 1, 4),
+          go_shape=(1, 1, 7),
+          padding=(1, 1),
+          tpu_msg=(
+              "reflection_pad1d_backward(): expected grad_output to have shape"
+              " [1, 1, 6], got [1, 1, 7]"
+          ),
+          gpu_msg="grad_output width unexpected. Expected: 6, Got: 7",
+      ),
+      dict(
+          testcase_name="replication_pad1d_bwd_grad_input",
+          op=torch.ops.aten.replication_pad1d_backward.grad_input,
+          shape=(1, 1, 4),
+          go_shape=(1, 1, 7),
+          padding=(1, 1),
+          tpu_msg=(
+              "replication_pad1d_backward(): expected grad_output to have shape"
+              " [1, 1, 6], got [1, 1, 7]"
+          ),
+          gpu_msg="grad_output width unexpected. Expected: 6, Got: 7",
+      ),
+  )
+  def test_pad_backward_grad_input_shape_mismatch(
+      self, op, shape, go_shape, padding, tpu_msg, gpu_msg
+  ):
+    inp = torch.randn(shape, dtype=torch.float32, device=et.device())
+    grad_output = torch.randn(go_shape, dtype=torch.float32, device=et.device())
+    grad_input = torch.empty(0, dtype=torch.float32, device=et.device())
+    with et.assert_raises_message(RuntimeError, tpu=tpu_msg, gpu=gpu_msg):
+      op(grad_output, inp, padding, grad_input=grad_input)
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="reflection_pad2d",
+          op=lambda x, out: torch.ops.aten.reflection_pad2d(x, (1, 1, 1)),
+          shape=(1, 1, 4, 4),
+          tpu_msg=(
+              "reflection_pad2d(): expected padding to have 4 elements, got 3"
+              " elements"
+          ),
+          gpu_msg="padding size is expected to be 4, but got: 3",
+      ),
+      dict(
+          testcase_name="reflection_pad1d_out",
+          op=lambda x, out: torch.ops.aten.reflection_pad1d.out(
+              x, (1, 1, 1), out=out
+          ),
+          shape=(1, 1, 4),
+          tpu_msg=(
+              "reflection_pad1d(): expected padding to have 2 elements, got 3"
+              " elements"
+          ),
+          gpu_msg="padding size is expected to be 2, but got: 3",
+      ),
+      dict(
+          testcase_name="replication_pad1d_out",
+          op=lambda x, out: torch.ops.aten.replication_pad1d.out(
+              x, (1, 1, 1), out=out
+          ),
+          shape=(1, 1, 4),
+          tpu_msg=(
+              "replication_pad1d(): expected padding to have 2 elements, got 3"
+              " elements"
+          ),
+          gpu_msg="padding size is expected to be 2, but got: 3",
+      ),
+      dict(
+          testcase_name="replication_pad2d_out",
+          op=lambda x, out: torch.ops.aten.replication_pad2d.out(
+              x, (1, 1, 1), out=out
+          ),
+          shape=(1, 1, 4, 4),
+          tpu_msg=(
+              "replication_pad2d(): expected padding to have 4 elements, got 3"
+              " elements"
+          ),
+          gpu_msg="padding size is expected to be 4, but got: 3",
+      ),
+  )
+  def test_pad_invalid_padding_length(self, op, shape, tpu_msg, gpu_msg):
+    x = torch.randn(shape, device=et.device())
+    out = torch.empty(0, device=et.device())
+    with et.assert_raises_message(RuntimeError, tpu=tpu_msg, gpu=gpu_msg):
+      op(x, out)
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="reflection_pad1d_out_cpu_out_batch_zero",
+          op=torch.ops.aten.reflection_pad1d.out,
+          x_on_cpu=False,
+          out_on_cpu=True,
+          tpu_msg="reflection_pad1d(): expected tensor to be on tpu, got cpu",
+          gpu_msg=(
+              "Expected all tensors to be on the same device, but got self is"
+              " on cuda:0, different from other tensors on cpu (when checking"
+              " argument in method wrapper_CUDA_reflection_pad1d_out_out)"
+          ),
+      ),
+      dict(
+          testcase_name="reflection_pad1d_out_cpu_input_batch_zero",
+          op=torch.ops.aten.reflection_pad1d.out,
+          x_on_cpu=True,
+          out_on_cpu=False,
+          tpu_msg="reflection_pad1d(): expected tensor to be on tpu, got cpu",
+          gpu_msg=(
+              "Expected all tensors to be on the same device, but got self is"
+              " on cpu, different from other tensors on cuda:0 (when checking"
+              " argument in method wrapper_CUDA_reflection_pad1d_out_out)"
+          ),
+      ),
+      dict(
+          testcase_name="replication_pad1d_out_cpu_out_batch_zero",
+          op=torch.ops.aten.replication_pad1d.out,
+          x_on_cpu=False,
+          out_on_cpu=True,
+          tpu_msg="replication_pad1d(): expected tensor to be on tpu, got cpu",
+          gpu_msg=(
+              "Expected all tensors to be on the same device, but got self is"
+              " on cuda:0, different from other tensors on cpu (when checking"
+              " argument in method wrapper_CUDA_replication_pad1d_out_out)"
+          ),
+      ),
+      dict(
+          testcase_name="replication_pad1d_out_cpu_input_batch_zero",
+          op=torch.ops.aten.replication_pad1d.out,
+          x_on_cpu=True,
+          out_on_cpu=False,
+          tpu_msg="replication_pad1d(): expected tensor to be on tpu, got cpu",
+          gpu_msg=(
+              "Expected all tensors to be on the same device, but got self is"
+              " on cpu, different from other tensors on cuda:0 (when checking"
+              " argument in method wrapper_CUDA_replication_pad1d_out_out)"
+          ),
+      ),
+  )
+  def test_pad_out_device_mismatch(
+      self, op, x_on_cpu, out_on_cpu, tpu_msg, gpu_msg
+  ):
+    x = torch.empty(
+        (0, 1, 4),
+        dtype=torch.float32,
+        device="cpu" if x_on_cpu else et.device(),
+    )
+    out = torch.empty(
+        (0, 1, 6),
+        dtype=torch.float32,
+        device="cpu" if out_on_cpu else et.device(),
+    )
+    with et.assert_raises_message(RuntimeError, tpu=tpu_msg, gpu=gpu_msg):
+      op(x, (1, 1), out=out)
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="reflection_pad2d_bwd_cpu_grad_output_batch_zero",
+          op=lambda go, x, gi: torch.ops.aten.reflection_pad2d_backward(
+              go, x, (1, 1, 1, 1)
+          ),
+          shape=(0, 1, 4, 4),
+          go_shape=(0, 1, 6, 6),
+          go_on_cpu=True,
+          x_on_cpu=False,
+          gi_on_cpu=False,
+          tpu_msg=(
+              "reflection_pad2d_backward(): expected tensor to be on tpu, got"
+              " cpu"
+          ),
+          gpu_msg=(
+              "Expected all tensors to be on the same device, but got self is"
+              " on cuda:0, different from other tensors on cpu (when checking"
+              " argument in method wrapper_CUDA__reflection_pad2d_backward)"
+          ),
+      ),
+      dict(
+          testcase_name="reflection_pad2d_bwd_cpu_self",
+          op=lambda go, x, gi: torch.ops.aten.reflection_pad2d_backward(
+              go, x, (1, 1, 1, 1)
+          ),
+          shape=(1, 1, 4, 4),
+          go_shape=(1, 1, 6, 6),
+          go_on_cpu=False,
+          x_on_cpu=True,
+          gi_on_cpu=False,
+          tpu_msg=(
+              "reflection_pad2d_backward(): expected tensor to be on tpu, got"
+              " cpu"
+          ),
+          gpu_msg=(
+              "Expected all tensors to be on the same device, but got self is"
+              " on cpu, different from other tensors on cuda:0 (when checking"
+              " argument in method wrapper_CUDA__reflection_pad2d_backward)"
+          ),
+      ),
+      dict(
+          testcase_name="replication_pad2d_bwd_cpu_grad_output_batch_zero",
+          op=lambda go, x, gi: torch.ops.aten.replication_pad2d_backward(
+              go, x, (1, 1, 1, 1)
+          ),
+          shape=(0, 1, 4, 4),
+          go_shape=(0, 1, 6, 6),
+          go_on_cpu=True,
+          x_on_cpu=False,
+          gi_on_cpu=False,
+          tpu_msg=(
+              "replication_pad2d_backward(): expected tensor to be on tpu, got"
+              " cpu"
+          ),
+          gpu_msg=(
+              "Expected all tensors to be on the same device, but got self is"
+              " on cuda:0, different from other tensors on cpu (when checking"
+              " argument in method wrapper_CUDA__replication_pad2d_backward)"
+          ),
+      ),
+      dict(
+          testcase_name="replication_pad2d_bwd_cpu_self",
+          op=lambda go, x, gi: torch.ops.aten.replication_pad2d_backward(
+              go, x, (1, 1, 1, 1)
+          ),
+          shape=(1, 1, 4, 4),
+          go_shape=(1, 1, 6, 6),
+          go_on_cpu=False,
+          x_on_cpu=True,
+          gi_on_cpu=False,
+          tpu_msg=(
+              "replication_pad2d_backward(): expected tensor to be on tpu, got"
+              " cpu"
+          ),
+          gpu_msg=(
+              "Expected all tensors to be on the same device, but got self is"
+              " on cpu, different from other tensors on cuda:0 (when checking"
+              " argument in method wrapper_CUDA__replication_pad2d_backward)"
+          ),
+      ),
+      dict(
+          testcase_name="reflection_pad1d_bwd_grad_input_cpu_out_batch_zero",
+          op=lambda go, x, gi: (
+              torch.ops.aten.reflection_pad1d_backward.grad_input(
+                  go, x, (1, 1), grad_input=gi
+              )
+          ),
+          shape=(0, 1, 4),
+          go_shape=(0, 1, 6),
+          go_on_cpu=False,
+          x_on_cpu=False,
+          gi_on_cpu=True,
+          tpu_msg=(
+              "reflection_pad1d_backward(): expected tensor to be on tpu, got"
+              " cpu"
+          ),
+          gpu_msg=(
+              "Expected all tensors to be on the same device, but got"
+              " grad_output is on cuda:0, different from other tensors on cpu"
+              " (when checking argument in method"
+              " wrapper_CUDA_reflection_pad1d_backward_out_grad_input)"
+          ),
+      ),
+      dict(
+          testcase_name="replication_pad1d_bwd_grad_input_cpu_out_batch_zero",
+          op=lambda go, x, gi: (
+              torch.ops.aten.replication_pad1d_backward.grad_input(
+                  go, x, (1, 1), grad_input=gi
+              )
+          ),
+          shape=(0, 1, 4),
+          go_shape=(0, 1, 6),
+          go_on_cpu=False,
+          x_on_cpu=False,
+          gi_on_cpu=True,
+          tpu_msg=(
+              "replication_pad1d_backward(): expected tensor to be on tpu, got"
+              " cpu"
+          ),
+          gpu_msg=(
+              "Expected all tensors to be on the same device, but got"
+              " grad_output is on cuda:0, different from other tensors on cpu"
+              " (when checking argument in method"
+              " wrapper_CUDA_replication_pad1d_backward_out_grad_input)"
+          ),
+      ),
+  )
+  def test_pad_backward_device_mismatch(
+      self,
+      op,
+      shape,
+      go_shape,
+      go_on_cpu,
+      x_on_cpu,
+      gi_on_cpu,
+      tpu_msg,
+      gpu_msg,
+  ):
+    inp = torch.empty(
+        shape,
+        dtype=torch.float32,
+        device="cpu" if x_on_cpu else et.device(),
+    )
+    grad_output = torch.empty(
+        go_shape,
+        dtype=torch.float32,
+        device="cpu" if go_on_cpu else et.device(),
+    )
+    grad_input = torch.empty(
+        shape,
+        dtype=torch.float32,
+        device="cpu" if gi_on_cpu else et.device(),
+    )
+    with et.assert_raises_message(RuntimeError, tpu=tpu_msg, gpu=gpu_msg):
+      op(grad_output, inp, grad_input)
 
   def test_scaled_dot_product_attention_no_backends(self):
     query = torch.randn(1, 1, 512, 128, device=et.device())
@@ -28594,7 +29315,7 @@ class OpsErrorCoverageTest(et.ErrorTestBase):
     grad_output = torch.randn(4, 4, device=et.device())
     with et.assert_raises_message(
         RuntimeError,
-        tpu="""reflection_pad2d_backward(): expected grad_output to have at least 3 dimensions, got 2""",
+        tpu="""reflection_pad2d_backward(): expected grad_output to have shape [1, 1, 6, 6], got [4, 4]""",
         gpu="""grad_output channel unexpected. Expected: 1, Got: 4""",
     ):
       torch.ops.aten.reflection_pad2d_backward(grad_output, inp, [1, 1, 1, 1])
@@ -28604,7 +29325,7 @@ class OpsErrorCoverageTest(et.ErrorTestBase):
     grad_output = torch.randn(1, 1, 6, 6, device=et.device())
     with et.assert_raises_message(
         RuntimeError,
-        tpu="""reflection_pad2d_backward(): expected grad_output height and width after removing padding to be > 0, got (4, -2)""",
+        tpu="""reflection_pad2d_backward(): expected padding size to be less than the corresponding input dimension size 4 at dimension 3, got (4, 4)""",
         gpu="""grad_output width unexpected. Expected: 12, Got: 6""",
     ):
       torch.ops.aten.reflection_pad2d_backward(grad_output, inp, [4, 4, 1, 1])
@@ -28614,7 +29335,7 @@ class OpsErrorCoverageTest(et.ErrorTestBase):
     grad_output = torch.randn(4, 4, device=et.device())
     with et.assert_raises_message(
         RuntimeError,
-        tpu="""replication_pad2d_backward(): expected grad_output to have at least 3 dimensions, got 2""",
+        tpu="""replication_pad2d_backward(): expected grad_output to have shape [1, 1, 6, 6], got [4, 4]""",
         gpu="""grad_output channel unexpected. Expected: 1, Got: 4""",
     ):
       torch.ops.aten.replication_pad2d_backward(grad_output, inp, [1, 1, 1, 1])
@@ -28624,7 +29345,7 @@ class OpsErrorCoverageTest(et.ErrorTestBase):
     grad_output = torch.randn(1, 1, 6, 6, device=et.device())
     with et.assert_raises_message(
         RuntimeError,
-        tpu="""replication_pad2d_backward(): expected padding to have 4 elements, got 2""",
+        tpu="""replication_pad2d_backward(): expected padding to have 4 elements, got 2 elements""",
         gpu="""padding size is expected to be 4, but got: 2""",
     ):
       torch.ops.aten.replication_pad2d_backward(grad_output, inp, [1, 1])
@@ -28634,7 +29355,7 @@ class OpsErrorCoverageTest(et.ErrorTestBase):
     grad_output = torch.randn(1, 1, 6, 6, device=et.device())
     with et.assert_raises_message(
         RuntimeError,
-        tpu="""replication_pad2d_backward(): expected grad_output height and width after removing padding to be > 0, got (4, -2)""",
+        tpu="""replication_pad2d_backward(): expected grad_output to have shape [1, 1, 6, 12], got [1, 1, 6, 6]""",
         gpu="""grad_output width unexpected. Expected: 12, Got: 6""",
     ):
       torch.ops.aten.replication_pad2d_backward(grad_output, inp, [4, 4, 1, 1])
@@ -28644,7 +29365,7 @@ class OpsErrorCoverageTest(et.ErrorTestBase):
     grad_output = torch.randn(4, 4, 4, device=et.device())
     with et.assert_raises_message(
         RuntimeError,
-        tpu="""replication_pad3d_backward(): expected grad_output to have at least 4 dimensions, got 3""",
+        tpu="""replication_pad3d_backward(): expected grad_output to have shape [1, 1, 6, 6, 6], got [4, 4, 4]""",
         gpu="""grad_output channel unexpected. Expected: 1, Got: 4""",
     ):
       torch.ops.aten.replication_pad3d_backward(
@@ -28656,7 +29377,7 @@ class OpsErrorCoverageTest(et.ErrorTestBase):
     grad_output = torch.randn(1, 1, 6, 6, 6, device=et.device())
     with et.assert_raises_message(
         RuntimeError,
-        tpu="""replication_pad3d_backward(): expected padding to have 6 elements, got 2""",
+        tpu="""replication_pad3d_backward(): expected padding to have 6 elements, got 2 elements""",
         gpu="""padding size is expected to be 6, but got: 2""",
     ):
       torch.ops.aten.replication_pad3d_backward(grad_output, inp, [1, 1])

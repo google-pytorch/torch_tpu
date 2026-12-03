@@ -224,9 +224,9 @@ csrc/ops/random/random_aten_kernels.cc: {total: 10, infeasible: 5}
 csrc/ops/reductions/reduction_utils.cc: {total: 5, infeasible: 0}
 csrc/ops/reductions/std_aten_kernels.cc: {total: 1, infeasible: 0}
 csrc/ops/reductions/var_aten_kernels.cc: {total: 1, infeasible: 0}
-csrc/ops/reflection_pad/reflection_pad_aten_kernels.cc: {total: 6, infeasible: 1}
+csrc/ops/reflection_pad/reflection_pad_aten_kernels.cc: {total: 7, infeasible: 0}
 csrc/ops/repeat_interleave/repeat_interleave_aten_kernels.cc: {total: 12, infeasible: 0}
-csrc/ops/replication_pad/replication_pad_aten_kernels.cc: {total: 10, infeasible: 1}
+csrc/ops/replication_pad/replication_pad_aten_kernels.cc: {total: 6, infeasible: 0}
 csrc/ops/resize/resize_aten_kernels.cc: {total: 1, infeasible: 0}
 csrc/ops/rms_norm/rms_norm.cc: {total: 3, infeasible: 3}
 csrc/ops/rms_norm/rms_norm_aten_kernels.cc: {total: 15, infeasible: 3}
