@@ -2320,6 +2320,10 @@ class DynamicLinalgTest(seed_test_utils.RepeatableTest):
       # in backward with multiple bounded dimensions.
       ("adjoint", True),
   )
+  @utils.skip_if_msan(
+      "CPU torch.linalg.lu_factor triggers an MSAN false positive in"
+      " uninstrumented Fortran LAPACK (sgetrf_)."
+  )
   def test_linalg_lu_solve_batched_dynamic_forward_and_backward(
       self, adjoint: bool
   ):
