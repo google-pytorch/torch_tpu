@@ -67,8 +67,10 @@ You MUST manually evaluate the following gates.
     test rules in `BUILD` files or CI job configs in `.bazelrc`, verify
     compliance with
     [tt-write-tests](../tt-write-tests/SKILL.md#ci-jobs--build-test-configuration).
-*   **Test Quality & Doubles**: When the pull request adds or modifies tests,
-    flag mock overuse and literal-mirroring change-detector tests per
+*   **Test Quality & Doubles**: When the pull request adds or modifies tests
+    (Python or C++), flag mock overuse, interaction-only assertions (call counts
+    or captured arguments, including in hand-written fakes), and
+    literal-mirroring change-detector tests per
     [tt-write-tests](../tt-write-tests/SKILL.md#test-doubles).
 
 ### 3. C++ Nuance Review

@@ -3,12 +3,12 @@ name: tt-write-tests
 description: >-
   Provides guidance and patterns for testing in TorchTPU and configuring test
   targets in BUILD and BUILD.bazel files. Use when applying Test-Driven
-  Development (TDD) principles, writing unit tests in ops_unit_test.py or CI
-  tools under ci/tools/, testing error conditions in errors_test.py or
-  tpu_errors_test.py, verifying bounded dynamism in dynamism_test.py, adding or
-  modifying test rules in BUILD or BUILD.bazel files, choosing which CI jobs run
-  a test or its test tags/parameters, or choosing test doubles (fakes vs mocks,
-  mock.patch).
+  Development (TDD) principles, writing Python or C++ unit tests (e.g.
+  ops_unit_test.py, csrc/**/*_test.cc, or CI tools under ci/tools/), testing
+  error conditions in errors_test.py or tpu_errors_test.py, verifying bounded
+  dynamism in dynamism_test.py, adding or modifying test rules in BUILD or
+  BUILD.bazel files, choosing which CI jobs run a test or its test
+  tags/parameters, or choosing test doubles (fakes vs mocks, mock.patch).
 ---
 
 # TorchTPU Testing
@@ -100,9 +100,14 @@ Per
 *   **Preference order**: real implementation > fake > stub > mock.
 *   **Mock only true external boundaries** (network/GitHub, Cloud Storage, RPCs,
     wall clock), and prefer a stateful fake there over call-recording mocks.
-*   **Assert observable results**: every test must check a returned value or
-    resulting state. `assert_called*` / `call_args` checks alone are not
-    sufficient, and never assert a mocked return value back.
+*   **Assert observable results**: every test must check a value returned by, or
+    state left behind by, the code under test. Interaction checks alone are not
+    sufficient in any language: `assert_called*` / `call_args` in Python,
+    `EXPECT_CALL` in C++, and call counters or captured arguments in a
+    hand-written fake all count. Have the fake return an identifiable result
+    (e.g. a fake loaded executable that records the bytes it was loaded from)
+    and assert on what the code under test returns. Never assert a mocked return
+    value back.
 *   **Never stub the logic under test** (e.g. `mock.patch` of the functions
     being tested). Swapping a module-level seam (a root-path constant, or a
     boundary dependency such as `subprocess.run`) for a real temp resource or a

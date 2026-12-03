@@ -114,6 +114,10 @@ directory layout check). In addition, follow these conventions:
     dependencies, each python build rule should have only one `.py` source file,
     and each C++ build rule should have at most one `srcs` file and at most one
     `hdrs` file.
+*   **Tests & Test Targets**: When writing or modifying any test (Python or C++,
+    including test doubles) or test rules in `BUILD` / `BUILD.bazel` files, you
+    **MUST** read and follow
+    [`tt-write-tests`](.agents/skills/tt-write-tests/SKILL.md).
 *   **No `sys.path` Manipulation**: Avoid manipulating `sys.path` or adding
     `try ... except ImportError` fallback shims in Python scripts and tests.
 
