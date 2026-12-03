@@ -606,15 +606,26 @@ at::Tensor& AtenEmbeddingRenorm_(at::Tensor& self, const at::Tensor& indices,
                        error::kInvalidArgument)
             << "expected floating point or complex, got "
             << ToString(self.scalar_type());
+        TT_THROW_IF_ERROR(ValidateNotLowPrecisionFloat(self));
+        TT_CHECK_THROW(self.dim() == 2, error::kInvalidArgument)
+            << "expected self to be 2D, got " << self.dim() << "D";
+        TT_CHECK_THROW(indices.scalar_type() == at::kLong ||
+                           indices.scalar_type() == at::kInt,
+                       error::kInvalidArgument)
+            << "expected indices to be int64 or int32, got "
+            << ToString(indices.scalar_type());
         // Matches PyTorch CPU self[idx] select (IndexError).
         TT_CHECK_THROW(self.size(0) > 0 || indices.numel() == 0,
                        error::kIndexError)
             << "index is out of bounds for dimension with size 0";
+        TT_THROW_IF_ERROR(ValidateStaticShape(self, "self"));
+        TT_THROW_IF_ERROR(ValidateStaticShape(indices, "indices"));
 
-        Dimensions out_dims = CopyIntVector(indices.sizes());
-        out_dims.push_back(self.size(1));
+        if (indices.numel() == 0 || self.size(1) == 0) {
+          return self;
+        }
 
-        TT_ASSIGN_OR_THROW(auto elem_type,
+        TT_ASSIGN_OR_THROW(const auto elem_type,
                            ConvertTo<mlir::ElementType>(self.scalar_type()));
 
         auto builder_fn = [max_norm,
@@ -623,14 +634,11 @@ at::Tensor& AtenEmbeddingRenorm_(at::Tensor& self, const at::Tensor& indices,
                                           norm_type);
         };
 
-        TT_ASSIGN_OR_THROW(
-            auto renorm_rows,
-            (DispatchOp<2, 1>(builder_fn, {self, indices},
-                              {.out_dtype = elem_type,
-                               .out_dims = out_dims,
-                               .op_param_cache_keys = std::move(pk)})));
-
-        self.index_put_({indices}, MakeTensor(std::move(renorm_rows)));
+        TT_THROW_IF_ERROR(
+            DispatchOpOut<2>(builder_fn, {self, indices}, self,
+                             {.out_dtype = elem_type,
+                              .out_dims = self.sizes(),
+                              .op_param_cache_keys = std::move(pk)}));
         return self;
       });
 }

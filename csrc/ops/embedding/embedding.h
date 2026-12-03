@@ -60,6 +60,8 @@ BuildEmbeddingSparseBackwardNoPadShlo(mlir::MlirOp grad_output,
 absl::StatusOr<std::array<mlir::MlirOp, 3>> BuildEmbeddingSparseBackwardPadShlo(
     mlir::MlirOp grad_output, mlir::MlirOp indices, int64_t padding_idx);
 
+// Lowers embedding_renorm_ to wrapped gather, norm scaling, and scatter into
+// `weight`.
 absl::StatusOr<mlir::MlirOp> BuildEmbeddingRenormShlo(mlir::MlirOp weight,
                                                       mlir::MlirOp indices,
                                                       double max_norm,

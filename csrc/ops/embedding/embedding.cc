@@ -80,23 +80,50 @@ enum class HasWindow {
   kYes,
 };
 
-mlir::MlirOp BuildSimpleScatter(mlir::MlirBuilder& builder,
-                                mlir::MlirOp operand, mlir::MlirOp indices,
-                                mlir::MlirOp updates, HasWindow has_window) {
+enum class ScatterCombiner {
+  kAdd,
+  kReplace,
+};
+
+mlir::MlirOp BuildSimpleScatter(
+    mlir::MlirBuilder& builder, mlir::MlirOp operand, mlir::MlirOp indices,
+    mlir::MlirOp updates, const HasWindow has_window,
+    const ScatterCombiner combiner = ScatterCombiner::kAdd) {
+  const mlir::Type elem_type = GetTensorTypeOrDie(updates).getElementType();
+  if (const auto complex_type = llvm::dyn_cast<mlir::ComplexType>(elem_type);
+      complex_type && complex_type.getElementType().isF64()) {
+    // libtpu < 0.0.52 aborts in XPrecisionRewriter::HandleScatter on 128-bit
+    // complex<f64> scatter output shapes; scatter real and imaginary f64
+    // components separately instead.
+    mlir::MlirOp real_scattered = BuildSimpleScatter(
+        builder, mlir::stablehlo::Real(operand), indices,
+        mlir::stablehlo::Real(updates), has_window, combiner);
+    mlir::MlirOp imag_scattered = BuildSimpleScatter(
+        builder, mlir::stablehlo::Imag(operand), indices,
+        mlir::stablehlo::Imag(updates), has_window, combiner);
+    return mlir::stablehlo::Complex(real_scattered, imag_scattered);
+  }
   llvm::SmallVector<int64_t, 1> update_window_dims;
   if (has_window == HasWindow::kYes) {
     for (int64_t i = 1; i < GetTensorTypeOrDie(operand).getRank(); ++i) {
       update_window_dims.push_back(i);
     }
   }
-  auto scatter_dims = mlir::stablehlo::ScatterDimensionNumbersAttr::get(
+  const auto scatter_dims = mlir::stablehlo::ScatterDimensionNumbersAttr::get(
       &builder.getContext(), update_window_dims, /*inserted_window_dims=*/{0},
       /*input_batching_dims=*/{}, /*scatter_indices_batching_dims=*/{},
       /*scatter_dims_to_operand_dims=*/{0}, /*index_vector_dim=*/1);
-  auto body = [elem_type = GetTensorTypeOrDie(updates).getElementType()](
-                  mlir::RegionBuilder& rb) {
-    mlir::stablehlo::buildReduceBody<mlir::stablehlo::AddOp>(
-        elem_type, rb.getRegion(), rb.getOpBuilder());
+  auto body = [elem_type, combiner](mlir::RegionBuilder& rb) {
+    if (combiner == ScatterCombiner::kAdd) {
+      mlir::stablehlo::buildReduceBody<mlir::stablehlo::AddOp>(
+          elem_type, rb.getRegion(), rb.getOpBuilder());
+    } else {
+      const mlir::RankedTensorType block_type =
+          mlir::RankedTensorType::get({}, elem_type);
+      mlir::Argument(rb, block_type);
+      mlir::MlirOp update_value = mlir::Argument(rb, block_type);
+      mlir::stablehlo::Return(rb, {update_value});
+    }
   };
   return mlir::stablehlo::Scatter({operand}, indices, {updates}, body,
                                   scatter_dims)[0];
@@ -285,7 +312,8 @@ absl::StatusOr<mlir::MlirOp> BuildRenormRow(mlir::MlirBuilder& builder,
 
   mlir::MlirOp mult_bcst = safe_multiplier;
   if (llvm::isa<mlir::ComplexType>(elem_type)) {
-    mult_bcst = mlir::stablehlo::ConvertElementType(safe_multiplier, elem_type);
+    TT_ASSIGN_OR_RETURN(
+        mult_bcst, ComplexSafeConvertElementType(safe_multiplier, elem_dtype));
   }
 
   TT_ASSIGN_OR_RETURN(mult_bcst, BroadcastIfNeeded(mult_bcst, acc_row));
@@ -963,25 +991,38 @@ absl::StatusOr<mlir::MlirOp> BuildEmbeddingRenormShlo(mlir::MlirOp weight,
                                                       mlir::MlirOp indices,
                                                       double max_norm,
                                                       double norm_type) {
-  const auto wt = GetTensorTypeOrDie(weight);
-  const int64_t ed = wt.getDimSize(1);
-  const auto it = GetTensorTypeOrDie(indices);
-  if (it.getRank() == 0) {
-    // DynamicSlice requires all start indices to have the same element type,
-    // and `indices` may be int32 or int64.
-    mlir::MlirOp z =
-        MakeScalarConstant(weight.getBuilder(), 0, it.getElementType());
-    mlir::MlirOp st[] = {indices, z};
-    int64_t sz[] = {1, ed};
-    TT_ASSIGN_OR_RETURN(
-        auto row, BuildRenormRow(weight.getBuilder(),
-                                 mlir::stablehlo::DynamicSlice(weight, st, sz),
-                                 max_norm, norm_type));
-    return mlir::stablehlo::Reshape(row, {ed});
+  mlir::MlirBuilder& builder = weight.getBuilder();
+  const mlir::RankedTensorType wt = GetTensorTypeOrDie(weight);
+  const int64_t num_weights = wt.getDimSize(0);
+  mlir::RankedTensorType it = GetTensorTypeOrDie(indices);
+  // Widen int32 indices to i64 when num_weights does not fit in int32.
+  if (it.getElementType().isInteger(32) &&
+      num_weights > std::numeric_limits<int32_t>::max()) {
+    indices = mlir::stablehlo::ConvertElementType(
+        indices, builder.getOpBuilder().getI64Type());
+    it = GetTensorTypeOrDie(indices);
   }
-  TT_ASSIGN_OR_RETURN(
-      auto rs, BuildEmbeddingGather(weight.getBuilder(), weight, indices));
-  return BuildRenormRow(weight.getBuilder(), rs, max_norm, norm_type);
+
+  // Wrap negative indices in [-num_weights, -1] once so gather and scatter
+  // index the same row (StableHLO gather clamps negative indices to 0).
+  mlir::MlirOp zero = MakeConstantLike(indices, 0);
+  mlir::MlirOp num_weights_const = MakeConstantLike(indices, num_weights);
+  mlir::MlirOp is_neg = mlir::stablehlo::Compare(
+      indices, zero, mlir::stablehlo::ComparisonDirection::LT);
+  mlir::MlirOp add_weights = mlir::stablehlo::Add(indices, num_weights_const);
+  mlir::MlirOp wrapped = mlir::stablehlo::Select(is_neg, add_weights, indices);
+
+  const int64_t num_indices = it.getNumElements();
+  mlir::MlirOp flat_wrapped = mlir::stablehlo::Reshape(wrapped, {num_indices});
+  TT_ASSIGN_OR_RETURN(mlir::MlirOp rows,
+                      BuildEmbeddingGather(builder, weight, flat_wrapped));
+  TT_ASSIGN_OR_RETURN(mlir::MlirOp renorm_rows,
+                      BuildRenormRow(builder, rows, max_norm, norm_type));
+
+  mlir::MlirOp scatter_indices =
+      mlir::stablehlo::Reshape(flat_wrapped, {num_indices, 1});
+  return BuildSimpleScatter(builder, weight, scatter_indices, renorm_rows,
+                            HasWindow::kYes, ScatterCombiner::kReplace);
 }
 
 namespace {

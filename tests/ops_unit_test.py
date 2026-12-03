@@ -13508,15 +13508,18 @@ class OpsUnitTest(TorchTpuVsCpuTestBase):
     self.assert_close_tpu_vs_cpu(fn)
 
   @parameterized.named_parameters(
-      ("nonempty_weight_empty_idx", 4),
-      ("zero_row_weight_empty_idx", 0),
+      ("nonempty_weight_empty_idx", 4, 8, []),
+      ("zero_row_weight_empty_idx", 0, 8, []),
+      ("zero_width_weight_negative_idx", 5, 0, [-1, 0]),
   )
-  def test_embedding_renorm_empty_tensors(self, num_embeddings):
-    weight_cpu = torch.randn(num_embeddings, 8, dtype=torch.float32)
+  def test_embedding_renorm_empty_tensors(
+      self, num_embeddings, embedding_dim, indices_list
+  ):
+    weight_cpu = torch.randn(num_embeddings, embedding_dim, dtype=torch.float32)
 
     def fn(device):
       weight = to(weight_cpu.clone(), device=device)
-      indices = torch.empty((0,), dtype=torch.long, device=device)
+      indices = torch.tensor(indices_list, dtype=torch.long, device=device)
       torch.embedding_renorm_(weight, indices, max_norm=1.0, norm_type=2.0)
       return weight
 
@@ -13525,12 +13528,20 @@ class OpsUnitTest(TorchTpuVsCpuTestBase):
   @parameterized.named_parameters(
       ("0d_int32", 1, torch.int32),
       ("0d_int64", 1, torch.int64),
+      ("0d_negative_int32", -1, torch.int32),
+      ("0d_negative_int64", -1, torch.int64),
       ("1d_int32", [1], torch.int32),
       ("1d_int64", [1], torch.int64),
+      ("1d_negative_int32", [-1, -2], torch.int32),
+      ("1d_negative_int64", [-1, -2], torch.int64),
       ("1d_duplicates_int32", [3, 0, 3, 0], torch.int32),
       ("1d_duplicates_int64", [3, 0, 3, 0], torch.int64),
+      ("1d_neg_pos_duplicates_int32", [-1, 3, -3, 1], torch.int32),
+      ("1d_neg_pos_duplicates_int64", [-1, 3, -3, 1], torch.int64),
       ("2d_int32", [[0, 2], [3, 2]], torch.int32),
       ("2d_int64", [[0, 2], [3, 2]], torch.int64),
+      ("2d_negative_int32", [[-1, 2], [-3, -2]], torch.int32),
+      ("2d_negative_int64", [[-1, 2], [-3, -2]], torch.int64),
   )
   def test_embedding_renorm_indices(self, indices, index_dtype):
     """Tests embedding_renorm_ across index ranks and index dtypes."""
@@ -13549,6 +13560,78 @@ class OpsUnitTest(TorchTpuVsCpuTestBase):
       torch.ops.aten.embedding_renorm_(
           weight,
           torch.tensor(indices, dtype=index_dtype, device=device),
+          max_norm=0.5,
+          norm_type=2.0,
+      )
+      return weight
+
+    self.assert_close_tpu_vs_cpu(fn)
+
+  @parameterized.named_parameters(
+      ("min_neg_int32", [-4], torch.int32),
+      ("min_neg_int64", [-4], torch.int64),
+      ("min_neg_dup_int32", [-4, 0], torch.int32),
+      ("min_neg_dup_int64", [-4, 0], torch.int64),
+  )
+  def test_embedding_renorm_min_negative_index(self, indices, index_dtype):
+    def fn(device):
+      # Row 0 exceeds max_norm so -num_weights (-4) genuinely changes row 0.
+      weight = torch.tensor(
+          [
+              [3.0, 0.0, 4.0],
+              [0.1, 0.2, 0.2],
+              [1.0, 1.0, 1.0],
+              [0.5, 2.0, 1.0],
+          ],
+          device=device,
+      )
+      torch.ops.aten.embedding_renorm_(
+          weight,
+          torch.tensor(indices, dtype=index_dtype, device=device),
+          max_norm=0.5,
+          norm_type=2.0,
+      )
+      return weight
+
+    self.assert_close_tpu_vs_cpu(fn)
+
+  def test_embedding_renorm_non_contiguous_weight_negative_indices(self):
+    def fn(device):
+      base = torch.tensor(
+          [
+              [0.1, 0.2, 0.2, 9.0],
+              [1.0, 1.0, 1.0, 9.0],
+              [3.0, 0.0, 4.0, 9.0],
+              [0.5, 2.0, 1.0, 9.0],
+          ],
+          device=device,
+      )
+      view = base[:, :3]
+      torch.embedding_renorm_(
+          view,
+          torch.tensor([-1, -2], dtype=torch.int64, device=device),
+          max_norm=0.5,
+          norm_type=2.0,
+      )
+      return base
+
+    self.assert_close_tpu_vs_cpu(fn)
+
+  def test_embedding_renorm_complex128_negative_indices(self):
+    def fn(device):
+      weight = torch.tensor(
+          [
+              [0.1 + 0.1j, 0.1 + 0.0j, 0.1 - 0.1j],
+              [1.0 + 2.0j, 1.0 - 1.0j, 0.5 + 0.5j],
+              [3.0 - 1.0j, 0.0 + 2.0j, 4.0 + 0.5j],
+              [0.5 + 1.5j, 2.0 - 0.5j, 1.0 + 1.0j],
+          ],
+          dtype=torch.complex128,
+          device=device,
+      )
+      torch.embedding_renorm_(
+          weight,
+          torch.tensor([-1, -3], dtype=torch.int32, device=device),
           max_norm=0.5,
           norm_type=2.0,
       )
@@ -27390,6 +27473,28 @@ class OpsGradUnitTest(TorchTpuVsCpuTestBase):
 
       self.assert_close_tpu_vs_cpu(test_zero_feat_fn)
 
+  def test_conv2d_backward_frees_grad_input(self):
+    # `x` and its gradient are 32 MiB each, the gradients of the weight and the
+    # bias are 36 KiB and 64 bytes.
+    _assert_backward_frees_grad_input(
+        self,
+        (8, 64, 128, 128),
+        ((16, 64, 3, 3), (16,)),
+        lambda x, w, b: torch.nn.functional.conv2d(x, w, b, padding=1),
+    )
+
+  @parameterized.named_parameters(
+      ("with_bias", ((3, 4, 3, 3), (3,))),
+      ("without_bias", ((3, 4, 3, 3),)),
+  )
+  def test_conv2d_backward_of_each_requires_grad_subset(self, param_shapes):
+    _assert_backward_of_each_requires_grad_subset(
+        self,
+        (2, 4, 6, 6),
+        param_shapes,
+        lambda x, *params: torch.nn.functional.conv2d(x, *params, padding=1),
+    )
+
   @parameterized.product(
       stride=[2],
       padding=[1],
@@ -32448,6 +32553,59 @@ class OpsGradUnitTest(TorchTpuVsCpuTestBase):
         )
     )
 
+    # Real-to-complex and complex-to-real/bool src conversions
+    for self_dtype, src_tensor in (
+        (torch.complex64, torch.arange(12, dtype=torch.float32).reshape(2, 6)),
+        (torch.complex64, torch.arange(12, dtype=torch.int32).reshape(2, 6)),
+        (torch.complex128, torch.arange(12, dtype=torch.float64).reshape(2, 6)),
+        (
+            torch.float32,
+            torch.complex(
+                torch.arange(12, dtype=torch.float32).reshape(2, 6),
+                torch.ones(2, 6, dtype=torch.float32),
+            ),
+        ),
+        (
+            torch.int32,
+            torch.complex(
+                torch.arange(12, dtype=torch.float32).reshape(2, 6),
+                torch.ones(2, 6, dtype=torch.float32),
+            ),
+        ),
+        (
+            torch.bool,
+            torch.tensor(
+                [
+                    [0.0 + 0.0j, 0.0 + 1.0j, 2.0 + 0.0j, 0.0 - 3.0j, 0.0, 1.0],
+                    [0.0 + 2.0j, 0.0 + 0.0j, -1.0 + 0.0j, 0.0, 0.0 + 5.0j, 0.0],
+                ],
+                dtype=torch.complex64,
+            ),
+        ),
+    ):
+      with self.subTest(self_dtype=self_dtype, src_dtype=src_tensor.dtype):
+        t_conv = torch.zeros(4, 6, dtype=self_dtype)
+        self.assert_close_tpu_vs_cpu(
+            lambda device, t=t_conv, src=src_tensor: torch.slice_scatter(
+                to(t, device=device),
+                to(src, device=device),
+                dim=0,
+                start=1,
+                end=3,
+                step=1,
+            )
+        )
+        self.assert_close_tpu_vs_cpu(
+            lambda device, t=t_conv, src=src_tensor: torch.slice_scatter(
+                to(t, device=device),
+                to(src, device=device),
+                dim=0,
+                start=0,
+                end=4,
+                step=2,
+            )
+        )
+
   def test_select_scatter(self):
     # Fast-path: total_len == 1
     t_len1 = torch.randn(3, 1, 4)
@@ -32539,6 +32697,56 @@ class OpsGradUnitTest(TorchTpuVsCpuTestBase):
             to(src, device=device),
             dim=0,
             index=1,
+        )
+    )
+
+    # Real-to-complex and complex-to-real/bool src conversions
+    for self_dtype, src_tensor in (
+        (torch.complex64, torch.arange(6, dtype=torch.float32)),
+        (torch.complex64, torch.arange(6, dtype=torch.int32)),
+        (torch.complex128, torch.arange(6, dtype=torch.float64)),
+        (
+            torch.float32,
+            torch.complex(
+                torch.arange(6, dtype=torch.float32),
+                torch.ones(6, dtype=torch.float32),
+            ),
+        ),
+        (
+            torch.int32,
+            torch.complex(
+                torch.arange(6, dtype=torch.float32),
+                torch.ones(6, dtype=torch.float32),
+            ),
+        ),
+        (
+            torch.bool,
+            torch.tensor(
+                [0.0 + 0.0j, 0.0 + 1.0j, 2.0 + 0.0j, 0.0 - 3.0j, 0.0, 1.0],
+                dtype=torch.complex64,
+            ),
+        ),
+    ):
+      with self.subTest(self_dtype=self_dtype, src_dtype=src_tensor.dtype):
+        t_conv = torch.zeros(4, 6, dtype=self_dtype)
+        self.assert_close_tpu_vs_cpu(
+            lambda device, t=t_conv, src=src_tensor: torch.select_scatter(
+                to(t, device=device),
+                to(src, device=device),
+                dim=0,
+                index=1,
+            )
+        )
+
+    # Empty self with complex64 src into float32 self matches CPU copy_ rules.
+    t_empty_f32 = torch.zeros(0, 3, dtype=torch.float32)
+    src_empty_c64 = torch.zeros(0, dtype=torch.complex64)
+    self.assert_close_tpu_vs_cpu(
+        lambda device, t=t_empty_f32, src=src_empty_c64: torch.select_scatter(
+            to(t, device=device),
+            to(src, device=device),
+            dim=1,
+            index=0,
         )
     )
 
@@ -32637,6 +32845,17 @@ class OpsGradUnitTest(TorchTpuVsCpuTestBase):
 
     self.assert_close_tpu_vs_cpu(run_slice_inplace)
 
+    # Partial aliasing overlap between self and out (allowed in PyTorch).
+    def run_slice_partial_overlap(device):
+      base = torch.arange(18.0, device=device).reshape(6, 3)
+      src_val = torch.full((2, 3), 99.0, device=device)
+      torch.ops.aten.slice_scatter.out(
+          base[:4], src_val, dim=0, start=1, end=3, step=1, out=base[2:]
+      )
+      return base
+
+    self.assert_close_tpu_vs_cpu(run_slice_partial_overlap)
+
   def test_select_scatter_out(self):
     # Functional equivalence vs CPU with preallocated out
     t = torch.randn(3, 5, 4)
@@ -32719,6 +32938,17 @@ class OpsGradUnitTest(TorchTpuVsCpuTestBase):
       return res
 
     self.assert_close_tpu_vs_cpu(run_select_inplace)
+
+    # Partial aliasing overlap between self and out (allowed in PyTorch).
+    def run_select_partial_overlap(device):
+      base = torch.arange(18.0, device=device).reshape(6, 3)
+      src_val = torch.full((3,), 99.0, device=device)
+      torch.ops.aten.select_scatter.out(
+          base[:4], src_val, dim=0, index=1, out=base[2:]
+      )
+      return base
+
+    self.assert_close_tpu_vs_cpu(run_select_partial_overlap)
 
   @parameterized.product(
       layout=[

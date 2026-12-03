@@ -126,7 +126,7 @@ csrc/ops/dynamic/pad_real_to_static/pad_real_to_static.cc: {total: 5, infeasible
 csrc/ops/dynamic/set_dimension_logical_size/set_dimension_logical_size.cc: {total: 2, infeasible: 0}
 csrc/ops/einsum/einsum_aten_kernels.cc: {total: 19, infeasible: 0}
 csrc/ops/elu/elu_aten_kernels.cc: {total: 5, infeasible: 0}
-csrc/ops/embedding/embedding_aten_kernels.cc: {total: 22, infeasible: 0}
+csrc/ops/embedding/embedding_aten_kernels.cc: {total: 24, infeasible: 0}
 csrc/ops/experimental/collectives/collectives_aten_kernels.cc: {total: 6, infeasible: 0}
 csrc/ops/experimental/ragged_all_to_all/ragged_all_to_all_aten_kernels.cc: {total: 8, infeasible: 3}
 csrc/ops/experimental/ragged_dot/ragged_dot_aten_kernels.cc: {total: 9, infeasible: 0}
@@ -254,7 +254,7 @@ csrc/ops/shrink/shrink_aten_kernels.cc: {total: 4, infeasible: 0}
 csrc/ops/sigmoid/sigmoid_aten_kernels.cc: {total: 3, infeasible: 0}
 csrc/ops/silu/silu_aten_kernels.cc: {total: 3, infeasible: 0}
 csrc/ops/slice_backward/slice_backward_aten_kernels.cc: {total: 6, infeasible: 0}
-csrc/ops/slice_scatter/slice_scatter_aten_kernels.cc: {total: 7, infeasible: 0}
+csrc/ops/slice_scatter/slice_scatter_aten_kernels.cc: {total: 9, infeasible: 0}
 csrc/ops/softmax/_masked_softmax_aten_kernels.cc: {total: 11, infeasible: 0}
 csrc/ops/softmax/softmax.cc: {total: 2, infeasible: 2}
 csrc/ops/softmax/softmax_aten_kernels.cc: {total: 3, infeasible: 0}
