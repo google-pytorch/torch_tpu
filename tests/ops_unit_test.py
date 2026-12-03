@@ -19728,6 +19728,41 @@ class OpsUnitTest(TorchTpuVsCpuTestBase):
     self.assert_close(golden_result=expected, torch_tpu_result=actual)
     self.assertEqual(torch.signbit(actual), torch.signbit(expected))
 
+  @parameterized.product(
+      dtype=[torch.float32, torch.float64, torch.bfloat16, torch.float16],
+      use_compiled=[False, True],
+  )
+  def test_sign_sgn_nan_and_signed_zero(self, dtype, use_compiled):
+    """Tests sign and sgn of NaN, -0.0 and subnormals against CPU."""
+
+    def signs(x):
+      return torch.sign(x), torch.sgn(x)
+
+    kernel = (
+        torch.compile(signs, backend="tpu", fullgraph=True, dynamic=False)
+        if use_compiled
+        else signs
+    )
+    values = [
+        float("nan"),
+        -float("nan"),
+        -0.0,
+        0.0,
+        1.5,
+        -2.0,
+        float("inf"),
+        float("-inf"),
+    ]
+    # TPU flushes bfloat16 subnormals to zero before any op runs, and float64
+    # is emulated.
+    if dtype in (torch.float32, torch.float16):
+      subnormal = torch.finfo(dtype).smallest_normal / 2
+      values += [subnormal, -subnormal]
+    x = torch.tensor(values, dtype=dtype)
+    for actual, expected in zip(kernel(x.to("tpu")), signs(x), strict=True):
+      self.assertEqual(actual.cpu(), expected)
+      self.assertEqual(torch.signbit(actual.cpu()), torch.signbit(expected))
+
   @parameterized.named_parameters(
       ("div_out", lambda a, b, out: torch.div(a, b, out=out), [2, 2], [2]),
       (
@@ -23415,6 +23450,19 @@ class OpsGradUnitTest(TorchTpuVsCpuTestBase):
     expected = torch.tensor([True, True, True, False, False, False])
     self.assertEqual(torch.signbit(t), expected)
     self.assertEqual(torch.signbit(t_tpu).cpu(), expected)
+
+  def test_abs_backward_nan_input_masked_out(self):
+    """Tests that a NaN input masked out after abs gets a zero gradient."""
+    x_value = torch.tensor([float("nan"), 1.5, -2.0])
+    mask_value = torch.tensor([False, True, True])
+
+    def compute(device):
+      x = to(x_value, device).clone().requires_grad_(True)
+      mask = to(mask_value, device)
+      torch.where(mask, x.abs(), torch.zeros_like(x)).sum().backward()
+      return x.grad
+
+    self.assert_close_tpu_vs_cpu(compute)
 
   def test_embedding_dense_backward_scale_grad_true_padding_idx_neg_1(self):
     self._embedding_dense_backward(scale_grad_by_freq=True, padding_idx=-1)

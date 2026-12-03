@@ -422,6 +422,29 @@ absl::StatusOr<mlir::MlirOp> BuildSgnShlo(mlir::MlirOp input) {
     return mlir::stablehlo::Select(is_zero, zero_complex, div_res);
   }
 
+  if (dtype == c10::kFloat || dtype == c10::kDouble || dtype == c10::kHalf ||
+      dtype == c10::kBFloat16) {
+    // PyTorch computes the sign of a float as (0 < x) - (x < 0), which is 0
+    // for NaN and 0.0 for -0.0; stablehlo::Sign returns NaN and -0.0 there.
+    // GetNonzeroMask and the TOTALORDER compare test the bits, because TPU
+    // float compares flush f32 subnormals to zero.
+    mlir::MlirOp zero = MakeConstantLike(input, 0.0);
+    mlir::MlirOp one = MakeConstantLike(input, 1.0);
+    mlir::MlirOp minus_one = MakeConstantLike(input, -1.0);
+    // `x == x` is false only for NaN.
+    mlir::MlirOp is_number = mlir::stablehlo::Compare(
+        input, input, mlir::stablehlo::ComparisonDirection::EQ);
+    mlir::MlirOp is_nonzero = GetNonzeroMask(input);
+    mlir::MlirOp is_nonzero_number =
+        mlir::stablehlo::And(is_number, is_nonzero);
+    mlir::MlirOp is_negative = mlir::stablehlo::Compare(
+        input, zero, mlir::stablehlo::ComparisonDirection::LT,
+        mlir::stablehlo::ComparisonTypeAttr::get(
+            &input.getContext(), mlir::stablehlo::ComparisonType::TOTALORDER));
+    mlir::MlirOp unit = mlir::stablehlo::Select(is_negative, minus_one, one);
+    return mlir::stablehlo::Select(is_nonzero_number, unit, zero);
+  }
+
   // mlir::stablehlo::Sign requires non-boolean signless integer type.
   auto compute_type = element_type;
 
