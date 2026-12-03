@@ -242,6 +242,47 @@ class ModuleRegistryTest(seed_test_utils.RepeatableTest):
 
     self.assertEqual(out.shape, expected_output_shape)
 
+  def test_timm_offline_hf_hub_config_and_list_modules(self):
+    tmpdir = pathlib.Path(self.create_tempdir().full_path)
+    (tmpdir / "timm" / "mobilenetv3_small_050").mkdir(parents=True)
+    cases = [
+        (
+            "myorg/my-mobilenet",
+            {
+                "architecture": "mobilenetv3_small_050",
+                "num_classes": 7,
+                "pretrained_cfg": {"input_size": [3, 128, 128]},
+            },
+            (1, 3, 128, 128),
+            (1, 7),
+        ),
+        (
+            "otherorg/custom-cls",
+            {
+                "timm_id": "mobilenetv3_small_050",
+                "num_classes": 8,
+                "image_size": 160,
+            },
+            (1, 3, 160, 160),
+            (1, 8),
+        ),
+    ]
+    for name, cfg, _, _ in cases:
+      model_dir = tmpdir / "timm" / name
+      model_dir.mkdir(parents=True)
+      (model_dir / "config.json").write_text(json.dumps(cfg))
+
+    provider = module_registry.TimmProvider(base_path=str(tmpdir))
+    self.assertCountEqual(
+        provider.list_modules(),
+        ["mobilenetv3_small_050", "myorg/my-mobilenet", "otherorg/custom-cls"],
+    )
+    for name, _, expected_in, expected_out in cases:
+      spec = provider.get_module_spec(name)
+      args, _ = spec.sample_inputs_factory()
+      self.assertEqual(args[0].shape, expected_in)
+      self.assertEqual(spec.module_factory()(*args).shape, expected_out)
+
   def test_get_module_spec_qualified_name(self):
     module_spec = self.module_registry.get_module_spec(
         "timm/mobilenetv3_small_050"
