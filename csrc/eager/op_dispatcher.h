@@ -104,6 +104,15 @@ namespace torch_tpu {
 // Fields typed `const T&` simulate required arguments - one cannot create an
 // instance of this struct without specifying these fields.
 
+// Controls whether DispatchOpOut bumps the output tensor's autograd version
+// counter when assigning the result buffer.
+//
+// PyTorch's generated ADInplaceOrView wrapper automatically increments the
+// version counter for ops whose ATen schema marks an output with `(a!)` (all
+// in-place and `.out` ops). Kernels registered for such ops should pass
+// `VersionBump::kSkip` to avoid double-bumping `_version`.
+enum class VersionBump { kBump, kSkip };
+
 // The primary template is for the case where the number of outputs is known at
 // compile time and not equal to 1.
 template <int kNumOutputs>
@@ -170,6 +179,7 @@ struct DispatchOpOptions<1> {
   OpSplitMode split_mode = OpSplitMode::kNone;
   Indices donated_indices = {};
   DeviceAssignment device_assignment = {};
+  VersionBump version_bump = VersionBump::kBump;
   // Set by DispatchOpOut when it has automatically donated input buffers to the
   // outputs (see AutoDonateInPlaceBuffers). The bases of the donated inputs are
   // then donated to any views created for them, and the op is created with
@@ -310,9 +320,9 @@ absl::Span<const at::Tensor> GetTensorSpan(const OpInputs<kSize>& tensors) {
 //    out-of-place write (copy-on-write semantics).
 //  - output's storage is boolean/PRED-valued and result_buffer is not; this
 //    forces an out-of-place write to upcast from 1-bit to 8-bit storage.
-absl::Status AssignBufferToOutput(const at::Tensor& output,
-                                  DeviceBufferRef result_buffer,
-                                  bool enable_autodonation);
+absl::Status AssignBufferToOutput(
+    const at::Tensor& output, DeviceBufferRef result_buffer,
+    bool enable_autodonation, VersionBump version_bump = VersionBump::kBump);
 
 // Resizes each defined tensor in `outputs` (if shape differs) and assigns the
 // corresponding result buffer to it.
@@ -529,14 +539,19 @@ absl::Status DispatchOpOut(NAryMlirOpBuilder<kArity, kNumOutputs> op_builder,
     }
   }
   options.autodonated = autodonated;
+  VersionBump version_bump = VersionBump::kBump;
+  if constexpr (kNumOutputs == 1) {
+    version_bump = options.version_bump;
+  }
 
   TT_ASSIGN_OR_RETURN(auto result_bufs,
                       (DispatchOp<kArity, kNumOutputs>(
                           std::move(op_builder), inputs, std::move(options))));
 
   if constexpr (kNumOutputs == 1) {
-    TT_RETURN_IF_ERROR(internal::AssignBufferToOutput(
-        outputs_span[0], std::move(result_bufs), output_donated[0]));
+    TT_RETURN_IF_ERROR(
+        internal::AssignBufferToOutput(outputs_span[0], std::move(result_bufs),
+                                       output_donated[0], version_bump));
   } else {
     TT_RETURN_IF_ERROR(internal::AssignBuffersToOutputs(
         outputs_span, absl::MakeSpan(result_bufs), output_donated));

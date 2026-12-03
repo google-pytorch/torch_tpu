@@ -1024,39 +1024,8 @@ def _ref_thnn_fused_gru_cell(
 
 
 def _swizzle_lhs_scale(logical_scale):
-  """Converts an (M, K // 32) LHS scale tensor to the SWIZZLE_32_4_4 layout.
-
-  SWIZZLE_32_4_4 is NVIDIA's blocked scale-factor layout. Divides the matrix
-  into 128x4 tiles and rearranges internal 32-row chunks:
-    1. Pad to ceil_div multiples of (128, 4) if needed.
-    2. .view(M_blocks, 128, K_blocks, 4) # (M_tiles, 128, K_tiles, 4)
-    3. .transpose(1, 2) # (M_tiles, K_tiles, 128, 4)
-    4. .reshape(-1, 4, 32, 4) # (num_tiles, 4_chunks, 32_rows, 4_cols)
-    5. .transpose(1, 2) # (num_tiles, 32_rows, 4_chunks, 4_cols)
-    6. .reshape(-1) # Flat (padded_m * padded_k,)
-
-  Args:
-    logical_scale: Scale tensor of shape (M, K // 32).
-
-  Returns:
-    A flat tensor of padded elements.
-  """
-  m, k_logical = logical_scale.shape
-  m_blocks = common_quantized.ceil_div(m, 128)
-  k_blocks = common_quantized.ceil_div(k_logical, 4)
-  padded_m = m_blocks * 128
-  padded_k = k_blocks * 4
-  if (m, k_logical) != (padded_m, padded_k):
-    padded = torch.zeros(
-        (padded_m, padded_k),
-        dtype=logical_scale.dtype,
-        device=logical_scale.device,
-    )
-    padded[:m, :k_logical] = logical_scale
-  else:
-    padded = logical_scale
-  tiles = padded.view(m_blocks, 128, k_blocks, 4).transpose(1, 2)
-  return tiles.reshape(-1, 4, 32, 4).transpose(1, 2).reshape(-1)
+  """Converts an (M, K // 32) LHS scale tensor to the SWIZZLE_32_4_4 layout."""
+  return quantize_utils.swizzle_block_scale(logical_scale)
 
 
 def _unswizzle_lhs_scale(swizzled_scale, m, k_logical):
@@ -1086,13 +1055,8 @@ def _unswizzle_lhs_scale(swizzled_scale, m, k_logical):
 
 
 def _swizzle_rhs_scale(logical_scale):
-  """Converts a (K // 32, N) RHS scale tensor to the SWIZZLE_32_4_4 layout.
-
-  SWIZZLE_32_4_4 always tiles the non-contraction dimension by 128, which is N
-  for the RHS, so the *logical* matrix is transposed before being blocked. The
-  blocked buffer itself is then laid out exactly as it is for the LHS.
-  """
-  return _swizzle_lhs_scale(logical_scale.t().contiguous())
+  """Converts a (K // 32, N) RHS scale tensor to the SWIZZLE_32_4_4 layout."""
+  return quantize_utils.swizzle_block_scale(logical_scale, transpose_rhs=True)
 
 
 def _unswizzle_rhs_scale(swizzled_scale, k_logical, n):
@@ -1341,6 +1305,167 @@ def _sample_inputs_scaled_mm_v2(
       None,
       torch.bfloat16,
   )
+
+
+def _ref_scaled_addmm(
+    self_mat,
+    mat1,
+    mat2,
+    scale_a,
+    recipe_a,
+    swizzle_a,
+    scale_b,
+    recipe_b,
+    swizzle_b,
+    contraction_dim=(),
+    *,
+    beta=1.0,
+    alpha=1.0,
+    use_fast_accum=False,
+):
+  """CPU reference implementation for torch._scaled_addmm."""
+  del contraction_dim, use_fast_accum
+  beta_f = float(beta)
+  alpha_f = float(alpha)
+  is_empty_gemm = mat1.shape[0] == 0 or mat1.shape[1] == 0 or mat2.shape[1] == 0
+  if beta_f == 0.0 and (alpha_f == 0.0 or is_empty_gemm):
+    return torch.zeros_like(self_mat)
+  if alpha_f == 0.0 or is_empty_gemm:
+    return (beta_f * self_mat.float()).to(self_mat.dtype)
+
+  gemm_f32 = _ref_scaled_mm_v2(
+      mat1,
+      mat2,
+      scale_a,
+      recipe_a,
+      swizzle_a,
+      scale_b,
+      recipe_b,
+      swizzle_b,
+      bias=None,
+      out_dtype=torch.float32,
+  )
+  if beta_f == 0.0:
+    return (alpha_f * gemm_f32).to(self_mat.dtype)
+  return (beta_f * self_mat.float() + alpha_f * gemm_f32).to(self_mat.dtype)
+
+
+def _sample_inputs_scaled_addmm(
+    op_info, device, dtype, requires_grad=False, **kwargs
+):
+  """Generates Blackwell/TPU-compatible sample inputs for torch._scaled_addmm."""
+  del op_info, requires_grad, kwargs
+
+  def make_self(shape):
+    return torch.randn(*shape, dtype=torch.float32).to(dtype).to(device)
+
+  def make_fp8(shape):
+    return (
+        torch.randn(*shape, dtype=torch.float32)
+        .to(torch.float8_e4m3fn)
+        .to(device)
+    )
+
+  def make_scale(shape):
+    return (torch.randn(*shape, dtype=torch.float32).abs() + 0.1).to(device)
+
+  # 1. TensorWise default (beta=1.0, alpha=1.0).
+  m, n, k = 16, 16, 16
+  self_mat = make_self((m, n))
+  mat1 = make_fp8((m, k))
+  mat2 = make_fp8((k, n)).t().contiguous().t()
+  scale1 = [make_scale((1,))]
+  scale2 = [make_scale((1,))]
+  yield core.SampleInput(
+      self_mat,
+      args=(mat1, mat2, scale1, [0], [0], scale2, [0], [0], ()),
+      kwargs={"beta": 1.0, "alpha": 1.0, "use_fast_accum": False},
+  )
+
+  # 2. TensorWise arbitrary beta/alpha with m=1 (non-multiple-of-16 M).
+  m1, n1, k1 = 1, 48, 32
+  yield core.SampleInput(
+      make_self((m1, n1)),
+      args=(
+          make_fp8((m1, k1)),
+          make_fp8((k1, n1)).t().contiguous().t(),
+          [make_scale((1,))],
+          [0],
+          [0],
+          [make_scale((1,))],
+          [0],
+          [0],
+          (),
+      ),
+      kwargs={"beta": -0.5, "alpha": 1.25, "use_fast_accum": False},
+  )
+
+  # 3. TensorWise with use_fast_accum=True.
+  m2, n2, k2 = 32, 32, 32
+  yield core.SampleInput(
+      make_self((m2, n2)),
+      args=(
+          make_fp8((m2, k2)),
+          make_fp8((k2, n2)).t().contiguous().t(),
+          [make_scale((1,))],
+          [0],
+          [0],
+          [make_scale((1,))],
+          [0],
+          [0],
+          (),
+      ),
+      kwargs={"beta": 0.5, "alpha": 2.0, "use_fast_accum": True},
+  )
+
+  # 4. TensorWise alpha=0 NaN-isolation (mat1/mat2 filled with NaN).
+  nan_mat1 = torch.full(
+      (m, k), float("nan"), dtype=torch.float8_e4m3fn, device=device
+  )
+  nan_mat2 = torch.full(
+      (n, k), float("nan"), dtype=torch.float8_e4m3fn, device=device
+  ).t()
+  yield core.SampleInput(
+      self_mat,
+      args=(nan_mat1, nan_mat2, scale1, [0], [0], scale2, [0], [0], ()),
+      kwargs={"beta": 0.5, "alpha": 0.0, "use_fast_accum": False},
+  )
+
+  # 5. TensorWise beta=0 NaN-isolation (self filled with NaN for float dtypes).
+  nan_self = (
+      torch.full((m, n), float("nan"), dtype=dtype, device=device)
+      if dtype.is_floating_point
+      else make_self((m, n))
+  )
+  yield core.SampleInput(
+      nan_self,
+      args=(mat1, mat2, scale1, [0], [0], scale2, [0], [0], ()),
+      kwargs={"beta": 0.0, "alpha": 1.0, "use_fast_accum": False},
+  )
+
+  # 6-8. BlockWise1x32 MXFP8 with SWIZZLE_32_4_4 (aligned, M-padded, M+K-padded).
+  for m_b, n_b, k_b, beta_b, alpha_b in (
+      (128, 128, 128, 0.5, 1.5),
+      (32, 128, 128, 1.0, 1.0),
+      (32, 64, 64, -0.25, 0.75),
+  ):
+    scale1_bw = make_scale((m_b, k_b // 32)).to(torch.float8_e8m0fnu)
+    scale2_bw = make_scale((k_b // 32, n_b)).to(torch.float8_e8m0fnu)
+    yield core.SampleInput(
+        make_self((m_b, n_b)),
+        args=(
+            make_fp8((m_b, k_b)),
+            make_fp8((k_b, n_b)).t().contiguous().t(),
+            [_swizzle_lhs_scale(scale1_bw)],
+            [3],
+            [1],
+            [_swizzle_rhs_scale(scale2_bw)],
+            [3],
+            [1],
+            (),
+        ),
+        kwargs={"beta": beta_b, "alpha": alpha_b, "use_fast_accum": False},
+    )
 
 
 def _ref_scaled_grouped_mm_v2(
@@ -4123,6 +4248,26 @@ _ADDITIONAL_TORCH_TPU_OPS: Final[Sequence[OpInfo]] = [
         # Quantized primitive without autograd formula.
         supports_autograd=False,
     ),
+    *(
+        (
+            OpInfo(
+                "torch._scaled_addmm",
+                op=torch._scaled_addmm,  # pylint: disable=protected-access
+                inplace_variant=torch._scaled_addmm_,  # pylint: disable=protected-access
+                ref=_ref_scaled_addmm,
+                # Accumulator (`self`) dtypes accepted by _scaled_addmm.
+                dtypes=common_dtype._dispatch_dtypes(  # pylint: disable=protected-access
+                    (torch.bfloat16, torch.float16, torch.float32)
+                ),
+                sample_inputs_func=_sample_inputs_scaled_addmm,
+                supports_out=True,
+                # Quantized primitive without autograd formula.
+                supports_autograd=False,
+            ),
+        )
+        if test_utils.has_torch_attr("_scaled_addmm")
+        else ()
+    ),
     OpInfo(
         "torch._scaled_mm_v2",
         op=torch._scaled_mm_v2,  # pylint: disable=protected-access
@@ -4753,6 +4898,7 @@ for _op_info in _ADDITIONAL_TORCH_TPU_OPS:
   if _op_info.name in (
       "_thnn_fused_lstm_cell",
       "_thnn_fused_gru_cell",
+      "torch._scaled_addmm",
       "torch._scaled_grouped_mm_v2",
       "torch._scaled_mm_v2",
   ):

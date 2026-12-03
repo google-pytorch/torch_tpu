@@ -581,7 +581,8 @@ bool CanDonateBaseToWriteBack(const at::Tensor& out,
 
 absl::Status AssignBufferToOutput(const at::Tensor& output,
                                   DeviceBufferRef result_buffer,
-                                  bool enable_autodonation) {
+                                  const bool enable_autodonation,
+                                  const VersionBump version_bump) {
   TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=Output tensors are always defined.
       output.defined(), error::kInvalidArgument)
       << "expected defined output tensor";
@@ -603,8 +604,9 @@ absl::Status AssignBufferToOutput(const at::Tensor& output,
     logical_dims.back() /= packing_factor;
   }
   TT_RETURN_IF_ERROR(ResizeTensorIfShapeDiffers(output, logical_dims));
-  return AssignBufferToAtTensor(std::move(result_buffer), output,
-                                enable_autodonation);
+  return AssignBufferToAtTensor(
+      std::move(result_buffer), output, enable_autodonation,
+      /*bump_version=*/version_bump == VersionBump::kBump);
 }
 
 absl::Status AssignBuffersToOutputs(

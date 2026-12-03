@@ -792,6 +792,46 @@ def _patch_fft_meta(meta_lib: torch.library.Library) -> None:
   # pylint: enable=protected-access
 
 
+def _scaled_addmm_inplace_meta(
+    self: torch.Tensor, *args: Any, **kwargs: Any
+) -> torch.Tensor:
+  """Meta kernel for `aten._scaled_addmm_.default`."""
+  # pylint: disable=protected-access
+  _meta_registrations.meta_scaled_addmm(self, *args, **kwargs)
+  # pylint: enable=protected-access
+  return self
+
+
+def _patch_scaled_addmm_meta() -> None:
+  """Registers Meta kernels for `_scaled_addmm_` and `_scaled_addmm.out`.
+
+  Upstream PyTorch registers Python `meta_scaled_addmm` only on
+  `aten._scaled_addmm.default`, leaving `_scaled_addmm_` and `_scaled_addmm.out`
+  on C++ `TORCH_META_FUNC(_scaled_addmm)`, whose `unswizzled` check hardcodes
+  `is_xpu() || is_mps()` and rejects TPU-native `NO_SWIZZLE` blockwise scales
+  during `torch.compile` and `FakeTensorMode` tracing.
+
+  TODO(adivinpatel): Remove once upstream PyTorch registers Python meta kernels
+  for `aten._scaled_addmm_.default` and `aten._scaled_addmm.out` (or relaxes the
+  C++ `TORCH_META_FUNC(_scaled_addmm)` unswizzled check for `PrivateUse1`).
+  """
+  # pylint: disable=protected-access
+  if not hasattr(_meta_registrations, "meta_scaled_addmm"):
+    return
+  out_meta = decompositions.out_wrapper(exact_dtype=True)(
+      _meta_registrations.meta_scaled_addmm
+  )
+  for op_name, overload, fn in (
+      ("_scaled_addmm_", "default", _scaled_addmm_inplace_meta),
+      ("_scaled_addmm", "out", out_meta),
+  ):
+    op = getattr(getattr(torch.ops.aten, op_name, None), overload, None)
+    if op is not None and op in _decomp.meta_table:
+      continue
+    register_meta_override(op_name, fn, overload=overload)
+  # pylint: enable=protected-access
+
+
 def register() -> None:
   """Registers TPU Meta kernel overrides."""
   global _registered
@@ -806,3 +846,4 @@ def register() -> None:
   _patch_lu_unpack_meta()
   _patch_linalg_qr_meta()
   _patch_fft_meta(meta_lib)
+  _patch_scaled_addmm_meta()

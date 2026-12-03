@@ -22,7 +22,6 @@
 #include "ATen/core/ATen_fwd.h"
 #include "ATen/core/TensorBody.h"
 #include "csrc/common/macro_utils.h"
-#include "csrc/common/utils.h"
 #include "torch/headeronly/core/ScalarType.h"
 
 namespace torch_tpu {
@@ -83,6 +82,34 @@ at::Tensor& AtenScaledMmV2Out(const at::Tensor& self, const at::Tensor& mat2,
                               std::optional<at::ScalarType> out_dtype,
                               at::IntArrayRef contraction_dim,
                               bool use_fast_accum, at::Tensor& out);
+#endif
+
+#if TT_TORCH_VERSION_GE(2, 16)
+at::Tensor AtenScaledAddmm(const at::Tensor& self, const at::Tensor& mat1,
+                           const at::Tensor& mat2,
+                           const at::ITensorListRef& scale_a,
+                           at::IntArrayRef recipe_a, at::IntArrayRef swizzle_a,
+                           const at::ITensorListRef& scale_b,
+                           at::IntArrayRef recipe_b, at::IntArrayRef swizzle_b,
+                           at::IntArrayRef contraction_dim,
+                           const at::Scalar& beta, const at::Scalar& alpha,
+                           bool use_fast_accum);
+
+at::Tensor& AtenScaledAddmm_(
+    at::Tensor& self, const at::Tensor& mat1, const at::Tensor& mat2,
+    const at::ITensorListRef& scale_a, at::IntArrayRef recipe_a,
+    at::IntArrayRef swizzle_a, const at::ITensorListRef& scale_b,
+    at::IntArrayRef recipe_b, at::IntArrayRef swizzle_b,
+    at::IntArrayRef contraction_dim, const at::Scalar& beta,
+    const at::Scalar& alpha, bool use_fast_accum);
+
+at::Tensor& AtenScaledAddmmOut(
+    const at::Tensor& self, const at::Tensor& mat1, const at::Tensor& mat2,
+    const at::ITensorListRef& scale_a, at::IntArrayRef recipe_a,
+    at::IntArrayRef swizzle_a, const at::ITensorListRef& scale_b,
+    at::IntArrayRef recipe_b, at::IntArrayRef swizzle_b,
+    at::IntArrayRef contraction_dim, const at::Scalar& beta,
+    const at::Scalar& alpha, bool use_fast_accum, at::Tensor& out);
 #endif
 
 }  // namespace torch_tpu

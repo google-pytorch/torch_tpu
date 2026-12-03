@@ -835,18 +835,16 @@ TEST_EXCLUSIONS: Final[_TestExclusions] = {
             "test_float32_output_errors_with_bias",
             "test_float8_error_messages",
             "test_float8_scale_fast_accum",
-            "test_scaled_addmm_contraction_dim",
+            # Uses torch.cuda.CUDAGraph.
             "test_scaled_addmm_cudagraph",
-            "test_scaled_addmm_empty",
+            # Asserts Inductor Triton codegen via run_and_get_code.
             "test_scaled_addmm_fullgraph",
-            "test_scaled_addmm_scalar_semantics",
-            "test_scaled_addmm_tensorwise",
+            # Asserts CUDA-specific ValueError regexes; covered in
+            # errors_test.py.
             "test_scaled_addmm_validation",
-            "test_scaled_addmm_wgrad_accumulation",
             "test_scaled_mm_block_wise_numerics",
             "test_scaled_mm_change_stride",
             "test_scaled_mm_few_rows",
-            "test_scaled_mm_v2_contraction_dim",
             "test_scaled_mm_vs_emulated",
             "test_scaled_mm_vs_emulated_block_wise_verify_small_shapes",
             "test_scaled_mm_vs_emulated_row_wise",
