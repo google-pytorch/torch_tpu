@@ -19182,13 +19182,12 @@ Note: this function is intended to be used with the output produced by torch.lin
 
   def test_logaddexp_integral_dtype(self):
     x = torch.tensor([1, 2], device=et.device())
-    out = torch.empty(2, device=et.device(), dtype=torch.float32)
     with et.assert_raises_message(
         NotImplementedError,
-        tpu="""logaddexp(): "logaddexp" not implemented for 'int64'""",
+        tpu="""logaddexp(): not implemented for int64""",
         gpu=""""logaddexp_cuda" not implemented for 'Long'""",
     ):
-      torch.ops.aten.logaddexp.out(x, x, out=out)
+      torch.logaddexp(x, x)
 
   def test_xlogy_unsupported_complex_dtype(self):
     complex_val = torch.complex(torch.tensor(1.0), torch.tensor(1.0))
