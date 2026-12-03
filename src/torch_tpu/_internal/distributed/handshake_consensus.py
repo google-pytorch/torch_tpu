@@ -830,11 +830,16 @@ class CollectiveHandshakeConsensus:
       #   break the contract of `submit`.
       # * R2 can be tried at any point. It never applies to a pending cluster
       #   part that R1 or R3 applies to.
-      new_responses = (
-          self._apply_mismatch_rule()
-          or self._apply_agreement_rule()
-          or self._apply_deadlock_rule()
-      )
+      new_responses = self._apply_mismatch_rule()
+      if new_responses:
+        responses.update(new_responses)
+        continue
+      # R2 and R3 see the same pending requests, so they share the pending
+      # cluster parts.
+      pending_parts = self._pending.pending_parts()
+      new_responses = self._apply_agreement_rule(
+          pending_parts
+      ) or self._apply_deadlock_rule(pending_parts)
       if not new_responses:
         # No rule applies in this iteration, so nothing changes before the
         # next `submit`.
@@ -857,15 +862,20 @@ class CollectiveHandshakeConsensus:
       responses[request.rank] = self._reject(request)
     return responses
 
-  def _apply_agreement_rule(self) -> dict[int, CollectiveHandshakeResponse]:
+  def _apply_agreement_rule(
+      self, pending_parts: Sequence[_PendingClusterPart]
+  ) -> dict[int, CollectiveHandshakeResponse]:
     """Applies R2 Agreement to the pending cluster parts.
+
+    Args:
+      pending_parts: All pending cluster parts.
 
     Returns:
       The responses to the accepted requests, by rank.
     """
     in_agreement = [
         pending_part
-        for pending_part in self._pending.pending_parts()
+        for pending_part in pending_parts
         if _agreement_rule_applies(pending_part, self._rejections)
     ]
     responses: dict[int, CollectiveHandshakeResponse] = {}
@@ -874,15 +884,18 @@ class CollectiveHandshakeConsensus:
         responses[request.rank] = self._accept(request)
     return responses
 
-  def _apply_deadlock_rule(self) -> dict[int, CollectiveHandshakeResponse]:
+  def _apply_deadlock_rule(
+      self, pending_parts: Sequence[_PendingClusterPart]
+  ) -> dict[int, CollectiveHandshakeResponse]:
     """Applies R3 Deadlock to the pending cluster parts.
+
+    Args:
+      pending_parts: All pending cluster parts.
 
     Returns:
       The responses to the rejected requests, by rank.
     """
-    deadlocked = _deadlock_rule_applies_to(
-        self._pending.pending_parts(), self._rejections
-    )
+    deadlocked = _deadlock_rule_applies_to(pending_parts, self._rejections)
     responses: dict[int, CollectiveHandshakeResponse] = {}
     for pending_part in deadlocked:
       for request in pending_part.requests:
