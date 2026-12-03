@@ -635,19 +635,18 @@ constexpr NonzeroKernelId GetNonzeroKernelId(const int64_t rank,
 template <mlir::ElementType kDtype, int kRank, int64_t kTileMinorDim = 128>
 UnboundedDynamicKernelRegistration GetNonzeroUnboundedDynamicKernel() {
   return {
-      .kernel =
-          UnboundedDynamicKernel{
-              .build =
-                  BuildNonzeroIndicesExecutableFn<kDtype, kRank, kTileMinorDim>,
-              .metadata = MakeNonzeroDynamicMetadata(
-                  kDtype, kRank, kTileMinorDim,
-                  IsCompatible<kDtype, kRank, kTileMinorDim>),
-              .key = MakeUnboundedDynamicKernelCacheKey(
-                  UnaryOpExtentlessKey(OpName::kNonzero, kRank, kDtype,
-                                       /*out_rank=*/2, mlir::ElementType::I64),
-                  static_cast<int>(GetNonzeroKernelId(kRank, kTileMinorDim))),
-              .enabled_by_default = true,
-          },
+      .kernel = UnboundedDynamicKernel{
+          .build =
+              BuildNonzeroIndicesExecutableFn<kDtype, kRank, kTileMinorDim>,
+          .metadata = MakeNonzeroDynamicMetadata(
+              kDtype, kRank, kTileMinorDim,
+              IsCompatible<kDtype, kRank, kTileMinorDim>),
+          .key = MakeUnboundedDynamicKernelCacheKey(
+              UnaryOpExtentlessKey(OpName::kNonzero, kRank, kDtype,
+                                   /*out_rank=*/2, mlir::ElementType::I64),
+              static_cast<int>(GetNonzeroKernelId(kRank, kTileMinorDim))),
+          .enabled_by_default = true,
+      },
   };
 }
 
