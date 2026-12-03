@@ -43,6 +43,14 @@ _EXTRA_MODULE_GLOBS = {
     "dynamo/test_repros": ["test/dynamo/test_tokenization.py"],
     "dynamo/test_tp_richcompare": ["test/test_opaque_obj_v2.py"],
     "higher_order_ops/test_invoke_subgraph": ["test/test_opaque_obj_v2.py"],
+    # `test_compiled_autograd.py` loads these modules via `load_test_module()`.
+    "inductor/test_compiled_autograd": [
+        "test/autograd/**",
+        "test/dynamo/test_higher_order_ops.py",
+        "test/minioptest_failures_dict.json",
+        "test/test_autograd.py",
+        "test/test_custom_ops.py",
+    ],
     "inductor/test_compiled_optimizers": ["test/inductor/test_torchinductor.py"],
     "inductor/test_torchinductor_opinfo": [
         "test/inductor/test_torchinductor.py",
