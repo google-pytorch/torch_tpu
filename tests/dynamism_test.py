@@ -1945,6 +1945,16 @@ class DynamismTest(seed_test_utils.RepeatableTest):
           expected_dynamic_dims=(1, 2),
       ),
       dict(
+          testcase_name="both_rows_single_feature_p2",
+          p=2.0,
+          x1_shape=(2, 4, 1),
+          x2_shape=(2, 6, 1),
+          x1_dynamic_dim=1,
+          x2_dynamic_dim=1,
+          expected_dynamic_dims=(1, 2),
+          compute_mode="donot_use_mm_for_euclid_dist",
+      ),
+      dict(
           testcase_name="broadcast_batch_p1",
           p=1.0,
           x1_shape=(4, 3),

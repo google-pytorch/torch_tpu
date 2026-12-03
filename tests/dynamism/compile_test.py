@@ -2370,5 +2370,203 @@ class DynamicLinalgTest(seed_test_utils.RepeatableTest):
       mock_dc.assert_called_once()
 
 
+class DynamicCdistTest(seed_test_utils.RepeatableTest):
+
+  def setUp(self):
+    super().setUp()
+    if not torch.accelerator.is_available():
+      self.skipTest("TPU accelerator not available in this test environment.")
+    tt_testing.reset_eager_state()
+    self.device = torch.accelerator.current_accelerator()
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="x1_rows_p2",
+          p=2.0,
+          x1_shapes=((4, 5), (7, 5)),
+          x2_shapes=((3, 5), (3, 5)),
+          x1_dynamic_dims=(0,),
+          x2_dynamic_dims=(),
+      ),
+      dict(
+          testcase_name="x2_rows_p2",
+          p=2.0,
+          x1_shapes=((4, 5), (4, 5)),
+          x2_shapes=((3, 5), (6, 5)),
+          x1_dynamic_dims=(),
+          x2_dynamic_dims=(0,),
+      ),
+      dict(
+          testcase_name="both_rows_p0",
+          p=0.0,
+          x1_shapes=((2, 4, 3), (2, 7, 3)),
+          x2_shapes=((2, 6, 3), (2, 3, 3)),
+          x1_dynamic_dims=(1,),
+          x2_dynamic_dims=(1,),
+      ),
+      dict(
+          testcase_name="both_rows_p1",
+          p=1.0,
+          x1_shapes=((2, 4, 3), (2, 7, 3)),
+          x2_shapes=((2, 6, 3), (2, 3, 3)),
+          x1_dynamic_dims=(1,),
+          x2_dynamic_dims=(1,),
+      ),
+      dict(
+          testcase_name="both_rows_pinf",
+          p=float("inf"),
+          x1_shapes=((2, 4, 3), (2, 7, 3)),
+          x2_shapes=((2, 6, 3), (2, 3, 3)),
+          x1_dynamic_dims=(1,),
+          x2_dynamic_dims=(1,),
+      ),
+      dict(
+          testcase_name="both_rows_p05",
+          p=0.5,
+          x1_shapes=((2, 4, 3), (2, 7, 3)),
+          x2_shapes=((2, 6, 3), (2, 3, 3)),
+          x1_dynamic_dims=(1,),
+          x2_dynamic_dims=(1,),
+      ),
+      dict(
+          testcase_name="both_rows_p3",
+          p=3.0,
+          x1_shapes=((2, 4, 3), (2, 7, 3)),
+          x2_shapes=((2, 6, 3), (2, 3, 3)),
+          x1_dynamic_dims=(1,),
+          x2_dynamic_dims=(1,),
+      ),
+      dict(
+          testcase_name="feature_dim_p0",
+          p=0.0,
+          x1_shapes=((4, 5), (4, 8)),
+          x2_shapes=((3, 5), (3, 8)),
+          x1_dynamic_dims=(1,),
+          x2_dynamic_dims=(1,),
+      ),
+      dict(
+          testcase_name="feature_dim_p2",
+          p=2.0,
+          x1_shapes=((4, 5), (4, 8)),
+          x2_shapes=((3, 5), (3, 8)),
+          x1_dynamic_dims=(1,),
+          x2_dynamic_dims=(1,),
+      ),
+      dict(
+          testcase_name="broadcast_batch_p2",
+          p=2.0,
+          x1_shapes=((4, 3), (4, 3)),
+          x2_shapes=((5, 6, 3), (8, 6, 3)),
+          x1_dynamic_dims=(),
+          x2_dynamic_dims=(0,),
+      ),
+      dict(
+          testcase_name="singleton_batch_x2_dynamic_p2",
+          p=2.0,
+          x1_shapes=((1, 4, 3), (1, 4, 3)),
+          x2_shapes=((5, 6, 3), (8, 6, 3)),
+          x1_dynamic_dims=(),
+          x2_dynamic_dims=(0,),
+      ),
+      dict(
+          testcase_name="singleton_batch_x1_dynamic_p2",
+          p=2.0,
+          x1_shapes=((5, 4, 3), (8, 4, 3)),
+          x2_shapes=((1, 6, 3), (1, 6, 3)),
+          x1_dynamic_dims=(0,),
+          x2_dynamic_dims=(),
+      ),
+  )
+  def test_cdist_backward_dynamic_input(
+      self,
+      p: float,
+      x1_shapes: tuple[tuple[int, ...], ...],
+      x2_shapes: tuple[tuple[int, ...], ...],
+      x1_dynamic_dims: tuple[int, ...],
+      x2_dynamic_dims: tuple[int, ...],
+  ) -> None:
+    upper_bound = 10
+    tol = 1e-4
+
+    def fn(x1: torch.Tensor, x2: torch.Tensor) -> torch.Tensor:
+      cdist = torch.cdist(
+          x1, x2, p=p, compute_mode="donot_use_mm_for_euclid_dist"
+      )
+      return (torch.sin(cdist) + 0.5 * cdist).sum()
+
+    with mock.patch.object(
+        _backend.dynamic_compiler,
+        "DynamicCompiler",
+        wraps=_backend.dynamic_compiler.DynamicCompiler,
+    ) as mock_dc:
+      compiled = torch.compile(fn, backend="tpu")
+      for x1_shape, x2_shape in zip(x1_shapes, x2_shapes, strict=True):
+        x1_cpu = torch.randn(x1_shape, dtype=torch.float32)
+        x2_cpu = torch.randn(x2_shape, dtype=torch.float32)
+        x1_tpu = x1_cpu.to(self.device).detach().requires_grad_(True)
+        x2_tpu = x2_cpu.to(self.device).detach().requires_grad_(True)
+        x1_ref = x1_cpu.detach().clone().requires_grad_(True)
+        x2_ref = x2_cpu.detach().clone().requires_grad_(True)
+
+        for dim in x1_dynamic_dims:
+          torch._dynamo.mark_dynamic(x1_tpu, dim, min=2, max=upper_bound)
+        for dim in x2_dynamic_dims:
+          torch._dynamo.mark_dynamic(x2_tpu, dim, min=2, max=upper_bound)
+
+        loss = compiled(x1_tpu, x2_tpu)
+        loss.backward()
+        loss_ref = fn(x1_ref, x2_ref)
+        loss_ref.backward()
+
+        utils.assert_close(loss, loss_ref, rtol=tol, atol=tol)
+        utils.assert_close(x1_tpu.grad, x1_ref.grad, rtol=tol, atol=tol)
+        utils.assert_close(x2_tpu.grad, x2_ref.grad, rtol=tol, atol=tol)
+
+      # Both shapes run the same bounded compilation without recompiling.
+      mock_dc.assert_called_once()
+
+  def test_cdist_multi_dynamic_dims_single_input(self) -> None:
+    """Tests compiled cdist forward and backward when x1 has 2 dynamic dims."""
+    upper_bound = 10
+    tol = 1e-4
+
+    def fn(x1: torch.Tensor, x2: torch.Tensor) -> torch.Tensor:
+      cdist = torch.cdist(
+          x1, x2, p=2.0, compute_mode="donot_use_mm_for_euclid_dist"
+      )
+      return (torch.sin(cdist) + 0.5 * cdist).sum()
+
+    with mock.patch.object(
+        _backend.dynamic_compiler,
+        "DynamicCompiler",
+        wraps=_backend.dynamic_compiler.DynamicCompiler,
+    ) as mock_dc:
+      compiled = torch.compile(fn, backend="tpu")
+      for batch, r1, r2 in ((3, 4, 6), (5, 7, 4)):
+        x1_cpu = torch.randn((batch, r1, 5), dtype=torch.float32)
+        x2_cpu = torch.randn((batch, r2, 5), dtype=torch.float32)
+        x1_tpu = x1_cpu.to(self.device).detach().requires_grad_(True)
+        x2_tpu = x2_cpu.to(self.device).detach().requires_grad_(True)
+        x1_ref = x1_cpu.detach().clone().requires_grad_(True)
+        x2_ref = x2_cpu.detach().clone().requires_grad_(True)
+
+        torch._dynamo.mark_dynamic(x1_tpu, 0, min=2, max=upper_bound)
+        torch._dynamo.mark_dynamic(x1_tpu, 1, min=2, max=upper_bound)
+        torch._dynamo.mark_dynamic(x2_tpu, 0, min=2, max=upper_bound)
+        torch._dynamo.mark_dynamic(x2_tpu, 1, min=2, max=upper_bound)
+
+        loss = compiled(x1_tpu, x2_tpu)
+        loss.backward()
+        loss_ref = fn(x1_ref, x2_ref)
+        loss_ref.backward()
+
+        utils.assert_close(loss, loss_ref, rtol=tol, atol=tol)
+        utils.assert_close(x1_tpu.grad, x1_ref.grad, rtol=tol, atol=tol)
+        utils.assert_close(x2_tpu.grad, x2_ref.grad, rtol=tol, atol=tol)
+
+      # Both shapes run the same bounded compilation without recompiling.
+      mock_dc.assert_called_once()
+
+
 if __name__ == "__main__":
   absltest.main()
