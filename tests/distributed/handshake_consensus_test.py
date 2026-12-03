@@ -14,7 +14,7 @@
 
 """Tests for the consensus rules of the collective handshake."""
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from unittest import mock
 
 from absl.testing import absltest
@@ -190,6 +190,7 @@ class FusedProgramsTest(_ConsensusTestCase):
     group_2_3 = ProcessGroupId([2, 3])
     group_0_2 = ProcessGroupId([0, 2])
     group_1_3 = ProcessGroupId([1, 3])
+
     for step in range(3):
       claim = _Claim(step, step + 1, "a")
       self.assertEmpty(self.submit(0, {group_0_1: claim, group_0_2: claim}))
@@ -247,6 +248,7 @@ class FusedProgramsTest(_ConsensusTestCase):
     group_0_1_2_3 = ProcessGroupId([0, 1, 2, 3])
     group_0_1 = ProcessGroupId([0, 1])
     group_2_3 = ProcessGroupId([2, 3])
+
     for step in range(2):
       claim = _Claim(step, step + 1, "a")
       self.assertEmpty(self.submit(0, {group_0_1_2_3: claim, group_0_1: claim}))
@@ -303,6 +305,7 @@ class FusedProgramsTest(_ConsensusTestCase):
     group_1_2 = ProcessGroupId([1, 2])
     group_0_1 = ProcessGroupId([0, 1])
     claim = _Claim(0, 1, "a")
+
     self.assertEmpty(self.submit(0, {group_0_1: claim}))
     self.assertEmpty(self.submit(1, {group_1_2: claim}))
     self.assertEqual(self.submit(2, {group_1_2: claim}), {1: True, 2: True})
@@ -412,27 +415,71 @@ class RejectedProgramsTest(_ConsensusTestCase):
         {0: True, 1: True, 2: False},
     )
 
-  def test_requests_on_a_cycle_get_no_response_yet(self) -> None:
-    # TODO: b/553328238 - Expect rejections once such requests are rejected.
+  def test_fusion_that_would_deadlock_with_an_earlier_rejected_graph(
+      self,
+  ) -> None:
+    # Every rank runs the graph `ring`. It has one collective on the pair of
+    # the rank in `(0, 1), (2, 3), (4, 5)`, and then one on its pair in
+    # `(1, 2), (3, 4), (0, 5)`. Before `ring`, ranks 0 and 1 run graphs that
+    # mismatch on `0_1[0]`. The graph of rank 0 also has `0_3[0]`, which rank 3
+    # runs after `ring`.
     #
-    # Fusing the graphs that run `0_1[0]` and `1_2[0]` would deadlock, because
-    # rank 2 runs `0_2[0]` before the fused executable and rank 0 runs it
-    # after. The requests are not accepted.
+    # Fusing the six `ring` graphs would deadlock. Rank 0 runs the collectives
+    # of its rejected graph one by one and waits in `0_3[0]` for rank 3. Rank 3
+    # waits in the fused executable for rank 0.
     #
-    #    rank 0      rank 1      rank 2
-    #  +"a"-----+  +"a"-----+  +"a"-----+
-    #  | 0_1[0] |  | 0_1[0] |  | 0_2[0] |
-    #  +--------+  | 1_2[0] |  +--------+
-    #  +"a"-----+  +--------+  +"a"-----+
-    #  | 0_2[0] |              | 1_2[0] |
-    #  +--------+              +--------+
+    #    rank 0      rank 1      rank 2      rank 3      rank 4      rank 5
+    #  +"pre_0"-+  +"pre_1"-+
+    #  | 0_1[0] |  | 0_1[0] |
+    #  | 0_3[0] |  +--------+
+    #  +--------+
+    #  +"ring"--+  +"ring"--+  +"ring"--+  +"ring"--+  +"ring"--+  +"ring"--+
+    #  | 0_1[1] |  | 0_1[1] |  | 2_3[0] |  | 2_3[0] |  | 4_5[0] |  | 4_5[0] |
+    #  | 0_5[0] |  | 1_2[0] |  | 1_2[0] |  | 3_4[0] |  | 3_4[0] |  | 0_5[0] |
+    #  +--------+  +--------+  +--------+  +--------+  +--------+  +--------+
+    #                                      +"across"+
+    #                                      | 0_3[0] |
+    #                                      +--------+
     group_0_1 = ProcessGroupId([0, 1])
-    group_0_2 = ProcessGroupId([0, 2])
+    group_2_3 = ProcessGroupId([2, 3])
+    group_4_5 = ProcessGroupId([4, 5])
     group_1_2 = ProcessGroupId([1, 2])
-    claim = _Claim(0, 1, "a")
-    self.assertEmpty(self.submit(0, {group_0_1: claim}))
-    self.assertEmpty(self.submit(1, {group_0_1: claim, group_1_2: claim}))
-    self.assertEmpty(self.submit(2, {group_0_2: claim}))
+    group_3_4 = ProcessGroupId([3, 4])
+    group_0_5 = ProcessGroupId([0, 5])
+    group_0_3 = ProcessGroupId([0, 3])
+
+    pre_0 = _Claim(0, 1, "pre_0")
+    self.assertEmpty(self.submit(0, {group_0_1: pre_0, group_0_3: pre_0}))
+    self.assertEqual(
+        self.submit(1, {group_0_1: _Claim(0, 1, "pre_1")}),
+        {0: False, 1: False},
+    )
+
+    ring = _Claim(0, 1, "ring")
+    # `ring` has collective 1 of `group_0_1`.
+    ring_on_group_0_1 = _Claim(1, 2, "ring")
+    self.assertEmpty(
+        self.submit(0, {group_0_1: ring_on_group_0_1, group_0_5: ring})
+    )
+    self.assertEmpty(
+        self.submit(1, {group_0_1: ring_on_group_0_1, group_1_2: ring})
+    )
+    self.assertEmpty(self.submit(2, {group_2_3: ring, group_1_2: ring}))
+    self.assertEmpty(self.submit(4, {group_4_5: ring, group_3_4: ring}))
+    self.assertEmpty(self.submit(5, {group_4_5: ring, group_0_5: ring}))
+
+    # All ranks now have a `ring` request, and the requests match. They are not
+    # accepted, because rank 3 has no response for `0_3[0]` yet. It is a lagging
+    # rank of ranks 0 and 1. The pending cluster part waits for rank 3 and so
+    # for itself. Without R3, no request would get a response.
+    self.assertEqual(
+        self.submit(3, {group_2_3: ring, group_3_4: ring}),
+        {0: False, 1: False, 2: False, 3: False, 4: False, 5: False},
+    )
+
+    self.assertEqual(
+        self.submit(3, {group_0_3: _Claim(0, 1, "across")}), {3: False}
+    )
 
 
 class ContractViolationsTest(seed_test_utils.RepeatableTest):
@@ -800,6 +847,40 @@ class RejectionHistoryTest(seed_test_utils.RepeatableTest):
     # in the rejected cluster part of rank 1 as well.
     self.assertCountEqual(history.lagging_ranks(0), [2])
     self.assertCountEqual(history.lagging_ranks(1), [2])
+
+
+class NodesOnCyclesTest(seed_test_utils.RepeatableTest):
+  """Tests for the cycle detection used by the consensus."""
+
+  def nodes_on_cycles(
+      self, successors: Mapping[int, Sequence[int]]
+  ) -> Sequence[int]:
+    # pylint: disable-next=protected-access
+    return sorted(handshake_consensus._nodes_on_cycles(successors))
+
+  def test_graph_without_cycles(self) -> None:
+    self.assertEmpty(self.nodes_on_cycles({0: [1, 2], 1: [2], 2: []}))
+
+  def test_self_loop(self) -> None:
+    self.assertEqual(self.nodes_on_cycles({0: [0], 1: [0]}), [0])
+
+  def test_cycle_of_three_nodes(self) -> None:
+    successors = {0: [1], 1: [2], 2: [0], 3: [0]}
+    self.assertEqual(self.nodes_on_cycles(successors), [0, 1, 2])
+
+  def test_two_cycles_that_share_a_node(self) -> None:
+    # The cycles 0 -> 1 -> 2 -> 0 and 1 -> 3 -> 4 -> 1 share node 1. Node 5 is
+    # only reached from a cycle, and node 6 only reaches a cycle.
+    successors = {0: [1], 1: [2, 3], 2: [0], 3: [4], 4: [1, 5], 5: [], 6: [0]}
+    self.assertEqual(self.nodes_on_cycles(successors), [0, 1, 2, 3, 4])
+
+  def test_nodes_reaching_or_reached_from_a_cycle_are_not_on_it(self) -> None:
+    successors = {0: [1], 1: [2], 2: [1, 3], 3: []}
+    self.assertEqual(self.nodes_on_cycles(successors), [1, 2])
+
+  def test_two_cycles_joined_by_a_path(self) -> None:
+    successors = {0: [1], 1: [0, 2], 2: [3], 3: [4], 4: [3]}
+    self.assertEqual(self.nodes_on_cycles(successors), [0, 1, 3, 4])
 
 
 if __name__ == "__main__":
