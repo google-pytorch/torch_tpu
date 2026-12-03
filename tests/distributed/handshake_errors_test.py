@@ -342,7 +342,7 @@ class HandshakeConsensusProcessGroupStateTest(seed_test_utils.RepeatableTest):
       state.add_claimant(1, _ExpectedHandshakeClaim(0, 2, "b"))
     with self.assertRaisesRegex(ValueError, "rank 1 cannot claim"):
       state.add_claimant(1, _ExpectedHandshakeClaim(0, 1, "a"))
-    self.assertEqual(state.claimants, (0,))
+    self.assertCountEqual(state.claimants, [0])
 
 
 class GetValidatedHandshakePortTest(seed_test_utils.RepeatableTest):

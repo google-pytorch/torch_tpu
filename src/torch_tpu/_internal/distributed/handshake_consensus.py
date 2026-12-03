@@ -98,14 +98,14 @@ class _ProcessGroupState:
   Attributes:
     process_group: The process group.
     _num_decided: Number of decided collectives of each rank, by rank.
-    _claimants: The claimants, in the order in which they were added.
+    _claimants: The claimants.
     _expected_claim: The claim that all claimants make. None without claimants.
   """
 
   def __init__(self, process_group: ProcessGroupId) -> None:
     self.process_group = process_group
     self._num_decided = dict.fromkeys(process_group.ranks, 0)
-    self._claimants: list[int] = []
+    self._claimants: set[int] = set()
     self._expected_claim: _ExpectedHandshakeClaim | None = None
 
   def num_decided(self, rank: int) -> int:
@@ -127,9 +127,9 @@ class _ProcessGroupState:
     ]
 
   @property
-  def claimants(self) -> Sequence[int]:
-    """The claimants, in the order in which they were added."""
-    return tuple(self._claimants)
+  def claimants(self) -> Collection[int]:
+    """The claimants."""
+    return self._claimants
 
   def ranks_without_claim(self) -> Sequence[int]:
     """Returns the ranks of the process group that are not claimants."""
@@ -169,7 +169,7 @@ class _ProcessGroupState:
           f"rank {rank} cannot claim {claim} of {self.process_group!r}"
           " because R1 Mismatch applies."
       )
-    self._claimants.append(rank)
+    self._claimants.add(rank)
     if self._expected_claim is None:
       # The first claimant sets the claim that the later claimants make.
       self._expected_claim = claim

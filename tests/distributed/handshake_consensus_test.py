@@ -607,7 +607,7 @@ class ProcessGroupStateTest(seed_test_utils.RepeatableTest):
     self.state.add_claimant(1, claim)
     self.state.remove_claimant(0)
 
-    self.assertEqual(self.state.claimants, (1,))
+    self.assertCountEqual(self.state.claimants, [1])
     self.assertTrue(self.state.mismatch_rule_applies(_Claim(0, 2, "b")))
 
   def test_ranks_without_claim(self) -> None:
@@ -618,7 +618,7 @@ class ProcessGroupStateTest(seed_test_utils.RepeatableTest):
 
     self.state.add_claimant(1, claim)
     self.assertEmpty(self.state.ranks_without_claim())
-    self.assertEqual(self.state.claimants, (2, 0, 1))
+    self.assertCountEqual(self.state.claimants, [0, 1, 2])
 
   def test_mismatch_rule_applies_when_first_collective_is_decided(self) -> None:
     self.state.advance_rank(0, 2)
