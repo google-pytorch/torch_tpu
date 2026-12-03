@@ -14,9 +14,14 @@
 
 """Tests for ragged_all_to_all in a distributed environment on TPU."""
 
+from collections.abc import Sequence
+import time
+
 from absl.testing import absltest
 import torch
 from torch import distributed as dist
+from torch_tpu._internal import execution_mode
+from torch_tpu._internal import sync
 from torch_tpu._internal.utils import test_utils as utils
 from torch_tpu._internal.distributed import multiprocessing
 from tests.distributed import continuous_test_utils
@@ -75,6 +80,111 @@ def run_ragged_all_to_all_test() -> None:
   )
 
   utils.assert_close(result.cpu(), expected)
+
+
+def _is_materialized_or_materializing(tensor: torch.Tensor) -> bool:
+  return sync.is_materialized(tensor) or sync.is_materializing(tensor)
+
+
+def _wait_until_materialized_or_materializing(
+    tensors: Sequence[torch.Tensor],
+    msg: str,
+    timeout_seconds: float = 30.0,
+    poll_frequency_seconds: float = 0.1,
+) -> None:
+  """Polls until every tensor is materialized or materializing.
+
+  `Materialize()` completes on a background worker, after the op returns.
+  """
+  deadline = time.monotonic() + timeout_seconds
+  while not all(_is_materialized_or_materializing(t) for t in tensors):
+    assert time.monotonic() < deadline, f"timed out materializing: {msg}"
+    time.sleep(poll_frequency_seconds)
+
+
+def run_ragged_all_to_all_fresh_output_test() -> None:
+  """Tests ragged_all_to_all into a fresh, still-pending on-device output.
+
+  The SparseCore race between a fused output fill and peer writes doesn't
+  reproduce reliably, so this checks the property that prevents it: the op
+  materializes a pending `output` and `operand` before dispatch. Covers
+  `torch.zeros` under DEFER_AND_FUSE (with and without `spmd_safe`) and
+  `torch.empty`, which stays pending even under DEFER_NEVER.
+  """
+  rank, world_size = dist.get_rank(), dist.get_world_size()
+  rows, hidden_dim, pad = 64, 256, 8
+  received = world_size * rows
+
+  input_offsets = torch.tensor(
+      [dst * rows for dst in range(world_size)], dtype=torch.int32
+  ).tpu()
+  send_sizes = torch.tensor([rows] * world_size, dtype=torch.int32).tpu()
+  output_offsets = torch.tensor(
+      [rank * rows] * world_size, dtype=torch.int32
+  ).tpu()
+  recv_sizes = torch.tensor([rows] * world_size, dtype=torch.int32).tpu()
+
+  # Rows sent from rank `src` to rank `dst` hold `src * world_size + dst + 1`.
+  expected = torch.zeros((received + pad, hidden_dim))
+  for src in range(world_size):
+    expected[src * rows : (src + 1) * rows] = src * world_size + rank + 1
+
+  def ragged_all_to_all(operand, output):
+    return torch.tpu.ops.ragged_all_to_all(
+        operand,
+        output,
+        input_offsets,
+        send_sizes,
+        output_offsets,
+        recv_sizes,
+        dist.group.WORLD.group_name,
+    )
+
+  spmd_safe_ragged_all_to_all = torch.tpu.distributed.spmd_safe(
+      ragged_all_to_all
+  )
+
+  cases = (
+      (torch.zeros, execution_mode.EagerMode.DEFER_AND_FUSE, False),
+      (torch.zeros, execution_mode.EagerMode.DEFER_AND_FUSE, True),
+      (torch.empty, execution_mode.EagerMode.DEFER_AND_FUSE, False),
+      (torch.empty, execution_mode.EagerMode.DEFER_NEVER, False),
+  )
+  for factory, mode, spmd_safe in cases:
+    msg = f"{factory.__name__}, {mode}, spmd_safe={spmd_safe}"
+    with execution_mode.set_eager_mode(mode):
+      operand = (
+          torch.cat([
+              torch.full(
+                  (rows, hidden_dim),
+                  rank * world_size + dst,
+                  dtype=torch.float32,
+                  device="tpu",
+              )
+              for dst in range(world_size)
+          ])
+          + 1
+      )
+      output = factory(
+          (received + pad, hidden_dim), dtype=torch.float32, device="tpu"
+      )
+      assert not _is_materialized_or_materializing(output), msg
+      if mode == execution_mode.EagerMode.DEFER_AND_FUSE:
+        assert not _is_materialized_or_materializing(operand), msg
+
+      if spmd_safe:
+        result = spmd_safe_ragged_all_to_all(operand, output)
+      else:
+        result = ragged_all_to_all(operand, output)
+
+      _wait_until_materialized_or_materializing([output, operand], msg)
+
+    # Rows past `received` are never written, so `torch.empty` leaves them
+    # uninitialized.
+    checked_rows = received + pad if factory is torch.zeros else received
+    utils.assert_close(
+        result.cpu()[:checked_rows], expected[:checked_rows], preamble=msg
+    )
 
 
 def run_ragged_all_to_all_uneven_test() -> None:
@@ -885,6 +995,10 @@ class RaggedAllToAllTest(continuous_test_utils.TpuMultiProcContinuousTest):
   def test_ragged_all_to_all(self):
     """Tests symmetric 1-element ragged all-to-all resulting in a distributed transpose."""
     run_ragged_all_to_all_test()
+
+  def test_ragged_all_to_all_fresh_output(self):
+    """Tests that a fresh, pending output is materialized before dispatch."""
+    run_ragged_all_to_all_fresh_output_test()
 
   def test_ragged_all_to_all_uneven(self):
     """Tests ragged all-to-all custom call with non-uniform slice sizes and manual offsets."""
