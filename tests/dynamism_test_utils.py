@@ -589,8 +589,6 @@ DYNAMISM_DENY_LISTS: DenyList = {
         # static dim sizes (-9223372036854775808). Aborts the test process.
         "cummax": ALL_MODES,
         "cummin": ALL_MODES,
-        # chlo.ScanOp fails MLIR function inlining.
-        "cumprod": ALL_MODES,
         # cumsum.out segfaults (eager), and chlo.ScanOp fails MLIR function
         # inlining (compile).
         "cumsum": ALL_MODES,
