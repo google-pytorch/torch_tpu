@@ -69,36 +69,36 @@ INSTANTIATE_TEST_SUITE_P(
     NonzeroIndicesTests, NonzeroIndicesTest,
     testing::ValuesIn<TestCase>({
         // Default layouts differ from the kernels', overridden to match.
-        {.inputs = {WithLayout(Shape({4, 4}, ElementType::F32), {1, 0},
-                               {8, 128})},
-         .outputs = {WithLayout(Shape({2, 2}, ElementType::I64), {0, 1},
-                                {2, 128})},
+        {.inputs = {
+             WithLayout(Shape({4, 4}, ElementType::F32), {1, 0}, {8, 128})},
+         .outputs = {
+             WithLayout(Shape({2, 2}, ElementType::I64), {0, 1}, {2, 128})},
          .expected = true},
         {.outputs = {Shape({5, 3}, ElementType::I64)}},
-        {.outputs = {WithLayout(Shape({5, 2}, ElementType::I64), {0, 1},
-                                {4, 128})}},
+        {.outputs = {
+             WithLayout(Shape({5, 2}, ElementType::I64), {0, 1}, {4, 128})}},
         // 1-D: custom input tiling, custom output tiling, and a [K, 2] output.
         {.rank = 1,
          .inputs = {WithLayout(Shape({3000}, ElementType::F32), {0}, {2048})},
-         .outputs = {WithLayout(Shape({5, 1}, ElementType::I64), {0, 1},
-                                {1, 128})}},
+         .outputs = {
+             WithLayout(Shape({5, 1}, ElementType::I64), {0, 1}, {1, 128})}},
         {.rank = 1,
          .inputs = {WithLayout(Shape({3000}, ElementType::F32), {0}, {1024})},
-         .outputs = {WithLayout(Shape({5, 1}, ElementType::I64), {0, 1},
-                                {2, 128})}},
+         .outputs = {
+             WithLayout(Shape({5, 1}, ElementType::I64), {0, 1}, {2, 128})}},
         {.rank = 1,
          .inputs = {WithLayout(Shape({3000}, ElementType::F32), {0}, {1024})},
-         .outputs = {WithLayout(Shape({5, 2}, ElementType::I64), {0, 1},
-                                {1, 128})}},
+         .outputs = {
+             WithLayout(Shape({5, 2}, ElementType::I64), {0, 1}, {1, 128})}},
         // Uniform input dimension bounds: [1, INT32_MAX - 1023].
         {.rank = 1,
-         .inputs = {WithLayout(Shape({kMaxDim}, ElementType::F32), {0},
-                               {1024})},
+         .inputs = {
+             WithLayout(Shape({kMaxDim}, ElementType::F32), {0}, {1024})},
          .outputs = {Shape({5, 1}, ElementType::I64)},
          .expected = true},
         {.rank = 1,
-         .inputs = {WithLayout(Shape({kMaxDim + 1}, ElementType::F32), {0},
-                               {1024})},
+         .inputs = {
+             WithLayout(Shape({kMaxDim + 1}, ElementType::F32), {0}, {1024})},
          .outputs = {Shape({5, 1}, ElementType::I64)}},
         {.rank = 1,
          .inputs = {WithLayout(Shape({0}, ElementType::F32), {0}, {1024})},
@@ -108,59 +108,59 @@ INSTANTIATE_TEST_SUITE_P(
          .expected = true},
         {.inputs = {WithLayout(Shape({kMaxDim + 1, 128}, ElementType::F32),
                                {1, 0}, {8, 128})}},
-        {.inputs = {WithLayout(Shape({0, 128}, ElementType::F32), {1, 0},
-                               {8, 128})}},
+        {.inputs = {
+             WithLayout(Shape({0, 128}, ElementType::F32), {1, 0}, {8, 128})}},
         {.inputs = {WithLayout(Shape({16, kMaxDim}, ElementType::F32), {1, 0},
                                {8, 128})},
          .expected = true},
         {.inputs = {WithLayout(Shape({16, kMaxDim + 1}, ElementType::F32),
                                {1, 0}, {8, 128})}},
-        {.inputs = {WithLayout(Shape({16, 0}, ElementType::F32), {1, 0},
-                               {8, 128})}},
+        {.inputs = {
+             WithLayout(Shape({16, 0}, ElementType::F32), {1, 0}, {8, 128})}},
         // K bounds: [1, INT32_MAX].
         {.outputs = {WithLayout(Shape({kMaxInt32, 2}, ElementType::I64), {0, 1},
                                 {2, 128})},
          .expected = true},
         {.outputs = {WithLayout(Shape({kMaxInt32 + 1, 2}, ElementType::I64),
                                 {0, 1}, {2, 128})}},
-        {.outputs = {WithLayout(Shape({0, 2}, ElementType::I64), {0, 1},
-                                {2, 128})}},
+        {.outputs = {
+             WithLayout(Shape({0, 2}, ElementType::I64), {0, 1}, {2, 128})}},
         // N-D leading-dimension product (`slices`) bounds: [1, INT32_MAX].
         {.rank = 3,
          .inputs = {WithLayout(Shape({kMaxDim, 16, 128}, ElementType::F32),
                                {2, 1, 0}, {8, 128})},
-         .outputs = {WithLayout(Shape({5, 3}, ElementType::I64), {0, 1},
-                                {4, 128})},
+         .outputs = {
+             WithLayout(Shape({5, 3}, ElementType::I64), {0, 1}, {4, 128})},
          .expected = true},
         {.rank = 3,
          .inputs = {WithLayout(Shape({kMaxDim + 1, 16, 128}, ElementType::F32),
                                {2, 1, 0}, {8, 128})},
-         .outputs = {WithLayout(Shape({5, 3}, ElementType::I64), {0, 1},
-                                {4, 128})}},
+         .outputs = {
+             WithLayout(Shape({5, 3}, ElementType::I64), {0, 1}, {4, 128})}},
         {.rank = 4,
          .inputs = {WithLayout(Shape({65536, 32767, 16, 128}, ElementType::F32),
                                {3, 2, 1, 0}, {8, 128})},
-         .outputs = {WithLayout(Shape({5, 4}, ElementType::I64), {0, 1},
-                                {4, 128})},
+         .outputs = {
+             WithLayout(Shape({5, 4}, ElementType::I64), {0, 1}, {4, 128})},
          .expected = true},
         {.rank = 4,
          .inputs = {WithLayout(Shape({65536, 32768, 16, 128}, ElementType::F32),
                                {3, 2, 1, 0}, {8, 128})},
-         .outputs = {WithLayout(Shape({5, 4}, ElementType::I64), {0, 1},
-                                {4, 128})}},
+         .outputs = {
+             WithLayout(Shape({5, 4}, ElementType::I64), {0, 1}, {4, 128})}},
         {.rank = 4,
-         .inputs = {WithLayout(Shape({kMaxDim, kMaxDim, 16, 128},
-                                     ElementType::F32),
-                               {3, 2, 1, 0}, {8, 128})},
-         .outputs = {WithLayout(Shape({5, 4}, ElementType::I64), {0, 1},
-                                {4, 128})}},
+         .inputs = {
+             WithLayout(Shape({kMaxDim, kMaxDim, 16, 128}, ElementType::F32),
+                        {3, 2, 1, 0}, {8, 128})},
+         .outputs = {
+             WithLayout(Shape({5, 4}, ElementType::I64), {0, 1}, {4, 128})}},
         // Leading product overflows int64_t (2^64) if multiplied unchecked.
         {.rank = 5,
          .inputs = {WithLayout(Shape({1 << 22, 1 << 22, 1 << 20, 16, 128},
                                      ElementType::F32),
                                {4, 3, 2, 1, 0}, {8, 128})},
-         .outputs = {WithLayout(Shape({5, 5}, ElementType::I64), {0, 1},
-                                {8, 128})}},
+         .outputs = {
+             WithLayout(Shape({5, 5}, ElementType::I64), {0, 1}, {8, 128})}},
     }));
 
 }  // namespace

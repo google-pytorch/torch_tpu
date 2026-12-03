@@ -2263,24 +2263,10 @@ class TestOps(op_testing.OpInfoTestBase):
   def test_embedding_bag(self):
     self.do_test_op(
         "nn.functional.embedding_bag",
-        # TODO: add support for sparse embeddings, scale_grad_by_freq, and
-        # _embedding_bag_per_sample_weights_backward on TPU.
+        # TODO: add support for sparse embeddings and scale_grad_by_freq on TPU.
         skip_if=lambda variant, op_input: (
             op_input.kwargs.get("sparse", False)
             or op_input.kwargs.get("scale_grad_by_freq", False)
-            or (
-                op_testing._COMPUTE_GRAD.value
-                and (
-                    op_input.kwargs.get("per_sample_weights") is not None
-                    or len(op_input.args) >= 8
-                    and op_input.args[7] is not None
-                )
-            )
-        ),
-        # Override _OSS_SAMPLE_LIMIT (5) in grad mode since the first 7 golden
-        # samples use per_sample_weights and are filtered out by skip_if.
-        max_samples_per_op_dtype=(
-            16 if op_testing._COMPUTE_GRAD.value else None
         ),
     )
 
@@ -2467,27 +2453,16 @@ class TestOps(op_testing.OpInfoTestBase):
 
   @category("foreach")
   def test_foreach_add(self):
-    self.do_test_op(
-        "_foreach_add",
-        # TODO(b/485291373): fix _foreach_add() failing with complex dtypes.
-        exclude_dtypes=COMPLEX_DTYPES,
-        # TODO(b/485291373): fix _foreach_add_() failing with complex dtypes.
-        exclude_inplace_dtypes=COMPLEX_DTYPES,
-    )
+    self.do_test_op("_foreach_add")
 
   @category("foreach")
   def test_foreach_addcdiv(self):
     self.do_test_op(
         "_foreach_addcdiv",
-        # TODO(b/485291373): fix _foreach_addcdiv() failing with complex dtypes.
-        exclude_dtypes=COMPLEX_DTYPES
         # TODO(b/589910660): Eager CUDA rejects bool (TorchTPU matches eager);
         # compiled CUDA/Inductor widens via decomposition.
-        + _if_tpu_vs_gpu_compiled((torch.bool,), ()),
-        # TODO(b/485291373): fix _foreach_addcdiv_() failing with complex
-        # dtypes.
-        exclude_inplace_dtypes=COMPLEX_DTYPES
-        + _if_tpu_vs_gpu_compiled((torch.bool,), ()),
+        exclude_dtypes=_if_tpu_vs_gpu_compiled((torch.bool,), ()),
+        exclude_inplace_dtypes=_if_tpu_vs_gpu_compiled((torch.bool,), ()),
         # Skip calls where 'value' is a list of scalars (PyTorch OpInfo passes
         # 'value' kwarg which the C++ binding rejects for list of scalars).
         skip_if=lambda _variant, op_input: (
@@ -2503,10 +2478,7 @@ class TestOps(op_testing.OpInfoTestBase):
         # TODO(b/589910660): Eager CUDA rejects bool (TorchTPU matches eager);
         # compiled CUDA/Inductor widens via decomposition.
         exclude_dtypes=_if_tpu_vs_gpu_compiled((torch.bool,), ()),
-        # TODO(b/485291373): fix _foreach_addcmul_() failing with complex
-        # dtypes.
-        exclude_inplace_dtypes=COMPLEX_DTYPES
-        + _if_tpu_vs_gpu_compiled((torch.bool,), ()),
+        exclude_inplace_dtypes=_if_tpu_vs_gpu_compiled((torch.bool,), ()),
         # Skip calls where 'value' is a list of scalars (PyTorch OpInfo passes
         # 'value' kwarg which the C++ binding rejects for list of scalars).
         skip_if=lambda _variant, op_input: (
@@ -2588,7 +2560,7 @@ class TestOps(op_testing.OpInfoTestBase):
         torch.uint8,
         torch.int8,
         torch.int16,
-    ) + COMPLEX_DTYPES
+    )
     if (
         op_testing.is_tpu_vs_gpu_compiled()
         and test_utils.get_torch_version() < (2, 13, 0)
@@ -2600,10 +2572,7 @@ class TestOps(op_testing.OpInfoTestBase):
       exclude_inplace_dtypes += (torch.bool, torch.int32, torch.int64)
     self.do_test_op(
         "_foreach_div",
-        # TODO(b/485291373): fix _foreach_div() failing with complex dtypes.
-        exclude_dtypes=COMPLEX_DTYPES,
-        # TODO(b/485291373): fix _foreach_div_() failing with integral and
-        # complex dtypes.
+        # TODO(cbasile): fix _foreach_div_() failing with integral dtypes.
         exclude_inplace_dtypes=exclude_inplace_dtypes,
     )
 
@@ -2647,9 +2616,7 @@ class TestOps(op_testing.OpInfoTestBase):
         # TODO(b/589910660): Eager CUDA rejects integer dtypes (TorchTPU
         # matches eager); compiled CUDA/Inductor widens via decomposition.
         exclude_dtypes=_if_tpu_vs_gpu_compiled(_INTEGER_DTYPES, ()),
-        # TODO(b/485291373): fix _foreach_lerp_() failing with complex dtypes.
-        exclude_inplace_dtypes=(torch.complex64,)
-        + _if_tpu_vs_gpu_compiled(_INTEGER_DTYPES, ()),
+        exclude_inplace_dtypes=_if_tpu_vs_gpu_compiled(_INTEGER_DTYPES, ()),
     )
 
   @category("foreach")
@@ -2722,13 +2689,7 @@ class TestOps(op_testing.OpInfoTestBase):
 
   @category("foreach")
   def test_foreach_mul(self):
-    self.do_test_op(
-        "_foreach_mul",
-        # TODO(b/485291373): fix _foreach_mul() failing with complex dtypes.
-        exclude_dtypes=COMPLEX_DTYPES,
-        # TODO(b/485291373): fix _foreach_mul_() failing with complex dtypes.
-        exclude_inplace_dtypes=COMPLEX_DTYPES,
-    )
+    self.do_test_op("_foreach_mul")
 
   @category("foreach")
   def test_foreach_neg(self):
@@ -2820,10 +2781,6 @@ class TestOps(op_testing.OpInfoTestBase):
   def test_foreach_sub(self):
     self.do_test_op(
         "_foreach_sub",
-        # TODO: fix _foreach_sub() failing with complex dtypes.
-        exclude_dtypes=COMPLEX_DTYPES,
-        # TODO: fix _foreach_sub_() failing with complex dtypes.
-        exclude_inplace_dtypes=COMPLEX_DTYPES,
         # TODO(b/589910660): Eager CUDA rejects bool scalar arg and bool
         # tensor minus scalar (TorchTPU matches eager); Inductor widens them.
         skip_if=lambda _variant, op_input: (

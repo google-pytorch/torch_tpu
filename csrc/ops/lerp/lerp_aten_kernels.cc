@@ -175,38 +175,30 @@ at::Tensor& AtenLerpTensorOut(const at::Tensor& self, const at::Tensor& end,
 at::Tensor& AtenLerpScalarOut(const at::Tensor& self, const at::Tensor& end,
                               const at::Scalar& weight, at::Tensor& out) {
   auto promoted_weight = PromoteScalar(weight);
-  TT_KERNEL(
-      OpName::kLerpScalarOut, param_keys, (self, end, promoted_weight, out), {
-        TT_THROW_IF_ERROR(ValidateLerpCommonInputs(self, end, out));
+  TT_KERNEL(OpName::kLerpScalarOut, param_keys,
+            (self, end, promoted_weight, out), {
+              TT_THROW_IF_ERROR(ValidateLerpCommonInputs(self, end, out));
 
-        const at::ScalarType result_dtype = self.scalar_type();
-        TT_THROW_IF_ERROR(ValidateLerpResultAndOutDtype(
-            result_dtype, out, OutDtypePolicy::kSafeCast));
+              const at::ScalarType result_dtype = self.scalar_type();
+              TT_THROW_IF_ERROR(ValidateLerpResultAndOutDtype(
+                  result_dtype, out, OutDtypePolicy::kSafeCast));
 
-        const at::ScalarType compute_dtype =
-            InferComputationDtype(result_dtype);
-        TT_ASSIGN_OR_THROW(const bool can_cast_weight,
-                           CanCastScalarWithoutOverflow(
-                               promoted_weight.scalar(), compute_dtype));
-        TT_CHECK_THROW(can_cast_weight, error::kInvalidArgument)
-            << "value cannot be converted to type " << ToString(compute_dtype)
-            << " without overflow";
+              const at::ScalarType compute_dtype =
+                  InferComputationDtype(result_dtype);
+              TT_ASSIGN_OR_THROW(const bool can_cast_weight,
+                                 CanCastScalarWithoutOverflow(
+                                     promoted_weight.scalar(), compute_dtype));
+              TT_CHECK_THROW(can_cast_weight, error::kInvalidArgument)
+                  << "value cannot be converted to type "
+                  << ToString(compute_dtype) << " without overflow";
 
-        // Demote real scalars for complex inputs to the matching real dtype so
-        // `MakeBuffer` preserves float64 precision for complex128 instead of
-        // downcasting ComplexDouble -> ComplexFloat; BuildLerpShlo widens to
-        // `compute_dtype` via ComplexSafeConvertElementType.
-        const at::ScalarType weight_dtype =
-            (IsComplex(compute_dtype) && !promoted_weight.scalar().isComplex())
-                ? c10::toRealValueType(compute_dtype)
-                : compute_dtype;
-        TT_ASSIGN_OR_THROW(const at::Tensor weight_tensor,
-                           promoted_weight.GetTensor(weight_dtype));
-        TT_THROW_IF_ERROR(DispatchLerpOut(self, end, weight_tensor, out,
-                                          compute_dtype,
-                                          std::move(param_keys)));
-        return out;
-      });
+              TT_ASSIGN_OR_THROW(const at::Tensor weight_tensor,
+                                 promoted_weight.GetTensor(compute_dtype));
+              TT_THROW_IF_ERROR(DispatchLerpOut(self, end, weight_tensor, out,
+                                                compute_dtype,
+                                                std::move(param_keys)));
+              return out;
+            });
 }
 
 }  // namespace torch_tpu

@@ -7893,6 +7893,49 @@ Supported combinations for non-constant padding:
     ):
       torch._foreach_add_(self_list, [1, 1])
 
+  @parameterized.product(
+      (
+          dict(op=torch._foreach_add_, op_name="foreach_add_"),
+          dict(op=torch._foreach_mul_, op_name="foreach_mul_"),
+          dict(op=torch._foreach_pow_, op_name="foreach_pow_"),
+      ),
+      (
+          dict(scalar=1 + 2j),
+          dict(scalar=[1 + 2j]),
+      ),
+      (
+          dict(
+              dtype=torch.float16,
+              tpu_dtype="float16",
+              gpu_result_dtype="ComplexHalf",
+              gpu_out_dtype="Half",
+          ),
+          dict(
+              dtype=torch.bfloat16,
+              tpu_dtype="bfloat16",
+              gpu_result_dtype="BComplex32",
+              gpu_out_dtype="BFloat16",
+          ),
+      ),
+  )
+  def test_foreach_inplace_low_precision_float_and_complex_scalar(
+      self,
+      op,
+      op_name: str,
+      scalar,
+      dtype: torch.dtype,
+      tpu_dtype: str,
+      gpu_result_dtype: str,
+      gpu_out_dtype: str,
+  ):
+    self_list = [torch.tensor([1.0, 2.0], dtype=dtype, device=et.device())]
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu=f"""{op_name}(): expected the scalar dtype to be castable to the tensor dtype (e.g. bool to int or int to float), got complex128 and {tpu_dtype}""",
+        gpu=f"""result type {gpu_result_dtype} can't be cast to the desired output type {gpu_out_dtype}""",
+    ):
+      op(self_list, scalar)
+
   def test_foreach_sub_bool(self):
     self_list = [
         torch.ones(5, device=et.device()),
@@ -8820,6 +8863,68 @@ Supported combinations for non-constant padding:
       torch._foreach_pow_([f, x], [-2, -2])
     if et.is_on_tpu():
       self.assertEqual(f.tolist(), [2.0])
+
+  @parameterized.named_parameters(
+      (
+          "complex_scalar",
+          torch.ops.aten._foreach_lerp.Scalar,
+          "foreach_lerp",
+          0.5 + 1.0j,
+      ),
+      (
+          "complex_scalar_inplace",
+          torch.ops.aten._foreach_lerp_.Scalar,
+          "foreach_lerp_",
+          0.5 + 1.0j,
+      ),
+      (
+          "complex_scalar_list",
+          torch.ops.aten._foreach_lerp.ScalarList,
+          "foreach_lerp",
+          [0.5 + 1.0j],
+      ),
+      (
+          "complex_scalar_list_inplace",
+          torch.ops.aten._foreach_lerp_.ScalarList,
+          "foreach_lerp_",
+          [0.5 + 1.0j],
+      ),
+      (
+          "overflow_scalar",
+          torch.ops.aten._foreach_lerp.Scalar,
+          "foreach_lerp",
+          1e40,
+      ),
+      (
+          "overflow_scalar_inplace",
+          torch.ops.aten._foreach_lerp_.Scalar,
+          "foreach_lerp_",
+          1e40,
+      ),
+      (
+          "overflow_scalar_list",
+          torch.ops.aten._foreach_lerp.ScalarList,
+          "foreach_lerp",
+          [1e40],
+      ),
+      (
+          "overflow_scalar_list_inplace",
+          torch.ops.aten._foreach_lerp_.ScalarList,
+          "foreach_lerp_",
+          [1e40],
+      ),
+  )
+  def test_foreach_lerp_scalar_weight_conversion_error(
+      self, op: Callable[..., Any], op_name: str, weight: Any
+  ):
+    a = [torch.ones(2, device=et.device(), dtype=torch.float32)]
+    b = [torch.ones(2, device=et.device(), dtype=torch.float32)]
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu=f"""{op_name}(): value cannot be converted to type float32 without overflow""",
+        gpu="""value cannot be converted to type float without overflow""",
+    ):
+      op(a, b, weight)
 
   def test_foreach_unary_ops_complex(self):
     for dtype in [torch.complex64, torch.complex128]:
@@ -11723,6 +11828,173 @@ Note: this function is intended to be used with the output produced by torch.lin
       ):
         torch.ops.aten._embedding_bag(
             weight, indices, offsets, False, 0, False, None, False, -1
+        )
+
+  def test_embedding_bag_dense_backward_invalid_mode(self):
+    grad = torch.randn(2, 3, device=et.device())
+    indices = torch.tensor([0, 1], dtype=torch.long, device=et.device())
+    o2b = torch.tensor([0, 1], dtype=torch.long, device=et.device())
+    bs = torch.tensor([1, 1], dtype=torch.long, device=et.device())
+    maxi = torch.tensor([0, 1], dtype=torch.long, device=et.device())
+
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""embedding_bag_dense_backward(): expected mode to be sum (0), mean (1), or max (2), got 3""",
+        gpu="""Unknown mode for embedding_bag_backward_cuda 3""",
+    ):
+      torch.ops.aten._embedding_bag_dense_backward(
+          grad, indices, o2b, bs, maxi, 5, False, 3, None, -1
+      )
+
+  def test_embedding_bag_dense_backward_invalid_grad_dtype(self):
+    grad = torch.ones(2, 3, dtype=torch.int64, device=et.device())
+    indices = torch.tensor([0, 1], dtype=torch.long, device=et.device())
+    o2b = torch.tensor([0, 1], dtype=torch.long, device=et.device())
+    bs = torch.tensor([1, 1], dtype=torch.long, device=et.device())
+    maxi = torch.tensor([0, 1], dtype=torch.long, device=et.device())
+
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""embedding_bag_dense_backward(): expected grad dtype to be float16, bfloat16, float32, or float64, got int64""",
+        gpu=""""embedding_bag_backward_cuda_compute_grad_weight" not implemented for 'Long'""",
+    ):
+      torch.ops.aten._embedding_bag_dense_backward(
+          grad, indices, o2b, bs, maxi, 5, False, 0, None, -1
+      )
+
+  def test_embedding_bag_dense_backward_psw_invalid_mode(self):
+    grad = torch.randn(2, 3, device=et.device())
+    indices = torch.tensor([0, 1], dtype=torch.long, device=et.device())
+    o2b = torch.tensor([0, 1], dtype=torch.long, device=et.device())
+    bs = torch.tensor([1, 1], dtype=torch.long, device=et.device())
+    maxi = torch.tensor([0, 1], dtype=torch.long, device=et.device())
+    psw = torch.ones(2, device=et.device())
+
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""embedding_bag_dense_backward(): per_sample_weights only supported for mode='sum'""",
+        gpu=re.compile(r".*!per_sample_weights\.defined\(\).*", re.DOTALL),
+    ):
+      torch.ops.aten._embedding_bag_dense_backward(
+          grad, indices, o2b, bs, maxi, 5, False, 1, psw, -1
+      )
+
+  def test_embedding_bag_dense_backward_psw_dtype_mismatch(self):
+    grad = torch.randn(2, 3, dtype=torch.float32, device=et.device())
+    indices = torch.tensor([0, 1], dtype=torch.long, device=et.device())
+    o2b = torch.tensor([0, 1], dtype=torch.long, device=et.device())
+    bs = torch.tensor([1, 1], dtype=torch.long, device=et.device())
+    maxi = torch.tensor([0, 1], dtype=torch.long, device=et.device())
+    psw = torch.ones(2, dtype=torch.float64, device=et.device())
+
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""embedding_bag_dense_backward(): expected per_sample_weights and grad to have the same dtype, got float64 and float32""",
+        gpu="""expected scalar type Float but found Double""",
+    ):
+      torch.ops.aten._embedding_bag_dense_backward(
+          grad, indices, o2b, bs, maxi, 5, False, 0, psw, -1
+      )
+
+  def test_embedding_bag_dense_backward_negative_num_weights(self):
+    grad = torch.randn(2, 3, device=et.device())
+    indices = torch.tensor([0, 1], dtype=torch.long, device=et.device())
+    o2b = torch.tensor([0, 1], dtype=torch.long, device=et.device())
+    bs = torch.tensor([1, 1], dtype=torch.long, device=et.device())
+    maxi = torch.tensor([0, 1], dtype=torch.long, device=et.device())
+
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""embedding_bag_dense_backward(): expected num_weights >= 0, got -1""",
+        gpu="""zeros: Dimension size must be non-negative.""",
+    ):
+      torch.ops.aten._embedding_bag_dense_backward(
+          grad, indices, o2b, bs, maxi, -1, False, 0, None, -1
+      )
+
+  def test_embedding_bag_per_sample_weights_backward_invalid_mode(self):
+    grad = torch.randn(2, 3, device=et.device())
+    weight = torch.randn(5, 3, device=et.device())
+    indices = torch.tensor([0, 1], dtype=torch.long, device=et.device())
+    offsets = torch.tensor([0, 1], dtype=torch.long, device=et.device())
+    o2b = torch.tensor([0, 1], dtype=torch.long, device=et.device())
+
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""embedding_bag_per_sample_weights_backward(): per_sample_weights only supported for mode='sum'""",
+        gpu="""embedding_bag_backward: per_sample_weights only supported for mode='sum'""",
+    ):
+      torch.ops.aten._embedding_bag_per_sample_weights_backward(
+          grad, weight, indices, offsets, o2b, 1, -1
+      )
+
+  def test_embedding_bag_per_sample_weights_backward_dtype_mismatch(self):
+    grad = torch.randn(2, 3, dtype=torch.float32, device=et.device())
+    weight = torch.randn(5, 3, dtype=torch.float64, device=et.device())
+    indices = torch.tensor([0, 1], dtype=torch.long, device=et.device())
+    offsets = torch.tensor([0, 1], dtype=torch.long, device=et.device())
+    o2b = torch.tensor([0, 1], dtype=torch.long, device=et.device())
+
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""embedding_bag_per_sample_weights_backward(): expected weight and grad to have the same dtype, got float64 and float32""",
+        gpu="""expected scalar type Float but found Double""",
+    ):
+      torch.ops.aten._embedding_bag_per_sample_weights_backward(
+          grad, weight, indices, offsets, o2b, 0, -1
+      )
+
+  def test_embedding_bag_per_sample_weights_backward_invalid_dims(self):
+    grad = torch.randn(2, 3, device=et.device())
+    weight = torch.randn(5, 3, device=et.device())
+    indices = torch.tensor([0, 1], dtype=torch.long, device=et.device())
+    offsets = torch.tensor([0, 1], dtype=torch.long, device=et.device())
+    o2b = torch.tensor([0, 1], dtype=torch.long, device=et.device())
+
+    with self.subTest("grad_not_2d"):
+      grad_1d = torch.randn(3, device=et.device())
+      with et.assert_raises_message(
+          RuntimeError,
+          tpu="""embedding_bag_per_sample_weights_backward(): expected grad to be 2D, got 1D""",
+          gpu=re.compile(r".*grad\.dim\(\) == 2.*", re.DOTALL),
+      ):
+        torch.ops.aten._embedding_bag_per_sample_weights_backward(
+            grad_1d, weight, indices, offsets, o2b, 0, -1
+        )
+
+    with self.subTest("weight_not_2d"):
+      weight_1d = torch.randn(5, device=et.device())
+      with et.assert_raises_message(
+          RuntimeError,
+          tpu="""embedding_bag_per_sample_weights_backward(): expected weight to be 2D, got 1D""",
+          gpu=re.compile(r".*weight\.dim\(\) == 2.*", re.DOTALL),
+      ):
+        torch.ops.aten._embedding_bag_per_sample_weights_backward(
+            grad, weight_1d, indices, offsets, o2b, 0, -1
+        )
+
+    with self.subTest("indices_not_1d"):
+      indices_2d = torch.tensor([[0, 1]], dtype=torch.long, device=et.device())
+      with et.assert_raises_message(
+          RuntimeError,
+          tpu="""embedding_bag_per_sample_weights_backward(): expected indices to be 1D, got 2D""",
+          gpu=re.compile(r".*indices\.dim\(\) == 1.*", re.DOTALL),
+      ):
+        torch.ops.aten._embedding_bag_per_sample_weights_backward(
+            grad, weight, indices_2d, offsets, o2b, 0, -1
+        )
+
+    with self.subTest("embedding_dim_mismatch"):
+      weight_bad_dim = torch.randn(5, 4, device=et.device())
+      with et.assert_raises_message(
+          RuntimeError,
+          tpu="""embedding_bag_per_sample_weights_backward(): expected weight and grad to have the same embedding dimension, got 4 and 3""",
+          gpu=re.compile(
+              r".*weight\.size\(1\) == embedding_features.*", re.DOTALL
+          ),
+      ):
+        torch.ops.aten._embedding_bag_per_sample_weights_backward(
+            grad, weight_bad_dim, indices, offsets, o2b, 0, -1
         )
 
   def test_embedding_sparse_scale_grad_by_freq_error(self):
@@ -29088,6 +29360,45 @@ class MaskedSoftmaxErrorTest(et.ErrorTestBase):
           self_2d, src_wrong_size, dim=0, index=0, out=out_2d
       )
 
+    out_cpu = torch.empty(2, 3, dtype=torch.float32, device="cpu")
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""select_scatter(): expected out to be on tpu, got cpu""",
+        gpu="""Expected out tensor to have device cuda:0, but got cpu instead""",
+    ):
+      torch.ops.aten.select_scatter.out(
+          self_2d, src_1d, dim=0, index=0, out=out_cpu
+      )
+
+    self_empty = torch.empty(0, 3, dtype=torch.float32, device=et.device())
+    src_empty = torch.empty(0, dtype=torch.float32, device=et.device())
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""select_scatter(): expected out to be on tpu, got cpu""",
+        gpu="""Expected out tensor to have device cuda:0, but got cpu instead""",
+    ):
+      torch.ops.aten.select_scatter.out(
+          self_empty, src_empty, dim=1, index=0, out=out_cpu
+      )
+    if et.is_on_tpu():
+      # TPU validates out's device before resizing; PyTorch CUDA resizes out
+      # first.
+      self.assertEqual(out_cpu.shape, (2, 3))
+
+    out_overlap = torch.empty(
+        1, dtype=torch.float32, device=et.device()
+    ).expand(2, 3)
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""select_scatter(): inplace writes to overlapping views are undefined behavior and are not supported.
+Because multiple logical tensor indices point to the same buffer elements, writes from multiple indices may overwrite each other.
+Please use clone() or contiguous() to copy the tensor before writing""",
+        gpu="""unsupported operation: more than one element of the written-to tensor refers to a single memory location. Please clone() the tensor before performing the operation.""",
+    ):
+      torch.ops.aten.select_scatter.out(
+          self_2d, src_1d, dim=0, index=0, out=out_overlap
+      )
+
   def test_slice_scatter_errors(self):
     self_2d = torch.ones(4, 3, device=et.device())
     src_2d = torch.ones(2, 3, device=et.device())
@@ -29161,6 +29472,55 @@ class MaskedSoftmaxErrorTest(et.ErrorTestBase):
     ):
       torch.ops.aten.slice_scatter.out(
           self_2d, src_wrong_size, dim=0, start=0, end=2, step=1, out=out_2d
+      )
+
+    out_cpu = torch.empty(4, 3, dtype=torch.float32, device="cpu")
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""slice_scatter(): expected out to be on tpu, got cpu""",
+        gpu="""Expected out tensor to have device cuda:0, but got cpu instead""",
+    ):
+      torch.ops.aten.slice_scatter.out(
+          self_2d, src_2d, dim=0, start=0, end=2, step=1, out=out_cpu
+      )
+
+    self_empty = torch.empty(0, 3, dtype=torch.float32, device=et.device())
+    src_empty_zero = torch.empty(0, 2, dtype=torch.float32, device=et.device())
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""slice_scatter(): expected out to be on tpu, got cpu""",
+        gpu="""Expected out tensor to have device cuda:0, but got cpu instead""",
+    ):
+      torch.ops.aten.slice_scatter.out(
+          self_empty, src_empty_zero, dim=1, start=0, end=2, step=1, out=out_cpu
+      )
+    if et.is_on_tpu():
+      # TPU validates out's device before resizing; PyTorch CUDA resizes out
+      # first.
+      self.assertEqual(out_cpu.shape, (4, 3))
+
+    src_empty_slice = torch.empty(0, 3, dtype=torch.float32, device=et.device())
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""slice_scatter(): expected out to be on tpu, got cpu""",
+        gpu="""Expected out tensor to have device cuda:0, but got cpu instead""",
+    ):
+      torch.ops.aten.slice_scatter.out(
+          self_2d, src_empty_slice, dim=0, start=2, end=2, step=1, out=out_cpu
+      )
+
+    out_overlap = torch.empty(
+        1, dtype=torch.float32, device=et.device()
+    ).expand(4, 3)
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""slice_scatter(): inplace writes to overlapping views are undefined behavior and are not supported.
+Because multiple logical tensor indices point to the same buffer elements, writes from multiple indices may overwrite each other.
+Please use clone() or contiguous() to copy the tensor before writing""",
+        gpu="""unsupported operation: more than one element of the written-to tensor refers to a single memory location. Please clone() the tensor before performing the operation.""",
+    ):
+      torch.ops.aten.slice_scatter.out(
+          self_2d, src_2d, dim=0, start=0, end=2, step=1, out=out_overlap
       )
 
   def test_tensor_factories_errors(self):

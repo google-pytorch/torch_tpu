@@ -354,15 +354,6 @@ class TpuOnlyErrorTest(et.TpuOnlyErrorTestBase):
       with torch.tpu.LayoutContext(layout):
         t.to(et.device())
 
-  @et.why_tpu_only("TODO: support complex128 dtype on TPU")
-  def test_fill_complex128(self):
-    with et.assert_raises_message(
-        NotImplementedError,
-        tpu="""fill_(): complex128 dtype is not supported""",
-    ):
-      t = torch.empty((2, 2), dtype=torch.complex128, device=et.device())
-      t.fill_(1.0)
-
   @et.why_tpu_only(
       "TPU masked_scatter uses int32 source offsets. GPU supports larger"
       " offsets."
@@ -660,25 +651,6 @@ Please use clone() or contiguous() to copy the tensor before writing""",
       with et.assert_raises_message(
           NotImplementedError,
           tpu=f"""{op_name}(): TorchTPU does not yet support dtype complex32""",
-      ):
-        fn()
-
-  @et.why_tpu_only("TODO: support complex128 dtype on TPU.")
-  def test_tensor_factories_complex128_unsupported(self):
-    t = torch.empty((2, 3), dtype=torch.float32, device=et.device())
-    for op_name, fn in (
-        (
-            "full",
-            lambda: torch.full(
-                (2, 3), 1.0, dtype=torch.complex128, device=et.device()
-            ),
-        ),
-        ("full_like", lambda: torch.full_like(t, 1.0, dtype=torch.complex128)),
-        ("new_full", lambda: t.new_full((2, 3), 1.0, dtype=torch.complex128)),
-    ):
-      with et.assert_raises_message(
-          NotImplementedError,
-          tpu=f"""{op_name}(): complex128 dtype is not supported""",
       ):
         fn()
 
@@ -5012,6 +4984,71 @@ module {
             -1,
         )
 
+  @et.why_tpu_only(
+      "CUDA reads grad/offset2bag as flat pointers without rank checks and does"
+      " not recompute empty offset2bag from offsets; TPU validates tensor ranks"
+      " and offsets length."
+  )
+  def test_embedding_bag_backward_tpu_shape_checks(self):
+    grad = torch.randn(2, 3, device="tpu")
+    weight = torch.randn(5, 3, device="tpu")
+    indices = torch.tensor([0, 1], dtype=torch.long, device="tpu")
+    offsets = torch.tensor([0, 1], dtype=torch.long, device="tpu")
+    o2b = torch.tensor([0, 1], dtype=torch.long, device="tpu")
+    o2b_2d = torch.tensor([[0, 1]], dtype=torch.long, device="tpu")
+    bs = torch.tensor([1, 1], dtype=torch.long, device="tpu")
+    maxi = torch.tensor([0, 1], dtype=torch.long, device="tpu")
+
+    with self.subTest("dense_backward_grad_not_2d"):
+      grad_1d = torch.randn(3, device="tpu")
+      with et.assert_raises_message(
+          RuntimeError,
+          tpu="""embedding_bag_dense_backward(): expected grad to be 2D, got 1D""",
+      ):
+        torch.ops.aten._embedding_bag_dense_backward(
+            grad_1d, indices, o2b, bs, maxi, 5, False, 0, None, -1
+        )
+
+    with self.subTest("dense_backward_offset2bag_not_1d"):
+      with et.assert_raises_message(
+          RuntimeError,
+          tpu="""embedding_bag_dense_backward(): expected offset2bag to be 1D, got 2D""",
+      ):
+        torch.ops.aten._embedding_bag_dense_backward(
+            grad, indices, o2b_2d, bs, maxi, 5, False, 0, None, -1
+        )
+
+    with self.subTest("psw_backward_offset2bag_not_1d"):
+      with et.assert_raises_message(
+          RuntimeError,
+          tpu="""embedding_bag_per_sample_weights_backward(): expected offset2bag to be 1D, got 2D""",
+      ):
+        torch.ops.aten._embedding_bag_per_sample_weights_backward(
+            grad, weight, indices, offsets, o2b_2d, 0, -1
+        )
+
+    with self.subTest("psw_backward_empty_o2b_offsets_not_1d"):
+      empty_o2b = torch.empty(0, dtype=torch.long, device="tpu")
+      offsets_2d = torch.tensor([[0, 1]], dtype=torch.long, device="tpu")
+      with et.assert_raises_message(
+          RuntimeError,
+          tpu="""embedding_bag_per_sample_weights_backward(): expected offsets to be 1D, got 2D""",
+      ):
+        torch.ops.aten._embedding_bag_per_sample_weights_backward(
+            grad, weight, indices, offsets_2d, empty_o2b, 0, -1
+        )
+
+    with self.subTest("psw_backward_empty_o2b_offsets_too_short"):
+      empty_o2b = torch.empty(0, dtype=torch.long, device="tpu")
+      short_offsets = torch.tensor([0], dtype=torch.long, device="tpu")
+      with et.assert_raises_message(
+          RuntimeError,
+          tpu="""embedding_bag_per_sample_weights_backward(): expected offsets length >= batch size (2), got 1""",
+      ):
+        torch.ops.aten._embedding_bag_per_sample_weights_backward(
+            grad, weight, indices, short_offsets, empty_o2b, 0, -1
+        )
+
   @et.why_tpu_only("PReLU weight shape broadcastability check on TPU.")
   def test_prelu_kernel_weight_shape_not_broadcastable(self):
     self_tensor = torch.ones(2, 3, device=et.device(), dtype=torch.float32)
@@ -6197,6 +6234,77 @@ module {
         tpu=tpu_msg,
     ):
       torch.ops.aten.unfold_backward(grad_in, input_sizes, 0, size, step)
+
+  @et.why_tpu_only(
+      "PyTorch CUDA allows cross-device copy_() between CPU and CUDA tensors in"
+      " select_scatter."
+  )
+  def test_select_scatter_mixed_device_errors(self):
+    self_empty_tpu = torch.empty(0, 3, dtype=torch.float32, device=et.device())
+    src_empty_cpu = torch.empty(0, dtype=torch.float32, device="cpu")
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""select_scatter(): expected src to be on tpu, got cpu""",
+    ):
+      torch.select_scatter(self_empty_tpu, src_empty_cpu, dim=1, index=0)
+
+    self_empty_cpu = torch.empty(0, 3, dtype=torch.float32, device="cpu")
+    src_empty_tpu = torch.empty(0, dtype=torch.float32, device=et.device())
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""select_scatter(): expected self to be on tpu, got cpu""",
+    ):
+      torch.select_scatter(self_empty_cpu, src_empty_tpu, dim=1, index=0)
+
+  @et.why_tpu_only(
+      "PyTorch CUDA allows cross-device copy_() between CPU and CUDA tensors in"
+      " slice_scatter."
+  )
+  def test_slice_scatter_mixed_device_errors(self):
+    self_tpu = torch.zeros(4, 3, dtype=torch.float32, device=et.device())
+    src_empty_slice_cpu = torch.zeros(0, 3, dtype=torch.float32, device="cpu")
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""slice_scatter(): expected src to be on tpu, got cpu""",
+    ):
+      torch.slice_scatter(
+          self_tpu, src_empty_slice_cpu, dim=0, start=2, end=2, step=1
+      )
+
+    self_empty_cpu = torch.zeros(0, 3, dtype=torch.float32, device="cpu")
+    src_empty_tpu = torch.zeros(0, 2, dtype=torch.float32, device=et.device())
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""slice_scatter(): expected self to be on tpu, got cpu""",
+    ):
+      torch.slice_scatter(
+          self_empty_cpu, src_empty_tpu, dim=1, start=0, end=2, step=1
+      )
+
+  @et.why_tpu_only("Bounded dynamism is TPU-specific.")
+  def test_slice_scatter_dynamic_src_strided_unsupported(self):
+    with execution_mode.set_eager_mode(EagerMode.DEFER_AND_FUSE):
+      self_tpu = torch.zeros(10, 3, dtype=torch.float32, device=et.device())
+      src_tpu = torch.ones(4, 3, dtype=torch.float32, device=et.device())
+      dynamism.mark_dynamic(src_tpu, 0, 2, 8)
+      with et.assert_raises_message(
+          NotImplementedError,
+          tpu="""slice_scatter(): dynamic slice dimension 0 with step > 1 is not supported""",
+      ):
+        torch.slice_scatter(
+            self_tpu, src_tpu, dim=0, start=0, end=8, step=2
+        ).cpu()
+
+      self_dyn = torch.zeros(10, 3, dtype=torch.float32, device=et.device())
+      src_static = torch.ones(2, 3, dtype=torch.float32, device=et.device())
+      dynamism.mark_dynamic(self_dyn, 0, 6, 12)
+      with et.assert_raises_message(
+          NotImplementedError,
+          tpu="""slice_scatter(): dynamic slice dimension 0 with negative start and step > 1 is not supported""",
+      ):
+        torch.slice_scatter(
+            self_dyn, src_static, dim=0, start=-4, end=None, step=2
+        ).cpu()
 
 
 class PyBindErrorUtilsErrorsTest(et.TpuOnlyErrorTestBase):
