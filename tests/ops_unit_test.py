@@ -317,6 +317,52 @@ def _assert_backward_of_each_requires_grad_subset(
       test_case.assert_close_tpu_vs_cpu(grads_fn, rtol=1e-3, atol=1e-3)
 
 
+def _f64_pow_edge_bases_and_exps():
+  bases = torch.tensor(
+      [
+          float("-inf"),
+          -2.5,
+          -2.0,
+          -1.0,
+          -0.5,
+          -0.0,
+          0.0,
+          0.5,
+          1.0,
+          2.0,
+          2.5,
+          float("inf"),
+          float("nan"),
+      ],
+      dtype=torch.float64,
+  )
+  exps = torch.tensor(
+      [
+          float("-inf"),
+          float(-(2**53)),
+          float(-(2**53 - 1)),
+          -3.0,
+          -2.5,
+          -2.0,
+          -1.0,
+          -0.5,
+          -0.0,
+          0.0,
+          0.5,
+          1.0,
+          1.5,
+          2.0,
+          3.0,
+          float(2**53 - 1),
+          float(2**53),
+          float("inf"),
+          float("nan"),
+      ],
+      dtype=torch.float64,
+  )
+  return bases, exps
+
+
 class OpsUnitTest(TorchTpuVsCpuTestBase):
   """Tests for ops using custom values.
 
@@ -329,6 +375,7 @@ class OpsUnitTest(TorchTpuVsCpuTestBase):
       op_fn=[
           ("add", lambda s, t1, t2: torch.add(t1, t2)),
           ("div", lambda s, t1, t2: torch.div(t1, t2)),
+          ("pow", lambda s, t1, t2: torch.pow(t1, t2)),
           ("addcdiv", lambda s, t1, t2: torch.addcdiv(s, t1, t2, value=3.14)),
           ("addcmul", lambda s, t1, t2: torch.addcmul(s, t1, t2, value=3.14)),
       ],
@@ -336,7 +383,7 @@ class OpsUnitTest(TorchTpuVsCpuTestBase):
   def test_dynamic_float64_elementwise_and_fused_ops(self, dtype, op_fn):
     """Tests dynamic shapes for float64 (and f32 baseline) ops.
 
-    Covers add, div, addcdiv, and addcmul ops (X64 split layout handling).
+    Covers add, div, pow, addcdiv, and addcmul ops (X64 split layout handling).
     """
     torch.manual_seed(42)
 
@@ -11167,6 +11214,118 @@ class OpsUnitTest(TorchTpuVsCpuTestBase):
         return out, x.grad
 
       self.assert_close_tpu_vs_cpu(compute)
+
+  def _assert_f64_pow_parity(self, actual_cpu, expected_cpu):
+    utils.assert_close(actual_cpu, expected_cpu)
+    self.assertEqual(
+        torch.signbit(actual_cpu.nan_to_num()),
+        torch.signbit(expected_cpu.nan_to_num()),
+    )
+
+  def test_pow_float64_ieee754_edge_cases(self):
+    bases, exps = _f64_pow_edge_bases_and_exps()
+    base_grid = bases[:, None].expand(len(bases), len(exps)).clone()
+    exp_grid = exps[None, :].expand(len(bases), len(exps)).clone()
+
+    expected_cpu = torch.pow(base_grid, exp_grid)
+    actual_eager = torch.pow(base_grid.to("tpu"), exp_grid.to("tpu")).cpu()
+    self._assert_f64_pow_parity(actual_eager, expected_cpu)
+
+    compiled_pow = torch.compile(
+        lambda base, exp: torch.pow(base, exp),
+        backend="tpu",
+        fullgraph=True,
+        dynamic=False,
+    )
+    actual_compiled = compiled_pow(
+        base_grid.to("tpu"), exp_grid.to("tpu")
+    ).cpu()
+    self._assert_f64_pow_parity(actual_compiled, expected_cpu)
+
+  @parameterized.named_parameters(
+      dict(testcase_name="neg_3", scalar_exp=-3.0, check_compiled=True),
+      dict(testcase_name="neg_1", scalar_exp=-1.0, check_compiled=False),
+      dict(testcase_name="zero", scalar_exp=0.0, check_compiled=False),
+      dict(testcase_name="pos_3", scalar_exp=3.0, check_compiled=True),
+  )
+  def test_pow_float64_tensor_scalar_ieee754(self, scalar_exp, check_compiled):
+    bases, _ = _f64_pow_edge_bases_and_exps()
+    expected_cpu = torch.pow(bases, scalar_exp)
+    actual_eager = torch.pow(bases.to("tpu"), scalar_exp).cpu()
+    self._assert_f64_pow_parity(actual_eager, expected_cpu)
+
+    if check_compiled:
+      compiled_pow = torch.compile(
+          lambda base: torch.pow(base, scalar_exp),
+          backend="tpu",
+          fullgraph=True,
+          dynamic=False,
+      )
+      actual_compiled = compiled_pow(bases.to("tpu")).cpu()
+      self._assert_f64_pow_parity(actual_compiled, expected_cpu)
+
+  def test_pow_float64_scalar_signed_zero_cache_and_compiled(self):
+    _, exps = _f64_pow_edge_bases_and_exps()
+    exps_tpu = exps.to("tpu")
+
+    # Prime the eager scalar cache with +0.0 before running -0.0 so the pair
+    # directly guards the HashableScalar signed-zero cache fix.
+    self._assert_f64_pow_parity(
+        torch.pow(0.0, exps_tpu).cpu(), torch.pow(0.0, exps)
+    )
+    self._assert_f64_pow_parity(
+        torch.pow(-0.0, exps_tpu).cpu(), torch.pow(-0.0, exps)
+    )
+
+    compiled_pos_zero = torch.compile(
+        lambda exp: torch.pow(0.0, exp),
+        backend="tpu",
+        fullgraph=True,
+        dynamic=False,
+    )
+    compiled_neg_zero = torch.compile(
+        lambda exp: torch.pow(-0.0, exp),
+        backend="tpu",
+        fullgraph=True,
+        dynamic=False,
+    )
+    self._assert_f64_pow_parity(
+        compiled_pos_zero(exps_tpu).cpu(), torch.pow(0.0, exps)
+    )
+    self._assert_f64_pow_parity(
+        compiled_neg_zero(exps_tpu).cpu(), torch.pow(-0.0, exps)
+    )
+
+  def test_pow_float64_abs_neg_zero_signbit(self):
+    values_cpu = torch.tensor(
+        [-0.0, 0.0, -2.0, 2.0, float("-inf"), float("inf")],
+        dtype=torch.float64,
+    )
+
+    def compute_abs_and_pow(values):
+      abs_values = values.abs()
+      powered = torch.pow(abs_values, 3.0)
+      return 1.0 / abs_values, powered, 1.0 / powered
+
+    expected_inv_abs, expected_pow, expected_inv_pow = compute_abs_and_pow(
+        values_cpu
+    )
+    actual_inv_abs, actual_pow, actual_inv_pow = compute_abs_and_pow(
+        values_cpu.to("tpu")
+    )
+    self._assert_f64_pow_parity(actual_inv_abs.cpu(), expected_inv_abs)
+    self._assert_f64_pow_parity(actual_pow.cpu(), expected_pow)
+    self._assert_f64_pow_parity(actual_inv_pow.cpu(), expected_inv_pow)
+
+    compiled_fn = torch.compile(
+        compute_abs_and_pow, backend="tpu", fullgraph=True, dynamic=False
+    )
+    compiled_inv_abs, compiled_pow, compiled_inv_pow = compiled_fn(
+        values_cpu.to("tpu")
+    )
+    self._assert_f64_pow_parity(compiled_inv_abs.cpu(), expected_inv_abs)
+    self._assert_f64_pow_parity(compiled_pow.cpu(), expected_pow)
+    self._assert_f64_pow_parity(compiled_inv_pow.cpu(), expected_inv_pow)
 
   @parameterized.parameters(
       torch.float32,
@@ -32448,6 +32607,59 @@ class OpsGradUnitTest(TorchTpuVsCpuTestBase):
         )
     )
 
+    # Real-to-complex and complex-to-real/bool src conversions
+    for self_dtype, src_tensor in (
+        (torch.complex64, torch.arange(12, dtype=torch.float32).reshape(2, 6)),
+        (torch.complex64, torch.arange(12, dtype=torch.int32).reshape(2, 6)),
+        (torch.complex128, torch.arange(12, dtype=torch.float64).reshape(2, 6)),
+        (
+            torch.float32,
+            torch.complex(
+                torch.arange(12, dtype=torch.float32).reshape(2, 6),
+                torch.ones(2, 6, dtype=torch.float32),
+            ),
+        ),
+        (
+            torch.int32,
+            torch.complex(
+                torch.arange(12, dtype=torch.float32).reshape(2, 6),
+                torch.ones(2, 6, dtype=torch.float32),
+            ),
+        ),
+        (
+            torch.bool,
+            torch.tensor(
+                [
+                    [0.0 + 0.0j, 0.0 + 1.0j, 2.0 + 0.0j, 0.0 - 3.0j, 0.0, 1.0],
+                    [0.0 + 2.0j, 0.0 + 0.0j, -1.0 + 0.0j, 0.0, 0.0 + 5.0j, 0.0],
+                ],
+                dtype=torch.complex64,
+            ),
+        ),
+    ):
+      with self.subTest(self_dtype=self_dtype, src_dtype=src_tensor.dtype):
+        t_conv = torch.zeros(4, 6, dtype=self_dtype)
+        self.assert_close_tpu_vs_cpu(
+            lambda device, t=t_conv, src=src_tensor: torch.slice_scatter(
+                to(t, device=device),
+                to(src, device=device),
+                dim=0,
+                start=1,
+                end=3,
+                step=1,
+            )
+        )
+        self.assert_close_tpu_vs_cpu(
+            lambda device, t=t_conv, src=src_tensor: torch.slice_scatter(
+                to(t, device=device),
+                to(src, device=device),
+                dim=0,
+                start=0,
+                end=4,
+                step=2,
+            )
+        )
+
   def test_select_scatter(self):
     # Fast-path: total_len == 1
     t_len1 = torch.randn(3, 1, 4)
@@ -32539,6 +32751,56 @@ class OpsGradUnitTest(TorchTpuVsCpuTestBase):
             to(src, device=device),
             dim=0,
             index=1,
+        )
+    )
+
+    # Real-to-complex and complex-to-real/bool src conversions
+    for self_dtype, src_tensor in (
+        (torch.complex64, torch.arange(6, dtype=torch.float32)),
+        (torch.complex64, torch.arange(6, dtype=torch.int32)),
+        (torch.complex128, torch.arange(6, dtype=torch.float64)),
+        (
+            torch.float32,
+            torch.complex(
+                torch.arange(6, dtype=torch.float32),
+                torch.ones(6, dtype=torch.float32),
+            ),
+        ),
+        (
+            torch.int32,
+            torch.complex(
+                torch.arange(6, dtype=torch.float32),
+                torch.ones(6, dtype=torch.float32),
+            ),
+        ),
+        (
+            torch.bool,
+            torch.tensor(
+                [0.0 + 0.0j, 0.0 + 1.0j, 2.0 + 0.0j, 0.0 - 3.0j, 0.0, 1.0],
+                dtype=torch.complex64,
+            ),
+        ),
+    ):
+      with self.subTest(self_dtype=self_dtype, src_dtype=src_tensor.dtype):
+        t_conv = torch.zeros(4, 6, dtype=self_dtype)
+        self.assert_close_tpu_vs_cpu(
+            lambda device, t=t_conv, src=src_tensor: torch.select_scatter(
+                to(t, device=device),
+                to(src, device=device),
+                dim=0,
+                index=1,
+            )
+        )
+
+    # Empty self with complex64 src into float32 self matches CPU copy_ rules.
+    t_empty_f32 = torch.zeros(0, 3, dtype=torch.float32)
+    src_empty_c64 = torch.zeros(0, dtype=torch.complex64)
+    self.assert_close_tpu_vs_cpu(
+        lambda device, t=t_empty_f32, src=src_empty_c64: torch.select_scatter(
+            to(t, device=device),
+            to(src, device=device),
+            dim=1,
+            index=0,
         )
     )
 
@@ -32637,6 +32899,17 @@ class OpsGradUnitTest(TorchTpuVsCpuTestBase):
 
     self.assert_close_tpu_vs_cpu(run_slice_inplace)
 
+    # Partial aliasing overlap between self and out (allowed in PyTorch).
+    def run_slice_partial_overlap(device):
+      base = torch.arange(18.0, device=device).reshape(6, 3)
+      src_val = torch.full((2, 3), 99.0, device=device)
+      torch.ops.aten.slice_scatter.out(
+          base[:4], src_val, dim=0, start=1, end=3, step=1, out=base[2:]
+      )
+      return base
+
+    self.assert_close_tpu_vs_cpu(run_slice_partial_overlap)
+
   def test_select_scatter_out(self):
     # Functional equivalence vs CPU with preallocated out
     t = torch.randn(3, 5, 4)
@@ -32719,6 +32992,17 @@ class OpsGradUnitTest(TorchTpuVsCpuTestBase):
       return res
 
     self.assert_close_tpu_vs_cpu(run_select_inplace)
+
+    # Partial aliasing overlap between self and out (allowed in PyTorch).
+    def run_select_partial_overlap(device):
+      base = torch.arange(18.0, device=device).reshape(6, 3)
+      src_val = torch.full((3,), 99.0, device=device)
+      torch.ops.aten.select_scatter.out(
+          base[:4], src_val, dim=0, index=1, out=base[2:]
+      )
+      return base
+
+    self.assert_close_tpu_vs_cpu(run_select_partial_overlap)
 
   @parameterized.product(
       layout=[
