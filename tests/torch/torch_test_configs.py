@@ -963,7 +963,6 @@ TEST_EXCLUSIONS: Final[_TestExclusions] = {
         "TestSDPAGeneric": [
             "test_sdpa_math_broadcast_batch_dims",
             "test_sdpa_zero_output",
-            "test_sdpa_zero_qk_head_dim_matches_eager_attention",
         ],
         "TestTransformersAccelerator": [
             "test_disable_fastpath",

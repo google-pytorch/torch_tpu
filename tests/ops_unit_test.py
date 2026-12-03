@@ -28450,6 +28450,82 @@ class OpsGradUnitTest(TorchTpuVsCpuTestBase):
         sim = torch.nn.functional.cosine_similarity(cpu, tpu.cpu(), dim=-1)
         self.assertGreater(sim.mean().item(), 0.9999)
 
+  @parameterized.named_parameters(
+      ("zero_v_head_dim", 4, 0, False, (0, 0, 0, 1)),
+      ("zero_v_head_dim_transposed", 4, 0, True, (0, 0, 0, 1)),
+      ("zero_qk_head_dim_transposed", 0, 4, True, (128, 1, 16, 4)),
+      ("zero_all_head_dim_transposed", 0, 0, True, (32, 1, 4, 1)),
+  )
+  def test_sdpa_zero_head_dim_strided(
+      self,
+      qk_head_dim: int,
+      v_head_dim: int,
+      transpose: bool,
+      expected_out_stride: tuple[int, ...],
+  ):
+    """Verifies zero-element SDPA forward/backward and stride preservation."""
+    device = torch.device("tpu")
+    if transpose:
+      q_cpu = (
+          torch.randn((1, 8, 4, qk_head_dim)).transpose(1, 2).requires_grad_()
+      )
+      k_cpu = (
+          torch.randn((1, 8, 4, qk_head_dim)).transpose(1, 2).requires_grad_()
+      )
+      v_cpu = (
+          torch.randn((1, 8, 4, v_head_dim)).transpose(1, 2).requires_grad_()
+      )
+    else:
+      q_cpu = torch.randn((1, 4, 8, qk_head_dim), requires_grad=True)
+      k_cpu = torch.randn((1, 4, 8, qk_head_dim), requires_grad=True)
+      v_cpu = torch.randn((1, 4, 8, v_head_dim), requires_grad=True)
+
+    out_cpu = torch.nn.functional.scaled_dot_product_attention(
+        q_cpu, k_cpu, v_cpu
+    )
+    grad_out_cpu = torch.randn_like(out_cpu)
+    out_cpu.backward(grad_out_cpu)
+
+    q = q_cpu.detach().to(device).requires_grad_()
+    k = k_cpu.detach().to(device).requires_grad_()
+    v = v_cpu.detach().to(device).requires_grad_()
+
+    # Call `_scaled_dot_product_fused_attention_overrideable` directly so
+    # `v_head_dim == 0` exercises `ScaledDotProductFusedAttentionShlo` and
+    # `ContiguousToView` instead of returning early in
+    # `at::native::scaled_dot_product_attention`.
+    out, *_ = (
+        torch.ops.aten._scaled_dot_product_fused_attention_overrideable.default(
+            q, k, v
+        )
+    )
+    out.backward(grad_out_cpu.to(device))
+
+    # Materialize while outputs and grads are alive so deferred ops are
+    # compiled, executed, and numerically verified rather than DCE'd.
+    torch.accelerator.synchronize()
+    self.assertEqual(out.shape, (1, 4, 8, v_head_dim))
+    self.assertEqual(out.stride(), expected_out_stride)
+    self.assertEqual(q.grad.shape, q.shape)
+    self.assertEqual(k.grad.shape, k.shape)
+    self.assertEqual(v.grad.shape, v.shape)
+    self.assertEqual(q.grad.stride(), torch.empty_like(q).stride())
+    self.assertEqual(k.grad.stride(), torch.empty_like(k).stride())
+    self.assertEqual(v.grad.stride(), torch.empty_like(v).stride())
+    for name, expected, actual in [
+        ("out", out_cpu, out.cpu()),
+        ("q_grad", q_cpu.grad, q.grad.cpu()),
+        ("k_grad", k_cpu.grad, k.grad.cpu()),
+        ("v_grad", v_cpu.grad, v.grad.cpu()),
+    ]:
+      with self.subTest(f"{name}_values"):
+        self.assert_close(
+            golden_result=expected,
+            torch_tpu_result=actual,
+            atol=1e-2,
+            rtol=1e-2,
+        )
+
   def test_scaled_dot_product_attention_dropout(self):
     """Verifies FlashAttention dropout rate and 1/(1-p) scaling."""
     batch_size, num_heads, seq_len, head_dim = 2, 4, 128, 128

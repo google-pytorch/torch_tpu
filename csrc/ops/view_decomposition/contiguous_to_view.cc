@@ -272,6 +272,14 @@ absl::StatusOr<at::Tensor> ContiguousToView(
          "got "
       << target_storage_offset;
 
+  if (contiguous_buffer.num_elements() == 0) {
+    Dimensions target_dims = CopyIntVector(contiguous_buffer.dimensions());
+    at::Tensor output_tensor = MakeTensor(std::move(contiguous_buffer));
+    output_tensor.unsafeGetTensorImpl()->set_sizes_and_strides(
+        target_dims, target_strides, target_storage_offset);
+    return output_tensor;
+  }
+
   if (target_storage_offset == 0 &&
       GetStrides(MakeContiguousBaseLayout(contiguous_buffer.dimensions())) ==
           target_strides) {
