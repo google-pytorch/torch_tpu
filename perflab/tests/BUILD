@@ -526,8 +526,11 @@ torch_tpu_py_test(
     srcs = ["compile_test.py"],
     deps = [
         "//perflab:compile",
+        "//perflab:context",
+        "//perflab:flags",
         "//perflab:target",
         "//shims/absl_py/testing:absltest",
+        "//shims/absl_py/testing:flagsaver",
         "//shims/torch:pytorch",
         "//src/torch_tpu",
         "//src/torch_tpu/_internal/compile",

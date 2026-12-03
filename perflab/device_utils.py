@@ -592,12 +592,25 @@ def get_peak_host_compilation_memory_mb(device: str) -> float | None:
   return perf_stats.peak_compilation_host_memory_bytes / _BYTES_IN_MB
 
 
-def configure_inductor_for_benchmarks() -> None:
-  """Configures PyTorch Inductor and Triton overrides for benchmark compilation."""
+def configure_inductor_for_benchmarks(max_autotune: bool = False) -> None:
+  """Configures PyTorch Inductor and Triton overrides for benchmark compilation.
+
+  Args:
+    max_autotune: Whether to also turn on Inductor's max-autotune, for CUDA
+      compiles only (perflab turns it on in CUDA batch sweep runs). If False, it
+      is left as it is, e.g. as TORCHINDUCTOR_MAX_AUTOTUNE sets it.
+  """
   # Spawning multiple worker processes for Inductor compilation
   # takes several seconds per subprocess and can leave worker processes
   # initializing during benchmark timing steps.
   torch._inductor.config.compile_threads = 1
+  if max_autotune:
+    # Benchmarks candidate kernels (e.g. GEMM templates) for each matmul at
+    # compile time and keeps the fastest. With one compile thread, the first
+    # step of a case takes 4-5x longer on B200 (e.g. ~20 s -> ~90-100 s for
+    # gpt_oss_120b_4_layers_forward). CUDA graphs (`triton.cudagraphs`) stay
+    # off: with them, the measured peak device memory is badly under-reported.
+    torch._inductor.config.max_autotune = True
   if getattr(torch._inductor.config.cpp, 'cxx', (None,))[0] is None:
     found_cxx = False
     for cxx_candidate in ('/usr/bin/clang++', '/usr/bin/g++'):

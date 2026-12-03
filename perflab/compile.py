@@ -31,6 +31,7 @@ from collections.abc import Callable
 import dataclasses
 from typing import Any
 import torch
+from perflab import flags as flags_lib
 from perflab import target as target_lib
 from perflab.steps import common
 
@@ -49,7 +50,8 @@ class CompileConfig:
   def select_backend(self, target: target_lib.Target) -> Any:
     """Returns the torch.compile backend for `target`.
 
-    For non-TPU targets this also configures Inductor for benchmarking.
+    For non-TPU targets this also configures Inductor for benchmarking, with
+    max-autotune on CUDA targets in batch sweep runs (--batch_sweep).
 
     Args:
       target: The target to compile for.
@@ -64,7 +66,15 @@ class CompileConfig:
 
     from perflab import device_utils  # pylint: disable=g-import-not-at-top
 
-    device_utils.configure_inductor_for_benchmarks()
+    device_utils.configure_inductor_for_benchmarks(
+        # The batch sweep looks for each benchmark's best throughput, so on
+        # CUDA it compares against autotuned kernels (see
+        # `configure_inductor_for_benchmarks`).
+        max_autotune=(
+            target.device_kind is target_lib.DeviceKind.CUDA
+            and flags_lib.BATCH_SWEEP.value
+        )
+    )
     return "inductor"
 
   def apply(self, obj: Any, target: target_lib.Target) -> Callable:
