@@ -722,6 +722,12 @@ torch_tpu_py_test(
     name = "executable_unique_identifier_test",
     timeout = "long",
     srcs = ["executable_unique_identifier_test.py"],
+    env = {
+        # Disable the C++ Tier-2 compilation cache so each rank compiles
+        # independently. libtpu==0.0.50 double-shifts subslice_origin on
+        # DeserializeAndLoad for non-subslice pairs on 2-core-per-chip TPU v7x.
+        "TORCH_TPU_TIER2_COMPILATION_CACHE": "disabled",
+    },
     tags = if_oss(
         ["exclusive"],
         [],
