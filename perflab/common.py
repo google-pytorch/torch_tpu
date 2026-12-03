@@ -29,6 +29,21 @@ def seed_rngs() -> None:
   torch.manual_seed(_RANDOM_SEED)
 
 
+_LOW_PRECISION_FLOAT_DTYPES = frozenset(
+    dtype
+    for name in (
+        "float8_e4m3fn",
+        "float8_e4m3fnuz",
+        "float8_e5m2",
+        "float8_e5m2fnuz",
+        "float8_e8m0fnu",
+        "float8_e5m3fnu",
+        "float4_e2m1fn_x2",
+    )
+    if (dtype := getattr(torch, name, None)) is not None
+)
+
+
 def prepare_inputs(model: Any, inputs: Any) -> None:
   """Canonicalizes model parameters, buffers, and inputs in-place."""
   seen: set[int] = set()
@@ -37,10 +52,13 @@ def prepare_inputs(model: Any, inputs: Any) -> None:
     if isinstance(t, torch.Tensor) and not t.is_meta and id(t) not in seen:
       seen.add(id(t))
       with torch.no_grad():
-        # TODO(basioli) Remove +0 once we fix the full reinterpret view path.
-        t.data = (
-            torch.clone(t.data, memory_format=torch.contiguous_format) + 0
-        ).to(t.dtype)
+        cloned = torch.clone(t.data, memory_format=torch.contiguous_format)
+        if t.dtype in _LOW_PRECISION_FLOAT_DTYPES:
+          # Low-precision float dtypes (FP8/E8M0/FP4) do not support `add`.
+          t.data = cloned
+        else:
+          # TODO(basioli) Remove +0 once we fix the full reinterpret view path.
+          t.data = (cloned + 0).to(t.dtype)
     return t
 
   if isinstance(model, torch.nn.Module):

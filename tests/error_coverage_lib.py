@@ -156,12 +156,27 @@ class ErrorMacroLine:
     self.macro = macro
 
 
-def get_file_to_locs(repo_root: str) -> Mapping[str, Sequence[ErrorMacroLine]]:
+def parse_torch_version(version_str: str) -> tuple[int, int]:
+  """Parses a PyTorch version string (e.g. '2.14.0+cpu') into (major, minor)."""
+  match = re.match(r"^\s*(\d+)\.(\d+)", version_str)
+  if not match:
+    raise ValueError(f"Unable to parse PyTorch version string: {version_str!r}")
+  return (int(match.group(1)), int(match.group(2)))
+
+
+def get_file_to_locs(
+    repo_root: str,
+    *,
+    torch_version: tuple[int, int] | None = None,
+) -> Mapping[str, Sequence[ErrorMacroLine]]:
   """Scans all torch_tpu C++ files for error macros.
 
   Args:
     repo_root: The repository root, e.g. from
       `repo_paths.get_repo_root_in_runfiles()`.
+    torch_version: Optional `(major, minor)` PyTorch version used to evaluate
+      `#if TT_TORCH_VERSION_GE(major, minor)` guards and skip compiled-out
+      branches. When `None`, all branches are scanned conservatively.
 
   Returns:
     The error macros in each C++ file that has any, keyed by the canonical
@@ -174,7 +189,10 @@ def get_file_to_locs(repo_root: str) -> Mapping[str, Sequence[ErrorMacroLine]]:
   file_to_locs: dict[str, list[ErrorMacroLine]] = {}
   canonical_to_file: dict[str, str] = {}
   with concurrent.futures.ThreadPoolExecutor() as executor:
-    results = executor.map(lambda f: (f, get_error_macro_locs(f)), cpp_files)
+    results = executor.map(
+        lambda f: (f, get_error_macro_locs(f, torch_version=torch_version)),
+        cpp_files,
+    )
     for cpp_file, locs in results:
       if not locs:
         continue
@@ -232,12 +250,52 @@ _TT_ERROR_API_RE = re.compile(
 # Matches an ERROR_COV_INFEASIBLE comment.
 _COV_INFEASIBLE_RE = re.compile(r".*\bERROR_COV_INFEASIBLE\s*=.+")
 
+# Matches preprocessor conditional directives (#if, #ifdef, #ifndef, #elif,
+# #else, #endif).
+_PREPROC_COND_RE = re.compile(r"^#\s*(if|ifdef|ifndef|elif|else|endif)\b(.*)$")
 
-def get_error_macro_locs(cpp_file: str) -> list[ErrorMacroLine]:
+# Matches `TT_TORCH_VERSION_GE(major, minor)` or `!TT_TORCH_VERSION_GE(...)`.
+_TORCH_VERSION_GE_RE = re.compile(
+    r"^(!\s*)?TT_TORCH_VERSION_GE\(\s*(\d+)\s*,\s*(\d+)\s*\)$"
+)
+
+
+def _eval_torch_version_expr(
+    expr: str, torch_version: tuple[int, int] | None
+) -> bool | None:
+  """Evaluates a `#if`/`#elif` expression if it is a TT_TORCH_VERSION_GE check.
+
+  Returns:
+    `True` or `False` when `torch_version` is provided and `expr` is a simple
+    `TT_TORCH_VERSION_GE(major, minor)` (or negated) check; `None` otherwise so
+    callers conservatively treat both branches as active.
+  """
+  if torch_version is None:
+    return None
+  # Strip inline C/C++ comments from the directive expression.
+  cleaned = re.sub(r"//.*$", "", expr)
+  cleaned = re.sub(r"/\*.*?\*/", "", cleaned).strip()
+  match = _TORCH_VERSION_GE_RE.match(cleaned)
+  if not match:
+    return None
+  negated = bool(match.group(1))
+  required = (int(match.group(2)), int(match.group(3)))
+  result = torch_version >= required
+  return not result if negated else result
+
+
+def get_error_macro_locs(
+    cpp_file: str,
+    *,
+    torch_version: tuple[int, int] | None = None,
+) -> list[ErrorMacroLine]:
   """Scans a C++ file for error macros.
 
   Args:
     cpp_file: The C++ filepath to scan.
+    torch_version: Optional `(major, minor)` PyTorch version used to skip
+      branches compiled out by `#if TT_TORCH_VERSION_GE(major, minor)`. When
+      `None`, all branches are scanned conservatively.
 
   Returns:
     The 1-based line numbers of the error macros found in the file, or an empty
@@ -249,13 +307,55 @@ def get_error_macro_locs(cpp_file: str) -> list[ErrorMacroLine]:
     return []
   macro_lines = []
   in_preprocessor = False
+  # Stack frames: (parent_active, branch_active, known_taken).
+  # `known_taken` is True only when a prior branch in this #if/#elif chain
+  # definitively evaluated to True, making later #elif/#else branches dead.
+  cond_stack: list[tuple[bool, bool, bool]] = []
   with open(cpp_file, "r") as f:
     for line_num, line in enumerate(f, start=1):
       line = line.strip()
 
-      # Ignore comments and preprocessor directives.
+      # Ignore comments and preprocessor directives, while tracking
+      # `#if TT_TORCH_VERSION_GE(...)` conditional blocks.
       if in_preprocessor or line.startswith("#"):
+        if not in_preprocessor and line.startswith("#"):
+          cond_match = _PREPROC_COND_RE.match(line)
+          if cond_match:
+            directive, rest = cond_match.group(1), cond_match.group(2)
+            if directive == "if":
+              parent_active = not cond_stack or cond_stack[-1][1]
+              val = _eval_torch_version_expr(rest, torch_version)
+              if val is True:
+                cond_stack.append((parent_active, parent_active, True))
+              elif val is False:
+                cond_stack.append((parent_active, False, False))
+              else:
+                cond_stack.append((parent_active, parent_active, False))
+            elif directive in ("ifdef", "ifndef"):
+              parent_active = not cond_stack or cond_stack[-1][1]
+              cond_stack.append((parent_active, parent_active, False))
+            elif directive == "elif" and cond_stack:
+              parent_active, _, known_taken = cond_stack.pop()
+              if known_taken:
+                cond_stack.append((parent_active, False, True))
+              else:
+                val = _eval_torch_version_expr(rest, torch_version)
+                if val is True:
+                  cond_stack.append((parent_active, parent_active, True))
+                elif val is False:
+                  cond_stack.append((parent_active, False, False))
+                else:
+                  cond_stack.append((parent_active, parent_active, False))
+            elif directive == "else" and cond_stack:
+              parent_active, _, known_taken = cond_stack.pop()
+              cond_stack.append(
+                  (parent_active, False if known_taken else parent_active, True)
+              )
+            elif directive == "endif" and cond_stack:
+              cond_stack.pop()
         in_preprocessor = line.endswith("\\")
+        continue
+      if cond_stack and not cond_stack[-1][1]:
         continue
       if line.startswith(("//", '"')):
         continue

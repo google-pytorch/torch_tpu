@@ -98,6 +98,8 @@ _DEFAULT_GPU_GOLDEN_ARCH: Final[str] = GPU_SM100
 _GPU_GOLDEN_ARCH_ATTR: Final[str] = "gpu_golden_arch"
 # Test method attribute set by @unimplemented_on_tpu.
 _UNIMPLEMENTED_ON_TPU_ATTR: Final[str] = "unimplemented_on_tpu"
+# Test method attribute set by @min_torch_version.
+_MIN_TORCH_VERSION_ATTR: Final[str] = "min_torch_version"
 
 _GPU_GOLDEN_HOPPER_SUFFIX: Final[str] = "_hopper"
 
@@ -1330,6 +1332,203 @@ def _sample_inputs_scaled_mm_v2(
       [1],
       None,
       torch.bfloat16,
+  )
+
+
+def _ref_scaled_addmm(
+    self_mat,
+    mat1,
+    mat2,
+    scale_a,
+    recipe_a,
+    swizzle_a,
+    scale_b,
+    recipe_b,
+    swizzle_b,
+    contraction_dim=(),
+    *,
+    beta=1.0,
+    alpha=1.0,
+    use_fast_accum=False,
+):
+  """CPU reference implementation for torch._scaled_addmm."""
+  del contraction_dim, use_fast_accum
+  beta_f = float(beta)
+  alpha_f = float(alpha)
+  is_empty_gemm = mat1.shape[0] == 0 or mat1.shape[1] == 0 or mat2.shape[1] == 0
+  if beta_f == 0.0 and (alpha_f == 0.0 or is_empty_gemm):
+    return torch.zeros_like(self_mat)
+  if alpha_f == 0.0 or is_empty_gemm:
+    return (beta_f * self_mat.float()).to(self_mat.dtype)
+
+  gemm_f32 = _ref_scaled_mm_v2(
+      mat1,
+      mat2,
+      scale_a,
+      recipe_a,
+      swizzle_a,
+      scale_b,
+      recipe_b,
+      swizzle_b,
+      bias=None,
+      out_dtype=torch.float32,
+  )
+  if beta_f == 0.0:
+    return (alpha_f * gemm_f32).to(self_mat.dtype)
+  return (beta_f * self_mat.float() + alpha_f * gemm_f32).to(self_mat.dtype)
+
+
+def _sample_inputs_scaled_addmm(
+    op_info, device, dtype, requires_grad=False, **kwargs
+):
+  """Generates Blackwell/TPU-compatible sample inputs for torch._scaled_addmm."""
+  del op_info, requires_grad, kwargs
+  make_self = (
+      lambda shape: torch.randn(*shape, dtype=torch.float32)
+      .to(dtype)
+      .to(device)
+  )
+  make_fp8 = (
+      lambda shape: torch.randn(*shape, dtype=torch.float32)
+      .to(torch.float8_e4m3fn)
+      .to(device)
+  )
+  make_scale = lambda shape: (
+      torch.randn(*shape, dtype=torch.float32).abs() + 0.1
+  ).to(device)
+
+  # 1. TensorWise default (beta=1.0, alpha=1.0).
+  m, n, k = 16, 16, 16
+  self_mat = make_self((m, n))
+  mat1 = make_fp8((m, k))
+  mat2 = make_fp8((k, n)).t().contiguous().t()
+  scale1 = [make_scale((1,))]
+  scale2 = [make_scale((1,))]
+  yield core.SampleInput(
+      self_mat,
+      args=(mat1, mat2, scale1, [0], [0], scale2, [0], [0], ()),
+      kwargs={"beta": 1.0, "alpha": 1.0, "use_fast_accum": False},
+  )
+
+  # 2. TensorWise arbitrary beta/alpha with m=1 (non-multiple-of-16 M).
+  m1, n1, k1 = 1, 48, 32
+  yield core.SampleInput(
+      make_self((m1, n1)),
+      args=(
+          make_fp8((m1, k1)),
+          make_fp8((k1, n1)).t().contiguous().t(),
+          [make_scale((1,))],
+          [0],
+          [0],
+          [make_scale((1,))],
+          [0],
+          [0],
+          (),
+      ),
+      kwargs={"beta": -0.5, "alpha": 1.25, "use_fast_accum": False},
+  )
+
+  # 3. TensorWise with use_fast_accum=True.
+  m2, n2, k2 = 32, 32, 32
+  yield core.SampleInput(
+      make_self((m2, n2)),
+      args=(
+          make_fp8((m2, k2)),
+          make_fp8((k2, n2)).t().contiguous().t(),
+          [make_scale((1,))],
+          [0],
+          [0],
+          [make_scale((1,))],
+          [0],
+          [0],
+          (),
+      ),
+      kwargs={"beta": 0.5, "alpha": 2.0, "use_fast_accum": True},
+  )
+
+  # 4. TensorWise alpha=0 NaN-isolation (mat1/mat2 filled with NaN).
+  nan_mat1 = torch.full(
+      (m, k), float("nan"), dtype=torch.float8_e4m3fn, device=device
+  )
+  nan_mat2 = torch.full(
+      (n, k), float("nan"), dtype=torch.float8_e4m3fn, device=device
+  ).t()
+  yield core.SampleInput(
+      self_mat,
+      args=(nan_mat1, nan_mat2, scale1, [0], [0], scale2, [0], [0], ()),
+      kwargs={"beta": 0.5, "alpha": 0.0, "use_fast_accum": False},
+  )
+
+  # 5. TensorWise beta=0 NaN-isolation (self filled with NaN for float dtypes).
+  nan_self = (
+      torch.full((m, n), float("nan"), dtype=dtype, device=device)
+      if dtype.is_floating_point
+      else make_self((m, n))
+  )
+  yield core.SampleInput(
+      nan_self,
+      args=(mat1, mat2, scale1, [0], [0], scale2, [0], [0], ()),
+      kwargs={"beta": 0.0, "alpha": 1.0, "use_fast_accum": False},
+  )
+
+  # 6. BlockWise1x32 MXFP8 with SWIZZLE_32_4_4 (128x128x128).
+  m3, n3, k3 = 128, 128, 128
+  scale1_bw = [make_scale((m3, k3 // 32)).to(torch.float8_e8m0fnu)]
+  scale2_bw = [make_scale((k3 // 32, n3)).to(torch.float8_e8m0fnu)]
+  yield core.SampleInput(
+      make_self((m3, n3)),
+      args=(
+          make_fp8((m3, k3)),
+          make_fp8((k3, n3)).t().contiguous().t(),
+          [_swizzle_lhs_scale(scale1_bw[0])],
+          [3],
+          [1],
+          [_swizzle_rhs_scale(scale2_bw[0])],
+          [3],
+          [1],
+          (),
+      ),
+      kwargs={"beta": 0.5, "alpha": 1.5, "use_fast_accum": False},
+  )
+
+  # 7. BlockWise1x32 MXFP8 with SWIZZLE_32_4_4 where M needs padding (M < 128).
+  m4, n4, k4 = 32, 128, 128
+  scale1_m_pad = [make_scale((m4, k4 // 32)).to(torch.float8_e8m0fnu)]
+  scale2_m_pad = [make_scale((k4 // 32, n4)).to(torch.float8_e8m0fnu)]
+  yield core.SampleInput(
+      make_self((m4, n4)),
+      args=(
+          make_fp8((m4, k4)),
+          make_fp8((k4, n4)).t().contiguous().t(),
+          [_swizzle_lhs_scale(scale1_m_pad[0])],
+          [3],
+          [1],
+          [_swizzle_rhs_scale(scale2_m_pad[0])],
+          [3],
+          [1],
+          (),
+      ),
+      kwargs={"beta": 1.0, "alpha": 1.0, "use_fast_accum": False},
+  )
+
+  # 8. BlockWise1x32 MXFP8 with SWIZZLE_32_4_4 where both M and K need padding.
+  m5, n5, k5 = 32, 64, 64
+  scale1_mk_pad = [make_scale((m5, k5 // 32)).to(torch.float8_e8m0fnu)]
+  scale2_mk_pad = [make_scale((k5 // 32, n5)).to(torch.float8_e8m0fnu)]
+  yield core.SampleInput(
+      make_self((m5, n5)),
+      args=(
+          make_fp8((m5, k5)),
+          make_fp8((k5, n5)).t().contiguous().t(),
+          [_swizzle_lhs_scale(scale1_mk_pad[0])],
+          [3],
+          [1],
+          [_swizzle_rhs_scale(scale2_mk_pad[0])],
+          [3],
+          [1],
+          (),
+      ),
+      kwargs={"beta": -0.25, "alpha": 0.75, "use_fast_accum": False},
   )
 
 
@@ -4111,6 +4310,26 @@ _ADDITIONAL_TORCH_TPU_OPS: Final[Sequence[OpInfo]] = [
         # Quantized primitive without autograd formula.
         supports_autograd=False,
     ),
+    *(
+        (
+            OpInfo(
+                "torch._scaled_addmm",
+                op=torch._scaled_addmm,  # pylint: disable=protected-access
+                inplace_variant=torch._scaled_addmm_,  # pylint: disable=protected-access
+                ref=_ref_scaled_addmm,
+                # Accumulator (`self`) dtypes accepted by _scaled_addmm.
+                dtypes=common_dtype._dispatch_dtypes(  # pylint: disable=protected-access
+                    (torch.bfloat16, torch.float16, torch.float32)
+                ),
+                sample_inputs_func=_sample_inputs_scaled_addmm,
+                supports_out=True,
+                # Quantized primitive without autograd formula.
+                supports_autograd=False,
+            ),
+        )
+        if hasattr(torch, "_scaled_addmm")
+        else ()
+    ),
     OpInfo(
         "torch._scaled_mm_v2",
         op=torch._scaled_mm_v2,  # pylint: disable=protected-access
@@ -4741,6 +4960,7 @@ for _op_info in _ADDITIONAL_TORCH_TPU_OPS:
   if _op_info.name in (
       "_thnn_fused_lstm_cell",
       "_thnn_fused_gru_cell",
+      "torch._scaled_addmm",
       "torch._scaled_grouped_mm_v2",
       "torch._scaled_mm_v2",
   ):
@@ -5876,6 +6096,24 @@ def unimplemented_on_tpu(
 
   def decorator(func: Callable[..., Any]) -> Callable[..., Any]:
     setattr(func, _UNIMPLEMENTED_ON_TPU_ATTR, reason)
+    return func
+
+  return decorator
+
+
+def min_torch_version(
+    version: tuple[int, ...],
+) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
+  """Tags an op test with the minimum PyTorch version required to run it.
+
+  Tags the test method in-place without wrapping it so AST-based tools (e.g.
+  `golden_coverage_test`) and reflection helpers (`op_testing_test`) can inspect
+  `_MIN_TORCH_VERSION_ATTR` directly. Skipping is enforced in
+  `OpInfoTestBase.setUp()` before `super().setUp()`.
+  """
+
+  def decorator(func: Callable[..., Any]) -> Callable[..., Any]:
+    setattr(func, _MIN_TORCH_VERSION_ATTR, version)
     return func
 
   return decorator
@@ -7539,6 +7777,13 @@ class OpInfoTestBase(TorchTpuTestBase):
             f"Outside golden partition {_GOLDEN_PARTITION.value}."
         )
     method = getattr(self, self._testMethodName, None)
+    if (
+        min_version := getattr(method, _MIN_TORCH_VERSION_ATTR, None)
+    ) is not None and utils.get_torch_version() < min_version:
+      version_str = ".".join(str(part) for part in min_version)
+      raise unittest.SkipTest(
+          f"{self._testMethodName} requires PyTorch >= {version_str}."
+      )
     if not _records_unimplemented_ops():
       if reason := getattr(method, _UNIMPLEMENTED_ON_TPU_ATTR, None):
         # Raise unittest.SkipTest directly rather than calling self.skipTest()

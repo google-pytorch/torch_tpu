@@ -16,6 +16,8 @@
 
 #include "csrc/ops/scaled_mm/scaled_mm_aten_kernels.h"
 
+#include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <string_view>
@@ -29,6 +31,7 @@
 #include "absl/log/absl_check.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
+#include "absl/strings/str_cat.h"
 #include "absl/types/span.h"
 #include "c10/core/ScalarType.h"
 #include "csrc/common/aten_utils.h"
@@ -36,9 +39,11 @@
 #include "csrc/common/dimension_types.h"
 #include "csrc/common/dtype.h"
 #include "csrc/common/error_utils.h"
+#include "csrc/common/layout_utils.h"
 #include "csrc/common/macro_utils.h"
 #include "csrc/common/to_string.h"
 #include "csrc/common/utils.h"
+#include "csrc/eager/device_buffer.h"
 #include "csrc/eager/op_dispatcher.h"
 #include "csrc/eager/tensor_to_buffer.h"
 #include "csrc/ops/macros/kernel.h"
@@ -60,8 +65,63 @@ namespace {
 
 enum class Operand { kLhs, kRhs };
 
+struct ScaledOperandSpec {
+  at::blas::ScalingType primary_recipe;
+  std::optional<at::blas::ScalingType> secondary_recipe;
+  at::blas::SwizzleType primary_swizzle;
+};
+
+template <typename ScaleList>
+[[nodiscard]] std::vector<at::Tensor> ToTensorVector(const ScaleList& scales) {
+  std::vector<at::Tensor> result;
+  result.reserve(scales.size());
+  for (const at::Tensor& t : scales) {
+    result.push_back(t);
+  }
+  return result;
+}
+
+[[nodiscard]] int64_t BlockSizeForRecipe(const at::blas::ScalingType recipe) {
+  if (recipe == at::blas::ScalingType::BlockWise1x32) {
+    return 32;
+  }
+  if (recipe == at::blas::ScalingType::BlockWise1x16) {
+    return 16;
+  }
+  return 0;
+}
+
+[[nodiscard]] std::optional<at::blas::ScalingType> ParseSupportedScalingType(
+    const int64_t raw) {
+  switch (raw) {
+    case static_cast<int64_t>(at::blas::ScalingType::TensorWise):
+      return at::blas::ScalingType::TensorWise;
+    case static_cast<int64_t>(at::blas::ScalingType::RowWise):
+      return at::blas::ScalingType::RowWise;
+    case static_cast<int64_t>(at::blas::ScalingType::BlockWise1x32):
+      return at::blas::ScalingType::BlockWise1x32;
+    case static_cast<int64_t>(at::blas::ScalingType::BlockWise1x16):
+      return at::blas::ScalingType::BlockWise1x16;
+    default:
+      return std::nullopt;
+  }
+}
+
+[[nodiscard]] std::optional<at::blas::SwizzleType> ParseSupportedSwizzleType(
+    const int64_t raw) {
+  switch (raw) {
+    case static_cast<int64_t>(at::blas::SwizzleType::NO_SWIZZLE):
+      return at::blas::SwizzleType::NO_SWIZZLE;
+    case static_cast<int64_t>(at::blas::SwizzleType::SWIZZLE_32_4_4):
+      return at::blas::SwizzleType::SWIZZLE_32_4_4;
+    default:
+      return std::nullopt;
+  }
+}
+
 absl::StatusOr<mlir::MlirOp> BuildStablehloDotGeneral(
-    mlir::MlirOp lhs, mlir::MlirOp rhs, mlir::stablehlo::Precision precision) {
+    mlir::MlirOp lhs, mlir::MlirOp rhs,
+    const mlir::stablehlo::Precision precision) {
   mlir::MlirBuilder& builder = lhs.getBuilder();
   mlir::MLIRContext& ctx = builder.getContext();
   auto dot_dimension_numbers = mlir::stablehlo::DotDimensionNumbersAttr::get(
@@ -84,6 +144,19 @@ absl::StatusOr<mlir::MlirOp> BuildStablehloDotGeneral(
 
   return mlir::stablehlo::DotGeneral(
       result_type, lhs, rhs, dot_dimension_numbers, precision_config_attr);
+}
+
+absl::StatusOr<mlir::MlirOp> BuildDotGeneralF32(
+    mlir::MlirOp lhs, mlir::MlirOp rhs,
+    const mlir::stablehlo::Precision precision) {
+  mlir::MLIRContext& ctx = lhs.getContext();
+  const auto dot_dims = mlir::stablehlo::DotDimensionNumbersAttr::get(
+      &ctx, /*lhs_batching_dimensions=*/{}, /*rhs_batching_dimensions=*/{},
+      /*lhs_contracting_dimensions=*/{1}, /*rhs_contracting_dimensions=*/{0});
+  const auto precision_config =
+      mlir::stablehlo::PrecisionConfigAttr::get(&ctx, {precision, precision});
+  return mlir::stablehlo::DotGeneral(lhs, rhs, dot_dims, precision_config,
+                                     mlir::ElementType::F32);
 }
 
 absl::StatusOr<mlir::MlirOp> ReshapeScaleIfNeeded(mlir::MlirOp scale,
@@ -194,127 +267,292 @@ absl::StatusOr<mlir::MlirOp> BuildScaledMmShlo(
 
 // SWIZZLE_32_4_4 requires fixed 128x4 hardware tiles (interleaving
 // 4 groups of 32 rows). Get the expected element count for the scaler.
-int64_t SwizzledScaleNumel(int64_t outer, int64_t k_logical) {
+[[nodiscard]] int64_t SwizzledScaleNumel(const int64_t outer,
+                                         const int64_t k_logical) {
   return at::ceil_div(outer, int64_t{128}) * 128 *
          at::ceil_div(k_logical, int64_t{4}) * 4;
 }
 
-#if TT_TORCH_VERSION_GE(2, 14)  // See scaled_mm_aten_kernels.h.
-absl::Status ValidateScaledMmV2Inputs(
-    const at::Tensor& self, const at::Tensor& mat2,
-    const at::ITensorListRef& scale_a, at::IntArrayRef recipe_a,
-    at::IntArrayRef swizzle_a, const at::ITensorListRef& scale_b,
-    at::IntArrayRef recipe_b, at::IntArrayRef swizzle_b,
-    const std::optional<at::Tensor>& bias,
-    std::optional<at::ScalarType> out_dtype, at::IntArrayRef contraction_dim,
-    bool use_fast_accum) {
-#else
-absl::Status ValidateScaledMmV2Inputs(
-    const at::Tensor& self, const at::Tensor& mat2, at::TensorList scale_a,
-    at::IntArrayRef recipe_a, at::IntArrayRef swizzle_a, at::TensorList scale_b,
-    at::IntArrayRef recipe_b, at::IntArrayRef swizzle_b,
-    const std::optional<at::Tensor>& bias,
-    std::optional<at::ScalarType> out_dtype, at::IntArrayRef contraction_dim,
-    bool use_fast_accum) {
-#endif
-  if (!contraction_dim.empty()) {
-    TT_RET_CHECK(contraction_dim.size() == 2, error::kInvalidArgument)
-        << "expected contraction_dim list to contain exactly 2 elements, got "
-        << contraction_dim.size();
-    TT_RET_CHECK(contraction_dim[0] == 1 && contraction_dim[1] == 0,
-                 error::kPythonNotImplementedError)
-        << "expected contraction_dim to be [1, 0], got [" << contraction_dim[0]
-        << ", " << contraction_dim[1] << "]";
+absl::Status ValidateContractionDim(const at::IntArrayRef contraction_dim) {
+  if (contraction_dim.empty()) {
+    return absl::OkStatus();
   }
+  TT_RET_CHECK(contraction_dim.size() == 2, error::kInvalidArgument)
+      << "expected contraction_dim to be empty or have length 2 (only supports "
+         "contraction_dim [1, 0] and negative equivalents), got "
+      << ToString(contraction_dim);
+  const bool valid_axes =
+      (contraction_dim[0] == 1 || contraction_dim[0] == -1) &&
+      (contraction_dim[1] == 0 || contraction_dim[1] == -2);
+  TT_RET_CHECK(valid_axes, error::kPythonNotImplementedError)
+      << "expected contraction_dim to be [1, 0] (only supports contraction_dim "
+         "[1, 0] and negative equivalents), got "
+      << ToString(contraction_dim);
+  return absl::OkStatus();
+}
 
-  TT_RETURN_IF_ERROR(ValidateIsMatrix(self, "self"));
-  TT_RETURN_IF_ERROR(ValidateIsMatrix(mat2, "mat2"));
-  TT_RET_CHECK(self.size(1) == mat2.size(0), error::kInvalidArgument)
-      << "expected column size of first matrix to match row size of second "
-         "matrix, got shapes "
-      << ToString(self.sizes()) << " and " << ToString(mat2.sizes());
+absl::Status ValidateOperandMatDtype(const at::Tensor& mat,
+                                     const std::string_view name) {
+  const at::ScalarType dt = mat.scalar_type();
+  TT_RET_CHECK(dt == at::kFloat8_e4m3fn || dt == at::kFloat8_e5m2 ||
+                   dt == at::kFloat4_e2m1fn_x2,
+               error::kInvalidArgument)
+      << "expected " << name << " dtype to be " << ToString(at::kFloat8_e4m3fn)
+      << ", " << ToString(at::kFloat8_e5m2) << ", or "
+      << ToString(at::kFloat4_e2m1fn_x2) << ", got " << ToString(dt);
+  return absl::OkStatus();
+}
 
-  TT_RET_CHECK(scale_a.size() == 1, error::kInvalidArgument)
-      << "expected scale_a list to contain exactly 1 tensor, got "
-      << scale_a.size();
-  TT_RET_CHECK(scale_b.size() == 1, error::kInvalidArgument)
-      << "expected scale_b list to contain exactly 1 tensor, got "
-      << scale_b.size();
+absl::Status ValidateTensorWiseScale(const at::Tensor& scale,
+                                     const std::string_view label) {
+  TT_RET_CHECK(scale.scalar_type() == at::kFloat, error::kInvalidArgument)
+      << "expected " << label << " dtype to be " << ToString(at::kFloat)
+      << ", got " << ToString(scale.scalar_type());
+  TT_RET_CHECK(scale.numel() == 1, error::kInvalidArgument)
+      << "expected " << label << " to have 1 element, got " << scale.numel();
+  return absl::OkStatus();
+}
 
-  TT_RET_CHECK(recipe_a.size() == 1, error::kInvalidArgument)
-      << "expected recipe_a list to contain exactly 1 recipe, got "
-      << recipe_a.size();
-  TT_RET_CHECK(recipe_b.size() == 1, error::kInvalidArgument)
-      << "expected recipe_b list to contain exactly 1 recipe, got "
-      << recipe_b.size();
+absl::Status ValidateRowWiseScale(const at::Tensor& scale,
+                                  const std::string_view side,
+                                  const Operand operand, const int64_t outer) {
+  TT_RET_CHECK(scale.scalar_type() == at::kFloat, error::kInvalidArgument)
+      << "expected scale_" << side << " dtype to be " << ToString(at::kFloat)
+      << ", got " << ToString(scale.scalar_type());
+  const bool is_lhs = (operand == Operand::kLhs);
+  const int64_t exp_d0 = is_lhs ? outer : 1;
+  const int64_t exp_d1 = is_lhs ? 1 : outer;
+  const bool valid_shape =
+      (scale.dim() == 1 && scale.size(0) == outer) ||
+      (scale.dim() == 2 && scale.size(0) == exp_d0 && scale.size(1) == exp_d1);
+  TT_RET_CHECK(valid_shape, error::kInvalidArgument)
+      << "expected scale_" << side << " to have shape [" << outer << "] or ["
+      << exp_d0 << ", " << exp_d1 << "], got " << ToString(scale.sizes());
+  return absl::OkStatus();
+}
 
-  TT_RET_CHECK(swizzle_a.size() == 1, error::kInvalidArgument)
-      << "expected swizzle_a list to contain exactly 1 swizzle mode, got "
-      << swizzle_a.size();
-  TT_RET_CHECK(swizzle_b.size() == 1, error::kInvalidArgument)
-      << "expected swizzle_b list to contain exactly 1 swizzle mode, got "
-      << swizzle_b.size();
+absl::Status ValidateBlockwiseScale(const at::Tensor& scale,
+                                    const std::string_view side,
+                                    const Operand operand, const int64_t outer,
+                                    const int64_t k_unpacked,
+                                    const int64_t block_size,
+                                    const at::blas::SwizzleType swizzle) {
+  TT_RET_CHECK(k_unpacked % block_size == 0, error::kPythonNotImplementedError)
+      << "expected unpacked contraction dimension to be divisible by "
+      << block_size << ", got " << k_unpacked;
+  const at::ScalarType expected_fp8 =
+      (block_size == 32) ? at::kFloat8_e8m0fnu : at::kFloat8_e4m3fn;
+  TT_RET_CHECK(
+      scale.scalar_type() == expected_fp8 || scale.scalar_type() == at::kFloat,
+      error::kInvalidArgument)
+      << "expected scale_" << side << " dtype to be " << ToString(expected_fp8)
+      << " or " << ToString(at::kFloat) << ", got "
+      << ToString(scale.scalar_type());
 
-  const auto scaling_a = static_cast<at::blas::ScalingType>(recipe_a[0]);
-  const auto scaling_b = static_cast<at::blas::ScalingType>(recipe_b[0]);
-
-  const auto swiz_a = static_cast<at::blas::SwizzleType>(swizzle_a[0]);
-  const auto swiz_b = static_cast<at::blas::SwizzleType>(swizzle_b[0]);
-
-  const auto check_recipe = [](at::blas::ScalingType recipe,
-                               std::string_view name) -> absl::Status {
-    switch (recipe) {
-      case at::blas::ScalingType::TensorWise:
-      case at::blas::ScalingType::RowWise:
-      case at::blas::ScalingType::BlockWise1x32:
-        return absl::OkStatus();
-      default:
-        return TT_ERROR(error::kPythonNotImplementedError)
-               << "expected scaling recipe for " << name
-               << " to be TensorWise, RowWise, or BlockWise1x32, got "
-               << static_cast<int>(recipe);
-    }
-  };
-  TT_RETURN_IF_ERROR(check_recipe(scaling_a, "scale_a"));
-  TT_RETURN_IF_ERROR(check_recipe(scaling_b, "scale_b"));
-
-  const auto check_swizzle = [](at::blas::SwizzleType swizzle,
-                                std::string_view name) -> absl::Status {
-    switch (swizzle) {
-      case at::blas::SwizzleType::NO_SWIZZLE:
-      case at::blas::SwizzleType::SWIZZLE_32_4_4:
-        return absl::OkStatus();
-      default:
-        return TT_ERROR(error::kPythonNotImplementedError)
-               << "expected swizzle type for " << name
-               << " to be NO_SWIZZLE or SWIZZLE_32_4_4, got "
-               << static_cast<int>(swizzle);
-    }
-  };
-  TT_RETURN_IF_ERROR(check_swizzle(swiz_a, "scale_a"));
-  TT_RETURN_IF_ERROR(check_swizzle(swiz_b, "scale_b"));
-
-  // A swizzled scale buffer is flat. Checking the element count of the scale
-  // satisfy the need for swizzle and corresponding mat.
-  const auto check_swizzled_scale = [](const at::Tensor& scale, int64_t outer,
-                                       int64_t k_logical) -> absl::Status {
+  const int64_t k_logical = k_unpacked / block_size;
+  if (swizzle == at::blas::SwizzleType::SWIZZLE_32_4_4) {
     const int64_t expected_numel = SwizzledScaleNumel(outer, k_logical);
     TT_RET_CHECK(scale.numel() == expected_numel, error::kInvalidArgument)
-        << "expected scale buffer to have " << expected_numel
-        << " elements for outer=" << outer << " and k_logical=" << k_logical
-        << ", got " << scale.numel() << " (" << ToString(scale.sizes()) << ")";
+        << "expected swizzled scale_" << side << " to have " << expected_numel
+        << " elements, got " << scale.numel();
     return absl::OkStatus();
-  };
-  if (swiz_a == at::blas::SwizzleType::SWIZZLE_32_4_4) {
-    TT_RETURN_IF_ERROR(
-        check_swizzled_scale(scale_a.front(), self.size(0), self.size(1) / 32));
-  }
-  if (swiz_b == at::blas::SwizzleType::SWIZZLE_32_4_4) {
-    TT_RETURN_IF_ERROR(
-        check_swizzled_scale(scale_b.front(), mat2.size(1), mat2.size(0) / 32));
   }
 
-  if (bias.has_value()) {
+  const Dimensions expected_shape = (operand == Operand::kLhs)
+                                        ? Dimensions{outer, k_logical}
+                                        : Dimensions{k_logical, outer};
+  TT_RET_CHECK(scale.dim() == 2 && scale.size(0) == expected_shape[0] &&
+                   scale.size(1) == expected_shape[1],
+               error::kInvalidArgument)
+      << "expected scale_" << side << " to have shape "
+      << ToString(expected_shape) << ", got " << ToString(scale.sizes());
+  return absl::OkStatus();
+}
+
+struct ParsedOperandRecipes {
+  at::blas::ScalingType primary;
+  std::optional<at::blas::ScalingType> secondary;
+};
+
+absl::StatusOr<ParsedOperandRecipes> ParseOperandRecipes(
+    const at::IntArrayRef recipe, const std::string_view side) {
+  if (recipe.size() == 1) {
+    const std::optional<at::blas::ScalingType> parsed_primary =
+        ParseSupportedScalingType(recipe[0]);
+    TT_RET_CHECK(parsed_primary.has_value(), error::kPythonNotImplementedError)
+        << "expected scaling recipe for scale_" << side
+        << " to be TensorWise, RowWise, BlockWise1x32, or BlockWise1x16, got "
+        << recipe[0];
+    return ParsedOperandRecipes{.primary = *parsed_primary,
+                                .secondary = std::nullopt};
+  }
+  const bool valid_two_level =
+      recipe[0] == static_cast<int64_t>(at::blas::ScalingType::BlockWise1x16) &&
+      recipe[1] == static_cast<int64_t>(at::blas::ScalingType::TensorWise);
+  TT_RET_CHECK(valid_two_level, error::kPythonNotImplementedError)
+      << "expected two-level scaling recipe for scale_" << side
+      << " to be [BlockWise1x16, TensorWise], got " << ToString(recipe);
+  return ParsedOperandRecipes{.primary = at::blas::ScalingType::BlockWise1x16,
+                              .secondary = at::blas::ScalingType::TensorWise};
+}
+
+absl::StatusOr<ScaledOperandSpec> ParseAndValidateOperandScaling(
+    const at::Tensor& mat, const absl::Span<const at::Tensor> scales,
+    const at::IntArrayRef recipe, const at::IntArrayRef swizzle,
+    const std::string_view side, const Operand operand) {
+  TT_RET_CHECK(recipe.size() == 1 || recipe.size() == 2,
+               error::kInvalidArgument)
+      << "expected recipe_" << side << " list to have length 1 or 2, got "
+      << recipe.size();
+  TT_RET_CHECK(scales.size() == recipe.size(), error::kInvalidArgument)
+      << "expected scale_" << side << " list to have length " << recipe.size()
+      << ", got " << scales.size();
+  TT_RET_CHECK(swizzle.empty() || swizzle.size() == recipe.size(),
+               error::kInvalidArgument)
+      << "expected swizzle_" << side << " list to be empty or have length "
+      << recipe.size() << ", got " << swizzle.size();
+
+  TT_ASSIGN_OR_RETURN(const ParsedOperandRecipes parsed_recipes,
+                      ParseOperandRecipes(recipe, side));
+  const at::blas::ScalingType primary_recipe = parsed_recipes.primary;
+  const std::optional<at::blas::ScalingType> secondary_recipe =
+      parsed_recipes.secondary;
+
+  const int64_t raw_primary_swizzle =
+      swizzle.empty() ? static_cast<int64_t>(at::blas::SwizzleType::NO_SWIZZLE)
+                      : swizzle[0];
+  const std::optional<at::blas::SwizzleType> parsed_swizzle =
+      ParseSupportedSwizzleType(raw_primary_swizzle);
+  TT_RET_CHECK(parsed_swizzle.has_value(), error::kPythonNotImplementedError)
+      << "expected swizzle type for scale_" << side
+      << " to be NO_SWIZZLE or SWIZZLE_32_4_4, got " << raw_primary_swizzle;
+  const at::blas::SwizzleType primary_swizzle = *parsed_swizzle;
+
+  const int64_t block_size = BlockSizeForRecipe(primary_recipe);
+  TT_RET_CHECK(
+      primary_swizzle == at::blas::SwizzleType::NO_SWIZZLE || block_size > 0,
+      error::kInvalidArgument)
+      << "swizzle type SWIZZLE_32_4_4 is only supported with BlockWise1x32 or "
+         "BlockWise1x16";
+
+  if (secondary_recipe.has_value() && !swizzle.empty()) {
+    TT_RET_CHECK(
+        swizzle[1] == static_cast<int64_t>(at::blas::SwizzleType::NO_SWIZZLE),
+        error::kInvalidArgument)
+        << "expected secondary swizzle for scale_" << side
+        << " to be NO_SWIZZLE, got " << swizzle[1];
+  }
+
+  const bool is_lhs = (operand == Operand::kLhs);
+  const int64_t outer = is_lhs ? mat.size(0) : mat.size(1);
+  const int64_t k_packed = is_lhs ? mat.size(1) : mat.size(0);
+  const int64_t k_unpacked =
+      (mat.scalar_type() == at::kFloat4_e2m1fn_x2 ? 2 : 1) * k_packed;
+
+  switch (primary_recipe) {
+    case at::blas::ScalingType::TensorWise:
+      TT_RETURN_IF_ERROR(
+          ValidateTensorWiseScale(scales[0], absl::StrCat("scale_", side)));
+      break;
+    case at::blas::ScalingType::RowWise:
+      TT_RETURN_IF_ERROR(ValidateRowWiseScale(scales[0], side, operand, outer));
+      break;
+    case at::blas::ScalingType::BlockWise1x32:
+    case at::blas::ScalingType::BlockWise1x16:
+      TT_RETURN_IF_ERROR(ValidateBlockwiseScale(scales[0], side, operand, outer,
+                                                k_unpacked, block_size,
+                                                primary_swizzle));
+      break;
+    default:
+      ABSL_CHECK(false)  // CRASH_OK=validated by ParseSupportedScalingType
+          << "Unexpected scaling recipe: " << static_cast<int>(primary_recipe)
+          << ". This is a TorchTPU bug.";
+  }
+
+  if (secondary_recipe.has_value()) {
+    TT_RETURN_IF_ERROR(ValidateTensorWiseScale(
+        scales[1], absl::StrCat("secondary scale_", side)));
+  }
+
+  return ScaledOperandSpec{.primary_recipe = primary_recipe,
+                           .secondary_recipe = secondary_recipe,
+                           .primary_swizzle = primary_swizzle};
+}
+
+absl::Status ValidateFp4KPacked(const at::Tensor& mat,
+                                const std::string_view name,
+                                const int64_t k_dim) {
+  if (mat.scalar_type() != at::kFloat4_e2m1fn_x2 || mat.numel() == 0) {
+    return absl::OkStatus();
+  }
+  TT_ASSIGN_OR_RETURN(const TpuLayout layout, ResolveTpuLayout(mat));
+  const Dimensions expected_unpacked =
+      (k_dim == 1) ? Dimensions{mat.size(0), 2 * mat.size(1)}
+                   : Dimensions{2 * mat.size(0), mat.size(1)};
+  TT_RET_CHECK(layout.sizes == expected_unpacked, error::kInvalidArgument)
+      << "expected float4_e2m1fn_x2 " << name
+      << " to be packed along contraction dimension " << k_dim
+      << " (unpacked shape " << ToString(expected_unpacked) << "), got "
+      << ToString(layout.sizes);
+  return absl::OkStatus();
+}
+
+struct ScaledMmV2Specs {
+  ScaledOperandSpec spec_a;
+  ScaledOperandSpec spec_b;
+};
+
+absl::StatusOr<ScaledMmV2Specs> ValidateScaledMmV2CommonInputs(
+    const at::Tensor& mat1, const at::Tensor& mat2,
+    const std::string_view mat1_name,
+    const absl::Span<const at::Tensor> scale_a, const at::IntArrayRef recipe_a,
+    const at::IntArrayRef swizzle_a, const absl::Span<const at::Tensor> scale_b,
+    const at::IntArrayRef recipe_b, const at::IntArrayRef swizzle_b,
+    const at::IntArrayRef contraction_dim) {
+  TT_RETURN_IF_ERROR(ValidateContractionDim(contraction_dim));
+  TT_RETURN_IF_ERROR(ValidateIsMatrix(mat1, mat1_name));
+  TT_RETURN_IF_ERROR(ValidateIsMatrix(mat2, "mat2"));
+  TT_RETURN_IF_ERROR(ValidateOperandMatDtype(mat1, mat1_name));
+  TT_RETURN_IF_ERROR(ValidateOperandMatDtype(mat2, "mat2"));
+  const bool mat1_is_fp4 = (mat1.scalar_type() == at::kFloat4_e2m1fn_x2);
+  const bool mat2_is_fp4 = (mat2.scalar_type() == at::kFloat4_e2m1fn_x2);
+  TT_RET_CHECK(mat1_is_fp4 == mat2_is_fp4, error::kInvalidArgument)
+      << "expected " << mat1_name << " and mat2 to both be "
+      << ToString(at::kFloat4_e2m1fn_x2) << " or both be float8, got "
+      << ToString(mat1.scalar_type()) << " and "
+      << ToString(mat2.scalar_type());
+  TT_RET_CHECK(mat1.size(1) == mat2.size(0), error::kInvalidArgument)
+      << "expected column size of first matrix to match row size of second "
+         "matrix, got shapes "
+      << ToString(mat1.sizes()) << " and " << ToString(mat2.sizes());
+  TT_RETURN_IF_ERROR(ValidateFp4KPacked(mat1, mat1_name, /*k_dim=*/1));
+  TT_RETURN_IF_ERROR(ValidateFp4KPacked(mat2, "mat2", /*k_dim=*/0));
+
+  TT_ASSIGN_OR_RETURN(
+      ScaledOperandSpec spec_a,
+      ParseAndValidateOperandScaling(mat1, scale_a, recipe_a, swizzle_a, "a",
+                                     Operand::kLhs));
+  TT_ASSIGN_OR_RETURN(
+      ScaledOperandSpec spec_b,
+      ParseAndValidateOperandScaling(mat2, scale_b, recipe_b, swizzle_b, "b",
+                                     Operand::kRhs));
+  return ScaledMmV2Specs{.spec_a = spec_a, .spec_b = spec_b};
+}
+
+absl::StatusOr<ScaledMmV2Specs> ValidateScaledMmV2Inputs(
+    const at::Tensor& self, const at::Tensor& mat2,
+    const absl::Span<const at::Tensor> scale_a, const at::IntArrayRef recipe_a,
+    const at::IntArrayRef swizzle_a, const absl::Span<const at::Tensor> scale_b,
+    const at::IntArrayRef recipe_b, const at::IntArrayRef swizzle_b,
+    const std::optional<at::Tensor>& bias,
+    const std::optional<at::ScalarType> out_dtype,
+    const at::IntArrayRef contraction_dim) {
+  TT_ASSIGN_OR_RETURN(ScaledMmV2Specs specs,
+                      ValidateScaledMmV2CommonInputs(
+                          self, mat2, "self", scale_a, recipe_a, swizzle_a,
+                          scale_b, recipe_b, swizzle_b, contraction_dim));
+
+  if (bias.has_value() && bias->defined()) {
     TT_RET_CHECK(bias->dim() == 1 || bias->dim() == 2, error::kInvalidArgument)
         << "expected bias to be 1D or 2D tensor, got " << bias->dim() << "D";
     TT_RET_CHECK(bias->scalar_type() == at::kFloat ||
@@ -333,7 +571,7 @@ absl::Status ValidateScaledMmV2Inputs(
         << ToString(*out_dtype);
   }
 
-  return absl::OkStatus();
+  return specs;
 }
 
 // Unswizzles a SWIZZLE_32_4_4 block-scale buffer back to its logical shape.
@@ -361,9 +599,11 @@ absl::Status ValidateScaledMmV2Inputs(
 // `outer` is the non-contraction extent the 128-tiling
 // applies to: M for the LHS (with shape [M, K]), N for the RHS (with shape
 // [N, K]). The RHS result is transposed back to the [K_logical, N] orientation
-// that BuildDequantizeBlockWise32 expects.
-absl::StatusOr<mlir::MlirOp> BuildUnswizzle(mlir::MlirOp scale, Operand operand,
-                                            int64_t outer, int64_t k_logical) {
+// that BuildDequantizeBlockWise expects.
+absl::StatusOr<mlir::MlirOp> BuildUnswizzle(mlir::MlirOp scale,
+                                            const Operand operand,
+                                            const int64_t outer,
+                                            const int64_t k_logical) {
   // PyTorch to_blocked pads non-multiples to ceil_div multiples of (128, 4).
   const int64_t outer_blocks = at::ceil_div(outer, int64_t{128});
   const int64_t k_blocks = at::ceil_div(k_logical, int64_t{4});
@@ -371,11 +611,11 @@ absl::StatusOr<mlir::MlirOp> BuildUnswizzle(mlir::MlirOp scale, Operand operand,
   const int64_t padded_k = k_blocks * 4;
   const auto scale_type = GetTensorTypeOrDie(scale);
 
-  ABSL_CHECK_EQ(  // CRASH_OK=checked in ValidateScaledMmV2Inputs
+  ABSL_CHECK_EQ(  // CRASH_OK=checked in ValidateBlockwiseScale
       scale_type.getNumElements(), padded_outer * padded_k)
-      << "unexpected scale buffer shape for outer=" << outer
+      << "Unexpected scale buffer shape for outer=" << outer
       << " and k_logical=" << k_logical << ": "
-      << ToString(scale_type.getShape());
+      << ToString(scale_type.getShape()) << ". This is a TorchTPU bug.";
 
   // Worked example: outer = 256, K_logical = 8, i.e. a 256x8 logical scale
   // matrix stored as a 2x2 grid of 128x4 swizzled tiles, arriving flat.
@@ -429,149 +669,222 @@ absl::StatusOr<mlir::MlirOp> BuildUnswizzle(mlir::MlirOp scale, Operand operand,
   return unswizzled;
 }
 
-absl::StatusOr<mlir::MlirOp> BuildDequantizeBlockWise32(mlir::MlirOp input,
-                                                        mlir::MlirOp scale,
-                                                        Operand operand) {
-  const auto input_type = GetTensorTypeOrDie(input);
-  const auto scale_type = GetTensorTypeOrDie(scale);
+absl::StatusOr<mlir::MlirOp> BuildDequantizeBlockWise(
+    mlir::MlirOp input, mlir::MlirOp scale, const Operand operand,
+    const int64_t block_size) {
+  const StaticAtBounds static_in = MakeStaticAtBounds(input);
+  const StaticAtBounds static_scale = MakeStaticAtBounds(scale);
+  const Dimensions in_static_shape = GetStaticShape(static_in.op);
 
   const bool is_lhs = (operand == Operand::kLhs);
-  const int64_t m_or_n =
-      is_lhs ? input_type.getShape()[0] : input_type.getShape()[1];
-  const int64_t k =
-      is_lhs ? input_type.getShape()[1] : input_type.getShape()[0];
+  const int64_t m_or_n = is_lhs ? in_static_shape[0] : in_static_shape[1];
+  const int64_t k = is_lhs ? in_static_shape[1] : in_static_shape[0];
+  const int64_t k_blocks = k / block_size;
 
   TT_ASSIGN_OR_RETURN(mlir::MlirOp input_f32,
-                      CastIfNeeded(input, mlir::ElementType::F32));
+                      CastIfNeeded(static_in.op, mlir::ElementType::F32));
   TT_ASSIGN_OR_RETURN(mlir::MlirOp scale_f32,
-                      CastIfNeeded(scale, mlir::ElementType::F32));
+                      CastIfNeeded(static_scale.op, mlir::ElementType::F32));
 
-  Dimensions reshape_in_dims;
-  Dimensions reshape_scale_dims;
-  if (is_lhs) {
-    reshape_in_dims = {m_or_n, k / 32, 32};
-    reshape_scale_dims = {m_or_n, k / 32, 1};
-  } else {
-    reshape_in_dims = {k / 32, 32, m_or_n};
-    reshape_scale_dims = {k / 32, 1, m_or_n};
-  }
-
+  const Dimensions reshape_in_dims =
+      is_lhs ? Dimensions{m_or_n, k_blocks, block_size}
+             : Dimensions{k_blocks, block_size, m_or_n};
   TT_ASSIGN_OR_RETURN(
       mlir::MlirOp input_reshaped,
-      ReshapeFromStaticDimensions(
-          input_f32, CopyIntVector(input_type.getShape()), reshape_in_dims));
-
+      ReshapeFromStaticDimensions(input_f32, in_static_shape, reshape_in_dims));
+  const Dimensions scale_bcast_dims =
+      is_lhs ? Dimensions{0, 1} : Dimensions{0, 2};
   TT_ASSIGN_OR_RETURN(
-      mlir::MlirOp scale_reshaped,
-      ReshapeFromStaticDimensions(
-          scale_f32, CopyIntVector(scale_type.getShape()), reshape_scale_dims));
+      mlir::MlirOp scale_bcast,
+      BroadcastIfNeeded(scale_f32, input_reshaped, scale_bcast_dims));
+  mlir::MlirOp dequantized = mlir::stablehlo::Mul(input_reshaped, scale_bcast);
 
-  TT_ASSIGN_OR_RETURN(
-      auto bcast, ApplyBroadcastIfNeeded<2>({input_reshaped, scale_reshaped}));
-  mlir::MlirOp dequantized = mlir::stablehlo::Mul(bcast[0], bcast[1]);
-
-  return ReshapeFromStaticDimensions(dequantized, reshape_in_dims,
-                                     CopyIntVector(input_type.getShape()));
+  TT_ASSIGN_OR_RETURN(dequantized,
+                      ReshapeFromStaticDimensions(dequantized, reshape_in_dims,
+                                                  in_static_shape));
+  return RestoreDynamicDimSizes(dequantized, static_in.runtime_sizes);
 }
 
-absl::StatusOr<mlir::MlirOp> ApplyScalesAndBias(
-    mlir::MlirOp mm_result, mlir::MlirOp scale_a, bool apply_scale_a,
-    mlir::MlirOp scale_b, bool apply_scale_b, std::optional<mlir::MlirOp> bias,
-    std::optional<mlir::Type> out_dtype) {
-  mlir::MlirOp scaled_result = mm_result;
-  if (apply_scale_a) {
-    const auto mm_type = GetTensorTypeOrDie(scaled_result);
-    const int64_t m_dim = mm_type.getShape()[0];
-    TT_ASSIGN_OR_RETURN(mlir::MlirOp scale_a_f32,
-                        CastIfNeeded(scale_a, mlir::ElementType::F32));
-    TT_ASSIGN_OR_RETURN(
-        mlir::MlirOp scale_a_reshaped,
-        ReshapeScaleIfNeeded(scale_a_f32, Dimensions{m_dim, 1}));
-    TT_ASSIGN_OR_RETURN(auto bcast, ApplyBroadcastIfNeeded<2>(
-                                        {scaled_result, scale_a_reshaped}));
-    scaled_result = mlir::stablehlo::Mul(bcast[0], bcast[1]);
-  }
-  if (apply_scale_b) {
-    const auto mm_type = GetTensorTypeOrDie(scaled_result);
-    const int64_t n_dim = mm_type.getShape()[1];
-    TT_ASSIGN_OR_RETURN(mlir::MlirOp scale_b_f32,
-                        CastIfNeeded(scale_b, mlir::ElementType::F32));
-    TT_ASSIGN_OR_RETURN(
-        mlir::MlirOp scale_b_reshaped,
-        ReshapeScaleIfNeeded(scale_b_f32, Dimensions{1, n_dim}));
-    TT_ASSIGN_OR_RETURN(auto bcast, ApplyBroadcastIfNeeded<2>(
-                                        {scaled_result, scale_b_reshaped}));
-    scaled_result = mlir::stablehlo::Mul(bcast[0], bcast[1]);
-  }
+absl::StatusOr<mlir::MlirOp> PrepareBlockwiseOperand(
+    mlir::MlirOp operand_op, mlir::MlirOp scale, const Operand operand,
+    const ScaledOperandSpec& spec) {
+  const int64_t block_size = BlockSizeForRecipe(spec.primary_recipe);
+  const auto op_type = GetTensorTypeOrDie(operand_op);
+  const bool is_lhs = (operand == Operand::kLhs);
+  const int64_t k_dim = is_lhs ? 1 : 0;
+  const bool scale_has_dynamic_k =
+      spec.primary_swizzle == at::blas::SwizzleType::NO_SWIZZLE &&
+      GetTensorTypeOrDie(scale).isDynamicDim(k_dim);
+  TT_RET_CHECK(!op_type.isDynamicDim(k_dim) && !scale_has_dynamic_k,
+               error::kPythonNotImplementedError)
+      << "dynamic dimension " << k_dim
+      << " is not supported for blockwise scaling";
 
-  if (bias.has_value()) {
-    TT_ASSIGN_OR_RETURN(mlir::MlirOp bias_f32,
-                        CastIfNeeded(*bias, mlir::ElementType::F32));
-    TT_ASSIGN_OR_RETURN(auto broadcasted_bias,
-                        ApplyBroadcastIfNeeded<2>({scaled_result, bias_f32}));
-    scaled_result =
-        mlir::stablehlo::Add(broadcasted_bias[0], broadcasted_bias[1]);
+  if (spec.primary_swizzle == at::blas::SwizzleType::SWIZZLE_32_4_4) {
+    TT_RET_CHECK(
+        op_type.hasStaticShape() && GetTensorTypeOrDie(scale).hasStaticShape(),
+        error::kPythonNotImplementedError)
+        << "dynamic swizzled scale tensor is not supported";
+    const Dimensions op_static_shape = GetStaticShape(operand_op);
+    const int64_t outer = is_lhs ? op_static_shape[0] : op_static_shape[1];
+    const int64_t k_static = is_lhs ? op_static_shape[1] : op_static_shape[0];
+    TT_ASSIGN_OR_RETURN(
+        scale, BuildUnswizzle(scale, operand, outer, k_static / block_size));
   }
-
-  if (out_dtype.has_value()) {
-    scaled_result =
-        mlir::stablehlo::ConvertElementType(scaled_result, *out_dtype);
-  }
-  return scaled_result;
+  return BuildDequantizeBlockWise(operand_op, scale, operand, block_size);
 }
 
-absl::StatusOr<mlir::MlirOp> BuildScaledMmV2Shlo(
-    mlir::MlirOp lhs, mlir::MlirOp rhs, mlir::MlirOp scale_a,
-    mlir::MlirOp scale_b, std::optional<mlir::MlirOp> bias,
-    std::optional<mlir::Type> out_dtype, mlir::stablehlo::Precision precision,
-    at::blas::ScalingType scaling_a, at::blas::ScalingType scaling_b,
-    at::blas::SwizzleType swiz_a, at::blas::SwizzleType swiz_b) {
-  // The blocked scale buffer carries no shape of its own, so its logical
-  // extents come from the operand it scales: [M, K / 32] and [K / 32, N].
-  const auto lhs_shape = GetTensorTypeOrDie(lhs).getShape();
-  const auto rhs_shape = GetTensorTypeOrDie(rhs).getShape();
-  if (swiz_a == at::blas::SwizzleType::SWIZZLE_32_4_4) {
-    TT_ASSIGN_OR_RETURN(scale_a,
-                        BuildUnswizzle(scale_a, Operand::kLhs, lhs_shape[0],
-                                       lhs_shape[1] / 32));
-  }
-  if (swiz_b == at::blas::SwizzleType::SWIZZLE_32_4_4) {
-    TT_ASSIGN_OR_RETURN(scale_b,
-                        BuildUnswizzle(scale_b, Operand::kRhs, rhs_shape[1],
-                                       rhs_shape[0] / 32));
-  }
-
-  mlir::MlirOp lhs_deq = lhs;
-  mlir::MlirOp rhs_deq = rhs;
-  const bool is_lhs_block = (scaling_a == at::blas::ScalingType::BlockWise1x32);
-  const bool is_rhs_block = (scaling_b == at::blas::ScalingType::BlockWise1x32);
-
-  if (is_lhs_block) {
-    TT_ASSIGN_OR_RETURN(
-        lhs_deq, BuildDequantizeBlockWise32(lhs, scale_a, Operand::kLhs));
-  }
-  if (is_rhs_block) {
-    TT_ASSIGN_OR_RETURN(
-        rhs_deq, BuildDequantizeBlockWise32(rhs, scale_b, Operand::kRhs));
-  }
-
-  if (is_lhs_block || is_rhs_block) {
-    if (!is_lhs_block) {
-      TT_ASSIGN_OR_RETURN(lhs_deq, CastIfNeeded(lhs, mlir::ElementType::F32));
-    }
-    if (!is_rhs_block) {
-      TT_ASSIGN_OR_RETURN(rhs_deq, CastIfNeeded(rhs, mlir::ElementType::F32));
-    }
-
-    TT_ASSIGN_OR_RETURN(mlir::MlirOp mm_result,
-                        BuildStablehloDotGeneral(lhs_deq, rhs_deq, precision));
-
-    return ApplyScalesAndBias(mm_result, scale_a, !is_lhs_block, scale_b,
-                              !is_rhs_block, bias, out_dtype);
+absl::Status AccumulateScalarFactor(std::optional<mlir::MlirOp>& combined,
+                                    mlir::MlirOp factor) {
+  TT_ASSIGN_OR_RETURN(mlir::MlirOp factor_f32,
+                      CastIfNeeded(factor, mlir::ElementType::F32));
+  TT_ASSIGN_OR_RETURN(mlir::MlirOp scalar_f32,
+                      ReshapeToStaticDimensions(factor_f32, Dimensions{}));
+  if (combined.has_value()) {
+    combined = mlir::stablehlo::Mul(*combined, scalar_f32);
   } else {
-    return BuildScaledMmShlo(lhs, rhs, scale_a, scale_b, bias, std::nullopt,
-                             out_dtype, precision);
+    combined = scalar_f32;
   }
+  return absl::OkStatus();
+}
+
+absl::StatusOr<mlir::MlirOp> ApplyRowWiseScale(
+    mlir::MlirOp mm_f32, mlir::MlirOp scale, const int64_t axis,
+    std::optional<mlir::MlirOp>& combined_scalar) {
+  TT_ASSIGN_OR_RETURN(mlir::MlirOp scale_f32,
+                      CastIfNeeded(scale, mlir::ElementType::F32));
+  if (combined_scalar.has_value()) {
+    TT_ASSIGN_OR_RETURN(mlir::MlirOp scalar_bcast,
+                        BroadcastIfNeeded(*combined_scalar, scale_f32));
+    scale_f32 = mlir::stablehlo::Mul(scale_f32, scalar_bcast);
+    combined_scalar.reset();
+  }
+  mlir::MlirOp scale_bcast;
+  if (GetTensorTypeOrDie(scale_f32).getRank() == 1) {
+    TT_ASSIGN_OR_RETURN(
+        scale_bcast,
+        BroadcastIfNeeded(scale_f32, mm_f32, /*broadcast_dimensions=*/{axis}));
+  } else {
+    TT_ASSIGN_OR_RETURN(scale_bcast, BroadcastIfNeeded(scale_f32, mm_f32));
+  }
+  return mlir::stablehlo::Mul(mm_f32, scale_bcast);
+}
+
+absl::StatusOr<mlir::MlirOp> ApplyPostGemmScalingF32(
+    mlir::MlirOp mm_f32, mlir::MlirOp scale_a_primary,
+    std::optional<mlir::MlirOp> scale_a_secondary, mlir::MlirOp scale_b_primary,
+    std::optional<mlir::MlirOp> scale_b_secondary,
+    std::optional<mlir::MlirOp> alpha_op, const ScaledOperandSpec& spec_a,
+    const ScaledOperandSpec& spec_b) {
+  std::optional<mlir::MlirOp> combined_scalar;
+  if (spec_a.primary_recipe == at::blas::ScalingType::TensorWise) {
+    TT_RETURN_IF_ERROR(
+        AccumulateScalarFactor(combined_scalar, scale_a_primary));
+  } else if (scale_a_secondary.has_value()) {
+    TT_RETURN_IF_ERROR(
+        AccumulateScalarFactor(combined_scalar, *scale_a_secondary));
+  }
+
+  if (spec_b.primary_recipe == at::blas::ScalingType::TensorWise) {
+    TT_RETURN_IF_ERROR(
+        AccumulateScalarFactor(combined_scalar, scale_b_primary));
+  } else if (scale_b_secondary.has_value()) {
+    TT_RETURN_IF_ERROR(
+        AccumulateScalarFactor(combined_scalar, *scale_b_secondary));
+  }
+
+  if (alpha_op.has_value()) {
+    TT_RETURN_IF_ERROR(AccumulateScalarFactor(combined_scalar, *alpha_op));
+  }
+
+  if (spec_a.primary_recipe == at::blas::ScalingType::RowWise) {
+    TT_ASSIGN_OR_RETURN(mm_f32, ApplyRowWiseScale(mm_f32, scale_a_primary,
+                                                  /*axis=*/0, combined_scalar));
+  }
+  if (spec_b.primary_recipe == at::blas::ScalingType::RowWise) {
+    TT_ASSIGN_OR_RETURN(mm_f32, ApplyRowWiseScale(mm_f32, scale_b_primary,
+                                                  /*axis=*/1, combined_scalar));
+  }
+  if (combined_scalar.has_value()) {
+    TT_ASSIGN_OR_RETURN(mlir::MlirOp scalar_bcast,
+                        BroadcastIfNeeded(*combined_scalar, mm_f32));
+    mm_f32 = mlir::stablehlo::Mul(mm_f32, scalar_bcast);
+  }
+  return mm_f32;
+}
+
+[[nodiscard]] bool IsNativeFp8ElementType(const mlir::ElementType et) {
+  return et == mlir::ElementType::F8E4M3FN || et == mlir::ElementType::F8E5M2;
+}
+
+struct ScaledMmOperandOps {
+  mlir::MlirOp lhs;
+  mlir::MlirOp rhs;
+  mlir::MlirOp scale_a_primary;
+  std::optional<mlir::MlirOp> scale_a_secondary;
+  mlir::MlirOp scale_b_primary;
+  std::optional<mlir::MlirOp> scale_b_secondary;
+};
+
+[[nodiscard]] ScaledMmOperandOps UnpackScaledMmOperands(
+    const absl::Span<mlir::MlirOp> builder_inputs, size_t& idx,
+    const ScaledOperandSpec& spec_a, const ScaledOperandSpec& spec_b) {
+  ScaledMmOperandOps ops;
+  ops.lhs = builder_inputs[idx++];
+  ops.rhs = builder_inputs[idx++];
+  ops.scale_a_primary = builder_inputs[idx++];
+  if (spec_a.secondary_recipe.has_value()) {
+    ops.scale_a_secondary = builder_inputs[idx++];
+  }
+  ops.scale_b_primary = builder_inputs[idx++];
+  if (spec_b.secondary_recipe.has_value()) {
+    ops.scale_b_secondary = builder_inputs[idx++];
+  }
+  return ops;
+}
+
+absl::StatusOr<mlir::MlirOp> BuildScaledMmV2CoreF32Shlo(
+    const ScaledMmOperandOps& ops, std::optional<mlir::MlirOp> alpha_op,
+    const mlir::stablehlo::Precision precision, const ScaledOperandSpec& spec_a,
+    const ScaledOperandSpec& spec_b) {
+  mlir::MlirOp lhs_dot = ops.lhs;
+  mlir::MlirOp rhs_dot = ops.rhs;
+  if (BlockSizeForRecipe(spec_a.primary_recipe) > 0) {
+    TT_ASSIGN_OR_RETURN(lhs_dot,
+                        PrepareBlockwiseOperand(ops.lhs, ops.scale_a_primary,
+                                                Operand::kLhs, spec_a));
+  }
+  if (BlockSizeForRecipe(spec_b.primary_recipe) > 0) {
+    TT_ASSIGN_OR_RETURN(rhs_dot,
+                        PrepareBlockwiseOperand(ops.rhs, ops.scale_b_primary,
+                                                Operand::kRhs, spec_b));
+  }
+
+  const mlir::ElementType lhs_et = GetElementTypeOrDie(lhs_dot);
+  const mlir::ElementType rhs_et = GetElementTypeOrDie(rhs_dot);
+  if (!(IsNativeFp8ElementType(lhs_et) && lhs_et == rhs_et)) {
+    TT_ASSIGN_OR_RETURN(lhs_dot, CastIfNeeded(lhs_dot, mlir::ElementType::F32));
+    TT_ASSIGN_OR_RETURN(rhs_dot, CastIfNeeded(rhs_dot, mlir::ElementType::F32));
+  }
+
+  TT_ASSIGN_OR_RETURN(mlir::MlirOp mm_f32,
+                      BuildDotGeneralF32(lhs_dot, rhs_dot, precision));
+  return ApplyPostGemmScalingF32(
+      mm_f32, ops.scale_a_primary, ops.scale_a_secondary, ops.scale_b_primary,
+      ops.scale_b_secondary, alpha_op, spec_a, spec_b);
+}
+
+absl::StatusOr<mlir::stablehlo::Precision> ResolveScaledDotPrecision(
+    const bool use_fast_accum, OpParamCacheKeys& param_keys) {
+  if (use_fast_accum) {
+    const auto precision = mlir::stablehlo::Precision::
+        DEFAULT;  // EXPLICIT_PRECISION_OK=use_fast_accum
+                  // explicitly requests fast
+                  // accumulator precision on TPU
+    TT_RETURN_IF_ERROR(param_keys.SetParam("precision", precision));
+    return precision;
+  }
+  return GetAndAddPrecisionTo(param_keys);
 }
 
 absl::Status ValidateScaledMmInputs(
@@ -712,6 +1025,363 @@ absl::Status ScaledMmOut(const at::Tensor& self, const at::Tensor& mat2,
        .op_param_cache_keys = std::move(param_keys)});
 }
 
+struct PreparedScaledOp {
+  NAryMlirOpBuilder<kDynamicSize, 1> op_builder;
+  std::vector<at::Tensor> inputs;
+  mlir::ElementType out_dtype;
+  Dimensions out_dims;
+  OpParamCacheKeys param_keys;
+};
+
+absl::StatusOr<PreparedScaledOp> PrepareScaledMmV2(
+    const at::Tensor& self, const at::Tensor& mat2,
+    const absl::Span<const at::Tensor> scale_a, const at::IntArrayRef recipe_a,
+    const at::IntArrayRef swizzle_a, const absl::Span<const at::Tensor> scale_b,
+    const at::IntArrayRef recipe_b, const at::IntArrayRef swizzle_b,
+    const std::optional<at::Tensor>& bias,
+    const std::optional<at::ScalarType> out_dtype,
+    const at::IntArrayRef contraction_dim, const bool use_fast_accum,
+    OpParamCacheKeys param_keys, const at::Tensor* out_tensor) {
+  TT_ASSIGN_OR_RETURN(
+      ScaledMmV2Specs specs,
+      ValidateScaledMmV2Inputs(self, mat2, scale_a, recipe_a, swizzle_a,
+                               scale_b, recipe_b, swizzle_b, bias, out_dtype,
+                               contraction_dim));
+
+  Dimensions output_dims = {self.size(0), mat2.size(1)};
+  const at::ScalarType target_scalar_type =
+      out_dtype.has_value() ? *out_dtype : self.scalar_type();
+  if (out_tensor != nullptr) {
+    TT_RETURN_IF_ERROR(ValidateOutDtype(*out_tensor, target_scalar_type,
+                                        /*allow_out_dtype_cast=*/false));
+  }
+  TT_ASSIGN_OR_RETURN(const mlir::ElementType target_elem_dtype,
+                      ConvertTo<mlir::ElementType>(target_scalar_type));
+
+  TT_RETURN_IF_ERROR(param_keys.SetParam(
+      "swizzle_a", static_cast<int64_t>(specs.spec_a.primary_swizzle)));
+  TT_RETURN_IF_ERROR(param_keys.SetParam(
+      "swizzle_b", static_cast<int64_t>(specs.spec_b.primary_swizzle)));
+  TT_ASSIGN_OR_RETURN(const mlir::stablehlo::Precision precision,
+                      ResolveScaledDotPrecision(use_fast_accum, param_keys));
+
+  const bool has_bias = bias.has_value() && bias->defined();
+  std::vector<at::Tensor> inputs;
+  inputs.reserve(2 + scale_a.size() + scale_b.size() + (has_bias ? 1 : 0));
+  inputs.push_back(self);
+  inputs.push_back(mat2);
+  for (const at::Tensor& s : scale_a) {
+    inputs.push_back(s);
+  }
+  for (const at::Tensor& s : scale_b) {
+    inputs.push_back(s);
+  }
+  if (has_bias) {
+    inputs.push_back(*bias);
+  }
+
+  NAryMlirOpBuilder<kDynamicSize, 1> op_builder =
+      [has_bias, target_elem_dtype, precision, spec_a = specs.spec_a,
+       spec_b = specs.spec_b](
+          const absl::Span<mlir::MlirOp> builder_inputs,
+          mlir::MlirBuilder& /*builder*/) -> absl::StatusOr<mlir::MlirOp> {
+    size_t idx = 0;
+    const ScaledMmOperandOps ops =
+        UnpackScaledMmOperands(builder_inputs, idx, spec_a, spec_b);
+    std::optional<mlir::MlirOp> bias_op;
+    if (has_bias) {
+      bias_op = builder_inputs[idx++];
+    }
+
+    TT_ASSIGN_OR_RETURN(
+        mlir::MlirOp result_f32,
+        BuildScaledMmV2CoreF32Shlo(ops, /*alpha_op=*/std::nullopt, precision,
+                                   spec_a, spec_b));
+    if (bias_op.has_value()) {
+      TT_ASSIGN_OR_RETURN(mlir::MlirOp bias_f32,
+                          CastIfNeeded(*bias_op, mlir::ElementType::F32));
+      TT_ASSIGN_OR_RETURN(mlir::MlirOp bias_bcast,
+                          BroadcastIfNeeded(bias_f32, result_f32));
+      result_f32 = mlir::stablehlo::Add(result_f32, bias_bcast);
+    }
+    return CastIfNeeded(result_f32, target_elem_dtype);
+  };
+
+  return PreparedScaledOp{.op_builder = std::move(op_builder),
+                          .inputs = std::move(inputs),
+                          .out_dtype = target_elem_dtype,
+                          .out_dims = std::move(output_dims),
+                          .param_keys = std::move(param_keys)};
+}
+
+#if TT_TORCH_VERSION_GE(2, 16)
+
+enum class BetaMode { kZero, kOne, kTensor };
+enum class GemmAlphaMode { kSkipGemm, kOne, kTensor };
+
+absl::Status ValidateTpuSameDevice(const at::Tensor& ref, const at::Tensor& t,
+                                   const std::string_view name) {
+  TT_RET_CHECK(t.device() == ref.device(), error::kInvalidArgument)
+      << "expected " << name << " to be on device " << ref.device() << ", got "
+      << t.device();
+  return GetBaseBuffer(t).status();
+}
+
+absl::Status ValidateScaledAddmmDevices(
+    const at::Tensor& self, const at::Tensor& mat1, const at::Tensor& mat2,
+    const absl::Span<const at::Tensor> scale_a,
+    const absl::Span<const at::Tensor> scale_b, const at::Tensor* out_tensor) {
+  TT_RETURN_IF_ERROR(GetBaseBuffer(self).status());
+  TT_RETURN_IF_ERROR(ValidateTpuSameDevice(self, mat1, "mat1"));
+  TT_RETURN_IF_ERROR(ValidateTpuSameDevice(self, mat2, "mat2"));
+  for (const at::Tensor& s : scale_a) {
+    TT_RETURN_IF_ERROR(ValidateTpuSameDevice(self, s, "scale_a"));
+  }
+  for (const at::Tensor& s : scale_b) {
+    TT_RETURN_IF_ERROR(ValidateTpuSameDevice(self, s, "scale_b"));
+  }
+  if (out_tensor != nullptr) {
+    TT_RETURN_IF_ERROR(ValidateTpuSameDevice(self, *out_tensor, "out"));
+  }
+  return absl::OkStatus();
+}
+
+absl::StatusOr<ScaledMmV2Specs> ValidateScaledAddmmInputs(
+    const at::Tensor& self, const at::Tensor& mat1, const at::Tensor& mat2,
+    const absl::Span<const at::Tensor> scale_a, const at::IntArrayRef recipe_a,
+    const at::IntArrayRef swizzle_a, const absl::Span<const at::Tensor> scale_b,
+    const at::IntArrayRef recipe_b, const at::IntArrayRef swizzle_b,
+    const at::IntArrayRef contraction_dim, const MaybePromotedScalar& beta,
+    const MaybePromotedScalar& alpha, const at::Tensor* out_tensor) {
+  // 1. Validate TPU residency & matching device index on every tensor before
+  // any alpha/beta/empty short-circuit.
+  TT_RETURN_IF_ERROR(ValidateScaledAddmmDevices(self, mat1, mat2, scale_a,
+                                                scale_b, out_tensor));
+
+  // 2. Real alpha and beta only.
+  TT_RET_CHECK(!beta.scalar().isComplex() && !alpha.scalar().isComplex(),
+               error::kInvalidArgument)
+      << "expected real alpha and beta, got "
+      << ToString(beta.scalar().isComplex() ? beta.scalar().type()
+                                            : alpha.scalar().type());
+
+  // 3. Validate contraction_dim.
+  TT_RETURN_IF_ERROR(ValidateContractionDim(contraction_dim));
+
+  // 4. Validate self matrix constraints.
+  TT_RETURN_IF_ERROR(ValidateIsMatrix(self, "self"));
+  TT_RET_CHECK(self.scalar_type() == at::kBFloat16 ||
+                   self.scalar_type() == at::kHalf ||
+                   self.scalar_type() == at::kFloat,
+               error::kInvalidArgument)
+      << "expected self dtype to be " << ToString(at::kBFloat16) << ", "
+      << ToString(at::kHalf) << ", or " << ToString(at::kFloat) << ", got "
+      << ToString(self.scalar_type());
+  const int64_t expected_stride0 = std::max<int64_t>(1, self.size(1));
+  TT_RET_CHECK(self.stride(1) == 1 && self.stride(0) == expected_stride0,
+               error::kInvalidArgument)
+      << "expected self to have canonical contiguous row-major strides ["
+      << expected_stride0 << ", 1], got " << ToString(self.strides());
+
+  // 5. Validate mat1, mat2, shapes, recipes, swizzles, and scales.
+  TT_ASSIGN_OR_RETURN(ScaledMmV2Specs specs,
+                      ValidateScaledMmV2CommonInputs(
+                          mat1, mat2, "mat1", scale_a, recipe_a, swizzle_a,
+                          scale_b, recipe_b, swizzle_b, contraction_dim));
+  TT_RET_CHECK(self.size(0) == mat1.size(0) && self.size(1) == mat2.size(1),
+               error::kInvalidArgument)
+      << "expected self to have shape [" << mat1.size(0) << ", " << mat2.size(1)
+      << "], got " << ToString(self.sizes());
+
+  // 6. Validate out dtype if .out overload.
+  if (out_tensor != nullptr) {
+    TT_RETURN_IF_ERROR(ValidateOutDtype(*out_tensor, self.scalar_type(),
+                                        /*allow_out_dtype_cast=*/false));
+  }
+  return specs;
+}
+
+[[nodiscard]] std::vector<at::Tensor> PackScaledAddmmInputs(
+    const at::Tensor& self, const at::Tensor& mat1, const at::Tensor& mat2,
+    const absl::Span<const at::Tensor> scale_a,
+    const absl::Span<const at::Tensor> scale_b, const BetaMode beta_mode,
+    const GemmAlphaMode alpha_mode, std::optional<at::Tensor> beta_tensor,
+    std::optional<at::Tensor> alpha_tensor) {
+  std::vector<at::Tensor> inputs;
+  const bool pass_beta = (beta_mode == BetaMode::kTensor);
+  if (alpha_mode == GemmAlphaMode::kSkipGemm) {
+    inputs.reserve(pass_beta ? 2 : 1);
+    inputs.push_back(self);
+    if (pass_beta) {
+      inputs.push_back(std::move(*beta_tensor));
+    }
+    return inputs;
+  }
+
+  const bool use_self = (beta_mode != BetaMode::kZero);
+  const bool pass_alpha = (alpha_mode == GemmAlphaMode::kTensor);
+  inputs.reserve((use_self ? 1 : 0) + 2 + scale_a.size() + scale_b.size() +
+                 (pass_beta ? 1 : 0) + (pass_alpha ? 1 : 0));
+  if (use_self) {
+    inputs.push_back(self);
+  }
+  inputs.push_back(mat1);
+  inputs.push_back(mat2);
+  for (const at::Tensor& s : scale_a) {
+    inputs.push_back(s);
+  }
+  for (const at::Tensor& s : scale_b) {
+    inputs.push_back(s);
+  }
+  if (pass_beta) {
+    inputs.push_back(std::move(*beta_tensor));
+  }
+  if (pass_alpha) {
+    inputs.push_back(std::move(*alpha_tensor));
+  }
+  return inputs;
+}
+
+absl::StatusOr<mlir::MlirOp> BuildScaledAddmmNoGemmShlo(
+    const absl::Span<mlir::MlirOp> builder_inputs, const BetaMode beta_mode,
+    const mlir::ElementType out_dtype) {
+  mlir::MlirOp self_op = builder_inputs[0];
+  switch (beta_mode) {
+    case BetaMode::kZero:
+      // Case 1: beta == 0 and (alpha == 0 or empty GEMM). Use self_op as a
+      // shape/bounds reference only without reading its values.
+      return MakeConstantLike(self_op, 0.0, out_dtype);
+    case BetaMode::kOne:
+      // Case 2a: beta == 1 and (alpha == 0 or empty GEMM).
+      return self_op;
+    case BetaMode::kTensor: {
+      // Case 2b: general beta != 0 and (alpha == 0 or empty GEMM).
+      TT_ASSIGN_OR_RETURN(mlir::MlirOp self_f32,
+                          CastIfNeeded(self_op, mlir::ElementType::F32));
+      TT_ASSIGN_OR_RETURN(mlir::MlirOp beta_bcast,
+                          BroadcastIfNeeded(builder_inputs[1], self_f32));
+      mlir::MlirOp scaled_self = mlir::stablehlo::Mul(self_f32, beta_bcast);
+      return CastIfNeeded(scaled_self, out_dtype);
+    }
+  }
+}
+
+absl::StatusOr<mlir::MlirOp> BuildScaledAddmmGemmShlo(
+    const absl::Span<mlir::MlirOp> builder_inputs, const BetaMode beta_mode,
+    const GemmAlphaMode alpha_mode, const mlir::ElementType out_dtype,
+    const mlir::stablehlo::Precision precision, const ScaledOperandSpec& spec_a,
+    const ScaledOperandSpec& spec_b) {
+  size_t idx = 0;
+  std::optional<mlir::MlirOp> self_op;
+  if (beta_mode != BetaMode::kZero) {
+    self_op = builder_inputs[idx++];
+  }
+  const ScaledMmOperandOps ops =
+      UnpackScaledMmOperands(builder_inputs, idx, spec_a, spec_b);
+  std::optional<mlir::MlirOp> beta_op;
+  if (beta_mode == BetaMode::kTensor) {
+    beta_op = builder_inputs[idx++];
+  }
+  std::optional<mlir::MlirOp> alpha_op;
+  if (alpha_mode == GemmAlphaMode::kTensor) {
+    alpha_op = builder_inputs[idx++];
+  }
+
+  TT_ASSIGN_OR_RETURN(
+      mlir::MlirOp mm_f32,
+      BuildScaledMmV2CoreF32Shlo(ops, alpha_op, precision, spec_a, spec_b));
+  if (beta_mode == BetaMode::kZero) {
+    // Case 3: beta == 0 and non-empty GEMM with alpha != 0.
+    return CastIfNeeded(mm_f32, out_dtype);
+  }
+
+  // Case 4: beta != 0 and non-empty GEMM with alpha != 0.
+  TT_ASSIGN_OR_RETURN(mlir::MlirOp self_f32,
+                      CastIfNeeded(*self_op, mlir::ElementType::F32));
+  if (beta_mode == BetaMode::kTensor) {
+    TT_ASSIGN_OR_RETURN(mlir::MlirOp beta_bcast,
+                        BroadcastIfNeeded(*beta_op, self_f32));
+    self_f32 = mlir::stablehlo::Mul(self_f32, beta_bcast);
+  }
+  mlir::MlirOp sum_f32 = mlir::stablehlo::Add(self_f32, mm_f32);
+  return CastIfNeeded(sum_f32, out_dtype);
+}
+
+absl::StatusOr<PreparedScaledOp> PrepareScaledAddmm(
+    const at::Tensor& self, const at::Tensor& mat1, const at::Tensor& mat2,
+    const at::ITensorListRef& scale_a, const at::IntArrayRef recipe_a,
+    const at::IntArrayRef swizzle_a, const at::ITensorListRef& scale_b,
+    const at::IntArrayRef recipe_b, const at::IntArrayRef swizzle_b,
+    const at::IntArrayRef contraction_dim, MaybePromotedScalar beta,
+    MaybePromotedScalar alpha, const bool use_fast_accum,
+    OpParamCacheKeys param_keys, const at::Tensor* out_tensor) {
+  const std::vector<at::Tensor> scale_a_vec = ToTensorVector(scale_a);
+  const std::vector<at::Tensor> scale_b_vec = ToTensorVector(scale_b);
+  TT_ASSIGN_OR_RETURN(
+      ScaledMmV2Specs specs,
+      ValidateScaledAddmmInputs(self, mat1, mat2, scale_a_vec, recipe_a,
+                                swizzle_a, scale_b_vec, recipe_b, swizzle_b,
+                                contraction_dim, beta, alpha, out_tensor));
+
+  // Materialize promoted scalars after validation succeeds so CheckTensorsUsed
+  // is satisfied even on empty-GEMM short-circuits.
+  std::optional<at::Tensor> beta_tensor;
+  if (!beta.ValueMatchesExclude()) {
+    TT_ASSIGN_OR_RETURN(beta_tensor, beta.GetTensor(at::kFloat));
+  }
+  std::optional<at::Tensor> alpha_tensor;
+  if (!alpha.ValueMatchesExclude()) {
+    TT_ASSIGN_OR_RETURN(alpha_tensor, alpha.GetTensor(at::kFloat));
+  }
+
+  TT_ASSIGN_OR_RETURN(const mlir::ElementType out_dtype,
+                      ConvertTo<mlir::ElementType>(self.scalar_type()));
+  Dimensions out_dims = {self.size(0), self.size(1)};
+
+  const bool is_empty_gemm =
+      (mat1.size(0) == 0 || mat1.size(1) == 0 || mat2.size(1) == 0);
+  const BetaMode beta_mode =
+      beta.IsZero() ? BetaMode::kZero
+                    : (beta.IsOne() ? BetaMode::kOne : BetaMode::kTensor);
+  const GemmAlphaMode alpha_mode =
+      (alpha.IsZero() || is_empty_gemm)
+          ? GemmAlphaMode::kSkipGemm
+          : (alpha.IsOne() ? GemmAlphaMode::kOne : GemmAlphaMode::kTensor);
+
+  TT_RETURN_IF_ERROR(param_keys.SetParam(
+      "swizzle_a", static_cast<int64_t>(specs.spec_a.primary_swizzle)));
+  TT_RETURN_IF_ERROR(param_keys.SetParam(
+      "swizzle_b", static_cast<int64_t>(specs.spec_b.primary_swizzle)));
+  TT_RETURN_IF_ERROR(
+      param_keys.SetParam("run_gemm", alpha_mode != GemmAlphaMode::kSkipGemm));
+  TT_ASSIGN_OR_RETURN(const mlir::stablehlo::Precision precision,
+                      ResolveScaledDotPrecision(use_fast_accum, param_keys));
+
+  std::vector<at::Tensor> inputs = PackScaledAddmmInputs(
+      self, mat1, mat2, scale_a_vec, scale_b_vec, beta_mode, alpha_mode,
+      std::move(beta_tensor), std::move(alpha_tensor));
+
+  NAryMlirOpBuilder<kDynamicSize, 1> op_builder =
+      [beta_mode, alpha_mode, out_dtype, precision, spec_a = specs.spec_a,
+       spec_b = specs.spec_b](
+          const absl::Span<mlir::MlirOp> builder_inputs,
+          mlir::MlirBuilder& /*builder*/) -> absl::StatusOr<mlir::MlirOp> {
+    if (alpha_mode == GemmAlphaMode::kSkipGemm) {
+      return BuildScaledAddmmNoGemmShlo(builder_inputs, beta_mode, out_dtype);
+    }
+    return BuildScaledAddmmGemmShlo(builder_inputs, beta_mode, alpha_mode,
+                                    out_dtype, precision, spec_a, spec_b);
+  };
+
+  return PreparedScaledOp{.op_builder = std::move(op_builder),
+                          .inputs = std::move(inputs),
+                          .out_dtype = out_dtype,
+                          .out_dims = std::move(out_dims),
+                          .param_keys = std::move(param_keys)};
+}
+
+#endif  // TT_TORCH_VERSION_GE(2, 16)
+
 }  // namespace
 
 at::Tensor AtenScaledMm(const at::Tensor& self, const at::Tensor& mat2,
@@ -761,164 +1431,237 @@ at::Tensor& AtenScaledMmOut(const at::Tensor& self, const at::Tensor& mat2,
 }
 
 #if TT_TORCH_VERSION_GE(2, 14)  // See scaled_mm_aten_kernels.h.
-absl::Status ScaledMmV2Out(const at::Tensor& self, const at::Tensor& mat2,
-                           const at::ITensorListRef& scale_a,
-                           at::IntArrayRef recipe_a, at::IntArrayRef swizzle_a,
-                           const at::ITensorListRef& scale_b,
-                           at::IntArrayRef recipe_b, at::IntArrayRef swizzle_b,
-                           std::optional<at::Tensor> bias,
-                           std::optional<at::ScalarType> out_dtype,
-                           at::IntArrayRef contraction_dim, bool use_fast_accum,
-                           OpParamCacheKeys param_keys, at::Tensor& out) {
+at::Tensor AtenScaledMmV2(
+    const at::Tensor& self, const at::Tensor& mat2,
+    const at::ITensorListRef& scale_a, const at::IntArrayRef recipe_a,
+    const at::IntArrayRef swizzle_a, const at::ITensorListRef& scale_b,
+    const at::IntArrayRef recipe_b, const at::IntArrayRef swizzle_b,
+    const std::optional<at::Tensor>& bias,
+    const std::optional<at::ScalarType> out_dtype,
+    const at::IntArrayRef contraction_dim, const bool use_fast_accum) {
 #else
-absl::Status ScaledMmV2Out(const at::Tensor& self, const at::Tensor& mat2,
-                           at::TensorList scale_a, at::IntArrayRef recipe_a,
-                           at::IntArrayRef swizzle_a, at::TensorList scale_b,
-                           at::IntArrayRef recipe_b, at::IntArrayRef swizzle_b,
-                           std::optional<at::Tensor> bias,
-                           std::optional<at::ScalarType> out_dtype,
-                           at::IntArrayRef contraction_dim, bool use_fast_accum,
-                           OpParamCacheKeys param_keys, at::Tensor& out) {
-#endif
-  TT_RETURN_IF_ERROR(ValidateScaledMmV2Inputs(
-      self, mat2, scale_a, recipe_a, swizzle_a, scale_b, recipe_b, swizzle_b,
-      bias, out_dtype, contraction_dim, use_fast_accum));
-
-  const auto scaling_a = static_cast<at::blas::ScalingType>(recipe_a[0]);
-  const auto scaling_b = static_cast<at::blas::ScalingType>(recipe_b[0]);
-  const auto swiz_a = static_cast<at::blas::SwizzleType>(swizzle_a[0]);
-  const auto swiz_b = static_cast<at::blas::SwizzleType>(swizzle_b[0]);
-
-  const at::Tensor& s_a = scale_a.front();
-  const at::Tensor& s_b = scale_b.front();
-
-  Dimensions output_dims = {self.size(0), mat2.size(1)};
-  at::ScalarType target_scalar_type =
-      out_dtype.has_value() ? *out_dtype : self.scalar_type();
-  TT_RETURN_IF_ERROR(ValidateOutDtype(out, target_scalar_type,
-                                      /*allow_out_dtype_cast=*/false));
-  TT_ASSIGN_OR_RETURN(mlir::ElementType target_elem_dtype,
-                      ConvertTo<mlir::ElementType>(target_scalar_type));
-
-  TT_ASSIGN_OR_RETURN(mlir::ElementType self_elem_dtype,
-                      ConvertTo<mlir::ElementType>(self.scalar_type()));
-  TT_ASSIGN_OR_RETURN(mlir::ElementType comp_dtype,
-                      InferComputationDtype(self_elem_dtype));
-
-  mlir::stablehlo::Precision current_precision =
-      use_fast_accum ? mlir::stablehlo::Precision::
-                           DEFAULT  // EXPLICIT_PRECISION_OK=use_fast_accum
-                                    // explicitly requests fast
-                                    // accumulator precision on TPU
-                     : GetAndAddPrecisionTo(param_keys);
-
-  const bool has_bias = bias.has_value() && bias->defined();
-
-  std::vector<at::Tensor> inputs = {self, mat2, s_a, s_b};
-  inputs.reserve(5);
-  if (has_bias) {
-    inputs.push_back(*bias);
-  }
-
-  auto op_builder =
-      [has_bias, target_elem_dtype, current_precision, scaling_a, scaling_b,
-       swiz_a,
-       swiz_b](absl::Span<mlir::MlirOp> builder_inputs,
-               mlir::MlirBuilder& builder) -> absl::StatusOr<mlir::MlirOp> {
-    mlir::MlirOp lhs_op = builder_inputs[0];
-    mlir::MlirOp rhs_op = builder_inputs[1];
-    mlir::MlirOp scale_a_op = builder_inputs[2];
-    mlir::MlirOp scale_b_op = builder_inputs[3];
-
-    std::optional<mlir::MlirOp> bias_op;
-    if (has_bias) {
-      bias_op = builder_inputs[4];
-    }
-
-    TT_ASSIGN_OR_RETURN(std::optional<mlir::Type> out_dtype_mlir,
-                        GetMlirType(builder.getContext(), target_elem_dtype));
-
-    return BuildScaledMmV2Shlo(lhs_op, rhs_op, scale_a_op, scale_b_op, bias_op,
-                               out_dtype_mlir, current_precision, scaling_a,
-                               scaling_b, swiz_a, swiz_b);
-  };
-
-  return DispatchOpOut<kDynamicSize>(
-      std::move(op_builder), inputs, out,
-      {.out_dtype = target_elem_dtype,
-       .out_dims = output_dims,
-       .computation_dtype = comp_dtype,
-       .op_param_cache_keys = std::move(param_keys)});
-}
-
-#if TT_TORCH_VERSION_GE(2, 14)  // See scaled_mm_aten_kernels.h.
-at::Tensor AtenScaledMmV2(const at::Tensor& self, const at::Tensor& mat2,
-                          const at::ITensorListRef& scale_a,
-                          at::IntArrayRef recipe_a, at::IntArrayRef swizzle_a,
-                          const at::ITensorListRef& scale_b,
-                          at::IntArrayRef recipe_b, at::IntArrayRef swizzle_b,
-                          const std::optional<at::Tensor>& bias,
-                          std::optional<at::ScalarType> out_dtype,
-                          at::IntArrayRef contraction_dim,
-                          bool use_fast_accum) {
-#else
-at::Tensor AtenScaledMmV2(const at::Tensor& self, const at::Tensor& mat2,
-                          at::TensorList scale_a, at::IntArrayRef recipe_a,
-                          at::IntArrayRef swizzle_a, at::TensorList scale_b,
-                          at::IntArrayRef recipe_b, at::IntArrayRef swizzle_b,
-                          const std::optional<at::Tensor>& bias,
-                          std::optional<at::ScalarType> out_dtype,
-                          at::IntArrayRef contraction_dim,
-                          bool use_fast_accum) {
+at::Tensor AtenScaledMmV2(
+    const at::Tensor& self, const at::Tensor& mat2,
+    const at::TensorList scale_a, const at::IntArrayRef recipe_a,
+    const at::IntArrayRef swizzle_a, const at::TensorList scale_b,
+    const at::IntArrayRef recipe_b, const at::IntArrayRef swizzle_b,
+    const std::optional<at::Tensor>& bias,
+    const std::optional<at::ScalarType> out_dtype,
+    const at::IntArrayRef contraction_dim, const bool use_fast_accum) {
 #endif
   TT_KERNEL(
       OpName::kScaledMmV2, param_keys,
-      (self, mat2, scale_a, recipe_a, swizzle_a, scale_b, recipe_b, swizzle_b,
-       bias, out_dtype, contraction_dim, use_fast_accum),
+      (self, mat2, scale_a, recipe_a,
+       IgnoreInCacheKey(swizzle_a, "Normalized and recorded in param_keys"),
+       scale_b, recipe_b,
+       IgnoreInCacheKey(swizzle_b, "Normalized and recorded in param_keys"),
+       bias, out_dtype,
+       IgnoreInCacheKey(contraction_dim,
+                        "Validated upfront; doesn't affect SHLO"),
+       IgnoreInCacheKey(use_fast_accum, "Resolved into precision param_key")),
       {
-        at::ScalarType target_scalar_type =
-            out_dtype.has_value() ? *out_dtype : self.scalar_type();
-        TT_ASSIGN_OR_THROW(at::Tensor out,
-                           MakeEmptyTensor({self.size(0), mat2.size(1)},
-                                           target_scalar_type, self.device()));
-        TT_THROW_IF_ERROR(
-            ScaledMmV2Out(self, mat2, scale_a, recipe_a, swizzle_a, scale_b,
-                          recipe_b, swizzle_b, bias, out_dtype, contraction_dim,
-                          use_fast_accum, std::move(param_keys), out));
-        return out;
+        const std::vector<at::Tensor> scale_a_vec = ToTensorVector(scale_a);
+        const std::vector<at::Tensor> scale_b_vec = ToTensorVector(scale_b);
+        TT_ASSIGN_OR_THROW(
+            PreparedScaledOp prepared,
+            PrepareScaledMmV2(self, mat2, scale_a_vec, recipe_a, swizzle_a,
+                              scale_b_vec, recipe_b, swizzle_b, bias, out_dtype,
+                              contraction_dim, use_fast_accum,
+                              std::move(param_keys), /*out_tensor=*/nullptr));
+        TT_ASSIGN_OR_THROW(
+            DeviceBufferRef result_buffer,
+            DispatchOp<kDynamicSize>(
+                std::move(prepared.op_builder), prepared.inputs,
+                DispatchOpOptions<1>{
+                    .out_dtype = prepared.out_dtype,
+                    .out_dims = prepared.out_dims,
+                    .op_param_cache_keys = std::move(prepared.param_keys)}));
+        return MakeTensor(std::move(result_buffer));
       });
 }
 
 #if TT_TORCH_VERSION_GE(2, 14)  // See scaled_mm_aten_kernels.h.
-at::Tensor& AtenScaledMmV2Out(
-    const at::Tensor& self, const at::Tensor& mat2,
-    const at::ITensorListRef& scale_a, at::IntArrayRef recipe_a,
-    at::IntArrayRef swizzle_a, const at::ITensorListRef& scale_b,
-    at::IntArrayRef recipe_b, at::IntArrayRef swizzle_b,
-    const std::optional<at::Tensor>& bias,
-    std::optional<at::ScalarType> out_dtype, at::IntArrayRef contraction_dim,
-    bool use_fast_accum, at::Tensor& out) {
+at::Tensor& AtenScaledMmV2Out(const at::Tensor& self, const at::Tensor& mat2,
+                              const at::ITensorListRef& scale_a,
+                              const at::IntArrayRef recipe_a,
+                              const at::IntArrayRef swizzle_a,
+                              const at::ITensorListRef& scale_b,
+                              const at::IntArrayRef recipe_b,
+                              const at::IntArrayRef swizzle_b,
+                              const std::optional<at::Tensor>& bias,
+                              const std::optional<at::ScalarType> out_dtype,
+                              const at::IntArrayRef contraction_dim,
+                              const bool use_fast_accum, at::Tensor& out) {
 #else
 at::Tensor& AtenScaledMmV2Out(const at::Tensor& self, const at::Tensor& mat2,
-                              at::TensorList scale_a, at::IntArrayRef recipe_a,
-                              at::IntArrayRef swizzle_a, at::TensorList scale_b,
-                              at::IntArrayRef recipe_b,
-                              at::IntArrayRef swizzle_b,
+                              const at::TensorList scale_a,
+                              const at::IntArrayRef recipe_a,
+                              const at::IntArrayRef swizzle_a,
+                              const at::TensorList scale_b,
+                              const at::IntArrayRef recipe_b,
+                              const at::IntArrayRef swizzle_b,
                               const std::optional<at::Tensor>& bias,
-                              std::optional<at::ScalarType> out_dtype,
-                              at::IntArrayRef contraction_dim,
-                              bool use_fast_accum, at::Tensor& out) {
+                              const std::optional<at::ScalarType> out_dtype,
+                              const at::IntArrayRef contraction_dim,
+                              const bool use_fast_accum, at::Tensor& out) {
 #endif
-  TT_KERNEL(OpName::kScaledMmV2Out, param_keys,
-            (self, mat2, scale_a, recipe_a, swizzle_a, scale_b, recipe_b,
-             swizzle_b, bias, out_dtype, contraction_dim, use_fast_accum, out),
-            {
-              TT_THROW_IF_ERROR(ScaledMmV2Out(
-                  self, mat2, scale_a, recipe_a, swizzle_a, scale_b, recipe_b,
-                  swizzle_b, bias, out_dtype, contraction_dim, use_fast_accum,
-                  std::move(param_keys), out));
-              return out;
-            });
+  TT_KERNEL(
+      OpName::kScaledMmV2Out, param_keys,
+      (self, mat2, scale_a, recipe_a,
+       IgnoreInCacheKey(swizzle_a, "Normalized and recorded in param_keys"),
+       scale_b, recipe_b,
+       IgnoreInCacheKey(swizzle_b, "Normalized and recorded in param_keys"),
+       bias, out_dtype,
+       IgnoreInCacheKey(contraction_dim,
+                        "Validated upfront; doesn't affect SHLO"),
+       IgnoreInCacheKey(use_fast_accum, "Resolved into precision param_key"),
+       out),
+      {
+        const std::vector<at::Tensor> scale_a_vec = ToTensorVector(scale_a);
+        const std::vector<at::Tensor> scale_b_vec = ToTensorVector(scale_b);
+        TT_ASSIGN_OR_THROW(
+            PreparedScaledOp prepared,
+            PrepareScaledMmV2(self, mat2, scale_a_vec, recipe_a, swizzle_a,
+                              scale_b_vec, recipe_b, swizzle_b, bias, out_dtype,
+                              contraction_dim, use_fast_accum,
+                              std::move(param_keys), /*out_tensor=*/&out));
+        TT_THROW_IF_ERROR(DispatchOpOut<kDynamicSize>(
+            std::move(prepared.op_builder), prepared.inputs, out,
+            DispatchOpOptions<1>{
+                .op_name = OpName::kScaledMmV2,
+                .out_dtype = prepared.out_dtype,
+                .out_dims = prepared.out_dims,
+                .op_param_cache_keys = std::move(prepared.param_keys)}));
+        return out;
+      });
 }
+
+#if TT_TORCH_VERSION_GE(2, 16)
+
+at::Tensor AtenScaledAddmm(
+    const at::Tensor& self, const at::Tensor& mat1, const at::Tensor& mat2,
+    const at::ITensorListRef& scale_a, const at::IntArrayRef recipe_a,
+    const at::IntArrayRef swizzle_a, const at::ITensorListRef& scale_b,
+    const at::IntArrayRef recipe_b, const at::IntArrayRef swizzle_b,
+    const at::IntArrayRef contraction_dim, const at::Scalar& beta,
+    const at::Scalar& alpha, const bool use_fast_accum) {
+  auto promoted_beta =
+      PromoteScalar(beta).AvoidPromoting(ScalarValue::kZero, ScalarValue::kOne);
+  auto promoted_alpha = PromoteScalar(alpha).AvoidPromoting(ScalarValue::kZero,
+                                                            ScalarValue::kOne);
+  TT_KERNEL(
+      OpName::kScaledAddmm, param_keys,
+      (self, mat1, mat2, scale_a, recipe_a,
+       IgnoreInCacheKey(swizzle_a, "Normalized and recorded in param_keys"),
+       scale_b, recipe_b,
+       IgnoreInCacheKey(swizzle_b, "Normalized and recorded in param_keys"),
+       IgnoreInCacheKey(contraction_dim,
+                        "Validated upfront; doesn't affect SHLO"),
+       promoted_beta, promoted_alpha,
+       IgnoreInCacheKey(use_fast_accum, "Resolved into precision param_key")),
+      {
+        TT_ASSIGN_OR_THROW(
+            PreparedScaledOp prepared,
+            PrepareScaledAddmm(self, mat1, mat2, scale_a, recipe_a, swizzle_a,
+                               scale_b, recipe_b, swizzle_b, contraction_dim,
+                               std::move(promoted_beta),
+                               std::move(promoted_alpha), use_fast_accum,
+                               std::move(param_keys), /*out_tensor=*/nullptr));
+        TT_ASSIGN_OR_THROW(
+            DeviceBufferRef result_buffer,
+            DispatchOp<kDynamicSize>(
+                std::move(prepared.op_builder), prepared.inputs,
+                DispatchOpOptions<1>{
+                    .out_dtype = prepared.out_dtype,
+                    .out_dims = prepared.out_dims,
+                    .op_param_cache_keys = std::move(prepared.param_keys)}));
+        return MakeTensor(std::move(result_buffer));
+      });
+}
+
+at::Tensor& AtenScaledAddmm_(
+    at::Tensor& self, const at::Tensor& mat1, const at::Tensor& mat2,
+    const at::ITensorListRef& scale_a, const at::IntArrayRef recipe_a,
+    const at::IntArrayRef swizzle_a, const at::ITensorListRef& scale_b,
+    const at::IntArrayRef recipe_b, const at::IntArrayRef swizzle_b,
+    const at::IntArrayRef contraction_dim, const at::Scalar& beta,
+    const at::Scalar& alpha, const bool use_fast_accum) {
+  auto promoted_beta =
+      PromoteScalar(beta).AvoidPromoting(ScalarValue::kZero, ScalarValue::kOne);
+  auto promoted_alpha = PromoteScalar(alpha).AvoidPromoting(ScalarValue::kZero,
+                                                            ScalarValue::kOne);
+  TT_KERNEL(
+      OpName::kScaledAddmm_, param_keys,
+      (self, mat1, mat2, scale_a, recipe_a,
+       IgnoreInCacheKey(swizzle_a, "Normalized and recorded in param_keys"),
+       scale_b, recipe_b,
+       IgnoreInCacheKey(swizzle_b, "Normalized and recorded in param_keys"),
+       IgnoreInCacheKey(contraction_dim,
+                        "Validated upfront; doesn't affect SHLO"),
+       promoted_beta, promoted_alpha,
+       IgnoreInCacheKey(use_fast_accum, "Resolved into precision param_key")),
+      {
+        TT_ASSIGN_OR_THROW(
+            PreparedScaledOp prepared,
+            PrepareScaledAddmm(self, mat1, mat2, scale_a, recipe_a, swizzle_a,
+                               scale_b, recipe_b, swizzle_b, contraction_dim,
+                               std::move(promoted_beta),
+                               std::move(promoted_alpha), use_fast_accum,
+                               std::move(param_keys), /*out_tensor=*/&self));
+        TT_THROW_IF_ERROR(DispatchOpOut<kDynamicSize>(
+            std::move(prepared.op_builder), prepared.inputs, self,
+            DispatchOpOptions<1>{
+                .op_name = OpName::kScaledAddmm,
+                .out_dtype = prepared.out_dtype,
+                .out_dims = prepared.out_dims,
+                .op_param_cache_keys = std::move(prepared.param_keys),
+                .version_bump = VersionBump::kSkip}));
+        return self;
+      });
+}
+
+at::Tensor& AtenScaledAddmmOut(
+    const at::Tensor& self, const at::Tensor& mat1, const at::Tensor& mat2,
+    const at::ITensorListRef& scale_a, const at::IntArrayRef recipe_a,
+    const at::IntArrayRef swizzle_a, const at::ITensorListRef& scale_b,
+    const at::IntArrayRef recipe_b, const at::IntArrayRef swizzle_b,
+    const at::IntArrayRef contraction_dim, const at::Scalar& beta,
+    const at::Scalar& alpha, const bool use_fast_accum, at::Tensor& out) {
+  auto promoted_beta =
+      PromoteScalar(beta).AvoidPromoting(ScalarValue::kZero, ScalarValue::kOne);
+  auto promoted_alpha = PromoteScalar(alpha).AvoidPromoting(ScalarValue::kZero,
+                                                            ScalarValue::kOne);
+  TT_KERNEL(
+      OpName::kScaledAddmmOut, param_keys,
+      (self, mat1, mat2, scale_a, recipe_a,
+       IgnoreInCacheKey(swizzle_a, "Normalized and recorded in param_keys"),
+       scale_b, recipe_b,
+       IgnoreInCacheKey(swizzle_b, "Normalized and recorded in param_keys"),
+       IgnoreInCacheKey(contraction_dim,
+                        "Validated upfront; doesn't affect SHLO"),
+       promoted_beta, promoted_alpha,
+       IgnoreInCacheKey(use_fast_accum, "Resolved into precision param_key"),
+       out),
+      {
+        TT_ASSIGN_OR_THROW(
+            PreparedScaledOp prepared,
+            PrepareScaledAddmm(self, mat1, mat2, scale_a, recipe_a, swizzle_a,
+                               scale_b, recipe_b, swizzle_b, contraction_dim,
+                               std::move(promoted_beta),
+                               std::move(promoted_alpha), use_fast_accum,
+                               std::move(param_keys), /*out_tensor=*/&out));
+        TT_THROW_IF_ERROR(DispatchOpOut<kDynamicSize>(
+            std::move(prepared.op_builder), prepared.inputs, out,
+            DispatchOpOptions<1>{
+                .op_name = OpName::kScaledAddmm,
+                .out_dtype = prepared.out_dtype,
+                .out_dims = prepared.out_dims,
+                .op_param_cache_keys = std::move(prepared.param_keys),
+                .version_bump = VersionBump::kSkip}));
+        return out;
+      });
+}
+
+#endif  // TT_TORCH_VERSION_GE(2, 16)
 
 }  // namespace torch_tpu

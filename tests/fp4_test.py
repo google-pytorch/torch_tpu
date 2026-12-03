@@ -456,6 +456,583 @@ class FP4Test(seed_test_utils.RepeatableTest):
     self.assertEqual(unit_t.shape, torch.Size([1, 4]))
     self.assertTrue(torch.equal(unit_t, unit_t))
 
+  def _skip_if_no_scaled_addmm(self):
+    if utils.get_torch_version() < (2, 16) or not hasattr(
+        torch.nn.functional, "scaled_addmm"
+    ):
+      self.skipTest("scaled_addmm requires PyTorch >= 2.16")
+
+  @staticmethod
+  def _swizzle_block_scale(
+      logical_scale: torch.Tensor, transpose_rhs: bool = False
+  ) -> torch.Tensor:
+    """Converts a 2D logical block scale to NVIDIA SWIZZLE_32_4_4 flat layout."""
+    scale = logical_scale.t().contiguous() if transpose_rhs else logical_scale
+    outer, k_logical = scale.shape
+    outer_blocks = (outer + 127) // 128
+    k_blocks = (k_logical + 3) // 4
+    padded_outer = outer_blocks * 128
+    padded_k = k_blocks * 4
+    if (outer, k_logical) != (padded_outer, padded_k):
+      padded = torch.zeros(
+          (padded_outer, padded_k), dtype=scale.dtype, device=scale.device
+      )
+      padded[:outer, :k_logical] = scale
+    else:
+      padded = scale
+    tiles = padded.view(outer_blocks, 128, k_blocks, 4).transpose(1, 2)
+    return tiles.reshape(-1, 4, 32, 4).transpose(1, 2).reshape(-1)
+
+  @staticmethod
+  def _make_fp4_operands(m: int, k_packed: int, n: int, device: torch.device):
+    """Creates H2D-packed FP4 operands and their exact decoded FP32 values."""
+    a_cpu = quantize_utils.quantize_to_float4_e2m1fn_x2(
+        torch.randn(2 * m, k_packed, dtype=torch.float32)
+    )[:m]
+    b_raw_cpu = quantize_utils.quantize_to_float4_e2m1fn_x2(
+        torch.randn(2 * n, k_packed, dtype=torch.float32)
+    )[:n]
+    a_f32 = quantize_utils.decode_sub_byte_tensor(a_cpu)
+    b_f32 = quantize_utils.decode_sub_byte_tensor(b_raw_cpu).t()
+    return a_cpu.to(device), b_raw_cpu.to(device).t(), a_f32, b_f32
+
+  def test_fp4_scaled_addmm_tensorwise(self):
+    self._skip_if_no_scaled_addmm()
+    device = torch.device("tpu")
+    scaling_type = torch.nn.functional.ScalingType
+    m, k_packed, n = 32, 32, 48
+    alpha, beta = 1.25, -0.5
+    mat1, mat2, a_f32, b_f32 = self._make_fp4_operands(m, k_packed, n, device)
+    scale_a_cpu = torch.tensor([1.5], dtype=torch.float32)
+    scale_b_cpu = torch.tensor([0.5], dtype=torch.float32)
+    scale_a = scale_a_cpu.to(device)
+    scale_b = scale_b_cpu.to(device)
+
+    for out_dtype in (torch.bfloat16, torch.float16, torch.float32):
+      for use_fast_accum in (False, True):
+        with self.subTest(out_dtype=out_dtype, use_fast_accum=use_fast_accum):
+          inp_cpu = torch.randn(m, n, dtype=out_dtype)
+          inp = inp_cpu.to(device)
+          expected = (
+              beta * inp_cpu.float()
+              + alpha * (a_f32 @ b_f32) * scale_a_cpu * scale_b_cpu
+          ).to(out_dtype)
+
+          actual = torch.nn.functional.scaled_addmm(
+              inp,
+              mat1,
+              mat2,
+              scale_a,
+              scaling_type.TensorWise,
+              scale_b,
+              scaling_type.TensorWise,
+              use_fast_accum=use_fast_accum,
+              beta=beta,
+              alpha=alpha,
+          )
+          utils.assert_close(
+              actual.cpu().float(), expected.float(), atol=5e-2, rtol=2e-2
+          )
+
+          inp_inplace = inp.clone()
+          old_ptr = inp_inplace.data_ptr()
+          old_ver = inp_inplace._version
+          ret_inplace = torch.nn.functional.scaled_addmm_(
+              inp_inplace,
+              mat1,
+              mat2,
+              scale_a,
+              scaling_type.TensorWise,
+              scale_b,
+              scaling_type.TensorWise,
+              use_fast_accum=use_fast_accum,
+              beta=beta,
+              alpha=alpha,
+          )
+          self.assertIs(ret_inplace, inp_inplace)
+          self.assertEqual(inp_inplace.data_ptr(), old_ptr)
+          self.assertEqual(inp_inplace._version, old_ver + 1)
+          utils.assert_close(
+              inp_inplace.cpu().float(), expected.float(), atol=5e-2, rtol=2e-2
+          )
+
+          out_buf = torch.empty(0, dtype=out_dtype, device=device)
+          out_ver = out_buf._version
+          ret_out = torch.ops.aten._scaled_addmm.out(
+              inp,
+              mat1,
+              mat2,
+              [scale_a],
+              [scaling_type.TensorWise.value],
+              [],
+              [scale_b],
+              [scaling_type.TensorWise.value],
+              [],
+              beta=beta,
+              alpha=alpha,
+              use_fast_accum=use_fast_accum,
+              out=out_buf,
+          )
+          self.assertIs(ret_out, out_buf)
+          self.assertEqual(out_buf.shape, torch.Size([m, n]))
+          self.assertEqual(out_buf._version, out_ver + 1)
+          utils.assert_close(
+              out_buf.cpu().float(), expected.float(), atol=5e-2, rtol=2e-2
+          )
+
+  def test_fp4_scaled_addmm_blockwise_1x32(self):
+    self._skip_if_no_scaled_addmm()
+    device = torch.device("tpu")
+    scaling_type = torch.nn.functional.ScalingType
+    swizzle_type = torch.nn.functional.SwizzleType
+    alpha, beta = 1.5, -0.25
+
+    configs = (
+        (
+            "no_swizzle_e8m0",
+            32,
+            32,
+            32,
+            swizzle_type.NO_SWIZZLE,
+            torch.float8_e8m0fnu,
+        ),
+        ("no_swizzle_f32", 32, 32, 48, swizzle_type.NO_SWIZZLE, torch.float32),
+        (
+            "swizzled_128_e8m0",
+            128,
+            64,
+            128,
+            swizzle_type.SWIZZLE_32_4_4,
+            torch.float8_e8m0fnu,
+        ),
+        (
+            "swizzled_padded_e8m0",
+            48,
+            48,
+            64,
+            swizzle_type.SWIZZLE_32_4_4,
+            torch.float8_e8m0fnu,
+        ),
+        (
+            "swizzled_padded_f32",
+            48,
+            48,
+            64,
+            swizzle_type.SWIZZLE_32_4_4,
+            torch.float32,
+        ),
+    )
+    for name, m, k_packed, n, swiz, scale_dtype in configs:
+      with self.subTest(name=name):
+        k_unpacked = 2 * k_packed
+        k_blocks = k_unpacked // 32
+        mat1, mat2, a_f32, b_f32 = self._make_fp4_operands(
+            m, k_packed, n, device
+        )
+        inp_cpu = torch.randn(m, n, dtype=torch.bfloat16)
+        inp = inp_cpu.to(device)
+
+        if scale_dtype == torch.float8_e8m0fnu:
+          sa_logical = (
+              2.0 ** torch.randint(-1, 2, (m, k_blocks), dtype=torch.float32)
+          ).to(scale_dtype)
+          sb_logical = (
+              2.0 ** torch.randint(-1, 2, (k_blocks, n), dtype=torch.float32)
+          ).to(scale_dtype)
+        else:
+          sa_logical = torch.rand(m, k_blocks, dtype=torch.float32) + 0.5
+          sb_logical = torch.rand(k_blocks, n, dtype=torch.float32) + 0.5
+
+        if swiz == swizzle_type.SWIZZLE_32_4_4:
+          sa_dev = self._swizzle_block_scale(sa_logical).to(device)
+          sb_dev = self._swizzle_block_scale(sb_logical, transpose_rhs=True).to(
+              device
+          )
+        else:
+          sa_dev = sa_logical.to(device)
+          sb_dev = sb_logical.to(device)
+
+        a_deq = a_f32 * sa_logical.float().repeat_interleave(32, dim=1)
+        b_deq = b_f32 * sb_logical.float().repeat_interleave(32, dim=0)
+        expected = (beta * inp_cpu.float() + alpha * (a_deq @ b_deq)).to(
+            torch.bfloat16
+        )
+
+        use_fast = scale_dtype != torch.float32
+        old_precision = torch.get_float32_matmul_precision()
+        if scale_dtype == torch.float32:
+          torch.set_float32_matmul_precision("highest")
+        try:
+          actual = torch.nn.functional.scaled_addmm(
+              inp,
+              mat1,
+              mat2,
+              sa_dev,
+              scaling_type.BlockWise1x32,
+              sb_dev,
+              scaling_type.BlockWise1x32,
+              swizzle_a=swiz,
+              swizzle_b=swiz,
+              use_fast_accum=use_fast,
+              beta=beta,
+              alpha=alpha,
+          )
+          utils.assert_close(
+              actual.cpu().float(), expected.float(), atol=5e-2, rtol=2e-2
+          )
+
+          inp_inplace = inp.clone()
+          ret_inplace = torch.nn.functional.scaled_addmm_(
+              inp_inplace,
+              mat1,
+              mat2,
+              sa_dev,
+              scaling_type.BlockWise1x32,
+              sb_dev,
+              scaling_type.BlockWise1x32,
+              swizzle_a=swiz,
+              swizzle_b=swiz,
+              use_fast_accum=use_fast,
+              beta=beta,
+              alpha=alpha,
+          )
+          self.assertIs(ret_inplace, inp_inplace)
+          utils.assert_close(
+              inp_inplace.cpu().float(), expected.float(), atol=5e-2, rtol=2e-2
+          )
+        finally:
+          torch.set_float32_matmul_precision(old_precision)
+
+  def test_fp4_scaled_addmm_nvfp4_blockwise_1x16(self):
+    self._skip_if_no_scaled_addmm()
+    device = torch.device("tpu")
+    scaling_type = torch.nn.functional.ScalingType
+    swizzle_type = torch.nn.functional.SwizzleType
+    alpha, beta = 4.0, -0.5
+
+    configs = (
+        (
+            "1lvl_no_swizzle_e4m3",
+            False,
+            32,
+            24,
+            32,
+            swizzle_type.NO_SWIZZLE,
+            torch.float8_e4m3fn,
+            torch.bfloat16,
+        ),
+        (
+            "1lvl_no_swizzle_f32",
+            False,
+            32,
+            24,
+            32,
+            swizzle_type.NO_SWIZZLE,
+            torch.float32,
+            torch.float32,
+        ),
+        (
+            "1lvl_swizzled_128",
+            False,
+            128,
+            64,
+            128,
+            swizzle_type.SWIZZLE_32_4_4,
+            torch.float8_e4m3fn,
+            torch.float16,
+        ),
+        (
+            "1lvl_swizzled_padded",
+            False,
+            48,
+            24,
+            64,
+            swizzle_type.SWIZZLE_32_4_4,
+            torch.float8_e4m3fn,
+            torch.bfloat16,
+        ),
+        (
+            "2lvl_no_swizzle_e4m3",
+            True,
+            32,
+            24,
+            32,
+            swizzle_type.NO_SWIZZLE,
+            torch.float8_e4m3fn,
+            torch.bfloat16,
+        ),
+        (
+            "2lvl_swizzled_128_bf16",
+            True,
+            128,
+            64,
+            128,
+            swizzle_type.SWIZZLE_32_4_4,
+            torch.float8_e4m3fn,
+            torch.bfloat16,
+        ),
+        (
+            "2lvl_swizzled_padded_f32",
+            True,
+            48,
+            24,
+            64,
+            swizzle_type.SWIZZLE_32_4_4,
+            torch.float8_e4m3fn,
+            torch.float32,
+        ),
+    )
+    for (
+        name,
+        two_level,
+        m,
+        k_packed,
+        n,
+        swiz,
+        scale_dtype,
+        out_dtype,
+    ) in configs:
+      with self.subTest(name=name):
+        k_unpacked = 2 * k_packed
+        k_blocks = k_unpacked // 16
+        mat1, mat2, a_f32, b_f32 = self._make_fp4_operands(
+            m, k_packed, n, device
+        )
+        inp_cpu = torch.randn(m, n, dtype=out_dtype)
+        inp = inp_cpu.to(device)
+
+        sa_logical = (torch.rand(m, k_blocks, dtype=torch.float32) + 0.5).to(
+            scale_dtype
+        )
+        sb_logical = (torch.rand(k_blocks, n, dtype=torch.float32) + 0.5).to(
+            scale_dtype
+        )
+
+        if swiz == swizzle_type.SWIZZLE_32_4_4:
+          sa_blk = self._swizzle_block_scale(sa_logical).to(device)
+          sb_blk = self._swizzle_block_scale(sb_logical, transpose_rhs=True).to(
+              device
+          )
+        else:
+          sa_blk = sa_logical.to(device)
+          sb_blk = sb_logical.to(device)
+
+        if two_level:
+          ga_cpu = torch.tensor([0.5], dtype=torch.float32)
+          gb_cpu = torch.tensor([0.25], dtype=torch.float32)
+          scale_a = [sa_blk, ga_cpu.to(device)]
+          scale_b = [sb_blk, gb_cpu.to(device)]
+          recipe = [scaling_type.BlockWise1x16, scaling_type.TensorWise]
+          swizzle_arg = [swiz, swizzle_type.NO_SWIZZLE]
+          global_factor = 0.125
+        else:
+          scale_a = sa_blk
+          scale_b = sb_blk
+          recipe = scaling_type.BlockWise1x16
+          swizzle_arg = swiz
+          global_factor = 1.0
+
+        a_deq = a_f32 * sa_logical.float().repeat_interleave(16, dim=1)
+        b_deq = b_f32 * sb_logical.float().repeat_interleave(16, dim=0)
+        product = global_factor * (a_deq @ b_deq)
+        expected = (beta * inp_cpu.float() + alpha * product).to(out_dtype)
+
+        use_fast = scale_dtype != torch.float32
+        old_precision = torch.get_float32_matmul_precision()
+        if scale_dtype == torch.float32:
+          torch.set_float32_matmul_precision("highest")
+        try:
+          # Functional with use_fast_accum=True on FP8 scales (allowed on TPU).
+          actual = torch.nn.functional.scaled_addmm(
+              inp,
+              mat1,
+              mat2,
+              scale_a,
+              recipe,
+              scale_b,
+              recipe,
+              swizzle_a=swizzle_arg,
+              swizzle_b=swizzle_arg,
+              use_fast_accum=use_fast,
+              beta=beta,
+              alpha=alpha,
+          )
+          utils.assert_close(
+              actual.cpu().float(), expected.float(), atol=1e-1, rtol=3e-2
+          )
+
+          # In-place contract.
+          inp_inplace = inp.clone()
+          old_ptr = inp_inplace.data_ptr()
+          old_ver = inp_inplace._version
+          ret_inplace = torch.nn.functional.scaled_addmm_(
+              inp_inplace,
+              mat1,
+              mat2,
+              scale_a,
+              recipe,
+              scale_b,
+              recipe,
+              swizzle_a=swizzle_arg,
+              swizzle_b=swizzle_arg,
+              use_fast_accum=False,
+              beta=beta,
+              alpha=alpha,
+          )
+          self.assertIs(ret_inplace, inp_inplace)
+          self.assertEqual(inp_inplace.data_ptr(), old_ptr)
+          self.assertEqual(inp_inplace._version, old_ver + 1)
+          utils.assert_close(
+              inp_inplace.cpu().float(), expected.float(), atol=1e-1, rtol=3e-2
+          )
+
+          # .out variant contract.
+          out_buf = torch.empty(0, dtype=out_dtype, device=device)
+          recipe_ints = (
+              [r.value for r in recipe]
+              if isinstance(recipe, list)
+              else [recipe.value]
+          )
+          swiz_ints = (
+              [s.value for s in swizzle_arg]
+              if isinstance(swizzle_arg, list)
+              else [swizzle_arg.value]
+          )
+          sa_list = scale_a if isinstance(scale_a, list) else [scale_a]
+          sb_list = scale_b if isinstance(scale_b, list) else [scale_b]
+          ret_out = torch.ops.aten._scaled_addmm.out(
+              inp,
+              mat1,
+              mat2,
+              sa_list,
+              recipe_ints,
+              swiz_ints,
+              sb_list,
+              recipe_ints,
+              swiz_ints,
+              beta=beta,
+              alpha=alpha,
+              use_fast_accum=use_fast,
+              out=out_buf,
+          )
+          self.assertIs(ret_out, out_buf)
+          self.assertEqual(out_buf.shape, torch.Size([m, n]))
+          utils.assert_close(
+              out_buf.cpu().float(), expected.float(), atol=1e-1, rtol=3e-2
+          )
+
+          # beta=0 strict NaN isolation on self.
+          nan_inp = torch.full_like(inp, float("nan"))
+          actual_beta0 = torch.nn.functional.scaled_addmm(
+              nan_inp,
+              mat1,
+              mat2,
+              scale_a,
+              recipe,
+              scale_b,
+              recipe,
+              swizzle_a=swizzle_arg,
+              swizzle_b=swizzle_arg,
+              beta=0.0,
+              alpha=alpha,
+          )
+          expected_beta0 = (alpha * product).to(out_dtype)
+          utils.assert_close(
+              actual_beta0.cpu().float(),
+              expected_beta0.float(),
+              atol=1e-1,
+              rtol=3e-2,
+          )
+        finally:
+          torch.set_float32_matmul_precision(old_precision)
+
+  def test_fp4_scaled_addmm_nvfp4_compile_fullgraph(self):
+    self._skip_if_no_scaled_addmm()
+    torch._dynamo.reset()
+    device = torch.device("tpu")
+    scaling_type = torch.nn.functional.ScalingType
+    swizzle_type = torch.nn.functional.SwizzleType
+    m, k_packed, n = 128, 64, 128
+    k_blocks = (2 * k_packed) // 16
+    alpha, beta = 4.0, -0.5
+
+    mat1, mat2, a_f32, b_f32 = self._make_fp4_operands(m, k_packed, n, device)
+    inp_cpu = torch.randn(m, n, dtype=torch.bfloat16)
+    inp = inp_cpu.to(device)
+    sa_logical = (torch.rand(m, k_blocks, dtype=torch.float32) + 0.5).to(
+        torch.float8_e4m3fn
+    )
+    sb_logical = (torch.rand(k_blocks, n, dtype=torch.float32) + 0.5).to(
+        torch.float8_e4m3fn
+    )
+    ga = torch.tensor([0.5], dtype=torch.float32, device=device)
+    gb = torch.tensor([0.25], dtype=torch.float32, device=device)
+
+    a_deq = a_f32 * sa_logical.float().repeat_interleave(16, dim=1)
+    b_deq = b_f32 * sb_logical.float().repeat_interleave(16, dim=0)
+    expected = (beta * inp_cpu.float() + alpha * 0.125 * (a_deq @ b_deq)).to(
+        torch.bfloat16
+    )
+
+    for swiz in (swizzle_type.NO_SWIZZLE, swizzle_type.SWIZZLE_32_4_4):
+      with self.subTest(swizzle=swiz):
+        if swiz == swizzle_type.SWIZZLE_32_4_4:
+          sa_blk = self._swizzle_block_scale(sa_logical).to(device)
+          sb_blk = self._swizzle_block_scale(sb_logical, transpose_rhs=True).to(
+              device
+          )
+        else:
+          sa_blk = sa_logical.to(device)
+          sb_blk = sb_logical.to(device)
+        recipe = [scaling_type.BlockWise1x16, scaling_type.TensorWise]
+        swiz_list = [swiz, swizzle_type.NO_SWIZZLE]
+
+        def fn(x, a, b, sa, sb, g_a, g_b):
+          return torch.nn.functional.scaled_addmm(
+              x,
+              a,
+              b,
+              [sa, g_a],
+              recipe,
+              [sb, g_b],
+              recipe,
+              swizzle_a=swiz_list,
+              swizzle_b=swiz_list,
+              beta=beta,
+              alpha=alpha,
+          )
+
+        def fn_(x, a, b, sa, sb, g_a, g_b):
+          return torch.nn.functional.scaled_addmm_(
+              x,
+              a,
+              b,
+              [sa, g_a],
+              recipe,
+              [sb, g_b],
+              recipe,
+              swizzle_a=swiz_list,
+              swizzle_b=swiz_list,
+              beta=beta,
+              alpha=alpha,
+          )
+
+        compiled_out = torch.compile(fn, backend="tpu", fullgraph=True)(
+            inp, mat1, mat2, sa_blk, sb_blk, ga, gb
+        )
+        utils.assert_close(
+            compiled_out.cpu().float(), expected.float(), atol=1e-1, rtol=3e-2
+        )
+
+        inp_mut = inp.clone()
+        compiled_in = torch.compile(fn_, backend="tpu", fullgraph=True)(
+            inp_mut, mat1, mat2, sa_blk, sb_blk, ga, gb
+        )
+        self.assertIs(compiled_in, inp_mut)
+        utils.assert_close(
+            inp_mut.cpu().float(), expected.float(), atol=1e-1, rtol=3e-2
+        )
+
 
 if __name__ == "__main__":
   absltest.main()

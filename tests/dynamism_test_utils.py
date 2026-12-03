@@ -667,10 +667,6 @@ DYNAMISM_DENY_LISTS: DenyList = {
         # (-9223372036854775808), and BuildIndexSelectShlo passes static slice
         # sizes to Gather. Aborts the test process when n >= 2.
         "nn.functional.pdist": ALL_MODES,
-        # Calls getNumElements() on a dynamic shaped type, failing an MLIR
-        # assertion that aborts the test process in builds with MLIR
-        # assertions enabled.
-        "norm": {EAGER, COMPILE},
         # Variable repeats fail MLIR function inlining in Cumsum/ScanOp.
         "repeat_interleave": {EAGER},
         # Queries static input shape (limit index -9223372036854775808). Aborts
@@ -687,7 +683,14 @@ DYNAMISM_DENY_LISTS: DenyList = {
         # Lowers via sort with %iota, which lacks XLA dynamic_padder support.
         "topk": ALL_MODES,
         # Calls getNumElements() and static scale checks on bounded operands.
-        # torch._scaled_mm_v2 aborts the test process.
+        # torch._scaled_mm_v2 aborts the test process; torch._scaled_addmm
+        # SWIZZLE_32_4_4 samples require static swizzled scale shapes (dynamic
+        # M/N/K coverage lives in tests/dynamism/compile_test.py).
+        **(
+            {"torch._scaled_addmm": {EAGER, COMPILE}}
+            if hasattr(torch, "_scaled_addmm")
+            else {}
+        ),
         "torch._scaled_mm.rowwise": {EAGER, COMPILE},
         "torch._scaled_mm_v2": {EAGER, COMPILE},
         # stablehlo.reshape allows at most one bounded dimension. This fails

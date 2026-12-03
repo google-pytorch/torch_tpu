@@ -61,6 +61,78 @@ absl::Status Foo(int x) {
         ],
     )
 
+  def test_parse_torch_version(self):
+    self.assertEqual(
+        error_coverage_lib.parse_torch_version("2.14.0+cpu"), (2, 14)
+    )
+    self.assertEqual(
+        error_coverage_lib.parse_torch_version("2.16.0a0+gitabcdef"), (2, 16)
+    )
+    with self.assertRaises(ValueError):  # ASSERT_RAISES_OK=pure Python parser
+      error_coverage_lib.parse_torch_version("not-a-version")
+
+  def test_respects_torch_version_guards(self):
+    cpp_file = self.create_tempfile(
+        "versioned.cc",
+        content="""\
+void Always() {
+  TT_RET_CHECK(true, error::kInternal);
+}
+#if TT_TORCH_VERSION_GE(2, 16)  // PyTorch 2.16+
+void NewOp() {
+  TT_RET_CHECK(true, error::kInvalidArgument);
+#ifdef SOME_UNKNOWN_MACRO
+  TT_ERROR(error::kInternal);
+#endif
+}
+#else
+void LegacyFallback() {
+  TT_ERROR(error::kPythonNotImplementedError);
+}
+#endif
+#if !TT_TORCH_VERSION_GE(2, 15)
+void Pre215() {
+  TT_RET_CHECK(true, error::kInternal);
+}
+#endif
+#ifdef UNRELATED_GUARD
+void Guarded() {
+  TT_RET_CHECK(true, error::kInternal);
+}
+#else
+void GuardedElse() {
+  TT_RET_CHECK(true, error::kInternal);
+}
+#endif
+""",
+    )
+    # Without torch_version, all branches are scanned conservatively.
+    all_lines = [
+        loc.line_num
+        for loc in error_coverage_lib.get_error_macro_locs(cpp_file.full_path)
+    ]
+    self.assertEqual(all_lines, [2, 6, 8, 13, 18, 23, 27])
+
+    # On PyTorch 2.14: skip TT_TORCH_VERSION_GE(2, 16) (including nested
+    # #ifdef), keep its #else branch and !TT_TORCH_VERSION_GE(2, 15).
+    lines_214 = [
+        loc.line_num
+        for loc in error_coverage_lib.get_error_macro_locs(
+            cpp_file.full_path, torch_version=(2, 14)
+        )
+    ]
+    self.assertEqual(lines_214, [2, 13, 18, 23, 27])
+
+    # On PyTorch 2.16: keep TT_TORCH_VERSION_GE(2, 16), skip its #else branch
+    # and !TT_TORCH_VERSION_GE(2, 15).
+    lines_216 = [
+        loc.line_num
+        for loc in error_coverage_lib.get_error_macro_locs(
+            cpp_file.full_path, torch_version=(2, 16)
+        )
+    ]
+    self.assertEqual(lines_216, [2, 6, 8, 23, 27])
+
 
 class CanonicalizePathTest(absltest.TestCase):  # ABSLTEST_OK=No RNG used.
 

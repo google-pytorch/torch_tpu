@@ -7993,5 +7993,515 @@ class ThnnFusedRnnCellErrorsTest(et.TpuOnlyErrorTestBase):
       torch.ops.aten._thnn_fused_lstm_cell(ig, hg, cx, None, hb)
 
 
+def _scaled_addmm_unavailable() -> bool:
+  match = re.match(r"(\d+)\.(\d+)", torch.__version__)
+  if match is not None and (int(match.group(1)), int(match.group(2))) < (2, 16):
+    return True
+  return not hasattr(torch, "_scaled_addmm") or not hasattr(
+      torch.nn.functional, "scaled_addmm"
+  )
+
+
+class ScaledMmV2TpuOnlyErrorTest(et.TpuOnlyErrorTestBase):
+
+  @et.why_tpu_only(
+      "CUDA requires SWIZZLE_32_4_4 for blockwise scaling; NO_SWIZZLE"
+      " contraction-dimension divisibility checks are TPU-specific."
+  )
+  def test_scaled_mm_v2_non_divisible_k_blockwise(self):
+    dev = et.device()
+    mat1_16 = torch.randn(16, 16, device=dev).to(torch.float8_e4m3fn)
+    mat2_16 = torch.randn(16, 16, device=dev).to(torch.float8_e4m3fn)
+    sa = [torch.ones(16, 1, dtype=torch.float32, device=dev)]
+    sb = [torch.ones(1, 16, dtype=torch.float32, device=dev)]
+    with et.assert_raises_message(
+        NotImplementedError,
+        tpu="""scaled_mm_v2(): expected unpacked contraction dimension to be divisible by 32, got 16""",
+    ):
+      torch._scaled_mm_v2(
+          mat1_16, mat2_16, sa, [3], [0], sb, [3], [0], None, None
+      )
+
+  @et.why_tpu_only(
+      "CUDA requires SWIZZLE_32_4_4 for blockwise scaling; NO_SWIZZLE exact 2D"
+      " scale orientation checks ([M, K/B] and [K/B, N]) are TPU-specific."
+  )
+  def test_scaled_mm_v2_no_swizzle_blockwise_wrong_2d_shape(self):
+    dev = et.device()
+    m, k, n = 16, 64, 32
+    mat1 = torch.randn(m, k, device=dev).to(torch.float8_e4m3fn)
+    mat2 = torch.randn(k, n, device=dev).to(torch.float8_e4m3fn)
+    sa_bad = [torch.ones(k // 32, m, dtype=torch.float32, device=dev)]
+    sb_ok = [torch.ones(k // 32, n, dtype=torch.float32, device=dev)]
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""scaled_mm_v2(): expected scale_a to have shape [16, 2], got [2, 16]""",
+    ):
+      torch._scaled_mm_v2(
+          mat1, mat2, sa_bad, [3], [0], sb_ok, [3], [0], None, None
+      )
+
+  @et.why_tpu_only(
+      "CUDA ignores swizzle_a/swizzle_b for TensorWise and RowWise recipes,"
+      " whereas TPU validates them strictly."
+  )
+  def test_scaled_mm_v2_swizzle_on_non_blockwise(self):
+    dev = et.device()
+    mat1 = torch.randn(16, 16, device=dev).to(torch.float8_e4m3fn)
+    mat2 = torch.randn(16, 16, device=dev).to(torch.float8_e4m3fn)
+    sa = [torch.ones(1, dtype=torch.float32, device=dev)]
+    sb = [torch.ones(1, dtype=torch.float32, device=dev)]
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""scaled_mm_v2(): swizzle type SWIZZLE_32_4_4 is only supported with BlockWise1x32 or BlockWise1x16""",
+    ):
+      torch._scaled_mm_v2(mat1, mat2, sa, [0], [1], sb, [0], [0], None, None)
+
+  @et.why_tpu_only(
+      "CUDA ignores the secondary swizzle entry for two-level NVFP4 scaling,"
+      " whereas TPU requires it to be NO_SWIZZLE."
+  )
+  def test_scaled_mm_v2_invalid_secondary_swizzle(self):
+    dev = et.device()
+    mat1 = torch.zeros((128, 64), dtype=torch.uint8, device=dev).view(
+        torch.float4_e2m1fn_x2
+    )
+    mat2 = (
+        torch.zeros((128, 64), dtype=torch.uint8, device=dev)
+        .view(torch.float4_e2m1fn_x2)
+        .t()
+    )
+    sa_blk = torch.ones(1024, dtype=torch.float8_e4m3fn, device=dev)
+    sb_blk = torch.ones(1024, dtype=torch.float8_e4m3fn, device=dev)
+    g = torch.ones(1, dtype=torch.float32, device=dev)
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""scaled_mm_v2(): expected secondary swizzle for scale_a to be NO_SWIZZLE, got 1""",
+    ):
+      torch._scaled_mm_v2(
+          mat1,
+          mat2,
+          [sa_blk, g],
+          [2, 0],
+          [1, 1],
+          [sb_blk, g],
+          [2, 0],
+          [1, 0],
+          None,
+          torch.bfloat16,
+      )
+
+  @et.why_tpu_only(
+      "TPU validates FP4/FP8 operand pairing upfront before unpacked layout"
+      " resolution; CUDA rejects mixed FP4xFP8 via backend-specific kernel"
+      " dispatch."
+  )
+  def test_scaled_mm_v2_mixed_fp4_fp8(self):
+    dev = et.device()
+    mat1_fp4 = torch.zeros((16, 16), dtype=torch.uint8, device=dev).view(
+        torch.float4_e2m1fn_x2
+    )
+    mat2_fp8 = torch.randn(16, 16, device=dev).to(torch.float8_e4m3fn)
+    sa = [torch.ones(1, dtype=torch.float32, device=dev)]
+    sb = [torch.ones(1, dtype=torch.float32, device=dev)]
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""scaled_mm_v2(): expected self and mat2 to both be float4_e2m1fn_x2 or both be float8, got float4_e2m1fn_x2 and float8_e4m3fn""",
+    ):
+      torch._scaled_mm_v2(
+          mat1_fp4, mat2_fp8, sa, [0], [0], sb, [0], [0], None, None
+      )
+
+  @et.why_tpu_only(
+      "TPU unpacks float4_e2m1fn_x2 along the stride-1 dimension via"
+      " ResolveTpuLayout and validates K-axis packing upfront."
+  )
+  def test_scaled_mm_v2_fp4_non_k_packed(self):
+    dev = et.device()
+    mat1_ok = torch.zeros((16, 16), dtype=torch.uint8, device=dev).view(
+        torch.float4_e2m1fn_x2
+    )
+    mat1_bad = mat1_ok.t()
+    mat2_ok = (
+        torch.zeros((16, 16), dtype=torch.uint8, device=dev)
+        .view(torch.float4_e2m1fn_x2)
+        .t()
+    )
+    sa = [torch.ones(1, dtype=torch.float32, device=dev)]
+    sb = [torch.ones(1, dtype=torch.float32, device=dev)]
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""scaled_mm_v2(): expected float4_e2m1fn_x2 self to be packed along contraction dimension 1 (unpacked shape [16, 32]), got [32, 16]""",
+    ):
+      torch._scaled_mm_v2(
+          mat1_bad, mat2_ok, sa, [0], [0], sb, [0], [0], None, None
+      )
+
+  @et.why_tpu_only("Bounded dynamism is TPU-specific.")
+  def test_scaled_mm_v2_dynamic_k_blockwise(self):
+    with execution_mode.set_eager_mode(EagerMode.DEFER_AND_FUSE):
+      dev = et.device()
+      mat1 = torch.randn(16, 64, device=dev).to(torch.float8_e4m3fn)
+      mat2 = torch.randn(64, 16, device=dev).to(torch.float8_e4m3fn)
+      sa = [torch.ones(16, 2, dtype=torch.float32, device=dev)]
+      sb = [torch.ones(2, 16, dtype=torch.float32, device=dev)]
+      dynamism.mark_dynamic(mat1, 1, 32, 128)
+      dynamism.mark_dynamic(mat2, 0, 32, 128)
+      with et.assert_raises_message(
+          NotImplementedError,
+          tpu="""scaled_mm_v2(): dynamic dimension 1 is not supported for blockwise scaling""",
+      ):
+        torch._scaled_mm_v2(
+            mat1, mat2, sa, [3], [0], sb, [3], [0], None, None
+        ).cpu()
+
+  @et.why_tpu_only("Bounded dynamism is TPU-specific.")
+  def test_scaled_mm_v2_dynamic_swizzled_scale(self):
+    with execution_mode.set_eager_mode(EagerMode.DEFER_AND_FUSE):
+      dev = et.device()
+      mat1 = torch.randn(128, 128, device=dev).to(torch.float8_e4m3fn)
+      mat2 = torch.randn(128, 128, device=dev).to(torch.float8_e4m3fn)
+      sa = torch.ones(512, dtype=torch.float8_e8m0fnu, device=dev)
+      sb = torch.ones(512, dtype=torch.float8_e8m0fnu, device=dev)
+      dynamism.mark_dynamic(sa, 0, 512, 1024)
+      with et.assert_raises_message(
+          NotImplementedError,
+          tpu="""scaled_mm_v2(): dynamic swizzled scale tensor is not supported""",
+      ):
+        torch._scaled_mm_v2(
+            mat1, mat2, [sa], [3], [1], [sb], [3], [1], None, None
+        ).cpu()
+
+
+class ScaledAddmmTpuOnlyErrorTest(et.TpuOnlyErrorTestBase):
+
+  @et.why_tpu_only(
+      "SM90 GPU supports BlockWise1x128 (DeepSeek) scaling and narrows enum"
+      " ints differently, whereas TPU rejects unsupported recipes and"
+      " out-of-range int64 enum values without uint8 truncation."
+  )
+  @et.skip_if(
+      _scaled_addmm_unavailable,
+      "scaled_addmm requires PyTorch >= 2.16",
+  )
+  def test_scaled_addmm_unsupported_blockwise_1x128_recipe(self):
+    dev = et.device()
+    inp = torch.randn(128, 128, dtype=torch.bfloat16, device=dev)
+    mat1 = torch.randn(128, 128, device=dev).to(torch.float8_e4m3fn)
+    mat2 = torch.randn(128, 128, device=dev).to(torch.float8_e4m3fn).t()
+    sa = [torch.ones(128, 1, dtype=torch.float32, device=dev)]
+    sb = [torch.ones(1, 128, dtype=torch.float32, device=dev)]
+
+    with self.subTest("blockwise_1x128"):
+      with et.assert_raises_message(
+          NotImplementedError,
+          tpu="""scaled_addmm(): expected scaling recipe for scale_a to be TensorWise, RowWise, BlockWise1x32, or BlockWise1x16, got 4""",
+      ):
+        torch._scaled_addmm(inp, mat1, mat2, sa, [4], [0], sb, [4], [0])
+
+    with self.subTest("recipe_int64_wraparound_256"):
+      with et.assert_raises_message(
+          NotImplementedError,
+          tpu="""scaled_addmm(): expected scaling recipe for scale_a to be TensorWise, RowWise, BlockWise1x32, or BlockWise1x16, got 256""",
+      ):
+        torch._scaled_addmm(inp, mat1, mat2, sa, [256], [0], sb, [0], [0])
+
+    with self.subTest("swizzle_int64_wraparound_256"):
+      with et.assert_raises_message(
+          NotImplementedError,
+          tpu="""scaled_addmm(): expected swizzle type for scale_a to be NO_SWIZZLE or SWIZZLE_32_4_4, got 256""",
+      ):
+        torch._scaled_addmm(inp, mat1, mat2, sa, [0], [256], sb, [0], [0])
+
+  @et.why_tpu_only(
+      "CUDA supports ceil_div(K, block_size) padding for blockwise scaling,"
+      " whereas TPU requires unpacked K to be divisible by block_size."
+  )
+  @et.skip_if(
+      _scaled_addmm_unavailable,
+      "scaled_addmm requires PyTorch >= 2.16",
+  )
+  def test_scaled_addmm_non_divisible_k_blockwise(self):
+    dev = et.device()
+    inp = torch.randn(16, 16, dtype=torch.bfloat16, device=dev)
+
+    mat1_16 = torch.randn(16, 16, device=dev).to(torch.float8_e4m3fn)
+    mat2_16 = torch.randn(16, 16, device=dev).to(torch.float8_e4m3fn)
+    sa_1 = [torch.ones(16, 1, dtype=torch.float32, device=dev)]
+    sb_1 = [torch.ones(1, 16, dtype=torch.float32, device=dev)]
+    with self.subTest("blockwise_1x32_k16"):
+      with et.assert_raises_message(
+          NotImplementedError,
+          tpu="""scaled_addmm(): expected unpacked contraction dimension to be divisible by 32, got 16""",
+      ):
+        torch._scaled_addmm(
+            inp, mat1_16, mat2_16, sa_1, [3], [0], sb_1, [3], [0]
+        )
+
+    mat1_8 = torch.randn(16, 8, device=dev).to(torch.float8_e4m3fn)
+    mat2_8 = torch.randn(8, 16, device=dev).to(torch.float8_e4m3fn)
+    with self.subTest("blockwise_1x16_k8"):
+      with et.assert_raises_message(
+          NotImplementedError,
+          tpu="""scaled_addmm(): expected unpacked contraction dimension to be divisible by 16, got 8""",
+      ):
+        torch._scaled_addmm(inp, mat1_8, mat2_8, sa_1, [2], [0], sb_1, [2], [0])
+
+  @et.why_tpu_only(
+      "CUDA ignores swizzle_a/swizzle_b for TensorWise and RowWise recipes,"
+      " whereas TPU validates them strictly."
+  )
+  @et.skip_if(
+      _scaled_addmm_unavailable,
+      "scaled_addmm requires PyTorch >= 2.16",
+  )
+  def test_scaled_addmm_swizzle_on_non_blockwise(self):
+    dev = et.device()
+    inp = torch.randn(16, 16, dtype=torch.bfloat16, device=dev)
+    mat1 = torch.randn(16, 16, device=dev).to(torch.float8_e4m3fn)
+    mat2 = torch.randn(16, 16, device=dev).to(torch.float8_e4m3fn)
+    sa = [torch.ones(1, dtype=torch.float32, device=dev)]
+    sb = [torch.ones(1, dtype=torch.float32, device=dev)]
+
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""scaled_addmm(): swizzle type SWIZZLE_32_4_4 is only supported with BlockWise1x32 or BlockWise1x16""",
+    ):
+      torch._scaled_addmm(inp, mat1, mat2, sa, [0], [1], sb, [0], [0])
+
+  @et.why_tpu_only(
+      "CUDA ignores the secondary swizzle entry for two-level NVFP4 scaling,"
+      " whereas TPU requires it to be NO_SWIZZLE."
+  )
+  @et.skip_if(
+      _scaled_addmm_unavailable,
+      "scaled_addmm requires PyTorch >= 2.16",
+  )
+  def test_scaled_addmm_invalid_secondary_swizzle(self):
+    dev = et.device()
+    inp = torch.randn(128, 128, dtype=torch.bfloat16, device=dev)
+    mat1 = torch.zeros((128, 64), dtype=torch.uint8, device=dev).view(
+        torch.float4_e2m1fn_x2
+    )
+    mat2 = (
+        torch.zeros((128, 64), dtype=torch.uint8, device=dev)
+        .view(torch.float4_e2m1fn_x2)
+        .t()
+    )
+    sa_blk = torch.ones(1024, dtype=torch.float8_e4m3fn, device=dev)
+    sb_blk = torch.ones(1024, dtype=torch.float8_e4m3fn, device=dev)
+    g = torch.ones(1, dtype=torch.float32, device=dev)
+
+    with self.subTest("secondary_swizzle_1"):
+      with et.assert_raises_message(
+          RuntimeError,
+          tpu="""scaled_addmm(): expected secondary swizzle for scale_a to be NO_SWIZZLE, got 1""",
+      ):
+        torch._scaled_addmm(
+            inp,
+            mat1,
+            mat2,
+            [sa_blk, g],
+            [2, 0],
+            [1, 1],
+            [sb_blk, g],
+            [2, 0],
+            [1, 0],
+        )
+
+    with self.subTest("secondary_swizzle_256"):
+      with et.assert_raises_message(
+          RuntimeError,
+          tpu="""scaled_addmm(): expected secondary swizzle for scale_a to be NO_SWIZZLE, got 256""",
+      ):
+        torch._scaled_addmm(
+            inp,
+            mat1,
+            mat2,
+            [sa_blk, g],
+            [2, 0],
+            [1, 256],
+            [sb_blk, g],
+            [2, 0],
+            [1, 0],
+        )
+
+  @et.why_tpu_only(
+      "CUDA requires SWIZZLE_32_4_4 for blockwise scaling; NO_SWIZZLE exact 2D"
+      " scale orientation checks ([M, K/B] and [K/B, N]) are TPU-specific."
+  )
+  @et.skip_if(
+      _scaled_addmm_unavailable,
+      "scaled_addmm requires PyTorch >= 2.16",
+  )
+  def test_scaled_addmm_no_swizzle_blockwise_wrong_2d_shape(self):
+    dev = et.device()
+    m, k, n = 16, 64, 32
+    inp = torch.randn(m, n, dtype=torch.bfloat16, device=dev)
+    mat1 = torch.randn(m, k, device=dev).to(torch.float8_e4m3fn)
+    mat2 = torch.randn(k, n, device=dev).to(torch.float8_e4m3fn)
+    sa_ok = [torch.ones(m, k // 32, dtype=torch.float32, device=dev)]
+    sb_transposed = [torch.ones(n, k // 32, dtype=torch.float32, device=dev)]
+    sa_transposed = [torch.ones(k // 32, m, dtype=torch.float32, device=dev)]
+    sb_ok = [torch.ones(k // 32, n, dtype=torch.float32, device=dev)]
+
+    with self.subTest("transposed_scale_b"):
+      with et.assert_raises_message(
+          RuntimeError,
+          tpu="""scaled_addmm(): expected scale_b to have shape [2, 32], got [32, 2]""",
+      ):
+        torch._scaled_addmm(
+            inp, mat1, mat2, sa_ok, [3], [0], sb_transposed, [3], [0]
+        )
+
+    with self.subTest("transposed_scale_a"):
+      with et.assert_raises_message(
+          RuntimeError,
+          tpu="""scaled_addmm(): expected scale_a to have shape [16, 2], got [2, 16]""",
+      ):
+        torch._scaled_addmm(
+            inp, mat1, mat2, sa_transposed, [3], [0], sb_ok, [3], [0]
+        )
+
+  @et.why_tpu_only(
+      "CUDA RowWise shape validation raises backend- and version-dependent"
+      " errors (cuBLAS vs CUTLASS fallback and ValueError vs RuntimeError);"
+      " TPU enforces exact 2D [M, 1] and [1, N] RowWise shapes uniformly."
+  )
+  @et.skip_if(
+      _scaled_addmm_unavailable,
+      "scaled_addmm requires PyTorch >= 2.16",
+  )
+  def test_scaled_addmm_rowwise_wrong_2d_orientation(self):
+    dev = et.device()
+    inp = torch.randn(16, 16, dtype=torch.bfloat16, device=dev)
+    mat1 = torch.randn(16, 16, device=dev).to(torch.float8_e4m3fn)
+    mat2 = torch.randn(16, 16, device=dev).to(torch.float8_e4m3fn)
+    sa_bad = [torch.ones(1, 16, dtype=torch.float32, device=dev)]
+    sa_ok = [torch.ones(16, 1, dtype=torch.float32, device=dev)]
+    sb_bad = [torch.ones(16, 1, dtype=torch.float32, device=dev)]
+    sb_ok = [torch.ones(1, 16, dtype=torch.float32, device=dev)]
+
+    with self.subTest("scale_a_1_by_m"):
+      with et.assert_raises_message(
+          RuntimeError,
+          tpu="""scaled_addmm(): expected scale_a to have shape [16] or [16, 1], got [1, 16]""",
+      ):
+        torch._scaled_addmm(inp, mat1, mat2, sa_bad, [1], [0], sb_ok, [1], [0])
+
+    with self.subTest("scale_b_n_by_1"):
+      with et.assert_raises_message(
+          RuntimeError,
+          tpu="""scaled_addmm(): expected scale_b to have shape [16] or [1, 16], got [16, 1]""",
+      ):
+        torch._scaled_addmm(inp, mat1, mat2, sa_ok, [1], [0], sb_bad, [1], [0])
+
+  @et.why_tpu_only("Bounded dynamism is TPU-specific.")
+  @et.skip_if(
+      _scaled_addmm_unavailable,
+      "scaled_addmm requires PyTorch >= 2.16",
+  )
+  def test_scaled_addmm_dynamic_k_blockwise(self):
+    with execution_mode.set_eager_mode(EagerMode.DEFER_AND_FUSE):
+      dev = et.device()
+      inp = torch.randn(16, 16, dtype=torch.bfloat16, device=dev)
+      mat1 = torch.randn(16, 64, device=dev).to(torch.float8_e4m3fn)
+      mat2 = torch.randn(64, 16, device=dev).to(torch.float8_e4m3fn)
+      sa = [torch.ones(16, 2, dtype=torch.float32, device=dev)]
+      sb = [torch.ones(2, 16, dtype=torch.float32, device=dev)]
+      dynamism.mark_dynamic(mat1, 1, 32, 128)
+      dynamism.mark_dynamic(mat2, 0, 32, 128)
+
+      with et.assert_raises_message(
+          NotImplementedError,
+          tpu="""scaled_addmm(): dynamic dimension 1 is not supported for blockwise scaling""",
+      ):
+        torch._scaled_addmm(inp, mat1, mat2, sa, [3], [0], sb, [3], [0]).cpu()
+
+  @et.why_tpu_only("Bounded dynamism is TPU-specific.")
+  @et.skip_if(
+      _scaled_addmm_unavailable,
+      "scaled_addmm requires PyTorch >= 2.16",
+  )
+  def test_scaled_addmm_dynamic_swizzled_scale(self):
+    with execution_mode.set_eager_mode(EagerMode.DEFER_AND_FUSE):
+      dev = et.device()
+      inp = torch.randn(128, 128, dtype=torch.bfloat16, device=dev)
+      mat1 = torch.randn(128, 128, device=dev).to(torch.float8_e4m3fn)
+      mat2 = torch.randn(128, 128, device=dev).to(torch.float8_e4m3fn)
+      sa = torch.ones(512, dtype=torch.float8_e8m0fnu, device=dev)
+      sb = torch.ones(512, dtype=torch.float8_e8m0fnu, device=dev)
+      dynamism.mark_dynamic(sa, 0, 512, 1024)
+
+      with et.assert_raises_message(
+          NotImplementedError,
+          tpu="""scaled_addmm(): dynamic swizzled scale tensor is not supported""",
+      ):
+        torch._scaled_addmm(
+            inp, mat1, mat2, [sa], [3], [1], [sb], [3], [1]
+        ).cpu()
+
+  @et.why_tpu_only(
+      "TPU validates FP4/FP8 operand pairing upfront before unpacked layout"
+      " resolution; CUDA rejects mixed FP4xFP8 via backend-specific kernel"
+      " dispatch."
+  )
+  @et.skip_if(
+      _scaled_addmm_unavailable,
+      "scaled_addmm requires PyTorch >= 2.16",
+  )
+  def test_scaled_addmm_mixed_fp4_fp8(self):
+    dev = et.device()
+    inp = torch.randn(16, 16, dtype=torch.bfloat16, device=dev)
+    mat1_fp4 = torch.zeros((16, 16), dtype=torch.uint8, device=dev).view(
+        torch.float4_e2m1fn_x2
+    )
+    mat2_fp8 = torch.randn(16, 16, device=dev).to(torch.float8_e4m3fn)
+    sa = [torch.ones(1, dtype=torch.float32, device=dev)]
+    sb = [torch.ones(1, dtype=torch.float32, device=dev)]
+
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""scaled_addmm(): expected mat1 and mat2 to both be float4_e2m1fn_x2 or both be float8, got float4_e2m1fn_x2 and float8_e4m3fn""",
+    ):
+      torch._scaled_addmm(inp, mat1_fp4, mat2_fp8, sa, [0], [0], sb, [0], [0])
+
+  @et.why_tpu_only(
+      "TPU unpacks float4_e2m1fn_x2 along the stride-1 dimension via"
+      " ResolveTpuLayout and validates K-axis packing upfront."
+  )
+  @et.skip_if(
+      _scaled_addmm_unavailable,
+      "scaled_addmm requires PyTorch >= 2.16",
+  )
+  def test_scaled_addmm_fp4_non_k_packed(self):
+    dev = et.device()
+    inp = torch.randn(16, 16, dtype=torch.bfloat16, device=dev)
+    mat1_ok = torch.zeros((16, 16), dtype=torch.uint8, device=dev).view(
+        torch.float4_e2m1fn_x2
+    )
+    mat1_bad = mat1_ok.t()  # stride (1, 16): packed along M, not K.
+    mat2_bad = torch.zeros((16, 16), dtype=torch.uint8, device=dev).view(
+        torch.float4_e2m1fn_x2
+    )  # stride (16, 1): packed along N, not K.
+    mat2_ok = mat2_bad.t()
+    sa = [torch.ones(1, dtype=torch.float32, device=dev)]
+    sb = [torch.ones(1, dtype=torch.float32, device=dev)]
+
+    with self.subTest("mat1_packed_along_m"):
+      with et.assert_raises_message(
+          RuntimeError,
+          tpu="""scaled_addmm(): expected float4_e2m1fn_x2 mat1 to be packed along contraction dimension 1 (unpacked shape [16, 32]), got [32, 16]""",
+      ):
+        torch._scaled_addmm(inp, mat1_bad, mat2_ok, sa, [0], [0], sb, [0], [0])
+
+    with self.subTest("mat2_packed_along_n"):
+      with et.assert_raises_message(
+          RuntimeError,
+          tpu="""scaled_addmm(): expected float4_e2m1fn_x2 mat2 to be packed along contraction dimension 0 (unpacked shape [32, 16]), got [16, 32]""",
+      ):
+        torch._scaled_addmm(inp, mat1_ok, mat2_bad, sa, [0], [0], sb, [0], [0])
+
+
 if __name__ == "__main__":
   multiprocessing.handle_test_main(absltest.main)
