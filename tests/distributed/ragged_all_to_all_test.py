@@ -17,6 +17,8 @@
 from absl.testing import absltest
 import torch
 from torch import distributed as dist
+from torch_tpu._internal import execution_mode
+from torch_tpu._internal import sync
 from torch_tpu._internal.utils import test_utils as utils
 from torch_tpu._internal.distributed import multiprocessing
 from tests.distributed import continuous_test_utils
@@ -75,6 +77,79 @@ def run_ragged_all_to_all_test() -> None:
   )
 
   utils.assert_close(result.cpu(), expected)
+
+
+def _is_materialized_or_materializing(tensor: torch.Tensor) -> bool:
+  return sync.is_materialized(tensor) or sync.is_materializing(tensor)
+
+
+def run_ragged_all_to_all_fresh_output_test() -> None:
+  """Tests ragged_all_to_all into a fresh on-device zeros output.
+
+  A fresh `torch.zeros(..., device="tpu")` stays a pending constant, even under
+  DEFER_NEVER. If the op dispatched it as is, the zero fill would be inlined
+  into the collective's program, where on TPUs with SparseCore it can overwrite
+  slices already received from peers. That race does not reproduce reliably,
+  and not at all without SparseCore, so this test checks the property that
+  prevents it: the op materializes `output` (and `operand`) before dispatch.
+  """
+  rank, world_size = dist.get_rank(), dist.get_world_size()
+  rows, hidden_dim, pad = 64, 256, 8
+
+  input_offsets = torch.tensor(
+      [dst * rows for dst in range(world_size)], dtype=torch.int32
+  ).tpu()
+  send_sizes = torch.tensor([rows] * world_size, dtype=torch.int32).tpu()
+  output_offsets = torch.tensor(
+      [rank * rows] * world_size, dtype=torch.int32
+  ).tpu()
+  recv_sizes = torch.tensor([rows] * world_size, dtype=torch.int32).tpu()
+
+  # Rows sent from rank `src` to rank `dst` hold `src * world_size + dst + 1`.
+  expected = torch.zeros((world_size * rows + pad, hidden_dim))
+  for src in range(world_size):
+    expected[src * rows : (src + 1) * rows] = src * world_size + rank + 1
+
+  for mode in (
+      execution_mode.EagerMode.DEFER_AND_FUSE,
+      execution_mode.EagerMode.DEFER_NEVER,
+  ):
+    with execution_mode.set_eager_mode(mode):
+      operand = (
+          torch.cat([
+              torch.full(
+                  (rows, hidden_dim),
+                  rank * world_size + dst,
+                  dtype=torch.float32,
+                  device="tpu",
+              )
+              for dst in range(world_size)
+          ])
+          + 1
+      )
+      output = torch.zeros(
+          (world_size * rows + pad, hidden_dim),
+          dtype=torch.float32,
+          device="tpu",
+      )
+      assert not _is_materialized_or_materializing(output), mode
+      if mode == execution_mode.EagerMode.DEFER_AND_FUSE:
+        assert not _is_materialized_or_materializing(operand), mode
+
+      result = torch.tpu.ops.ragged_all_to_all(
+          operand,
+          output,
+          input_offsets,
+          send_sizes,
+          output_offsets,
+          recv_sizes,
+          dist.group.WORLD.group_name,
+      )
+
+      assert _is_materialized_or_materializing(output), mode
+      assert _is_materialized_or_materializing(operand), mode
+
+    utils.assert_close(result.cpu(), expected)
 
 
 def run_ragged_all_to_all_uneven_test() -> None:
@@ -885,6 +960,10 @@ class RaggedAllToAllTest(continuous_test_utils.TpuMultiProcContinuousTest):
   def test_ragged_all_to_all(self):
     """Tests symmetric 1-element ragged all-to-all resulting in a distributed transpose."""
     run_ragged_all_to_all_test()
+
+  def test_ragged_all_to_all_fresh_output(self):
+    """Tests that a fresh on-device zeros output is materialized before dispatch."""
+    run_ragged_all_to_all_fresh_output_test()
 
   def test_ragged_all_to_all_uneven(self):
     """Tests ragged all-to-all custom call with non-uniform slice sizes and manual offsets."""
