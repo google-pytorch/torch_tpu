@@ -285,7 +285,7 @@ csrc/ops/view_decomposition/reshape_primitive.cc: {total: 7, infeasible: 7}
 csrc/ops/view_decomposition/slice_primitive.cc: {total: 1, infeasible: 0}
 csrc/ops/view_decomposition/view_sequence.cc: {total: 1, infeasible: 1}
 csrc/ops/weight_norm/weight_norm_aten_kernels.cc: {total: 7, infeasible: 0}
-csrc/ops/where/where_aten_kernels.cc: {total: 1, infeasible: 0}
+csrc/ops/where/where_aten_kernels.cc: {total: 3, infeasible: 0}
 csrc/ops/xlogy/xlogy_aten_kernels.cc: {total: 3, infeasible: 0}
 csrc/pjrt/pjrt_client.cc: {total: 1, infeasible: 1}
 csrc/pjrt/pjrt_execute.cc: {total: 6, infeasible: 5}
