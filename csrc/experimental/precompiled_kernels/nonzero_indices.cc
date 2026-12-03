@@ -63,7 +63,7 @@ namespace {
 // entries, so values must be explicit, non-negative, and must never be reused
 // or renumbered. -1 is reserved for keys that don't identify a dynamic kernel.
 enum class NonzeroKernelId : int {
-  // The nonzero indices kernel for 2D inputs.
+  // The nonzero indices kernel for 2D inputs, of any K despite its name.
   kNonzeroKGreaterThan2 = 1,
   // The nonzero indices kernels named by the minor dimension of their input's
   // first tile: 1D inputs, and 3D to 8D inputs with kNonzeroInputMinorTile128.
@@ -86,6 +86,16 @@ constexpr int64_t kWindowShift = 14;  // kWindow == 1 << kWindowShift
 // rank up to a power of two.
 constexpr int64_t TileRows(int64_t rank) {
   return static_cast<int64_t>(std::bit_ceil(static_cast<uint64_t>(rank)));
+}
+
+// XLA's default layout of the S64[K,rank] output: coordinate-major
+// {0,1:T(P,128)}, P = TileRows(rank), if K > P, else row-major
+// {1,0:T(B,128)}, B = K rounded up to a power of two.
+xla::Layout NonzeroOutputLayout(int64_t k, int64_t rank) {
+  if (k > TileRows(rank)) {
+    return xla::Layout({0, 1}, {xla::Tile({TileRows(rank), 128})});
+  }
+  return xla::Layout({1, 0}, {xla::Tile({TileRows(k), 128})});
 }
 
 // How the kernel reads an input of some dtype: as `kernel_dtype`, a dtype of
@@ -199,7 +209,9 @@ constexpr NonzeroElement GetNonzeroElement(const mlir::ElementType dtype) {
 // input, every 128 indices occupy one storage row. Above rank two, every 128
 // tuples occupy TileRows(rank) storage rows, one per coordinate and then tile
 // padding. Every write lands inside the allocation's ordinary tile padding, so
-// the caller need not over-allocate.
+// the caller need not over-allocate. If K <= TileRows(rank), the output is
+// row-major instead (see NonzeroOutputLayout), and FinishOutput writes tuple k
+// to storage row k, its coordinates in lanes 0 to rank - 1.
 //
 // Written in Kiln, so a `kiln::Scalar` or `kiln::Tile` is a device value and
 // `kiln::For` / `kiln::If` emit device control flow; the C++ runs once at
@@ -232,7 +244,7 @@ class NonzeroKernel {
   void Build() {
     ZeroHighWords(output_);
     ProcessInput();
-    staged_.Finish();
+    FinishOutput();
   }
 
  private:
@@ -401,6 +413,17 @@ class NonzeroKernel {
                    scalar_prefix);
   }
 
+  // Drain in-flight flushes and write the staged coordinates that remain, or,
+  // if K <= TileRows(rank), write all K tuples to the row-major output; see
+  // NonzeroOutputLayout.
+  void FinishOutput() {
+    const Scalar count = staged_.LoadFill();
+    kiln::If(
+        count <= TileRows(x_.rank()),
+        [this, count] { staged_.FinishRowMajor(count); },
+        [this] { staged_.Finish(); });
+  }
+
   kiln::HbmRef x_;                   // F32, S32, U16 or U8 input of rank 1 to 8
   kiln::HbmRef output_;              // S32 view of native S64 storage
   const int64_t element_bits_;       // Bits per element of `x_`
@@ -435,28 +458,26 @@ absl::StatusOr<kiln::Kernel> BuildNonzeroIndices(int64_t rank,
 
 // Maps the logical S64[K,D] destination onto the S32[R,128] view the Mosaic
 // kernel was compiled against; see the buffer contract in the header. Both
-// occupy 1024 * TileRows(D) * ceil(K/128) bytes.
+// occupy 1024 * T * ceil(K/128) bytes, T the tile rows of NonzeroOutputLayout.
 absl::StatusOr<xla::Shape> DestinationPhysicalShape(const Shape& logical,
                                                     const xla::Layout& layout) {
-  const int64_t rows = 2 * TileRows(logical.dimensions()[1]) *
-                       ((logical.dimensions()[0] + 127) / 128);
+  const Dimensions& dims = logical.dimensions();
+  const int64_t tile_rows =
+      NonzeroOutputLayout(dims[0], dims[1]).tiles()[0].dimensions()[0];
+  const int64_t rows = 2 * tile_rows * ((dims[0] + 127) / 128);
   xla::Shape shape = xla::ShapeUtil::MakeShape(xla::S32, {rows, 128});
   *shape.mutable_layout() = layout;
   return shape;
 }
 
 // Bitcasts the kernel's only result, the S32[R,128] destination, back to the
-// logical S64[K,D]{0,1:T(P,128)} output, P = TileRows(D); see the buffer
-// contract in the header.
+// logical S64[K,D] output in XLA's default layout; see NonzeroOutputLayout and
+// the buffer contract in the header.
 absl::StatusOr<std::vector<std::unique_ptr<xla::PjRtBuffer>>>
 BitcastToLogicalIndices(std::vector<std::unique_ptr<xla::PjRtBuffer>> results,
                         const absl::Span<const Shape> logical_output_shapes) {
-  const Shape& logical = logical_output_shapes[0];
-  // The kernel's documented destination layout; see the buffer contract in
-  // the header. K > P keeps XLA's default S64[K,D] layout at {0,1:T(P,128)}.
-  const xla::Layout layout(
-      {0, 1}, {xla::Tile({TileRows(logical.dimensions()[1]), 128})});
-  const Dimensions dims = logical.dimensions();
+  const Dimensions dims = logical_output_shapes[0].dimensions();
+  const xla::Layout layout = NonzeroOutputLayout(dims[0], dims[1]);
   TT_ASSIGN_OR_RETURN(
       results[0],
       WrapXlaError(results[0]->Bitcast(xla::S64, dims, &layout),
@@ -537,9 +558,8 @@ bool IsCompatible(const absl::Span<const Shape> input_shapes,
   return HasDeviceLayouts(
              input_shapes,
              {NonzeroInputLayout<kDtype, kRank, kTileMinorDim>()}) &&
-         HasDeviceLayouts(
-             output_shapes,
-             {xla::Layout({0, 1}, {xla::Tile({TileRows(kRank), 128})})});
+         HasDeviceLayouts(output_shapes,
+                          {NonzeroOutputLayout(out_dims[0], kRank)});
 }
 
 // Returns the UnboundedDynamicExecutionMetadata for the nonzero indices

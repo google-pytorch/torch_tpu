@@ -270,4 +270,25 @@ void StagedOutput::Finish() {
   });
 }
 
+kiln::Scalar StagedOutput::LoadFill() const { return kiln::Load(fill_); }
+
+void StagedOutput::FinishRowMajor(const kiln::Scalar count) {
+  ABSL_CHECK_LE(  // CRASH_OK=compile-time kernel construction bug
+      tile_rows_, kSublanes)
+      << "Row-major output must fit in one tile of staged rows. This is a "
+         "TorchTPU bug.";
+  // Nothing has been flushed, so flush slot 0 is free to assemble the rows in.
+  kiln::Tile rows = kiln::Zeros(kiln::i32(kSublanes, kLanes));
+  for (int c = 0; c < planes_; ++c) {
+    const kiln::Tile plane = kiln::Load(stage_(c, kiln::Slice(0, 1)));
+    for (int k = 0; k < tile_rows_; ++k) {
+      rows = Select(pos_ == k * kLanes + c, plane.Extract({0, k}), rows);
+    }
+  }
+  kiln::Store(packed_(0, kiln::Slice(0, kSublanes)), rows);
+  kiln::For(count, [this](kiln::Scalar k) {
+    kiln::SyncCopy(packed_(0, kiln::Slice(k, 1)), OutputRows(k, 1));
+  });
+}
+
 }  // namespace torch_tpu

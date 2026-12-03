@@ -22,6 +22,7 @@
 #include "ATen/core/ATen_fwd.h"
 #include "ATen/core/ScalarType.h"
 #include "ATen/core/TensorBody.h"
+#include "ATen/ops/empty.h"
 #include "absl/functional/bind_front.h"
 #include "absl/log/absl_log.h"
 #include "absl/status/status.h"
@@ -101,6 +102,12 @@ absl::StatusOr<at::Tensor> AtenNonzeroHelper(const at::Tensor& self) {
                                    self.device(), std::nullopt);
   }
 
+  // A 0-d input's (1, 0) result holds no indices, so no graph computes it.
+  if (self.dim() == 0) {
+    return at::empty({num_non_zero_elements_value, 0},
+                     self.options().dtype(at::kLong));
+  }
+
   // Get the indices of the non-zero elements in the tensor as a tensor of
   // size (num_non_zero_elements, rank_of_input_tensor).
   TT_ASSIGN_OR_RETURN(auto result, Nonzero(self, num_non_zero_elements_value));
@@ -135,10 +142,11 @@ absl::Status AtenNonzeroOutHelper(const at::Tensor& self, at::Tensor& out) {
   ABSL_VLOG(3) << "[AtenNonzeroOutHelper] num_non_zero_elements: "
                << num_non_zero_elements_value;
 
-  // No nonzeros: resize `out` to (0, rank) rather than compiling an index graph
-  // per input shape.
-  if (num_non_zero_elements_value == 0) {
-    return ResizeTensorIfShapeDiffers(out, {0, self.dim()});
+  // No nonzeros, or a 0-d input, whose (K, 0) result holds no indices: resize
+  // `out` rather than compiling an index graph per input shape.
+  if (num_non_zero_elements_value == 0 || self.dim() == 0) {
+    return ResizeTensorIfShapeDiffers(
+        out, {num_non_zero_elements_value, self.dim()});
   }
 
   // Get the indices of the non-zero elements in the tensor as a tensor of

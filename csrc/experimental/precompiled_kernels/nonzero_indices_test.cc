@@ -71,9 +71,13 @@ INSTANTIATE_TEST_SUITE_P(
         // Default layouts differ from the kernels', overridden to match.
         {.inputs = {WithLayout(Shape({4, 4}, ElementType::F32), {1, 0},
                                {8, 128})},
-         .outputs = {WithLayout(Shape({2, 2}, ElementType::I64), {0, 1},
+         .outputs = {WithLayout(Shape({3, 2}, ElementType::I64), {0, 1},
                                 {2, 128})},
          .expected = true},
+        // K <= 2 needs the row-major output the kernel writes, not the
+        // coordinate-major one of K > 2.
+        {.outputs = {WithLayout(Shape({2, 2}, ElementType::I64), {0, 1},
+                                {2, 128})}},
         {.outputs = {Shape({5, 3}, ElementType::I64)}},
         {.outputs = {WithLayout(Shape({5, 2}, ElementType::I64), {0, 1},
                                 {4, 128})}},
