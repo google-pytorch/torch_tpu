@@ -28165,6 +28165,202 @@ class UnaryOpsErrorTest(et.ErrorTestBase):
     ):
       dev_gen.graphsafe_set_state(cpu_gen)
 
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="int64",
+          dtype=torch.int64,
+          tpu_dtype="int64",
+          gpu_dtype="Long",
+      ),
+      dict(
+          testcase_name="bfloat16",
+          dtype=torch.bfloat16,
+          tpu_dtype="bfloat16",
+          gpu_dtype="BFloat16",
+      ),
+  )
+  def test_geqrf_unsupported_input_dtypes(self, dtype, tpu_dtype, gpu_dtype):
+    x = torch.zeros((3, 3), dtype=dtype, device=et.device())
+    with et.assert_raises_message(
+        NotImplementedError,
+        tpu=f"""geqrf(): expected the input dtype to be float32, float64, complex64, or complex128, got {tpu_dtype}""",
+        gpu=f""""geqrf_cuda" not implemented for '{gpu_dtype}'""",
+    ):
+      torch.geqrf(x)
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="int64",
+          dtype=torch.int64,
+          tpu_dtype="int64",
+          gpu_dtype="Long",
+      ),
+      dict(
+          testcase_name="bfloat16",
+          dtype=torch.bfloat16,
+          tpu_dtype="bfloat16",
+          gpu_dtype="BFloat16",
+      ),
+  )
+  def test_geqrf_out_unsupported_input_dtypes(
+      self, dtype, tpu_dtype, gpu_dtype
+  ):
+    x = torch.zeros((3, 3), dtype=dtype, device=et.device())
+    out_a = torch.empty((1,), dtype=dtype, device=et.device())
+    out_tau = torch.empty((1,), dtype=dtype, device=et.device())
+    with et.assert_raises_message(
+        NotImplementedError,
+        tpu=f"""geqrf(): expected the input dtype to be float32, float64, complex64, or complex128, got {tpu_dtype}""",
+        gpu=f""""geqrf_cuda" not implemented for '{gpu_dtype}'""",
+    ):
+      torch.geqrf(x, out=(out_a, out_tau))
+    self.assertEqual(tuple(out_a.shape), (1,))
+    self.assertEqual(tuple(out_tau.shape), (1,))
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="int64",
+          dtype=torch.int64,
+          tpu_dtype="int64",
+          gpu_dtype="Long",
+          is_floating=False,
+      ),
+      dict(
+          testcase_name="bfloat16",
+          dtype=torch.bfloat16,
+          tpu_dtype="bfloat16",
+          gpu_dtype="BFloat16",
+          is_floating=True,
+      ),
+  )
+  def test_linalg_qr_unsupported_input_dtypes(
+      self, dtype, tpu_dtype, gpu_dtype, is_floating
+  ):
+    if is_floating:
+      expected_err = NotImplementedError
+      gpu_msg = f""""geqrf_cuda" not implemented for '{gpu_dtype}'"""
+      tpu_msg = f"""linalg_qr(): expected the input dtype to be float32, float64, complex64, or complex128, got {tpu_dtype}"""
+    else:
+      # Upstream checkFloatingOrComplex switched from TORCH_CHECK (RuntimeError)
+      # to TORCH_CHECK_NOT_IMPLEMENTED (NotImplementedError) in PyTorch 2.15.
+      expected_err = (
+          NotImplementedError
+          if utils.get_torch_version() >= (2, 15)
+          else RuntimeError
+      )
+      gpu_msg = f"""linalg.qr: Expected a floating point or complex tensor as input. Got {gpu_dtype}"""
+      # Non-floating dtypes are rejected by PyTorch's TORCH_META_FUNC before
+      # reaching linalg_qr.out.
+      tpu_msg = gpu_msg
+
+    x = torch.zeros((3, 3), dtype=dtype, device=et.device())
+    with et.assert_raises_message(
+        expected_err,
+        tpu=tpu_msg,
+        gpu=gpu_msg,
+    ):
+      torch.linalg.qr(x)
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="int64",
+          dtype=torch.int64,
+          tpu_dtype="int64",
+          gpu_dtype="Long",
+          is_floating=False,
+      ),
+      dict(
+          testcase_name="bfloat16",
+          dtype=torch.bfloat16,
+          tpu_dtype="bfloat16",
+          gpu_dtype="BFloat16",
+          is_floating=True,
+      ),
+  )
+  def test_linalg_qr_out_unsupported_input_dtypes(
+      self, dtype, tpu_dtype, gpu_dtype, is_floating
+  ):
+    if is_floating:
+      expected_err = NotImplementedError
+      gpu_msg = f""""geqrf_cuda" not implemented for '{gpu_dtype}'"""
+    else:
+      # Upstream checkFloatingOrComplex switched from TORCH_CHECK (RuntimeError)
+      # to TORCH_CHECK_NOT_IMPLEMENTED (NotImplementedError) in PyTorch 2.15.
+      expected_err = (
+          NotImplementedError
+          if utils.get_torch_version() >= (2, 15)
+          else RuntimeError
+      )
+      gpu_msg = f"""linalg.qr: Expected a floating point or complex tensor as input. Got {gpu_dtype}"""
+
+    x = torch.zeros((3, 3), dtype=dtype, device=et.device())
+    out_q = torch.empty((1,), dtype=dtype, device=et.device())
+    out_r = torch.empty((1,), dtype=dtype, device=et.device())
+    with et.assert_raises_message(
+        expected_err,
+        tpu=f"""linalg_qr(): expected the input dtype to be float32, float64, complex64, or complex128, got {tpu_dtype}""",
+        gpu=gpu_msg,
+    ):
+      torch.linalg.qr(x, out=(out_q, out_r))
+    if et.is_on_tpu() or not is_floating:
+      self.assertEqual(tuple(out_q.shape), (1,))
+      self.assertEqual(tuple(out_r.shape), (1,))
+
+  def test_geqrf_out_validation_order(self):
+    i64_1d = torch.ones((3,), dtype=torch.int64, device=et.device())
+    out_i32 = torch.empty((3,), dtype=torch.int32, device=et.device())
+    out_f32 = torch.empty((3,), dtype=torch.float32, device=et.device())
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""geqrf(): expected input to have at least 2 dimensions, got 1""",
+        gpu="""torch.geqrf: input must have at least 2 dimensions.""",
+    ):
+      torch.geqrf(i64_1d, out=(out_i32, out_f32))
+
+  def test_linalg_qr_out_validation_order(self):
+    i64_1d = torch.ones((3,), dtype=torch.int64, device=et.device())
+    f32_2d = torch.ones((3, 3), dtype=torch.float32, device=et.device())
+    i64_2d = torch.ones((3, 3), dtype=torch.int64, device=et.device())
+    out_f64 = torch.empty((3, 3), dtype=torch.float64, device=et.device())
+    out_f32 = torch.empty((3, 3), dtype=torch.float32, device=et.device())
+    out_i64 = torch.empty((3, 3), dtype=torch.int64, device=et.device())
+
+    with self.subTest(case="rank_first"):
+      with et.assert_raises_message(
+          RuntimeError,
+          tpu="""linalg_qr(): expected input tensor to have at least 2 dimensions, got 1""",
+          gpu="""linalg.qr: The input tensor A must have at least 2 dimensions.""",
+      ):
+        torch.linalg.qr(i64_1d, mode="invalid", out=(out_f64, out_f32))
+
+    # Upstream checkFloatingOrComplex switched from TORCH_CHECK (RuntimeError)
+    # to TORCH_CHECK_NOT_IMPLEMENTED (NotImplementedError) in PyTorch 2.15.
+    expected_dtype_err = (
+        NotImplementedError
+        if utils.get_torch_version() >= (2, 15)
+        else RuntimeError
+    )
+
+    with self.subTest(case="input_dtype_before_mode_and_out_dtype"):
+      with et.assert_raises_message(
+          expected_dtype_err,
+          tpu="""linalg_qr(): expected the input dtype to be float32, float64, complex64, or complex128, got int64""",
+          gpu="""linalg.qr: Expected a floating point or complex tensor as input. Got Long""",
+      ):
+        torch.linalg.qr(i64_2d, mode="invalid", out=(out_f32, out_i64))
+
+    with self.subTest(case="mode_before_out_dtype"):
+      q_small = torch.empty((1,), dtype=torch.float64, device=et.device())
+      r_small = torch.empty((1,), dtype=torch.float32, device=et.device())
+      with et.assert_raises_message(
+          RuntimeError,
+          tpu="""linalg_qr(): expected mode to be one of 'reduced', 'complete', or 'r', got 'invalid'""",
+          gpu="""qr received unrecognized mode 'invalid' but expected one of 'reduced' (default), 'r', or 'complete'""",
+      ):
+        torch.linalg.qr(f32_2d, mode="invalid", out=(q_small, r_small))
+      self.assertEqual(tuple(q_small.shape), (1,))
+      self.assertEqual(tuple(r_small.shape), (1,))
+
 
 class OpsErrorCoverageTest(et.ErrorTestBase):
   """Tests error messages for ops across TPU and GPU."""
