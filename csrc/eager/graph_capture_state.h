@@ -78,6 +78,14 @@ namespace internal {
 // in `events_queue.cc`.
 void ClearActiveGraphCaptureWithLock(absl::FunctionRef<void()> clear_streams);
 
+// Registers a callback invoked (after releasing the active-capture mutex)
+// whenever `ClearActiveGraphCaptureWithLock()` runs, receiving the capture ID
+// that was active if any. Used by `graph_capture_storage` to reset storage
+// tracking on `ClearAllStreams()` without introducing a BUILD cycle or
+// inverting lock order.
+void RegisterGraphCaptureClearHook(
+    void (*hook)(std::optional<uint64_t> cleared_capture_id));
+
 }  // namespace internal
 
 }  // namespace torch_tpu
