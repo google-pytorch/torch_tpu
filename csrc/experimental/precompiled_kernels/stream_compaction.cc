@@ -37,6 +37,15 @@ kiln::Tile ShiftLanesLeft(const kiln::Tile tile, const int64_t stride,
   return Select(keep, same, same.Rotate(kSublanes - 1, 0));
 }
 
+// Upper-triangular 128x128 bf16 matrix T[i, j] = (i <= j) for exact in-row
+// prefix sums of 0/1 flags on the MXU (sums are at most 128).
+kiln::Tile PrefixTriangle() {
+  const kiln::Tile i = kiln::Iota(kiln::i32(kLanes, kLanes), 0);
+  const kiln::Tile j = kiln::Iota(kiln::i32(kLanes, kLanes), 1);
+  const kiln::Tile one = kiln::Full(kiln::bf16(kLanes, kLanes), 1.0);
+  return Select(i <= j, one, 0.0);
+}
+
 }  // namespace
 
 TileWindow MakeTileWindow(const kiln::Scalar base, const kiln::Scalar width,
@@ -51,33 +60,32 @@ TileWindow MakeTileWindow(const kiln::Scalar base, const kiln::Scalar width,
   return {base, n_pad, (n_pad + (kTile - 1)) >> kTileShift};
 }
 
-kiln::Tile PrefixTriangle() {
-  const kiln::Tile i = kiln::Iota(kiln::i32(kLanes, kLanes), 0);
-  const kiln::Tile j = kiln::Iota(kiln::i32(kLanes, kLanes), 1);
-  const kiln::Tile one = kiln::Full(kiln::bf16(kLanes, kLanes), 1.0);
-  return Select(i <= j, one, 0.0);
+CompactionVectors MakeCompactionVectors() {
+  const kiln::Tile lane = kiln::Iota(kiln::i32(kSublanes, kLanes), 1);
+  const kiln::Tile sublane = kiln::Iota(kiln::i32(kSublanes, kLanes), 0);
+  const kiln::Tile pos = sublane * kLanes + lane;
+  return {lane, sublane, pos, PrefixTriangle()};
 }
 
 CompactionRanks ComputePrefixRanks(const kiln::Tile live_flags,
-                                   const kiln::Tile sublane,
-                                   const kiln::Tile tri) {
+                                   const CompactionVectors& vectors) {
   const kiln::Tile dead_flags = 1 - live_flags;
   // Inclusive in-row prefix sums of the dead flags.
-  const kiln::Tile acc = kiln::Dot(dead_flags.ToBF16(), tri).ToI32();
+  const kiln::Tile acc = kiln::Dot(dead_flags.ToBF16(), vectors.tri).ToI32();
   const kiln::Tile row_dead =
       acc.Slice({0, kLanes - 1}, {kSublanes, 1}).Lanes(kLanes);
   // Inclusive prefix sums of the per-row dead counts over sublanes.
   kiln::Tile above = row_dead;
   for (int s = 0; s < kSublaneShift; ++s) {
     const int64_t st = int64_t{1} << s;
-    above += Select(sublane >= st, above.Rotate(st, 0), 0);
+    above += Select(vectors.sublane >= st, above.Rotate(st, 0), 0);
   }
   return {(acc - dead_flags + (above - row_dead)) * live_flags,
           kTile - above.Extract({kSublanes - 1, 0})};
 }
 
 kiln::Tile CompactTile(kiln::Tile control, const int distance_shift,
-                       const kiln::Tile lane, const kiln::Tile sublane,
+                       const CompactionVectors& vectors,
                        const absl::Span<kiln::Tile* const> payloads) {
   ABSL_CHECK(  // CRASH_OK=compile-time kernel construction bug
       distance_shift >= 0 && distance_shift + kTileShift <= 32)
@@ -87,8 +95,8 @@ kiln::Tile CompactTile(kiln::Tile control, const int distance_shift,
     const int64_t bit = int64_t{1} << (distance_shift + s);
     const bool lane_stage = s < kLaneShift;
     const int64_t stride = int64_t{1} << (lane_stage ? s : s - kLaneShift);
-    const kiln::Tile keep =
-        lane_stage ? (lane < kLanes - stride) : (sublane < kSublanes - stride);
+    const kiln::Tile keep = lane_stage ? (vectors.lane < kLanes - stride)
+                                       : (vectors.sublane < kSublanes - stride);
     const kiln::Tile src_control =
         lane_stage ? ShiftLanesLeft(control, stride, keep)
                    : Select(keep, control.Rotate(kSublanes - stride, 0), 0);

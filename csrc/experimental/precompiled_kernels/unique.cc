@@ -29,7 +29,6 @@
 #include "absl/types/span.h"
 #include "csrc/common/compilation.h"
 #include "csrc/common/compilation_spec.h"
-#include "csrc/common/dimension_types.h"
 #include "csrc/common/error_utils.h"
 #include "csrc/common/shape.h"
 #include "csrc/common/unbounded_dynamic_kernel_registry.h"
@@ -42,7 +41,6 @@
 #include "xla/pjrt/pjrt_client.h"
 #include "xla/pjrt/pjrt_executable.h"
 #include "xla/shape.h"
-#include "xla/shape_util.h"
 #include "xla/xla_data.pb.h"
 
 namespace torch_tpu {
@@ -67,10 +65,6 @@ enum class UniqueOutput {
   kCounts,  // `kUniqueCountsFromSorted`: the run's length, as S64[U].
 };
 
-// Input elements per pipelined window: 64 KiB, double-buffered in VMEM.
-constexpr int64_t kWindow = 16 * kTile;
-constexpr int64_t kWindowShift = 14;  // kWindow == 1 << kWindowShift
-
 // Keeps `base + n_pad` and the tile-padded physical element count
 // `ceil(N / 1024) * 1024` within int32 arithmetic.
 constexpr int64_t kMaxSupportedN = std::numeric_limits<int32_t>::max() - 1024;
@@ -79,11 +73,11 @@ constexpr int64_t kMaxSupportedN = std::numeric_limits<int32_t>::max() - 1024;
 // values: the elements that differ from their predecessor, plus element 0 if
 // `first_element_is_start`.
 //
-// The input is streamed in 16384-element windows of 1024-element tiles. For
-// each tile with at least one start, `Scan` passes its values, the compaction
-// ranks of its starts and its first element's index to a callback, which moves
-// the starts to the front with `CompactTile` and appends what it writes per
-// run.
+// The input is streamed in `kCompactionWindow`-element windows of 1024-element
+// tiles. For each tile with at least one start, `Scan` passes its values, the
+// compaction ranks of its starts and its first element's index to a callback,
+// which moves the starts to the front with `CompactTile` and appends what it
+// writes per run.
 class RunStarts {
  public:
   using TileFn = absl::FunctionRef<void(
@@ -97,18 +91,15 @@ class RunStarts {
       : x_(x),
         first_element_is_start_(first_element_is_start),
         prev_key_(kiln::AllocaSmem(kiln::i32())),
-        lane_(kiln::Iota(kiln::i32(kSublanes, kLanes), 1)),
-        sublane_(kiln::Iota(kiln::i32(kSublanes, kLanes), 0)),
-        pos_(sublane_ * kLanes + lane_),
-        tri_(PrefixTriangle()),
+        vectors_(MakeCompactionVectors()),
         n_(x.Dim(0)) {}
 
   void Scan(const TileFn on_starts) {
     kiln::Store(prev_key_, kiln::I32(0));
-    const Scalar windows = ((n_ - 1) >> kWindowShift) + 1;
+    const Scalar windows = ((n_ - 1) >> kCompactionWindowShift) + 1;
     kiln::PipelineOperand in_op = {
         .hbm = x_,
-        .block_shape = {kWindow},
+        .block_shape = {kCompactionWindow},
         .region =
             [this](Scalar window) {
               const TileWindow w = WideWindow(window);
@@ -131,20 +122,19 @@ class RunStarts {
   Tile ShiftRight(const Tile tile, const Scalar first) const {
     const Tile right_lanes = tile.Rotate(1, 1);
     const Tile from_row_above =
-        Select(sublane_ > 0, right_lanes.Rotate(1, 0), first);
-    return Select(lane_ > 0, right_lanes, from_row_above);
+        Select(vectors_.sublane > 0, right_lanes.Rotate(1, 0), first);
+    return Select(vectors_.lane > 0, right_lanes, from_row_above);
   }
 
-  const Tile& lane() const { return lane_; }
-  const Tile& sublane() const { return sublane_; }
+  const CompactionVectors& vectors() const { return vectors_; }
   // Flat row-major index of each element of a tile.
-  const Tile& pos() const { return pos_; }
+  const Tile& pos() const { return vectors_.pos; }
   const Scalar& n() const { return n_; }
 
  private:
   TileWindow WideWindow(const Scalar window) {
-    const Scalar base = window * kWindow;
-    return MakeTileWindow(base, Min(n_ - base, kWindow));
+    const Scalar base = window * kCompactionWindow;
+    return MakeTileWindow(base, Min(n_ - base, kCompactionWindow));
   }
 
   void ScanTile(const TileWindow& w, const kiln::VmemRef block,
@@ -155,7 +145,7 @@ class RunStarts {
     const Scalar col0 = w.base + offset;
     const Tile flags = StartFlags(values, col0);
     kiln::Store(prev_key_, values.Extract({kSublanes - 1, kLanes - 1}));
-    const CompactionRanks ranks = ComputePrefixRanks(flags, sublane_, tri_);
+    const CompactionRanks ranks = ComputePrefixRanks(flags, vectors_);
     kiln::If(ranks.total > 0, [on_starts, &values, &ranks, col0] {
       on_starts(values, ranks, col0);
     });
@@ -167,16 +157,16 @@ class RunStarts {
   Tile StartFlags(const Tile values, const Scalar col0) const {
     const Tile differs = values != ShiftRight(values, kiln::Load(prev_key_));
     const Tile is_start = first_element_is_start_
-                              ? differs | ((pos_ == 0) & (col0 == 0))
-                              : differs & ((pos_ != 0) | (col0 != 0));
-    const Tile in_bounds = pos_ < (n_ - col0);
-    return Select(is_start & in_bounds, pos_.Full(1), 0);
+                              ? differs | ((vectors_.pos == 0) & (col0 == 0))
+                              : differs & ((vectors_.pos != 0) | (col0 != 0));
+    const Tile in_bounds = vectors_.pos < (n_ - col0);
+    return Select(is_start & in_bounds, vectors_.pos.Full(1), 0);
   }
 
   kiln::HbmRef x_;
   const bool first_element_is_start_;
   kiln::SmemRef prev_key_;  // Last element of the previous tile.
-  Tile lane_, sublane_, pos_, tri_;
+  CompactionVectors vectors_;
   const Scalar n_;
 };
 
@@ -192,8 +182,8 @@ class UniqueValuesKernel {
 
   void Build() {
     runs_.Scan([this](Tile values, const CompactionRanks& ranks, Scalar) {
-      CompactTile(ranks.distance, /*distance_shift=*/0, runs_.lane(),
-                  runs_.sublane(), {&values});
+      CompactTile(ranks.distance, /*distance_shift=*/0, runs_.vectors(),
+                  {&values});
       staged_.Append({values}, ranks.total);
     });
     staged_.Finish();
@@ -223,8 +213,8 @@ class UniqueCountsKernel {
     ZeroHighWords(out_);
     runs_.Scan([this](Tile, const CompactionRanks& ranks, const Scalar col0) {
       Tile starts = runs_.pos() + col0;
-      CompactTile(ranks.distance, /*distance_shift=*/0, runs_.lane(),
-                  runs_.sublane(), {&starts});
+      CompactTile(ranks.distance, /*distance_shift=*/0, runs_.vectors(),
+                  {&starts});
       // `Append` drops the slots past `total`.
       staged_.Append(
           {starts - runs_.ShiftRight(starts, kiln::Load(last_start_))},
@@ -273,38 +263,17 @@ std::vector<xla::Shape> UniqueParameters() {
           MakeRuntimeDimsShape(2)};
 }
 
-// Maps the logical S32[U] or S64[U] output onto the S32[R,128] view the kernel
-// was compiled against; see the buffer contract in the header.
-template <UniqueOutput kOutputType>
-absl::StatusOr<xla::Shape> DestinationPhysicalShape(const Shape& logical,
-                                                    const xla::Layout& layout) {
-  const int64_t u = logical.dimensions()[0];
-  const int64_t tile_minor = Default1DTileMinor(u);
-  const int64_t word_rows =
-      ((u + tile_minor - 1) / tile_minor) * (tile_minor / kLanes);
-  const int64_t rows =
-      kOutputType == UniqueOutput::kCounts ? 2 * word_rows : word_rows;
-  xla::Shape shape = xla::ShapeUtil::MakeShape(xla::S32, {rows, kLanes});
-  *shape.mutable_layout() = layout;
-  return shape;
-}
-
-// Bitcasts the kernel's only result, the S32[R,128] view, back to the logical
-// S32[U] or S64[U] output with XLA's default layout.
-template <UniqueOutput kOutputType>
-absl::StatusOr<std::vector<std::unique_ptr<xla::PjRtBuffer>>> BitcastToLogical(
-    std::vector<std::unique_ptr<xla::PjRtBuffer>> results,
-    const absl::Span<const Shape> logical_output_shapes) {
-  const Dimensions& dims = logical_output_shapes[0].dimensions();
-  const xla::Layout layout = Default1DLayout(Default1DTileMinor(dims[0]));
+// Maps the logical S64[U] counts output onto the S32[R,128] view the kernel was
+// compiled against: twice as many rows as the 32-bit view, with low words in
+// [0, R/2) and high words in [R/2, R); see the buffer contract in the header.
+absl::StatusOr<xla::Shape> CountsPhysicalShape(const Shape& logical,
+                                               const xla::Layout& layout) {
   TT_ASSIGN_OR_RETURN(
-      results[0],
-      WrapXlaError(
-          results[0]->Bitcast(
-              kOutputType == UniqueOutput::kCounts ? xla::S64 : xla::S32, dims,
-              &layout),
-          /*context=*/"failed to bitcast the unique output"));
-  return results;
+      xla::Shape shape,
+      Vector32RowViewShape(Shape(logical.dimensions(), mlir::ElementType::I32),
+                           layout));
+  shape.set_dimensions(0, 2 * shape.dimensions(0));
+  return shape;
 }
 
 template <UniqueOutput kOutputType, int64_t kInputTileMinor>
@@ -341,7 +310,9 @@ UnboundedDynamicExecutionMetadata MakeUniqueMetadata() {
   // compiled against.
   return MakeUnaryDonatedOutputMetadata(
       UniqueParameters<kInputTileMinor>(),
-      DestinationPhysicalShape<kOutputType>, BitcastToLogical<kOutputType>,
+      kOutputType == UniqueOutput::kCounts ? CountsPhysicalShape
+                                           : Vector32RowViewShape,
+      BitcastToLogical1D,
       [](absl::Span<const Shape> input_shapes,
          absl::Span<const Shape> output_shapes) {
         return IsCompatible(kInputTileMinor, input_shapes, output_shapes);

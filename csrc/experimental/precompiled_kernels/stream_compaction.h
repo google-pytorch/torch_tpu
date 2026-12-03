@@ -28,6 +28,24 @@
 
 namespace torch_tpu {
 
+// Elements per pipelined input window of the stream-compaction kernels: the
+// capacity of their VMEM scratch, not an input limit.
+inline constexpr int64_t kCompactionWindowShift = 14;
+inline constexpr int64_t kCompactionWindow = int64_t{1}
+                                             << kCompactionWindowShift;
+
+// Constant index vectors and prefix-sum triangle shared by stream-compaction
+// kernels.
+struct CompactionVectors {
+  kiln::Tile lane;     // Iota((8, 128), 1)
+  kiln::Tile sublane;  // Iota((8, 128), 0)
+  kiln::Tile pos;      // sublane * 128 + lane
+  kiln::Tile tri;      // Upper-triangular (128, 128) bf16 prefix-sum matrix
+};
+
+// Builds `CompactionVectors`. Must be called inside `kiln::CreateKernel`.
+[[nodiscard]] CompactionVectors MakeCompactionVectors();
+
 // Geometry of a scratch window padded to a transfer granule and stepped in
 // 1024-element tiles.
 struct TileWindow {
@@ -47,17 +65,11 @@ struct CompactionRanks {
   kiln::Scalar total;   // Number of live elements in the tile.
 };
 
-// Upper-triangular 128x128 bf16 matrix T[i, j] = (i <= j) for exact in-row
-// prefix sums of 0/1 flags on the MXU (sums are at most 128).
-[[nodiscard]] kiln::Tile PrefixTriangle();
-
 // From 0/1 live flags on an (8, 128) tile, computes each live element's
 // left-shift distance (dead elements before it; 0 for dead elements) and the
-// tile's live count, using `tri` from `PrefixTriangle()` and
-// `sublane = Iota((8, 128), 0)`.
-[[nodiscard]] CompactionRanks ComputePrefixRanks(kiln::Tile live_flags,
-                                                 kiln::Tile sublane,
-                                                 kiln::Tile tri);
+// tile's live count.
+[[nodiscard]] CompactionRanks ComputePrefixRanks(
+    kiln::Tile live_flags, const CompactionVectors& vectors);
 
 // Routes each element of an (8, 128) tile left by the 10-bit shift distance
 // stored at bits `[distance_shift, distance_shift + 10)` of `control`, clearing
@@ -67,8 +79,8 @@ struct CompactionRanks {
 // Each tile in `payloads` is routed in lockstep with `control`. Unlike
 // `control`, vacated payload slots keep stale values, so callers must mask
 // them by the live count.
-kiln::Tile CompactTile(kiln::Tile control, int distance_shift, kiln::Tile lane,
-                       kiln::Tile sublane,
+kiln::Tile CompactTile(kiln::Tile control, int distance_shift,
+                       const CompactionVectors& vectors,
                        absl::Span<kiln::Tile* const> payloads = {});
 
 // Zeroes the high words of S64 storage viewed as `output`, an S32[R, 128] view

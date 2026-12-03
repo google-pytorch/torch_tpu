@@ -18,16 +18,24 @@
 
 #include <cstdint>
 #include <limits>
+#include <utility>
 
 #include "csrc/common/cache_key.h"
+#include "csrc/common/shape.h"
+#include "csrc/common/status_test_utils.h"
 #include "csrc/ops/op_names.h"
+#include "gmock/gmock.h"
 #include "gtest/gtest.h"
 #include "stablehlo/integrations/cpp/builder/AttrTypeBuilderUtil.h"
+#include "xla/layout.h"
+#include "xla/shape.h"
+#include "xla/xla_data.pb.h"
 
 namespace torch_tpu {
 namespace {
 
 using ::mlir::ElementType;
+using ::testing::ElementsAre;
 
 TEST(KernelUtilsTest, Default1DTileMinor) {
   EXPECT_EQ(Default1DTileMinor(-1), kLanes);
@@ -43,6 +51,28 @@ TEST(KernelUtilsTest, Default1DTileMinor) {
   EXPECT_EQ(Default1DTileMinor(1024), kTile);
   EXPECT_EQ(Default1DTileMinor(1025), kTile);
   EXPECT_EQ(Default1DTileMinor(std::numeric_limits<int64_t>::max()), kTile);
+}
+
+TEST(KernelUtilsTest, Vector32RowViewShape) {
+  const xla::Layout layout = MakeS32RowViewShape().layout();
+  for (const auto [k, rows] : {std::pair<int64_t, int64_t>{0, 0},
+                               {1, 1},
+                               {128, 1},
+                               {129, 2},
+                               {256, 2},
+                               {257, 4},
+                               {512, 4},
+                               {513, 8},
+                               {1024, 8},
+                               {1025, 16}}) {
+    SCOPED_TRACE(k);
+    TT_ASSERT_OK_AND_ASSIGN(
+        const xla::Shape shape,
+        Vector32RowViewShape(Shape({k}, ElementType::I32), layout));
+    EXPECT_EQ(shape.element_type(), xla::S32);
+    EXPECT_THAT(shape.dimensions(), ElementsAre(rows, kLanes));
+    EXPECT_EQ(shape.layout(), layout);
+  }
 }
 
 TEST(KernelUtilsTest, UnaryOpExtentlessKeyDistinguishesSignature) {

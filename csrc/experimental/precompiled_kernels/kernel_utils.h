@@ -80,6 +80,22 @@ xla::Shape MakeUnboundedShape(xla::PrimitiveType type, int64_t rank,
 // 128-element storage rows into a donated output.
 [[nodiscard]] xla::Shape MakeS32RowViewShape();
 
+// Maps a logical rank-one 32-bit shape [K] with XLA's default layout
+// {0:T(Bk)}, Bk = Default1DTileMinor(K), onto the S32[R,128] row view with
+// `layout` that occupies the same 4 * ceil(K/Bk) * Bk bytes:
+// R = ceil(K/Bk) * Bk / 128. Matches
+// `UnboundedDynamicExecutionMetadata::PhysicalOutputShapeFunc`.
+absl::StatusOr<xla::Shape> Vector32RowViewShape(const Shape& logical,
+                                                const xla::Layout& layout);
+
+// Bitcasts `results[0]`, the S32[R,128] row view of a rank-one 32-bit or 64-bit
+// output, back to its logical dtype and length K from
+// `logical_output_shapes[0]` with layout `{0:T(Default1DTileMinor(K))}`.
+// Matches `UnboundedDynamicExecutionMetadata::OutputTransform`.
+absl::StatusOr<std::vector<std::unique_ptr<xla::PjRtBuffer>>>
+BitcastToLogical1D(std::vector<std::unique_ptr<xla::PjRtBuffer>> results,
+                   absl::Span<const Shape> logical_output_shapes);
+
 // Returns the static S32[rank]{0:T(128)} shape for a disjoint runtime dimension
 // metadata parameter.
 [[nodiscard]] xla::Shape MakeRuntimeDimsShape(int64_t rank);
