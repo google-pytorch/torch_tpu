@@ -18,6 +18,7 @@
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -267,6 +268,13 @@ void PySetExportModeDefaultDeviceGenerator(at::Generator gen,
                                            int device_index) {
   TT_THROW_IF_ERROR(
       SetExportModeDefaultDeviceGenerator(std::move(gen), device_index));
+}
+
+std::string PySetUnboundedDynamicKernelMode(std::string_view mode) {
+  TT_ASSIGN_OR_THROW(const UnboundedDynamicKernelMode parsed,
+                     ParseUnboundedDynamicKernelMode(mode));
+  return std::string(UnboundedDynamicKernelModeToString(
+      CompilationCache::GetInstance().SetUnboundedDynamicKernelMode(parsed)));
 }
 
 }  // namespace
@@ -550,6 +558,11 @@ TT_PYBIND11_MODULE(_device_ops_backend, m) {
       "_get_cache_stats",
       []() { return CompilationCache::GetInstance().GetCacheStats(); },
       "Get compilation cache statistics.");
+
+  m.def("_set_unbounded_dynamic_kernel_mode", &PySetUnboundedDynamicKernelMode,
+        py::arg("mode"),
+        "Sets the unbounded dynamic kernel mode (\"none\", \"default\", or "
+        "\"all\") and returns the previous mode.");
 
   m.def(
       "_is_optimized_build",
