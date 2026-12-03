@@ -20,18 +20,17 @@
 
 #include "ATen/core/ATen_fwd.h"
 #include "ATen/core/TensorBody.h"
+#include "ATen/ops/result_type.h"
 #include "absl/status/statusor.h"
 #include "c10/core/ScalarType.h"
+#include "csrc/common/aten_utils.h"
 #include "csrc/common/cache_key.h"
-#include "csrc/common/dtype.h"
 #include "csrc/common/error_utils.h"
 #include "csrc/common/to_string.h"
 #include "csrc/ops/binary_aten_kernels.h"
 #include "csrc/ops/macros/kernel.h"
 #include "csrc/ops/op_builder_utils.h"
 #include "csrc/ops/op_names.h"
-#include "csrc/ops/unary.h"
-#include "mlir/IR/Types.h"
 #include "stablehlo/dialect/StablehloOps.h"
 #include "stablehlo/integrations/cpp/builder/AttrTypeBuilderUtil.h"
 #include "stablehlo/integrations/cpp/builder/MlirBuilder.h"
@@ -45,11 +44,17 @@ namespace {
 // formula would give inf - inf = NaN there, and ATen returns that infinity.
 absl::StatusOr<mlir::MlirOp> BuildLogaddexpShlo(mlir::MlirOp self,
                                                 mlir::MlirOp other) {
-  TT_ASSIGN_OR_RETURN((auto [self_, other_]),
+  const mlir::ElementType input_dtype = GetElementTypeOrDie(self);
+  TT_ASSIGN_OR_RETURN(const mlir::ElementType computation_dtype,
+                      InferComputationDtype(input_dtype));
+  TT_ASSIGN_OR_RETURN((auto [self_bcst, other_bcst]),
                       ApplyBroadcastIfNeeded(self, other));
-  const mlir::Type type = GetTensorTypeOrDie(self_).getElementType();
-  TT_ASSIGN_OR_RETURN(const mlir::ElementType dtype,
-                      ConvertTo<mlir::ElementType>(type));
+  // Compute in the op-math dtype, as ATen does with `opmath_t`, so that
+  // bfloat16 and float16 inputs are not rounded between steps.
+  mlir::MlirOp self_ =
+      mlir::stablehlo::ConvertElementType(self_bcst, computation_dtype);
+  mlir::MlirOp other_ =
+      mlir::stablehlo::ConvertElementType(other_bcst, computation_dtype);
 
   // The stablehlo builders take MlirOp& and reject temporaries.
   mlir::MlirOp max = mlir::stablehlo::Max(self_, other_);
@@ -57,19 +62,19 @@ absl::StatusOr<mlir::MlirOp> BuildLogaddexpShlo(mlir::MlirOp self,
   mlir::MlirOp abs_diff = mlir::stablehlo::Abs(diff);
   mlir::MlirOp neg_abs_diff = mlir::stablehlo::Neg(abs_diff);
   mlir::MlirOp exp_neg_abs_diff = mlir::stablehlo::Exp(neg_abs_diff);
-  TT_ASSIGN_OR_RETURN(mlir::MlirOp log1p,
-                      BuildLog1pShlo(exp_neg_abs_diff, dtype));
+  mlir::MlirOp log1p = mlir::stablehlo::Log1p(exp_neg_abs_diff);
   mlir::MlirOp result = mlir::stablehlo::Add(max, log1p);
 
   mlir::MlirOp inf =
-      MakeConstantLike(self_, std::numeric_limits<double>::infinity(), type);
+      MakeConstantLike(self_, std::numeric_limits<double>::infinity());
   mlir::MlirOp abs_self = mlir::stablehlo::Abs(self_);
   mlir::MlirOp self_is_inf = mlir::stablehlo::Compare(
       abs_self, inf, mlir::stablehlo::ComparisonDirection::EQ);
   mlir::MlirOp self_eq_other = mlir::stablehlo::Compare(
       self_, other_, mlir::stablehlo::ComparisonDirection::EQ);
   mlir::MlirOp both_inf = mlir::stablehlo::And(self_is_inf, self_eq_other);
-  return mlir::stablehlo::Select(both_inf, self_, result);
+  mlir::MlirOp selected = mlir::stablehlo::Select(both_inf, self_, result);
+  return mlir::stablehlo::ConvertElementType(selected, input_dtype);
 }
 
 }  // namespace
@@ -77,12 +82,12 @@ absl::StatusOr<mlir::MlirOp> BuildLogaddexpShlo(mlir::MlirOp self,
 at::Tensor& AtenLogaddexpOut(const at::Tensor& self, const at::Tensor& other,
                              at::Tensor& out) {
   TT_KERNEL(OpName::kLogaddexpOut, _, (self, other, out), {
-    // ATen only implements logaddexp for floating-point dtypes.
+    // This lowering only supports floating-point dtypes; ATen also
+    // implements complex ones.
     const at::ScalarType result_type = at::result_type(self, other);
     TT_CHECK_THROW(c10::isFloatingType(result_type),
                    error::kPythonNotImplementedError)
-        << "\"logaddexp\" not implemented for '" << ToString(result_type)
-        << "'";
+        << "not implemented for " << ToString(result_type);
     TT_THROW_IF_ERROR(
         BinaryOpOut(self, other, out, BuildLogaddexpShlo,
                     {.op_param_cache_keys = OpParamCacheKeys::Empty()}));
