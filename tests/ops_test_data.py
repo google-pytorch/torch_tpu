@@ -354,6 +354,45 @@ SDPA_CONFIGS = (
         v_head_dim=128,
         is_causal=True,
     ),
+    # Causal with kv_seq_len > q_seq_len, long enough that the flash backward
+    # has KV blocks above the diagonal of every query block.
+    SdpaConfig(
+        q_seq_len=1024,
+        kv_seq_len=8192,
+        q_num_heads=2,
+        kv_num_heads=2,
+        qk_head_dim=128,
+        v_head_dim=128,
+        is_causal=True,
+    ),
+    SdpaConfig(
+        q_seq_len=2048,
+        kv_seq_len=8192,
+        q_num_heads=4,
+        kv_num_heads=2,
+        qk_head_dim=128,
+        v_head_dim=128,
+        is_causal=True,
+    ),
+    # Also has more than one query block in the backward.
+    SdpaConfig(
+        q_seq_len=4096,
+        kv_seq_len=8192,
+        q_num_heads=4,
+        kv_num_heads=2,
+        qk_head_dim=128,
+        v_head_dim=128,
+        is_causal=True,
+    ),
+    SdpaConfig(
+        q_seq_len=1000,
+        kv_seq_len=8200,
+        q_num_heads=2,
+        kv_num_heads=2,
+        qk_head_dim=128,
+        v_head_dim=128,
+        is_causal=True,
+    ),
     # Configs with different QK and V head dims (e.g. MLA in DeepSeek-V3).
     SdpaConfig(
         batch_size=2,
