@@ -25998,6 +25998,28 @@ class OpsGradUnitTest(TorchTpuVsCpuTestBase):
 
       self.assert_close_tpu_vs_cpu(test_zero_feat_fn)
 
+  def test_conv2d_backward_frees_grad_input(self):
+    # `x` and its gradient are 32 MiB each, the gradients of the weight and the
+    # bias are 36 KiB and 64 bytes.
+    _assert_backward_frees_grad_input(
+        self,
+        (8, 64, 128, 128),
+        ((16, 64, 3, 3), (16,)),
+        lambda x, w, b: torch.nn.functional.conv2d(x, w, b, padding=1),
+    )
+
+  @parameterized.named_parameters(
+      ("with_bias", ((3, 4, 3, 3), (3,))),
+      ("without_bias", ((3, 4, 3, 3),)),
+  )
+  def test_conv2d_backward_of_each_requires_grad_subset(self, param_shapes):
+    _assert_backward_of_each_requires_grad_subset(
+        self,
+        (2, 4, 6, 6),
+        param_shapes,
+        lambda x, *params: torch.nn.functional.conv2d(x, *params, padding=1),
+    )
+
   @parameterized.product(
       stride=[2],
       padding=[1],

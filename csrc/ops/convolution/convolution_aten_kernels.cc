@@ -394,28 +394,172 @@ absl::Status ValidateGradOutputShape(
   return absl::OkStatus();
 }
 
-absl::StatusOr<DeviceBufferRefArray<3>> ConvolutionBackward(
-    const at::Tensor& grad_output, const at::Tensor& input,
-    const at::Tensor& weight, at::OptionalIntArrayRef bias_sizes,
-    at::IntArrayRef stride, at::IntArrayRef padding, at::IntArrayRef dilation,
-    bool transposed, at::IntArrayRef output_padding, int64_t groups,
-    std::array<bool, 3> output_mask, OpParamCacheKeys param_keys) {
+// Validated spatial and scalar configuration shared by the convolution
+// backward input-gradient and parameter-gradient op builders.
+struct ConvolutionBackwardSpec {
+  Dimensions stride;
+  Dimensions padding;
+  Dimensions dilation;
+  Dimensions expected_out_dims;
+  Dimensions grad_out_sizes;
+  int64_t groups;
+  bool transposed;
+  bool is_compile_fx_graph;
+  mlir::ElementType output_dtype;
+  mlir::stablehlo::Precision precision;
+};
+
+struct ConvolutionBackwardParameterOutputs {
+  at::Tensor grad_weight;  // UNINITIALIZED_TENSOR_OK
+  at::Tensor grad_bias;    // UNINITIALIZED_TENSOR_OK
+};
+
+// When tracing an FX graph, `grad_output` may have dynamic dimensions, so the
+// op builders validate its shape instead of doing it eagerly.
+absl::Status ValidateConvolutionBackwardGradOut(
+    const ConvolutionBackwardSpec& spec, mlir::MlirOp grad_out,
+    mlir::MlirOp in) {
+  if (!spec.is_compile_fx_graph) {
+    return absl::OkStatus();
+  }
+  return ValidateGradOutputShape(spec.grad_out_sizes, spec.expected_out_dims,
+                                 GetTensorTypeOrDie(grad_out),
+                                 GetTensorTypeOrDie(in));
+}
+
+// Dispatches the op computing the convolution input gradient.
+absl::StatusOr<at::Tensor> ConvolutionBackwardInput(
+    const ConvolutionBackwardSpec& spec, const at::Tensor& grad_output,
+    const at::Tensor& input, const at::Tensor& weight,
+    OpParamCacheKeys param_keys) {
+  // The "gradient" key tells the two ops apart in the compilation cache. The
+  // key also holds the whole `output_mask`, although the input op does not
+  // depend on it.
+  TT_RETURN_IF_ERROR(param_keys.SetParam("gradient", "input"));
+  auto op_builder = [spec](FixedSizeSpan<mlir::MlirOp, 3> inputs)
+      -> absl::StatusOr<mlir::MlirOp> {
+    auto& [grad_out, in, w] = inputs;
+    TT_RETURN_IF_ERROR(ValidateConvolutionBackwardGradOut(spec, grad_out, in));
+    return BuildConvolutionBackwardInput(
+        grad_out, in, w, spec.stride, spec.padding, spec.dilation, spec.groups,
+        spec.transposed, spec.output_dtype, spec.precision);
+  };
+  TT_ASSIGN_OR_RETURN(
+      DeviceBufferRef grad_input_buffer,
+      DispatchOp<3>(std::move(op_builder), {grad_output, input, weight},
+                    {.out_dtype = spec.output_dtype,
+                     .out_dims = input.sizes(),
+                     .op_param_cache_keys = std::move(param_keys)}));
+  return MakeTensor(std::move(grad_input_buffer));
+}
+
+// Dispatches the op computing the convolution weight and bias gradients
+// enabled in `output_mask`.
+absl::StatusOr<ConvolutionBackwardParameterOutputs>
+ConvolutionBackwardParameters(const ConvolutionBackwardSpec& spec,
+                              const at::Tensor& grad_output,
+                              const at::Tensor& input, const at::Tensor& weight,
+                              const std::array<bool, 3> output_mask,
+                              OpParamCacheKeys param_keys) {
+  TT_RETURN_IF_ERROR(param_keys.SetParam("gradient", "parameters"));
+  auto op_builder = [spec, output_mask](FixedSizeSpan<mlir::MlirOp, 3> inputs)
+      -> absl::StatusOr<MlirOpResults<2>> {
+    auto& [grad_out, in, w] = inputs;
+    TT_RETURN_IF_ERROR(ValidateConvolutionBackwardGradOut(spec, grad_out, in));
+
+    mlir::MlirOp grad_w, grad_b;
+    auto make_undefined =
+        [&grad_out,
+         output_dtype = spec.output_dtype]() -> absl::StatusOr<mlir::MlirOp> {
+      return MakeZeroSizedTensor(
+          grad_out.getBuilder(),
+          mlir::getElementType(grad_out.getContext(), output_dtype));
+    };
+
+    if (output_mask[1]) {
+      TT_ASSIGN_OR_RETURN(
+          grad_w,
+          BuildConvolutionBackwardWeight(
+              in, grad_out, w, spec.stride, spec.padding, spec.dilation,
+              spec.groups, spec.transposed, spec.output_dtype, spec.precision));
+    } else {
+      TT_ASSIGN_OR_RETURN(grad_w, make_undefined());
+    }
+
+    if (output_mask[2]) {
+      TT_ASSIGN_OR_RETURN(
+          grad_b, BuildConvolutionBackwardBias(grad_out, spec.output_dtype));
+    } else {
+      TT_ASSIGN_OR_RETURN(grad_b, make_undefined());
+    }
+
+    return MlirOpResults<2>{grad_w, grad_b};
+  };
+
+  const std::array<mlir::ElementType, 2> out_dtypes = {spec.output_dtype,
+                                                       spec.output_dtype};
+  const Dimensions bias_dims = {spec.transposed ? spec.groups * weight.size(1)
+                                                : weight.size(0)};
+  const Dimensions empty_dims = {0};
+  const absl::Span<const int64_t> weight_sizes = weight.sizes();
+  const std::array<absl::Span<const int64_t>, 2> out_dims_list = {
+      output_mask[1] ? weight_sizes : absl::Span<const int64_t>(empty_dims),
+      output_mask[2] ? absl::Span<const int64_t>(bias_dims)
+                     : absl::Span<const int64_t>(empty_dims)};
+
+  TT_ASSIGN_OR_RETURN(
+      (auto [grad_weight_buffer, grad_bias_buffer]),
+      (DispatchOp<3, 2>(
+          std::move(op_builder), {grad_output, input, weight},
+          {.out_dtypes = FixedSizeSpan<const mlir::ElementType, 2>(out_dtypes),
+           .out_dims_list =
+               FixedSizeSpan<const absl::Span<const int64_t>, 2>(out_dims_list),
+           .op_param_cache_keys = std::move(param_keys)})));
+
+  ConvolutionBackwardParameterOutputs outputs;
+  if (output_mask[1]) {
+    outputs.grad_weight = MakeTensor(std::move(grad_weight_buffer));
+  }
+  if (output_mask[2]) {
+    outputs.grad_bias = MakeTensor(std::move(grad_bias_buffer));
+  }
+  return outputs;
+}
+
+// Computes the gradients of `aten::convolution` enabled in `output_mask`, and
+// returns undefined tensors for the disabled ones.
+//
+// The input gradient is dispatched as its own op, apart from the parameter
+// gradients. The outputs of one op share a `DeviceBufferList`, which frees its
+// device memory only when all of them are dead, so a single op would keep the
+// activation-sized input gradient allocated for as long as a parameter's
+// `.grad` lives. The parameter gradients are small, so they share an op.
+absl::StatusOr<std::tuple<at::Tensor, at::Tensor, at::Tensor>>
+ConvolutionBackward(const at::Tensor& grad_output, const at::Tensor& input,
+                    const at::Tensor& weight,
+                    const at::OptionalIntArrayRef bias_sizes,
+                    const at::IntArrayRef stride, const at::IntArrayRef padding,
+                    const at::IntArrayRef dilation, const bool transposed,
+                    const at::IntArrayRef output_padding, const int64_t groups,
+                    const std::array<bool, 3> output_mask,
+                    OpParamCacheKeys param_keys) {
   TT_RETURN_IF_ERROR(ValidateConvolutionInput(input.sizes()));
   const int num_spatial_dims = input.dim() - 2;
   Dimensions expanded_stride = ExpandIfNecessary(stride, num_spatial_dims);
   Dimensions expanded_padding = ExpandIfNecessary(padding, num_spatial_dims);
   Dimensions expanded_dilation = ExpandIfNecessary(dilation, num_spatial_dims);
-  Dimensions expanded_output_padding =
+  const Dimensions expanded_output_padding =
       ExpandIfNecessary(output_padding, num_spatial_dims);
 
-  const auto current_precision = GetAndAddPrecisionTo(param_keys);
+  const mlir::stablehlo::Precision current_precision =
+      GetAndAddPrecisionTo(param_keys);
 
   // A non-empty `bias_dimensions` will trigger a bias dimensions check.
   // This should only be run if we are computing the backwards w.r.t. the
   // bias tensor. Otherwise, do not check it.
-  auto bias_dimensions = (output_mask[2] && bias_sizes.has_value())
-                             ? bias_sizes.value()
-                             : at::IntArrayRef();
+  const at::IntArrayRef bias_dimensions =
+      (output_mask[2] && bias_sizes.has_value()) ? bias_sizes.value()
+                                                 : at::IntArrayRef();
 
   TT_RETURN_IF_ERROR(ValidateConvolutionInputs(
       input, weight, bias_dimensions, expanded_stride, expanded_padding,
@@ -425,7 +569,7 @@ absl::StatusOr<DeviceBufferRefArray<3>> ConvolutionBackward(
       GetOutputDimensions(input, weight, /*bias_opt=*/std::nullopt,
                           expanded_stride, expanded_padding, expanded_dilation,
                           transposed, expanded_output_padding, groups));
-  TT_ASSIGN_OR_RETURN(at::ScalarType promoted_dtype,
+  TT_ASSIGN_OR_RETURN(const at::ScalarType promoted_dtype,
                       GetPromotedTypeBackward(grad_output, input, weight));
   const bool is_compile_fx_graph =
       GetEagerMode() == EagerMode::kInternalCompileFxGraph;
@@ -433,88 +577,40 @@ absl::StatusOr<DeviceBufferRefArray<3>> ConvolutionBackward(
     TT_RETURN_IF_ERROR(
         ValidateGradOutputShape(grad_output.sizes(), expected_out_dims));
   }
-  TT_ASSIGN_OR_RETURN(const auto output_dtype,
+  TT_ASSIGN_OR_RETURN(const mlir::ElementType output_dtype,
                       ConvertTo<mlir::ElementType>(promoted_dtype));
 
-  auto input_sizes = input.sizes();
-  auto weight_sizes = weight.sizes();
-  Dimensions grad_out_sizes = CopyIntVector(grad_output.sizes());
-
-  auto op_builder = [stride = expanded_stride, padding = expanded_padding,
-                     dilation = expanded_dilation, groups, transposed,
-                     output_mask, output_dtype, current_precision,
-                     is_compile_fx_graph,
-                     expected_out_dims = std::move(expected_out_dims),
-                     grad_out_sizes = std::move(grad_out_sizes)](
-                        FixedSizeSpan<mlir::MlirOp, 3> inputs)
-      -> absl::StatusOr<MlirOpResults<3>> {
-    auto& [grad_out, in, w] = inputs;
-    if (is_compile_fx_graph) {
-      TT_RETURN_IF_ERROR(ValidateGradOutputShape(
-          grad_out_sizes, expected_out_dims, GetTensorTypeOrDie(grad_out),
-          GetTensorTypeOrDie(in)));
-    }
-
-    mlir::MlirOp grad_in, grad_w, grad_b;
-
-    auto make_undefined = [&grad_out,
-                           output_dtype]() -> absl::StatusOr<mlir::MlirOp> {
-      return MakeZeroSizedTensor(
-          grad_out.getBuilder(),
-          mlir::getElementType(grad_out.getContext(), output_dtype));
-    };
-
-    if (output_mask[0]) {
-      TT_ASSIGN_OR_RETURN(
-          grad_in, BuildConvolutionBackwardInput(
-                       grad_out, in, w, stride, padding, dilation, groups,
-                       transposed, output_dtype, current_precision));
-    } else {
-      TT_ASSIGN_OR_RETURN(grad_in, make_undefined());
-    }
-
-    if (output_mask[1]) {
-      TT_ASSIGN_OR_RETURN(
-          grad_w, BuildConvolutionBackwardWeight(
-                      in, grad_out, w, stride, padding, dilation, groups,
-                      transposed, output_dtype, current_precision));
-    } else {
-      TT_ASSIGN_OR_RETURN(grad_w, make_undefined());
-    }
-
-    if (output_mask[2]) {
-      TT_ASSIGN_OR_RETURN(grad_b,
-                          BuildConvolutionBackwardBias(grad_out, output_dtype));
-    } else {
-      TT_ASSIGN_OR_RETURN(grad_b, make_undefined());
-    }
-
-    return MlirOpResults<3>{grad_in, grad_w, grad_b};
+  const ConvolutionBackwardSpec spec = {
+      .stride = std::move(expanded_stride),
+      .padding = std::move(expanded_padding),
+      .dilation = std::move(expanded_dilation),
+      .expected_out_dims = std::move(expected_out_dims),
+      .grad_out_sizes = CopyIntVector(grad_output.sizes()),
+      .groups = groups,
+      .transposed = transposed,
+      .is_compile_fx_graph = is_compile_fx_graph,
+      .output_dtype = output_dtype,
+      .precision = current_precision,
   };
 
-  std::array<mlir::ElementType, 3> out_dtypes = {output_dtype, output_dtype,
-                                                 output_dtype};
-  Dimensions bias_dims = {transposed ? groups * weight.size(1)
-                                     : weight.size(0)};
-  Dimensions empty_dims = {0};
+  at::Tensor grad_input;  // UNINITIALIZED_TENSOR_OK
+  if (output_mask[0]) {
+    TT_ASSIGN_OR_RETURN(
+        grad_input, ConvolutionBackwardInput(spec, grad_output, input, weight,
+                                             param_keys.Clone()));
+  }
 
-  std::array<absl::Span<const int64_t>, 3> out_dims_list = {
-      output_mask[0] ? absl::Span<const int64_t>(input_sizes)
-                     : absl::Span<const int64_t>(empty_dims),
-      output_mask[1] ? absl::Span<const int64_t>(weight_sizes)
-                     : absl::Span<const int64_t>(empty_dims),
-      output_mask[2] ? absl::Span<const int64_t>(bias_dims)
-                     : absl::Span<const int64_t>(empty_dims)};
+  ConvolutionBackwardParameterOutputs parameter_outputs;
+  if (output_mask[1] || output_mask[2]) {
+    TT_ASSIGN_OR_RETURN(
+        parameter_outputs,
+        ConvolutionBackwardParameters(spec, grad_output, input, weight,
+                                      output_mask, std::move(param_keys)));
+  }
 
-  TT_ASSIGN_OR_RETURN(
-      auto results,
-      (DispatchOp<3, 3>(
-          std::move(op_builder), {grad_output, input, weight},
-          {.out_dtypes = FixedSizeSpan<const mlir::ElementType, 3>(out_dtypes),
-           .out_dims_list =
-               FixedSizeSpan<const absl::Span<const int64_t>, 3>(out_dims_list),
-           .op_param_cache_keys = std::move(param_keys)})));
-  return results;
+  return std::make_tuple(std::move(grad_input),
+                         std::move(parameter_outputs.grad_weight),
+                         std::move(parameter_outputs.grad_bias));
 }
 
 }  // namespace
@@ -573,17 +669,11 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> AtenConvolutionBackward(
        transposed, output_padding, groups, output_mask),
       {
         TT_ASSIGN_OR_THROW(
-            auto results,
+            auto gradients,
             ConvolutionBackward(grad_output, input, weight, bias_sizes, stride,
                                 padding, dilation, transposed, output_padding,
                                 groups, output_mask, std::move(param_keys)));
-        auto to_tensor =
-            [&](int idx) -> at::Tensor {  // REF_CAPTURE_OK=called locally
-          if (!output_mask[idx]) return at::Tensor();
-          return MakeTensor(std::move(results[idx]));
-        };
-
-        return std::make_tuple(to_tensor(0), to_tensor(1), to_tensor(2));
+        return gradients;
       });
 }
 
