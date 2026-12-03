@@ -2999,6 +2999,30 @@ Please use clone() or contiguous() to copy the tensor before writing""",
       with execution_mode.set_eager_mode(EagerMode.DEFER_AND_FUSE):
         torch.ops.higher_order.scan(gm, [init], [xs], [])
 
+  @et.why_tpu_only(
+      "TPU scan uses an int32 loop counter and rejects static scan dims >"
+      " INT32_MAX."
+  )
+  def test_scan_static_dim_exceeds_int32_max(self):
+    """Tests higher_order.scan rejects a static scan dim exceeding INT32_MAX."""
+
+    class Step(torch.nn.Module):
+
+      def forward(self, carry: torch.Tensor, x: torch.Tensor):
+        return carry + x, carry - x
+
+    device = et.device()
+    gm = torch.fx.symbolic_trace(Step())
+    init = torch.zeros((1,), dtype=torch.int8, device=device)
+    xs = torch.empty((2**31, 1), dtype=torch.int8, device=device)
+    with et.assert_raises_message(
+        NotImplementedError,
+        tpu="""create_scan_op(): expected scan dimension size to be <= 2147483647, got 2147483648""",
+    ):
+      with execution_mode.set_eager_mode(EagerMode.DEFER_AND_FUSE):
+        carry, _ = torch.ops.higher_order.scan(gm, [init], [xs], [])
+        carry.cpu()
+
   @et.why_tpu_only("For testing TPU compile API validation.")
   def test_missing_input_to_build_mlir(self):
     with execution_mode.set_eager_mode(_EagerMode.INTERNAL_DEFER_ALL):
@@ -6197,6 +6221,77 @@ module {
         tpu=tpu_msg,
     ):
       torch.ops.aten.unfold_backward(grad_in, input_sizes, 0, size, step)
+
+  @et.why_tpu_only(
+      "PyTorch CUDA allows cross-device copy_() between CPU and CUDA tensors in"
+      " select_scatter."
+  )
+  def test_select_scatter_mixed_device_errors(self):
+    self_empty_tpu = torch.empty(0, 3, dtype=torch.float32, device=et.device())
+    src_empty_cpu = torch.empty(0, dtype=torch.float32, device="cpu")
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""select_scatter(): expected src to be on tpu, got cpu""",
+    ):
+      torch.select_scatter(self_empty_tpu, src_empty_cpu, dim=1, index=0)
+
+    self_empty_cpu = torch.empty(0, 3, dtype=torch.float32, device="cpu")
+    src_empty_tpu = torch.empty(0, dtype=torch.float32, device=et.device())
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""select_scatter(): expected self to be on tpu, got cpu""",
+    ):
+      torch.select_scatter(self_empty_cpu, src_empty_tpu, dim=1, index=0)
+
+  @et.why_tpu_only(
+      "PyTorch CUDA allows cross-device copy_() between CPU and CUDA tensors in"
+      " slice_scatter."
+  )
+  def test_slice_scatter_mixed_device_errors(self):
+    self_tpu = torch.zeros(4, 3, dtype=torch.float32, device=et.device())
+    src_empty_slice_cpu = torch.zeros(0, 3, dtype=torch.float32, device="cpu")
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""slice_scatter(): expected src to be on tpu, got cpu""",
+    ):
+      torch.slice_scatter(
+          self_tpu, src_empty_slice_cpu, dim=0, start=2, end=2, step=1
+      )
+
+    self_empty_cpu = torch.zeros(0, 3, dtype=torch.float32, device="cpu")
+    src_empty_tpu = torch.zeros(0, 2, dtype=torch.float32, device=et.device())
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""slice_scatter(): expected self to be on tpu, got cpu""",
+    ):
+      torch.slice_scatter(
+          self_empty_cpu, src_empty_tpu, dim=1, start=0, end=2, step=1
+      )
+
+  @et.why_tpu_only("Bounded dynamism is TPU-specific.")
+  def test_slice_scatter_dynamic_src_strided_unsupported(self):
+    with execution_mode.set_eager_mode(EagerMode.DEFER_AND_FUSE):
+      self_tpu = torch.zeros(10, 3, dtype=torch.float32, device=et.device())
+      src_tpu = torch.ones(4, 3, dtype=torch.float32, device=et.device())
+      dynamism.mark_dynamic(src_tpu, 0, 2, 8)
+      with et.assert_raises_message(
+          NotImplementedError,
+          tpu="""slice_scatter(): dynamic slice dimension 0 with step > 1 is not supported""",
+      ):
+        torch.slice_scatter(
+            self_tpu, src_tpu, dim=0, start=0, end=8, step=2
+        ).cpu()
+
+      self_dyn = torch.zeros(10, 3, dtype=torch.float32, device=et.device())
+      src_static = torch.ones(2, 3, dtype=torch.float32, device=et.device())
+      dynamism.mark_dynamic(self_dyn, 0, 6, 12)
+      with et.assert_raises_message(
+          NotImplementedError,
+          tpu="""slice_scatter(): dynamic slice dimension 0 with negative start and step > 1 is not supported""",
+      ):
+        torch.slice_scatter(
+            self_dyn, src_static, dim=0, start=-4, end=None, step=2
+        ).cpu()
 
 
 class PyBindErrorUtilsErrorsTest(et.TpuOnlyErrorTestBase):

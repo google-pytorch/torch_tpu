@@ -243,7 +243,7 @@ csrc/ops/scaled_dot_product_attention/scaled_dot_product_attention_aten_kernels.
 csrc/ops/scaled_dot_product_attention/scaled_dot_product_attention_shlo.cc: {total: 5, infeasible: 0}
 csrc/ops/scaled_dot_product_attention/util.cc: {total: 3, infeasible: 3}
 csrc/ops/scaled_mm/scaled_mm_aten_kernels.cc: {total: 21, infeasible: 0}
-csrc/ops/scan_builder.cc: {total: 8, infeasible: 8}
+csrc/ops/scan_builder.cc: {total: 9, infeasible: 8}
 csrc/ops/scatter/scatter.cc: {total: 1, infeasible: 1}
 csrc/ops/scatter/scatter_aten_kernels.cc: {total: 8, infeasible: 0}
 csrc/ops/searchsorted_aten_kernels.cc: {total: 10, infeasible: 0}
@@ -254,7 +254,7 @@ csrc/ops/shrink/shrink_aten_kernels.cc: {total: 4, infeasible: 0}
 csrc/ops/sigmoid/sigmoid_aten_kernels.cc: {total: 3, infeasible: 0}
 csrc/ops/silu/silu_aten_kernels.cc: {total: 3, infeasible: 0}
 csrc/ops/slice_backward/slice_backward_aten_kernels.cc: {total: 6, infeasible: 0}
-csrc/ops/slice_scatter/slice_scatter_aten_kernels.cc: {total: 7, infeasible: 0}
+csrc/ops/slice_scatter/slice_scatter_aten_kernels.cc: {total: 9, infeasible: 0}
 csrc/ops/softmax/_masked_softmax_aten_kernels.cc: {total: 11, infeasible: 0}
 csrc/ops/softmax/softmax.cc: {total: 2, infeasible: 2}
 csrc/ops/softmax/softmax_aten_kernels.cc: {total: 3, infeasible: 0}
