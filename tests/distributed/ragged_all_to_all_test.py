@@ -77,6 +77,63 @@ def run_ragged_all_to_all_test() -> None:
   utils.assert_close(result.cpu(), expected)
 
 
+def run_ragged_all_to_all_fresh_output_test() -> None:
+  """Tests ragged_all_to_all into a fresh on-device zeros output.
+
+  The operand is produced by ops still pending when the collective is called,
+  and the output is a fresh `torch.zeros(..., device="tpu")`, so neither is
+  materialized beforehand. The output's zero fill must not overwrite the slices
+  received from peers.
+  """
+  rank, world_size = dist.get_rank(), dist.get_world_size()
+  rows, hidden_dim, pad = 64, 256, 8
+
+  input_offsets = torch.tensor(
+      [dst * rows for dst in range(world_size)], dtype=torch.int32
+  ).tpu()
+  send_sizes = torch.tensor([rows] * world_size, dtype=torch.int32).tpu()
+  output_offsets = torch.tensor(
+      [rank * rows] * world_size, dtype=torch.int32
+  ).tpu()
+  recv_sizes = torch.tensor([rows] * world_size, dtype=torch.int32).tpu()
+
+  # Rows sent from rank `src` to rank `dst` hold `src * world_size + dst + 1`.
+  expected = torch.zeros((world_size * rows + pad, hidden_dim))
+  for src in range(world_size):
+    expected[src * rows : (src + 1) * rows] = src * world_size + rank + 1
+
+  for _ in range(3):
+    operand = (
+        torch.cat([
+            torch.full(
+                (rows, hidden_dim),
+                rank * world_size + dst,
+                dtype=torch.float32,
+                device="tpu",
+            )
+            for dst in range(world_size)
+        ])
+        + 1
+    )
+    output = torch.zeros(
+        (world_size * rows + pad, hidden_dim),
+        dtype=torch.float32,
+        device="tpu",
+    )
+
+    result = torch.tpu.ops.ragged_all_to_all(
+        operand,
+        output,
+        input_offsets,
+        send_sizes,
+        output_offsets,
+        recv_sizes,
+        dist.group.WORLD.group_name,
+    )
+
+    utils.assert_close(result.cpu(), expected)
+
+
 def run_ragged_all_to_all_uneven_test() -> None:
   """Tests the lower-level torch.tpu.ops.ragged_all_to_all custom call with uneven splits.
 
@@ -885,6 +942,10 @@ class RaggedAllToAllTest(continuous_test_utils.TpuMultiProcContinuousTest):
   def test_ragged_all_to_all(self):
     """Tests symmetric 1-element ragged all-to-all resulting in a distributed transpose."""
     run_ragged_all_to_all_test()
+
+  def test_ragged_all_to_all_fresh_output(self):
+    """Tests a fresh on-device zeros output with pending operand producers."""
+    run_ragged_all_to_all_fresh_output_test()
 
   def test_ragged_all_to_all_uneven(self):
     """Tests ragged all-to-all custom call with non-uniform slice sizes and manual offsets."""
