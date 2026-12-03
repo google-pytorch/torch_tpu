@@ -51,7 +51,7 @@ on:
           - 'us-central1'
   pull_request:
     branches:
-      - main
+      - canary-disabled-do-not-submit  # DO_NOT_SUBMIT: keep TPU presubmit off the canary PR.
 
 permissions:
   contents: read

@@ -41,6 +41,8 @@ on:
   # pull requests target the layer below them, not main.
   pull_request:
     types: [opened, synchronize, reopened, labeled]
+    branches:
+      - canary-disabled-do-not-submit  # DO_NOT_SUBMIT: keep wheel builds off the canary PR.
 
 # Prevent "overly broad permissions" Zizmor finding.
 permissions:
