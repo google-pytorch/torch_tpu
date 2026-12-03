@@ -164,6 +164,139 @@ class _BarrierOperandCounts(_python_dispatch.TorchDispatchMode):
     return func(*args, **(kwargs or {}))
 
 
+def _assert_backward_frees_grad_input(
+    test_case: TorchTpuVsCpuTestBase,
+    x_shape: Sequence[int],
+    param_shapes: Sequence[Sequence[int]],
+    fn: Callable[..., torch.Tensor],
+) -> None:
+  """Asserts that the gradient of `x` is freed while the parameters' are alive.
+
+  The outputs of an op are freed together, when all of them are dead. So the
+  backward of `fn` must not compute the gradient of `x` in the same op as the
+  gradients of the parameters, which usually outlive it.
+
+  Args:
+    test_case: The running test.
+    x_shape: The shape of `x`, whose gradient must be much larger than an
+      allocator page.
+    param_shapes: The shapes of the parameters, whose gradients must be much
+      smaller than the gradient of `x`.
+    fn: Computes the output from `x` and the parameters.
+  """
+  for eager_mode in (
+      execution_mode.EagerMode.DEFER_NEVER,
+      execution_mode.EagerMode.DEFER_AND_FUSE,
+  ):
+    with (
+        test_case.subTest(eager_mode=eager_mode),
+        execution_mode.set_eager_mode(eager_mode),
+    ):
+      x = torch.ones(*x_shape, device="tpu", requires_grad=True)
+      params = [
+          torch.ones(*shape, device="tpu", requires_grad=True)
+          for shape in param_shapes
+      ]
+      fn(x, *params).square().sum().backward()
+      torch.accelerator.synchronize()
+      gc.collect()
+      mem_with_all_grads = torch.accelerator.memory_allocated()
+      x.grad = None
+      torch.accelerator.synchronize()
+      gc.collect()
+      mem_with_param_grads = torch.accelerator.memory_allocated()
+      # Dropping `x.grad` releases its buffer while the parameter gradients are
+      # still alive.
+      test_case.assertGreaterEqual(
+          mem_with_all_grads - mem_with_param_grads, x.nbytes // 2
+      )
+      for param in params:
+        param.grad = None
+      torch.accelerator.synchronize()
+      gc.collect()
+      freed = mem_with_param_grads - torch.accelerator.memory_allocated()
+      # Dropping the parameter gradients must not be what releases the gradient
+      # of `x`. Allow for allocator page alignment.
+      test_case.assertLess(freed, x.nbytes // 8)
+
+  with execution_mode.set_eager_mode(execution_mode.EagerMode.DEFER_AND_FUSE):
+    # The first iteration warms up the compilation caches and the allocator.
+    for iteration in ("warm-up", "measured"):
+      x = torch.ones(*x_shape, device="tpu", requires_grad=True)
+      params = [
+          torch.ones(*shape, device="tpu", requires_grad=True)
+          for shape in param_shapes
+      ]
+      torch.accelerator.synchronize()
+      gc.collect()
+      mem_before_backward = torch.accelerator.memory_allocated()
+      fn(x, *params).square().sum().backward()
+      # Dropped before the deferred gradient of `x` is materialized.
+      x.grad = None
+      torch.accelerator.synchronize()
+      gc.collect()
+      held = torch.accelerator.memory_allocated() - mem_before_backward
+      grad_input_nbytes = x.nbytes
+      for param in params:
+        param.grad = None
+      del x, params
+      torch.accelerator.synchronize()
+      gc.collect()
+      if iteration == "measured":
+        # Only the parameter gradients are alive, so the gradient of `x` must
+        # not be allocated. Allow for allocator page alignment.
+        test_case.assertLess(held, grad_input_nbytes // 8)
+
+
+def _assert_backward_of_each_requires_grad_subset(
+    test_case: TorchTpuVsCpuTestBase,
+    x_shape: Sequence[int],
+    param_shapes: Sequence[Sequence[int]],
+    fn: Callable[..., torch.Tensor],
+) -> None:
+  """Compares the gradients of `fn` with CPU for each subset of its arguments.
+
+  Autograd requests only the gradients of the arguments that require grad.
+
+  Args:
+    test_case: The running test.
+    x_shape: The shape of `x`, the first argument of `fn`.
+    param_shapes: The shapes of the other arguments of `fn`.
+    fn: Computes the output from `x` and the parameters.
+  """
+  golden_args = [torch.randn(x_shape)]
+  golden_args += [torch.randn(shape) for shape in param_shapes]
+  golden_grad_output = torch.randn_like(fn(*golden_args))
+  for requires_grad, eager_mode in itertools.product(
+      itertools.product([True, False], repeat=len(golden_args)),
+      (
+          execution_mode.EagerMode.DEFER_NEVER,
+          execution_mode.EagerMode.DEFER_AND_FUSE,
+      ),
+  ):
+    if not any(requires_grad):
+      continue
+
+    def grads_fn(device, requires_grad=requires_grad):
+      args = [
+          golden_arg.to(device, copy=True).requires_grad_(arg_requires_grad)
+          for golden_arg, arg_requires_grad in zip(
+              golden_args, requires_grad, strict=True
+          )
+      ]
+      fn(*args).backward(golden_grad_output.to(device))
+      return tuple(arg.grad for arg in args if arg.requires_grad)
+
+    with (
+        test_case.subTest(requires_grad=requires_grad, eager_mode=eager_mode),
+        execution_mode.set_eager_mode(eager_mode),
+        # Computes matmuls and convolutions in full float32 precision, to
+        # compare with CPU tightly.
+        torch.tpu.precision(torch.tpu.Precision.HIGHEST),
+    ):
+      test_case.assert_close_tpu_vs_cpu(grads_fn, rtol=1e-3, atol=1e-3)
+
+
 class OpsUnitTest(TorchTpuVsCpuTestBase):
   """Tests for ops using custom values.
 
@@ -24456,6 +24589,35 @@ class OpsGradUnitTest(TorchTpuVsCpuTestBase):
         self.assertEqual(actual.shape, (0,))
         utils.assert_close(actual=actual, expected=expected)
 
+  def test_layer_norm_backward_frees_grad_input(self):
+    # `x` and its gradient are 32 MiB each, the gradients of the weight and the
+    # bias are 4 KiB each.
+    _assert_backward_frees_grad_input(
+        self,
+        (8192, 1024),
+        ((1024,), (1024,)),
+        lambda x, w, b: torch.nn.functional.layer_norm(x, (1024,), w, b),
+    )
+
+  @parameterized.named_parameters(
+      (
+          "with_weight",
+          ((16,), (16,)),
+          lambda x, w, b: torch.nn.functional.layer_norm(x, (16,), w, b),
+      ),
+      (
+          "without_weight",
+          ((16,),),
+          lambda x, b: torch.nn.functional.layer_norm(x, (16,), None, b),
+      ),
+  )
+  def test_layer_norm_backward_of_each_requires_grad_subset(
+      self, param_shapes, fn
+  ):
+    _assert_backward_of_each_requires_grad_subset(
+        self, (6, 16), param_shapes, fn
+    )
+
   def test_layer_norm_backward(self):
     def fn(device):
       c, h, w = 2, 2, 4
@@ -31720,67 +31882,21 @@ class OpsGradUnitTest(TorchTpuVsCpuTestBase):
             else:
               self.assertTrue(tpu_grad is None or not tpu_grad.defined())
 
-  def test_linear_backward_frees_grad_input_before_grad_weight(self):
-    for eager_mode in (
-        execution_mode.EagerMode.DEFER_NEVER,
-        execution_mode.EagerMode.DEFER_AND_FUSE,
-    ):
-      with (
-          self.subTest(eager_mode=eager_mode),
-          execution_mode.set_eager_mode(eager_mode),
-      ):
-        # `x` and its gradient are 32 MiB each, the gradients of `w` and `b`
-        # are 64 KiB and 64 bytes.
-        x = torch.ones(8192, 1024, device="tpu", requires_grad=True)
-        w = torch.ones(16, 1024, device="tpu", requires_grad=True)
-        b = torch.ones(16, device="tpu", requires_grad=True)
-        torch.nn.functional.linear(x, w, b).sum().backward()
-        torch.accelerator.synchronize()
-        gc.collect()
-        mem_with_all_grads = torch.accelerator.memory_allocated()
-        x.grad = None
-        torch.accelerator.synchronize()
-        gc.collect()
-        mem_with_param_grads = torch.accelerator.memory_allocated()
-        # Dropping `x.grad` releases its buffer while `w.grad` and `b.grad` are
-        # still alive.
-        self.assertGreaterEqual(
-            mem_with_all_grads - mem_with_param_grads, x.nbytes // 2
-        )
-        w.grad = None
-        b.grad = None
-        torch.accelerator.synchronize()
-        gc.collect()
-        freed = mem_with_param_grads - torch.accelerator.memory_allocated()
-        # Dropping the parameter gradients must not be what releases the
-        # gradient of `x`. Allow for allocator page alignment.
-        self.assertLess(freed, x.nbytes // 8)
+  def test_linear_backward_frees_grad_input(self):
+    # `x` and its gradient are 32 MiB each, the gradients of the weight and the
+    # bias are 64 KiB and 64 bytes.
+    _assert_backward_frees_grad_input(
+        self, (8192, 1024), ((16, 1024), (16,)), torch.nn.functional.linear
+    )
 
-  def test_linear_backward_does_not_hold_unmaterialized_grad_input(self):
-    with execution_mode.set_eager_mode(execution_mode.EagerMode.DEFER_AND_FUSE):
-      # The first iteration warms up the compilation caches and the allocator.
-      for iteration in ("warm-up", "measured"):
-        x = torch.ones(8192, 1024, device="tpu", requires_grad=True)
-        w = torch.ones(16, 1024, device="tpu", requires_grad=True)
-        b = torch.ones(16, device="tpu", requires_grad=True)
-        torch.accelerator.synchronize()
-        gc.collect()
-        mem_before_backward = torch.accelerator.memory_allocated()
-        torch.nn.functional.linear(x, w, b).sum().backward()
-        # Dropped before the deferred gradient of `x` is materialized.
-        x.grad = None
-        torch.accelerator.synchronize()
-        gc.collect()
-        held = torch.accelerator.memory_allocated() - mem_before_backward
-        w.grad = None
-        b.grad = None
-        del x, w, b
-        torch.accelerator.synchronize()
-        gc.collect()
-        if iteration == "measured":
-          # Only `w.grad` and `b.grad` are alive, so the 32 MiB gradient of `x`
-          # must not be allocated. Allow for allocator page alignment.
-          self.assertLess(held, 4 * 1024 * 1024)
+  @parameterized.named_parameters(
+      ("with_bias", ((3, 16), (3,))),
+      ("without_bias", ((3, 16),)),
+  )
+  def test_linear_backward_of_each_requires_grad_subset(self, param_shapes):
+    _assert_backward_of_each_requires_grad_subset(
+        self, (6, 16), param_shapes, torch.nn.functional.linear
+    )
 
   def test_materialize_non_leaf_tensor_does_not_warn(self):
     """Verifies copying a non-leaf tensor with requires_grad does not warn."""
