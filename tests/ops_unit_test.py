@@ -1708,7 +1708,11 @@ class OpsUnitTest(TorchTpuVsCpuTestBase):
     utils.assert_close(out.cpu(), want_out, rtol=1e-4, atol=0.0)
     utils.assert_close(grad.cpu(), want_grad, rtol=1e-4, atol=0.0)
 
-  @parameterized.parameters(torch.bfloat16, torch.float16, torch.float32)
+  @parameterized.named_parameters(
+      ("bfloat16", torch.bfloat16),
+      ("float16", torch.float16),
+      ("float32", torch.float32),
+  )
   def test_gelu_tanh_lowering(self, dtype):
     """Tests which form tanh gelu lowers to, and its accuracy, per dtype.
 
@@ -1748,8 +1752,12 @@ class OpsUnitTest(TorchTpuVsCpuTestBase):
       # error there (up to about 2e-4) is still below bf16's rounding step
       # near 1 (2**-8).
       atol = 5e-4
-    utils.assert_close(out.cpu(), want_out, rtol=rtol, atol=atol)
-    utils.assert_close(grad.cpu(), want_grad, rtol=rtol, atol=atol)
+    self.assert_close(
+        golden_result=want_out, torch_tpu_result=out, rtol=rtol, atol=atol
+    )
+    self.assert_close(
+        golden_result=want_grad, torch_tpu_result=grad, rtol=rtol, atol=atol
+    )
 
   @parameterized.parameters(torch.bfloat16, torch.float16)
   def test_gelu_and_erfc_low_precision_accuracy(self, dtype):
