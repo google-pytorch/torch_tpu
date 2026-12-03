@@ -193,7 +193,7 @@ csrc/ops/logcumsumexp/logcumsumexp_aten_kernels.cc: {total: 2, infeasible: 0}
 csrc/ops/logit/logit_aten_kernels.cc: {total: 4, infeasible: 0}
 csrc/ops/lstm/lstm_aten_kernels.cc: {total: 26, infeasible: 3}
 csrc/ops/masked_fill/masked_fill_aten_kernels.cc: {total: 4, infeasible: 0}
-csrc/ops/masked_scatter/masked_scatter_aten_kernels.cc: {total: 4, infeasible: 0}
+csrc/ops/masked_scatter/masked_scatter_aten_kernels.cc: {total: 5, infeasible: 0}
 csrc/ops/masked_select/masked_select_aten_kernels.cc: {total: 3, infeasible: 0}
 csrc/ops/min_max/min_max_aten_kernels.cc: {total: 9, infeasible: 0}
 csrc/ops/mm/mm_aten_kernels.cc: {total: 10, infeasible: 4}
