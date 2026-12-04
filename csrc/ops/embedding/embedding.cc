@@ -405,6 +405,8 @@ absl::StatusOr<mlir::MlirOp> BuildMaxBagBackward(
     mlir::MlirBuilder& builder, mlir::MlirOp acc_grad, mlir::MlirOp max_indices,
     int64_t num_indices, int64_t emb_dim, mlir::MlirOp zeros_float,
     mlir::Type acc_elem_type, mlir::Type i64_type) {
+  TT_ASSIGN_OR_RETURN(max_indices,
+                      CastIfNeeded(max_indices, mlir::ElementType::I64));
   auto gi_init = mlir::stablehlo::Constant(
       builder,
       mlir::DenseElementsAttr::get(
@@ -546,6 +548,11 @@ absl::StatusOr<MlirOpResults<4>> BuildEmbeddingBagShlo(
   if (include_last_offset) batch_size -= 1;
 
   mlir::Type i64_type = builder.getOpBuilder().getI64Type();
+  const bool use_i32_idx =
+      GetTensorTypeOrDie(indices).getElementType().isSignlessInteger(32) &&
+      GetTensorTypeOrDie(offsets).getElementType().isSignlessInteger(32);
+  const mlir::ElementType idx_elem_type =
+      use_i32_idx ? mlir::ElementType::I32 : mlir::ElementType::I64;
   bool needs_upcast = weight_elem_type.isF16() || weight_elem_type.isBF16();
   mlir::Type acc_elem_type =
       needs_upcast ? builder.getOpBuilder().getF32Type() : weight_elem_type;
@@ -564,6 +571,28 @@ absl::StatusOr<MlirOpResults<4>> BuildEmbeddingBagShlo(
       mlir::DenseElementsAttr::get(
           mlir::RankedTensorType::get({batch_size, emb_dim}, acc_elem_type),
           builder.getOpBuilder().getZeroAttr(acc_elem_type)));
+  if (num_indices == 0) {
+    const mlir::Type idx_type =
+        use_i32_idx ? builder.getOpBuilder().getI32Type() : i64_type;
+    auto empty_idx = mlir::stablehlo::Constant(
+        builder, mlir::DenseElementsAttr::get(
+                     mlir::RankedTensorType::get({0}, idx_type),
+                     builder.getOpBuilder().getZeroAttr(idx_type)));
+    auto empty_bag_size = mlir::stablehlo::Constant(
+        builder, mlir::DenseElementsAttr::get(
+                     mlir::RankedTensorType::get({batch_size}, idx_type),
+                     builder.getOpBuilder().getZeroAttr(idx_type)));
+    mlir::RankedTensorType empty_max_indices_type =
+        (mode == 2)
+            ? mlir::RankedTensorType::get({batch_size, emb_dim}, idx_type)
+            : mlir::RankedTensorType::get({batch_size}, idx_type);
+    auto empty_max_indices = mlir::stablehlo::Constant(
+        builder, mlir::DenseElementsAttr::get(
+                     empty_max_indices_type,
+                     builder.getOpBuilder().getZeroAttr(idx_type)));
+    return MlirOpResults<4>(
+        {output_init, empty_idx, empty_bag_size, empty_max_indices});
+  }
   auto bag_size_init = mlir::stablehlo::Constant(
       builder, mlir::DenseElementsAttr::get(
                    mlir::RankedTensorType::get({batch_size}, i64_type),
@@ -575,14 +604,6 @@ absl::StatusOr<MlirOpResults<4>> BuildEmbeddingBagShlo(
       builder,
       mlir::DenseElementsAttr::get(
           max_indices_type, builder.getOpBuilder().getZeroAttr(i64_type)));
-  if (num_indices == 0) {
-    auto empty_idx = mlir::stablehlo::Constant(
-        builder, mlir::DenseElementsAttr::get(
-                     mlir::RankedTensorType::get({0}, i64_type),
-                     builder.getOpBuilder().getZeroAttr(i64_type)));
-    return MlirOpResults<4>(
-        {output_init, empty_idx, bag_size_init, max_indices_init});
-  }
   TT_ASSIGN_OR_RETURN(
       mlir::MlirOp gathered,
       BuildEmbeddingGather(builder, acc_weight, flattened_indices));
@@ -655,6 +676,10 @@ absl::StatusOr<MlirOpResults<4>> BuildEmbeddingBagShlo(
   if (needs_upcast) {
     output = mlir::stablehlo::ConvertElementType(output, weight_elem_type);
   }
+  TT_ASSIGN_OR_RETURN(offset2bag, CastIfNeeded(offset2bag, idx_elem_type));
+  TT_ASSIGN_OR_RETURN(final_bag_size,
+                      CastIfNeeded(final_bag_size, idx_elem_type));
+  TT_ASSIGN_OR_RETURN(max_indices, CastIfNeeded(max_indices, idx_elem_type));
   return MlirOpResults<4>({output, offset2bag, final_bag_size, max_indices});
 }
 

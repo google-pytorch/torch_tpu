@@ -384,8 +384,13 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> AtenEmbeddingBag(
 
         TT_ASSIGN_OR_THROW(auto weight_dtype,
                            ConvertTo<mlir::ElementType>(weight.scalar_type()));
-        TT_ASSIGN_OR_THROW(auto i64_dtype,
-                           ConvertTo<mlir::ElementType>(at::kLong));
+        // Valid index/offset dtypes are int32 and int64; promote them to match
+        // PyTorch (int32 iff both are int32, otherwise int64).
+        const mlir::ElementType idx_dtype =
+            (indices.scalar_type() == at::kInt &&
+             offsets.scalar_type() == at::kInt)
+                ? mlir::ElementType::I32
+                : mlir::ElementType::I64;
 
         int64_t batch_size = offsets.numel();
         if (include_last_offset) {
@@ -419,8 +424,8 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> AtenEmbeddingBag(
         std::vector<at::Tensor> inputs = {weight, indices, offsets};
         if (has_psw) inputs.push_back(*psw);
 
-        std::array<mlir::ElementType, 4> out_dtypes = {weight_dtype, i64_dtype,
-                                                       i64_dtype, i64_dtype};
+        std::array<mlir::ElementType, 4> out_dtypes = {weight_dtype, idx_dtype,
+                                                       idx_dtype, idx_dtype};
         Dimensions d0 = {batch_size, emb_dim};
         Dimensions d1 = {indices.numel()};
         Dimensions d2 = {batch_size};

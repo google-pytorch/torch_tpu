@@ -16021,6 +16021,340 @@ class OpsUnitTest(TorchTpuVsCpuTestBase):
 
     self.assert_close_tpu_vs_cpu(test_fn)
 
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="int32_int32",
+          indices_dtype=torch.int32,
+          offsets_dtype=torch.int32,
+          expected_aux_dtype=torch.int32,
+      ),
+      dict(
+          testcase_name="int32_int64",
+          indices_dtype=torch.int32,
+          offsets_dtype=torch.int64,
+          expected_aux_dtype=torch.int64,
+      ),
+      dict(
+          testcase_name="int64_int32",
+          indices_dtype=torch.int64,
+          offsets_dtype=torch.int32,
+          expected_aux_dtype=torch.int64,
+      ),
+      dict(
+          testcase_name="int64_int64",
+          indices_dtype=torch.int64,
+          offsets_dtype=torch.int64,
+          expected_aux_dtype=torch.int64,
+      ),
+  )
+  def test_embedding_bag_aux_dtypes(
+      self,
+      indices_dtype: torch.dtype,
+      offsets_dtype: torch.dtype,
+      expected_aux_dtype: torch.dtype,
+  ) -> None:
+    """Tests auxiliary tensor dtypes for _embedding_bag variants."""
+    weight = torch.tensor(
+        [
+            [1.0, 2.0, 3.0],
+            [4.0, 5.0, 6.0],
+            [7.0, 8.0, 9.0],
+            [-1.0, 0.5, 2.5],
+            [3.5, -2.0, 1.0],
+        ],
+        dtype=torch.float32,
+    )
+    cases = [
+        ("nonempty", [1, 2, 0], [0, 2], False),
+        ("include_last_offset", [1, 2, 0], [0, 2, 3], True),
+        ("empty_indices", [], [0, 0], False),
+    ]
+    ops = [
+        ("embedding_bag", torch.ops.aten._embedding_bag),
+        ("forward_only", torch.ops.aten._embedding_bag_forward_only),
+    ]
+    for op_name, op in ops:
+      for case_name, index_values, offset_values, include_last in cases:
+        for mode in (0, 1, 2):
+          with self.subTest(op=op_name, case=case_name, mode=mode):
+            indices_cpu = torch.tensor(index_values, dtype=indices_dtype)
+            offsets_cpu = torch.tensor(offset_values, dtype=offsets_dtype)
+            output_cpu, offset2bag_cpu, bag_size_cpu, max_indices_cpu = op(
+                weight,
+                indices_cpu,
+                offsets_cpu,
+                mode=mode,
+                include_last_offset=include_last,
+            )
+            output_tpu, offset2bag_tpu, bag_size_tpu, max_indices_tpu = op(
+                weight.to("tpu"),
+                indices_cpu.to("tpu"),
+                offsets_cpu.to("tpu"),
+                mode=mode,
+                include_last_offset=include_last,
+            )
+            offset2bag_tpu_cpu = offset2bag_tpu.cpu()
+            bag_size_tpu_cpu = bag_size_tpu.cpu()
+            max_indices_tpu_cpu = max_indices_tpu.cpu()
+            expected_dtypes = (
+                expected_aux_dtype,
+                expected_aux_dtype,
+                expected_aux_dtype,
+            )
+            self.assertEqual(
+                (
+                    offset2bag_cpu.dtype,
+                    bag_size_cpu.dtype,
+                    max_indices_cpu.dtype,
+                ),
+                expected_dtypes,
+            )
+            self.assertEqual(
+                (
+                    offset2bag_tpu.dtype,
+                    bag_size_tpu.dtype,
+                    max_indices_tpu.dtype,
+                ),
+                expected_dtypes,
+            )
+            self.assertEqual(
+                (
+                    offset2bag_tpu_cpu.dtype,
+                    bag_size_tpu_cpu.dtype,
+                    max_indices_tpu_cpu.dtype,
+                ),
+                expected_dtypes,
+            )
+            self.assert_close(
+                golden_result=output_cpu, torch_tpu_result=output_tpu.cpu()
+            )
+            if not index_values or mode in (1, 2):
+              self.assert_close(
+                  golden_result=offset2bag_cpu,
+                  torch_tpu_result=offset2bag_tpu_cpu,
+              )
+              self.assert_close(
+                  golden_result=bag_size_cpu,
+                  torch_tpu_result=bag_size_tpu_cpu,
+              )
+            if mode == 2:
+              self.assertEqual(max_indices_tpu_cpu.shape, max_indices_cpu.shape)
+
+  @parameterized.named_parameters(
+      dict(testcase_name="sum_1d", mode="sum", is_2d=False),
+      dict(testcase_name="mean_1d", mode="mean", is_2d=False),
+      dict(testcase_name="max_1d", mode="max", is_2d=False),
+      dict(testcase_name="sum_2d", mode="sum", is_2d=True),
+      dict(testcase_name="mean_2d", mode="mean", is_2d=True),
+      dict(testcase_name="max_2d", mode="max", is_2d=True),
+  )
+  def test_embedding_bag_int32_forward_and_backward(
+      self, mode: str, is_2d: bool
+  ) -> None:
+    """Tests F.embedding_bag fwd/bwd with int32 indices and offsets."""
+    weight_init = torch.tensor(
+        [
+            [1.0, 2.0, -0.5],
+            [0.5, -1.5, 3.0],
+            [2.0, 0.0, 1.5],
+            [-2.0, 4.0, 0.25],
+            [0.75, 1.25, -3.0],
+        ],
+        dtype=torch.float32,
+    )
+    grad_out = torch.tensor(
+        [[0.5, -1.0, 2.0], [1.5, 0.25, -0.75]], dtype=torch.float32
+    )
+
+    if is_2d:
+      dtype_pairs = [(torch.int32, None)]
+      include_last_options = [False]
+    else:
+      dtype_pairs = [
+          (torch.int32, torch.int32),
+          (torch.int32, torch.int64),
+          (torch.int64, torch.int32),
+      ]
+      include_last_options = [False, True]
+
+    for indices_dtype, offsets_dtype in dtype_pairs:
+      for include_last in include_last_options:
+        for pad_idx in (None, 0):
+          with self.subTest(
+              indices_dtype=indices_dtype,
+              offsets_dtype=offsets_dtype,
+              include_last=include_last,
+              pad_idx=pad_idx,
+          ):
+
+            def test_fn(
+                device,
+                indices_dtype=indices_dtype,
+                offsets_dtype=offsets_dtype,
+                include_last=include_last,
+                pad_idx=pad_idx,
+            ):
+              weight = weight_init.to(device).detach().requires_grad_(True)
+              if is_2d:
+                indices = torch.tensor(
+                    [[1, 2, 0], [3, 4, 1]], dtype=indices_dtype, device=device
+                )
+                offsets = None
+              else:
+                indices = torch.tensor(
+                    [1, 2, 0, 3, 4], dtype=indices_dtype, device=device
+                )
+                offset_values = [0, 3, 5] if include_last else [0, 3]
+                offsets = torch.tensor(
+                    offset_values, dtype=offsets_dtype, device=device
+                )
+              out = torch.nn.functional.embedding_bag(
+                  indices,
+                  weight,
+                  offsets,
+                  mode=mode,
+                  include_last_offset=include_last,
+                  padding_idx=pad_idx,
+              )
+              out.backward(grad_out.to(device))
+              return out, weight.grad
+
+            self.assert_close_tpu_vs_cpu(test_fn)
+
+    if not is_2d:
+      grad_out_3bags = torch.tensor(
+          [[0.5, -1.0, 2.0], [1.5, 0.25, -0.75], [-0.5, 2.0, 1.0]],
+          dtype=torch.float32,
+      )
+      with self.subTest(case="empty_bag"):
+
+        def test_empty_bag(device):
+          weight = weight_init.to(device).detach().requires_grad_(True)
+          indices = torch.tensor([1, 2, 3, 4], dtype=torch.int32, device=device)
+          offsets = torch.tensor([0, 0, 2], dtype=torch.int32, device=device)
+          out = torch.nn.functional.embedding_bag(
+              indices, weight, offsets, mode=mode
+          )
+          out.backward(grad_out_3bags.to(device))
+          return out, weight.grad
+
+        self.assert_close_tpu_vs_cpu(test_empty_bag)
+
+      with self.subTest(case="empty_indices"):
+
+        def test_empty_indices(device):
+          weight = weight_init.to(device).detach().requires_grad_(True)
+          indices = torch.tensor([], dtype=torch.int32, device=device)
+          offsets = torch.tensor([0, 0], dtype=torch.int32, device=device)
+          out = torch.nn.functional.embedding_bag(
+              indices, weight, offsets, mode=mode
+          )
+          out.backward(grad_out.to(device))
+          return out, weight.grad
+
+        self.assert_close_tpu_vs_cpu(test_empty_indices)
+
+      if mode in ("sum", "mean"):
+        with self.subTest(case="scale_grad_by_freq"):
+          indices_cpu = torch.tensor([1, 2, 1, 3, 1], dtype=torch.int32)
+          offsets_cpu = torch.tensor([0, 3], dtype=torch.int32)
+
+          # PyTorch CPU dense backward before the fix for pytorch/pytorch#190063
+          # scales mixed-count indices by the wrong frequency. Derive the golden
+          # gradient from unscaled CPU backward divided by true index frequency.
+          weight_cpu = weight_init.detach().clone().requires_grad_(True)
+          out_cpu = torch.nn.functional.embedding_bag(
+              indices_cpu,
+              weight_cpu,
+              offsets_cpu,
+              mode=mode,
+              scale_grad_by_freq=False,
+          )
+          out_cpu.backward(grad_out)
+          counts = (
+              torch.bincount(
+                  indices_cpu.to(torch.int64), minlength=weight_init.shape[0]
+              )
+              .clamp(min=1)
+              .unsqueeze(1)
+              .to(weight_init.dtype)
+          )
+          expected_grad = weight_cpu.grad / counts
+
+          weight_tpu = weight_init.to("tpu").detach().requires_grad_(True)
+          out_tpu = torch.nn.functional.embedding_bag(
+              indices_cpu.to("tpu"),
+              weight_tpu,
+              offsets_cpu.to("tpu"),
+              mode=mode,
+              scale_grad_by_freq=True,
+          )
+          out_tpu.backward(grad_out.to("tpu"))
+          self.assert_close(
+              golden_result=out_cpu, torch_tpu_result=out_tpu.cpu()
+          )
+          self.assert_close(
+              golden_result=expected_grad,
+              torch_tpu_result=weight_tpu.grad.cpu(),
+          )
+
+      if mode == "sum":
+        with self.subTest(case="per_sample_weights"):
+          sample_weights = torch.tensor(
+              [0.5, 1.5, 2.0, 0.25, 1.25], dtype=torch.float32
+          )
+
+          def test_per_sample_weights(device):
+            weight = weight_init.to(device).detach().requires_grad_(True)
+            indices = torch.tensor(
+                [1, 2, 0, 3, 4], dtype=torch.int32, device=device
+            )
+            offsets = torch.tensor([0, 3], dtype=torch.int32, device=device)
+            out = torch.nn.functional.embedding_bag(
+                indices,
+                weight,
+                offsets,
+                mode="sum",
+                per_sample_weights=sample_weights.to(device),
+            )
+            out.backward(grad_out.to(device))
+            return out, weight.grad
+
+          self.assert_close_tpu_vs_cpu(test_per_sample_weights)
+
+  @parameterized.named_parameters(
+      dict(testcase_name="sum", mode="sum"),
+      dict(testcase_name="mean", mode="mean"),
+  )
+  def test_embedding_bag_int32_sparse_backward(self, mode: str) -> None:
+    """Tests sparse F.embedding_bag fwd/bwd with int32 indices and offsets."""
+    weight_init = torch.tensor(
+        [
+            [1.0, 2.0, -0.5],
+            [0.5, -1.5, 3.0],
+            [2.0, 0.0, 1.5],
+            [-2.0, 4.0, 0.25],
+            [0.75, 1.25, -3.0],
+        ],
+        dtype=torch.float32,
+    )
+    grad_out = torch.tensor(
+        [[0.5, -1.0, 2.0], [1.5, 0.25, -0.75]], dtype=torch.float32
+    )
+
+    def test_fn(device):
+      weight = weight_init.to(device).detach().requires_grad_(True)
+      indices = torch.tensor([1, 2, 0, 3, 4], dtype=torch.int32, device=device)
+      offsets = torch.tensor([0, 3], dtype=torch.int32, device=device)
+      out = torch.nn.functional.embedding_bag(
+          indices, weight, offsets, mode=mode, sparse=True, padding_idx=0
+      )
+      out.backward(grad_out.to(device))
+      self.assertTrue(weight.grad.is_sparse)
+      return out, weight.grad.to_dense()
+
+    self.assert_close_tpu_vs_cpu(test_fn)
+
   def test_embedding_bag_empty_bag(self):
     """Tests that empty bags are handled correctly in _embedding_bag."""
     weight = torch.randn(5, 2).to(torch.device("tpu"))
