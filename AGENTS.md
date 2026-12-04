@@ -67,6 +67,11 @@ several times more code than a task needs. Treat size as a cost:
     detail).
 *   **Delete, don't keep**: Remove code that your change makes dead, and add no
     compatibility shims for code that never shipped.
+*   **Budget before coding**: For a non-trivial change, first write down the
+    smallest plan that solves it: the files and functions to touch, any new
+    file, flag, or type, and an estimate of the changed non-test lines. If the
+    finished diff exceeds about twice the estimate, cut it back to the plan, or
+    say in your summary what forced the extra size.
 *   **Smaller wins ties**: Rules that ask for tests, checks, or comments ask for
     what the change needs, never more. When unsure whether a test or comment is
     needed, leave it out and mention it in your summary. Keep validation where
