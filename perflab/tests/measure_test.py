@@ -2011,12 +2011,62 @@ class MeasurePostWarmupXprofTest(_XprofTestCase):
       result = measure_lib._post_warmup_run(
           step, ops, name="test_cuda_event_time_xprof_flag", enable_xprof=True
       )
-    # Event timing replaces the post-warmup XProf session.
+    # Event timing replaces the post-warmup XProf session when the backend does
+    # not prefer XProf (e.g. CUDA).
     self.assertEmpty(xprof.created)
     self.assertEqual(step.calls, 5)
     self.assertAlmostEqual(
         result.average_post_warmup_device_time_seconds, 0.015
     )
+
+  def test_post_warmup_prefers_xprof_over_event_device_time_when_enabled(self):
+    class _TpuLikeOps(_EventTimingOps):
+
+      def prefers_xprof_device_time(self) -> bool:
+        return True
+
+      def get_device_time_from_xspace(self, xspace, expected_steps=None):
+        return device_utils.get_total_device_time_from_xspace(
+            xspace, expected_steps=expected_steps
+        )
+
+    xspace = fakes.make_xspace(
+        {"/device:TPU:0": [20 * _ONE_MS_IN_PS, 20 * _ONE_MS_IN_PS]}
+    )
+    xprof = self.install_xprof(
+        fakes.FakeXprofSessionFactory(session_id="tpu_xprof_id", xspace=xspace)
+    )
+    step, ops = fakes.CountingStep(), _TpuLikeOps([0.999, 0.999])
+    with flagsaver.flagsaver(post_warmup_steps=3, xprof_steps=2):
+      result = measure_lib._post_warmup_run(
+          step, ops, name="test_tpu_xprof_precedence", enable_xprof=True
+      )
+    self.assertLen(xprof.started, 1)
+    self.assertEqual(
+        result.post_warmup_run_session_xprof_url,
+        "http://xprof/?session_id=tpu_xprof_id",
+    )
+    self.assertAlmostEqual(result.average_post_warmup_device_time_seconds, 0.02)
+    self.assertEqual(step.calls, 5)
+
+  def test_post_warmup_uses_event_device_time_for_tpu_when_xprof_disabled(self):
+    class _TpuLikeOps(_EventTimingOps):
+
+      def prefers_xprof_device_time(self) -> bool:
+        return True
+
+    xprof = self.install_xprof(fakes.FakeXprofSessionFactory())
+    step, ops = fakes.CountingStep(), _TpuLikeOps([0.012, 0.018])
+    with flagsaver.flagsaver(post_warmup_steps=3, xprof_steps=2):
+      result = measure_lib._post_warmup_run(
+          step, ops, name="test_tpu_oss_event_time", enable_xprof=False
+      )
+    self.assertEmpty(xprof.created)
+    self.assertIsNone(result.post_warmup_run_session_xprof_url)
+    self.assertAlmostEqual(
+        result.average_post_warmup_device_time_seconds, 0.015
+    )
+    self.assertEqual(step.calls, 5)
 
   def test_e2e_wall_time_excludes_event_device_time_profiling(self):
     clock = fakes.FakeClock()
