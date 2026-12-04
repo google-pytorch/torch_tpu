@@ -595,10 +595,10 @@ jobs:
       # at the workflow level (for its optional `post_pr_comment` feature), so
       # GitHub Actions requires caller jobs to grant it.
       pull-requests: write
-    uses: google-ml-infra/bap/.github/workflows/run-benchmarks.yaml@7daf410ba0c937136fd041687ab767779be30913 # main
+    uses: google-ml-infra/bap/.github/workflows/run-benchmarks.yaml@2d9c9f79db77f1896526008e8a30e181fa39ab6d # main
     with:
       registry_file: "perflab/benchmark_registry.pbtxt"
-      bap_ref: "7daf410ba0c937136fd041687ab767779be30913"
+      bap_ref: "2d9c9f79db77f1896526008e8a30e181fa39ab6d"
       runner: "linux-x86-n4-16"
       benchmark_filter: ${{ needs.resolve.outputs.benchmark_filter }}
       environment_filter: ${{ needs.resolve.outputs.environment_filter }}

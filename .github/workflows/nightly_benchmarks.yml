@@ -83,10 +83,10 @@ jobs:
     permissions:
       contents: read
       pull-requests: write
-    uses: google-ml-infra/bap/.github/workflows/run-benchmarks.yaml@df45de4a2390d7510af1e9d747f47cd6f6b9bb94 # main
+    uses: google-ml-infra/bap/.github/workflows/run-benchmarks.yaml@2d9c9f79db77f1896526008e8a30e181fa39ab6d # main
     with:
       registry_file: "perflab/benchmark_registry.pbtxt"
-      bap_ref: "df45de4a2390d7510af1e9d747f47cd6f6b9bb94"
+      bap_ref: "2d9c9f79db77f1896526008e8a30e181fa39ab6d"
       # The 4-hourly lane runs only the torch_* benchmarks (the model shards
       # and the distributed benchmarks), not the layer shards. The filter
       # selects benchmarks whose names start with torch_.
@@ -123,10 +123,10 @@ jobs:
     permissions:
       contents: read
       pull-requests: write
-    uses: google-ml-infra/bap/.github/workflows/run-benchmarks.yaml@df45de4a2390d7510af1e9d747f47cd6f6b9bb94 # main
+    uses: google-ml-infra/bap/.github/workflows/run-benchmarks.yaml@2d9c9f79db77f1896526008e8a30e181fa39ab6d # main
     with:
       registry_file: "perflab/benchmark_registry.pbtxt"
-      bap_ref: "df45de4a2390d7510af1e9d747f47cd6f6b9bb94"
+      bap_ref: "2d9c9f79db77f1896526008e8a30e181fa39ab6d"
       benchmark_filter: ${{ inputs.benchmark_filter }}
       environment_filter: ${{ inputs.environment_filter || 'gpu-b200' }}
       # experiment_ref is pinned to a commit SHA, so BAP would otherwise record
