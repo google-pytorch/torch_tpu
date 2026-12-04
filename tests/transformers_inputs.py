@@ -118,6 +118,7 @@ _VISION_LANGUAGE_MODEL_TYPES = (
 
 _VIDEO_MODEL_TYPES: frozenset[str] = frozenset({
     # go/keep-sorted start
+    "pe_video",
     "timesformer",
     "videomae",
     "videomt",
@@ -1558,27 +1559,94 @@ def _build_seggpt_vision_inputs(
   )
 
 
-def _build_qwen3_vision_inputs(
-    ctx: InputContext, input_kwargs: MutableMapping[str, Any]
+_PATCHIFIED_HIDDEN_STATES_VISION_TYPES = (
+    # go/keep-sorted start
+    "cohere_compass_vision",
+    "exaone4_5_vision",
+    "glm4v_moe_vision",
+    "glm4v_vision",
+    "glm5_next_vision",
+    "glm_ocr_vision",
+    "qwen2_5_vl_vision",
+    # go/keep-sorted end
+)
+
+_PATCHIFIED_PIXEL_VALUES_VISION_TYPES = (
+    # go/keep-sorted start
+    "cosmos3_edge_vision",
+    "glm_image_vision",
+    "hunyuan_vl_vision",
+    "kimi_k25_vision",
+    "lfm3_vl_vision",
+    "minimax_m3_vl_vision",
+    "muse_glimmer_vision",
+    "video_llama_3_vision",
+    # go/keep-sorted end
+)
+
+
+def _build_patchified_vision_inputs(
+    ctx: InputContext,
+    input_kwargs: MutableMapping[str, Any],
+    *,
+    input_key: str = "hidden_states",
 ) -> None:
+  """Builds flattened patch tensor and grid_thw for standalone vision models."""
   image_size = parse_image_size(ctx.config)
   num_channels = get_num_channels(ctx.config)
   patch_size = _cfg_int(ctx.config, "patch_size", default=14)
-  temporal_patch_size = _cfg_int(ctx.config, "temporal_patch_size", default=2)
-  grid_h = image_size // patch_size
-  grid_w = image_size // patch_size
+  if input_key == "hidden_states" or any(
+      k in ctx.type_str
+      for k in (
+          "lfm3_vl_vision",
+          "minimax_m3_vl_vision",
+          "muse_glimmer_vision",
+      )
+  ):
+    default_temporal_patch_size = 2
+  else:
+    default_temporal_patch_size = 1
+  temporal_patch_size = _cfg_int(
+      ctx.config,
+      "temporal_patch_size",
+      "patch_temporal",
+      default=default_temporal_patch_size,
+  )
+  merge_size = _cfg_int(
+      ctx.config, "spatial_merge_size", "merge_size", default=2
+  )
+  grid_h = max(
+      merge_size, (image_size // patch_size // merge_size) * merge_size
+  )
+  grid_w = max(
+      merge_size, (image_size // patch_size // merge_size) * merge_size
+  )
   num_patches = grid_h * grid_w
   in_channels = _cfg_int(ctx.config, "in_channels", default=num_channels)
-  input_kwargs["hidden_states"] = ctx.randn(
-      ctx.batch_size * num_patches,
-      in_channels * temporal_patch_size * patch_size * patch_size,
-  )
+  if "kimi_k25_vision" in ctx.type_str:
+    patches = ctx.randn(
+        ctx.batch_size * num_patches,
+        in_channels,
+        patch_size,
+        patch_size,
+    )
+  else:
+    patches = ctx.randn(
+        ctx.batch_size * num_patches,
+        in_channels * temporal_patch_size * patch_size * patch_size,
+    )
+  input_kwargs[input_key] = patches
   input_kwargs["grid_thw"] = torch.tensor(
       [[1, grid_h, grid_w]] * ctx.batch_size,
       device=ctx.device,
       dtype=torch.long,
   )
-  input_kwargs.pop("pixel_values", None)
+  if "video_llama_3_vision" in ctx.type_str:
+    input_kwargs["merge_sizes"] = torch.tensor(
+        [merge_size] * ctx.batch_size, device=ctx.device, dtype=torch.long
+    )
+  if input_key == "hidden_states":
+    input_kwargs.pop("pixel_values", None)
 
 
 def _build_mllama_vision_inputs(
@@ -1686,8 +1754,24 @@ _VISION_EXTRA_BUILDERS: tuple[tuple[_Matcher, _Builder], ...] = (
     (_type_contains("seggpt"), _build_seggpt_vision_inputs),
     (_type_contains("mllama"), _build_mllama_vision_inputs),
     (
-        lambda ctx: "qwen3" in ctx.type_str and "vision" in ctx.type_str,
-        _build_qwen3_vision_inputs,
+        lambda ctx: (
+            ("qwen3" in ctx.type_str and "vision" in ctx.type_str)
+            or any(
+                k in ctx.type_str
+                for k in _PATCHIFIED_HIDDEN_STATES_VISION_TYPES
+            )
+        ),
+        lambda ctx, kw: _build_patchified_vision_inputs(
+            ctx, kw, input_key="hidden_states"
+        ),
+    ),
+    (
+        lambda ctx: any(
+            k in ctx.type_str for k in _PATCHIFIED_PIXEL_VALUES_VISION_TYPES
+        ),
+        lambda ctx, kw: _build_patchified_vision_inputs(
+            ctx, kw, input_key="pixel_values"
+        ),
     ),
     (_type_contains("videomae"), _build_videomae_vision_inputs),
     (_type_contains("vitpose"), _build_vitpose_vision_inputs),
@@ -1775,13 +1859,36 @@ def _build_vision_inputs(
     num_frames = _cfg_int(
         ctx.config, "vision_config.num_frames", "num_frames", default=8
     )
-    dummy_video = ctx.randn(ctx.batch_size, num_frames, num_channels, h, w)
-    input_kwargs["pixel_values"] = dummy_video
-    if "vjepa2" in ctx.type_str:
+    if "pe_video" in ctx.type_str:
+      raw_timm_img_size = _cfg_lookup(
+          ctx.config,
+          "vision_config.model_args.img_size",
+          "video_config.vision_config.model_args.img_size",
+          "vision_config.image_size",
+      )
+      if isinstance(raw_timm_img_size, (list, tuple)) and raw_timm_img_size:
+        timm_img_size = safe_int(raw_timm_img_size[0], default=h, min_val=1)
+      else:
+        timm_img_size = safe_int(raw_timm_img_size, default=h, min_val=1)
+      dummy_video = ctx.randn(
+          ctx.batch_size, num_frames, num_channels, timm_img_size, timm_img_size
+      )
       input_kwargs["pixel_values_videos"] = dummy_video
-    elif "videomt" in ctx.type_str or "videoprism" in ctx.type_str:
-      input_kwargs["pixel_values_videos"] = dummy_video
-      input_kwargs.pop("pixel_values", None)
+      if ctx.model_type == "pe_video":
+        vocab_size = _cfg_int(
+            ctx.config, "text_config.vocab_size", "vocab_size", default=32000
+        )
+        input_kwargs.update(
+            _build_text_tokens(ctx, seq_len=8, vocab_size=vocab_size)
+        )
+    else:
+      dummy_video = ctx.randn(ctx.batch_size, num_frames, num_channels, h, w)
+      input_kwargs["pixel_values"] = dummy_video
+      if "vjepa2" in ctx.type_str:
+        input_kwargs["pixel_values_videos"] = dummy_video
+      elif "videomt" in ctx.type_str or "videoprism" in ctx.type_str:
+        input_kwargs["pixel_values_videos"] = dummy_video
+        input_kwargs.pop("pixel_values", None)
   elif any(k in ctx.type_str for k in _STEREO_PAIR_MODEL_TYPES):
     input_kwargs["pixel_values"] = ctx.randn(
         ctx.batch_size, 2, num_channels, h, w
@@ -2371,6 +2478,40 @@ def _build_qwen_omni_audio_encoder_inputs(
   )
 
 
+def _build_standalone_audio_encoder_inputs(
+    ctx: InputContext, input_kwargs: MutableMapping[str, Any]
+) -> None:
+  """Builds input_features (and optional mask) for standalone audio encoders."""
+  if "fun_asr_nano_encoder" in ctx.type_str:
+    input_dim = _cfg_int(ctx.config, "input_size", "hidden_size", default=560)
+    seq_len = 16
+    input_kwargs["input_features"] = ctx.randn(
+        ctx.batch_size, seq_len, input_dim
+    )
+    input_kwargs["input_features_mask"] = ctx.ones(
+        (ctx.batch_size, seq_len), dtype=torch.long
+    )
+    return
+
+  num_mel = _cfg_int(ctx.config, "num_mel_bins", "feature_size", default=128)
+  if "qwen3_asr_encoder" in ctx.type_str:
+    n_window = _cfg_int(ctx.config, "n_window", default=50)
+    frames = n_window * 2
+    input_kwargs["input_features"] = ctx.randn(ctx.batch_size, num_mel, frames)
+    input_kwargs["input_features_mask"] = ctx.ones(
+        (ctx.batch_size, frames), dtype=torch.long
+    )
+    return
+
+  max_positions = _cfg_int(ctx.config, "max_source_positions", default=1500)
+  frames = max_positions * 2
+  input_kwargs["input_features"] = ctx.randn(ctx.batch_size, num_mel, frames)
+  if "audioflamingo3_encoder" in ctx.type_str:
+    input_kwargs["input_features_mask"] = ctx.ones(
+        (ctx.batch_size, frames), dtype=torch.long
+    )
+
+
 _AUDIO_EXTRA_BUILDERS: tuple[tuple[_Matcher, _Builder], ...] = (
     (_model_type_contains("whisper"), _build_whisper_audio_inputs),
     (_model_type_contains("clap"), _build_clap_audio_inputs),
@@ -2393,17 +2534,34 @@ _AUDIO_EXTRA_BUILDERS: tuple[tuple[_Matcher, _Builder], ...] = (
     ),
     (
         _type_contains(
-            "w2v-bert",
-            "wav2vec2-bert",
-            "lasr_ctc",
-            "parakeet",
-            "nemotron",
-            "gemma4_audio",
-            "gemma4audio",
-            "qwen2_audio",
-            "qwen2-audio",
-            "qwen2audio",
-            "qwen2a",
+            "audioflamingo3_encoder",
+            "fun_asr_nano_encoder",
+            "glmasr_encoder",
+            "qwen3_asr_encoder",
+            "voxtral_encoder",
+        ),
+        _build_standalone_audio_encoder_inputs,
+    ),
+    (
+        lambda ctx: (
+            "nemo_speechlm" not in ctx.type_str
+            and any(
+                k in ctx.type_str
+                for k in (
+                    "w2v-bert",
+                    "wav2vec2-bert",
+                    "lasr_ctc",
+                    "lasr_encoder",
+                    "parakeet",
+                    "nemotron",
+                    "gemma4_audio",
+                    "gemma4audio",
+                    "qwen2_audio",
+                    "qwen2-audio",
+                    "qwen2audio",
+                    "qwen2a",
+                )
+            )
         ),
         _build_w2v_bert_audio_inputs,
     ),
@@ -2419,21 +2577,29 @@ _AUDIO_EXTRA_BUILDERS: tuple[tuple[_Matcher, _Builder], ...] = (
     ),
     (_type_contains("moshi"), _build_moshi_audio_inputs),
     (
-        _type_contains(
-            "glmasr",
-            "glm_asr",
-            "glm-asr",
-            "qwen3_asr",
-            "qwen3-asr",
-            "qwen3asr",
-            "vibevoice_asr",
-            "vibevoice-asr",
-            "vibevoiceasr",
+        lambda ctx: (
+            any(
+                k in ctx.type_str
+                for k in (
+                    "fun_asr_nano",
+                    "glmasr",
+                    "glm_asr",
+                    "glm-asr",
+                    "nemo_speechlm",
+                    "qwen3_asr",
+                    "qwen3-asr",
+                    "qwen3asr",
+                    "vibevoice_asr",
+                    "vibevoice-asr",
+                    "vibevoiceasr",
+                )
+            )
+            or ctx.model_type in {"omniasr", "vibevoice"}
         ),
         _build_glmasr_audio_inputs,
     ),
     (
-        _type_contains("cohere_asr", "cohere-asr"),
+        _type_contains("canary", "cohere_asr", "cohere-asr"),
         _build_cohere_asr_audio_inputs,
     ),
     (
@@ -3098,6 +3264,10 @@ def _build_multimodal_inputs(ctx: InputContext) -> dict[str, Any]:
       elif "llava_next" in ctx.model_type:
         input_kwargs["pixel_values"] = ctx.randn(
             batch_size, 3, num_channels, image_size, image_size
+        )
+      elif "instructblipvideo" in ctx.model_type:
+        input_kwargs["pixel_values"] = ctx.randn(
+            batch_size, 4, num_channels, image_size, image_size
         )
       elif "tvp" in ctx.type_str:
         input_kwargs["pixel_values"] = ctx.randn(

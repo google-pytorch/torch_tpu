@@ -117,6 +117,143 @@ class MultimodalInputsTest(seed_test_utils.RepeatableTest):
     self.assertEqual(int((inputs["input_ids"] == 120120).sum()), 2 * 58)
     self.assertEqual(int(inputs["mm_token_type_ids"].sum()), 2 * 58)
 
+  def test_patchified_vision_encoders(self):
+    glm_inputs = transformers_inputs.generate_transformers_inputs(
+        {
+            "model_type": "glm4v_vision",
+            "image_size": 224,
+            "patch_size": 14,
+            "temporal_patch_size": 2,
+            "in_channels": 3,
+        },
+        "vision",
+    )
+    self.assertIn("hidden_states", glm_inputs)
+    self.assertNotIn("pixel_values", glm_inputs)
+    self.assertEqual(glm_inputs["hidden_states"].shape, (256, 3 * 2 * 14 * 14))
+    self.assertEqual(glm_inputs["grid_thw"].tolist(), [[1, 16, 16]])
+
+    muse_inputs = transformers_inputs.generate_transformers_inputs(
+        {
+            "model_type": "muse_glimmer_vision",
+            "image_size": 224,
+            "patch_size": 14,
+            "patch_temporal": 1,
+        },
+        "vision",
+    )
+    self.assertEqual(muse_inputs["pixel_values"].shape, (256, 3 * 14 * 14))
+    self.assertEqual(muse_inputs["grid_thw"].tolist(), [[1, 16, 16]])
+
+    lfm3_inputs = transformers_inputs.generate_transformers_inputs(
+        {"model_type": "lfm3_vl_vision", "image_size": 224, "patch_size": 14},
+        "vision",
+    )
+    self.assertEqual(lfm3_inputs["pixel_values"].shape, (256, 3 * 2 * 14 * 14))
+
+    kimi_inputs = transformers_inputs.generate_transformers_inputs(
+        {"model_type": "kimi_k25_vision", "image_size": 224, "patch_size": 14},
+        "vision",
+    )
+    self.assertEqual(kimi_inputs["pixel_values"].shape, (256, 3, 14, 14))
+    self.assertEqual(kimi_inputs["grid_thw"].tolist(), [[1, 16, 16]])
+
+    vllama_inputs = transformers_inputs.generate_transformers_inputs(
+        {
+            "model_type": "video_llama_3_vision",
+            "image_size": 224,
+            "patch_size": 14,
+            "merge_size": 2,
+        },
+        "vision",
+    )
+    self.assertEqual(vllama_inputs["pixel_values"].shape, (256, 3 * 14 * 14))
+    self.assertEqual(vllama_inputs["merge_sizes"].tolist(), [2])
+
+  def test_standalone_audio_encoders(self):
+    fun_inputs = transformers_inputs.generate_transformers_inputs(
+        {"model_type": "fun_asr_nano_encoder", "hidden_size": 32}, "audio"
+    )
+    self.assertEqual(fun_inputs["input_features"].shape, (1, 16, 32))
+    self.assertEqual(fun_inputs["input_features_mask"].shape, (1, 16))
+
+    qwen_inputs = transformers_inputs.generate_transformers_inputs(
+        {"model_type": "qwen3_asr_encoder", "num_mel_bins": 128, "n_window": 4},
+        "audio",
+    )
+    self.assertEqual(qwen_inputs["input_features"].shape, (1, 128, 8))
+    self.assertEqual(qwen_inputs["input_features_mask"].shape, (1, 8))
+
+    vox_inputs = transformers_inputs.generate_transformers_inputs(
+        {
+            "model_type": "voxtral_encoder",
+            "num_mel_bins": 128,
+            "max_source_positions": 16,
+        },
+        "audio",
+    )
+    self.assertEqual(vox_inputs["input_features"].shape, (1, 128, 32))
+
+    af3_inputs = transformers_inputs.generate_transformers_inputs(
+        {
+            "model_type": "audioflamingo3_encoder",
+            "num_mel_bins": 128,
+            "max_source_positions": 16,
+        },
+        "audio",
+    )
+    self.assertEqual(af3_inputs["input_features"].shape, (1, 128, 32))
+    self.assertEqual(af3_inputs["input_features_mask"].shape, (1, 32))
+
+    glm_inputs = transformers_inputs.generate_transformers_inputs(
+        {
+            "model_type": "glmasr_encoder",
+            "num_mel_bins": 128,
+            "max_source_positions": 16,
+        },
+        "audio",
+    )
+    self.assertEqual(glm_inputs["input_features"].shape, (1, 128, 32))
+    self.assertNotIn("input_ids", glm_inputs)
+
+    lasr_inputs = transformers_inputs.generate_transformers_inputs(
+        {"model_type": "lasr_encoder", "num_mel_bins": 80},
+        "audio",
+    )
+    self.assertEqual(lasr_inputs["input_features"].shape[-1], 80)
+
+  def test_multimodal_asr_and_video_inputs(self):
+    for model_type in ("fun_asr_nano", "nemo_speechlm", "omniasr", "vibevoice"):
+      with self.subTest(model_type=model_type):
+        inputs = transformers_inputs.generate_transformers_inputs(
+            {"model_type": model_type, "vocab_size": 1000}, "audio"
+        )
+        self.assertIn("input_ids", inputs)
+        self.assertIn("attention_mask", inputs)
+
+    canary_inputs = transformers_inputs.generate_transformers_inputs(
+        {"model_type": "canary", "num_mel_bins": 128}, "audio"
+    )
+    self.assertIn("input_features", canary_inputs)
+    self.assertIn("decoder_input_ids", canary_inputs)
+
+    pe_inputs = transformers_inputs.generate_transformers_inputs(
+        {"model_type": "pe_video_encoder", "image_size": 32, "num_frames": 4},
+        "vision",
+    )
+    self.assertEqual(pe_inputs["pixel_values_videos"].shape, (1, 4, 3, 32, 32))
+    self.assertNotIn("pixel_values", pe_inputs)
+
+    blip_video_inputs = transformers_inputs.generate_transformers_inputs(
+        {
+            "model_type": "instructblipvideo",
+            "vision_config": {"image_size": 32},
+            "text_config": {"vocab_size": 1000},
+        },
+        "multimodal",
+    )
+    self.assertEqual(blip_video_inputs["pixel_values"].shape, (1, 4, 3, 32, 32))
+
 
 if __name__ == "__main__":
   absltest.main()
