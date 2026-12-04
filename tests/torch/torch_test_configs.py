@@ -25,6 +25,7 @@ import unittest
 import torch
 from torch.testing._internal.opinfo import core as opinfo_core
 from torch_tpu._internal.utils import hardware
+from torch_tpu._internal.utils import utils
 
 # Decorators applied to OpInfo-based tests, i.e. tests parametrized by `@ops`,
 # for TPU.
@@ -90,6 +91,7 @@ _FLOAT8_E5M3FNU_DTYPES: Final[Sequence[torch.dtype]] = (
 _T = TypeVar("_T")
 
 _TPU_SPEC: Final = hardware.get_tpu_spec()
+_LIBTPU_VERSION: Final = utils.libtpu_version()
 
 
 def _if_tpu_v7(v7_value: _T, other_value: _T) -> _T:
@@ -117,6 +119,15 @@ def _if_oss(oss_value: _T, internal_value: _T) -> _T:
   """
   return oss_value  # copybara:comment(oss-only)
   # copybara:uncomment return internal_value
+
+
+def _if_libtpu_lt(
+    version: tuple[int, ...], lt_value: _T, other_value: _T
+) -> _T:
+  """Returns `lt_value` when OSS `libtpu` is older than `version`."""
+  if _LIBTPU_VERSION is not None and _LIBTPU_VERSION < version:
+    return lt_value
+  return other_value
 
 
 _MethodExclusion: TypeAlias = str | Mapping[str, Sequence[torch.dtype]]
@@ -574,35 +585,46 @@ TEST_EXCLUSIONS: Final[_TestExclusions] = {
             "test_broaderrors_indexing",
             "test_trivial_fancy_out_of_bounds",
         ],
-        "TestIndexingDevice": [
-            "test_advancedindex",
-            "test_bool_indices",
-            "test_byte_mask",
-            "test_byte_mask_accumulate",
-            "test_byte_tensor_assignment",
-            "test_empty_ndim_index",
-            "test_gather_take_along_dim_cross_device",
-            "test_index_add_excluded_dtypes",
-            "test_index_add_smem_stage_alignment_regression",
-            "test_index_copy",
-            "test_index_copy_deterministic",
-            "test_index_copy_scalars",
-            "test_index_fill",
-            "test_index_put_accumulate_large_tensor",
-            "test_index_put_deterministic_with_optional_tensors",
+        "TestIndexingDevice": {
+            "test_advancedindex": "*",
+            "test_bool_indices": "*",
+            "test_byte_mask": "*",
+            "test_byte_mask_accumulate": "*",
+            "test_byte_tensor_assignment": "*",
+            "test_empty_ndim_index": "*",
+            "test_gather_take_along_dim_cross_device": "*",
+            "test_index_add_excluded_dtypes": "*",
+            "test_index_add_smem_stage_alignment_regression": "*",
+            "test_index_copy": "*",
+            "test_index_copy_deterministic": "*",
+            "test_index_copy_scalars": "*",
+            "test_index_fill": "*",
+            "test_index_put_accumulate_large_tensor": "*",
+            "test_index_put_deterministic_with_optional_tensors": "*",
             # TODO(https://github.com/pytorch/pytorch/issues/205534): remove
             # once the upstream test uses a float32 reference.
-            *_if_tpu_v7(["test_index_put_large_indices"], []),
-            "test_index_put_src_datatype",
-            "test_index_reduce",
-            "test_index_select",
-            "test_multi_dimensional_bool_mask",
-            "test_multi_dimensional_bool_mask_assignment",
-            "test_multiple_bool_indices",
-            "test_multiple_byte_mask",
-            "test_setitem_uint64_above_int64_max",
-            "test_take_along_dim",
-        ],
+            **_if_tpu_v7({"test_index_put_large_indices": "*"}, {}),
+            "test_index_put_src_datatype": "*",
+            "test_index_reduce": "*",
+            "test_index_select": "*",
+            # Passes on Google3 HEAD libtpu; fails on OSS libtpu==0.0.50 on
+            # strided complex128 gather (`src[:, 3][idx]`).
+            **_if_libtpu_lt(
+                (0, 0, 52),
+                {
+                    "test_index_single_dim_element_gather": {
+                        "dtypes": [torch.complex128]
+                    }
+                },
+                {},
+            ),
+            "test_multi_dimensional_bool_mask": "*",
+            "test_multi_dimensional_bool_mask_assignment": "*",
+            "test_multiple_bool_indices": "*",
+            "test_multiple_byte_mask": "*",
+            "test_setitem_uint64_above_int64_max": "*",
+            "test_take_along_dim": "*",
+        },
     },
     "test_legacy_vmap": {
         "TestVmapBatchedGradientLegacyDevice": [
