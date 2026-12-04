@@ -1254,6 +1254,7 @@ torch_tpu_cc_test(
         ":device_buffer_utils",
         ":eager_mode",
         ":events_queue",
+        ":host_allocator",
         ":materialize",
         ":split_traversal",
         ":structured_log_buffer",

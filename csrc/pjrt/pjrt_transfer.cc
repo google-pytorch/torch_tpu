@@ -247,17 +247,33 @@ absl::StatusOr<DeviceBufferRef> HostToDeviceTransfer::RunAfter(
                         DeviceBufferList::CreatePendingTransfer(
                             expected_shape, device_index, stream_id));
 
+    // Retain any pinned host storage synchronously before returning so it
+    // cannot be freed while waiting on `wait_for`.
+    xla::Promise<void> pre_start_hold;
+    if (impl_->host_pinned_ptr != nullptr) {
+      auto [promise, future] = xla::MakePromise<void>();
+      if (HoldPinnedPointerUntil(impl_->host_pinned_ptr, future)) {
+        pre_start_hold = std::move(promise);
+      }
+    }
+
     // Create a callback that will start the transfer and populate the
     // DeviceBufferList when the wait condition is met.
     joined_wait_for.OnReady(
         [device_buffer_list = device_buffer_ref_->device_buffer_list(),
-         impl = std::move(impl_)](absl::Status status) mutable {
+         impl = std::move(impl_), pre_start_hold = std::move(pre_start_hold)](
+            absl::Status status) mutable {
           if (!status.ok()) {
             ABSL_LOG(WARNING)
                 << "futures that a pending transfer was waiting on "
                    "failed; continuing with transfer anyway";
           }
           auto buffer_or = StartTransfer(std::move(impl));
+          if (pre_start_hold) {
+            // StartTransfer either registered its own hold on
+            // buffer->GetReadyFuture() or failed; release the pre-start hold.
+            pre_start_hold.Set(absl::OkStatus());
+          }
           if (!buffer_or.ok()) {
             device_buffer_list->SetAsError(buffer_or.status());
             return;
