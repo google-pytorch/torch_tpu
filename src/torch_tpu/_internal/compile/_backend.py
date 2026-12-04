@@ -65,6 +65,7 @@ from torch_tpu._internal.compile import compiler
 from torch_tpu._internal.compile import split_compiler
 from torch_tpu._internal.compile.debug import TpuCompileDebug
 from torch_tpu._internal.compile.dynamic import dynamic_compiler
+from torch_tpu._internal.device import _device_ops_backend
 from torch_tpu._internal.distributed import device_mesh
 from torch_tpu._internal.distributed import process_group_utils
 from torch_tpu._internal.distributed import tpu_distributed
@@ -875,6 +876,24 @@ def _matmul_precision_cache_key_tag(precision_getter: str) -> Iterator[None]:
     yield
 
 
+@contextlib.contextmanager
+def _excess_precision_cache_key_tag() -> Iterator[None]:
+  """Adds whether XLA may use excess precision to the cache key tag.
+
+  `torch.tpu.allow_excess_precision` is read when XLA compiles the program, so
+  it is not part of the graph that AOTAutogradCache hashes. Without it in the
+  tag, a process started with the other setting would load programs compiled
+  under the first one from a shared `TORCHINDUCTOR_CACHE_DIR`.
+  """
+  allow = _device_ops_backend._get_allow_excess_precision()  # pylint: disable=protected-access
+  excess_tag = f"tpu_allow_excess_precision={int(allow)}"
+  tag = compiler_config.cache_key_tag
+  with compiler_config.patch(  # pyrefly: ignore[missing-attribute]
+      cache_key_tag=f"{tag}:{excess_tag}" if tag else excess_tag
+  ):
+    yield
+
+
 _VALID_SYMBOL_REGEX = re.compile(r"[^a-zA-Z0-9_]")
 
 
@@ -1145,6 +1164,7 @@ class TpuBackend:
     )
     with (
         _matmul_precision_cache_key_tag(precision_getter),
+        _excess_precision_cache_key_tag(),
         _serialization_context(
             graph_module, example_inputs, serializable
         ) as captured_entry,
