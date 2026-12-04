@@ -66,6 +66,10 @@ common --per_file_copt=.*[.](cc|cpp|hpp)$@-std=c++20
 # the above flag.
 # Support Bzlmod-style mangled repository paths.
 common --per_file_copt=external/.*(onednn|llvm-project).*[.](cc|cpp|hpp)$@-std=c++17
+# Match the target C++ standard for exec/host tools (e.g., XLA's
+# gen_hlo_op_writer uses C++20 std::unordered_set::contains).
+common --host_per_file_copt=.*[.](cc|cpp|hpp)$@-std=c++20
+common --host_per_file_copt=external/.*(onednn|llvm-project).*[.](cc|cpp|hpp)$@-std=c++17
 
 # Treat warnings as errors.
 build --copt=-Werror
