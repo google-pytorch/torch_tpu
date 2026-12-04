@@ -976,29 +976,21 @@ absl::StatusOr<ReshapeReassociation> GetReshapeReassociation(
     const Dimensions& static_shape_before,
     const Dimensions& static_shape_after);
 
-// Reshapes the input op to the output shape.
+// Reshapes `op` according to the transition from `static_shape_before` to
+// `static_shape_after`.
 //
-// For static input op:
-//  - Reshape falls back to stablehlo::Reshape and `static_shape_before` is
-//    ignored.
+// For static `op`, reshapes directly to `static_shape_after` and ignores
+// `static_shape_before`.
 //
-// For dynamic input op:
-//  - Reshape first determines association between static input shape and output
-//    shape and based on that propagates the bounds of dynamic dimension to the
-//    output op using stablehlo::Reshape.
-// - A valid reshape is performed iff:
-//   - There must be an affine reassociation (contiguous collapse_shape or
-//     expand_shape) between the input and output static shapes. For example:
-//       - [a, b, c] -> [a*b, c] is valid (collapse_shape)
-//       - [a, b*c] -> [a, b, c] is valid (expand_shape)
-//       - [a, b, c] -> [c, a*b] is not.
-//   - The input tensor must have a single dynamic dimension.
-//   - The dynamic dimension must not expand to multiple dimensions after the
-//     reshape. For example, when dimension 0 is dynamic:
-//       - [a*b, c] -> [a, b, c] is invalid
-//   - Arbitrary squeezes and unsqueezes are allowed.
-//       - [1, a, b, 1] -> [a, 1, 1, b] is valid.
-//
+// For bounded dynamic `op` (one or more bounded dimensions), uses
+// `static_shape_before` (same rank as `op`) and `static_shape_after` to infer
+// the dimension mapping and propagate upper bounds from `op` to the output.
+// Supported transitions (others return `error::kInvalidArgument`):
+//   - Full flatten to rank 1 (e.g., `[a, b, c] -> [a*b*c]`).
+//   - Same-rank moves of size-1 dims (e.g., `[1, a, b, 1] -> [a, 1, 1, b]`).
+//   - Contiguous collapse or expand (e.g., `[a, b, c] -> [a*b, c]`,
+//     `[a, b*c] -> [a, b, c]`), provided each expanded bounded dim maps to a
+//     single output dim or a group with exactly one non-unit (`!= 1`) dim.
 absl::StatusOr<mlir::MlirOp> ReshapeFromStaticDimensions(
     mlir::MlirOp op, const Dimensions& static_shape_before,
     const Dimensions& static_shape_after);
