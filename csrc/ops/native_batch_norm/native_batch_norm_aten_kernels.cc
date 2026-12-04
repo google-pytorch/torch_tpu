@@ -362,6 +362,11 @@ absl::Status TpuBatchNormTrainingUpdateStats(
       destinations, out_dtypes, out_dims_list, inputs, OpSplitMode::kNone,
       donated_indices, output_donated);
 
+  // Guard the autodonating sequence so repeated-ops graph-break suspension is
+  // cleared on early error returns and postponed materialization runs once all
+  // outputs and running stats have been assigned.
+  internal::PostponedMaterializationScope postponed_materialization(
+      autodonated);
   std::optional<DeviceBufferRefArray<5>> results;
   TT_ASSIGN_OR_RETURN(results,
                       (DispatchOp<kDynamicSize, 5>(
@@ -387,10 +392,7 @@ absl::Status TpuBatchNormTrainingUpdateStats(
   TT_RETURN_IF_ERROR(AssignBufferToAtTensor(std::move((*results)[4]),
                                             running_variance, output_donated[4],
                                             /*bump_version=*/false));
-  if (autodonated) {
-    TT_RETURN_IF_ERROR(internal::RunPostponedMaterialization());
-  }
-  return absl::OkStatus();
+  return postponed_materialization.Finish();
 }
 
 absl::StatusOr<DeviceBufferRefArray<3>> TpuBatchNorm(

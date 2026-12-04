@@ -17,6 +17,7 @@
 #include "csrc/eager/traversal.h"
 
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -25,10 +26,13 @@
 #include <utility>
 #include <vector>
 
+#include "absl/cleanup/cleanup.h"
+#include "absl/container/flat_hash_set.h"
 #include "absl/status/status.h"
 #include "absl/status/status_matchers.h"
 #include "absl/status/statusor.h"
 #include "absl/types/span.h"
+#include "c10/core/Allocator.h"
 #include "csrc/common/cache_key.h"
 #include "csrc/common/compilation.h"
 #include "csrc/common/compilation_cache.h"
@@ -37,11 +41,17 @@
 #include "csrc/common/compile_options_key.h"
 #include "csrc/common/dimension_types.h"
 #include "csrc/common/error_utils.h"
+#include "csrc/common/layout_utils.h"
 #include "csrc/common/shape.h"
 #include "csrc/common/status_test_utils.h"
 #include "csrc/common/unbounded_dynamic_kernel_registry.h"
 #include "csrc/eager/device_buffer.h"
+#include "csrc/eager/device_buffer_utils.h"
+#include "csrc/eager/eager_mode.h"
+#include "csrc/eager/events_queue.h"
+#include "csrc/eager/split_traversal.h"
 #include "csrc/eager/structured_log_buffer.h"
+#include "csrc/eager/tensor_to_buffer.h"
 #include "csrc/ops/op_builder_utils.h"
 #include "csrc/ops/op_names.h"
 #include "csrc/ops/python_context.h"
@@ -52,6 +62,7 @@
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/IR/Block.h"
 #include "mlir/IR/Builders.h"
+#include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/DialectRegistry.h"
@@ -1098,6 +1109,197 @@ TEST_F(TraversalUnboundedDynamicTest, PinnedHostInputFallsBackToTracing) {
       tr->Compile(MakeCompileSpec(), UnboundedKernelPolicy::kAllow));
   kernel.fixed_shape_kernel.wait();
   EXPECT_FALSE(kernel.is_unbounded_dynamic);
+}
+
+bool HasBufferDonorAttr(mlir::func::FuncOp main_func, const unsigned arg_idx) {
+  const auto donor_attr =
+      main_func.getArgAttrOfType<mlir::BoolAttr>(arg_idx, "jax.buffer_donor");
+  return donor_attr != nullptr && donor_attr.getValue();
+}
+
+absl::StatusOr<DynamicMlirOpResults> MulBuilder(
+    mlir::MlirBuilder& builder, absl::Span<mlir::MlirOp> inputs) {
+  return DynamicMlirOpResults{builder.create<mlir::stablehlo::MulOp>(
+      inputs[0].getValue(), inputs[1].getValue())};
+}
+
+TEST_F(TraversalTest,
+       FusedDonatedInverseViewAndSubsequentOpHasTwoOutputsAndDonatesBase) {
+  ClearAllStreams();
+  auto cleanup_streams = absl::MakeCleanup([]() { ClearAllStreams(); });
+  const EagerMode prev_mode = GetEagerMode();
+  SetEagerMode(EagerMode::kDeferNever);
+  auto cleanup_mode =
+      absl::MakeCleanup([prev_mode]() { SetEagerMode(prev_mode); });
+
+  // Models Qwen3.5's chunked GatedDeltaNet write-back
+  // (`core_attn_out[:, :, i] = rhs`) staying deferred in kDeferNever and fusing
+  // into the subsequent `decayed = last_recurrent_state * chunk_decay` op.
+  TT_ASSERT_OK_AND_ASSIGN(const DeviceBufferRef base_buf,
+                          DeviceBufferList::CreatePlaceholder(
+                              {1, 2, 4, 8}, mlir::ElementType::F32));
+  c10::DataPtr base_data_ptr = MakeDataPtr(base_buf, /*device_idx=*/0);
+  TT_ASSERT_OK_AND_ASSIGN(const DeviceBufferRef rhs_buf,
+                          DeviceBufferList::CreatePlaceholder(
+                              {1, 2, 1, 8}, mlir::ElementType::F32));
+  TT_ASSERT_OK_AND_ASSIGN(const DeviceBufferRef state_buf,
+                          DeviceBufferList::CreatePlaceholder(
+                              {1, 2, 8, 8}, mlir::ElementType::F32));
+  TT_ASSERT_OK_AND_ASSIGN(const DeviceBufferRef decay_buf,
+                          DeviceBufferList::CreatePlaceholder(
+                              {1, 2, 8, 8}, mlir::ElementType::F32));
+
+  const TpuLayout slice_layout{
+      .sizes = {1, 2, 1, 8},
+      .strides = {64, 32, 8, 1},
+      .storage_offset = 8,
+      .element_type = mlir::ElementType::F32,
+  };
+  TT_ASSERT_OK_AND_ASSIGN(
+      const DeviceBufferRef updated_base_buf,
+      CreateInverseViewDeviceBufferRef(base_buf, rhs_buf, slice_layout,
+                                       /*view_is_conj=*/false,
+                                       /*donate_base=*/true));
+  // Simulate OverwriteDataPtr dropping the sole DataPtr alias on base_buf.
+  base_data_ptr.clear();
+
+  const Shape state_shape(Dimensions{1, 2, 8, 8}, mlir::ElementType::F32);
+  TT_ASSERT_OK_AND_ASSIGN(const std::vector<DeviceBufferRef> decayed_refs,
+                          DeviceBufferList::CreateDeferred(
+                              OpName::kMul, MulBuilder, {state_buf, decay_buf},
+                              OpParamCacheKeys::Empty(), {state_shape}));
+  ASSERT_EQ(decayed_refs.size(), 1);
+  const DeviceBufferRef& decayed_buf = decayed_refs[0];
+
+  TT_ASSERT_OK_AND_ASSIGN(
+      const std::unique_ptr<Traversal> traversal,
+      Traversal::CreateFromExecutionOrder(
+          /*execution_order=*/{updated_base_buf.device_buffer_list(),
+                               decayed_buf.device_buffer_list()},
+          /*nodes_to_materialize=*/{updated_base_buf.device_buffer_list(),
+                                    decayed_buf.device_buffer_list()}));
+
+  mlir::MLIRContext mlir_context;
+  mlir::DialectRegistry registry;
+  mlir::stablehlo::registerAllDialects(registry);
+  mlir_context.appendDialectRegistry(registry);
+  mlir_context.loadAllAvailableDialects();
+
+  TT_ASSERT_OK_AND_ASSIGN(mlir::OwningOpRef<mlir::ModuleOp> module,
+                          traversal->BuildMlirModule(mlir_context));
+  mlir::func::FuncOp main_func =
+      module->lookupSymbol<mlir::func::FuncOp>("main");
+  ASSERT_NE(main_func, nullptr);
+
+  // Must emit 2 return values (preserving the multi-output tuple) while
+  // annotating only base_buf as jax.buffer_donor.
+  EXPECT_EQ(main_func.getNumResults(), 2);
+  ASSERT_EQ(traversal->arguments().size(), 4);
+  for (size_t i = 0; i < traversal->arguments().size(); ++i) {
+    const bool is_base = (traversal->arguments()[i] == base_buf);
+    EXPECT_EQ(HasBufferDonorAttr(main_func, i), is_base)
+        << "unexpected donor state for argument " << i;
+  }
+}
+
+TEST_F(TraversalTest,
+       SplitTraversalOrdersDeferredReadBeforeDonatedInverseView) {
+  ClearAllStreams();
+  auto cleanup_streams = absl::MakeCleanup([]() { ClearAllStreams(); });
+  const EagerMode prev_mode = GetEagerMode();
+  SetEagerMode(EagerMode::kDeferAndFuse);
+  auto cleanup_mode =
+      absl::MakeCleanup([prev_mode]() { SetEagerMode(prev_mode); });
+
+  const Shape base_shape(Dimensions{4, 8}, mlir::ElementType::F32);
+  TT_ASSERT_OK_AND_ASSIGN(
+      const DeviceBufferRef base_buf,
+      DeviceBufferList::CreatePlaceholder({4, 8}, mlir::ElementType::F32));
+  c10::DataPtr base_data_ptr = MakeDataPtr(base_buf, /*device_idx=*/0);
+  TT_ASSERT_OK_AND_ASSIGN(
+      const DeviceBufferRef rhs_buf,
+      DeviceBufferList::CreatePlaceholder({1, 8}, mlir::ElementType::F32));
+
+  // N1 reads base_buf (non-donating) before N2 writes a partial slice and
+  // donates base_buf; N3 later consumes N1 so SplitTraversal splits N1 out.
+  TT_ASSERT_OK_AND_ASSIGN(const std::vector<DeviceBufferRef> read_refs,
+                          DeviceBufferList::CreateDeferred(
+                              OpName::kAdd, NegBuilder, {base_buf},
+                              OpParamCacheKeys::Empty(), {base_shape}));
+  ASSERT_EQ(read_refs.size(), 1);
+  const DeviceBufferRef& read_buf = read_refs[0];
+
+  const TpuLayout row1_layout{
+      .sizes = {1, 8},
+      .strides = {8, 1},
+      .storage_offset = 8,
+      .element_type = mlir::ElementType::F32,
+  };
+  TT_ASSERT_OK_AND_ASSIGN(
+      const DeviceBufferRef updated_base_buf,
+      CreateInverseViewDeviceBufferRef(base_buf, rhs_buf, row1_layout,
+                                       /*view_is_conj=*/false,
+                                       /*donate_base=*/true));
+  base_data_ptr.clear();
+
+  TT_ASSERT_OK_AND_ASSIGN(const std::vector<DeviceBufferRef> consumer_refs,
+                          DeviceBufferList::CreateDeferred(
+                              OpName::kMul, NegBuilder, {read_buf},
+                              OpParamCacheKeys::Empty(), {base_shape}));
+  ASSERT_EQ(consumer_refs.size(), 1);
+  const DeviceBufferRef& consumer_buf = consumer_refs[0];
+
+  TT_ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<Traversal> traversal,
+      Traversal::CreateFromExecutionOrder(
+          /*execution_order=*/{read_buf.device_buffer_list(),
+                               updated_base_buf.device_buffer_list(),
+                               consumer_buf.device_buffer_list()},
+          /*nodes_to_materialize=*/{updated_base_buf.device_buffer_list(),
+                                    consumer_buf.device_buffer_list()}));
+
+  absl::flat_hash_set<const DeviceBufferList*> scratch_set;
+  const std::vector<std::unique_ptr<Traversal>> split_traversals =
+      SplitTraversal(std::move(traversal), scratch_set);
+
+  ASSERT_THAT(split_traversals, testing::SizeIs(3));
+
+  mlir::MLIRContext mlir_context;
+  mlir::DialectRegistry registry;
+  mlir::stablehlo::registerAllDialects(registry);
+  mlir_context.appendDialectRegistry(registry);
+  mlir_context.loadAllAvailableDialects();
+
+  // T0: Executes the deferred read of base_buf strictly first, WITHOUT
+  // donating base_buf.
+  ASSERT_THAT(split_traversals[0]->outputs(), testing::ElementsAre(read_buf));
+  ASSERT_THAT(split_traversals[0]->arguments(), testing::ElementsAre(base_buf));
+  TT_ASSERT_OK_AND_ASSIGN(mlir::OwningOpRef<mlir::ModuleOp> t0_module,
+                          split_traversals[0]->BuildMlirModule(mlir_context));
+  mlir::func::FuncOp t0_main =
+      t0_module->lookupSymbol<mlir::func::FuncOp>("main");
+  ASSERT_NE(t0_main, nullptr);
+  EXPECT_FALSE(HasBufferDonorAttr(t0_main, 0));
+
+  // T1: Executes the donated kAsStridedInverse strictly after T0, donating only
+  // base_buf.
+  ASSERT_THAT(split_traversals[1]->outputs(),
+              testing::ElementsAre(updated_base_buf));
+  TT_ASSERT_OK_AND_ASSIGN(mlir::OwningOpRef<mlir::ModuleOp> t1_module,
+                          split_traversals[1]->BuildMlirModule(mlir_context));
+  mlir::func::FuncOp t1_main =
+      t1_module->lookupSymbol<mlir::func::FuncOp>("main");
+  ASSERT_NE(t1_main, nullptr);
+  ASSERT_EQ(split_traversals[1]->arguments().size(), 2);
+  for (size_t i = 0; i < split_traversals[1]->arguments().size(); ++i) {
+    const bool is_base = (split_traversals[1]->arguments()[i] == base_buf);
+    EXPECT_EQ(HasBufferDonorAttr(t1_main, i), is_base);
+  }
+
+  // T2: Executes the consumer of N1 using the materialized N1 output.
+  ASSERT_THAT(split_traversals[2]->outputs(),
+              testing::ElementsAre(consumer_buf));
+  ASSERT_THAT(split_traversals[2]->arguments(), testing::ElementsAre(read_buf));
 }
 
 }  // namespace
