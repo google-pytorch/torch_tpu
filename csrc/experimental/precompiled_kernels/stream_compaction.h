@@ -20,6 +20,7 @@
 // Kiln device-side building blocks for stream-compaction kernels, which keep
 // the live elements of each 1024-element tile and append them to an output.
 
+#include <bit>
 #include <cstdint>
 
 #include "absl/types/span.h"
@@ -94,6 +95,12 @@ void ZeroHighWords(kiln::HbmRef output);
 // output view where each 128-element group occupies `tile_rows` storage rows
 // (a power of two >= `planes`).
 //
+// With `packing` > 1 (2 or 4, and one plane in one row per group), the output
+// holds `packing` elements of 32 / `packing` bits per word, in the layout of
+// XLA's T(128)(packing,1) inner tiles: storage row g packs groups
+// `packing * g` to `packing * g + packing - 1`, the lowest group in the lowest
+// bits of each word. Each element contributes its low 32 / `packing` bits.
+//
 // The appended elements must fit in the first `max_rows` storage rows of
 // `output`. Writes past `max_rows` are skipped rather than written out of
 // bounds, so if they don't fit, the output is incomplete.
@@ -103,7 +110,7 @@ void ZeroHighWords(kiln::HbmRef output);
 class StagedOutput {
  public:
   StagedOutput(kiln::HbmRef output, int64_t planes, int64_t tile_rows,
-               kiln::Scalar max_rows);
+               kiln::Scalar max_rows, int64_t packing = 1);
 
   // Owns VMEM, SMEM and semaphore allocations, which copies would alias.
   StagedOutput(const StagedOutput&) = delete;
@@ -126,11 +133,17 @@ class StagedOutput {
   kiln::HbmRef OutputRows(kiln::Scalar q, int64_t rows) const;
   kiln::AsyncCopyDescriptor FlushCopy(kiln::IndexArg slot,
                                       kiln::Scalar q) const;
+  int PackingShift() const {
+    return std::countr_zero(static_cast<uint64_t>(packing_));
+  }
+  // Packs staged groups [first_group, first_group + packing_) into one row.
+  kiln::Tile PackedRow(int64_t first_group) const;
   void Flush();
 
   kiln::HbmRef output_;
   int64_t planes_;
   int64_t tile_rows_;
+  int64_t packing_;
   kiln::Scalar max_groups_;
   kiln::VmemRef stage_;
   kiln::VmemRef packed_;

@@ -20,6 +20,7 @@
 #include <iterator>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <utility>
 #include <vector>
 
@@ -29,17 +30,22 @@
 #include "absl/types/span.h"
 #include "csrc/common/compilation.h"
 #include "csrc/common/compilation_spec.h"
+#include "csrc/common/dtype.h"
 #include "csrc/common/error_utils.h"
+#include "csrc/common/libtpu_version.h"
 #include "csrc/common/shape.h"
 #include "csrc/common/unbounded_dynamic_kernel_registry.h"
+#include "csrc/common/version.h"
 #include "csrc/experimental/precompiled_kernels/kernel_utils.h"
 #include "csrc/experimental/precompiled_kernels/stream_compaction.h"
 #include "csrc/internal/mosaic/kiln/kiln.h"
+#include "csrc/internal/mosaic/kiln_utils.h"
 #include "csrc/ops/op_names.h"
 #include "stablehlo/integrations/cpp/builder/AttrTypeBuilderUtil.h"
 #include "xla/layout.h"
 #include "xla/pjrt/pjrt_client.h"
 #include "xla/pjrt/pjrt_executable.h"
+#include "xla/primitive_util.h"
 #include "xla/shape.h"
 #include "xla/xla_data.pb.h"
 
@@ -51,7 +57,8 @@ using kiln::Tile;
 
 // Identifies each registered kernel. These IDs are part of the compilation
 // cache key and must never be renumbered or reused. The values and counts
-// kernels are told apart by their extentless keys, so they share IDs.
+// kernels, and the kernels for each input dtype, are told apart by their
+// extentless keys, so they share IDs.
 enum class UniqueKernelId : int {
   kInputMinorTile1024 = 1,
   kInputMinorTile512 = 2,
@@ -61,7 +68,7 @@ enum class UniqueKernelId : int {
 
 // The graph a kernel serves: what it writes for each run of equal values.
 enum class UniqueOutput {
-  kValues,  // `kUniqueValuesFromSorted`: the run's value, as S32[U].
+  kValues,  // `kUniqueValuesFromSorted`: the run's value, of the input dtype.
   kCounts,  // `kUniqueCountsFromSorted`: the run's length, as S64[U].
 };
 
@@ -69,15 +76,45 @@ enum class UniqueOutput {
 // `ceil(N / 1024) * 1024` within int32 arithmetic.
 constexpr int64_t kMaxSupportedN = std::numeric_limits<int32_t>::max() - 1024;
 
-// Streams the sorted int32 input `x` and finds the starts of its runs of equal
-// values: the elements that differ from their predecessor, plus element 0 if
-// `first_element_is_start`.
+// The bit layout of a float type, which `RunStarts::FloatDiffers` compares.
+struct FloatBits {
+  int width;  // Bits per element.
+  // +inf, which is also the exponent mask; NaNs have larger magnitudes.
+  int64_t inf_bits;
+  // Whether subnormals compare equal to zero, as in the static graph: TPUs
+  // flush float32 subnormals to zero in comparisons, and bfloat16 subnormals
+  // stay subnormal when widened to float32, while float16 ones become normal.
+  bool flushes_subnormals;
+};
+
+// Returns the bit layout of `type` if it's a float type.
+std::optional<FloatBits> GetFloatBits(const xla::PrimitiveType type) {
+  if (!xla::primitive_util::IsFloatingPointType(type)) {
+    return std::nullopt;
+  }
+  const int exponent_width = xla::primitive_util::ExponentWidth(type);
+  // Includes the implicit leading bit.
+  const int significand_width = xla::primitive_util::SignificandWidth(type);
+  return FloatBits{
+      .width = xla::primitive_util::StorageBitWidth(type),
+      .inf_bits = ((int64_t{1} << exponent_width) - 1)
+                  << (significand_width - 1),
+      // float32 and bfloat16 have 8 exponent bits, and float16 5.
+      .flushes_subnormals = exponent_width == 8,
+  };
+}
+
+// Streams the sorted input `x` (int32, float32, bfloat16, int16, int8 or
+// uint8; float16 and bool inputs are bitcast to int16 and uint8) and finds the
+// starts of its runs of equal values: the elements that differ from their
+// predecessor, plus element 0 if `first_element_is_start`.
 //
 // The input is streamed in `kCompactionWindow`-element windows of 1024-element
-// tiles. For each tile with at least one start, `Scan` passes its values, the
-// compaction ranks of its starts and its first element's index to a callback,
-// which moves the starts to the front with `CompactTile` and appends what it
-// writes per run.
+// tiles. For each tile with at least one start, `Scan` passes its values' bits,
+// which it also compares, as S32 (extended by the signedness of the kernel's
+// input type for dtypes narrower than 32 bits), the compaction ranks of its
+// starts and its first element's index to a callback, which moves the starts
+// to the front with `CompactTile` and appends what it writes per run.
 class RunStarts {
  public:
   using TileFn = absl::FunctionRef<void(
@@ -86,10 +123,14 @@ class RunStarts {
   // Whether element 0 counts as a run start. The values kernel writes each
   // run's value at its start, so it needs element 0. The counts kernel writes
   // each run's length when the next start closes it, and element 0 closes no
-  // run.
-  RunStarts(kiln::HbmRef x, const bool first_element_is_start)
+  // run. `type` is the input's type, before any bitcast to the kernel's input
+  // type.
+  RunStarts(kiln::HbmRef x, const bool first_element_is_start,
+            const xla::PrimitiveType type)
       : x_(x),
         first_element_is_start_(first_element_is_start),
+        packing_(ElementsPerWord(type)),
+        float_bits_(GetFloatBits(type)),
         prev_key_(kiln::AllocaSmem(kiln::i32())),
         vectors_(MakeCompactionVectors()),
         n_(x.Dim(0)) {}
@@ -134,14 +175,16 @@ class RunStarts {
  private:
   TileWindow WideWindow(const Scalar window) {
     const Scalar base = window * kCompactionWindow;
-    return MakeTileWindow(base, Min(n_ - base, kCompactionWindow));
+    // DMAs of a 16-bit (8-bit) input move whole T(128)(2,1) (T(128)(4,1))
+    // tiles, two (four) 128-element rows packed into 128 words.
+    return MakeTileWindow(base, Min(n_ - base, kCompactionWindow),
+                          packing_ * kLanes);
   }
 
   void ScanTile(const TileWindow& w, const kiln::VmemRef block,
                 const Scalar tile_idx, const TileFn on_starts) {
     const Scalar offset = tile_idx * kTile;
-    const Tile values = kiln::Load(block(kiln::Slice(offset, kTile)))
-                            .Reshape({kSublanes, kLanes});
+    const Tile values = Bits(kiln::Load(block(kiln::Slice(offset, kTile))));
     const Scalar col0 = w.base + offset;
     const Tile flags = StartFlags(values, col0);
     kiln::Store(prev_key_, values.Extract({kSublanes - 1, kLanes - 1}));
@@ -151,11 +194,46 @@ class RunStarts {
     });
   }
 
+  // Returns the bits of the 1024 `loaded` elements as an (8, 128) S32 tile.
+  // Dtypes narrower than 32 bits are extended by their signedness: u8 (and
+  // bool, read as u8) zero-extends, and i16 (also bf16 and f16) and i8
+  // sign-extend. Either way, equal bits stay equal.
+  static Tile Bits(Tile loaded) {
+    if (loaded.dtype() == kiln::f32) {
+      loaded = loaded.Bitcast(kiln::i32);
+    } else if (loaded.dtype() == kiln::bf16) {
+      loaded = loaded.Bitcast(kiln::i16);
+    }
+    if (loaded.dtype() != kiln::i32) {
+      loaded = loaded.ToI32();
+    }
+    return loaded.Reshape({kSublanes, kLanes});
+  }
+
+  // Returns whether the elements with the bits `a` and `b` differ.
+  Tile Differs(const Tile a, const Tile b) const {
+    return float_bits_.has_value() ? FloatDiffers(a, b, *float_bits_) : a != b;
+  }
+
+  // Returns whether the floats with the bits `a` and `b` differ, by IEEE
+  // equality as the static `UniqueSortAndCount` graph that computes the output
+  // size compares them: NaN equals nothing, and -0.0 equals +0.0 and, if the
+  // type `flushes_subnormals`, the subnormals.
+  static Tile FloatDiffers(const Tile a, const Tile b, const FloatBits& bits) {
+    const int64_t magnitude = (int64_t{1} << (bits.width - 1)) - 1;
+    const int64_t zero_mask =
+        bits.flushes_subnormals ? bits.inf_bits : magnitude;
+    const Tile is_nan = (a & magnitude) > bits.inf_bits;
+    const Tile both_zero = ((a | b) & zero_mask) == 0;
+    return !(((a == b) & !is_nan) | both_zero);
+  }
+
   // Returns 1 where an in-bounds element starts a new run of equal values:
   // every element that differs from its predecessor across lane, sublane and
   // tile boundaries, and element 0 if `first_element_is_start_`.
   Tile StartFlags(const Tile values, const Scalar col0) const {
-    const Tile differs = values != ShiftRight(values, kiln::Load(prev_key_));
+    const Tile differs =
+        Differs(values, ShiftRight(values, kiln::Load(prev_key_)));
     const Tile is_start = first_element_is_start_
                               ? differs | ((vectors_.pos == 0) & (col0 == 0))
                               : differs & ((vectors_.pos != 0) | (col0 != 0));
@@ -165,20 +243,25 @@ class RunStarts {
 
   kiln::HbmRef x_;
   const bool first_element_is_start_;
-  kiln::SmemRef prev_key_;  // Last element of the previous tile.
+  const int64_t packing_;                      // Elements per 32-bit word.
+  const std::optional<FloatBits> float_bits_;  // Set for float inputs.
+  kiln::SmemRef prev_key_;  // Bits of the last element of the previous tile.
   CompactionVectors vectors_;
   const Scalar n_;
 };
 
-// Writes the unique values of the sorted int32 input `x` to `out`, an
-// S32[R,128] view of the S32[U] output: each run start appends its value. Each
-// full tile of values is copied to `out` asynchronously; the last partial tile
-// is copied at the end.
+// Writes the unique values of the sorted input `x` to `out`, an S32[R,128]
+// view of the output of `x`'s dtype: each run start appends its value's bits,
+// packed two (four) to a word for 16-bit (8-bit) dtypes. Each full tile of
+// values is copied to `out` asynchronously; the last partial tile is copied at
+// the end.
 class UniqueValuesKernel {
  public:
-  UniqueValuesKernel(kiln::HbmRef x, kiln::HbmRef out)
-      : runs_(x, /*first_element_is_start=*/true),
-        staged_(out, /*planes=*/1, /*tile_rows=*/1, out.Dim(0)) {}
+  UniqueValuesKernel(kiln::HbmRef x, kiln::HbmRef out,
+                     const xla::PrimitiveType type)
+      : runs_(x, /*first_element_is_start=*/true, type),
+        staged_(out, /*planes=*/1, /*tile_rows=*/1, out.Dim(0),
+                ElementsPerWord(type)) {}
 
   void Build() {
     runs_.Scan([this](Tile values, const CompactionRanks& ranks, Scalar) {
@@ -194,17 +277,18 @@ class UniqueValuesKernel {
   StagedOutput staged_;
 };
 
-// Writes the run lengths of the sorted int32 input `x` to `out`, an S32[R,128]
-// view of the S64[U] output. Each run start except element 0 closes the
-// previous run and appends its length, the start's index minus the previous
+// Writes the run lengths of the sorted input `x` to `out`, an
+// S32[R,128] view of the S64[U] output. Each run start except element 0 closes
+// the previous run and appends its length, the start's index minus the previous
 // start's; the last run's length, N minus the last start, is appended at the
 // end. The counts are below 2^31, so only their low words, the first half of
 // `out`'s rows, are staged; the high words are zeroed.
 class UniqueCountsKernel {
  public:
-  UniqueCountsKernel(kiln::HbmRef x, kiln::HbmRef out)
+  UniqueCountsKernel(kiln::HbmRef x, kiln::HbmRef out,
+                     const xla::PrimitiveType type)
       : out_(out),
-        runs_(x, /*first_element_is_start=*/false),
+        runs_(x, /*first_element_is_start=*/false, type),
         last_start_(kiln::AllocaSmem(kiln::i32())),
         staged_(out, /*planes=*/1, /*tile_rows=*/1, out.Dim(0) >> 1) {}
 
@@ -237,28 +321,33 @@ class UniqueCountsKernel {
   StagedOutput staged_;
 };
 
-template <UniqueOutput kOutputType>
+template <mlir::ElementType kDtype, UniqueOutput kOutputType>
 absl::StatusOr<kiln::Kernel> BuildUniqueKernel() {
+  const xla::PrimitiveType type = ConvertTo<xla::PrimitiveType>(kDtype);
+  TT_ASSIGN_OR_RETURN(const mlir::ElementType kernel_dtype,
+                      ConvertTo<mlir::ElementType>(KernelInputType(type)));
+  TT_ASSIGN_OR_RETURN(const kiln::DType kiln_dtype, ToKilnDType(kernel_dtype));
   const kiln::Shape rows = kiln::i32(kiln::kDynamic, kiln::kDynamic);
   return kiln::CreateKernel(
       kiln::GridSpec{.name = "main"},
-      kiln::InSpec::Hbm(kiln::i32(kiln::kDynamic)), kiln::InSpec::Hbm(rows),
+      kiln::InSpec::Hbm(kiln_dtype(kiln::kDynamic)), kiln::InSpec::Hbm(rows),
       kiln::OutSpec::Hbm(rows),
-      [](kiln::HbmRef x, kiln::HbmRef /*destination*/, kiln::HbmRef out) {
+      [type](kiln::HbmRef x, kiln::HbmRef /*destination*/, kiln::HbmRef out) {
         // The output aliases the private destination; only the output is
         // written.
         if constexpr (kOutputType == UniqueOutput::kValues) {
-          UniqueValuesKernel(x, out).Build();
+          UniqueValuesKernel(x, out, type).Build();
         } else {
-          UniqueCountsKernel(x, out).Build();
+          UniqueCountsKernel(x, out, type).Build();
         }
       });
 }
 
-template <int64_t kInputTileMinor>
+template <mlir::ElementType kDtype, int64_t kInputTileMinor>
 std::vector<xla::Shape> UniqueParameters() {
-  const xla::Shape input =
-      MakeUnboundedShape(xla::S32, /*rank=*/1, {xla::Tile({kInputTileMinor})});
+  const xla::PrimitiveType type = ConvertTo<xla::PrimitiveType>(kDtype);
+  const xla::Shape input = MakeUnboundedShape(
+      type, /*rank=*/1, Default1DLayout(type, kInputTileMinor).tiles());
   return {input, MakeS32RowViewShape(), MakeRuntimeDimsShape(1),
           MakeRuntimeDimsShape(2)};
 }
@@ -276,87 +365,137 @@ absl::StatusOr<xla::Shape> CountsPhysicalShape(const Shape& logical,
   return shape;
 }
 
-template <UniqueOutput kOutputType, int64_t kInputTileMinor>
+template <mlir::ElementType kDtype, UniqueOutput kOutputType,
+          int64_t kInputTileMinor>
 absl::StatusOr<std::unique_ptr<xla::PjRtLoadedExecutable>>
 BuildUniqueExecutable(xla::PjRtClient& client,
                       UniqueCompileOptions compile_options) {
-  TT_ASSIGN_OR_RETURN(kiln::Kernel kernel, BuildUniqueKernel<kOutputType>());
+  TT_ASSIGN_OR_RETURN(kiln::Kernel kernel,
+                      (BuildUniqueKernel<kDtype, kOutputType>()));
   return CompileMosaicKernel(
       client, std::move(compile_options), std::move(kernel),
-      UniqueParameters<kInputTileMinor>(), MakeS32RowViewShape(),
+      UniqueParameters<kDtype, kInputTileMinor>(), MakeS32RowViewShape(),
       /*operand_to_metadata=*/{2, 3, -1, -1},
-      /*aliased_parameter=*/1);
+      /*aliased_parameter=*/1,
+      MakeKernelInputTypeTransform(ConvertTo<xla::PrimitiveType>(kDtype)));
 }
 
-// Whether the kernel for input tile `input_tile_minor` serves these shapes.
-bool IsCompatible(const int64_t input_tile_minor,
+// Whether the kernel for `input_type` inputs with tile `input_tile_minor`
+// serves these shapes.
+bool IsCompatible(const xla::PrimitiveType input_type,
+                  const int64_t input_tile_minor,
                   const absl::Span<const Shape> input_shapes,
                   const absl::Span<const Shape> output_shapes) {
-  // The extentless key already fixes one rank-1 int32 input and one rank-1
-  // output of the graph's dtype.
+  // The extentless key already fixes one rank-1 input of the kernel's dtype and
+  // one rank-1 output of the graph's dtype.
   // `Unique2` returns early for empty inputs, so N >= 1 and hence U >= 1.
   const int64_t n = input_shapes[0].dimensions()[0];
   const int64_t u = output_shapes[0].dimensions()[0];
+  if (KernelInputType(input_type) != input_type) {
+    // Unbounded dynamic HLO bitcasts require XLA:TPU support added in libtpu
+    // 0.0.54.dev20261125.
+    constexpr Version kMinLibtpuForUnboundedDynamicBitcast(
+        0, 0, 54, Version::Dev(20261125));
+    if (GetLibtpuVersion() < kMinLibtpuForUnboundedDynamicBitcast) {
+      return false;
+    }
+  }
+  const xla::PrimitiveType output_type =
+      output_shapes[0].dtype() == mlir::ElementType::I64 ? xla::S64
+                                                         : input_type;
   return n <= kMaxSupportedN &&
-         HasDeviceLayouts(input_shapes, {Default1DLayout(input_tile_minor)}) &&
+         HasDeviceLayouts(input_shapes,
+                          {Default1DLayout(input_type, input_tile_minor)}) &&
          HasDeviceLayouts(output_shapes,
-                          {Default1DLayout(Default1DTileMinor(u))});
+                          {Default1DLayout(output_type, Default1DTileMinor(
+                                                            output_type, u))});
 }
 
-template <UniqueOutput kOutputType, int64_t kInputTileMinor>
+template <mlir::ElementType kDtype, UniqueOutput kOutputType,
+          int64_t kInputTileMinor>
 UnboundedDynamicExecutionMetadata MakeUniqueMetadata() {
-  // One logical input, the sorted S32[N]. The output is a donated output:
-  // `Execute` allocates it directly in the S32[R,128] view the kernel was
-  // compiled against.
+  // One logical input, the sorted input of `kDtype`. The output is a donated
+  // output: `Execute` allocates it directly in the S32[R,128] view the kernel
+  // was compiled against.
   return MakeUnaryDonatedOutputMetadata(
-      UniqueParameters<kInputTileMinor>(),
+      UniqueParameters<kDtype, kInputTileMinor>(),
       kOutputType == UniqueOutput::kCounts ? CountsPhysicalShape
                                            : Vector32RowViewShape,
       BitcastToLogical1D,
       [](absl::Span<const Shape> input_shapes,
          absl::Span<const Shape> output_shapes) {
-        return IsCompatible(kInputTileMinor, input_shapes, output_shapes);
+        return IsCompatible(ConvertTo<xla::PrimitiveType>(kDtype),
+                            kInputTileMinor, input_shapes, output_shapes);
       });
 }
 
-template <UniqueOutput kOutputType, int64_t kInputTileMinor>
+template <mlir::ElementType kDtype, UniqueOutput kOutputType,
+          int64_t kInputTileMinor>
 UnboundedDynamicKernelRegistration GetUniqueKernel(const UniqueKernelId id) {
   const bool counts = kOutputType == UniqueOutput::kCounts;
   return {
       .kernel =
           UnboundedDynamicKernel{
-              .build = BuildUniqueExecutable<kOutputType, kInputTileMinor>,
-              .metadata = MakeUniqueMetadata<kOutputType, kInputTileMinor>(),
+              .build =
+                  BuildUniqueExecutable<kDtype, kOutputType, kInputTileMinor>,
+              .metadata =
+                  MakeUniqueMetadata<kDtype, kOutputType, kInputTileMinor>(),
               .key = MakeUnboundedDynamicKernelCacheKey(
                   UnaryOpExtentlessKey(
                       counts ? OpName::kUniqueCountsFromSorted
                              : OpName::kUniqueValuesFromSorted,
-                      /*in_rank=*/1, mlir::ElementType::I32,
-                      /*out_rank=*/1,
-                      counts ? mlir::ElementType::I64 : mlir::ElementType::I32),
+                      /*in_rank=*/1, kDtype, /*out_rank=*/1,
+                      counts ? mlir::ElementType::I64 : kDtype),
                   static_cast<int>(id)),
               .enabled_by_default = true,
           },
   };
 }
 
-template <UniqueOutput kOutputType>
+// Returns one kernel per default input tile of `kDtype`: T(1024) to
+// T(128 * packing).
+template <mlir::ElementType kDtype, UniqueOutput kOutputType>
 std::vector<UnboundedDynamicKernelRegistration> GetUniqueKernels() {
-  return {
-      GetUniqueKernel<kOutputType, 1024>(UniqueKernelId::kInputMinorTile1024),
-      GetUniqueKernel<kOutputType, 512>(UniqueKernelId::kInputMinorTile512),
-      GetUniqueKernel<kOutputType, 256>(UniqueKernelId::kInputMinorTile256),
-      GetUniqueKernel<kOutputType, 128>(UniqueKernelId::kInputMinorTile128)};
+  const int64_t packing =
+      ElementsPerWord(ConvertTo<xla::PrimitiveType>(kDtype));
+  std::vector<UnboundedDynamicKernelRegistration> kernels = {
+      GetUniqueKernel<kDtype, kOutputType, 1024>(
+          UniqueKernelId::kInputMinorTile1024),
+      GetUniqueKernel<kDtype, kOutputType, 512>(
+          UniqueKernelId::kInputMinorTile512)};
+  if (packing <= 2) {
+    kernels.push_back(GetUniqueKernel<kDtype, kOutputType, 256>(
+        UniqueKernelId::kInputMinorTile256));
+  }
+  if (packing == 1) {
+    kernels.push_back(GetUniqueKernel<kDtype, kOutputType, 128>(
+        UniqueKernelId::kInputMinorTile128));
+  }
+  return kernels;
+}
+
+template <mlir::ElementType kDtype>
+void AppendUniqueKernels(
+    std::vector<UnboundedDynamicKernelRegistration>& kernels) {
+  absl::c_move(GetUniqueKernels<kDtype, UniqueOutput::kValues>(),
+               std::back_inserter(kernels));
+  absl::c_move(GetUniqueKernels<kDtype, UniqueOutput::kCounts>(),
+               std::back_inserter(kernels));
 }
 
 }  // namespace
 
 std::vector<UnboundedDynamicKernelRegistration>
 GetUniqueUnboundedDynamicKernels() {
-  std::vector<UnboundedDynamicKernelRegistration> kernels =
-      GetUniqueKernels<UniqueOutput::kValues>();
-  absl::c_move(GetUniqueKernels<UniqueOutput::kCounts>(),
-               std::back_inserter(kernels));
+  std::vector<UnboundedDynamicKernelRegistration> kernels;
+  AppendUniqueKernels<mlir::ElementType::I32>(kernels);
+  AppendUniqueKernels<mlir::ElementType::F32>(kernels);
+  AppendUniqueKernels<mlir::ElementType::BF16>(kernels);
+  AppendUniqueKernels<mlir::ElementType::F16>(kernels);
+  AppendUniqueKernels<mlir::ElementType::I16>(kernels);
+  AppendUniqueKernels<mlir::ElementType::I8>(kernels);
+  AppendUniqueKernels<mlir::ElementType::UI8>(kernels);
+  AppendUniqueKernels<mlir::ElementType::PRED>(kernels);
   return kernels;
 }
 

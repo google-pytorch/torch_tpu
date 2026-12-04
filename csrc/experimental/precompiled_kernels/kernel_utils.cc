@@ -16,6 +16,7 @@
 
 #include "csrc/experimental/precompiled_kernels/kernel_utils.h"
 
+#include <algorithm>
 #include <bit>
 #include <cstdint>
 #include <memory>
@@ -41,10 +42,13 @@
 #include "stablehlo/integrations/cpp/builder/AttrTypeBuilderUtil.h"
 #include "xla/client/executable_build_options.h"
 #include "xla/hlo/builder/xla_computation.h"
+#include "xla/hlo/ir/hlo_computation.h"
+#include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/layout.h"
 #include "xla/pjrt/pjrt_client.h"
 #include "xla/pjrt/pjrt_executable.h"
+#include "xla/primitive_util.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
 #include "xla/xla_data.pb.h"
@@ -100,6 +104,24 @@ xla::Layout Default1DLayout(const int64_t tile_minor) {
   return xla::Layout({0}, {xla::Tile({tile_minor})});
 }
 
+int64_t ElementsPerWord(const xla::PrimitiveType type) {
+  return std::max(32 / xla::primitive_util::StorageBitWidth(type), 1);
+}
+
+int64_t Default1DTileMinor(const xla::PrimitiveType type, const int64_t size) {
+  return std::max(Default1DTileMinor(size), ElementsPerWord(type) * kLanes);
+}
+
+xla::Layout Default1DLayout(const xla::PrimitiveType type,
+                            const int64_t tile_minor) {
+  const int64_t packing = ElementsPerWord(type);
+  if (packing == 1) {
+    return Default1DLayout(tile_minor);
+  }
+  return xla::Layout({0}, {xla::Tile({tile_minor}), xla::Tile({kLanes}),
+                           xla::Tile({packing, 1})});
+}
+
 xla::Shape MakeUnboundedShape(const xla::PrimitiveType type, const int64_t rank,
                               absl::Span<const xla::Tile> tiles) {
   xla::Shape shape = xla::ShapeUtil::MakeShape(
@@ -117,9 +139,20 @@ xla::Shape MakeS32RowViewShape() {
 
 absl::StatusOr<xla::Shape> Vector32RowViewShape(const Shape& logical,
                                                 const xla::Layout& layout) {
+  TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=Covered by kernel_utils_test.
+      logical.dimensions().size() == 1 && logical.dimensions()[0] >= 0,
+      error::kInvalidArgument)
+      << "expected a rank-one shape, got " << ToString(logical);
   const int64_t k = logical.dimensions()[0];
-  const int64_t tile = Default1DTileMinor(k);
-  const int64_t rows = ((k + tile - 1) / tile) * (tile / kLanes);
+  const xla::PrimitiveType type =
+      ConvertTo<xla::PrimitiveType>(logical.dtype());
+  const int bits = xla::primitive_util::StorageBitWidth(type);
+  TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=Covered by kernel_utils_test.
+      bits == 8 || bits == 16 || bits == 32, error::kInvalidArgument)
+      << "expected an 8-bit, 16-bit or 32-bit dtype, got " << ToString(logical);
+  const int64_t tile = Default1DTileMinor(type, k);
+  const int64_t rows =
+      ((k + tile - 1) / tile) * (tile / (ElementsPerWord(type) * kLanes));
   xla::Shape shape = xla::ShapeUtil::MakeShape(xla::S32, {rows, kLanes});
   *shape.mutable_layout() = layout;
   return shape;
@@ -132,7 +165,7 @@ BitcastToLogical1D(std::vector<std::unique_ptr<xla::PjRtBuffer>> results,
   const int64_t k = output_shape.dimensions()[0];
   const xla::PrimitiveType type =
       ConvertTo<xla::PrimitiveType>(output_shape.dtype());
-  const xla::Layout layout = Default1DLayout(Default1DTileMinor(k));
+  const xla::Layout layout = Default1DLayout(type, Default1DTileMinor(type, k));
   TT_ASSIGN_OR_RETURN(results[0],
                       WrapXlaError(results[0]->Bitcast(type, {k}, &layout),
                                    /*context=*/"failed to bitcast the kernel "
@@ -144,6 +177,37 @@ xla::Shape MakeRuntimeDimsShape(const int64_t rank) {
   xla::Shape dims = xla::ShapeUtil::MakeShape(xla::S32, {rank});
   *dims.mutable_layout() = Default1DLayout(kLanes);
   return dims;
+}
+
+xla::PrimitiveType KernelInputType(const xla::PrimitiveType type) {
+  switch (type) {
+    case xla::F16:
+      return xla::S16;
+    case xla::PRED:
+      return xla::U8;
+    default:
+      return type;
+  }
+}
+
+OperandsTransform MakeKernelInputTypeTransform(const xla::PrimitiveType type) {
+  const xla::PrimitiveType kernel_type = KernelInputType(type);
+  if (kernel_type == type) {
+    return nullptr;
+  }
+  return [type, kernel_type](xla::HloComputation::Builder& builder,
+                             absl::Span<xla::HloInstruction*> operands) {
+    ABSL_CHECK(!operands.empty())  // CRASH_OK=kernel construction bug
+        << "The kernel has no input to bitcast. This is a TorchTPU bug.";
+    ABSL_CHECK_EQ(  // CRASH_OK=kernel construction bug
+        operands[0]->shape().element_type(), type)
+        << "The kernel input has an unexpected element type. This is a "
+           "TorchTPU bug.";
+    xla::Shape shape = operands[0]->shape();
+    shape.set_element_type(kernel_type);
+    operands[0] = builder.AddInstruction(
+        xla::HloInstruction::CreateBitcast(shape, operands[0]));
+  };
 }
 
 UnboundedDynamicExecutionMetadata MakeUnaryDonatedOutputMetadata(

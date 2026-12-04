@@ -18,15 +18,22 @@
 
 #include <cstdint>
 #include <limits>
+#include <tuple>
 #include <utility>
+#include <vector>
 
+#include "absl/types/span.h"
 #include "csrc/common/cache_key.h"
 #include "csrc/common/shape.h"
 #include "csrc/common/status_test_utils.h"
+#include "csrc/experimental/precompiled_kernels/mosaic_custom_call.h"
 #include "csrc/ops/op_names.h"
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
 #include "stablehlo/integrations/cpp/builder/AttrTypeBuilderUtil.h"
+#include "xla/hlo/ir/hlo_computation.h"
+#include "xla/hlo/ir/hlo_instruction.h"
+#include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/layout.h"
 #include "xla/shape.h"
 #include "xla/xla_data.pb.h"
@@ -72,6 +79,97 @@ TEST(KernelUtilsTest, Vector32RowViewShape) {
     EXPECT_EQ(shape.element_type(), xla::S32);
     EXPECT_THAT(shape.dimensions(), ElementsAre(rows, kLanes));
     EXPECT_EQ(shape.layout(), layout);
+  }
+}
+
+TEST(KernelUtilsTest, ElementsPerWord) {
+  EXPECT_EQ(ElementsPerWord(xla::S64), 1);
+  EXPECT_EQ(ElementsPerWord(xla::F32), 1);
+  EXPECT_EQ(ElementsPerWord(xla::BF16), 2);
+  EXPECT_EQ(ElementsPerWord(xla::F16), 2);
+  EXPECT_EQ(ElementsPerWord(xla::S8), 4);
+  EXPECT_EQ(ElementsPerWord(xla::PRED), 4);
+}
+
+TEST(KernelUtilsTest, Default1DTileMinorOfPackedTypes) {
+  EXPECT_EQ(Default1DTileMinor(xla::S32, 1), kLanes);
+  EXPECT_EQ(Default1DTileMinor(xla::BF16, 1), 256);
+  EXPECT_EQ(Default1DTileMinor(xla::BF16, 300), 512);
+  EXPECT_EQ(Default1DTileMinor(xla::U8, 1), 512);
+  EXPECT_EQ(Default1DTileMinor(xla::U8, 1025), kTile);
+}
+
+TEST(KernelUtilsTest, Default1DLayoutOfPackedTypes) {
+  EXPECT_EQ(Default1DLayout(xla::S32, 256), Default1DLayout(256));
+  EXPECT_EQ(Default1DLayout(xla::BF16, 512),
+            xla::Layout({0}, {xla::Tile({512}), xla::Tile({kLanes}),
+                              xla::Tile({2, 1})}));
+  EXPECT_EQ(Default1DLayout(xla::PRED, kTile),
+            xla::Layout({0}, {xla::Tile({kTile}), xla::Tile({kLanes}),
+                              xla::Tile({4, 1})}));
+}
+
+TEST(KernelUtilsTest, Vector32RowViewShapeOfPackedTypes) {
+  const xla::Layout layout = MakeS32RowViewShape().layout();
+  // 16-bit: T(256) to T(1024) tiles, two 128-element rows per 128 words.
+  // 8-bit: T(512) and T(1024) tiles, four rows per 128 words.
+  for (const auto [dtype, k, rows] :
+       {std::tuple{ElementType::BF16, int64_t{1}, int64_t{1}},
+        {ElementType::BF16, 256, 1},
+        {ElementType::BF16, 257, 2},
+        {ElementType::BF16, 1025, 8},
+        {ElementType::I8, 1, 1},
+        {ElementType::I8, 513, 2},
+        {ElementType::I8, 1025, 4}}) {
+    SCOPED_TRACE(k);
+    TT_ASSERT_OK_AND_ASSIGN(const xla::Shape shape,
+                            Vector32RowViewShape(Shape({k}, dtype), layout));
+    EXPECT_EQ(shape.element_type(), xla::S32);
+    EXPECT_THAT(shape.dimensions(), ElementsAre(rows, kLanes));
+  }
+}
+
+TEST(KernelUtilsTest, Vector32RowViewShapeRejectsOtherShapes) {
+  const xla::Layout layout = MakeS32RowViewShape().layout();
+  EXPECT_FALSE(
+      Vector32RowViewShape(Shape({2, 128}, ElementType::I32), layout).ok());
+  EXPECT_FALSE(Vector32RowViewShape(Shape({}, ElementType::I32), layout).ok());
+  EXPECT_FALSE(
+      Vector32RowViewShape(Shape({128}, ElementType::I64), layout).ok());
+}
+
+TEST(KernelUtilsTest, KernelInputType) {
+  EXPECT_EQ(KernelInputType(xla::F16), xla::S16);
+  EXPECT_EQ(KernelInputType(xla::PRED), xla::U8);
+  for (const xla::PrimitiveType type :
+       {xla::F32, xla::BF16, xla::S32, xla::S16, xla::S8, xla::U8, xla::S64}) {
+    EXPECT_EQ(KernelInputType(type), type) << type;
+  }
+}
+
+TEST(KernelUtilsTest, MakeKernelInputTypeTransform) {
+  EXPECT_EQ(MakeKernelInputTypeTransform(xla::F32), nullptr);
+  EXPECT_EQ(MakeKernelInputTypeTransform(xla::U8), nullptr);
+  for (const auto [type, kernel_type] :
+       {std::pair{xla::F16, xla::S16}, std::pair{xla::PRED, xla::U8}}) {
+    const xla::Shape input =
+        MakeUnboundedShape(type, /*rank=*/1, {xla::Tile({kTile})});
+    xla::HloComputation::Builder builder("main");
+    xla::HloInstruction* const parameter = builder.AddInstruction(
+        xla::HloInstruction::CreateParameter(0, input, "p0"));
+    std::vector<xla::HloInstruction*> operands = {parameter};
+    OperandsTransform transform = MakeKernelInputTypeTransform(type);
+    ASSERT_NE(transform, nullptr);
+    transform(builder, absl::MakeSpan(operands));
+
+    // The parameter is bitcast to the kernel's type, with its dimensions and
+    // layout.
+    ASSERT_EQ(operands[0]->opcode(), xla::HloOpcode::kBitcast);
+    EXPECT_EQ(operands[0]->operand(0), parameter);
+    xla::Shape expected = input;
+    expected.set_element_type(kernel_type);
+    EXPECT_TRUE(xla::Shape::Equal()(operands[0]->shape(), expected))
+        << operands[0]->shape();
   }
 }
 

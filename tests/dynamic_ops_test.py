@@ -109,15 +109,28 @@ _NONZERO_KERNEL_DTYPES = frozenset(
     {torch.float32, torch.int32, torch.uint16, torch.uint8}
 )
 
+# Dtypes that the Mosaic unique kernels can't read, so their kernels need an
+# unbounded dynamic HLO bitcast, to int16 and uint8; see `KernelInputType`.
+_UNIQUE_BITCAST_DTYPES = frozenset({torch.float16, torch.bool})
 
-def _nonzero_kernels_disabled(dtype: torch.dtype) -> bool:
-  """Returns whether this libtpu is too old for the `dtype` nonzero kernels."""
+
+def _bitcast_kernels_disabled() -> bool:
+  """Returns whether this libtpu lacks unbounded dynamic HLO bitcasts."""
   return (
-      dtype not in _NONZERO_KERNEL_DTYPES
-      and oss_utils.is_oss()
+      oss_utils.is_oss()
       and (ver := utils.libtpu_version()) is not None
       and ver < (0, 0, 54)
   )
+
+
+def _nonzero_kernels_disabled(dtype: torch.dtype) -> bool:
+  """Returns whether this libtpu is too old for the `dtype` nonzero kernels."""
+  return dtype not in _NONZERO_KERNEL_DTYPES and _bitcast_kernels_disabled()
+
+
+def _unique_kernels_disabled(dtype: torch.dtype) -> bool:
+  """Returns whether this libtpu is too old for the `dtype` unique kernels."""
+  return dtype in _UNIQUE_BITCAST_DTYPES and _bitcast_kernels_disabled()
 
 
 def _nonzero_case(
@@ -392,10 +405,11 @@ def _unique_runs_case(lengths: tuple[int, ...]) -> tuple[str, torch.Tensor]:
   return name, x[torch.randperm(len(x), generator=generator)].to(torch.int32)
 
 
-# The kernels serve the values and counts graphs of int32 inputs of any rank
-# (`UniqueSortAndCount` flattens to a 1-D sorted tensor), one kernel per graph
-# and XLA default 1-D input tile (N rounded up to a power of two in
-# [128, 1024]).
+# The kernels serve the values and counts graphs of int32, float32, bfloat16,
+# float16, int16, int8, uint8 and bool inputs of any rank (`UniqueSortAndCount`
+# flattens to a 1-D sorted tensor), one kernel per graph, dtype and XLA default
+# 1-D input tile (N rounded up to a power of two in [128, 1024], or in
+# [128 * P, 1024] for dtypes that pack P = 2 or 4 128-element rows to a word).
 _UNIQUE_SERVED_CASES = (
     # All four input tiles T(128..1024) and all four output tiles T(128..1024).
     _unique_case(1, 1),
@@ -419,11 +433,75 @@ _UNIQUE_SERVED_CASES = (
         "shape_32x128_u300_int32",
         _unique_case(32 * 128, 300)[1].reshape(32, 128),
     ),
+    # float32: all four input and output tiles, and multiple windows.
+    _unique_case(1, 1, torch.float32),
+    _unique_case(129, 2, torch.float32),
+    _unique_case(257, 200, torch.float32),
+    _unique_case(512, 300, torch.float32),
+    _unique_case(40000, 1025, torch.float32),
+    # -0.0 and +0.0 are one run, and a NaN after a number starts a run. With
+    # more NaNs, their inverse indices would depend on the sort order.
+    (
+        "special_float32",
+        torch.tensor(
+            [0.0, -0.0, 1.5, float("-inf")] * 50
+            + [float("nan"), float("inf"), -1.5, 0.0]
+        ),
+    ),
+    # 16-bit dtypes: all three input and output tiles T(256..1024), packed
+    # output rows with an odd number of 128-value rows, and multiple windows.
+    # bfloat16 represents the integers in [-256, 256] exactly.
+    _unique_case(1, 1, torch.bfloat16),
+    _unique_case(300, 129, torch.bfloat16),
+    _unique_case(40000, 257, torch.bfloat16),
+    _unique_case(257, 200, torch.float16),
+    _unique_case(1025, 1025, torch.float16),
+    _unique_case(40000, 3000, torch.float16),
+    _unique_case(129, 2, torch.int16),
+    _unique_case(512, 300, torch.int16),
+    _unique_case(40000, 1025, torch.int16),
+    # Packed values end to end: U > 1024 values flush the staged output twice,
+    # U % 256 != 0 leaves a partial last row of word pairs, and negative values
+    # check that each value's high bits are masked off its packed neighbor.
+    _unique_case(5000, 2500, torch.int16),
+    # Negative values, whose high bits must not spill into the packed
+    # neighbor, ±0 and a NaN.
+    (
+        "special_bfloat16",
+        torch.tensor(
+            [0.0, -0.0, -1.5, float("-inf")] * 50
+            + [float("nan"), float("inf"), -2.0, 0.0],
+            dtype=torch.bfloat16,
+        ),
+    ),
+    # float16 subnormals widen to normal float32s, so they aren't flushed.
+    (
+        "special_float16",
+        torch.tensor(
+            [0.0, -0.0, -1.5, float("-inf"), 1e-5, -1e-5] * 50
+            + [float("nan"), float("inf"), -2.0, 0.0, 2e-5],
+            dtype=torch.float16,
+        ),
+    ),
+    # 8-bit dtypes: both input tiles T(512) and T(1024), outputs with one to
+    # four 128-value rows packed into a word, and multiple windows.
+    _unique_case(1, 1, torch.int8),
+    _unique_case(513, 129, torch.int8),
+    _unique_case(40000, 256, torch.int8),
+    # Packed values end to end: int8 has at most 256 values, so U < 1024 and
+    # nothing is flushed before `Finish`, which writes a partial last row of
+    # word quadruples (U % 512 != 0). Negative values check that each value's
+    # high bits are masked off its packed neighbors.
+    _unique_case(1000, 200, torch.int8),
+    _unique_case(300, 200, torch.uint8),
+    _unique_case(40000, 3, torch.uint8),
+    _unique_case(1, 1, torch.bool),
+    _unique_case(2048, 1, torch.bool),
+    _unique_case(40000, 2, torch.bool),
 )
 
 _UNIQUE_NOT_SERVED_CASES = (
-    # Not int32.
-    _unique_case(3000, 777, torch.float32),
+    # Not int32, float32, bfloat16, float16, int16, int8, uint8 or bool.
     _unique_case(3000, 777, torch.int64),
 )
 
@@ -731,17 +809,31 @@ class DynamicOpsTest(UnboundedDynamicKernelTestBase):
     # Warm up this size's sort graph, and the kernels, with one unique value.
     unique(torch.zeros_like(x).to("tpu"))
 
+    if _unique_kernels_disabled(x.dtype):
+      # The values graph, and the counts graph if requested, compile
+      # statically, unless the warm-up already compiled them for U = 1.
+      one_value = torch.unique(x).numel() == 1
+      self.run_and_check_cache(
+          unique,
+          x,
+          served=False,
+          static_compilations=0 if one_value else 1 + return_counts,
+      )
+      return
+
     _, result = self.run_and_check_cache(
         unique, x, served=True, dynamic_hits=2 if return_counts else 1
     )
     outputs = result if isinstance(result, tuple) else (result,)
     served_outputs = [outputs[0]] + ([outputs[-1]] if return_counts else [])
-    out_tile = min(max(128, 1 << (outputs[0].numel() - 1).bit_length()), 1024)
     for output in served_outputs:
       # (minor_to_major, tiles, element_size_in_bits); see unique.h.
+      packing = 4 // output.element_size() if output.element_size() < 4 else 1
+      tile = 1 << (output.numel() - 1).bit_length()
+      tile = min(max(128 * packing, tile), 1024)
+      tiles = [[tile]] + ([[128], [packing, 1]] if packing > 1 else [])
       self.assertEqual(
-          torch.tpu.get_device_layout_if_materialized(output),
-          ([0], [[out_tile]], 0),
+          torch.tpu.get_device_layout_if_materialized(output), ([0], tiles, 0)
       )
 
   @parameterized.named_parameters(
@@ -760,6 +852,58 @@ class DynamicOpsTest(UnboundedDynamicKernelTestBase):
         x,
         served=False,
         static_compilations=2 if return_counts else 1,
+    )
+
+  @parameterized.named_parameters(
+      ("float32", torch.float32, 1e-40), ("bfloat16", torch.bfloat16, 1e-39)
+  )
+  def test_unique_served_flushes_subnormals(
+      self, dtype: torch.dtype, subnormal: float
+  ):
+    # Like TPU float comparisons, and unlike PyTorch on CPU, the static
+    # UniqueSortAndCount graph that computes the number of unique values treats
+    # float32 and bfloat16 subnormals as zero. The kernels must agree with it,
+    # so compare with the CPU result for the input with its subnormals flushed.
+    x = torch.tensor(
+        [0.0, subnormal, -subnormal, 2 * subnormal, -0.0, 1.5] * 100
+        + [float("nan"), float("inf")],
+        dtype=dtype,
+    )
+    flushed = torch.where(
+        x.abs() < torch.finfo(dtype).tiny, torch.zeros_like(x), x
+    )
+    unique = functools.partial(torch.unique, return_counts=True)
+    unique(torch.zeros_like(x).to("tpu"))  # Warm up the sort graph.
+
+    self.run_and_check_cache(
+        unique, x, served=True, dynamic_hits=2, expected=unique(flushed)
+    )
+
+  @parameterized.product(
+      dtype=(torch.float32, torch.bfloat16, torch.float16),
+      return_counts=(False, True),
+  )
+  def test_unique_served_adjacent_nans(
+      self, dtype: torch.dtype, return_counts: bool
+  ):
+    # NaNs with the same bits sort next to each other, and each is its own
+    # unique value. Without `return_inverse`, since the inverse indices of
+    # several NaNs would depend on the sort order.
+    x = torch.tensor(
+        [1.5, float("nan"), -2.0, float("nan"), 0.0] * 60
+        + [float("nan"), float("inf")],
+        dtype=dtype,
+    )
+    unique = functools.partial(torch.unique, return_counts=return_counts)
+    unique(torch.zeros_like(x).to("tpu"))  # Warm up the sort graph.
+
+    if _unique_kernels_disabled(dtype):
+      self.run_and_check_cache(
+          unique, x, served=False, static_compilations=1 + return_counts
+      )
+      return
+    self.run_and_check_cache(
+        unique, x, served=True, dynamic_hits=2 if return_counts else 1
     )
 
 

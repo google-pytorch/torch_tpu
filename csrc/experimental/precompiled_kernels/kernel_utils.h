@@ -71,6 +71,23 @@ absl::StatusOr<std::unique_ptr<xla::PjRtLoadedExecutable>> CompileMosaicKernel(
 // Returns a 1-D layout `{0:T(tile_minor)}`.
 [[nodiscard]] xla::Layout Default1DLayout(int64_t tile_minor);
 
+// Returns the number of `type` elements that TPUs pack into a 32-bit word: 2
+// for 16-bit and 4 for 8-bit types, including PRED, which TPUs store as bytes,
+// and 1 for 32-bit and 64-bit types.
+[[nodiscard]] int64_t ElementsPerWord(xla::PrimitiveType type);
+
+// Returns XLA's default 1-D tile minor dimension for a `type` tensor of length
+// `size`: `size` rounded up to a power of two in [128 * packing, 1024], where
+// packing is `ElementsPerWord(type)`.
+[[nodiscard]] int64_t Default1DTileMinor(xla::PrimitiveType type, int64_t size);
+
+// Returns XLA's default 1-D layout of `type` with tile minor `tile_minor`:
+// `{0:T(tile_minor)}`, plus the inner tiles `(128)(packing,1)` that pack
+// `packing = ElementsPerWord(type)` 128-element rows into each word if it's
+// above 1.
+[[nodiscard]] xla::Layout Default1DLayout(xla::PrimitiveType type,
+                                          int64_t tile_minor);
+
 // Returns an unbounded dynamic shape of rank `rank` with a row-major layout
 // tiled by `tiles`.
 xla::Shape MakeUnboundedShape(xla::PrimitiveType type, int64_t rank,
@@ -80,17 +97,18 @@ xla::Shape MakeUnboundedShape(xla::PrimitiveType type, int64_t rank,
 // 128-element storage rows into a donated output.
 [[nodiscard]] xla::Shape MakeS32RowViewShape();
 
-// Maps a logical rank-one 32-bit shape [K] with XLA's default layout
-// {0:T(Bk)}, Bk = Default1DTileMinor(K), onto the S32[R,128] row view with
-// `layout` that occupies the same 4 * ceil(K/Bk) * Bk bytes:
-// R = ceil(K/Bk) * Bk / 128. Matches
+// Maps a logical rank-one shape [K] of a type of at most 32 bits, with XLA's
+// default layout `Default1DLayout(type, Bk)`, Bk = Default1DTileMinor(type, K),
+// onto the S32[R,128] row view with `layout` that occupies the same
+// 4 * ceil(K/Bk) * Bk / P bytes, where P = ElementsPerWord(type):
+// R = ceil(K/Bk) * Bk / (128 * P). Matches
 // `UnboundedDynamicExecutionMetadata::PhysicalOutputShapeFunc`.
 absl::StatusOr<xla::Shape> Vector32RowViewShape(const Shape& logical,
                                                 const xla::Layout& layout);
 
-// Bitcasts `results[0]`, the S32[R,128] row view of a rank-one 32-bit or 64-bit
-// output, back to its logical dtype and length K from
-// `logical_output_shapes[0]` with layout `{0:T(Default1DTileMinor(K))}`.
+// Bitcasts `results[0]`, the S32[R,128] row view of a rank-one output, back to
+// its logical dtype and length K from `logical_output_shapes[0]` with XLA's
+// default layout `Default1DLayout(type, Default1DTileMinor(type, K))`.
 // Matches `UnboundedDynamicExecutionMetadata::OutputTransform`.
 absl::StatusOr<std::vector<std::unique_ptr<xla::PjRtBuffer>>>
 BitcastToLogical1D(std::vector<std::unique_ptr<xla::PjRtBuffer>> results,
@@ -99,6 +117,19 @@ BitcastToLogical1D(std::vector<std::unique_ptr<xla::PjRtBuffer>> results,
 // Returns the static S32[rank]{0:T(128)} shape for a disjoint runtime dimension
 // metadata parameter.
 [[nodiscard]] xla::Shape MakeRuntimeDimsShape(int64_t rank);
+
+// Returns the element type that a kernel reads `type` inputs as. Mosaic rejects
+// F16 and PRED operands, so kernels read F16 inputs as S16 and PRED ones, which
+// TPUs store as bytes with the same layout as U8, as U8. Other types are
+// unchanged.
+[[nodiscard]] xla::PrimitiveType KernelInputType(xla::PrimitiveType type);
+
+// Returns an `OperandsTransform` that replaces parameter 0, of element type
+// `type`, by an HLO bitcast to `KernelInputType(type)`, or null if they're the
+// same. Unbounded dynamic HLO bitcasts require libtpu 0.0.54.dev20261125 or
+// newer.
+[[nodiscard]] OperandsTransform MakeKernelInputTypeTransform(
+    xla::PrimitiveType type);
 
 // Returns execution metadata for a kernel with one logical input (param 0),
 // one donated dynamic output (param 1), and their runtime dimension metadata

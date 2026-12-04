@@ -137,12 +137,16 @@ void ZeroHighWords(const kiln::HbmRef output) {
 }
 
 StagedOutput::StagedOutput(const kiln::HbmRef output, const int64_t planes,
-                           const int64_t tile_rows, const kiln::Scalar max_rows)
+                           const int64_t tile_rows, const kiln::Scalar max_rows,
+                           const int64_t packing)
     : output_(output),
       planes_(planes),
       tile_rows_(tile_rows),
-      max_groups_(max_rows >>
-                  std::countr_zero(static_cast<uint64_t>(tile_rows))),
+      packing_(packing),
+      max_groups_(packing > 1
+                      ? max_rows * packing
+                      : max_rows >>
+                            std::countr_zero(static_cast<uint64_t>(tile_rows))),
       stage_(kiln::AllocaVmem(kiln::i32(planes, 2 * kSublanes, kLanes))),
       packed_(
           kiln::AllocaVmem(kiln::i32(kSlots, tile_rows * kSublanes, kLanes))),
@@ -160,6 +164,11 @@ StagedOutput::StagedOutput(const kiln::HbmRef output, const int64_t planes,
              planes <= tile_rows)
       << "Each element must emit between 1 and `tile_rows` planes. This is a "
          "TorchTPU bug.";
+  ABSL_CHECK(  // CRASH_OK=compile-time kernel construction bug
+      packing == 1 ||
+      ((packing == 2 || packing == 4) && planes == 1 && tile_rows == 1))
+      << "Packing requires 2 or 4 elements per word, one plane and one row per "
+         "group. This is a TorchTPU bug.";
   kiln::Store(fill_, kiln::I32(0));
   kiln::Store(flush_count_, kiln::I32(0));
   kiln::Store(stage_, kiln::Zeros(kiln::i32(planes_, 2 * kSublanes, kLanes)));
@@ -221,10 +230,27 @@ void StagedOutput::Append(
 // so any `q` suffices.
 kiln::AsyncCopyDescriptor StagedOutput::FlushCopy(const kiln::IndexArg slot,
                                                   const kiln::Scalar q) const {
+  if (packing_ > 1) {
+    const int64_t rows = kSublanes / packing_;
+    return kiln::MakeAsyncCopy(packed_(slot, kiln::Slice(0, rows)),
+                               OutputRows(q >> PackingShift(), rows),
+                               flush_sems_(slot));
+  }
   const int64_t rows = tile_rows_ * kSublanes;
   return kiln::MakeAsyncCopy(packed_(slot, kiln::Slice(0, rows)),
                              OutputRows(tile_rows_ * q, rows),
                              flush_sems_(slot));
+}
+
+kiln::Tile StagedOutput::PackedRow(const int64_t first_group) const {
+  const int64_t bits = 32 / packing_;
+  kiln::Tile row = row_lane_.Full(0);
+  for (int64_t i = 0; i < packing_; ++i) {
+    const kiln::Tile group =
+        kiln::Load(stage_(0, kiln::Slice(first_group + i, 1)));
+    row |= (group & ((int64_t{1} << bits) - 1)) << (bits * i);
+  }
+  return row;
 }
 
 // Packs the 1024 staged elements into a flush slot (interleaving the planes of
@@ -239,7 +265,11 @@ void StagedOutput::Flush() {
     const kiln::AsyncCopyDescriptor copy = FlushCopy(slot, q);
     kiln::If(flushes >= kSlots, [&copy] { copy.Wait(); });
     kiln::VmemRef packed = packed_(slot);
-    if (tile_rows_ == 1) {
+    if (packing_ > 1) {
+      for (int64_t r = 0; r < kSublanes / packing_; ++r) {
+        kiln::Store(packed(kiln::Slice(r, 1)), PackedRow(packing_ * r));
+      }
+    } else if (tile_rows_ == 1) {
       kiln::Store(packed(kiln::Slice(0, kSublanes)),
                   kiln::Load(stage_(0, kiln::Slice(0, kSublanes))));
     } else {
@@ -270,6 +300,18 @@ void StagedOutput::Finish() {
   const kiln::Scalar q = flushes << kSublaneShift;
   const kiln::Scalar rows =
       Min((rem + (kLanes - 1)) >> kLaneShift, Max(max_groups_ - q, 0));
+  if (packing_ > 1) {
+    // Unstaged groups are zero, so packing whole rows writes zero padding.
+    // The flush slots are idle: all copies were waited for above.
+    for (int64_t r = 0; r < kSublanes / packing_; ++r) {
+      kiln::If(rows > packing_ * r, [this, q, r] {
+        kiln::Store(packed_(0, kiln::Slice(r, 1)), PackedRow(packing_ * r));
+        kiln::SyncCopy(packed_(0, kiln::Slice(r, 1)),
+                       OutputRows((q >> PackingShift()) + r, 1));
+      });
+    }
+    return;
+  }
   kiln::For(rows, [this, q](kiln::Scalar r) {
     const kiln::Scalar out_row = tile_rows_ * (q + r);
     for (int c = 0; c < planes_; ++c) {
