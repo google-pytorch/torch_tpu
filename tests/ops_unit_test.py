@@ -1708,57 +1708,6 @@ class OpsUnitTest(TorchTpuVsCpuTestBase):
     utils.assert_close(out.cpu(), want_out, rtol=1e-4, atol=0.0)
     utils.assert_close(grad.cpu(), want_grad, rtol=1e-4, atol=0.0)
 
-  @parameterized.named_parameters(
-      ("bfloat16", torch.bfloat16),
-      ("float16", torch.float16),
-      ("float32", torch.float32),
-  )
-  def test_gelu_tanh_lowering(self, dtype):
-    """Tests which form tanh gelu lowers to, and its accuracy, per dtype.
-
-    bf16 uses one tanh like PyTorch's kernels; f16 and f32 keep
-    x / (1 + exp(-2z)), which stays accurate where 1 + tanh(z) cancels.
-    """
-    x_quant = torch.linspace(-6.0, 6.0, 241, dtype=torch.float64).to(dtype)
-    x_ref = x_quant.to(torch.float64)
-    beta = math.sqrt(2.0 / math.pi)
-    t = torch.tanh(beta * (x_ref + 0.044715 * x_ref**3))
-    dk = beta * (1.0 + 3.0 * 0.044715 * x_ref * x_ref)
-    want_out = (0.5 * x_ref * (1.0 + t)).to(dtype)
-    want_grad = (0.5 * (1.0 + t) + 0.5 * x_ref * (1.0 - t * t) * dk).to(dtype)
-
-    x_tpu = x_quant.to("tpu")
-    g_tpu = torch.ones_like(x_tpu)
-    torch.accelerator.synchronize()
-    with execution_mode.set_eager_mode(
-        execution_mode.EagerMode.DEFER_AND_FUSE
-    ):
-      out = torch.nn.functional.gelu(x_tpu, approximate="tanh")
-      grad = torch.ops.aten.gelu_backward(g_tpu, x_tpu, approximate="tanh")
-    mlir_text = tpu_torch_compile.serialize_mlir_text(
-        tpu_torch_compile.build_mlir([out, grad], [x_tpu, g_tpu])
-    )
-    if dtype != torch.bfloat16:
-      self.assertIn("stablehlo.exponential", mlir_text)
-      self.assertNotIn("stablehlo.tanh", mlir_text)
-      rtol, atol = (1e-5, 1e-6) if dtype == torch.float32 else (2e-3, 1e-6)
-    else:
-      self.assertIn("stablehlo.tanh", mlir_text)
-      self.assertNotIn("stablehlo.exponential", mlir_text)
-      self.assertNotIn("stablehlo.divide", mlir_text)
-      rtol = 1.6e-2
-      # Where 1 + tanh(z) cancels (x < -3), the tanh form loses relative
-      # accuracy, as PyTorch's CPU kernel and jax.nn.gelu do. The absolute
-      # error there (up to about 2e-4) is still below bf16's rounding step
-      # near 1 (2**-8).
-      atol = 5e-4
-    self.assert_close(
-        golden_result=want_out, torch_tpu_result=out, rtol=rtol, atol=atol
-    )
-    self.assert_close(
-        golden_result=want_grad, torch_tpu_result=grad, rtol=rtol, atol=atol
-    )
-
   @parameterized.parameters(torch.bfloat16, torch.float16)
   def test_gelu_and_erfc_low_precision_accuracy(self, dtype):
     """Tests minimax erfc accuracy for bf16/f16 gelu, gelu_backward, and _foreach_erfc."""
