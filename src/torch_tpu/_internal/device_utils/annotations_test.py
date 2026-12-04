@@ -104,6 +104,38 @@ class AnnotationsTest(
       device_layout = tpu_annotations.TpuLayout(*device_layout_tuple)
       self.assertEqual(device_layout, layout)
 
+  def test_layout_context_1d_nested_tiling(self):
+    device = torch.device("tpu")
+    layout = tpu_annotations.TpuLayout(
+        minor_to_major=[0],
+        tiles=[[1024], [128], [2, 1]],
+    )
+    with tpu_annotations.LayoutContext(layout):
+      x = torch.ones(1024, dtype=torch.bfloat16).to(device)
+      torch.accelerator.synchronize()
+      device_layout_tuple = tpu_torch_compile.get_device_layout_if_materialized(
+          x
+      )
+      self.assertIsNotNone(device_layout_tuple)
+      device_layout = tpu_annotations.TpuLayout(*device_layout_tuple)
+      self.assertEqual(device_layout, layout)
+
+  def test_layout_context_0d_scalar_tiling(self):
+    device = torch.device("tpu")
+    layout = tpu_annotations.TpuLayout(
+        minor_to_major=[],
+        tiles=[[128]],
+    )
+    with tpu_annotations.LayoutContext(layout):
+      x = torch.tensor(1.0, dtype=torch.float32).to(device)
+      torch.accelerator.synchronize()
+      device_layout_tuple = tpu_torch_compile.get_device_layout_if_materialized(
+          x
+      )
+      self.assertIsNotNone(device_layout_tuple)
+      device_layout = tpu_annotations.TpuLayout(*device_layout_tuple)
+      self.assertEqual(device_layout, layout)
+
   def test_compiled_program_rejects_input_in_another_layout(self):
     device = torch.device("tpu")
     # Column-major. A 128x128 tensor's default layout is row-major,

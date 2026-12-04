@@ -16,8 +16,11 @@
 
 #include "csrc/ops/copy_from/cpu_to_tpu.h"
 
+#include <algorithm>
+#include <cstdint>
 #include <optional>
 #include <utility>
+#include <vector>
 
 #include "ATen/core/ATen_fwd.h"
 #include "ATen/core/TensorBody.h"
@@ -25,6 +28,8 @@
 #include "absl/log/absl_log.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
+#include "absl/strings/str_cat.h"
+#include "absl/types/span.h"
 #include "c10/core/ScalarType.h"
 #include "csrc/common/context_manager.h"
 #include "csrc/common/context_states.h"
@@ -84,6 +89,52 @@ bool ShouldConvertOnHostToKeepLayout(const at::Tensor& src,
          dest.scalar_type() != at::kFloat4_e2m1fn_x2 &&
          !GetContextState<LayoutContextState>().has_value() &&
          GetNonDefaultLayout(dest).has_value();
+}
+
+// Validates the layout of the active LayoutContext against the dimensions of
+// the tensor being copied, so that an invalid TpuLayout is reported in
+// PyTorch terms instead of failing inside the host-to-device transfer.
+absl::Status ValidateLayoutContext(const xla::Layout& layout,
+                                   absl::Span<const int64_t> dimensions) {
+  const int64_t rank = dimensions.size();
+  const absl::Span<const int64_t> minor_to_major = layout.minor_to_major();
+  bool is_permutation = static_cast<int64_t>(minor_to_major.size()) == rank;
+  std::vector<bool> seen(rank, false);
+  for (const int64_t dim : minor_to_major) {
+    if (!is_permutation) break;
+    is_permutation = dim >= 0 && dim < rank && !seen[dim];
+    if (is_permutation) seen[dim] = true;
+  }
+  TT_RET_CHECK(is_permutation, error::kInvalidArgument)
+      << "expected minor_to_major of the TpuLayout to be a permutation of "
+         "the dimensions of the "
+      << rank << "D tensor, got " << ToString(minor_to_major);
+  // Each tile level splits its tiled dimensions into (outer, inner), expanding
+  // the tiled rank; 0D scalars are left-padded to rank 1 for tiling in XLA.
+  int64_t tiled_rank = std::max<int64_t>(rank, 1);
+  for (const xla::Tile& tile : layout.tiles()) {
+    const absl::Span<const int64_t> tile_dims = tile.dimensions();
+    const int64_t tile_rank = static_cast<int64_t>(tile_dims.size());
+    TT_RET_CHECK(tile_rank >= 1 && tile_rank <= tiled_rank,
+                 error::kInvalidArgument)
+        << "expected tile of the TpuLayout to have "
+        << (tiled_rank == 1
+                ? "1 dimension"
+                : absl::StrCat("between 1 and ", tiled_rank, " dimensions"))
+        << ", got tile " << ToString(tile_dims);
+    for (const int64_t tile_dim : tile_dims) {
+      TT_RET_CHECK(tile_dim > 0 || tile_dim == xla::Tile::kCombineDimension ||
+                       tile_dim == xla::Tile::kMatchDimension,
+                   error::kInvalidArgument)
+          << "expected tile dimensions of the TpuLayout to be > 0, got tile "
+          << ToString(tile_dims);
+    }
+    tiled_rank += tile_rank;
+  }
+  TT_RET_CHECK(layout.element_size_in_bits() >= 0, error::kInvalidArgument)
+      << "expected element_size_in_bits of the TpuLayout to be >= 0, got "
+      << layout.element_size_in_bits();
+  return absl::OkStatus();
 }
 
 }  // namespace
@@ -146,6 +197,14 @@ absl::Status CopyCpuToTpu(const at::Tensor& src, const at::Tensor& dest,
   };
 
   TT_ASSIGN_OR_RETURN(TpuLayout tpu_layout, ResolveTpuLayout(effective_src));
+  if (!dest_layout_pushed) {
+    const std::optional<LayoutContextState> layout_context =
+        GetContextState<LayoutContextState>();
+    if (layout_context.has_value()) {
+      TT_RETURN_IF_ERROR(
+          ValidateLayoutContext(**layout_context, tpu_layout.sizes));
+    }
+  }
 
   // NOTE: we are intentionally copying from Tensor::data_ptr() here,
   // and **not** Tensor::storage().data_ptr().get().

@@ -103,6 +103,7 @@ csrc/ops/convolution/convolution_aten_kernels.cc: {total: 8, infeasible: 0}
 csrc/ops/convolution/convolution_checks.cc: {total: 16, infeasible: 0}
 csrc/ops/copy_from/copy_common.cc: {total: 2, infeasible: 0}
 csrc/ops/copy_from/copy_from_aten_kernels.cc: {total: 3, infeasible: 1}
+csrc/ops/copy_from/cpu_to_tpu.cc: {total: 4, infeasible: 0}
 csrc/ops/copy_from/tpu_to_cpu.cc: {total: 5, infeasible: 3}
 csrc/ops/copy_from/tpu_to_tpu.cc: {total: 2, infeasible: 1}
 csrc/ops/cross_entropy_loss/cross_entropy_loss_aten_kernels.cc: {total: 17, infeasible: 4}

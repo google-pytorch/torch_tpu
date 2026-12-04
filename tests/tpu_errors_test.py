@@ -258,6 +258,102 @@ class TpuOnlyErrorTest(et.TpuOnlyErrorTestBase):
     ):
       add_one(x).cpu()
 
+  @parameterized.named_parameters(
+      (
+          "minor_to_major_too_short",
+          (128, 128),
+          [0],
+          [[8, 128]],
+          0,
+          """to_copy(): expected minor_to_major of the TpuLayout to be a permutation of the dimensions of the 2D tensor, got [0]""",
+      ),
+      (
+          "minor_to_major_duplicate",
+          (128, 128),
+          [0, 0],
+          [[8, 128]],
+          0,
+          """to_copy(): expected minor_to_major of the TpuLayout to be a permutation of the dimensions of the 2D tensor, got [0, 0]""",
+      ),
+      (
+          "minor_to_major_out_of_range",
+          (128, 128),
+          [2, 0],
+          [[8, 128]],
+          0,
+          """to_copy(): expected minor_to_major of the TpuLayout to be a permutation of the dimensions of the 2D tensor, got [2, 0]""",
+      ),
+      (
+          "tile_rank_too_large_0d",
+          (),
+          [],
+          [[8, 128]],
+          0,
+          """to_copy(): expected tile of the TpuLayout to have 1 dimension, got tile [8, 128]""",
+      ),
+      (
+          "tile_rank_too_large_1d",
+          (128,),
+          [0],
+          [[8, 128]],
+          0,
+          """to_copy(): expected tile of the TpuLayout to have 1 dimension, got tile [8, 128]""",
+      ),
+      (
+          "tile_rank_too_large_1d_nested",
+          (1024,),
+          [0],
+          [[128], [2, 1, 1]],
+          0,
+          """to_copy(): expected tile of the TpuLayout to have between 1 and 2 dimensions, got tile [2, 1, 1]""",
+      ),
+      (
+          "tile_rank_too_large",
+          (128, 128),
+          [1, 0],
+          [[8, 128, 2]],
+          0,
+          """to_copy(): expected tile of the TpuLayout to have between 1 and 2 dimensions, got tile [8, 128, 2]""",
+      ),
+      (
+          "tile_empty",
+          (128, 128),
+          [1, 0],
+          [[]],
+          0,
+          """to_copy(): expected tile of the TpuLayout to have between 1 and 2 dimensions, got tile []""",
+      ),
+      (
+          "tile_dimension_not_positive",
+          (128, 128),
+          [1, 0],
+          [[0, 128]],
+          0,
+          """to_copy(): expected tile dimensions of the TpuLayout to be > 0, got tile [0, 128]""",
+      ),
+      (
+          "element_size_in_bits_negative",
+          (128, 128),
+          [1, 0],
+          [[8, 128]],
+          -1,
+          """to_copy(): expected element_size_in_bits of the TpuLayout to be >= 0, got -1""",
+      ),
+  )
+  @et.why_tpu_only("TpuLayout and LayoutContext are TPU-specific APIs.")
+  def test_layout_context_invalid_layout(
+      self, shape, minor_to_major, tiles, element_size_in_bits, message
+  ):
+    t = torch.ones(shape)
+    layout = torch.tpu.TpuLayout(
+        minor_to_major=minor_to_major,
+        tiles=tiles,
+        element_size_in_bits=element_size_in_bits,
+    )
+    with et.assert_raises_message(RuntimeError, tpu=message):
+      with torch.tpu.LayoutContext(layout):
+        t.to(et.device())
+
   @et.why_tpu_only("TODO: support complex128 dtype on TPU")
   def test_fill_complex128(self):
     with et.assert_raises_message(
