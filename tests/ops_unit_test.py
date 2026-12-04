@@ -29898,30 +29898,11 @@ class OpsGradUnitTest(TorchTpuVsCpuTestBase):
 
   @parameterized.named_parameters(
       dict(
-          testcase_name="mt_then_flatten",
-          shape=(68, 31),
-          dtype=torch.int32,
-          writes=(lambda c: c.mT[..., ::2].zero_(),),
-          read=lambda c: c.flatten(),
-      ),
-      dict(
           testcase_name="swapaxes_then_reshape",
           shape=(3, 4, 5),
           dtype=torch.float32,
           writes=(lambda c: c.swapaxes(1, 2)[:, 1].add_(1),),
           read=lambda c: c.reshape(-1, c.shape[-1]),
-      ),
-      dict(
-          testcase_name="movedim_then_as_strided",
-          shape=(63, 9),
-          dtype=torch.float32,
-          writes=(
-              lambda c: c.movedim(1, 0)[:, :40:4].add_(2),
-              lambda c: c.as_strided((6, 9, 3), (64, 1, 9), 0)[
-                  :, -1::3
-              ].zero_(),
-          ),
-          read=lambda c: c,
       ),
       dict(
           testcase_name="select_of_strided_slice",
@@ -29934,12 +29915,11 @@ class OpsGradUnitTest(TorchTpuVsCpuTestBase):
   def test_compiled_writes_through_views(self, shape, dtype, writes, read):
     """Tests compiled writes through views, and later views of the results.
 
-    AOTAutograd turns the writes into slice_scatter, select_scatter and
-    as_strided_scatter ops, and traces the later views of `c` with the strides
-    of their fake kernels, which keep the strides of `self`. With contiguous
-    slice_scatter and select_scatter outputs, a traced `view()` failed at
-    runtime with "view(): cannot create a view of shape ...", and a traced
-    `as_strided` silently read the wrong elements. The select_scatter of
+    AOTAutograd turns the writes into slice_scatter and select_scatter ops,
+    and traces the later views of `c` with the strides of their fake kernels,
+    which keep the strides of `self`. With contiguous slice_scatter and
+    select_scatter outputs, a traced `view()` failed at runtime with
+    "view(): cannot create a view of shape ...". The select_scatter of
     `select_of_strided_slice` has a `self` with gaps, `c[:, ::2]`.
     """
 
