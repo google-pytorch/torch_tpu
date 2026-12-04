@@ -12796,6 +12796,138 @@ class OpsUnitTest(TorchTpuVsCpuTestBase):
     self.assertFalse(sp_cpu_roundtrip.is_coalesced())
     self.assertEqual(sp_cpu_roundtrip.to_dense(), sp_cpu_src.to_dense())
 
+  def test_sparse_coo_requires_grad_and_backward(self):
+    indices_cpu = torch.tensor([[0, 2, 1], [1, 0, 2]], dtype=torch.long)
+    values_cpu = torch.tensor([1.5, -2.0, 3.0], dtype=torch.float32)
+    weights_cpu = torch.tensor([1.0, 2.0, 3.0], dtype=torch.float32)
+    emb_weights_cpu = torch.randn(4, 3, dtype=torch.float32)
+    emb_indices_cpu = torch.tensor([0, 2, 2], dtype=torch.long)
+
+    def run_autograd(device):
+      sp = torch.sparse_coo_tensor(
+          to(indices_cpu, device=device),
+          to(values_cpu, device=device),
+          (3, 3),
+          device=device,
+      )
+      self.assertFalse(sp.is_inference())
+      sp.requires_grad_(True)
+      (sp.coalesce().values() * to(weights_cpu, device=device)).sum().backward()
+      self.assertIsNotNone(sp.grad)
+      self.assertTrue(sp.grad.is_sparse)
+
+      # Verify sparse gradients emitted by embedding_sparse_backward also
+      # retain non-inference autograd dispatch keys.
+      w = torch.nn.Parameter(to(emb_weights_cpu.clone(), device=device))
+      emb_out = torch.nn.functional.embedding(
+          to(emb_indices_cpu, device=device), w, sparse=True
+      )
+      emb_out.sum().backward()
+      self.assertIsNotNone(w.grad)
+      self.assertTrue(w.grad.is_sparse)
+      self.assertFalse(w.grad.is_inference())
+      w.grad.requires_grad_(True)
+      self.assertIsNotNone(w.grad.to_dense().grad_fn)
+      return sp.grad.to_dense().detach(), w.grad.to_dense().detach()
+
+    self.assert_close_tpu_vs_cpu(run_autograd)
+
+  def test_sparse_coo_copy_preserves_dispatch_keys(self):
+    indices_cpu = torch.tensor([[0, 2, 1], [1, 0, 2]], dtype=torch.long)
+    values_cpu = torch.tensor([1.5, -2.0, 3.0], dtype=torch.float32)
+    emb_weights_cpu = torch.randn(4, 3, dtype=torch.float32)
+    emb_indices_cpu = torch.tensor([0, 2, 2], dtype=torch.long)
+
+    sp_cpu = torch.sparse_coo_tensor(
+        indices_cpu, values_cpu, (3, 3), device="cpu"
+    )
+    sp_tpu_via_to = sp_cpu.to("tpu")
+    self.assertFalse(sp_tpu_via_to.is_inference())
+    self.assertTrue(
+        torch._C._dispatch_keys(sp_tpu_via_to).has("AutocastPrivateUse1")
+    )
+    sp_tpu_via_to.requires_grad_(True)
+    self.assertIsNotNone(sp_tpu_via_to.to_dense().grad_fn)
+
+    sp_tpu_copy = torch.empty((3, 3), layout=torch.sparse_coo, device="tpu")
+    sp_tpu_copy.copy_(sp_cpu)
+    self.assertFalse(sp_tpu_copy.is_inference())
+    sp_tpu_copy.requires_grad_(True)
+    self.assertIsNotNone(sp_tpu_copy.to_dense().grad_fn)
+
+    sp_cpu_roundtrip = sp_tpu_copy.cpu()
+    self.assertFalse(sp_cpu_roundtrip.is_inference())
+    self.assertTrue(
+        torch._C._dispatch_keys(sp_cpu_roundtrip).has("AutocastCPU")
+    )
+
+    # Exercise CopySparseTensor (via CopyTensorGrad) in both directions by
+    # copying a dense parameter carrying a sparse .grad across TPU <-> CPU.
+    w = torch.nn.Parameter(to(emb_weights_cpu.clone(), device="tpu"))
+    torch.nn.functional.embedding(
+        to(emb_indices_cpu, device="tpu"), w, sparse=True
+    ).sum().backward()
+    with torch.no_grad():
+      w_cpu = w.cpu()
+      w_tpu = w_cpu.to("tpu")
+    for copied_grad, expected_device, expected_autocast_key in (
+        (w_cpu.grad, "cpu", "AutocastCPU"),
+        (w_tpu.grad, "tpu", "AutocastPrivateUse1"),
+    ):
+      self.assertIsNotNone(copied_grad)
+      self.assertTrue(copied_grad.is_sparse)
+      self.assertEqual(copied_grad.device.type, expected_device)
+      self.assertFalse(copied_grad.is_inference())
+      self.assertTrue(
+          torch._C._dispatch_keys(copied_grad).has(expected_autocast_key)
+      )
+      copied_grad.requires_grad_(True)
+      self.assertIsNotNone(copied_grad.to_dense().grad_fn)
+
+  def test_sparse_coo_inplace_in_inference_mode_bumps_version(self):
+    indices_cpu = torch.tensor([[0, 2, 1], [1, 0, 2]], dtype=torch.long)
+    values_cpu = torch.tensor([1.5, -2.0, 3.0], dtype=torch.float32)
+
+    def run(device):
+      sp = torch.sparse_coo_tensor(
+          to(indices_cpu, device=device),
+          to(values_cpu, device=device),
+          (3, 3),
+          device=device,
+      )
+      self.assertTrue(torch._C._dispatch_keys(sp).has("ADInplaceOrView"))
+      version_before = sp._version
+      # Inside inference_mode, ADInplaceOrView is not TLS-included, so only
+      # tensors carrying the key on their own key_set_ bump _version.
+      with torch.inference_mode():
+        sp.neg_()
+      return torch.tensor(sp._version - version_before)
+
+    self.assert_close_tpu_vs_cpu(run)
+
+  def test_sparse_coo_inference_mode(self):
+    indices_cpu = torch.tensor([[0, 2, 1], [1, 0, 2]], dtype=torch.long)
+    values_cpu = torch.tensor([1.5, -2.0, 3.0], dtype=torch.float32)
+
+    sp_tpu = torch.sparse_coo_tensor(
+        to(indices_cpu, device="tpu"),
+        to(values_cpu, device="tpu"),
+        (3, 3),
+        device="tpu",
+    )
+    self.assertTrue(torch._C._dispatch_keys(sp_tpu).has("AutocastPrivateUse1"))
+
+    with torch.inference_mode():
+      sp_inf = torch.sparse_coo_tensor(
+          to(indices_cpu, device="tpu"),
+          to(values_cpu, device="tpu"),
+          (3, 3),
+          device="tpu",
+      )
+      self.assertTrue(sp_inf.is_inference())
+      self.assertTrue(sp_inf.cpu().is_inference())
+      self.assertTrue(sp_inf.cpu().to("tpu").is_inference())
+
   @parameterized.named_parameters(
       ("bfloat16", torch.bfloat16, 256.0, 384.0),
       ("float16", torch.float16, 2048.0, 2176.0),

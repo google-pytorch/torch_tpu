@@ -45,6 +45,7 @@ torch_tpu_cc_library(
         "//csrc/ops:op_names",
         "//csrc/ops/macros:kernel",
         "//csrc/ops/resize:resize_aten_kernels",
+        "//csrc/ops/sparse_coo:tpu_sparse_tensor_impl",
         "//shims/torch:aten_headers",
         "//shims/torch:torch_headers",
         "//shims/torch/c10/core:base_headers",

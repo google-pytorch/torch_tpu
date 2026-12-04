@@ -19,20 +19,16 @@
 #include <string>
 #include <utility>
 
-#include "ATen/SparseTensorImpl.h"
 #include "ATen/core/ATen_fwd.h"
 #include "ATen/core/TensorBody.h"
 #include "ATen/ops/empty.h"
 #include "absl/status/statusor.h"
 #include "c10/core/Device.h"
-#include "c10/core/DispatchKey.h"
-#include "c10/core/DispatchKeySet.h"
 #include "c10/core/ScalarTypeToTypeMeta.h"
 #include "c10/core/TensorImpl.h"
 #include "c10/core/TensorOptions.h"
 #include "c10/util/Optional.h"
 #include "c10/util/intrusive_ptr.h"
-#include "c10/util/typeid.h"
 #include "csrc/common/aten_utils.h"
 #include "csrc/common/cache_key.h"
 #include "csrc/common/device_type.h"
@@ -45,6 +41,7 @@
 #include "csrc/ops/macros/kernel.h"
 #include "csrc/ops/op_names.h"
 #include "csrc/ops/resize/resize_aten_kernels.h"
+#include "csrc/ops/sparse_coo/tpu_sparse_tensor_impl.h"
 #include "torch/headeronly/core/DeviceType.h"
 #include "torch/headeronly/core/MemoryFormat.h"
 #include "tsl/profiler/lib/traceme.h"
@@ -121,27 +118,12 @@ SparseBuffers CopySparseBuffers(const at::Tensor& src_sparse,
   return {dest_indices, dest_values};
 }
 
-struct TpuSparseTensorImpl final : public at::SparseTensorImpl {
-  TpuSparseTensorImpl(const at::DispatchKeySet key_set,
-                      const caffe2::TypeMeta data_type,
-                      const c10::Device device)
-      : at::SparseTensorImpl(at::DispatchKeySet(c10::DispatchKey::SparseCPU),
-                             data_type) {
-    key_set_ = key_set;
-    device_opt_ = device;
-  }
-};
-
 at::Tensor CopySparseTensor(const at::Tensor& src_sparse,
                             const at::Tensor& target_ref, CopyType to_copy_type,
                             bool non_blocking) {
   auto [dest_indices, dest_values] =
       CopySparseBuffers(src_sparse, target_ref, to_copy_type, non_blocking);
-  const c10::DispatchKey dispatch_key =
-      dest_values.device().is_cpu() ? c10::DispatchKey::SparseCPU
-                                    : c10::DispatchKey::SparsePrivateUse1;
   auto impl = c10::make_intrusive<TpuSparseTensorImpl>(
-      at::DispatchKeySet(dispatch_key),
       c10::scalarTypeToTypeMeta(dest_values.scalar_type()),
       dest_values.device());
   impl->raw_resize_(src_sparse.sparse_dim(), src_sparse.dense_dim(),

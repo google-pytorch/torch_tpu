@@ -49,11 +49,24 @@ torch_tpu_cc_library(
 )
 
 torch_tpu_cc_library(
+    name = "tpu_sparse_tensor_impl",
+    hdrs = ["tpu_sparse_tensor_impl.h"],
+    deps = [
+        "//shims/torch:aten_headers",
+        "//shims/torch:torch_headers",
+        "//shims/torch/c10/core:base_headers",
+        "//shims/torch/c10/util:base_headers",
+        "@com_google_absl//absl/log:absl_check",
+    ],
+)
+
+torch_tpu_cc_library(
     name = "sparse_coo_aten_kernels",
     srcs = ["sparse_coo_aten_kernels.cc"],
     hdrs = ["sparse_coo_aten_kernels.h"],
     deps = [
         ":sparse_coo",
+        ":tpu_sparse_tensor_impl",
         "//csrc/common:aten_utils",
         "//csrc/common:cache_key",
         "//csrc/common:device_type",

@@ -33,8 +33,6 @@
 #include "absl/types/span.h"
 #include "c10/core/DefaultDtype.h"
 #include "c10/core/Device.h"
-#include "c10/core/DispatchKey.h"
-#include "c10/core/DispatchKeySet.h"
 #include "c10/core/Scalar.h"
 #include "c10/core/ScalarType.h"
 #include "c10/core/ScalarTypeToTypeMeta.h"
@@ -42,7 +40,6 @@
 #include "c10/core/TensorOptions.h"
 #include "c10/util/ArrayRef.h"
 #include "c10/util/intrusive_ptr.h"
-#include "c10/util/typeid.h"
 #include "csrc/common/aten_utils.h"
 #include "csrc/common/cache_key.h"
 #include "csrc/common/device_type.h"
@@ -63,6 +60,7 @@
 #include "csrc/ops/op_names.h"
 #include "csrc/ops/resize/resize_aten_kernels.h"
 #include "csrc/ops/sparse_coo/sparse_coo.h"
+#include "csrc/ops/sparse_coo/tpu_sparse_tensor_impl.h"
 #include "mlir/Support/LLVM.h"
 #include "stablehlo/integrations/cpp/builder/AttrTypeBuilderUtil.h"
 #include "stablehlo/integrations/cpp/builder/MlirBuilder.h"
@@ -78,11 +76,6 @@ at::Tensor ShallowCopyDetach(const at::Tensor& t) {
   return at::Tensor(t.unsafeGetTensorImpl()->shallow_copy_and_detach(
       t.unsafeGetTensorImpl()->version_counter(),
       /*allow_tensor_metadata_change=*/true));
-}
-
-c10::DispatchKey GetSparseDispatchKey(const at::Device& device) {
-  return device.is_cpu() ? c10::DispatchKey::SparseCPU
-                         : c10::DispatchKey::SparsePrivateUse1;
 }
 
 void SetSparseCooTensorInPlace(const at::Tensor& out, const int64_t sparse_dim,
@@ -376,17 +369,6 @@ at::Tensor& AddOutSparseSparse(const at::Tensor& self, const at::Tensor& other,
 
 }  // namespace
 
-struct TpuSparseTensorImpl final : public at::SparseTensorImpl {
-  TpuSparseTensorImpl(const at::DispatchKeySet key_set,
-                      const caffe2::TypeMeta data_type,
-                      const c10::Device device)
-      : at::SparseTensorImpl(at::DispatchKeySet(c10::DispatchKey::SparseCPU),
-                             data_type) {
-    key_set_ = key_set;
-    device_opt_ = device;
-  }
-};
-
 at::Tensor MakeSparseCooTensor(const int64_t sparse_dim,
                                const int64_t dense_dim,
                                const at::IntArrayRef sizes,
@@ -394,7 +376,6 @@ at::Tensor MakeSparseCooTensor(const int64_t sparse_dim,
                                const at::Tensor& values,
                                const bool is_coalesced) {
   auto impl = c10::make_intrusive<TpuSparseTensorImpl>(
-      at::DispatchKeySet(GetSparseDispatchKey(values.device())),
       c10::scalarTypeToTypeMeta(values.scalar_type()), values.device());
   impl->raw_resize_(sparse_dim, dense_dim, sizes);
   impl->set_indices_and_values_unsafe(ShallowCopyDetach(indices),
