@@ -244,9 +244,12 @@ class _PendingClusterPart:
 
   Attributes:
     requests: The requests of the pending cluster part.
+    num_missing_claims: How many claims the pending cluster part still needs
+      before it is complete.
   """
 
   requests: list[_RequestWithProcessGroupClaims]
+  num_missing_claims: int = 0
 
   @property
   def ranks(self) -> Sequence[int]:
@@ -269,7 +272,7 @@ class _PendingClusterPart:
 
   def is_complete(self) -> bool:
     """Returns whether no rank still has to claim one of its process groups."""
-    return not self.missing_ranks()
+    return not self.num_missing_claims
 
 
 class _PendingRequests:
@@ -314,7 +317,13 @@ class _PendingRequests:
         pending_part = self._join(
             pending_part, self._pending_part_of_rank[claimant]
         )
+      else:
+        # The process group gets its first claimant. The pending cluster part
+        # now needs a claim from every rank of the process group.
+        pending_part.num_missing_claims += len(state.process_group)
       state.add_claimant(request.rank, process_group_claim.claim)
+      # The rank of `request` made its claim.
+      pending_part.num_missing_claims -= 1
 
   def _join(
       self, first: _PendingClusterPart, second: _PendingClusterPart
@@ -331,6 +340,7 @@ class _PendingRequests:
     for request in moved.requests:
       self._pending_part_of_rank[request.rank] = into
     into.requests.extend(moved.requests)
+    into.num_missing_claims += moved.num_missing_claims
     return into
 
   def remove_pending_part(self, pending_part: _PendingClusterPart) -> None:

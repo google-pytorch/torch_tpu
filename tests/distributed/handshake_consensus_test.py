@@ -676,6 +676,7 @@ class PendingRequestsTest(seed_test_utils.RepeatableTest):
         self.pending.pending_part_of_rank,
         {0: pending_part, 1: pending_part, 2: pending_part},
     )
+    self.assertEqual(pending_part.num_missing_claims, 0)
     self.assertTrue(pending_part.is_complete())
 
   def test_smaller_pending_part_moves_to_the_larger_one(self) -> None:
@@ -693,6 +694,31 @@ class PendingRequestsTest(seed_test_utils.RepeatableTest):
     (pending_part,) = self.pending.pending_parts()
     self.assertIs(pending_part, larger_pending_part)
     self.assertLen(pending_part.requests, 4)
+
+  def test_pending_part_misses_the_claims_of_the_ranks_without_request(
+      self,
+  ) -> None:
+    self.add_request(0, [self.group_0_1])
+    self.add_request(1, [self.group_0_1, self.group_1_2])
+
+    # Rank 2 has not claimed `group_1_2` yet.
+    pending_part = self.pending.pending_part_of_rank[0]
+    self.assertEqual(pending_part.num_missing_claims, 1)
+    self.assertCountEqual(pending_part.missing_ranks(), [2])
+    self.assertFalse(pending_part.is_complete())
+
+  def test_joined_pending_part_keeps_the_missing_claims_of_both_parts(
+      self,
+  ) -> None:
+    self.add_request(0, [self.group_0_1])
+    # Rank 1 first claims `group_1_2`, which has no claimant, and then joins
+    # the pending cluster part of rank 0.
+    self.add_request(1, [self.group_1_2, self.group_0_1])
+
+    pending_part = self.pending.pending_part_of_rank[0]
+    self.assertEqual(pending_part.num_missing_claims, 1)
+    self.assertCountEqual(pending_part.missing_ranks(), [2])
+    self.assertFalse(pending_part.is_complete())
 
   def test_removed_pending_part_leaves_no_request_and_no_claimant(self) -> None:
     self.add_request(0, [self.group_0_1])
