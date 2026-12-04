@@ -16636,6 +16636,248 @@ Note: this function is intended to be used with the output produced by torch.lin
     ):
       torch.scatter(self_t, 0, index, src)
 
+  def test_scatter_rank2_self_scalar_src_tensor_out(self):
+    self_t = torch.zeros(5, 5, device=et.device())
+    index = torch.zeros(5, 5, dtype=torch.int64, device=et.device())
+    src = torch.tensor(1.0, device=et.device())
+    out = torch.empty(5, 5, device=et.device())
+
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""scatter(): expected the self tensor of shape [5, 5] to have the same rank as the src tensor of shape [], got 2 vs. 0""",
+        gpu="""Index tensor must have the same number of dimensions as src tensor""",
+    ):
+      torch.scatter(self_t, 0, index, src, out=out)
+
+  @parameterized.named_parameters(
+      dict(testcase_name="int16", dtype=torch.int16),
+      dict(testcase_name="int8", dtype=torch.int8),
+      dict(testcase_name="uint8", dtype=torch.uint8),
+      dict(testcase_name="float32", dtype=torch.float32),
+      dict(testcase_name="bfloat16", dtype=torch.bfloat16),
+      dict(testcase_name="float64", dtype=torch.float64),
+      dict(testcase_name="bool", dtype=torch.bool),
+  )
+  def test_scatter_invalid_index_dtype(self, dtype: torch.dtype):
+    dtype_name = _get_short_dtype_str(dtype)
+    self_t = torch.zeros(2, 3, device=et.device())
+    index = torch.zeros(1, 3, dtype=dtype, device=et.device())
+    src = torch.ones(2, 3, device=et.device())
+    out = torch.empty(2, 3, device=et.device())
+    self_0d = torch.tensor(0.0, device=et.device())
+    index_0d = torch.zeros((), dtype=dtype, device=et.device())
+    src_0d = torch.tensor(1.0, device=et.device())
+    out_0d = torch.empty((), device=et.device())
+
+    cases = [
+        (
+            "scatter_src_out",
+            "scatter",
+            lambda: torch.scatter(self_t, 0, index, src, out=out),
+        ),
+        (
+            "scatter_value_out",
+            "scatter",
+            lambda: torch.scatter(self_t, 0, index, 1.0, out=out),
+        ),
+        (
+            "scatter_reduce_legacy_out",
+            "scatter",
+            lambda: torch.ops.aten.scatter.reduce_out(
+                self_t, 0, index, src, reduce="add", out=out
+            ),
+        ),
+        (
+            "scatter_value_reduce_out",
+            "scatter",
+            lambda: torch.ops.aten.scatter.value_reduce_out(
+                self_t, 0, index, 1.0, reduce="add", out=out
+            ),
+        ),
+        (
+            "scatter_add_out",
+            "scatter_add",
+            lambda: torch.scatter_add(self_t, 0, index, src, out=out),
+        ),
+        (
+            "scatter_reduce_out",
+            "scatter_reduce",
+            lambda: torch.scatter_reduce(
+                self_t, 0, index, src, reduce="sum", out=out
+            ),
+        ),
+        (
+            "scatter_src_out_0d",
+            "scatter",
+            lambda: torch.scatter(self_0d, 0, index_0d, src_0d, out=out_0d),
+        ),
+    ]
+    for name, op_name, fn in cases:
+      with self.subTest(op=name):
+        with et.assert_raises_message(
+            RuntimeError,
+            tpu=f"""{op_name}(): expected the index dtype to be int32 or int64, got {dtype_name}""",
+            gpu="""scatter(): Expected dtype int32/int64 for index""",
+        ):
+          fn()
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="scatter_src_out",
+          op_name="scatter",
+          op=lambda s, idx, src, out: torch.scatter(s, 0, idx, src, out=out),
+          has_src=True,
+      ),
+      dict(
+          testcase_name="scatter_value_out",
+          op_name="scatter",
+          op=lambda s, idx, src, out: torch.scatter(s, 0, idx, 1.0, out=out),
+          has_src=False,
+      ),
+      dict(
+          testcase_name="scatter_reduce_legacy_out",
+          op_name="scatter",
+          op=lambda s, idx, src, out: torch.ops.aten.scatter.reduce_out(
+              s, 0, idx, src, reduce="add", out=out
+          ),
+          has_src=True,
+      ),
+      dict(
+          testcase_name="scatter_value_reduce_out",
+          op_name="scatter",
+          op=lambda s, idx, src, out: torch.ops.aten.scatter.value_reduce_out(
+              s, 0, idx, 1.0, reduce="add", out=out
+          ),
+          has_src=False,
+      ),
+      dict(
+          testcase_name="scatter_add_out",
+          op_name="scatter_add",
+          op=lambda s, idx, src, out: torch.scatter_add(
+              s, 0, idx, src, out=out
+          ),
+          has_src=True,
+      ),
+      dict(
+          testcase_name="scatter_reduce_out",
+          op_name="scatter_reduce",
+          op=lambda s, idx, src, out: torch.scatter_reduce(
+              s, 0, idx, src, reduce="sum", out=out
+          ),
+          has_src=True,
+      ),
+  )
+  def test_scatter_index_larger_than_self(self, op_name, op, has_src):
+    self_t = torch.zeros(2, 3, device=et.device())
+    index = torch.zeros(2, 5, dtype=torch.int64, device=et.device())
+    src = torch.ones(2, 5, device=et.device())
+    out = torch.empty(2, 3, device=et.device())
+    gpu_msg = (
+        """Expected index [2, 5] to be no larger than self [2, 3] apart from dimension 0 and to be no larger size than src [2, 5]"""
+        if has_src
+        else """Expected index [2, 5] to be no larger than self [2, 3] apart from dimension 0"""
+    )
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu=f"""{op_name}(): expected index size at dimension 1 to be <= self size (apart from dimension 0), got 5 vs. 3 for index shape [2, 5] and self shape [2, 3]""",
+        gpu=gpu_msg,
+    ):
+      op(self_t, index, src, out)
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="scatter_src_out_scatter_dim",
+          op_name="scatter",
+          op=lambda s, idx, src, out: torch.scatter(s, 1, idx, src, out=out),
+          self_shape=(2, 3),
+          index_shape=(2, 5),
+          src_shape=(2, 3),
+          bad_dim=1,
+          dim=1,
+      ),
+      dict(
+          testcase_name="scatter_src_out_non_scatter_dim",
+          op_name="scatter",
+          op=lambda s, idx, src, out: torch.scatter(s, 0, idx, src, out=out),
+          self_shape=(2, 5),
+          index_shape=(2, 4),
+          src_shape=(2, 3),
+          bad_dim=1,
+          dim=0,
+      ),
+      dict(
+          testcase_name="scatter_reduce_legacy_out",
+          op_name="scatter",
+          op=lambda s, idx, src, out: torch.ops.aten.scatter.reduce_out(
+              s, 1, idx, src, reduce="add", out=out
+          ),
+          self_shape=(2, 3),
+          index_shape=(2, 5),
+          src_shape=(2, 3),
+          bad_dim=1,
+          dim=1,
+      ),
+      dict(
+          testcase_name="scatter_add_out",
+          op_name="scatter_add",
+          op=lambda s, idx, src, out: torch.scatter_add(
+              s, 1, idx, src, out=out
+          ),
+          self_shape=(2, 3),
+          index_shape=(2, 5),
+          src_shape=(2, 3),
+          bad_dim=1,
+          dim=1,
+      ),
+      dict(
+          testcase_name="scatter_reduce_out",
+          op_name="scatter_reduce",
+          op=lambda s, idx, src, out: torch.scatter_reduce(
+              s, 1, idx, src, reduce="sum", out=out
+          ),
+          self_shape=(2, 3),
+          index_shape=(2, 5),
+          src_shape=(2, 3),
+          bad_dim=1,
+          dim=1,
+      ),
+      dict(
+          testcase_name="scatter_src_out_1d_index_0d_src",
+          op_name="scatter",
+          op=lambda s, idx, src, out: torch.scatter(s, 0, idx, src, out=out),
+          self_shape=(3,),
+          index_shape=(2,),
+          src_shape=(),
+          bad_dim=0,
+          dim=0,
+      ),
+      dict(
+          testcase_name="scatter_src_out_0d_index_empty_1d_src",
+          op_name="scatter",
+          op=lambda s, idx, src, out: torch.scatter(s, 0, idx, src, out=out),
+          self_shape=(3,),
+          index_shape=(),
+          src_shape=(0,),
+          bad_dim=0,
+          dim=0,
+      ),
+  )
+  def test_scatter_index_larger_than_src(
+      self, op_name, op, self_shape, index_shape, src_shape, bad_dim, dim
+  ):
+    self_t = torch.zeros(self_shape, device=et.device())
+    index = torch.zeros(index_shape, dtype=torch.int64, device=et.device())
+    src = torch.ones(src_shape, device=et.device())
+    out = torch.empty(self_shape, device=et.device())
+    idx_dim_size = 1 if not index_shape else index_shape[bad_dim]
+    src_dim_size = 1 if not src_shape else src_shape[bad_dim]
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu=f"""{op_name}(): expected index size at dimension {bad_dim} to be <= src size, got {idx_dim_size} vs. {src_dim_size} for index shape {list(index_shape)} and src shape {list(src_shape)}""",
+        gpu=f"""Expected index {list(index_shape)} to be no larger than self {list(self_shape)} apart from dimension {dim} and to be no larger size than src {list(src_shape)}""",
+    ):
+      op(self_t, index, src, out)
+
   @parameterized.named_parameters(
       dict(
           testcase_name="scatter",

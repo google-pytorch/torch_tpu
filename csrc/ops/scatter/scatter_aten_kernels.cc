@@ -24,6 +24,7 @@
 #include "ATen/MemoryOverlap.h"
 #include "ATen/core/ATen_fwd.h"
 #include "ATen/core/TensorBody.h"
+#include "ATen/native/NonEmptyUtils.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/types/span.h"
@@ -48,6 +49,7 @@
 #include "stablehlo/integrations/cpp/builder/AttrTypeBuilderUtil.h"
 #include "stablehlo/integrations/cpp/builder/MlirBuilder.h"
 #include "stablehlo/integrations/cpp/builder/StablehloBuilder.h"
+#include "torch/headeronly/core/ScalarType.h"
 
 namespace torch_tpu {
 namespace {
@@ -75,8 +77,9 @@ absl::Status Scatter(const at::Tensor& self, int64_t dim,
     at::assert_no_overlap(out, src);
   }
 
-  // Upstream scatter_shape_check returns early when index is empty, skipping
-  // rank and shape validation and leaving out as a copy of self.
+  // Upstream scatter_gather_dtype_check and scatter_shape_check return early
+  // when index is empty, skipping index dtype, rank, and shape validation and
+  // leaving out as a copy of self.
   if (index.numel() == 0) {
     TT_RETURN_IF_ERROR(ResizeTensorIfShapeDiffers(out, self.sizes()));
     if (!self.is_same(out) && self.numel() > 0) {
@@ -85,27 +88,60 @@ absl::Status Scatter(const at::Tensor& self, int64_t dim,
     return absl::OkStatus();
   }
 
+  TT_RET_CHECK(index.scalar_type() == at::ScalarType::Long ||
+                   index.scalar_type() == at::ScalarType::Int,
+               error::kInvalidArgument)
+      << "expected the index dtype to be int32 or int64, got "
+      << ToString(index.scalar_type());
+
   TT_ASSIGN_OR_RETURN(const auto output_dtype,
                       ConvertTo<mlir::ElementType>(out.scalar_type()));
   Dimensions output_dims = CopyIntVector(self.sizes());
 
-  // 0-dimensional self and index arguments will be cast to 1-dimensional.
-  const auto self_rank = self.dim() == 0 ? 1 : self.dim();
-  const auto index_rank = index.dim() == 0 ? 1 : index.dim();
+  // 0-dimensional self, index, and tensor src arguments are treated as
+  // 1-dimensional with size 1. Scalar src values are broadcast to `index`.
+  const int64_t self_rank = at::native::ensure_nonempty_dim(self.dim());
+  const int64_t index_rank = at::native::ensure_nonempty_dim(index.dim());
 
-  // 0-dimensional src arguments will be broadcast to match the rank of `index`.
-  const auto src_rank = (src.dim() == 0) ? index_rank : src.dim();
-
-  TT_RET_CHECK(self_rank == src_rank, error::kInvalidArgument)
-      << "expected the self tensor of shape " << ToString(self.sizes())
-      << " to have the same rank as the src tensor of shape "
-      << ToString(src.sizes()) << ", got " << self.dim() << " vs. "
-      << src.dim();
+  if (src_kind == ScatterSrcKind::kTensor) {
+    const int64_t src_rank = at::native::ensure_nonempty_dim(src.dim());
+    TT_RET_CHECK(self_rank == src_rank, error::kInvalidArgument)
+        << "expected the self tensor of shape " << ToString(self.sizes())
+        << " to have the same rank as the src tensor of shape "
+        << ToString(src.sizes()) << ", got " << self.dim() << " vs. "
+        << src.dim();
+  }
   TT_RET_CHECK(self_rank == index_rank, error::kInvalidArgument)
       << "expected the self tensor of shape " << ToString(self.sizes())
       << " to have the same rank as the index tensor of shape "
       << ToString(index.sizes()) << ", got " << self.dim() << " vs. "
       << index.dim();
+
+  for (int64_t d = 0; d < self_rank; ++d) {
+    if (d == dim) {
+      continue;
+    }
+    const int64_t index_size = at::native::ensure_nonempty_size(index, d);
+    const int64_t self_size = at::native::ensure_nonempty_size(self, d);
+    TT_RET_CHECK(index_size <= self_size, error::kInvalidArgument)
+        << "expected index size at dimension " << d
+        << " to be <= self size (apart from dimension " << dim << "), got "
+        << index_size << " vs. " << self_size << " for index shape "
+        << ToString(index.sizes()) << " and self shape "
+        << ToString(self.sizes());
+  }
+
+  if (src_kind == ScatterSrcKind::kTensor) {
+    for (int64_t d = 0; d < self_rank; ++d) {
+      const int64_t index_size = at::native::ensure_nonempty_size(index, d);
+      const int64_t src_size = at::native::ensure_nonempty_size(src, d);
+      TT_RET_CHECK(index_size <= src_size, error::kInvalidArgument)
+          << "expected index size at dimension " << d
+          << " to be <= src size, got " << index_size << " vs. " << src_size
+          << " for index shape " << ToString(index.sizes()) << " and src shape "
+          << ToString(src.sizes());
+    }
+  }
 
   if (auto unexpanded = TryUnexpandZeroStrideIndex(index)) {
     Dimensions squeezed_dims = std::move(unexpanded->squeezed_dims);

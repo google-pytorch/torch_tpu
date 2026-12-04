@@ -14920,8 +14920,81 @@ class OpsUnitTest(TorchTpuVsCpuTestBase):
               out=torch.zeros(3, 2, device=d).t(),
           ),
       ),
+      dict(
+          testcase_name="scatter_src_out_empty_float_index",
+          fn=lambda d: torch.scatter(
+              torch.arange(6, dtype=torch.float32, device=d).view(2, 3),
+              0,
+              torch.empty(0, dtype=torch.float32, device=d),
+              torch.ones(5, device=d),
+              out=torch.empty(2, 3, device=d),
+          ),
+      ),
   )
   def test_scatter_empty_index(self, fn):
+    self.assert_close_tpu_vs_cpu(fn)
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="scatter_src_out_int32_index",
+          fn=lambda d: torch.scatter(
+              torch.zeros(2, 3, device=d),
+              0,
+              torch.tensor([[1, 0, 1]], dtype=torch.int32, device=d),
+              torch.tensor([[10.0, 20.0, 30.0]], device=d),
+              out=torch.empty(2, 3, device=d),
+          ),
+      ),
+      dict(
+          testcase_name="scatter_value_out_int32_index",
+          fn=lambda d: torch.scatter(
+              torch.zeros(2, 3, device=d),
+              0,
+              torch.tensor([[1, 0, 1]], dtype=torch.int32, device=d),
+              5.0,
+              out=torch.empty(2, 3, device=d),
+          ),
+      ),
+      dict(
+          testcase_name="scatter_add_out_int32_index_larger_scatter_dim",
+          fn=lambda d: torch.scatter_add(
+              torch.zeros(2, 3, device=d),
+              0,
+              torch.tensor(
+                  [[0, 1, 0], [1, 1, 0], [0, 0, 1], [1, 0, 1]],
+                  dtype=torch.int32,
+                  device=d,
+              ),
+              torch.arange(12, dtype=torch.float32, device=d).view(4, 3),
+              out=torch.empty(2, 3, device=d),
+          ),
+      ),
+      dict(
+          testcase_name="scatter_reduce_out_int32_index",
+          fn=lambda d: torch.scatter_reduce(
+              torch.ones(2, 3, device=d),
+              1,
+              torch.tensor(
+                  [[2, 0, 1, 2], [1, 1, 0, 2]], dtype=torch.int32, device=d
+              ),
+              torch.arange(8, dtype=torch.float32, device=d).view(2, 4),
+              reduce="sum",
+              include_self=True,
+              out=torch.empty(2, 3, device=d),
+          ),
+      ),
+      dict(
+          testcase_name="scatter_src_out_1d_size1_index_0d_src",
+          fn=lambda d: torch.scatter(
+              torch.zeros(3, device=d),
+              0,
+              torch.tensor([1], dtype=torch.int64, device=d),
+              torch.tensor(7.0, device=d),
+              out=torch.empty(3, device=d),
+          ),
+      ),
+  )
+  def test_scatter_valid_index_dtype_and_bounds(self, fn):
     self.assert_close_tpu_vs_cpu(fn)
 
   def test_scatter_empty_index_out_slice_view_and_self_alias(self):
