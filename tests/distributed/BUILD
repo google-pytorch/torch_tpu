@@ -722,6 +722,13 @@ torch_tpu_py_test(
     name = "executable_unique_identifier_test",
     timeout = "long",
     srcs = ["executable_unique_identifier_test.py"],
+    env = {
+        # Ensure every rank compiles without hitting the tier-2/tier-3 cache,
+        # and avoid https://github.com/google-pytorch/torch_tpu/issues/6802 on
+        # TPU v7x.
+        "TORCH_TPU_TIER2_COMPILATION_CACHE": "disabled",
+        "TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT": "",
+    },
     tags = if_oss(
         ["exclusive"],
         [],
