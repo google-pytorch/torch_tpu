@@ -436,7 +436,6 @@ TEST(SymbolicViewPrimitive, ReshapeViewCacheKeys) {
 TEST(SymbolicViewPrimitive, TransposeViewCacheKeys) {
   // Create a fallback tensor which is only used when symbolic keygen fails
   at::Tensor tensor = at::empty({4, 6}).reshape({6, 4});
-  std::string no_sym_key = "cache_key{storage_offset:0, strides:[4,1]}";
 
   auto param_keys = OpParamCacheKeys::Empty();
   ViewSequence transpose = {TransposePrimitive{.permutation = {1, 0}}};
