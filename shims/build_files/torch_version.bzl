@@ -125,6 +125,7 @@ reset_torch_config = rule(
 _TORCH_DEP_PREFIXES = (
     "@pypi//torch:",
     "@pypi_cuda//torch:",
+    "@pypi_cuda_nightly//torch:",
     "@pypi_torch_",
     "@local_torch//",
 )
@@ -132,6 +133,7 @@ _TORCH_DEP_PREFIXES = (
 _TORCH_EXACT_DEPS = (
     "@pypi//torch",
     "@pypi_cuda//torch",
+    "@pypi_cuda_nightly//torch",
 )
 
 def is_backend_dep(dep):

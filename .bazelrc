@@ -636,6 +636,10 @@ build:local_torch --//shims/torch:local_torch=True
 # Config for running on CUDA GPUs
 common:cuda --//shims/torch:cuda_torch=True
 
+# Config for running on CUDA GPUs against pinned PyTorch nightly CUDA wheels
+# (aligned with internal PyTorch HEAD for error-message parity).
+common:cuda_nightly --//shims/torch:cuda_nightly_torch=True
+
 # Common config for testing the wheel
 common:wheel_common_test --config=wheel_base
 test:wheel_common_test --test_output=errors
