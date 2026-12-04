@@ -69,6 +69,7 @@ torch_tpu_py_test(
     srcs = ["benchmark_registry_test.py"],
     data = ["//perflab:benchmark_registry.pbtxt"],
     deps = [
+        "//perflab:batch_sweep_benchmarks",
         "//perflab:export",
         "//perflab:measure",
         "//perflab:target",

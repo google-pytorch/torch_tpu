@@ -354,15 +354,6 @@ class TpuOnlyErrorTest(et.TpuOnlyErrorTestBase):
       with torch.tpu.LayoutContext(layout):
         t.to(et.device())
 
-  @et.why_tpu_only("TODO: support complex128 dtype on TPU")
-  def test_fill_complex128(self):
-    with et.assert_raises_message(
-        NotImplementedError,
-        tpu="""fill_(): complex128 dtype is not supported""",
-    ):
-      t = torch.empty((2, 2), dtype=torch.complex128, device=et.device())
-      t.fill_(1.0)
-
   @et.why_tpu_only(
       "TPU masked_scatter uses int32 source offsets. GPU supports larger"
       " offsets."
@@ -660,25 +651,6 @@ Please use clone() or contiguous() to copy the tensor before writing""",
       with et.assert_raises_message(
           NotImplementedError,
           tpu=f"""{op_name}(): TorchTPU does not yet support dtype complex32""",
-      ):
-        fn()
-
-  @et.why_tpu_only("TODO: support complex128 dtype on TPU.")
-  def test_tensor_factories_complex128_unsupported(self):
-    t = torch.empty((2, 3), dtype=torch.float32, device=et.device())
-    for op_name, fn in (
-        (
-            "full",
-            lambda: torch.full(
-                (2, 3), 1.0, dtype=torch.complex128, device=et.device()
-            ),
-        ),
-        ("full_like", lambda: torch.full_like(t, 1.0, dtype=torch.complex128)),
-        ("new_full", lambda: t.new_full((2, 3), 1.0, dtype=torch.complex128)),
-    ):
-      with et.assert_raises_message(
-          NotImplementedError,
-          tpu=f"""{op_name}(): complex128 dtype is not supported""",
       ):
         fn()
 
@@ -1731,6 +1703,24 @@ Please use clone() or contiguous() to copy the tensor before writing""",
       ):
         op_fn(grad_output, indices, 10, -1, False)
 
+  @parameterized.named_parameters(
+      ("self", "self", "[4 (up to 8), 3]"),
+      ("indices", "indices", "[4 (up to 8)]"),
+  )
+  @et.why_tpu_only("Bounded dynamism is a TPU-specific feature.")
+  def test_embedding_renorm_dynamic_shape_arg(self, arg_name, shape_str):
+    weight = torch.ones(4, 3, dtype=torch.float32, device=et.device())
+    indices = torch.zeros(4, dtype=torch.int64, device=et.device())
+    if arg_name == "self":
+      dynamism.mark_dynamic(weight, 0, 2, 8)
+    else:
+      dynamism.mark_dynamic(indices, 0, 2, 8)
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu=f"""embedding_renorm_(): expected all dimensions of the {arg_name} tensor to be static, got 1 dynamic dimension within shape {shape_str}""",
+    ):
+      torch.ops.aten.embedding_renorm_(weight, indices, 1.0, 2.0)
+
   @et.why_tpu_only("Bounded dynamism is a TPU-specific feature.")
   def test_glu_dynamic_split_dim(self):
     with execution_mode.set_eager_mode(EagerMode.DEFER_AND_FUSE):
@@ -2016,9 +2006,50 @@ Please use clone() or contiguous() to copy the tensor before writing""",
           tpu="""scaled_dot_product_fused_attention_overrideable(): expected at most one batch dim not equal to 1 when a batch dim is dynamic, got shape [4, 3, 4, 16, 32]""",
       ):
         # cpu() is needed because the error is triggered inside the op builder.
+        torch.ops.aten._scaled_dot_product_fused_attention_overrideable(
+            query, key, value
+        )[0].cpu()
+
+  @et.why_tpu_only(
+      "Tests TorchTPU bounded-dynamism SDPA batch dimension validation."
+  )
+  def test_scaled_dot_product_attention_mismatched_dynamic_batch_dim(self):
+    with execution_mode.set_eager_mode(EagerMode.DEFER_AND_FUSE):
+      query = torch.ones(2, 4, 16, 32, device=et.device())
+      key = torch.ones(2, 4, 16, 32, device=et.device())
+      value = torch.ones(2, 4, 16, 32, device=et.device())
+      dynamism.mark_dynamic(query, 0, 2, 4)
+
+      with et.assert_raises_message(
+          RuntimeError,
+          tpu="""scaled_dot_product_fused_attention_overrideable(): expected 4D SDPA operands to have matching batch dimension dynamicness and size/bound, got tensor<2x4x16x32xf32> vs target batch size/bound 4 (dynamic)""",
+      ):
+        # cpu() is needed because the error is triggered inside the op builder.
         torch.nn.functional.scaled_dot_product_attention(
             query, key, value
         ).cpu()
+
+  @et.why_tpu_only(
+      "Tests internal _scaled_dot_product_fused_attention_overrideable 5D"
+      " bounded-dynamism batch validation."
+  )
+  def test_scaled_dot_product_fused_attention_overrideable_5d_mismatched_dynamic_batch(
+      self,
+  ):
+    with execution_mode.set_eager_mode(EagerMode.DEFER_AND_FUSE):
+      query = torch.ones(2, 1, 4, 16, 32, device=et.device())
+      key = torch.ones(2, 1, 4, 16, 32, device=et.device())
+      value = torch.ones(2, 1, 4, 16, 32, device=et.device())
+      dynamism.mark_dynamic(query, 0, 2, 4)
+
+      with et.assert_raises_message(
+          RuntimeError,
+          tpu="""scaled_dot_product_fused_attention_overrideable(): expected SDPA operands with rank != 4 to have matching batch dimensions and bounds, got tensor<?x1x4x16x32xf32, #stablehlo.bounds<4, ?, ?, ?, ?>>, tensor<2x1x4x16x32xf32> and tensor<2x1x4x16x32xf32>""",
+      ):
+        # cpu() is needed because the error is triggered inside the op builder.
+        torch.ops.aten._scaled_dot_product_fused_attention_overrideable(
+            query, key, value
+        )[0].cpu()
 
   @et.why_tpu_only(
       "Tests internal _scaled_dot_product_fused_attention_overrideable SHLO"
@@ -2027,13 +2058,13 @@ Please use clone() or contiguous() to copy the tensor before writing""",
   def test_scaled_dot_product_fused_attention_overrideable_mismatched_rank(
       self,
   ):
-    query = torch.ones(2, 4, 16, 32, device=et.device())
-    key = torch.ones(4, 16, 32, device=et.device())
-    value = torch.ones(2, 4, 16, 32, device=et.device())
+    query = torch.ones(2, 3, 4, 16, 32, device=et.device())
+    key = torch.ones(3, 4, 16, 32, device=et.device())
+    value = torch.ones(2, 3, 4, 16, 32, device=et.device())
 
     with et.assert_raises_message(
         RuntimeError,
-        tpu="""scaled_dot_product_fused_attention_overrideable(): expected query, key and value to have the same rank >= 3, got 4, 3 and 4""",
+        tpu="""scaled_dot_product_fused_attention_overrideable(): expected query, key and value to have matching batch dims with rank >= 3 or broadcastable 3D/4D ranks, got 5, 4 and 5""",
     ):
       # cpu() is needed because the error is triggered inside the op builder.
       torch.ops.aten._scaled_dot_product_fused_attention_overrideable(
@@ -2998,6 +3029,30 @@ Please use clone() or contiguous() to copy the tensor before writing""",
     ):
       with execution_mode.set_eager_mode(EagerMode.DEFER_AND_FUSE):
         torch.ops.higher_order.scan(gm, [init], [xs], [])
+
+  @et.why_tpu_only(
+      "TPU scan uses an int32 loop counter and rejects static scan dims >"
+      " INT32_MAX."
+  )
+  def test_scan_static_dim_exceeds_int32_max(self):
+    """Tests higher_order.scan rejects a static scan dim exceeding INT32_MAX."""
+
+    class Step(torch.nn.Module):
+
+      def forward(self, carry: torch.Tensor, x: torch.Tensor):
+        return carry + x, carry - x
+
+    device = et.device()
+    gm = torch.fx.symbolic_trace(Step())
+    init = torch.zeros((1,), dtype=torch.int8, device=device)
+    xs = torch.empty((2**31, 1), dtype=torch.int8, device=device)
+    with et.assert_raises_message(
+        NotImplementedError,
+        tpu="""create_scan_op(): expected scan dimension size to be <= 2147483647, got 2147483648""",
+    ):
+      with execution_mode.set_eager_mode(EagerMode.DEFER_AND_FUSE):
+        carry, _ = torch.ops.higher_order.scan(gm, [init], [xs], [])
+        carry.cpu()
 
   @et.why_tpu_only("For testing TPU compile API validation.")
   def test_missing_input_to_build_mlir(self):
@@ -5012,6 +5067,71 @@ module {
             -1,
         )
 
+  @et.why_tpu_only(
+      "CUDA reads grad/offset2bag as flat pointers without rank checks and does"
+      " not recompute empty offset2bag from offsets; TPU validates tensor ranks"
+      " and offsets length."
+  )
+  def test_embedding_bag_backward_tpu_shape_checks(self):
+    grad = torch.randn(2, 3, device="tpu")
+    weight = torch.randn(5, 3, device="tpu")
+    indices = torch.tensor([0, 1], dtype=torch.long, device="tpu")
+    offsets = torch.tensor([0, 1], dtype=torch.long, device="tpu")
+    o2b = torch.tensor([0, 1], dtype=torch.long, device="tpu")
+    o2b_2d = torch.tensor([[0, 1]], dtype=torch.long, device="tpu")
+    bs = torch.tensor([1, 1], dtype=torch.long, device="tpu")
+    maxi = torch.tensor([0, 1], dtype=torch.long, device="tpu")
+
+    with self.subTest("dense_backward_grad_not_2d"):
+      grad_1d = torch.randn(3, device="tpu")
+      with et.assert_raises_message(
+          RuntimeError,
+          tpu="""embedding_bag_dense_backward(): expected grad to be 2D, got 1D""",
+      ):
+        torch.ops.aten._embedding_bag_dense_backward(
+            grad_1d, indices, o2b, bs, maxi, 5, False, 0, None, -1
+        )
+
+    with self.subTest("dense_backward_offset2bag_not_1d"):
+      with et.assert_raises_message(
+          RuntimeError,
+          tpu="""embedding_bag_dense_backward(): expected offset2bag to be 1D, got 2D""",
+      ):
+        torch.ops.aten._embedding_bag_dense_backward(
+            grad, indices, o2b_2d, bs, maxi, 5, False, 0, None, -1
+        )
+
+    with self.subTest("psw_backward_offset2bag_not_1d"):
+      with et.assert_raises_message(
+          RuntimeError,
+          tpu="""embedding_bag_per_sample_weights_backward(): expected offset2bag to be 1D, got 2D""",
+      ):
+        torch.ops.aten._embedding_bag_per_sample_weights_backward(
+            grad, weight, indices, offsets, o2b_2d, 0, -1
+        )
+
+    with self.subTest("psw_backward_empty_o2b_offsets_not_1d"):
+      empty_o2b = torch.empty(0, dtype=torch.long, device="tpu")
+      offsets_2d = torch.tensor([[0, 1]], dtype=torch.long, device="tpu")
+      with et.assert_raises_message(
+          RuntimeError,
+          tpu="""embedding_bag_per_sample_weights_backward(): expected offsets to be 1D, got 2D""",
+      ):
+        torch.ops.aten._embedding_bag_per_sample_weights_backward(
+            grad, weight, indices, offsets_2d, empty_o2b, 0, -1
+        )
+
+    with self.subTest("psw_backward_empty_o2b_offsets_too_short"):
+      empty_o2b = torch.empty(0, dtype=torch.long, device="tpu")
+      short_offsets = torch.tensor([0], dtype=torch.long, device="tpu")
+      with et.assert_raises_message(
+          RuntimeError,
+          tpu="""embedding_bag_per_sample_weights_backward(): expected offsets length >= batch size (2), got 1""",
+      ):
+        torch.ops.aten._embedding_bag_per_sample_weights_backward(
+            grad, weight, indices, short_offsets, empty_o2b, 0, -1
+        )
+
   @et.why_tpu_only("PReLU weight shape broadcastability check on TPU.")
   def test_prelu_kernel_weight_shape_not_broadcastable(self):
     self_tensor = torch.ones(2, 3, device=et.device(), dtype=torch.float32)
@@ -5465,6 +5585,14 @@ module {
     ):
       torch.ops.ao.reload(y, torch.device("tpu", 1))
 
+  def _reset_libtpu_version_for_test(self) -> None:
+    original_version = env.get_libtpu_version()
+    # Cleanups run LIFO: reset to unset first, then restore original_version.
+    if original_version is not None:
+      self.addCleanup(env.set_libtpu_version, original_version)
+    self.addCleanup(env.reset_libtpu_version_for_testing)
+    env.reset_libtpu_version_for_testing()
+
   @parameterized.named_parameters(
       ("non_numeric", "not_a_version"),
       ("double_dot", "1..2"),
@@ -5472,8 +5600,7 @@ module {
   )
   @et.why_tpu_only("libtpu only present for TPU devices.")
   def test_invalid_libtpu_version(self, version: str):
-    env.reset_libtpu_version_for_testing()
-    self.addCleanup(env.reset_libtpu_version_for_testing)
+    self._reset_libtpu_version_for_test()
 
     with et.assert_raises_message(
         RuntimeError,
@@ -5491,8 +5618,7 @@ module {
   )
   @et.why_tpu_only("libtpu only present for TPU devices.")
   def test_overflowing_libtpu_version(self, version: str, component: str):
-    env.reset_libtpu_version_for_testing()
-    self.addCleanup(env.reset_libtpu_version_for_testing)
+    self._reset_libtpu_version_for_test()
 
     with et.assert_raises_message(
         RuntimeError,
@@ -5502,8 +5628,7 @@ module {
 
   @et.why_tpu_only("libtpu only present for TPU devices.")
   def test_reset_different_libtpu_version(self):
-    env.reset_libtpu_version_for_testing()
-    self.addCleanup(env.reset_libtpu_version_for_testing)
+    self._reset_libtpu_version_for_test()
 
     env.set_libtpu_version("0.1.0")
     with et.assert_raises_message(
@@ -6197,6 +6322,101 @@ module {
         tpu=tpu_msg,
     ):
       torch.ops.aten.unfold_backward(grad_in, input_sizes, 0, size, step)
+
+  @et.why_tpu_only(
+      "PyTorch CUDA allows cross-device copy_() between CPU and CUDA tensors in"
+      " select_scatter."
+  )
+  def test_select_scatter_mixed_device_errors(self):
+    self_empty_tpu = torch.empty(0, 3, dtype=torch.float32, device=et.device())
+    src_empty_cpu = torch.empty(0, dtype=torch.float32, device="cpu")
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""select_scatter(): expected src to be on tpu, got cpu""",
+    ):
+      torch.select_scatter(self_empty_tpu, src_empty_cpu, dim=1, index=0)
+
+    self_empty_cpu = torch.empty(0, 3, dtype=torch.float32, device="cpu")
+    src_empty_tpu = torch.empty(0, dtype=torch.float32, device=et.device())
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""select_scatter(): expected self to be on tpu, got cpu""",
+    ):
+      torch.select_scatter(self_empty_cpu, src_empty_tpu, dim=1, index=0)
+
+  @et.why_tpu_only(
+      "PyTorch CUDA allows cross-device copy_() between CPU and CUDA tensors in"
+      " slice_scatter."
+  )
+  def test_slice_scatter_mixed_device_errors(self):
+    self_tpu = torch.zeros(4, 3, dtype=torch.float32, device=et.device())
+    src_empty_slice_cpu = torch.zeros(0, 3, dtype=torch.float32, device="cpu")
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""slice_scatter(): expected src to be on tpu, got cpu""",
+    ):
+      torch.slice_scatter(
+          self_tpu, src_empty_slice_cpu, dim=0, start=2, end=2, step=1
+      )
+
+    self_empty_cpu = torch.zeros(0, 3, dtype=torch.float32, device="cpu")
+    src_empty_tpu = torch.zeros(0, 2, dtype=torch.float32, device=et.device())
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""slice_scatter(): expected self to be on tpu, got cpu""",
+    ):
+      torch.slice_scatter(
+          self_empty_cpu, src_empty_tpu, dim=1, start=0, end=2, step=1
+      )
+
+  @et.why_tpu_only("Bounded dynamism is TPU-specific.")
+  def test_slice_scatter_dynamic_src_strided_unsupported(self):
+    with execution_mode.set_eager_mode(EagerMode.DEFER_AND_FUSE):
+      self_tpu = torch.zeros(10, 3, dtype=torch.float32, device=et.device())
+      src_tpu = torch.ones(4, 3, dtype=torch.float32, device=et.device())
+      dynamism.mark_dynamic(src_tpu, 0, 2, 8)
+      with et.assert_raises_message(
+          NotImplementedError,
+          tpu="""slice_scatter(): dynamic slice dimension 0 with step > 1 is not supported""",
+      ):
+        torch.slice_scatter(
+            self_tpu, src_tpu, dim=0, start=0, end=8, step=2
+        ).cpu()
+
+      self_dyn = torch.zeros(10, 3, dtype=torch.float32, device=et.device())
+      src_static = torch.ones(2, 3, dtype=torch.float32, device=et.device())
+      dynamism.mark_dynamic(self_dyn, 0, 6, 12)
+      with et.assert_raises_message(
+          NotImplementedError,
+          tpu="""slice_scatter(): dynamic slice dimension 0 with negative start and step > 1 is not supported""",
+      ):
+        torch.slice_scatter(
+            self_dyn, src_static, dim=0, start=-4, end=None, step=2
+        ).cpu()
+
+  @parameterized.named_parameters(
+      ("linspace", "linspace"),
+      ("logspace", "logspace"),
+  )
+  @et.why_tpu_only(
+      "TorchTPU expands packed float4_e2m1fn_x2 dimensions by 2 on device and"
+      " rejects int64 overflow in SafeMultiply, whereas CUDA does not pack"
+      " device dimensions by 2x."
+  )
+  def test_range_float4_zero_sized_out_packed_dim_overflow(self, op_name):
+    out = (
+        torch.empty((0,), dtype=torch.uint8, device=et.device())
+        .view(torch.float4_e2m1fn_x2)
+        .as_strided((0, 5_000_000_000_000_000_000), (1, 1))
+    )
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu=f"""{op_name}(): product of 5000000000000000000 and 2 overflows as int64""",
+    ):
+      if op_name == "logspace":
+        torch.logspace(0, 1, steps=0, out=out)
+      else:
+        torch.linspace(0, 1, steps=0, out=out)
 
 
 class PyBindErrorUtilsErrorsTest(et.TpuOnlyErrorTestBase):
@@ -8121,6 +8341,165 @@ class ThnnFusedRnnCellErrorsTest(et.TpuOnlyErrorTestBase):
         tpu="""thnn_fused_lstm_cell(): expected 'input_bias' and 'hidden_bias' to both be provided or both be None, got input_bias: None, hidden_bias: Tensor""",
     ):
       torch.ops.aten._thnn_fused_lstm_cell(ig, hg, cx, None, hb)
+
+
+class ConvertIndicesTpuErrorTest(et.TpuOnlyErrorTestBase):
+  """TPU-only overlap checks for index conversion out kernels."""
+
+  @et.why_tpu_only(
+      "PyTorch's structured _convert_indices_from_coo_to_csr.out kernel uses"
+      " set_output_raw_strided without memory overlap checks on CPU/CUDA,"
+      " whereas TorchTPU validates out= overlap explicitly."
+  )
+  def test_convert_indices_from_coo_to_csr_out_overlap(self):
+    row_indices = torch.tensor([0, 1], dtype=torch.int64, device=et.device())
+    input_overlap_msg = """convert_indices_from_coo_to_csr(): unsupported operation: some elements of the input tensor and the written-to tensor refer to a single memory location"""
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu=input_overlap_msg,
+    ):
+      torch._convert_indices_from_coo_to_csr(
+          row_indices, size=2, out=row_indices
+      )
+
+    base = torch.zeros((4,), dtype=torch.int64, device=et.device())
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu=input_overlap_msg,
+    ):
+      torch._convert_indices_from_coo_to_csr(base[:2], size=2, out=base[1:])
+
+    expanded = torch.zeros((1,), dtype=torch.int64, device=et.device()).expand(
+        3
+    )
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""convert_indices_from_coo_to_csr(): unsupported operation: more than one element of the written-to tensor refers to a single memory location""",
+    ):
+      torch._convert_indices_from_coo_to_csr(row_indices, size=2, out=expanded)
+
+  @et.why_tpu_only(
+      "PyTorch's structured _convert_indices_from_csr_to_coo.out kernel uses"
+      " set_output_raw_strided without memory overlap checks on CPU/CUDA,"
+      " whereas TorchTPU validates out= overlap explicitly."
+  )
+  def test_convert_indices_from_csr_to_coo_out_overlap(self):
+    crow = torch.tensor([0, 2], dtype=torch.int64, device=et.device())
+    col = torch.tensor([0, 1], dtype=torch.int64, device=et.device())
+    input_overlap_msg = """convert_indices_from_csr_to_coo(): unsupported operation: some elements of the input tensor and the written-to tensor refer to a single memory location"""
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu=input_overlap_msg,
+    ):
+      torch._convert_indices_from_csr_to_coo(crow, col, out=crow)
+
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu=input_overlap_msg,
+    ):
+      torch._convert_indices_from_csr_to_coo(crow, col, out=col)
+
+    expanded = torch.zeros((1,), dtype=torch.int64, device=et.device()).expand(
+        2, 2
+    )
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""convert_indices_from_csr_to_coo(): unsupported operation: more than one element of the written-to tensor refers to a single memory location""",
+    ):
+      torch._convert_indices_from_csr_to_coo(crow, col, out=expanded)
+
+  @parameterized.named_parameters(
+      ("total_nnz_zero", [0, 0], (0,)),
+      ("nrows_zero", [0], (1,)),
+  )
+  @et.why_tpu_only(
+      "CPU/CUDA return early on total_nnz == 0 or nrows == 0 before invoking"
+      " copy_ on col_indices, whereas TorchTPU uniformly rejects shell"
+      " col_indices up front."
+  )
+  def test_convert_indices_from_csr_to_coo_empty_shell_col_dtype(
+      self, crow_vals, col_shape
+  ):
+    crow = torch.tensor(crow_vals, dtype=torch.int64, device=et.device())
+    col = torch.zeros(col_shape, dtype=torch.uint8, device=et.device()).view(
+        torch.float4_e2m1fn_x2
+    )
+    with et.assert_raises_message(
+        NotImplementedError,
+        tpu="""convert_indices_from_csr_to_coo(): not implemented for float4_e2m1fn_x2""",
+    ):
+      torch._convert_indices_from_csr_to_coo(crow, col)
+
+  @et.why_tpu_only("Bounded dynamism is a TorchTPU feature.")
+  def test_convert_indices_from_coo_to_csr_dynamic_bound_exceeds_int32(self):
+    self_ph = tpu_torch_compile.dynamic_placeholder(
+        [2], torch.int32, tpu_torch_compile.TensorBounds(([0], [1 << 31]))
+    )
+    with execution_mode.set_eager_mode(EagerMode._INTERNAL_COMPILE_FX_GRAPH):
+      out_ph = torch._convert_indices_from_coo_to_csr(self_ph, size=4)
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""convert_indices_from_coo_to_csr(): bounded dynamic dimension 0 upper bound 2147483648 exceeds int32 maximum""",
+    ):
+      tpu_torch_compile.build_mlir(
+          [out_ph], [self_ph], use_stablehlo_bounds=True
+      )
+
+  @et.why_tpu_only("Bounded dynamism is a TorchTPU feature.")
+  def test_convert_indices_from_csr_to_coo_dynamic_bounds_errors(self):
+    crow_ph = tpu_torch_compile.dynamic_placeholder(
+        [2], torch.int32, tpu_torch_compile.TensorBounds(([0], [1 << 31]))
+    )
+    col_ph = tpu_torch_compile.placeholder([2], torch.int32, False)
+    with execution_mode.set_eager_mode(EagerMode._INTERNAL_COMPILE_FX_GRAPH):
+      out_ph = torch._convert_indices_from_csr_to_coo(crow_ph, col_ph)
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""convert_indices_from_csr_to_coo(): bounded dynamic dimension 0 upper bound 2147483648 exceeds int32 maximum""",
+    ):
+      tpu_torch_compile.build_mlir(
+          [out_ph], [crow_ph, col_ph], use_stablehlo_bounds=True
+      )
+
+    crow_static_ph = tpu_torch_compile.placeholder([3], torch.int32, False)
+    col_over_ph = tpu_torch_compile.dynamic_placeholder(
+        [2], torch.int32, tpu_torch_compile.TensorBounds(([0], [1 << 31]))
+    )
+    with execution_mode.set_eager_mode(EagerMode._INTERNAL_COMPILE_FX_GRAPH):
+      out_col_over_ph = torch._convert_indices_from_csr_to_coo(
+          crow_static_ph, col_over_ph
+      )
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""convert_indices_from_csr_to_coo(): bounded dynamic dimension 0 upper bound 2147483648 exceeds int32 maximum""",
+    ):
+      tpu_torch_compile.build_mlir(
+          [out_col_over_ph],
+          [crow_static_ph, col_over_ph],
+          use_stablehlo_bounds=True,
+      )
+
+    crow_batch_ph = tpu_torch_compile.dynamic_placeholder(
+        [2, 3], torch.int32, tpu_torch_compile.TensorBounds(([0], [1 << 30]))
+    )
+    col_batch_ph = tpu_torch_compile.dynamic_placeholder(
+        [2, 2],
+        torch.int32,
+        tpu_torch_compile.TensorBounds(([0, 1], [1 << 30, 1 << 35])),
+    )
+    with execution_mode.set_eager_mode(EagerMode._INTERNAL_COMPILE_FX_GRAPH):
+      out_overflow_ph = torch._convert_indices_from_csr_to_coo(
+          crow_batch_ph, col_batch_ph
+      )
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""convert_indices_from_csr_to_coo(): product of dimension sizes [1073741824, 34359738368] overflows as int64""",
+    ):
+      tpu_torch_compile.build_mlir(
+          [out_overflow_ph],
+          [crow_batch_ph, col_batch_ph],
+          use_stablehlo_bounds=True,
+      )
 
 
 if __name__ == "__main__":
