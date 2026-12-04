@@ -99,6 +99,26 @@ def _if_tpu_v7(v7_value: _T, other_value: _T) -> _T:
   return other_value
 
 
+def _if_oss(oss_value: _T, internal_value: _T) -> _T:
+  """Returns `oss_value` in OSS, or `internal_value` in Google-internal build.
+
+  Python counterpart of `if_oss` in build_files/build_defs.bzl, e.g. to exclude
+  tests that fail due to Google-specific test environment issues only, which
+  still run in OSS:
+
+    "TestFoo": [
+        "test_bar",
+        *_if_oss([], ["test_baz"]),
+    ]
+
+  Args:
+    oss_value: The value to return in OSS.
+    internal_value: The value to return in Google-internal build.
+  """
+  return oss_value  # copybara:comment(oss-only)
+  # copybara:uncomment return internal_value
+
+
 _MethodExclusion: TypeAlias = str | Mapping[str, Sequence[torch.dtype]]
 _ClassExclusions: TypeAlias = (
     str | Sequence[str] | Mapping[str, _MethodExclusion]
@@ -157,14 +177,19 @@ TEST_EXCLUSIONS: Final[_TestExclusions] = {
     },
     "dynamo/test_repros": {
         "ReproTestsDevice": [
-            "test_custom_op_mutation_with_noop_add",
-            "test_data_attr_mutation_with_noop_add",
             "test_layer_norm_mixed_dtype_aot_eager_decomp_partition_errors",
             "test_mem_leak_guards",
             "test_memleak_when_graph_input_has_tensor_attr",
             "test_tensor_set_data_cross_device",
             "test_tensor_set_data_cross_device_placeholder_metadata",
             "test_torch_device_is_initialized",
+            *_if_oss(
+                [],
+                [
+                    "test_custom_op_mutation_with_noop_add",
+                    "test_data_attr_mutation_with_noop_add",
+                ],
+            ),
         ],
     },
     "dynamo/test_streams": {
