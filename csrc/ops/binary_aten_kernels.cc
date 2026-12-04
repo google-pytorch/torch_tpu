@@ -1888,6 +1888,9 @@ at::Tensor& AtenPowTensorScalarOut(const at::Tensor& self,
           return out;
         }
 
+        // Exponent == ±0.5 is not specialized to Sqrt/Rsqrt because XLA:TPU
+        // float64 rsqrt(-0.0) and sqrt(-0.0) do not yet match IEEE sign/inf
+        // semantics.
         TT_THROW_IF_ERROR(ValidatePowInputs(self, exponent));
         const at::ScalarType result_type = at::result_type(self, exponent);
         TT_ASSIGN_OR_THROW(const at::Tensor exponent_tensor,

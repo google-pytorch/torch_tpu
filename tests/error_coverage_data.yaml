@@ -45,6 +45,7 @@ csrc/eager/device_buffer_utils.cc: {total: 12, infeasible: 10}
 csrc/eager/device_gen_impl.cc: {total: 18, infeasible: 10}
 csrc/eager/events_queue.cc: {total: 9, infeasible: 7}
 csrc/eager/execution_task.cc: {total: 8, infeasible: 8}
+csrc/eager/graph_capture_storage.cc: {total: 3, infeasible: 3}
 csrc/eager/host_allocator.cc: {total: 1, infeasible: 0}
 csrc/eager/materialize.cc: {total: 5, infeasible: 3}
 csrc/eager/op_dispatcher.cc: {total: 1, infeasible: 1}
@@ -99,6 +100,7 @@ csrc/ops/chunk_cat/chunk_cat_aten_kernels.cc: {total: 4, infeasible: 0}
 csrc/ops/clamp/clamp_aten_kernels.cc: {total: 1, infeasible: 0}
 csrc/ops/col2im/col2im_aten_kernels.cc: {total: 16, infeasible: 0}
 csrc/ops/constant_pad/constant_pad_aten_kernels.cc: {total: 3, infeasible: 0}
+csrc/ops/convert_indices/convert_indices_aten_kernels.cc: {total: 10, infeasible: 0}
 csrc/ops/convolution/convolution.cc: {total: 2, infeasible: 1}
 csrc/ops/convolution/convolution_aten_kernels.cc: {total: 8, infeasible: 0}
 csrc/ops/convolution/convolution_checks.cc: {total: 16, infeasible: 0}
@@ -126,7 +128,7 @@ csrc/ops/dynamic/pad_real_to_static/pad_real_to_static.cc: {total: 5, infeasible
 csrc/ops/dynamic/set_dimension_logical_size/set_dimension_logical_size.cc: {total: 2, infeasible: 0}
 csrc/ops/einsum/einsum_aten_kernels.cc: {total: 19, infeasible: 0}
 csrc/ops/elu/elu_aten_kernels.cc: {total: 5, infeasible: 0}
-csrc/ops/embedding/embedding_aten_kernels.cc: {total: 22, infeasible: 0}
+csrc/ops/embedding/embedding_aten_kernels.cc: {total: 24, infeasible: 0}
 csrc/ops/experimental/collectives/collectives_aten_kernels.cc: {total: 6, infeasible: 0}
 csrc/ops/experimental/ragged_all_to_all/ragged_all_to_all_aten_kernels.cc: {total: 8, infeasible: 3}
 csrc/ops/experimental/ragged_dot/ragged_dot_aten_kernels.cc: {total: 9, infeasible: 0}
@@ -145,12 +147,12 @@ csrc/ops/eye/eye_aten_kernels.cc: {total: 2, infeasible: 0}
 csrc/ops/fake_quantize/fake_quantize_aten_kernels.cc: {total: 3, infeasible: 0}
 csrc/ops/fake_quantize/fused_moving_avg_obs_fq_helper_aten_kernels.cc: {total: 4, infeasible: 0}
 csrc/ops/fft/fft_aten_kernels.cc: {total: 12, infeasible: 2}
-csrc/ops/fill/fill_aten_kernels.cc: {total: 2, infeasible: 0}
+csrc/ops/fill/fill_aten_kernels.cc: {total: 1, infeasible: 0}
 csrc/ops/flex_attention/flex_attention_aten_kernels.cc: {total: 11, infeasible: 0}
 csrc/ops/flip/flip_aten_kernels.cc: {total: 1, infeasible: 0}
 csrc/ops/fmax/fmax_aten_kernels.cc: {total: 2, infeasible: 0}
 csrc/ops/fmin/fmin_aten_kernels.cc: {total: 2, infeasible: 0}
-csrc/ops/foreach_aten_kernels.cc: {total: 24, infeasible: 0}
+csrc/ops/foreach_aten_kernels.cc: {total: 25, infeasible: 0}
 csrc/ops/fused_adagrad/fused_adagrad_aten_kernels.cc: {total: 12, infeasible: 0}
 csrc/ops/fused_adam/fused_adam_aten_kernels.cc: {total: 15, infeasible: 0}
 csrc/ops/fused_adamw/fused_adamw_aten_kernels.cc: {total: 15, infeasible: 0}
@@ -191,7 +193,7 @@ csrc/ops/linalg/qr/linalg_qr_kernels.cc: {total: 4, infeasible: 0}
 csrc/ops/linalg/solve_triangular/linalg_solve_triangular_kernels.cc: {total: 8, infeasible: 0}
 csrc/ops/linalg/vector_norm/aten_vector_norm_kernels.cc: {total: 8, infeasible: 0}
 csrc/ops/linear/linear_aten_kernels.cc: {total: 9, infeasible: 0}
-csrc/ops/linspace/linspace_aten_kernels.cc: {total: 2, infeasible: 0}
+csrc/ops/linspace/linspace_aten_kernels.cc: {total: 3, infeasible: 0}
 csrc/ops/logcumsumexp/logcumsumexp_aten_kernels.cc: {total: 2, infeasible: 0}
 csrc/ops/logit/logit_aten_kernels.cc: {total: 4, infeasible: 0}
 csrc/ops/lstm/lstm_aten_kernels.cc: {total: 26, infeasible: 3}
@@ -212,7 +214,7 @@ csrc/ops/nonzero/nonzero_aten_kernels.cc: {total: 2, infeasible: 0}
 csrc/ops/norm/norm_aten_kernels.cc: {total: 5, infeasible: 0}
 csrc/ops/normal/normal_aten_kernels.cc: {total: 4, infeasible: 0}
 csrc/ops/nullary_aten_kernels.cc: {total: 6, infeasible: 2}
-csrc/ops/op_builder_utils.cc: {total: 31, infeasible: 13}
+csrc/ops/op_builder_utils.cc: {total: 32, infeasible: 13}
 csrc/ops/op_builder_utils.h: {total: 2, infeasible: 1}
 csrc/ops/polygamma/polygamma_aten_kernels.cc: {total: 3, infeasible: 0}
 csrc/ops/pooling/adaptive_avg_pool_aten_kernels.cc: {total: 14, infeasible: 0}
@@ -243,7 +245,7 @@ csrc/ops/scaled_dot_product_attention/scaled_dot_product_attention_aten_kernels.
 csrc/ops/scaled_dot_product_attention/scaled_dot_product_attention_shlo.cc: {total: 5, infeasible: 0}
 csrc/ops/scaled_dot_product_attention/util.cc: {total: 3, infeasible: 3}
 csrc/ops/scaled_mm/scaled_mm_aten_kernels.cc: {total: 21, infeasible: 0}
-csrc/ops/scan_builder.cc: {total: 8, infeasible: 8}
+csrc/ops/scan_builder.cc: {total: 9, infeasible: 8}
 csrc/ops/scatter/scatter.cc: {total: 1, infeasible: 1}
 csrc/ops/scatter/scatter_aten_kernels.cc: {total: 8, infeasible: 0}
 csrc/ops/searchsorted_aten_kernels.cc: {total: 10, infeasible: 0}
@@ -254,7 +256,7 @@ csrc/ops/shrink/shrink_aten_kernels.cc: {total: 4, infeasible: 0}
 csrc/ops/sigmoid/sigmoid_aten_kernels.cc: {total: 3, infeasible: 0}
 csrc/ops/silu/silu_aten_kernels.cc: {total: 3, infeasible: 0}
 csrc/ops/slice_backward/slice_backward_aten_kernels.cc: {total: 6, infeasible: 0}
-csrc/ops/slice_scatter/slice_scatter_aten_kernels.cc: {total: 7, infeasible: 0}
+csrc/ops/slice_scatter/slice_scatter_aten_kernels.cc: {total: 9, infeasible: 0}
 csrc/ops/softmax/_masked_softmax_aten_kernels.cc: {total: 11, infeasible: 0}
 csrc/ops/softmax/softmax.cc: {total: 2, infeasible: 2}
 csrc/ops/softmax/softmax_aten_kernels.cc: {total: 3, infeasible: 0}
@@ -264,7 +266,7 @@ csrc/ops/split_with_sizes_copy/split_with_sizes_copy_aten_kernels.cc: {total: 4,
 csrc/ops/stride/stride_helper.cc: {total: 5, infeasible: 0}
 csrc/ops/take/take_aten_kernels.cc: {total: 4, infeasible: 0}
 csrc/ops/tanh/tanh_aten_kernels.cc: {total: 1, infeasible: 0}
-csrc/ops/tensor_factories/tensor_factories_aten_kernels.cc: {total: 7, infeasible: 2}
+csrc/ops/tensor_factories/tensor_factories_aten_kernels.cc: {total: 6, infeasible: 2}
 csrc/ops/thnn_fused_gru_cell/thnn_fused_gru_cell_aten_kernels.cc: {total: 15, infeasible: 0}
 csrc/ops/thnn_fused_lstm_cell/thnn_fused_lstm_cell_aten_kernels.cc: {total: 18, infeasible: 0}
 csrc/ops/threshold/threshold_aten_kernels.cc: {total: 1, infeasible: 0}

@@ -136,9 +136,9 @@ TEST(Simplify, RemoveNoOpPad) {
   SimplifyTest(
       {6, 9},
       {PadPrimitive{
-          .pad_dims =
-              {{.low_padding = 0, .high_padding = 0, .interior_padding = 0},
-               {.low_padding = 0, .high_padding = 0, .interior_padding = 0}}}},
+          .pad_dims = {
+              {.low_padding = 0, .high_padding = 0, .interior_padding = 0},
+              {.low_padding = 0, .high_padding = 0, .interior_padding = 0}}}},
       {});
 }
 
@@ -214,20 +214,20 @@ TEST(Simplify, MergedReshapeAndSlice) {
                    ReshapePrimitive{.base_sizes = {54}, .new_sizes = {27, 2}},
                    ReshapePrimitive{.base_sizes = {27, 2}, .new_sizes = {6, 9}},
                    SlicePrimitive{
-                       .slice_dims =
-                           {{.start_index = 0, .limit_index = 6, .stride = 1},
-                            {.start_index = 0, .limit_index = 9, .stride = 3}}},
+                       .slice_dims = {
+                           {.start_index = 0, .limit_index = 6, .stride = 1},
+                           {.start_index = 0, .limit_index = 9, .stride = 3}}},
                    SlicePrimitive{
-                       .slice_dims =
-                           {{.start_index = 0, .limit_index = 6, .stride = 2},
-                            {.start_index = 0, .limit_index = 3, .stride = 1}}},
+                       .slice_dims = {
+                           {.start_index = 0, .limit_index = 6, .stride = 2},
+                           {.start_index = 0, .limit_index = 3, .stride = 1}}},
                },
                {
                    ReshapePrimitive{.base_sizes = {54}, .new_sizes = {6, 9}},
                    SlicePrimitive{
-                       .slice_dims =
-                           {{.start_index = 0, .limit_index = 6, .stride = 2},
-                            {.start_index = 0, .limit_index = 9, .stride = 3}}},
+                       .slice_dims = {
+                           {.start_index = 0, .limit_index = 6, .stride = 2},
+                           {.start_index = 0, .limit_index = 9, .stride = 3}}},
                });
 }
 

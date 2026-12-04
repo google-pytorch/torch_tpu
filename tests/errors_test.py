@@ -5588,13 +5588,264 @@ class TpuVsGpuErrorTest(et.ErrorTestBase):
       torch.randperm(-1, out=out)
 
   def test_linspace_bool_error(self):
+    out = torch.empty(5, dtype=torch.bool, device=et.device())
     with et.assert_raises_message(
-        RuntimeError,
-        tpu="""linspace(): expected output dtype to be other than bool, got bool""",
+        NotImplementedError,
+        tpu="""linspace(): not implemented for bool""",
         gpu=""""linspace_cuda" not implemented for 'Bool'""",
     ):
-      out = torch.empty(5, dtype=torch.bool, device=et.device())
       torch.linspace(0, 10, 5, out=out)
+
+  @parameterized.named_parameters(
+      (
+          "float8_e4m3fn_steps2",
+          torch.float8_e4m3fn,
+          2,
+          "float8_e4m3fn",
+          """"linspace_cuda" not implemented for 'Float8_e4m3fn'""",
+      ),
+      (
+          "float4_e2m1fn_x2_steps2",
+          torch.float4_e2m1fn_x2,
+          2,
+          "float4_e2m1fn_x2",
+          """"linspace_cuda" not implemented for 'Float4_e2m1fn_x2'""",
+      ),
+      (
+          "float4_e2m1fn_x2_steps1",
+          torch.float4_e2m1fn_x2,
+          1,
+          "float4_e2m1fn_x2",
+          """"fill_cuda" not implemented for 'Float4_e2m1fn_x2'""",
+      ),
+      (
+          "uint16_steps2",
+          torch.uint16,
+          2,
+          "uint16",
+          """"linspace_cuda" not implemented for 'UInt16'""",
+      ),
+      (
+          "uint32_steps2",
+          torch.uint32,
+          2,
+          "uint32",
+          """"linspace_cuda" not implemented for 'UInt32'""",
+      ),
+      (
+          "uint64_steps2",
+          torch.uint64,
+          2,
+          "uint64",
+          """"linspace_cuda" not implemented for 'UInt64'""",
+      ),
+  )
+  def test_linspace_unsupported_dtype_error(
+      self,
+      dtype: torch.dtype,
+      steps: int,
+      tpu_dtype_str: str,
+      gpu_msg: str,
+  ):
+    with et.assert_raises_message(
+        NotImplementedError,
+        tpu=f"""linspace(): not implemented for {tpu_dtype_str}""",
+        gpu=gpu_msg,
+    ):
+      torch.linspace(0, 10, steps, dtype=dtype, device=et.device())
+
+  @parameterized.named_parameters(
+      (
+          "int32_end_overflow",
+          0,
+          1e10,
+          2,
+          torch.int32,
+          (
+              "linspace(): value cannot be converted to type int32 without"
+              " overflow"
+          ),
+          "value cannot be converted to type int without overflow",
+      ),
+      (
+          "complex_to_real",
+          1 + 1j,
+          2,
+          2,
+          torch.float32,
+          (
+              "linspace(): value cannot be converted to type float32 without"
+              " overflow"
+          ),
+          "value cannot be converted to type float without overflow",
+      ),
+  )
+  def test_linspace_scalar_overflow_error(
+      self,
+      start: float | complex,
+      end: float | complex,
+      steps: int,
+      dtype: torch.dtype,
+      tpu_msg: str,
+      gpu_msg: str,
+  ):
+    out = torch.empty(steps, dtype=dtype, device=et.device())
+    with et.assert_raises_message(RuntimeError, tpu=tpu_msg, gpu=gpu_msg):
+      torch.linspace(start, end, steps, out=out)
+
+  def test_logspace_negative_steps(self):
+    out = torch.empty(5, device=et.device())
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""logspace(): expected steps to be >= 0, got -1""",
+        gpu="""number of steps must be non-negative""",
+    ):
+      torch.logspace(0, 10, -1, device=et.device(), out=out)
+
+  def test_logspace_bool_error(self):
+    out = torch.empty(5, dtype=torch.bool, device=et.device())
+    with et.assert_raises_message(
+        NotImplementedError,
+        tpu="""logspace(): not implemented for bool""",
+        gpu=""""logspace_cuda" not implemented for 'Bool'""",
+    ):
+      torch.logspace(0, 10, 5, out=out)
+
+  @parameterized.named_parameters(
+      (
+          "float8_e4m3fn_steps2",
+          torch.float8_e4m3fn,
+          2,
+          "float8_e4m3fn",
+          """"logspace_cuda" not implemented for 'Float8_e4m3fn'""",
+      ),
+      (
+          "float4_e2m1fn_x2_steps2",
+          torch.float4_e2m1fn_x2,
+          2,
+          "float4_e2m1fn_x2",
+          """"logspace_cuda" not implemented for 'Float4_e2m1fn_x2'""",
+      ),
+      (
+          "float4_e2m1fn_x2_steps1",
+          torch.float4_e2m1fn_x2,
+          1,
+          "float4_e2m1fn_x2",
+          """"fill_cuda" not implemented for 'Float4_e2m1fn_x2'""",
+      ),
+      (
+          "uint16_steps2",
+          torch.uint16,
+          2,
+          "uint16",
+          """"logspace_cuda" not implemented for 'UInt16'""",
+      ),
+      (
+          "uint32_steps2",
+          torch.uint32,
+          2,
+          "uint32",
+          """"logspace_cuda" not implemented for 'UInt32'""",
+      ),
+      (
+          "uint64_steps2",
+          torch.uint64,
+          2,
+          "uint64",
+          """"logspace_cuda" not implemented for 'UInt64'""",
+      ),
+  )
+  def test_logspace_unsupported_dtype_error(
+      self,
+      dtype: torch.dtype,
+      steps: int,
+      tpu_dtype_str: str,
+      gpu_msg: str,
+  ):
+    with et.assert_raises_message(
+        NotImplementedError,
+        tpu=f"""logspace(): not implemented for {tpu_dtype_str}""",
+        gpu=gpu_msg,
+    ):
+      torch.logspace(0, 10, steps, dtype=dtype, device=et.device())
+
+  @parameterized.named_parameters(
+      (
+          "int32_end_overflow",
+          0,
+          1e10,
+          2,
+          torch.int32,
+          (
+              "logspace(): value cannot be converted to type int32 without"
+              " overflow"
+          ),
+          "value cannot be converted to type int without overflow",
+      ),
+      (
+          "float16_steps1_pow_overflow",
+          5,
+          5,
+          1,
+          torch.float16,
+          (
+              "logspace(): value cannot be converted to type float16 without"
+              " overflow"
+          ),
+          "value cannot be converted to type c10::Half without overflow",
+      ),
+      (
+          "complex64_steps1_pow_overflow",
+          100,
+          100,
+          1,
+          torch.complex64,
+          (
+              "logspace(): value cannot be converted to type complex64 without"
+              " overflow"
+          ),
+          (
+              "value cannot be converted to type c10::complex<float> without"
+              " overflow"
+          ),
+      ),
+      (
+          "complex_to_real_steps2",
+          1 + 1j,
+          2,
+          5,
+          torch.float32,
+          (
+              "logspace(): value cannot be converted to type float32 without"
+              " overflow"
+          ),
+          "value cannot be converted to type float without overflow",
+      ),
+      (
+          "complex_to_real_steps1",
+          1 + 1j,
+          2,
+          1,
+          torch.float32,
+          (
+              "logspace(): value cannot be converted to type float64 without"
+              " overflow"
+          ),
+          "value cannot be converted to type double without overflow",
+      ),
+  )
+  def test_logspace_scalar_overflow_error(
+      self,
+      start: float | complex,
+      end: float | complex,
+      steps: int,
+      dtype: torch.dtype,
+      tpu_msg: str,
+      gpu_msg: str,
+  ):
+    out = torch.empty(steps, dtype=dtype, device=et.device())
+    with et.assert_raises_message(RuntimeError, tpu=tpu_msg, gpu=gpu_msg):
+      torch.logspace(start, end, steps, out=out)
 
   def test_arange_infinite_inputs(self):
     """Tests that arange fails on infinite inputs with expected error."""
@@ -7893,6 +8144,49 @@ Supported combinations for non-constant padding:
     ):
       torch._foreach_add_(self_list, [1, 1])
 
+  @parameterized.product(
+      (
+          dict(op=torch._foreach_add_, op_name="foreach_add_"),
+          dict(op=torch._foreach_mul_, op_name="foreach_mul_"),
+          dict(op=torch._foreach_pow_, op_name="foreach_pow_"),
+      ),
+      (
+          dict(scalar=1 + 2j),
+          dict(scalar=[1 + 2j]),
+      ),
+      (
+          dict(
+              dtype=torch.float16,
+              tpu_dtype="float16",
+              gpu_result_dtype="ComplexHalf",
+              gpu_out_dtype="Half",
+          ),
+          dict(
+              dtype=torch.bfloat16,
+              tpu_dtype="bfloat16",
+              gpu_result_dtype="BComplex32",
+              gpu_out_dtype="BFloat16",
+          ),
+      ),
+  )
+  def test_foreach_inplace_low_precision_float_and_complex_scalar(
+      self,
+      op,
+      op_name: str,
+      scalar,
+      dtype: torch.dtype,
+      tpu_dtype: str,
+      gpu_result_dtype: str,
+      gpu_out_dtype: str,
+  ):
+    self_list = [torch.tensor([1.0, 2.0], dtype=dtype, device=et.device())]
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu=f"""{op_name}(): expected the scalar dtype to be castable to the tensor dtype (e.g. bool to int or int to float), got complex128 and {tpu_dtype}""",
+        gpu=f"""result type {gpu_result_dtype} can't be cast to the desired output type {gpu_out_dtype}""",
+    ):
+      op(self_list, scalar)
+
   def test_foreach_sub_bool(self):
     self_list = [
         torch.ones(5, device=et.device()),
@@ -8820,6 +9114,68 @@ Supported combinations for non-constant padding:
       torch._foreach_pow_([f, x], [-2, -2])
     if et.is_on_tpu():
       self.assertEqual(f.tolist(), [2.0])
+
+  @parameterized.named_parameters(
+      (
+          "complex_scalar",
+          torch.ops.aten._foreach_lerp.Scalar,
+          "foreach_lerp",
+          0.5 + 1.0j,
+      ),
+      (
+          "complex_scalar_inplace",
+          torch.ops.aten._foreach_lerp_.Scalar,
+          "foreach_lerp_",
+          0.5 + 1.0j,
+      ),
+      (
+          "complex_scalar_list",
+          torch.ops.aten._foreach_lerp.ScalarList,
+          "foreach_lerp",
+          [0.5 + 1.0j],
+      ),
+      (
+          "complex_scalar_list_inplace",
+          torch.ops.aten._foreach_lerp_.ScalarList,
+          "foreach_lerp_",
+          [0.5 + 1.0j],
+      ),
+      (
+          "overflow_scalar",
+          torch.ops.aten._foreach_lerp.Scalar,
+          "foreach_lerp",
+          1e40,
+      ),
+      (
+          "overflow_scalar_inplace",
+          torch.ops.aten._foreach_lerp_.Scalar,
+          "foreach_lerp_",
+          1e40,
+      ),
+      (
+          "overflow_scalar_list",
+          torch.ops.aten._foreach_lerp.ScalarList,
+          "foreach_lerp",
+          [1e40],
+      ),
+      (
+          "overflow_scalar_list_inplace",
+          torch.ops.aten._foreach_lerp_.ScalarList,
+          "foreach_lerp_",
+          [1e40],
+      ),
+  )
+  def test_foreach_lerp_scalar_weight_conversion_error(
+      self, op: Callable[..., Any], op_name: str, weight: Any
+  ):
+    a = [torch.ones(2, device=et.device(), dtype=torch.float32)]
+    b = [torch.ones(2, device=et.device(), dtype=torch.float32)]
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu=f"""{op_name}(): value cannot be converted to type float32 without overflow""",
+        gpu="""value cannot be converted to type float without overflow""",
+    ):
+      op(a, b, weight)
 
   def test_foreach_unary_ops_complex(self):
     for dtype in [torch.complex64, torch.complex128]:
@@ -11725,6 +12081,173 @@ Note: this function is intended to be used with the output produced by torch.lin
             weight, indices, offsets, False, 0, False, None, False, -1
         )
 
+  def test_embedding_bag_dense_backward_invalid_mode(self):
+    grad = torch.randn(2, 3, device=et.device())
+    indices = torch.tensor([0, 1], dtype=torch.long, device=et.device())
+    o2b = torch.tensor([0, 1], dtype=torch.long, device=et.device())
+    bs = torch.tensor([1, 1], dtype=torch.long, device=et.device())
+    maxi = torch.tensor([0, 1], dtype=torch.long, device=et.device())
+
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""embedding_bag_dense_backward(): expected mode to be sum (0), mean (1), or max (2), got 3""",
+        gpu="""Unknown mode for embedding_bag_backward_cuda 3""",
+    ):
+      torch.ops.aten._embedding_bag_dense_backward(
+          grad, indices, o2b, bs, maxi, 5, False, 3, None, -1
+      )
+
+  def test_embedding_bag_dense_backward_invalid_grad_dtype(self):
+    grad = torch.ones(2, 3, dtype=torch.int64, device=et.device())
+    indices = torch.tensor([0, 1], dtype=torch.long, device=et.device())
+    o2b = torch.tensor([0, 1], dtype=torch.long, device=et.device())
+    bs = torch.tensor([1, 1], dtype=torch.long, device=et.device())
+    maxi = torch.tensor([0, 1], dtype=torch.long, device=et.device())
+
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""embedding_bag_dense_backward(): expected grad dtype to be float16, bfloat16, float32, or float64, got int64""",
+        gpu=""""embedding_bag_backward_cuda_compute_grad_weight" not implemented for 'Long'""",
+    ):
+      torch.ops.aten._embedding_bag_dense_backward(
+          grad, indices, o2b, bs, maxi, 5, False, 0, None, -1
+      )
+
+  def test_embedding_bag_dense_backward_psw_invalid_mode(self):
+    grad = torch.randn(2, 3, device=et.device())
+    indices = torch.tensor([0, 1], dtype=torch.long, device=et.device())
+    o2b = torch.tensor([0, 1], dtype=torch.long, device=et.device())
+    bs = torch.tensor([1, 1], dtype=torch.long, device=et.device())
+    maxi = torch.tensor([0, 1], dtype=torch.long, device=et.device())
+    psw = torch.ones(2, device=et.device())
+
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""embedding_bag_dense_backward(): per_sample_weights only supported for mode='sum'""",
+        gpu=re.compile(r".*!per_sample_weights\.defined\(\).*", re.DOTALL),
+    ):
+      torch.ops.aten._embedding_bag_dense_backward(
+          grad, indices, o2b, bs, maxi, 5, False, 1, psw, -1
+      )
+
+  def test_embedding_bag_dense_backward_psw_dtype_mismatch(self):
+    grad = torch.randn(2, 3, dtype=torch.float32, device=et.device())
+    indices = torch.tensor([0, 1], dtype=torch.long, device=et.device())
+    o2b = torch.tensor([0, 1], dtype=torch.long, device=et.device())
+    bs = torch.tensor([1, 1], dtype=torch.long, device=et.device())
+    maxi = torch.tensor([0, 1], dtype=torch.long, device=et.device())
+    psw = torch.ones(2, dtype=torch.float64, device=et.device())
+
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""embedding_bag_dense_backward(): expected per_sample_weights and grad to have the same dtype, got float64 and float32""",
+        gpu="""expected scalar type Float but found Double""",
+    ):
+      torch.ops.aten._embedding_bag_dense_backward(
+          grad, indices, o2b, bs, maxi, 5, False, 0, psw, -1
+      )
+
+  def test_embedding_bag_dense_backward_negative_num_weights(self):
+    grad = torch.randn(2, 3, device=et.device())
+    indices = torch.tensor([0, 1], dtype=torch.long, device=et.device())
+    o2b = torch.tensor([0, 1], dtype=torch.long, device=et.device())
+    bs = torch.tensor([1, 1], dtype=torch.long, device=et.device())
+    maxi = torch.tensor([0, 1], dtype=torch.long, device=et.device())
+
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""embedding_bag_dense_backward(): expected num_weights >= 0, got -1""",
+        gpu="""zeros: Dimension size must be non-negative.""",
+    ):
+      torch.ops.aten._embedding_bag_dense_backward(
+          grad, indices, o2b, bs, maxi, -1, False, 0, None, -1
+      )
+
+  def test_embedding_bag_per_sample_weights_backward_invalid_mode(self):
+    grad = torch.randn(2, 3, device=et.device())
+    weight = torch.randn(5, 3, device=et.device())
+    indices = torch.tensor([0, 1], dtype=torch.long, device=et.device())
+    offsets = torch.tensor([0, 1], dtype=torch.long, device=et.device())
+    o2b = torch.tensor([0, 1], dtype=torch.long, device=et.device())
+
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""embedding_bag_per_sample_weights_backward(): per_sample_weights only supported for mode='sum'""",
+        gpu="""embedding_bag_backward: per_sample_weights only supported for mode='sum'""",
+    ):
+      torch.ops.aten._embedding_bag_per_sample_weights_backward(
+          grad, weight, indices, offsets, o2b, 1, -1
+      )
+
+  def test_embedding_bag_per_sample_weights_backward_dtype_mismatch(self):
+    grad = torch.randn(2, 3, dtype=torch.float32, device=et.device())
+    weight = torch.randn(5, 3, dtype=torch.float64, device=et.device())
+    indices = torch.tensor([0, 1], dtype=torch.long, device=et.device())
+    offsets = torch.tensor([0, 1], dtype=torch.long, device=et.device())
+    o2b = torch.tensor([0, 1], dtype=torch.long, device=et.device())
+
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""embedding_bag_per_sample_weights_backward(): expected weight and grad to have the same dtype, got float64 and float32""",
+        gpu="""expected scalar type Float but found Double""",
+    ):
+      torch.ops.aten._embedding_bag_per_sample_weights_backward(
+          grad, weight, indices, offsets, o2b, 0, -1
+      )
+
+  def test_embedding_bag_per_sample_weights_backward_invalid_dims(self):
+    grad = torch.randn(2, 3, device=et.device())
+    weight = torch.randn(5, 3, device=et.device())
+    indices = torch.tensor([0, 1], dtype=torch.long, device=et.device())
+    offsets = torch.tensor([0, 1], dtype=torch.long, device=et.device())
+    o2b = torch.tensor([0, 1], dtype=torch.long, device=et.device())
+
+    with self.subTest("grad_not_2d"):
+      grad_1d = torch.randn(3, device=et.device())
+      with et.assert_raises_message(
+          RuntimeError,
+          tpu="""embedding_bag_per_sample_weights_backward(): expected grad to be 2D, got 1D""",
+          gpu=re.compile(r".*grad\.dim\(\) == 2.*", re.DOTALL),
+      ):
+        torch.ops.aten._embedding_bag_per_sample_weights_backward(
+            grad_1d, weight, indices, offsets, o2b, 0, -1
+        )
+
+    with self.subTest("weight_not_2d"):
+      weight_1d = torch.randn(5, device=et.device())
+      with et.assert_raises_message(
+          RuntimeError,
+          tpu="""embedding_bag_per_sample_weights_backward(): expected weight to be 2D, got 1D""",
+          gpu=re.compile(r".*weight\.dim\(\) == 2.*", re.DOTALL),
+      ):
+        torch.ops.aten._embedding_bag_per_sample_weights_backward(
+            grad, weight_1d, indices, offsets, o2b, 0, -1
+        )
+
+    with self.subTest("indices_not_1d"):
+      indices_2d = torch.tensor([[0, 1]], dtype=torch.long, device=et.device())
+      with et.assert_raises_message(
+          RuntimeError,
+          tpu="""embedding_bag_per_sample_weights_backward(): expected indices to be 1D, got 2D""",
+          gpu=re.compile(r".*indices\.dim\(\) == 1.*", re.DOTALL),
+      ):
+        torch.ops.aten._embedding_bag_per_sample_weights_backward(
+            grad, weight, indices_2d, offsets, o2b, 0, -1
+        )
+
+    with self.subTest("embedding_dim_mismatch"):
+      weight_bad_dim = torch.randn(5, 4, device=et.device())
+      with et.assert_raises_message(
+          RuntimeError,
+          tpu="""embedding_bag_per_sample_weights_backward(): expected weight and grad to have the same embedding dimension, got 4 and 3""",
+          gpu=re.compile(
+              r".*weight\.size\(1\) == embedding_features.*", re.DOTALL
+          ),
+      ):
+        torch.ops.aten._embedding_bag_per_sample_weights_backward(
+            grad, weight_bad_dim, indices, offsets, o2b, 0, -1
+        )
+
   def test_embedding_sparse_scale_grad_by_freq_error(self):
     weight = torch.randn(4, 3, device=et.device(), requires_grad=True)
     indices = torch.tensor([0, 1, 0], dtype=torch.long, device=et.device())
@@ -13814,6 +14337,36 @@ Note: this function is intended to be used with the output produced by torch.lin
     with et.assert_raises_message(
         IndexError,
         tpu="""embedding_renorm_(): index is out of bounds for dimension with size 0""",
+    ):
+      torch.ops.aten.embedding_renorm_(weight, indices, 1.0, 2.0)
+
+  def test_embedding_renorm_invalid_weight_rank(self):
+    weight = torch.ones((4,), dtype=torch.float32, device=et.device())
+    indices = torch.tensor([0], dtype=torch.int64, device=et.device())
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""embedding_renorm_(): expected self to be 2D, got 1D""",
+        gpu="""Expected 2-dimensional tensor, but got 1-dimensional tensor for argument #1 'self' (while checking arguments for embedding_renorm_)""",
+    ):
+      torch.ops.aten.embedding_renorm_(weight, indices, 1.0, 2.0)
+
+  def test_embedding_renorm_invalid_indices_dtype(self):
+    weight = torch.ones((4, 3), dtype=torch.float32, device=et.device())
+    indices = torch.zeros((2,), dtype=torch.float32, device=et.device())
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""embedding_renorm_(): expected indices to be int64 or int32, got float32""",
+        gpu="""Expected tensor for argument #1 'indices' to have one of the following scalar types: Long, Int; but got torch.cuda.FloatTensor instead (while checking arguments for embedding_renorm_)""",
+    ):
+      torch.ops.aten.embedding_renorm_(weight, indices, 1.0, 2.0)
+
+  def test_embedding_renorm_low_precision_float(self):
+    weight = torch.empty((4, 3), dtype=torch.float8_e4m3fn, device=et.device())
+    indices = torch.tensor([0], dtype=torch.int64, device=et.device())
+    with et.assert_raises_message(
+        NotImplementedError,
+        tpu="""embedding_renorm_(): not implemented for float8_e4m3fn""",
+        gpu=""""embedding_renorm_cuda_" not implemented for 'Float8_e4m3fn'""",
     ):
       torch.ops.aten.embedding_renorm_(weight, indices, 1.0, 2.0)
 
@@ -29088,6 +29641,45 @@ class MaskedSoftmaxErrorTest(et.ErrorTestBase):
           self_2d, src_wrong_size, dim=0, index=0, out=out_2d
       )
 
+    out_cpu = torch.empty(2, 3, dtype=torch.float32, device="cpu")
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""select_scatter(): expected out to be on tpu, got cpu""",
+        gpu="""Expected out tensor to have device cuda:0, but got cpu instead""",
+    ):
+      torch.ops.aten.select_scatter.out(
+          self_2d, src_1d, dim=0, index=0, out=out_cpu
+      )
+
+    self_empty = torch.empty(0, 3, dtype=torch.float32, device=et.device())
+    src_empty = torch.empty(0, dtype=torch.float32, device=et.device())
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""select_scatter(): expected out to be on tpu, got cpu""",
+        gpu="""Expected out tensor to have device cuda:0, but got cpu instead""",
+    ):
+      torch.ops.aten.select_scatter.out(
+          self_empty, src_empty, dim=1, index=0, out=out_cpu
+      )
+    if et.is_on_tpu():
+      # TPU validates out's device before resizing; PyTorch CUDA resizes out
+      # first.
+      self.assertEqual(out_cpu.shape, (2, 3))
+
+    out_overlap = torch.empty(
+        1, dtype=torch.float32, device=et.device()
+    ).expand(2, 3)
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""select_scatter(): inplace writes to overlapping views are undefined behavior and are not supported.
+Because multiple logical tensor indices point to the same buffer elements, writes from multiple indices may overwrite each other.
+Please use clone() or contiguous() to copy the tensor before writing""",
+        gpu="""unsupported operation: more than one element of the written-to tensor refers to a single memory location. Please clone() the tensor before performing the operation.""",
+    ):
+      torch.ops.aten.select_scatter.out(
+          self_2d, src_1d, dim=0, index=0, out=out_overlap
+      )
+
   def test_slice_scatter_errors(self):
     self_2d = torch.ones(4, 3, device=et.device())
     src_2d = torch.ones(2, 3, device=et.device())
@@ -29161,6 +29753,55 @@ class MaskedSoftmaxErrorTest(et.ErrorTestBase):
     ):
       torch.ops.aten.slice_scatter.out(
           self_2d, src_wrong_size, dim=0, start=0, end=2, step=1, out=out_2d
+      )
+
+    out_cpu = torch.empty(4, 3, dtype=torch.float32, device="cpu")
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""slice_scatter(): expected out to be on tpu, got cpu""",
+        gpu="""Expected out tensor to have device cuda:0, but got cpu instead""",
+    ):
+      torch.ops.aten.slice_scatter.out(
+          self_2d, src_2d, dim=0, start=0, end=2, step=1, out=out_cpu
+      )
+
+    self_empty = torch.empty(0, 3, dtype=torch.float32, device=et.device())
+    src_empty_zero = torch.empty(0, 2, dtype=torch.float32, device=et.device())
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""slice_scatter(): expected out to be on tpu, got cpu""",
+        gpu="""Expected out tensor to have device cuda:0, but got cpu instead""",
+    ):
+      torch.ops.aten.slice_scatter.out(
+          self_empty, src_empty_zero, dim=1, start=0, end=2, step=1, out=out_cpu
+      )
+    if et.is_on_tpu():
+      # TPU validates out's device before resizing; PyTorch CUDA resizes out
+      # first.
+      self.assertEqual(out_cpu.shape, (4, 3))
+
+    src_empty_slice = torch.empty(0, 3, dtype=torch.float32, device=et.device())
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""slice_scatter(): expected out to be on tpu, got cpu""",
+        gpu="""Expected out tensor to have device cuda:0, but got cpu instead""",
+    ):
+      torch.ops.aten.slice_scatter.out(
+          self_2d, src_empty_slice, dim=0, start=2, end=2, step=1, out=out_cpu
+      )
+
+    out_overlap = torch.empty(
+        1, dtype=torch.float32, device=et.device()
+    ).expand(4, 3)
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""slice_scatter(): inplace writes to overlapping views are undefined behavior and are not supported.
+Because multiple logical tensor indices point to the same buffer elements, writes from multiple indices may overwrite each other.
+Please use clone() or contiguous() to copy the tensor before writing""",
+        gpu="""unsupported operation: more than one element of the written-to tensor refers to a single memory location. Please clone() the tensor before performing the operation.""",
+    ):
+      torch.ops.aten.slice_scatter.out(
+          self_2d, src_2d, dim=0, start=0, end=2, step=1, out=out_overlap
       )
 
   def test_tensor_factories_errors(self):
@@ -31424,6 +32065,214 @@ class SparseCooAddSubErrorTest(et.ErrorTestBase):
           gpu="""value cannot be converted to type int8_t without overflow""",
       ):
         torch.sub(sp_i8_a, sp_i8_b, alpha=1000, out=out_i8)
+
+
+class ConvertIndicesErrorTest(et.ErrorTestBase):
+  """Error parity tests for COO/CSR index conversion ops."""
+
+  def test_convert_indices_from_coo_to_csr_invalid_rank(self):
+    row_indices = torch.zeros((2, 2), dtype=torch.int64, device=et.device())
+    out = torch.empty((5,), dtype=torch.int64, device=et.device())
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""convert_indices_from_coo_to_csr(): expected input to be at most 1D, got 2D""",
+        gpu="""Input is supposed to be a vector, but got 2 dimensional tensor.""",
+    ):
+      torch._convert_indices_from_coo_to_csr(row_indices, size=4, out=out)
+
+  def test_convert_indices_from_coo_to_csr_negative_size(self):
+    row_indices = torch.tensor([0, 1], dtype=torch.int64, device=et.device())
+    out = torch.empty((0,), dtype=torch.int64, device=et.device())
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""convert_indices_from_coo_to_csr(): expected size to be >= 0, got -1""",
+        gpu="""size must be non-negative, got -1""",
+    ):
+      torch._convert_indices_from_coo_to_csr(row_indices, size=-1, out=out)
+
+  def test_convert_indices_from_coo_to_csr_size_overflow(self):
+    row_indices = torch.empty((0,), dtype=torch.int64, device=et.device())
+    out = torch.empty((0,), dtype=torch.int64, device=et.device())
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""convert_indices_from_coo_to_csr(): sum of 9223372036854775807 and 1 overflows as int64""",
+        gpu="""IntArrayRef contains an int that cannot be represented as a SymInt: -9223372036854775808""",
+    ):
+      torch._convert_indices_from_coo_to_csr(
+          row_indices, size=(1 << 63) - 1, out=out
+      )
+
+  @parameterized.named_parameters(
+      ("bool", torch.bool, "bool", "Bool"),
+      ("uint16", torch.uint16, "uint16", "UInt16"),
+      ("uint32", torch.uint32, "uint32", "UInt32"),
+      ("uint64", torch.uint64, "uint64", "UInt64"),
+  )
+  def test_convert_indices_from_coo_to_csr_unsupported_dtype(
+      self,
+      dtype: torch.dtype,
+      tpu_dtype: str,
+      gpu_dtype: str,
+  ):
+    row_indices = torch.tensor([0, 1], device=et.device()).to(dtype)
+    with et.assert_raises_message(
+        NotImplementedError,
+        tpu=f"""convert_indices_from_coo_to_csr(): not implemented for {tpu_dtype}""",
+        gpu=f""""convert_indices_from_coo_to_csr_cuda" not implemented for '{gpu_dtype}'""",
+    ):
+      torch._convert_indices_from_coo_to_csr(row_indices, size=2)
+
+  def test_convert_indices_from_coo_to_csr_out_dtype_mismatch(self):
+    row_indices = torch.tensor([0, 1], dtype=torch.int64, device=et.device())
+    out = torch.empty((3,), dtype=torch.float32, device=et.device())
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""convert_indices_from_coo_to_csr(): expected the output dtype to be int64, got float32""",
+        gpu="""Expected out tensor to have dtype long, but got float instead""",
+    ):
+      torch._convert_indices_from_coo_to_csr(row_indices, size=2, out=out)
+
+  def test_convert_indices_from_coo_to_csr_out_device_mismatch(self):
+    row_indices = torch.tensor([0, 1], dtype=torch.int64, device=et.device())
+    out = torch.empty((3,), dtype=torch.int64, device="cpu")
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""convert_indices_from_coo_to_csr(): expected all tensors to be on tpu, got tpu:0 and cpu""",
+        gpu="""Expected all tensors to be on the same device, but got self is on cuda:0, different from other tensors on cpu (when checking argument in method wrapper_CUDA__convert_indices_from_coo_to_csr_out_out)""",
+    ):
+      torch._convert_indices_from_coo_to_csr(row_indices, size=2, out=out)
+
+  def test_convert_indices_from_csr_to_coo_0d_input(self):
+    crow = torch.tensor(0, dtype=torch.int64, device=et.device())
+    col = torch.tensor(0, dtype=torch.int64, device=et.device())
+    with et.assert_raises_message(
+        IndexError,
+        tpu="""convert_indices_from_csr_to_coo(): expected crow_indices to be at least 1D, got 0D""",
+        gpu="""Dimension specified as -1 but tensor has no dimensions""",
+    ):
+      torch._convert_indices_from_csr_to_coo(crow, col)
+
+  @parameterized.named_parameters(
+      (
+          "1d_crow_2d_col",
+          [0, 1],
+          [[0]],
+          (3, 1),
+          (
+              "convert_indices_from_csr_to_coo(): expected crow_indices and"
+              " col_indices to have the same rank, got 1D vs 2D"
+          ),
+          (
+              "crow_indices and col_indices are supposed to have the same"
+              " dimensionality, but got 1 and 1 dimensional tensors,"
+              " respectively."
+          ),
+      ),
+      (
+          "0d_crow_1d_col",
+          0,
+          [0],
+          (2, 1),
+          (
+              "convert_indices_from_csr_to_coo(): expected crow_indices and"
+              " col_indices to have the same rank, got 0D vs 1D"
+          ),
+          (
+              "crow_indices and col_indices are supposed to have the same"
+              " dimensionality, but got 0 and 0 dimensional tensors,"
+              " respectively."
+          ),
+      ),
+  )
+  def test_convert_indices_from_csr_to_coo_rank_mismatch(
+      self, crow_vals, col_vals, out_shape, tpu_msg, gpu_msg
+  ):
+    crow = torch.tensor(crow_vals, dtype=torch.int64, device=et.device())
+    col = torch.tensor(col_vals, dtype=torch.int64, device=et.device())
+    out = torch.empty(out_shape, dtype=torch.int64, device=et.device())
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu=tpu_msg,
+        gpu=gpu_msg,
+    ):
+      torch._convert_indices_from_csr_to_coo(crow, col, out=out)
+
+  @et.gpu_crashes_or_raises(
+      "negative nrows (-1) causes CUDA invalid launch or assertion"
+  )
+  def test_convert_indices_from_csr_to_coo_empty_crow(self):
+    crow = torch.empty((0,), dtype=torch.int64, device=et.device())
+    col = torch.tensor([0], dtype=torch.int64, device=et.device())
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""convert_indices_from_csr_to_coo(): expected crow_indices last dimension to be >= 1, got 0""",
+    ):
+      torch._convert_indices_from_csr_to_coo(crow, col)
+
+  def test_convert_indices_from_csr_to_coo_batch_mismatch(self):
+    crow = torch.zeros((2, 3), dtype=torch.int64, device=et.device())
+    col = torch.zeros((3, 2), dtype=torch.int64, device=et.device())
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""convert_indices_from_csr_to_coo(): expected batch dimensions of crow_indices and col_indices to match, got [2] vs [3]""",
+        gpu="""The size of tensor a (6) must match the size of tensor b (4) at non-singleton dimension 1""",
+    ):
+      torch._convert_indices_from_csr_to_coo(crow, col)
+
+  @parameterized.named_parameters(
+      ("bool", torch.bool, "bool", "Bool"),
+      ("uint16", torch.uint16, "uint16", "UInt16"),
+      ("uint32", torch.uint32, "uint32", "UInt32"),
+      ("uint64", torch.uint64, "uint64", "UInt64"),
+  )
+  def test_convert_indices_from_csr_to_coo_unsupported_dtype(
+      self,
+      dtype: torch.dtype,
+      tpu_dtype: str,
+      gpu_dtype: str,
+  ):
+    crow = torch.tensor([0, 1], device=et.device()).to(dtype)
+    col = torch.tensor([0], device=et.device()).to(dtype)
+    with et.assert_raises_message(
+        NotImplementedError,
+        tpu=f"""convert_indices_from_csr_to_coo(): not implemented for {tpu_dtype}""",
+        gpu=f""""convert_indices_from_csr_to_coo_cuda" not implemented for '{gpu_dtype}'""",
+    ):
+      torch._convert_indices_from_csr_to_coo(crow, col)
+
+  def test_convert_indices_from_csr_to_coo_out_dtype_mismatch(self):
+    crow = torch.tensor([0, 2], dtype=torch.int64, device=et.device())
+    col = torch.tensor([0, 1], dtype=torch.int64, device=et.device())
+    out = torch.empty((2, 2), dtype=torch.int32, device=et.device())
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""convert_indices_from_csr_to_coo(): expected the output dtype to be int64, got int32""",
+        gpu="""Expected out tensor to have dtype long, but got int instead""",
+    ):
+      torch._convert_indices_from_csr_to_coo(crow, col, out=out)
+
+  def test_convert_indices_from_csr_to_coo_out_device_mismatch(self):
+    crow = torch.tensor([0, 2], dtype=torch.int64, device=et.device())
+    col = torch.tensor([0, 1], dtype=torch.int64, device=et.device())
+    out = torch.empty((2, 2), dtype=torch.int64, device="cpu")
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""convert_indices_from_csr_to_coo(): expected all tensors to be on tpu, got tpu:0, tpu:0, and cpu""",
+        gpu="""Expected all tensors to be on the same device, but got crow_indices is on cuda:0, different from other tensors on cpu (when checking argument in method wrapper_CUDA__convert_indices_from_csr_to_coo_out_out)""",
+    ):
+      torch._convert_indices_from_csr_to_coo(crow, col, out=out)
+
+  def test_convert_indices_from_csr_to_coo_shell_col_dtype(self):
+    crow = torch.tensor([0, 1], dtype=torch.int64, device=et.device())
+    col = torch.zeros((1,), dtype=torch.uint8, device=et.device()).view(
+        torch.float4_e2m1fn_x2
+    )
+    with et.assert_raises_message(
+        NotImplementedError,
+        tpu="""convert_indices_from_csr_to_coo(): not implemented for float4_e2m1fn_x2""",
+        gpu="""Casting from Float4_e2m1fn_x2 to Long is not supported. torch.float4_e2m1fn_x2 packs two fp4 values per byte, so there is no elementwise conversion. To decode, use .view(torch.uint8) and unpack the nibbles (low 4 bits are the first element, high 4 bits the second); to encode, pack fp4 codes into torch.uint8 and .view(torch.float4_e2m1fn_x2).""",
+    ):
+      torch._convert_indices_from_csr_to_coo(crow, col)
 
 
 if __name__ == "__main__":
