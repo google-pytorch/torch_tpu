@@ -72,6 +72,9 @@ several times more code than a task needs. Treat size as a cost:
     file, flag, or type, and an estimate of the changed non-test lines. If the
     finished diff exceeds about twice the estimate, cut it back to the plan, or
     say in your summary what forced the extra size.
+*   **Simplify with fresh eyes**: Once a new change's tests pass, and before it
+    goes out for review, shrink it with
+    [`tt-simplify-change`](.agents/skills/tt-simplify-change/SKILL.md).
 *   **Smaller wins ties**: Rules that ask for tests, checks, or comments ask for
     what the change needs, never more. When unsure whether a test or comment is
     needed, leave it out and mention it in your summary. Keep validation where
@@ -306,6 +309,9 @@ its `SKILL.md` and follow it.
     change for complexity, C++ pitfalls, readability, and style.
 *   [`tt-review-ops`](.agents/skills/tt-review-ops/SKILL.md): reviewing ATen
     operator kernels and StableHLO lowerings under `csrc/ops/`.
+*   [`tt-simplify-change`](.agents/skills/tt-simplify-change/SKILL.md):
+    shrinking a finished change with a fresh-context subagent whose only goal is
+    the smallest diff.
 *   [`tt-support-dtypes`](.agents/skills/tt-support-dtypes/SKILL.md): fixing
     unsupported or excluded dtypes for an op.
 *   [`tt-support-dynamism`](.agents/skills/tt-support-dynamism/SKILL.md):

@@ -90,7 +90,9 @@ When amending the description of a pull request that already exists:
 2.  **After pushing**: build and test what you changed, e.g.
     `bazel test --config=ci_cpu //tests:<target>` (see `.bazelrc` for the CI
     configs), and check the GitHub Actions results on the pull request. Push
-    fixes as new commits, running `nox -s format` again first.
+    fixes as new commits, running `nox -s format` again first. For a new pull
+    request, shrink it with
+    [`tt-simplify-change`](../tt-simplify-change/SKILL.md) once its tests pass.
 3.  **Rebasing**: after rebasing onto `main`, run `nox -s format` again, since
     files changed by the rebase may need formatting too, then push with
     `git push --force-with-lease`.
@@ -142,7 +144,9 @@ Before requesting review, run the following self-validation steps:
     requesting review? If the pull request exceeds roughly 300 non-generated
     non-test lines or adds multiple new files, cut speculative, low-value,
     duplicated, or dead code, reuse existing code, and consider splitting any
-    remaining large change into a series of smaller pull requests.
+    remaining large change into a series of smaller pull requests. For a new
+    pull request, did you run
+    [`tt-simplify-change`](../tt-simplify-change/SKILL.md)?
 -   [ ] **Format Code**: Did you run `nox -s format` before every push,
     including after a rebase, and does `nox -s lint` pass?
 -   [ ] **Moved Files**: Is every relocated file recorded as a rename (check
