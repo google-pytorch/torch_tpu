@@ -178,7 +178,7 @@ csrc/ops/jagged/jagged_aten_kernels.cc: {total: 16, infeasible: 2}
 csrc/ops/layer_norm/layer_norm.cc: {total: 1, infeasible: 1}
 csrc/ops/layer_norm/layer_norm_aten_kernels.cc: {total: 5, infeasible: 0}
 csrc/ops/lcm/lcm_aten_kernels.cc: {total: 1, infeasible: 0}
-csrc/ops/leaky_relu/leaky_relu_aten_kernels.cc: {total: 7, infeasible: 0}
+csrc/ops/leaky_relu/leaky_relu_aten_kernels.cc: {total: 8, infeasible: 0}
 csrc/ops/lerp/lerp_aten_kernels.cc: {total: 6, infeasible: 0}
 csrc/ops/linalg/cholesky/linalg_cholesky_kernels.cc: {total: 4, infeasible: 1}
 csrc/ops/linalg/cross/linalg_cross_kernels.cc: {total: 5, infeasible: 0}
