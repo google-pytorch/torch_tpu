@@ -2347,6 +2347,25 @@ TEST_F(ErrorMessageGuidelinesPassTest, ParenthesesInMessage) {
                c10::Error);
   // Plain leading op word without parentheses.
   EXPECT_THROW(ThrowWithMessage("select dimension must be >= 0"), c10::Error);
+  // Trailing double quote (e.g. Python repr of a string containing `'`).
+  EXPECT_THROW(ThrowWithMessage("expected valid name, got \"a'b\""),
+               c10::Error);
+}
+
+TEST_F(ErrorMessageGuidelinesPassTest,
+       MaybeCheckErrorMessageFormatOrDiePassesOnValidMessage) {
+  MaybeCheckErrorMessageFormatOrDie("expected a str, got int", "foo.py", 10,
+                                    "bar");
+}
+
+TEST_F(ErrorMessageGuidelinesDeathTest,
+       MaybeCheckErrorMessageFormatOrDieAborts) {
+  EXPECT_DEATH(
+      MaybeCheckErrorMessageFormatOrDie("Bad message.", "foo.py", 42,
+                                        "my_func"),
+      AllOf(HasSubstr("foo.py:42: Bad error message format in function "
+                      "'my_func'"),
+            HasSubstr("lowercase character")));
 }
 
 TEST(WrapExternalErrorTest, PyTorchError) {
