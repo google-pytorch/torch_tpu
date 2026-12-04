@@ -112,6 +112,14 @@ inputs:
       matching Bazel-built benchmark targets.
     required: false
     default: "true"
+  bind_local_numa:
+    description: >-
+      If true (the default), binds single-chip TPU benchmarks to the attached
+      TPU device's full local NUMA socket via numactl (--cpunodebind and
+      --membind), with graceful fallback when sysfs or numactl is unavailable.
+      Skipped on multi-chip and non-TPU platforms.
+    required: false
+    default: "true"
 
 runs:
   using: "composite"
@@ -412,11 +420,78 @@ runs:
         echo "tcmalloc: $TCMALLOC_LIB"
         echo "::endgroup::"
 
+    # Single-chip TPU runners on multi-socket hosts (e.g. dual-socket 4-chip
+    # VMs) leave host threads and allocations unbound across sockets, causing
+    # intermittent cross-NUMA PCIe traffic. Binding to the attached TPU's full
+    # local NUMA socket keeps host dispatch and memory local without narrowing
+    # CPU count to a sub-socket subset (which would regress compile time).
+    - name: Set up NUMA binding
+      if: inputs.bind_local_numa == 'true'
+      shell: bash
+      run: |
+        echo "::group::Set up NUMA binding"
+        set -euo pipefail
+
+        NUMA_HELPER="$GITHUB_ACTION_PATH/numa_bind.py"
+        NUMA_NODE=""
+        if ! NUMA_NODE="$("$BENCHMARK_PYTHON" "$NUMA_HELPER" --detect-node)"; then
+          echo "::warning::NUMA node detection failed; continuing without NUMA binding."
+          NUMA_NODE=""
+        fi
+        if [[ ! "$NUMA_NODE" =~ ^[0-9]+$ ]]; then
+          {
+            echo "BENCHMARK_NUMA_NODE="
+            echo "BENCHMARK_NUMA_MODE="
+          } >> "$GITHUB_ENV"
+          echo "Skipping NUMA binding."
+          echo "::endgroup::"
+          exit 0
+        fi
+
+        if ! command -v numactl > /dev/null 2>&1; then
+          echo "numactl not found; installing."
+          SUDO=()
+          if [[ "$(id -u)" -ne 0 ]]; then
+            SUDO=(sudo)
+          fi
+          if ! {
+            ${SUDO[@]+"${SUDO[@]}"} apt-get update &&
+              ${SUDO[@]+"${SUDO[@]}"} apt-get install -y --no-install-recommends numactl
+          }; then
+            echo "::warning::Failed to install numactl; continuing without NUMA binding."
+          fi
+        fi
+
+        NUMA_MODE=""
+        if ! NUMA_MODE="$("$BENCHMARK_PYTHON" "$NUMA_HELPER" --resolve-mode --node "$NUMA_NODE")"; then
+          echo "::warning::numactl probe failed for NUMA node ${NUMA_NODE}; continuing without NUMA binding."
+          NUMA_MODE=""
+        fi
+
+        if [[ "$NUMA_MODE" == "cpunode_and_mem" || "$NUMA_MODE" == "cpunode_only" ]]; then
+          {
+            echo "BENCHMARK_NUMA_NODE=$NUMA_NODE"
+            echo "BENCHMARK_NUMA_MODE=$NUMA_MODE"
+          } >> "$GITHUB_ENV"
+          if [[ "$NUMA_MODE" == "cpunode_only" ]]; then
+            echo "::warning::numactl --membind=${NUMA_NODE} unavailable; falling back to --cpunodebind=${NUMA_NODE}."
+          fi
+          echo "NUMA binding enabled: node=${NUMA_NODE}, mode=${NUMA_MODE}"
+        else
+          {
+            echo "BENCHMARK_NUMA_NODE="
+            echo "BENCHMARK_NUMA_MODE="
+          } >> "$GITHUB_ENV"
+          echo "::warning::numactl unavailable for NUMA node ${NUMA_NODE}; continuing without NUMA binding."
+        fi
+        echo "::endgroup::"
+
     - name: Run benchmark
       shell: bash
       env:
         SCRIPT: ${{ inputs.script }}
         ARGS: "${{ inputs.runtime_flags }} ${{ inputs.runtime_flags_hw }}"
+        BIND_LOCAL_NUMA: ${{ inputs.bind_local_numa }}
       run: |
         echo "::group::Run benchmark"
         set -euo pipefail
@@ -436,24 +511,42 @@ runs:
           export PYTHONWARNINGS="${PYTHONWARNINGS:+$PYTHONWARNINGS,}error:tcmalloc is not loaded"
         fi
 
+        read -ra SCRIPT_ARGS <<< "$ARGS"
+        CMD=("$BENCHMARK_PYTHON" "$SCRIPT" ${SCRIPT_ARGS[@]+"${SCRIPT_ARGS[@]}"})
+        NUMA_BINDING="(none)"
+        if [[ "$BIND_LOCAL_NUMA" == "true" && -n "${BENCHMARK_NUMA_NODE:-}" && -n "${BENCHMARK_NUMA_MODE:-}" ]]; then
+          case "$BENCHMARK_NUMA_MODE" in
+            cpunode_and_mem)
+              CMD=(numactl "--cpunodebind=${BENCHMARK_NUMA_NODE}" "--membind=${BENCHMARK_NUMA_NODE}" -- "${CMD[@]}")
+              NUMA_BINDING="numactl --cpunodebind=${BENCHMARK_NUMA_NODE} --membind=${BENCHMARK_NUMA_NODE}"
+              ;;
+            cpunode_only)
+              CMD=(numactl "--cpunodebind=${BENCHMARK_NUMA_NODE}" -- "${CMD[@]}")
+              NUMA_BINDING="numactl --cpunodebind=${BENCHMARK_NUMA_NODE}"
+              ;;
+            *)
+              echo "::warning::Ignoring unknown BENCHMARK_NUMA_MODE='${BENCHMARK_NUMA_MODE}'."
+              ;;
+          esac
+        fi
+
         echo "----------------------------------------------------------------"
         echo "SCRIPT:         $SCRIPT"
         echo "ARGS:           $ARGS"
         echo "LD_PRELOAD:     ${LD_PRELOAD:-(none)}"
         echo "PYTHONWARNINGS: ${PYTHONWARNINGS:-(none)}"
+        echo "NUMA_BINDING:   $NUMA_BINDING"
         echo "----------------------------------------------------------------"
 
-        read -ra SCRIPT_ARGS <<< "$ARGS"
         if [[ -n "${TESTBRIDGE_TEST_ONLY:-}" ]]; then
           LOG_FILE="$(mktemp)"
           trap 'rm -f "$LOG_FILE"' EXIT
-          "$BENCHMARK_PYTHON" "$SCRIPT" ${SCRIPT_ARGS[@]+"${SCRIPT_ARGS[@]}"} 2>&1 \
-            | tee "$LOG_FILE"
+          "${CMD[@]}" 2>&1 | tee "$LOG_FILE"
           if grep -Eq '^Ran 0 tests in ' "$LOG_FILE"; then
             echo "error: TESTBRIDGE_TEST_ONLY='${TESTBRIDGE_TEST_ONLY}' matched 0 tests." >&2
             exit 1
           fi
         else
-          "$BENCHMARK_PYTHON" "$SCRIPT" ${SCRIPT_ARGS[@]+"${SCRIPT_ARGS[@]}"}
+          "${CMD[@]}"
         fi
         echo "::endgroup::"
