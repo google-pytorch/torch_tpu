@@ -1003,7 +1003,7 @@ absl::StatusOr<CompileResult> CompileModuleWithCache(
       CompiledKernel compiled_kernel,
       CompilationCache::GetInstance().GetOrCompile(
           cache_key, input_shapes, output_shapes, std::move(builder),
-          std::move(compile_options), UnboundedKernelPolicy::kDisallow,
+          std::move(compile_options), /*unbounded_dynamic_op=*/std::nullopt,
           compile_dynamic_adapter));
 
   TT_ASSIGN_OR_RETURN(SharedLoadedExecutableWithMetadata executable,
@@ -1058,7 +1058,7 @@ void PyPrecompilePadModule(const std::vector<TensorInfo>& tensor_info,
                          cache_key, runtime_input_shapes, padded_input_shapes,
                          std::move(pad_builder),
                          std::move(compilation_spec.xla_compile_options),
-                         UnboundedKernelPolicy::kDisallow));
+                         /*unbounded_dynamic_op=*/std::nullopt));
 }
 
 // Returns a CompileResult containing the executable and optionally the MLIR
@@ -1224,7 +1224,7 @@ void PyPrecompileSliceModule(
                          cache_key, inputs.input_shapes, inputs.output_shapes,
                          std::move(slice_builder),
                          std::move(compilation_spec.xla_compile_options),
-                         UnboundedKernelPolicy::kDisallow));
+                         /*unbounded_dynamic_op=*/std::nullopt));
 }
 
 // Returns a CompileResult containing the executable and optionally the MLIR

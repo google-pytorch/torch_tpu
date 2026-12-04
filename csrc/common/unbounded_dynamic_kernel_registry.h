@@ -30,10 +30,20 @@
 #include "csrc/common/compilation.h"
 #include "csrc/common/compilation_spec.h"
 #include "csrc/common/shape.h"
+#include "csrc/ops/op_names.h"
 #include "xla/pjrt/pjrt_client.h"
 #include "xla/pjrt/pjrt_executable.h"
 
 namespace torch_tpu {
+
+// Describes a single-op computation that may be served by an unbounded dynamic
+// kernel from `UnboundedDynamicKernelRegistry`. Non-owning views; only read
+// synchronously during `CompilationCache::GetOrCompile`.
+struct UnboundedDynamicOpInfo {
+  OpName op_name;
+  // Encoded op attributes from the single DeferredOp. Null is treated as empty.
+  const OpParamCacheKeys* absl_nullable op_param_cache_keys = nullptr;
+};
 
 // An unbounded-dynamic kernel that the compilation cache can load instead of
 // compiling a traced computation.

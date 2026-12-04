@@ -40,6 +40,8 @@
 #include "csrc/common/shape.h"
 #include "csrc/common/tier2_compilation_cache.h"
 #include "csrc/common/tier3_compilation_cache.h"
+#include "csrc/common/unbounded_dynamic_kernel_registry.h"
+#include "csrc/ops/op_names.h"
 #include "csrc/pjrt/pjrt_state.h"
 #include "gtest/gtest.h"
 #include "mlir/IR/BuiltinOps.h"
@@ -98,7 +100,7 @@ class TieredCompilationCacheTest : public testing::Test {
                         "compatible unbounded dynamic kernel is registered.";
             },
             std::make_unique<xla::CompileOptions>(),
-            UnboundedKernelPolicy::kAllow));
+            UnboundedDynamicOpInfo{.op_name = OpName::kNonzero}));
     return kernel.fixed_shape_kernel.get().status();
   }
 };

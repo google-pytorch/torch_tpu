@@ -53,6 +53,7 @@
 #include "csrc/common/fingerprint_utils.h"
 #include "csrc/common/shape.h"
 #include "csrc/common/to_string.h"
+#include "csrc/common/unbounded_dynamic_kernel_registry.h"
 #include "csrc/common/utils.h"
 #include "csrc/eager/device_assignment.h"
 #include "csrc/eager/device_assignment_pipeline.h"
@@ -1029,17 +1030,49 @@ absl::StatusOr<CompiledKernel> Traversal::Compile(
   ABSL_VLOG(1) << "[Compile] compilation cache key: " << compilation_cache_key;
 
   if (mutable_compilation_spec.has_value()) {
+    // Non-empty device assignment or pinned-host buffers are ineligible for
+    // unbounded dynamic kernels.
     return CompilationCache::GetInstance().GetOrCompile(
         std::move(compilation_cache_key), argument_shapes, output_shapes,
         std::move(final_op_builder),
         std::move(mutable_compilation_spec->xla_compile_options),
-        unbounded_kernel_policy,
+        /*unbounded_dynamic_op=*/std::nullopt,
         /*use_dynamic_adapters=*/!use_stablehlo_bounds);
   }
+
+  // Keep the single DeferredOp alive across GetOrCompile() so the non-owning
+  // OpParamCacheKeys pointer inside `unbounded_dynamic_op` stays valid.
+  // Device assignments and pinned-host buffers were excluded above; top-level
+  // and op-level input donation are excluded because unbounded dynamic kernels
+  // do not alias inputs; custom layouts are checked by each kernel's
+  // `is_compatible`; bounded-dynamic and dynamic-on-device shapes are rejected
+  // by the registry.
+  std::shared_ptr<const DeferredOp> single_op;
+  std::optional<UnboundedDynamicOpInfo> unbounded_dynamic_op;
+  if (unbounded_kernel_policy == UnboundedKernelPolicy::kAllow &&
+      donated_inputs.empty() && execution_order_.size() == 1 &&
+      IsSimpleNodeTraversal(*this) &&
+      core_pinning_mode_ == CorePinningMode::kUnpinned) {
+    single_op = execution_order_[0]->deferred_op();
+    ABSL_CHECK_NE(  // CRASH_OK=execution_order_[0] is deferred per
+                    // IsSimpleNodeTraversal
+        single_op, nullptr);
+    // Traversals allow unused, duplicated, or reordered arguments, but
+    // unbounded dynamic kernels require a 1:1 positional match with the op's
+    // inputs.
+    if (single_op->donated_indices().empty() &&
+        absl::c_equal(single_op->inputs(), arguments_)) {
+      unbounded_dynamic_op = UnboundedDynamicOpInfo{
+          .op_name = single_op->op_name(),
+          .op_param_cache_keys = &single_op->op_param_cache_keys(),
+      };
+    }
+  }
+
   return CompilationCache::GetInstance().GetOrCompile(
       std::move(compilation_cache_key), argument_shapes, output_shapes,
       std::move(final_op_builder),
-      *effective_compilation_spec.xla_compile_options, unbounded_kernel_policy,
+      *effective_compilation_spec.xla_compile_options, unbounded_dynamic_op,
       /*use_dynamic_adapters=*/!use_stablehlo_bounds);
 }
 
