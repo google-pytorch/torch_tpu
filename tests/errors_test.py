@@ -822,7 +822,7 @@ class TpuVsGpuErrorTest(et.ErrorTestBase):
     lengths = torch.tensor([2, 3], device=et.device(), dtype=torch.long)
     with et.assert_raises_message(
         RuntimeError,
-        tpu="""segment_reduce(): expected reduce mode to be sum, mean, max, min, or prod, got invalid_mode""",
+        tpu="""segment_reduce(): expected reduce mode to be sum, mean, max, amax, min, amin, or prod, got invalid_mode""",
         gpu=re.compile(
             r".*reduce argument must be either sum, prod, mean, amax or amin,"
             r" got invalid_mode.*"

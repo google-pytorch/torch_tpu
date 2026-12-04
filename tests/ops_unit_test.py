@@ -18429,7 +18429,7 @@ class OpsUnitTest(TorchTpuVsCpuTestBase):
     data_tpu = data_cpu.to("tpu")
     lengths_tpu = lengths_cpu.to("tpu")
 
-    for reduce_mode in ("sum", "mean", "max", "min", "prod"):
+    for reduce_mode in ("sum", "mean", "max", "amax", "min", "amin", "prod"):
       golden = torch.segment_reduce(
           data_cpu, reduce=reduce_mode, lengths=lengths_cpu
       )
@@ -18501,7 +18501,7 @@ class OpsUnitTest(TorchTpuVsCpuTestBase):
     data_tpu = data_cpu.to("tpu")
     lengths_tpu = lengths_cpu.to("tpu")
 
-    for reduce_mode in ("sum", "mean", "max", "min", "prod"):
+    for reduce_mode in ("sum", "mean", "max", "amax", "min", "amin", "prod"):
       for init_val in (0.0, 10.0, -5.0):
         golden = torch.segment_reduce(
             data_cpu, reduce=reduce_mode, initial=init_val, lengths=lengths_cpu
@@ -18520,7 +18520,7 @@ class OpsUnitTest(TorchTpuVsCpuTestBase):
     data_tpu = data_cpu.to("tpu")
     lengths_tpu = lengths_cpu.to("tpu")
 
-    for reduce_mode in ("sum", "mean", "max", "min", "prod"):
+    for reduce_mode in ("sum", "mean", "max", "amax", "min", "amin", "prod"):
       for init_val in (None, 0.0, 10.0):
         golden = torch.segment_reduce(
             data_cpu, reduce=reduce_mode, initial=init_val, lengths=lengths_cpu
@@ -18578,7 +18578,7 @@ class OpsUnitTest(TorchTpuVsCpuTestBase):
       data_tpu = data_cpu.to("tpu")
       lengths_tpu = lengths_cpu.to("tpu")
 
-      for reduce_mode in ("sum", "max", "min", "prod", "mean"):
+      for reduce_mode in ("sum", "max", "amax", "min", "amin", "prod", "mean"):
         golden = torch.segment_reduce(
             data_cpu, reduce=reduce_mode, lengths=lengths_cpu
         )
@@ -18589,7 +18589,7 @@ class OpsUnitTest(TorchTpuVsCpuTestBase):
 
   @parameterized.parameters(
       itertools.product(
-          ("sum", "mean", "max", "min", "prod"),
+          ("sum", "mean", "max", "amax", "min", "amin", "prod"),
           ("lengths", "offsets"),
       )
   )
