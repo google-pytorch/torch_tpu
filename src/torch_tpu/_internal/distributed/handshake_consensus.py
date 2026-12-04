@@ -256,9 +256,15 @@ class _PendingClusterPart:
   def missing_ranks(self) -> Collection[int]:
     """Returns the ranks that still have to claim one of its process groups."""
     missing_ranks: set[int] = set()
+    # The requests that claim the same process group share its state, which is
+    # examined once.
+    examined: set[_ProcessGroupState] = set()
     for request in self.requests:
       for process_group_claim in request.process_group_claims:
-        missing_ranks.update(process_group_claim.state.ranks_without_claim())
+        state = process_group_claim.state
+        if state not in examined:
+          examined.add(state)
+          missing_ranks.update(state.ranks_without_claim())
     return missing_ranks
 
   def is_complete(self) -> bool:
