@@ -123,9 +123,9 @@
 
 // Collects pointers to all PromotedScalar-typed arguments into the given
 // vector.
-#define TT_COLLECT_PROMOTED_SCALAR_POINTERS_(scalars, ...)                    \
-  ::torch_tpu::internal::CollectPromotedScalarPointers(scalars __VA_OPT__(, ) \
-                                                           __VA_ARGS__)
+#define TT_COLLECT_PROMOTED_SCALAR_POINTERS_(scalars, ...) \
+  ::torch_tpu::internal::CollectPromotedScalarPointers(    \
+      scalars __VA_OPT__(, ) __VA_ARGS__)
 
 // Invokes MakeOpParamCacheKeys() with the given arguments, with the
 // stringified argument list as the first argument. E.g.

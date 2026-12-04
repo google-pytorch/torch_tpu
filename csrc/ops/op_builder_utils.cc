@@ -495,6 +495,20 @@ Dimensions GetStaticShape(mlir::MlirOp input) {
   return GetStaticShape(GetDimensions(input));
 }
 
+absl::Status ValidateDynamicBoundsFitInt32(mlir::MlirOp op) {
+  const mlir::RankedTensorType type = GetTensorTypeOrDie(op);
+  const Dimensions static_shape = GetStaticShape(op);
+  for (int64_t dim = 0; dim < type.getRank(); ++dim) {
+    if (type.isDynamicDim(dim)) {
+      TT_RET_CHECK(static_shape[dim] <= std::numeric_limits<int32_t>::max(),
+                   error::kInvalidArgument)
+          << "bounded dynamic dimension " << dim << " upper bound "
+          << static_shape[dim] << " exceeds int32 maximum";
+    }
+  }
+  return absl::OkStatus();
+}
+
 StaticAtBounds MakeStaticAtBounds(mlir::MlirOp input) {
   const mlir::RankedTensorType type = GetTensorTypeOrDie(input);
   const stablehlo::Dimensions dims = GetDimensions(input);
@@ -597,6 +611,55 @@ mlir::MlirOp FillPastRuntimeSizes(
                                                   /*broadcast_dimensions=*/{});
   }
   return mlir::stablehlo::Select(*in_bounds, input, fill_tensor);
+}
+
+mlir::MlirOp ResolveDynamicIndex(mlir::MlirOp operand, int64_t dim,
+                                 int64_t raw_index, int64_t wrapped_index) {
+  mlir::MlirBuilder& builder = operand.getBuilder();
+  const mlir::RankedTensorType type = GetTensorTypeOrDie(operand);
+  if (raw_index >= 0 || !type.isDynamicDim(dim)) {
+    return MakeScalarConstant(builder, wrapped_index, mlir::ElementType::I64);
+  }
+  mlir::MlirOp dim_size = mlir::stablehlo::ConvertElementType(
+      mlir::stablehlo::GetDimensionSize(operand, dim), mlir::ElementType::I64);
+  mlir::MlirOp offset =
+      MakeScalarConstant(builder, raw_index, mlir::ElementType::I64);
+  mlir::MlirOp zero = MakeScalarConstant(builder, 0, mlir::ElementType::I64);
+  mlir::MlirOp shifted = mlir::stablehlo::Add(dim_size, offset);
+  return mlir::stablehlo::Max(shifted, zero);
+}
+
+mlir::MlirOp ClampToTargetBounds(mlir::MlirOp operand, mlir::MlirOp target) {
+  const mlir::RankedTensorType target_type = GetTensorTypeOrDie(target);
+  const Dimensions operand_static = GetStaticShape(operand);
+  const Dimensions target_static = GetStaticShape(target);
+  ABSL_CHECK_EQ(operand_static.size(), target_static.size())  // CRASH_OK
+      << "Expected operand and target to have the same rank. This is a "
+         "TorchTPU bug.";
+
+  bool needs_clamp = false;
+  Dimensions limit_indices = operand_static;
+  for (size_t i = 0; i < operand_static.size(); ++i) {
+    if (operand_static[i] > target_static[i]) {
+      limit_indices[i] = target_static[i];
+      needs_clamp = true;
+    }
+  }
+  if (!needs_clamp) {
+    return operand;
+  }
+
+  StaticAtBounds static_operand = MakeStaticAtBounds(operand);
+  const Dimensions starts(operand_static.size(), 0);
+  const Dimensions strides(operand_static.size(), 1);
+  mlir::MlirOp sliced =
+      mlir::stablehlo::Slice(static_operand.op, starts, limit_indices, strides);
+  for (size_t i = 0; i < operand_static.size(); ++i) {
+    if (operand_static[i] > target_static[i] && !target_type.isDynamicDim(i)) {
+      static_operand.runtime_sizes[i] = std::nullopt;
+    }
+  }
+  return RestoreDynamicDimSizes(sliced, static_operand.runtime_sizes);
 }
 
 std::string DebugString(mlir::Operation* absl_nonnull op,
@@ -945,6 +1008,11 @@ mlir::MlirOp GetNonzeroMask(mlir::MlirOp input) {
   mlir::RankedTensorType input_type = GetTensorTypeOrDie(input);
   if (IsBooleanType(input_type)) {
     return input;
+  }
+  if (IsComplexType(input_type)) {
+    mlir::MlirOp real_nz = GetNonzeroMask(mlir::stablehlo::Real(input));
+    mlir::MlirOp imag_nz = GetNonzeroMask(mlir::stablehlo::Imag(input));
+    return mlir::stablehlo::Or(real_nz, imag_nz);
   }
 
   // Decompose complex into real/imag so complex64 inherits the f32 bitcast
@@ -1390,13 +1458,13 @@ absl::StatusOr<mlir::MlirOp> ComplexSafeConvertElementType(
   if (current_type == target_type) {
     return op;
   }
+  const bool current_is_complex =
+      current_type == mlir::ElementType::COMPLEXF32 ||
+      current_type == mlir::ElementType::COMPLEXF64;
   if (target_type == mlir::ElementType::COMPLEXF32 ||
       target_type == mlir::ElementType::COMPLEXF64) {
-    const mlir::ElementType component_type =
-        (target_type == mlir::ElementType::COMPLEXF64) ? mlir::ElementType::F64
-                                                       : mlir::ElementType::F32;
-    if (current_type == mlir::ElementType::COMPLEXF32 ||
-        current_type == mlir::ElementType::COMPLEXF64) {
+    const mlir::ElementType component_type = RealComponentOf(target_type);
+    if (current_is_complex) {
       mlir::MlirOp real = mlir::stablehlo::Real(op);
       mlir::MlirOp imag = mlir::stablehlo::Imag(op);
       real = mlir::stablehlo::ConvertElementType(real, component_type);
@@ -1406,6 +1474,13 @@ absl::StatusOr<mlir::MlirOp> ComplexSafeConvertElementType(
     mlir::MlirOp real = mlir::stablehlo::ConvertElementType(op, component_type);
     mlir::MlirOp zero = MakeConstantLike(real, 0.0);
     return mlir::stablehlo::Complex(real, zero);
+  }
+  if (current_is_complex) {
+    if (target_type == mlir::ElementType::PRED) {
+      return GetNonzeroMask(op);
+    }
+    mlir::MlirOp real = mlir::stablehlo::Real(op);
+    return mlir::stablehlo::ConvertElementType(real, target_type);
   }
   return mlir::stablehlo::ConvertElementType(op, target_type);
 }
@@ -1553,7 +1628,7 @@ absl::StatusOr<mlir::MlirOp> CastIfNeeded(
                  << "current element type: " << ToString(actual_element_type)
                  << ", expected output type: "
                  << ToString(expected_output_type);
-    return mlir::stablehlo::ConvertElementType(op, expected_output_type);
+    return ComplexSafeConvertElementType(op, expected_output_type);
   }
   ABSL_VLOG(3) << "[CastIfNeeded]: No casting needed. "
                << "Current and expected types are the same: "
@@ -1915,6 +1990,8 @@ absl::StatusOr<mlir::MlirOp> BuildMaybeSlice(mlir::MlirOp op, int64_t dimension,
   if (left_pad >= 0 && right_pad >= 0) {
     return op;
   }
+
+  TT_RETURN_IF_ERROR(ValidateDynamicBoundsFitInt32(op));
 
   // Slice at the upper bounds of bounded dynamic dimensions. This is a no-op
   // for static shapes.
