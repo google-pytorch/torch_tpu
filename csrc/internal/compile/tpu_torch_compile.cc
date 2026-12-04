@@ -88,6 +88,7 @@
 #include "mlir/Parser/Parser.h"
 #include "mlir/Support/LLVM.h"
 #include "mlir/Support/WalkResult.h"
+#include "pybind11/native_enum.h"
 #include "pybind11/pybind11.h"
 #include "pybind11/stl.h"
 #include "stablehlo/integrations/cpp/builder/AttrTypeBuilderUtil.h"
@@ -2517,11 +2518,15 @@ TT_PYBIND11_MODULE(tpu_torch_compile, m) {
         "but with the given strides and storage offset, copying "
         "data as necessary.");
 
-  py::enum_<HandshakeStage>(GetPyBindHandle(m), "HandshakeStage")
+  py::native_enum<HandshakeStage>(
+      // TODO(b/593055793): Pass GetPyBindHandle(m) directly.
+      py::reinterpret_borrow<py::object>(GetPyBindHandle(m)), "HandshakeStage",
+      "enum.Enum")
       .value("OFF", HandshakeStage::kOff)
       .value("COMPILE_STAGE", HandshakeStage::kCompileStage)
       .value("DISPATCH_STAGE", HandshakeStage::kDispatchStage)
-      .export_values();
+      .export_values()
+      .finalize();
 
   m.def("get_handshake_stage_env_var_once", &GetHandshakeStageEnvVarOnce,
         "Returns configured handshake stage.");
@@ -2532,10 +2537,14 @@ TT_PYBIND11_MODULE(tpu_torch_compile, m) {
       py::arg("input"),
       "Returns 64-bit unsigned integer fingerprint of input string.");
 
-  py::enum_<ScanDirection>(GetPyBindHandle(m), "ScanDirection")
+  py::native_enum<ScanDirection>(
+      // TODO(b/593055793): Pass GetPyBindHandle(m) directly.
+      py::reinterpret_borrow<py::object>(GetPyBindHandle(m)), "ScanDirection",
+      "enum.Enum")
       .value("kForward", ScanDirection::kForward)
       .value("kReverse", ScanDirection::kReverse)
-      .export_values();
+      .export_values()
+      .finalize();
   m.def("create_scan_op", &PyCreateScanOp, py::arg("inits"), py::arg("inputs"),
         py::arg("body_module"), py::arg("scan_direction"), py::arg("dummy_ys"),
         py::arg("num_scan_inputs"),

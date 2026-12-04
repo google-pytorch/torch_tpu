@@ -48,6 +48,7 @@
 #include "csrc/pjrt/pjrt_state.h"
 #include "pybind11/chrono.h"
 #include "pybind11/gil.h"
+#include "pybind11/native_enum.h"
 #include "pybind11/pybind11.h"
 #include "pybind11/stl.h"
 #include "torch/csrc/Event.h"
@@ -563,11 +564,15 @@ TT_PYBIND11_MODULE(_device_ops_backend, m) {
       "Returns True if this is an optimized build (compiled with -c opt / "
       "NDEBUG defined).");
 
-  py::enum_<CorePinningMode>(GetPyBindHandle(m), "CorePinningMode")
+  py::native_enum<CorePinningMode>(
+      // TODO(b/593055793): Pass GetPyBindHandle(m) directly.
+      py::reinterpret_borrow<py::object>(GetPyBindHandle(m)), "CorePinningMode",
+      "enum.Enum")
       .value("UNPINNED", CorePinningMode::kUnpinned)
       .value("TENSOR_CORE", CorePinningMode::kTensorCore)
       .value("SPARSE_CORE", CorePinningMode::kSparseCore)
-      .export_values();
+      .export_values()
+      .finalize();
 
   m.def("_set_core_pinning_mode", &SetCorePinningMode, py::arg("device_index"),
         py::arg("stream_id"), py::arg("pinned"),

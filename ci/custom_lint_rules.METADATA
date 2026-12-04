@@ -1162,6 +1162,25 @@ presubmit {
     check_delta_only: true
   }
 
+  # Prevent pybind11 enum_, whose opaque classes TorchDynamo can't trace, in
+  # favor of native_enum, which binds C++ enums as standard Python enums.
+  check_contents {
+    base {
+      id: "CheckPyBindEnum"
+      disable_tags: "ROLLBACK_OF"
+    }
+    prohibited_regexp: "\\b(py|pybind11)::enum_\\b"
+    suppression_regexp: "\\bPYBIND_ENUM_OK=.+"
+    failure_message:
+      "Please do not bind C++ enums with pybind11::enum_, which creates opaque "
+      "pybind11 classes that TorchDynamo cannot trace. Use pybind11::native_enum "
+      "instead, which exposes a standard Python enum (e.g. `enum.Enum` or "
+      "`enum.IntEnum`) and remember to call `.finalize()`. If you have a "
+      "legitimate reason to use pybind11::enum_, add a comment "
+      "`// PYBIND_ENUM_OK=<reason>` on the same line."
+    check_delta_only: true
+  }
+
   # Avoid [&] and [&, ...] captures in lambdas in non-test C++ code.
   check_contents {
     base {

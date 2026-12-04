@@ -865,6 +865,11 @@ _RULE_EXAMPLES: Final[Mapping[str, _RuleExample]] = {
         bad="PYBIND11_MODULE(foo, m) {}\n",
         good="PYBIND11_MODULE(foo, m) {}  // RAW_PYBIND_OK=r\n",
     ),
+    "CheckPyBindEnum": _RuleExample(
+        path="csrc/a.cc",
+        bad='py::enum_<Foo>(m, "Foo");\n',
+        good='py::enum_<Foo>(m, "Foo");  // PYBIND_ENUM_OK=r\n',
+    ),
     "CheckDefaultRefLambdaCapture": _RuleExample(
         path="csrc/a.cc",
         bad="auto fn = [&]() {};\n",

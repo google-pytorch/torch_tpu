@@ -49,11 +49,11 @@ class EagerMode(enum.Enum):
 def _unwrap_eager_mode(
     mode: EagerMode | _EagerMode,
 ) -> _EagerMode:
-  """Unwraps an EagerMode wrapper to extract the underlying C++ pybind _EagerMode.
+  """Unwraps an EagerMode wrapper to extract the underlying `_EagerMode`.
 
   When users pass a `torch.tpu.EagerMode` instance, we unwrap its `.value` so
   the C++ backend functions receive the expected
-  `execution_mode_impl._EagerMode` pybind object. If an un-wrapped pybind enum
+  `execution_mode_impl._EagerMode` member. If an unwrapped `_EagerMode`
   is passed directly (e.g. from internal modules), it is returned as-is.
   """
   if isinstance(mode, EagerMode):
@@ -64,7 +64,7 @@ def _unwrap_eager_mode(
 def _wrap_eager_mode(
     mode: _EagerMode | EagerMode,
 ) -> EagerMode | _EagerMode:
-  """Wraps a raw C++ pybind _EagerMode into the public EagerMode enum.
+  """Wraps a raw `_EagerMode` into the public EagerMode enum.
 
   If the raw mode corresponds to one of the 3 public modes or
   `_INTERNAL_COMPILE_FX_GRAPH`, returns the matching `EagerMode` enum member. If

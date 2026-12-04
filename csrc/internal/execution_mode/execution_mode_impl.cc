@@ -18,6 +18,7 @@
 #include "csrc/common/pybind_error_utils.h"
 #include "csrc/eager/eager_mode.h"
 #include "csrc/eager/tpu_aten_kernels.h"
+#include "pybind11/native_enum.h"
 #include "pybind11/pybind11.h"
 #include "pybind11/stl.h"
 
@@ -26,14 +27,18 @@ namespace torch_tpu {
 namespace py = pybind11;
 
 TT_PYBIND11_MODULE(execution_mode_impl, m) {
-  py::enum_<EagerMode>(GetPyBindHandle(m), "_EagerMode")
+  py::native_enum<EagerMode>(
+      // TODO(b/593055793): Pass GetPyBindHandle(m) directly.
+      py::reinterpret_borrow<py::object>(GetPyBindHandle(m)), "_EagerMode",
+      "enum.Enum")
       .value("DEFER_AND_FUSE", EagerMode::kDeferAndFuse)
       .value("DEFER_NEVER", EagerMode::kDeferNever)
       .value("DEFER_NEVER_AND_LAUNCH_BLOCKING",
              EagerMode::kDeferNeverAndLaunchBlocking)
       .value("INTERNAL_DEFER_ALL", EagerMode::kInternalDeferAll)
       .value("INTERNAL_COMPILE_FX_GRAPH", EagerMode::kInternalCompileFxGraph)
-      .export_values();
+      .export_values()
+      .finalize();
 
   m.def("_get_eager_mode", GetEagerMode);
   m.def("_set_eager_mode", SetEagerMode, py::arg("eager_mode"));

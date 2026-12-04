@@ -143,7 +143,8 @@ class PyBindModule {
 // Returns the underlying pybind11 handle from a `PyBindModule` instance.
 //
 // Its use should be avoided whenever possible, and only used when interfacing
-// with pybind11 APIs that require the raw handle (such as `pybind11::enum_`).
+// with pybind11 APIs that require the raw handle (such as
+// `pybind11::native_enum`).
 inline pybind11::handle GetPyBindHandle(const PyBindModule& m) {
   return m.wrapped_;
 }
