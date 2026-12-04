@@ -31,6 +31,7 @@ package(
 torch_tpu_py_test(
     name = "compile_test",
     srcs = ["compile_test.py"],
+    shard_count = 4,
     tags = [
         "requires-tpu-v5lite",
     ],
