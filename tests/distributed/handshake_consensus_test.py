@@ -32,6 +32,7 @@ ProcessGroupId = process_group_utils.ProcessGroupId
 
 # pylint: disable=protected-access
 _Claim = handshake_consensus._ExpectedHandshakeClaim
+_PendingRequests = handshake_consensus._PendingRequests
 _ProcessGroupState = handshake_consensus._ProcessGroupState
 _ProcessGroupClaim = handshake_consensus._ProcessGroupClaim
 _RejectionHistory = handshake_consensus._RejectionHistory
@@ -627,6 +628,85 @@ class ProcessGroupStateTest(seed_test_utils.RepeatableTest):
     self.assertFalse(self.state.mismatch_rule_applies(_Claim(2, 3, "a")))
 
 
+class PendingRequestsTest(seed_test_utils.RepeatableTest):
+  """Tests for the pending cluster parts that the pending requests form."""
+
+  def setUp(self) -> None:
+    super().setUp()
+    self.pending = _PendingRequests()
+    self.group_0_1 = _ProcessGroupState(ProcessGroupId([0, 1]))
+    self.group_1_2 = _ProcessGroupState(ProcessGroupId([1, 2]))
+
+  def add_request(
+      self, rank: int, states: Sequence[_ProcessGroupState]
+  ) -> _RequestWithProcessGroupClaims:
+    """Adds a pending request of `rank` that claims collective 0 of `states`."""
+    claim = _Claim(0, 1, "a")
+    request = _RequestWithProcessGroupClaims(
+        _request(rank, {state.process_group: claim for state in states}),
+        [_ProcessGroupClaim(state, claim) for state in states],
+    )
+    self.pending.add_request_and_claimant(request)
+    return request
+
+  def test_requests_on_different_groups_are_in_different_pending_parts(
+      self,
+  ) -> None:
+    request_0 = self.add_request(0, [self.group_0_1])
+    request_2 = self.add_request(2, [self.group_1_2])
+
+    pending_parts = self.pending.pending_parts()
+    self.assertEqual(
+        [pending_part.requests for pending_part in pending_parts],
+        [[request_0], [request_2]],
+    )
+
+  def test_request_on_two_process_groups_joins_their_pending_parts(
+      self,
+  ) -> None:
+    request_0 = self.add_request(0, [self.group_0_1])
+    request_2 = self.add_request(2, [self.group_1_2])
+    request_1 = self.add_request(1, [self.group_0_1, self.group_1_2])
+
+    (pending_part,) = self.pending.pending_parts()
+    self.assertCountEqual(
+        pending_part.requests, [request_0, request_1, request_2]
+    )
+    self.assertEqual(
+        self.pending.pending_part_of_rank,
+        {0: pending_part, 1: pending_part, 2: pending_part},
+    )
+    self.assertTrue(pending_part.is_complete())
+
+  def test_smaller_pending_part_moves_to_the_larger_one(self) -> None:
+    group_0_1_2 = _ProcessGroupState(ProcessGroupId([0, 1, 2]))
+    group_2_3 = _ProcessGroupState(ProcessGroupId([2, 3]))
+    self.add_request(0, [group_0_1_2])
+    self.add_request(1, [group_0_1_2])
+    self.add_request(3, [group_2_3])
+    larger_pending_part, _ = self.pending.pending_parts()
+
+    # The request of rank 2 joins the pending cluster part of ranks 0 and 1 with
+    # the one of rank 3.
+    self.add_request(2, [group_0_1_2, group_2_3])
+
+    (pending_part,) = self.pending.pending_parts()
+    self.assertIs(pending_part, larger_pending_part)
+    self.assertLen(pending_part.requests, 4)
+
+  def test_removed_pending_part_leaves_no_request_and_no_claimant(self) -> None:
+    self.add_request(0, [self.group_0_1])
+    self.add_request(2, [self.group_1_2])
+    pending_part_0, pending_part_2 = self.pending.pending_parts()
+
+    self.pending.remove_pending_part(pending_part_0)
+
+    self.assertFalse(self.pending.has_request_of(0))
+    self.assertEmpty(self.group_0_1.claimants)
+    self.assertEqual(self.pending.pending_parts(), [pending_part_2])
+    self.assertCountEqual(self.group_1_2.claimants, [2])
+
+
 class MismatchRuleTest(seed_test_utils.RepeatableTest):
   """Tests for the condition of R1 Mismatch."""
 
@@ -664,6 +744,58 @@ class MismatchRuleTest(seed_test_utils.RepeatableTest):
     self.state.remove_claimant(0)
 
     self.assertFalse(self.applies(1, _Claim(0, 1, "b")))
+
+
+class RulesOnPendingClusterPartsTest(seed_test_utils.RepeatableTest):
+  """Tests that R1 and R3 remove the pending cluster parts that they reject.
+
+  `submit` applies the rules in a loop, in which one rule can remove what the
+  other rule rejects. So these tests apply one rule alone.
+  """
+
+  # pylint: disable=protected-access
+
+  def setUp(self) -> None:
+    super().setUp()
+    self.consensus = CollectiveHandshakeConsensus()
+
+  def test_mismatch_rule_removes_the_pending_cluster_part(self) -> None:
+    group_0_1 = ProcessGroupId([0, 1])
+    self.assertEmpty(
+        self.consensus.submit(_request(0, {group_0_1: _Claim(0, 1, "a")}))
+    )
+
+    # Rank 1 gets a response for collective 0, so R1 now applies to the pending
+    # request of rank 0.
+    self.consensus._states[group_0_1].advance_rank(1, 1)
+    responses = self.consensus._apply_mismatch_rule()
+
+    self.assertEqual(_handshake_successes(responses), {0: False})
+    self.assertFalse(self.consensus._pending.has_request_of(0))
+
+  def test_deadlock_rule_removes_the_pending_cluster_parts(self) -> None:
+    # Each rank waits for the next one: rank 0 for rank 2, rank 2 for rank 1,
+    # and rank 1 for rank 0.
+    requests = [
+        _request(0, {ProcessGroupId([0, 2]): _Claim(0, 1, "a")}),
+        _request(2, {ProcessGroupId([1, 2]): _Claim(0, 1, "b")}),
+        _request(1, {ProcessGroupId([0, 1]): _Claim(0, 1, "c")}),
+    ]
+    for request in requests:
+      self.consensus._pending.add_request_and_claimant(
+          self.consensus._with_process_group_claims(request)
+      )
+
+    responses = self.consensus._apply_deadlock_rule(
+        self.consensus._pending.pending_parts()
+    )
+
+    self.assertEqual(
+        _handshake_successes(responses), {0: False, 1: False, 2: False}
+    )
+    self.assertEmpty(self.consensus._pending.pending_parts())
+
+  # pylint: enable=protected-access
 
 
 class RejectionHistoryTest(seed_test_utils.RepeatableTest):

@@ -232,10 +232,8 @@ class _RequestWithProcessGroupClaims:
 
 
 # `eq=False` makes pending cluster parts compare and hash by identity. R3 uses
-# them as dictionary keys and as set members. Identity is enough, because
-# `_PendingRequests.pending_parts` creates every pending cluster part once per
-# call.
-@dataclasses.dataclass(frozen=True, eq=False)
+# them as dictionary keys and as set members.
+@dataclasses.dataclass(eq=False)
 class _PendingClusterPart:
   """A part of a cluster whose requests are pending.
 
@@ -244,14 +242,11 @@ class _PendingClusterPart:
   module docstring) and not the whole cluster, because other requests of the
   cluster may already have a response or may not have been submitted yet.
 
-  A pending cluster part is only valid until the next response, which changes
-  the pending requests and what the states of their process groups report.
-
   Attributes:
     requests: The requests of the pending cluster part.
   """
 
-  requests: Sequence[_RequestWithProcessGroupClaims]
+  requests: list[_RequestWithProcessGroupClaims]
 
   @property
   def ranks(self) -> Sequence[int]:
@@ -272,7 +267,7 @@ class _PendingClusterPart:
 
 
 class _PendingRequests:
-  """The requests without a response.
+  """The requests without a response, as pending cluster parts.
 
   A request is *pending* if it has been submitted and has no response yet.
 
@@ -282,15 +277,16 @@ class _PendingRequests:
 
   def __init__(self) -> None:
     """Initializes the instance."""
-    self._request_of_rank: dict[int, _RequestWithProcessGroupClaims] = {}
+    self._pending_part_of_rank: dict[int, _PendingClusterPart] = {}
+
+  @property
+  def pending_part_of_rank(self) -> Mapping[int, _PendingClusterPart]:
+    """The pending cluster part of every rank with a pending request."""
+    return self._pending_part_of_rank
 
   def has_request_of(self, rank: int) -> bool:
     """Returns whether `rank` has a pending request."""
-    return rank in self._request_of_rank
-
-  def requests(self) -> Sequence[_RequestWithProcessGroupClaims]:
-    """Returns the pending requests, in the order in which they were added."""
-    return list(self._request_of_rank.values())
+    return rank in self._pending_part_of_rank
 
   def add_request_and_claimant(
       self, request: _RequestWithProcessGroupClaims
@@ -300,46 +296,47 @@ class _PendingRequests:
     Args:
       request: A request that R1 Mismatch does not apply to.
     """
-    self._request_of_rank[request.rank] = request
+    pending_part = _PendingClusterPart([request])
+    self._pending_part_of_rank[request.rank] = pending_part
     for process_group_claim in request.process_group_claims:
-      process_group_claim.state.add_claimant(
-          request.rank, process_group_claim.claim
-      )
+      state = process_group_claim.state
+      # `request` overlaps the requests of the claimants. They are all in the
+      # same pending cluster part, so any claimant returns the correct cluster
+      # part.
+      claimant = next(iter(state.claimants), None)
+      if claimant is not None:
+        pending_part = self._join(
+            pending_part, self._pending_part_of_rank[claimant]
+        )
+      state.add_claimant(request.rank, process_group_claim.claim)
 
-  def remove_request_and_claimant(
-      self, request: _RequestWithProcessGroupClaims
-  ) -> None:
-    """Undoes `add_request_and_claimant` for the pending `request`."""
-    del self._request_of_rank[request.rank]
-    for process_group_claim in request.process_group_claims:
-      process_group_claim.state.remove_claimant(request.rank)
+  def _join(
+      self, first: _PendingClusterPart, second: _PendingClusterPart
+  ) -> _PendingClusterPart:
+    """Joins two pending cluster parts and returns the joined one.
+
+    The requests of the smaller pending cluster part move to the larger one.
+    """
+    if first is second:
+      return first
+    moved, into = first, second
+    if len(moved.requests) > len(into.requests):
+      moved, into = into, moved
+    for request in moved.requests:
+      self._pending_part_of_rank[request.rank] = into
+    into.requests.extend(moved.requests)
+    return into
+
+  def remove_pending_part(self, pending_part: _PendingClusterPart) -> None:
+    """Undoes `add_request_and_claimant` for all requests of `pending_part`."""
+    for request in pending_part.requests:
+      del self._pending_part_of_rank[request.rank]
+      for process_group_claim in request.process_group_claims:
+        process_group_claim.state.remove_claimant(request.rank)
 
   def pending_parts(self) -> Sequence[_PendingClusterPart]:
-    """Returns the pending cluster parts that the pending requests form.
-
-    Pending requests that claim the same process group claim the same
-    collectives of it, so they overlap.
-    """
-    pending_parts = []
-    visited: set[int] = set()
-    for first in self._request_of_rank.values():
-      if first.rank in visited:
-        continue
-      requests = []
-      stack = [first]
-      while stack:
-        request = stack.pop()
-        if request.rank in visited:
-          continue
-        visited.add(request.rank)
-        requests.append(request)
-        for process_group_claim in request.process_group_claims:
-          stack.extend(
-              self._request_of_rank[rank]
-              for rank in process_group_claim.state.claimants
-          )
-      pending_parts.append(_PendingClusterPart(tuple(requests)))
-    return pending_parts
+    """Returns the pending cluster parts."""
+    return list(dict.fromkeys(self._pending_part_of_rank.values()))
 
 
 class _RejectedClusterPart:
@@ -669,7 +666,9 @@ def _awaited_pending_parts(
 
 
 def _deadlock_rule_applies_to(
-    pending_parts: Sequence[_PendingClusterPart], rejections: _RejectionHistory
+    pending_parts: Sequence[_PendingClusterPart],
+    pending_part_of_rank: Mapping[int, _PendingClusterPart],
+    rejections: _RejectionHistory,
 ) -> Collection[_PendingClusterPart]:
   """Returns the pending cluster parts that R3 Deadlock applies to.
 
@@ -683,16 +682,13 @@ def _deadlock_rule_applies_to(
 
   Args:
     pending_parts: All pending cluster parts.
+    pending_part_of_rank: The pending cluster part of every rank with a pending
+      request.
     rejections: The history of the rejected requests.
 
   Returns:
     The deadlocked pending cluster parts.
   """
-  pending_part_of_rank = {
-      rank: pending_part
-      for pending_part in pending_parts
-      for rank in pending_part.ranks
-  }
   awaited_pending_parts = {
       pending_part: _awaited_pending_parts(
           pending_part, pending_part_of_rank, rejections
@@ -849,17 +845,23 @@ class CollectiveHandshakeConsensus:
   def _apply_mismatch_rule(self) -> dict[int, CollectiveHandshakeResponse]:
     """Applies R1 Mismatch to the pending requests.
 
+    The rejection of a pending request makes R1 apply to the requests that it
+    overlaps, and so on, to all requests of its pending cluster part. So a
+    pending cluster part is rejected as a whole.
+
     Returns:
       The responses to the rejected requests, by rank.
     """
-    mismatched = [
-        request
-        for request in self._pending.requests()
-        if _mismatch_rule_applies(request)
+    mismatched_pending_parts = [
+        pending_part
+        for pending_part in self._pending.pending_parts()
+        if any(map(_mismatch_rule_applies, pending_part.requests))
     ]
     responses: dict[int, CollectiveHandshakeResponse] = {}
-    for request in mismatched:
-      responses[request.rank] = self._reject(request)
+    for pending_part in mismatched_pending_parts:
+      self._pending.remove_pending_part(pending_part)
+      for request in pending_part.requests:
+        responses[request.rank] = self._reject(request)
     return responses
 
   def _apply_agreement_rule(
@@ -880,6 +882,7 @@ class CollectiveHandshakeConsensus:
     ]
     responses: dict[int, CollectiveHandshakeResponse] = {}
     for pending_part in in_agreement:
+      self._pending.remove_pending_part(pending_part)
       for request in pending_part.requests:
         responses[request.rank] = self._accept(request)
     return responses
@@ -895,9 +898,12 @@ class CollectiveHandshakeConsensus:
     Returns:
       The responses to the rejected requests, by rank.
     """
-    deadlocked = _deadlock_rule_applies_to(pending_parts, self._rejections)
+    deadlocked = _deadlock_rule_applies_to(
+        pending_parts, self._pending.pending_part_of_rank, self._rejections
+    )
     responses: dict[int, CollectiveHandshakeResponse] = {}
     for pending_part in deadlocked:
+      self._pending.remove_pending_part(pending_part)
       for request in pending_part.requests:
         responses[request.rank] = self._reject(request)
     return responses
@@ -905,17 +911,14 @@ class CollectiveHandshakeConsensus:
   def _accept(
       self, request: _RequestWithProcessGroupClaims
   ) -> CollectiveHandshakeResponse:
-    """Accepts the pending `request` and returns its response."""
-    self._pending.remove_request_and_claimant(request)
+    """Accepts `request` and returns its response."""
     request.advance_rank()
     return CollectiveHandshakeResponse(success=True)
 
   def _reject(
       self, request: _RequestWithProcessGroupClaims
   ) -> CollectiveHandshakeResponse:
-    """Rejects `request`, pending or not, and returns its response."""
-    if self._pending.has_request_of(request.rank):
-      self._pending.remove_request_and_claimant(request)
+    """Rejects `request` and returns its response."""
     self._rejections.record_rejection(request)
     request.advance_rank()
     return CollectiveHandshakeResponse(success=False)
