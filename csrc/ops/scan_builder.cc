@@ -18,6 +18,7 @@
 
 #include <cstdint>
 #include <iterator>
+#include <limits>
 #include <utility>
 
 #include "ATen/core/ATen_fwd.h"
@@ -56,11 +57,8 @@ mlir::Value GetScanDimSize(mlir::MlirBuilder& builder, mlir::MlirOp input,
     return MakeScalarConstant(builder, type.getShape()[scan_dim], i32)
         .getValue();
   }
-  mlir::MlirOp size = mlir::stablehlo::GetDimensionSize(input, scan_dim);
-  if (!size.getType().isInteger(32)) {
-    size = mlir::stablehlo::ConvertElementType(size, i32);
-  }
-  return size.getValue();
+  // stablehlo.get_dimension_size always returns tensor<i32>.
+  return mlir::stablehlo::GetDimensionSize(input, scan_dim).getValue();
 }
 
 llvm::SmallVector<mlir::MlirOp, 4> CreateStartIndices(
@@ -88,6 +86,28 @@ struct ScanLoopState {
   llvm::SmallVector<mlir::Value> loop_inits;
   mlir::Location loc;
 };
+
+// Rejects static scan dimensions above INT32_MAX: both the StableHLO while loop
+// (i32 loop counter) and chlo.ScanOp (32-bit legalization/emitter trip counts
+// and DynamicUpdateSlice offsets) require scan lengths to fit in s32. Dynamic
+// scan dims come from s32 get_dimension_size, so runtime sizes always fit in
+// s32.
+absl::Status ValidateScanDimSize(const llvm::ArrayRef<mlir::MlirOp> inputs,
+                                 const int64_t dim) {
+  for (const mlir::MlirOp input : inputs) {
+    const mlir::RankedTensorType type = GetTensorTypeOrDie(input);
+    TT_ASSIGN_OR_RETURN(const int64_t scan_dim,
+                        SafeWrapDim(dim, type.getRank()));
+    if (!type.isDynamicDim(scan_dim)) {
+      const int64_t scan_dim_size = type.getDimSize(scan_dim);
+      TT_RET_CHECK(scan_dim_size <= std::numeric_limits<int32_t>::max(),
+                   error::kPythonNotImplementedError)
+          << "expected scan dimension size to be <= "
+          << std::numeric_limits<int32_t>::max() << ", got " << scan_dim_size;
+    }
+  }
+  return absl::OkStatus();
+}
 
 absl::StatusOr<ScanLoopState> PrepareScanLoop(
     mlir::MlirBuilder& builder, mlir::MlirOp input, const int64_t dim,
@@ -481,6 +501,7 @@ absl::StatusOr<DynamicMlirOpResults> BuildScanShlo(
       << "expected the number of carry inits (" << carry_inits.size()
       << ") and the number of output inits (" << output_inits.size()
       << ") to match";
+  TT_RETURN_IF_ERROR(ValidateScanDimSize({input}, dim));
 
   // Wraps the single-slice body: for this overload the per-position output is
   // the running carry.
@@ -564,6 +585,9 @@ absl::StatusOr<DynamicMlirOpResults> BuildScanShlo(
     results.append(output_inits.begin(), output_inits.end());
     return results;
   }
+
+  TT_RETURN_IF_ERROR(
+      ValidateScanDimSize(scan_inputs.take_front(num_scan_inputs), dim));
 
   // Associative scans go to the native scan emitter via chlo.ScanOp for static
   // shapes; non-associative scans and dynamic shapes use the StableHLO while
