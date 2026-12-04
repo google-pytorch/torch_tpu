@@ -51,7 +51,6 @@
 namespace torch_tpu {
 
 class LoadedExecutableWithMetadata;
-struct UnboundedDynamicKernel;
 
 // TODO(basioli): Rename to something more descriptive.
 using SharedLoadedExecutableWithMetadata =
@@ -294,10 +293,9 @@ struct CompiledKernel {
   // Whether the tier-1 lookup found an existing entry, possibly in flight.
   // Per-request view of `PerfStats::num_cache_hits`.
   bool cache_hit = false;
-  // The registered unbounded dynamic kernel serving this request, if any.
+  // Whether an unbounded dynamic kernel is serving this request.
   // Per-request view of `PerfStats::num_unbounded_dynamic_hits`.
-  const UnboundedDynamicKernel* absl_nullable unbounded_dynamic_kernel =
-      nullptr;
+  bool is_unbounded_dynamic = false;
 };
 
 // Builder function for a loaded executable.

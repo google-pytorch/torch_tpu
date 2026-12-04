@@ -236,7 +236,7 @@ struct CompiledTraversal {
 
 // Returns the type of `compiled_kernel`, as served by the compilation cache.
 KernelType GetKernelType(const CompiledKernel& compiled_kernel) {
-  if (compiled_kernel.unbounded_dynamic_kernel != nullptr) {
+  if (compiled_kernel.is_unbounded_dynamic) {
     return KernelType::kUnboundedDynamic;
   }
   if (compiled_kernel.dynamic_kernel_adapter.has_value()) {

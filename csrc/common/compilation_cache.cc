@@ -482,7 +482,7 @@ CompilationCache::GetCacheEntry(const CompilationCacheKey& key,
       .executable_future = cache_entry->executable_future(),
       .needs_compilation = false,
       .dump_on_cache_miss = false,
-      .unbounded_dynamic_kernel = cache_entry->unbounded_dynamic_kernel(),
+      .is_unbounded_dynamic = kind == CacheEntryKind::kUnboundedDynamic,
   };
 }
 
@@ -497,23 +497,23 @@ CompilationCache::GetBoundedDynamicCacheEntries(ExtentlessKey extentless_key) {
 
 CompilationCache::CacheLookupInternal CompilationCache::AddCacheEntry(
     const CompilationCacheKey& key,
-    const UnboundedDynamicKernel* absl_nullable unbounded_dynamic_kernel) {
+    std::optional<UnboundedDynamicExecutionMetadata>
+        unbounded_dynamic_execution_metadata) {
+  const bool is_unbounded = unbounded_dynamic_execution_metadata.has_value();
   // Bind by reference: both operands are lvalues of the same type, so the
   // conditional is an lvalue and no map copy happens.
-  auto& cache = unbounded_dynamic_kernel == nullptr ? executable_cache_
-                                                    : unbounded_dynamic_cache_;
-  const auto [entry, inserted] =
-      cache.insert({key, CacheEntry(unbounded_dynamic_kernel)});
+  auto& cache = is_unbounded ? unbounded_dynamic_cache_ : executable_cache_;
+  const auto [entry, inserted] = cache.insert(
+      {key, CacheEntry(std::move(unbounded_dynamic_execution_metadata))});
   ABSL_CHECK(inserted)  // CRASH_OK
       << "Key already exists in "
-      << (unbounded_dynamic_kernel == nullptr ? "static" : "unbounded dynamic")
-      << " cache: " << key;
+      << (is_unbounded ? "unbounded dynamic" : "static") << " cache: " << key;
   return CacheLookupInternal{
       .executable_promise = entry->second.executable_promise(),
       .executable_future = entry->second.executable_future(),
       .needs_compilation = true,
       .dump_on_cache_miss = false,
-      .unbounded_dynamic_kernel = unbounded_dynamic_kernel,
+      .is_unbounded_dynamic = is_unbounded,
   };
 }
 
@@ -588,7 +588,9 @@ CompilationCache::GetOrCreateUnboundedDynamicCacheEntry(
     }
     ABSL_VLOG(2) << "Creating an unbounded dynamic cache entry for key: "
                  << dynamic_key;
-    cache_lookup = AddCacheEntry(dynamic_key, dynamic_kernel);
+    cache_lookup = AddCacheEntry(dynamic_key, dynamic_kernel->metadata);
+    cache_lookup->unbounded_dynamic_key = dynamic_key;
+    cache_lookup->unbounded_dynamic_builder = dynamic_kernel->build;
     perf_stats_.num_unbounded_dynamic_hits++;
     return cache_lookup;
   }
@@ -973,13 +975,13 @@ absl::StatusOr<CompiledKernel> CompilationCache::GetOrCompileImpl(
     return CompiledKernel{
         .fixed_shape_kernel = cache_lookup.executable_future,
         .cache_hit = true,
-        .unbounded_dynamic_kernel = cache_lookup.unbounded_dynamic_kernel};
+        .is_unbounded_dynamic = cache_lookup.is_unbounded_dynamic};
   }
 
   CompiledKernel compiled_kernel{
       .fixed_shape_kernel = cache_lookup.executable_future,
       .cache_hit = !cache_lookup.needs_compilation,
-      .unbounded_dynamic_kernel = cache_lookup.unbounded_dynamic_kernel};
+      .is_unbounded_dynamic = cache_lookup.is_unbounded_dynamic};
   CompilationCacheKey storage_key = key;
   if (cache_lookup.shape_dynamism_metadata.has_value()) {
     // Create a key for the storage of the dynamic executable.
@@ -1004,15 +1006,15 @@ absl::StatusOr<CompiledKernel> CompilationCache::GetOrCompileImpl(
   }
 
   if (cache_lookup.needs_compilation) {
-    if (const UnboundedDynamicKernel* kernel =
-            cache_lookup.unbounded_dynamic_kernel;
-        kernel != nullptr) {
-      EnqueueCompilation(kernel->key, CacheEntryKind::kUnboundedDynamic,
-                         kernel->build,
+    if (cache_lookup.unbounded_dynamic_key.has_value()) {
+      const CompilationCacheKey& dynamic_key =
+          *cache_lookup.unbounded_dynamic_key;
+      EnqueueCompilation(dynamic_key, CacheEntryKind::kUnboundedDynamic,
+                         cache_lookup.unbounded_dynamic_builder,
                          std::make_unique<xla::CompileOptions>());
       ABSL_VLOG(1) << "[TtPerf] Scheduled compilation of unbounded dynamic "
                       "kernel for key: "
-                   << kernel->key;
+                   << dynamic_key;
       return compiled_kernel;
     }
 
@@ -1135,13 +1137,13 @@ void CompilationCache::SetExecutable(
                  << " ms";
   }
 
-  const UnboundedDynamicKernel* absl_nullable kernel =
-      cache_entry->unbounded_dynamic_kernel();
-  if (kernel != nullptr && executable.ok()) {
+  const std::optional<UnboundedDynamicExecutionMetadata>& metadata =
+      cache_entry->unbounded_dynamic_execution_metadata();
+  if (metadata.has_value() && executable.ok()) {
     // Executables loaded from the persistent tiers carry no metadata, so it is
     // attached here for every source alike.
     executable = LoadedExecutableWithMetadata::WithDynamicExecutionMetadata(
-        *executable, kernel->metadata);
+        *executable, *metadata);
   }
 
   TrySetExecutablePromise(key, *cache_entry->executable_promise(),

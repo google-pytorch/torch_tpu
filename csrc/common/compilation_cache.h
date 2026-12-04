@@ -23,6 +23,7 @@
 #include <optional>
 #include <ostream>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "absl/base/nullability.h"
@@ -86,13 +87,14 @@ class CompilationCache;
 // Invariant: executable_future is associated with executable_promise.
 class CacheEntry {
  public:
-  // `unbounded_dynamic_kernel` is the registered kernel whose executable the
-  // entry holds, if any.
-  explicit CacheEntry(const UnboundedDynamicKernel* absl_nullable
-                          unbounded_dynamic_kernel = nullptr)
+  // `unbounded_dynamic_execution_metadata` is set when the entry holds an
+  // unbounded dynamic kernel executable.
+  explicit CacheEntry(std::optional<UnboundedDynamicExecutionMetadata>
+                          unbounded_dynamic_execution_metadata = std::nullopt)
       : executable_promise_(std::make_shared<LoadedExecutablePromise>()),
         executable_future_(executable_promise_->get_future().share()),
-        unbounded_dynamic_kernel_(unbounded_dynamic_kernel) {}
+        unbounded_dynamic_execution_metadata_(
+            std::move(unbounded_dynamic_execution_metadata)) {}
 
   // This class is movable but not copyable.
   CacheEntry(CacheEntry&&) = default;
@@ -112,12 +114,11 @@ class CacheEntry {
 
   [[nodiscard]] CacheEntryStats& stats() const { return stats_; }
 
-  // The registered unbounded dynamic kernel whose executable the entry holds,
-  // or null. Points into the process-wide registry, which never frees or moves
-  // its kernels.
-  [[nodiscard]] const UnboundedDynamicKernel* absl_nullable
-  unbounded_dynamic_kernel() const {
-    return unbounded_dynamic_kernel_;
+  // Execution metadata for an unbounded dynamic kernel entry, or nullopt for
+  // static entries.
+  [[nodiscard]] const std::optional<UnboundedDynamicExecutionMetadata>&
+  unbounded_dynamic_execution_metadata() const {
+    return unbounded_dynamic_execution_metadata_;
   }
 
  private:
@@ -126,7 +127,8 @@ class CacheEntry {
   std::shared_ptr<LoadedExecutablePromise> executable_promise_;
   SharedLoadedExecutableWithMetadataFuture executable_future_;
   mutable CacheEntryStats stats_;
-  const UnboundedDynamicKernel* absl_nullable unbounded_dynamic_kernel_;
+  std::optional<UnboundedDynamicExecutionMetadata>
+      unbounded_dynamic_execution_metadata_;
 };
 
 struct BoundedDynamicCacheEntry {
@@ -398,11 +400,12 @@ class CompilationCache {
     std::optional<ShapeDynamismMetadata> shape_dynamism_metadata;
     bool needs_compilation = false;
     bool dump_on_cache_miss = false;
-    // Set when the entry belongs to a registered unbounded dynamic kernel; if
-    // `needs_compilation` is true, the kernel is built instead of the traced
-    // computation. Points into the process-wide registry, which never
-    // frees or moves its kernels.
-    const UnboundedDynamicKernel* absl_nullable unbounded_dynamic_kernel =
+    bool is_unbounded_dynamic = false;
+    // Set only on an unbounded dynamic tier-1 cache miss (`needs_compilation`
+    // is true); passed to `EnqueueCompilation` instead of building the traced
+    // computation.
+    std::optional<CompilationCacheKey> unbounded_dynamic_key;
+    UnboundedDynamicKernel::BuildFn absl_nullable unbounded_dynamic_builder =
         nullptr;
   };
 
@@ -437,20 +440,22 @@ class CompilationCache {
   // extentless key that accepts `input_shapes` / `output_shapes` has a tier-1
   // entry that is in flight or succeeded, returns a lookup for it. Otherwise,
   // if `unbounded_dynamic_kernel_mode_` enables the kernel, returns a newly
-  // created pending entry (with `unbounded_dynamic_kernel` set so the kernel is
-  // built instead of the traced computation). Returns nullopt in every other
-  // case, in which the caller falls back to the other tiers.
+  // created pending entry (with `unbounded_dynamic_key` and
+  // `unbounded_dynamic_builder` set so the kernel is built instead of the
+  // traced computation). Returns nullopt in every other case, in which the
+  // caller falls back to the other tiers.
   std::optional<CacheLookupInternal> GetOrCreateUnboundedDynamicCacheEntry(
       const CompilationCacheKey& key, absl::Span<const Shape> input_shapes,
       absl::Span<const Shape> output_shapes)
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(cache_mutex_);
 
   // Creates a pending entry for `key` in the static tier-1 cache, or, if
-  // `unbounded_dynamic_kernel` is set, in the unbounded dynamic one for that
-  // kernel's executable. Crashes if the key is already present in that cache.
-  CacheLookupInternal AddCacheEntry(const CompilationCacheKey& key,
-                                    const UnboundedDynamicKernel* absl_nullable
-                                        unbounded_dynamic_kernel = nullptr)
+  // `unbounded_dynamic_execution_metadata` is set, in the unbounded dynamic
+  // tier-1 cache. Crashes if the key is already present in that cache.
+  CacheLookupInternal AddCacheEntry(
+      const CompilationCacheKey& key,
+      std::optional<UnboundedDynamicExecutionMetadata>
+          unbounded_dynamic_execution_metadata = std::nullopt)
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(cache_mutex_);
 
   // Creates a new bounded dynamic cache entry for the given key and input

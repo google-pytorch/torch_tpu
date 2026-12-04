@@ -538,7 +538,7 @@ TEST_F(CompilationCacheTest, ReportsStaticCacheHit) {
                          std::make_unique<xla::CompileOptions>(),
                          UnboundedKernelPolicy::kDisallow));
   EXPECT_TRUE(hit.cache_hit);
-  EXPECT_EQ(hit.unbounded_dynamic_kernel, nullptr);
+  EXPECT_FALSE(hit.is_unbounded_dynamic);
   CompilationCache::ShutDown();
 }
 
@@ -557,8 +557,7 @@ TEST_F(CompilationCacheTest, UnboundedDynamicCache) {
           UnboundedKernelPolicy::kAllow));
   TT_ASSERT_OK_AND_ASSIGN(auto first_exec, first.fixed_shape_kernel.get());
   EXPECT_FALSE(first.cache_hit);
-  ASSERT_NE(first.unbounded_dynamic_kernel, nullptr);
-  EXPECT_EQ(first.unbounded_dynamic_kernel->key, key);
+  EXPECT_TRUE(first.is_unbounded_dynamic);
   EXPECT_EQ(cache.GetCacheHits(), 0);
   EXPECT_EQ(cache.GetCacheMisses(), 1);
   EXPECT_EQ(cache.GetCacheStats().num_compilations, 1);
@@ -585,7 +584,7 @@ TEST_F(CompilationCacheTest, UnboundedDynamicCache) {
           UnboundedKernelPolicy::kAllow));
   TT_ASSERT_OK_AND_ASSIGN(auto second_exec, second.fixed_shape_kernel.get());
   EXPECT_TRUE(second.cache_hit);
-  EXPECT_EQ(second.unbounded_dynamic_kernel, first.unbounded_dynamic_kernel);
+  EXPECT_TRUE(second.is_unbounded_dynamic);
   EXPECT_EQ(second_exec->GetLoadedExecutable(),
             first_exec->GetLoadedExecutable());
   EXPECT_EQ(cache.GetCacheHits(), 1);
@@ -634,7 +633,7 @@ TEST_F(CompilationCacheTest, UnboundedDynamicKernelServesAllItsExtentlessKeys) {
           UnboundedKernelPolicy::kAllow));
   TT_ASSERT_OK_AND_ASSIGN(auto second_exec, second.fixed_shape_kernel.get());
   EXPECT_TRUE(second.cache_hit);
-  EXPECT_EQ(second.unbounded_dynamic_kernel, first.unbounded_dynamic_kernel);
+  EXPECT_TRUE(second.is_unbounded_dynamic);
   EXPECT_EQ(second_exec->GetLoadedExecutable(),
             first_exec->GetLoadedExecutable());
   EXPECT_EQ(cache.GetCacheStats().num_compilations, 1);
@@ -670,7 +669,7 @@ TEST_P(UnboundedDynamicCacheMissTest, FallsBackToStaticPath) {
           std::make_unique<xla::CompileOptions>(), param.policy));
 
   EXPECT_FALSE(result.fixed_shape_kernel.get().ok());
-  EXPECT_EQ(result.unbounded_dynamic_kernel, nullptr);
+  EXPECT_FALSE(result.is_unbounded_dynamic);
   EXPECT_EQ(cache.GetCacheHits(), 0);
   EXPECT_EQ(cache.GetCacheMisses(), 1);
   EXPECT_EQ(cache.GetCacheStats().num_unbounded_dynamic_hits, 0);
@@ -742,7 +741,7 @@ TEST_P(UnboundedDynamicKernelModeTest, CreatesEntry) {
   const bool expected = GetParam().creates_entry;
   TT_ASSERT_OK_AND_ASSIGN(CompiledKernel kernel,
                           GetOrCompile(RegisterKernel(), GetParam().mode));
-  EXPECT_EQ(kernel.unbounded_dynamic_kernel != nullptr, expected);
+  EXPECT_EQ(kernel.is_unbounded_dynamic, expected);
   EXPECT_EQ(kernel.fixed_shape_kernel.get().ok(), expected);
   EXPECT_EQ(UnboundedDynamicHits(), expected ? 1 : 0);
   CompilationCache::ShutDown();
@@ -754,7 +753,7 @@ TEST_P(UnboundedDynamicKernelModeTest, ServesExistingEntry) {
   ASSERT_TRUE(GetOrCompile(key, UnboundedDynamicKernelMode::kAll).ok());
   TT_ASSERT_OK_AND_ASSIGN(CompiledKernel kernel,
                           GetOrCompile(key, GetParam().mode));
-  EXPECT_EQ(kernel.unbounded_dynamic_kernel != nullptr, expected);
+  EXPECT_EQ(kernel.is_unbounded_dynamic, expected);
   EXPECT_EQ(kernel.fixed_shape_kernel.get().ok(), expected);
   EXPECT_EQ(UnboundedDynamicHits(), expected ? 2 : 1);
   CompilationCache::ShutDown();
@@ -915,7 +914,7 @@ TEST_F(CompilationCacheTest,
           UnboundedKernelPolicy::kAllow));
 
   EXPECT_FALSE(result.fixed_shape_kernel.get().ok());
-  EXPECT_EQ(result.unbounded_dynamic_kernel, nullptr);
+  EXPECT_FALSE(result.is_unbounded_dynamic);
   EXPECT_EQ(cache.GetCacheHits(), 0);
   EXPECT_EQ(cache.GetCacheMisses(), 2);
   auto stats_after =
@@ -993,7 +992,7 @@ TEST_P(UnboundedDynamicBoundedDynamicSkipTest, SkipsRegistryQuery) {
                          /*use_dynamic_adapters=*/false));
 
   EXPECT_FALSE(result.fixed_shape_kernel.get().ok());
-  EXPECT_EQ(result.unbounded_dynamic_kernel, nullptr);
+  EXPECT_FALSE(result.is_unbounded_dynamic);
   EXPECT_EQ(cache.GetCacheHits(), 0);
   EXPECT_EQ(cache.GetCacheMisses(), 1);
   EXPECT_EQ(cache.GetCacheStats().num_unbounded_dynamic_hits, 0);
