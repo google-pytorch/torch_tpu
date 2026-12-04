@@ -106,6 +106,14 @@ def _parse_optional_reason(
 ) -> bool:
   """Returns True if `key` is a non-empty string literal; fails closed."""
   node = kwargs.get(key)
+  if (
+      isinstance(node, ast.Call)
+      and isinstance(node.func, ast.Name)
+      and node.func.id == "if_oss"
+      and len(node.args) == 2
+      and not node.keywords
+  ):
+    node = node.args[0]
   if node is None or (isinstance(node, ast.Constant) and node.value is None):
     return False
   if (

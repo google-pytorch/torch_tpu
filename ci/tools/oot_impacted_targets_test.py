@@ -171,6 +171,23 @@ class ParseTest(unittest.TestCase):
         {},
     )
 
+  def test_if_oss_reason_resolves_to_oss_value(self):
+    build = textwrap.dedent("""\
+        torch_tpu_torch_test(
+            name = "internal_disabled_test",
+            notap = if_oss(None, "Reason."),
+            torch_test_module = "test_internal_disabled",
+        )
+        torch_tpu_torch_test(
+            name = "oss_disabled_test",
+            nobuild = if_oss("Reason.", None),
+            torch_test_module = "test_oss_disabled",
+        )
+    """)
+    targets = oot_impacted_targets.parse_torch_test_targets(build)
+    self.assertTrue(targets["//tests/torch:internal_disabled_test"].enabled)
+    self.assertFalse(targets["//tests/torch:oss_disabled_test"].enabled)
+
   def test_non_literal_rule_args_raise(self):
     bad_builds = {
         "non_literal_name": textwrap.dedent("""\
@@ -217,6 +234,13 @@ class ParseTest(unittest.TestCase):
             torch_tpu_torch_test(
                 name = "foo_test",
                 nobuild = REASON,
+                torch_test_module = "test_foo",
+            )
+        """),
+        "non_literal_if_oss_notap": textwrap.dedent("""\
+            torch_tpu_torch_test(
+                name = "foo_test",
+                notap = if_oss(REASON, None),
                 torch_test_module = "test_foo",
             )
         """),

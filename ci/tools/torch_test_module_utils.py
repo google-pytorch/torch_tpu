@@ -53,7 +53,6 @@ DISABLED_TEST_MODULES: Final[frozenset[str]] = frozenset({
     "functorch/test_vmap",
     "higher_order_ops/test_print",
     "higher_order_ops/test_with_effects",
-    "inductor/test_compiled_autograd",
     "inductor/test_compiled_optimizers",
     "inductor/test_custom_lowering",
     "inductor/test_debug_trace",
@@ -98,6 +97,17 @@ DISABLED_TEST_MODULES: Final[frozenset[str]] = frozenset({
     "test_unary_ufuncs",
     # go/keep-sorted end
 })
+
+# Mapping from test module names to reasons why they are disabled in
+# Google-internal builds only. These test modules fail due to Google-specific
+# test environment issues and still run in OSS.
+GOOGLE_INTERNAL_DISABLED_TEST_MODULES: Final[Mapping[str, str]] = {
+    # go/keep-sorted start
+    "inductor/test_compiled_autograd": (
+        "Inductor CPU backend requires a C++ compiler."
+    ),
+    # go/keep-sorted end
+}
 
 # Mapping from test module names to number of shards.
 # Per https://bazel.build/reference/be/common-definitions#common-attributes-tests,

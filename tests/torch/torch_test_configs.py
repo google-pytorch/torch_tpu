@@ -20,6 +20,7 @@ https://github.com/pytorch/pytorch/blob/main/docs/source/accelerator/testing.md.
 
 from collections.abc import Mapping, Sequence
 from typing import Final, TypeAlias, TypeVar
+import unittest
 
 import torch
 from torch.testing._internal.opinfo import core as opinfo_core
@@ -42,7 +43,28 @@ from torch_tpu._internal.utils import hardware
 # this targets individual ops and dtypes of a test method.
 OP_OVERRIDES: Final[
     Mapping[str, Mapping[str, Sequence[opinfo_core.DecorateInfo]]]
-] = {}
+] = {
+    # go/keep-sorted start block=yes
+    "inductor/test_compiled_autograd": {
+        # `testlib::mutating_custom_op` has no TPU kernel.
+        "auto_functionalize.simple": [
+            opinfo_core.DecorateInfo(
+                unittest.expectedFailure,
+                "TestCompiledAutogradOpInfo",
+                "test_hops_in_bwd",
+            ),
+        ],
+        # Dynamo fails to trace a generator.
+        "scan.simple": [
+            opinfo_core.DecorateInfo(
+                unittest.expectedFailure,
+                "TestCompiledAutogradOpInfo",
+                "test_hops_in_bwd",
+            ),
+        ],
+    },
+    # go/keep-sorted end
+}
 
 # Generic test classes or methods excluded from instantiation for TPU.
 #
