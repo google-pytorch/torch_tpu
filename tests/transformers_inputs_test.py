@@ -170,6 +170,244 @@ class MultimodalInputsTest(seed_test_utils.RepeatableTest):
     self.assertEqual(vllama_inputs["pixel_values"].shape, (256, 3 * 14 * 14))
     self.assertEqual(vllama_inputs["merge_sizes"].tolist(), [2])
 
+  def test_standalone_audio_encoders(self):
+    fun_inputs = transformers_inputs.generate_transformers_inputs(
+        {
+            "model_type": "fun_asr_nano_encoder",
+            "input_size": 120,
+            "hidden_size": 32,
+        },
+        "audio",
+    )
+    self.assertEqual(fun_inputs["input_features"].shape, (1, 16, 120))
+    self.assertEqual(fun_inputs["input_features_mask"].shape, (1, 16))
+
+    fun_raw_inputs = transformers_inputs.generate_transformers_inputs(
+        {
+            "model_type": "fun_asr_nano_encoder",
+            "num_mel_bins": 40,
+            "num_stacked_frames": 5,
+            "hidden_size": 32,
+        },
+        "audio",
+    )
+    self.assertEqual(fun_raw_inputs["input_features"].shape, (1, 16, 200))
+    self.assertEqual(fun_raw_inputs["input_features_mask"].shape, (1, 16))
+
+    qwen_inputs = transformers_inputs.generate_transformers_inputs(
+        {"model_type": "qwen3_asr_encoder", "num_mel_bins": 128, "n_window": 4},
+        "audio",
+    )
+    self.assertEqual(qwen_inputs["input_features"].shape, (1, 128, 8))
+    self.assertEqual(qwen_inputs["input_features_mask"].shape, (1, 8))
+
+    vox_inputs = transformers_inputs.generate_transformers_inputs(
+        {
+            "model_type": "voxtral_encoder",
+            "num_mel_bins": 128,
+            "max_source_positions": 16,
+        },
+        "audio",
+    )
+    self.assertEqual(vox_inputs["input_features"].shape, (1, 128, 32))
+
+    af3_inputs = transformers_inputs.generate_transformers_inputs(
+        {
+            "model_type": "audioflamingo3_encoder",
+            "num_mel_bins": 128,
+            "max_source_positions": 16,
+        },
+        "audio",
+    )
+    self.assertEqual(af3_inputs["input_features"].shape, (1, 128, 32))
+    self.assertEqual(af3_inputs["input_features_mask"].shape, (1, 32))
+
+    glm_inputs = transformers_inputs.generate_transformers_inputs(
+        {
+            "model_type": "glmasr_encoder",
+            "num_mel_bins": 128,
+            "max_source_positions": 16,
+        },
+        "audio",
+    )
+    self.assertEqual(glm_inputs["input_features"].shape, (1, 128, 32))
+    self.assertNotIn("input_ids", glm_inputs)
+
+    lasr_inputs = transformers_inputs.generate_transformers_inputs(
+        {"model_type": "lasr_encoder", "num_mel_bins": 80},
+        "audio",
+    )
+    self.assertEqual(lasr_inputs["input_features"].shape[-1], 80)
+
+  def test_multimodal_asr_and_video_inputs(self):
+    asr_cases = (
+        ("fun_asr_nano", {"model_type": "fun_asr_nano", "vocab_size": 1000}),
+        (
+            "nemo_speechlm",
+            {
+                "model_type": "nemo_speechlm",
+                "architectures": [
+                    "Nemotron3_5TranscribeForConditionalGeneration"
+                ],
+                "vocab_size": 1000,
+            },
+        ),
+        ("omniasr", {"model_type": "omniasr", "vocab_size": 1000}),
+        ("vibevoice", {"model_type": "vibevoice", "vocab_size": 1000}),
+    )
+    for model_type, cfg in asr_cases:
+      with self.subTest(model_type=model_type):
+        inputs = transformers_inputs.generate_transformers_inputs(cfg, "audio")
+        self.assertIn("input_ids", inputs)
+        self.assertIn("attention_mask", inputs)
+
+    canary_inputs = transformers_inputs.generate_transformers_inputs(
+        {"model_type": "canary", "num_mel_bins": 128}, "audio"
+    )
+    self.assertIn("input_features", canary_inputs)
+    self.assertIn("decoder_input_ids", canary_inputs)
+
+    pe_enc_inputs = transformers_inputs.generate_transformers_inputs(
+        {
+            "model_type": "pe_video_encoder",
+            "vision_config": {"model_args": {"img_size": [32, 32]}},
+            "num_frames": 4,
+        },
+        "vision",
+    )
+    self.assertEqual(
+        pe_enc_inputs["pixel_values_videos"].shape, (1, 4, 3, 32, 32)
+    )
+    self.assertNotIn("pixel_values", pe_enc_inputs)
+
+    pe_video_inputs = transformers_inputs.generate_transformers_inputs(
+        {
+            "model_type": "pe_video",
+            "video_config": {
+                "vision_config": {"model_args": {"img_size": [32, 32]}}
+            },
+            "text_config": {"vocab_size": 1000},
+            "num_frames": 4,
+        },
+        "vision",
+    )
+    self.assertEqual(
+        pe_video_inputs["pixel_values_videos"].shape, (1, 4, 3, 32, 32)
+    )
+    self.assertNotIn("pixel_values", pe_video_inputs)
+    self.assertIn("input_ids", pe_video_inputs)
+    self.assertIn("attention_mask", pe_video_inputs)
+
+    blip_video_inputs = transformers_inputs.generate_transformers_inputs(
+        {
+            "model_type": "instructblipvideo",
+            "vision_config": {"image_size": 32},
+            "text_config": {"vocab_size": 1000},
+        },
+        "multimodal",
+    )
+    self.assertEqual(blip_video_inputs["pixel_values"].shape, (1, 4, 3, 32, 32))
+
+  def test_audio_codec_and_bigvgan_inputs(self):
+    bigvgan_inputs = transformers_inputs.generate_transformers_inputs(
+        {"model_type": "qwen2_5_omni_bigvgan", "mel_dim": 80}, "audio"
+    )
+    self.assertEqual(bigvgan_inputs["mel_spectrogram"].shape, (1, 80, 32))
+
+    neucodec_inputs = transformers_inputs.generate_transformers_inputs(
+        {
+            "model_type": "neucodec",
+            "semantic_model_config": {"feature_projection_input_dim": 80},
+        },
+        "audio",
+    )
+    self.assertEqual(neucodec_inputs["input_values"].shape, (1, 1, 16000))
+    self.assertEqual(neucodec_inputs["input_features"].shape, (1, 100, 80))
+
+    omniasr_inputs = transformers_inputs.generate_transformers_inputs(
+        {
+            "model_type": "omniasr_ctc",
+            "audio_config": {
+                "conv_kernel": [10, 3, 3, 3, 3, 2, 2],
+                "conv_stride": [5, 2, 2, 2, 2, 2, 2],
+            },
+        },
+        "audio",
+        shape=(1, 64),
+    )
+    self.assertEqual(omniasr_inputs["input_values"].shape, (1, 1, 400))
+
+    granite_inputs = transformers_inputs.generate_transformers_inputs(
+        {"model_type": "granite_speech5_encoder", "input_dim": 6}, "audio"
+    )
+    self.assertEqual(granite_inputs["input_features"].shape, (1, 15, 24))
+    self.assertNotIn("input_ids", granite_inputs)
+
+    pe_audio_inputs = transformers_inputs.generate_transformers_inputs(
+        {"model_type": "pe_audio_encoder", "dac_config": {"hop_length": 16}},
+        "audio",
+    )
+    self.assertNotIn("input_ids", pe_audio_inputs)
+    self.assertEqual(pe_audio_inputs["input_values"].shape, (1, 1, 256))
+
+    pe_av_inputs = transformers_inputs.generate_transformers_inputs(
+        {
+            "model_type": "pe_audio_video_encoder",
+            "audio_config": {"dac_config": {"hop_length": 16}},
+            "video_config": {"vision_config": {"model_args": {"img_size": 64}}},
+        },
+        "audio",
+    )
+    self.assertNotIn("input_ids", pe_av_inputs)
+    self.assertEqual(pe_av_inputs["input_values"].shape, (1, 1, 256))
+    self.assertEqual(
+        pe_av_inputs["pixel_values_videos"].shape, (1, 4, 3, 64, 64)
+    )
+
+    nemotron_inputs = transformers_inputs.generate_transformers_inputs(
+        {
+            "model_type": "nemotron3_diarization",
+            "audio_config": {"num_mel_bins": 64},
+        },
+        "audio",
+    )
+    self.assertEqual(nemotron_inputs["input_features"].shape[-1], 64)
+    self.assertIn("decoder_input_ids", nemotron_inputs)
+
+  def test_rf_detr_minicpmv_and_aimv2_inputs(self):
+    self.assertEqual(
+        transformers_inputs.parse_image_size(
+            {"model_type": "rf_detr_dinov2", "patch_size": 16, "num_windows": 2}
+        ),
+        544,
+    )
+    minicpmv_inputs = transformers_inputs.generate_transformers_inputs(
+        {"model_type": "minicpmv4_7_vision", "patch_size": 16}, "vision"
+    )
+    self.assertEqual(minicpmv_inputs["pixel_values"].shape, (1, 3, 64, 64))
+    self.assertEqual(minicpmv_inputs["target_sizes"].tolist(), [[4, 4]])
+
+    minicpmv_batched = transformers_inputs.generate_transformers_inputs(
+        {"model_type": "minicpmv4_7_vision", "patch_size": 16},
+        "vision",
+        shape=(2, 3, 64, 64),
+    )
+    self.assertEqual(minicpmv_batched["pixel_values"].shape, (1, 3, 64, 128))
+    self.assertEqual(
+        minicpmv_batched["target_sizes"].tolist(), [[4, 4], [4, 4]]
+    )
+
+    aimv2_inputs = transformers_inputs.generate_transformers_inputs(
+        {
+            "model_type": "aimv2",
+            "vision_config": {"image_size": 32},
+            "text_config": {"vocab_size": 1000},
+        },
+        "multimodal",
+    )
+    self.assertIn("pixel_values", aimv2_inputs)
+    self.assertIn("input_ids", aimv2_inputs)
+
 
 if __name__ == "__main__":
   absltest.main()
