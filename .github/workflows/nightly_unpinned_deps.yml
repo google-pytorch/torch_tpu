@@ -103,7 +103,8 @@ jobs:
           halt-dispatch-input: ${{ inputs.halt-for-connection }}
 
       # Resolve unpinned/highest upper bounds dependencies. Update the existing
-      # requirements.txt with the newly resolved dependencies.
+      # requirements.txt with the newly resolved dependencies. --upgrade is
+      # needed because uv keeps the pins already in --output-file otherwise.
       # TODO(b/571957709): Remove --overrides requirements/overrides_3_15.txt
       # once the Python 3.15 dependency overrides (tracked by
       # ci/tools/check_dependency_caveats.py) are no longer required. Pass
@@ -120,6 +121,7 @@ jobs:
             --python-version "${PYTHON_VERSION}" \
             --python-platform x86_64-manylinux_2_31 \
             --resolution highest \
+            --upgrade \
             --overrides requirements/overrides_3_15.txt \
             --generate-hashes \
             --output-file "requirements/requirements_${PYTHON_VERSION_UND}.txt"
