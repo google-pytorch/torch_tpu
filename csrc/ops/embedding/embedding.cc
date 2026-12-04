@@ -68,8 +68,8 @@ absl::StatusOr<mlir::MlirOp> BuildEmbeddingGather(mlir::MlirBuilder& builder,
       &builder.getContext(), offset_dims, /*collapsed_slice_dims=*/{0},
       /*operand_batching_dims=*/{}, /*start_index_batching_dims=*/{},
       /*start_index_map=*/{0}, /*index_vector_dim=*/indices_rank);
-  Dimensions slice_sizes = CopyIntVector(weight_type.getShape());
-  slice_sizes[0] = 1;
+  Dimensions slice_sizes = GetStaticShape(weight);
+  slice_sizes[0] = slice_sizes[0] == 0 ? 0 : 1;
   return mlir::stablehlo::Gather(weight, indices, dimension_numbers,
                                  slice_sizes);
 }
@@ -523,26 +523,7 @@ absl::StatusOr<mlir::MlirOp> ResolveMeanBagSize(
 absl::StatusOr<mlir::MlirOp> BuildEmbeddingShlo(mlir::MlirOp weight,
                                                 mlir::MlirOp indices) {
   mlir::MlirBuilder& builder = weight.getBuilder();
-  const auto weight_type = GetTensorTypeOrDie(weight);
-  const auto indices_type = GetTensorTypeOrDie(indices);
-  const int64_t num_embeddings = weight_type.getDimSize(0);
-  const int64_t embedding_dim = weight_type.getDimSize(1);
-  const int64_t indices_rank = indices_type.getRank();
-  if (num_embeddings == 0) {
-    Dimensions out_shape;
-    if (indices_rank == 0) {
-      out_shape = {embedding_dim};
-    } else {
-      out_shape = CopyIntVector(indices_type.getShape());
-      out_shape.push_back(embedding_dim);
-    }
-    const auto out_type =
-        mlir::RankedTensorType::get(out_shape, weight_type.getElementType());
-    return mlir::stablehlo::Constant(
-        builder, mlir::DenseElementsAttr::get(
-                     out_type, builder.getOpBuilder().getZeroAttr(
-                                   weight_type.getElementType())));
-  }
+  const int64_t indices_rank = GetTensorTypeOrDie(indices).getRank();
   if (indices_rank == 0) {
     TT_ASSIGN_OR_RETURN(const mlir::MlirOp unsqueezed, Unsqueeze(indices, 0));
     TT_ASSIGN_OR_RETURN(const mlir::MlirOp gathered,

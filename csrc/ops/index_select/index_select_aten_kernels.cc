@@ -59,6 +59,11 @@ absl::StatusOr<DeviceBufferRef> IndexSelect(const at::Tensor& self, int64_t dim,
     output_dims = {};
   } else {
     TT_ASSIGN_OR_RETURN(dim, SafeWrapDim(dim, self.dim()));
+    // Matches PyTorch CPU: 1D self raises IndexError, N-D self raises
+    // RuntimeError.
+    TT_RET_CHECK(self.size(dim) > 0 || index.numel() == 0,
+                 self.dim() == 1 ? error::kIndexError : error::kInvalidArgument)
+        << "index is out of bounds for dimension with size 0";
     output_dims = CopyIntVector(self.sizes());
     output_dims[dim] = index.size(0);
   }

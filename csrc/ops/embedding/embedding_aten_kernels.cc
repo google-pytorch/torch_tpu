@@ -91,6 +91,10 @@ absl::Status ValidateEmbeddingArgs(const at::Tensor& weight,
       << "not implemented for " << ToString(weight.scalar_type());
   TT_RETURN_IF_ERROR(ValidateStaticShape(weight, "weight"));
   TT_RETURN_IF_ERROR(ValidateStaticShape(indices, "indices"));
+  // Matches PyTorch CPU: 2D embedding delegates to index_select (RuntimeError).
+  TT_RET_CHECK(weight.size(0) > 0 || indices.numel() == 0,
+               error::kInvalidArgument)
+      << "index is out of bounds for dimension with size 0";
   return absl::OkStatus();
 }
 
@@ -391,6 +395,10 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> AtenEmbeddingBag(
               << batch_size;
           batch_size -= 1;
         }
+        // Matches PyTorch CPU TORCH_CHECK (RuntimeError).
+        TT_CHECK_THROW(weight.size(0) > 0 || indices.numel() == 0,
+                       error::kInvalidArgument)
+            << "index is out of bounds for dimension with size 0";
         int64_t emb_dim = weight.size(1);
 
         const std::optional<at::Tensor> psw =
@@ -593,6 +601,10 @@ at::Tensor& AtenEmbeddingRenorm_(at::Tensor& self, const at::Tensor& indices,
                        error::kInvalidArgument)
             << "expected floating point or complex, got "
             << ToString(self.scalar_type());
+        // Matches PyTorch CPU self[idx] select (IndexError).
+        TT_CHECK_THROW(self.size(0) > 0 || indices.numel() == 0,
+                       error::kIndexError)
+            << "index is out of bounds for dimension with size 0";
 
         Dimensions out_dims = CopyIntVector(indices.sizes());
         out_dims.push_back(self.size(1));

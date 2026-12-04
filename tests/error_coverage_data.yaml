@@ -124,7 +124,7 @@ csrc/ops/dynamic/pad_real_to_static/pad_real_to_static.cc: {total: 5, infeasible
 csrc/ops/dynamic/set_dimension_logical_size/set_dimension_logical_size.cc: {total: 2, infeasible: 0}
 csrc/ops/einsum/einsum_aten_kernels.cc: {total: 19, infeasible: 0}
 csrc/ops/elu/elu_aten_kernels.cc: {total: 5, infeasible: 0}
-csrc/ops/embedding/embedding_aten_kernels.cc: {total: 19, infeasible: 0}
+csrc/ops/embedding/embedding_aten_kernels.cc: {total: 22, infeasible: 0}
 csrc/ops/experimental/collectives/collectives_aten_kernels.cc: {total: 6, infeasible: 0}
 csrc/ops/experimental/ragged_all_to_all/ragged_all_to_all_aten_kernels.cc: {total: 8, infeasible: 3}
 csrc/ops/experimental/ragged_dot/ragged_dot_aten_kernels.cc: {total: 9, infeasible: 0}
@@ -166,11 +166,11 @@ csrc/ops/hardswish/hardswish_aten_kernels.cc: {total: 4, infeasible: 0}
 csrc/ops/hardtanh/hardtanh_aten_kernels.cc: {total: 7, infeasible: 0}
 csrc/ops/histc/histc_aten_kernels.cc: {total: 10, infeasible: 0}
 csrc/ops/im2col/im2col_aten_kernels.cc: {total: 11, infeasible: 0}
-csrc/ops/index/index_aten_kernels.cc: {total: 5, infeasible: 4}
+csrc/ops/index/index_aten_kernels.cc: {total: 6, infeasible: 4}
 csrc/ops/index_fill/index_fill_aten_kernels.cc: {total: 3, infeasible: 0}
-csrc/ops/index_put/index_put_aten_kernels.cc: {total: 4, infeasible: 0}
+csrc/ops/index_put/index_put_aten_kernels.cc: {total: 5, infeasible: 0}
 csrc/ops/index_reduce/index_reduce_aten_kernels.cc: {total: 3, infeasible: 0}
-csrc/ops/index_select/index_select_aten_kernels.cc: {total: 3, infeasible: 0}
+csrc/ops/index_select/index_select_aten_kernels.cc: {total: 4, infeasible: 0}
 csrc/ops/index_utils.cc: {total: 12, infeasible: 1}
 csrc/ops/int_mm/int_mm_aten_kernels.cc: {total: 7, infeasible: 0}
 csrc/ops/jagged/jagged_aten_kernels.cc: {total: 16, infeasible: 2}

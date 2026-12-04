@@ -3543,6 +3543,32 @@ class TpuVsGpuErrorTest(et.ErrorTestBase):
           torch.tensor([0], device=et.device()),
       )
 
+  def test_index_put_zero_sized_dim_out_of_bounds(self):
+    t = torch.empty((0, 3), dtype=torch.float32, device=et.device())
+    idx = torch.tensor([0], dtype=torch.long, device=et.device())
+    vals = torch.ones((1, 3), dtype=torch.float32, device=et.device())
+    with et.assert_raises_message(
+        IndexError,
+        gpu="""index is out of bounds for dimension with size 0""",
+        tpu="""index_put_(): index is out of bounds for dimension with size 0""",
+    ):
+      torch.index_put_(t, (idx,), vals)
+
+  @parameterized.named_parameters(
+      ("empty_index", (3, 4), (), (0, 4)),
+      ("empty_unindexed_dim", (2, 0, 3), (0,), (1, 0, 3)),
+  )
+  def test_index_put_empty_cpu_values(self, self_shape, idx_vals, vals_shape):
+    t = torch.empty(self_shape, dtype=torch.float32, device=et.device())
+    idx = torch.tensor(idx_vals, dtype=torch.long, device=et.device())
+    vals = torch.empty(vals_shape, dtype=torch.float32, device="cpu")
+    with et.assert_raises_message(
+        RuntimeError,
+        gpu="""Expected all tensors to be on the same device, but found at least two devices, cuda:0 and cpu!""",
+        tpu="""index_put_(): expected tensor to be on tpu, got cpu""",
+    ):
+      torch.index_put_(t, (idx,), vals)
+
   def test_index_put_decompose_with_mask_mask_shape_mismatch(self):
     with et.assert_raises_message(
         IndexError,
@@ -3635,6 +3661,23 @@ class TpuVsGpuErrorTest(et.ErrorTestBase):
           0,
           torch.tensor([0, 0], device=et.device(), dtype=torch.long),
       )
+
+  @parameterized.named_parameters(
+      ("1d_self", (0,), IndexError),
+      ("2d_self", (0, 3), RuntimeError),
+  )
+  @et.gpu_crashes_or_raises(
+      "CUDA triggers device-side assert when index_select reads from a 0-sized"
+      " dimension"
+  )
+  def test_index_select_zero_sized_dim_out_of_bounds(self, shape, err_type):
+    t = torch.empty(shape, dtype=torch.float32, device=et.device())
+    idx = torch.tensor([0], dtype=torch.long, device=et.device())
+    with et.assert_raises_message(
+        err_type,
+        tpu="""index_select(): index is out of bounds for dimension with size 0""",
+    ):
+      torch.index_select(t, 0, idx)
 
   def test_cumsum_with_unsupported_dtype(self):
     t = torch.ones(2, 2, device=et.device())
@@ -11015,6 +11058,17 @@ Note: this function is intended to be used with the output produced by torch.lin
     ):
       torch.ops.aten.index.Tensor(t, [None])
 
+  def test_index_zero_sized_dim_out_of_bounds(self):
+    t = torch.empty((0, 3), dtype=torch.float32, device=et.device())
+    idx = torch.tensor([0], dtype=torch.long, device=et.device())
+    out = torch.empty((1, 3), dtype=torch.float32, device=et.device())
+    with et.assert_raises_message(
+        IndexError,
+        gpu="""index is out of bounds for dimension with size 0""",
+        tpu="""index(): index is out of bounds for dimension with size 0""",
+    ):
+      torch.ops.aten.index.Tensor_out(t, [idx], out=out)
+
   @parameterized.named_parameters(
       dict(
           testcase_name="shape_mismatch",
@@ -11341,6 +11395,35 @@ Note: this function is intended to be used with the output produced by torch.lin
       torch.ops.aten._embedding_bag(
           weight, indices, offsets, False, 0, False, None, True, -1
       )
+
+  @parameterized.named_parameters(
+      ("embedding_bag", False),
+      ("embedding_bag_forward_only", True),
+  )
+  @et.gpu_crashes_or_raises(
+      "CUDA triggers device-side assert when embedding_bag reads from a"
+      " 0-row weight"
+  )
+  def test_embedding_bag_zero_row_weight(self, forward_only):
+    weight = torch.empty((0, 4), dtype=torch.float32, device=et.device())
+    indices = torch.tensor([0], dtype=torch.long, device=et.device())
+    offsets = torch.tensor([0], dtype=torch.long, device=et.device())
+    if forward_only:
+      with et.assert_raises_message(
+          RuntimeError,
+          tpu="""embedding_bag_forward_only(): index is out of bounds for dimension with size 0""",
+      ):
+        torch.ops.aten._embedding_bag_forward_only(
+            weight, indices, offsets, False, 0, False, None, False, -1
+        )
+    else:
+      with et.assert_raises_message(
+          RuntimeError,
+          tpu="""embedding_bag(): index is out of bounds for dimension with size 0""",
+      ):
+        torch.ops.aten._embedding_bag(
+            weight, indices, offsets, False, 0, False, None, False, -1
+        )
 
   def test_embedding_sparse_scale_grad_by_freq_error(self):
     weight = torch.randn(4, 3, device=et.device(), requires_grad=True)
@@ -13166,6 +13249,19 @@ Note: this function is intended to be used with the output produced by torch.lin
         gpu=""""embedding_renorm_cuda_" not implemented for 'Long'""",
     ):
       torch.ops.aten.embedding_renorm_(inp, indices, max_norm, norm_type)
+
+  @et.gpu_crashes_or_raises(
+      "CUDA triggers device-side assert when embedding_renorm_ reads from a"
+      " 0-row weight"
+  )
+  def test_embedding_renorm_zero_row_weight(self):
+    weight = torch.empty((0, 4), dtype=torch.float32, device=et.device())
+    indices = torch.tensor(0, dtype=torch.long, device=et.device())
+    with et.assert_raises_message(
+        IndexError,
+        tpu="""embedding_renorm_(): index is out of bounds for dimension with size 0""",
+    ):
+      torch.ops.aten.embedding_renorm_(weight, indices, 1.0, 2.0)
 
   def test_grid_sampler_invalid_input_dtype(self):
     t = torch.randint(
@@ -24889,6 +24985,27 @@ Note: this function is intended to be used with the output produced by torch.lin
         gpu="""'weight' must be 2-D""",
     ):
       torch.ops.aten.embedding(weight, indices)
+
+  @parameterized.named_parameters(
+      ("functional", False),
+      ("out", True),
+  )
+  @et.gpu_crashes_or_raises(
+      "CUDA triggers device-side assert when embedding reads from a 0-row"
+      " weight"
+  )
+  def test_embedding_zero_row_weight(self, use_out):
+    weight = torch.empty((0, 4), dtype=torch.float32, device=et.device())
+    indices = torch.tensor([0], dtype=torch.long, device=et.device())
+    out = torch.empty((1, 4), dtype=torch.float32, device=et.device())
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""embedding(): index is out of bounds for dimension with size 0""",
+    ):
+      if use_out:
+        torch.ops.aten.embedding.out(weight, indices, out=out)
+      else:
+        torch.nn.functional.embedding(indices, weight)
 
   def test_embedding_invalid_indices_dtype(self):
     weight = torch.ones(10, 4, device=et.device())

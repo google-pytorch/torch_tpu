@@ -44,8 +44,8 @@ mlir::MlirOp BuildIndexSelectShlo(mlir::MlirOp self, int64_t dim,
     return self;
   }
 
-  Dimensions gather_slice_sizes = CopyIntVector(self_type.getShape());
-  gather_slice_sizes[dim] = 1;
+  Dimensions gather_slice_sizes = GetStaticShape(self);
+  gather_slice_sizes[dim] = gather_slice_sizes[dim] == 0 ? 0 : 1;
   const Indices offset_dims = GetBatchDimensions(self_type.getRank(), dim);
 
   index = mlir::stablehlo::Reshape(index, {index_type.getDimSize(0), 1});

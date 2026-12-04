@@ -9456,6 +9456,42 @@ class OpsUnitTest(TorchTpuVsCpuTestBase):
         ],
     )
 
+  def test_index_zero_sized_dim(self):
+    def fn(device):
+      empty_rows = torch.empty((0, 3), dtype=torch.float32, device=device)
+      empty_idx = torch.empty((0,), dtype=torch.long, device=device)
+      non_empty_idx = torch.tensor([0], dtype=torch.long, device=device)
+      empty_mask = torch.empty((0,), dtype=torch.bool, device=device)
+      unindexed_empty = torch.empty(
+          (2, 0, 3), dtype=torch.float32, device=device
+      )
+      noncontig_empty = torch.empty(
+          (0, 2, 0), dtype=torch.float32, device=device
+      )
+      return (
+          empty_rows[empty_idx],
+          empty_rows[non_empty_idx, empty_idx],
+          empty_rows[empty_mask],
+          unindexed_empty[non_empty_idx],
+          noncontig_empty[empty_idx, :, empty_idx],
+      )
+
+    self.assert_close_tpu_vs_cpu(fn)
+
+  def test_index_select_zero_sized_dim(self):
+    def fn(device):
+      empty_rows = torch.empty((0, 3), dtype=torch.float32, device=device)
+      empty_cols = torch.empty((2, 0, 3), dtype=torch.float32, device=device)
+      empty_idx = torch.empty((0,), dtype=torch.long, device=device)
+      non_empty_idx = torch.tensor([0], dtype=torch.long, device=device)
+      return (
+          torch.index_select(empty_rows, 0, empty_idx),
+          torch.index_select(empty_cols, 1, empty_idx),
+          torch.index_select(empty_cols, 0, non_empty_idx),
+      )
+
+    self.assert_close_tpu_vs_cpu(fn)
+
   @parameterized.named_parameters(
       (
           "1d_long_mask",
@@ -13106,6 +13142,37 @@ class OpsUnitTest(TorchTpuVsCpuTestBase):
     self.assert_close_tpu_vs_cpu(fn)
 
   @parameterized.named_parameters(
+      ("1d_empty", (0,)),
+      ("2d_empty", (2, 0)),
+  )
+  def test_embedding_zero_row_weight_empty_indices(self, idx_shape):
+    def fn(device):
+      weight = torch.empty((0, 4), dtype=torch.float32, device=device)
+      indices = torch.empty(idx_shape, dtype=torch.long, device=device)
+      out = torch.empty(idx_shape + (4,), dtype=torch.float32, device=device)
+      return (
+          torch.nn.functional.embedding(indices, weight),
+          torch.ops.aten.embedding.out(weight, indices, out=out),
+      )
+
+    self.assert_close_tpu_vs_cpu(fn)
+
+  @parameterized.named_parameters(
+      ("nonempty_weight_empty_idx", 4),
+      ("zero_row_weight_empty_idx", 0),
+  )
+  def test_embedding_renorm_empty_tensors(self, num_embeddings):
+    weight_cpu = torch.randn(num_embeddings, 8, dtype=torch.float32)
+
+    def fn(device):
+      weight = to(weight_cpu.clone(), device=device)
+      indices = torch.empty((0,), dtype=torch.long, device=device)
+      torch.embedding_renorm_(weight, indices, max_norm=1.0, norm_type=2.0)
+      return weight
+
+    self.assert_close_tpu_vs_cpu(fn)
+
+  @parameterized.named_parameters(
       ("0d_int32", 1, torch.int32),
       ("0d_int64", 1, torch.int64),
       ("1d_int32", [1], torch.int32),
@@ -15914,6 +15981,27 @@ class OpsUnitTest(TorchTpuVsCpuTestBase):
     )
     self.assertTrue(torch.all(output_max[0] == 0))
     self.assertTrue(torch.all(max_indices[0] == 0))
+
+  @parameterized.named_parameters(
+      ("zero_bags_nonempty_weight", 5),
+      ("zero_bags_zero_weight", 0),
+  )
+  def test_embedding_bag_zero_bags_and_zero_weight(self, num_embeddings):
+    weight_cpu = torch.randn(num_embeddings, 4, dtype=torch.float32)
+
+    def fn(device):
+      weight = to(weight_cpu, device=device)
+      indices = torch.empty((0,), dtype=torch.long, device=device)
+      offsets = torch.empty((0,), dtype=torch.long, device=device)
+      outputs = []
+      for mode in (0, 1, 2):
+        out, _, _, max_indices = torch.ops.aten._embedding_bag(
+            weight, indices, offsets, mode=mode
+        )
+        outputs.extend((out, max_indices))
+      return tuple(outputs)
+
+    self.assert_close_tpu_vs_cpu(fn)
 
   def test_zero_sized_to_device(self):
     tensor = torch.ones(2, 0, 3, dtype=torch.int32, device="cpu")
