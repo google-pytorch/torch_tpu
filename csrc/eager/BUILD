@@ -1299,12 +1299,14 @@ torch_tpu_cc_test(
         "cpp_link.mem": "16g",  # Needed for asan.
     },
     requires_libtpu = True,
+    tags = ["requires-tpu-v5lite"],
     deps = [
         ":current_stream",
         ":device_buffer",
         ":device_buffer_utils",
         ":eager_mode",
         ":events_queue",
+        ":split_traversal",
         "//csrc/common:cache_key",
         "//csrc/common:dimension_types",
         "//csrc/common:error_utils",
