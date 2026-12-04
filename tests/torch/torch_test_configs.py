@@ -485,8 +485,17 @@ TEST_EXCLUSIONS: Final[_TestExclusions] = {
             "test_autograd_multiple_dispatch_registrations",
             "test_autograd_multiple_dispatch_registrations_nested",
         ],
+        "TestAutogradThreadShutdown": [
+            # Spawns a subprocess that tries to acquire the TPU VFIO device
+            # already held exclusively by the parent test process.
+            "test_thread_shutdown",
+        ],
         "TestInputGradBuffers": [
             "test_lookup_does_not_deadlock_with_python_dispatch",
+        ],
+        "TestMultithreadAutogradDevice": [
+            # DataParallel calls CUDA-only torch._C._scatter.
+            "test_dataparallel_saved_tensors_hooks",
         ],
     },
     "test_custom_ops": {
