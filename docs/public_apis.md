@@ -317,6 +317,7 @@ process. Use it at your own risk. Using it triggers a one-time warning.
 *   `TORCH_TPU_TOPOLOGY`
 *   `TORCH_TPU_XPROF_SESSION_ID`
 *   `TORCH_TRACE`
+*   `TPU_ACCELERATOR_TYPE`
 *   `XLA_FLAGS`
 
 <!-- END GENERATED: Experimental APIs -->

@@ -717,6 +717,7 @@ TEST(GetVisibleTpuDeviceCountTest, IgnoresEmptyOrMalformedVisibleDevices) {
 }
 
 TEST(GetSingleDeviceTpuBoundsTest, Returns3DBoundsWhenNoSupportedTpuIsPresent) {
+  ABSL_CHECK_EQ(unsetenv(kTpuAcceleratorTypeEnvVar), 0);
   ScopedFakeHardwareDir fake;
   EXPECT_EQ(GetSingleDeviceTpuBounds(fake.pci_devices_dir()),
             (TpuSpec::Topology{1, 1, 1}));
@@ -758,6 +759,81 @@ TEST(GetSingleDeviceTpuBoundsTest,
     EXPECT_EQ(GetSingleDeviceTpuBoundsString(fake.pci_devices_dir()), "1,1,1,1")
         << device_id;
   }
+}
+
+TEST(TpuSpecTest, ForAcceleratorTypeReturnsSpecOfNamedGeneration) {
+  struct Case {
+    std::string_view accelerator_type;
+    const TpuSpec* expected;
+  };
+  for (const Case& c : {
+           Case{"v5litepod-8", &TpuSpec::V5e()},
+           Case{"v5e-1", &TpuSpec::V5e()},
+           Case{"v5p-8", &TpuSpec::V5p()},
+           Case{"v6e-8", &TpuSpec::V6e()},
+           Case{"tpu7x-8", &TpuSpec::V7()},
+           Case{"tpu7x", &TpuSpec::V7()},
+           Case{"TPU7X-16", &TpuSpec::V7()},
+           Case{"tpu8i-2", &TpuSpec::V8i()},
+           Case{"tpu8i-metal", &TpuSpec::V8i()},
+           Case{"tpu8t-1", &TpuSpec::V8t()},
+       }) {
+    EXPECT_EQ(TpuSpec::ForAcceleratorType(c.accelerator_type), c.expected)
+        << c.accelerator_type;
+  }
+}
+
+TEST(TpuSpecTest, ForAcceleratorTypeReturnsNullptrForUnsupportedGenerations) {
+  for (const std::string_view accelerator_type :
+       {"", "-", "v4-8", "v3-8", "tpu7-8", "custom", "tpu7xx-8"}) {
+    EXPECT_EQ(TpuSpec::ForAcceleratorType(accelerator_type), nullptr)
+        << accelerator_type;
+  }
+}
+
+// Returns GetSingleDeviceTpuBoundsString() for the PCI devices in `fake` with
+// `TPU_ACCELERATOR_TYPE` set to `accelerator_type`, or unset if std::nullopt.
+std::string GetSingleDeviceTpuBoundsStringWith(
+    const ScopedFakeHardwareDir& fake,
+    const std::optional<std::string>& accelerator_type) {
+  if (accelerator_type.has_value()) {
+    ABSL_CHECK_EQ(setenv(kTpuAcceleratorTypeEnvVar, accelerator_type->c_str(),
+                         /*overwrite=*/1),
+                  0);
+  } else {
+    ABSL_CHECK_EQ(unsetenv(kTpuAcceleratorTypeEnvVar), 0);
+  }
+  std::string bounds = GetSingleDeviceTpuBoundsString(fake.pci_devices_dir());
+  ABSL_CHECK_EQ(unsetenv(kTpuAcceleratorTypeEnvVar), 0);
+  return bounds;
+}
+
+TEST(GetSingleDeviceTpuBoundsTest,
+     FallsBackToAcceleratorTypeWhenNoSupportedTpuIsPresent) {
+  ScopedFakeHardwareDir fake;
+  // A container without the host's PCI devices on TPU v7 must still claim a
+  // single TensorCore rather than the whole chip.
+  EXPECT_EQ(GetSingleDeviceTpuBoundsStringWith(fake, "tpu7x-8"), "1,1,1,1");
+  EXPECT_EQ(GetSingleDeviceTpuBoundsStringWith(fake, "tpu7x"), "1,1,1,1");
+  EXPECT_EQ(GetSingleDeviceTpuBoundsStringWith(fake, "tpu8i-2"), "1,1,1,1");
+  EXPECT_EQ(GetSingleDeviceTpuBoundsStringWith(fake, "v6e-8"), "1,1,1");
+  EXPECT_EQ(GetSingleDeviceTpuBoundsStringWith(fake, "custom"), "1,1,1");
+  EXPECT_EQ(GetSingleDeviceTpuBoundsStringWith(fake, std::nullopt), "1,1,1");
+}
+
+TEST(GetSingleDeviceTpuBoundsTest, PrefersPciDevicesOverAcceleratorType) {
+  ScopedFakeHardwareDir fake;
+  fake.AddPciDevice("0000:00:04.0", "0x1ae0", "0x006f", "0",
+                    /*vfio_exposed=*/false);
+  EXPECT_EQ(GetSingleDeviceTpuBoundsStringWith(fake, "tpu7x-8"), "1,1,1");
+}
+
+TEST(GetSingleDeviceTpuBoundsTest, FallsBackToAcceleratorTypeForUnknownPciIds) {
+  ScopedFakeHardwareDir fake;
+  // The application PF of a TPU v7 chip, which TpuSpec doesn't recognize.
+  fake.AddPciDevice("0000:16:00.0", "0x1ae0", "0x0075", "0",
+                    /*vfio_exposed=*/false);
+  EXPECT_EQ(GetSingleDeviceTpuBoundsStringWith(fake, "tpu7x-8"), "1,1,1,1");
 }
 
 TEST(MakeTpuBoundsTest, SingleDeviceBoundsMatchDevicesPerChip) {

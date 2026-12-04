@@ -517,6 +517,28 @@ const TpuSpec* absl_nullable TpuSpec::Get(std::string_view pci_devices_dir) {
   return nullptr;
 }
 
+const TpuSpec* absl_nullable TpuSpec::ForAcceleratorType(
+    std::string_view accelerator_type) {
+  // Generation names of the Cloud TPU accelerator types, i.e. the part before
+  // the chip count (e.g. "tpu7x" in "tpu7x-8").
+  static const absl::NoDestructor<
+      absl::flat_hash_map<std::string, const TpuSpec* absl_nonnull>>
+      kSpecsByGenerationName({
+          {"v5litepod", &TpuSpec::V5e()},
+          {"v5e", &TpuSpec::V5e()},
+          {"v5p", &TpuSpec::V5p()},
+          {"v6e", &TpuSpec::V6e()},
+          {"tpu7x", &TpuSpec::V7()},
+          {"tpu8i", &TpuSpec::V8i()},
+          {"tpu8t", &TpuSpec::V8t()},
+      });
+  const std::string generation_name =
+      absl::AsciiStrToLower(absl::StripAsciiWhitespace(
+          accelerator_type.substr(0, accelerator_type.find('-'))));
+  const auto it = kSpecsByGenerationName->find(generation_name);
+  return it != kSpecsByGenerationName->end() ? it->second : nullptr;
+}
+
 int64_t GetTpuDeviceCount(std::string_view pci_devices_dir,
                           std::string_view vfio_dir) {
   return ScanPciTpus(pci_devices_dir, vfio_dir).device_count;
@@ -550,6 +572,36 @@ absl::StatusOr<std::optional<std::string>> GetTpuTopology(
 
 std::string GetSingleDeviceTpuBoundsString(std::string_view pci_devices_dir) {
   return absl::StrJoin(GetSingleDeviceTpuBounds(pci_devices_dir), ",");
+}
+
+int32_t GetTpuDevicesPerChip(std::string_view pci_devices_dir) {
+  const TpuSpec* absl_nullable spec = TpuSpec::Get(pci_devices_dir);
+  if (spec == nullptr) {
+    // Not memoized: launchers and tests may set it after the process starts.
+    const char* const accelerator_type =
+        std::getenv(kTpuAcceleratorTypeEnvVar);  // GETENV_OK=not memoized.
+    if (accelerator_type != nullptr) {
+      spec = TpuSpec::ForAcceleratorType(accelerator_type);
+    }
+    if (spec == nullptr) {
+      ABSL_LOG_FIRST_N(WARNING, 1)
+          << "Cannot determine the TPU generation: no supported TPU PCI device "
+             "found under "
+          << pci_devices_dir << " and " << kTpuAcceleratorTypeEnvVar << "="
+          << (accelerator_type != nullptr ? accelerator_type : "<unset>")
+          << " names no supported generation. Assuming 1 device per chip. On "
+             "a TPU with several TensorCores per chip (e.g. TPU v7), set "
+          << kTpuAcceleratorTypeEnvVar
+          << " (e.g. to tpu7x) so that a single-device process claims one "
+             "TensorCore instead of the whole chip";
+      return 1;
+    }
+    ABSL_LOG_FIRST_N(INFO, 1)
+        << "No supported TPU PCI device found under " << pci_devices_dir
+        << ", using the TPU generation from " << kTpuAcceleratorTypeEnvVar
+        << "=" << accelerator_type << ": " << spec->name();
+  }
+  return static_cast<int32_t>(spec->devices_per_chip);
 }
 
 const std::string_view kTpuDeviceNodePathsDescription =

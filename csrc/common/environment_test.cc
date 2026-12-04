@@ -40,11 +40,14 @@ using testing::ExitedWithCode;
 
 class ScopedFakePciDir {
  public:
+  // Also unsets TPU_ACCELERATOR_TYPE, so that the TPU generation is detected
+  // from the fake PCI devices only, even if the test runs on a TPU host.
   ScopedFakePciDir() {
     std::string tmpl = absl::StrCat(testing::TempDir(), "/fake_pci_XXXXXX");
     char* const created = mkdtemp(tmpl.data());
     ABSL_CHECK(created != nullptr);
     dir_ = created;
+    ABSL_CHECK_EQ(unsetenv(kTpuAcceleratorTypeEnvVar), 0);
   }
 
   ~ScopedFakePciDir() {
@@ -644,6 +647,28 @@ TEST(EnvironmentDeathTest, InitSingleDevEnv_SetsBoundsForAllSupportedTpuSpecs) {
         ExitedWithCode(0), "")
         << device_id;
   }
+}
+
+// Covers containers without the host's PCI sysfs on TPU v7: a single-device
+// process must claim one TensorCore (4-D bounds), not the whole chip (3-D).
+TEST(EnvironmentDeathTest,
+     InitSingleDevEnv_UsesAcceleratorTypeWithoutTpuPciDevices) {
+  ScopedFakePciDir pci;
+  EXPECT_EXIT(
+      {
+        setenv(kTpuAcceleratorTypeEnvVar, "tpu7x-8", 1);
+        setenv(kTpuVisibleDevicesEnvVar, "5", 1);
+        ABSL_CHECK_OK(InitializeSingleDeviceEnvironment(pci.path()));
+        ABSL_CHECK_STREQ(std::getenv(kTpuVisibleDevicesEnvVar), "5");
+        ABSL_CHECK_STREQ(std::getenv(kTpuVisibleChipsEnvVar), "5");
+        ABSL_CHECK_STREQ(std::getenv(kTpuHostBoundsEnvVar), "1,1,1,1");
+        ABSL_CHECK_STREQ(std::getenv(kTpuChipsPerHostBoundsEnvVar), "1,1,1,1");
+        ABSL_CHECK_STREQ(std::getenv(kTpuProcessBoundsEnvVar), "1,1,1,1");
+        ABSL_CHECK_STREQ(std::getenv(kTpuChipsPerProcessBoundsEnvVar),
+                         "1,1,1,1");
+        _exit(0);
+      },
+      ExitedWithCode(0), "");
 }
 
 // Unsets the env vars read by HasCustomTpuDevicePaths().

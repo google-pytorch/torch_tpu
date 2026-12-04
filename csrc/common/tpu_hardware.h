@@ -134,6 +134,13 @@ struct TpuSpec {
   // runtime.
   [[nodiscard]] static const TpuSpec* absl_nullable Get(
       std::string_view pci_devices_dir = "/sys/bus/pci/devices");
+
+  // Returns the `TpuSpec` of the generation named by the Cloud TPU accelerator
+  // type `accelerator_type`, the value of `TPU_ACCELERATOR_TYPE` (e.g.
+  // "tpu7x-8", "v6e-8", "v5litepod-4" or "tpu7x"), or nullptr if it names no
+  // supported generation.
+  [[nodiscard]] static const TpuSpec* absl_nullable ForAcceleratorType(
+      std::string_view accelerator_type);
 };
 
 // Returns the number of supported Google TPU PCI devices under
@@ -182,19 +189,30 @@ template <typename Bounds = TpuSpec::Topology>
   return devices_per_chip > 1 ? Bounds{1, 1, 1, 1} : Bounds{1, 1, 1};
 }
 
+// Returns the number of devices per chip (`TpuSpec::devices_per_chip`) of the
+// attached TPU generation, detected from the PCI devices under
+// `pci_devices_dir` or, if they don't identify a supported TPU (e.g. in a
+// container without the host's PCI sysfs), from `TPU_ACCELERATOR_TYPE`.
+// Returns 1 and logs a warning if neither identifies a supported TPU.
+[[nodiscard]] int32_t GetTpuDevicesPerChip(
+    std::string_view pci_devices_dir = "/sys/bus/pci/devices");
+
 // Returns the single-device TPU bounds (`{1, 1, 1, 1}` for TPU generations with
 // multiple devices per chip without megacore, or `{1, 1, 1}` otherwise) for the
-// TPU generation attached under `pci_devices_dir`.
+// TPU generation detected by GetTpuDevicesPerChip().
+//
+// 3-D bounds address whole chips, so on a chip with several devices (e.g. the
+// two TensorCores of a TPU v7 chip), `{1, 1, 1}` makes libtpu claim every
+// device of the chip. The 4-D bounds claim one device.
 template <typename Bounds = TpuSpec::Topology>
 [[nodiscard]] Bounds GetSingleDeviceTpuBounds(
     std::string_view pci_devices_dir = "/sys/bus/pci/devices") {
-  const TpuSpec* absl_nullable const spec = TpuSpec::Get(pci_devices_dir);
   return MakeSingleDeviceTpuBounds<Bounds>(
-      spec != nullptr ? static_cast<int32_t>(spec->devices_per_chip) : 1);
+      GetTpuDevicesPerChip(pci_devices_dir));
 }
 
 // Returns the comma-separated single-device TPU bounds string ("1,1,1,1" or
-// "1,1,1") for the TPU generation attached under `pci_devices_dir`.
+// "1,1,1") for the TPU generation detected by GetTpuDevicesPerChip().
 [[nodiscard]] std::string GetSingleDeviceTpuBoundsString(
     std::string_view pci_devices_dir = "/sys/bus/pci/devices");
 
