@@ -6117,6 +6117,61 @@ class TpuVsGpuErrorTest(et.ErrorTestBase):
     ):
       torch.nn.functional.max_pool3d(t, kernel_size=3)
 
+  def test_max_pool3d_param_overflow_and_non_positive_kernel(self):
+    samples = torch.randn(1, 3, 10, 10, 10, device=et.device())
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""max_pool3d(): expected kernel_size element to fit in the int32 range [-2147483648, 2147483647], got 9223372036854775803 (value cannot be converted to type int without overflow)""",
+        gpu="""value cannot be converted to type int without overflow""",
+    ):
+      torch.nn.MaxPool3d(kernel_size=9223372036854775803)(samples)
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""max_pool3d(): expected kernel_size element to fit in the int32 range [-2147483648, 2147483647], got -9223372036854775808 (value cannot be converted to type int without overflow)""",
+        gpu="""value cannot be converted to type int without overflow""",
+    ):
+      torch.nn.MaxPool3d(kernel_size=-(2**63))(samples)
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""max_pool3d(): expected padding element to fit in the int32 range [-2147483648, 2147483647], got 9223372036854775807 (value cannot be converted to type int without overflow)""",
+        gpu="""value cannot be converted to type int without overflow""",
+    ):
+      torch.nn.MaxPool3d(kernel_size=2, padding=(0, 0, 2**63 - 1))(samples)
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""max_pool3d_with_indices(): expected dilation element to fit in the int32 range [-2147483648, 2147483647], got 9223372036854775803 (value cannot be converted to type int without overflow)""",
+        gpu="""value cannot be converted to type int without overflow""",
+    ):
+      torch.nn.MaxPool3d(kernel_size=2, dilation=(1, 1, 9223372036854775803))(
+          samples
+      )
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""max_pool3d(): expected kernel_size element to be > 0, got -1 (kernel size should be greater than zero)""",
+        gpu="""kernel size should be greater than zero, but got kT: -1 kH: -1 kW: -1""",
+    ):
+      torch.nn.MaxPool3d(kernel_size=-1)(samples)
+
+  def test_max_pool3d_with_indices_backward_overflow(self):
+    inp = torch.randn(1, 1, 4, 4, 4, device=et.device())
+    grad = torch.randn(1, 1, 2, 2, 2, device=et.device())
+    indices = torch.zeros(1, 1, 2, 2, 2, dtype=torch.long, device=et.device())
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""max_pool3d_with_indices_backward(): expected dilation element to fit in the int32 range [-2147483648, 2147483647], got 9223372036854775807 (value cannot be converted to type int without overflow)""",
+        gpu="""value cannot be converted to type int without overflow""",
+    ):
+      torch.ops.aten.max_pool3d_with_indices_backward(
+          grad,
+          inp,
+          [2, 2, 2],
+          [2, 2, 2],
+          [0, 0, 0],
+          [1, 1, 2**63 - 1],
+          False,
+          indices,
+      )
+
   @parameterized.named_parameters(
       ("bfloat16", torch.bfloat16, "bfloat16", "BFloat16"),
       ("float16", torch.float16, "float16", "Half"),

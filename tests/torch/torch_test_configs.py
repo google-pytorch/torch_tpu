@@ -396,7 +396,6 @@ TEST_EXCLUSIONS: Final[_TestExclusions] = {
             "test_max_pool_nan_inf",
             "test_maxpool_indices_no_batch_dim",
             "test_pool_invalid_size",
-            "test_pooling_backward_overflow",
             "test_pooling_bfloat16",
             "test_pooling_zero_stride",
         ],

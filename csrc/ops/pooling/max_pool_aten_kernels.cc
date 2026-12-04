@@ -598,6 +598,8 @@ absl::StatusOr<DeviceBufferRef> BuildMaxPoolBackwardGradInputNd(
     at::IntArrayRef kernel_size, at::IntArrayRef stride,
     at::IntArrayRef padding, at::IntArrayRef dilation, bool ceil_mode,
     int64_t spatial_dim_count, OpParamCacheKeys param_keys) {
+  TT_RETURN_IF_ERROR(
+      ValidatePoolingParams(kernel_size, stride, padding, dilation));
   TT_ASSIGN_OR_RETURN(const auto output_dtype,
                       ConvertTo<mlir::ElementType>(self.scalar_type()));
 
@@ -835,6 +837,8 @@ absl::Status BuildMaxPoolWithIndicesBackwardGradInputNd(
     at::IntArrayRef padding, at::IntArrayRef dilation, bool ceil_mode,
     const at::Tensor& indices, at::Tensor& grad_input,
     int64_t spatial_dim_count, OpParamCacheKeys param_keys) {
+  TT_RETURN_IF_ERROR(
+      ValidatePoolingParams(kernel_size, stride, padding, dilation));
   TT_ASSIGN_OR_RETURN(const auto output_dtype,
                       ConvertTo<mlir::ElementType>(grad_input.scalar_type()));
 
