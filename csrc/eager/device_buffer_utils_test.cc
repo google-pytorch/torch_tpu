@@ -38,6 +38,7 @@
 #include "csrc/eager/device_buffer.h"
 #include "csrc/eager/eager_mode.h"
 #include "csrc/eager/events_queue.h"
+#include "csrc/eager/split_traversal.h"
 #include "csrc/ops/op_builder_utils.h"
 #include "csrc/ops/op_names.h"
 #include "csrc/ops/python_context.h"
@@ -212,7 +213,8 @@ TEST(DeviceBufferUtilsTest,
       [](const DeviceBufferRef& ref) { return ref.is_deferred(); }));
   // The requested graph break is kept for RunPostponedMaterialization().
   const auto [device_index, stream_id] = GetCurrentDeviceStreamId();
-  EXPECT_TRUE(ResumeRepeatedOpsGraphBreaks(device_index, stream_id));
+  EXPECT_TRUE(ResumeRepeatedOpsGraphBreaks(device_index, stream_id,
+                                           GraphSplitMode::kSplitGraph));
   // Drop the invalid refs from the stream.
   ClearAllStreams();
 }

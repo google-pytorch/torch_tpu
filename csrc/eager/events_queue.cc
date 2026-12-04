@@ -35,6 +35,7 @@
 #include "absl/base/nullability.h"
 #include "absl/base/optimization.h"
 #include "absl/base/thread_annotations.h"
+#include "absl/container/flat_hash_set.h"
 #include "absl/log/absl_check.h"
 #include "absl/log/absl_log.h"
 #include "absl/status/status.h"
@@ -72,6 +73,7 @@ namespace {
 
 constexpr int kMinRepeatedSubsequenceLength = 2;
 constexpr int kMaxRepeatedSubsequenceLength = 128;
+constexpr int kBufferedRepeatedSubsequences = 1;
 constexpr int kMinRepetitionCount = 2;
 constexpr int kMaxTorchDevices = 8;
 
@@ -312,6 +314,539 @@ class GlobalCollectivesOrder {
   c10::StreamId prev_collective_stream_id_ ABSL_GUARDED_BY(mu_) = -1;
 };
 
+// If a deferred op has no side effects, then as soon as all of its DataPtrs
+// go out of scope, it is dead code and can be removed. But if it does have
+// side effects, it must be kept alive until it is executed, even if it is
+// dead code.
+//
+// Distributed collectives may have an implied data dependency that must be
+// recorded to ensure a consistent global execution order.
+//
+// When using the repeated ops heuristic, we also need to hash the deferred op
+// to efficiently detect repetitions.
+struct DeferredOpEvent {
+  static std::optional<DeferredOpEvent> FromDeferredOp(
+      const SharedDeviceBufferList& device_buffer_list,
+      bool compute_hash = false) {
+    if (device_buffer_list->is_constant()) {
+      // Compiled mode constants and empty tensors are handled specially;
+      // normally, memoizing a computation by materializing it is used to
+      // prevent later re-execution.
+      // However, materializing a constant prevents later constant folding;
+      // re-execution preserves their constantness in later compilations.
+      return std::nullopt;
+    }
+
+    const auto deferred_op = device_buffer_list->deferred_op();
+    if (!deferred_op) {
+      return std::nullopt;
+    }
+    DeferredOpEvent event;
+    if (IsSideEffectingOp(deferred_op->op_name())) {
+      ABSL_VLOG(3) << "[DeferredOpEvent] Created side-effecting event for "
+                   << device_buffer_list.get() << "("
+                   << ToString(deferred_op->op_name()) << ")";
+      event.side_effects = device_buffer_list;
+      event.is_split_before = IsSplitBefore(deferred_op->split_mode());
+    } else {
+      ABSL_VLOG(3) << "[DeferredOpEvent] Created non-side-effecting event for "
+                   << device_buffer_list.get() << "("
+                   << ToString(deferred_op->op_name()) << ")";
+      event.no_side_effects = device_buffer_list;
+    }
+    if (compute_hash) {
+      event.deferred_op_hash = deferred_op->Hash();
+    }
+    return event;
+  }
+
+  absl_nullable std::shared_ptr<DeviceBufferList> lock() const {
+    return side_effects ? side_effects : no_side_effects.lock();
+  }
+
+  // At most one of these will be a valid shared pointer.
+  // If neither is valid, that indicates the DeviceBufferList has been freed.
+  std::weak_ptr<DeviceBufferList> no_side_effects;
+  absl_nullable std::shared_ptr<DeviceBufferList> side_effects;
+  bool is_split_before = false;
+
+  // If compute_hash is true, this will contain a minimal hash of the
+  // deferred op. This is used for heuristically detecting repeated ops, and
+  // is not sufficient to serve as a cache key.
+  size_t deferred_op_hash = 0;
+};
+
+// A partitioned sequence of deferred ops, which can be converted to an
+// EagerExecution.
+struct DeferredOpPartition {
+  // The nodes that must be executed, in order.
+  std::vector<SharedDeviceBufferList> must_execute;
+  // The nodes that must be the materialized outputs of the partition.
+  std::vector<SharedDeviceBufferList> must_materialize;
+  // Any cross-stream data dependencies that must be executed before the
+  // partition.
+  std::vector<xla::Future<void>> cross_stream_data_dependencies;
+};
+
+// Builds a single partition that executes all live nodes in the given sequence
+// of deferred ops.
+DeferredOpPartition BuildSinglePartition(
+    std::deque<DeferredOpEvent>& deferred_ops,
+    std::vector<SharedDeviceBufferList> must_materialize,
+    const bool is_capturing_graph) {
+  DeferredOpPartition partition;
+  partition.must_materialize = std::move(must_materialize);
+  while (!deferred_ops.empty()) {
+    DeferredOpEvent deferred_op_event = std::move(deferred_ops.front());
+    deferred_ops.pop_front();
+    // Check for dead code elimination; if a node is dropped without being
+    // read, it doesn't need to be executed.
+    auto maybe_node = deferred_op_event.lock();
+    if (!maybe_node) continue;
+
+    // Check for cross-stream data dependencies; if we find any, insert them
+    // into the work queue as blockers for this eager execution block. Skip
+    // while capturing a graph: captured ops do not execute, so their
+    // materialization futures never complete, and cross-stream ordering is
+    // validated explicitly via `EventSnapshot` waits instead.
+    auto deferred_op = maybe_node->deferred_op();
+    if (!deferred_op) continue;
+    if (!is_capturing_graph) {
+      CollectDeferredOpCrossStreamDeps(
+          *deferred_op, *maybe_node, partition.cross_stream_data_dependencies);
+    }
+
+    // Populate must_execute and must_materialize (if needed) for this node.
+    if (maybe_node->live_data_ptrs() > 0) {
+      partition.must_materialize.push_back(maybe_node);
+    }
+    partition.must_execute.push_back(std::move(maybe_node));
+  }
+  return partition;
+}
+
+// Builds a set of nodes which are referenced by the suffix of a deque of
+// deferred ops; these must be materialized so that the suffix can later be
+// executed.
+//
+// This advances the iterator `it` by `num_suffix_ops` positions.
+absl::flat_hash_set<const DeviceBufferList*> BuildSuffixMustMaterializeSet(
+    std::deque<DeferredOpEvent>::reverse_iterator& it, int64_t num_suffix_ops) {
+  absl::flat_hash_set<const DeviceBufferList*> must_materialize_set;
+  for (int64_t i = 0; i < num_suffix_ops; ++i) {
+    const DeferredOpEvent& event = *it;
+    const auto device_buffer_list = event.lock();
+    if (!device_buffer_list) {
+      ++it;
+      continue;
+    }
+    const auto deferred_op = device_buffer_list->deferred_op();
+    if (!deferred_op) {
+      ++it;
+      continue;
+    }
+    for (const auto& input : deferred_op->inputs()) {
+      if (input.is_constant() || !input.is_deferred()) {
+        continue;
+      }
+      must_materialize_set.insert(input.device_buffer_list().get());
+    }
+    ++it;
+  }
+  return must_materialize_set;
+}
+
+// Helper struct for building partitions.
+struct PartitionBuilder {
+  // Creates a new PartitionBuilder.
+  //
+  // `suffix_must_materialize` is the set of nodes that must be materialized
+  // in the partition, because they are referenced by ops in the suffix of the
+  // deferred ops queue.
+  // `is_capturing_graph` indicates whether the partition is being built while
+  // capturing a graph.
+  explicit PartitionBuilder(
+      absl::flat_hash_set<const DeviceBufferList*> suffix_must_materialize,
+      bool is_capturing_graph)
+      : must_materialize_set(suffix_must_materialize),
+        is_capturing_graph(is_capturing_graph) {}
+
+  // Directs the builder to start building the given empty partition.
+  void StartPartition(DeferredOpPartition& empty_partition) {
+    partition = &empty_partition;
+  }
+
+  // Adds the given event to the current partition.
+  // Precondition: StartPartition() has already been called.
+  void AddEvent(const DeferredOpEvent& event);
+
+  // Finalizes the current partition.
+  // Precondition: StartPartition() has already been called.
+  void FinishPartition();
+
+  // The current partition being built.
+  // Will be non-null after StartPartition() is called.
+  DeferredOpPartition* absl_nullable partition = nullptr;
+  // The set of nodes that are referenced by executed nodes in the current
+  // partition, but defined in an earlier partition.
+  absl::flat_hash_set<const DeviceBufferList*> earlier_partition_set;
+  // Nodes that must be materialized because they are referenced by ops in a
+  // later partition or in the suffix of the deferred ops queue.
+  absl::flat_hash_set<const DeviceBufferList*> must_materialize_set;
+  // Whether the partition is being built while capturing a graph.
+  // This is used to skip cross-stream dependency collection, which is not
+  // used by compiled graphs.
+  bool is_capturing_graph = false;
+};
+
+void PartitionBuilder::AddEvent(const DeferredOpEvent& event) {
+  const auto device_buffer_list = event.lock();
+  if (!device_buffer_list) {
+    return;
+  }
+  // We don't necessarily need to materialize nodes that are created and used
+  // within the same partition; only those that cross partition boundaries.
+  earlier_partition_set.erase(device_buffer_list.get());
+
+  // Skip nodes that have no deferred op as they can't be executed.
+  const auto deferred_op = device_buffer_list->deferred_op();
+  if (!deferred_op) {
+    must_materialize_set.erase(device_buffer_list.get());
+    return;
+  }
+
+  // Add all live, deferred nodes to must_execute, and sometimes to
+  // must_materialize.
+  // NOTE: we build must_execute in **reverse order** to avoid iterating twice.
+  // It will be reversed in FinishPartition().
+  if (must_materialize_set.erase(device_buffer_list.get()) ||
+      device_buffer_list->live_data_ptrs() > 0) {
+    // All live nodes must be materialized. Nodes that are used across a
+    // partition boundary must also be materialized, even if they are not live.
+    partition->must_materialize.push_back(device_buffer_list);
+  }
+  partition->must_execute.push_back(device_buffer_list);
+
+  if (!is_capturing_graph) {
+    CollectDeferredOpCrossStreamDeps(*deferred_op, *device_buffer_list,
+                                     partition->cross_stream_data_dependencies);
+  }
+
+  // If this op references a deferred, non-constant node in a previous
+  // partition, then that node must be materialized when we see it.
+  for (const auto& input : deferred_op->inputs()) {
+    if (input.is_constant() || !input.is_deferred()) {
+      continue;
+    }
+    earlier_partition_set.insert(input.device_buffer_list().get());
+  }
+}
+
+void PartitionBuilder::FinishPartition() {
+  // Because we build must_execute and must_materialize in reverse order, we
+  // reverse them here to get the correct order.
+  std::reverse(partition->must_execute.begin(), partition->must_execute.end());
+  std::reverse(partition->must_materialize.begin(),
+               partition->must_materialize.end());
+  // Since we've finished the partition, all nodes in earlier_partition_set
+  // must be materialized when we see them.
+  for (const auto& input : earlier_partition_set) {
+    must_materialize_set.insert(input);
+  }
+  earlier_partition_set.clear();
+}
+
+void BuildPartition(PartitionBuilder& builder, DeferredOpPartition& partition,
+                    const int64_t partition_size,
+                    std::deque<DeferredOpEvent>::reverse_iterator& it) {
+  builder.StartPartition(partition);
+  for (int64_t i = 0; i < partition_size; ++i) {
+    const DeferredOpEvent& event = *it;
+    builder.AddEvent(event);
+    ++it;
+  }
+  builder.FinishPartition();
+}
+
+// Partitions the given deque of deferred ops based on the number of events per
+// partition specified in `events_per_partition`.
+//
+// The total number of events in `events_per_partition` must be less than or
+// equal to the size of `deferred_ops`. If it is less, then the remaining
+// deferred ops are kept in the `deferred_ops` deque as a suffix.
+std::vector<DeferredOpPartition> PartitionDeferredOps(
+    std::deque<DeferredOpEvent>& deferred_ops,
+    absl::Span<const int64_t> events_per_partition,
+    const bool is_capturing_graph) {
+  if (events_per_partition.empty()) {
+    return {};
+  }
+  if (events_per_partition.size() == 1 &&
+      events_per_partition[0] == deferred_ops.size()) {
+    return {BuildSinglePartition(deferred_ops, /*must_materialize=*/{},
+                                 is_capturing_graph)};
+  }
+
+  // We need to iterate in reverse order to identify cross-partition references.
+  auto it = deferred_ops.rbegin();
+
+  // Determine the length of the suffix, and ensure that all of its references
+  // are included in the must_materialize set.
+  int64_t total_events = 0;
+  for (int64_t n : events_per_partition) {
+    total_events += n;
+  }
+  absl::flat_hash_set<const DeviceBufferList*> must_materialize_set =
+      BuildSuffixMustMaterializeSet(it, deferred_ops.size() - total_events);
+
+  // Build each partition in reverse order.
+  std::vector<DeferredOpPartition> partitions(events_per_partition.size());
+  PartitionBuilder builder(std::move(must_materialize_set), is_capturing_graph);
+  for (int64_t partition = events_per_partition.size() - 1; partition >= 0;
+       --partition) {
+    BuildPartition(builder, partitions[partition],
+                   events_per_partition[partition], it);
+  }
+  ABSL_CHECK_EQ(it, deferred_ops.rend());  // CRASH_OK=invariant
+
+  // Remove the partitioned events from the front of the deque.
+  for (int64_t i = 0; i < total_events; ++i) {
+    deferred_ops.pop_front();
+  }
+  return partitions;
+}
+
+// The result of checking whether one or more newly-added deferred ops
+// continue a previously-detected repeated sequence.
+enum class CheckLastRepeatedSequenceResult {
+  // The new deferred ops continue the existing sequence; we don't need to
+  // scan for a new sequence.
+  kContinueWaiting,
+  // The new deferred ops break the previously-identified sequence. We must
+  // scan for a new sequence.
+  kPatternBreak,
+};
+
+// The state of the repeated ops heuristic.
+//
+// If there is no currently-tracked repeated sequence, then this state is
+// entirely zeroes with an empty repetition_hashes.
+//
+// If there is a currently-tracked repeated sequence, then we have:
+//   - prefix_length: the number of deferred ops before the first repeatition
+//     begins. This may be 0 if deferred_ops_ starts with the first repetition.
+//   - repetition_hashes: the hashes of the ops in the repeated sequence.
+//   - full_repetitions: the number of full repetitions of the sequence in
+//     the deferred ops queue.
+//   - suffix_length: the number of deferred ops after the last full
+//     repetition.
+struct RepeatedOpsState {
+  // Restarts the repeated ops state, but does not clear the underlying
+  // repetition_hashes.
+  void Restart() {
+    prefix_length = 0;
+    suffix_length = 0;
+    full_repetitions = 0;
+  }
+
+  // Resets the state to the default, forgetting any previously-tracked
+  // sequence.
+  void Clear() {
+    Restart();
+    repetition_hashes.clear();
+  }
+
+  // Returns the partition sizes that can now be executed, and updates the
+  // internal state to reflect the number of full repetitions remaining.
+  // Leaves at least `buffered_repetitions` full repetitions in the queue; if
+  // this is `0` then all full repetitions are returned, along with any prefix
+  // before the first repetition.
+  Indices GetPartitionSizes(int64_t buffered_repetitions) {
+    if (repetition_hashes.empty()) {
+      return {};
+    }
+    Indices partition_sizes;
+
+    // Include the prefix, if any.
+    if (prefix_length > 0) {
+      partition_sizes.push_back(prefix_length);
+      prefix_length = 0;
+    }
+
+    // Include any repetitions in excess of the required buffered repetitions.
+    if (full_repetitions > buffered_repetitions) {
+      for (int64_t i = 0; i < full_repetitions - buffered_repetitions; ++i) {
+        partition_sizes.push_back(repetition_hashes.size());
+      }
+      full_repetitions = buffered_repetitions;
+    }
+    return partition_sizes;
+  }
+
+  // Updates the state of prefix_length, full_repetitions, and suffix_length
+  // based on the number of new deferred ops added to the queue.
+  //
+  // If the deferred ops continue the existing sequence, returns
+  // kContinueWaiting, and the suffix_length represents the partial start of
+  // repetition_hashes still being built.
+  //
+  // If the deferred ops break the existing sequence, returns kPatternBreak.
+  CheckLastRepeatedSequenceResult CheckLastRepeatedSequence(
+      const std::deque<DeferredOpEvent>& deferred_ops);
+
+  // Scans the deferred ops queue for a trailing repeated sequence of at least
+  // kMinRepetitionCount repetitions of at least kMinRepeatedSubsequenceLength
+  // ops.
+  //
+  // Returns true if such a repeated sequence is found, false otherwise.
+  bool Scan(const std::deque<DeferredOpEvent>& deferred_ops);
+
+  // Helper for Scan().
+  // Scans the deferred ops and looks for a trailing repeated sequence of
+  // length `repetition_length` and at least kMinRepetitionCount repetitions.
+  // prior_repetition_end_it must point to an op that is `repetition_length`
+  // from the end of the deferred ops queue.
+  bool ScanStep(const std::deque<DeferredOpEvent>& deferred_ops,
+                const std::deque<DeferredOpEvent>::const_reverse_iterator&
+                    prior_repetition_end_it,
+                int64_t repetition_length);
+
+  // The length of the non-repeated prefix of the deferred ops queue before
+  // the first repetition begins. 0 if no repeated sequence is tracked.
+  int64_t prefix_length = 0;
+  // The hashes of the ops in the repeated sequence. Empty if no repeated
+  // sequence is tracked.
+  std::vector<size_t> repetition_hashes;
+  // The number of full repetitions of the sequence in the deferred ops queue.
+  // 0 if no repeated sequence is tracked.
+  int64_t full_repetitions = 0;
+  // The number of deferred ops after the last full repetition. 0 if no
+  // repeated sequence is tracked.
+  int64_t suffix_length = 0;
+};
+
+CheckLastRepeatedSequenceResult RepeatedOpsState::CheckLastRepeatedSequence(
+    const std::deque<DeferredOpEvent>& deferred_ops) {
+  if (repetition_hashes.empty()) {
+    // Nothing to check. Force a re-scan.
+    return CheckLastRepeatedSequenceResult::kPatternBreak;
+  }
+  const int64_t already_checked = prefix_length +
+                                  full_repetitions * repetition_hashes.size() +
+                                  suffix_length;
+  ABSL_CHECK_LE(already_checked, deferred_ops.size());  // CRASH_OK=invariant
+  const int64_t num_new_ops = deferred_ops.size() - already_checked;
+  if (num_new_ops == 0) {
+    return CheckLastRepeatedSequenceResult::kContinueWaiting;
+  }
+  // Move curr_it to the start of the unchecked tail of the queue.
+  auto curr_it = deferred_ops.rbegin();
+  for (int64_t i = 0; i < num_new_ops - 1; ++i) {
+    ++curr_it;
+  }
+  ABSL_CHECK_LT(suffix_length, repetition_hashes.size());  // CRASH_OK=invariant
+  for (int64_t i = 0; i < num_new_ops; ++i) {
+    if (curr_it->deferred_op_hash != repetition_hashes[suffix_length]) {
+      return CheckLastRepeatedSequenceResult::kPatternBreak;
+    }
+    if (++suffix_length == repetition_hashes.size()) {
+      full_repetitions++;
+      suffix_length = 0;
+    }
+    if (curr_it != deferred_ops.rbegin()) {
+      --curr_it;
+    }
+  }
+  return CheckLastRepeatedSequenceResult::kContinueWaiting;
+}
+
+bool RepeatedOpsState::ScanStep(
+    const std::deque<DeferredOpEvent>& deferred_ops,
+    const std::deque<DeferredOpEvent>::const_reverse_iterator&
+        prior_repetition_end_it,
+    const int64_t repetition_length) {
+  auto curr_it = deferred_ops.rbegin();
+  const size_t new_hash = curr_it->deferred_op_hash;
+
+  // Filter to points where we pushed the same hash value as new_hash.
+  if (prior_repetition_end_it->deferred_op_hash != new_hash) {
+    return false;
+  }
+  // curr_it is at the end of the queue, and prev_it is `repetition_length`
+  // from the end.
+  auto prev_it = prior_repetition_end_it;  // intentional copy
+
+  const int64_t required_matches =
+      (kMinRepetitionCount - 1) * repetition_length;
+  int64_t matches = 0;
+  while (prev_it != deferred_ops.rend()) {
+    if (prev_it->deferred_op_hash != curr_it->deferred_op_hash ||
+        curr_it->deferred_op_hash == 0) {
+      break;
+    }
+    ++matches;
+    ++prev_it;
+    ++curr_it;
+  }
+  if (matches < required_matches) {
+    return false;
+  }
+
+  // Successfully found a repeated sequence of length `repetition_length` with
+  // the minimum number of repetitions.
+  // Update the state to reflect the number of full repetitions and the length
+  // of the prefix and suffix.
+  full_repetitions = (matches / repetition_length) + 1;
+  prefix_length = deferred_ops.size() - repetition_length * full_repetitions;
+  repetition_hashes.clear();
+  repetition_hashes.resize(repetition_length);
+  curr_it = deferred_ops.rbegin();
+  for (int64_t i = repetition_length - 1; i >= 0; --i) {
+    repetition_hashes[i] = curr_it->deferred_op_hash;
+    ++curr_it;
+  }
+  suffix_length = 0;
+  return true;
+}
+
+bool RepeatedOpsState::Scan(const std::deque<DeferredOpEvent>& deferred_ops) {
+  auto last_deferred_op_it = deferred_ops.rbegin();
+  if (last_deferred_op_it == deferred_ops.rend()) {
+    // The queue is empty, nothing to detect.
+    return false;
+  }
+  if (last_deferred_op_it->deferred_op_hash == 0) {
+    // A hash of 0 indicates that repeated ops are not being detected.
+    return false;
+  }
+  // Initialize our iterator to be kMinRepeatedSubsequenceLength ops from the
+  // end of the queue.
+  auto prior_repetition_end_it = deferred_ops.rbegin();
+  int64_t repetition_length = 0;
+  while (prior_repetition_end_it != deferred_ops.rend() &&
+         repetition_length < kMinRepeatedSubsequenceLength) {
+    ++repetition_length;
+    ++prior_repetition_end_it;
+  }
+
+  // Incrementally increase the sequence length until we find 2 loops at the
+  // end of the deferred ops queue, or we exceed the maximum sequence length.
+  while (prior_repetition_end_it != deferred_ops.rend() &&
+         repetition_length <= kMaxRepeatedSubsequenceLength) {
+    if (ScanStep(deferred_ops, prior_repetition_end_it, repetition_length)) {
+      // Found a repeated sequence of length `repetition_length`.
+      return true;
+    } else {
+      // No repeated sequence of length `repetition_length` was found.
+      // Increment the length and try again.
+      ++repetition_length;
+      ++prior_repetition_end_it;
+    }
+  }
+  // No repeated sequence found.
+  return false;
+}
+
 // Device-side execution may be blocked by either:
 //   - Explicit user-inserted waits (Stream.wait_event or Event.wait(stream))
 //   - Implied data dependencies on ops on other streams, including
@@ -326,121 +861,46 @@ class StreamState {
   // Clears all tracked DeviceBufferLists from the events queue, and resets the
   // repeated ops heuristic state.
   void Clear() {
-    std::optional<DeviceBufferRef> dropped_last_device_output;
-    {
-      absl::MutexLock lock(mu_);
-      repetition_hashes_.clear();
-      repetition_i_ = 0;
-      repeated_ops_graph_breaks_suspended_ = false;
-      repeated_ops_graph_break_requested_ = false;
-      if (!work_queue_.empty()) {
-        // Drop all unresolved SnapshotEvents and fail their promises.
-        // This error is only visible via a race condition where an Event is
-        // recorded by not yet processed by the MaterializationWorker when
-        // Clear() is called. Not tested as it would be inherently flaky.
-        absl::Status cancel_status =
-            TT_ERROR(  // ERROR_COV_INFEASIBLE=see above
-                error::kCancelled)
-            << "stream state was cleared";
-        for (auto& work_item : work_queue_) {
-          if (auto* snapshot_request =
-                  std::get_if<SnapshotRequest>(&work_item)) {
-            snapshot_request->snapshot_to_start.Start(cancel_status);
-          }
-        }
-        work_queue_.clear();
-      }
-      materializing_ = false;
-
-      // At this point, there are no "live nodes" holding onto deferred ops, so
-      // all ops that have no side effects (directly or indirectly) should be
-      // expired.
-      std::erase_if(deferred_ops_,
-                    [](const DeferredOpEvent& deferred_op_event) {
-                      return deferred_op_event.side_effects == nullptr &&
-                             deferred_op_event.no_side_effects.expired();
-                    });
-
-      // Reset the deferred op hash for all remaining deferred ops.
-      for (auto& deferred_op_event : deferred_ops_) {
-        deferred_op_event.deferred_op_hash = 0;
-      }
-      futures_.clear();
-      dropped_last_device_output =
-          std::exchange(last_device_output_, std::nullopt);
-      transfer_blocks_.clear();
-      if (is_capturing_graph_) {
-        ABSL_LOG(WARNING)
-            << "clearing the state of a stream that a graph capture "
-               "is in progress on, which ends the capture";
-        SetCapturingGraphLocked(false);
+    absl::MutexLock lock(mu_);
+    repeated_ops_graph_breaks_suspended_ = false;
+    repeated_ops_state_.Clear();
+    // Drop all unresolved SnapshotEvents and fail their promises.
+    // This error is only visible via a race condition where an Event is
+    // recorded by not yet processed by the MaterializationWorker when
+    // Clear() is called. Not tested as it would be inherently flaky.
+    absl::Status cancel_status = TT_ERROR(  // ERROR_COV_INFEASIBLE=see above
+                                     error::kCancelled)
+                                 << "stream state was cleared";
+    for (auto& work_item : work_queue_) {
+      if (auto* snapshot_request = std::get_if<SnapshotRequest>(&work_item)) {
+        snapshot_request->snapshot_to_start.Start(cancel_status);
       }
     }
-    dropped_last_device_output.reset();
+    work_queue_.clear();
+    materializing_ = false;
+
+    // At this point, there are no "live nodes" holding onto deferred ops, so
+    // all ops that have no side effects (directly or indirectly) should be
+    // expired.
+    std::erase_if(deferred_ops_, [](const DeferredOpEvent& deferred_op_event) {
+      return deferred_op_event.side_effects == nullptr &&
+             deferred_op_event.no_side_effects.expired();
+    });
+
+    // Reset the deferred op hash for all remaining deferred ops.
+    for (auto& deferred_op_event : deferred_ops_) {
+      deferred_op_event.deferred_op_hash = 0;
+    }
+    futures_.clear();
+    last_device_output_.reset();
+    transfer_blocks_.clear();
+    if (is_capturing_graph_) {
+      ABSL_LOG(WARNING)
+          << "clearing the state of a stream that a graph capture "
+             "is in progress on, which ends the capture";
+      SetCapturingGraphLocked(false);
+    }
   }
-
-  // If a deferred op has no side effects, then as soon as all of its DataPtrs
-  // go out of scope, it is dead code and can be removed. But if it does have
-  // side effects, it must be kept alive until it is executed, even if it is
-  // dead code.
-  //
-  // Distributed collectives may have an implied data dependency that must be
-  // recorded to ensure a consistent global execution order.
-  //
-  // When using the repeated ops heuristic, we also need to hash the deferred op
-  // to efficiently detect repetitions.
-  struct DeferredOpEvent {
-    static std::optional<DeferredOpEvent> FromDeferredOp(
-        const SharedDeviceBufferList& device_buffer_list,
-        bool compute_hash = false) {
-      if (device_buffer_list->is_constant()) {
-        // Compiled mode constants and empty tensors are handled specially;
-        // normally, memoizing a computation by materializing it is used to
-        // prevent later re-execution.
-        // However, materializing a constant prevents later constant folding;
-        // re-execution preserves their constantness in later compilations.
-        return std::nullopt;
-      }
-
-      const auto deferred_op = device_buffer_list->deferred_op();
-      if (!deferred_op) {
-        return std::nullopt;
-      }
-      DeferredOpEvent event;
-      if (IsSideEffectingOp(deferred_op->op_name())) {
-        ABSL_VLOG(3) << "[DeferredOpEvent] Created side-effecting event for "
-                     << device_buffer_list.get() << "("
-                     << ToString(deferred_op->op_name()) << ")";
-        event.side_effects = device_buffer_list;
-        event.is_split_before = IsSplitBefore(deferred_op->split_mode());
-      } else {
-        ABSL_VLOG(3)
-            << "[DeferredOpEvent] Created non-side-effecting event for "
-            << device_buffer_list.get() << "("
-            << ToString(deferred_op->op_name()) << ")";
-        event.no_side_effects = device_buffer_list;
-      }
-      if (compute_hash) {
-        event.deferred_op_hash = deferred_op->Hash();
-      }
-      return event;
-    }
-
-    absl_nullable std::shared_ptr<DeviceBufferList> lock() const {
-      return side_effects ? side_effects : no_side_effects.lock();
-    }
-
-    // At most one of these will be a valid shared pointer.
-    // If neither is valid, that indicates the DeviceBufferList has been freed.
-    std::weak_ptr<DeviceBufferList> no_side_effects;
-    absl_nullable std::shared_ptr<DeviceBufferList> side_effects;
-    bool is_split_before = false;
-
-    // If compute_hash is true, this will contain a minimal hash of the
-    // deferred op. This is used for heuristically detecting repeated ops, and
-    // is not sufficient to serve as a cache key.
-    size_t deferred_op_hash = 0;
-  };
 
   void RecordDeferredOpCreated(const SharedDeviceBufferList& device_buffer_list,
                                const EagerMode eager_mode) {
@@ -453,69 +913,97 @@ class StreamState {
     }
   }
 
+  // Pulls any deferred ops from the front of the deferred ops queue that are
+  // part of a repeated sequence and pushes them to the work queue.
+  //
+  // Returns true if any new work was pushed to the work queue; false otherwise.
+  bool PushDetectedRepeatedOpsLocked(const EagerMode eager_mode,
+                                     const GraphSplitMode graph_split_mode)
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_) {
+    if (repeated_ops_graph_breaks_suspended_) {
+      // Don't push new work if we're suspended.
+      return false;
+    }
+
+    const CheckLastRepeatedSequenceResult check_result =
+        repeated_ops_state_.CheckLastRepeatedSequence(deferred_ops_);
+    bool pushed = false;
+
+    if (check_result == CheckLastRepeatedSequenceResult::kContinueWaiting) {
+      // If we're tracking a repeated sequence, then we leave 1 full repetition
+      // in the deferred ops queue. This allows short-lived intermediate tensors
+      // to be dropped; we are "buffering" one repetition.
+      Indices split_indices =
+          repeated_ops_state_.GetPartitionSizes(kBufferedRepeatedSubsequences);
+      for (auto& partition : PartitionDeferredOps(deferred_ops_, split_indices,
+                                                  is_capturing_graph_)) {
+        pushed |= PushEagerExecutionLocked(
+            partition, MaterializationReason::kRepeatedOpDetection,
+            graph_split_mode, eager_mode);
+      }
+      return pushed;
+    }
+
+    // When the pattern of the last repetition breaks, we push all of the
+    // detected repetitions.
+    Indices split_indices = repeated_ops_state_.GetPartitionSizes(0);
+    for (auto& partition : PartitionDeferredOps(deferred_ops_, split_indices,
+                                                is_capturing_graph_)) {
+      pushed |= PushEagerExecutionLocked(
+          partition, MaterializationReason::kRepeatedOpDetection,
+          graph_split_mode, eager_mode);
+    }
+    split_indices.clear();
+    repeated_ops_state_.Clear();
+
+    // Re-scan the suffix of the deferred ops queue to see if we have a new
+    // repeated sequence.
+    if (!repeated_ops_state_.Scan(deferred_ops_)) {
+      return pushed;
+    }
+
+    // We have a new repeated sequence, retain the buffered repetition and
+    // push the rest (along with any prefix).
+    split_indices =
+        repeated_ops_state_.GetPartitionSizes(kBufferedRepeatedSubsequences);
+    for (auto& partition : PartitionDeferredOps(deferred_ops_, split_indices,
+                                                is_capturing_graph_)) {
+      pushed |= PushEagerExecutionLocked(
+          partition, MaterializationReason::kRepeatedOpDetection,
+          graph_split_mode, eager_mode);
+    }
+    return pushed;
+  }
+
   bool RecordDeferredOpAndDetectRepetition(
       const SharedDeviceBufferList& device_buffer_list,
-      const EagerMode eager_mode) {
+      const EagerMode eager_mode, const GraphSplitMode graph_split_mode,
+      const SuspendRepeatedOpGraphBreaks suspend) {
     auto maybe_event = DeferredOpEvent::FromDeferredOp(device_buffer_list,
                                                        /*compute_hash=*/true);
     if (!maybe_event.has_value()) {
       return false;
     }
     auto& event = *maybe_event;
-    const size_t new_hash = event.deferred_op_hash;
 
     absl::MutexLock lock(mu_);
+    if (suspend == SuspendRepeatedOpGraphBreaks::kSuspend) {
+      repeated_ops_graph_breaks_suspended_ = true;
+    }
+
     RecordCollectiveDataDependencyLocked(event, eager_mode);
     deferred_ops_.push_back(std::move(event));
     if (is_capturing_graph_) {
       return false;
     }
-
-    // Fast path: assume that the last sequence is still repeating.
-    // For example, if the last six ops were [A, B, C, A, B, C], check if we're
-    // part of another [A, B, C] loop.
-    switch (CheckLastRepeatedSequence(new_hash)) {
-      case StreamState::CheckLastRepeatedSequenceResult::kContinueWaiting:
-        // We've seen [A, B] and are expecting [A, B, C]; don't materialize yet.
-        return false;
-      case StreamState::CheckLastRepeatedSequenceResult::kRepetitionComplete:
-        // We expected to see [A, B, C] and just completed [A, B, C];
-        // materialize C to take advantage of the already compiled loop region.
-        return RequestRepeatedOpsGraphBreakLocked();
-      case StreamState::CheckLastRepeatedSequenceResult::kPatternBreak:
-        // We expected to see [A, B, C] but just saw op D.
-        // Reset and scan for a new repeated pattern.
-        break;
-    }
-
-    // Scan for a new repeated sequence.
-    const int64_t repetition_length = FindRepeatedSequence(new_hash);
-    if (repetition_length == 0) {
-      // The deferred op queue does not end with a repeated sequence within
-      // the min/max sequence length range. No early materializations here.
-      return {};
-    }
-
-    // The last `repetition_length` ops have been repeated at least twice.
-    // Record this to avoid repeated scans.
-    RecordRepeatedHashPattern(repetition_length);
-
-    // Get the last node of each loop of the repeated sequence, and the last
-    // node in the non-looping prefix (if any).
-    return RequestRepeatedOpsGraphBreakLocked();
+    return PushDetectedRepeatedOpsLocked(eager_mode, graph_split_mode);
   }
 
-  void SuspendRepeatedOpsGraphBreaks() {
-    absl::MutexLock lock(mu_);
-    repeated_ops_graph_breaks_suspended_ = true;
-  }
-
-  bool ResumeRepeatedOpsGraphBreaks() {
+  bool ResumeRepeatedOpsGraphBreaks(const EagerMode eager_mode,
+                                    const GraphSplitMode graph_split_mode) {
     absl::MutexLock lock(mu_);
     repeated_ops_graph_breaks_suspended_ = false;
-    const bool break_requested =
-        std::exchange(repeated_ops_graph_break_requested_, false);
-    return break_requested && !is_capturing_graph_;
+    return PushDetectedRepeatedOpsLocked(eager_mode, graph_split_mode);
   }
 
   void InsertGraphBreak(std::vector<SharedDeviceBufferList> must_materialize,
@@ -637,7 +1125,7 @@ class StreamState {
       work_items.push_back(ExtractCapturedWorkItem(std::move(item)));
     }
     work_queue_.clear();
-    repetition_hashes_.clear();
+    repeated_ops_state_.Clear();
     SetCapturingGraphLocked(false);
     return work_items;
   }
@@ -678,9 +1166,7 @@ class StreamState {
 
   void ResetRepeatedOpsHeuristicState() {
     absl::MutexLock lock(mu_);
-    repetition_hashes_.clear();
-    repetition_i_ = 0;
-    repeated_ops_graph_break_requested_ = false;
+    repeated_ops_state_.Clear();
     for (auto& deferred_op_event : deferred_ops_) {
       deferred_op_event.deferred_op_hash = 0;
     }
@@ -865,93 +1351,13 @@ class StreamState {
     if (QueryWorkQueue() != QueryStreamResult::kSuccess) {
       return true;
     }
-    std::erase_if(deferred_ops_, [](const DeferredOpEvent& event) {
-      return event.side_effects == nullptr && event.no_side_effects.expired();
-    });
-    return !deferred_ops_.empty();
-  }
-
-  // Result of CheckLastRepeatedSequence, representing the relationship of the
-  // newest op to the prior loop sequence.
-  enum class CheckLastRepeatedSequenceResult {
-    // We've seen a partial prefix of the last repeated sequence, but not the
-    // full sequence. Collect more ops to see if the sequence completes.
-    kContinueWaiting,
-    // We've seen another full loop of the last repeated sequence. Materialize
-    // the single loop we just completed and reset to check the next repetition.
-    kRepetitionComplete,
-    // We definitely are not following the last repeated sequence. Reset and
-    // scan for a new pattern.
-    kPatternBreak,
-  };
-
-  // Helper function for RecordDeferredOpAndDetectRepetition.
-  // Checks if the new hash is consistent with the last repeated sequence.
-  [[nodiscard]] CheckLastRepeatedSequenceResult CheckLastRepeatedSequence(
-      size_t new_hash) ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);
-
-  // Helper function for RecordDeferredOpAndDetectRepetition.
-  // Performs a full scan to try to find a repeated sequence.
-  // Returns the length of the sequence if found, or 0 if no sequence is found
-  // within the min/max sequence length range.
-  [[nodiscard]] int64_t FindRepeatedSequence(size_t new_hash)
-      ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);
-
-  // Returns whether `repetition_length` ops repeat `kMinRepetitionCount` times
-  // at the end of `deferred_ops_`.
-  [[nodiscard]] bool MatchesRepeatedSuffixLocked(
-      std::deque<DeferredOpEvent>::const_reverse_iterator curr_it,
-      std::deque<DeferredOpEvent>::const_reverse_iterator prev_it,
-      int64_t repetition_length) const ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);
-
-  // Helper function for RecordDeferredOpAndDetectRepetition.
-  // Records the repeated hash pattern to repetition_hashes_.
-  void RecordRepeatedHashPattern(int64_t repetition_length)
-      ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);
-
-  // Helper function for RecordDeferredOpAndDetectRepetition, called when the
-  // newest op completes a repeated sequence.
-  // Returns true if the caller should insert a graph break now. If graph breaks
-  // are suspended, returns false and records the request for
-  // ResumeRepeatedOpsGraphBreaks() instead.
-  [[nodiscard]] bool RequestRepeatedOpsGraphBreakLocked()
-      ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_) {
-    if (!repeated_ops_graph_breaks_suspended_) {
-      return true;
-    }
-    repeated_ops_graph_break_requested_ = true;
-    return false;
-  }
-
-  void CollectDeferredOpsForGraphBreakLocked(
-      std::vector<SharedDeviceBufferList>& must_execute,
-      std::vector<SharedDeviceBufferList>& must_materialize,
-      std::vector<xla::Future<void>>& cross_stream_data_dependencies)
-      ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_) {
-    for (const auto& deferred_op_event : deferred_ops_) {
-      // Check for dead code elimination; if a node is dropped without being
-      // read, it doesn't need to be executed.
-      auto maybe_node = deferred_op_event.lock();
-      if (!maybe_node) continue;
-
-      // Check for cross-stream data dependencies; if we find any, insert them
-      // into the work queue as blockers for this eager execution block. Skip
-      // while capturing a graph: captured ops do not execute, so their
-      // materialization futures never complete, and cross-stream ordering is
-      // validated explicitly via `EventSnapshot` waits instead.
-      auto deferred_op = maybe_node->deferred_op();
-      if (!deferred_op) continue;
-      if (!is_capturing_graph_) {
-        CollectDeferredOpCrossStreamDeps(*deferred_op, *maybe_node,
-                                         cross_stream_data_dependencies);
-      }
-
-      // Populate must_execute and must_materialize (if needed) for this node.
-      if (maybe_node->live_data_ptrs() > 0) {
-        must_materialize.push_back(maybe_node);
-      }
-      must_execute.push_back(std::move(maybe_node));
-    }
+    // Don't clear any events from deferred_ops_; we need to maintain
+    // consistency between the repeated ops state and the deferred ops queue.
+    return std::any_of(deferred_ops_.begin(), deferred_ops_.end(),
+                       [](const DeferredOpEvent& event) {
+                         return event.side_effects ||
+                                !event.no_side_effects.expired();
+                       });
   }
 
   void EnqueueCrossStreamDependenciesLocked(
@@ -968,39 +1374,46 @@ class StreamState {
     DeviceStreamId stream;
   };
 
+  // Pushes the given partitioned ops to the work queue if it has any work to
+  // do. Returns true if the partitioned ops were pushed to the work queue,
+  // false otherwise.
+  bool PushEagerExecutionLocked(DeferredOpPartition& partitioned_ops,
+                                MaterializationReason reason,
+                                GraphSplitMode mode, EagerMode eager_mode)
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_) {
+    if (partitioned_ops.must_execute.empty() &&
+        partitioned_ops.must_materialize.empty()) {
+      return false;
+    }
+
+    const GraphSplitMode effective_mode =
+        is_capturing_graph_ ? GraphSplitMode::kFullGraph : mode;
+    EnqueueCrossStreamDependenciesLocked(
+        partitioned_ops.cross_stream_data_dependencies);
+    work_queue_.push_back(EagerExecution{
+        std::move(partitioned_ops.must_execute),
+        std::move(partitioned_ops.must_materialize),
+        core_pinning_mode_.load(std::memory_order_acquire),
+        MaterializationSettings(reason, effective_mode, eager_mode)});
+    return true;
+  }
+
   void InsertGraphBreakLocked(
       std::vector<SharedDeviceBufferList> must_materialize,
       MaterializationReason reason, GraphSplitMode mode, EagerMode eager_mode,
       std::optional<PendingCompiledExecution> execution_task)
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_) {
-    // Freeze the graph state at the time of the snapshot request.
-    // All (non-constant) deferred ops created since the last snapshot must be
-    // executed; any which have a current live Tensor reference must be
-    // materialized.
-    std::vector<SharedDeviceBufferList> must_execute;
-    std::vector<xla::Future<void>> cross_stream_data_dependencies;
-    CollectDeferredOpsForGraphBreakLocked(must_execute, must_materialize,
-                                          cross_stream_data_dependencies);
-    deferred_ops_.clear();
-    // The queue is now empty; reset the repetition index to start scanning for
-    // an existing or new pattern.
-    repetition_i_ = 0;
-    // This graph break satisfies any graph break that the repeated ops
-    // heuristic requested while suspended, and ends the suspension, so that a
-    // suspension that is never resumed (e.g. because the dispatch that started
-    // it failed) cannot outlive the next graph break.
+    DeferredOpPartition full_partition = BuildSinglePartition(
+        deferred_ops_, std::move(must_materialize), is_capturing_graph_);
+    PushEagerExecutionLocked(full_partition, reason, mode, eager_mode);
     repeated_ops_graph_breaks_suspended_ = false;
-    repeated_ops_graph_break_requested_ = false;
-    const GraphSplitMode effective_mode =
-        is_capturing_graph_ ? GraphSplitMode::kFullGraph : mode;
-    if (!must_execute.empty() || !must_materialize.empty()) {
-      EnqueueCrossStreamDependenciesLocked(cross_stream_data_dependencies);
-      work_queue_.push_back(EagerExecution{
-          std::move(must_execute), std::move(must_materialize),
-          core_pinning_mode_.load(std::memory_order_acquire),
-          MaterializationSettings(reason, effective_mode, eager_mode)});
+    if (repeated_ops_state_.suffix_length > 0) {
+      // Inserting a graph break in the middle of a repeated pattern forces a
+      // pattern reset.
+      repeated_ops_state_.Clear();
     }
     if (execution_task.has_value()) {
+      std::vector<xla::Future<void>> cross_stream_data_dependencies;
       if (!is_capturing_graph_) {
         CollectCompiledExecutionCrossStreamDeps(
             execution_task->task, execution_task->stream.device_index,
@@ -1288,124 +1701,15 @@ class StreamState {
     // Do nothing for NoDataDependency{}.
   }
 
-  // If a sequence repeats twice, we anticipate that it may repeat three or
-  // more times.
-  // We store the hashes of the repeated segment to efficiently identify these
-  // 3rd and future repetitions without repeatedly rescanning.
-  std::vector<size_t> repetition_hashes_ ABSL_GUARDED_BY(mu_);
-  // The index of the next hash in repetition_hashes_ to check.
-  int64_t repetition_i_ = 0;
+  RepeatedOpsState repeated_ops_state_ ABSL_GUARDED_BY(mu_);
 
-  // Whether graph breaks requested by the repeated ops heuristic are suspended
-  // (see SuspendRepeatedOpsGraphBreaks).
+  // Whether graph breaks requested by the repeated ops heuristic are suspended.
   bool repeated_ops_graph_breaks_suspended_ ABSL_GUARDED_BY(mu_) = false;
-  // Whether the repeated ops heuristic requested a graph break while graph
-  // breaks were suspended.
-  bool repeated_ops_graph_break_requested_ ABSL_GUARDED_BY(mu_) = false;
 
   std::atomic<CorePinningMode> core_pinning_mode_ = CorePinningMode::kUnpinned;
 
   bool is_capturing_graph_ ABSL_GUARDED_BY(mu_) = false;
 };
-StreamState::CheckLastRepeatedSequenceResult
-StreamState::CheckLastRepeatedSequence(size_t new_hash)
-    ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_) {
-  if (repetition_i_ >= repetition_hashes_.size()) {
-    // This should only happen when repetition_hashes_ is empty and
-    // repetition_i_ is 0, meaning that there is no known repeated sequence to
-    // check.
-    return StreamState::CheckLastRepeatedSequenceResult::kPatternBreak;
-  }
-
-  // There was a previously-identified repetition, check if we're consistent
-  // with another loop of the same sequence.
-  const auto expected_hash = repetition_hashes_[repetition_i_];
-  if (new_hash != expected_hash) {
-    // Pattern break; we were looking for a sequence like [A, B, C] but just
-    // saw a pattern like [A, D], meaning that we need to recheck for a new
-    // repeated pattern.
-    repetition_i_ = 0;
-    repetition_hashes_.clear();
-    return StreamState::CheckLastRepeatedSequenceResult::kPatternBreak;
-  }
-
-  // Consistent with the repetition so far, see if we've completed it.
-  repetition_i_++;
-  if (repetition_i_ == repetition_hashes_.size()) {
-    // We've just fully completed another repetition. For example we just
-    // pushed hash [C] when the last seen repetition was [A, B, C].
-    // Reset the loop counter, we only need to materialize the list
-    // we just pushed.
-    repetition_i_ = 0;
-    return StreamState::CheckLastRepeatedSequenceResult::kRepetitionComplete;
-  }
-  // Keep waiting for more ops to see if we're still repeating the last-seen
-  // loop.
-  return StreamState::CheckLastRepeatedSequenceResult::kContinueWaiting;
-}
-
-bool StreamState::MatchesRepeatedSuffixLocked(
-    std::deque<DeferredOpEvent>::const_reverse_iterator curr_it,
-    std::deque<DeferredOpEvent>::const_reverse_iterator prev_it,
-    const int64_t repetition_length) const ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_) {
-  const int64_t required_matches =
-      (kMinRepetitionCount - 1) * repetition_length;
-  for (int64_t matches = 0; matches < required_matches;
-       ++matches, ++prev_it, ++curr_it) {
-    if (prev_it == deferred_ops_.rend() ||
-        prev_it->deferred_op_hash != curr_it->deferred_op_hash) {
-      return false;
-    }
-  }
-  return true;
-}
-
-int64_t StreamState::FindRepeatedSequence(size_t new_hash)
-    ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_) {
-  const auto last_deferred_op_it = deferred_ops_.rbegin();
-  if (last_deferred_op_it == deferred_ops_.rend()) {
-    // The queue is empty, nothing to detect.
-    return 0;
-  }
-  // Initialize our iterator to be kMinRepeatedSubsequenceLength ops from the
-  // end of the queue.
-  auto prior_repetition_end_it = deferred_ops_.rbegin();
-  int64_t repetition_length = 0;
-  while (prior_repetition_end_it != deferred_ops_.rend() &&
-         repetition_length < kMinRepeatedSubsequenceLength) {
-    ++repetition_length;
-    ++prior_repetition_end_it;
-  }
-
-  // Incrementally increase the sequence length until we find 2 loops at the
-  // end of the deferred ops queue, or we exceed the maximum sequence length.
-  while (prior_repetition_end_it != deferred_ops_.rend() &&
-         repetition_length <= kMaxRepeatedSubsequenceLength) {
-    // Look for points where we pushed the same hash value as new_hash.
-    if (prior_repetition_end_it->deferred_op_hash != new_hash) {
-      ++repetition_length;
-      ++prior_repetition_end_it;
-      continue;
-    }
-    if (MatchesRepeatedSuffixLocked(
-            last_deferred_op_it, prior_repetition_end_it, repetition_length)) {
-      return repetition_length;
-    }
-    ++repetition_length;
-    ++prior_repetition_end_it;
-  }
-  return 0;
-}
-
-void StreamState::RecordRepeatedHashPattern(int64_t repetition_length)
-    ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_) {
-  repetition_hashes_.resize(repetition_length);
-  auto reverse_it = deferred_ops_.rbegin();
-  for (int i = repetition_length - 1; i >= 0; --i) {
-    repetition_hashes_[i] = reverse_it->deferred_op_hash;
-    ++reverse_it;
-  }
-}
 
 struct DeviceState {
   StreamState* absl_nonnull GetOrCreateStreamState(int64_t stream_id);
@@ -1829,7 +2133,8 @@ CorePinningMode GetCorePinningMode(const c10::DeviceIndex device_index,
 }
 
 bool RecordDeferredOpAndDetectRepetition(
-    const SharedDeviceBufferList& device_buffer_list) {
+    const SharedDeviceBufferList& device_buffer_list,
+    GraphSplitMode graph_split_mode, SuspendRepeatedOpGraphBreaks suspend) {
   const EagerMode eager_mode = GetEagerMode();
   if (eager_mode == EagerMode::kInternalCompileFxGraph) {
     // In FX trace mode, nothing happens on device, so we don't add anything to
@@ -1837,18 +2142,16 @@ bool RecordDeferredOpAndDetectRepetition(
     return false;
   }
   return GetStreamFor(device_buffer_list)
-      ->RecordDeferredOpAndDetectRepetition(device_buffer_list, eager_mode);
-}
-
-void SuspendRepeatedOpsGraphBreaks(
-    const SharedDeviceBufferList& device_buffer_list) {
-  GetStreamFor(device_buffer_list)->SuspendRepeatedOpsGraphBreaks();
+      ->RecordDeferredOpAndDetectRepetition(device_buffer_list, eager_mode,
+                                            graph_split_mode, suspend);
 }
 
 bool ResumeRepeatedOpsGraphBreaks(c10::DeviceIndex device_index,
-                                  c10::StreamId stream_id) {
+                                  c10::StreamId stream_id,
+                                  GraphSplitMode graph_split_mode) {
+  const EagerMode eager_mode = GetEagerMode();
   return GetOrCreateStreamState(device_index, stream_id)
-      ->ResumeRepeatedOpsGraphBreaks();
+      ->ResumeRepeatedOpsGraphBreaks(eager_mode, graph_split_mode);
 }
 
 void ResetRepeatedOpsHeuristicState() {
