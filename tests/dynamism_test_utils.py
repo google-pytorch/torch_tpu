@@ -589,9 +589,6 @@ DYNAMISM_DENY_LISTS: DenyList = {
         "cummin": ALL_MODES,
         # chlo.ScanOp fails MLIR function inlining.
         "cumprod": ALL_MODES,
-        # cumsum.out segfaults (eager), and chlo.ScanOp fails MLIR function
-        # inlining (compile).
-        "cumsum": ALL_MODES,
         # Fails the getDotResultType assertion on bounded 1D operands. Aborts
         # the test process in builds with MLIR assertions enabled.
         "dot": ALL_MODES,

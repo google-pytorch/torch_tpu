@@ -36,6 +36,7 @@
 #include "stablehlo/integrations/cpp/builder/AttrTypeBuilderUtil.h"
 #include "stablehlo/integrations/cpp/builder/MlirBuilder.h"
 #include "stablehlo/integrations/cpp/builder/StablehloBuilder.h"
+#include "stablehlo/transforms/StablehloBroadcastLowering.h"
 
 namespace torch_tpu {
 
@@ -60,8 +61,13 @@ absl::StatusOr<mlir::MlirOp> BuildCumsumShlo(
     input = mlir::stablehlo::ConvertElementType(input, compute_dtype);
   }
 
-  TT_ASSIGN_OR_RETURN(const mlir::MlirOp carry_init,
-                      CreateRankReducedConstantLike(input, normalized_dim, 0));
+  // chlo.ScanOp carries are rank-reduced (the scan dimension is erased).
+  mlir::stablehlo::Dimensions carry_dims = GetDimensions(input);
+  carry_dims.erase(carry_dims.begin() + normalized_dim);
+
+  mlir::MlirOp init_value = MakeScalarConstant(builder, 0, compute_dtype);
+  TT_ASSIGN_OR_RETURN(mlir::MlirOp carry_init,
+                      BroadcastIfNeeded(init_value, carry_dims));
 
   MultiInputScanBodyBuilder body_builder =
       [](mlir::OpBuilder& op_builder, mlir::Location loc,
