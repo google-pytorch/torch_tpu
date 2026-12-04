@@ -11589,6 +11589,152 @@ class OpsUnitTest(TorchTpuVsCpuTestBase):
 
     self.assert_close_tpu_vs_cpu(compute_direct)
 
+  @parameterized.named_parameters(*(
+      (
+          f"{op_name}_{dtype_name}_lambd_{str(lambd).replace('.', '_')}",
+          op,
+          dtype,
+          lambd,
+      )
+      for (op_name, op), (dtype_name, dtype), lambd in itertools.product(
+          (
+              ("hardshrink", torch.nn.functional.hardshrink),
+              ("softshrink", torch.nn.functional.softshrink),
+          ),
+          (
+              ("float32", torch.float32),
+              ("bfloat16", torch.bfloat16),
+          ),
+          (0.0, 0.5, 1, 2.0),
+      )
+  ))
+  def test_shrink(self, op, dtype, lambd):
+    # Covers the boundaries, signed zeros, infinities and NaN.
+    input_value = torch.tensor(
+        [
+            float("-inf"),
+            -3.0,
+            -lambd,
+            -0.25,
+            -0.0,
+            0.0,
+            0.25,
+            lambd,
+            3.0,
+            float("inf"),
+            float("nan"),
+        ],
+        dtype=dtype,
+    )
+
+    grad_output = torch.arange(1, input_value.numel() + 1, dtype=dtype)
+
+    def compute(device):
+      x = input_value.clone().detach().to(device).requires_grad_(True)
+      y = op(x, lambd)
+      y.backward(grad_output.to(device))
+      return y, x.grad
+
+    y_cpu, grad_cpu = compute(torch.device("cpu"))
+    y_tpu, grad_tpu = to(compute(torch.device("tpu")), "cpu")
+    self.assert_close(golden_result=y_cpu, torch_tpu_result=y_tpu)
+    # PyTorch's vectorized CPU shrink_backward kernel uses
+    # `((self < -lambd) | (self > lambd)) & grad`, which zeroes the gradient
+    # when `self` is NaN, whereas CUDA and CPU's scalar kernel pass
+    # `grad_output` through. Compare the NaN element against CUDA semantics.
+    expected_grad = grad_cpu.clone()
+    expected_grad[-1] = grad_output[-1]
+    self.assert_close(golden_result=expected_grad, torch_tpu_result=grad_tpu)
+
+  @parameterized.named_parameters(
+      ("inf", float("inf")),
+      ("neg_inf", float("-inf")),
+      ("nan", float("nan")),
+  )
+  def test_hardshrink_non_finite_lambd(self, lambd):
+    def compute(device):
+      x = torch.tensor([-2.0, 0.0, 3.0], device=device, requires_grad=True)
+      y = torch.nn.functional.hardshrink(x, lambd)
+      y.sum().backward()
+      return y, x.grad
+
+    if not math.isnan(lambd):
+      self.assert_close_tpu_vs_cpu(compute)
+      return
+
+    y_cpu, _ = compute(torch.device("cpu"))
+    y_tpu, grad_tpu = to(compute(torch.device("tpu")), "cpu")
+    self.assert_close(golden_result=y_cpu, torch_tpu_result=y_tpu)
+    # PyTorch's vectorized CPU shrink_backward kernel zeroes the gradient when
+    # `lambd` is NaN, whereas CUDA and CPU's scalar kernel pass `grad_output`
+    # through.
+    self.assert_close(
+        golden_result=torch.ones_like(y_cpu), torch_tpu_result=grad_tpu
+    )
+
+  @parameterized.named_parameters(
+      ("hardshrink", torch.ops.aten.hardshrink.out),
+      ("softshrink", torch.ops.aten.softshrink.out),
+  )
+  def test_shrink_out(self, op):
+    def compute(device):
+      x = torch.linspace(-1, 1, 16, device=device).reshape(4, 4)
+      out = torch.empty(4, 4, device=device)
+      op(x, 0.5, out=out)
+      return out
+
+    self.assert_close_tpu_vs_cpu(compute)
+
+  @parameterized.named_parameters(
+      (
+          "hardshrink_presized",
+          torch.ops.aten.hardshrink_backward.grad_input,
+          (3, 3),
+      ),
+      (
+          "softshrink_presized",
+          torch.ops.aten.softshrink_backward.grad_input,
+          (3, 3),
+      ),
+      (
+          "hardshrink_resized",
+          torch.ops.aten.hardshrink_backward.grad_input,
+          (0,),
+      ),
+      (
+          "softshrink_resized",
+          torch.ops.aten.softshrink_backward.grad_input,
+          (0,),
+      ),
+  )
+  def test_shrink_backward_broadcast(self, op, grad_input_shape):
+    def compute(device):
+      grad_output = torch.tensor([[1.0], [2.0], [3.0]], device=device)
+      x = torch.tensor([-1.0, 0.0, 1.0], device=device)
+      grad_input = torch.empty(grad_input_shape, device=device)
+      op(grad_output, x, 0.5, grad_input=grad_input)
+      return grad_input
+
+    self.assert_close_tpu_vs_cpu(compute)
+
+  @parameterized.named_parameters(
+      ("hardshrink", torch.ops.aten.hardshrink_backward.grad_input),
+      ("softshrink", torch.ops.aten.softshrink_backward.grad_input),
+  )
+  def test_shrink_backward_narrower_grad_input_dtype(self, op):
+    def compute(device):
+      grad_output = torch.tensor([2.0], dtype=torch.bfloat16, device=device)
+      # 1.001 and 1.002 both round to 1.0 in bfloat16, so the comparison must
+      # run in the promoted float32 dtype rather than grad_input's bfloat16.
+      x = torch.tensor(
+          [1.002, 1.001, -1.002], dtype=torch.float32, device=device
+      )
+      grad_input = torch.empty(0, dtype=torch.bfloat16, device=device)
+      op(grad_output, x, 1.001, grad_input=grad_input)
+      return grad_input
+
+    self.assert_close_tpu_vs_cpu(compute)
+
   def test_hardsigmoid_backward_broadcast(self):
     """Tests hardsigmoid backward with broadcastable inputs."""
 

@@ -247,6 +247,7 @@ csrc/ops/searchsorted_aten_kernels.cc: {total: 10, infeasible: 0}
 csrc/ops/segment_reduce/segment_reduce_aten_kernels.cc: {total: 8, infeasible: 0}
 csrc/ops/select_scatter/select_scatter_aten_kernels.cc: {total: 7, infeasible: 0}
 csrc/ops/set/set_aten_kernels.cc: {total: 2, infeasible: 0}
+csrc/ops/shrink/shrink_aten_kernels.cc: {total: 4, infeasible: 0}
 csrc/ops/sigmoid/sigmoid_aten_kernels.cc: {total: 3, infeasible: 0}
 csrc/ops/silu/silu_aten_kernels.cc: {total: 3, infeasible: 0}
 csrc/ops/slice_backward/slice_backward_aten_kernels.cc: {total: 6, infeasible: 0}

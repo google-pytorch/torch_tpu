@@ -12997,6 +12997,260 @@ Note: this function is intended to be used with the output produced by torch.lin
     ):
       torch.ops.aten.hardsigmoid_backward(grad, self_val)
 
+  def test_shrink_unsupported_dtype(self):
+    t = torch.tensor([1, 2], device=et.device(), dtype=torch.int32)
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""hardshrink(): expected the input dtype to be floating point, got int32""",
+        gpu=""""hardshrink_cuda" not implemented for 'Int'""",
+    ):
+      torch.nn.functional.hardshrink(t)
+
+    out = torch.empty_like(t)
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""softshrink(): expected the input dtype to be floating point, got int32""",
+        gpu=""""softshrink_check" not implemented for 'Int'""",
+    ):
+      torch.ops.aten.softshrink.out(t, 0.5, out=out)
+
+  @parameterized.named_parameters(*(
+      (
+          f"{op_name}_{tpu_dtype}",
+          dtype,
+          tpu_dtype,
+          gpu_dtype,
+          op_name,
+          gpu_name,
+      )
+      for (dtype, tpu_dtype, gpu_dtype), (
+          op_name,
+          gpu_name,
+      ) in itertools.product(
+          (
+              (torch.float8_e4m3fn, "float8_e4m3fn", "Float8_e4m3fn"),
+              (torch.float8_e5m2, "float8_e5m2", "Float8_e5m2"),
+          ),
+          (
+              ("hardshrink", "hardshrink_cuda"),
+              ("softshrink", "softshrink_check"),
+              ("hardshrink_backward", "shrink_backward_cuda"),
+              ("softshrink_backward", "shrink_backward_cuda"),
+          ),
+      )
+  ))
+  def test_shrink_unsupported_float8_dtype(
+      self, dtype, tpu_dtype, gpu_dtype, op_name, gpu_name
+  ):
+    tensor = torch.ones(2, device=et.device(), dtype=torch.float32).to(dtype)
+    out = torch.empty_like(tensor)
+    with et.assert_raises_message(
+        NotImplementedError,
+        tpu=f"""{op_name}(): not implemented for {tpu_dtype}""",
+        gpu=f""""{gpu_name}" not implemented for '{gpu_dtype}'""",
+    ):
+      if op_name == "hardshrink":
+        torch.nn.functional.hardshrink(tensor)
+      elif op_name == "softshrink":
+        torch.ops.aten.softshrink.out(tensor, 0.5, out=out)
+      elif op_name == "hardshrink_backward":
+        torch.ops.aten.hardshrink_backward(tensor, tensor, 0.5)
+      else:
+        torch.ops.aten.softshrink_backward(tensor, tensor, 0.5)
+
+  @parameterized.named_parameters(
+      (
+          "hardshrink_backward",
+          "hardshrink_backward",
+          torch.ops.aten.hardshrink_backward.grad_input,
+      ),
+      (
+          "softshrink_backward",
+          "softshrink_backward",
+          torch.ops.aten.softshrink_backward.grad_input,
+      ),
+  )
+  def test_shrink_backward_mixed_and_out_float8_not_implemented(
+      self, op_name, op
+  ):
+    fp8 = torch.empty((2, 2), dtype=torch.float8_e4m3fn, device=et.device())
+    f32 = torch.ones((2, 2), dtype=torch.float32, device=et.device())
+
+    with et.assert_raises_message(
+        NotImplementedError if et.is_on_tpu() else RuntimeError,
+        tpu=f"""{op_name}(): not implemented for float8_e4m3fn""",
+        gpu="""Promotion for Float8 Types is not supported, attempted to promote Float8_e4m3fn and Float""",
+    ):
+      op(fp8, f32, 0.5, grad_input=f32)
+
+    with et.assert_raises_message(
+        NotImplementedError if et.is_on_tpu() else RuntimeError,
+        tpu=f"""{op_name}(): not implemented for float8_e4m3fn""",
+        gpu="""Promotion for Float8 Types is not supported, attempted to promote Float and Float8_e4m3fn""",
+    ):
+      op(f32, fp8, 0.5, grad_input=f32)
+
+    with et.assert_raises_message(
+        NotImplementedError,
+        tpu=f"""{op_name}(): not implemented for float8_e4m3fn""",
+        gpu=""""shrink_backward_cuda" not implemented for 'Float8_e4m3fn'""",
+    ):
+      op(f32, f32, 0.5, grad_input=fp8)
+
+  @parameterized.named_parameters(
+      (
+          "hardshrink_backward",
+          "hardshrink_backward",
+          torch.ops.aten.hardshrink_backward.grad_input,
+      ),
+      (
+          "softshrink_backward",
+          "softshrink_backward",
+          torch.ops.aten.softshrink_backward.grad_input,
+      ),
+  )
+  def test_shrink_backward_grad_input_inplace_broadcast_mismatch(
+      self, op_name, op
+  ):
+    grad_output = torch.ones((2, 3), device=et.device(), dtype=torch.float32)
+    small = torch.ones((1, 3), device=et.device(), dtype=torch.float32)
+
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu=f"""{op_name}(): output with shape [1, 3] doesn't match the broadcast shape of the tensor being operated on in-place, which has shape [2, 3]""",
+        gpu="""output with shape [1, 3] doesn't match the broadcast shape [2, 3]""",
+    ):
+      op(grad_output, small, 0.5, grad_input=small)
+
+  @parameterized.named_parameters(*(
+      (
+          f"{op_name}_{case_name}",
+          dtype,
+          tpu_dtype,
+          gpu_dtype,
+          lambd,
+          found,
+          op_name,
+      )
+      for (
+          case_name,
+          dtype,
+          tpu_dtype,
+          gpu_dtype,
+          lambd,
+          found,
+      ), op_name in itertools.product(
+          (
+              ("float32", torch.float32, "float32", "float", 1e39, "1e+39"),
+              (
+                  "float32_negative",
+                  torch.float32,
+                  "float32",
+                  "float",
+                  -1e39,
+                  "-1e+39",
+              ),
+              (
+                  "float16",
+                  torch.float16,
+                  "float16",
+                  "c10::Half",
+                  1e5,
+                  "100000",
+              ),
+              (
+                  "bfloat16",
+                  torch.bfloat16,
+                  "bfloat16",
+                  "c10::BFloat16",
+                  1e39,
+                  "1e+39",
+              ),
+          ),
+          (
+              "hardshrink",
+              "hardshrink_backward",
+              "softshrink_backward",
+          ),
+      )
+  ))
+  def test_shrink_lambd_overflows_dtype(
+      self, dtype, tpu_dtype, gpu_dtype, lambd, found, op_name
+  ):
+    tensor = torch.ones(2, device=et.device(), dtype=dtype)
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu=f"""{op_name}(): expected lambd to be representable as {tpu_dtype}, got {found}""",
+        gpu=f"""value cannot be converted to type {gpu_dtype} without overflow""",
+    ):
+      if op_name == "hardshrink":
+        torch.nn.functional.hardshrink(tensor, lambd)
+      elif op_name == "hardshrink_backward":
+        torch.ops.aten.hardshrink_backward(tensor, tensor, lambd)
+      else:
+        torch.ops.aten.softshrink_backward(tensor, tensor, lambd)
+
+  def test_softshrink_complex_lambd(self):
+    tensor = torch.ones(2, device=et.device(), dtype=torch.float32)
+    out = torch.empty_like(tensor)
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""softshrink(): expected lambd to be representable as float64, got (1,2)""",
+        gpu="""value cannot be converted to type double without overflow""",
+    ):
+      torch.ops.aten.softshrink.out(tensor, 1 + 2j, out=out)
+
+  @parameterized.named_parameters(
+      (
+          "float32_negative",
+          torch.float32,
+          "float32",
+          "Float",
+          "3.40282e+38",
+          -1.0,
+          "-1",
+      ),
+      (
+          "float32_inf",
+          torch.float32,
+          "float32",
+          "Float",
+          "3.40282e+38",
+          float("inf"),
+          "inf",
+      ),
+      (
+          "float32_overflow",
+          torch.float32,
+          "float32",
+          "Float",
+          "3.40282e+38",
+          1e39,
+          "1e+39",
+      ),
+      ("float16", torch.float16, "float16", "Half", "65504", 1e5, "100000"),
+      (
+          "bfloat16",
+          torch.bfloat16,
+          "bfloat16",
+          "BFloat16",
+          "3.38953e+38",
+          1e39,
+          "1e+39",
+      ),
+  )
+  def test_softshrink_lambd_out_of_range(
+      self, dtype, tpu_dtype, gpu_dtype, max_lambd, lambd, found
+  ):
+    t = torch.ones(2, device=et.device(), dtype=dtype)
+    out = torch.empty_like(t)
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu=f"""softshrink(): expected lambd to be in the range [0, {max_lambd}] for input dtype {tpu_dtype}, got {found}""",
+        gpu=f"""lambda must be in range [0, {max_lambd}] for input dtype {gpu_dtype}, but found {found}""",
+    ):
+      torch.ops.aten.softshrink.out(t, lambd, out=out)
+
   def test_bincount_rank_too_high(self):
     t = torch.ones(2, 2, 2, device=et.device(), dtype=torch.int32)
 
