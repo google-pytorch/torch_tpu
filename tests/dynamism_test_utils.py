@@ -583,9 +583,6 @@ DYNAMISM_DENY_LISTS: DenyList = {
         "as_strided": ALL_MODES,
         # Fails to inline MLIR functions on bounded inputs.
         "bincount": {EAGER},
-        # cummin_helper emits static stablehlo.iota and queries static dim
-        # sizes (-9223372036854775808). Aborts the test process.
-        "cummin": ALL_MODES,
         # chlo.ScanOp fails MLIR function inlining.
         "cumprod": ALL_MODES,
         # Fails the getDotResultType assertion on bounded 1D operands. Aborts

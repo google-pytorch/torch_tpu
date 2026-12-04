@@ -45,6 +45,7 @@
 #include "stablehlo/integrations/cpp/builder/AttrTypeBuilderUtil.h"
 #include "stablehlo/integrations/cpp/builder/MlirBuilder.h"
 #include "stablehlo/integrations/cpp/builder/StablehloBuilder.h"
+#include "stablehlo/transforms/StablehloBroadcastLowering.h"
 
 namespace torch_tpu {
 
@@ -60,10 +61,9 @@ absl::StatusOr<CumminOutputs> BuildCumminShlo(const int64_t dim,
   const mlir::RankedTensorType input_type = GetTensorTypeOrDie(input);
   const int64_t rank = input_type.getRank();
   TT_ASSIGN_OR_RETURN(const int64_t normalized_dim, SafeWrapDim(dim, rank));
-  const llvm::ArrayRef<int64_t> shape = input_type.getShape();
   // chlo.ScanOp carries are rank-reduced (the scan dimension is erased).
-  Dimensions carry_shape = CopyIntVector(shape);
-  carry_shape.erase(carry_shape.begin() + normalized_dim);
+  mlir::stablehlo::Dimensions carry_dims = GetDimensions(input);
+  carry_dims.erase(carry_dims.begin() + normalized_dim);
 
   mlir::MlirBuilder& builder = input.getBuilder();
   const mlir::Type element_type = input_type.getElementType();
@@ -75,10 +75,7 @@ absl::StatusOr<CumminOutputs> BuildCumminShlo(const int64_t dim,
 
   // The running argmin needs each element's position. An associative scan body
   // has no loop counter, so feed the positions in as an extra scan input.
-  const mlir::RankedTensorType iota_type =
-      mlir::RankedTensorType::get(shape, i32);
-  const mlir::MlirOp iota =
-      mlir::stablehlo::Iota(builder, iota_type, normalized_dim);
+  TT_ASSIGN_OR_RETURN(mlir::MlirOp iota, Iota(input, normalized_dim, i32));
 
   const mlir::MlirOp value_init = mlir::stablehlo::Constant(
       builder,
@@ -87,10 +84,10 @@ absl::StatusOr<CumminOutputs> BuildCumminShlo(const int64_t dim,
           GetMinReductionIdentityAttr(element_type, builder.getOpBuilder())));
   const mlir::MlirOp index_init = MakeScalarConstant(builder, 0, i32);
 
-  TT_ASSIGN_OR_RETURN(const mlir::MlirOp value_carry_init,
-                      BroadcastIfNeeded(value_init, carry_shape));
-  TT_ASSIGN_OR_RETURN(const mlir::MlirOp index_carry_init,
-                      BroadcastIfNeeded(index_init, carry_shape));
+  TT_ASSIGN_OR_RETURN(mlir::MlirOp value_carry_init,
+                      BroadcastIfNeeded(value_init, carry_dims));
+  TT_ASSIGN_OR_RETURN(mlir::MlirOp index_carry_init,
+                      BroadcastIfNeeded(index_init, carry_dims));
 
   // Cumulative min. On equal values keep the highest index, matching
   // torch.cummin. min with max-index-on-tie is associative (it selects the
