@@ -667,10 +667,6 @@ DYNAMISM_DENY_LISTS: DenyList = {
         # (-9223372036854775808), and BuildIndexSelectShlo passes static slice
         # sizes to Gather. Aborts the test process when n >= 2.
         "nn.functional.pdist": ALL_MODES,
-        # Calls getNumElements() on a dynamic shaped type, failing an MLIR
-        # assertion that aborts the test process in builds with MLIR
-        # assertions enabled.
-        "norm": {EAGER, COMPILE},
         # Variable repeats fail MLIR function inlining in Cumsum/ScanOp.
         "repeat_interleave": {EAGER},
         # Queries static input shape (limit index -9223372036854775808). Aborts

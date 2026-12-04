@@ -2328,6 +2328,62 @@ class DynamismTest(seed_test_utils.RepeatableTest):
     lu_cpu, pivots_cpu = torch.linalg.lu_factor(a_cpu)
     self._run_bounded_dynamism_test(fn, mark_dynamic, lu_cpu, pivots_cpu)
 
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="float32_keepdim",
+          reduce_dim=1,
+          keepdim=True,
+          dtype=torch.float32,
+      ),
+      dict(
+          testcase_name="float32_reduce_dynamic_dim",
+          reduce_dim=0,
+          keepdim=False,
+          dtype=torch.float32,
+      ),
+      dict(
+          testcase_name="complex64_keepdim",
+          reduce_dim=1,
+          keepdim=True,
+          dtype=torch.complex64,
+      ),
+  )
+  def test_norm_zero_ord_compiled_multi_dynamic(
+      self,
+      reduce_dim: int,
+      keepdim: bool,
+      dtype: torch.dtype,
+  ) -> None:
+    def norm_fn(input_tensor: torch.Tensor) -> torch.Tensor:
+      # Call Tensor.norm so AtenNormOut (BuildZeroNormShlo) is exercised
+      # directly; torch.norm delegates to linalg.vector_norm.
+      return input_tensor.norm(0.0, dim=reduce_dim, keepdim=keepdim)
+
+    compiled_fn = torch.compile(norm_fn, backend="tpu", dynamic=None)
+
+    def run_step(shape: tuple[int, int, int], mark_dims: bool) -> None:
+      numel = shape[0] * shape[1] * shape[2]
+      if dtype.is_complex:
+        real = torch.arange(1, numel + 1, dtype=torch.float32).reshape(shape)
+        imag = torch.arange(numel, 0, -1, dtype=torch.float32).reshape(shape)
+        x_cpu = torch.complex(real, imag)
+      else:
+        x_cpu = torch.arange(1, numel + 1, dtype=dtype).reshape(shape)
+      x_cpu[0, 0, 0] = 0.0
+      expected_out = norm_fn(x_cpu)
+
+      x_tpu = x_cpu.to(self.device)
+      if mark_dims:
+        torch._dynamo.mark_dynamic(x_tpu, 0, min=2, max=16)
+        torch._dynamo.mark_dynamic(x_tpu, 2, min=2, max=16)
+
+      act_out = compiled_fn(x_tpu)
+      utils.assert_close(act_out.to("cpu"), expected_out, rtol=1e-5, atol=1e-5)
+
+    run_step((4, 3, 6), mark_dims=True)
+    with torch._dynamo.config.patch(error_on_recompile=True):
+      run_step((6, 3, 5), mark_dims=False)
+
 
 if __name__ == "__main__":
   absltest.main()
