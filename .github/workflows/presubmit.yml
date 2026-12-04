@@ -224,6 +224,43 @@ jobs:
           extra_bazel_flags: ${{ steps.rbe_region.outputs.extra_bazel_flags }}
           test_all: ${{ contains(github.event.pull_request.labels.*.name, 'ci:disable-bazel-diff') }}
 
+  # Runs single-GPU CUDA presubmit tests (e.g. //tests:errors_test_gpu) on
+  # ml-oss-rbe-general's NVIDIA L4 worker pool via bazel-diff. Set the
+  # RBE_GPU_PRESUBMIT_ENABLED repo variable to `false` to disable.
+  rbe_gpu_presubmit:
+    name: "Presubmit on RBE (GPU)"
+    # Single-GPU shards run in parallel on L4 RBE (~10 min end-to-end); 60 min
+    # gives headroom for cold builds and bazel-diff without hanging runners.
+    timeout-minutes: 60
+    if: >-
+      vars.RBE_GPU_PRESUBMIT_ENABLED != 'false' &&
+      (inputs.run_rbe_presubmit || github.event_name == 'pull_request')
+    runs-on: linux-x86-n4-16
+    container:
+      image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build@sha256:b2c17f237085d2c4da3934d5b1a3e0c776e032a1e6720050d4fd64b99384e449"  # Tag infrastructure-public-image-ba4c011a794e (built 2026-11-30)
+      options: --ipc=host
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          fetch-depth: 2
+
+      - name: Fix Git Workspace Ownership
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+
+      - name: Wait For Connection
+        uses: google-ml-infra/actions/ci_connection@08e5394bb8179c66a50ac783fb8b2501a034c06f
+        with:
+          halt-dispatch-input: ${{ inputs.halt-for-connection }}
+
+      - name: Run Impacted GPU Tests via bazel-diff
+        uses: ./.github/actions/bazel-diff
+        with:
+          base_sha: ${{ inputs.override_base_sha }}
+          current_sha: ${{ inputs.override_current_sha || github.sha }}
+          bazel_config: "ci_rbe_gpu_presubmit"
+          test_all: ${{ contains(github.event.pull_request.labels.*.name, 'ci:disable-bazel-diff') }}
+
   # Runs the single-chip and 4-chip TPU v5e presubmit tests on the self-hosted
   # 8-chip runner only when RBE itself is unavailable: RBE was skipped by the
   # RBE_PRESUBMIT_ENABLED kill switch, timed out (which GitHub reports as

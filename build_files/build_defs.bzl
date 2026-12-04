@@ -894,7 +894,8 @@ def torch_tpu_cc_test(
             if filtered_exec_properties:
                 sh_test_kwargs["exec_properties"] = filtered_exec_properties
 
-        add_rbe_exec_properties(sh_test_kwargs, effective_tags, result.tpu_generation)
+        if is_oss():
+            add_rbe_exec_properties(sh_test_kwargs, effective_tags, result.tpu_generation)
 
         sh_test(
             name = name,
@@ -911,7 +912,8 @@ def torch_tpu_cc_test(
         )
     else:
         cc_test_tags = effective_tags
-        add_rbe_exec_properties(kwargs, effective_tags, result.tpu_generation)
+        if is_oss():
+            add_rbe_exec_properties(kwargs, effective_tags, result.tpu_generation)
 
     if result.create_build_test:
         build_test(
@@ -976,13 +978,13 @@ def torch_tpu_py_library(name, srcs = [], allow_multiple_srcs = False, **kwargs)
         else:
             deps = deps + ["//src/torch_tpu/_internal:testing"]
     else:
-        # In OSS, dynamically route @pypi// dependencies to @pypi_cuda// if --config=cuda is used
+        # In OSS, dynamically route @pypi// dependencies to @pypi_cuda// when any CUDA torch config is used.
         if type(deps) == "list":
             pypi_pkgs = [dep[len("@pypi//"):] for dep in deps if type(dep) == "string" and dep.startswith("@pypi//")]
             other_deps = [dep for dep in deps if not (type(dep) == "string" and dep.startswith("@pypi//"))]
             if pypi_pkgs:
                 deps = other_deps + select({
-                    "//shims/torch:use_cuda_torch": ["@pypi_cuda//" + pkg for pkg in pypi_pkgs],
+                    "//shims/torch:use_any_cuda_torch": ["@pypi_cuda//" + pkg for pkg in pypi_pkgs],
                     "//conditions:default": ["@pypi//" + pkg for pkg in pypi_pkgs],
                 })
 
@@ -1295,7 +1297,7 @@ def torch_tpu_py_test(
             deps = deps + ["//src/torch_tpu/_internal:testing"]
         all_deps = deps + deps_to_add
     else:
-        # In OSS, dynamically route @pypi// dependencies to @pypi_cuda// if --config=cuda is used.
+        # In OSS, dynamically route @pypi// dependencies to @pypi_cuda// when any CUDA torch config is used.
         if type(deps) == "list":
             pypi_pkgs = [dep[len("@pypi//"):] for dep in deps if type(dep) == "string" and dep.startswith("@pypi//")]
             other_deps = [dep for dep in deps if not (type(dep) == "string" and dep.startswith("@pypi//"))]
@@ -1304,7 +1306,7 @@ def torch_tpu_py_test(
             all_deps = select({
                 "//:wheel_test_with_cuda_torch": ["//:torch_tpu_py_import"] + other_deps,
                 "//:wheel_test_enabled": ["//:torch_tpu_py_import"] + other_deps,
-                "//shims/torch:use_cuda_torch": other_deps + pypi_cuda_deps + deps_to_add,
+                "//shims/torch:use_any_cuda_torch": other_deps + pypi_cuda_deps + deps_to_add,
                 "//conditions:default": other_deps + pypi_deps + deps_to_add,
             })
         else:
@@ -1402,7 +1404,8 @@ def torch_tpu_py_test(
                 result.tpu_generation,
             )
         target_kwargs["env"] = test_env
-        add_rbe_exec_properties(target_kwargs, target_tags, result.tpu_generation)
+        if is_oss():
+            add_rbe_exec_properties(target_kwargs, target_tags, result.tpu_generation)
 
         rule(
             name = target_name,

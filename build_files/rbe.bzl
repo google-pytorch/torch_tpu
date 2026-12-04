@@ -79,6 +79,9 @@ _NO_RBE_POOL_TAG_PREFIXES = (
 # us-west1 is the default so its action keys, and its remote cache, don't change.
 DEFAULT_RBE_REGION = "us-west1"
 
+# Single-GPU NVIDIA L4 worker pool in ml-oss-rbe-general.
+_RBE_GPU_POOL = "linux-l4-gpu-pool"
+
 def _pool_table_errors(pools, regions, required_tables, optional_tables = ()):
     """Returns why `pools` and the tables keyed like it disagree, if they do.
 
@@ -134,12 +137,24 @@ def _rbe_tpu_pool_key(tags, tpu_generation):
     key = (tpu_generation, required_tpu_chip_count(tags))
     return key if key in _RBE_TPU_POOLS else None
 
+def _is_gpu_test(tags):
+    return any([t == "requires-gpu" or t.startswith("requires-gpu-") for t in tags])
+
+def _has_rbe_gpu_pool(tags):
+    """Returns True if the test is a single-GPU test that can run on the L4 RBE pool."""
+    return (
+        "no-remote-exec" not in tags and
+        "requires-gpu-sm90" in tags and
+        not any([t.startswith("requires-gpu-") and ":" in t for t in tags])
+    )
+
 def has_rbe_pool(tags, tpu_generation):
     """Returns whether some region has an RBE pool that can run the test.
 
     CPU tests run on the default CPU pool. TPU tests need an RBE TPU pool for
-    their hardware. no-remote-exec tests always run locally. Callers must not
-    send a test to a region without its pool (see ci_rbe_presubmit).
+    their hardware. Single-GPU tests run on the ml-oss-rbe-general L4 pool.
+    no-remote-exec tests always run locally. Callers must not send a test to a
+    region without its pool (see ci_rbe_presubmit).
 
     Args:
         tags: The list of tags on the test target.
@@ -149,9 +164,11 @@ def has_rbe_pool(tags, tpu_generation):
     Returns:
         True if an RBE pool can run the test.
     """
-    if tpu_generation == None:
-        return "no-remote-exec" not in tags
-    return _rbe_tpu_pool_key(tags, tpu_generation) != None
+    if tpu_generation != None:
+        return _rbe_tpu_pool_key(tags, tpu_generation) != None
+    if _is_gpu_test(tags):
+        return _has_rbe_gpu_pool(tags)
+    return "no-remote-exec" not in tags
 
 def _rbe_shard_count(raw_shard_count, tags, tpu_generation):
     """Returns `raw_shard_count` capped by `_RBE_TPU_POOL_MAX_SHARDS`, if any."""
@@ -209,36 +226,63 @@ def _rbe_tpu_exec_properties(tags, tpu_generation, region):
         exec_properties["test.dockerNetwork"] = "standard"
     return exec_properties
 
-def add_rbe_exec_properties(kwargs, tags, tpu_generation):
-    """Configures OSS RBE pool and TPU environment for a TPU test.
+def _rbe_gpu_exec_properties(tags):
+    """Returns the exec_properties for a single-GPU test on RBE, or None."""
+    if not _has_rbe_gpu_pool(tags):
+        return None
+    exec_properties = {
+        "test.Pool": _RBE_GPU_POOL,
+        "test.dockerRuntime": "nvidia",
+    }
+    if "requires-net:external" in tags:
+        exec_properties["test.dockerNetwork"] = "standard"
+    return exec_properties
 
-    Args:
-        kwargs: The rule keyword arguments dict to update in-place.
-        tags: The list of tags on the test target.
-        tpu_generation: The TPU generation string (e.g. "v5").
-    """
-    pool_key = _rbe_tpu_pool_key(tags, tpu_generation)
-    if pool_key == None:
-        return
-    rbe_exec_properties = select({
-        _rbe_region_condition(region): (
-            _rbe_tpu_exec_properties(tags, tpu_generation, region) or {}
-        )
-        for region in RBE_REGIONS
-    })
+def _merge_exec_properties(kwargs, rbe_exec_properties):
     existing_exec_properties = kwargs.get("exec_properties")
     kwargs["exec_properties"] = (
         rbe_exec_properties | existing_exec_properties
     ) if existing_exec_properties else rbe_exec_properties
-    rbe_env = _RBE_TPU_ENV.get(pool_key)
-    if rbe_env:
-        rbe_env_select = select({
-            "//:rbe_test_execution": rbe_env,
+
+def add_rbe_exec_properties(kwargs, tags, tpu_generation):
+    """Configures OSS RBE pool and accelerator environment for a TPU or GPU test.
+
+    Must only be called for OSS builds, as it references OSS-only config
+    settings (`//:rbe_test_execution` and `//:rbe_<region>`).
+
+    Args:
+        kwargs: The rule keyword arguments dict to update in-place.
+        tags: The list of tags on the test target.
+        tpu_generation: The TPU generation string (e.g. "v5"), or None.
+    """
+    pool_key = _rbe_tpu_pool_key(tags, tpu_generation)
+    if pool_key != None:
+        rbe_exec_properties = select({
+            _rbe_region_condition(region): (
+                _rbe_tpu_exec_properties(tags, tpu_generation, region) or {}
+            )
+            for region in RBE_REGIONS
+        })
+        _merge_exec_properties(kwargs, rbe_exec_properties)
+        rbe_env = _RBE_TPU_ENV.get(pool_key)
+        if rbe_env:
+            rbe_env_select = select({
+                "//:rbe_test_execution": rbe_env,
+                "//conditions:default": {},
+            })
+            existing_env = kwargs.get("env")
+            kwargs["env"] = (rbe_env_select | existing_env) if existing_env else rbe_env_select
+        return
+
+    gpu_exec_properties = _rbe_gpu_exec_properties(tags)
+    if gpu_exec_properties != None:
+        rbe_exec_properties = select({
+            "//:rbe_test_execution": gpu_exec_properties,
             "//conditions:default": {},
         })
-        existing_env = kwargs.get("env")
-        kwargs["env"] = (rbe_env_select | existing_env) if existing_env else rbe_env_select
+        _merge_exec_properties(kwargs, rbe_exec_properties)
 
 pool_table_errors_for_testing = _pool_table_errors
+rbe_gpu_exec_properties_for_testing = _rbe_gpu_exec_properties
 rbe_shard_count_for_testing = _rbe_shard_count
 rbe_tpu_exec_properties_for_testing = _rbe_tpu_exec_properties

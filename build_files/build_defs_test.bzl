@@ -34,6 +34,7 @@ load(
     "DEFAULT_RBE_REGION",
     "has_rbe_pool",
     "pool_table_errors_for_testing",
+    "rbe_gpu_exec_properties_for_testing",
     "rbe_shard_count_for_testing",
     "rbe_tpu_exec_properties_for_testing",
 )
@@ -1157,11 +1158,40 @@ def _test_rbe_test_without_pool_gets_nothing(env):
         for region in _V5_RBE_POOLS:
             _expect_no_rbe_exec_properties(env, tags, tpu_generation, region)
 
+def _test_rbe_oss_gpu_test_gets_pool(env):
+    """Tests that single-GPU tests route to the L4 RBE pool and multi-GPU/no-remote-exec get None."""
+    env.expect.that_dict(
+        rbe_gpu_exec_properties_for_testing(["requires-gpu-sm90"]),
+    ).contains_exactly({
+        "test.Pool": "linux-l4-gpu-pool",
+        "test.dockerRuntime": "nvidia",
+    })
+    env.expect.that_dict(
+        rbe_gpu_exec_properties_for_testing(["requires-gpu-sm90", "requires-net:external"]),
+    ).contains_exactly({
+        "test.Pool": "linux-l4-gpu-pool",
+        "test.dockerRuntime": "nvidia",
+        "test.dockerNetwork": "standard",
+    })
+    for tags in [
+        [],
+        ["requires-tpu"],
+        ["requires-gpu-sm90-full:2"],
+        ["requires-gpu-sm90:8"],
+        ["requires-gpu-sm90", "no-remote-exec"],
+    ]:
+        env.expect.where(tags = tags).that_bool(
+            rbe_gpu_exec_properties_for_testing(tags) == None,
+        ).equals(True)
+
 def _test_has_rbe_pool(env):
     """Tests which tests an RBE pool can run."""
     for tags, tpu_generation, expected in [
         ([], None, True),
         (["no-remote-exec"], None, False),
+        (["requires-gpu-sm90"], None, True),
+        (["requires-gpu-sm90", "no-remote-exec"], None, False),
+        (["requires-gpu-sm90-full:2"], None, False),
         (_V5_RBE_TAGS, "v5", True),
         (_V5_4CHIP_RBE_TAGS, "v5", True),
         (_V5_4CHIP_NO_REMOTE_TAGS, "v5", False),
@@ -1542,6 +1572,7 @@ def build_defs_test_suite(name):
             _test_oss_tpu_resources_tag,
             _test_pool_table_errors,
             _test_rbe_internal_test_gets_nothing,
+            _test_rbe_oss_gpu_test_gets_pool,
             _test_rbe_oss_network_tag_sets_docker_network,
             _test_rbe_oss_v5_4chip_test_gets_pool,
             _test_rbe_oss_v5_test_gets_pool,
