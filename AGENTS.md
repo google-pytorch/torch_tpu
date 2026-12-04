@@ -47,6 +47,27 @@ When creating a pull request:
 *   [Developer documentation](docs/developers/README.md): API design guidelines
     and developer tooling.
 
+## Write the Least Code That Works
+
+Every added line costs review time and maintenance, and agents routinely write
+several times more code than a task needs. Treat size as a cost:
+
+*   **Solve only the stated problem**: Add no options, flags, config structs,
+    modes, or extension points for hypothetical callers. Hardcode a value until
+    a second real caller needs it to vary.
+*   **Reuse before writing**: Search for an existing helper or upstream API
+    (PyTorch, JAX, Abseil, MLIR) before writing one, and extend an existing
+    function rather than adding a near-copy.
+*   **Trust internal invariants**: Validate inputs where they enter the system
+    (e.g. public APIs and ATen kernels). Don't re-check, log, or wrap errors for
+    conditions that callers or types already guarantee.
+*   **No pass-through indirection**: Inline a helper, wrapper, or class that
+    only forwards to other code. Keep a single-use abstraction when it makes the
+    code easier to read or maintain (e.g. it names a concept or hides a messy
+    detail).
+*   **Delete, don't keep**: Remove code that your change makes dead, and add no
+    compatibility shims for code that never shipped.
+
 ## Core Philosophy: High-Quality ML Framework
 
 *   **Performance + Clarity**: We are building a high-performance ML framework.
@@ -79,8 +100,6 @@ directory layout check). In addition, follow these conventions:
     [Small CLs](https://google.github.io/eng-practices/review/developer/small-cls.html),
     prefer small and focused pull requests that each solve one problem. When
     possible, split a large change into a series of pull requests.
-*   **Minimalism (No Speculative Bloat)**: Solve only what was asked with the
-    smallest clear diff. Reuse and extend existing code when possible.
 *   **Make Intent Clear (Comments & TODOs)**: Make the intent of non-obvious
     code clear. Whenever code or an omission might look suspicious or
     inconsistent to a reader (e.g., skipping a check, omitting an option that
