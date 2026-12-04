@@ -67,6 +67,10 @@ several times more code than a task needs. Treat size as a cost:
     detail).
 *   **Delete, don't keep**: Remove code that your change makes dead, and add no
     compatibility shims for code that never shipped.
+*   **Smaller wins ties**: Rules that ask for tests, checks, or comments ask for
+    what the change needs, never more. When unsure whether a test or comment is
+    needed, leave it out and mention it in your summary. Keep validation where
+    input enters the system.
 
 ## Core Philosophy: High-Quality ML Framework
 
@@ -75,9 +79,12 @@ several times more code than a task needs. Treat size as a cost:
     not sacrifice readability for micro-optimizations unless backed by
     benchmarks and documented clearly.
 *   **Rigorous Testing**: It is vital that **all ops are properly tested**.
-    Every new feature or optimization must include comprehensive tests (unit
-    tests and integration tests) to ensure correctness across edge cases. Use
-    test-driven development (TDD) for new features or behavior changes:
+    Every new feature or optimization must include tests (unit tests and
+    integration tests) for each behavior it adds, including the edge cases it
+    handles. Test each distinct behavior once: extend or parameterize an
+    existing test (e.g. over dtypes) instead of adding near-duplicates, and
+    don't test cases the code can't reach. Use test-driven development (TDD) for
+    new features or behavior changes:
     1.  Write a test that fails because the behavior doesn't exist yet.
     2.  Write the minimal code to make the test pass.
     3.  Refactor and optimize the code while keeping the test passing.
@@ -105,7 +112,9 @@ directory layout check). In addition, follow these conventions:
     inconsistent to a reader (e.g., skipping a check, omitting an option that
     similar call sites pass, or guarding a condition with subtle invariants),
     add a brief comment explaining why. If it is temporary and needs to change
-    later, add a `TODO` explaining what should change and what blocks it.
+    later, add a `TODO` explaining what should change and what blocks it. Don't
+    add comments or docstrings that restate what the code or its names already
+    say.
 *   **Format Before Pushing**: Run `nox -s format` before every push, and make
     sure `nox -s lint` passes.
 *   **Error Messages**: When adding or modifying user-facing or internal
