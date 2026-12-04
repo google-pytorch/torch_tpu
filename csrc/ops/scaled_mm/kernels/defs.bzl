@@ -97,7 +97,7 @@ def define_scaled_mm_kernel(
         outs = [header_name, source_name],
         cmd = if_oss(
             select({
-                "//shims/torch:use_cuda_torch": "set -e\n" + cmd_discovery + cmd_body,
+                "//shims/torch:use_any_cuda_torch": "set -e\n" + cmd_discovery + cmd_body,
                 "//shims/torch:use_local_torch": "set -e\n" + cmd_discovery + cmd_body,
                 "//conditions:default": "set -e\n" + cmd_body,
             }),

@@ -232,6 +232,7 @@ def test_no_rbe_is_decoupled_from_local(repo_bazelrc: ParsedBazelrc) -> None:
         "ci_cpu",
         "ci_tpu_v5",
         "ci_rbe_presubmit",
+        "ci_rbe_gpu_presubmit",
     ),
 )
 @pytest.mark.parametrize("command", ("build", "test"))

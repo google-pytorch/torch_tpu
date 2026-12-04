@@ -1,0 +1,12 @@
+# Pinned PyTorch nightly CUDA (cu132) wheel and its coupled cu13/triton runtime
+# deps for OSS GPU RBE tests (--config=cuda_nightly).
+# Last refreshed: 2026/11/30 from https://download.pytorch.org/whl/nightly/cu132.
+# PyTorch purges old nightly wheels periodically; to refresh, pick the latest
+# torch==<ver>+cu132 wheel from that index and update the 5 matching runtime
+# pins from its wheel METADATA (Requires-Dist).
+torch==2.16.0.dev20261130+cu132
+nvidia-cudnn-cu13==9.26.0.51
+nvidia-cusparselt-cu13==0.8.1
+nvidia-nccl-cu13==2.32.3
+nvidia-nvshmem-cu13==3.7.2
+triton==3.9.0+gitb7ddcf86

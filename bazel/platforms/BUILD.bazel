@@ -102,3 +102,17 @@ platform(
     parents = ["@ml_build_config_platform//:platform"],
     visibility = ["//visibility:public"],
 )
+
+# Sends build actions to the Linux x86 CPU pool in ml-oss-rbe-general. Single-GPU
+# tests set `test.Pool = "linux-l4-gpu-pool"` per target (see build_files/rbe.bzl).
+# Uses the standard `FirstCachedBuild` silo on the separate `ml-oss-rbe-general`
+# instance, keeping its cache isolated from `rbe-tpu-oss` and Kokoro wheel builds.
+platform(
+    name = "rbe_general_platform",
+    exec_properties = {
+        "Pool": "linux-x86-cpu-pool",
+        "cache-silo-key": "FirstCachedBuild",
+    },
+    parents = ["@ml_build_config_platform//:platform"],
+    visibility = ["//visibility:public"],
+)
