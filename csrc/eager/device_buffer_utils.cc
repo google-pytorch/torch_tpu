@@ -220,20 +220,18 @@ absl::Status DeferAndFuseDispatch(absl::Span<const DeviceBufferRef> results,
   const auto& device_buffer_list = results[0].device_buffer_list();
 
   if (MustApplyRepeatedOpsHeuristic()) {
-    if (!allow_materialization) {
-      // Keep the heuristic from splitting the sequence of ops that this op
-      // belongs to, until RunPostponedMaterialization() is called.
-      SuspendRepeatedOpsGraphBreaks(device_buffer_list);
-    }
+    // If materialization is not allowed, keep the heuristic from splitting the
+    // sequence of ops that this op belongs to, until
+    // RunPostponedMaterialization() is called.
+    const SuspendRepeatedOpGraphBreaks suspend =
+        allow_materialization ? SuspendRepeatedOpGraphBreaks::kUnchanged
+                              : SuspendRepeatedOpGraphBreaks::kSuspend;
     // Record the deferred op and detect any repetitions.
     // If a repetition is detected, materialize the current stream (unless the
     // heuristic's graph breaks are suspended on it).
-    if (RecordDeferredOpAndDetectRepetition(device_buffer_list)) {
-      // Start a background materialization of the current stream; don't
-      // wait for it to complete.
-      TT_RETURN_IF_ERROR(EagerlyExecuteCurrentStream(
-          MaterializationReason::kRepeatedOpDetection,
-          GetRepeatedOpsGraphSplitMode()));
+    if (RecordDeferredOpAndDetectRepetition(
+            device_buffer_list, GetRepeatedOpsGraphSplitMode(), suspend)) {
+      CheckCurrentStreamForReadyWork();
     }
   } else {
     RecordDeferredOpCreated(device_buffer_list);
@@ -293,13 +291,11 @@ absl::Status RunPostponedMaterialization() {
                                                /*must_materialize=*/{});
     case EagerMode::kDeferAndFuse: {
       const auto [device_index, stream_id] = GetCurrentDeviceStreamId();
-      if (ResumeRepeatedOpsGraphBreaks(device_index, stream_id)) {
+      if (ResumeRepeatedOpsGraphBreaks(device_index, stream_id,
+                                       GetRepeatedOpsGraphSplitMode())) {
         // Start a background materialization of the current stream; don't
         // wait for it to complete.
-        TT_RETURN_IF_ERROR(
-            EagerlyExecuteStream(device_index, stream_id,
-                                 MaterializationReason::kRepeatedOpDetection,
-                                 GetRepeatedOpsGraphSplitMode()));
+        CheckStreamForReadyWork(device_index, stream_id);
       }
       return absl::OkStatus();
     }
