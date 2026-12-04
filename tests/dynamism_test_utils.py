@@ -623,16 +623,12 @@ DYNAMISM_DENY_LISTS: DenyList = {
         # Queries static dim size (slice size -9223372036854775808). Aborts the
         # test process.
         "nn.functional.adaptive_max_pool2d": {EAGER, COMPILE},
-        # Fails to inline MLIR functions.
-        "nn.functional.avg_pool1d": {COMPILE},
         # PropagateBoundedDynamism fails MarkDynamic when pooling reduces a
         # bounded spatial dimension to size 1 (eager), and dynamic pad shape
         # exceeds TPU size limit (compile and compile_grad).
         "nn.functional.avg_pool3d": ALL_MODES,
         # Fails to inline MLIR functions on bounded inputs.
         "nn.functional.channel_shuffle": ALL_MODES,
-        # BuildMlirModule fails to inline MLIR functions on bounded inputs.
-        "nn.functional.conv2d": {COMPILE},
         # cross_entropy_loss queries a dynamic dim size, failing an MLIR
         # assertion that aborts the test process in builds with MLIR assertions
         # enabled (eager), and its backward fails to inline MLIR functions
@@ -670,20 +666,12 @@ DYNAMISM_DENY_LISTS: DenyList = {
         # sort backward lowers via scatter, which fails MLIR function inlining
         # on multi-dim bounded shapes.
         "sort": {COMPILE_GRAD},
-        # Fails to inline MLIR functions on bounded inputs.
-        "squeeze": {COMPILE, COMPILE_GRAD},
-        "squeeze_copy": {COMPILE, COMPILE_GRAD},
         # Lowers via sort with %iota, which lacks XLA dynamic_padder support.
         "topk": ALL_MODES,
         # Calls getNumElements() and static scale checks on bounded operands.
         # torch._scaled_mm_v2 aborts the test process.
         "torch._scaled_mm.rowwise": {EAGER, COMPILE},
         "torch._scaled_mm_v2": {EAGER, COMPILE},
-        # stablehlo.reshape allows at most one bounded dimension. This fails
-        # when dims 0 and 2 are both dynamic, which happens in compile mode
-        # because dims marked in earlier subtests stay dynamic.
-        # TODO: b/566327707 - Remove once marked dims no longer carry over.
-        "torch.ops.aten._safe_softmax.default": {COMPILE, COMPILE_GRAD},
         # View decomposition reshape reassociation fails on bounded dimensions.
         "unfold": ALL_MODES,
     },
@@ -703,17 +691,6 @@ DYNAMISM_DENY_LISTS: DenyList = {
         # TODO: b/566327914 - With dim 0 bounded, the result matches the
         # transposed golden output.
         "nn.functional.hardtanh": {EAGER},
-    },
-    # Fix MLIR function inlining in compiled as_strided
-    # view lowerings.
-    "compiled as_strided view lowering fails to inline MLIR functions": {
-        "max": {COMPILE_GRAD},
-        "min": {COMPILE_GRAD},
-        "permute": {COMPILE, COMPILE_GRAD},
-        "stack": {COMPILE, COMPILE_GRAD},
-        "transpose": {COMPILE, COMPILE_GRAD},
-        "unsqueeze": {COMPILE, COMPILE_GRAD},
-        "unsqueeze_copy": {COMPILE, COMPILE_GRAD},
     },
     # Only enforced on libtpu < 0.0.54 (see `supports_1byte_multi_dim_layout`).
     # TODO: b/449736443 - Remove once OSS requires libtpu >= 0.0.54.
@@ -742,8 +719,6 @@ DYNAMISM_DENY_LISTS: DenyList = {
         "logical_and": {COMPILE},
         "lt": {COMPILE},
         "masked_fill": {COMPILE, COMPILE_GRAD},
-        # COMPILE_GRAD is triaged under "compiled as_strided view lowering
-        # fails to inline MLIR functions".
         "max": {COMPILE},
         "min": {COMPILE},
         "native_dropout_backward": {COMPILE, COMPILE_GRAD},
@@ -751,6 +726,7 @@ DYNAMISM_DENY_LISTS: DenyList = {
         "neg": {COMPILE},
         "nn.functional.hardtanh": {COMPILE},
         "ones_like": {COMPILE},
+        "permute": {COMPILE},
         # OpInfo runs `x.clone().resize_(shape)` and compiles the
         # pre-graph-break `clone`.
         "resize_": {COMPILE},
@@ -770,9 +746,15 @@ DYNAMISM_DENY_LISTS: DenyList = {
         # failure".
         "split": {COMPILE},
         "split_with_sizes_copy": {COMPILE},
+        "squeeze": {COMPILE},
+        "squeeze_copy": {COMPILE},
+        "stack": {COMPILE},
+        "transpose": {COMPILE},
         "tril": {COMPILE},
         "triu": {COMPILE},
         "trunc": {COMPILE},
+        "unsqueeze": {COMPILE},
+        "unsqueeze_copy": {COMPILE},
         "where": {COMPILE, COMPILE_GRAD},
         "zero_": {COMPILE},
         "zeros_like": {COMPILE},
