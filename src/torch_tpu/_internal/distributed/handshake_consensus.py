@@ -768,6 +768,9 @@ class CollectiveHandshakeConsensus:
     # requests on a process group all make the same claim.
     if _mismatch_rule_applies(request_with_claims):
       responses[request.rank] = self._reject(request_with_claims)
+      # The arriving request got a rejection. R1 may now apply to the pending
+      # cluster parts that claim the same collectives as the arriving request.
+      responses.update(self._apply_mismatch_rule())
     else:
       self._pending.add_request_and_claimant(request_with_claims)
     responses.update(self._apply_rules())
@@ -812,7 +815,7 @@ class CollectiveHandshakeConsensus:
     return _RequestWithProcessGroupClaims(request, tuple(process_group_claims))
 
   def _apply_rules(self) -> dict[int, CollectiveHandshakeResponse]:
-    """Applies the rules to the pending requests until no other rules apply.
+    """Applies R2 and R3 to the pending requests until neither applies.
 
     Returns:
       The responses to the requests that are no longer pending, by rank.
@@ -820,24 +823,13 @@ class CollectiveHandshakeConsensus:
     responses: dict[int, CollectiveHandshakeResponse] = {}
     # The rules are applied in a loop, because a response can make a rule apply
     # to other pending requests:
-    # * a rejection moves its rank past collectives that they claim (R1)
     # * any response can settle the ranks that they wait for (R2)
     # * any response can leave them waiting for each other (R3)
     while True:
       # `or` is evaluated lazily, so only the first rule that applies gives
-      # responses in this iteration. The order of the rules:
-      # * R1 is tried before R3. A pending cluster part that waits for a request
-      #   that R1 rejects is not deadlocked, so R3 must only see the requests
-      #   that R1 leaves pending. This only changes responses for requests that
-      #   break the contract of `submit`.
-      # * R2 can be tried at any point. It never applies to a pending cluster
-      #   part that R1 or R3 applies to.
-      new_responses = self._apply_mismatch_rule()
-      if new_responses:
-        responses.update(new_responses)
-        continue
-      # R2 and R3 see the same pending requests, so they share the pending
-      # cluster parts.
+      # responses in this iteration. R2 never applies to a pending cluster part
+      # that R3 applies to. R2 and R3 see the same pending requests, so they
+      # share the pending cluster parts.
       pending_parts = self._pending.pending_parts()
       new_responses = self._apply_agreement_rule(
           pending_parts
