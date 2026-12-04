@@ -2242,6 +2242,7 @@ torch_tpu_py_test(
         "//src/torch_tpu/_internal/export",
         "//src/torch_tpu/_internal/pallas",
         "//src/torch_tpu/_internal/pallas:tpu_torch_pallas",  # build_cleaner: keep
+        "//src/torch_tpu/_internal/profiler:profiler_config",
         "//src/torch_tpu/_internal/sync",
         "//src/torch_tpu/_internal/utils:hardware",
         "//tests/distributed:distributed_utils",
@@ -2317,6 +2318,7 @@ torch_tpu_py_test(
         "//src/torch_tpu/_internal/export",
         "//src/torch_tpu/_internal/pallas",
         "//src/torch_tpu/_internal/pallas:tpu_torch_pallas",  # build_cleaner: keep
+        "//src/torch_tpu/_internal/profiler:profiler_config",
         "//src/torch_tpu/_internal/sync",
         "//src/torch_tpu/_internal/utils:hardware",
         "//tests/distributed:distributed_utils",

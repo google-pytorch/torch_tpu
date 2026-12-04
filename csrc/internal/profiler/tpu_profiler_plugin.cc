@@ -36,6 +36,7 @@
 #include <utility>
 #include <vector>
 
+#include "absl/algorithm/container.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/log/absl_log.h"
 #include "absl/log/log.h"
@@ -92,6 +93,7 @@ constexpr std::string_view kDeviceTracerLevel = "device_tracer_level";
 constexpr std::string_view kHostTracerLevel = "host_tracer_level";
 constexpr std::string_view kPythonTracerLevel = "python_tracer_level";
 constexpr std::string_view kRunDir = "run_dir";
+constexpr std::string_view kSessionId = "session_id";
 constexpr std::string_view kWorkerRank = "worker_rank";
 
 // Represents a parsed custom configuration option.
@@ -302,6 +304,51 @@ absl::Status ValidateAsciiConfig(const std::string_view custom_config) {
   return absl::OkStatus();
 }
 
+// Parses the value of the string option `key`. Values wrapped in double quotes
+// are stripped of the quotes and unescaped; unquoted values are returned
+// verbatim. Any other double quote must be escaped inside a quoted value, since
+// an unescaped one could make the value swallow the options that follow it.
+absl::StatusOr<std::string> ParseStringOptionValue(const std::string_view key,
+                                                   const std::string_view val) {
+  const bool quoted =
+      val.size() >= 2 && val.front() == '"' && val.back() == '"';
+  const std::string_view inner = quoted ? val.substr(1, val.size() - 2) : val;
+  bool escaped = false;
+  for (const char c : inner) {
+    if (escaped) {
+      escaped = false;
+    } else if (quoted && c == '\\') {
+      escaped = true;
+    } else if (c == '"') {
+      return TT_ERROR(error::kInvalidArgument)
+             << "expected the value of parameter " << key
+             << " to have no unescaped '\"' other than enclosing quotes, got '"
+             << val << "'";
+    }
+  }
+  if (quoted) {
+    return UnescapeString(inner);
+  }
+  return std::string(inner);
+}
+
+// Validates that `session_id` can be used as a single path component, so that
+// it cannot escape the `<run_dir>/plugins/profile/` directory.
+absl::Status ValidateSessionId(const std::string_view session_id) {
+  if (session_id.empty() || session_id == "." || session_id == ".." ||
+      absl::StrContains(session_id, '/') ||
+      absl::StrContains(session_id, '\\') ||
+      absl::c_any_of(session_id, [](const char c) {
+        return absl::ascii_iscntrl(static_cast<unsigned char>(c));
+      })) {
+    return TT_ERROR(error::kInvalidArgument)
+           << "expected session_id to be a non-empty single path component "
+              "without control characters, got '"
+           << session_id << "'";
+  }
+  return absl::OkStatus();
+}
+
 }  // namespace
 
 // Parses the custom configuration string from Kineto. Leading and trailing
@@ -309,7 +356,7 @@ absl::Status ValidateAsciiConfig(const std::string_view custom_config) {
 // expected to be a comma-separated list of key-value pairs, where keys and
 // values are separated by ':' (e.g., "host_tracer_level:3"). If a valid
 // "run_dir" is found, it is written to out_run_dir; all other valid profiler
-// options update the ProfileOptions object in place.
+// options (including "session_id") update the ProfileOptions object in place.
 absl::Status UpdateProfileOptions(std::string_view custom_config,
                                   tensorflow::ProfileOptions& opts,
                                   std::string& out_run_dir,
@@ -330,17 +377,14 @@ absl::Status UpdateProfileOptions(std::string_view custom_config,
       continue;
     }
     if (name == kWorkerRank) {
-      if (val.size() >= 2 && val.front() == '"' && val.back() == '"') {
-        // Strip outer quotes and unescape internal characters.
-        absl::StatusOr<std::string> unescaped =
-            UnescapeString(val.substr(1, val.size() - 2));
-        if (!unescaped.ok()) {
-          return unescaped.status();
-        }
-        out_worker_rank = *std::move(unescaped);
-      } else {
-        out_worker_rank = std::string(val);
-      }
+      TT_ASSIGN_OR_RETURN(out_worker_rank, ParseStringOptionValue(name, val));
+      continue;
+    }
+    if (name == kSessionId) {
+      TT_ASSIGN_OR_RETURN(std::string session_id,
+                          ParseStringOptionValue(name, val));
+      TT_RETURN_IF_ERROR(ValidateSessionId(session_id));
+      opts.set_session_id(std::move(session_id));
       continue;
     }
     TT_RETURN_IF_ERROR(UpdateProfileOption(opts, name, val));
@@ -385,9 +429,11 @@ namespace {
 
 // Helper to determine the output path for the XPlane file.
 // It follows the TensorBoard XProf convention used in TensorFlow/XLA to save
-// data under <run_dir>/plugins/profile/<timestamp>/<hostname>.xplane.pb.
-// The <timestamp> format is YYYY_MM_DD_HH_MM_SS in the local time zone,
-// matching XLA's behavior.
+// data under <run_dir>/plugins/profile/<session>/<hostname>.xplane.pb.
+// <session> is `session_id` if non-empty. Otherwise it is a timestamp in the
+// YYYY_MM_DD_HH_MM_SS format in the local time zone, matching XLA's behavior.
+// Multi-rank workloads should pass the same `session_id` on every rank, since
+// per-rank timestamps can differ and split the ranks into separate sessions.
 //
 // The base directory is determined in order of priority:
 // 1. TORCH_TPU_PROFILER_OUTPUT_DIR environment variable (if set and non-empty)
@@ -395,14 +441,16 @@ namespace {
 // 3. TMPDIR environment variable (if set).
 // 4. Default to "/tmp".
 absl::StatusOr<std::string> GetXPlaneOutputPath(
-    std::string_view run_dir, std::optional<std::string_view> worker_rank) {
+    std::string_view run_dir, std::optional<std::string_view> worker_rank,
+    const std::string_view session_id) {
   std::string base_dir = GetProfilerBaseOutputDir(run_dir);
 
-  absl::Time now = absl::Now();
   // Match %E4Y format used in
   // tensorflow/compiler/xla/tsl/profiler/rpc/client/save_profile.cc
-  std::string timestamp =
-      absl::FormatTime("%E4Y_%m_%d_%H_%M_%S", now, absl::LocalTimeZone());
+  const std::string session_dir_name =
+      !session_id.empty() ? std::string(session_id)
+                          : absl::FormatTime("%E4Y_%m_%d_%H_%M_%S", absl::Now(),
+                                             absl::LocalTimeZone());
 
   char hostname[1024];
   if (gethostname(hostname, sizeof(hostname)) != 0) {
@@ -411,7 +459,7 @@ absl::StatusOr<std::string> GetXPlaneOutputPath(
   hostname[sizeof(hostname) - 1] = '\0';
 
   std::string profile_dir =
-      tsl::io::JoinPath(base_dir, "plugins", "profile", timestamp);
+      tsl::io::JoinPath(base_dir, "plugins", "profile", session_dir_name);
 
   tsl::Env* env = tsl::Env::Default();
   absl::Status status = env->RecursivelyCreateDir(profile_dir);
@@ -552,8 +600,8 @@ void TpuKinetoProfilerSession::stop() {
             ? parsed_config_.run_dir
             : std::string(tsl::io::Dirname(activities_log_file_));
 
-    absl::StatusOr<std::string> resolved_path =
-        GetXPlaneOutputPath(run_dir, parsed_config_.worker_rank);
+    absl::StatusOr<std::string> resolved_path = GetXPlaneOutputPath(
+        run_dir, parsed_config_.worker_rank, parsed_config_.opts.session_id());
     if (!resolved_path.ok()) {
       errors_.push_back(absl::StrCat("Failed to get XPlane output path: ",
                                      resolved_path.status().ToString()));

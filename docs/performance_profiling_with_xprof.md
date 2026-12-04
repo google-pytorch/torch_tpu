@@ -57,6 +57,7 @@ device tracer levels as well as output directory structures.
 | `python_tracer_level` | `int`          | `0`     | Controls Python function tracing <br> level (0=off, 1=on). |
 | `run_dir`             | `pathlib.Path` | `None`  | Output directory where TPU hardware trace <br> files (`.xplane.pb`) are saved. |
 | `worker_rank`         | `str`          | `None`  | Worker rank appended as a suffix to the <br> XPlane filename (`<hostname>_<rank>.xplane.pb`). |
+| `session_id`          | `str`          | `None`  | Session directory name under <br> `<run_dir>/plugins/profile/` (defaults to a <br> timestamp). Pass the same value on every <br> rank to group multi-rank traces into one <br> session; reusing it overwrites earlier traces. |
 <!-- mdformat on -->
 
 ```python

@@ -67,7 +67,7 @@ csrc/internal/mosaic/kiln/core/kernel.cc: {total: 7, infeasible: 7}
 csrc/internal/mosaic/kiln/mlir/stablehlo_splice.cc: {total: 11, infeasible: 10}
 csrc/internal/mosaic/kiln_utils.cc: {total: 1, infeasible: 1}
 csrc/internal/profiler/profiler_api.cc: {total: 5, infeasible: 5}
-csrc/internal/profiler/tpu_profiler_plugin.cc: {total: 6, infeasible: 0}
+csrc/internal/profiler/tpu_profiler_plugin.cc: {total: 8, infeasible: 0}
 csrc/internal/sync/sync.cc: {total: 2, infeasible: 0}
 csrc/internal/sync/sync_py.cc: {total: 2, infeasible: 0}
 csrc/internal/testing.cc: {total: 3, infeasible: 0}

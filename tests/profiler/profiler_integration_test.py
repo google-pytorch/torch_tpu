@@ -1436,6 +1436,54 @@ class ProfilerIntegrationTest(seed_test_utils.RepeatableTest):
     with self.assertRaises(ValueError):
       TpuProfilerConfig(worker_rank="worker,1")
 
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="session_id",
+          session_id="shared_session",
+          expected_dir_name_regex=r"^shared_session$",
+      ),
+      dict(
+          testcase_name="no_session_id",
+          session_id=None,
+          expected_dir_name_regex=r"^\d{4}(_\d{2}){5}$",
+      ),
+  )
+  def test_tpu_profiler_config_session_id(
+      self, session_id, expected_dir_name_regex
+  ):
+    device = torch.device("tpu")
+    custom_run_dir = self.create_tempdir().full_path
+
+    _cleanup_profile_dir()
+
+    config = TpuProfilerConfig(
+        run_dir=pathlib.Path(custom_run_dir), session_id=session_id
+    )
+
+    with torch.profiler.profile(
+        activities=[
+            torch.profiler.ProfilerActivity.CPU,
+            torch.profiler.ProfilerActivity.TPU,  # type: ignore
+        ],
+        on_trace_ready=torch.profiler.tensorboard_trace_handler(custom_run_dir),
+        experimental_config=config,
+    ):
+      a = torch.ones((16, 16)).to(device)
+      b = torch.ones((16, 16)).to(device)
+      c = a @ b
+      tpu_sync.synchronize(c)
+
+    expected_profile_dir = pathlib.Path(custom_run_dir) / "plugins" / "profile"
+    session_dirs = list(expected_profile_dir.glob("*"))
+    self.assertLen(session_dirs, 1)
+
+    (session_dir,) = session_dirs
+    self.assertRegex(session_dir.name, expected_dir_name_regex)
+    self.assertNotEmpty(
+        list(session_dir.glob("*.xplane.pb")),
+        f"Should have a .xplane.pb file in {session_dir}",
+    )
+
 
 if __name__ == "__main__":
   absltest.main()

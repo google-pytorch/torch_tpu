@@ -21,11 +21,13 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
 #include "absl/status/status.h"
+#include "absl/status/status_matchers.h"
 #include "absl/strings/string_view.h"
 #include <kineto/ActivityType.h>
 #include <kineto/Config.h>
@@ -38,6 +40,11 @@
 namespace torch_tpu {
 
 namespace {
+
+using ::absl_testing::IsOk;
+using ::absl_testing::StatusIs;
+using ::testing::HasSubstr;
+using ::testing::IsEmpty;
 
 TEST(TpuProfilerPluginTest, BasicSanity) {
   TpuProfiler profiler;
@@ -385,6 +392,105 @@ TEST(TpuProfilerPluginTest, UpdateProfileOptionsWorkerRank) {
   EXPECT_TRUE(worker_rank.has_value());
   EXPECT_EQ(*worker_rank, "abc");
 }
+
+TEST(TpuProfilerPluginTest, UpdateProfileOptionsWorkerRankUnmatchedQuote) {
+  tensorflow::ProfileOptions opts;
+  std::string run_dir;
+  std::optional<std::string> worker_rank;
+  bool python_tracer_level_set = false;
+
+  EXPECT_THAT(UpdateProfileOptions(R"(worker_rank:"abc)", opts, run_dir,
+                                   worker_rank, python_tracer_level_set),
+              StatusIs(error::kInvalidArgument,
+                       "expected the value of parameter worker_rank to have "
+                       "no unescaped '\"' other than enclosing quotes, got "
+                       "'\"abc'"));
+  EXPECT_EQ(worker_rank, std::nullopt);
+}
+
+TEST(TpuProfilerPluginTest, UpdateProfileOptionsSessionId) {
+  tensorflow::ProfileOptions opts;
+  std::string run_dir;
+
+  EXPECT_THAT(UpdateProfileOptions(
+                  R"(device_tracer_level:3,session_id:"2026_09_28_06_00_00")",
+                  opts, run_dir),
+              IsOk());
+  EXPECT_EQ(opts.device_tracer_level(), 3);
+  EXPECT_EQ(opts.session_id(), "2026_09_28_06_00_00");
+  EXPECT_FALSE(opts.advanced_configuration().contains("session_id"));
+}
+
+TEST(TpuProfilerPluginTest, UpdateProfileOptionsSessionIdUnquoted) {
+  tensorflow::ProfileOptions opts;
+  std::string run_dir;
+
+  EXPECT_THAT(UpdateProfileOptions("session_id:my_run", opts, run_dir), IsOk());
+  EXPECT_EQ(opts.session_id(), "my_run");
+}
+
+TEST(TpuProfilerPluginTest, UpdateProfileOptionsSessionIdMissing) {
+  tensorflow::ProfileOptions opts;
+  std::string run_dir;
+
+  EXPECT_THAT(UpdateProfileOptions("device_tracer_level:1", opts, run_dir),
+              IsOk());
+  EXPECT_THAT(opts.session_id(), IsEmpty());
+}
+
+TEST(TpuProfilerPluginTest, UpdateProfileOptionsSessionIdEscapedQuotes) {
+  tensorflow::ProfileOptions opts;
+  std::string run_dir;
+
+  EXPECT_THAT(UpdateProfileOptions(R"(session_id:"a \"b\" c")", opts, run_dir),
+              IsOk());
+  EXPECT_EQ(opts.session_id(), R"(a "b" c)");
+}
+
+class UpdateProfileOptionsSessionIdUnescapedQuoteTest
+    : public testing::TestWithParam<std::string_view> {};
+
+TEST_P(UpdateProfileOptionsSessionIdUnescapedQuoteTest,
+       ReturnsInvalidArgument) {
+  tensorflow::ProfileOptions opts;
+  std::string run_dir;
+
+  EXPECT_THAT(UpdateProfileOptions(GetParam(), opts, run_dir),
+              StatusIs(error::kInvalidArgument,
+                       HasSubstr("expected the value of parameter session_id "
+                                 "to have no unescaped '\"' other than "
+                                 "enclosing quotes")));
+  EXPECT_THAT(opts.session_id(), IsEmpty());
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    TpuProfilerPluginTest, UpdateProfileOptionsSessionIdUnescapedQuoteTest,
+    testing::Values(R"(session_id:"my_run,device_tracer_level:0)",
+                    R"(session_id:")", R"(session_id:abc")",
+                    R"(session_id:"a" "b")",
+                    R"(session_id:"a"extra"b,device_tracer_level:0,")"));
+
+class UpdateProfileOptionsInvalidSessionIdTest
+    : public testing::TestWithParam<std::string_view> {};
+
+TEST_P(UpdateProfileOptionsInvalidSessionIdTest, ReturnsInvalidArgument) {
+  tensorflow::ProfileOptions opts;
+  std::string run_dir;
+
+  EXPECT_THAT(UpdateProfileOptions(GetParam(), opts, run_dir),
+              StatusIs(error::kInvalidArgument,
+                       HasSubstr("expected session_id to be a non-empty single "
+                                 "path component without control characters")));
+  EXPECT_THAT(opts.session_id(), IsEmpty());
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    TpuProfilerPluginTest, UpdateProfileOptionsInvalidSessionIdTest,
+    testing::Values(R"(session_id:"")", R"(session_id:".")",
+                    R"(session_id:"..")", R"(session_id:"a/b")",
+                    R"(session_id:"../escape")", R"(session_id:"a\\b")",
+                    "session_id:", "session_id:\"a\tb\"",
+                    std::string_view("session_id:\"..\0x\"", 17)));
 
 TEST(TpuProfilerPluginTest, SanitizeStatString) {
   EXPECT_EQ(SanitizeStatString("plain_stat_value"), "plain_stat_value");
