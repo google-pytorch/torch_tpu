@@ -59,6 +59,24 @@ absl::StatusOr<MlirOpResults<3>> BuildBatchNormBackward(
     std::optional<mlir::MlirOp> save_invstd_opt, bool training, double eps,
     std::array<bool, 3> output_mask, mlir::ElementType acc_dtype);
 
+// Builds the reductions over the batch that the gradients of training-mode
+// batch norm share, in `acc_dtype`: `sum(grad_out)` and
+// `sum(grad_out * (input - save_mean))`, of shape [C].
+absl::StatusOr<MlirOpResults<2>> BuildBatchNormBackwardTrainingReductions(
+    mlir::MlirOp grad_out, mlir::MlirOp input, mlir::MlirOp save_mean,
+    mlir::ElementType acc_dtype);
+
+// Like `BuildBatchNormBackward` with `training`, but reuses the reductions
+// built by `BuildBatchNormBackwardTrainingReductions` instead of building them.
+// With a zero-size batch, ignores them and returns zero parameter gradients.
+absl::StatusOr<MlirOpResults<3>> BuildBatchNormBackwardTrainingFromReductions(
+    mlir::MlirOp grad_out, mlir::MlirOp input,
+    std::optional<mlir::MlirOp> weight_opt,
+    std::optional<mlir::MlirOp> running_mean_opt,
+    std::optional<mlir::MlirOp> running_variance_opt, mlir::MlirOp save_mean,
+    mlir::MlirOp save_invstd, mlir::MlirOp grad_output_sum, mlir::MlirOp dot_p,
+    std::array<bool, 3> output_mask, mlir::ElementType acc_dtype);
+
 }  // namespace torch_tpu
 
 #endif  // TORCH_TPU_CSRC_OPS_NATIVE_BATCH_NORM_NATIVE_BATCH_NORM_H_

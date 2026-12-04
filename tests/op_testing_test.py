@@ -14,7 +14,8 @@
 
 """Unit tests for the op_testing framework."""
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
+import contextlib
 import dataclasses
 import gzip
 import hashlib
@@ -468,6 +469,336 @@ class OpTestingTest(op_testing.OpInfoTestBase):
       self.assertEqual(record["subtests_run"], 0)
       self.assertEqual(record["plans"], [])
       self.assertNotEmpty(record["skips"])
+
+  def test_dump_op_coverage_all_dtypes_excluded(self):
+    op = op_testing._get_op("abs")
+    all_dtypes = tuple(
+        dict.fromkeys((*op_testing.ALL_NUMERIC_DTYPES, *op.dtypes))
+    )
+    with (
+        tempfile.TemporaryDirectory() as tmpdir,
+        mock.patch.dict(
+            os.environ,
+            {"TEST_UNDECLARED_OUTPUTS_DIR": tmpdir, "TEST_SHARD_INDEX": "0"},
+        ),
+        mock.patch.object(op_testing, "_OP_COVERAGE", []),
+        flagsaver.flagsaver(dump_op_coverage=True),
+    ):
+      with self.assertRaises(  # ASSERT_RAISES_OK=Testing coverage skip path.
+          unittest.case.SkipTest
+      ):
+        self.do_test_op("abs", exclude_dtypes=all_dtypes)
+      op_testing.tear_down_test_module()
+      output_file = pathlib.Path(tmpdir) / "op_coverage00.jsonl"
+      self.assertTrue(output_file.exists())
+      record = json.loads(output_file.read_text().splitlines()[0])
+      self.assertEqual(record["op_name"], "abs")
+      self.assertEqual(record["mode"], "eager")
+      self.assertIn("All dtypes excluded", record["op_skip_reason"])
+      self.assertEqual(record["skip_categories"], {"all_dtypes_excluded": 1})
+      self.assertTrue(record["dtypes"]["float32"]["excluded"])
+
+  @contextlib.contextmanager
+  def _isolated_test_result(self) -> Iterator[unittest.TestResult]:
+    """Isolates subTest skips and failures into a fresh `TestResult`."""
+    dummy_result = unittest.TestResult()
+    orig_outcome = self._outcome
+    self._outcome = unittest.case._Outcome(dummy_result)  # pylint: disable=protected-access
+    try:
+      yield dummy_result
+    finally:
+      self._outcome = orig_outcome
+
+  def test_dump_op_coverage_records_dtype_outcomes(self):
+    sample_in = op_testing.OpInput(
+        FakeSample("s0", torch.tensor([1.0]), (), {})
+    )
+    ok_pair = (sample_in, op_testing.OpOutput(torch.tensor([1.0])))
+    err_pair = (sample_in, op_testing.OpOutput(RuntimeError("unsupported")))
+
+    def fake_pairs(op, dtype, variant, **kwargs):
+      del op, variant, kwargs
+      if dtype == torch.bool:
+        return [err_pair]
+      return [ok_pair]
+
+    def fake_run_on_tpu(
+        subtest_name, op, variant, dtype, *, golden_input, **kwargs
+    ):
+      del subtest_name, op, variant, kwargs
+      if dtype == torch.bool:
+        return RuntimeError("unsupported"), golden_input
+      if dtype == torch.float16:
+        return torch.tensor([999.0]), golden_input
+      return torch.tensor([1.0]), golden_input
+
+    self.set_accuracy_overrides(tpu_gpu_overrides={}, grad_gpu_overrides={})
+    with (
+        tempfile.TemporaryDirectory() as tmpdir,
+        mock.patch.dict(
+            os.environ,
+            {"TEST_UNDECLARED_OUTPUTS_DIR": tmpdir, "TEST_SHARD_INDEX": "0"},
+        ),
+        mock.patch.object(op_testing, "_OP_COVERAGE", []),
+        mock.patch.object(
+            self, "_get_golden_input_output_pairs", side_effect=fake_pairs
+        ),
+        # op_testing_test runs without libtpu, so torch.device("tpu") is
+        # unavailable; stub _run_on_tpu while exercising _sub_test() directly.
+        mock.patch.object(self, "_run_on_tpu", side_effect=fake_run_on_tpu),
+        flagsaver.flagsaver(dump_op_coverage=True),
+    ):
+      # Run do_test_op directly; isolate subTest failures via a dummy result so
+      # the outer test doesn't fail on the intentional float16 mismatch.
+      with self._isolated_test_result():
+        excluded = (
+            torch.complex64,
+            torch.float64,
+            torch.bfloat16,
+            torch.uint8,
+            torch.int8,
+            torch.int16,
+            torch.int32,
+            torch.int64,
+        )
+        self.do_test_op(
+            "abs",
+            exclude_dtypes=excluded,
+            exclude_inplace_dtypes=excluded,
+            check_out_variant=False,
+        )
+      op_testing.tear_down_test_module()
+      record = json.loads(
+          (pathlib.Path(tmpdir) / "op_coverage00.jsonl")
+          .read_text()
+          .splitlines()[0]
+      )
+      self.assertEqual(record["op_name"], "abs")
+      self.assertEqual(record["mode"], "eager")
+      self.assertEqual(record["subtests_passed"], 2)
+      self.assertEqual(record["subtests_failure_parity"], 2)
+      self.assertEqual(record["subtests_failed"], 2)
+      self.assertEqual(record["dtypes"]["float32"]["passed"], 2)
+      self.assertEqual(record["dtypes"]["bool"]["failure_parity"], 2)
+      self.assertEqual(record["dtypes"]["float16"]["failed"], 2)
+      self.assertTrue(record["dtypes"]["complex64"]["excluded"])
+      self.assertTrue(record["dtypes"]["complex64"]["excluded_inplace"])
+
+  def test_dump_op_coverage_out_cast_failure_does_not_fail_input_dtype(self):
+    self.set_accuracy_overrides(tpu_gpu_overrides={}, grad_gpu_overrides={})
+    # A fake float32 -> float64 out-cast golden that no correct abs() result
+    # matches, so that the out-cast subtest genuinely fails.
+    golden_data = op_testing.GoldenGpuData()
+    golden_data.add(
+        self._testMethodName,
+        op_testing.OpVariant.OUT,
+        torch.float32,
+        op_testing.OpInput(FakeSample("s0", torch.tensor([1.0]), (), {})),
+        op_testing.OpOutput(torch.tensor([999.0], dtype=torch.float64)),
+        out_dtype_override=torch.float64,
+    )
+    self._op_coverage = op_testing.OpCoverage(
+        test_name=self._testMethodName,
+        op_name="abs",
+        aten_name="abs",
+        mode="eager",
+    )
+    try:
+      with (
+          mock.patch.object(op_testing, "_GOLDEN_GPU_DATA", golden_data),
+          self._isolated_test_result() as dummy_result,
+      ):
+        self._test_torch_tpu_vs_golden(
+            op_testing._get_op("abs"),
+            torch.float32,
+            op_testing.OpVariant.OUT,
+            compute_grad=False,
+            use_compiled=False,
+            check_value=None,
+            check_dtype=True,
+            check_device=True,
+            check_op_failures=True,
+            skip_output_indices=(),
+            skip_if=None,
+            max_samples_per_op_dtype=1,
+            out_dtype_override=torch.float64,
+        )
+    finally:
+      coverage = self._op_coverage
+      self._op_coverage = None
+    self.assertLen(dummy_result.errors + dummy_result.failures, 1)
+    self.assertEqual(coverage.subtests_failed, 1)
+    self.assertEqual(coverage.dtypes["float32"].failed, 0)
+
+  def _run_unimplemented_abs_test(
+      self, *, dump_op_coverage: bool
+  ) -> tuple[unittest.TestResult, list[dict[str, Any]], bool]:
+    """Runs an @unimplemented_on_tpu abs test.
+
+    Args:
+      dump_op_coverage: The value of --dump_op_coverage for the run.
+
+    Returns:
+      The test result, the op coverage records of the run, and whether the
+      test method ran.
+    """
+    ran = []
+
+    # Defined locally so that the test loader doesn't collect it.
+    class UnimplementedAbsTest(op_testing.OpInfoTestBase):
+
+      @op_testing.unimplemented_on_tpu("abs is not implemented")
+      def test_abs(self):
+        ran.append(True)
+        self.do_test_op("abs", exclude_dtypes=(torch.complex64,))
+
+    start = len(op_testing._OP_COVERAGE)
+    self.addCleanup(op_testing._OP_COVERAGE.__delitem__, slice(start, None))
+    result = unittest.TestResult()
+    with flagsaver.flagsaver(dump_op_coverage=dump_op_coverage):
+      UnimplementedAbsTest("test_abs").run(result)
+    records = [r.to_json() for r in op_testing._OP_COVERAGE[start:]]
+    return result, records, bool(ran)
+
+  def test_dump_op_coverage_records_unimplemented_op(self):
+    result, records, ran = self._run_unimplemented_abs_test(
+        dump_op_coverage=True
+    )
+
+    self.assertTrue(ran)
+    self.assertEmpty(result.errors + result.failures)
+    self.assertEqual(
+        [reason for _, reason in result.skipped],
+        ["Unimplemented on TPU: abs is not implemented"],
+    )
+    self.assertLen(records, 1)
+    record = records[0]
+    self.assertEqual(record["test_name"], "test_abs")
+    self.assertEqual(record["op_name"], "abs")
+    self.assertEqual(record["mode"], "eager")
+    self.assertEqual(
+        record["op_skip_reason"], "Unimplemented on TPU: abs is not implemented"
+    )
+    self.assertEqual(record["skip_categories"], {"unimplemented_on_tpu": 1})
+    self.assertEqual(
+        (record["subtests_passed"], record["subtests_failed"]), (0, 0)
+    )
+    self.assertTrue(record["dtypes"]["complex64"]["excluded"])
+    self.assertFalse(record["dtypes"]["float32"]["excluded"])
+    self.assertEqual(record["dtypes"]["float32"]["passed"], 0)
+
+  def test_unimplemented_op_without_dump_op_coverage_skips_in_set_up(self):
+    result, records, ran = self._run_unimplemented_abs_test(
+        dump_op_coverage=False
+    )
+
+    self.assertFalse(ran)
+    self.assertEmpty(result.errors + result.failures)
+    self.assertEqual(
+        [reason for _, reason in result.skipped],
+        ["Unimplemented on TPU: abs is not implemented"],
+    )
+    self.assertEmpty(records)
+
+  def test_dump_op_coverage_compiled_deny_listed(self):
+    self.set_accuracy_overrides(tpu_gpu_overrides={}, grad_gpu_overrides={})
+    sample_in = op_testing.OpInput(
+        FakeSample("s0", torch.tensor([1.0]), (), {})
+    )
+    ok_pair = (sample_in, op_testing.OpOutput(torch.tensor([1.0])))
+    exclude = tuple(
+        d for d in op_testing.UNQUANTIZED_NUMERIC_DTYPES if d != torch.float32
+    )
+    tpu_device = types.SimpleNamespace(type="tpu")
+
+    def fake_run_on_tpu(
+        subtest_name, op, variant, dtype, *, golden_input, **kwargs
+    ):
+      del subtest_name, dtype, kwargs
+      self._compile(
+          op,
+          op,
+          variant,
+          tpu_device,
+          golden_input,
+          is_dynamic_test=False,
+      )
+      return torch.tensor([1.0]), golden_input
+
+    with (
+        tempfile.TemporaryDirectory() as tmpdir,
+        mock.patch.dict(
+            os.environ,
+            {"TEST_UNDECLARED_OUTPUTS_DIR": tmpdir, "TEST_SHARD_INDEX": "0"},
+        ),
+        mock.patch.object(op_testing, "_OP_COVERAGE", []),
+        mock.patch.object(
+            self, "_get_golden_input_output_pairs", return_value=[ok_pair]
+        ),
+        # op_testing_test runs without libtpu, so stub _run_on_tpu to reach
+        # _compile() with a mock tpu device.
+        mock.patch.object(self, "_run_on_tpu", side_effect=fake_run_on_tpu),
+        flagsaver.flagsaver(dump_op_coverage=True, use_compiled=True),
+    ):
+      with self._isolated_test_result():
+        self.do_test_op(
+            "randn", exclude_dtypes=exclude, check_out_variant=False
+        )
+      op_testing.tear_down_test_module()
+      record = json.loads(
+          (pathlib.Path(tmpdir) / "op_coverage00.jsonl")
+          .read_text()
+          .splitlines()[0]
+      )
+      self.assertEqual(record["op_name"], "randn")
+      self.assertEqual(record["mode"], "compiled")
+      self.assertEqual(record["subtests_passed"], 0)
+      self.assertGreater(record["subtests_skipped"], 0)
+      self.assertGreater(record["skip_categories"]["compiled_deny_listed"], 0)
+
+  def test_dump_op_coverage_writes_empty_shard_file(self):
+    with (
+        tempfile.TemporaryDirectory() as tmpdir,
+        mock.patch.dict(
+            os.environ,
+            {"TEST_UNDECLARED_OUTPUTS_DIR": tmpdir, "TEST_SHARD_INDEX": "0"},
+        ),
+        mock.patch.object(op_testing, "_OP_COVERAGE", []),
+        flagsaver.flagsaver(dump_op_coverage=True),
+    ):
+      op_testing.tear_down_test_module()
+      output_file = pathlib.Path(tmpdir) / "op_coverage00.jsonl"
+      self.assertTrue(output_file.exists())
+      self.assertEqual(output_file.read_text(), "")
+
+  def test_dump_op_coverage_check_grad_false_records_op_metadata(self):
+    with (
+        tempfile.TemporaryDirectory() as tmpdir,
+        mock.patch.dict(
+            os.environ,
+            {"TEST_UNDECLARED_OUTPUTS_DIR": tmpdir, "TEST_SHARD_INDEX": "0"},
+        ),
+        mock.patch.object(op_testing, "_OP_COVERAGE", []),
+        flagsaver.flagsaver(compute_grad=True, dump_op_coverage=True),
+    ):
+      with self.assertRaises(  # ASSERT_RAISES_OK=Testing coverage skip path.
+          unittest.case.SkipTest
+      ):
+        self.do_test_op("abs", check_grad=False)
+      op_testing.tear_down_test_module()
+      record = json.loads(
+          (pathlib.Path(tmpdir) / "op_coverage00.jsonl")
+          .read_text()
+          .splitlines()[0]
+      )
+      self.assertEqual(record["op_name"], "abs")
+      self.assertEqual(record["aten_name"], "abs")
+      self.assertEqual(record["mode"], "grad")
+      self.assertFalse(record["check_grad"])
+      self.assertTrue(record["supports_out"])
+      self.assertTrue(record["supports_inplace"])
+      self.assertIn("check_grad is False", record["op_skip_reason"])
+      self.assertEqual(record["skip_categories"], {"no_grad": 1})
 
   @parameterized.parameters(
       (256, 8),  # Aligned: M=256, K_log=8 (K=256)
