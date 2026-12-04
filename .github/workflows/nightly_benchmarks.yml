@@ -104,12 +104,16 @@ jobs:
       runner: "linux-x86-n4-16"
       # absltest rejects a TEST_RANDOMIZE_ORDERING_SEED that is not a positive
       # integer, so the run ID rather than the commit SHA seeds the test order.
+      # Scope both the 4-hourly schedule and autobisect dispatches (which set
+      # bisect_run_id in custom_metadata) to compiled-only cases so bisect
+      # steps match the compiled regression config and ignore unrelated eager
+      # failures.
       custom_env_vars: |
         TORCH_TPU_WHEEL=${{ needs.build_wheel.outputs.gcs_wheel_path }}
         TORCH_TPU_PYTHON_VERSION=3.12
         TORCH_TPU_BENCHMARK_ORDER_SEED=${{ needs.build_wheel.outputs.resolved_sha }}
         TEST_RANDOMIZE_ORDERING_SEED=${{ github.run_id }}
-        TESTBRIDGE_TEST_ONLY=${{ (github.event_name == 'schedule' && github.event.schedule != '0 0 * * *') && '*_compiled' || '' }}
+        TESTBRIDGE_TEST_ONLY=${{ ((github.event_name == 'schedule' && github.event.schedule != '0 0 * * *') || (github.event_name == 'workflow_dispatch' && fromJSON(inputs.custom_metadata || '{}').bisect_run_id)) && '*_compiled' || '' }}
 
   run_gpu_benchmarks:
     name: Run GPU baseline benchmarks
