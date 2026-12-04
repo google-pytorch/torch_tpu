@@ -35,6 +35,7 @@ Tests that don't belong in this file:
 """
 
 from collections.abc import Callable, Mapping, Sequence
+import importlib
 import itertools
 import re
 from typing import Any
@@ -48,6 +49,9 @@ from torch_tpu._internal.utils import utils
 from torch_tpu._internal.distributed import multiprocessing
 from tests import error_testing as et
 from tests import oss_utils  # pylint: disable=unused-import  # ruff: ignore[unused-import]
+
+if hasattr(torch.nn.functional, "linear_cross_entropy"):
+  importlib.import_module("torch.nn.modules.linear_cross_entropy")
 
 _TEST_MODE = et.TEST_MODE
 
@@ -30468,6 +30472,660 @@ class SparseCooAddSubErrorTest(et.ErrorTestBase):
           gpu="""value cannot be converted to type int8_t without overflow""",
       ):
         torch.sub(sp_i8_a, sp_i8_b, alpha=1000, out=out_i8)
+
+
+@unittest.skipUnless(
+    hasattr(torch.nn.functional, "linear_cross_entropy"),
+    "torch.nn.functional.linear_cross_entropy requires PyTorch >= 2.12.",
+)
+class LinearCrossEntropyErrorTest(et.ErrorTestBase):
+
+  def _make_valid_tensors(self, dtype: torch.dtype = torch.float32):
+    dev = et.device()
+    x = torch.randn((4, 5), dtype=dtype, device=dev)
+    w = torch.randn((3, 5), dtype=dtype, device=dev)
+    t = torch.tensor([0, 1, 2, 0], dtype=torch.int64, device=dev)
+    return x, w, t
+
+  def test_linear_cross_entropy_batch_chunked_device_mismatch(self):
+    x, _, t = self._make_valid_tensors()
+    w_cpu = torch.randn((3, 5), dtype=torch.float32, device="cpu")
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""linear_cross_entropy_batch_chunked(): expected tensor to be on tpu, got cpu""",
+        gpu="""Expected all tensors to be on the same device, but got mat2 is on cpu, different from other tensors on cuda:0 (when checking argument in method wrapper_CUDA_mm_out_out)""",
+    ):
+      torch.ops.torch_nn._linear_cross_entropy_batch_chunked(
+          x,
+          w_cpu,
+          t,
+          None,
+          None,
+          "mean",
+          -100,
+          0.0,
+          2,
+          "compact",
+          torch.float32,
+          False,
+          False,
+          False,
+          False,
+      )
+
+  def test_linear_cross_entropy_batch_chunked_non_floating_input(self):
+    dev = et.device()
+    x = torch.ones((4, 5), dtype=torch.int32, device=dev)
+    w = torch.ones((3, 5), dtype=torch.int32, device=dev)
+    t = torch.tensor([0, 1, 2, 0], dtype=torch.int64, device=dev)
+    err_type = RuntimeError if et.is_on_tpu() else NotImplementedError
+    with et.assert_raises_message(
+        err_type,
+        tpu="""linear_cross_entropy_batch_chunked(): expected input to have floating point dtype, got int32""",
+        gpu=""""addmm_cuda" not implemented for 'Int'""",
+    ):
+      torch.ops.torch_nn._linear_cross_entropy_batch_chunked(
+          x,
+          w,
+          t,
+          None,
+          None,
+          "mean",
+          -100,
+          0.0,
+          2,
+          "compact",
+          torch.int32,
+          False,
+          False,
+          False,
+          False,
+      )
+
+  @parameterized.named_parameters(
+      (
+          "float8_e4m3fn",
+          torch.float8_e4m3fn,
+          "float8_e4m3fn",
+          "Float8_e4m3fn",
+          "addmm_cuda",
+      ),
+      (
+          "float8_e5m2",
+          torch.float8_e5m2,
+          "float8_e5m2",
+          "Float8_e5m2",
+          "addmm_cuda",
+      ),
+      (
+          "float4_e2m1fn_x2",
+          torch.float4_e2m1fn_x2,
+          "float4_e2m1fn_x2",
+          "Float4_e2m1fn_x2",
+          "fill_cuda",
+      ),
+  )
+  def test_linear_cross_entropy_batch_chunked_low_precision_float(
+      self, dtype: torch.dtype, tpu_dtype: str, gpu_dtype: str, gpu_op: str
+  ):
+    dev = et.device()
+    x = torch.empty((4, 6), dtype=dtype, device=dev)
+    w = torch.empty((3, 6), dtype=dtype, device=dev)
+    t = torch.tensor([0, 1, 2, 0], dtype=torch.int64, device=dev)
+    with et.assert_raises_message(
+        NotImplementedError,
+        tpu=f"""linear_cross_entropy_batch_chunked(): not implemented for {tpu_dtype}""",
+        gpu=f""""{gpu_op}" not implemented for '{gpu_dtype}'""",
+    ):
+      torch.ops.torch_nn._linear_cross_entropy_batch_chunked(
+          x,
+          w,
+          t,
+          None,
+          None,
+          "mean",
+          -100,
+          0.0,
+          2,
+          "compact",
+          dtype,
+          False,
+          False,
+          False,
+          False,
+      )
+
+  def test_linear_cross_entropy_batch_chunked_linear_weight_dtype_mismatch(
+      self,
+  ):
+    x, _, t = self._make_valid_tensors(torch.float32)
+    w_bf16 = torch.randn((3, 5), dtype=torch.bfloat16, device=et.device())
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""linear_cross_entropy_batch_chunked(): expected linear_weight dtype to match input dtype float32, got bfloat16""",
+        gpu="""expected mat1 and mat2 to have the same dtype, but got: float != c10::BFloat16""",
+    ):
+      torch.ops.torch_nn._linear_cross_entropy_batch_chunked(
+          x,
+          w_bf16,
+          t,
+          None,
+          None,
+          "mean",
+          -100,
+          0.0,
+          2,
+          "compact",
+          torch.float32,
+          False,
+          False,
+          False,
+          False,
+      )
+
+  @parameterized.named_parameters(
+      ("fp32_to_fp64", torch.float32, torch.float64, "float32", "float64"),
+      ("bf16_to_fp64", torch.bfloat16, torch.float64, "bfloat16", "float64"),
+      ("fp32_to_fp16", torch.float32, torch.float16, "float32", "float16"),
+  )
+  def test_linear_cross_entropy_batch_chunked_incompatible_acc_dtype(
+      self,
+      in_dtype: torch.dtype,
+      acc_dtype: torch.dtype,
+      in_str: str,
+      acc_str: str,
+  ):
+    x, w, t = self._make_valid_tensors(in_dtype)
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu=f"""linear_cross_entropy_batch_chunked(): expected acc_dtype to match input dtype {in_str} (or float32 for float16/bfloat16 input), got {acc_str}""",
+        gpu=f"""linear_cross_entropy supports float32 acc_dtype with float16/bfloat16 inputs, but got {acc_dtype} acc_dtype and {in_dtype} inputs.""",
+    ):
+      torch.ops.torch_nn._linear_cross_entropy_batch_chunked(
+          x,
+          w,
+          t,
+          None,
+          None,
+          "mean",
+          -100,
+          0.0,
+          2,
+          "compact",
+          acc_dtype,
+          False,
+          False,
+          False,
+          False,
+      )
+
+  @parameterized.named_parameters(
+      (
+          "int32_index_target",
+          (4,),
+          torch.int32,
+          "int32",
+          (
+              "linear_cross_entropy: target dtype must be torch.int64, got"
+              " torch.int32."
+          ),
+      ),
+      (
+          "fp16_prob_target_mismatch",
+          (4, 3),
+          torch.float16,
+          "float16",
+          (
+              "linear_cross_entropy: probability target dtype must match input"
+              " dtype torch.float32, got torch.float16."
+          ),
+      ),
+  )
+  def test_linear_cross_entropy_batch_chunked_invalid_target_dtype(
+      self,
+      target_shape: tuple[int, ...],
+      target_dtype: torch.dtype,
+      tpu_dtype_str: str,
+      gpu_msg: str,
+  ):
+    x, w, _ = self._make_valid_tensors(torch.float32)
+    t_bad = torch.zeros(target_shape, dtype=target_dtype, device=et.device())
+    err_type = TypeError if et.is_on_gpu() else RuntimeError
+    with et.assert_raises_message(
+        err_type,
+        tpu=f"""linear_cross_entropy_batch_chunked(): expected target dtype to be int64 or float32, got {tpu_dtype_str}""",
+        gpu=gpu_msg,
+    ):
+      torch.ops.torch_nn._linear_cross_entropy_batch_chunked(
+          x,
+          w,
+          t_bad,
+          None,
+          None,
+          "mean",
+          -100,
+          0.0,
+          2,
+          "compact",
+          torch.float32,
+          False,
+          False,
+          False,
+          False,
+      )
+
+  def test_linear_cross_entropy_batch_chunked_invalid_reduction(self):
+    x, w, t = self._make_valid_tensors()
+    err_type = NotImplementedError if et.is_on_gpu() else RuntimeError
+    with et.assert_raises_message(
+        err_type,
+        tpu="""linear_cross_entropy_batch_chunked(): expected reduction to be 'mean' or 'sum', got 'invalid'""",
+        gpu="""linear_cross_entropy does not support reduction='invalid'""",
+    ):
+      torch.ops.torch_nn._linear_cross_entropy_batch_chunked(
+          x,
+          w,
+          t,
+          None,
+          None,
+          "invalid",
+          -100,
+          0.0,
+          2,
+          "compact",
+          torch.float32,
+          False,
+          False,
+          False,
+          False,
+      )
+
+  def test_linear_cross_entropy_batch_chunked_label_smoothing_unsupported(self):
+    x, w, t = self._make_valid_tensors()
+    with et.assert_raises_message(
+        NotImplementedError,
+        tpu="""linear_cross_entropy_batch_chunked(): expected label_smoothing to be 0.0, got 0.1""",
+        gpu="""linear_cross_entropy does not support label smoothing""",
+    ):
+      torch.ops.torch_nn._linear_cross_entropy_batch_chunked(
+          x,
+          w,
+          t,
+          None,
+          None,
+          "mean",
+          -100,
+          0.1,
+          2,
+          "compact",
+          torch.float32,
+          False,
+          False,
+          False,
+          False,
+      )
+
+  @parameterized.named_parameters(
+      ("zero", 0, ValueError, "range() arg 3 must not be zero"),
+      (
+          "negative",
+          -2,
+          RuntimeError,
+          "Trying to create tensor with negative dimension -2: [-2, 3]",
+      ),
+  )
+  def test_linear_cross_entropy_batch_chunked_invalid_batch_chunk_size(
+      self, chunk_size: int, gpu_err_type: type[Exception], gpu_msg: str
+  ):
+    x, w, t = self._make_valid_tensors()
+    err_type = gpu_err_type if et.is_on_gpu() else RuntimeError
+    with et.assert_raises_message(
+        err_type,
+        tpu=f"""linear_cross_entropy_batch_chunked(): expected batch_chunk_size >= 1, got {chunk_size}""",
+        gpu=gpu_msg,
+    ):
+      torch.ops.torch_nn._linear_cross_entropy_batch_chunked(
+          x,
+          w,
+          t,
+          None,
+          None,
+          "mean",
+          -100,
+          0.0,
+          chunk_size,
+          "compact",
+          torch.float32,
+          False,
+          False,
+          False,
+          False,
+      )
+
+  def test_linear_cross_entropy_batch_chunked_no_reduction_invalid_chunk_size(
+      self,
+  ):
+    x, w, t = self._make_valid_tensors()
+    err_type = ValueError if et.is_on_gpu() else RuntimeError
+    with et.assert_raises_message(
+        err_type,
+        tpu="""linear_cross_entropy_batch_chunked_no_reduction(): expected batch_chunk_size >= 1, got 0""",
+        gpu="""range() arg 3 must not be zero""",
+    ):
+      torch.ops.torch_nn._linear_cross_entropy_batch_chunked_no_reduction(
+          x, w, t, None, None, -100, 0, "compact", torch.float32
+      )
+
+  def test_linear_cross_entropy_batch_chunked_unresolved_acc_policy(self):
+    x, w, t = self._make_valid_tensors()
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""linear_cross_entropy_batch_chunked(): expected acc_policy to be 'compact' or 'accurate', got 'auto'""",
+        gpu="""unresolved acc_policy='auto' or acc_dtype=torch.float32; use F.linear_cross_entropy.""",
+    ):
+      torch.ops.torch_nn._linear_cross_entropy_batch_chunked(
+          x,
+          w,
+          t,
+          None,
+          None,
+          "mean",
+          -100,
+          0.0,
+          2,
+          "auto",
+          torch.float32,
+          False,
+          False,
+          False,
+          False,
+      )
+
+  @parameterized.named_parameters(
+      (
+          "input_3d",
+          (2, 2, 5),
+          (3, 5),
+          (
+              "linear_cross_entropy_batch_chunked(): expected input to be 2D,"
+              " got 3D"
+          ),
+          "too many values to unpack (expected 2)",
+      ),
+      (
+          "linear_weight_1d",
+          (4, 5),
+          (5,),
+          (
+              "linear_cross_entropy_batch_chunked(): expected linear_weight to"
+              " be 2D, got 1D"
+          ),
+          "not enough values to unpack (expected 2, got 1)",
+      ),
+  )
+  def test_linear_cross_entropy_batch_chunked_non_2d_input_or_weight(
+      self,
+      input_shape: tuple[int, ...],
+      weight_shape: tuple[int, ...],
+      tpu_msg: str,
+      gpu_msg: str,
+  ):
+    dev = et.device()
+    x = torch.randn(input_shape, dtype=torch.float32, device=dev)
+    w = torch.randn(weight_shape, dtype=torch.float32, device=dev)
+    t = torch.tensor([0, 1, 2, 0], dtype=torch.int64, device=dev)
+    err_type = ValueError if et.is_on_gpu() else RuntimeError
+    with et.assert_raises_message(
+        err_type,
+        tpu=tpu_msg,
+        gpu=gpu_msg,
+    ):
+      torch.ops.torch_nn._linear_cross_entropy_batch_chunked(
+          x,
+          w,
+          t,
+          None,
+          None,
+          "mean",
+          -100,
+          0.0,
+          2,
+          "compact",
+          torch.float32,
+          False,
+          False,
+          False,
+          False,
+      )
+
+  def test_linear_cross_entropy_batch_chunked_in_features_mismatch(self):
+    dev = et.device()
+    x = torch.randn((4, 5), dtype=torch.float32, device=dev)
+    w = torch.randn((3, 6), dtype=torch.float32, device=dev)
+    t = torch.tensor([0, 1, 2, 0], dtype=torch.int64, device=dev)
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""linear_cross_entropy_batch_chunked(): expected input and linear_weight to have equal last dimension, got 5 and 6""",
+        gpu="""mm: mat1 and mat2 shapes cannot be multiplied (2x5 and 6x3)""",
+    ):
+      torch.ops.torch_nn._linear_cross_entropy_batch_chunked(
+          x,
+          w,
+          t,
+          None,
+          None,
+          "mean",
+          -100,
+          0.0,
+          2,
+          "compact",
+          torch.float32,
+          False,
+          False,
+          False,
+          False,
+      )
+
+  def test_linear_cross_entropy_batch_chunked_zero_classes_nonempty_batch(self):
+    dev = et.device()
+    x = torch.randn((4, 5), dtype=torch.float32, device=dev)
+    w = torch.empty((0, 5), dtype=torch.float32, device=dev)
+    t = torch.full((4,), -100, dtype=torch.int64, device=dev)
+    with et.assert_raises_message(
+        IndexError,
+        tpu="""linear_cross_entropy_batch_chunked(): expected non-zero class dimension when batch size > 0, got 0""",
+        gpu="""amax(): Expected reduction dim 1 to have non-zero size.""",
+    ):
+      torch.ops.torch_nn._linear_cross_entropy_batch_chunked(
+          x,
+          w,
+          t,
+          None,
+          None,
+          "mean",
+          -100,
+          0.0,
+          2,
+          "compact",
+          torch.float32,
+          False,
+          False,
+          False,
+          False,
+      )
+
+  @parameterized.named_parameters(
+      (
+          "index_2d",
+          (4, 2),
+          torch.int64,
+          (
+              "linear_cross_entropy_batch_chunked(): expected target to be 1D"
+              " for class indices, got 2D"
+          ),
+          (
+              "Index tensor must have the same number of dimensions as input"
+              " tensor"
+          ),
+      ),
+      (
+          "index_wrong_length",
+          (2,),
+          torch.int64,
+          (
+              "linear_cross_entropy_batch_chunked(): expected target shape [4],"
+              " got [2]"
+          ),
+          "start (0) + length (4) exceeds dimension size (2).",
+      ),
+      (
+          "prob_wrong_shape",
+          (4, 5),
+          torch.float32,
+          (
+              "linear_cross_entropy_batch_chunked(): expected probability"
+              " target shape [4, 3], got [4, 5]"
+          ),
+          (
+              "linear_cross_entropy: probability target shape must be (4, 3),"
+              " got (4, 5)."
+          ),
+      ),
+      (
+          "prob_wrong_rank",
+          (3,),
+          torch.float32,
+          (
+              "linear_cross_entropy_batch_chunked(): expected probability"
+              " target shape [4, 3], got [3]"
+          ),
+          (
+              "linear_cross_entropy: probability target shape must be (4, 3),"
+              " got (3,)."
+          ),
+      ),
+  )
+  def test_linear_cross_entropy_batch_chunked_invalid_target_shape(
+      self,
+      target_shape: tuple[int, ...],
+      target_dtype: torch.dtype,
+      tpu_msg: str,
+      gpu_msg: str,
+  ):
+    x, w, _ = self._make_valid_tensors()
+    t_bad = torch.zeros(target_shape, dtype=target_dtype, device=et.device())
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu=tpu_msg,
+        gpu=gpu_msg,
+    ):
+      torch.ops.torch_nn._linear_cross_entropy_batch_chunked(
+          x,
+          w,
+          t_bad,
+          None,
+          None,
+          "mean",
+          -100,
+          0.0,
+          4,
+          "compact",
+          torch.float32,
+          False,
+          False,
+          False,
+          False,
+      )
+
+  def test_linear_cross_entropy_batch_chunked_invalid_linear_bias_shape(self):
+    x, w, t = self._make_valid_tensors()
+    bad_bias = torch.zeros((5,), dtype=torch.float32, device=et.device())
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""linear_cross_entropy_batch_chunked(): expected linear_bias shape [3], got [5]""",
+        gpu="""linear_cross_entropy: expected linear_bias shape (3,), got (5,).""",
+    ):
+      torch.ops.torch_nn._linear_cross_entropy_batch_chunked(
+          x,
+          w,
+          t,
+          bad_bias,
+          None,
+          "mean",
+          -100,
+          0.0,
+          2,
+          "compact",
+          torch.float32,
+          False,
+          False,
+          False,
+          False,
+      )
+
+  def test_linear_cross_entropy_batch_chunked_invalid_weight_shape(self):
+    dev = et.device()
+    x, w, _ = self._make_valid_tensors()
+    prob_target = torch.full((4, 3), 1.0 / 3.0, dtype=torch.float32, device=dev)
+    bad_weight = torch.ones((5,), dtype=torch.float32, device=dev)
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""linear_cross_entropy_batch_chunked(): expected weight shape [3], got [5]""",
+        gpu="""The size of tensor a (3) must match the size of tensor b (5) at non-singleton dimension 1""",
+    ):
+      torch.ops.torch_nn._linear_cross_entropy_batch_chunked(
+          x,
+          w,
+          prob_target,
+          None,
+          bad_weight,
+          "mean",
+          -100,
+          0.0,
+          2,
+          "compact",
+          torch.float32,
+          False,
+          False,
+          False,
+          False,
+      )
+
+  def test_linear_cross_entropy_no_reduction_prob_target_requires_grad(self):
+    dev = et.device()
+    x = torch.randn((4, 5), dtype=torch.float32, device=dev, requires_grad=True)
+    w = torch.randn((3, 5), dtype=torch.float32, device=dev, requires_grad=True)
+    prob_target = torch.full(
+        (4, 3), 1.0 / 3.0, dtype=torch.float32, device=dev, requires_grad=True
+    )
+    loss = torch.ops.torch_nn._linear_cross_entropy_batch_chunked_no_reduction(
+        x, w, prob_target, None, None, -100, 2, "compact", torch.float32
+    )
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""linear_cross_entropy_batch_chunked_no_reduction(): target gradient is not supported in chunked linear_cross_entropy""",
+        gpu="""linear_cross_entropy chunked op: gradients w.r.t. a probability target are not supported on the chunked path; use options=None.""",
+    ):
+      loss.sum().backward()
+
+  def test_linear_cross_entropy_retain_graph_default_double_backward(self):
+    dev = et.device()
+    x = torch.randn((4, 5), dtype=torch.float32, device=dev, requires_grad=True)
+    w = torch.randn((3, 5), dtype=torch.float32, device=dev, requires_grad=True)
+    t = torch.tensor([0, 1, 2, 0], dtype=torch.int64, device=dev)
+    options = torch.nn.LinearCrossEntropyOptions(
+        batch_chunk_size=2, allow_retain_graph=False
+    )
+    loss = torch.nn.functional.linear_cross_entropy(
+        x, w, t, reduction="mean", options=options
+    )
+    loss.backward(retain_graph=True)
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""linear_cross_entropy chunked backward called twice; retain_graph=True / double backward are not supported.""",
+        gpu="""linear_cross_entropy chunked backward called twice; retain_graph=True / double backward are not supported.""",
+    ):
+      loss.backward(retain_graph=True)
 
 
 if __name__ == "__main__":

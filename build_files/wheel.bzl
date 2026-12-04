@@ -44,6 +44,7 @@ WHEEL_PY_TARGETS = [
     "//src/torch_tpu/_internal/dynamism",
     "//src/torch_tpu/_internal/execution_mode",
     "//src/torch_tpu/_internal/export",
+    "//src/torch_tpu/_internal/linear_cross_entropy",
     "//src/torch_tpu/_internal/ops",
     "//src/torch_tpu/_internal/ops/scaled_grouped_mm",
     "//src/torch_tpu/_internal/ops/scaled_grouped_mm/kernels",

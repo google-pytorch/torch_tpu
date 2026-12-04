@@ -530,6 +530,8 @@ enum class OpName {
   kLinalgVectorNormOut,
   kLinear,
   kLinearBackward,
+  kLinearCrossEntropyBatchChunked,
+  kLinearCrossEntropyBatchChunkedNoReduction,
   kLinearOut,
   kLinspaceOut,
   kLocalScalarDense,
@@ -848,6 +850,7 @@ enum class OpName {
   kTpuGruInput,
   kTpuGruInputBackward,
   kTpuGruInputForwardCached,
+  kTpuLinearCrossEntropyBatchChunkedNoReductionBackward,
   kTpuLstmInput,
   kTpuLstmInputBackward,
   kTpuLstmInputForwardCached,
@@ -1934,6 +1937,10 @@ ToString(  // NOLINT(google-readability-function-size)
       return "linear";
     case OpName::kLinearBackward:
       return "linear_backward";
+    case OpName::kLinearCrossEntropyBatchChunked:
+      return "_linear_cross_entropy_batch_chunked";
+    case OpName::kLinearCrossEntropyBatchChunkedNoReduction:
+      return "_linear_cross_entropy_batch_chunked_no_reduction";
     case OpName::kLinearOut:
       return "linear.out";
     case OpName::kLinspaceOut:
@@ -2574,6 +2581,8 @@ ToString(  // NOLINT(google-readability-function-size)
       return "_gru_input_backward";
     case OpName::kTpuGruInputForwardCached:
       return "_gru_input_forward_cached";
+    case OpName::kTpuLinearCrossEntropyBatchChunkedNoReductionBackward:
+      return "_linear_cross_entropy_batch_chunked_no_reduction_backward";
     case OpName::kTpuLstmInput:
       return "_lstm_input";
     case OpName::kTpuLstmInputBackward:

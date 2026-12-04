@@ -985,6 +985,102 @@ class OpTestingTest(op_testing.OpInfoTestBase):
 
     self.assertEqual(ran, ["test_hopper_tagged"])
 
+  def test_min_torch_version_tags_in_place_and_skips_older_torch(self):
+    ran: list[tuple[str, op_testing.TestMode]] = []
+
+    class VersionTaggedTest(op_testing.OpInfoTestBase):
+
+      @op_testing.min_torch_version((2, 12))
+      def test_requires_2_12(self):
+        ran.append((self._testMethodName, op_testing._TEST_MODE.value))
+
+    self.assertEqual(
+        getattr(
+            VersionTaggedTest.test_requires_2_12,
+            op_testing._MIN_TORCH_VERSION_ATTR,
+            None,
+        ),
+        (2, 12),
+    )
+    with self.assertRaises(  # ASSERT_RAISES_OK=Testing framework decorator error.
+        ValueError
+    ):
+      op_testing.min_torch_version(())
+
+    for mode in (
+        op_testing.TestMode.TORCH_TPU_VS_GPU,
+        op_testing.TestMode.DUMP_DTYPE_EXCLUSIONS,
+        op_testing.TestMode.GEN_GPU_GOLDEN,
+    ):
+      with (
+          flagsaver.flagsaver(test_mode=mode),
+          mock.patch.object(
+              op_testing.utils,
+              "get_torch_version",
+              autospec=True,
+              return_value=(2, 11, 0),
+          ),
+      ):
+        result = unittest.TestResult()
+        VersionTaggedTest("test_requires_2_12").run(result)
+        self.assertEmpty(result.errors)
+        self.assertEmpty(result.failures)
+        self.assertLen(result.skipped, 1)
+
+    self.assertEmpty(ran)
+
+    with (
+        flagsaver.flagsaver(
+            test_mode=op_testing.TestMode.DUMP_DTYPE_EXCLUSIONS
+        ),
+        mock.patch.object(
+            op_testing.utils,
+            "get_torch_version",
+            autospec=True,
+            return_value=(2, 12, 0),
+        ),
+    ):
+      result = unittest.TestResult()
+      VersionTaggedTest("test_requires_2_12").run(result)
+      self.assertEmpty(result.errors)
+      self.assertEmpty(result.failures)
+      self.assertEmpty(result.skipped)
+
+    self.assertEqual(
+        ran, [("test_requires_2_12", op_testing.TestMode.DUMP_DTYPE_EXCLUSIONS)]
+    )
+
+  def test_all_known_ops_tolerates_min_torch_version_on_older_torch(self):
+    ops_without_lce = tuple(
+        op
+        for op in op_testing._KNOWN_OPS
+        if op.name != "nn.functional.linear_cross_entropy"
+    )
+    with (
+        mock.patch.object(op_testing, "_KNOWN_OPS", ops_without_lce),
+        mock.patch.object(
+            oss_utils, "is_oss", autospec=True, return_value=True
+        ),
+    ):
+      with mock.patch.object(
+          test_utils,
+          "get_torch_version",
+          autospec=True,
+          return_value=(2, 11, 0),
+      ):
+        self.test_all_known_ops_have_test_in_ops_test()
+
+      with mock.patch.object(
+          test_utils,
+          "get_torch_version",
+          autospec=True,
+          return_value=(2, 12, 0),
+      ):
+        with self.assertRaisesRegex(  # ASSERT_RAISES_OK=Testing framework op resolution check.
+            ValueError, "Unknown op: nn.functional.linear_cross_entropy"
+        ):
+          self.test_all_known_ops_have_test_in_ops_test()
+
   def test_golden_partition_is_disjoint_complete_over_ops_test(self):
     all_names = op_testing._sorted_test_case_names(ops_test.TestOps)
     total_shards = 50
@@ -1667,6 +1763,13 @@ class OpTestingTest(op_testing.OpInfoTestBase):
         is_unimplemented = bool(
             getattr(method, op_testing._UNIMPLEMENTED_ON_TPU_ATTR, None)
         )
+        min_torch_version = getattr(
+            method, op_testing._MIN_TORCH_VERSION_ATTR, None
+        )
+        below_min_torch_version = (
+            min_torch_version is not None
+            and test_utils.get_torch_version() < min_torch_version
+        )
         recorded_calls.clear()
         method()
         self.assertNotEmpty(
@@ -1684,8 +1787,11 @@ class OpTestingTest(op_testing.OpInfoTestBase):
           except ValueError:
             # Older OSS PyTorch versions (e.g. 2.11) may lack OpInfos added in
             # newer PyTorch snapshots. Tolerate missing unimplemented stubs in
-            # OSS while enforcing strict resolution internally.
-            if is_unimplemented and oss_utils.is_oss():
+            # OSS and tests explicitly gated with @min_torch_version, while
+            # enforcing strict resolution everywhere else.
+            if (
+                is_unimplemented and oss_utils.is_oss()
+            ) or below_min_torch_version:
               continue
             raise
           covered_op_keys.add((resolved.name, resolved.variant_test_name))
@@ -1854,6 +1960,10 @@ class _RecordedDoTestOpCall:
       return f"{self.op_name}.{self.variant_test_name}"
     return self.op_name
 
+  @property
+  def exact_key(self) -> str:
+    return f"{self.op_name}.{self.variant_test_name or ''}"
+
 
 class DynamismDenyListsTest(seed_test_utils.RepeatableTest):
   """Tests for the dynamism op deny lists in dynamism_test_utils."""
@@ -1897,6 +2007,10 @@ class DynamismDenyListsTest(seed_test_utils.RepeatableTest):
           continue
         if getattr(method, op_testing._UNIMPLEMENTED_ON_TPU_ATTR, None):
           continue
+        if (
+            min_ver := getattr(method, op_testing._MIN_TORCH_VERSION_ATTR, None)
+        ) is not None and test_utils.get_torch_version() < min_ver:
+          continue
         before = len(calls)
         current_test_name = attr_name
         method()
@@ -1912,20 +2026,18 @@ class DynamismDenyListsTest(seed_test_utils.RepeatableTest):
     base_names = {op.name for op in op_testing._KNOWN_OPS}
     mapping: dict[str, str] = {}
     for op in op_testing._KNOWN_OPS:
-      if op.variant_test_name:
-        variant_key = dynamism_test_utils.op_deny_list_key(op)
-        if variant_key not in base_names:
-          mapping[variant_key] = op.name
+      variant_key = f"{op.name}.{op.variant_test_name}"
+      if variant_key not in base_names:
+        mapping[variant_key] = op.name
     return mapping
 
   def test_entries_are_known_ops(self):
     # verify_op_supports_dynamism() matches OpInfo.name or
-    # OpInfo.name.variant_test_name, so a misspelled or stale entry would
-    # silently stop skipping its op.
+    # f"{OpInfo.name}.{OpInfo.variant_test_name}" (including trailing "." for
+    # unnamed base variants), so a misspelled or stale entry would silently
+    # stop skipping its op.
     known_op_keys = {op.name for op in op_testing._KNOWN_OPS} | {
-        dynamism_test_utils.op_deny_list_key(op)
-        for op in op_testing._KNOWN_OPS
-        if op.variant_test_name
+        f"{op.name}.{op.variant_test_name}" for op in op_testing._KNOWN_OPS
     }
     for list_name, deny_lists in self._DENY_LISTS.items():
       for reason, ops in deny_lists.items():
@@ -1968,7 +2080,7 @@ class DynamismDenyListsTest(seed_test_utils.RepeatableTest):
   def test_entries_have_live_test_ops_coverage(self):
     calls = self._collect_test_ops_calls()
     tested_keys = {call.op_name for call in calls} | {
-        call.full_key for call in calls
+        call.exact_key for call in calls
     }
     tested_full_keys = {call.full_key for call in calls}
 
@@ -1991,7 +2103,7 @@ class DynamismDenyListsTest(seed_test_utils.RepeatableTest):
   def test_no_compile_grad_entries_on_check_grad_false_ops(self):
     calls = self._collect_test_ops_calls()
     grad_checked_keys = {call.op_name for call in calls if call.check_grad} | {
-        call.full_key for call in calls if call.check_grad
+        call.exact_key for call in calls if call.check_grad
     }
     dead_entries = [
         op_key
@@ -2138,6 +2250,59 @@ class DynamismDenyListsTest(seed_test_utils.RepeatableTest):
           op_testing._get_op(op_name), mode=mode
       )
     self.assertIsNone(skip)
+
+  def test_verify_op_supports_dynamism_base_only_key(self):
+    norm_base = next(
+        op
+        for op in op_testing._KNOWN_OPS
+        if op.name == "norm" and not op.variant_test_name
+    )
+    norm_inf = next(
+        op
+        for op in op_testing._KNOWN_OPS
+        if op.name == "norm" and op.variant_test_name == "inf"
+    )
+    with mock.patch.dict(
+        dynamism_test_utils.DYNAMISM_DENY_LISTS,
+        {
+            "base only": {
+                "norm.": {
+                    dynamism_test_utils.EAGER,
+                    dynamism_test_utils.COMPILE,
+                },
+            },
+            "all variants in compile": {
+                "norm": {
+                    dynamism_test_utils.COMPILE,
+                },
+            },
+        },
+        clear=True,
+    ):
+      base_eager = dynamism_test_utils.verify_op_supports_dynamism(
+          norm_base, mode=dynamism_test_utils.EAGER
+      )
+      self.assertIsNotNone(base_eager)
+      self.assertIn("norm", base_eager.reason)
+      self.assertIn("base only", base_eager.reason)
+      # Named variants must not be skipped by a trailing-dot base-only entry.
+      self.assertIsNone(
+          dynamism_test_utils.verify_op_supports_dynamism(
+              norm_inf, mode=dynamism_test_utils.EAGER
+          )
+      )
+      # Base-only entry takes precedence over wildcard base name for base op.
+      base_compile = dynamism_test_utils.verify_op_supports_dynamism(
+          norm_base, mode=dynamism_test_utils.COMPILE
+      )
+      self.assertIsNotNone(base_compile)
+      self.assertIn("base only", base_compile.reason)
+      # Wildcard entry still applies to named variants.
+      inf_compile = dynamism_test_utils.verify_op_supports_dynamism(
+          norm_inf, mode=dynamism_test_utils.COMPILE
+      )
+      self.assertIsNotNone(inf_compile)
+      self.assertIn("all variants in compile", inf_compile.reason)
 
 
 class CoupledDimDiscoveryTest(seed_test_utils.RepeatableTest):
