@@ -16,6 +16,7 @@
 
 #include "csrc/common/pybind_error_utils.h"
 #include "csrc/ops/precision_context.h"  // IWYU pragma: keep
+#include "pybind11/native_enum.h"
 #include "pybind11/pybind11.h"
 #include "pybind11/stl.h"
 #include "stablehlo/dialect/StablehloOps.h"
@@ -26,14 +27,22 @@ using Precision = mlir::stablehlo::Precision;
 mlir::stablehlo::Precision PyUnsafeGetPrecision();
 
 TT_PYBIND11_MODULE(precision_impl, m) {
-  pybind11::enum_<Precision>(GetPyBindHandle(m), "Precision")
+  // Use `native_enum` (rather than `enum_`) to expose `Precision` as a standard
+  // Python `enum.IntEnum`, which TorchDynamo handles natively, unlike opaque
+  // pybind11 enum objects. Its type caster still converts members to and from
+  // the C++ enum at the bindings below.
+  pybind11::native_enum<Precision>(
+      // TODO(b/593055793): Pass GetPyBindHandle(m) directly.
+      pybind11::reinterpret_borrow<pybind11::object>(GetPyBindHandle(m)),
+      "Precision", "enum.IntEnum")
       .value("DEFAULT",
              Precision::DEFAULT)  // EXPLICIT_PRECISION_OK=root usage
       .value("HIGH",
              Precision::HIGH)  // EXPLICIT_PRECISION_OK=root usage
       .value("HIGHEST",
              Precision::HIGHEST)  // EXPLICIT_PRECISION_OK=root usage
-      .export_values();
+      .export_values()
+      .finalize();
 
   m.def("_get_precision", &PyUnsafeGetPrecision,
         "Internal get for context manager");

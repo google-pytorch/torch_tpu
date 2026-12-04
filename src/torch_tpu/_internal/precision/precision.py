@@ -30,9 +30,11 @@ __all__ = ["precision", "Precision"]
 # StableHLO documentation for 'dot_general':
 # https://openxla.org/stablehlo/spec#dot_general
 #
-# Note: Precision is a pybind11 C++ class imported from precision_impl.
-# Because Python syntax does not allow @decorator syntax on variable assignments,
-# we annotate it functionally via experimental(...)(precision_impl.Precision).
+# Note: Precision is a standard Python `enum.IntEnum` created in C++ by
+# `pybind11::native_enum` in precision_impl, so TorchDynamo handles it like any
+# other Python enum. Because Python syntax does not allow @decorator syntax on
+# variable assignments, we annotate it functionally via
+# experimental(...)(precision_impl.Precision).
 Precision = experimental("StableHLO precision configuration.")(
     precision_impl.Precision
 )

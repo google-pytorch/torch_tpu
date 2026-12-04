@@ -13,6 +13,8 @@
 # limitations under the License.
 
 import concurrent.futures
+import enum
+import json
 import threading
 import warnings
 
@@ -279,6 +281,45 @@ class PrecisionTest(seed_test_utils.RepeatableTest):
     t = threading.Thread(target=worker)
     t.start()
     t.join()
+
+  def test_precision_is_python_native_int_enum(self):
+    self.assertTrue(issubclass(Precision, enum.IntEnum))
+    self.assertIs(Precision, p_impl.Precision)
+    self.assertEqual(
+        [m.name for m in Precision], ["DEFAULT", "HIGH", "HIGHEST"]
+    )
+    self.assertEqual([int(m) for m in Precision], [0, 1, 2])
+    # Values returned from C++ are the canonical enum singletons.
+    self.assertIs(p_impl._get_precision(), Precision.DEFAULT)
+    with precision(Precision.HIGH):
+      self.assertIs(p_impl._get_precision(), Precision.HIGH)
+    self.assertIs(Precision(2), Precision.HIGHEST)
+    # Members serialize like any other Python enum.
+    self.assertEqual(json.dumps(Precision.HIGH), "1")
+    self.assertEqual(
+        torch.utils._pytree.EnumEncoder().default(Precision.HIGH)["name"],
+        "HIGH",
+    )
+
+  def test_precision_enum_traceable_by_dynamo(self):
+    def branch_on_precision(x, mode):
+      if mode == Precision.HIGHEST:
+        return x + 1.0
+      return x * 2.0
+
+    def construct_from_value(x, value):
+      return x * (Precision(value) + 1)
+
+    x = torch.tensor([1.0, 2.0])
+    compiled_branch = torch.compile(
+        branch_on_precision, backend="eager", fullgraph=True
+    )
+    self.assertTrue(torch.equal(compiled_branch(x, Precision.HIGHEST), x + 1.0))
+    self.assertTrue(torch.equal(compiled_branch(x, Precision.DEFAULT), x * 2.0))
+    compiled_construct = torch.compile(
+        construct_from_value, backend="eager", fullgraph=True
+    )
+    self.assertTrue(torch.equal(compiled_construct(x, 2), x * 3.0))
 
   def test_torch_compile_precision_caching_bug(self):
     # Arrange
