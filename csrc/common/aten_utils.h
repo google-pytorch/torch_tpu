@@ -28,6 +28,7 @@
 #include "absl/log/absl_check.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
+#include "absl/types/span.h"
 #include "c10/core/ScalarType.h"
 #include "c10/core/SymIntArrayRef.h"
 #include "csrc/common/device_type.h"
@@ -165,6 +166,13 @@ inline absl::Status ValidateOutDtype(const at::Tensor& out,
       << ToString(out.scalar_type()) << " is not supported";
   return absl::OkStatus();
 }
+
+// Verifies that `out` has no internal memory overlap and does not alias any of
+// `inputs`, matching PyTorch's `at::assert_no_internal_overlap` and
+// `at::assert_no_overlap` while returning an `absl::Status` instead of
+// throwing `c10::Error`.
+absl::Status ValidateNoOutOverlap(const at::Tensor& out,
+                                  absl::Span<const at::Tensor> inputs);
 
 // Returns whether `thing` holds boolean data.
 //

@@ -1575,7 +1575,6 @@ class TestOps(op_testing.OpInfoTestBase):
   # TODO: add tests for the following ops:
   # go/keep-sorted start
   # _local_scalar_dense
-  # index_select
   # native_dropout
   # relu_
   # go/keep-sorted end
@@ -3084,11 +3083,7 @@ class TestOps(op_testing.OpInfoTestBase):
     self.do_test_op("index_reduce", variant_test_name="prod")
 
   def test_index_select(self):
-    self.do_test_op(
-        "index_select",
-        # TODO: fix index_select(out=...) failing.
-        check_out_variant=False,
-    )
+    self.do_test_op("index_select")
 
   def test_isfinite(self):
     self.do_test_op("isfinite")

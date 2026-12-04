@@ -485,6 +485,7 @@ enum class OpName {
   kIndexPutImpl_,
   kIndexReduceOut,
   kIndexSelect,
+  kIndexSelectOut,
   kIndexTensorOut,
   kIndices,
   kIndicesInternal,
@@ -1844,6 +1845,8 @@ ToString(  // NOLINT(google-readability-function-size)
       return "index_reduce.out";
     case OpName::kIndexSelect:
       return "index_select";
+    case OpName::kIndexSelectOut:
+      return "index_select.out";
     case OpName::kIndexTensorOut:
       return "index.Tensor_out";
     case OpName::kIndices:

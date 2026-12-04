@@ -229,7 +229,6 @@ UNREGISTERED_OPS = frozenset([
     'i0.out',
     'igamma.out',
     'igammac.out',
-    'index_select.out',
     'int_repr',
     'is_set_to',
     'kthvalue.values',

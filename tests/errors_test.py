@@ -3794,7 +3794,7 @@ class TpuVsGpuErrorTest(et.ErrorTestBase):
     with et.assert_raises_message(
         RuntimeError,
         gpu="""Index is supposed to be an empty tensor or a vector""",
-        tpu="""index_select(): expected index to be 1D, got shape [2, 3]""",
+        tpu="""index_select(): expected index to be 0D or 1D, got shape [2, 3]""",
     ):
       torch.index_select(
           torch.ones(2, 3, device=et.device()),
@@ -3815,11 +3815,10 @@ class TpuVsGpuErrorTest(et.ErrorTestBase):
       )
 
   def test_index_select_scalar_input(self):
-    err_type = RuntimeError if et.is_on_tpu() else IndexError
     with et.assert_raises_message(
-        err_type,
+        IndexError,
         gpu="""Dimension out of range (expected to be in range of [-1, 0], but got 1)""",
-        tpu="""index_select(): expected dim to be 0 for scalar input, got 1""",
+        tpu="""index_select(): expected dimension to be either 0 or -1 for a shape with 0 dimensions, got 1""",
     ):
       torch.index_select(
           torch.tensor(1, device=et.device()),
@@ -3831,7 +3830,7 @@ class TpuVsGpuErrorTest(et.ErrorTestBase):
     with et.assert_raises_message(
         RuntimeError,
         gpu="""index_select(): Index to scalar can have only 1 value, got 2 value(s)""",
-        tpu="""index_select(): expected index to be 1D of size 1 for scalar input, got shape [2]""",
+        tpu="""index_select(): expected index to have 1 element for scalar input, got 2""",
     ):
       torch.index_select(
           torch.tensor(1, device=et.device()),
@@ -3840,21 +3839,135 @@ class TpuVsGpuErrorTest(et.ErrorTestBase):
       )
 
   @parameterized.named_parameters(
-      ("1d_self", (0,), IndexError),
-      ("2d_self", (0, 3), RuntimeError),
+      ("functional", False),
+      ("out", True),
+  )
+  def test_index_select_invalid_index_dtype(self, use_out):
+    t = torch.ones(2, 3, device=et.device())
+    idx = torch.zeros(1, device=et.device(), dtype=torch.float32)
+    out = torch.empty(1, 3, device=et.device())
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""index_select(): expected index dtype to be int32 or int64, got float32""",
+        gpu=""""index_select_out_cuda_impl" not implemented for 'Float'""",
+    ):
+      if use_out:
+        torch.index_select(t, 0, idx, out=out)
+      else:
+        torch.index_select(t, 0, idx)
+
+  @parameterized.named_parameters(
+      ("1d_self", (0,), IndexError, False),
+      ("2d_self", (0, 3), RuntimeError, False),
+      ("2d_self_out", (0, 3), RuntimeError, True),
   )
   @et.gpu_crashes_or_raises(
       "CUDA triggers device-side assert when index_select reads from a 0-sized"
       " dimension"
   )
-  def test_index_select_zero_sized_dim_out_of_bounds(self, shape, err_type):
+  def test_index_select_zero_sized_dim_out_of_bounds(
+      self, shape, err_type, use_out
+  ):
     t = torch.empty(shape, dtype=torch.float32, device=et.device())
     idx = torch.tensor([0], dtype=torch.long, device=et.device())
+    out = torch.empty((0,), dtype=torch.float32, device=et.device())
     with et.assert_raises_message(
         err_type,
         tpu="""index_select(): index is out of bounds for dimension with size 0""",
     ):
-      torch.index_select(t, 0, idx)
+      if use_out:
+        torch.index_select(t, 0, idx, out=out)
+      else:
+        torch.index_select(t, 0, idx)
+    if use_out:
+      self.assertEqual(out.shape, (0,))
+
+  def test_index_select_out_dtype_mismatch(self):
+    t = torch.tensor([1.0, 2.0], device=et.device(), dtype=torch.float32)
+    idx = torch.tensor([0], device=et.device(), dtype=torch.int64)
+    out = torch.empty(1, device=et.device(), dtype=torch.float64)
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""index_select(): expected the output dtype to be float32, got float64""",
+        gpu="""expected scalar type Double but found Float""",
+    ):
+      torch.index_select(t, dim=0, index=idx, out=out)
+
+  @parameterized.named_parameters(
+      (
+          "out_on_cpu",
+          "dev",
+          "dev",
+          "cpu",
+          """index_select(): expected all tensors to be on tpu, got tpu:0, tpu:0, and cpu""",
+          """Expected all tensors to be on the same device, but got self is on cuda:0, different from other tensors on cpu (when checking argument in method wrapper_CUDA_out_index_select_out)""",
+      ),
+      (
+          "self_on_cpu",
+          "cpu",
+          "dev",
+          "dev",
+          """index_select(): expected all tensors to be on tpu, got cpu, tpu:0, and tpu:0""",
+          """Expected all tensors to be on the same device, but got self is on cpu, different from other tensors on cuda:0 (when checking argument in method wrapper_CUDA_out_index_select_out)""",
+      ),
+      (
+          "index_on_cpu",
+          "dev",
+          "cpu",
+          "dev",
+          """index_select(): expected all tensors to be on tpu, got tpu:0, cpu, and tpu:0""",
+          """Expected all tensors to be on the same device, but got index is on cpu, different from other tensors on cuda:0 (when checking argument in method wrapper_CUDA_out_index_select_out)""",
+      ),
+  )
+  def test_index_select_out_device_mismatch(
+      self, self_dev, idx_dev, out_dev, tpu_msg, gpu_msg
+  ):
+    resolve = lambda d: et.device() if d == "dev" else d
+    t = torch.empty((0, 3), device=resolve(self_dev), dtype=torch.float32)
+    idx = torch.empty((0,), device=resolve(idx_dev), dtype=torch.int64)
+    out = torch.empty((0,), device=resolve(out_dev), dtype=torch.float32)
+    with et.assert_raises_message(RuntimeError, tpu=tpu_msg, gpu=gpu_msg):
+      torch.index_select(t, dim=0, index=idx, out=out)
+    self.assertEqual(out.shape, (0,))
+
+  @parameterized.named_parameters(
+      ("self_alias", "self_alias"),
+      ("partial_overlap", "partial_overlap"),
+      ("index_alias", "index_alias"),
+      ("internal_overlap", "internal_overlap"),
+  )
+  def test_index_select_out_overlap(self, case):
+    t = torch.arange(6, device=et.device(), dtype=torch.float32).view(2, 3)
+    idx = torch.tensor([0, 1], device=et.device(), dtype=torch.int64)
+    if case == "internal_overlap":
+      expanded = torch.ones(1, device=et.device(), dtype=torch.float32).expand(
+          2
+      )
+      with et.assert_raises_message(
+          RuntimeError,
+          tpu="""index_select(): unsupported operation: more than one element of the written-to tensor refers to a single memory location""",
+          gpu="""unsupported operation: more than one element of the written-to tensor refers to a single memory location. Please clone() the tensor before performing the operation.""",
+      ):
+        torch.index_select(t[:, 0], dim=0, index=idx, out=expanded)
+      return
+
+    input_overlap_gpu_msg = """unsupported operation: some elements of the input tensor and the written-to tensor refer to a single memory location. Please clone() the tensor before performing the operation."""
+    input_overlap_tpu_msg = """index_select(): unsupported operation: some elements of the input tensor and the written-to tensor refer to a single memory location"""
+    if case == "self_alias":
+      src, index, out = t, idx, t
+    elif case == "partial_overlap":
+      base = torch.ones(6, device=et.device(), dtype=torch.float32)
+      src, index, out = base[:4], idx, base[2:4]
+    else:
+      src = torch.tensor([10, 20], device=et.device(), dtype=torch.int64)
+      index = torch.tensor([0, 1], device=et.device(), dtype=torch.int64)
+      out = index
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu=input_overlap_tpu_msg,
+        gpu=input_overlap_gpu_msg,
+    ):
+      torch.index_select(src, dim=0, index=index, out=out)
 
   def test_cumsum_with_unsupported_dtype(self):
     t = torch.ones(2, 2, device=et.device())

@@ -13,7 +13,7 @@
 # limitations under the License.
 
 csrc/api/tensor_buffer.cc: {total: 3, infeasible: 3}
-csrc/common/aten_utils.cc: {total: 1, infeasible: 0}
+csrc/common/aten_utils.cc: {total: 3, infeasible: 0}
 csrc/common/aten_utils.h: {total: 6, infeasible: 1}
 csrc/common/cache_key.cc: {total: 3, infeasible: 3}
 csrc/common/compilation.cc: {total: 3, infeasible: 1}
@@ -171,7 +171,7 @@ csrc/ops/index/index_aten_kernels.cc: {total: 6, infeasible: 4}
 csrc/ops/index_fill/index_fill_aten_kernels.cc: {total: 3, infeasible: 0}
 csrc/ops/index_put/index_put_aten_kernels.cc: {total: 5, infeasible: 0}
 csrc/ops/index_reduce/index_reduce_aten_kernels.cc: {total: 3, infeasible: 0}
-csrc/ops/index_select/index_select_aten_kernels.cc: {total: 4, infeasible: 0}
+csrc/ops/index_select/index_select_aten_kernels.cc: {total: 5, infeasible: 0}
 csrc/ops/index_utils.cc: {total: 12, infeasible: 1}
 csrc/ops/int_mm/int_mm_aten_kernels.cc: {total: 7, infeasible: 0}
 csrc/ops/jagged/jagged_aten_kernels.cc: {total: 16, infeasible: 2}

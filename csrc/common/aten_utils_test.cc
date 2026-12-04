@@ -387,5 +387,37 @@ TEST(AtenUtilsTest, ValidateOutDtypeShellDtypesAndOrdering) {
                          "float4_e2m1fn_x2")));
 }
 
+TEST(AtenUtilsTest, ValidateNoOutOverlapRejectsInternalAndInputOverlap) {
+  const at::Tensor base =
+      at::empty({6}, at::TensorOptions().dtype(at::ScalarType::Float));
+  const at::Tensor disjoint =
+      at::empty({2}, at::TensorOptions().dtype(at::ScalarType::Float));
+  EXPECT_THAT(ValidateNoOutOverlap(disjoint,
+                                   {base.slice(0, 0, 2), base.slice(0, 4, 6)}),
+              IsOk());
+
+  const at::Tensor expanded =
+      at::empty({1}, at::TensorOptions().dtype(at::ScalarType::Float))
+          .expand({2});
+  EXPECT_THAT(ValidateNoOutOverlap(expanded, {base}),
+              StatusIs(error::kInvalidArgument,
+                       HasSubstr("more than one element of the written-to "
+                                 "tensor refers to a single memory location")));
+
+  EXPECT_THAT(
+      ValidateNoOutOverlap(base, {disjoint, base}),
+      StatusIs(
+          error::kInvalidArgument,
+          HasSubstr("some elements of the input tensor and the "
+                    "written-to tensor refer to a single memory location")));
+  EXPECT_THAT(
+      ValidateNoOutOverlap(base.slice(0, 2, 4),
+                           {disjoint, base.slice(0, 0, 4)}),
+      StatusIs(
+          error::kInvalidArgument,
+          HasSubstr("some elements of the input tensor and the "
+                    "written-to tensor refer to a single memory location")));
+}
+
 }  // namespace
 }  // namespace torch_tpu

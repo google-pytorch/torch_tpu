@@ -22,9 +22,12 @@
 #include <limits>
 #include <type_traits>
 
+#include "ATen/MemoryOverlap.h"
 #include "ATen/OpMathType.h"
 #include "ATen/core/ATen_fwd.h"
+#include "absl/status/status.h"
 #include "absl/status/statusor.h"
+#include "absl/types/span.h"
 #include "c10/core/DefaultDtype.h"
 #include "c10/core/ScalarType.h"
 #include "csrc/common/dtype.h"
@@ -76,6 +79,23 @@ at::Scalar ConvertScalarTo(const at::Scalar& scalar) {
 }
 
 }  // namespace
+
+absl::Status ValidateNoOutOverlap(const at::Tensor& out,
+                                  const absl::Span<const at::Tensor> inputs) {
+  TT_RET_CHECK(at::has_internal_overlap(out) != at::MemOverlap::Yes,
+               error::kInvalidArgument)
+      << "unsupported operation: more than one element of the written-to "
+         "tensor refers to a single memory location";
+  for (const at::Tensor& input : inputs) {
+    const at::MemOverlapStatus overlap = at::get_overlap_status(out, input);
+    TT_RET_CHECK(overlap != at::MemOverlapStatus::Partial &&
+                     overlap != at::MemOverlapStatus::Full,
+                 error::kInvalidArgument)
+        << "unsupported operation: some elements of the input tensor and the "
+           "written-to tensor refer to a single memory location";
+  }
+  return absl::OkStatus();
+}
 
 bool operator==(const HashableScalar& lhs, const HashableScalar& rhs) {
   // If the target types are different, they are not equal.

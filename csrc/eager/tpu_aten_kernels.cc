@@ -797,6 +797,7 @@ TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
   ImplStable<OpName::kIndexPutImpl_>(m, TpuAtenIndexPutImpl_);
   ImplStable<OpName::kIndexReduceOut>(m, TpuAtenIndexReduceOut);
   ImplStable<OpName::kIndexSelect>(m, TpuAtenIndexSelect);
+  ImplStable<OpName::kIndexSelectOut>(m, TpuAtenIndexSelectOut);
   ImplStable<OpName::kIndexTensorOut>(m, AtenIndexTensorOut);
   ImplStable<OpName::kIntMm>(m, AtenIntMm);
   ImplStable<OpName::kIntMmOut>(m, AtenIntMmOut);

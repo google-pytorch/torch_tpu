@@ -9492,6 +9492,68 @@ class OpsUnitTest(TorchTpuVsCpuTestBase):
 
     self.assert_close_tpu_vs_cpu(fn)
 
+  def test_index_select_out_variants(self):
+    def fn(device):
+      t = torch.arange(12, dtype=torch.float32, device=device).view(4, 3)
+      idx = torch.tensor([3, 1], dtype=torch.long, device=device)
+      idx_i32 = torch.tensor([2, 0], dtype=torch.int32, device=device)
+      idx_0d = torch.tensor(1, dtype=torch.long, device=device)
+
+      out_presized = torch.empty((2, 3), dtype=torch.float32, device=device)
+      ret = torch.index_select(t, 0, idx, out=out_presized)
+      self.assertIs(ret, out_presized)
+
+      out_dim1 = torch.empty((4, 2), dtype=torch.float32, device=device)
+      torch.index_select(t, 1, idx_i32, out=out_dim1)
+
+      out_dim_neg1 = torch.empty((4, 2), dtype=torch.float32, device=device)
+      torch.index_select(t, -1, idx_i32, out=out_dim_neg1)
+
+      out_resized = torch.empty((0,), dtype=torch.float32, device=device)
+      torch.index_select(t, 0, idx, out=out_resized)
+
+      # Non-empty out resized down to empty result (0, 3).
+      out_to_empty = torch.ones((2, 3), dtype=torch.float32, device=device)
+      torch.index_select(
+          t,
+          0,
+          torch.empty((0,), dtype=torch.long, device=device),
+          out=out_to_empty,
+      )
+      self.assertEqual(out_to_empty.shape, (0, 3))
+
+      # Non-contiguous strided out view must leave untouched rows unmodified.
+      base = torch.zeros((4, 3), dtype=torch.float32, device=device)
+      torch.index_select(t, 0, idx, out=base[::2, :])
+
+      # Dense permuted out view covering all storage.
+      transposed_base = torch.empty((3, 2), dtype=torch.float32, device=device)
+      torch.index_select(t, 0, idx, out=transposed_base.t())
+
+      # 0-D index and 0-D self with dim=-1 (functional and out=).
+      out_0d_idx = torch.empty((1, 3), dtype=torch.float32, device=device)
+      torch.index_select(t, 0, idx_0d, out=out_0d_idx)
+      scalar_self = torch.tensor(5.0, dtype=torch.float32, device=device)
+      idx_0d_zero = torch.tensor(0, dtype=torch.long, device=device)
+      out_scalar = torch.empty((), dtype=torch.float32, device=device)
+      torch.index_select(scalar_self, -1, idx_0d_zero, out=out_scalar)
+
+      return (
+          out_presized,
+          out_dim1,
+          out_dim_neg1,
+          out_resized,
+          out_to_empty,
+          base,
+          transposed_base,
+          torch.index_select(t, 0, idx_0d),
+          out_0d_idx,
+          torch.index_select(scalar_self, -1, idx_0d_zero),
+          out_scalar,
+      )
+
+    self.assert_close_tpu_vs_cpu(fn)
+
   @parameterized.named_parameters(
       (
           "1d_long_mask",

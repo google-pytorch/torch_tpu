@@ -48,7 +48,9 @@ mlir::MlirOp BuildIndexSelectShlo(mlir::MlirOp self, int64_t dim,
   gather_slice_sizes[dim] = gather_slice_sizes[dim] == 0 ? 0 : 1;
   const Indices offset_dims = GetBatchDimensions(self_type.getRank(), dim);
 
-  index = mlir::stablehlo::Reshape(index, {index_type.getDimSize(0), 1});
+  const int64_t num_indices =
+      index_type.getRank() == 0 ? 1 : GetStaticShape(index)[0];
+  index = mlir::stablehlo::Reshape(index, {num_indices, 1});
 
   ABSL_VLOG(2) << "BuildIndexSelectShlo: gather_slice_sizes = "
                << absl::StrJoin(gather_slice_sizes, ",");
