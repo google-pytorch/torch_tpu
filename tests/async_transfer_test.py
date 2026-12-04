@@ -535,6 +535,33 @@ class AsyncTransferTest(seed_test_utils.RepeatableTest):
     )
     utils.assert_close(work_result[0, :2].to('cpu'), torch.full((2,), 1 / 4096))
 
+  def test_event_wait_deferred_h2d_retains_source(self):
+    """Verifies deferred non-blocking H2D retains dropped host sources."""
+    device = torch.device('tpu')
+    expected = torch.arange(4096, dtype=torch.float32)
+    tpu_dst = torch.zeros_like(expected, device=device)
+
+    work_stream = torch.tpu.Stream()
+    transfer_stream = torch.tpu.Stream()
+    work_event, work_result = _record_event_after_long_work(work_stream)
+
+    with torch.tpu.stream(transfer_stream):
+      transfer_stream.wait_event(work_event)
+      # Copy a temporary pageable source so CopyCpuToTpu drops its staging
+      # pinned buffer while waiting on work_event, then poison freed pinned
+      # host memory before the wait completes.
+      tpu_dst.copy_(expected.clone(), non_blocking=True)
+      poison = [
+          torch.empty_like(expected, pin_memory=True).fill_(-999.0)
+          for _ in range(4)
+      ]
+      self.assertFalse(work_event.query())
+
+    transfer_stream.synchronize()
+    utils.assert_close(tpu_dst.cpu(), expected)
+    del poison
+    utils.assert_close(work_result[0, :2].to('cpu'), torch.full((2,), 1 / 4096))
+
   def test_event_wait_delays_device_to_host_transfer(self):
     """Verifies that inserting a stream wait delays D2H transfer."""
     device = torch.device('tpu')
