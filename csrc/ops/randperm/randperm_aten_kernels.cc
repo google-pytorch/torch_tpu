@@ -98,6 +98,8 @@ at::Tensor& AtenRandpermGeneratorOut(c10::SymInt n,
                                      at::Tensor& out) {
   TT_KERNEL(OpName::kRandpermGeneratorOut, param_keys, (n, generator, out), {
     const int64_t n_int = n.guard_int(__FILE__, __LINE__);
+    TT_CHECK_THROW(n_int >= 0, error::kInvalidArgument)
+        << "expected n to be >= 0, got " << n_int;
 
     TT_ASSIGN_OR_THROW(const auto output_dtype,
                        ConvertTo<mlir::ElementType>(out.scalar_type()));
