@@ -23,10 +23,14 @@
 #include "ATen/core/ATen_fwd.h"
 #include "ATen/core/TensorBody.h"
 #include "ATen/ops/empty.h"
+#include "absl/hash/hash_testing.h"
 #include "absl/status/status_matchers.h"
+#include "c10/core/Scalar.h"
+#include "c10/core/ScalarType.h"
 #include "c10/core/SymInt.h"
 #include "c10/core/SymIntArrayRef.h"
 #include "c10/util/DimVector.h"
+#include "c10/util/complex.h"
 #include "csrc/common/dimension_types.h"
 #include "csrc/common/error_utils.h"
 #include "csrc/common/status_test_utils.h"
@@ -417,6 +421,59 @@ TEST(AtenUtilsTest, ValidateNoOutOverlapRejectsInternalAndInputOverlap) {
           error::kInvalidArgument,
           HasSubstr("some elements of the input tensor and the "
                     "written-to tensor refer to a single memory location")));
+}
+
+TEST(AtenUtilsTest, HashableScalarComparesFloatingPointBits) {
+  const auto key = [](const at::Scalar& scalar,
+                      const at::ScalarType scalar_type) {
+    return HashableScalar{.scalar = scalar, .scalar_type = scalar_type};
+  };
+  const auto complex_key = [&](const double real, const double imag) {
+    return key(c10::complex<double>(real, imag), at::kComplexFloat);
+  };
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  const double negative_nan = std::copysign(nan, -1.0);
+
+  // -0.0 and 0.0 are different keys, also as parts of complex values.
+  EXPECT_TRUE(key(-0.0, at::kFloat) == key(-0.0, at::kFloat));
+  EXPECT_FALSE(key(0.0, at::kFloat) == key(-0.0, at::kFloat));
+  EXPECT_FALSE(complex_key(0.0, 0.0) == complex_key(-0.0, 0.0));
+  EXPECT_FALSE(complex_key(0.0, 0.0) == complex_key(0.0, -0.0));
+
+  // A NaN is equal to a NaN with the same bits, but not to one with the other
+  // sign.
+  EXPECT_TRUE(key(nan, at::kFloat) == key(nan, at::kFloat));
+  EXPECT_FALSE(key(nan, at::kFloat) == key(negative_nan, at::kFloat));
+  EXPECT_TRUE(complex_key(nan, nan) == complex_key(nan, nan));
+  EXPECT_FALSE(complex_key(0.0, nan) == complex_key(0.0, negative_nan));
+
+  // Integers compare by value. The host and target types are part of the key.
+  EXPECT_TRUE(key(1, at::kFloat) == key(1, at::kFloat));
+  EXPECT_FALSE(key(1, at::kFloat) == key(2, at::kFloat));
+  EXPECT_FALSE(key(1, at::kFloat) == key(1.0, at::kFloat));
+  EXPECT_FALSE(key(1.0, at::kFloat) == key(1.0, at::kBFloat16));
+
+  // AbslHashValue() agrees with ==.
+  EXPECT_TRUE(absl::VerifyTypeImplementsAbslHashCorrectly({
+      key(0.0, at::kFloat),
+      key(-0.0, at::kFloat),
+      key(-0.0, at::kFloat),
+      key(nan, at::kFloat),
+      key(nan, at::kFloat),
+      key(negative_nan, at::kFloat),
+      complex_key(0.0, 0.0),
+      complex_key(-0.0, 0.0),
+      complex_key(0.0, -0.0),
+      complex_key(nan, nan),
+      complex_key(nan, nan),
+      complex_key(0.0, nan),
+      complex_key(0.0, negative_nan),
+      key(1, at::kFloat),
+      key(1, at::kFloat),
+      key(2, at::kFloat),
+      key(1.0, at::kFloat),
+      key(1.0, at::kBFloat16),
+  }));
 }
 
 }  // namespace
