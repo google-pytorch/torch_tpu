@@ -21,6 +21,7 @@
 #include <utility>
 #include <vector>
 
+#include "ATen/ExpandUtils.h"
 #include "ATen/core/ATen_fwd.h"
 #include "ATen/core/TensorBody.h"
 #include "absl/status/statusor.h"
@@ -38,6 +39,7 @@
 #include "csrc/ops/op_builder_utils.h"
 #include "csrc/ops/op_names.h"
 #include "csrc/ops/resize/resize_aten_kernels.h"
+#include "csrc/ops/view_decomposition/contiguous_to_view.h"
 #include "mlir/IR/BuiltinTypes.h"
 #include "stablehlo/integrations/cpp/builder/AttrTypeBuilderUtil.h"
 #include "stablehlo/integrations/cpp/builder/MlirBuilder.h"
@@ -84,6 +86,29 @@ absl::StatusOr<mlir::MlirOp> BuildSelectScatterShlo(
   }
   return mlir::stablehlo::DynamicUpdateSlice(self_op, reshaped_src,
                                              start_indices);
+}
+
+// Returns `buffer`, a contiguous result with the sizes of `self`, with the
+// strides of a dense `self`, or with dense strides in the dimension order of
+// any other `self` (`at::infer_dense_strides`, as `self.clone()` does), at
+// storage offset 0. PyTorch's select_scatter keeps the strides of a
+// non-overlapping `self` (Note [*_scatter ops preserve strides]), and
+// torch.compile traces views of its output with them. Unlike PyTorch's, this
+// output doesn't keep the gaps or the storage offset of `self`.
+absl::StatusOr<at::Tensor> MakeTensorLikeClone(DeviceBufferRef buffer,
+                                               const at::Tensor& self) {
+  if (self.is_contiguous()) {
+    return MakeTensor(std::move(buffer));
+  }
+  if (self.is_non_overlapping_and_dense()) {
+    return ContiguousToView(std::move(buffer), CopyIntVector(self.strides()),
+                            /*target_storage_offset=*/0);
+  }
+  // `at::infer_dense_strides` returns a `std::vector`.
+  const std::vector<int64_t> strides =  // INT_VEC_OK
+      at::infer_dense_strides(self.sizes(), self.strides());
+  return ContiguousToView(std::move(buffer), strides,
+                          /*target_storage_offset=*/0);
 }
 
 }  // namespace
@@ -140,7 +165,9 @@ at::Tensor AtenSelectScatter(const at::Tensor& self, const at::Tensor& src,
                        {.out_dtype = element_type,
                         .out_dims = input_sizes_vec,
                         .op_param_cache_keys = std::move(param_keys)})));
-    return MakeTensor(std::move(out_buf));
+    TT_ASSIGN_OR_THROW(at::Tensor out,
+                       MakeTensorLikeClone(std::move(out_buf), self));
+    return out;
   });
 }
 
