@@ -15,7 +15,9 @@
 """Test demonstrating dynamic execution through torch.compile()."""
 
 from collections.abc import Callable, Sequence
+import functools
 import itertools
+import math
 from unittest import mock
 from absl.testing import absltest
 from absl.testing import parameterized
@@ -2566,6 +2568,51 @@ class DynamicCdistTest(seed_test_utils.RepeatableTest):
 
       # Both shapes run the same bounded compilation without recompiling.
       mock_dc.assert_called_once()
+
+
+class DynamicMedianTest(seed_test_utils.RepeatableTest):
+
+  def setUp(self):
+    super().setUp()
+    if not torch.accelerator.is_available():
+      self.skipTest("TPU accelerator not available in this test environment.")
+    tt_testing.reset_eager_state()
+    self.device = torch.accelerator.current_accelerator()
+
+  @parameterized.named_parameters(
+      ("unary_two_bounded", ((3, 3), (5, 6)), (0, 1), None, False),
+      ("two_non_reduced_drop", ((3, 3, 5), (5, 6, 5)), (0, 1), 2, False),
+      ("two_non_reduced_keep", ((3, 3, 5), (5, 6, 5)), (0, 1), 2, True),
+      ("middle_dim_drop", ((3, 5, 3), (5, 5, 6)), (0, 2), 1, False),
+      ("middle_dim_keep", ((3, 5, 3), (5, 5, 6)), (0, 2), 1, True),
+      ("all_three_bounded_drop", ((3, 3, 3), (5, 6, 7)), (0, 1, 2), 2, False),
+      ("all_three_bounded_keep", ((3, 3, 3), (5, 6, 7)), (0, 1, 2), 2, True),
+  )
+  def test_median_multi_bounded_dynamic_dims(
+      self, shapes, dynamic_dims, reduce_dim, keepdim
+  ):
+    if reduce_dim is None:
+      fn = torch.median
+    else:
+      fn = functools.partial(torch.median, dim=reduce_dim, keepdim=keepdim)
+    compiled_fn = torch.compile(fn, backend="tpu", fullgraph=True)
+
+    for shape in shapes:
+      x_cpu = (
+          torch.randperm(math.prod(shape), dtype=torch.int64)
+          .to(torch.float32)
+          .reshape(shape)
+      )
+      x_tpu = x_cpu.to(self.device)
+      for d in dynamic_dims:
+        torch._dynamo.mark_dynamic(x_tpu, d, min=2, max=8)
+      if reduce_dim is None:
+        utils.assert_close(compiled_fn(x_tpu).cpu(), fn(x_cpu))
+      else:
+        expected_vals, expected_inds = fn(x_cpu)
+        vals_tpu, inds_tpu = compiled_fn(x_tpu)
+        utils.assert_close(vals_tpu.cpu(), expected_vals)
+        utils.assert_close(inds_tpu.cpu(), expected_inds)
 
 
 if __name__ == "__main__":
