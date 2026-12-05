@@ -14,7 +14,7 @@
 
 """Overrides for upstream PyTorch Meta kernel registrations on TPU."""
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 import inspect
 from typing import Any
 
@@ -260,6 +260,105 @@ def _patch_fused_dropout_meta(meta_lib: torch.library.Library) -> None:
   # pylint: enable=protected-access
 
 
+@decompositions.out_wrapper()
+def _tpu_fft_c2c_meta(
+    self: torch.Tensor,
+    dim: Sequence[int | torch.SymInt],
+    normalization: int,
+    forward: bool,
+) -> torch.Tensor:
+  """TPU Meta kernel for `_fft_c2c` avoiding stride sorting."""
+  del normalization, forward
+  torch._check(self.dtype.is_complex)  # pylint: disable=protected-access
+  if not dim:
+    return self.clone()
+  return self.new_empty(self.size())
+
+
+@decompositions.out_wrapper()
+def _tpu_fft_r2c_meta(
+    self: torch.Tensor,
+    dim: Sequence[int],
+    normalization: int,
+    onesided: bool,
+) -> torch.Tensor:
+  """TPU Meta kernel for `_fft_r2c` computing symbolic output shape."""
+  del normalization
+  torch._check(self.dtype.is_floating_point)  # pylint: disable=protected-access
+  out_sizes = list(self.size())
+  if onesided and dim:
+    out_sizes[dim[-1]] = out_sizes[dim[-1]] // 2 + 1
+  output_dtype = torch.float32 if self.dtype == torch.bfloat16 else self.dtype
+  return self.new_empty(
+      out_sizes,
+      dtype=_meta_registrations.utils.corresponding_complex_dtype(output_dtype),
+  )
+
+
+@decompositions.out_wrapper()
+def _tpu_fft_c2r_meta(
+    self: torch.Tensor,
+    dim: Sequence[int],
+    normalization: int,
+    lastdim: int | torch.SymInt,
+) -> torch.Tensor:
+  """TPU Meta kernel for `_fft_c2r` setting symbolic `lastdim` size."""
+  del normalization
+  torch._check(self.dtype.is_complex)  # pylint: disable=protected-access
+  out_sizes = list(self.size())
+  if dim:
+    out_sizes[dim[-1]] = lastdim
+  return self.new_empty(
+      out_sizes, dtype=_meta_registrations.toRealValueType(self.dtype)
+  )
+
+
+def _patch_fft_meta(meta_lib: torch.library.Library) -> None:
+  """Overrides FFT Meta kernels to preserve symbolic shapes on TPU.
+
+  Upstream FFT Meta kernels already early-return `new_empty` for some native
+  devices (e.g., MPS and CPU without MKL) just as `_tpu_fft_*_meta` does.
+  Otherwise, devices including TPU fall through to `_exec_fft`, which calls
+  `permute()`; because `aten.permute` has no `SymInt` kernel, it specializes
+  all `SymInt`s of the input tensor.
+
+  This function replaces both `.default` and `.out` Meta dispatch entries for
+  `aten._fft_c2c`, `aten._fft_r2c`, and `aten._fft_c2r`. Each wrapper routes
+  tensors hinting at `"tpu"` to its module-level `_tpu_fft_*_meta` kernel and
+  delegates all other devices to the saved upstream Meta kernel.
+  """
+  # pylint: disable=protected-access
+  meta_key = torch._C.DispatchKey.Meta
+
+  def _install_fft_override(
+      op: torch._ops.OpOverload,
+      tpu_impl: Callable[..., torch.Tensor],
+  ) -> None:
+    upstream_impl = op.py_kernels.get(meta_key) or _decomp.meta_table.get(op)
+    assert upstream_impl is not None, f"Missing upstream Meta kernel for {op}"
+
+    def _meta_wrapper(
+        self: torch.Tensor, *args: Any, **kwargs: Any
+    ) -> torch.Tensor:
+      if _meta_registrations.device_hint(self) == "tpu":
+        return tpu_impl(self, *args, **kwargs)
+      return upstream_impl(self, *args, **kwargs)
+
+    op.py_kernels.pop(meta_key, None)
+    _decomp.meta_table[op] = _meta_wrapper
+    meta_lib.impl(op, _meta_wrapper, allow_override=True)
+    op.py_impl(meta_key)(_meta_wrapper)
+
+  for op_packet, tpu_impl in (
+      (torch.ops.aten._fft_c2c, _tpu_fft_c2c_meta),
+      (torch.ops.aten._fft_r2c, _tpu_fft_r2c_meta),
+      (torch.ops.aten._fft_c2r, _tpu_fft_c2r_meta),
+  ):
+    for op in (op_packet.default, op_packet.out):
+      _install_fft_override(op, tpu_impl)
+  # pylint: enable=protected-access
+
+
 def register() -> None:
   """Registers TPU Meta kernel overrides."""
   global _meta_lib
@@ -270,3 +369,4 @@ def register() -> None:
   _patch_addmm_dtype_meta(_meta_lib)
   _patch_bmm_dtype_meta(_meta_lib)
   _patch_fused_dropout_meta(_meta_lib)
+  _patch_fft_meta(_meta_lib)
