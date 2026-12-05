@@ -31,10 +31,10 @@
 #include "absl/status/statusor.h"
 #include "absl/types/span.h"
 #include "csrc/common/aten_utils.h"
+#include "csrc/common/cache_key.h"
 #include "csrc/common/dimension_types.h"
 #include "csrc/common/dtype.h"
 #include "csrc/common/error_utils.h"
-#include "csrc/common/fixed_size_span.h"
 #include "csrc/common/utils.h"
 #include "csrc/eager/device_buffer.h"
 #include "csrc/eager/op_dispatcher.h"
@@ -59,10 +59,44 @@ struct GroupNormBackwardShloResults {
 
 namespace {
 
+// Builds `ds` and `db` of the group norm backward (see below), which all the
+// gradients depend on, in the computation dtype of `input_op`.
+absl::StatusOr<MlirOpResults<2>> BuildGroupNormBackwardReductions(
+    mlir::MlirOp grad_output_op, mlir::MlirOp input_op, const int64_t n,
+    const int64_t c, const int64_t h_w) {
+  mlir::MlirBuilder& builder = input_op.getBuilder();
+  TT_ASSIGN_OR_RETURN(const mlir::ElementType comp_elem_type,
+                      InferComputationDtype(GetElementTypeOrDie(input_op)));
+  TT_ASSIGN_OR_RETURN(mlir::MlirOp grad_output_comp,
+                      CastIfNeeded(grad_output_op, comp_elem_type));
+  TT_ASSIGN_OR_RETURN(mlir::MlirOp input_comp,
+                      CastIfNeeded(input_op, comp_elem_type));
+  const mlir::Type comp_type = GetTensorTypeOrDie(input_comp).getElementType();
+  mlir::MlirOp zeros = MakeScalarConstant(builder, 0.0, comp_type);
+  const auto sum_reduce_builder = [comp_type](mlir::RegionBuilder& rb) {
+    mlir::stablehlo::buildReduceBody<mlir::stablehlo::AddOp>(
+        comp_type, rb.getRegion(), rb.getOpBuilder());
+  };
+
+  // Reshape the inputs to [N, C, HxW], and reduce them to [N, C].
+  const Dimensions n_c_hxw_shape = {n, c, h_w};
+  mlir::MlirOp grad_output_reshaped =
+      mlir::stablehlo::Reshape(grad_output_comp, n_c_hxw_shape);
+  mlir::MlirOp input_reshaped =
+      mlir::stablehlo::Reshape(input_comp, n_c_hxw_shape);
+  mlir::MlirOp mul_in_grad =
+      mlir::stablehlo::Mul(grad_output_reshaped, input_reshaped);
+  mlir::MlirOp ds = mlir::stablehlo::Reduce(builder, mul_in_grad, zeros,
+                                            sum_reduce_builder, {2})[0];
+  mlir::MlirOp db = mlir::stablehlo::Reduce(builder, grad_output_reshaped,
+                                            zeros, sum_reduce_builder, {2})[0];
+  return MlirOpResults<2>{ds, db};
+}
+
 // Math pseudo code, referencing pytorch decomposition:
 // py/torch/_decomp/decompositions.py;l=1512
 //
-// Common parts:
+// Common parts (see BuildGroupNormBackwardReductions):
 //   cpg = C // group
 //   ds = sum(grad_output * input, dim=2)  -> [N, C]
 //   db = sum(grad_output, dim=2)          -> [N, C]
@@ -90,8 +124,9 @@ namespace {
 //   d_bias = sum(db, dim=0) -> [C]
 absl::StatusOr<GroupNormBackwardShloResults> BuildGroupNormBackwardShlo(
     mlir::MlirOp grad_output_op, mlir::MlirOp input_op, mlir::MlirOp mean_op,
-    mlir::MlirOp rstd_op, std::optional<mlir::MlirOp> weight_op, int64_t n,
-    int64_t c, int64_t h_w, int64_t group, std::array<bool, 3> output_mask) {
+    mlir::MlirOp rstd_op, std::optional<mlir::MlirOp> weight_op,
+    mlir::MlirOp ds, mlir::MlirOp db, int64_t n, int64_t c, int64_t h_w,
+    int64_t group, std::array<bool, 3> output_mask) {
   mlir::MlirBuilder& builder = input_op.getBuilder();
   const mlir::RankedTensorType input_type = GetTensorTypeOrDie(input_op);
   const mlir::ElementType input_elem_type = GetElementTypeOrDie(input_op);
@@ -124,19 +159,7 @@ absl::StatusOr<GroupNormBackwardShloResults> BuildGroupNormBackwardShlo(
         comp_type, rb.getRegion(), rb.getOpBuilder());
   };
 
-  // 0. Reshape Inputs to [N, C, HxW]
   int64_t cpg = c / group;
-  Dimensions n_c_hxw_shape = {n, c, h_w};
-  auto grad_output_reshaped =
-      mlir::stablehlo::Reshape(grad_output_comp, n_c_hxw_shape);
-  auto input_reshaped = mlir::stablehlo::Reshape(input_comp, n_c_hxw_shape);
-
-  // 1. Compute Common Terms. ds and db are [N, C]
-  auto mul_in_grad = mlir::stablehlo::Mul(grad_output_reshaped, input_reshaped);
-  auto ds = mlir::stablehlo::Reduce(builder, mul_in_grad, zeros,
-                                    sum_reduce_builder, {2})[0];
-  auto db = mlir::stablehlo::Reduce(builder, grad_output_reshaped, zeros,
-                                    sum_reduce_builder, {2})[0];
 
   // Initialize Outputs with Default Zeros
   mlir::MlirOp d_input_op = MakeConstantLike(input_op, 0.0);
@@ -368,9 +391,6 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> AtenNativeGroupNormBackward(
               << "expected weight to have " << c << " elements"
               << ", got " << (weight ? weight->numel() : -1);
         }
-        Dimensions weight_grad_dims =
-            output_mask[1] ? Dimensions{c} : Dimensions();
-        Dimensions bias_grad_dims = {c};
 
         mlir::ElementType weight_dtype = input_dtype;
         if (has_weight) {
@@ -378,26 +398,27 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> AtenNativeGroupNormBackward(
                                                weight->scalar_type()));
         }
 
-        auto op_builder = [n, c, h_w, group, output_mask](
-                              absl::Span<const mlir::MlirOp> inputs,
-                              mlir::MlirBuilder& builder)
-            -> absl::StatusOr<MlirOpResults<3>> {
+        // Builds the gradients enabled in `mask` from `reductions`, the `ds`
+        // and `db` built by BuildGroupNormBackwardReductions.
+        const auto build_gradients = [n, c, h_w, group, has_weight](
+                                         absl::Span<const mlir::MlirOp> inputs,
+                                         const MlirOpResults<2>& reductions,
+                                         const std::array<bool, 3> mask)
+            -> absl::StatusOr<GroupNormBackwardShloResults> {
           auto grad_out_op = inputs[0];
           auto input_op = inputs[1];
           auto mean_op = inputs[2];
           auto rstd_op = inputs[3];
 
           std::optional<mlir::MlirOp> weight_op;
-          if (inputs.size() == 5) {
+          if (has_weight) {
             weight_op = inputs[4];
           }
 
-          TT_ASSIGN_OR_RETURN(GroupNormBackwardShloResults results,
-                              BuildGroupNormBackwardShlo(
-                                  grad_out_op, input_op, mean_op, rstd_op,
-                                  weight_op, n, c, h_w, group, output_mask));
-
-          return {{results.grad_input, results.grad_weight, results.grad_bias}};
+          return BuildGroupNormBackwardShlo(
+              grad_out_op, input_op, mean_op, rstd_op, weight_op,
+              /*ds=*/reductions[0], /*db=*/reductions[1], n, c, h_w, group,
+              mask);
         };
 
         // Construct Inputs Vector
@@ -406,21 +427,128 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> AtenNativeGroupNormBackward(
           inputs.push_back(weight.value());
         }
 
-        TT_ASSIGN_OR_THROW(
-            (auto [d_input_buf, d_weight_buf, d_bias_buf]),
-            (DispatchOp<kDynamicSize, 3>(
-                std::move(op_builder),
-                /*inputs=*/inputs,
-                {.out_dtypes = {input_dtype, weight_dtype, input_dtype},
-                 .out_dims_list = {input_dims, weight_grad_dims,
-                                   bias_grad_dims},
-                 .op_param_cache_keys = std::move(param_keys)})));
+        // The input gradient is dispatched as its own op, apart from the
+        // parameter gradients. The outputs of one op share a
+        // `DeviceBufferList`, which frees its device memory only when all of
+        // them are dead, so a single op would keep the activation-sized input
+        // gradient allocated for as long as a parameter's `.grad` lives. The
+        // parameter gradients are small, so they share an op.
+        //
+        // The input gradient needs the reductions `ds` and `db`, and so do the
+        // parameter gradients. When both the input gradient and a parameter
+        // gradient are requested, the parameter op also returns them, and the
+        // input op reuses them instead of computing them again. They are
+        // [N, C], much smaller than the input gradient, so keeping them with
+        // the parameter gradients is cheap. When only the input gradient is
+        // requested, only the input op runs and computes the reductions itself.
+        //
+        // The "gradient" key tells the two ops apart in the compilation cache.
+        // The key also holds the whole `output_mask`, which distinguishes the
+        // input op with shared reductions from the one that computes them.
+        const bool has_param_grads = output_mask[1] || output_mask[2];
+        const bool share_reductions = output_mask[0] && has_param_grads;
+        at::Tensor d_weight;  // UNINITIALIZED_TENSOR_OK
+        at::Tensor d_bias;    // UNINITIALIZED_TENSOR_OK
+        std::vector<at::Tensor> reduction_tensors;
+        if (has_param_grads) {
+          OpParamCacheKeys parameter_op_keys = param_keys.Clone();
+          TT_THROW_IF_ERROR(
+              parameter_op_keys.SetParam("gradient", "parameters"));
+          auto op_builder =
+              [build_gradients, n, c, h_w, share_reductions,
+               param_mask =
+                   std::array<bool, 3>{false, output_mask[1], output_mask[2]}](
+                  absl::Span<const mlir::MlirOp> mlir_inputs,
+                  mlir::MlirBuilder& builder)
+              -> absl::StatusOr<DynamicMlirOpResults> {
+            TT_ASSIGN_OR_RETURN(MlirOpResults<2> reductions,
+                                BuildGroupNormBackwardReductions(
+                                    /*grad_output_op=*/mlir_inputs[0],
+                                    /*input_op=*/mlir_inputs[1], n, c, h_w));
+            TT_ASSIGN_OR_RETURN(
+                GroupNormBackwardShloResults results,
+                build_gradients(mlir_inputs, reductions, param_mask));
+            DynamicMlirOpResults outputs = {results.grad_weight,
+                                            results.grad_bias};
+            if (share_reductions) {
+              outputs.append(reductions.begin(), reductions.end());
+            }
+            return outputs;
+          };
+          // The disabled parameter gradients are placeholders: a scalar for
+          // the weight, and zeros for the bias.
+          const Dimensions weight_grad_dims =
+              output_mask[1] ? Dimensions{c} : Dimensions();
+          const Dimensions bias_grad_dims = {c};
+          const Dimensions reduction_dims = {n, c};
+          std::vector<mlir::ElementType> out_dtypes = {weight_dtype,
+                                                       input_dtype};
+          std::vector<absl::Span<const int64_t>> out_dims_list = {
+              weight_grad_dims, bias_grad_dims};
+          if (share_reductions) {
+            TT_ASSIGN_OR_THROW(const mlir::ElementType reduction_dtype,
+                               InferComputationDtype(input_dtype));
+            out_dtypes.insert(out_dtypes.end(),
+                              {reduction_dtype, reduction_dtype});
+            out_dims_list.insert(out_dims_list.end(),
+                                 {reduction_dims, reduction_dims});
+          }
+          TT_ASSIGN_OR_THROW(
+              std::vector<DeviceBufferRef> results,
+              (DispatchOp<kDynamicSize, kDynamicSize>(
+                  std::move(op_builder), inputs,
+                  {.out_dtypes = out_dtypes,
+                   .out_dims_list = out_dims_list,
+                   .op_param_cache_keys = std::move(parameter_op_keys)})));
+          if (output_mask[1]) {
+            d_weight = MakeTensor(std::move(results[0]));
+          }
+          if (output_mask[2]) {
+            d_bias = MakeTensor(std::move(results[1]));
+          }
+          if (share_reductions) {
+            reduction_tensors.push_back(MakeTensor(std::move(results[2])));
+            reduction_tensors.push_back(MakeTensor(std::move(results[3])));
+          }
+        }
 
-        // Return Results (handling masks and optional weight)
-        return {
-            output_mask[0] ? MakeTensor(std::move(d_input_buf)) : at::Tensor(),
-            output_mask[1] ? MakeTensor(std::move(d_weight_buf)) : at::Tensor(),
-            output_mask[2] ? MakeTensor(std::move(d_bias_buf)) : at::Tensor()};
+        at::Tensor d_input;  // UNINITIALIZED_TENSOR_OK
+        if (output_mask[0]) {
+          TT_THROW_IF_ERROR(param_keys.SetParam("gradient", "input"));
+          std::vector<at::Tensor> d_input_inputs = inputs;
+          d_input_inputs.insert(d_input_inputs.end(), reduction_tensors.begin(),
+                                reduction_tensors.end());
+          auto op_builder =
+              [build_gradients, n, c, h_w, share_reductions](
+                  absl::Span<const mlir::MlirOp> mlir_inputs,
+                  mlir::MlirBuilder& builder) -> absl::StatusOr<mlir::MlirOp> {
+            // When shared, the parameter op's reductions are the last two
+            // inputs.
+            TT_ASSIGN_OR_RETURN(
+                const MlirOpResults<2> reductions,
+                share_reductions
+                    ? absl::StatusOr<MlirOpResults<2>>(
+                          MlirOpResults<2>{mlir_inputs[mlir_inputs.size() - 2],
+                                           mlir_inputs[mlir_inputs.size() - 1]})
+                    : BuildGroupNormBackwardReductions(
+                          /*grad_output_op=*/mlir_inputs[0],
+                          /*input_op=*/mlir_inputs[1], n, c, h_w));
+            TT_ASSIGN_OR_RETURN(
+                GroupNormBackwardShloResults results,
+                build_gradients(mlir_inputs, reductions, {true, false, false}));
+            return results.grad_input;
+          };
+          TT_ASSIGN_OR_THROW(
+              DeviceBufferRef d_input_buf,
+              DispatchOp<kDynamicSize>(
+                  std::move(op_builder), d_input_inputs,
+                  {.out_dtype = input_dtype,
+                   .out_dims = input_dims,
+                   .op_param_cache_keys = std::move(param_keys)}));
+          d_input = MakeTensor(std::move(d_input_buf));
+        }
+
+        return {std::move(d_input), std::move(d_weight), std::move(d_bias)};
       });
 }
 }  // namespace torch_tpu
