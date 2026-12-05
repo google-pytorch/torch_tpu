@@ -627,6 +627,7 @@ UnboundedDynamicKernelRegistration GetNonzeroUnboundedDynamicKernel() {
                   UnaryOpExtentlessKey(OpName::kNonzero, kRank, kDtype,
                                        /*out_rank=*/2, mlir::ElementType::I64),
                   static_cast<int>(GetNonzeroKernelId(kRank, kTileMinorDim))),
+              .op_name = OpName::kNonzero,
               .enabled_by_default = true,
           },
   };
