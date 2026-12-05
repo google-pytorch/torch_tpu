@@ -40,6 +40,7 @@ from absl.testing import parameterized
 from scipy import stats
 import torch
 from torch._dynamo import testing as dynamo_testing
+from torch._functorch import config as functorch_config
 from torch._subclasses import fake_tensor
 from torch.fx.experimental import symbolic_shapes
 from torch.fx.experimental.proxy_tensor import make_fx
@@ -2457,6 +2458,128 @@ class OpsUnitTest(TorchTpuVsCpuTestBase):
         out,
         torch.sigmoid(x).to(torch.float64),
     )
+
+  @parameterized.named_parameters(
+      ("int8", torch.int8, [-2, -1, 0, 1, 2]),
+      ("uint8", torch.uint8, [0, 1, 2, 3]),
+      ("int16", torch.int16, [-2, -1, 0, 1, 2]),
+      ("int32", torch.int32, [-2, -1, 0, 1, 2]),
+      ("int64", torch.int64, [-2, -1, 0, 1, 2]),
+      ("bool", torch.bool, [False, True]),
+  )
+  def test_sigmoid_default_dtype_float64_integral(self, in_dtype, values):
+    x_cpu = torch.tensor(values, dtype=in_dtype)
+    x_tpu = x_cpu.to("tpu")
+
+    res_f32 = torch.sigmoid(x_tpu)
+    self.assertEqual(res_f32.dtype, torch.float32)
+
+    with set_default_dtype(torch.float64):
+      expected_f64 = torch.sigmoid(x_cpu)
+      res_f64 = torch.sigmoid(x_tpu)
+      self.assertEqual(res_f64.dtype, torch.float64)
+      self.assert_close(
+          golden_result=expected_f64,
+          torch_tpu_result=res_f64,
+          rtol=1e-12,
+          atol=1e-12,
+      )
+
+      out_cpu = torch.empty_like(x_cpu, dtype=torch.float64)
+      torch.sigmoid(x_cpu, out=out_cpu)
+      out_tpu = torch.empty_like(x_tpu, dtype=torch.float64)
+      ret = torch.sigmoid(x_tpu, out=out_tpu)
+      self.assertIs(ret, out_tpu)
+      self.assertEqual(out_tpu.dtype, torch.float64)
+      self.assert_close(
+          golden_result=out_cpu,
+          torch_tpu_result=out_tpu,
+          rtol=1e-12,
+          atol=1e-12,
+      )
+
+      (foreach_f64,) = torch._foreach_sigmoid([x_tpu])
+      self.assertEqual(foreach_f64.dtype, torch.float64)
+      self.assert_close(
+          golden_result=expected_f64,
+          torch_tpu_result=foreach_f64,
+          rtol=1e-12,
+          atol=1e-12,
+      )
+
+    res_f32_after = torch.sigmoid(x_tpu)
+    self.assertEqual(res_f32_after.dtype, torch.float32)
+    self.assert_close(
+        golden_result=torch.sigmoid(x_cpu),
+        torch_tpu_result=res_f32_after,
+    )
+
+  @parameterized.named_parameters(
+      (
+          "bfloat16_default_float32_out",
+          torch.bfloat16,
+          torch.int32,
+          [1, 2],
+          torch.float32,
+          1e-4,
+      ),
+      (
+          "float32_default_float64_out",
+          torch.float32,
+          torch.int64,
+          [-2, -1, 0, 1, 2],
+          torch.float64,
+          1e-6,
+      ),
+      (
+          "float64_default_float32_out",
+          torch.float64,
+          torch.int64,
+          [-2, -1, 0, 1, 2],
+          torch.float32,
+          1e-7,
+      ),
+  )
+  def test_sigmoid_out_integral_follows_default_dtype(
+      self, default_dtype, in_dtype, values, out_dtype, tol
+  ):
+    with set_default_dtype(default_dtype):
+      x_cpu = torch.tensor(values, dtype=in_dtype)
+      out_cpu = torch.empty(x_cpu.shape, dtype=out_dtype)
+      torch.sigmoid(x_cpu, out=out_cpu)
+      out_tpu = torch.empty(x_cpu.shape, dtype=out_dtype, device="tpu")
+      torch.sigmoid(x_cpu.to("tpu"), out=out_tpu)
+      self.assert_close(
+          golden_result=out_cpu,
+          torch_tpu_result=out_tpu,
+          rtol=tol,
+          atol=tol,
+      )
+
+  def test_sigmoid_integral_to_float64_compiled(self):
+    x_cpu = torch.tensor([-2, -1, 0, 1, 2], dtype=torch.int64)
+    x_tpu = x_cpu.to("tpu")
+
+    # Define a Python function so Dynamo caches on its own code object rather
+    # than sharing `wrap_inline`'s `inner` frame across built-in callables.
+    def sigmoid_fn(x):
+      return torch.sigmoid(x)
+
+    with (
+        functorch_config.patch(enable_autograd_cache=False),
+        set_default_dtype(torch.float64),
+    ):
+      compiled_sigmoid = torch.compile(
+          sigmoid_fn, backend="tpu", fullgraph=True, dynamic=False
+      )
+      actual_f64 = compiled_sigmoid(x_tpu)
+      self.assertEqual(actual_f64.dtype, torch.float64)
+      self.assert_close(
+          golden_result=torch.sigmoid(x_cpu),
+          torch_tpu_result=actual_f64,
+          rtol=1e-12,
+          atol=1e-12,
+      )
 
   @parameterized.product(
       op_and_domain=[
@@ -21369,6 +21492,7 @@ class OpsUnitTest(TorchTpuVsCpuTestBase):
       ("log2_out", torch.log2, (7,)),
       ("reciprocal_out", torch.reciprocal, (3,)),
       ("rsqrt_out", torch.rsqrt, (3,)),
+      ("sigmoid_out", torch.sigmoid, (1,)),
       ("sin_out", torch.sin, (1,)),
       ("sinh_out", torch.sinh, (1,)),
       ("sqrt_out", torch.sqrt, (3,)),
@@ -21432,6 +21556,7 @@ class OpsUnitTest(TorchTpuVsCpuTestBase):
       ("erf_out", torch.erf),
       ("erfinv_out", torch.erfinv),
       ("lgamma_out", torch.lgamma),
+      ("sigmoid_out", torch.sigmoid),
   )
   def test_unary_float_out_bool_default_dtype(self, op_fn):
     bool_cpu = torch.tensor([False, True], dtype=torch.bool)
@@ -21467,7 +21592,9 @@ class OpsUnitTest(TorchTpuVsCpuTestBase):
       torch.erf(x_f32, out=out_f32).cpu()
       torch.erfinv(x_f32, out=out_f32).cpu()
       torch.lgamma(x_f32, out=out_f32).cpu()
+      torch.sigmoid(x_f32, out=out_f32).cpu()
       torch.cos(x_c64, out=out_c64).cpu()
+      torch.sigmoid(x_c64, out=out_c64).cpu()
     with utils.count_tpu_compilations(clear_cache=False) as compilations:
       for default_dtype in (torch.bfloat16, torch.float16):
         with set_default_dtype(default_dtype):
@@ -21475,7 +21602,9 @@ class OpsUnitTest(TorchTpuVsCpuTestBase):
           torch.erf(x_f32, out=out_f32).cpu()
           torch.erfinv(x_f32, out=out_f32).cpu()
           torch.lgamma(x_f32, out=out_f32).cpu()
+          torch.sigmoid(x_f32, out=out_f32).cpu()
           torch.cos(x_c64, out=out_c64).cpu()
+          torch.sigmoid(x_c64, out=out_c64).cpu()
     self.assertEqual(compilations.count, 0)
 
   def test_flip_scalar_and_empty_dims(self):

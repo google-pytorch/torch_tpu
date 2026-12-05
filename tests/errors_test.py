@@ -16946,6 +16946,16 @@ Note: this function is intended to be used with the output produced by torch.lin
     ):
       torch.sigmoid(t, out=out)
 
+  def test_sigmoid_integral_out_dtype_mismatch(self):
+    t = torch.ones(5, device=et.device(), dtype=torch.int64)
+    out = torch.empty(5, device=et.device(), dtype=torch.int64)
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""sigmoid(): result type float32 can't be cast to the desired output type int64""",
+        gpu="""result type Float can't be cast to the desired output type Long""",
+    ):
+      torch.sigmoid(t, out=out)
+
   def test_logit_out_dtype_mismatch(self):
     t = torch.ones(5, device=et.device(), dtype=torch.float32)
     out = torch.empty(5, device=et.device(), dtype=torch.int32)

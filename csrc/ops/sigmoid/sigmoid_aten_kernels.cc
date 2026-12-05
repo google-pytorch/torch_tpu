@@ -205,13 +205,12 @@ absl::Status LogSigmoidBackward(const at::Tensor& grad_output,
 
 }  // namespace
 
-absl::StatusOr<mlir::MlirOp> BuildSigmoidShlo(mlir::MlirOp input_op) {
-  // TODO: We should not be converting unsupported dtypes to support certain
-  // dtypes. This leads to unexpected precision loss.
-  // Convert integral dtypes to float since StableHLO doesn't support
-  // floating-point ops for integer dtypes.
-  TT_ASSIGN_OR_RETURN(input_op,
-                      ConvertIfInteger(input_op, mlir::ElementType::F32));
+absl::StatusOr<mlir::MlirOp> BuildSigmoidShlo(
+    mlir::MlirOp input_op, const mlir::ElementType out_dtype) {
+  // Convert integral and boolean dtypes to `out_dtype` before evaluating
+  // sigmoid since StableHLO doesn't support floating-point ops for integer
+  // dtypes.
+  TT_ASSIGN_OR_RETURN(input_op, ConvertIfInteger(input_op, out_dtype));
   const mlir::ElementType orig_dtype = GetElementTypeOrDie(input_op);
   TT_ASSIGN_OR_RETURN(const mlir::ElementType compute_dtype,
                       InferComputationDtype(orig_dtype));
@@ -226,17 +225,20 @@ absl::StatusOr<mlir::MlirOp> BuildSigmoidShlo(mlir::MlirOp input_op) {
 }
 
 at::Tensor& AtenSigmoidOut(const at::Tensor& self, at::Tensor& out) {
-  TT_KERNEL(OpName::kSigmoidOut, _, (self, out), {
-    const auto comp_type = ToAccumulateType(self.scalar_type());
-    TT_ASSIGN_OR_THROW(const auto computation_dtype,
-                       ConvertTo<mlir::ElementType>(comp_type));
-    TT_ASSIGN_OR_THROW(const auto out_dtype,
-                       ConvertTo<mlir::ElementType>(InferOutputDtype(self)));
-    TT_THROW_IF_ERROR(
-        UnaryOpOut(self, out, BuildSigmoidShlo,
-                   {.op_param_cache_keys = OpParamCacheKeys::Empty(),
-                    .out_dtype = out_dtype,
-                    .computation_dtype = computation_dtype}));
+  TT_KERNEL(OpName::kSigmoidOut, param_keys, (self, out), {
+    const c10::ScalarType out_scalar_type = InferOutputDtype(self);
+    if (!IsFloatingPoint(self) && !IsComplex(self)) {
+      TT_THROW_IF_ERROR(param_keys.SetParam("default_dtype", out_scalar_type));
+    }
+    TT_ASSIGN_OR_THROW(const mlir::ElementType out_dtype,
+                       ConvertTo<mlir::ElementType>(out_scalar_type));
+    MlirUnaryOpBuilder op_builder =
+        [out_dtype](mlir::MlirOp input_op) -> absl::StatusOr<mlir::MlirOp> {
+      return BuildSigmoidShlo(input_op, out_dtype);
+    };
+    TT_THROW_IF_ERROR(UnaryOpOut(self, out, std::move(op_builder),
+                                 {.op_param_cache_keys = std::move(param_keys),
+                                  .out_dtype = out_dtype}));
     return out;
   });
 }
