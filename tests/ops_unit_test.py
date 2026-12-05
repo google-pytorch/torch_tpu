@@ -25888,6 +25888,35 @@ class OpsGradUnitTest(TorchTpuVsCpuTestBase):
         self.assertEqual(actual.shape, (0,))
         utils.assert_close(actual=actual, expected=expected)
 
+  def test_layer_norm_backward_frees_grad_input(self):
+    # `x` and its gradient are 32 MiB each, the gradients of the weight and the
+    # bias are 4 KiB each.
+    _assert_backward_frees_grad_input(
+        self,
+        (8192, 1024),
+        ((1024,), (1024,)),
+        lambda x, w, b: torch.nn.functional.layer_norm(x, (1024,), w, b),
+    )
+
+  @parameterized.named_parameters(
+      (
+          "with_weight",
+          ((16,), (16,)),
+          lambda x, w, b: torch.nn.functional.layer_norm(x, (16,), w, b),
+      ),
+      (
+          "without_weight",
+          ((16,),),
+          lambda x, b: torch.nn.functional.layer_norm(x, (16,), None, b),
+      ),
+  )
+  def test_layer_norm_backward_of_each_requires_grad_subset(
+      self, param_shapes, fn
+  ):
+    _assert_backward_of_each_requires_grad_subset(
+        self, (6, 16), param_shapes, fn
+    )
+
   def test_layer_norm_backward(self):
     def fn(device):
       c, h, w = 2, 2, 4
