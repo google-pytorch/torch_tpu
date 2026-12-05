@@ -36,6 +36,7 @@
 #include "absl/types/span.h"
 #include "csrc/common/device_type.h"
 #include "csrc/common/dimension_types.h"
+#include "xla/future.h"
 #include "xla/layout.h"
 #include "xla/pjrt/host_memory_allocator.h"
 #include "xla/pjrt/pjrt_client.h"
@@ -221,8 +222,22 @@ class PjrtBackend {
                                                absl::Span<const int64_t> dims)
       ABSL_LOCKS_EXCLUDED(mutex_);
 
-  // Shuts down the PjRt runtime and resets the global state.
-  void Shutdown() ABSL_LOCKS_EXCLUDED(mutex_);
+  // Retains `ephemeral_buffers` until `future` becomes ready, and tracks the
+  // pending callback so `Shutdown()` waits for those buffers to be destroyed
+  // before destroying the PjRt client. Callers must stop calling
+  // `RetainUntilReady()` before `Shutdown()` (and must not call it
+  // concurrently with `Shutdown()`). Deleters of `ephemeral_buffers` must not
+  // re-enter `PjrtBackend`, because `Shutdown()` holds `mutex_` while draining
+  // pending callbacks.
+  void RetainUntilReady(
+      xla::Future<> future,
+      std::vector<std::shared_ptr<xla::PjRtBuffer>> ephemeral_buffers)
+      ABSL_LOCKS_EXCLUDED(ephemeral_callbacks_mu_);
+
+  // Shuts down the PjRt runtime and resets the global state. Drains pending
+  // `RetainUntilReady()` callbacks while holding `mutex_`, before destroying
+  // the PjRt client.
+  void Shutdown() ABSL_LOCKS_EXCLUDED(mutex_, ephemeral_callbacks_mu_);
 
  private:
   friend class absl::NoDestructor<PjrtBackend>;
@@ -252,6 +267,11 @@ class PjrtBackend {
   bool tpu_reachable_ ABSL_GUARDED_BY(mutex_) = true;
   // Default layouts of `client_`, cleared on Shutdown.
   DefaultLayoutCache default_layout_cache_;
+  absl::Mutex ephemeral_callbacks_mu_;
+  // Number of `RetainUntilReady()` callbacks that still hold buffers.
+  // `Shutdown()` waits until it is zero.
+  int64_t pending_ephemeral_callbacks_
+      ABSL_GUARDED_BY(ephemeral_callbacks_mu_) = 0;
   std::atomic<BadForkChecker> bad_fork_checker_{nullptr};
   std::atomic<OnInitializedHook> on_initialized_hook_{nullptr};
 };

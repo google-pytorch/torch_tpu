@@ -29,6 +29,7 @@
 
 #include "absl/base/no_destructor.h"
 #include "absl/base/nullability.h"
+#include "absl/cleanup/cleanup.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/log/absl_check.h"
 #include "absl/log/absl_log.h"
@@ -51,6 +52,7 @@
 #include "tsl/profiler/lib/profiler_interface.h"
 #include "xla/backends/profiler/plugin/plugin_tracer.h"  // IWYU pragma: keep for xla::profiler::PluginTracer
 #include "xla/backends/profiler/plugin/profiler_c_api.h"
+#include "xla/future.h"
 #include "xla/layout.h"
 #include "xla/pjrt/c/pjrt_c_api.h"
 #include "xla/pjrt/c/pjrt_c_api_helpers.h"
@@ -525,11 +527,39 @@ absl::StatusOr<xla::Layout> PjrtBackend::GetDefaultLayout(
   return default_layout_cache_.Get(*client, element_type, dims);
 }
 
+void PjrtBackend::RetainUntilReady(
+    xla::Future<> future,
+    std::vector<std::shared_ptr<xla::PjRtBuffer>> ephemeral_buffers) {
+  {
+    absl::MutexLock lock(ephemeral_callbacks_mu_);
+    ++pending_ephemeral_callbacks_;
+  }
+  // Runs when the `OnReady` callback is destroyed, whether or not it ran. It
+  // destroys the buffers before it lets `Shutdown()` destroy the client.
+  absl::Cleanup release_buffers =
+      [this, buffers = std::move(ephemeral_buffers)]() mutable {
+        buffers.clear();
+        absl::MutexLock lock(ephemeral_callbacks_mu_);
+        --pending_ephemeral_callbacks_;
+      };
+  std::move(future).OnReady(
+      [release_buffers = std::move(release_buffers)](absl::Status) {});
+}
+
 void PjrtBackend::Shutdown() {
   if (IsInBadFork()) {
     return;
   }
   absl::MutexLock lock(mutex_);
+  // Wait until every `RetainUntilReady()` callback has destroyed its buffers.
+  {
+    const auto no_pending_callbacks = [this] {
+      ephemeral_callbacks_mu_.AssertReaderHeld();  // For annotalysis.
+      return pending_ephemeral_callbacks_ == 0;
+    };
+    absl::MutexLock cb_lock(ephemeral_callbacks_mu_);
+    ephemeral_callbacks_mu_.Await(absl::Condition(&no_pending_callbacks));
+  }
   if (!init_attempted_) {
     return;
   }
