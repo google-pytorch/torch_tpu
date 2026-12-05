@@ -386,11 +386,6 @@ ACCURACY_OVERRIDES_VS_GPU = {
         torch.float16: {"rtol": 2e-1, "atol": 3e-1},
         torch.float32: {"rtol": 5.1e-1, "atol": 3e-1},
     },
-    "col2im": {
-        torch.complex64: {"rtol": 2.3e-2},
-        torch.float16: {"rtol": 2.1e-2, "atol": 4.2e-2},
-        torch.float32: {"rtol": 1.8e-2, "atol": 3.4e-2},
-    },
     "cos": {
         torch.complex64: {"rtol": 4.5e-6},
     },
@@ -891,11 +886,6 @@ ACCURACY_OVERRIDES_VS_GPU_COMPILED = {
     },
     "cdist": {
         torch.float32: {"rtol": 5.1e-6},
-    },
-    "col2im": {
-        torch.complex64: {"rtol": 5.8e-3, "atol": 6.1e-3},
-        torch.float16: {"rtol": 1.9e-3, "atol": 2.4e-3},
-        torch.float32: {"rtol": 1.4e-3, "atol": 2.4e-3},
     },
     "cos": {
         torch.complex64: {"rtol": 4.6e-6},
