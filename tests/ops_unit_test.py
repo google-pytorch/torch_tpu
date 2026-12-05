@@ -2039,6 +2039,117 @@ class OpsUnitTest(TorchTpuVsCpuTestBase):
     )
     utils.assert_close(out_resized.cpu(), expected_matrix)
 
+  @parameterized.named_parameters(
+      ("complex64", torch.complex64, 1e-4, 1e-4),
+      ("complex128", torch.complex128, 1e-12, 1e-12),
+  )
+  def test_logcumsumexp_complex_special_values(self, dtype, rtol, atol):
+    device = torch.device("tpu")
+    oss_libtpu_ver = utils.libtpu_version() if oss_utils.is_oss() else None
+    if (
+        dtype == torch.complex128
+        and oss_libtpu_ver is not None
+        and oss_libtpu_ver < (0, 0, 52)
+    ):
+      # Emulated float64 sin/cos on TPU v5e loses precision (~1e-8) on
+      # libtpu < 0.0.52.
+      rtol = 1e-6
+      atol = 1e-6
+    inf = float("inf")
+    nan = float("nan")
+    cases = [
+        # Negative infinity real parts avoid NaN from (-inf) - (-inf) and match
+        # CPU/CUDA behavior.
+        (
+            "neg_inf_real",
+            [
+                complex(-inf, 2.0),
+                complex(-inf, 3.0),
+                complex(1.0, 4.0),
+                complex(-inf, 5.0),
+            ],
+        ),
+        # Positive infinity real parts: same phase and opposite phase.
+        (
+            "pos_inf_same_phase",
+            [complex(1.0, 2.0), complex(inf, 0.0), complex(inf, 0.0)],
+        ),
+        (
+            "pos_inf_opposite_phase",
+            [complex(inf, 0.0), complex(inf, torch.pi)],
+        ),
+        # Infectious NaNs in real and imaginary parts, including with -inf real.
+        (
+            "nan_real",
+            [complex(1.0, 2.0), complex(nan, 3.0), complex(4.0, 5.0)],
+        ),
+        (
+            "nan_imag",
+            [complex(1.0, 2.0), complex(3.0, nan), complex(4.0, 5.0)],
+        ),
+        (
+            "neg_inf_real_nan_imag",
+            [complex(-inf, nan), complex(-inf, 2.0), complex(1.0, 0.0)],
+        ),
+        # Near-cancellation (phase ~pi, well-conditioned) and large real-part
+        # stability without overflow.
+        ("near_cancellation", [complex(1.0, 0.0), complex(1.0, 3.0)]),
+        (
+            "large_real_parts",
+            [complex(1e4, 1.0), complex(1.0, 2.0), complex(1e4, -1.0)],
+        ),
+        # Empty tensor along scan dim.
+        ("empty", []),
+    ]
+    for name, values in cases:
+      with self.subTest(case=name):
+        if (
+            name == "pos_inf_same_phase"
+            and dtype == torch.complex128
+            and oss_libtpu_ver is not None
+            and oss_libtpu_ver < (0, 0, 51)
+        ):
+          self.skipTest(
+              "Emulated float64 log(+inf) returns NaN on TPU v5e with"
+              " libtpu < 0.0.51."
+          )
+        x_cpu = torch.tensor(values, dtype=dtype)
+        expected = torch.logcumsumexp(x_cpu, dim=0)
+        actual = torch.logcumsumexp(x_cpu.to(device), dim=0)
+        self.assertEqual(actual.dtype, dtype)
+        self.assertEqual(actual.shape, expected.shape)
+        utils.assert_close(actual.cpu(), expected, rtol=rtol, atol=atol)
+
+  def test_logcumsumexp_complex_out_casting(self):
+    device = torch.device("tpu")
+    # float32 -> complex64 via aten._logcumsumexp.out
+    x_f32 = torch.tensor([1.0, 2.0, 3.0], dtype=torch.float32)
+    out_c64 = torch.empty(0, dtype=torch.complex64, device=device)
+    torch.ops.aten._logcumsumexp.out(x_f32.to(device), 0, out=out_c64)
+    expected_c64 = torch.logcumsumexp(x_f32.to(torch.complex64), dim=0)
+    self.assertEqual(out_c64.dtype, torch.complex64)
+    utils.assert_close(out_c64.cpu(), expected_c64)
+
+    # complex64 -> complex128 and complex128 -> complex64
+    x_c64 = torch.tensor([1.0 + 2.0j, 3.0 - 1.0j], dtype=torch.complex64)
+    out_c128 = torch.empty(0, dtype=torch.complex128, device=device)
+    torch.ops.aten._logcumsumexp.out(x_c64.to(device), 0, out=out_c128)
+    expected_c128 = torch.logcumsumexp(x_c64.to(torch.complex128), dim=0)
+    self.assertEqual(out_c128.dtype, torch.complex128)
+    utils.assert_close(out_c128.cpu(), expected_c128)
+
+    out_c64_down = torch.empty(0, dtype=torch.complex64, device=device)
+    torch.ops.aten._logcumsumexp.out(
+        x_c64.to(torch.complex128).to(device), 0, out=out_c64_down
+    )
+    self.assertEqual(out_c64_down.dtype, torch.complex64)
+    utils.assert_close(
+        out_c64_down.cpu(),
+        expected_c128.to(torch.complex64),
+        rtol=1.3e-5,
+        atol=2.8e-5,
+    )
+
   def test_cumsum_out_dtype(self):
     device = torch.device("tpu")
     x = torch.tensor([1, 2, 3, 4], dtype=torch.int32, device=device)

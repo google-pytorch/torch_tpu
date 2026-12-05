@@ -532,6 +532,7 @@ ACCURACY_OVERRIDES_VS_GPU = {
     },
     "logcumsumexp": {
         torch.bfloat16: {"atol": 3.7e-5},
+        torch.complex64: {"rtol": 1.3e-5, "atol": 2.8e-5},
         torch.float16: {"rtol": 1.2e-3, "atol": 5.9e-4},
         torch.float32: {"rtol": 5e-5, "atol": 3.2e-5},
     },
@@ -1035,6 +1036,7 @@ ACCURACY_OVERRIDES_VS_GPU_COMPILED = {
     },
     "logcumsumexp": {
         torch.bfloat16: {"atol": 3.7e-5},
+        torch.complex64: {"rtol": 1.3e-5, "atol": 2.8e-5},
         torch.float16: {"rtol": 1.2e-3, "atol": 5.9e-4},
         torch.float32: {"rtol": 5e-5, "atol": 3.2e-5},
     },
@@ -1326,8 +1328,8 @@ ACCURACY_OVERRIDES_GRAD_VS_GPU: dict[
             torch.float32: {"rtol": 8e-4, "atol": 2.6e-4},
         },
         "logcumsumexp": {
-            torch.bfloat16: {"rtol": 7.3e-2, "atol": 3.3e-2},
-            torch.float16: {"rtol": 9.4e-3, "atol": 4.7e-3},
+            torch.bfloat16: {"rtol": 3.8e-2, "atol": 9.4e-3},
+            torch.float16: {"rtol": 5.2e-3, "atol": 4.7e-3},
             torch.float32: {"rtol": 1.4e-4, "atol": 6.5e-5},
         },
         "lstm.input": {
@@ -3390,11 +3392,8 @@ class TestOps(op_testing.OpInfoTestBase):
   def test_logcumsumexp(self):
     self.do_test_op(
         "logcumsumexp",
-        # logcumsumexp is a floating-point op: integer inputs are
-        # unsupported (the reference sample generator itself overflows for
-        # them), and the max-based logaddexp combiner has no defined extension
-        # to complex.
-        exclude_dtypes=COMPLEX_DTYPES + INTEGRAL_DTYPES,
+        # logcumsumexp only supports floating-point and complex dtypes.
+        exclude_dtypes=INTEGRAL_DTYPES,
     )
 
   def test_logical_and(self):
