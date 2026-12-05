@@ -1211,6 +1211,7 @@ torch_tpu_cc_library(
         ":device_buffer",
         ":eager_mode",
         ":execution_task",
+        ":graph_capture_state",
         ":split_traversal",
         ":structured_log_buffer",
         "//csrc/common:cache_key",
@@ -1256,12 +1257,16 @@ torch_tpu_cc_test(
         ":device_buffer_utils",
         ":eager_mode",
         ":events_queue",
+        ":execution_task",
         ":materialize",
         ":split_traversal",
         ":structured_log_buffer",
         ":tensor_to_buffer",
         ":tpu_hooks",
+        ":traversal",
+        ":traversal_utils",
         "//csrc/common:cache_key",
+        "//csrc/common:compilation",
         "//csrc/common:compilation_spec",
         "//csrc/common:dimension_types",
         "//csrc/common:error_utils",
@@ -1280,9 +1285,12 @@ torch_tpu_cc_test(
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/types:span",
+        "@llvm-project//mlir:IR",
         "@stablehlo//stablehlo/integrations/cpp/builder:attr_type_builder_util",
         "@stablehlo//stablehlo/integrations/cpp/builder:mlir_builder",
         "@xla//xla:future",
+        "@xla//xla/pjrt:pjrt_client",
+        "@xla//xla/pjrt:pjrt_executable",
         "@xla//xla/tsl/platform:env",
     ],
 )
@@ -1372,6 +1380,38 @@ torch_tpu_cc_test(
         "@com_google_absl//absl/types:span",
         "@stablehlo//stablehlo/integrations/cpp/builder:attr_type_builder_util",
         "@stablehlo//stablehlo/integrations/cpp/builder:mlir_builder",
+    ],
+)
+
+torch_tpu_cc_library(
+    name = "graph_capture_state",
+    srcs = ["graph_capture_state.cc"],
+    hdrs = ["graph_capture_state.h"],
+    deps = [
+        ":current_stream",
+        "@com_google_absl//absl/base:core_headers",
+        "@com_google_absl//absl/base:no_destructor",
+        "@com_google_absl//absl/functional:function_ref",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/synchronization",
+    ],
+)
+
+torch_tpu_cc_test(
+    name = "graph_capture_state_test",
+    srcs = ["graph_capture_state_test.cc"],
+    exec_properties = {
+        "cpp_link.mem": "16g",  # Needed for asan.
+    },
+    requires_libtpu = True,
+    deps = [
+        ":current_stream",
+        ":events_queue",
+        ":graph_capture_state",
+        "//csrc/common:error_utils",
+        "//csrc/common:oss_test_main",
+        "@com_google_absl//absl/cleanup",
+        "@com_google_absl//absl/status",
     ],
 )
 

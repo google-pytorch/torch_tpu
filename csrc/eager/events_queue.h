@@ -19,6 +19,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <utility>
@@ -33,6 +34,7 @@
 #include "csrc/common/cache_key.h"
 #include "csrc/common/compilation.h"
 #include "csrc/common/compilation_spec.h"
+#include "csrc/eager/current_stream.h"
 #include "csrc/eager/device_buffer.h"
 #include "csrc/eager/eager_mode.h"
 #include "csrc/eager/execution_task.h"
@@ -78,7 +80,8 @@ void SuspendRepeatedOpsGraphBreaks(
 void ResetRepeatedOpsHeuristicState();
 
 // Clears all references to DeviceBufferLists from the events queue, forgets all
-// prior stream futures, and resets to only a single default stream per device.
+// prior stream futures, clears any active graph capture state, and resets to
+// only a single default stream per device.
 void ClearAllStreams();
 
 // Tracks that a compiled mode execution task has been created.
@@ -114,10 +117,14 @@ class EventSnapshot {
   EventSnapshot() = delete;
 
   // Constructs an EventSnapshot for the given device and stream.
-  // The snapshot is not yet started.
-  explicit EventSnapshot(c10::DeviceIndex device_index, c10::StreamId stream_id)
+  // The snapshot is not yet started. If `graph_capture_id` is set, this
+  // snapshot represents a symbolic event recorded during that graph capture.
+  explicit EventSnapshot(
+      c10::DeviceIndex device_index, c10::StreamId stream_id,
+      std::optional<uint64_t> graph_capture_id = std::nullopt)
       : device_index_(device_index),
         stream_id_(stream_id),
+        graph_capture_id_(graph_capture_id),
         state_(std::make_shared<State>()) {}
 
   // EventSnapshots are cheaply copyable and movable.
@@ -133,6 +140,14 @@ class EventSnapshot {
       std::vector<SharedDeviceBufferList> must_materialize = {},
       MaterializationReason reason = MaterializationReason::kUnknown,
       GraphSplitMode mode = GraphSplitMode::kSplitGraph);
+
+  // Records a symbolic EventSnapshot on a stream that is actively capturing a
+  // graph (`graph_capture_id`), flushing preceding deferred ops into
+  // `work_queue_` and enqueueing a `SnapshotRequest` without triggering
+  // materialization or taking the immediately-ready shortcut.
+  static absl::StatusOr<EventSnapshot> RecordForGraphCapture(
+      c10::DeviceIndex device_index, c10::StreamId stream_id,
+      uint64_t graph_capture_id);
 
   // Starts the event snapshot, providing the future that will be used to
   // signal completion. This must only be called once; usually by the
@@ -155,9 +170,7 @@ class EventSnapshot {
 
   // Returns the time at which this event snapshot completed, or the error if
   // it failed.
-  absl::StatusOr<std::chrono::steady_clock::time_point> CompletionTime() const {
-    return state_->completion_time_future().Await();
-  }
+  absl::StatusOr<std::chrono::steady_clock::time_point> CompletionTime() const;
 
   // A future that is set to OkStatus when the event snapshot completes or
   // fails.
@@ -170,8 +183,20 @@ class EventSnapshot {
 
   c10::DeviceIndex device_index() const { return device_index_; }
   c10::StreamId stream_id() const { return stream_id_; }
+  [[nodiscard]] std::optional<uint64_t> graph_capture_id() const {
+    return graph_capture_id_;
+  }
+  [[nodiscard]] bool is_graph_captured() const {
+    return graph_capture_id_.has_value();
+  }
 
   bool operator==(const EventSnapshot& other) const;
+
+  template <typename H>
+  friend H AbslHashValue(H h, const EventSnapshot& snapshot) {
+    return H::combine(std::move(h), snapshot.device_index_, snapshot.stream_id_,
+                      snapshot.state_.get());
+  }
 
  private:
   // EventSnapshot::State is a lock-free state management class that tracks the
@@ -239,6 +264,8 @@ class EventSnapshot {
   // The device and stream that this event snapshot is associated with.
   c10::DeviceIndex device_index_;
   c10::StreamId stream_id_;
+  // Non-nullopt when this event snapshot was recorded during graph capture.
+  std::optional<uint64_t> graph_capture_id_;
 
   // An EventSnapshot is cheaply-copyable; all copies share the same underlying
   // state.
@@ -247,6 +274,9 @@ class EventSnapshot {
 
 // Instructs the stream specified by device_index and stream_id to wait for the
 // given EventSnapshot to complete before starting any subsequent work.
+// Mismatched waits (waiting on a graph-captured EventSnapshot from a
+// non-capturing stream, or waiting on a non-captured EventSnapshot from a
+// capturing stream) are no-ops.
 void InsertStreamWait(c10::DeviceIndex device_index, c10::StreamId stream_id,
                       EventSnapshot snapshot);
 
@@ -307,21 +337,48 @@ struct SnapshotRequest {
   EventSnapshot snapshot_to_start;
 };
 
+// Explicit user-inserted cross-stream wait (`Stream.wait_event` or
+// `Event.wait(stream)`).
+using CrossStreamWait = EventSnapshot;
+
 using ReadyWorkItem =
     std::variant<EagerExecution, CompiledExecution, SnapshotRequest>;
+
+using CapturedWorkItem = std::variant<EagerExecution, CompiledExecution,
+                                      SnapshotRequest, CrossStreamWait>;
 
 struct ReadyWork {
   std::vector<ReadyWorkItem> ready_work_items;
   std::optional<xla::Future<void>> blocked_after = std::nullopt;
 };
 
+// All work items drained from a single captured stream.
+struct StreamWork {
+  c10::StreamId stream_id = 0;
+  CorePinningMode core_pinning_mode = CorePinningMode::kUnpinned;
+  std::vector<CapturedWorkItem> work_items;
+};
+
 // Returns a list of work items that are ready to be processed for the given
 // device and stream, and a future indicating when more work will be ready.
+// Returns empty without advancing stream state while graph capture is active on
+// the stream.
 ReadyWork GetReadyWork(c10::DeviceIndex device_index, c10::StreamId stream_id);
+
+// Flushes deferred ops, drains all queued work items, and ends graph capture on
+// every capturing stream of `device_index`, returning their `StreamWork` in
+// stream-ID order while preserving any pre-capture in-flight device completion
+// tracking on those streams. Returns empty for an invalid device index.
+std::vector<StreamWork> DrainCapturedDeviceWork(c10::DeviceIndex device_index);
 
 // Sets the core pinning mode for the given stream.
 void SetCorePinningMode(c10::DeviceIndex device_index, c10::StreamId stream_id,
                         CorePinningMode pinned);
+
+// Returns the core pinning mode configured on the given stream, or
+// `CorePinningMode::kUnpinned` if the stream has no state.
+[[nodiscard]] CorePinningMode GetCorePinningMode(c10::DeviceIndex device_index,
+                                                 c10::StreamId stream_id);
 
 // Indicates that the current stream of unexecuted DeferredOps should be split
 // here and queued for async eager background materialization.
@@ -331,12 +388,20 @@ absl::Status InsertGraphBreak(
     std::vector<SharedDeviceBufferList> must_materialize,
     MaterializationReason reason, GraphSplitMode mode);
 
+// Begins a process-wide graph capture rooted at `stream` and marks `stream` as
+// capturing. Returns the capture's monotonic ID, or nullopt if a capture is
+// already active or `stream` cannot be captured (e.g. default stream, invalid
+// device index, or stream with pending unmaterialized work).
+[[nodiscard]] std::optional<uint64_t> TryBeginActiveGraphCapture(
+    DeviceStreamId stream);
+
 // Records that a graph capture begins on the given stream, which then reports
-// that it is capturing (see IsStreamCapturing()) until EndStreamGraphCapture().
-// Returns false, and records nothing, if a graph capture is already in progress
-// on the stream, if the device index is invalid, or if `stream_id` is not the
-// ID of a non-default stream: like on CUDA, the default stream cannot be
-// captured.
+// that it is capturing (see IsStreamCapturing()) until EndStreamGraphCapture()
+// or DrainCapturedDeviceWork(). Returns false, and records nothing, if a graph
+// capture is already in progress on the stream, if the stream has pending
+// unmaterialized deferred ops or queued work items, if the device index is
+// invalid, or if `stream_id` is not the ID of a non-default stream: like on
+// CUDA, the default stream cannot be captured.
 [[nodiscard]] bool TryBeginStreamGraphCapture(c10::DeviceIndex device_index,
                                               c10::StreamId stream_id);
 
