@@ -1667,6 +1667,14 @@ class OpTestingTest(op_testing.OpInfoTestBase):
         is_unimplemented = bool(
             getattr(method, op_testing._UNIMPLEMENTED_ON_TPU_ATTR, None)
         )
+        min_torch_version = getattr(
+            method, op_testing._MIN_TORCH_VERSION_ATTR, None
+        )
+        if (
+            min_torch_version is not None
+            and test_utils.get_torch_version() < min_torch_version
+        ):
+          continue
         recorded_calls.clear()
         method()
         self.assertNotEmpty(
@@ -1896,6 +1904,14 @@ class DynamismDenyListsTest(seed_test_utils.RepeatableTest):
         if not callable(method):
           continue
         if getattr(method, op_testing._UNIMPLEMENTED_ON_TPU_ATTR, None):
+          continue
+        min_torch_version = getattr(
+            method, op_testing._MIN_TORCH_VERSION_ATTR, None
+        )
+        if (
+            min_torch_version is not None
+            and test_utils.get_torch_version() < min_torch_version
+        ):
           continue
         before = len(calls)
         current_test_name = attr_name

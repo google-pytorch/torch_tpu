@@ -30,6 +30,7 @@ import os
 from absl import flags
 from absl import logging
 from absl.testing import absltest
+import torch
 from tests import error_coverage_lib
 from tests import repo_paths
 
@@ -72,8 +73,11 @@ class ErrorCoverageTest(
     See `error_coverage_lib.check_coverage()` for what fails the test.
     """
     repo_root = repo_paths.get_repo_root_in_runfiles()
+    torch_version = error_coverage_lib.parse_torch_version(torch.__version__)
     # file_to_locs["csrc/round/round.cc"] = [loc1, loc2, ...]
-    file_to_locs = error_coverage_lib.get_file_to_locs(repo_root)
+    file_to_locs = error_coverage_lib.get_file_to_locs(
+        repo_root, torch_version=torch_version
+    )
     stdout_str = error_coverage_lib.run_cov_tests(repo_root)
     covered_locs = error_coverage_lib.parse_cov_output(stdout_str)
     per_file_coverage = error_coverage_lib.get_per_file_coverage(

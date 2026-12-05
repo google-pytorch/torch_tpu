@@ -260,6 +260,118 @@ def _patch_fused_dropout_meta(meta_lib: torch.library.Library) -> None:
   # pylint: enable=protected-access
 
 
+def _patch_scaled_addmm_meta(meta_lib: torch.library.Library) -> None:
+  """Registers Meta kernels for `_scaled_addmm_` and `_scaled_addmm.out`.
+
+  Upstream PyTorch registers Python `meta_scaled_addmm` only on
+  `aten._scaled_addmm.default`, leaving `_scaled_addmm_` and `_scaled_addmm.out`
+  on C++ `TORCH_META_FUNC(_scaled_addmm)`, whose `unswizzled` check hardcodes
+  `is_xpu() || is_mps()` and rejects TPU-native `NO_SWIZZLE` blockwise scales
+  during `torch.compile` and `FakeTensorMode` tracing.
+
+  TODO: Remove once upstream PyTorch registers Python meta kernels for
+  `aten._scaled_addmm_.default` and `aten._scaled_addmm.out` (or relaxes the
+  C++ `TORCH_META_FUNC(_scaled_addmm)` unswizzled check for `PrivateUse1`).
+  """
+  # pylint: disable=protected-access
+  if not hasattr(torch.ops.aten, "_scaled_addmm_") or not hasattr(
+      _meta_registrations, "meta_scaled_addmm"
+  ):
+    return
+  meta_key = torch._C.DispatchKey.Meta
+
+  def _scaled_addmm_inplace_meta(
+      self: torch.Tensor,
+      mat1: torch.Tensor,
+      mat2: torch.Tensor,
+      scale_a: list[torch.Tensor],
+      recipe_a: list[int],
+      swizzle_a: list[int],
+      scale_b: list[torch.Tensor],
+      recipe_b: list[int],
+      swizzle_b: list[int],
+      contraction_dim: list[int] | None = None,
+      *,
+      beta: Any = 1,
+      alpha: Any = 1,
+      use_fast_accum: bool = False,
+  ) -> torch.Tensor:
+    _meta_registrations.meta_scaled_addmm(
+        self,
+        mat1,
+        mat2,
+        scale_a,
+        recipe_a,
+        swizzle_a,
+        scale_b,
+        recipe_b,
+        swizzle_b,
+        contraction_dim=contraction_dim,
+        beta=beta,
+        alpha=alpha,
+        use_fast_accum=use_fast_accum,
+    )
+    return self
+
+  def _scaled_addmm_out_meta(
+      self: torch.Tensor,
+      mat1: torch.Tensor,
+      mat2: torch.Tensor,
+      scale_a: list[torch.Tensor],
+      recipe_a: list[int],
+      swizzle_a: list[int],
+      scale_b: list[torch.Tensor],
+      recipe_b: list[int],
+      swizzle_b: list[int],
+      contraction_dim: list[int] | None = None,
+      *,
+      beta: Any = 1,
+      alpha: Any = 1,
+      use_fast_accum: bool = False,
+      out: torch.Tensor,
+  ) -> torch.Tensor:
+    result = _meta_registrations.meta_scaled_addmm(
+        self,
+        mat1,
+        mat2,
+        scale_a,
+        recipe_a,
+        swizzle_a,
+        scale_b,
+        recipe_b,
+        swizzle_b,
+        contraction_dim=contraction_dim,
+        beta=beta,
+        alpha=alpha,
+        use_fast_accum=use_fast_accum,
+    )
+    torch._check(
+        out.dtype == result.dtype,
+        lambda: (
+            f"Expected out tensor to have dtype {result.dtype}, got {out.dtype}"
+        ),
+    )
+    if out.shape != result.shape:
+      out.resize_(result.shape)
+    return out
+
+  op_to_fn: tuple[tuple[Any, Callable[..., Any]], ...] = (
+      (torch.ops.aten._scaled_addmm_.default, _scaled_addmm_inplace_meta),
+      (torch.ops.aten._scaled_addmm.out, _scaled_addmm_out_meta),
+  )
+  for op, fn in op_to_fn:
+    if op in _decomp.meta_table:
+      continue
+    _decomp.meta_table[op] = fn
+    if hasattr(torch._C, "_fake_dispatch_register_meta"):
+      schema = op._schema
+      torch._C._fake_dispatch_register_meta(schema.name, schema.overload_name)
+    op.py_kernels.pop(meta_key, None)
+    meta_lib.impl(op, fn, allow_override=True)
+    op.py_impl(meta_key)(fn)
+  # pylint: enable=protected-access
+
+
 def register() -> None:
   """Registers TPU Meta kernel overrides."""
   global _meta_lib
@@ -270,3 +382,4 @@ def register() -> None:
   _patch_addmm_dtype_meta(_meta_lib)
   _patch_bmm_dtype_meta(_meta_lib)
   _patch_fused_dropout_meta(_meta_lib)
+  _patch_scaled_addmm_meta(_meta_lib)

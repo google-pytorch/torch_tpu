@@ -44,6 +44,7 @@ torch_tpu_cc_test(
         "//csrc/common:dtype",
         "//csrc/common:error_utils",
         "//csrc/common:layout_utils",
+        "//csrc/common:op_name_stack",
         "//csrc/common:oss_test_main",
         "//csrc/common:shape",
         "//csrc/common:status_test_utils",
@@ -760,6 +761,7 @@ torch_tpu_cc_library(
         "//shims/torch:torch_headers",
         "//csrc/common:api_error_utils",
         "//csrc/common:error_utils",
+        "//csrc/common:macro_utils",
         "//csrc/common:warnings",
         # Ensure that both TORCH_LIBRARY_IMPL values get built together always.
         ":amp_policies",  # buildcleaner: keep

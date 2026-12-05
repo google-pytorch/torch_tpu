@@ -124,6 +124,42 @@ class CommonTest(seed_test_utils.RepeatableTest):
     self.assertEqual(mock_clone.call_count, 1)
     self.assertTrue(param.is_contiguous())
 
+  def test_prepare_inputs_canonicalizes_low_precision_float_tensors(self):
+    fp8_buf = (
+        torch.arange(6, dtype=torch.float32)
+        .reshape(2, 3)
+        .to(torch.float8_e4m3fn)
+        .t()
+    )
+    self.assertFalse(fp8_buf.is_contiguous())
+    expected_fp8 = fp8_buf.clone()
+
+    model = nn.Module()
+    model.register_buffer("fp8_buf", fp8_buf)
+
+    if hasattr(torch, "float8_e8m0fnu"):
+      e8m0_in = torch.ones((2, 3), dtype=torch.float8_e8m0fnu).t()
+      self.assertFalse(e8m0_in.is_contiguous())
+      expected_e8m0 = e8m0_in.clone()
+      common.prepare_inputs(model, (e8m0_in,))
+      self.assertTrue(e8m0_in.is_contiguous())
+      self.assertEqual(e8m0_in.dtype, torch.float8_e8m0fnu)
+      self.assertTrue(
+          torch.equal(
+              e8m0_in.view(torch.uint8), expected_e8m0.view(torch.uint8)
+          )
+      )
+    else:
+      common.prepare_inputs(model, ())
+
+    self.assertTrue(model.fp8_buf.is_contiguous())
+    self.assertEqual(model.fp8_buf.dtype, torch.float8_e4m3fn)
+    self.assertTrue(
+        torch.equal(
+            model.fp8_buf.view(torch.uint8), expected_fp8.view(torch.uint8)
+        )
+    )
+
 
 class RunModeTest(seed_test_utils.RepeatableTest):
 

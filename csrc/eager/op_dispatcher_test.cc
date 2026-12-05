@@ -40,6 +40,7 @@
 #include "csrc/common/dtype.h"
 #include "csrc/common/error_utils.h"
 #include "csrc/common/layout_utils.h"
+#include "csrc/common/op_name_stack.h"
 #include "csrc/common/shape.h"
 #include "csrc/common/status_test_utils.h"
 #include "csrc/common/utils.h"
@@ -1116,6 +1117,86 @@ TEST(AutoDonateInPlaceBuffers, BaseDonationDecisions) {
     EXPECT_THAT(donated, ElementsAre(0));
     EXPECT_THAT(output_donated, ElementsAre(1));
   }
+}
+
+TEST(DispatchOpOut, VersionBumpSkipVsBump) {
+  constexpr auto f32_type = mlir::ElementType::F32;
+  const EagerMode prev_mode = GetEagerMode();
+  SetEagerMode(EagerMode::kInternalDeferAll);
+  auto cleanup_mode =
+      absl::MakeCleanup([prev_mode]() { SetEagerMode(prev_mode); });
+  ScopedPythonContextCapturer capturer(OpName::kAdd);
+  internal::ScopedOpName scoped_op(OpName::kAdd);
+
+  TT_ASSERT_OK_AND_ASSIGN(auto in_buf,
+                          CreateEmptyDeviceBufferRef({2, 3}, f32_type));
+  TT_ASSERT_OK_AND_ASSIGN(auto out_buf,
+                          CreateEmptyDeviceBufferRef({2, 3}, f32_type));
+  at::Tensor input = MakeTensor(std::move(in_buf));
+  at::Tensor output = MakeTensor(out_buf);
+  const Dimensions dims = {2, 3};
+
+  auto identity_builder = [](mlir::MlirOp x) -> absl::StatusOr<mlir::MlirOp> {
+    return x;
+  };
+
+  // Default VersionBump::kBump increments output's version counter.
+  const uint32_t v0 =
+      output.unsafeGetTensorImpl()->version_counter().current_version();
+  ASSERT_TRUE(
+      DispatchOpOut<1>(identity_builder, {input}, output,
+                       {.out_dtype = f32_type,
+                        .out_dims = dims,
+                        .op_param_cache_keys = OpParamCacheKeys::Empty(),
+                        .version_bump = VersionBump::kBump})
+          .ok());
+  EXPECT_EQ(output.unsafeGetTensorImpl()->version_counter().current_version(),
+            v0 + 1);
+  TT_ASSERT_OK_AND_ASSIGN(DeviceBufferRef assigned_after_bump,
+                          GetBaseBuffer(output));
+  EXPECT_NE(assigned_after_bump, out_buf);
+
+  // VersionBump::kSkip leaves output's version counter unchanged while still
+  // assigning the new result buffer.
+  const uint32_t v1 =
+      output.unsafeGetTensorImpl()->version_counter().current_version();
+  ASSERT_TRUE(
+      DispatchOpOut<1>(identity_builder, {input}, output,
+                       {.out_dtype = f32_type,
+                        .out_dims = dims,
+                        .op_param_cache_keys = OpParamCacheKeys::Empty(),
+                        .version_bump = VersionBump::kSkip})
+          .ok());
+  EXPECT_EQ(output.unsafeGetTensorImpl()->version_counter().current_version(),
+            v1);
+  TT_ASSERT_OK_AND_ASSIGN(DeviceBufferRef assigned_after_skip,
+                          GetBaseBuffer(output));
+  EXPECT_NE(assigned_after_skip, assigned_after_bump);
+
+  // Multi-output DispatchOpOut forwards VersionBump::kSkip to all outputs.
+  TT_ASSERT_OK_AND_ASSIGN(auto out_buf2,
+                          CreateEmptyDeviceBufferRef({2, 3}, f32_type));
+  at::Tensor output2 = MakeTensor(std::move(out_buf2));
+  const std::array<mlir::ElementType, 2> out_dtypes = {f32_type, f32_type};
+  const std::array<absl::Span<const int64_t>, 2> out_dims_list = {dims, dims};
+  const uint32_t v_out1 =
+      output.unsafeGetTensorImpl()->version_counter().current_version();
+  const uint32_t v_out2 =
+      output2.unsafeGetTensorImpl()->version_counter().current_version();
+  auto dup_builder = [](mlir::MlirOp x) -> absl::StatusOr<MlirOpResults<2>> {
+    return MlirOpResults<2>{x, x};
+  };
+  const absl::Status dup_status =
+      DispatchOpOut<1, 2>(dup_builder, {input}, {output, output2},
+                          {.out_dtypes = out_dtypes,
+                           .out_dims_list = out_dims_list,
+                           .op_param_cache_keys = OpParamCacheKeys::Empty(),
+                           .version_bump = VersionBump::kSkip});
+  ASSERT_TRUE(dup_status.ok()) << dup_status;
+  EXPECT_EQ(output.unsafeGetTensorImpl()->version_counter().current_version(),
+            v_out1);
+  EXPECT_EQ(output2.unsafeGetTensorImpl()->version_counter().current_version(),
+            v_out2);
 }
 
 }  // namespace

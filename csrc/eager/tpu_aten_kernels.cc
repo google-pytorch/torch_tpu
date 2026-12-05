@@ -45,6 +45,7 @@
 #include "c10/core/SymInt.h"
 #include "csrc/common/api_error_utils.h"
 #include "csrc/common/error_utils.h"
+#include "csrc/common/macro_utils.h"
 #include "csrc/common/to_string.h"
 #include "csrc/common/warnings.h"
 #include "csrc/ops/a_min_max/a_min_max_aten_kernels.h"
@@ -1180,6 +1181,13 @@ TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
   ImplStable<OpName::kZeros>(m, AtenZeros);
   ImplStable<OpName::kZerosLike>(m, AtenZerosLike);
   // go/keep-sorted end
+#if TT_TORCH_VERSION_GE(2, 16)
+  // go/keep-sorted start
+  ImplStable<OpName::kScaledAddmm>(m, AtenScaledAddmm);
+  ImplStable<OpName::kScaledAddmmOut>(m, AtenScaledAddmmOut);
+  ImplStable<OpName::kScaledAddmm_>(m, AtenScaledAddmm_);
+  // go/keep-sorted end
+#endif
 }
 
 // Register the cpu_fallback for missing operators. This is mostly for testing
