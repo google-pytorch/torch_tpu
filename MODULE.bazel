@@ -94,11 +94,11 @@ bazel_dep(name = "rules_ml_toolchain")
 
 archive_override(
     module_name = "xla",
-    integrity = "sha256-4pC7WCejuTPv5+rYzskLBfzOTJxQ8bnRZRWqv3C4UlI=",
+    integrity = "sha256-GD3q3Ge84jWt0iEN0v7fACD7LKNDm0lt/RG4/P4d3Yk=",
     patch_strip = 1,
     patches = ["//bazel/patches/xla:remove_stablehlo_source_location.patch"],
-    strip_prefix = "xla-da89299491df59f30f29bfc475c59177e1865d5e",
-    urls = ["https://github.com/openxla/xla/archive/da89299491df59f30f29bfc475c59177e1865d5e.tar.gz"],
+    strip_prefix = "xla-bf33bd983ee90a1b2b887e414fc7e6108c4e35a3",
+    urls = ["https://github.com/openxla/xla/archive/bf33bd983ee90a1b2b887e414fc7e6108c4e35a3.tar.gz"],
 )
 
 archive_override(
