@@ -43,6 +43,7 @@ from torch.export.unflatten import _AttrKind
 from torch.fx import _graph_pickler
 from torch.fx.experimental import symbolic_shapes
 from torch.fx.passes import graph_transform_observer
+from torch.fx.passes import shape_prop
 from torch.fx.passes.split_module import split_module
 from torch.utils import _pytree as pytree
 from torch_tpu._internal import env
@@ -559,6 +560,93 @@ def _allow_non_fake_inputs(
     fake_mode.allow_non_fake_inputs = previous
 
 
+def _normalize_materialized_tpu_fake_tensor(
+    tensor: torch.Tensor,
+    metadata_source: Any = None,
+) -> torch.Tensor:
+  """Returns a zero-offset FakeTensor copy matching PJRT outputs.
+
+  Dynamic-shaped TPU outputs arrive contiguous at `storage_offset=0` because
+  `FxOutputReconstructor` skips `ForceStrides` on dynamic shapes. Static-shaped
+  outputs with concrete strides and symbolic offsets arrive at
+  `storage_offset=0` with their exact strides preserved via `ForceStrides` and
+  `ContiguousToView`, while static-shaped outputs with symbolic strides arrive
+  with dense zero-offset strides preserving their stride order.
+  """
+  if not isinstance(
+      tensor, torch._subclasses.FakeTensor  # pylint: disable=protected-access
+  ):
+    return tensor
+  has_dyn_shape = any(
+      isinstance(dim, torch.SymInt) and bool(dim.node.expr.free_symbols)
+      for dim in tensor.shape
+  )
+  has_sym_stride = any(
+      isinstance(st, torch.SymInt) and bool(st.node.expr.free_symbols)
+      for st in tensor.stride()
+  )
+  if has_dyn_shape:
+    normalized = tensor.new_empty(tuple(tensor.shape))
+  elif not has_sym_stride:
+    shape = tuple(int(dim) for dim in tensor.shape)
+    concrete_strides = tuple(int(st) for st in tensor.stride())
+    if 0 in shape or any(st < 0 for st in concrete_strides):
+      normalized = tensor.new_empty(shape)
+    else:
+      span = 1 + sum(
+          (size - 1) * stride
+          for size, stride in zip(shape, concrete_strides, strict=True)
+      )
+      normalized = tensor.new_empty((span,)).as_strided(
+          shape, concrete_strides, 0
+      )
+  elif tensor.ndim <= 1:
+    normalized = tensor.new_empty(tuple(tensor.shape))
+  else:
+    concrete_stride_hints: list[int] = []
+    for stride in tensor.stride():
+      hint = (
+          stride.node.hint if isinstance(stride, torch.SymInt) else int(stride)
+      )
+      if not isinstance(hint, int) or isinstance(hint, bool) or hint <= 0:
+        concrete_stride_hints = []
+        break
+      concrete_stride_hints.append(hint)
+    if concrete_stride_hints:
+      order = sorted(
+          range(tensor.ndim),
+          key=lambda dim: (-concrete_stride_hints[dim], dim),
+      )
+      if order == list(range(tensor.ndim)):
+        normalized = tensor.new_empty(tuple(tensor.shape))
+      else:
+        inv_order = [0] * tensor.ndim
+        for pos, dim in enumerate(order):
+          inv_order[dim] = pos
+        base_shape = tuple(tensor.shape[dim] for dim in order)
+        normalized = tensor.new_empty(base_shape).permute(*inv_order)
+    else:
+      normalized = tensor.new_empty(tuple(tensor.shape))
+  if tensor.requires_grad:
+    normalized.requires_grad_(True)
+  for src in (tensor, metadata_source):
+    if src is None:
+      continue
+    if hasattr(src, "_tpu_device_layout") and not hasattr(
+        normalized, "_tpu_device_layout"
+    ):
+      normalized._tpu_device_layout = (  # pylint: disable=protected-access
+          src._tpu_device_layout  # pylint: disable=protected-access
+      )
+    if hasattr(src, "_is_pinned_host") and not hasattr(
+        normalized, "_is_pinned_host"
+    ):
+      normalized._is_pinned_host = (  # pylint: disable=protected-access
+          src._is_pinned_host  # pylint: disable=protected-access
+      )
+  return normalized
+
+
 def _clone_graph_module(gm: torch.fx.GraphModule) -> torch.fx.GraphModule:
   """Clones `gm`'s graph, metadata dicts, and child GraphModules.
 
@@ -621,6 +709,23 @@ class _SubmodCompiler(torch.fx.interpreter.Interpreter):
     self.has_multiple_submods = (
         sum(1 for n in module.graph.nodes if n.op == "call_module") > 1
     )
+    # Tracks FakeTensors returned by compiled TPU submodules whose executables
+    # materialize fresh zero-offset PJRT buffers at runtime.
+    self.tpu_materialized_tensor_ids: set[int] = set()
+    self._tpu_materialized_refs: list[torch.Tensor] = []
+
+  def _record_tpu_materialized_fake_tensor(
+      self, value: Any, artifact: CompiledArtifact
+  ) -> Any:
+    """Normalizes and records a FakeTensor output materialized on TPU."""
+    if not isinstance(
+        value, torch._subclasses.FakeTensor  # pylint: disable=protected-access
+    ) or not artifact.materializes_fresh_output(value):
+      return value
+    materialized_tensor = _normalize_materialized_tpu_fake_tensor(value)
+    self.tpu_materialized_tensor_ids.add(id(materialized_tensor))
+    self._tpu_materialized_refs.append(materialized_tensor)
+    return materialized_tensor
 
   # This logic is copied from torch/_functorch/_aot_autograd/frontend_utils.py
   def _convert_to_fake_tensor(self, tensor: torch.Tensor) -> torch.Tensor:
@@ -697,6 +802,22 @@ class _SubmodCompiler(torch.fx.interpreter.Interpreter):
         torch.empty_like(arg) if i in cpu_arg_indices else arg
         for i, arg in enumerate(args)
     ]
+    if self.tpu_materialized_tensor_ids:
+      for placeholder, arg in zip(
+          input_mod.graph.find_nodes(op="placeholder", sort=True),
+          compile_args,
+      ):
+        if (
+            isinstance(arg, torch.Tensor)
+            and id(arg) in self.tpu_materialized_tensor_ids
+        ):
+          placeholder.meta["val"] = arg
+          if "tensor_meta" in placeholder.meta:
+            # pylint: disable=protected-access
+            placeholder.meta["tensor_meta"] = (
+                shape_prop._extract_tensor_metadata(arg)
+            )
+            # pylint: enable=protected-access
     compiled_submod_real = self.compiler_fn(
         input_mod, compile_args, module_name=full_submod_name
     )
@@ -741,6 +862,16 @@ class _SubmodCompiler(torch.fx.interpreter.Interpreter):
       # relaxed to accept them.
       with self.fake_mode, _allow_non_fake_inputs(self.fake_mode):
         fake_out = real_mod(*new_args, **kwargs)
+        if isinstance(compiled_submod_real, _WrapperModule) and isinstance(
+            compiled_submod_real.submod, CompiledArtifact
+        ):
+          submod_artifact = compiled_submod_real.submod
+          fake_out = pytree.tree_map(
+              lambda val: self._record_tpu_materialized_fake_tensor(
+                  val, submod_artifact
+              ),
+              fake_out,
+          )
 
       # Stitch the compiled submodule back into the parent GraphModule
       self.module.delete_submodule(n.target)
@@ -1094,6 +1225,10 @@ class SplitCompiler(compiler.Compiler):
     self.base_compiler = base_compiler
     # Set by `execute_pre_grad_passes`, which sees the graph before AOTAutograd.
     self._fully_spmd_safe = False
+    # Set during forward compilation so backward compilation knows which saved
+    # tensors come from PJRT-materialized TPU forward outputs vs untouched
+    # inputs.
+    self._fw_output_is_tpu_materialized: list[bool] | None = None
 
   def execute_pre_grad_passes(
       self,
@@ -1103,6 +1238,82 @@ class SplitCompiler(compiler.Compiler):
     # forward and backward pass are fully `spmd_safe` as well.
     self._fully_spmd_safe = _is_fully_spmd_safe(graph_module)
     self.base_compiler.execute_pre_grad_passes(graph_module)
+
+  def _normalize_saved_tpu_bw_inputs(
+      self,
+      graph_module: torch.fx.GraphModule,
+      example_inputs: Sequence[InputType],
+      fake_mode: FakeTensorMode,
+      tracing_ctx: torch._guards.TracingContext | None,
+      is_fwd: bool,
+  ) -> list[InputType]:
+    """Normalizes saved TPU forward activations in backward graphs.
+
+    When a forward TPU submodule outputs a view tensor (e.g., `y = x[3:]` or
+    `x[-2:].t()`), PJRT materializes a fresh zero-offset buffer. AOTAutograd
+    only checks output strides when compiling the backward graph, leaving
+    saved-tensor FakeTensors with stale `storage_offset` and larger storage.
+    Rebuilding those saved-activation FakeTensors with `storage_offset=0`
+    aligns backward compilation with the runtime buffers.
+
+    Args:
+      graph_module: The FX GraphModule being compiled.
+      example_inputs: Original fake example inputs for `graph_module`.
+      fake_mode: Active FakeTensorMode for creating replacement FakeTensors.
+      tracing_ctx: Current TorchDynamo TracingContext, if any.
+      is_fwd: Whether compiling the forward graph.
+
+    Returns:
+      A list of example inputs with saved TPU activation FakeTensors replaced
+      by zero-offset copies when compiling backward.
+    """
+    normalized_example_inputs = list(example_inputs)
+    fw_metadata = (
+        getattr(tracing_ctx, "fw_metadata", None)
+        if tracing_ctx is not None
+        else None
+    )
+    if (
+        is_fwd
+        or self._fw_output_is_tpu_materialized is None
+        or fw_metadata is None
+        or fw_metadata.num_symints_saved_for_bw is None
+        or fw_metadata.num_tensors_saved_with_no_vc_check is None
+    ):
+      return normalized_example_inputs
+
+    saved_mask = self._fw_output_is_tpu_materialized[
+        fw_metadata.tensors_saved_for_backwards_slice
+    ]
+    bw_placeholders = list(
+        graph_module.graph.find_nodes(op="placeholder", sort=True)
+    )
+    bw_offset = fw_metadata.num_symints_saved_for_bw
+    for saved_idx, is_tpu_materialized in enumerate(saved_mask):
+      if not is_tpu_materialized:
+        continue
+      input_idx = bw_offset + saved_idx
+      if input_idx >= len(bw_placeholders) or input_idx >= len(
+          normalized_example_inputs
+      ):
+        continue
+      placeholder = bw_placeholders[input_idx]
+      val = placeholder.meta.get("val")
+      if not isinstance(val, torch.Tensor):
+        continue
+      with getattr(val, "fake_mode", None) or fake_mode:
+        new_val = _normalize_materialized_tpu_fake_tensor(
+            val, metadata_source=normalized_example_inputs[input_idx]
+        )
+        placeholder.meta["val"] = new_val
+        if "tensor_meta" in placeholder.meta:
+          # pylint: disable=protected-access
+          placeholder.meta["tensor_meta"] = shape_prop._extract_tensor_metadata(
+              new_val
+          )
+          # pylint: enable=protected-access
+        normalized_example_inputs[input_idx] = new_val
+    return normalized_example_inputs
 
   def _compile_graph(
       self,
@@ -1114,6 +1325,14 @@ class SplitCompiler(compiler.Compiler):
       **kwargs,
   ) -> _SplitCompiledExecutable:
     """Splits the graph on collectives and devices and compiles the submodules."""
+    fake_mode = detect_fake_mode(example_inputs)
+    if fake_mode is None:
+      fake_mode = FakeTensorMode()
+    tracing_ctx = torch._guards.TracingContext.try_get()
+    normalized_example_inputs = self._normalize_saved_tpu_bw_inputs(
+        graph_module, example_inputs, fake_mode, tracing_ctx, is_fwd
+    )
+
     graph_transform_observer.GraphTransformObserver(
         graph_module, "clone_mutated_returned_placeholders"
     ).apply_graph_pass(clone_mutated_returned_placeholders.apply)
@@ -1282,10 +1501,6 @@ class SplitCompiler(compiler.Compiler):
 
     logging.debug("Split graph\n%s", LazyString(split_gm.print_readable))
 
-    fake_mode = detect_fake_mode(example_inputs)
-    if fake_mode is None:
-      fake_mode = torch._subclasses.fake_tensor.FakeTensorMode()  # pylint: disable=protected-access
-
     compiler_fn = functools.partial(
         self.base_compiler.__call__, is_fwd=is_fwd, **kwargs
     )
@@ -1299,7 +1514,16 @@ class SplitCompiler(compiler.Compiler):
 
     # See NOTE: [Deferring tensor pack/unpack hooks until runtime]
     with torch._dynamo.utils._disable_saved_tensors_hooks_during_tracing():  # pylint: disable=protected-access
-      submod_compiler.run(*example_inputs)
+      fw_or_bw_outputs = submod_compiler.run(*normalized_example_inputs)
+
+    if is_fwd:
+      flat_fw_outputs, _ = pytree.tree_flatten(fw_or_bw_outputs)
+      self._fw_output_is_tpu_materialized = [
+          isinstance(out, torch.Tensor)
+          and id(out) in submod_compiler.tpu_materialized_tensor_ids
+          for out in flat_fw_outputs
+      ]
+
     split_gm.recompile()
     return _SplitCompiledExecutable(
         target=split_gm,

@@ -97,15 +97,26 @@ class InputDynamicViewPass:
       inserted_nodes = set()
 
       for op_type, op_args in view_ops:
-        if op_type == "permute":
-          target = torch.ops.aten.permute.default
-          args = (list(op_args[0]),)
-        elif op_type == "slice":
-          dim_idx, start, end, step = op_args
-          target = torch.ops.aten.slice.Tensor
-          args = (int(dim_idx), start, end, step)
-        else:
-          raise ValueError(f"Unsupported view operation: {op_type}")
+        match op_type:
+          case "permute":
+            target = torch.ops.aten.permute.default
+            args = (list(op_args[0]),)
+          case "slice":
+            dim_idx, start, end, step = op_args
+            target = torch.ops.aten.slice.Tensor
+            args = (int(dim_idx), start, end, step)
+          case "select":
+            dim_idx, index = op_args
+            target = torch.ops.aten.select.int
+            args = (int(dim_idx), index)
+          case "view":
+            target = torch.ops.aten.view.default
+            args = (list(op_args[0]),)
+          case "expand":
+            target = torch.ops.aten.expand.default
+            args = (list(op_args[0]),)
+          case _:
+            raise ValueError(f"Unsupported view operation: {op_type}")
 
         with graph_module.graph.inserting_after(curr_node):
           view_node = graph_module.graph.call_function(

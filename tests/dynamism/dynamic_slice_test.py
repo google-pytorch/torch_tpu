@@ -25,7 +25,9 @@ import sys
 from typing import Any, NamedTuple
 
 from absl.testing import absltest
+from absl.testing import parameterized
 import torch
+from torch._dynamo import testing as dynamo_testing
 from torch._dynamo.backends.common import aot_autograd
 import torch.nn.functional as F
 from torch_tpu._internal import testing as tt_testing
@@ -375,6 +377,391 @@ class HandleSliceLikeOpsPassTest(seed_test_utils.RepeatableTest):
     self.assertIsInstance(cm.exception.inner_exception, NotImplementedError)
     self.assertIn("negative or dynamic pads", str(cm.exception.inner_exception))
 
+  @parameterized.named_parameters(
+      ("even_hint_step2", 10, lambda x_in: x_in[:, ::2], 0),
+      ("even_hint_offset1_step2", 10, lambda x_in: x_in[:, 1::2], 1),
+      ("odd_hint_step2", 11, lambda x_in: x_in[:, ::2], 0),
+      ("odd_hint_offset1_step2", 11, lambda x_in: x_in[:, 1::2], 1),
+  )
+  @absltest.skip("TODO(b/582377587): Enable with strided slice lowering.")
+  def test_pass_adds_no_guards_for_strided_slice(
+      self,
+      hint: int,
+      fn: Callable[[torch.Tensor], torch.Tensor],
+      expected_phase: int,
+  ) -> None:
+    x = torch.ones(2, hint)
+    torch._dynamo.mark_dynamic(x, 1, min=2, max=16)
+    result = _capture_and_run_slice_pass(fn, [x])
+    slice_node = self._assert_single_dynamic_slice(result)
+    view_node = slice_node.args[0]
+    self.assertEqual(view_node.target, torch.ops.aten.view.default)
+    self.assertEqual(view_node.args[1], [2, 8, 2])
+    self.assertEqual(tuple(view_node.meta["val"].shape), (2, 8, 2))
+    phase_node = slice_node.args[1][2]
+    self.assertEqual(phase_node.target, torch.ops.aten.scalar_tensor.default)
+    self.assertEqual(phase_node.args[0], expected_phase)
+    self.assertEqual(slice_node.args[2], [2, 8, 1])
+    squeeze_nodes = list(
+        result.gm.graph.find_nodes(
+            op="call_function", target=torch.ops.aten.squeeze.dim
+        )
+    )
+    self.assertLen(squeeze_nodes, 1)
+    self.assertIs(squeeze_nodes[0].args[0], slice_node)
+    self.assertEqual(squeeze_nodes[0].args[1], 2)
+
+  @absltest.skip("TODO(b/582377587): Enable with strided slice lowering.")
+  def test_pass_adds_no_guards_for_dynamic_start_strided_slice(self) -> None:
+    x = torch.ones(2, 12)
+    k = torch.ones(1, 3)
+    torch._dynamo.mark_dynamic(x, 1, min=8, max=16)
+    torch._dynamo.mark_dynamic(k, 1, min=2, max=6)
+    result = _capture_and_run_slice_pass(
+        lambda x_in, k_in: x_in[:, k_in.shape[-1] :: 2], [x, k]
+    )
+    slice_node = self._assert_single_dynamic_slice(result)
+    view_node = slice_node.args[0]
+    self.assertEqual(view_node.target, torch.ops.aten.view.default)
+    self.assertEqual(view_node.args[1], [2, 10, 2])
+    self.assertEqual(tuple(view_node.meta["val"].shape), (2, 10, 2))
+    self.assertEqual(slice_node.args[2], [2, 7, 1])
+    squeeze_nodes = list(
+        result.gm.graph.find_nodes(
+            op="call_function", target=torch.ops.aten.squeeze.dim
+        )
+    )
+    self.assertLen(squeeze_nodes, 1)
+    self.assertIs(squeeze_nodes[0].args[0], slice_node)
+    self.assertEqual(squeeze_nodes[0].args[1], 2)
+
+  @absltest.skip("TODO(b/582377587): Enable with strided slice lowering.")
+  def test_pass_empty_strided_slice(self) -> None:
+    x = torch.ones(2, 10)
+    torch._dynamo.mark_dynamic(x, 1, min=6, max=16)
+    empty_res = _capture_and_run_slice_pass(lambda x_in: x_in[:, 5:3:2], [x])
+    slice_node = self._assert_single_dynamic_slice(empty_res)
+    self.assertEqual(slice_node.args[2][-1], 0)
+
+  def test_pass_rejects_dynamic_step_strided_slice(self) -> None:
+    x = torch.ones(2, 10)
+    torch._dynamo.mark_dynamic(x, 1, min=6, max=16)
+    k = torch.ones(1, 2)
+    torch._dynamo.mark_dynamic(k, 1, min=2, max=4)
+    with self.assertRaises(  # ASSERT_RAISES_OK=Compiler pass unit test.
+        torch._dynamo.exc.BackendCompilerFailed
+    ) as cm:
+      _capture_and_run_slice_pass(
+          lambda x_in, k_in: torch.ops.aten.slice.Tensor(
+              x_in, 1, 0, x_in.shape[1], k_in.shape[-1]
+          ),
+          [x, k],
+      )
+    self.assertIsInstance(cm.exception.inner_exception, NotImplementedError)
+    self.assertIn("step", str(cm.exception.inner_exception).lower())
+
+  @absltest.skip("TODO(b/582377587): Enable with slice_scatter lowering.")
+  def test_pass_lowers_slice_scatter_unit_start0_to_where(self) -> None:
+    x = torch.ones(2, 12)
+    torch._dynamo.mark_dynamic(x, 1, min=6, max=16)
+    src = torch.ones(2, 3)
+    torch._dynamo.mark_dynamic(src, 1, min=2, max=6)
+    res = _capture_and_run_slice_pass(
+        lambda x_in, src_in: torch.ops.aten.slice_scatter.default(
+            x_in, src_in, 1, 0, src_in.shape[1], 1
+        ),
+        [x, src],
+    )
+    self.assertEmpty(res.new_guards)
+    self.assertEmpty(
+        list(
+            res.gm.graph.find_nodes(
+                op="call_function", target=torch.ops.aten.slice_scatter.default
+            )
+        )
+    )
+    self.assertEmpty(
+        list(
+            res.gm.graph.find_nodes(
+                op="call_function", target=torch.ops.aten.index_select.default
+            )
+        )
+    )
+    self.assertLen(
+        list(
+            res.gm.graph.find_nodes(
+                op="call_function", target=torch.ops.aten.where.self
+            )
+        ),
+        1,
+    )
+
+  @absltest.skip("TODO(b/582377587): Enable with slice_scatter lowering.")
+  def test_pass_lowers_slice_scatter_strided_phase_folded_to_where(
+      self,
+  ) -> None:
+    x = torch.ones(2, 12)
+    torch._dynamo.mark_dynamic(x, 1, min=6, max=16)
+    src = torch.ones(2, 6)
+    torch._dynamo.mark_dynamic(src, 1, min=2, max=8)
+    res = _capture_and_run_slice_pass(
+        lambda x_in, src_in: torch.ops.aten.slice_scatter.default(
+            x_in, src_in, 1, 1, x_in.shape[1], 2
+        ),
+        [x, src],
+    )
+    self.assertEmpty(res.new_guards)
+    self.assertEmpty(
+        list(
+            res.gm.graph.find_nodes(
+                op="call_function", target=torch.ops.aten.slice_scatter.default
+            )
+        )
+    )
+    self.assertEmpty(
+        list(
+            res.gm.graph.find_nodes(
+                op="call_function", target=torch.ops.aten.index_select.default
+            )
+        )
+    )
+    where_nodes = list(
+        res.gm.graph.find_nodes(
+            op="call_function", target=torch.ops.aten.where.self
+        )
+    )
+    self.assertLen(where_nodes, 1)
+    self.assertEqual(where_nodes[0].args[1].target, torch.ops.aten.view.default)
+    self.assertEqual(where_nodes[0].args[1].args[1], [2, 8, 1])
+    self.assertEqual(where_nodes[0].args[2].target, torch.ops.aten.view.default)
+    self.assertEqual(where_nodes[0].args[2].args[1], [2, 8, 2])
+
+  @absltest.skip("TODO(b/582377587): Enable with slice_scatter lowering.")
+  def test_pass_lowers_slice_scatter_dynamic_start(self) -> None:
+    # Dynamic start + step=2 lowers cleanly without guards.
+    x = torch.ones(2, 12)
+    k = torch.ones(1, 3)
+    s_dyn = torch.ones(2, 4)
+    torch._dynamo.mark_dynamic(x, 1, min=6, max=16)
+    torch._dynamo.mark_dynamic(k, 1, min=2, max=6)
+    torch._dynamo.mark_dynamic(s_dyn, 1, min=2, max=8)
+    res_dyn = _capture_and_run_slice_pass(
+        lambda x_in, src_in, k_in: torch.ops.aten.slice_scatter.default(
+            x_in,
+            src_in,
+            1,
+            k_in.shape[1],
+            k_in.shape[1] + src_in.shape[1] * 2,
+            2,
+        ),
+        [x, s_dyn, k],
+    )
+    self.assertEmpty(res_dyn.new_guards)
+    self.assertEmpty(
+        list(
+            res_dyn.gm.graph.find_nodes(
+                op="call_function", target=torch.ops.aten.slice_scatter.default
+            )
+        )
+    )
+    index_select_nodes = list(
+        res_dyn.gm.graph.find_nodes(
+            op="call_function", target=torch.ops.aten.index_select.default
+        )
+    )
+    self.assertLen(index_select_nodes, 1)
+    where_nodes = list(
+        res_dyn.gm.graph.find_nodes(
+            op="call_function", target=torch.ops.aten.where.self
+        )
+    )
+    self.assertLen(where_nodes, 1)
+    self.assertIs(where_nodes[0].args[1], index_select_nodes[0])
+
+  @absltest.skip("TODO(b/582377587): Enable with strided slice_backward.")
+  def test_pass_lowers_strided_slice_backward(self) -> None:
+    x = torch.ones(2, 12)
+    g = torch.ones(2, 6)
+    torch._dynamo.mark_dynamic(x, 1, min=6, max=16)
+    torch._dynamo.mark_dynamic(g, 1, min=3, max=8)
+
+    result = _capture_and_run_slice_pass(
+        lambda g_in, x_in: torch.ops.aten.slice_backward.default(
+            g_in, x_in.shape, 1, 1, x_in.shape[1], 2
+        ),
+        [g, x],
+    )
+    self.assertEmpty(result.new_guards)
+    self.assertEmpty(
+        list(
+            result.gm.graph.find_nodes(
+                op="call_function", target=torch.ops.aten.slice_backward.default
+            )
+        )
+    )
+    self.assertEmpty(
+        list(
+            result.gm.graph.find_nodes(
+                op="call_function", target=torch.ops.aten.index_select.default
+            )
+        )
+    )
+    where_nodes = list(
+        result.gm.graph.find_nodes(
+            op="call_function", target=torch.ops.aten.where.self
+        )
+    )
+    self.assertLen(where_nodes, 1)
+    self.assertEqual(where_nodes[0].args[1].target, torch.ops.aten.view.default)
+    self.assertEqual(where_nodes[0].args[1].args[1], [2, 8, 1])
+    self.assertEqual(where_nodes[0].args[2].target, torch.ops.aten.view.default)
+    self.assertEqual(where_nodes[0].args[2].args[1], [2, 8, 2])
+
+  @absltest.skip("TODO(b/582377587): Enable with strided slice_backward.")
+  def test_pass_rejects_dynamic_step_slice_backward(self) -> None:
+    x = torch.ones(2, 12)
+    g = torch.ones(2, 6)
+    k = torch.ones(1, 2)
+    torch._dynamo.mark_dynamic(x, 1, min=6, max=16)
+    torch._dynamo.mark_dynamic(g, 1, min=3, max=8)
+    torch._dynamo.mark_dynamic(k, 1, min=2, max=4)
+    with self.assertRaises(  # ASSERT_RAISES_OK=Compiler pass unit test.
+        torch._dynamo.exc.BackendCompilerFailed
+    ) as cm:
+      _capture_and_run_slice_pass(
+          lambda g_in, x_in, k_in: torch.ops.aten.slice_backward.default(
+              g_in, x_in.shape, 1, 0, x_in.shape[1], k_in.shape[-1]
+          ),
+          [g, x, k],
+      )
+    self.assertIsInstance(cm.exception.inner_exception, NotImplementedError)
+    self.assertIn("step", str(cm.exception.inner_exception).lower())
+
+  @absltest.skip("TODO(b/582377587): Enable with select_scatter lowering.")
+  def test_pass_lowers_select_scatter(self) -> None:
+    x = torch.ones(2, 12, 4)
+    src = torch.ones(2, 4)
+    torch._dynamo.mark_dynamic(x, 1, min=6, max=16)
+
+    res_scat = _capture_and_run_slice_pass(
+        lambda x_in, src_in: torch.ops.aten.select_scatter.default(
+            x_in, src_in, 1, -1
+        ),
+        [x, src],
+    )
+    self.assertEmpty(res_scat.new_guards)
+    self.assertEmpty(
+        list(
+            res_scat.gm.graph.find_nodes(
+                op="call_function", target=torch.ops.aten.select_scatter.default
+            )
+        )
+    )
+    self.assertEmpty(
+        list(
+            res_scat.gm.graph.find_nodes(
+                op="call_function", target=torch.ops.aten.index_select.default
+            )
+        )
+    )
+    where_nodes = list(
+        res_scat.gm.graph.find_nodes(
+            op="call_function", target=torch.ops.aten.where.self
+        )
+    )
+    self.assertLen(where_nodes, 1)
+    self.assertEqual(
+        where_nodes[0].args[1].target, torch.ops.aten.unsqueeze.default
+    )
+    self.assertEqual(where_nodes[0].args[1].args[1], 1)
+
+  @parameterized.named_parameters(
+      ("zero_index", 0),
+      ("negative_index", -1),
+  )
+  @absltest.skip("TODO(b/582377587): Enable with select_scatter lowering.")
+  def test_pass_lowers_select_backward(self, index: int) -> None:
+    x = torch.ones(2, 12, 4)
+    src = torch.ones(2, 4)
+    torch._dynamo.mark_dynamic(x, 1, min=6, max=16)
+
+    res_bwd = _capture_and_run_slice_pass(
+        lambda g_in, x_in: torch.ops.aten.select_backward.default(
+            g_in, x_in.shape, 1, index
+        ),
+        [src, x],
+    )
+    self.assertEmpty(res_bwd.new_guards)
+    self.assertEmpty(
+        list(
+            res_bwd.gm.graph.find_nodes(
+                op="call_function",
+                target=torch.ops.aten.select_backward.default,
+            )
+        )
+    )
+    self.assertEmpty(
+        list(
+            res_bwd.gm.graph.find_nodes(
+                op="call_function", target=torch.ops.aten.index_select.default
+            )
+        )
+    )
+    where_nodes = list(
+        res_bwd.gm.graph.find_nodes(
+            op="call_function", target=torch.ops.aten.where.self
+        )
+    )
+    self.assertLen(where_nodes, 1)
+    unsqueeze_nodes = list(
+        res_bwd.gm.graph.find_nodes(
+            op="call_function", target=torch.ops.aten.unsqueeze.default
+        )
+    )
+    self.assertLen(unsqueeze_nodes, 1)
+    self.assertEqual(unsqueeze_nodes[0].args[1], 1)
+
+  @absltest.skip("TODO(b/582377587): Enable with select_scatter lowering.")
+  def test_pass_lowers_select_backward_dynamic_index(self) -> None:
+    x = torch.ones(2, 12, 4)
+    src = torch.ones(2, 4)
+    k = torch.ones(3)
+    torch._dynamo.mark_dynamic(x, 1, min=6, max=16)
+    torch._dynamo.mark_dynamic(k, 0, min=2, max=5)
+
+    res_bwd = _capture_and_run_slice_pass(
+        lambda g_in, x_in, k_in: torch.ops.aten.select_backward.default(
+            g_in, x_in.shape, 1, k_in.shape[0]
+        ),
+        [src, x, k],
+    )
+    self.assertEmpty(res_bwd.new_guards)
+    self.assertEmpty(
+        list(
+            res_bwd.gm.graph.find_nodes(
+                op="call_function",
+                target=torch.ops.aten.select_backward.default,
+            )
+        )
+    )
+    self.assertEmpty(
+        list(
+            res_bwd.gm.graph.find_nodes(
+                op="call_function", target=torch.ops.aten.index_select.default
+            )
+        )
+    )
+    where_nodes = list(
+        res_bwd.gm.graph.find_nodes(
+            op="call_function", target=torch.ops.aten.where.self
+        )
+    )
+    self.assertLen(where_nodes, 1)
+    self.assertEqual(
+        where_nodes[0].args[1].target, torch.ops.aten.unsqueeze.default
+    )
+    self.assertEqual(where_nodes[0].args[1].args[1], 1)
+
 
 class ReplaceDynamicOutputBroadcastOpsPreGradPassTest(
     seed_test_utils.RepeatableTest
@@ -479,6 +866,41 @@ class ReplaceDynamicOutputBroadcastOpsPreGradPassTest(
         ),
         1,
     )
+
+
+def _mut_strided_even(x: torch.Tensor) -> torch.Tensor:
+  x[Ellipsis, ::2].add_(1.0)
+  return x
+
+
+def _mut_strided_odd(x: torch.Tensor) -> torch.Tensor:
+  x[Ellipsis, 1::2].mul_(2.0)
+  return x
+
+
+def _mut_strided_interior(x: torch.Tensor) -> torch.Tensor:
+  x[Ellipsis, 1:-1:2].add_(3.0)
+  return x
+
+
+def _scatter_bwd_out(x: torch.Tensor, src: torch.Tensor) -> torch.Tensor:
+  return (
+      torch.slice_scatter(x, src, dim=1, start=1, end=x.shape[1], step=2) * 2.5
+  )
+
+
+def _make_scatter_bwd_bases(n: int) -> tuple[torch.Tensor, torch.Tensor]:
+  src_len = n // 2
+  x_base = torch.arange(2 * n, dtype=torch.float32).reshape(2, n)
+  src_base = (
+      torch.arange(2 * src_len, dtype=torch.float32).reshape(2, src_len) + 100.0
+  )
+  return x_base, src_base
+
+
+def _mark_scatter_bwd_dims(x_tpu: torch.Tensor, src_tpu: torch.Tensor) -> None:
+  torch._dynamo.mark_dynamic(x_tpu, 1, min=6, max=32)
+  torch._dynamo.mark_dynamic(src_tpu, 1, min=3, max=16)
 
 
 class BoundedDynamicSliceTest(seed_test_utils.RepeatableTest):
@@ -765,6 +1187,439 @@ class BoundedDynamicSliceTest(seed_test_utils.RepeatableTest):
         self.assertIsNotNone(x2_tpu.grad)
         self.assertIsNotNone(x2_cpu.grad)
         utils.assert_close(x2_tpu.grad.cpu(), x2_cpu.grad)
+
+  @parameterized.named_parameters(
+      ("step2_returned", lambda x: x[Ellipsis, ::2]),
+      ("step2_mul", lambda x: x[Ellipsis, ::2] * 2.0),
+      ("offset1_step2_mul", lambda x: x[Ellipsis, 1::2] * 2.0),
+      ("interior_step2_mul", lambda x: x[Ellipsis, 1:-1:2] * 2.0),
+      (
+          "gptj_rotary_interleave",
+          lambda x: torch.cat([-x[Ellipsis, 1::2], x[Ellipsis, ::2]], dim=-1),
+      ),
+  )
+  @absltest.skip("TODO(b/582377587): Enable with strided slice lowering.")
+  def test_strided_slice_even_and_odd_no_recompile(
+      self,
+      fn: Callable[[torch.Tensor], torch.Tensor],
+  ) -> None:
+    torch._dynamo.reset()
+    counter = dynamo_testing.CompileCounterWithBackend("tpu")
+    fn_tpu = torch.compile(fn, backend=counter, dynamic=None)
+    with torch.no_grad():
+      for n in (10, 11, 12, 13, 15, 16):
+        x_cpu = torch.arange(2 * 3 * n, dtype=torch.float32).reshape(2, 3, n)
+        x_tpu = x_cpu.to(self.device)
+        torch._dynamo.mark_dynamic(x_tpu, 2, min=6, max=32)
+        out_tpu = fn_tpu(x_tpu)
+        out_cpu = fn(x_cpu)
+        utils.assert_close(out_tpu.cpu(), out_cpu)
+    self.assertEqual(counter.frame_count, 1)
+
+  @absltest.skip("TODO(b/582377587): Enable with strided slice lowering.")
+  def test_strided_slice_rotary_pair_no_recompile(self) -> None:
+    def fn(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+      return x[Ellipsis, ::2], x[Ellipsis, 1::2]
+
+    torch._dynamo.reset()
+    counter = dynamo_testing.CompileCounterWithBackend("tpu")
+    fn_tpu = torch.compile(fn, backend=counter, dynamic=None)
+    with torch.no_grad():
+      for n in (10, 11, 12, 13, 15, 16):
+        x_cpu = torch.arange(2 * 3 * n, dtype=torch.float32).reshape(2, 3, n)
+        x_tpu = x_cpu.to(self.device)
+        torch._dynamo.mark_dynamic(x_tpu, 2, min=6, max=32)
+        even_tpu, odd_tpu = fn_tpu(x_tpu)
+        even_cpu, odd_cpu = fn(x_cpu)
+        utils.assert_close(even_tpu.cpu(), even_cpu)
+        utils.assert_close(odd_tpu.cpu(), odd_cpu)
+    self.assertEqual(counter.frame_count, 1)
+
+  @absltest.skip("TODO(b/582377587): Enable with strided slice lowering.")
+  def test_strided_slice_dynamic_start_no_recompile(self) -> None:
+    def fn(x: torch.Tensor, k: torch.Tensor) -> torch.Tensor:
+      return x[:, k.shape[-1] :: 2] * 2.0
+
+    torch._dynamo.reset()
+    counter = dynamo_testing.CompileCounterWithBackend("tpu")
+    fn_tpu = torch.compile(fn, backend=counter, dynamic=None)
+
+    with torch.no_grad():
+      for n, start_k in ((12, 2), (13, 3), (15, 4), (16, 5), (11, 2)):
+        x_cpu = torch.arange(4 * n, dtype=torch.float32).reshape(4, n)
+        k_cpu = torch.ones(1, start_k)
+        x_tpu = x_cpu.to(self.device)
+        k_tpu = k_cpu.to(self.device)
+        torch._dynamo.mark_dynamic(x_tpu, 1, min=6, max=24)
+        torch._dynamo.mark_dynamic(k_tpu, 1, min=2, max=6)
+        out_tpu = fn_tpu(x_tpu, k_tpu)
+        utils.assert_close(out_tpu.cpu(), fn(x_cpu, k_cpu))
+    self.assertEqual(counter.frame_count, 1)
+
+  @parameterized.named_parameters(
+      ("slice_mid_step2", (2, 10, 4), 1, lambda b: b[:, ::2, :]),
+      (
+          "transpose_slice_step2",
+          (2, 8, 10, 4),
+          2,
+          lambda b: b.transpose(1, 2)[:, :, ::2, :],
+      ),
+      (
+          "transpose_slice_dyn_step2",
+          (2, 4, 10),
+          2,
+          lambda b: b.transpose(1, 2)[:, ::2, :],
+      ),
+  )
+  @absltest.skip("TODO(b/582377587): Enable with strided dynamic view support.")
+  def test_dynamic_strided_view_as_graph_input_no_recompile(
+      self,
+      base_shape: tuple[int, ...],
+      dyn_dim: int,
+      view_fn: Callable[[torch.Tensor], torch.Tensor],
+  ) -> None:
+    def fn(v: torch.Tensor) -> torch.Tensor:
+      return v + 1.0
+
+    torch._dynamo.reset()
+    counter = dynamo_testing.CompileCounterWithBackend("tpu")
+    fn_tpu = torch.compile(fn, backend=counter, dynamic=None)
+    compilations: list[int] = []
+    with torch.no_grad():
+      for n in (10, 11, 12, 13, 15, 16):
+        shape = list(base_shape)
+        shape[dyn_dim] = n
+        base_cpu = torch.arange(
+            torch.Size(shape).numel(), dtype=torch.float32
+        ).reshape(shape)
+        view_cpu = view_fn(base_cpu)
+        view_tpu = view_fn(base_cpu.to(self.device))
+        before = counter.frame_count
+        out_tpu = fn_tpu(view_tpu)
+        compilations.append(counter.frame_count - before)
+        utils.assert_close(out_tpu.cpu(), fn(view_cpu))
+    # Call 0 compiles static, call 1 compiles dynamic, calls 2..5 must not
+    # recompile across even or odd lengths.
+    self.assertEqual(compilations, [1, 1, 0, 0, 0, 0])
+
+  @parameterized.named_parameters(
+      ("inplace_even", _mut_strided_even),
+      ("inplace_odd", _mut_strided_odd),
+      ("inplace_interior", _mut_strided_interior),
+  )
+  @absltest.skip("TODO(b/582377587): Enable with slice_scatter lowering.")
+  def test_inplace_strided_slice_mutation_even_and_odd_no_recompile(
+      self,
+      fn: Callable[[torch.Tensor], torch.Tensor],
+  ) -> None:
+    torch._dynamo.reset()
+    counter = dynamo_testing.CompileCounterWithBackend("tpu")
+    fn_tpu = torch.compile(fn, backend=counter, dynamic=None)
+    with torch.no_grad():
+      for n in (10, 11, 12, 13, 15, 16):
+        x_cpu = torch.arange(2 * 3 * n, dtype=torch.float32).reshape(2, 3, n)
+        x_tpu = x_cpu.clone().to(self.device)
+        torch._dynamo.mark_dynamic(x_tpu, 2, min=6, max=32)
+        out_tpu = fn_tpu(x_tpu)
+        out_cpu = fn(x_cpu.clone())
+        utils.assert_close(out_tpu.cpu(), out_cpu)
+        utils.assert_close(x_tpu.cpu(), out_cpu)
+    self.assertEqual(counter.frame_count, 1)
+
+  @absltest.skip("TODO(b/582377587): Enable with slice_scatter lowering.")
+  def test_inplace_dynamic_prefix_mutation_no_recompile(self) -> None:
+    def mut_dyn_prefix(x: torch.Tensor, k: torch.Tensor) -> torch.Tensor:
+      x[Ellipsis, : k.shape[-1]].add_(5.0)
+      return x
+
+    torch._dynamo.reset()
+    prefix_counter = dynamo_testing.CompileCounterWithBackend("tpu")
+    compiled_prefix = torch.compile(
+        mut_dyn_prefix, backend=prefix_counter, dynamic=None
+    )
+    with torch.no_grad():
+      for n, k_len in ((12, 3), (13, 4), (15, 5), (16, 3), (11, 2)):
+        x_cpu = torch.arange(2 * 3 * n, dtype=torch.float32).reshape(2, 3, n)
+        # Keep k_len >= 2 so Dynamo doesn't specialize k_len == 1.
+        k_cpu = torch.ones(1, k_len)
+        x_prefix_tpu = x_cpu.clone().to(self.device)
+        k_tpu = k_cpu.to(self.device)
+        torch._dynamo.mark_dynamic(x_prefix_tpu, 2, min=6, max=24)
+        torch._dynamo.mark_dynamic(k_tpu, 1, min=2, max=8)
+        out_prefix_tpu = compiled_prefix(x_prefix_tpu, k_tpu)
+        out_prefix_cpu = mut_dyn_prefix(x_cpu.clone(), k_cpu)
+        utils.assert_close(out_prefix_tpu.cpu(), out_prefix_cpu)
+        utils.assert_close(x_prefix_tpu.cpu(), out_prefix_cpu)
+    self.assertEqual(prefix_counter.frame_count, 1)
+
+  @absltest.skip("TODO(b/582377587): Enable with slice_scatter lowering.")
+  def test_strided_slice_scatter_dynamic_start_no_recompile(self) -> None:
+    def scatter_dyn_start(
+        x: torch.Tensor, src: torch.Tensor, k: torch.Tensor
+    ) -> torch.Tensor:
+      start = k.shape[-1] - 1
+      end = start + src.shape[-1] * 2
+      return torch.slice_scatter(x, src, dim=2, start=start, end=end, step=2)
+
+    torch._dynamo.reset()
+    scatter_counter = dynamo_testing.CompileCounterWithBackend("tpu")
+    compiled_scatter = torch.compile(
+        scatter_dyn_start, backend=scatter_counter, dynamic=None
+    )
+    with torch.no_grad():
+      for n, k_len, src_len in (
+          (12, 3, 3),
+          (13, 4, 4),
+          (15, 5, 5),
+          (16, 3, 6),
+          (11, 2, 2),
+      ):
+        x_cpu = torch.arange(2 * 3 * n, dtype=torch.float32).reshape(2, 3, n)
+        # Keep k_len >= 2 so Dynamo doesn't specialize k_len == 1, while
+        # start = k_len - 1 exercises both odd (1, 3) and even (2, 4) starts.
+        k_cpu = torch.ones(1, k_len)
+        src_cpu = (
+            torch.arange(2 * 3 * src_len, dtype=torch.float32).reshape(
+                2, 3, src_len
+            )
+            + 1000.0
+        )
+        x_scat_tpu = x_cpu.to(self.device)
+        src_tpu = src_cpu.to(self.device)
+        k_tpu = k_cpu.to(self.device)
+        torch._dynamo.mark_dynamic(x_scat_tpu, 2, min=6, max=24)
+        torch._dynamo.mark_dynamic(src_tpu, 2, min=2, max=10)
+        torch._dynamo.mark_dynamic(k_tpu, 1, min=2, max=8)
+        out_scat_tpu = compiled_scatter(x_scat_tpu, src_tpu, k_tpu)
+        out_scat_cpu = scatter_dyn_start(x_cpu, src_cpu, k_cpu)
+        utils.assert_close(out_scat_tpu.cpu(), out_scat_cpu)
+    self.assertEqual(scatter_counter.frame_count, 1)
+
+  @absltest.skip("TODO(b/582377587): Enable with slice_scatter lowering.")
+  def test_inplace_strided_slice_mutation_with_dynamic_outer_dim(
+      self,
+  ) -> None:
+    def fn(x: torch.Tensor) -> torch.Tensor:
+      x[:, ::2].add_(1.0)
+      return x
+
+    torch._dynamo.reset()
+    counter = dynamo_testing.CompileCounterWithBackend("tpu")
+    fn_tpu = torch.compile(fn, backend=counter, dynamic=None)
+    with torch.no_grad():
+      for b, n in ((2, 10), (3, 11), (4, 12), (5, 13), (3, 15)):
+        x_cpu = torch.arange(b * n, dtype=torch.float32).reshape(b, n)
+        x_tpu = x_cpu.clone().to(self.device)
+        torch._dynamo.mark_dynamic(x_tpu, 0, min=2, max=8)
+        torch._dynamo.mark_dynamic(x_tpu, 1, min=6, max=24)
+        out_tpu = fn_tpu(x_tpu)
+        out_cpu = fn(x_cpu.clone())
+        utils.assert_close(out_tpu.cpu(), out_cpu)
+        utils.assert_close(x_tpu.cpu(), out_cpu)
+    self.assertEqual(counter.frame_count, 1)
+
+  @parameterized.named_parameters(
+      (
+          "pair_strided_slice",
+          lambda x: (x[Ellipsis, ::2] * 2.0).sum()
+          + (x[Ellipsis, 1::2] * 3.0).sum(),
+          lambda n: (
+              torch.arange(2 * 3 * n, dtype=torch.float32).reshape(2, 3, n),
+          ),
+          lambda x: torch._dynamo.mark_dynamic(x, 2, min=6, max=32),
+      ),
+      (
+          "interior_strided_slice",
+          lambda x: x[:, 1:-1:2] * 1.5,
+          lambda n: (torch.arange(2 * n, dtype=torch.float32).reshape(2, n),),
+          lambda x: torch._dynamo.mark_dynamic(x, 1, min=6, max=32),
+      ),
+      (
+          "strided_slice_scatter",
+          _scatter_bwd_out,
+          _make_scatter_bwd_bases,
+          _mark_scatter_bwd_dims,
+      ),
+  )
+  @absltest.skip("TODO(b/582377587): Enable with strided slice_backward.")
+  def test_strided_slice_backward_even_and_odd_no_recompile(
+      self,
+      fwd_fn: Callable[..., torch.Tensor],
+      make_base_tensors: Callable[[int], tuple[torch.Tensor, ...]],
+      mark_fn: Callable[..., None],
+  ) -> None:
+    torch._dynamo.reset()
+    counter = dynamo_testing.CompileCounterWithBackend("tpu")
+    fwd_tpu = torch.compile(fwd_fn, backend=counter, dynamic=None)
+    for n in (10, 11, 12, 13, 15, 16):
+      base_tensors = make_base_tensors(n)
+      cpu_inputs = [t.clone().requires_grad_(True) for t in base_tensors]
+      out_cpu = fwd_fn(*cpu_inputs)
+      out_cpu.sum().backward()
+
+      tpu_inputs = [
+          t.clone().to(self.device).requires_grad_(True) for t in base_tensors
+      ]
+      mark_fn(*tpu_inputs)
+      out_tpu = fwd_tpu(*tpu_inputs)
+      utils.assert_close(out_tpu.detach().cpu(), out_cpu.detach())
+      out_tpu.sum().backward()
+      for t_tpu, t_cpu in zip(tpu_inputs, cpu_inputs, strict=True):
+        utils.assert_close(t_tpu.grad.cpu(), t_cpu.grad)
+    self.assertEqual(counter.frame_count, 1)
+
+  @absltest.skip("TODO(b/582377587): Enable with select_scatter lowering.")
+  def test_select_scatter_mutation_backward_no_recompile(self) -> None:
+    def select_mut(x: torch.Tensor) -> torch.Tensor:
+      y = x.clone()
+      y.select(1, -1).mul_(3.0)
+      return y
+
+    torch._dynamo.reset()
+    mut_counter = dynamo_testing.CompileCounterWithBackend("tpu")
+    mut_tpu = torch.compile(select_mut, backend=mut_counter, dynamic=None)
+    for n in (6, 9, 10, 13):
+      x_base = torch.arange(2 * n * 4, dtype=torch.float32).reshape(2, n, 4)
+      x_cpu = x_base.clone().requires_grad_(True)
+      y_cpu = select_mut(x_cpu)
+      y_cpu.sum().backward()
+      x_tpu = x_base.clone().to(self.device).requires_grad_(True)
+      torch._dynamo.mark_dynamic(x_tpu, 1, min=4, max=24)
+      y_tpu = mut_tpu(x_tpu)
+      utils.assert_close(y_tpu.detach().cpu(), y_cpu.detach())
+      y_tpu.sum().backward()
+      utils.assert_close(x_tpu.grad.cpu(), x_cpu.grad)
+    self.assertEqual(mut_counter.frame_count, 1)
+
+  @absltest.skip("TODO(b/582377587): Enable with select_scatter lowering.")
+  def test_select_dynamic_index_backward_no_recompile(self) -> None:
+    def select_dyn_idx_bwd(x: torch.Tensor, k: torch.Tensor) -> torch.Tensor:
+      return (
+          x[:, 0, :].sum()
+          + x[:, -1, :].sum() * 2.0
+          + x[:, k.shape[0], :].sum() * 4.0
+      )
+
+    torch._dynamo.reset()
+    bwd_counter = dynamo_testing.CompileCounterWithBackend("tpu")
+    bwd_tpu = torch.compile(
+        select_dyn_idx_bwd, backend=bwd_counter, dynamic=None
+    )
+    for n, idx in ((6, 2), (9, 4), (10, 3), (13, 5)):
+      x_base = torch.arange(2 * n * 4, dtype=torch.float32).reshape(2, n, 4)
+      k_cpu = torch.ones(idx)
+      x_cpu = x_base.clone().requires_grad_(True)
+      out_cpu = select_dyn_idx_bwd(x_cpu, k_cpu)
+      out_cpu.backward()
+
+      x_tpu = x_base.clone().to(self.device).requires_grad_(True)
+      k_tpu = k_cpu.to(self.device)
+      torch._dynamo.mark_dynamic(x_tpu, 1, min=4, max=24)
+      torch._dynamo.mark_dynamic(k_tpu, 0, min=2, max=8)
+      out_tpu = bwd_tpu(x_tpu, k_tpu)
+      utils.assert_close(out_tpu.detach().cpu(), out_cpu.detach())
+      out_tpu.backward()
+      utils.assert_close(x_tpu.grad.cpu(), x_cpu.grad)
+    self.assertEqual(bwd_counter.frame_count, 1)
+
+  @absltest.skip("TODO(b/582377587): Enable with strided slice lowering.")
+  def test_step3_unaligned_bucket_forward_no_recompile(self) -> None:
+    """Verifies step=3 forward slices across n % 3 in {0, 1, 2} at max=16."""
+
+    # max=16 is not divisible by 3 (16 -> aligned 18), exercising bucket tail
+    # padding on forward slice.
+    def fwd_fn(
+        x: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+      return (
+          x[Ellipsis, ::3] * 2.0,
+          x[Ellipsis, 1::3] + 1.0,
+          x[Ellipsis, 2::3] - 3.0,
+      )
+
+    torch._dynamo.reset()
+    fwd_counter = dynamo_testing.CompileCounterWithBackend("tpu")
+    fwd_tpu = torch.compile(fwd_fn, backend=fwd_counter, dynamic=None)
+    with torch.no_grad():
+      for n in (9, 10, 11, 12, 13, 14):
+        x_base = torch.arange(2 * 3 * n, dtype=torch.float32).reshape(2, 3, n)
+        x_fwd_tpu = x_base.to(self.device)
+        torch._dynamo.mark_dynamic(x_fwd_tpu, 2, min=6, max=16)
+        out_fwd_tpu = fwd_tpu(x_fwd_tpu)
+        out_fwd_cpu = fwd_fn(x_base)
+        for t_tpu, t_cpu in zip(out_fwd_tpu, out_fwd_cpu, strict=True):
+          utils.assert_close(t_tpu.cpu(), t_cpu)
+    self.assertEqual(fwd_counter.frame_count, 1)
+
+  @absltest.skip("TODO(b/582377587): Enable with slice_scatter lowering.")
+  def test_step3_unaligned_bucket_inplace_mutation_no_recompile(self) -> None:
+    """Verifies step=3 inplace write-back for n % 3 in {0, 1, 2} at max=16."""
+
+    # max=16 is not divisible by 3 (16 -> aligned 18), exercising post-scatter
+    # tail trimming on write-back.
+    def mut_step3(x: torch.Tensor) -> torch.Tensor:
+      x[Ellipsis, ::3].add_(10.0)
+      x[Ellipsis, 2::3].mul_(2.0)
+      return x
+
+    torch._dynamo.reset()
+    mut_counter = dynamo_testing.CompileCounterWithBackend("tpu")
+    mut_tpu = torch.compile(mut_step3, backend=mut_counter, dynamic=None)
+    with torch.no_grad():
+      for n in (9, 10, 11, 12, 13, 14):
+        x_base = torch.arange(2 * 3 * n, dtype=torch.float32).reshape(2, 3, n)
+        x_mut_tpu = x_base.clone().to(self.device)
+        torch._dynamo.mark_dynamic(x_mut_tpu, 2, min=6, max=16)
+        out_mut_tpu = mut_tpu(x_mut_tpu)
+        out_mut_cpu = mut_step3(x_base.clone())
+        utils.assert_close(out_mut_tpu.cpu(), out_mut_cpu)
+        utils.assert_close(x_mut_tpu.cpu(), out_mut_cpu)
+    self.assertEqual(mut_counter.frame_count, 1)
+
+  @absltest.skip("TODO(b/582377587): Enable with strided slice_backward.")
+  def test_step3_unaligned_bucket_backward_no_recompile(self) -> None:
+    """Verifies step=3 backward across n % 3 in {0, 1, 2} at max=16."""
+
+    def bwd_step3(x: torch.Tensor) -> torch.Tensor:
+      return (
+          (x[Ellipsis, ::3] * 2.0).sum()
+          + (x[Ellipsis, 1::3] * 3.0).sum()
+          + (x[Ellipsis, 2::3] * 4.0).sum()
+      )
+
+    torch._dynamo.reset()
+    bwd_counter = dynamo_testing.CompileCounterWithBackend("tpu")
+    bwd_tpu = torch.compile(bwd_step3, backend=bwd_counter, dynamic=None)
+    for n in (9, 10, 11, 12, 13, 14):
+      x_base = torch.arange(2 * 3 * n, dtype=torch.float32).reshape(2, 3, n)
+      x_bwd_cpu = x_base.clone().requires_grad_(True)
+      out_cpu = bwd_step3(x_bwd_cpu)
+      out_cpu.backward()
+      x_bwd_tpu = x_base.clone().to(self.device).requires_grad_(True)
+      torch._dynamo.mark_dynamic(x_bwd_tpu, 2, min=6, max=16)
+      out_tpu = bwd_tpu(x_bwd_tpu)
+      utils.assert_close(out_tpu.detach().cpu(), out_cpu.detach())
+      out_tpu.backward()
+      utils.assert_close(x_bwd_tpu.grad.cpu(), x_bwd_cpu.grad)
+    self.assertEqual(bwd_counter.frame_count, 1)
+
+  @absltest.skip("TODO(b/582377587): Enable with strided dynamic view support.")
+  def test_step3_strided_view_as_graph_input_no_recompile(self) -> None:
+    """Verifies step=3 dynamic view graph input for n % 3 in {0, 1, 2}."""
+    torch._dynamo.reset()
+    in_counter = dynamo_testing.CompileCounterWithBackend("tpu")
+    in_tpu = torch.compile(lambda v: v + 5.0, backend=in_counter, dynamic=None)
+    in_compiles: list[int] = []
+    with torch.no_grad():
+      for n in (8, 11, 12, 13, 14, 15):
+        b_cpu = torch.arange(2 * n * 4, dtype=torch.float32).reshape(2, n, 4)
+        v_cpu = b_cpu[:, 1::3, :]
+        v_tpu = b_cpu.to(self.device)[:, 1::3, :]
+        before = in_counter.frame_count
+        out_in_tpu = in_tpu(v_tpu)
+        in_compiles.append(in_counter.frame_count - before)
+        utils.assert_close(out_in_tpu.cpu(), v_cpu + 5.0)
+    self.assertEqual(in_compiles, [1, 1, 0, 0, 0, 0])
 
 
 if __name__ == "__main__":

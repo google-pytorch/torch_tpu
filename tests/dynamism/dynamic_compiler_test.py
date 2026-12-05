@@ -27,7 +27,10 @@ from absl.testing import absltest
 from absl.testing import parameterized
 import torch
 from torch._dynamo.backends import common as dynamo_common
+from torch._subclasses import fake_tensor as fake_tensor_lib
+from torch.fx.passes import shape_prop
 from torch_tpu._internal.compile import compiler
+from torch_tpu._internal.compile import split_compiler
 from torch_tpu._internal.compile.dynamic import dynamic_compiler
 from torch_tpu._internal.compile.dynamic import dynamic_executable
 from torch_tpu._internal.compile.dynamic import sym_bounds_manager
@@ -699,6 +702,207 @@ class DynamicCompilerTest(seed_test_utils.RepeatableTest):
         lambda t: t[:2] + 1
     )(x)
     self.assertTrue(seen["checked"])
+
+  def test_view_arg_base_shape_fns_int_evaluation(self):
+    """Tests _build_view_arg_base_shape_fns evaluates Max/Min/FloorDiv/Mod."""
+    holder: dict[str, Any] = {}
+
+    def fw_compiler(graph_module, example_inputs):
+      traced = list(example_inputs)
+      sym = next(x for x in traced if isinstance(x, torch.SymInt))
+      bounds = sym_bounds_manager.SymBoundsManager(
+          traced
+      ).get_fallback_symbol_bounds()
+      expr_dim = torch.sym_max(torch.sym_min(sym, 12), (sym // 2) + (sym % 3))
+      fake_mode = torch._guards.detect_fake_mode(traced)
+      with fake_mode:
+        view_base = torch.empty((expr_dim, 4), dtype=torch.float32)
+      inputs = [sym, view_base]
+      bounded_inputs, input_bounds = (
+          dynamic_compiler._create_bounded_model_inputs(inputs, bounds)  # pylint: disable=protected-access
+      )
+      spec = dynamic_executable.BucketCompilationSpec(
+          symbol_bounds=bounds,
+          graph_module=graph_module,
+          bounded_model_inputs=bounded_inputs,
+          model_input_bounds=input_bounds,
+      )
+      exe = dynamic_executable.DynamicTpuCompiledExecutable(
+          static_compiler=_FakeStaticCompiler(),
+          example_inputs=inputs,
+          bucket_specs=[spec],
+          output_sym_shapes=[],
+          is_fwd=True,
+          view_arg_indices={1},
+      )
+      holder["dim_fns"] = exe._view_arg_base_shape_fns.get(1)  # pylint: disable=protected-access
+      return graph_module
+
+    @torch.compile(
+        backend=dynamo_common.aot_autograd(fw_compiler=fw_compiler),
+        dynamic=True,
+    )
+    def fn(x):
+      return x + 1
+
+    fn(torch.ones((6, 4)))
+    dim_fns = holder["dim_fns"]
+    self.assertIsNotNone(dim_fns)
+    self.assertEqual([fn([6, None]) for fn in dim_fns], [6, 4])
+    self.assertEqual([fn([15, None]) for fn in dim_fns], [12, 4])
+    self.assertEqual([fn([26, None]) for fn in dim_fns], [15, 4])
+
+  def test_normalize_saved_tpu_bw_inputs_preserves_metadata(self):
+    """Tests _normalize_saved_tpu_bw_inputs preserves TPU/pinned attrs."""
+    fake_mode = fake_tensor_lib.FakeTensorMode()
+    layout_marker = object()
+    with fake_mode:
+      base = torch.empty((6, 4), dtype=torch.float32)
+      saved_view = base[2:]
+      example_inp = base[2:].clone()
+      # pylint: disable=protected-access
+      example_inp._is_pinned_host = True
+      example_inp._tpu_device_layout = layout_marker
+      # pylint: enable=protected-access
+
+    graph = torch.fx.Graph()
+    saved_ph = graph.placeholder("saved_view")
+    saved_ph.meta["val"] = saved_view
+    # pylint: disable=protected-access
+    saved_ph.meta["tensor_meta"] = shape_prop._extract_tensor_metadata(
+        saved_view
+    )
+    # pylint: enable=protected-access
+    graph.output(saved_ph)
+    gm = torch.fx.GraphModule({}, graph)
+
+    sc = split_compiler.SplitCompiler(_FakeStaticCompiler())
+    # pylint: disable=protected-access
+    sc._fw_output_is_tpu_materialized = [True]
+    tracing_ctx = types.SimpleNamespace(
+        fw_metadata=types.SimpleNamespace(
+            num_symints_saved_for_bw=0,
+            num_tensors_saved_with_no_vc_check=0,
+            tensors_saved_for_backwards_slice=slice(0, 1),
+        )
+    )
+    normalized = sc._normalize_saved_tpu_bw_inputs(
+        gm,
+        [example_inp],
+        fake_tensor_lib.FakeTensorMode(),
+        tracing_ctx,
+        False,
+    )
+    # pylint: enable=protected-access
+
+    self.assertLen(normalized, 1)
+    norm_tensor = normalized[0]
+    self.assertIs(norm_tensor, saved_ph.meta["val"])
+    self.assertEqual(norm_tensor.storage_offset(), 0)
+    self.assertTrue(norm_tensor.is_contiguous())
+    self.assertTrue(getattr(norm_tensor, "_is_pinned_host", False))
+    self.assertIs(
+        getattr(norm_tensor, "_tpu_device_layout", None), layout_marker
+    )
+    self.assertEqual(saved_ph.meta["tensor_meta"].shape, saved_view.shape)
+
+  @parameterized.named_parameters(
+      (
+          "transposed",
+          lambda dyn_tensor: dyn_tensor[-2:].t(),
+          (6, 4),
+          (4, 2),
+          (1, 4),
+          8,
+      ),
+      (
+          "strided_non_dense",
+          lambda dyn_tensor: dyn_tensor[-2:, ::2],
+          (6, 6),
+          (2, 3),
+          (6, 2),
+          11,
+      ),
+      (
+          "broadcast_expand",
+          lambda dyn_tensor: dyn_tensor[-1].expand(2, 4),
+          (6, 4),
+          (2, 4),
+          (0, 1),
+          4,
+      ),
+  )
+  def test_normalize_saved_tpu_bw_inputs_preserves_concrete_strides(
+      self,
+      make_view_fn: Callable[[torch.Tensor], torch.Tensor],
+      input_shape: tuple[int, int],
+      expected_shape: tuple[int, int],
+      expected_stride: tuple[int, int],
+      expected_storage_numel: int,
+  ):
+    """Tests static-shaped concrete-stride dynamic-offset views keep strides."""
+    tracing_ctx = types.SimpleNamespace(
+        fw_metadata=types.SimpleNamespace(
+            num_symints_saved_for_bw=0,
+            num_tensors_saved_with_no_vc_check=0,
+            tensors_saved_for_backwards_slice=slice(0, 1),
+        )
+    )
+    view_holder: dict[str, Any] = {}
+
+    def view_fw_compiler(graph_module, example_inputs):
+      traced = list(example_inputs)
+      dyn_tensor = next(x for x in traced if isinstance(x, torch.Tensor))
+      dyn_fake_mode = torch._guards.detect_fake_mode(traced)
+      with dyn_fake_mode:
+        saved_view = make_view_fn(dyn_tensor)
+      bw_graph = torch.fx.Graph()
+      t_ph = bw_graph.placeholder("saved_view")
+      t_ph.meta["val"] = saved_view
+      # pylint: disable=protected-access
+      t_ph.meta["tensor_meta"] = shape_prop._extract_tensor_metadata(saved_view)
+      bw_graph.output(t_ph)
+      bw_gm = torch.fx.GraphModule({}, bw_graph)
+      bw_splitter = split_compiler.SplitCompiler(_FakeStaticCompiler())
+      bw_splitter._fw_output_is_tpu_materialized = [True]
+      norm_list = bw_splitter._normalize_saved_tpu_bw_inputs(
+          bw_gm,
+          [saved_view],
+          dyn_fake_mode,
+          tracing_ctx,
+          False,
+      )
+      # pylint: enable=protected-access
+      view_holder["orig_offset"] = saved_view.storage_offset()
+      view_holder["norm"] = norm_list[0]
+      view_holder["ph_val"] = t_ph.meta["val"]
+      view_holder["ph_meta"] = t_ph.meta["tensor_meta"]
+      return graph_module
+
+    torch._dynamo.reset()
+
+    @torch.compile(
+        backend=dynamo_common.aot_autograd(fw_compiler=view_fw_compiler),
+        dynamic=None,
+    )
+    def trace_dyn(x):
+      return x + 1
+
+    dyn_input = torch.ones(input_shape, dtype=torch.float32)
+    torch._dynamo.mark_dynamic(dyn_input, 0, min=4, max=16)
+    trace_dyn(dyn_input)
+
+    self.assertIsInstance(view_holder["orig_offset"], torch.SymInt)
+    norm_view = view_holder["norm"]
+    self.assertIs(norm_view, view_holder["ph_val"])
+    self.assertEqual(tuple(norm_view.shape), expected_shape)
+    self.assertEqual(tuple(norm_view.stride()), expected_stride)
+    self.assertEqual(norm_view.storage_offset(), 0)
+    self.assertEqual(
+        norm_view.untyped_storage().nbytes() // norm_view.element_size(),
+        expected_storage_numel,
+    )
+    self.assertEqual(view_holder["ph_meta"].stride, expected_stride)
 
 
 if __name__ == "__main__":

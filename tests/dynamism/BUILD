@@ -142,6 +142,7 @@ torch_tpu_py_test(
     tags = ["requires-tpu-v5lite"],
     deps = [
         "//shims/absl_py/testing:absltest",
+        "//shims/absl_py/testing:parameterized",
         "//shims/torch:pytorch",
         "//src/torch_tpu",
         "//src/torch_tpu/_internal/compile/dynamic:view_decomposition",
@@ -193,10 +194,12 @@ torch_tpu_py_test(
         "//shims/torch:pytorch",
         "//src/torch_tpu",
         "//src/torch_tpu/_internal/compile/dynamic:graph_transform_context",
+        "//src/torch_tpu/_internal/compile/dynamic:graph_transformations",
         "//src/torch_tpu/_internal/compile/dynamic:output_sym_shape",
         "//src/torch_tpu/_internal/compile/dynamic:sym_bounds_manager",
         "//src/torch_tpu/_internal/compile/dynamic:sym_utils",
         "//tests:seed_test_utils",
+        "@pypi//sympy",
     ],
 )
 
@@ -209,6 +212,7 @@ torch_tpu_py_test(
         "//shims/torch:pytorch",
         "//src/torch_tpu",
         "//src/torch_tpu/_internal/compile:compiler",
+        "//src/torch_tpu/_internal/compile:split_compiler",
         "//src/torch_tpu/_internal/compile/dynamic:dynamic_compiler",
         "//src/torch_tpu/_internal/compile/dynamic:dynamic_executable",
         "//src/torch_tpu/_internal/compile/dynamic:sym_bounds_manager",
@@ -241,6 +245,7 @@ torch_tpu_py_test(
     env = {"HWASAN_OPTIONS": "tag_bits=5"},
     deps = [
         "//shims/absl_py/testing:absltest",
+        "//shims/absl_py/testing:parameterized",
         "//shims/torch:pytorch",
         "//src/torch_tpu",
         "//src/torch_tpu/_internal/compile/dynamic:view_decomposition",
@@ -260,6 +265,7 @@ torch_tpu_py_test(
     tags = ["requires-tpu-v5lite"],
     deps = [
         "//shims/absl_py/testing:absltest",
+        "//shims/absl_py/testing:parameterized",
         "//shims/torch:pytorch",
         "//src/torch_tpu",
         "//src/torch_tpu/_internal/compile/dynamic:graph_transform_context",

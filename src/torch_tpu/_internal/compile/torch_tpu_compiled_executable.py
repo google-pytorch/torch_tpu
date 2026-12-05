@@ -120,6 +120,19 @@ class CompiledArtifact(abc.ABC, OutputCode):
     # callables, only copy the instance `__dict__`.
     self._boxed_call = True
 
+  def materializes_fresh_output(self, tensor: torch.Tensor) -> bool:
+    """Returns whether runtime PJRT execution materializes a fresh buffer.
+
+    Args:
+      tensor: FakeTensor output leaf produced by the compiled FX graph.
+
+    Returns:
+      True when runtime PJRT execution materializes a fresh zero-offset buffer
+      for `tensor` instead of aliasing an upstream input view.
+    """
+    del tensor
+    return False
+
   def resolve(self) -> None:
     """Waits for any pending background compilation to complete."""
     pass

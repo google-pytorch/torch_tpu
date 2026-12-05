@@ -16,10 +16,11 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from typing import Any
 
 from absl.testing import absltest
+from absl.testing import parameterized
 import sympy
 import torch
 from torch._dynamo.backends.common import aot_autograd
@@ -636,17 +637,228 @@ class ViewDecompositionTest(seed_test_utils.RepeatableTest):
         )
     )
 
-  def test_decompose_unsupported_stride_zero(self):
-    """Tests that decompose_into_view_sequence raises NotImplementedError for stride == 0."""
-    t = torch.randn(1, 10).expand(4, 10)
+  def test_decompose_unsupported_non_multiple_stride(self):
+    """Tests that non-multiple outer strides raise NotImplementedError."""
+    # Innermost 2-element rows fix base_stride[1] = 2, so outer stride 7
+    # (7 % 2 != 0) cannot align onto any contiguous 3-D base without flattening.
+    t = torch.arange(20.0).as_strided((2, 2, 2), (7, 2, 1))
     with self.assertRaises(NotImplementedError):  # ASSERT_RAISES_OK=Unit test.
       view_decomposition.decompose_into_view_sequence(t)
+    with self.assertRaises(NotImplementedError):  # ASSERT_RAISES_OK=Unit test.
+      view_decomposition.get_base_tensor(t)
 
-  def test_decompose_unsupported_non_unit_step_slice(self):
-    """Tests that decompose_into_view_sequence raises NotImplementedError for non-unit step slice."""
-    t = torch.randn(20, 20)[:, ::2]
+  def test_decompose_unsupported_overlapping_view(self):
+    """Tests that overlapping sliding-window views raise NotImplementedError."""
+    t = torch.arange(20.0).as_strided((2, 2), (1, 1))
     with self.assertRaises(NotImplementedError):  # ASSERT_RAISES_OK=Unit test.
       view_decomposition.decompose_into_view_sequence(t)
+    with self.assertRaises(NotImplementedError):  # ASSERT_RAISES_OK=Unit test.
+      view_decomposition.get_base_tensor(t)
+
+  @parameterized.named_parameters(
+      # Outer stride 3 is divisible by base_stride[1] = 1:
+      # base[:6].view(2, 3)[:, ::2].
+      (
+          "as_strided_outer_stride_divisible",
+          lambda: torch.arange(20.0).as_strided((2, 2), (3, 2)),
+          [2, 3],
+          [("slice", (1, 0, 3, 2))],
+      ),
+      (
+          "2d_col_step2",
+          lambda: torch.randn(4, 11)[:, ::2],
+          [4, 11],
+          [("slice", (1, 0, 11, 2))],
+      ),
+      (
+          "2d_col_offset1_step2",
+          lambda: torch.randn(4, 11)[:, 1::2],
+          [4, 11],
+          [("slice", (1, 1, 10, 2))],
+      ),
+      (
+          "2d_col_offset1_step3",
+          lambda: torch.randn(4, 11)[:, 1::3],
+          [4, 11],
+          [("slice", (1, 1, 11, 3))],
+      ),
+      (
+          "1d_step2",
+          lambda: torch.randn(10)[::2],
+          [9],
+          [("slice", (0, 0, 9, 2))],
+      ),
+      (
+          "1d_offset1_step2",
+          lambda: torch.randn(10)[1::2],
+          [10],
+          [("slice", (0, 1, 10, 2))],
+      ),
+      (
+          "3d_transposed_step2",
+          lambda: torch.randn(2, 8, 10).transpose(1, 2)[:, ::2, :],
+          [2, 8, 10],
+          [("slice", (2, 0, 9, 2)), ("permute", ([0, 2, 1],))],
+      ),
+      (
+          "3d_odd_dim1_step2",
+          lambda: torch.randn(2, 11, 4)[:, ::2, :],
+          [2, 11, 4],
+          [("slice", (1, 0, 11, 2))],
+      ),
+  )
+  def test_decompose_strided_slices_static_replay(
+      self,
+      make_view: Callable[[], torch.Tensor],
+      expected_base_shape: list[int],
+      expected_view_ops: list[tuple[str, tuple[Any, ...]]],
+  ):
+    """Tests static view decomposition and replay for non-unit slice steps."""
+    self._assert_view_replay(
+        make_view(),
+        expected_base_shape=expected_base_shape,
+        expected_view_ops=expected_view_ops,
+    )
+
+  def test_decompose_stray_unit_dim_stride_fallback(self):
+    """Tests fallback to unit-free tail when size-1 stride fails bounds."""
+    # After transpose(1, 2), shape is (1, 8, 4) with strides (3, 1, 8): size-1
+    # dim 0 has bogus stride 3 (< size 8 of dim 1), so _build_body fails stride
+    # validation on the stride-sorted layout and falls back to
+    # _build_unit_free_tail.
+    base = torch.arange(32.0)
+    view = base.as_strided((1, 4, 8), (3, 8, 1)).transpose(1, 2)
+    self._assert_view_replay(
+        view,
+        expected_base_shape=[4, 8, 1],
+        expected_view_ops=[("permute", ([2, 1, 0],))],
+    )
+
+  @parameterized.named_parameters(
+      ("even_dim1_step2", (4, 10), 1, lambda x: x[:, ::2], 1, 2),
+      ("odd_dim1_step2", (4, 11), 1, lambda x: x[:, ::2], 1, 2),
+      ("even_dim1_offset1_step2", (4, 10), 1, lambda x: x[:, 1::2], 1, 2),
+      ("odd_dim1_offset1_step2", (4, 11), 1, lambda x: x[:, 1::2], 1, 2),
+      (
+          "even_transpose_step2",
+          (2, 4, 10),
+          2,
+          lambda x: x.transpose(1, 2)[:, :, ::2],
+          2,
+          1,
+      ),
+      (
+          "odd_transpose_step2",
+          (2, 4, 11),
+          2,
+          lambda x: x.transpose(1, 2)[:, :, ::2],
+          2,
+          1,
+      ),
+      (
+          "even_transpose_inner_step2",
+          (2, 4, 10),
+          2,
+          lambda x: x.transpose(1, 2)[:, ::2, :],
+          2,
+          2,
+      ),
+      (
+          "odd_transpose_inner_step2",
+          (2, 4, 11),
+          2,
+          lambda x: x.transpose(1, 2)[:, ::2, :],
+          2,
+          2,
+      ),
+      ("even_mid_dim1_step2", (2, 10, 4), 1, lambda x: x[:, ::2, :], 1, 2),
+      ("odd_mid_dim1_step2", (2, 11, 4), 1, lambda x: x[:, ::2, :], 1, 2),
+      ("mod0_dim1_step3", (4, 12), 1, lambda x: x[:, ::3], 1, 3),
+      ("mod1_dim1_step3", (4, 10), 1, lambda x: x[:, 1::3], 1, 3),
+      ("mod2_mid_dim1_step3", (2, 11, 4), 1, lambda x: x[:, 2::3, :], 1, 3),
+  )
+  def test_decompose_dynamic_strided_views_no_parity_guards(
+      self,
+      base_shape: tuple[int, ...],
+      dyn_dim: int,
+      view_fn: Callable[[torch.Tensor], torch.Tensor],
+      slice_dim: int,
+      expected_step: int,
+  ):
+    """Tests decomposing dynamic strided views adds no parity (% 2) guards."""
+    base_static = torch.randn(base_shape)
+    view_static = view_fn(base_static)
+    tensor_decomp = view_decomposition.decompose_into_view_sequence(view_static)
+    self.assertIsNotNone(tensor_decomp)
+    static_base_shape, _ = tensor_decomp
+
+    base_dyn = torch.randn(base_shape)
+    torch._dynamo.mark_dynamic(
+        base_dyn, dyn_dim, min=max(4, 2 * expected_step), max=100
+    )
+    view_node, node_decomp = self._capture_view_node(base_dyn, view_fn)
+    self._print_decomposition(view_node, node_decomp)
+    self._print_guards()
+
+    self.assertIsNotNone(node_decomp)
+    node_base_shape, node_view_ops = node_decomp
+    # On static even shapes (e.g. [2, 10, 4][:, ::2, :]), concrete strides
+    # [40, 8, 1] are divisible by 8 and may coalesce to [2, 5, 8], whereas
+    # the dynamic trace keeps [2, s0, 4] with step=2 to avoid a parity
+    # guard; both represent the same base storage layout.
+    expected_base = list(base_shape) if expected_step > 1 else static_base_shape
+    self._assert_base_shapes_match(node_base_shape, expected_base)
+    slice_ops = [args for op, args in node_view_ops if op == "slice"]
+    self.assertNotEmpty(slice_ops)
+    self.assertEqual(slice_ops[0][0], slice_dim)
+    self.assertEqual(slice_ops[0][3], expected_step)
+    self.assertEqual(self.guards_after, self.guards_before)
+
+  def _capture_placeholder_decompositions(
+      self, views: Sequence[torch.Tensor]
+  ) -> Sequence[
+      tuple[list[int | torch.SymInt], list[tuple[str, tuple[Any, ...]]]]
+  ]:
+    """Compiles `view + 1` on `views` and records placeholder decompositions."""
+    decomps = []
+    for decomp, _, _ in self._capture_placeholders_with_guards(views):
+      self.assertIsNotNone(decomp)
+      assert decomp is not None
+      decomps.append(decomp)
+    return decomps
+
+  @parameterized.named_parameters(
+      (
+          "unit_slices",
+          lambda b: b[:, 1:3, 2:6],
+          ((2, 20, 8), (2, 30, 8), (2, 40, 8)),
+          [1, 1],
+      ),
+      (
+          "strided_outer_unit_inner",
+          lambda b: b[:, ::2, 2:6],
+          ((2, 10, 8), (2, 11, 8), (2, 12, 8)),
+          [2, 1],
+      ),
+  )
+  def test_decompose_automatic_dynamic_opaque_outer_stride_slices(
+      self,
+      view_fn: Callable[[torch.Tensor], torch.Tensor],
+      sizes: tuple[tuple[int, ...], ...],
+      expected_steps: list[int],
+  ):
+    """Tests opaque Dynamo outer strides with unit/strided inner slices."""
+    decomps = self._capture_placeholder_decompositions(
+        [view_fn(torch.randn(shape)) for shape in sizes]
+    )
+    # Call 0 compiles static, call 1 compiles dynamic; call 2 must reuse it.
+    self.assertLen(decomps, 2)
+    dyn_base_shape, dyn_view_ops = decomps[1]
+    self.assertEqual(dyn_base_shape[2:], [8])
+    self.assertEqual(
+        [args[3] for op, args in dyn_view_ops if op == "slice"],
+        expected_steps,
+    )
 
   def test_get_base_tensor_sliced(self):
     """Tests get_base_tensor on sliced view tensor."""
@@ -691,10 +903,20 @@ class ViewDecompositionTest(seed_test_utils.RepeatableTest):
     for op_type, op_args in view_ops:
       if op_type == "slice":
         dim_idx, start, end, step = op_args
-        replayed = replayed.narrow(dim_idx, start, end - start)
-        self.assertEqual(step, 1)
-      else:
+        replayed = torch.ops.aten.slice.Tensor(
+            replayed, dim_idx, start, end, step
+        )
+      elif op_type == "select":
+        dim_idx, index = op_args
+        replayed = torch.ops.aten.select.int(replayed, dim_idx, index)
+      elif op_type == "view":
+        replayed = replayed.view(*op_args[0])
+      elif op_type == "expand":
+        replayed = replayed.expand(*op_args[0])
+      elif op_type == "permute":
         replayed = replayed.permute(*op_args[0])
+      else:
+        self.fail(f"Unexpected view op: {op_type}")
     self.assertEqual(replayed.shape, view.shape)
     self.assertEqual(replayed.data_ptr(), view.data_ptr())
     # Strides of size-1 dims are layout-irrelevant and may differ.
@@ -761,6 +983,36 @@ class ViewDecompositionTest(seed_test_utils.RepeatableTest):
         expected_view_ops=[("slice", (0, 2, 3, 1)), ("slice", (1, 1, 5, 1))],
     )
 
+  def test_unit_dim_from_unsqueeze_after_transpose(self):
+    """Tests a transposed view unsqueezed at dim 0, as in vision attention."""
+    q = torch.randn(256, 16 * 80).view(256, 16, 80)
+    view = q.transpose(0, 1).unsqueeze(0)  # [1, 16, 256, 80]
+    self.assertEqual(view.stride(), (1280, 80, 1280, 1))
+
+    self._assert_view_replay(
+        view,
+        expected_base_shape=[256, 16, 80, 1],
+        expected_view_ops=[("permute", ([3, 1, 0, 2],))],
+    )
+
+  def test_decompose_dynamic_unit_dim_from_unsqueeze_after_transpose(self):
+    """Tests the dynamic variant of an unsqueezed transposed view."""
+    base_dyn = torch.randn(256, 16, 80)
+    torch._dynamo.mark_dynamic(base_dyn, 0, min=10, max=1024)
+
+    view_node, node_decomp = self._capture_view_node(
+        base_dyn, lambda x: x.transpose(0, 1).unsqueeze(0)
+    )
+    self._print_decomposition(view_node, node_decomp)
+    self._print_guards()
+
+    self.assertIsNotNone(node_decomp)
+    node_base_shape, node_view_ops = node_decomp
+    self.assertIsInstance(node_base_shape[0], torch.SymInt)
+    self._assert_base_shapes_match(node_base_shape, [256, 16, 80, 1])
+    self.assertEqual(node_view_ops, [("permute", ([3, 1, 0, 2],))])
+    self.assertEqual(self.guards_after, self.guards_before)
+
   def test_decompose_dynamic_unit_dim_transpose(self):
     """Tests a dynamic transposed view with a size-1 dim adds no guards."""
     base_dyn = torch.randn(1, 20, 8, 64)
@@ -814,18 +1066,205 @@ class ViewDecompositionTest(seed_test_utils.RepeatableTest):
         self.assertEqual(node_view_ops[0][1][0], slice_op[0])
         self.assertEqual(self.guards_after, self.guards_before)
 
-  def test_zero_dim_view_with_storage_offset_is_not_decomposed(self):
-    """Tests that 0-d views with a storage offset are passed through as is."""
-    cases = [
-        torch.tensor([0, 1]).select(0, 1),
-        torch.arange(6.0).view(2, 3)[1, 2],
-    ]
-    for view in cases:
-      with self.subTest(view=view):
-        self.assertEqual(view.shape, ())
-        self.assertNotEqual(view.storage_offset(), 0)
-        self.assertIsNone(view_decomposition.decompose_into_view_sequence(view))
-        self.assertIs(view_decomposition.get_base_tensor(view), view)
+  @parameterized.named_parameters(
+      (
+          "1d_select",
+          lambda: torch.tensor([0.0, 1.0]).select(0, 1),
+          [2],
+          [("select", (0, 1))],
+      ),
+      (
+          "2d_scalar_index",
+          lambda: torch.arange(6.0).view(2, 3)[1, 2],
+          [6],
+          [("select", (0, 5))],
+      ),
+  )
+  def test_zero_dim_view_with_storage_offset_decomposes(
+      self,
+      make_view: Callable[[], torch.Tensor],
+      expected_base_shape: list[int],
+      expected_ops: list[tuple[str, tuple[Any, ...]]],
+  ):
+    """Tests that 0-d views with a storage offset decompose into select."""
+    view = make_view()
+    self.assertEqual(view.shape, ())
+    self.assertNotEqual(view.storage_offset(), 0)
+    self._assert_view_replay(
+        view,
+        expected_base_shape=expected_base_shape,
+        expected_view_ops=expected_ops,
+    )
+
+  @parameterized.named_parameters(
+      (
+          "2d_expand",
+          lambda: torch.randn(1, 8).expand(4, 8),
+          [8, 1],
+          [("permute", ([1, 0],)), ("expand", ([4, 8],))],
+      ),
+      (
+          "3d_mid_expand",
+          lambda: torch.randn(2, 1, 8).expand(2, 4, 8),
+          [2, 8, 1],
+          [("permute", ([0, 2, 1],)), ("expand", ([2, 4, 8],))],
+      ),
+      (
+          "1d_to_3d_expand",
+          lambda: torch.randn(8).expand(2, 4, 8),
+          [8, 1, 1],
+          [("permute", ([1, 2, 0],)), ("expand", ([2, 4, 8],))],
+      ),
+      (
+          "0d_offset_expand",
+          lambda: torch.arange(10.0)[5].expand(3, 4),
+          [6, 1],
+          [("slice", (0, 5, 6, 1)), ("expand", ([3, 4],))],
+      ),
+      (
+          "sliced_unit_expand",
+          lambda: torch.randn(10, 8)[2:5, 1:2].expand(3, 6),
+          [5, 8],
+          [
+              ("slice", (0, 2, 5, 1)),
+              ("slice", (1, 1, 2, 1)),
+              ("expand", ([3, 6],)),
+          ],
+      ),
+  )
+  def test_decompose_broadcast_views(
+      self,
+      make_view: Callable[[], torch.Tensor],
+      expected_base_shape: list[int],
+      expected_view_ops: list[tuple[str, tuple[Any, ...]]],
+  ):
+    """Tests broadcast views (stride == 0, size > 1) via expand."""
+    self._assert_view_replay(
+        make_view(),
+        expected_base_shape=expected_base_shape,
+        expected_view_ops=expected_view_ops,
+    )
+
+  def test_decompose_dynamic_broadcast_view_no_guards(self):
+    """Tests dynamic broadcast view (`expand`) decomposition adds no guards."""
+    base_dyn = torch.randn(10, 1, 8)
+    torch._dynamo.mark_dynamic(base_dyn, 0, min=4, max=32)
+    view_node, node_decomp = self._capture_view_node(
+        base_dyn, lambda x: x.expand(x.shape[0], 4, 8)
+    )
+    self._print_decomposition(view_node, node_decomp)
+    self._print_guards()
+    self.assertIsNotNone(node_decomp)
+    dyn_base_shape, dyn_view_ops = node_decomp
+    self.assertEqual(dyn_base_shape[1:], [8, 1])
+    self.assertEqual([op for op, _ in dyn_view_ops], ["permute", "expand"])
+    self.assertEqual(self.guards_after, self.guards_before)
+
+  @parameterized.named_parameters(
+      (
+          "2d_view",
+          lambda flat: flat[4103 : 4103 + 16 * 64].view(16, 64),
+          [4103 + 16 * 64],
+          [
+              ("slice", (0, 4103, 4103 + 16 * 64, 1)),
+              ("view", ([16, 64],)),
+          ],
+      ),
+      (
+          "2d_transposed",
+          lambda flat: flat[4103 : 4103 + 16 * 64].view(16, 64).t(),
+          [4103 + 16 * 64],
+          [
+              ("slice", (0, 4103, 4103 + 16 * 64, 1)),
+              ("view", ([16, 64],)),
+              ("permute", ([1, 0],)),
+          ],
+      ),
+      (
+          "3d_expanded",
+          lambda flat: (
+              flat[4103 : 4103 + 16 * 64].view(1, 16, 64).expand(3, 16, 64)
+          ),
+          [4103 + 16 * 64],
+          [
+              ("slice", (0, 4103, 4103 + 16 * 64, 1)),
+              ("view", ([16, 64, 1],)),
+              ("permute", ([2, 0, 1],)),
+              ("expand", ([3, 16, 64],)),
+          ],
+      ),
+  )
+  def test_decompose_unaligned_flat_buffer_views(
+      self,
+      view_fn: Callable[[torch.Tensor], torch.Tensor],
+      expected_base_shape: list[int],
+      expected_view_ops: list[tuple[str, tuple[Any, ...]]],
+  ):
+    """Tests unaligned 1D buffer slices reshaped into multi-dim views."""
+    flat = torch.arange(20000.0)
+    self._assert_view_replay(
+        view_fn(flat),
+        expected_base_shape=expected_base_shape,
+        expected_view_ops=expected_view_ops,
+    )
+
+  @parameterized.named_parameters(
+      ("offset_4103_varying_rows", 4103, ((8, 64), (12, 64), (16, 64))),
+      ("offset_5_varying_cols", 5, ((16, 4), (16, 8), (16, 12))),
+  )
+  def test_decompose_dynamic_unaligned_flat_buffer_views(
+      self,
+      offset: int,
+      shape_seq: tuple[tuple[int, int], ...],
+  ):
+    """Tests dynamic unaligned 1D buffer slices decompose to 1D slice+view."""
+    flat = torch.arange(20000.0)
+    decomps = self._capture_placeholder_decompositions([
+        flat[offset : offset + rows * cols].view(rows, cols)
+        for rows, cols in shape_seq
+    ])
+    self.assertLen(decomps, 2)
+    dyn_base_shape, dyn_view_ops = decomps[1]
+    self.assertLen(dyn_base_shape, 1)
+    self.assertEqual([op for op, _ in dyn_view_ops], ["slice", "view"])
+
+  @parameterized.named_parameters(
+      ("full_seq", lambda r: r[..., 1], [20, 64], [("slice", (1, 1, 64, 2))]),
+      (
+          "sliced_seq",
+          lambda r: r[2:, ..., 1],
+          [20, 64],
+          [("slice", (0, 2, 20, 1)), ("slice", (1, 1, 64, 2))],
+      ),
+  )
+  def test_decompose_rope_cache_select_inner_stride(
+      self,
+      view_fn: Callable[[torch.Tensor], torch.Tensor],
+      expected_base_shape: list[int],
+      expected_view_ops: list[tuple[str, tuple[Any, ...]]],
+  ):
+    """Tests select views with innermost stride != 1 and non-zero offset."""
+    rope_cache = torch.randn(20, 32, 2)
+    self._assert_view_replay(
+        view_fn(rope_cache),
+        expected_base_shape=expected_base_shape,
+        expected_view_ops=expected_view_ops,
+    )
+
+  def test_decompose_dynamic_rope_cache_select_inner_stride(self):
+    """Tests dynamic select views with innermost stride != 1 add no guards."""
+    rope_dyn = torch.randn(20, 32, 2)
+    torch._dynamo.mark_dynamic(rope_dyn, 0, min=4, max=64)
+    view_node, node_decomp = self._capture_view_node(
+        rope_dyn, lambda r: r[..., 1]
+    )
+    self._print_decomposition(view_node, node_decomp)
+    self._print_guards()
+    self.assertIsNotNone(node_decomp)
+    dyn_base_shape, dyn_view_ops = node_decomp
+    self._assert_base_shapes_match(dyn_base_shape, [20, 64])
+    self.assertEqual(dyn_view_ops, [("slice", (1, 1, 64, 2))])
+    self.assertEqual(self.guards_after, self.guards_before)
 
   def test_delinearize_storage_offset_zero_dims(self):
     """Tests that a non-zero offset over zero dims raises, and 0 returns []."""
@@ -871,6 +1310,520 @@ class ViewDecompositionTest(seed_test_utils.RepeatableTest):
         expected_base_shape=[5, 2],
         expected_view_ops=[("slice", (1, 0, 1, 1))],
     )
+
+  def _capture_placeholders_with_guards(
+      self, views: Sequence[torch.Tensor]
+  ) -> list[
+      tuple[
+          tuple[list[Any], list[tuple[str, tuple[Any, ...]]]] | None,
+          list[Any],
+          list[Any],
+      ]
+  ]:
+    """Compiles add on `views` and records decomp and ShapeEnv guards."""
+    torch._dynamo.reset()
+    captured = []
+
+    def fw_compiler(graph_module, example_inputs):
+      del example_inputs
+      for node in graph_module.graph.nodes:
+        if node.op == "placeholder" and isinstance(
+            node.meta.get("val"), torch.Tensor
+        ):
+          val = node.meta["val"]
+          shape_env = next(
+              (
+                  d.node.shape_env
+                  for d in (*val.shape, *val.stride(), val.storage_offset())
+                  if isinstance(d, torch.SymInt)
+                  and hasattr(d.node, "shape_env")
+              ),
+              None,
+          )
+          guards_before = list(shape_env.guards) if shape_env else []
+          decomp = view_decomposition.decompose_into_view_sequence(node)
+          guards_after = list(shape_env.guards) if shape_env else []
+          captured.append((decomp, guards_before, guards_after))
+          break
+      return graph_module
+
+    compiled_add = torch.compile(
+        lambda view: view + 1,
+        backend=aot_autograd(fw_compiler=fw_compiler),
+        dynamic=None,
+    )
+    for view in views:
+      utils.assert_close(compiled_add(view), view + 1)
+    return captured
+
+  @parameterized.named_parameters(
+      (
+          "col_select_2d",
+          lambda: [
+              torch.arange(4.0 * s).reshape(4, s)[:, 2] for s in (8, 11, 16)
+          ],
+          2,
+          {0: 4},
+          [("select", (1, 2))],
+      ),
+      (
+          "col_select_3d_transposed",
+          lambda: [
+              torch.arange(2.0 * 4 * s)
+              .reshape(2, 4, s)[:, :, 1]
+              .transpose(0, 1)
+              for s in (8, 11, 16)
+          ],
+          3,
+          {0: 2, 1: 4},
+          [("select", (2, 1)), ("permute", ([1, 0],))],
+      ),
+      (
+          "col_select_2d_dynamic_index",
+          lambda: [
+              torch.arange(float(k * s)).reshape(k, s)[:, t]
+              for k, s, t in ((4, 8, 2), (5, 11, 3), (6, 16, 5))
+          ],
+          2,
+          {},
+          [("select", (1, None))],
+      ),
+  )
+  def test_decompose_dynamic_inner_stride_select_no_stride_guard(
+      self,
+      make_views_fn: Callable[[], Sequence[torch.Tensor]],
+      expected_rank: int,
+      expected_static_dims: dict[int, int],
+      expected_ops: list[tuple[str, tuple[Any, ...]]],
+  ):
+    """Tests M[:, j] dynamic innermost stride lifting without Eq guards."""
+    captured = self._capture_placeholders_with_guards(make_views_fn())
+    self.assertLen(captured, 2)
+    decomp, _, guards_after = captured[1]
+    self.assertIsNotNone(decomp)
+    base_shape, view_ops = decomp
+    self.assertLen(base_shape, expected_rank)
+    for dim_idx in range(expected_rank):
+      if dim_idx in expected_static_dims:
+        self.assertEqual(base_shape[dim_idx], expected_static_dims[dim_idx])
+      else:
+        self.assertIsInstance(base_shape[dim_idx], torch.SymInt)
+        self.assertNotEmpty(base_shape[dim_idx].node.expr.free_symbols)
+    self.assertLen(view_ops, len(expected_ops))
+    for (op, args), (exp_op, exp_args) in zip(
+        view_ops, expected_ops, strict=True
+    ):
+      self.assertEqual(op, exp_op)
+      if exp_op == "select" and exp_args[1] is None:
+        self.assertEqual(args[0], exp_args[0])
+        self.assertIsInstance(args[1], torch.SymInt)
+        self.assertNotEmpty(args[1].node.expr.free_symbols)
+      else:
+        self.assertEqual(args, exp_args)
+    self.assertFalse(
+        any(isinstance(getattr(g, "expr", g), sympy.Eq) for g in guards_after)
+    )
+
+  def test_decompose_dynamic_inner_stride_low_storage_in_graph(self):
+    """Tests in-graph insufficient-storage dynamic stride declines lifting."""
+    buf_small = torch.arange(2.0 * 11 - 1)
+    lifted_seen: list[Any] = []
+
+    def lift_fw_compiler(graph_module, example_inputs):
+      del example_inputs
+      for node in graph_module.graph.nodes:
+        if node.op == "call_function" and node.target == (
+            torch.ops.aten.add.Tensor
+        ):
+          val = node.args[0].meta["val"]
+          shape_env = val.stride()[0].node.shape_env
+          before = list(shape_env.guards)
+          lifted = (
+              # pylint: disable=protected-access
+              view_decomposition._try_decompose_dynamic_inner_stride_select(
+                  list(val.shape),
+                  list(val.stride()),
+                  None,
+                  val.storage_offset(),
+                  buf_small.numel(),
+              )
+              # pylint: enable=protected-access
+          )
+          lifted_seen.append((lifted, before, list(shape_env.guards)))
+          break
+      return graph_module
+
+    n_t = torch.empty(11)
+    torch._dynamo.mark_dynamic(n_t, 0, min=4, max=20)
+    torch._dynamo.reset()
+    compiled_lift = torch.compile(
+        lambda t: buf_small.as_strided((2,), (t.shape[0],), 0) + 1.0,
+        backend=aot_autograd(fw_compiler=lift_fw_compiler),
+    )
+    compiled_lift(n_t)
+    self.assertLen(lifted_seen, 1)
+    self.assertIsNone(lifted_seen[0][0])
+    self.assertEqual(lifted_seen[0][2], lifted_seen[0][1])
+
+  def test_decompose_dynamic_inner_stride_low_storage_placeholder_fallback(
+      self,
+  ):
+    """Tests insufficient-storage placeholder dynamic stride falls back."""
+    captured_small = self._capture_placeholders_with_guards([
+        torch.arange(2.0 * s - 1).as_strided((2,), (s,), storage_offset=0)
+        for s in (8, 11)
+    ])
+    self.assertLen(captured_small, 2)
+    decomp_small, _, _ = captured_small[1]
+    self.assertIsNotNone(decomp_small)
+    base_shape_small, view_ops_small = decomp_small
+    self.assertLen(base_shape_small, 1)
+    self.assertNotIn("select", [op for op, _ in view_ops_small])
+
+  def test_decompose_in_graph_concrete_offset_symbolic_stride_no_mod_guard(
+      self,
+  ):
+    """Tests in-graph concrete offset + symbolic stride uses 1-D fallback."""
+    flat = torch.arange(1000.0)
+    n_t = torch.empty(8)
+    torch._dynamo.mark_dynamic(n_t, 0, min=4, max=20)
+    _, node_decomp = self._capture_view_node(
+        n_t, lambda t: flat[8 : 8 + 16 * t.shape[0]].view(16, t.shape[0])
+    )
+    self.assertIsNotNone(node_decomp)
+    node_base, node_ops = node_decomp
+    self.assertLen(node_base, 1)
+    self.assertEqual([op for op, _ in node_ops], ["slice", "view"])
+    self.assertEqual(self.guards_after, self.guards_before)
+
+  def _assert_concrete_offset_symbolic_stride_ops(
+      self, view_ops: Sequence[tuple[str, tuple[Any, ...]]]
+  ) -> None:
+    self.assertEqual([op for op, _ in view_ops], ["slice", "view"])
+    slice_dim, slice_start, _, slice_step = view_ops[0][1]
+    self.assertEqual(slice_dim, 0)
+    self.assertEqual(slice_start, 8)
+    self.assertEqual(slice_step, 1)
+    view_shape = view_ops[1][1][0]
+    self.assertLen(view_shape, 2)
+    self.assertEqual(view_shape[0], 16)
+    self.assertIsInstance(view_shape[1], torch.SymInt)
+
+  def test_decompose_concrete_offset_symbolic_stride_ascending(self):
+    """Tests ascending concrete-offset + symbolic-stride avoids Mod guards."""
+    flat = torch.arange(1000.0)
+    captured = self._capture_placeholders_with_guards(
+        [flat[8 : 8 + 16 * s].view(16, s) for s in (4, 8, 12, 16)]
+    )
+    self.assertLen(captured, 3)
+    decomp, guards_before, guards_after = captured[-1]
+    self.assertIsNotNone(decomp)
+    base_shape, view_ops = decomp
+    self.assertLen(base_shape, 1)
+    self._assert_concrete_offset_symbolic_stride_ops(view_ops)
+    new_guards = guards_after[len(guards_before) :]
+    self.assertFalse(
+        any(isinstance(getattr(g, "expr", g), sympy.Eq) for g in new_guards)
+    )
+    self.assertFalse(any("Mod" in str(g.expr) for g in new_guards))
+
+  def test_decompose_concrete_offset_symbolic_stride_descending(self):
+    """Tests descending concrete-offset + symbolic-stride avoids Mod guards."""
+    flat = torch.arange(1000.0)
+    captured = self._capture_placeholders_with_guards(
+        [flat[8 : 8 + 16 * s].view(16, s) for s in (4, 12, 8, 16)]
+    )
+    self.assertLen(captured, 2)
+    decomp, guards_before, guards_after = captured[-1]
+    self.assertIsNotNone(decomp)
+    base_shape, view_ops = decomp
+    self.assertLen(base_shape, 1)
+    self._assert_concrete_offset_symbolic_stride_ops(view_ops)
+    new_guards = guards_after[len(guards_before) :]
+    self.assertFalse(
+        any(isinstance(getattr(g, "expr", g), sympy.Eq) for g in new_guards)
+    )
+    self.assertFalse(any("Mod" in str(g.expr) for g in new_guards))
+    self.assertFalse(
+        any(
+            isinstance(getattr(g, "expr", g), sympy.StrictLessThan)
+            for g in new_guards
+        )
+    )
+
+  def test_mixed_symbolic_constant_nd_offsets_static_replay(self):
+    """Tests static replay for cache[:, -4:, 1:] across two offset dims."""
+    cache_static = torch.arange(2 * 10 * 8.0).reshape(2, 10, 8)[:, -4:, 1:]
+    self._assert_view_replay(
+        cache_static,
+        expected_base_shape=[2, 10, 8],
+        expected_view_ops=[("slice", (1, 6, 10, 1)), ("slice", (2, 1, 8, 1))],
+    )
+
+  def test_decompose_mixed_symbolic_constant_nd_offsets(self):
+    """Tests in-graph mixed symbolic and constant N-D slice offsets."""
+    cache_dyn = torch.randn(2, 10, 8)
+    torch._dynamo.mark_dynamic(cache_dyn, 1, min=6, max=64)
+    _, node_decomp = self._capture_view_node(cache_dyn, lambda c: c[:, -4:, 1:])
+    self.assertIsNotNone(node_decomp)
+    base_shape, view_ops = node_decomp
+    self._assert_base_shapes_match(base_shape, [2, 10, 8])
+    self.assertEqual(
+        [args[0] for op, args in view_ops if op == "slice"], [1, 2]
+    )
+    self.assertEqual(view_ops[1], ("slice", (2, 1, 8, 1)))
+    self.assertEqual(self.guards_after, self.guards_before)
+
+  def test_decompose_cat_slice_mixed_symbolic_constant_nd_offsets(self):
+    """Tests in-graph cat+slice with mixed symbolic and constant offsets."""
+    q_dyn = torch.randn(2, 8, 8)
+    torch._dynamo.mark_dynamic(q_dyn, 1, min=6, max=32)
+
+    def cat_slice_fn(q):
+      qkv = torch.cat([q, q, q], dim=1)
+      return qkv[:, q.shape[1] + 1 : q.shape[1] + 4, 1:]
+
+    _, split_decomp = self._capture_view_node(q_dyn, cat_slice_fn)
+    self.assertIsNotNone(split_decomp)
+    split_base, split_ops = split_decomp
+    self.assertLen(split_base, 3)
+    self.assertEqual(split_base[0], 2)
+    self.assertEqual(split_base[2], 8)
+    self.assertEqual(
+        [args[0] for op, args in split_ops if op == "slice"], [1, 2]
+    )
+    self.assertEqual(split_ops[1], ("slice", (2, 1, 8, 1)))
+    self.assertFalse(
+        any(
+            isinstance(getattr(g, "expr", g), sympy.Eq)
+            for g in self.guards_after[len(self.guards_before) :]
+        )
+    )
+
+  def test_decompose_graph_input_mixed_symbolic_constant_nd_offsets(self):
+    """Tests graph-input split slice with mixed symbolic+constant offsets."""
+    captured_split = self._capture_placeholders_with_guards([
+        torch.arange(float(b * 3 * s * 8))
+        .reshape(b, 3 * s, 8)
+        .split(s, dim=1)[1][:, 1:4, 1:]
+        for b, s in ((2, 8), (3, 12), (4, 16), (5, 20))
+    ])
+    self.assertLen(captured_split, 2)
+    split_in_decomp, _, _ = captured_split[1]
+    self.assertIsNotNone(split_in_decomp)
+    split_in_base, split_in_ops = split_in_decomp
+    self.assertLen(split_in_base, 3)
+    self.assertEqual(split_in_base[2], 8)
+    self.assertEqual(
+        [args[0] for op, args in split_in_ops if op == "slice"], [1, 2]
+    )
+
+  def test_decompose_dim0_odd_strided_slice_static_replay(self):
+    """Tests static replay for dim-0 strided slice on an odd row count."""
+    odd_view = torch.arange(11 * 4.0).reshape(11, 4)[::2]
+    self._assert_view_replay(
+        odd_view,
+        expected_base_shape=[11, 4],
+        expected_view_ops=[("slice", (0, 0, 11, 2))],
+    )
+
+  def test_decompose_dim0_odd_strided_slice_graph_input_no_parity_guard(self):
+    """Tests dim-0 strided slice graph inputs avoid stride absorption & Mod."""
+    captured = self._capture_placeholders_with_guards(
+        [torch.arange(float(s * 4)).reshape(s, 4)[::2] for s in (8, 11, 10, 13)]
+    )
+    self.assertLen(captured, 2)
+    decomp, guards_before, guards_after = captured[1]
+    self.assertIsNotNone(decomp)
+    base_shape, view_ops = decomp
+    self.assertLen(base_shape, 2)
+    self.assertEqual(base_shape[1], 4)
+    self.assertIsInstance(base_shape[0], torch.SymInt)
+    self.assertLessEqual(base_shape[0].node.hint * 4, 11 * 4)
+    self.assertEqual([op for op, _ in view_ops], ["slice"])
+    self.assertEqual(view_ops[0][1][0], 0)
+    self.assertEqual(view_ops[0][1][3], 2)
+    new_guards = guards_after[len(guards_before) :]
+    self.assertFalse(any("Mod" in str(g.expr) for g in new_guards))
+    row_syms = base_shape[0].node.expr.free_symbols
+    self.assertFalse(
+        any(
+            isinstance(getattr(g, "expr", g), sympy.Eq)
+            and bool(row_syms & g.expr.free_symbols)
+            for g in new_guards
+        )
+    )
+
+  @parameterized.named_parameters(
+      ("even_10", 10),
+      ("odd_11", 11),
+  )
+  def test_decompose_dim0_strided_slice_in_graph_no_parity_guard(
+      self, size: int
+  ):
+    """Tests in-graph x[::2] at even and odd sizes emits no parity guards."""
+    x_dyn = torch.randn(size, 4)
+    torch._dynamo.mark_dynamic(x_dyn, 0, min=4, max=20)
+    _, node_decomp = self._capture_view_node(x_dyn, lambda x: x[::2])
+    self.assertIsNotNone(node_decomp)
+    dyn_base, dyn_ops = node_decomp
+    self.assertEqual(dyn_base[1], 4)
+    self.assertLessEqual(dyn_base[0].node.hint, size)
+    self.assertEqual([op for op, _ in dyn_ops], ["slice"])
+    self.assertEqual(dyn_ops[0][1][0], 0)
+    self.assertEqual(dyn_ops[0][1][3], 2)
+    self.assertEqual(self.guards_after, self.guards_before)
+
+  def test_decompose_unit_dim_dynamic_stride_no_eq_guard(self):
+    """Tests size-1 dim with dynamic stride emits zero guards."""
+    captured = self._capture_placeholders_with_guards(
+        [torch.arange(float(s)).reshape(1, s)[:, 2] for s in (8, 11, 16)]
+    )
+    self.assertLen(captured, 2)
+    decomp, guards_before, guards_after = captured[1]
+    self.assertIsNotNone(decomp)
+    base_shape, view_ops = decomp
+    self.assertEqual(base_shape, [3])
+    self.assertEqual(view_ops, [("slice", (0, 2, 3, 1))])
+    self.assertEmpty(guards_after[len(guards_before) :])
+
+  def test_contiguous_check_allows_clamped_zero_lower_bound_strides(self):
+    """Tests new_empty clamped strides do not emit >= 1 guards."""
+    torch._dynamo.reset()
+    results: list[tuple[bool, int, int]] = []
+
+    def fw_compiler(graph_module, example_inputs):
+      tensor = next(
+          arg for arg in example_inputs if isinstance(arg, torch.Tensor)
+      )
+      shape_env = tensor.shape[0].node.shape_env
+      empty_clamped = tensor.new_empty((4, tensor.shape[0] - 3))
+      guards_before = len(shape_env.guards)
+      needs_decomp = view_decomposition.needs_view_decomposition(empty_clamped)
+      guards_after = len(shape_env.guards)
+      results.append((needs_decomp, guards_before, guards_after))
+      return graph_module
+
+    x_dyn = torch.ones((5, 4), dtype=torch.float32)
+    # pylint: disable=protected-access
+    with torch.fx.experimental._config.patch(backed_size_oblivious=True):
+      # pylint: enable=protected-access
+      torch._dynamo.mark_dynamic(x_dyn, 0, min=3, max=8)
+      torch.compile(
+          lambda inp: inp + 1.0,
+          backend=aot_autograd(fw_compiler=fw_compiler),
+          fullgraph=True,
+      )(x_dyn)
+
+    self.assertLen(results, 1)
+    needs_decomp, guards_before, guards_after = results[0]
+    self.assertFalse(needs_decomp)
+    self.assertEqual(guards_after, guards_before)
+
+  @parameterized.named_parameters(
+      ("negative_shift", -1),
+      ("overflow_shift", 9),
+  )
+  def test_div_expr_preserves_symbolic_plus_constant_remainder(
+      self, shift: int
+  ):
+    """Tests _div_expr keeps q intact when remainder has free symbols."""
+    s23 = sympy.Symbol("s23", integer=True)
+    expr = s23 + shift
+    # pylint: disable=protected-access
+    quotient, rem = view_decomposition._div_expr(expr, sympy.Integer(8))
+    # pylint: enable=protected-access
+    self.assertEqual(quotient, 0)
+    self.assertEqual(rem, expr)
+
+  def test_decompose_known_symbol_even_hint_strided_no_parity_guard(self):
+    """Tests (2, s0, 1)[:, ::2, :] at even hint s0=10 adds 0 parity guards."""
+    x_dyn = torch.randn(2, 10, 1)
+    torch._dynamo.mark_dynamic(x_dyn, 1, min=3, max=32)
+    _, node_decomp = self._capture_view_node(x_dyn, lambda x: x[:, ::2, :])
+    self.assertIsNotNone(node_decomp)
+    base_shape, view_ops = node_decomp
+    self.assertEqual(base_shape[0], 2)
+    self.assertEqual(base_shape[2], 1)
+    self.assertIsInstance(base_shape[1], torch.SymInt)
+    self.assertEqual([op for op, _ in view_ops], ["slice"])
+    self.assertEqual(view_ops[0][1][0], 1)
+    self.assertEqual(view_ops[0][1][3], 2)
+    self.assertEqual(self.guards_after, self.guards_before)
+
+  def test_decompose_unit_dim_concrete_stray_stride_emits_step_one(self):
+    """Tests unit dim with concrete stray stride + dynamic offset steps 1."""
+    buf = torch.arange(20.0)
+    n_t = torch.empty(4)
+    torch._dynamo.mark_dynamic(n_t, 0, min=2, max=15)
+    _, node_decomp = self._capture_view_node(
+        n_t, lambda t: buf.reshape(1, 20)[:, t.shape[0]]
+    )
+    self.assertIsNotNone(node_decomp)
+    base_shape, view_ops = node_decomp
+    self.assertLen(base_shape, 1)
+    self.assertEqual([op for op, _ in view_ops], ["slice"])
+    self.assertEqual(view_ops[0][1][3], 1)
+
+  def test_decompose_dynamic_inner_stride_storage_numel_soundness_guard(self):
+    """Tests dynamic inner-stride lifting recompiles when storage shrinks."""
+    cases = ((8, 16), (11, 22), (15, 29))
+    views = [
+        torch.arange(float(buf_len)).as_strided(
+            (2,), (stride,), storage_offset=0
+        )
+        for stride, buf_len in cases
+    ]
+    captured = self._capture_placeholders_with_guards(views)
+    self.assertLen(captured, 3)
+    lifted_decomp, _, _ = captured[1]
+    self.assertIsNotNone(lifted_decomp)
+    self.assertLen(lifted_decomp[0], 2)
+    self.assertIn("select", [op for op, _ in lifted_decomp[1]])
+
+    fallback_decomp, _, _ = captured[2]
+    self.assertIsNotNone(fallback_decomp)
+    self.assertLen(fallback_decomp[0], 1)
+    self.assertNotIn("select", [op for op, _ in fallback_decomp[1]])
+
+  def test_decompose_marked_dynamic_transposed_input_no_storage_clamp(self):
+    """Tests marked-dynamic transposed input does not clamp to storage size."""
+    torch._dynamo.reset()
+    seen: list[tuple[Any, list[Any], list[Any]]] = []
+
+    def fw_compiler(graph_module, example_inputs):
+      del example_inputs
+      for node in graph_module.graph.nodes:
+        if node.op == "placeholder" and isinstance(
+            node.meta.get("val"), torch.Tensor
+        ):
+          val = node.meta["val"]
+          shape_env = val.shape[1].node.shape_env
+          guards_before = list(shape_env.guards)
+          decomp = view_decomposition.decompose_into_view_sequence(node)
+          guards_after = list(shape_env.guards)
+          seen.append((decomp, guards_before, guards_after))
+          break
+      return graph_module
+
+    kv_view = torch.randn(2, 16, 40).transpose(1, 2)
+    torch._dynamo.mark_dynamic(kv_view, 1, min=4, max=256)
+    compiled_add = torch.compile(
+        lambda kv: kv + 1.0,
+        backend=aot_autograd(fw_compiler=fw_compiler),
+        fullgraph=True,
+    )
+    utils.assert_close(compiled_add(kv_view), kv_view + 1.0)
+
+    self.assertLen(seen, 1)
+    decomp, guards_before, guards_after = seen[0]
+    self.assertIsNotNone(decomp)
+    base_shape, view_ops = decomp
+    self.assertEqual(base_shape[0], 2)
+    self.assertEqual(base_shape[1], 16)
+    self.assertIsInstance(base_shape[2], torch.SymInt)
+    self.assertEqual(view_ops, [("permute", ([0, 2, 1],))])
+    self.assertEmpty(guards_after[len(guards_before) :])
 
 
 def _storage_numel(tensor: torch.Tensor) -> int:

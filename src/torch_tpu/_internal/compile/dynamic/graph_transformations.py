@@ -201,6 +201,8 @@ class ScanInputsCreatePlaceholdersPass:
       if sym_utils.is_symint_node(node):
         sym_str = str(node.meta["val"])
         sanitized_sym_str = re.sub(r"\W+", "_", sym_str).strip("_")
+        if not sanitized_sym_str or sanitized_sym_str[0].isdigit():
+          sanitized_sym_str = f"sym_{sanitized_sym_str}".rstrip("_")
         count = seen_counts.get(sym_str, 0)
         seen_counts[sym_str] = count + 1
         ph_name = (
