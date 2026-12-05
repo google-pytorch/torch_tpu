@@ -14399,6 +14399,67 @@ class OpsUnitTest(TorchTpuVsCpuTestBase):
     self.assertIn("update_window_dims = [1]", mlir_text)
     self.assertNotIn("update_window_dims = []", mlir_text)
 
+  @parameterized.named_parameters(
+      ("rank1_dim0", (6,), (5,), 0),
+      ("rank2_dim0", (6, 3), (5, 3), 0),
+      ("rank2_dim1", (5, 6), (5, 3), 1),
+  )
+  def test_scatter_add_expanded_size_one_index(
+      self, out_shape, index_shape, dim
+  ):
+    """Guards scatter_add when a size-1 1-D index is broadcast along dim."""
+    out_cpu = torch.zeros(out_shape, dtype=torch.float32)
+    src_cpu = torch.arange(
+        torch.Size(index_shape).numel(), dtype=torch.float32
+    ).reshape(index_shape)
+    ids_cpu = torch.tensor([2], dtype=torch.int64)
+    index_cpu = ids_cpu.reshape((1,) * len(index_shape)).expand(index_shape)
+    expected = out_cpu.scatter_add(dim, index_cpu, src_cpu)
+
+    out_tpu = out_cpu.to("tpu")
+    src_tpu = src_cpu.to("tpu")
+    ids_tpu = ids_cpu.to("tpu")
+    shape_tensors = [
+        torch.tensor(dim_size, dtype=torch.int32, device="tpu")
+        for dim_size in index_shape
+    ]
+    torch.accelerator.synchronize()
+    with execution_mode.set_eager_mode(execution_mode.EagerMode.DEFER_AND_FUSE):
+      index_tpu = torch.ops.tpu._dynamic_broadcast(
+          ids_tpu,
+          shape_tensors,
+          [dim],
+          list(index_shape),
+          [False] * len(index_shape),
+      )
+      actual = out_tpu.scatter_add(dim, index_tpu, src_tpu)
+    self.assert_close(golden_result=expected, torch_tpu_result=actual.cpu())
+
+  def test_scatter_add_dynamic_row_broadcast_index_fallback(self):
+    """Guards scatter_add when a bounded-dynamic 1-D index is broadcast."""
+    out_cpu = torch.zeros((6, 3), dtype=torch.float32)
+    src_cpu = torch.arange(15, dtype=torch.float32).reshape(5, 3)
+    ids_cpu = torch.tensor([0, 2, 2, 1, 0], dtype=torch.int64)
+    expected = out_cpu.scatter_add(
+        0, ids_cpu.unsqueeze(1).expand(5, 3), src_cpu
+    )
+
+    out_tpu = out_cpu.to("tpu")
+    src_tpu = src_cpu.to("tpu")
+    ids_tpu = ids_cpu.to("tpu")
+    dynamism.mark_dynamic(ids_tpu, dimension=0, lower_bound=2, upper_bound=5)
+    shape_tensors = [
+        torch.tensor(5, dtype=torch.int32, device="tpu"),
+        torch.tensor(3, dtype=torch.int32, device="tpu"),
+    ]
+    torch.accelerator.synchronize()
+    with execution_mode.set_eager_mode(execution_mode.EagerMode.DEFER_AND_FUSE):
+      index_tpu = torch.ops.tpu._dynamic_broadcast(
+          ids_tpu, shape_tensors, [0], [5, 3], [False, False]
+      )
+      actual = out_tpu.scatter_add(0, index_tpu, src_tpu)
+    self.assert_close(golden_result=expected, torch_tpu_result=actual.cpu())
+
   def test_index_add_default_alpha_build_mlir(self) -> None:
     """Verifies index_add with alpha=1 traces without the alpha multiply."""
     for alpha_kwargs in ({}, {"alpha": 1}, {"alpha": 1.0}):
