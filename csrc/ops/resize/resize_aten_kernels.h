@@ -31,20 +31,19 @@ const at::Tensor& AtenResize_(
     const at::Tensor& self_const, c10::IntArrayRef size,
     c10::optional<at::MemoryFormat> memory_format_opt);
 
-// Resizes the target tensor to the given size.
+// Resizes the target tensor to the given size, preserving its storage_offset.
 //
 // After resizing, the tensor's metadata is updated to be contiguous.
 //
-// If the requested capacity (implied by the new size and dtype) is less than or
-// equal to the current storage capacity, the layout is updated on the existing
-// tensor without reallocating storage.
+// If the new element count is zero or the required storage span (including
+// storage_offset) fits within the current storage capacity, the layout is
+// updated on the existing tensor without reallocating storage.
 //
-// If the requested capacity exceeds the current capacity, a new larger storage
-// buffer is allocated. The existing data is copied to the new buffer, and the
-// tensor's storage pointer is updated. Since the storage is shared, this will
-// also update the storage pointer for all other views of this tensor (resizing
-// their shared storage in-place, although their shape/stride metadata remain
-// unchanged).
+// If the requested span exceeds the current capacity, a new larger storage
+// buffer is allocated, existing data from offset 0 is copied to the new buffer,
+// and the tensor's storage pointer is updated. Since the storage is shared,
+// this also updates all other views of the storage while leaving their
+// shape/stride/offset metadata unchanged.
 absl::Status ResizeTensor(const at::Tensor& self, c10::IntArrayRef size);
 
 // Resizes the target tensor to the given shape if the shape differs.

@@ -19,7 +19,6 @@
 #include <cstdint>
 #include <utility>
 
-#include "ATen/ceil_div.h"
 #include "ATen/core/ATen_fwd.h"
 #include "ATen/core/TensorBody.h"
 #include "absl/log/absl_check.h"
@@ -27,7 +26,6 @@
 #include "absl/status/status.h"
 #include "c10/util/ArrayRef.h"
 #include "c10/util/Optional.h"
-#include "c10/util/accumulate.h"
 #include "csrc/common/cache_key.h"
 #include "csrc/common/dimension_types.h"
 #include "csrc/common/dtype.h"
@@ -49,10 +47,9 @@ namespace torch_tpu {
 
 absl::Status ResizeTensor(const at::Tensor& self, c10::IntArrayRef size) {
   // Validate the requested new size against the tensor's logical dtype.
-  // Then, compare the requested capacity in bytes (implied by the new size and
-  // the self tensor's logical dtype) against the current physical storage
-  // capacity in bytes (implied by the base buffer) to determine if we need
-  // to grow the storage.
+  // Compare the required storage span in bytes (storage_offset plus the new
+  // elements when non-empty) against the current physical storage capacity in
+  // bytes (implied by the base buffer) to determine whether storage must grow.
   TT_ASSIGN_OR_RETURN(DeviceBufferRef base_buffer_ref, GetBaseBuffer(self));
   Dimensions base_logical_dims = CopyIntVector(base_buffer_ref.dimensions());
   if (base_buffer_ref.element_type() == mlir::ElementType::F4E2M1FN) {
@@ -66,12 +63,27 @@ absl::Status ResizeTensor(const at::Tensor& self, c10::IntArrayRef size) {
   TT_ASSIGN_OR_RETURN(const auto self_mlir_dtype,
                       ConvertTo<mlir::ElementType>(self.scalar_type()));
   Dimensions new_size_vec = CopyIntVector(size);
-  TT_ASSIGN_OR_RETURN(const int64_t new_storage_capacity_bytes,
+  TT_ASSIGN_OR_RETURN(const int64_t new_tensor_bytes,
                       ValidateTensorByteSize(new_size_vec, self_mlir_dtype));
+  // Match PyTorch's maybe_resize_storage_cpu and maybe_resize_storage_cuda:
+  // zero-element tensors never grow storage even with a positive
+  // storage_offset; non-empty tensors require capacity for both storage_offset
+  // and the new elements.
+  int64_t required_storage_bytes = 0;
+  if (new_tensor_bytes > 0) {
+    const int64_t self_element_size_bytes =
+        xla::ShapeUtil::ByteSizeOfPrimitiveType(
+            ConvertTo<xla::PrimitiveType>(self_mlir_dtype));
+    TT_ASSIGN_OR_RETURN(
+        const int64_t offset_bytes,
+        SafeMultiply(self.storage_offset(), self_element_size_bytes));
+    TT_ASSIGN_OR_RETURN(required_storage_bytes,
+                        SafeAdd(offset_bytes, new_tensor_bytes));
+  }
 
-  if (new_storage_capacity_bytes <= old_storage_capacity_bytes) {
-    ABSL_VLOG(1) << "[C++ KERNEL AtenResize_] Resize is shrinking or staying "
-                    "the same size. Updating layout on existing tensor "
+  if (required_storage_bytes <= old_storage_capacity_bytes) {
+    ABSL_VLOG(1) << "[C++ KERNEL AtenResize_] Required storage fits within "
+                    "existing capacity. Updating layout on existing tensor "
                     "without allocating new storage.";
   } else {
     ABSL_VLOG(1) << "[C++ KERNEL AtenResize_] Resize is growing. Swapping "
@@ -86,8 +98,11 @@ absl::Status ResizeTensor(const at::Tensor& self, c10::IntArrayRef size) {
     const int64_t base_element_size_bytes =
         xla::ShapeUtil::ByteSizeOfPrimitiveType(
             ConvertTo<xla::PrimitiveType>(base_buffer_ref.element_type()));
+    // required_storage_bytes > old_storage_capacity_bytes >= 0, so subtracting
+    // 1 before dividing computes ceil_div without signed overflow near
+    // INT64_MAX.
     const int64_t base_elements_needed =
-        at::ceil_div(new_storage_capacity_bytes, base_element_size_bytes);
+        1 + (required_storage_bytes - 1) / base_element_size_bytes;
     at::ScalarType base_scalar_type =
         ConvertTo<at::ScalarType>(base_buffer_ref.element_type());
     TT_ASSIGN_OR_RETURN(at::Tensor larger_empty,
@@ -113,9 +128,9 @@ absl::Status ResizeTensor(const at::Tensor& self, c10::IntArrayRef size) {
         std::move(larger_empty.storage().mutable_data_ptr()));
     self.storage().set_nbytes(larger_empty.storage().nbytes());
   }
-  // The tensor is always interpreted as contiguous after a resize.
+  // The tensor is always interpreted as contiguous after a resize, preserving
+  // storage_offset.
   self.unsafeGetTensorImpl()->set_sizes_contiguous(size);
-  self.unsafeGetTensorImpl()->set_storage_offset(0);
   return absl::OkStatus();
 }
 
@@ -131,6 +146,10 @@ const at::Tensor& AtenResize_(
                       *memory_format_opt == at::MemoryFormat::Contiguous,
                   error::kPythonNotImplementedError)
                   << "non-contiguous memory formats are not yet supported";
+
+              if (self.sizes() == size && !memory_format_opt.has_value()) {
+                return self;
+              }
 
               TT_THROW_IF_ERROR(ResizeTensor(self, size));
               return self;

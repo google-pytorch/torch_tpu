@@ -862,6 +862,241 @@ class ResizeTest(LayoutTest):
     self.assertEqual(y_cpu.dtype, y_tpu.dtype)
     utils.assert_close(y_cpu[:28], y_tpu[:28].cpu())
 
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="same_numel_diff_shape",
+          new_shape=(2, 5),
+          check_len=10,
+      ),
+      dict(
+          testcase_name="shrink",
+          new_shape=(6,),
+          check_len=6,
+      ),
+      dict(
+          testcase_name="grow_within_capacity",
+          new_shape=(12,),
+          check_len=10,
+      ),
+  )
+  def test_resize_view_nonzero_offset_same_and_shrink_and_fit_grow(
+      self, new_shape, check_len
+  ):
+    base_cpu = torch.arange(20, dtype=torch.int32, device="cpu")
+    base_tpu = base_cpu.to(self.tpu_device)
+
+    view_cpu = base_cpu[5:15]
+    view_tpu = base_tpu[5:15]
+
+    view_cpu.resize_(*new_shape)
+    view_tpu.resize_(*new_shape)
+
+    self._assert_same_layout(view_cpu, view_tpu)
+    self._assert_same_layout(base_cpu, base_tpu)
+    self.assertEqual(view_tpu.storage_offset(), 5)
+    utils.assert_close(
+        view_tpu.reshape(-1)[:check_len].cpu(),
+        view_cpu.reshape(-1)[:check_len],
+    )
+    utils.assert_close(base_tpu.cpu(), base_cpu)
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="grow_exceeds_base_numel",
+          init_slice=slice(5, 15),
+          new_size=30,
+          preserved_len=15,
+      ),
+      dict(
+          testcase_name="grow_exceeds_capacity_due_to_offset",
+          init_slice=slice(10, 14),
+          new_size=14,
+          preserved_len=10,
+      ),
+  )
+  def test_resize_view_nonzero_offset_grow_preserves_storage(
+      self, init_slice, new_size, preserved_len
+  ):
+    # Upstream PyTorch test_resize_view_preserves_storage pattern, plus a case
+    # where new_numel < base.numel() (14 < 20) still requires storage growth
+    # because storage_offset + new_numel exceeds capacity (10 + 14 > 20).
+    base_cpu = torch.arange(20, dtype=torch.int32, device="cpu")
+    expected = base_cpu.clone()
+    base_tpu = base_cpu.to(self.tpu_device)
+
+    view_cpu = base_cpu[init_slice]
+    view_tpu = base_tpu[init_slice]
+
+    view_cpu.resize_(new_size)
+    view_tpu.resize_(new_size)
+
+    self._assert_same_layout(view_cpu, view_tpu)
+    self._assert_same_layout(base_cpu, base_tpu)
+    offset = init_slice.start
+    utils.assert_close(
+        view_tpu[:preserved_len].cpu(),
+        expected[offset : offset + preserved_len],
+    )
+    utils.assert_close(base_tpu.cpu(), expected)
+
+  def test_resize_view_nonzero_offset_zero_elements_no_growth(self):
+    base_cpu = torch.arange(20, dtype=torch.float32, device="cpu")
+    base_tpu = base_cpu.to(self.tpu_device)
+
+    view_cpu = base_cpu[5:15]
+    view_tpu = base_tpu[5:15]
+    view_cpu.resize_(0)
+    view_tpu.resize_(0)
+
+    self._assert_same_layout(view_cpu, view_tpu)
+    self._assert_same_layout(base_cpu, base_tpu)
+
+    # Zero-element strided view with offset far beyond current storage: PyTorch
+    # bails before storage growth when numel == 0.
+    far_empty_cpu = base_cpu.as_strided((0,), (1,), storage_offset=100)
+    far_empty_tpu = base_tpu.as_strided((0,), (1,), storage_offset=100)
+    far_empty_cpu.resize_(0, 2)
+    far_empty_tpu.resize_(0, 2)
+    self.assertEqual(far_empty_tpu.size(), far_empty_cpu.size())
+    self.assertEqual(far_empty_tpu.stride(), far_empty_cpu.stride())
+    self.assertEqual(far_empty_tpu.storage_offset(), 100)
+    self.assertEqual(
+        far_empty_tpu.untyped_storage().nbytes(),
+        base_cpu.untyped_storage().nbytes(),
+    )
+    utils.assert_close(base_tpu.cpu(), base_cpu)
+
+  def test_resize_view_nonzero_offset_dtype_punned_grow(self):
+    # Narrower view on wider base: uint8 slice on uint32 base with offset > 0.
+    base32_cpu = torch.arange(1, 8, dtype=torch.int32, device="cpu").to(
+        torch.uint32
+    )
+    base32_tpu = base32_cpu.to(self.tpu_device)
+    view8_cpu = base32_cpu.view(torch.uint8)[6:14]
+    view8_tpu = base32_tpu.view(torch.uint8)[6:14]
+
+    view8_cpu.resize_(25)
+    view8_tpu.resize_(25)
+
+    # TorchTPU rounds storage growth up to the base buffer element size
+    # (uint32 = 4 bytes), giving 32 bytes instead of CPU's 31 bytes.
+    self.assertEqual(view8_tpu.size(), view8_cpu.size())
+    self.assertEqual(view8_tpu.stride(), view8_cpu.stride())
+    self.assertEqual(view8_tpu.dtype, view8_cpu.dtype)
+    self.assertEqual(view8_tpu.storage_offset(), view8_cpu.storage_offset())
+    self.assertEqual(view8_tpu.untyped_storage().nbytes(), 32)
+    self.assertEqual(base32_tpu.size(), base32_cpu.size())
+    self.assertEqual(base32_tpu.stride(), base32_cpu.stride())
+    self.assertEqual(base32_tpu.storage_offset(), base32_cpu.storage_offset())
+    self.assertEqual(base32_tpu.untyped_storage().nbytes(), 32)
+    utils.assert_close(view8_tpu[:22].cpu(), view8_cpu[:22])
+    utils.assert_close(base32_tpu.cpu(), base32_cpu)
+
+    # Wider view on narrower base: int32 slice on uint8 base with offset > 0.
+    base8_cpu = torch.arange(1, 21, dtype=torch.uint8, device="cpu")
+    base8_tpu = base8_cpu.to(self.tpu_device)
+    view32_cpu = base8_cpu[4:].view(torch.int32)[1:3]
+    view32_tpu = base8_tpu[4:].view(torch.int32)[1:3]
+
+    view32_cpu.resize_(5)
+    view32_tpu.resize_(5)
+
+    self._assert_same_layout(view32_cpu, view32_tpu)
+    self._assert_same_layout(base8_cpu, base8_tpu)
+    utils.assert_close(view32_tpu[:3].cpu(), view32_cpu[:3])
+    utils.assert_close(base8_tpu.cpu(), base8_cpu)
+
+  @parameterized.named_parameters(
+      dict(testcase_name="fits_within_capacity", new_len=4),
+      dict(testcase_name="grows_storage", new_len=8),
+  )
+  def test_out_op_resize_view_nonzero_offset(self, new_len):
+    base_cpu = torch.arange(10, dtype=torch.float32, device="cpu")
+    base_tpu = base_cpu.to(self.tpu_device)
+    out_cpu = base_cpu[5:8]
+    out_tpu = base_tpu[5:8]
+
+    src_cpu = torch.arange(100, 100 + new_len, dtype=torch.float32)
+    src_tpu = src_cpu.to(self.tpu_device)
+
+    torch.add(src_cpu, 1.0, out=out_cpu)
+    torch.add(src_tpu, 1.0, out=out_tpu)
+
+    self._assert_same_layout(out_cpu, out_tpu)
+    self._assert_same_layout(base_cpu, base_tpu)
+    self.assertEqual(out_tpu.storage_offset(), 5)
+    utils.assert_close(out_tpu.cpu(), out_cpu)
+    utils.assert_close(base_tpu.cpu(), base_cpu)
+
+  def test_resize_same_shape_preserves_non_contiguous_strides(self):
+    base_cpu = torch.arange(12, dtype=torch.float32, device="cpu").reshape(3, 4)
+    base_tpu = base_cpu.to(self.tpu_device)
+
+    transposed_cpu = base_cpu.t()
+    transposed_tpu = base_tpu.t()
+    transposed_cpu.resize_(transposed_cpu.size())
+    transposed_tpu.resize_(transposed_tpu.size())
+
+    self._assert_same_layout(transposed_cpu, transposed_tpu)
+    utils.assert_close(transposed_tpu.cpu(), transposed_cpu)
+
+    strided_offset_cpu = base_cpu[:, 1:]
+    strided_offset_tpu = base_tpu[:, 1:]
+    strided_offset_cpu.resize_(strided_offset_cpu.size())
+    strided_offset_tpu.resize_(strided_offset_tpu.size())
+
+    self._assert_same_layout(strided_offset_cpu, strided_offset_tpu)
+    utils.assert_close(strided_offset_tpu.cpu(), strided_offset_cpu)
+
+  def test_resize_same_shape_contiguous_format_restrides_preserving_offset(
+      self,
+  ):
+    base_cpu = torch.arange(12, dtype=torch.float32, device="cpu").reshape(3, 4)
+    base_tpu = base_cpu.to(self.tpu_device)
+
+    view_cpu = base_cpu[:, 1:]
+    view_tpu = base_tpu[:, 1:]
+    view_cpu.resize_(view_cpu.size(), memory_format=torch.contiguous_format)
+    view_tpu.resize_(view_tpu.size(), memory_format=torch.contiguous_format)
+
+    self._assert_same_layout(view_cpu, view_tpu)
+    self.assertEqual(view_tpu.stride(), (3, 1))
+    self.assertEqual(view_tpu.storage_offset(), 1)
+    self.assertTrue(view_tpu.is_contiguous())
+    utils.assert_close(view_tpu.cpu(), view_cpu)
+    utils.assert_close(base_tpu.cpu(), base_cpu)
+
+  def test_log_sigmoid_forward_out_preserves_view_layout(self):
+    base_cpu = torch.zeros(2, 4, dtype=torch.float32, device="cpu")
+    buf_base_cpu = torch.zeros(2, 4, dtype=torch.float32, device="cpu")
+    base_tpu = base_cpu.to(self.tpu_device)
+    buf_base_tpu = buf_base_cpu.to(self.tpu_device)
+
+    out_cpu = base_cpu[:, 1:3]
+    buf_cpu = buf_base_cpu[:, 1:3]
+    out_tpu = base_tpu[:, 1:3]
+    buf_tpu = buf_base_tpu[:, 1:3]
+
+    x_cpu = torch.tensor([[-1.0, 0.5], [2.0, -3.0]], dtype=torch.float32)
+    x_tpu = x_cpu.to(self.tpu_device)
+
+    torch.ops.aten.log_sigmoid_forward.output(
+        x_cpu, output=out_cpu, buffer=buf_cpu
+    )
+    torch.ops.aten.log_sigmoid_forward.output(
+        x_tpu, output=out_tpu, buffer=buf_tpu
+    )
+
+    self._assert_same_layout(out_cpu, out_tpu)
+    # CPU's log_sigmoid_forward_out_cpu explicitly restrides `buffer` to
+    # MemoryFormat::Contiguous, whereas CUDA's log_sigmoid_forward_out_cuda
+    # ignores `buffer` entirely, so keeping `buf_tpu`'s view layout intact via
+    # ResizeTensorIfShapeDiffers is acceptable.
+    self.assertEqual(buf_tpu.storage_offset(), 1)
+    self.assertEqual(buf_tpu.stride(), (4, 1))
+    utils.assert_close(base_tpu.cpu(), base_cpu)
+    utils.assert_close(buf_base_tpu[:, 1:3].cpu(), buf_cpu)
+
 
 class SqueezeTest(LayoutTest):
 
