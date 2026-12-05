@@ -1086,7 +1086,8 @@ class TimmProvider(BaseProvider):
   def list_modules(self) -> Sequence[str]:
     """Lists the names of all models available from this provider.
 
-    Structured as {base_path}/timm/{model_name}/weights.pth
+    Supports both flat `{base_path}/timm/{model_name}` directories and
+    two-level `{base_path}/timm/{org}/{repo}` Hugging Face TIMM directories.
 
     Returns:
       A list of model name strings.
@@ -1094,7 +1095,71 @@ class TimmProvider(BaseProvider):
     if not self.has_cache_dir:
       return []
     assert self._base_path is not None
-    return [path.name for path in self._base_path.iterdir() if path.is_dir()]
+    modules: list[str] = []
+    for path in self._base_path.iterdir():
+      if not path.is_dir():
+        continue
+      subdirs = [sub for sub in path.iterdir() if sub.is_dir()]
+      if subdirs:
+        modules.extend(f"{path.name}/{sub.name}" for sub in subdirs)
+      else:
+        modules.append(path.name)
+    return modules
+
+  def _load_offline_hub_config(
+      self, model_dir: epath.Path
+  ) -> tuple[str, Any, dict[str, Any]] | None:
+    """Parses a cached Hugging Face TIMM config.json without network access.
+
+    Args:
+      model_dir: Cached model directory containing `config.json`.
+
+    Returns:
+      A `(arch, config, model_args)` tuple, or `None` if `config.json` is
+      missing or unreadable, contains invalid JSON, or does not specify a
+      recognized TIMM architecture.
+    """
+    config_file = model_dir / "config.json"
+    if not config_file.exists():
+      return None
+    try:
+      raw_cfg = json.loads(config_file.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+      logging.warning(
+          "Failed to parse TIMM config.json at %s.", config_file, exc_info=True
+      )
+      return None
+    if not isinstance(raw_cfg, dict):
+      return None
+
+    arch = raw_cfg.get("architecture") or raw_cfg.get("timm_id")
+    if not isinstance(arch, str) or not timm.models.is_model(arch):
+      return None
+
+    model_args = dict(raw_cfg.get("model_args") or {})
+    for key in ("num_classes", "global_pool"):
+      if raw_cfg.get(key) is not None:
+        model_args.setdefault(key, raw_cfg[key])
+
+    overlay = dict(raw_cfg.get("pretrained_cfg") or {})
+    if "input_size" not in overlay and isinstance(
+        raw_cfg.get("image_size"), int
+    ):
+      size = raw_cfg["image_size"]
+      overlay["input_size"] = (3, size, size)
+    if "num_classes" in model_args:
+      overlay["num_classes"] = model_args["num_classes"]
+
+    valid_fields = {
+        f.name for f in dataclasses.fields(timm.models.PretrainedCfg)
+    }
+    config = timm.models.resolve_pretrained_cfg(
+        arch,
+        pretrained_cfg_overlay={
+            k: v for k, v in overlay.items() if k in valid_fields
+        },
+    )
+    return arch, config, model_args
 
   def get_module_spec(
       self,
@@ -1126,32 +1191,44 @@ class TimmProvider(BaseProvider):
           " directory is available."
       )
 
-    timm_name = (
-        f"hf-hub:{name}"
-        if ("/" in name and not name.startswith(("hf-hub:", "local-dir:")))
-        else name
-    )
-
-    if timm.models.is_model(timm_name) and (
-        "." not in timm_name
-        or timm_name in timm.models.get_arch_pretrained_cfgs(timm_name)
-    ):
-      config = timm.models.get_pretrained_cfg(timm_name)
-    else:
-      config = None
-      logging.warning(
-          "Couldn't find config for %s.",
-          timm_name,
+    create_kwargs: dict[str, Any] = {}
+    config = None
+    model_dir = self._base_path / name if self._base_path else None
+    if "/" in name and not name.startswith(("hf-hub:", "local-dir:")):
+      offline = (
+          self._load_offline_hub_config(model_dir)
+          if model_dir is not None
+          else None
       )
+      if offline is not None:
+        timm_name, config, create_kwargs = offline
+      else:
+        timm_name = f"hf-hub:{name}"
+    else:
+      timm_name = name
+
+    if config is None:
+      if timm.models.is_model(timm_name) and (
+          "." not in timm_name
+          or timm_name in timm.models.get_arch_pretrained_cfgs(timm_name)
+      ):
+        config = timm.models.get_pretrained_cfg(timm_name)
+      else:
+        logging.warning(
+            "Couldn't find config for %s.",
+            timm_name,
+        )
 
     if config and modify_config_hook is not None:
       config = modify_config_hook(config)
 
     def _create_module():
       if load_weights and self._base_path:
-        local_checkpoint = self._base_path / name / f"{name}.pth"
-        safetensors_checkpoint = self._base_path / name / "model.safetensors"
-        bin_checkpoint = self._base_path / name / "pytorch_model.bin"
+        ckpt_dir = self._base_path / name
+        ckpt_stem = name.split("/")[-1]
+        local_checkpoint = ckpt_dir / f"{ckpt_stem}.pth"
+        safetensors_checkpoint = ckpt_dir / "model.safetensors"
+        bin_checkpoint = ckpt_dir / "pytorch_model.bin"
 
         if local_checkpoint.exists():
           with local_checkpoint.open("rb") as f:
@@ -1169,11 +1246,11 @@ class TimmProvider(BaseProvider):
               f" {bin_checkpoint}."
           )
 
-        model = timm.create_model(timm_name, pretrained=False)
+        model = timm.create_model(timm_name, pretrained=False, **create_kwargs)
         model.load_state_dict(state_dict)
         return model
 
-      return timm.create_model(timm_name, pretrained=False)
+      return timm.create_model(timm_name, pretrained=False, **create_kwargs)
 
     def _input_factory(shape=None, device="cpu"):
       g = torch.Generator(device="cpu").manual_seed(42)
