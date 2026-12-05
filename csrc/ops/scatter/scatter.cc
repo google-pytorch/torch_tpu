@@ -76,8 +76,12 @@ mlir::MlirOp GetIdentityValue(mlir::MlirBuilder& builder, mlir::Type type,
 // collapses exactly to an index_add over the 1-D tensor. Both eager and
 // compiled execution hand this builder the broadcast, so detecting it here
 // fixes the lowering for every execution mode.
-std::optional<mlir::MlirOp> GetRowBroadcastIndex(mlir::MlirOp index,
-                                                 int64_t dim) {
+std::optional<mlir::MlirOp> GetRowBroadcastIndex(
+    mlir::MlirOp index, const mlir::RankedTensorType index_type,
+    const int64_t dim) {
+  if (index_type.getRank() < 2) {
+    return std::nullopt;
+  }
   auto broadcast = mlir::dyn_cast_or_null<mlir::stablehlo::BroadcastInDimOp>(
       index.getValue().getDefiningOp());
   if (!broadcast) {
@@ -92,6 +96,13 @@ std::optional<mlir::MlirOp> GetRowBroadcastIndex(mlir::MlirOp index,
   // introduces constant values along every other dim.
   llvm::ArrayRef<int64_t> broadcast_dims = broadcast.getBroadcastDimensions();
   if (broadcast_dims.size() != 1 || broadcast_dims[0] != dim) {
+    return std::nullopt;
+  }
+  // Reject size-1 expansion along `dim` (e.g., `<1xi64>` broadcast to
+  // `<NxMxi64>`) or dynamic dims where the operand length is not guaranteed to
+  // match `index.size(dim)` expected by `BuildIndexAddShlo`.
+  if (operand_type.isDynamicDim(0) ||
+      operand_type.getDimSize(0) != index_type.getDimSize(dim)) {
     return std::nullopt;
   }
   // The pre-broadcast operand is the original 1-D index (length
@@ -460,7 +471,7 @@ absl::StatusOr<mlir::MlirOp> BuildScatterShlo(
       src_type.getShape() == index_type.getShape();
   if (is_matching_add) {
     if (std::optional<mlir::MlirOp> index_1d =
-            GetRowBroadcastIndex(index, dim)) {
+            GetRowBroadcastIndex(index, index_type, dim)) {
       mlir::MlirBuilder& fast_builder = self.getBuilder();
       mlir::Type fast_computation_type =
           mlir::getElementType(self.getContext(), computation_element_type);
