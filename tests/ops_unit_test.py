@@ -3490,6 +3490,53 @@ class OpsUnitTest(TorchTpuVsCpuTestBase):
     atol = 5e-2 if dtype == torch.bfloat16 else 1e-4
     self.assert_close_tpu_vs_cpu(run_backward, rtol=rtol, atol=atol)
 
+  def test_batch_norm_backward_frees_grad_input(self):
+    # `x` and its gradient are 32 MiB each, the gradients of the weight and the
+    # bias are 256 bytes each.
+    _assert_backward_frees_grad_input(
+        self,
+        (8, 64, 128, 128),
+        ((64,), (64,)),
+        lambda x, w, b: torch.nn.functional.batch_norm(
+            x, None, None, w, b, training=True
+        ),
+    )
+
+  @parameterized.named_parameters(
+      (
+          "training",
+          ((4,), (4,)),
+          lambda x, w, b: torch.nn.functional.batch_norm(
+              x, None, None, w, b, training=True
+          ),
+      ),
+      (
+          "training_without_weight",
+          ((4,),),
+          lambda x, b: torch.nn.functional.batch_norm(
+              x, None, None, None, b, training=True
+          ),
+      ),
+      (
+          "eval",
+          ((4,), (4,)),
+          lambda x, w, b: torch.nn.functional.batch_norm(
+              x,
+              running_mean=torch.linspace(-1.0, 1.0, 4, device=x.device),
+              running_var=torch.linspace(0.5, 2.0, 4, device=x.device),
+              weight=w,
+              bias=b,
+              training=False,
+          ),
+      ),
+  )
+  def test_batch_norm_backward_of_each_requires_grad_subset(
+      self, param_shapes, fn
+  ):
+    _assert_backward_of_each_requires_grad_subset(
+        self, (2, 4, 6, 6), param_shapes, fn
+    )
+
   @parameterized.product(
       dtype=[torch.float32, torch.bfloat16],
       has_weight=[True, False],
@@ -3509,29 +3556,38 @@ class OpsUnitTest(TorchTpuVsCpuTestBase):
         (c,), float("nan"), dtype=stats_dtype, device="tpu"
     )
 
-    grad_input, grad_weight, grad_bias = (
-        torch.ops.aten.native_batch_norm_backward(
-            grad_out,
-            input_val,
-            weight,
-            None,
-            None,
-            save_mean,
-            save_invstd,
-            True,
-            1e-5,
-            [True, True, True],
-        )
-    )
-    self.assertEqual(grad_input.shape, shape)
-    self.assertEqual(grad_input.dtype, dtype)
     expected_zeros = torch.zeros(c, dtype=stats_dtype)
-    self.assert_close(
-        golden_result=expected_zeros, torch_tpu_result=grad_weight.cpu()
-    )
-    self.assert_close(
-        golden_result=expected_zeros, torch_tpu_result=grad_bias.cpu()
-    )
+    for output_mask in itertools.product([True, False], repeat=3):
+      with self.subTest(output_mask=output_mask):
+        grad_input, grad_weight, grad_bias = (
+            torch.ops.aten.native_batch_norm_backward(
+                grad_out,
+                input_val,
+                weight,
+                None,
+                None,
+                save_mean,
+                save_invstd,
+                True,
+                1e-5,
+                list(output_mask),
+            )
+        )
+        if output_mask[0]:
+          self.assertEqual(grad_input.shape, shape)
+          self.assertEqual(grad_input.dtype, dtype)
+        else:
+          self.assertTrue(grad_input is None or not grad_input.defined())
+        for mask_bit, grad in (
+            (output_mask[1], grad_weight),
+            (output_mask[2], grad_bias),
+        ):
+          if mask_bit:
+            self.assert_close(
+                golden_result=expected_zeros, torch_tpu_result=grad.cpu()
+            )
+          else:
+            self.assertTrue(grad is None or not grad.defined())
 
   @parameterized.product(
       has_weight=[True, False],

@@ -49,6 +49,7 @@
 #include "csrc/ops/op_names.h"
 #include "stablehlo/integrations/cpp/builder/AttrTypeBuilderUtil.h"
 #include "stablehlo/integrations/cpp/builder/MlirBuilder.h"
+#include "torch/headeronly/core/ScalarType.h"
 
 namespace torch_tpu {
 
@@ -448,13 +449,196 @@ absl::Status TpuBatchNormOut(const at::Tensor& input,
        .op_param_cache_keys = std::move(param_keys)});
 }
 
-absl::StatusOr<DeviceBufferRefArray<3>> TpuBatchNormBackward(
-    const at::Tensor& grad_out, const at::Tensor& input,
-    std::optional<at::Tensor> weight, std::optional<at::Tensor> running_mean,
-    std::optional<at::Tensor> running_variance,
-    std::optional<at::Tensor> save_mean, std::optional<at::Tensor> save_invstd,
-    bool training, double eps, std::array<bool, 3> output_mask,
-    OpParamCacheKeys param_keys) {
+// Appends `tensor` to `inputs` if present and returns its index, or -1.
+int AppendOptionalTensor(std::vector<at::Tensor>& inputs,
+                         const std::optional<at::Tensor>& tensor) {
+  if (!tensor.has_value()) {
+    return -1;
+  }
+  const int index = static_cast<int>(inputs.size());
+  inputs.push_back(*tensor);
+  return index;
+}
+
+// Scalar configuration and optional-input indices shared by the backward
+// parameter-gradient and input-gradient op builders.
+struct BatchNormBackwardSpec {
+  int weight_idx;
+  int running_mean_idx;
+  int running_var_idx;
+  int save_mean_idx;
+  int save_invstd_idx;
+  bool training;
+  bool share_reductions;
+  double eps;
+  mlir::ElementType acc_dtype;
+};
+
+// Outputs of the backward parameter-gradient op, including the training
+// reductions when shared with the input-gradient op.
+struct BatchNormBackwardParameterOutputs {
+  at::Tensor grad_weight;  // UNINITIALIZED_TENSOR_OK
+  at::Tensor grad_bias;    // UNINITIALIZED_TENSOR_OK
+  std::vector<at::Tensor> reduction_tensors;
+};
+
+// Builds the gradients enabled in `mask`, and zero-sized placeholders for the
+// disabled ones. Reuses `reductions` if given.
+absl::StatusOr<MlirOpResults<3>> BuildBatchNormBackwardGradients(
+    const BatchNormBackwardSpec& spec, absl::Span<mlir::MlirOp> mlir_inputs,
+    const std::array<bool, 3> mask,
+    const std::optional<MlirOpResults<2>>& reductions) {
+  mlir::MlirOp grad_out_op = mlir_inputs[0];
+  mlir::MlirOp input_op = mlir_inputs[1];
+  std::optional<mlir::MlirOp> weight_op =
+      GetOptionalMlirOp(mlir_inputs, spec.weight_idx);
+  std::optional<mlir::MlirOp> running_mean_op =
+      GetOptionalMlirOp(mlir_inputs, spec.running_mean_idx);
+  std::optional<mlir::MlirOp> running_var_op =
+      GetOptionalMlirOp(mlir_inputs, spec.running_var_idx);
+  std::optional<mlir::MlirOp> save_mean_op =
+      GetOptionalMlirOp(mlir_inputs, spec.save_mean_idx);
+  std::optional<mlir::MlirOp> save_invstd_op =
+      GetOptionalMlirOp(mlir_inputs, spec.save_invstd_idx);
+
+  if (reductions.has_value()) {
+    return BuildBatchNormBackwardTrainingFromReductions(
+        grad_out_op, input_op, weight_op, running_mean_op, running_var_op,
+        *save_mean_op, *save_invstd_op, (*reductions)[0], (*reductions)[1],
+        mask, spec.acc_dtype);
+  }
+  return BuildBatchNormBackward(grad_out_op, input_op, weight_op,
+                                running_mean_op, running_var_op, save_mean_op,
+                                save_invstd_op, spec.training, spec.eps, mask,
+                                spec.acc_dtype);
+}
+
+// Dispatches the op computing `grad_weight`, `grad_bias`, and (when
+// `spec.share_reductions` is set) the two training reductions for the input
+// gradient op to reuse.
+absl::StatusOr<BatchNormBackwardParameterOutputs>
+DispatchBatchNormBackwardParameters(const BatchNormBackwardSpec& spec,
+                                    const std::vector<at::Tensor>& inputs,
+                                    const std::array<bool, 3> output_mask,
+                                    const mlir::ElementType weight_dtype,
+                                    const int64_t num_features,
+                                    OpParamCacheKeys param_keys) {
+  TT_RETURN_IF_ERROR(param_keys.SetParam("gradient", "parameters"));
+  auto op_builder =
+      [spec,
+       param_mask = std::array<bool, 3>{false, output_mask[1], output_mask[2]}](
+          absl::Span<mlir::MlirOp> mlir_inputs,
+          mlir::MlirBuilder& builder) -> absl::StatusOr<DynamicMlirOpResults> {
+    std::optional<MlirOpResults<2>> reductions;
+    if (spec.share_reductions) {
+      TT_ASSIGN_OR_RETURN(
+          reductions,
+          BuildBatchNormBackwardTrainingReductions(
+              /*grad_out=*/mlir_inputs[0],
+              /*input=*/mlir_inputs[1],
+              /*save_mean=*/mlir_inputs[spec.save_mean_idx], spec.acc_dtype));
+    }
+    TT_ASSIGN_OR_RETURN(MlirOpResults<3> gradients,
+                        BuildBatchNormBackwardGradients(
+                            spec, mlir_inputs, param_mask, reductions));
+    DynamicMlirOpResults outputs = {gradients[1], gradients[2]};
+    if (reductions.has_value()) {
+      outputs.append(reductions->begin(), reductions->end());
+    }
+    return outputs;
+  };
+
+  const Dimensions feature_dims = {num_features};
+  const Dimensions empty_dims = {0};
+  const Dimensions grad_weight_dims =
+      output_mask[1] ? feature_dims : empty_dims;
+  const Dimensions grad_bias_dims = output_mask[2] ? feature_dims : empty_dims;
+  std::vector<mlir::ElementType> output_dtypes = {weight_dtype, weight_dtype};
+  std::vector<absl::Span<const int64_t>> output_dims_list = {grad_weight_dims,
+                                                             grad_bias_dims};
+  if (spec.share_reductions) {
+    output_dtypes.insert(output_dtypes.end(), {spec.acc_dtype, spec.acc_dtype});
+    output_dims_list.insert(output_dims_list.end(),
+                            {feature_dims, feature_dims});
+  }
+
+  TT_ASSIGN_OR_RETURN(std::vector<DeviceBufferRef> results,
+                      (DispatchOp<kDynamicSize, kDynamicSize>(
+                          std::move(op_builder), inputs,
+                          {.out_dtypes = output_dtypes,
+                           .out_dims_list = output_dims_list,
+                           .op_param_cache_keys = std::move(param_keys)})));
+
+  BatchNormBackwardParameterOutputs outputs;
+  if (output_mask[1]) {
+    outputs.grad_weight = MakeTensor(std::move(results[0]));
+  }
+  if (output_mask[2]) {
+    outputs.grad_bias = MakeTensor(std::move(results[1]));
+  }
+  if (spec.share_reductions) {
+    outputs.reduction_tensors.push_back(MakeTensor(std::move(results[2])));
+    outputs.reduction_tensors.push_back(MakeTensor(std::move(results[3])));
+  }
+  return outputs;
+}
+
+// Dispatches the op computing `grad_input`, reusing `reduction_tensors` from
+// the parameter-gradient op when `spec.share_reductions` is set.
+absl::StatusOr<at::Tensor> DispatchBatchNormBackwardInput(
+    const BatchNormBackwardSpec& spec, const std::vector<at::Tensor>& inputs,
+    const absl::Span<const at::Tensor> reduction_tensors,
+    const mlir::ElementType output_dtype,
+    const absl::Span<const int64_t> input_dims, OpParamCacheKeys param_keys) {
+  TT_RETURN_IF_ERROR(param_keys.SetParam("gradient", "input"));
+  std::vector<at::Tensor> grad_input_inputs;
+  grad_input_inputs.reserve(inputs.size() + reduction_tensors.size());
+  grad_input_inputs.insert(grad_input_inputs.end(), inputs.begin(),
+                           inputs.end());
+  grad_input_inputs.insert(grad_input_inputs.end(), reduction_tensors.begin(),
+                           reduction_tensors.end());
+  auto op_builder =
+      [spec](absl::Span<mlir::MlirOp> mlir_inputs,
+             mlir::MlirBuilder& builder) -> absl::StatusOr<mlir::MlirOp> {
+    // The parameter op's reductions are the last two inputs.
+    std::optional<MlirOpResults<2>> reductions;
+    if (spec.share_reductions) {
+      reductions = MlirOpResults<2>{mlir_inputs[mlir_inputs.size() - 2],
+                                    mlir_inputs[mlir_inputs.size() - 1]};
+    }
+    TT_ASSIGN_OR_RETURN(
+        MlirOpResults<3> gradients,
+        BuildBatchNormBackwardGradients(spec, mlir_inputs, {true, false, false},
+                                        reductions));
+    return gradients[0];
+  };
+  TT_ASSIGN_OR_RETURN(
+      DeviceBufferRef grad_input_buffer,
+      DispatchOp<kDynamicSize>(std::move(op_builder), grad_input_inputs,
+                               {.out_dtype = output_dtype,
+                                .out_dims = input_dims,
+                                .op_param_cache_keys = std::move(param_keys)}));
+  return MakeTensor(std::move(grad_input_buffer));
+}
+
+// Computes the gradients of `aten::native_batch_norm` enabled in `output_mask`,
+// and returns undefined tensors for the disabled ones.
+//
+// The input gradient is dispatched as its own op, apart from the parameter
+// gradients. The outputs of one op share a `DeviceBufferList`, which frees its
+// device memory only when all of them are dead, so a single op would keep the
+// activation-sized input gradient allocated for as long as a parameter's
+// `.grad` lives. The parameter gradients are small, so they share an op.
+absl::StatusOr<std::tuple<at::Tensor, at::Tensor, at::Tensor>>
+TpuBatchNormBackward(const at::Tensor& grad_out, const at::Tensor& input,
+                     const std::optional<at::Tensor>& weight,
+                     const std::optional<at::Tensor>& running_mean,
+                     const std::optional<at::Tensor>& running_variance,
+                     const std::optional<at::Tensor>& save_mean,
+                     const std::optional<at::Tensor>& save_invstd,
+                     const bool training, const double eps,
+                     const std::array<bool, 3> output_mask,
+                     OpParamCacheKeys param_keys) {
   TT_RETURN_IF_ERROR(ValidateBatchNormBackwardInputs(
       grad_out, input, weight, running_mean, running_variance, save_mean,
       save_invstd, training));
@@ -464,35 +648,16 @@ absl::StatusOr<DeviceBufferRefArray<3>> TpuBatchNormBackward(
   inputs.push_back(grad_out);
   inputs.push_back(input);
 
-  const int weight_idx = weight ? inputs.size() : -1;
-  if (weight) {
-    inputs.push_back(*weight);
-  }
+  const int weight_idx = AppendOptionalTensor(inputs, weight);
+  const int running_mean_idx = AppendOptionalTensor(inputs, running_mean);
+  const int running_var_idx = AppendOptionalTensor(inputs, running_variance);
+  const int save_mean_idx = AppendOptionalTensor(inputs, save_mean);
+  const int save_invstd_idx = AppendOptionalTensor(inputs, save_invstd);
 
-  const int running_mean_idx = running_mean ? inputs.size() : -1;
-  if (running_mean) {
-    inputs.push_back(*running_mean);
-  }
-
-  const int running_var_idx = running_variance ? inputs.size() : -1;
-  if (running_variance) {
-    inputs.push_back(*running_variance);
-  }
-
-  const int save_mean_idx = save_mean ? inputs.size() : -1;
-  if (save_mean) {
-    inputs.push_back(*save_mean);
-  }
-
-  const int save_invstd_idx = save_invstd ? inputs.size() : -1;
-  if (save_invstd) {
-    inputs.push_back(*save_invstd);
-  }
-
-  const auto acc_type = ToAccumulateType(input.scalar_type());
-  TT_ASSIGN_OR_RETURN(const auto acc_dtype,
+  const c10::ScalarType acc_type = ToAccumulateType(input.scalar_type());
+  TT_ASSIGN_OR_RETURN(const mlir::ElementType acc_dtype,
                       ConvertTo<mlir::ElementType>(acc_type));
-  TT_ASSIGN_OR_RETURN(const auto output_dtype,
+  TT_ASSIGN_OR_RETURN(const mlir::ElementType output_dtype,
                       ConvertTo<mlir::ElementType>(grad_out.scalar_type()));
 
   TT_ASSIGN_OR_RETURN(
@@ -500,53 +665,47 @@ absl::StatusOr<DeviceBufferRefArray<3>> TpuBatchNormBackward(
       InferBackwardWeightDtype(output_dtype, training, weight, running_mean,
                                running_variance, save_mean, save_invstd));
 
-  absl::Span<const int64_t> input_dims = input.sizes();
-  int64_t num_features = input.size(kTorchFeaturesDimensionIndex);
-  Dimensions feature_dims = {num_features};
-  Dimensions empty_dims = {0};
-
-  Dimensions grad_input_dims =
-      output_mask[0] ? CopyIntVector(input_dims) : empty_dims;
-  Dimensions grad_weight_dims = output_mask[1] ? feature_dims : empty_dims;
-  Dimensions grad_bias_dims = output_mask[2] ? feature_dims : empty_dims;
-
-  const std::array<absl::Span<const int64_t>, 3> output_dims_list = {
-      grad_input_dims, grad_weight_dims, grad_bias_dims};
-  const std::array<mlir::ElementType, 3> output_dtypes = {
-      output_dtype, weight_dtype, weight_dtype};
-
-  auto op_builder =
-      [weight_idx, running_mean_idx, running_var_idx, save_mean_idx,
-       save_invstd_idx, training, eps, output_mask, acc_dtype](
-          absl::Span<mlir::MlirOp> mlir_inputs,
-          mlir::MlirBuilder& builder) -> absl::StatusOr<MlirOpResults<3>> {
-    mlir::MlirOp grad_out_op = mlir_inputs[0];
-    mlir::MlirOp input_op = mlir_inputs[1];
-    std::optional<mlir::MlirOp> weight_op =
-        GetOptionalMlirOp(mlir_inputs, weight_idx);
-    std::optional<mlir::MlirOp> running_mean_op =
-        GetOptionalMlirOp(mlir_inputs, running_mean_idx);
-    std::optional<mlir::MlirOp> running_var_op =
-        GetOptionalMlirOp(mlir_inputs, running_var_idx);
-    std::optional<mlir::MlirOp> save_mean_op =
-        GetOptionalMlirOp(mlir_inputs, save_mean_idx);
-    std::optional<mlir::MlirOp> save_invstd_op =
-        GetOptionalMlirOp(mlir_inputs, save_invstd_idx);
-
-    return BuildBatchNormBackward(
-        grad_out_op, input_op, weight_op, running_mean_op, running_var_op,
-        save_mean_op, save_invstd_op, training, eps, output_mask, acc_dtype);
+  // In training, the input gradient needs two reductions over the batch, and
+  // each parameter gradient needs one of them. So when the input gradient is
+  // requested, the parameter op also returns them, and the input op reuses them
+  // instead of computing them again. Training without the save stats is an
+  // error, which `BuildBatchNormBackward` reports.
+  const BatchNormBackwardSpec spec = {
+      .weight_idx = weight_idx,
+      .running_mean_idx = running_mean_idx,
+      .running_var_idx = running_var_idx,
+      .save_mean_idx = save_mean_idx,
+      .save_invstd_idx = save_invstd_idx,
+      .training = training,
+      .share_reductions =
+          output_mask[0] && training && save_mean && save_invstd,
+      .eps = eps,
+      .acc_dtype = acc_dtype,
   };
 
-  std::optional<DeviceBufferRefArray<3>> results;
-  TT_ASSIGN_OR_RETURN(results,
-                      (DispatchOp<kDynamicSize, 3>(
-                          std::move(op_builder), inputs,
-                          {.out_dtypes = output_dtypes,
-                           .out_dims_list = output_dims_list,
-                           .op_param_cache_keys = std::move(param_keys)})));
+  // The "gradient" key tells the two ops apart in the compilation cache. The
+  // key also holds the whole `output_mask`, although the input op does not
+  // depend on it.
+  BatchNormBackwardParameterOutputs parameter_outputs;
+  if (output_mask[1] || output_mask[2] || spec.share_reductions) {
+    TT_ASSIGN_OR_RETURN(
+        parameter_outputs,
+        DispatchBatchNormBackwardParameters(
+            spec, inputs, output_mask, weight_dtype,
+            input.size(kTorchFeaturesDimensionIndex), param_keys.Clone()));
+  }
 
-  return std::move(*results);
+  at::Tensor grad_input;  // UNINITIALIZED_TENSOR_OK
+  if (output_mask[0]) {
+    TT_ASSIGN_OR_RETURN(
+        grad_input, DispatchBatchNormBackwardInput(
+                        spec, inputs, parameter_outputs.reduction_tensors,
+                        output_dtype, input.sizes(), std::move(param_keys)));
+  }
+
+  return std::make_tuple(std::move(grad_input),
+                         std::move(parameter_outputs.grad_weight),
+                         std::move(parameter_outputs.grad_bias));
 }
 
 }  // namespace
@@ -700,7 +859,7 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> AtenNativeBatchNormBackward(
              save_invstd, training, eps, output_mask),
             {
               TT_ASSIGN_OR_THROW(
-                  (auto [grad_input_buf, grad_weight_buf, grad_bias_buf]),
+                  auto gradients,
                   TpuBatchNormBackward(
                       grad_out, input, SanitizeOptionalTensor(weight),
                       SanitizeOptionalTensor(running_mean),
@@ -708,18 +867,7 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> AtenNativeBatchNormBackward(
                       SanitizeOptionalTensor(save_mean),
                       SanitizeOptionalTensor(save_invstd), training, eps,
                       output_mask, std::move(param_keys)));
-
-              at::Tensor grad_input =
-                  output_mask[0] ? MakeTensor(std::move(grad_input_buf))
-                                 : at::Tensor();
-              at::Tensor grad_weight =
-                  output_mask[1] ? MakeTensor(std::move(grad_weight_buf))
-                                 : at::Tensor();
-              at::Tensor grad_bias = output_mask[2]
-                                         ? MakeTensor(std::move(grad_bias_buf))
-                                         : at::Tensor();
-
-              return {grad_input, grad_weight, grad_bias};
+              return gradients;
             });
 }
 
