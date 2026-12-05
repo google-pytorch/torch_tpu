@@ -987,6 +987,11 @@ _RULE_EXAMPLES: Final[Mapping[str, _RuleExample]] = {
         bad="// Copyright " + "2026 Google LLC\n",
         op=custom_lint_metadata.FileOperation.EDIT,
     ),
+    "CheckNoGlobalAtenMeta": _RuleExample(
+        path="csrc/a.cc",
+        bad="TORCH_LIBRARY_IMPL(aten, Meta, m) {}\n",
+        good="TORCH_LIBRARY_IMPL(aten, Meta, m) {}  // GLOBAL_ATEN_META_OK=r\n",
+    ),
 }
 
 
@@ -1038,6 +1043,94 @@ def test_mock_spec(code: str, flagged: bool) -> None:
   content = code + "\n"
   modified = {path: set(range(1, content.count("\n") + 1))}
   violations = _check("CheckMockSpec", content, path, modified)
+  assert bool(violations) == flagged
+
+
+@pytest.mark.parametrize(
+    ("code", "flagged"),
+    [
+        ("TORCH_LIBRARY_IMPL(aten, Meta, m) {}", True),
+        ("TORCH_LIBRARY_IMPL(aten, AutogradMeta, m) {}", True),
+        ("TORCH_LIBRARY_IMPL(_, Meta, m) {}", True),
+        ("TORCH_LIBRARY_IMPL(_, AutogradMeta, m) {}", True),
+        ("  TORCH_LIBRARY_IMPL(aten, Meta, m) {}", True),
+        ("TORCH_LIBRARY_IMPL(tpu, Meta, m) {}", False),
+        ("TORCH_LIBRARY_IMPL(tpu, AutogradMeta, m) {}", False),
+        ("TORCH_LIBRARY_IMPL(_, PrivateUse1, m) {}", False),
+        ("// TORCH_LIBRARY_IMPL(aten, Meta, m)", False),
+        ("  // (`TORCH_LIBRARY_IMPL(aten, Meta, m)`):", False),
+        ("/* TORCH_LIBRARY_IMPL(aten, Meta, m) */", False),
+        ("/*\n * TORCH_LIBRARY_IMPL(aten, Meta, m)\n */", False),
+        (" * TORCH_LIBRARY_IMPL(aten, Meta, m)", False),
+        (
+            (
+                "TORCH_LIBRARY_IMPL(aten, Meta, m) {}"
+                "  // unlike TORCH_LIBRARY_IMPL(tpu, Meta, m)"
+            ),
+            True,
+        ),
+        (
+            (
+                "TORCH_LIBRARY_IMPL(aten, Meta, m) {}"
+                "  // not TORCH_LIBRARY_IMPL(aten, Meta, m)"
+            ),
+            True,
+        ),
+        (
+            "// unrelated comment\nTORCH_LIBRARY_IMPL(aten, Meta, m) {}",
+            True,
+        ),
+        (
+            (
+                "// see TORCH_LIBRARY_IMPL(aten, Meta, m)\n"
+                "TORCH_LIBRARY_IMPL(aten, Meta, m) {}"
+            ),
+            True,
+        ),
+        (
+            (
+                "TORCH_LIBRARY_IMPL(aten, Meta, m) {}\n"
+                "// see TORCH_LIBRARY_IMPL(aten, Meta, m)"
+            ),
+            True,
+        ),
+        (
+            (
+                "TORCH_LIBRARY_IMPL(aten, Meta, m) {}"
+                "  // GLOBAL_ATEN_META_OK=missing upstream meta"
+            ),
+            False,
+        ),
+        (
+            (
+                "TORCH_LIBRARY_IMPL(aten, Meta, m) {}\n"
+                "// GLOBAL_ATEN_META_OK=unrelated next line"
+            ),
+            True,
+        ),
+        (
+            (
+                "TORCH_LIBRARY_IMPL(aten, Meta, m) {}\n"
+                "TORCH_LIBRARY_IMPL(aten, AutogradMeta, m) {}"
+                "  // GLOBAL_ATEN_META_OK=second only"
+            ),
+            True,
+        ),
+        (
+            "TORCH_LIBRARY_IMPL(aten, Meta, m) {}  // GLOBAL_ATEN_META_OK=",
+            True,
+        ),
+        (
+            "TORCH_LIBRARY_IMPL(aten, Meta, m) {}  // GLOBAL_ATEN_META_OK=   ",
+            True,
+        ),
+    ],
+)
+def test_no_global_aten_meta(code: str, flagged: bool) -> None:
+  path = "csrc/ops/foo/foo_aten_kernels.cc"
+  content = code + "\n"
+  modified = {path: set(range(1, content.count("\n") + 1))}
+  violations = _check("CheckNoGlobalAtenMeta", content, path, modified)
   assert bool(violations) == flagged
 
 
