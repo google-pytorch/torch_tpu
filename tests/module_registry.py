@@ -2393,6 +2393,11 @@ def _sanitize_config(config: Any) -> Any:
   if cfg.get("return_dict") is False:
     cfg.return_dict = True
 
+  # Some checkpoints (e.g. meta-llama/Llama-2-13b-chat-hf) store
+  # `"_name_or_path": null`; callers expect a string.
+  if "_name_or_path" in cfg and cfg.get("_name_or_path") is None:
+    cfg._name_or_path = ""  # pylint: disable=protected-access
+
   model_type = cfg.get("model_type")
   if model_type in _ARCHITECTURE_ALIASES:
     aliases = _ARCHITECTURE_ALIASES[model_type]
@@ -3218,6 +3223,17 @@ class TransformersProvider(BaseProvider):
     target_dtype = _extract_target_dtype(config)
     config_dtype = None if target_dtype == torch.float32 else target_dtype
 
+    # `forward` of the resolved model class, used to select generated inputs.
+    # Skipped for model types whose instance `forward` is monkeypatched in
+    # `_apply_model_patches` to replace required arguments (`inference_session`
+    # -> `pixel_values`), since the unpatched class signature does not match.
+    model_type_lower = str(config.get("model_type", "") or "").lower()
+    has_patched_forward = model_type_lower in (
+        "edgetam_video",
+        "sam2_video",
+        "sam3_video",
+    )
+    model_forward = None
     if load_weights:
       if modality == Modality.CAUSAL_LM:
         model_cls = transformers.AutoModelForCausalLM
@@ -3230,6 +3246,13 @@ class TransformersProvider(BaseProvider):
           model_cls = transformers.AutoModelForSeq2SeqLM
       else:
         model_cls = transformers.AutoModel
+
+      if not has_patched_forward:
+        try:
+          resolved_cls = _resolve_transformers_model_class(config, modality)
+          model_forward = getattr(resolved_cls, "forward", None)
+        except Exception:  # pylint: disable=broad-exception-caught
+          model_forward = None
 
       kwargs.setdefault("low_cpu_mem_usage", True)
       kwargs.setdefault("ignore_mismatched_sizes", True)
@@ -3252,6 +3275,8 @@ class TransformersProvider(BaseProvider):
     else:
       # Stage 3 & Stage 4: Resolve model class and instantiate model.
       resolved_cls = _resolve_transformers_model_class(config, modality)
+      if not has_patched_forward:
+        model_forward = getattr(resolved_cls, "forward", None)
 
       def model_fn(dtype: torch.dtype | None = None) -> torch.nn.Module:
         return _instantiate_transformers_model(
@@ -3289,6 +3314,7 @@ class TransformersProvider(BaseProvider):
           preprocessor_loader=lambda d: _load_transformers_preprocessor(
               d, modality=Modality.VISION
           ),
+          forward=model_forward,
       )
       return (), input_kwargs
 
