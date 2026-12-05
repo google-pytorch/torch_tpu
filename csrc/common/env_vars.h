@@ -290,6 +290,10 @@ inline constexpr char kTorchcommRankEnvVar[] = "TORCHCOMM_RANK";
 // The number of processes as seen by torchcomm. Takes precedence over
 // WORLD_SIZE.
 inline constexpr char kTorchcommSizeEnvVar[] = "TORCHCOMM_SIZE";
+// The Cloud TPU accelerator type of this host (e.g. "tpu7x-8" or "v6e-8"). Set
+// by Google Cloud. Read to detect the TPU generation when PCI devices don't
+// identify it.
+inline constexpr char kTpuAcceleratorTypeEnvVar[] = "TPU_ACCELERATOR_TYPE";
 inline constexpr char kTpuChipsPerHostBoundsEnvVar[] =
     "TPU_CHIPS_PER_HOST_BOUNDS";  // Read by Google Cloud.
 inline constexpr char kTpuChipsPerProcessBoundsEnvVar[] =
@@ -468,6 +472,8 @@ inline constexpr auto kEnvVarInfo = MakeConstexprMap<std::string_view,
     {kTorchTraceEnvVar, {SymbolStage::Experimental(), EnvVarType::kString}},
     {kTorchcommRankEnvVar, {SymbolStage::Experimental(), EnvVarType::kInt}},
     {kTorchcommSizeEnvVar, {SymbolStage::Experimental(), EnvVarType::kInt}},
+    {kTpuAcceleratorTypeEnvVar,
+     {SymbolStage::Experimental(), EnvVarType::kString}},
     {kTpuChipsPerHostBoundsEnvVar,
      {SymbolStage::InternalImplementation(), EnvVarType::kString}},
     {kTpuChipsPerProcessBoundsEnvVar,
