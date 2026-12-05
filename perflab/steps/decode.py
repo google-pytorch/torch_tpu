@@ -868,7 +868,9 @@ class DecodeStepper(common.BaseStepper):
         if projected is not None:
           logits = projected
     else:
-      cache = _safe_get(output, "past_key_values", "cache_params", "state")
+      cache = _safe_get(
+          output, "cache", "past_key_values", "cache_params", "state"
+      )
       if cache is not None:
         self.cache = cache
 
