@@ -298,6 +298,52 @@ def _assert_backward_of_each_requires_grad_subset(
       test_case.assert_close_tpu_vs_cpu(grads_fn, rtol=1e-3, atol=1e-3)
 
 
+def _f64_pow_edge_bases_and_exps():
+  bases = torch.tensor(
+      [
+          float("-inf"),
+          -2.5,
+          -2.0,
+          -1.0,
+          -0.5,
+          -0.0,
+          0.0,
+          0.5,
+          1.0,
+          2.0,
+          2.5,
+          float("inf"),
+          float("nan"),
+      ],
+      dtype=torch.float64,
+  )
+  exps = torch.tensor(
+      [
+          float("-inf"),
+          float(-(2**53)),
+          float(-(2**53 - 1)),
+          -3.0,
+          -2.5,
+          -2.0,
+          -1.0,
+          -0.5,
+          -0.0,
+          0.0,
+          0.5,
+          1.0,
+          1.5,
+          2.0,
+          3.0,
+          float(2**53 - 1),
+          float(2**53),
+          float("inf"),
+          float("nan"),
+      ],
+      dtype=torch.float64,
+  )
+  return bases, exps
+
+
 class OpsUnitTest(TorchTpuVsCpuTestBase):
   """Tests for ops using custom values.
 
@@ -310,6 +356,7 @@ class OpsUnitTest(TorchTpuVsCpuTestBase):
       op_fn=[
           ("add", lambda s, t1, t2: torch.add(t1, t2)),
           ("div", lambda s, t1, t2: torch.div(t1, t2)),
+          ("pow", lambda s, t1, t2: torch.pow(t1, t2)),
           ("addcdiv", lambda s, t1, t2: torch.addcdiv(s, t1, t2, value=3.14)),
           ("addcmul", lambda s, t1, t2: torch.addcmul(s, t1, t2, value=3.14)),
       ],
@@ -317,7 +364,7 @@ class OpsUnitTest(TorchTpuVsCpuTestBase):
   def test_dynamic_float64_elementwise_and_fused_ops(self, dtype, op_fn):
     """Tests dynamic shapes for float64 (and f32 baseline) ops.
 
-    Covers add, div, addcdiv, and addcmul ops (X64 split layout handling).
+    Covers add, div, pow, addcdiv, and addcmul ops (X64 split layout handling).
     """
     torch.manual_seed(42)
 
@@ -11148,6 +11195,114 @@ class OpsUnitTest(TorchTpuVsCpuTestBase):
         return out, x.grad
 
       self.assert_close_tpu_vs_cpu(compute)
+
+  def _assert_f64_pow_parity(self, actual_cpu, expected_cpu):
+    utils.assert_close(actual_cpu, expected_cpu)
+    self.assertEqual(
+        torch.signbit(actual_cpu.nan_to_num()),
+        torch.signbit(expected_cpu.nan_to_num()),
+    )
+
+  def test_pow_float64_ieee754_edge_cases(self):
+    bases, exps = _f64_pow_edge_bases_and_exps()
+    base_grid = bases[:, None].expand(len(bases), len(exps)).clone()
+    exp_grid = exps[None, :].expand(len(bases), len(exps)).clone()
+
+    expected_cpu = torch.pow(base_grid, exp_grid)
+    actual_eager = torch.pow(base_grid.to("tpu"), exp_grid.to("tpu")).cpu()
+    self._assert_f64_pow_parity(actual_eager, expected_cpu)
+
+    compiled_pow = torch.compile(
+        lambda b, e: torch.pow(b, e),
+        backend="tpu",
+        fullgraph=True,
+        dynamic=False,
+    )
+    actual_compiled = compiled_pow(
+        base_grid.to("tpu"), exp_grid.to("tpu")
+    ).cpu()
+    self._assert_f64_pow_parity(actual_compiled, expected_cpu)
+
+  @parameterized.named_parameters(
+      dict(testcase_name="neg_3", scalar_exp=-3.0, check_compiled=True),
+      dict(testcase_name="neg_1", scalar_exp=-1.0, check_compiled=False),
+      dict(testcase_name="zero", scalar_exp=0.0, check_compiled=False),
+      dict(testcase_name="pos_3", scalar_exp=3.0, check_compiled=True),
+  )
+  def test_pow_float64_tensor_scalar_ieee754(self, scalar_exp, check_compiled):
+    bases, _ = _f64_pow_edge_bases_and_exps()
+    expected_cpu = torch.pow(bases, scalar_exp)
+    actual_eager = torch.pow(bases.to("tpu"), scalar_exp).cpu()
+    self._assert_f64_pow_parity(actual_eager, expected_cpu)
+
+    if check_compiled:
+      compiled_pow = torch.compile(
+          lambda b: torch.pow(b, scalar_exp),
+          backend="tpu",
+          fullgraph=True,
+          dynamic=False,
+      )
+      actual_compiled = compiled_pow(bases.to("tpu")).cpu()
+      self._assert_f64_pow_parity(actual_compiled, expected_cpu)
+
+  def test_pow_float64_scalar_signed_zero_cache_and_compiled(self):
+    _, exps = _f64_pow_edge_bases_and_exps()
+    exps_tpu = exps.to("tpu")
+
+    # Prime the eager scalar cache with +0.0 before running -0.0 so the pair
+    # directly guards the HashableScalar signed-zero cache fix.
+    self._assert_f64_pow_parity(
+        torch.pow(0.0, exps_tpu).cpu(), torch.pow(0.0, exps)
+    )
+    self._assert_f64_pow_parity(
+        torch.pow(-0.0, exps_tpu).cpu(), torch.pow(-0.0, exps)
+    )
+
+    compiled_pos_zero = torch.compile(
+        lambda e: torch.pow(0.0, e),
+        backend="tpu",
+        fullgraph=True,
+        dynamic=False,
+    )
+    compiled_neg_zero = torch.compile(
+        lambda e: torch.pow(-0.0, e),
+        backend="tpu",
+        fullgraph=True,
+        dynamic=False,
+    )
+    self._assert_f64_pow_parity(
+        compiled_pos_zero(exps_tpu).cpu(), torch.pow(0.0, exps)
+    )
+    self._assert_f64_pow_parity(
+        compiled_neg_zero(exps_tpu).cpu(), torch.pow(-0.0, exps)
+    )
+
+  def test_pow_float64_abs_neg_zero_signbit(self):
+    x_cpu = torch.tensor(
+        [-0.0, 0.0, -2.0, 2.0, float("-inf"), float("inf")],
+        dtype=torch.float64,
+    )
+
+    def fn(x):
+      abs_x = x.abs()
+      p = torch.pow(abs_x, 3.0)
+      return 1.0 / abs_x, p, 1.0 / p
+
+    expected_inv_abs, expected_pow, expected_inv_pow = fn(x_cpu)
+    actual_inv_abs, actual_pow, actual_inv_pow = fn(x_cpu.to("tpu"))
+    self._assert_f64_pow_parity(actual_inv_abs.cpu(), expected_inv_abs)
+    self._assert_f64_pow_parity(actual_pow.cpu(), expected_pow)
+    self._assert_f64_pow_parity(actual_inv_pow.cpu(), expected_inv_pow)
+
+    compiled_fn = torch.compile(
+        fn, backend="tpu", fullgraph=True, dynamic=False
+    )
+    compiled_inv_abs, compiled_pow, compiled_inv_pow = compiled_fn(
+        x_cpu.to("tpu")
+    )
+    self._assert_f64_pow_parity(compiled_inv_abs.cpu(), expected_inv_abs)
+    self._assert_f64_pow_parity(compiled_pow.cpu(), expected_pow)
+    self._assert_f64_pow_parity(compiled_inv_pow.cpu(), expected_inv_pow)
 
   @parameterized.parameters(
       torch.float32,
