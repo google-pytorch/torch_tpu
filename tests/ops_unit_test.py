@@ -26380,6 +26380,28 @@ class OpsGradUnitTest(TorchTpuVsCpuTestBase):
 
         self.assert_close_tpu_vs_cpu(fn_requires_grad_false, rtol=tol, atol=tol)
 
+  def test_rms_norm_backward_frees_grad_input(self):
+    # `x` and its gradient are 32 MiB each, the weight gradient is 4 KiB.
+    _assert_backward_frees_grad_input(
+        self,
+        (8192, 1024),
+        ((1024,),),
+        lambda x, w: torch.nn.functional.rms_norm(x, (1024,), w),
+    )
+
+  @parameterized.named_parameters(
+      ("with_batch_dims", (6, 16)),
+      # The gradients of the input and the weight have the same shape.
+      ("without_batch_dims", (16,)),
+  )
+  def test_rms_norm_backward_of_each_requires_grad_subset(self, x_shape):
+    _assert_backward_of_each_requires_grad_subset(
+        self,
+        x_shape,
+        ((16,),),
+        lambda x, w: torch.nn.functional.rms_norm(x, (16,), w),
+    )
+
   def test_rms_norm_mixed_dtypes_forward_and_backward(self):
     """Tests nn.functional.rms_norm when input and weight have different dtypes."""
     dtype_pairs = [
