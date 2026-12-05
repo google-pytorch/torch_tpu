@@ -67,6 +67,7 @@
 #include "csrc/common/status_builder.h"
 #include "csrc/common/utils.h"
 #include "csrc/eager/eager_mode.h"
+#include "csrc/ops/python_context.h"
 #include "re2/re2.h"
 #include "torch/headeronly/core/ScalarType.h"
 
@@ -82,7 +83,7 @@ namespace {
 [[nodiscard]] bool StartsWithAllowedUppercaseWord(
     const std::string_view message) {
   static const LazyRE2 kAllowedUppercaseStartingWordPattern = {
-      R"(^(TorchTPU|PjRt|XLA)\b)"};
+      R"(^(TorchTPU|PjRt|XLA|PyTorch|JAX)\b)"};
   return RE2::PartialMatch(message, *kAllowedUppercaseStartingWordPattern);
 }
 
@@ -185,7 +186,7 @@ std::optional<std::string> ValidateNoTrailingWhitespace(
 // other characters, e.g. punctuation and numbers.
 //
 // We also allow the message to start with specific allowed words (e.g.,
-// "TorchTPU", "PjRt", "XLA").
+// "TorchTPU", "PjRt", "XLA", "PyTorch", "JAX").
 //
 // Examples (the "ones(): " prefix is just for illustration purposes):
 //     [good] ones(): dimensions...
@@ -572,33 +573,53 @@ std::optional<std::string> ValidateDimensionalityFormat(
   return std::nullopt;
 }
 
-// External error sentinels whose trailing messages are not under TorchTPU's
-// control and are skipped by the error format checker.
-constexpr std::array<std::string_view, 2> kExternalErrorSentinels = {
-    kXlaCompilerFailedWith,
-    kJaxFailedWith,
+// Result of locating an external error sentinel in an error message.
+struct SentinelMatch {
+  size_t pos;
+  internal::ErrorSentinel sentinel;
 };
 
-// Validates that an external error sentinel is preceded by a non-empty context
-// and has no surrounding spaces.
+// Returns the earliest external error sentinel in `message`, or std::nullopt
+// if none is present.
+[[nodiscard]] std::optional<SentinelMatch> FindSentinel(
+    const std::string_view message) {
+  std::optional<SentinelMatch> earliest_match;
+  for (const internal::ErrorSentinel& sentinel :
+       internal::ErrorSentinel::kAll) {
+    const size_t pos = message.find(sentinel.Marker());
+    if (pos != std::string_view::npos &&
+        (!earliest_match.has_value() || pos < earliest_match->pos)) {
+      earliest_match = SentinelMatch{.pos = pos, .sentinel = sentinel};
+    }
+  }
+  return earliest_match;
+}
+
+// Validates that the external error sentinel at `match.pos` is preceded by a
+// non-empty context and has no extra surrounding spaces.
 //
-// Pre-condition: The error message must contain `sentinel`.
-std::optional<std::string> ValidateExternalSentinelFormat(
-    const std::string_view message, const std::string_view sentinel) {
-  const size_t sentinel_start = message.find(sentinel);
+// Pre-condition: `message` contains `match.sentinel.Marker()` at `match.pos`.
+std::optional<std::string> ValidateSentinelFormat(
+    const std::string_view message, const SentinelMatch& match) {
+  const internal::ErrorSentinel& sentinel = match.sentinel;
+  const std::string marker = sentinel.Marker();
   ABSL_CHECK(  // CRASH_OK
-      sentinel_start != std::string_view::npos)
+      match.pos < message.size())
+      << kErrorMessageCheckPreconditionViolated;
+  ABSL_CHECK(  // CRASH_OK
+      absl::StartsWith(message.substr(match.pos), marker))
       << kErrorMessageCheckPreconditionViolated;
 
-  const std::string_view context = message.substr(0, sentinel_start);
-  const size_t sentinel_end = sentinel_start + sentinel.size();
+  const std::string_view context = message.substr(0, match.pos);
+  const size_t sentinel_end = match.pos + marker.size();
   const std::string_view external_error = message.substr(sentinel_end);
 
   if (absl::StripAsciiWhitespace(context).empty()) {
     return absl::StrCat(
-        "The TorchTPU context must not be empty when using the external error "
-        "sentinel \"",
-        sentinel, "\". Make sure to add a context string before.");
+        "The TorchTPU context must not be empty when using the error sentinel "
+        "for ",
+        sentinel.GetSourceAndQuotedMarker(),
+        ". Make sure to add a context string before.");
   }
 
   // We already know that `context` contains at least one non-space character
@@ -606,19 +627,28 @@ std::optional<std::string> ValidateExternalSentinelFormat(
   const size_t leading_spaces_start = context.find_last_not_of(' ') + 1;
   const size_t leading_spaces_count = context.size() - leading_spaces_start;
   if (leading_spaces_count != 0) {
-    return absl::StrCat(
-        "Expected no spaces before the external error sentinel \"", sentinel,
-        "\" (it already begins with one), got ", leading_spaces_count, ".");
+    return absl::StrCat("Expected no spaces before the error sentinel for ",
+                        sentinel.GetSourceAndQuotedMarker(),
+                        " (it already begins with one), got ",
+                        leading_spaces_count, ".");
   }
 
   // `find_first_not_of()` returns npos if `external_error` is empty or all
   // spaces.
   const size_t trailing_spaces_count =
       std::min(external_error.find_first_not_of(' '), external_error.size());
+
   if (trailing_spaces_count != 0) {
-    return absl::StrCat(
-        "Expected no spaces after the external error sentinel \"", sentinel,
-        "\" (it already ends with one), got ", trailing_spaces_count, ".");
+    return absl::StrCat("Expected no spaces after the error sentinel for ",
+                        sentinel.GetSourceAndQuotedMarker(),
+                        " (it already ends with one), got ",
+                        trailing_spaces_count, ".");
+  }
+
+  if (absl::StripAsciiWhitespace(external_error).empty()) {
+    return absl::StrCat("The error message after the error sentinel for ",
+                        sentinel.GetSourceAndQuotedMarker(),
+                        " must not be empty.");
   }
 
   return std::nullopt;
@@ -679,22 +709,10 @@ struct ContextPrefixSplit {
   return SplitAfterContextPrefixes(message).remaining;
 }
 
-// Strips the earliest external error sentinel and anything after it.
-//
-// Returns the substring before the earliest sentinel, or the original message
-// if no sentinel is present.
+// Strips the matched external error sentinel and anything after it.
 [[nodiscard]] std::string_view RemoveExternalError(
-    const std::string_view message) {
-  size_t earliest_pos = std::string_view::npos;
-  for (const std::string_view sentinel : kExternalErrorSentinels) {
-    const size_t pos = message.find(sentinel);
-    if (pos != std::string_view::npos && pos < earliest_pos) {
-      earliest_pos = pos;
-    }
-  }
-  return earliest_pos != std::string_view::npos
-             ? message.substr(0, earliest_pos)
-             : message;
+    const std::string_view message, const SentinelMatch& match) {
+  return message.substr(0, match.pos);
 }
 
 // Checks that error messages follow the TorchTPU error handling guidelines
@@ -702,7 +720,7 @@ struct ContextPrefixSplit {
 //
 // The checks are split into 3 groups, depending on their needed scope:
 //   1. Full Error Message
-//   2. No XLA Compiler Error Message: (1), but without the XLA compiler error.
+//   2. No External Error Message: (1), but without the external error.
 //   3. TorchTPU Core Error Message: (2), but without the context prefixes.
 //
 // Example:
@@ -726,41 +744,47 @@ class ErrorFormatChecker {
 
  private:
   static constexpr std::string_view kFullMessageContext = "";
-  static constexpr std::string_view kNoXlaErrorContext =
-      "After removing the XLA compiler error: ";
   static constexpr std::string_view kNoContextPrefixContext =
       "After removing all context prefixes: ";
-  static constexpr std::string_view kNoContextPrefixAndXlaErrorContext =
-      "After removing all context prefixes and the XLA compiler error: ";
+
+  [[nodiscard]] static std::string GetNoExternalErrorContext(
+      const internal::ErrorSentinel& sentinel) {
+    return absl::StrCat("After removing the error from ", sentinel.Source(),
+                        ": ");
+  }
+
+  [[nodiscard]] static std::string GetNoPrefixAndNoExternalErrorContext(
+      const internal::ErrorSentinel& sentinel) {
+    return absl::StrCat(absl::StripSuffix(kNoContextPrefixContext, ": "),
+                        " and the error from ", sentinel.Source(), ": ");
+  }
 
   // Runs all checks on `message`, and records the violations found.
   void CheckMessage(const std::string_view message) {
     // The part of the message that is being checked.
     std::string_view to_check = message;
-    context_ = kFullMessageContext;
+    context_ = std::string(kFullMessageContext);
 
-    // Does this message contain an external (XLA/JAX) error sentinel?
-    bool has_external_error = false;
-    for (const std::string_view sentinel : kExternalErrorSentinels) {
-      if (absl::StrContains(to_check, sentinel)) {
-        has_external_error = true;
-        AppendIfViolation(ValidateExternalSentinelFormat(to_check, sentinel));
-      }
-    }
-    if (has_external_error) {
-      to_check = RemoveExternalError(to_check);
-      context_ = kNoXlaErrorContext;
+    // Does this message contain an external error sentinel (XLA, PyTorch, or
+    // JAX)?
+    const std::optional<SentinelMatch> sentinel_match = FindSentinel(to_check);
+    if (sentinel_match.has_value()) {
+      // Yes. First check that the sentinel is formatted correctly.
+      AppendIfViolation(ValidateSentinelFormat(to_check, *sentinel_match));
+      // Remove the external error sentinel and everything after it.
+      to_check = RemoveExternalError(to_check, *sentinel_match);
+      context_ = GetNoExternalErrorContext(sentinel_match->sentinel);
     }
 
     // StableHLO type names are not allowed anywhere in the TorchTPU part of the
     // message, including the context prefixes. Hence we check them before
-    // removing the context prefixes. (Error messages coming from the OpenXLA
-    // project might contain StableHLO type names, but we don't have control
-    // over it.)
+    // removing the context prefixes. (External error messages from OpenXLA,
+    // PyTorch, or JAX might contain StableHLO type names, and we don't have
+    // control over them.)
     CheckNoStableHloTypeName(to_check);
 
-    // Likewise for the legacy c10::ScalarType names. (Error messages coming
-    // from the OpenXLA project are not under our control.)
+    // Likewise for the legacy c10::ScalarType names. (External error messages
+    // from OpenXLA, PyTorch, or JAX are not under our control.)
     if (!to_check.empty()) {
       AppendIfViolation(ValidateNoLegacyScalarTypeName(to_check));
     }
@@ -771,8 +795,8 @@ class ErrorFormatChecker {
     }
 
     // The dimensionality format applies to the whole TorchTPU part of the
-    // message, including the context prefixes. (The XLA compiler error is not
-    // under our control.)
+    // message, including the context prefixes. (External error messages from
+    // OpenXLA, PyTorch, or JAX are not under our control.)
     if (!to_check.empty()) {
       AppendIfViolation(ValidateDimensionalityFormat(to_check));
     }
@@ -781,8 +805,10 @@ class ErrorFormatChecker {
         RemoveAllContextPrefixes(to_check);
     if (no_context_prefixes != to_check) {
       to_check = no_context_prefixes;
-      context_ = has_external_error ? kNoContextPrefixAndXlaErrorContext
-                                    : kNoContextPrefixContext;
+      context_ =
+          sentinel_match.has_value()
+              ? GetNoPrefixAndNoExternalErrorContext(sentinel_match->sentinel)
+              : std::string(kNoContextPrefixContext);
     }
 
     CheckCoreMessage(to_check);
@@ -817,16 +843,15 @@ class ErrorFormatChecker {
   // Checks the TorchTPU core error message formatting guidelines.
   //
   // Pre-conditions:
-  //   - The XLA compiler error message has been removed.
+  //   - External error messages (XLA compiler, PyTorch, or JAX) have been
+  //     removed.
   //   - Context prefixes ("failed to ...: ") must already be stripped.
   //
   // This function applies TorchTPU error guidelines on the core error message,
   // after removing external errors and context prefixes.
   void CheckCoreMessage(const std::string_view message) {
-    for (const std::string_view sentinel : kExternalErrorSentinels) {
-      ABSL_CHECK(!absl::StrContains(message, sentinel))  // CRASH_OK
-          << kErrorMessageCheckPreconditionViolated;
-    }
+    ABSL_CHECK(!FindSentinel(message).has_value())  // CRASH_OK
+        << kErrorMessageCheckPreconditionViolated;
     ABSL_CHECK(!StartsWithContextPrefix(message))  // CRASH_OK
         << kErrorMessageCheckPreconditionViolated;
     CheckWhitespaceFormat(message);
@@ -892,7 +917,7 @@ class ErrorFormatChecker {
 
   // Describes which part of the error message is being checked. Prepended to
   // the recorded violations.
-  std::string_view context_ = kFullMessageContext;
+  std::string context_ = "(invalid context)";
 
   // The violations found when checking the error message against the
   // guidelines. If empty, the error message conforms to the guidelines.
@@ -901,38 +926,38 @@ class ErrorFormatChecker {
 
 }  // namespace
 
-// Adapts an external error message (e.g., from PyTorch or OpenXLA) to conform
-// to the TorchTPU error message guidelines (go/tt-error-guide).
-//
-// This function applies the following transformations:
-// 1. Trims leading and trailing whitespace.
-// 2. Lowercases the first character of the message (unless it starts with an
-//    allowed starting word like "TorchTPU", "PjRt", or "XLA").
-// 3. Removes trailing period characters.
-std::string AdaptExternalErrorMessage(const std::string_view message) {
-  // Check: trim leading and trailing whitespace.
-  std::string new_message = std::string(absl::StripAsciiWhitespace(message));
+namespace internal {
 
-  if (new_message.empty()) {
-    return new_message;
+std::string_view ErrorSentinel::Source() const {
+  switch (source_) {
+    case ErrorSource::kXla:
+      return "the XLA compiler";
+    case ErrorSource::kPyTorch:
+      return "PyTorch";
+    case ErrorSource::kJax:
+      return "JAX";
   }
-
-  // Check: error messages should start with a lowercase character.
-  // We skip lowercasing if the message starts with specific allowed words.
-  if (!StartsWithAllowedUppercaseWord(new_message) &&
-      absl::ascii_isupper(new_message[0])) {
-    new_message[0] = absl::ascii_tolower(new_message[0]);
-  }
-
-  // Check: error messages should not end with punctuation (like periods).
-  const size_t last_not_period_pos = new_message.find_last_not_of('.');
-  if (last_not_period_pos != std::string::npos &&
-      last_not_period_pos != new_message.size() - 1) {
-    new_message = new_message.substr(0, last_not_period_pos + 1);
-  }
-
-  return new_message;
+  ABSL_LOG(FATAL)  // CRASH_OK
+      << "Invalid ErrorSource: " << static_cast<int>(source_)
+      << ". This is a TorchTPU bug.";
 }
+
+std::string ErrorSentinel::Marker() const {
+  return absl::StrCat(" -- ", Source(), " failed with: ");
+}
+
+std::string ErrorSentinel::GetSourceAndQuotedMarker() const {
+  return absl::StrCat(Source(), " \"", Marker(), "\"");
+}
+
+absl::Status ImportExternalError(absl::Status status) {
+  if (!status.ok() && GetRootOpNamePayload(status).empty()) {
+    return SetRootOpNamePayload(std::move(status), GetRootOpName(std::nullopt));
+  }
+  return status;
+}
+
+}  // namespace internal
 
 bool GetEnableDebugChecks() {
   const auto env_var = GetBooleanEnvOnce<kTorchTpuEnableDebugChecksEnvVar>();
@@ -1036,10 +1061,8 @@ absl::StatusOr<int64_t> SafeWrapDim(int64_t dim, int64_t dim_bound) {
     return at::maybe_wrap_dim(  // MAYBE_WRAP_DIM_OK=implementing SafeWrapDim.
         dim, dim_bound);
   } catch (const c10::Error& e) {
-    return TT_ERROR(  // ERROR_COV_INFEASIBLE=Preconditions at lines 988-1005
-                      // prevent maybe_wrap_dim from throwing.
-               error::kIndexError)
-           << AdaptExternalErrorMessage(e.what_without_backtrace());
+    return WrapPyTorchError(e, error::kIndexError,
+                            /* context= */ "failed to wrap dimension");
   }
 }
 
@@ -1080,25 +1103,50 @@ absl::Status TranslateXlaTensorOomError(absl::Status status,
 namespace {
 
 absl::Status WrapExternalError(const absl::Status& status,
+                               const std::string_view message,
                                const std::string_view context,
-                               const std::string_view sentinel) {
+                               const internal::ErrorSentinel& sentinel) {
   if (status.ok()) {
-    return status;
+    return absl::OkStatus();
   }
 
-  return StatusBuilder(status).SetPrepend() << context << sentinel;
+  StatusBuilder builder(internal::ImportExternalError(status));
+  builder.SetOverride();
+
+  const std::string_view trimmed_message = absl::StripAsciiWhitespace(message);
+
+  if (trimmed_message.empty()) {
+    return std::move(builder) << context << ": " << sentinel.Source()
+                              << " produced no error message";
+  }
+
+  return std::move(builder) << context << sentinel.Marker() << trimmed_message;
 }
 
 }  // namespace
 
 absl::Status WrapXlaError(const absl::Status& status,
                           const std::string_view context) {
-  return WrapExternalError(status, context, kXlaCompilerFailedWith);
+  return WrapExternalError(status, status.message(), context,
+                           internal::ErrorSentinel::kXla);
 }
 
 absl::Status WrapJaxError(const absl::Status& status,
                           const std::string_view context) {
-  return WrapExternalError(status, context, kJaxFailedWith);
+  return WrapExternalError(status, status.message(), context,
+                           internal::ErrorSentinel::kJax);
+}
+
+absl::Status WrapPyTorchError(const c10::Error& error,
+                              const absl::StatusCode error_code,
+                              const std::string_view context) {
+  ABSL_CHECK(error_code != error::kOk)  // CRASH_OK
+      << "WrapPyTorchError() must not be called with error::kOk. This is a "
+         "TorchTPU bug.";
+
+  return WrapExternalError(absl::Status(error_code, ""),
+                           error.what_without_backtrace(), context,
+                           internal::ErrorSentinel::kPyTorch);
 }
 
 namespace {

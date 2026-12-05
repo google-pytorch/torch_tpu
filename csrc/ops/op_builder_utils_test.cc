@@ -51,9 +51,7 @@
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/BuiltinTypeInterfaces.h"
 #include "mlir/IR/BuiltinTypes.h"
-#include "mlir/IR/Diagnostics.h"
 #include "mlir/IR/DialectRegistry.h"
-#include "mlir/IR/Location.h"
 #include "mlir/IR/MLIRContext.h"
 #include "mlir/IR/OwningOpRef.h"
 #include "mlir/IR/Value.h"
@@ -67,7 +65,6 @@
 #include "stablehlo/integrations/cpp/builder/StablehloBuilder.h"
 #include "stablehlo/transforms/StablehloBroadcastLowering.h"
 #include "torch/headeronly/core/ScalarType.h"
-#include "xla/mlir/utils/error_util.h"
 
 namespace torch_tpu {
 namespace {
@@ -75,7 +72,6 @@ namespace {
 using absl_testing::StatusIs;
 using ::testing::AllOf;
 using testing::ElementsAre;
-using testing::EndsWith;
 using testing::HasSubstr;
 using ::testing::Not;
 using ::testing::StartsWith;
@@ -481,6 +477,8 @@ TEST(OpBuilderUtils, InferSize_Broadcastable_Check) {
   ASSERT_FALSE(result.ok());
   EXPECT_EQ(result.status().code(), error::kInvalidArgument);
   EXPECT_THAT(result.status().message(),
+              HasSubstr(internal::ErrorSentinel::kPyTorch.Marker()));
+  EXPECT_THAT(result.status().message(),
               testing::HasSubstr("must match the size of tensor"));
 }
 
@@ -600,26 +598,6 @@ void ExpectRaisedAsC10Error(const absl::Status& status) {
   EXPECT_THROW(TranslateToC10ErrorAndThrow(error), c10::Error);
 }
 
-TEST(ConsumeMlirDiagnostics, NoDiagnostic) {
-  mlir::MLIRContext context;
-  mlir::BaseScopedDiagnosticHandler diag_handler(&context);
-
-  EXPECT_EQ(ConsumeMlirDiagnostics(diag_handler),
-            "no MLIR diagnostic was reported");
-}
-
-TEST(ConsumeMlirDiagnostics, AdaptsDiagnostic) {
-  mlir::MLIRContext context;
-  mlir::BaseScopedDiagnosticHandler diag_handler(&context);
-  mlir::emitError(mlir::UnknownLoc::get(&context), "Something went wrong.");
-
-  const std::string message = ConsumeMlirDiagnostics(diag_handler);
-
-  // The trailing newline and period of the diagnostic are removed.
-  EXPECT_THAT(message, EndsWith("error: Something went wrong"));
-  EXPECT_TRUE(diag_handler.ok());  // The diagnostic was consumed.
-}
-
 TEST(BroadcastIfNeeded, Failure) {
   OpBuilderUtilsBuilder op_builder_utils_builder;
   mlir::MlirBuilder& builder = op_builder_utils_builder.get();
@@ -629,7 +607,9 @@ TEST(BroadcastIfNeeded, Failure) {
   auto result = BroadcastIfNeeded(op, target_shape);
   EXPECT_THAT(result.status(),
               StatusIs(error::kInvalidArgument,
-                       HasSubstr("failed to broadcast tensor: ")));
+                       HasSubstr(absl::StrCat(
+                           "failed to broadcast tensor",
+                           internal::ErrorSentinel::kXla.Marker()))));
   ExpectRaisedAsC10Error(result.status());
 }
 
@@ -979,20 +959,22 @@ TEST(ApplyBroadcastIfNeeded, SpanBoundedAndStaticDimensionsFailure) {
   EXPECT_THAT(
       result.status(),
       StatusIs(error::kInvalidArgument,
-               AllOf(StartsWith("failed to broadcast tensors: "),
-                     Not(HasSubstr("<unknown>:0: error: ")),
+               AllOf(StartsWith("failed to broadcast tensors"),
+                     HasSubstr(internal::ErrorSentinel::kXla.Marker()),
                      HasSubstr("cannot mix bounded and static dimensions"))));
   ExpectRaisedAsC10Error(result.status());
 }
 
-TEST(ApplyBroadcastIfNeeded, FileLineColLocOmitsLocationPrefix) {
+TEST(ApplyBroadcastIfNeeded, FileLineColLocWrapsDiagnostic) {
   OpBuilderUtilsBuilder op_builder_utils_builder;
   mlir::MlirBuilder& builder = op_builder_utils_builder.get();
+  const mlir::Location loc = mlir::FileLineColLoc::get(
+      builder.getOpBuilder().getContext(), "MyModel.py", 12, 4);
   mlir::MlirOp bounded = MakeBoundedTensor(builder);
-  bounded.getValue().getDefiningOp()->setLoc(mlir::FileLineColLoc::get(
-      builder.getOpBuilder().getContext(), "MyModel.py", 12, 4));
+  bounded.getValue().getDefiningOp()->setLoc(loc);
   mlir::MlirOp static_op =
       MakeConstant(builder, 2.0f, builder.getOpBuilder().getF32Type(), {10, 3});
+  static_op.getValue().getDefiningOp()->setLoc(loc);
 
   const absl::StatusOr<std::vector<mlir::MlirOp>> result =
       ApplyBroadcastIfNeeded(std::vector<mlir::MlirOp>{
@@ -1000,8 +982,9 @@ TEST(ApplyBroadcastIfNeeded, FileLineColLocOmitsLocationPrefix) {
   EXPECT_THAT(
       result.status(),
       StatusIs(error::kInvalidArgument,
-               AllOf(StartsWith("failed to broadcast tensors: "),
-                     Not(HasSubstr("MyModel.py")), Not(HasSubstr(": error:")),
+               AllOf(StartsWith("failed to broadcast tensors"),
+                     HasSubstr(internal::ErrorSentinel::kXla.Marker()),
+                     HasSubstr("MyModel.py:12:4: error:"),
                      HasSubstr("cannot mix bounded and static dimensions"))));
   ExpectRaisedAsC10Error(result.status());
 }
@@ -1019,8 +1002,11 @@ TEST(ApplyBroadcastIfNeeded, MultiOperandFailureJoinsShapesWithCommas) {
   EXPECT_THAT(
       result.status(),
       StatusIs(error::kInvalidArgument,
-               "failed to broadcast tensors with shapes [1, 2], [2, 3], and "
-               "[1, 2]: incompatible sizes 2 and 3 at trailing dimension -1"));
+               AllOf(StartsWith("failed to broadcast tensors "
+                                "with shapes [1, 2], [2, 3], and [1, 2]"),
+                     HasSubstr(internal::ErrorSentinel::kXla.Marker()),
+                     HasSubstr("incompatible shapes for broadcasting "
+                               "2 and 3"))));
   ExpectRaisedAsC10Error(result.status());
 }
 
@@ -1034,28 +1020,53 @@ TEST(ApplyBroadcastIfNeeded, DynamicDimensionWithStaticMismatchFormatsDyn) {
       ApplyBroadcastIfNeeded(std::vector<mlir::MlirOp>{bounded_3, bounded_4});
   EXPECT_THAT(
       result.status(),
-      StatusIs(error::kInvalidArgument,
-               "failed to broadcast tensors with shapes [dyn, 3] and [dyn, 4]: "
-               "incompatible sizes 3 and 4 at trailing dimension -1"));
+      StatusIs(
+          error::kInvalidArgument,
+          AllOf(StartsWith("failed to broadcast tensors "
+                           "with shapes [dyn, 3] and [dyn, 4]"),
+                HasSubstr(internal::ErrorSentinel::kXla.Marker()),
+                HasSubstr("incompatible shapes for broadcasting 3 and 4"))));
   ExpectRaisedAsC10Error(result.status());
 }
 
-TEST(ApplyBroadcastIfNeeded,
-     MixedRankMismatchAtNonLastDimensionSkipsShorterTensors) {
+TEST(ApplyBroadcastIfNeeded, UnrankedOperandFailureOmitsShapes) {
   OpBuilderUtilsBuilder op_builder_utils_builder;
-  mlir::MlirBuilder& builder = op_builder_utils_builder.get();
-  const mlir::Type f32 = builder.getOpBuilder().getF32Type();
-  mlir::MlirOp op1 = MakeConstant(builder, 1.0f, f32, {2, 3});
-  mlir::MlirOp op2 = MakeConstant(builder, 2.0f, f32, {3});
-  mlir::MlirOp op3 = MakeConstant(builder, 3.0f, f32, {4, 3});
+  mlir::ModuleBuilder& mb = op_builder_utils_builder.get();
+  mlir::func::FunctionBuilder fb(mb, "main");
+  const mlir::Type f32 = fb.getOpBuilder().getF32Type();
+  mlir::MlirOp unranked =
+      mlir::func::Argument(fb, mlir::UnrankedTensorType::get(f32));
+  mlir::MlirOp ranked = MakeConstant(fb, 1.0f, f32, {2, 3});
 
   const absl::StatusOr<std::vector<mlir::MlirOp>> result =
-      ApplyBroadcastIfNeeded(std::vector<mlir::MlirOp>{op1, op2, op3});
+      ApplyBroadcastIfNeeded(std::vector<mlir::MlirOp>{unranked, ranked});
   EXPECT_THAT(
       result.status(),
       StatusIs(error::kInvalidArgument,
-               "failed to broadcast tensors with shapes [2, 3], [3], and "
-               "[4, 3]: incompatible sizes 2 and 4 at trailing dimension -2"));
+               AllOf(StartsWith("failed to broadcast tensors"),
+                     Not(HasSubstr("with shapes")),
+                     HasSubstr(internal::ErrorSentinel::kXla.Marker()),
+                     HasSubstr("expected ranked tensor type for broadcast"))));
+  ExpectRaisedAsC10Error(result.status());
+}
+
+TEST(ApplyBroadcastIfNeeded, ScalarAndNonScalarFailureListsShapes) {
+  OpBuilderUtilsBuilder op_builder_utils_builder;
+  mlir::MlirBuilder& builder = op_builder_utils_builder.get();
+  const mlir::Type f32 = builder.getOpBuilder().getF32Type();
+  mlir::MlirOp scalar = MakeConstant(builder, 1.0f, f32, {});
+  mlir::MlirOp op1 = MakeConstant(builder, 2.0f, f32, {2, 3});
+  mlir::MlirOp op2 = MakeConstant(builder, 3.0f, f32, {4, 5});
+
+  const absl::StatusOr<std::vector<mlir::MlirOp>> result =
+      ApplyBroadcastIfNeeded(std::vector<mlir::MlirOp>{scalar, op1, op2});
+  EXPECT_THAT(result.status(),
+              StatusIs(error::kInvalidArgument,
+                       AllOf(StartsWith("failed to broadcast tensors "
+                                        "with shapes [], [2, 3], and [4, 5]"),
+                             HasSubstr(internal::ErrorSentinel::kXla.Marker()),
+                             HasSubstr("incompatible shapes for broadcasting "
+                                       "3 and 5"))));
   ExpectRaisedAsC10Error(result.status());
 }
 

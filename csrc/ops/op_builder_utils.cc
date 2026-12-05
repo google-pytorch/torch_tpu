@@ -47,6 +47,7 @@
 #include "csrc/common/dimension_types.h"
 #include "csrc/common/dtype.h"
 #include "csrc/common/error_utils.h"
+#include "csrc/common/mlir_error_utils.h"
 #include "csrc/common/to_string.h"
 #include "csrc/common/utils.h"
 #include "csrc/ops/python_context.h"
@@ -65,7 +66,6 @@
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/BuiltinTypeInterfaces.h"
 #include "mlir/IR/BuiltinTypes.h"
-#include "mlir/IR/Diagnostics.h"
 #include "mlir/IR/Location.h"
 #include "mlir/IR/MLIRContext.h"
 #include "mlir/IR/OperationSupport.h"
@@ -160,58 +160,31 @@ std::complex<T> ToStdComplex(const c10::complex<T>& complex_value) {
                       " tensor with shape ", ToString(GetStaticShape(dims)));
 }
 
-// Returns a formatted error if any trailing dimension has incompatible static
-// sizes across `shapes` (ignoring dynamic and size-1 dimensions), or
-// std::nullopt when no static dimension mismatch is found.
-[[nodiscard]] std::optional<std::string> FindBroadcastMismatch(
-    const absl::Span<const llvm::ArrayRef<int64_t>> shapes,
-    const std::string_view shapes_desc, const size_t max_rank) {
-  for (size_t trailing = 1; trailing <= max_rank; ++trailing) {
-    int64_t expected_size = 1;
-    for (const llvm::ArrayRef<int64_t> shape : shapes) {
-      if (trailing > shape.size()) continue;
-      const int64_t dim_size = shape[shape.size() - trailing];
-      if (mlir::ShapedType::isDynamic(dim_size) || dim_size == 1) continue;
-      if (expected_size == 1) {
-        expected_size = dim_size;
-      } else if (dim_size != expected_size) {
-        return absl::StrCat("failed to broadcast tensors with shapes ",
-                            shapes_desc, ": incompatible sizes ", expected_size,
-                            " and ", dim_size, " at trailing dimension -",
-                            trailing);
-      }
-    }
-  }
-  return std::nullopt;
-}
-
-// Formats a broadcast failure message for `ops`, preferring an explicit static
-// shape mismatch and otherwise falling back to `diag_message`.
+// Formats a broadcast failure context for `ops`, listing operand shapes when
+// all operands are ranked tensors and at least one is non-scalar.
 [[nodiscard]] std::string FormatBroadcastFailure(
-    const absl::Span<const mlir::MlirOp> ops,
-    const std::string_view diag_message) {
-  std::vector<llvm::ArrayRef<int64_t>> shapes;
-  size_t max_rank = 0;
+    const absl::Span<const mlir::MlirOp> ops) {
+  bool has_non_scalar = false;
   for (const mlir::MlirOp& op : ops) {
-    if (const auto ranked_type =
-            mlir::dyn_cast<mlir::RankedTensorType>(op.getType())) {
-      shapes.push_back(ranked_type.getShape());
-      max_rank = std::max(max_rank, ranked_type.getShape().size());
+    const auto ranked_tensor_type =
+        mlir::dyn_cast<mlir::RankedTensorType>(op.getType());
+    if (!ranked_tensor_type) {
+      return "failed to broadcast tensors";
+    }
+    if (!ranked_tensor_type.getShape().empty()) {
+      has_non_scalar = true;
     }
   }
-  if (shapes.size() == ops.size() && max_rank > 0) {
-    const std::string shapes_desc = SequenceToReadableStr(
-        absl::MakeConstSpan(shapes), [](const llvm::ArrayRef<int64_t> shape) {
-          return MlirShapeToString(shape);
-        });
-    if (std::optional<std::string> mismatch =
-            FindBroadcastMismatch(shapes, shapes_desc, max_rank)) {
-      return *std::move(mismatch);
-    }
+  if (!has_non_scalar) {
+    return "failed to broadcast tensors";
   }
+
   return absl::StrCat(
-      "failed to broadcast tensors: ",
-      diag_message.empty() ? "no MLIR diagnostic was reported" : diag_message);
+      "failed to broadcast tensors with shapes ",
+      SequenceToReadableStr(ops, [](const mlir::MlirOp& op) {
+        return MlirShapeToString(
+            mlir::cast<mlir::RankedTensorType>(op.getType()).getShape());
+      }));
 }
 
 // Given a potential filename, extract the filename without extension and path.
@@ -1179,17 +1152,6 @@ absl::StatusOr<stablehlo::Dimensions> InferBroadcastDimensions(
   return result;
 }
 
-std::string ConsumeMlirDiagnostics(
-    mlir::BaseScopedDiagnosticHandler& diag_handler) {
-  // A non-OK status is always UNKNOWN with the diagnostics as its message, so
-  // the status code carries no information.
-  const absl::Status status = diag_handler.ConsumeStatus();
-  if (status.ok()) {
-    return "no MLIR diagnostic was reported";
-  }
-  return AdaptExternalErrorMessage(status.message());
-}
-
 absl::StatusOr<mlir::MlirOp> BroadcastIfNeeded(
     mlir::MlirOp input, absl::Span<const int64_t> shape) {
   ABSL_VLOG(1) << "[BroadcastIfNeeded] input: " << input.ToString()
@@ -1237,7 +1199,8 @@ absl::StatusOr<mlir::MlirOp> BroadcastIfNeeded(
   TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=Callers validate shapes before
                  // BroadcastIfNeeded
       mlir::succeeded(broadcasted_value_or_fail), error::kInvalidArgument)
-      << "failed to broadcast tensor: " << ConsumeMlirDiagnostics(diag_handler);
+      << ConsumeMlirDiagnostics(diag_handler,
+                                /* context= */ "failed to broadcast tensor");
   return mlir::MlirOp(input.getBuilder(), *broadcasted_value_or_fail);
 }
 
@@ -1260,7 +1223,8 @@ absl::StatusOr<mlir::MlirOp> BroadcastIfNeeded(
 
   TT_RET_CHECK(mlir::succeeded(broadcasted_value_or_fail),
                error::kInvalidArgument)
-      << "failed to broadcast tensor: " << ConsumeMlirDiagnostics(diag_handler);
+      << ConsumeMlirDiagnostics(diag_handler,
+                                /* context= */ "failed to broadcast tensor");
   return mlir::MlirOp(input.getBuilder(), *broadcasted_value_or_fail);
 }
 
@@ -1279,24 +1243,14 @@ absl::StatusOr<std::vector<mlir::MlirOp>> ApplyBroadcastIfNeeded(
 
   mlir::SmallVector<mlir::Value> values = llvm::map_to_vector(
       ops, [](const mlir::MlirOp& op) { return op.getValue(); });
-  std::string diag_message;
-  mlir::ScopedDiagnosticHandler diag_handler(
-      values[0].getContext(),
-      [&](mlir::Diagnostic& diag) {  // REF_CAPTURE_OK=called synchronously
-        if (diag.getSeverity() != mlir::DiagnosticSeverity::Error) {
-          return mlir::failure();
-        }
-        if (diag_message.empty()) {
-          diag_message = AdaptExternalErrorMessage(diag.str());
-        }
-        return mlir::success();
-      });
+  mlir::BaseScopedDiagnosticHandler diag_handler(values[0].getContext());
   mlir::MlirOp first_op = ops[0];
   auto broadcasted_values_or_fail = mlir::stablehlo::numpyBroadcastIfNeeded(
       first_op.getBuilder().getOpBuilder(), values);
   TT_RET_CHECK(mlir::succeeded(broadcasted_values_or_fail),
                error::kInvalidArgument)
-      << FormatBroadcastFailure(ops, diag_message);
+      << ConsumeMlirDiagnostics(diag_handler,
+                                /* context= */ FormatBroadcastFailure(ops));
   mlir::SmallVector<mlir::Value> broadcasted_values =
       std::move(*broadcasted_values_or_fail);
   std::vector<mlir::MlirOp> result;

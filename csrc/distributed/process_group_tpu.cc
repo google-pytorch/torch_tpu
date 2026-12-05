@@ -120,12 +120,46 @@
 #include "torch/headeronly/core/ScalarType.h"
 #include "xla/future.h"
 #include "xla/pjrt/pjrt_client.h"
+#include "xla/pjrt/pjrt_common.h"
 #include "xla/runtime/device_id.h"
 #include "xla/shape.h"
 
 namespace torch_tpu {
 
 namespace {
+
+// Converts `e` to an `absl::Status` with `context` and an error code.
+//
+// Special case for timeouts:
+// - Detects "timeout" (case-insensitive) in `e`'s message, ignoring C++
+//   backtrace frames on `c10::Error`.
+// - Uses `error::kDeadlineExceeded` instead of `non_timeout_error_code` and
+//   appends " (timeout)" to `context`.
+absl::Status GetErrorStatusWithContext(
+    const std::exception& e, const absl::StatusCode non_timeout_error_code,
+    const std::string_view context) {
+  const auto* const c10_error = dynamic_cast<const c10::Error*>(&e);
+  const std::string_view raw_msg =
+      c10_error != nullptr ? c10_error->what_without_backtrace() : e.what();
+
+  absl::StatusCode error_code;
+  std::string full_context;
+  if (absl::StrContainsIgnoreCase(raw_msg, "timeout")) {
+    error_code = error::kDeadlineExceeded;
+    full_context = absl::StrCat(context, " (timeout)");
+  } else {
+    error_code = non_timeout_error_code;
+    full_context = std::string(context);
+  }
+
+  if (c10_error != nullptr) {
+    return WrapPyTorchError(*c10_error, error_code, full_context);
+  }
+  return TT_ERROR(  // ERROR_COV_INFEASIBLE=PyTorch stores throw c10::Error;
+                    // only reachable from custom non-c10d stores
+             error_code)
+         << full_context << ": " << raw_msg;
+}
 
 // Waits up to `timeout` for `future` to become ready.
 bool AwaitFutureWithTimeout(const xla::Future<void>& future,
@@ -871,9 +905,9 @@ absl::StatusOr<P2pSendQueue::PeerChannel*> P2pSendQueue::GetOrCreateChannel(
     cloned_store = store_->clone();
     cloned_store->setTimeout(store_->getTimeout());
   } catch (const std::exception& e) {
-    return TT_ERROR(  // ERROR_COV_INFEASIBLE=store clone failure
-               error::kInternal)
-           << "failed to clone store for p2p send: " << e.what();
+    return GetErrorStatusWithContext(
+        e, error::kInternal,
+        /* context= */ "failed to clone store for p2p send");
   }
   auto channel = std::make_unique<PeerChannel>(std::move(cloned_store));
   channel->worker = std::thread(&P2pSendQueue::PeerWorkerLoop, channel.get());
@@ -988,14 +1022,18 @@ void P2pSendQueue::WakeInflightWaiters(absl::Span<const std::string> keys) {
 void P2pSendQueue::ExecuteSendTask(PeerChannel* channel, PendingSend task) {
   std::vector<std::vector<uint8_t>> descriptors;
   std::exception_ptr fetch_error;
-  std::string fetch_error_msg;
   try {
     descriptors = channel->store->multiGet(task.descriptor_keys);
   } catch (const std::exception& e) {
-    fetch_error = std::current_exception();
-    const auto* c10_error = dynamic_cast<const c10::Error*>(&e);
-    fetch_error_msg =
-        c10_error != nullptr ? c10_error->what_without_backtrace() : e.what();
+    // Route through TT_THROW_IF_ERROR so error coverage sees a pass-through
+    // macro here instead of misattributing this location to CancelQueuedTasks.
+    try {
+      TT_THROW_IF_ERROR(GetErrorStatusWithContext(
+          e, error::kUnavailable,
+          /* context= */ "failed to get p2p send descriptors from store"));
+    } catch (const TtError& tt_error) {
+      fetch_error = TtErrorToC10ExceptionPtr(tt_error);
+    }
   }
 
   bool is_shutdown = false;
@@ -1016,15 +1054,7 @@ void P2pSendQueue::ExecuteSendTask(PeerChannel* channel, PendingSend task) {
   }
 
   if (fetch_error) {
-    if (absl::StrContainsIgnoreCase(fetch_error_msg, "timeout")) {
-      std::move(task.on_error)(TtErrorToC10ExceptionPtr(
-          TtError(TT_ERROR(error::kDeadlineExceeded)
-                      << "p2p send timed out waiting for descriptors: "
-                      << fetch_error_msg,
-                  TT_SOURCE_LOCATION)));
-    } else {
-      std::move(task.on_error)(std::move(fetch_error));
-    }
+    std::move(task.on_error)(std::move(fetch_error));
     return;
   }
 
@@ -1337,14 +1367,9 @@ template <typename F>
 auto CallStore(std::string_view op, F&& f) {
   using R = std::invoke_result_t<F>;
   const auto to_status = [op](const std::exception& e) -> absl::Status {
-    // c10::Error::what() appends a C++ backtrace, which doesn't belong in a
-    // TorchTPU error message.
-    const auto* c10_error = dynamic_cast<const c10::Error*>(&e);
-    const std::string message = AdaptExternalErrorMessage(
-        c10_error != nullptr ? c10_error->what_without_backtrace() : e.what());
-    const bool timed_out = absl::StrContainsIgnoreCase(message, "timeout");
-    return TT_ERROR(timed_out ? error::kDeadlineExceeded : error::kUnavailable)
-           << op << ": " << message;
+    return GetErrorStatusWithContext(
+        e, error::kUnavailable,
+        /* context= */ absl::StrCat(op, ": store call failed"));
   };
   if constexpr (std::is_void_v<R>) {
     try {

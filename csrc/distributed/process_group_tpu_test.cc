@@ -36,9 +36,11 @@
 #include "absl/synchronization/mutex.h"
 #include "absl/synchronization/notification.h"
 #include "absl/time/time.h"
+#include "c10/util/Exception.h"
 #include "c10/util/intrusive_ptr.h"
 #include "csrc/common/error_utils.h"
 #include "csrc/distributed/types.h"
+#include "csrc/pjrt/pjrt_state.h"
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
 #include "torch/csrc/distributed/c10d/FileStore.hpp"
@@ -885,6 +887,22 @@ TEST(ProcessGroupTpuTest,
   EXPECT_FALSE(store->check({"key_b"}));
 }
 
+// Waits for `waiter` to fail with a `c10::Error` whose message (excluding
+// stacktrace) equals `expected_message` or starts with it followed by a
+// newline.
+void ExpectWaiterFailsWithC10Error(AsyncSendWaiter& waiter,
+                                   const std::string_view expected_message) {
+  try {
+    waiter.WaitAndThrow();
+    FAIL() << "expected c10::Error";
+  } catch (const c10::Error& e) {
+    EXPECT_THAT(e.what_without_backtrace(),
+                testing::AnyOf(
+                    testing::Eq(expected_message),
+                    testing::StartsWith(absl::StrCat(expected_message, "\n"))));
+  }
+}
+
 TEST(ProcessGroupTpuTest, P2pSendQueueFailsFutureOnStoreTimeout) {
   auto store = c10::make_intrusive<CountingHashStore>();
   store->setTimeout(std::chrono::milliseconds(30));
@@ -900,14 +918,45 @@ TEST(ProcessGroupTpuTest, P2pSendQueueFailsFutureOnStoreTimeout) {
                       })
                   .ok());
 
-  try {
-    waiter->WaitAndThrow();
-    FAIL() << "expected store timeout exception";
-  } catch (const std::exception& e) {
-    EXPECT_THAT(e.what(), testing::HasSubstr(
-                              "p2p send timed out waiting for descriptors"));
-  }
+  ExpectWaiterFailsWithC10Error(
+      *waiter,
+      absl::StrCat("failed to get p2p send descriptors from store (timeout)",
+                   internal::ErrorSentinel::kPyTorch.Marker(), "Wait timeout"));
   EXPECT_EQ(store->check_calls(), 0);
+}
+
+class BacktraceTimeoutStore : public c10d::HashStore {
+ public:
+  c10::intrusive_ptr<c10d::Store> clone() override {
+    return c10::make_intrusive<BacktraceTimeoutStore>();
+  }
+
+  std::vector<std::vector<uint8_t>> multiGet(
+      const std::vector<std::string>& /*keys*/) override {
+    throw  // Simulates a PyTorch store error mentioning timeout in backtrace.
+        c10::Error({"SimulateTimeout", "timeout_store.cc", 1},
+                   "connection reset");
+  }
+};
+
+TEST(ProcessGroupTpuTest, P2pSendQueueIgnoresTimeoutInC10ErrorBacktrace) {
+  auto store = c10::make_intrusive<BacktraceTimeoutStore>();
+  P2pSendQueue queue(store);
+
+  auto waiter = std::make_shared<AsyncSendWaiter>();
+  ASSERT_TRUE(queue
+                  .Enqueue(
+                      /*dst_rank=*/1, {"missing_key"},
+                      [](std::vector<std::vector<uint8_t>>) {},
+                      [waiter](std::exception_ptr eptr) {
+                        waiter->SetError(std::move(eptr));
+                      })
+                  .ok());
+
+  ExpectWaiterFailsWithC10Error(
+      *waiter, absl::StrCat("failed to get p2p send descriptors from store",
+                            internal::ErrorSentinel::kPyTorch.Marker(),
+                            "connection reset"));
 }
 
 TEST(ProcessGroupTpuTest,

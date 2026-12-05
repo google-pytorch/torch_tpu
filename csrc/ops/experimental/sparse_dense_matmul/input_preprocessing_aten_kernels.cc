@@ -39,8 +39,6 @@
 #include "c10/core/ScalarType.h"
 #include "csrc/common/api_error_utils.h"
 #include "csrc/common/error_utils.h"
-#include "csrc/common/status_builder.h"
-#include "csrc/ops/python_context.h"
 #include "torch/library.h"
 
 // JAX input preprocessing library
@@ -249,32 +247,28 @@ TORCH_LIBRARY_FRAGMENT(tpu, m) {
                                                    sample_ids_map);
           sc_output_buffers.lhs_gains.emplace(table_name_str, gains_map);
 
-          const auto preprocess_result = WrapJaxError(
-              sc_preprocessing::PreprocessSparseDenseMatmulInput(
-                  absl::MakeSpan(input_batches),
-                  {{table_name_str,
-                    {sc_preprocessing::FeatureMetadataInStack(
-                        absl::StrCat(table_name_str, "_feature_0"),
-                        /*feature_index=*/0,
-                        static_cast<int>(max_ids_per_partition),
-                        static_cast<int>(max_unique_ids_per_partition),
-                        /*row_offset=*/0,
-                        /*col_offset=*/0,
-                        /*col_shift=*/0, batch_size,
-                        suggested_coo_buffer_size > 0
-                            ? std::make_optional(
-                                  static_cast<int>(suggested_coo_buffer_size))
-                            : std::nullopt,
-                        sc_preprocessing::GetRowCombiner(combiner),
-                        max_col_id)}}},
-                  sc_options, &sc_output_buffers),
-              "failed to preprocess sparse-dense matmul inputs");
-          if (!preprocess_result.ok()) {
-            TT_THROW_TT_ERROR_(
-                internal::SetRootOpNamePayload(preprocess_result.status(),
-                                               GetRootOpName(std::nullopt)),
-                TT_SOURCE_LOCATION);
-          }
+          TT_ASSIGN_OR_THROW(
+              const auto preprocess_result,
+              WrapJaxError(
+                  sc_preprocessing::PreprocessSparseDenseMatmulInput(
+                      absl::MakeSpan(input_batches),
+                      {{table_name_str,
+                        {sc_preprocessing::FeatureMetadataInStack(
+                            absl::StrCat(table_name_str, "_feature_0"),
+                            /*feature_index=*/0,
+                            static_cast<int>(max_ids_per_partition),
+                            static_cast<int>(max_unique_ids_per_partition),
+                            /*row_offset=*/0,
+                            /*col_offset=*/0,
+                            /*col_shift=*/0, batch_size,
+                            suggested_coo_buffer_size > 0
+                                ? std::make_optional(static_cast<int>(
+                                      suggested_coo_buffer_size))
+                                : std::nullopt,
+                            sc_preprocessing::GetRowCombiner(combiner),
+                            max_col_id)}}},
+                      sc_options, &sc_output_buffers),
+                  "failed to preprocess sparse-dense matmul inputs"));
 
           c10::Dict<std::string, at::Tensor> outputs;
           outputs.insert("row_pointers", row_pointers);
@@ -282,7 +276,7 @@ TORCH_LIBRARY_FRAGMENT(tpu, m) {
           outputs.insert("sample_ids", sample_ids);
           outputs.insert("gains", gains);
 
-          const auto& stats = preprocess_result->stats;
+          const auto& stats = preprocess_result.stats;
           auto insert_vector_stat = [&]  // REF_CAPTURE_OK=called locally
               (std::string_view key, const auto& map) {
                 if (auto it = map.find(table_name_str); it != map.end()) {

@@ -1486,8 +1486,9 @@ _COLLECTOR_ERROR: Final[str] = (
     rf" {_PG_WORLD_SIZE - 1}/{_PG_WORLD_SIZE} peer keys filled from"
     rf" {_PG_WORLD_SIZE - 1} arrived nodes; missing keys"
     rf" \[world_topo:{_ABSENT_RANK}\]: world_store wait"
-    rf" nlag:world_topo:0:{_PG_WORLD_SIZE}:node:{_ABSENT_RANK}: wait timeout"
-    r" after \d+ms, keys: \S+"
+    rf" nlag:world_topo:0:{_PG_WORLD_SIZE}:node:{_ABSENT_RANK}: store call"
+    r" failed \(timeout\) -- PyTorch failed with: wait timeout after \d+ms,"
+    r" keys: \S+"
 )
 
 
@@ -1550,8 +1551,9 @@ def run_missing_rank_and_local_rank_out_of_range() -> None:
     elif rank == _EARLY_TIMEOUT_RANK:
       timeout = _EARLY_TIMEOUT
       expected_pattern = (
-          rf"world_store get nlag:world_topo:0:{_PG_WORLD_SIZE}:table: wait"
-          r" timeout after \d+ms, keys: \S+"
+          rf"world_store get nlag:world_topo:0:{_PG_WORLD_SIZE}:table: store"
+          r" call failed \(timeout\) -- PyTorch failed with: wait timeout"
+          r" after \d+ms, keys: \S+"
       )
     else:
       timeout = _LONG_TIMEOUT
@@ -1774,7 +1776,9 @@ def run_p2p_send_timeout() -> None:
     t = torch.ones((4,), dtype=torch.float32, device="tpu")
     work = dist.isend(t, dst=1, tag=0)
     expected_msg = re.compile(
-        r"p2p send timed out waiting for descriptors:.*", re.DOTALL
+        r"failed to get p2p send descriptors from store \(timeout\) --"
+        r" PyTorch failed with: .*",
+        re.DOTALL,
     )
     with et.assert_raises_message(RuntimeError, tpu=expected_msg):
       work.wait()
