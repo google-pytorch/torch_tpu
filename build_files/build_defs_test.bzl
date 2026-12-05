@@ -17,13 +17,25 @@
 load("@rules_testing//lib:analysis_test.bzl", "analysis_test")
 load("@rules_testing//lib:test_suite.bzl", "test_suite")
 load(
+    "//build_files:accelerator_specification.bzl",
+    # go/keep-sorted start
+    "ANY_TPU",
+    "SPARSECORE_TPUS",
+    "run_on_config",
+    "tpu_config",
+    "tpus",
+    # go/keep-sorted end
+)
+load(
     "//build_files:build_defs.bzl",
     # go/keep-sorted start
     "check_and_adjust_test_tags_for_testing",
+    "check_compatible_accelerators_tags_for_testing",
     "clamp_shard_count_for_testing",
     "get_tpu_version_for_testing",
     "is_backend_dep_for_testing",
     "is_oss",
+    "runs_in_ci_for_testing",
     "torch_tpu_cc_test",
     "torch_tpu_py_test",
     "tpu_gen",
@@ -1046,6 +1058,22 @@ def _test_build_test_excludes_tpu_resources_tag(env):
     env.expect.that_bool(result.create_build_test).equals(True)
     env.expect.that_collection(result.build_test_tags).contains_exactly(["custom_tag"])
 
+def _test_build_test_excludes_tpu_scheduling_tags(env):
+    """Tests that a build_test doesn't inherit the fails-on-tpu-* and ok-to-wait-* tags of its test."""
+    tags = [
+        "custom_tag",
+        "fails-on-tpu-v7",
+        "ok-to-wait-for-v7x-in-presubmit",
+        "requires-tpu-v5lite",
+    ]
+    result = check_and_adjust_test_tags_for_testing(
+        is_oss = False,
+        nopresubmit = "reason",
+        tags = tags,
+    )
+    env.expect.that_bool(result.create_build_test).equals(True)
+    env.expect.that_collection(result.build_test_tags).contains_exactly(["custom_tag"])
+
 # --- OSS RBE routing tests ---
 
 _V5_RBE_TAGS = ["requires-tpu"]
@@ -1476,6 +1504,400 @@ def _test_rbe_macro_exec_properties(name):
         attrs = attrs,
     )
 
+# --- compatible_accelerators / run_on tag-mapping tests ---
+
+def _test_check_compatible_accelerators_tags_rejects_tpu_and_scheduling_tags(env):
+    """Verifies hand-written TPU hardware and scheduling tags are rejected alongside compatible_accelerators."""
+    for bad_tag in [
+        "requires-tpu-v5lite",
+        "requires-tpu-v5lite:8",
+        "fails-on-tpu-v7",
+        "presubmit-v7",
+        "ok-to-wait-for-v7x-in-presubmit",
+    ]:
+        env.expect.where(tag = bad_tag).that_bool(
+            check_compatible_accelerators_tags_for_testing([bad_tag]) != None,
+        ).equals(True)
+
+    env.expect.that_bool(
+        check_compatible_accelerators_tags_for_testing([
+            "exclusive",
+            "nofastbuild",
+            "requires-mem:16g",
+            "requires-net:external",
+        ]) == None,
+    ).equals(True)
+
+def _test_runs_in_ci_helper(env):
+    """Verifies notap keeps a test out of both CIs, and nobuild, notest_oss and nobuild_oss out of OSS only."""
+
+    # Arguments: is_oss, nobuild, notap, notest_oss, nobuild_oss.
+    env.expect.that_bool(runs_in_ci_for_testing(True, None, None, False, False)).equals(True)
+    env.expect.that_bool(runs_in_ci_for_testing(True, "reason", None, False, False)).equals(False)
+    env.expect.that_bool(runs_in_ci_for_testing(True, None, "reason", False, False)).equals(False)
+    env.expect.that_bool(runs_in_ci_for_testing(True, None, None, True, False)).equals(False)
+    env.expect.that_bool(runs_in_ci_for_testing(True, None, None, False, True)).equals(False)
+
+    env.expect.that_bool(runs_in_ci_for_testing(False, None, None, False, False)).equals(True)
+    env.expect.that_bool(runs_in_ci_for_testing(False, "reason", None, False, False)).equals(True)
+    env.expect.that_bool(runs_in_ci_for_testing(False, None, "reason", False, False)).equals(False)
+    env.expect.that_bool(runs_in_ci_for_testing(False, None, None, True, False)).equals(True)
+    env.expect.that_bool(runs_in_ci_for_testing(False, None, None, False, True)).equals(True)
+
+# Tags that skip a workflow or local runs. The target placement tests check only these, so that
+# tags that other code adds don't break them.
+_WORKFLOW_SKIP_TAGS = (
+    "manual",
+    "nonightly",
+    "nopresubmit",
+    "notap",  # NOTAP_OK=Tag that the target placement tests check
+    "notest",
+)
+
+def _workflow_skip_tags(tags):
+    """Returns the tags in `tags` that skip a workflow or local runs."""
+    return [tag for tag in tags if tag in _WORKFLOW_SKIP_TAGS]
+
+def _target_placement(model, presubmit, postsubmit, nightly):
+    """Returns a target placement like the ones that `get_target_placements()` returns."""
+    return struct(
+        model = model,
+        hardware_tag = "requires-tpu-v5lite",
+        tags = ("requires-tpu-v5lite",),
+        presubmit = presubmit,
+        postsubmit = postsubmit,
+        nightly = nightly,
+    )
+
+def _test_internal_target_placement_without_presubmit(env):
+    """Verifies a target placement that skips presubmit is tagged `nopresubmit` internally."""
+    tags = ["requires-tpu-v5lite"]
+
+    result = check_and_adjust_test_tags_for_testing(
+        is_oss = False,
+        tags = tags,
+        target_placement = _target_placement("v5e", presubmit = False, postsubmit = True, nightly = True),
+    )
+
+    env.expect.that_collection(_workflow_skip_tags(tags)).contains_exactly(["manual", "nopresubmit"])
+    env.expect.that_bool(result.create_build_test).equals(True)
+
+def _test_internal_target_placement_without_presubmit_under_notap(env):
+    """Verifies a target placement that skips presubmit gets its tag next to the `notap` tags."""
+    tags = ["requires-tpu-v5lite"]
+
+    check_and_adjust_test_tags_for_testing(
+        is_oss = False,
+        notap = "Not ready for TAP.",
+        tags = tags,
+        target_placement = _target_placement("v5e", presubmit = False, postsubmit = True, nightly = True),
+    )
+
+    env.expect.that_collection(_workflow_skip_tags(tags)).contains_exactly([
+        "manual",
+        "nopresubmit",
+        "notap",  # NOTAP_OK=Testing notap coexistence
+        "notest",
+    ])
+
+def _test_oss_target_placement_without_presubmit_and_nopresubmit(env):
+    """Verifies the `nopresubmit` parameter still makes an OSS target "manual" when `run_on` skips presubmit too."""
+    tags = ["requires-tpu-v5lite"]
+
+    check_and_adjust_test_tags_for_testing(
+        is_oss = True,
+        nopresubmit = "Too slow for presubmit.",
+        tags = tags,
+        target_placement = _target_placement("v5e", presubmit = False, postsubmit = True, nightly = True),
+    )
+
+    env.expect.that_collection(_workflow_skip_tags(tags)).contains_exactly(["manual", "nopresubmit"])
+
+def _test_oss_target_placement_without_presubmit(env):
+    """Verifies an OSS target that only skips presubmit stays in postsubmit: no "manual" tag."""
+    tags = ["requires-tpu-v5lite"]
+
+    result = check_and_adjust_test_tags_for_testing(
+        is_oss = True,
+        tags = tags,
+        target_placement = _target_placement("v5e", presubmit = False, postsubmit = True, nightly = True),
+    )
+
+    env.expect.that_collection(_workflow_skip_tags(tags)).contains_exactly(["nopresubmit"])
+    env.expect.that_collection(tags).contains("presubmit-v5")
+    env.expect.that_bool(result.create_build_test).equals(True)
+    env.expect.that_str(result.tpu_generation).equals("v5")
+
+def _test_oss_target_placement_nightly_only(env):
+    """Verifies an OSS target that skips presubmit and postsubmit is "manual", like `nopresubmit`."""
+    tags = ["requires-tpu-v5lite"]
+
+    result = check_and_adjust_test_tags_for_testing(
+        is_oss = True,
+        tags = tags,
+        target_placement = _target_placement("v5e", presubmit = False, postsubmit = False, nightly = True),
+    )
+
+    env.expect.that_collection(_workflow_skip_tags(tags)).contains_exactly(["manual", "nopresubmit"])
+    env.expect.that_bool(result.create_build_test).equals(False)
+
+def _test_oss_target_placement_without_nightly(env):
+    """Verifies an OSS target that skips nightly is tagged like `nonightly_oss`."""
+    tags = ["requires-tpu-v5lite"]
+
+    result = check_and_adjust_test_tags_for_testing(
+        is_oss = True,
+        tags = tags,
+        target_placement = _target_placement("v5e", presubmit = True, postsubmit = True, nightly = False),
+    )
+
+    env.expect.that_collection(_workflow_skip_tags(tags)).contains_exactly(["nonightly"])
+    env.expect.that_bool(result.create_build_test).equals(True)
+
+def _test_internal_target_placement_ignores_nightly(env):
+    """Verifies the nightly field of a target placement adds no tag internally."""
+    tags = ["requires-tpu-v5lite"]
+
+    check_and_adjust_test_tags_for_testing(
+        is_oss = False,
+        tags = tags,
+        target_placement = _target_placement("v5e", presubmit = True, postsubmit = True, nightly = False),
+    )
+
+    env.expect.that_collection(_workflow_skip_tags(tags)).contains_exactly([])
+
+def _test_compatible_accelerators_single_target_mapping_impl(env, targets):
+    """Verifies compatible_accelerators creates single <name> py_test and cc_test targets."""
+    py_default = targets.py_default[_TagsInfo]
+    py_sparse = targets.py_sparse[_TagsInfo]
+    py_explicit_v7 = targets.py_explicit_v7[_TagsInfo]
+    py_multichip = targets.py_multichip[_TagsInfo]
+    cc_default = targets.cc_default[_TagsInfo]
+    cc_v5p_notest_oss = targets.cc_v5p_notest_oss[_TagsInfo]
+
+    env.expect.that_collection(py_default.tags).contains_at_least(["custom_tag", "requires-tpu-v5lite"])
+    env.expect.that_collection(cc_default.tags).contains("requires-tpu-v5lite")
+    env.expect.that_collection(cc_v5p_notest_oss.tags).contains("requires-tpu-v5p")
+
+    if is_oss():
+        env.expect.that_collection(py_default.tags).contains_at_least([
+            "fails-on-tpu-v7",
+            "presubmit-v5",
+            "requires-tpu",
+        ])
+        env.expect.that_dict(py_default.exec_properties).contains_exactly(_V5_RBE_EXEC_PROPERTIES)
+
+        env.expect.that_collection(py_sparse.tags).contains_at_least([
+            "fails-on-tpu-v5",
+            "presubmit-v7",
+            "requires-tpu-v7x",
+            "requires-tpu",
+        ])
+
+        env.expect.that_collection(py_explicit_v7.tags).contains_at_least([
+            "presubmit-v7",
+            "requires-tpu-v7x",
+            "requires-tpu",
+        ])
+
+        env.expect.that_collection(py_multichip.tags).contains_at_least([
+            "presubmit-v5",
+            "requires-tpu",
+            "requires-tpu-v5lite:4",
+        ])
+        env.expect.that_str(py_multichip.env.get("TORCH_TPU_EXCLUSIVE_TEST")).equals("1")
+        env.expect.that_int(py_multichip.shard_count).equals(1)
+
+        env.expect.that_str(cc_default.rule_kind).equals("sh_test")
+        env.expect.that_collection(cc_default.tags).contains_at_least([
+            "fails-on-tpu-v7",
+            "presubmit-v5",
+            "requires-tpu",
+        ])
+        env.expect.that_dict(cc_default.exec_properties).contains_exactly(_V5_RBE_EXEC_PROPERTIES)
+
+        env.expect.that_collection(cc_v5p_notest_oss.tags).contains("notest")
+    else:
+        env.expect.that_collection(py_default.tags).not_contains("fails-on-tpu-v7")
+        env.expect.that_collection(py_sparse.tags).contains("requires-tpu-v5p")
+        env.expect.that_collection(py_explicit_v7.tags).contains_at_least([
+            "ok-to-wait-for-v7x-in-presubmit",
+            "requires-tpu-v7x",
+        ])
+        env.expect.that_collection(py_multichip.tags).contains("requires-tpu-v5lite:8")
+        env.expect.that_collection(py_multichip.tags).not_contains("exclusive")
+        env.expect.that_int(py_multichip.shard_count).equals(8)
+        env.expect.that_str(cc_default.rule_kind).equals("cc_test")
+
+def _test_compatible_accelerators_single_target_mapping(name):
+    common_py = {
+        "srcs": ["build_defs_test.py"],
+        "main": "build_defs_test.py",
+        "is_wheel_test": True,
+        "nobuild": "Analysis test subject",
+        "nolocal": "Analysis test subject",
+    }
+    torch_tpu_py_test(
+        name = name + "_py_default",
+        compatible_accelerators = tpus(exclude = ["v7"]),
+        tags = ["custom_tag", "nofastbuild", "noopt"],
+        **common_py
+    )
+    torch_tpu_py_test(
+        name = name + "_py_sparse",
+        compatible_accelerators = SPARSECORE_TPUS,
+        tags = ["nofastbuild", "noopt"],
+        **common_py
+    )
+    torch_tpu_py_test(
+        name = name + "_py_explicit_v7",
+        compatible_accelerators = tpus(),
+        run_on = run_on_config(
+            reason = "Explicitly test v7 in presubmit",
+            presubmit = [tpu_config("v7")],
+            # Make sure only one target is created.
+            postsubmit = ANY_TPU,
+            nightly = [],
+        ),
+        tags = ["nofastbuild", "noopt"],
+        **common_py
+    )
+    torch_tpu_py_test(
+        name = name + "_py_multichip",
+        compatible_accelerators = tpus(min_chips = 4),
+        shard_count = 8,
+        tags = ["nofastbuild", "noopt"],
+        **common_py
+    )
+    torch_tpu_cc_test(
+        name = name + "_cc_default",
+        srcs = [],
+        compatible_accelerators = tpus(exclude = ["v7"]),
+        tags = ["nofastbuild", "noopt"],
+        nobuild = "Analysis test subject",
+        nolocal = "Analysis test subject",
+    )
+    torch_tpu_cc_test(
+        name = name + "_cc_v5p_notest_oss",
+        srcs = [],
+        compatible_accelerators = tpus(only = ["v5p"]),
+        notest_oss = True,  # NOTEST_OSS_OK=Analysis test subject for v5p-only compatibility
+        tags = ["nofastbuild", "noopt"],
+        nobuild = "Analysis test subject",
+        nolocal = "Analysis test subject",
+    )
+
+    target_names = [
+        "py_default",
+        "py_sparse",
+        "py_explicit_v7",
+        "py_multichip",
+        "cc_default",
+        "cc_v5p_notest_oss",
+    ]
+    config_settings = {}
+    if is_oss():
+        config_settings = {
+            str(Label("//:_rbe_test_execution")): False,
+            _rbe_region_flag(): DEFAULT_RBE_REGION,
+        }
+    analysis_test(
+        name = name,
+        impl = _test_compatible_accelerators_single_target_mapping_impl,
+        targets = {k: name + "_" + k for k in target_names},
+        config_settings = config_settings,
+        extra_target_under_test_aspects = [tags_aspect],
+    )
+
+def _test_compatible_accelerators_multi_model_and_empty_workflows_impl(env, targets):
+    """Verifies one target per listed TPU model, empty workflows, and `notap` overriding `run_on`."""
+    per_tpu_v5_tags = env.expect.that_target(targets.per_tpu_v5).tags()
+    per_tpu_v6_tags = env.expect.that_target(targets.per_tpu_v6).tags()
+    skip_pre_tags = env.expect.that_target(targets.skip_pre).tags()
+    notap_tags = env.expect.that_target(targets.with_notap).tags()
+
+    per_tpu_v5_tags.contains_at_least([
+        "fails-on-tpu-v6",
+        "fails-on-tpu-v7",
+        "requires-tpu-v5lite",
+    ])
+    per_tpu_v5_tags.not_contains("nopresubmit")
+
+    per_tpu_v6_tags.contains_at_least([
+        "fails-on-tpu-v5",
+        "fails-on-tpu-v7",
+        "nopresubmit",
+        "requires-tpu-v6e",
+    ])
+
+    skip_pre_tags.contains("nopresubmit")
+    if is_oss():
+        skip_pre_tags.contains("nonightly")
+
+    notap_tags.contains("notap")  # NOTAP_OK=Testing notap coexistence
+
+def _test_compatible_accelerators_multi_model_and_empty_workflows(name):
+    per_tpu_base = name + "_per_tpu"
+
+    # Leaves out `main`, so these targets only pass analysis if the macro sets a default `main`
+    # for targets with a TPU suffix.
+    torch_tpu_py_test(
+        name = per_tpu_base,
+        srcs = ["build_defs_test.py"],
+        is_wheel_test = True,
+        compatible_accelerators = tpus(only = ["v5e", "v6e"]),
+        run_on = run_on_config(
+            reason = "Cover v5e and v6e, nightly on v5e",
+            postsubmit = [tpu_config("v5e"), tpu_config("v6e")],
+            nightly = [tpu_config("v5e")],
+        ),
+        tags = ["nofastbuild", "noopt"],
+        nobuild = "Analysis test subject",
+        nolocal = "Analysis test subject",
+    )
+    torch_tpu_py_test(
+        name = name + "_skip_pre",
+        srcs = ["build_defs_test.py"],
+        main = "build_defs_test.py",
+        is_wheel_test = True,
+        compatible_accelerators = tpus(),
+        run_on = run_on_config(
+            reason = "Skip presubmit and nightly",
+            presubmit = [],
+            # Make sure only one target is created.
+            postsubmit = ANY_TPU,
+            nightly = [],
+        ),
+        tags = ["nofastbuild", "noopt"],
+        nobuild = "Analysis test subject",
+        nolocal = "Analysis test subject",
+    )
+    torch_tpu_py_test(
+        name = name + "_with_notap",
+        srcs = ["build_defs_test.py"],
+        main = "build_defs_test.py",
+        is_wheel_test = True,
+        compatible_accelerators = tpus(since = "v7"),
+        run_on = run_on_config(
+            reason = "Postsubmit only",
+            presubmit = [],
+            postsubmit = [],
+            nightly = [tpu_config("v7")],
+        ),
+        nobuild = "Analysis test subject",
+        notap = "Analysis test subject",
+    )
+    analysis_test(
+        name = name,
+        impl = _test_compatible_accelerators_multi_model_and_empty_workflows_impl,
+        targets = {
+            "per_tpu_v5": per_tpu_base + "_" + get_tpu_version_for_testing("requires-tpu-v5lite"),
+            "per_tpu_v6": per_tpu_base + "_" + get_tpu_version_for_testing("requires-tpu-v6e"),
+            "skip_pre": name + "_skip_pre",
+            "with_notap": name + "_with_notap",
+        },
+    )
+
 def build_defs_test_suite(name):
     """Creates a test suite for build_defs.bzl, which will run all tests in this file.
 
@@ -1486,6 +1908,8 @@ def build_defs_test_suite(name):
         name = name + "_rules_testing",
         tests = [
             # go/keep-sorted start
+            _test_compatible_accelerators_multi_model_and_empty_workflows,
+            _test_compatible_accelerators_single_target_mapping,
             _test_macro_tags,
             _test_py_test_exclusive_env,
             _test_py_test_multi_tpu_targets,
@@ -1504,7 +1928,9 @@ def build_defs_test_suite(name):
             _test_build_test_excludes_cpu_tags,
             _test_build_test_excludes_exclusive_tag,
             _test_build_test_excludes_tpu_resources_tag,
+            _test_build_test_excludes_tpu_scheduling_tags,
             _test_build_test_excludes_tpu_tags,
+            _test_check_compatible_accelerators_tags_rejects_tpu_and_scheduling_tags,
             _test_cuda_build_test,
             _test_cuda_nopresubmit,
             _test_get_tpu_version,
@@ -1517,6 +1943,9 @@ def build_defs_test_suite(name):
             _test_internal_nopresubmit_oss,
             _test_internal_notap_nobuild,
             _test_internal_notest_oss,
+            _test_internal_target_placement_ignores_nightly,
+            _test_internal_target_placement_without_presubmit,
+            _test_internal_target_placement_without_presubmit_under_notap,
             _test_is_backend_dep,
             _test_nobuild,
             _test_nolocal,
@@ -1539,6 +1968,10 @@ def build_defs_test_suite(name):
             _test_oss_presubmit_tpu_generation_implicit_default_v5,
             _test_oss_presubmit_tpu_generation_implicit_v6,
             _test_oss_rbe_pooled_tpu_test_drops_exclusive_tags,
+            _test_oss_target_placement_nightly_only,
+            _test_oss_target_placement_without_nightly,
+            _test_oss_target_placement_without_presubmit,
+            _test_oss_target_placement_without_presubmit_and_nopresubmit,
             _test_oss_tpu_resources_tag,
             _test_pool_table_errors,
             _test_rbe_internal_test_gets_nothing,
@@ -1548,6 +1981,7 @@ def build_defs_test_suite(name):
             _test_rbe_shard_count_capped_per_pool,
             _test_rbe_test_without_pool_gets_nothing,
             _test_rbe_unknown_region_gets_nothing,
+            _test_runs_in_ci_helper,
             _test_shard_count_clamping,
             _test_tpu_resources_tag_only_on_oss_tpu_tests,
             _test_tpu_tags,

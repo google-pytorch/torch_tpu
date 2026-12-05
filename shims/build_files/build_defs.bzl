@@ -14,8 +14,32 @@
 
 """Shim for build_defs."""
 
+load("//build_files:accelerator_specification.bzl", "run_on_config")
+load(
+    "//build_files:accelerator_specification_internal.bzl",
+    "OSS_TPU_MODELS",
+    "runner_dispatch_target_placements",
+)
+
 def add_internal_filesystem_dependencies():
     return []
+
+def get_target_placements(compatible_accelerators, run_on):
+    """Returns the target placements that OSS CI needs for a test's accelerator specification.
+
+    Each TPU model has a CI runner that picks its tests by tag, so one target covers all the TPU
+    models of a test.
+
+    Args:
+      compatible_accelerators: Struct created by `tpus()`.
+      run_on: Struct created by `run_on_config()`, or None for the OSS default.
+
+    Returns:
+      A `(target_placements, error)` tuple; see `runner_dispatch_target_placements`.
+    """
+    if run_on == None:
+        run_on = run_on_config()
+    return runner_dispatch_target_placements(compatible_accelerators, run_on, OSS_TPU_MODELS.values())
 
 def process_accelerator_tags(tags):
     """process_accelerator_tags shim.
