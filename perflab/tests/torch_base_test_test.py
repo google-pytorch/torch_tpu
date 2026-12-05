@@ -14,13 +14,17 @@
 
 """Tests for perflab/torch_base_test.py."""
 
+from collections.abc import Callable
+import gc
 import os
 from typing import Sequence
 import unittest
 from unittest import mock
+import weakref
 
 from absl.testing import absltest
 from absl.testing import flagsaver
+from absl.testing import parameterized
 import torch
 from torch import nn
 from perflab import common
@@ -39,6 +43,12 @@ from tests import seed_test_utils
 
 # Registers the steppers that `make_run_step` resolves.
 discovery_lib.import_submodules(steps)
+
+# Captured once at import time before any test calls `reset_state()`, so
+# `setUp` restores the unpatched PyTorch function between tests.
+_ORIG_CREATE_RESOLUTION_CALLBACK = (
+    torch._jit_internal.createResolutionCallbackFromFrame
+)
 
 _IN_FEATURES = 4
 _OUT_FEATURES = 3
@@ -181,6 +191,13 @@ class RunCaseTest(seed_test_utils.RepeatableTest):
   def setUp(self):
     super().setUp()
     self.enter_context(
+        mock.patch.object(
+            torch._jit_internal,
+            "createResolutionCallbackFromFrame",
+            _ORIG_CREATE_RESOLUTION_CALLBACK,
+        )
+    )
+    self.enter_context(
         flagsaver.flagsaver(
             (flags_lib.RUN_IN_SUBPROCESS, False),
             (flags_lib.SKIP_BEHAVIOR, "skip"),
@@ -267,6 +284,244 @@ class RunCaseTest(seed_test_utils.RepeatableTest):
     result = self._run("test_benchmark_imports")
 
     self.assertTrue(result.wasSuccessful())
+
+
+class ResetStateTest(seed_test_utils.RepeatableTest):
+
+  def setUp(self):
+    super().setUp()
+    self.enter_context(
+        mock.patch.object(
+            torch._jit_internal,
+            "createResolutionCallbackFromFrame",
+            _ORIG_CREATE_RESOLUTION_CALLBACK,
+        )
+    )
+    self.enter_context(mock.patch.dict(os.environ, {}, clear=False))
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="eager_default", run_mode=common.RunMode.EAGER_DEFAULT
+      ),
+      dict(testcase_name="compiled", run_mode=common.RunMode.COMPILED),
+  )
+  def test_cuda_reset_clears_dynamo_gc_and_allocator_in_order(
+      self, run_mode: common.RunMode
+  ):
+    events: list[object] = []
+    self.enter_context(
+        mock.patch.object(
+            torch._dynamo,
+            "reset",
+            autospec=True,
+            side_effect=lambda: events.append("dynamo_reset"),
+        )
+    )
+    self.enter_context(
+        mock.patch.object(
+            gc,
+            "collect",
+            autospec=True,
+            side_effect=lambda: events.append("gc_collect"),
+        )
+    )
+    self.enter_context(
+        mock.patch.object(
+            torch.cuda,
+            "is_initialized",
+            autospec=True,
+            return_value=True,
+        )
+    )
+    self.enter_context(
+        mock.patch.object(
+            torch.cuda,
+            "synchronize",
+            autospec=True,
+            side_effect=lambda dev=None: events.append(("synchronize", dev)),
+        )
+    )
+    self.enter_context(
+        mock.patch.object(
+            torch.cuda,
+            "empty_cache",
+            autospec=True,
+            side_effect=lambda: events.append("empty_cache"),
+        )
+    )
+    self.enter_context(
+        mock.patch.object(
+            torch.cuda,
+            "reset_peak_memory_stats",
+            autospec=True,
+            side_effect=lambda dev=None: events.append(
+                ("reset_peak_memory_stats", dev)
+            ),
+        )
+    )
+    target = target_lib.make_target(target_lib.Platform.B200_1)
+    device = torch.device("cuda")
+
+    torch_base_test.reset_state(target, device, run_mode)
+
+    self.assertEqual(
+        events,
+        [
+            "dynamo_reset",
+            "gc_collect",
+            ("synchronize", device),
+            "empty_cache",
+            ("reset_peak_memory_stats", device),
+        ],
+    )
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="before_cuda_init",
+          device_type="cuda",
+          cuda_initialized=False,
+      ),
+      dict(
+          testcase_name="cpu_device",
+          device_type="cpu",
+          cuda_initialized=True,
+      ),
+  )
+  def test_cuda_target_skips_cuda_runtime_calls_when_uninitialized_or_cpu(
+      self, device_type: str, cuda_initialized: bool
+  ):
+    mock_dynamo_reset = self.enter_context(
+        mock.patch.object(torch._dynamo, "reset", autospec=True)
+    )
+    mock_gc = self.enter_context(
+        mock.patch.object(gc, "collect", autospec=True)
+    )
+    self.enter_context(
+        mock.patch.object(
+            torch.cuda,
+            "is_initialized",
+            autospec=True,
+            return_value=cuda_initialized,
+        )
+    )
+    mock_sync = self.enter_context(
+        mock.patch.object(torch.cuda, "synchronize", autospec=True)
+    )
+    mock_empty = self.enter_context(
+        mock.patch.object(torch.cuda, "empty_cache", autospec=True)
+    )
+    mock_reset_peak = self.enter_context(
+        mock.patch.object(torch.cuda, "reset_peak_memory_stats", autospec=True)
+    )
+    target = target_lib.make_target(target_lib.Platform.B200_1)
+
+    torch_base_test.reset_state(
+        target, torch.device(device_type), common.RunMode.EAGER_DEFAULT
+    )
+
+    mock_dynamo_reset.assert_called_once_with()
+    mock_gc.assert_called_once_with()
+    mock_sync.assert_not_called()
+    mock_empty.assert_not_called()
+    mock_reset_peak.assert_not_called()
+
+  def test_cpu_eager_target_skips_cuda_and_dynamo_reset(self):
+    mock_dynamo_reset = self.enter_context(
+        mock.patch.object(torch._dynamo, "reset", autospec=True)
+    )
+    mock_sync = self.enter_context(
+        mock.patch.object(torch.cuda, "synchronize", autospec=True)
+    )
+    mock_empty = self.enter_context(
+        mock.patch.object(torch.cuda, "empty_cache", autospec=True)
+    )
+    mock_reset_peak = self.enter_context(
+        mock.patch.object(torch.cuda, "reset_peak_memory_stats", autospec=True)
+    )
+    target = target_lib.make_target(target_lib.Platform.CPU)
+
+    torch_base_test.reset_state(
+        target, torch.device("cpu"), common.RunMode.EAGER_DEFAULT
+    )
+
+    mock_dynamo_reset.assert_not_called()
+    mock_sync.assert_not_called()
+    mock_empty.assert_not_called()
+    mock_reset_peak.assert_not_called()
+
+  def test_reset_state_sets_teardown_cupti_on_cuda_only(self):
+    self.enter_context(mock.patch.dict(os.environ, {}, clear=False))
+    os.environ.pop("TEARDOWN_CUPTI", None)
+    self.enter_context(mock.patch.object(torch._dynamo, "reset", autospec=True))
+    self.enter_context(
+        mock.patch.object(
+            torch.cuda, "is_initialized", autospec=True, return_value=False
+        )
+    )
+
+    torch_base_test.reset_state(
+        target_lib.make_target(target_lib.Platform.CPU),
+        torch.device("cpu"),
+        common.RunMode.EAGER_DEFAULT,
+    )
+    self.assertNotIn("TEARDOWN_CUPTI", os.environ)
+
+    torch_base_test.reset_state(
+        target_lib.make_target(target_lib.Platform.B200_1),
+        torch.device("cuda"),
+        common.RunMode.EAGER_DEFAULT,
+    )
+    self.assertEqual(os.environ.get("TEARDOWN_CUPTI"), "1")
+
+    os.environ["TEARDOWN_CUPTI"] = "0"
+    torch_base_test.reset_state(
+        target_lib.make_target(target_lib.Platform.B200_1),
+        torch.device("cuda"),
+        common.RunMode.EAGER_DEFAULT,
+    )
+    self.assertEqual(os.environ.get("TEARDOWN_CUPTI"), "0")
+
+  def test_reset_state_prevents_jit_resolution_callback_frame_leak(self):
+    self.assertIs(
+        torch._jit_internal.createResolutionCallbackFromFrame,
+        _ORIG_CREATE_RESOLUTION_CALLBACK,
+    )
+    saved_callbacks: list[Callable[[str], object]] = []
+
+    class _Sentinel:
+      pass
+
+    def _inner_creating_callback():
+      local_val = 42
+      saved_callbacks.append(
+          torch._jit_internal.createResolutionCallbackFromFrame(0)
+      )
+      return local_val
+
+    def _outer_holding_model():
+      sentinel = _Sentinel()
+      ref = weakref.ref(sentinel)
+      _inner_creating_callback()
+      return ref
+
+    torch_base_test.reset_state(
+        target_lib.make_target(target_lib.Platform.B200_1),
+        torch.device("cpu"),
+        common.RunMode.EAGER_DEFAULT,
+    )
+    self.assertIsNot(
+        torch._jit_internal.createResolutionCallbackFromFrame,
+        _ORIG_CREATE_RESOLUTION_CALLBACK,
+    )
+    sentinel_ref = _outer_holding_model()
+    gc.collect()
+
+    self.assertIsNone(sentinel_ref())
+    rcb = saved_callbacks[0]
+    self.assertEqual(rcb("local_val"), 42)
+    self.assertIs(rcb("torch"), torch)
+    self.assertIs(rcb("int"), int)
+    self.assertIsNone(rcb("_nonexistent_symbol_xyz"))
 
 
 if __name__ == "__main__":

@@ -26,9 +26,15 @@ modules it runs, collects its cases, and parameterizes a subclass of
 `BaseTorchBenchmarkTest` over them.
 """
 
-from collections.abc import Iterator
+import builtins
+from collections.abc import Callable, Iterator
 import contextlib
+import gc
+import inspect
+import os
+from typing import Any
 import torch
+from torch import _jit_internal
 from perflab import base_test
 from perflab import common
 from perflab import compile as compile_lib
@@ -106,20 +112,89 @@ def make_run_step(
   return runner, step_work
 
 
+def _snapshot_resolution_callback_from_frame(
+    frames_up: int = 0,
+) -> Callable[[str], Any]:
+  """Snapshots `frame.f_locals` into a dict to avoid PEP 667 frame leaks.
+
+  On Python 3.13+, `frame.f_locals` returns a `FrameLocalsProxy` holding a
+  strong reference to the `PyFrameObject` and its entire `f_back` call stack.
+  PyTorch's `torch._jit_internal.createResolutionCallbackFromFrame` closes over
+  that proxy directly, so any lazy `@torch.jit.script_method` /
+  `torch.jit.script` call (notably `torch.utils.mkldnn._get_mkldnn_classes`
+  triggered when `module_registry` is first imported during a benchmark) pins
+  every ancestor frame -- including the first benchmark's model weights in
+  VRAM -- for the lifetime of an in-process shard. Copying `frame.f_locals`
+  into a plain dict restores Python <=3.12 non-retaining behavior.
+  """
+  frame = inspect.currentframe()
+  try:
+    for i in range(frames_up + 1):
+      if frame is None:
+        raise AssertionError(f"frame is None at iteration {i}")
+      frame = frame.f_back
+    if frame is None:
+      raise AssertionError("frame is None after traversing frames_up")
+    f_locals = dict(frame.f_locals)
+    f_globals = frame.f_globals
+  finally:
+    del frame
+
+  class _Env:
+
+    def __getattr__(self, key: str) -> Any:
+      if key in f_locals:
+        return f_locals[key]
+      if key in f_globals:
+        return f_globals[key]
+      if key in dir(builtins):
+        return getattr(builtins, key)
+      return None
+
+  return _jit_internal.createResolutionCallbackFromEnv(_Env())
+
+
+def _patch_jit_resolution_callback_frame_leak() -> None:
+  """Installs the PEP 667 frame-snapshot wrapper once per process."""
+  if (
+      _jit_internal.createResolutionCallbackFromFrame
+      is not _snapshot_resolution_callback_from_frame
+  ):
+    _jit_internal.createResolutionCallbackFromFrame = (
+        _snapshot_resolution_callback_from_frame
+    )
+
+
 def reset_state(
     target: target_lib.Target,
     device: torch.device,
     run_mode: common.RunMode,
 ) -> None:
   """Resets framework and hardware compilation/runtime state."""
+  _patch_jit_resolution_callback_frame_leak()
   if target.device_kind.value == "tpu":
     getattr(torch, "tpu")._clear_cache()  # pylint: disable=protected-access
     if device.type == "tpu":
       from torch_tpu._internal import testing as tt_testing  # pylint: disable=g-import-not-at-top
 
       tt_testing.reset_eager_state()
-  if common.is_torch_compile(run_mode):
+  is_cuda = target.device_kind == target_lib.DeviceKind.CUDA
+  if common.is_torch_compile(run_mode) or is_cuda:
+    # Always reset Dynamo on CUDA so compiled graph caches from an earlier
+    # in-process case release any retained GPU tensors before eager cases too.
     torch._dynamo.reset()
+  if is_cuda:
+    # Request Kineto to tear down CUPTI after torch.profiler.profile exits;
+    # otherwise CUPTI callbacks stay subscribed for the rest of an in-process
+    # shard and add per-launch host overhead to subsequent CUDA benchmarks.
+    os.environ.setdefault("TEARDOWN_CUPTI", "1")
+    # Collect Python cycles before releasing cached CUDA allocator blocks so
+    # in-process runs do not leak VRAM or peak-memory stats across cases.
+    gc.collect()
+    if device.type == "cuda" and torch.cuda.is_initialized():
+      torch.cuda.synchronize(device)
+      torch.cuda.empty_cache()
+      torch.cuda.reset_peak_memory_stats(device)
 
 
 class BaseTorchBenchmarkTest(base_test.BaseBenchmarkTest):
