@@ -25520,6 +25520,38 @@ class OpsGradUnitTest(TorchTpuVsCpuTestBase):
   def test_embedding_dense_backward_scale_grad_false_padding_idx_3(self):
     self._embedding_dense_backward(scale_grad_by_freq=False, padding_idx=3)
 
+  @parameterized.named_parameters(
+      dict(testcase_name="bfloat16", dtype=torch.bfloat16),
+      dict(testcase_name="float16", dtype=torch.float16),
+  )
+  def test_embedding_dense_backward_low_precision_accumulation(
+      self, dtype: torch.dtype
+  ):
+    # ops_test_grad_tpu_vs_gpu uses small 5x5 indices with ones_like upstream
+    # gradients (exact in bf16/fp16) and cannot trigger scatter stagnation.
+    # Repeat token 1 65 times with non-unit gradients so low-precision
+    # accumulation without float32 promotion stagnates:
+    # - bfloat16: 100.0 + 64 * 0.25 -> 100.0 instead of 116.0
+    # - float16: 2048.0 + 64 * 0.5 -> 2048.0 instead of 2080.0
+    num_weights = 4
+    indices_cpu = torch.tensor([0, 0] + [1] * 65, dtype=torch.long)
+    grad_cpu = torch.empty((67, 4), dtype=dtype)
+    grad_cpu[0] = torch.tensor([1.5, 2.5, 3.0, 4.0], dtype=dtype)
+    grad_cpu[1] = torch.tensor([2.5, 1.5, 5.0, 4.0], dtype=dtype)
+    grad_cpu[2, :2] = 100.0
+    grad_cpu[2, 2:] = 2048.0
+    grad_cpu[3:, :2] = 0.25
+    grad_cpu[3:, 2:] = 0.5
+
+    expected = torch.ops.aten.embedding_dense_backward(
+        grad_cpu.float(), indices_cpu, num_weights, -1, False
+    ).to(dtype)
+    actual_tpu = torch.ops.aten.embedding_dense_backward(
+        grad_cpu.to("tpu"), indices_cpu.to("tpu"), num_weights, -1, False
+    )
+    self.assertEqual(actual_tpu.dtype, dtype)
+    utils.assert_close(actual_tpu.cpu(), expected, rtol=0.0, atol=0.0)
+
   def test_addmm_zero_beta_ignores_nan_input(self):
     """torch.addmm() with zero beta should ignore NaN input."""
     nan_input_ = torch.ones(2, 2, dtype=torch.float32) * torch.nan
