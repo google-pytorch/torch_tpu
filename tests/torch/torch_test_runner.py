@@ -90,9 +90,16 @@ def _set_private_use1_test_configs(test_module: str) -> None:
   # has "TPU" suffix.
   base.setUpClass()
   base._capabilities = classmethod(lambda cls: dict(_TPU_CAPABILITIES))  # pylint: disable=protected-access  # pyrefly: ignore[bad-assignment]
+  # `module_overrides` was added in PyTorch 2.16
+  # (https://github.com/pytorch/pytorch/pull/189387), so pass it only to test
+  # modules that need it to keep supporting PyTorch 2.15 for the others.
+  module_configs = {}
+  if module_overrides := torch_test_configs.MODULE_OVERRIDES.get(test_module):
+    module_configs["module_overrides"] = module_overrides
   base.set_test_configs(
       op_overrides=torch_test_configs.OP_OVERRIDES.get(test_module),
       test_exclusions=torch_test_configs.TEST_EXCLUSIONS.get(test_module),
+      **module_configs,
   )
 
 

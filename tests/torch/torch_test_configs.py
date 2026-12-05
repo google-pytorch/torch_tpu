@@ -26,6 +26,31 @@ import torch
 from torch.testing._internal.opinfo import core as opinfo_core
 from torch_tpu._internal.utils import hardware
 
+
+def _xfail(
+    cls_name: str,
+    test_name: str,
+    *,
+    dtypes: Sequence[torch.dtype] | None = None,
+) -> opinfo_core.DecorateInfo:
+  """Marks TPU variants of `@ops` / `@modules` tests as expected failures."""
+  return opinfo_core.DecorateInfo(
+      unittest.expectedFailure, cls_name, test_name, dtypes=dtypes
+  )
+
+
+def _skip(
+    cls_name: str,
+    test_name: str,
+    *,
+    dtypes: Sequence[torch.dtype] | None = None,
+) -> opinfo_core.DecorateInfo:
+  """Skips TPU variants of `@ops` / `@modules` tests, e.g. crashing ones."""
+  return opinfo_core.DecorateInfo(
+      unittest.skip("Skipped on TPU"), cls_name, test_name, dtypes=dtypes
+  )
+
+
 # Decorators applied to OpInfo-based tests, i.e. tests parametrized by `@ops`,
 # for TPU.
 #
@@ -60,6 +85,1015 @@ OP_OVERRIDES: Final[
                 unittest.expectedFailure,
                 "TestCompiledAutogradOpInfo",
                 "test_hops_in_bwd",
+            ),
+        ],
+    },
+    # go/keep-sorted end
+}
+
+# Decorators applied to ModuleInfo-based tests, i.e. tests parametrized by
+# `@modules`, for TPU.
+#
+# Same as `OP_OVERRIDES`, but keyed by test module and then by
+# `ModuleInfo.name`, e.g. "nn.Linear".
+MODULE_OVERRIDES: Final[
+    Mapping[str, Mapping[str, Sequence[opinfo_core.DecorateInfo]]]
+] = {
+    # go/keep-sorted start block=yes
+    "test_modules": {
+        "nn.AdaptiveMaxPool1d": [
+            _xfail(
+                "TestModule",
+                "test_cpu_gpu_parity",
+                dtypes=(torch.float32, torch.float64),
+            ),
+            _xfail("TestModule", "test_grad", dtypes=(torch.float64,)),
+            _xfail("TestModule", "test_gradgrad", dtypes=(torch.float64,)),
+            _xfail(
+                "TestModule",
+                "test_memory_format",
+                dtypes=(torch.float32, torch.float64),
+            ),
+            _xfail(
+                "TestModule",
+                "test_non_contiguous_tensors",
+                dtypes=(torch.float32, torch.float64),
+            ),
+        ],
+        "nn.AdaptiveMaxPool2d": [
+            _xfail(
+                "TestModule",
+                "test_cpu_gpu_parity",
+                dtypes=(torch.float32, torch.float64),
+            ),
+            _xfail("TestModule", "test_grad", dtypes=(torch.float64,)),
+            _xfail("TestModule", "test_gradgrad", dtypes=(torch.float64,)),
+            _xfail(
+                "TestModule",
+                "test_memory_format",
+                dtypes=(torch.float32, torch.float64),
+            ),
+            _xfail(
+                "TestModule",
+                "test_non_contiguous_tensors",
+                dtypes=(torch.float32, torch.float64),
+            ),
+        ],
+        "nn.AdaptiveMaxPool3d": [
+            _xfail(
+                "TestModule",
+                "test_cpu_gpu_parity",
+                dtypes=(torch.float32, torch.float64),
+            ),
+            _xfail(
+                "TestModule",
+                "test_forward",
+                dtypes=(torch.float32, torch.float64),
+            ),
+            _xfail("TestModule", "test_grad", dtypes=(torch.float64,)),
+            _xfail("TestModule", "test_gradgrad", dtypes=(torch.float64,)),
+            _xfail(
+                "TestModule",
+                "test_if_train_and_eval_modes_differ",
+                dtypes=(torch.float32, torch.float64),
+            ),
+            _xfail(
+                "TestModule",
+                "test_multiple_device_transfer",
+                dtypes=(torch.float32, torch.float64),
+            ),
+            _xfail(
+                "TestModule",
+                "test_non_contiguous_tensors",
+                dtypes=(torch.float32, torch.float64),
+            ),
+            _xfail(
+                "TestModule",
+                "test_save_load",
+                dtypes=(torch.float32, torch.float64),
+            ),
+        ],
+        "nn.BCEWithLogitsLoss": [
+            _xfail("TestModule", "test_forward", dtypes=(torch.float32,)),
+            _skip("TestModule", "test_gradgrad", dtypes=(torch.float64,)),
+        ],
+        "nn.BatchNorm2d": [
+            _xfail(
+                "TestModule",
+                "test_memory_format",
+                dtypes=(torch.float32, torch.float64),
+            ),
+        ],
+        "nn.BatchNorm3d": [
+            _xfail(
+                "TestModule",
+                "test_memory_format",
+                dtypes=(torch.float32, torch.float64),
+            ),
+        ],
+        "nn.Bilinear": [
+            _xfail(
+                "TestModule", "test_cpu_gpu_parity", dtypes=(torch.float32,)
+            ),
+            _xfail("TestModule", "test_forward", dtypes=(torch.float32,)),
+        ],
+        "nn.CTCLoss": [
+            _skip("TestModule", "test_cpu_gpu_parity", dtypes=(torch.float64,)),
+            _xfail(
+                "TestModule",
+                "test_forward",
+                dtypes=(torch.float32, torch.float64),
+            ),
+        ],
+        "nn.ConstantPad2d": [
+            _xfail(
+                "TestModule",
+                "test_memory_format",
+                dtypes=(torch.float32, torch.float64),
+            ),
+        ],
+        "nn.ConstantPad3d": [
+            _xfail(
+                "TestModule",
+                "test_memory_format",
+                dtypes=(torch.float32, torch.float64),
+            ),
+        ],
+        "nn.Conv1d": [
+            _xfail(
+                "TestModule", "test_cpu_gpu_parity", dtypes=(torch.float32,)
+            ),
+        ],
+        "nn.Conv2d": [
+            _xfail(
+                "TestModule", "test_cpu_gpu_parity", dtypes=(torch.float32,)
+            ),
+            _xfail(
+                "TestModule",
+                "test_memory_format",
+                dtypes=(torch.float32, torch.float64),
+            ),
+        ],
+        "nn.Conv3d": [
+            _xfail(
+                "TestModule", "test_cpu_gpu_parity", dtypes=(torch.float32,)
+            ),
+            _skip("TestModule", "test_grad", dtypes=(torch.float64,)),
+            _skip("TestModule", "test_gradgrad", dtypes=(torch.float64,)),
+        ],
+        "nn.ConvTranspose1d": [
+            _skip(
+                "TestModule", "test_cpu_gpu_parity", dtypes=(torch.complex128,)
+            ),
+            _xfail(
+                "TestModule",
+                "test_cpu_gpu_parity",
+                dtypes=(torch.complex32, torch.complex64, torch.float32),
+            ),
+            _xfail(
+                "TestModule", "test_factory_kwargs", dtypes=(torch.complex32,)
+            ),
+            _skip("TestModule", "test_forward", dtypes=(torch.complex128,)),
+            _xfail("TestModule", "test_forward", dtypes=(torch.complex32,)),
+            _xfail(
+                "TestModule",
+                "test_if_train_and_eval_modes_differ",
+                dtypes=(torch.complex32,),
+            ),
+            _skip(
+                "TestModule", "test_memory_format", dtypes=(torch.complex128,)
+            ),
+            _xfail(
+                "TestModule", "test_memory_format", dtypes=(torch.complex32,)
+            ),
+            _xfail(
+                "TestModule",
+                "test_multiple_device_transfer",
+                dtypes=(torch.complex32,),
+            ),
+            _skip(
+                "TestModule",
+                "test_non_contiguous_tensors",
+                dtypes=(torch.complex128,),
+            ),
+            _xfail(
+                "TestModule",
+                "test_non_contiguous_tensors",
+                dtypes=(torch.complex32,),
+            ),
+            _xfail("TestModule", "test_repr", dtypes=(torch.complex32,)),
+            _skip("TestModule", "test_save_load", dtypes=(torch.complex128,)),
+            _xfail("TestModule", "test_save_load", dtypes=(torch.complex32,)),
+            _xfail("TestModule", "test_to", dtypes=(torch.float32,)),
+        ],
+        "nn.ConvTranspose2d": [
+            _xfail(
+                "TestModule",
+                "test_cpu_gpu_parity",
+                dtypes=(torch.complex32, torch.complex64, torch.float32),
+            ),
+            _xfail(
+                "TestModule", "test_factory_kwargs", dtypes=(torch.complex32,)
+            ),
+            _skip("TestModule", "test_forward", dtypes=(torch.complex128,)),
+            _xfail("TestModule", "test_forward", dtypes=(torch.complex32,)),
+            _xfail(
+                "TestModule",
+                "test_if_train_and_eval_modes_differ",
+                dtypes=(torch.complex32,),
+            ),
+            _xfail(
+                "TestModule",
+                "test_memory_format",
+                dtypes=(torch.float32, torch.float64),
+            ),
+            _xfail(
+                "TestModule",
+                "test_multiple_device_transfer",
+                dtypes=(torch.complex32,),
+            ),
+            _skip(
+                "TestModule",
+                "test_non_contiguous_tensors",
+                dtypes=(torch.complex128,),
+            ),
+            _xfail(
+                "TestModule",
+                "test_non_contiguous_tensors",
+                dtypes=(torch.complex32,),
+            ),
+            _xfail("TestModule", "test_repr", dtypes=(torch.complex32,)),
+            _skip("TestModule", "test_save_load", dtypes=(torch.complex128,)),
+            _xfail("TestModule", "test_save_load", dtypes=(torch.complex32,)),
+            _xfail("TestModule", "test_to", dtypes=(torch.float32,)),
+        ],
+        "nn.ConvTranspose3d": [
+            _xfail(
+                "TestModule",
+                "test_cpu_gpu_parity",
+                dtypes=(torch.complex32, torch.complex64, torch.float32),
+            ),
+            _xfail(
+                "TestModule", "test_factory_kwargs", dtypes=(torch.complex32,)
+            ),
+            _skip("TestModule", "test_forward", dtypes=(torch.complex128,)),
+            _xfail("TestModule", "test_forward", dtypes=(torch.complex32,)),
+            _skip("TestModule", "test_gradgrad", dtypes=(torch.float64,)),
+            _xfail(
+                "TestModule",
+                "test_if_train_and_eval_modes_differ",
+                dtypes=(torch.complex32,),
+            ),
+            _xfail(
+                "TestModule",
+                "test_multiple_device_transfer",
+                dtypes=(torch.complex32,),
+            ),
+            _skip(
+                "TestModule",
+                "test_non_contiguous_tensors",
+                dtypes=(torch.complex128,),
+            ),
+            _xfail(
+                "TestModule",
+                "test_non_contiguous_tensors",
+                dtypes=(torch.complex32,),
+            ),
+            _xfail("TestModule", "test_repr", dtypes=(torch.complex32,)),
+            _skip("TestModule", "test_save_load", dtypes=(torch.complex128,)),
+            _xfail("TestModule", "test_save_load", dtypes=(torch.complex32,)),
+            _xfail("TestModule", "test_to", dtypes=(torch.float32,)),
+        ],
+        "nn.CrossEntropyLoss": [
+            _skip("TestModule", "test_cpu_gpu_parity", dtypes=(torch.float64,)),
+            _xfail(
+                "TestModule", "test_cpu_gpu_parity", dtypes=(torch.float16,)
+            ),
+            _xfail(
+                "TestModule",
+                "test_errors",
+                dtypes=(torch.float16, torch.float32, torch.float64),
+            ),
+            _skip("TestModule", "test_forward", dtypes=(torch.float64,)),
+            _xfail("TestModule", "test_forward", dtypes=(torch.float16,)),
+            _xfail("TestModule", "test_grad", dtypes=(torch.float64,)),
+            _xfail("TestModule", "test_gradgrad", dtypes=(torch.float64,)),
+            _skip(
+                "TestModule",
+                "test_multiple_device_transfer",
+                dtypes=(torch.float64,),
+            ),
+            _skip(
+                "TestModule",
+                "test_non_contiguous_tensors",
+                dtypes=(torch.float64,),
+            ),
+            _skip("TestModule", "test_save_load", dtypes=(torch.float64,)),
+        ],
+        "nn.Embedding": [
+            _xfail(
+                "TestModule",
+                "test_errors",
+                dtypes=(torch.float32, torch.float64),
+            ),
+            _xfail("TestModule", "test_gradgrad", dtypes=(torch.float64,)),
+        ],
+        "nn.FractionalMaxPool2d": [
+            _xfail(
+                "TestModule",
+                "test_cpu_gpu_parity",
+                dtypes=(torch.float32, torch.float64),
+            ),
+            _xfail(
+                "TestModule",
+                "test_forward",
+                dtypes=(torch.float32, torch.float64),
+            ),
+            _xfail("TestModule", "test_grad", dtypes=(torch.float64,)),
+            _xfail("TestModule", "test_gradgrad", dtypes=(torch.float64,)),
+            _xfail(
+                "TestModule",
+                "test_if_train_and_eval_modes_differ",
+                dtypes=(torch.float32, torch.float64),
+            ),
+            _xfail(
+                "TestModule",
+                "test_multiple_device_transfer",
+                dtypes=(torch.float32, torch.float64),
+            ),
+            _xfail(
+                "TestModule",
+                "test_non_contiguous_tensors",
+                dtypes=(torch.float32, torch.float64),
+            ),
+            _xfail(
+                "TestModule",
+                "test_save_load",
+                dtypes=(torch.float32, torch.float64),
+            ),
+        ],
+        "nn.FractionalMaxPool3d": [
+            _xfail(
+                "TestModule",
+                "test_cpu_gpu_parity",
+                dtypes=(torch.float32, torch.float64),
+            ),
+            _xfail(
+                "TestModule",
+                "test_forward",
+                dtypes=(torch.float32, torch.float64),
+            ),
+            _xfail("TestModule", "test_grad", dtypes=(torch.float64,)),
+            _xfail("TestModule", "test_gradgrad", dtypes=(torch.float64,)),
+            _xfail(
+                "TestModule",
+                "test_if_train_and_eval_modes_differ",
+                dtypes=(torch.float32, torch.float64),
+            ),
+            _xfail(
+                "TestModule",
+                "test_multiple_device_transfer",
+                dtypes=(torch.float32, torch.float64),
+            ),
+            _xfail(
+                "TestModule",
+                "test_non_contiguous_tensors",
+                dtypes=(torch.float32, torch.float64),
+            ),
+            _xfail(
+                "TestModule",
+                "test_save_load",
+                dtypes=(torch.float32, torch.float64),
+            ),
+        ],
+        "nn.GELU": [
+            _skip("TestModule", "test_grad", dtypes=(torch.float64,)),
+            _skip("TestModule", "test_gradgrad", dtypes=(torch.float64,)),
+        ],
+        "nn.GRU": [
+            _skip("TestModule", "test_cpu_gpu_parity", dtypes=(torch.float64,)),
+            _xfail(
+                "TestModule", "test_cpu_gpu_parity", dtypes=(torch.float32,)
+            ),
+            _skip("TestModule", "test_forward", dtypes=(torch.float64,)),
+            _xfail("TestModule", "test_grad", dtypes=(torch.float64,)),
+            _xfail("TestModule", "test_gradgrad", dtypes=(torch.float64,)),
+            _skip("TestModule", "test_memory_format", dtypes=(torch.float64,)),
+            _skip(
+                "TestModule",
+                "test_multiple_device_transfer",
+                dtypes=(torch.float64,),
+            ),
+            _skip(
+                "TestModule",
+                "test_non_contiguous_tensors",
+                dtypes=(torch.float64,),
+            ),
+            _skip("TestModule", "test_save_load", dtypes=(torch.float64,)),
+        ],
+        "nn.GRUCell": [
+            _skip("TestModule", "test_gradgrad", dtypes=(torch.float64,)),
+        ],
+        "nn.GroupNorm": [
+            _skip("TestModule", "test_gradgrad", dtypes=(torch.float64,)),
+            _xfail(
+                "TestModule",
+                "test_memory_format",
+                dtypes=(
+                    torch.bfloat16,
+                    torch.float16,
+                    torch.float32,
+                    torch.float64,
+                ),
+            ),
+        ],
+        "nn.Hardshrink": [
+            _xfail(
+                "TestModule",
+                "test_cpu_gpu_parity",
+                dtypes=(torch.float32, torch.float64),
+            ),
+            _xfail(
+                "TestModule",
+                "test_forward",
+                dtypes=(torch.float32, torch.float64),
+            ),
+            _xfail("TestModule", "test_grad", dtypes=(torch.float64,)),
+            _xfail("TestModule", "test_gradgrad", dtypes=(torch.float64,)),
+            _xfail(
+                "TestModule",
+                "test_if_train_and_eval_modes_differ",
+                dtypes=(torch.float32, torch.float64),
+            ),
+            _xfail(
+                "TestModule",
+                "test_memory_format",
+                dtypes=(torch.float32, torch.float64),
+            ),
+            _xfail(
+                "TestModule",
+                "test_multiple_device_transfer",
+                dtypes=(torch.float32, torch.float64),
+            ),
+            _xfail(
+                "TestModule",
+                "test_non_contiguous_tensors",
+                dtypes=(torch.float32, torch.float64),
+            ),
+            _xfail(
+                "TestModule",
+                "test_save_load",
+                dtypes=(torch.float32, torch.float64),
+            ),
+        ],
+        "nn.Hardswish": [
+            _xfail(
+                "TestModule",
+                "test_memory_format",
+                dtypes=(torch.float32, torch.float64),
+            ),
+        ],
+        "nn.HuberLoss": [
+            _xfail(
+                "TestModule",
+                "test_cpu_gpu_parity",
+                dtypes=(torch.float32, torch.float64),
+            ),
+            _xfail(
+                "TestModule",
+                "test_forward",
+                dtypes=(torch.float32, torch.float64),
+            ),
+            _xfail("TestModule", "test_grad", dtypes=(torch.float64,)),
+            _xfail("TestModule", "test_gradgrad", dtypes=(torch.float64,)),
+            _xfail(
+                "TestModule",
+                "test_if_train_and_eval_modes_differ",
+                dtypes=(torch.float32, torch.float64),
+            ),
+            _xfail(
+                "TestModule",
+                "test_multiple_device_transfer",
+                dtypes=(torch.float32, torch.float64),
+            ),
+            _xfail(
+                "TestModule",
+                "test_non_contiguous_tensors",
+                dtypes=(torch.float32, torch.float64),
+            ),
+            _xfail(
+                "TestModule",
+                "test_save_load",
+                dtypes=(torch.float32, torch.float64),
+            ),
+        ],
+        "nn.LSTM": [
+            _skip("TestModule", "test_cpu_gpu_parity", dtypes=(torch.float64,)),
+            _xfail(
+                "TestModule", "test_cpu_gpu_parity", dtypes=(torch.float32,)
+            ),
+            _skip("TestModule", "test_forward", dtypes=(torch.float64,)),
+            _xfail("TestModule", "test_grad", dtypes=(torch.float64,)),
+            _xfail("TestModule", "test_gradgrad", dtypes=(torch.float64,)),
+            _skip("TestModule", "test_memory_format", dtypes=(torch.float64,)),
+            _skip(
+                "TestModule",
+                "test_multiple_device_transfer",
+                dtypes=(torch.float64,),
+            ),
+            _skip(
+                "TestModule",
+                "test_non_contiguous_tensors",
+                dtypes=(torch.float32, torch.float64),
+            ),
+            _skip("TestModule", "test_save_load", dtypes=(torch.float64,)),
+        ],
+        "nn.LSTMCell": [
+            _skip("TestModule", "test_gradgrad", dtypes=(torch.float64,)),
+        ],
+        "nn.LazyConv1d": [
+            _xfail(
+                "TestModule", "test_cpu_gpu_parity", dtypes=(torch.float32,)
+            ),
+        ],
+        "nn.LazyConv2d": [
+            _xfail(
+                "TestModule", "test_cpu_gpu_parity", dtypes=(torch.float32,)
+            ),
+            _xfail(
+                "TestModule",
+                "test_memory_format",
+                dtypes=(torch.float32, torch.float64),
+            ),
+        ],
+        "nn.LazyConv3d": [
+            _xfail(
+                "TestModule", "test_cpu_gpu_parity", dtypes=(torch.float32,)
+            ),
+            _skip("TestModule", "test_gradgrad", dtypes=(torch.float64,)),
+        ],
+        "nn.LazyConvTranspose1d": [
+            _xfail(
+                "TestModule", "test_cpu_gpu_parity", dtypes=(torch.float32,)
+            ),
+        ],
+        "nn.LazyConvTranspose2d": [
+            _xfail(
+                "TestModule", "test_cpu_gpu_parity", dtypes=(torch.float32,)
+            ),
+            _xfail(
+                "TestModule",
+                "test_memory_format",
+                dtypes=(torch.float32, torch.float64),
+            ),
+        ],
+        "nn.LazyConvTranspose3d": [
+            _xfail(
+                "TestModule", "test_cpu_gpu_parity", dtypes=(torch.float32,)
+            ),
+        ],
+        "nn.Linear": [
+            _xfail(
+                "TestModule", "test_cpu_gpu_parity", dtypes=(torch.float32,)
+            ),
+        ],
+        "nn.LinearCrossEntropyLoss": [
+            _skip("TestModule", "test_cpu_gpu_parity", dtypes=(torch.float64,)),
+            _xfail(
+                "TestModule",
+                "test_cpu_gpu_parity",
+                dtypes=(torch.bfloat16, torch.float32),
+            ),
+            _xfail(
+                "TestModule",
+                "test_errors",
+                dtypes=(
+                    torch.bfloat16,
+                    torch.float16,
+                    torch.float32,
+                    torch.float64,
+                ),
+            ),
+            _skip("TestModule", "test_forward", dtypes=(torch.float64,)),
+            _xfail("TestModule", "test_forward", dtypes=(torch.float32,)),
+            _skip("TestModule", "test_memory_format", dtypes=(torch.float64,)),
+            _skip(
+                "TestModule",
+                "test_non_contiguous_tensors",
+                dtypes=(
+                    torch.bfloat16,
+                    torch.float16,
+                    torch.float32,
+                    torch.float64,
+                ),
+            ),
+            _skip(
+                "TestModule",
+                "test_save_load",
+                dtypes=(torch.bfloat16, torch.float16, torch.float64),
+            ),
+        ],
+        "nn.LogSigmoid": [
+            _xfail("TestModule", "test_forward", dtypes=(torch.float32,)),
+            _skip("TestModule", "test_gradgrad", dtypes=(torch.float64,)),
+        ],
+        "nn.LogSoftmax": [
+            _xfail("TestModule", "test_forward", dtypes=(torch.float32,)),
+        ],
+        "nn.MaxPool1d": [
+            _xfail(
+                "TestModule", "test_cpu_gpu_parity", dtypes=(torch.float64,)
+            ),
+            _xfail("TestModule", "test_grad", dtypes=(torch.float64,)),
+            _xfail("TestModule", "test_gradgrad", dtypes=(torch.float64,)),
+            _xfail("TestModule", "test_memory_format", dtypes=(torch.float64,)),
+            _xfail(
+                "TestModule",
+                "test_non_contiguous_tensors",
+                dtypes=(torch.float64,),
+            ),
+        ],
+        "nn.MaxPool2d": [
+            _xfail(
+                "TestModule", "test_cpu_gpu_parity", dtypes=(torch.float64,)
+            ),
+            _xfail(
+                "TestModule",
+                "test_errors",
+                dtypes=(torch.float32, torch.float64),
+            ),
+            _xfail("TestModule", "test_grad", dtypes=(torch.float64,)),
+            _xfail("TestModule", "test_gradgrad", dtypes=(torch.float64,)),
+            _xfail(
+                "TestModule",
+                "test_memory_format",
+                dtypes=(torch.float32, torch.float64),
+            ),
+            _xfail(
+                "TestModule",
+                "test_non_contiguous_tensors",
+                dtypes=(torch.float64,),
+            ),
+        ],
+        "nn.MaxPool3d": [
+            _xfail(
+                "TestModule", "test_cpu_gpu_parity", dtypes=(torch.float64,)
+            ),
+            _xfail("TestModule", "test_grad", dtypes=(torch.float64,)),
+            _xfail("TestModule", "test_gradgrad", dtypes=(torch.float64,)),
+            _xfail(
+                "TestModule",
+                "test_memory_format",
+                dtypes=(torch.float32, torch.float64),
+            ),
+            _xfail(
+                "TestModule",
+                "test_non_contiguous_tensors",
+                dtypes=(torch.float64,),
+            ),
+        ],
+        "nn.Mish": [
+            _xfail(
+                "TestModule",
+                "test_check_inplace",
+                dtypes=(torch.float32, torch.float64),
+            ),
+            _xfail(
+                "TestModule",
+                "test_cpu_gpu_parity",
+                dtypes=(torch.float32, torch.float64),
+            ),
+            _xfail(
+                "TestModule",
+                "test_forward",
+                dtypes=(torch.float32, torch.float64),
+            ),
+            _xfail("TestModule", "test_grad", dtypes=(torch.float64,)),
+            _xfail("TestModule", "test_gradgrad", dtypes=(torch.float64,)),
+            _xfail(
+                "TestModule",
+                "test_if_train_and_eval_modes_differ",
+                dtypes=(torch.float32, torch.float64),
+            ),
+            _xfail(
+                "TestModule",
+                "test_memory_format",
+                dtypes=(torch.float32, torch.float64),
+            ),
+            _xfail(
+                "TestModule",
+                "test_multiple_device_transfer",
+                dtypes=(torch.float32, torch.float64),
+            ),
+            _xfail(
+                "TestModule",
+                "test_non_contiguous_tensors",
+                dtypes=(torch.float32, torch.float64),
+            ),
+            _xfail(
+                "TestModule",
+                "test_save_load",
+                dtypes=(torch.float32, torch.float64),
+            ),
+        ],
+        "nn.MultiLabelMarginLoss": [
+            _xfail(
+                "TestModule",
+                "test_cpu_gpu_parity",
+                dtypes=(torch.float32, torch.float64),
+            ),
+            _xfail(
+                "TestModule",
+                "test_forward",
+                dtypes=(torch.float32, torch.float64),
+            ),
+            _xfail("TestModule", "test_grad", dtypes=(torch.float64,)),
+            _xfail(
+                "TestModule",
+                "test_if_train_and_eval_modes_differ",
+                dtypes=(torch.float32, torch.float64),
+            ),
+            _xfail(
+                "TestModule",
+                "test_multiple_device_transfer",
+                dtypes=(torch.float32, torch.float64),
+            ),
+            _xfail(
+                "TestModule",
+                "test_non_contiguous_tensors",
+                dtypes=(torch.float32, torch.float64),
+            ),
+            _xfail(
+                "TestModule",
+                "test_save_load",
+                dtypes=(torch.float32, torch.float64),
+            ),
+        ],
+        "nn.MultiMarginLoss": [
+            _xfail(
+                "TestModule",
+                "test_cpu_gpu_parity",
+                dtypes=(torch.float32, torch.float64),
+            ),
+            _xfail(
+                "TestModule",
+                "test_errors",
+                dtypes=(torch.float32, torch.float64),
+            ),
+            _xfail(
+                "TestModule",
+                "test_forward",
+                dtypes=(torch.float32, torch.float64),
+            ),
+            _xfail("TestModule", "test_grad", dtypes=(torch.float64,)),
+            _xfail(
+                "TestModule",
+                "test_if_train_and_eval_modes_differ",
+                dtypes=(torch.float32, torch.float64),
+            ),
+            _xfail(
+                "TestModule",
+                "test_multiple_device_transfer",
+                dtypes=(torch.float32, torch.float64),
+            ),
+            _xfail(
+                "TestModule",
+                "test_non_contiguous_tensors",
+                dtypes=(torch.float32, torch.float64),
+            ),
+            _xfail(
+                "TestModule",
+                "test_save_load",
+                dtypes=(torch.float32, torch.float64),
+            ),
+        ],
+        "nn.MultiheadAttention": [
+            _xfail(
+                "TestModule", "test_cpu_gpu_parity", dtypes=(torch.float32,)
+            ),
+            _skip("TestModule", "test_grad", dtypes=(torch.float64,)),
+            _skip("TestModule", "test_gradgrad", dtypes=(torch.float64,)),
+        ],
+        "nn.NLLLoss": [
+            _xfail(
+                "TestModule",
+                "test_errors",
+                dtypes=(torch.float32, torch.float64),
+            ),
+            _skip("TestModule", "test_forward", dtypes=(torch.float64,)),
+            _xfail("TestModule", "test_grad", dtypes=(torch.float64,)),
+            _xfail("TestModule", "test_gradgrad", dtypes=(torch.float64,)),
+        ],
+        "nn.PReLU": [
+            _xfail(
+                "TestModule",
+                "test_memory_format",
+                dtypes=(torch.float32, torch.float64),
+            ),
+        ],
+        "nn.RMSNorm": [
+            _xfail(
+                "TestModule",
+                "test_memory_format",
+                dtypes=(torch.float32, torch.float64),
+            ),
+        ],
+        "nn.RNN": [
+            _skip("TestModule", "test_grad", dtypes=(torch.float64,)),
+            _skip("TestModule", "test_gradgrad", dtypes=(torch.float64,)),
+            _skip(
+                "TestModule",
+                "test_if_train_and_eval_modes_differ",
+                dtypes=(torch.float64,),
+            ),
+            _skip(
+                "TestModule",
+                "test_non_contiguous_tensors",
+                dtypes=(torch.float64,),
+            ),
+        ],
+        "nn.ReLU": [
+            _xfail(
+                "TestModule",
+                "test_memory_format",
+                dtypes=(torch.float32, torch.float64),
+            ),
+        ],
+        "nn.ReLU6": [
+            _xfail(
+                "TestModule",
+                "test_memory_format",
+                dtypes=(torch.float32, torch.float64),
+            ),
+        ],
+        "nn.ReflectionPad2d": [
+            _xfail(
+                "TestModule",
+                "test_memory_format",
+                dtypes=(torch.float32, torch.float64),
+            ),
+        ],
+        "nn.ReflectionPad3d": [
+            _xfail(
+                "TestModule",
+                "test_memory_format",
+                dtypes=(torch.float32, torch.float64),
+            ),
+        ],
+        "nn.ReplicationPad2d": [
+            _xfail(
+                "TestModule",
+                "test_memory_format",
+                dtypes=(torch.float32, torch.float64),
+            ),
+        ],
+        "nn.ReplicationPad3d": [
+            _xfail(
+                "TestModule",
+                "test_memory_format",
+                dtypes=(torch.float32, torch.float64),
+            ),
+        ],
+        "nn.SELU": [
+            _skip("TestModule", "test_grad", dtypes=(torch.float64,)),
+            _skip("TestModule", "test_gradgrad", dtypes=(torch.float64,)),
+        ],
+        "nn.SiLU": [
+            _skip("TestModule", "test_grad", dtypes=(torch.float64,)),
+            _skip("TestModule", "test_gradgrad", dtypes=(torch.float64,)),
+        ],
+        "nn.Sigmoid": [
+            _skip("TestModule", "test_grad", dtypes=(torch.float64,)),
+            _skip("TestModule", "test_gradgrad", dtypes=(torch.float64,)),
+        ],
+        "nn.SmoothL1Loss": [
+            _xfail(
+                "TestModule",
+                "test_cpu_gpu_parity",
+                dtypes=(torch.float32, torch.float64),
+            ),
+            _xfail(
+                "TestModule",
+                "test_forward",
+                dtypes=(torch.float32, torch.float64),
+            ),
+            _xfail("TestModule", "test_grad", dtypes=(torch.float64,)),
+            _xfail("TestModule", "test_gradgrad", dtypes=(torch.float64,)),
+            _xfail(
+                "TestModule",
+                "test_if_train_and_eval_modes_differ",
+                dtypes=(torch.float32, torch.float64),
+            ),
+            _xfail(
+                "TestModule",
+                "test_multiple_device_transfer",
+                dtypes=(torch.float32, torch.float64),
+            ),
+            _xfail(
+                "TestModule",
+                "test_non_contiguous_tensors",
+                dtypes=(torch.float32, torch.float64),
+            ),
+            _xfail(
+                "TestModule",
+                "test_save_load",
+                dtypes=(torch.float32, torch.float64),
+            ),
+        ],
+        "nn.Softplus": [
+            _skip("TestModule", "test_gradgrad", dtypes=(torch.float64,)),
+        ],
+        "nn.Softshrink": [
+            _xfail(
+                "TestModule",
+                "test_cpu_gpu_parity",
+                dtypes=(torch.float32, torch.float64),
+            ),
+            _xfail(
+                "TestModule",
+                "test_forward",
+                dtypes=(torch.float32, torch.float64),
+            ),
+            _xfail("TestModule", "test_grad", dtypes=(torch.float64,)),
+            _xfail("TestModule", "test_gradgrad", dtypes=(torch.float64,)),
+            _xfail(
+                "TestModule",
+                "test_if_train_and_eval_modes_differ",
+                dtypes=(torch.float32, torch.float64),
+            ),
+            _xfail(
+                "TestModule",
+                "test_memory_format",
+                dtypes=(torch.float32, torch.float64),
+            ),
+            _xfail(
+                "TestModule",
+                "test_multiple_device_transfer",
+                dtypes=(torch.float32, torch.float64),
+            ),
+            _xfail(
+                "TestModule",
+                "test_non_contiguous_tensors",
+                dtypes=(torch.float32, torch.float64),
+            ),
+            _xfail(
+                "TestModule",
+                "test_save_load",
+                dtypes=(torch.float32, torch.float64),
+            ),
+        ],
+        "nn.Transformer": [
+            _xfail(
+                "TestModule", "test_cpu_gpu_parity", dtypes=(torch.float32,)
+            ),
+            _skip("TestModule", "test_grad", dtypes=(torch.float64,)),
+            _xfail("TestModule", "test_gradgrad", dtypes=(torch.float64,)),
+            _skip(
+                "TestModule",
+                "test_non_contiguous_tensors",
+                dtypes=(torch.float64,),
+            ),
+        ],
+        "nn.TransformerDecoderLayer": [
+            _skip("TestModule", "test_cpu_gpu_parity", dtypes=(torch.float64,)),
+            _xfail(
+                "TestModule", "test_cpu_gpu_parity", dtypes=(torch.float32,)
+            ),
+            _skip("TestModule", "test_grad", dtypes=(torch.float64,)),
+            _xfail("TestModule", "test_gradgrad", dtypes=(torch.float64,)),
+            _skip(
+                "TestModule",
+                "test_non_contiguous_tensors",
+                dtypes=(torch.float64,),
+            ),
+        ],
+        "nn.TransformerEncoder": [
+            _xfail(
+                "TestModule", "test_cpu_gpu_parity", dtypes=(torch.float32,)
+            ),
+            _skip("TestModule", "test_grad", dtypes=(torch.float64,)),
+            _xfail("TestModule", "test_gradgrad", dtypes=(torch.float64,)),
+        ],
+        "nn.TransformerEncoderLayer": [
+            _xfail(
+                "TestModule", "test_cpu_gpu_parity", dtypes=(torch.float32,)
+            ),
+            _skip("TestModule", "test_forward", dtypes=(torch.float32,)),
+            _skip("TestModule", "test_grad", dtypes=(torch.float64,)),
+            _xfail("TestModule", "test_gradgrad", dtypes=(torch.float64,)),
+        ],
+        "nn.ZeroPad2d": [
+            _xfail(
+                "TestModule",
+                "test_memory_format",
+                dtypes=(torch.float32, torch.float64),
+            ),
+        ],
+        "nn.ZeroPad3d": [
+            _xfail(
+                "TestModule",
+                "test_memory_format",
+                dtypes=(torch.float32, torch.float64),
             ),
         ],
     },
