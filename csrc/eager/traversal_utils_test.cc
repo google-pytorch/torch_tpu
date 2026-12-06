@@ -16,6 +16,8 @@
 
 #include "csrc/eager/traversal_utils.h"
 
+#include <vector>
+
 #include "absl/status/statusor.h"
 #include "absl/types/span.h"
 #include "csrc/common/cache_key.h"
@@ -333,7 +335,7 @@ TEST(PrepareTraversalsTest, ExplicitCorePinning) {
 TEST(PrepareTraversalsTest, AutoSkinnySparseCoreOffload) {
   ScopedPythonContextCapturer capturer(OpName::kEmpty);
   Shape shape(Dimensions{8}, mlir::ElementType::F32);
-  // Dispatch a skinny collective op and a regular op.
+  // Dispatch two skinny collective ops and a regular op.
   TT_ASSERT_OK_AND_ASSIGN(
       auto refs_a,
       DeviceBufferList::CreateDeferred(
@@ -348,19 +350,30 @@ TEST(PrepareTraversalsTest, AutoSkinnySparseCoreOffload) {
   auto ref_b = refs_b[0];
   auto list_b = refs_b[0].device_buffer_list();
 
+  TT_ASSERT_OK_AND_ASSIGN(
+      const std::vector<DeviceBufferRef> refs_c,
+      DeviceBufferList::CreateDeferred(OpName::kRaggedAllToAll, DummyBuilder,
+                                       {}, OpParamCacheKeys::Empty(), {shape},
+                                       OpSplitMode::kSplitBoth));
+  const DeviceBufferRef& ref_c = refs_c[0];
+  const SharedDeviceBufferList list_c = refs_c[0].device_buffer_list();
+
   auto actual = PrepareTraversals(
-      {list_a, list_b}, {},
+      {list_a, list_b, list_c}, {},
       PrepareTraversalsOptions{.skinny_sparse_core_offload_mode =
                                    SkinnySparseCoreOffload::kEnabled});
-  // The skinny collective is split out and pinned to the SparseCore.
+  // The skinny collectives are split out and pinned to the SparseCore.
   // The regular op is left unpinned.
-  ASSERT_EQ(actual.size(), 2);
+  ASSERT_EQ(actual.size(), 3);
   EXPECT_THAT(actual[0]->execution_order(), testing::ElementsAre(list_a));
   EXPECT_THAT(actual[0]->outputs(), testing::ElementsAre(ref_a));
   EXPECT_EQ(actual[0]->core_pinning_mode(), CorePinningMode::kSparseCore);
   EXPECT_THAT(actual[1]->execution_order(), testing::ElementsAre(list_b));
   EXPECT_THAT(actual[1]->outputs(), testing::ElementsAre(ref_b));
   EXPECT_EQ(actual[1]->core_pinning_mode(), CorePinningMode::kUnpinned);
+  EXPECT_THAT(actual[2]->execution_order(), testing::ElementsAre(list_c));
+  EXPECT_THAT(actual[2]->outputs(), testing::ElementsAre(ref_c));
+  EXPECT_EQ(actual[2]->core_pinning_mode(), CorePinningMode::kSparseCore);
 }
 
 TEST(PrepareTraversalsTest,
