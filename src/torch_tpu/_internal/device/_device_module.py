@@ -21,6 +21,7 @@ and runtime.
 import abc
 import atexit
 from collections.abc import Mapping, Sequence
+import contextlib
 import dataclasses
 import re
 import sys
@@ -798,6 +799,15 @@ class _DeviceModule(abc.ABC, metaclass=_DeviceModuleMeta):
     _device_ops_backend._set_current_stream_id(stream.stream_id)
 
   @classmethod
+  def _compile_accelerator_device(
+      cls, device: torch.device | str | int | None
+  ) -> torch.device | str | None:
+    """Normalizes `device` for Dynamo-traced `torch.accelerator.*` calls."""
+    if isinstance(device, int):
+      return torch.device(cls._device_type, device)
+    return device
+
+  @classmethod
   @annotations.internal_or_experimental(
       internal_when=get_torch_version() >= (2, 11),
       prefer="torch.accelerator.synchronize",
@@ -806,13 +816,20 @@ class _DeviceModule(abc.ABC, metaclass=_DeviceModuleMeta):
           "synchronize() is experimental and subject to change without notice."
       ),
   )
-  @torch._dynamo.disable
   def synchronize(cls, device: int | None = None) -> None:
     """Waits for all kernels in all streams on a TPU device to complete.
 
     .. warning::
         This API is experimental and subject to change in future releases.
     """
+    if torch.compiler.is_compiling():
+      # Dynamo traces the device-agnostic call.
+      accel_device = cls._compile_accelerator_device(device)
+      if accel_device is None:
+        torch.accelerator.synchronize()
+      else:
+        torch.accelerator.synchronize(accel_device)
+      return
     streams.synchronize(device)
 
   @classmethod
@@ -851,12 +868,17 @@ class _DeviceModule(abc.ABC, metaclass=_DeviceModuleMeta):
   @experimental(
       "stream() is experimental and subject to change without notice."
   )
-  def stream(cls, stream: streams.TpuStream | None) -> "TpuStreamContext":
+  def stream(
+      cls, stream: streams.TpuStream | None
+  ) -> contextlib.AbstractContextManager[Any]:
     """Wrapper for a context manager that selects a given TPUStream.
 
     .. warning::
         This API is experimental and subject to change in future releases.
     """
+    if torch.compiler.is_compiling():
+      # Dynamo traces a stream entered as its own context manager.
+      return contextlib.nullcontext() if stream is None else stream
     return TpuStreamContext(stream)
 
   @classmethod
@@ -877,6 +899,16 @@ class _DeviceModule(abc.ABC, metaclass=_DeviceModuleMeta):
     .. warning::
         This API is experimental and subject to change in future releases.
     """
+    if torch.compiler.is_compiling():
+      # Dynamo tracks the stream returned by the device-agnostic call.
+      accel_device = cls._compile_accelerator_device(device)
+      stream = (
+          torch.accelerator.current_stream()
+          if accel_device is None
+          else torch.accelerator.current_stream(accel_device)
+      )
+      # Dynamo tracks torch.Stream; the runtime stream is a TPU stream.
+      return stream  # type: ignore[return-value]
     if device is None:
       device = torch.device("tpu")
     # pylint: disable=protected-access

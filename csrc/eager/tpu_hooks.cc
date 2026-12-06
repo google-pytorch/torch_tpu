@@ -374,6 +374,9 @@ void TpuDeviceGuardImpl::Record(void** event, const c10::Stream& stream,
   *event = new EventSnapshot(std::move(snapshot));
 }
 void TpuDeviceGuardImpl::Block(void* event, const c10::Stream& stream) const {
+  if (event == nullptr) {
+    return;
+  }
   EventSnapshot* snapshot = reinterpret_cast<EventSnapshot*>(event);
   c10::DeviceIndex device_index = stream.device_index();
   c10::StreamId stream_id = stream.id();
@@ -381,6 +384,9 @@ void TpuDeviceGuardImpl::Block(void* event, const c10::Stream& stream) const {
 }
 
 bool TpuDeviceGuardImpl::QueryEvent(void* event) const {
+  if (event == nullptr) {
+    return true;
+  }
   EventSnapshot* snapshot = reinterpret_cast<EventSnapshot*>(event);
   TT_ASSIGN_OR_THROW(bool ready, snapshot->Query());
   return ready;
@@ -428,12 +434,19 @@ void TpuDeviceGuardImpl::destroyEvent(
 }
 
 void TpuDeviceGuardImpl::SynchronizeEvent(void* event) const {
+  if (event == nullptr) {
+    return;
+  }
   EventSnapshot* snapshot = reinterpret_cast<EventSnapshot*>(event);
   TT_THROW_IF_ERROR(snapshot->Synchronize());
 }
 
 double TpuDeviceGuardImpl::ElapsedTime(
     void* event1, void* event2, const c10::DeviceIndex device_index) const {
+  TT_CHECK_THROW(  // ERROR_COV_INFEASIBLE=InlineEvent::elapsedTime checks
+                   // was_marked_for_recording() first
+      event1 != nullptr && event2 != nullptr, error::kFailedPrecondition)
+      << "both events must be recorded before calculating elapsed time";
   EventSnapshot* start = reinterpret_cast<EventSnapshot*>(event1);
   EventSnapshot* end = reinterpret_cast<EventSnapshot*>(event2);
   TT_ASSIGN_OR_THROW(bool start_ready, start->Query());

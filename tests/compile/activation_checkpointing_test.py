@@ -27,6 +27,7 @@ from torch._dynamo.backends.common import aot_autograd
 from torch._functorch import aot_autograd as functorch_aot
 from torch.utils import checkpoint
 import torch_tpu
+from torch_tpu._internal.compile import stream_boundary
 from torch_tpu._internal.compile.debug import TpuCompileDebug
 from torch_tpu._internal.compile.fx_passes import mark_activation_checkpoints
 from torch_tpu._internal.utils import test_utils
@@ -1193,6 +1194,117 @@ class ActivationCheckpointingTest(seed_test_utils.RepeatableTest):
     self.assertEqual(fused_mlir.count("stablehlo.dot_general"), 8)
     self._assert_hlo_cse_idempotent(
         expected_barriers=2, expected_exponentials=6, expected_dots=15
+    )
+
+  def test_side_stream_in_checkpointed_layers_keeps_per_layer_barriers(self):
+    side = torch.tpu.Stream()
+
+    class SideStreamCheckpointedMLP(torch.nn.Module):
+
+      def __init__(self, use_checkpoint: bool):
+        super().__init__()
+        self.use_checkpoint = use_checkpoint
+        self.layers = torch.nn.ModuleList([
+            torch.nn.ModuleList([
+                torch.nn.Linear(8, 16),
+                torch.nn.GELU(),
+                torch.nn.Linear(16, 8),
+            ])
+            for _ in range(4)
+        ])
+
+      def _run_layer(self, layer: torch.nn.ModuleList, x: torch.Tensor):
+        with torch.tpu.stream(side):
+          h = layer[0](x)
+        return layer[2](layer[1](h))
+
+      def forward(self, x: torch.Tensor) -> torch.Tensor:
+        for layer in self.layers:
+          if self.use_checkpoint:
+            x = checkpoint.checkpoint(
+                self._run_layer, layer, x, use_reentrant=False
+            )
+          else:
+            x = self._run_layer(layer, x)
+        return x
+
+    for fuse_step in (False, True):
+      if fuse_step and test_utils.get_torch_version() < (2, 12):
+        continue
+      with self.subTest(fuse_step=fuse_step):
+        torch._dynamo.reset()
+        debug = self._run_and_verify_tpu_model(
+            SideStreamCheckpointedMLP(use_checkpoint=True),
+            SideStreamCheckpointedMLP(use_checkpoint=False),
+            fuse_step=fuse_step,
+        )
+        mlir = (
+            debug.stablehlo_forward_text[0]
+            if fuse_step
+            else debug.stablehlo_backward_text[0]
+        )
+        self.assertEqual(mlir.count("stablehlo.optimization_barrier"), 4)
+
+  @absltest.skipIf(
+      test_utils.get_torch_version() < (2, 12),
+      "control_deps stream wrapping requires PyTorch >= 2.12",
+  )
+  def test_unwrap_stream_control_deps_keeps_cpu_syncs_when_requested(self):
+    from torch._inductor.fx_passes import control_dependencies  # pylint: disable=g-import-not-at-top
+
+    def make_sync_gm(device_type: str) -> fx.GraphModule:
+      sg = fx.Graph()
+      dep = sg.placeholder("dep_0")
+      sync_call = sg.call_function(
+          torch.ops.streams.record_event.default, (0, 0)
+      )
+      sg.output((sync_call, dep))
+      sg_mod = fx.GraphModule(torch.nn.Module(), sg)
+
+      g = fx.Graph()
+      x = g.placeholder("x")
+      val = (
+          torch.empty(4, device="cpu")
+          if device_type == "cpu"
+          else torch.empty(4, device="tpu")
+      )
+      x.meta["val"] = val
+      get_sg = g.get_attr("subgraph_record_event")
+      cd = g.call_function(control_dependencies.control_deps, ((x,), get_sg, x))
+      cd.meta["val"] = (None, val)
+      gi = g.call_function(operator.getitem, (cd, 1))
+      gi.meta["val"] = val
+      out = g.call_function(torch.ops.aten.add.Tensor, (gi, 1.0))
+      out.meta["val"] = val
+      g.output((out,))
+      root = torch.nn.Module()
+      setattr(root, "subgraph_record_event", sg_mod)
+      return fx.GraphModule(root, g)
+
+    tpu_gm = make_sync_gm("tpu")
+    stream_boundary.unwrap_stream_control_deps(tpu_gm, keep_cpu=True)
+    self.assertFalse(
+        any(
+            n.target is control_dependencies.control_deps
+            for n in tpu_gm.graph.nodes
+        )
+    )
+    self.assertFalse(hasattr(tpu_gm, "subgraph_record_event"))
+
+    cpu_gm = make_sync_gm("cpu")
+    stream_boundary.unwrap_stream_control_deps(cpu_gm, keep_cpu=True)
+    self.assertTrue(
+        any(
+            n.target is control_dependencies.control_deps
+            for n in cpu_gm.graph.nodes
+        )
+    )
+    stream_boundary.unwrap_stream_control_deps(cpu_gm, keep_cpu=False)
+    self.assertFalse(
+        any(
+            n.target is control_dependencies.control_deps
+            for n in cpu_gm.graph.nodes
+        )
     )
 
 
