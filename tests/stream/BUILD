@@ -58,6 +58,33 @@ torch_tpu_py_test(
     ],
 )
 
+# Errors of ops on a stream pinned to SparseCore, under the chip configuration
+# of stream_test.
+torch_tpu_py_test(
+    name = "stream_errors_test",
+    srcs = ["stream_errors_test.py"],
+    args = ["--test_mode=tpu"] + if_oss(
+        [],
+        ["--deepsea_chip_config_name=mpmd"],
+    ),
+    env = {
+        "TORCH_SHOW_CPP_STACKTRACES": "0",
+        "TORCH_TPU_INTERNAL_BLOCK_ON_STREAM_EXIT": "0",
+    },
+    tags = [
+        "nosan",  # *san builds are low-value for error tests.
+        # A device with SparseCore is required to allow for SparseCore pinning.
+        "requires-tpu-v5p",
+    ],
+    deps = [
+        "//shims/absl_py/testing:absltest",
+        "//shims/torch:pytorch",
+        "//src/torch_tpu",
+        "//tests:error_testing",
+        "//tests:oss_utils",
+    ],
+)
+
 torch_tpu_py_test(
     name = "copy_test",
     srcs = ["copy_test.py"],
@@ -97,6 +124,8 @@ torch_tpu_py_test(
 # The same tests on CUDA: the behavior TorchTPU matches, run where it is native.
 torch_tpu_py_test(
     name = "stream_integration_test_cuda",
+    # Takes ~185 s on a GPU slice, close to the 300 s moderate timeout.
+    timeout = "long",
     srcs = ["stream_integration_test.py"],
     # Inductor's compile worker pool cannot spawn in hermetic test runners.
     env = {"TORCHINDUCTOR_COMPILE_THREADS": "1"},
@@ -120,7 +149,7 @@ torch_tpu_py_test(
 
 # Stream patterns that need a process group: collectives and P2P on 8 ranks
 # (TPU only: the multi-process harness and P2P ops are TPU).
-# Three worker groups (one per test class, 8 ranks each) take ~110 s on v5e-8.
+# Six worker groups (one per test class, 8 ranks each) take ~240 s on v5e-8.
 torch_tpu_py_test(
     name = "stream_collectives_test",
     timeout = "long",
@@ -138,6 +167,7 @@ torch_tpu_py_test(
     ],
     deps = [
         "//shims/absl_py/testing:absltest",
+        "//shims/absl_py/testing:parameterized",
         "//shims/torch:pytorch",
         "//src/torch_tpu",
         "//src/torch_tpu/_internal/distributed:multiprocessing",
@@ -145,11 +175,13 @@ torch_tpu_py_test(
         "//src/torch_tpu/_internal/utils:test_utils",
         "//tests/distributed:continuous_test_utils",
         "//tests/distributed:distributed_utils",
+        "@pypi//jax",
     ],
 )
 
-# Postsubmit benchmark: a 1 GiB side-stream copy next to a matmul chain of equal
-# duration must overlap it. Contract tests belong in stream_integration_test.
+# Postsubmit benchmark: checks 1 GiB side-stream copy-compute overlap and logs
+# the cost of a wait between two streams. Contract tests belong in
+# stream_integration_test.
 torch_tpu_py_test(
     name = "stream_overlap_benchmark",
     srcs = ["stream_overlap_benchmark.py"],
@@ -165,6 +197,7 @@ torch_tpu_py_test(
         "//shims/absl_py/testing:absltest",
         "//shims/torch:pytorch",
         "//src/torch_tpu",
+        "//src/torch_tpu/_internal/utils:test_utils",
         "//tests:seed_test_utils",
     ],
 )
@@ -186,6 +219,7 @@ torch_tpu_py_test(
         "//shims/absl_py/testing:absltest",
         "//shims/torch:pytorch",
         "//src/torch_tpu",
+        "//src/torch_tpu/_internal/utils:test_utils",
         "//tests:seed_test_utils",
     ],
 )
