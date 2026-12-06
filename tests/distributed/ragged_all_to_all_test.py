@@ -17,6 +17,7 @@
 from absl.testing import absltest
 import torch
 from torch import distributed as dist
+from torch_tpu._internal import execution_mode
 from torch_tpu._internal.utils import test_utils as utils
 from torch_tpu._internal.distributed import multiprocessing
 from tests.distributed import continuous_test_utils
@@ -871,6 +872,51 @@ def run_ragged_all_to_all_compiled_autograd_test() -> None:
   )
 
 
+def run_ragged_all_to_all_unused_output_deferred_test() -> None:
+  """Verifies deferred ragged_all_to_all runs when ranks drop its output."""
+  rank = dist.get_rank()
+  world_size = dist.get_world_size()
+
+  ones = torch.ones(world_size, dtype=torch.int32, device="tpu")
+  offsets = torch.arange(world_size, dtype=torch.int32, device="tpu")
+  slots = torch.full((world_size,), rank, dtype=torch.int32, device="tpu")
+  operand = offsets + rank * world_size
+  blank = torch.zeros(world_size, dtype=torch.int32, device="tpu")
+  reduce_tensor = torch.full((5,), 5.0, device="tpu")
+  torch.accelerator.synchronize()
+
+  stream_a = torch.tpu.Stream()
+  stream_b = torch.tpu.Stream()
+  actual_exchange: torch.Tensor | None = None
+  with execution_mode.set_eager_mode(execution_mode.EagerMode.DEFER_AND_FUSE):
+    with torch.tpu.stream(stream_a):
+      out = torch.tpu.ops.ragged_all_to_all(
+          operand,
+          blank,
+          offsets,
+          ones,
+          slots,
+          ones,
+          dist.group.WORLD.group_name,
+      )
+      # Rank 0 reads its output; all other ranks drop theirs immediately.
+      if rank != 0:
+        del out
+    with torch.tpu.stream(stream_b):
+      dist.all_reduce(reduce_tensor)
+
+    if rank == 0:
+      actual_exchange = out.cpu()
+    actual_reduce = reduce_tensor.cpu()
+    torch.accelerator.synchronize()
+
+  if rank == 0:
+    assert actual_exchange is not None
+    expected_exchange = torch.arange(world_size, dtype=torch.int32) * world_size
+    utils.assert_close(actual_exchange, expected_exchange)
+  utils.assert_close(actual_reduce, torch.full((5,), 5.0 * world_size))
+
+
 class RaggedAllToAllTest(continuous_test_utils.TpuMultiProcContinuousTest):
   """Tests the ragged_all_to_all TPU collective operation and autograd.
 
@@ -921,6 +967,10 @@ class RaggedAllToAllTest(continuous_test_utils.TpuMultiProcContinuousTest):
   def test_ragged_all_to_all_compiled_autograd(self):
     """Tests fullgraph torch.compile forward and backward with padding."""
     run_ragged_all_to_all_compiled_autograd_test()
+
+  def test_ragged_all_to_all_unused_output_deferred(self):
+    """Tests deferred ragged_all_to_all when non-zero ranks drop its output."""
+    run_ragged_all_to_all_unused_output_deferred_test()
 
 
 if __name__ == "__main__":

@@ -2751,6 +2751,8 @@ inline std::ostream& operator<<(std::ostream& os, const OpName op_name) {
     case OpName::kDistributedReduceScatterTensor:
     case OpName::kDistributedReduceScatterTensorCoalesced:
     case OpName::kDistributedScatter:
+    case OpName::kRaggedAllToAll:
+    case OpName::kRaggedAllToAllOut:
       return true;
     default:
       return false;
