@@ -4157,6 +4157,15 @@ module {
     ):
       torch.tpu.ops.sparse_gather(row_pointers, indices, operand, 8)
 
+  @et.why_tpu_only("SparseCore stream pinning is TPU only.")
+  def test_sparse_pinned_stream_unsupported_device_without_sparse_core(self):
+    self._skip_unless_tpu_without_sparse_cores()
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""_set_core_pinning_mode(): sparse-pinned streams require a TPU device with SparseCore support""",
+    ):
+      torch.tpu.Stream(pinned="sparse")
+
   @et.why_tpu_only("Custom op sparse_gather_backward is TPU only.")
   def test_sparse_gather_backward_invalid_grad_output_dim(self):
     device = et.device()

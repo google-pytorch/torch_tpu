@@ -46,6 +46,7 @@
 #include "csrc/eager/tpu_hooks.h"
 #include "csrc/internal/device/vmem_capacity.h"
 #include "csrc/pjrt/pjrt_state.h"
+#include "csrc/pjrt/pjrt_utils.h"
 #include "pybind11/chrono.h"
 #include "pybind11/gil.h"
 #include "pybind11/native_enum.h"
@@ -225,6 +226,17 @@ int64_t PyNextStreamId(int64_t device_index) {
   TT_CHECK_THROW(device_index >= 0 && device_index < 8, error::kInvalidArgument)
       << "expected device index to be in range [0, 8), got " << device_index;
   return NextStreamId(device_index);
+}
+
+void PySetCorePinningMode(const c10::DeviceIndex device_index,
+                          const c10::StreamId stream_id,
+                          const CorePinningMode pinned) {
+  if (pinned == CorePinningMode::kSparseCore) {
+    TT_THROW_IF_ERROR(PjrtBackend::GetInstance().GetDevice().status());
+    TT_CHECK_THROW(TpuDeviceSupportsSparseCore(), error::kFailedPrecondition)
+        << "sparse-pinned streams require a TPU device with SparseCore support";
+  }
+  SetCorePinningMode(device_index, stream_id, pinned);
 }
 
 py::dict PyGetLocalDeviceAttributes() {
@@ -574,8 +586,8 @@ TT_PYBIND11_MODULE(_device_ops_backend, m) {
       .export_values()
       .finalize();
 
-  m.def("_set_core_pinning_mode", &SetCorePinningMode, py::arg("device_index"),
-        py::arg("stream_id"), py::arg("pinned"),
+  m.def("_set_core_pinning_mode", &PySetCorePinningMode,
+        py::arg("device_index"), py::arg("stream_id"), py::arg("pinned"),
         "Sets the pinning mode for the specified stream.");
 
   m.def("_set_window_num_stripes", &PySetWindowNumStripes,
