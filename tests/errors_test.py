@@ -5577,6 +5577,16 @@ class TpuVsGpuErrorTest(et.ErrorTestBase):
     ):
       torch.linspace(0, 10, -1, device=et.device(), out=out)
 
+  def test_randperm_negative_n(self):
+    out = torch.empty(0, dtype=torch.int64, device=et.device())
+
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""randperm(): expected n to be >= 0, got -1""",
+        gpu="""n must be non-negative, got-1""",
+    ):
+      torch.randperm(-1, out=out)
+
   def test_linspace_bool_error(self):
     with et.assert_raises_message(
         RuntimeError,
