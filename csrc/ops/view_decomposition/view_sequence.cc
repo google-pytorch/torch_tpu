@@ -37,6 +37,7 @@
 #include "absl/types/span.h"
 #include "c10/core/TensorImpl.h"
 #include "csrc/common/cache_key.h"
+#include "csrc/common/dimension_types.h"
 #include "csrc/common/dtype.h"
 #include "csrc/common/error_utils.h"
 #include "csrc/common/to_string.h"
@@ -242,6 +243,39 @@ bool ComputeStartAndLimit(const StridedLayout& layout_before_reshape,
   return true;
 }
 
+// Approximate number of TPU tiles an array of these sizes occupies: size-1
+// dimensions are dropped (they are not tiled), the two minor-most remaining
+// dimensions are split into (8, 128) tiles, and a single remaining dimension
+// into 1024-element tiles. Only used as a relative heuristic to compare the
+// sliced pre-reshape intermediate against the full reshape output. The tile
+// count never exceeds the element count, so it does not overflow int64_t.
+int64_t TpuTileCount(absl::Span<const int64_t> sizes) {
+  constexpr int64_t kSublanes = 8;
+  constexpr int64_t kLanes = 128;
+  auto ceil_div = [](int64_t x, int64_t m) { return (x + m - 1) / m; };
+  Dimensions dims;
+  for (int64_t size : sizes) {
+    if (size == 0) {
+      return 0;
+    }
+    if (size != 1) {
+      dims.push_back(size);
+    }
+  }
+  if (dims.empty()) {
+    return 1;
+  }
+  if (dims.size() == 1) {
+    return ceil_div(dims[0], kSublanes * kLanes);
+  }
+  int64_t count = 1;
+  for (size_t i = 0; i + 2 < dims.size(); ++i) {
+    count *= dims[i];
+  }
+  return count * ceil_div(dims[dims.size() - 2], kSublanes) *
+         ceil_div(dims.back(), kLanes);
+}
+
 // Suppose we have a non-overlapping, row-major layout, to which we apply a
 // reshape, and then a slice. Ideally, we would like to apply the slice
 // before the reshape, for several reasons:
@@ -292,6 +326,19 @@ bool ApplySliceBeforeReshape(const StridedLayout& layout_before,
       .new_sizes = GetSizes(desired_layout),
   };
   if (!ValidateReshape(actual_layout, post_slice_reshape)) {
+    return false;
+  }
+  // The rewrite saves work by not reshaping the whole base, but the slice is
+  // then materialized in the pre-reshape shape. TPU pads the two minor-most
+  // dimensions of an array to its tile, so when the pre-reshape shape has a
+  // narrow minor-most dimension that the reshape would have merged, the sliced
+  // intermediate can take more HBM than reshaping the whole base. E.g. the
+  // Qwen-Image VAE decoder reshapes (1, 576, 1, 2, 256, 2, 256, 2) ->
+  // (576, 1024, 512) and slices rows [512, 1024); slicing first yields
+  // (1, 576, 1, 1, 256, 2, 256, 2), which takes 32x the bytes of the whole
+  // (576, 1024, 512) reshape. Keep the original order in that case.
+  if (TpuTileCount(post_slice_reshape.base_sizes) >
+      TpuTileCount(reshape.new_sizes)) {
     return false;
   }
   // The slice only matches the storage offset and the last element of the
