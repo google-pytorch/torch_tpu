@@ -16,6 +16,8 @@
 
 #include "csrc/eager/traversal_utils.h"
 
+#include <vector>
+
 #include "absl/status/statusor.h"
 #include "absl/types/span.h"
 #include "csrc/common/cache_key.h"
@@ -361,6 +363,26 @@ TEST(PrepareTraversalsTest, AutoSkinnySparseCoreOffload) {
   EXPECT_THAT(actual[1]->execution_order(), testing::ElementsAre(list_b));
   EXPECT_THAT(actual[1]->outputs(), testing::ElementsAre(ref_b));
   EXPECT_EQ(actual[1]->core_pinning_mode(), CorePinningMode::kUnpinned);
+}
+
+TEST(PrepareTraversalsTest, AutoSkinnySparseCoreOffloadSkipsRaggedAllToAll) {
+  ScopedPythonContextCapturer capturer(OpName::kEmpty);
+  const Shape shape(Dimensions{8}, mlir::ElementType::F32);
+  for (const OpName op_name :
+       {OpName::kRaggedAllToAll, OpName::kRaggedAllToAllOut}) {
+    SCOPED_TRACE(op_name);
+    ASSERT_TRUE(IsDistributedOp(op_name));
+    TT_ASSERT_OK_AND_ASSIGN(
+        const std::vector<DeviceBufferRef> refs,
+        DeviceBufferList::CreateDeferred(op_name, DummyBuilder, {},
+                                         OpParamCacheKeys::Empty(), {shape}));
+    const auto actual = PrepareTraversals(
+        {refs[0].device_buffer_list()}, {},
+        PrepareTraversalsOptions{.skinny_sparse_core_offload_mode =
+                                     SkinnySparseCoreOffload::kEnabled});
+    ASSERT_EQ(actual.size(), 1);
+    EXPECT_EQ(actual[0]->core_pinning_mode(), CorePinningMode::kUnpinned);
+  }
 }
 
 TEST(PrepareTraversalsTest,

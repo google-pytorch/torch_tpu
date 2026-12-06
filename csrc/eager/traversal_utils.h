@@ -49,8 +49,9 @@ struct PrepareTraversalsOptions {
   // skinny_sparse_core_offload_mode.
   CorePinningMode core_pinning_mode = CorePinningMode::kUnpinned;
   // Whether to automatically pin traversals that are singular collective ops
-  // ("skinny collectives") to the SparseCore. Ignored if CorePinningMode has
-  // an explicit pinning.
+  // ("skinny collectives") to the SparseCore, except for
+  // `torch.tpu.ops.ragged_all_to_all`. Ignored if CorePinningMode has an
+  // explicit pinning.
   SkinnySparseCoreOffload skinny_sparse_core_offload_mode =
       SkinnySparseCoreOffload::kDisabled;
 };

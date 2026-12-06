@@ -86,6 +86,9 @@ _WHILE_LOOP_TARGETS = (
     torch.ops.higher_order.while_loop_stack_output,
 )
 
+# At import, so that the ops are marked before PyTorch traces the first graph.
+collective_ops.keep_unread_tpu_collectives()
+
 
 def _submit_handshake(
     executable_unique_identifier: str,

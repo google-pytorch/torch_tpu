@@ -206,6 +206,10 @@ def _get_collective_op(node: torch.fx.Node) -> Any | None:
   return None
 
 
+# Names under which a collective node can carry its process group argument.
+_GROUP_ARGUMENT_NAMES = ("group_name", "group", "process_group_name")
+
+
 def _extract_process_group_id_from_node(
     node: torch.fx.Node,
 ) -> ProcessGroupId:
@@ -231,23 +235,21 @@ def _extract_process_group_id_from_node(
     )
 
   group: Any = None
-  if "group_name" in node.kwargs:
-    group = node.kwargs["group_name"]
-  elif "group" in node.kwargs:
-    group = node.kwargs["group"]
+  keyword = next((n for n in _GROUP_ARGUMENT_NAMES if n in node.kwargs), None)
+  if keyword is not None:
+    group = node.kwargs[keyword]
   else:
     # When arguments are passed positionally in node.args, their position
     # differs per collective op (e.g. index 2 for all_reduce, index 3 for
     # reduce_scatter_tensor). Inspecting schema.arguments allows dynamically
-    # locating the 'group_name' or 'group' parameter for any collective op
-    # overload.
+    # locating the process group parameter for any collective op overload.
     schema = getattr(node.target, "_schema", None)
     if schema is None and hasattr(collective_op, "default"):
       schema = getattr(collective_op.default, "_schema", None)
 
     if schema is not None:
       for idx, arg in enumerate(schema.arguments):
-        if arg.name in ("group_name", "group") and idx < len(node.args):
+        if arg.name in _GROUP_ARGUMENT_NAMES and idx < len(node.args):
           group = node.args[idx]
           break
 

@@ -15,8 +15,10 @@
 """Tests for ragged_all_to_all in a distributed environment on TPU."""
 
 from absl.testing import absltest
+from absl.testing import parameterized
 import torch
 from torch import distributed as dist
+from torch_tpu._internal import execution_mode
 from torch_tpu._internal.utils import test_utils as utils
 from torch_tpu._internal.distributed import multiprocessing
 from tests.distributed import continuous_test_utils
@@ -871,6 +873,45 @@ def run_ragged_all_to_all_compiled_autograd_test() -> None:
   )
 
 
+def run_ragged_all_to_all_unused_output_deferred_test(use_out: bool) -> None:
+  """Tests that every rank runs a deferred exchange that only rank 0 reads."""
+  rank = dist.get_rank()
+  world_size = dist.get_world_size()
+
+  operand = torch.arange(world_size, dtype=torch.int32).tpu() + rank + 1
+  output = torch.zeros(world_size, dtype=torch.int32).tpu()
+  input_offsets = torch.arange(world_size, dtype=torch.int32).tpu()
+  sizes = torch.ones(world_size, dtype=torch.int32).tpu()
+  output_offsets = torch.full((world_size,), rank, dtype=torch.int32).tpu()
+  out = torch.empty_like(output) if use_out else None
+  torch.accelerator.synchronize()
+
+  with execution_mode.set_eager_mode(execution_mode.EagerMode.DEFER_AND_FUSE):
+    if rank == 0:
+      # Only rank 0 computes this and the add below, so neither may fuse with
+      # the exchange.
+      operand = -operand
+    result = torch.tpu.ops.ragged_all_to_all(
+        operand,
+        output,
+        input_offsets,
+        sizes,
+        output_offsets,
+        sizes,
+        dist.group.WORLD.group_name,
+        out=out,
+    )
+    if rank == 0:
+      # Rank 0 receives one row from each rank: its own, negated, comes first.
+      expected = torch.arange(1, world_size + 1, dtype=torch.int32)
+      expected[0] *= -1
+      utils.assert_close((result + 1).cpu(), expected + 1)
+    # Drop the last reference. The exchange must run on the other ranks even
+    # though nothing reads it there.
+    del out, result
+    torch.accelerator.synchronize()
+
+
 class RaggedAllToAllTest(continuous_test_utils.TpuMultiProcContinuousTest):
   """Tests the ragged_all_to_all TPU collective operation and autograd.
 
@@ -921,6 +962,11 @@ class RaggedAllToAllTest(continuous_test_utils.TpuMultiProcContinuousTest):
   def test_ragged_all_to_all_compiled_autograd(self):
     """Tests fullgraph torch.compile forward and backward with padding."""
     run_ragged_all_to_all_compiled_autograd_test()
+
+  @parameterized.named_parameters(("functional", False), ("out", True))
+  def test_ragged_all_to_all_unused_output_deferred(self, use_out: bool):
+    """Tests deferred ragged_all_to_all when only rank 0 reads its output."""
+    run_ragged_all_to_all_unused_output_deferred_test(use_out)
 
 
 if __name__ == "__main__":
