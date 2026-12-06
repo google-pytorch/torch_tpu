@@ -19,6 +19,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <utility>
 #include <vector>
@@ -365,13 +366,14 @@ c10::Stream TpuDeviceGuardImpl::GetDefaultStream(c10::Device d) const {
 void TpuDeviceGuardImpl::Record(void** event, const c10::Stream& stream,
                                 const c10::DeviceIndex device_index,
                                 const c10::EventFlag flag) const {
-  if (*event != nullptr) {
-    this->destroyEvent(*event, device_index);
-  }
   TT_ASSIGN_OR_THROW(EventSnapshot snapshot,
                      MaterializeStream(stream.device_index(), stream.id(),
                                        MaterializationReason::kExplicitSync));
-  *event = new EventSnapshot(std::move(snapshot));
+  auto new_snapshot = std::make_unique<EventSnapshot>(std::move(snapshot));
+  if (*event != nullptr) {
+    this->destroyEvent(*event, device_index);
+  }
+  *event = new_snapshot.release();
 }
 void TpuDeviceGuardImpl::Block(void* event, const c10::Stream& stream) const {
   EventSnapshot* snapshot = reinterpret_cast<EventSnapshot*>(event);
