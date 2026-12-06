@@ -633,9 +633,9 @@ constexpr NonzeroKernelId GetNonzeroKernelId(const int64_t rank,
 }
 
 template <mlir::ElementType kDtype, int kRank, int64_t kTileMinorDim = 128>
-UnboundedDynamicKernelRegistration GetNonzeroUnboundedDynamicKernel() {
+LegacyUnboundedDynamicKernelRegistration GetNonzeroUnboundedDynamicKernel() {
   return {
-      .kernel = UnboundedDynamicKernel{
+      .kernel = LegacyUnboundedDynamicKernel{
           .build =
               BuildNonzeroIndicesExecutableFn<kDtype, kRank, kTileMinorDim>,
           .metadata = MakeNonzeroDynamicMetadata(
@@ -653,7 +653,7 @@ UnboundedDynamicKernelRegistration GetNonzeroUnboundedDynamicKernel() {
 // Appends the `kDtype` kernels to `kernels`.
 template <mlir::ElementType kDtype>
 void AppendNonzeroKernels(
-    std::vector<UnboundedDynamicKernelRegistration>& kernels) {
+    std::vector<LegacyUnboundedDynamicKernelRegistration>& kernels) {
   // 1-D: one kernel for each of XLA's default 1-D tiles for `kDtype`, T(B),
   // that holds at least one 128-word storage row. NonzeroInputLayout adds the
   // rest of the layout, e.g. the (128)(4,1) of U8[N]{0:T(1024)(128)(4,1)}.
@@ -678,9 +678,9 @@ void AppendNonzeroKernels(
 
 }  // namespace
 
-std::vector<UnboundedDynamicKernelRegistration>
+std::vector<LegacyUnboundedDynamicKernelRegistration>
 GetNonzeroUnboundedDynamicKernels() {
-  std::vector<UnboundedDynamicKernelRegistration> kernels;
+  std::vector<LegacyUnboundedDynamicKernelRegistration> kernels;
   AppendNonzeroKernels<mlir::ElementType::F32>(kernels);
   AppendNonzeroKernels<mlir::ElementType::UI8>(kernels);
   AppendNonzeroKernels<mlir::ElementType::PRED>(kernels);

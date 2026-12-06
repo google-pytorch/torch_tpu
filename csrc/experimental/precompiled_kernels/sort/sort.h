@@ -22,13 +22,13 @@
 namespace torch_tpu {
 
 // Returns the Mosaic sort kernel, for registration with
-// `UnboundedDynamicKernelRegistry`. It is opt-in, so it only runs when
+// `LegacyUnboundedDynamicKernelRegistry`. It is opt-in, so it only runs when
 // TORCH_TPU_INTERNAL_USE_UNBOUNDED_DYNAMIC_KERNELS is "all".
 //
 // For now it serves `torch.sort(x)` and `torch.sort(x, stable=True)` of a 1-D
 // int32 tensor of exactly 1024 elements: ascending, along dim -1. Its sort is
 // stable, so both share one executable.
-UnboundedDynamicKernelRegistration GetSortUnboundedDynamicKernel();
+LegacyUnboundedDynamicKernelRegistration GetSortUnboundedDynamicKernel();
 
 }  // namespace torch_tpu
 

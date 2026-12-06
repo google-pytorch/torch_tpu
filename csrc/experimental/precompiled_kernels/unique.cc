@@ -436,10 +436,11 @@ UnboundedDynamicExecutionMetadata MakeUniqueMetadata(
 
 template <mlir::ElementType kDtype, UniqueOutput kOutputType,
           int64_t kInputTileMinor>
-UnboundedDynamicKernelRegistration GetUniqueKernel(const UniqueKernelId id) {
+LegacyUnboundedDynamicKernelRegistration GetUniqueKernel(
+    const UniqueKernelId id) {
   const bool counts = kOutputType == UniqueOutput::kCounts;
   return {
-      .kernel = UnboundedDynamicKernel{
+      .kernel = LegacyUnboundedDynamicKernel{
           .build =
               BuildUniqueExecutableFn<kDtype, kOutputType, kInputTileMinor>,
           .metadata = MakeUniqueMetadata(
@@ -464,10 +465,10 @@ UnboundedDynamicKernelRegistration GetUniqueKernel(const UniqueKernelId id) {
 // Returns one kernel per default input tile of `kDtype`: T(1024) to
 // T(128 * packing).
 template <mlir::ElementType kDtype, UniqueOutput kOutputType>
-std::vector<UnboundedDynamicKernelRegistration> GetUniqueKernels() {
+std::vector<LegacyUnboundedDynamicKernelRegistration> GetUniqueKernels() {
   const int64_t packing =
       ElementsPerWord(ConvertTo<xla::PrimitiveType>(kDtype));
-  std::vector<UnboundedDynamicKernelRegistration> kernels = {
+  std::vector<LegacyUnboundedDynamicKernelRegistration> kernels = {
       GetUniqueKernel<kDtype, kOutputType, 1024>(
           UniqueKernelId::kInputMinorTile1024),
       GetUniqueKernel<kDtype, kOutputType, 512>(
@@ -485,7 +486,7 @@ std::vector<UnboundedDynamicKernelRegistration> GetUniqueKernels() {
 
 template <mlir::ElementType kDtype>
 void AppendUniqueKernels(
-    std::vector<UnboundedDynamicKernelRegistration>& kernels) {
+    std::vector<LegacyUnboundedDynamicKernelRegistration>& kernels) {
   absl::c_move(GetUniqueKernels<kDtype, UniqueOutput::kValues>(),
                std::back_inserter(kernels));
   absl::c_move(GetUniqueKernels<kDtype, UniqueOutput::kCounts>(),
@@ -494,9 +495,9 @@ void AppendUniqueKernels(
 
 }  // namespace
 
-std::vector<UnboundedDynamicKernelRegistration>
+std::vector<LegacyUnboundedDynamicKernelRegistration>
 GetUniqueUnboundedDynamicKernels() {
-  std::vector<UnboundedDynamicKernelRegistration> kernels;
+  std::vector<LegacyUnboundedDynamicKernelRegistration> kernels;
   AppendUniqueKernels<mlir::ElementType::I32>(kernels);
   AppendUniqueKernels<mlir::ElementType::F32>(kernels);
   AppendUniqueKernels<mlir::ElementType::BF16>(kernels);

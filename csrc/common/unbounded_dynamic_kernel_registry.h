@@ -47,7 +47,7 @@ struct UnboundedDynamicOpInfo {
 
 // An unbounded-dynamic kernel that the compilation cache can load instead of
 // compiling a traced computation.
-struct UnboundedDynamicKernel {
+struct LegacyUnboundedDynamicKernel {
   using BuildFn =
       absl::StatusOr<std::unique_ptr<xla::PjRtLoadedExecutable>> (*)(
           xla::PjRtClient& client, UniqueCompileOptions compile_options);
@@ -65,8 +65,8 @@ struct UnboundedDynamicKernel {
 // A kernel to register. Graphs with the extentless key of `kernel.key` can find
 // it, as can graphs with any of the extentless keys in
 // `additional_search_keys`.
-struct UnboundedDynamicKernelRegistration {
-  UnboundedDynamicKernel kernel;
+struct LegacyUnboundedDynamicKernelRegistration {
+  LegacyUnboundedDynamicKernel kernel;
   std::vector<ExtentlessKey> additional_search_keys;
 };
 
@@ -74,14 +74,14 @@ struct UnboundedDynamicKernelRegistration {
 // key. Several kernels may share an extentless key, e.g. with different
 // compatibility predicates; a lookup returns the first compatible one in
 // registration order.
-class UnboundedDynamicKernelRegistry {
+class LegacyUnboundedDynamicKernelRegistry {
  public:
-  static UnboundedDynamicKernelRegistry& GetInstance();
+  static LegacyUnboundedDynamicKernelRegistry& GetInstance();
 
-  UnboundedDynamicKernelRegistry(const UnboundedDynamicKernelRegistry&) =
-      delete;
-  UnboundedDynamicKernelRegistry& operator=(
-      const UnboundedDynamicKernelRegistry&) = delete;
+  LegacyUnboundedDynamicKernelRegistry(
+      const LegacyUnboundedDynamicKernelRegistry&) = delete;
+  LegacyUnboundedDynamicKernelRegistry& operator=(
+      const LegacyUnboundedDynamicKernelRegistry&) = delete;
 
   // Registers `registration.kernel` under its `key`, that key's extentless key
   // and each of `registration.additional_search_keys`, so that graphs with any
@@ -89,31 +89,33 @@ class UnboundedDynamicKernelRegistry {
   // static initialization; it is not synchronized with lookups. Returns
   // kAlreadyExists if a kernel is already registered under
   // `registration.kernel.key`.
-  absl::Status RegisterKernel(UnboundedDynamicKernelRegistration registration);
+  absl::Status RegisterKernel(
+      LegacyUnboundedDynamicKernelRegistration registration);
 
   // Returns the first kernel registered under `key`, in registration order,
   // whose compatibility predicate accepts the given logical input and output
   // shapes, or null if there is none.
-  [[nodiscard]] const UnboundedDynamicKernel* absl_nullable
+  [[nodiscard]] const LegacyUnboundedDynamicKernel* absl_nullable
   FindUnboundedDynamicKernel(const ExtentlessKey& key,
                              absl::Span<const Shape> input_shapes,
                              absl::Span<const Shape> output_shapes) const;
 
  private:
   // Owns the kernels, indexed by their exact cache key.
-  using KernelMap = absl::flat_hash_map<CompilationCacheKey,
-                                        std::unique_ptr<UnboundedDynamicKernel>,
-                                        CompilationCacheKey::Hash>;
+  using KernelMap =
+      absl::flat_hash_map<CompilationCacheKey,
+                          std::unique_ptr<LegacyUnboundedDynamicKernel>,
+                          CompilationCacheKey::Hash>;
   // Non-owning index from extentless key to the kernels registered under it, in
   // registration order. Pointers point into `KernelMap`'s heap-allocated
   // values, which are never freed or moved (the registry is append-only).
   using KeysMap =
       absl::flat_hash_map<ExtentlessKey,
-                          std::vector<const UnboundedDynamicKernel*>,
+                          std::vector<const LegacyUnboundedDynamicKernel*>,
                           ExtentlessKey::Hash>;
 
-  friend class absl::NoDestructor<UnboundedDynamicKernelRegistry>;
-  UnboundedDynamicKernelRegistry() = default;
+  friend class absl::NoDestructor<LegacyUnboundedDynamicKernelRegistry>;
+  LegacyUnboundedDynamicKernelRegistry() = default;
 
   KernelMap kernels_;
   KeysMap extentless_map_;

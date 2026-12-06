@@ -344,8 +344,8 @@ ExtentlessKey MmCacheKey(const ElementType dtype, const Precision precision) {
 }
 
 template <ElementType kDtype, Precision kPrecision>
-UnboundedDynamicKernel GetMatmulKernel() {
-  return UnboundedDynamicKernel{
+LegacyUnboundedDynamicKernel GetMatmulKernel() {
+  return LegacyUnboundedDynamicKernel{
       .build = BuildMatmulExecutableFn<kDtype, kPrecision>,
       .metadata = MakeMatmulMetadata(kDtype, IsMatmulCompatible<kDtype>),
       .key = MakeUnboundedDynamicKernelCacheKey(
@@ -357,7 +357,7 @@ UnboundedDynamicKernel GetMatmulKernel() {
 
 }  // namespace
 
-std::vector<UnboundedDynamicKernelRegistration>
+std::vector<LegacyUnboundedDynamicKernelRegistration>
 GetMatmulUnboundedDynamicKernels() {
   constexpr Precision kDefault =
       Precision::DEFAULT;                       // EXPLICIT_PRECISION_OK=key

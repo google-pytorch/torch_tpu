@@ -2006,9 +2006,50 @@ Please use clone() or contiguous() to copy the tensor before writing""",
           tpu="""scaled_dot_product_fused_attention_overrideable(): expected at most one batch dim not equal to 1 when a batch dim is dynamic, got shape [4, 3, 4, 16, 32]""",
       ):
         # cpu() is needed because the error is triggered inside the op builder.
+        torch.ops.aten._scaled_dot_product_fused_attention_overrideable(
+            query, key, value
+        )[0].cpu()
+
+  @et.why_tpu_only(
+      "Tests TorchTPU bounded-dynamism SDPA batch dimension validation."
+  )
+  def test_scaled_dot_product_attention_mismatched_dynamic_batch_dim(self):
+    with execution_mode.set_eager_mode(EagerMode.DEFER_AND_FUSE):
+      query = torch.ones(2, 4, 16, 32, device=et.device())
+      key = torch.ones(2, 4, 16, 32, device=et.device())
+      value = torch.ones(2, 4, 16, 32, device=et.device())
+      dynamism.mark_dynamic(query, 0, 2, 4)
+
+      with et.assert_raises_message(
+          RuntimeError,
+          tpu="""scaled_dot_product_fused_attention_overrideable(): expected 4D SDPA operands to have matching batch dimension dynamicness and size/bound, got tensor<2x4x16x32xf32> vs target batch size/bound 4 (dynamic)""",
+      ):
+        # cpu() is needed because the error is triggered inside the op builder.
         torch.nn.functional.scaled_dot_product_attention(
             query, key, value
         ).cpu()
+
+  @et.why_tpu_only(
+      "Tests internal _scaled_dot_product_fused_attention_overrideable 5D"
+      " bounded-dynamism batch validation."
+  )
+  def test_scaled_dot_product_fused_attention_overrideable_5d_mismatched_dynamic_batch(
+      self,
+  ):
+    with execution_mode.set_eager_mode(EagerMode.DEFER_AND_FUSE):
+      query = torch.ones(2, 1, 4, 16, 32, device=et.device())
+      key = torch.ones(2, 1, 4, 16, 32, device=et.device())
+      value = torch.ones(2, 1, 4, 16, 32, device=et.device())
+      dynamism.mark_dynamic(query, 0, 2, 4)
+
+      with et.assert_raises_message(
+          RuntimeError,
+          tpu="""scaled_dot_product_fused_attention_overrideable(): expected SDPA operands with rank != 4 to have matching batch dimensions and bounds, got tensor<?x1x4x16x32xf32, #stablehlo.bounds<4, ?, ?, ?, ?>>, tensor<2x1x4x16x32xf32> and tensor<2x1x4x16x32xf32>""",
+      ):
+        # cpu() is needed because the error is triggered inside the op builder.
+        torch.ops.aten._scaled_dot_product_fused_attention_overrideable(
+            query, key, value
+        )[0].cpu()
 
   @et.why_tpu_only(
       "Tests internal _scaled_dot_product_fused_attention_overrideable SHLO"
@@ -2017,13 +2058,13 @@ Please use clone() or contiguous() to copy the tensor before writing""",
   def test_scaled_dot_product_fused_attention_overrideable_mismatched_rank(
       self,
   ):
-    query = torch.ones(2, 4, 16, 32, device=et.device())
-    key = torch.ones(4, 16, 32, device=et.device())
-    value = torch.ones(2, 4, 16, 32, device=et.device())
+    query = torch.ones(2, 3, 4, 16, 32, device=et.device())
+    key = torch.ones(3, 4, 16, 32, device=et.device())
+    value = torch.ones(2, 3, 4, 16, 32, device=et.device())
 
     with et.assert_raises_message(
         RuntimeError,
-        tpu="""scaled_dot_product_fused_attention_overrideable(): expected query, key and value to have the same rank >= 3, got 4, 3 and 4""",
+        tpu="""scaled_dot_product_fused_attention_overrideable(): expected query, key and value to have matching batch dims with rank >= 3 or broadcastable 3D/4D ranks, got 5, 4 and 5""",
     ):
       # cpu() is needed because the error is triggered inside the op builder.
       torch.ops.aten._scaled_dot_product_fused_attention_overrideable(
@@ -5544,6 +5585,14 @@ module {
     ):
       torch.ops.ao.reload(y, torch.device("tpu", 1))
 
+  def _reset_libtpu_version_for_test(self) -> None:
+    original_version = env.get_libtpu_version()
+    # Cleanups run LIFO: reset to unset first, then restore original_version.
+    if original_version is not None:
+      self.addCleanup(env.set_libtpu_version, original_version)
+    self.addCleanup(env.reset_libtpu_version_for_testing)
+    env.reset_libtpu_version_for_testing()
+
   @parameterized.named_parameters(
       ("non_numeric", "not_a_version"),
       ("double_dot", "1..2"),
@@ -5551,8 +5600,7 @@ module {
   )
   @et.why_tpu_only("libtpu only present for TPU devices.")
   def test_invalid_libtpu_version(self, version: str):
-    env.reset_libtpu_version_for_testing()
-    self.addCleanup(env.reset_libtpu_version_for_testing)
+    self._reset_libtpu_version_for_test()
 
     with et.assert_raises_message(
         RuntimeError,
@@ -5570,8 +5618,7 @@ module {
   )
   @et.why_tpu_only("libtpu only present for TPU devices.")
   def test_overflowing_libtpu_version(self, version: str, component: str):
-    env.reset_libtpu_version_for_testing()
-    self.addCleanup(env.reset_libtpu_version_for_testing)
+    self._reset_libtpu_version_for_test()
 
     with et.assert_raises_message(
         RuntimeError,
@@ -5581,8 +5628,7 @@ module {
 
   @et.why_tpu_only("libtpu only present for TPU devices.")
   def test_reset_different_libtpu_version(self):
-    env.reset_libtpu_version_for_testing()
-    self.addCleanup(env.reset_libtpu_version_for_testing)
+    self._reset_libtpu_version_for_test()
 
     env.set_libtpu_version("0.1.0")
     with et.assert_raises_message(

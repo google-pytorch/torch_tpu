@@ -317,7 +317,7 @@ class CompilationCache {
   // and enqueues compilations if necessary.
   //
   // A static cache miss is served by a compatible kernel from
-  // `UnboundedDynamicKernelRegistry` only if `unbounded_dynamic_op` is
+  // `LegacyUnboundedDynamicKernelRegistry` only if `unbounded_dynamic_op` is
   // populated (for an eligible single-op eager graph) and
   // TORCH_TPU_INTERNAL_USE_UNBOUNDED_DYNAMIC_KERNELS enables the kernel (by
   // default, only kernels that are `enabled_by_default`).
@@ -406,8 +406,8 @@ class CompilationCache {
     // is true); passed to `EnqueueCompilation` instead of building the traced
     // computation.
     std::optional<CompilationCacheKey> unbounded_dynamic_key;
-    UnboundedDynamicKernel::BuildFn absl_nullable unbounded_dynamic_builder =
-        nullptr;
+    LegacyUnboundedDynamicKernel::BuildFn
+        absl_nullable unbounded_dynamic_builder = nullptr;
   };
 
   // Returns a pointer to the tier-1 cache entry for `key` in the cache selected
@@ -490,7 +490,8 @@ class CompilationCache {
   // by a Traversal. This is used to create metadata for bounded dynamic cache
   // entries.
   //  - unbounded_dynamic_op: Single-op metadata when a static cache miss may
-  //    be served by a compatible kernel from `UnboundedDynamicKernelRegistry`.
+  //    be served by a compatible kernel from
+  //    `LegacyUnboundedDynamicKernelRegistry`.
   //  - skip_dynamic_lookup_and_compilation: If true, only do lookups in the
   // static cache, and create a new static cache entry if needed.
   //
@@ -648,8 +649,8 @@ class CompilationCache {
   // If true, the cache will dump the input StableHLO module for any cache
   // misses.
   bool dump_on_cache_miss_ ABSL_GUARDED_BY(cache_mutex_) = false;
-  // Which kernels of the `UnboundedDynamicKernelRegistry` a cache miss may load
-  // instead of compiling the traced computation, provided
+  // Which kernels of the `LegacyUnboundedDynamicKernelRegistry` a cache miss
+  // may load instead of compiling the traced computation, provided
   // `unbounded_dynamic_op` is populated. Initialized from
   // TORCH_TPU_INTERNAL_USE_UNBOUNDED_DYNAMIC_KERNELS when the cache is created,
   // which crashes if the value is invalid; `kDefault` when unset.

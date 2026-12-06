@@ -28,6 +28,7 @@
 #include "csrc/common/cache_key.h"
 #include "csrc/common/compilation.h"
 #include "csrc/common/fingerprint_utils.h"
+#include "xla/pjrt/pjrt_client.h"
 #include "xla/pjrt/pjrt_device_dimensions.h"
 #include "xla/pjrt/pjrt_executable.h"
 
@@ -47,6 +48,10 @@ template <typename Sink>
 void AbslStringify(Sink& sink, const CacheTier tier) {
   absl::Format(&sink, "%s", absl::FormatStreamed(tier));
 }
+
+// Returns a string that identifies the PjRt runtime behind `client`: its
+// platform version, C API version, and runtime ABI version if it reports one.
+absl::StatusOr<std::string> GetPjRtVersion(const xla::PjRtClient& client);
 
 // Returns the fingerprint of the TorchTPU binary version. The intent is to
 // detect potential change in TorchTPU's behavior: whenever this changes, we

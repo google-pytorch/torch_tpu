@@ -61,6 +61,22 @@ pybind_extension(
 )
 
 pybind_extension(
+    name = "errors_impl",
+    srcs = ["//csrc/internal:errors_impl.cc"],
+    common_lib_packages = [
+        "torch_tpu/csrc/common",
+    ],
+    py_deps = [
+        "//shims/torch:pytorch",
+    ],
+    deps = [
+        "//csrc/common:error_utils",
+        "//csrc/common:pybind_error_utils",
+        "//shims/torch:torch_headers",
+    ],
+)
+
+pybind_extension(
     # Internal testing utilities.
     name = "testing",
     srcs = ["//csrc/internal:testing.cc"],

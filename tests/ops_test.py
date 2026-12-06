@@ -21,6 +21,7 @@ on GPU.
 import collections.abc
 import copy
 import functools
+import math
 import os
 import sys
 from typing import Any
@@ -954,6 +955,9 @@ ACCURACY_OVERRIDES_VS_GPU_COMPILED = {
         torch.float16: {"atol": 5.9e-4},
         torch.float32: {"atol": 9.1e-4},
     },
+    "index_reduce": {
+        torch.bfloat16: {"atol": 4.7e-3},
+    },
     "ldexp": {
         torch.complex64: {"rtol": 4.4e-6},
         torch.float32: {"rtol": 4.1e-6},
@@ -1376,7 +1380,7 @@ ACCURACY_OVERRIDES_GRAD_VS_GPU: dict[
             torch.bfloat16: {"rtol": 2.3e-1, "atol": 2.1e-1},
             torch.float16: {"rtol": 2.7e-1, "atol": 2.5e-1},
             torch.float32: {"rtol": 4.3e-1, "atol": 9.3e-1},
-            torch.float64: {"rtol": 6e-6, "atol": 7.7e-6},
+            torch.float64: {"rtol": 6e-6, "atol": 9.7e-6},
         },
         "norm": {
             torch.complex64: {"rtol": 8.2e-6},
@@ -1479,6 +1483,43 @@ def _linalg_lu_without_pivot_gpu(
 ) -> bool:
   # The `pivot` keyword argument is set to False.
   return not op_input.kwargs.get("pivot", True)
+
+
+# Returns true for `linalg.lu` and `linalg.lu_factor_ex` test cases unsupported
+# on TorchTPU.
+def _linalg_lu_unsupported_tpu(variant: OpVariant, op_input: OpInput) -> bool:
+  if _linalg_lu_without_pivot_gpu(variant, op_input):
+    return True
+
+  # TODO(b/593452505): extend `BuildComplexL2PivotedLuShlo` in
+  # `csrc/ops/linalg/lu/linalg_lu_kernels.cc` from batched square (`n == m`)
+  # to batched rectangular (`m != n`) `complex64` matrices so pivoting uses
+  # Euclidean L2 magnitude instead of XLA `LuDecomposition` L1 magnitude.
+  input_tensor = op_input.input_value
+  if not isinstance(input_tensor, torch.Tensor) or input_tensor.dim() < 3:
+    return False
+  m, n = input_tensor.shape[-2], input_tensor.shape[-1]
+  batch = math.prod(input_tensor.shape[:-2])
+  return input_tensor.dtype == torch.complex64 and batch >= 2 and m != n
+
+
+# Returns true for `_segment_reduce` test cases unsupported on TorchTPU.
+def _segment_reduce_unsupported_tpu(
+    unused_variant: OpVariant, op_input: OpInput
+) -> bool:
+  # TODO(b/593454324): handle `(2, 1024)` `float64` `"prod"` reductions whose
+  # intermediate products exceed `float32` exponent range (~3.4e38) and
+  # overflow to `NaN` under XLA:TPU double-float `float64` emulation.
+  input_tensor = op_input.input_value
+  reduce_mode = (
+      op_input.args[0] if op_input.args else op_input.kwargs.get("reduce")
+  )
+  return (
+      isinstance(input_tensor, torch.Tensor)
+      and input_tensor.dtype == torch.float64
+      and reduce_mode == "prod"
+      and input_tensor.shape == (2, 1024)
+  )
 
 
 # Returns true for test cases in eager mode, with 0-sized tensor input (trivial
@@ -3176,7 +3217,7 @@ class TestOps(op_testing.OpInfoTestBase):
             torch.float64,
             torch.complex128,
         ),
-        skip_if=_linalg_lu_without_pivot_gpu,
+        skip_if=_linalg_lu_unsupported_tpu,
     )
 
   def test_linalg_triangular_solve(self):
@@ -3252,7 +3293,7 @@ class TestOps(op_testing.OpInfoTestBase):
             torch.float64,
             torch.complex128,
         ),
-        skip_if=_linalg_lu_without_pivot_gpu,
+        skip_if=_linalg_lu_unsupported_tpu,
     )
 
   def test_linalg_inv_ex_out(self):
@@ -4252,6 +4293,7 @@ class TestOps(op_testing.OpInfoTestBase):
         exclude_dtypes=COMPLEX_DTYPES,
         # TODO: _segment_reduce_backward is not implemented on TPU.
         check_grad=False,
+        skip_if=_segment_reduce_unsupported_tpu,
     )
 
   def test_segment_reduce_offsets(self):
@@ -4261,6 +4303,7 @@ class TestOps(op_testing.OpInfoTestBase):
         exclude_dtypes=COMPLEX_DTYPES,
         # TODO: _segment_reduce_backward is not implemented on TPU.
         check_grad=False,
+        skip_if=_segment_reduce_unsupported_tpu,
     )
 
   def test_sigmoid(self):

@@ -26,6 +26,7 @@ import re
 
 from absl.testing import absltest
 from absl.testing import flagsaver
+from perflab import batch_sweep_benchmarks
 from perflab import export as export_lib
 from perflab import measure as measure_lib
 from perflab import target as target_lib
@@ -38,18 +39,40 @@ _TORCH_BENCHMARK_SCRIPT = "perflab/torch_benchmark_test.py"
 _LAYER_BENCHMARK_SCRIPT = "perflab/torch_layer_benchmark_test.py"
 _DISTRIBUTED_RUNNER_SCRIPT = "perflab/distributed_runner.py"
 
-# The scripts that run every case on a single device, and the name pattern of
-# their shards, whose groups are the shard index and the number of shards.
-# Layer shards are not named `torch_*`: the MLCompass regression alerts select
-# benchmarks by that prefix.
-_SINGLE_DEVICE_SHARD_NAME_RES = {
-    _TORCH_BENCHMARK_SCRIPT: re.compile(
-        r"^torch_benchmarks_shard_(\d+)_of_(\d+)$"
-    ),
-    _LAYER_BENCHMARK_SCRIPT: re.compile(
-        r"^layer_benchmarks_shard_(\d+)_of_(\d+)$"
-    ),
+# The scripts that run every case on a single device.
+_SINGLE_DEVICE_SCRIPTS = (_TORCH_BENCHMARK_SCRIPT, _LAYER_BENCHMARK_SCRIPT)
+
+# The sharded suites, and the script that each runs. A shard of a suite is named
+# `<suite>_shard_<index>_of_<number of shards>`. Only the regular model shards
+# are named `torch_*`: the OSS MLCompass config (oss.pbtxt), which tracks
+# regressions and sends alerts, selects benchmarks by that prefix. The layer
+# shards stay out of it, and so does the batch sweep, which
+# oss_batch_sweep_config.pbtxt tracks as data only.
+_TORCH_BENCHMARKS_SUITE = "torch_benchmarks"
+_LAYER_BENCHMARKS_SUITE = "layer_benchmarks"
+_BATCH_SWEEP_SUITE = "batch_sweep"
+_SHARDED_SUITE_SCRIPTS = {
+    _TORCH_BENCHMARKS_SUITE: _TORCH_BENCHMARK_SCRIPT,
+    _LAYER_BENCHMARKS_SUITE: _LAYER_BENCHMARK_SCRIPT,
+    _BATCH_SWEEP_SUITE: _TORCH_BENCHMARK_SCRIPT,
 }
+
+# The name of a shard, whose groups are its suite, its index and the number of
+# shards of the suite.
+_SHARD_NAME_RE = re.compile(r"^(\w+?)_shard_(\d+)_of_(\d+)$")
+
+# The only environment of the batch sweep: nightly_benchmarks.yml runs the
+# sweep in its own daily GPU run, and the TPU curves come from the internal TPU
+# sweep.
+_BATCH_SWEEP_ENVIRONMENT = "gpu-b200"
+
+# The batch sweep flags of torch_benchmark_test.
+_BATCH_SWEEP_FLAG = "--batch_sweep"
+_BATCH_SWEEP_ONLY_FLAG = "--batch_sweep_only"
+
+# With CUDA graphs, perflab under-reports the peak device memory of a case,
+# which the batch sweep compares across platforms.
+_CUDA_GRAPHS_ENV_VAR = "TORCHINDUCTOR_CUDAGRAPHS"
 
 # The OSS export adapter writes these next to the metrics of a benchmark case,
 # and a batch sweep case that runs out of memory exports `out_of_memory`.
@@ -89,16 +112,26 @@ class _Benchmark:
       default_factory=dict
   )
   metric_patterns: list[str] = dataclasses.field(default_factory=list)
+  # Environment id -> the lines of its `environment_configs` (runner, container,
+  # torch version, ...).
+  environments: dict[str, list[str]] = dataclasses.field(default_factory=dict)
 
 
 def _parse_env_vars(value: str) -> dict[str, str]:
   return dict(pair.split("=", 1) for pair in value.split(",") if pair)
 
 
+def _suite(benchmark: _Benchmark) -> str | None:
+  """Returns the sharded suite of `benchmark`, or None if it is not a shard."""
+  match = _SHARD_NAME_RE.match(benchmark.name)
+  return match.group(1) if match else None
+
+
 def _parse_registry(text: str) -> list[_Benchmark]:
   """Parses the registry, whose entries keep one field per line."""
   benchmarks = []
   environment = None
+  in_environment = False
   for line in text.splitlines():
     if line == "benchmarks {":
       benchmarks.append(_Benchmark())
@@ -106,12 +139,18 @@ def _parse_registry(text: str) -> list[_Benchmark]:
     if not benchmarks:
       continue
     benchmark = benchmarks[-1]
+    if line == "  environment_configs {":
+      in_environment = True
+      environment = None
+    elif in_environment and line == "  }":
+      in_environment = False
     if match := _NAME_RE.match(line):
       benchmark.name = match.group(1)
     elif match := _PATTERN_RE.match(line):
       benchmark.metric_patterns.append(match.group(1))
     elif match := _ENVIRONMENT_RE.match(line):
       environment = match.group(1)
+      benchmark.environments[environment] = []
     elif match := _ACTION_INPUT_RE.match(line):
       key, value = match.groups()
       if key == "script":
@@ -122,6 +161,8 @@ def _parse_registry(text: str) -> list[_Benchmark]:
         benchmark.env_vars = _parse_env_vars(value)
       elif key == "env_vars_hw":
         benchmark.env_vars_hw[environment] = _parse_env_vars(value)
+    if in_environment and environment in benchmark.environments:
+      benchmark.environments[environment].append(line)
   return benchmarks
 
 
@@ -278,10 +319,18 @@ class BenchmarkRegistryTest(seed_test_utils.RepeatableTest):
               msg=f"{benchmark.name} does not count FLOPs but ingests {tag}",
           )
 
-  def _assert_shards_cover_every_index_once(self, script: str):
-    """Checks that the shards of `script` run each of its cases exactly once."""
-    shard_name_re = _SINGLE_DEVICE_SHARD_NAME_RES[script]
-    shards = [b for b in self.benchmarks if b.script == script]
+  def test_single_device_benchmarks_are_shards_of_their_script_suites(self):
+    for benchmark in self.benchmarks:
+      if benchmark.script not in _SINGLE_DEVICE_SCRIPTS:
+        continue
+      with self.subTest(benchmark=benchmark.name):
+        suite = _suite(benchmark)
+        self.assertIn(suite, _SHARDED_SUITE_SCRIPTS)
+        self.assertEqual(benchmark.script, _SHARDED_SUITE_SCRIPTS[suite])
+
+  def _assert_shards_cover_every_index_once(self, suite: str):
+    """Checks that the shards of `suite` run each of its cases exactly once."""
+    shards = [b for b in self.benchmarks if _suite(b) == suite]
     self.assertNotEmpty(shards)
     total_shards = {int(b.env_vars["TEST_TOTAL_SHARDS"]) for b in shards}
     self.assertLen(total_shards, 1)
@@ -291,18 +340,89 @@ class BenchmarkRegistryTest(seed_test_utils.RepeatableTest):
     )
     for benchmark in shards:
       with self.subTest(benchmark=benchmark.name):
-        match = shard_name_re.match(benchmark.name)
-        self.assertIsNotNone(match)
+        match = _SHARD_NAME_RE.match(benchmark.name)
         self.assertEqual(
-            (int(match.group(1)), int(match.group(2))),
+            (int(match.group(2)), int(match.group(3))),
             (int(benchmark.env_vars["TEST_SHARD_INDEX"]), total),
         )
 
   def test_torch_benchmark_shards_cover_every_index_once(self):
-    self._assert_shards_cover_every_index_once(_TORCH_BENCHMARK_SCRIPT)
+    self._assert_shards_cover_every_index_once(_TORCH_BENCHMARKS_SUITE)
 
   def test_layer_benchmark_shards_cover_every_index_once(self):
-    self._assert_shards_cover_every_index_once(_LAYER_BENCHMARK_SCRIPT)
+    self._assert_shards_cover_every_index_once(_LAYER_BENCHMARKS_SUITE)
+
+  def test_batch_sweep_shards_cover_every_index_once(self):
+    self._assert_shards_cover_every_index_once(_BATCH_SWEEP_SUITE)
+
+  def test_batch_sweep_has_one_shard_per_swept_benchmark(self):
+    # perflab deals the sweep curves round-robin over the shards, so with one
+    # shard per swept benchmark, each shard runs exactly one curve.
+    shards = [b for b in self.benchmarks if _suite(b) == _BATCH_SWEEP_SUITE]
+    self.assertLen(shards, len(batch_sweep_benchmarks.BATCH_SWEEP_BENCHMARKS))
+
+  def test_only_the_batch_sweep_runs_the_batch_sweep(self):
+    for benchmark in self.benchmarks:
+      with self.subTest(benchmark=benchmark.name):
+        is_batch_sweep = _suite(benchmark) == _BATCH_SWEEP_SUITE
+        self.assertEqual(
+            _BATCH_SWEEP_FLAG in benchmark.runtime_flags, is_batch_sweep
+        )
+        if is_batch_sweep:
+          # Only the sweep cases, so that the sweep does not duplicate the
+          # regular shards' results.
+          self.assertIn(_BATCH_SWEEP_ONLY_FLAG, benchmark.runtime_flags)
+
+  def test_batch_sweep_runs_on_b200_without_cuda_graphs(self):
+    for benchmark in self.benchmarks:
+      if _suite(benchmark) != _BATCH_SWEEP_SUITE:
+        continue
+      with self.subTest(benchmark=benchmark.name):
+        self.assertEqual(
+            list(benchmark.env_vars_hw),
+            [_BATCH_SWEEP_ENVIRONMENT],
+            msg=(
+                "nightly_benchmarks.yml runs the batch sweep only on"
+                f" {_BATCH_SWEEP_ENVIRONMENT}"
+            ),
+        )
+        for env_vars in (benchmark.env_vars, *benchmark.env_vars_hw.values()):
+          self.assertNotIn(_CUDA_GRAPHS_ENV_VAR, env_vars)
+
+  def test_batch_sweep_runs_in_the_environment_of_the_b200_benchmarks(self):
+    # The comparison takes each benchmark's best B200 throughput from the
+    # sweep, so the sweep must run on the runner, container and torch version
+    # of the regular B200 benchmarks: bump both together.
+    (reference,) = [
+        b.environments[_BATCH_SWEEP_ENVIRONMENT]
+        for b in self.benchmarks
+        if _suite(b) == _TORCH_BENCHMARKS_SUITE
+        and b.env_vars.get("TEST_SHARD_INDEX") == "0"
+    ]
+    self.assertNotEmpty(reference)
+    for benchmark in self.benchmarks:
+      if _suite(benchmark) not in (_TORCH_BENCHMARKS_SUITE, _BATCH_SWEEP_SUITE):
+        continue
+      with self.subTest(benchmark=benchmark.name):
+        self.assertSequenceEqual(
+            benchmark.environments[_BATCH_SWEEP_ENVIRONMENT], reference
+        )
+
+  def test_every_batch_sweep_metric_is_ingested(self):
+    # A batch sweep case exports its metrics under its batch size.
+    exported_metrics = _exported_metrics(count_flops=True)
+    batch_sweep_test_name = f"{_TEST_NAME}/{export_lib.batch_size_key(16)}"
+    for benchmark in self.benchmarks:
+      if _suite(benchmark) != _BATCH_SWEEP_SUITE:
+        continue
+      self.assertIn(_COUNT_FLOPS_FLAG, benchmark.runtime_flags)
+      for metric in sorted(exported_metrics):
+        with self.subTest(benchmark=benchmark.name, metric=metric):
+          tag = f"{batch_sweep_test_name}/{metric}"
+          self.assertTrue(
+              any(re.match(p, tag) for p in benchmark.metric_patterns),
+              msg=f"no metric pattern of {benchmark.name} matches {tag}",
+          )
 
   def test_platforms_match_the_script(self):
     for benchmark in self.benchmarks:
@@ -311,7 +431,7 @@ class BenchmarkRegistryTest(seed_test_utils.RepeatableTest):
           platform = target_lib.Platform(env_vars["BENCHMARK_PLATFORM"])
           topology = target_lib.make_target(platform).platform_spec.topology
           num_devices = topology.nnodes * topology.nprocs_per_node
-          if benchmark.script in _SINGLE_DEVICE_SHARD_NAME_RES:
+          if benchmark.script in _SINGLE_DEVICE_SCRIPTS:
             # torch_benchmark_test and torch_layer_benchmark_test run every
             # case on a single device.
             self.assertEqual(num_devices, 1)
