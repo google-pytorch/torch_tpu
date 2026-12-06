@@ -471,6 +471,24 @@ class BackendSerializationTest(seed_test_utils.RepeatableTest):
       restored_out = _backend.to_device(restored_fn(x), "cpu")
       utils.assert_close(restored_out[0], expected)
 
+  def test_function_with_stream_calls_is_not_serializable(self):
+    side = torch.tpu.Stream()
+    compiled_fns = []
+
+    def fn(x: torch.Tensor) -> torch.Tensor:
+      with torch.tpu.stream(side):
+        return x + 1.0
+
+    def backend(graph_module, example_inputs):
+      compiled_fns.append(_backend.TpuBackend()(graph_module, example_inputs))
+      return compiled_fns[-1]
+
+    x = torch.ones(4, device="tpu")
+    out = torch.compile(fn, backend=backend, fullgraph=True)(x)
+    utils.assert_close(out.cpu(), torch.full((4,), 2.0))
+    # Its serialized form would run without the stream calls.
+    self.assertFalse(hasattr(compiled_fns[0], "serialize"))
+
   # TODO(b/594846758): Remove once bundled autograd caching serializes
   # forward-with-grad callables.
   @absltest.skipIf(

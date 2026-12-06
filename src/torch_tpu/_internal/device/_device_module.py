@@ -21,6 +21,7 @@ and runtime.
 import abc
 import atexit
 from collections.abc import Mapping, Sequence
+import contextlib
 import dataclasses
 import importlib.metadata
 import re
@@ -811,13 +812,17 @@ class _DeviceModule(abc.ABC, metaclass=_DeviceModuleMeta):
           "synchronize() is experimental and subject to change without notice."
       ),
   )
-  @torch._dynamo.disable
   def synchronize(cls, device: int | None = None) -> None:
     """Waits for all kernels in all streams on a TPU device to complete.
 
     .. warning::
         This API is experimental and subject to change in future releases.
     """
+    if torch.compiler.is_dynamo_compiling():
+      # Dynamo traces the accelerator API; older versions reject a None device.
+      args = () if device is None else (device,)
+      torch.accelerator.synchronize(*args)
+      return
     streams.synchronize(device)
 
   @classmethod
@@ -856,12 +861,17 @@ class _DeviceModule(abc.ABC, metaclass=_DeviceModuleMeta):
   @experimental(
       "stream() is experimental and subject to change without notice."
   )
-  def stream(cls, stream: streams.TpuStream | None) -> "TpuStreamContext":
+  def stream(
+      cls, stream: streams.TpuStream | None
+  ) -> contextlib.AbstractContextManager[Any]:
     """Wrapper for a context manager that selects a given TPUStream.
 
     .. warning::
         This API is experimental and subject to change in future releases.
     """
+    if torch.compiler.is_dynamo_compiling():
+      # Dynamo traces a stream entered as its own context manager.
+      return contextlib.nullcontext() if stream is None else stream
     return TpuStreamContext(stream)
 
   @classmethod
@@ -882,6 +892,11 @@ class _DeviceModule(abc.ABC, metaclass=_DeviceModuleMeta):
     .. warning::
         This API is experimental and subject to change in future releases.
     """
+    if torch.compiler.is_dynamo_compiling():
+      # Dynamo traces the accelerator API, which returns a plain torch.Stream;
+      # older versions reject a None device.
+      args = () if device is None else (device,)
+      return torch.accelerator.current_stream(*args)  # pyrefly: ignore[bad-return]
     if device is None:
       device = torch.device("tpu")
     # pylint: disable=protected-access

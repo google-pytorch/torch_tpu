@@ -177,6 +177,7 @@ torch_tpu_py_library(
         ":compiler",
         ":debug",
         ":split_compiler",
+        ":stream_boundary",
         "//shims/absl_py/logging",
         "//shims/torch:pytorch",
         "//src/torch_tpu/_internal/benchmarks:xprof_adapter",
@@ -328,6 +329,19 @@ torch_tpu_py_library(
 torch_tpu_py_library(
     name = "debug",
     srcs = ["debug.py"],
+)
+
+torch_tpu_py_library(
+    name = "stream_boundary",
+    srcs = ["stream_boundary.py"],
+    deps = [
+        ":split_compiler",
+        "//shims/absl_py/logging",
+        "//shims/torch:pytorch",
+        "//src/torch_tpu/_internal/stream:streams",
+        "//src/torch_tpu/_internal/utils",
+        "//src/torch_tpu/_internal/utils:fx_utils",
+    ],
 )
 
 torch_tpu_package_end()

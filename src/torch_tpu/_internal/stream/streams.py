@@ -152,10 +152,13 @@ class TpuStream(torch.Stream):
           self.device_index, self.stream_id, self._pinned
       )
 
+  # Dynamo models the calls below itself. In a function that it does not compile
+  # it would make a program of each one, so it is kept out of them.
   @experimental(
       'wait_event() is experimental and may change or be removed without'
       ' notice.'
   )
+  @torch._dynamo.disable
   def wait_event(self, event: 'TpuEvent') -> None:
     """Makes all future work submitted to the stream wait for an event."""
     event.wait(self)
@@ -164,6 +167,7 @@ class TpuStream(torch.Stream):
       'wait_stream() is experimental and may change or be removed without'
       ' notice.'
   )
+  @torch._dynamo.disable
   def wait_stream(self, stream: Self) -> None:  # pylint: disable=unused-argument
     """Makes all future work submitted to the stream wait for another stream."""
     self.wait_event(stream.record_event())
@@ -172,6 +176,7 @@ class TpuStream(torch.Stream):
       'record_event() is experimental and may change or be removed without'
       ' notice.'
   )
+  @torch._dynamo.disable
   def record_event(self, event: 'TpuEvent | None' = None) -> 'TpuEvent':
     """Records an event on this stream."""
     if event is None:
@@ -182,6 +187,7 @@ class TpuStream(torch.Stream):
   @experimental(
       'query() is experimental and may change or be removed without notice.'
   )
+  @torch._dynamo.disable
   def query(self) -> bool:
     """Checks if all work submitted on this stream has been completed."""
     return super().query()
@@ -190,6 +196,7 @@ class TpuStream(torch.Stream):
       'synchronize() is experimental and may change or be removed without'
       ' notice.'
   )
+  @torch._dynamo.disable
   def synchronize(self) -> None:
     """Waits for all work submitted on this stream to complete."""
     # pylint: disable=protected-access
@@ -279,9 +286,11 @@ class TpuEvent(torch.Event):
   ):
     del enable_timing, blocking, interprocess, external, device
 
+  # Dynamo is kept out of these calls for the same reason as in TpuStream.
   @experimental(
       'record() is experimental and may change or be removed without notice.'
   )
+  @torch._dynamo.disable
   def record(self, stream: torch.Stream | None = None) -> Self:
     """Snapshot all pending async futures on the current device."""
     if stream is None:
@@ -294,6 +303,7 @@ class TpuEvent(torch.Event):
   @experimental(
       'wait() is experimental and may change or be removed without notice.'
   )
+  @torch._dynamo.disable
   def wait(self, stream: torch.Stream | None = None) -> None:
     """Inserts a cross-stream ordering dependency on stream to this event.
 
@@ -307,6 +317,7 @@ class TpuEvent(torch.Event):
   @experimental(
       'query() is experimental and may change or be removed without notice.'
   )
+  @torch._dynamo.disable
   def query(self) -> bool:
     """Checks if all work currently captured by this event has completed."""
     return super().query()
@@ -315,6 +326,7 @@ class TpuEvent(torch.Event):
       'elapsed_time() is experimental and may change or be removed without'
       ' notice.'
   )
+  @torch._dynamo.disable
   def elapsed_time(self, end_event: torch.Event) -> float:
     """Returns the milliseconds between this event and ``end_event`` completing.
 
@@ -338,6 +350,7 @@ class TpuEvent(torch.Event):
       'synchronize() is experimental and may change or be removed without'
       ' notice.'
   )
+  @torch._dynamo.disable
   def synchronize(self) -> None:
     """Block until all snapshotted futures complete.
 

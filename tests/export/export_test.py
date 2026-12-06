@@ -516,6 +516,28 @@ class ExportTest(seed_test_utils.RepeatableTest):
     self.assertIsInstance(exported, torch_tpu_export.NoOpExportedMlir)
     self.assertIsNone(exported.reconstruct_fx_outputs_fn([x], []))
 
+  def test_exported_to_mlir_ignores_stream_calls(self):
+    side = torch.tpu.Stream()
+    event = torch.tpu.Event()
+
+    class StreamModule(torch.nn.Module):
+
+      def forward(self, x: torch.Tensor) -> torch.Tensor:
+        with torch.tpu.stream(side), torch.no_grad():
+          y = x + 1.0
+          event.record()
+        event.wait()
+        return y * 2.0
+
+    exported = torch.export.export(
+        StreamModule(), (torch.ones(4, device="tpu"),), strict=True
+    )
+    mlir = torch_tpu_export.exported_to_mlir(exported).serialize_text(
+        enable_debug_info=False
+    )
+    self.assertIn("stablehlo.add", mlir)
+    self.assertIn("stablehlo.multiply", mlir)
+
 
 if __name__ == "__main__":
   absltest.main()

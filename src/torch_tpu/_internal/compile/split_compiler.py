@@ -799,7 +799,7 @@ def _assign_devices(
         devices.get(user) == _Device.CPU
         or (
             devices.get(user) == _Device.EAGER_TPU
-            and _has_cpu_tensor(node)
+            and has_cpu_tensor(node)
             and _feeds_while_loop_carry_or_cpu_output(node)
         )
         or (user.op == "output" and _Device.CPU in _tensor_device_types(node))
@@ -809,11 +809,11 @@ def _assign_devices(
   return devices
 
 
-def _has_cpu_tensor(node: torch.fx.Node) -> bool:
+def has_cpu_tensor(node: torch.fx.Node) -> bool:
   """Returns whether `node` has a CPU tensor in its metadata value."""
   return any(
       isinstance(leaf, torch.Tensor) and leaf.device.type == _Device.CPU
-      for leaf in pytree.tree_leaves(node.meta.get("val"))
+      for leaf in pytree.tree_leaves(_node_meta_value(node))
   )
 
 
@@ -825,7 +825,7 @@ def _feeds_while_loop_carry_or_cpu_output(start_node: torch.fx.Node) -> bool:
     curr = worklist.pop()
     for user in curr.users:
       if user.op == "output":
-        if _has_cpu_tensor(curr):
+        if has_cpu_tensor(curr):
           return True
         continue
       if user.op == "call_function" and user.target in _WHILE_LOOP_TARGETS:
@@ -837,7 +837,7 @@ def _feeds_while_loop_carry_or_cpu_output(start_node: torch.fx.Node) -> bool:
         if any(leaf is curr for leaf in pytree.tree_leaves(carried_inputs)):
           return True
         continue
-      if ("val" not in user.meta or _has_cpu_tensor(user)) and (
+      if ("val" not in user.meta or has_cpu_tensor(user)) and (
           user not in visited
       ):
         visited.add(user)
@@ -1018,19 +1018,34 @@ def _allow_non_fake_inputs(
     fake_mode.allow_non_fake_inputs = previous
 
 
-def _clone_graph_module(gm: torch.fx.GraphModule) -> torch.fx.GraphModule:
+def clone_graph_module(gm: torch.fx.GraphModule) -> torch.fx.GraphModule:
   """Clones `gm`'s graph, metadata dicts, and child GraphModules.
 
   Only the graph structure and top-level `meta` dicts are copied; tensor
   attributes are shared by reference so that large weights are not duplicated
   and constant tensors keep their underlying device buffers.
+
+  Args:
+    gm: The module to clone.
+
+  Returns:
+    The cloned module.
   """
   with unset_fake_temporarily():
     cloned = torch.fx.GraphModule(gm, copy.deepcopy(gm.graph))
   cloned.meta = copy.copy(gm.meta)
+  # AOTAutograd guards the aliasing of inputs only if it finds their sources.
+  if hasattr(gm, "_param_name_to_source"):
+    cloned._param_name_to_source = gm._param_name_to_source  # pylint: disable=protected-access
+    for node, copied in zip(
+        gm.graph.find_nodes(op="placeholder"),
+        cloned.graph.find_nodes(op="placeholder"),
+        strict=True,
+    ):
+      copied._dynamo_source = node._dynamo_source  # pylint: disable=protected-access
   for name, child in list(cloned.named_children()):
     if isinstance(child, torch.fx.GraphModule):
-      setattr(cloned, name, _clone_graph_module(child))
+      setattr(cloned, name, clone_graph_module(child))
   return cloned
 
 
@@ -1519,7 +1534,7 @@ class _SubmodCompiler(torch.fx.interpreter.Interpreter):
 
       # Copy the submodule's graph before compiling to prevent compiler-time
       # metadata mutation and structural corruption of nodes/inputs.
-      comp_mod = _clone_graph_module(real_mod)
+      comp_mod = clone_graph_module(real_mod)
       if normalized_eager_tpu_args:
         ph_nodes = [
             node for node in comp_mod.graph.nodes if node.op == "placeholder"
@@ -1963,7 +1978,7 @@ class _RecompileFn:
       graph_module = state.graph_module
     else:
       state = self._state
-      graph_module = _clone_graph_module(state.graph_module)
+      graph_module = clone_graph_module(state.graph_module)
     return self._split_compiler._compile_graph(  # pylint: disable=protected-access
         graph_module,
         state.example_inputs,
@@ -2494,7 +2509,7 @@ class SplitCompiler(compiler.Compiler):
       materialize_collectives = (
           False  # We set this so the first compilation doesn't split the graph
       )
-      snapshot = _clone_graph_module(graph_module)
+      snapshot = clone_graph_module(graph_module)
       _move_constants_to_cpu(snapshot)
       recompile_fn = _RecompileFn(
           self,

@@ -21,6 +21,7 @@ from typing import Any
 from unittest import mock
 
 from absl.testing import absltest
+from absl.testing import parameterized
 import torch
 from torch import fx
 from torch._dynamo.backends.common import aot_autograd
@@ -1238,6 +1239,55 @@ class ActivationCheckpointingTest(seed_test_utils.RepeatableTest):
     self._assert_hlo_cse_idempotent(
         expected_barriers=2, expected_exponentials=6, expected_dots=15
     )
+
+  @parameterized.parameters(False, True)
+  def test_side_stream_in_checkpointed_layers_keeps_per_layer_barriers(
+      self, fuse_step: bool
+  ):
+    if fuse_step and test_utils.get_torch_version() < (2, 12):
+      self.skipTest("Fused-step AC rematerialization requires PyTorch >= 2.12")
+    side = torch.tpu.Stream()
+
+    class SideStreamCheckpointedMLP(torch.nn.Module):
+
+      def __init__(self, use_checkpoint: bool):
+        super().__init__()
+        self.use_checkpoint = use_checkpoint
+        self.layers = torch.nn.ModuleList([
+            torch.nn.ModuleList([
+                torch.nn.Linear(8, 16),
+                torch.nn.GELU(),
+                torch.nn.Linear(16, 8),
+            ])
+            for _ in range(4)
+        ])
+
+      def _run_layer(self, layer: torch.nn.ModuleList, x: torch.Tensor):
+        with torch.tpu.stream(side):
+          h = layer[0](x)
+        return layer[2](layer[1](h))
+
+      def forward(self, x: torch.Tensor) -> torch.Tensor:
+        for layer in self.layers:
+          if self.use_checkpoint:
+            x = checkpoint.checkpoint(
+                self._run_layer, layer, x, use_reentrant=False
+            )
+          else:
+            x = self._run_layer(layer, x)
+        return x
+
+    debug = self._run_and_verify_tpu_model(
+        SideStreamCheckpointedMLP(use_checkpoint=True),
+        SideStreamCheckpointedMLP(use_checkpoint=False),
+        fuse_step=fuse_step,
+    )
+    mlir = (
+        debug.stablehlo_forward_text[0]
+        if fuse_step
+        else debug.stablehlo_backward_text[0]
+    )
+    self.assertEqual(mlir.count("stablehlo.optimization_barrier"), 4)
 
 
 if __name__ == "__main__":

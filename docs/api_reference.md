@@ -177,6 +177,13 @@ rare case that you use an older PyTorch version, use
 `torch.tpu.current_stream()`, `torch.tpu.set_stream()`, or
 `torch.tpu.synchronize()` instead.
 
+`torch.tpu.stream()` blocks, waits, event records, and synchronizes inside a
+`torch.compile` function do not split it: the function runs as one program on
+the stream that is current at the call. The program waits for the events that
+the function waits for, and for the earlier work of the streams that it uses. An
+event recorded after the first op completes when the program does, and later
+work on the streams that the function switches to waits for the program.
+
 > **Note:** Streams are a CUDA concept with no direct analogy in TPU. TorchTPU
 > provides an emulation layer for compatibility. This enables existing workloads
 > which use Streams to run on TPU with the expected scheduling behavior, but may

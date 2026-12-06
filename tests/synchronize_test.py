@@ -152,13 +152,12 @@ class SynchronizeTest(seed_test_utils.RepeatableTest):
         annotations, '_internal_apis_allowed_for_testing', True
     ):
       explanation = torch._dynamo.explain(fn)(x)
-      self.assertLen(explanation.break_reasons, 1)
-      self.assertIn('torch.compiler.disable', str(explanation.break_reasons[0]))
-      self.assertIn('synchronize', str(explanation.break_reasons[0]))
+      self.assertEmpty(explanation.break_reasons)
 
       cnt = torch._dynamo.testing.CompileCounterWithBackend('tpu')
-      out = torch.compile(fn, backend=cnt)(x)
-      self.assertEqual(cnt.frame_count, 2)
+      out = torch.compile(fn, backend=cnt, fullgraph=True)(x)
+      self.assertEqual(cnt.frame_count, 1)
+      self.assertTrue(sync.is_materialized(out))
       utils.assert_close(out.cpu(), torch.full((16,), 3.0))
 
   def test_blocking_to_tpu_synchronizes_stream(self):
