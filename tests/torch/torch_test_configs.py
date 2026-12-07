@@ -461,6 +461,14 @@ TEST_EXCLUSIONS: Final[_TestExclusions] = {
             "test_prune_linear_bias_linear",
         ],
     },
+    "test_autocast": {
+        # Upstream WeightDTypeCastCounterMode hardcodes torch.float16 instead of
+        # torch.get_autocast_dtype(device); TPU defaults to bfloat16.
+        "TestAutocastDevice": [
+            "test_cache_disabled",
+            "test_cast_cache_is_global",
+        ],
+    },
     "test_autograd": {
         "TestAutogradDeviceType": [
             "test_checkpointing_without_reentrant_dataparallel",

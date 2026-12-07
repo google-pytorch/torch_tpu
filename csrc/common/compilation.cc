@@ -710,9 +710,9 @@ static absl::StatusOr<CustomCompilerOptionsContextState> MakeCompilationContext(
 }
 
 // Returns the default `CompilationContext` when no overrides are applied. This
-// function is memoized, so the default instance is is initialized exactly
-// once.
-static const CustomCompilerOptionsContextState& GetDefaultCompilationContext() {
+// function is memoized, so the default instance is initialized exactly once.
+absl_nonnull std::shared_ptr<const CompilationContext>
+GetDefaultCompilationContext() {
   static const absl::NoDestructor<CustomCompilerOptionsContextState> ctx(
       []() -> CustomCompilerOptionsContextState {
         // The default options depend on the TPU. Raise a failed TPU

@@ -14,6 +14,9 @@
 
 """Tests that automatic mixed precision (AMP)/torch.autocast works on TPU."""
 
+import copy
+import importlib
+import importlib.util
 import re
 from typing import TypeAlias
 from absl.testing import absltest
@@ -25,6 +28,27 @@ from torch_tpu._internal.utils import test_utils
 from tests import seed_test_utils
 
 EagerMode: TypeAlias = execution_mode.EagerMode
+
+
+def _has_stamp_out_subgraph() -> bool:
+  if (
+      importlib.util.find_spec("torch._dynamo.variables.invoke_subgraph")
+      is None
+  ):
+    return False
+  module = importlib.import_module("torch._dynamo.variables.invoke_subgraph")
+  return hasattr(module, "stamp_out_subgraph")
+
+
+class _NestedBlock(torch.nn.Module):
+
+  def __init__(self):
+    super().__init__()
+    self.lin = torch.nn.Linear(8, 8)
+
+  @torch.compiler.nested_compile_region
+  def forward(self, x: torch.Tensor) -> torch.Tensor:
+    return x + torch.tanh(self.lin(x))
 
 
 class AmpTest(seed_test_utils.RepeatableTest):
@@ -264,6 +288,116 @@ class AmpTest(seed_test_utils.RepeatableTest):
           rtol=2e-2,
           atol=2e-2,
       )
+
+  def test_autocast_reused_nested_compile_region(self):
+    @torch.compiler.nested_compile_region
+    def region(x: torch.Tensor) -> torch.Tensor:
+      return torch.tanh(x @ x.t())
+
+    def call(t: torch.Tensor) -> torch.Tensor:
+      u = t * 1.5
+      return region(u) + region(u * 2.0)
+
+    x = torch.randn(4, 8, device="tpu")
+    with torch.autocast("tpu", dtype=torch.bfloat16):
+      expected = call(x)
+      actual = torch.compile(call, backend="tpu", fullgraph=True)(x)
+
+    self.assertEqual(actual.dtype, torch.bfloat16)
+    test_utils.assert_close(actual.cpu(), expected.cpu(), rtol=2e-2, atol=2e-2)
+
+  def test_autocast_reused_nested_compile_region_training(self):
+    eager_model = torch.nn.Sequential(
+        torch.nn.Linear(8, 8),
+        _NestedBlock(),
+        _NestedBlock(),
+        torch.nn.Linear(8, 8),
+    ).to("tpu")
+    comp_model = copy.deepcopy(eager_model)
+    x_eager = torch.randn(4, 8, device="tpu", requires_grad=True)
+    x_comp = x_eager.detach().clone().requires_grad_(True)
+
+    with torch.autocast("tpu", dtype=torch.bfloat16):
+      out_eager = eager_model(x_eager)
+    out_eager.float().sum().backward()
+
+    compiled = torch.compile(comp_model, backend="tpu", fullgraph=True)
+    with torch.autocast("tpu", dtype=torch.bfloat16):
+      out_comp = compiled(x_comp)
+    out_comp.float().sum().backward()
+
+    self.assertEqual(out_comp.dtype, torch.bfloat16)
+    test_utils.assert_close(
+        out_comp.detach().cpu(), out_eager.detach().cpu(), rtol=2e-2, atol=2e-2
+    )
+    test_utils.assert_close(
+        x_comp.grad.cpu(), x_eager.grad.cpu(), rtol=2e-2, atol=2e-2
+    )
+    for (name, p_eager), p_comp in zip(
+        eager_model.named_parameters(), comp_model.parameters(), strict=True
+    ):
+      self.assertIsNotNone(p_comp.grad, f"Missing gradient for {name}")
+      test_utils.assert_close(
+          p_comp.grad.cpu(), p_eager.grad.cpu(), rtol=2e-2, atol=2e-2
+      )
+
+  @absltest.skipIf(
+      not hasattr(torch._dynamo.config, "trace_autograd_ops"),
+      "Test requires the trace_autograd_ops flag in Dynamo.",
+  )
+  def test_autocast_reused_nested_compile_region_traced_backward(self):
+    eager_model = torch.nn.Sequential(
+        torch.nn.Linear(8, 8),
+        _NestedBlock(),
+        _NestedBlock(),
+        torch.nn.Linear(8, 8),
+    ).to("tpu")
+    comp_model = copy.deepcopy(eager_model)
+    x = torch.randn(4, 8, device="tpu")
+
+    with torch.autocast("tpu", dtype=torch.bfloat16):
+      eager_loss = eager_model(x).float().sum()
+    eager_loss.backward()
+
+    def train_step(inp: torch.Tensor) -> torch.Tensor:
+      with torch.autocast("tpu", dtype=torch.bfloat16):
+        loss = comp_model(inp).float().sum()
+      loss.backward()
+      return loss.detach()
+
+    compiled_step = torch.compile(train_step, backend="tpu", fullgraph=True)
+    with torch._dynamo.config.patch(trace_autograd_ops=True):
+      if _has_stamp_out_subgraph():
+        with self.assertRaisesRegex(  # ASSERT_RAISES_OK=silent-grad guard
+            RuntimeError,
+            r"Reused.*nested_compile_region.*traced backward",
+        ):
+          compiled_step(x)
+        return
+      comp_loss = compiled_step(x)
+
+    test_utils.assert_close(
+        comp_loss.cpu(), eager_loss.detach().cpu(), rtol=2e-2, atol=2e-2
+    )
+    for name, p_eager in eager_model.named_parameters():
+      grad = comp_model.get_parameter(name).grad
+      self.assertIsNotNone(grad, f"Missing gradient for {name}")
+      test_utils.assert_close(
+          grad.cpu(), p_eager.grad.cpu(), rtol=2e-2, atol=2e-2
+      )
+
+  def test_default_autocast_dtype_is_bfloat16(self):
+    self.assertEqual(torch.get_autocast_dtype("tpu"), torch.bfloat16)
+    linear = torch.nn.Linear(8, 8, device="tpu")
+    x = torch.randn(4, 8, device="tpu")
+    with torch.autocast("tpu"):
+      eager_out = linear(x)
+      compiled_out = torch.compile(linear, backend="tpu", fullgraph=True)(x)
+    self.assertEqual(eager_out.dtype, torch.bfloat16)
+    self.assertEqual(compiled_out.dtype, torch.bfloat16)
+    test_utils.assert_close(
+        compiled_out.cpu(), eager_out.cpu(), rtol=2e-2, atol=2e-2
+    )
 
 
 if __name__ == "__main__":

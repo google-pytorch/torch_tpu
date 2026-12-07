@@ -42,6 +42,7 @@
 #include "absl/types/span.h"
 #include "c10/core/Device.h"
 #include "c10/core/DeviceGuard.h"
+#include "c10/core/GradMode.h"
 #include "c10/core/ScalarType.h"
 #include "c10/util/Optional.h"
 #include "csrc/common/cache_key.h"
@@ -195,6 +196,20 @@ bool PyIsPinnedHost(const at::Tensor& tensor) {
   }
   const auto buffer_ref = GetBuffer(tensor);
   return buffer_ref.ok() && buffer_ref->is_pinned_host();
+}
+
+std::optional<std::tuple<uint64_t, int64_t>> PyBaseBufferId(
+    const at::Tensor& tensor) {
+  if (!tensor.defined() || !tensor.has_storage() ||
+      tensor.device().type() != GetPrivateUse1DeviceType()) {
+    return std::nullopt;
+  }
+  const absl::StatusOr<DeviceBufferRef> buffer_ref = GetBaseBuffer(tensor);
+  if (!buffer_ref.ok()) {
+    return std::nullopt;
+  }
+  return std::make_tuple(buffer_ref->device_buffer_list()->creation_index(),
+                         buffer_ref->index());
 }
 
 at::Tensor PyMakePlaceholder(const std::vector<int64_t>& sizes,  // INT_VEC_OK
@@ -2002,6 +2017,22 @@ class ScopedGeneratorLocks {
   absl::InlinedVector<std::unique_lock<std::mutex>, 2> locks_;
 };
 
+struct MutatedInputOutput {
+  int64_t arg_idx = 0;
+  int64_t output_idx = 0;
+};
+
+std::vector<MutatedInputOutput> ParseMutatedInputOutputs(
+    const std::vector<std::tuple<int64_t, int64_t>>& pairs) {
+  std::vector<MutatedInputOutput> result;
+  result.reserve(pairs.size());
+  for (const auto& [arg_idx, output_idx] : pairs) {
+    result.push_back(
+        MutatedInputOutput{.arg_idx = arg_idx, .output_idx = output_idx});
+  }
+  return result;
+}
+
 // Pre-bound compiled executable runner that caches the unpacked C++ executable,
 // output shapes, and FxOutputReconstructor pointer to bypass per-step pybind11
 // type-registry hash table lookups and Python dispatch overhead.
@@ -2023,14 +2054,16 @@ class ScopedGeneratorLocks {
 // execution, and reconstructing the output PyTree—in a single C++ call.
 class CompiledExecutableRunner {
  public:
-  CompiledExecutableRunner(SharedLoadedExecutableWithMetadata executable,
-                           std::vector<OutputShape> cached_output_shapes,
-                           py::object reconstruct_fn,
-                           bool updates_default_generator_state = false)
+  CompiledExecutableRunner(
+      SharedLoadedExecutableWithMetadata executable,
+      std::vector<OutputShape> cached_output_shapes, py::object reconstruct_fn,
+      bool updates_default_generator_state = false,
+      std::vector<MutatedInputOutput> mutated_input_outputs = {})
       : executable_(std::move(executable)),
         cached_output_shapes_(std::move(cached_output_shapes)),
         reconstruct_fn_(std::move(reconstruct_fn)),
-        updates_default_generator_state_(updates_default_generator_state) {
+        updates_default_generator_state_(updates_default_generator_state),
+        mutated_input_outputs_(std::move(mutated_input_outputs)) {
     // Pre-allocate the output shape metadata for the common 1-generator case so
     // `RunFast` does not allocate or copy `std::vector<OutputShape>` at
     // runtime.
@@ -2076,6 +2109,28 @@ class CompiledExecutableRunner {
   py::object FormatUserOutputs(RawPyObjPtr args_ptr,
                                std::vector<at::Tensor>& outputs,
                                size_t user_outputs_count) const {
+    if (!mutated_input_outputs_.empty()) {
+      const Py_ssize_t num_args = PySequence_Fast_GET_SIZE(args_ptr);
+      const RawPyObjPtr* const items = PySequence_Fast_ITEMS(args_ptr);
+      const c10::NoGradGuard no_grad;
+      for (const MutatedInputOutput& mutation : mutated_input_outputs_) {
+        TT_CHECK_THROW(mutation.arg_idx >= 0 && mutation.arg_idx < num_args,
+                       error::kPythonIndexError)
+            << "expected mutated input index in [0, " << num_args << "), got "
+            << mutation.arg_idx;
+        TT_CHECK_THROW(
+            mutation.output_idx >= 0 &&
+                static_cast<size_t>(mutation.output_idx) < user_outputs_count,
+            error::kPythonIndexError)
+            << "expected mutated output index in [0, " << user_outputs_count
+            << "), got " << mutation.output_idx;
+        RawPyObjPtr item = items[mutation.arg_idx];
+        TT_CHECK_THROW(THPVariable_Check(item), error::kInvalidArgument)
+            << "expected mutated input argument " << mutation.arg_idx
+            << " to be a tensor, got " << Py_TYPE(item)->tp_name;
+        THPVariable_Unpack(item).copy_(outputs[mutation.output_idx]);
+      }
+    }
     absl::Span<at::Tensor> user_outputs =
         absl::MakeSpan(outputs).subspan(0, user_outputs_count);
     if (reconstructor_ptr_ != nullptr) {
@@ -2147,6 +2202,7 @@ class CompiledExecutableRunner {
   py::object reconstruct_fn_;
   const FxOutputReconstructor* reconstructor_ptr_ = nullptr;
   bool updates_default_generator_state_ = false;
+  std::vector<MutatedInputOutput> mutated_input_outputs_;
 };
 
 TT_PYBIND11_MODULE(tpu_torch_compile, m) {
@@ -2315,10 +2371,13 @@ TT_PYBIND11_MODULE(tpu_torch_compile, m) {
       "make_compiled_runner",
       [](SharedLoadedExecutableWithMetadata executable,
          py::handle output_shapes_obj, py::object reconstruct_fn,
-         bool updates_default_generator_state) {
+         bool updates_default_generator_state,
+         const std::vector<std::tuple<int64_t, int64_t>>&
+             mutated_input_outputs) {
         auto runner = std::make_shared<CompiledExecutableRunner>(
             std::move(executable), ParseOutputShapes(output_shapes_obj),
-            std::move(reconstruct_fn), updates_default_generator_state);
+            std::move(reconstruct_fn), updates_default_generator_state,
+            ParseMutatedInputOutputs(mutated_input_outputs));
         return py::cpp_function(internal::WrapWithErrorHandling(
             "execute", [runner](py::handle py_args) -> py::object {
               return runner->RunFast(py_args);
@@ -2327,6 +2386,8 @@ TT_PYBIND11_MODULE(tpu_torch_compile, m) {
       py::arg("executable"), py::arg("output_shapes") = py::none(),
       py::arg("reconstruct_fn") = py::none(),
       py::arg("updates_default_generator_state") = false,
+      py::arg("mutated_input_outputs") =
+          std::vector<std::tuple<int64_t, int64_t>>{},
       "Creates a pre-bound C++ runner callable for zero-lookup fast dispatch.");
   m.def("placeholder", PyMakePlaceholder, py::arg("sizes"), py::arg("dtype"),
         py::arg("requires_grad") = false, py::arg("is_pinned_host") = false);
@@ -2337,6 +2398,9 @@ TT_PYBIND11_MODULE(tpu_torch_compile, m) {
         py::arg("requires_grad") = false, py::arg("is_pinned_host") = false);
   m.def("is_pinned_host", &PyIsPinnedHost, py::arg("tensor"),
         "Returns whether the given tensor is host offloaded.");
+  m.def("base_buffer_id", &PyBaseBufferId, py::arg("tensor"),
+        "Returns a unique (creation_index, index) identifier for the tensor's "
+        "underlying base DeviceBufferRef, or None if unavailable.");
   m.def("get_device_layout_if_materialized", &PyGetDeviceLayoutIfMaterialized,
         py::arg("tensor"));
   m.def("get_non_default_device_layout", &PyGetNonDefaultDeviceLayout,

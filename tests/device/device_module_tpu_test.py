@@ -14,6 +14,7 @@
 
 """Tests for the device module with TPU backend."""
 
+import json
 import tempfile
 import warnings
 from absl.testing import absltest
@@ -21,6 +22,7 @@ from absl.testing import parameterized
 import torch
 from torch._dynamo.device_interface import DeviceInterface
 from torch._dynamo.device_interface import get_interface_for_device
+from torch._inductor import codecache
 from torch_tpu._internal import testing as tt_testing
 from torch_tpu._internal.device import _device_module
 from torch_tpu._internal.utils import annotations
@@ -204,6 +206,27 @@ class TpuDeviceModuleTest(
     self.assertFalse(hasattr(self.device_module, "is_gpu"))
     self.assertFalse(iface.is_gpu())
     self.assertFalse(self.device_module._is_gpu())
+
+  def test_get_cache_system_info(self):
+    """Verifies get_cache_system_info stays on TpuDeviceInterface only."""
+    iface = get_interface_for_device("tpu")
+    self.assertTrue(hasattr(iface, "get_cache_system_info"))
+    self.assertFalse(hasattr(self.device_module, "get_cache_system_info"))
+    info = iface.get_cache_system_info()
+    self.assertIsInstance(info, dict)
+    self.assertEqual(info, iface.get_cache_system_info())
+    self.assertNotEmpty(json.dumps(info, sort_keys=True))
+    self.assertNotEmpty(info["torchtpu_version"])
+    self.assertEqual(
+        info["tpu_version"], torch.tpu.get_device_properties().name
+    )
+    if hasattr(DeviceInterface, "get_cache_system_info"):
+      codecache.CacheBase.get_system.cache_clear()
+      try:
+        system = codecache.CacheBase.get_system()
+        self.assertEqual(system.get("device_interfaces", {}).get("tpu"), info)
+      finally:
+        codecache.CacheBase.get_system.cache_clear()
 
   def test_window_num_stripes(self):
     """Tests torch.tpu.distributed.window_num_stripes property."""

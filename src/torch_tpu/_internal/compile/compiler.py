@@ -42,6 +42,7 @@ from torch_tpu._internal import env
 from torch_tpu._internal import export as torch_tpu_export
 from torch_tpu._internal.compile import tpu_torch_compile
 from torch_tpu._internal.compile.debug import TpuCompileDebug
+from torch_tpu._internal.compile.fx_passes import clone_mutated_returned_placeholders
 from torch_tpu._internal.compile.fx_passes import detect_causal_mask
 from torch_tpu._internal.compile.fx_passes import fold_gqa
 from torch_tpu._internal.compile.fx_passes import mark_activation_checkpoints
@@ -258,21 +259,55 @@ def _backfill_backward_graph_tags(
       node.meta["autograd_backward"] = True
 
 
+def _has_auto_functionalized_nodes(
+    gm_or_graph: torch.fx.GraphModule | torch.fx.Graph,
+) -> bool:
+  """Returns whether the graph contains any auto_functionalized ops."""
+  graph = (
+      gm_or_graph.graph
+      if isinstance(gm_or_graph, torch.fx.GraphModule)
+      else gm_or_graph
+  )
+  return any(
+      node.op == "call_function"
+      and node.target in (
+          torch.ops.higher_order.auto_functionalized,
+          torch.ops.higher_order.auto_functionalized_v2,
+      )
+      for node in graph.nodes
+  )
+
+
 def _mark_auto_functionalized_mutations(
     gm_or_graph: torch.fx.GraphModule | torch.fx.Graph,
+    *,
+    clone_all: bool = False,
 ) -> None:
-  """Marks auto_functionalized ops so decompose_auto_functionalized doesn't clone them."""
+  """Sets `only_clone_these_tensors` on auto_functionalized ops before decomp."""
   graph = (
       gm_or_graph.graph
       if isinstance(gm_or_graph, torch.fx.GraphModule)
       else gm_or_graph
   )
   for node in graph.nodes:
-    if node.op == "call_function" and node.target in (
+    if node.op != "call_function" or node.target not in (
         torch.ops.higher_order.auto_functionalized,
         torch.ops.higher_order.auto_functionalized_v2,
     ):
+      continue
+    if not clone_all:
       node.meta["only_clone_these_tensors"] = ()
+    elif node.target == torch.ops.higher_order.auto_functionalized_v2:
+      node.meta["only_clone_these_tensors"] = tuple(
+          range(len(node.kwargs.get("_all_bases", ())))
+      )
+    else:
+      schema = node.args[0]._schema  # pylint: disable=protected-access
+      node.meta["only_clone_these_tensors"] = tuple(
+          arg.name
+          for arg in schema.arguments
+          if arg.alias_info is not None and arg.alias_info.is_write
+      )
 
 
 def _create_storage_aware_placeholders(
@@ -406,6 +441,7 @@ class StaticCompiler(Compiler):
       dynamic_outputs: Sequence[bool] | None = None,
       donated_inputs: Sequence[int] | None = None,
       module_name: str | None = None,
+      propagate_input_mutations: bool = True,
   ) -> CompiledArtifact:
     with xprof_adapter.TraceMe("StaticCompiler._compile"):
       tracing_enabled = _is_tracing_enabled()
@@ -475,6 +511,7 @@ class StaticCompiler(Compiler):
               dynamic_outputs=dynamic_outputs,
               donated_inputs=donated_inputs,
               module_name=module_name,
+              propagate_input_mutations=propagate_input_mutations,
           )
 
       if exported_mlir.is_noop:
@@ -491,6 +528,7 @@ class StaticCompiler(Compiler):
           updates_default_generator_state=exported_mlir.updates_default_generator_state,
           dynamic_outputs=exported_mlir.dynamic_outputs,
           unique_output_indices=exported_mlir.unique_output_indices,
+          mutated_input_outputs=exported_mlir.mutated_input_outputs,
       )
 
       if not should_serialize or exported_mlir.module is None:
@@ -570,13 +608,27 @@ class StaticCompiler(Compiler):
       `async_compiled=True`, otherwise `AsyncCompiledArtifact`), which can be
       called to execute the compiled graph on TPU.
     """  # fmt: skip
+    if _has_auto_functionalized_nodes(graph_module):
+      # PyTorch 2.11 defaults unset `only_clone_these_tensors` to `()`, so
+      # hybrid graphs explicitly mark every mutated operand for cloning.
+      propagate_input_mutations = (
+          clone_mutated_returned_placeholders.has_raw_placeholder_mutations(
+              graph_module
+          )
+      )
+      graph_transform_observer.GraphTransformObserver(
+          graph_module, "mark_auto_functionalized_mutations"
+      ).apply_graph_pass(
+          lambda gm_or_graph: _mark_auto_functionalized_mutations(
+              gm_or_graph, clone_all=propagate_input_mutations
+          )
+      )
+    else:
+      propagate_input_mutations = True
     # Decompose auto functionalized ops, we need to explicitly do this because
     # the default behaviour inserts flatten and unflatten ops at the boundaries
     # which then blocks buffer donation.
     # TODO(b/491716758): Replace with our own fork.
-    graph_transform_observer.GraphTransformObserver(
-        graph_module, "mark_auto_functionalized_mutations"
-    ).apply_graph_pass(_mark_auto_functionalized_mutations)
     graph_transform_observer.GraphTransformObserver(
         graph_module, "decompose_auto_functionalized"
     ).apply_graph_pass(post_grad.decompose_auto_functionalized)
@@ -626,6 +678,7 @@ class StaticCompiler(Compiler):
           dynamic_outputs,
           donated_inputs,
           module_name,
+          propagate_input_mutations,
       )
       return AsyncCompiledArtifact(future)
     else:
@@ -638,4 +691,5 @@ class StaticCompiler(Compiler):
           dynamic_outputs,
           donated_inputs,
           module_name,
+          propagate_input_mutations,
       )
