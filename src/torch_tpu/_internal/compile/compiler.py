@@ -279,8 +279,19 @@ def _create_storage_aware_placeholders(
     example_inputs: Sequence[Any],
     bounds: Sequence[Any] | None = None,
     enabled: bool = True,
+    pinned_host: Sequence[bool] | None = None,
 ) -> Sequence[InputType]:
-  """Creates placeholder arguments preserving shared storage and view relationships."""
+  """Creates placeholder arguments preserving shared storage and view relationships.
+
+  Args:
+    example_inputs: The graph's example inputs.
+    bounds: Per-input dynamic bounds, or None.
+    enabled: Whether inputs sharing a storage share one placeholder storage.
+    pinned_host: Per-input pinned-host flags already computed by the caller.
+      None computes them here with `is_pinned_host_tensor`.
+  """
+  if pinned_host is None:
+    pinned_host = [is_pinned_host_tensor(arg) for arg in example_inputs]
   # Group tensor inputs by their underlying UntypedStorage identity.
   storage_groups = collections.defaultdict(list)
   for i, arg in enumerate(example_inputs):
@@ -308,7 +319,7 @@ def _create_storage_aware_placeholders(
         or has_dynamic_bounds
     ):
       for i, arg in entries:
-        is_pinned_host = is_pinned_host_tensor(arg)
+        is_pinned_host = pinned_host[i]
         arg_bounds = bounds[i] if bounds is not None else None
         if arg_bounds is not None:
           placeholders[i] = tpu_torch_compile.dynamic_placeholder(
@@ -341,7 +352,7 @@ def _create_storage_aware_placeholders(
           None,
       )
 
-      is_pinned_host = any(is_pinned_host_tensor(arg) for _, arg in entries)
+      is_pinned_host = any(pinned_host[i] for i, _ in entries)
       if base_tensor is not None:
         base_ph = tpu_torch_compile.placeholder_like(
             base_tensor, is_pinned_host
@@ -406,6 +417,7 @@ class StaticCompiler(Compiler):
       dynamic_outputs: Sequence[bool] | None = None,
       donated_inputs: Sequence[int] | None = None,
       module_name: str | None = None,
+      pinned_host: Sequence[bool] | None = None,
   ) -> CompiledArtifact:
     with xprof_adapter.TraceMe("StaticCompiler._compile"):
       tracing_enabled = _is_tracing_enabled()
@@ -431,6 +443,7 @@ class StaticCompiler(Compiler):
                 "TORCH_TPU_INTERNAL_STORAGE_AWARE_PLACEHOLDERS",
                 default_value=False,
             ),
+            pinned_host=pinned_host,
         )
 
         if argument_layouts is None:
@@ -615,6 +628,12 @@ class StaticCompiler(Compiler):
           expect_trace_id=True,
       )
 
+    # Check pinned-host placement here, on the caller's thread. A FakeTensor's
+    # `.device` reads "meta" while its fake mode is inside a kernel, and with
+    # async compile the caller may run fake ops in that mode while the worker
+    # compiles, so a check on the worker can miss a pinned-host input.
+    with unset_fake_temporarily():
+      pinned_host = [is_pinned_host_tensor(arg) for arg in example_inputs]
     if self._async_compile:
       future = StaticCompiler._async_compile_executor.submit(
           self._compile,
@@ -626,6 +645,7 @@ class StaticCompiler(Compiler):
           dynamic_outputs,
           donated_inputs,
           module_name,
+          pinned_host=pinned_host,
       )
       return AsyncCompiledArtifact(future)
     else:
@@ -638,4 +658,5 @@ class StaticCompiler(Compiler):
           dynamic_outputs,
           donated_inputs,
           module_name,
+          pinned_host=pinned_host,
       )

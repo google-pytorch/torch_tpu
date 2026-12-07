@@ -680,6 +680,51 @@ class AsyncCompileTest(seed_test_utils.RepeatableTest):
       self.assertTrue(callback_called.wait(timeout=5.0))
       self.assertEqual(captured_mlir_counts, [1])
 
+  def test_async_compile_pinned_host_input_while_caller_in_fake_kernel(self):
+    """The worker must not decide pinned-host placement from `.device`.
+
+    A FakeTensor's `.device` reads "meta" while its fake mode is inside a
+    kernel. With async compile, the caller can be running fake ops in that
+    mode while the worker builds the input placeholders.
+    """
+    graph = make_fx(lambda x: x + 1)(torch.ones(8))
+    fake_mode = torch._subclasses.fake_tensor.FakeTensorMode()
+    with fake_mode:
+      value = torch.empty(8, device="tpu")
+    value._is_pinned_host = True
+
+    original = tpu_compiler_mod._create_storage_aware_placeholders
+
+    def placeholders_while_caller_in_kernel(*args, **kwargs):
+      fake_mode.in_kernel_invocation = True
+      try:
+        return original(*args, **kwargs)
+      finally:
+        fake_mode.in_kernel_invocation = False
+
+    placeholder_like = mock.Mock(
+        wraps=tpu_compiler_mod.tpu_torch_compile.placeholder_like
+    )
+    with (
+        mock.patch.object(
+            tpu_compiler_mod,
+            "_create_storage_aware_placeholders",
+            side_effect=placeholders_while_caller_in_kernel,
+        ),
+        mock.patch.object(
+            tpu_compiler_mod.tpu_torch_compile,
+            "placeholder_like",
+            placeholder_like,
+        ),
+    ):
+      tpu_compiler_mod.StaticCompiler(async_compile=True)(
+          graph, [value]
+      ).resolve()
+
+    self.assertEqual(
+        [call.args[1] for call in placeholder_like.call_args_list], [True]
+    )
+
 
 if __name__ == "__main__":
   absltest.main()
