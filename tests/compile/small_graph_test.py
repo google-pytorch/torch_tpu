@@ -16,6 +16,7 @@
 
 from collections.abc import Sequence
 import contextlib
+import copy
 import os
 import pickle
 import re
@@ -24,6 +25,7 @@ import warnings
 
 from absl.testing import absltest
 import torch
+from torch.utils import checkpoint
 from torch_tpu._internal import compile as compile_lib
 from torch_tpu._internal import testing as tt_testing
 from torch_tpu._internal.compile import _backend
@@ -624,6 +626,195 @@ class FunctionTest(seed_test_utils.RepeatableTest):
     y_cpu = torch.tensor([5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0])
     expected = (x_cpu.sin() * 2.0).sum() + (y_cpu.sin() * 2.0).sum()
     utils.assert_close(res, expected)
+
+  def test_nested_compile_region_transposed_view_backward(self):
+    class AttentionBlock(torch.nn.Module):
+
+      def __init__(self):
+        super().__init__()
+        self.lin = torch.nn.Linear(8, 8)
+        self.proj = torch.nn.Linear(8, 8)
+
+      @torch.compiler.nested_compile_region
+      def forward(self, x: torch.Tensor) -> torch.Tensor:
+        batch_size, seq_len, dim = x.shape
+        q = self.lin(x).view(batch_size, seq_len, 2, dim // 2).transpose(1, 2)
+        y = torch.nn.functional.scaled_dot_product_attention(
+            q, q, q, is_causal=True
+        )
+        return x + self.proj(
+            y.transpose(1, 2).contiguous().view(batch_size, seq_len, dim)
+        )
+
+    eager_model = torch.nn.Sequential(
+        torch.nn.Linear(8, 8),
+        AttentionBlock(),
+        AttentionBlock(),
+        torch.nn.Linear(8, 1),
+    ).to("tpu")
+    comp_model = copy.deepcopy(eager_model)
+    x_eager = torch.randn(4, 3, 8, device="tpu", requires_grad=True)
+    x_comp = x_eager.detach().clone().requires_grad_(True)
+    target = torch.randn(4, 3, 1, device="tpu")
+
+    out_eager = eager_model(x_eager)
+    torch.nn.functional.mse_loss(out_eager, target).backward()
+
+    compiled = torch.compile(comp_model, backend="tpu", fullgraph=True)
+    out_comp = compiled(x_comp)
+    torch.nn.functional.mse_loss(out_comp, target).backward()
+
+    utils.assert_close(out_comp.detach().cpu(), out_eager.detach().cpu())
+    utils.assert_close(x_comp.grad.cpu(), x_eager.grad.cpu())
+    for (name, p_eager), p_comp in zip(
+        eager_model.named_parameters(), comp_model.parameters(), strict=True
+    ):
+      self.assertIsNotNone(p_comp.grad, f"Missing gradient for {name}")
+      utils.assert_close(p_comp.grad.cpu(), p_eager.grad.cpu())
+
+  def test_nested_compile_region_nonzero_offset_sliced_input(self):
+    @torch.compiler.nested_compile_region
+    def region_view(x: torch.Tensor) -> torch.Tensor:
+      return x.transpose(0, 1).view(-1) * 2.0 + 1.0
+
+    def fn(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+      # Inputs are transposed views of slices at distinct non-zero offsets.
+      return region_view(a[2:6].transpose(0, 1)) + region_view(
+          b[5:9].transpose(0, 1)
+      )
+
+    a = torch.randn(10, 8, device="tpu")
+    b = torch.randn(10, 8, device="tpu")
+    expected = fn(a, b)
+    compiled = torch.compile(fn, backend="tpu", fullgraph=True)
+    actual = compiled(a, b)
+    utils.assert_close(actual.cpu(), expected.cpu())
+
+  def test_nested_compile_region_noncontiguous_and_offset_outputs(self):
+    @torch.compiler.nested_compile_region
+    def region(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+      return (x * 2.0).transpose(0, 1), (x + 1.0)[2:5]
+
+    def fn(a: torch.Tensor, b: torch.Tensor):
+      t1, s1 = region(a)
+      t2, s2 = region(b)
+      return t1, s1, t2, s2
+
+    a = torch.randn(6, 4, device="tpu")
+    b = torch.randn(6, 4, device="tpu")
+    expected = fn(a, b)
+    compiled = torch.compile(fn, backend="tpu", fullgraph=True)
+    actual = compiled(a, b)
+
+    for act, exp in zip(actual, expected, strict=True):
+      self.assertEqual(act.shape, exp.shape)
+      self.assertEqual(act.stride(), exp.stride())
+      self.assertEqual(act.storage_offset(), exp.storage_offset())
+      utils.assert_close(act.cpu(), exp.cpu())
+
+  def test_nested_compile_region_cache_key_shares_offsets_isolates_strides(
+      self,
+  ):
+    @torch.compiler.nested_compile_region
+    def region(x: torch.Tensor) -> torch.Tensor:
+      return torch.sin(x) * 2.0
+
+    def fn_offset_zero(t: torch.Tensor) -> torch.Tensor:
+      return region(t[:4])
+
+    def fn_offset_nonzero(t: torch.Tensor) -> torch.Tensor:
+      return region(t[4:])
+
+    def fn_transposed(t: torch.Tensor) -> torch.Tensor:
+      return region(t[:4].t())
+
+    base = torch.randn(8, 4, device="tpu")
+    nested_compile_region.clear_cache()
+    self.addCleanup(nested_compile_region.clear_cache)
+    c_zero = torch.compile(fn_offset_zero, backend="tpu", fullgraph=True)
+    c_nonzero = torch.compile(fn_offset_nonzero, backend="tpu", fullgraph=True)
+    c_transposed = torch.compile(fn_transposed, backend="tpu", fullgraph=True)
+
+    with _patch_inline_subgraph():
+      res_zero = c_zero(base)
+      self.assertLen(nested_compile_region._NESTED_REGION_COMPILE_CACHE, 1)
+      res_nonzero = c_nonzero(base)
+      self.assertLen(nested_compile_region._NESTED_REGION_COMPILE_CACHE, 1)
+      res_transposed = c_transposed(base)
+      self.assertLen(nested_compile_region._NESTED_REGION_COMPILE_CACHE, 2)
+
+    utils.assert_close(res_zero.cpu(), fn_offset_zero(base).cpu())
+    utils.assert_close(res_nonzero.cpu(), fn_offset_nonzero(base).cpu())
+    utils.assert_close(res_transposed.cpu(), fn_transposed(base).cpu())
+
+  # Region bodies skip per-partition FX passes such as activation checkpointing
+  # barriers; fixed by running the standard pass pipeline on region subgraphs.
+  @absltest.expectedFailure
+  def test_nested_compile_region_activation_checkpointing(self):
+    class CheckpointedBlock(torch.nn.Module):
+
+      def __init__(self):
+        super().__init__()
+        self.fc1 = torch.nn.Linear(8, 16)
+        self.fc2 = torch.nn.Linear(16, 8)
+
+      def _body(self, x: torch.Tensor) -> torch.Tensor:
+        return self.fc2(torch.nn.functional.gelu(self.fc1(x)))
+
+      @torch.compiler.nested_compile_region
+      def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return x + checkpoint.checkpoint(self._body, x, use_reentrant=False)
+
+    eager_model = torch.nn.Sequential(
+        CheckpointedBlock(), CheckpointedBlock()
+    ).to("tpu")
+    comp_model = copy.deepcopy(eager_model)
+    x_eager = torch.randn(4, 8, device="tpu", requires_grad=True)
+    x_comp = x_eager.detach().clone().requires_grad_(True)
+
+    out_eager = eager_model(x_eager)
+    out_eager.sum().backward()
+
+    debugs: list[compile_lib.TpuCompileDebug] = []
+    compiled = torch.compile(
+        comp_model,
+        backend="tpu",
+        fullgraph=True,
+        options={"serializable": False, "debug_callback": debugs.append},
+    )
+    out_comp = compiled(x_comp)
+    out_comp.sum().backward()
+
+    utils.assert_close(out_comp.detach().cpu(), out_eager.detach().cpu())
+    utils.assert_close(x_comp.grad.cpu(), x_eager.grad.cpu())
+    for p_eager, p_comp in zip(
+        eager_model.parameters(), comp_model.parameters(), strict=True
+    ):
+      utils.assert_close(p_comp.grad.cpu(), p_eager.grad.cpu())
+    self.assertLen(debugs, 1)
+    self.assertNotEmpty(debugs[0].stablehlo_backward_text)
+    self.assertIn(
+        "stablehlo.optimization_barrier", debugs[0].stablehlo_backward_text[0]
+    )
+
+  # Nested compile region lowers subgraphs with static placeholders only; fixed
+  # by forwarding bounded dynamic dimensions across region boundaries.
+  @absltest.expectedFailure
+  def test_nested_compile_region_bounded_dynamic_shapes(self):
+    @torch.compiler.nested_compile_region
+    def region(x: torch.Tensor) -> torch.Tensor:
+      return torch.tanh(x * 2.0) + x
+
+    def fn(x: torch.Tensor) -> torch.Tensor:
+      return region(x) + region(x * 0.5)
+
+    compiled = torch.compile(fn, backend="tpu", fullgraph=True, dynamic=None)
+    for length in (8, 20):
+      x = torch.randn(length, 8, device="tpu")
+      if length == 8:
+        torch._dynamo.mark_dynamic(x, 0, min=4, max=32)
+      out = compiled(x)
+      utils.assert_close(out.cpu(), fn(x).cpu())
 
   def test_fx_graph_generates_more_than_one_graph_to_compile(self):
     # The if case trigger a graph break, so tpu_backend will generate two graphs

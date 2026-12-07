@@ -2051,18 +2051,21 @@ class CompileApiTest(seed_test_utils.RepeatableTest):
     expected_table = table_cpu + pure_x_cpu
     expected_computed = pure_x_cpu * pure_y_cpu + 1.0
 
+    # Retain a handle to the pre-call buffer to prove PJRT donated it.
+    table_before = table.clone()
     res = compiled_executable(table, pure_x, pure_y)
     self.assertLen(res, 2)
     utils.assert_close(res[0].cpu(), expected_table)
     utils.assert_close(res[1].cpu(), expected_computed)
-
-    # Donated input 0 should be consumed
+    # In-place mutation updates `table`, while its pre-call donated buffer is
+    # consumed.
+    utils.assert_close(table.cpu(), expected_table)
     with self.assertRaisesRegex(  # ASSERT_RAISES_OK=verify buffer donation
         RuntimeError,
         r'to_copy\(\): cannot start a device to host copy from a donated or'
         r' deleted buffer',
     ):
-      table.cpu()
+      table_before.cpu()
 
     # Immutable inputs 1 and 2 must remain valid and un-donated
     utils.assert_close(pure_x.cpu(), pure_x_cpu)
@@ -2119,24 +2122,29 @@ class CompileApiTest(seed_test_utils.RepeatableTest):
     expected_t1 = t1_cpu + g1_cpu
     expected_t2 = t2_cpu * g2_cpu
 
+    # Retain handles to pre-call buffers to prove PJRT donated them.
+    t1_before = t1.clone()
+    t2_before = t2.clone()
     res = compiled_executable(t1, t2, g1, g2)
     self.assertLen(res, 2)
     utils.assert_close(res[0].cpu(), expected_t1)
     utils.assert_close(res[1].cpu(), expected_t2)
+    utils.assert_close(t1.cpu(), expected_t1)
+    utils.assert_close(t2.cpu(), expected_t2)
 
     with self.assertRaisesRegex(  # ASSERT_RAISES_OK=verify buffer donation
         RuntimeError,
         r'to_copy\(\): cannot start a device to host copy from a donated or'
         r' deleted buffer',
     ):
-      t1.cpu()
+      t1_before.cpu()
 
     with self.assertRaisesRegex(  # ASSERT_RAISES_OK=verify buffer donation
         RuntimeError,
         r'to_copy\(\): cannot start a device to host copy from a donated or'
         r' deleted buffer',
     ):
-      t2.cpu()
+      t2_before.cpu()
 
   def test_static_compiler_custom_op_with_multiple_mutated_args(self):
     """Verifies custom ops with multiple mutated arguments (e.g.
@@ -2332,15 +2340,18 @@ class CompileApiTest(seed_test_utils.RepeatableTest):
     grad_cpu = grad.cpu().clone()
     expected = table_cpu + grad_cpu
 
+    # Retain a handle to the pre-call buffer to prove PJRT donated it.
+    table_before = table.clone()
     res = async_artifact(table, grad)
     utils.assert_close(res.cpu(), expected)
+    utils.assert_close(table.cpu(), expected)
 
     with self.assertRaisesRegex(  # ASSERT_RAISES_OK=verify buffer donation
         RuntimeError,
         r'to_copy\(\): cannot start a device to host copy from a donated or'
         r' deleted buffer',
     ):
-      table.cpu()
+      table_before.cpu()
 
   def test_executable_layouts(self):
     with eager_mode_compile_fx_graph():
@@ -2818,6 +2829,21 @@ class CompileApiTest(seed_test_utils.RepeatableTest):
     results = tpu_torch_compile.execute(compile_result.executable, [x, x])
     self.assertLen(results, 1)
     utils.assert_close(results[0].cpu(), (x + x).cpu())
+
+  # Exported StableHLO from traverse_and_compile omits argument layout attrs;
+  # fixed by applying layout annotations whenever build_mlir_module is enabled.
+  @absltest.expectedFailure
+  def test_traverse_and_compile_mlir_module_includes_layout_mode(self):
+    with eager_mode_compile_fx_graph():
+      x = torch.ones(2, 3, device='cpu').to(device=torch.device('tpu'))
+      z = x + x
+
+    compile_result = tpu_torch_compile.traverse_and_compile(
+        [z], [x], argument_layouts=[[0, 1]], build_mlir_module=True
+    )
+    self.assertIsNotNone(compile_result.module)
+    mlir_text = tpu_torch_compile.serialize_mlir_text(compile_result.module)
+    self.assertIn('mhlo.layout_mode', mlir_text)
 
 
 def _make_static(

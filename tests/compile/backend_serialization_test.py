@@ -17,10 +17,12 @@
 import copy
 import gc
 import glob
+import importlib.metadata
 import os
 import pickle
 import random
 import tempfile
+from unittest import mock
 
 from absl.testing import absltest
 import torch
@@ -34,6 +36,8 @@ from torch._functorch._aot_autograd.aot_autograd_result import (
 from torch._inductor.runtime.cache_dir_utils import temporary_cache_dir
 from torch_tpu._internal import testing as tt_testing
 from torch_tpu._internal.compile import _backend
+from torch_tpu._internal.compile import compiler
+from torch_tpu._internal.compile import torch_tpu_compiled_executable as tce
 from torch_tpu._internal.utils import test_utils as utils
 from tests import seed_test_utils
 
@@ -415,6 +419,284 @@ class BackendSerializationTest(seed_test_utils.RepeatableTest):
       compiled_fn = backend(gm, [x])
     res = _backend.to_device(compiled_fn(x), "cpu")
     utils.assert_close(res[0], x.cpu() + 1)
+
+  # AOTAutograd cache hits drop the backend serializer attribute; fixed by
+  # returning a SerializableCallable on both cache misses and cache hits.
+  @absltest.expectedFailure
+  def test_cache_hit_callable_is_serializable(self):
+    def fn(x: torch.Tensor) -> torch.Tensor:
+      return torch.tanh(x * 2.0 + 5.0) + x
+
+    x = torch.ones(16, 16, device="tpu")
+    expected = fn(x.cpu())
+    seen_callables = []
+    orig_call = _backend.TpuBackend.__call__
+
+    def spy_call(self_backend, *args, **kwargs):
+      result = orig_call(self_backend, *args, **kwargs)
+      seen_callables.append(result)
+      return result
+
+    with (
+        tempfile.TemporaryDirectory() as cache_dir,
+        temporary_cache_dir(cache_dir),
+        mock.patch.object(
+            _backend.TpuBackend, "__call__", autospec=True, side_effect=spy_call
+        ),
+    ):
+      torch._dynamo.reset()
+      counters.clear()
+      out_miss = torch.compile(
+          fn, backend="tpu", fullgraph=True, dynamic=False
+      )(x)
+      utils.assert_close(out_miss.cpu(), expected)
+      self.assertEqual(counters["aot_autograd"]["autograd_cache_miss"], 1)
+      self.assertTrue(hasattr(seen_callables[-1], "serialize"))
+
+      torch._dynamo.reset()
+      counters.clear()
+      out_hit = torch.compile(fn, backend="tpu", fullgraph=True, dynamic=False)(
+          x
+      )
+      utils.assert_close(out_hit.cpu(), expected)
+      self.assertEqual(counters["aot_autograd"]["autograd_cache_hit"], 1)
+
+      hit_callable = seen_callables[-1]
+      self.assertTrue(hasattr(hit_callable, "serialize"))
+      entry = hit_callable.serialize()
+      self.assertIsNotNone(entry)
+      restored_fn = deserialize_bundled_cache_entry(
+          pickle.loads(pickle.dumps(entry))
+      )
+      restored_out = _backend.to_device(restored_fn(x), "cpu")
+      utils.assert_close(restored_out[0], expected)
+
+  # Forward-with-grad graphs are not serialized by the TPU backend yet; fixed
+  # by enabling bundled autograd caching with eager backward lowering.
+  @absltest.skipIf(
+      not hasattr(torch._dynamo.config, "enable_aot_compile"),
+      "enable_aot_compile is not available in this PyTorch version.",
+  )
+  @absltest.expectedFailure
+  def test_aot_compile_forward_with_grad(self):
+    def fn(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+      return torch.tanh(x @ w).sum()
+
+    x_eager = torch.randn(8, 16, device="tpu", requires_grad=True)
+    w_eager = torch.randn(16, 8, device="tpu", requires_grad=True)
+    loss_eager = fn(x_eager, w_eager)
+    loss_eager.backward()
+
+    x_aot = x_eager.detach().clone().requires_grad_(True)
+    w_aot = w_eager.detach().clone().requires_grad_(True)
+    with torch._dynamo.config.patch(enable_aot_compile=True):
+      compiled = torch.compile(fn, backend="tpu", fullgraph=True, dynamic=False)
+      aot_fn = compiled.aot_compile(((x_aot, w_aot), {}))
+      loss_aot = aot_fn(x_aot, w_aot)
+      loss_aot.backward()
+
+    utils.assert_close(loss_aot.detach().cpu(), loss_eager.detach().cpu())
+    utils.assert_close(x_aot.grad.cpu(), x_eager.grad.cpu())
+    utils.assert_close(w_aot.grad.cpu(), w_eager.grad.cpu())
+
+  # TorchTpuCompiledExecutable falls back to __reduce__ on deepcopy; fixed by
+  # implementing __deepcopy__ to share the loaded device executable.
+  @absltest.expectedFailure
+  def test_deepcopy_compiled_executable_does_not_reload(self):
+    def fn(x: torch.Tensor) -> tuple[torch.Tensor, ...]:
+      return (x * 2.0 + 1.0,)
+
+    x = torch.randn(8, 8, device="tpu")
+    gm = dynamo_graph_capture_for_export(fn)(x)
+    executable = compiler.StaticCompiler()(gm, [x])
+
+    with mock.patch.object(
+        tce.tpu_torch_compile,
+        "load_serialized_executable",
+        wraps=tce.tpu_torch_compile.load_serialized_executable,
+    ) as mock_load:
+      copied = copy.deepcopy(executable)
+      self.assertEqual(mock_load.call_count, 0)
+    utils.assert_close(copied([x])[0].cpu(), (x.cpu() * 2.0 + 1.0))
+
+    compiled_fn = _backend.TpuBackend()(gm, [x])
+    pickled = pickle.dumps(compiled_fn.serialize())
+    with mock.patch.object(
+        tce.tpu_torch_compile,
+        "load_serialized_executable",
+        wraps=tce.tpu_torch_compile.load_serialized_executable,
+    ) as mock_load:
+      restored = deserialize_bundled_cache_entry(pickle.loads(pickled))
+      self.assertEqual(mock_load.call_count, 1)
+    utils.assert_close(restored(x)[0].cpu(), (x.cpu() * 2.0 + 1.0))
+
+  # Saved compiled artifacts carry no compiler-options verification header;
+  # fixed by validating recorded compiler options at load time.
+  @absltest.skipIf(
+      not hasattr(torch.compiler, "load_compiled_function")
+      or not hasattr(torch._dynamo.config, "enable_aot_compile"),
+      "load_compiled_function or enable_aot_compile is not available in this"
+      " PyTorch version.",
+  )
+  @absltest.expectedFailure
+  def test_load_compiled_function_rejects_mismatched_compiler_options(self):
+    def fn(x: torch.Tensor) -> torch.Tensor:
+      return torch.tanh(x * 2.0 + 5.0) + x
+
+    x = torch.ones(16, 16, device="tpu")
+    expected = fn(x.cpu())
+    artifact_path = os.path.join(
+        self.create_tempdir().full_path, "compiled.pt2"
+    )
+    with torch._dynamo.config.patch(enable_aot_compile=True):
+      aot_fn = torch.compile(
+          fn, backend="tpu", fullgraph=True, dynamic=False
+      ).aot_compile(((x,), {}))
+      aot_fn.save_compiled_function(artifact_path)
+
+    # Positive control: loading under matching default options must succeed.
+    with open(artifact_path, "rb") as f:
+      loaded = torch.compiler.load_compiled_function(f)
+    utils.assert_close(loaded(x).cpu(), expected)
+
+    with (
+        torch.tpu.compiler.custom_compiler_options(
+            {"xla_optimization_level": "O1"}
+        ),
+        open(artifact_path, "rb") as f,
+    ):
+      with self.assertRaises(  # ASSERT_RAISES_OK=load rejects mismatch.
+          (RuntimeError, ValueError)
+      ):
+        torch.compiler.load_compiled_function(f)
+
+  def test_single_device_tag_isolates_dual_core_chip(self):
+    gm = torch.fx.symbolic_trace(lambda x: x + 1)
+    self.addCleanup(_backend._default_device_assignment.cache_clear)
+
+    with (
+        mock.patch.object(
+            _backend.tpu_distributed,
+            "global_device_count",
+            autospec=True,
+            return_value=1,
+        ),
+        mock.patch.object(
+            _backend.tpu_distributed,
+            "all_global_device_ids",
+            autospec=True,
+            return_value=[0, 1],
+        ),
+    ):
+      _backend._default_device_assignment.cache_clear()
+      with mock.patch.object(
+          _backend.tpu_distributed,
+          "global_device_id",
+          autospec=True,
+          return_value=0,
+      ):
+        tag_dev0 = _backend._device_cache_key_tag(gm)
+
+      _backend._default_device_assignment.cache_clear()
+      with mock.patch.object(
+          _backend.tpu_distributed,
+          "global_device_id",
+          autospec=True,
+          return_value=1,
+      ):
+        tag_dev1 = _backend._device_cache_key_tag(gm)
+
+    self.assertNotEmpty(tag_dev0)
+    self.assertNotEmpty(tag_dev1)
+    self.assertNotEqual(tag_dev0, tag_dev1)
+
+  def test_default_device_assignment_slices_to_global_device_count(self):
+    self.addCleanup(_backend._default_device_assignment.cache_clear)
+    _backend._default_device_assignment.cache_clear()
+    with (
+        mock.patch.object(
+            _backend.tpu_distributed,
+            "global_device_count",
+            autospec=True,
+            return_value=2,
+        ),
+        mock.patch.object(
+            _backend.tpu_distributed,
+            "all_global_device_ids",
+            autospec=True,
+            return_value=[0, 1, 2, 3],
+        ),
+    ):
+      self.assertEqual(_backend._default_device_assignment(), (0, 1))
+
+  def test_runtime_cache_key_tag_tracks_versions_binary_and_device_kind(self):
+    self.addCleanup(_backend._tpu_runtime_cache_key_tag.cache_clear)
+    _backend._tpu_runtime_cache_key_tag.cache_clear()
+
+    real_tag = _backend._tpu_runtime_cache_key_tag()
+    self.assertEqual(real_tag, _backend._tpu_runtime_cache_key_tag())
+    real_binary = _backend.compiler_options_impl.get_torch_tpu_binary_key()
+    self.assertIn(f"tpu_binary={real_binary}", real_tag)
+    self.assertIn(
+        f"tpu_version={torch.tpu.get_device_properties().name}", real_tag
+    )
+    real_kind = _backend._device_module.get_local_device_attributes().get(
+        "device_kind", ""
+    )
+    if real_kind:
+      self.assertIn(f"device_kind={real_kind}", real_tag)
+
+    _backend._tpu_runtime_cache_key_tag.cache_clear()
+    with mock.patch.object(
+        importlib.metadata,
+        "version",
+        autospec=True,
+        return_value="99.0.0-test",
+    ):
+      diff_version = _backend._tpu_runtime_cache_key_tag()
+
+    _backend._tpu_runtime_cache_key_tag.cache_clear()
+    with mock.patch.object(
+        _backend.compiler_options_impl,
+        "get_torch_tpu_binary_key",
+        autospec=True,
+        return_value=f"{int(real_binary, 16) ^ 1:016x}",
+    ):
+      diff_binary = _backend._tpu_runtime_cache_key_tag()
+
+    _backend._tpu_runtime_cache_key_tag.cache_clear()
+    with mock.patch.object(
+        _backend._device_module,
+        "get_local_device_attributes",
+        autospec=True,
+        return_value={"device_kind": f"{real_kind}_other"},
+    ):
+      diff_kind = _backend._tpu_runtime_cache_key_tag()
+
+    _backend._tpu_runtime_cache_key_tag.cache_clear()
+    with mock.patch.object(
+        _backend._device_module,
+        "get_local_device_attributes",
+        autospec=True,
+        return_value={},
+    ):
+      no_kind = _backend._tpu_runtime_cache_key_tag()
+
+    _backend._tpu_runtime_cache_key_tag.cache_clear()
+    with mock.patch.object(
+        _backend._device_module,
+        "get_local_device_attributes",
+        autospec=True,
+        return_value={"device_kind": ""},
+    ):
+      empty_kind = _backend._tpu_runtime_cache_key_tag()
+
+    self.assertNotEqual(real_tag, diff_version)
+    self.assertNotEqual(real_tag, diff_binary)
+    self.assertNotEqual(real_tag, diff_kind)
+    self.assertNotEqual(diff_kind, no_kind)
+    self.assertEqual(no_kind, empty_kind)
+    self.assertNotIn("device_kind=", no_kind)
 
 
 if __name__ == "__main__":

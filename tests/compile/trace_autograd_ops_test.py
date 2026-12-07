@@ -22,14 +22,58 @@ to ensure backward passes are correctly handled whether they are internal or
 external to the compiled graph.
 """
 
+import contextlib
 import copy
 import dataclasses
+import importlib
+import importlib.util
 from absl.testing import absltest
 from absl.testing import parameterized
 import torch
 from torch_tpu._internal import compile as torch_tpu_compile
 from torch_tpu._internal.utils import test_utils as utils
 from tests import seed_test_utils
+
+
+def _has_stamp_out_subgraph() -> bool:
+  if (
+      importlib.util.find_spec('torch._dynamo.variables.invoke_subgraph')
+      is None
+  ):
+    return False
+  module = importlib.import_module('torch._dynamo.variables.invoke_subgraph')
+  return hasattr(module, 'stamp_out_subgraph')
+
+
+class _NestedBlock(torch.nn.Module):
+
+  def __init__(self):
+    super().__init__()
+    self.lin = torch.nn.Linear(8, 8)
+
+  @torch.compiler.nested_compile_region
+  def forward(self, x: torch.Tensor) -> torch.Tensor:
+    return x + torch.tanh(self.lin(x))
+
+
+class _SinNestedBlock(torch.nn.Module):
+
+  def __init__(self):
+    super().__init__()
+    self.lin = torch.nn.Linear(8, 8)
+
+  @torch.compiler.nested_compile_region
+  def forward(self, x: torch.Tensor) -> torch.Tensor:
+    return x + torch.sin(self.lin(x))
+
+
+@contextlib.contextmanager
+def _preserve_single_use_invoke_subgraph():
+  if hasattr(torch._dynamo.config, 'inline_single_use_invoke_subgraph'):
+    with torch._dynamo.config.patch(inline_single_use_invoke_subgraph=False):
+      yield
+  else:
+    yield
 
 
 @dataclasses.dataclass
@@ -201,6 +245,144 @@ class TraceAutogradOpsTest(seed_test_utils.RepeatableTest):
           tpu_config.model.get_parameter(name).grad,
           cpu_grad,
       )
+
+  @absltest.skipIf(
+      not hasattr(torch._dynamo.config, 'trace_autograd_ops'),
+      'Test requires the trace_autograd_ops flag in Dynamo.',
+  )
+  def test_reused_nested_compile_region_with_traced_backward(self):
+    ref_model = torch.nn.Sequential(
+        torch.nn.Linear(8, 8),
+        _NestedBlock(),
+        _NestedBlock(),
+        torch.nn.Linear(8, 1),
+    ).to(self.tpu_device)
+    model = copy.deepcopy(ref_model)
+    x = torch.randn(4, 3, 8, device=self.tpu_device)
+    target = torch.randn(4, 3, 1, device=self.tpu_device)
+
+    ref_loss = torch.nn.functional.mse_loss(ref_model(x), target)
+    ref_loss.backward()
+
+    def train_step(inp: torch.Tensor, tgt: torch.Tensor) -> torch.Tensor:
+      loss = torch.nn.functional.mse_loss(model(inp), tgt)
+      loss.backward()
+      return loss.detach()
+
+    compiled_step = torch.compile(train_step, backend='tpu', fullgraph=True)
+    with torch._dynamo.config.patch(trace_autograd_ops=True):
+      if _has_stamp_out_subgraph():
+        with self.assertRaisesRegex(  # ASSERT_RAISES_OK=silent-grad guard
+            RuntimeError,
+            r'Reused.*nested_compile_region.*traced backward',
+        ):
+          compiled_step(x, target)
+        return
+      compiled_loss = compiled_step(x, target)
+
+    utils.assert_close(compiled_loss.cpu(), ref_loss.detach().cpu())
+    for name, ref_param in ref_model.named_parameters():
+      grad = model.get_parameter(name).grad
+      self.assertIsNotNone(grad, f'Missing gradient for {name}')
+      utils.assert_close(grad.cpu(), ref_param.grad.cpu())
+
+  @absltest.skipIf(
+      not hasattr(torch._dynamo.config, 'trace_autograd_ops'),
+      'Test requires the trace_autograd_ops flag in Dynamo.',
+  )
+  def test_reused_nested_compile_region_with_traced_autograd_grad(self):
+    model = torch.nn.Sequential(
+        torch.nn.Linear(8, 8),
+        _NestedBlock(),
+        _NestedBlock(),
+        torch.nn.Linear(8, 1),
+    ).to(self.tpu_device)
+    params = tuple(model.parameters())
+    x = torch.randn(4, 3, 8, device=self.tpu_device)
+
+    def grad_step(inp: torch.Tensor):
+      loss = model(inp).sum()
+      return torch.autograd.grad(loss, params, allow_unused=True)
+
+    ref_grads = grad_step(x)
+    compiled_step = torch.compile(grad_step, backend='tpu', fullgraph=True)
+    with torch._dynamo.config.patch(trace_autograd_ops=True):
+      if _has_stamp_out_subgraph():
+        with self.assertRaisesRegex(  # ASSERT_RAISES_OK=silent-grad guard
+            RuntimeError,
+            r'Reused.*nested_compile_region.*traced backward',
+        ):
+          compiled_step(x)
+        return
+      compiled_grads = compiled_step(x)
+
+    for grad, ref_grad in zip(compiled_grads, ref_grads, strict=True):
+      self.assertIsNotNone(grad)
+      utils.assert_close(grad.cpu(), ref_grad.cpu())
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name='single_use_traced_backward',
+          block_types=(_NestedBlock,),
+          traced_backward=True,
+      ),
+      dict(
+          testcase_name='distinct_regions_traced_backward',
+          block_types=(_NestedBlock, _SinNestedBlock),
+          traced_backward=True,
+      ),
+      dict(
+          testcase_name='reused_external_backward',
+          block_types=(_NestedBlock, _NestedBlock),
+          traced_backward=False,
+      ),
+  )
+  @absltest.skipIf(
+      not hasattr(torch._dynamo.config, 'trace_autograd_ops'),
+      'Test requires the trace_autograd_ops flag in Dynamo.',
+  )
+  def test_nested_compile_region_allowed_cases(
+      self,
+      block_types: tuple[type[torch.nn.Module], ...],
+      traced_backward: bool,
+  ):
+    ref_model = torch.nn.Sequential(
+        torch.nn.Linear(8, 8),
+        *(block_cls() for block_cls in block_types),
+        torch.nn.Linear(8, 1),
+    ).to(self.tpu_device)
+    model = copy.deepcopy(ref_model)
+    x = torch.randn(4, 3, 8, device=self.tpu_device)
+    target = torch.randn(4, 3, 1, device=self.tpu_device)
+
+    ref_loss = torch.nn.functional.mse_loss(ref_model(x), target)
+    ref_loss.backward()
+
+    if traced_backward:
+
+      def train_step(inp: torch.Tensor, tgt: torch.Tensor) -> torch.Tensor:
+        loss = torch.nn.functional.mse_loss(model(inp), tgt)
+        loss.backward()
+        return loss.detach()
+
+      compiled_step = torch.compile(train_step, backend='tpu', fullgraph=True)
+      with (
+          torch._dynamo.config.patch(trace_autograd_ops=True),
+          _preserve_single_use_invoke_subgraph(),
+      ):
+        compiled_loss = compiled_step(x, target)
+    else:
+      compiled_model = torch.compile(model, backend='tpu', fullgraph=True)
+      with torch._dynamo.config.patch(trace_autograd_ops=True):
+        compiled_loss = torch.nn.functional.mse_loss(compiled_model(x), target)
+        compiled_loss.backward()
+        compiled_loss = compiled_loss.detach()
+
+    utils.assert_close(compiled_loss.cpu(), ref_loss.detach().cpu())
+    for name, ref_param in ref_model.named_parameters():
+      grad = model.get_parameter(name).grad
+      self.assertIsNotNone(grad, f'Missing gradient for {name}')
+      utils.assert_close(grad.cpu(), ref_param.grad.cpu())
 
 
 if __name__ == '__main__':

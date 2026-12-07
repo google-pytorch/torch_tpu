@@ -41,6 +41,11 @@ _SET_SOURCE_OPS = frozenset({
     torch.ops.aten.set_.source_Tensor_storage_offset,
 })
 
+_AUTO_FUNCTIONALIZED_OPS = frozenset({
+    torch.ops.higher_order.auto_functionalized,
+    torch.ops.higher_order.auto_functionalized_v2,
+})
+
 
 def _normalize_gm_and_graph(
     gm_or_graph: torch.fx.GraphModule | torch.fx.Graph,
@@ -133,7 +138,11 @@ def _track_op_overload(
 
 
 def _find_mutated_placeholders(
-    graph: torch.fx.Graph, output_node: torch.fx.Node
+    graph: torch.fx.Graph,
+    output_node: torch.fx.Node | None = None,
+    *,
+    include_aot_mutation_descriptors: bool = True,
+    ignore_auto_functionalized: bool = False,
 ) -> Set[torch.fx.Node]:
   """Returns the placeholders whose storage may be written to.
 
@@ -141,22 +150,27 @@ def _find_mutated_placeholders(
   the argument may alias, through views, `getitem`, `_UNANNOTATED_ALIAS_OPS`
   or `_SET_SOURCE_OPS`. Targets without a schema, other than `getitem`, are
   assumed to write to all of their inputs and to return aliases of them.
-  Inputs that AOTAutograd copies a new value into after the graph runs count
-  as written too.
+  When `include_aot_mutation_descriptors` is true, inputs that AOTAutograd
+  copies a new value into after the graph runs count as written too. When
+  `ignore_auto_functionalized` is true, functional `auto_functionalized` ops
+  are not treated as in-place writers.
   """
   mutated_inputs = set()
-  # Only AOTAutograd sets `desc`. Graphs from make_fx or symbolic_trace, or
-  # built by hand, have none.
-  for desc in output_node.meta.get("desc") or ():
-    desc = _root_descriptor(desc)
-    if isinstance(desc, _aot_descriptors.InputMutationAOTOutput):
-      mutated_inputs.add(_root_descriptor(desc.mutated_input))
+  if include_aot_mutation_descriptors and output_node is not None:
+    # Only AOTAutograd sets `desc`. Graphs from make_fx or symbolic_trace, or
+    # built by hand, have none.
+    for desc in output_node.meta.get("desc") or ():
+      desc = _root_descriptor(desc)
+      if isinstance(desc, _aot_descriptors.InputMutationAOTOutput):
+        mutated_inputs.add(_root_descriptor(desc.mutated_input))
 
   # Maps each node to the placeholders whose storage it may share.
   aliases: dict[torch.fx.Node, set[torch.fx.Node]] = {}
   mutated: set[torch.fx.Node] = set()
   for node in graph.nodes:
     if node.op == "placeholder":
+      if "val" in node.meta and not isinstance(node.meta["val"], torch.Tensor):
+        continue
       aliases[node] = {node}
       if _root_descriptor(node.meta.get("desc")) in mutated_inputs:
         mutated.add(node)
@@ -175,6 +189,12 @@ def _find_mutated_placeholders(
       # `getitem` picks an element of a list or tuple, such as one result of
       # `split`. It shares that element's storage but writes nothing.
       aliases[node] = _aliased(aliases, node.all_input_nodes)
+    elif (
+        ignore_auto_functionalized
+        and node.op == "call_function"
+        and node.target in _AUTO_FUNCTIONALIZED_OPS
+    ):
+      continue
     else:
       # Other targets have no schema to read: higher-order ops such as
       # `auto_functionalized`, Python callables, `call_module` and `call_method`
@@ -182,6 +202,20 @@ def _find_mutated_placeholders(
       aliases[node] = _aliased(aliases, node.all_input_nodes)
       mutated |= aliases[node]
   return mutated
+
+
+def has_raw_placeholder_mutations(
+    gm_or_graph: torch.fx.GraphModule | torch.fx.Graph,
+) -> bool:
+  """Returns whether a placeholder is mutated outside auto_functionalized."""
+  _, graph = _normalize_gm_and_graph(gm_or_graph)
+  return bool(
+      _find_mutated_placeholders(
+          graph,
+          include_aot_mutation_descriptors=False,
+          ignore_auto_functionalized=True,
+      )
+  )
 
 
 def _is_returned_compute_placeholder(

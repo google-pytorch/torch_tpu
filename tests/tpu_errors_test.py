@@ -2577,6 +2577,66 @@ Please use clone() or contiguous() to copy the tensor before writing""",
     ):
       runner(None)
 
+  @parameterized.named_parameters(
+      ("too_large", 1),
+      ("negative", -1),
+  )
+  @et.why_tpu_only("For testing compiled runner mutated-input validation.")
+  def test_compiled_runner_mutated_input_index_out_of_bounds(
+      self, arg_idx: int
+  ):
+    with execution_mode.set_eager_mode(EagerMode._INTERNAL_COMPILE_FX_GRAPH):
+      x = torch.ones(10, device="cpu").to(device=et.device())
+      z = x + x
+
+    compile_result = tpu_torch_compile.traverse_and_compile([z], [x])
+    runner = tpu_torch_compile.make_compiled_runner(
+        compile_result.executable, mutated_input_outputs=[(arg_idx, 0)]
+    )
+    with et.assert_raises_message(
+        IndexError,
+        tpu=f"""execute(): expected mutated input index in [0, 1), got {arg_idx}""",
+    ):
+      runner([x])
+
+  @parameterized.named_parameters(
+      ("too_large", 1),
+      ("negative", -1),
+  )
+  @et.why_tpu_only("For testing compiled runner mutated-output validation.")
+  def test_compiled_runner_mutated_output_index_out_of_bounds(
+      self, output_idx: int
+  ):
+    with execution_mode.set_eager_mode(EagerMode._INTERNAL_COMPILE_FX_GRAPH):
+      x = torch.ones(10, device="cpu").to(device=et.device())
+      z = x + x
+
+    compile_result = tpu_torch_compile.traverse_and_compile([z], [x])
+    runner = tpu_torch_compile.make_compiled_runner(
+        compile_result.executable, mutated_input_outputs=[(0, output_idx)]
+    )
+    with et.assert_raises_message(
+        IndexError,
+        tpu=f"""execute(): expected mutated output index in [0, 1), got {output_idx}""",
+    ):
+      runner([x])
+
+  @et.why_tpu_only("For testing compiled runner mutated-input type validation.")
+  def test_compiled_runner_mutated_input_non_tensor(self):
+    with execution_mode.set_eager_mode(EagerMode._INTERNAL_COMPILE_FX_GRAPH):
+      x = torch.ones(10, device="cpu").to(device=et.device())
+      z = x + x
+
+    compile_result = tpu_torch_compile.traverse_and_compile([z], [x])
+    runner = tpu_torch_compile.make_compiled_runner(
+        compile_result.executable, mutated_input_outputs=[(1, 0)]
+    )
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""execute(): expected mutated input argument 1 to be a tensor, got int""",
+    ):
+      runner([x, 42])
+
   def _make_fx_output_reconstructor(
       self, input_idx: int
   ) -> tpu_torch_compile.FxOutputReconstructor:

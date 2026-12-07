@@ -29,7 +29,9 @@ from torch._inductor.runtime.cache_dir_utils import temporary_cache_dir
 from torch_tpu._internal.distributed import spmd_util
 from torch_tpu._internal.utils import test_utils as utils
 from torch_tpu._internal.distributed import multiprocessing
+from tests import seed_test_utils
 from tests.distributed import continuous_test_utils
+from tests.distributed import distributed_utils
 
 _WORLD = 8
 
@@ -126,6 +128,106 @@ class CompileCacheProcessGroupsTest(
           cache_hit=cache_hit,
           unused_group=unused_group,
       )
+
+
+_ARTIFACT_GROUP: dist.ProcessGroup | None = None
+
+
+@spmd_util.spmd_safe
+def _artifact_group_sum(x: torch.Tensor) -> torch.Tensor:
+  out = x.clone()
+  dist.all_reduce(out, group=_ARTIFACT_GROUP)
+  return out
+
+
+def _init_rank_group(layout: str) -> tuple[dist.ProcessGroup, list[int]]:
+  rank = int(os.environ["RANK"])
+  my_group = None
+  my_ranks = None
+  for ranks in _LAYOUTS[layout]:
+    group = dist.new_group(ranks=ranks)
+    if rank in ranks:
+      my_group = group
+      my_ranks = ranks
+  assert (
+      my_group is not None and my_ranks is not None
+  ), f"Rank {rank} not found in layout {layout!r}"
+  return my_group, my_ranks
+
+
+def _save_group_artifact(layout: str, artifact_dir: str) -> None:
+  global _ARTIFACT_GROUP  # pylint: disable=global-statement
+  dist.init_process_group("tpu_dist")
+  try:
+    rank = int(os.environ["RANK"])
+    _ARTIFACT_GROUP, my_ranks = _init_rank_group(layout)
+
+    x = torch.tensor([float(rank)], device="tpu")
+    artifact_path = os.path.join(artifact_dir, f"rank_{rank}.pt2")
+    with torch._dynamo.config.patch(enable_aot_compile=True):
+      aot_fn = torch.compile(
+          _artifact_group_sum, backend="tpu", fullgraph=True, dynamic=False
+      ).aot_compile(((x,), {}))
+      aot_fn.save_compiled_function(artifact_path)
+    assert os.path.exists(artifact_path), f"Missing artifact {artifact_path}"
+
+    # Positive control: loading under the matching group layout must succeed.
+    with open(artifact_path, "rb") as f:
+      loaded = torch.compiler.load_compiled_function(f)
+    utils.assert_close(loaded(x).cpu(), torch.tensor([float(sum(my_ranks))]))
+    torch.accelerator.synchronize()
+    dist.barrier()
+  finally:
+    _ARTIFACT_GROUP = None
+    dist.destroy_process_group()
+
+
+def _load_group_artifact_and_expect_reject(
+    layout: str, artifact_dir: str
+) -> None:
+  global _ARTIFACT_GROUP  # pylint: disable=global-statement
+  dist.init_process_group("tpu_dist")
+  try:
+    rank = int(os.environ["RANK"])
+    _ARTIFACT_GROUP, _ = _init_rank_group(layout)
+
+    artifact_path = os.path.join(artifact_dir, f"rank_{rank}.pt2")
+    assert os.path.exists(artifact_path), f"Missing artifact {artifact_path}"
+    with open(artifact_path, "rb") as f:
+      try:
+        torch.compiler.load_compiled_function(f)
+      except (RuntimeError, ValueError):
+        return
+    raise AssertionError(
+        f"Rank {rank} loaded artifact saved under a different process-group"
+        " layout without raising."
+    )
+  finally:
+    _ARTIFACT_GROUP = None
+    dist.destroy_process_group()
+
+
+class CompileArtifactProcessGroupsTest(
+    seed_test_utils.MultiProcessRepeatableTest
+):
+
+  # Saved compiled artifacts do not validate process-group device layouts at
+  # load time; fixed by checking recorded group device assignments on load.
+  @absltest.skipIf(
+      not hasattr(torch.compiler, "load_compiled_function")
+      or not hasattr(torch._dynamo.config, "enable_aot_compile"),
+      "load_compiled_function or enable_aot_compile is not available in this"
+      " PyTorch version.",
+  )
+  @absltest.expectedFailure
+  def test_load_compiled_function_rejects_swapped_group_layout(self):
+    artifact_dir = self.create_tempdir().full_path
+    distributed_utils.dist_run(
+        _WORLD, _save_group_artifact, "halves", artifact_dir
+    )
+    distributed_utils.dist_run(
+        _WORLD, _load_group_artifact_and_expect_reject, "columns", artifact_dir
+    )
 
 
 if __name__ == "__main__":

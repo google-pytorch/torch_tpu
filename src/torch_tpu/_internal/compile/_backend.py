@@ -30,6 +30,7 @@ The `torch.compile()` function has the following relevant arguments:
     Disables the compilation. No ops for us.
 """
 
+import collections
 from collections.abc import Callable, Iterator, Mapping, Sequence
 import concurrent.futures
 import contextlib
@@ -65,6 +66,8 @@ from torch_tpu._internal.compile import compiler
 from torch_tpu._internal.compile import split_compiler
 from torch_tpu._internal.compile.debug import TpuCompileDebug
 from torch_tpu._internal.compile.dynamic import dynamic_compiler
+from torch_tpu._internal.compiler_options import compiler_options_impl
+from torch_tpu._internal.device import _device_module
 from torch_tpu._internal.distributed import device_mesh
 from torch_tpu._internal.distributed import process_group_utils
 from torch_tpu._internal.distributed import tpu_distributed
@@ -356,24 +359,40 @@ def _mark_device_layouts(
 def _default_device_assignment() -> tuple[int, ...]:
   """Returns the devices that executables without collectives are built for.
 
-  Mirrors `SetDefaultDeviceAssignment` in csrc/common/compilation.cc: with one
-  device, this process's device; otherwise all devices of the PJRT client. The
-  devices are fixed once the runtime is initialized, so this is computed once.
-  Runtime errors propagate: a cache key without the devices would let runs of
-  different world sizes share executables.
+  Mirrors `SetDefaultDeviceAssignment` in csrc/common/compilation.cc: when the
+  global device count is 1, this process's device; otherwise the first
+  `num_devices` devices of the PJRT client. The devices are fixed once the
+  runtime is initialized, so this is computed once. Runtime errors propagate:
+  a cache key without the devices would let runs of different world sizes or
+  single-device processes on different cores share executables.
   """
-  device_ids = tuple(tpu_distributed.all_global_device_ids())
-  if len(device_ids) == 1:
+  num_devices = tpu_distributed.global_device_count()
+  if num_devices == 1:
     return (tpu_distributed.global_device_id(),)
-  return device_ids
+  return tuple(tpu_distributed.all_global_device_ids()[:num_devices])
+
+
+@functools.cache
+def _tpu_runtime_cache_key_tag() -> str:
+  """Returns process-wide TorchTPU, compiler, and chip cache key identity."""
+  info = _device_module.TpuDeviceInterface.get_cache_system_info()
+  parts = [f"{key}={value}" for key, value in sorted(info.items())]
+  parts.append(f"tpu_binary={compiler_options_impl.get_torch_tpu_binary_key()}")
+  device_kind = _device_module.get_local_device_attributes().get(
+      "device_kind", ""
+  )
+  if device_kind:
+    parts.append(f"device_kind={device_kind}")
+  return ";".join(parts)
 
 
 def _device_cache_key_tag(graph_module: torch.fx.GraphModule) -> str:
   """Returns the devices that the executables of `graph_module` run on.
 
   Cached executables embed the devices they were compiled for:
-  - every executable, the default device assignment (this process's device if
-    it sees one device, all devices of the PJRT client otherwise);
+  - every executable, the default device assignment (this process's device when
+    the global device count is 1, or the first `num_devices` devices of the
+    PJRT client otherwise);
   - executables with collectives, the devices of the groups they use. Graphs
     name groups by creation order, which does not determine their members.
 
@@ -420,6 +439,8 @@ def _serialization_context(
     graph_module: torch.fx.GraphModule,
     example_inputs: Sequence[Any],
     enable: bool = False,
+    *,
+    is_async_compile: bool = False,
 ) -> Iterator[list[Any] | None]:
   """Optionally configures aot_autograd to produce a BundledAOTAutogradResult.
 
@@ -439,6 +460,9 @@ def _serialization_context(
       list whose ``[0]`` slot will hold the captured
       ``BundledAOTAutogradResult`` after compilation.  If False, yield None and
       do nothing.
+    is_async_compile: Whether compilation runs on a background worker thread
+      that uses process-wide default compiler options instead of thread-local
+      overrides.
 
   Yields:
     A one-element ``list[Any]`` containing the captured entry (when
@@ -469,11 +493,20 @@ def _serialization_context(
     stack.enter_context(
         functorch_config.patch("bundled_autograd_cache", True),
     )
-    device_tag = _device_cache_key_tag(graph_module)
+    compile_options_key = (
+        compiler_options_impl.get_default_compile_options_key()
+        if is_async_compile
+        else compiler_options_impl.get_compile_options_key()
+    )
+    tpu_tag = (
+        f"{_device_cache_key_tag(graph_module)};"
+        f"compile_options={compile_options_key};"
+        f"{_tpu_runtime_cache_key_tag()}"
+    )
     tag = compiler_config.cache_key_tag
     stack.enter_context(
         compiler_config.patch(  # pyrefly: ignore[missing-attribute]
-            cache_key_tag=f"{tag}:{device_tag}" if tag else device_tag
+            cache_key_tag=f"{tag}:{tpu_tag}" if tag else tpu_tag
         )
     )
 
@@ -775,6 +808,62 @@ class AsyncCompilationSubmitted(Exception):
         resolve_fn()
 
 
+def _check_reused_nested_region_with_traced_backward(
+    graph_module: torch.fx.GraphModule,
+) -> None:
+  """Raises if a reused nested_compile_region would drop gradients."""
+  has_traced_backward = False
+  invoke_entries: list[tuple[Any, torch.fx.Node]] = []
+  subgraph_counts: collections.Counter[Any] = collections.Counter()
+
+  for module in graph_module.modules():
+    if not isinstance(module, torch.fx.GraphModule):
+      continue
+    for node in module.graph.nodes:
+      if node.op != "call_function":
+        continue
+      if node.target is torch.autograd.grad:
+        has_traced_backward = True
+      elif node.target is torch.ops.higher_order.invoke_subgraph:
+        if len(node.args) >= 2 and node.args[1] is not None:
+          subgraph_key = node.args[1]
+        elif node.args:
+          subgraph_key = (
+              node.args[0].target
+              if isinstance(node.args[0], torch.fx.Node)
+              else node.args[0]
+          )
+        else:
+          continue
+        invoke_entries.append((subgraph_key, node))
+        subgraph_counts[subgraph_key] += 1
+
+  if not has_traced_backward:
+    return
+
+  for subgraph_key, node in invoke_entries:
+    if subgraph_counts[subgraph_key] < 2:
+      continue
+    # Dynamo >= 2.12 stamps out reused invoke_subgraph outputs as grad_fn=None
+    # leaves, so traced backward drops gradients for parameters in/before it.
+    outputs = _pytree.tree_leaves(node.meta.get("example_value"))
+    if any(
+        isinstance(output, torch.Tensor)
+        and output.requires_grad
+        and output.grad_fn is None
+        for output in outputs
+    ):
+      raise RuntimeError(
+          "Reused @torch.compiler.nested_compile_region with traced backward"
+          " (`backward()` or `torch.autograd.grad()` inside `torch.compile`"
+          " with `torch._dynamo.config.trace_autograd_ops=True`) would silently"
+          " drop gradients because Dynamo reused the subgraph without autograd"
+          " history. Move `backward()` outside `torch.compile`, remove"
+          " `@torch.compiler.nested_compile_region`, or set"
+          " `torch._dynamo.config.trace_autograd_ops = False`."
+      )
+
+
 def _guard_input_storage_offsets(graph_module: torch.fx.GraphModule) -> None:
   """Installs Dynamo guards on storage_offset for all tensor placeholder inputs.
 
@@ -1070,6 +1159,7 @@ class TpuBackend:
       )
 
     _log_gm_and_inputs("__call__", "Pre", graph_module, example_inputs)
+    _check_reused_nested_region_with_traced_backward(graph_module)
     _guard_input_storage_offsets(graph_module)
     precision_getter = _lowering_precision_getter(async_compile, example_inputs)
     _guard_matmul_precision(precision_getter)
@@ -1146,7 +1236,10 @@ class TpuBackend:
     with (
         _matmul_precision_cache_key_tag(precision_getter),
         _serialization_context(
-            graph_module, example_inputs, serializable
+            graph_module,
+            example_inputs,
+            serializable,
+            is_async_compile=async_compile,
         ) as captured_entry,
     ):
       with save_context:

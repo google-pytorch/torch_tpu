@@ -228,6 +228,7 @@ def _unpickle_compiled_executable(
     dynamic_outputs: Sequence[bool] | None = None,
     unique_output_indices: Sequence[int] | None = None,
     subslice_origin: Sequence[int] | None = None,
+    mutated_input_outputs: Sequence[tuple[int, int]] = (),
 ) -> "TorchTpuCompiledExecutable":
   """Reconstructs a TorchTpuCompiledExecutable from serialized bytes.
 
@@ -252,6 +253,8 @@ def _unpickle_compiled_executable(
     subslice_origin: Chip coordinates (x, y, z) of the TPU subslice the
       executable was loaded at, or None if it was loaded for the full topology.
       The executable is loaded at the same origin.
+    mutated_input_outputs: Pairs of `(arg_idx, output_idx)` copied back into
+      caller inputs after execution.
 
   Returns:
     A deserialized TorchTpuCompiledExecutable instance.
@@ -267,6 +270,7 @@ def _unpickle_compiled_executable(
       updates_default_generator_state=updates_default_generator_state,
       dynamic_outputs=dynamic_outputs,
       unique_output_indices=unique_output_indices,
+      mutated_input_outputs=mutated_input_outputs,
   )
 
 
@@ -285,6 +289,7 @@ class TorchTpuCompiledExecutable(CompiledArtifact):
       updates_default_generator_state: bool,
       dynamic_outputs: Sequence[bool] | None = None,
       unique_output_indices: Sequence[int] | None = None,
+      mutated_input_outputs: Sequence[tuple[int, int]] = (),
   ):
     """Initializes the compiled executable wrapper.
 
@@ -305,6 +310,8 @@ class TorchTpuCompiledExecutable(CompiledArtifact):
         output tensor is dynamic.
       unique_output_indices: Optional sequence of original output indices
         corresponding to deduplicated outputs.
+      mutated_input_outputs: Pairs of `(arg_idx, output_idx)` copied back into
+        caller inputs after execution.
     """  # fmt: skip
     super().__init__()
     self._executable = executable
@@ -318,6 +325,9 @@ class TorchTpuCompiledExecutable(CompiledArtifact):
     )
     self._dynamic_outputs: Sequence[bool] | None = dynamic_outputs
     self._unique_output_indices: Sequence[int] | None = unique_output_indices
+    self._mutated_input_outputs: tuple[tuple[int, int], ...] = tuple(
+        mutated_input_outputs
+    )
     self._has_dynamic_outputs: bool = (
         any(dynamic_outputs) if dynamic_outputs is not None else False
     )
@@ -336,9 +346,10 @@ class TorchTpuCompiledExecutable(CompiledArtifact):
     #
     # Unlike older versions that fell back to Python execution for graphs with
     # RNG state updates or dynamic outputs, `CompiledExecutableRunner::RunFast`
-    # handles deterministic graphs, dynamic output shapes, and RNG generator
-    # locking/state tensor updates entirely in C++. Pre-binding here eliminates
-    # per-step Python dispatch and pybind11 type-registry lookups on every call.
+    # handles deterministic graphs, dynamic output shapes, RNG generator
+    # locking/state tensor updates, and mutated-input write-backs entirely in
+    # C++. Pre-binding here eliminates per-step Python dispatch and pybind11
+    # type-registry lookups on every call.
     if isinstance(
         self._executable, tpu_torch_compile.LoadedExecutableWithMetadata
     ):
@@ -348,6 +359,7 @@ class TorchTpuCompiledExecutable(CompiledArtifact):
               self._cached_dynamic_output_shapes or (),
               self._reconstruct_fx_outputs_fn,
               self._updates_default_generator_state,
+              self._mutated_input_outputs,
           )
       )
     else:
@@ -466,6 +478,16 @@ class TorchTpuCompiledExecutable(CompiledArtifact):
       return (filtered,)
     return filtered
 
+  def _apply_input_mutations(
+      self,
+      args: Sequence[Any],
+      outputs: Sequence[torch.Tensor],
+  ) -> None:
+    """Copies lifted mutated-input outputs back into caller input tensors."""
+    with torch.no_grad():
+      for arg_idx, output_idx in self._mutated_input_outputs:
+        args[arg_idx].copy_(outputs[output_idx])
+
   def __call__(
       self,
       *args: Any,
@@ -497,14 +519,14 @@ class TorchTpuCompiledExecutable(CompiledArtifact):
 
     if self._fast_runner is not None and not output_shapes:
       return self._fast_runner(args)
+    unboxed_args = (
+        args[0]
+        if len(args) == 1 and isinstance(args[0], (list, tuple))
+        else args
+    )
     if self._has_generator_args is None:
-      unboxed = (
-          args[0]
-          if len(args) == 1 and isinstance(args[0], (list, tuple))
-          else args
-      )
       self._has_generator_args = self._updates_default_generator_state or any(
-          isinstance(arg, torch.Generator) for arg in unboxed
+          isinstance(arg, torch.Generator) for arg in unboxed_args
       )
 
     if not self._has_generator_args:
@@ -519,15 +541,25 @@ class TorchTpuCompiledExecutable(CompiledArtifact):
             _normalize_output_shape(s) for s in output_shapes
         ]
 
-      return tpu_torch_compile.execute(
+      if not self._mutated_input_outputs:
+        return tpu_torch_compile.execute(
+            self._executable,
+            args,
+            executable_output_shapes,
+            self._reconstruct_fx_outputs_fn,
+        )
+
+      outputs = tpu_torch_compile.execute(
           self._executable,
           args,
           executable_output_shapes,
-          self._reconstruct_fx_outputs_fn,
       )
+      self._apply_input_mutations(unboxed_args, outputs)
+      if self._reconstruct_fx_outputs_fn is not None:
+        return self._reconstruct_fx_outputs_fn(unboxed_args, outputs)
+      return outputs
 
-    if len(args) == 1 and isinstance(args[0], (list, tuple)):
-      args = args[0]  # pyrefly: ignore[bad-assignment]
+    args = unboxed_args  # pyrefly: ignore[bad-assignment]
 
     device = torch.accelerator.current_accelerator()
     device_module = getattr(torch, device.type)  # pyrefly: ignore[missing-attribute]
@@ -596,6 +628,9 @@ class TorchTpuCompiledExecutable(CompiledArtifact):
       ):
         tpu_torch_compile.set_device_state_tensor(gen, device_state_tensor)
 
+    if self._mutated_input_outputs:
+      self._apply_input_mutations(args, outputs)
+
     if self._reconstruct_fx_outputs_fn is not None:
       outputs = self._reconstruct_fx_outputs_fn(args, outputs)
 
@@ -611,8 +646,9 @@ class TorchTpuCompiledExecutable(CompiledArtifact):
       2. A tuple of arguments to be passed to the callable. These arguments
          include the serialized PjRtLoadedExecutable, the
          reconstruct_fx_outputs_fn, the updates_default_generator_state flag,
-         the dynamic_outputs, the unique_output_indices, and the TPU subslice
-         origin the executable was loaded at (None for the full topology).
+         the dynamic_outputs, the unique_output_indices, the TPU subslice
+         origin the executable was loaded at (None for the full topology), and
+         the mutated_input_outputs mapping.
 
     Serialization of the executable is necessary for caching compiled
     artifacts within Dynamo.
@@ -632,6 +668,7 @@ class TorchTpuCompiledExecutable(CompiledArtifact):
             self._dynamic_outputs,
             self._unique_output_indices,
             tuple(subslice_origin) if subslice_origin is not None else None,
+            self._mutated_input_outputs,
         ),
     )
 

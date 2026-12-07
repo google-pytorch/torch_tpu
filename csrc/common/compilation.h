@@ -399,6 +399,11 @@ absl::StatusOr<SharedLoadedExecutableWithMetadata> Compile(
 [[nodiscard]] absl_nonnull std::shared_ptr<const CompilationContext>
 GetCompilationContext();
 
+// Returns the process-wide default immutable CompilationContext (without
+// thread-local custom_compiler_options overrides).
+[[nodiscard]] absl_nonnull std::shared_ptr<const CompilationContext>
+GetDefaultCompilationContext();
+
 // Pushes the compile option overrides for the current thread on to the
 // custom compiler option stack. Thread-safe.
 //

@@ -116,6 +116,9 @@ class ExportedMlir:
       tensor is dynamic.
     unique_output_indices: A sequence of original output indices corresponding
       to the deduplicated outputs.
+    mutated_input_outputs: Pairs of `(arg_idx, output_idx)` identifying inputs
+      mutated in place and the deduplicated MLIR output holding each updated
+      value.
   """
 
   module: tpu_torch_compile.ContextedModule | None
@@ -128,6 +131,7 @@ class ExportedMlir:
   is_noop: bool = False
   dynamic_outputs: Sequence[bool] | None = None
   unique_output_indices: Sequence[int] | None = None
+  mutated_input_outputs: tuple[tuple[int, int], ...] = ()
 
   def serialize_text(self, enable_debug_info: bool = False) -> str:
     """Returns the MLIR representation of the graph as text."""
@@ -420,6 +424,7 @@ def _process_fx_outputs(
     Callable[[Sequence[Any], Sequence[torch.Tensor]], Any],
     list[bool],
     list[int],
+    dict[_TensorDedupeKey, int],
 ]:
   """Removes Nones, maps passthrough values, and dedups outputs.
 
@@ -437,9 +442,10 @@ def _process_fx_outputs(
     dynamic_outputs: Optional sequence of booleans indicating dynamic outputs.
 
   Returns:
-    A tuple containing a list of result tensors, a function to reconstruct
-    the original FX output structure, and a list of booleans indicating dynamic
-    outputs.
+    A 5-tuple of deduplicated result tensors, a function to reconstruct the
+    original FX output structure, a list of booleans indicating dynamic
+    outputs, the original indices of unique outputs, and the deduplication
+    key-to-output-index map.
 
   Raises:
     TypeError: If an element in the flattened outputs is not a `torch.Tensor`
@@ -485,10 +491,11 @@ def _process_fx_outputs(
           output_map,
           expected_layouts,
           spec,
-          deduped_dynamic_outputs,
+          list(deduped_dynamic_outputs),
       ),
       deduped_dynamic_outputs,
       unique_output_indices,
+      index_by_dedupe_key,
   )
 
 
@@ -535,6 +542,8 @@ def fx_to_mlir(
     dynamic_outputs: Sequence[bool] | None = None,
     donated_inputs: Sequence[int] | None = None,
     module_name: str | None = None,
+    arg_strides: Sequence[Sequence[int] | None] | None = None,
+    propagate_input_mutations: bool = False,
 ) -> ExportedMlir:
   """Converts an FX graph module to MLIR using TorchTPU's FX-tracing mode.
 
@@ -555,6 +564,14 @@ def fx_to_mlir(
       output is dynamic.
     donated_inputs: A list of argument indices to donate.
     module_name: Optional custom identifier for the compiled region.
+    arg_strides: Optional per-argument target strides applied to cloned tensor
+      inputs before running the FX interpreter, keeping MLIR `@main` parameters
+      contiguous at logical shape and normalizing storage offset to zero.
+      Passing `None` (or `None` for an individual entry) keeps the cloned
+      tensor's default contiguous strides.
+    propagate_input_mutations: Whether to detect in-place mutations on input
+      placeholders during tracing and lift them into MLIR outputs for runtime
+      write-back.
 
   Returns:
     An `ExportedMlir` object containing the MLIR representation of the graph and
@@ -574,6 +591,12 @@ def fx_to_mlir(
       internal_layouts = list(argument_layouts)
     else:
       internal_layouts = []
+
+    if arg_strides is not None and len(arg_strides) != len(args):
+      raise ValueError(
+          f"arg_strides size mismatch: expected {len(args)},"
+          f" got {len(arg_strides)}"
+      )
 
     with _fx_to_mlir_lock, _isolated_fx_name_scopes():
       # Run the module through the EagerLikeFxInterpreter with MLIR location
@@ -622,12 +645,35 @@ def fx_to_mlir(
         # placeholder args. These copies will be removed in the compiled code so
         # there is no performance impact.
         # Remove once b/491716758 is implemented.
-        mapped_args = [
-            export_mode_generators[x]
-            if isinstance(x, torch.Generator)
-            else (x.clone() if isinstance(x, torch.Tensor) else x)
-            for x in args
-        ]
+        mapped_args = []
+        for idx, arg in enumerate(args):
+          if isinstance(arg, torch.Generator):
+            mapped_args.append(export_mode_generators[arg])
+          elif isinstance(arg, torch.Tensor):
+            cloned = arg.clone()
+            target_strides = (
+                arg_strides[idx] if arg_strides is not None else None
+            )
+            if target_strides is not None and cloned.stride() != tuple(
+                target_strides
+            ):
+              was_requires_grad = cloned.requires_grad
+              cloned = tpu_torch_compile.force_strides(
+                  cloned, list(target_strides), 0
+              )
+              if was_requires_grad and not cloned.requires_grad:
+                cloned.requires_grad_(True)
+            mapped_args.append(cloned)
+          else:
+            mapped_args.append(arg)
+        initial_base_buffer_ids: dict[int, tuple[int, int]] = {}
+        if propagate_input_mutations:
+          for idx, mapped_arg in enumerate(mapped_args):
+            if isinstance(mapped_arg, torch.Tensor):
+              buf_id = tpu_torch_compile.base_buffer_id(mapped_arg)
+              if buf_id is not None:
+                initial_base_buffer_ids[idx] = buf_id
+
         with xprof_adapter.TraceMe("EagerLikeFxInterpreter.run"):
           fx_outputs = EagerLikeFxInterpreter(module).run(*mapped_args)
 
@@ -636,9 +682,28 @@ def fx_to_mlir(
             reconstruct_fx_outputs_fn,
             deduped_dynamic_outputs,
             unique_output_indices,
+            index_by_dedupe_key,
         ) = _process_fx_outputs(
             module, fx_outputs, dynamic_outputs=dynamic_outputs
         )
+
+        # Lift mutated inputs before appending RNG state outputs and before the
+        # no-op check so pure side-effect graphs compile and write back.
+        mutated_input_outputs: list[tuple[int, int]] = []
+        for idx, initial_buf_id in initial_base_buffer_ids.items():
+          mapped_arg = mapped_args[idx]
+          if tpu_torch_compile.base_buffer_id(mapped_arg) == initial_buf_id:
+            continue
+          key = _TensorDedupeKey.from_tensor(mapped_arg)
+          output_idx = index_by_dedupe_key.get(key)
+          if output_idx is None:
+            output_idx = len(result_tensors)
+            index_by_dedupe_key[key] = output_idx
+            result_tensors.append(mapped_arg)
+            deduped_dynamic_outputs.append(
+                tpu_torch_compile.is_device_shape_dynamic(mapped_arg)
+            )
+          mutated_input_outputs.append((idx, output_idx))
 
         # Plumb the final state tensor as the last output of the graph so
         # that the updated RNG state can be returned from the executable and
@@ -703,4 +768,5 @@ def fx_to_mlir(
         updates_default_generator_state=updates_default_generator_state,
         dynamic_outputs=deduped_dynamic_outputs,
         unique_output_indices=unique_output_indices,
+        mutated_input_outputs=tuple(mutated_input_outputs),
     )

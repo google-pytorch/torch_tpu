@@ -69,6 +69,14 @@ int GetGlobalDeviceId() {
   return device_id;
 }
 
+// Global device count (WORLD_SIZE) used when building default executables.
+[[nodiscard]] int GetGlobalDeviceCount() {
+  TT_ASSIGN_OR_THROW(const int device_count,
+                     PjrtBackend::GetInstance().GetGlobalDeviceCount(),
+                     _ << "failed to get global device count");
+  return device_count;
+}
+
 std::vector<int> GetAllGlobalDeviceIds() {
   TT_ASSIGN_OR_THROW(const xla::PjRtClient* const pjrt_client,
                      PjrtBackend::GetInstance().GetClient());
@@ -116,6 +124,7 @@ TT_PYBIND11_MODULE(tpu_distributed, m) {
 
   // We expose these as helper functions on the Python side
   m.def("global_device_id", &GetGlobalDeviceId);
+  m.def("global_device_count", &GetGlobalDeviceCount);
   m.def("all_global_device_ids", &GetAllGlobalDeviceIds);
   m.def("device_debug_string", &DeviceDebugString);
   m.def("local_device_coords", &GetLocalDeviceCoords);

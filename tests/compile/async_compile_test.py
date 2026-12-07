@@ -680,6 +680,154 @@ class AsyncCompileTest(seed_test_utils.RepeatableTest):
       self.assertTrue(callback_called.wait(timeout=5.0))
       self.assertEqual(captured_mlir_counts, [1])
 
+  # AsyncCompilationSubmitted carries an empty message; fixed by adding a
+  # descriptive message naming resolve_compilations.
+  @absltest.expectedFailure
+  def test_async_compilation_submitted_has_non_empty_message(self):
+    model = SimpleModel().to("tpu")
+    compiled = torch.compile(
+        torch.no_grad()(model),
+        backend="tpu",
+        fullgraph=True,
+        dynamic=False,
+        options={"async_compile": True},
+    )
+    x = torch.ones(4, 8, device="tpu")
+    with self.assertRaises(  # ASSERT_RAISES_OK=async warmup signal.
+        tpu_compile.AsyncCompilationSubmitted
+    ) as cm:
+      compiled(x)
+    try:
+      self.assertNotEmpty(str(cm.exception))
+    finally:
+      tpu_compile.resolve_compilations([cm.exception])
+
+  # Failed background compiles keep the failed future cached until dynamo reset;
+  # fixed by dropping failed artifacts so a later call can retry cleanly.
+  @absltest.expectedFailure
+  def test_async_compile_retries_after_background_failure(self):
+    model = SimpleModel().to("tpu")
+    orig_compile = tpu_compiler_mod.StaticCompiler._compile
+    attempts = 0
+
+    def fail_once(self_compiler, *args, **kwargs):
+      nonlocal attempts
+      attempts += 1
+      if attempts == 1:
+        raise RuntimeError("transient async compile failure")
+      return orig_compile(self_compiler, *args, **kwargs)
+
+    with mock.patch.object(
+        tpu_compiler_mod.StaticCompiler,
+        "_compile",
+        autospec=True,
+        side_effect=fail_once,
+    ):
+      compiled = torch.compile(
+          torch.no_grad()(model),
+          backend="tpu",
+          fullgraph=True,
+          dynamic=False,
+          options={"async_compile": True, "serializable": False},
+      )
+      x = torch.ones(4, 8, device="tpu")
+      with self.assertRaises(  # ASSERT_RAISES_OK=async warmup signal.
+          tpu_compile.AsyncCompilationSubmitted
+      ) as cm:
+        compiled(x)
+      with self.assertRaisesRegex(  # ASSERT_RAISES_OK=injected failure.
+          RuntimeError, "transient async compile failure"
+      ):
+        cm.exception.resolve()
+
+      # Next call must retry without requiring torch._dynamo.reset().
+      try:
+        out = compiled(x)
+      except tpu_compile.AsyncCompilationSubmitted as retry_cm:
+        tpu_compile.resolve_compilations([retry_cm])
+        out = compiled(x)
+      test_utils.assert_close(out.cpu(), (x + 1.0).cpu())
+
+  # Thread-local custom_compiler_options are lost on async worker threads;
+  # fixed by capturing resolved options on the submitting thread.
+  @absltest.expectedFailure
+  def test_async_compile_preserves_custom_compiler_options(self):
+    def fn(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+      return torch.tanh(x @ w) + x
+
+    x = torch.ones(64, 64, device="tpu")
+    w = torch.ones(64, 64, device="tpu") * 0.01
+
+    default_debugs = []
+    torch.compile(
+        torch.no_grad()(fn),
+        backend="tpu",
+        fullgraph=True,
+        dynamic=False,
+        options={
+            "serializable": False,
+            "debug_callback": default_debugs.append,
+        },
+    )(x, w)
+    default_id = (
+        default_debugs[0].compiled_executables[0].executable_unique_identifier()
+    )
+
+    _reset()
+    sync_o1_debugs = []
+    with torch.tpu.compiler.custom_compiler_options(
+        {"xla_optimization_level": "O1"}
+    ):
+      torch.compile(
+          torch.no_grad()(fn),
+          backend="tpu",
+          fullgraph=True,
+          dynamic=False,
+          options={
+              "serializable": False,
+              "debug_callback": sync_o1_debugs.append,
+          },
+      )(x, w)
+    sync_o1_id = (
+        sync_o1_debugs[0].compiled_executables[0].executable_unique_identifier()
+    )
+    self.assertNotEqual(sync_o1_id, default_id)
+
+    _reset()
+    async_o1_debugs = []
+    done = threading.Event()
+
+    def on_async_debug(dbg):
+      async_o1_debugs.append(dbg)
+      done.set()
+
+    compiled_async = torch.compile(
+        torch.no_grad()(fn),
+        backend="tpu",
+        fullgraph=True,
+        dynamic=False,
+        options={
+            "async_compile": True,
+            "serializable": False,
+            "debug_callback": on_async_debug,
+        },
+    )
+    with torch.tpu.compiler.custom_compiler_options(
+        {"xla_optimization_level": "O1"}
+    ):
+      with self.assertRaises(  # ASSERT_RAISES_OK=async warmup signal.
+          tpu_compile.AsyncCompilationSubmitted
+      ) as cm:
+        compiled_async(x, w)
+    tpu_compile.resolve_compilations([cm.exception])
+    self.assertTrue(done.wait(timeout=10.0))
+    async_o1_id = (
+        async_o1_debugs[0]
+        .compiled_executables[0]
+        .executable_unique_identifier()
+    )
+    self.assertEqual(async_o1_id, sync_o1_id)
+
 
 if __name__ == "__main__":
   absltest.main()

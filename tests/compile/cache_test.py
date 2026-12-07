@@ -72,6 +72,10 @@ class TestMode(enum.Enum):
 
   TIER2 = "tier2"
   TIER3 = "tier3"
+  XLA_FLAGS_NORMALIZE_POPULATE = "xla_flags_normalize_populate"
+  XLA_FLAGS_NORMALIZE_HIT = "xla_flags_normalize_hit"
+  SINGLE_DEVICE_TIER2_POPULATE = "single_device_tier2_populate"
+  SINGLE_DEVICE_TIER2_HIT = "single_device_tier2_hit"
 
 
 # The --test_mode flag controls whether the process runs as the parent
@@ -209,6 +213,70 @@ class CacheTest(seed_test_utils.RepeatableTest):
     empty_dir(cache_dir)
     self._run_persistent_cache_logic(cache_dir)
 
+  def _warmup_eager_inputs(self) -> tuple[torch.Tensor, torch.Tensor]:
+    device = torch.accelerator.current_accelerator()
+    x = torch.ones((2, 2), device=device)
+    y = torch.ones((2, 2), device=device)
+    _ = x.cpu()
+    _ = y.cpu()
+    _ = torch.tpu.get_rng_state().cpu()
+    clear_in_memory_caches()
+    return x, y
+
+  def _run_xla_flags_graph(self, x: torch.Tensor, y: torch.Tensor) -> None:
+    @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+    def fn(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+      return torch.sin(a + b) * torch.cos(a - b)
+
+    with torch.inference_mode():
+      _ = fn(x, y).cpu()
+
+  def test_persistent_cache_xla_flags_normalize_populate(self) -> None:
+    self.assertEqual(_TEST_MODE.value, TestMode.XLA_FLAGS_NORMALIZE_POPULATE)
+    cache_dir = pathlib.Path(
+        os.environ["TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT"]
+    )
+    x, y = self._warmup_eager_inputs()
+    self._run_xla_flags_graph(x, y)
+    self.assertNotEmpty(list_bin_files(cache_dir))
+
+  def test_persistent_cache_xla_flags_normalize_hit(self) -> None:
+    self.assertEqual(_TEST_MODE.value, TestMode.XLA_FLAGS_NORMALIZE_HIT)
+    cache_dir = pathlib.Path(
+        os.environ["TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT"]
+    )
+    x, y = self._warmup_eager_inputs()
+    initial_bins = set(list_bin_files(cache_dir))
+    before = torch.tpu._get_cache_stats().num_compilations
+    self._run_xla_flags_graph(x, y)
+    after = torch.tpu._get_cache_stats().num_compilations
+    self.assertEqual(after, before)
+    self.assertEqual(set(list_bin_files(cache_dir)), initial_bins)
+
+  def _run_unique_scale_graph(self, x: torch.Tensor, y: torch.Tensor) -> None:
+    scale = float(os.environ["CACHE_TEST_UNIQUE_SCALE"])
+
+    @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+    def fn(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+      return torch.sin(a * scale + b)
+
+    with torch.inference_mode():
+      _ = fn(x, y).cpu()
+
+  def test_persistent_cache_single_device_tier2_populate(self) -> None:
+    self.assertEqual(_TEST_MODE.value, TestMode.SINGLE_DEVICE_TIER2_POPULATE)
+    x, y = self._warmup_eager_inputs()
+    before = torch.tpu._get_cache_stats().num_compilations
+    self._run_unique_scale_graph(x, y)
+    self.assertGreater(torch.tpu._get_cache_stats().num_compilations, before)
+
+  def test_persistent_cache_single_device_tier2_hit(self) -> None:
+    self.assertEqual(_TEST_MODE.value, TestMode.SINGLE_DEVICE_TIER2_HIT)
+    x, y = self._warmup_eager_inputs()
+    before = torch.tpu._get_cache_stats().num_compilations
+    self._run_unique_scale_graph(x, y)
+    self.assertEqual(torch.tpu._get_cache_stats().num_compilations, before)
+
 
 class ParentCacheTest(
     subprocess_test_utils.SubprocessTestMixin,
@@ -274,6 +342,80 @@ class ParentCacheTest(
                 self.create_tempdir().full_path
             ),
         },
+    )
+
+  # Persistent compilation cache hashes raw XLA_FLAGS text; fixed by hashing
+  # parsed effective flags in canonical order and excluding dump paths.
+  @absltest.expectedFailure
+  def test_persistent_cache_normalizes_xla_flags(self) -> None:
+    tier2_name = self._create_tier2_cache_name()
+    tier3_dir = self.create_tempdir().full_path
+    dump_a = self.create_tempdir().full_path
+    dump_b = self.create_tempdir().full_path
+    self.run_sub_test(
+        TestMode.XLA_FLAGS_NORMALIZE_POPULATE,
+        env_updates={
+            "TORCHINDUCTOR_AUTOGRAD_CACHE": "0",
+            "TORCH_TPU_TIER2_COMPILATION_CACHE": tier2_name,
+            "TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT": tier3_dir,
+            "XLA_FLAGS": (
+                "--xla_dump_hlo_as_text=false --xla_dump_hlo_as_proto=false"
+                f" --xla_dump_to={dump_a}"
+            ),
+        },
+    )
+    self.run_sub_test(
+        TestMode.XLA_FLAGS_NORMALIZE_HIT,
+        env_updates={
+            "TORCHINDUCTOR_AUTOGRAD_CACHE": "0",
+            "TORCH_TPU_TIER2_COMPILATION_CACHE": tier2_name,
+            "TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT": tier3_dir,
+            "XLA_FLAGS": (
+                f"--xla_dump_to={dump_b} --xla_dump_hlo_as_proto=false"
+                " --xla_dump_hlo_as_text=false"
+            ),
+        },
+    )
+
+  # Tier-2 compilation cache is disabled by default at world size 1; fixed by
+  # enabling the host tier for single-device processes.
+  @absltest.expectedFailure
+  def test_tier2_enabled_by_default_for_single_device(self) -> None:
+    default_tier2_dir = get_tier2_cache_dir("default")
+    existing_files = (
+        {p for p in default_tier2_dir.rglob("*") if p.is_file()}
+        if default_tier2_dir.exists()
+        else set()
+    )
+
+    def _cleanup_default_tier2_files() -> None:
+      if not default_tier2_dir.exists():
+        return
+      for path in default_tier2_dir.rglob("*"):
+        if path.is_file() and path not in existing_files:
+          path.unlink(missing_ok=True)
+
+    self.addCleanup(_cleanup_default_tier2_files)
+
+    scale = str(1.0 + (uuid.uuid4().int % (1 << 20)) / float(1 << 20))
+    env_removals = (
+        "TORCH_TPU_TIER2_COMPILATION_CACHE",
+        "TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT",
+        "WORLD_SIZE",
+    )
+    env_updates = {
+        "TORCHINDUCTOR_AUTOGRAD_CACHE": "0",
+        "CACHE_TEST_UNIQUE_SCALE": scale,
+    }
+    self.run_sub_test(
+        TestMode.SINGLE_DEVICE_TIER2_POPULATE,
+        env_updates=env_updates,
+        env_removals=env_removals,
+    )
+    self.run_sub_test(
+        TestMode.SINGLE_DEVICE_TIER2_HIT,
+        env_updates=env_updates,
+        env_removals=env_removals,
     )
 
 

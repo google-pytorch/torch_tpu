@@ -280,6 +280,9 @@ def _init_device_impl(device: str) -> torch.device:
     delattr(torch, device)
   # pylint: disable=protected-access
   torch._register_device_module(device, sys.modules[f"torch.{device}"])
+  # PrivateUse1 defaults its thread-local autocast dtype to float16; match
+  # TPU's documented bfloat16 default on the import thread.
+  torch.set_autocast_dtype(device, torch.bfloat16)
   print(f"Registered Python module for '{device}'.", file=sys.stderr)
 
   print(
