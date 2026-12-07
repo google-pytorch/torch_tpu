@@ -339,6 +339,13 @@ def _activate_past_recording(cache: Any) -> None:
   if isinstance(cache, cache_utils.DynamicCache) and hasattr(
       cache, "activate_past_recording"
   ):
+    # Re-calling `activate_past_recording()` resets `recurrent_states_history`
+    # on linear-attention layers, so skip if this cache is already armed.
+    if any(
+        getattr(layer, "record_past", False)
+        for layer in getattr(cache, "layers", [])
+    ):
+      return
     cache.activate_past_recording()
 
 
