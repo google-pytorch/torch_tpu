@@ -17,6 +17,7 @@
 from collections.abc import Callable, Mapping, MutableMapping, Sequence
 import copy
 import dataclasses
+import inspect
 import math
 import types
 from typing import Any, overload
@@ -1170,17 +1171,20 @@ def _apply_builders(
     table: Sequence[tuple[_Matcher, _Builder]],
     *,
     first_match_only: bool,
-) -> None:
+) -> bool:
   """`elif` ladders become first_match_only=True tables; independent `if`s
 
   become first_match_only=False tables. Row order == original statement order
-  (behavior preserving).
+  (behavior preserving). Returns True if at least one builder matched.
   """
+  matched = False
   for matcher, builder in table:
     if matcher(ctx):
       builder(ctx, input_kwargs)
+      matched = True
       if first_match_only:
         break
+  return matched
 
 
 # ---------------------------------------------------------------------------
@@ -1496,7 +1500,7 @@ _TEXT_EXTRA_BUILDERS: tuple[tuple[_Matcher, _Builder], ...] = (
 )
 
 
-def _build_text_inputs(ctx: InputContext) -> dict[str, Any]:
+def _build_text_inputs(ctx: InputContext) -> tuple[dict[str, Any], bool]:
   """Builds inputs for text / causal_lm / seq2seq models."""
   safe_seq_len = _resolve_seq_len(ctx, cap=512)
   # Prefer `src_vocab_size` over `vocab_size` for asymmetric encoder-decoder
@@ -1523,7 +1527,7 @@ def _build_text_inputs(ctx: InputContext) -> dict[str, Any]:
       vocab_size=vocab_size,
       eos_token_id=eos_token_id,
   )
-  _apply_builders(
+  matched = _apply_builders(
       ctx, input_kwargs, _TEXT_EXTRA_BUILDERS, first_match_only=True
   )
   if "flaubert" in ctx.type_str:
@@ -1535,7 +1539,7 @@ def _build_text_inputs(ctx: InputContext) -> dict[str, Any]:
         .unsqueeze(0)
         .repeat(input_kwargs["input_ids"].shape[0], 1)
     )
-  return input_kwargs
+  return input_kwargs, matched
 
 
 # ---------------------------------------------------------------------------
@@ -1720,7 +1724,7 @@ def _build_vision_inputs(
     ctx: InputContext,
     model_dir: str | None = None,
     preprocessor_loader: Callable[[str], Any] | None = None,
-) -> dict[str, Any]:
+) -> tuple[dict[str, Any], bool]:
   """Builds inputs for vision models."""
   image_size = parse_image_size(ctx.config)
 
@@ -1801,10 +1805,10 @@ def _build_vision_inputs(
   else:
     input_kwargs["pixel_values"] = ctx.randn(ctx.batch_size, num_channels, h, w)
 
-  _apply_builders(
+  matched = _apply_builders(
       ctx, input_kwargs, _VISION_EXTRA_BUILDERS, first_match_only=False
   )
-  return input_kwargs
+  return input_kwargs, matched
 
 
 # ---------------------------------------------------------------------------
@@ -2506,10 +2510,10 @@ def _min_feature_encoder_samples(config: Any) -> int:
   return samples
 
 
-def _build_audio_inputs(ctx: InputContext) -> dict[str, Any]:
+def _build_audio_inputs(ctx: InputContext) -> tuple[dict[str, Any], bool]:
   """Builds inputs for audio models."""
   input_kwargs: dict[str, Any] = {}
-  _apply_builders(
+  matched = _apply_builders(
       ctx, input_kwargs, _AUDIO_EXTRA_BUILDERS, first_match_only=True
   )
   if not input_kwargs:
@@ -2518,7 +2522,7 @@ def _build_audio_inputs(ctx: InputContext) -> dict[str, Any]:
     # too short a waveform for a convolutional feature encoder.
     seq_len = max(seq_len, _min_feature_encoder_samples(ctx.config))
     input_kwargs["input_values"] = ctx.randn(ctx.batch_size, seq_len)
-  return input_kwargs
+  return input_kwargs, matched
 
 
 # ---------------------------------------------------------------------------
@@ -3004,8 +3008,9 @@ def _compute_num_image_tokens(
   return (image_size // patch_size) ** 2
 
 
-def _build_multimodal_inputs(ctx: InputContext) -> dict[str, Any]:
+def _build_multimodal_inputs(ctx: InputContext) -> tuple[dict[str, Any], bool]:
   """Builds inputs for multimodal models."""
+  matched = False
   max_pos = _get_max_seq_len(ctx.config)
   safe_seq_len = min(max_pos, 512)
   if ctx.shape is not None:
@@ -3168,11 +3173,11 @@ def _build_multimodal_inputs(ctx: InputContext) -> dict[str, Any]:
               count=num_image_tokens,
           )
 
-    _apply_builders(
+    matched = _apply_builders(
         ctx, input_kwargs, _MULTIMODAL_EXTRA_BUILDERS, first_match_only=False
     )
 
-  return input_kwargs
+  return input_kwargs, matched
 
 
 _INPUT_BUILDERS_BY_MODALITY = {
@@ -3184,6 +3189,145 @@ _INPUT_BUILDERS_BY_MODALITY = {
     "multimodal": lambda ctx, md, pl: _build_multimodal_inputs(ctx),
 }
 
+# ---------------------------------------------------------------------------
+# Inputs selected from the `forward` signature
+# ---------------------------------------------------------------------------
+
+
+def _primary_input_ids(ctx: InputContext) -> dict[str, torch.Tensor]:
+  return _build_text_inputs(ctx)[0]
+
+
+def _primary_pixel_values(ctx: InputContext) -> dict[str, torch.Tensor]:
+  size = parse_image_size(ctx.config)
+  channels = get_num_channels(ctx.config)
+  return {"pixel_values": ctx.randn(ctx.batch_size, channels, size, size)}
+
+
+def _primary_input_values(ctx: InputContext) -> dict[str, torch.Tensor]:
+  seq_len = ctx.shape[1] if ctx.shape and len(ctx.shape) > 1 else 16000
+  seq_len = max(seq_len, _min_feature_encoder_samples(ctx.config))
+  return {"input_values": ctx.randn(ctx.batch_size, seq_len)}
+
+
+def _primary_input_features(ctx: InputContext) -> dict[str, torch.Tensor]:
+  mel_bins = _cfg_int(
+      ctx.config,
+      "num_mel_bins",
+      "feature_size",
+      "input_feat_per_channel",
+      default=80,
+  )
+  return {"input_features": ctx.randn(ctx.batch_size, mel_bins, 3000)}
+
+
+# Generic builders for the primary `forward` argument, in priority order. One
+# is used when the modality builder produced none of the primary arguments
+# that `forward` takes (e.g. an audio model whose `forward` takes
+# `input_features` rather than a waveform).
+_PRIMARY_INPUT_BUILDERS: Mapping[
+    str, Callable[[InputContext], dict[str, torch.Tensor]]
+] = {
+    "input_ids": _primary_input_ids,
+    "pixel_values": _primary_pixel_values,
+    "input_values": _primary_input_values,
+    "input_features": _primary_input_features,
+}
+
+# Longest generated `decoder_input_ids` for models whose top-level config does
+# not set `is_encoder_decoder` (see `_select_forward_inputs`).
+_MAX_WRAPPED_DECODER_LEN = 32
+
+
+def _forward_parameters(
+    forward: Callable[..., Any],
+) -> list[inspect.Parameter] | None:
+  """Returns the named parameters of `forward`, or None if unreadable."""
+  try:
+    params = inspect.signature(forward).parameters.values()
+  except (TypeError, ValueError):
+    return None
+  return [
+      p
+      for p in params
+      if p.name != "self" and p.kind not in (p.VAR_POSITIONAL, p.VAR_KEYWORD)
+  ]
+
+
+def _select_forward_inputs(
+    ctx: InputContext,
+    forward: Callable[..., Any],
+    input_kwargs: dict[str, Any],
+) -> dict[str, Any]:
+  """Restricts `input_kwargs` to what `forward` takes and fills in the rest.
+
+  Args:
+    ctx: The input context.
+    forward: The model's `forward`.
+    input_kwargs: Base inputs from the modality builder.
+
+  Returns:
+    The inputs that `forward` names, plus generic inputs for a missing primary
+    argument, `decoder_input_ids` and multi-channel waveforms.
+
+  Raises:
+    ValueError: If `forward` has a required argument that nothing produced;
+      the model type then needs a model-specific builder.
+  """
+  params = _forward_parameters(forward)
+  if not params:
+    return input_kwargs  # Opaque signature: keep the modality's inputs.
+  names = {p.name for p in params}
+  selected = {k: v for k, v in input_kwargs.items() if k in names}
+
+  if not any(k in selected for k in _PRIMARY_INPUT_BUILDERS):
+    for name, build in _PRIMARY_INPUT_BUILDERS.items():
+      if name in names:
+        selected.update({k: v for k, v in build(ctx).items() if k in names})
+        break
+
+  # Encoder-decoder wrappers (e.g. VisionEncoderDecoder, BLIP VQA) whose
+  # top-level config does not set `is_encoder_decoder`.
+  if "decoder_input_ids" in names and "decoder_input_ids" not in selected:
+    decoder_cfg = (
+        ctx.config.get("decoder")
+        or ctx.config.get("decoder_config")
+        or ctx.config.get("text_config")
+    )
+    vocab_size = _cfg_int(decoder_cfg, "vocab_size", default=0) or _cfg_int(
+        ctx.config, "vocab_size", default=32000
+    )
+    decoder_len = min(
+        _get_max_seq_len(decoder_cfg)
+        if decoder_cfg
+        else _MAX_WRAPPED_DECODER_LEN,
+        _get_max_seq_len(ctx.config),
+        _MAX_WRAPPED_DECODER_LEN,
+    )
+    selected["decoder_input_ids"] = ctx.randint(
+        0, vocab_size, (ctx.batch_size, decoder_len)
+    )
+
+  # Audio codecs declare the number of waveform channels.
+  values = selected.get("input_values")
+  channels = _cfg_int(ctx.config, "audio_channels", default=0)
+  if isinstance(values, torch.Tensor) and values.ndim == 2 and channels:
+    selected["input_values"] = (
+        values.unsqueeze(1).expand(-1, channels, -1).contiguous()
+    )
+
+  missing = [
+      p.name
+      for p in params
+      if p.default is inspect.Parameter.empty and p.name not in selected
+  ]
+  if missing:
+    raise ValueError(
+        f"No generic input for required argument(s) {missing} of model type"
+        f" {ctx.model_type!r}; add a model-specific builder."
+    )
+  return selected
+
 
 def generate_transformers_inputs(
     config: Any,
@@ -3192,6 +3336,7 @@ def generate_transformers_inputs(
     device: str = "cpu",
     model_dir: str | None = None,
     preprocessor_loader: Callable[[str], Any] | None = None,
+    forward: Callable[..., Any] | None = None,
 ) -> dict[str, Any]:
   """Generates dummy inputs for a Transformers model based on its modality.
 
@@ -3204,6 +3349,10 @@ def generate_transformers_inputs(
       processor).
     preprocessor_loader: Optional callable taking `model_dir` and returning a
       loaded processor.
+    forward: Optional `forward` of the model class. When given and no
+      model-specific builder in `_*_EXTRA_BUILDERS` matched, restricts the
+      generated inputs to the arguments that `forward` takes and applies generic
+      fallback rules (see `_select_forward_inputs`).
 
   Returns:
     A dictionary of input tensors.
@@ -3217,6 +3366,10 @@ def generate_transformers_inputs(
   builder = _INPUT_BUILDERS_BY_MODALITY.get(
       mod_key, lambda c, md, pl: _build_text_inputs(c)
   )
-  input_kwargs = builder(ctx, model_dir, preprocessor_loader)
+  input_kwargs, matched_model_builder = builder(
+      ctx, model_dir, preprocessor_loader
+  )
   _add_encoder_decoder_inputs(ctx, input_kwargs, mod_key)
+  if forward is not None and not matched_model_builder:
+    input_kwargs = _select_forward_inputs(ctx, forward, input_kwargs)
   return _cast_floating_point_inputs(ctx.config, input_kwargs)
