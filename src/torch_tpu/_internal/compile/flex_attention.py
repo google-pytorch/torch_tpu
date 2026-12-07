@@ -121,17 +121,16 @@ def _fit(tile: int, block: int, length: int) -> int:
   return tile
 
 
-def _block_tables(
+def _merge_blocks(
     block_mask: fa.BlockMask,
     has_mask_mod: bool,
     tile: tuple[int, int],
-    by_kv: bool = False,
-) -> tuple[torch.Tensor, torch.Tensor, tuple[int, int]]:
+) -> tuple[torch.Tensor, tuple[int, int]]:
   """Merges the mask's blocks into `tile` blocks for the kernel to visit.
 
-  Returns (kv_num_blocks, kv_indices, tile), or with `by_kv` the query blocks
-  of each KV block (q_num_blocks, q_indices, tile). Without a mask_mod, keeps
-  the mask's block size if a merged block would mix listed and unlisted blocks.
+  Returns the merged int32 [B, H, NQ, NKV] block mask (1: visit) and the tile.
+  Without a mask_mod, keeps the mask's block size if a merged block would mix
+  listed and unlisted blocks.
   """
   dense = block_mask.to_dense()
   q_block, kv_block = block_mask.BLOCK_SIZE
@@ -142,11 +141,20 @@ def _block_tables(
   merged = groups.amax(dim=(3, 5))
   if not has_mask_mod and not torch.equal(merged, groups.amin(dim=(3, 5))):
     merged, tile = dense, (q_block, kv_block)
+  return merged, tile
+
+
+def _block_tables(
+    merged: torch.Tensor, by_kv: bool = False
+) -> tuple[torch.Tensor, torch.Tensor]:
+  """Returns (num_blocks, indices) of a `_merge_blocks` mask.
+
+  These list the KV blocks each query block visits (kv_num_blocks, kv_indices),
+  or with `by_kv` the query blocks of each KV block (q_num_blocks, q_indices).
+  """
   if by_kv:
     merged = merged.transpose(-2, -1)
-  num_blocks = merged.sum(-1)
-  indices = merged.argsort(dim=-1, descending=True, stable=True)
-  return num_blocks, indices, tile
+  return merged.sum(-1), merged.argsort(dim=-1, descending=True, stable=True)
 
 
 def _tile_and_mask_mod(
@@ -198,9 +206,10 @@ def kernel_args(
   tile, mask_mod = _tile_and_mask_mod(
       query, key, value, block_mask, backward=False
   )
-  kv_num_blocks, kv_indices, (q_block, kv_block) = _block_tables(
+  merged, (q_block, kv_block) = _merge_blocks(
       block_mask, mask_mod is not None, tile
   )
+  kv_num_blocks, kv_indices = _block_tables(merged)
   mask_batch, mask_heads, _ = kv_num_blocks.shape
 
   def mlir(mod, has_score):
@@ -282,38 +291,46 @@ def flex_attention_fwd(
   return out, lse.reshape(query.shape[:3])
 
 
-def _dkv_kernel_args(
+def _bwd_kernel_args(
     query: torch.Tensor,
     key: torch.Tensor,
     value: torch.Tensor,
     block_mask: fa.BlockMask,
     *,
     scale: float | None = None,
-) -> tuple[object, ...]:
-  """Returns the arguments of `_flex_attention_bwd_dkv` after di."""
+) -> tuple[tuple[object, ...], tuple[object, ...]]:
+  """Returns the arguments after di of `_flex_attention_bwd_dq` and `_dkv`.
+
+  Both kernels share the tile and the mask MLIR. dQ walks the KV blocks of each
+  query block (the forward's tables); dK / dV walk the query blocks of each KV
+  block (the transposed tables).
+  """
   if scale is None:
     scale = 1.0 / math.sqrt(query.shape[-1])
   tile, mask_mod = _tile_and_mask_mod(
       query, key, value, block_mask, backward=True
   )
-  q_num_blocks, q_indices, (q_block, kv_block) = _block_tables(
-      block_mask, mask_mod is not None, tile, by_kv=True
-  )
-  mask_batch, mask_heads, _ = q_num_blocks.shape
+  has_mask_mod = mask_mod is not None
+  merged, (q_block, kv_block) = _merge_blocks(block_mask, has_mask_mod, tile)
   mask_mlir = ""
-  if mask_mod is not None:
+  if has_mask_mod:
     mask_mlir = mod_to_mlir(
         mask_mod, q_block=q_block, kv_block=kv_block, has_score=False
     )
-  return (
-      *_flat_tables(q_num_blocks, q_indices, query.device),
-      mask_batch,
-      mask_heads,
-      q_block,
-      kv_block,
-      float(scale),
-      mask_mlir,
-  )
+
+  def args(num_blocks, indices):
+    mask_batch, mask_heads, _ = num_blocks.shape
+    return (
+        *_flat_tables(num_blocks, indices, query.device),
+        mask_batch,
+        mask_heads,
+        q_block,
+        kv_block,
+        float(scale),
+        mask_mlir,
+    )
+
+  return args(*_block_tables(merged)), args(*_block_tables(merged, by_kv=True))
 
 
 def flex_attention_bwd(
@@ -326,8 +343,8 @@ def flex_attention_bwd(
     block_mask: fa.BlockMask,
     *,
     scale: float | None = None,
-) -> tuple[torch.Tensor, torch.Tensor]:
-  """Returns (dk, dv) of `flex_attention_fwd` for the gradient `grad_out`.
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+  """Returns (dq, dk, dv) of `flex_attention_fwd` for the gradient `grad_out`.
 
   Args: query, key, value, block_mask, scale: As in `flex_attention_fwd`.
     out: The forward's output, [B, Hq, T, Dv].
@@ -335,17 +352,17 @@ def flex_attention_bwd(
     grad_out: Gradient of the loss with respect to `out`, like `out`.
 
   Returns:
-    `(dk, dv)`: [B, Hkv, S, D] and [B, Hkv, S, Dv] in query's dtype.
-    score_mod is not supported yet.
+    `(dq, dk, dv)`: [B, Hq, T, D], [B, Hkv, S, D] and [B, Hkv, S, Dv] in
+    query's dtype. score_mod is not supported yet.
   """
   rows = (*query.shape[:2], 1, query.shape[2])
-  di = (grad_out.float() * out.float()).sum(-1)
-  return torch.ops.tpu._flex_attention_bwd_dkv(
-      query,
-      key,
-      value,
-      grad_out,
-      lse.reshape(rows),
-      di.reshape(rows),
-      *_dkv_kernel_args(query, key, value, block_mask, scale=scale),
+  lse = lse.reshape(rows)
+  # di = rowsum(dO * O), the softmax backward's per-row term.
+  di = (grad_out.float() * out.float()).sum(-1).reshape(rows)
+  inputs = (query, key, value, grad_out, lse, di)
+  dq_args, dkv_args = _bwd_kernel_args(
+      query, key, value, block_mask, scale=scale
   )
+  dq = torch.ops.tpu._flex_attention_bwd_dq(*inputs, *dq_args)
+  dk, dv = torch.ops.tpu._flex_attention_bwd_dkv(*inputs, *dkv_args)
+  return dq, dk, dv
