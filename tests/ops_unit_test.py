@@ -27450,6 +27450,293 @@ class OpsGradUnitTest(TorchTpuVsCpuTestBase):
 
     self.assert_close_tpu_vs_cpu(test_fn, rtol=1e-4, atol=1e-4)
 
+  @parameterized.named_parameters(
+      (
+          "conv1d_bfloat16",
+          torch.nn.functional.conv1d,
+          torch.bfloat16,
+          (16, 8, 256),
+          (8, 8, 3),
+      ),
+      (
+          "conv2d_bfloat16",
+          torch.nn.functional.conv2d,
+          torch.bfloat16,
+          (16, 8, 32, 32),
+          (8, 8, 3, 3),
+      ),
+      (
+          "conv3d_bfloat16",
+          torch.nn.functional.conv3d,
+          torch.bfloat16,
+          (4, 8, 8, 8, 8),
+          (8, 8, 3, 3, 3),
+      ),
+      (
+          "conv_transpose1d_bfloat16",
+          torch.nn.functional.conv_transpose1d,
+          torch.bfloat16,
+          (16, 8, 256),
+          (8, 8, 3),
+      ),
+      (
+          "conv_transpose2d_bfloat16",
+          torch.nn.functional.conv_transpose2d,
+          torch.bfloat16,
+          (16, 8, 32, 32),
+          (8, 8, 3, 3),
+      ),
+      (
+          "conv_transpose3d_bfloat16",
+          torch.nn.functional.conv_transpose3d,
+          torch.bfloat16,
+          (4, 8, 8, 8, 8),
+          (8, 8, 3, 3, 3),
+      ),
+      (
+          "conv1d_float16",
+          torch.nn.functional.conv1d,
+          torch.float16,
+          (16, 8, 256),
+          (8, 8, 3),
+      ),
+      (
+          "conv2d_float16",
+          torch.nn.functional.conv2d,
+          torch.float16,
+          (16, 8, 32, 32),
+          (8, 8, 3, 3),
+      ),
+      (
+          "conv3d_float16",
+          torch.nn.functional.conv3d,
+          torch.float16,
+          (4, 8, 8, 8, 8),
+          (8, 8, 3, 3, 3),
+      ),
+      (
+          "conv_transpose1d_float16",
+          torch.nn.functional.conv_transpose1d,
+          torch.float16,
+          (16, 8, 256),
+          (8, 8, 3),
+      ),
+      (
+          "conv_transpose2d_float16",
+          torch.nn.functional.conv_transpose2d,
+          torch.float16,
+          (16, 8, 32, 32),
+          (8, 8, 3, 3),
+      ),
+      (
+          "conv_transpose3d_float16",
+          torch.nn.functional.conv_transpose3d,
+          torch.float16,
+          (4, 8, 8, 8, 8),
+          (8, 8, 3, 3, 3),
+      ),
+  )
+  def test_convolution_low_precision_upcast(
+      self,
+      conv_fn: Callable[..., torch.Tensor],
+      dtype: torch.dtype,
+      input_shape: Sequence[int],
+      weight_shape: Sequence[int],
+  ) -> None:
+    """Verifies low-precision conv fwd/bwd accumulates in float32."""
+    torch.manual_seed(42)
+    # Use positive-mean inputs with a cancelling bias so rounding the
+    # convolution output before adding bias introduces large cancellation error
+    # unless both convolution and bias addition accumulate in float32.
+    input_base = (torch.randn(input_shape) + 2.0).to(dtype)
+    weight_base = (torch.randn(weight_shape) + 1.0).to(dtype)
+    conv_no_bias_f32 = conv_fn(input_base.float(), weight_base.float())
+    reduce_dims = (0, *range(2, conv_no_bias_f32.ndim))
+    bias_base = (-conv_no_bias_f32.mean(dim=reduce_dims)).to(dtype)
+
+    input_f32 = input_base.to(torch.float32).requires_grad_(True)
+    weight_f32 = weight_base.to(torch.float32).requires_grad_(True)
+    bias_f32 = bias_base.to(torch.float32).requires_grad_(True)
+    out_f32 = conv_fn(input_f32, weight_f32, bias_f32)
+    grad_output_base = (torch.randn_like(out_f32) + 0.25).to(dtype)
+    out_f32.backward(grad_output_base.to(torch.float32))
+    out_ref = out_f32.detach().to(dtype)
+    grad_input_ref = input_f32.grad.detach().to(dtype)
+    grad_weight_ref = weight_f32.grad.detach().to(dtype)
+    grad_bias_ref = bias_f32.grad.detach().to(dtype)
+
+    # Under DEFAULT precision, bfloat16 matches the float32 reference without
+    # bias double-rounding; under HIGHEST precision, float16 preserves the full
+    # 10-bit mantissa alongside float32 accumulation and bias addition.
+    precision = (
+        torch.tpu.Precision.DEFAULT
+        if dtype == torch.bfloat16
+        else torch.tpu.Precision.HIGHEST
+    )
+    rtol = 2e-2 if dtype == torch.bfloat16 else 5e-3
+    atol = 7e-2 if dtype == torch.bfloat16 else 5e-3
+
+    with torch.tpu.precision(precision):
+      input_tpu = input_base.to("tpu").detach().requires_grad_(True)
+      weight_tpu = weight_base.to("tpu").detach().requires_grad_(True)
+      bias_tpu = bias_base.to("tpu").detach().requires_grad_(True)
+      out_tpu = conv_fn(input_tpu, weight_tpu, bias_tpu)
+      out_tpu.backward(grad_output_base.to("tpu"))
+
+    self.assert_close(
+        golden_result=out_ref,
+        torch_tpu_result=out_tpu.detach().cpu(),
+        rtol=rtol,
+        atol=atol,
+    )
+    self.assert_close(
+        golden_result=grad_input_ref,
+        torch_tpu_result=input_tpu.grad.detach().cpu(),
+        rtol=rtol,
+        atol=atol,
+    )
+    self.assert_close(
+        golden_result=grad_weight_ref,
+        torch_tpu_result=weight_tpu.grad.detach().cpu(),
+        rtol=rtol,
+        atol=atol,
+    )
+    self.assert_close(
+        golden_result=grad_bias_ref,
+        torch_tpu_result=bias_tpu.grad.detach().cpu(),
+        rtol=rtol,
+        atol=atol,
+    )
+
+  @parameterized.named_parameters(
+      ("conv1d", torch.nn.functional.conv1d, False, 1),
+      ("conv2d", torch.nn.functional.conv2d, False, 2),
+      ("conv3d", torch.nn.functional.conv3d, False, 3),
+      ("conv_transpose1d", torch.nn.functional.conv_transpose1d, True, 1),
+      ("conv_transpose2d", torch.nn.functional.conv_transpose2d, True, 2),
+      ("conv_transpose3d", torch.nn.functional.conv_transpose3d, True, 3),
+  )
+  def test_convolution_bfloat16_bias_no_double_rounding(
+      self,
+      conv_fn: Callable[..., torch.Tensor],
+      is_transposed: bool,
+      spatial_dims: int,
+  ) -> None:
+    """Verifies bfloat16 conv adds bias in float32 without double-rounding."""
+    spatial = (1,) * spatial_dims
+    # 16384 + 63 = 16447 (rounds to 16384 in bf16); adding bias 2 in float32
+    # yields 16449 -> rounds to 16512 in bf16 (not 16384).
+    input_ = torch.tensor([16384.0, 63.0], dtype=torch.bfloat16).reshape(
+        1, 2, *spatial
+    )
+    weight_shape = (2, 1, *spatial) if is_transposed else (1, 2, *spatial)
+    weight = torch.ones(weight_shape, dtype=torch.bfloat16)
+    bias = torch.tensor([2.0], dtype=torch.bfloat16)
+    expected = conv_fn(input_.float(), weight.float(), bias.float()).to(
+        torch.bfloat16
+    )
+
+    with torch.tpu.precision(torch.tpu.Precision.DEFAULT):
+      actual = conv_fn(input_.to("tpu"), weight.to("tpu"), bias.to("tpu")).cpu()
+    self.assert_close(
+        golden_result=expected, torch_tpu_result=actual, rtol=1e-4, atol=1e-4
+    )
+
+  @parameterized.named_parameters(
+      ("conv1d", torch.nn.functional.conv1d, False, 1),
+      ("conv2d", torch.nn.functional.conv2d, False, 2),
+      ("conv3d", torch.nn.functional.conv3d, False, 3),
+      ("conv_transpose1d", torch.nn.functional.conv_transpose1d, True, 1),
+      ("conv_transpose2d", torch.nn.functional.conv_transpose2d, True, 2),
+      ("conv_transpose3d", torch.nn.functional.conv_transpose3d, True, 3),
+  )
+  def test_convolution_float16_bias_cancels_intermediate_overflow(
+      self,
+      conv_fn: Callable[..., torch.Tensor],
+      is_transposed: bool,
+      spatial_dims: int,
+  ) -> None:
+    """Verifies float16 conv avoids overflow before bias cancellation."""
+    spatial = (1,) * spatial_dims
+    # 256 * 192 + 256 * 192 = 98304 (> float16 max 65504), + (-49152) = 49152.
+    input_ = torch.full((1, 2, *spatial), 256.0, dtype=torch.float16)
+    weight_shape = (2, 1, *spatial) if is_transposed else (1, 2, *spatial)
+    weight = torch.full(weight_shape, 192.0, dtype=torch.float16)
+    bias = torch.tensor([-49152.0], dtype=torch.float16)
+    expected = conv_fn(input_.float(), weight.float(), bias.float()).to(
+        torch.float16
+    )
+
+    with torch.tpu.precision(torch.tpu.Precision.DEFAULT):
+      actual = conv_fn(input_.to("tpu"), weight.to("tpu"), bias.to("tpu")).cpu()
+    self.assert_close(
+        golden_result=expected, torch_tpu_result=actual, rtol=1e-4, atol=1e-4
+    )
+
+  @parameterized.named_parameters(
+      ("conv1d", torch.nn.functional.conv1d, False, 1),
+      ("conv2d", torch.nn.functional.conv2d, False, 2),
+      ("conv3d", torch.nn.functional.conv3d, False, 3),
+      ("conv_transpose1d", torch.nn.functional.conv_transpose1d, True, 1),
+      ("conv_transpose2d", torch.nn.functional.conv_transpose2d, True, 2),
+      ("conv_transpose3d", torch.nn.functional.conv_transpose3d, True, 3),
+  )
+  def test_convolution_float16_mantissa_precision(
+      self,
+      conv_fn: Callable[..., torch.Tensor],
+      is_transposed: bool,
+      spatial_dims: int,
+  ) -> None:
+    """Verifies float16 10-bit mantissa and float32 accumulation under HIGHEST."""
+    spatial = (1,) * spatial_dims
+    # 1 + 2^-10 is exact in float16 but truncates to 1.0 in bfloat16.
+    # Channel 0 contributes 256.0 (where float16 ULP is 0.25) and channel 1
+    # contributes (1 + 2^-10) * 2^-4 = 2^-4 + 2^-14. Subtracting bias=256.0 in
+    # float32 yields 2^-4 + 2^-14 (exact in float16); rounding conv to float16
+    # before bias yields 0.0, and truncating to bfloat16 yields 2^-4.
+    mantissa_value = 1.0 + 2.0**-10
+    input_ = torch.tensor([256.0, mantissa_value], dtype=torch.float16).reshape(
+        1, 2, *spatial
+    )
+    weight_shape = (2, 1, *spatial) if is_transposed else (1, 2, *spatial)
+    weight = torch.tensor([1.0, 2.0**-4], dtype=torch.float16).reshape(
+        weight_shape
+    )
+    bias = torch.tensor([-256.0], dtype=torch.float16)
+    grad_output = torch.full(
+        (1, 1, *spatial), mantissa_value, dtype=torch.float16
+    )
+
+    input_ref = input_.float().requires_grad_(True)
+    weight_ref = weight.float().requires_grad_(True)
+    out_ref = conv_fn(input_ref, weight_ref, bias.float())
+    out_ref.backward(grad_output.float())
+
+    with torch.tpu.precision(torch.tpu.Precision.HIGHEST):
+      input_tpu = input_.to("tpu").detach().requires_grad_(True)
+      weight_tpu = weight.to("tpu").detach().requires_grad_(True)
+      out_tpu = conv_fn(input_tpu, weight_tpu, bias.to("tpu"))
+      out_tpu.backward(grad_output.to("tpu"))
+
+    self.assert_close(
+        golden_result=out_ref.detach().to(torch.float16),
+        torch_tpu_result=out_tpu.detach().cpu(),
+        rtol=1e-4,
+        atol=1e-6,
+    )
+    self.assert_close(
+        golden_result=input_ref.grad.detach().to(torch.float16),
+        torch_tpu_result=input_tpu.grad.detach().cpu(),
+        rtol=1e-4,
+        atol=1e-6,
+    )
+    self.assert_close(
+        golden_result=weight_ref.grad.detach().to(torch.float16),
+        torch_tpu_result=weight_tpu.grad.detach().cpu(),
+        rtol=1e-4,
+        atol=1e-4,
+    )
+
   @parameterized.product(
       kernel_size=[3],
       stride=[2],
