@@ -161,7 +161,7 @@ csrc/ops/gcd/gcd_aten_kernels.cc: {total: 3, infeasible: 1}
 csrc/ops/gelu/gelu_aten_kernels.cc: {total: 9, infeasible: 0}
 csrc/ops/glu/glu_aten_kernels.cc: {total: 9, infeasible: 0}
 csrc/ops/grid_sampler/grid_sampler_aten_kernels.cc: {total: 8, infeasible: 1}
-csrc/ops/group_norm/group_norm_aten_kernels.cc: {total: 6, infeasible: 0}
+csrc/ops/group_norm/group_norm_aten_kernels.cc: {total: 21, infeasible: 0}
 csrc/ops/grouped_mm/grouped_mm_aten_kernels.cc: {total: 33, infeasible: 0}
 csrc/ops/gru/gru_aten_kernels.cc: {total: 19, infeasible: 3}
 csrc/ops/hardsigmoid/hardsigmoid_aten_kernels.cc: {total: 2, infeasible: 0}
@@ -212,7 +212,7 @@ csrc/ops/nonzero/nonzero_aten_kernels.cc: {total: 2, infeasible: 0}
 csrc/ops/norm/norm_aten_kernels.cc: {total: 5, infeasible: 0}
 csrc/ops/normal/normal_aten_kernels.cc: {total: 4, infeasible: 0}
 csrc/ops/nullary_aten_kernels.cc: {total: 6, infeasible: 2}
-csrc/ops/op_builder_utils.cc: {total: 31, infeasible: 13}
+csrc/ops/op_builder_utils.cc: {total: 32, infeasible: 13}
 csrc/ops/op_builder_utils.h: {total: 2, infeasible: 1}
 csrc/ops/polygamma/polygamma_aten_kernels.cc: {total: 3, infeasible: 0}
 csrc/ops/pooling/adaptive_avg_pool_aten_kernels.cc: {total: 14, infeasible: 0}
