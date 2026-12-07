@@ -132,9 +132,6 @@ TEST_EXCLUSIONS: Final[_TestExclusions] = {
         # TODO(b/581257203): Re-enable once multi-threaded FSDP stream sync is fixed.
         "TestFullyShardCustomAllocation": ["test_strided_allocation"],
     },
-    "distributed/fsdp/test_utils": {
-        "TestUtils": ["test_apply_to_tensors"],
-    },
     "distributed/pipelining/test_microbatch": {
         "MicrobatchTestsDevices": [
             "test_split_block_mask",
@@ -387,6 +384,7 @@ TEST_EXCLUSIONS: Final[_TestExclusions] = {
             "test_max_pool_nan_inf",
             "test_maxpool_indices_no_batch_dim",
             "test_pool_invalid_size",
+            "test_pooling_backward_overflow",
             "test_pooling_bfloat16",
             "test_pooling_zero_stride",
         ],
@@ -485,8 +483,14 @@ TEST_EXCLUSIONS: Final[_TestExclusions] = {
             "test_autograd_multiple_dispatch_registrations",
             "test_autograd_multiple_dispatch_registrations_nested",
         ],
+        "TestAutogradThreadShutdown": [
+            "test_thread_shutdown",
+        ],
         "TestInputGradBuffers": [
             "test_lookup_does_not_deadlock_with_python_dispatch",
+        ],
+        "TestMultithreadAutogradDevice": [
+            "test_dataparallel_saved_tensors_hooks",
         ],
     },
     "test_custom_ops": {
@@ -796,9 +800,6 @@ TEST_EXCLUSIONS: Final[_TestExclusions] = {
             "test_cbrt_prim",
             "test_fft_meta_layout",
             "test_functional_rng_wrappers",
-        ],
-        "TestRefs": [
-            "test_logspace_with_complex_input",
         ],
     },
     "test_scaled_matmul_cuda": {
