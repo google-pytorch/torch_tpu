@@ -21,5 +21,5 @@
 #    curl -L https://github.com/openxla/xla/archive/{git_hash}.tar.gz | sha256sum
 #    and update XLA_SHA256 with the result.
 
-XLA_COMMIT = "b48ab08ffc4870f63150fdf6a223dffb34cc4d09"
-XLA_SHA256 = "9f9938b7450a766564c4c8aa9f6ef3e9dbd9d71e1a8f2621842e97b5127f934b"
+XLA_COMMIT = "256c31437d445eb07e92091f0bf26c06b20c4ef9"
+XLA_SHA256 = "c55f9a679b683653e233382307f516234fe6c0b5fca7667caaa8c285d083cb42"
