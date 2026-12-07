@@ -1258,6 +1258,7 @@ torch_tpu_cc_test(
         ":eager_mode",
         ":events_queue",
         ":execution_task",
+        ":host_allocator",
         ":materialize",
         ":split_traversal",
         ":structured_log_buffer",

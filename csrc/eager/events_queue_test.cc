@@ -17,6 +17,7 @@
 #include "csrc/eager/events_queue.h"
 
 #include <cstdint>
+#include <cstring>
 #include <memory>
 #include <optional>
 #include <string>
@@ -28,6 +29,7 @@
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/types/span.h"
+#include "c10/core/Allocator.h"
 #include "c10/core/Device.h"
 #include "c10/core/Stream.h"
 #include "csrc/common/cache_key.h"
@@ -43,6 +45,7 @@
 #include "csrc/eager/device_buffer_utils.h"
 #include "csrc/eager/eager_mode.h"
 #include "csrc/eager/execution_task.h"
+#include "csrc/eager/host_allocator.h"
 #include "csrc/eager/materialize.h"
 #include "csrc/eager/split_traversal.h"
 #include "csrc/eager/structured_log_buffer.h"
@@ -1056,6 +1059,60 @@ TEST_F(EventsQueueTest, InsertedWaitBlocksHostToDeviceTransfer) {
   EXPECT_TRUE(transferred_ref.Synchronize().ok());
   EXPECT_FALSE(transferred_ref.is_transferring());
   EXPECT_TRUE(transferred_ref.is_materialized());
+}
+
+TEST_F(EventsQueueTest, InsertedWaitDeferredH2DKeepsPinnedHostBufferAlive) {
+  ClearAllStreams();
+  const auto [device_index, default_stream_id] = GetCurrentDeviceStreamId();
+
+  auto [promise, future] = xla::MakePromise<void>();
+  internal::MarkStreamActive(device_index, default_stream_id,
+                             std::move(future));
+  TT_ASSERT_OK_AND_ASSIGN(EventSnapshot snapshot,
+                          MaterializeStream(device_index, default_stream_id,
+                                            MaterializationReason::kUnknown));
+
+  const auto other_stream_id = NextStreamId(device_index);
+  ExchangeCurrentStreamId(device_index, other_stream_id);
+  const absl::Cleanup cleanup = [device_index, default_stream_id] {
+    ExchangeCurrentStreamId(device_index, default_stream_id);
+  };
+  InsertStreamWait(device_index, other_stream_id, std::move(snapshot));
+
+  constexpr int64_t kNumBytes = 4096;
+  const std::vector<uint8_t> expected(kNumBytes, 0x5A);
+  c10::DataPtr pinned_src = GetTpuPinnedAllocator()->allocate(kNumBytes);
+  ASSERT_NE(pinned_src.get(), nullptr);
+  std::memcpy(pinned_src.get(), expected.data(), kNumBytes);
+  const void* const raw_src_ptr = pinned_src.get();
+  ASSERT_TRUE(IsTpuPinnedPtr(raw_src_ptr));
+
+  auto h2d_transfer = HostToDeviceTransfer::FromTensor(
+      raw_src_ptr, raw_src_ptr, mlir::ElementType::UI8, {kNumBytes});
+  TT_ASSERT_OK_AND_ASSIGN(
+      DeviceBufferRef transferred_ref,
+      ScheduleHostToDeviceTransfer(std::move(h2d_transfer)));
+
+  // Drop the caller's reference while the H2D transfer is blocked on the wait.
+  pinned_src.clear();
+  EXPECT_TRUE(IsTpuPinnedPtr(raw_src_ptr));
+
+  // Allocate and overwrite a same-sized pinned buffer before unblocking.
+  c10::DataPtr poison = GetTpuPinnedAllocator()->allocate(kNumBytes);
+  EXPECT_NE(poison.get(), nullptr);
+  if (poison.get() != nullptr) {
+    std::memset(poison.get(), 0xEE, kNumBytes);
+  }
+
+  promise.Set(absl::OkStatus());
+  ASSERT_TRUE(transferred_ref.Synchronize().ok());
+
+  std::vector<uint8_t> actual(kNumBytes, 0);
+  ASSERT_TRUE(DeviceToHostTransfer::IntoBytes(transferred_ref, actual.data())
+                  .Run()
+                  .Await()
+                  .ok());
+  EXPECT_EQ(actual, expected);
 }
 
 TEST_F(EventsQueueTest, InsertedWaitBlocksDeviceToHostTransfer) {
