@@ -5124,7 +5124,7 @@ class TpuVsGpuErrorTest(et.ErrorTestBase):
     with et.assert_raises_message(
         RuntimeError,
         tpu="""max_unpool2d(): expected input to have non-zero size for non-batch dimensions, got [1, 1, 0, 2] with dimension 2 being empty""",
-        gpu="""max_unpooling2d_forward_out_cuda(): Expected input to have non-zero size for non-batch dimensions, but got [1, 1, 0, 2] with dimension 2 being empty.""",
+        gpu="""max_unpooling2d_forward_out_cuda(): Expected input to have non-zero size for non-batch dimensions, but input has sizes [1, 1, 0, 2] with dimension 2 being empty""",
     ):
       torch.nn.functional.max_unpool2d(pooled, indices, (0, 4))
 
