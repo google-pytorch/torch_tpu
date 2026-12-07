@@ -50,6 +50,8 @@ class TestMode(enum.Enum):
   HIGHEST_CONTEXT = "highest_context"
   EXCESS_OFF = "excess_off"
   EXCESS_ON = "excess_on"
+  EXCESS_OFF_API = "excess_off_api"
+  EXCESS_ON_API = "excess_on_api"
 
 
 # The --test_mode flag controls whether the process runs as the parent test
@@ -220,16 +222,24 @@ class AotAutogradCacheExcessPrecisionTest(seed_test_utils.RepeatableTest):
   """Compiles one graph with excess precision on or off, per `--test_mode`."""
 
   def setUp(self) -> None:
-    if _TEST_MODE.value not in (TestMode.EXCESS_OFF, TestMode.EXCESS_ON):
+    if _TEST_MODE.value not in (
+        TestMode.EXCESS_OFF,
+        TestMode.EXCESS_ON,
+        TestMode.EXCESS_OFF_API,
+        TestMode.EXCESS_ON_API,
+    ):
       self.skipTest("test_mode flag not provided.")
     super().setUp()
     tt_testing.reset_eager_state()
     counters.clear()
 
   def _compile_chain(self) -> None:
-    allow = _TEST_MODE.value == TestMode.EXCESS_ON
-    # The parent sets the flag through XLA_FLAGS, since it can't change once
-    # a compilation has started.
+    allow = _TEST_MODE.value in (TestMode.EXCESS_ON, TestMode.EXCESS_ON_API)
+    if _TEST_MODE.value in (TestMode.EXCESS_OFF_API, TestMode.EXCESS_ON_API):
+      # Set through the Python API before anything compiles, as
+      # tpu_backend_config_test does: the first XLA compilation locks it.
+      torch.tpu.allow_excess_precision = allow
+    # Otherwise the parent set it through XLA_FLAGS.
     self.assertEqual(torch.tpu.allow_excess_precision, allow)
     device = torch.accelerator.current_accelerator()
     x = torch.ones(8, 128, dtype=torch.bfloat16, device=device)
@@ -252,6 +262,12 @@ class AotAutogradCacheExcessPrecisionTest(seed_test_utils.RepeatableTest):
     self._compile_chain()
 
   def test_excess_on_program(self) -> None:
+    self._compile_chain()
+
+  def test_excess_off_api_program(self) -> None:
+    self._compile_chain()
+
+  def test_excess_on_api_program(self) -> None:
     self._compile_chain()
 
 
@@ -289,6 +305,26 @@ class ParentAotAutogradCacheExcessPrecisionTest(
               "XLA_FLAGS": f"--xla_allow_excess_precision={allow}",
               "AOT_AUTOGRAD_CACHE_TEST_EXPECTED_LOOKUP": lookup,
           },
+      )
+
+
+  def test_excess_precision_set_through_python_api(self) -> None:
+    """The same, with `torch.tpu.allow_excess_precision` set in Python."""
+    cache_dir = self.create_tempdir().full_path
+    for mode, lookup in (
+        (TestMode.EXCESS_OFF_API, "miss"),
+        (TestMode.EXCESS_ON_API, "miss"),
+        (TestMode.EXCESS_OFF_API, "hit"),
+    ):
+      self.run_sub_test(
+          mode,
+          env_updates={
+              "TORCHINDUCTOR_AUTOGRAD_CACHE": "1",
+              "TORCHINDUCTOR_CACHE_DIR": cache_dir,
+              "TORCH_TPU_TIER2_COMPILATION_CACHE": "disabled",
+              "AOT_AUTOGRAD_CACHE_TEST_EXPECTED_LOOKUP": lookup,
+          },
+          env_removals=["XLA_FLAGS"],
       )
 
 
