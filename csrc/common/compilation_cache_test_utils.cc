@@ -85,13 +85,12 @@ void RegisterDummyKernel(
   const absl::Status status =
       UnboundedDynamicKernelRegistry::GetInstance().RegisterKernel(
           UnboundedDynamicKernelRegistration{
-              .kernel =
-                  UnboundedDynamicKernel{
-                      .build = build,
-                      .metadata = MakeDummyDynamicMetadata(),
-                      .key = key,
-                      .enabled_by_default =
-                          loading == DummyKernelLoading::kEnabledByDefault},
+              .kernel = UnboundedDynamicKernel{
+                  .build = build,
+                  .metadata = MakeDummyDynamicMetadata(),
+                  .key = key,
+                  .enabled_by_default =
+                      loading == DummyKernelLoading::kEnabledByDefault},
               .additional_search_keys =
                   std::vector<ExtentlessKey>(additional_search_keys.begin(),
                                              additional_search_keys.end())});

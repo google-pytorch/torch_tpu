@@ -79,6 +79,7 @@ pybind_extension(
         "//csrc/common:warnings",
         "//csrc/eager:device_gen_impl",
         "//csrc/eager:events_queue",
+        "//csrc/eager:graph_capture_storage",
         "//csrc/eager:op_dispatcher",
         "//csrc/eager:structured_log_buffer",
         "//csrc/eager:tensor_to_buffer",

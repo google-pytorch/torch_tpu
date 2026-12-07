@@ -26,6 +26,9 @@ namespace torch_tpu {
 at::Tensor& AtenLinspaceOut(const at::Scalar& start, const at::Scalar& end,
                             int64_t steps, at::Tensor& out);
 
+at::Tensor& AtenLogspaceOut(const at::Scalar& start, const at::Scalar& end,
+                            int64_t steps, double base, at::Tensor& out);
+
 }  // namespace torch_tpu
 
 #endif  // TORCH_TPU_CSRC_OPS_LINSPACE_LINSPACE_ATEN_KERNELS_H_

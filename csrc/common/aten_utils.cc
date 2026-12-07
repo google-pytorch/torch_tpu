@@ -25,6 +25,7 @@
 #include "ATen/MemoryOverlap.h"
 #include "ATen/OpMathType.h"
 #include "ATen/core/ATen_fwd.h"
+#include "absl/base/casts.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/types/span.h"
@@ -35,6 +36,7 @@
 #include "csrc/common/to_string.h"
 #include "stablehlo/integrations/cpp/builder/AttrTypeBuilderUtil.h"
 #include "torch/headeronly/core/ScalarType.h"
+#include "torch/headeronly/util/complex.h"
 
 namespace torch_tpu {
 namespace {
@@ -107,27 +109,19 @@ bool operator==(const HashableScalar& lhs, const HashableScalar& rhs) {
   // If the target types are the same, then we check that the host types and
   // values are the same as well.
   switch (lhs.scalar.type()) {
+    // Compare raw IEEE-754 bits so identical NaNs match, ±0 and NaN signs stay
+    // distinct, and eager caching matches compiled EncodeParamCacheKey.
     case c10::ScalarType::ComplexDouble: {
-      auto l_val = lhs.scalar.toComplexDouble();
-      auto r_val = rhs.scalar.toComplexDouble();
-      bool l_real_nan = std::isnan(l_val.real());
-      bool r_real_nan = std::isnan(r_val.real());
-      bool l_imag_nan = std::isnan(l_val.imag());
-      bool r_imag_nan = std::isnan(r_val.imag());
-
-      bool real_equal =
-          (l_real_nan && r_real_nan) || (l_val.real() == r_val.real());
-      bool imag_equal =
-          (l_imag_nan && r_imag_nan) || (l_val.imag() == r_val.imag());
-      return real_equal && imag_equal;
+      const c10::complex<double> lhs_complex = lhs.scalar.toComplexDouble();
+      const c10::complex<double> rhs_complex = rhs.scalar.toComplexDouble();
+      return absl::bit_cast<uint64_t>(lhs_complex.real()) ==
+                 absl::bit_cast<uint64_t>(rhs_complex.real()) &&
+             absl::bit_cast<uint64_t>(lhs_complex.imag()) ==
+                 absl::bit_cast<uint64_t>(rhs_complex.imag());
     }
-    case c10::ScalarType::Double: {
-      double l_val = lhs.scalar.toDouble();
-      double r_val = rhs.scalar.toDouble();
-      bool l_nan = std::isnan(l_val);
-      bool r_nan = std::isnan(r_val);
-      return (l_nan && r_nan) || (l_val == r_val);
-    }
+    case c10::ScalarType::Double:
+      return absl::bit_cast<uint64_t>(lhs.scalar.toDouble()) ==
+             absl::bit_cast<uint64_t>(rhs.scalar.toDouble());
     case c10::ScalarType::UInt64:
       return lhs.scalar.toUInt64() == rhs.scalar.toUInt64();
     case c10::ScalarType::Long:
@@ -220,8 +214,18 @@ absl::StatusOr<bool> CanCastScalarWithoutOverflow(const at::Scalar& scalar,
 
 at::Scalar CastScalarToDtype(const at::Scalar& scalar,
                              const at::ScalarType target_dtype) {
-  if (scalar.isSymbolic() || scalar.isBoolean() || scalar.isComplex() ||
+  if (scalar.isSymbolic() || scalar.isBoolean() ||
       scalar.type() == target_dtype) {
+    return scalar;
+  }
+  if (target_dtype == at::ScalarType::ComplexFloat &&
+      (scalar.isComplex() || scalar.isFloatingPoint())) {
+    const c10::complex<double> val = scalar.toComplexDouble();
+    return at::Scalar(c10::complex<float>(
+        static_cast<float>(SaturateToFloatRange(val.real())),
+        static_cast<float>(SaturateToFloatRange(val.imag()))));
+  }
+  if (scalar.isComplex()) {
     return scalar;
   }
   switch (target_dtype) {
