@@ -22,16 +22,21 @@
 
 #include "absl/status/statusor.h"
 #include "csrc/ops/op_builder_utils.h"
-#include "llvm/ADT/SmallVector.h"
+#include "llvm/ADT/ArrayRef.h"
 #include "mlir/IR/BuiltinTypes.h"
 #include "stablehlo/integrations/cpp/builder/AttrTypeBuilderUtil.h"
 #include "stablehlo/integrations/cpp/builder/MlirBuilder.h"
 
 namespace torch_tpu {
 
-// Uses the philox algorithm and `rng_input_state` to generate random u64s and
-// convert them to uniformly distributed random number in [to, from) of the
-// desired type and shape.
+// Returns the number of random bits per element consumed by `BuildUniformShlo`
+// for `output_dtype` (32 bits for `f16`/`bf16`/`f32`, 64 bits for `f64`).
+absl::StatusOr<int64_t> UniformRngBitWidth(mlir::ElementType output_dtype);
+
+// Uses the Philox algorithm and `rng_input_state` to generate random unsigned
+// integers (`ui32` for `f16`/`bf16`/`f32`, `ui64` for `f64`) and convert them
+// to uniformly distributed random numbers in `[from, to)` of the desired type
+// and shape.
 absl::StatusOr<MlirOpResults<1>> BuildUniformShlo(mlir::MlirOp rng_input_state,
                                                   double from, double to,
                                                   llvm::ArrayRef<int64_t> sizes,

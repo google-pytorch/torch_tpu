@@ -14685,6 +14685,24 @@ Note: this function is intended to be used with the output produced by torch.lin
     ):
       torch.tensor([1, 2], device=device, dtype=dtype).normal_()
 
+  def test_normal_float8_unsupported(self):
+    t = torch.empty(2, dtype=torch.float8_e4m3fn, device=et.device())
+    with et.assert_raises_message(
+        NotImplementedError if et.is_on_tpu() else RuntimeError,
+        tpu="""normal_(): not implemented for float8_e4m3fn""",
+        gpu=""""normal_kernel_cuda" not implemented for 'Float8_e4m3fn'""",
+    ):
+      t.normal_()
+
+  def test_normal_std_float8_unsupported(self):
+    std = torch.empty(2, dtype=torch.float8_e4m3fn, device=et.device())
+    with et.assert_raises_message(
+        NotImplementedError,
+        tpu="""normal(): not implemented for float8_e4m3fn""",
+        gpu=""""min_all_cuda" not implemented for 'Float8_e4m3fn'""",
+    ):
+      torch.normal(0.0, std)
+
   def test_normal_errors_negative_std_scalar(self):
     device = et.device()
     with et.assert_raises_message(
