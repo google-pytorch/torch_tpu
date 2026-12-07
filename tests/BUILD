@@ -2804,7 +2804,7 @@ torch_tpu_py_test(
         "requires-tpu-v6e",
         "requires-tpu-v5lite",
     ],
-    shard_count = 8,
+    shard_count = 16,
     deps = [
         ":op_testing",
         ":oss_utils",
