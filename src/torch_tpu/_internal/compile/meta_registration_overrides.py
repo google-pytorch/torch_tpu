@@ -260,6 +260,89 @@ def _patch_fused_dropout_meta(meta_lib: torch.library.Library) -> None:
   # pylint: enable=protected-access
 
 
+@decompositions.out_wrapper("P", "L", "U")
+def _lu_unpack_meta(
+    lu_data: torch.Tensor,
+    lu_pivots: torch.Tensor,
+    unpack_data: bool = True,
+    unpack_pivots: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+  """Meta kernel for `aten.lu_unpack` that also validates `LU_pivots` shape.
+
+  Applied across all devices (not just TPU) because the `LU_pivots` shape check
+  matches upstream C++ `TORCH_META_FUNC(lu_unpack)` semantics and `FakeTensor`
+  dimension-coupling discovery runs on CPU tensors.
+  """
+  # pylint: disable=protected-access
+  torch._check(
+      lu_data.ndim >= 2,
+      lambda: (
+          "torch.lu_unpack: Expected tensor with 2 or more dimensions. Got"
+          f" size: {lu_data.shape} instead"
+      ),
+  )
+  if unpack_pivots:
+    torch._check(
+        lu_pivots.dtype == torch.int32,
+        lambda: (
+            "torch.lu_unpack: LU_pivots is expected to be a contiguous"
+            " tensor of torch.int32 dtype.\nNote: this function is intended"
+            " to be used with the output produced by torch.linalg.lu_factor"
+        ),
+    )
+  sizes = list(lu_data.shape)
+  m = sizes[-2]
+  n = sizes[-1]
+  k = torch.sym_min(m, n)
+  if unpack_pivots:
+    expected_pivots_shape = (*sizes[:-2], k)
+    msg = lambda: (
+        f"Expected LU_pivots to have shape {list(expected_pivots_shape)} but"
+        f" got {list(lu_pivots.shape)} instead."
+    )
+    torch._check_value(lu_pivots.ndim == len(expected_pivots_shape), msg)
+    for actual_dim, expected_dim in zip(lu_pivots.shape, expected_pivots_shape):
+      torch._check_value(actual_dim == expected_dim, msg)
+    # Prefer a static `lu_pivots.shape[-1]` over symbolic `Min(m, n)` so `L`/`U`
+    # keep static dims when only one matrix dimension is dynamic.
+    if isinstance(lu_pivots.shape[-1], int):
+      k = lu_pivots.shape[-1]
+  sizes[-1] = m
+  if unpack_pivots:
+    p_out = lu_data.new_empty(sizes)
+  else:
+    p_out = lu_data.new_empty([0])
+  if unpack_data:
+    sizes[-1] = k
+    l_out = lu_data.new_empty(sizes)
+    sizes[-2] = k
+    sizes[-1] = n
+    u_out = lu_data.new_empty(sizes)
+  else:
+    l_out = lu_data.new_empty([0])
+    u_out = lu_data.new_empty([0])
+  # pylint: enable=protected-access
+  return p_out, l_out, u_out
+
+
+# TODO: b/592644524 - Remove once minimum supported PyTorch includes the
+# upstream `lu_unpack_meta` shape check for `LU_pivots`.
+def _patch_lu_unpack_meta(meta_lib: torch.library.Library) -> None:
+  """Patches `aten.lu_unpack` default and out Meta kernels."""
+  # pylint: disable=protected-access
+  meta_key = torch._C.DispatchKey.Meta
+  wrapped_fn = _decomp._convert_out_params(_lu_unpack_meta)
+  for op in (torch.ops.aten.lu_unpack.default, torch.ops.aten.lu_unpack.out):
+    _decomp.meta_table[op] = wrapped_fn
+    if hasattr(torch._C, "_fake_dispatch_register_meta"):
+      schema = op._schema
+      torch._C._fake_dispatch_register_meta(schema.name, schema.overload_name)
+    op.py_kernels.pop(meta_key, None)
+    meta_lib.impl(op, wrapped_fn, allow_override=True)
+    op.py_impl(meta_key)(wrapped_fn)
+  # pylint: enable=protected-access
+
+
 def register() -> None:
   """Registers TPU Meta kernel overrides."""
   global _meta_lib
@@ -270,3 +353,4 @@ def register() -> None:
   _patch_addmm_dtype_meta(_meta_lib)
   _patch_bmm_dtype_meta(_meta_lib)
   _patch_fused_dropout_meta(_meta_lib)
+  _patch_lu_unpack_meta(_meta_lib)

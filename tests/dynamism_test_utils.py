@@ -610,11 +610,6 @@ DYNAMISM_DENY_LISTS: DenyList = {
         # SliceOp::build fails return type inference on bounded hidden slices.
         # Aborts the test process.
         "lstm.input": ALL_MODES,
-        # Upstream lu_unpack_meta omits the LU_pivots shape constraint, so
-        # _discover_coupled_dims does not couple LU_data and LU_pivots under
-        # torch.compile and the LU_pivots shape check fails (compile /
-        # compile_grad).
-        "lu_unpack": {COMPILE, COMPILE_GRAD},
         # Backward pass calls local_scalar_dense on a placeholder tensor.
         "mean": {COMPILE_GRAD},
         # Allocates a zero-sized shape with no zero dimension. Aborts the test

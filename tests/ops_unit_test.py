@@ -21321,6 +21321,80 @@ class OpsUnitTest(TorchTpuVsCpuTestBase):
             v_mismatched,
         )
 
+  def test_lu_unpack_meta_validates_pivots_shape(self):
+    """Tests lu_unpack meta checks LU_pivots shape and couples batch dims."""
+    shape_env = symbolic_shapes.ShapeEnv(duck_shape=False)
+    with fake_tensor.FakeTensorMode(shape_env=shape_env):
+      s_b0 = shape_env.create_symintnode(
+          shape_env.create_symbol(
+              4, source=torch._dynamo.source.LocalSource("s_b0")
+          ),
+          hint=4,
+      )
+      s_b1 = shape_env.create_symintnode(
+          shape_env.create_symbol(
+              4, source=torch._dynamo.source.LocalSource("s_b1")
+          ),
+          hint=4,
+      )
+      s_n = shape_env.create_symintnode(
+          shape_env.create_symbol(
+              5, source=torch._dynamo.source.LocalSource("s_n")
+          ),
+          hint=5,
+      )
+      lu = torch.empty((s_b0, 3, s_n), dtype=torch.float32, device="tpu")
+      pivots = torch.empty((s_b1, 3), dtype=torch.int32, device="tpu")
+      p_out, l_out, u_out = torch.ops.aten.lu_unpack(lu, pivots)
+      self.assertEqual(
+          shape_env.replace(s_b1.node.expr), shape_env.replace(s_b0.node.expr)
+      )
+      self.assertEqual(p_out.shape, (s_b0, 3, 3))
+      self.assertEqual(l_out.shape, (s_b0, 3, 3))
+      self.assertIsInstance(l_out.shape[-1], int)
+      self.assertEqual(u_out.shape, (s_b0, 3, s_n))
+      self.assertIsInstance(u_out.shape[-2], int)
+
+      # Mismatched pivots shape raises ValueError for both default and out.
+      static_lu = torch.empty((2, 3, 5), dtype=torch.float32, device="tpu")
+      bad_pivots = torch.empty((2, 4), dtype=torch.int32, device="tpu")
+      with self.assertRaisesRegex(  # ASSERT_RAISES_OK=Meta shape validation.
+          ValueError,
+          r"Expected LU_pivots to have shape \[2, 3\] but got \[2, 4\] instead",
+      ):
+        torch.ops.aten.lu_unpack(static_lu, bad_pivots)
+
+      out_p = torch.empty((2, 3, 3), dtype=torch.float32, device="tpu")
+      out_l = torch.empty((2, 3, 3), dtype=torch.float32, device="tpu")
+      out_u = torch.empty((2, 3, 5), dtype=torch.float32, device="tpu")
+      with self.assertRaisesRegex(  # ASSERT_RAISES_OK=Meta shape validation.
+          ValueError,
+          r"Expected LU_pivots to have shape \[2, 3\] but got \[2, 4\] instead",
+      ):
+        torch.ops.aten.lu_unpack.out(
+            static_lu, bad_pivots, P=out_p, L=out_l, U=out_u
+        )
+
+      # unpack_pivots=False skips the LU_pivots shape check.
+      p_empty, l_only, u_only = torch.ops.aten.lu_unpack(
+          static_lu, bad_pivots, unpack_pivots=False
+      )
+      self.assertEqual(p_empty.shape, (0,))
+      self.assertEqual(l_only.shape, (2, 3, 3))
+      self.assertEqual(u_only.shape, (2, 3, 5))
+
+    # Unbacked SymInts must not trigger GuardOnDataDependentSymNode.
+    unbacked_env = symbolic_shapes.ShapeEnv()
+    with fake_tensor.FakeTensorMode(shape_env=unbacked_env):
+      u_m = unbacked_env.create_unbacked_symint()
+      u_n = unbacked_env.create_unbacked_symint()
+      unbacked_lu = torch.empty((u_m, u_n), dtype=torch.float32, device="meta")
+      unbacked_pivots = torch.empty((1,), dtype=torch.int32, device="meta")
+      p_u, l_u, u_u = torch.ops.aten.lu_unpack(unbacked_lu, unbacked_pivots)
+      self.assertEqual(p_u.shape, (u_m, u_m))
+      self.assertEqual(l_u.shape, (u_m, 1))
+      self.assertEqual(u_u.shape, (1, u_n))
+
   def test_add_wrapped_cpu_scalar_promotion(self):
     def compute(device):
       a_i64 = torch.tensor(1, dtype=torch.int64, device=device)

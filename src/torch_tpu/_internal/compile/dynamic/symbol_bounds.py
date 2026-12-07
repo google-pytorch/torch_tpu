@@ -20,8 +20,8 @@ from typing import Any
 from absl import logging
 import sympy
 import torch
+from torch.utils._sympy import functions as sympy_functions
 from torch.utils._sympy import value_ranges
-from torch.utils._sympy.functions import Mod as TorchMod, PythonMod
 from torch.utils._sympy.numbers import int_oo
 from torch_tpu._internal.compile.dynamic import sym_utils
 
@@ -95,7 +95,7 @@ def get_fallback_upper_bound(lower_bound: int) -> int:
 def find_violated_guard(
     shape_env: Any,
     upper_bounds: Mapping[str, int],
-) -> sympy.Expr | None:
+) -> sympy.Basic | None:
   """Checks whether the assignment of symbol upper bounds satisfies active shape guards.
 
   Args:
@@ -134,10 +134,23 @@ def find_violated_guard(
     # Eq(s0 + s1 + ... , C)) describe joint runtime relationships between
     # dynamic dimensions. They do not hold at the joint upper-bound corner where
     # all symbols simultaneously equal their individual maximum capacities.
-    # We only validate modular arithmetic guards (e.g. Mod(expr, c) == 0 for
-    # reshape divisibility) or single-symbol guards.
-    if len(guard_expr.free_symbols) > 1 and not guard_expr.has(
-        sympy.Mod, TorchMod, PythonMod
+    # Validate modular arithmetic guards (e.g. Mod(expr, c) == 0 for reshape
+    # divisibility), top-level Min/Max equalities (e.g. Eq(Min(m, n), k) for
+    # lu_unpack pivots shape), and single-symbol guards.
+    min_max_types = (
+        sympy.Min,
+        sympy_functions.Min,
+        sympy.Max,
+        sympy_functions.Max,
+    )
+    is_min_max_eq = isinstance(guard_expr, sympy.Eq) and any(
+        isinstance(side, min_max_types) for side in guard_expr.args
+    )
+    if len(guard_expr.free_symbols) > 1 and not (
+        guard_expr.has(
+            sympy.Mod, sympy_functions.Mod, sympy_functions.PythonMod
+        )
+        or is_min_max_eq
     ):
       continue
 
