@@ -2613,7 +2613,14 @@ class TestOps(op_testing.OpInfoTestBase):
 
   @category("foreach")
   def test_foreach_erfc(self):
-    self.do_test_op("_foreach_erfc")
+    # Compiling float64 chlo.erfc over the foreach tensor list exceeds the ASAN
+    # shard timeout. Keep ASAN coverage on all other dtypes.
+    asan_exclude = (torch.float64,) if test_utils.is_asan() else ()
+    self.do_test_op(
+        "_foreach_erfc",
+        exclude_dtypes=asan_exclude,
+        exclude_inplace_dtypes=asan_exclude,
+    )
 
   @category("foreach")
   def test_foreach_exp(self):
