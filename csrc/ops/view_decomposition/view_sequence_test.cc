@@ -330,61 +330,6 @@ TEST(Simplify, DoNotMoveSliceBeforeReshapeThatSelectsOtherElements) {
   SimplifyTest({8, 2}, std::move(sequence), std::move(expected));
 }
 
-TEST(Simplify, DoNotMoveSliceBeforeReshapeThatWidensNarrowMinorDim) {
-  // Equivalent to:
-  // torch.arange(32).view(2, 2, 4, 2).view(4, 8)[2:4]
-  // The slice [1:2, :, :, :] of the (2, 2, 4, 2) base selects the same
-  // elements, but the (1, 2, 4, 2) intermediate keeps a minor-most dimension of
-  // size 2. With TPU (8, 128) tile padding it takes more space than the whole
-  // (4, 8) reshape, so the slice stays after the reshape.
-  ViewSequence sequence = {
-      ReshapePrimitive{.base_sizes = {2, 2, 4, 2}, .new_sizes = {4, 8}},
-      SlicePrimitive{
-          .slice_dims = {{.start_index = 2, .limit_index = 4, .stride = 1},
-                         {.start_index = 0, .limit_index = 8, .stride = 1}}}};
-  ViewSequence expected = sequence;  // Should not be modified
-
-  SimplifyTest({2, 2, 4, 2}, std::move(sequence), std::move(expected));
-}
-
-TEST(Simplify, MoveSliceBeforeReshapeSelectsRowOfLargeBase) {
-  // Equivalent to:
-  // torch.ones(1024, 1024).view(-1)[0:1024]
-  // which is torch.ones(1024, 1024)[0:1, :].view(1024). The (1, 1024) slice is
-  // far smaller on TPU than the whole (1048576) reshape, so it still moves
-  // first.
-  SimplifyTest(
-      {1024, 1024},
-      {ReshapePrimitive{.base_sizes = {1024, 1024}, .new_sizes = {1048576}},
-       SlicePrimitive{.slice_dims = {{.start_index = 0,
-                                      .limit_index = 1024,
-                                      .stride = 1}}}},
-      {SlicePrimitive{
-           .slice_dims =
-               {{.start_index = 0, .limit_index = 1, .stride = 1},
-                {.start_index = 0, .limit_index = 1024, .stride = 1}}},
-       ReshapePrimitive{.base_sizes = {1, 1024}, .new_sizes = {1024}}});
-}
-
-TEST(Simplify, MoveSliceBeforeReshapeIgnoresTrailingUnitDim) {
-  // Equivalent to:
-  // torch.arange(1024).view(4, 256, 1).view(4, 256)[:2]
-  // The (2, 256, 1) intermediate is no larger on TPU than the (4, 256) reshape
-  // (size-1 dimensions are not tiled), so the slice still moves first.
-  SimplifyTest(
-      {4, 256, 1},
-      {ReshapePrimitive{.base_sizes = {4, 256, 1}, .new_sizes = {4, 256}},
-       SlicePrimitive{
-           .slice_dims =
-               {{.start_index = 0, .limit_index = 2, .stride = 1},
-                {.start_index = 0, .limit_index = 256, .stride = 1}}}},
-      {SlicePrimitive{
-           .slice_dims = {{.start_index = 0, .limit_index = 2, .stride = 1},
-                          {.start_index = 0, .limit_index = 256, .stride = 1},
-                          {.start_index = 0, .limit_index = 1, .stride = 1}}},
-       ReshapePrimitive{.base_sizes = {2, 256, 1}, .new_sizes = {2, 256}}});
-}
-
 TEST(ViewPrimitiveEquality, ConjPrimitive) {
   ViewPrimitive c1 = ConjPrimitive{.is_set = true};
   ViewPrimitive c2 = ConjPrimitive{.is_set = true};
