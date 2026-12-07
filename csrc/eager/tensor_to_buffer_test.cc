@@ -16,15 +16,24 @@
 
 #include "csrc/eager/tensor_to_buffer.h"
 
+#include <atomic>
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <thread>  // NOLINT(build/c++11)
 #include <utility>
 #include <vector>
 
 #include "ATen/core/ATen_fwd.h"
 #include "absl/cleanup/cleanup.h"
+#include "absl/status/status_matchers.h"
+#include "absl/synchronization/barrier.h"
 #include "absl/types/span.h"
+#include "c10/core/Device.h"
+#include "c10/core/DispatchKey.h"
+#include "c10/core/DispatchKeySet.h"
+#include "c10/core/ScalarType.h"
+#include "c10/core/ScalarTypeToTypeMeta.h"
 #include "c10/core/Storage.h"
 #include "c10/core/TensorImpl.h"
 #include "c10/util/intrusive_ptr.h"
@@ -39,6 +48,7 @@
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
 #include "stablehlo/integrations/cpp/builder/AttrTypeBuilderUtil.h"
+#include "torch/headeronly/core/DeviceType.h"
 #include "xla/tsl/framework/allocator.h"
 
 namespace torch_tpu {
@@ -461,6 +471,178 @@ TEST(TensorToBufferTest, AssignBufferToAtTensorBumpVersion) {
             initial_version + 2);
   EXPECT_EQ(view.unsafeGetTensorImpl()->version_counter().current_version(),
             initial_version + 2);
+}
+
+TEST(TensorToBufferTest, ConcurrentPartialAssignsPreserveEveryWrite) {
+  ScopedPythonContextCapturer capturer(OpName::kCopy_);
+  const EagerMode prev_mode = GetEagerMode();
+  SetEagerMode(EagerMode::kInternalDeferAll);
+  const auto cleanup_mode =
+      absl::MakeCleanup([prev_mode]() { SetEagerMode(prev_mode); });
+
+  constexpr int kNumRows = 8;
+  constexpr int kNumReaders = 2;
+  constexpr int kCols = 4;
+  for (int iter = 0; iter < 20; ++iter) {
+    TT_ASSERT_OK_AND_ASSIGN(
+        const DeviceBufferRef initial_base,
+        CreateEmptyDeviceBufferRef({kNumRows, kCols}, mlir::ElementType::F32));
+    const at::Tensor base_tensor = MakeTensor(initial_base);
+
+    std::vector<at::Tensor> rows;
+    std::vector<DeviceBufferRef> row_bufs;
+    rows.reserve(kNumRows);
+    row_bufs.reserve(kNumRows);
+    for (int i = 0; i < kNumRows; ++i) {
+      at::Tensor row(c10::make_intrusive<c10::TensorImpl>(
+          c10::Storage(base_tensor.storage()), base_tensor.key_set(),
+          base_tensor.dtype()));
+      row.unsafeGetTensorImpl()->set_sizes_contiguous({kCols});
+      row.unsafeGetTensorImpl()->set_storage_offset(i * kCols);
+      rows.push_back(std::move(row));
+      TT_ASSERT_OK_AND_ASSIGN(
+          DeviceBufferRef row_buf,
+          CreateEmptyDeviceBufferRef({kCols}, mlir::ElementType::F32));
+      row_bufs.push_back(std::move(row_buf));
+    }
+
+    absl::Barrier start_barrier(kNumRows + kNumReaders);
+    std::atomic<bool> writers_done{false};
+    std::vector<std::thread> writers;
+    std::vector<std::thread> readers;
+    writers.reserve(kNumRows);
+    readers.reserve(kNumReaders);
+    for (int i = 0; i < kNumRows; ++i) {
+      writers.emplace_back([&, i]() {
+        ScopedPythonContextCapturer thread_capturer(OpName::kCopy_);
+        start_barrier.Block();
+        EXPECT_THAT(AssignBufferToAtTensor(row_bufs[i], rows[i]),
+                    absl_testing::IsOk());
+      });
+    }
+    for (int i = 0; i < kNumReaders; ++i) {
+      readers.emplace_back([&]() {
+        start_barrier.Block();
+        while (!writers_done.load(std::memory_order_acquire)) {
+          ASSERT_THAT(GetBaseBuffer(base_tensor).status(),
+                      absl_testing::IsOk());
+        }
+      });
+    }
+    for (std::thread& writer : writers) {
+      writer.join();
+    }
+    writers_done.store(true, std::memory_order_release);
+    for (std::thread& reader : readers) {
+      reader.join();
+    }
+
+    TT_ASSERT_OK_AND_ASSIGN(DeviceBufferRef current,
+                            GetBaseBuffer(base_tensor));
+    std::vector<DeviceBufferRef> written;
+    while (!(current == initial_base)) {
+      const auto op = current.deferred_op();
+      ASSERT_TRUE(op != nullptr);
+      ASSERT_EQ(op->inputs().size(), 2);
+      written.push_back(op->inputs()[1]);
+      current = op->inputs()[0];
+    }
+    EXPECT_THAT(written, testing::UnorderedElementsAreArray(row_bufs));
+  }
+}
+
+TEST(TensorToBufferTest, ConcurrentAssignBufferAsStorageBase) {
+  ScopedPythonContextCapturer capturer(OpName::kCopy_);
+  const EagerMode prev_mode = GetEagerMode();
+  SetEagerMode(EagerMode::kInternalDeferAll);
+  const auto cleanup_mode =
+      absl::MakeCleanup([prev_mode]() { SetEagerMode(prev_mode); });
+
+  constexpr int kNumRows = 4;
+  constexpr int kNumRebases = 4;
+  constexpr int kNumReaders = 2;
+  constexpr int kCols = 4;
+  for (int iter = 0; iter < 20; ++iter) {
+    TT_ASSERT_OK_AND_ASSIGN(
+        const DeviceBufferRef initial_base,
+        CreateEmptyDeviceBufferRef({kNumRows, kCols}, mlir::ElementType::F32));
+    const at::Tensor base_tensor = MakeTensor(initial_base);
+
+    std::vector<DeviceBufferRef> replacement_bases;
+    replacement_bases.reserve(kNumRebases);
+    for (int i = 0; i < kNumRebases; ++i) {
+      TT_ASSERT_OK_AND_ASSIGN(DeviceBufferRef replacement,
+                              CreateEmptyDeviceBufferRef(
+                                  {kNumRows, kCols}, mlir::ElementType::F32));
+      replacement_bases.push_back(std::move(replacement));
+    }
+    std::vector<at::Tensor> rows;
+    std::vector<DeviceBufferRef> row_bufs;
+    rows.reserve(kNumRows);
+    row_bufs.reserve(kNumRows);
+    for (int i = 0; i < kNumRows; ++i) {
+      at::Tensor row(c10::make_intrusive<c10::TensorImpl>(
+          c10::Storage(base_tensor.storage()), base_tensor.key_set(),
+          base_tensor.dtype()));
+      row.unsafeGetTensorImpl()->set_sizes_contiguous({kCols});
+      row.unsafeGetTensorImpl()->set_storage_offset(i * kCols);
+      rows.push_back(std::move(row));
+      TT_ASSERT_OK_AND_ASSIGN(
+          DeviceBufferRef row_buf,
+          CreateEmptyDeviceBufferRef({kCols}, mlir::ElementType::F32));
+      row_bufs.push_back(std::move(row_buf));
+    }
+
+    absl::Barrier start_barrier(kNumRebases + kNumRows + kNumReaders);
+    std::atomic<bool> writers_done{false};
+    std::vector<std::thread> writers;
+    std::vector<std::thread> readers;
+    writers.reserve(kNumRebases + kNumRows);
+    readers.reserve(kNumReaders);
+    for (int i = 0; i < kNumRebases; ++i) {
+      writers.emplace_back([&, i]() {
+        start_barrier.Block();
+        EXPECT_THAT(
+            AssignBufferAsStorageBase(replacement_bases[i], base_tensor),
+            absl_testing::IsOk());
+      });
+    }
+    for (int i = 0; i < kNumRows; ++i) {
+      writers.emplace_back([&, i]() {
+        ScopedPythonContextCapturer thread_capturer(OpName::kCopy_);
+        start_barrier.Block();
+        EXPECT_THAT(AssignBufferToAtTensor(row_bufs[i], rows[i]),
+                    absl_testing::IsOk());
+      });
+    }
+    for (int i = 0; i < kNumReaders; ++i) {
+      readers.emplace_back([&]() {
+        start_barrier.Block();
+        while (!writers_done.load(std::memory_order_acquire)) {
+          ASSERT_THAT(GetBaseBuffer(base_tensor).status(),
+                      absl_testing::IsOk());
+        }
+      });
+    }
+    for (std::thread& writer : writers) {
+      writer.join();
+    }
+    writers_done.store(true, std::memory_order_release);
+    for (std::thread& reader : readers) {
+      reader.join();
+    }
+
+    TT_ASSERT_OK_AND_ASSIGN(DeviceBufferRef current,
+                            GetBaseBuffer(base_tensor));
+    while (const auto op = current.deferred_op()) {
+      if (op->inputs().empty()) {
+        break;
+      }
+      ASSERT_EQ(op->inputs().size(), 2);
+      current = op->inputs()[0];
+    }
+    EXPECT_THAT(replacement_bases, testing::Contains(current));
+  }
 }
 
 TEST(GetFreeAndTotalMemoryTest, ExcludesInUseAndReservedMemory) {

@@ -8004,6 +8004,31 @@ class OpsUnitTest(TorchTpuVsCpuTestBase):
       for future in exp_futures:
         self.assertEqual(future.result(), 7.389056)
 
+  @parameterized.named_parameters(
+      (
+          "copy_from_cpu",
+          lambda row, value: row.copy_(torch.full((256,), value)),
+      ),
+      ("fill", lambda row, value: row.fill_(value)),
+  )
+  def test_concurrent_writes_to_disjoint_rows(self, write_row):
+    """Tests that in-place writes to one tensor from several threads all land."""
+    num_rows = 8
+    expected = torch.arange(num_rows, dtype=torch.float32)[:, None].expand(
+        num_rows, 256
+    )
+    for _ in range(20):
+      x = torch.full((num_rows, 256), -1.0).to("tpu")
+      barrier = threading.Barrier(num_rows)
+
+      def write(i, x=x, barrier=barrier):
+        barrier.wait()
+        write_row(x[i], float(i))
+
+      with concurrent.futures.ThreadPoolExecutor(num_rows) as executor:
+        list(executor.map(write, range(num_rows)))
+      self.assertEqual(x.cpu(), expected)
+
   def test_concurrent_ops_deferred_to_different_thread(self):
     """Tests deferring an op to a different thread."""
     device = torch.device("tpu")

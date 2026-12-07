@@ -30,11 +30,13 @@
 #include "absl/algorithm/container.h"
 #include "absl/base/no_destructor.h"
 #include "absl/base/nullability.h"
+#include "absl/base/thread_annotations.h"
 #include "absl/log/absl_check.h"
 #include "absl/log/absl_log.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/str_join.h"
+#include "absl/synchronization/mutex.h"
 #include "absl/types/span.h"
 #include "c10/core/Allocator.h"
 #include "c10/core/CachingDeviceAllocator.h"
@@ -73,6 +75,7 @@
 #include "torch/headeronly/core/MemoryFormat.h"
 #include "torch/headeronly/core/ScalarType.h"
 #include "tsl/profiler/lib/traceme.h"
+#include "xla/tsl/framework/allocator.h"
 
 namespace torch_tpu {
 
@@ -90,38 +93,93 @@ void RemoveDataPtrAlias(const DeviceBufferRef& ref) {
   ref.device_buffer_list()->DecrementLiveDataPtrs(ref.index());
 }
 
-// Delegate responsibility for deleting the DeviceBufferRef to the
-// c10::DataPtr.
-// The DeviceBufferRef* is used as both the "data" and "context" of the
+// The referent of a TPU c10::DataPtr: the base buffer of a storage, with the
+// locks that let several threads read it and write it in place.
+struct StorageSlot {
+  explicit StorageSlot(DeviceBufferRef base_buffer_ref)
+      : base(std::move(base_buffer_ref)) {
+    AddDataPtrAlias(base);
+  }
+  ~StorageSlot() { RemoveDataPtrAlias(base); }
+
+  // Serializes the in-place writes to the storage. A write reads `base`,
+  // creates its replacement from it and stores the replacement, so two
+  // concurrent writes would both start from the same base, and the one that
+  // stores last would drop the other.
+  absl::Mutex write_mu ABSL_ACQUIRED_BEFORE(base_mu);
+  // Held only to copy or replace `base`, so that readers don't wait for a
+  // writer to create its ops.
+  absl::Mutex base_mu;
+  DeviceBufferRef base ABSL_GUARDED_BY(base_mu);
+};
+
+// Delegate responsibility for deleting the StorageSlot to the c10::DataPtr.
+// The StorageSlot* is used as both the "data" and "context" of the
 // c10::DataPtr; this mirrors the semantics of a std::unique_ptr.
-void DeleteDeviceBufferRef(void* ctx_ptr) {
-  DeviceBufferRef* const ref_ptr = static_cast<DeviceBufferRef*>(ctx_ptr);
-  if (ref_ptr) RemoveDataPtrAlias(*ref_ptr);
-  delete ref_ptr;
+void DeleteStorageSlot(void* ctx_ptr) {
+  delete static_cast<StorageSlot*>(ctx_ptr);
 }
 
-// Overwrites the referent of the data_ptr to be the new buffer_ref.
+StorageSlot& GetStorageSlot(const c10::DataPtr& data_ptr) {
+  StorageSlot* const slot = static_cast<StorageSlot*>(data_ptr.get());
+  ABSL_CHECK(slot)  // CRASH_OK
+      << "Tensor storage has a null StorageSlot* via c10::DataPtr::get(). "
+         "This is a TorchTPU bug.";
+  return *slot;
+}
+
+absl::StatusOr<StorageSlot* absl_nonnull> GetValidatedStorageSlot(
+    const at::Tensor& tensor) {
+  TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=checked by dispatcher/caller before
+                 // GetBufferImpl
+      tensor.defined(), error::kInvalidArgument)
+      << "tensor is undefined";
+
+  TT_RET_CHECK(tensor.device().type() == GetPrivateUse1DeviceType(),
+               error::kInvalidArgument)
+      << "expected tensor to be on " << GetPrivateUse1DeviceDebugName()
+      << ", got " << tensor.device();
+
+  TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=FakeTensor __torch_dispatch__
+                 // intercepts ops before reaching C++
+      tensor.storage().data_ptr(), error::kPythonNotImplementedError)
+      << "tensor is on the custom PrivateUse1 device. But its storage data_ptr "
+         "is null. This is usually caused by FakeTensor being run on TPU ops. "
+         "And it is not supported";
+
+  ABSL_CHECK(tensor.storage().allocator() == nullptr ||  // CRASH_OK
+             tensor.storage().allocator() == GetTpuAllocator())
+      << "If tensor storage is owning, it must be allocated by g_tpu_allocator";
+
+  return &GetStorageSlot(tensor.storage().data_ptr());
+}
+
+DeviceBufferRef ReadBase(StorageSlot& slot) {
+  absl::MutexLock lock(slot.base_mu);
+  return slot.base;
+}
+
+// Overwrites the referent of `slot` to be the new buffer_ref.
 //
-// This does *not* modify the ctx_ or deleter of the data_ptr. This is because
-// PyTorch will sometimes create "borrowing" DataPtrs, which share the data_
-// of another "owning" DataPtr, but where the deleter is a no-op for the
-// borrowing pointer and DeleteDeviceBufferRef for the owning pointer.
+// This does *not* modify the ctx_ or deleter of the owning DataPtr. This is
+// because PyTorch will sometimes create "borrowing" DataPtrs, which share the
+// data_ of another "owning" DataPtr, but where the deleter is a no-op for the
+// borrowing pointer and DeleteStorageSlot for the owning pointer.
 //
 // An in-place write (AssignBufferToAtTensor) on a "borrowing" DataPtr should
 // be reflected in the owning DataPtr and other borrowing DataPtrs as well;
 // this means that the address of the data_ must be unchanged, but needs to be
 // replaced with the SharedDeviceBufferList and list index of the new
 // buffer_ref so that it references the updated data.
-void OverwriteDataPtr(const c10::DataPtr& data_ptr,
-                      DeviceBufferRef&& buffer_ref) {
-  DeviceBufferRef* const old_ref_ptr =
-      static_cast<DeviceBufferRef*>(data_ptr.get());
-  ABSL_CHECK(old_ref_ptr)  // CRASH_OK
-      << "tensor storage has a null DeviceBufferRef* via c10::DataPtr::get()";
-  RemoveDataPtrAlias(*old_ref_ptr);
-  AddDataPtrAlias(buffer_ref);
-
-  *old_ref_ptr = std::move(buffer_ref);
+void OverwriteDataPtr(StorageSlot& slot, DeviceBufferRef buffer_ref)
+    ABSL_EXCLUSIVE_LOCKS_REQUIRED(slot.write_mu) {
+  {
+    absl::MutexLock lock(slot.base_mu);
+    AddDataPtrAlias(buffer_ref);
+    RemoveDataPtrAlias(slot.base);
+    // Swap so the replaced ref drops outside `base_mu`.
+    std::swap(slot.base, buffer_ref);
+  }
 }
 
 absl::StatusOr<std::optional<DeviceBufferRef>> GetBufferImpl(
@@ -206,7 +264,10 @@ absl::Status AssignBufferToAtTensor(DeviceBufferRef result_buf,
     return absl::OkStatus();
   }
 
-  TT_ASSIGN_OR_RETURN(DeviceBufferRef base_buffer_ref, GetBaseBuffer(tensor));
+  TT_ASSIGN_OR_RETURN(StorageSlot* const slot, GetValidatedStorageSlot(tensor));
+  // Held until the base buffer read here has been replaced.
+  absl::MutexLock write_lock(slot->write_mu);
+  DeviceBufferRef base_buffer_ref = ReadBase(*slot);
 
   // A full overwrite will replace every byte of the original base buffer, so
   // the base buffer can simply be dropped and doesn't need explicit donation.
@@ -256,7 +317,7 @@ absl::Status AssignBufferToAtTensor(DeviceBufferRef result_buf,
     // Overwrite the c10::DataPtr in storage to use the new DeviceBufferRef.
     // This ensures that all active views on this same contiguous base tensor
     // will be updated by the write.
-    OverwriteDataPtr(tensor.storage().data_ptr(), std::move(result_buf));
+    OverwriteDataPtr(*slot, std::move(result_buf));
   } else {
     TT_ASSIGN_OR_RETURN(DeviceBufferRef new_base_buffer_ref,
                         CreateInverseViewDeviceBufferRef(
@@ -267,8 +328,7 @@ absl::Status AssignBufferToAtTensor(DeviceBufferRef result_buf,
     // Overwrite the c10::DataPtr in storage to use the new DeviceBufferRef.
     // All reads that happened before the write will be unaffected, but reads
     // to all extant views will reflect the new value on later accesses.
-    OverwriteDataPtr(tensor.storage().data_ptr(),
-                     std::move(new_base_buffer_ref));
+    OverwriteDataPtr(*slot, std::move(new_base_buffer_ref));
   }
 
   // Bump the version counter for autograd in-place tracking and
@@ -329,9 +389,11 @@ absl::Status AssignBufferAsStorageBase(DeviceBufferRef new_base,
                << ToString(tensor.scalar_type()) << " and shape "
                << ToString(tensor.sizes());
 
+  TT_ASSIGN_OR_RETURN(StorageSlot* const slot, GetValidatedStorageSlot(tensor));
   // Overwrite the c10::DataPtr in storage to use the new DeviceBufferRef, so
   // that all views sharing the storage observe the write.
-  OverwriteDataPtr(tensor.storage().data_ptr(), std::move(new_base));
+  absl::MutexLock write_lock(slot->write_mu);
+  OverwriteDataPtr(*slot, std::move(new_base));
 
   // Bump the version to tell PyTorch how to handle functionalization
   tensor.unsafeGetTensorImpl()->bump_version();
@@ -339,28 +401,8 @@ absl::Status AssignBufferAsStorageBase(DeviceBufferRef new_base,
 }
 
 absl::StatusOr<DeviceBufferRef> GetBaseBuffer(const at::Tensor& tensor) {
-  TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=checked by dispatcher/caller before
-                 // GetBufferImpl
-      tensor.defined(), error::kInvalidArgument)
-      << "tensor is undefined";
-
-  TT_RET_CHECK(tensor.device().type() == GetPrivateUse1DeviceType(),
-               error::kInvalidArgument)
-      << "expected tensor to be on " << GetPrivateUse1DeviceDebugName()
-      << ", got " << tensor.device();
-
-  TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=FakeTensor __torch_dispatch__
-                 // intercepts ops before reaching C++
-      tensor.storage().data_ptr(), error::kPythonNotImplementedError)
-      << "tensor is on the custom PrivateUse1 device. But its storage data_ptr "
-         "is null. This is usually caused by FakeTensor being run on TPU ops. "
-         "And it is not supported";
-
-  ABSL_CHECK(tensor.storage().allocator() == nullptr ||  // CRASH_OK
-             tensor.storage().allocator() == GetTpuAllocator())
-      << "If tensor storage is owning, it must be allocated by g_tpu_allocator";
-
-  return GetBaseBuffer(tensor.storage());
+  TT_ASSIGN_OR_RETURN(StorageSlot* const slot, GetValidatedStorageSlot(tensor));
+  return ReadBase(*slot);
 }
 
 absl::StatusOr<DeviceBufferRef> GetBaseBuffer(const c10::Storage& storage) {
@@ -368,11 +410,7 @@ absl::StatusOr<DeviceBufferRef> GetBaseBuffer(const c10::Storage& storage) {
   // base" buffer--this is the shape of the original tensor that was used to
   // construct the tensor, and represents all of the data available to all
   // views that share the same Storage.
-  const DeviceBufferRef* base_buffer_ref =
-      static_cast<const DeviceBufferRef*>(storage.data_ptr().get());
-  ABSL_CHECK(base_buffer_ref)  // CRASH_OK
-      << "tensor storage has a null DeviceBufferRef* via c10::DataPtr::get()";
-  return *base_buffer_ref;
+  return ReadBase(GetStorageSlot(storage.data_ptr()));
 }
 
 absl::StatusOr<std::optional<DeviceBufferRef>> GetBufferWithoutCreatingView(
@@ -518,9 +556,7 @@ class TpuAllocator final : public c10::DeviceAllocator {
     TranslateTtErrorToC10Error(&TpuAllocator::CopyDataImpl);
   }
 
-  c10::DeleterFnPtr raw_deleter() const override {
-    return DeleteDeviceBufferRef;
-  }
+  c10::DeleterFnPtr raw_deleter() const override { return DeleteStorageSlot; }
 
   // `torch.accelerator.memory_stats()` and `reset_peak_memory_stats()` skip
   // the allocator until it's initialized, so that, like CUDA's, querying memory
@@ -656,10 +692,8 @@ GetFreeAndTotalMemory(const tsl::AllocatorStats& stats) {
 
 c10::DataPtr MakeDataPtr(DeviceBufferRef buffer_ref,
                          const c10::DeviceIndex device_idx) {
-  AddDataPtrAlias(buffer_ref);
-  auto* absl_nonnull const raw_ref_ptr =
-      new DeviceBufferRef(std::move(buffer_ref));
-  return c10::DataPtr(raw_ref_ptr, raw_ref_ptr, DeleteDeviceBufferRef,
+  auto* absl_nonnull const slot = new StorageSlot(std::move(buffer_ref));
+  return c10::DataPtr(slot, slot, DeleteStorageSlot,
                       c10::Device(GetPrivateUse1DeviceType(), device_idx));
 }
 
