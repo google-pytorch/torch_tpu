@@ -15,7 +15,7 @@ benchmarks {
 
   environment_configs {
     id: "tpu-v7"
-    runner_label: "linux-x86-tpu7x-224-4tpu"
+    runner_label: "linux-x86-tpu7x-56-1tpu"
     container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build:latest@sha256:b2c17f237085d2c4da3934d5b1a3e0c776e032a1e6720050d4fd64b99384e449"
     workload_action_inputs { key: "torch_index" value: "https://download.pytorch.org/whl/cpu" }
     workload_action_inputs { key: "torch_spec" value: "torch==2.14.0" }
@@ -78,7 +78,7 @@ benchmarks {
 
   environment_configs {
     id: "tpu-v7"
-    runner_label: "linux-x86-tpu7x-224-4tpu"
+    runner_label: "linux-x86-tpu7x-56-1tpu"
     container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build:latest@sha256:b2c17f237085d2c4da3934d5b1a3e0c776e032a1e6720050d4fd64b99384e449"
     workload_action_inputs { key: "torch_index" value: "https://download.pytorch.org/whl/cpu" }
     workload_action_inputs { key: "torch_spec" value: "torch==2.14.0" }
@@ -141,7 +141,7 @@ benchmarks {
 
   environment_configs {
     id: "tpu-v7"
-    runner_label: "linux-x86-tpu7x-224-4tpu"
+    runner_label: "linux-x86-tpu7x-56-1tpu"
     container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build:latest@sha256:b2c17f237085d2c4da3934d5b1a3e0c776e032a1e6720050d4fd64b99384e449"
     workload_action_inputs { key: "torch_index" value: "https://download.pytorch.org/whl/cpu" }
     workload_action_inputs { key: "torch_spec" value: "torch==2.14.0" }
@@ -204,7 +204,7 @@ benchmarks {
 
   environment_configs {
     id: "tpu-v7"
-    runner_label: "linux-x86-tpu7x-224-4tpu"
+    runner_label: "linux-x86-tpu7x-56-1tpu"
     container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build:latest@sha256:b2c17f237085d2c4da3934d5b1a3e0c776e032a1e6720050d4fd64b99384e449"
     workload_action_inputs { key: "torch_index" value: "https://download.pytorch.org/whl/cpu" }
     workload_action_inputs { key: "torch_spec" value: "torch==2.14.0" }
@@ -267,7 +267,7 @@ benchmarks {
 
   environment_configs {
     id: "tpu-v7"
-    runner_label: "linux-x86-tpu7x-224-4tpu"
+    runner_label: "linux-x86-tpu7x-56-1tpu"
     container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build:latest@sha256:b2c17f237085d2c4da3934d5b1a3e0c776e032a1e6720050d4fd64b99384e449"
     workload_action_inputs { key: "torch_index" value: "https://download.pytorch.org/whl/cpu" }
     workload_action_inputs { key: "torch_spec" value: "torch==2.14.0" }
@@ -330,7 +330,7 @@ benchmarks {
 
   environment_configs {
     id: "tpu-v7"
-    runner_label: "linux-x86-tpu7x-224-4tpu"
+    runner_label: "linux-x86-tpu7x-56-1tpu"
     container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build:latest@sha256:b2c17f237085d2c4da3934d5b1a3e0c776e032a1e6720050d4fd64b99384e449"
     workload_action_inputs { key: "torch_index" value: "https://download.pytorch.org/whl/cpu" }
     workload_action_inputs { key: "torch_spec" value: "torch==2.14.0" }
@@ -393,7 +393,7 @@ benchmarks {
 
   environment_configs {
     id: "tpu-v7"
-    runner_label: "linux-x86-tpu7x-224-4tpu"
+    runner_label: "linux-x86-tpu7x-56-1tpu"
     container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build:latest@sha256:b2c17f237085d2c4da3934d5b1a3e0c776e032a1e6720050d4fd64b99384e449"
     workload_action_inputs { key: "torch_index" value: "https://download.pytorch.org/whl/cpu" }
     workload_action_inputs { key: "torch_spec" value: "torch==2.14.0" }
@@ -456,7 +456,7 @@ benchmarks {
 
   environment_configs {
     id: "tpu-v7"
-    runner_label: "linux-x86-tpu7x-224-4tpu"
+    runner_label: "linux-x86-tpu7x-56-1tpu"
     container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build:latest@sha256:b2c17f237085d2c4da3934d5b1a3e0c776e032a1e6720050d4fd64b99384e449"
     workload_action_inputs { key: "torch_index" value: "https://download.pytorch.org/whl/cpu" }
     workload_action_inputs { key: "torch_spec" value: "torch==2.14.0" }
@@ -519,7 +519,7 @@ benchmarks {
 
   environment_configs {
     id: "tpu-v7"
-    runner_label: "linux-x86-tpu7x-224-4tpu"
+    runner_label: "linux-x86-tpu7x-56-1tpu"
     container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build:latest@sha256:b2c17f237085d2c4da3934d5b1a3e0c776e032a1e6720050d4fd64b99384e449"
     workload_action_inputs { key: "torch_index" value: "https://download.pytorch.org/whl/cpu" }
     workload_action_inputs { key: "torch_spec" value: "torch==2.14.0" }
@@ -582,7 +582,7 @@ benchmarks {
 
   environment_configs {
     id: "tpu-v7"
-    runner_label: "linux-x86-tpu7x-224-4tpu"
+    runner_label: "linux-x86-tpu7x-56-1tpu"
     container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build:latest@sha256:b2c17f237085d2c4da3934d5b1a3e0c776e032a1e6720050d4fd64b99384e449"
     workload_action_inputs { key: "torch_index" value: "https://download.pytorch.org/whl/cpu" }
     workload_action_inputs { key: "torch_spec" value: "torch==2.14.0" }
@@ -645,7 +645,7 @@ benchmarks {
 
   environment_configs {
     id: "tpu-v7"
-    runner_label: "linux-x86-tpu7x-224-4tpu"
+    runner_label: "linux-x86-tpu7x-56-1tpu"
     container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build:latest@sha256:b2c17f237085d2c4da3934d5b1a3e0c776e032a1e6720050d4fd64b99384e449"
     workload_action_inputs { key: "torch_index" value: "https://download.pytorch.org/whl/cpu" }
     workload_action_inputs { key: "torch_spec" value: "torch==2.14.0" }
@@ -708,7 +708,7 @@ benchmarks {
 
   environment_configs {
     id: "tpu-v7"
-    runner_label: "linux-x86-tpu7x-224-4tpu"
+    runner_label: "linux-x86-tpu7x-56-1tpu"
     container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build:latest@sha256:b2c17f237085d2c4da3934d5b1a3e0c776e032a1e6720050d4fd64b99384e449"
     workload_action_inputs { key: "torch_index" value: "https://download.pytorch.org/whl/cpu" }
     workload_action_inputs { key: "torch_spec" value: "torch==2.14.0" }
@@ -771,7 +771,7 @@ benchmarks {
 
   environment_configs {
     id: "tpu-v7"
-    runner_label: "linux-x86-tpu7x-224-4tpu"
+    runner_label: "linux-x86-tpu7x-56-1tpu"
     container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build:latest@sha256:b2c17f237085d2c4da3934d5b1a3e0c776e032a1e6720050d4fd64b99384e449"
     workload_action_inputs { key: "torch_index" value: "https://download.pytorch.org/whl/cpu" }
     workload_action_inputs { key: "torch_spec" value: "torch==2.14.0" }
@@ -834,7 +834,7 @@ benchmarks {
 
   environment_configs {
     id: "tpu-v7"
-    runner_label: "linux-x86-tpu7x-224-4tpu"
+    runner_label: "linux-x86-tpu7x-56-1tpu"
     container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build:latest@sha256:b2c17f237085d2c4da3934d5b1a3e0c776e032a1e6720050d4fd64b99384e449"
     workload_action_inputs { key: "torch_index" value: "https://download.pytorch.org/whl/cpu" }
     workload_action_inputs { key: "torch_spec" value: "torch==2.14.0" }
@@ -897,7 +897,7 @@ benchmarks {
 
   environment_configs {
     id: "tpu-v7"
-    runner_label: "linux-x86-tpu7x-224-4tpu"
+    runner_label: "linux-x86-tpu7x-56-1tpu"
     container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build:latest@sha256:b2c17f237085d2c4da3934d5b1a3e0c776e032a1e6720050d4fd64b99384e449"
     workload_action_inputs { key: "torch_index" value: "https://download.pytorch.org/whl/cpu" }
     workload_action_inputs { key: "torch_spec" value: "torch==2.14.0" }
@@ -960,7 +960,7 @@ benchmarks {
 
   environment_configs {
     id: "tpu-v7"
-    runner_label: "linux-x86-tpu7x-224-4tpu"
+    runner_label: "linux-x86-tpu7x-56-1tpu"
     container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build:latest@sha256:b2c17f237085d2c4da3934d5b1a3e0c776e032a1e6720050d4fd64b99384e449"
     workload_action_inputs { key: "torch_index" value: "https://download.pytorch.org/whl/cpu" }
     workload_action_inputs { key: "torch_spec" value: "torch==2.14.0" }
@@ -1023,7 +1023,7 @@ benchmarks {
 
   environment_configs {
     id: "tpu-v7"
-    runner_label: "linux-x86-tpu7x-224-4tpu"
+    runner_label: "linux-x86-tpu7x-56-1tpu"
     container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build:latest@sha256:b2c17f237085d2c4da3934d5b1a3e0c776e032a1e6720050d4fd64b99384e449"
     workload_action_inputs { key: "torch_index" value: "https://download.pytorch.org/whl/cpu" }
     workload_action_inputs { key: "torch_spec" value: "torch==2.14.0" }
@@ -1081,7 +1081,7 @@ benchmarks {
 
   environment_configs {
     id: "tpu-v7"
-    runner_label: "linux-x86-tpu7x-224-4tpu"
+    runner_label: "linux-x86-tpu7x-56-1tpu"
     container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build:latest@sha256:b2c17f237085d2c4da3934d5b1a3e0c776e032a1e6720050d4fd64b99384e449"
     workload_action_inputs { key: "torch_index" value: "https://download.pytorch.org/whl/cpu" }
     workload_action_inputs { key: "torch_spec" value: "torch==2.14.0" }
@@ -1139,7 +1139,7 @@ benchmarks {
 
   environment_configs {
     id: "tpu-v7"
-    runner_label: "linux-x86-tpu7x-224-4tpu"
+    runner_label: "linux-x86-tpu7x-56-1tpu"
     container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build:latest@sha256:b2c17f237085d2c4da3934d5b1a3e0c776e032a1e6720050d4fd64b99384e449"
     workload_action_inputs { key: "torch_index" value: "https://download.pytorch.org/whl/cpu" }
     workload_action_inputs { key: "torch_spec" value: "torch==2.14.0" }
@@ -1197,7 +1197,7 @@ benchmarks {
 
   environment_configs {
     id: "tpu-v7"
-    runner_label: "linux-x86-tpu7x-224-4tpu"
+    runner_label: "linux-x86-tpu7x-56-1tpu"
     container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build:latest@sha256:b2c17f237085d2c4da3934d5b1a3e0c776e032a1e6720050d4fd64b99384e449"
     workload_action_inputs { key: "torch_index" value: "https://download.pytorch.org/whl/cpu" }
     workload_action_inputs { key: "torch_spec" value: "torch==2.14.0" }
@@ -1255,7 +1255,7 @@ benchmarks {
 
   environment_configs {
     id: "tpu-v7"
-    runner_label: "linux-x86-tpu7x-224-4tpu"
+    runner_label: "linux-x86-tpu7x-56-1tpu"
     container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build:latest@sha256:b2c17f237085d2c4da3934d5b1a3e0c776e032a1e6720050d4fd64b99384e449"
     workload_action_inputs { key: "torch_index" value: "https://download.pytorch.org/whl/cpu" }
     workload_action_inputs { key: "torch_spec" value: "torch==2.14.0" }
@@ -1313,7 +1313,7 @@ benchmarks {
 
   environment_configs {
     id: "tpu-v7"
-    runner_label: "linux-x86-tpu7x-224-4tpu"
+    runner_label: "linux-x86-tpu7x-56-1tpu"
     container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build:latest@sha256:b2c17f237085d2c4da3934d5b1a3e0c776e032a1e6720050d4fd64b99384e449"
     workload_action_inputs { key: "torch_index" value: "https://download.pytorch.org/whl/cpu" }
     workload_action_inputs { key: "torch_spec" value: "torch==2.14.0" }
@@ -1371,7 +1371,7 @@ benchmarks {
 
   environment_configs {
     id: "tpu-v7"
-    runner_label: "linux-x86-tpu7x-224-4tpu"
+    runner_label: "linux-x86-tpu7x-56-1tpu"
     container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build:latest@sha256:b2c17f237085d2c4da3934d5b1a3e0c776e032a1e6720050d4fd64b99384e449"
     workload_action_inputs { key: "torch_index" value: "https://download.pytorch.org/whl/cpu" }
     workload_action_inputs { key: "torch_spec" value: "torch==2.14.0" }
@@ -1429,7 +1429,7 @@ benchmarks {
 
   environment_configs {
     id: "tpu-v7"
-    runner_label: "linux-x86-tpu7x-224-4tpu"
+    runner_label: "linux-x86-tpu7x-56-1tpu"
     container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build:latest@sha256:b2c17f237085d2c4da3934d5b1a3e0c776e032a1e6720050d4fd64b99384e449"
     workload_action_inputs { key: "torch_index" value: "https://download.pytorch.org/whl/cpu" }
     workload_action_inputs { key: "torch_spec" value: "torch==2.14.0" }
@@ -1543,7 +1543,7 @@ benchmarks {
 
   environment_configs {
     id: "tpu-v7"
-    runner_label: "linux-x86-tpu7x-224-4tpu"
+    runner_label: "linux-x86-tpu7x-56-1tpu"
     container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build:latest@sha256:b2c17f237085d2c4da3934d5b1a3e0c776e032a1e6720050d4fd64b99384e449"
     workload_action_inputs { key: "torch_index" value: "https://download.pytorch.org/whl/cpu" }
     workload_action_inputs { key: "torch_spec" value: "torch==2.14.0" }
