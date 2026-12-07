@@ -277,6 +277,23 @@ class EagerLikeFxInterpreter(torch.fx.Interpreter):
 
   def run_node(self, node) -> Any:
     """(Override) Run a single node in the FX graph, adding source locations."""
+    if node.op == "call_function":
+      target = node.target
+      if (
+          isinstance(target, torch._ops.HigherOrderOperator)  # pylint: disable=protected-access
+          and target.name() == "control_deps"
+      ):
+        args, _ = self.fetch_args_kwargs_from_env(node)
+        _, subgraph, *passthrough = args
+        return EagerLikeFxInterpreter(subgraph).run(*passthrough)
+      if (
+          isinstance(target, torch._ops.OpOverload)  # pylint: disable=protected-access
+          and target.namespace == "streams"
+      ) or (
+          isinstance(target, torch._ops.OpOverloadPacket)  # pylint: disable=protected-access
+          and target._qualified_op_name.startswith("streams::")  # pylint: disable=protected-access
+      ):
+        return None
 
     def dispatch_fx_node(node):
       return super(EagerLikeFxInterpreter, self).run_node(node)

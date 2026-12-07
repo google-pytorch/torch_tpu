@@ -16,14 +16,24 @@ import concurrent.futures
 import functools
 import math
 import operator
+import threading
 import time
+from unittest import mock
+import warnings
 
 from absl.testing import absltest
 from absl.testing import parameterized
 import torch
+from torch._dynamo import exc as dynamo_exc
+from torch._dynamo import graph_bytecode_inputs
+from torch_tpu._internal import compile as tpu_compile
 from torch_tpu._internal import dynamism
 from torch_tpu._internal import execution_mode
 from torch_tpu._internal import sync
+from torch_tpu._internal.compile import _backend as tpu_backend
+from torch_tpu._internal.compile import stream_boundary
+from torch_tpu._internal.export import export as export_lib
+from torch_tpu._internal.utils import annotations
 from torch_tpu._internal.utils import test_utils as utils
 from tests import oss_utils
 from tests import seed_test_utils
@@ -992,6 +1002,658 @@ class EventElapsedTimeTest(seed_test_utils.RepeatableTest):
         elapsed_ms, 0.0, (time.perf_counter() - host_start) * 1000
     )
     utils.assert_close(y.to('cpu'), torch.full((8, 8), 2.0))
+
+
+class TorchCompileStreamsTest(seed_test_utils.RepeatableTest):
+  """Stream switches, waits, events, and synchronizes inside torch.compile."""
+
+  def setUp(self):
+    super().setUp()
+    torch._dynamo.reset()
+
+  def _compile(self, fn, debugs=None, **extra_options):
+    options = {'serializable': False, **extra_options}
+    if debugs is not None:
+      options['debug_callback'] = debugs.append
+    return torch.compile(fn, backend='tpu', fullgraph=True, options=options)
+
+  def _chain(self, t: torch.Tensor, iters: int = 20) -> torch.Tensor:
+    y = t
+    for _ in range(iters):
+      y = y @ t
+    return y
+
+  def test_stream_switch_and_waits_fuse_into_one_program(self):
+    side = torch.tpu.Stream()
+    ambient = torch.accelerator.current_stream()
+
+    def step(x: torch.Tensor) -> torch.Tensor:
+      side.wait_stream(torch.accelerator.current_stream())
+      with torch.tpu.stream(side):
+        y = x + 1.0
+      torch.accelerator.current_stream().wait_stream(side)
+      return y * 2.0
+
+    debugs = []
+    x = torch.arange(16, dtype=torch.float32, device='tpu')
+    out = self._compile(step, debugs)(x)
+
+    utils.assert_close(out.cpu(), (x.cpu() + 1.0) * 2.0)
+    self.assertEqual(torch.accelerator.current_stream(), ambient)
+    self.assertLen(debugs, 1)
+    (split_exec,) = debugs[0].compiled_executables
+    self.assertLen(split_exec.compiled_executables, 1)
+
+  def test_stream_none_current_stream_and_synchronize_inside_compile(self):
+    def step(x: torch.Tensor) -> torch.Tensor:
+      cur = torch.tpu.current_stream()
+      cur0 = torch.tpu.current_stream(0)
+      with torch.tpu.stream(None):
+        y = x + 1.0
+      cur.wait_stream(cur0)
+      torch.tpu.synchronize(0)
+      return y * 2.0
+
+    x = torch.arange(16, dtype=torch.float32, device='tpu')
+    with mock.patch.object(
+        annotations, '_internal_apis_allowed_for_testing', True
+    ):
+      out = self._compile(step)(x)
+
+    self.assertTrue(sync.is_materialized(out))
+    utils.assert_close(out.cpu(), (x.cpu() + 1.0) * 2.0)
+
+  def test_event_recorded_and_awaited_inside_compile(self):
+    first, second = torch.tpu.Stream(), torch.tpu.Stream()
+    if utils.get_torch_version() < (2, 12):
+      # Argless `stream.record_event()` is traced only by PyTorch >= 2.12.
+      produced_event = torch.tpu.Event()
+
+      def record_on_first():
+        return first.record_event(produced_event)
+
+    else:
+
+      def record_on_first():
+        return first.record_event()
+
+    def step(x: torch.Tensor) -> torch.Tensor:
+      with torch.tpu.stream(first):
+        y = x + 1.0
+        produced = record_on_first()
+      second.wait_event(produced)
+      with torch.tpu.stream(second):
+        z = y * 2.0
+      torch.accelerator.current_stream().wait_stream(second)
+      return z
+
+    debugs = []
+    x = torch.arange(32, dtype=torch.float32, device='tpu')
+    out = self._compile(step, debugs)(x)
+
+    utils.assert_close(out.cpu(), (x.cpu() + 1.0) * 2.0)
+    self.assertLen(debugs, 1)
+    (split_exec,) = debugs[0].compiled_executables
+    self.assertLen(split_exec.compiled_executables, 1)
+
+  def test_event_wait_holds_compiled_work_until_external_work_finishes(self):
+    producer = torch.tpu.Stream()
+    gate = torch.tpu.Event()
+    big = torch.full((4096, 4096), 1 / 4096, device='tpu')
+    u = torch.arange(16, dtype=torch.float32, device='tpu')
+
+    def step(t: torch.Tensor) -> torch.Tensor:
+      gate.wait()
+      return t * 2.0 + 1.0
+
+    debugs = []
+    compiled = self._compile(step, debugs)
+    # First call compiles while `gate` is unrecorded (no-op wait).
+    utils.assert_close(compiled(u).cpu(), u.cpu() * 2.0 + 1.0)
+    torch.accelerator.synchronize()
+
+    with torch.tpu.stream(producer):
+      pending = self._chain(big)
+      gate.record(producer)
+    out = compiled(u)
+    done = torch.accelerator.current_stream().record_event()
+    gate_pending = not gate.query()
+    done.synchronize()
+
+    self.assertTrue(gate_pending)
+    self.assertTrue(gate.query())
+    self.assertTrue(sync.is_materialized(pending))
+    utils.assert_close(out.cpu(), u.cpu() * 2.0 + 1.0)
+    self.assertLen(debugs, 1)
+
+  def test_wait_stream_holds_compiled_work(self):
+    producer = torch.tpu.Stream()
+    big = torch.full((4096, 4096), 1 / 4096, device='tpu')
+    u = torch.arange(16, dtype=torch.float32, device='tpu')
+
+    def step(t: torch.Tensor) -> torch.Tensor:
+      torch.accelerator.current_stream().wait_stream(producer)
+      return t * 2.0 + 1.0
+
+    compiled = self._compile(step)
+    compiled(u).cpu()
+    torch.accelerator.synchronize()
+
+    with torch.tpu.stream(producer):
+      pending = self._chain(big)
+      ready = producer.record_event()
+    out = compiled(u)
+    done = torch.accelerator.current_stream().record_event()
+    ready_pending = not ready.query()
+    done.synchronize()
+
+    self.assertTrue(ready_pending)
+    self.assertTrue(ready.query())
+    self.assertTrue(sync.is_materialized(pending))
+    utils.assert_close(out.cpu(), u.cpu() * 2.0 + 1.0)
+
+  def test_compiled_call_on_side_stream_waits_for_event(self):
+    producer, consumer = torch.tpu.Stream(), torch.tpu.Stream()
+    big = torch.full((4096, 4096), 1 / 4096, device='tpu')
+    u = torch.ones(16, device='tpu')
+
+    def step(t: torch.Tensor, ready: torch.Event) -> torch.Tensor:
+      ready.wait()
+      return t + 1.0
+
+    compiled = self._compile(step)
+    with torch.tpu.stream(consumer):
+      compiled(u, producer.record_event())
+    torch.accelerator.synchronize()
+
+    with torch.tpu.stream(producer):
+      pending = self._chain(big)
+      ready = producer.record_event()
+    with torch.tpu.stream(consumer):
+      out = compiled(u, ready)
+    consumer.synchronize()
+
+    self.assertTrue(ready.query())
+    self.assertTrue(sync.is_materialized(pending))
+    utils.assert_close(out.cpu(), torch.full((16,), 2.0))
+
+  def test_same_stream_fifo_waits_for_prior_work_on_side_stream(self):
+    side = torch.tpu.Stream()
+    big = torch.full((4096, 4096), 1 / 4096, device='tpu')
+    u = torch.ones(16, device='tpu')
+
+    def step(t: torch.Tensor) -> torch.Tensor:
+      with torch.tpu.stream(side):
+        return t + 1.0
+
+    compiled = self._compile(step)
+    compiled(u).cpu()
+    torch.accelerator.synchronize()
+
+    with torch.tpu.stream(side):
+      pending = self._chain(big)
+      prior_done = side.record_event()
+    out = compiled(u)
+    done = torch.accelerator.current_stream().record_event()
+    prior_pending = not prior_done.query()
+    done.synchronize()
+
+    self.assertTrue(prior_pending)
+    self.assertTrue(prior_done.query())
+    self.assertTrue(sync.is_materialized(pending))
+    utils.assert_close(out.cpu(), torch.full((16,), 2.0))
+
+  def test_events_recorded_inside_compile_awaited_in_eager(self):
+    side, waiter = torch.tpu.Stream(), torch.tpu.Stream()
+    recorded = torch.tpu.Event()
+    x = torch.full((4096, 4096), 1 / 4096, device='tpu')
+
+    def step_with_existing_event(t: torch.Tensor) -> torch.Tensor:
+      with torch.tpu.stream(side):
+        y = self._chain(t)
+        recorded.record(side)
+      return y
+
+    compiled = self._compile(step_with_existing_event)
+    compiled(x)
+    torch.accelerator.synchronize()
+
+    out = compiled(x)
+    self.assertFalse(recorded.query())
+    waiter.wait_event(recorded)
+    waiter.synchronize()
+    self.assertTrue(sync.is_materialized(out))
+
+    if utils.get_torch_version() < (2, 12):
+      return
+
+    def step_with_returned_event(t: torch.Tensor):
+      with torch.tpu.stream(side):
+        y = self._chain(t)
+      return y, side.record_event()
+
+    compiled_returned = self._compile(step_with_returned_event)
+    compiled_returned(x)
+    torch.accelerator.synchronize()
+
+    out, returned = compiled_returned(x)
+    waiter.wait_event(returned)
+    waiter.synchronize()
+    self.assertTrue(sync.is_materialized(out))
+
+  def test_unrecorded_and_rerecorded_event_inside_compile(self):
+    producer = torch.tpu.Stream()
+    ev = torch.tpu.Event()
+    big = torch.full((4096, 4096), 1 / 4096, device='tpu')
+
+    def step(t: torch.Tensor) -> torch.Tensor:
+      ev.wait()
+      y = self._chain(t)
+      ev.record()
+      return y
+
+    compiled = self._compile(step)
+    # First call: `ev` starts unrecorded, then is recorded covering `y`.
+    out0 = compiled(big)
+    ev.synchronize()
+    self.assertTrue(sync.is_materialized(out0))
+
+    # Second call: waits on prior eager `ev` on `producer`, then re-records it.
+    with torch.tpu.stream(producer):
+      pending = self._chain(big)
+      ev.record(producer)
+    out1 = compiled(big)
+    self.assertFalse(ev.query())
+    ev.synchronize()
+    self.assertTrue(sync.is_materialized(pending))
+    self.assertTrue(sync.is_materialized(out1))
+
+  def test_reused_streams_and_events_do_not_recompile_or_capture_stale_event(
+      self,
+  ):
+    debugs = []
+
+    def step(x, transfer, ready, done):
+      main = torch.accelerator.current_stream()
+      ready.record(main)
+      with torch.tpu.stream(transfer):
+        ready.wait(transfer)
+        y = self._chain(x, 8)
+        done.record(transfer)
+      done.wait(main)
+      main.wait_stream(transfer)
+      return y
+
+    compiled = self._compile(step, debugs)
+    x = torch.full((2048, 2048), 1 / 2048, device='tpu')
+    compiled(x, torch.tpu.Stream(), torch.tpu.Event(), torch.tpu.Event())
+    torch.accelerator.synchronize()
+
+    seen_done = []
+    for _ in range(3):
+      transfer = torch.tpu.Stream()
+      ready, done = torch.tpu.Event(), torch.tpu.Event()
+      ready.record()
+      out = compiled(x, transfer, ready, done)
+      done.synchronize()
+      self.assertTrue(done.query())
+      self.assertTrue(sync.is_materialized(out))
+      seen_done.append(done)
+
+    self.assertLen(debugs, 1)
+    self.assertLen({id(e) for e in seen_done}, 3)
+
+  def test_stream_used_inside_is_busy_until_program_is_done(self):
+    side = torch.tpu.Stream()
+    x = torch.full((4096, 4096), 1 / 4096, device='tpu')
+
+    def step(t: torch.Tensor) -> torch.Tensor:
+      with torch.tpu.stream(side):
+        return self._chain(t)
+
+    compiled = self._compile(step)
+    compiled(x)
+    torch.accelerator.synchronize()
+
+    out = compiled(x)
+    busy = not side.record_event().query()
+    side.synchronize()
+
+    self.assertTrue(busy)
+    self.assertTrue(sync.is_materialized(out))
+
+  @parameterized.named_parameters(
+      ('pytorch_passes_streams', True),
+      ('fallback_latest_streams', False),
+  )
+  def test_backward_of_ops_on_side_stream_keeps_stream_busy(
+      self, backward_sees_forward_streams: bool
+  ):
+    if (
+        backward_sees_forward_streams
+        and not stream_boundary.BACKWARD_SEES_FORWARD_STREAMS
+    ):
+      self.skipTest('Requires PyTorch >= 2.14 external object snapshot')
+    side = torch.tpu.Stream()
+    x = torch.full((4096, 4096), 1 / 4096, device='tpu')
+
+    def step(w: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
+      with torch.tpu.stream(side):
+        h = self._chain(w * t, 8)
+      return h.sum()
+
+    w_eager = torch.ones((64, 64), device='tpu', requires_grad=True)
+    x_small = torch.arange(64 * 64, dtype=torch.float32, device='tpu').reshape(
+        64, 64
+    )
+    step(w_eager, x_small).backward()
+    w_comp = torch.ones((64, 64), device='tpu', requires_grad=True)
+    self._compile(step)(w_comp, x_small).backward()
+    utils.assert_close(w_comp.grad.cpu(), w_eager.grad.cpu())
+
+    torch._dynamo.reset()
+    w = torch.ones((4096, 4096), device='tpu', requires_grad=True)
+    with mock.patch.object(
+        stream_boundary,
+        'BACKWARD_SEES_FORWARD_STREAMS',
+        backward_sees_forward_streams,
+    ):
+      loss = self._compile(step)(w, x)
+      torch.accelerator.synchronize()
+      # Another compiled call runs between forward and backward.
+      self._compile(lambda t: t + 1.0)(torch.ones(4, device='tpu'))
+
+      loss.backward()
+      busy = not side.record_event().query()
+      side.synchronize()
+
+    self.assertTrue(busy)
+    self.assertTrue(sync.is_materialized(w.grad))
+
+  def test_synchronize_inside_waits_for_earlier_and_own_work(self):
+    size = 4096 * 4096
+    src = torch.full((size,), 5.0, device='tpu', dtype=torch.float32)
+    dst = torch.zeros(size, device='cpu', pin_memory=True)
+
+    def step(x: torch.Tensor) -> torch.Tensor:
+      y = x + 1.0
+      torch.accelerator.synchronize()
+      return y * 2.0
+
+    debugs = []
+    compiled = self._compile(step, debugs)
+    x = torch.ones(16, device='tpu')
+    compiled(x)
+    torch.accelerator.synchronize()
+
+    dst.copy_(src, non_blocking=True)
+    out = compiled(x)
+
+    self.assertEqual(dst[-1].item(), 5.0)
+    self.assertTrue(sync.is_materialized(out))
+    (split_exec,) = debugs[0].compiled_executables
+    self.assertLen(split_exec.compiled_executables, 1)
+
+  def test_stream_and_event_synchronize_inside_cover_program(self):
+    side = torch.tpu.Stream()
+    done = torch.tpu.Event()
+    x = torch.full((4096, 4096), 1 / 4096, device='tpu')
+
+    def stream_sync(t: torch.Tensor) -> torch.Tensor:
+      with torch.tpu.stream(side):
+        y = self._chain(t)
+      side.synchronize()
+      return y
+
+    def event_sync(t: torch.Tensor) -> torch.Tensor:
+      with torch.tpu.stream(side):
+        y = self._chain(t)
+        done.record(side)
+      done.synchronize()
+      return y
+
+    for step in (stream_sync, event_sync):
+      with self.subTest(step=step.__name__):
+        torch._dynamo.reset()
+        compiled = self._compile(step)
+        compiled(x)
+        torch.accelerator.synchronize()
+
+        out = compiled(x)
+        idle = torch.accelerator.current_stream().record_event().query()
+
+        self.assertTrue(idle)
+        self.assertTrue(sync.is_materialized(out))
+
+  def test_timing_events_bracket_compiled_program(self):
+    start = torch.tpu.Event(enable_timing=True)
+    end = torch.tpu.Event(enable_timing=True)
+    x = torch.full((4096, 4096), 1 / 4096, device='tpu')
+
+    def step(t: torch.Tensor) -> torch.Tensor:
+      start.record()
+      y = self._chain(t)
+      end.record()
+      return y
+
+    compiled = self._compile(step)
+    compiled(x)
+    torch.accelerator.synchronize()
+
+    out = compiled(x)
+    start.synchronize()
+    self.assertFalse(sync.is_materialized(out))
+    end.synchronize()
+    self.assertTrue(sync.is_materialized(out))
+    self.assertGreater(start.elapsed_time(end), 0.0)
+
+  def test_async_compile_exports_after_another_frame_is_traced(self):
+    side = torch.tpu.Stream()
+
+    def step(x: torch.Tensor) -> torch.Tensor:
+      with torch.tpu.stream(side):
+        y = x + 1.0
+      torch.accelerator.current_stream().wait_stream(side)
+      return y * 2.0
+
+    x = torch.arange(8, dtype=torch.float32, device='tpu')
+    compiled = torch.compile(
+        step, backend='tpu', fullgraph=True, options={'async_compile': True}
+    )
+    other = torch.compile(lambda t: t * 3.0, backend='eager')
+    # Hold the export lock: the worker exports only after `other` is traced.
+    with export_lib._fx_to_mlir_lock:
+      with self.assertRaises(  # ASSERT_RAISES_OK=async compile warm-up signal
+          tpu_compile.AsyncCompilationSubmitted
+      ) as submitted:
+        compiled(x)
+      other(x)
+    tpu_compile.resolve_compilations([submitted.exception])
+
+    utils.assert_close(compiled(x).cpu(), (x.cpu() + 1.0) * 2.0)
+
+  def test_dynamic_shapes_with_streams_are_guard_free(self):
+    side = torch.tpu.Stream()
+    ev = torch.tpu.Event()
+    guard_deltas: list[int] = []
+    orig_collect = stream_boundary.collect_stream_boundary
+    orig_unwrap = stream_boundary.unwrap_stream_control_deps
+
+    def _active_shape_env():
+      ctx = torch._guards.TracingContext.try_get()
+      if ctx is not None and ctx.fake_mode is not None:
+        return ctx.fake_mode.shape_env
+      return None
+
+    def checked_collect(graph):
+      shape_env = _active_shape_env()
+      before = len(shape_env.guards) if shape_env is not None else 0
+      res = orig_collect(graph)
+      after = len(shape_env.guards) if shape_env is not None else 0
+      guard_deltas.append(after - before)
+      return res
+
+    def checked_unwrap(gm, *, keep_cpu=False):
+      shape_env = _active_shape_env()
+      before = len(shape_env.guards) if shape_env is not None else 0
+      orig_unwrap(gm, keep_cpu=keep_cpu)
+      after = len(shape_env.guards) if shape_env is not None else 0
+      guard_deltas.append(after - before)
+
+    def step(x: torch.Tensor) -> torch.Tensor:
+      ev.wait()
+      with torch.tpu.stream(side):
+        y = x * 2.0 + 1.0
+        ev.record(side)
+      return y
+
+    debugs = []
+    compiled = self._compile(step, debugs)
+    x1 = torch.arange(16, dtype=torch.float32, device='tpu').reshape(4, 4)
+    torch._dynamo.mark_dynamic(x1, 0, min=2, max=16)
+    with (
+        mock.patch.object(
+            stream_boundary, 'collect_stream_boundary', checked_collect
+        ),
+        mock.patch.object(
+            stream_boundary, 'unwrap_stream_control_deps', checked_unwrap
+        ),
+    ):
+      out1 = compiled(x1)
+      x2 = torch.arange(32, dtype=torch.float32, device='tpu').reshape(8, 4)
+      out2 = compiled(x2)
+
+    ev.synchronize()
+    utils.assert_close(out1.cpu(), x1.cpu() * 2.0 + 1.0)
+    utils.assert_close(out2.cpu(), x2.cpu() * 2.0 + 1.0)
+    self.assertLen(debugs, 1)
+    self.assertNotEmpty(guard_deltas)
+    self.assertTrue(all(delta == 0 for delta in guard_deltas), guard_deltas)
+
+  @oss_utils.skip_in_oss(
+      'OSS libtpu version not high enough to support pinning'
+  )
+  def test_pinned_stream_compiles_and_warns_once(self):
+    pinned = torch.tpu.Stream(pinned='sparse')
+
+    def step(x: torch.Tensor) -> torch.Tensor:
+      with torch.tpu.stream(pinned):
+        return x + 1.0
+
+    compiled = self._compile(step)
+    x = torch.arange(16, dtype=torch.float32, device='tpu')
+    with (
+        mock.patch.object(
+            stream_boundary, '_warned_pinned_stream_in_compile', False
+        ),
+        warnings.catch_warnings(record=True) as caught,
+    ):
+      warnings.simplefilter('always')
+      out1 = compiled(x)
+      out2 = compiled(x)
+
+    utils.assert_close(out1.cpu(), x.cpu() + 1.0)
+    utils.assert_close(out2.cpu(), x.cpu() + 1.0)
+    pinning_warnings = [
+        w for w in caught if 'Core pinning on a TPU stream' in str(w.message)
+    ]
+    self.assertLen(pinning_warnings, 1)
+
+  def test_legacy_pytorch_graph_collection_and_stripping(self):
+    # PyTorch < 2.12 traces stream methods as method calls on indexed objects.
+    side, other = torch.tpu.Stream(), torch.tpu.Stream()
+    outside, inside = torch.tpu.Event(), torch.tpu.Event()
+    graph_bytecode_inputs.store_user_object_weakrefs(
+        side, outside, other, inside
+    )
+    fetch = graph_bytecode_inputs.get_external_object_by_index
+    graph = torch.fx.Graph()
+    x = graph.placeholder('x')
+    side_node = graph.call_function(fetch, (0,))
+    outside_node = graph.call_function(fetch, (1,))
+    other_node = graph.call_function(fetch, (2,))
+    inside_node = graph.call_function(fetch, (3,))
+    graph.call_method('wait_event', (side_node, outside_node))
+    graph.call_method('wait_stream', (side_node, other_node))
+    y = graph.call_function(torch.add, (x, 1))
+    y.meta['custom'] = {'stream': 0}
+    rec = graph.call_method('record_event', (side_node, inside_node))
+    graph.call_method('wait_event', (other_node, rec))
+    graph.call_method('synchronize', (rec,))
+    graph.call_method('synchronize', (side_node,))
+    graph.call_function(torch.accelerator.synchronize, ())
+    graph.output((y,))
+    gm = torch.fx.GraphModule(torch.nn.Module(), graph)
+    orig_node_count = len(gm.graph.nodes)
+
+    boundary = stream_boundary.collect_stream_boundary(gm.graph)
+    self.assertIsNotNone(boundary)
+    self.assertEqual(boundary.awaited_events, (1,))
+    self.assertEqual(boundary.awaited_streams, (2, 0))
+    self.assertEqual(boundary.streams, (0, 2))
+    self.assertEmpty(boundary.before)
+    self.assertEqual(
+        boundary.after,
+        (
+            ('record', (3, 0)),
+            ('synchronize', (3,)),
+            ('synchronize', (0,)),
+            ('synchronize_device', ()),
+        ),
+    )
+
+    stripped = stream_boundary.strip_legacy_stream_calls(gm)
+    # Original graph is untouched; stripped graph compiles through TpuBackend
+    # under FX trace mode without calling live stream/event hooks.
+    self.assertLen(gm.graph.nodes, orig_node_count)
+    self.assertFalse(any(n.op == 'call_method' for n in stripped.graph.nodes))
+    t = torch.ones(8, device='tpu')
+    compiled = tpu_backend.TpuBackend()(
+        gm, [t], options={'serializable': False}
+    )
+    (out,) = compiled(t)
+    utils.assert_close(out.cpu(), torch.full((8,), 2.0))
+    self.assertTrue(inside.query())
+
+    big = torch.full((4096, 4096), 1 / 4096, device='tpu')
+    work = []
+    boundary.run(lambda: work.append(self._chain(big)))
+    self.assertTrue(sync.is_materialized(work[0]))
+    self.assertTrue(inside.query())
+
+  def test_legacy_pytorch_argless_record_event_skips_frame(self):
+    side = torch.tpu.Stream()
+    graph_bytecode_inputs.store_user_object_weakrefs(side)
+    graph = torch.fx.Graph()
+    x = graph.placeholder('x')
+    side_node = graph.call_function(
+        graph_bytecode_inputs.get_external_object_by_index, (0,)
+    )
+    graph.call_method('record_event', (side_node,))
+    graph.output(x)
+
+    with self.assertRaises(dynamo_exc.SkipFrame):  # ASSERT_RAISES_OK=type only
+      stream_boundary.collect_stream_boundary(graph)
+
+  def test_stream_context_restores_per_thread(self):
+    shared = torch.tpu.Stream()
+    entered = threading.Barrier(2)
+    restored = {}
+
+    def worker(name: str) -> None:
+      own = torch.tpu.Stream()
+      torch.accelerator.set_stream(own)
+      with torch.tpu.stream(shared):
+        entered.wait(timeout=30)
+      restored[name] = torch.accelerator.current_stream() == own
+
+    threads = [threading.Thread(target=worker, args=(n,)) for n in 'ab']
+    for t in threads:
+      t.start()
+    for t in threads:
+      t.join()
+
+    self.assertEqual(restored, {'a': True, 'b': True})
 
 
 if __name__ == '__main__':

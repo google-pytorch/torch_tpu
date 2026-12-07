@@ -255,9 +255,6 @@ class StreamIntegrationTest(seed_test_utils.RepeatableTest):
 
     utils.assert_close(out.cpu(), pinned_batch * 2 + 1)
 
-  @absltest.expectedFailureIf(
-      _IS_TPU, 'Dynamo cannot trace a torch.tpu.stream() switch'
-  )
   def test_stream_switch_inside_torch_compile(self):
     """A stream switch and waits inside a compiled function keep working."""
     side = _BACKEND.Stream()

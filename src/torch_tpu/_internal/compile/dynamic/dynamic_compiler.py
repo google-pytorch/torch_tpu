@@ -26,6 +26,7 @@ from torch._inductor.utils import InputType
 from torch._logging import LazyString
 from torch.fx.passes.graph_transform_observer import GraphTransformObserver
 from torch_tpu._internal.compile import compiler
+from torch_tpu._internal.compile import stream_boundary
 from torch_tpu._internal.compile import tpu_torch_compile
 from torch_tpu._internal.compile.dynamic import dynamic_executable
 from torch_tpu._internal.compile.dynamic import output_sym_shape
@@ -324,6 +325,10 @@ class DynamicCompiler(compiler.Compiler):
         "[DynamicTpuBackend] Example inputs: %s",
         example_inputs,
     )
+
+    GraphTransformObserver(
+        graph_module, "unwrap_stream_control_deps"
+    ).apply_gm_pass(stream_boundary.unwrap_stream_control_deps)
 
     # Pre-pass on FX graph and example inputs.
     # Handles view decomposition and constant SymInt conversion.

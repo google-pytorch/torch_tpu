@@ -38,6 +38,7 @@ torch_tpu_py_library(
     srcs = ["compiler.py"],
     deps = [
         ":debug",
+        ":stream_boundary",
         ":torch_tpu_compiled_executable",
         ":tpu_torch_compile",
         "//shims/torch:pytorch",
@@ -165,6 +166,7 @@ torch_tpu_py_library(
         ":compiler",
         ":debug",
         ":split_compiler",
+        ":stream_boundary",
         "//shims/absl_py/logging",
         "//shims/torch:pytorch",
         "//src/torch_tpu/_internal/benchmarks:xprof_adapter",
@@ -278,6 +280,17 @@ pybind_extension(
 torch_tpu_py_library(
     name = "debug",
     srcs = ["debug.py"],
+)
+
+torch_tpu_py_library(
+    name = "stream_boundary",
+    srcs = ["stream_boundary.py"],
+    deps = [
+        "//shims/torch:pytorch",
+        "//src/torch_tpu/_internal:warnings",
+        "//src/torch_tpu/_internal/utils",
+        "//src/torch_tpu/_internal/utils:tt_warnings",
+    ],
 )
 
 torch_tpu_package_end()

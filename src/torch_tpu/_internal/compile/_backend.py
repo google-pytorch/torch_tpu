@@ -42,6 +42,7 @@ import re
 import threading
 import time
 from typing import Any, TypeAlias, cast
+import weakref
 
 from absl import logging
 import torch
@@ -63,6 +64,7 @@ from torch.utils import _pytree
 from torch_tpu._internal import execution_mode
 from torch_tpu._internal.compile import compiler
 from torch_tpu._internal.compile import split_compiler
+from torch_tpu._internal.compile import stream_boundary
 from torch_tpu._internal.compile.debug import TpuCompileDebug
 from torch_tpu._internal.compile.dynamic import dynamic_compiler
 from torch_tpu._internal.distributed import device_mesh
@@ -229,6 +231,10 @@ def min_cut_rematerialization_partition(
     static_lifetime_input_indices: list[int] | None = None,
 ) -> tuple[torch.fx.GraphModule, torch.fx.GraphModule]:
   """Wraps PyTorch's `min_cut_rematerialization_partition` for TorchTPU."""
+  # Strip TPU stream sync `control_deps` before view boundary propagation,
+  # min-cut, and backward reordering so cross-layer stream sync chains neither
+  # hide checkpoint boundary views nor pull all remat ops to the front.
+  stream_boundary.unwrap_stream_control_deps(joint_module, keep_cpu=True)
   _propagate_must_save_through_views(joint_module)
   return _functorch_partitioners.min_cut_rematerialization_partition(
       joint_module,
@@ -1071,6 +1077,10 @@ class TpuBackend:
 
     _log_gm_and_inputs("__call__", "Pre", graph_module, example_inputs)
     _guard_input_storage_offsets(graph_module)
+    boundary = stream_boundary.collect_stream_boundary(graph_module.graph)
+    # Streams of the latest forward call, used on PyTorch < 2.14 where backward
+    # does not receive the forward call's external stream objects.
+    latest_streams: dict[int, weakref.ReferenceType[Any]] = {}
     precision_getter = _lowering_precision_getter(async_compile, example_inputs)
     _guard_matmul_precision(precision_getter)
     input_layouts = {}
@@ -1081,8 +1091,8 @@ class TpuBackend:
       input_layouts.update(layouts)
       if layouts:
         input_indices.append(i)
-    if input_layouts:
-      # AOTAutogradCache keys don't include device layouts.
+    if input_layouts or boundary is not None:
+      # AOTAutogradCache does not preserve device layouts or stream boundaries.
       serializable = False
 
     custom_module_name = name or _infer_default_base_name(graph_module)
@@ -1093,6 +1103,11 @@ class TpuBackend:
           graph_module.print_readable(print_output=False)
       )
 
+    aot_graph_module = (
+        stream_boundary.strip_legacy_stream_calls(graph_module)
+        if boundary is not None
+        else graph_module
+    )
     compiler_instance = make_backend_compiler(
         example_inputs,
         async_compile=async_compile,
@@ -1100,7 +1115,7 @@ class TpuBackend:
         num_dynamic_buckets=num_dynamic_buckets,
         bucket_size=bucket_size,
     )
-    compiler_instance.execute_pre_grad_passes(graph_module)
+    compiler_instance.execute_pre_grad_passes(aot_graph_module)
 
     compiled_artifacts: list[compiler.CompiledArtifact] = []
 
@@ -1128,7 +1143,13 @@ class TpuBackend:
           input_layouts,
       )
 
-    bw_compiler = functools.partial(
+    def _resolve_backward_stream(index: int) -> Any:
+      if stream_boundary.BACKWARD_SEES_FORWARD_STREAMS:
+        return stream_boundary.get_stream_object(index)
+      ref = latest_streams.get(index)
+      return ref() if ref is not None else None
+
+    base_bw_compiler = functools.partial(
         self._compile_graph_module,
         compiler_instance,
         False,
@@ -1138,6 +1159,15 @@ class TpuBackend:
         input_layouts,
     )
 
+    def bw_compiler(
+        bw_graph_module: torch.fx.GraphModule,
+        bw_example_inputs: Sequence[torch.Tensor],
+    ) -> Callable[..., Any]:
+      executable = base_bw_compiler(bw_graph_module, bw_example_inputs)
+      return stream_boundary.wrap_backward_stream_boundary(
+          bw_graph_module, executable, _resolve_backward_stream
+      )
+
     save_context = (
         _cache_saves_manager.async_aot_cache_saves()
         if async_compile
@@ -1146,7 +1176,7 @@ class TpuBackend:
     with (
         _matmul_precision_cache_key_tag(precision_getter),
         _serialization_context(
-            graph_module, example_inputs, serializable
+            aot_graph_module, example_inputs, serializable
         ) as captured_entry,
     ):
       with save_context:
@@ -1159,7 +1189,20 @@ class TpuBackend:
               partition_fn=min_cut_rematerialization_partition,
               decompositions=_TPU_DECOMPOSITIONS,  # pyrefly: ignore[bad-argument-type]
               keep_inference_input_mutations=False,
-          )(graph_module, example_inputs)
+          )(aot_graph_module, example_inputs)
+
+      if boundary is not None:
+        program = result
+
+        def run_with_boundary(*args: Any, **kwargs: Any) -> Any:
+          if not stream_boundary.BACKWARD_SEES_FORWARD_STREAMS:
+            for index in boundary.streams:
+              obj = stream_boundary.get_stream_object(index)
+              if obj is not None:
+                latest_streams[index] = weakref.ref(obj)
+          return boundary.run(program, *args, **kwargs)
+
+        result = run_with_boundary
 
       if input_indices:
         # An input can lose its layout after compilation, e.g. copy_() from a

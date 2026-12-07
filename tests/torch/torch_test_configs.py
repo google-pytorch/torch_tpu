@@ -194,13 +194,9 @@ TEST_EXCLUSIONS: Final[_TestExclusions] = {
     },
     "dynamo/test_streams": {
         "TestStreams": [
-            "test_event_record_wait_on_default_stream",
-            "test_event_synchronize_control_deps_e2e",
             "test_event_synchronize_inductor_lowering",
             "test_inductor_lowering",
-            "test_nested_compile_in_backend_preserves_user_objects",
             "test_record_stream_inductor_output_code",
-            "test_synchronize_explicit_none_matches_no_arg",
         ],
     },
     "export/test_experimental": {

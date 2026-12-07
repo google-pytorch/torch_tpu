@@ -40,6 +40,7 @@ from torch.fx.passes import graph_transform_observer
 from torch.utils import _pytree
 from torch_tpu._internal import env
 from torch_tpu._internal import export as torch_tpu_export
+from torch_tpu._internal.compile import stream_boundary
 from torch_tpu._internal.compile import tpu_torch_compile
 from torch_tpu._internal.compile.debug import TpuCompileDebug
 from torch_tpu._internal.compile.fx_passes import detect_causal_mask
@@ -570,6 +571,9 @@ class StaticCompiler(Compiler):
       `async_compiled=True`, otherwise `AsyncCompiledArtifact`), which can be
       called to execute the compiled graph on TPU.
     """  # fmt: skip
+    graph_transform_observer.GraphTransformObserver(
+        graph_module, "unwrap_stream_control_deps"
+    ).apply_gm_pass(stream_boundary.unwrap_stream_control_deps)
     # Decompose auto functionalized ops, we need to explicitly do this because
     # the default behaviour inserts flatten and unflatten ops at the boundaries
     # which then blocks buffer donation.
