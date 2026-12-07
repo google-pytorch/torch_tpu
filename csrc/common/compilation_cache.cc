@@ -573,9 +573,10 @@ CompilationCache::GetOrCreateUnboundedDynamicCacheEntry(
   if (input_is_bounded_dynamic || output_is_bounded_dynamic) {
     return std::nullopt;
   }
-  const UnboundedDynamicKernel* dynamic_kernel =
-      UnboundedDynamicKernelRegistry::GetInstance().FindUnboundedDynamicKernel(
-          key.graph_key().extentless_key(), input_shapes, output_shapes);
+  const LegacyUnboundedDynamicKernel* dynamic_kernel =
+      LegacyUnboundedDynamicKernelRegistry::GetInstance()
+          .FindUnboundedDynamicKernel(key.graph_key().extentless_key(),
+                                      input_shapes, output_shapes);
   if (dynamic_kernel == nullptr) {
     return std::nullopt;
   }

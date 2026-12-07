@@ -263,12 +263,12 @@ ExtentlessKey SortCacheKey(std::optional<bool> stable_opt, int64_t dim,
 
 }  // namespace
 
-UnboundedDynamicKernelRegistration GetSortUnboundedDynamicKernel() {
+LegacyUnboundedDynamicKernelRegistration GetSortUnboundedDynamicKernel() {
   const ExtentlessKey stable_key =
       SortCacheKey(/*stable_opt=*/true, /*dim=*/-1, /*descending=*/false);
   const ExtentlessKey unstable_key =
       SortCacheKey(/*stable_opt=*/false, /*dim=*/-1, /*descending=*/false);
-  UnboundedDynamicKernel kernel = {
+  LegacyUnboundedDynamicKernel kernel = {
       .build = BuildSortExecutable,
       .metadata = MakeSortMetadata(),
       // Keyed like stable sorts were when they had a kernel of their

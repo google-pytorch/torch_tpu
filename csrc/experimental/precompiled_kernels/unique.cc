@@ -141,11 +141,10 @@ class RunStarts {
     kiln::PipelineOperand in_op = {
         .hbm = x_,
         .block_shape = {kCompactionWindow},
-        .region =
-            [this](Scalar window) {
-              const TileWindow w = WideWindow(window);
-              return kiln::BlockRegion{.offsets = {w.base}, .sizes = {w.n_pad}};
-            },
+        .region = [this](Scalar window) {
+          const TileWindow w = WideWindow(window);
+          return kiln::BlockRegion{.offsets = {w.base}, .sizes = {w.n_pad}};
+        },
     };
     kiln::EmitPipeline(
         0, windows, {std::move(in_op)}, /*outputs=*/{},
@@ -437,40 +436,39 @@ UnboundedDynamicExecutionMetadata MakeUniqueMetadata(
 
 template <mlir::ElementType kDtype, UniqueOutput kOutputType,
           int64_t kInputTileMinor>
-UnboundedDynamicKernelRegistration GetUniqueKernel(const UniqueKernelId id) {
+LegacyUnboundedDynamicKernelRegistration GetUniqueKernel(
+    const UniqueKernelId id) {
   const bool counts = kOutputType == UniqueOutput::kCounts;
   return {
-      .kernel =
-          UnboundedDynamicKernel{
-              .build =
-                  BuildUniqueExecutableFn<kDtype, kOutputType, kInputTileMinor>,
-              .metadata = MakeUniqueMetadata(
-                  kDtype, kOutputType, kInputTileMinor,
-                  [](absl::Span<const Shape> input_shapes,
-                     absl::Span<const Shape> output_shapes) {
-                    return IsCompatible(ConvertTo<xla::PrimitiveType>(kDtype),
-                                        kInputTileMinor, input_shapes,
-                                        output_shapes);
-                  }),
-              .key = MakeUnboundedDynamicKernelCacheKey(
-                  UnaryOpExtentlessKey(
-                      counts ? OpName::kUniqueCountsFromSorted
-                             : OpName::kUniqueValuesFromSorted,
-                      /*in_rank=*/1, kDtype, /*out_rank=*/1,
-                      counts ? mlir::ElementType::I64 : kDtype),
-                  static_cast<int>(id)),
-              .enabled_by_default = true,
-          },
+      .kernel = LegacyUnboundedDynamicKernel{
+          .build =
+              BuildUniqueExecutableFn<kDtype, kOutputType, kInputTileMinor>,
+          .metadata = MakeUniqueMetadata(
+              kDtype, kOutputType, kInputTileMinor,
+              [](absl::Span<const Shape> input_shapes,
+                 absl::Span<const Shape> output_shapes) {
+                return IsCompatible(ConvertTo<xla::PrimitiveType>(kDtype),
+                                    kInputTileMinor, input_shapes,
+                                    output_shapes);
+              }),
+          .key = MakeUnboundedDynamicKernelCacheKey(
+              UnaryOpExtentlessKey(counts ? OpName::kUniqueCountsFromSorted
+                                          : OpName::kUniqueValuesFromSorted,
+                                   /*in_rank=*/1, kDtype, /*out_rank=*/1,
+                                   counts ? mlir::ElementType::I64 : kDtype),
+              static_cast<int>(id)),
+          .enabled_by_default = true,
+      },
   };
 }
 
 // Returns one kernel per default input tile of `kDtype`: T(1024) to
 // T(128 * packing).
 template <mlir::ElementType kDtype, UniqueOutput kOutputType>
-std::vector<UnboundedDynamicKernelRegistration> GetUniqueKernels() {
+std::vector<LegacyUnboundedDynamicKernelRegistration> GetUniqueKernels() {
   const int64_t packing =
       ElementsPerWord(ConvertTo<xla::PrimitiveType>(kDtype));
-  std::vector<UnboundedDynamicKernelRegistration> kernels = {
+  std::vector<LegacyUnboundedDynamicKernelRegistration> kernels = {
       GetUniqueKernel<kDtype, kOutputType, 1024>(
           UniqueKernelId::kInputMinorTile1024),
       GetUniqueKernel<kDtype, kOutputType, 512>(
@@ -488,7 +486,7 @@ std::vector<UnboundedDynamicKernelRegistration> GetUniqueKernels() {
 
 template <mlir::ElementType kDtype>
 void AppendUniqueKernels(
-    std::vector<UnboundedDynamicKernelRegistration>& kernels) {
+    std::vector<LegacyUnboundedDynamicKernelRegistration>& kernels) {
   absl::c_move(GetUniqueKernels<kDtype, UniqueOutput::kValues>(),
                std::back_inserter(kernels));
   absl::c_move(GetUniqueKernels<kDtype, UniqueOutput::kCounts>(),
@@ -497,9 +495,9 @@ void AppendUniqueKernels(
 
 }  // namespace
 
-std::vector<UnboundedDynamicKernelRegistration>
+std::vector<LegacyUnboundedDynamicKernelRegistration>
 GetUniqueUnboundedDynamicKernels() {
-  std::vector<UnboundedDynamicKernelRegistration> kernels;
+  std::vector<LegacyUnboundedDynamicKernelRegistration> kernels;
   AppendUniqueKernels<mlir::ElementType::I32>(kernels);
   AppendUniqueKernels<mlir::ElementType::F32>(kernels);
   AppendUniqueKernels<mlir::ElementType::BF16>(kernels);

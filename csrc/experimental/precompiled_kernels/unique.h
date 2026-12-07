@@ -47,7 +47,7 @@ namespace torch_tpu {
 //   packs P 128-element rows of values. For counts, R is twice
 //   ceil(U/B_out) * (B_out/128): the low words fill rows [0, R/2) and the high
 //   words rows [R/2, R).
-[[nodiscard]] std::vector<UnboundedDynamicKernelRegistration>
+[[nodiscard]] std::vector<LegacyUnboundedDynamicKernelRegistration>
 GetUniqueUnboundedDynamicKernels();
 
 }  // namespace torch_tpu

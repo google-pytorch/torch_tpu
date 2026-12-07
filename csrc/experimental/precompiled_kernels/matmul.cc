@@ -183,15 +183,13 @@ absl::StatusOr<kiln::Kernel> BuildMatmulKernel(const ElementType element_type,
         kiln::PipelineOperand out_blocks{
             .hbm = out,
             .block_shape = {kBlock, kBlock},
-            .block_index =
-                [steps_per_block](const kiln::Scalar step) {
-                  return step / steps_per_block;
-                },
-            .region =
-                [&row, &rows, &col, &cols](const kiln::Scalar block) {
-                  return kiln::BlockRegion{.offsets = {row(block), col(block)},
-                                           .sizes = {rows(block), cols(block)}};
-                }};
+            .block_index = [steps_per_block](const kiln::Scalar step) {
+              return step / steps_per_block;
+            },
+            .region = [&row, &rows, &col, &cols](const kiln::Scalar block) {
+              return kiln::BlockRegion{.offsets = {row(block), col(block)},
+                                       .sizes = {rows(block), cols(block)}};
+            }};
 
         // An f32 result accumulates in its output block. A bf16 one accumulates
         // in f32 scratch, converted into the output block after the last step.
@@ -307,15 +305,14 @@ UnboundedDynamicExecutionMetadata MakeMatmulMetadata(
       .logical_input_to_pjrt_param = {0, 1},
       .donated_output_params = {Metadata::DonatedOutputParam{
           .logical_output_idx = 0, .pjrt_param_idx = 2}},
-      .metadata_params =
-          {
-              Metadata::MetadataParamBinding{.buffer_pjrt_idx = 0,
-                                             .shape_pjrt_idx = 3},
-              Metadata::MetadataParamBinding{.buffer_pjrt_idx = 1,
-                                             .shape_pjrt_idx = 4},
-              Metadata::MetadataParamBinding{.buffer_pjrt_idx = 2,
-                                             .shape_pjrt_idx = 5},
-          },
+      .metadata_params = {
+          Metadata::MetadataParamBinding{.buffer_pjrt_idx = 0,
+                                         .shape_pjrt_idx = 3},
+          Metadata::MetadataParamBinding{.buffer_pjrt_idx = 1,
+                                         .shape_pjrt_idx = 4},
+          Metadata::MetadataParamBinding{.buffer_pjrt_idx = 2,
+                                         .shape_pjrt_idx = 5},
+      },
       .pjrt_param_shapes = MatmulParameters(dtype),
       .is_compatible = is_compatible,
   };
@@ -347,8 +344,8 @@ ExtentlessKey MmCacheKey(const ElementType dtype, const Precision precision) {
 }
 
 template <ElementType kDtype, Precision kPrecision>
-UnboundedDynamicKernel GetMatmulKernel() {
-  return UnboundedDynamicKernel{
+LegacyUnboundedDynamicKernel GetMatmulKernel() {
+  return LegacyUnboundedDynamicKernel{
       .build = BuildMatmulExecutableFn<kDtype, kPrecision>,
       .metadata = MakeMatmulMetadata(kDtype, IsMatmulCompatible<kDtype>),
       .key = MakeUnboundedDynamicKernelCacheKey(
@@ -360,7 +357,7 @@ UnboundedDynamicKernel GetMatmulKernel() {
 
 }  // namespace
 
-std::vector<UnboundedDynamicKernelRegistration>
+std::vector<LegacyUnboundedDynamicKernelRegistration>
 GetMatmulUnboundedDynamicKernels() {
   constexpr Precision kDefault =
       Precision::DEFAULT;                       // EXPLICIT_PRECISION_OK=key

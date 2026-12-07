@@ -756,9 +756,9 @@ class TraversalUnboundedDynamicTest : public TraversalTest {
         GraphKey(extentless_key, DimensionsKey({})), CompileOptionsKey({}),
         /*id_key=*/0);
     const absl::Status status =
-        UnboundedDynamicKernelRegistry::GetInstance().RegisterKernel(
-            UnboundedDynamicKernelRegistration{
-                .kernel = UnboundedDynamicKernel{
+        LegacyUnboundedDynamicKernelRegistry::GetInstance().RegisterKernel(
+            LegacyUnboundedDynamicKernelRegistration{
+                .kernel = LegacyUnboundedDynamicKernel{
                     .build = CreateFailingExecutable,
                     .metadata = {},
                     .key = kernel_key,
