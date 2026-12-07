@@ -2777,6 +2777,7 @@ torch_tpu_py_test(
     name = "dynamism_test",
     srcs = ["dynamism_test.py"],
     main = "dynamism_test.py",
+    shard_count = 4,
     tags = [
         "requires-tpu-v5lite",
     ],
