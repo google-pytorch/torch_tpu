@@ -33,6 +33,10 @@ cc_library(
             "@local_torch//:libc10",
             "@local_torch//:torch_headers",
         ],
+        "//shims/torch:use_cuda_nightly_torch": [
+            "@pypi_cuda_nightly//torch:libc10",
+            "@pypi_cuda_nightly//torch:torch_headers",
+        ],
         "//shims/torch:use_cuda_torch": [
             "@pypi_cuda//torch:libc10",
             "@pypi_cuda//torch:torch_headers",
