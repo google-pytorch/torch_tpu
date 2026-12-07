@@ -5566,6 +5566,20 @@ module {
         _ = torch.Event(device="tpu").record()
 
   @et.why_tpu_only("TorchTPU specific eager mode")
+  def test_rerecord_event_during_fx_trace(self):
+    event = torch.Event(device="tpu")
+    event.record()
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""cannot record EventSnapshot during an FX trace""",
+    ):
+      with execution_mode.set_eager_mode(EagerMode._INTERNAL_COMPILE_FX_GRAPH):
+        event.record()
+    # A failed re-record must leave the previous event usable and safe to free.
+    self.assertTrue(event.query())
+    event.synchronize()
+
+  @et.why_tpu_only("TorchTPU specific eager mode")
   def test_data_dependent_op_during_fx_trace(self):
     x = torch.arange(4, device="tpu")
     mask = torch.tensor(

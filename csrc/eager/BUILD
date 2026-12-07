@@ -1035,6 +1035,26 @@ torch_tpu_cc_library(
     ],
 )
 
+torch_tpu_cc_test(
+    name = "tpu_hooks_test",
+    srcs = ["tpu_hooks_test.cc"],
+    exec_properties = {
+        "cpp_link.mem": "16g",  # Needed for asan.
+    },
+    requires_libtpu = True,
+    deps = [
+        ":eager_mode",
+        ":events_queue",
+        ":tpu_hooks",
+        "//csrc/common:device_type",
+        "//csrc/common:oss_test_main",
+        "//shims/torch/c10/core:base_headers",
+        "//shims/torch/c10/util:base_headers",
+        "@com_google_absl//absl/cleanup",
+        "@com_google_absl//absl/status",
+    ],
+)
+
 torch_tpu_cc_library(
     name = "device_assignment_pipeline",
     srcs = [
