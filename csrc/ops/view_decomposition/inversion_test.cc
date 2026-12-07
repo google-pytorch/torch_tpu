@@ -358,6 +358,53 @@ TEST(ComputeInverseViewOperation, SliceTensorHighPreserveBase) {
   EXPECT_EQ(inverse_view_operation.final_shape, expected.final_shape);
 }
 
+TEST(ComputeInverseViewOperation, MovesSliceBeforeReshapeWithNarrowMinorDim) {
+  // Equivalent to torch.empty(2, 128, 4, 2).narrow(0, 1, 1).reshape(128, 8).
+  // Even though (1, 128, 4, 2) takes more TPU tiles than (2048) or (128, 8),
+  // view inversion must still move the slice ahead of the reshape so it
+  // updates the base in-place on dim 0 rather than flattening base_transform
+  // and slicing a flattened 1-D (potentially dynamic) dimension.
+  const Dimensions contiguous_base_shape = {2, 128, 4, 2};
+  const mlir::ElementType contiguous_base_dtype = mlir::ElementType::F32;
+  const StridedLayout view_layout = {
+      .strided_dims = {{.size = 128, .stride = 8}, {.size = 8, .stride = 1}},
+      .storage_offset = 1024};
+  const mlir::ElementType view_dtype = mlir::ElementType::F32;
+
+  TT_ASSERT_OK_AND_ASSIGN(
+      auto inverse_view_operation,
+      ComputeInverseViewOperation(contiguous_base_shape, contiguous_base_dtype,
+                                  view_layout, view_dtype));
+  InverseViewOperation expected = {
+      .base_transform = {},
+      .bitcast_view = {},
+      .stages = {InverseViewStage{
+                     .slice = SlicePrimitive{.slice_dims = {{.start_index = 1,
+                                                             .limit_index = 2,
+                                                             .stride = 1},
+                                                            {.start_index = 0,
+                                                             .limit_index = 128,
+                                                             .stride = 1},
+                                                            {.start_index = 0,
+                                                             .limit_index = 4,
+                                                             .stride = 1},
+                                                            {.start_index = 0,
+                                                             .limit_index = 2,
+                                                             .stride = 1}}}},
+                 InverseViewStage{
+                     .forward = {ReshapePrimitive{.base_sizes = {1, 128, 4, 2},
+                                                  .new_sizes = {128, 8}}},
+                     .inverse = {ReshapePrimitive{
+                         .base_sizes =
+                             {128, 8},
+                         .new_sizes = {1, 128, 4, 2}}}}},
+      .final_shape = Shape({2, 128, 4, 2}, mlir::ElementType::F32)};
+  EXPECT_EQ(inverse_view_operation.base_transform, expected.base_transform);
+  EXPECT_EQ(inverse_view_operation.bitcast_view, expected.bitcast_view);
+  EXPECT_EQ(inverse_view_operation.stages, expected.stages);
+  EXPECT_EQ(inverse_view_operation.final_shape, expected.final_shape);
+}
+
 TEST(ComputeInverseViewOperation, SliceTensorStridedNonContiguous) {
   const Dimensions contiguous_base_shape = {7};
   const mlir::ElementType contiguous_base_dtype = mlir::ElementType::F32;

@@ -19,6 +19,7 @@
 #include <cstdint>
 #include <string>
 #include <utility>
+#include <variant>
 
 #include "ATen/core/TensorBody.h"
 #include "ATen/ops/empty.h"
@@ -28,6 +29,7 @@
 #include "csrc/common/dimension_types.h"
 #include "csrc/common/fingerprint_utils.h"
 #include "csrc/common/status_test_utils.h"
+#include "csrc/ops/op_builder_utils.h"
 #include "csrc/ops/view_decomposition/bitcast_primitive.h"
 #include "csrc/ops/view_decomposition/broadcast_primitive.h"
 #include "csrc/ops/view_decomposition/conj_primitive.h"
@@ -39,7 +41,20 @@
 #include "csrc/ops/view_decomposition/unfold_primitive.h"
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
+#include "mlir/IR/Builders.h"
+#include "mlir/IR/BuiltinOps.h"
+#include "mlir/IR/BuiltinTypes.h"
+#include "mlir/IR/DialectRegistry.h"
+#include "mlir/IR/MLIRContext.h"
+#include "mlir/IR/OwningOpRef.h"
+#include "mlir/IR/Verifier.h"
+#include "mlir/Support/LLVM.h"
+#include "stablehlo/dialect/Register.h"
 #include "stablehlo/integrations/cpp/builder/AttrTypeBuilderUtil.h"
+#include "stablehlo/integrations/cpp/builder/FuncBuilder.h"
+#include "stablehlo/integrations/cpp/builder/MlirBuilder.h"
+#include "stablehlo/integrations/cpp/builder/StablehloBuilder.h"
+#include "stablehlo/transforms/StablehloBroadcastLowering.h"
 
 namespace torch_tpu {
 namespace {
@@ -328,6 +343,131 @@ TEST(Simplify, DoNotMoveSliceBeforeReshapeThatSelectsOtherElements) {
   ViewSequence expected = sequence;  // Should not be modified
 
   SimplifyTest({8, 2}, std::move(sequence), std::move(expected));
+}
+
+TEST(Simplify, DoNotMoveSliceBeforeReshapeThatWidensNarrowMinorDim) {
+  // Equivalent to:
+  // torch.arange(32).view(2, 2, 4, 2).view(4, 8)[2:4]
+  // The slice [1:2, :, :, :] of the (2, 2, 4, 2) base selects the same
+  // elements, but the (1, 2, 4, 2) intermediate keeps a minor-most dimension of
+  // size 2. With TPU (8, 128) tile padding it takes more space than the whole
+  // (4, 8) reshape, so the slice stays after the reshape.
+  ViewSequence sequence = {
+      ReshapePrimitive{.base_sizes = {2, 2, 4, 2}, .new_sizes = {4, 8}},
+      SlicePrimitive{
+          .slice_dims = {{.start_index = 2, .limit_index = 4, .stride = 1},
+                         {.start_index = 0, .limit_index = 8, .stride = 1}}}};
+  ViewSequence expected = sequence;  // Should not be modified
+
+  SimplifyTest({2, 2, 4, 2}, std::move(sequence), std::move(expected));
+}
+
+TEST(Simplify, MoveSliceBeforeReshapeSelectsRowOfLargeBase) {
+  // Equivalent to:
+  // torch.ones(1024, 1024).view(-1)[0:1024]
+  // which is torch.ones(1024, 1024)[0:1, :].view(1024). The (1, 1024) slice is
+  // far smaller on TPU than the whole (1048576) reshape, so it still moves
+  // first.
+  SimplifyTest(
+      {1024, 1024},
+      {ReshapePrimitive{.base_sizes = {1024, 1024}, .new_sizes = {1048576}},
+       SlicePrimitive{.slice_dims = {{.start_index = 0,
+                                      .limit_index = 1024,
+                                      .stride = 1}}}},
+      {SlicePrimitive{
+           .slice_dims =
+               {{.start_index = 0, .limit_index = 1, .stride = 1},
+                {.start_index = 0, .limit_index = 1024, .stride = 1}}},
+       ReshapePrimitive{.base_sizes = {1, 1024}, .new_sizes = {1024}}});
+}
+
+TEST(Simplify, MoveSliceBeforeReshapeIgnoresTrailingUnitDim) {
+  // Equivalent to:
+  // torch.arange(1024).view(4, 256, 1).view(4, 256)[:2]
+  // The (2, 256, 1) intermediate is no larger on TPU than the (4, 256) reshape
+  // (size-1 dimensions are not tiled), so the slice still moves first.
+  SimplifyTest(
+      {4, 256, 1},
+      {ReshapePrimitive{.base_sizes = {4, 256, 1}, .new_sizes = {4, 256}},
+       SlicePrimitive{
+           .slice_dims =
+               {{.start_index = 0, .limit_index = 2, .stride = 1},
+                {.start_index = 0, .limit_index = 256, .stride = 1}}}},
+      {SlicePrimitive{
+           .slice_dims = {{.start_index = 0, .limit_index = 2, .stride = 1},
+                          {.start_index = 0, .limit_index = 256, .stride = 1},
+                          {.start_index = 0, .limit_index = 1, .stride = 1}}},
+       ReshapePrimitive{.base_sizes = {2, 256, 1}, .new_sizes = {2, 256}}});
+}
+
+TEST(Simplify, MoveSliceBeforeReshapeWhenNextReshapeCancels) {
+  // Equivalent to:
+  // torch.empty(5, 128, 5).narrow(0, 1, 3)
+  // BuildHeadFlatten emits a temporary 1-D flatten (3200), then a 1-D slice
+  // [640:2560], then a reshape back to (3, 128, 5). Moving the slice before the
+  // first reshape cancels both reshapes and introduces no extra padded
+  // intermediate, so it should simplify to a single 3-D slice.
+  SimplifyTest(
+      {5, 128, 5},
+      {ReshapePrimitive{.base_sizes = {5, 128, 5}, .new_sizes = {3200}},
+       SlicePrimitive{.slice_dims = {{.start_index = 640,
+                                      .limit_index = 2560,
+                                      .stride = 1}}},
+       ReshapePrimitive{.base_sizes = {1920}, .new_sizes = {3, 128, 5}}},
+      {SlicePrimitive{
+          .slice_dims = {{.start_index = 1, .limit_index = 4, .stride = 1},
+                         {.start_index = 0, .limit_index = 128, .stride = 1},
+                         {.start_index = 0, .limit_index = 5, .stride = 1}}}});
+}
+
+TEST(ViewSequenceShlo, MovesSliceBeforeReshapeForBoundedDynamicInput) {
+  // Equivalent to torch.empty(5, ?, 5).narrow(0, 1, 3).reshape(-1) where dim 1
+  // is bounded dynamic (upper bound 128). Even without a trailing reshape to
+  // cancel the 1-D flatten, ViewSequenceShlo must move the slice ahead of the
+  // reshape onto static dim 0 so SlicePrimitive does not slice dynamic dim 0 of
+  // tensor<?xf32, #stablehlo.bounds<3200>>.
+  mlir::MLIRContext context;
+  mlir::DialectRegistry registry;
+  mlir::stablehlo::registerAllDialects(registry);
+  context.appendDialectRegistry(registry);
+  context.loadAllAvailableDialects();
+
+  mlir::ModuleBuilder mb(context, mlir::unknownLoc(context));
+  mlir::func::FunctionBuilder fb(mb, "main");
+  mlir::OpBuilder& op_builder = fb.getOpBuilder();
+  mlir::MlirOp input = mlir::func::Argument(
+      fb, mlir::RankedTensorType::get({5, 128, 5}, op_builder.getF32Type()));
+  mlir::MlirOp dim1_size = mlir::func::Argument(
+      fb, mlir::RankedTensorType::get({}, op_builder.getI32Type()));
+  input = mlir::stablehlo::SetDimensionSize(input, dim1_size, /*dim=*/1);
+
+  ViewSequence sequence = {
+      ReshapePrimitive{.base_sizes = {5, 128, 5}, .new_sizes = {3200}},
+      SlicePrimitive{.slice_dims = {{.start_index = 640,
+                                     .limit_index = 2560,
+                                     .stride = 1}}},
+  };
+  // Static Simplify keeps Reshape before Slice here because (3, 128, 5) takes
+  // more TPU tiles than (3200) and there is no trailing reshape to cancel it.
+  Simplify(sequence, {5, 128, 5});
+  ASSERT_EQ(sequence.size(), 2);
+  ASSERT_TRUE(std::holds_alternative<ReshapePrimitive>(sequence[0]));
+
+  TT_ASSERT_OK_AND_ASSIGN(mlir::MlirOp result,
+                          ViewSequenceShlo(input, sequence));
+  mlir::func::Return(fb, result);
+  mlir::OwningOpRef<mlir::ModuleOp> module = mb.build();
+  ASSERT_TRUE(mlir::succeeded(mlir::verify(module.get())))
+      << DebugString(module.get());
+
+  // Without the bounded-dynamic fallback in ViewSequenceShlo this fails with
+  // "slicing dynamic dimension 0 for input tensor<?xf32,
+  // #stablehlo.bounds<3200>>". With it, the slice lands on static dim 0 of the
+  // 3-D input; its limits cover dim 1 up to the bound, so stablehlo.slice
+  // infers a static (3, 128, 5) result and the reshape yields (1920).
+  const mlir::stablehlo::Dimensions dims = GetDimensions(result);
+  ASSERT_EQ(dims.size(), 1);
+  EXPECT_EQ(dims[0].size, 1920);
 }
 
 TEST(ViewPrimitiveEquality, ConjPrimitive) {

@@ -827,7 +827,13 @@ absl::StatusOr<ViewSequence> CalculatePostBitcastBaseToView(
   // Don't use strided slices here so the inversion is more efficient.
   TT_RETURN_IF_ERROR(ReplaceStridedSlices(contiguous_base_shape_after_bitcast,
                                           post_bitcast_view_sequence));
-  Simplify(post_bitcast_view_sequence, contiguous_base_shape_after_bitcast);
+  // For view inversion, the base tensor is already materialized in its
+  // pre-reshape shape; keeping a reshape before a slice duplicates work or
+  // mutates final_shape, and can leave the slice on a bounded-dynamic
+  // dimension after InvertAndPartition splits the sequence.
+  Simplify(post_bitcast_view_sequence, contiguous_base_shape_after_bitcast,
+           /*allow_reorder=*/true,
+           SliceBeforeReshapePolicy::kIgnoreTilePadding);
 
   if (invertible_bitcast.empty()) {
     base_to_view = std::move(post_bitcast_view_sequence);
