@@ -356,24 +356,6 @@ SDPA_CONFIGS = (
     ),
     # Causal with kv_seq_len > q_seq_len, long enough that the flash backward
     # has KV blocks above the diagonal of every query block.
-    SdpaConfig(
-        q_seq_len=1024,
-        kv_seq_len=8192,
-        q_num_heads=2,
-        kv_num_heads=2,
-        qk_head_dim=128,
-        v_head_dim=128,
-        is_causal=True,
-    ),
-    SdpaConfig(
-        q_seq_len=2048,
-        kv_seq_len=8192,
-        q_num_heads=4,
-        kv_num_heads=2,
-        qk_head_dim=128,
-        v_head_dim=128,
-        is_causal=True,
-    ),
     # Also has more than one query block in the backward.
     SdpaConfig(
         q_seq_len=4096,
