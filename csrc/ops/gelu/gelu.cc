@@ -36,12 +36,14 @@ namespace torch_tpu {
 namespace stablehlo = mlir::stablehlo;
 
 namespace {
-// bf16 and f32 use tanh, as PyTorch's own kernels do: one transcendental
-// instead of an exp and a divide. f16 keeps the exp form: with tanh it misses
-// the f16 goldens in ops_test.
+// bf16 outputs use tanh, as PyTorch's own kernels do: one transcendental
+// instead of an exp and a divide. f32 and f16 outputs keep the exp form. All
+// three compute in f32, where the tanh form is less accurate on TPU, most of
+// all in the negative tail, where 1 + tanh(z) cancels. It misses the f32 and
+// f16 goldens in ops_test, while bf16 outputs still pass them.
 [[nodiscard]] bool UseTanhForApproximateGelu(
     const mlir::ElementType output_dtype) {
-  return output_dtype != mlir::ElementType::F16;
+  return output_dtype == mlir::ElementType::BF16;
 }
 
 // TODO:(gleasonk) Make builder API allow inline exprs
@@ -104,7 +106,7 @@ absl::StatusOr<mlir::MlirOp> BuildGeluNoneShlo(
 //   dy/dx = s + 2 * x * s * (1 - s) * (dk/dx)
 //   dk/dx = sqrt(2/pi) * (1 + 3 * 0.044715 * x^2)
 //
-// With t = tanh(k), s = 0.5 * (1 + t) and 1 - s = 0.5 * (1 - t); bf16 and f32
+// With t = tanh(k), s = 0.5 * (1 + t) and 1 - s = 0.5 * (1 - t); bf16 outputs
 // compute both from one tanh (see UseTanhForApproximateGelu).
 absl::StatusOr<mlir::MlirOp> BuildGeluBackwardGradInputApproximateShlo(
     mlir::MlirOp grad_output_op, mlir::MlirOp input_op,
