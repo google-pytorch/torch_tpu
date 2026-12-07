@@ -1560,6 +1560,7 @@ torch_tpu_py_test(
     ],
     main = "ops_test.py",
     nolocal = "slow test",
+    notest_oss = True,  # NOTEST_OSS_OK=Requires Hopper SM90 cuBLAS; OSS RBE GPU pool uses L4 (SM 8.9).
     shard_count = len(_GPU_GOLDENS_HOPPER),
     tags = [_GPU_GOLDEN_TAG_SM90],
     deps = [
@@ -1732,6 +1733,7 @@ torch_tpu_py_test(
     ],
     main = "ops_test.py",
     nolocal = "slow test",
+    notest_oss = True,  # NOTEST_OSS_OK=Requires Hopper SM90 cuBLAS; OSS RBE GPU pool uses L4 (SM 8.9).
     shard_count = len(_GPU_GOLDENS_GRAD_HOPPER),
     tags = [_GPU_GOLDEN_TAG_SM90],
     deps = [
@@ -1758,6 +1760,7 @@ torch_tpu_py_test(
     env = {"TORCHINDUCTOR_COMPILE_THREADS": "0"},
     main = "ops_test.py",
     nolocal = "slow test",
+    notest_oss = True,  # NOTEST_OSS_OK=Requires Hopper SM90 cuBLAS; OSS RBE GPU pool uses L4 (SM 8.9).
     shard_count = len(_GPU_GOLDENS_COMPILED_HOPPER),
     tags = [
         _GPU_GOLDEN_TAG_SM90,
@@ -2134,6 +2137,7 @@ torch_tpu_py_library(
     srcs = ["error_testing.py"],
     visibility = ["//:__subpackages__"],
     deps = [
+        ":oss_utils",
         ":seed_test_utils",
         "//csrc/eager:tpu_aten_kernels",
         "//shims/absl_py/flags",
@@ -2158,10 +2162,13 @@ torch_tpu_py_test(
     ],
     deps = [
         ":error_testing",
+        ":oss_utils",
         ":seed_test_utils",
+        "//shims/absl_py/flags",
         "//shims/absl_py/testing:absltest",
         "//shims/absl_py/testing:flagsaver",
         "//shims/absl_py/testing:parameterized",
+        "//shims/torch:pytorch",
         "//src/torch_tpu",
     ],
 )
@@ -2336,10 +2343,15 @@ torch_tpu_py_test(
         "TORCH_SHOW_CPP_STACKTRACES": "0",
     },
     main = "errors_test.py",
-    nolocal = "Skipping in local runs by default as it requires --config=cuda.",
-    notest_oss = True,  # NOTEST_OSS_OK=Low value in maintaining for both internal and OSS and they run different versions of PyTorch.
-    # 16 shards keep synchronous CUDA execution well under the 900s long timeout on slower GPU workers.
-    shard_count = 16,
+    # Keep manual in google3 local runs (requires --config=cuda), but discoverable
+    # by OSS `bazel test --config=ci_rbe_gpu_presubmit //...`.
+    nolocal = if_oss(
+        None,
+        "Skipping in local runs by default as it requires --config=cuda.",
+    ),
+    # 16 shards on internal Forge (H100 + forkserver) and 50 shards (Bazel max)
+    # on OSS RBE (L4 + spawn) keep synchronous CUDA execution well under 900s.
+    shard_count = if_oss(50, 16),
     tags = [
         "nosan",  # *san builds are low-value for error tests.
         "nozapfhahn",  # Requires --config=cuda; excluded from Zapfhahn coverage.

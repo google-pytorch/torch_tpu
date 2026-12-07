@@ -516,24 +516,27 @@ common:remote_execution_readonly --remote_executor=grpcs://remotebuildexecution.
 # when configs are chained.
 common:remote_execution_readonly --extra_execution_platforms="//bazel/platforms:rbe_default_platform"
 
+# Shared client flags for remote test execution on Google Cloud RBE.
+common:rbe_test_execution_base --google_default_credentials
+common:rbe_test_execution_base --remote_upload_local_results=false
+# Tests run remotely on RBE, not locally on the client, so skip building local
+# .runfiles symlink trees across ~1,000 test targets (~4 min of local disk I/O).
+common:rbe_test_execution_base --nobuild_runfile_links
+common:rbe_test_execution_base --jobs=200
+common:rbe_test_execution_base --remote_timeout=3600
+# A hung test holds an accelerator worker until it times out. 15 minutes fails
+# hangs fast while leaving margin for sharded TPU and synchronous CUDA tests.
+common:rbe_test_execution_base --test_timeout=900
+build:rbe_test_execution_base --//:_rbe_test_execution=True
+
 # Dedicated Google Cloud RBE execution in us-west1. Build actions and CPU tests
 # run on the default CPU pool. TPU tests pick their own pool per target (see
 # build_files/build_defs.bzl).
+common:rbe_test_execution --config=rbe_test_execution_base
 common:rbe_test_execution --remote_executor=grpcs://us-west1-remotebuildexecution.googleapis.com
 common:rbe_test_execution --remote_instance_name=projects/rbe-tpu-oss/instances/default_instance_west1
 common:rbe_test_execution --bes_instance_name=rbe-tpu-oss
 common:rbe_test_execution --extra_execution_platforms="//bazel/platforms:rbe_platform"
-common:rbe_test_execution --google_default_credentials
-common:rbe_test_execution --remote_upload_local_results=false
-# Tests run remotely on RBE, not locally on the client, so skip building local
-# .runfiles symlink trees across ~1,000 test targets (~4 min of local disk I/O).
-common:rbe_test_execution --nobuild_runfile_links
-common:rbe_test_execution --jobs=200
-common:rbe_test_execution --remote_timeout=3600
-# A hung test holds a TPU worker until it times out. The slowest test takes
-# about 5 minutes on RBE, so 15 minutes fails hangs fast with plenty of margin.
-common:rbe_test_execution --test_timeout=900
-build:rbe_test_execution --//:_rbe_test_execution=True
 # Override `tpu_envvars` so the client's TPU settings don't reach remote
 # workers or change the cache key; TPU tests set their own values in rule env.
 common:rbe_test_execution --test_env=TPU_SKIP_MDS_QUERY=
@@ -569,6 +572,26 @@ common:ci_rbe_presubmit --config=ci_base
 common:ci_rbe_presubmit --config=rbe_test_execution
 common:ci_rbe_presubmit --build_tag_filters=-nobuild,-requires-gpu,-cuda-build-test
 common:ci_rbe_presubmit --test_tag_filters=-nobuild,-notest,-nopresubmit,-fails-on-tpu-v5,-requires-gpu,-cuda-build-test,-presubmit-v6,-presubmit-v7,-requires-tpu-v5lite:8,-requires-tpu-v5p:4,-no-remote-exec,-requires-newest-deps
+
+# Google Cloud RBE execution for single-GPU CUDA tests on ml-oss-rbe-general.
+# Build actions run on linux-x86-cpu-pool; single-GPU tests set
+# test.Pool=linux-l4-gpu-pool and test.dockerRuntime=nvidia (see build_files/rbe.bzl).
+common:rbe_gpu_test_execution --config=rbe_test_execution_base
+common:rbe_gpu_test_execution --remote_executor=grpcs://remotebuildexecution.googleapis.com
+common:rbe_gpu_test_execution --remote_instance_name=projects/ml-oss-rbe-general/instances/default_instance
+common:rbe_gpu_test_execution --bes_instance_name=ml-oss-rbe-general
+common:rbe_gpu_test_execution --extra_execution_platforms="//bazel/platforms:rbe_general_platform"
+
+# CI presubmit for single-GPU CUDA tests (such as //tests:errors_test_gpu) on
+# ml-oss-rbe-general's NVIDIA L4 (SM 8.9) pool using pinned PyTorch nightly
+# CUDA so error-message assertions stay aligned with internal PyTorch HEAD.
+# Single-GPU targets share the internal `requires-gpu-sm90` tag; SM90-only
+# cases skip cleanly on L4 via `@et.skip_if_gpu_below_sm(9)`.
+common:ci_rbe_gpu_presubmit --config=ci_base
+common:ci_rbe_gpu_presubmit --config=rbe_gpu_test_execution
+common:ci_rbe_gpu_presubmit --config=cuda_nightly
+common:ci_rbe_gpu_presubmit --build_tag_filters=-nobuild,requires-gpu-sm90
+common:ci_rbe_gpu_presubmit --test_tag_filters=requires-gpu-sm90,-notest,-nobuild,-nopresubmit,-no-remote-exec,-requires-newest-deps
 
 # TPU wheel version extras for local default builds.
 build --define WHEEL_VERSION_EXTRAS=
@@ -635,6 +658,10 @@ build:local_torch --//shims/torch:local_torch=True
 
 # Config for running on CUDA GPUs
 common:cuda --//shims/torch:cuda_torch=True
+
+# Config for running on CUDA GPUs against pinned PyTorch nightly CUDA wheels
+# (aligned with internal PyTorch HEAD for error-message parity).
+common:cuda_nightly --//shims/torch:cuda_nightly_torch=True
 
 # Common config for testing the wheel
 common:wheel_common_test --config=wheel_base

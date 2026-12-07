@@ -64,6 +64,12 @@ _DROPOUT_INTERNAL_ASSERTION_ERROR_RE = re.compile(
     r"""dropout > 0 INTERNAL ASSERT FAILED .*""",
 )
 
+# GCC-built OSS PyTorch wheels demangle int64_t as "long int", while
+# Clang-built internal PyTorch demangles it as "long".
+_EXPECTED_LONG_GOT_INT_RE = re.compile(
+    r"""Expected out tensor to have dtype long(?: int)?, but got int instead"""
+)
+
 # Shared `(testcase_name, call_op, op_name)` cases for binary foreach list
 # validation tests (`test_foreach_empty_tensor_list` and
 # `test_foreach_list_length_mismatch`). Explicit `torch.ops.aten.*.List`
@@ -7008,7 +7014,7 @@ Supported combinations for non-constant padding:
     with et.assert_raises_message(
         RuntimeError,
         tpu="""adaptive_max_pool2d(): expected indices tensor to have dtype int64, got int32""",
-        gpu="""Expected out tensor to have dtype long, but got int instead""",
+        gpu=_EXPECTED_LONG_GOT_INT_RE,
     ):
       torch.ops.aten.adaptive_max_pool2d.out(
           inp, [2, 2], out=out, indices=indices
@@ -9048,7 +9054,9 @@ Supported combinations for non-constant padding:
     self._test_aminmax_output_dtype_mismatch_impl(
         op_name="aminmax",
         op=torch.aminmax,
-        gpu="""Expected out tensor to have dtype long, but got c10::complex<float> instead""",
+        gpu=re.compile(
+            r"""Expected out tensor to have dtype long(?: int)?, but got c10::complex<float> instead"""
+        ),
     )
 
   @parameterized.named_parameters(
@@ -10456,7 +10464,7 @@ Supported combinations for non-constant padding:
     with et.assert_raises_message(
         RuntimeError,
         tpu=f"""{op_name}(): expected the output dtype to be int64, got int32""",
-        gpu="""Expected out tensor to have dtype long, but got int instead""",
+        gpu=_EXPECTED_LONG_GOT_INT_RE,
     ):
       op(inp, 0, out=(values, indices))
 
@@ -10471,7 +10479,9 @@ Supported combinations for non-constant padding:
     with et.assert_raises_message(
         RuntimeError,
         tpu=f"""{op_name}(): expected the output dtype to be int64, got float32""",
-        gpu="""Expected out tensor to have dtype long, but got float instead""",
+        gpu=re.compile(
+            r"""Expected out tensor to have dtype long(?: int)?, but got float instead"""
+        ),
     ):
       op(inp, out=out)
 
@@ -16818,7 +16828,7 @@ Note: this function is intended to be used with the output produced by torch.lin
     with et.assert_raises_message(
         RuntimeError,
         tpu="""sort(): expected the output dtype to be int64, got int32""",
-        gpu="""Expected out tensor to have dtype long, but got int instead""",
+        gpu=_EXPECTED_LONG_GOT_INT_RE,
     ):
       torch.sort(t, out=(values, bad_indices))
 
@@ -16840,7 +16850,7 @@ Note: this function is intended to be used with the output produced by torch.lin
     with et.assert_raises_message(
         RuntimeError,
         tpu="""topk(): expected the output dtype to be int64, got int32""",
-        gpu="""Expected out tensor to have dtype long, but got int instead""",
+        gpu=_EXPECTED_LONG_GOT_INT_RE,
     ):
       torch.topk(t, 2, out=(values, bad_indices))
 
@@ -18657,6 +18667,7 @@ Note: this function is intended to be used with the output produced by torch.lin
           None,
       )
 
+  @et.skip_if_gpu_below_sm(9)
   def test_scaled_mm_v2_invalid_swizzle_a_size(self):
     (
         self_tpu,
@@ -18728,6 +18739,7 @@ Note: this function is intended to be used with the output produced by torch.lin
           None,
       )
 
+  @et.skip_if_gpu_below_sm(9)
   def test_scaled_mm_v2_unsupported_swizzle(self):
     (
         self_tpu,
@@ -18868,6 +18880,7 @@ Note: this function is intended to be used with the output produced by torch.lin
           None,
       )
 
+  @et.skip_if_gpu_below_sm(9)
   def test_scaled_mm_v2_invalid_swizzle_b_size(self):
     (
         self_tpu,
@@ -18939,6 +18952,7 @@ Note: this function is intended to be used with the output produced by torch.lin
           None,
       )
 
+  @et.skip_if_gpu_below_sm(9)
   def test_scaled_mm_v2_unsupported_swizzle_b(self):
     (
         self_tpu,
@@ -19046,6 +19060,7 @@ Note: this function is intended to be used with the output produced by torch.lin
           None,
       )
 
+  @et.skip_if_gpu_below_sm(9)
   def test_scaled_mm_v2_invalid_out_dtype(self):
     (
         self_tpu,
@@ -26720,6 +26735,7 @@ Got a.dtype()=Float8_e4m3fn, scale_a.dtype()=Float, scale_a.size()=[1], scale_a.
       ):
         torch.nn.functional.linear(inp, weight, out=out)
 
+  @et.skip_if_gpu_below_sm(9)
   def test_scaled_grouped_mm_invalid_scale_a_dim(self):
     a = torch.randn(3, 16, device=et.device())
     b = torch.randn(3, 16, 16, device=et.device()).transpose(-2, -1)
@@ -26734,6 +26750,7 @@ Got a.dtype()=Float8_e4m3fn, scale_a.dtype()=Float, scale_a.size()=[1], scale_a.
     ):
       torch._scaled_grouped_mm(a, b, scale_a, scale_b, offs=offs)
 
+  @et.skip_if_gpu_below_sm(9)
   def test_scaled_grouped_mm_invalid_scale_b_dim(self):
     a = torch.randn(3, 16, device=et.device())
     b = torch.randn(3, 16, 16, device=et.device()).transpose(-2, -1)
@@ -28090,6 +28107,7 @@ Got a.dtype()=Float8_e4m3fn, scale_a.dtype()=Float, scale_a.size()=[1], scale_a.
       dict(testcase_name="a", scale_arg="scale_a"),
       dict(testcase_name="b", scale_arg="scale_b"),
   )
+  @et.skip_if_gpu_below_sm(9)
   def test_scaled_grouped_mm_v2_rowwise_rowwise_scale_size(
       self, scale_arg: str
   ):
@@ -28113,6 +28131,7 @@ Got a.dtype()=Float8_e4m3fn, scale_a.dtype()=Float, scale_a.size()=[1], scale_a.
       dict(testcase_name="a", recipe_arg="recipe_a"),
       dict(testcase_name="b", recipe_arg="recipe_b"),
   )
+  @et.skip_if_gpu_below_sm(9)
   def test_scaled_grouped_mm_v2_rowwise_rowwise_recipe_size(
       self, recipe_arg: str
   ):
@@ -28135,6 +28154,7 @@ Got a.dtype()=Float8_e4m3fn, scale_a.dtype()=Float, scale_a.size()=[1], scale_a.
       dict(testcase_name="a", recipe_arg="recipe_a", scale_arg="scale_a"),
       dict(testcase_name="b", recipe_arg="recipe_b", scale_arg="scale_b"),
   )
+  @et.skip_if_gpu_below_sm(9)
   def test_scaled_grouped_mm_v2_rowwise_rowwise_unsupported_recipe(
       self, recipe_arg: str, scale_arg: str
   ):
@@ -28154,6 +28174,7 @@ Got a.dtype()=Float8_e4m3fn, scale_a.dtype()=Float, scale_a.size()=[1], scale_a.
     ):
       torch.ops.aten._scaled_grouped_mm_v2(*inputs.values())
 
+  @et.skip_if_gpu_below_sm(9)
   def test_scaled_grouped_mm_v2_rowwise_tensorwise_mismatched_recipes(self):
     # recipe_a=[1] (RowWise) and recipe_b=[0] (TensorWise) mismatch.
     inputs = et.get_scaled_grouped_mm_v2_rowwise_rowwise_inputs()
@@ -28170,6 +28191,7 @@ Got a.dtype()=Float8_e4m3fn, scale_a.dtype()=Float, scale_a.size()=[1], scale_a.
     ):
       torch.ops.aten._scaled_grouped_mm_v2(*inputs.values())
 
+  @et.skip_if_gpu_below_sm(9)
   def test_scaled_grouped_mm_v2_rowwise_rowwise_invalid_scale_for_recipe(self):
     # scale_a has 2D shape [16, 1] instead of 1D [16] for RowWise (repr: 1).
     inputs = et.get_scaled_grouped_mm_v2_rowwise_rowwise_inputs()

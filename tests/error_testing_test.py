@@ -14,14 +14,19 @@
 
 """Tests for `error_testing.py` functions."""
 
+import multiprocessing
+import os
 from typing import Any
 import unittest
 from unittest import mock
 
+from absl import flags
 from absl.testing import absltest
 from absl.testing import flagsaver
 from absl.testing import parameterized
+import torch
 from tests import error_testing as et
+from tests import oss_utils
 from tests import seed_test_utils
 
 
@@ -183,6 +188,89 @@ class ErrorTestingTest(seed_test_utils.RepeatableTest):
           " errors_test.py.",
       ):
         test_instance.setUp()
+
+  def test_skip_if_gpu_below_sm(self) -> None:
+    """Tests that skip_if_gpu_below_sm skips only on GPUs below the threshold."""
+    self.addCleanup(et.is_on_gpu.cache_clear)
+
+    cases = [
+        ("gpu_below_major_default_minor", "gpu", (8, 9), 9, None, True),
+        ("gpu_below_minor", "gpu", (8, 6), 8, 9, True),
+        ("gpu_at_sm", "gpu", (8, 9), 8, 9, False),
+        ("gpu_above_sm", "gpu", (10, 0), 9, 0, False),
+        ("tpu_not_skipped", "tpu", None, 9, 0, False),
+    ]
+    for name, mode, capability, min_major, min_minor, should_skip in cases:
+      with self.subTest(name):
+        et.is_on_gpu.cache_clear()
+        decorator = (
+            et.skip_if_gpu_below_sm(min_major)
+            if min_minor is None
+            else et.skip_if_gpu_below_sm(min_major, min_minor)
+        )
+
+        @decorator
+        def dummy_test(_self: Any) -> str:
+          return "ran"
+
+        patch_kwargs = (
+            {"side_effect": AssertionError("should not query CUDA on TPU")}
+            if capability is None
+            else {"return_value": capability}
+        )
+        with (
+            flagsaver.flagsaver(test_mode=mode),
+            mock.patch.object(
+                torch.cuda,
+                "get_device_capability",
+                autospec=True,
+                **patch_kwargs,
+            ),
+        ):
+          if should_skip:
+            with self.assertRaises(unittest.SkipTest):
+              dummy_test(self)
+          else:
+            self.assertEqual(dummy_test(self), "ran")
+
+  def test_subprocess_test_worker_flag_parsing(self) -> None:
+    """Tests that _subprocess_test_worker parses argv only when flags are unparsed."""
+    argv = ("errors_test.py", "--test_mode=gpu")
+    for pre_parse, expected_value in ((False, "gpu"), (True, "cpu")):
+      with self.subTest(pre_parse=pre_parse):
+        flag_values = flags.FlagValues()
+        flags.DEFINE_string("test_mode", "cpu", "mode", flag_values=flag_values)
+        if pre_parse:
+          flag_values(["errors_test.py", "--test_mode=cpu"])
+        receiver, sender = multiprocessing.Pipe(duplex=False)
+        output_file = self.create_tempfile().full_path
+
+        class _DummyTest(absltest.TestCase):  # ABSLTEST_OK=Dummy test case.
+
+          def test_ok(self) -> None:
+            pass
+
+        with (
+            mock.patch.object(flags, "FLAGS", flag_values),
+            mock.patch.object(os, "dup2", autospec=True),
+        ):
+          et._subprocess_test_worker(
+              _DummyTest, "test_ok", sender, output_file, argv
+          )
+
+        self.assertEqual(flag_values["test_mode"].value, expected_value)
+        self.assertTrue(receiver.poll())
+        self.assertEqual(receiver.recv(), (et._OUTCOME_SUCCESS, None))
+        receiver.close()
+
+  def test_subprocess_start_method(self) -> None:
+    """Tests that _subprocess_start_method uses spawn in OSS and forkserver internally."""
+    for is_oss_val, expected_method in ((True, "spawn"), (False, "forkserver")):
+      with self.subTest(is_oss=is_oss_val):
+        with mock.patch.object(
+            oss_utils, "is_oss", autospec=True, return_value=is_oss_val
+        ):
+          self.assertEqual(et._subprocess_start_method(), expected_method)
 
 
 class ErrorTestBaseTest(seed_test_utils.RepeatableTest):
