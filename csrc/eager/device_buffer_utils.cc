@@ -69,18 +69,19 @@ namespace torch_tpu {
 namespace {
 
 // Upcasts inputs to computation_dtype if specified.
-std::vector<mlir::MlirOp> CastInputs(
+absl::StatusOr<std::vector<mlir::MlirOp>> CastInputs(
     mlir::MlirBuilder& builder, absl::Span<mlir::MlirOp> inputs,
-    std::optional<mlir::ElementType> computation_dtype) {
+    const std::optional<mlir::ElementType> computation_dtype) {
   std::vector<mlir::MlirOp> casted_inputs;
   casted_inputs.reserve(inputs.size());
   if (computation_dtype) {
-    mlir::Type computation_type =
+    const mlir::Type computation_type =
         mlir::getElementType(builder.getContext(), *computation_dtype);
-    for (auto input : inputs) {
+    for (mlir::MlirOp input : inputs) {
       const mlir::RankedTensorType input_type = GetTensorTypeOrDie(input);
       if (input_type.getElementType() != computation_type) {
-        input = mlir::stablehlo::ConvertElementType(input, *computation_dtype);
+        TT_ASSIGN_OR_RETURN(
+            input, ComplexSafeConvertElementType(input, *computation_dtype));
       }
       casted_inputs.push_back(input);
     }
@@ -91,9 +92,9 @@ std::vector<mlir::MlirOp> CastInputs(
 }
 
 // Downcasts outputs to their expected dtypes.
-DynamicMlirOpResults CastOutputs(
+absl::StatusOr<DynamicMlirOpResults> CastOutputs(
     mlir::MlirBuilder& builder, const DynamicMlirOpResults& results,
-    absl::Span<const mlir::ElementType> expected_out_dtypes) {
+    const absl::Span<const mlir::ElementType> expected_out_dtypes) {
   DynamicMlirOpResults casted_results;
   casted_results.reserve(results.size());
   for (size_t i = 0; i < results.size(); ++i) {
@@ -102,7 +103,8 @@ DynamicMlirOpResults CastOutputs(
     const mlir::Type expected_type =
         mlir::getElementType(builder.getContext(), expected_out_dtypes[i]);
     if (res_type.getElementType() != expected_type) {
-      res = mlir::stablehlo::ConvertElementType(res, expected_out_dtypes[i]);
+      TT_ASSIGN_OR_RETURN(
+          res, ComplexSafeConvertElementType(res, expected_out_dtypes[i]));
     }
     casted_results.push_back(res);
   }
@@ -124,8 +126,8 @@ void ApplyComputationDtype(internal::DeferredOpParams& params) {
                           mlir::MlirBuilder& builder,
                           absl::Span<mlir::MlirOp> inputs)
       -> absl::StatusOr<DynamicMlirOpResults> {
-    std::vector<mlir::MlirOp> casted_inputs =
-        CastInputs(builder, inputs, computation_dtype);
+    TT_ASSIGN_OR_RETURN(std::vector<mlir::MlirOp> casted_inputs,
+                        CastInputs(builder, inputs, computation_dtype));
 
     // 2. Run the original op builder.
     TT_ASSIGN_OR_RETURN(DynamicMlirOpResults results,

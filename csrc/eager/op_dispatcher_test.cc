@@ -17,7 +17,9 @@
 #include "csrc/eager/op_dispatcher.h"
 
 #include <array>
+#include <complex>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <string>
 #include <tuple>
@@ -40,6 +42,7 @@
 #include "csrc/common/dtype.h"
 #include "csrc/common/error_utils.h"
 #include "csrc/common/layout_utils.h"
+#include "csrc/common/op_name_stack.h"
 #include "csrc/common/shape.h"
 #include "csrc/common/status_test_utils.h"
 #include "csrc/common/utils.h"
@@ -52,14 +55,22 @@
 #include "csrc/ops/python_context.h"
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
+#include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/IR/BuiltinAttributes.h"
+#include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/MLIRContext.h"
+#include "mlir/IR/OwningOpRef.h"
 #include "mlir/IR/Types.h"
+#include "mlir/IR/Verifier.h"
+#include "mlir/Support/LLVM.h"
+#include "mlir/Support/LogicalResult.h"
 #include "stablehlo/dialect/StablehloOps.h"
 #include "stablehlo/integrations/cpp/builder/AttrTypeBuilderUtil.h"
+#include "stablehlo/integrations/cpp/builder/FuncBuilder.h"
 #include "stablehlo/integrations/cpp/builder/MlirBuilder.h"
 #include "torch/headeronly/core/ScalarType.h"
+#include "torch/headeronly/util/complex.h"
 
 namespace torch_tpu {
 namespace {
@@ -163,6 +174,153 @@ TEST(OpDispatcher, OutputCastingWithoutComputationDtype) {
   // The output should have been casted to BF16
   auto res_type = GetTensorTypeOrDie(wrapped_results[0]);
   EXPECT_EQ(res_type.getElementType(), bf16_mlir_type);
+}
+
+TEST(OpDispatcher,
+     MakeTensorComplexDoubleScalarConstantModePreservesPrecision) {
+  const internal::ScopedOpName scoped_op_name(OpName::kAdd);
+  ScopedPythonContextCapturer capturer(OpName::kAdd);
+  const EagerMode prev_mode = GetEagerMode();
+  SetEagerMode(EagerMode::kInternalCompileFxGraph);
+  auto cleanup_mode =
+      absl::MakeCleanup([prev_mode]() { SetEagerMode(prev_mode); });
+
+  const double expected_real = 1.0 + 1e-12;
+  const double expected_imag = -2.0 - 1e-12;
+  const at::Scalar c128_scalar(
+      c10::complex<double>(expected_real, expected_imag));
+  TT_ASSERT_OK_AND_ASSIGN(
+      const at::Tensor scalar_tensor,
+      MakeTensor(c128_scalar, at::ScalarType::ComplexDouble));
+  EXPECT_EQ(scalar_tensor.scalar_type(), at::ScalarType::ComplexDouble);
+
+  TT_ASSERT_OK_AND_ASSIGN(const DeviceBufferRef scalar_buf,
+                          GetBaseBuffer(scalar_tensor));
+  const std::shared_ptr<DeferredOp> deferred_op = scalar_buf.deferred_op();
+  ASSERT_NE(deferred_op.get(), nullptr);
+
+  mlir::MLIRContext context;
+  context.loadDialect<mlir::func::FuncDialect,
+                      mlir::stablehlo::StablehloDialect>();
+  mlir::ModuleBuilder builder(context);
+  mlir::func::FunctionBuilder fb(builder, "main");
+  TT_ASSERT_OK_AND_ASSIGN(
+      DynamicMlirOpResults constant_results,
+      deferred_op->op_builder()(fb, absl::Span<mlir::MlirOp>{}));
+  ASSERT_EQ(constant_results.size(), 1);
+  mlir::func::Return(fb, constant_results[0]);
+
+  mlir::OwningOpRef<mlir::ModuleOp> module = builder.build();
+  ASSERT_TRUE(mlir::succeeded(mlir::verify(*module)));
+
+  const mlir::Type expected_c128_type =
+      mlir::ComplexType::get(builder.getOpBuilder().getF64Type());
+  std::vector<mlir::stablehlo::ConstantOp> constant_ops;
+  module->walk([&](mlir::stablehlo::ConstantOp constant_op) {
+    constant_ops.push_back(constant_op);
+  });
+  ASSERT_EQ(constant_ops.size(), 1);
+  const auto result_type =
+      mlir::cast<mlir::RankedTensorType>(constant_ops[0].getResult().getType());
+  ASSERT_EQ(result_type.getElementType(), expected_c128_type);
+  const auto dense_attr =
+      mlir::dyn_cast<mlir::DenseElementsAttr>(constant_ops[0].getValue());
+  ASSERT_TRUE(dense_attr);
+  ASSERT_TRUE(dense_attr.isSplat());
+  const std::complex<double> actual =
+      dense_attr.getSplatValue<std::complex<double>>();
+  EXPECT_EQ(actual.real(), expected_real);
+  EXPECT_EQ(actual.imag(), expected_imag);
+}
+
+TEST(OpDispatcher, CastInputsAndOutputsComplexSafe) {
+  ScopedPythonContextCapturer capturer(OpName::kAdd);
+  const EagerMode prev_mode = GetEagerMode();
+  SetEagerMode(EagerMode::kInternalDeferAll);
+  auto cleanup_mode =
+      absl::MakeCleanup([prev_mode]() { SetEagerMode(prev_mode); });
+
+  mlir::MLIRContext context;
+  context.loadDialect<mlir::func::FuncDialect,
+                      mlir::stablehlo::StablehloDialect>();
+  mlir::ModuleBuilder builder(context);
+  mlir::func::FunctionBuilder fb(builder, "main");
+  const mlir::Type f64_mlir_type =
+      mlir::getElementType(context, mlir::ElementType::F64);
+  mlir::MlirOp input_op = mlir::func::Argument(
+      fb, mlir::RankedTensorType::get({2, 2}, f64_mlir_type));
+
+  auto original_builder = [](mlir::MlirBuilder& /*b*/,
+                             absl::Span<mlir::MlirOp> inputs)
+      -> absl::StatusOr<DynamicMlirOpResults> {
+    return DynamicMlirOpResults{inputs[0]};
+  };
+
+  TT_ASSERT_OK_AND_ASSIGN(DeviceBufferRef input_ref,
+                          DeviceBufferList::CreatePlaceholder(
+                              Dimensions{2, 2}, mlir::ElementType::F64));
+
+  internal::DeferredOpParams params{
+      .op_name = OpName::kAdd,
+      .op_builder = original_builder,
+      .op_param_cache_keys = OpParamCacheKeys::Empty(),
+      .inputs = {input_ref},
+      .output_shapes = {Shape(Dimensions{2, 2}, mlir::ElementType::COMPLEXF32)},
+      .computation_dtype = mlir::ElementType::COMPLEXF64,
+  };
+
+  TT_ASSERT_OK_AND_ASSIGN(
+      std::vector<DeviceBufferRef> results,
+      internal::CreateDeferredDeviceBufferList(std::move(params)));
+  ASSERT_EQ(results.size(), 1);
+  const std::shared_ptr<DeferredOp> deferred_op = results[0].deferred_op();
+  ASSERT_NE(deferred_op.get(), nullptr);
+
+  TT_ASSERT_OK_AND_ASSIGN(
+      DynamicMlirOpResults wrapped_results,
+      deferred_op->op_builder()(fb, absl::MakeSpan(&input_op, 1)));
+  ASSERT_EQ(wrapped_results.size(), 1);
+  mlir::func::Return(fb, wrapped_results[0]);
+
+  mlir::OwningOpRef<mlir::ModuleOp> module = builder.build();
+  ASSERT_TRUE(mlir::succeeded(mlir::verify(*module)));
+
+  bool saw_real = false;
+  bool saw_imag = false;
+  bool saw_c128_complex = false;
+  bool saw_c64_complex = false;
+  const mlir::Type c128_type =
+      mlir::ComplexType::get(builder.getOpBuilder().getF64Type());
+  const mlir::Type c64_type =
+      mlir::ComplexType::get(builder.getOpBuilder().getF32Type());
+
+  module->walk([&](mlir::Operation* op) {
+    if (auto convert_op = mlir::dyn_cast<mlir::stablehlo::ConvertOp>(op)) {
+      const mlir::Type in_elem =
+          mlir::cast<mlir::ShapedType>(convert_op.getOperand().getType())
+              .getElementType();
+      const mlir::Type out_elem =
+          mlir::cast<mlir::ShapedType>(convert_op.getResult().getType())
+              .getElementType();
+      EXPECT_FALSE(mlir::isa<mlir::ComplexType>(in_elem));
+      EXPECT_FALSE(mlir::isa<mlir::ComplexType>(out_elem));
+    } else if (mlir::isa<mlir::stablehlo::RealOp>(op)) {
+      saw_real = true;
+    } else if (mlir::isa<mlir::stablehlo::ImagOp>(op)) {
+      saw_imag = true;
+    } else if (auto complex_op =
+                   mlir::dyn_cast<mlir::stablehlo::ComplexOp>(op)) {
+      const mlir::Type elem =
+          mlir::cast<mlir::ShapedType>(complex_op.getResult().getType())
+              .getElementType();
+      if (elem == c128_type) saw_c128_complex = true;
+      if (elem == c64_type) saw_c64_complex = true;
+    }
+  });
+  EXPECT_TRUE(saw_real);
+  EXPECT_TRUE(saw_imag);
+  EXPECT_TRUE(saw_c128_complex);
+  EXPECT_TRUE(saw_c64_complex);
 }
 
 TEST(MakeDeferredOpParams, SetsOutputLayout) {
