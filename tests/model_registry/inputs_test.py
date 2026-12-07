@@ -280,6 +280,18 @@ class RuleTableTest(
     self.assertEqual(out["sample"].shape, (1, 4, 8, 8))
     self.assertEqual(out["timestep"].shape, (1,))
 
+  def test_bool_default_param_skipped(self):
+    ctx = inputs.InputContext(config={})
+    out = inputs.generate(
+        lambda input_values=None, sample=True: None,
+        ctx,
+        modality=Modality.AUDIO,
+    )
+    self.assertEqual(list(out), ["input_values"])
+    self.assertEmpty(
+        inputs.generate(lambda sample=True: None, ctx, modality=Modality.TEXT)
+    )
+
 
 class ModalityDefaultTest(
     absltest.TestCase,  # ABSLTEST_OK=seed_test_utils needs C++ deps

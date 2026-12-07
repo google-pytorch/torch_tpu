@@ -18,8 +18,8 @@ Given the `forward` method of a `torch.nn.Module` subclass (typically a Hugging
 Face `PreTrainedModel` resolved via `AutoModel*`), this module inspects
 `inspect.signature(model_cls.forward)`—without instantiating the model—and
 synthesizes a kwargs dict of input tensors in three tiers:
-  1. Signature reflection: every `forward` argument listed in `_RULES` is
-     generated from config dimensions.
+  1. Signature reflection: this tier generates every `forward` argument in
+     `_RULES` that does not have a boolean default.
   2. Modality default: `_MODALITY_DEFAULTS` is used only when the signature has
      no named argument (e.g. `forward(*args, **kwargs)`).
   3. Override builder: a `ModelOverride.input_builder` runs last and may add or
@@ -422,10 +422,12 @@ _MODALITY_DEFAULTS: Mapping[Modality, tuple[str, ...]] = {
 # -----------------------------------------------------------------------------
 
 
-def _forward_arg_names(forward: Callable[..., Any]) -> Sequence[str]:
+def _forward_params(
+    forward: Callable[..., Any],
+) -> Sequence[inspect.Parameter]:
   """Returns the named (non-variadic) parameters of `forward`."""
   return [
-      p.name
+      p
       for p in inspect.signature(forward).parameters.values()
       if p.name != "self" and p.kind not in (p.VAR_POSITIONAL, p.VAR_KEYWORD)
   ]
@@ -435,8 +437,8 @@ def _select_args(
     forward: Callable[..., Any], modality: Modality
 ) -> Sequence[str]:
   """Returns the arguments to generate, in `forward` order (Tiers 1 and 2)."""
-  arg_names = _forward_arg_names(forward)
-  if not arg_names:
+  params = _forward_params(forward)
+  if not params:
     # Tier 2: opaque signature, e.g. `forward(*args, **kwargs)`.
     if modality not in _MODALITY_DEFAULTS:
       # The modality resolver defaults unresolvable models to TEXT, so UNKNOWN
@@ -447,7 +449,13 @@ def _select_args(
     return list(_MODALITY_DEFAULTS[modality])
   # Tier 1. A readable signature with no known argument (e.g. PatchTST's
   # `past_values`) yields nothing here; an override builder must supply it.
-  names = [n for n in arg_names if n in _RULES]
+  # `_RULES` builds tensors. Skip boolean flags such as `sample=True` in
+  # VibeVoice because `if sample:` fails on a tensor.
+  names = [
+      p.name
+      for p in params
+      if p.name in _RULES and not isinstance(p.default, bool)
+  ]
   return [
       n for n in names if n not in _COMPANION_OF or _COMPANION_OF[n] in names
   ]
