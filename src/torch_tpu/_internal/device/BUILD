@@ -98,6 +98,7 @@ pybind_extension(
         "//csrc/internal/device:vmem_capacity",
         "//csrc/internal/sync:sync_cc",
         "//csrc/pjrt:pjrt_state",
+        "//csrc/pjrt:pjrt_utils",
         "@xla//xla/pjrt:pjrt_client",
     ],
 )
