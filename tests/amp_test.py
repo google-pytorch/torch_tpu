@@ -265,9 +265,6 @@ class AmpTest(seed_test_utils.RepeatableTest):
           atol=2e-2,
       )
 
-  # TODO(b/594847018): Remove once invoke_subgraph registers AutocastPrivateUse1
-  # fallthrough.
-  @absltest.expectedFailure
   def test_autocast_reused_nested_compile_region(self):
     @torch.compiler.nested_compile_region
     def region(x: torch.Tensor) -> torch.Tensor:
@@ -277,10 +274,39 @@ class AmpTest(seed_test_utils.RepeatableTest):
       u = t * 1.5
       return region(u) + region(u * 2.0)
 
-    x = torch.randn(4, 8, device="tpu")
+    x = torch.randn(4, 8, device="tpu", requires_grad=True)
+    x_comp = x.detach().clone().requires_grad_(True)
     with torch.autocast("tpu", dtype=torch.bfloat16):
       expected = call(x)
-      actual = torch.compile(call, backend="tpu", fullgraph=True)(x)
+      actual = torch.compile(call, backend="tpu", fullgraph=True)(x_comp)
+
+    self.assertEqual(actual.dtype, torch.bfloat16)
+    test_utils.assert_close(
+        actual.detach().cpu(), expected.detach().cpu(), rtol=2e-2, atol=2e-2
+    )
+    expected.float().sum().backward()
+    actual.float().sum().backward()
+    self.assertIsNotNone(x.grad)
+    self.assertIsNotNone(x_comp.grad)
+    test_utils.assert_close(
+        x_comp.grad.cpu(), x.grad.cpu(), rtol=2e-2, atol=2e-2
+    )
+
+  def test_autocast_inner_reused_nested_compile_region(self):
+    # Forward only: upstream InvokeSubgraphAutogradOp drops non-default
+    # autocast dtype during lazy joint tracing in backward.
+    @torch.compiler.nested_compile_region
+    def region(x: torch.Tensor) -> torch.Tensor:
+      return torch.tanh(x @ x.t())
+
+    def call(t: torch.Tensor) -> torch.Tensor:
+      u = t * 1.5
+      with torch.autocast("tpu", dtype=torch.bfloat16):
+        return region(u) + region(u * 2.0)
+
+    x = torch.randn(4, 8, device="tpu")
+    expected = call(x)
+    actual = torch.compile(call, backend="tpu", fullgraph=True)(x)
 
     self.assertEqual(actual.dtype, torch.bfloat16)
     test_utils.assert_close(actual.cpu(), expected.cpu(), rtol=2e-2, atol=2e-2)

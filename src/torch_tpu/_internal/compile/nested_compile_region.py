@@ -175,7 +175,8 @@ def handle_invoke_subgraph(
     output_shapes = cached.output_shapes
     reconstruct_fn = cached.reconstruct_fn
   else:
-    # Construct clean placeholder sample arguments for subgraph compilation
+    # Keep base placeholders contiguous at logical shape to match
+    # call_custom_kernel inputs, and restore operand strides during tracing.
     subgraph_sample_args = [
         tpu_torch_compile.placeholder(
             list(op.shape), op.dtype, op.requires_grad
@@ -186,7 +187,12 @@ def handle_invoke_subgraph(
     ]
     # Recursively compile subgraph to MLIR
     subgraph_exported_mlir = export.fx_to_mlir(
-        subgraph, args=subgraph_sample_args
+        subgraph,
+        args=subgraph_sample_args,
+        arg_strides=[
+            op.stride() if isinstance(op, torch.Tensor) else None
+            for op in bound_operands
+        ],
     )
     mlir_text = subgraph_exported_mlir.serialize_text()
 
@@ -230,3 +236,6 @@ for _key in (
     torch._C.DispatchKey.PrivateUse1,
 ):
   torch.ops.higher_order.invoke_subgraph.py_impl(_key)(handle_invoke_subgraph)
+torch.ops.higher_order.invoke_subgraph.fallthrough(
+    torch.DispatchKey.AutocastPrivateUse1
+)

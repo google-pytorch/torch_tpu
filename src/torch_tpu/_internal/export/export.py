@@ -535,6 +535,7 @@ def fx_to_mlir(
     dynamic_outputs: Sequence[bool] | None = None,
     donated_inputs: Sequence[int] | None = None,
     module_name: str | None = None,
+    arg_strides: Sequence[Sequence[int] | None] | None = None,
 ) -> ExportedMlir:
   """Converts an FX graph module to MLIR using TorchTPU's FX-tracing mode.
 
@@ -555,6 +556,9 @@ def fx_to_mlir(
       output is dynamic.
     donated_inputs: A list of argument indices to donate.
     module_name: Optional custom identifier for the compiled region.
+    arg_strides: Optional per-arg strides applied to cloned tensor inputs
+      (offset 0) while keeping MLIR `@main` args contiguous; `None` entries
+      leave the corresponding argument unchanged.
 
   Returns:
     An `ExportedMlir` object containing the MLIR representation of the graph and
@@ -628,6 +632,16 @@ def fx_to_mlir(
             else (x.clone() if isinstance(x, torch.Tensor) else x)
             for x in args
         ]
+        if arg_strides is not None:
+          strided_args = []
+          for arg, strides in zip(mapped_args, arg_strides, strict=True):
+            if isinstance(arg, torch.Tensor) and strides is not None:
+              strided = tpu_torch_compile.force_strides(arg, list(strides), 0)
+              if arg.requires_grad and not strided.requires_grad:
+                strided.requires_grad_(True)
+              arg = strided
+            strided_args.append(arg)
+          mapped_args = strided_args
         with xprof_adapter.TraceMe("EagerLikeFxInterpreter.run"):
           fx_outputs = EagerLikeFxInterpreter(module).run(*mapped_args)
 
