@@ -156,7 +156,7 @@ torch_tpu_cc_library(
         "//csrc/internal/mosaic/kiln",
         "//csrc/ops:op_names",
         "@com_google_absl//absl/functional:any_invocable",
-        "@com_google_absl//absl/log:absl_log",
+        "@com_google_absl//absl/log:absl_check",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/types:span",
         "@stablehlo//stablehlo/integrations/cpp/builder:attr_type_builder_util",

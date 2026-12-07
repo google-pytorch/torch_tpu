@@ -491,7 +491,7 @@ DummyKernelKeys RegisterDummyKernelFor(
     const absl::Span<const ExtentlessKey> additional_search_keys = {}) {
   CompilationCacheKey kernel_key(
       GraphKey(ExtentlessKey(Fingerprint(name)), DimensionsKey({})),
-      CompileOptionsKey({}));
+      CompileOptionsKey({}), /*id_key=*/0);
   RegisterDummyKernel(kernel_key, build, loading, additional_search_keys);
   CompilationCacheKey lookup_key =
       LookupKey(kernel_key.graph_key().extentless_key());
@@ -948,7 +948,7 @@ TEST_P(UnboundedDynamicBoundedDynamicSkipTest, SkipsRegistryQuery) {
       GraphKey(ExtentlessKey(Fingerprint(absl::StrCat(
                    "bounded_dynamic_skips_registry_", param.test_name))),
                DimensionsKey({})),
-      CompileOptionsKey({}));
+      CompileOptionsKey({}), /*id_key=*/0);
   UnboundedDynamicExecutionMetadata dynamic_meta;
   dynamic_meta.is_compatible = IsCompatibleMustNotBeCalled;
   const absl::Status status =
@@ -1014,6 +1014,27 @@ INSTANTIATE_TEST_SUITE_P(
         UnboundedDynamicBoundedDynamicSkipTest::ParamType>& info) {
       return info.param.test_name;
     });
+
+TEST(CompilationCacheDeathTest, UnboundedDynamicKernelNegativeIdKeyCrashes) {
+  CompilationCacheTestHelper::RestartCompilationCache();
+  CompilationCache& cache = CompilationCache::GetInstance();
+  const CompilationCacheKey negative_id_key(
+      GraphKey(ExtentlessKey(Fingerprint("negative_id_key_test")),
+               DimensionsKey({})),
+      CompileOptionsKey({}));  // Default id_key is -1.
+  RegisterDummyKernel(negative_id_key);
+  const CompilationCacheKey lookup_key =
+      LookupKey(negative_id_key.graph_key().extentless_key());
+
+  EXPECT_DEATH(
+      static_cast<void>(cache.GetOrCompile(
+          lookup_key, {Shape(Dimensions({128, 128}), mlir::ElementType::F32)},
+          {Shape(Dimensions({128, 128}), mlir::ElementType::F32)},
+          MustNotBeCalled, std::make_unique<xla::CompileOptions>(),
+          UnboundedDynamicOpInfo{.op_name = OpName::kNonzero})),
+      "Unbounded dynamic cache key must have non-negative id_key");
+  CompilationCache::ShutDown();
+}
 
 }  // namespace
 }  // namespace torch_tpu

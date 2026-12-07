@@ -500,6 +500,12 @@ CompilationCache::CacheLookupInternal CompilationCache::AddCacheEntry(
     std::optional<UnboundedDynamicExecutionMetadata>
         unbounded_dynamic_execution_metadata) {
   const bool is_unbounded = unbounded_dynamic_execution_metadata.has_value();
+  if (is_unbounded) {
+    ABSL_CHECK_GE(  // CRASH_OK=negative id_key is reserved for static keys
+        key.id_key(), 0)
+        << "Unbounded dynamic cache key must have non-negative id_key, got "
+        << key << ". This is a TorchTPU bug.";
+  }
   // Bind by reference: both operands are lvalues of the same type, so the
   // conditional is an lvalue and no map copy happens.
   auto& cache = is_unbounded ? unbounded_dynamic_cache_ : executable_cache_;

@@ -321,9 +321,9 @@ class UniqueCountsKernel {
   StagedOutput staged_;
 };
 
-template <mlir::ElementType kDtype, UniqueOutput kOutputType>
-absl::StatusOr<kiln::Kernel> BuildUniqueKernel() {
-  const xla::PrimitiveType type = ConvertTo<xla::PrimitiveType>(kDtype);
+absl::StatusOr<kiln::Kernel> BuildUniqueKernel(const mlir::ElementType dtype,
+                                               const UniqueOutput output_type) {
+  const xla::PrimitiveType type = ConvertTo<xla::PrimitiveType>(dtype);
   TT_ASSIGN_OR_RETURN(const mlir::ElementType kernel_dtype,
                       ConvertTo<mlir::ElementType>(KernelInputType(type)));
   TT_ASSIGN_OR_RETURN(const kiln::DType kiln_dtype, ToKilnDType(kernel_dtype));
@@ -332,10 +332,11 @@ absl::StatusOr<kiln::Kernel> BuildUniqueKernel() {
       kiln::GridSpec{.name = "main"},
       kiln::InSpec::Hbm(kiln_dtype(kiln::kDynamic)), kiln::InSpec::Hbm(rows),
       kiln::OutSpec::Hbm(rows),
-      [type](kiln::HbmRef x, kiln::HbmRef /*destination*/, kiln::HbmRef out) {
+      [type, output_type](kiln::HbmRef x, kiln::HbmRef /*destination*/,
+                          kiln::HbmRef out) {
         // The output aliases the private destination; only the output is
         // written.
-        if constexpr (kOutputType == UniqueOutput::kValues) {
+        if (output_type == UniqueOutput::kValues) {
           UniqueValuesKernel(x, out, type).Build();
         } else {
           UniqueCountsKernel(x, out, type).Build();
@@ -343,11 +344,11 @@ absl::StatusOr<kiln::Kernel> BuildUniqueKernel() {
       });
 }
 
-template <mlir::ElementType kDtype, int64_t kInputTileMinor>
-std::vector<xla::Shape> UniqueParameters() {
-  const xla::PrimitiveType type = ConvertTo<xla::PrimitiveType>(kDtype);
+std::vector<xla::Shape> UniqueParameters(const mlir::ElementType dtype,
+                                         const int64_t input_tile_minor) {
+  const xla::PrimitiveType type = ConvertTo<xla::PrimitiveType>(dtype);
   const xla::Shape input = MakeUnboundedShape(
-      type, /*rank=*/1, Default1DLayout(type, kInputTileMinor).tiles());
+      type, /*rank=*/1, Default1DLayout(type, input_tile_minor).tiles());
   return {input, MakeS32RowViewShape(), MakeRuntimeDimsShape(1),
           MakeRuntimeDimsShape(2)};
 }
@@ -365,19 +366,28 @@ absl::StatusOr<xla::Shape> CountsPhysicalShape(const Shape& logical,
   return shape;
 }
 
+absl::StatusOr<std::unique_ptr<xla::PjRtLoadedExecutable>>
+BuildUniqueExecutable(const mlir::ElementType dtype,
+                      const UniqueOutput output_type,
+                      const int64_t input_tile_minor, xla::PjRtClient& client,
+                      UniqueCompileOptions compile_options) {
+  TT_ASSIGN_OR_RETURN(kiln::Kernel kernel,
+                      BuildUniqueKernel(dtype, output_type));
+  return CompileMosaicKernel(
+      client, std::move(compile_options), std::move(kernel),
+      UniqueParameters(dtype, input_tile_minor), MakeS32RowViewShape(),
+      /*operand_to_metadata=*/{2, 3, -1, -1},
+      /*aliased_parameter=*/1,
+      MakeKernelInputTypeTransform(ConvertTo<xla::PrimitiveType>(dtype)));
+}
+
 template <mlir::ElementType kDtype, UniqueOutput kOutputType,
           int64_t kInputTileMinor>
 absl::StatusOr<std::unique_ptr<xla::PjRtLoadedExecutable>>
-BuildUniqueExecutable(xla::PjRtClient& client,
-                      UniqueCompileOptions compile_options) {
-  TT_ASSIGN_OR_RETURN(kiln::Kernel kernel,
-                      (BuildUniqueKernel<kDtype, kOutputType>()));
-  return CompileMosaicKernel(
-      client, std::move(compile_options), std::move(kernel),
-      UniqueParameters<kDtype, kInputTileMinor>(), MakeS32RowViewShape(),
-      /*operand_to_metadata=*/{2, 3, -1, -1},
-      /*aliased_parameter=*/1,
-      MakeKernelInputTypeTransform(ConvertTo<xla::PrimitiveType>(kDtype)));
+BuildUniqueExecutableFn(xla::PjRtClient& client,
+                        UniqueCompileOptions compile_options) {
+  return BuildUniqueExecutable(kDtype, kOutputType, kInputTileMinor, client,
+                               std::move(compile_options));
 }
 
 // Whether the kernel for `input_type` inputs with tile `input_tile_minor`
@@ -411,22 +421,18 @@ bool IsCompatible(const xla::PrimitiveType input_type,
                                                             output_type, u))});
 }
 
-template <mlir::ElementType kDtype, UniqueOutput kOutputType,
-          int64_t kInputTileMinor>
-UnboundedDynamicExecutionMetadata MakeUniqueMetadata() {
-  // One logical input, the sorted input of `kDtype`. The output is a donated
+UnboundedDynamicExecutionMetadata MakeUniqueMetadata(
+    const mlir::ElementType dtype, const UniqueOutput output_type,
+    const int64_t input_tile_minor,
+    const UnboundedDynamicExecutionMetadata::CompatibilityFunc is_compatible) {
+  // One logical input, the sorted input of `dtype`. The output is a donated
   // output: `Execute` allocates it directly in the S32[R,128] view the kernel
   // was compiled against.
   return MakeUnaryDonatedOutputMetadata(
-      UniqueParameters<kDtype, kInputTileMinor>(),
-      kOutputType == UniqueOutput::kCounts ? CountsPhysicalShape
+      UniqueParameters(dtype, input_tile_minor),
+      output_type == UniqueOutput::kCounts ? CountsPhysicalShape
                                            : Vector32RowViewShape,
-      BitcastToLogical1D,
-      [](absl::Span<const Shape> input_shapes,
-         absl::Span<const Shape> output_shapes) {
-        return IsCompatible(ConvertTo<xla::PrimitiveType>(kDtype),
-                            kInputTileMinor, input_shapes, output_shapes);
-      });
+      BitcastToLogical1D, is_compatible);
 }
 
 template <mlir::ElementType kDtype, UniqueOutput kOutputType,
@@ -437,9 +443,15 @@ UnboundedDynamicKernelRegistration GetUniqueKernel(const UniqueKernelId id) {
       .kernel =
           UnboundedDynamicKernel{
               .build =
-                  BuildUniqueExecutable<kDtype, kOutputType, kInputTileMinor>,
-              .metadata =
-                  MakeUniqueMetadata<kDtype, kOutputType, kInputTileMinor>(),
+                  BuildUniqueExecutableFn<kDtype, kOutputType, kInputTileMinor>,
+              .metadata = MakeUniqueMetadata(
+                  kDtype, kOutputType, kInputTileMinor,
+                  [](absl::Span<const Shape> input_shapes,
+                     absl::Span<const Shape> output_shapes) {
+                    return IsCompatible(ConvertTo<xla::PrimitiveType>(kDtype),
+                                        kInputTileMinor, input_shapes,
+                                        output_shapes);
+                  }),
               .key = MakeUnboundedDynamicKernelCacheKey(
                   UnaryOpExtentlessKey(
                       counts ? OpName::kUniqueCountsFromSorted

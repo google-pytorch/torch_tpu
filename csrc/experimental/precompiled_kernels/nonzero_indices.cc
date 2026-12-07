@@ -21,11 +21,12 @@
 #include <limits>
 #include <memory>
 #include <numeric>
+#include <optional>
 #include <utility>
 #include <vector>
 
 #include "absl/functional/any_invocable.h"
-#include "absl/log/absl_log.h"
+#include "absl/log/absl_check.h"
 #include "absl/status/statusor.h"
 #include "absl/types/span.h"
 #include "csrc/common/compilation.h"
@@ -98,33 +99,32 @@ struct NonzeroElement {
   int64_t mask;
 };
 
-// Get the datatype, number of elements per word and datatype specific mask for
-// nonzero detection
-constexpr NonzeroElement GetNonzeroElement(const mlir::ElementType dtype) {
+// Returns the datatype, number of elements per word, and datatype-specific mask
+// for nonzero detection, or nullopt if `dtype` is unsupported.
+constexpr std::optional<NonzeroElement> FindNonzeroElement(
+    const mlir::ElementType dtype) {
   switch (dtype) {
     case mlir::ElementType::F32:
-      return {mlir::ElementType::F32, 1, 0x7fffffff};
+      return NonzeroElement{mlir::ElementType::F32, 1, 0x7fffffff};
     case mlir::ElementType::I32:
     case mlir::ElementType::UI32:
-      return {mlir::ElementType::I32, 1, -1};
+      return NonzeroElement{mlir::ElementType::I32, 1, -1};
     case mlir::ElementType::BF16:
       // Only the exponent: TPU computations flush BF16 subnormals to zero as
       // they read them, and GetNonzeroMask checks the same exponent bits so
       // host constant folding agrees and K counts exactly the elements found.
-      return {mlir::ElementType::UI16, 2, 0x7f80};
+      return NonzeroElement{mlir::ElementType::UI16, 2, 0x7f80};
     case mlir::ElementType::F16:
-      return {mlir::ElementType::UI16, 2, 0x7fff};
+      return NonzeroElement{mlir::ElementType::UI16, 2, 0x7fff};
     case mlir::ElementType::I16:
     case mlir::ElementType::UI16:
-      return {mlir::ElementType::UI16, 2, 0xffff};
+      return NonzeroElement{mlir::ElementType::UI16, 2, 0xffff};
     case mlir::ElementType::I8:
     case mlir::ElementType::UI8:
     case mlir::ElementType::PRED:
-      return {mlir::ElementType::UI8, 4, 0xff};
+      return NonzeroElement{mlir::ElementType::UI8, 4, 0xff};
     default:
-      ABSL_LOG(FATAL)  // CRASH_OK=unreachable for registered dtypes
-          << "Unsupported nonzero dtype: " << ToString(dtype)
-          << ". This is a TorchTPU bug.";
+      return std::nullopt;
   }
 }
 
@@ -463,38 +463,42 @@ BitcastToLogicalIndices(std::vector<std::unique_ptr<xla::PjRtBuffer>> results,
   return results;
 }
 
-// Returns the input layout of the buffer contract for rank-`kRank` `kDtype`
-// inputs whose first tile is T(8,kTileMinorDim) or T(kTileMinorDim); see the
-// header. A rank-one F32 array is stored in logical order whatever its tile,
-// and the kernel reads no further than the T(128) padding, so the 1-D kernels
-// differ only in this layout. Layouts of 16-bit and 8-bit dtypes add inner
-// tiles that pack two or four rows (of 128 elements for rank one) to a word,
-// which loads unpack.
-template <mlir::ElementType kDtype, int kRank, int64_t kTileMinorDim>
-xla::Layout NonzeroInputLayout() {
-  Indices minor_to_major(kRank);
+// Returns the input layout of the buffer contract for rank-`rank` inputs whose
+// first tile is T(8,tile_minor_dim) or T(tile_minor_dim); see the header. A
+// rank-one F32 array is stored in logical order whatever its tile, and the
+// kernel reads no further than the T(128) padding, so the 1-D kernels differ
+// only in this layout. Layouts of 16-bit and 8-bit dtypes add inner tiles that
+// pack two or four rows (of 128 elements for rank one) to a word, which loads
+// unpack.
+xla::Layout NonzeroInputLayout(const NonzeroElement& element,
+                               const int64_t rank,
+                               const int64_t tile_minor_dim) {
+  Indices minor_to_major(rank);
   std::iota(minor_to_major.rbegin(), minor_to_major.rend(), 0);
-  std::vector<xla::Tile> tiles = {kRank == 1 ? xla::Tile({kTileMinorDim})
-                                             : xla::Tile({8, kTileMinorDim})};
-  constexpr int64_t kPerWord = GetNonzeroElement(kDtype).per_word;
-  static_assert(kTileMinorDim >= (kRank == 1 ? kPerWord : 1) * kLanes,
-                "Tile minor dim must be at least the DMA granule.");
-  if constexpr (kPerWord > 1 && kRank == 1) {
+  std::vector<xla::Tile> tiles = {rank == 1 ? xla::Tile({tile_minor_dim})
+                                            : xla::Tile({8, tile_minor_dim})};
+  const int64_t per_word = element.per_word;
+  ABSL_DCHECK_GE(tile_minor_dim, (rank == 1 ? per_word : 1) * kLanes)
+      << "Tile minor dim must be at least the DMA granule. This is a TorchTPU "
+         "bug.";
+  if (per_word > 1 && rank == 1) {
     tiles.push_back(xla::Tile({kLanes}));
   }
-  if constexpr (kPerWord > 1) {
-    tiles.push_back(xla::Tile({kPerWord, 1}));
+  if (per_word > 1) {
+    tiles.push_back(xla::Tile({per_word, 1}));
   }
   return xla::Layout(minor_to_major, tiles);
 }
 
 // Returns the parameters for the nonzero indices kernel.
-template <mlir::ElementType kDtype, int kRank, int64_t kTileMinorDim>
-std::vector<xla::Shape> NonzeroParameters() {
+std::vector<xla::Shape> NonzeroParameters(const mlir::ElementType dtype,
+                                          const NonzeroElement& element,
+                                          const int64_t rank,
+                                          const int64_t tile_minor_dim) {
   const xla::Shape input = MakeUnboundedShape(
-      ConvertTo<xla::PrimitiveType>(kDtype), kRank,
-      NonzeroInputLayout<kDtype, kRank, kTileMinorDim>().tiles());
-  return {input, MakeS32RowViewShape(), MakeRuntimeDimsShape(kRank),
+      ConvertTo<xla::PrimitiveType>(dtype), rank,
+      NonzeroInputLayout(element, rank, tile_minor_dim).tiles());
+  return {input, MakeS32RowViewShape(), MakeRuntimeDimsShape(rank),
           MakeRuntimeDimsShape(2)};
 }
 
@@ -507,7 +511,8 @@ bool IsCompatible(const absl::Span<const Shape> input_shapes,
   // Unbounded dynamic HLO bitcasts, e.g. PRED->U8, require XLA:TPU support
   // added in libtpu 0.0.54.dev20261125.
   // TODO(suzukiryo): Remove when libtpu version updated in OSS
-  if constexpr (GetNonzeroElement(kDtype).kernel_dtype != kDtype) {
+  constexpr NonzeroElement kElement = *FindNonzeroElement(kDtype);
+  if constexpr (kElement.kernel_dtype != kDtype) {
     constexpr Version kMinLibtpuForUnboundedDynamicBitcast(
         0, 0, 54, Version::Dev(20261125));
     if (GetLibtpuVersion() < kMinLibtpuForUnboundedDynamicBitcast) {
@@ -533,9 +538,8 @@ bool IsCompatible(const absl::Span<const Shape> input_shapes,
     slices *= in_dims[axis];  // Both < 2^31, so int64_t cannot overflow.
     if (slices > kMaxInt32) return false;
   }
-  return HasDeviceLayouts(
-             input_shapes,
-             {NonzeroInputLayout<kDtype, kRank, kTileMinorDim>()}) &&
+  return HasDeviceLayouts(input_shapes, {NonzeroInputLayout(kElement, kRank,
+                                                            kTileMinorDim)}) &&
          HasDeviceLayouts(
              output_shapes,
              {xla::Layout({0, 1}, {xla::Tile({TileRows(kRank), 128})})});
@@ -543,61 +547,75 @@ bool IsCompatible(const absl::Span<const Shape> input_shapes,
 
 // Returns the UnboundedDynamicExecutionMetadata for the nonzero indices
 // kernel.
-template <mlir::ElementType kDtype, int kRank, int64_t kTileMinorDim>
-UnboundedDynamicExecutionMetadata MakeNonzeroDynamicMetadata() {
+UnboundedDynamicExecutionMetadata MakeNonzeroDynamicMetadata(
+    const mlir::ElementType dtype, const int64_t rank,
+    const int64_t tile_minor_dim,
+    const UnboundedDynamicExecutionMetadata::CompatibilityFunc is_compatible) {
+  const std::optional<NonzeroElement> element = FindNonzeroElement(dtype);
+  ABSL_CHECK(  // CRASH_OK=caller validates supported nonzero dtype
+      element.has_value());
   // One logical input, the [...,M,N] or [N] payload. The
-  // S64[K,kRank] destination is a donated output: `Execute` allocates it
+  // S64[K,rank] destination is a donated output: `Execute` allocates it
   // directly in the S32[R,128] view the kernel was compiled against, so callers
   // never see the physical view.
   return MakeUnaryDonatedOutputMetadata(
-      NonzeroParameters<kDtype, kRank, kTileMinorDim>(),
-      DestinationPhysicalShape, BitcastToLogicalIndices,
-      IsCompatible<kDtype, kRank, kTileMinorDim>);
+      NonzeroParameters(dtype, *element, rank, tile_minor_dim),
+      DestinationPhysicalShape, BitcastToLogicalIndices, is_compatible);
 }
 
-// Returns an HLO operands transform for `kDtype`, or null if the kernel reads
-// `kDtype` directly. Other dtypes are bitcast to the kernel dtype of the same
+// Returns an HLO operands transform for `dtype`, or null if the kernel reads
+// `dtype` directly. Other dtypes are bitcast to the kernel dtype of the same
 // width, which TPU stores with the same layout, e.g. PRED or S8 to U8, or BF16
 // to U16;
 // see NonzeroElement.
-template <mlir::ElementType kDtype>
-OperandsTransform MakeNonzeroOperandsTransform() {
-  constexpr mlir::ElementType kKernelDtype =
-      GetNonzeroElement(kDtype).kernel_dtype;
-  if constexpr (kDtype == kKernelDtype) {
+OperandsTransform MakeNonzeroOperandsTransform(const mlir::ElementType dtype,
+                                               const NonzeroElement& element) {
+  if (dtype == element.kernel_dtype) {
     return nullptr;
-  } else {
-    return [](xla::HloComputation::Builder& builder,
-              absl::Span<xla::HloInstruction*> operands) {
-      xla::Shape shape = operands[0]->shape();
-      shape.set_element_type(ConvertTo<xla::PrimitiveType>(kKernelDtype));
-      operands[0] = builder.AddInstruction(
-          xla::HloInstruction::CreateBitcast(shape, operands[0]));
-    };
   }
+  const xla::PrimitiveType target_type =
+      ConvertTo<xla::PrimitiveType>(element.kernel_dtype);
+  return [target_type](xla::HloComputation::Builder& builder,
+                       absl::Span<xla::HloInstruction*> operands) {
+    xla::Shape shape = operands[0]->shape();
+    shape.set_element_type(target_type);
+    operands[0] = builder.AddInstruction(
+        xla::HloInstruction::CreateBitcast(shape, operands[0]));
+  };
 }
 
-// Builds and compiles the Mosaic nonzero kernel for rank-`kRank` inputs. See
+// Builds and compiles the Mosaic nonzero kernel for rank-`rank` inputs. See
 // `GetNonzeroUnboundedDynamicKernels` in the header for their contracts.
-template <mlir::ElementType kDtype, int kRank, int64_t kTileMinorDim>
 absl::StatusOr<std::unique_ptr<xla::PjRtLoadedExecutable>>
-BuildNonzeroIndicesExecutable(xla::PjRtClient& client,
+BuildNonzeroIndicesExecutable(const mlir::ElementType dtype, const int64_t rank,
+                              const int64_t tile_minor_dim,
+                              xla::PjRtClient& client,
                               UniqueCompileOptions compile_options) {
-  constexpr NonzeroElement kElement = GetNonzeroElement(kDtype);
+  const std::optional<NonzeroElement> element = FindNonzeroElement(dtype);
+  ABSL_CHECK(  // CRASH_OK=caller validates supported nonzero dtype
+      element.has_value());
   TT_ASSIGN_OR_RETURN(const kiln::DType kiln_dtype,
-                      ToKilnDType(kElement.kernel_dtype));
+                      ToKilnDType(element->kernel_dtype));
   TT_ASSIGN_OR_RETURN(kiln::Kernel kernel,
-                      BuildNonzeroIndices(kRank, kiln_dtype, kElement.mask));
+                      BuildNonzeroIndices(rank, kiln_dtype, element->mask));
   return CompileMosaicKernel(
       client, std::move(compile_options), std::move(kernel),
-      NonzeroParameters<kDtype, kRank, kTileMinorDim>(), MakeS32RowViewShape(),
-      {2, 3, -1, -1},
-      /*aliased_parameter=*/1, MakeNonzeroOperandsTransform<kDtype>());
+      NonzeroParameters(dtype, *element, rank, tile_minor_dim),
+      MakeS32RowViewShape(), {2, 3, -1, -1},
+      /*aliased_parameter=*/1, MakeNonzeroOperandsTransform(dtype, *element));
+}
+
+template <mlir::ElementType kDtype, int kRank, int64_t kTileMinorDim>
+absl::StatusOr<std::unique_ptr<xla::PjRtLoadedExecutable>>
+BuildNonzeroIndicesExecutableFn(xla::PjRtClient& client,
+                                UniqueCompileOptions compile_options) {
+  return BuildNonzeroIndicesExecutable(kDtype, kRank, kTileMinorDim, client,
+                                       std::move(compile_options));
 }
 
 // Returns the id of the kernel for rank-`rank` inputs whose first tile has
 // minor dimension `tile_minor_dim`; see NonzeroKernelId.
-constexpr NonzeroKernelId GetNonzeroKernelId(const int rank,
+constexpr NonzeroKernelId GetNonzeroKernelId(const int64_t rank,
                                              const int64_t tile_minor_dim) {
   if (rank == 2) {
     return NonzeroKernelId::kNonzeroKGreaterThan2;
@@ -620,9 +638,10 @@ UnboundedDynamicKernelRegistration GetNonzeroUnboundedDynamicKernel() {
       .kernel =
           UnboundedDynamicKernel{
               .build =
-                  BuildNonzeroIndicesExecutable<kDtype, kRank, kTileMinorDim>,
-              .metadata =
-                  MakeNonzeroDynamicMetadata<kDtype, kRank, kTileMinorDim>(),
+                  BuildNonzeroIndicesExecutableFn<kDtype, kRank, kTileMinorDim>,
+              .metadata = MakeNonzeroDynamicMetadata(
+                  kDtype, kRank, kTileMinorDim,
+                  IsCompatible<kDtype, kRank, kTileMinorDim>),
               .key = MakeUnboundedDynamicKernelCacheKey(
                   UnaryOpExtentlessKey(OpName::kNonzero, kRank, kDtype,
                                        /*out_rank=*/2, mlir::ElementType::I64),
@@ -639,7 +658,7 @@ void AppendNonzeroKernels(
   // 1-D: one kernel for each of XLA's default 1-D tiles for `kDtype`, T(B),
   // that holds at least one 128-word storage row. NonzeroInputLayout adds the
   // rest of the layout, e.g. the (128)(4,1) of U8[N]{0:T(1024)(128)(4,1)}.
-  constexpr int64_t kPerWord = GetNonzeroElement(kDtype).per_word;
+  constexpr int64_t kPerWord = FindNonzeroElement(kDtype)->per_word;
   kernels.push_back(GetNonzeroUnboundedDynamicKernel<kDtype, 1, 1024>());
   kernels.push_back(GetNonzeroUnboundedDynamicKernel<kDtype, 1, 512>());
   if constexpr (kPerWord <= 2) {  // 32-bit and 16-bit
