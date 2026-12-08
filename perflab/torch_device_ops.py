@@ -14,21 +14,20 @@
 
 """TorchDeviceOps: the torch implementation of the DeviceOps protocol."""
 
-import collections
-from collections.abc import Callable, Sequence
 import datetime
 from typing import Any
 
 import torch
 from torch.distributed import distributed_c10d as c10d
-from torch_tpu._internal.benchmarks import xprof_adapter
+from perflab import common
+from perflab import device_ops as device_ops_lib
 from perflab import device_utils
+from perflab import probes
 from perflab import target as target_lib
 
 _MB = 2**20
-_NS_PER_SECOND = 1e9
 # Exceeds XprofContext's 30s ProfilerLock retry delay
-# (measure._XPROF_START_RETRY_DELAY_SECONDS) while failing fast well below the
+# (probes._XPROF_START_RETRY_DELAY_SECONDS) while failing fast well below the
 # 1800s target timeout (perflab/flags.py).
 _HOST_BARRIER_TIMEOUT = datetime.timedelta(seconds=300)
 
@@ -65,71 +64,6 @@ def _store_host_barrier(
     ) from e
 
 
-def _merge_intervals(intervals: Sequence[tuple[int, int]]) -> int:
-  """Returns the total duration of the union of (start, end) intervals."""
-  if not intervals:
-    return 0
-  sorted_intervals = sorted(intervals)
-  cur_start, cur_end = sorted_intervals[0]
-  total = 0
-  for start, end in sorted_intervals[1:]:
-    if start <= cur_end:
-      if end > cur_end:
-        cur_end = end
-    else:
-      total += cur_end - cur_start
-      cur_start, cur_end = start, end
-  total += cur_end - cur_start
-  return total
-
-
-def _cuda_device_time_from_profile(prof: Any) -> float:
-  """Computes active CUDA device time in seconds from a torch.profiler run.
-
-  Sums the union of CUDA device execution intervals (excluding pre-launch CPU
-  overhead and inter-kernel host idle gaps) per GPU device and returns the max
-  across devices, or -1.0 if no CUDA execution events were captured.
-
-  Args:
-    prof: A completed `torch.profiler.profile` context.
-
-  Returns:
-    Active CUDA device execution time in seconds, or -1.0 if unavailable.
-  """
-  kineto_results = getattr(
-      getattr(prof, "profiler", None), "kineto_results", None
-  )
-  if kineto_results is None:
-    return -1.0
-
-  intervals_by_device: dict[int, list[tuple[int, int]]] = (
-      collections.defaultdict(list)
-  )
-  for event in kineto_results.events():
-    if event.device_type() != torch.autograd.DeviceType.CUDA:
-      continue
-    if getattr(event, "activity_type", lambda: "")() == "gpu_user_annotation":
-      continue
-    if getattr(event, "is_user_annotation", lambda: False)():
-      continue
-    if getattr(event, "is_hidden_event", lambda: False)():
-      continue
-    if event.name() == "Context Sync":
-      continue
-    start_ns = int(event.start_ns())
-    end_ns = int(event.end_ns())
-    if end_ns > start_ns:
-      device_index = int(getattr(event, "device_index", lambda: 0)())
-      intervals_by_device[device_index].append((start_ns, end_ns))
-
-  if not intervals_by_device:
-    return -1.0
-  max_ns = max(
-      _merge_intervals(intervals) for intervals in intervals_by_device.values()
-  )
-  return float(max_ns) / _NS_PER_SECOND if max_ns > 0 else -1.0
-
-
 class DeviceCountMismatch(RuntimeError):
   """Declared platform wants N devices but the host has M.
 
@@ -150,26 +84,125 @@ def get_torch_dtype(dtype: target_lib.DType) -> torch.dtype:
   return _TORCH_DTYPE_MAP[dtype]
 
 
+class DistributedCoordinator:
+  """Coordinator backed by `torch.distributed` collectives and store barriers."""
+
+  def __init__(self, device: torch.device) -> None:
+    """Initializes the coordinator.
+
+    Args:
+      device: Local PyTorch device used to allocate scalar collective tensors.
+    """
+    self._device = device
+
+  def all_max(self, value: int) -> int:
+    """Returns the maximum `value` proposed across all ranks."""
+    # int32, as TorchTPU's all_reduce only sums and averages 64-bit integers.
+    proposal = torch.tensor([value], dtype=torch.int32, device=self._device)
+    torch.distributed.all_reduce(proposal, op=torch.distributed.ReduceOp.MAX)
+    return int(proposal.item())
+
+  def host_barrier(self) -> None:
+    """Blocks on the host until all distributed ranks arrive."""
+    world_size = torch.distributed.get_world_size()
+    if world_size <= 1:
+      return
+    store = c10d._get_default_store()  # pylint: disable=protected-access
+    rank = torch.distributed.get_rank()
+    seq = store.add(f"perflab_host_barrier:seq:{rank}", 1) - 1
+    _store_host_barrier(
+        store,
+        world_size,
+        barrier_key=_host_barrier_key(seq),
+    )
+
+
 class TorchDeviceOps:
-  """DeviceOps for the torch framework
+  """Device primitives for the torch framework.
 
   On construction it materialises the torch device/dtype from the
-  Target and validates the declared device count against the real host.
+  Target and validates the declared device count against the real host unless a
+  `DistributedCoordinator` is supplied.
   """
 
   def __init__(
       self,
       target: target_lib.Target,
+      *,
+      coordinator: device_ops_lib.Coordinator | None = None,
   ) -> None:
+    """Initializes PyTorch device primitives for `target`.
+
+    Args:
+      target: Benchmark target specifying platform, device kind, and dtype.
+      coordinator: Optional collective coordinator; defaults to
+        `SingleProcessCoordinator` when `None`.
+    """
     self.target = target
+    self._coordinator = (
+        coordinator
+        if coordinator is not None
+        else device_ops_lib.SingleProcessCoordinator()
+    )
 
     self.device = self._materialise_device()
     self.dtype = get_torch_dtype(self.target.dtype)
 
     # In distributed mode, each worker process only sees its single assigned
     # addressable device (device_count() == 1), so skip the host-level check.
-    if not torch.distributed.is_initialized():
+    if not isinstance(self._coordinator, DistributedCoordinator):
       self._validate_device_count()
+
+  @property
+  def can_reset_peak(self) -> bool:
+    """Whether `reset_peak()` reliably clears the device peak-memory counter."""
+    return self.target.device_kind != target_lib.DeviceKind.CPU
+
+  def is_out_of_memory(self, exc: BaseException) -> bool:
+    """Returns whether `exc` represents a Torch or device out-of-memory error."""
+    return common.is_out_of_memory(exc)
+
+  def to_backend(
+      self,
+      coordinator: device_ops_lib.Coordinator | None = None,
+      *,
+      enable_xprof: bool = False,
+      capture: bool = True,
+  ) -> device_ops_lib.Backend:
+    """Builds a capability `Backend` backed directly by this ops instance.
+
+    Args:
+      coordinator: Collective coordinator for cross-rank barriers and step-count
+        agreement. When `None`, falls back to the coordinator bound at
+        construction (defaulting to `SingleProcessCoordinator`).
+      enable_xprof: Whether XProf warmup tracing and XProf-based device timing
+        are enabled. Ignored when `capture` is `False`; CUDA event/Kineto timing
+        remains active regardless of `enable_xprof` when `capture` is `True`.
+      capture: Whether this rank captures profiling traces and device-time
+        measurements (`True` on single-device and global rank 0; `False` on
+        non-rank-0 workers so probes are omitted without breaking lockstep).
+
+    Returns:
+      A frozen `Backend` whose capability slots delegate to this instance.
+    """
+    resolved = coordinator if coordinator is not None else self._coordinator
+    tracer = probes.XprofWarmupTracer() if (enable_xprof and capture) else None
+    if not capture:
+      device_time = None
+    elif self.supports_event_device_time():
+      device_time = probes.CudaKinetoProbe(self)
+    elif enable_xprof:
+      device_time = probes.XProfProbe(self.get_device_time_from_xspace)
+    else:
+      device_time = None
+    return device_ops_lib.Backend(
+        sync=self,
+        coordinator=resolved,
+        memory=self,
+        compile_counter=self,
+        tracer=tracer,
+        device_time=device_time,
+    )
 
   def _materialise_device(self) -> torch.device:
     kind = self.target.device_kind.value
@@ -248,40 +281,30 @@ class TorchDeviceOps:
     if self.target.device_kind == target_lib.DeviceKind.TPU:
       device_utils.synchronize("tpu", tensors)
 
-  def reset_peak_memory(self) -> None:
+  def reset_peak(self) -> None:
     """Reset the peak-memory counter."""
     if self.target.device_kind != target_lib.DeviceKind.CPU:
       torch.accelerator.synchronize()
       torch.accelerator.reset_peak_memory_stats(self.device)
 
-  def release_cached_memory(self) -> None:
+  def release_cached(self) -> None:
     """Releases the device memory that the allocator caches but doesn't use."""
     if self.target.device_kind != target_lib.DeviceKind.CPU:
       torch.accelerator.synchronize()
       torch.accelerator.empty_cache()
 
-  def peak_memory_mb(self) -> float:
+  def peak_mb(self) -> float:
     """Peak device memory in MB since the last reset."""
     if self.target.device_kind == target_lib.DeviceKind.CPU:
       return 0.0
     return torch.accelerator.max_memory_allocated(self.device) / _MB
 
-  def allocated_memory_mb(self) -> float | None:
+  def allocated_mb(self) -> float | None:
     """Current allocated device memory in MB, or None on CPU."""
     if self.target.device_kind == target_lib.DeviceKind.CPU:
       return None
     torch.accelerator.synchronize()
     return torch.accelerator.memory_allocated(self.device) / _MB
-
-  def get_device_time(self, session_id: str | None = None) -> float:
-    """Total active device time in seconds across profiling steps from XSpace."""
-    if not session_id:
-      return -1.0
-    try:
-      client = xprof_adapter.XprofAnalysisClient()
-      return device_utils.get_max_total_device_time(session_id, client)
-    except Exception:  # pylint: disable=broad-except
-      return -1.0
 
   def get_device_time_from_xspace(
       self,
@@ -297,60 +320,7 @@ class TorchDeviceOps:
     """Returns whether this backend can measure per-step device time via device events."""
     return self.target.device_kind == target_lib.DeviceKind.CUDA
 
-  def measure_step_device_time(self, step_fn: Callable[[], Any]) -> float:
-    """Executes one step and returns its active device time in seconds, or -1.0."""
-    if not self.supports_event_device_time():
-      out = step_fn()
-      self.await_result(out)
-      self.check_result(out)
-      return -1.0
-    self.await_result(None)
-    with torch.profiler.profile(
-        activities=[torch.profiler.ProfilerActivity.CUDA],
-        record_shapes=False,
-    ) as prof:
-      out = step_fn()
-      self.await_result(out)
-    self.check_result(out)
-    return _cuda_device_time_from_profile(prof)
-
-  def agree_on_step_count(self, steps: int) -> int:
-    """Returns the largest step count proposed by the benchmark's processes.
-
-    The processes of a distributed benchmark must run the same number of steps,
-    as each step runs collectives across them.
-
-    Args:
-      steps: The step count that this process proposes.
-    """
-    if not torch.distributed.is_initialized():
-      return steps
-    # int32, as TorchTPU's all_reduce only sums and averages 64-bit integers.
-    proposal = torch.tensor([steps], dtype=torch.int32, device=self.device)
-    torch.distributed.all_reduce(proposal, op=torch.distributed.ReduceOp.MAX)
-    return int(proposal.item())
-
-  def host_barrier(self) -> None:
-    """Blocks on the host until all distributed ranks reach this point.
-
-    Every rank must call `host_barrier()` the same number of times per
-    process-group store lifecycle.
-    """
-    if not torch.distributed.is_initialized():
-      return
-    world_size = torch.distributed.get_world_size()
-    if world_size <= 1:
-      return
-    store = c10d._get_default_store()  # pylint: disable=protected-access
-    rank = torch.distributed.get_rank()
-    seq = store.add(f"perflab_host_barrier:seq:{rank}", 1) - 1
-    _store_host_barrier(
-        store,
-        world_size,
-        barrier_key=_host_barrier_key(seq),
-    )
-
-  def compile_count(self) -> int:
+  def count(self) -> int:
     """Monotonic count of successfully compiled frames this process."""
     if self.target.platform_spec.kind == target_lib.DeviceKind.TPU:
       return getattr(torch, "tpu")._get_cache_misses()  # pylint: disable=protected-access

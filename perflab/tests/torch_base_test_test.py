@@ -28,7 +28,6 @@ from perflab import context as context_lib
 from perflab import discovery as discovery_lib
 from perflab import export as export_lib
 from perflab import flags as flags_lib
-from perflab import measure as measure_lib
 from perflab import mode as mode_lib
 from perflab import registry as registry_lib
 from perflab import step_lib
@@ -186,9 +185,9 @@ class RunCaseTest(seed_test_utils.RepeatableTest):
             (flags_lib.SKIP_BEHAVIOR, "skip"),
             (flags_lib.DRY_RUN, False),
             (flags_lib.COUNT_FLOPS, False),
-            (measure_lib.MIN_WARMUP_STEPS, 1),
-            (measure_lib.MAX_WARMUP_STEPS, 1),
-            (measure_lib.POST_WARMUP_STEPS, 0),
+            (flags_lib.MIN_WARMUP_STEPS, 1),
+            (flags_lib.MAX_WARMUP_STEPS, 1),
+            (flags_lib.POST_WARMUP_STEPS, 0),
         )
     )
     self.exported = []

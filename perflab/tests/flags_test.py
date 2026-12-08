@@ -41,7 +41,7 @@ class FakeTensorModeValidatorTest(seed_test_utils.RepeatableTest):
     with (
         mock.patch.dict(os.environ, {target_lib.PLATFORM_ENV_VAR: "cpu"}),
         flagsaver.flagsaver(
-            (context_lib.RUN_SCOPE, run_scope),
+            (flags_lib.RUN_SCOPE, run_scope),
             (flags_lib.FAKE_TENSOR_MODE, True),
         ),
     ):
@@ -70,7 +70,7 @@ class CollectionFlagValuesTest(seed_test_utils.RepeatableTest):
   ) -> tuple[context_lib.RunScope, bool]:
     # Unparsed flags, as when a benchmark binary collects its cases at import.
     import_time_flags = flags.FlagValues()
-    for flag in (context_lib.RUN_SCOPE, flags_lib.FAKE_TENSOR_MODE):
+    for flag in (flags_lib.RUN_SCOPE, flags_lib.FAKE_TENSOR_MODE):
       import_time_flags[flag.name] = copy.deepcopy(flags.FLAGS[flag.name])
     with (
         mock.patch.object(flags, "FLAGS", import_time_flags),
@@ -82,7 +82,7 @@ class CollectionFlagValuesTest(seed_test_utils.RepeatableTest):
 
   def test_reads_parsed_flags(self):
     with flagsaver.flagsaver(
-        (context_lib.RUN_SCOPE, context_lib.RunScope.PRESUBMIT),
+        (flags_lib.RUN_SCOPE, context_lib.RunScope.PRESUBMIT),
         (flags_lib.FAKE_TENSOR_MODE, False),
     ):
       self.assertEqual(
@@ -235,7 +235,7 @@ class BatchSweepFlagsTest(seed_test_utils.RepeatableTest):
 
   def test_batch_sweep_requires_full_scope(self):
     with flagsaver.flagsaver(
-        (context_lib.RUN_SCOPE, context_lib.RunScope.FULL),
+        (flags_lib.RUN_SCOPE, context_lib.RunScope.FULL),
         (flags_lib.BATCH_SWEEP, True),
     ):
       self.assertTrue(flags_lib.BATCH_SWEEP.value)
@@ -243,7 +243,7 @@ class BatchSweepFlagsTest(seed_test_utils.RepeatableTest):
         flags.IllegalFlagValueError, "batch_sweep is only valid"
     ):
       with flagsaver.flagsaver(
-          (context_lib.RUN_SCOPE, context_lib.RunScope.PRESUBMIT),
+          (flags_lib.RUN_SCOPE, context_lib.RunScope.PRESUBMIT),
           (flags_lib.BATCH_SWEEP, True),
       ):
         pass
@@ -274,6 +274,69 @@ class BatchSweepFlagsTest(seed_test_utils.RepeatableTest):
           (flags_lib.BATCH_SWEEP, False), (flags_lib.BATCH_SWEEP_ONLY, True)
       ):
         pass
+
+
+class MeasureConfigFromFlagsTest(seed_test_utils.RepeatableTest):
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="event_probe_keeps_steps_when_xprof_disabled",
+          uses_xprof_device_time=False,
+          enable_xprof=False,
+          xprof_steps=2,
+          expected_steps=2,
+      ),
+      dict(
+          testcase_name="event_probe_keeps_steps_when_xprof_enabled",
+          uses_xprof_device_time=False,
+          enable_xprof=True,
+          xprof_steps=2,
+          expected_steps=2,
+      ),
+      dict(
+          testcase_name="event_probe_zero_when_xprof_steps_nonpositive",
+          uses_xprof_device_time=False,
+          enable_xprof=False,
+          xprof_steps=0,
+          expected_steps=0,
+      ),
+      dict(
+          testcase_name="xprof_probe_zero_when_xprof_disabled",
+          uses_xprof_device_time=True,
+          enable_xprof=False,
+          xprof_steps=2,
+          expected_steps=0,
+      ),
+      dict(
+          testcase_name="xprof_probe_keeps_steps_when_xprof_enabled",
+          uses_xprof_device_time=True,
+          enable_xprof=True,
+          xprof_steps=2,
+          expected_steps=2,
+      ),
+      dict(
+          testcase_name="xprof_probe_zero_when_xprof_steps_nonpositive",
+          uses_xprof_device_time=True,
+          enable_xprof=True,
+          xprof_steps=0,
+          expected_steps=0,
+      ),
+  )
+  def test_device_time_steps(
+      self,
+      uses_xprof_device_time: bool,
+      enable_xprof: bool,
+      xprof_steps: int,
+      expected_steps: int,
+  ):
+    with flagsaver.flagsaver(
+        (flags_lib.ENABLE_XPROF, enable_xprof),
+        (flags_lib.XPROF_STEPS, xprof_steps),
+    ):
+      config = flags_lib.measure_config_from_flags(
+          uses_xprof_device_time=uses_xprof_device_time
+      )
+    self.assertEqual(config.device_time_steps, expected_steps)
 
 
 if __name__ == "__main__":

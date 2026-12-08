@@ -164,7 +164,7 @@ class CompileConfigTest(seed_test_utils.RepeatableTest):
           self.subTest(batch_sweep=batch_sweep),
           _inductor_autotune_and_cudagraphs_off(),
           flagsaver.flagsaver(
-              (context_lib.RUN_SCOPE, context_lib.RunScope.FULL),
+              (flags_lib.RUN_SCOPE, context_lib.RunScope.FULL),
               (flags_lib.BATCH_SWEEP, batch_sweep),
           ),
       ):
@@ -181,7 +181,7 @@ class CompileConfigTest(seed_test_utils.RepeatableTest):
           self.subTest(platform=platform),
           _inductor_autotune_and_cudagraphs_off(),
           flagsaver.flagsaver(
-              (context_lib.RUN_SCOPE, context_lib.RunScope.FULL),
+              (flags_lib.RUN_SCOPE, context_lib.RunScope.FULL),
               (flags_lib.BATCH_SWEEP, True),
           ),
       ):

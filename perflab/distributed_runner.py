@@ -22,6 +22,7 @@ from collections.abc import Iterator
 from collections.abc import Mapping
 from collections.abc import Sequence
 import contextlib
+import dataclasses
 import enum
 import fnmatch
 import gc
@@ -434,10 +435,17 @@ def _measure_target(
   """Builds, optionally compiles, and measures `bench_target` on one rank."""
   spec = bench_target.spec
   mode = bench_target.mode
-  device_ops = torch_device_ops.TorchDeviceOps(target)
+  coordinator = torch_device_ops.DistributedCoordinator(
+      torch.device(target.device_kind.value)
+  )
+  ops = torch_device_ops.TorchDeviceOps(target, coordinator=coordinator)
+  backend = ops.to_backend(
+      enable_xprof=flags_lib.ENABLE_XPROF.value,
+      capture=(rank == 0),
+  )
   ctx = registry_lib.resolve_context(
       spec,
-      context_lib.Context(target=target, run_scope=context_lib.RUN_SCOPE.value),
+      context_lib.Context(target=target, run_scope=flags_lib.RUN_SCOPE.value),
   )
 
   factory_res = None
@@ -474,20 +482,23 @@ def _measure_target(
         compile_config = spec.compile_config or compile_lib.CompileConfig()
         stepper.compile(compile_config, ctx.target)
 
-      # Measure. Only rank 0 collects xprof and reports metrics: TPU xprof
-      # profiles every chip on the host from a single process, and starting
-      # concurrent sessions across processes sharing a multi-core chip races on
-      # the chip profiler lock. Every rank still runs the profiled steps, so all
-      # ranks run the same steps and their collectives match.
+      # Measure. Only rank 0 attaches warmup and device-time probes (see
+      # `backend` above) and reports metrics: TPU xprof profiles every chip on
+      # the host from a single process, and starting concurrent sessions across
+      # processes sharing a multi-core chip races on the chip profiler lock.
+      # Every rank derives the same `device_time_steps`, so all ranks run the
+      # same steps and their collectives match.
       logging.info("Rank %s calling measure...", rank)
-      metrics = measure_lib.measure(
-          stepper,
-          device_ops,
-          name=bench_target.name,
-          enable_xprof=flags_lib.ENABLE_XPROF.value,
-          capture_xprof=(rank == 0),
+      config = flags_lib.measure_config_from_flags(
+          uses_xprof_device_time=not ops.supports_event_device_time()
       )
-      metrics.step_work = step_work
+      metrics = measure_lib.measure(
+          step_lib.StepperAdapter(stepper),
+          backend,
+          config,
+          name=bench_target.name,
+      )
+      metrics = dataclasses.replace(metrics, step_work=step_work)
       logging.info(
           "Metrics for %s on rank %s: %s",
           bench_target.name,
