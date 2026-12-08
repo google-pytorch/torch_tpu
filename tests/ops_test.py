@@ -2263,24 +2263,10 @@ class TestOps(op_testing.OpInfoTestBase):
   def test_embedding_bag(self):
     self.do_test_op(
         "nn.functional.embedding_bag",
-        # TODO: add support for sparse embeddings, scale_grad_by_freq, and
-        # _embedding_bag_per_sample_weights_backward on TPU.
+        # TODO: add support for sparse embeddings and scale_grad_by_freq on TPU.
         skip_if=lambda variant, op_input: (
             op_input.kwargs.get("sparse", False)
             or op_input.kwargs.get("scale_grad_by_freq", False)
-            or (
-                op_testing._COMPUTE_GRAD.value
-                and (
-                    op_input.kwargs.get("per_sample_weights") is not None
-                    or len(op_input.args) >= 8
-                    and op_input.args[7] is not None
-                )
-            )
-        ),
-        # Override _OSS_SAMPLE_LIMIT (5) in grad mode since the first 7 golden
-        # samples use per_sample_weights and are filtered out by skip_if.
-        max_samples_per_op_dtype=(
-            16 if op_testing._COMPUTE_GRAD.value else None
         ),
     )
 
