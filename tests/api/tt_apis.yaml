@@ -20,11 +20,13 @@ torch.accelerator.current_stream: {category: Public Python API, defined_in: runt
 torch.accelerator.device_count: {category: Public Python API, defined_in: runtime, stage: Stable}
 torch.accelerator.device_index: {category: Public Python API, defined_in: runtime, stage: Stable}
 torch.accelerator.empty_cache: {category: Public Python API, defined_in: runtime, stage: Stable}
+torch.accelerator.empty_host_cache: {category: Public Python API, defined_in: runtime, stage: Stable}
 torch.accelerator.get_memory_info: {category: Public Python API, defined_in: runtime, stage: Stable}
 torch.accelerator.is_available: {category: Public Python API, defined_in: runtime, stage: Stable}
 torch.accelerator.max_memory_allocated: {category: Public Python API, defined_in: runtime, stage: Stable}
 torch.accelerator.max_memory_reserved: {category: Public Python API, defined_in: runtime, stage: Stable}
 torch.accelerator.memory.empty_cache: {category: Public Python API, defined_in: runtime, stage: Stable}
+torch.accelerator.memory.empty_host_cache: {category: Public Python API, defined_in: runtime, stage: Stable}
 torch.accelerator.memory.get_memory_info: {category: Public Python API, defined_in: runtime, stage: Stable}
 torch.accelerator.memory.max_memory_allocated: {category: Public Python API, defined_in: runtime, stage: Stable}
 torch.accelerator.memory.max_memory_reserved: {category: Public Python API, defined_in: runtime, stage: Stable}

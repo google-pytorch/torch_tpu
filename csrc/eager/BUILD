@@ -378,7 +378,6 @@ torch_tpu_cc_library(
     deps = [
         "//csrc/common:api_error_utils",
         "//csrc/common:error_utils",
-        "//csrc/common:warnings",
         "//csrc/pjrt:pjrt_state",
         "//shims/torch:aten_headers",
         "//shims/torch/c10/core:base_headers",
