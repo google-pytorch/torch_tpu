@@ -1763,6 +1763,33 @@ def _define_doc_filegroup(name):
         tags = ["no-ide"],
     )
 
+_SKILLS_PACKAGE_PREFIX = (
+    "third_party/py/torch_tpu/google/tools/_agent/plugins/coding/skills/"
+)
+
+# buildifier: disable=unnamed-macro
+def _check_skill_has_eval_suite():
+    """Fails if a google3 skill package has no `eval_suite` target."""
+    if not native.package_name().startswith(_SKILLS_PACKAGE_PREFIX):
+        return
+    rules = native.existing_rules().values()
+    if not [r for r in rules if r["kind"] == "_agent_skill"]:
+        return
+
+    # `eval_suite` generates a py_test whose main is the suite validator.
+    for r in rules:
+        if r["kind"] == "py_test" and str(r.get("main", "")).endswith(
+            "evalin/build_defs:suite_validator.py",
+        ):
+            return
+    fail("""\
+TorchTPU skill package //{} has an agent_skill but no eval_suite target.
+Add an EVAL.txtpb and an eval_suite target (see
+skills/tt_review_ops/BUILD), following
+//learning/gemini/agents/skills/eval_creator/SKILL.md.""".format(
+        native.package_name(),
+    ))
+
 # buildifier: disable=unnamed-macro
 def torch_tpu_package_end():
     """Marks the end of a standard package for torch_tpu.
@@ -1785,6 +1812,7 @@ def torch_tpu_package_end():
         name = "wheel_test_site_packages_recursive",
     )
     _define_test_suite(name = "all_tests")
+    _check_skill_has_eval_suite()
 
 def if_cuda_dep(dep):
     """Returns the dependency list if building with CUDA, else empty."""
