@@ -16,6 +16,7 @@
 
 #include "csrc/ops/scaled_dot_product_attention/scaled_dot_product_attention_shlo.h"
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <optional>
@@ -188,20 +189,12 @@ absl::StatusOr<mlir::MlirOp> ComputeScaledAttentionLogits(
 // attention inputs.
 absl::Status ValidateAttentionInputs(mlir::MlirOp query, mlir::MlirOp key,
                                      mlir::MlirOp value) {
-  const int64_t query_rank = GetTensorTypeOrDie(query).getRank();
   // The head count and head dim are used as concrete values below (e.g. the
   // GQA ratio and the default scale), so they must be static. Only batch and
   // sequence dimensions may be bounded dynamic.
   for (mlir::MlirOp input : {query, key, value}) {
     const mlir::RankedTensorType type = GetTensorTypeOrDie(input);
     const int64_t input_rank = type.getRank();
-    if (input_rank < 3 || input_rank != query_rank) {
-      return TT_ERROR(error::kInvalidArgument)
-             << "expected query, key and value "
-                "to have the same rank >= 3, got "
-             << query_rank << ", " << GetTensorTypeOrDie(key).getRank()
-             << " and " << GetTensorTypeOrDie(value).getRank();
-    }
     if (type.isDynamicDim(input_rank - 1) ||
         type.isDynamicDim(input_rank - 3)) {
       return TT_ERROR(error::kInvalidArgument)
@@ -438,6 +431,100 @@ mlir::MlirOp ComputeAttentionOutput(mlir::MLIRContext* context,
                                      precision_config);
 }
 
+// Broadcasts leading batch dimensions of 3D/4D MLIR `query`, `key`, and `value`
+// to a common rank and batch dimension using `BroadcastIfNeeded`, preserving
+// bounded dynamic batch dimensions.
+absl::StatusOr<std::tuple<mlir::MlirOp, mlir::MlirOp, mlir::MlirOp>>
+BroadcastBatchDimsInMlir(mlir::MlirOp query, mlir::MlirOp key,
+                         mlir::MlirOp value) {
+  const auto q_type = GetTensorTypeOrDie(query);
+  const auto k_type = GetTensorTypeOrDie(key);
+  const auto v_type = GetTensorTypeOrDie(value);
+  const int64_t q_rank = q_type.getRank();
+  const int64_t k_rank = k_type.getRank();
+  const int64_t v_rank = v_type.getRank();
+  const int64_t out_rank = std::max({q_rank, k_rank, v_rank});
+  const Dimensions q_static = GetStaticShape(query);
+  const Dimensions k_static = GetStaticShape(key);
+  const Dimensions v_static = GetStaticShape(value);
+  const bool same_batch =
+      q_rank == k_rank && q_rank == v_rank &&
+      (out_rank == 3 ||
+       (q_type.getShape().take_front(out_rank - 3) ==
+            k_type.getShape().take_front(out_rank - 3) &&
+        q_type.getShape().take_front(out_rank - 3) ==
+            v_type.getShape().take_front(out_rank - 3) &&
+        absl::MakeConstSpan(q_static).subspan(0, out_rank - 3) ==
+            absl::MakeConstSpan(k_static).subspan(0, out_rank - 3) &&
+        absl::MakeConstSpan(q_static).subspan(0, out_rank - 3) ==
+            absl::MakeConstSpan(v_static).subspan(0, out_rank - 3)));
+  if (same_batch) {
+    return std::make_tuple(query, key, value);
+  }
+  if (out_rank != 4) {
+    return TT_ERROR(error::kInvalidArgument)
+           << "expected SDPA operands with rank != 4 to have matching batch "
+              "dimensions and bounds, got "
+           << mlir::debugString(q_type) << ", " << mlir::debugString(k_type)
+           << " and " << mlir::debugString(v_type);
+  }
+
+  // Only 3D/4D leading batch-dim broadcasting is supported; pick the target
+  // batch DimensionInfo from a 4D operand (preferring any dynamic dim 0, else
+  // a dim 0 != 1).
+  std::optional<mlir::stablehlo::DimensionInfo> target_batch_dim;
+  bool target_batch_is_dynamic = false;
+  for (mlir::MlirOp op : {query, key, value}) {
+    const auto type = GetTensorTypeOrDie(op);
+    if (type.getRank() != 4) {
+      continue;
+    }
+    const mlir::stablehlo::Dimensions dims = GetDimensions(op);
+    if (type.isDynamicDim(0)) {
+      target_batch_dim = dims[0];
+      target_batch_is_dynamic = true;
+      break;
+    }
+    if (!target_batch_dim.has_value() || type.getDimSize(0) != 1) {
+      target_batch_dim = dims[0];
+    }
+  }
+  ABSL_CHECK(target_batch_dim.has_value());  // CRASH_OK: out_rank == 4
+                                             // guarantees a 4D operand.
+
+  auto broadcast_to_4d = [&target_batch_dim, target_batch_is_dynamic](
+                             mlir::MlirOp op) -> absl::StatusOr<mlir::MlirOp> {
+    const auto type = GetTensorTypeOrDie(op);
+    const mlir::stablehlo::Dimensions dims = GetDimensions(op);
+    if (type.getRank() == 3) {
+      mlir::stablehlo::Dimensions target_dims = {*target_batch_dim, dims[0],
+                                                 dims[1], dims[2]};
+      return BroadcastIfNeeded(op, target_dims,
+                               /*broadcast_dimensions=*/{1, 2, 3});
+    }
+    if (!type.isDynamicDim(0) && type.getDimSize(0) == 1 &&
+        (target_batch_is_dynamic || target_batch_dim->size != 1)) {
+      mlir::stablehlo::Dimensions target_dims = {*target_batch_dim, dims[1],
+                                                 dims[2], dims[3]};
+      return BroadcastIfNeeded(op, target_dims);
+    }
+    TT_RET_CHECK(type.isDynamicDim(0) == target_batch_is_dynamic &&
+                     GetStaticShape(op)[0] == target_batch_dim->size,
+                 error::kInvalidArgument)
+        << "expected 4D SDPA operands to have matching batch dimension "
+           "dynamicness and size/bound, got "
+        << mlir::debugString(type) << " vs target batch size/bound "
+        << target_batch_dim->size
+        << (target_batch_is_dynamic ? " (dynamic)" : " (static)");
+    return op;
+  };
+
+  TT_ASSIGN_OR_RETURN(mlir::MlirOp b_query, broadcast_to_4d(query));
+  TT_ASSIGN_OR_RETURN(mlir::MlirOp b_key, broadcast_to_4d(key));
+  TT_ASSIGN_OR_RETURN(mlir::MlirOp b_value, broadcast_to_4d(value));
+  return std::make_tuple(b_query, b_key, b_value);
+}
+
 absl::StatusOr<MlirOpResults<2>> BuildScaledDotProductFusedAttentionShloOp(
     absl::Span<mlir::MlirOp> inputs, mlir::MlirBuilder& builder, bool is_causal,
     std::optional<double> scale, bool allow_half_precision_reduction_math,
@@ -459,11 +546,13 @@ absl::StatusOr<MlirOpResults<2>> BuildScaledDotProductFusedAttentionShloOp(
   mlir::MlirOp key = PromoteInputIfRequired(builder, key_mlir, promotion_type);
   mlir::MlirOp value =
       PromoteInputIfRequired(builder, value_mlir, promotion_type);
+  TT_ASSIGN_OR_RETURN((auto [b_query, b_key, b_value]),
+                      BroadcastBatchDimsInMlir(query, key, value));
 
   TT_ASSIGN_OR_RETURN(
       auto prep_results,
-      PrepareAttentionLogits(builder, context, query, key, value, mask_mlir,
-                             is_causal, scale, precision));
+      PrepareAttentionLogits(builder, context, b_query, b_key, b_value,
+                             mask_mlir, is_causal, scale, precision));
   auto [query_4d, key_4d, value_4d, shifted_attn_logits, scale_value,
         head_count_ratio, is_row_all_masked] = prep_results;
 
@@ -506,10 +595,10 @@ absl::StatusOr<MlirOpResults<2>> BuildScaledDotProductFusedAttentionShloOp(
   mlir::MlirOp out_4d = ComputeAttentionOutput(
       context, softmax, value_4d, query_4d, head_count_ratio, precision);
 
-  // Restore the batch dims flattened in PrepareAttentionLogits: the query's
-  // leading batch dims followed by the result's own non-batch dims. Sizes are
-  // static, or upper bounds for bounded dynamic dims.
-  const Dimensions query_shape = GetStaticShape(query_mlir);
+  // Restore the batch dims flattened in PrepareAttentionLogits: the broadcasted
+  // query's leading batch dims followed by the result's own non-batch dims.
+  // Sizes are static, or upper bounds for bounded dynamic dims.
+  const Dimensions query_shape = GetStaticShape(b_query);
   const Dimensions batch_dims =
       CopyIntVector(absl::Span<const int64_t>(query_shape)
                         .subspan(0, query_shape.size() - 3));
@@ -695,15 +784,12 @@ absl::StatusOr<BackwardGradients4D> ComputeStandardBackwardGradients(
 }
 
 absl::StatusOr<std::array<mlir::MlirOp, 3>>
-BuildScaledDotProductAttentionBackward(absl::Span<mlir::MlirOp> inputs,
-                                       mlir::MlirBuilder& builder, int rank,
-                                       int batch_size, bool is_causal,
-                                       std::optional<double> scale,
-                                       int64_t num_head_q, int64_t num_head_kv,
-                                       int64_t seq_len_q, int64_t seq_len_kv,
-                                       int64_t head_dim,
-                                       bool allow_half_precision_reduction_math,
-                                       mlir::stablehlo::Precision precision) {
+BuildScaledDotProductAttentionBackward(
+    absl::Span<mlir::MlirOp> inputs, mlir::MlirBuilder& builder, bool is_causal,
+    std::optional<double> scale, int64_t num_head_q, int64_t num_head_kv,
+    int64_t seq_len_q, int64_t seq_len_kv, int64_t head_dim,
+    bool allow_half_precision_reduction_math,
+    mlir::stablehlo::Precision precision) {
   mlir::MlirOp grad_out_mlir = inputs[0];
   mlir::MlirOp query_mlir = inputs[1];
   mlir::MlirOp key_mlir = inputs[2];
@@ -723,26 +809,31 @@ BuildScaledDotProductAttentionBackward(absl::Span<mlir::MlirOp> inputs,
   mlir::MlirOp key = PromoteInputIfRequired(builder, key_mlir, promotion_type);
   mlir::MlirOp value =
       PromoteInputIfRequired(builder, value_mlir, promotion_type);
+  TT_ASSIGN_OR_RETURN((auto [b_query, b_key, b_value]),
+                      BroadcastBatchDimsInMlir(query, key, value));
 
-  const auto query_acc_type = GetTensorTypeOrDie(query).getElementType();
+  const auto query_acc_type = GetTensorTypeOrDie(b_query).getElementType();
   mlir::MlirOp grad_out =
       ConvertElementTypeIfNeeded(grad_out_mlir, query_acc_type);
   mlir::MlirOp sum_exp = sum_exp_mlir;
 
   TT_ASSIGN_OR_RETURN(
       auto prep_results,
-      PrepareAttentionLogits(builder, context, query, key, value, mask_mlir,
-                             is_causal, scale, precision));
+      PrepareAttentionLogits(builder, context, b_query, b_key, b_value,
+                             mask_mlir, is_causal, scale, precision));
   auto [query_4d, key_4d, value_4d, shifted_attn_logits, scale_value,
         head_count_ratio, is_row_all_masked] = prep_results;
-  const auto element_type = GetTensorTypeOrDie(query).getElementType();
+  const auto element_type = GetTensorTypeOrDie(b_query).getElementType();
   const bool is_half_precision = element_type.isF16() || element_type.isBF16();
 
-  const auto num_batch_dims = rank - 3;
+  const Dimensions b_query_shape = GetStaticShape(b_query);
+  const int64_t out_rank = b_query_shape.size();
+  const int64_t mlir_batch_size = get_batch_size(b_query_shape);
+  const auto num_batch_dims = out_rank - 3;
   mlir::MlirOp grad_out_4d =
-      flatten_batch_dims(grad_out, batch_size, num_batch_dims);
+      flatten_batch_dims(grad_out, mlir_batch_size, num_batch_dims);
   mlir::MlirOp sum_exp_3d =
-      flatten_batch_dims(sum_exp, batch_size, num_batch_dims);
+      flatten_batch_dims(sum_exp, mlir_batch_size, num_batch_dims);
 
   mlir::MlirOp logits = shifted_attn_logits;
   if (promotion_type == SdpaPromotionType::kSoftmaxOnly && is_half_precision) {
@@ -784,8 +875,8 @@ BuildScaledDotProductAttentionBackward(absl::Span<mlir::MlirOp> inputs,
         grads, ComputeGqaBackwardGradients(
                    context, builder, softmax, grad_out_4d, query_4d, key_4d,
                    value_4d, element_type, softmax_calc_type, head_count_ratio,
-                   batch_size, num_head_q, num_head_kv, seq_len_q, seq_len_kv,
-                   head_dim, precision));
+                   mlir_batch_size, num_head_q, num_head_kv, seq_len_q,
+                   seq_len_kv, head_dim, precision));
   } else {
     TT_ASSIGN_OR_RETURN(
         grads, ComputeStandardBackwardGradients(
@@ -793,22 +884,49 @@ BuildScaledDotProductAttentionBackward(absl::Span<mlir::MlirOp> inputs,
                    value_4d, element_type, softmax_calc_type, precision));
   }
 
-  mlir::MlirOp broadcasted_scale_for_query = mlir::stablehlo::Broadcast(
-      scale_value, GetTensorTypeOrDie(grads.grad_query_4d).getShape());
+  TT_ASSIGN_OR_RETURN(mlir::MlirOp broadcasted_scale_for_query,
+                      BroadcastIfNeeded(scale_value, grads.grad_query_4d));
   mlir::MlirOp scaled_grad_query_4d =
       mlir::stablehlo::Mul(grads.grad_query_4d, broadcasted_scale_for_query);
 
-  mlir::MlirOp broadcasted_scale_for_key = mlir::stablehlo::Broadcast(
-      scale_value, GetTensorTypeOrDie(grads.grad_key_4d).getShape());
+  TT_ASSIGN_OR_RETURN(mlir::MlirOp broadcasted_scale_for_key,
+                      BroadcastIfNeeded(scale_value, grads.grad_key_4d));
   mlir::MlirOp scaled_grad_key_4d =
       mlir::stablehlo::Mul(grads.grad_key_4d, broadcasted_scale_for_key);
 
-  mlir::MlirOp grad_query_unflattened =
-      unflatten_batch_dims(scaled_grad_query_4d, query_mlir);
-  mlir::MlirOp grad_key_unflattened =
-      unflatten_batch_dims(scaled_grad_key_4d, key_mlir);
-  mlir::MlirOp grad_value_unflattened =
-      unflatten_batch_dims(grads.grad_value_4d, value_mlir);
+  const auto b_query_type = GetTensorTypeOrDie(b_query);
+  auto reduce_or_unflatten =
+      [&builder, out_rank, &b_query_type, softmax_calc_type](
+          mlir::MlirOp grad_4d,
+          mlir::MlirOp orig_mlir) -> absl::StatusOr<mlir::MlirOp> {
+    const auto orig_type = GetTensorTypeOrDie(orig_mlir);
+    const int64_t orig_rank = orig_type.getRank();
+    const bool broadcast_3d = orig_rank == 3 && out_rank == 4;
+    const bool broadcast_4d =
+        orig_rank == 4 && out_rank == 4 && !orig_type.isDynamicDim(0) &&
+        orig_type.getDimSize(0) == 1 &&
+        (b_query_type.isDynamicDim(0) || b_query_type.getDimSize(0) != 1);
+    if (broadcast_3d) {
+      mlir::MlirOp promoted =
+          ConvertElementTypeIfNeeded(grad_4d, softmax_calc_type);
+      return SumReduce(builder, promoted, /*dimension=*/0);
+    }
+    if (broadcast_4d) {
+      mlir::MlirOp promoted =
+          ConvertElementTypeIfNeeded(grad_4d, softmax_calc_type);
+      mlir::MlirOp reduced = SumReduce(builder, promoted, /*dimension=*/0);
+      return BroadcastIfNeeded(reduced, GetDimensions(orig_mlir),
+                               /*broadcast_dimensions=*/{1, 2, 3});
+    }
+    return unflatten_batch_dims(grad_4d, orig_mlir);
+  };
+
+  TT_ASSIGN_OR_RETURN(mlir::MlirOp grad_query_unflattened,
+                      reduce_or_unflatten(scaled_grad_query_4d, query_mlir));
+  TT_ASSIGN_OR_RETURN(mlir::MlirOp grad_key_unflattened,
+                      reduce_or_unflatten(scaled_grad_key_4d, key_mlir));
+  TT_ASSIGN_OR_RETURN(mlir::MlirOp grad_value_unflattened,
+                      reduce_or_unflatten(grads.grad_value_4d, value_mlir));
 
   const auto original_element_type =
       GetTensorTypeOrDie(query_mlir).getElementType();
@@ -838,6 +956,34 @@ mlir::stablehlo::Precision GetSdpaDotPrecision(
   return GetAndAddPrecisionTo(param_keys);
 }
 
+// Validates that `query`, `key`, and `value` have matching batch dims (rank >=
+// 3) or broadcastable 3D/4D leading batch dims, and returns the inferred
+// leading batch dimensions.
+absl::StatusOr<Dimensions> InferSdpaBatchDims(const at::Tensor& query,
+                                              const at::Tensor& key,
+                                              const at::Tensor& value) {
+  const int64_t min_rank = std::min({query.dim(), key.dim(), value.dim()});
+  const int64_t out_rank = std::max({query.dim(), key.dim(), value.dim()});
+  const bool same_batch_dims = min_rank >= 3 && query.dim() == key.dim() &&
+                               query.dim() == value.dim() &&
+                               query.sizes().slice(0, out_rank - 3) ==
+                                   key.sizes().slice(0, out_rank - 3) &&
+                               query.sizes().slice(0, out_rank - 3) ==
+                                   value.sizes().slice(0, out_rank - 3);
+  if (same_batch_dims) {
+    return CopyIntVector(query.sizes().slice(0, out_rank - 3));
+  }
+  if (min_rank < 3 || out_rank != 4) {
+    return TT_ERROR(error::kInvalidArgument)
+           << "expected query, key and value to have matching batch dims with "
+              "rank >= 3 or broadcastable 3D/4D ranks, got "
+           << query.dim() << ", " << key.dim() << " and " << value.dim();
+  }
+  return InferSize(query.sizes().slice(0, query.dim() - 3),
+                   key.sizes().slice(0, key.dim() - 3),
+                   value.sizes().slice(0, value.dim() - 3));
+}
+
 }  // namespace
 
 absl::StatusOr<FusedAttentionResults> ScaledDotProductFusedAttentionShlo(
@@ -847,11 +993,15 @@ absl::StatusOr<FusedAttentionResults> ScaledDotProductFusedAttentionShlo(
     OpParamCacheKeys param_keys) {
   TT_ASSIGN_OR_RETURN(const auto out_dtype,
                       ConvertTo<mlir::ElementType>(query.scalar_type()));
+  TT_ASSIGN_OR_RETURN(const Dimensions batch_dims,
+                      InferSdpaBatchDims(query, key, value));
 
-  const int64_t rank = query.dim();
-  Dimensions out_dims = CopyIntVector(query.sizes().slice(0, rank - 1));
+  const int64_t q_rank = query.dim();
+  Dimensions lse_dims = batch_dims;
+  lse_dims.push_back(query.size(q_rank - 3));
+  lse_dims.push_back(query.size(q_rank - 2));
+  Dimensions out_dims = lse_dims;
   out_dims.push_back(value.sizes().back());
-  Dimensions lse_dims = CopyIntVector(query.sizes().slice(0, rank - 1));
   const mlir::stablehlo::Precision precision = GetSdpaDotPrecision(
       out_dtype, allow_half_precision_reduction_math, param_keys);
   auto op_builder =
@@ -880,12 +1030,23 @@ absl::StatusOr<FusedAttentionResults> ScaledDotProductFusedAttentionShlo(
   // dropped.
   at::Tensor logsumexp = MakeTensor(std::move(results[1]));
 
+  // Build a metadata-only view of `query` with `batch_dims` so
+  // `MatchingLayoutStrides` reflects the broadcasted output rank/strides.
+  at::Tensor query_for_layout = query;
+  if (batch_dims.size() == 1 &&
+      (q_rank == 3 || query.size(0) != batch_dims[0])) {
+    at::Tensor q4 = q_rank == 3 ? query.unsqueeze(0) : query;
+    query_for_layout =
+        q4.expand({batch_dims[0], q4.size(1), q4.size(2), q4.size(3)});
+  }
+
   // Return the output with the strides of the meta function, so that views
   // traced by torch.compile (e.g. merging heads) are also valid in eager mode.
-  TT_ASSIGN_OR_RETURN(at::Tensor view_out,
-                      ContiguousToView(std::move(results[0]),
-                                       MatchingLayoutStrides(query, out_dims),
-                                       /*target_storage_offset=*/0));
+  TT_ASSIGN_OR_RETURN(
+      at::Tensor view_out,
+      ContiguousToView(std::move(results[0]),
+                       MatchingLayoutStrides(query_for_layout, out_dims),
+                       /*target_storage_offset=*/0));
   return FusedAttentionResults{.output = std::move(view_out),
                                .logsumexp = std::move(logsumexp)};
 }
@@ -898,26 +1059,26 @@ ScaledDotProductFusedAttentionShloBackward(
     bool allow_half_precision_reduction_math, OpParamCacheKeys param_keys) {
   TT_ASSIGN_OR_RETURN(const auto out_dtype,
                       ConvertTo<mlir::ElementType>(query.scalar_type()));
+  TT_RETURN_IF_ERROR(InferSdpaBatchDims(query, key, value).status());
 
-  const int rank = query.ndimension();
-  const int batch_size = get_batch_size(query.sizes());
-  const int64_t num_head_q = query.size(rank - 3);
-  const int64_t num_head_kv = key.size(rank - 3);
-  const int64_t seq_len_q = query.size(rank - 2);
-  const int64_t seq_len_kv = key.size(rank - 2);
-  const int64_t head_dim = query.size(rank - 1);
+  const int64_t q_rank = query.dim();
+  const int64_t k_rank = key.dim();
+  const int64_t num_head_q = query.size(q_rank - 3);
+  const int64_t num_head_kv = key.size(k_rank - 3);
+  const int64_t seq_len_q = query.size(q_rank - 2);
+  const int64_t seq_len_kv = key.size(k_rank - 2);
+  const int64_t head_dim = query.size(q_rank - 1);
   const mlir::stablehlo::Precision precision = GetSdpaDotPrecision(
       out_dtype, allow_half_precision_reduction_math, param_keys);
 
-  auto op_builder =
-      [rank, batch_size, is_causal, scale, num_head_q, num_head_kv, seq_len_q,
-       seq_len_kv, head_dim, allow_half_precision_reduction_math,
-       precision](absl::Span<mlir::MlirOp> inputs, mlir::MlirBuilder& builder) {
-        return BuildScaledDotProductAttentionBackward(
-            inputs, builder, rank, batch_size, is_causal, scale, num_head_q,
-            num_head_kv, seq_len_q, seq_len_kv, head_dim,
-            allow_half_precision_reduction_math, precision);
-      };
+  auto op_builder = [is_causal, scale, num_head_q, num_head_kv, seq_len_q,
+                     seq_len_kv, head_dim, allow_half_precision_reduction_math,
+                     precision](absl::Span<mlir::MlirOp> inputs,
+                                mlir::MlirBuilder& builder) {
+    return BuildScaledDotProductAttentionBackward(
+        inputs, builder, is_causal, scale, num_head_q, num_head_kv, seq_len_q,
+        seq_len_kv, head_dim, allow_half_precision_reduction_math, precision);
+  };
 
   std::vector<at::Tensor> inputs = {grad_out, query, key, value, sum_exp};
   if (attn_bias.defined() && attn_bias.numel() > 0) {
@@ -935,28 +1096,34 @@ ScaledDotProductFusedAttentionShloBackward(
   // Artificially create a simulated DataPtr to prevent the result node from
   // being flushed during the first or second ContiguousToView if there is an
   // early materialization.
-  results[0].device_buffer_list()->IncrementLiveDataPtrs(results[0].index());
-  absl::Cleanup cleanup = [&results] {
-    results[0].device_buffer_list()->DecrementLiveDataPtrs(results[0].index());
+  const SharedDeviceBufferList result_buffer_list =
+      results[0].device_buffer_list();
+  const int result_index = results[0].index();
+  result_buffer_list->IncrementLiveDataPtrs(result_index);
+  absl::Cleanup cleanup = [result_buffer_list, result_index] {
+    result_buffer_list->DecrementLiveDataPtrs(result_index);
   };
 
   // Return the gradients with the strides of the meta function, which
   // allocates them with `torch.empty_like`.
-  TT_ASSIGN_OR_RETURN(at::Tensor strided_grad_query,
-                      ContiguousToView(results[0], EmptyLikeStrides(query),
-                                       /*target_storage_offset=*/0));
-  TT_ASSIGN_OR_RETURN(at::Tensor strided_grad_key,
-                      ContiguousToView(results[1], EmptyLikeStrides(key),
-                                       /*target_storage_offset=*/0));
+  TT_ASSIGN_OR_RETURN(
+      at::Tensor strided_grad_query,
+      ContiguousToView(std::move(results[0]), EmptyLikeStrides(query),
+                       /*target_storage_offset=*/0));
+  TT_ASSIGN_OR_RETURN(
+      at::Tensor strided_grad_key,
+      ContiguousToView(std::move(results[1]), EmptyLikeStrides(key),
+                       /*target_storage_offset=*/0));
 
   // It's okay if the materialization happens during the third
   // ContiguousToView; all other necessary tensors have already been created, so
   // nothing can be invalidated.
   std::move(cleanup).Invoke();
 
-  TT_ASSIGN_OR_RETURN(at::Tensor strided_grad_value,
-                      ContiguousToView(results[2], EmptyLikeStrides(value),
-                                       /*target_storage_offset=*/0));
+  TT_ASSIGN_OR_RETURN(
+      at::Tensor strided_grad_value,
+      ContiguousToView(std::move(results[2]), EmptyLikeStrides(value),
+                       /*target_storage_offset=*/0));
   return std::make_tuple(strided_grad_query, strided_grad_key,
                          strided_grad_value);
 }

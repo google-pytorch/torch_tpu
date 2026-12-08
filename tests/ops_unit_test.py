@@ -33629,6 +33629,288 @@ class OpsGradUnitTest(TorchTpuVsCpuTestBase):
             rtol=1e-2,
         )
 
+  @parameterized.named_parameters(
+      ("4d_q_broadcast", (1, 4, 4, 64), (2, 4, 16, 64), False, torch.float32),
+      (
+          "4d_q_broadcast_transposed",
+          (1, 4, 4, 64),
+          (2, 4, 16, 64),
+          True,
+          torch.float32,
+      ),
+      ("3d_kv_broadcast", (2, 4, 4, 64), (4, 16, 64), False, torch.float32),
+      (
+          "3d_kv_broadcast_transposed",
+          (2, 4, 4, 64),
+          (4, 16, 64),
+          True,
+          torch.float32,
+      ),
+      (
+          "3d_kv_broadcast_bf16_large_batch",
+          (64, 4, 4, 64),
+          (4, 16, 64),
+          False,
+          torch.bfloat16,
+      ),
+  )
+  def test_sdpa_broadcast_batch_dims_backward(
+      self, q_shape, kv_shape, transpose, dtype
+  ):
+    """Verifies backward gradient reductions and strides for 3D/4D broadcast."""
+    torch.manual_seed(0)
+    if transpose:
+
+      def _make_transposed(shape):
+        swapped = list(shape)
+        swapped[-3], swapped[-2] = swapped[-2], swapped[-3]
+        return (
+            torch.randn(swapped, dtype=dtype)
+            .transpose(-3, -2)
+            .detach()
+            .requires_grad_()
+        )
+
+      q_cpu = _make_transposed(q_shape)
+      k_cpu = _make_transposed(kv_shape)
+      v_cpu = _make_transposed(kv_shape)
+    else:
+      q_cpu = torch.randn(q_shape, dtype=dtype, requires_grad=True)
+      k_cpu = torch.randn(kv_shape, dtype=dtype, requires_grad=True)
+      v_cpu = torch.randn(kv_shape, dtype=dtype, requires_grad=True)
+    # Use fp32 reference for bfloat16 so large-batch reduction drift is caught.
+    q_ref = q_cpu.detach().float().requires_grad_()
+    k_ref = k_cpu.detach().float().requires_grad_()
+    v_ref = v_cpu.detach().float().requires_grad_()
+    out_ref = torch.nn.functional.scaled_dot_product_attention(
+        q_ref, k_ref, v_ref
+    )
+    grad_out_cpu = torch.randn_like(out_ref, dtype=dtype)
+    out_ref.backward(grad_out_cpu.float())
+
+    q_tpu = q_cpu.detach().to("tpu").requires_grad_()
+    k_tpu = k_cpu.detach().to("tpu").requires_grad_()
+    v_tpu = v_cpu.detach().to("tpu").requires_grad_()
+    with torch.nn.attention.sdpa_kernel(
+        torch.nn.attention.SDPBackend.OVERRIDEABLE
+    ):
+      out_tpu = torch.nn.functional.scaled_dot_product_attention(
+          q_tpu, k_tpu, v_tpu
+      )
+      out_tpu.backward(grad_out_cpu.to("tpu"))
+
+    self.assertEqual(out_tpu.shape, out_ref.shape)
+    self.assertEqual(q_tpu.grad.shape, q_ref.grad.shape)
+    self.assertEqual(k_tpu.grad.shape, k_ref.grad.shape)
+    self.assertEqual(v_tpu.grad.shape, v_ref.grad.shape)
+    self.assertEqual(q_tpu.grad.stride(), torch.empty_like(q_tpu).stride())
+    self.assertEqual(k_tpu.grad.stride(), torch.empty_like(k_tpu).stride())
+    self.assertEqual(v_tpu.grad.stride(), torch.empty_like(v_tpu).stride())
+    tol = 5e-2 if dtype == torch.bfloat16 else 1e-2
+    self.assert_close(
+        golden_result=out_ref.to(dtype),
+        torch_tpu_result=out_tpu.cpu(),
+        atol=tol,
+        rtol=tol,
+    )
+    self.assert_close(
+        golden_result=q_ref.grad.to(dtype),
+        torch_tpu_result=q_tpu.grad.cpu(),
+        atol=tol,
+        rtol=tol,
+    )
+    self.assert_close(
+        golden_result=k_ref.grad.to(dtype),
+        torch_tpu_result=k_tpu.grad.cpu(),
+        atol=tol,
+        rtol=tol,
+    )
+    self.assert_close(
+        golden_result=v_ref.grad.to(dtype),
+        torch_tpu_result=v_tpu.grad.cpu(),
+        atol=tol,
+        rtol=tol,
+    )
+
+  def test_sdpa_2d_inputs_with_flash_enabled(self):
+    """Verifies 2D inputs fall back cleanly when FlashAttention is enabled."""
+    torch.manual_seed(0)
+    q_cpu = torch.randn(8, 32)
+    k_cpu = torch.randn(16, 32)
+    v_cpu = torch.randn(16, 32)
+    expected = torch.nn.functional.scaled_dot_product_attention(
+        q_cpu, k_cpu, v_cpu
+    )
+    actual = torch.nn.functional.scaled_dot_product_attention(
+        q_cpu.to("tpu"), k_cpu.to("tpu"), v_cpu.to("tpu")
+    )
+    self.assertEqual(actual.shape, expected.shape)
+    self.assert_close(
+        golden_result=expected,
+        torch_tpu_result=actual.cpu(),
+        atol=1e-2,
+        rtol=1e-2,
+    )
+
+  @parameterized.named_parameters(
+      ("3d_q_contiguous", (4, 4, 64), (2, 4, 16, 64), (2, 4, 16, 64), "none"),
+      (
+          "3d_q_transposed",
+          (4, 8, 64),
+          (2, 8, 16, 64),
+          (2, 8, 16, 64),
+          "transpose",
+      ),
+      ("3d_q_seq1", (4, 1, 64), (2, 4, 16, 64), (2, 4, 16, 64), "none"),
+      ("3d_q_batch1", (4, 4, 64), (1, 4, 16, 64), (1, 4, 16, 64), "none"),
+      (
+          "3d_q_sliced_size1_head_batch1",
+          (2, 8, 64),
+          (1, 1, 16, 64),
+          (1, 1, 16, 64),
+          "slice_size1_head",
+      ),
+      ("3d_q_zero_batch", (4, 4, 64), (0, 4, 16, 64), (0, 4, 16, 64), "none"),
+      (
+          "4d_q_zero_batch",
+          (1, 4, 4, 64),
+          (0, 4, 16, 64),
+          (0, 4, 16, 64),
+          "none",
+      ),
+      (
+          "4d_q_nondense_zero_batch",
+          (1, 4, 16, 64),
+          (0, 4, 16, 64),
+          (1, 4, 16, 64),
+          "strided_seq",
+      ),
+      ("3d_q_diff_dv", (4, 4, 64), (2, 4, 16, 64), (2, 4, 16, 32), "none"),
+      ("4d_q_broadcast", (1, 4, 4, 64), (2, 4, 16, 64), (2, 4, 16, 64), "none"),
+      ("4d_q_seq1", (1, 4, 1, 64), (2, 4, 16, 64), (2, 4, 16, 64), "none"),
+      (
+          "4d_q_expanded_seq",
+          (1, 4, 1, 64),
+          (2, 4, 16, 64),
+          (2, 4, 16, 64),
+          "expand_seq",
+      ),
+      ("3d_kv_broadcast", (2, 4, 4, 64), (4, 16, 64), (4, 16, 64), "none"),
+      ("3d_all", (4, 4, 64), (4, 16, 64), (4, 16, 64), "none"),
+  )
+  def test_sdpa_overrideable_meta_broadcast_shapes_and_strides(
+      self, q_shape, k_shape, v_shape, q_transform
+  ):
+    """Verifies _sdpa_overrideable_meta shapes and strides match eager TPU."""
+    q_tpu = torch.randn(q_shape, device="tpu")
+    if q_transform == "transpose":
+      q_tpu = q_tpu.transpose(0, 1)
+    elif q_transform == "expand_seq":
+      q_tpu = q_tpu.expand(1, 4, 8, 64)
+    elif q_transform == "slice_size1_head":
+      q_tpu = q_tpu[:1, :4, :]
+    elif q_transform == "strided_seq":
+      q_tpu = q_tpu[:, :, ::2, :]
+    k_tpu = torch.randn(k_shape, device="tpu")
+    v_tpu = torch.randn(v_shape, device="tpu")
+
+    eager_out, eager_lse, *_ = (
+        torch.ops.aten._scaled_dot_product_fused_attention_overrideable.default(
+            q_tpu, k_tpu, v_tpu
+        )
+    )
+    with fake_tensor.FakeTensorMode() as mode:
+      q_fake = mode.from_tensor(q_tpu)
+      k_fake = mode.from_tensor(k_tpu)
+      v_fake = mode.from_tensor(v_tpu)
+      fake_out, fake_lse, *_ = (
+          torch.ops.aten._scaled_dot_product_fused_attention_overrideable.default(
+              q_fake, k_fake, v_fake
+          )
+      )
+
+    self.assertEqual(fake_out.shape, eager_out.shape)
+    self.assertEqual(fake_out.stride(), eager_out.stride())
+    self.assertEqual(fake_lse.shape, eager_lse.shape)
+
+  def test_sdpa_5d_falls_back_to_math_in_fake_tensor_mode(self):
+    """Verifies 5D SDPA falls back to MATH (not cuDNN) under FakeTensorMode."""
+    with fake_tensor.FakeTensorMode():
+      q = torch.randn(2, 2, 4, 128, 64, device="tpu")
+      k = torch.randn(2, 2, 4, 128, 64, device="tpu")
+      v = torch.randn(2, 2, 4, 128, 64, device="tpu")
+      out = torch.nn.functional.scaled_dot_product_attention(q, k, v)
+    self.assertEqual(out.shape, (2, 2, 4, 128, 64))
+
+  @parameterized.named_parameters(
+      ("dynamic_q_3d_kv", (2, 4, 16, 64), (4, 16, 64), True),
+      ("3d_q_dynamic_kv", (4, 16, 64), (2, 4, 16, 64), False),
+      ("dynamic_q_4d_b1_kv", (2, 4, 16, 64), (1, 4, 16, 64), True),
+      ("4d_b1_q_dynamic_kv", (1, 4, 16, 64), (2, 4, 16, 64), False),
+  )
+  def test_sdpa_broadcast_batch_dims_bounded_dynamic(
+      self, q_shape, kv_shape, q_is_dynamic
+  ):
+    """Verifies 3D/4D SDPA broadcast preserves bounded dynamic batch dims."""
+    torch.manual_seed(0)
+    q_cpu = torch.randn(q_shape, requires_grad=True)
+    k_cpu = torch.randn(kv_shape, requires_grad=True)
+    v_cpu = torch.randn(kv_shape, requires_grad=True)
+    out_cpu = torch.nn.functional.scaled_dot_product_attention(
+        q_cpu, k_cpu, v_cpu
+    )
+    grad_out_cpu = torch.randn_like(out_cpu)
+    out_cpu.backward(grad_out_cpu)
+
+    q_tpu = q_cpu.detach().to("tpu")
+    k_tpu = k_cpu.detach().to("tpu")
+    v_tpu = v_cpu.detach().to("tpu")
+    if q_is_dynamic:
+      dynamism.mark_dynamic(q_tpu, dimension=0, lower_bound=2, upper_bound=4)
+    else:
+      dynamism.mark_dynamic(k_tpu, dimension=0, lower_bound=2, upper_bound=4)
+      dynamism.mark_dynamic(v_tpu, dimension=0, lower_bound=2, upper_bound=4)
+    q_tpu.requires_grad_()
+    k_tpu.requires_grad_()
+    v_tpu.requires_grad_()
+    grad_out_tpu = grad_out_cpu.detach().to("tpu")
+    dynamism.mark_dynamic(
+        grad_out_tpu, dimension=0, lower_bound=2, upper_bound=4
+    )
+    with torch.nn.attention.sdpa_kernel(
+        torch.nn.attention.SDPBackend.OVERRIDEABLE
+    ):
+      out_tpu = torch.nn.functional.scaled_dot_product_attention(
+          q_tpu, k_tpu, v_tpu
+      )
+      out_tpu.backward(grad_out_tpu)
+
+    self.assertEqual(out_tpu.shape, out_cpu.shape)
+    self.assert_close(
+        golden_result=out_cpu,
+        torch_tpu_result=out_tpu.cpu(),
+        atol=1e-2,
+        rtol=1e-2,
+    )
+    self.assert_close(
+        golden_result=q_cpu.grad,
+        torch_tpu_result=q_tpu.grad.cpu(),
+        atol=1e-2,
+        rtol=1e-2,
+    )
+    self.assert_close(
+        golden_result=k_cpu.grad,
+        torch_tpu_result=k_tpu.grad.cpu(),
+        atol=1e-2,
+        rtol=1e-2,
+    )
+    self.assert_close(
+        golden_result=v_cpu.grad,
+        torch_tpu_result=v_tpu.grad.cpu(),
+        atol=1e-2,
+        rtol=1e-2,
+    )
+
   def test_scaled_dot_product_attention_dropout(self):
     """Verifies FlashAttention dropout rate and 1/(1-p) scaling."""
     batch_size, num_heads, seq_len, head_dim = 2, 4, 128, 128

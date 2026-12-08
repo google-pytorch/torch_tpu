@@ -1032,10 +1032,6 @@ TEST_EXCLUSIONS: Final[_TestExclusions] = {
         "TestSDPAFailureModes": [
             "test_dispatch_fails_no_backend",
         ],
-        "TestSDPAGeneric": [
-            "test_sdpa_math_broadcast_batch_dims",
-            "test_sdpa_zero_output",
-        ],
         "TestTransformersAccelerator": [
             "test_disable_fastpath",
             "test_multiheadattention_fastpath_attn_mask",
