@@ -588,7 +588,7 @@ def _run_timed_window(
     if target_steps <= len(timings):
       return np.array(timings, dtype=np.float64)
     timings.extend(run_steps(target_steps - len(timings)))
-    timed_seconds = sum(timings)
+    timed_seconds = math.fsum(timings)
     target_steps = len(timings)
     if timed_seconds < POST_WARMUP_MIN_SECONDS.value:
       mean_step_seconds = max(timed_seconds / len(timings), 1e-9)
