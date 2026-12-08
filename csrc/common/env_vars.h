@@ -285,11 +285,6 @@ inline constexpr char kTorchTpuXprofSessionIdEnvVar[] =
     "TORCH_TPU_XPROF_SESSION_ID";
 // If set, enables structured logging for tlparse.
 inline constexpr char kTorchTraceEnvVar[] = "TORCH_TRACE";
-// The rank of this process as seen by torchcomm. Takes precedence over RANK.
-inline constexpr char kTorchcommRankEnvVar[] = "TORCHCOMM_RANK";
-// The number of processes as seen by torchcomm. Takes precedence over
-// WORLD_SIZE.
-inline constexpr char kTorchcommSizeEnvVar[] = "TORCHCOMM_SIZE";
 inline constexpr char kTpuChipsPerHostBoundsEnvVar[] =
     "TPU_CHIPS_PER_HOST_BOUNDS";  // Read by Google Cloud.
 inline constexpr char kTpuChipsPerProcessBoundsEnvVar[] =
@@ -466,8 +461,6 @@ inline constexpr auto kEnvVarInfo = MakeConstexprMap<std::string_view,
     {kTorchTpuXprofSessionIdEnvVar,
      {SymbolStage::Experimental(), EnvVarType::kString}},
     {kTorchTraceEnvVar, {SymbolStage::Experimental(), EnvVarType::kString}},
-    {kTorchcommRankEnvVar, {SymbolStage::Experimental(), EnvVarType::kInt}},
-    {kTorchcommSizeEnvVar, {SymbolStage::Experimental(), EnvVarType::kInt}},
     {kTpuChipsPerHostBoundsEnvVar,
      {SymbolStage::InternalImplementation(), EnvVarType::kString}},
     {kTpuChipsPerProcessBoundsEnvVar,

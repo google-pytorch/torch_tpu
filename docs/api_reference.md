@@ -376,8 +376,6 @@ Google Cloud environment.
 | `TORCH_TPU_DEVICES_PER_HOST` | Number of TPU chips per host when deriving slice builder addresses. |
 | `TORCH_TPU_BASE_PORT` | Starting port number when deriving slice builder addresses. |
 | `TORCH_TPU_SPMD_HANDSHAKE_STAGE` | Stage at which ranks verify that collective graphs match across ranks. |
-| `TORCHCOMM_RANK` | Process rank for `torchcomm` (takes precedence over `RANK`). |
-| `TORCHCOMM_SIZE` | World size for `torchcomm` (takes precedence over `WORLD_SIZE`). |
 <!-- mdformat on -->
 
 ### Execution Mode, Compilation, and Caching

@@ -88,10 +88,6 @@ std::optional<int64_t> PyGetIntegerEnvOnce(
     value = GetIntegerEnvOnce<kTorchTpuHandshakePortEnvVar>();
   } else if (name == kTorchTpuInternalHandshakeTimeoutSEnvVar) {
     value = GetIntegerEnvOnce<kTorchTpuInternalHandshakeTimeoutSEnvVar>();
-  } else if (name == kTorchcommRankEnvVar) {
-    value = GetIntegerEnvOnce<kTorchcommRankEnvVar>();
-  } else if (name == kTorchcommSizeEnvVar) {
-    value = GetIntegerEnvOnce<kTorchcommSizeEnvVar>();
   } else if (name == kWorldSizeEnvVar) {
     value = GetIntegerEnvOnce<kWorldSizeEnvVar>();
   } else {
