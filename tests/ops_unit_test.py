@@ -5580,11 +5580,7 @@ class OpsUnitTest(TorchTpuVsCpuTestBase):
       output = fold(img.to(device))
       return output
 
-    self.assert_close_tpu_vs_cpu(
-        test,
-        rtol=9.4e-2,
-        atol=8e-3,
-    )
+    self.assert_close_tpu_vs_cpu(test)
 
   @parameterized.parameters(
       (torch.float32,),
@@ -5710,7 +5706,7 @@ class OpsUnitTest(TorchTpuVsCpuTestBase):
           stride=stride,
       )
 
-    self.assert_close_tpu_vs_cpu(test_fn, rtol=1.8e-2, atol=3.4e-2)
+    self.assert_close_tpu_vs_cpu(test_fn)
 
   def test_im2col_zero_batch(self):
     input_val = torch.empty((0, 2, 4, 4), dtype=torch.float32)
@@ -5816,12 +5812,7 @@ class OpsUnitTest(TorchTpuVsCpuTestBase):
     )
     self.assertIs(result, out_tpu)
     self.assertEqual(out_tpu.shape, expected.shape)
-    self.assert_close(
-        golden_result=expected,
-        torch_tpu_result=out_tpu.cpu(),
-        rtol=1.8e-2,
-        atol=3.4e-2,
-    )
+    self.assert_close(golden_result=expected, torch_tpu_result=out_tpu.cpu())
 
   def test_conj_view_inplace(self):
     def test(device):
@@ -39857,6 +39848,23 @@ class OpTestingFrameworkTest(op_testing.OpInfoTestBase):
     def test_fn(device):
       return torch.ops.aten.unfold_backward(
           grad_cpu.to(device), input_sizes, dim, size, step
+      )
+
+    self.assert_close_tpu_vs_cpu(test_fn)
+
+  @parameterized.named_parameters(
+      dict(testcase_name="float32", dtype=torch.float32),
+      dict(testcase_name="float16", dtype=torch.float16),
+      dict(testcase_name="complex64", dtype=torch.complex64),
+  )
+  def test_unfold_backward_keeps_input_precision(self, dtype):
+    # Odd integers above 256 need 9 significand bits, one more than bfloat16
+    # has, so the result is wrong if the lowering rounds its input to bfloat16.
+    grad_cpu = (257 + 2 * torch.arange(48)).reshape(3, 4, 4).to(dtype)
+
+    def test_fn(device):
+      return torch.ops.aten.unfold_backward(
+          grad_cpu.to(device), [3, 10], 1, 4, 2
       )
 
     self.assert_close_tpu_vs_cpu(test_fn)
