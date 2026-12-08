@@ -89,9 +89,10 @@ When amending the description of a pull request that already exists:
     passes. Lint also checks agent skill names and the directory layout.
 2.  **After pushing**: build and test what you changed, e.g.
     `bazel test --config=ci_cpu //tests:<target>` (see `.bazelrc` for the CI
-    configs), and check the GitHub Actions results on the pull request. Push
-    fixes as new commits, running `nox -s format` again first. For a new pull
-    request, shrink it with
+    configs), plus [sanitizer tests](../tt-write-tests/SKILL.md#sanitizer-tests)
+    for test or `csrc/` changes, and check the GitHub Actions results on the
+    pull request. Push fixes as new commits, running `nox -s format` again
+    first. For a new pull request, shrink it with
     [`tt-simplify-change`](../tt-simplify-change/SKILL.md) once its tests pass.
 3.  **Rebasing**: after rebasing onto `main`, run `nox -s format` again, since
     files changed by the rebase may need formatting too, then push with

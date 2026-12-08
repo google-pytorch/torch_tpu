@@ -176,6 +176,21 @@ To match a CI job, add its config from `.bazelrc` (e.g. `--config=ci_cpu`).
 `bazel-testlogs/`, or the GitHub Actions logs for CI runs), and compare the
 expected and actual values alongside the stack trace.
 
+### Sanitizer Tests
+
+For test or `csrc/` changes, run **only the affected tests** (new, enabled,
+modified, or existing tests covering changed `csrc/` code) under TSan (filtered
+as above): `--config=tsan_cc` (C++) or
+`--config=tsan_py --run_under=//ci/configs:tsan_wrapper` (Python).
+
+*   **When to skip**: Skip targets excluded by `ci_cpu_tsan` in `.bazelrc`
+    (e.g., `nosan`, `notsan`, `requires-tpu`, `requires-gpu`) and pure-Python
+    tests without `torch`, `torch_tpu`, or C++.
+*   **Failures**: Fix real bugs first; for unavoidable third-party false
+    positives, prefer `build_files/tsan_suppressions.txt` or
+    `@test_utils.skip_if_tsan` (with a reason) over `notsan`. For timeouts, see
+    [tt-fix-test-timeouts](../tt-fix-test-timeouts/SKILL.md).
+
 ## Avoid `sys.path` Manipulation
 
 Manipulating `sys.path` (e.g., `sys.path.insert` or `sys.path.append`) is
