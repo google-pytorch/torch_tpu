@@ -20,7 +20,8 @@ import gc
 import os
 import threading
 import time
-from typing import TypeAlias
+from typing import Any, TypeAlias
+import warnings
 
 from absl.testing import absltest
 from absl.testing import parameterized
@@ -653,6 +654,11 @@ class AcceleratorMemoryTest(seed_test_utils.RepeatableTest):
     self.assertIs(
         torch.accelerator.empty_cache, torch.accelerator.memory.empty_cache
     )
+    if hasattr(torch.accelerator, "empty_host_cache"):
+      self.assertIs(
+          torch.accelerator.empty_host_cache,
+          torch.accelerator.memory.empty_host_cache,
+      )
     self.assertIs(
         torch.accelerator.get_memory_info,
         torch.accelerator.memory.get_memory_info,
@@ -692,6 +698,65 @@ class AcceleratorMemoryTest(seed_test_utils.RepeatableTest):
 
     self.assertIsNone(torch.accelerator.empty_cache())
     self.assertIsNone(torch.accelerator.memory.empty_cache())
+
+  @absltest.skipIf(
+      not hasattr(torch.accelerator, "empty_host_cache"),
+      "torch.accelerator.empty_host_cache is not available in PyTorch "
+      f"{torch.__version__}.",
+  )
+  def test_empty_host_cache(self):
+    # Initialize the TPU backend so _accelerator_emptyHostCache() reaches
+    # TpuPinnedAllocator::empty_cache() instead of returning early.
+    _ = torch.accelerator.current_device_index()
+
+    class _CppWarningBridge:
+      """Runs a callback inside C++ HANDLE_TH_ERRORS (PyWarningHandler)."""
+
+      def __init__(self, fn):
+        self.fn = fn
+        self.result = None
+
+      @classmethod
+      def __torch_function__(cls, func, types, args=(), kwargs=None):
+        del func, types, kwargs
+        bridge = args[0]
+        bridge.result = bridge.fn()
+        return None
+
+    def call_with_cpp_warning_capture(fn):
+      bridge: Any = _CppWarningBridge(fn)
+      torch.abs(bridge)
+      return bridge.result
+
+    prev_warn_always = torch.is_warn_always_enabled()
+    torch.set_warn_always(True)
+    try:
+      with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        self.assertIsNone(
+            call_with_cpp_warning_capture(torch.accelerator.empty_host_cache)
+        )
+        self.assertIsNone(
+            call_with_cpp_warning_capture(
+                torch.accelerator.memory.empty_host_cache
+            )
+        )
+
+        t = torch.ones(1024, pin_memory=True)
+        del t
+        gc.collect()
+
+        self.assertIsNone(
+            call_with_cpp_warning_capture(torch.accelerator.empty_host_cache)
+        )
+        self.assertIsNone(
+            call_with_cpp_warning_capture(
+                torch.accelerator.memory.empty_host_cache
+            )
+        )
+    finally:
+      torch.set_warn_always(prev_warn_always)
+    self.assertEmpty(caught)
 
   @parameterized.named_parameters(
       ("defer_and_fuse", EagerMode.DEFER_AND_FUSE),

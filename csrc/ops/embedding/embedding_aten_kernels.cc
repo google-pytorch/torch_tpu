@@ -58,13 +58,14 @@
 
 namespace torch_tpu {
 namespace {
-absl::Status ValidateWeightType(const at::Tensor& weight) {
-  auto scalar_type = weight.scalar_type();
+absl::Status ValidateEmbeddingFloatType(const at::Tensor& tensor,
+                                        const std::string_view arg_name) {
+  const c10::ScalarType scalar_type = tensor.scalar_type();
   TT_RET_CHECK(scalar_type == at::kHalf || scalar_type == at::kBFloat16 ||
                    scalar_type == at::kFloat || scalar_type == at::kDouble,
                error::kInvalidArgument)
-      << "expected weight dtype to be float16, bfloat16, float32, or float64, "
-         "got "
+      << "expected " << arg_name
+      << " dtype to be float16, bfloat16, float32, or float64, got "
       << ToString(scalar_type);
   return absl::OkStatus();
 }
@@ -159,17 +160,30 @@ at::Tensor MakeEmptySparseEmbeddingGrad(const at::Tensor& grad,
                              empty_values, /*is_coalesced=*/true);
 }
 
+absl::Status ValidateEmbeddingIndexType(const at::Tensor& tensor,
+                                        const std::string_view arg_name) {
+  TT_RET_CHECK(
+      tensor.scalar_type() == at::kLong || tensor.scalar_type() == at::kInt,
+      error::kInvalidArgument)
+      << "expected " << arg_name << " to be int64 or int32, got "
+      << ToString(tensor.scalar_type());
+  return absl::OkStatus();
+}
+
+absl::Status ValidatePerSampleWeightsMode(const int64_t mode) {
+  TT_RET_CHECK(mode == static_cast<int64_t>(EmbeddingBagMode::kSum),
+               error::kInvalidArgument)
+      << "per_sample_weights only supported for mode='sum'";
+  return absl::OkStatus();
+}
+
 absl::Status ValidateEmbeddingBagSparseBackwardArgs(const at::Tensor& indices,
                                                     bool scale_grad_by_freq,
                                                     int64_t mode,
                                                     bool has_psw) {
   TT_RET_CHECK(!scale_grad_by_freq, error::kInvalidArgument)
       << "scale_grad_by_freq not supported with sparse gradients";
-  TT_RET_CHECK(
-      indices.scalar_type() == at::kLong || indices.scalar_type() == at::kInt,
-      error::kInvalidArgument)
-      << "expected indices to be int64 or int32, got "
-      << ToString(indices.scalar_type());
+  TT_RETURN_IF_ERROR(ValidateEmbeddingIndexType(indices, "indices"));
   TT_RET_CHECK(mode == static_cast<int64_t>(EmbeddingBagMode::kSum) ||
                    mode == static_cast<int64_t>(EmbeddingBagMode::kMean),
                error::kInvalidArgument)
@@ -177,9 +191,7 @@ absl::Status ValidateEmbeddingBagSparseBackwardArgs(const at::Tensor& indices,
          "embedding_bag_backward, got "
       << mode;
   if (has_psw) {
-    TT_RET_CHECK(mode == static_cast<int64_t>(EmbeddingBagMode::kSum),
-                 error::kInvalidArgument)
-        << "per_sample_weights only supported for mode='sum'";
+    TT_RETURN_IF_ERROR(ValidatePerSampleWeightsMode(mode));
   }
   return absl::OkStatus();
 }
@@ -199,6 +211,114 @@ absl::Status ValidateEmbeddingBagMaxBackwardDtype(const at::Tensor& grad,
       << "not implemented for " << ToString(scalar_type)
       << " when mode is 'max'";
   return absl::OkStatus();
+}
+
+absl::Status ValidateEmbeddingBagDenseBackwardArgs(
+    const at::Tensor& grad, const at::Tensor& indices,
+    const at::Tensor& offset2bag, const int64_t num_weights, const int64_t mode,
+    const std::optional<at::Tensor>& psw) {
+  TT_RET_CHECK(mode == static_cast<int64_t>(EmbeddingBagMode::kSum) ||
+                   mode == static_cast<int64_t>(EmbeddingBagMode::kMean) ||
+                   mode == static_cast<int64_t>(EmbeddingBagMode::kMax),
+               error::kInvalidArgument)
+      << "expected mode to be sum (0), mean (1), or max (2), got " << mode;
+  if (psw.has_value()) {
+    TT_RETURN_IF_ERROR(ValidatePerSampleWeightsMode(mode));
+    TT_RET_CHECK(psw->scalar_type() == grad.scalar_type(),
+                 error::kInvalidArgument)
+        << "expected per_sample_weights and grad to have the same dtype, got "
+        << ToString(psw->scalar_type()) << " and "
+        << ToString(grad.scalar_type());
+  }
+  TT_RETURN_IF_ERROR(ValidateEmbeddingBagMaxBackwardDtype(grad, mode));
+  TT_RETURN_IF_ERROR(ValidateEmbeddingFloatType(grad, "grad"));
+  TT_RETURN_IF_ERROR(ValidateEmbeddingIndexType(indices, "indices"));
+  if (mode != static_cast<int64_t>(EmbeddingBagMode::kMax) &&
+      offset2bag.numel() > 0) {
+    TT_RETURN_IF_ERROR(ValidateEmbeddingIndexType(offset2bag, "offset2bag"));
+    TT_RET_CHECK(offset2bag.dim() == 1, error::kInvalidArgument)
+        << "expected offset2bag to be 1D, got " << offset2bag.dim() << "D";
+  }
+  TT_RET_CHECK(num_weights >= 0, error::kInvalidArgument)
+      << "expected num_weights >= 0, got " << num_weights;
+  TT_RET_CHECK(grad.dim() == 2, error::kInvalidArgument)
+      << "expected grad to be 2D, got " << grad.dim() << "D";
+  return absl::OkStatus();
+}
+
+absl::Status ValidateEmbeddingBagPerSampleWeightsBackwardArgs(
+    const at::Tensor& grad, const at::Tensor& weight, const at::Tensor& indices,
+    const at::Tensor& offsets, const at::Tensor& offset2bag,
+    const int64_t mode) {
+  TT_RETURN_IF_ERROR(ValidatePerSampleWeightsMode(mode));
+  TT_RETURN_IF_ERROR(ValidateEmbeddingFloatType(grad, "grad"));
+  TT_RET_CHECK(grad.scalar_type() == weight.scalar_type(),
+               error::kInvalidArgument)
+      << "expected weight and grad to have the same dtype, got "
+      << ToString(weight.scalar_type()) << " and "
+      << ToString(grad.scalar_type());
+  TT_RETURN_IF_ERROR(ValidateEmbeddingIndexType(indices, "indices"));
+  TT_RET_CHECK(grad.dim() == 2, error::kInvalidArgument)
+      << "expected grad to be 2D, got " << grad.dim() << "D";
+  TT_RET_CHECK(weight.dim() == 2, error::kInvalidArgument)
+      << "expected weight to be 2D, got " << weight.dim() << "D";
+  TT_RET_CHECK(indices.dim() == 1, error::kInvalidArgument)
+      << "expected indices to be 1D, got " << indices.dim() << "D";
+  TT_RET_CHECK(weight.size(1) == grad.size(1), error::kInvalidArgument)
+      << "expected weight and grad to have the same embedding dimension, got "
+      << weight.size(1) << " and " << grad.size(1);
+  if (offset2bag.numel() > 0) {
+    TT_RETURN_IF_ERROR(ValidateEmbeddingIndexType(offset2bag, "offset2bag"));
+    TT_RET_CHECK(offset2bag.dim() == 1, error::kInvalidArgument)
+        << "expected offset2bag to be 1D, got " << offset2bag.dim() << "D";
+  } else if (indices.numel() > 0) {
+    TT_RETURN_IF_ERROR(ValidateEmbeddingIndexType(offsets, "offsets"));
+    TT_RET_CHECK(offsets.dim() == 1, error::kInvalidArgument)
+        << "expected offsets to be 1D, got " << offsets.dim() << "D";
+    TT_RET_CHECK(offsets.size(0) >= grad.size(0), error::kInvalidArgument)
+        << "expected offsets length >= batch size (" << grad.size(0)
+        << "), got " << offsets.size(0);
+  }
+  return absl::OkStatus();
+}
+
+at::Tensor DispatchEmbeddingBagDenseBackward(
+    const at::Tensor& grad, const at::Tensor& indices,
+    const at::Tensor& offset2bag, const at::Tensor& bag_size,
+    const at::Tensor& max_indices, const int64_t num_weights,
+    const bool scale_grad_by_freq, const int64_t mode,
+    const std::optional<at::Tensor>& per_sample_weights,
+    const int64_t padding_idx, OpParamCacheKeys&& pk) {
+  const std::optional<at::Tensor> psw =
+      SanitizeOptionalTensor(per_sample_weights);
+  const bool has_psw = psw.has_value();
+  TT_THROW_IF_ERROR(ValidateEmbeddingBagDenseBackwardArgs(
+      grad, indices, offset2bag, num_weights, mode, psw));
+
+  const auto builder_fn = [num_weights, scale_grad_by_freq, mode, padding_idx,
+                           has_psw](absl::Span<mlir::MlirOp> inputs,
+                                    mlir::MlirBuilder& builder) {
+    std::optional<mlir::MlirOp> psw_op;
+    if (has_psw) psw_op = inputs[5];
+    return BuildEmbeddingBagDenseBackwardShlo(
+        inputs[0], inputs[1], inputs[2], inputs[3], inputs[4], num_weights,
+        scale_grad_by_freq, mode, psw_op, padding_idx);
+  };
+
+  std::vector<at::Tensor> inputs = {grad, indices, offset2bag, bag_size,
+                                    max_indices};
+  if (has_psw) inputs.push_back(*psw);
+
+  TT_ASSIGN_OR_THROW(const mlir::ElementType result_dtype,
+                     ConvertTo<mlir::ElementType>(grad.scalar_type()));
+
+  TT_ASSIGN_OR_THROW(auto result, (DispatchOp<kDynamicSize, 1>(
+                                      builder_fn, inputs,
+                                      {.out_dtype = result_dtype,
+                                       .out_dims = {num_weights, grad.size(1)},
+                                       .op_param_cache_keys = std::move(pk)})));
+
+  return MakeTensor(std::move(result));
 }
 
 at::Tensor DispatchEmbeddingSparseBackward(const at::Tensor& grad,
@@ -377,7 +497,7 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> AtenEmbeddingBag(
       (weight, indices, offsets, scale_grad_by_freq, mode, sparse,
        per_sample_weights, include_last_offset, padding_idx),
       {
-        TT_THROW_IF_ERROR(ValidateWeightType(weight));
+        TT_THROW_IF_ERROR(ValidateEmbeddingFloatType(weight, "weight"));
         TT_THROW_IF_ERROR(ValidateStaticShape(weight, "weight"));
         TT_THROW_IF_ERROR(ValidateStaticShape(indices, "indices"));
         TT_THROW_IF_ERROR(ValidateStaticShape(offsets, "offsets"));
@@ -482,18 +602,12 @@ at::Tensor AtenEmbeddingBagBackward(
       (grad, indices, offsets, offset2bag, bag_size, max_indices, num_weights,
        scale_grad_by_freq, mode, sparse, per_sample_weights, padding_idx),
       {
-        // CUDA only raises the max-mode dtype error in its dense backward, so
-        // the sparse backward rejects max mode altogether
-        if (!sparse) {
-          TT_THROW_IF_ERROR(ValidateEmbeddingBagMaxBackwardDtype(grad, mode));
-        }
-
-        const std::optional<at::Tensor> psw =
-            SanitizeOptionalTensor(per_sample_weights);
-        const bool has_psw = psw.has_value();
-        int64_t nw_val = num_weights.expect_int();
+        const int64_t nw_val = num_weights.expect_int();
 
         if (sparse) {
+          const std::optional<at::Tensor> psw =
+              SanitizeOptionalTensor(per_sample_weights);
+          const bool has_psw = psw.has_value();
           TT_THROW_IF_ERROR(ValidateEmbeddingBagSparseBackwardArgs(
               indices, scale_grad_by_freq, mode, has_psw));
           if (indices.numel() == 0 || grad.numel() == 0) {
@@ -528,32 +642,59 @@ at::Tensor AtenEmbeddingBagBackward(
               std::move(sparse_pk));
         }
 
-        auto builder_fn =
-            [nw_val, scale_grad_by_freq, mode, sparse, padding_idx, has_psw](
-                absl::Span<mlir::MlirOp> inputs, mlir::MlirBuilder& builder) {
-              std::optional<mlir::MlirOp> psw_op;
-              if (has_psw) psw_op = inputs[6];
-              return BuildEmbeddingBagBackwardShlo(
-                  inputs[0], inputs[1], inputs[2], inputs[3], inputs[4],
-                  inputs[5], at::SymInt(nw_val), scale_grad_by_freq, mode,
-                  sparse, psw_op, padding_idx);
-            };
+        return DispatchEmbeddingBagDenseBackward(
+            grad, indices, offset2bag, bag_size, max_indices, nw_val,
+            scale_grad_by_freq, mode, per_sample_weights, padding_idx,
+            std::move(pk));
+      });
+}
 
-        std::vector<at::Tensor> inputs = {grad,       indices,  offsets,
-                                          offset2bag, bag_size, max_indices};
-        if (has_psw) inputs.push_back(*psw);
+at::Tensor AtenEmbeddingBagDenseBackward(
+    const at::Tensor& grad, const at::Tensor& indices,
+    const at::Tensor& offset2bag, const at::Tensor& bag_size,
+    const at::Tensor& max_indices, const at::SymInt num_weights,
+    const bool scale_grad_by_freq, const int64_t mode,
+    const std::optional<at::Tensor>& per_sample_weights,
+    const int64_t padding_idx) {
+  TT_KERNEL(OpName::kEmbeddingBagDenseBackward, pk,
+            (grad, indices, offset2bag, bag_size, max_indices, num_weights,
+             scale_grad_by_freq, mode, per_sample_weights, padding_idx),
+            {
+              return DispatchEmbeddingBagDenseBackward(
+                  grad, indices, offset2bag, bag_size, max_indices,
+                  num_weights.expect_int(), scale_grad_by_freq, mode,
+                  per_sample_weights, padding_idx, std::move(pk));
+            });
+}
 
-        TT_ASSIGN_OR_THROW(auto result_dtype,
+at::Tensor AtenEmbeddingBagPerSampleWeightsBackward(
+    const at::Tensor& grad, const at::Tensor& weight, const at::Tensor& indices,
+    const at::Tensor& offsets, const at::Tensor& offset2bag, const int64_t mode,
+    const int64_t padding_idx) {
+  TT_KERNEL(
+      OpName::kEmbeddingBagPerSampleWeightsBackward, pk,
+      (grad, weight, indices, offsets, offset2bag, mode, padding_idx), {
+        TT_THROW_IF_ERROR(ValidateEmbeddingBagPerSampleWeightsBackwardArgs(
+            grad, weight, indices, offsets, offset2bag, mode));
+        TT_ASSIGN_OR_THROW(const mlir::ElementType result_dtype,
                            ConvertTo<mlir::ElementType>(grad.scalar_type()));
 
-        TT_ASSIGN_OR_THROW(auto results,
-                           (DispatchOp<kDynamicSize, 1>(
-                               builder_fn, inputs,
-                               {.out_dtype = result_dtype,
-                                .out_dims = {nw_val, grad.size(-1)},
-                                .op_param_cache_keys = std::move(pk)})));
+        const auto builder_fn =
+            [padding_idx](FixedSizeSpan<mlir::MlirOp, 5> inputs) {
+              return BuildEmbeddingBagPerSampleWeightsBackwardShlo(
+                  inputs[0], inputs[1], inputs[2], inputs[3], inputs[4],
+                  padding_idx);
+            };
 
-        return MakeTensor(std::move(results));
+        TT_ASSIGN_OR_THROW(
+            auto result,
+            (DispatchOp<5, 1>(builder_fn,
+                              {grad, weight, indices, offsets, offset2bag},
+                              {.out_dtype = result_dtype,
+                               .out_dims = {indices.size(0)},
+                               .op_param_cache_keys = std::move(pk)})));
+
+        return MakeTensor(std::move(result));
       });
 }
 
@@ -606,15 +747,26 @@ at::Tensor& AtenEmbeddingRenorm_(at::Tensor& self, const at::Tensor& indices,
                        error::kInvalidArgument)
             << "expected floating point or complex, got "
             << ToString(self.scalar_type());
+        TT_THROW_IF_ERROR(ValidateNotLowPrecisionFloat(self));
+        TT_CHECK_THROW(self.dim() == 2, error::kInvalidArgument)
+            << "expected self to be 2D, got " << self.dim() << "D";
+        TT_CHECK_THROW(indices.scalar_type() == at::kLong ||
+                           indices.scalar_type() == at::kInt,
+                       error::kInvalidArgument)
+            << "expected indices to be int64 or int32, got "
+            << ToString(indices.scalar_type());
         // Matches PyTorch CPU self[idx] select (IndexError).
         TT_CHECK_THROW(self.size(0) > 0 || indices.numel() == 0,
                        error::kIndexError)
             << "index is out of bounds for dimension with size 0";
+        TT_THROW_IF_ERROR(ValidateStaticShape(self, "self"));
+        TT_THROW_IF_ERROR(ValidateStaticShape(indices, "indices"));
 
-        Dimensions out_dims = CopyIntVector(indices.sizes());
-        out_dims.push_back(self.size(1));
+        if (indices.numel() == 0 || self.size(1) == 0) {
+          return self;
+        }
 
-        TT_ASSIGN_OR_THROW(auto elem_type,
+        TT_ASSIGN_OR_THROW(const auto elem_type,
                            ConvertTo<mlir::ElementType>(self.scalar_type()));
 
         auto builder_fn = [max_norm,
@@ -623,14 +775,11 @@ at::Tensor& AtenEmbeddingRenorm_(at::Tensor& self, const at::Tensor& indices,
                                           norm_type);
         };
 
-        TT_ASSIGN_OR_THROW(
-            auto renorm_rows,
-            (DispatchOp<2, 1>(builder_fn, {self, indices},
-                              {.out_dtype = elem_type,
-                               .out_dims = out_dims,
-                               .op_param_cache_keys = std::move(pk)})));
-
-        self.index_put_({indices}, MakeTensor(std::move(renorm_rows)));
+        TT_THROW_IF_ERROR(
+            DispatchOpOut<2>(builder_fn, {self, indices}, self,
+                             {.out_dtype = elem_type,
+                              .out_dims = self.sizes(),
+                              .op_param_cache_keys = std::move(pk)}));
         return self;
       });
 }
