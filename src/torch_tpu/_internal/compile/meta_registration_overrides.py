@@ -16,6 +16,7 @@
 
 from collections.abc import Callable
 import inspect
+import math
 from typing import Any
 
 import torch
@@ -124,6 +125,67 @@ def _patch_bmm_dtype_meta(meta_lib: torch.library.Library) -> None:
 
 # TODO: Remove once PyTorch includes https://github.com/pytorch/pytorch/pull/194271
 # and https://github.com/pytorch/pytorch/pull/198303 (PyTorch 2.15+).
+def _is_non_overlapping_and_dense(
+    sizes: tuple[Any, ...], strides: tuple[Any, ...]
+) -> bool:
+  """Mirrors `TensorImpl::is_non_overlapping_and_dense` (works with SymInt)."""
+  if any(s == 0 for s in sizes):
+    return True
+  ndim = len(sizes)
+  if ndim == 0:
+    return True
+  if ndim == 1:
+    return bool(sizes[0] < 2 or strides[0] == 1)
+  non_trivial = [i for i in range(ndim) if not (sizes[i] < 2)]
+  non_trivial.sort(key=lambda i: strides[i])
+  require_stride: Any = 1
+  for i in non_trivial:
+    if strides[i] != require_stride:
+      return False
+    require_stride *= sizes[i]
+  return True
+
+
+def _infer_dense_strides(
+    sizes: tuple[Any, ...], strides: tuple[Any, ...]
+) -> list[Any]:
+  """Mirrors `at::infer_dense_strides` (for symbolic and concrete shapes)."""
+  ndim = len(sizes)
+  if ndim == 0:
+    return []
+  if ndim == 1:
+    return [1]
+  perm = list(range(ndim - 1, -1, -1))
+  for i in range(1, ndim):
+    dim1 = i
+    for j in range(1, i + 1):
+      dim0 = i - j
+      s0 = strides[perm[dim0]]
+      s1 = strides[perm[dim1]]
+      if s0 == 0 or s1 == 0:
+        comp = 0
+      elif s0 < s1:
+        comp = -1
+      elif s0 > s1:
+        comp = 1
+      elif sizes[perm[dim0]] > sizes[perm[dim1]]:
+        comp = 1
+      else:
+        comp = 0
+      if comp > 0:
+        perm[dim0], perm[dim1] = perm[dim1], perm[dim0]
+        dim1 = dim0
+      elif comp < 0:
+        break
+  out_strides: list[Any] = [0] * ndim
+  curr_stride: Any = 1
+  for idx in perm:
+    out_strides[idx] = curr_stride
+    if sizes[idx] > 1:
+      curr_stride *= sizes[idx]
+  return out_strides
+
+
 def _patch_sdpa_meta(meta_lib: torch.library.Library) -> None:
   """Patches `aten._scaled_dot_product_fused_attention_overrideable` Meta kernel."""
   # pylint: disable=protected-access
@@ -165,6 +227,70 @@ def _patch_sdpa_meta(meta_lib: torch.library.Library) -> None:
                   f"or be 1 for broadcasting, but got {bias_s_kv}"
               ),
           )
+      if key.dim() in (3, 4) and value.dim() in (3, 4):
+        batch_shape = torch.broadcast_shapes(
+            query.shape[:-3], key.shape[:-3], value.shape[:-3]
+        )
+        out_shape = (*batch_shape, *query.shape[-3:-1], value.size(-1))
+        if (
+            len(batch_shape) == query.dim() - 3
+            and batch_shape == query.shape[:-3]
+        ):
+          res = _meta_registrations.alloc_with_matching_layout(query, out_shape)
+        else:
+          # Match `MatchingLayoutStrides(b_query, out_dims)` in C++ without
+          # calling `query.expand(...)` (which fails on SymInt under Meta
+          # dispatch) and while handling 3D inputs on PyTorch < 2.12.
+          q_strides = query.stride()
+          if len(out_shape) > query.dim():
+            prepended_stride = (
+                query.size(0) * q_strides[0] if batch_shape[0] == 1 else 0
+            )
+            padded_strides = (prepended_stride, *q_strides)
+          else:
+            padded_strides = tuple(
+                0
+                if i < query.dim() - 3 and query.shape[i] != batch_shape[i]
+                else s
+                for i, s in enumerate(q_strides)
+            )
+          if query.size(-1) == value.size(-1):
+            if _is_non_overlapping_and_dense(out_shape, padded_strides):
+              strides = list(padded_strides)
+            else:
+              strides = _infer_dense_strides(out_shape, padded_strides)
+          else:
+            fill_order = sorted(
+                range(len(out_shape)),
+                key=lambda idx: (
+                    padded_strides[idx] if padded_strides[idx] else math.inf
+                ),
+            )
+            strides = [0] * len(fill_order)
+            stride = 1
+            for idx in fill_order:
+              strides[idx] = stride
+              stride *= out_shape[idx]
+          res = torch.empty_strided(
+              out_shape, strides, dtype=query.dtype, device=query.device
+          )
+        lse_shape = (*batch_shape, *query.shape[-3:-1])
+        logsum_exp = torch.empty(
+            lse_shape, dtype=torch.float, device=query.device
+        )
+        seed = torch.empty((), dtype=torch.long, device="meta")
+        offset = torch.empty((), dtype=torch.long, device="meta")
+        return (
+            res,
+            logsum_exp,
+            None,
+            None,
+            query.size(-2),
+            s_kv,
+            seed,
+            offset,
+            None,
+        )
     return upstream_meta(
         query,
         key,
@@ -178,6 +304,47 @@ def _patch_sdpa_meta(meta_lib: torch.library.Library) -> None:
 
   meta_lib.impl(op, _sdpa_overrideable_meta, allow_override=True)
   op.py_impl(meta_key)(_sdpa_overrideable_meta)
+
+  # PyTorch < 2.15 lacks a Meta registration for the backward op, causing
+  # FakeTensorMode / symbolic-shape tracing with requires_grad=True to raise
+  # UnsupportedOperatorException on 3D/4D TPU SDPA.
+  bwd_op = (
+      torch.ops.aten._scaled_dot_product_fused_attention_overrideable_backward.default
+  )
+  if meta_key not in bwd_op.py_kernels:
+
+    def _sdpa_overrideable_backward_meta(
+        grad_out: torch.Tensor,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        attn_bias: torch.Tensor | None,
+        grad_input_mask: list[bool],
+        out: torch.Tensor,
+        logsumexp: torch.Tensor,
+        cum_seq_q: torch.Tensor | None,
+        cum_seq_k: torch.Tensor | None,
+        max_q: int,
+        max_k: int,
+        dropout_p: float,
+        is_causal: bool,
+        philox_seed: torch.Tensor,
+        philox_offset: torch.Tensor,
+        *,
+        scale: float | None = None,
+    ):
+      del grad_out, grad_input_mask, out, logsumexp
+      del cum_seq_q, cum_seq_k, max_q, max_k
+      del dropout_p, is_causal, philox_seed, philox_offset, scale
+      return (
+          torch.empty_like(query),
+          torch.empty_like(key),
+          torch.empty_like(value),
+          torch.empty_like(attn_bias) if attn_bias is not None else None,
+      )
+
+    meta_lib.impl(bwd_op, _sdpa_overrideable_backward_meta, allow_override=True)
+    bwd_op.py_impl(meta_key)(_sdpa_overrideable_backward_meta)
   # pylint: enable=protected-access
 
 

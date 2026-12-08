@@ -25,6 +25,7 @@ from torch import distributed as dist
 from torch_tpu._internal.compile import torch_tpu_compiled_executable
 from torch_tpu._internal.utils import test_utils as utils
 from torch_tpu._internal.distributed import multiprocessing
+from tests import oss_utils
 from tests.distributed import continuous_test_utils
 
 # A layout splits the world into groups of ranks.
@@ -211,6 +212,18 @@ class ExecutableUniqueIdentifierTest(
   def test_ranks_of_one_group_have_the_same_identifier(
       self, make_layout: Callable[[int], _Layout]
   ) -> None:
+    # TODO(b/593428437): Remove the skip when the minimum libtpu is >= 0.0.53.
+    if (
+        make_layout is _straight_pairs
+        and oss_utils.is_oss()
+        and (version := utils.libtpu_version()) is not None
+        and version < (0, 0, 53)
+    ):
+      self.skipTest(
+          "Requires libtpu >= 0.0.53. Older libtpu crashes when it loads a"
+          " subslice executable from the tier-2 compilation cache, or rejects"
+          " the multi-chip subslice of these pairs at compile time."
+      )
     run_ranks_of_one_group_have_the_same_identifier(make_layout)
 
   def test_ranks_of_a_tp_and_dp_program_have_the_same_identifier(self) -> None:

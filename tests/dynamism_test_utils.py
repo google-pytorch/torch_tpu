@@ -588,8 +588,8 @@ DYNAMISM_DENY_LISTS: DenyList = {
         # Fails the getDotResultType assertion on bounded 1D operands. Aborts
         # the test process in builds with MLIR assertions enabled.
         "dot": ALL_MODES,
-        # embedding_renorm_ uses static BroadcastInDim and Scatter shapes.
-        # Aborts the test process.
+        # embedding_renorm_ validates static shapes via ValidateStaticShape and
+        # raises RuntimeError on bounded dynamic inputs.
         "embedding_renorm_": {EAGER, COMPILE},
         # RFFT requires innermost dimension to be static.
         "fft.rfft": {COMPILE},
@@ -610,6 +610,8 @@ DYNAMISM_DENY_LISTS: DenyList = {
         # SliceOp::build fails return type inference on bounded hidden slices.
         # Aborts the test process.
         "lstm.input": ALL_MODES,
+        # Calls getNumElements() on bounded operands. Aborts the test process.
+        "masked_scatter": {COMPILE, COMPILE_GRAD},
         # Backward pass calls local_scalar_dense on a placeholder tensor.
         "mean": {COMPILE_GRAD},
         # Allocates a zero-sized shape with no zero dimension. Aborts the test

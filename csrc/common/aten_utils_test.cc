@@ -23,6 +23,7 @@
 #include "ATen/core/ATen_fwd.h"
 #include "ATen/core/TensorBody.h"
 #include "ATen/ops/empty.h"
+#include "absl/hash/hash_testing.h"
 #include "absl/status/status_matchers.h"
 #include "c10/core/SymInt.h"
 #include "c10/core/SymIntArrayRef.h"
@@ -232,6 +233,72 @@ TEST(AtenUtilsTest, CastScalarToDtypeHandlesRoundingOverflowAndWrapping) {
       5);
 }
 
+TEST(AtenUtilsTest, CastScalarToDtypeComplexFloatSaturationAndPrecision) {
+  constexpr double kFloatMax = std::numeric_limits<float>::max();
+  constexpr double kInf = std::numeric_limits<double>::infinity();
+  constexpr double kNan = std::numeric_limits<double>::quiet_NaN();
+
+  const auto saturated_inf =
+      CastScalarToDtype(at::Scalar(c10::complex<double>(1e40, -1e40)),
+                        at::ScalarType::ComplexFloat)
+          .toComplexDouble();
+  EXPECT_EQ(saturated_inf.real(), kInf);
+  EXPECT_EQ(saturated_inf.imag(), -kInf);
+
+  const auto saturated_max =
+      CastScalarToDtype(
+          at::Scalar(c10::complex<double>(0x1.fffffe8p+127, -0x1.fffffe8p+127)),
+          at::ScalarType::ComplexFloat)
+          .toComplexDouble();
+  EXPECT_EQ(saturated_max.real(), kFloatMax);
+  EXPECT_EQ(saturated_max.imag(), -kFloatMax);
+
+  const double high_prec_real = 1.0 + 1e-12;
+  const double high_prec_imag = -2.0 - 1e-12;
+  const auto narrowed_c64 =
+      CastScalarToDtype(
+          at::Scalar(c10::complex<double>(high_prec_real, high_prec_imag)),
+          at::ScalarType::ComplexFloat)
+          .toComplexDouble();
+  EXPECT_EQ(narrowed_c64.real(),
+            static_cast<double>(static_cast<float>(high_prec_real)));
+  EXPECT_EQ(narrowed_c64.imag(),
+            static_cast<double>(static_cast<float>(high_prec_imag)));
+
+  // Non-finite and signed-zero components pass through without corruption.
+  const auto special_c64 =
+      CastScalarToDtype(at::Scalar(c10::complex<double>(kNan, -kInf)),
+                        at::ScalarType::ComplexFloat)
+          .toComplexDouble();
+  EXPECT_TRUE(std::isnan(special_c64.real()));
+  EXPECT_EQ(special_c64.imag(), -kInf);
+
+  const auto neg_zero_and_pos_inf =
+      CastScalarToDtype(at::Scalar(c10::complex<double>(-0.0, kInf)),
+                        at::ScalarType::ComplexFloat)
+          .toComplexDouble();
+  EXPECT_EQ(neg_zero_and_pos_inf.real(), 0.0);
+  EXPECT_TRUE(std::signbit(neg_zero_and_pos_inf.real()));
+  EXPECT_EQ(neg_zero_and_pos_inf.imag(), kInf);
+
+  // Real floating-point scalars cast to ComplexFloat saturate and become
+  // complex scalars; integral scalars are returned unchanged to avoid double
+  // rounding (int64 -> double -> float).
+  const at::Scalar real_to_c64_scalar =
+      CastScalarToDtype(at::Scalar(1e40), at::ScalarType::ComplexFloat);
+  ASSERT_TRUE(real_to_c64_scalar.isComplex());
+  const auto real_to_c64 = real_to_c64_scalar.toComplexDouble();
+  EXPECT_EQ(real_to_c64.real(), kInf);
+  EXPECT_EQ(real_to_c64.imag(), 0.0);
+
+  constexpr int64_t kDoubleRoundingInt =
+      (int64_t{1} << 60) + (int64_t{1} << 36) + 1;
+  const at::Scalar int_to_c64 = CastScalarToDtype(
+      at::Scalar(kDoubleRoundingInt), at::ScalarType::ComplexFloat);
+  EXPECT_TRUE(int_to_c64.isIntegral(/*includeBool=*/false));
+  EXPECT_EQ(int_to_c64.toLong(), kDoubleRoundingInt);
+}
+
 TEST(AtenUtilsTest, IsShellDtypeIdentifiesShellAndNonShellDtypes) {
   for (const at::ScalarType shell_dtype : {
            at::ScalarType::Float4_e2m1fn_x2,
@@ -419,5 +486,55 @@ TEST(AtenUtilsTest, ValidateNoOutOverlapRejectsInternalAndInputOverlap) {
                     "written-to tensor refer to a single memory location")));
 }
 
+TEST(AtenUtilsTest, HashableScalarDistinguishesSignedZeroAndNaNSign) {
+  const double qnan = std::numeric_limits<double>::quiet_NaN();
+  const double neg_qnan = std::copysign(qnan, -1.0);
+  const HashableScalar pos_zero{at::Scalar(0.0), at::ScalarType::Double};
+  const HashableScalar neg_zero{at::Scalar(-0.0), at::ScalarType::Double};
+  const HashableScalar pos_nan{at::Scalar(qnan), at::ScalarType::Double};
+  const HashableScalar pos_nan_copy{at::Scalar(qnan), at::ScalarType::Double};
+  const HashableScalar neg_nan{at::Scalar(neg_qnan), at::ScalarType::Double};
+
+  const HashableScalar complex_pos_zero{
+      at::Scalar(c10::complex<double>(0.0, 0.0)),
+      at::ScalarType::ComplexDouble};
+  const HashableScalar complex_neg_real_zero{
+      at::Scalar(c10::complex<double>(-0.0, 0.0)),
+      at::ScalarType::ComplexDouble};
+  const HashableScalar complex_neg_imag_zero{
+      at::Scalar(c10::complex<double>(0.0, -0.0)),
+      at::ScalarType::ComplexDouble};
+  const HashableScalar complex_pos_nan{
+      at::Scalar(c10::complex<double>(qnan, 1.0)),
+      at::ScalarType::ComplexDouble};
+  const HashableScalar complex_pos_nan_copy{
+      at::Scalar(c10::complex<double>(qnan, 1.0)),
+      at::ScalarType::ComplexDouble};
+  const HashableScalar complex_neg_nan{
+      at::Scalar(c10::complex<double>(neg_qnan, 1.0)),
+      at::ScalarType::ComplexDouble};
+
+  EXPECT_NE(pos_zero, neg_zero);
+  EXPECT_EQ(pos_nan, pos_nan_copy);
+  EXPECT_NE(pos_nan, neg_nan);
+  EXPECT_NE(complex_pos_zero, complex_neg_real_zero);
+  EXPECT_NE(complex_pos_zero, complex_neg_imag_zero);
+  EXPECT_EQ(complex_pos_nan, complex_pos_nan_copy);
+  EXPECT_NE(complex_pos_nan, complex_neg_nan);
+
+  EXPECT_TRUE(absl::VerifyTypeImplementsAbslHashCorrectly({
+      pos_zero,
+      neg_zero,
+      pos_nan,
+      pos_nan_copy,
+      neg_nan,
+      complex_pos_zero,
+      complex_neg_real_zero,
+      complex_neg_imag_zero,
+      complex_pos_nan,
+      complex_pos_nan_copy,
+      complex_neg_nan,
+  }));
+}
 }  // namespace
 }  // namespace torch_tpu

@@ -25,6 +25,7 @@ import unittest
 import torch
 from torch.testing._internal.opinfo import core as opinfo_core
 from torch_tpu._internal.utils import hardware
+from torch_tpu._internal.utils import utils
 
 # Decorators applied to OpInfo-based tests, i.e. tests parametrized by `@ops`,
 # for TPU.
@@ -99,6 +100,16 @@ def _if_tpu_v7(v7_value: _T, other_value: _T) -> _T:
   return other_value
 
 
+def _only_before_libtpu(
+    min_version: tuple[int, ...], exclusions: Mapping[str, _T]
+) -> dict[str, _T]:
+  """Returns `exclusions` when OSS libtpu is older than `min_version`."""
+  version = utils.libtpu_version()
+  if version is not None and version < min_version:
+    return dict(exclusions)
+  return {}
+
+
 def _if_oss(oss_value: _T, internal_value: _T) -> _T:
   """Returns `oss_value` in OSS, or `internal_value` in Google-internal build.
 
@@ -131,9 +142,6 @@ TEST_EXCLUSIONS: Final[_TestExclusions] = {
     "distributed/_composable/fsdp/test_fully_shard_comm": {
         # TODO(b/581257203): Re-enable once multi-threaded FSDP stream sync is fixed.
         "TestFullyShardCustomAllocation": ["test_strided_allocation"],
-    },
-    "distributed/fsdp/test_utils": {
-        "TestUtils": ["test_apply_to_tensors"],
     },
     "distributed/pipelining/test_microbatch": {
         "MicrobatchTestsDevices": [
@@ -387,6 +395,7 @@ TEST_EXCLUSIONS: Final[_TestExclusions] = {
             "test_max_pool_nan_inf",
             "test_maxpool_indices_no_batch_dim",
             "test_pool_invalid_size",
+            "test_pooling_backward_overflow",
             "test_pooling_bfloat16",
             "test_pooling_zero_stride",
         ],
@@ -485,8 +494,14 @@ TEST_EXCLUSIONS: Final[_TestExclusions] = {
             "test_autograd_multiple_dispatch_registrations",
             "test_autograd_multiple_dispatch_registrations_nested",
         ],
+        "TestAutogradThreadShutdown": [
+            "test_thread_shutdown",
+        ],
         "TestInputGradBuffers": [
             "test_lookup_does_not_deadlock_with_python_dispatch",
+        ],
+        "TestMultithreadAutogradDevice": [
+            "test_dataparallel_saved_tensors_hooks",
         ],
     },
     "test_custom_ops": {
@@ -574,35 +589,49 @@ TEST_EXCLUSIONS: Final[_TestExclusions] = {
             "test_broaderrors_indexing",
             "test_trivial_fancy_out_of_bounds",
         ],
-        "TestIndexingDevice": [
-            "test_advancedindex",
-            "test_bool_indices",
-            "test_byte_mask",
-            "test_byte_mask_accumulate",
-            "test_byte_tensor_assignment",
-            "test_empty_ndim_index",
-            "test_gather_take_along_dim_cross_device",
-            "test_index_add_excluded_dtypes",
-            "test_index_add_smem_stage_alignment_regression",
-            "test_index_copy",
-            "test_index_copy_deterministic",
-            "test_index_copy_scalars",
-            "test_index_fill",
-            "test_index_put_accumulate_large_tensor",
-            "test_index_put_deterministic_with_optional_tensors",
-            # TODO(https://github.com/pytorch/pytorch/issues/205534): remove
-            # once the upstream test uses a float32 reference.
-            *_if_tpu_v7(["test_index_put_large_indices"], []),
-            "test_index_put_src_datatype",
-            "test_index_reduce",
-            "test_index_select",
-            "test_multi_dimensional_bool_mask",
-            "test_multi_dimensional_bool_mask_assignment",
-            "test_multiple_bool_indices",
-            "test_multiple_byte_mask",
-            "test_setitem_uint64_above_int64_max",
-            "test_take_along_dim",
-        ],
+        "TestIndexingDevice": (
+            dict.fromkeys(
+                [
+                    "test_advancedindex",
+                    "test_bool_indices",
+                    "test_byte_mask",
+                    "test_byte_mask_accumulate",
+                    "test_byte_tensor_assignment",
+                    "test_empty_ndim_index",
+                    "test_gather_take_along_dim_cross_device",
+                    "test_index_add_excluded_dtypes",
+                    "test_index_add_smem_stage_alignment_regression",
+                    "test_index_copy",
+                    "test_index_copy_deterministic",
+                    "test_index_copy_scalars",
+                    "test_index_fill",
+                    "test_index_put_accumulate_large_tensor",
+                    "test_index_put_deterministic_with_optional_tensors",
+                    # TODO(https://github.com/pytorch/pytorch/issues/205534): remove
+                    # once the upstream test uses a float32 reference.
+                    *_if_tpu_v7(["test_index_put_large_indices"], []),
+                    "test_index_put_src_datatype",
+                    "test_index_reduce",
+                    "test_index_select",
+                    "test_multi_dimensional_bool_mask",
+                    "test_multi_dimensional_bool_mask_assignment",
+                    "test_multiple_bool_indices",
+                    "test_multiple_byte_mask",
+                    "test_setitem_uint64_above_int64_max",
+                    "test_take_along_dim",
+                ],
+                "*",
+            )
+            # Non-contiguous complex128 views miscopy planes on libtpu < 0.0.54.
+            | _only_before_libtpu(
+                (0, 0, 54),
+                {
+                    "test_index_single_dim_element_gather": {
+                        "dtypes": [torch.complex128]
+                    }
+                },
+            )
+        ),
     },
     "test_legacy_vmap": {
         "TestVmapBatchedGradientLegacyDevice": [
@@ -797,9 +826,6 @@ TEST_EXCLUSIONS: Final[_TestExclusions] = {
             "test_fft_meta_layout",
             "test_functional_rng_wrappers",
         ],
-        "TestRefs": [
-            "test_logspace_with_complex_input",
-        ],
     },
     "test_scaled_matmul_cuda": {
         "TestFP8MatmulDevice": [
@@ -807,6 +833,7 @@ TEST_EXCLUSIONS: Final[_TestExclusions] = {
             "test_float8_error_messages",
             "test_float8_scale_fast_accum",
             "test_float8_scale_result",
+            "test_float8_scale_result_ignored_for_non_float8_out",
             "test_scaled_addmm_contraction_dim",
             "test_scaled_addmm_cudagraph",
             "test_scaled_addmm_empty",
@@ -899,6 +926,7 @@ TEST_EXCLUSIONS: Final[_TestExclusions] = {
             "test_copy_all_dtypes_and_devices": "*",
             "test_copy_math_view": "*",
             "test_copy_mem_overlap": "*",
+            "test_copy_out_validation_order": "*",
             "test_copy_transpose_math_view": "*",
             "test_corrcoef": "*",
             "test_cov": "*",
@@ -1003,10 +1031,6 @@ TEST_EXCLUSIONS: Final[_TestExclusions] = {
     "test_transformers": {
         "TestSDPAFailureModes": [
             "test_dispatch_fails_no_backend",
-        ],
-        "TestSDPAGeneric": [
-            "test_sdpa_math_broadcast_batch_dims",
-            "test_sdpa_zero_output",
         ],
         "TestTransformersAccelerator": [
             "test_disable_fastpath",
