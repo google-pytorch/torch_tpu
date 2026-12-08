@@ -31,7 +31,6 @@
 #include "c10/util/UniqueVoidPtr.h"
 #include "csrc/common/api_error_utils.h"
 #include "csrc/common/error_utils.h"
-#include "csrc/common/warnings.h"
 #include "csrc/pjrt/pjrt_state.h"
 #include "torch/headeronly/core/DeviceType.h"
 #include "xla/future.h"
@@ -90,10 +89,7 @@ class TpuPinnedAllocator final : public at::HostAllocator {
   }
 
   // This allocator does not cache allocations, so there is nothing to do here.
-  void empty_cache() override {
-    TT_WARN_ONCE(WarningCategory::kTorchTpu,
-                 "TpuPinnedAllocator::empty_cache is not implemented for TPU.");
-  }
+  void empty_cache() override {}
 
   at::HostStats get_stats() override { return {}; }
 

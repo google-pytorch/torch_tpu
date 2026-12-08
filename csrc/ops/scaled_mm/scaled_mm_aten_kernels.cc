@@ -696,7 +696,8 @@ absl::Status ScaledMmOut(const at::Tensor& self, const at::Tensor& mat2,
       GetAndAddPrecisionTo(param_keys);
 
   bool has_bias = bias.has_value() && bias->defined();
-  bool has_scale_result = scale_result.has_value() && scale_result->defined();
+  bool has_scale_result = scale_result.has_value() && scale_result->defined() &&
+                          c10::isFloat8Type(target_scalar_type);
 
   std::vector<at::Tensor> inputs =
       BuildScaledMmInputs(self, mat2, scale_a, scale_b, bias, scale_result,

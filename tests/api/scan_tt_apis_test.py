@@ -1325,6 +1325,7 @@ class ScanTtApisTest(seed_test_utils.RepeatableTest):
     fake_acc = types.ModuleType("torch.accelerator")
     fake_acc.__all__ = [
         "Graph",
+        "UnsupportedGraph",
         "current_accelerator",
         "device_index",
         "get_device_capability",
@@ -1359,6 +1360,18 @@ class ScanTtApisTest(seed_test_utils.RepeatableTest):
 
       def __init__(self, keep_graph: bool = False):
         del keep_graph
+
+      def __enter__(self):
+        return None
+
+      def __exit__(self, *exc_info):
+        del exc_info
+        return None
+
+    class UnsupportedGraph:
+
+      def __init__(self, keep_graph: bool = False):
+        del keep_graph
         raise RuntimeError("Graph is not supported on device type: tpu")
 
     def get_device_capability(device=None):
@@ -1378,6 +1391,7 @@ class ScanTtApisTest(seed_test_utils.RepeatableTest):
     fake_acc.set_stream = set_stream
     fake_acc.device_index = device_index
     fake_acc.Graph = Graph
+    fake_acc.UnsupportedGraph = UnsupportedGraph
     fake_acc.get_device_capability = get_device_capability
     fake_acc.reset_accumulated_memory_stats = reset_accumulated_memory_stats
 
@@ -1398,6 +1412,7 @@ class ScanTtApisTest(seed_test_utils.RepeatableTest):
     entries = scan_tt_apis.discover_accelerator_apis(fake_acc)
     entry_map = {entry.name: entry for entry in entries}
 
+    self.assertIn("torch.accelerator.Graph", entry_map)
     self.assertIn("torch.accelerator.current_accelerator", entry_map)
     self.assertIn("torch.accelerator.device_index", entry_map)
     self.assertIn("torch.accelerator.set_device_index", entry_map)
@@ -1410,7 +1425,7 @@ class ScanTtApisTest(seed_test_utils.RepeatableTest):
       self.assertEqual(entry.defined_in, "runtime")
 
     # Verify unsupported APIs are excluded
-    self.assertNotIn("torch.accelerator.Graph", entry_map)
+    self.assertNotIn("torch.accelerator.UnsupportedGraph", entry_map)
     self.assertNotIn("torch.accelerator.get_device_capability", entry_map)
     self.assertNotIn(
         "torch.accelerator.reset_accumulated_memory_stats", entry_map
@@ -1418,6 +1433,50 @@ class ScanTtApisTest(seed_test_utils.RepeatableTest):
     self.assertNotIn(
         "torch.accelerator.memory.reset_accumulated_memory_stats", entry_map
     )
+
+  def test_probe_accelerator_graph_enters_torch_stream(self):
+    """Verifies probing a _acceleratorGraph enters torch.Stream()."""
+    stream_active = [False]
+
+    class FakeAcceleratorGraph:
+
+      def __enter__(self):
+        if not stream_active[0]:
+          raise RuntimeError("graphs must be captured on a non-default stream")
+        return None
+
+      def __exit__(self, *exc_info):
+        del exc_info
+        if not stream_active[0]:
+          raise RuntimeError("capture_end must run on the capture stream")
+        return None
+
+    class FakeStream:
+
+      def __enter__(self):
+        stream_active[0] = True
+        return self
+
+      def __exit__(self, *exc_info):
+        del exc_info
+        stream_active[0] = False
+        return None
+
+    with (
+        mock.patch.object(
+            scan_tt_apis.torch._C,
+            "_acceleratorGraph",
+            FakeAcceleratorGraph,
+            create=True,
+        ),
+        mock.patch.object(scan_tt_apis.torch, "Stream", FakeStream),
+    ):
+      supported = scan_tt_apis._probe_accelerator_callable(
+          FakeAcceleratorGraph, {}
+      )
+
+    self.assertTrue(supported)
+    self.assertFalse(stream_active[0])
 
   def test_discover_accelerator_apis_marks_apis_deprecated_by_pytorch(self):
     """Verifies that APIs that PyTorch deprecated are marked deprecated."""
