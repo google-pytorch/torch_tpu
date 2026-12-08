@@ -22218,6 +22218,44 @@ class OpsUnitTest(TorchTpuVsCpuTestBase):
         actual=res_f16.cpu(), expected=f16_tpu.cpu() + f16_cpu_0d
     )
 
+  @parameterized.named_parameters(
+      ("4d_large_spatial", (8, 64, 128, 128), 64),
+      ("2d_no_spatial", (65536, 128), 128),
+  )
+  def test_group_norm_backward_frees_grad_input(self, x_shape, num_channels):
+    # `x` and its gradient are 32 MiB each, the gradients of the weight and the
+    # bias are <= 512 bytes each. The 2D case (`h_w == 1`) also checks that
+    # `[N, C]` reductions are not pinned by the parameter gradients' buffers.
+    _assert_backward_frees_grad_input(
+        self,
+        x_shape,
+        ((num_channels,), (num_channels,)),
+        lambda x, w, b: torch.nn.functional.group_norm(x, 2, w, b),
+    )
+
+  @parameterized.named_parameters(
+      ("with_weight", True),
+      ("without_weight", False),
+  )
+  def test_group_norm_backward_of_each_requires_grad_subset(self, has_weight):
+    if has_weight:
+      param_shapes = ((4,), (4,))
+      fn = lambda x, w, b: torch.nn.functional.group_norm(x, 2, w, b)
+    else:
+      param_shapes = ((4,),)
+
+      def fn(x, b):
+        # Upstream PyTorch prior to fixing weight=None in
+        # native_group_norm_backward crashed on CPU when weight is None and bias
+        # requires grad. With weight=None the gradients are identical to a
+        # non-differentiable weight=ones(C).
+        weight = None if x.device.type == "tpu" else torch.ones_like(b)
+        return torch.nn.functional.group_norm(x, 2, weight, b)
+
+    _assert_backward_of_each_requires_grad_subset(
+        self, (2, 4, 6, 6), param_shapes, fn
+    )
+
   def test_native_group_norm_backward_none_weight(self):
     # Test native_group_norm_backward returns d_weight when weight is None
     # and output_mask[1] is True (b/568063032).
