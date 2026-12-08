@@ -41,9 +41,9 @@ from perflab import common
 from perflab import context as context_lib
 from perflab import mode as mode_lib
 from perflab import registry as registry_lib
-from perflab import step_lib
 from perflab import target as target_lib
 from perflab import workload as workload_lib
+from perflab.steps import resolve as step_resolve
 
 # The key of `FlopCounterMode.get_flop_counts()` that holds the counts of the
 # whole step rather than of one module.
@@ -121,18 +121,20 @@ def _count(
 ) -> FlopCount:
   """Builds `spec` for `ctx` and counts the FLOPs of one step."""
   common.seed_rngs()
-  stepper = step_lib.resolve_stepper(spec.stepper, **spec.stepper_kwargs)
-  benchmark_args = spec.factory(ctx)
-  common.prepare_inputs(benchmark_args[0], benchmark_args[1:])
-  stepper.init_with_benchmark_args(*benchmark_args)
+  stepper = step_resolve.resolve_stepper(spec.step)
+  model_inputs = spec.factory(ctx)
+  common.prepare_inputs(
+      model_inputs.model, (model_inputs.args, model_inputs.kwargs)
+  )
+  stepper.init_with_benchmark_args(model_inputs)
   # Not compiled: the FLOPs are those of the eager step, which a dispatch mode
   # sees op by op. E.g. the decode prefill runs here, uncounted.
-  stepper.pre_warmup_init()
-  step_fn = stepper.get_step_fn()
+  stepper.prepare()
+  stepper.materialize()
   with flop_counter.FlopCounterMode(
       display=False, custom_mapping=_missing_cpu_sdpa_formulas()
   ) as counter:
-    step_fn()
+    stepper.run()
   by_op = counter.get_flop_counts().get(_GLOBAL_MODULE, {})
   return FlopCount(
       total=int(counter.get_total_flops()),
@@ -170,9 +172,12 @@ def count_step_flops(
       target=target_lib.make_target(target_lib.Platform.CPU, dtype=spec.dtype),
       run_scope=run_scope,
       workload=workload,
+      fake_tensor_smoke=False,
   )
   try:
-    with mode_lib.fake_tensor_context():
+    with mode_lib.fake_tensor_context(
+        allow_data_dependent_outputs=spec.allow_data_dependent_fake_outputs
+    ):
       flop_count = _count(spec, ctx)
   except Exception:  # pylint: disable=broad-exception-caught
     logging.exception("Could not count the FLOPs of %s.", spec.name)

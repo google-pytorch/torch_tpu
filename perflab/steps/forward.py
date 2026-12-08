@@ -12,9 +12,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import functools
+from collections.abc import Mapping
+from typing import Any
 import torch
-from perflab import step_lib
+from perflab import descriptors
 from perflab.steps import common
 
 
@@ -24,27 +25,24 @@ class ForwardStepper(common.BaseStepper):
   def __init__(self):
     super().__init__()
     self._input_args = ()
-    self._input_kwargs = {}
+    self._input_kwargs: Mapping[str, Any] = {}
 
-  def init_with_benchmark_args(
-      self, model, input_args, input_kwargs, *args, **kwargs
-  ) -> None:
-    super().init_with_benchmark_args(model, *args, **kwargs)
-    self._input_args = input_args
-    self._input_kwargs = input_kwargs
+  def init_with_benchmark_args(self, inputs: descriptors.ModelInputs) -> None:
+    super().init_with_benchmark_args(inputs)
+    self._input_args = inputs.args
+    self._input_kwargs = inputs.kwargs
 
   @staticmethod
   def _step_function(m, args, kwargs):
     with torch.no_grad():
       return m(*args, **kwargs)
 
-  def get_step_fn(self):
-    return functools.partial(
-        self._inner_stepper, self._model, self._input_args, self._input_kwargs
+  def run(self) -> Any:
+    return self._inner_stepper(
+        self._model, self._input_args, self._input_kwargs
     )
 
 
-@step_lib.register_stepper(step_lib.StepperType.FORWARD)
-def forward() -> step_lib.Stepper:
+def forward() -> ForwardStepper:
   """Forward only, no grad."""
   return ForwardStepper()

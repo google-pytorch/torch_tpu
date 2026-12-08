@@ -14,22 +14,27 @@
 
 """Tests for measure()."""
 
+import ast
 import contextlib
 import dataclasses
 import gc
+import inspect
 import resource
 import threading
 import types
-import unittest
 from unittest import mock
 
-from absl import flags
 from absl.testing import absltest
-from absl.testing import flagsaver
 from absl.testing import parameterized
+import torch
+from perflab import config as config_lib
+from perflab import device_ops as device_ops_lib
 from perflab import device_utils
 from perflab import measure as measure_lib
 from perflab import metrics as metrics_lib
+from perflab import probes as probes_lib
+from perflab import result as result_lib
+from perflab import step_lib
 from perflab import workload as workload_lib
 from perflab.tests import fakes
 from tests import seed_test_utils
@@ -37,20 +42,32 @@ from tests import seed_test_utils
 _ONE_MS_IN_PS = 10**9
 _CONTENDED = "UNAVAILABLE: Another profiling session active."
 
-# Most tests count the steps that run, and their steps take no (or fake) time,
-# so a time-based window would run --post_warmup_max_steps steps. They time a
-# fixed --post_warmup_steps steps instead; MeasureWindowTest sets the window.
-flags.FLAGS.set_default("post_warmup_min_seconds", 0.0)
 
-
-def setUpModule():
-  # Most tests count the steps that run. They run no untimed post-warmup steps
-  # or extra peak-memory probe steps; MeasureUntimedStepsTest and
-  # MeasurePeakMemoryProbeTest set them explicitly.
-  for attr in ("_POST_WARMUP_UNTIMED_STEPS", "_PEAK_MEMORY_PROBE_STEPS"):
-    patcher = mock.patch.object(measure_lib, attr, 0)
-    patcher.start()
-    unittest.addModuleCleanup(patcher.stop)
+def _make_config(
+    *,
+    steps: int = 10,
+    min_warmup: int = 10,
+    max_warmup: int | None = None,
+    xprof_steps: int = 0,
+    min_seconds: float = 0.0,
+    max_steps: int = 2000,
+    pipelined: bool = True,
+    untimed_steps: int = 0,
+    probe_steps: int = 0,
+) -> config_lib.MeasureConfig:
+  return config_lib.MeasureConfig(
+      min_warmup_steps=min_warmup,
+      max_warmup_steps=(
+          max_warmup if max_warmup is not None else min_warmup + 10
+      ),
+      post_warmup_steps=steps,
+      post_warmup_min_seconds=min_seconds,
+      post_warmup_max_steps=max_steps,
+      pipelined_steps=pipelined,
+      device_time_steps=xprof_steps,
+      post_warmup_untimed_steps=untimed_steps,
+      peak_memory_probe_steps=probe_steps,
+  )
 
 
 def _run_measure(
@@ -65,40 +82,108 @@ def _run_measure(
     clock=None,
     min_seconds=0.0,
     max_steps=None,
+    pipelined=True,
+    untimed_steps=0,
+    probe_steps=0,
+    capture_xprof=None,
 ) -> metrics_lib.PerformanceMetrics:
-  flag_kwargs = {
-      "min_warmup_steps": min_warmup,
-      "max_warmup_steps": (
-          max_warmup if max_warmup is not None else min_warmup + 10
-      ),
-      "post_warmup_steps": steps,
-      "post_warmup_min_seconds": min_seconds,
-  }
-  if max_steps is not None:
-    flag_kwargs["post_warmup_max_steps"] = max_steps
-  if xprof_steps is not None:
-    flag_kwargs["xprof_steps"] = xprof_steps
-  with flagsaver.flagsaver(**flag_kwargs):
-    return measure_lib.measure(
-        step,
-        ops,
-        name=name,
-        enable_xprof=enable_xprof,
-        clock=clock or fakes.FakeClock(),
+  capture = enable_xprof and capture_xprof is not False
+  uses_event_probe = isinstance(ops, _EventTimingOps)
+  if isinstance(ops, device_ops_lib.Backend):
+    backend = ops
+  elif uses_event_probe:
+    backend = ops.to_backend(
+        tracer=probes_lib.XprofWarmupTracer() if capture else None
+    )
+  elif capture:
+    probe = (
+        ops.make_xprof_probe()
+        if isinstance(ops, XspaceDeviceTimeOps)
+        else probes_lib.XProfProbe()
+    )
+    backend = ops.to_backend(
+        tracer=probes_lib.XprofWarmupTracer(), device_time=probe
+    )
+  else:
+    backend = ops.to_backend(device_time=None)
+  requested_steps = 2 if xprof_steps is None else xprof_steps
+  device_time_steps = (
+      requested_steps if (uses_event_probe or enable_xprof) else 0
+  )
+  config = _make_config(
+      steps=steps,
+      min_warmup=min_warmup,
+      max_warmup=max_warmup,
+      xprof_steps=device_time_steps,
+      min_seconds=min_seconds,
+      max_steps=2000 if max_steps is None else max_steps,
+      pipelined=pipelined,
+      untimed_steps=untimed_steps,
+      probe_steps=probe_steps,
+  )
+  return measure_lib.measure(
+      step,
+      backend,
+      config,
+      name=name,
+      clock=clock or fakes.FakeClock(),
+  )
+
+
+class XspaceDeviceTimeOps(fakes.RecordingBackend):
+  """RecordingBackend that parses device time from a real XSpace."""
+
+  def make_xprof_probe(self) -> probes_lib.XProfProbe:
+    return probes_lib.XProfProbe(
+        lambda xspace, expected_steps: (
+            device_utils.get_total_device_time_from_xspace(
+                xspace, expected_steps=expected_steps
+            )
+        )
     )
 
-
-class XspaceDeviceTimeOps(fakes.RecordingOps):
-  """RecordingOps that parses device time from a real XSpace."""
-
-  def get_device_time_from_xspace(self, xspace, expected_steps=None):
-    return device_utils.get_total_device_time_from_xspace(
-        xspace, expected_steps=expected_steps
-    )
+  def to_backend(self, **kwargs):
+    kwargs.setdefault("device_time", self.make_xprof_probe())
+    return super().to_backend(**kwargs)
 
 
-class _EventTimingOps(fakes.RecordingOps):
-  """RecordingOps that simulates event-timed step device time, as on CUDA."""
+class _FakeEventProbe:
+  """Fake `DeviceTimeProbe` returning scripted per-step durations."""
+
+  def __init__(self, timings):
+    self._timings = list(timings)
+
+  @contextlib.contextmanager
+  def session(self, num_steps, *, clock):
+    del clock
+    recorded = []
+    timings = self._timings
+
+    class _Session:
+
+      @contextlib.contextmanager
+      def step(self, step_index):
+        del step_index
+        yield
+        recorded.append(timings.pop(0) if timings else 0.010)
+
+      def result(self):
+        if (
+            num_steps > 0
+            and len(recorded) == num_steps
+            and all(t >= 0.0 for t in recorded)
+        ):
+          return device_ops_lib.DeviceTimeResult(
+              average_seconds=sum(recorded) / num_steps,
+              trace_url=None,
+          )
+        return device_ops_lib.DeviceTimeResult()
+
+    yield _Session()
+
+
+class _EventTimingOps(fakes.RecordingBackend):
+  """RecordingBackend that simulates event-timed step device time, as on CUDA."""
 
   def __init__(
       self, timings=(), recompile_on_calls=None, fail_check_on_calls=None
@@ -107,16 +192,11 @@ class _EventTimingOps(fakes.RecordingOps):
         recompile_on_calls=recompile_on_calls,
         fail_check_on_calls=fail_check_on_calls,
     )
-    self._timings = list(timings)
+    self._probe = _FakeEventProbe(timings)
 
-  def supports_event_device_time(self) -> bool:
-    return True
-
-  def measure_step_device_time(self, step_fn):
-    out = step_fn()
-    self.await_result(out)
-    self.check_result(out)
-    return self._timings.pop(0) if self._timings else 0.010
+  def to_backend(self, **kwargs):
+    kwargs.setdefault("device_time", self._probe)
+    return super().to_backend(**kwargs)
 
 
 class _EventLoggingXprofSession(fakes.FakeXprofSession):
@@ -146,15 +226,13 @@ class _XprofTestCase(seed_test_utils.RepeatableTest):
     # swapped at `xprof_adapter.XprofSession` rather than through a new
     # `session_factory=` parameter threaded through measure() and XprofContext.
     self.enter_context(
-        mock.patch.object(measure_lib.xprof_adapter, "XprofSession", factory)
+        mock.patch.object(probes_lib.xprof_adapter, "XprofSession", factory)
     )
     return factory
 
   def install_sleep(self) -> fakes.FakeClock:
     clock = fakes.FakeClock()
-    self.enter_context(
-        mock.patch.object(measure_lib.time, "sleep", clock.sleep)
-    )
+    self.enter_context(mock.patch.object(probes_lib.time, "sleep", clock.sleep))
     return clock
 
 
@@ -191,14 +269,14 @@ class MeasureGcTest(seed_test_utils.RepeatableTest):
       gc.enable()
 
   def test_gc_disabled_during_timed_loop(self):
-    ops = fakes.RecordingOps()
+    ops = fakes.RecordingBackend()
     seen = []
 
     class GcTestStep(fakes.CountingStep):
 
-      def __call__(self):
+      def run(self):
         seen.append(gc.isenabled())
-        return super().__call__()
+        return super().run()
 
     _run_measure(GcTestStep(), ops, steps=3, min_warmup=2)
     # GC is off during both warmup and post warmup loops.
@@ -207,7 +285,7 @@ class MeasureGcTest(seed_test_utils.RepeatableTest):
 
   def test_gc_reenabled_after_normal_run(self):
     _run_measure(
-        fakes.CountingStep(), fakes.RecordingOps(), steps=2, min_warmup=2
+        fakes.CountingStep(), fakes.RecordingBackend(), steps=2, min_warmup=2
     )
     self.assertTrue(gc.isenabled())
 
@@ -215,7 +293,7 @@ class MeasureGcTest(seed_test_utils.RepeatableTest):
     # 2 warmup, then explode on 1st timed step
     step = fakes.CountingStep(raise_at=3)
     with self.assertRaises(RuntimeError):  # ASSERT_RAISES_OK=benchmark
-      _run_measure(step, fakes.RecordingOps(), steps=3, min_warmup=2)
+      _run_measure(step, fakes.RecordingBackend(), steps=3, min_warmup=2)
     self.assertTrue(gc.isenabled(), "GC must be restored even on failure")
 
 
@@ -231,12 +309,12 @@ class MeasureGcFreezeTest(seed_test_utils.RepeatableTest):
 
     class FreezeTrackingStep(fakes.CountingStep):
 
-      def __call__(self):
+      def run(self):
         freeze_counts.append(gc.get_freeze_count())
-        return super().__call__()
+        return super().run()
 
     _run_measure(
-        FreezeTrackingStep(), fakes.RecordingOps(), steps=2, min_warmup=2
+        FreezeTrackingStep(), fakes.RecordingBackend(), steps=2, min_warmup=2
     )
 
     self.assertLen(freeze_counts, 4)
@@ -246,7 +324,7 @@ class MeasureGcFreezeTest(seed_test_utils.RepeatableTest):
   def test_heap_unfrozen_when_step_raises(self):
     step = fakes.CountingStep(raise_at=3)
     with self.assertRaises(RuntimeError):  # ASSERT_RAISES_OK=benchmark
-      _run_measure(step, fakes.RecordingOps(), steps=3, min_warmup=2)
+      _run_measure(step, fakes.RecordingBackend(), steps=3, min_warmup=2)
     self.assertEqual(gc.get_freeze_count(), 0)
 
 
@@ -255,16 +333,14 @@ class MeasureUntimedStepsTest(seed_test_utils.RepeatableTest):
   def _measure(self, step_seconds, untimed_steps, steps=3, ops=None):
     clock = fakes.FakeClock()
     step = fakes.CountingStep(clock=clock, step_seconds=step_seconds)
-    with mock.patch.object(
-        measure_lib, "_POST_WARMUP_UNTIMED_STEPS", untimed_steps
-    ):
-      m = _run_measure(
-          step,
-          ops or fakes.RecordingOps(),
-          steps=steps,
-          min_warmup=2,
-          clock=clock,
-      )
+    m = _run_measure(
+        step,
+        ops or fakes.RecordingBackend(),
+        steps=steps,
+        min_warmup=2,
+        clock=clock,
+        untimed_steps=untimed_steps,
+    )
     return step, m
 
   def test_runs_fixed_untimed_steps_whatever_their_timings(self):
@@ -284,7 +360,7 @@ class MeasureUntimedStepsTest(seed_test_utils.RepeatableTest):
     self.assertEqual(m.post_warmup_step_time_seconds, 1.0)
 
   def test_peak_reset_happens_before_untimed_steps(self):
-    ops = fakes.RecordingOps()
+    ops = fakes.RecordingBackend()
     self._measure([10.0, 1.0], untimed_steps=4, steps=2, ops=ops)
     # 2 warmup steps, then the reset, then 4 untimed and 2 timed steps.
     reset_at = ops.events.index("reset")
@@ -312,20 +388,18 @@ class MeasurePeakMemoryProbeTest(_XprofTestCase):
       min_seconds=0.0,
   ):
     clock = step.clock or fakes.FakeClock()
-    with (
-        mock.patch.object(measure_lib, "_PEAK_MEMORY_PROBE_STEPS", probe_steps),
-        flagsaver.flagsaver(pipelined_steps=pipelined),
-    ):
-      return _run_measure(
-          step,
-          ops,
-          steps=steps,
-          min_warmup=2,
-          xprof_steps=xprof_steps,
-          enable_xprof=enable_xprof,
-          clock=clock,
-          min_seconds=min_seconds,
-      )
+    return _run_measure(
+        step,
+        ops,
+        steps=steps,
+        min_warmup=2,
+        xprof_steps=xprof_steps,
+        enable_xprof=enable_xprof,
+        clock=clock,
+        min_seconds=min_seconds,
+        pipelined=pipelined,
+        probe_steps=probe_steps,
+    )
 
   def test_long_sync_window_reports_median_across_five_probe_steps(self):
     # Keyed by reset_count (1 = sync window, 2..6 = 5 isolated probe steps) so
@@ -335,12 +409,12 @@ class MeasurePeakMemoryProbeTest(_XprofTestCase):
         4: 7500.0,  # Single-step outlier inside the 5-step probe window.
     }
 
-    class ProbePeakOps(fakes.RecordingOps):
+    class ProbePeakOps(fakes.RecordingBackend):
 
       def __init__(self):
         super().__init__(allocated_mb=100.0)
 
-      def peak_memory_mb(self):
+      def peak_mb(self):
         return peaks_by_reset.get(self.reset_count, 3100.0)
 
     step = fakes.CountingStep()
@@ -354,12 +428,12 @@ class MeasurePeakMemoryProbeTest(_XprofTestCase):
     self.assertNotIn("sync_window_peak_device_memory_mb", metric_map)
 
   def test_short_sync_window_runs_single_isolated_probe_step(self):
-    class ShortWindowOps(fakes.RecordingOps):
+    class ShortWindowOps(fakes.RecordingBackend):
 
       def __init__(self):
         super().__init__(allocated_mb=100.0)
 
-      def peak_memory_mb(self):
+      def peak_mb(self):
         return 9800.0 if self.reset_count == 1 else 3100.0
 
     step = fakes.CountingStep()
@@ -376,7 +450,7 @@ class MeasurePeakMemoryProbeTest(_XprofTestCase):
     # CPU TorchDeviceOps returns peak_memory_mb() == 0.0 and
     # allocated_memory_mb() is None.
     step = fakes.CountingStep()
-    ops = fakes.RecordingOps(peak_mb=0.0, allocated_mb=None)
+    ops = fakes.RecordingBackend(peak_mb=0.0, allocated_mb=None)
 
     m = self._measure_with_probe(step, ops, probe_steps=5, steps=16)
 
@@ -390,25 +464,25 @@ class MeasurePeakMemoryProbeTest(_XprofTestCase):
 
     class GcCheckingStep(fakes.CountingStep):
 
-      def __call__(self):
+      def run(self):
         # Calls 1..2 are warmup, 3..18 are sync, 19..23 are the 5 probe steps.
         if self.calls >= 18:
           probe_gc_enabled.append(gc.isenabled())
         events.append("step")
-        return super().__call__()
+        return super().run()
 
     step = GcCheckingStep()
 
-    class DriftOps(fakes.RecordingOps):
+    class DriftOps(fakes.RecordingBackend):
 
       def __init__(self):
         super().__init__(peak_mb=2048.0)
 
-      def reset_peak_memory(self):
-        super().reset_peak_memory()
+      def reset_peak(self):
+        super().reset_peak()
         events.append("reset")
 
-      def allocated_memory_mb(self):
+      def allocated_mb(self):
         events.append("alloc")
         # Before the timed window (only the 2 warmup steps ran): 1024.0 MB;
         # after the timed window: 1040.5 MB.
@@ -448,15 +522,15 @@ class MeasurePeakMemoryProbeTest(_XprofTestCase):
         self.cache_dirty = False
         self.hook_transient_mb = 0.0
 
-      def __call__(self):
+      def run(self):
         if self.cache_dirty:
           raise AssertionError("step ran before post_warmup_hook rewound cache")
         self.cache_dirty = True
         events.append("step")
-        return super().__call__()
+        return super().run()
 
-      def post_warmup_hook(self):
-        super().post_warmup_hook()
+      def reset(self):
+        super().reset()
         self.cache_dirty = False
         # Eager cache zeroing/cloning allocates transient buffers that must not
         # inflate the step peak read before the hook, and must be cleared by the
@@ -466,13 +540,13 @@ class MeasurePeakMemoryProbeTest(_XprofTestCase):
 
     step = DecodeLikeStep()
 
-    class HookSensitiveOps(fakes.RecordingOps):
+    class HookSensitiveOps(fakes.RecordingBackend):
 
       def __init__(self):
         super().__init__(allocated_mb=100.0)
 
-      def reset_peak_memory(self):
-        super().reset_peak_memory()
+      def reset_peak(self):
+        super().reset_peak()
         step.hook_transient_mb = 0.0
         events.append("reset")
 
@@ -484,7 +558,7 @@ class MeasurePeakMemoryProbeTest(_XprofTestCase):
         super().check_result(out)
         events.append("check")
 
-      def peak_memory_mb(self):
+      def peak_mb(self):
         events.append("peak")
         return 512.0 + step.hook_transient_mb
 
@@ -511,11 +585,11 @@ class MeasurePeakMemoryProbeTest(_XprofTestCase):
       def __init__(self):
         super().__init__(events, allocated_mb=100.0)
 
-      def reset_peak_memory(self):
-        super().reset_peak_memory()
+      def reset_peak(self):
+        super().reset_peak()
         events.append("reset")
 
-      def peak_memory_mb(self):
+      def peak_mb(self):
         events.append("peak")
         # If pipelined steps ran before the probe, step.calls would exceed
         # 2 warmup + 16 sync + 5 probe = 23.
@@ -533,7 +607,7 @@ class MeasurePeakMemoryProbeTest(_XprofTestCase):
 
   def test_probe_recompile_raises_for_step_and_post_warmup_hook(self):
     # 2 warmup + 10 sync = 12 awaits; 13th await is inside the probe step.
-    ops = fakes.RecordingOps(
+    ops = fakes.RecordingBackend(
         peak_mb=256.0, allocated_mb=100.0, recompile_on_calls={13}
     )
     with self.assertRaisesRegex(  # ASSERT_RAISES_OK=benchmark
@@ -544,12 +618,12 @@ class MeasurePeakMemoryProbeTest(_XprofTestCase):
       )
     self.assertTrue(gc.isenabled())
 
-    hook_ops = fakes.RecordingOps(peak_mb=256.0, allocated_mb=100.0)
+    hook_ops = fakes.RecordingBackend(peak_mb=256.0, allocated_mb=100.0)
 
     class RecompilingHookStep(fakes.CountingStep):
 
-      def post_warmup_hook(self):
-        super().post_warmup_hook()
+      def reset(self):
+        super().reset()
         if self.calls == 13:
           hook_ops._recompiles += 1  # pylint: disable=protected-access
 
@@ -562,12 +636,12 @@ class MeasurePeakMemoryProbeTest(_XprofTestCase):
     self.assertTrue(gc.isenabled())
 
   def test_mixed_none_probe_reads_keep_lockstep_and_return_none(self):
-    class MixedNonePeakOps(fakes.RecordingOps):
+    class MixedNonePeakOps(fakes.RecordingBackend):
 
       def __init__(self):
         super().__init__(allocated_mb=100.0)
 
-      def peak_memory_mb(self):
+      def peak_mb(self):
         # Reset 3 (2nd probe step) returns None; others return 512.0.
         return None if self.reset_count == 3 else 512.0
 
@@ -586,9 +660,9 @@ class MeasurePeakMemoryProbeTest(_XprofTestCase):
 
     class BarrierStep(fakes.CountingStep):
 
-      def __call__(self):
+      def run(self):
         step_barrier.wait()
-        return super().__call__()
+        return super().run()
 
     # Rank 0 takes 0.2s/step (10 steps = 2.0s >= 1.6s, so alone it would stop at
     # 10 <= 15 and run 1 probe step); rank 1 takes 0.1s/step (proposes 16 > 15).
@@ -608,40 +682,37 @@ class MeasurePeakMemoryProbeTest(_XprofTestCase):
     ]
     errors = []
 
+    config = _make_config(
+        min_warmup=2,
+        max_warmup=12,
+        steps=10,
+        min_seconds=1.6,
+        pipelined=False,
+        xprof_steps=0,
+        probe_steps=5,
+    )
+
     def run_rank(rank: int) -> None:
       try:
         measure_lib.measure(
             steps[rank],
-            ops[rank],
+            ops[rank].to_backend(),
+            config,
             name="test",
-            enable_xprof=False,
             clock=clocks[rank],
         )
       except BaseException as exc:  # pylint: disable=broad-exception-caught
         errors.append((rank, exc))
 
-    # Flags and module globals are process-global, so set them once for both
-    # threads before spawning.
-    with (
-        mock.patch.object(measure_lib, "_PEAK_MEMORY_PROBE_STEPS", 5),
-        flagsaver.flagsaver(
-            min_warmup_steps=2,
-            max_warmup_steps=12,
-            post_warmup_steps=10,
-            post_warmup_min_seconds=1.6,
-            pipelined_steps=False,
-            xprof_steps=0,
-        ),
-    ):
-      threads = [
-          threading.Thread(target=run_rank, args=(r,), daemon=True)
-          for r in range(2)
-      ]
-      for t in threads:
-        t.start()
-      for t in threads:
-        t.join(timeout=5.0)
-        self.assertFalse(t.is_alive())
+    threads = [
+        threading.Thread(target=run_rank, args=(r,), daemon=True)
+        for r in range(2)
+    ]
+    for t in threads:
+      t.start()
+    for t in threads:
+      t.join(timeout=5.0)
+      self.assertFalse(t.is_alive())
     self.assertEmpty(errors)
     self.assertEqual(steps[0].calls, 2 + 16 + 5)
     self.assertEqual(steps[1].calls, 2 + 16 + 5)
@@ -683,7 +754,7 @@ class MeasurePeakMemoryProbeTest(_XprofTestCase):
     self.assertEqual(m.diagnostics["allocated_memory_drift_mb"], 0.0)
 
 
-class AgreeingOps(fakes.RecordingOps):
+class AgreeingOps(fakes.RecordingBackend):
   """DeviceOps of a process whose other process proposes more steps once.
 
   The other process proposes `other_process_extra_steps` more steps for the
@@ -697,7 +768,7 @@ class AgreeingOps(fakes.RecordingOps):
     self._extra = other_process_extra_steps
     self._extra_on_proposal = extra_on_proposal
 
-  def agree_on_step_count(self, steps):
+  def all_max(self, steps):
     # Agree with the warmup agreements, which come before the post-warmup peak
     # memory reset; only post-warmup proposals are recorded.
     if "reset" not in self.events:
@@ -717,7 +788,7 @@ class MeasureWindowTest(seed_test_utils.RepeatableTest):
     )
     m = _run_measure(
         step,
-        ops or fakes.RecordingOps(),
+        ops or fakes.RecordingBackend(),
         steps=steps,
         min_warmup=2,
         min_seconds=min_seconds,
@@ -789,7 +860,7 @@ class MeasureWindowTest(seed_test_utils.RepeatableTest):
     )
 
   def test_recompile_in_extended_window_raises(self):
-    ops = fakes.RecordingOps(recompile_on_calls={8})
+    ops = fakes.RecordingBackend(recompile_on_calls={8})
     with self.assertRaises(measure_lib.PostWarmupRecompileError):
       self._measure([0.125], steps=3, min_seconds=2.0, max_steps=100, ops=ops)
 
@@ -797,24 +868,24 @@ class MeasureWindowTest(seed_test_utils.RepeatableTest):
 class PipelinedStep(fakes.CountingStep):
   """CountingStep of a stepper that supports pipelined steps."""
 
-  supports_pipelined_steps = True
+  supports_pipelining = True
 
   def __init__(self, clock, step_seconds, events=None):
     super().__init__(clock=clock, step_seconds=step_seconds)
     self.events = events if events is not None else []
 
-  def __call__(self):
-    out = super().__call__()
+  def run(self):
+    out = super().run()
     self.events.append(f"step {out}")
     return out
 
-  def post_warmup_hook(self):
-    super().post_warmup_hook()
+  def reset(self):
+    super().reset()
     self.events.append("hook")
 
 
-class EventOps(fakes.RecordingOps):
-  """RecordingOps that logs its awaits and checks into a shared event list."""
+class EventOps(fakes.RecordingBackend):
+  """RecordingBackend that logs its awaits and checks into a shared event list."""
 
   def __init__(self, events, **kwargs):
     super().__init__(**kwargs)
@@ -844,16 +915,17 @@ class MeasurePipelinedTest(seed_test_utils.RepeatableTest):
       max_steps=None,
       pipelined=True,
   ):
-    with flagsaver.flagsaver(pipelined_steps=pipelined, xprof_steps=0):
-      return _run_measure(
-          step,
-          ops,
-          steps=steps,
-          min_warmup=2,
-          min_seconds=min_seconds,
-          max_steps=max_steps,
-          clock=step.clock,
-      )
+    return _run_measure(
+        step,
+        ops,
+        steps=steps,
+        min_warmup=2,
+        min_seconds=min_seconds,
+        max_steps=max_steps,
+        pipelined=pipelined,
+        xprof_steps=0,
+        clock=step.clock,
+    )
 
   def test_pipelined_steps_wait_only_for_the_last_step(self):
     events = []
@@ -891,7 +963,7 @@ class MeasurePipelinedTest(seed_test_utils.RepeatableTest):
   def test_only_pipelined_steps_are_launched(self):
     # The synchronized steps await every result, so they need no launch.
     step = PipelinedStep(fakes.FakeClock(), [10.0, 1.0])
-    ops = fakes.RecordingOps()
+    ops = fakes.RecordingBackend()
     m = self._measure(step, ops, steps=3)
 
     self.assertEqual(m.num_pipelined_steps, 3)
@@ -900,7 +972,7 @@ class MeasurePipelinedTest(seed_test_utils.RepeatableTest):
   def test_pipelined_steps_sized_from_synchronized_step_time(self):
     # Synchronized steps of 0.25 s: 2 s takes 8 pipelined steps.
     step = PipelinedStep(fakes.FakeClock(), [10.0, 0.25])
-    m = self._measure(step, fakes.RecordingOps(), steps=3, min_seconds=2.0)
+    m = self._measure(step, fakes.RecordingBackend(), steps=3, min_seconds=2.0)
 
     self.assertEqual(m.num_post_warmup_steps, 8)
     self.assertEqual(m.num_pipelined_steps, 8)
@@ -955,7 +1027,7 @@ class MeasurePipelinedTest(seed_test_utils.RepeatableTest):
   def test_pipelined_steps_grow_up_to_max_steps(self):
     m = self._measure(
         self._faster_pipelined_step(),
-        fakes.RecordingOps(),
+        fakes.RecordingBackend(),
         steps=3,
         min_seconds=2.0,
         max_steps=12,
@@ -966,13 +1038,13 @@ class MeasurePipelinedTest(seed_test_utils.RepeatableTest):
     self.assertAlmostEqual(m.pipelined_step_time_seconds, 0.125)
 
   def test_processes_agree_on_every_pipelined_round(self):
-    class ProposalOps(fakes.RecordingOps):
+    class ProposalOps(fakes.RecordingBackend):
 
       def __init__(self):
         super().__init__()
         self.proposals = []
 
-      def agree_on_step_count(self, steps):
+      def all_max(self, steps):
         # Only post-warmup proposals, which come after the peak memory reset,
         # are recorded.
         if "reset" in self.events:
@@ -988,23 +1060,26 @@ class MeasurePipelinedTest(seed_test_utils.RepeatableTest):
 
   def test_no_pipelined_steps_when_disabled(self):
     step = PipelinedStep(fakes.FakeClock(), [10.0, 1.0])
-    m = self._measure(step, fakes.RecordingOps(), steps=3, pipelined=False)
+    m = self._measure(step, fakes.RecordingBackend(), steps=3, pipelined=False)
 
     self.assertEqual(step.calls, 2 + 3)
-    self.assertEqual(m.pipelined_step_time_seconds, -1.0)
+    self.assertIsNone(m.pipelined_step_time_seconds)
     self.assertIsNone(m.throughput_step_time_seconds)
 
-    m.step_work = workload_lib.StepWork(
-        workload_lib.Workload(batch_size=1),
-        samples_per_step=1,
-        tokens_per_step=None,
+    m = dataclasses.replace(
+        m,
+        step_work=workload_lib.StepWork(
+            workload_lib.Workload(batch_size=1),
+            samples_per_step=1,
+            tokens_per_step=None,
+        ),
     )
     self.assertNotIn("pipelined_step_time_seconds", m.metric_map())
     self.assertNotIn("samples_per_second", m.metric_map())
 
   def test_no_pipelined_steps_for_unsupported_stepper(self):
     step = fakes.CountingStep(clock=fakes.FakeClock(), step_seconds=[10.0, 1.0])
-    m = self._measure(step, fakes.RecordingOps(), steps=3)
+    m = self._measure(step, fakes.RecordingBackend(), steps=3)
 
     self.assertEqual(step.calls, 2 + 3)
     self.assertEqual(m.num_pipelined_steps, 0)
@@ -1017,7 +1092,7 @@ class MeasurePipelinedTest(seed_test_utils.RepeatableTest):
 
     class PeakOps(EventOps):
 
-      def peak_memory_mb(self):
+      def peak_mb(self):
         events.append("peak")
         return 1.0
 
@@ -1039,12 +1114,12 @@ class MeasurePipelinedTest(seed_test_utils.RepeatableTest):
 
     class OutputStep(PipelinedStep):
 
-      def __call__(self):
-        super().__call__()
+      def run(self):
+        super().run()
         return Output()
 
-    class NonRetainingOps(fakes.RecordingOps):
-      """RecordingOps that does not keep references to the outputs."""
+    class NonRetainingOps(fakes.RecordingBackend):
+      """RecordingBackend that does not keep references to the outputs."""
 
       def await_result(self, out):
         del out
@@ -1063,19 +1138,19 @@ class MeasurePipelinedTest(seed_test_utils.RepeatableTest):
   def test_out_of_memory_in_pipelined_steps_keeps_synchronized_results(self):
     class OomStep(PipelinedStep):
 
-      def __call__(self):
+      def run(self):
         if self.calls == 5:  # The first pipelined step (2 warmup, 3 timed).
           self.calls += 1
           raise RuntimeError("CUDA out of memory. Tried to allocate 62.6 GiB")
-        return super().__call__()
+        return super().run()
 
-    ops = fakes.RecordingOps()
+    ops = fakes.RecordingBackend()
     with self.assertLogs(level="WARNING") as logs:
       m = self._measure(OomStep(fakes.FakeClock(), [10.0, 1.0]), ops, steps=3)
 
     self.assertEqual(m.post_warmup_step_time_seconds, 1.0)
     self.assertEqual(m.num_post_warmup_steps, 3)
-    self.assertEqual(m.pipelined_step_time_seconds, -1.0)
+    self.assertIsNone(m.pipelined_step_time_seconds)
     self.assertEqual(m.num_pipelined_steps, 0)
     self.assertIsNone(m.throughput_step_time_seconds)
     self.assertNotIn("pipelined_step_time_seconds", m.metric_map())
@@ -1085,16 +1160,16 @@ class MeasurePipelinedTest(seed_test_utils.RepeatableTest):
   def test_other_errors_in_pipelined_steps_raise(self):
     class FailingStep(PipelinedStep):
 
-      def __call__(self):
+      def run(self):
         if self.calls == 5:
           raise ValueError("bad step")
-        return super().__call__()
+        return super().run()
 
     with self.assertRaisesRegex(  # ASSERT_RAISES_OK=benchmark
         ValueError, "bad step"
     ):
       self._measure(
-          FailingStep(fakes.FakeClock(), [10.0, 1.0]), fakes.RecordingOps()
+          FailingStep(fakes.FakeClock(), [10.0, 1.0]), fakes.RecordingBackend()
       )
 
   def test_recompile_in_pipelined_steps_raises(self):
@@ -1104,7 +1179,9 @@ class MeasurePipelinedTest(seed_test_utils.RepeatableTest):
     with self.assertRaises(  # ASSERT_RAISES_OK=benchmark
         measure_lib.PostWarmupRecompileError
     ):
-      self._measure(step, fakes.RecordingOps(recompile_on_calls={7}), steps=3)
+      self._measure(
+          step, fakes.RecordingBackend(recompile_on_calls={7}), steps=3
+      )
 
 
 class _ThreadedAgreement:
@@ -1123,18 +1200,18 @@ class _ThreadedAgreement:
     return agreed
 
 
-class _ThreadedAgreeingOps(fakes.RecordingOps):
+class _ThreadedAgreeingOps(fakes.RecordingBackend):
 
   def __init__(self, agreement: _ThreadedAgreement, process: int, **kwargs):
     super().__init__(**kwargs)
     self._agreement = agreement
     self._process = process
 
-  def agree_on_step_count(self, steps):
+  def all_max(self, steps):
     return self._agreement.agree(self._process, steps)
 
 
-class _CompilingAgreementOps(fakes.RecordingOps):
+class _CompilingAgreementOps(fakes.RecordingBackend):
   """Its first agreement compiles and waits for peers, like a TPU collective."""
 
   def __init__(self, clock: fakes.FakeClock, **kwargs):
@@ -1142,7 +1219,7 @@ class _CompilingAgreementOps(fakes.RecordingOps):
     self._clock = clock
     self._agreed = False
 
-  def agree_on_step_count(self, steps):
+  def all_max(self, steps):
     if not self._agreed:
       self._agreed = True
       self._recompiles += 1
@@ -1166,24 +1243,26 @@ class MeasureWarmupAgreementTest(seed_test_utils.RepeatableTest):
     results: list[metrics_lib.PerformanceMetrics | None] = [None, None]
     errors = []
 
+    config = _make_config(min_warmup=2, max_warmup=10, steps=3)
+
     def _process(i: int) -> None:
       try:
         results[i] = measure_lib.measure(
-            steps[i], ops[i], name="test", clock=fakes.FakeClock()
+            steps[i],
+            ops[i].to_backend(),
+            config,
+            name="test",
+            clock=fakes.FakeClock(),
         )
       except Exception as e:  # pylint: disable=broad-exception-caught
         errors.append(e)
 
-    # Flags are process-global, so set them once for both threads.
-    with flagsaver.flagsaver(
-        min_warmup_steps=2, max_warmup_steps=10, post_warmup_steps=3
-    ):
-      threads = [threading.Thread(target=_process, args=(i,)) for i in (0, 1)]
-      for t in threads:
-        t.start()
-      for t in threads:
-        t.join(timeout=30.0)
-        self.assertFalse(t.is_alive(), "measure hung")
+    threads = [threading.Thread(target=_process, args=(i,)) for i in (0, 1)]
+    for t in threads:
+      t.start()
+    for t in threads:
+      t.join(timeout=30.0)
+      self.assertFalse(t.is_alive(), "measure hung")
 
     self.assertEmpty(errors)
     self.assertEqual([m.num_warmup_steps for m in results], [4, 4])
@@ -1206,19 +1285,21 @@ class MeasureWarmupAgreementTest(seed_test_utils.RepeatableTest):
 class MeasureSequenceTest(seed_test_utils.RepeatableTest):
 
   def test_run_step_called_warmup_plus_steps_times(self):
-    step, ops = fakes.CountingStep(), fakes.RecordingOps()
+    step, ops = fakes.CountingStep(), fakes.RecordingBackend()
     _run_measure(step, ops, steps=4, min_warmup=2)
     self.assertEqual(step.calls, 6)
 
   def test_run_step_called_warmup_plus_steps_times_with_recompile(self):
     step = fakes.CountingStep()
-    ops = fakes.RecordingOps(recompile_on_calls={1, 2, 3, 4})
+    ops = fakes.RecordingBackend(recompile_on_calls={1, 2, 3, 4})
     _run_measure(step, ops, steps=4, min_warmup=2)
     # Compilation stablises on 5th warmup step + 4 timed steps = 9 steps
     self.assertEqual(step.calls, 9)
 
   def test_peak_reset_happens_after_warmup_and_before_timed_loop(self):
-    step, ops = fakes.CountingStep(), fakes.RecordingOps(recompile_on_calls={2})
+    step, ops = fakes.CountingStep(), fakes.RecordingBackend(
+        recompile_on_calls={2}
+    )
     _run_measure(step, ops, steps=4, min_warmup=2)
 
     reset_at = ops.events.index("reset")
@@ -1230,7 +1311,7 @@ class MeasureSequenceTest(seed_test_utils.RepeatableTest):
     self.assertEqual(awaits_after, 4, "reset must come before ALL timed steps")
 
   def test_await_result_called_once_per_step_including_warmup(self):
-    step, ops = fakes.CountingStep(), fakes.RecordingOps()
+    step, ops = fakes.CountingStep(), fakes.RecordingBackend()
     _run_measure(step, ops, steps=4, min_warmup=2)
     self.assertLen(ops.awaited, 6)
 
@@ -1240,16 +1321,16 @@ class MeasureSequenceTest(seed_test_utils.RepeatableTest):
     torchax's block_until_ready needs the actual value; the runner must not
     inspect, unwrap, or replace it.
     """
-    step, ops = fakes.CountingStep(), fakes.RecordingOps()
+    step, ops = fakes.CountingStep(), fakes.RecordingBackend()
     _run_measure(step, ops, steps=2, min_warmup=2)
     self.assertEqual(ops.awaited, ["out-1", "out-2", "out-3", "out-4"])
 
   def test_stepper_hooks_run_around_warmup(self):
     step = fakes.CountingStep()
-    _run_measure(step, fakes.RecordingOps(), steps=2, min_warmup=2)
-    self.assertEqual(step.pre_warmup_init_calls, 1)
+    _run_measure(step, fakes.RecordingBackend(), steps=2, min_warmup=2)
+    self.assertEqual(step.prepare_calls, 1)
     # Once per warmup step and once per timed step.
-    self.assertEqual(step.post_warmup_hook_calls, 2 + 2)
+    self.assertEqual(step.reset_calls, 2 + 2)
 
   def test_previous_step_output_released_before_next_step_and_hook(self):
     """Ensures warmup and timed loops do not hold 2x step outputs in memory."""
@@ -1267,7 +1348,7 @@ class MeasureSequenceTest(seed_test_utils.RepeatableTest):
         nonlocal live_outputs
         live_outputs -= 1
 
-    class _TrackingOps(fakes.RecordingOps):
+    class _TrackingOps(fakes.RecordingBackend):
 
       def await_result(self, out) -> None:
         del out
@@ -1280,24 +1361,21 @@ class MeasureSequenceTest(seed_test_utils.RepeatableTest):
 
     class _OutputLifetimeStep:
 
-      supports_pipelined_steps = False
+      supports_pipelining = False
 
-      def get_step_fn(self):
-        def step():
-          nonlocal max_live_outputs_in_step
-          out = _TrackedOutput()
-          max_live_outputs_in_step = max(max_live_outputs_in_step, live_outputs)
-          return out
-
-        return step
-
-      def compile(self, **kwargs):
+      def prepare(self):
         pass
 
-      def pre_warmup_init(self):
+      def materialize(self):
         pass
 
-      def post_warmup_hook(self):
+      def run(self):
+        nonlocal max_live_outputs_in_step
+        out = _TrackedOutput()
+        max_live_outputs_in_step = max(max_live_outputs_in_step, live_outputs)
+        return out
+
+      def reset(self):
         nonlocal max_live_outputs_in_hook
         max_live_outputs_in_hook = max(max_live_outputs_in_hook, live_outputs)
 
@@ -1310,7 +1388,7 @@ class MeasureSequenceTest(seed_test_utils.RepeatableTest):
 class MeasureCheckResultTest(_XprofTestCase):
 
   def test_check_result_follows_every_await(self):
-    step, ops = fakes.CountingStep(), fakes.RecordingOps()
+    step, ops = fakes.CountingStep(), fakes.RecordingBackend()
     _run_measure(step, ops, steps=4, min_warmup=2)
 
     steps = [e for e in ops.events if e in ("await", "check")]
@@ -1318,12 +1396,14 @@ class MeasureCheckResultTest(_XprofTestCase):
     self.assertEqual(ops.checked, ops.awaited)
 
   def test_check_result_runs_once_per_profiled_step(self):
-    step, ops = fakes.CountingStep(), fakes.RecordingOps()
+    step, ops = fakes.CountingStep(), fakes.RecordingBackend()
     self.install_xprof(fakes.FakeXprofSessionFactory())
-    with flagsaver.flagsaver(post_warmup_steps=3, xprof_steps=2):
-      measure_lib._post_warmup_run(
-          step, ops, name="test_post_warmup", enable_xprof=True
-      )
+    measure_lib._post_warmup_run(
+        step,
+        ops.to_backend(device_time=probes_lib.XProfProbe()),
+        _make_config(steps=3, xprof_steps=2),
+        name="test_post_warmup",
+    )
 
     # 3 timed steps + 2 profiled steps.
     self.assertEqual(ops.checked, ["out-1", "out-2", "out-3", "out-4", "out-5"])
@@ -1331,14 +1411,14 @@ class MeasureCheckResultTest(_XprofTestCase):
   def test_failed_warmup_step_raises(self):
     # A failed asynchronous execution must fail the benchmark instead of
     # being timed as if the step had run.
-    ops = fakes.RecordingOps(fail_check_on_calls={1})
+    ops = fakes.RecordingBackend(fail_check_on_calls={1})
     with self.assertRaisesRegex(  # ASSERT_RAISES_OK=benchmark
         RuntimeError, "execution failed for out-1"
     ):
       _run_measure(fakes.CountingStep(), ops, steps=3, min_warmup=2)
 
   def test_failed_timed_step_raises(self):
-    ops = fakes.RecordingOps(fail_check_on_calls={4})
+    ops = fakes.RecordingBackend(fail_check_on_calls={4})
     with self.assertRaisesRegex(  # ASSERT_RAISES_OK=benchmark
         RuntimeError, "execution failed for out-4"
     ):
@@ -1348,7 +1428,7 @@ class MeasureCheckResultTest(_XprofTestCase):
   def test_check_result_is_not_timed(self):
     clock = fakes.FakeClock()
 
-    class SlowCheckOps(fakes.RecordingOps):
+    class SlowCheckOps(fakes.RecordingBackend):
 
       def check_result(self, out):
         clock.advance(100.0)
@@ -1370,13 +1450,13 @@ class MeasureRecompileGuardTest(seed_test_utils.RepeatableTest):
 
   def test_no_recompiles_finds_min_warmup_steps(self):
     m = _run_measure(
-        fakes.CountingStep(), fakes.RecordingOps(), steps=3, min_warmup=2
+        fakes.CountingStep(), fakes.RecordingBackend(), steps=3, min_warmup=2
     )
     self.assertEqual(m.num_warmup_steps, 2)
 
   def test_recompile_during_timed_loop_raises(self):
     # min_warmup=2 =>calls 1,2 are warmup; 3,4,5 are timed. Recompile on call 4.
-    ops = fakes.RecordingOps(recompile_on_calls={4})
+    ops = fakes.RecordingBackend(recompile_on_calls={4})
     with self.assertRaises(  # ASSERT_RAISES_OK=benchmark
         measure_lib.PostWarmupRecompileError
     ):
@@ -1389,12 +1469,14 @@ class MeasureRecompileGuardTest(seed_test_utils.RepeatableTest):
       )
 
   def test_recompiles_during_warmup_are_fine(self):
-    ops = fakes.RecordingOps(recompile_on_calls={1, 2})  # both during warmup
+    ops = fakes.RecordingBackend(
+        recompile_on_calls={1, 2}
+    )  # both during warmup
     m = _run_measure(fakes.CountingStep(), ops, steps=3, min_warmup=3)
     self.assertEqual(m.num_warmup_steps, 3)
 
   def test_gc_reenabled_when_recompile_guard_fires(self):
-    ops = fakes.RecordingOps(recompile_on_calls={4})
+    ops = fakes.RecordingBackend(recompile_on_calls={4})
     with self.assertRaises(  # ASSERT_RAISES_OK=benchmark
         measure_lib.PostWarmupRecompileError
     ):
@@ -1403,7 +1485,7 @@ class MeasureRecompileGuardTest(seed_test_utils.RepeatableTest):
 
   def test_recompiles_not_stabilized_during_warmup_raises(self):
     # Set max_warmup=3. Recompile on every warmup step (calls 1, 2, 3).
-    ops = fakes.RecordingOps(recompile_on_calls={1, 2, 3})
+    ops = fakes.RecordingBackend(recompile_on_calls={1, 2, 3})
     with self.assertRaisesRegex(  # ASSERT_RAISES_OK=benchmark
         RuntimeError,
         "Benchmark function compilations have not stabilized",
@@ -1418,7 +1500,7 @@ class MeasureMetricsTest(_XprofTestCase):
   def test_peak_memory_passed_through(self):
     m = _run_measure(
         fakes.CountingStep(),
-        fakes.RecordingOps(peak_mb=512.0),
+        fakes.RecordingBackend(peak_mb=512.0),
         steps=2,
         min_warmup=2,
     )
@@ -1427,7 +1509,7 @@ class MeasureMetricsTest(_XprofTestCase):
   def test_peak_memory_none_when_backend_cannot_report(self):
     m = _run_measure(
         fakes.CountingStep(),
-        fakes.RecordingOps(peak_mb=None),
+        fakes.RecordingBackend(peak_mb=None),
         steps=2,
         min_warmup=2,
     )
@@ -1442,7 +1524,7 @@ class MeasureMetricsTest(_XprofTestCase):
         step_seconds=[10.0, 2.0, 2.0, 2.0, 3.0, 4.0],
     )
     m = _run_measure(
-        step, fakes.RecordingOps(), steps=3, min_warmup=3, clock=clock
+        step, fakes.RecordingBackend(), steps=3, min_warmup=3, clock=clock
     )
 
     self.assertEqual(m.first_step_time_seconds, 10.0)
@@ -1460,7 +1542,7 @@ class MeasureMetricsTest(_XprofTestCase):
         clock=clock, step_seconds=1.0, compile_seconds=100.0
     )
     m = _run_measure(
-        step, fakes.RecordingOps(), steps=3, min_warmup=2, clock=clock
+        step, fakes.RecordingBackend(), steps=3, min_warmup=2, clock=clock
     )
 
     self.assertEqual(m.first_step_time_seconds, 101.0)
@@ -1472,7 +1554,7 @@ class MeasureMetricsTest(_XprofTestCase):
     clock = fakes.FakeClock()
     step = fakes.CountingStep(clock=clock, step_seconds=step_seconds)
     return _run_measure(
-        step, fakes.RecordingOps(), steps=steps, min_warmup=3, clock=clock
+        step, fakes.RecordingBackend(), steps=steps, min_warmup=3, clock=clock
     ).warmup_overhead_seconds
 
   def test_warmup_overhead_is_measured_against_median_post_warmup_steps(self):
@@ -1501,7 +1583,7 @@ class MeasureMetricsTest(_XprofTestCase):
       )
       return _run_measure(
           fakes.CountingStep(clock=clock, step_seconds=1.0),
-          fakes.RecordingOps(),
+          fakes.RecordingBackend(),
           steps=3,
           min_warmup=2,
           xprof_steps=2,
@@ -1516,6 +1598,48 @@ class MeasureMetricsTest(_XprofTestCase):
     self.assertEqual(unprofiled.e2e_wall_time_seconds, 5.0)
     self.assertEqual(profiled.e2e_wall_time_seconds, 5.0)
     self.assertEqual(profiled.first_step_time_seconds, 1.0)
+
+  def test_backend_reuse_does_not_accumulate_warmup_trace_overhead(self):
+    clock = fakes.FakeClock()
+    self.install_xprof(
+        fakes.FakeXprofSessionFactory(
+            fakes.FakeXprofSession(
+                session_id="warmup_1", clock=clock, overhead_seconds=5.0
+            ),
+            fakes.FakeXprofSession(
+                session_id="warmup_2", clock=clock, overhead_seconds=5.0
+            ),
+        )
+    )
+    backend = fakes.RecordingBackend().to_backend(
+        tracer=probes_lib.XprofWarmupTracer()
+    )
+    config = _make_config(min_warmup=2, max_warmup=5, steps=3, xprof_steps=0)
+
+    first = measure_lib.measure(
+        fakes.CountingStep(clock=clock, step_seconds=1.0),
+        backend,
+        config,
+        name="run_1",
+        clock=clock,
+    )
+    second = measure_lib.measure(
+        fakes.CountingStep(clock=clock, step_seconds=1.0),
+        backend,
+        config,
+        name="run_2",
+        clock=clock,
+    )
+
+    self.assertEqual(first.e2e_wall_time_seconds, 5.0)
+    self.assertEqual(second.e2e_wall_time_seconds, 5.0)
+    self.assertEqual(
+        first.warmup_session_xprof_url, "http://xprof/?session_id=warmup_1"
+    )
+    self.assertEqual(
+        second.warmup_session_xprof_url, "http://xprof/?session_id=warmup_2"
+    )
+    self.assertEqual(clock(), 30.0)
 
   def test_timing_metrics_emit_milliseconds(self):
     perf_metrics = metrics_lib.PerformanceMetrics(
@@ -1618,7 +1742,7 @@ class MeasureMetricsTest(_XprofTestCase):
         side_effect=fake_getrusage,
     ):
       m = _run_measure(
-          step, fakes.RecordingOps(), steps=10, min_warmup=2, clock=clock
+          step, fakes.RecordingBackend(), steps=10, min_warmup=2, clock=clock
       )
 
     self.assertAlmostEqual(m.post_warmup_step_time_seconds, 0.01)
@@ -1652,7 +1776,7 @@ class XprofContextTest(
 
   def test_xprof_disabled(self):
     xprof = self.install_xprof(fakes.FakeXprofSessionFactory())
-    with measure_lib.XprofContext(
+    with probes_lib.XprofContext(
         name="test_disabled", enable_xprof=False
     ) as ctx:
       self.assertIsNone(ctx.session)
@@ -1668,7 +1792,7 @@ class XprofContextTest(
               host_trace_level=3,
               enable_python_tracer=True,
               host_cpu_profile=True,
-              response_max_bytes=measure_lib._PROFILE_MAX_BYTES,
+              response_max_bytes=probes_lib._PROFILE_MAX_BYTES,
           ),
       ),
       dict(
@@ -1678,14 +1802,14 @@ class XprofContextTest(
               host_trace_level=1,
               enable_python_tracer=False,
               host_cpu_profile=True,
-              response_max_bytes=measure_lib._PROFILE_MAX_BYTES,
+              response_max_bytes=probes_lib._PROFILE_MAX_BYTES,
               trace_mode="TRACE_ONLY_HOST",
           ),
       ),
   )
   def test_trace_config(self, trace_only_host, expected_config):
     xprof = self.install_xprof(fakes.FakeXprofSessionFactory())
-    with measure_lib.XprofContext(
+    with probes_lib.XprofContext(
         name="trace", enable_xprof=True, trace_only_host=trace_only_host
     ):
       pass
@@ -1699,9 +1823,7 @@ class XprofContextTest(
     xprof = self.install_xprof(
         fakes.FakeXprofSessionFactory(session_id="session_123", xspace=xspace)
     )
-    with measure_lib.XprofContext(
-        name="test_session", enable_xprof=True
-    ) as ctx:
+    with probes_lib.XprofContext(name="test_session", enable_xprof=True) as ctx:
       (session,) = xprof.started
       self.assertIs(ctx.session, session)
       self.assertFalse(session.ended)
@@ -1717,7 +1839,7 @@ class XprofContextTest(
         fakes.FakeXprofSessionFactory(session_id="session_err")
     )
     with self.assertRaises(ValueError):  # ASSERT_RAISES_OK=benchmark
-      with measure_lib.XprofContext(name="err_trace", enable_xprof=True) as ctx:
+      with probes_lib.XprofContext(name="err_trace", enable_xprof=True) as ctx:
         raise ValueError("test error")
 
     self.assertTrue(xprof.created[0].ended)
@@ -1729,7 +1851,7 @@ class XprofContextTest(
             session_id="fallback_id", returns_xspace=False
         )
     )
-    with measure_lib.XprofContext(name="fallback", enable_xprof=True) as ctx:
+    with probes_lib.XprofContext(name="fallback", enable_xprof=True) as ctx:
       pass
 
     self.assertTrue(xprof.created[0].ended)
@@ -1742,7 +1864,7 @@ class XprofContextTest(
     """Distinct ids are what stop benchmarks sharing one XProf link."""
     xprof = self.install_xprof(fakes.FakeXprofSessionFactory())
     for _ in range(25):
-      with measure_lib.XprofContext(name="s", enable_xprof=True):
+      with probes_lib.XprofContext(name="s", enable_xprof=True):
         pass
 
     ids = [session.start_kwargs["session_id"] for session in xprof.started]
@@ -1760,7 +1882,7 @@ class XprofContextTest(
             session_id="legacy", accepts_session_id=False
         )
     )
-    with measure_lib.XprofContext(name="legacy", enable_xprof=True) as ctx:
+    with probes_lib.XprofContext(name="legacy", enable_xprof=True) as ctx:
       pass
 
     (session,) = xprof.started
@@ -1777,12 +1899,12 @@ class XprofContextTest(
     xprof = self.install_xprof(fakes.FakeXprofSessionFactory(contended, active))
     sleeper = self.install_sleep()
 
-    with measure_lib.XprofContext(name="contended", enable_xprof=True) as ctx:
+    with probes_lib.XprofContext(name="contended", enable_xprof=True) as ctx:
       self.assertIs(ctx.session, active)
 
     self.assertEqual(xprof.created, [contended, active])
     self.assertEqual(
-        sleeper.sleeps, [measure_lib._XPROF_START_RETRY_DELAY_SECONDS]
+        sleeper.sleeps, [probes_lib._XPROF_START_RETRY_DELAY_SECONDS]
     )
     self.assertFalse(contended.ended)
     self.assertTrue(active.ended)
@@ -1798,12 +1920,12 @@ class XprofContextTest(
     with self.assertRaisesRegex(  # ASSERT_RAISES_OK=benchmark
         RuntimeError, "Another profiling session active"
     ):
-      with measure_lib.XprofContext(name="contended", enable_xprof=True):
+      with probes_lib.XprofContext(name="contended", enable_xprof=True):
         pass
 
-    self.assertLen(xprof.created, measure_lib._XPROF_START_MAX_ATTEMPTS)
+    self.assertLen(xprof.created, probes_lib._XPROF_START_MAX_ATTEMPTS)
     self.assertEmpty(xprof.started)
-    self.assertLen(sleeper.sleeps, measure_lib._XPROF_START_MAX_ATTEMPTS - 1)
+    self.assertLen(sleeper.sleeps, probes_lib._XPROF_START_MAX_ATTEMPTS - 1)
 
   def test_start_session_does_not_retry_other_errors(self):
     xprof = self.install_xprof(
@@ -1814,7 +1936,7 @@ class XprofContextTest(
     with self.assertRaisesRegex(  # ASSERT_RAISES_OK=benchmark
         RuntimeError, "other"
     ):
-      with measure_lib.XprofContext(name="broken", enable_xprof=True):
+      with probes_lib.XprofContext(name="broken", enable_xprof=True):
         pass
 
     self.assertLen(xprof.created, 1)
@@ -1824,15 +1946,17 @@ class XprofContextTest(
 class MeasureWarmupXprofTest(_XprofTestCase):
 
   def test_warmup_with_xprof_enabled(self):
-    step, ops = fakes.CountingStep(), fakes.RecordingOps()
+    step, ops = fakes.CountingStep(), fakes.RecordingBackend()
     xprof = self.install_xprof(
         fakes.FakeXprofSessionFactory(session_id="warmup_sess_id")
     )
 
-    with flagsaver.flagsaver(min_warmup_steps=2, max_warmup_steps=10):
-      result, _ = measure_lib._warmup_run(
-          step, ops, name="test_warmup", enable_xprof=True
-      )
+    result, _ = measure_lib._warmup_run(
+        step,
+        ops.to_backend(tracer=probes_lib.XprofWarmupTracer()),
+        _make_config(min_warmup=2, max_warmup=10),
+        name="test_warmup",
+    )
 
     (session,) = xprof.started
     # Warmup traces only the host, so it does not perturb device timings.
@@ -1845,12 +1969,14 @@ class MeasureWarmupXprofTest(_XprofTestCase):
     self.assertEqual(step.calls, 2)
 
   def test_warmup_with_xprof_disabled(self):
-    step, ops = fakes.CountingStep(), fakes.RecordingOps()
+    step, ops = fakes.CountingStep(), fakes.RecordingBackend()
     xprof = self.install_xprof(fakes.FakeXprofSessionFactory())
-    with flagsaver.flagsaver(min_warmup_steps=2, max_warmup_steps=10):
-      result, _ = measure_lib._warmup_run(
-          step, ops, name="test_warmup", enable_xprof=False
-      )
+    result, _ = measure_lib._warmup_run(
+        step,
+        ops.to_backend(),
+        _make_config(min_warmup=2, max_warmup=10),
+        name="test_warmup",
+    )
     self.assertEmpty(xprof.created)
     self.assertIsNone(result.warmup_session_xprof_url)
     self.assertEqual(step.calls, 2)
@@ -1858,11 +1984,13 @@ class MeasureWarmupXprofTest(_XprofTestCase):
   def test_warmup_run_result_unpacks_into_performance_metrics(self):
     # Legacy callers (google/examples/benchmarks/e2e/benchmark_utils.py) unpack
     # dataclasses.asdict(WarmupRunResult) directly into PerformanceMetrics.
-    step, ops = fakes.CountingStep(), fakes.RecordingOps()
-    with flagsaver.flagsaver(min_warmup_steps=2, max_warmup_steps=10):
-      warmup_result, _ = measure_lib._warmup_run(
-          step, ops, name="test_warmup", enable_xprof=False
-      )
+    step, ops = fakes.CountingStep(), fakes.RecordingBackend()
+    warmup_result, _ = measure_lib._warmup_run(
+        step,
+        ops.to_backend(),
+        _make_config(min_warmup=2, max_warmup=10),
+        name="test_warmup",
+    )
     perf_metrics = metrics_lib.PerformanceMetrics(
         e2e_wall_time_seconds=1.0,
         **dataclasses.asdict(warmup_result),
@@ -1873,15 +2001,17 @@ class MeasureWarmupXprofTest(_XprofTestCase):
 class MeasurePostWarmupXprofTest(_XprofTestCase):
 
   def test_post_warmup_with_xprof_enabled_runs_additional_profiling_steps(self):
-    step, ops = fakes.CountingStep(), fakes.RecordingOps()
+    step, ops = fakes.CountingStep(), fakes.RecordingBackend()
     xprof = self.install_xprof(
         fakes.FakeXprofSessionFactory(session_id="post_warmup_sess_id")
     )
 
-    with flagsaver.flagsaver(post_warmup_steps=3, xprof_steps=2):
-      result = measure_lib._post_warmup_run(
-          step, ops, name="test_post_warmup", enable_xprof=True
-      )
+    result = measure_lib._post_warmup_run(
+        step,
+        ops.to_backend(device_time=probes_lib.XProfProbe()),
+        _make_config(steps=3, xprof_steps=2),
+        name="test_post_warmup",
+    )
 
     (session,) = xprof.started
     self.assertNotIn("trace_mode", session.start_kwargs)
@@ -1890,8 +2020,8 @@ class MeasurePostWarmupXprofTest(_XprofTestCase):
         result.post_warmup_run_session_xprof_url,
         "http://xprof/?session_id=post_warmup_sess_id",
     )
-    # RecordingOps cannot parse an XSpace, so device time is unavailable.
-    self.assertEqual(result.average_post_warmup_device_time_seconds, -1.0)
+    # RecordingBackend cannot parse an XSpace, so device time is unavailable.
+    self.assertIsNone(result.average_post_warmup_device_time_seconds)
     # 3 non-profiling steps + 2 profiling steps = 5 steps total
     self.assertEqual(step.calls, 5)
 
@@ -1905,10 +2035,12 @@ class MeasurePostWarmupXprofTest(_XprofTestCase):
     self.install_xprof(fakes.FakeXprofSessionFactory(xspace=xspace))
     step, ops = fakes.CountingStep(), XspaceDeviceTimeOps()
 
-    with flagsaver.flagsaver(post_warmup_steps=3, xprof_steps=2):
-      result = measure_lib._post_warmup_run(
-          step, ops, name="test_post_warmup", enable_xprof=True
-      )
+    result = measure_lib._post_warmup_run(
+        step,
+        ops.to_backend(),
+        _make_config(steps=3, xprof_steps=2),
+        name="test_post_warmup",
+    )
 
     self.assertAlmostEqual(result.average_post_warmup_device_time_seconds, 0.02)
 
@@ -1919,6 +2051,18 @@ class MeasurePostWarmupXprofTest(_XprofTestCase):
     the trace up by id then returns whichever of them was slowest, so the
     session-id path must not be consulted at all.
     """
+
+    class _SessionIdSpyBackend(XspaceDeviceTimeOps):
+
+      def __init__(self):
+        super().__init__()
+        self.session_id_lookups = 0
+
+      def get_device_time(self, session_id=None, expected_steps=None):
+        del session_id, expected_steps
+        self.session_id_lookups += 1
+        return -1.0
+
     xspace = fakes.make_xspace(
         {"/device:TPU:0": [20 * _ONE_MS_IN_PS, 20 * _ONE_MS_IN_PS]}
     )
@@ -1927,23 +2071,27 @@ class MeasurePostWarmupXprofTest(_XprofTestCase):
             session_id="shared_sess_id", xspace=xspace
         )
     )
-    step, ops = fakes.CountingStep(), XspaceDeviceTimeOps()
+    step, ops = fakes.CountingStep(), _SessionIdSpyBackend()
 
-    with flagsaver.flagsaver(post_warmup_steps=3, xprof_steps=2):
-      result = measure_lib._post_warmup_run(
-          step, ops, name="test_post_warmup", enable_xprof=True
-      )
+    result = measure_lib._post_warmup_run(
+        step,
+        ops.to_backend(),
+        _make_config(steps=3, xprof_steps=2),
+        name="test_post_warmup",
+    )
 
     self.assertEqual(ops.session_id_lookups, 0)
     self.assertAlmostEqual(result.average_post_warmup_device_time_seconds, 0.02)
 
   def test_post_warmup_with_xprof_disabled_does_not_run_profiling_steps(self):
-    step, ops = fakes.CountingStep(), fakes.RecordingOps()
+    step, ops = fakes.CountingStep(), fakes.RecordingBackend()
     xprof = self.install_xprof(fakes.FakeXprofSessionFactory())
-    with flagsaver.flagsaver(post_warmup_steps=3, xprof_steps=2):
-      result = measure_lib._post_warmup_run(
-          step, ops, name="test_post_warmup", enable_xprof=False
-      )
+    result = measure_lib._post_warmup_run(
+        step,
+        ops.to_backend(),
+        _make_config(steps=3, xprof_steps=0),
+        name="test_post_warmup",
+    )
     self.assertEmpty(xprof.created)
     self.assertIsNone(result.post_warmup_run_session_xprof_url)
     # Only 3 non-profiling steps
@@ -1952,20 +2100,22 @@ class MeasurePostWarmupXprofTest(_XprofTestCase):
   def test_post_warmup_recompile_during_profiling_steps_raises(self):
     # Calls 1, 2, 3 are non-profiling steps. Call 4 is 1st profiling step.
     step = fakes.CountingStep()
-    ops = fakes.RecordingOps(recompile_on_calls={4})
+    ops = fakes.RecordingBackend(recompile_on_calls={4})
     xprof = self.install_xprof(fakes.FakeXprofSessionFactory())
-    with flagsaver.flagsaver(post_warmup_steps=3, xprof_steps=2):
-      with self.assertRaises(  # ASSERT_RAISES_OK=benchmark
-          measure_lib.PostWarmupRecompileError
-      ):
-        measure_lib._post_warmup_run(
-            step, ops, name="test_post_warmup", enable_xprof=True
-        )
+    with self.assertRaises(  # ASSERT_RAISES_OK=benchmark
+        measure_lib.PostWarmupRecompileError
+    ):
+      measure_lib._post_warmup_run(
+          step,
+          ops.to_backend(device_time=probes_lib.XProfProbe()),
+          _make_config(steps=3, xprof_steps=2),
+          name="test_post_warmup",
+      )
     # The profiling session is still closed when the guard fires.
     self.assertTrue(xprof.created[0].ended)
 
   def test_full_measure_with_xprof_enabled(self):
-    step, ops = fakes.CountingStep(), fakes.RecordingOps()
+    step, ops = fakes.CountingStep(), fakes.RecordingBackend()
     xprof = self.install_xprof(
         fakes.FakeXprofSessionFactory(
             fakes.FakeXprofSession(session_id="warmup_id"),
@@ -1991,10 +2141,12 @@ class MeasurePostWarmupXprofTest(_XprofTestCase):
   def test_post_warmup_with_event_device_time_when_xprof_disabled(self):
     step, ops = fakes.CountingStep(), _EventTimingOps([0.012, 0.018])
     xprof = self.install_xprof(fakes.FakeXprofSessionFactory())
-    with flagsaver.flagsaver(post_warmup_steps=3, xprof_steps=2):
-      result = measure_lib._post_warmup_run(
-          step, ops, name="test_cuda_event_time", enable_xprof=False
-      )
+    result = measure_lib._post_warmup_run(
+        step,
+        ops.to_backend(),
+        _make_config(steps=3, xprof_steps=2),
+        name="test_cuda_event_time",
+    )
     self.assertEmpty(xprof.created)
     self.assertIsNone(result.post_warmup_run_session_xprof_url)
     # 3 E2E wall-time steps + 2 event-timed steps = 5 steps total.
@@ -2007,10 +2159,12 @@ class MeasurePostWarmupXprofTest(_XprofTestCase):
   def test_post_warmup_with_event_device_time_when_xprof_enabled(self):
     step, ops = fakes.CountingStep(), _EventTimingOps([0.012, 0.018])
     xprof = self.install_xprof(fakes.FakeXprofSessionFactory())
-    with flagsaver.flagsaver(post_warmup_steps=3, xprof_steps=2):
-      result = measure_lib._post_warmup_run(
-          step, ops, name="test_cuda_event_time_xprof_flag", enable_xprof=True
-      )
+    result = measure_lib._post_warmup_run(
+        step,
+        ops.to_backend(tracer=probes_lib.XprofWarmupTracer()),
+        _make_config(steps=3, xprof_steps=2),
+        name="test_cuda_event_time_xprof_flag",
+    )
     # Event timing replaces the post-warmup XProf session.
     self.assertEmpty(xprof.created)
     self.assertEqual(step.calls, 5)
@@ -2037,13 +2191,15 @@ class MeasurePostWarmupXprofTest(_XprofTestCase):
 
   def test_post_warmup_recompile_during_event_timed_steps_raises(self):
     step, ops = fakes.CountingStep(), _EventTimingOps(recompile_on_calls={4})
-    with flagsaver.flagsaver(post_warmup_steps=3, xprof_steps=2):
-      with self.assertRaises(  # ASSERT_RAISES_OK=benchmark
-          measure_lib.PostWarmupRecompileError
-      ):
-        measure_lib._post_warmup_run(
-            step, ops, name="test_cuda_recompile", enable_xprof=False
-        )
+    with self.assertRaises(  # ASSERT_RAISES_OK=benchmark
+        measure_lib.PostWarmupRecompileError
+    ):
+      measure_lib._post_warmup_run(
+          step,
+          ops.to_backend(),
+          _make_config(steps=3, xprof_steps=2),
+          name="test_cuda_recompile",
+      )
 
   def test_post_warmup_hook_per_step_and_final_xprof_hook_outside_session(
       self,
@@ -2052,19 +2208,19 @@ class MeasurePostWarmupXprofTest(_XprofTestCase):
 
     class HookTrackingStep(fakes.CountingStep):
 
-      def __call__(self):
+      def run(self):
         events.append("step")
-        return super().__call__()
+        return super().run()
 
-      def pre_warmup_init(self) -> None:
+      def prepare(self) -> None:
         events.append("pre_warmup_init")
-        super().pre_warmup_init()
+        super().prepare()
 
-      def post_warmup_hook(self) -> None:
+      def reset(self) -> None:
         events.append("post_warmup_hook")
-        super().post_warmup_hook()
+        super().reset()
 
-    class SessionTrackingOps(fakes.RecordingOps):
+    class SessionTrackingOps(fakes.RecordingBackend):
 
       def await_result(self, out) -> None:
         events.append("await")
@@ -2111,15 +2267,15 @@ class MeasurePostWarmupXprofTest(_XprofTestCase):
 
     class BarrierStep(fakes.CountingStep):
 
-      def __call__(self):
+      def run(self):
         events.append("step")
-        return super().__call__()
+        return super().run()
 
-    class BarrierTrackingOps(fakes.RecordingOps):
+    class BarrierTrackingOps(fakes.RecordingBackend):
 
-      def agree_on_step_count(self, steps):
+      def all_max(self, steps):
         events.append("agree")
-        return super().agree_on_step_count(steps)
+        return super().all_max(steps)
 
       def host_barrier(self) -> None:
         events.append("host_barrier")
@@ -2131,10 +2287,12 @@ class MeasurePostWarmupXprofTest(_XprofTestCase):
             _EventLoggingXprofSession(events, "post_warmup"),
         )
     )
-    with flagsaver.flagsaver(post_warmup_steps=2, xprof_steps=2):
-      measure_lib._post_warmup_run(
-          BarrierStep(), ops, name="test_barrier_order", enable_xprof=True
-      )
+    measure_lib._post_warmup_run(
+        BarrierStep(),
+        ops.to_backend(device_time=probes_lib.XProfProbe()),
+        _make_config(steps=2, xprof_steps=2),
+        name="test_barrier_order",
+    )
 
     xprof_start_idx = events.index("post_warmup_xprof_start")
     xprof_end_idx = events.index("post_warmup_xprof_end")
@@ -2145,27 +2303,221 @@ class MeasurePostWarmupXprofTest(_XprofTestCase):
     self.assertEqual(ops.host_barriers, 2)
 
   def test_post_warmup_recompile_in_final_xprof_post_warmup_hook_raises(self):
-    ops = fakes.RecordingOps()
+    ops = fakes.RecordingBackend()
 
     class RecompilingFinalHookStep(fakes.CountingStep):
 
-      def post_warmup_hook(self):
-        super().post_warmup_hook()
+      def reset(self):
+        super().reset()
         # 3 timed + 2 profiled = 5th step's hook runs after XprofContext exits.
         if self.calls == 5:
           ops._recompiles += 1  # pylint: disable=protected-access
 
     self.install_xprof(fakes.FakeXprofSessionFactory())
-    with flagsaver.flagsaver(post_warmup_steps=3, xprof_steps=2):
-      with self.assertRaises(  # ASSERT_RAISES_OK=benchmark
-          measure_lib.PostWarmupRecompileError
-      ):
-        measure_lib._post_warmup_run(
-            RecompilingFinalHookStep(),
-            ops,
-            name="test_final_xprof_hook_recompile",
-            enable_xprof=True,
-        )
+    with self.assertRaises(  # ASSERT_RAISES_OK=benchmark
+        measure_lib.PostWarmupRecompileError
+    ):
+      measure_lib._post_warmup_run(
+          RecompilingFinalHookStep(),
+          ops.to_backend(device_time=probes_lib.XProfProbe()),
+          _make_config(steps=3, xprof_steps=2),
+          name="test_final_xprof_hook_recompile",
+      )
+
+  def test_device_time_steps_run_in_lockstep_without_probe(self):
+    step, ops = fakes.CountingStep(), fakes.RecordingBackend()
+    result = measure_lib._post_warmup_run(
+        step,
+        ops.to_backend(),
+        _make_config(steps=2, xprof_steps=3),
+        name="test_lockstep_no_probe",
+    )
+    self.assertEqual(step.calls, 5)
+    self.assertEqual(ops.host_barriers, 3)
+    self.assertIsNone(result.post_warmup_run_session_xprof_url)
+
+  def test_final_step_reset_runs_outside_device_time_session(self):
+    events: list[str] = []
+
+    class _TrackingStep(fakes.CountingStep):
+
+      def run(self):
+        events.append("run")
+        return super().run()
+
+      def reset(self):
+        events.append("reset")
+        super().reset()
+
+    class _TrackingProbe:
+
+      @contextlib.contextmanager
+      def session(self, num_steps, *, clock):
+        del num_steps, clock
+        events.append("session_enter")
+
+        class _Session:
+
+          @contextlib.contextmanager
+          def step(self, step_index):
+            events.append(f"step_enter:{step_index}")
+            try:
+              yield
+            finally:
+              events.append(f"step_exit:{step_index}")
+
+          def result(self):
+            events.append("result")
+            return device_ops_lib.DeviceTimeResult(average_seconds=0.25)
+
+        try:
+          yield _Session()
+        finally:
+          events.append("session_exit")
+
+    result = measure_lib._post_warmup_run(
+        _TrackingStep(),
+        fakes.RecordingBackend().to_backend(device_time=_TrackingProbe()),
+        _make_config(steps=1, xprof_steps=2),
+        name="test_probe_lifecycle",
+    )
+    session_start = events.index("session_enter")
+    self.assertEqual(
+        events[session_start:],
+        [
+            "session_enter",
+            "step_enter:0",
+            "run",
+            "step_exit:0",
+            "reset",
+            "step_enter:1",
+            "run",
+            "step_exit:1",
+            "session_exit",
+            "reset",
+            "result",
+        ],
+    )
+    self.assertAlmostEqual(result.average_post_warmup_device_time_seconds, 0.25)
+
+
+class CudaKinetoProbeTest(seed_test_utils.RepeatableTest):
+
+  def _fake_profiler(self, events: list[str], tokens: list[object]):
+    @contextlib.contextmanager
+    def _profile(**kwargs):
+      del kwargs
+      events.append("profiler_enter")
+      token = object()
+      tokens.append(token)
+      try:
+        yield token
+      finally:
+        events.append("profiler_exit")
+
+    return _profile
+
+  def test_drains_prior_work_before_entering_profiler_and_averages(self):
+    events: list[str] = []
+    tokens: list[object] = []
+
+    class _Sync(fakes.RecordingBackend):
+
+      def await_result(self, out) -> None:
+        events.append(f"await:{out}")
+        super().await_result(out)
+
+    probe = probes_lib.CudaKinetoProbe(_Sync())
+    timings = iter([0.012, 0.018])
+    with (
+        mock.patch.object(
+            torch.profiler, "profile", self._fake_profiler(events, tokens)
+        ),
+        mock.patch.object(
+            probes_lib,
+            "cuda_device_time_from_profile",
+            autospec=True,
+            side_effect=lambda prof: next(timings),
+        ),
+    ):
+      with probe.session(2, clock=fakes.FakeClock()) as session:
+        with session.step(0):
+          events.append("step:0")
+        with session.step(1):
+          events.append("step:1")
+      result = session.result()
+
+    self.assertEqual(
+        events,
+        [
+            "await:None",
+            "profiler_enter",
+            "step:0",
+            "profiler_exit",
+            "await:None",
+            "profiler_enter",
+            "step:1",
+            "profiler_exit",
+        ],
+    )
+    self.assertLen(tokens, 2)
+    self.assertAlmostEqual(result.average_seconds, 0.015)
+    self.assertIsNone(result.trace_url)
+
+  def test_returns_none_when_any_step_has_no_cuda_events(self):
+    probe = probes_lib.CudaKinetoProbe(fakes.RecordingBackend())
+    timings = iter([0.012, -1.0])
+    with (
+        mock.patch.object(
+            torch.profiler, "profile", self._fake_profiler([], [])
+        ),
+        mock.patch.object(
+            probes_lib,
+            "cuda_device_time_from_profile",
+            autospec=True,
+            side_effect=lambda prof: next(timings),
+        ),
+    ):
+      with probe.session(2, clock=fakes.FakeClock()) as session:
+        with session.step(0):
+          pass
+        with session.step(1):
+          pass
+      result = session.result()
+
+    self.assertIsNone(result.average_seconds)
+    self.assertIsNone(result.trace_url)
+
+
+class PureCoreImportsTest(seed_test_utils.RepeatableTest):
+
+  @parameterized.named_parameters(
+      ("measure", measure_lib),
+      ("device_ops", device_ops_lib),
+      ("step_lib", step_lib),
+      ("config", config_lib),
+      ("result", result_lib),
+  )
+  def test_core_module_has_no_framework_or_xprof_imports(self, module):
+    source_path = inspect.getsourcefile(module)
+    self.assertIsNotNone(source_path)
+    with open(source_path, encoding="utf-8") as f:
+      tree = ast.parse(f.read(), filename=source_path)
+    forbidden = set()
+    for node in ast.walk(tree):
+      if isinstance(node, ast.Import):
+        for alias in node.names:
+          parts = alias.name.split(".")
+          if parts[0] in ("torch", "jax") or "xprof_adapter" in parts:
+            forbidden.add(alias.name)
+      elif isinstance(node, ast.ImportFrom):
+        parts = (node.module or "").split(".")
+        if parts[0] in ("torch", "jax") or "xprof_adapter" in parts:
+          forbidden.add(node.module or "")
+        for alias in node.names:
+          if alias.name in ("torch", "jax", "xprof_adapter"):
+            forbidden.add(f"{node.module}.{alias.name}")
+    self.assertEmpty(forbidden)
 
 
 class _ThreadLocalClock:
@@ -2215,10 +2567,10 @@ class _CollectiveStep(fakes.CountingStep):
     self._exit_barrier = exit_barrier
     self.call_durations = []
 
-  def __call__(self):
+  def run(self):
     start = self.clock()
     self._barrier.wait()
-    out = super().__call__()
+    out = super().run()
     # Wait for all ranks to advance their own clocks before syncing to the
     # slowest rank's timestamp.
     if self._exit_barrier.wait() == 0:
@@ -2253,12 +2605,12 @@ class MeasureDistributedXprofTest(seed_test_utils.RepeatableTest):
     )
     self.enter_context(
         mock.patch.object(
-            measure_lib.xprof_adapter, "XprofSession", self.xprof_sessions
+            probes_lib.xprof_adapter, "XprofSession", self.xprof_sessions
         )
     )
     self.enter_context(
         mock.patch.object(
-            measure_lib.xprof_adapter, "TraceMe", _recording_traceme
+            probes_lib.xprof_adapter, "TraceMe", _recording_traceme
         )
     )
 
@@ -2294,7 +2646,7 @@ class MeasureDistributedXprofTest(seed_test_utils.RepeatableTest):
     host_sync_barrier = threading.Barrier(2, timeout=5.0)
     clock = self.clock
 
-    class _XspaceDeviceOps(fakes.RecordingOps):
+    class _XspaceDeviceOps(fakes.RecordingBackend):
 
       def host_barrier(self) -> None:
         super().host_barrier()
@@ -2302,14 +2654,21 @@ class MeasureDistributedXprofTest(seed_test_utils.RepeatableTest):
           clock.sync_all()
         host_sync_barrier.wait()
 
-      def get_device_time_from_xspace(self, xspace, expected_steps=None):
-        del xspace
-        return 0.4 * (expected_steps or 1)
+      def to_backend(self, *, capture: bool = False, **kwargs):
+        if capture:
+          kwargs.setdefault("tracer", probes_lib.XprofWarmupTracer())
+          kwargs.setdefault(
+              "device_time",
+              probes_lib.XProfProbe(
+                  lambda xspace, expected_steps: 0.4 * (expected_steps or 1)
+              ),
+          )
+        return super().to_backend(**kwargs)
 
     min_warmup_steps = 2
     post_warmup_steps = 2
     xprof_steps = 2
-    # RecordingOps never recompiles, so warmup stops after min_warmup_steps.
+    # RecordingBackend never recompiles, so warmup stops after min_warmup_steps.
     num_steps = min_warmup_steps + post_warmup_steps + xprof_steps
     collective_barrier = threading.Barrier(2, timeout=5.0)
     exit_barrier = threading.Barrier(2, timeout=5.0)
@@ -2320,24 +2679,22 @@ class MeasureDistributedXprofTest(seed_test_utils.RepeatableTest):
         for _ in range(2)
     ]
     ops_by_rank = [_XspaceDeviceOps(), _XspaceDeviceOps()]
-
-    with flagsaver.flagsaver(
-        min_warmup_steps=min_warmup_steps,
-        max_warmup_steps=5,
-        post_warmup_steps=post_warmup_steps,
+    config = _make_config(
+        min_warmup=min_warmup_steps,
+        max_warmup=5,
+        steps=post_warmup_steps,
         xprof_steps=xprof_steps,
-    ):
-      metrics_by_rank = self._run_ranks(
-          2,
-          lambda r: measure_lib.measure(
-              steps_by_rank[r],
-              ops_by_rank[r],
-              name="dist_xprof",
-              enable_xprof=True,
-              capture_xprof=(r == 0),
-              clock=self.clock,
-          ),
-      )
+    )
+    metrics_by_rank = self._run_ranks(
+        2,
+        lambda r: measure_lib.measure(
+            steps_by_rank[r],
+            ops_by_rank[r].to_backend(capture=(r == 0)),
+            config,
+            name="dist_xprof",
+            clock=self.clock,
+        ),
+    )
 
     # Both ranks run the warmup, post-warmup and xprof steps, so their
     # collectives match.
@@ -2355,8 +2712,8 @@ class MeasureDistributedXprofTest(seed_test_utils.RepeatableTest):
         metrics_by_rank[0].average_post_warmup_device_time_seconds, 0.4
     )
     self.assertIsNone(metrics_by_rank[1].post_warmup_run_session_xprof_url)
-    self.assertEqual(
-        metrics_by_rank[1].average_post_warmup_device_time_seconds, -1.0
+    self.assertIsNone(
+        metrics_by_rank[1].average_post_warmup_device_time_seconds
     )
     # 2 warmup + 2 timed steps of 1.0s = 4.0s; rank 0's xprof startup/teardown
     # and profiled steps are excluded.

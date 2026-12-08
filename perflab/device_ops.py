@@ -12,181 +12,244 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""DeviceOps: the small set of primitives that differ per device and per framework.
+"""Backend capability protocols for per-device and per-framework primitives.
 
-Everything backend-specific is funnelled through this protocol. This is to make
-sure that everything framework specific is handled by the backend and not by
-the measuring utilities.
+Everything backend-specific is funnelled through `Backend` and its narrow
+capability protocols so measuring utilities stay free of framework imports.
 """
 
 from collections.abc import Callable
-from typing import Any, Protocol, runtime_checkable
+import contextlib
+import dataclasses
+from typing import Any, Protocol
+
+_OUT_OF_MEMORY_MESSAGES = ("resource_exhausted", "out of memory")
+_MAX_EXCEPTION_CHAIN = 16
 
 
-@runtime_checkable
-class DeviceOps(Protocol):
-  """Backend primitives required by `measure()`."""
+def is_out_of_memory_message(error: BaseException) -> bool:
+  """Returns whether `error` or its exception chain carries an OOM message."""
+  seen: set[int] = set()
+  current: BaseException | None = error
+  while current is not None and len(seen) < _MAX_EXCEPTION_CHAIN:
+    if id(current) in seen:
+      break
+    seen.add(id(current))
+    message = str(current).lower()
+    if any(needle in message for needle in _OUT_OF_MEMORY_MESSAGES):
+      return True
+    current = current.__cause__ or current.__context__
+  return False
+
+
+class Sync(Protocol):
+  """Device synchronization, launch, result verification, and OOM predicate."""
 
   def await_result(self, out: Any) -> None:
-    """Block until the work that produced "out" has actually completed.
+    """Blocks until the work that produced `out` has actually completed.
 
-    Why await_result takes the step's output:
-      - torch: torch.cuda.synchronize() is a device-level barrier. It takes
-        nothing and blocks on everything queued. The out argument is ignored.
-      - torchax: jax.block_until_ready(out) is value-level. It blocks on the
-        futures reachable from out and nothing else. This creates an obligation:
-        a torchax step fn must return everything it produced, not just the loss.
-        block_until_ready(loss) completes the loss future while the
-        parameter and optimizer-state updates are still in flight. This causes
-        the clock to stop early and the training step time is silently
-        under-reported.
-    A single zero-arg sync() cannot express both. Passing the step's output
-    through, untouched, lets each backend do the right thing.
-
-    Implementations may ignore out if they use a device-level barrier instead
-    of value-level futures.
-
-    await_result is explicitly defined instead of being
-    embedded in step to allow flexibility in device time measurement using
-    events API in future.
+    Takes the step output so backends can synchronize either at device level
+    (e.g. `torch.accelerator.synchronize()`, ignoring `out`) or at value level
+    (e.g. `jax.block_until_ready(out)`, blocking on every future reachable from
+    `out`).
     """
     ...
 
   def launch_result(self, out: Any) -> None:
-    """Start the work that produced `out`, without waiting for it to finish.
+    """Starts the work that produced `out` without waiting for completion.
 
-    measure() calls this on the output of every pipelined step before it
-    releases the output and dispatches the next step. Backends that defer work
-    until its result is needed (e.g. TorchTPU's DEFER_AND_FUSE eager mode,
-    which is the `eager_optimized` run mode) may otherwise never run the work
-    of a step whose output is released unread, so that the pipelined steps
-    time fewer steps than they count.
-
-    Backends that start work as soon as it is dispatched may implement this as
-    a no-op.
-    """
-    ...
-
-  def check_result(self, out: Any) -> None:
-    """Raise if the work that produced `out` failed.
-
-    measure() calls this after `await_result` for every step, outside the
-    timed region, so it may be slower than `await_result` without affecting
-    the measurement.
-
-    Backends with asynchronous execution may not report a failed execution
-    (e.g. a device OOM) from their device-level barrier: TorchTPU's
-    torch.accelerator.synchronize() returns and only marks the outputs of the
-    failed execution as failed. Without this check such a step would be timed
-    as if it had run. Backends whose `await_result` already raises on failure
-    may implement this as a no-op.
-
-    The step output must therefore contain the backend's device outputs (e.g.
-    the logits or the loss); backends that check them may raise if it does
-    not.
-    """
-    ...
-
-  def reset_peak_memory(self) -> None:
-    """Reset the peak-memory counter."""
-    ...
-
-  def release_cached_memory(self) -> None:
-    """Releases device memory that the backend caches but doesn't use.
-
-    measure() calls this after the pipelined steps run out of memory, so that
-    the memory they left behind does not affect the steps that follow. Backends
-    without such a cache may implement this as a no-op.
-    """
-    ...
-
-  def agree_on_step_count(self, steps: int) -> int:
-    """Returns the step count that all the processes of the benchmark run.
-
-    The processes of a distributed benchmark must run the same number of steps,
-    as each step runs collectives across them, so measure() agrees on every
-    step count that it derives from the timings of this process. Backends that
-    only run in a single process may return `steps`.
-
-    Args:
-      steps: The step count that this process proposes.
-    """
-    ...
-
-  def host_barrier(self) -> None:
-    """Blocks on the host until all processes of the benchmark reach this point.
-
-    Unlike `agree_on_step_count`, this must synchronize purely on the host (e.g.
-    through `torch.distributed`'s TCPStore) without dispatching any device
-    collectives, so `measure()` can align distributed ranks inside an active
-    XProf session without injecting extra XLA modules into the trace. Every
-    distributed rank must call `host_barrier()` the same number of times per
-    process-group store lifecycle. Backends that run in a single process may
+    Called on every pipelined step's output before releasing it so backends
+    that defer execution until consumption (such as TorchTPU's `eager_optimized`
+    mode) still execute each pipelined step. Eager-dispatch backends may
     implement this as a no-op.
     """
     ...
 
-  def peak_memory_mb(self) -> float | None:
-    """Peak device memory in MB since the last reset, or None if unsupported.
+  def check_result(self, out: Any) -> None:
+    """Raises if the asynchronous work that produced `out` failed.
 
-    Returning None (rather than raising or reporting 0.0) lets callers
-    record what a backend can report without special-casing the ones that
-    cannot.
+    Called after `await_result` outside the timed region so backends whose
+    device barrier does not surface asynchronous failures (e.g. HBM OOMs that
+    only mark output tensors as failed) still report errors before a step is
+    counted. Backends whose `await_result` already raises may implement this as
+    a no-op.
     """
     ...
 
-  def allocated_memory_mb(self) -> float | None:
-    """Current allocated device memory in MB, or None if unsupported.
+  def is_out_of_memory(self, exc: BaseException) -> bool:
+    """Returns whether `exc` represents a device out-of-memory failure."""
+    ...
 
-    Callers read this only after synchronizing pending device work (e.g. after
-    `await_result` or `reset_peak_memory`) so post-step drift measurements
-    observe a quiescent device. Whether this returns None must depend only on
-    the backend and device kind so all ranks of a distributed benchmark agree on
-    support.
+
+class Coordinator(Protocol):
+  """Cross-rank coordination injected explicitly by the caller/executor."""
+
+  def all_max(self, value: int) -> int:
+    """Returns the maximum `value` across all participating ranks.
+
+    Used so distributed ranks agree on step counts derived from local timings
+    before executing collective steps. Single-process backends return `value`.
     """
     ...
 
-  def get_device_time(self, session_id: str | None = None) -> float:
-    """Total active device time in seconds across profiling steps, or -1.0 if unsupported.
+  def host_barrier(self) -> None:
+    """Blocks on the host until all participating ranks reach this barrier.
 
-    WARNING: prefer `get_device_time_from_xspace`. Looking the trace up by
-    session id can return another benchmark's device time, because xprof may
-    assign a single session id to several benchmark processes.
+    Must synchronize purely on the host (e.g. via `torch.distributed`'s store)
+    without dispatching device collectives, so `measure()` can align ranks
+    inside an active profiler session without injecting extra XLA modules.
+    Every rank must invoke `host_barrier()` the same number of times per
+    process-group store lifecycle. Single-process backends implement a no-op.
     """
     ...
 
-  def get_device_time_from_xspace(
-      self,
-      xspace,
-      expected_steps: int | None = None,
-  ) -> float:
-    """Total active device time in seconds from a locally captured XSpace.
 
-    Args:
-      xspace: The XSpace captured by this process's own xprof session.
-      expected_steps: Number of profiled steps, used only to sanity check the
-        trace. Events are never truncated to this count, because a single step
-        can execute several XLA modules.
+class SingleProcessCoordinator:
+  """No-op `Coordinator` for single-process benchmark execution."""
 
-    Returns:
-      Total device time in seconds, or -1.0 if unsupported/unavailable.
+  def all_max(self, value: int) -> int:
+    return value
+
+  def host_barrier(self) -> None:
+    pass
+
+
+class Memory(Protocol):
+  """Device memory accounting and peak-reset capability.
+
+  `peak_mb()` and `allocated_mb()` return `float | None` until unavailable
+  backends (e.g. CPU) omit `Backend.memory` in a follow-up behavior change.
+  """
+
+  @property
+  def can_reset_peak(self) -> bool:
+    """Whether `reset_peak()` reliably clears the device peak-memory counter."""
+    ...
+
+  def reset_peak(self) -> None:
+    """Resets the peak-memory counter."""
+    ...
+
+  def peak_mb(self) -> float | None:
+    """Returns peak device memory in MB since the last reset, or None."""
+    ...
+
+  def allocated_mb(self) -> float | None:
+    """Returns live allocated device memory in MB, or None if unsupported.
+
+    Callers invoke this only after synchronizing pending device work so
+    post-step drift checks observe a quiescent device. Whether this returns
+    `None` must depend only on the backend and device kind so all ranks of a
+    distributed benchmark agree on support.
     """
     ...
 
-  def supports_event_device_time(self) -> bool:
-    """Returns whether this backend can measure per-step device time via device events."""
+  def release_cached(self) -> None:
+    """Releases cached unused device memory (e.g. after pipelined OOM)."""
     ...
 
-  def measure_step_device_time(self, step_fn: Callable[[], Any]) -> float:
-    """Executes one step and returns its active device time in seconds, or -1.0."""
+
+class CompileCounter(Protocol):
+  """Monotonic compilation counter across cache clears."""
+
+  def count(self) -> int:
+    """Returns the monotonic count of compilations performed in this process."""
     ...
 
-  def compile_count(self) -> int:
-    """Monotonic count of compilations performed so far in this process.
 
-    Compilation is a framework-specific notion (torch: Dynamo frame counters;
-    torchax: jit cache misses). Keeping it behind the protocol is what lets
-    measure() import neither torch nor jax. Backends with no notion of
-    recompilation return a constant (0).
+@dataclasses.dataclass
+class WarmupTrace:
+  """Per-invocation warmup trace URL and profiler start/stop wall overhead.
+
+  Attributes:
+    url: Captured warmup profile URL, or None if tracing was disabled or did not
+      produce a session ID.
+    overhead_seconds: Wall-clock time spent starting and stopping the profiler
+      session, subtracted from reported warmup overhead.
+  """
+
+  url: str | None = None
+  overhead_seconds: float = 0.0
+
+
+class Tracer(Protocol):
+  """Captures a fresh `WarmupTrace` for one warmup invocation."""
+
+  def capture_warmup(
+      self, clock: Callable[[], float]
+  ) -> contextlib.AbstractContextManager[WarmupTrace]:
+    """Enters a warmup profiling window and yields a per-invocation trace.
+
+    Callers read `WarmupTrace.url` and `WarmupTrace.overhead_seconds` after the
+    context exits.
     """
     ...
+
+
+@dataclasses.dataclass(frozen=True)
+class DeviceTimeResult:
+  """Average per-step active device time and optional profile URL.
+
+  Attributes:
+    average_seconds: Mean per-step active device execution time in seconds, or
+      None when device timing was unavailable or produced no valid samples.
+    trace_url: Profile URL for the post-warmup profiling session, or None when
+      no trace was uploaded.
+  """
+
+  average_seconds: float | None = None
+  trace_url: str | None = None
+
+
+class DeviceTimeSession(Protocol):
+  """Active profiling window over the post-warmup device-time steps."""
+
+  def step(self, step_index: int) -> contextlib.AbstractContextManager[None]:
+    """Wraps execution of post-warmup profiled step `step_index`."""
+    ...
+
+  def result(self) -> DeviceTimeResult:
+    """Returns the measured device time after the `session()` context exits."""
+    ...
+
+
+class DeviceTimeProbe(Protocol):
+  """Factory for per-measurement post-warmup device-time profiling sessions."""
+
+  def session(
+      self, num_steps: int, *, clock: Callable[[], float]
+  ) -> contextlib.AbstractContextManager[DeviceTimeSession]:
+    """Enters a device-time profiling session covering `num_steps` steps."""
+    ...
+
+
+@dataclasses.dataclass(frozen=True)
+class Backend:
+  """Composable capability bundle consumed by `measure()`.
+
+  Attributes:
+    sync: Required device synchronization, launch, failure-check, and OOM
+      detection primitives.
+    coordinator: Required cross-rank step-count agreement and host-only barrier.
+      Single-process runs supply `SingleProcessCoordinator`.
+    memory: Optional device memory accounting and cache-release capability. When
+      `None`, `measure()` omits peak-memory reporting, memory-drift diagnostics,
+      and the isolated peak-memory probe phase.
+    compile_counter: Optional monotonic compilation counter. When `None`, warmup
+      runs for `MeasureConfig.min_warmup_steps` without stability checks and
+      post-warmup recompilation assertions are skipped.
+    tracer: Optional warmup profiler. When `None`, warmup executes without
+      capturing a warmup trace or subtracting profiler overhead.
+    device_time: Optional post-warmup device-time probe. When `None`,
+      `measure()` still executes `MeasureConfig.device_time_steps` synchronized
+      steps (with per-step `coordinator.host_barrier()` calls) without starting
+      a profiler session, keeping non-capturing ranks of a distributed run in
+      collective lockstep with rank 0.
+  """
+
+  sync: Sync
+  coordinator: Coordinator
+  memory: Memory | None = None
+  compile_counter: CompileCounter | None = None
+  tracer: Tracer | None = None
+  device_time: DeviceTimeProbe | None = None
