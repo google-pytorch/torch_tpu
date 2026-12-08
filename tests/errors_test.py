@@ -13984,6 +13984,36 @@ Note: this function is intended to be used with the output produced by torch.lin
     ):
       torch.ops.aten.embedding_renorm_(weight, indices, 1.0, 2.0)
 
+  def test_embedding_renorm_invalid_weight_rank(self):
+    weight = torch.ones((4,), dtype=torch.float32, device=et.device())
+    indices = torch.tensor([0], dtype=torch.int64, device=et.device())
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""embedding_renorm_(): expected self to be 2D, got 1D""",
+        gpu="""Expected 2-dimensional tensor, but got 1-dimensional tensor for argument #1 'self' (while checking arguments for embedding_renorm_)""",
+    ):
+      torch.ops.aten.embedding_renorm_(weight, indices, 1.0, 2.0)
+
+  def test_embedding_renorm_invalid_indices_dtype(self):
+    weight = torch.ones((4, 3), dtype=torch.float32, device=et.device())
+    indices = torch.zeros((2,), dtype=torch.float32, device=et.device())
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""embedding_renorm_(): expected indices to be int64 or int32, got float32""",
+        gpu="""Expected tensor for argument #1 'indices' to have one of the following scalar types: Long, Int; but got torch.cuda.FloatTensor instead (while checking arguments for embedding_renorm_)""",
+    ):
+      torch.ops.aten.embedding_renorm_(weight, indices, 1.0, 2.0)
+
+  def test_embedding_renorm_low_precision_float(self):
+    weight = torch.empty((4, 3), dtype=torch.float8_e4m3fn, device=et.device())
+    indices = torch.tensor([0], dtype=torch.int64, device=et.device())
+    with et.assert_raises_message(
+        NotImplementedError,
+        tpu="""embedding_renorm_(): not implemented for float8_e4m3fn""",
+        gpu=""""embedding_renorm_cuda_" not implemented for 'Float8_e4m3fn'""",
+    ):
+      torch.ops.aten.embedding_renorm_(weight, indices, 1.0, 2.0)
+
   def test_grid_sampler_invalid_input_dtype(self):
     t = torch.randint(
         0, 10, (2, 3, 4, 4), device=et.device(), dtype=torch.int32

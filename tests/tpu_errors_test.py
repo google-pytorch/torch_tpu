@@ -1731,6 +1731,24 @@ Please use clone() or contiguous() to copy the tensor before writing""",
       ):
         op_fn(grad_output, indices, 10, -1, False)
 
+  @parameterized.named_parameters(
+      ("self", "self", "[4 (up to 8), 3]"),
+      ("indices", "indices", "[4 (up to 8)]"),
+  )
+  @et.why_tpu_only("Bounded dynamism is a TPU-specific feature.")
+  def test_embedding_renorm_dynamic_shape_arg(self, arg_name, shape_str):
+    weight = torch.ones(4, 3, dtype=torch.float32, device=et.device())
+    indices = torch.zeros(4, dtype=torch.int64, device=et.device())
+    if arg_name == "self":
+      dynamism.mark_dynamic(weight, 0, 2, 8)
+    else:
+      dynamism.mark_dynamic(indices, 0, 2, 8)
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu=f"""embedding_renorm_(): expected all dimensions of the {arg_name} tensor to be static, got 1 dynamic dimension within shape {shape_str}""",
+    ):
+      torch.ops.aten.embedding_renorm_(weight, indices, 1.0, 2.0)
+
   @et.why_tpu_only("Bounded dynamism is a TPU-specific feature.")
   def test_glu_dynamic_split_dim(self):
     with execution_mode.set_eager_mode(EagerMode.DEFER_AND_FUSE):
