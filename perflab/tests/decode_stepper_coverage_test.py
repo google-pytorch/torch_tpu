@@ -42,6 +42,7 @@ from typing import Any
 from absl.testing import absltest
 from absl.testing import parameterized
 import torch
+from perflab import descriptors
 from perflab import target as target_lib
 from perflab import torch_device_ops
 from perflab.steps import decode
@@ -340,7 +341,9 @@ class DecodeStepperModelCoverageTest(seed_test_utils.RepeatableTest):
     model = self._build_model(repo, expected_model_type)
     stepper = decode.decode(output_tokens=_OUTPUT_TOKENS, dynamism=False)
     stepper.init_with_benchmark_args(
-        model, (), {"input_ids": self._make_input_ids(model)}
+        descriptors.ModelInputs(
+            model=model, kwargs={"input_ids": self._make_input_ids(model)}
+        )
     )
 
     cache = stepper.get_cache()
@@ -350,15 +353,15 @@ class DecodeStepperModelCoverageTest(seed_test_utils.RepeatableTest):
         f"{repo} selected {type(cache).__name__}, expected {expected_cache}",
     )
 
-    stepper.pre_warmup_init()
+    stepper.prepare()
     torch.accelerator.synchronize()
     self.assertIsNotNone(stepper.next_token)
     self.assertEqual(stepper.current_pos, _PROMPT_LEN)
     prefill_states = _snapshot_linear_states(stepper.get_cache(), model)
 
     # Warmup decode advances the cache past the prefill position.
-    step_fn = stepper.get_step_fn()
-    _ = step_fn()
+    stepper.materialize()
+    _ = stepper.run()
     torch.accelerator.synchronize()
     self.assertEqual(stepper.current_pos, _PROMPT_LEN + _OUTPUT_TOKENS)
     if prefill_states:
@@ -375,7 +378,7 @@ class DecodeStepperModelCoverageTest(seed_test_utils.RepeatableTest):
       )
 
     # Rewinding must put the stepper back exactly where prefill left it.
-    stepper.post_warmup_hook()
+    stepper.reset()
     torch.accelerator.synchronize()
     self.assertEqual(stepper.current_pos, _PROMPT_LEN)
     self.assertTrue(torch.equal(stepper.next_token, stepper.prefill_next_token))
@@ -391,7 +394,7 @@ class DecodeStepperModelCoverageTest(seed_test_utils.RepeatableTest):
 
     # Decoding must still work after the rollback, otherwise the measured
     # steps would run against a corrupted cache.
-    _ = step_fn()
+    _ = stepper.run()
     torch.accelerator.synchronize()
     self.assertEqual(stepper.current_pos, _PROMPT_LEN + _OUTPUT_TOKENS)
 
@@ -403,21 +406,23 @@ class DecodeStepperModelCoverageTest(seed_test_utils.RepeatableTest):
     model = self._build_model(repo, expected_model_type)
     stepper = decode.decode(output_tokens=_OUTPUT_TOKENS, dynamism=True)
     stepper.init_with_benchmark_args(
-        model, (), {"input_ids": self._make_input_ids(model)}
+        descriptors.ModelInputs(
+            model=model, kwargs={"input_ids": self._make_input_ids(model)}
+        )
     )
     self.assertIsInstance(
         stepper.get_cache(), transformers.cache_utils.DynamicCache
     )
 
-    stepper.pre_warmup_init()
+    stepper.prepare()
     torch.accelerator.synchronize()
     prefill_states = _snapshot_linear_states(stepper.get_cache(), model)
 
-    step_fn = stepper.get_step_fn()
-    _ = step_fn()
+    stepper.materialize()
+    _ = stepper.run()
     torch.accelerator.synchronize()
 
-    stepper.post_warmup_hook()
+    stepper.reset()
     torch.accelerator.synchronize()
     self.assertEqual(stepper.current_pos, _PROMPT_LEN)
     for key, want in prefill_states.items():
@@ -434,7 +439,7 @@ class DecodeStepperModelCoverageTest(seed_test_utils.RepeatableTest):
           " post-prefill value",
       )
 
-    _ = step_fn()
+    _ = stepper.run()
     torch.accelerator.synchronize()
     self.assertEqual(stepper.current_pos, _PROMPT_LEN + _OUTPUT_TOKENS)
 

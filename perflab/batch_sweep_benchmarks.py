@@ -18,7 +18,7 @@ The batch sweep measures a benchmark at more batch sizes than its default
 workload's, which costs a compile and a measurement per batch size, so only the
 benchmarks listed here are swept. The list is central, rather than a property
 of each registration, because the generated `*_gen` benchmarks are registered
-from configs rather than by hand-written `add_benchmark` calls.
+from configs rather than by hand-written `make_spec` calls.
 
 The batch sizes of a benchmark's sweep are those of its `registry.BatchSweep`
 if it sets them, or else those of `--batch_sweep_sizes`, without those above

@@ -12,33 +12,31 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Tests the registration and presubmit policies of the generated benchmarks.
+"""Tests the specs and presubmit policies of the generated benchmarks.
 
-Every generated benchmark is registered regardless of the run scope, and their
-`PresubmitPolicy` keeps them out of presubmit scope except in the FakeTensorMode
-CPU smoke (`--fake_tensor_mode`). Under `--fake_tensor_mode`, only the ones
-whose model config is in-tree are registered, so that the smoke test needs no
-network access.
+Every generated benchmark is exported in `gen_benchmarks.SPECS` regardless of
+flags, and their `PresubmitPolicy` keeps them out of presubmit scope except in
+the FakeTensorMode CPU smoke (`--fake_tensor_mode`). Under `--fake_tensor_mode`,
+case planning (`planner.plan_cases`) omits benchmarks whose model config is not
+in-tree, so that the smoke test needs no network access.
 """
 
-from collections.abc import Mapping, Set
-import copy
+from collections.abc import Set
 import os
-import sys
 from unittest import mock
 
-from absl import flags
 from absl.testing import absltest
 from absl.testing import flagsaver
 from absl.testing import parameterized
-import torch
-from perflab import cases
+from perflab import config as config_lib
 from perflab import context as context_lib
 from perflab import flags as flags_lib
-from perflab import mode as mode_lib
 from perflab import registry as registry_lib
+from perflab import run_mode as run_mode_lib
 from perflab import target as target_lib
 from perflab.models import gen_benchmarks
+from perflab.runner import planner
+from perflab.runner import sharding
 from tests import seed_test_utils
 
 # Generated benchmarks that broke in the nightly runs after cl/999488021
@@ -51,19 +49,21 @@ _MODERNBERT_BENCHMARKS = (
     "time_anchor_modernbert_32m_forward_gen",
 )
 
+_GEN_REGISTRY = registry_lib.Registry.from_specs(gen_benchmarks.SPECS)
+
 
 def _gen_names() -> Set[str]:
   """Returns the names of all generated benchmarks."""
   return {
       spec.benchmark_name(is_training=is_training, suffix="gen")
-      for spec, is_training, _ in gen_benchmarks._iter_gen_benchmark_specs()  # pylint: disable=protected-access
+      for spec, is_training in gen_benchmarks._iter_gen_benchmark_specs()  # pylint: disable=protected-access
   }
 
 
 def _fake_tensor_smoke_names() -> Set[str]:
   """Returns the generated benchmarks expected in the FakeTensorMode smoke."""
   names = set()
-  for spec, is_training, _ in gen_benchmarks._iter_gen_benchmark_specs():  # pylint: disable=protected-access
+  for spec, is_training in gen_benchmarks._iter_gen_benchmark_specs():  # pylint: disable=protected-access
     name = spec.benchmark_name(is_training=is_training, suffix="gen")
     if (
         name not in gen_benchmarks._FAKE_TENSOR_MODE_UNSUPPORTED  # pylint: disable=protected-access
@@ -77,47 +77,27 @@ class GenBenchmarksPresubmitScopeTest(seed_test_utils.RepeatableTest):
 
   def setUp(self):
     super().setUp()
-    self.enter_context(mock.patch.dict(registry_lib.REGISTRY, clear=True))
     # `--fake_tensor_mode` is only valid on CPU.
     self.enter_context(
         mock.patch.dict(os.environ, {target_lib.PLATFORM_ENV_VAR: "cpu"})
     )
 
-  def _register(
-      self, run_scope: context_lib.RunScope, fake_tensor_mode: bool
-  ) -> Mapping[str, registry_lib.BenchmarkSpec]:
-    with flagsaver.flagsaver(
-        run_scope=run_scope, fake_tensor_mode=fake_tensor_mode
-    ):
-      gen_benchmarks._register_gen_benchmarks()  # pylint: disable=protected-access
-    return dict(registry_lib.REGISTRY)
-
-  def _registered_names_at_import_time(self, argv: list[str]) -> set[str]:
-    # Unparsed flags, as when production imports gen_benchmarks.
-    import_time_flags = flags.FlagValues()
-    for flag in (context_lib.RUN_SCOPE, flags_lib.FAKE_TENSOR_MODE):
-      import_time_flags[flag.name] = copy.deepcopy(flags.FLAGS[flag.name])
-    with (
-        mock.patch.object(flags, "FLAGS", import_time_flags),
-        mock.patch.object(sys, "argv", argv),
-    ):
-      gen_benchmarks._register_gen_benchmarks()  # pylint: disable=protected-access
-    return set(registry_lib.REGISTRY)
-
   def _case_benchmarks(
       self, run_scope: context_lib.RunScope, fake_tensor_mode: bool
   ) -> Set[str]:
-    with flagsaver.flagsaver(
-        run_scope=run_scope, fake_tensor_mode=fake_tensor_mode
-    ):
-      gen_benchmarks._register_gen_benchmarks()  # pylint: disable=protected-access
-      return {
-          spec.name
-          for _, spec, _ in cases.get_cases(
-              target_lib.Platform.CPU, mode_lib.Framework.TORCH
-          )
-      }
-
+    cfg = config_lib.RunConfig(
+        target=target_lib.make_target(target_lib.Platform.CPU),
+        run_scope=run_scope,
+        fake_tensor_smoke=fake_tensor_mode,
+    )
+    plan = planner.plan_cases(
+        _GEN_REGISTRY,
+        framework=run_mode_lib.Framework.TORCH,
+        framework_supports=lambda _: True,
+        config=cfg,
+        sharding_strategy=sharding.ShardingStrategy.HASH_PRE_SKIP,
+    )
+    return {case.spec.name for case in plan.shard_cases}
   def test_fake_tensor_smoke_covers_every_in_tree_model(self):
     names = _fake_tensor_smoke_names()
     # Most generated benchmarks have in-tree configs. A much smaller set means
@@ -125,34 +105,20 @@ class GenBenchmarksPresubmitScopeTest(seed_test_utils.RepeatableTest):
     self.assertGreater(len(names), 300)
     self.assertContainsSubset(_MODERNBERT_BENCHMARKS, names)
 
-  @parameterized.parameters(
-      context_lib.RunScope.FULL, context_lib.RunScope.PRESUBMIT
-  )
-  def test_registers_every_generated_benchmark_without_fake_tensor_mode(
-      self, run_scope: context_lib.RunScope
+  @parameterized.parameters(False, True)
+  def test_specs_export_every_generated_benchmark_regardless_of_flags(
+      self, fake_tensor_mode: bool
   ):
-    self.assertEqual(set(self._register(run_scope, False)), _gen_names())
-
-  @parameterized.parameters(
-      context_lib.RunScope.FULL, context_lib.RunScope.PRESUBMIT
-  )
-  def test_fake_tensor_mode_registers_in_tree_models(
-      self, run_scope: context_lib.RunScope
-  ):
-    self.assertEqual(
-        set(self._register(run_scope, True)), _fake_tensor_smoke_names()
-    )
-
-  def test_import_time_fake_tensor_mode_registers_in_tree_models(self):
-    self.assertEqual(
-        self._registered_names_at_import_time(
-            ["prog", "--run_scope=presubmit", "--fake_tensor_mode"]
-        ),
-        _fake_tensor_smoke_names(),
-    )
+    with flagsaver.flagsaver(
+        (flags_lib.RUN_SCOPE, context_lib.RunScope.PRESUBMIT),
+        (flags_lib.FAKE_TENSOR_MODE, fake_tensor_mode),
+    ):
+      built = {spec.name for spec in gen_benchmarks.build_specs()}
+    self.assertEqual(built, _gen_names())
+    self.assertEqual(set(_GEN_REGISTRY), _gen_names())
 
   def test_presubmit_policies(self):
-    for name, spec in self._register(context_lib.RunScope.FULL, False).items():
+    for name, spec in _GEN_REGISTRY.items():
       with self.subTest(name=name):
         self.assertIs(
             spec.presubmit, registry_lib.PresubmitPolicy.CPU_SMOKE_ONLY
@@ -160,19 +126,33 @@ class GenBenchmarksPresubmitScopeTest(seed_test_utils.RepeatableTest):
         self.assertTrue(spec.presubmit_reason)
 
   def test_fake_tensor_smoke_steps_benchmarks_that_run_on_accelerators(self):
-    skipped_run_modes = {
-        name: spec.skipped_run_modes
-        for name, spec in self._register(
-            context_lib.RunScope.PRESUBMIT, True
-        ).items()
-    }
-    # Skips eager_default, the only run mode of CPU targets, but runs compiled
-    # on TPUs and GPUs.
-    self.assertNotIn("eager_default", skipped_run_modes["t5_small_train_gen"])
-    # Runs in no run mode.
+    # Raw spec preserves eager_default skip; plan-time skip evaluation lifts it
+    # under FakeTensorMode when the benchmark runs on accelerators.
     self.assertIn(
-        "eager_default", skipped_run_modes["all_minilm_l6_v2_train_gen"]
+        "eager_default", _GEN_REGISTRY["t5_small_train_gen"].skipped_run_modes
     )
+    cfg = config_lib.RunConfig(
+        target=target_lib.make_target(target_lib.Platform.CPU),
+        run_scope=context_lib.RunScope.PRESUBMIT,
+        fake_tensor_smoke=True,
+    )
+    subset = {
+        "t5_small_train_gen": _GEN_REGISTRY["t5_small_train_gen"],
+        "all_minilm_l6_v2_train_gen": _GEN_REGISTRY[
+            "all_minilm_l6_v2_train_gen"
+        ],
+    }
+    plan = planner.plan_cases(
+        subset,
+        framework=run_mode_lib.Framework.TORCH,
+        framework_supports=lambda _: True,
+        config=cfg,
+        sharding_strategy=sharding.ShardingStrategy.HASH_PRE_SKIP,
+    )
+    by_spec = {case.spec.name: case for case in plan.shard_cases}
+    self.assertIsNone(by_spec["t5_small_train_gen"].skip_reason)
+    # Runs in no run mode, so it remains skipped in smoke too.
+    self.assertIsNotNone(by_spec["all_minilm_l6_v2_train_gen"].skip_reason)
 
   def test_full_scope_collects_every_generated_benchmark(self):
     self.assertEqual(
@@ -209,7 +189,7 @@ class GenBenchmarksPresubmitScopeTest(seed_test_utils.RepeatableTest):
         spec.benchmark_name(
             is_training=is_training, suffix="gen"
         ): spec.model_id
-        for spec, is_training, _ in gen_benchmarks._iter_gen_benchmark_specs()  # pylint: disable=protected-access
+        for spec, is_training in gen_benchmarks._iter_gen_benchmark_specs()  # pylint: disable=protected-access
     }
     for name, reason in gen_benchmarks._FAKE_TENSOR_MODE_UNSUPPORTED.items():  # pylint: disable=protected-access
       with self.subTest(name):
@@ -224,40 +204,16 @@ class GenBenchmarksPresubmitScopeTest(seed_test_utils.RepeatableTest):
         spec.benchmark_name(
             is_training=is_training, suffix="gen"
         ): spec.model_id
-        for spec, is_training, _ in gen_benchmarks._iter_gen_benchmark_specs()  # pylint: disable=protected-access
+        for spec, is_training in gen_benchmarks._iter_gen_benchmark_specs()  # pylint: disable=protected-access
     }
     for name in gen_benchmarks._FAKE_TENSOR_MODE_DATA_DEPENDENT:  # pylint: disable=protected-access
       with self.subTest(name):
         self.assertIn(name, model_ids)
         self.assertTrue(gen_benchmarks.has_in_tree_config(model_ids[name]))
-
-    fake_load_fn = lambda ctx, model_id, is_training: (
-        torch.nn.Linear(2, 2),
-        {},
-    )
-    ctx = context_lib.Context(
-        target=target_lib.make_target(target_lib.Platform.CPU),
-        run_scope=context_lib.RunScope.PRESUBMIT,
-    )
-    default_factory = gen_benchmarks._make_factory(  # pylint: disable=protected-access
-        "fake/model", False, fake_load_fn
-    )
-    with mode_lib.fake_tensor_context():
-      default_factory(ctx)
-      self.assertFalse(
-          torch._guards.detect_fake_mode().allow_data_dependent_outputs  # pylint: disable=protected-access
-      )
-    opt_in_factory = gen_benchmarks._make_factory(  # pylint: disable=protected-access
-        "fake/model",
-        False,
-        fake_load_fn,
-        allow_data_dependent_outputs=True,
-    )
-    with mode_lib.fake_tensor_context():
-      opt_in_factory(ctx)
-      self.assertTrue(
-          torch._guards.detect_fake_mode().allow_data_dependent_outputs  # pylint: disable=protected-access
-      )
+        self.assertTrue(_GEN_REGISTRY[name].allow_data_dependent_fake_outputs)
+    for name, spec in _GEN_REGISTRY.items():
+      if name not in gen_benchmarks._FAKE_TENSOR_MODE_DATA_DEPENDENT:  # pylint: disable=protected-access
+        self.assertFalse(spec.allow_data_dependent_fake_outputs, msg=name)
 
   def test_skip_reason_of_a_model_without_an_in_tree_config(self):
     self.assertEqual(

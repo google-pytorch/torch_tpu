@@ -12,13 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Tests for perflab/fake_memory.py."""
+"""Tests for perflab/symbolic/memory_tracker.py."""
 
 from absl.testing import absltest
 import torch
 from torch._subclasses import fake_tensor
-from perflab import fake_memory
-from perflab import mode as mode_lib
+from perflab.symbolic import fake_mode
+from perflab.symbolic import memory_tracker
 from tests import seed_test_utils
 
 _MIB = 1 << 20
@@ -36,7 +36,7 @@ def _build_model(dtype: torch.dtype | None) -> torch.nn.Module:
 class TensorMemoryTrackerTest(seed_test_utils.RepeatableTest):
 
   def test_counts_live_and_peak_bytes(self):
-    with fake_memory.TensorMemoryTracker() as tracker:
+    with memory_tracker.TensorMemoryTracker() as tracker:
       x = torch.empty(1024, 1024, dtype=torch.float32)
       y = torch.empty(512, 1024, dtype=torch.float32)
       del x
@@ -47,7 +47,7 @@ class TensorMemoryTrackerTest(seed_test_utils.RepeatableTest):
     self.assertEqual(tracker.peak_bytes, 6 * _MIB)
 
   def test_counts_a_storage_once_for_all_of_its_views(self):
-    with fake_memory.TensorMemoryTracker() as tracker:
+    with memory_tracker.TensorMemoryTracker() as tracker:
       x = torch.empty(1024, 1024, dtype=torch.float32)
       views = [x.view(-1), x[0], x.t(), x.add_(1.0)]
     self.assertLen(views, 4)
@@ -56,7 +56,7 @@ class TensorMemoryTrackerTest(seed_test_utils.RepeatableTest):
 
   def test_tracks_an_older_storage_once_an_op_returns_a_view_of_it(self):
     x = torch.empty(1024, 1024, dtype=torch.float32)
-    with fake_memory.TensorMemoryTracker() as tracker:
+    with memory_tracker.TensorMemoryTracker() as tracker:
       z = torch.empty(256, 1024, dtype=torch.float32)
       # `x` predates the tracker, so its 4 MiB count only from this view on.
       self.assertEqual(tracker.live_bytes, _MIB)
@@ -68,8 +68,8 @@ class TensorMemoryTrackerTest(seed_test_utils.RepeatableTest):
 
   def test_tracks_fake_tensors_through_a_dtype_cast(self):
     with (
-        mode_lib.fake_tensor_context(),
-        fake_memory.TensorMemoryTracker() as tracker,
+        fake_mode.fake_tensor_context(),
+        memory_tracker.TensorMemoryTracker() as tracker,
     ):
       model = torch.nn.Linear(1024, 1024, bias=False)
       model = model.to(dtype=torch.bfloat16)
@@ -83,8 +83,8 @@ class CheckConstructionPeakTest(seed_test_utils.RepeatableTest):
 
   def test_raises_for_a_large_model_built_in_float32_then_cast(self):
     with (
-        mode_lib.fake_tensor_context(),
-        fake_memory.TensorMemoryTracker() as tracker,
+        fake_mode.fake_tensor_context(),
+        memory_tracker.TensorMemoryTracker() as tracker,
     ):
       model = _build_model(dtype=None)
     self.assertEqual(model[0].weight.dtype, torch.bfloat16)
@@ -96,27 +96,27 @@ class CheckConstructionPeakTest(seed_test_utils.RepeatableTest):
         "building model peaked at 108.00 GiB of tensors, more than the 94.74"
         " GiB",
     ):
-      fake_memory.check_construction_peak(tracker, name="model")
+      memory_tracker.check_construction_peak(tracker, name="model")
 
   def test_accepts_a_large_model_built_in_its_dtype(self):
     with (
-        mode_lib.fake_tensor_context(),
-        fake_memory.TensorMemoryTracker() as tracker,
+        fake_mode.fake_tensor_context(),
+        memory_tracker.TensorMemoryTracker() as tracker,
     ):
       model = _build_model(dtype=torch.bfloat16)
     self.assertEqual(model[0].weight.dtype, torch.bfloat16)
     self.assertEqual(tracker.peak_bytes, 48 * _GIB)
-    fake_memory.check_construction_peak(tracker, name="model")
+    memory_tracker.check_construction_peak(tracker, name="model")
 
   def test_uses_the_given_limit(self):
-    with fake_memory.TensorMemoryTracker() as tracker:
+    with memory_tracker.TensorMemoryTracker() as tracker:
       x = torch.empty(1024, 1024, dtype=torch.float32)
     self.assertEqual(x.numel(), 1024 * 1024)
-    fake_memory.check_construction_peak(
+    memory_tracker.check_construction_peak(
         tracker, name="x", max_peak_bytes=4 * _MIB
     )
     with self.assertRaisesRegex(AssertionError, "building x peaked"):
-      fake_memory.check_construction_peak(
+      memory_tracker.check_construction_peak(
           tracker, name="x", max_peak_bytes=4 * _MIB - 1
       )
 

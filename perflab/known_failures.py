@@ -24,8 +24,7 @@ check whether they still fail), and `distributed_runner` always skips them.
 
 import dataclasses
 
-from perflab import common
-from perflab import mode as mode_lib
+from perflab import run_mode as mode_lib
 from perflab import target as target_lib
 
 
@@ -53,7 +52,7 @@ class KnownFailure:
   benchmark_prefix: str | None = None
   framework: mode_lib.Framework
   device_kind: target_lib.DeviceKind | None = None
-  run_modes: frozenset[common.RunMode] | None = None
+  run_modes: frozenset[mode_lib.RunMode] | None = None
   reason: str
 
   def __post_init__(self):
@@ -75,7 +74,7 @@ class KnownFailure:
       *,
       framework: mode_lib.Framework,
       device_kind: target_lib.DeviceKind,
-      run_mode: common.RunMode,
+      run_mode: mode_lib.RunMode,
   ) -> bool:
     """Returns whether this entry applies to the given execution coordinates."""
     if not self._matches_name(benchmark) or self.framework != framework:
@@ -232,7 +231,7 @@ KNOWN_FAILURES: tuple[KnownFailure, ...] = (
         benchmark="awesome_fb_model_forward_gen",
         framework=mode_lib.Framework.TORCHAX,
         device_kind=target_lib.DeviceKind.TPU,
-        run_modes=frozenset({common.RunMode.COMPILED}),
+        run_modes=frozenset({mode_lib.RunMode.COMPILED}),
         reason=(
             "torch.unique_consecutive() on a traced EOS count in"
             " modeling_bart.py"
@@ -242,7 +241,7 @@ KNOWN_FAILURES: tuple[KnownFailure, ...] = (
         benchmark="awesome_fb_model_train_gen",
         framework=mode_lib.Framework.TORCHAX,
         device_kind=target_lib.DeviceKind.TPU,
-        run_modes=frozenset({common.RunMode.COMPILED}),
+        run_modes=frozenset({mode_lib.RunMode.COMPILED}),
         reason=(
             "torch.unique_consecutive() on a traced EOS count in"
             " modeling_bart.py"
@@ -252,7 +251,7 @@ KNOWN_FAILURES: tuple[KnownFailure, ...] = (
         benchmark="bart_large_mnli_train_gen",
         framework=mode_lib.Framework.TORCHAX,
         device_kind=target_lib.DeviceKind.TPU,
-        run_modes=frozenset({common.RunMode.COMPILED}),
+        run_modes=frozenset({mode_lib.RunMode.COMPILED}),
         reason=(
             "torch.unique_consecutive() on a traced EOS count in"
             " modeling_bart.py"
@@ -262,7 +261,7 @@ KNOWN_FAILURES: tuple[KnownFailure, ...] = (
         benchmark="granite_speech_3_3_2b_forward_gen",
         framework=mode_lib.Framework.TORCHAX,
         device_kind=target_lib.DeviceKind.TPU,
-        run_modes=frozenset({common.RunMode.COMPILED}),
+        run_modes=frozenset({mode_lib.RunMode.COMPILED}),
         reason=(
             "boolean indexing of inputs_embeds with a traced mask in"
             " modeling_granite_speech.py"
@@ -272,14 +271,14 @@ KNOWN_FAILURES: tuple[KnownFailure, ...] = (
         benchmark="qwen3_5_9b_forward_gen",
         framework=mode_lib.Framework.TORCHAX,
         device_kind=target_lib.DeviceKind.TPU,
-        run_modes=frozenset({common.RunMode.COMPILED}),
+        run_modes=frozenset({mode_lib.RunMode.COMPILED}),
         reason="Tensor.copy_() into a TorchAX View fails in jaten._aten_copy",
     ),
     KnownFailure(
         benchmark="rtdetr_r101vd_coco_o365_forward_gen",
         framework=mode_lib.Framework.TORCHAX,
         device_kind=target_lib.DeviceKind.TPU,
-        run_modes=frozenset({common.RunMode.COMPILED}),
+        run_modes=frozenset({mode_lib.RunMode.COMPILED}),
         reason=(
             "TorchAX tensor constructors reject torch.arange(end=...) without"
             " start"
@@ -289,7 +288,7 @@ KNOWN_FAILURES: tuple[KnownFailure, ...] = (
         benchmark="tapas_base_finetuned_sqa_forward_gen",
         framework=mode_lib.Framework.TORCHAX,
         device_kind=target_lib.DeviceKind.TPU,
-        run_modes=frozenset({common.RunMode.COMPILED}),
+        run_modes=frozenset({mode_lib.RunMode.COMPILED}),
         reason=(
             "int() on a traced num_segments in modeling_tapas.py"
             " _segment_reduce()"
@@ -299,7 +298,7 @@ KNOWN_FAILURES: tuple[KnownFailure, ...] = (
         benchmark="tapas_base_finetuned_sqa_train_gen",
         framework=mode_lib.Framework.TORCHAX,
         device_kind=target_lib.DeviceKind.TPU,
-        run_modes=frozenset({common.RunMode.COMPILED}),
+        run_modes=frozenset({mode_lib.RunMode.COMPILED}),
         reason=(
             "int() on a traced num_segments in modeling_tapas.py"
             " _segment_reduce()"
@@ -309,7 +308,7 @@ KNOWN_FAILURES: tuple[KnownFailure, ...] = (
         benchmark="tapas_base_finetuned_wtq_forward_gen",
         framework=mode_lib.Framework.TORCHAX,
         device_kind=target_lib.DeviceKind.TPU,
-        run_modes=frozenset({common.RunMode.COMPILED}),
+        run_modes=frozenset({mode_lib.RunMode.COMPILED}),
         reason=(
             "int() on a traced num_segments in modeling_tapas.py"
             " _segment_reduce()"
@@ -319,7 +318,7 @@ KNOWN_FAILURES: tuple[KnownFailure, ...] = (
         benchmark="tapas_large_finetuned_sqa_forward_gen",
         framework=mode_lib.Framework.TORCHAX,
         device_kind=target_lib.DeviceKind.TPU,
-        run_modes=frozenset({common.RunMode.COMPILED}),
+        run_modes=frozenset({mode_lib.RunMode.COMPILED}),
         reason=(
             "int() on a traced num_segments in modeling_tapas.py"
             " _segment_reduce()"
@@ -329,7 +328,7 @@ KNOWN_FAILURES: tuple[KnownFailure, ...] = (
         benchmark="tapas_large_finetuned_sqa_train_gen",
         framework=mode_lib.Framework.TORCHAX,
         device_kind=target_lib.DeviceKind.TPU,
-        run_modes=frozenset({common.RunMode.COMPILED}),
+        run_modes=frozenset({mode_lib.RunMode.COMPILED}),
         reason=(
             "int() on a traced num_segments in modeling_tapas.py"
             " _segment_reduce()"
@@ -340,7 +339,7 @@ KNOWN_FAILURES: tuple[KnownFailure, ...] = (
         benchmark="tiny_doc_qa_vision_encoder_decoder_forward_gen",
         framework=mode_lib.Framework.TORCHAX,
         device_kind=target_lib.DeviceKind.TPU,
-        run_modes=frozenset({common.RunMode.COMPILED}),
+        run_modes=frozenset({mode_lib.RunMode.COMPILED}),
         reason=(
             "XLA:TPU VMEM buffer coloring failure (Too many buffers are"
             " colored in the alternate memory)"
@@ -353,7 +352,7 @@ KNOWN_FAILURES: tuple[KnownFailure, ...] = (
         framework=mode_lib.Framework.TORCH,
         device_kind=target_lib.DeviceKind.TPU,
         run_modes=frozenset(
-            {common.RunMode.EAGER_DEFAULT, common.RunMode.EAGER_OPTIMIZED}
+            {mode_lib.RunMode.EAGER_DEFAULT, mode_lib.RunMode.EAGER_OPTIMIZED}
         ),
         reason="HBM OOM during the training warmup on v7_1x1x1",
     ),
@@ -362,9 +361,9 @@ KNOWN_FAILURES: tuple[KnownFailure, ...] = (
         framework=mode_lib.Framework.TORCH,
         device_kind=target_lib.DeviceKind.TPU,
         run_modes=frozenset({
-            common.RunMode.COMPILED,
-            common.RunMode.EAGER_DEFAULT,
-            common.RunMode.EAGER_OPTIMIZED,
+            mode_lib.RunMode.COMPILED,
+            mode_lib.RunMode.EAGER_DEFAULT,
+            mode_lib.RunMode.EAGER_OPTIMIZED,
         }),
         reason=(
             "config layerdrop randomly skips layers in training, so new graphs"
@@ -376,7 +375,7 @@ KNOWN_FAILURES: tuple[KnownFailure, ...] = (
         framework=mode_lib.Framework.TORCH,
         device_kind=target_lib.DeviceKind.TPU,
         run_modes=frozenset(
-            {common.RunMode.EAGER_DEFAULT, common.RunMode.EAGER_OPTIMIZED}
+            {mode_lib.RunMode.EAGER_DEFAULT, mode_lib.RunMode.EAGER_OPTIMIZED}
         ),
         reason="HBM OOM during the training warmup on v7_1x1x1",
     ),
@@ -387,7 +386,7 @@ KNOWN_FAILURES: tuple[KnownFailure, ...] = (
         framework=mode_lib.Framework.TORCH,
         device_kind=target_lib.DeviceKind.TPU,
         run_modes=frozenset(
-            {common.RunMode.EAGER_OPTIMIZED, common.RunMode.COMPILED}
+            {mode_lib.RunMode.EAGER_OPTIMIZED, mode_lib.RunMode.COMPILED}
         ),
         reason=(
             "XLA:TPU grouped_mm (ragged dot) fusion exceeds the scoped VMEM"
@@ -400,7 +399,7 @@ KNOWN_FAILURES: tuple[KnownFailure, ...] = (
         benchmark="gpt_oss_20b_decode",
         framework=mode_lib.Framework.TORCH,
         device_kind=target_lib.DeviceKind.TPU,
-        run_modes=frozenset({common.RunMode.EAGER_DEFAULT}),
+        run_modes=frozenset({mode_lib.RunMode.EAGER_DEFAULT}),
         reason=(
             "XLA:TPU grouped_mm (ragged dot) fusion exceeds the scoped VMEM"
             " limit on v7 (b/581657168, b/579516880)"
@@ -412,7 +411,7 @@ KNOWN_FAILURES: tuple[KnownFailure, ...] = (
         benchmark="synthetic_4096_params_training",
         framework=mode_lib.Framework.TORCH,
         device_kind=target_lib.DeviceKind.CUDA,
-        run_modes=frozenset({common.RunMode.COMPILED}),
+        run_modes=frozenset({mode_lib.RunMode.COMPILED}),
         reason=(
             "Inductor compilation of the training step exceeds the 900 s"
             " subprocess timeout on b200_1"
@@ -424,7 +423,7 @@ KNOWN_FAILURES: tuple[KnownFailure, ...] = (
         benchmark="qwen3_5_9b_forward_gen",
         framework=mode_lib.Framework.TORCH,
         device_kind=target_lib.DeviceKind.CUDA,
-        run_modes=frozenset({common.RunMode.COMPILED}),
+        run_modes=frozenset({mode_lib.RunMode.COMPILED}),
         reason=(
             "Inductor compilation of the forward step exceeds the 900 s"
             " subprocess timeout on b200_1"
@@ -443,7 +442,7 @@ KNOWN_FAILURES: tuple[KnownFailure, ...] = (
         # benchmark="qwen3_8_27b_4_layers_simple_fsdp_training",
         # framework=mode_lib.Framework.TORCH,
         # device_kind=target_lib.DeviceKind.CUDA,
-        # run_modes=frozenset({common.RunMode.COMPILED}),
+        # run_modes=frozenset({mode_lib.RunMode.COMPILED}),
         # reason="LLVM cannot select v2i16 [su]mul_lohi in a Triton kernel",
     # ),
     # # Inductor lowers part of the graph to its C++ CPU backend, and the
@@ -452,7 +451,7 @@ KNOWN_FAILURES: tuple[KnownFailure, ...] = (
         # benchmark="lahja_sa_ahmad_v1_forward_gen",
         # framework=mode_lib.Framework.TORCH,
         # device_kind=target_lib.DeviceKind.CUDA,
-        # run_modes=frozenset({common.RunMode.COMPILED}),
+        # run_modes=frozenset({mode_lib.RunMode.COMPILED}),
         # reason=(
             # "Inductor CPU codegen finds no working C++ compiler (g++) on b200_1"
         # ),
@@ -473,7 +472,7 @@ def get_known_failure_reason(
     *,
     framework: mode_lib.Framework,
     device_kind: target_lib.DeviceKind,
-    run_mode: common.RunMode,
+    run_mode: mode_lib.RunMode,
 ) -> str | None:
   """Returns the failure reason if the benchmark is known to fail, else None."""
   for failure in (*KNOWN_FAILURES, *LAYER_KNOWN_FAILURES):

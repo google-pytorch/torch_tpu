@@ -20,7 +20,7 @@ from absl.testing import absltest
 from absl.testing import parameterized
 from perflab import common
 from perflab import known_failures
-from perflab import mode as mode_lib
+from perflab import run_mode as mode_lib
 from perflab import target as target_lib
 from tests import seed_test_utils
 

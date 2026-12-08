@@ -18,10 +18,10 @@ Kept free of torch_tpu C++ dependencies so CPU-only users can reuse it.
 """
 
 from collections.abc import Mapping
-import functools
+from typing import Any
 import torch
+from perflab import descriptors
 from perflab import loss as loss_lib
-from perflab import step_lib
 from perflab.steps import common
 
 # Prefix that `torch.compile` adds to parameter names of the wrapped module.
@@ -33,22 +33,24 @@ class StandardTrainingStepper(common.BaseStepper):
 
   def __init__(
       self,
-      accum_steps: int = step_lib.DEFAULT_ACCUM_STEPS,
+      accum_steps: int = descriptors.DEFAULT_ACCUM_STEPS,
       compute_loss=loss_lib.real_loss,
   ):
     super().__init__()
     self._accum_steps = accum_steps
     self._compute_loss = compute_loss
     self._input_args = ()
-    self._input_kwargs = {}
+    self._input_kwargs: Mapping[str, Any] = {}
     self._optimizer = None
 
   def init_with_benchmark_args(
-      self, model, input_args, input_kwargs, optimizer, *args, **kwargs
+      self,
+      inputs: descriptors.ModelInputs,
+      optimizer: torch.optim.Optimizer | None = None,
   ) -> None:
-    super().init_with_benchmark_args(model, *args, **kwargs)
-    self._input_args = input_args
-    self._input_kwargs = input_kwargs
+    super().init_with_benchmark_args(inputs)
+    self._input_args = inputs.args
+    self._input_kwargs = inputs.kwargs
     self._optimizer = optimizer
 
   @staticmethod
@@ -86,9 +88,8 @@ class StandardTrainingStepper(common.BaseStepper):
         for name, param in self._model.named_parameters()
     }
 
-  def get_step_fn(self):
-    return functools.partial(
-        self._inner_stepper,
+  def run(self) -> Any:
+    return self._inner_stepper(
         self._accum_steps,
         self._compute_loss,
         self._model,

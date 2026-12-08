@@ -19,9 +19,9 @@ from typing import Any
 
 import torch
 from perflab import context as context_lib
+from perflab import descriptors
 from perflab import model_helpers
 from perflab import registry as registry_lib
-from perflab import step_lib
 from perflab import torch_device_ops
 from perflab import workload as workload_lib
 
@@ -64,11 +64,12 @@ def _load_hf_vlm(
       batch_size=batch_size,
       modify_config_hook=_modify_config_hook,
       keep_vision_inputs=True,
+      use_weights_cache=not ctx.fake_tensor_smoke,
   )
 
 
-@registry_lib.register_benchmark(
-    stepper=step_lib.StepperType.FORWARD,
+@registry_lib.benchmark(
+    step=descriptors.Forward(),
     presubmit=registry_lib.PresubmitPolicy.RUN,
     # The image alone takes 576 tokens.
     workload=registry_lib.scoped_workload(full=workload_lib.Workload(1, 1024)),
@@ -102,11 +103,11 @@ def llava_1_5_7b_forward(ctx: context_lib.Context):
       seq_len=workload.require_seq_len(),
       modify_config_hook=_modify_config_hook,
   )
-  return model, (), inputs
+  return descriptors.ModelInputs(model=model, kwargs=inputs)
 
 
-@registry_lib.register_benchmark(
-    stepper=step_lib.StepperType.FORWARD,
+@registry_lib.benchmark(
+    step=descriptors.Forward(),
     presubmit=registry_lib.PresubmitPolicy.CPU_SMOKE_ONLY,
     presubmit_reason=(
         "Llama 3.2 11B Vision uses too much memory to run on TPUs with"
@@ -131,4 +132,4 @@ def mllama_11b_forward(ctx: context_lib.Context):
       batch_size=batch_size,
       seq_len=seq_len,
   )
-  return model, (), inputs
+  return descriptors.ModelInputs(model=model, kwargs=inputs)

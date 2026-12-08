@@ -114,7 +114,7 @@ class DistributedMuseGlimmerBenchmarkTest(
       with self.assertRaisesRegex(
           target_lib.UnsupportedBenchmark, "not supported on platform"
       ):
-        muse_glimmer.muse_glimmer_30b_4_layers_simple_fsdp_training(ctx)
+        muse_glimmer.muse_glimmer_30b_4_layers_simple_fsdp_training.factory(ctx)
 
   def test_requires_initialized_process_group(self):
     ctx = context_lib.Context(
@@ -124,7 +124,7 @@ class DistributedMuseGlimmerBenchmarkTest(
     with self.assertRaisesRegex(
         target_lib.UnsupportedBenchmark, "initialized torch.distributed"
     ):
-      muse_glimmer.muse_glimmer_30b_4_layers_simple_fsdp_training(ctx)
+      muse_glimmer.muse_glimmer_30b_4_layers_simple_fsdp_training.factory(ctx)
 
   def test_cross_entropy_loss(self):
     logits = torch.randn(5, 7, dtype=torch.bfloat16)

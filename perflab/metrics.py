@@ -58,10 +58,14 @@ class PostWarmupRunResult:
       `post_warmup_hook()` in `perflab.measure`, when supported).
     post_warmup_run_session_xprof_url: The URL of the xprof session for the post
       warmup run.
-    average_post_warmup_device_time_seconds: The average device execution time.
+    average_post_warmup_device_time_seconds: The average device execution time
+      in seconds, or `None` when unavailable (`measure()` returns `None` when
+      absent; the default remains `-1.0` for legacy callers).
     num_post_warmup_steps: The number of timed post-warmup steps.
     pipelined_step_time_seconds: The time per step of the post-warmup steps
-      dispatched back to back, or -1.0 if they did not run.
+      dispatched back to back, or `None` when they did not run (`measure()`
+      returns `None` when absent; the default remains `-1.0` for legacy
+      callers).
     num_pipelined_steps: The number of pipelined post-warmup steps.
     throughput_step_time_seconds: The step time that the throughput, achieved
       TFLOP/s and MFU come from, or None if they are not reported (see
@@ -73,9 +77,9 @@ class PostWarmupRunResult:
   post_warmup_step_time_seconds: float = 0.0
   peak_device_memory_mb: float | None = None
   post_warmup_run_session_xprof_url: str | None = None
-  average_post_warmup_device_time_seconds: float = -1.0
+  average_post_warmup_device_time_seconds: float | None = -1.0
   num_post_warmup_steps: int = 0
-  pipelined_step_time_seconds: float = -1.0
+  pipelined_step_time_seconds: float | None = -1.0
   num_pipelined_steps: int = 0
   throughput_step_time_seconds: float | None = None
   diagnostics: dict[str, float] | None = None
@@ -97,11 +101,12 @@ class MetricsInterface(abc.ABC):
     raise NotImplementedError
 
 
-@dataclasses.dataclass
-class PerformanceMetrics(MetricsInterface):
+@dataclasses.dataclass(frozen=True)
+class PerformanceMetrics:
   """Result of a performance benchmark run.
 
   Attributes:
+    e2e_wall_time_seconds: The total wall time of the benchmark.
     num_warmup_steps: The number of warmup steps taken for the cache misses to
       stabilize
     first_step_time_seconds: The time taken for the first step.
@@ -117,7 +122,7 @@ class PerformanceMetrics(MetricsInterface):
       is complete (median across timed steps in `perflab.measure`).
     num_post_warmup_steps: The number of timed post-warmup steps measured.
     pipelined_step_time_seconds: The time per step of the post-warmup steps
-      dispatched back to back, without waiting for each step's result, or -1.0
+      dispatched back to back, without waiting for each step's result, or None
       if they did not run. It overlaps the host's dispatch of a step with the
       device's execution of the previous ones, as a training or serving loop
       does, so it measures throughput rather than the latency of one step. Only
@@ -137,7 +142,7 @@ class PerformanceMetrics(MetricsInterface):
     post_warmup_run_session_xprof_url: The URL of the xprof session for the post
       warmup run.
     average_post_warmup_device_time_seconds: The average device time of a
-      profiled post-warmup step, or -1.0 if it is unavailable (e.g. without
+      profiled post-warmup step, or None if it is unavailable (e.g. without
       xprof). An unavailable device time is not exported.
     peak_host_compilation_memory_mb: The peak host memory used by compilation in
       the process, or None if it was not measured. Only exported if measured.
@@ -154,23 +159,26 @@ class PerformanceMetrics(MetricsInterface):
       only in `PERFLAB_RESULT_JSON` records and excluded from `metric_map()`.
   """
 
+  e2e_wall_time_seconds: float = 0.0
   num_warmup_steps: int = 0
   first_step_time_seconds: float = 0.0
   warmup_overhead_seconds: float = 0.0
   post_warmup_step_time_seconds: float = 0.0
   num_post_warmup_steps: int = 0
-  pipelined_step_time_seconds: float = -1.0
+  pipelined_step_time_seconds: float | None = None
   num_pipelined_steps: int = 0
   throughput_step_time_seconds: float | None = None
   peak_device_memory_mb: float | None = None
   warmup_session_xprof_url: str | None = None
   post_warmup_run_session_xprof_url: str | None = None
-  average_post_warmup_device_time_seconds: float = -1.0
+  average_post_warmup_device_time_seconds: float | None = None
   peak_host_compilation_memory_mb: float | None = None
   model_flops_per_step: float | None = None
   peak_flops_per_second: float | None = None
   step_work: workload_lib.StepWork | None = None
-  diagnostics: dict[str, float] | None = None
+  # Kept default None instead of MappingProxyType({}) because mappingproxy is
+  # not picklable for worker IPC, and export.py omits empty/None diagnostics.
+  diagnostics: Mapping[str, float] | None = None
 
   def _throughput_metrics(self) -> Mapping[str, float]:
     """Returns the workload and the throughput from the wall and device times.
@@ -241,14 +249,21 @@ class PerformanceMetrics(MetricsInterface):
         ),
         "num_post_warmup_steps": float(self.num_post_warmup_steps),
     }
-    if self.average_post_warmup_device_time_seconds >= 0:
+    # Retain >= 0 and > 0 guards while legacy callers still pass -1.0 sentinels.
+    if (
+        self.average_post_warmup_device_time_seconds is not None
+        and self.average_post_warmup_device_time_seconds >= 0
+    ):
       res["average_post_warmup_device_time_seconds"] = (
           self.average_post_warmup_device_time_seconds
       )
       res["average_post_warmup_device_time_ms"] = _seconds_to_ms(
           self.average_post_warmup_device_time_seconds
       )
-    if self.pipelined_step_time_seconds > 0:
+    if (
+        self.pipelined_step_time_seconds is not None
+        and self.pipelined_step_time_seconds > 0
+    ):
       res["pipelined_step_time_seconds"] = self.pipelined_step_time_seconds
       res["pipelined_step_time_ms"] = _seconds_to_ms(
           self.pipelined_step_time_seconds
@@ -263,6 +278,11 @@ class PerformanceMetrics(MetricsInterface):
     res |= self._flops_metrics()
     res |= self._throughput_metrics()
     return res
+
+
+# Registered virtually because Python forbids inheriting a frozen dataclass from
+# the non-frozen MetricsInterface kept for legacy e2e/ and ops/ subclasses.
+MetricsInterface.register(PerformanceMetrics)
 
 
 @dataclasses.dataclass

@@ -12,23 +12,18 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Execution modes for each framework and target kind."""
+"""FakeTensorMode context for the CPU benchmark smoke test and FLOP counting."""
 
-from collections.abc import Callable, Iterator, Mapping, Sequence, Set
+from collections.abc import Iterator, Mapping, Sequence
 import contextlib
-import enum
-import functools
 import itertools
 import math
 from typing import Any
 
 import torch
 from torch._subclasses import fake_tensor
-from torch.jit import _builtins as jit_builtins
 from torch.utils import _pytree as pytree
-from perflab import common
-from perflab import flags as flags_lib
-from perflab import target as target_lib
+from perflab.symbolic import patches
 
 _aten = torch.ops.aten
 
@@ -112,149 +107,6 @@ _UNINITIALIZED_OUTPUT_OPS = frozenset({
 })
 
 
-class Framework(enum.Enum):
-  """Execution framework (torch vs. torchax).
-
-  This is not a runtime command-line flag. It is decided by which test binary
-  runs and passed in as that binary's module-level constant. It appears only in
-  the test execution matrix.
-  """
-
-  TORCH = "torch"
-  TORCHAX = "torchax"
-
-
-# TODO: b/534438865 - Move RunMode defn to harness/mode.py
-def modes_for(
-    framework: Framework | str,
-    device_kind: target_lib.DeviceKind | str,
-) -> Sequence[common.RunMode]:
-  """Execution modes for the given framework and device kind.
-
-  |          | torch                                            | torchax  |
-  |----------|--------------------------------------------------|----------|
-  | tpu      | eager_default, eager_optimized, compiled         | compiled |
-  | cuda     | eager_default, compiled                          |    N/A   |
-  | cpu      | eager_default                                    |    N/A   |
-
-  The debug mode eager_defer_never_and_launch_blocking never runs by default.
-
-  Args:
-    framework: The execution framework (Framework enum or string representation
-      such as "torch" or "torchax").
-    device_kind: The hardware device kind (DeviceKind enum or string
-      representation such as "tpu", "cuda", or "cpu").
-
-  Returns:
-    A list of supported RunMode instances for this framework and device kind.
-
-  Raises:
-    ValueError: If an unknown framework or device kind string is provided.
-  """
-  # The passed values can be strings. Explicitly coerce them into enums to
-  # catch invalid values.
-  framework = Framework(framework)
-  device_kind = target_lib.DeviceKind(device_kind)
-
-  if framework is Framework.TORCHAX:
-    # torchax runs compiled only on TPU.
-    if device_kind is not target_lib.DeviceKind.TPU:
-      raise ValueError("torchax only runs on TPU")
-    return [common.RunMode.COMPILED]
-  if device_kind is target_lib.DeviceKind.TPU:
-    return [
-        common.RunMode.EAGER_DEFAULT,
-        common.RunMode.EAGER_OPTIMIZED,
-        common.RunMode.COMPILED,
-    ]
-  if device_kind is target_lib.DeviceKind.CPU:
-    return [common.RunMode.EAGER_DEFAULT]
-  # torch on cuda.
-  return [
-      common.RunMode.EAGER_DEFAULT,
-      common.RunMode.COMPILED,
-  ]
-
-
-# The run modes that only TPUs and GPUs run. CPU targets, including the
-# FakeTensorMode CPU smoke test, run only `eager_default` (`modes_for`).
-_ACCELERATOR_ONLY_RUN_MODES = frozenset({
-    common.RunMode.EAGER_OPTIMIZED.value,
-    common.RunMode.COMPILED.value,
-})
-
-
-def smoke_skipped_run_modes(
-    skipped_run_modes: Set[str], *, fake_tensor_mode: bool
-) -> frozenset[str]:
-  """Returns the run modes that a benchmark skips in this run.
-
-  The FakeTensorMode CPU smoke test only builds a benchmark and takes a step,
-  in `eager_default`. So under `--fake_tensor_mode`, a benchmark that skips
-  `eager_default` but runs on accelerators in another mode does not skip
-  `eager_default`, and the smoke test checks it too.
-
-  Args:
-    skipped_run_modes: The run modes that the benchmark skips on accelerators.
-    fake_tensor_mode: Whether this run is the FakeTensorMode CPU smoke test.
-  """
-  skipped = frozenset(skipped_run_modes)
-  if fake_tensor_mode and _ACCELERATOR_ONLY_RUN_MODES - skipped:
-    return skipped - {common.RunMode.EAGER_DEFAULT.value}
-  return skipped
-
-
-@contextlib.contextmanager
-def run_mode_context(
-    run_mode: common.RunMode | str,
-    target: target_lib.Target,
-) -> Iterator[None]:
-  """Configures the execution environment for different run modes.
-
-  Args:
-    run_mode: The execution mode to configure the environment for.
-    target: The hardware target descriptor.
-
-  Yields:
-    None.
-
-  Raises:
-    ValueError: If an unexpected or unsupported run mode is provided.
-  """
-  # The passed values can be strings. Explicitly coerce them into enums to
-  # catch invalid values.
-  run_mode = common.RunMode(run_mode)
-  if target.device_kind is not target_lib.DeviceKind.TPU:
-    if target.device_kind is target_lib.DeviceKind.CUDA:
-      torch.set_float32_matmul_precision("high")
-    yield
-    return
-
-  from torch_tpu._internal import execution_mode  # pylint: disable=g-import-not-at-top
-
-  original_eager_mode = execution_mode.eager_mode
-  new_eager_mode = None
-
-  match run_mode:
-    case common.RunMode.EAGER_DEFAULT:
-      new_eager_mode = execution_mode.EagerMode.DEFER_NEVER
-    case common.RunMode.EAGER_OPTIMIZED:
-      new_eager_mode = execution_mode.EagerMode.DEFER_AND_FUSE
-    case common.RunMode.EAGER_DEFER_NEVER_AND_LAUNCH_BLOCKING:
-      new_eager_mode = execution_mode.EagerMode.DEFER_NEVER_AND_LAUNCH_BLOCKING
-    case common.RunMode.COMPILED:
-      pass  # Explicitly do nothing.
-
-  if new_eager_mode is not None:
-    execution_mode.eager_mode = new_eager_mode
-
-  try:
-    yield
-  finally:
-    # Revert back to the original execution mode.
-    execution_mode.eager_mode = original_eager_mode
-
-
 class _SmokeFakeTensorMode(fake_tensor.FakeTensorMode):
   """FakeTensorMode that keeps the values of small tensors for the smoke test.
 
@@ -288,10 +140,10 @@ class _SmokeFakeTensorMode(fake_tensor.FakeTensorMode):
       `fake_tensor_context` disables. This clears it instead. Other views of
       the same values keep their constants.
   *   When `allow_data_dependent_outputs` is enabled on the mode (opt-in via
-      `allow_data_dependent_fake_outputs()` for the duration of the active
-      `fake_tensor_context()` so other benchmarks still fail loudly), it returns
-      deterministic placeholders for scalar reads, `nonzero`, and boolean-mask
-      indexing on non-constant fake tensors.
+      `fake_tensor_context(allow_data_dependent_outputs=True)` so other
+      benchmarks still fail loudly), it returns deterministic placeholders for
+      scalar reads, `nonzero`, and boolean-mask indexing on non-constant fake
+      tensors.
   """
 
   allow_data_dependent_outputs: bool = False
@@ -567,45 +419,15 @@ def _outputs_fit_in_constants(
   )
 
 
-def _with_constant_data(
-    factory: Callable[..., torch.Tensor],
-) -> Callable[..., torch.Tensor]:
-  """Wraps `torch.tensor` or `torch.as_tensor` to read constants in its data.
-
-  These read the values of the tensors in a nested sequence, e.g. the 0-d
-  tensors of Qwen2.5-VL's `torch.tensor(mrope_position_deltas)`, without
-  dispatching, which fails for fake tensors even if they are constants. The
-  wrapper passes their constants instead.
-
-  Args:
-    factory: `torch.tensor` or `torch.as_tensor`.
-  """
-
-  @functools.wraps(factory)
-  def wrapper(data: Any, *args: Any, **kwargs: Any) -> torch.Tensor:
-    return factory(_with_constants(data), *args, **kwargs)
-
-  return wrapper
-
-
-def _with_constants(data: Any) -> Any:
-  """Returns `data` with its nested fake tensors replaced by their constants."""
-  if not isinstance(data, (list, tuple)):
-    return data
-  return [
-      x.constant
-      if isinstance(x, fake_tensor.FakeTensor) and x.constant is not None
-      else _with_constants(x)
-      for x in data
-  ]
-
-
 @contextlib.contextmanager
-def fake_tensor_context() -> Iterator[None]:
+def fake_tensor_context(
+    *, allow_data_dependent_outputs: bool = False
+) -> Iterator[None]:
   """Enters FakeTensorMode for the FakeTensorMode CPU smoke test.
 
-  Callers enter it only if `fake_tensor_smoke_enabled()`; `--fake_tensor_mode`
-  is validated at flag-parse time to be set only with BENCHMARK_PLATFORM=cpu.
+  Callers enter it when `ctx.fake_tensor_smoke` is enabled (or when counting
+  FLOPs on CPU); `--fake_tensor_mode` is validated at flag-parse time to be set
+  only with BENCHMARK_PLATFORM=cpu.
 
   While active, this disables FakeTensor memoization and the argument validation
   of `torch.distributions`, makes `torch.nn.init.trunc_normal_` a no-op and lets
@@ -613,99 +435,21 @@ def fake_tensor_context() -> Iterator[None]:
   private helpers, `torch.tensor` and `torch.as_tensor`), so it is not
   thread-safe.
 
+  Args:
+    allow_data_dependent_outputs: When True, returns deterministic placeholders
+      for scalar reads (`aten._local_scalar_dense.default`),
+      `aten.nonzero.default`, and boolean-mask `aten.index.Tensor` on
+      non-constant fake tensors for the duration of the context.
+
   Yields:
     None.
   """
   mode = _SmokeFakeTensorMode(allow_non_fake_inputs=True)
-  # `nn.Module._apply` (e.g. `model.to(dtype)`) always replaces FakeTensor
-  # parameters with `torch.utils.swap_tensors`, whatever the `torch.__future__`
-  # conversion flags, and `swap_tensors` refuses tensors that have weakrefs. The
-  # converter keeps weakrefs to every fake it makes: in its tensor memo (a
-  # WeakValueDictionary) and, for constants such as CLIP's
-  # `torch.tensor(2.6592)` logit scale, in its constant storage mapping.
-  # Dropping both and keeping fakes strongly instead lets the swap succeed. The
-  # cost, fine for a one-step smoke: a real tensor converted twice yields two
-  # unrelated fakes, converted fakes live as long as the mode, and an op that
-  # writes fake values to a constant leaves the constants of its other views
-  # stale (`_SmokeFakeTensorMode` clears the constant of the tensor written to).
-  # These patch converter internals; `test_converts_constant_parameters` in
-  # mode_test is the canary for upstream changes to them.
-  mode.fake_tensor_converter.set_tensor_memo = lambda t, v: None
-  mode.fake_tensor_converter.add_constant_storage_mapping = (
-      lambda *args, **kwargs: None
-  )
-  mode.fake_tensor_converter.meta_converter.tensor_memo = {}  # pyrefly: ignore[bad-assignment]
-
-  # `trunc_normal_` (e.g. in the HuggingFace ViT position embedding init)
-  # rejection-samples with data-dependent control flow (`.item()`,
-  # `mask.any()`), which FakeTensorMode cannot evaluate. The values do not
-  # matter for fake tensors. This patches the private helper that
-  # `trunc_normal_` calls rather than `trunc_normal_` itself, because modules
-  # such as transformers v5 bind `trunc_normal_` at import time, so patching the
-  # public name would miss them (e.g. v5 ViT). If upstream renames the helper,
-  # this fails loudly with an AttributeError.
-  orig_trunc_normal = torch.nn.init._no_grad_trunc_normal_  # pylint: disable=protected-access
-  torch.nn.init._no_grad_trunc_normal_ = (  # pylint: disable=protected-access
-      lambda tensor, *args, **kwargs: tensor
-  )
-  # FakeTensorMode keeps the values only of tensors with at most
-  # `CONSTANT_NUMEL_LIMIT` elements, by default 1. Raise it so that it also
-  # keeps them for e.g. the per-stage slices of the drop-path rates
-  # (`torch.linspace(0, drop_path_rate, sum(depths)).split(depths)`) and the
-  # values computed from the token IDs of the benchmark inputs.
-  orig_constant_numel_limit = fake_tensor.CONSTANT_NUMEL_LIMIT
-  fake_tensor.CONSTANT_NUMEL_LIMIT = _MAX_CONSTANT_NUMEL  # pyrefly: ignore[bad-assignment]
-  # `torch.distributions` checks the parameters of a distribution, e.g. the
-  # logits of the `Categorical` in the TAPAS cell selection loss, with
-  # data-dependent control flow, which FakeTensorMode cannot evaluate.
-  orig_validate_args = torch.distributions.Distribution._validate_args  # pylint: disable=protected-access
-  torch.distributions.Distribution.set_default_validate_args(False)
-  # `torch.tensor` and `torch.as_tensor` cannot read the constants of fake
-  # tensors in their data (see `_with_constant_data`), so patch them. A
-  # TorchFunctionMode would see every torch call, including those of
-  # FakeTensorMode itself, which made the smoke test about 15% slower (and
-  # Qwen2.5-VL about 8x slower). TorchScript compiles a call to a function only
-  # if it knows it as a builtin, e.g. in the `@torch.jit.script` helpers of
-  # DeBERTa v2, which transformers imports while it builds the model, so
-  # register the wrappers as the builtins of the originals.
-  orig_factories = (torch.tensor, torch.as_tensor)
-  wrappers = tuple(_with_constant_data(f) for f in orig_factories)
-  builtin_table = jit_builtins._get_builtin_table()  # pylint: disable=protected-access
-  for orig, wrapper in zip(orig_factories, wrappers):
-    builtin_table[id(wrapper)] = builtin_table[id(orig)]
-  torch.tensor, torch.as_tensor = wrappers  # pyrefly: ignore[bad-assignment]
-  try:
-    with mode:
-      yield
-  finally:
-    torch.tensor, torch.as_tensor = orig_factories
-    for wrapper in wrappers:
-      del builtin_table[id(wrapper)]
-    torch.distributions.Distribution.set_default_validate_args(
-        orig_validate_args
-    )
-    fake_tensor.CONSTANT_NUMEL_LIMIT = orig_constant_numel_limit
-    torch.nn.init._no_grad_trunc_normal_ = orig_trunc_normal  # pylint: disable=protected-access
-
-
-def allow_data_dependent_fake_outputs() -> None:
-  """Enables placeholders for data-dependent ops in the active smoke mode.
-
-  When called inside `fake_tensor_context()`, the active `_SmokeFakeTensorMode`
-  returns deterministic placeholders for scalar reads
-  (`aten._local_scalar_dense.default`), `aten.nonzero.default`, and
-  boolean-mask `aten.index.Tensor` on non-constant fake tensors until the
-  context exits. Outside `fake_tensor_context()`, this is a no-op.
-  """
-  mode = torch._guards.detect_fake_mode()  # pylint: disable=protected-access
-  if isinstance(mode, _SmokeFakeTensorMode):
-    mode.allow_data_dependent_outputs = True
-
-
-def fake_tensor_smoke_enabled() -> bool:
-  """Returns whether this run is the FakeTensorMode CPU smoke test.
-
-  That is, whether `--fake_tensor_mode` is set; flag parsing fails unless it is
-  set with BENCHMARK_PLATFORM=cpu.
-  """
-  return flags_lib.FAKE_TENSOR_MODE.value
+  mode.allow_data_dependent_outputs = allow_data_dependent_outputs
+  with (
+      patches.smoke_fake_tensor_patches(
+          mode, max_constant_numel=_MAX_CONSTANT_NUMEL
+      ),
+      mode,
+  ):
+    yield
