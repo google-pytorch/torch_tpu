@@ -38,8 +38,15 @@ absl::StatusOr<mlir::MlirOp> BuildDotShlo(
       &lhs.getContext(), {precision, precision});
   auto dot_dimension_numbers =
       mlir::stablehlo::getDefaultDotDimensionNumbers(lhs.getValue());
-  auto dot_result = mlir::stablehlo::DotGeneral(lhs, rhs, dot_dimension_numbers,
-                                                precision_config);
+  // Pass an explicit 0D result type: StableHLO's inferDotGeneralOp propagates
+  // the operands' #stablehlo.bounds encoding onto the 0D result, which fails
+  // the RankedTensorType bounds-length-vs-rank assertion.
+  // TODO(b/594457045): Drop the explicit result type once StableHLO's
+  // inferDotGeneralOp drops #stablehlo.bounds on 0D scalar results.
+  const mlir::RankedTensorType result_type =
+      mlir::RankedTensorType::get({}, GetTensorTypeOrDie(lhs).getElementType());
+  mlir::MlirOp dot_result = mlir::stablehlo::DotGeneral(
+      result_type, lhs, rhs, dot_dimension_numbers, precision_config);
   if (is_any_i64) {
     return mlir::stablehlo::ConvertElementType(dot_result,
                                                lhs_type.getElementType());

@@ -585,9 +585,6 @@ DYNAMISM_DENY_LISTS: DenyList = {
         "bincount": {EAGER},
         # chlo.ScanOp fails MLIR function inlining.
         "cumprod": ALL_MODES,
-        # Fails the getDotResultType assertion on bounded 1D operands. Aborts
-        # the test process in builds with MLIR assertions enabled.
-        "dot": ALL_MODES,
         # embedding_renorm_ validates static shapes via ValidateStaticShape and
         # raises RuntimeError on bounded dynamic inputs.
         "embedding_renorm_": {EAGER, COMPILE},
@@ -791,12 +788,6 @@ DYNAMISM_DENY_LISTS: DenyList = {
         # device_buffer.cc.
         "fill": {COMPILE_GRAD},  # backward emits zeros_like
         "isinf": {COMPILE},
-    },
-    # These fail an MLIR RankedTensorType invariant check, which aborts the test
-    # process in builds with MLIR assertions enabled (not in -c opt).
-    "untriaged: MLIR assertion failure (bounds length vs rank)": {
-        "matmul": ALL_MODES,
-        "vdot": ALL_MODES,
     },
     "untriaged: materialization failure (negative dimension size)": {
         # Aborts the test process.
