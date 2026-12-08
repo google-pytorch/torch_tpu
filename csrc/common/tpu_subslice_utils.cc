@@ -163,7 +163,7 @@ CompileAndLoadMaybeSubslice(xla::PjRtClient& client,
   }
   options.executable_build_options.set_device_assignment(
       subslice->device_assignment);
-  TT_ASSIGN_OR_RETURN(const std::unique_ptr<xla::PjRtExecutable> executable,
+  TT_ASSIGN_OR_RETURN(const xla::PjRtExecutableRef executable,
                       xla::PjRtCompile(std::move(options), std::move(module),
                                        *subslice->topology, &client));
   // PjRtCApiClient::Load() drops LoadOptions, so load via serialization, which
