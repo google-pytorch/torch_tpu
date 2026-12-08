@@ -52,10 +52,10 @@ class DistributedLlamaBenchmarkTest(seed_test_utils.RepeatableTest):
           target=target_lib.make_target(platform),
           run_scope=context_lib.RunScope.PRESUBMIT,
       )
-      model, inputs, kwargs = llama.meta_llama_8b_forward(ctx)
-      self.assertEqual(model, "model")
-      self.assertEqual(inputs, ("x",))
-      self.assertEqual(kwargs, {})
+      result = llama.meta_llama_8b_forward(ctx)
+      self.assertEqual(result.model, "model")
+      self.assertEqual(result.args, ("x",))
+      self.assertEqual(result.kwargs, {})
     self.assertEqual(mock_load.call_count, 4)
 
   def test_meta_llama_8b_rejects_single_device_platforms(self):

@@ -38,6 +38,8 @@ py_library(
     srcs = ["common.py"],
     type_checking = True,
     deps = [
+        "//perflab:compile",
+        "//perflab:descriptors",
         "//perflab:target",
     ],
 )
@@ -49,6 +51,7 @@ py_library(
     type_checking = True,
     deps = [
         ":common",
+        "//perflab:descriptors",
         "//perflab:step_lib",
         "//perflab:target",
         "//shims/torch:pytorch",
@@ -63,8 +66,8 @@ py_library(
     type_checking = True,
     deps = [
         ":common",
+        "//perflab:descriptors",
         "//perflab:loss",
-        "//perflab:step_lib",
         "//shims/torch:pytorch",
     ],
 )
@@ -81,6 +84,7 @@ torch_tpu_py_library(
         ":common",
         ":decode",  # build_cleaner: keep
         ":standard_train",
+        "//perflab:descriptors",
         "//perflab:loss",
         "//perflab:single_trace_trainer_adapter",
         "//perflab:step_lib",

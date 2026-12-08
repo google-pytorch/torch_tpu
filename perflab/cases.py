@@ -26,26 +26,26 @@ from absl import flags
 from absl import logging
 from absl.testing import absltest
 from perflab import batch_sweep_benchmarks
-from perflab import common
 from perflab import context as context_lib
+from perflab import descriptors
 from perflab import flags as flags_lib
 from perflab import known_failures
 from perflab import mode as mode_lib
 from perflab import registry as registry_lib
-from perflab import step_lib
+from perflab import run_mode as run_mode_lib
 from perflab import target as target_lib
 
 # The benchmark and run mode of a case, and the batch size of a batch sweep
 # case.
 CaseParams = (
-    tuple[registry_lib.BenchmarkSpec, common.RunMode]
-    | tuple[registry_lib.BenchmarkSpec, common.RunMode, int]
+    tuple[registry_lib.BenchmarkSpec, run_mode_lib.RunMode]
+    | tuple[registry_lib.BenchmarkSpec, run_mode_lib.RunMode, int]
 )
 # A case as `get_cases` and `get_batch_sweep_cases` yield it: its name, then its
 # `CaseParams`.
 Case = (
-    tuple[str, registry_lib.BenchmarkSpec, common.RunMode]
-    | tuple[str, registry_lib.BenchmarkSpec, common.RunMode, int]
+    tuple[str, registry_lib.BenchmarkSpec, run_mode_lib.RunMode]
+    | tuple[str, registry_lib.BenchmarkSpec, run_mode_lib.RunMode, int]
 )
 
 _MAX_ABSLTEST_SEED = 4294967295
@@ -99,14 +99,14 @@ def case_params(
 
 def unpack_case_params(
     params: CaseParams,
-) -> tuple[registry_lib.BenchmarkSpec, common.RunMode, int | None]:
+) -> tuple[registry_lib.BenchmarkSpec, run_mode_lib.RunMode, int | None]:
   """Returns the benchmark, run mode and batch sweep batch size of a case."""
   spec, mode, *rest = params
   return spec, mode, (rest[0] if rest else None)
 
 
 def batch_sweep_case_name(
-    spec_name: str, batch_size: int, mode: common.RunMode
+    spec_name: str, batch_size: int, mode: run_mode_lib.RunMode
 ) -> str:
   """Returns the name of a batch sweep case, e.g. `gemma_2_2b_forward_bs16_compiled`.
 
@@ -372,7 +372,7 @@ def get_cases(
     framework: mode_lib.Framework,
     *,
     order_seed: str | None = None,
-) -> Iterator[tuple[str, registry_lib.BenchmarkSpec, common.RunMode]]:
+) -> Iterator[tuple[str, registry_lib.BenchmarkSpec, run_mode_lib.RunMode]]:
   """One case per (benchmark, applicable mode).
 
   The mode matrix is resolved here, at collection, so generated cases match the
@@ -467,7 +467,7 @@ def get_batch_sweep_skip_reason(
     return (
         f"Benchmark {spec.name} is not batch swept: {spec.batch_sweep.reason}"
     )
-  if spec.stepper is step_lib.StepperType.DECODER_ONLY_DECODE:
+  if isinstance(spec.step, descriptors.Decode):
     return f"Benchmark {spec.name} is not batch swept: decode is not swept yet"
   return None
 
@@ -516,9 +516,11 @@ def get_batch_sweep_cases(
     framework: mode_lib.Framework,
     *,
     batch_sizes: Sequence[int] | None = None,
-    run_modes: Collection[common.RunMode] | None = None,
+    run_modes: Collection[run_mode_lib.RunMode] | None = None,
     order_seed: str | None = None,
-) -> Iterator[tuple[str, registry_lib.BenchmarkSpec, common.RunMode, int]]:
+) -> Iterator[
+    tuple[str, registry_lib.BenchmarkSpec, run_mode_lib.RunMode, int]
+]:
   """The cases that `--batch_sweep` adds to those of `get_cases`.
 
   One case per benchmark that the sweep measures (see
@@ -642,7 +644,7 @@ def get_presubmit_skip_reason(
 
 def get_skip_reason(
     spec: registry_lib.BenchmarkSpec,
-    mode: common.RunMode,
+    mode: run_mode_lib.RunMode,
     *,
     framework: mode_lib.Framework,
     device_kind: target_lib.DeviceKind,

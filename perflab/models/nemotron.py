@@ -18,9 +18,9 @@ from typing import Any
 
 import torch
 from perflab import context as context_lib
+from perflab import descriptors
 from perflab import model_helpers
 from perflab import registry as registry_lib
-from perflab import step_lib
 from perflab import torch_device_ops
 from perflab import workload as workload_lib
 
@@ -57,7 +57,7 @@ def _load_hf_nemotron(
 
 
 @registry_lib.register_benchmark(
-    stepper=step_lib.StepperType.FORWARD,
+    step=descriptors.Forward(),
     presubmit=registry_lib.PresubmitPolicy.SKIP,
     presubmit_reason=(
         "Nemotron-3-Nano-30B uses too much memory to run on TPUs with smaller"
@@ -76,11 +76,11 @@ def nemotron_3_nano_30b_6_layers_forward(ctx: context_lib.Context):
       batch_size=workload.batch_size,
       num_layers=6,
   )
-  return model, (), inputs
+  return descriptors.ModelInputs(model=model, kwargs=inputs)
 
 
 @registry_lib.register_benchmark(
-    stepper=step_lib.StepperType.DECODER_ONLY_DECODE,
+    step=descriptors.Decode(),
     presubmit=registry_lib.PresubmitPolicy.SKIP,
     presubmit_reason=(
         "Nemotron-3-Nano-30B uses too much memory to run on TPUs with smaller"
@@ -99,4 +99,4 @@ def nemotron_3_nano_30b_6_layers_decode(ctx: context_lib.Context):
       batch_size=workload.batch_size,
       num_layers=6,
   )
-  return model, (), inputs
+  return descriptors.ModelInputs(model=model, kwargs=inputs)

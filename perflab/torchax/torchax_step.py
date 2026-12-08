@@ -23,6 +23,7 @@ import optax
 import torch
 from perflab import compile as compile_lib
 from perflab import context as context_lib
+from perflab import descriptors
 from perflab import registry as registry_lib
 from perflab import step_lib
 from perflab.torchax import optimizer as optimizer_lib
@@ -264,12 +265,49 @@ class _TorchaxFactoryContext:
     return getattr(self._orig_ctx, name)
 
 
+def build_model_inputs(
+    spec: registry_lib.BenchmarkSpec, ctx: context_lib.Context
+) -> descriptors.ModelInputs:
+  """Runs `spec.factory` on CPU with TorchAx globally disabled.
+
+  Benchmark factories build their models and sample inputs with standard
+  PyTorch on CPU (via `_TorchaxFactoryContext`, which overrides
+  `device_kind.value` to `"cpu"` while preserving equality with the original
+  `DeviceKind`), and `_init_model_and_inputs()` moves them to `"jax"`
+  afterward.
+
+  `torchax.enable_globally()` is already active before `build_model_inputs()`
+  runs. If TorchAx's `XLAFunctionMode` and `XLADispatchMode` remain on
+  PyTorch's mode stacks while `spec.factory` runs, legacy tensor constructors
+  such as `torch.Tensor(size)` (used by Wav2Vec2, HuBERT, and Wav2Vec2-BERT to
+  initialize `masked_spec_embed`) bypass `TENSOR_CONSTRUCTORS` in
+  `XLAFunctionMode` and hit `XLADispatchMode` on `aten::empty.memory_format`.
+  That makes `torch.Tensor.__new__` return a `torchax.tensor.Tensor`, and
+  Python then invokes `Tensor.__init__(size)`, failing with
+  `TypeError: Tensor.__init__() missing 1 required positional argument: 'env'`.
+
+  We call `torchax.disable_globally()` / `torchax.enable_globally()` directly
+  instead of `with torchax.disable_temporarily():` because
+  `disable_temporarily()` only acts when `default_env().enabled` is `True`,
+  and every internal `with self:` block inside TorchAx (such as in
+  `Environment.dispatch()` and `Environment._move_one_value()`) resets
+  `enabled` to `False` on exit even though the modes pushed by
+  `torchax.enable_globally()` are still active on the mode stacks.
+  """
+  factory_ctx = _TorchaxFactoryContext(ctx)
+  torchax.disable_globally()
+  try:
+    return spec.factory(factory_ctx)
+  finally:
+    torchax.enable_globally()
+
+
 class _BaseTorchaxStepper:
   """Base class for TorchAx steppers."""
 
   # Pipelined torchax steps are not timed yet, so the torchax throughput still
   # comes from the synchronized steps.
-  supports_pipelined_steps = False
+  supports_pipelining = False
 
   def __init__(self):
     self._weights = None
@@ -281,43 +319,6 @@ class _BaseTorchaxStepper:
         [tuple[torch.Tensor, ...]], tuple[Any, Any]
     ] = lambda _: ((), {})
     self._runnable_step: Any = None
-
-  def _call_factory(
-      self, spec: registry_lib.BenchmarkSpec, ctx: context_lib.Context
-  ) -> Any:
-    """Runs `spec.factory` on CPU with TorchAX globally disabled.
-
-    Benchmark factories build their models and sample inputs with standard
-    PyTorch on CPU (via `_TorchaxFactoryContext`, which overrides
-    `device_kind.value` to `"cpu"`), and `_init_model_and_inputs()` moves them
-    to `"jax"` afterward.
-
-    `torchax.enable_globally()` is already active when
-    `init_with_benchmark_args`
-    is called. If TorchAX's `XLAFunctionMode` and `XLADispatchMode` remain on
-    PyTorch's mode stacks while `spec.factory` runs, legacy tensor constructors
-    such as `torch.Tensor(size)` (used by Wav2Vec2, HuBERT, and Wav2Vec2-BERT to
-    initialize `masked_spec_embed`) bypass `TENSOR_CONSTRUCTORS` in
-    `XLAFunctionMode` and hit `XLADispatchMode` on `aten::empty.memory_format`.
-    That makes `torch.Tensor.__new__` return a `torchax.tensor.Tensor`, and
-    Python then invokes `Tensor.__init__(size)`, failing with
-    `TypeError: Tensor.__init__() missing 1 required positional argument:
-    'env'`.
-
-    We call `torchax.disable_globally()` / `torchax.enable_globally()` directly
-    instead of `with torchax.disable_temporarily():` because
-    `disable_temporarily()` only acts when `default_env().enabled` is `True`,
-    and every internal `with self:` block inside TorchAX (such as in
-    `Environment.dispatch()` and `Environment._move_one_value()`) resets
-    `enabled` to `False` on exit even though the modes pushed by
-    `torchax.enable_globally()` are still active on the mode stacks.
-    """
-    factory_ctx = _TorchaxFactoryContext(ctx)
-    torchax.disable_globally()
-    try:
-      return spec.factory(factory_ctx)
-    finally:
-      torchax.enable_globally()
 
   def _init_model_and_inputs(
       self, model: torch.nn.Module, input_args: Any, input_kwargs: Any
@@ -344,30 +345,23 @@ class _BaseTorchaxStepper:
     })
     return model_jittable
 
-  def pre_warmup_init(self) -> None:
+  def prepare(self) -> None:
     pass
 
-  def post_warmup_hook(self) -> None:
+  def materialize(self) -> None:
+    pass
+
+  def reset(self) -> None:
     pass
 
 
 class TorchaxForwardStepper(_BaseTorchaxStepper):
   """Wraps a benchmark forward-only model and inputs into a TorchAx / JAX functional step."""
 
-  def init_with_benchmark_args(
-      self,
-      spec: registry_lib.BenchmarkSpec,
-      ctx: context_lib.Context,
-      *args: Any,
-      **kwargs: Any,
-  ) -> None:
-    """Initializes the stepper by invoking the model factory with spec and ctx."""
-    del args, kwargs  # unused in torchax forward stepper wrapper
-
-    model, input_args, input_kwargs = self._call_factory(spec, ctx)
-
+  def init_with_benchmark_args(self, inputs: descriptors.ModelInputs) -> None:
+    """Initializes the stepper from `ModelInputs`."""
     model_jittable = self._init_model_and_inputs(
-        model, input_args, input_kwargs
+        inputs.model, inputs.args, inputs.kwargs
     )
 
     def step_fn(weights, buffers, input_tensors):
@@ -383,51 +377,57 @@ class TorchaxForwardStepper(_BaseTorchaxStepper):
       self,
       compile_config: compile_lib.CompileConfig,
       target: Any = None,
+      compile_fn: Any = None,
   ):
-    del target  # unused in torchax compilation
+    del target, compile_fn  # unused in torchax compilation
     if compile_config.scope != compile_lib.Scope.STEP:
       raise ValueError(
           "TorchAx stepper wrapper only supports Step scope compilation."
       )
     self._runnable_step = torchax.interop.jax_jit(self._runnable_step)
 
-  def get_step_fn(self) -> step_lib.StepFn:
+  def run(self) -> Any:
     assert self._runnable_step is not None
-
-    def step_call():
-      out = self._runnable_step(
-          self._weights, self._buffers, self._input_tensors
-      )
-      return out
-
-    return step_call
+    return self._runnable_step(
+        self._weights, self._buffers, self._input_tensors
+    )
 
 
 class TorchaxBackwardStepper(_BaseTorchaxStepper):
   """Wraps a benchmark model and optimizer into a TorchAx / JAX backward/training step."""
 
-  def __init__(self, compute_loss: Callable[..., torch.Tensor] | None = None):
+  def __init__(
+      self,
+      optimizer: descriptors.AdamW | None = descriptors.AdamW(),
+      loss: descriptors.LossFn | None = None,
+  ):
+    """Initializes the instance.
+
+    Args:
+      optimizer: Optimizer descriptor used to construct the Optax optimizer.
+      loss: Optional loss descriptor; when `None`, falls back to
+        `_default_loss_fn`.
+
+    Raises:
+      ValueError: If `optimizer` is `None` (gradient-only runs without an
+        optimizer are not supported by `TorchaxBackwardStepper`).
+    """
     super().__init__()
+    if optimizer is None:
+      raise ValueError(  # RAW_RAISE_OK=benchmark
+          "TorchAx stepper wrapper requires an optimizer descriptor."
+      )
+    self._optimizer = optimizer
     self._opt_state = None
     self._optax_optimizer = None
-    self._compute_loss = compute_loss
+    self._loss = loss
 
-  def init_with_benchmark_args(
-      self,
-      spec: registry_lib.BenchmarkSpec,
-      ctx: context_lib.Context,
-      *args: Any,
-      **kwargs: Any,
-  ) -> None:
-    """Initializes the stepper by invoking the model factory with spec and ctx."""
-    del args, kwargs  # unused in torchax backward stepper wrapper
-
-    model, input_args, input_kwargs, optimizer = self._call_factory(spec, ctx)
-
+  def init_with_benchmark_args(self, inputs: descriptors.ModelInputs) -> None:
+    """Initializes the stepper from `ModelInputs`."""
     model_jittable = self._init_model_and_inputs(
-        model, input_args, input_kwargs
+        inputs.model, inputs.args, inputs.kwargs
     )
-    self._optax_optimizer = optimizer_lib.get_optax_optimizer(optimizer)
+    self._optax_optimizer = optimizer_lib.get_optax_optimizer(self._optimizer)
     self._opt_state = torchax.interop.call_jax(
         self._optax_optimizer.init, self._weights
     )
@@ -442,7 +442,7 @@ class TorchaxBackwardStepper(_BaseTorchaxStepper):
           opt_state,
           step_args,
           step_kwargs,
-          compute_loss=self._compute_loss,
+          compute_loss=self._loss,
       )
 
     self._runnable_step = step_fn
@@ -451,8 +451,9 @@ class TorchaxBackwardStepper(_BaseTorchaxStepper):
       self,
       compile_config: compile_lib.CompileConfig,
       target: Any = None,
+      compile_fn: Any = None,
   ):
-    del target  # unused in torchax compilation
+    del target, compile_fn  # unused in torchax compilation
     if compile_config.scope != compile_lib.Scope.STEP:
       raise ValueError(
           "TorchAx stepper wrapper only supports Step scope compilation."
@@ -463,38 +464,36 @@ class TorchaxBackwardStepper(_BaseTorchaxStepper):
         self._runnable_step, kwargs_for_jax_jit={"donate_argnums": (0, 2)}
     )
 
-  def get_step_fn(self) -> step_lib.StepFn:
+  def run(self) -> Any:
     assert self._runnable_step is not None
-
-    def step_call():
-      loss, self._weights, self._opt_state = self._runnable_step(
-          self._weights,
-          self._buffers,
-          self._opt_state,
-          self._input_tensors,
-      )
-      return (loss, self._weights, self._opt_state)
-
-    return step_call
+    loss, self._weights, self._opt_state = self._runnable_step(
+        self._weights,
+        self._buffers,
+        self._opt_state,
+        self._input_tensors,
+    )
+    return (loss, self._weights, self._opt_state)
 
 
-def forward() -> step_lib.Stepper:
+def forward() -> TorchaxForwardStepper:
   """Forward only stepper for TorchAx."""
   return TorchaxForwardStepper()
 
 
 def training(
-    accum_steps: int = 1,
-    compute_loss: Callable[..., torch.Tensor] | None = None,
-) -> step_lib.Stepper:
+    optimizer: descriptors.AdamW | None = descriptors.AdamW(),
+    loss: descriptors.LossFn | None = None,
+    accum_steps: int = descriptors.DEFAULT_ACCUM_STEPS,
+) -> TorchaxBackwardStepper:
   """Training stepper for TorchAx.
 
   Args:
+    optimizer: Math-only optimizer descriptor.
+    loss: Optional `loss(model, input_args, input_kwargs)` that returns a scalar
+      loss tensor, as in the TorchTPU training steppers. If `None`, the loss is
+      derived from the model output by `_default_loss_fn`.
     accum_steps: The number of micro-batches per optimizer step. Only 1 is
       supported.
-    compute_loss: Optional `compute_loss(model, input_args, input_kwargs)` that
-      returns a scalar loss tensor, as in the TorchTPU training steppers. If
-      `None`, the loss is derived from the model output by `_default_loss_fn`.
 
   Returns:
     A `TorchaxBackwardStepper`.
@@ -503,7 +502,7 @@ def training(
     raise ValueError(
         "TorchAx stepper wrapper does not support accumulation steps."
     )
-  return TorchaxBackwardStepper(compute_loss=compute_loss)
+  return TorchaxBackwardStepper(optimizer=optimizer, loss=loss)
 
 
 TORCHAX_STEPPERS: dict[step_lib.StepperType, Any] = {
@@ -512,17 +511,28 @@ TORCHAX_STEPPERS: dict[step_lib.StepperType, Any] = {
 }
 
 
-def resolve_torchax_stepper(
-    name: step_lib.StepperType,
-    **kwargs: Any,
-) -> step_lib.Stepper:
-  """Build the TorchAx stepper with the provided kwargs.
+def resolve_torchax_stepper(step: descriptors.StepKind) -> Any:
+  """Builds the TorchAx stepper matching `step`.
 
   Args:
-    name: The StepperType (e.g. StepperType.FORWARD, StepperType.TRAINING).
-    **kwargs: Stepper kwargs passed to the factory.
+    step: Typed step descriptor (`Forward` or `Training`).
 
   Returns:
-    An uninitialized instance conforming to the step_lib.Stepper protocol.
+    An uninitialized TorchAx stepper conforming to `step_lib.Step`.
+
+  Raises:
+    ValueError: If `step` is not supported by TorchAx.
   """
-  return TORCHAX_STEPPERS[name](**kwargs)
+  match step:
+    case descriptors.Forward():
+      return TORCHAX_STEPPERS[step_lib.StepperType.FORWARD]()
+    case descriptors.Training():
+      return TORCHAX_STEPPERS[step_lib.StepperType.TRAINING](
+          optimizer=step.optimizer,
+          loss=step.loss,
+          accum_steps=step.accum_steps,
+      )
+    case _:
+      raise ValueError(  # RAW_RAISE_OK=benchmark
+          f"TorchAx stepper wrapper does not support step descriptor: {step!r}"
+      )

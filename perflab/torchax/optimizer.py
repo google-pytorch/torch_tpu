@@ -12,77 +12,35 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Optimizer mapping and utilities for TorchAX."""
-
-from collections.abc import Callable
+"""Optax optimizer construction for perflab optimizer descriptors."""
 
 import optax
-import torch
-
-
-def _convert_adam(
-    torch_optimizer: torch.optim.Optimizer,
-) -> optax.GradientTransformation:
-  """Converts torch.optim.Adam to optax.adam."""
-  param_group = torch_optimizer.param_groups[0]
-  lr = param_group.get("lr", 0.001)
-  betas = param_group.get("betas", (0.9, 0.999))
-  eps = param_group.get("eps", 1e-8)
-  return optax.adam(
-      learning_rate=lr,
-      b1=betas[0],
-      b2=betas[1],
-      eps=eps,
-  )
-
-
-def _convert_adamw(
-    torch_optimizer: torch.optim.Optimizer,
-) -> optax.GradientTransformation:
-  """Converts torch.optim.AdamW to optax.adamw."""
-  param_group = torch_optimizer.param_groups[0]
-  lr = param_group.get("lr", 0.001)
-  betas = param_group.get("betas", (0.9, 0.999))
-  eps = param_group.get("eps", 1e-8)
-  weight_decay = param_group.get("weight_decay", 0.01)
-  return optax.adamw(
-      learning_rate=lr,
-      b1=betas[0],
-      b2=betas[1],
-      eps=eps,
-      weight_decay=weight_decay,
-  )
-
-
-_OPTIMIZER_CONVERTERS: dict[
-    type[torch.optim.Optimizer],
-    Callable[[torch.optim.Optimizer], optax.GradientTransformation],
-] = {
-    torch.optim.Adam: _convert_adam,
-    torch.optim.AdamW: _convert_adamw,
-}
+from perflab import descriptors
 
 
 def get_optax_optimizer(
-    torch_optimizer: torch.optim.Optimizer,
+    optimizer: descriptors.AdamW,
 ) -> optax.GradientTransformation:
-  """Initializes an Optax optimizer based on the PyTorch optimizer class.
+  """Builds an Optax optimizer from a math-only optimizer descriptor.
 
   Args:
-    torch_optimizer: The PyTorch optimizer instance from the benchmark factory.
+    optimizer: Optimizer descriptor attached to a `Training` step.
 
   Returns:
-    An equivalent Optax GradientTransformation.
+    The corresponding Optax `GradientTransformation`.
 
   Raises:
-    ValueError: If torch_optimizer is an unsupported optimizer class.
+    TypeError: If `optimizer` is not a supported optimizer descriptor.
   """
-  converter = _OPTIMIZER_CONVERTERS.get(type(torch_optimizer))
-  if converter is None:
-    supported_names = [c.__name__ for c in _OPTIMIZER_CONVERTERS]
-    raise ValueError(
-        f"Unsupported torch optimizer class: {type(torch_optimizer).__name__}."
-        f" Supported optimizers are: {supported_names}."
+  if not isinstance(optimizer, descriptors.AdamW):
+    raise TypeError(  # RAW_RAISE_OK=benchmark
+        f"Unsupported optimizer descriptor: {type(optimizer).__name__}."
+        " Expected AdamW."
     )
-
-  return converter(torch_optimizer)
+  return optax.adamw(
+      learning_rate=optimizer.lr,
+      b1=optimizer.betas[0],
+      b2=optimizer.betas[1],
+      eps=optimizer.eps,
+      weight_decay=optimizer.weight_decay,
+  )

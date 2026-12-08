@@ -18,9 +18,9 @@ from typing import Any
 
 import torch
 from perflab import context as context_lib
+from perflab import descriptors
 from perflab import model_helpers
 from perflab import registry as registry_lib
-from perflab import step_lib
 from perflab import torch_device_ops
 from perflab import workload as workload_lib
 
@@ -89,7 +89,7 @@ def _load_hf_whisper(
 
 
 @registry_lib.register_benchmark(
-    stepper=step_lib.StepperType.FORWARD,
+    step=descriptors.Forward(),
     presubmit=registry_lib.PresubmitPolicy.RUN,
     workload=registry_lib.scoped_workload(
         full=workload_lib.Workload(16, 448),
@@ -114,11 +114,11 @@ def whisper_large_v3_forward(ctx: context_lib.Context):
       seq_len=seq_len,
       num_layers=num_layers,
   )
-  return model, (), inputs
+  return descriptors.ModelInputs(model=model, kwargs=inputs)
 
 
 @registry_lib.register_benchmark(
-    stepper=step_lib.StepperType.FORWARD,
+    step=descriptors.Forward(),
     presubmit=registry_lib.PresubmitPolicy.RUN,
     workload=registry_lib.scoped_workload(
         full=workload_lib.Workload(16, 448),
@@ -138,4 +138,4 @@ def whisper_base_forward(ctx: context_lib.Context):
       batch_size=batch_size,
       seq_len=seq_len,
   )
-  return model, (), inputs
+  return descriptors.ModelInputs(model=model, kwargs=inputs)

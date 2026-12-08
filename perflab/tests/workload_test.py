@@ -17,14 +17,12 @@
 from absl.testing import absltest
 from absl.testing import parameterized
 import torch
+from perflab import descriptors
 from perflab import metrics as metrics_lib
-from perflab import step_lib
 from perflab import workload as workload_lib
 from tests import seed_test_utils
 
-_FORWARD = step_lib.StepperType.FORWARD
-_TRAINING = step_lib.StepperType.TRAINING
-_DECODE = step_lib.StepperType.DECODER_ONLY_DECODE
+_FORWARD = descriptors.Forward()
 
 
 class WorkloadTest(seed_test_utils.RepeatableTest):
@@ -56,7 +54,7 @@ class StepWorkTest(seed_test_utils.RepeatableTest):
   def test_forward(self):
     workload = workload_lib.Workload(batch_size=4, seq_len=128)
     self.assertEqual(
-        workload_lib.step_work(workload, _FORWARD, {}),
+        workload_lib.step_work(workload, _FORWARD),
         workload_lib.StepWork(
             workload=workload, samples_per_step=4, tokens_per_step=512
         ),
@@ -65,7 +63,7 @@ class StepWorkTest(seed_test_utils.RepeatableTest):
   def test_training_accumulates_micro_batches(self):
     workload = workload_lib.Workload(batch_size=4, seq_len=128)
     self.assertEqual(
-        workload_lib.step_work(workload, _TRAINING, {"accum_steps": 3}),
+        workload_lib.step_work(workload, descriptors.Training(accum_steps=3)),
         workload_lib.StepWork(
             workload=workload, samples_per_step=12, tokens_per_step=1536
         ),
@@ -74,7 +72,7 @@ class StepWorkTest(seed_test_utils.RepeatableTest):
   def test_samples_without_tokens(self):
     workload = workload_lib.Workload(batch_size=32)
     self.assertEqual(
-        workload_lib.step_work(workload, _FORWARD, {}),
+        workload_lib.step_work(workload, _FORWARD),
         workload_lib.StepWork(
             workload=workload, samples_per_step=32, tokens_per_step=None
         ),
@@ -85,7 +83,7 @@ class StepWorkTest(seed_test_utils.RepeatableTest):
     # tokens, so each does 1/8 of the work.
     workload = workload_lib.Workload(batch_size=4, seq_len=128)
     self.assertEqual(
-        workload_lib.step_work(workload, _FORWARD, {}, devices_per_replica=8),
+        workload_lib.step_work(workload, _FORWARD, devices_per_replica=8),
         workload_lib.StepWork(
             workload=workload, samples_per_step=0.5, tokens_per_step=64
         ),
@@ -97,7 +95,9 @@ class StepWorkTest(seed_test_utils.RepeatableTest):
     workload = workload_lib.Workload(batch_size=4, seq_len=2048)
     self.assertEqual(
         workload_lib.step_work(
-            workload, _DECODE, {"output_tokens": 16}, devices_per_replica=8
+            workload,
+            descriptors.Decode(output_tokens=16),
+            devices_per_replica=8,
         ),
         workload_lib.StepWork(
             workload=workload, samples_per_step=None, tokens_per_step=8
@@ -109,21 +109,21 @@ class StepWorkTest(seed_test_utils.RepeatableTest):
         ValueError, "devices_per_replica"
     ):  # ASSERT_RAISES_OK=test
       workload_lib.step_work(
-          workload_lib.Workload(1), _FORWARD, {}, devices_per_replica=0
+          workload_lib.Workload(1), _FORWARD, devices_per_replica=0
       )
 
   def test_decode_counts_generated_tokens(self):
     workload = workload_lib.Workload(batch_size=4, seq_len=2048)
     self.assertEqual(
-        workload_lib.step_work(workload, _DECODE, {}),
+        workload_lib.step_work(workload, descriptors.Decode()),
         workload_lib.StepWork(
             workload=workload,
             samples_per_step=None,
-            tokens_per_step=4 * step_lib.DEFAULT_DECODE_OUTPUT_TOKENS,
+            tokens_per_step=4 * descriptors.DEFAULT_DECODE_OUTPUT_TOKENS,
         ),
     )
     self.assertEqual(
-        workload_lib.step_work(workload, _DECODE, {"output_tokens": 8}),
+        workload_lib.step_work(workload, descriptors.Decode(output_tokens=8)),
         workload_lib.StepWork(
             workload=workload, samples_per_step=None, tokens_per_step=32
         ),
@@ -136,20 +136,24 @@ class CheckBuiltInputsTest(seed_test_utils.RepeatableTest):
       (
           "token_ids",
           workload_lib.Workload(4, 128),
-          ("model", (), {"input_ids": torch.zeros(4, 128, dtype=torch.long)}),
+          descriptors.ModelInputs(
+              "model",
+              kwargs={"input_ids": torch.zeros(4, 128, dtype=torch.long)},
+          ),
       ),
       (
           "inputs_embeds",
           workload_lib.Workload(2, 16),
-          ("model", (), {"inputs_embeds": torch.zeros(2, 16, 32)}),
+          descriptors.ModelInputs(
+              "model", kwargs={"inputs_embeds": torch.zeros(2, 16, 32)}
+          ),
       ),
       (
           "decoder_token_ids",
           workload_lib.Workload(16, 448),
-          (
+          descriptors.ModelInputs(
               "model",
-              (),
-              {
+              kwargs={
                   "input_features": torch.zeros(16, 80, 3000),
                   "decoder_input_ids": torch.zeros(16, 448),
               },
@@ -158,42 +162,60 @@ class CheckBuiltInputsTest(seed_test_utils.RepeatableTest):
       (
           "packed_token_ids",
           workload_lib.Workload(2, 1024),
-          ("model", (torch.zeros(2048, dtype=torch.long),), {}),
+          descriptors.ModelInputs(
+              "model", args=(torch.zeros(2048, dtype=torch.long),)
+          ),
       ),
       (
           "images",
           workload_lib.Workload(32),
-          ("model", (torch.zeros(32, 3, 224, 224),), {}, "optimizer"),
+          descriptors.ModelInputs(
+              "model", args=(torch.zeros(32, 3, 224, 224),)
+          ),
       ),
       (
           "nested",
           workload_lib.Workload(8),
-          ("model", (), {"inputs": [{"pixel_values": torch.zeros(8, 3)}]}),
+          descriptors.ModelInputs(
+              "model", kwargs={"inputs": [{"pixel_values": torch.zeros(8, 3)}]}
+          ),
       ),
   )
-  def test_matches(self, workload, benchmark_args):
-    self.assertIsNone(workload_lib.check_built_inputs(workload, benchmark_args))
+  def test_matches(self, workload, model_inputs):
+    self.assertIsNone(workload_lib.check_built_inputs(workload, model_inputs))
 
   @parameterized.named_parameters(
       (
           "other_batch_size",
           workload_lib.Workload(16, 128),
-          ("model", (), {"input_ids": torch.zeros(4, 128, dtype=torch.long)}),
+          descriptors.ModelInputs(
+              "model",
+              kwargs={"input_ids": torch.zeros(4, 128, dtype=torch.long)},
+          ),
       ),
       (
           "other_seq_len",
           workload_lib.Workload(4, 2048),
-          ("model", (), {"input_ids": torch.zeros(4, 512, dtype=torch.long)}),
+          descriptors.ModelInputs(
+              "model",
+              kwargs={"input_ids": torch.zeros(4, 512, dtype=torch.long)},
+          ),
       ),
       (
           "other_image_batch",
           workload_lib.Workload(8),
-          ("model", (torch.zeros(32, 3, 224, 224),), {}),
+          descriptors.ModelInputs(
+              "model", args=(torch.zeros(32, 3, 224, 224),)
+          ),
       ),
-      ("no_tensors", workload_lib.Workload(1), ("model", (1, 2), {"x": "y"})),
+      (
+          "no_tensors",
+          workload_lib.Workload(1),
+          descriptors.ModelInputs("model", args=(1, 2), kwargs={"x": "y"}),
+      ),
   )
-  def test_mismatches(self, workload, benchmark_args):
-    mismatch = workload_lib.check_built_inputs(workload, benchmark_args)
+  def test_mismatches(self, workload, model_inputs):
+    mismatch = workload_lib.check_built_inputs(workload, model_inputs)
     self.assertIsNotNone(mismatch)
     self.assertIn(str(workload), mismatch)
 

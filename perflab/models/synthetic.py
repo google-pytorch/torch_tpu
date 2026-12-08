@@ -29,8 +29,8 @@ directly, which real models hide behind long device steps.
 
 import torch
 from perflab import context as context_lib
+from perflab import descriptors
 from perflab import registry as registry_lib
-from perflab import step_lib
 from perflab import torch_device_ops
 
 # Small enough that device time is negligible, large enough to be a realistic
@@ -81,7 +81,7 @@ def _make_forward_factory(num_outputs: int) -> registry_lib.Factory:
         dtype=torch_device_ops.get_torch_dtype(ctx.dtype),
         device=ctx.device_kind.value,
     ).eval()
-    return model, (_make_input(ctx),), {}
+    return descriptors.ModelInputs(model=model, args=(_make_input(ctx),))
 
   return factory
 
@@ -95,13 +95,7 @@ def _make_training_factory(num_params: int) -> registry_lib.Factory:
         dtype=torch_device_ops.get_torch_dtype(ctx.dtype),
         device=ctx.device_kind.value,
     ).train()
-    opt = torch.optim.AdamW(
-        model.parameters(),
-        lr=1e-4,
-        capturable=True,
-        fused=True,
-    )
-    return model, (_make_input(ctx),), {}, opt
+    return descriptors.ModelInputs(model=model, args=(_make_input(ctx),))
 
   return factory
 
@@ -123,7 +117,7 @@ def _register_synthetic_benchmarks() -> None:
     presubmit, presubmit_reason = _presubmit_policy(n)
     registry_lib.add_benchmark(
         factory=_make_forward_factory(n),
-        stepper=step_lib.StepperType.FORWARD,
+        step=descriptors.Forward(),
         name=f"synthetic_{n}_outputs_forward",
         presubmit=presubmit,
         presubmit_reason=presubmit_reason,
@@ -132,7 +126,7 @@ def _register_synthetic_benchmarks() -> None:
     )
     registry_lib.add_benchmark(
         factory=_make_training_factory(n),
-        stepper=step_lib.StepperType.TRAINING,
+        step=descriptors.Training(),
         name=f"synthetic_{n}_params_training",
         presubmit=presubmit,
         presubmit_reason=presubmit_reason,

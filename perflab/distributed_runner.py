@@ -22,8 +22,10 @@ from collections.abc import Iterator
 from collections.abc import Mapping
 from collections.abc import Sequence
 import contextlib
+import dataclasses
 import enum
 import fnmatch
+import functools
 import gc
 import os
 import pickle
@@ -59,6 +61,7 @@ from perflab import registry as registry_lib
 from perflab import step_lib
 from perflab import steps
 from perflab import target as target_lib
+from perflab import torch_compile
 from perflab import torch_device_ops
 from perflab import workload as workload_lib
 from tests.distributed import distributed_utils
@@ -434,10 +437,17 @@ def _measure_target(
   """Builds, optionally compiles, and measures `bench_target` on one rank."""
   spec = bench_target.spec
   mode = bench_target.mode
-  device_ops = torch_device_ops.TorchDeviceOps(target)
+  coordinator = torch_device_ops.DistributedCoordinator(
+      torch.device(target.device_kind.value)
+  )
+  ops = torch_device_ops.TorchDeviceOps(target, coordinator=coordinator)
+  backend = ops.to_backend(
+      enable_xprof=flags_lib.ENABLE_XPROF.value,
+      capture=(rank == 0),
+  )
   ctx = registry_lib.resolve_context(
       spec,
-      context_lib.Context(target=target, run_scope=context_lib.RUN_SCOPE.value),
+      context_lib.Context(target=target, run_scope=flags_lib.RUN_SCOPE.value),
   )
 
   factory_res = None
@@ -462,32 +472,43 @@ def _measure_target(
           )
         step_work = workload_lib.step_work(
             ctx.workload,
-            spec.stepper,
-            spec.stepper_kwargs,
+            spec.step,
             devices_per_replica=devices_per_replica,
         )
-      stepper = step_lib.resolve_stepper(spec.stepper, **spec.stepper_kwargs)
-      stepper.init_with_benchmark_args(*factory_res)
+      stepper = step_lib.resolve_stepper(spec.step)
+      stepper.init_with_benchmark_args(factory_res)
 
       # Apply compile if needed
       if common.is_torch_compile(mode):
         compile_config = spec.compile_config or compile_lib.CompileConfig()
-        stepper.compile(compile_config, ctx.target)
+        stepper.compile(
+            compile_config,
+            ctx.target,
+            functools.partial(
+                torch_compile.apply,
+                compile_config,
+                target=ctx.target,
+                max_autotune=flags_lib.BATCH_SWEEP.value,
+            ),
+        )
 
-      # Measure. Only rank 0 collects xprof and reports metrics: TPU xprof
-      # profiles every chip on the host from a single process, and starting
-      # concurrent sessions across processes sharing a multi-core chip races on
-      # the chip profiler lock. Every rank still runs the profiled steps, so all
-      # ranks run the same steps and their collectives match.
+      # Measure. Only rank 0 attaches warmup and device-time probes (see
+      # `backend` above) and reports metrics: TPU xprof profiles every chip on
+      # the host from a single process, and starting concurrent sessions across
+      # processes sharing a multi-core chip races on the chip profiler lock.
+      # Every rank derives the same `device_time_steps`, so all ranks run the
+      # same steps and their collectives match.
       logging.info("Rank %s calling measure...", rank)
+      config = flags_lib.measure_config_from_flags(
+          uses_xprof_device_time=not ops.supports_event_device_time()
+      )
       metrics = measure_lib.measure(
           stepper,
-          device_ops,
+          backend,
+          config,
           name=bench_target.name,
-          enable_xprof=flags_lib.ENABLE_XPROF.value,
-          capture_xprof=(rank == 0),
       )
-      metrics.step_work = step_work
+      metrics = dataclasses.replace(metrics, step_work=step_work)
       logging.info(
           "Metrics for %s on rank %s: %s",
           bench_target.name,

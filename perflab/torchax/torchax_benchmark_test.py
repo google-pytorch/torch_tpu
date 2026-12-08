@@ -33,8 +33,10 @@ from perflab import cases
 from perflab import common
 from perflab import compile as compile_lib
 from perflab import context as context_lib
+from perflab import descriptors
 from perflab import device_ops as device_ops_lib
 from perflab import discovery as discovery_lib
+from perflab import flags as flags_lib
 from perflab import mode as mode_lib
 from perflab import models
 from perflab import registry as registry_lib
@@ -69,24 +71,21 @@ def _make_run_step(
     spec: registry_lib.BenchmarkSpec,
     ctx: context_lib.Context,
     mode: common.RunMode,
-) -> tuple[step_lib.Stepper, workload_lib.StepWork | None]:
+) -> tuple[step_lib.Step, workload_lib.StepWork | None]:
   """Builds the stepper of a benchmark and the work of one of its steps."""
   common.seed_rngs()
-  runner = torchax_step.resolve_torchax_stepper(
-      spec.stepper, **spec.stepper_kwargs
-  )
-  runner.init_with_benchmark_args(spec, ctx)
+  runner = torchax_step.resolve_torchax_stepper(spec.step)
+  model_inputs = torchax_step.build_model_inputs(spec, ctx)
+  runner.init_with_benchmark_args(model_inputs)
   step_work = (
       None
       if ctx.workload is None
-      else workload_lib.step_work(
-          ctx.workload, spec.stepper, spec.stepper_kwargs
-      )
+      else workload_lib.step_work(ctx.workload, spec.step)
   )
 
   if common.is_torch_compile(mode):
     compile_config = spec.compile_config or compile_lib.CompileConfig()
-    runner.compile(compile_config, ctx.target)
+    runner.compile(compile_config, ctx.target, None)
 
   return runner, step_work
 
@@ -109,20 +108,26 @@ class TorchaxBenchmarkTest(
   def make_device_ops(
       self, target: target_lib.Target
   ) -> torchax_device_ops.TorchaxDeviceOps:
-    return torchax_device_ops.TorchaxDeviceOps(target)
+    return torchax_device_ops.TorchaxDeviceOps(
+        target, coordinator=device_ops_lib.SingleProcessCoordinator()
+    )
+
+  def make_backend(self, device_ops: Any) -> device_ops_lib.Backend:
+    assert isinstance(device_ops, torchax_device_ops.TorchaxDeviceOps)
+    return device_ops.to_backend(enable_xprof=flags_lib.ENABLE_XPROF.value)
 
   def make_run_step(
       self,
       spec: registry_lib.BenchmarkSpec,
       ctx: context_lib.Context,
       mode: common.RunMode,
-  ) -> tuple[step_lib.Stepper, workload_lib.StepWork | None]:
+  ) -> tuple[step_lib.Step, workload_lib.StepWork | None]:
     return _make_run_step(spec, ctx, mode)
 
   def reset_state(
       self,
       target: target_lib.Target,
-      device_ops: device_ops_lib.DeviceOps,
+      device_ops: Any,
       mode: common.RunMode,
   ) -> None:
     del target, device_ops, mode  # Unused.
@@ -133,10 +138,8 @@ class TorchaxBenchmarkTest(
       self, spec: registry_lib.BenchmarkSpec, mode: common.RunMode
   ):
     # TODO - b/534438865: Add support for decoder only decode stepper.
-    if spec.stepper == step_lib.StepperType.DECODER_ONLY_DECODE:
-      self.skipTest(
-          f"TorchAx benchmark does not support stepper {spec.stepper}"
-      )
+    if isinstance(spec.step, descriptors.Decode):
+      self.skipTest(f"TorchAx benchmark does not support stepper {spec.step}")
 
     self.run_case(spec, mode)
 

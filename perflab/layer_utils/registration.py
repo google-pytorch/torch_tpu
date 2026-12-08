@@ -31,10 +31,10 @@ from torch.nn import attention
 from perflab import common
 from perflab import compile as compile_lib
 from perflab import context as context_lib
+from perflab import descriptors
 from perflab import flags as flags_lib
 from perflab import mode as mode_lib
 from perflab import registry as registry_lib
-from perflab import step_lib
 from perflab import target as target_lib
 from perflab import torch_device_ops
 from perflab.layer_utils import builders
@@ -119,7 +119,7 @@ def _make_factory(
   """Returns a benchmark factory that builds the layer for `layer_args`."""
   is_training = step is Step.TRAIN
 
-  def factory(ctx: context_lib.Context) -> tuple[Any, ...]:
+  def factory(ctx: context_lib.Context) -> descriptors.ModelInputs:
     # The CPU always builds the layer, for the FakeTensorMode CPU smoke test.
     if (
         ctx.device_kind != target_lib.DeviceKind.CPU
@@ -145,10 +145,7 @@ def _make_factory(
     model.train(is_training)
     inputs = model_and_input.example_inputs
     args = inputs if isinstance(inputs, tuple) else (inputs,)
-    if is_training:
-      # No optimizer: the training step only computes the gradients.
-      return model, args, {}, None
-    return model, args, {}
+    return descriptors.ModelInputs(model=model, args=args)
 
   return factory
 
@@ -224,10 +221,10 @@ def add_layer_sweep(
     for step in (s for s in Step if s in steps):
       registry_lib.add_benchmark(
           factory=_make_factory(layer_args, step, device_kinds, data_dependent),
-          stepper=(
-              step_lib.StepperType.TRAINING
+          step=(
+              descriptors.Training(optimizer=None)
               if step is Step.TRAIN
-              else step_lib.StepperType.FORWARD
+              else descriptors.Forward()
           ),
           # Only the `compiled` run mode reads the compile config. A training
           # step takes the default (`Scope.STEP`), which compiles the whole

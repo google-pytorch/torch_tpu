@@ -33,19 +33,17 @@ Every benchmark must also declare how it runs in presubmit scope
 decision. The run scope itself is still chosen per invocation.
 """
 
-from collections.abc import Callable, Mapping, Set
+from collections.abc import Callable, Set
 import dataclasses
 import enum
-from typing import Any
 
 from perflab import compile as compile_lib
 from perflab import context as context_lib
-from perflab import step_lib
+from perflab import descriptors
 from perflab import target as target_lib
 from perflab import workload as workload_lib
 
-# factory returns variable number of outputs (e.g., model, input_args, ...)
-Factory = Callable[..., tuple[Any, ...]]
+Factory = Callable[..., descriptors.ModelInputs]
 
 # Returns the workload that a benchmark runs at by default in a context (its
 # target and run scope). See `BenchmarkSpec.workload`.
@@ -180,9 +178,8 @@ class BenchmarkSpec:
 
   name: str
   factory: Factory
-  stepper: step_lib.StepperType
+  step: descriptors.StepKind
   presubmit: PresubmitPolicy
-  stepper_kwargs: Mapping[str, Any] = dataclasses.field(default_factory=dict)
   dtype: target_lib.DType = target_lib.DType.BF16
   compile_config: compile_lib.CompileConfig | None = None
   skipped_run_modes: frozenset[str] = dataclasses.field(
@@ -221,8 +218,7 @@ REGISTRY: dict[str, BenchmarkSpec] = {}
 
 def add_benchmark(
     factory: Factory,
-    stepper: step_lib.StepperType,
-    stepper_kwargs: Mapping[str, Any] | None = None,
+    step: descriptors.StepKind,
     dtype: target_lib.DType = target_lib.DType.BF16,
     compile_config: compile_lib.CompileConfig | None = None,
     name: str | None = None,
@@ -239,8 +235,7 @@ def add_benchmark(
 
   Args:
     factory: The factory function for the benchmark.
-    stepper: The step function type to use for this benchmark.
-    stepper_kwargs: Optional keyword arguments to pass when resolving step.
+    step: The typed step descriptor for this benchmark.
     dtype: The data type for running the benchmark (defaults to BF16).
     compile_config: Optional compile configuration (defaults to None).
     name: Optional explicit name for the benchmark. If not provided, the
@@ -262,8 +257,6 @@ def add_benchmark(
       of this benchmark (defaults to None). See
       `BenchmarkSpec.microbenchmark_name`.
   """
-  if stepper_kwargs is None:
-    stepper_kwargs = {}
   if batch_sweep is None:
     batch_sweep = BatchSweep()
 
@@ -281,8 +274,7 @@ def add_benchmark(
   REGISTRY[key] = BenchmarkSpec(
       name=key,
       factory=factory,
-      stepper=stepper,
-      stepper_kwargs=dict(stepper_kwargs),
+      step=step,
       dtype=dtype,
       compile_config=compile_config,
       skipped_run_modes=skipped_run_modes,
@@ -296,8 +288,7 @@ def add_benchmark(
 
 
 def register_benchmark(
-    stepper: step_lib.StepperType,
-    stepper_kwargs: Mapping[str, Any] | None = None,
+    step: descriptors.StepKind,
     dtype: target_lib.DType = target_lib.DType.BF16,
     compile_config: compile_lib.CompileConfig | None = None,
     skipped_run_modes: Set[str] | None = None,
@@ -312,8 +303,7 @@ def register_benchmark(
   """Decorator to wrap a benchmark factory and add its spec to REGISTRY.
 
   Args:
-    stepper: The stepper type to use for this benchmark.
-    stepper_kwargs: Optional keyword arguments to pass when resolving stepper.
+    step: The typed step descriptor for this benchmark.
     dtype: The data type for running the benchmark (defaults to BF16).
     compile_config: Optional compile configuration (defaults to None).
     skipped_run_modes: Optional set of run modes to skip for this benchmark.
@@ -336,14 +326,11 @@ def register_benchmark(
   Returns:
     A decorator that registers the factory function and returns it unchanged.
   """
-  if stepper_kwargs is None:
-    stepper_kwargs = {}
 
   def deco(factory: Factory) -> Factory:
     add_benchmark(
         factory=factory,
-        stepper=stepper,
-        stepper_kwargs=dict(stepper_kwargs),
+        step=step,
         dtype=dtype,
         compile_config=compile_config,
         skipped_run_modes=skipped_run_modes,

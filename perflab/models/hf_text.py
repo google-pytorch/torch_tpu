@@ -18,9 +18,9 @@ from typing import Any
 
 import torch
 from perflab import context as context_lib
+from perflab import descriptors
 from perflab import model_helpers
 from perflab import registry as registry_lib
-from perflab import step_lib
 from perflab import torch_device_ops
 from perflab import workload as workload_lib
 
@@ -67,7 +67,7 @@ def _load_hf_text_model(
 
 
 @registry_lib.register_benchmark(
-    stepper=step_lib.StepperType.FORWARD,
+    step=descriptors.Forward(),
     presubmit=registry_lib.PresubmitPolicy.RUN,
     # 512 is the maximum number of BERT positions.
     workload=registry_lib.scoped_workload(
@@ -86,11 +86,11 @@ def bert_base_forward(ctx: context_lib.Context):
       batch_size=batch_size,
       seq_len=seq_len,
   )
-  return model, (), inputs
+  return descriptors.ModelInputs(model=model, kwargs=inputs)
 
 
 @registry_lib.register_benchmark(
-    stepper=step_lib.StepperType.FORWARD,
+    step=descriptors.Forward(),
     presubmit=registry_lib.PresubmitPolicy.RUN,
     # BART has 1024 positions, offset by `pad_token_id + 1` (2), so the input
     # generator caps its sequences at 1022 tokens.
@@ -107,11 +107,11 @@ def bart_base_forward(ctx: context_lib.Context):
   model, inputs = _load_hf_text_model(
       ctx, "facebook/bart-base", batch_size=batch_size, seq_len=seq_len
   )
-  return model, (), inputs
+  return descriptors.ModelInputs(model=model, kwargs=inputs)
 
 
 @registry_lib.register_benchmark(
-    stepper=step_lib.StepperType.FORWARD,
+    step=descriptors.Forward(),
     presubmit=registry_lib.PresubmitPolicy.RUN,
     # T5 was pretrained on 512-token inputs.
     workload=registry_lib.scoped_workload(
@@ -127,4 +127,4 @@ def t5_base_forward(ctx: context_lib.Context):
   model, inputs = _load_hf_text_model(
       ctx, "google-t5/t5-base", batch_size=batch_size, seq_len=seq_len
   )
-  return model, (), inputs
+  return descriptors.ModelInputs(model=model, kwargs=inputs)

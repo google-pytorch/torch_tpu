@@ -30,13 +30,13 @@ from perflab import batch_sweep_benchmarks
 from perflab import cases
 from perflab import common
 from perflab import context as context_lib
+from perflab import descriptors
 from perflab import discovery as discovery_lib
 from perflab import flags as flags_lib
 from perflab import known_failures
 from perflab import mode as mode_lib
 from perflab import models
 from perflab import registry as registry_lib
-from perflab import step_lib
 from perflab import target as target_lib
 from tests import seed_test_utils
 
@@ -92,9 +92,7 @@ class BatchSweepBenchmarksTest(seed_test_utils.RepeatableTest):
   def test_is_a_forward_benchmark(self, name: str):
     # The batch sweep trial measures prefill (forward) only. Remove this check
     # when training benchmarks join the sweep.
-    self.assertIs(
-        registry_lib.REGISTRY[name].stepper, step_lib.StepperType.FORWARD
-    )
+    self.assertEqual(registry_lib.REGISTRY[name].step, descriptors.Forward())
 
   @parameterized.parameters(*_NAMES)
   def test_runs_in_every_swept_run_mode(self, name: str):

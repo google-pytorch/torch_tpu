@@ -21,11 +21,10 @@ discovered by `distributed_runner.py` rather than single-device `base_test.py`.
 
 from typing import Any
 
-import torch
 from perflab import context as context_lib
+from perflab import descriptors
 from perflab import model_helpers
 from perflab import registry as registry_lib
-from perflab import step_lib
 from perflab import torch_device_ops
 from perflab import workload as workload_lib
 
@@ -62,7 +61,7 @@ def _load_hf_llama(
 
 
 @registry_lib.register_benchmark(
-    stepper=step_lib.StepperType.FORWARD,
+    step=descriptors.Forward(),
     presubmit=registry_lib.PresubmitPolicy.RUN,
     workload=_WORKLOAD,
 )
@@ -71,11 +70,11 @@ def llama_1b_forward(ctx):
   model, inputs = _load_hf_llama(
       ctx, "meta-llama/Llama-3.2-1B", is_training=False
   )
-  return model, (), inputs
+  return descriptors.ModelInputs(model=model, kwargs=inputs)
 
 
 @registry_lib.register_benchmark(
-    stepper=step_lib.StepperType.DECODER_ONLY_DECODE,
+    step=descriptors.Decode(),
     presubmit=registry_lib.PresubmitPolicy.RUN,
     workload=_WORKLOAD,
 )
@@ -84,11 +83,11 @@ def llama_1b_decode(ctx):
   model, inputs = _load_hf_llama(
       ctx, "meta-llama/Llama-3.2-1B", is_training=False
   )
-  return model, (), inputs
+  return descriptors.ModelInputs(model=model, kwargs=inputs)
 
 
 @registry_lib.register_benchmark(
-    stepper=step_lib.StepperType.TRAINING,
+    step=descriptors.Training(),
     presubmit=registry_lib.PresubmitPolicy.RUN,
     workload=_WORKLOAD,
 )
@@ -97,17 +96,11 @@ def llama_1b_training(ctx):
   model, inputs = _load_hf_llama(
       ctx, "meta-llama/Llama-3.2-1B", is_training=True
   )
-  opt = torch.optim.AdamW(
-      model.parameters(),
-      lr=1e-4,
-      capturable=True,
-      fused=True,
-  )
-  return model, (), inputs, opt
+  return descriptors.ModelInputs(model=model, kwargs=inputs)
 
 
 @registry_lib.register_benchmark(
-    stepper=step_lib.StepperType.FORWARD,
+    step=descriptors.Forward(),
     presubmit=registry_lib.PresubmitPolicy.RUN,
     workload=_WORKLOAD,
 )
@@ -116,11 +109,11 @@ def llama_3_1_8b_forward(ctx: context_lib.Context):
   model, inputs = _load_hf_llama(
       ctx, "meta-llama/Llama-3.1-8B", is_training=False
   )
-  return model, (), inputs
+  return descriptors.ModelInputs(model=model, kwargs=inputs)
 
 
 @registry_lib.register_benchmark(
-    stepper=step_lib.StepperType.DECODER_ONLY_DECODE,
+    step=descriptors.Decode(),
     presubmit=registry_lib.PresubmitPolicy.RUN,
     workload=_WORKLOAD,
 )
@@ -129,11 +122,11 @@ def llama_3_1_8b_decode(ctx: context_lib.Context):
   model, inputs = _load_hf_llama(
       ctx, "meta-llama/Llama-3.1-8B", is_training=False
   )
-  return model, (), inputs
+  return descriptors.ModelInputs(model=model, kwargs=inputs)
 
 
 @registry_lib.register_benchmark(
-    stepper=step_lib.StepperType.FORWARD,
+    step=descriptors.Forward(),
     presubmit=registry_lib.PresubmitPolicy.RUN,
     workload=_WORKLOAD,
 )
@@ -142,11 +135,11 @@ def llama_3_2_3b_forward(ctx: context_lib.Context):
   model, inputs = _load_hf_llama(
       ctx, "meta-llama/Llama-3.2-3B", is_training=False
   )
-  return model, (), inputs
+  return descriptors.ModelInputs(model=model, kwargs=inputs)
 
 
 @registry_lib.register_benchmark(
-    stepper=step_lib.StepperType.DECODER_ONLY_DECODE,
+    step=descriptors.Decode(),
     presubmit=registry_lib.PresubmitPolicy.RUN,
     workload=_WORKLOAD,
 )
@@ -155,11 +148,11 @@ def llama_3_2_3b_decode(ctx: context_lib.Context):
   model, inputs = _load_hf_llama(
       ctx, "meta-llama/Llama-3.2-3B", is_training=False
   )
-  return model, (), inputs
+  return descriptors.ModelInputs(model=model, kwargs=inputs)
 
 
 @registry_lib.register_benchmark(
-    stepper=step_lib.StepperType.TRAINING,
+    step=descriptors.Training(),
     presubmit=registry_lib.PresubmitPolicy.RUN,
     workload=_WORKLOAD,
 )
@@ -168,10 +161,4 @@ def llama_3_2_3b_training(ctx: context_lib.Context):
   model, inputs = _load_hf_llama(
       ctx, "meta-llama/Llama-3.2-3B", is_training=True
   )
-  opt = torch.optim.AdamW(
-      model.parameters(),
-      lr=1e-4,
-      capturable=True,
-      fused=True,
-  )
-  return model, (), inputs, opt
+  return descriptors.ModelInputs(model=model, kwargs=inputs)

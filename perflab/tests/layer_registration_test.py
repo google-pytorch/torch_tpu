@@ -23,10 +23,10 @@ from torch.nn import attention
 from perflab import common
 from perflab import compile as compile_lib
 from perflab import context as context_lib
+from perflab import descriptors
 from perflab import flags as flags_lib
 from perflab import mode as mode_lib
 from perflab import registry as registry_lib
-from perflab import step_lib
 from perflab import target as target_lib
 from perflab.layer_utils import builders
 from perflab.layer_utils import configs
@@ -176,9 +176,9 @@ class AddLayerSweepTest(seed_test_utils.RepeatableTest):
 
     train = registry_lib.REGISTRY[f"layer_linear_train_{_NAME_0}"]
     evaluation = registry_lib.REGISTRY[f"layer_linear_eval_{_NAME_0}"]
-    self.assertEqual(train.stepper, step_lib.StepperType.TRAINING)
+    self.assertEqual(train.step, descriptors.Training(optimizer=None))
     self.assertIsNone(train.compile_config)
-    self.assertEqual(evaluation.stepper, step_lib.StepperType.FORWARD)
+    self.assertEqual(evaluation.step, descriptors.Forward())
     self.assertEqual(
         evaluation.compile_config,
         compile_lib.CompileConfig(scope=compile_lib.Scope.MODEL),
@@ -294,28 +294,25 @@ class FactoryTest(seed_test_utils.RepeatableTest):
     return registry_lib.REGISTRY[f"layer_linear_{mode}_{_NAME_0}"].factory
 
   def test_train_factory_on_cpu(self):
-    model, args, kwargs, opt = self._factory(training=True)(
-        _ctx(target_lib.Platform.CPU)
-    )
+    outputs = self._factory(training=True)(_ctx(target_lib.Platform.CPU))
 
-    self.assertIsInstance(model, torch.nn.Module)
-    self.assertTrue(model.training)
-    self.assertLen(args, 1)
-    self.assertEqual(args[0].shape, (2, 4, 8))
-    self.assertEqual(args[0].dtype, torch.bfloat16)
-    self.assertEqual(kwargs, {})
-    self.assertIsNone(opt)
-    self.assertEqual(model(*args).shape, (2, 4, 16))
+    self.assertIsInstance(outputs, descriptors.ModelInputs)
+    self.assertIsInstance(outputs.model, torch.nn.Module)
+    self.assertTrue(outputs.model.training)
+    self.assertLen(outputs.args, 1)
+    self.assertEqual(outputs.args[0].shape, (2, 4, 8))
+    self.assertEqual(outputs.args[0].dtype, torch.bfloat16)
+    self.assertEqual(outputs.kwargs, {})
+    self.assertEqual(outputs.model(*outputs.args).shape, (2, 4, 16))
 
   def test_eval_factory_on_cpu(self):
     outputs = self._factory(training=False)(_ctx(target_lib.Platform.CPU))
 
-    self.assertLen(outputs, 3)
-    model, args, kwargs = outputs
-    self.assertFalse(model.training)
-    self.assertLen(args, 1)
-    self.assertEqual(args[0].shape, (2, 4, 8))
-    self.assertEqual(kwargs, {})
+    self.assertIsInstance(outputs, descriptors.ModelInputs)
+    self.assertFalse(outputs.model.training)
+    self.assertLen(outputs.args, 1)
+    self.assertEqual(outputs.args[0].shape, (2, 4, 8))
+    self.assertEqual(outputs.kwargs, {})
 
   def test_tuple_inputs_become_args(self):
     inputs = (torch.ones(2), torch.zeros(2))
@@ -327,18 +324,18 @@ class FactoryTest(seed_test_utils.RepeatableTest):
             model=torch.nn.Identity(), example_inputs=inputs
         ),
     ):
-      _, args, _ = self._factory(training=False)(_ctx(target_lib.Platform.CPU))
+      outputs = self._factory(training=False)(_ctx(target_lib.Platform.CPU))
 
-    self.assertEqual(args, inputs)
+    self.assertEqual(outputs.args, inputs)
 
   def test_cpu_is_always_allowed(self):
     factory = self._factory(
         training=False, device_kinds=frozenset({_DeviceKind.TPU})
     )
 
-    model, _, _ = factory(_ctx(target_lib.Platform.CPU))
+    outputs = factory(_ctx(target_lib.Platform.CPU))
 
-    self.assertIsInstance(model, torch.nn.Module)
+    self.assertIsInstance(outputs.model, torch.nn.Module)
 
   def test_excluded_accelerator_raises_unsupported_benchmark(self):
     factory = self._factory(
@@ -392,14 +389,14 @@ class FactoryTest(seed_test_utils.RepeatableTest):
       with self.subTest(platform=platform):
         inner = _MathSdpEnabledRecorder()
 
-        (model, _, _), _ = self._run_with_inner(factory, platform, inner)
+        outputs, _ = self._run_with_inner(factory, platform, inner)
 
-        self.assertIs(model, inner)
+        self.assertIs(outputs.model, inner)
 
   def test_sdpa_wrapper_on_tpu(self):
     inner = _MathSdpEnabledRecorder()
 
-    (model, args, _, opt), builder = self._run_with_inner(
+    outputs, builder = self._run_with_inner(
         self._factory(training=True), target_lib.Platform.V7_1X1X1, inner
     )
 
@@ -409,11 +406,10 @@ class FactoryTest(seed_test_utils.RepeatableTest):
         torch.bfloat16,
         True,
     )
-    self.assertIsNone(opt)
-    self.assertIsNot(model, inner)
-    self.assertTrue(model.training)
+    self.assertIsNot(outputs.model, inner)
+    self.assertTrue(outputs.model.training)
     self.assertTrue(inner.training)
-    model(*args)
+    outputs.model(*outputs.args)
     # The math backend is disabled inside the wrapper's forward only.
     self.assertEqual(inner.math_sdp_enabled, [False])
     self.assertTrue(torch.backends.cuda.math_sdp_enabled())
@@ -427,13 +423,13 @@ class FactoryTest(seed_test_utils.RepeatableTest):
 
     inner = _Echo()
 
-    (model, _, _), _ = self._run_with_inner(
+    outputs, _ = self._run_with_inner(
         self._factory(training=False), target_lib.Platform.V7_1X1X1, inner
     )
 
-    self.assertFalse(model.training)
+    self.assertFalse(outputs.model.training)
     self.assertFalse(inner.training)
-    self.assertEqual(model(1, 2, k=3), ((1, 2), {"k": 3}))
+    self.assertEqual(outputs.model(1, 2, k=3), ((1, 2), {"k": 3}))
 
   def test_inner_sdpa_backend_context_wins(self):
 
@@ -443,13 +439,13 @@ class FactoryTest(seed_test_utils.RepeatableTest):
         with attention.sdpa_kernel([attention.SDPBackend.MATH]):
           return x, torch.backends.cuda.math_sdp_enabled()
 
-    (model, args, _), _ = self._run_with_inner(
+    outputs, _ = self._run_with_inner(
         self._factory(training=False),
         target_lib.Platform.V7_1X1X1,
         _InnerMath(),
     )
 
-    _, math_enabled = model(*args)
+    _, math_enabled = outputs.model(*outputs.args)
     self.assertTrue(math_enabled)
 
 

@@ -18,9 +18,9 @@ from typing import Any
 
 import torch
 from perflab import context as context_lib
+from perflab import descriptors
 from perflab import model_helpers
 from perflab import registry as registry_lib
-from perflab import step_lib
 from perflab import torch_device_ops
 from perflab import workload as workload_lib
 
@@ -52,7 +52,7 @@ def _load_timm_model(
 
 
 @registry_lib.register_benchmark(
-    stepper=step_lib.StepperType.FORWARD,
+    step=descriptors.Forward(),
     presubmit=registry_lib.PresubmitPolicy.RUN,
     workload=registry_lib.scoped_workload(
         full=workload_lib.Workload(128), presubmit=workload_lib.Workload(2)
@@ -68,11 +68,11 @@ def timm_resnet_50_forward(ctx: context_lib.Context):
       input_shape=(batch_size, 3, 224, 224),
       is_training=False,
   )
-  return model, input_args, {}
+  return descriptors.ModelInputs(model=model, args=input_args)
 
 
 @registry_lib.register_benchmark(
-    stepper=step_lib.StepperType.TRAINING,
+    step=descriptors.Training(),
     presubmit=registry_lib.PresubmitPolicy.RUN,
     workload=registry_lib.scoped_workload(
         full=workload_lib.Workload(64), presubmit=workload_lib.Workload(2)
@@ -88,17 +88,11 @@ def timm_resnet_50_training(ctx: context_lib.Context):
       input_shape=(batch_size, 3, 224, 224),
       is_training=True,
   )
-  opt = torch.optim.AdamW(
-      model.parameters(),
-      lr=1e-4,
-      capturable=True,
-      fused=True,
-  )
-  return model, input_args, {}, opt
+  return descriptors.ModelInputs(model=model, args=input_args)
 
 
 @registry_lib.register_benchmark(
-    stepper=step_lib.StepperType.FORWARD,
+    step=descriptors.Forward(),
     presubmit=registry_lib.PresubmitPolicy.RUN,
     workload=registry_lib.scoped_workload(
         full=workload_lib.Workload(8), presubmit=workload_lib.Workload(1)
@@ -114,11 +108,11 @@ def timm_vit_small_dino_forward(ctx: context_lib.Context):
       input_shape=(batch_size, 3, 224, 224),
       is_training=False,
   )
-  return model, input_args, {}
+  return descriptors.ModelInputs(model=model, args=input_args)
 
 
 @registry_lib.register_benchmark(
-    stepper=step_lib.StepperType.TRAINING,
+    step=descriptors.Training(),
     presubmit=registry_lib.PresubmitPolicy.RUN,
     workload=registry_lib.scoped_workload(
         full=workload_lib.Workload(8), presubmit=workload_lib.Workload(1)
@@ -134,10 +128,4 @@ def timm_vit_small_dino_training(ctx: context_lib.Context):
       input_shape=(batch_size, 3, 224, 224),
       is_training=True,
   )
-  opt = torch.optim.AdamW(
-      model.parameters(),
-      lr=1e-4,
-      capturable=True,
-      fused=True,
-  )
-  return model, input_args, {}, opt
+  return descriptors.ModelInputs(model=model, args=input_args)

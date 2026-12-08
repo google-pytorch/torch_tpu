@@ -18,9 +18,9 @@ from typing import Any
 
 import torch
 from perflab import context as context_lib
+from perflab import descriptors
 from perflab import model_helpers
 from perflab import registry as registry_lib
-from perflab import step_lib
 from perflab import torch_device_ops
 from perflab import workload as workload_lib
 
@@ -68,7 +68,7 @@ def _load_hf_causal_lm(
 
 
 @registry_lib.register_benchmark(
-    stepper=step_lib.StepperType.FORWARD,
+    step=descriptors.Forward(),
     presubmit=registry_lib.PresubmitPolicy.RUN,
     workload=registry_lib.scoped_workload(
         full=workload_lib.Workload(1, 2048),
@@ -92,11 +92,11 @@ def starcoder2_3b_forward(ctx: context_lib.Context):
       seq_len=seq_len,
       num_layers=num_layers,
   )
-  return model, (), inputs
+  return descriptors.ModelInputs(model=model, kwargs=inputs)
 
 
 @registry_lib.register_benchmark(
-    stepper=step_lib.StepperType.DECODER_ONLY_DECODE,
+    step=descriptors.Decode(),
     presubmit=registry_lib.PresubmitPolicy.RUN,
     workload=registry_lib.scoped_workload(
         full=workload_lib.Workload(1, 2048),
@@ -120,14 +120,14 @@ def starcoder2_3b_decode(ctx: context_lib.Context):
       seq_len=seq_len,
       num_layers=num_layers,
   )
-  return model, (), inputs
+  return descriptors.ModelInputs(model=model, kwargs=inputs)
 
 
 # --- Phi-3 Mini 4K Instruct ---
 
 
 @registry_lib.register_benchmark(
-    stepper=step_lib.StepperType.FORWARD,
+    step=descriptors.Forward(),
     presubmit=registry_lib.PresubmitPolicy.RUN,
     workload=registry_lib.scoped_workload(
         full=workload_lib.Workload(1, 2048),
@@ -151,11 +151,11 @@ def phi_3_mini_4k_instruct_forward(ctx: context_lib.Context):
       seq_len=seq_len,
       num_layers=num_layers,
   )
-  return model, (), inputs
+  return descriptors.ModelInputs(model=model, kwargs=inputs)
 
 
 @registry_lib.register_benchmark(
-    stepper=step_lib.StepperType.TRAINING,
+    step=descriptors.Training(),
     presubmit=registry_lib.PresubmitPolicy.RUN,
     workload=registry_lib.scoped_workload(
         full=workload_lib.Workload(1, 2048),
@@ -179,17 +179,11 @@ def phi_3_mini_4k_instruct_training(ctx: context_lib.Context):
       seq_len=seq_len,
       num_layers=num_layers,
   )
-  opt = torch.optim.AdamW(
-      model.parameters(),
-      lr=1e-4,
-      capturable=True,
-      fused=True,
-  )
-  return model, (), inputs, opt
+  return descriptors.ModelInputs(model=model, kwargs=inputs)
 
 
 @registry_lib.register_benchmark(
-    stepper=step_lib.StepperType.DECODER_ONLY_DECODE,
+    step=descriptors.Decode(),
     presubmit=registry_lib.PresubmitPolicy.RUN,
     workload=registry_lib.scoped_workload(
         full=workload_lib.Workload(1, 2048),
@@ -213,4 +207,4 @@ def phi_3_mini_4k_instruct_decode(ctx: context_lib.Context):
       seq_len=seq_len,
       num_layers=num_layers,
   )
-  return model, (), inputs
+  return descriptors.ModelInputs(model=model, kwargs=inputs)

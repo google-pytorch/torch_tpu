@@ -29,18 +29,18 @@ from perflab import batch_sweep_benchmarks
 from perflab import cases
 from perflab import common
 from perflab import context as context_lib
+from perflab import descriptors
 from perflab import flags as flags_lib
 from perflab import known_failures
 from perflab import mode as mode_lib
 from perflab import registry as registry_lib
-from perflab import step_lib
 from perflab import target as target_lib
 from perflab import workload as workload_lib
 from tests import seed_test_utils
 
 
-def _factory() -> tuple[Any, ...]:
-  return ("model", (), {}, None)
+def _factory() -> descriptors.ModelInputs:
+  return descriptors.ModelInputs(model="model")
 
 
 _RUN = registry_lib.PresubmitPolicy.RUN
@@ -49,14 +49,14 @@ _RUN = registry_lib.PresubmitPolicy.RUN
 def _make_spec(
     name: str,
     skipped_run_modes: frozenset[str] = frozenset(),
-    stepper: step_lib.StepperType = step_lib.StepperType.FORWARD,
+    step: descriptors.StepKind = descriptors.Forward(),
     presubmit: registry_lib.PresubmitPolicy = _RUN,
     presubmit_reason: str | None = None,
 ) -> registry_lib.BenchmarkSpec:
   return registry_lib.BenchmarkSpec(
       name=name,
       factory=_factory,
-      stepper=stepper,
+      step=step,
       skipped_run_modes=skipped_run_modes,
       presubmit=presubmit,
       presubmit_reason=presubmit_reason,
@@ -513,14 +513,14 @@ _SWEEP_DEFAULT_WORKLOAD = registry_lib.scoped_workload(
 
 def _make_sweep_spec(
     name: str,
-    stepper: step_lib.StepperType = step_lib.StepperType.FORWARD,
+    step: descriptors.StepKind = descriptors.Forward(),
     batch_sweep: registry_lib.BatchSweep | None = None,
     workload: registry_lib.WorkloadFn | None = _SWEEP_DEFAULT_WORKLOAD,
 ) -> registry_lib.BenchmarkSpec:
   return registry_lib.BenchmarkSpec(
       name=name,
       factory=_factory,
-      stepper=stepper,
+      step=step,
       presubmit=_RUN,
       workload=workload,
       batch_sweep=batch_sweep or registry_lib.BatchSweep(),
@@ -548,9 +548,7 @@ _SWEEP_REGISTRY = {
     "charlie": _make_sweep_spec(
         "charlie", batch_sweep=registry_lib.BatchSweep.disabled("packed")
     ),
-    "delta": _make_sweep_spec(
-        "delta", stepper=step_lib.StepperType.DECODER_ONLY_DECODE
-    ),
+    "delta": _make_sweep_spec("delta", step=descriptors.Decode()),
     "echo": _make_sweep_spec("echo", workload=None),
 }
 

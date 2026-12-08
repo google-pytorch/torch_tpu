@@ -25,7 +25,9 @@ def real_loss(model, input_args, input_kwargs) -> torch.Tensor:
   out.sum()`). The fallback measures a different backward graph when a model
   has a fused loss path that wasn't triggered (e.g. it only returns `.loss` when
   passed `labels=`), so it would miss the loss/softmax/cross_entropy backward
-  and measure the wrong thing.
+  and measure the wrong thing. When `Training.loss` is `None`,
+  `SingleTraceTrainer` (unless both positional and keyword inputs are present)
+  and TorchAX retain their existing `.logits` fallback.
 
   Raises TypeError if it cannot find loss value in the model output.
   """
@@ -52,8 +54,7 @@ def real_loss(model, input_args, input_kwargs) -> torch.Tensor:
   else:
     raise TypeError(
         f"real_loss found no loss in {type(out).__name__}. Pass"
-        " step_kwargs={'compute_loss': ...}, or use grad_probe for pure"
-        " perf."
+        " Training(loss=...), or use grad_probe for pure perf."
     )
 
   if not torch.is_tensor(loss):
