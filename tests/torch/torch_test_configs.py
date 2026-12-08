@@ -132,9 +132,6 @@ TEST_EXCLUSIONS: Final[_TestExclusions] = {
         # TODO(b/581257203): Re-enable once multi-threaded FSDP stream sync is fixed.
         "TestFullyShardCustomAllocation": ["test_strided_allocation"],
     },
-    "distributed/fsdp/test_utils": {
-        "TestUtils": ["test_apply_to_tensors"],
-    },
     "distributed/pipelining/test_microbatch": {
         "MicrobatchTestsDevices": [
             "test_split_block_mask",
