@@ -19,6 +19,7 @@
 #include <array>
 #include <cstdint>
 #include <iostream>
+#include <limits>
 #include <optional>
 #include <string>
 #include <vector>
@@ -69,6 +70,7 @@
 namespace torch_tpu {
 namespace {
 
+using absl_testing::IsOk;
 using absl_testing::StatusIs;
 using ::testing::AllOf;
 using testing::ElementsAre;
@@ -761,6 +763,59 @@ TEST(CastIfNeeded, I32ToF32) {
   mlir::RankedTensorType float_type =
       mlir::RankedTensorType::get({}, op_builder.getF32Type());
   EXPECT_EQ(result.getType(), float_type);
+}
+
+TEST(CastIfNeeded, ComplexSafeConversions) {
+  OpBuilderUtilsBuilder op_builder_utils_builder;
+  mlir::ModuleBuilder& mb = op_builder_utils_builder.get();
+  mlir::func::FunctionBuilder fb(mb, "main");
+  mlir::OpBuilder& op_builder = fb.getOpBuilder();
+  mlir::MlirOp f64_op = mlir::func::Argument(
+      fb, mlir::RankedTensorType::get({2}, op_builder.getF64Type()));
+
+  TT_ASSERT_OK_AND_ASSIGN(mlir::MlirOp c128_op,
+                          CastIfNeeded(f64_op, mlir::ElementType::COMPLEXF64));
+  TT_ASSERT_OK_AND_ASSIGN(mlir::MlirOp c64_op,
+                          CastIfNeeded(c128_op, mlir::ElementType::COMPLEXF32));
+  mlir::func::Return(fb, c64_op);
+
+  mlir::OwningOpRef<mlir::ModuleOp> module = mb.build();
+  ASSERT_TRUE(mlir::succeeded(mlir::verify(*module)));
+
+  bool saw_real = false;
+  bool saw_imag = false;
+  bool saw_c128_complex = false;
+  bool saw_c64_complex = false;
+  const mlir::Type c128_type = mlir::ComplexType::get(op_builder.getF64Type());
+  const mlir::Type c64_type = mlir::ComplexType::get(op_builder.getF32Type());
+
+  module->walk([&](mlir::Operation* op) {
+    if (auto convert_op = mlir::dyn_cast<mlir::stablehlo::ConvertOp>(op)) {
+      const mlir::Type in_elem =
+          mlir::cast<mlir::ShapedType>(convert_op.getOperand().getType())
+              .getElementType();
+      const mlir::Type out_elem =
+          mlir::cast<mlir::ShapedType>(convert_op.getResult().getType())
+              .getElementType();
+      EXPECT_FALSE(mlir::isa<mlir::ComplexType>(in_elem));
+      EXPECT_FALSE(mlir::isa<mlir::ComplexType>(out_elem));
+    } else if (mlir::isa<mlir::stablehlo::RealOp>(op)) {
+      saw_real = true;
+    } else if (mlir::isa<mlir::stablehlo::ImagOp>(op)) {
+      saw_imag = true;
+    } else if (auto complex_op =
+                   mlir::dyn_cast<mlir::stablehlo::ComplexOp>(op)) {
+      const mlir::Type elem =
+          mlir::cast<mlir::ShapedType>(complex_op.getResult().getType())
+              .getElementType();
+      if (elem == c128_type) saw_c128_complex = true;
+      if (elem == c64_type) saw_c64_complex = true;
+    }
+  });
+  EXPECT_TRUE(saw_real);
+  EXPECT_TRUE(saw_imag);
+  EXPECT_TRUE(saw_c128_complex);
+  EXPECT_TRUE(saw_c64_complex);
 }
 
 TEST(InferSize, WorksWithDimsAndScalars) {
@@ -1629,6 +1684,30 @@ TEST(GetStaticShape, ReturnsUpperBoundsForBoundedDims) {
   EXPECT_THAT(GetStaticShape(op), ElementsAre(2, 13, 5));
 }
 
+TEST(ValidateDynamicBoundsFitInt32,
+     AllowsStaticAboveInt32MaxAndBoundedWithinInt32Max) {
+  OpBuilderUtilsBuilder op_builder_utils_builder;
+  mlir::ModuleBuilder& mb = op_builder_utils_builder.get();
+  mlir::func::FunctionBuilder fb(mb, "main");
+  mlir::MlirOp input = MakeBoundedArg(
+      fb, {int64_t{1} << 31, std::numeric_limits<int32_t>::max()},
+      /*bound_dims=*/{1});
+  EXPECT_THAT(ValidateDynamicBoundsFitInt32(input), IsOk());
+}
+
+TEST(ValidateDynamicBoundsFitInt32, RejectsBoundedDimAboveInt32Max) {
+  OpBuilderUtilsBuilder op_builder_utils_builder;
+  mlir::ModuleBuilder& mb = op_builder_utils_builder.get();
+  mlir::func::FunctionBuilder fb(mb, "main");
+  mlir::MlirOp input =
+      MakeBoundedArg(fb, {4, int64_t{1} << 31}, /*bound_dims=*/{1});
+  EXPECT_THAT(
+      ValidateDynamicBoundsFitInt32(input),
+      StatusIs(error::kInvalidArgument,
+               HasSubstr("bounded dynamic dimension 1 upper bound 2147483648 "
+                         "exceeds int32 maximum")));
+}
+
 TEST(MakeStaticAtBounds, BoundedDimsLiftedToStaticUpperBounds) {
   OpBuilderUtilsBuilder op_builder_utils_builder;
   mlir::ModuleBuilder& mb = op_builder_utils_builder.get();
@@ -1859,6 +1938,21 @@ TEST(BuildMaybeSlice, OtherBoundedDimKept) {
   EXPECT_TRUE(dims[0].boundOp.has_value());
   EXPECT_EQ(dims[1].size, 4);
   EXPECT_FALSE(dims[1].boundOp.has_value());
+}
+
+TEST(BuildMaybeSlice, RejectsBoundedDimAboveInt32Max) {
+  OpBuilderUtilsBuilder op_builder_utils_builder;
+  mlir::ModuleBuilder& mb = op_builder_utils_builder.get();
+  mlir::func::FunctionBuilder fb(mb, "main");
+  mlir::MlirOp input =
+      MakeBoundedArg(fb, {4, int64_t{1} << 31}, /*bound_dims=*/{1});
+  EXPECT_THAT(
+      BuildMaybeSlice(input, /*dimension=*/1, /*left_pad=*/-1,
+                      /*right_pad=*/0)
+          .status(),
+      StatusIs(error::kInvalidArgument,
+               HasSubstr("bounded dynamic dimension 1 upper bound 2147483648 "
+                         "exceeds int32 maximum")));
 }
 
 TEST(ClampLike, StaticOperandEmitsClamp) {
@@ -3394,6 +3488,179 @@ TEST(GetNonzeroMask, Bf16BoundedDynamicPreservesBounds) {
   EXPECT_TRUE(IsBooleanType(mask_type));
   EXPECT_THAT(GetStaticShape(mask), ElementsAre(8, 3));
   EXPECT_THAT(GetBoundedDims(mask), ElementsAre(0));
+}
+
+TEST(UnsqueezeTest, MultiBoundedDimsUsesDynamicReshape) {
+  OpBuilderUtilsBuilder op_builder_utils_builder;
+  mlir::ModuleBuilder& mb = op_builder_utils_builder.get();
+  mlir::func::FunctionBuilder fb(mb, "main");
+  mlir::MlirOp arg = MakeBoundedArg(fb, {8, 16}, {0, 1});
+  TT_ASSERT_OK_AND_ASSIGN(mlir::MlirOp unsqueezed, Unsqueeze(arg, 1));
+  mlir::func::Return(fb, unsqueezed);
+
+  mlir::RankedTensorType out_type = GetTensorTypeOrDie(unsqueezed);
+  EXPECT_EQ(out_type.getRank(), 3);
+  EXPECT_TRUE(out_type.isDynamicDim(0));
+  EXPECT_FALSE(out_type.isDynamicDim(1));
+  EXPECT_EQ(out_type.getDimSize(1), 1);
+  EXPECT_TRUE(out_type.isDynamicDim(2));
+  EXPECT_EQ(GetStaticShape(unsqueezed), (Dimensions{8, 1, 16}));
+  mlir::OwningOpRef<mlir::ModuleOp> module = mb.build();
+  ASSERT_TRUE(mlir::succeeded(mlir::verify(module.get())));
+}
+
+TEST(ComplexSafeConvertElementTypeTest, HandlesComplexConversions) {
+  OpBuilderUtilsBuilder op_builder_utils_builder;
+  mlir::ModuleBuilder& mb = op_builder_utils_builder.get();
+  mlir::func::FunctionBuilder fb(mb, "main");
+  mlir::RankedTensorType c64_type = mlir::RankedTensorType::get(
+      {4},
+      mlir::getElementType(mb.getContext(), mlir::ElementType::COMPLEXF32));
+  mlir::RankedTensorType c128_type = mlir::RankedTensorType::get(
+      {4},
+      mlir::getElementType(mb.getContext(), mlir::ElementType::COMPLEXF64));
+  mlir::RankedTensorType i32_type = mlir::RankedTensorType::get(
+      {4}, mlir::getElementType(mb.getContext(), mlir::ElementType::I32));
+  mlir::MlirOp c64_arg = mlir::func::Argument(fb, c64_type);
+  mlir::MlirOp c128_arg = mlir::func::Argument(fb, c128_type);
+  mlir::MlirOp i32_arg = mlir::func::Argument(fb, i32_type);
+  mlir::MlirOp bounded_f32 = MakeBoundedArg(fb, {8}, {0});
+
+  TT_ASSERT_OK_AND_ASSIGN(
+      mlir::MlirOp i32_to_f32,
+      ComplexSafeConvertElementType(i32_arg, mlir::ElementType::F32));
+  TT_ASSERT_OK_AND_ASSIGN(
+      mlir::MlirOp i32_to_c64,
+      ComplexSafeConvertElementType(i32_arg, mlir::ElementType::COMPLEXF32));
+  TT_ASSERT_OK_AND_ASSIGN(
+      mlir::MlirOp c64_to_f32,
+      ComplexSafeConvertElementType(c64_arg, mlir::ElementType::F32));
+  TT_ASSERT_OK_AND_ASSIGN(
+      mlir::MlirOp c64_to_i32,
+      ComplexSafeConvertElementType(c64_arg, mlir::ElementType::I32));
+  TT_ASSERT_OK_AND_ASSIGN(
+      mlir::MlirOp c64_to_pred,
+      ComplexSafeConvertElementType(c64_arg, mlir::ElementType::PRED));
+  TT_ASSERT_OK_AND_ASSIGN(
+      mlir::MlirOp c128_to_f64,
+      ComplexSafeConvertElementType(c128_arg, mlir::ElementType::F64));
+  TT_ASSERT_OK_AND_ASSIGN(
+      mlir::MlirOp c128_to_f32,
+      ComplexSafeConvertElementType(c128_arg, mlir::ElementType::F32));
+  TT_ASSERT_OK_AND_ASSIGN(
+      mlir::MlirOp c128_to_pred,
+      ComplexSafeConvertElementType(c128_arg, mlir::ElementType::PRED));
+  TT_ASSERT_OK_AND_ASSIGN(mlir::MlirOp bounded_c64,
+                          ComplexSafeConvertElementType(
+                              bounded_f32, mlir::ElementType::COMPLEXF32));
+  TT_ASSERT_OK_AND_ASSIGN(
+      mlir::MlirOp bounded_pred,
+      ComplexSafeConvertElementType(bounded_c64, mlir::ElementType::PRED));
+  mlir::func::Return(
+      fb, {i32_to_f32, i32_to_c64, c64_to_f32, c64_to_i32, c64_to_pred,
+           c128_to_f64, c128_to_f32, c128_to_pred, bounded_c64, bounded_pred});
+
+  EXPECT_EQ(GetElementTypeOrDie(i32_to_f32), mlir::ElementType::F32);
+  EXPECT_TRUE(mlir::isa<mlir::stablehlo::ConvertOp>(
+      i32_to_f32.getValue().getDefiningOp()));
+  EXPECT_EQ(GetElementTypeOrDie(i32_to_c64), mlir::ElementType::COMPLEXF32);
+  EXPECT_EQ(GetElementTypeOrDie(c64_to_f32), mlir::ElementType::F32);
+  EXPECT_TRUE(mlir::isa<mlir::stablehlo::RealOp>(
+      c64_to_f32.getValue().getDefiningOp()));
+  EXPECT_EQ(GetElementTypeOrDie(c64_to_i32), mlir::ElementType::I32);
+  auto c64_to_i32_op = mlir::dyn_cast<mlir::stablehlo::ConvertOp>(
+      c64_to_i32.getValue().getDefiningOp());
+  ASSERT_TRUE(c64_to_i32_op != nullptr);
+  EXPECT_TRUE(mlir::isa<mlir::stablehlo::RealOp>(
+      c64_to_i32_op.getOperand().getDefiningOp()));
+  EXPECT_EQ(GetElementTypeOrDie(c64_to_pred), mlir::ElementType::PRED);
+  EXPECT_TRUE(
+      mlir::isa<mlir::stablehlo::OrOp>(c64_to_pred.getValue().getDefiningOp()));
+  EXPECT_EQ(GetElementTypeOrDie(c128_to_f64), mlir::ElementType::F64);
+  EXPECT_TRUE(mlir::isa<mlir::stablehlo::RealOp>(
+      c128_to_f64.getValue().getDefiningOp()));
+  EXPECT_EQ(GetElementTypeOrDie(c128_to_f32), mlir::ElementType::F32);
+  EXPECT_EQ(GetElementTypeOrDie(c128_to_pred), mlir::ElementType::PRED);
+  EXPECT_TRUE(mlir::isa<mlir::stablehlo::OrOp>(
+      c128_to_pred.getValue().getDefiningOp()));
+  EXPECT_TRUE(GetTensorTypeOrDie(bounded_c64).isDynamicDim(0));
+  EXPECT_TRUE(GetTensorTypeOrDie(bounded_pred).isDynamicDim(0));
+  EXPECT_TRUE(mlir::isa<mlir::stablehlo::OrOp>(
+      bounded_pred.getValue().getDefiningOp()));
+  mlir::OwningOpRef<mlir::ModuleOp> module = mb.build();
+  ASSERT_TRUE(mlir::succeeded(mlir::verify(module.get())));
+}
+
+TEST(ResolveDynamicIndexTest, ResolvesNegativeDynamicAndStaticIndices) {
+  OpBuilderUtilsBuilder op_builder_utils_builder;
+  mlir::ModuleBuilder& mb = op_builder_utils_builder.get();
+  mlir::func::FunctionBuilder fb(mb, "main");
+  mlir::MlirOp arg = MakeBoundedArg(fb, {8, 5}, {0});
+
+  mlir::MlirOp dyn_neg = ResolveDynamicIndex(arg, /*dim=*/0, /*raw_index=*/-1,
+                                             /*wrapped_index=*/7);
+  mlir::MlirOp static_neg = ResolveDynamicIndex(
+      arg, /*dim=*/1, /*raw_index=*/-1, /*wrapped_index=*/4);
+  mlir::MlirOp dyn_pos = ResolveDynamicIndex(arg, /*dim=*/0, /*raw_index=*/2,
+                                             /*wrapped_index=*/2);
+  mlir::func::Return(fb, {dyn_neg, static_neg, dyn_pos});
+
+  EXPECT_EQ(GetElementTypeOrDie(dyn_neg), mlir::ElementType::I64);
+  EXPECT_TRUE(
+      mlir::isa<mlir::stablehlo::MaxOp>(dyn_neg.getValue().getDefiningOp()));
+
+  auto expect_i64_scalar_constant = [](mlir::MlirOp op, int64_t expected) {
+    EXPECT_EQ(GetElementTypeOrDie(op), mlir::ElementType::I64);
+    auto const_op = mlir::dyn_cast<mlir::stablehlo::ConstantOp>(
+        op.getValue().getDefiningOp());
+    ASSERT_TRUE(const_op != nullptr);
+    auto dense_attr =
+        mlir::dyn_cast<mlir::DenseElementsAttr>(const_op.getValue());
+    ASSERT_TRUE(dense_attr != nullptr);
+    ASSERT_TRUE(dense_attr.isSplat());
+    EXPECT_EQ(dense_attr.getSplatValue<int64_t>(), expected);
+  };
+  expect_i64_scalar_constant(static_neg, 4);
+  expect_i64_scalar_constant(dyn_pos, 2);
+
+  mlir::OwningOpRef<mlir::ModuleOp> module = mb.build();
+  ASSERT_TRUE(mlir::succeeded(mlir::verify(module.get())));
+}
+
+TEST(ClampToTargetBoundsTest, ClampsLargerBoundedOperandToStaticAndBounded) {
+  OpBuilderUtilsBuilder op_builder_utils_builder;
+  mlir::ModuleBuilder& mb = op_builder_utils_builder.get();
+  mlir::func::FunctionBuilder fb(mb, "main");
+  mlir::MlirOp src_bounded = MakeBoundedArg(fb, {10, 1}, {0});
+  mlir::MlirOp target_static = MakeBoundedArg(fb, {4, 5}, {});
+  mlir::MlirOp target_bounded = MakeBoundedArg(fb, {6, 5}, {0});
+
+  mlir::MlirOp clamped_static = ClampToTargetBounds(src_bounded, target_static);
+  mlir::MlirOp clamped_bounded =
+      ClampToTargetBounds(src_bounded, target_bounded);
+  mlir::func::Return(fb, {clamped_static, clamped_bounded});
+
+  EXPECT_TRUE(GetTensorTypeOrDie(clamped_static).hasStaticShape());
+  EXPECT_EQ(GetStaticShape(clamped_static), (Dimensions{4, 1}));
+  EXPECT_TRUE(GetTensorTypeOrDie(clamped_bounded).isDynamicDim(0));
+  EXPECT_EQ(GetStaticShape(clamped_bounded), (Dimensions{6, 1}));
+  mlir::OwningOpRef<mlir::ModuleOp> module = mb.build();
+  ASSERT_TRUE(mlir::succeeded(mlir::verify(module.get())));
+}
+
+TEST(ClampToTargetBoundsTest, ReturnsOperandUnchangedWhenWithinTargetBounds) {
+  OpBuilderUtilsBuilder op_builder_utils_builder;
+  mlir::ModuleBuilder& mb = op_builder_utils_builder.get();
+  mlir::func::FunctionBuilder fb(mb, "main");
+  mlir::MlirOp src_bounded = MakeBoundedArg(fb, {4, 1}, {0});
+  mlir::MlirOp target_bounded = MakeBoundedArg(fb, {6, 5}, {0});
+
+  mlir::MlirOp result = ClampToTargetBounds(src_bounded, target_bounded);
+  mlir::func::Return(fb, result);
+
+  EXPECT_EQ(result.getValue(), src_bounded.getValue());
+  mlir::OwningOpRef<mlir::ModuleOp> module = mb.build();
+  ASSERT_TRUE(mlir::succeeded(mlir::verify(module.get())));
 }
 
 }  // namespace
