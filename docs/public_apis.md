@@ -29,11 +29,13 @@ and its removal go through the deprecation process.
 *   `torch.accelerator.device_count`
 *   `torch.accelerator.device_index`
 *   `torch.accelerator.empty_cache`
+*   `torch.accelerator.empty_host_cache`
 *   `torch.accelerator.get_memory_info`
 *   `torch.accelerator.is_available`
 *   `torch.accelerator.max_memory_allocated`
 *   `torch.accelerator.max_memory_reserved`
 *   `torch.accelerator.memory.empty_cache`
+*   `torch.accelerator.memory.empty_host_cache`
 *   `torch.accelerator.memory.get_memory_info`
 *   `torch.accelerator.memory.max_memory_allocated`
 *   `torch.accelerator.memory.max_memory_reserved`

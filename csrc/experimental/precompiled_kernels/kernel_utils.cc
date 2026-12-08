@@ -222,25 +222,23 @@ UnboundedDynamicExecutionMetadata MakeUnaryDonatedOutputMetadata(
          "TorchTPU bug.";
   return UnboundedDynamicExecutionMetadata{
       .logical_input_to_pjrt_param = {0},
-      .donated_output_params =
-          {
-              UnboundedDynamicExecutionMetadata::DonatedOutputParam{
-                  .logical_output_idx = 0,
-                  .pjrt_param_idx = 1,
-                  .physical_shape_fn = std::move(physical_shape_fn),
-              },
+      .donated_output_params = {
+          UnboundedDynamicExecutionMetadata::DonatedOutputParam{
+              .logical_output_idx = 0,
+              .pjrt_param_idx = 1,
+              .physical_shape_fn = std::move(physical_shape_fn),
           },
-      .metadata_params =
-          {
-              UnboundedDynamicExecutionMetadata::MetadataParamBinding{
-                  .buffer_pjrt_idx = 0,  // Input -> its dimensions
-                  .shape_pjrt_idx = 2,
-              },
-              UnboundedDynamicExecutionMetadata::MetadataParamBinding{
-                  .buffer_pjrt_idx = 1,  // Output view -> its dimensions
-                  .shape_pjrt_idx = 3,
-              },
+      },
+      .metadata_params = {
+          UnboundedDynamicExecutionMetadata::MetadataParamBinding{
+              .buffer_pjrt_idx = 0,  // Input -> its dimensions
+              .shape_pjrt_idx = 2,
           },
+          UnboundedDynamicExecutionMetadata::MetadataParamBinding{
+              .buffer_pjrt_idx = 1,  // Output view -> its dimensions
+              .shape_pjrt_idx = 3,
+          },
+      },
       .pjrt_param_shapes = std::move(pjrt_param_shapes),
       .output_transform = std::move(output_transform),
       .is_compatible = std::move(is_compatible),
