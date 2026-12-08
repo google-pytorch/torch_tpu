@@ -242,6 +242,108 @@ class ModuleRegistryTest(seed_test_utils.RepeatableTest):
 
     self.assertEqual(out.shape, expected_output_shape)
 
+  def test_timm_list_modules_flat_and_hf_hub(self):
+    tmpdir = pathlib.Path(self.create_tempdir().full_path)
+    flat_dir = tmpdir / "timm" / "mobilenetv3_small_050"
+    flat_dir.mkdir(parents=True)
+    (flat_dir / "mobilenetv3_small_050.pth").write_bytes(b"")
+    (flat_dir / ".cache").mkdir()
+    (tmpdir / "timm" / "empty_org").mkdir(parents=True)
+    (tmpdir / "timm" / "myorg" / "my-mobilenet").mkdir(parents=True)
+    (tmpdir / "timm" / "myorg" / ".cache").mkdir()
+
+    provider = module_registry.TimmProvider(base_path=str(tmpdir))
+    self.assertCountEqual(
+        provider.list_modules(),
+        ["mobilenetv3_small_050", "myorg/my-mobilenet"],
+    )
+
+  def test_timm_offline_hf_hub_config(self):
+    tmpdir = pathlib.Path(self.create_tempdir().full_path)
+    cases = [
+        (
+            "myorg/my-mobilenet",
+            {
+                "architecture": "mobilenetv3_small_050",
+                "num_classes": 7,
+                "pretrained_cfg": {"input_size": [3, 128, 128]},
+            },
+            (1, 3, 128, 128),
+            (1, 7),
+        ),
+        (
+            "otherorg/custom-cls",
+            {
+                "timm_id": "mobilenetv3_small_050",
+                "num_classes": 8,
+                "image_size": 160,
+            },
+            (1, 3, 160, 160),
+            (1, 8),
+        ),
+        (
+            "vitorg/custom-vit",
+            {
+                "architecture": "vit_tiny_patch16_224.unregistered_tag",
+                "num_classes": 5,
+                "pretrained_cfg": {"input_size": [3, 128, 128]},
+            },
+            (1, 3, 128, 128),
+            (1, 5),
+        ),
+        (
+            "legacyorg/single-dict-model",
+            {
+                "architecture": "mobilenetv3_small_050",
+                "input_size": [3, 160, 160],
+                "num_classes": 99,
+                "global_pool": "max",
+                "model_args": {"num_classes": 6},
+            },
+            (1, 3, 160, 160),
+            (1, 6),
+        ),
+    ]
+    for name, cfg, _, _ in cases:
+      model_dir = tmpdir / "timm" / name
+      model_dir.mkdir(parents=True)
+      (model_dir / "config.json").write_text(json.dumps(cfg))
+
+    provider = module_registry.TimmProvider(base_path=str(tmpdir))
+    for name, _, expected_in, expected_out in cases:
+      with self.subTest(name=name):
+        spec = provider.get_module_spec(name)
+        args, _ = spec.sample_inputs_factory()
+        self.assertEqual(args[0].shape, expected_in)
+        model = spec.module_factory()
+        self.assertEqual(model(*args).shape, expected_out)
+
+  def test_timm_offline_hf_hub_load_weights(self):
+    tmpdir = pathlib.Path(self.create_tempdir().full_path)
+    model_dir = tmpdir / "timm" / "myorg" / "my-mobilenet"
+    model_dir.mkdir(parents=True)
+    (model_dir / "config.json").write_text(
+        json.dumps({
+            "architecture": "mobilenetv3_small_050",
+            "num_classes": 7,
+            "pretrained_cfg": {"input_size": [3, 128, 128]},
+        })
+    )
+
+    provider = module_registry.TimmProvider(base_path=str(tmpdir))
+    ref_model = provider.get_module_spec("myorg/my-mobilenet").module_factory()
+    torch.save(ref_model.state_dict(), model_dir / "my-mobilenet.pth")
+
+    loaded_spec = provider.get_module_spec(
+        "myorg/my-mobilenet", load_weights=True
+    )
+    loaded_args, _ = loaded_spec.sample_inputs_factory()
+    loaded_model = loaded_spec.module_factory()
+    self.assertEqual(loaded_model(*loaded_args).shape, (1, 7))
+    self.assertTrue(
+        torch.equal(loaded_model.classifier.weight, ref_model.classifier.weight)
+    )
+
   def test_get_module_spec_qualified_name(self):
     module_spec = self.module_registry.get_module_spec(
         "timm/mobilenetv3_small_050"
