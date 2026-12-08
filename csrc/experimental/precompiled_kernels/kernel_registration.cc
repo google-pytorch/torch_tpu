@@ -31,28 +31,29 @@
 namespace torch_tpu {
 namespace {
 
-// Registers kernels with `UnboundedDynamicKernelRegistry` when constructed.
-// Prefer `TT_REGISTER_DYNAMIC_KERNEL` or `TT_REGISTER_DYNAMIC_KERNELS` over
-// instantiating this class directly.
-class UnboundedDynamicKernelRegistrar {
+// Registers kernels with `LegacyUnboundedDynamicKernelRegistry` when
+// constructed. Prefer `TT_REGISTER_LEGACY_DYNAMIC_KERNEL` or
+// `TT_REGISTER_LEGACY_DYNAMIC_KERNELS` over instantiating this class directly.
+class LegacyUnboundedDynamicKernelRegistrar {
  public:
-  explicit UnboundedDynamicKernelRegistrar(
-      UnboundedDynamicKernelRegistration registration) {
+  explicit LegacyUnboundedDynamicKernelRegistrar(
+      LegacyUnboundedDynamicKernelRegistration registration) {
     Register(std::move(registration));
   }
 
   // Registers `registrations` in order.
-  explicit UnboundedDynamicKernelRegistrar(
-      std::vector<UnboundedDynamicKernelRegistration> registrations) {
-    for (UnboundedDynamicKernelRegistration& registration : registrations) {
+  explicit LegacyUnboundedDynamicKernelRegistrar(
+      std::vector<LegacyUnboundedDynamicKernelRegistration> registrations) {
+    for (LegacyUnboundedDynamicKernelRegistration& registration :
+         registrations) {
       Register(std::move(registration));
     }
   }
 
  private:
-  static void Register(UnboundedDynamicKernelRegistration registration) {
+  static void Register(LegacyUnboundedDynamicKernelRegistration registration) {
     ABSL_CHECK_OK(  // CRASH_OK=static-init registration bug
-        UnboundedDynamicKernelRegistry::GetInstance().RegisterKernel(
+        LegacyUnboundedDynamicKernelRegistry::GetInstance().RegisterKernel(
             std::move(registration)));
   }
 };
@@ -61,17 +62,17 @@ class UnboundedDynamicKernelRegistrar {
 #define TT_REGISTER_DYNAMIC_KERNEL_CONCAT_(x, y) \
   TT_REGISTER_DYNAMIC_KERNEL_CONCAT_INNER_(x, y)
 
-// Registers an unbounded dynamic kernel with `UnboundedDynamicKernelRegistry`
-// at static initialization time. Invoke at namespace scope in a library built
-// with `alwayslink = True`:
+// Registers an unbounded dynamic kernel with
+// `LegacyUnboundedDynamicKernelRegistry` at static initialization time. Invoke
+// at namespace scope in a library built with `alwayslink = True`:
 //
-//   TT_REGISTER_DYNAMIC_KERNEL(GetFooUnboundedDynamicKernel());
+//   TT_REGISTER_LEGACY_DYNAMIC_KERNEL(GetFooUnboundedDynamicKernel());
 //
-// `registration` is an `UnboundedDynamicKernelRegistration`: an
-// `UnboundedDynamicKernel`, registered under its `key`, which graphs with that
-// key's extentless key find, and `additional_search_keys`, the extentless keys
-// of other graphs that can also find it. Each kernel defines its key next to
-// its builder, e.g. with `MakeUnboundedDynamicKernelCacheKey`.
+// `registration` is a `LegacyUnboundedDynamicKernelRegistration`: a
+// `LegacyUnboundedDynamicKernel`, registered under its `key`, which graphs with
+// that key's extentless key find, and `additional_search_keys`, the extentless
+// keys of other graphs that can also find it. Each kernel defines its key next
+// to its builder, e.g. with `MakeUnboundedDynamicKernelCacheKey`.
 //
 // The argument is evaluated during static initialization, so it must not
 // depend on dynamically initialized globals from other translation units
@@ -79,25 +80,25 @@ class UnboundedDynamicKernelRegistrar {
 //
 // Registering two kernels under the same key is a programming error and
 // crashes at startup.
-#define TT_REGISTER_DYNAMIC_KERNEL(registration)                        \
-  const ::torch_tpu::UnboundedDynamicKernelRegistrar                    \
+#define TT_REGISTER_LEGACY_DYNAMIC_KERNEL(registration)                 \
+  const ::torch_tpu::LegacyUnboundedDynamicKernelRegistrar              \
   TT_REGISTER_DYNAMIC_KERNEL_CONCAT_(kUnboundedDynamicKernelRegistrar_, \
                                      __COUNTER__)((registration))
 
 // Registers a list of unbounded dynamic kernels, in order, like
-// `TT_REGISTER_DYNAMIC_KERNEL`. `registrations` is a
-// `std::vector<UnboundedDynamicKernelRegistration>`:
+// `TT_REGISTER_LEGACY_DYNAMIC_KERNEL`. `registrations` is a
+// `std::vector<LegacyUnboundedDynamicKernelRegistration>`:
 //
-//   TT_REGISTER_DYNAMIC_KERNELS(GetNonzeroUnboundedDynamicKernels());
-#define TT_REGISTER_DYNAMIC_KERNELS(registrations)                      \
-  const ::torch_tpu::UnboundedDynamicKernelRegistrar                    \
+//   TT_REGISTER_LEGACY_DYNAMIC_KERNELS(GetNonzeroUnboundedDynamicKernels());
+#define TT_REGISTER_LEGACY_DYNAMIC_KERNELS(registrations)               \
+  const ::torch_tpu::LegacyUnboundedDynamicKernelRegistrar              \
   TT_REGISTER_DYNAMIC_KERNEL_CONCAT_(kUnboundedDynamicKernelRegistrar_, \
                                      __COUNTER__)((registrations))
 
-TT_REGISTER_DYNAMIC_KERNELS(GetMatmulUnboundedDynamicKernels());
-TT_REGISTER_DYNAMIC_KERNELS(GetNonzeroUnboundedDynamicKernels());
-TT_REGISTER_DYNAMIC_KERNEL(GetSortUnboundedDynamicKernel());
-TT_REGISTER_DYNAMIC_KERNELS(GetUniqueUnboundedDynamicKernels());
+TT_REGISTER_LEGACY_DYNAMIC_KERNELS(GetMatmulUnboundedDynamicKernels());
+TT_REGISTER_LEGACY_DYNAMIC_KERNELS(GetNonzeroUnboundedDynamicKernels());
+TT_REGISTER_LEGACY_DYNAMIC_KERNEL(GetSortUnboundedDynamicKernel());
+TT_REGISTER_LEGACY_DYNAMIC_KERNELS(GetUniqueUnboundedDynamicKernels());
 
 }  // namespace
 }  // namespace torch_tpu

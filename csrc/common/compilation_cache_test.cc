@@ -486,7 +486,7 @@ CompilationCacheKey LookupKey(const ExtentlessKey& extentless_key) {
 // The registry is process-wide and append-only, so each test uses its own name.
 DummyKernelKeys RegisterDummyKernelFor(
     std::string_view name,
-    UnboundedDynamicKernel::BuildFn build = CreateDummyExecutable,
+    LegacyUnboundedDynamicKernel::BuildFn build = CreateDummyExecutable,
     const DummyKernelLoading loading = DummyKernelLoading::kEnabledByDefault,
     const absl::Span<const ExtentlessKey> additional_search_keys = {}) {
   CompilationCacheKey kernel_key(
@@ -925,7 +925,8 @@ TEST_F(CompilationCacheTest,
 bool IsCompatibleMustNotBeCalled(absl::Span<const Shape>,
                                  absl::Span<const Shape>) {
   ADD_FAILURE() << "CompilationCache must not query "
-                   "UnboundedDynamicKernelRegistry with bounded-dynamic shapes";
+                   "LegacyUnboundedDynamicKernelRegistry with bounded-dynamic "
+                   "shapes";
   return true;
 }
 
@@ -952,13 +953,13 @@ TEST_P(UnboundedDynamicBoundedDynamicSkipTest, SkipsRegistryQuery) {
   UnboundedDynamicExecutionMetadata dynamic_meta;
   dynamic_meta.is_compatible = IsCompatibleMustNotBeCalled;
   const absl::Status status =
-      UnboundedDynamicKernelRegistry::GetInstance().RegisterKernel(
-          UnboundedDynamicKernelRegistration{
-              .kernel =
-                  UnboundedDynamicKernel{.build = CreateDummyExecutable,
-                                         .metadata = std::move(dynamic_meta),
-                                         .key = kernel_key,
-                                         .enabled_by_default = true}});
+      LegacyUnboundedDynamicKernelRegistry::GetInstance().RegisterKernel(
+          LegacyUnboundedDynamicKernelRegistration{
+              .kernel = LegacyUnboundedDynamicKernel{
+                  .build = CreateDummyExecutable,
+                  .metadata = std::move(dynamic_meta),
+                  .key = kernel_key,
+                  .enabled_by_default = true}});
   ASSERT_TRUE(status.ok() || absl::IsAlreadyExists(status)) << status;
   const CompilationCacheKey lookup_key =
       LookupKey(kernel_key.graph_key().extentless_key());

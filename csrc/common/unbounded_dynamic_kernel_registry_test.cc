@@ -91,12 +91,12 @@ CompilationCacheKey DummyKey(const ExtentlessKey& extentless_key,
 // Returns a registration of a dummy kernel under `key`, for graphs with `key`'s
 // extentless key or any of `additional_search_keys` whose shapes
 // `is_compatible` accepts.
-UnboundedDynamicKernelRegistration DummyRegistration(
+LegacyUnboundedDynamicKernelRegistration DummyRegistration(
     const CompilationCacheKey& key,
     const UnboundedDynamicExecutionMetadata::CompatibilityFunc is_compatible,
     std::vector<ExtentlessKey> additional_search_keys = {}) {
   return {
-      .kernel = UnboundedDynamicKernel{
+      .kernel = LegacyUnboundedDynamicKernel{
           .build = &BuildDummyKernel,
           .metadata =
               UnboundedDynamicExecutionMetadata{.is_compatible = is_compatible},
@@ -113,10 +113,10 @@ Shape Rank3Input() {
 }
 Shape Output() { return Shape(Dimensions({5, 2}), mlir::ElementType::I64); }
 
-TEST(UnboundedDynamicKernelRegistryTest,
+TEST(LegacyUnboundedDynamicKernelRegistryTest,
      FindUnboundedDynamicKernelSkipsIncompatibleKernels) {
-  UnboundedDynamicKernelRegistry& registry =
-      UnboundedDynamicKernelRegistry::GetInstance();
+  LegacyUnboundedDynamicKernelRegistry& registry =
+      LegacyUnboundedDynamicKernelRegistry::GetInstance();
   const ExtentlessKey extentless_key = DummyExtentlessKey("skips_incompatible");
   const CompilationCacheKey rank1_key = DummyKey(extentless_key, 1);
   const CompilationCacheKey rank2_key = DummyKey(extentless_key, 2);
@@ -133,8 +133,9 @@ TEST(UnboundedDynamicKernelRegistryTest,
 
   // The incompatible rank-1 kernel is skipped, and the rank-2 kernel is
   // returned rather than the later, also compatible, catch-all kernel.
-  const UnboundedDynamicKernel* kernel = registry.FindUnboundedDynamicKernel(
-      extentless_key, {Rank2Input()}, {Output()});
+  const LegacyUnboundedDynamicKernel* kernel =
+      registry.FindUnboundedDynamicKernel(extentless_key, {Rank2Input()},
+                                          {Output()});
   ASSERT_NE(kernel, nullptr);
   EXPECT_EQ(kernel->key, rank2_key);
   EXPECT_EQ(kernel->build, &BuildDummyKernel);
@@ -146,10 +147,10 @@ TEST(UnboundedDynamicKernelRegistryTest,
   EXPECT_EQ(kernel->key, any_key);
 }
 
-TEST(UnboundedDynamicKernelRegistryTest,
+TEST(LegacyUnboundedDynamicKernelRegistryTest,
      FindUnboundedDynamicKernelReturnsNullIfNoMatch) {
-  UnboundedDynamicKernelRegistry& registry =
-      UnboundedDynamicKernelRegistry::GetInstance();
+  LegacyUnboundedDynamicKernelRegistry& registry =
+      LegacyUnboundedDynamicKernelRegistry::GetInstance();
   const ExtentlessKey extentless_key = DummyExtentlessKey("no_match");
   ASSERT_THAT(registry.RegisterKernel(DummyRegistration(
                   DummyKey(extentless_key), AcceptsRank1Input)),
@@ -166,9 +167,10 @@ TEST(UnboundedDynamicKernelRegistryTest,
             nullptr);
 }
 
-TEST(UnboundedDynamicKernelRegistryTest, RegisterKernelRejectsDuplicateKey) {
-  UnboundedDynamicKernelRegistry& registry =
-      UnboundedDynamicKernelRegistry::GetInstance();
+TEST(LegacyUnboundedDynamicKernelRegistryTest,
+     RegisterKernelRejectsDuplicateKey) {
+  LegacyUnboundedDynamicKernelRegistry& registry =
+      LegacyUnboundedDynamicKernelRegistry::GetInstance();
   const ExtentlessKey extentless_key = DummyExtentlessKey("duplicate_key");
   const CompilationCacheKey key = DummyKey(extentless_key);
   ASSERT_THAT(
@@ -185,16 +187,17 @@ TEST(UnboundedDynamicKernelRegistryTest, RegisterKernelRejectsDuplicateKey) {
                                                 {Output()}),
             nullptr);
   // The first registration is kept.
-  const UnboundedDynamicKernel* first = registry.FindUnboundedDynamicKernel(
-      extentless_key, {Rank1Input()}, {Output()});
+  const LegacyUnboundedDynamicKernel* first =
+      registry.FindUnboundedDynamicKernel(extentless_key, {Rank1Input()},
+                                          {Output()});
   ASSERT_NE(first, nullptr);
   EXPECT_EQ(first->metadata.is_compatible, &AcceptsRank1Input);
 }
 
-TEST(UnboundedDynamicKernelRegistryTest,
+TEST(LegacyUnboundedDynamicKernelRegistryTest,
      FindUnboundedDynamicKernelFindsAKernelThroughEachOfItsExtentlessKeys) {
-  UnboundedDynamicKernelRegistry& registry =
-      UnboundedDynamicKernelRegistry::GetInstance();
+  LegacyUnboundedDynamicKernelRegistry& registry =
+      LegacyUnboundedDynamicKernelRegistry::GetInstance();
   const ExtentlessKey own_key = DummyExtentlessKey("several_keys_kernel");
   const ExtentlessKey other_key = DummyExtentlessKey("several_keys_other");
   const CompilationCacheKey key = DummyKey(own_key);
@@ -203,7 +206,7 @@ TEST(UnboundedDynamicKernelRegistryTest,
               IsOk());
 
   // The extentless key of the kernel's own key finds it.
-  const UnboundedDynamicKernel* found =
+  const LegacyUnboundedDynamicKernel* found =
       registry.FindUnboundedDynamicKernel(own_key, {Rank1Input()}, {Output()});
   ASSERT_NE(found, nullptr);
   EXPECT_EQ(found->key, key);

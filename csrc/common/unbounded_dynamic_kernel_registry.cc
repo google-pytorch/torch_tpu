@@ -30,19 +30,20 @@
 
 namespace torch_tpu {
 
-UnboundedDynamicKernelRegistry& UnboundedDynamicKernelRegistry::GetInstance() {
-  static absl::NoDestructor<UnboundedDynamicKernelRegistry> instance;
+LegacyUnboundedDynamicKernelRegistry&
+LegacyUnboundedDynamicKernelRegistry::GetInstance() {
+  static absl::NoDestructor<LegacyUnboundedDynamicKernelRegistry> instance;
   return *instance;
 }
 
-absl::Status UnboundedDynamicKernelRegistry::RegisterKernel(
-    UnboundedDynamicKernelRegistration registration) {
+absl::Status LegacyUnboundedDynamicKernelRegistry::RegisterKernel(
+    LegacyUnboundedDynamicKernelRegistration registration) {
   TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=unreachable from Python.
       !kernels_.contains(registration.kernel.key), error::kAlreadyExists)
       << "an unbounded dynamic kernel is already registered for key "
       << registration.kernel.key;
-  auto owned =
-      std::make_unique<UnboundedDynamicKernel>(std::move(registration.kernel));
+  auto owned = std::make_unique<LegacyUnboundedDynamicKernel>(
+      std::move(registration.kernel));
   extentless_map_[owned->key.graph_key().extentless_key()].push_back(
       owned.get());
   for (const ExtentlessKey& extentless_key :
@@ -54,15 +55,15 @@ absl::Status UnboundedDynamicKernelRegistry::RegisterKernel(
   return absl::OkStatus();
 }
 
-const UnboundedDynamicKernel* absl_nullable
-UnboundedDynamicKernelRegistry::FindUnboundedDynamicKernel(
+const LegacyUnboundedDynamicKernel* absl_nullable
+LegacyUnboundedDynamicKernelRegistry::FindUnboundedDynamicKernel(
     const ExtentlessKey& key, absl::Span<const Shape> input_shapes,
     absl::Span<const Shape> output_shapes) const {
   const auto it = extentless_map_.find(key);
   if (it == extentless_map_.end()) {
     return nullptr;
   }
-  for (const UnboundedDynamicKernel* kernel : it->second) {
+  for (const LegacyUnboundedDynamicKernel* kernel : it->second) {
     const UnboundedDynamicExecutionMetadata::CompatibilityFunc& is_compatible =
         kernel->metadata.is_compatible;
     if (!is_compatible || is_compatible(input_shapes, output_shapes)) {

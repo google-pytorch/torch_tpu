@@ -79,13 +79,13 @@ CreateFailingExecutable(xla::PjRtClient& client,
 }
 
 void RegisterDummyKernel(
-    const CompilationCacheKey& key, UnboundedDynamicKernel::BuildFn build,
+    const CompilationCacheKey& key, LegacyUnboundedDynamicKernel::BuildFn build,
     const DummyKernelLoading loading,
     const absl::Span<const ExtentlessKey> additional_search_keys) {
   const absl::Status status =
-      UnboundedDynamicKernelRegistry::GetInstance().RegisterKernel(
-          UnboundedDynamicKernelRegistration{
-              .kernel = UnboundedDynamicKernel{
+      LegacyUnboundedDynamicKernelRegistry::GetInstance().RegisterKernel(
+          LegacyUnboundedDynamicKernelRegistration{
+              .kernel = LegacyUnboundedDynamicKernel{
                   .build = build,
                   .metadata = MakeDummyDynamicMetadata(),
                   .key = key,

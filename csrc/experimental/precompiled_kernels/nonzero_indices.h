@@ -24,7 +24,7 @@
 namespace torch_tpu {
 
 // Returns the Mosaic nonzero indices kernels, each 1-D to 8-D, for
-// registration with `UnboundedDynamicKernelRegistry`: F32, U8, PRED
+// registration with `LegacyUnboundedDynamicKernelRegistry`: F32, U8, PRED
 // (torch.bool), S32, U32, BF16, F16, S16, U16, then S8. Each is keyed under the
 // extentless key of the graphs it serves: nonzero graphs with an input of its
 // dtype and rank. The predicate excludes only zeros and negative zeros,
@@ -91,7 +91,7 @@ namespace torch_tpu {
 // or S8 to U8) and only differ in the bits that make an element nonzero.
 // Dtypes that require an unbounded dynamic HLO bitcast are gated on libtpu >=
 // 0.0.54.dev20261125 (or in-tree builds).
-std::vector<UnboundedDynamicKernelRegistration>
+std::vector<LegacyUnboundedDynamicKernelRegistration>
 GetNonzeroUnboundedDynamicKernels();
 
 }  // namespace torch_tpu
