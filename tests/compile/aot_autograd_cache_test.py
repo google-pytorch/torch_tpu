@@ -48,6 +48,10 @@ class TestMode(enum.Enum):
   HIGHEST = "highest"
   ASYNC_HIGHEST_CONTEXT = "async_highest_context"
   HIGHEST_CONTEXT = "highest_context"
+  EXCESS_OFF = "excess_off"
+  EXCESS_ON = "excess_on"
+  EXCESS_OFF_API = "excess_off_api"
+  EXCESS_ON_API = "excess_on_api"
 
 
 # The --test_mode flag controls whether the process runs as the parent test
@@ -206,6 +210,122 @@ class ParentAotAutogradCachePrecisionTest(
         (TestMode.ASYNC_HIGHEST_CONTEXT, "miss"),
         (TestMode.HIGHEST_CONTEXT, "miss"),
     ))
+
+
+# Four bf16 adds of 2**-9 to 1.0. Rounded to bf16 after every add, each add is a
+# quarter of an ulp and the result stays 1.0; kept in f32 inside the fusion
+# (excess precision), the sum is 1 + 2**-7, which bf16 represents exactly.
+_EXPECTED_EXCESS_ON = 1.0 + 2**-7
+
+
+class AotAutogradCacheExcessPrecisionTest(seed_test_utils.RepeatableTest):
+  """Compiles one graph with excess precision on or off, per `--test_mode`."""
+
+  def setUp(self) -> None:
+    if _TEST_MODE.value not in (
+        TestMode.EXCESS_OFF,
+        TestMode.EXCESS_ON,
+        TestMode.EXCESS_OFF_API,
+        TestMode.EXCESS_ON_API,
+    ):
+      self.skipTest("test_mode flag not provided.")
+    super().setUp()
+    tt_testing.reset_eager_state()
+    counters.clear()
+
+  def _compile_chain(self) -> None:
+    allow = _TEST_MODE.value in (TestMode.EXCESS_ON, TestMode.EXCESS_ON_API)
+    if _TEST_MODE.value in (TestMode.EXCESS_OFF_API, TestMode.EXCESS_ON_API):
+      # Set through the Python API before anything compiles, as
+      # tpu_backend_config_test does: the first XLA compilation locks it.
+      torch.tpu.allow_excess_precision = allow
+    # Otherwise the parent set it through XLA_FLAGS.
+    self.assertEqual(torch.tpu.allow_excess_precision, allow)
+    device = torch.accelerator.current_accelerator()
+    x = torch.ones(8, 128, dtype=torch.bfloat16, device=device)
+    # A tensor, not a Python float: a Python scalar is baked into the graph and
+    # XLA folds the four adds into one.
+    c = torch.tensor(2**-9, dtype=torch.bfloat16, device=device)
+
+    def chain(x, c):
+      for _ in range(4):
+        x = x + c
+      return x
+
+    with torch.inference_mode():
+      actual = torch.compile(chain)(x, c)[0, 0].item()
+    self.assertEqual(actual, _EXPECTED_EXCESS_ON if allow else 1.0)
+    lookup = os.environ["AOT_AUTOGRAD_CACHE_TEST_EXPECTED_LOOKUP"]
+    self.assertEqual(counters["aot_autograd"][f"autograd_cache_{lookup}"], 1)
+
+  def test_excess_off_program(self) -> None:
+    self._compile_chain()
+
+  def test_excess_on_program(self) -> None:
+    self._compile_chain()
+
+  def test_excess_off_api_program(self) -> None:
+    self._compile_chain()
+
+  def test_excess_on_api_program(self) -> None:
+    self._compile_chain()
+
+
+class ParentAotAutogradCacheExcessPrecisionTest(
+    subprocess_test_utils.SubprocessTestMixin,
+    seed_test_utils.MultiProcessRepeatableTest,
+):
+  """Process starts with and without excess precision share one cache dir."""
+
+  WORKER_TEST_METHOD_TEMPLATE = (
+      "AotAutogradCacheExcessPrecisionTest.test_{mode.value}_program"
+  )
+
+  def setUp(self) -> None:
+    super().setUp()
+    tt_testing.reset_eager_state()
+    if _TEST_MODE.value is not None:
+      self.skipTest("Skipping parent test in sub-test mode.")
+
+  def test_excess_precision_is_part_of_the_cache_key(self) -> None:
+    """A warm entry compiled without excess precision must not serve one with."""
+    cache_dir = self.create_tempdir().full_path
+    for mode, lookup in (
+        (TestMode.EXCESS_OFF, "miss"),
+        (TestMode.EXCESS_ON, "miss"),
+        (TestMode.EXCESS_OFF, "hit"),
+    ):
+      allow = "true" if mode == TestMode.EXCESS_ON else "false"
+      self.run_sub_test(
+          mode,
+          env_updates={
+              "TORCHINDUCTOR_AUTOGRAD_CACHE": "1",
+              "TORCHINDUCTOR_CACHE_DIR": cache_dir,
+              "TORCH_TPU_TIER2_COMPILATION_CACHE": "disabled",
+              "XLA_FLAGS": f"--xla_allow_excess_precision={allow}",
+              "AOT_AUTOGRAD_CACHE_TEST_EXPECTED_LOOKUP": lookup,
+          },
+      )
+
+
+  def test_excess_precision_set_through_python_api(self) -> None:
+    """The same, with `torch.tpu.allow_excess_precision` set in Python."""
+    cache_dir = self.create_tempdir().full_path
+    for mode, lookup in (
+        (TestMode.EXCESS_OFF_API, "miss"),
+        (TestMode.EXCESS_ON_API, "miss"),
+        (TestMode.EXCESS_OFF_API, "hit"),
+    ):
+      self.run_sub_test(
+          mode,
+          env_updates={
+              "TORCHINDUCTOR_AUTOGRAD_CACHE": "1",
+              "TORCHINDUCTOR_CACHE_DIR": cache_dir,
+              "TORCH_TPU_TIER2_COMPILATION_CACHE": "disabled",
+              "AOT_AUTOGRAD_CACHE_TEST_EXPECTED_LOOKUP": lookup,
+          },
+          env_removals=["XLA_FLAGS"],
+      )
 
 
 class ParentAotAutogradCacheTest(
