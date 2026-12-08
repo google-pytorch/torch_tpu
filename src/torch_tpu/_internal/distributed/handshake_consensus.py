@@ -99,6 +99,7 @@ class _ProcessGroupState:
   Attributes:
     process_group: The process group.
     _num_decided: Number of decided collectives of each rank, by rank.
+    _max_num_decided: Largest value in `_num_decided`.
     _claimants: The claimants.
     _expected_claim: The claim that all claimants make. None without claimants.
   """
@@ -106,6 +107,7 @@ class _ProcessGroupState:
   def __init__(self, process_group: ProcessGroupId) -> None:
     self.process_group = process_group
     self._num_decided = dict.fromkeys(process_group.ranks, 0)
+    self._max_num_decided = 0
     self._claimants: set[int] = set()
     self._expected_claim: _ExpectedHandshakeClaim | None = None
 
@@ -117,9 +119,12 @@ class _ProcessGroupState:
     """Records that `rank` has a response for the collectives before `end`."""
     # By contract, every request of a rank continues where its previous
     # request on the process group ended, so `end` is never before the current
-    # value. `max` is defensive. It keeps a request that breaks the contract
-    # from moving the rank back.
-    self._num_decided[rank] = max(self._num_decided[rank], end)
+    # value. The guard is defensive: it keeps a request that breaks the
+    # contract from moving the rank back.
+    if end > self._num_decided[rank]:
+      self._num_decided[rank] = end
+      if end > self._max_num_decided:
+        self._max_num_decided = end
 
   def ranks_without_response_before(self, end: int) -> Collection[int]:
     """Returns the ranks without a response for a collective before `end`."""
@@ -141,7 +146,7 @@ class _ProcessGroupState:
       claim: The claim of a request on the process group. The request may be
         pending or not.
     """
-    if claim.start < max(self._num_decided.values()):
+    if claim.start < self._max_num_decided:
       # Another rank already has a response for the first claimed collective.
       return True
     # The pending request of another rank claims collectives of the process
