@@ -124,6 +124,32 @@ class CommonTest(seed_test_utils.RepeatableTest):
     self.assertEqual(mock_clone.call_count, 1)
     self.assertTrue(param.is_contiguous())
 
+  def test_prepare_inputs_canonicalizes_low_precision_float_tensors(self):
+    tensors = [
+        torch.arange(6, dtype=torch.float32)
+        .reshape(2, 3)
+        .to(torch.float8_e4m3fn)
+        .t()
+    ]
+    if hasattr(torch, "float8_e8m0fnu"):
+      tensors.append(torch.ones((2, 3), dtype=torch.float8_e8m0fnu).t())
+    expected = [(t.dtype, t.clone()) for t in tensors]
+    for t in tensors:
+      self.assertFalse(t.is_contiguous())
+
+    model = nn.Module()
+    model.register_buffer("fp8_buf", tensors[0])
+    common.prepare_inputs(model, tuple(tensors[1:]))
+
+    for actual, (dtype, orig) in zip(
+        [model.fp8_buf, *tensors[1:]], expected, strict=True
+    ):
+      self.assertTrue(actual.is_contiguous())
+      self.assertEqual(actual.dtype, dtype)
+      self.assertTrue(
+          torch.equal(actual.view(torch.uint8), orig.view(torch.uint8))
+      )
+
 
 class RunModeTest(seed_test_utils.RepeatableTest):
 
