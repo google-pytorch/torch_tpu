@@ -211,12 +211,17 @@ def _attach_stage_metadata(
       _safe_setattr(t, TT_API_PREFER, prefer)
 
 
-def _get_caller_frame() -> tuple[Any, int]:
+def _get_caller_frame(
+    skip_codes: tuple[Any, ...] = (),
+) -> tuple[Any, int]:
   """Unwinds internal annotation frames to return caller frame and stacklevel."""
   try:
     frame = sys._getframe(2)
     stacklevel = 2
-    while frame is not None and frame.f_globals.get("__name__") == __name__:
+    while frame is not None and (
+        frame.f_globals.get("__name__") == __name__
+        or frame.f_code in skip_codes
+    ):
       frame = frame.f_back
       stacklevel += 1
     return frame, stacklevel
@@ -253,8 +258,27 @@ def _create_warning_wrapper(
     The wrapped callable.
   """
   _warned = False
+  # If `fn_to_wrap` was decorated with `@torch._dynamo.disable` (e.g. stacked
+  # beneath an API lifecycle decorator), re-apply `torch._dynamo.disable` on the
+  # outer wrapper around the unwrapped callable. Otherwise Dynamo's eval_frame
+  # hook tries to compile `wrapper` itself before reaching `fn_to_wrap`, which
+  # crashes if the caller is inside `no_dispatch()` (e.g. PyTorch's
+  # `freeze_rng_state`).
+  is_dynamo_disabled = getattr(
+      fn_to_wrap, "_torchdynamo_disable", False
+  ) and getattr(fn_to_wrap, "_torchdynamo_wrapper_id", None) == id(fn_to_wrap)
+  dynamo_disable_recursive = getattr(
+      fn_to_wrap, "_torchdynamo_disable_recursive", True
+  )
+  dynamo_disable_msg = getattr(fn_to_wrap, "_torchdynamo_disable_msg", None)
+  target_fn = (
+      getattr(fn_to_wrap, "_torchdynamo_orig_callable", fn_to_wrap)
+      if is_dynamo_disabled
+      else fn_to_wrap
+  )
+  skip_codes: tuple[Any, ...] = ()
 
-  @functools.wraps(fn_to_wrap)  # type: ignore[arg-type]
+  @functools.wraps(target_fn)  # type: ignore[arg-type]
   def wrapper(*args: Any, **kwargs: Any) -> Any:
     nonlocal _warned
     raises = strict and not _internal_apis_allowed_for_testing
@@ -266,7 +290,7 @@ def _create_warning_wrapper(
     # True. Dynamo can't trace `sys._getframe()`, so this needs a trace-time
     # caller check.
     if (raises or not _warned) and not torch.compiler.is_compiling():
-      caller_frame, stacklevel = _get_caller_frame()
+      caller_frame, stacklevel = _get_caller_frame(skip_codes=skip_codes)
       if not _is_framework_caller_frame(caller_frame):
         name = getattr(display_target, "__name__", str(display_target))
         if raises:
@@ -279,7 +303,16 @@ def _create_warning_wrapper(
         cat = stage.warning_category
         if cat is not None:
           _warned = tt_warnings.warn(msg, category=cat, stacklevel=stacklevel)
-    return fn_to_wrap(*args, **kwargs)
+    return target_fn(*args, **kwargs)
+
+  if is_dynamo_disabled:
+    disabled_wrapper = torch._dynamo.disable(
+        wrapper,
+        recursive=dynamo_disable_recursive,
+        reason=dynamo_disable_msg,
+    )
+    skip_codes = (disabled_wrapper.__code__,)
+    return disabled_wrapper
 
   return wrapper
 
