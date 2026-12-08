@@ -38,8 +38,6 @@ UNREGISTERED_OPS = frozenset([
     '_compute_linear_combination.out',
     '_conv_depthwise2d',
     '_conv_depthwise2d.out',
-    '_convert_indices_from_coo_to_csr.out',
-    '_convert_indices_from_csr_to_coo.out',
     '_convert_weight_to_int4pack',
     '_convert_weight_to_int4pack_for_cpu',
     '_cslt_compress',

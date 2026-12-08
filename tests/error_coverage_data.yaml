@@ -100,6 +100,7 @@ csrc/ops/chunk_cat/chunk_cat_aten_kernels.cc: {total: 4, infeasible: 0}
 csrc/ops/clamp/clamp_aten_kernels.cc: {total: 1, infeasible: 0}
 csrc/ops/col2im/col2im_aten_kernels.cc: {total: 16, infeasible: 0}
 csrc/ops/constant_pad/constant_pad_aten_kernels.cc: {total: 3, infeasible: 0}
+csrc/ops/convert_indices/convert_indices_aten_kernels.cc: {total: 10, infeasible: 0}
 csrc/ops/convolution/convolution.cc: {total: 2, infeasible: 1}
 csrc/ops/convolution/convolution_aten_kernels.cc: {total: 8, infeasible: 0}
 csrc/ops/convolution/convolution_checks.cc: {total: 16, infeasible: 0}
@@ -213,7 +214,7 @@ csrc/ops/nonzero/nonzero_aten_kernels.cc: {total: 2, infeasible: 0}
 csrc/ops/norm/norm_aten_kernels.cc: {total: 5, infeasible: 0}
 csrc/ops/normal/normal_aten_kernels.cc: {total: 4, infeasible: 0}
 csrc/ops/nullary_aten_kernels.cc: {total: 6, infeasible: 2}
-csrc/ops/op_builder_utils.cc: {total: 31, infeasible: 13}
+csrc/ops/op_builder_utils.cc: {total: 32, infeasible: 13}
 csrc/ops/op_builder_utils.h: {total: 2, infeasible: 1}
 csrc/ops/polygamma/polygamma_aten_kernels.cc: {total: 3, infeasible: 0}
 csrc/ops/pooling/adaptive_avg_pool_aten_kernels.cc: {total: 14, infeasible: 0}

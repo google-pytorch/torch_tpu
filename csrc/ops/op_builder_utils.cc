@@ -495,6 +495,20 @@ Dimensions GetStaticShape(mlir::MlirOp input) {
   return GetStaticShape(GetDimensions(input));
 }
 
+absl::Status ValidateDynamicBoundsFitInt32(mlir::MlirOp op) {
+  const mlir::RankedTensorType type = GetTensorTypeOrDie(op);
+  const Dimensions static_shape = GetStaticShape(op);
+  for (int64_t dim = 0; dim < type.getRank(); ++dim) {
+    if (type.isDynamicDim(dim)) {
+      TT_RET_CHECK(static_shape[dim] <= std::numeric_limits<int32_t>::max(),
+                   error::kInvalidArgument)
+          << "bounded dynamic dimension " << dim << " upper bound "
+          << static_shape[dim] << " exceeds int32 maximum";
+    }
+  }
+  return absl::OkStatus();
+}
+
 StaticAtBounds MakeStaticAtBounds(mlir::MlirOp input) {
   const mlir::RankedTensorType type = GetTensorTypeOrDie(input);
   const stablehlo::Dimensions dims = GetDimensions(input);
@@ -1976,6 +1990,8 @@ absl::StatusOr<mlir::MlirOp> BuildMaybeSlice(mlir::MlirOp op, int64_t dimension,
   if (left_pad >= 0 && right_pad >= 0) {
     return op;
   }
+
+  TT_RETURN_IF_ERROR(ValidateDynamicBoundsFitInt32(op));
 
   // Slice at the upper bounds of bounded dynamic dimensions. This is a no-op
   // for static shapes.

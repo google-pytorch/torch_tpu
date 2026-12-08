@@ -13554,6 +13554,747 @@ class OpsUnitTest(TorchTpuVsCpuTestBase):
       self.assertTrue(sp_inf.cpu().is_inference())
       self.assertTrue(sp_inf.cpu().to("tpu").is_inference())
 
+  @parameterized.product(
+      dtype=[
+          torch.int8,
+          torch.uint8,
+          torch.int16,
+          torch.int32,
+          torch.int64,
+      ],
+      out_int32=[False, True],
+  )
+  def test_convert_indices_from_coo_to_csr(self, dtype, out_int32):
+    def run_fn(device):
+      row = torch.tensor([0, 1, 1, 3, 3, 3], dtype=dtype, device=device)
+      return torch._convert_indices_from_coo_to_csr(
+          row, size=6, out_int32=out_int32
+      )
+
+    self.assert_close_tpu_vs_cpu(run_fn)
+
+  def test_convert_indices_from_coo_to_csr_edge_cases(self):
+    def run_all(device):
+      results = []
+      scalar = torch.tensor(2, dtype=torch.int64, device=device)
+      results.append(torch._convert_indices_from_coo_to_csr(scalar, size=5))
+
+      empty = torch.empty((0,), dtype=torch.int64, device=device)
+      results.append(torch._convert_indices_from_coo_to_csr(empty, size=5))
+      results.append(torch._convert_indices_from_coo_to_csr(empty, size=0))
+
+      size_zero_row = torch.tensor([0], dtype=torch.int64, device=device)
+      results.append(
+          torch._convert_indices_from_coo_to_csr(size_zero_row, size=0)
+      )
+
+      out_size_zero = torch.full((4,), 7, dtype=torch.int64, device=device)
+      torch._convert_indices_from_coo_to_csr(
+          size_zero_row, size=0, out=out_size_zero
+      )
+      results.append(out_size_zero)
+
+      row = torch.tensor([0, 1, 1, 3, 3, 3], dtype=torch.int64, device=device)
+      out_resized = torch.empty((0,), dtype=torch.int32, device=device)
+      torch._convert_indices_from_coo_to_csr(
+          row, size=5, out_int32=True, out=out_resized
+      )
+      results.append(out_resized)
+      return tuple(results)
+
+    self.assert_close_tpu_vs_cpu(run_all)
+
+    # PyTorch 2.11 CPU convert_indices_from_coo_to_csr_cpu omits
+    # expect_contiguous() and reads strided input via raw data_ptr(), which
+    # reads out-of-range strides and corrupts heap memory. Construct the
+    # strided input on TPU and compare against CPU on contiguous input.
+    noncontig_base_cpu = torch.tensor(
+        [[0, 99], [2, 88], [2, 77]], dtype=torch.int64
+    )
+    noncontig_in_tpu = noncontig_base_cpu.to("tpu")[:, 0]
+    self.assertFalse(noncontig_in_tpu.is_contiguous())
+    self.assert_close(
+        golden_result=torch._convert_indices_from_coo_to_csr(
+            noncontig_base_cpu[:, 0].contiguous(), size=4
+        ),
+        torch_tpu_result=torch._convert_indices_from_coo_to_csr(
+            noncontig_in_tpu, size=4
+        ).cpu(),
+    )
+
+    # PyTorch CPU convert_indices_from_coo_to_csr_cpu writes linearly via
+    # data_ptr() ignoring output strides, so compare strided out= against
+    # CPU's contiguous result and verify backing storage through the base.
+    row_cpu = torch.tensor([0, 1, 1, 3, 3, 3], dtype=torch.int64)
+    expected_noncontig = torch._convert_indices_from_coo_to_csr(row_cpu, size=5)
+    out_buf_tpu = torch.full((6, 2), -1, dtype=torch.int64, device="tpu")
+    out_noncontig = out_buf_tpu[:, 1]
+    torch._convert_indices_from_coo_to_csr(
+        row_cpu.to("tpu"), size=5, out=out_noncontig
+    )
+    self.assert_close(
+        golden_result=expected_noncontig,
+        torch_tpu_result=out_buf_tpu[:, 1].cpu(),
+    )
+    self.assert_close(
+        golden_result=torch.full((6,), -1, dtype=torch.int64),
+        torch_tpu_result=out_buf_tpu[:, 0].cpu(),
+    )
+
+    # Strided out= on the zero fast path (empty input / FillZerosOut).
+    empty_tpu = torch.empty((0,), dtype=torch.int64, device="tpu")
+    zero_buf_tpu = torch.full((4, 2), -1, dtype=torch.int64, device="tpu")
+    torch._convert_indices_from_coo_to_csr(
+        empty_tpu, size=3, out=zero_buf_tpu[:, 1]
+    )
+    self.assert_close(
+        golden_result=torch.zeros(4, dtype=torch.int64),
+        torch_tpu_result=zero_buf_tpu[:, 1].cpu(),
+    )
+    self.assert_close(
+        golden_result=torch.full((4,), -1, dtype=torch.int64),
+        torch_tpu_result=zero_buf_tpu[:, 0].cpu(),
+    )
+
+  @parameterized.named_parameters(
+      ("int32", torch.int32),
+      ("int64", torch.int64),
+  )
+  def test_convert_indices_from_coo_to_csr_expanded_size_one(self, dtype):
+    base_cpu = torch.tensor([2], dtype=dtype)
+    expected = torch._convert_indices_from_coo_to_csr(
+        base_cpu.expand(5).contiguous(), size=6
+    )
+    base_tpu = base_cpu.to("tpu")
+    size_tpu = torch.tensor(5, dtype=torch.int32, device="tpu")
+    torch.accelerator.synchronize()
+    with execution_mode.set_eager_mode(execution_mode.EagerMode.DEFER_AND_FUSE):
+      expanded = torch.ops.tpu._dynamic_broadcast(
+          base_tpu, [size_tpu], [0], [5], [False]
+      )
+      actual = torch._convert_indices_from_coo_to_csr(expanded, size=6)
+    self.assert_close(golden_result=expected, torch_tpu_result=actual.cpu())
+
+  def test_convert_indices_from_coo_to_csr_i64_comp_fallback(self):
+    row_ph = tpu_torch_compile.placeholder([2**31], torch.int8, False)
+    with execution_mode.set_eager_mode(
+        execution_mode.EagerMode._INTERNAL_COMPILE_FX_GRAPH
+    ):
+      out_ph = torch._convert_indices_from_coo_to_csr(row_ph, size=4)
+    mlir_text = tpu_torch_compile.serialize_mlir_text(
+        tpu_torch_compile.build_mlir([out_ph], [row_ph])
+    )
+    self.assertIn("stablehlo.scatter", mlir_text)
+    self.assertIn("tensor<4xi64>", mlir_text)
+    self.assertIn("tensor<2147483648xi64>", mlir_text)
+    self.assertNotIn("tensor<4xi32>", mlir_text)
+
+  @parameterized.named_parameters(
+      ("repeated_rows", [0, 2, 2, 5]),
+      ("sparse_pair", [1, 4]),
+      ("dense_sorted", [0, 1, 3, 3, 3, 5, 5]),
+  )
+  def test_convert_indices_from_coo_to_csr_dynamic_immediate(self, row_vals):
+    row_cpu = torch.tensor(row_vals, dtype=torch.int64)
+    row_tpu = row_cpu.to("tpu")
+    dynamism.mark_dynamic(row_tpu, dimension=0, lower_bound=2, upper_bound=16)
+    self.assert_close(
+        golden_result=torch._convert_indices_from_coo_to_csr(row_cpu, size=6),
+        torch_tpu_result=torch._convert_indices_from_coo_to_csr(
+            row_tpu, size=6
+        ).cpu(),
+    )
+
+  def test_convert_indices_from_coo_to_csr_dynamic_compiled(self):
+    def fn(row_indices):
+      return torch._convert_indices_from_coo_to_csr(row_indices, size=6)
+
+    torch.compiler.reset()
+    compile_counter = dynamo_testing.CompileCounterWithBackend("tpu")
+    compiled_fn = torch.compile(fn, backend=compile_counter)
+    for row_vals in ([0, 2, 2, 5], [1, 4], [0, 1, 3, 3, 3, 5, 5]):
+      row_cpu = torch.tensor(row_vals, dtype=torch.int64)
+      row_tpu = row_cpu.to("tpu")
+      torch._dynamo.mark_dynamic(row_tpu, 0, min=2, max=16)
+      self.assert_close(
+          golden_result=fn(row_cpu),
+          torch_tpu_result=compiled_fn(row_tpu).cpu(),
+      )
+    self.assertEqual(compile_counter.frame_count, 1)
+
+  @parameterized.product(
+      case=[
+          ("nrows1", [0, 3], [2, 0, 4]),
+          ("leading_empty", [0, 0, 0, 2, 3], [1, 3, 2]),
+          ("middle_trailing_empty", [0, 0, 2, 2, 3, 3], [4, 7, 1]),
+          (
+              "batched_2d",
+              [[0, 1, 1, 3, 3], [0, 0, 2, 3, 3]],
+              [[1, 0, 2], [3, 1, 0]],
+          ),
+          (
+              "batched_3d",
+              [
+                  [[0, 2, 2], [0, 1, 2], [0, 0, 2]],
+                  [[0, 1, 2], [0, 2, 2], [0, 1, 2]],
+              ],
+              [
+                  [[0, 1], [2, 3], [1, 4]],
+                  [[5, 0], [1, 2], [3, 4]],
+              ],
+          ),
+      ],
+      dtype=[torch.int32, torch.int64],
+      out_int32=[False, True],
+      transpose=[False, True],
+  )
+  def test_convert_indices_from_csr_to_coo(
+      self, case, dtype, out_int32, transpose
+  ):
+    _, crow_list, col_list = case
+
+    def run_fn(device):
+      crow = torch.tensor(crow_list, dtype=dtype, device=device)
+      col = torch.tensor(col_list, dtype=dtype, device=device)
+      return torch._convert_indices_from_csr_to_coo(
+          crow, col, out_int32=out_int32, transpose=transpose
+      )
+
+    self.assert_close_tpu_vs_cpu(run_fn)
+
+  @parameterized.named_parameters(
+      ("int8", torch.int8),
+      ("uint8", torch.uint8),
+      ("int16", torch.int16),
+      ("int32", torch.int32),
+      ("int64", torch.int64),
+  )
+  def test_convert_indices_from_csr_to_coo_dtypes(self, dtype):
+    def run_fn(device):
+      crow = torch.tensor([0, 1, 1, 3], dtype=dtype, device=device)
+      col = torch.tensor([2, 0, 1], dtype=torch.int32, device=device)
+      return torch._convert_indices_from_csr_to_coo(crow, col)
+
+    self.assert_close_tpu_vs_cpu(run_fn)
+
+  @parameterized.named_parameters(
+      ("bool", torch.bool, [True, False, True]),
+      ("uint16", torch.uint16, [2, 0, 1]),
+      ("float32", torch.float32, [2.0, 0.0, 1.0]),
+      ("float8_e4m3fn", torch.float8_e4m3fn, [2.0, 0.0, 1.0]),
+      ("complex64", torch.complex64, [2 + 3j, 0 - 1j, 1 + 0j]),
+  )
+  def test_convert_indices_from_csr_to_coo_col_dtypes(
+      self, col_dtype, col_vals
+  ):
+    def run_fn(device):
+      crow = torch.tensor([0, 1, 1, 3], dtype=torch.int64, device=device)
+      col = torch.tensor(col_vals, dtype=col_dtype, device=device)
+      return torch._convert_indices_from_csr_to_coo(crow, col)
+
+    self.assert_close_tpu_vs_cpu(run_fn)
+
+  def test_convert_indices_from_csr_to_coo_edge_cases(self):
+    def run_all(device):
+      results = []
+      # nrows == 0 with empty, non-empty, and batched inputs.
+      results.append(
+          torch._convert_indices_from_csr_to_coo(
+              torch.tensor([0], dtype=torch.int64, device=device),
+              torch.empty((0,), dtype=torch.int64, device=device),
+          )
+      )
+      results.append(
+          torch._convert_indices_from_csr_to_coo(
+              torch.tensor([0], dtype=torch.int64, device=device),
+              torch.tensor([0, 1], dtype=torch.int64, device=device),
+          )
+      )
+      results.append(
+          torch._convert_indices_from_csr_to_coo(
+              torch.zeros((2, 1), dtype=torch.int64, device=device),
+              torch.tensor([[0, 1], [1, 0]], dtype=torch.int64, device=device),
+          )
+      )
+
+      # Empty crow_indices + empty col_indices (total_nnz == 0) and zero batch.
+      results.append(
+          torch._convert_indices_from_csr_to_coo(
+              torch.empty((0,), dtype=torch.int64, device=device),
+              torch.empty((0,), dtype=torch.int64, device=device),
+          )
+      )
+      results.append(
+          torch._convert_indices_from_csr_to_coo(
+              torch.tensor([0, 0, 0], dtype=torch.int64, device=device),
+              torch.empty((0,), dtype=torch.int64, device=device),
+          )
+      )
+      results.append(
+          torch._convert_indices_from_csr_to_coo(
+              torch.empty((0, 3), dtype=torch.int64, device=device),
+              torch.empty((0, 2), dtype=torch.int64, device=device),
+          )
+      )
+
+      # Non-contiguous inputs and pre-allocated resized out=.
+      crow_noncontig = torch.tensor(
+          [[0, 9], [1, 9], [3, 9]], dtype=torch.int64, device=device
+      )[:, 0]
+      col_noncontig = torch.tensor(
+          [[2, 9], [0, 9], [1, 9]], dtype=torch.int64, device=device
+      )[:, 0]
+      results.append(
+          torch._convert_indices_from_csr_to_coo(crow_noncontig, col_noncontig)
+      )
+
+      crow_2d = torch.tensor(
+          [[0, 1, 1, 3, 3], [0, 0, 2, 3, 3]], dtype=torch.int64, device=device
+      )
+      col_2d = torch.tensor(
+          [[1, 0, 2], [3, 1, 0]], dtype=torch.int64, device=device
+      )
+      out_resized = torch.empty((0, 0), dtype=torch.int32, device=device)
+      torch._convert_indices_from_csr_to_coo(
+          crow_2d, col_2d, out_int32=True, out=out_resized
+      )
+      results.append(out_resized)
+      return tuple(results)
+
+    self.assert_close_tpu_vs_cpu(run_all)
+
+    # PyTorch CPU convert_indices_from_csr_to_coo_cpu asserts
+    # indices.is_contiguous(), so compare strided out= against CPU's
+    # contiguous result and verify backing storage through the base tensor.
+    crow_noncontig_cpu = torch.tensor(
+        [[0, 9], [1, 9], [3, 9]], dtype=torch.int64
+    )[:, 0]
+    col_noncontig_cpu = torch.tensor(
+        [[2, 9], [0, 9], [1, 9]], dtype=torch.int64
+    )[:, 0]
+    expected_noncontig = torch._convert_indices_from_csr_to_coo(
+        crow_noncontig_cpu, col_noncontig_cpu
+    )
+    out_buf_tpu = torch.full((2, 6), -1, dtype=torch.int64, device="tpu")
+    torch._convert_indices_from_csr_to_coo(
+        crow_noncontig_cpu.to("tpu"),
+        col_noncontig_cpu.to("tpu"),
+        out=out_buf_tpu[:, ::2],
+    )
+    self.assert_close(
+        golden_result=expected_noncontig,
+        torch_tpu_result=out_buf_tpu[:, ::2].cpu(),
+    )
+    self.assert_close(
+        golden_result=torch.full((2, 3), -1, dtype=torch.int64),
+        torch_tpu_result=out_buf_tpu[:, 1::2].cpu(),
+    )
+
+    # Strided out= on nrows == 0 (crow_indices.size(-1) == 1) through
+    # BuildCsrToCooShlo.
+    zero_buf_tpu = torch.full((2, 4), -1, dtype=torch.int64, device="tpu")
+    torch._convert_indices_from_csr_to_coo(
+        torch.tensor([0], dtype=torch.int64, device="tpu"),
+        torch.tensor([0, 1], dtype=torch.int64, device="tpu"),
+        out=zero_buf_tpu[:, ::2],
+    )
+    self.assert_close(
+        golden_result=torch.zeros((2, 2), dtype=torch.int64),
+        torch_tpu_result=zero_buf_tpu[:, ::2].cpu(),
+    )
+    self.assert_close(
+        golden_result=torch.full((2, 2), -1, dtype=torch.int64),
+        torch_tpu_result=zero_buf_tpu[:, 1::2].cpu(),
+    )
+
+  @parameterized.product(
+      case=[
+          ("empty_rows_1d", [0], [2, 0, 4]),
+          ("empty_rows_batched", [[0], [0]], [[1, 0, 2], [3, 1, 0]]),
+          ("single_row", [0, 3], [2, 0, 4]),
+          ("leading_trailing_empty", [0, 0, 2, 3, 3], [4, 7, 1]),
+          ("interior_empty", [0, 1, 1, 4, 6], [0, 1, 2, 3, 4, 5]),
+          (
+              "batched_2d",
+              [[0, 1, 1, 3], [0, 2, 2, 3]],
+              [[1, 0, 2], [3, 1, 0]],
+          ),
+      ],
+      transpose=[False, True],
+  )
+  def test_convert_indices_from_csr_to_coo_compiled(self, case, transpose):
+    def fn(crow_indices, col_indices):
+      return torch._convert_indices_from_csr_to_coo(
+          crow_indices, col_indices, transpose=transpose
+      )
+
+    _, crow_vals, col_vals = case
+    compiled_fn = torch.compile(fn, backend="tpu")
+    crow_cpu = torch.tensor(crow_vals, dtype=torch.int64)
+    col_cpu = torch.tensor(col_vals, dtype=torch.int64)
+    self.assert_close(
+        golden_result=fn(crow_cpu, col_cpu),
+        torch_tpu_result=compiled_fn(
+            crow_cpu.to("tpu"), col_cpu.to("tpu")
+        ).cpu(),
+    )
+
+  @parameterized.named_parameters(
+      ("row_col", False),
+      ("col_row", True),
+  )
+  def test_convert_indices_from_csr_to_coo_compiled_dynamic_crow(
+      self, transpose
+  ):
+    def fn(crow_indices, col_indices):
+      return torch._convert_indices_from_csr_to_coo(
+          crow_indices, col_indices, transpose=transpose
+      )
+
+    torch.compiler.reset()
+    compile_counter = dynamo_testing.CompileCounterWithBackend("tpu")
+    compiled_fn = torch.compile(fn, backend=compile_counter, fullgraph=True)
+    # Use backed_size_oblivious=True so ShapeEnv keeps min=1 instead of
+    # narrowing to [2, 6] under specialize_zero_one=True; this ensures a
+    # single compiled dynamic graph handles both nrows > 0 and runtime
+    # nrows == 0 (crow.size(-1) == 1), exercising BuildCsrToCooShlo's
+    # crow_type.isDynamicDim masking branch. Upstream PyTorch's
+    # TORCH_META_FUNC(_convert_indices_from_csr_to_coo) calls non-symbolic
+    # col_indices.numel(), so keep col static here.
+    with torch.fx.experimental._config.patch(backed_size_oblivious=True):  # pylint: disable=protected-access
+      crow_dyn_batched = torch.tensor(
+          [[0, 1, 2, 3], [0, 2, 2, 3]], dtype=torch.int64
+      )
+      col_dyn_batched = torch.tensor([[3, 1, 2], [4, 0, 5]], dtype=torch.int64)
+      crow_dyn_batched_tpu = crow_dyn_batched.to("tpu")
+      col_dyn_batched_tpu = col_dyn_batched.to("tpu")
+      torch._dynamo.mark_dynamic(crow_dyn_batched_tpu, 1, min=1, max=6)
+      self.assert_close(
+          golden_result=fn(crow_dyn_batched, col_dyn_batched),
+          torch_tpu_result=compiled_fn(
+              crow_dyn_batched_tpu, col_dyn_batched_tpu
+          ).cpu(),
+      )
+      self.assertEqual(compile_counter.frame_count, 1)
+
+      crow_single_row = torch.tensor([[0, 3], [0, 3]], dtype=torch.int64)
+      col_single_row = torch.tensor([[2, 0, 1], [1, 2, 0]], dtype=torch.int64)
+      self.assert_close(
+          golden_result=fn(crow_single_row, col_single_row),
+          torch_tpu_result=compiled_fn(
+              crow_single_row.to("tpu"), col_single_row.to("tpu")
+          ).cpu(),
+      )
+      self.assertEqual(compile_counter.frame_count, 1)
+
+      crow_empty_rows = torch.zeros((2, 1), dtype=torch.int64)
+      col_empty_rows = torch.tensor([[7, 5, 1], [9, 4, 2]], dtype=torch.int64)
+      self.assert_close(
+          golden_result=fn(crow_empty_rows, col_empty_rows),
+          torch_tpu_result=compiled_fn(
+              crow_empty_rows.to("tpu"), col_empty_rows.to("tpu")
+          ).cpu(),
+      )
+      self.assertEqual(compile_counter.frame_count, 1)
+
+  @parameterized.product(
+      case=[
+          ("empty_rows_1d", [0], [2, 0, 4], 0),
+          ("empty_rows_batched", [[0], [0]], [[1, 0, 2], [3, 1, 0]], 1),
+          ("single_row", [0, 3], [2, 0, 4], 0),
+          ("leading_trailing_empty", [0, 0, 2, 3, 3], [4, 7, 1], 0),
+          ("interior_empty", [0, 1, 1, 4, 6], [0, 1, 2, 3, 4, 5], 0),
+          (
+              "batched_2d",
+              [[0, 1, 1, 3], [0, 2, 2, 3]],
+              [[1, 0, 2], [3, 1, 0]],
+              1,
+          ),
+      ],
+      transpose=[False, True],
+  )
+  def test_convert_indices_from_csr_to_coo_dynamic_col(self, case, transpose):
+    _, crow_vals, col_vals, dyn_dim = case
+    crow_cpu = torch.tensor(crow_vals, dtype=torch.int64)
+    col_cpu = torch.tensor(col_vals, dtype=torch.int64)
+    crow_tpu = crow_cpu.to("tpu")
+    col_dyn = col_cpu.to("tpu")
+    dynamism.mark_dynamic(
+        col_dyn, dimension=dyn_dim, lower_bound=2, upper_bound=16
+    )
+    self.assert_close(
+        golden_result=torch._convert_indices_from_csr_to_coo(
+            crow_cpu, col_cpu, transpose=transpose
+        ),
+        torch_tpu_result=torch._convert_indices_from_csr_to_coo(
+            crow_tpu, col_dyn, transpose=transpose
+        ).cpu(),
+    )
+
+  @parameterized.named_parameters(
+      ("row_col", False),
+      ("col_row", True),
+  )
+  def test_convert_indices_from_csr_to_coo_dynamic_col_no_while_loop(
+      self, transpose
+  ):
+    def fn(crow_indices, col_indices):
+      return torch._convert_indices_from_csr_to_coo(
+          crow_indices, col_indices, transpose=transpose
+      )
+
+    # Verify bounded-dynamic CSR->COO lowers cumsum to native chlo.ScanOp
+    # rather than falling back to a serial O(nnz) stablehlo.while loop.
+    crow_mlir = torch.tensor([0, 0, 2, 3, 3], dtype=torch.int64, device="tpu")
+    col_mlir = torch.tensor([4, 7, 1], dtype=torch.int64, device="tpu")
+    dynamism.mark_dynamic(col_mlir, dimension=0, lower_bound=2, upper_bound=16)
+    torch.accelerator.synchronize()
+    with execution_mode.set_eager_mode(execution_mode.EagerMode.DEFER_AND_FUSE):
+      out_mlir = fn(crow_mlir, col_mlir)
+    mlir_text = tpu_torch_compile.serialize_mlir_text(
+        tpu_torch_compile.build_mlir([out_mlir], [crow_mlir, col_mlir])
+    )
+    self.assertNotIn("stablehlo.while", mlir_text)
+    self.assert_close(
+        golden_result=fn(crow_mlir.cpu(), col_mlir.cpu()),
+        torch_tpu_result=out_mlir.cpu(),
+    )
+
+  @parameterized.named_parameters(
+      ("row_col", False),
+      ("col_row", True),
+  )
+  def test_convert_indices_from_csr_to_coo_dynamic_col_empty_rows_cache_reuse(
+      self, transpose
+  ):
+    def fn(crow_indices, col_indices):
+      return torch._convert_indices_from_csr_to_coo(
+          crow_indices, col_indices, transpose=transpose
+      )
+
+    # Static crow.size(-1) == 1 (nrows == 0) with bounded-dynamic col must
+    # preserve col dynamism in BuildCsrToCooShlo and reuse its cache entry.
+    torch.tpu._clear_cache()  # pylint: disable=protected-access
+    crow_zero_cpu = torch.tensor([0], dtype=torch.int64)
+    crow_zero_tpu = crow_zero_cpu.to("tpu")
+    col_a_cpu = torch.tensor([2, 0, 4], dtype=torch.int64)
+    col_a_dyn = col_a_cpu.to("tpu")
+    dynamism.mark_dynamic(col_a_dyn, dimension=0, lower_bound=2, upper_bound=16)
+    torch.accelerator.synchronize()
+    self.assert_close(
+        golden_result=fn(crow_zero_cpu, col_a_cpu),
+        torch_tpu_result=fn(crow_zero_tpu, col_a_dyn).cpu(),
+    )
+    col_b_cpu = torch.tensor([1, 0, 2, 3, 4], dtype=torch.int64)
+    col_b_dyn = col_b_cpu.to("tpu")
+    dynamism.mark_dynamic(col_b_dyn, dimension=0, lower_bound=2, upper_bound=16)
+    torch.accelerator.synchronize()
+    hits_before = torch.tpu._get_cache_hits()
+    out_b = fn(crow_zero_tpu, col_b_dyn)
+    torch.accelerator.synchronize()
+    self.assertGreaterEqual(torch.tpu._get_cache_hits() - hits_before, 1)
+    self.assert_close(
+        golden_result=fn(crow_zero_cpu, col_b_cpu),
+        torch_tpu_result=out_b.cpu(),
+    )
+
+    crow_ph = tpu_torch_compile.placeholder([1], torch.int64, False)
+    col_ph = tpu_torch_compile.dynamic_placeholder(
+        [2], torch.int64, tpu_torch_compile.TensorBounds(([0], [8]))
+    )
+    with execution_mode.set_eager_mode(
+        execution_mode.EagerMode._INTERNAL_COMPILE_FX_GRAPH
+    ):
+      out_ph = fn(crow_ph, col_ph)
+    empty_rows_mlir = tpu_torch_compile.serialize_mlir_text(
+        tpu_torch_compile.build_mlir(
+            [out_ph], [crow_ph, col_ph], use_stablehlo_bounds=True
+        )
+    )
+    self.assertIn("#stablehlo.bounds<?, 8>", empty_rows_mlir)
+
+  def test_convert_indices_from_csr_to_coo_i64_comp_fallback(self):
+    crow_ph = tpu_torch_compile.placeholder([2**31 + 2], torch.int8, False)
+    col_ph = tpu_torch_compile.placeholder([4], torch.int8, False)
+    with execution_mode.set_eager_mode(
+        execution_mode.EagerMode._INTERNAL_COMPILE_FX_GRAPH
+    ):
+      out_ph = torch._convert_indices_from_csr_to_coo(crow_ph, col_ph)
+    mlir_text = tpu_torch_compile.serialize_mlir_text(
+        tpu_torch_compile.build_mlir([out_ph], [crow_ph, col_ph])
+    )
+    self.assertIn("stablehlo.scatter", mlir_text)
+    self.assertIn("tensor<4xi64>", mlir_text)
+    self.assertIn("tensor<2147483648xi64>", mlir_text)
+    self.assertNotIn("tensor<4xi32>", mlir_text)
+
+  @parameterized.named_parameters(
+      ("row_col_crow_wider", False, 8, 4),
+      ("row_col_col_wider", False, 4, 8),
+      ("col_row_crow_wider", True, 8, 4),
+      ("col_row_col_wider", True, 4, 8),
+  )
+  def test_convert_indices_from_csr_to_coo_asymmetric_dynamic_batch(
+      self, transpose, crow_ub, col_ub
+  ):
+    def fn(crow_indices, col_indices):
+      return torch._convert_indices_from_csr_to_coo(
+          crow_indices, col_indices, transpose=transpose
+      )
+
+    crow_batch = torch.tensor([[0, 1, 3], [0, 2, 3]], dtype=torch.int64)
+    col_batch = torch.tensor([[1, 0, 2], [2, 1, 0]], dtype=torch.int64)
+    crow_dyn = crow_batch.to("tpu")
+    col_dyn = col_batch.to("tpu")
+    dynamism.mark_dynamic(
+        crow_dyn, dimension=0, lower_bound=2, upper_bound=crow_ub
+    )
+    dynamism.mark_dynamic(
+        col_dyn, dimension=0, lower_bound=2, upper_bound=col_ub
+    )
+    self.assert_close(
+        golden_result=fn(crow_batch, col_batch),
+        torch_tpu_result=fn(crow_dyn, col_dyn).cpu(),
+    )
+
+  @parameterized.named_parameters(
+      ("row_col", False),
+      ("col_row", True),
+  )
+  def test_convert_indices_from_csr_to_coo_dynamic_crow_cache_reuse(
+      self, transpose
+  ):
+    def fn(crow_indices, col_indices):
+      return torch._convert_indices_from_csr_to_coo(
+          crow_indices, col_indices, transpose=transpose
+      )
+
+    torch.tpu._clear_cache()  # pylint: disable=protected-access
+    # 1D bounded-dynamic crow: compiling first with nrows == 1 must reuse the
+    # same executable when nrows > 1 (mark_dynamic lazily compiles pad_module
+    # for new runtime shapes, so assert a cache hit rather than 0 misses here).
+    crow1_cpu = torch.tensor([0, 2], dtype=torch.int64)
+    col1_cpu = torch.tensor([1, 0], dtype=torch.int64)
+    crow1_dyn = crow1_cpu.to("tpu")
+    col1_dyn = col1_cpu.to("tpu")
+    dynamism.mark_dynamic(crow1_dyn, dimension=0, lower_bound=2, upper_bound=8)
+    dynamism.mark_dynamic(col1_dyn, dimension=0, lower_bound=2, upper_bound=16)
+    torch.accelerator.synchronize()
+    out1 = fn(crow1_dyn, col1_dyn)
+    self.assert_close(
+        golden_result=fn(crow1_cpu, col1_cpu),
+        torch_tpu_result=out1.cpu(),
+    )
+
+    crow2_cpu = torch.tensor([0, 1, 2, 3], dtype=torch.int64)
+    col2_cpu = torch.tensor([2, 0, 1], dtype=torch.int64)
+    crow2_dyn = crow2_cpu.to("tpu")
+    col2_dyn = col2_cpu.to("tpu")
+    dynamism.mark_dynamic(crow2_dyn, dimension=0, lower_bound=2, upper_bound=8)
+    dynamism.mark_dynamic(col2_dyn, dimension=0, lower_bound=2, upper_bound=16)
+    torch.accelerator.synchronize()
+    hits_before = torch.tpu._get_cache_hits()
+    out2 = fn(crow2_dyn, col2_dyn)
+    torch.accelerator.synchronize()
+    self.assertGreaterEqual(torch.tpu._get_cache_hits() - hits_before, 1)
+    self.assert_close(
+        golden_result=fn(crow2_cpu, col2_cpu),
+        torch_tpu_result=out2.cpu(),
+    )
+
+    # Multi-dimensional bounded-dynamic Flatten path ([?<=4, ?<=8] / [?<=4, ?<=16])
+    # via deferred _set_dimension_logical_size from nrows == 1 to nrows > 1, and
+    # runtime nrows == 0 (crow_cols == 1) masking col and batch rows to zeros.
+    crow_phys_cpu = torch.zeros((4, 8), dtype=torch.int64)
+    col_phys_cpu = torch.zeros((4, 16), dtype=torch.int64)
+    for idx, (crow_vals, col_vals) in enumerate((
+        ([[0, 2], [0, 2]], [[1, 0], [0, 1]]),
+        ([[0], [0]], [[3, 1], [4, 2]]),
+        ([[0, 1, 3], [0, 2, 3]], [[1, 0, 2], [2, 1, 0]]),
+        ([[0, 1, 2, 4], [0, 2, 3, 4], [0, 1, 3, 4]], [[1, 0, 2, 3]] * 3),
+    )):
+      crow_cpu = torch.tensor(crow_vals, dtype=torch.int64)
+      col_cpu = torch.tensor(col_vals, dtype=torch.int64)
+      batch_size, crow_cols = crow_cpu.shape
+      nnz_per_batch = col_cpu.shape[1]
+      crow_buf = crow_phys_cpu.clone()
+      col_buf = col_phys_cpu.clone()
+      crow_buf[:batch_size, :crow_cols] = crow_cpu
+      col_buf[:batch_size, :nnz_per_batch] = col_cpu
+
+      crow_tpu = crow_buf.to("tpu")
+      col_tpu = col_buf.to("tpu")
+      s_batch = torch.tensor(batch_size, dtype=torch.int32, device="tpu")
+      s_crow_cols = torch.tensor(crow_cols, dtype=torch.int32, device="tpu")
+      s_nnz = torch.tensor(nnz_per_batch, dtype=torch.int32, device="tpu")
+      torch.accelerator.synchronize()
+      misses_before = torch.tpu._get_cache_misses()
+      hits_before = torch.tpu._get_cache_hits()
+      with execution_mode.set_eager_mode(
+          execution_mode.EagerMode.DEFER_AND_FUSE
+      ):
+        crow_dyn = torch.ops.tpu._set_dimension_logical_size(
+            torch.ops.tpu._set_dimension_logical_size(crow_tpu, 0, s_batch),
+            1,
+            s_crow_cols,
+        )
+        col_dyn = torch.ops.tpu._set_dimension_logical_size(
+            torch.ops.tpu._set_dimension_logical_size(col_tpu, 0, s_batch),
+            1,
+            s_nnz,
+        )
+        res = fn(crow_dyn, col_dyn)
+      actual = res.cpu()
+      if idx > 0:
+        self.assertEqual(torch.tpu._get_cache_misses() - misses_before, 0)
+        self.assertGreaterEqual(torch.tpu._get_cache_hits() - hits_before, 1)
+      expected = fn(crow_cpu, col_cpu)
+      self.assert_close(
+          golden_result=expected,
+          torch_tpu_result=actual.flatten()[: expected.numel()].reshape(
+              expected.shape
+          ),
+      )
+
+    # Dynamic crow with upper bound 2 ([?<=2], covering the nrows <= 1
+    # BuildCsrRowIndicesShlo fast path) must still zero col at runtime size 1.
+    crow_ub2_phys = torch.zeros((2,), dtype=torch.int64)
+    col_ub2_phys = torch.zeros((4,), dtype=torch.int64)
+    for idx, (crow_vals, col_vals) in enumerate(
+        (([0, 2], [3, 1]), ([0], [3, 1]))
+    ):
+      crow_cpu = torch.tensor(crow_vals, dtype=torch.int64)
+      col_cpu = torch.tensor(col_vals, dtype=torch.int64)
+      crow_buf = crow_ub2_phys.clone()
+      col_buf = col_ub2_phys.clone()
+      crow_buf[: crow_cpu.numel()] = crow_cpu
+      col_buf[: col_cpu.numel()] = col_cpu
+      crow_tpu = crow_buf.to("tpu")
+      col_tpu = col_buf.to("tpu")
+      s_crow = torch.tensor(crow_cpu.numel(), dtype=torch.int32, device="tpu")
+      s_col = torch.tensor(col_cpu.numel(), dtype=torch.int32, device="tpu")
+      torch.accelerator.synchronize()
+      misses_before = torch.tpu._get_cache_misses()
+      hits_before = torch.tpu._get_cache_hits()
+      with execution_mode.set_eager_mode(
+          execution_mode.EagerMode.DEFER_AND_FUSE
+      ):
+        res = fn(
+            torch.ops.tpu._set_dimension_logical_size(crow_tpu, 0, s_crow),
+            torch.ops.tpu._set_dimension_logical_size(col_tpu, 0, s_col),
+        )
+      actual = res.cpu()
+      if idx > 0:
+        self.assertEqual(torch.tpu._get_cache_misses() - misses_before, 0)
+        self.assertGreaterEqual(torch.tpu._get_cache_hits() - hits_before, 1)
+      expected = fn(crow_cpu, col_cpu)
+      self.assert_close(
+          golden_result=expected,
+          torch_tpu_result=actual.flatten()[: expected.numel()].reshape(
+              expected.shape
+          ),
+      )
+
   @parameterized.named_parameters(
       ("bfloat16", torch.bfloat16, 256.0, 384.0),
       ("float16", torch.float16, 2048.0, 2176.0),

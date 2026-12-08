@@ -207,6 +207,11 @@ struct StaticAtBounds {
   std::vector<std::optional<mlir::MlirOp>> runtime_sizes;
 };
 
+// Validates that every bounded dynamic dimension of `op` has an upper bound
+// that fits in `int32_t`. Helpers such as `MakeStaticAtBounds` and
+// `BuildMaybeSlice` encode upper bounds as `i32` constants.
+absl::Status ValidateDynamicBoundsFitInt32(mlir::MlirOp op);
+
 // Makes `input` static at its upper bounds, keeping the runtime sizes of its
 // bounded dimensions.
 StaticAtBounds MakeStaticAtBounds(mlir::MlirOp input);

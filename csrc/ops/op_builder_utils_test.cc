@@ -19,6 +19,7 @@
 #include <array>
 #include <cstdint>
 #include <iostream>
+#include <limits>
 #include <optional>
 #include <string>
 #include <vector>
@@ -69,6 +70,7 @@
 namespace torch_tpu {
 namespace {
 
+using absl_testing::IsOk;
 using absl_testing::StatusIs;
 using ::testing::AllOf;
 using testing::ElementsAre;
@@ -1682,6 +1684,30 @@ TEST(GetStaticShape, ReturnsUpperBoundsForBoundedDims) {
   EXPECT_THAT(GetStaticShape(op), ElementsAre(2, 13, 5));
 }
 
+TEST(ValidateDynamicBoundsFitInt32,
+     AllowsStaticAboveInt32MaxAndBoundedWithinInt32Max) {
+  OpBuilderUtilsBuilder op_builder_utils_builder;
+  mlir::ModuleBuilder& mb = op_builder_utils_builder.get();
+  mlir::func::FunctionBuilder fb(mb, "main");
+  mlir::MlirOp input = MakeBoundedArg(
+      fb, {int64_t{1} << 31, std::numeric_limits<int32_t>::max()},
+      /*bound_dims=*/{1});
+  EXPECT_THAT(ValidateDynamicBoundsFitInt32(input), IsOk());
+}
+
+TEST(ValidateDynamicBoundsFitInt32, RejectsBoundedDimAboveInt32Max) {
+  OpBuilderUtilsBuilder op_builder_utils_builder;
+  mlir::ModuleBuilder& mb = op_builder_utils_builder.get();
+  mlir::func::FunctionBuilder fb(mb, "main");
+  mlir::MlirOp input =
+      MakeBoundedArg(fb, {4, int64_t{1} << 31}, /*bound_dims=*/{1});
+  EXPECT_THAT(
+      ValidateDynamicBoundsFitInt32(input),
+      StatusIs(error::kInvalidArgument,
+               HasSubstr("bounded dynamic dimension 1 upper bound 2147483648 "
+                         "exceeds int32 maximum")));
+}
+
 TEST(MakeStaticAtBounds, BoundedDimsLiftedToStaticUpperBounds) {
   OpBuilderUtilsBuilder op_builder_utils_builder;
   mlir::ModuleBuilder& mb = op_builder_utils_builder.get();
@@ -1912,6 +1938,21 @@ TEST(BuildMaybeSlice, OtherBoundedDimKept) {
   EXPECT_TRUE(dims[0].boundOp.has_value());
   EXPECT_EQ(dims[1].size, 4);
   EXPECT_FALSE(dims[1].boundOp.has_value());
+}
+
+TEST(BuildMaybeSlice, RejectsBoundedDimAboveInt32Max) {
+  OpBuilderUtilsBuilder op_builder_utils_builder;
+  mlir::ModuleBuilder& mb = op_builder_utils_builder.get();
+  mlir::func::FunctionBuilder fb(mb, "main");
+  mlir::MlirOp input =
+      MakeBoundedArg(fb, {4, int64_t{1} << 31}, /*bound_dims=*/{1});
+  EXPECT_THAT(
+      BuildMaybeSlice(input, /*dimension=*/1, /*left_pad=*/-1,
+                      /*right_pad=*/0)
+          .status(),
+      StatusIs(error::kInvalidArgument,
+               HasSubstr("bounded dynamic dimension 1 upper bound 2147483648 "
+                         "exceeds int32 maximum")));
 }
 
 TEST(ClampLike, StaticOperandEmitsClamp) {

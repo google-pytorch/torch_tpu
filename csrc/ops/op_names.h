@@ -143,6 +143,8 @@ enum class OpName {
   kComplexOut,
   kConjPhysicalOut,
   kConstantPadNd,
+  kConvertIndicesFromCooToCsrOut,
+  kConvertIndicesFromCsrToCooOut,
   kConvolution,
   kConvolutionBackward,
   kConvolutionOut,
@@ -1169,6 +1171,10 @@ ToString(  // NOLINT(google-readability-function-size)
       return "conj_physical.out";
     case OpName::kConstantPadNd:
       return "constant_pad_nd";
+    case OpName::kConvertIndicesFromCooToCsrOut:
+      return "_convert_indices_from_coo_to_csr.out";
+    case OpName::kConvertIndicesFromCsrToCooOut:
+      return "_convert_indices_from_csr_to_coo.out";
     case OpName::kConvolution:
       return "convolution";
     case OpName::kConvolutionBackward:

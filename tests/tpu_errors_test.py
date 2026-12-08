@@ -8297,5 +8297,164 @@ class ThnnFusedRnnCellErrorsTest(et.TpuOnlyErrorTestBase):
       torch.ops.aten._thnn_fused_lstm_cell(ig, hg, cx, None, hb)
 
 
+class ConvertIndicesTpuErrorTest(et.TpuOnlyErrorTestBase):
+  """TPU-only overlap checks for index conversion out kernels."""
+
+  @et.why_tpu_only(
+      "PyTorch's structured _convert_indices_from_coo_to_csr.out kernel uses"
+      " set_output_raw_strided without memory overlap checks on CPU/CUDA,"
+      " whereas TorchTPU validates out= overlap explicitly."
+  )
+  def test_convert_indices_from_coo_to_csr_out_overlap(self):
+    row_indices = torch.tensor([0, 1], dtype=torch.int64, device=et.device())
+    input_overlap_msg = """convert_indices_from_coo_to_csr(): unsupported operation: some elements of the input tensor and the written-to tensor refer to a single memory location"""
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu=input_overlap_msg,
+    ):
+      torch._convert_indices_from_coo_to_csr(
+          row_indices, size=2, out=row_indices
+      )
+
+    base = torch.zeros((4,), dtype=torch.int64, device=et.device())
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu=input_overlap_msg,
+    ):
+      torch._convert_indices_from_coo_to_csr(base[:2], size=2, out=base[1:])
+
+    expanded = torch.zeros((1,), dtype=torch.int64, device=et.device()).expand(
+        3
+    )
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""convert_indices_from_coo_to_csr(): unsupported operation: more than one element of the written-to tensor refers to a single memory location""",
+    ):
+      torch._convert_indices_from_coo_to_csr(row_indices, size=2, out=expanded)
+
+  @et.why_tpu_only(
+      "PyTorch's structured _convert_indices_from_csr_to_coo.out kernel uses"
+      " set_output_raw_strided without memory overlap checks on CPU/CUDA,"
+      " whereas TorchTPU validates out= overlap explicitly."
+  )
+  def test_convert_indices_from_csr_to_coo_out_overlap(self):
+    crow = torch.tensor([0, 2], dtype=torch.int64, device=et.device())
+    col = torch.tensor([0, 1], dtype=torch.int64, device=et.device())
+    input_overlap_msg = """convert_indices_from_csr_to_coo(): unsupported operation: some elements of the input tensor and the written-to tensor refer to a single memory location"""
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu=input_overlap_msg,
+    ):
+      torch._convert_indices_from_csr_to_coo(crow, col, out=crow)
+
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu=input_overlap_msg,
+    ):
+      torch._convert_indices_from_csr_to_coo(crow, col, out=col)
+
+    expanded = torch.zeros((1,), dtype=torch.int64, device=et.device()).expand(
+        2, 2
+    )
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""convert_indices_from_csr_to_coo(): unsupported operation: more than one element of the written-to tensor refers to a single memory location""",
+    ):
+      torch._convert_indices_from_csr_to_coo(crow, col, out=expanded)
+
+  @parameterized.named_parameters(
+      ("total_nnz_zero", [0, 0], (0,)),
+      ("nrows_zero", [0], (1,)),
+  )
+  @et.why_tpu_only(
+      "CPU/CUDA return early on total_nnz == 0 or nrows == 0 before invoking"
+      " copy_ on col_indices, whereas TorchTPU uniformly rejects shell"
+      " col_indices up front."
+  )
+  def test_convert_indices_from_csr_to_coo_empty_shell_col_dtype(
+      self, crow_vals, col_shape
+  ):
+    crow = torch.tensor(crow_vals, dtype=torch.int64, device=et.device())
+    col = torch.zeros(col_shape, dtype=torch.uint8, device=et.device()).view(
+        torch.float4_e2m1fn_x2
+    )
+    with et.assert_raises_message(
+        NotImplementedError,
+        tpu="""convert_indices_from_csr_to_coo(): not implemented for float4_e2m1fn_x2""",
+    ):
+      torch._convert_indices_from_csr_to_coo(crow, col)
+
+  @et.why_tpu_only("Bounded dynamism is a TorchTPU feature.")
+  def test_convert_indices_from_coo_to_csr_dynamic_bound_exceeds_int32(self):
+    self_ph = tpu_torch_compile.dynamic_placeholder(
+        [2], torch.int32, tpu_torch_compile.TensorBounds(([0], [1 << 31]))
+    )
+    with execution_mode.set_eager_mode(EagerMode._INTERNAL_COMPILE_FX_GRAPH):
+      out_ph = torch._convert_indices_from_coo_to_csr(self_ph, size=4)
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""convert_indices_from_coo_to_csr(): bounded dynamic dimension 0 upper bound 2147483648 exceeds int32 maximum""",
+    ):
+      tpu_torch_compile.build_mlir(
+          [out_ph], [self_ph], use_stablehlo_bounds=True
+      )
+
+  @et.why_tpu_only("Bounded dynamism is a TorchTPU feature.")
+  def test_convert_indices_from_csr_to_coo_dynamic_bounds_errors(self):
+    crow_ph = tpu_torch_compile.dynamic_placeholder(
+        [2], torch.int32, tpu_torch_compile.TensorBounds(([0], [1 << 31]))
+    )
+    col_ph = tpu_torch_compile.placeholder([2], torch.int32, False)
+    with execution_mode.set_eager_mode(EagerMode._INTERNAL_COMPILE_FX_GRAPH):
+      out_ph = torch._convert_indices_from_csr_to_coo(crow_ph, col_ph)
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""convert_indices_from_csr_to_coo(): bounded dynamic dimension 0 upper bound 2147483648 exceeds int32 maximum""",
+    ):
+      tpu_torch_compile.build_mlir(
+          [out_ph], [crow_ph, col_ph], use_stablehlo_bounds=True
+      )
+
+    crow_static_ph = tpu_torch_compile.placeholder([3], torch.int32, False)
+    col_over_ph = tpu_torch_compile.dynamic_placeholder(
+        [2], torch.int32, tpu_torch_compile.TensorBounds(([0], [1 << 31]))
+    )
+    with execution_mode.set_eager_mode(EagerMode._INTERNAL_COMPILE_FX_GRAPH):
+      out_col_over_ph = torch._convert_indices_from_csr_to_coo(
+          crow_static_ph, col_over_ph
+      )
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""convert_indices_from_csr_to_coo(): bounded dynamic dimension 0 upper bound 2147483648 exceeds int32 maximum""",
+    ):
+      tpu_torch_compile.build_mlir(
+          [out_col_over_ph],
+          [crow_static_ph, col_over_ph],
+          use_stablehlo_bounds=True,
+      )
+
+    crow_batch_ph = tpu_torch_compile.dynamic_placeholder(
+        [2, 3], torch.int32, tpu_torch_compile.TensorBounds(([0], [1 << 30]))
+    )
+    col_batch_ph = tpu_torch_compile.dynamic_placeholder(
+        [2, 2],
+        torch.int32,
+        tpu_torch_compile.TensorBounds(([0, 1], [1 << 30, 1 << 35])),
+    )
+    with execution_mode.set_eager_mode(EagerMode._INTERNAL_COMPILE_FX_GRAPH):
+      out_overflow_ph = torch._convert_indices_from_csr_to_coo(
+          crow_batch_ph, col_batch_ph
+      )
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""convert_indices_from_csr_to_coo(): product of dimension sizes [1073741824, 34359738368] overflows as int64""",
+    ):
+      tpu_torch_compile.build_mlir(
+          [out_overflow_ph],
+          [crow_batch_ph, col_batch_ph],
+          use_stablehlo_bounds=True,
+      )
+
+
 if __name__ == "__main__":
   multiprocessing.handle_test_main(absltest.main)

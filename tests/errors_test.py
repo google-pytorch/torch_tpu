@@ -32067,5 +32067,213 @@ class SparseCooAddSubErrorTest(et.ErrorTestBase):
         torch.sub(sp_i8_a, sp_i8_b, alpha=1000, out=out_i8)
 
 
+class ConvertIndicesErrorTest(et.ErrorTestBase):
+  """Error parity tests for COO/CSR index conversion ops."""
+
+  def test_convert_indices_from_coo_to_csr_invalid_rank(self):
+    row_indices = torch.zeros((2, 2), dtype=torch.int64, device=et.device())
+    out = torch.empty((5,), dtype=torch.int64, device=et.device())
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""convert_indices_from_coo_to_csr(): expected input to be at most 1D, got 2D""",
+        gpu="""Input is supposed to be a vector, but got 2 dimensional tensor.""",
+    ):
+      torch._convert_indices_from_coo_to_csr(row_indices, size=4, out=out)
+
+  def test_convert_indices_from_coo_to_csr_negative_size(self):
+    row_indices = torch.tensor([0, 1], dtype=torch.int64, device=et.device())
+    out = torch.empty((0,), dtype=torch.int64, device=et.device())
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""convert_indices_from_coo_to_csr(): expected size to be >= 0, got -1""",
+        gpu="""size must be non-negative, got -1""",
+    ):
+      torch._convert_indices_from_coo_to_csr(row_indices, size=-1, out=out)
+
+  def test_convert_indices_from_coo_to_csr_size_overflow(self):
+    row_indices = torch.empty((0,), dtype=torch.int64, device=et.device())
+    out = torch.empty((0,), dtype=torch.int64, device=et.device())
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""convert_indices_from_coo_to_csr(): sum of 9223372036854775807 and 1 overflows as int64""",
+        gpu="""IntArrayRef contains an int that cannot be represented as a SymInt: -9223372036854775808""",
+    ):
+      torch._convert_indices_from_coo_to_csr(
+          row_indices, size=(1 << 63) - 1, out=out
+      )
+
+  @parameterized.named_parameters(
+      ("bool", torch.bool, "bool", "Bool"),
+      ("uint16", torch.uint16, "uint16", "UInt16"),
+      ("uint32", torch.uint32, "uint32", "UInt32"),
+      ("uint64", torch.uint64, "uint64", "UInt64"),
+  )
+  def test_convert_indices_from_coo_to_csr_unsupported_dtype(
+      self,
+      dtype: torch.dtype,
+      tpu_dtype: str,
+      gpu_dtype: str,
+  ):
+    row_indices = torch.tensor([0, 1], device=et.device()).to(dtype)
+    with et.assert_raises_message(
+        NotImplementedError,
+        tpu=f"""convert_indices_from_coo_to_csr(): not implemented for {tpu_dtype}""",
+        gpu=f""""convert_indices_from_coo_to_csr_cuda" not implemented for '{gpu_dtype}'""",
+    ):
+      torch._convert_indices_from_coo_to_csr(row_indices, size=2)
+
+  def test_convert_indices_from_coo_to_csr_out_dtype_mismatch(self):
+    row_indices = torch.tensor([0, 1], dtype=torch.int64, device=et.device())
+    out = torch.empty((3,), dtype=torch.float32, device=et.device())
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""convert_indices_from_coo_to_csr(): expected the output dtype to be int64, got float32""",
+        gpu="""Expected out tensor to have dtype long, but got float instead""",
+    ):
+      torch._convert_indices_from_coo_to_csr(row_indices, size=2, out=out)
+
+  def test_convert_indices_from_coo_to_csr_out_device_mismatch(self):
+    row_indices = torch.tensor([0, 1], dtype=torch.int64, device=et.device())
+    out = torch.empty((3,), dtype=torch.int64, device="cpu")
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""convert_indices_from_coo_to_csr(): expected all tensors to be on tpu, got tpu:0 and cpu""",
+        gpu="""Expected all tensors to be on the same device, but got self is on cuda:0, different from other tensors on cpu (when checking argument in method wrapper_CUDA__convert_indices_from_coo_to_csr_out_out)""",
+    ):
+      torch._convert_indices_from_coo_to_csr(row_indices, size=2, out=out)
+
+  def test_convert_indices_from_csr_to_coo_0d_input(self):
+    crow = torch.tensor(0, dtype=torch.int64, device=et.device())
+    col = torch.tensor(0, dtype=torch.int64, device=et.device())
+    with et.assert_raises_message(
+        IndexError,
+        tpu="""convert_indices_from_csr_to_coo(): expected crow_indices to be at least 1D, got 0D""",
+        gpu="""Dimension specified as -1 but tensor has no dimensions""",
+    ):
+      torch._convert_indices_from_csr_to_coo(crow, col)
+
+  @parameterized.named_parameters(
+      (
+          "1d_crow_2d_col",
+          [0, 1],
+          [[0]],
+          (3, 1),
+          (
+              "convert_indices_from_csr_to_coo(): expected crow_indices and"
+              " col_indices to have the same rank, got 1D vs 2D"
+          ),
+          (
+              "crow_indices and col_indices are supposed to have the same"
+              " dimensionality, but got 1 and 1 dimensional tensors,"
+              " respectively."
+          ),
+      ),
+      (
+          "0d_crow_1d_col",
+          0,
+          [0],
+          (2, 1),
+          (
+              "convert_indices_from_csr_to_coo(): expected crow_indices and"
+              " col_indices to have the same rank, got 0D vs 1D"
+          ),
+          (
+              "crow_indices and col_indices are supposed to have the same"
+              " dimensionality, but got 0 and 0 dimensional tensors,"
+              " respectively."
+          ),
+      ),
+  )
+  def test_convert_indices_from_csr_to_coo_rank_mismatch(
+      self, crow_vals, col_vals, out_shape, tpu_msg, gpu_msg
+  ):
+    crow = torch.tensor(crow_vals, dtype=torch.int64, device=et.device())
+    col = torch.tensor(col_vals, dtype=torch.int64, device=et.device())
+    out = torch.empty(out_shape, dtype=torch.int64, device=et.device())
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu=tpu_msg,
+        gpu=gpu_msg,
+    ):
+      torch._convert_indices_from_csr_to_coo(crow, col, out=out)
+
+  @et.gpu_crashes_or_raises(
+      "negative nrows (-1) causes CUDA invalid launch or assertion"
+  )
+  def test_convert_indices_from_csr_to_coo_empty_crow(self):
+    crow = torch.empty((0,), dtype=torch.int64, device=et.device())
+    col = torch.tensor([0], dtype=torch.int64, device=et.device())
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""convert_indices_from_csr_to_coo(): expected crow_indices last dimension to be >= 1, got 0""",
+    ):
+      torch._convert_indices_from_csr_to_coo(crow, col)
+
+  def test_convert_indices_from_csr_to_coo_batch_mismatch(self):
+    crow = torch.zeros((2, 3), dtype=torch.int64, device=et.device())
+    col = torch.zeros((3, 2), dtype=torch.int64, device=et.device())
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""convert_indices_from_csr_to_coo(): expected batch dimensions of crow_indices and col_indices to match, got [2] vs [3]""",
+        gpu="""The size of tensor a (6) must match the size of tensor b (4) at non-singleton dimension 1""",
+    ):
+      torch._convert_indices_from_csr_to_coo(crow, col)
+
+  @parameterized.named_parameters(
+      ("bool", torch.bool, "bool", "Bool"),
+      ("uint16", torch.uint16, "uint16", "UInt16"),
+      ("uint32", torch.uint32, "uint32", "UInt32"),
+      ("uint64", torch.uint64, "uint64", "UInt64"),
+  )
+  def test_convert_indices_from_csr_to_coo_unsupported_dtype(
+      self,
+      dtype: torch.dtype,
+      tpu_dtype: str,
+      gpu_dtype: str,
+  ):
+    crow = torch.tensor([0, 1], device=et.device()).to(dtype)
+    col = torch.tensor([0], device=et.device()).to(dtype)
+    with et.assert_raises_message(
+        NotImplementedError,
+        tpu=f"""convert_indices_from_csr_to_coo(): not implemented for {tpu_dtype}""",
+        gpu=f""""convert_indices_from_csr_to_coo_cuda" not implemented for '{gpu_dtype}'""",
+    ):
+      torch._convert_indices_from_csr_to_coo(crow, col)
+
+  def test_convert_indices_from_csr_to_coo_out_dtype_mismatch(self):
+    crow = torch.tensor([0, 2], dtype=torch.int64, device=et.device())
+    col = torch.tensor([0, 1], dtype=torch.int64, device=et.device())
+    out = torch.empty((2, 2), dtype=torch.int32, device=et.device())
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""convert_indices_from_csr_to_coo(): expected the output dtype to be int64, got int32""",
+        gpu="""Expected out tensor to have dtype long, but got int instead""",
+    ):
+      torch._convert_indices_from_csr_to_coo(crow, col, out=out)
+
+  def test_convert_indices_from_csr_to_coo_out_device_mismatch(self):
+    crow = torch.tensor([0, 2], dtype=torch.int64, device=et.device())
+    col = torch.tensor([0, 1], dtype=torch.int64, device=et.device())
+    out = torch.empty((2, 2), dtype=torch.int64, device="cpu")
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""convert_indices_from_csr_to_coo(): expected all tensors to be on tpu, got tpu:0, tpu:0, and cpu""",
+        gpu="""Expected all tensors to be on the same device, but got crow_indices is on cuda:0, different from other tensors on cpu (when checking argument in method wrapper_CUDA__convert_indices_from_csr_to_coo_out_out)""",
+    ):
+      torch._convert_indices_from_csr_to_coo(crow, col, out=out)
+
+  def test_convert_indices_from_csr_to_coo_shell_col_dtype(self):
+    crow = torch.tensor([0, 1], dtype=torch.int64, device=et.device())
+    col = torch.zeros((1,), dtype=torch.uint8, device=et.device()).view(
+        torch.float4_e2m1fn_x2
+    )
+    with et.assert_raises_message(
+        NotImplementedError,
+        tpu="""convert_indices_from_csr_to_coo(): not implemented for float4_e2m1fn_x2""",
+        gpu="""Casting from Float4_e2m1fn_x2 to Long is not supported. torch.float4_e2m1fn_x2 packs two fp4 values per byte, so there is no elementwise conversion. To decode, use .view(torch.uint8) and unpack the nibbles (low 4 bits are the first element, high 4 bits the second); to encode, pack fp4 codes into torch.uint8 and .view(torch.float4_e2m1fn_x2).""",
+    ):
+      torch._convert_indices_from_csr_to_coo(crow, col)
+
+
 if __name__ == "__main__":
   multiprocessing.handle_test_main(absltest.main)
