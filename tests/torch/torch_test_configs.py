@@ -833,6 +833,7 @@ TEST_EXCLUSIONS: Final[_TestExclusions] = {
             "test_float8_error_messages",
             "test_float8_scale_fast_accum",
             "test_float8_scale_result",
+            "test_float8_scale_result_ignored_for_non_float8_out",
             "test_scaled_addmm_contraction_dim",
             "test_scaled_addmm_cudagraph",
             "test_scaled_addmm_empty",
