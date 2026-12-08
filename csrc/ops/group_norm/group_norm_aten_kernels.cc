@@ -31,6 +31,7 @@
 #include "absl/status/statusor.h"
 #include "absl/types/span.h"
 #include "csrc/common/aten_utils.h"
+#include "csrc/common/cache_key.h"
 #include "csrc/common/dimension_types.h"
 #include "csrc/common/dtype.h"
 #include "csrc/common/error_utils.h"
@@ -51,23 +52,49 @@
 
 namespace torch_tpu {
 
-struct GroupNormBackwardShloResults {
-  mlir::MlirOp grad_input;
-  mlir::MlirOp grad_weight;
-  mlir::MlirOp grad_bias;
-};
-
 namespace {
 
+// Builds `ds` and `db` of the group norm backward (see below), which all the
+// gradients depend on, in the computation dtype of `input_op`.
+absl::StatusOr<MlirOpResults<2>> BuildGroupNormBackwardReductions(
+    mlir::MlirOp grad_output_op, mlir::MlirOp input_op, const int64_t n,
+    const int64_t c, const int64_t h_w) {
+  mlir::MlirBuilder& builder = input_op.getBuilder();
+  TT_ASSIGN_OR_RETURN(const mlir::ElementType comp_elem_type,
+                      InferComputationDtype(GetElementTypeOrDie(input_op)));
+  TT_ASSIGN_OR_RETURN(mlir::MlirOp grad_output_comp,
+                      CastIfNeeded(grad_output_op, comp_elem_type));
+  TT_ASSIGN_OR_RETURN(mlir::MlirOp input_comp,
+                      CastIfNeeded(input_op, comp_elem_type));
+  const mlir::Type comp_type = GetTensorTypeOrDie(input_comp).getElementType();
+  mlir::MlirOp zeros = MakeScalarConstant(builder, 0.0, comp_type);
+  const auto sum_reduce_builder = [comp_type](mlir::RegionBuilder& rb) {
+    mlir::stablehlo::buildReduceBody<mlir::stablehlo::AddOp>(
+        comp_type, rb.getRegion(), rb.getOpBuilder());
+  };
+
+  // Reshape the inputs to [N, C, HxW], and reduce them to [N, C].
+  const Dimensions n_c_hxw_shape = {n, c, h_w};
+  mlir::MlirOp grad_output_reshaped =
+      mlir::stablehlo::Reshape(grad_output_comp, n_c_hxw_shape);
+  mlir::MlirOp input_reshaped =
+      mlir::stablehlo::Reshape(input_comp, n_c_hxw_shape);
+  mlir::MlirOp mul_in_grad =
+      mlir::stablehlo::Mul(grad_output_reshaped, input_reshaped);
+  mlir::MlirOp ds = mlir::stablehlo::Reduce(builder, mul_in_grad, zeros,
+                                            sum_reduce_builder, {2})[0];
+  mlir::MlirOp db = mlir::stablehlo::Reduce(builder, grad_output_reshaped,
+                                            zeros, sum_reduce_builder, {2})[0];
+  return MlirOpResults<2>{ds, db};
+}
+
+// Builds `d_input` of the group norm backward from `ds` and `db` (see
+// BuildGroupNormBackwardReductions).
+//
 // Math pseudo code, referencing pytorch decomposition:
 // py/torch/_decomp/decompositions.py;l=1512
 //
-// Common parts:
 //   cpg = C // group
-//   ds = sum(grad_output * input, dim=2)  -> [N, C]
-//   db = sum(grad_output, dim=2)          -> [N, C]
-//
-// d_input (Mask 0):
 //   s = 1.0 / (HxW * cpg)
 //   If weight exists:
 //      ds_val = sum(ds * weight, dim=2_of_group) -> [N, G]
@@ -81,23 +108,14 @@ namespace {
 //   c2 = (db_val * mean - ds_val) * rstd^3 * s
 //   c3 = -c2 * mean - db_val * rstd * s
 //   dX = grad * c1 + input * c2 + c3
-//
-// d_weight (Mask 1):
-//   term = (ds - db * mean) * rstd  (all viewed as [N, G, CPG])
-//   d_weight = sum(term, dim=0) -> [C]
-//
-// d_bias (Mask 2):
-//   d_bias = sum(db, dim=0) -> [C]
-absl::StatusOr<GroupNormBackwardShloResults> BuildGroupNormBackwardShlo(
+absl::StatusOr<mlir::MlirOp> BuildGroupNormBackwardInput(
     mlir::MlirOp grad_output_op, mlir::MlirOp input_op, mlir::MlirOp mean_op,
-    mlir::MlirOp rstd_op, std::optional<mlir::MlirOp> weight_op, int64_t n,
-    int64_t c, int64_t h_w, int64_t group, std::array<bool, 3> output_mask) {
+    mlir::MlirOp rstd_op, std::optional<mlir::MlirOp> weight_op,
+    mlir::MlirOp ds, mlir::MlirOp db, const int64_t n, const int64_t c,
+    const int64_t h_w, const int64_t group) {
   mlir::MlirBuilder& builder = input_op.getBuilder();
   const mlir::RankedTensorType input_type = GetTensorTypeOrDie(input_op);
   const mlir::ElementType input_elem_type = GetElementTypeOrDie(input_op);
-  const mlir::ElementType weight_elem_type =
-      weight_op.has_value() ? GetElementTypeOrDie(weight_op.value())
-                            : input_elem_type;
 
   TT_ASSIGN_OR_RETURN(const mlir::ElementType comp_elem_type,
                       InferComputationDtype(input_elem_type));
@@ -117,195 +135,202 @@ absl::StatusOr<GroupNormBackwardShloResults> BuildGroupNormBackwardShlo(
   }
 
   const mlir::Type comp_type = GetTensorTypeOrDie(input_comp).getElementType();
-
-  const auto zeros = MakeScalarConstant(builder, 0.0, comp_type);
+  mlir::MlirOp zeros = MakeScalarConstant(builder, 0.0, comp_type);
   const auto sum_reduce_builder = [comp_type](mlir::RegionBuilder& rb) {
     mlir::stablehlo::buildReduceBody<mlir::stablehlo::AddOp>(
         comp_type, rb.getRegion(), rb.getOpBuilder());
   };
 
-  // 0. Reshape Inputs to [N, C, HxW]
-  int64_t cpg = c / group;
-  Dimensions n_c_hxw_shape = {n, c, h_w};
-  auto grad_output_reshaped =
-      mlir::stablehlo::Reshape(grad_output_comp, n_c_hxw_shape);
-  auto input_reshaped = mlir::stablehlo::Reshape(input_comp, n_c_hxw_shape);
+  const int64_t cpg = c / group;
+  mlir::MlirOp ds_val, db_val, c1;
+  const Dimensions n_g_cpg_shape = {n, group, cpg};
+  const mlir::RankedTensorType type_ngc =
+      mlir::RankedTensorType::get(n_g_cpg_shape, comp_type);
 
-  // 1. Compute Common Terms. ds and db are [N, C]
-  auto mul_in_grad = mlir::stablehlo::Mul(grad_output_reshaped, input_reshaped);
-  auto ds = mlir::stablehlo::Reduce(builder, mul_in_grad, zeros,
-                                    sum_reduce_builder, {2})[0];
-  auto db = mlir::stablehlo::Reduce(builder, grad_output_reshaped, zeros,
-                                    sum_reduce_builder, {2})[0];
+  if (weight_comp.has_value()) {
+    // weight: [C] -> Broadcast to [N, C] to multiply with ds/db
+    mlir::MlirOp weight_broadcast_nc = mlir::stablehlo::BroadcastInDim(
+        GetTensorTypeOrDie(ds), weight_comp.value(),
+        /*broadcast_dimensions=*/{1});
 
-  // Initialize Outputs with Default Zeros
-  mlir::MlirOp d_input_op = MakeConstantLike(input_op, 0.0);
-  mlir::MlirOp d_bias_op = MakeConstant(builder, 0.0, input_elem_type, {c});
-  // If output_mask[1] is set, Dispatcher expects a [C] tensor.
-  // Else, Dispatcher expects a Scalar, but the shape is not important.
-  mlir::MlirOp d_weight_op;
-  if (output_mask[1]) {
-    d_weight_op = MakeConstant(builder, 0.0, weight_elem_type, {c});
-  } else {
-    d_weight_op = MakeScalarConstant(builder, 0.0, weight_elem_type);
-  }
+    mlir::MlirOp ds_weighted = mlir::stablehlo::Mul(ds, weight_broadcast_nc);
+    mlir::MlirOp db_weighted = mlir::stablehlo::Mul(db, weight_broadcast_nc);
 
-  // 2. Compute d_input_op
-  if (output_mask[0]) {
-    mlir::MlirOp ds_val, db_val, c1;
-    Dimensions n_g_cpg_shape = {n, group, cpg};
-    auto type_ngc = mlir::RankedTensorType::get(n_g_cpg_shape, comp_type);
+    // Reshape weighted ds/db to [N, C] -> [N, G, CPG]
+    mlir::MlirOp ds_weighted_reshaped =
+        mlir::stablehlo::Reshape(ds_weighted, n_g_cpg_shape);
+    mlir::MlirOp db_weighted_reshaped =
+        mlir::stablehlo::Reshape(db_weighted, n_g_cpg_shape);
 
-    if (weight_comp.has_value()) {
-      // weight: [C] -> Broadcast to [N, C] to multiply with ds/db
-      auto weight_broadcast_nc = mlir::stablehlo::BroadcastInDim(
-          GetTensorTypeOrDie(ds), weight_comp.value(),
-          /*broadcast_dimensions=*/{1});
+    // Reduce on dim 2 (CPG) -> [N, G]
+    ds_val = mlir::stablehlo::Reduce(builder, ds_weighted_reshaped, zeros,
+                                     sum_reduce_builder, {2})[0];
+    db_val = mlir::stablehlo::Reduce(builder, db_weighted_reshaped, zeros,
+                                     sum_reduce_builder, {2})[0];
 
-      auto ds_weighted = mlir::stablehlo::Mul(ds, weight_broadcast_nc);
-      auto db_weighted = mlir::stablehlo::Mul(db, weight_broadcast_nc);
-
-      // Reshape weighted ds/db to [N, C] -> [N, G, CPG]
-      auto ds_weighted_reshaped =
-          mlir::stablehlo::Reshape(ds_weighted, n_g_cpg_shape);
-      auto db_weighted_reshaped =
-          mlir::stablehlo::Reshape(db_weighted, n_g_cpg_shape);
-
-      // Reduce on dim 2 (CPG) -> [N, G]
-      ds_val = mlir::stablehlo::Reduce(builder, ds_weighted_reshaped, zeros,
-                                       sum_reduce_builder, {2})[0];
-      db_val = mlir::stablehlo::Reduce(builder, db_weighted_reshaped, zeros,
-                                       sum_reduce_builder, {2})[0];
-
-      // rstd: [N, G] -> Broadcast to [N, G, CPG] (dims 0, 1)
-      auto rstd_bcast_ngc =
-          mlir::stablehlo::BroadcastInDim(type_ngc, rstd_comp,
-                                          /*broadcast_dimensions=*/{0, 1});
-
-      // weight: [C] -> Reshape [G, CPG] -> Broadcast to [N, G, CPG] (dims 1, 2)
-      auto weight_reshaped_gc =
-          mlir::stablehlo::Reshape(weight_comp.value(), {group, cpg});
-      auto weight_bcast_ngc =
-          mlir::stablehlo::BroadcastInDim(type_ngc, weight_reshaped_gc,
-                                          /*broadcast_dimensions=*/{1, 2});
-
-      // c1 = rstd.unsqueeze(-1) * weight.reshape(1, group, cpg)
-      c1 = mlir::stablehlo::Mul(rstd_bcast_ngc, weight_bcast_ngc);
-    } else {
-      auto ds_reshaped = mlir::stablehlo::Reshape(ds, n_g_cpg_shape);
-      auto db_reshaped = mlir::stablehlo::Reshape(db, n_g_cpg_shape);
-
-      ds_val = mlir::stablehlo::Reduce(builder, ds_reshaped, zeros,
-                                       sum_reduce_builder, {2})[0];
-      db_val = mlir::stablehlo::Reduce(builder, db_reshaped, zeros,
-                                       sum_reduce_builder, {2})[0];
-
-      // c1 = rstd.unsqueeze(-1) * 1
-      // Effectively just broadcasting rstd [N, G] -> [N, G, CPG]
-      c1 = mlir::stablehlo::BroadcastInDim(type_ngc, rstd_comp,
-                                           /*broadcast_dimensions=*/{0, 1});
-    }
-
-    auto s_val = 1.0 / (h_w * cpg);
-    auto s = MakeScalarConstant(builder, s_val, comp_type);
-    auto s_broadcast =
-        mlir::stablehlo::BroadcastInDim(GetTensorTypeOrDie(ds_val), s,
-                                        /*broadcast_dimensions=*/{});
-
-    // All ops here are [N, G]
-    // c2 = (db_val * mean - ds_val) * rstd * rstd * rstd * s
-    auto db_val_mean = mlir::stablehlo::Mul(db_val, mean_comp);
-    auto mean_sub_ds = mlir::stablehlo::Subtract(db_val_mean, ds_val);
-    auto rstd_pow2 = mlir::stablehlo::Mul(rstd_comp, rstd_comp);
-    auto rstd_pow3 = mlir::stablehlo::Mul(rstd_pow2, rstd_comp);
-    auto c2_term = mlir::stablehlo::Mul(mean_sub_ds, rstd_pow3);
-    auto c2 = mlir::stablehlo::Mul(c2_term, s_broadcast);
-
-    // c3 = -c2 * mean - db_val * rstd * s
-    auto neg_c2 = mlir::stablehlo::Neg(c2);
-    auto neg_c2_mean = mlir::stablehlo::Mul(neg_c2, mean_comp);
-    auto db_val_rstd = mlir::stablehlo::Mul(db_val, rstd_comp);
-    auto db_val_rstd_s = mlir::stablehlo::Mul(db_val_rstd, s_broadcast);
-    auto c3 = mlir::stablehlo::Subtract(neg_c2_mean, db_val_rstd_s);
-
-    // d_input = grad_output * c1 + input * c2 + c3
-    // Need to broadcast c1, c2, c3 to [N, G, CPG, HxW]
-    Dimensions n_g_cpg_hxw_shape = {n, group, cpg, h_w};
-    auto target_type =
-        mlir::RankedTensorType::get(n_g_cpg_hxw_shape, comp_type);
-
-    // c1 [N, G, CPG] -> [N, G, CPG, HxW] (dims 0, 1, 2)
-    auto c1_final =
-        mlir::stablehlo::BroadcastInDim(target_type, c1,
-                                        /*broadcast_dimensions=*/{0, 1, 2});
-    // c2 [N, G] -> [N, G, CPG, HxW] (dims 0, 1)
-    auto c2_final =
-        mlir::stablehlo::BroadcastInDim(target_type, c2,
-                                        /*broadcast_dimensions=*/{0, 1});
-    // c3 [N, G] -> [N, G, CPG, HxW] (dims 0, 1)
-    auto c3_final =
-        mlir::stablehlo::BroadcastInDim(target_type, c3,
-                                        /*broadcast_dimensions=*/{0, 1});
-
-    // Reshape grad_output/input to [N, G, CPG, HxW]
-    auto grad_reshaped_full =
-        mlir::stablehlo::Reshape(grad_output_comp, n_g_cpg_hxw_shape);
-    auto input_reshaped_full =
-        mlir::stablehlo::Reshape(input_comp, n_g_cpg_hxw_shape);
-
-    auto term1 = mlir::stablehlo::Mul(grad_reshaped_full, c1_final);
-    auto term2 = mlir::stablehlo::Mul(input_reshaped_full, c2_final);
-
-    auto dx_full = mlir::stablehlo::Add(term1, term2);
-    dx_full = mlir::stablehlo::Add(dx_full, c3_final);
-
-    // Reshape back to [N, C, HxW]
-    auto dx_reshaped = mlir::stablehlo::Reshape(dx_full, input_type.getShape());
-    TT_ASSIGN_OR_RETURN(d_input_op, CastIfNeeded(dx_reshaped, input_elem_type));
-  }
-
-  // 3. Compute d_weight_op
-  if (output_mask[1]) {
-    // All views are [N, G, CPG]
-    // (ds.view - db.view * mean.unsqueeze) * rstd.unsqueeze
-    Dimensions n_g_cpg_shape = {n, group, cpg};
-    auto type_ngc = mlir::RankedTensorType::get(n_g_cpg_shape, comp_type);
-
-    auto ds_view = mlir::stablehlo::Reshape(ds, n_g_cpg_shape);
-    auto db_view = mlir::stablehlo::Reshape(db, n_g_cpg_shape);
-
-    // mean/rstd [N, G] -> [N, G, CPG] (dims 0, 1)
-    auto mean_bcast =
-        mlir::stablehlo::BroadcastInDim(type_ngc, mean_comp,
-                                        /*broadcast_dimensions=*/{0, 1});
-    auto rstd_bcast =
+    // rstd: [N, G] -> Broadcast to [N, G, CPG] (dims 0, 1)
+    mlir::MlirOp rstd_bcast_ngc =
         mlir::stablehlo::BroadcastInDim(type_ngc, rstd_comp,
                                         /*broadcast_dimensions=*/{0, 1});
 
-    auto db_mean = mlir::stablehlo::Mul(db_view, mean_bcast);
-    auto diff = mlir::stablehlo::Subtract(ds_view, db_mean);
-    auto mul_rstd = mlir::stablehlo::Mul(diff, rstd_bcast);
+    // weight: [C] -> Reshape [G, CPG] -> Broadcast to [N, G, CPG] (dims 1, 2)
+    mlir::MlirOp weight_reshaped_gc =
+        mlir::stablehlo::Reshape(weight_comp.value(), {group, cpg});
+    mlir::MlirOp weight_bcast_ngc =
+        mlir::stablehlo::BroadcastInDim(type_ngc, weight_reshaped_gc,
+                                        /*broadcast_dimensions=*/{1, 2});
+
+    // c1 = rstd.unsqueeze(-1) * weight.reshape(1, group, cpg)
+    c1 = mlir::stablehlo::Mul(rstd_bcast_ngc, weight_bcast_ngc);
+  } else {
+    mlir::MlirOp ds_reshaped = mlir::stablehlo::Reshape(ds, n_g_cpg_shape);
+    mlir::MlirOp db_reshaped = mlir::stablehlo::Reshape(db, n_g_cpg_shape);
+
+    ds_val = mlir::stablehlo::Reduce(builder, ds_reshaped, zeros,
+                                     sum_reduce_builder, {2})[0];
+    db_val = mlir::stablehlo::Reduce(builder, db_reshaped, zeros,
+                                     sum_reduce_builder, {2})[0];
+
+    // c1 = rstd.unsqueeze(-1) * 1
+    // Effectively just broadcasting rstd [N, G] -> [N, G, CPG]
+    c1 = mlir::stablehlo::BroadcastInDim(type_ngc, rstd_comp,
+                                         /*broadcast_dimensions=*/{0, 1});
+  }
+
+  const double s_val = 1.0 / (h_w * cpg);
+  mlir::MlirOp s = MakeScalarConstant(builder, s_val, comp_type);
+  mlir::MlirOp s_broadcast =
+      mlir::stablehlo::BroadcastInDim(GetTensorTypeOrDie(ds_val), s,
+                                      /*broadcast_dimensions=*/{});
+
+  // All ops here are [N, G]
+  // c2 = (db_val * mean - ds_val) * rstd * rstd * rstd * s
+  mlir::MlirOp db_val_mean = mlir::stablehlo::Mul(db_val, mean_comp);
+  mlir::MlirOp mean_sub_ds = mlir::stablehlo::Subtract(db_val_mean, ds_val);
+  mlir::MlirOp rstd_pow2 = mlir::stablehlo::Mul(rstd_comp, rstd_comp);
+  mlir::MlirOp rstd_pow3 = mlir::stablehlo::Mul(rstd_pow2, rstd_comp);
+  mlir::MlirOp c2_term = mlir::stablehlo::Mul(mean_sub_ds, rstd_pow3);
+  mlir::MlirOp c2 = mlir::stablehlo::Mul(c2_term, s_broadcast);
+
+  // c3 = -c2 * mean - db_val * rstd * s
+  mlir::MlirOp neg_c2 = mlir::stablehlo::Neg(c2);
+  mlir::MlirOp neg_c2_mean = mlir::stablehlo::Mul(neg_c2, mean_comp);
+  mlir::MlirOp db_val_rstd = mlir::stablehlo::Mul(db_val, rstd_comp);
+  mlir::MlirOp db_val_rstd_s = mlir::stablehlo::Mul(db_val_rstd, s_broadcast);
+  mlir::MlirOp c3 = mlir::stablehlo::Subtract(neg_c2_mean, db_val_rstd_s);
+
+  // d_input = grad_output * c1 + input * c2 + c3
+  // Need to broadcast c1, c2, c3 to [N, G, CPG, HxW]
+  const Dimensions n_g_cpg_hxw_shape = {n, group, cpg, h_w};
+  const mlir::RankedTensorType target_type =
+      mlir::RankedTensorType::get(n_g_cpg_hxw_shape, comp_type);
+
+  // c1 [N, G, CPG] -> [N, G, CPG, HxW] (dims 0, 1, 2)
+  mlir::MlirOp c1_final =
+      mlir::stablehlo::BroadcastInDim(target_type, c1,
+                                      /*broadcast_dimensions=*/{0, 1, 2});
+  // c2 [N, G] -> [N, G, CPG, HxW] (dims 0, 1)
+  mlir::MlirOp c2_final =
+      mlir::stablehlo::BroadcastInDim(target_type, c2,
+                                      /*broadcast_dimensions=*/{0, 1});
+  // c3 [N, G] -> [N, G, CPG, HxW] (dims 0, 1)
+  mlir::MlirOp c3_final =
+      mlir::stablehlo::BroadcastInDim(target_type, c3,
+                                      /*broadcast_dimensions=*/{0, 1});
+
+  // Reshape grad_output/input to [N, G, CPG, HxW]
+  mlir::MlirOp grad_reshaped_full =
+      mlir::stablehlo::Reshape(grad_output_comp, n_g_cpg_hxw_shape);
+  mlir::MlirOp input_reshaped_full =
+      mlir::stablehlo::Reshape(input_comp, n_g_cpg_hxw_shape);
+
+  mlir::MlirOp term1 = mlir::stablehlo::Mul(grad_reshaped_full, c1_final);
+  mlir::MlirOp term2 = mlir::stablehlo::Mul(input_reshaped_full, c2_final);
+
+  mlir::MlirOp dx_full = mlir::stablehlo::Add(term1, term2);
+  dx_full = mlir::stablehlo::Add(dx_full, c3_final);
+
+  // Reshape back to [N, C, HxW]
+  mlir::MlirOp dx_reshaped =
+      mlir::stablehlo::Reshape(dx_full, input_type.getShape());
+  return CastIfNeeded(dx_reshaped, input_elem_type);
+}
+
+// Builds `d_weight` and `d_bias` of the group norm backward from `mean`,
+// `rstd`, and `ds`/`db` (see BuildGroupNormBackwardReductions). Disabled
+// outputs are scalar placeholders.
+//
+// Math pseudo code:
+//   term = (ds - db * mean) * rstd  (all viewed as [N, G, CPG])
+//   d_weight = sum(term, dim=0) -> [C]
+//   d_bias = sum(db, dim=0) -> [C]
+absl::StatusOr<MlirOpResults<2>> BuildGroupNormBackwardParameters(
+    mlir::MlirOp mean_op, mlir::MlirOp rstd_op, mlir::MlirOp ds,
+    mlir::MlirOp db, const int64_t n, const int64_t c, const int64_t group,
+    const mlir::ElementType input_elem_type,
+    const mlir::ElementType weight_elem_type,
+    const std::array<bool, 3> output_mask) {
+  mlir::MlirBuilder& builder = db.getBuilder();
+  TT_ASSIGN_OR_RETURN(const mlir::ElementType comp_elem_type,
+                      InferComputationDtype(input_elem_type));
+  const mlir::Type comp_type = GetTensorTypeOrDie(db).getElementType();
+  mlir::MlirOp zeros = MakeScalarConstant(builder, 0.0, comp_type);
+  const auto sum_reduce_builder = [comp_type](mlir::RegionBuilder& rb) {
+    mlir::stablehlo::buildReduceBody<mlir::stablehlo::AddOp>(
+        comp_type, rb.getRegion(), rb.getOpBuilder());
+  };
+
+  mlir::MlirOp d_weight_op;
+  if (output_mask[1]) {
+    TT_ASSIGN_OR_RETURN(mlir::MlirOp mean_comp,
+                        CastIfNeeded(mean_op, comp_elem_type));
+    TT_ASSIGN_OR_RETURN(mlir::MlirOp rstd_comp,
+                        CastIfNeeded(rstd_op, comp_elem_type));
+
+    const int64_t cpg = c / group;
+    const Dimensions n_g_cpg_shape = {n, group, cpg};
+    const mlir::RankedTensorType type_ngc =
+        mlir::RankedTensorType::get(n_g_cpg_shape, comp_type);
+
+    mlir::MlirOp ds_view = mlir::stablehlo::Reshape(ds, n_g_cpg_shape);
+    mlir::MlirOp db_view = mlir::stablehlo::Reshape(db, n_g_cpg_shape);
+
+    // mean/rstd [N, G] -> [N, G, CPG] (dims 0, 1)
+    mlir::MlirOp mean_bcast =
+        mlir::stablehlo::BroadcastInDim(type_ngc, mean_comp,
+                                        /*broadcast_dimensions=*/{0, 1});
+    mlir::MlirOp rstd_bcast =
+        mlir::stablehlo::BroadcastInDim(type_ngc, rstd_comp,
+                                        /*broadcast_dimensions=*/{0, 1});
+
+    mlir::MlirOp db_mean = mlir::stablehlo::Mul(db_view, mean_bcast);
+    mlir::MlirOp diff = mlir::stablehlo::Subtract(ds_view, db_mean);
+    mlir::MlirOp mul_rstd = mlir::stablehlo::Mul(diff, rstd_bcast);
 
     // sum(dim=0) -> [G, CPG]
-    const auto sum_term = mlir::stablehlo::Reduce(builder, mul_rstd, zeros,
-                                                  sum_reduce_builder, {0})[0];
+    mlir::MlirOp sum_term = mlir::stablehlo::Reduce(builder, mul_rstd, zeros,
+                                                    sum_reduce_builder, {0})[0];
 
     // Reshape [G, CPG] -> [C]
-    const auto d_weight_comp = mlir::stablehlo::Reshape(sum_term, {c});
+    mlir::MlirOp d_weight_comp = mlir::stablehlo::Reshape(sum_term, {c});
     TT_ASSIGN_OR_RETURN(d_weight_op,
                         CastIfNeeded(d_weight_comp, weight_elem_type));
+  } else {
+    // Dispatcher expects a scalar placeholder when output_mask[1] is false.
+    d_weight_op = MakeScalarConstant(builder, 0.0, weight_elem_type);
   }
 
-  // 4. Compute d_bias_op
+  mlir::MlirOp d_bias_op;
   if (output_mask[2]) {
-    auto d_bias_comp =
+    mlir::MlirOp d_bias_comp =
         mlir::stablehlo::Reduce(builder, db, zeros, sum_reduce_builder, {0})[0];
     TT_ASSIGN_OR_RETURN(d_bias_op, CastIfNeeded(d_bias_comp, input_elem_type));
+  } else {
+    // Dispatcher expects a scalar placeholder when output_mask[2] is false.
+    d_bias_op = MakeScalarConstant(builder, 0.0, input_elem_type);
   }
 
-  return GroupNormBackwardShloResults{.grad_input = d_input_op,
-                                      .grad_weight = d_weight_op,
-                                      .grad_bias = d_bias_op};
+  return MlirOpResults<2>{d_weight_op, d_bias_op};
 }
 }  // namespace
 
@@ -315,7 +340,11 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> AtenNativeGroupNormBackward(
     int64_t c, int64_t h_w, int64_t group, std::array<bool, 3> output_mask) {
   TT_KERNEL(
       OpName::kNativeGroupNormBackward, param_keys,
-      (grad_out, input, mean, rstd, weight, n, c, h_w, group, output_mask), {
+      (grad_out, input, mean, rstd, weight, n, c,
+       IgnoreInCacheKey(h_w,
+                        "Only ops that read grad_out and input depend on h_w"),
+       group, output_mask),
+      {
         // Input validations:
         // grad_out & input shape: (N, C, HxW)
         // mean & rstd shape: (N, group)
@@ -368,9 +397,6 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> AtenNativeGroupNormBackward(
               << "expected weight to have " << c << " elements"
               << ", got " << (weight ? weight->numel() : -1);
         }
-        Dimensions weight_grad_dims =
-            output_mask[1] ? Dimensions{c} : Dimensions();
-        Dimensions bias_grad_dims = {c};
 
         mlir::ElementType weight_dtype = input_dtype;
         if (has_weight) {
@@ -378,49 +404,171 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> AtenNativeGroupNormBackward(
                                                weight->scalar_type()));
         }
 
-        auto op_builder = [n, c, h_w, group, output_mask](
-                              absl::Span<const mlir::MlirOp> inputs,
-                              mlir::MlirBuilder& builder)
-            -> absl::StatusOr<MlirOpResults<3>> {
-          auto grad_out_op = inputs[0];
-          auto input_op = inputs[1];
-          auto mean_op = inputs[2];
-          auto rstd_op = inputs[3];
-
-          std::optional<mlir::MlirOp> weight_op;
-          if (inputs.size() == 5) {
-            weight_op = inputs[4];
-          }
-
-          TT_ASSIGN_OR_RETURN(GroupNormBackwardShloResults results,
-                              BuildGroupNormBackwardShlo(
-                                  grad_out_op, input_op, mean_op, rstd_op,
-                                  weight_op, n, c, h_w, group, output_mask));
-
-          return {{results.grad_input, results.grad_weight, results.grad_bias}};
-        };
-
-        // Construct Inputs Vector
-        std::vector<at::Tensor> inputs = {grad_out, input, mean, rstd};
-        if (weight.has_value() && weight->defined()) {
-          inputs.push_back(weight.value());
+        // The input gradient is dispatched as its own op, apart from the
+        // parameter gradients. The outputs of one op share a
+        // `DeviceBufferList`, which frees its device memory only when all of
+        // them are dead, so a single op would keep the activation-sized input
+        // gradient allocated for as long as a parameter's `.grad` lives. The
+        // parameter gradients are small, so they share an op.
+        //
+        // The input gradient needs the reductions `ds` and `db`, and so do the
+        // parameter gradients. When both the input gradient and a parameter
+        // gradient are requested, `ds` and `db` are dispatched in their own op
+        // and reused by both gradient ops instead of computing them twice. A
+        // separate op keeps their `[N, C]` buffers out of the parameter op's
+        // `DeviceBufferList` (otherwise `weight.grad` / `bias.grad` would pin
+        // them in HBM, which can rival or exceed `d_input` when `h_w` is
+        // small): no returned tensor owns them, so they stay unmaterialized
+        // under `DEFER_AND_FUSE` and `torch.compile` and free once backward
+        // returns in `DEFER_NEVER`. When only one gradient op runs, it computes
+        // the reductions inline.
+        //
+        // The "gradient" key tells the ops apart in the compilation cache. The
+        // key also holds the whole `output_mask`, which distinguishes ops with
+        // shared reductions from those that compute them inline, and `h_w` is
+        // added only to ops that read `grad_out` and `input`.
+        const bool has_param_grads = output_mask[1] || output_mask[2];
+        const bool share_reductions = output_mask[0] && has_param_grads;
+        at::Tensor ds_tensor;  // UNINITIALIZED_TENSOR_OK
+        at::Tensor db_tensor;  // UNINITIALIZED_TENSOR_OK
+        if (share_reductions) {
+          OpParamCacheKeys reduction_op_keys = param_keys.Clone();
+          TT_THROW_IF_ERROR(reduction_op_keys.SetParam("h_w", h_w));
+          TT_THROW_IF_ERROR(
+              reduction_op_keys.SetParam("gradient", "reductions"));
+          auto reduction_builder =
+              [n, c, h_w](FixedSizeSpan<mlir::MlirOp, 2> mlir_inputs)
+              -> absl::StatusOr<MlirOpResults<2>> {
+            return BuildGroupNormBackwardReductions(
+                /*grad_output_op=*/mlir_inputs[0], /*input_op=*/mlir_inputs[1],
+                n, c, h_w);
+          };
+          TT_ASSIGN_OR_THROW(const mlir::ElementType reduction_dtype,
+                             InferComputationDtype(input_dtype));
+          const Dimensions reduction_dims = {n, c};
+          TT_ASSIGN_OR_THROW(
+              (auto [ds_buf, db_buf]),
+              (DispatchOp<2, 2>(
+                  std::move(reduction_builder), {grad_out, input},
+                  {.out_dtypes = {reduction_dtype, reduction_dtype},
+                   .out_dims_list = {reduction_dims, reduction_dims},
+                   .op_param_cache_keys = std::move(reduction_op_keys)})));
+          ds_tensor = MakeTensor(std::move(ds_buf));
+          db_tensor = MakeTensor(std::move(db_buf));
         }
 
-        TT_ASSIGN_OR_THROW(
-            (auto [d_input_buf, d_weight_buf, d_bias_buf]),
-            (DispatchOp<kDynamicSize, 3>(
-                std::move(op_builder),
-                /*inputs=*/inputs,
-                {.out_dtypes = {input_dtype, weight_dtype, input_dtype},
-                 .out_dims_list = {input_dims, weight_grad_dims,
-                                   bias_grad_dims},
-                 .op_param_cache_keys = std::move(param_keys)})));
+        at::Tensor d_weight;  // UNINITIALIZED_TENSOR_OK
+        at::Tensor d_bias;    // UNINITIALIZED_TENSOR_OK
+        if (has_param_grads) {
+          OpParamCacheKeys parameter_op_keys = param_keys.Clone();
+          if (!share_reductions) {
+            TT_THROW_IF_ERROR(parameter_op_keys.SetParam("h_w", h_w));
+          }
+          TT_THROW_IF_ERROR(
+              parameter_op_keys.SetParam("gradient", "parameters"));
+          auto op_builder =
+              [n, c, h_w, group, input_dtype, weight_dtype, output_mask,
+               share_reductions](FixedSizeSpan<mlir::MlirOp, 4> mlir_inputs)
+              -> absl::StatusOr<MlirOpResults<2>> {
+            mlir::MlirOp mean_op;
+            mlir::MlirOp rstd_op;
+            mlir::MlirOp ds;
+            mlir::MlirOp db;
+            if (share_reductions) {
+              mean_op = mlir_inputs[0];
+              rstd_op = mlir_inputs[1];
+              ds = mlir_inputs[2];
+              db = mlir_inputs[3];
+            } else {
+              TT_ASSIGN_OR_RETURN(const MlirOpResults<2> reductions,
+                                  BuildGroupNormBackwardReductions(
+                                      /*grad_output_op=*/mlir_inputs[0],
+                                      /*input_op=*/mlir_inputs[1], n, c, h_w));
+              mean_op = mlir_inputs[2];
+              rstd_op = mlir_inputs[3];
+              ds = reductions[0];
+              db = reductions[1];
+            }
+            return BuildGroupNormBackwardParameters(mean_op, rstd_op, ds, db, n,
+                                                    c, group, input_dtype,
+                                                    weight_dtype, output_mask);
+          };
+          // Disabled parameter gradients are scalar placeholders.
+          const Dimensions weight_grad_dims =
+              output_mask[1] ? Dimensions{c} : Dimensions();
+          const Dimensions bias_grad_dims =
+              output_mask[2] ? Dimensions{c} : Dimensions();
+          // When `share_reductions` is true, pass only `{mean, rstd, ds, db}`
+          // so the parameter op does not retain activation-sized `grad_out` or
+          // `input` buffers in `DeferredOp::inputs_`.
+          const OpInputs<4> param_inputs =
+              share_reductions ? OpInputs<4>{mean, rstd, ds_tensor, db_tensor}
+                               : OpInputs<4>{grad_out, input, mean, rstd};
+          TT_ASSIGN_OR_THROW(
+              (auto [d_weight_buf, d_bias_buf]),
+              (DispatchOp<4, 2>(
+                  std::move(op_builder), param_inputs,
+                  {.out_dtypes = {weight_dtype, input_dtype},
+                   .out_dims_list = {weight_grad_dims, bias_grad_dims},
+                   .op_param_cache_keys = std::move(parameter_op_keys)})));
+          if (output_mask[1]) {
+            d_weight = MakeTensor(std::move(d_weight_buf));
+          }
+          if (output_mask[2]) {
+            d_bias = MakeTensor(std::move(d_bias_buf));
+          }
+        }
 
-        // Return Results (handling masks and optional weight)
-        return {
-            output_mask[0] ? MakeTensor(std::move(d_input_buf)) : at::Tensor(),
-            output_mask[1] ? MakeTensor(std::move(d_weight_buf)) : at::Tensor(),
-            output_mask[2] ? MakeTensor(std::move(d_bias_buf)) : at::Tensor()};
+        at::Tensor d_input;  // UNINITIALIZED_TENSOR_OK
+        if (output_mask[0]) {
+          TT_THROW_IF_ERROR(param_keys.SetParam("h_w", h_w));
+          TT_THROW_IF_ERROR(param_keys.SetParam("gradient", "input"));
+          std::vector<at::Tensor> input_op_inputs = {grad_out, input, mean,
+                                                     rstd};
+          if (has_weight) {
+            input_op_inputs.push_back(*weight);
+          }
+          if (share_reductions) {
+            input_op_inputs.push_back(std::move(ds_tensor));
+            input_op_inputs.push_back(std::move(db_tensor));
+          }
+          auto op_builder =
+              [n, c, h_w, group, has_weight, share_reductions](
+                  absl::Span<const mlir::MlirOp> mlir_inputs,
+                  mlir::MlirBuilder& builder) -> absl::StatusOr<mlir::MlirOp> {
+            mlir::MlirOp ds;
+            mlir::MlirOp db;
+            if (share_reductions) {
+              ds = mlir_inputs[mlir_inputs.size() - 2];
+              db = mlir_inputs[mlir_inputs.size() - 1];
+            } else {
+              TT_ASSIGN_OR_RETURN(const MlirOpResults<2> reductions,
+                                  BuildGroupNormBackwardReductions(
+                                      /*grad_output_op=*/mlir_inputs[0],
+                                      /*input_op=*/mlir_inputs[1], n, c, h_w));
+              ds = reductions[0];
+              db = reductions[1];
+            }
+            std::optional<mlir::MlirOp> weight_op;
+            if (has_weight) {
+              weight_op = mlir_inputs[4];
+            }
+            return BuildGroupNormBackwardInput(
+                /*grad_output_op=*/mlir_inputs[0], /*input_op=*/mlir_inputs[1],
+                /*mean_op=*/mlir_inputs[2], /*rstd_op=*/mlir_inputs[3],
+                weight_op, ds, db, n, c, h_w, group);
+          };
+          TT_ASSIGN_OR_THROW(
+              DeviceBufferRef d_input_buf,
+              DispatchOp<kDynamicSize>(
+                  std::move(op_builder), input_op_inputs,
+                  {.out_dtype = input_dtype,
+                   .out_dims = input_dims,
+                   .op_param_cache_keys = std::move(param_keys)}));
+          d_input = MakeTensor(std::move(d_input_buf));
+        }
+
+        return {std::move(d_input), std::move(d_weight), std::move(d_bias)};
       });
 }
 }  // namespace torch_tpu

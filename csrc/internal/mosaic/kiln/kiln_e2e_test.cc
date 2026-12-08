@@ -15,7 +15,9 @@
  */
 
 #include <array>
+#include <cmath>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
@@ -325,6 +327,148 @@ TEST_F(KilnE2eTest, SpliceStablehloLegalizesChlo) {
 
   RunAndCompare(std::move(kernel), {&a}, expected,
                 /*error_spec=*/std::nullopt, /*needs_hlo_passes=*/true);
+}
+
+// Mosaic cannot compile expm1 for TPU, so SpliceStablehlo builds it from a
+// Taylor series for |x| < 0.2 and from exp(x) - 1 otherwise. The inputs go from
+// 1e-7 to 10 in both signs, plus +0 and -0. The result for -0 must be -0.
+TEST_F(KilnE2eTest, SpliceStablehloRewritesExpm1) {
+  constexpr int64_t kRows = 8, kCols = 128;
+  constexpr char kModule[] = R"mlir(
+    module {
+      func.func @main(%a: tensor<8x128xf32>) -> tensor<8x128xf32> {
+        %out = stablehlo.exponential_minus_one %a : tensor<8x128xf32>
+        return %out : tensor<8x128xf32>
+      }
+    })mlir";
+  TT_ASSERT_OK_AND_ASSIGN(
+      Kernel kernel,
+      CreateKernel(GridSpec{.name = "splice_expm1_e2e", .grid = {1}},
+                   InSpec{f32(kRows, kCols)}, OutSpec{f32(kRows, kCols)},
+                   [&](VmemRef a, VmemRef out) {
+                     TT_ASSERT_OK_AND_ASSIGN(
+                         Tile result, SpliceStablehlo(kModule, {Load(a)}));
+                     Store(out, result);
+                   }));
+  TT_ASSERT_OK_AND_ASSIGN(std::string serialized,
+                          VerifyAndSerialize(std::move(kernel)));
+
+  // Element 0 is +0 and element 1 is -0. The other elements have magnitudes
+  // spaced evenly on a log scale, with alternating signs.
+  xla::Literal input = Make2dF32(kRows, kCols, [](int64_t row, int64_t col) {
+    const int64_t index = row * kCols + col;
+    if (index < 2) return index == 0 ? 0.0f : -0.0f;
+    const float magnitude =
+        std::pow(10.0f, -7.0f + 8.0f * index / (kRows * kCols));
+    return index % 2 ? -magnitude : magnitude;
+  });
+  xla::Literal expected =
+      Make2dF32(kRows, kCols, [&](int64_t row, int64_t col) {
+        return static_cast<float>(
+            std::expm1(static_cast<double>(input.Get<float>({row, col}))));
+      });
+  TT_ASSERT_OK_AND_ASSIGN(xla::Literal actual,
+                          RunKernel(serialized, {&input}, input.shape(),
+                                    /*needs_hlo_passes=*/true));
+
+  // The largest relative error is 1.3e-5, at |x| = 0.2, where Expm1 changes
+  // from the series to exp(x) - 1.
+  EXPECT_TRUE(xla::LiteralTestUtil::Near(
+      expected, actual, xla::ErrorSpec(/*aabs=*/0, /*arel=*/2e-5)));
+  // Near treats +0 and -0 as equal, so compare their signs here.
+  EXPECT_FALSE(std::signbit(actual.Get<float>({0, 0})));
+  EXPECT_TRUE(std::signbit(actual.Get<float>({0, 1})));
+}
+
+// For bf16 inputs, SpliceStablehlo computes expm1 in f32. In bf16, exp(x) near
+// 1 rounds to a multiple of 2^-7, so exp(x) - 1 would be 22% off at x = 0.01.
+TEST_F(KilnE2eTest, SpliceStablehloRewritesBf16Expm1InF32) {
+  constexpr int64_t kRows = 8, kCols = 128;
+  constexpr char kModule[] = R"mlir(
+    module {
+      func.func @main(%a: tensor<8x128xbf16>) -> tensor<8x128xbf16> {
+        %out = stablehlo.exponential_minus_one %a : tensor<8x128xbf16>
+        return %out : tensor<8x128xbf16>
+      }
+    })mlir";
+  TT_ASSERT_OK_AND_ASSIGN(
+      Kernel kernel,
+      CreateKernel(GridSpec{.name = "splice_bf16_expm1_e2e", .grid = {1}},
+                   InSpec{bf16(kRows, kCols)}, OutSpec{bf16(kRows, kCols)},
+                   [&](VmemRef a, VmemRef out) {
+                     TT_ASSERT_OK_AND_ASSIGN(
+                         Tile result, SpliceStablehlo(kModule, {Load(a)}));
+                     Store(out, result);
+                   }));
+  TT_ASSERT_OK_AND_ASSIGN(std::string serialized,
+                          VerifyAndSerialize(std::move(kernel)));
+
+  // Magnitudes from 1e-3 to 1, with alternating signs.
+  xla::Literal input(xla::ShapeUtil::MakeShape(xla::BF16, {kRows, kCols}));
+  xla::Literal expected(xla::ShapeUtil::MakeShape(xla::BF16, {kRows, kCols}));
+  for (int64_t row = 0; row < kRows; ++row) {
+    for (int64_t col = 0; col < kCols; ++col) {
+      const int64_t index = row * kCols + col;
+      const float magnitude =
+          std::pow(10.0f, -3.0f + 3.0f * index / (kRows * kCols));
+      const auto x =
+          static_cast<xla::bfloat16>(index % 2 ? -magnitude : magnitude);
+      input.Set<xla::bfloat16>({row, col}, x);
+      expected.Set<xla::bfloat16>(
+          {row, col}, static_cast<xla::bfloat16>(std::expm1(
+                          static_cast<double>(static_cast<float>(x)))));
+    }
+  }
+  TT_ASSERT_OK_AND_ASSIGN(xla::Literal actual,
+                          RunKernel(serialized, {&input}, input.shape(),
+                                    /*needs_hlo_passes=*/true));
+
+  // The f32 result can round to the bf16 value next to the rounded expm1, so
+  // allow one bf16 step: 2^-7 relative.
+  EXPECT_TRUE(xla::LiteralTestUtil::Near(
+      expected, actual, xla::ErrorSpec(/*aabs=*/0, /*arel=*/8e-3)));
+}
+
+// Mosaic cannot compile sign for floats, so SpliceStablehlo builds it from
+// selects. The result is +1 or -1 for nonzero inputs, and the input itself for
+// +0, -0, and NaN.
+TEST_F(KilnE2eTest, SpliceStablehloRewritesFloatSign) {
+  constexpr int64_t kRows = 8, kCols = 128;
+  constexpr char kModule[] = R"mlir(
+    module {
+      func.func @main(%a: tensor<8x128xf32>) -> tensor<8x128xf32> {
+        %out = stablehlo.sign %a : tensor<8x128xf32>
+        return %out : tensor<8x128xf32>
+      }
+    })mlir";
+  TT_ASSERT_OK_AND_ASSIGN(
+      Kernel kernel,
+      CreateKernel(GridSpec{.name = "splice_sign_e2e", .grid = {1}},
+                   InSpec{f32(kRows, kCols)}, OutSpec{f32(kRows, kCols)},
+                   [&](VmemRef a, VmemRef out) {
+                     TT_ASSERT_OK_AND_ASSIGN(
+                         Tile result, SpliceStablehlo(kModule, {Load(a)}));
+                     Store(out, result);
+                   }));
+  TT_ASSERT_OK_AND_ASSIGN(std::string serialized,
+                          VerifyAndSerialize(std::move(kernel)));
+
+  constexpr float kInf = std::numeric_limits<float>::infinity();
+  constexpr float kNan = std::numeric_limits<float>::quiet_NaN();
+  constexpr std::array<float, 8> kInputs = {-2.0f,  -0.0f, 0.0f, 3.0f,
+                                            1e-30f, -kInf, kInf, kNan};
+  constexpr std::array<float, 8> kSigns = {-1.0f, -0.0f, 0.0f, 1.0f,
+                                           1.0f,  -1.0f, 1.0f, kNan};
+  xla::Literal input = Make2dF32(kRows, kCols, [&](int64_t row, int64_t col) {
+    return kInputs[col % kInputs.size()];
+  });
+  xla::Literal expected = Make2dF32(
+      kRows, kCols,
+      [&](int64_t row, int64_t col) { return kSigns[col % kSigns.size()]; });
+
+  // Equal compares bits, so it tells +0 from -0 and needs NaN to stay NaN.
+  RunAndCompare(serialized, {&input}, expected, /*error_spec=*/std::nullopt,
+                /*needs_hlo_passes=*/true);
 }
 
 TEST_F(KilnE2eTest, TileAndScalarControlFlowOperations) {
@@ -915,8 +1059,9 @@ TEST_F(KilnE2eTest, PipelinedBlocksInAnyOrder) {
                 {{.hbm = in, .block_shape = {kChunk}, .region = chunk}},
                 {{.hbm = reversed,
                   .block_shape = {kChunk},
-                  .block_index =
-                      [last_pair](Scalar step) { return last_pair - step / 2; },
+                  .block_index = [last_pair](Scalar step) {
+                    return last_pair - step / 2;
+                  },
                   .region = chunk},
                  {.hbm = uneven,
                   .block_shape = {kChunk},

@@ -77,11 +77,7 @@ constexpr size_t kMaxCachedScalarBuffers = 1024;
 absl::StatusOr<DeviceBufferRef> MakeBuffer(
     const at::Scalar& scalar,
     c10::optional<at::ScalarType> scalar_type_opt = std::nullopt) {
-  at::ScalarType scalar_type = scalar_type_opt.value_or(scalar.type());
-  if (scalar_type == at::ScalarType::ComplexDouble) {
-    // TPU does not support complex128. Use complex64 instead.
-    scalar_type = at::ScalarType::ComplexFloat;
-  }
+  const at::ScalarType scalar_type = scalar_type_opt.value_or(scalar.type());
 
   // In compiled mode, variable scalar parameters are identified as FX graph
   // inputs. All non-variable scalars are therefore constants and can be
