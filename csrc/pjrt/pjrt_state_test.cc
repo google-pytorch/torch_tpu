@@ -17,16 +17,23 @@
 #include "csrc/pjrt/pjrt_state.h"
 
 #include <cstdint>
+#include <memory>
 #include <string_view>
+#include <utility>
+#include <vector>
 
 #include "absl/status/status.h"
 #include "absl/status/status_matchers.h"
 #include "absl/status/statusor.h"
+#include "absl/synchronization/notification.h"
+#include "absl/time/time.h"
 #include "absl/types/span.h"
 #include "csrc/common/environment.h"
 #include "csrc/common/error_utils.h"
+#include "csrc/common/thread_pool.h"
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
+#include "xla/future.h"
 #include "xla/layout.h"
 #include "xla/layout_util.h"
 #include "xla/pjrt/pjrt_client.h"
@@ -173,6 +180,51 @@ TEST(PjrtBackendTest, InitializationFailsRightAwayWithoutTpuDevice) {
   backend.Shutdown();
   EXPECT_TRUE(backend.IsTpuReachable());
   EXPECT_FALSE(backend.InitAttempted());
+}
+
+TEST(PjrtBackendTest, ShutdownDrainsRetainedEphemeralBuffers) {
+  PjrtBackend& backend = PjrtBackend::GetInstance();
+  auto [promise, future] = xla::MakePromise<>();
+  absl::Notification shutdown_started;
+  absl::Notification shutdown_returned;
+  bool buffer_destroyed = false;
+  bool shutdown_returned_during_destruction = false;
+  // A fake buffer whose deleter runs on this thread, in `promise.Set()`. It
+  // waits briefly, so that a `Shutdown()` that does not wait for the deleter
+  // would return during it.
+  std::shared_ptr<xla::PjRtBuffer> buffer(
+      static_cast<xla::PjRtBuffer*>(nullptr),
+      [&backend, &shutdown_returned, &buffer_destroyed,
+       &shutdown_returned_during_destruction](xla::PjRtBuffer*) {
+        // Takes `mutex_` like a runtime callback that calls `GetClient()`. This
+        // deadlocks if `Shutdown()` holds `mutex_` while it waits.
+        static_cast<void>(backend.IsTpuReachable());
+        shutdown_returned_during_destruction =
+            shutdown_returned.WaitForNotificationWithTimeout(
+                absl::Milliseconds(20));
+        buffer_destroyed = true;
+      });
+  backend.RetainUntilReady(std::move(future), {std::move(buffer)});
+
+  ThreadPool thread("pjrt_state", /*num_threads=*/1);
+  thread.Schedule([&backend, &shutdown_started, &shutdown_returned] {
+    shutdown_started.Notify();
+    backend.Shutdown();
+    shutdown_returned.Notify();
+  });
+
+  // While the execution is pending, `Shutdown()` waits and the buffer lives.
+  shutdown_started.WaitForNotification();
+  EXPECT_FALSE(
+      shutdown_returned.WaitForNotificationWithTimeout(absl::Milliseconds(20)));
+  EXPECT_FALSE(buffer_destroyed);
+
+  // Completing the execution destroys the buffer on this thread, and only then
+  // lets `Shutdown()` return.
+  promise.Set(absl::OkStatus());
+  shutdown_returned.WaitForNotification();
+  EXPECT_TRUE(buffer_destroyed);
+  EXPECT_FALSE(shutdown_returned_during_destruction);
 }
 
 }  // namespace

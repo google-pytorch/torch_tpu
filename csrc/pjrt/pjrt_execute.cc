@@ -107,7 +107,7 @@ CreateRuntimeShapeMetadataBuffer(
 // device execution.
 struct DynamicExecutionArguments {
   std::vector<xla::PjRtBuffer* absl_nullable> full_args;
-  std::vector<std::unique_ptr<xla::PjRtBuffer>> ephemeral_buffers;
+  std::vector<std::shared_ptr<xla::PjRtBuffer>> ephemeral_buffers;
 };
 
 // Routes logical argument buffers, pre-allocated donated dynamic output
@@ -302,7 +302,7 @@ absl::StatusOr<PjRtBufferPointers> Execute(
   // Ephemeral buffers created for dynamic execution (pre-allocated donated
   // dynamic output buffers and disjoint S32[rank] runtime shape metadata
   // buffers) must outlive device execution.
-  std::vector<std::unique_ptr<xla::PjRtBuffer>> ephemeral_buffers;
+  std::vector<std::shared_ptr<xla::PjRtBuffer>> ephemeral_buffers;
 
   const std::optional<UnboundedDynamicExecutionMetadata>&
       unbounded_dynamic_meta =
@@ -357,8 +357,8 @@ absl::StatusOr<PjRtBufferPointers> Execute(
         returned_futures.has_value() && !returned_futures->empty(),
         error::kInternal)
         << "returned_futures is empty";
-    (*returned_futures)[0].OnReady(
-        [ephemeral_buffers = std::move(ephemeral_buffers)](absl::Status) {});
+    PjrtBackend::GetInstance().RetainUntilReady(
+        std::move((*returned_futures)[0]), std::move(ephemeral_buffers));
   }
 
   TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=XLA execution contracts guarantee

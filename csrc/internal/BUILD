@@ -27,6 +27,7 @@ package(
 
 exports_files([
     "env.cc",
+    "errors_impl.cc",
     "testing.cc",
     "warnings_impl.cc",
 ])
@@ -59,10 +60,10 @@ torch_tpu_cc_library(
         "//csrc/common:warnings",
         "//csrc/eager:device_gen_impl",
         "//csrc/eager:events_queue",
+        "//csrc/eager:graph_capture_storage",
         "//csrc/eager:op_dispatcher",
         "//csrc/eager:structured_log_buffer",
         "//csrc/eager:tensor_to_buffer",
-        "//csrc/ops:python_context",
         "//csrc/pjrt:pjrt_state",
         "//shims/pybind11",
         "//shims/torch",
@@ -71,6 +72,17 @@ torch_tpu_cc_library(
         "//shims/torch:torch_headers",
         "//shims/torch/c10/util:base_headers",
         "@xla//xla/pjrt:pjrt_client",
+    ],
+)
+
+# This library is not used directly, but is needed for go/cclean.
+torch_tpu_cc_library(
+    name = "errors_impl_build",
+    srcs = ["errors_impl.cc"],
+    deps = [
+        "//csrc/common:error_utils",
+        "//csrc/common:pybind_error_utils",
+        "//shims/pybind11",
     ],
 )
 
