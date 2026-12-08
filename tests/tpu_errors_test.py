@@ -5585,6 +5585,14 @@ module {
     ):
       torch.ops.ao.reload(y, torch.device("tpu", 1))
 
+  def _reset_libtpu_version_for_test(self) -> None:
+    original_version = env.get_libtpu_version()
+    # Cleanups run LIFO: reset to unset first, then restore original_version.
+    if original_version is not None:
+      self.addCleanup(env.set_libtpu_version, original_version)
+    self.addCleanup(env.reset_libtpu_version_for_testing)
+    env.reset_libtpu_version_for_testing()
+
   @parameterized.named_parameters(
       ("non_numeric", "not_a_version"),
       ("double_dot", "1..2"),
@@ -5592,8 +5600,7 @@ module {
   )
   @et.why_tpu_only("libtpu only present for TPU devices.")
   def test_invalid_libtpu_version(self, version: str):
-    env.reset_libtpu_version_for_testing()
-    self.addCleanup(env.reset_libtpu_version_for_testing)
+    self._reset_libtpu_version_for_test()
 
     with et.assert_raises_message(
         RuntimeError,
@@ -5611,8 +5618,7 @@ module {
   )
   @et.why_tpu_only("libtpu only present for TPU devices.")
   def test_overflowing_libtpu_version(self, version: str, component: str):
-    env.reset_libtpu_version_for_testing()
-    self.addCleanup(env.reset_libtpu_version_for_testing)
+    self._reset_libtpu_version_for_test()
 
     with et.assert_raises_message(
         RuntimeError,
@@ -5622,8 +5628,7 @@ module {
 
   @et.why_tpu_only("libtpu only present for TPU devices.")
   def test_reset_different_libtpu_version(self):
-    env.reset_libtpu_version_for_testing()
-    self.addCleanup(env.reset_libtpu_version_for_testing)
+    self._reset_libtpu_version_for_test()
 
     env.set_libtpu_version("0.1.0")
     with et.assert_raises_message(
