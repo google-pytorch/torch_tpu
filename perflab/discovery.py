@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Imports every module in a package so its @register_benchmark decorators run.
+"""Imports immediate submodules of a package and collects import failures.
 
 Import failures are collected and returned; the caller is expected to turn
 them into visible failures. One broken module does not prevent the others from
@@ -40,9 +40,6 @@ class ImportFailure:
 
 def import_submodules(package: types.ModuleType) -> Sequence[ImportFailure]:
   """Imports every submodule of `package` (non-recursive, one level).
-
-  Benchmark registration happens as a side effect of import; the decorators run
-  and populate registry.
 
   Args:
     package: The Python package module whose immediate submodules to import.

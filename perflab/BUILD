@@ -34,12 +34,22 @@ package(
     default_visibility = ["//:__subpackages__"],
 )
 
-exports_files(["benchmark_registry.pbtxt"])
+exports_files([
+    "benchmark_registry.pbtxt",
+    "run.py",
+])
+
+torch_tpu_py_library(
+    name = "run_mode",
+    srcs = ["run_mode.py"],
+    deps = [":target"],
+)
 
 torch_tpu_py_library(
     name = "common",
     srcs = ["common.py"],
     deps = [
+        ":run_mode",
         "//shims/torch:pytorch",
         "//src/torch_tpu",
     ],
@@ -101,6 +111,7 @@ torch_tpu_py_library(
         ":cases",
         ":common",
         ":context",
+        ":descriptors",
         ":device_ops",
         ":discovery",
         ":export",
@@ -123,22 +134,39 @@ torch_tpu_py_library(
     name = "flags",
     srcs = ["flags.py"],
     deps = [
-        ":common",
+        ":config",
         ":context",
+        ":run_mode",
         ":target",
         "//shims/absl_py/flags",
     ],
 )
 
 torch_tpu_py_library(
+    name = "config",
+    srcs = ["config.py"],
+    deps = [
+        ":context",
+        ":run_mode",
+        ":target",
+    ],
+)
+
+torch_tpu_py_library(
+    name = "result",
+    srcs = ["result.py"],
+    deps = [":metrics"],
+)
+
+torch_tpu_py_library(
     name = "export",
     srcs = ["export.py"],
     deps = [
-        ":common",
         ":known_failures",
         ":metrics",
-        ":mode",
         ":registry",
+        ":result",
+        ":run_mode",
         ":target",
         "//shims/absl_py/logging",
         "//src/torch_tpu/_internal/benchmarks:export_adapter",
@@ -162,9 +190,9 @@ torch_tpu_py_library(
         ":context",
         ":mode",
         ":registry",
-        ":step_lib",
         ":target",
         ":workload",
+        "//perflab/steps",
         "//shims/absl_py/logging",
         "//shims/torch:pytorch",
     ],
@@ -181,7 +209,7 @@ py_library(
     name = "workload",
     srcs = ["workload.py"],
     type_checking = True,
-    deps = [":step_lib"],
+    deps = [":descriptors"],
 )
 
 torch_tpu_py_library(
@@ -190,22 +218,97 @@ torch_tpu_py_library(
 )
 
 torch_tpu_py_library(
+    name = "framework",
+    srcs = ["framework.py"],
+    deps = [
+        ":config",
+        ":context",
+        ":descriptors",
+        ":device_ops",
+        ":metrics",
+        ":registry",
+        ":run_mode",
+        ":step_lib",
+        ":target",
+    ],
+)
+
+torch_tpu_py_library(
+    name = "torch_framework",
+    srcs = ["torch_framework.py"],
+    deps = [
+        ":common",
+        ":compile",
+        ":config",
+        ":context",
+        ":descriptors",
+        ":device_ops",
+        ":fake_memory",
+        ":flops",  # buildcleaner: keep
+        ":metrics",
+        ":mode",
+        ":registry",
+        ":run_mode",
+        ":step_lib",
+        ":target",
+        ":torch_compile",
+        ":torch_device_ops",
+        ":workload",
+        "//perflab/steps",
+        "//shims/torch:pytorch",
+        "//src/torch_tpu/_internal:testing",  # buildcleaner: keep
+        "//src/torch_tpu/_internal/execution_mode",
+    ],
+)
+
+torch_tpu_py_library(
+    name = "run",
+    srcs = ["run.py"],
+    deps = [
+        ":batch_sweep_benchmarks",  # buildcleaner: keep
+        ":known_failures",  # buildcleaner: keep
+        ":loader",  # buildcleaner: keep
+        ":target",  # buildcleaner: keep
+        "//perflab/runner:cli",  # buildcleaner: keep
+        "//perflab/runner:sharding",  # buildcleaner: keep
+    ],
+)
+
+torch_tpu_py_library(
     name = "discovery",
     srcs = ["discovery.py"],
+)
+
+torch_tpu_py_library(
+    name = "loader",
+    srcs = ["loader.py"],
+    deps = [
+        ":discovery",
+        ":registry",
+    ],
 )
 
 torch_tpu_py_library(
     name = "measure",
     srcs = ["measure.py"],
     deps = [
-        ":common",
+        ":config",
         ":device_ops",
         ":metrics",
         ":step_lib",
-        "//shims/absl_py/flags",
         "//shims/absl_py/logging",
-        "//src/torch_tpu/_internal/benchmarks:xprof_adapter",
         "@pypi//numpy",
+    ],
+)
+
+torch_tpu_py_library(
+    name = "probes",
+    srcs = ["probes.py"],
+    deps = [
+        ":device_ops",
+        "//shims/absl_py/logging",
+        "//shims/torch:pytorch",
+        "//src/torch_tpu/_internal/benchmarks:xprof_adapter",
     ],
 )
 
@@ -213,13 +316,20 @@ torch_tpu_py_library(
     name = "mode",
     srcs = ["mode.py"],
     deps = [
-        ":common",
         ":flags",
+        ":run_mode",
         ":target",
         "//shims/torch:pytorch",
         "//src/torch_tpu",
         "//src/torch_tpu/_internal/execution_mode",
     ],
+)
+
+py_library(
+    # PY_LIBRARY_OK=Decouple from torch_tpu to avoid C++ dependency in coverage tests.
+    name = "descriptors",
+    srcs = ["descriptors.py"],
+    type_checking = True,
 )
 
 py_library(
@@ -246,7 +356,7 @@ torch_tpu_py_library(
     deps = [
         ":compile",
         ":context",
-        ":step_lib",
+        ":descriptors",
         ":target",
         ":workload",
     ],
@@ -263,22 +373,30 @@ torch_tpu_py_library(
     name = "torch_device_ops",
     srcs = ["torch_device_ops.py"],
     deps = [
+        ":common",
+        ":device_ops",
         ":device_utils",
+        ":probes",
         ":target",
         "//shims/torch:pytorch",
         "//src/torch_tpu",
-        "//src/torch_tpu/_internal/benchmarks:xprof_adapter",
     ],
 )
 
-torch_tpu_py_library(
+py_library(
+    # PY_LIBRARY_OK=Decouple from torch_tpu to avoid C++ dependency in coverage tests.
     name = "compile",
     srcs = ["compile.py"],
+    type_checking = True,
+)
+
+torch_tpu_py_library(
+    name = "torch_compile",
+    srcs = ["torch_compile.py"],
     deps = [
+        ":compile",
         ":device_utils",
-        ":flags",
         ":target",
-        "//perflab/steps:common",
         "//shims/torch:pytorch",
         "//src/torch_tpu/_internal/compile",
         "//src/torch_tpu/_internal/distributed:spmd_util",
@@ -291,7 +409,6 @@ torch_tpu_py_library(
     deps = [
         ":target",
         ":workload",
-        "//shims/absl_py/flags",
     ],
 )
 
@@ -300,13 +417,13 @@ torch_tpu_py_library(
     srcs = ["cases.py"],
     deps = [
         ":batch_sweep_benchmarks",
-        ":common",
         ":context",
+        ":descriptors",
         ":flags",
         ":known_failures",
         ":mode",
         ":registry",
-        ":step_lib",
+        ":run_mode",
         ":target",
         "//shims/absl_py/flags",
         "//shims/absl_py/logging",
@@ -323,8 +440,7 @@ torch_tpu_py_library(
     name = "known_failures",
     srcs = ["known_failures.py"],
     deps = [
-        ":common",
-        ":mode",
+        ":run_mode",
         ":target",
     ],
 )
@@ -334,7 +450,6 @@ torch_tpu_py_library(
     srcs = ["model_helpers.py"],
     deps = [
         ":context",
-        ":mode",
         "//shims/torch:pytorch",
         "//tests:module_registry",
     ],
@@ -361,20 +476,42 @@ torch_tpu_py_library(
         ":registry",
         ":step_lib",
         ":target",
+        ":torch_compile",
         ":torch_device_ops",
         ":workload",
+        "//perflab/steps",
         "//shims/torch:pytorch",
         "//src/torch_tpu",
     ],
 )
+
+_TORCH_MODEL_BENCHMARK_ARGS = [
+    "--suite=models",
+    "--framework=torch",
+    "--executor=forkserver",
+]
+
+_TORCH_MODEL_BENCHMARK_DEPS = [
+    ":batch_sweep_benchmarks",  # buildcleaner: keep
+    ":known_failures",  # buildcleaner: keep
+    ":loader",  # buildcleaner: keep
+    ":target",  # buildcleaner: keep
+    ":torch_framework",  # buildcleaner: keep
+    "//src/torch_tpu",
+    "//perflab/models",  # buildcleaner: keep
+    "//perflab/runner:cli",  # buildcleaner: keep
+    "//perflab/runner:executor_forkserver",  # buildcleaner: keep
+    "//perflab/runner:executor_inproc",  # buildcleaner: keep
+    "//perflab/runner:sharding",  # buildcleaner: keep
+]
 
 # v5e benchmark smoke test: runs every presubmit-scope case once. The
 # benchmark-smoke tag wires it into presubmit, where it blocks CL submission.
 torch_tpu_py_test(
     name = "torch_benchmark_test",
     timeout = "long",
-    srcs = ["torch_benchmark_test.py"],
-    args = [
+    srcs = ["run.py"],
+    args = _TORCH_MODEL_BENCHMARK_ARGS + [
         "--run_scope=presubmit",
         # Deliberate, although it is the default: each case must keep running
         # in its own process to guard multi-process setup (b/552911303).
@@ -391,6 +528,7 @@ torch_tpu_py_test(
     env = {
         "BENCHMARK_PLATFORM": "v5e_1x1",
     },
+    main = "run.py",
     nolocal = "user requested to run this manually",
     notest_oss = True,  # requires huggingface configs from internal infra  # NOTEST_OSS_OK=benchmarks run nightly
     shard_count = 30,
@@ -405,23 +543,7 @@ torch_tpu_py_test(
     # Do not depend on perflab/models:muse_glimmer or :qwen3_8 here: torchtitan
     # calls torch.cuda.is_available() at import time, which poisons every
     # forked benchmark child on GPU (b200) runs of this target.
-    deps = [
-        ":base_test",
-        ":cases",
-        ":common",
-        ":discovery",
-        ":flags",
-        ":mode",
-        ":registry",
-        ":target",
-        ":torch_base_test",
-        "//perflab/models",
-        "//perflab/steps",
-        "//shims/absl_py/testing:absltest",
-        "//shims/absl_py/testing:parameterized",
-        "//src/torch_tpu",
-        "//src/torch_tpu/_internal/distributed:multiprocessing",
-    ],
+    deps = _TORCH_MODEL_BENCHMARK_DEPS,
 )
 
 # CPU smoke of the torch benchmark harness that runs in the TorchTPU `.opt`
@@ -435,8 +557,8 @@ torch_tpu_py_test(
 torch_tpu_py_test(
     name = "torch_benchmark_cpu_smoke_test",
     timeout = "long",
-    srcs = ["torch_benchmark_test.py"],
-    args = [
+    srcs = ["run.py"],
+    args = _TORCH_MODEL_BENCHMARK_ARGS + [
         "--run_scope=presubmit",
         "--min_warmup_steps=1",
         "--max_warmup_steps=1",
@@ -451,7 +573,7 @@ torch_tpu_py_test(
     env = {
         "BENCHMARK_PLATFORM": "cpu",
     },
-    main = "torch_benchmark_test.py",
+    main = "run.py",
     notest_oss = True,  # Not yet verified in OSS.  # NOTEST_OSS_OK=out of scope for the CPU smoke stack
     shard_count = 8,
     tags = [
@@ -465,26 +587,10 @@ torch_tpu_py_test(
     deps = if_oss(
         [],
         [
-            "//perflab/models:muse_glimmer",
-            "//perflab/models:qwen3_8",
+            "//perflab/models:muse_glimmer",  # buildcleaner: keep
+            "//perflab/models:qwen3_8",  # buildcleaner: keep
         ],
-    ) + [
-        ":base_test",
-        ":cases",
-        ":common",
-        ":discovery",
-        ":flags",
-        ":mode",
-        ":registry",
-        ":target",
-        ":torch_base_test",
-        "//perflab/models",
-        "//perflab/steps",
-        "//shims/absl_py/testing:absltest",
-        "//shims/absl_py/testing:parameterized",
-        "//src/torch_tpu",
-        "//src/torch_tpu/_internal/distributed:multiprocessing",
-    ],
+    ) + _TORCH_MODEL_BENCHMARK_DEPS,
 )
 
 # Full-scope counterpart of `torch_benchmark_cpu_smoke_test`: builds and steps
@@ -496,8 +602,8 @@ torch_tpu_py_test(
 torch_tpu_py_test(
     name = "torch_benchmark_cpu_full_scope_smoke_test",
     timeout = "long",
-    srcs = ["torch_benchmark_test.py"],
-    args = [
+    srcs = ["run.py"],
+    args = _TORCH_MODEL_BENCHMARK_ARGS + [
         "--run_scope=full",
         "--min_warmup_steps=1",
         "--max_warmup_steps=1",
@@ -512,7 +618,7 @@ torch_tpu_py_test(
     env = {
         "BENCHMARK_PLATFORM": "cpu",
     },
-    main = "torch_benchmark_test.py",
+    main = "run.py",
     notest_oss = True,  # Not yet verified in OSS.  # NOTEST_OSS_OK=out of scope for the CPU smoke stack
     shard_count = 16,
     tags = [
@@ -527,26 +633,10 @@ torch_tpu_py_test(
     deps = if_oss(
         [],
         [
-            "//perflab/models:muse_glimmer",
-            "//perflab/models:qwen3_8",
+            "//perflab/models:muse_glimmer",  # buildcleaner: keep
+            "//perflab/models:qwen3_8",  # buildcleaner: keep
         ],
-    ) + [
-        ":base_test",
-        ":cases",
-        ":common",
-        ":discovery",
-        ":flags",
-        ":mode",
-        ":registry",
-        ":target",
-        ":torch_base_test",
-        "//perflab/models",
-        "//perflab/steps",
-        "//shims/absl_py/testing:absltest",
-        "//shims/absl_py/testing:parameterized",
-        "//src/torch_tpu",
-        "//src/torch_tpu/_internal/distributed:multiprocessing",
-    ],
+    ) + _TORCH_MODEL_BENCHMARK_DEPS,
 )
 
 # Benchmark target intended for manually running for dev or experimental purposes
@@ -554,8 +644,8 @@ torch_tpu_py_test(
 torch_tpu_py_test(
     name = "dev_benchmarks",
     timeout = "eternal",
-    srcs = ["torch_benchmark_test.py"],
-    args = [
+    srcs = ["run.py"],
+    args = _TORCH_MODEL_BENCHMARK_ARGS + [
         "--run_scope=full",
         "--min_warmup_steps=3",
         "--max_warmup_steps=10",
@@ -569,7 +659,7 @@ torch_tpu_py_test(
     env = {
         "BENCHMARK_PLATFORM": "v7_1x1x1",
     },
-    main = "torch_benchmark_test.py",
+    main = "run.py",
     nolocal = "user requested to run this manually",
     # Cannot run in OSS either: needs HuggingFace configs from internal infra.
     notap = "Development benchmark target; run manually on demand.",
@@ -587,26 +677,10 @@ torch_tpu_py_test(
     deps = if_oss(
         [],
         [
-            "//perflab/models:muse_glimmer",
-            "//perflab/models:qwen3_8",
+            "//perflab/models:muse_glimmer",  # buildcleaner: keep
+            "//perflab/models:qwen3_8",  # buildcleaner: keep
         ],
-    ) + [
-        ":base_test",
-        ":cases",
-        ":common",
-        ":discovery",
-        ":flags",
-        ":mode",
-        ":registry",
-        ":target",
-        ":torch_base_test",
-        "//perflab/models",
-        "//perflab/steps",
-        "//shims/absl_py/testing:absltest",
-        "//shims/absl_py/testing:parameterized",
-        "//src/torch_tpu",
-        "//src/torch_tpu/_internal/distributed:multiprocessing",
-    ],
+    ) + _TORCH_MODEL_BENCHMARK_DEPS,
 )
 
 pkg_binary_with_runfiles(
@@ -624,10 +698,12 @@ genmpm(
     deps = [":torch_benchmark_test_with_runfiles"],
 )
 
+# Retained temporarily so legacy `distributed_runner_test` keeps running until
+# legacy runner libraries are removed.
 torch_tpu_py_library(
     name = "distributed_runner_lib",
     testonly = 1,
-    srcs = ["distributed_runner.py"],
+    srcs = ["distributed_runner_legacy.py"],
     deps = [
         ":cases",
         ":common",
@@ -636,12 +712,13 @@ torch_tpu_py_library(
         ":discovery",
         ":export",
         ":flags",
+        ":loader",
         ":measure",
         ":metrics",
         ":mode",
         ":registry",
-        ":step_lib",
         ":target",
+        ":torch_compile",
         ":torch_device_ops",
         ":workload",
         "//perflab/distributed_models",
@@ -662,7 +739,8 @@ torch_tpu_py_library(
 torch_tpu_py_test(
     name = "torch_benchmark_full",
     timeout = "eternal",
-    srcs = ["torch_benchmark_test.py"],
+    srcs = ["run.py"],
+    args = _TORCH_MODEL_BENCHMARK_ARGS,
     data = [
         "//perflab/huggingface_transformers:model_configs_data",
         "//shims/model_configs:google_model_configs_data",
@@ -670,7 +748,7 @@ torch_tpu_py_test(
     env = {
         "BENCHMARK_PLATFORM": "v7_1x1x1",
     },
-    main = "torch_benchmark_test.py",
+    main = "run.py",
     notap = "Intended to be run with nightly benchmark suite",
     shard_count = 50,
     tags = [
@@ -686,33 +764,18 @@ torch_tpu_py_test(
     deps = if_oss(
         [],
         [
-            "//perflab/models:muse_glimmer",
-            "//perflab/models:qwen3_8",
+            "//perflab/models:muse_glimmer",  # buildcleaner: keep
+            "//perflab/models:qwen3_8",  # buildcleaner: keep
         ],
-    ) + [
-        ":base_test",
-        ":cases",
-        ":common",
-        ":discovery",
-        ":flags",
-        ":mode",
-        ":registry",
-        ":target",
-        ":torch_base_test",
-        "//perflab/models",
-        "//perflab/steps",
-        "//shims/absl_py/testing:absltest",
-        "//shims/absl_py/testing:parameterized",
-        "//src/torch_tpu",
-        "//src/torch_tpu/_internal/distributed:multiprocessing",
-    ],
+    ) + _TORCH_MODEL_BENCHMARK_DEPS,
 )
 
 # buildozer: disable=forbidden-tag-requires-gpu
 torch_tpu_py_test(
     name = "torch_benchmark_full_cuda",
     timeout = "long",
-    srcs = ["torch_benchmark_test.py"],
+    srcs = ["run.py"],
+    args = _TORCH_MODEL_BENCHMARK_ARGS,
     data = [
         "//perflab/huggingface_transformers:model_configs_data",
     ],
@@ -722,7 +785,7 @@ torch_tpu_py_test(
     exec_properties = {
         "cpp_link.mem": "16g",
     },
-    main = "torch_benchmark_test.py",
+    main = "run.py",
     notap = "Intended to be run with nightly benchmark suite",
     shard_count = 50,
     tags = [
@@ -737,43 +800,30 @@ torch_tpu_py_test(
     deps = if_oss(
         [],
         [
-            "//perflab/models:muse_glimmer",
-            "//perflab/models:qwen3_8",
+            "//perflab/models:muse_glimmer",  # buildcleaner: keep
+            "//perflab/models:qwen3_8",  # buildcleaner: keep
         ],
-    ) + [
-        ":base_test",
-        ":cases",
-        ":common",
-        ":discovery",
-        ":flags",
-        ":mode",
-        ":registry",
-        ":target",
-        ":torch_base_test",
-        "//perflab/models",
-        "//perflab/steps",
-        "//shims/absl_py/testing:absltest",
-        "//shims/absl_py/testing:parameterized",
-        "//src/torch_tpu",
-        "//src/torch_tpu/_internal/distributed:multiprocessing",
-    ],
+    ) + _TORCH_MODEL_BENCHMARK_DEPS,
 )
 
+_TORCH_LAYER_BENCHMARK_ARGS = [
+    "--suite=layers",
+    "--framework=torch",
+    "--executor=forkserver",
+]
+
 _TORCH_LAYER_BENCHMARK_DEPS = [
-    ":base_test",
-    ":cases",
-    ":common",
-    ":discovery",
-    ":mode",
-    ":registry",
-    ":target",
-    ":torch_base_test",
-    "//shims/absl_py/testing:absltest",
-    "//shims/absl_py/testing:parameterized",
+    ":batch_sweep_benchmarks",  # buildcleaner: keep
+    ":known_failures",  # buildcleaner: keep
+    ":loader",  # buildcleaner: keep
+    ":target",  # buildcleaner: keep
+    ":torch_framework",  # buildcleaner: keep
     "//src/torch_tpu",
-    "//src/torch_tpu/_internal/distributed:multiprocessing",
-    "//perflab/layers",
-    "//perflab/steps",
+    "//perflab/layers",  # buildcleaner: keep
+    "//perflab/runner:cli",  # buildcleaner: keep
+    "//perflab/runner:executor_forkserver",  # buildcleaner: keep
+    "//perflab/runner:executor_inproc",  # buildcleaner: keep
+    "//perflab/runner:sharding",  # buildcleaner: keep
 ]
 
 # CPU smoke of the layer benchmarks that runs in the TorchTPU `.opt` presubmit,
@@ -782,8 +832,8 @@ _TORCH_LAYER_BENCHMARK_DEPS = [
 torch_tpu_py_test(
     name = "torch_layer_benchmark_cpu_smoke_test",
     timeout = "long",
-    srcs = ["torch_layer_benchmark_test.py"],
-    args = [
+    srcs = ["run.py"],
+    args = _TORCH_LAYER_BENCHMARK_ARGS + [
         "--run_scope=presubmit",
         "--min_warmup_steps=1",
         "--max_warmup_steps=1",
@@ -794,7 +844,7 @@ torch_tpu_py_test(
     env = {
         "BENCHMARK_PLATFORM": "cpu",
     },
-    main = "torch_layer_benchmark_test.py",
+    main = "run.py",
     notest_oss = True,  # Not yet verified in OSS.  # NOTEST_OSS_OK=out of scope for the CPU smoke stack
     # Grows as layer families land.
     shard_count = 2,
@@ -809,11 +859,12 @@ torch_tpu_py_test(
 torch_tpu_py_test(
     name = "torch_layer_benchmark_full",
     timeout = "eternal",
-    srcs = ["torch_layer_benchmark_test.py"],
+    srcs = ["run.py"],
+    args = _TORCH_LAYER_BENCHMARK_ARGS,
     env = {
         "BENCHMARK_PLATFORM": "v7_1x1x1",
     },
-    main = "torch_layer_benchmark_test.py",
+    main = "run.py",
     notap = "Intended to be run with nightly benchmark suite",
     shard_count = 50,
     tags = [
@@ -830,14 +881,15 @@ torch_tpu_py_test(
 torch_tpu_py_test(
     name = "torch_layer_benchmark_full_cuda",
     timeout = "long",
-    srcs = ["torch_layer_benchmark_test.py"],
+    srcs = ["run.py"],
+    args = _TORCH_LAYER_BENCHMARK_ARGS,
     env = {
         "BENCHMARK_PLATFORM": "b200_1",
     },
     exec_properties = {
         "cpp_link.mem": "16g",
     },
-    main = "torch_layer_benchmark_test.py",
+    main = "run.py",
     notap = "Intended to be run with nightly benchmark suite",
     shard_count = 50,
     tags = [
@@ -860,21 +912,41 @@ _DISTRIBUTED_RUNNER_DATA = [
 _DISTRIBUTED_RUNNER_MODEL_DEPS = if_oss(
     [],
     [
-        "//perflab/distributed_models:qwen3_8",
-        "//perflab/distributed_models:muse_glimmer",
-        "//perflab/distributed_models:synthetic",
+        "//perflab/distributed_models:qwen3_8",  # buildcleaner: keep
+        "//perflab/distributed_models:muse_glimmer",  # buildcleaner: keep
+        "//perflab/distributed_models:synthetic",  # buildcleaner: keep
     ],
 )
+
+_DISTRIBUTED_RUNNER_ARGS = [
+    "--suite=distributed_models",
+    "--framework=torch",
+    "--executor=distributed",
+]
+
+_DISTRIBUTED_RUNNER_DEPS = _DISTRIBUTED_RUNNER_MODEL_DEPS + [
+    ":batch_sweep_benchmarks",  # buildcleaner: keep
+    ":known_failures",  # buildcleaner: keep
+    ":loader",  # buildcleaner: keep
+    ":target",  # buildcleaner: keep
+    ":torch_framework",  # buildcleaner: keep
+    "//shims/torch:pytorch",  # buildcleaner: keep
+    "//src/torch_tpu",
+    "//perflab/distributed_models",  # buildcleaner: keep
+    "//perflab/runner:cli",  # buildcleaner: keep
+    "//perflab/runner:executor_distributed",  # buildcleaner: keep
+    "//perflab/runner:sharding",  # buildcleaner: keep
+]
 
 py_binary(
     name = "distributed_runner",
     testonly = 1,
-    srcs = ["distributed_runner.py"],
+    srcs = ["run.py"],
+    args = _DISTRIBUTED_RUNNER_ARGS,
     data = _DISTRIBUTED_RUNNER_DATA,
+    main = "run.py",
     type_checking = True,
-    deps = _DISTRIBUTED_RUNNER_MODEL_DEPS + [
-        ":distributed_runner_lib",
-    ],
+    deps = _DISTRIBUTED_RUNNER_DEPS,
 )
 
 alias(
@@ -896,15 +968,14 @@ genmpm(
 )
 
 # Distributed counterparts of `dev_benchmarks`: manual dev targets that run
-# `distributed_runner` under blaze test on a single TPU host. Select
-# benchmarks with --test_filter (full target names, e.g.
+# `run.py` under blaze test on a single TPU host. Select benchmarks with
+# --test_filter (full target names, e.g.
 # `--test_filter=qwen3_8_27b_4_layers_simple_fsdp_training_compiled`).
-# `distributed_runner` splits the runnable targets round-robin across
-# `shard_count` shards, each on its own host.
-# Every shard still holds a full TPU host even when the filter leaves it nothing
-# to run, so add `--test_sharding_strategy=disabled` when filtering to fewer
-# targets than shards.
-_DISTRIBUTED_DEV_BENCHMARKS_ARGS = [
+# The runner splits runnable targets round-robin across `shard_count` shards,
+# each on its own host. Every shard still holds a full TPU host even when the
+# filter leaves it nothing to run, so add `--test_sharding_strategy=disabled`
+# when filtering to fewer targets than shards.
+_DISTRIBUTED_DEV_BENCHMARKS_ARGS = _DISTRIBUTED_RUNNER_ARGS + [
     "--min_warmup_steps=3",
     "--max_warmup_steps=10",
     "--enable_xprof=true",
@@ -913,23 +984,17 @@ _DISTRIBUTED_DEV_BENCHMARKS_ARGS = [
     "--alsologtostderr",
 ]
 
-_DISTRIBUTED_DEV_BENCHMARKS_DEPS = _DISTRIBUTED_RUNNER_MODEL_DEPS + [
-    ":distributed_runner_lib",
-    "//src/torch_tpu",
-    "//src/torch_tpu/_internal/distributed:multiprocessing",
-]
-
 # world_size=2: one TPU v7 chip, one process per TensorCore.
 torch_tpu_py_test(
     name = "distributed_dev_benchmarks_ws2",
     timeout = "eternal",
-    srcs = ["distributed_runner.py"],
+    srcs = ["run.py"],
     args = _DISTRIBUTED_DEV_BENCHMARKS_ARGS,
     data = _DISTRIBUTED_RUNNER_DATA,
     env = {
         "BENCHMARK_PLATFORM": "v7_1x1x1_2tc",
     },
-    main = "distributed_runner.py",
+    main = "run.py",
     nolocal = "user requested to run this manually",
     notap = "Development benchmark target; run manually on demand.",
     shard_count = 8,
@@ -943,7 +1008,7 @@ torch_tpu_py_test(
     # The torchtitan dep (via distributed_models:qwen3_8) exceeds the Forge input
     # file limit with precompiled .pyc inputs.
     use_precompile = False,
-    deps = _DISTRIBUTED_DEV_BENCHMARKS_DEPS,
+    deps = _DISTRIBUTED_RUNNER_DEPS,
 )
 
 # world_size=4: two TPU v7 chips x 2 TensorCores. Forge only allocates a
@@ -952,13 +1017,13 @@ torch_tpu_py_test(
 torch_tpu_py_test(
     name = "distributed_dev_benchmarks_ws4",
     timeout = "eternal",
-    srcs = ["distributed_runner.py"],
+    srcs = ["run.py"],
     args = _DISTRIBUTED_DEV_BENCHMARKS_ARGS,
     data = _DISTRIBUTED_RUNNER_DATA,
     env = {
         "BENCHMARK_PLATFORM": "v7_1x2x1",
     },
-    main = "distributed_runner.py",
+    main = "run.py",
     nolocal = "user requested to run this manually",
     notap = "Development benchmark target; run manually on demand.",
     shard_count = 8,
@@ -972,20 +1037,20 @@ torch_tpu_py_test(
     # The torchtitan dep (via distributed_models:qwen3_8) exceeds the Forge input
     # file limit with precompiled .pyc inputs.
     use_precompile = False,
-    deps = _DISTRIBUTED_DEV_BENCHMARKS_DEPS,
+    deps = _DISTRIBUTED_RUNNER_DEPS,
 )
 
 # world_size=8: one TPU v7 host, 4 chips x 2 TensorCores.
 torch_tpu_py_test(
     name = "distributed_dev_benchmarks_ws8",
     timeout = "eternal",
-    srcs = ["distributed_runner.py"],
+    srcs = ["run.py"],
     args = _DISTRIBUTED_DEV_BENCHMARKS_ARGS,
     data = _DISTRIBUTED_RUNNER_DATA,
     env = {
         "BENCHMARK_PLATFORM": "v7_2x2x1",
     },
-    main = "distributed_runner.py",
+    main = "run.py",
     nolocal = "user requested to run this manually",
     notap = "Development benchmark target; run manually on demand.",
     shard_count = 8,
@@ -1005,7 +1070,7 @@ torch_tpu_py_test(
     # The torchtitan dep (via distributed_models:qwen3_8) exceeds the Forge input
     # file limit with precompiled .pyc inputs.
     use_precompile = False,
-    deps = _DISTRIBUTED_DEV_BENCHMARKS_DEPS,
+    deps = _DISTRIBUTED_RUNNER_DEPS,
 )
 
 # GPU counterpart of `distributed_dev_benchmarks_ws2`: 2 B200s, one process per
@@ -1015,9 +1080,9 @@ torch_tpu_py_test(
 torch_tpu_py_test(
     name = "distributed_dev_benchmarks_cuda_ws2",
     timeout = "eternal",
-    srcs = ["distributed_runner.py"],
+    srcs = ["run.py"],
     # No XProf: it interferes with GPU collectives (b/517613809).
-    args = [
+    args = _DISTRIBUTED_RUNNER_ARGS + [
         "--min_warmup_steps=3",
         "--max_warmup_steps=10",
         "--alsologtostderr",
@@ -1031,7 +1096,7 @@ torch_tpu_py_test(
     exec_properties = {
         "cpp_link.mem": "16g",
     },
-    main = "distributed_runner.py",
+    main = "run.py",
     nolocal = "user requested to run this manually",
     notap = "Development benchmark target; run manually on demand.",
     platform = "//buildenv/platforms/forge/gpu/b200_full_only:2",
@@ -1044,7 +1109,7 @@ torch_tpu_py_test(
     # The torchtitan dep (via distributed_models:qwen3_8) exceeds the Forge input
     # file limit with precompiled .pyc inputs.
     use_precompile = False,
-    deps = _DISTRIBUTED_DEV_BENCHMARKS_DEPS,
+    deps = _DISTRIBUTED_RUNNER_DEPS,
 )
 
 torch_tpu_py_library(

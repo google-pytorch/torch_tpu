@@ -15,7 +15,7 @@
 """Provides logic to resolve benchmark cases."""
 
 import collections
-from collections.abc import Collection, Iterable, Iterator, Mapping, MutableMapping, Sequence
+from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
 import hashlib
 import os
 import random
@@ -26,26 +26,26 @@ from absl import flags
 from absl import logging
 from absl.testing import absltest
 from perflab import batch_sweep_benchmarks
-from perflab import common
 from perflab import context as context_lib
+from perflab import descriptors
 from perflab import flags as flags_lib
 from perflab import known_failures
 from perflab import mode as mode_lib
 from perflab import registry as registry_lib
-from perflab import step_lib
+from perflab import run_mode as run_mode_lib
 from perflab import target as target_lib
 
 # The benchmark and run mode of a case, and the batch size of a batch sweep
 # case.
 CaseParams = (
-    tuple[registry_lib.BenchmarkSpec, common.RunMode]
-    | tuple[registry_lib.BenchmarkSpec, common.RunMode, int]
+    tuple[registry_lib.BenchmarkSpec, run_mode_lib.RunMode]
+    | tuple[registry_lib.BenchmarkSpec, run_mode_lib.RunMode, int]
 )
 # A case as `get_cases` and `get_batch_sweep_cases` yield it: its name, then its
 # `CaseParams`.
 Case = (
-    tuple[str, registry_lib.BenchmarkSpec, common.RunMode]
-    | tuple[str, registry_lib.BenchmarkSpec, common.RunMode, int]
+    tuple[str, registry_lib.BenchmarkSpec, run_mode_lib.RunMode]
+    | tuple[str, registry_lib.BenchmarkSpec, run_mode_lib.RunMode, int]
 )
 
 _MAX_ABSLTEST_SEED = 4294967295
@@ -57,10 +57,16 @@ def _case_order_key(name: str, seed: str) -> str:
   return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
+case_order_key = _case_order_key
+
+
 def _stable_shard_hash(name: str) -> int:
   """Returns a hash of `name` that never changes across commits or processes."""
   digest = hashlib.sha256(name.encode("utf-8")).digest()
   return int.from_bytes(digest[:8], "big")
+
+
+stable_shard_hash = _stable_shard_hash
 
 
 def _get_order_seed(env: Mapping[str, str] | None = None) -> str:
@@ -99,14 +105,14 @@ def case_params(
 
 def unpack_case_params(
     params: CaseParams,
-) -> tuple[registry_lib.BenchmarkSpec, common.RunMode, int | None]:
+) -> tuple[registry_lib.BenchmarkSpec, run_mode_lib.RunMode, int | None]:
   """Returns the benchmark, run mode and batch sweep batch size of a case."""
   spec, mode, *rest = params
   return spec, mode, (rest[0] if rest else None)
 
 
 def batch_sweep_case_name(
-    spec_name: str, batch_size: int, mode: common.RunMode
+    spec_name: str, batch_size: int, mode: run_mode_lib.RunMode
 ) -> str:
   """Returns the name of a batch sweep case, e.g. `gemma_2_2b_forward_bs16_compiled`.
 
@@ -173,19 +179,18 @@ def order_batch_sweep_cases(
 
 
 def normalize_randomize_ordering_seed(
-    env: MutableMapping[str, str] | None = None,
+    env: Mapping[str, str] | None = None,
 ) -> int:
-  """Normalizes test ordering seed env vars into a valid integer for absltest.
+  """Resolves test ordering seed flags/env vars into a valid integer seed.
 
-  `absltest` raises `ValueError` if `TEST_RANDOMIZE_ORDERING_SEED` is set to a
-  non-decimal string (such as a Git commit SHA) or an integer outside
-  `[1, 4294967295]`. This function converts any non-empty string seed in
-  `TEST_RANDOMIZE_ORDERING_SEED` (or falls back to
-  `TORCH_TPU_BENCHMARK_ORDER_SEED` when `TEST_RANDOMIZE_ORDERING_SEED` is
-  unset) into a deterministic positive 32-bit integer in `env`.
+  Converts any non-empty string seed in `TEST_RANDOMIZE_ORDERING_SEED` (falling
+  back to `TORCH_TPU_BENCHMARK_ORDER_SEED`, then
+  `--test_randomize_ordering_seed`
+  when `env` is None) into a deterministic positive 32-bit integer without
+  mutating `env` or `flags.FLAGS`.
 
   Args:
-    env: Environment mapping to normalize in place; defaults to `os.environ`.
+    env: Environment mapping to read; defaults to `os.environ`.
 
   Returns:
     The normalized integer seed (0 if randomization is disabled or 'random').
@@ -199,22 +204,14 @@ def normalize_randomize_ordering_seed(
         and flags.FLAGS["test_randomize_ordering_seed"].present
     ):
       flag_seed = str(flags.FLAGS.test_randomize_ordering_seed).strip()
-      if flag_seed and flag_seed not in ("0", "random"):
-        flags.FLAGS.test_randomize_ordering_seed = str(seed_to_int(flag_seed))
   raw_seed = env.get("TEST_RANDOMIZE_ORDERING_SEED", "").strip()
   if not raw_seed:
     raw_seed = env.get("TORCH_TPU_BENCHMARK_ORDER_SEED", "").strip()
   if not raw_seed and flag_seed:
     raw_seed = flag_seed
-  if not raw_seed or raw_seed == "0":
-    if "TEST_RANDOMIZE_ORDERING_SEED" in env and raw_seed == "0":
-      env["TEST_RANDOMIZE_ORDERING_SEED"] = "0"
+  if not raw_seed or raw_seed in ("0", "random"):
     return 0
-  if raw_seed == "random":
-    return 0
-  normalized = seed_to_int(raw_seed)
-  env["TEST_RANDOMIZE_ORDERING_SEED"] = str(normalized)
-  return normalized
+  return seed_to_int(raw_seed)
 
 
 class BenchmarkTestLoader(absltest.TestLoader):
@@ -227,8 +224,11 @@ class BenchmarkTestLoader(absltest.TestLoader):
     self._seed_initialized: bool = False
     self._randomize_ordering_seed: int | None = None
     self._random: random.Random | None = None
-    normalize_randomize_ordering_seed()
-    super().__init__(*args, **kwargs)
+    # Skip absltest.TestLoader.__init__, which parses
+    # TEST_RANDOMIZE_ORDERING_SEED directly and rejects non-decimal strings
+    # such as commit SHAs; `_ensure_randomize_ordering_seed` resolves our seed
+    # without mutating `os.environ` or `flags.FLAGS`.
+    unittest.TestLoader.__init__(self, *args, **kwargs)
     self._ensure_randomize_ordering_seed()
 
   def _ensure_randomize_ordering_seed(self) -> None:
@@ -371,8 +371,11 @@ def get_cases(
     platform: target_lib.Platform,
     framework: mode_lib.Framework,
     *,
+    registry: Mapping[str, registry_lib.BenchmarkSpec],
     order_seed: str | None = None,
-) -> Iterator[tuple[str, registry_lib.BenchmarkSpec, common.RunMode]]:
+    run_scope: context_lib.RunScope | None = None,
+    fake_tensor_mode: bool | None = None,
+) -> Iterator[tuple[str, registry_lib.BenchmarkSpec, run_mode_lib.RunMode]]:
   """One case per (benchmark, applicable mode).
 
   The mode matrix is resolved here, at collection, so generated cases match the
@@ -383,12 +386,11 @@ def get_cases(
   Likewise, in presubmit scope (`--run_scope=presubmit`), benchmarks whose
   `PresubmitPolicy` keeps them out of this run emit no cases at all (see
   `get_presubmit_skip_reason`), rather than cases that `get_skip_reason` skips.
-  Otherwise every presubmit-scope run would list hundreds of generated
-  benchmarks, each in every run mode, as skipped cases. Collection usually runs
-  at import, before flag parsing, so this reads `--run_scope` and
-  `--fake_tensor_mode` with `flags_lib.collection_flag_values`, as
-  `gen_benchmarks` does to register benchmarks. The benchmarks left out, and
-  why, are logged once per call.
+  Under `--fake_tensor_mode`, benchmarks whose `fake_tensor_smoke_skip_reason`
+  returns a reason are also omitted in any run scope (e.g. generated benchmarks
+  whose config is not in-tree). When `run_scope` or `fake_tensor_mode` is None,
+  collection falls back to `flags_lib.collection_flag_values()`. The benchmarks
+  left out, and why, are logged once per call.
 
   With `--batch_sweep_only`, there are no default cases: `get_batch_sweep_cases`
   then has a case at the default batch size of each benchmark that it sweeps.
@@ -396,8 +398,12 @@ def get_cases(
   Args:
     platform: Target hardware platform on which the benchmarks will run.
     framework: Execution framework (e.g. TORCH or TORCHAX) filtering modes.
+    registry: Mapping from benchmark name to `BenchmarkSpec` to plan over.
     order_seed: Seed string used for deterministic benchmark ordering; falls
       back to the TORCH_TPU_BENCHMARK_ORDER_SEED environment variable if None.
+    run_scope: Optional run scope override; defaults to collection flags.
+    fake_tensor_mode: Optional FakeTensorMode override; defaults to collection
+      flags.
 
   Yields:
     Tuples of (case_name, spec, run_mode) in deterministic hashed order.
@@ -409,18 +415,28 @@ def get_cases(
     return
   if order_seed is None:
     order_seed = _get_order_seed()
-  run_scope, fake_tensor_mode = flags_lib.collection_flag_values()
+  if run_scope is None or fake_tensor_mode is None:
+    flag_run_scope, flag_fake_tensor_mode = flags_lib.collection_flag_values()
+    if run_scope is None:
+      run_scope = flag_run_scope
+    if fake_tensor_mode is None:
+      fake_tensor_mode = flag_fake_tensor_mode
   target_kind = target_lib.make_target(platform).device_kind
   ordered_names = sorted(
-      registry_lib.REGISTRY,
+      registry,
       key=lambda name: _case_order_key(name, order_seed),
   )
-  # The names of the benchmarks left out, by presubmit policy and reason.
+  # The names of the benchmarks left out, by policy and reason.
   excluded: dict[tuple[str, str | None], list[str]] = collections.defaultdict(
       list
   )
   for name in ordered_names:
-    spec = registry_lib.REGISTRY[name]
+    spec = registry[name]
+    if fake_tensor_mode and spec.fake_tensor_smoke_skip_reason is not None:
+      smoke_reason = spec.fake_tensor_smoke_skip_reason()
+      if smoke_reason is not None:
+        excluded[("FAKE_TENSOR_MODE", smoke_reason)].append(spec.name)
+        continue
     if (
         run_scope is context_lib.RunScope.PRESUBMIT
         and get_presubmit_skip_reason(spec, fake_tensor_mode=fake_tensor_mode)
@@ -432,9 +448,10 @@ def get_cases(
       yield f"{spec.name}_{mode.value}", spec, mode
   if excluded:
     logging.info(
-        "Left %d benchmarks out of this presubmit-scope run"
-        " (--fake_tensor_mode=%s) for their presubmit policy:\n%s",
+        "Left %d benchmarks out of this %s-scope run"
+        " (--fake_tensor_mode=%s):\n%s",
         sum(len(names) for names in excluded.values()),
+        run_scope.value,
         fake_tensor_mode,
         "\n".join(
             f"  {policy} ({reason}): {', '.join(sorted(names))}"
@@ -467,7 +484,7 @@ def get_batch_sweep_skip_reason(
     return (
         f"Benchmark {spec.name} is not batch swept: {spec.batch_sweep.reason}"
     )
-  if spec.stepper is step_lib.StepperType.DECODER_ONLY_DECODE:
+  if isinstance(spec.step, descriptors.Decode):
     return f"Benchmark {spec.name} is not batch swept: decode is not swept yet"
   return None
 
@@ -511,14 +528,20 @@ def _capped_batch_sizes(
   return capped
 
 
+capped_batch_sizes = _capped_batch_sizes
+
+
 def get_batch_sweep_cases(
     platform: target_lib.Platform,
     framework: mode_lib.Framework,
     *,
+    registry: Mapping[str, registry_lib.BenchmarkSpec],
     batch_sizes: Sequence[int] | None = None,
-    run_modes: Collection[common.RunMode] | None = None,
+    run_modes: Collection[run_mode_lib.RunMode] | None = None,
     order_seed: str | None = None,
-) -> Iterator[tuple[str, registry_lib.BenchmarkSpec, common.RunMode, int]]:
+) -> Iterator[
+    tuple[str, registry_lib.BenchmarkSpec, run_mode_lib.RunMode, int]
+]:
   """The cases that `--batch_sweep` adds to those of `get_cases`.
 
   One case per benchmark that the sweep measures (see
@@ -564,13 +587,13 @@ def get_batch_sweep_cases(
       if mode in run_modes
   ]
   ordered_names = sorted(
-      registry_lib.REGISTRY,
+      registry,
       key=lambda name: _case_order_key(name, order_seed),
   )
   not_opted_in = 0
   excluded = []
   for name in ordered_names:
-    spec = registry_lib.REGISTRY[name]
+    spec = registry[name]
     if spec.name not in batch_sweep_benchmarks.BATCH_SWEEP_BENCHMARKS:
       not_opted_in += 1
       continue
@@ -642,16 +665,20 @@ def get_presubmit_skip_reason(
 
 def get_skip_reason(
     spec: registry_lib.BenchmarkSpec,
-    mode: common.RunMode,
+    mode: run_mode_lib.RunMode,
     *,
     framework: mode_lib.Framework,
     device_kind: target_lib.DeviceKind,
+    run_scope: context_lib.RunScope | None = None,
+    fake_tensor_mode: bool | None = None,
 ) -> str | None:
   """Returns why a case should be skipped, or None if it should run.
 
   A case is skipped if it matches a known failure in
   `known_failures.KNOWN_FAILURES` or `known_failures.LAYER_KNOWN_FAILURES`, if
-  `spec.skipped_run_modes` lists `mode`, or if, in presubmit scope, the
+  `spec.skipped_run_modes` (adjusted by `mode.smoke_skipped_run_modes` under
+  `--fake_tensor_mode`) lists `mode`, if `fake_tensor_smoke_skip_reason`
+  excludes it under `--fake_tensor_mode`, or if, in presubmit scope, the
   benchmark's `PresubmitPolicy` keeps it out of this run.
   """
   failure_reason = known_failures.get_known_failure_reason(
@@ -659,9 +686,24 @@ def get_skip_reason(
   )
   if failure_reason is not None:
     return f"Benchmark {spec.name} is known to fail: {failure_reason}"
-  if mode.value in spec.skipped_run_modes:
+  if run_scope is None or fake_tensor_mode is None:
+    flag_run_scope, flag_fake_tensor_mode = flags_lib.collection_flag_values()
+    if run_scope is None:
+      run_scope = flag_run_scope
+    if fake_tensor_mode is None:
+      fake_tensor_mode = flag_fake_tensor_mode
+  effective_skipped = mode_lib.smoke_skipped_run_modes(
+      spec.skipped_run_modes, fake_tensor_mode=fake_tensor_mode
+  )
+  if mode.value in effective_skipped:
     return f"Benchmark {spec.name} explicitly skips run mode {mode.value}"
-  run_scope, fake_tensor_mode = flags_lib.collection_flag_values()
+  if fake_tensor_mode and spec.fake_tensor_smoke_skip_reason is not None:
+    smoke_reason = spec.fake_tensor_smoke_skip_reason()
+    if smoke_reason is not None:
+      return (
+          f"Benchmark {spec.name} is skipped in FakeTensorMode smoke:"
+          f" {smoke_reason}"
+      )
   if run_scope is context_lib.RunScope.PRESUBMIT:
     return get_presubmit_skip_reason(spec, fake_tensor_mode=fake_tensor_mode)
   return None

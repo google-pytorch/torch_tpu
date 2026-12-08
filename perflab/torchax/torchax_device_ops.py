@@ -14,12 +14,12 @@
 
 """TorchaxDeviceOps: the TorchAx (torch_xla2 / JAX) implementation of DeviceOps."""
 
-from collections.abc import Callable
 from typing import Any
 
 import jax
-from torch_tpu._internal.benchmarks import xprof_adapter
+from perflab import device_ops as device_ops_lib
 from perflab import device_utils
+from perflab import probes
 from perflab import target as target_lib
 
 
@@ -52,10 +52,70 @@ class TorchaxDeviceOps:
   and manages value-level asynchronous future synchronization.
   """
 
-  def __init__(self, target: target_lib.Target) -> None:
+  def __init__(
+      self,
+      target: target_lib.Target,
+      *,
+      coordinator: device_ops_lib.Coordinator | None = None,
+  ) -> None:
+    """Initializes TorchAx device primitives for `target`.
+
+    Args:
+      target: Benchmark target specifying platform, device kind, and dtype.
+      coordinator: Optional collective coordinator; defaults to
+        `SingleProcessCoordinator` when `None`.
+    """
     self.target = target
+    self._coordinator = (
+        coordinator
+        if coordinator is not None
+        else device_ops_lib.SingleProcessCoordinator()
+    )
     self._validate_device_count()
     self._compile_counter = 0
+
+  can_reset_peak = False
+
+  def is_out_of_memory(self, exc: BaseException) -> bool:
+    """Returns whether `exc` represents a device out-of-memory failure."""
+    return device_ops_lib.is_out_of_memory_message(exc)
+
+  def to_backend(
+      self,
+      coordinator: device_ops_lib.Coordinator | None = None,
+      *,
+      enable_xprof: bool = False,
+      capture: bool = True,
+  ) -> device_ops_lib.Backend:
+    """Builds a capability `Backend` backed directly by this TorchAx adapter.
+
+    Args:
+      coordinator: Collective coordinator for cross-rank barriers and step-count
+        agreement. When `None`, falls back to the coordinator bound at
+        construction (defaulting to `SingleProcessCoordinator`).
+      enable_xprof: Whether XProf warmup tracing and XProf device timing are
+        enabled. Both probes require `enable_xprof` and `capture` to be `True`.
+      capture: Whether this rank captures XProf traces and device-time
+        measurements; when `False`, both `tracer` and `device_time` are `None`.
+
+    Returns:
+      A frozen `Backend` whose capability slots delegate to this adapter.
+    """
+    active = enable_xprof and capture
+    return device_ops_lib.Backend(
+        sync=self,
+        coordinator=(
+            coordinator if coordinator is not None else self._coordinator
+        ),
+        memory=self,
+        compile_counter=self,
+        tracer=probes.XprofWarmupTracer() if active else None,
+        device_time=(
+            probes.XProfProbe(self.get_device_time_from_xspace)
+            if active
+            else None
+        ),
+    )
 
   def _validate_device_count(self) -> None:
     expected_local_devices = self.target.platform_spec.topology.nprocs_per_node
@@ -80,7 +140,7 @@ class TorchaxDeviceOps:
     """No-op: `await_result` already raises if the work for out failed."""
     del out
 
-  def reset_peak_memory(self) -> None:
+  def reset_peak(self) -> None:
     """Reset peak memory stats if supported by the underlying JAX backend."""
     try:
       for device in jax.local_devices():
@@ -89,33 +149,16 @@ class TorchaxDeviceOps:
     except Exception:  # pylint: disable=broad-except
       pass
 
-  def peak_memory_mb(self) -> float | None:
+  def peak_mb(self) -> float | None:
     """Return peak device memory usage in MB, or None if unsupported."""
     return device_utils.get_jax_peak_memory_mb()
 
-  def allocated_memory_mb(self) -> float | None:
+  def allocated_mb(self) -> float | None:
     """Return current device memory allocation in MB, or None if unsupported."""
     return device_utils.get_jax_allocated_memory_mb()
 
-  def release_cached_memory(self) -> None:
+  def release_cached(self) -> None:
     """No-op: the torchax steppers do not run pipelined steps."""
-
-  def agree_on_step_count(self, steps: int) -> int:
-    """Returns `steps`: torchax benchmarks run in a single process."""
-    return steps
-
-  def host_barrier(self) -> None:
-    """No-op: torchax benchmarks run in a single process."""
-
-  def get_device_time(self, session_id: str | None = None) -> float:
-    """Total active device time in seconds across profiling steps from XSpace."""
-    if not session_id:
-      return -1.0
-    try:
-      client = xprof_adapter.XprofAnalysisClient()
-      return device_utils.get_max_total_device_time(session_id, client)
-    except Exception:  # pylint: disable=broad-except
-      return -1.0
 
   def get_device_time_from_xspace(
       self,
@@ -131,14 +174,7 @@ class TorchaxDeviceOps:
     """Returns whether this backend can measure per-step device time via device events."""
     return False
 
-  def measure_step_device_time(self, step_fn: Callable[[], Any]) -> float:
-    """Executes one step and returns its active device time in seconds, or -1.0."""
-    out = step_fn()
-    self.await_result(out)
-    self.check_result(out)
-    return -1.0
-
-  def compile_count(self) -> int:
+  def count(self) -> int:
     """Monotonic count of compilations performed so far."""
     # TODO - b/534438865:  Check if there's a way to track JAX compilation count
     # without monkey-patching jax.jit with a counter.

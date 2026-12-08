@@ -28,6 +28,9 @@ modules it runs, collects its cases, and parameterizes a subclass of
 
 from collections.abc import Iterator
 import contextlib
+import dataclasses
+import functools
+from typing import Any
 import torch
 from perflab import base_test
 from perflab import common
@@ -42,15 +45,17 @@ from perflab import mode as mode_lib
 from perflab import registry as registry_lib
 from perflab import step_lib
 from perflab import target as target_lib
+from perflab import torch_compile
 from perflab import torch_device_ops
 from perflab import workload as workload_lib
+from perflab.steps import resolve as step_resolve
 
 
 def make_run_step(
     spec: registry_lib.BenchmarkSpec,
     ctx: context_lib.Context,
     mode: common.RunMode,
-) -> tuple[step_lib.Stepper, workload_lib.StepWork | None]:
+) -> tuple[step_lib.Step, workload_lib.StepWork | None]:
   """Collapse every axis into one bound zero-arg callable.
 
   Seeding lives here before construction so deterministic init is a harness
@@ -71,37 +76,46 @@ def make_run_step(
       build its inputs at the workload of the context.
   """
   common.seed_rngs()
-  runner = step_lib.resolve_stepper(spec.stepper, **spec.stepper_kwargs)
-  if mode_lib.fake_tensor_smoke_enabled():
+  runner = step_resolve.resolve_stepper(spec.step)
+  if ctx.fake_tensor_smoke:
     # FakeTensorMode allocates nothing, so check here that building the
     # benchmark would fit in the memory of the device.
     with fake_memory.TensorMemoryTracker() as tracker:
-      benchmark_args = spec.factory(ctx)
+      model_inputs = spec.factory(ctx)
     fake_memory.check_construction_peak(tracker, name=spec.name)
     # The smoke test builds every benchmark, so it also checks that each builds
     # its inputs at the workload that the harness exports.
     if ctx.workload is not None:
-      mismatch = workload_lib.check_built_inputs(ctx.workload, benchmark_args)
+      mismatch = workload_lib.check_built_inputs(ctx.workload, model_inputs)
       if mismatch is not None:
         raise ValueError(
             f"Benchmark {spec.name} did not build its inputs at its workload:"
             f" {mismatch}. Build them from `ctx.require_workload()`."
         )
   else:
-    benchmark_args = spec.factory(ctx)
-  common.prepare_inputs(benchmark_args[0], benchmark_args[1:])
-  runner.init_with_benchmark_args(*benchmark_args)
+    model_inputs = spec.factory(ctx)
+  common.prepare_inputs(
+      model_inputs.model, (model_inputs.args, model_inputs.kwargs)
+  )
+  runner.init_with_benchmark_args(model_inputs)
 
   if common.is_torch_compile(mode):
     compile_config = spec.compile_config or compile_lib.CompileConfig()
-    runner.compile(compile_config, ctx.target)
+    runner.compile(
+        compile_config,
+        ctx.target,
+        functools.partial(
+            torch_compile.apply,
+            compile_config,
+            target=ctx.target,
+            max_autotune=flags_lib.BATCH_SWEEP.value,
+        ),
+    )
 
   step_work = (
       None
       if ctx.workload is None
-      else workload_lib.step_work(
-          ctx.workload, spec.stepper, spec.stepper_kwargs
-      )
+      else workload_lib.step_work(ctx.workload, spec.step)
   )
   return runner, step_work
 
@@ -139,20 +153,30 @@ class BaseTorchBenchmarkTest(base_test.BaseBenchmarkTest):
   def make_device_ops(
       self, target: target_lib.Target
   ) -> torch_device_ops.TorchDeviceOps:
-    return torch_device_ops.TorchDeviceOps(target)
+    return torch_device_ops.TorchDeviceOps(
+        target, coordinator=device_ops_lib.SingleProcessCoordinator()
+    )
+
+  def make_backend(self, device_ops: Any) -> device_ops_lib.Backend:
+    assert isinstance(device_ops, torch_device_ops.TorchDeviceOps)
+    return device_ops.to_backend(enable_xprof=flags_lib.ENABLE_XPROF.value)
+
+  def uses_xprof_device_time(self, device_ops: Any) -> bool:
+    assert isinstance(device_ops, torch_device_ops.TorchDeviceOps)
+    return not device_ops.supports_event_device_time()
 
   def make_run_step(
       self,
       spec: registry_lib.BenchmarkSpec,
       ctx: context_lib.Context,
       mode: common.RunMode,
-  ) -> tuple[step_lib.Stepper, workload_lib.StepWork | None]:
+  ) -> tuple[step_lib.Step, workload_lib.StepWork | None]:
     return make_run_step(spec, ctx, mode)
 
   def reset_state(
       self,
       target: target_lib.Target,
-      device_ops: device_ops_lib.DeviceOps,
+      device_ops: Any,
       mode: common.RunMode,
   ) -> None:
     assert isinstance(device_ops, torch_device_ops.TorchDeviceOps)
@@ -160,12 +184,18 @@ class BaseTorchBenchmarkTest(base_test.BaseBenchmarkTest):
 
   @contextlib.contextmanager
   def run_context(
-      self, mode: common.RunMode, target: target_lib.Target
+      self,
+      mode: common.RunMode,
+      target: target_lib.Target,
+      *,
+      allow_data_dependent_fake_outputs: bool = False,
   ) -> Iterator[None]:
     with (
         mode_lib.run_mode_context(mode, target),
         (
-            mode_lib.fake_tensor_context()
+            mode_lib.fake_tensor_context(
+                allow_data_dependent_outputs=allow_data_dependent_fake_outputs
+            )
             if mode_lib.fake_tensor_smoke_enabled()
             else contextlib.nullcontext()
         ),
@@ -179,15 +209,19 @@ class BaseTorchBenchmarkTest(base_test.BaseBenchmarkTest):
       target: target_lib.Target,
       case_name: str,
       metrics: metrics_lib.PerformanceMetrics,
-  ) -> None:
+  ) -> metrics_lib.PerformanceMetrics:
     if not flags_lib.COUNT_FLOPS.value:
-      return
+      return metrics
     # After measuring and outside the run mode, so that counting changes
     # neither the measured times nor the state of the measured device.
     flop_count = flops_lib.count_step_flops(
         spec, ctx.run_scope, workload=ctx.workload
     )
     if flop_count is not None:
-      metrics.model_flops_per_step = float(flop_count.total)
-      metrics.peak_flops_per_second = target_lib.peak_flops_per_device(target)
+      metrics = dataclasses.replace(
+          metrics,
+          model_flops_per_step=float(flop_count.total),
+          peak_flops_per_second=target_lib.peak_flops_per_device(target),
+      )
       flops_lib.check_utilization(case_name, metrics.metric_map())
+    return metrics

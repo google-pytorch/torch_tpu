@@ -17,24 +17,21 @@
 from unittest import mock
 
 from absl.testing import absltest
+from absl.testing import flagsaver
 import torch
 from torch._subclasses import fake_tensor
 from torch.nn import functional as F
 from torch.utils import flop_counter
 from perflab import context as context_lib
-from perflab import discovery as discovery_lib
+from perflab import descriptors
 from perflab import flops as flops_lib
 from perflab import metrics as metrics_lib
+from perflab import model_helpers
 from perflab import registry as registry_lib
-from perflab import step_lib
-from perflab import steps
 from perflab import target as target_lib
 from perflab import torch_device_ops
 from perflab import workload as workload_lib
 from tests import seed_test_utils
-
-# Registers the steppers that the benchmark specs below resolve.
-discovery_lib.import_submodules(steps)
 
 _IN = 256
 _HIDDEN = 512
@@ -63,24 +60,23 @@ def _build_mlp(ctx: context_lib.Context) -> tuple[torch.nn.Module, tuple]:
   return model, (x,)
 
 
-def _mlp_forward(ctx: context_lib.Context):
+def _mlp_forward(ctx: context_lib.Context) -> descriptors.ModelInputs:
   model, args = _build_mlp(ctx)
-  return model.eval(), args, {}
+  return descriptors.ModelInputs(model=model.eval(), args=args)
 
 
-def _mlp_training(ctx: context_lib.Context):
+def _mlp_training(ctx: context_lib.Context) -> descriptors.ModelInputs:
   model, args = _build_mlp(ctx)
-  opt = torch.optim.AdamW(model.parameters(), lr=1e-4)
-  return model.train(), args, {}, opt
+  return descriptors.ModelInputs(model=model.train(), args=args)
 
 
 def _spec(
-    factory: registry_lib.Factory, stepper: step_lib.StepperType
+    factory: registry_lib.Factory, step: descriptors.StepKind
 ) -> registry_lib.BenchmarkSpec:
   return registry_lib.BenchmarkSpec(
       name=factory.__name__,
       factory=factory,
-      stepper=stepper,
+      step=step,
       presubmit=registry_lib.PresubmitPolicy.RUN,
   )
 
@@ -123,15 +119,14 @@ def _build_attention(
   return _Attention(dtype, device), (x,)
 
 
-def _attention_forward(ctx: context_lib.Context):
+def _attention_forward(ctx: context_lib.Context) -> descriptors.ModelInputs:
   model, args = _build_attention(ctx)
-  return model.eval(), args, {}
+  return descriptors.ModelInputs(model=model.eval(), args=args)
 
 
-def _attention_training(ctx: context_lib.Context):
+def _attention_training(ctx: context_lib.Context) -> descriptors.ModelInputs:
   model, args = _build_attention(ctx)
-  opt = torch.optim.AdamW(model.parameters(), lr=1e-4)
-  return model.train(), args, {}, opt
+  return descriptors.ModelInputs(model=model.train(), args=args)
 
 
 def _attention_matmul_flops() -> int:
@@ -153,7 +148,7 @@ class CountStepFlopsTest(seed_test_utils.RepeatableTest):
 
   def test_counts_forward_matmuls(self):
     flop_count = flops_lib.count_step_flops(
-        _spec(_mlp_forward, step_lib.StepperType.FORWARD),
+        _spec(_mlp_forward, descriptors.Forward()),
         context_lib.RunScope.FULL,
     )
     self.assertIsNotNone(flop_count)
@@ -162,7 +157,7 @@ class CountStepFlopsTest(seed_test_utils.RepeatableTest):
 
   def test_counts_backward_matmuls_of_training(self):
     flop_count = flops_lib.count_step_flops(
-        _spec(_mlp_training, step_lib.StepperType.TRAINING),
+        _spec(_mlp_training, descriptors.Training()),
         context_lib.RunScope.FULL,
     )
     self.assertIsNotNone(flop_count)
@@ -175,7 +170,7 @@ class CountStepFlopsTest(seed_test_utils.RepeatableTest):
 
   def test_builds_at_the_given_run_scope(self):
     flop_count = flops_lib.count_step_flops(
-        _spec(_mlp_forward, step_lib.StepperType.FORWARD),
+        _spec(_mlp_forward, descriptors.Forward()),
         context_lib.RunScope.PRESUBMIT,
     )
     self.assertIsNotNone(flop_count)
@@ -183,7 +178,7 @@ class CountStepFlopsTest(seed_test_utils.RepeatableTest):
 
   def test_counts_at_the_workload_of_the_measured_case(self):
     flop_count = flops_lib.count_step_flops(
-        _spec(_mlp_forward, step_lib.StepperType.FORWARD),
+        _spec(_mlp_forward, descriptors.Forward()),
         context_lib.RunScope.FULL,
         workload=workload_lib.Workload(8),
     )
@@ -195,12 +190,12 @@ class CountStepFlopsTest(seed_test_utils.RepeatableTest):
 
     def factory(ctx: context_lib.Context):
       seen["device_kind"] = ctx.device_kind
-      model, args, kwargs = _mlp_forward(ctx)
-      seen["is_fake"] = isinstance(args[0], fake_tensor.FakeTensor)
-      return model, args, kwargs
+      model_inputs = _mlp_forward(ctx)
+      seen["is_fake"] = isinstance(model_inputs.args[0], fake_tensor.FakeTensor)
+      return model_inputs
 
     flops_lib.count_step_flops(
-        _spec(factory, step_lib.StepperType.FORWARD),
+        _spec(factory, descriptors.Forward()),
         context_lib.RunScope.FULL,
     )
     self.assertEqual(seen["device_kind"], target_lib.DeviceKind.CPU)
@@ -213,10 +208,51 @@ class CountStepFlopsTest(seed_test_utils.RepeatableTest):
 
     self.assertIsNone(
         flops_lib.count_step_flops(
-            _spec(factory, step_lib.StepperType.FORWARD),
+            _spec(factory, descriptors.Forward()),
             context_lib.RunScope.FULL,
         )
     )
+
+  def test_synthetic_context_leaves_fake_tensor_smoke_false(self):
+    seen = {}
+
+    def factory(ctx: context_lib.Context):
+      seen["fake_tensor_smoke"] = ctx.fake_tensor_smoke
+      seen["is_presubmit_smoke"] = model_helpers.is_presubmit_smoke(ctx)
+      return _mlp_forward(ctx)
+
+    with flagsaver.flagsaver(fake_tensor_mode=True):
+      flop_count = flops_lib.count_step_flops(
+          _spec(factory, descriptors.Forward()),
+          context_lib.RunScope.PRESUBMIT,
+      )
+    self.assertIsNotNone(flop_count)
+    self.assertFalse(seen["fake_tensor_smoke"])
+    self.assertFalse(seen["is_presubmit_smoke"])
+
+  def test_forwards_allow_data_dependent_fake_outputs(self):
+    seen = {}
+
+    def factory(ctx: context_lib.Context):
+      fake_mode = torch._guards.detect_fake_mode()  # pylint: disable=protected-access
+      seen["fake_mode"] = fake_mode
+      if fake_mode is not None:
+        seen["allow_data_dependent_outputs"] = (
+            fake_mode.allow_data_dependent_outputs
+        )
+      return _mlp_forward(ctx)
+
+    spec = registry_lib.BenchmarkSpec(
+        name="dd_mlp",
+        factory=factory,
+        step=descriptors.Forward(),
+        presubmit=registry_lib.PresubmitPolicy.RUN,
+        allow_data_dependent_fake_outputs=True,
+    )
+    flop_count = flops_lib.count_step_flops(spec, context_lib.RunScope.FULL)
+    self.assertIsNotNone(flop_count)
+    self.assertIsNotNone(seen.get("fake_mode"))
+    self.assertTrue(seen.get("allow_data_dependent_outputs"))
 
 
 class CountAttentionFlopsTest(seed_test_utils.RepeatableTest):
@@ -226,7 +262,7 @@ class CountAttentionFlopsTest(seed_test_utils.RepeatableTest):
   """
 
   def _count(
-      self, factory: registry_lib.Factory, stepper: step_lib.StepperType
+      self, factory: registry_lib.Factory, stepper: descriptors.StepKind
   ) -> int:
     flop_count = flops_lib.count_step_flops(
         _spec(factory, stepper), context_lib.RunScope.FULL
@@ -235,7 +271,7 @@ class CountAttentionFlopsTest(seed_test_utils.RepeatableTest):
     return flop_count.total
 
   def _count_without_torch_formulas(
-      self, factory: registry_lib.Factory, stepper: step_lib.StepperType
+      self, factory: registry_lib.Factory, stepper: descriptors.StepKind
   ) -> int:
     with mock.patch.dict(
         flop_counter.flop_registry, _registry_without_cpu_sdpa(), clear=True
@@ -246,7 +282,7 @@ class CountAttentionFlopsTest(seed_test_utils.RepeatableTest):
   def test_counts_forward(self):
     # q @ k^T and scores @ v.
     expected = 2 * _attention_matmul_flops()
-    stepper = step_lib.StepperType.FORWARD
+    stepper = descriptors.Forward()
     self.assertEqual(self._count(_attention_forward, stepper), expected)
     self.assertEqual(
         self._count_without_torch_formulas(_attention_forward, stepper),
@@ -257,7 +293,7 @@ class CountAttentionFlopsTest(seed_test_utils.RepeatableTest):
     # The forward's 2 matmuls, and the backward's recomputed scores plus the
     # gradients of the scores, v, q and k.
     expected = (2 + 5) * _attention_matmul_flops()
-    stepper = step_lib.StepperType.TRAINING
+    stepper = descriptors.Training()
     self.assertEqual(self._count(_attention_training, stepper), expected)
     self.assertEqual(
         self._count_without_torch_formulas(_attention_training, stepper),
