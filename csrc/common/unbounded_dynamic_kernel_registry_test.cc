@@ -96,13 +96,12 @@ UnboundedDynamicKernelRegistration DummyRegistration(
     const UnboundedDynamicExecutionMetadata::CompatibilityFunc is_compatible,
     std::vector<ExtentlessKey> additional_search_keys = {}) {
   return {
-      .kernel =
-          UnboundedDynamicKernel{
-              .build = &BuildDummyKernel,
-              .metadata = UnboundedDynamicExecutionMetadata{.is_compatible =
-                                                                is_compatible},
-              .key = key,
-          },
+      .kernel = UnboundedDynamicKernel{
+          .build = &BuildDummyKernel,
+          .metadata =
+              UnboundedDynamicExecutionMetadata{.is_compatible = is_compatible},
+          .key = key,
+      },
       .additional_search_keys = std::move(additional_search_keys),
   };
 }
