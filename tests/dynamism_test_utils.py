@@ -587,7 +587,7 @@ DYNAMISM_DENY_LISTS: DenyList = {
         "cumprod": ALL_MODES,
         # embedding_renorm_ validates static shapes via ValidateStaticShape and
         # raises RuntimeError on bounded dynamic inputs.
-        "embedding_renorm_": {EAGER, COMPILE},
+        "embedding_renorm_": {EAGER},
         # RFFT requires innermost dimension to be static.
         "fft.rfft": {COMPILE},
         # Checks index.size(d) <= input.size(d) against INT64_MIN.
@@ -655,9 +655,6 @@ DYNAMISM_DENY_LISTS: DenyList = {
         "scatter": {EAGER, COMPILE},
         # AtenSelectScatter checks static src shape against padded self slice.
         "select_scatter": {COMPILE, COMPILE_GRAD},
-        # sort backward lowers via scatter, which fails MLIR function inlining
-        # on multi-dim bounded shapes.
-        "sort": {COMPILE_GRAD},
         # Lowers via sort with %iota, which lacks XLA dynamic_padder support.
         "topk": ALL_MODES,
         # Calls getNumElements() and static scale checks on bounded operands.
@@ -673,16 +670,12 @@ DYNAMISM_DENY_LISTS: DenyList = {
         "linalg.inv": {COMPILE, COMPILE_GRAD},
         "linalg.lu": {EAGER, COMPILE},
         "linalg.lu_factor_ex": {COMPILE},
-        "linalg.lu_solve": {COMPILE},
         # Slicing a dynamic dimension is not supported.
         "linalg.solve_ex": {COMPILE, COMPILE_GRAD},
     },
     # TODO: b/449736443 - Support bounded dimensions in these lowerings.
     "the result has wrong values": {
         "nn.functional.cross_entropy": {COMPILE},
-        # TODO: b/566327914 - With dim 0 bounded, the result matches the
-        # transposed golden output.
-        "nn.functional.hardtanh": {EAGER},
     },
     # Only enforced on libtpu < 0.0.54 (see `supports_1byte_multi_dim_layout`).
     # TODO: b/449736443 - Remove once OSS requires libtpu >= 0.0.54.
@@ -705,8 +698,8 @@ DYNAMISM_DENY_LISTS: DenyList = {
         "floor": {COMPILE},
         "full_like": {COMPILE},
         "gcd": {COMPILE},
-        # COMPILE is triaged under "untriaged: buffer dimension mismatch".
-        "isinf": {COMPILE_GRAD},
+        "index_select": {COMPILE},
+        "isinf": {COMPILE, COMPILE_GRAD},
         "isnan": {COMPILE, COMPILE_GRAD},
         "isneginf": {COMPILE, COMPILE_GRAD},
         "isposinf": {COMPILE, COMPILE_GRAD},
@@ -720,6 +713,7 @@ DYNAMISM_DENY_LISTS: DenyList = {
         "native_dropout_backward": {COMPILE, COMPILE_GRAD},
         "ne": {COMPILE},
         "neg": {COMPILE},
+        "nn.functional.embedding": {COMPILE},
         "nn.functional.hardshrink": {COMPILE},
         "nn.functional.hardtanh": {COMPILE},
         "ones_like": {COMPILE},
@@ -742,6 +736,7 @@ DYNAMISM_DENY_LISTS: DenyList = {
         # reshape", and compile_grad under "untriaged: XLA compile or runtime
         # failure".
         "split": {COMPILE},
+        "split_with_sizes": {COMPILE},
         "split_with_sizes_copy": {COMPILE},
         "squeeze": {COMPILE},
         "squeeze_copy": {COMPILE},
@@ -783,16 +778,7 @@ DYNAMISM_DENY_LISTS: DenyList = {
         "erf": {COMPILE_GRAD},  # float16 compiled backward tolerance
         "erfinv": {COMPILE_GRAD},  # bfloat16 compiled backward tolerance
         "nn.functional.nll_loss": {COMPILE},
-        "std": {COMPILE},
         "tanh": {COMPILE_GRAD},  # float16/bfloat16 compiled backward tolerance
-        "var": {COMPILE},
-        "var_mean": {COMPILE},
-    },
-    "untriaged: buffer dimension mismatch": {
-        # These abort the test process with a CHECK failure in
-        # device_buffer.cc.
-        "fill": {COMPILE_GRAD},  # backward emits zeros_like
-        "isinf": {COMPILE},
     },
     "untriaged: materialization failure (negative dimension size)": {
         # Aborts the test process.
@@ -822,17 +808,17 @@ DYNAMISM_DENY_LISTS: DenyList = {
     # These abort the test process.
     "untriaged: crash": {
         "_transformer_encoder_layer_fwd": {EAGER, COMPILE},
-        "erfinv": {COMPILE},
         "fft.irfft": {COMPILE_GRAD},  # buffer != nullptr CHECK in shape.h
-        "index_reduce": {COMPILE_GRAD},  # its backward calls index_select
-        "index_select": ALL_MODES,
+        "index_reduce.amax": {COMPILE_GRAD},
+        "index_reduce.amin": {COMPILE_GRAD},
+        "index_reduce.mean": {COMPILE_GRAD},
         # Allocates a zero-sized shape with no zero dimension.
         "nn.functional.adaptive_avg_pool2d": ALL_MODES,
-        "nn.functional.embedding": {COMPILE, COMPILE_GRAD},
+        "nn.functional.embedding": {COMPILE_GRAD},
         "nn.functional.embedding_bag": {COMPILE, COMPILE_GRAD},
         "nn.functional.grid_sample": ALL_MODES,
         "searchsorted": ALL_MODES,  # buffer != nullptr CHECK in shape.h
-        "slice_scatter": {EAGER, COMPILE},  # buffer != nullptr CHECK in shape.h
+        "slice_scatter": {COMPILE},  # buffer != nullptr CHECK in shape.h
         "unique": {EAGER, COMPILE},
         "unique_consecutive": {EAGER},
         "view_as_complex": {COMPILE, COMPILE_GRAD},
@@ -845,7 +831,7 @@ DYNAMISM_DENY_LISTS: DenyList = {
         # Slicing a dynamic dimension is not supported.
         "select": {EAGER},
         "split": {EAGER},
-        "split_with_sizes": ALL_MODES,
+        "split_with_sizes": {EAGER, COMPILE_GRAD},
         "split_with_sizes_copy": {EAGER},
         # Reshape has mismatched element counts (eager), and unflatten is
         # ambiguous for a bounded dimension (compile_grad).
