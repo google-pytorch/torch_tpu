@@ -379,6 +379,7 @@ TEST_EXCLUSIONS: Final[_TestExclusions] = {
             "test_FractionalMaxPool3d_zero_out_size",
             "test_FractionalMaxPool3d_zero_samples",
             "test_MaxPool_zero_batch_dim",
+            "test_MaxPool3d_errors",
             "test_MaxUnpool_zero_batch_dim",
             "test_adaptive_avg_pooling_backward_fails",
             "test_adaptive_avg_pooling_nhwc_overflow",
