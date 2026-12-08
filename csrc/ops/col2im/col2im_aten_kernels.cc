@@ -195,6 +195,25 @@ absl::StatusOr<mlir::MlirOp> BuildCol2ImShlo(
       mlir::DenseIntElementsAttr::get(
           padding_type, {pad_h_low, pad_h_high, pad_w_low, pad_w_high});
 
+  // The weights are exactly 0 or 1, so the convolution only moves and adds the
+  // elements of `input`. The default precision would round float32, float16 and
+  // complex64 elements to bfloat16 on the MXU, so keep their full significand.
+  // The weights are exact in bfloat16 and need no extra precision.
+  mlir::ArrayAttr precision_config;
+  const mlir::ElementType real_dtype =
+      RealComponentOf(GetElementTypeOrDie(input));
+  if (real_dtype == mlir::ElementType::F32 ||
+      real_dtype == mlir::ElementType::F16) {
+    const mlir::stablehlo::Precision precisions[2] = {
+        mlir::stablehlo::Precision::
+            HIGHEST,  // EXPLICIT_PRECISION_OK=exact_col2im
+        mlir::stablehlo::Precision::
+            DEFAULT,  // EXPLICIT_PRECISION_OK=zero_one_weights
+    };
+    precision_config = mlir::stablehlo::PrecisionConfigAttr::get(
+        &builder.getContext(), precisions);
+  }
+
   // Convolution output shape: (N, C, conv_out_h, conv_out_w)
   mlir::MlirOp conv = mlir::stablehlo::Convolution(
       conv_output_type, reshaped_input_op, weights,
@@ -219,7 +238,7 @@ absl::StatusOr<mlir::MlirOp> BuildCol2ImShlo(
       /*rhs_dilation=*/
       op_builder.getDenseI64ArrayAttr({dilation[0], dilation[1]}),
       /*window_reversal=*/op_builder.getDenseBoolArrayAttr({true, true}),
-      /*precision_config=*/{});
+      /*precision_config=*/precision_config);
 
   // Slice to final output shape: (N, C, output_h, output_w).
   return mlir::stablehlo::Slice(

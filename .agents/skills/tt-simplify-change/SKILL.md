@@ -20,7 +20,10 @@ author: delete.
 ## When to Run
 
 *   Once for every new change, after its tests pass and before it is sent for
-    review.
+    review. A change stays new until it is first sent for review: uploading it,
+    reworking it, or redesigning it at the user's request doesn't make it an
+    existing change, so a change that was uploaded or reworked before being sent
+    still needs this step, run on its final diff.
 *   Whenever a change's diff exceeds about twice its size budget (see "Write the
     Least Code That Works" in `AGENTS.md`).
 
