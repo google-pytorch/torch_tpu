@@ -30,6 +30,7 @@
 #include "absl/types/span.h"
 #include "c10/core/Device.h"
 #include "c10/core/DeviceGuard.h"
+#include "c10/core/ScalarType.h"
 #include "c10/core/ScalarTypeToTypeMeta.h"
 #include "c10/core/TensorImpl.h"
 #include "c10/core/TensorOptions.h"
@@ -44,6 +45,7 @@
 #include "csrc/common/layout_utils.h"
 #include "csrc/common/shape.h"
 #include "csrc/common/utils.h"
+#include "csrc/common/warnings.h"
 #include "csrc/eager/device_buffer.h"
 #include "csrc/eager/device_buffer_utils.h"
 #include "csrc/eager/eager_mode.h"
@@ -353,6 +355,12 @@ at::Tensor CopyTensor(const at::Tensor& src, const at::Tensor& self_dest,
 
   TT_THROW_IF_ERROR(
       ValidateShellDtypeCast(src.scalar_type(), self_dest.scalar_type()));
+  TT_THROW_IF_ERROR(ValidateNoOutOverlap(self_dest, {}));
+  if (src.is_complex() && !self_dest.is_complex() &&
+      self_dest.scalar_type() != at::kBool) {
+    TT_WARN_ONCE(WarningCategory::kCorrectness,
+                 "casting complex values to real discards the imaginary part");
+  }
 
   TT_ASSIGN_OR_THROW(CopyType to_copy_type, GetCopyType(src, self_dest));
   bool capturing = false;
