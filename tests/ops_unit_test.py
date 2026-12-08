@@ -5034,6 +5034,37 @@ class OpsUnitTest(TorchTpuVsCpuTestBase):
         compute,
     )
 
+  @parameterized.parameters(torch.bfloat16, torch.float16, torch.float32)
+  def test_scaled_mm_ignores_scale_result_for_non_float8_out(self, out_dtype):
+    # Regression test: PyTorch ignores scale_result for non-float8 outputs.
+    # A non-unit result_scale must produce the same output as no scale_result.
+    lhs_matrix = torch.ones((16, 16), device="tpu").to(torch.float8_e4m3fn)
+    rhs_matrix = torch.ones((16, 16), device="tpu").to(torch.float8_e4m3fn)
+    lhs_scale = torch.tensor([1.5], device="tpu")
+    rhs_scale = torch.tensor([2.0], device="tpu")
+    result_scale = torch.tensor([0.5], device="tpu")
+
+    output_with_scale_result = torch._scaled_mm(
+        lhs_matrix,
+        rhs_matrix,
+        lhs_scale,
+        rhs_scale,
+        scale_result=result_scale,
+        out_dtype=out_dtype,
+    )
+    output_without_scale_result = torch._scaled_mm(
+        lhs_matrix,
+        rhs_matrix,
+        lhs_scale,
+        rhs_scale,
+        out_dtype=out_dtype,
+    )
+    self.assertTrue(
+        torch.equal(
+            output_with_scale_result.cpu(), output_without_scale_result.cpu()
+        )
+    )
+
   @parameterized.product(
       m=[16, 32],
       n=[16, 32],
