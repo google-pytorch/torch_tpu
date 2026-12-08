@@ -21,7 +21,6 @@
 load(
     "//build_files:build_defs.bzl",
     "torch_tpu_package_end",
-    "torch_tpu_py_library",
     "torch_tpu_py_test",
 )
 load("//shims/mpm:genmpm.bzl", "genmpm")
@@ -32,49 +31,33 @@ package(
     default_visibility = ["//:__subpackages__"],
 )
 
-torch_tpu_py_library(
-    name = "torchax_device_ops",
-    srcs = ["torchax_device_ops.py"],
-    deps = [
-        "//perflab:device_utils",
-        "//perflab:target",
-        "//src/torch_tpu/_internal/benchmarks:xprof_adapter",
-        "@pypi//jax",
-    ],
-)
+_TORCHAX_BENCHMARK_ARGS = [
+    "--suite=models",
+    "--framework=torchax",
+    "--executor=forkserver",
+]
 
-torch_tpu_py_library(
-    name = "optimizer",
-    srcs = ["optimizer.py"],
-    deps = [
-        "//shims/torch:pytorch",
-        "@pypi//optax",
-    ],
-)
-
-torch_tpu_py_library(
-    name = "torchax_step",
-    srcs = ["torchax_step.py"],
-    deps = [
-        ":optimizer",
-        "//perflab:compile",
-        "//perflab:context",
-        "//perflab:registry",
-        "//perflab:step_lib",
-        "//shims/torch:pytorch",
-        "@pypi//jax",
-        "@pypi//optax",
-        "@pypi//torchax",
-    ],
-)
+_TORCHAX_BENCHMARK_DEPS = [
+    "//src/torch_tpu",
+    "//perflab:batch_sweep_benchmarks",  # buildcleaner: keep
+    "//perflab:known_failures",  # buildcleaner: keep
+    "//perflab/core:target",  # buildcleaner: keep
+    "//perflab/frameworks/torchax:framework",  # buildcleaner: keep
+    "//perflab/models",  # buildcleaner: keep
+    "//perflab/runner:cli",  # buildcleaner: keep
+    "//perflab/runner:executor_forkserver",  # buildcleaner: keep
+    "//perflab/runner:executor_inproc",  # buildcleaner: keep
+    "//perflab/runner:loader",  # buildcleaner: keep
+    "//perflab/runner:sharding",  # buildcleaner: keep
+]
 
 # v5e benchmark smoke test: runs every presubmit-scope case once. The
 # benchmark-smoke tag wires it into presubmit, where it blocks CL submission.
 torch_tpu_py_test(
     name = "torchax_benchmark_test",
     timeout = "long",
-    srcs = ["torchax_benchmark_test.py"],
-    args = [
+    srcs = ["//perflab:run.py"],
+    args = _TORCHAX_BENCHMARK_ARGS + [
         "--run_scope=presubmit",
         # Deliberate, although it is the default: each case must keep running
         # in its own process to guard multi-process setup (b/552911303).
@@ -91,6 +74,7 @@ torch_tpu_py_test(
     env = {
         "BENCHMARK_PLATFORM": "v5e_1x1",
     },
+    main = "//perflab:run.py",
     nolocal = "user requested to run this manually",
     notest_oss = True,  # requires huggingface configs from internal infra  # NOTEST_OSS_OK=benchmarks run nightly
     shard_count = 4,
@@ -101,37 +85,14 @@ torch_tpu_py_test(
         "requires-net:external",
         "requires-tpu-v5lite",
     ],
-    deps = [
-        ":torchax_device_ops",
-        ":torchax_step",
-        "//perflab:base_test",
-        "//perflab:cases",
-        "//perflab:common",
-        "//perflab:compile",
-        "//perflab:context",
-        "//perflab:device_ops",
-        "//perflab:discovery",
-        "//perflab:mode",
-        "//perflab:registry",
-        "//perflab:step_lib",
-        "//perflab:target",
-        "//perflab:workload",
-        "//perflab/models",
-        "//shims/absl_py/testing:absltest",
-        "//shims/absl_py/testing:parameterized",
-        "//src/torch_tpu",
-        "//src/torch_tpu/_internal/distributed:multiprocessing",
-        "//tests:module_registry",
-        "@pypi//jax",
-        "@pypi//torchax",
-    ],
+    deps = _TORCHAX_BENCHMARK_DEPS,
 )
 
 torch_tpu_py_test(
     name = "dev_benchmarks",
     timeout = "long",
-    srcs = ["torchax_benchmark_test.py"],
-    args = [
+    srcs = ["//perflab:run.py"],
+    args = _TORCHAX_BENCHMARK_ARGS + [
         "--run_scope=full",
         "--min_warmup_steps=3",
         "--max_warmup_steps=10",
@@ -143,7 +104,7 @@ torch_tpu_py_test(
     env = {
         "BENCHMARK_PLATFORM": "v7_1x1x1",
     },
-    main = "torchax_benchmark_test.py",
+    main = "//perflab:run.py",
     nolocal = "user requested to run this manually",
     # Cannot run in OSS either: needs HuggingFace configs from internal infra.
     notap = "Development benchmark target; run manually on demand.",
@@ -155,30 +116,7 @@ torch_tpu_py_test(
         "requires-net:external",
         "requires-tpu-v7x",
     ],
-    deps = [
-        ":torchax_device_ops",
-        ":torchax_step",
-        "//perflab:base_test",
-        "//perflab:cases",
-        "//perflab:common",
-        "//perflab:compile",
-        "//perflab:context",
-        "//perflab:device_ops",
-        "//perflab:discovery",
-        "//perflab:mode",
-        "//perflab:registry",
-        "//perflab:step_lib",
-        "//perflab:target",
-        "//perflab:workload",
-        "//perflab/models",
-        "//shims/absl_py/testing:absltest",
-        "//shims/absl_py/testing:parameterized",
-        "//src/torch_tpu",
-        "//src/torch_tpu/_internal/distributed:multiprocessing",
-        "//tests:module_registry",
-        "@pypi//jax",
-        "@pypi//torchax",
-    ],
+    deps = _TORCHAX_BENCHMARK_DEPS,
 )
 
 pkg_binary_with_runfiles(

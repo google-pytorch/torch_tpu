@@ -22,10 +22,10 @@ from unittest import mock
 from absl.testing import absltest
 import torch
 from torch import nn
-from perflab import context as context_lib
 from perflab import model_helpers
-from perflab import target as target_lib
-from perflab import workload as workload_lib
+from perflab.core import context as context_lib
+from perflab.core import target as target_lib
+from perflab.core import workload as workload_lib
 from perflab.gen_utils import load_model
 from tests import seed_test_utils
 

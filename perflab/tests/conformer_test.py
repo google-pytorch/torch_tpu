@@ -18,11 +18,11 @@ from unittest import mock
 
 from absl.testing import absltest
 import torch
-from perflab import context as context_lib
-from perflab import mode as mode_lib
-from perflab import registry as registry_lib
-from perflab import target as target_lib
+from perflab.core import context as context_lib
+from perflab.core import registry as registry_lib
+from perflab.core import target as target_lib
 from perflab.models import conformer
+from perflab.symbolic import fake_mode
 from tests import seed_test_utils
 
 
@@ -49,7 +49,7 @@ class ConformerTest(seed_test_utils.RepeatableTest):
     self.assertTrue(torch.equal(explicit, expected_explicit))
 
   def test_conformer_forward_and_training_in_fake_tensor_mode(self):
-    spec = registry_lib.REGISTRY["conformer_forward"]
+    spec = conformer.conformer_forward
     presubmit_ctx = registry_lib.resolve_context(
         spec,
         context_lib.Context(
@@ -64,31 +64,30 @@ class ConformerTest(seed_test_utils.RepeatableTest):
             run_scope=context_lib.RunScope.FULL,
         ),
     )
-    with mode_lib.fake_tensor_context():
+    with fake_mode.fake_tensor_context():
       with mock.patch.object(
           torch, "randint", wraps=torch.randint
       ) as mock_randint:
-        model, (inputs, padding_mask), kwargs = conformer.conformer_forward(
-            presubmit_ctx
-        )
+        fwd = conformer.conformer_forward.factory(presubmit_ctx)
+        inputs, padding_mask = fwd.args
         mock_randint.assert_called_once_with(1, 33, (2,))
       self.assertEqual(tuple(inputs.shape), (2, 32, 512))
       self.assertEqual(tuple(padding_mask.shape), (2, 32))
       self.assertEqual(padding_mask.dtype, torch.bool)
-      out = model(inputs, padding_mask, **kwargs)
+      out = fwd.model(inputs, padding_mask, **fwd.kwargs)
       self.assertEqual(tuple(out.shape), (2, 32, 512))
 
-      train_model, train_args, train_kwargs, opt = conformer.conformer_training(
-          presubmit_ctx
-      )
-      train_out = train_model(*train_args, **train_kwargs)
+      train_inputs = conformer.conformer_training.factory(presubmit_ctx)
+      opt = torch.optim.AdamW(train_inputs.model.parameters(), lr=1e-4)
+      train_out = train_inputs.model(*train_inputs.args, **train_inputs.kwargs)
       train_out.sum().backward()
       opt.step()
 
       with mock.patch.object(
           torch, "randint", wraps=torch.randint
       ) as mock_randint:
-        _, (full_inputs, full_mask), _ = conformer.conformer_forward(full_ctx)
+        full_fwd = conformer.conformer_forward.factory(full_ctx)
+        full_inputs, full_mask = full_fwd.args
         mock_randint.assert_called_once_with(1, 151, (32,))
       self.assertEqual(tuple(full_inputs.shape), (32, 150, 512))
       self.assertEqual(tuple(full_mask.shape), (32, 150))

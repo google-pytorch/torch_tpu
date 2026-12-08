@@ -25,7 +25,7 @@ import re
 from typing import Any
 
 import torch
-from perflab import context as context_lib
+from perflab.core import context as context_lib
 from perflab.gen_utils import load_model
 
 # Called as `model_load_fn(ctx, model_id, is_training)`; builds the inputs at the

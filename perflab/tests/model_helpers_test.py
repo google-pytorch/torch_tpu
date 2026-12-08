@@ -14,59 +14,92 @@
 
 """Tests for perflab/model_helpers.py."""
 
-import os
+import sys
+import types
 from unittest import mock
 
 from absl.testing import absltest
-from absl.testing import flagsaver
 import torch
-from perflab import context as context_lib
 from perflab import model_helpers
-from perflab import target as target_lib
+from perflab.core import context as context_lib
+from perflab.core import target as target_lib
 from tests import seed_test_utils
 
 
-def _context(run_scope: context_lib.RunScope) -> context_lib.Context:
+def _context(
+    run_scope: context_lib.RunScope, *, fake_tensor_smoke: bool = False
+) -> context_lib.Context:
   return context_lib.Context(
       target=target_lib.make_target(target_lib.Platform.CPU),
       run_scope=run_scope,
+      fake_tensor_smoke=fake_tensor_smoke,
   )
 
 
 class IsPresubmitSmokeTest(seed_test_utils.RepeatableTest):
 
-  def setUp(self):
-    super().setUp()
-    # `--fake_tensor_mode` is only valid on CPU.
-    self.enter_context(
-        mock.patch.dict(os.environ, {target_lib.PLATFORM_ENV_VAR: "cpu"})
+  def test_presubmit_with_fake_tensor_smoke(self):
+    self.assertTrue(
+        model_helpers.is_presubmit_smoke(
+            _context(context_lib.RunScope.PRESUBMIT, fake_tensor_smoke=True)
+        )
     )
 
-  def test_presubmit_with_fake_tensor_mode(self):
-    with flagsaver.flagsaver(fake_tensor_mode=True):
-      self.assertTrue(
-          model_helpers.is_presubmit_smoke(
-              _context(context_lib.RunScope.PRESUBMIT)
-          )
-      )
-
-  def test_presubmit_without_fake_tensor_mode(self):
-    with flagsaver.flagsaver(fake_tensor_mode=False):
-      self.assertFalse(
-          model_helpers.is_presubmit_smoke(
-              _context(context_lib.RunScope.PRESUBMIT)
-          )
-      )
+  def test_presubmit_without_fake_tensor_smoke(self):
+    self.assertFalse(
+        model_helpers.is_presubmit_smoke(
+            _context(context_lib.RunScope.PRESUBMIT, fake_tensor_smoke=False)
+        )
+    )
 
   def test_full_scope(self):
-    for fake_tensor_mode in (False, True):
-      with self.subTest(fake_tensor_mode=fake_tensor_mode):
-        with flagsaver.flagsaver(fake_tensor_mode=fake_tensor_mode):
-          self.assertFalse(
-              model_helpers.is_presubmit_smoke(
-                  _context(context_lib.RunScope.FULL)
-              )
-          )
+    for fake_tensor_smoke in (False, True):
+      with self.subTest(fake_tensor_smoke=fake_tensor_smoke):
+        self.assertFalse(
+            model_helpers.is_presubmit_smoke(
+                _context(
+                    context_lib.RunScope.FULL,
+                    fake_tensor_smoke=fake_tensor_smoke,
+                )
+            )
+        )
+
+
+class GetModuleRegistryCacheTest(seed_test_utils.RepeatableTest):
+
+  def setUp(self):
+    super().setUp()
+    model_helpers.get_module_registry.cache_clear()
+    self.addCleanup(model_helpers.get_module_registry.cache_clear)
+
+  def test_cache_is_isolated_by_use_weights_cache(self):
+    created = []
+
+    class _FakeModuleRegistry:
+
+      def __init__(self, base_path: str | None = None):
+        self.base_path = base_path
+        created.append(self)
+
+    fake_mod = types.ModuleType("torch_tpu.tests.module_registry")
+    setattr(fake_mod, "ModuleRegistry", _FakeModuleRegistry)
+    with mock.patch.dict(
+        sys.modules, {"torch_tpu.tests.module_registry": fake_mod}
+    ):
+      cached_reg = model_helpers.get_module_registry(use_weights_cache=True)
+      uncached_reg = model_helpers.get_module_registry(use_weights_cache=False)
+      self.assertIs(
+          model_helpers.get_module_registry(use_weights_cache=True), cached_reg
+      )
+      self.assertIs(
+          model_helpers.get_module_registry(use_weights_cache=False),
+          uncached_reg,
+      )
+
+    self.assertIsNot(cached_reg, uncached_reg)
+    self.assertLen(created, 2)
+    self.assertIsNone(getattr(cached_reg, "base_path"))
+    self.assertEqual(getattr(uncached_reg, "base_path"), "")
 
 
 class _FakeModuleSpec:

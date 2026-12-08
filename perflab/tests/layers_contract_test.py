@@ -26,23 +26,22 @@ smoke test (`torch_layer_benchmark_cpu_smoke_test`) builds and steps the layers.
 from collections.abc import Sequence
 import enum
 import re
-import types
 from unittest import mock
 
 from absl.testing import absltest
 import torch
 from torch.nn import attention
-from perflab import context as context_lib
-from perflab import discovery as discovery_lib
 from perflab import layers
-from perflab import mode as mode_lib
 from perflab import models
-from perflab import registry as registry_lib
-from perflab import step_lib
-from perflab import target as target_lib
+from perflab.core import context as context_lib
+from perflab.core import descriptors
+from perflab.core import mode as mode_lib
+from perflab.core import registry as registry_lib
+from perflab.core import target as target_lib
 from perflab.layer_utils import builders
 from perflab.layer_utils import configs
 from perflab.layer_utils import registration
+from perflab.runner import loader as loader_lib
 from tests import seed_test_utils
 
 # The cap on the exported test name of a layer benchmark case,
@@ -86,36 +85,21 @@ _SDPA_CUDA_BACKENDS = (
 )
 
 
-def _import_benchmarks(
-    package: types.ModuleType,
-) -> tuple[list[discovery_lib.ImportFailure], frozenset[str]]:
-  """Imports the benchmark modules of `package`, as the binaries do.
-
-  Args:
-    package: The package of benchmark modules to import.
-
-  Returns:
-    The import failures, and the names of the benchmarks that the import
-    registered.
-  """
-  before = set(registry_lib.REGISTRY)
-  failures = discovery_lib.import_submodules(package)
-  return failures, frozenset(set(registry_lib.REGISTRY) - before)
-
-
-_LAYER_IMPORT_FAILURES, _LAYER_NAMES = _import_benchmarks(layers)
+_LAYER_REGISTRY, _LAYER_IMPORT_FAILURES = loader_lib.load_registry(layers)
+_LAYER_NAMES = frozenset(_LAYER_REGISTRY)
 # Model import failures are ignored: some model modules may not import here,
 # as this target has no HuggingFace model config data, so the check that
 # models register no layer benchmark only covers the models that import.
-_, _MODEL_NAMES = _import_benchmarks(models)
+_MODEL_REGISTRY, _ = loader_lib.load_registry(models)
+_MODEL_NAMES = frozenset(_MODEL_REGISTRY)
 
 
 def _layer_specs() -> list[registry_lib.BenchmarkSpec]:
-  return [registry_lib.REGISTRY[name] for name in sorted(_LAYER_NAMES)]
+  return [_LAYER_REGISTRY[name] for name in sorted(_LAYER_NAMES)]
 
 
 def _step(spec: registry_lib.BenchmarkSpec) -> registration.Step:
-  if spec.stepper is step_lib.StepperType.TRAINING:
+  if isinstance(spec.step, descriptors.Training):
     return registration.Step.TRAIN
   return registration.Step.EVAL
 
@@ -160,9 +144,9 @@ class LayersContractTest(seed_test_utils.RepeatableTest):
   def test_layer_benchmark_names_derive_from_benchmark_step_and_micro(self):
     for spec in _layer_specs():
       with self.subTest(spec.name):
-        self.assertIn(
-            spec.stepper,
-            (step_lib.StepperType.TRAINING, step_lib.StepperType.FORWARD),
+        self.assertIsInstance(
+            spec.step,
+            (descriptors.Training, descriptors.Forward),
         )
         benchmark = _benchmark(spec)
         self.assertNotEmpty(benchmark)
@@ -235,7 +219,7 @@ class LinearLayersTest(seed_test_utils.RepeatableTest):
   def test_smoke_config_runs_in_every_run_mode(self):
     for step in ("train", "eval"):
       with self.subTest(step):
-        spec = registry_lib.REGISTRY[
+        spec = _LAYER_REGISTRY[
             f"layer_linear_{step}_{_LINEAR_SMOKE_MICROBENCHMARK}"
         ]
         self.assertEqual(spec.microbenchmark_name, _LINEAR_SMOKE_MICROBENCHMARK)
@@ -263,7 +247,7 @@ class LayerNormLayersTest(seed_test_utils.RepeatableTest):
   def test_smoke_config_runs_in_every_run_mode(self):
     for step in ("train", "eval"):
       with self.subTest(step):
-        spec = registry_lib.REGISTRY[
+        spec = _LAYER_REGISTRY[
             f"layer_layernorm_{step}_{_LAYERNORM_SMOKE_MICROBENCHMARK}"
         ]
         self.assertEqual(
@@ -285,7 +269,7 @@ def _sdpa_names(backends: Sequence[attention.SDPBackend]) -> set[str]:
       name
       for name in _names_with_prefix("layer_sdpa_")
       if any(
-          registry_lib.REGISTRY[name].microbenchmark_name.endswith(
+          _LAYER_REGISTRY[name].microbenchmark_name.endswith(
               f"_backend_{backend}"
           )
           for backend in backends
@@ -382,7 +366,7 @@ class SdpaLayersTest(seed_test_utils.RepeatableTest):
     for backend in _SDPA_TPU_BACKENDS + _SDPA_CUDA_BACKENDS:
       for step in ("train", "eval"):
         with self.subTest(backend=backend, step=step):
-          spec = registry_lib.REGISTRY[
+          spec = _LAYER_REGISTRY[
               _sdpa_name(step, _SDPA_SMOKE_MICROBENCHMARK, backend)
           ]
           self.assertEqual(
@@ -398,13 +382,13 @@ class SdpaLayersTest(seed_test_utils.RepeatableTest):
     self.assertLen(cuda_names, 30)
     for name in sorted(cuda_names):
       with self.subTest(name):
-        spec = registry_lib.REGISTRY[name]
+        spec = _LAYER_REGISTRY[name]
         self.assertIs(spec.presubmit, registry_lib.PresubmitPolicy.SKIP)
         self.assertTrue(spec.presubmit_reason)
     for name in sorted(_sdpa_names(_SDPA_TPU_BACKENDS)):
       with self.subTest(name):
         self.assertIs(
-            registry_lib.REGISTRY[name].presubmit,
+            _LAYER_REGISTRY[name].presubmit,
             registry_lib.PresubmitPolicy.CPU_SMOKE_ONLY,
         )
 
@@ -415,7 +399,7 @@ class SdpaLayersTest(seed_test_utils.RepeatableTest):
       unsupported: target_lib.Platform,
   ):
     for step in ("train", "eval"):
-      factory = registry_lib.REGISTRY[
+      factory = _LAYER_REGISTRY[
           _sdpa_name(step, _SDPA_SMOKE_MICROBENCHMARK, backend)
       ].factory
       for platform in (target_lib.Platform.CPU, supported, unsupported):
@@ -449,7 +433,7 @@ class SdpaLayersTest(seed_test_utils.RepeatableTest):
       self, backend: attention.SDPBackend, platform: target_lib.Platform
   ) -> attention.SDPBackend:
     """Returns the SDPA backend that the smoke spec of `backend` builds with."""
-    factory = registry_lib.REGISTRY[
+    factory = _LAYER_REGISTRY[
         _sdpa_name("train", _SDPA_SMOKE_MICROBENCHMARK, backend)
     ].factory
     with _stub_builder() as builder:

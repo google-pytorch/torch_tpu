@@ -16,12 +16,12 @@
 
 from typing import Any
 import torch
-from perflab import context as context_lib
 from perflab import model_helpers
-from perflab import registry as registry_lib
-from perflab import step_lib
-from perflab import torch_device_ops
-from perflab import workload as workload_lib
+from perflab.core import context as context_lib
+from perflab.core import descriptors
+from perflab.core import registry as registry_lib
+from perflab.core import workload as workload_lib
+from perflab.frameworks.torch import torch_device_ops
 
 
 def _load_hf_gpt(
@@ -62,14 +62,15 @@ def _load_hf_gpt(
       seq_len=seq_len,
       batch_size=batch_size,
       modify_config_hook=_modify_config_hook,
+      use_weights_cache=not ctx.fake_tensor_smoke,
   )
 
 
 # --- GPT-OSS-20B ---
 
 
-@registry_lib.register_benchmark(
-    stepper=step_lib.StepperType.FORWARD,
+@registry_lib.benchmark(
+    step=descriptors.Forward(),
     presubmit=registry_lib.PresubmitPolicy.CPU_SMOKE_ONLY,
     presubmit_reason=(
         "GPT-OSS 20B uses too much memory to run on TPUs with smaller memory."
@@ -98,11 +99,11 @@ def gpt_oss_20b_forward(ctx: context_lib.Context):
       batch_size=batch_size,
       num_layers=num_layers,
   )
-  return model, (), inputs
+  return descriptors.ModelInputs(model=model, kwargs=inputs)
 
 
-@registry_lib.register_benchmark(
-    stepper=step_lib.StepperType.TRAINING,
+@registry_lib.benchmark(
+    step=descriptors.Training(),
     presubmit=registry_lib.PresubmitPolicy.CPU_SMOKE_ONLY,
     presubmit_reason=(
         "GPT-OSS 20B training uses too much memory to run on TPUs with"
@@ -128,17 +129,11 @@ def gpt_oss_20b_4_layers_training(ctx: context_lib.Context):
       batch_size=batch_size,
       num_layers=4,
   )
-  opt = torch.optim.AdamW(
-      model.parameters(),
-      lr=1e-4,
-      capturable=True,
-      fused=True,
-  )
-  return model, (), inputs, opt
+  return descriptors.ModelInputs(model=model, kwargs=inputs)
 
 
-@registry_lib.register_benchmark(
-    stepper=step_lib.StepperType.DECODER_ONLY_DECODE,
+@registry_lib.benchmark(
+    step=descriptors.Decode(),
     presubmit=registry_lib.PresubmitPolicy.CPU_SMOKE_ONLY,
     presubmit_reason=(
         "GPT-OSS 20B uses too much memory to run on TPUs with smaller memory."
@@ -167,14 +162,14 @@ def gpt_oss_20b_decode(ctx: context_lib.Context):
       batch_size=batch_size,
       num_layers=num_layers,
   )
-  return model, (), inputs
+  return descriptors.ModelInputs(model=model, kwargs=inputs)
 
 
 # --- GPT-OSS-120B ---
 
 
-@registry_lib.register_benchmark(
-    stepper=step_lib.StepperType.FORWARD,
+@registry_lib.benchmark(
+    step=descriptors.Forward(),
     presubmit=registry_lib.PresubmitPolicy.CPU_SMOKE_ONLY,
     presubmit_reason=(
         "GPT-OSS 120B uses too much memory to run on TPUs with smaller memory."
@@ -199,11 +194,11 @@ def gpt_oss_120b_4_layers_forward(ctx: context_lib.Context):
       batch_size=batch_size,
       num_layers=4,
   )
-  return model, (), inputs
+  return descriptors.ModelInputs(model=model, kwargs=inputs)
 
 
-@registry_lib.register_benchmark(
-    stepper=step_lib.StepperType.TRAINING,
+@registry_lib.benchmark(
+    step=descriptors.Training(),
     presubmit=registry_lib.PresubmitPolicy.CPU_SMOKE_ONLY,
     presubmit_reason=(
         "GPT-OSS 120B training uses too much memory to run on TPUs with"
@@ -232,17 +227,11 @@ def gpt_oss_120b_2_layers_training(ctx: context_lib.Context):
       hidden_size=1440,
       intermediate_size=1440,
   )
-  opt = torch.optim.AdamW(
-      model.parameters(),
-      lr=1e-4,
-      capturable=True,
-      fused=True,
-  )
-  return model, (), inputs, opt
+  return descriptors.ModelInputs(model=model, kwargs=inputs)
 
 
-@registry_lib.register_benchmark(
-    stepper=step_lib.StepperType.DECODER_ONLY_DECODE,
+@registry_lib.benchmark(
+    step=descriptors.Decode(),
     presubmit=registry_lib.PresubmitPolicy.CPU_SMOKE_ONLY,
     presubmit_reason=(
         "GPT-OSS 120B uses too much memory to run on TPUs with smaller memory."
@@ -267,4 +256,4 @@ def gpt_oss_120b_4_layers_decode(ctx: context_lib.Context):
       batch_size=batch_size,
       num_layers=4,
   )
-  return model, (), inputs
+  return descriptors.ModelInputs(model=model, kwargs=inputs)

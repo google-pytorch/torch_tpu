@@ -36,7 +36,7 @@ torch_tpu_py_library(
     data = ["models.csv"],
     deps = [
         ":load_model",
-        "//perflab:context",
+        "//perflab/core:context",
         "//shims/torch:pytorch",
     ],
 )
@@ -45,9 +45,9 @@ torch_tpu_py_library(
     name = "load_model",
     srcs = ["load_model.py"],
     deps = [
-        "//perflab:context",
         "//perflab:model_helpers",
-        "//perflab:torch_device_ops",
+        "//perflab/core:context",
+        "//perflab/frameworks/torch:torch_device_ops",
         "//shims/torch:pytorch",
     ],
 )
@@ -71,10 +71,10 @@ torch_tpu_py_test(
     srcs = ["load_model_test.py"],
     deps = [
         ":load_model",
-        "//perflab:context",
         "//perflab:model_helpers",
-        "//perflab:target",
-        "//perflab:workload",
+        "//perflab/core:context",
+        "//perflab/core:target",
+        "//perflab/core:workload",
         "//shims/absl_py/testing:absltest",
         "//shims/torch:pytorch",
         "//src/torch_tpu",

@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Tests for TorchAX optimizer mapping."""
+"""Tests for TorchAX optimizer construction from descriptors."""
 
 from absl.testing import absltest
 from absl.testing import parameterized
@@ -21,32 +21,28 @@ import numpy as np
 import optax
 import torch
 from torch import nn
-from perflab.torchax import optimizer
+from perflab.core import descriptors
+from perflab.frameworks.torchax import optimizer
 from tests import seed_test_utils
 
 _NUM_STEPS = 3
 
 
 def _run_torch_and_optax(
-    torch_optimizer_cls: type[torch.optim.Optimizer],
+    desc: descriptors.AdamW,
     grads: list[np.ndarray],
     init_param: np.ndarray,
-    **optimizer_kwargs,
 ) -> tuple[np.ndarray, np.ndarray]:
-  """Applies the same gradients with torch and the converted optax optimizer.
-
-  Args:
-    torch_optimizer_cls: The torch optimizer class to convert.
-    grads: The gradient to apply at each step.
-    init_param: The initial parameter value.
-    **optimizer_kwargs: Hyperparameters for the torch optimizer.
-
-  Returns:
-    The final (torch, optax) parameter values.
-  """
+  """Applies the same gradients with torch AdamW and the optax optimizer."""
   param = nn.Parameter(torch.tensor(init_param))
-  torch_opt = torch_optimizer_cls([param], **optimizer_kwargs)
-  optax_opt = optimizer.get_optax_optimizer(torch_opt)
+  torch_opt = torch.optim.AdamW(
+      [param],
+      lr=desc.lr,
+      betas=desc.betas,
+      eps=desc.eps,
+      weight_decay=desc.weight_decay,
+  )
+  optax_opt = optimizer.get_optax_optimizer(desc)
 
   jax_param = jnp.asarray(init_param)
   opt_state = optax_opt.init(jax_param)
@@ -66,24 +62,23 @@ class OptimizerTest(seed_test_utils.RepeatableTest):
 
   @parameterized.named_parameters(
       dict(
-          testcase_name="adam",
-          torch_optimizer_cls=torch.optim.Adam,
-          optimizer_kwargs=dict(lr=0.05, betas=(0.8, 0.95), eps=1e-3),
+          testcase_name="adamw_zero_weight_decay",
+          desc=descriptors.AdamW(
+              lr=0.05, betas=(0.8, 0.95), eps=1e-3, weight_decay=0.0
+          ),
       ),
       dict(
           testcase_name="adamw",
-          torch_optimizer_cls=torch.optim.AdamW,
-          optimizer_kwargs=dict(
+          desc=descriptors.AdamW(
               lr=0.05, betas=(0.85, 0.98), eps=1e-3, weight_decay=0.2
           ),
       ),
       dict(
           testcase_name="adamw_default_weight_decay",
-          torch_optimizer_cls=torch.optim.AdamW,
-          optimizer_kwargs=dict(lr=0.05),
+          desc=descriptors.AdamW(lr=0.05),
       ),
   )
-  def test_optax_steps_match_torch(self, torch_optimizer_cls, optimizer_kwargs):
+  def test_optax_steps_match_torch(self, desc: descriptors.AdamW):
     rng = np.random.default_rng(0)
     init_param = rng.standard_normal((4, 3)).astype(np.float32)
     grads = [
@@ -91,9 +86,7 @@ class OptimizerTest(seed_test_utils.RepeatableTest):
         for _ in range(_NUM_STEPS)
     ]
 
-    torch_param, optax_param = _run_torch_and_optax(
-        torch_optimizer_cls, grads, init_param, **optimizer_kwargs
-    )
+    torch_param, optax_param = _run_torch_and_optax(desc, grads, init_param)
 
     # The step must actually move the parameters for the comparison to be
     # meaningful.
@@ -101,12 +94,10 @@ class OptimizerTest(seed_test_utils.RepeatableTest):
     np.testing.assert_allclose(optax_param, torch_param, rtol=1e-5, atol=1e-6)
 
   def test_get_optax_optimizer_unsupported_raises(self):
-    model = nn.Linear(2, 2)
-    torch_sgd = torch.optim.SGD(model.parameters(), lr=0.01)
     with self.assertRaisesRegex(  # ASSERT_RAISES_OK=benchmark
-        ValueError, "Unsupported torch optimizer class: SGD"
+        TypeError, "Unsupported optimizer descriptor: object"
     ):
-      optimizer.get_optax_optimizer(torch_sgd)
+      optimizer.get_optax_optimizer(object())  # pytype: disable=wrong-arg-types
 
 
 if __name__ == "__main__":

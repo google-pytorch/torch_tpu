@@ -28,10 +28,10 @@ directly, which real models hide behind long device steps.
 """
 
 import torch
-from perflab import context as context_lib
-from perflab import registry as registry_lib
-from perflab import step_lib
-from perflab import torch_device_ops
+from perflab.core import context as context_lib
+from perflab.core import descriptors
+from perflab.core import registry as registry_lib
+from perflab.frameworks.torch import torch_device_ops
 
 # Small enough that device time is negligible, large enough to be a realistic
 # (non-scalar) buffer.
@@ -81,7 +81,7 @@ def _make_forward_factory(num_outputs: int) -> registry_lib.Factory:
         dtype=torch_device_ops.get_torch_dtype(ctx.dtype),
         device=ctx.device_kind.value,
     ).eval()
-    return model, (_make_input(ctx),), {}
+    return descriptors.ModelInputs(model=model, args=(_make_input(ctx),))
 
   return factory
 
@@ -95,13 +95,7 @@ def _make_training_factory(num_params: int) -> registry_lib.Factory:
         dtype=torch_device_ops.get_torch_dtype(ctx.dtype),
         device=ctx.device_kind.value,
     ).train()
-    opt = torch.optim.AdamW(
-        model.parameters(),
-        lr=1e-4,
-        capturable=True,
-        fused=True,
-    )
-    return model, (_make_input(ctx),), {}, opt
+    return descriptors.ModelInputs(model=model, args=(_make_input(ctx),))
 
   return factory
 
@@ -118,27 +112,33 @@ def _presubmit_policy(
   )
 
 
-def _register_synthetic_benchmarks() -> None:
+def _build_synthetic_benchmarks() -> tuple[registry_lib.BenchmarkSpec, ...]:
+  specs: list[registry_lib.BenchmarkSpec] = []
   for n in _NUM_OUTPUTS_SWEEP:
     presubmit, presubmit_reason = _presubmit_policy(n)
-    registry_lib.add_benchmark(
-        factory=_make_forward_factory(n),
-        stepper=step_lib.StepperType.FORWARD,
-        name=f"synthetic_{n}_outputs_forward",
-        presubmit=presubmit,
-        presubmit_reason=presubmit_reason,
-        # Measures host overhead; has no batch.
-        workload=None,
+    specs.append(
+        registry_lib.make_spec(
+            factory=_make_forward_factory(n),
+            step=descriptors.Forward(),
+            name=f"synthetic_{n}_outputs_forward",
+            presubmit=presubmit,
+            presubmit_reason=presubmit_reason,
+            # Measures host overhead; has no batch.
+            workload=None,
+        )
     )
-    registry_lib.add_benchmark(
-        factory=_make_training_factory(n),
-        stepper=step_lib.StepperType.TRAINING,
-        name=f"synthetic_{n}_params_training",
-        presubmit=presubmit,
-        presubmit_reason=presubmit_reason,
-        # Measures host overhead; has no batch.
-        workload=None,
+    specs.append(
+        registry_lib.make_spec(
+            factory=_make_training_factory(n),
+            step=descriptors.Training(),
+            name=f"synthetic_{n}_params_training",
+            presubmit=presubmit,
+            presubmit_reason=presubmit_reason,
+            # Measures host overhead; has no batch.
+            workload=None,
+        )
     )
+  return tuple(specs)
 
 
-_register_synthetic_benchmarks()
+SPECS: tuple[registry_lib.BenchmarkSpec, ...] = _build_synthetic_benchmarks()

@@ -20,9 +20,9 @@ import torch
 import torch.multiprocessing as mp
 from torch_tpu._internal.utils import test_utils
 from torch_tpu._internal.distributed import multiprocessing
-from perflab import context as context_lib
-from perflab import registry as registry_lib
-from perflab import target as target_lib
+from perflab.core import context as context_lib
+from perflab.core import registry as registry_lib
+from perflab.core import target as target_lib
 from perflab.distributed_models import synthetic
 from tests import seed_test_utils
 from tests.distributed import distributed_utils
@@ -93,25 +93,24 @@ def _ctx(
   )
 
 
+_SPECS = registry_lib.Registry.from_specs(synthetic.SPECS)
+
+
 class DistributedSyntheticBenchmarkTest(
     seed_test_utils.MultiProcessRepeatableTest
 ):
 
   def test_registers_all_benchmarks(self):
     for n in (16, 256, 1024):
-      self.assertIn(
-          f"synthetic_replicated_{n}_outputs_forward", registry_lib.REGISTRY
-      )
-      self.assertIn(
-          f"synthetic_fsdp_{n}_params_training", registry_lib.REGISTRY
-      )
+      self.assertIn(f"synthetic_replicated_{n}_outputs_forward", _SPECS)
+      self.assertIn(f"synthetic_fsdp_{n}_params_training", _SPECS)
 
   @parameterized.parameters(
       "synthetic_replicated_16_outputs_forward",
       "synthetic_fsdp_16_params_training",
   )
   def test_rejects_unsupported_platforms(self, name):
-    factory = registry_lib.REGISTRY[name].factory
+    factory = _SPECS[name].factory
     for platform in (
         target_lib.Platform.V7_1X1X1,
         target_lib.Platform.V7_2X2X2,
@@ -129,7 +128,7 @@ class DistributedSyntheticBenchmarkTest(
       "synthetic_fsdp_1024_params_training",
   )
   def test_presubmit_skips_large_sweeps(self, name):
-    spec = registry_lib.REGISTRY[name]
+    spec = _SPECS[name]
     self.assertIs(spec.presubmit, registry_lib.PresubmitPolicy.SKIP)
     self.assertIn("only run in the full scope", spec.presubmit_reason)
 
@@ -142,7 +141,7 @@ class DistributedSyntheticBenchmarkTest(
       ("synthetic_fsdp_1024_params_training", context_lib.RunScope.FULL),
   )
   def test_requires_initialized_process_group(self, name, run_scope):
-    factory = registry_lib.REGISTRY[name].factory
+    factory = _SPECS[name].factory
     with self.assertRaisesRegex(
         target_lib.UnsupportedBenchmark, "initialized torch.distributed"
     ):

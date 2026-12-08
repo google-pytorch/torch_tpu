@@ -19,7 +19,7 @@ import collections
 from absl.testing import absltest
 import torch
 import torch.nn as nn
-from perflab import loss as loss_lib
+from perflab.frameworks.torch import loss as loss_lib
 from tests import seed_test_utils
 
 

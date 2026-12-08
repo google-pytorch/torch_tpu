@@ -21,8 +21,8 @@ from torch import nn
 import torch.multiprocessing as mp
 from torch_tpu._internal.utils import test_utils
 from torch_tpu._internal.distributed import multiprocessing
-from perflab import context as context_lib
-from perflab import target as target_lib
+from perflab.core import context as context_lib
+from perflab.core import target as target_lib
 from perflab.distributed_models import qwen3_8
 from perflab.model_utils import torchtitan_batching
 from perflab.model_utils import torchtitan_qwen3_5
@@ -114,7 +114,7 @@ class DistributedQwen38BenchmarkTest(
       with self.assertRaisesRegex(
           target_lib.UnsupportedBenchmark, "not supported on platform"
       ):
-        qwen3_8.qwen3_8_27b_4_layers_simple_fsdp_training(ctx)
+        qwen3_8.qwen3_8_27b_4_layers_simple_fsdp_training.factory(ctx)
 
   def test_requires_initialized_process_group(self):
     ctx = context_lib.Context(
@@ -124,7 +124,7 @@ class DistributedQwen38BenchmarkTest(
     with self.assertRaisesRegex(
         target_lib.UnsupportedBenchmark, "initialized torch.distributed"
     ):
-      qwen3_8.qwen3_8_27b_4_layers_simple_fsdp_training(ctx)
+      qwen3_8.qwen3_8_27b_4_layers_simple_fsdp_training.factory(ctx)
 
   def test_cross_entropy_loss(self):
     logits = torch.randn(5, 7, dtype=torch.bfloat16)

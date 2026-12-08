@@ -24,10 +24,10 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 import torch
-from perflab import export as export_lib
-from perflab import registry as registry_lib
-from perflab import step_lib
-from perflab import target as target_lib
+from perflab.core import descriptors
+from perflab.core import device_ops as device_ops_lib
+from perflab.core import registry as registry_lib
+from perflab.core import target as target_lib
 
 from tsl.profiler.protobuf import xplane_pb2
 
@@ -63,25 +63,24 @@ class FakeClock:
 
 
 class CountingStep:
-  """A fake `Stepper` whose n-th step returns "out-n".
+  """A fake `Step` whose n-th step returns "out-n".
 
   Attributes:
-    calls: Number of times the step function has run.
-    raise_at: If set, the step raises RuntimeError on this call number.
+    calls: Number of times `run()` has executed.
+    raise_at: If set, `run()` raises RuntimeError on this call number.
     clock: Optional FakeClock to advance while stepping.
     step_seconds: Duration of every call, or of each call in order, in which
       case calls beyond the end of the sequence take as long as its last entry,
       so a step can settle at a steady time.
-    init_seconds: Duration of `pre_warmup_init`.
-    compile_seconds: Duration of the first `get_step_fn` call, as the
-      single-trace training stepper traces and compiles in `get_step_fn()`.
-    pre_warmup_init_calls: Number of `pre_warmup_init` calls.
-    post_warmup_hook_calls: Number of `post_warmup_hook` calls.
+    init_seconds: Duration of `prepare()`.
+    compile_seconds: Duration of the first `materialize()` call.
+    prepare_calls: Number of `prepare()` calls.
+    reset_calls: Number of `reset()` calls.
   """
 
   # Most tests count the steps that run, so they run no pipelined steps; tests
   # of the pipelined steps use a subclass that supports them.
-  supports_pipelined_steps = False
+  supports_pipelining = False
 
   def __init__(
       self,
@@ -97,14 +96,22 @@ class CountingStep:
     self.step_seconds = step_seconds
     self.init_seconds = init_seconds
     self.compile_seconds = compile_seconds
-    self.pre_warmup_init_calls = 0
-    self.post_warmup_hook_calls = 0
+    self.prepare_calls = 0
+    self.reset_calls = 0
 
   def _advance(self, seconds: float) -> None:
     if self.clock is not None:
       self.clock.advance(seconds)
 
-  def __call__(self):
+  def prepare(self) -> None:
+    self.prepare_calls += 1
+    self._advance(self.init_seconds)
+
+  def materialize(self) -> None:
+    self._advance(self.compile_seconds)
+    self.compile_seconds = 0.0
+
+  def run(self) -> Any:
     self.calls += 1
     if isinstance(self.step_seconds, (int, float)):
       self._advance(self.step_seconds)
@@ -115,27 +122,12 @@ class CountingStep:
       raise RuntimeError("failure")
     return f"out-{self.calls}"
 
-  def get_step_fn(self):
-    self._advance(self.compile_seconds)
-    self.compile_seconds = 0.0
-    return self
-
-  def compile(self, **kwargs):
-    pass
-
-  def pre_warmup_init(self):
-    self.pre_warmup_init_calls += 1
-    self._advance(self.init_seconds)
-
-  def post_warmup_hook(self):
-    self.post_warmup_hook_calls += 1
+  def reset(self) -> None:
+    self.reset_calls += 1
 
 
-class RecordingOps:
-  """A fake `DeviceOps` that records events and simulates failures.
-
-  It does not support event-based device time, so `measure_step_device_time`
-  runs the step like a timed step and returns -1.0.
+class RecordingBackend:
+  """Stateful fake implementing `Sync`, `Coordinator`, `Memory`, and `CompileCounter`.
 
   Attributes:
     events: "await" / "check" / "reset" in the order they happened.
@@ -144,88 +136,94 @@ class RecordingOps:
     fail_check_on_calls: `check_result` call numbers that raise RuntimeError,
       like a failed asynchronous execution.
     reset_count: Number of peak-memory resets.
-    peak_mb: Value reported by `peak_memory_mb`.
+    peak_mb_value: Value reported by `peak_mb`.
+    allocated_mb_value: Value reported by `allocated_mb`.
     recompile_on_calls: `await_result` call numbers that count as a recompile.
-    session_id_lookups: Number of device-time lookups by xprof session id.
-    released: Number of `release_cached_memory` calls.
+    released: Number of `release_cached` calls.
     launched: Number of `launch_result` calls. The outputs are not kept, so that
       tests can count the live outputs.
+    host_barriers: Number of `host_barrier` calls.
   """
+
+  can_reset_peak = True
 
   def __init__(
       self,
-      peak_mb=None,
-      recompile_on_calls=None,
-      fail_check_on_calls=None,
-      allocated_mb=None,
+      peak_mb: float | None = None,
+      recompile_on_calls: set[int] | None = None,
+      fail_check_on_calls: set[int] | None = None,
+      allocated_mb: float | None = None,
   ):
-    self.events = []
-    self.awaited = []
-    self.checked = []
+    self.events: list[str] = []
+    self.awaited: list[Any] = []
+    self.checked: list[Any] = []
     self.fail_check_on_calls = fail_check_on_calls or set()
     self.reset_count = 0
-    self.peak_mb = peak_mb
-    self.allocated_mb = allocated_mb
+    self.peak_mb_value = peak_mb
+    self.allocated_mb_value = allocated_mb
     self.recompile_on_calls = recompile_on_calls or set()
     self.calls = 0
-    self.session_id_lookups = 0
     self.released = 0
     self.launched = 0
     self.host_barriers = 0
     self._recompiles = 0
 
-  def await_result(self, out):
+  def await_result(self, out: Any) -> None:
     self.events.append("await")
     self.awaited.append(out)
     self.calls += 1
     if self.calls in self.recompile_on_calls:
       self._recompiles += 1
 
-  def launch_result(self, out):
+  def launch_result(self, out: Any) -> None:
     del out
     self.launched += 1
 
-  def check_result(self, out):
+  def check_result(self, out: Any) -> None:
     self.events.append("check")
     self.checked.append(out)
     if len(self.checked) in self.fail_check_on_calls:
       raise RuntimeError(f"execution failed for {out}")
 
-  def reset_peak_memory(self):
+  def is_out_of_memory(self, exc: BaseException) -> bool:
+    return device_ops_lib.is_out_of_memory_message(exc)
+
+  def reset_peak(self) -> None:
     self.events.append("reset")
     self.reset_count += 1
 
-  def release_cached_memory(self):
+  def release_cached(self) -> None:
     self.released += 1
 
-  def agree_on_step_count(self, steps):
-    return steps
+  def all_max(self, value: int) -> int:
+    return value
 
   def host_barrier(self) -> None:
     self.host_barriers += 1
 
-  def peak_memory_mb(self):
-    return self.peak_mb
+  def peak_mb(self) -> float | None:
+    return self.peak_mb_value
 
-  def allocated_memory_mb(self):
-    return self.allocated_mb
+  def allocated_mb(self) -> float | None:
+    return self.allocated_mb_value
 
-  def get_device_time(self, session_id=None, expected_steps=None):
-    del session_id, expected_steps
-    self.session_id_lookups += 1
-    return -1.0
-
-  def supports_event_device_time(self) -> bool:
-    return False
-
-  def measure_step_device_time(self, step_fn):
-    out = step_fn()
-    self.await_result(out)
-    self.check_result(out)
-    return -1.0
-
-  def compile_count(self):
+  def count(self) -> int:
     return self._recompiles
+
+  def to_backend(
+      self,
+      *,
+      tracer: device_ops_lib.Tracer | None = None,
+      device_time: device_ops_lib.DeviceTimeProbe | None = None,
+  ) -> device_ops_lib.Backend:
+    return device_ops_lib.Backend(
+        sync=self,
+        coordinator=self,
+        memory=self,
+        compile_counter=self,
+        tracer=tracer,
+        device_time=device_time,
+    )
 
 
 class FakeXprofSession:
@@ -356,20 +354,6 @@ def make_xspace(
   return xspace
 
 
-class RecordingExporter:
-  """Stands in for `export.export`, the MLCompass upload boundary.
-
-  Attributes:
-    exported: Every `BenchmarkData` that would have been uploaded, in order.
-  """
-
-  def __init__(self):
-    self.exported: list[export_lib.BenchmarkData] = []
-
-  def __call__(self, data: export_lib.BenchmarkData) -> None:
-    self.exported.append(data)
-
-
 def tiny_spec(
     name: str = "tiny_linear", **overrides: Any
 ) -> registry_lib.BenchmarkSpec:
@@ -385,12 +369,14 @@ def tiny_spec(
 
   def factory(ctx):
     del ctx  # The tiny model always runs on the CPU.
-    return torch.nn.Linear(4, 4), (torch.randn(2, 4),), {}
+    return descriptors.ModelInputs(
+        model=torch.nn.Linear(4, 4), args=(torch.randn(2, 4),)
+    )
 
   fields = dict(
       name=name,
       factory=factory,
-      stepper=step_lib.StepperType.FORWARD,
+      step=descriptors.Forward(),
       dtype=target_lib.DType.FP32,
       presubmit=registry_lib.PresubmitPolicy.RUN,
   )

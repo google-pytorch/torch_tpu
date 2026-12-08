@@ -18,7 +18,7 @@ import dataclasses
 
 from absl.testing import absltest
 from absl.testing import parameterized
-from perflab import target as target_lib
+from perflab.core import target as target_lib
 from tests import seed_test_utils
 
 

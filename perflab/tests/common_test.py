@@ -19,7 +19,7 @@ from unittest import mock
 from absl.testing import absltest
 import torch
 import torch.nn as nn
-from perflab import common
+from perflab.core import common
 from tests import seed_test_utils
 
 

@@ -17,12 +17,12 @@
 from typing import Any
 
 import torch
-from perflab import context as context_lib
 from perflab import model_helpers
-from perflab import registry as registry_lib
-from perflab import step_lib
-from perflab import torch_device_ops
-from perflab import workload as workload_lib
+from perflab.core import context as context_lib
+from perflab.core import descriptors
+from perflab.core import registry as registry_lib
+from perflab.core import workload as workload_lib
+from perflab.frameworks.torch import torch_device_ops
 
 
 def _load_hf_vision_model(
@@ -58,6 +58,7 @@ def _load_hf_vision_model(
       batch_size=batch_size,
       modify_config_hook=_modify_config_hook,
       keep_vision_inputs=True,
+      use_weights_cache=not ctx.fake_tensor_smoke,
   )
 
 
@@ -66,8 +67,8 @@ def _load_hf_vision_model(
 # is not reached), as for the generated benchmarks.
 
 
-@registry_lib.register_benchmark(
-    stepper=step_lib.StepperType.FORWARD,
+@registry_lib.benchmark(
+    step=descriptors.Forward(),
     presubmit=registry_lib.PresubmitPolicy.RUN,
     workload=registry_lib.scoped_workload(
         full=workload_lib.Workload(32), presubmit=workload_lib.Workload(1)
@@ -81,11 +82,11 @@ def clip_base_forward(ctx: context_lib.Context):
   model, inputs = _load_hf_vision_model(
       ctx, "openai/clip-vit-base-patch16", batch_size=batch_size, seq_len=77
   )
-  return model, (), inputs
+  return descriptors.ModelInputs(model=model, kwargs=inputs)
 
 
-@registry_lib.register_benchmark(
-    stepper=step_lib.StepperType.FORWARD,
+@registry_lib.benchmark(
+    step=descriptors.Forward(),
     presubmit=registry_lib.PresubmitPolicy.RUN,
     workload=registry_lib.scoped_workload(
         full=workload_lib.Workload(32), presubmit=workload_lib.Workload(1)
@@ -98,11 +99,11 @@ def vit_base_forward(ctx: context_lib.Context):
   model, inputs = _load_hf_vision_model(
       ctx, "google/vit-base-patch16-224", batch_size=batch_size
   )
-  return model, (), inputs
+  return descriptors.ModelInputs(model=model, kwargs=inputs)
 
 
-@registry_lib.register_benchmark(
-    stepper=step_lib.StepperType.FORWARD,
+@registry_lib.benchmark(
+    step=descriptors.Forward(),
     presubmit=registry_lib.PresubmitPolicy.RUN,
     workload=registry_lib.scoped_workload(
         full=workload_lib.Workload(32), presubmit=workload_lib.Workload(1)
@@ -116,11 +117,11 @@ def siglip_base_forward(ctx: context_lib.Context):
   model, inputs = _load_hf_vision_model(
       ctx, "google/siglip-base-patch16-224", batch_size=batch_size, seq_len=64
   )
-  return model, (), inputs
+  return descriptors.ModelInputs(model=model, kwargs=inputs)
 
 
-@registry_lib.register_benchmark(
-    stepper=step_lib.StepperType.FORWARD,
+@registry_lib.benchmark(
+    step=descriptors.Forward(),
     presubmit=registry_lib.PresubmitPolicy.RUN,
     workload=registry_lib.scoped_workload(
         full=workload_lib.Workload(16), presubmit=workload_lib.Workload(1)
@@ -133,11 +134,11 @@ def dinov2_base_forward(ctx: context_lib.Context):
   model, inputs = _load_hf_vision_model(
       ctx, "facebook/dinov2-base", batch_size=batch_size
   )
-  return model, (), inputs
+  return descriptors.ModelInputs(model=model, kwargs=inputs)
 
 
-@registry_lib.register_benchmark(
-    stepper=step_lib.StepperType.FORWARD,
+@registry_lib.benchmark(
+    step=descriptors.Forward(),
     presubmit=registry_lib.PresubmitPolicy.RUN,
     workload=registry_lib.scoped_workload(
         full=workload_lib.Workload(64), presubmit=workload_lib.Workload(1)
@@ -150,11 +151,11 @@ def deit_tiny_forward(ctx: context_lib.Context):
   model, inputs = _load_hf_vision_model(
       ctx, "facebook/deit-tiny-patch16-224", batch_size=batch_size
   )
-  return model, (), inputs
+  return descriptors.ModelInputs(model=model, kwargs=inputs)
 
 
-@registry_lib.register_benchmark(
-    stepper=step_lib.StepperType.FORWARD,
+@registry_lib.benchmark(
+    step=descriptors.Forward(),
     presubmit=registry_lib.PresubmitPolicy.RUN,
     workload=registry_lib.scoped_workload(
         full=workload_lib.Workload(32), presubmit=workload_lib.Workload(1)
@@ -169,4 +170,4 @@ def segformer_b2_forward(ctx: context_lib.Context):
       "nvidia/segformer-b2-finetuned-ade-512-512",
       batch_size=batch_size,
   )
-  return model, (), inputs
+  return descriptors.ModelInputs(model=model, kwargs=inputs)

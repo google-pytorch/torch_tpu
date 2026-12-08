@@ -14,6 +14,8 @@
 
 """Tests for torchax_step."""
 
+import sys
+import types
 from unittest import mock
 
 from absl.testing import absltest
@@ -21,12 +23,16 @@ from absl.testing import parameterized
 import numpy as np
 import torch
 import torch.nn as nn
-from perflab import compile as compile_lib
-from perflab import context as context_lib
-from perflab import registry as registry_lib
-from perflab import step_lib
-from perflab import target as target_lib
-from perflab.torchax import torchax_step
+from perflab.core import compile as compile_lib
+from perflab.core import config as config_lib
+from perflab.core import context as context_lib
+from perflab.core import descriptors
+from perflab.core import mode as run_mode_lib
+from perflab.core import registry as registry_lib
+from perflab.core import step_lib
+from perflab.core import target as target_lib
+from perflab.frameworks.torchax import framework as torchax_framework
+from perflab.frameworks.torchax import torchax_step
 from tests import seed_test_utils
 import torchax
 
@@ -204,7 +210,7 @@ class TorchaxStepTest(seed_test_utils.RepeatableTest):
   def test_device_kind_proxy_and_factory_context(self):
     target = target_lib.make_target(platform=target_lib.Platform.V5E_1X1)
     orig_ctx = context_lib.Context(
-        target=target, run_scope=context_lib.RUN_SCOPE.value
+        target=target, run_scope=context_lib.RunScope.FULL
     )
 
     factory_ctx = torchax_step._TorchaxFactoryContext(orig_ctx)
@@ -215,36 +221,34 @@ class TorchaxStepTest(seed_test_utils.RepeatableTest):
   def test_torchax_forward_stepper(self):
     target = target_lib.make_target(platform=target_lib.Platform.CPU)
     ctx = context_lib.Context(
-        target=target, run_scope=context_lib.RUN_SCOPE.value
+        target=target, run_scope=context_lib.RunScope.FULL
     )
 
     def forward_factory(factory_ctx):
       del factory_ctx
       model = DummyModule()
       x = torch.randn(2, 4)
-      return model, (x,), {}
+      return descriptors.ModelInputs(model=model, args=(x,))
 
     spec = registry_lib.BenchmarkSpec(
         name="test_forward",
         factory=forward_factory,
-        stepper=step_lib.StepperType.FORWARD,
+        step=descriptors.Forward(),
         presubmit=registry_lib.PresubmitPolicy.RUN,
     )
 
     wrapper = torchax_step.TorchaxForwardStepper()
-    wrapper.init_with_benchmark_args(spec, ctx)
+    wrapper.init_with_benchmark_args(torchax_step.build_model_inputs(spec, ctx))
 
     # Test step execution before compile
-    step_fn = wrapper.get_step_fn()
-    out = step_fn()
+    out = wrapper.run()
     self.assertIsNotNone(out)
     self.assertFalse(out.requires_grad)
 
     # Test compile with STEP scope
     compile_config = compile_lib.CompileConfig(scope=compile_lib.Scope.STEP)
     wrapper.compile(compile_config)
-    step_fn_compiled = wrapper.get_step_fn()
-    out_compiled = step_fn_compiled()
+    out_compiled = wrapper.run()
     self.assertIsNotNone(out_compiled)
 
     # Test compile with invalid scope raises ValueError
@@ -254,7 +258,7 @@ class TorchaxStepTest(seed_test_utils.RepeatableTest):
   def test_torchax_backward_stepper(self):
     target = target_lib.make_target(platform=target_lib.Platform.CPU)
     ctx = context_lib.Context(
-        target=target, run_scope=context_lib.RUN_SCOPE.value
+        target=target, run_scope=context_lib.RunScope.FULL
     )
 
     class DummyTrainModule(nn.Module):
@@ -270,22 +274,24 @@ class TorchaxStepTest(seed_test_utils.RepeatableTest):
       del factory_ctx
       model = DummyTrainModule()
       x = torch.randn(2, 4)
-      optimizer = torch.optim.Adam(model.parameters(), lr=0.01)
-      return model, (x,), {}, optimizer
+      return descriptors.ModelInputs(model=model, args=(x,))
 
     spec = registry_lib.BenchmarkSpec(
         name="test_train",
         factory=train_factory,
-        stepper=step_lib.StepperType.TRAINING,
+        step=descriptors.Training(
+            optimizer=descriptors.AdamW(lr=0.01, weight_decay=0.0)
+        ),
         presubmit=registry_lib.PresubmitPolicy.RUN,
     )
 
-    wrapper = torchax_step.TorchaxBackwardStepper()
-    wrapper.init_with_benchmark_args(spec, ctx)
+    wrapper = torchax_step.TorchaxBackwardStepper(
+        optimizer=descriptors.AdamW(lr=0.01, weight_decay=0.0)
+    )
+    wrapper.init_with_benchmark_args(torchax_step.build_model_inputs(spec, ctx))
 
     # Step before compile
-    step_fn = wrapper.get_step_fn()
-    loss, new_weights, new_opt_state = step_fn()
+    loss, new_weights, new_opt_state = wrapper.run()
     self.assertIsNotNone(loss)
     self.assertIsNotNone(new_weights)
     self.assertIsNotNone(new_opt_state)
@@ -293,8 +299,7 @@ class TorchaxStepTest(seed_test_utils.RepeatableTest):
     # Compile with STEP scope
     compile_config = compile_lib.CompileConfig(scope=compile_lib.Scope.STEP)
     wrapper.compile(compile_config)
-    step_fn_compiled = wrapper.get_step_fn()
-    loss_c, new_weights_c, new_opt_state_c = step_fn_compiled()
+    loss_c, new_weights_c, new_opt_state_c = wrapper.run()
     self.assertIsNotNone(loss_c)
     self.assertIsNotNone(new_weights_c)
     self.assertIsNotNone(new_opt_state_c)
@@ -306,62 +311,67 @@ class TorchaxStepTest(seed_test_utils.RepeatableTest):
   def test_resolve_torchax_stepper(self):
     target = target_lib.make_target(platform=target_lib.Platform.CPU)
     ctx = context_lib.Context(
-        target=target, run_scope=context_lib.RUN_SCOPE.value
+        target=target, run_scope=context_lib.RunScope.FULL
     )
 
     forward_spec = registry_lib.BenchmarkSpec(
         name="test_forward",
-        factory=lambda f_ctx: (DummyModule(), (torch.randn(2, 4),), {}),
-        stepper=step_lib.StepperType.FORWARD,
+        factory=lambda f_ctx: descriptors.ModelInputs(
+            model=DummyModule(), args=(torch.randn(2, 4),)
+        ),
+        step=descriptors.Forward(),
         presubmit=registry_lib.PresubmitPolicy.RUN,
     )
     train_spec = registry_lib.BenchmarkSpec(
         name="test_train",
-        factory=lambda f_ctx: (
-            DummyModule(),
-            (torch.randn(2, 4),),
-            {},
-            torch.optim.Adam(DummyModule().parameters()),
+        factory=lambda f_ctx: descriptors.ModelInputs(
+            model=DummyModule(), args=(torch.randn(2, 4),)
         ),
-        stepper=step_lib.StepperType.TRAINING,
+        step=descriptors.Training(),
         presubmit=registry_lib.PresubmitPolicy.RUN,
     )
 
-    # Resolution by StepperType
     forward_stepper = torchax_step.resolve_torchax_stepper(
-        step_lib.StepperType.FORWARD
+        descriptors.Forward()
     )
-    self.assertIsInstance(forward_stepper, step_lib.Stepper)
+    self.assertIsInstance(forward_stepper, step_lib.Step)
     self.assertIsInstance(forward_stepper, torchax_step.TorchaxForwardStepper)
-    forward_stepper.init_with_benchmark_args(forward_spec, ctx)
+    forward_stepper.init_with_benchmark_args(
+        torchax_step.build_model_inputs(forward_spec, ctx)
+    )
 
     backward_stepper = torchax_step.resolve_torchax_stepper(
-        step_lib.StepperType.TRAINING
+        descriptors.Training()
     )
-    self.assertIsInstance(backward_stepper, step_lib.Stepper)
+    self.assertIsInstance(backward_stepper, step_lib.Step)
     self.assertIsInstance(backward_stepper, torchax_step.TorchaxBackwardStepper)
-    backward_stepper.init_with_benchmark_args(train_spec, ctx)
+    backward_stepper.init_with_benchmark_args(
+        torchax_step.build_model_inputs(train_spec, ctx)
+    )
 
-    # Resolution with keyword args
     backward_stepper3 = torchax_step.resolve_torchax_stepper(
-        step_lib.StepperType.TRAINING, accum_steps=1
+        descriptors.Training(accum_steps=1)
     )
     self.assertIsInstance(
         backward_stepper3, torchax_step.TorchaxBackwardStepper
     )
 
-    # Invalid stepper raises KeyError
-    with self.assertRaises(KeyError):  # ASSERT_RAISES_OK=benchmark
-      torchax_step.resolve_torchax_stepper("unknown")
+    with self.assertRaises(ValueError):  # ASSERT_RAISES_OK=benchmark
+      torchax_step.resolve_torchax_stepper("unknown")  # pytype: disable=wrong-arg-types
 
   @parameterized.named_parameters(
-      ("forward", step_lib.StepperType.FORWARD),
-      ("training", step_lib.StepperType.TRAINING),
+      ("forward", descriptors.Forward()),
+      (
+          "training",
+          descriptors.Training(
+              optimizer=descriptors.AdamW(lr=0.01, weight_decay=0.0)
+          ),
+      ),
   )
-  def test_factory_legacy_tensor_constructor(self, stepper_type):
+  def test_factory_legacy_tensor_constructor(self, step):
     target = target_lib.make_target(platform=target_lib.Platform.CPU)
     ctx = context_lib.Context(
-        target=target, run_scope=context_lib.RUN_SCOPE.value
+        target=target, run_scope=context_lib.RunScope.FULL
     )
 
     class LegacyTensorConstructorModule(nn.Module):
@@ -378,15 +388,12 @@ class TorchaxStepTest(seed_test_utils.RepeatableTest):
     def factory(factory_ctx):
       del factory_ctx  # unused
       model = LegacyTensorConstructorModule()
-      if stepper_type == step_lib.StepperType.TRAINING:
-        optimizer = torch.optim.Adam(model.parameters(), lr=0.01)
-        return model, (torch.randn(2, 4),), {}, optimizer
-      return model, (torch.randn(2, 4),), {}
+      return descriptors.ModelInputs(model=model, args=(torch.randn(2, 4),))
 
     spec = registry_lib.BenchmarkSpec(
         name="test_legacy_tensor_constructor",
         factory=factory,
-        stepper=stepper_type,
+        step=step,
         presubmit=registry_lib.PresubmitPolicy.RUN,
     )
 
@@ -396,12 +403,12 @@ class TorchaxStepTest(seed_test_utils.RepeatableTest):
     with torchax.default_env():
       pass
 
-    wrapper = torchax_step.resolve_torchax_stepper(stepper_type)
-    wrapper.init_with_benchmark_args(spec, ctx)
+    wrapper = torchax_step.resolve_torchax_stepper(step)
+    wrapper.init_with_benchmark_args(torchax_step.build_model_inputs(spec, ctx))
     wrapper.compile(compile_lib.CompileConfig(scope=compile_lib.Scope.STEP))
-    out = wrapper.get_step_fn()()
+    out = wrapper.run()
 
-    if stepper_type == step_lib.StepperType.TRAINING:
+    if isinstance(step, descriptors.Training):
       loss, new_weights, _ = out
       self.assertEqual(loss.shape, ())
       self.assertIsInstance(new_weights["scale"], torchax.tensor.Tensor)
@@ -412,7 +419,7 @@ class TorchaxStepTest(seed_test_utils.RepeatableTest):
   def test_factory_restores_torchax_on_exception(self):
     target = target_lib.make_target(platform=target_lib.Platform.CPU)
     ctx = context_lib.Context(
-        target=target, run_scope=context_lib.RUN_SCOPE.value
+        target=target, run_scope=context_lib.RunScope.FULL
     )
 
     def failing_factory(factory_ctx):
@@ -422,18 +429,17 @@ class TorchaxStepTest(seed_test_utils.RepeatableTest):
     spec = registry_lib.BenchmarkSpec(
         name="test_failing_factory",
         factory=failing_factory,
-        stepper=step_lib.StepperType.FORWARD,
+        step=descriptors.Forward(),
         presubmit=registry_lib.PresubmitPolicy.RUN,
     )
-    wrapper = torchax_step.TorchaxForwardStepper()
     with self.assertRaisesRegex(ValueError, "factory failed"):
-      wrapper.init_with_benchmark_args(spec, ctx)
+      torchax_step.build_model_inputs(spec, ctx)
     self.assertIsInstance(torch.randn(2, device="jax"), torchax.tensor.Tensor)
 
   def test_parametrized_module_forward(self):
     target = target_lib.make_target(platform=target_lib.Platform.CPU)
     ctx = context_lib.Context(
-        target=target, run_scope=context_lib.RUN_SCOPE.value
+        target=target, run_scope=context_lib.RunScope.FULL
     )
 
     class ParametrizedModule(nn.Module):
@@ -453,19 +459,19 @@ class TorchaxStepTest(seed_test_utils.RepeatableTest):
       x = torch.randn(2, 4)
       with torch.no_grad():
         expected.append(model(x).tolist())
-      return model, (x,), {}
+      return descriptors.ModelInputs(model=model, args=(x,))
 
     spec = registry_lib.BenchmarkSpec(
         name="test_parametrized",
         factory=factory,
-        stepper=step_lib.StepperType.FORWARD,
+        step=descriptors.Forward(),
         presubmit=registry_lib.PresubmitPolicy.RUN,
     )
 
     wrapper = torchax_step.TorchaxForwardStepper()
-    wrapper.init_with_benchmark_args(spec, ctx)
+    wrapper.init_with_benchmark_args(torchax_step.build_model_inputs(spec, ctx))
     wrapper.compile(compile_lib.CompileConfig(scope=compile_lib.Scope.STEP))
-    out = wrapper.get_step_fn()()
+    out = wrapper.run()
 
     self.assertNotIn("linear.weight", wrapper._buffers)
     self.assertIn("linear.parametrizations.weight.original0", wrapper._weights)
@@ -475,7 +481,7 @@ class TorchaxStepTest(seed_test_utils.RepeatableTest):
   def test_parametrized_module_training(self):
     target = target_lib.make_target(platform=target_lib.Platform.CPU)
     ctx = context_lib.Context(
-        target=target, run_scope=context_lib.RUN_SCOPE.value
+        target=target, run_scope=context_lib.RunScope.FULL
     )
 
     class ParametrizedModule(nn.Module):
@@ -490,18 +496,18 @@ class TorchaxStepTest(seed_test_utils.RepeatableTest):
     def factory(factory_ctx):
       del factory_ctx  # unused
       model = ParametrizedModule()
-      optimizer = torch.optim.Adam(model.parameters(), lr=0.1)
-      return model, (torch.randn(2, 4),), {}, optimizer
+      return descriptors.ModelInputs(model=model, args=(torch.randn(2, 4),))
 
+    opt = descriptors.AdamW(lr=0.1, weight_decay=0.0)
     spec = registry_lib.BenchmarkSpec(
         name="test_parametrized_training",
         factory=factory,
-        stepper=step_lib.StepperType.TRAINING,
+        step=descriptors.Training(optimizer=opt),
         presubmit=registry_lib.PresubmitPolicy.RUN,
     )
 
-    wrapper = torchax_step.TorchaxBackwardStepper()
-    wrapper.init_with_benchmark_args(spec, ctx)
+    wrapper = torchax_step.TorchaxBackwardStepper(optimizer=opt)
+    wrapper.init_with_benchmark_args(torchax_step.build_model_inputs(spec, ctx))
     wrapper.compile(compile_lib.CompileConfig(scope=compile_lib.Scope.STEP))
     parametrization_inputs = (
         "linear.parametrizations.weight.original0",
@@ -511,7 +517,7 @@ class TorchaxStepTest(seed_test_utils.RepeatableTest):
     weights_before = {
         k: wrapper._weights[k].numpy() for k in parametrization_inputs
     }
-    _, new_weights, _ = wrapper.get_step_fn()()
+    _, new_weights, _ = wrapper.run()
 
     self.assertNotIn("linear.weight", wrapper._buffers)
     for k in parametrization_inputs:
@@ -523,7 +529,7 @@ class TorchaxStepTest(seed_test_utils.RepeatableTest):
   def test_unregistered_tensor_attribute_forward(self):
     target = target_lib.make_target(platform=target_lib.Platform.CPU)
     ctx = context_lib.Context(
-        target=target, run_scope=context_lib.RUN_SCOPE.value
+        target=target, run_scope=context_lib.RunScope.FULL
     )
 
     class UnregisteredTensorModule(nn.Module):
@@ -546,19 +552,19 @@ class TorchaxStepTest(seed_test_utils.RepeatableTest):
       x = torch.randn(2, 4)
       with torch.no_grad():
         expected.append(model(x).tolist())
-      return model, (x,), {}
+      return descriptors.ModelInputs(model=model, args=(x,))
 
     spec = registry_lib.BenchmarkSpec(
         name="test_unregistered_tensor_attribute",
         factory=factory,
-        stepper=step_lib.StepperType.FORWARD,
+        step=descriptors.Forward(),
         presubmit=registry_lib.PresubmitPolicy.RUN,
     )
 
     wrapper = torchax_step.TorchaxForwardStepper()
-    wrapper.init_with_benchmark_args(spec, ctx)
+    wrapper.init_with_benchmark_args(torchax_step.build_model_inputs(spec, ctx))
     wrapper.compile(compile_lib.CompileConfig(scope=compile_lib.Scope.STEP))
-    out = wrapper.get_step_fn()()
+    out = wrapper.run()
 
     self.assertIsInstance(wrapper._buffers["offset"], torchax.tensor.Tensor)
     np.testing.assert_allclose(out.numpy(), expected[0], rtol=1e-5, atol=1e-6)
@@ -566,7 +572,7 @@ class TorchaxStepTest(seed_test_utils.RepeatableTest):
   def test_backward_stepper_custom_compute_loss(self):
     target = target_lib.make_target(platform=target_lib.Platform.CPU)
     ctx = context_lib.Context(
-        target=target, run_scope=context_lib.RUN_SCOPE.value
+        target=target, run_scope=context_lib.RunScope.FULL
     )
 
     def factory(factory_ctx):
@@ -574,13 +580,13 @@ class TorchaxStepTest(seed_test_utils.RepeatableTest):
       # Reseed so that both steppers start from the same weights and inputs.
       torch.manual_seed(0)
       model = DummyModule()
-      optimizer = torch.optim.Adam(model.parameters(), lr=0.01)
-      return model, (torch.randn(2, 4),), {}, optimizer
+      return descriptors.ModelInputs(model=model, args=(torch.randn(2, 4),))
 
+    opt = descriptors.AdamW(lr=0.01, weight_decay=0.0)
     spec = registry_lib.BenchmarkSpec(
         name="test_custom_compute_loss",
         factory=factory,
-        stepper=step_lib.StepperType.TRAINING,
+        step=descriptors.Training(optimizer=opt),
         presubmit=registry_lib.PresubmitPolicy.RUN,
     )
     seen_models = []
@@ -589,20 +595,24 @@ class TorchaxStepTest(seed_test_utils.RepeatableTest):
       seen_models.append(model)
       return -model(*input_args, **input_kwargs).sum()
 
-    default_stepper = torchax_step.TorchaxBackwardStepper()
-    default_stepper.init_with_benchmark_args(spec, ctx)
-    custom_stepper = torchax_step.resolve_torchax_stepper(
-        step_lib.StepperType.TRAINING, compute_loss=negated_sum_loss
+    default_stepper = torchax_step.TorchaxBackwardStepper(optimizer=opt)
+    default_stepper.init_with_benchmark_args(
+        torchax_step.build_model_inputs(spec, ctx)
     )
-    custom_stepper.init_with_benchmark_args(spec, ctx)
+    custom_stepper = torchax_step.resolve_torchax_stepper(
+        descriptors.Training(optimizer=opt, loss=negated_sum_loss)
+    )
+    custom_stepper.init_with_benchmark_args(
+        torchax_step.build_model_inputs(spec, ctx)
+    )
     custom_stepper.compile(
         compile_lib.CompileConfig(scope=compile_lib.Scope.STEP)
     )
     # Copy to host memory because the compiled step donates the weight buffers.
     weights_before = {k: v.numpy() for k, v in custom_stepper._weights.items()}
 
-    default_loss, default_weights, _ = default_stepper.get_step_fn()()
-    custom_loss, custom_weights, _ = custom_stepper.get_step_fn()()
+    default_loss, default_weights, _ = default_stepper.run()
+    custom_loss, custom_weights, _ = custom_stepper.run()
 
     # Check `type()` because `JittableModule` overrides `__class__` to pass
     # `isinstance()` checks for the module that it wraps.
@@ -623,15 +633,18 @@ class TorchaxStepTest(seed_test_utils.RepeatableTest):
       )
 
   @parameterized.named_parameters(
-      ("forward", step_lib.StepperType.FORWARD),
-      ("training", step_lib.StepperType.TRAINING),
+      ("forward", descriptors.Forward()),
+      (
+          "training",
+          descriptors.Training(
+              optimizer=descriptors.AdamW(lr=0.01, weight_decay=0.0)
+          ),
+      ),
   )
-  def test_non_tensor_python_inputs_remain_static_under_compile(
-      self, stepper_type
-  ):
+  def test_non_tensor_python_inputs_remain_static_under_compile(self, step):
     target = target_lib.make_target(platform=target_lib.Platform.CPU)
     ctx = context_lib.Context(
-        target=target, run_scope=context_lib.RUN_SCOPE.value
+        target=target, run_scope=context_lib.RunScope.FULL
     )
 
     class ConditionalPredictorModule(nn.Module):
@@ -656,28 +669,113 @@ class TorchaxStepTest(seed_test_utils.RepeatableTest):
       inputs = {"pixel_values_videos": x, "skip_predictor": True}
       with torch.no_grad():
         expected.append(model(**inputs).tolist())
-      if stepper_type == step_lib.StepperType.TRAINING:
-        optimizer = torch.optim.Adam(model.parameters(), lr=0.01)
-        return model, inputs, {}, optimizer
-      return model, inputs, {}
+      return descriptors.ModelInputs(model=model, kwargs=inputs)
 
     spec = registry_lib.BenchmarkSpec(
         name="test_non_tensor_python_inputs",
         factory=factory,
-        stepper=stepper_type,
+        step=step,
         presubmit=registry_lib.PresubmitPolicy.RUN,
     )
 
-    wrapper = torchax_step.resolve_torchax_stepper(stepper_type)
-    wrapper.init_with_benchmark_args(spec, ctx)
+    wrapper = torchax_step.resolve_torchax_stepper(step)
+    wrapper.init_with_benchmark_args(torchax_step.build_model_inputs(spec, ctx))
     wrapper.compile(compile_lib.CompileConfig(scope=compile_lib.Scope.STEP))
-    out = wrapper.get_step_fn()()
+    out = wrapper.run()
 
-    if stepper_type == step_lib.StepperType.TRAINING:
+    if isinstance(step, descriptors.Training):
       loss, _, _ = out
       self.assertEqual(loss.shape, ())
     else:
       np.testing.assert_allclose(out.numpy(), expected[0], rtol=1e-5, atol=1e-6)
+
+  def test_torchax_framework_build_step_uses_proxy_context_and_model_inputs(
+      self,
+  ):
+    target = target_lib.make_target(platform=target_lib.Platform.V5E_1X1)
+    orig_ctx = context_lib.Context(
+        target=target, run_scope=context_lib.RunScope.FULL
+    )
+    seen: list[tuple[str, bool]] = []
+
+    def factory(factory_ctx):
+      seen.append((
+          factory_ctx.device_kind.value,
+          factory_ctx.device_kind == orig_ctx.device_kind,
+      ))
+      # Legacy `torch.Tensor(2)` constructor succeeds only when TorchAx global
+      # dispatch is disabled during factory execution.
+      _ = torch.Tensor(2).zero_()
+      return descriptors.ModelInputs(
+          model=DummyModule(), args=(torch.randn(2, 4),)
+      )
+
+    spec = registry_lib.BenchmarkSpec(
+        name="test_framework_build_step",
+        factory=factory,
+        step=descriptors.Forward(),
+        presubmit=registry_lib.PresubmitPolicy.RUN,
+    )
+    fw = torchax_framework.TorchaxFramework()
+    self.assertIs(fw.framework, run_mode_lib.Framework.TORCHAX)
+    step = fw.build_step(
+        spec, orig_ctx, run_mode_lib.RunMode.COMPILED, config_lib.RunConfig()
+    )
+    self.assertEqual(seen, [("cpu", True)])
+    self.assertIsInstance(step, step_lib.Step)
+    out = step.run()
+    self.assertEqual(out.shape, (2, 2))
+
+  def test_torchax_framework_capabilities_and_initialize_runtime(self):
+    fw = torchax_framework.TorchaxFramework()
+    self.assertTrue(fw.supports(descriptors.Forward()))
+    self.assertTrue(fw.supports(descriptors.Training()))
+    self.assertFalse(fw.supports(descriptors.Decode()))
+    target = target_lib.make_target(platform=target_lib.Platform.V5E_1X1)
+    self.assertTrue(fw.uses_xprof_device_time(target))
+
+    events: list[str] = []
+
+    def _load_suite():
+      events.append("load_suite")
+      return "loaded_suite"
+
+    module_registry_name = (
+        f"{seed_test_utils.__name__.rsplit('.', 1)[0]}.module_registry"
+    )
+    with (
+        mock.patch.dict(
+            sys.modules,
+            {module_registry_name: types.ModuleType("module_registry")},
+        ),
+        mock.patch.object(torchax_framework, "_RUNTIME_ENABLED", False),
+        mock.patch.object(
+            torchax,
+            "enable_globally",
+            side_effect=lambda: events.append("enable_globally"),
+            autospec=True,
+        ),
+        mock.patch.object(
+            torchax,
+            "enable_performance_mode",
+            side_effect=lambda: events.append("enable_performance_mode"),
+            autospec=True,
+        ),
+    ):
+      first = torchax_framework.initialize_runtime(_load_suite)
+      second = torchax_framework.initialize_runtime(_load_suite)
+
+    self.assertEqual(first, "loaded_suite")
+    self.assertEqual(second, "loaded_suite")
+    self.assertEqual(
+        events,
+        [
+            "load_suite",
+            "enable_globally",
+            "enable_performance_mode",
+            "load_suite",
+        ],
+    )
 
 
 if __name__ == "__main__":

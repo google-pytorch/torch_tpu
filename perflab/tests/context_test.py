@@ -18,9 +18,9 @@ import dataclasses
 
 from absl.testing import absltest
 from absl.testing import parameterized
-from perflab import context as context_lib
-from perflab import target as target_lib
-from perflab import workload as workload_lib
+from perflab.core import context as context_lib
+from perflab.core import target as target_lib
+from perflab.core import workload as workload_lib
 from tests import seed_test_utils
 
 

@@ -20,19 +20,16 @@ import re
 from typing import Any
 
 from absl import logging
-from fairscale.nn.model_parallel import initialize
-from fairscale.nn.model_parallel import layers
 import torch
 from torch import nn
-from perflab import compile as compile_lib
-from perflab import context as context_lib
-from perflab import registry as registry_lib
-from perflab import step_lib
-from perflab import target as target_lib
-from perflab import torch_device_ops
-from perflab import workload as workload_lib
+from perflab.core import compile as compile_lib
+from perflab.core import context as context_lib
+from perflab.core import descriptors
+from perflab.core import registry as registry_lib
+from perflab.core import target as target_lib
+from perflab.core import workload as workload_lib
+from perflab.frameworks.torch import torch_device_ops
 from perflab.model_utils import ragged_moe
-from tests import module_registry
 from transformers.models.qwen3_5_moe import modeling_qwen3_5_moe
 
 _SUPPORTED_PLATFORMS: frozenset[target_lib.Platform] = frozenset({
@@ -87,6 +84,8 @@ def _apply_tensor_parallel_plan(
   """Applies a tensor parallel plan to a model."""
   if not tp_plan:
     return
+
+  from fairscale.nn.model_parallel import layers  # pylint: disable=g-import-not-at-top
 
   for name, child in module.named_children():
     full_name = f"{name_prefix}.{name}" if name_prefix else name
@@ -254,6 +253,8 @@ def get_qwen3_5_397b_a17b_model(
       config.layer_types = config.layer_types[: config.num_hidden_layers]
     return config
 
+  from tests import module_registry  # pylint: disable=g-import-not-at-top
+
   registry = module_registry.ModuleRegistry()
   module_spec = registry.get_module_spec(
       "transformers",
@@ -275,6 +276,8 @@ def get_qwen3_5_397b_a17b_model(
   torch.set_default_dtype(torch_dtype)
 
   if world_size > 1:
+    from fairscale.nn.model_parallel import initialize  # pylint: disable=g-import-not-at-top
+
     # FairScale library setup for distributed model parallelism. Guard with
     # `model_parallel_is_initialized()` because `distributed_runner.py` may
     # execute multiple distributed benchmarks sequentially in the same worker
@@ -376,8 +379,8 @@ def _load_qwen3_5_397b(
     torch.set_default_dtype(prev_dtype)
 
 
-@registry_lib.register_benchmark(
-    stepper=step_lib.StepperType.FORWARD,
+@registry_lib.benchmark(
+    step=descriptors.Forward(),
     compile_config=compile_lib.CompileConfig(
         scope=compile_lib.Scope.MODEL, dynamic=False
     ),
@@ -391,7 +394,7 @@ def _load_qwen3_5_397b(
 )
 def qwen3_5_397b_a17b_forward(
     ctx: context_lib.Context,
-) -> tuple[torch.nn.Module, tuple[torch.Tensor, ...], dict[str, Any]]:
+) -> descriptors.ModelInputs:
   """Benchmark factory for Qwen 3.5 397B forward across multi-host slices."""
   if ctx.target.platform not in _SUPPORTED_PLATFORMS:
     raise target_lib.UnsupportedBenchmark(
@@ -399,4 +402,4 @@ def qwen3_5_397b_a17b_forward(
     )
 
   model, example_inputs = _load_qwen3_5_397b(ctx)
-  return model, example_inputs, {}
+  return descriptors.ModelInputs(model=model, args=example_inputs)
