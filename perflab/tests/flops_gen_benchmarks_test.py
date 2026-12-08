@@ -14,25 +14,21 @@
 
 """Tests the FLOPs that perflab/flops.py counts for generated benchmarks."""
 
-import os
 from unittest import mock
 
 from absl.testing import absltest
-from absl.testing import flagsaver
 import torch
 from torch.utils import flop_counter
 from perflab import context as context_lib
-from perflab import discovery as discovery_lib
 from perflab import flops as flops_lib
+from perflab import loader as loader_lib
+from perflab import model_helpers
 from perflab import models
 from perflab import registry as registry_lib
-from perflab import steps
 from perflab import target as target_lib
 from tests import seed_test_utils
 
-# Registers the generated benchmarks and the steppers they resolve.
-discovery_lib.import_submodules(models)
-discovery_lib.import_submodules(steps)
+_REGISTRY, _ = loader_lib.load_registry(models)
 
 # The CPU attention ops that `torch.utils.flop_counter` has formulas for only
 # from torch 2.15 on.
@@ -51,15 +47,23 @@ class GenBenchmarkFlopsTest(seed_test_utils.RepeatableTest):
 
   def setUp(self):
     super().setUp()
-    # `--fake_tensor_mode` reads the model configs in-tree rather than from
-    # the weights cache, which tests cannot reach, and is only valid on CPU.
+    # `count_step_flops` constructs `Context(fake_tensor_smoke=False)` to match
+    # real runs; redirect `get_module_registry` to read in-tree model configs
+    # without hitting the shared weights cache, which hermetic tests cannot
+    # reach.
+    orig_get_registry = model_helpers.get_module_registry
     self.enter_context(
-        mock.patch.dict(os.environ, {target_lib.PLATFORM_ENV_VAR: "cpu"})
+        mock.patch.object(
+            model_helpers,
+            "get_module_registry",
+            side_effect=lambda use_weights_cache=True: orig_get_registry(
+                use_weights_cache=False
+            ),
+        )
     )
-    self.enter_context(flagsaver.flagsaver(fake_tensor_mode=True))
 
   def _count_modernbert_forward(self) -> int:
-    spec = registry_lib.REGISTRY[_MODERNBERT_FORWARD]
+    spec = _REGISTRY[_MODERNBERT_FORWARD]
     run_scope = context_lib.RunScope.FULL
     workload = registry_lib.resolve_workload(
         spec,

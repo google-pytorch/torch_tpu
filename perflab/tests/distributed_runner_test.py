@@ -37,6 +37,7 @@ import torch.multiprocessing as mp
 from torch_tpu._internal import testing as tt_testing
 from torch_tpu._internal.distributed import multiprocessing
 from perflab import common
+from perflab import descriptors
 from perflab import discovery as discovery_lib
 from perflab import distributed_runner
 from perflab import export as export_lib
@@ -44,18 +45,13 @@ from perflab import known_failures
 from perflab import measure as measure_lib
 from perflab import metrics as metrics_lib
 from perflab import mode as mode_lib
-from perflab import registry as registry_lib
-from perflab import steps
+from perflab import probes as probes_lib
 from perflab import target as target_lib
 from perflab import workload as workload_lib
 from perflab.tests import fakes
 from tests import seed_test_utils
 from tests.distributed import distributed_utils
 from tests.distributed import worker_supervisor
-
-
-def setUpModule():
-  discovery_lib.import_submodules(steps)
 
 
 @contextlib.contextmanager
@@ -185,17 +181,17 @@ def _gloo_run_single_target_worker(
     del ctx
     model = _AllReduceModule()
     built_models.append(model)
-    return model, (torch.ones(1, 2),), {}
+    return descriptors.ModelInputs(model=model, args=(torch.ones(1, 2),))
 
   spec = fakes.tiny_spec("gloo_all_reduce_xprof", factory=_factory)
 
   with (
-      mock.patch.dict(registry_lib.REGISTRY, {spec.name: spec}, clear=True),
+      mock.patch.object(distributed_runner, "_REGISTRY", {spec.name: spec}),
       mock.patch.object(
-          measure_lib.xprof_adapter, "XprofSession", xprof_sessions
+          probes_lib.xprof_adapter, "XprofSession", xprof_sessions
       ),
       mock.patch.object(
-          measure_lib.xprof_adapter, "TraceMe", _recording_traceme
+          probes_lib.xprof_adapter, "TraceMe", _recording_traceme
       ),
       mock.patch.object(export_lib, "export", exporter),
       flagsaver.flagsaver(
@@ -257,12 +253,13 @@ class DistributedRunnerTest(seed_test_utils.RepeatableTest):
     )
     self.exporter = fakes.RecordingExporter()
     self.enter_context(mock.patch.object(export_lib, "export", self.exporter))
-    self.enter_context(mock.patch.dict(registry_lib.REGISTRY, {}, clear=True))
+    self._registry: dict[str, Any] = {}
+    self.enter_context(
+        mock.patch.object(distributed_runner, "_REGISTRY", self._registry)
+    )
 
   def test_resolve_benchmark_targets_deterministic(self):
-    registry_lib.REGISTRY["llama_8b_inference"] = fakes.tiny_spec(
-        "llama_8b_inference"
-    )
+    self._registry["llama_8b_inference"] = fakes.tiny_spec("llama_8b_inference")
 
     # No filter returns all modes
     targets = distributed_runner._resolve_benchmark_targets(test_filter=None)
@@ -307,7 +304,7 @@ class DistributedRunnerTest(seed_test_utils.RepeatableTest):
   def test_resolve_benchmark_targets_wildcards(self):
     # Registered out of name order to check that targets are sorted by name
     for name in ("llama_8b_inference", "gemma_2b_training"):
-      registry_lib.REGISTRY[name] = fakes.tiny_spec(name)
+      self._registry[name] = fakes.tiny_spec(name)
 
     # Targets are in token order, and a wildcard's matches in name order
     targets = distributed_runner._resolve_benchmark_targets(
@@ -350,7 +347,7 @@ class DistributedRunnerTest(seed_test_utils.RepeatableTest):
     )
 
   def test_run_single_target_task_end_to_end_writes_metrics(self):
-    registry_lib.REGISTRY["tiny_linear"] = fakes.tiny_spec("tiny_linear")
+    self._registry["tiny_linear"] = fakes.tiny_spec("tiny_linear")
     metrics_file = os.path.join(self.create_tempdir().full_path, "metrics")
 
     with _single_rank_gloo_env():
@@ -385,7 +382,7 @@ class DistributedRunnerTest(seed_test_utils.RepeatableTest):
   def test_run_single_target_task_exports_per_device_throughput(
       self, spec_kwargs, expected_tokens_per_step
   ):
-    registry_lib.REGISTRY["tiny_tp"] = fakes.tiny_spec(
+    self._registry["tiny_tp"] = fakes.tiny_spec(
         "tiny_tp",
         workload=lambda ctx: workload_lib.Workload(2, 128),
         **spec_kwargs,
@@ -424,7 +421,7 @@ class DistributedRunnerTest(seed_test_utils.RepeatableTest):
   def test_run_single_target_task_rejects_invalid_devices_per_replica(
       self, devices_per_replica
   ):
-    registry_lib.REGISTRY["tiny_tp"] = fakes.tiny_spec(
+    self._registry["tiny_tp"] = fakes.tiny_spec(
         "tiny_tp",
         workload=lambda ctx: workload_lib.Workload(2, 128),
         devices_per_replica=lambda world_size: devices_per_replica,
@@ -446,7 +443,7 @@ class DistributedRunnerTest(seed_test_utils.RepeatableTest):
     self.assertFalse(torch.distributed.is_initialized())
 
   def test_run_single_target_task_skips_unsupported_mode(self):
-    registry_lib.REGISTRY["tiny_gpu"] = fakes.tiny_spec("tiny_gpu")
+    self._registry["tiny_gpu"] = fakes.tiny_spec("tiny_gpu")
 
     distributed_runner._run_single_target_task(
         spec_name="tiny_gpu",
@@ -458,7 +455,7 @@ class DistributedRunnerTest(seed_test_utils.RepeatableTest):
     self.assertEmpty(self.exporter.exported)
 
   def test_run_single_target_task_rejects_zero_metrics_on_rank_0(self):
-    registry_lib.REGISTRY["tiny_linear"] = fakes.tiny_spec("tiny_linear")
+    self._registry["tiny_linear"] = fakes.tiny_spec("tiny_linear")
     frozen_clock = fakes.FakeClock(start=10.0)
     orig_measure = measure_lib.measure
     metrics_file = os.path.join(self.create_tempdir().full_path, "metrics")
@@ -492,7 +489,7 @@ class DistributedRunnerTest(seed_test_utils.RepeatableTest):
     def failing_factory(unused_ctx):
       raise RuntimeError("Model OOM")
 
-    registry_lib.REGISTRY["oom_spec"] = fakes.tiny_spec(
+    self._registry["oom_spec"] = fakes.tiny_spec(
         "oom_spec", factory=failing_factory
     )
 
@@ -514,7 +511,7 @@ class DistributedRunnerTest(seed_test_utils.RepeatableTest):
     def unsupported_factory(unused_ctx):
       raise target_lib.UnsupportedBenchmark("needs more chips")
 
-    registry_lib.REGISTRY["too_big"] = fakes.tiny_spec(
+    self._registry["too_big"] = fakes.tiny_spec(
         "too_big", factory=unsupported_factory
     )
     skip_reason_file = os.path.join(self.create_tempdir().full_path, "skip.txt")
@@ -533,7 +530,7 @@ class DistributedRunnerTest(seed_test_utils.RepeatableTest):
       self.assertEqual(f.read(), "needs more chips")
 
   def test_main_runs_filtered_target_end_to_end(self):
-    registry_lib.REGISTRY["tiny_linear"] = fakes.tiny_spec("tiny_linear")
+    self._registry["tiny_linear"] = fakes.tiny_spec("tiny_linear")
 
     with (
         mock.patch.dict(
@@ -563,7 +560,7 @@ class DistributedRunnerTest(seed_test_utils.RepeatableTest):
   def test_main_multihost_tpu_with_pinned_env_and_no_worker_hostnames(
       self, mock_mp_spawn
   ):
-    registry_lib.REGISTRY["dummy"] = fakes.tiny_spec("dummy")
+    self._registry["dummy"] = fakes.tiny_spec("dummy")
     pinned_env = {
         "BENCHMARK_PLATFORM": "v7_2x2x2",
         "TESTBRIDGE_TEST_ONLY": "dummy_eager_default",
@@ -600,7 +597,7 @@ class DistributedRunnerTest(seed_test_utils.RepeatableTest):
     self.assertEmpty(self.exporter.exported)
 
   def test_main_dispatches_single_and_multihost_tpu(self):
-    registry_lib.REGISTRY["tiny_linear"] = fakes.tiny_spec("tiny_linear")
+    self._registry["tiny_linear"] = fakes.tiny_spec("tiny_linear")
     dispatched: list[tuple[int, str, str, str]] = []
 
     def record_dispatch(
@@ -669,8 +666,8 @@ class DistributedRunnerTest(seed_test_utils.RepeatableTest):
     )
 
   def test_main_singlehost_tpu_rotates_slicebuilder_ports_per_target(self):
-    registry_lib.REGISTRY["first"] = fakes.tiny_spec("first")
-    registry_lib.REGISTRY["second"] = fakes.tiny_spec("second")
+    self._registry["first"] = fakes.tiny_spec("first")
+    self._registry["second"] = fakes.tiny_spec("second")
     seen_addresses: list[str] = []
     seen_topologies: list[str] = []
 
@@ -766,7 +763,7 @@ class DistributedRunnerTest(seed_test_utils.RepeatableTest):
       spec.loader.exec_module(module)
 
   def test_main_gpu_does_not_require_torch_tpu_module(self):
-    registry_lib.REGISTRY["tiny_linear"] = fakes.tiny_spec("tiny_linear")
+    self._registry["tiny_linear"] = fakes.tiny_spec("tiny_linear")
     dispatched: list[tuple[int, str, str, str]] = []
 
     def record_dispatch(
@@ -823,7 +820,7 @@ class DistributedRunnerTest(seed_test_utils.RepeatableTest):
     }
 
     with (
-        mock.patch.dict(registry_lib.REGISTRY, registry, clear=True),
+        mock.patch.object(distributed_runner, "_REGISTRY", registry),
         mock.patch.dict(
             os.environ,
             {
@@ -880,7 +877,7 @@ class DistributedRunnerTest(seed_test_utils.RepeatableTest):
         ),
     }
     with (
-        mock.patch.dict(registry_lib.REGISTRY, registry, clear=True),
+        mock.patch.object(distributed_runner, "_REGISTRY", registry),
         mock.patch.object(distributed_runner, "_IMPORT_FAILURES", (failure,)),
         mock.patch.dict(
             os.environ,
@@ -957,7 +954,7 @@ class DistributedRunnerTest(seed_test_utils.RepeatableTest):
     }
 
     with (
-        mock.patch.dict(registry_lib.REGISTRY, registry, clear=True),
+        mock.patch.object(distributed_runner, "_REGISTRY", registry),
         mock.patch.dict(
             os.environ,
             {
@@ -1000,7 +997,7 @@ class DistributedRunnerTest(seed_test_utils.RepeatableTest):
   def test_run_single_target_task_writes_metrics_once_all_ranks_measured(
       self, peer_fails, writes_metrics
   ):
-    registry_lib.REGISTRY["tiny_linear"] = fakes.tiny_spec("tiny_linear")
+    self._registry["tiny_linear"] = fakes.tiny_spec("tiny_linear")
     measured = []
     orig_measure = measure_lib.measure
     orig_barrier = torch.distributed.barrier
@@ -1056,7 +1053,7 @@ class DistributedRunnerTest(seed_test_utils.RepeatableTest):
     }
 
     with (
-        mock.patch.dict(registry_lib.REGISTRY, registry, clear=True),
+        mock.patch.object(distributed_runner, "_REGISTRY", registry),
         mock.patch.dict(
             os.environ,
             {
@@ -1104,7 +1101,7 @@ class DistributedRunnerTest(seed_test_utils.RepeatableTest):
     )
 
     with (
-        mock.patch.dict(registry_lib.REGISTRY, registry, clear=True),
+        mock.patch.object(distributed_runner, "_REGISTRY", registry),
         mock.patch.object(known_failures, "KNOWN_FAILURES", failures),
         mock.patch.dict(
             os.environ,
@@ -1163,7 +1160,7 @@ class DistributedRunnerTest(seed_test_utils.RepeatableTest):
     status_file = os.path.join(self.create_tempdir().full_path, "status")
 
     with (
-        mock.patch.dict(registry_lib.REGISTRY, registry, clear=True),
+        mock.patch.object(distributed_runner, "_REGISTRY", registry),
         mock.patch.object(known_failures, "KNOWN_FAILURES", failures),
         mock.patch.dict(
             os.environ,
@@ -1210,7 +1207,7 @@ class DistributedRunnerTest(seed_test_utils.RepeatableTest):
         for name in ("a", "b", "c")
     }
     with (
-        mock.patch.dict(registry_lib.REGISTRY, registry, clear=True),
+        mock.patch.object(distributed_runner, "_REGISTRY", registry),
         mock.patch.dict(
             os.environ,
             {
@@ -1278,7 +1275,7 @@ class DistributedRunnerTest(seed_test_utils.RepeatableTest):
     }
 
     with (
-        mock.patch.dict(registry_lib.REGISTRY, registry, clear=True),
+        mock.patch.object(distributed_runner, "_REGISTRY", registry),
         mock.patch.dict(
             os.environ,
             {
@@ -1390,7 +1387,7 @@ class DistributedRunnerTest(seed_test_utils.RepeatableTest):
     }
 
     with (
-        mock.patch.dict(registry_lib.REGISTRY, registry, clear=True),
+        mock.patch.object(distributed_runner, "_REGISTRY", registry),
         mock.patch.dict(
             os.environ,
             {
@@ -1671,7 +1668,7 @@ class DistributedRunnerTest(seed_test_utils.RepeatableTest):
         for name in ("first", "second")
     }
     with (
-        mock.patch.dict(registry_lib.REGISTRY, registry, clear=True),
+        mock.patch.object(distributed_runner, "_REGISTRY", registry),
         mock.patch.dict(
             os.environ,
             {
@@ -1765,7 +1762,7 @@ class DistributedRunnerTest(seed_test_utils.RepeatableTest):
         for name in specs
     }
     with (
-        mock.patch.dict(registry_lib.REGISTRY, registry, clear=True),
+        mock.patch.object(distributed_runner, "_REGISTRY", registry),
         mock.patch.dict(
             os.environ,
             {

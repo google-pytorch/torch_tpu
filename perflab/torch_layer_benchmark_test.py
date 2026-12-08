@@ -36,11 +36,10 @@ from torch_tpu._internal.distributed import multiprocessing
 from perflab import base_test
 from perflab import cases
 from perflab import common
-from perflab import discovery as discovery_lib
 from perflab import layers
+from perflab import loader
 from perflab import mode as mode_lib
 from perflab import registry as registry_lib
-from perflab import steps
 from perflab import target as target_lib
 from perflab import torch_base_test
 
@@ -50,12 +49,11 @@ _FRAMEWORK = mode_lib.Framework.TORCH
 # Resolved once at import/collection time without acquiring device handles.
 _PLATFORM = target_lib.platform_from_env()
 
-# Import all layers and trigger registration of benchmarks.
-failures = discovery_lib.import_submodules(layers)
-failures += discovery_lib.import_submodules(steps)
+# Load benchmark specs from all layer modules.
+_REGISTRY, failures = loader.load_registry(layers)
 
 
-_CASES = list(cases.get_cases(_PLATFORM, _FRAMEWORK))
+_CASES = list(cases.get_cases(_PLATFORM, _FRAMEWORK, registry=_REGISTRY))
 
 
 class LayerBenchmarkTest(

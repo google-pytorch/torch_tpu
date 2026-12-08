@@ -17,9 +17,9 @@
 from typing import Any
 import torch
 from perflab import context as context_lib
+from perflab import descriptors
 from perflab import model_helpers
 from perflab import registry as registry_lib
-from perflab import step_lib
 from perflab import torch_device_ops
 from perflab import workload as workload_lib
 
@@ -60,14 +60,15 @@ def _load_hf_qwen(
       seq_len=seq_len,
       batch_size=batch_size,
       modify_config_hook=_modify_config_hook,
+      use_weights_cache=not ctx.fake_tensor_smoke,
   )
 
 
 # --- Qwen3 0.6B ---
 
 
-@registry_lib.register_benchmark(
-    stepper=step_lib.StepperType.FORWARD,
+@registry_lib.benchmark(
+    step=descriptors.Forward(),
     presubmit=registry_lib.PresubmitPolicy.RUN,
     workload=registry_lib.scoped_workload(
         full=workload_lib.Workload(8, 2048),
@@ -92,11 +93,11 @@ def qwen3_0_6b_forward(ctx: context_lib.Context):
       batch_size=batch_size,
       num_layers=num_layers,
   )
-  return model, (), inputs
+  return descriptors.ModelInputs(model=model, kwargs=inputs)
 
 
-@registry_lib.register_benchmark(
-    stepper=step_lib.StepperType.TRAINING,
+@registry_lib.benchmark(
+    step=descriptors.Training(),
     presubmit=registry_lib.PresubmitPolicy.RUN,
     workload=registry_lib.scoped_workload(
         full=workload_lib.Workload(8, 2048),
@@ -121,17 +122,11 @@ def qwen3_0_6b_training(ctx: context_lib.Context):
       batch_size=batch_size,
       num_layers=num_layers,
   )
-  opt = torch.optim.AdamW(
-      model.parameters(),
-      lr=1e-4,
-      capturable=True,
-      fused=True,
-  )
-  return model, (), inputs, opt
+  return descriptors.ModelInputs(model=model, kwargs=inputs)
 
 
-@registry_lib.register_benchmark(
-    stepper=step_lib.StepperType.DECODER_ONLY_DECODE,
+@registry_lib.benchmark(
+    step=descriptors.Decode(),
     # Builds the same (full-size) model in every scope.
     presubmit=registry_lib.PresubmitPolicy.RUN,
     workload=registry_lib.scoped_workload(full=workload_lib.Workload(1, 2048)),
@@ -146,14 +141,14 @@ def qwen3_0_6b_decode(ctx):
       seq_len=workload.require_seq_len(),
       batch_size=workload.batch_size,
   )
-  return model, (), inputs
+  return descriptors.ModelInputs(model=model, kwargs=inputs)
 
 
 # --- Qwen3 1.7B ---
 
 
-@registry_lib.register_benchmark(
-    stepper=step_lib.StepperType.FORWARD,
+@registry_lib.benchmark(
+    step=descriptors.Forward(),
     presubmit=registry_lib.PresubmitPolicy.RUN,
     workload=registry_lib.scoped_workload(
         full=workload_lib.Workload(4, 2048),
@@ -178,11 +173,11 @@ def qwen3_1_7b_forward(ctx: context_lib.Context):
       batch_size=batch_size,
       num_layers=num_layers,
   )
-  return model, (), inputs
+  return descriptors.ModelInputs(model=model, kwargs=inputs)
 
 
-@registry_lib.register_benchmark(
-    stepper=step_lib.StepperType.TRAINING,
+@registry_lib.benchmark(
+    step=descriptors.Training(),
     presubmit=registry_lib.PresubmitPolicy.RUN,
     workload=registry_lib.scoped_workload(
         full=workload_lib.Workload(4, 2048),
@@ -207,17 +202,11 @@ def qwen3_1_7b_training(ctx: context_lib.Context):
       batch_size=batch_size,
       num_layers=num_layers,
   )
-  opt = torch.optim.AdamW(
-      model.parameters(),
-      lr=1e-4,
-      capturable=True,
-      fused=True,
-  )
-  return model, (), inputs, opt
+  return descriptors.ModelInputs(model=model, kwargs=inputs)
 
 
-@registry_lib.register_benchmark(
-    stepper=step_lib.StepperType.DECODER_ONLY_DECODE,
+@registry_lib.benchmark(
+    step=descriptors.Decode(),
     presubmit=registry_lib.PresubmitPolicy.RUN,
     workload=registry_lib.scoped_workload(
         full=workload_lib.Workload(4, 2048),
@@ -242,14 +231,14 @@ def qwen3_1_7b_decode(ctx: context_lib.Context):
       batch_size=batch_size,
       num_layers=num_layers,
   )
-  return model, (), inputs
+  return descriptors.ModelInputs(model=model, kwargs=inputs)
 
 
 # --- Qwen3 4B ---
 
 
-@registry_lib.register_benchmark(
-    stepper=step_lib.StepperType.FORWARD,
+@registry_lib.benchmark(
+    step=descriptors.Forward(),
     presubmit=registry_lib.PresubmitPolicy.RUN,
     workload=registry_lib.scoped_workload(
         full=workload_lib.Workload(2, 1024),
@@ -274,11 +263,11 @@ def qwen3_4b_forward(ctx: context_lib.Context):
       batch_size=batch_size,
       num_layers=num_layers,
   )
-  return model, (), inputs
+  return descriptors.ModelInputs(model=model, kwargs=inputs)
 
 
-@registry_lib.register_benchmark(
-    stepper=step_lib.StepperType.TRAINING,
+@registry_lib.benchmark(
+    step=descriptors.Training(),
     presubmit=registry_lib.PresubmitPolicy.RUN,
     workload=registry_lib.scoped_workload(
         full=workload_lib.Workload(2, 1024),
@@ -303,17 +292,11 @@ def qwen3_4b_training(ctx: context_lib.Context):
       batch_size=batch_size,
       num_layers=num_layers,
   )
-  opt = torch.optim.AdamW(
-      model.parameters(),
-      lr=1e-4,
-      capturable=True,
-      fused=True,
-  )
-  return model, (), inputs, opt
+  return descriptors.ModelInputs(model=model, kwargs=inputs)
 
 
-@registry_lib.register_benchmark(
-    stepper=step_lib.StepperType.DECODER_ONLY_DECODE,
+@registry_lib.benchmark(
+    step=descriptors.Decode(),
     presubmit=registry_lib.PresubmitPolicy.RUN,
     workload=registry_lib.scoped_workload(
         full=workload_lib.Workload(2, 1024),
@@ -338,14 +321,14 @@ def qwen3_4b_decode(ctx: context_lib.Context):
       batch_size=batch_size,
       num_layers=num_layers,
   )
-  return model, (), inputs
+  return descriptors.ModelInputs(model=model, kwargs=inputs)
 
 
 # --- Qwen3 8B ---
 
 
-@registry_lib.register_benchmark(
-    stepper=step_lib.StepperType.FORWARD,
+@registry_lib.benchmark(
+    step=descriptors.Forward(),
     presubmit=registry_lib.PresubmitPolicy.RUN,
     workload=registry_lib.scoped_workload(
         full=workload_lib.Workload(1, 512),
@@ -370,11 +353,11 @@ def qwen3_8b_forward(ctx: context_lib.Context):
       batch_size=batch_size,
       num_layers=num_layers,
   )
-  return model, (), inputs
+  return descriptors.ModelInputs(model=model, kwargs=inputs)
 
 
-@registry_lib.register_benchmark(
-    stepper=step_lib.StepperType.DECODER_ONLY_DECODE,
+@registry_lib.benchmark(
+    step=descriptors.Decode(),
     presubmit=registry_lib.PresubmitPolicy.RUN,
     workload=registry_lib.scoped_workload(
         full=workload_lib.Workload(1, 512),
@@ -399,14 +382,14 @@ def qwen3_8b_decode(ctx: context_lib.Context):
       batch_size=batch_size,
       num_layers=num_layers,
   )
-  return model, (), inputs
+  return descriptors.ModelInputs(model=model, kwargs=inputs)
 
 
 # --- Qwen3-Coder-30B MoE ---
 
 
-@registry_lib.register_benchmark(
-    stepper=step_lib.StepperType.FORWARD,
+@registry_lib.benchmark(
+    step=descriptors.Forward(),
     presubmit=registry_lib.PresubmitPolicy.RUN,
     workload=registry_lib.scoped_workload(
         full=workload_lib.Workload(1, 2048),
@@ -431,11 +414,11 @@ def qwen3_coder_30b_moe_forward(ctx: context_lib.Context):
       batch_size=batch_size,
       num_layers=num_layers,
   )
-  return model, (), inputs
+  return descriptors.ModelInputs(model=model, kwargs=inputs)
 
 
-@registry_lib.register_benchmark(
-    stepper=step_lib.StepperType.DECODER_ONLY_DECODE,
+@registry_lib.benchmark(
+    step=descriptors.Decode(),
     presubmit=registry_lib.PresubmitPolicy.RUN,
     workload=registry_lib.scoped_workload(
         full=workload_lib.Workload(1, 2048),
@@ -460,14 +443,14 @@ def qwen3_coder_30b_moe_decode(ctx: context_lib.Context):
       batch_size=batch_size,
       num_layers=num_layers,
   )
-  return model, (), inputs
+  return descriptors.ModelInputs(model=model, kwargs=inputs)
 
 
 # --- Qwen3.5-397B MoE (4 Layers) ---
 
 
-@registry_lib.register_benchmark(
-    stepper=step_lib.StepperType.FORWARD,
+@registry_lib.benchmark(
+    step=descriptors.Forward(),
     presubmit=registry_lib.PresubmitPolicy.CPU_SMOKE_ONLY,
     presubmit_reason=(
         "Qwen3.5-397B uses too much memory to run on TPUs with smaller memory."
@@ -493,11 +476,11 @@ def qwen3_5_397b_4_layers_forward(ctx: context_lib.Context):
       batch_size=batch_size,
       num_layers=4,
   )
-  return model, (), inputs
+  return descriptors.ModelInputs(model=model, kwargs=inputs)
 
 
-@registry_lib.register_benchmark(
-    stepper=step_lib.StepperType.DECODER_ONLY_DECODE,
+@registry_lib.benchmark(
+    step=descriptors.Decode(),
     presubmit=registry_lib.PresubmitPolicy.CPU_SMOKE_ONLY,
     presubmit_reason=(
         "Qwen3.5-397B uses too much memory to run on TPUs with smaller memory."
@@ -523,4 +506,4 @@ def qwen3_5_397b_4_layers_decode(ctx: context_lib.Context):
       batch_size=batch_size,
       num_layers=4,
   )
-  return model, (), inputs
+  return descriptors.ModelInputs(model=model, kwargs=inputs)

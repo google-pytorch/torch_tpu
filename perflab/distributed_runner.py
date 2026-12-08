@@ -22,8 +22,10 @@ from collections.abc import Iterator
 from collections.abc import Mapping
 from collections.abc import Sequence
 import contextlib
+import dataclasses
 import enum
 import fnmatch
+import functools
 import gc
 import os
 import pickle
@@ -40,7 +42,6 @@ from xml.etree import ElementTree
 from absl import app
 from absl import flags
 from absl import logging
-from fairscale.nn.model_parallel import initialize as fairscale_init
 import torch
 import torch.multiprocessing as mp
 from torch_tpu._internal.distributed import multiprocessing
@@ -52,27 +53,25 @@ from perflab import discovery as discovery_lib
 from perflab import distributed_models
 from perflab import export as export_lib
 from perflab import flags as flags_lib
+from perflab import loader
 from perflab import measure as measure_lib
 from perflab import metrics as metrics_lib
 from perflab import mode as mode_lib
 from perflab import registry as registry_lib
-from perflab import step_lib
-from perflab import steps
 from perflab import target as target_lib
+from perflab import torch_compile
 from perflab import torch_device_ops
 from perflab import workload as workload_lib
+from perflab.steps import resolve as step_resolve
 from tests.distributed import distributed_utils
 from tests.distributed import worker_supervisor
 
-# Import all models and steps to trigger benchmark registration. Failures are
-# collected instead of raised here so one broken module does not prevent the
-# other benchmarks from running and exporting; main() reports them and exits
+# Load specs from all distributed benchmark modules. Failures are collected
+# instead of raised here so one broken module does not prevent the other
+# benchmarks from running and exporting; main() reports them and exits
 # non-zero. The torchtitan-dependent models are not exported to OSS (see
 # copy.bara.sky), so they never fail there.
-_IMPORT_FAILURES: tuple[discovery_lib.ImportFailure, ...] = (
-    *discovery_lib.import_submodules(distributed_models),
-    *discovery_lib.import_submodules(steps),
-)
+_REGISTRY, _IMPORT_FAILURES = loader.load_registry(distributed_models)
 
 _FRAMEWORK = mode_lib.Framework.TORCH
 # Characters XML 1.0 forbids (all C0 controls except tab, newline and CR).
@@ -244,6 +243,8 @@ def _write_test_xml(
 
 def _resolve_benchmark_targets(
     test_filter: str | None = None,
+    *,
+    registry: Mapping[str, registry_lib.BenchmarkSpec] | None = None,
 ) -> Sequence[_BenchmarkTarget]:
   """Resolves benchmark specs and modes deterministically from a filter string.
 
@@ -254,6 +255,8 @@ def _resolve_benchmark_targets(
       `TESTBRIDGE_TEST_ONLY`, an fnmatch wildcard pattern over target names
       (e.g. '*_compiled'). If None or empty, returns all registered targets
       across all modes.
+    registry: Optional mapping of benchmark specs to resolve against; when None,
+      defaults to the module-level `_REGISTRY`.
 
   Returns:
     List of `_BenchmarkTarget` `(BenchmarkSpec, RunMode)` targets to execute, in
@@ -263,8 +266,9 @@ def _resolve_benchmark_targets(
   Raises:
     ValueError: If a token matches no target.
   """
+  active_registry = _REGISTRY if registry is None else registry
   target_map: dict[str, _BenchmarkTarget] = {}
-  for _, spec in sorted(registry_lib.REGISTRY.items()):
+  for _, spec in sorted(active_registry.items()):
     for mode in common.RunMode:
       bench_target = _BenchmarkTarget(spec, mode)
       target_map[bench_target.name] = bench_target
@@ -367,6 +371,8 @@ def _cleanup_distributed_worker_state(
   """
   logging.info("Rank %s starting inter-test state cleanup...", rank)
   try:
+    from fairscale.nn.model_parallel import initialize as fairscale_init  # pylint: disable=g-import-not-at-top
+
     if fairscale_init.model_parallel_is_initialized():
       fairscale_init.destroy_model_parallel()
   except (RuntimeError, AttributeError) as e:
@@ -434,10 +440,17 @@ def _measure_target(
   """Builds, optionally compiles, and measures `bench_target` on one rank."""
   spec = bench_target.spec
   mode = bench_target.mode
-  device_ops = torch_device_ops.TorchDeviceOps(target)
+  coordinator = torch_device_ops.DistributedCoordinator(
+      torch.device(target.device_kind.value)
+  )
+  ops = torch_device_ops.TorchDeviceOps(target, coordinator=coordinator)
+  backend = ops.to_backend(
+      enable_xprof=flags_lib.ENABLE_XPROF.value,
+      capture=(rank == 0),
+  )
   ctx = registry_lib.resolve_context(
       spec,
-      context_lib.Context(target=target, run_scope=context_lib.RUN_SCOPE.value),
+      context_lib.Context(target=target, run_scope=flags_lib.RUN_SCOPE.value),
   )
 
   factory_res = None
@@ -462,32 +475,43 @@ def _measure_target(
           )
         step_work = workload_lib.step_work(
             ctx.workload,
-            spec.stepper,
-            spec.stepper_kwargs,
+            spec.step,
             devices_per_replica=devices_per_replica,
         )
-      stepper = step_lib.resolve_stepper(spec.stepper, **spec.stepper_kwargs)
-      stepper.init_with_benchmark_args(*factory_res)
+      stepper = step_resolve.resolve_stepper(spec.step)
+      stepper.init_with_benchmark_args(factory_res)
 
       # Apply compile if needed
       if common.is_torch_compile(mode):
         compile_config = spec.compile_config or compile_lib.CompileConfig()
-        stepper.compile(compile_config, ctx.target)
+        stepper.compile(
+            compile_config,
+            ctx.target,
+            functools.partial(
+                torch_compile.apply,
+                compile_config,
+                target=ctx.target,
+                max_autotune=flags_lib.BATCH_SWEEP.value,
+            ),
+        )
 
-      # Measure. Only rank 0 collects xprof and reports metrics: TPU xprof
-      # profiles every chip on the host from a single process, and starting
-      # concurrent sessions across processes sharing a multi-core chip races on
-      # the chip profiler lock. Every rank still runs the profiled steps, so all
-      # ranks run the same steps and their collectives match.
+      # Measure. Only rank 0 attaches warmup and device-time probes (see
+      # `backend` above) and reports metrics: TPU xprof profiles every chip on
+      # the host from a single process, and starting concurrent sessions across
+      # processes sharing a multi-core chip races on the chip profiler lock.
+      # Every rank derives the same `device_time_steps`, so all ranks run the
+      # same steps and their collectives match.
       logging.info("Rank %s calling measure...", rank)
+      config = flags_lib.measure_config_from_flags(
+          uses_xprof_device_time=not ops.supports_event_device_time()
+      )
       metrics = measure_lib.measure(
           stepper,
-          device_ops,
+          backend,
+          config,
           name=bench_target.name,
-          enable_xprof=flags_lib.ENABLE_XPROF.value,
-          capture_xprof=(rank == 0),
       )
-      metrics.step_work = step_work
+      metrics = dataclasses.replace(metrics, step_work=step_work)
       logging.info(
           "Metrics for %s on rank %s: %s",
           bench_target.name,
@@ -532,7 +556,7 @@ def _run_single_target_task(
   # Resolve platform, spec, and mode
   platform = target_lib.Platform(platform_name)
   bench_target = _BenchmarkTarget(
-      spec=registry_lib.REGISTRY[spec_name],
+      spec=_REGISTRY[spec_name],
       mode=common.RunMode(mode_value),
   )
 

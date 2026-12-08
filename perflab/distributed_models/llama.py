@@ -22,16 +22,18 @@ benchmarks live in `models/llama.py` and are run by `base_test.py`.
 """
 
 import math
+import typing
 
-from fairscale.nn.model_parallel import initialize as fairscale_init
-import llama_models.llama3.model as llama_model
 import torch
 from perflab import context as context_lib
+from perflab import descriptors
 from perflab import registry as registry_lib
-from perflab import step_lib
 from perflab import target as target_lib
 from perflab import torch_device_ops
 from perflab import workload as workload_lib
+
+if typing.TYPE_CHECKING:
+  import llama_models.llama3.model as llama_model
 
 
 def _init_model_weights(model: torch.nn.Module) -> None:
@@ -48,8 +50,10 @@ def _init_model_weights(model: torch.nn.Module) -> None:
 
 def _model_args(
     model_name: str, max_batch_size: int = 1
-) -> llama_model.ModelArgs:
+) -> "llama_model.ModelArgs":
   """Returns the arguments of a Meta Llama model variant."""
+  import llama_models.llama3.model as llama_model  # pylint: disable=g-import-not-at-top
+
   if model_name == "Llama-3.2-8B":
     return llama_model.ModelArgs(
         dim=4096,
@@ -128,6 +132,9 @@ def _load_meta_llama(
 
   mp_size = _model_parallel_size(torch.distributed.get_world_size(), model_name)
 
+  from fairscale.nn.model_parallel import initialize as fairscale_init  # pylint: disable=g-import-not-at-top
+  import llama_models.llama3.model as llama_model  # pylint: disable=g-import-not-at-top
+
   # Ensure model parallel is initialized
   if not fairscale_init.model_parallel_is_initialized():
     fairscale_init.initialize_model_parallel(mp_size)
@@ -163,8 +170,8 @@ def _load_meta_llama(
     torch.set_default_dtype(prev_dtype)
 
 
-@registry_lib.register_benchmark(
-    stepper=step_lib.StepperType.FORWARD,
+@registry_lib.benchmark(
+    step=descriptors.Forward(),
     presubmit=registry_lib.PresubmitPolicy.RUN,
     workload=registry_lib.scoped_workload(
         full=workload_lib.Workload(1, 2048),
@@ -190,4 +197,4 @@ def meta_llama_8b_forward(ctx: context_lib.Context):
     )
 
   model, example_inputs = _load_meta_llama(ctx, "Llama-3.2-8B")
-  return model, example_inputs, {}
+  return descriptors.ModelInputs(model=model, args=example_inputs)

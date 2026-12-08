@@ -45,12 +45,11 @@ from torch_tpu._internal.distributed import multiprocessing
 from perflab import base_test
 from perflab import cases
 from perflab import common
-from perflab import discovery as discovery_lib
 from perflab import flags as flags_lib
+from perflab import loader
 from perflab import mode as mode_lib
 from perflab import models
 from perflab import registry as registry_lib
-from perflab import steps
 from perflab import target as target_lib
 from perflab import torch_base_test
 
@@ -60,17 +59,20 @@ _FRAMEWORK = mode_lib.Framework.TORCH
 # Resolved once at import/collection time without acquiring device handles.
 _PLATFORM = target_lib.platform_from_env()
 
-# Import all models and trigger registration of benchmarks.
-failures = discovery_lib.import_submodules(models)
-failures += discovery_lib.import_submodules(steps)
+# Load benchmark specs from all model modules.
+_REGISTRY, failures = loader.load_registry(models)
 
 
 _BATCH_SWEEP = flags_lib.batch_sweep_flag_values()
 # A batch sweep runs the default cases (unless --batch_sweep_only) and adds
 # cases at more batch sizes.
-_CASES: list[cases.Case] = list(cases.get_cases(_PLATFORM, _FRAMEWORK))
+_CASES: list[cases.Case] = list(
+    cases.get_cases(_PLATFORM, _FRAMEWORK, registry=_REGISTRY)
+)
 if _BATCH_SWEEP.enabled:
-  _CASES += cases.get_batch_sweep_cases(_PLATFORM, _FRAMEWORK)
+  _CASES += cases.get_batch_sweep_cases(
+      _PLATFORM, _FRAMEWORK, registry=_REGISTRY
+  )
 
 
 class BenchmarkTest(

@@ -31,7 +31,7 @@ from absl.testing import flagsaver
 from absl.testing import parameterized
 from perflab import common
 from perflab import context as context_lib
-from perflab import discovery as discovery_lib
+from perflab import loader as loader_lib
 from perflab import mode as mode_lib
 from perflab import models
 from perflab import registry as registry_lib
@@ -39,7 +39,7 @@ from perflab import target as target_lib
 from perflab import workload as workload_lib
 from tests import seed_test_utils
 
-_IMPORT_FAILURES = discovery_lib.import_submodules(models)
+_REGISTRY, _IMPORT_FAILURES = loader_lib.load_registry(models)
 
 # A batch size that no benchmark uses by default.
 _BATCH_SIZE = 3
@@ -74,7 +74,7 @@ class BatchSizeOverrideTest(seed_test_utils.RepeatableTest):
 
   @parameterized.parameters(*_CASES)
   def test_builds_at_another_batch_size(self, name: str):
-    spec = registry_lib.REGISTRY[name]
+    spec = _REGISTRY[name]
     ctx = registry_lib.resolve_context(
         spec,
         context_lib.Context(
@@ -82,6 +82,7 @@ class BatchSizeOverrideTest(seed_test_utils.RepeatableTest):
                 target_lib.Platform.CPU, dtype=spec.dtype
             ),
             run_scope=context_lib.RunScope.FULL,
+            fake_tensor_smoke=True,
         ),
         batch_size=_BATCH_SIZE,
     )
