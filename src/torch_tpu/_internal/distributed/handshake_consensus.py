@@ -456,39 +456,64 @@ class _RejectedClusterPart:
       process_group_claims: The claims of a rejected request.
       previous_parts: The previous parts of this one.
     """
-    self._process_group_claims = list(process_group_claims)
+    # Disjoint list of `[start, end)` intervals per process group.
+    self._process_group_claim_intervals: dict[
+        _ProcessGroupState, list[tuple[int, int]]
+    ] = {}
+    for process_group_claim in process_group_claims:
+      claim = process_group_claim.claim
+      self.add_claim(process_group_claim.state, claim.start, claim.end)
     self._previous_parts = list(previous_parts)
-
-  @property
-  def process_group_claims(self) -> Sequence[_ProcessGroupClaim]:
-    """The claims of the rejected requests of the rejected cluster part."""
-    return tuple(self._process_group_claims)
 
   @property
   def previous_parts(self) -> Sequence["_RejectedClusterPart"]:
     """The previous parts of this one."""
     return tuple(self._previous_parts)
 
+  def add_claim(self, state: _ProcessGroupState, start: int, end: int) -> None:
+    """Adds the collectives `[start, end)` of the process group of `state`.
+
+    Overlapping and adjacent integer intervals are merged because every claim
+    has `start < end`, so overlap with `[a, b)` or `[b, c)` is identical to
+    overlap with `[a, c)`.
+    """
+    disjoint: list[tuple[int, int]] = []
+    for other_start, other_end in self._process_group_claim_intervals.get(
+        state, ()
+    ):
+      if other_end < start or end < other_start:
+        disjoint.append((other_start, other_end))
+      else:
+        start, end = min(start, other_start), max(end, other_end)
+    disjoint.append((start, end))
+    self._process_group_claim_intervals[state] = disjoint
+
   def overlaps(
       self, process_group_claims: Collection[_ProcessGroupClaim]
   ) -> bool:
     """Returns whether one of `process_group_claims` overlaps this part."""
     for process_group_claim in process_group_claims:
-      for own in self._process_group_claims:
-        if process_group_claim.overlaps(own):
+      claim = process_group_claim.claim
+      for start, end in self._process_group_claim_intervals.get(
+          process_group_claim.state, ()
+      ):
+        if claim.start < end and start < claim.end:
           return True
     return False
 
   def ranks_without_response(self) -> Collection[int]:
     """Returns the ranks that keep the rejected cluster part open."""
     ranks: set[int] = set()
-    for process_group_claim in self._process_group_claims:
-      ranks.update(process_group_claim.ranks_without_response())
+    for state, intervals in self._process_group_claim_intervals.items():
+      max_end = max(end for _, end in intervals)
+      ranks.update(state.ranks_without_response_before(max_end))
     return ranks
 
   def absorb(self, other: "_RejectedClusterPart") -> None:
     """Adds the claims and the previous parts of `other` to this part."""
-    self._process_group_claims.extend(other.process_group_claims)
+    for state, intervals in other._process_group_claim_intervals.items():
+      for start, end in intervals:
+        self.add_claim(state, start, end)
     self._previous_parts.extend(other.previous_parts)
 
   def replace_previous_part(
