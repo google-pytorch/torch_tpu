@@ -1331,7 +1331,7 @@ struct is_status_or_ref<absl::StatusOr<T&>> : std::true_type {};
 //   TT_IS_EMPTY_I_(foo), which in turn will expand to
 //   TT_IS_EMPTY_INNER_(_, foo), which will expand to 1.
 #define TT_IS_EMPTY_(...) TT_IS_EMPTY_I_(__VA_ARGS__)
-#define TT_IS_EMPTY_I_(...) TT_IS_EMPTY_INNER_(_ __VA_OPT__(, )##__VA_ARGS__)
+#define TT_IS_EMPTY_I_(...) TT_IS_EMPTY_INNER_(_ __VA_OPT__(, ) ##__VA_ARGS__)
 
 #define TT_EAT_(...)
 #define TT_REM_(...) __VA_ARGS__
