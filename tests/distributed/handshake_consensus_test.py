@@ -641,13 +641,11 @@ class ProcessGroupStateTest(seed_test_utils.RepeatableTest):
     self.assertEqual(self.state.num_decided(0), 3)
     self.assertCountEqual(self.state.ranks_without_response_before(2), [1, 2])
 
-  def test_no_claim_is_expected_after_the_last_claimant_is_removed(
-      self,
-  ) -> None:
-    self.state.add_claimant(0, _Claim(0, 2, "a"))
-    self.state.remove_claimant(0)
+  def test_no_claim_is_expected_after_clear_claim(self) -> None:
+    self.state.set_claim(_Claim(0, 2, "a"), _PendingClusterPart([]))
+    self.state.clear_claim()
 
-    self.assertEmpty(self.state.claimants)
+    self.assertIsNone(self.state.pending_part)
     self.assertFalse(self.state.mismatch_rule_applies(_Claim(0, 1, "b")))
 
   def test_advancing_to_an_earlier_collective_changes_nothing(self) -> None:
@@ -655,15 +653,6 @@ class ProcessGroupStateTest(seed_test_utils.RepeatableTest):
     self.state.advance_rank(0, 1)
 
     self.assertEqual(self.state.num_decided(0), 3)
-
-  def test_claim_is_expected_while_a_claimant_remains(self) -> None:
-    claim = _Claim(0, 2, "a")
-    self.state.add_claimant(0, claim)
-    self.state.add_claimant(1, claim)
-    self.state.remove_claimant(0)
-
-    self.assertCountEqual(self.state.claimants, [1])
-    self.assertTrue(self.state.mismatch_rule_applies(_Claim(0, 2, "b")))
 
   def test_mismatch_rule_applies_when_first_collective_is_decided(self) -> None:
     self.state.advance_rank(0, 2)
@@ -770,9 +759,9 @@ class PendingRequestsTest(seed_test_utils.RepeatableTest):
     self.pending.remove_pending_part(pending_part_0)
 
     self.assertFalse(self.pending.has_request_of(0))
-    self.assertEmpty(self.group_0_1.claimants)
+    self.assertIsNone(self.group_0_1.pending_part)
     self.assertEqual(self.pending.pending_parts(), [pending_part_2])
-    self.assertCountEqual(self.group_1_2.claimants, [2])
+    self.assertIs(self.group_1_2.pending_part, pending_part_2)
 
   def deadlocked_parts(self) -> Collection[_PendingClusterPart]:
     """Returns pending parts flagged by R3 when all ranks are settled."""
@@ -859,7 +848,7 @@ class MismatchRuleTest(seed_test_utils.RepeatableTest):
     self.assertFalse(self.applies(1, _Claim(2, 3, "a")))
 
   def test_applies_if_a_pending_request_makes_another_claim(self) -> None:
-    self.state.add_claimant(0, _Claim(0, 2, "a"))
+    self.state.set_claim(_Claim(0, 2, "a"), _PendingClusterPart([]))
 
     self.assertFalse(self.applies(1, _Claim(0, 2, "a")))
     self.assertTrue(self.applies(1, _Claim(0, 1, "a")))
@@ -867,8 +856,8 @@ class MismatchRuleTest(seed_test_utils.RepeatableTest):
     self.assertTrue(self.applies(1, _Claim(0, 2, "b")))
 
   def test_does_not_apply_once_no_request_is_pending(self) -> None:
-    self.state.add_claimant(0, _Claim(0, 2, "a"))
-    self.state.remove_claimant(0)
+    self.state.set_claim(_Claim(0, 2, "a"), _PendingClusterPart([]))
+    self.state.clear_claim()
 
     self.assertFalse(self.applies(1, _Claim(0, 1, "b")))
 
