@@ -32,10 +32,9 @@ TEST(MakeContiguousBaseLayout, ScalarLayout) {
 TEST(MakeContiguousBaseLayout, VectorLayout) {
   StridedLayout actual = MakeContiguousBaseLayout({100});
   StridedLayout expected = {
-      .strided_dims =
-          {
-              {.size = 100, .stride = 1},
-          },
+      .strided_dims = {
+          {.size = 100, .stride = 1},
+      },
       .storage_offset = 0,
   };
   EXPECT_EQ(actual, expected);
