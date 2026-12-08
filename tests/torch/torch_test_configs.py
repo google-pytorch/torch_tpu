@@ -801,9 +801,6 @@ TEST_EXCLUSIONS: Final[_TestExclusions] = {
             "test_fft_meta_layout",
             "test_functional_rng_wrappers",
         ],
-        "TestRefs": [
-            "test_logspace_with_complex_input",
-        ],
     },
     "test_scaled_matmul_cuda": {
         "TestFP8MatmulDevice": [

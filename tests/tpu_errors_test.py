@@ -6348,6 +6348,30 @@ module {
             self_dyn, src_static, dim=0, start=-4, end=None, step=2
         ).cpu()
 
+  @parameterized.named_parameters(
+      ("linspace", "linspace"),
+      ("logspace", "logspace"),
+  )
+  @et.why_tpu_only(
+      "TorchTPU expands packed float4_e2m1fn_x2 dimensions by 2 on device and"
+      " rejects int64 overflow in SafeMultiply, whereas CUDA does not pack"
+      " device dimensions by 2x."
+  )
+  def test_range_float4_zero_sized_out_packed_dim_overflow(self, op_name):
+    out = (
+        torch.empty((0,), dtype=torch.uint8, device=et.device())
+        .view(torch.float4_e2m1fn_x2)
+        .as_strided((0, 5_000_000_000_000_000_000), (1, 1))
+    )
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu=f"""{op_name}(): product of 5000000000000000000 and 2 overflows as int64""",
+    ):
+      if op_name == "logspace":
+        torch.logspace(0, 1, steps=0, out=out)
+      else:
+        torch.linspace(0, 1, steps=0, out=out)
+
 
 class PyBindErrorUtilsErrorsTest(et.TpuOnlyErrorTestBase):
 

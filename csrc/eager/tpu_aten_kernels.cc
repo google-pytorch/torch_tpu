@@ -871,6 +871,7 @@ TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
   ImplStable<OpName::kLogitBackwardGradInput>(m, AtenLogitBackwardGradInput);
   ImplStable<OpName::kLogitOut>(m, AtenLogitOut);
   ImplStable<OpName::kLogit_>(m, AtenLogit_);
+  ImplStable<OpName::kLogspaceOut>(m, AtenLogspaceOut);
   ImplStable<OpName::kLshiftScalar>(m, AtenLshiftScalar);
   ImplStable<OpName::kLshiftTensor>(m, AtenLshiftTensor);
   ImplStable<OpName::kLstmInput>(m, AtenLstmInput);

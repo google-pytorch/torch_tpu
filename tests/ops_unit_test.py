@@ -23857,6 +23857,713 @@ class OpsUnitTest(TorchTpuVsCpuTestBase):
         compiled_add_overflow(x_c64.to("tpu")).cpu(), expected_inf
     )
 
+  @parameterized.named_parameters(
+      ("linspace", torch.linspace, {}),
+      ("logspace", torch.logspace, {"base": 2.0}),
+  )
+  def test_range_out_narrow_view(self, op, extra_kwargs):
+    def run(device):
+      base = torch.zeros(2, 3, dtype=torch.float32, device=device)
+      out = base.narrow(1, 1, 2)
+      ret = op(0, 3, steps=4, out=out, **extra_kwargs)
+      self.assertIs(ret, out)
+      self.assertEqual(ret.shape, (2, 2))
+      return base, ret
+
+    self.assert_close_tpu_vs_cpu(run, check_value=CheckValueMode.STRICT)
+
+  @parameterized.named_parameters(
+      ("linspace", torch.linspace, {}),
+      ("logspace", torch.logspace, {"base": 2.0}),
+  )
+  def test_range_out_reshape_2d(self, op, extra_kwargs):
+    def run(device):
+      out = torch.empty(2, 3, dtype=torch.float32, device=device)
+      ret = op(0, 5, steps=6, out=out, **extra_kwargs)
+      self.assertIs(ret, out)
+      self.assertEqual(ret.shape, (2, 3))
+      return ret
+
+    self.assert_close_tpu_vs_cpu(run, check_value=CheckValueMode.STRICT)
+
+  @parameterized.named_parameters(
+      ("linspace", torch.linspace, {}),
+      ("logspace", torch.logspace, {"base": 2.0}),
+  )
+  def test_range_out_permuted_3d(self, op, extra_kwargs):
+    def run(device):
+      base = torch.zeros(3, 3, 10, dtype=torch.float32, device=device)
+      out = base.permute(2, 0, 1)
+      ret = op(0, 4, steps=90, out=out, **extra_kwargs)
+      self.assertIs(ret, out)
+      self.assertEqual(ret.shape, (10, 3, 3))
+      return base, ret
+
+    self.assert_close_tpu_vs_cpu(run)
+
+  @parameterized.named_parameters(
+      ("linspace", torch.linspace, {}),
+      ("logspace", torch.logspace, {"base": 2.0}),
+  )
+  def test_range_out_strided_1d(self, op, extra_kwargs):
+    def run(device):
+      base = torch.zeros(6, dtype=torch.float32, device=device)
+      out = base[::2]
+      ret = op(0, 2, steps=3, out=out, **extra_kwargs)
+      self.assertIs(ret, out)
+      return base, ret
+
+    self.assert_close_tpu_vs_cpu(run, check_value=CheckValueMode.STRICT)
+
+  @parameterized.named_parameters(
+      ("linspace", torch.linspace, {}),
+      ("logspace", torch.logspace, {"base": 2.0}),
+  )
+  def test_range_out_scalar(self, op, extra_kwargs):
+    def run(device):
+      out_scalar = torch.empty((), dtype=torch.float32, device=device)
+      ret_scalar = op(3, 5, steps=1, out=out_scalar, **extra_kwargs)
+      self.assertIs(ret_scalar, out_scalar)
+      self.assertEqual(ret_scalar.shape, ())
+      return ret_scalar
+
+    self.assert_close_tpu_vs_cpu(run, check_value=CheckValueMode.STRICT)
+
+  @parameterized.named_parameters(
+      ("linspace", torch.linspace, {}),
+      ("logspace", torch.logspace, {"base": 2.0}),
+  )
+  def test_range_out_empty(self, op, extra_kwargs):
+    def run(device):
+      out_empty_2d = torch.empty(0, 3, dtype=torch.float32, device=device)
+      ret_empty_2d = op(0, 2, steps=0, out=out_empty_2d, **extra_kwargs)
+      self.assertIs(ret_empty_2d, out_empty_2d)
+      self.assertEqual(ret_empty_2d.shape, (0, 3))
+
+      out_resized_empty = torch.ones(4, dtype=torch.float32, device=device)
+      ret_resized_empty = op(
+          0, 2, steps=0, out=out_resized_empty, **extra_kwargs
+      )
+      self.assertIs(ret_resized_empty, out_resized_empty)
+      self.assertEqual(ret_resized_empty.shape, (0,))
+      return ret_empty_2d, ret_resized_empty
+
+    self.assert_close_tpu_vs_cpu(run, check_value=CheckValueMode.STRICT)
+
+  @parameterized.named_parameters(
+      ("float32_decades", 0, 3, 4, 10.0, torch.float32),
+      ("float32_descending", 1, 0, 2, 10.0, torch.float32),
+      ("int32_large_powers", 0, 9, 10, 10.0, torch.int32),
+      ("int64_large_powers", 0, 11, 12, 10.0, torch.int64),
+      ("int64_base3_powers", 0, 18, 19, 3.0, torch.int64),
+      ("int64_neg_base", -1, 3, 5, -2.0, torch.int64),
+      ("int8_neg_base", -1, 3, 5, -2.0, torch.int8),
+      ("step1_int32", 0.5, 2.0, 1, 10.0, torch.int32),
+      ("step1_int64", 0.5, 2.0, 1, 10.0, torch.int64),
+      ("step1_bool", -1.0, 1.0, 1, 10.0, torch.bool),
+  )
+  def test_logspace_exact_powers(self, start, end, steps, base, dtype):
+    def test_fn(device):
+      return torch.logspace(
+          start, end, steps=steps, base=base, dtype=dtype, device=device
+      )
+
+    self.assert_close_tpu_vs_cpu(test_fn, check_value=CheckValueMode.STRICT)
+
+  @parameterized.named_parameters(
+      ("int64_10_to_18", 0, 18, 19, 10.0, 1e-11),
+      ("int64_3_to_30", 0, 30, 31, 3.0, 1e-8),
+  )
+  def test_logspace_large_int64_powers(self, start, end, steps, base, rtol):
+    # Beyond ~2^40, TPU X64 double-float (48-bit significand) Pow diverges from
+    # CPU 53-bit IEEE f64 by up to ~1e-9 relative error.
+    def test_fn(device):
+      return torch.logspace(
+          start, end, steps=steps, base=base, dtype=torch.int64, device=device
+      )
+
+    self.assert_close_tpu_vs_cpu(test_fn, rtol=rtol, atol=1)
+
+  @parameterized.named_parameters(
+      ("neg_base_f64", -1, 1, 3, -2.0, torch.float64),
+      ("neg_base_f32", -1, 1, 3, -2.0, torch.float32),
+      ("neg_base_frac_f64", -0.5, 0.5, 3, -2.0, torch.float64),
+      ("neg_base_frac_f32", -0.5, 0.5, 3, -2.0, torch.float32),
+      ("zero_base_f64", -1, 1, 3, 0.0, torch.float64),
+      ("zero_base_f32", -1, 1, 3, 0.0, torch.float32),
+      ("neg_zero_base_f64", -1, 1, 3, -0.0, torch.float64),
+      ("neg_zero_base_f32", -1, 1, 3, -0.0, torch.float32),
+      ("neg_zero_base_odd_exp_f64", 1, 3, 2, -0.0, torch.float64),
+      ("neg_zero_base_odd_exp_f32", 1, 3, 2, -0.0, torch.float32),
+      ("nan_base_exp_zero_f64", -1, 1, 3, float("nan"), torch.float64),
+      ("inf_base_exp_zero_f64", -1, 1, 3, float("inf"), torch.float64),
+      ("inf_base_exp_zero_f32", -1, 1, 3, float("inf"), torch.float32),
+      ("neg_inf_base_neg_odd_f64", -1, 1, 3, float("-inf"), torch.float64),
+      ("neg_inf_base_neg_odd_f32", -1, 1, 3, float("-inf"), torch.float32),
+      (
+          "one_base_pos_inf_exp_f64",
+          float("inf"),
+          float("inf"),
+          2,
+          1.0,
+          torch.float64,
+      ),
+      (
+          "one_base_pos_inf_exp_f32",
+          float("inf"),
+          float("inf"),
+          2,
+          1.0,
+          torch.float32,
+      ),
+      (
+          "one_base_neg_inf_exp_f64",
+          float("-inf"),
+          float("-inf"),
+          2,
+          1.0,
+          torch.float64,
+      ),
+      (
+          "one_base_neg_inf_exp_f32",
+          float("-inf"),
+          float("-inf"),
+          2,
+          1.0,
+          torch.float32,
+      ),
+      (
+          "one_base_nan_exp_f64",
+          float("nan"),
+          float("nan"),
+          2,
+          1.0,
+          torch.float64,
+      ),
+      (
+          "one_base_nan_exp_f32",
+          float("nan"),
+          float("nan"),
+          2,
+          1.0,
+          torch.float32,
+      ),
+  )
+  def test_logspace_special_base_values(self, start, end, steps, base, dtype):
+    def test_fn(device):
+      res = torch.logspace(
+          start, end, steps=steps, base=base, dtype=dtype, device=device
+      )
+      res_cpu = res.cpu()
+      # IEEE 754 does not specify NaN signbits; verify signbit for all non-NaNs
+      # (including -0.0 and -inf) both on device and after host transfer (to
+      # catch DF64 -0.0 signbit loss on D2H).
+      device_signbit = torch.where(torch.isnan(res), False, torch.signbit(res))
+      host_signbit = torch.where(
+          torch.isnan(res_cpu), False, torch.signbit(res_cpu)
+      )
+      return res, device_signbit, host_signbit
+
+    self.assert_close_tpu_vs_cpu(test_fn, check_value=CheckValueMode.STRICT)
+
+  @parameterized.named_parameters(
+      ("float32_pos_then_neg", torch.float32, 0.0, -0.0),
+      ("float32_neg_then_pos", torch.float32, -0.0, 0.0),
+      ("float64_pos_then_neg", torch.float64, 0.0, -0.0),
+      ("float64_neg_then_pos", torch.float64, -0.0, 0.0),
+  )
+  def test_logspace_signed_zero_base_cache_isolation(
+      self, dtype, first_base, second_base
+  ):
+    # Run base=+0.0 and base=-0.0 back-to-back on the same thread so
+    # MakeBuffer's thread-local scalar cache cannot mask -0.0/+0.0 conflation
+    # across shards.
+    def test_fn(device):
+      first = torch.logspace(
+          -1, 1, 3, base=first_base, dtype=dtype, device=device
+      )
+      second = torch.logspace(
+          -1, 1, 3, base=second_base, dtype=dtype, device=device
+      )
+      first_cpu = first.cpu()
+      second_cpu = second.cpu()
+      return (
+          first,
+          torch.signbit(first),
+          torch.signbit(first_cpu),
+          second,
+          torch.signbit(second),
+          torch.signbit(second_cpu),
+      )
+
+    self.assert_close_tpu_vs_cpu(test_fn, check_value=CheckValueMode.STRICT)
+
+  def test_logspace_neg_one_base_inf_interior_exponents(self):
+    # Overflowing float32 interpolation steps produce +inf/-inf exponents at
+    # interior indices on both CPU and TPU, where (-1.0)**(+/-inf) == 1.0.
+    # (TPU DF64 float64 shares float32's exponent range, so 1e308 bounds
+    # overflow inputs to +/-inf before subtraction.)
+    def test_interior(device):
+      return torch.logspace(
+          -3e38, 3e38, steps=4, base=-1.0, dtype=torch.float32, device=device
+      )[1:-1]
+
+    self.assert_close_tpu_vs_cpu(
+        test_interior, check_value=CheckValueMode.STRICT
+    )
+
+  @parameterized.named_parameters(
+      ("float32_pos_inf", torch.float32, float("inf")),
+      ("float32_neg_inf", torch.float32, float("-inf")),
+      ("float64_pos_inf", torch.float64, float("inf")),
+      ("float64_neg_inf", torch.float64, float("-inf")),
+  )
+  def test_logspace_neg_one_base_inf_exponents(self, dtype, exp_bound):
+    # At index -1 with non-finite start == end, CPU produces NaN (end - NaN*0)
+    # while TPU preserves `end` via `is_last`; verify (-1.0)**(+/-inf) == 1.0
+    # directly on TPU for both float32 and float64.
+    actual = torch.logspace(
+        exp_bound, exp_bound, steps=2, base=-1.0, dtype=dtype, device="tpu"
+    )
+    self.assert_close(
+        golden_result=torch.tensor(1.0, dtype=dtype),
+        torch_tpu_result=actual[1].cpu(),
+        check_value=CheckValueMode.STRICT,
+    )
+
+  @parameterized.named_parameters(
+      ("f32_lt1_pos_base_pos_inf", 0.5, float("inf"), torch.float32, 0.0),
+      (
+          "f32_lt1_pos_base_neg_inf",
+          0.5,
+          float("-inf"),
+          torch.float32,
+          float("inf"),
+      ),
+      ("f32_lt1_neg_base_pos_inf", -0.5, float("inf"), torch.float32, 0.0),
+      (
+          "f32_lt1_neg_base_neg_inf",
+          -0.5,
+          float("-inf"),
+          torch.float32,
+          float("inf"),
+      ),
+      (
+          "f32_gt1_pos_base_pos_inf",
+          2.0,
+          float("inf"),
+          torch.float32,
+          float("inf"),
+      ),
+      ("f32_gt1_pos_base_neg_inf", 2.0, float("-inf"), torch.float32, 0.0),
+      (
+          "f32_gt1_neg_base_pos_inf",
+          -2.0,
+          float("inf"),
+          torch.float32,
+          float("inf"),
+      ),
+      ("f32_gt1_neg_base_neg_inf", -2.0, float("-inf"), torch.float32, 0.0),
+      ("f64_lt1_pos_base_pos_inf", 0.5, float("inf"), torch.float64, 0.0),
+      (
+          "f64_lt1_pos_base_neg_inf",
+          0.5,
+          float("-inf"),
+          torch.float64,
+          float("inf"),
+      ),
+      ("f64_lt1_neg_base_pos_inf", -0.5, float("inf"), torch.float64, 0.0),
+      (
+          "f64_lt1_neg_base_neg_inf",
+          -0.5,
+          float("-inf"),
+          torch.float64,
+          float("inf"),
+      ),
+      (
+          "f64_gt1_pos_base_pos_inf",
+          2.0,
+          float("inf"),
+          torch.float64,
+          float("inf"),
+      ),
+      ("f64_gt1_pos_base_neg_inf", 2.0, float("-inf"), torch.float64, 0.0),
+      (
+          "f64_gt1_neg_base_pos_inf",
+          -2.0,
+          float("inf"),
+          torch.float64,
+          float("inf"),
+      ),
+      ("f64_gt1_neg_base_neg_inf", -2.0, float("-inf"), torch.float64, 0.0),
+  )
+  def test_logspace_non_unit_base_inf_exponents(
+      self, base, exp_bound, dtype, expected_val
+  ):
+    # Index 1 preserves exact `end = +/-inf` via `is_last`; verify IEEE-754
+    # `base ** (+/-inf)` values and non-negative signbits for |base| < 1 and
+    # |base| > 1 both on device and after host transfer.
+    actual = torch.logspace(
+        exp_bound, exp_bound, steps=2, base=base, dtype=dtype, device="tpu"
+    )
+    actual_elem = actual[1]
+    actual_elem_cpu = actual_elem.cpu()
+    self.assert_close(
+        golden_result=(
+            torch.tensor(expected_val, dtype=dtype),
+            torch.tensor(False),
+            torch.tensor(False),
+        ),
+        torch_tpu_result=(
+            actual_elem_cpu,
+            torch.signbit(actual_elem).cpu(),
+            torch.signbit(actual_elem_cpu),
+        ),
+        check_value=CheckValueMode.STRICT,
+    )
+
+  @parameterized.named_parameters(
+      ("int32_above_f32_mantissa", 2**24 + 1, torch.int32),
+      ("int32_max", 2**31 - 1, torch.int32),
+      ("int32_min", -(2**31), torch.int32),
+      ("int64_above_f32_mantissa", 2**24 + 1, torch.int64),
+      ("int64_above_f64_mantissa", 2**53 + 1, torch.int64),
+      ("int64_max", 2**63 - 1, torch.int64),
+      ("int64_min", -(2**63), torch.int64),
+      ("uint32_above_f32_mantissa", 2**24 + 1, torch.uint32),
+      ("uint32_max", 2**32 - 1, torch.uint32),
+      ("uint64_above_f32_mantissa", 2**24 + 1, torch.uint64),
+      ("uint64_above_f64_mantissa", 2**53 + 1, torch.uint64),
+      ("uint64_max", 2**64 - 1, torch.uint64),
+  )
+  def test_linspace_step1_large_integer_bounds(self, start, dtype):
+    self.assert_close_tpu_vs_cpu(
+        lambda device: torch.linspace(
+            start, 0, steps=1, dtype=dtype, device=device
+        ),
+        check_value=CheckValueMode.STRICT,
+    )
+
+  @parameterized.named_parameters(
+      ("bool_subnormal_underflow", -50.0, 0.0, 10.0, torch.bool),
+      ("float32_base_one_huge_exp", 1e100, 0.0, 1.0, torch.float32),
+      ("int64_2_pow_50", 50.0, 0.0, 2.0, torch.int64),
+      ("uint64_2_pow_50", 50.0, 0.0, 2.0, torch.uint64),
+  )
+  def test_logspace_step1_host_pow_edge_cases(self, start, end, base, dtype):
+    self.assert_close_tpu_vs_cpu(
+        lambda device: torch.logspace(
+            start, end, steps=1, base=base, dtype=dtype, device=device
+        ),
+        check_value=CheckValueMode.STRICT,
+    )
+
+  @parameterized.named_parameters(
+      ("pos_zero_imag_f32", 1.0 + 0.0j, 10.0, torch.float32),
+      ("neg_zero_imag_f32", complex(1.0, -0.0), 10.0, torch.float32),
+      ("pos_zero_imag_f64", 1.0 + 0.0j, 10.0, torch.float64),
+      ("neg_zero_imag_i64", complex(3.0, -0.0), 2.0, torch.int64),
+  )
+  def test_logspace_step1_complex_zero_imag_real_out(self, start, base, dtype):
+    self.assert_close_tpu_vs_cpu(
+        lambda device: torch.logspace(
+            start,
+            2.0,
+            steps=1,
+            base=base,
+            out=torch.empty(1, dtype=dtype, device=device),
+        ),
+        check_value=CheckValueMode.STRICT,
+    )
+
+  @parameterized.named_parameters(
+      (
+          "logspace_c128_complex_bounds_step1",
+          "logspace",
+          1.1 + 0.3j,
+          2.3 - 0.7j,
+          1,
+          3.0,
+          torch.complex128,
+          1e-12,
+          1e-15,
+      ),
+      (
+          "logspace_c128_complex_bounds_step2",
+          "logspace",
+          1.1 + 0.3j,
+          2.3 - 0.7j,
+          2,
+          3.0,
+          torch.complex128,
+          1e-12,
+          1e-15,
+      ),
+      (
+          "logspace_c128_complex_bounds_step7",
+          "logspace",
+          1.1 + 0.3j,
+          2.3 - 0.7j,
+          7,
+          3.0,
+          torch.complex128,
+          1e-12,
+          1e-15,
+      ),
+      (
+          "logspace_c128_real_bounds_step7",
+          "logspace",
+          1.1,
+          2.3,
+          7,
+          10.0,
+          torch.complex128,
+          1e-12,
+          1e-15,
+      ),
+      (
+          "linspace_c128_complex_bounds_step7",
+          "linspace",
+          1.1 + 0.3j,
+          2.3 - 0.7j,
+          7,
+          None,
+          torch.complex128,
+          1e-12,
+          1e-15,
+      ),
+      (
+          "logspace_c64_step1_complex_bound",
+          "logspace",
+          16.0 + 2.0**-20 + 0.5j,
+          0.0,
+          1,
+          10.0,
+          torch.complex64,
+          None,
+          None,
+      ),
+  )
+  def test_range_high_precision_complex(
+      self, op_name, start, end, steps, base, dtype, rtol, atol
+  ):
+    def test_fn(device):
+      if op_name == "logspace":
+        return torch.logspace(
+            start, end, steps=steps, base=base, dtype=dtype, device=device
+        )
+      return torch.linspace(start, end, steps=steps, dtype=dtype, device=device)
+
+    kwargs = {}
+    if rtol is not None:
+      kwargs["rtol"] = rtol
+      kwargs["atol"] = atol
+    self.assert_close_tpu_vs_cpu(test_fn, **kwargs)
+
+  @parameterized.named_parameters(
+      ("linspace_f8_e4m3_s0", torch.linspace, torch.float8_e4m3fn, 0),
+      ("linspace_f8_e4m3_s1", torch.linspace, torch.float8_e4m3fn, 1),
+      ("linspace_f8_e5m2_s0", torch.linspace, torch.float8_e5m2, 0),
+      ("linspace_f8_e5m2_s1", torch.linspace, torch.float8_e5m2, 1),
+      ("logspace_f8_e4m3_s0", torch.logspace, torch.float8_e4m3fn, 0),
+      ("logspace_f8_e4m3_s1", torch.logspace, torch.float8_e4m3fn, 1),
+      ("logspace_f8_e5m2_s0", torch.logspace, torch.float8_e5m2, 0),
+      ("logspace_f8_e5m2_s1", torch.logspace, torch.float8_e5m2, 1),
+      ("linspace_f4_s0", torch.linspace, torch.float4_e2m1fn_x2, 0),
+      ("logspace_f4_s0", torch.logspace, torch.float4_e2m1fn_x2, 0),
+      ("linspace_uint16_s0", torch.linspace, torch.uint16, 0),
+      ("linspace_uint16_s1", torch.linspace, torch.uint16, 1),
+      ("logspace_uint16_s0", torch.logspace, torch.uint16, 0),
+      ("logspace_uint16_s1", torch.logspace, torch.uint16, 1),
+  )
+  def test_range_small_steps_special_dtypes(self, op, dtype, steps):
+    def test_fn(device):
+      res = op(1, 3, steps=steps, dtype=dtype, device=device)
+      if dtype == torch.float4_e2m1fn_x2:
+        return res.view(torch.uint8)
+      if dtype in (torch.float8_e4m3fn, torch.float8_e5m2):
+        return res.to(torch.float32)
+      return res
+
+    self.assert_close_tpu_vs_cpu(test_fn, check_value=CheckValueMode.STRICT)
+
+  @parameterized.named_parameters(
+      ("linspace", torch.linspace),
+      ("logspace", torch.logspace),
+  )
+  def test_range_float4_zero_steps_2d_out(self, op):
+    def test_fn(device):
+      out_2d = torch.empty(0, 3, dtype=torch.float4_e2m1fn_x2, device=device)
+      ret_2d = op(1, 3, steps=0, out=out_2d)
+      self.assertIs(ret_2d, out_2d)
+      self.assertEqual(ret_2d.shape, (0, 3))
+      return ret_2d.view(torch.uint8)
+
+    self.assert_close_tpu_vs_cpu(test_fn, check_value=CheckValueMode.STRICT)
+
+  @parameterized.named_parameters(
+      (
+          "linspace_int32_step1_unused_end",
+          "linspace",
+          0,
+          1e10,
+          1,
+          None,
+          torch.int32,
+      ),
+      (
+          "logspace_int32_step1_unused_end",
+          "logspace",
+          0,
+          1e10,
+          1,
+          10.0,
+          torch.int32,
+      ),
+      (
+          "linspace_f32_step0_unused_huge_start",
+          "linspace",
+          1e300,
+          0,
+          0,
+          None,
+          torch.float32,
+      ),
+      (
+          "logspace_f32_step0_unused_huge_start",
+          "logspace",
+          1e300,
+          0,
+          0,
+          10.0,
+          torch.float32,
+      ),
+      (
+          "linspace_c64_step0_unused_huge_complex",
+          "linspace",
+          1e300 + 0j,
+          0,
+          0,
+          None,
+          torch.complex64,
+      ),
+      (
+          "logspace_c64_step0_unused_huge_complex",
+          "logspace",
+          1e300 + 0j,
+          0,
+          0,
+          10.0,
+          torch.complex64,
+      ),
+      (
+          "linspace_f8_e4m3_step1",
+          "linspace",
+          1.5,
+          2.5,
+          1,
+          None,
+          torch.float8_e4m3fn,
+      ),
+      (
+          "linspace_f8_e5m2_step1",
+          "linspace",
+          1.5,
+          2.5,
+          1,
+          None,
+          torch.float8_e5m2,
+      ),
+      (
+          "logspace_f8_e4m3_step1",
+          "logspace",
+          1.0,
+          2.0,
+          1,
+          2.0,
+          torch.float8_e4m3fn,
+      ),
+      (
+          "logspace_f8_e5m2_step1",
+          "logspace",
+          1.0,
+          2.0,
+          1,
+          2.0,
+          torch.float8_e5m2,
+      ),
+  )
+  def test_range_compiled_small_steps_unused_bounds_and_fp8(
+      self, op_name, start, end, steps, base, dtype
+  ):
+    torch.compiler.reset()
+
+    def make_range(device):
+      if op_name == "logspace":
+        res = torch.logspace(
+            start, end, steps=steps, base=base, dtype=dtype, device=device
+        )
+      else:
+        res = torch.linspace(
+            start, end, steps=steps, dtype=dtype, device=device
+        )
+      if dtype in (torch.float8_e4m3fn, torch.float8_e5m2):
+        return res.to(torch.float32)
+      return res
+
+    def test_fn(device):
+      if device == "cpu":
+        return make_range("cpu")
+      compiled = torch.compile(
+          lambda: make_range(device), backend="tpu", fullgraph=True
+      )
+      return compiled()
+
+    self.assert_close_tpu_vs_cpu(test_fn, check_value=CheckValueMode.STRICT)
+
+  @parameterized.named_parameters(
+      ("logspace_f32_step1_unused_complex_end", "logspace", 0, 1 + 1j, 1, 10.0),
+      (
+          "linspace_f32_step0_unused_complex_bounds",
+          "linspace",
+          1e300 + 0j,
+          0,
+          0,
+          None,
+      ),
+      (
+          "logspace_f32_step0_unused_complex_bounds",
+          "logspace",
+          1e300 + 0j,
+          0,
+          0,
+          10.0,
+      ),
+  )
+  def test_range_fx_compile_out_unused_complex_bounds(
+      self, op_name, start, end, steps, base
+  ):
+    def make_out(device):
+      out = torch.empty(steps, dtype=torch.float32, device=device)
+      if op_name == "logspace":
+        return torch.logspace(start, end, steps=steps, base=base, out=out)
+      return torch.linspace(start, end, steps=steps, out=out)
+
+    self.assert_close_tpu_vs_cpu(make_out, check_value=CheckValueMode.STRICT)
+
+    out_tpu = torch.empty(steps, dtype=torch.float32, device="tpu")
+    with execution_mode.set_eager_mode(
+        execution_mode.EagerMode._INTERNAL_COMPILE_FX_GRAPH
+    ):
+      if op_name == "logspace":
+        torch.logspace(start, end, steps=steps, base=base, out=out_tpu)
+      else:
+        torch.linspace(start, end, steps=steps, out=out_tpu)
+    mlir_text = tpu_torch_compile.serialize_mlir_text(
+        tpu_torch_compile.build_mlir([out_tpu], [])
+    )
+    self.assertNotEmpty(mlir_text)
+
 
 class OpsCustomOpUnitTest(TorchTpuVsCpuTestBase):
   """Tests for custom ops."""

@@ -559,6 +559,7 @@ enum class OpName {
   kLogitBackwardGradInput,
   kLogitOut,
   kLogit_,
+  kLogspaceOut,
   kLshiftScalar,
   kLshiftTensor,
   kLstmInput,
@@ -2000,6 +2001,8 @@ ToString(  // NOLINT(google-readability-function-size)
       return "logit.out";
     case OpName::kLogit_:
       return "logit_";
+    case OpName::kLogspaceOut:
+      return "logspace.out";
     case OpName::kLshiftScalar:
       return "__lshift__.Scalar";
     case OpName::kLshiftTensor:
