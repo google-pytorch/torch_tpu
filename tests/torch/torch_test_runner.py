@@ -47,7 +47,6 @@ from absl import app
 from absl.testing import absltest
 import pytest
 
-import torch
 import torch_tpu  # pylint: disable=unused-import  # noqa: F401
 from torch.testing._internal import common_device_type  # pylint: disable=g-bad-import-order
 from torch.testing._internal import common_utils
@@ -60,7 +59,7 @@ _PYTORCH_TEST_REPO_NAME: Final = "pytorch_test"
 
 # Intentionally keep it close to the latest PyTorch version to leverage
 # newly introduced accelerator testing APIs.
-_MINIMAL_TORCH_VERSION: Final = "2.15"
+_MINIMAL_TORCH_VERSION: Final[tuple[int, int]] = (2, 15)
 
 # Capabilities declared on TPU for `@requires_capabilities(...)` tests:
 # True runs the test, False skips it. Untriaged capabilities are omitted so
@@ -261,9 +260,10 @@ def main(argv: Sequence[str]) -> None:
 
   # Early exit on older PyTorch versions where the accelerator testing APIs
   # used by this runner are not available.
-  if torch.__version__ < _MINIMAL_TORCH_VERSION:
+  if annotations.get_torch_version() < _MINIMAL_TORCH_VERSION:
+    min_version_str = ".".join(str(part) for part in _MINIMAL_TORCH_VERSION)
     sys.exit(
-        f"ERROR: Please use v{_MINIMAL_TORCH_VERSION}+ to run device-generic"
+        f"ERROR: Please use v{min_version_str}+ to run device-generic"
         " tests with TorchTPU."
     )
 
