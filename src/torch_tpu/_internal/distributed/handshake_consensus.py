@@ -957,12 +957,9 @@ class CollectiveHandshakeConsensus:
     while True:
       # `or` is evaluated lazily, so only the first rule that applies gives
       # responses in this iteration. R2 never applies to a pending cluster part
-      # that R3 applies to. R2 and R3 see the same pending requests, so they
-      # share the pending cluster parts.
-      pending_parts = self._pending.pending_parts()
+      # that R3 applies to.
       new_responses = (
-          self._apply_agreement_rule(pending_parts)
-          or self._apply_deadlock_rule()
+          self._apply_agreement_rule() or self._apply_deadlock_rule()
       )
       if not new_responses:
         # No rule applies in this iteration, so nothing changes before the
@@ -992,22 +989,26 @@ class CollectiveHandshakeConsensus:
         responses[request.rank] = self._reject(request)
     return responses
 
-  def _apply_agreement_rule(
-      self, pending_parts: Sequence[_PendingClusterPart]
-  ) -> dict[int, CollectiveHandshakeResponse]:
+  def _apply_agreement_rule(self) -> dict[int, CollectiveHandshakeResponse]:
     """Applies R2 Agreement to the pending cluster parts.
-
-    Args:
-      pending_parts: All pending cluster parts.
 
     Returns:
       The responses to the accepted requests, by rank.
     """
-    in_agreement = [
-        pending_part
-        for pending_part in pending_parts
-        if _agreement_rule_applies(pending_part, self._rejections)
-    ]
+    if self._rejections.all_ranks_are_settled():
+      # No pending cluster part was complete when the previous `submit`
+      # returned, so only `latest_pending_part` can be complete now; removing
+      # it clears `latest_pending_part` for subsequent `_apply_rules` passes.
+      latest = self._pending.latest_pending_part
+      if latest is None or not latest.is_complete():
+        return {}
+      in_agreement = [latest]
+    else:
+      in_agreement = [
+          pending_part
+          for pending_part in self._pending.pending_parts()
+          if _agreement_rule_applies(pending_part, self._rejections)
+      ]
     responses: dict[int, CollectiveHandshakeResponse] = {}
     for pending_part in in_agreement:
       self._pending.remove_pending_part(pending_part)
