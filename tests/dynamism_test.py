@@ -2311,6 +2311,10 @@ class DynamismTest(seed_test_utils.RepeatableTest):
       dict(testcase_name="tall_n_bounded", batch=3, m=6, n=4, lu_dim=2),
       dict(testcase_name="wide_n_bounded", batch=4, m=3, n=5, lu_dim=2),
   )
+  @utils.skip_if_msan(
+      "CPU torch.linalg.lu_factor triggers an MSAN false positive in"
+      " uninstrumented Fortran LAPACK (sgetrf_)."
+  )
   def test_lu_unpack_rectangular_batched_dynamic(
       self, batch: int, m: int, n: int, lu_dim: int
   ) -> None:
