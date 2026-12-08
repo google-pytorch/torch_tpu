@@ -205,9 +205,7 @@ def _initialize_weights_and_biases(module: nn.Module) -> None:
       rope_init_fn = modeling_qwen3_5_moe.ROPE_INIT_FUNCTIONS[module.rope_type]
     else:
       rope_init_fn = module.compute_default_rope_parameters
-    inv_freq, attention_scaling = rope_init_fn(
-        module.config, module.inv_freq.device
-    )
+    inv_freq, attention_scaling = rope_init_fn(module.config)
     with torch.no_grad():
       module.inv_freq.copy_(inv_freq)
       module.original_inv_freq.copy_(inv_freq)

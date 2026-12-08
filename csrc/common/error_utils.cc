@@ -255,7 +255,9 @@ std::optional<std::string> ValidateLastChar(const std::string_view message) {
   //   - '>': covers error messages ending with templated types
   //   - "'": covers error messages ending with quoted devices or arbitrary
   //          strings (e.g. 'tpu')
-  constexpr std::string_view kAllowedCharacters = "])}>'";
+  //   - '"': covers error messages ending with double-quoted strings (e.g.
+  //          Python repr of strings containing single quotes)
+  constexpr std::string_view kAllowedCharacters = "])}>'\"";
 
   ABSL_CHECK(  // CRASH_OK
       !message.empty())
@@ -734,11 +736,20 @@ class ErrorFormatChecker {
     if (internal::IsUserMessage(error.status())) {
       return;
     }
+    const auto& source = error.thrown_from();
+    CheckOrDie(error.status().message(), source.file, source.line,
+               source.function);
+  }
+
+  // Checks that `message` follows the guidelines and crashes via
+  // ABSL_LOG(FATAL) with an explanation of all violations if it doesn't.
+  void CheckOrDie(const std::string_view message, const std::string_view file,
+                  const int line, const std::string_view function) {
     violations_.clear();
-    CheckMessage(error.status().message());
+    CheckMessage(message);
     if (!violations_.empty()) {
       ABSL_LOG(FATAL)  // CRASH_OK
-          << ExplainViolations(error);
+          << ExplainViolations(message, file, line, function);
     }
   }
 
@@ -898,14 +909,14 @@ class ErrorFormatChecker {
   }
 
   // Formats a detailed log message explaining the recorded violations.
-  [[nodiscard]] std::string ExplainViolations(const TtError& error) const {
-    const auto& source = error.thrown_from();
+  [[nodiscard]] std::string ExplainViolations(
+      const std::string_view message, const std::string_view file,
+      const int line, const std::string_view function) const {
     return absl::StrCat(
-        source.file, ":", source.line,
-        ": Bad error message format in function '", source.function,
+        file, ":", line, ": Bad error message format in function '", function,
         "' (please follow go/tt-error-guide).\n\n"  //
         "Actual error message:\n",
-        "  '", error.status().message(),
+        "  '", message,
         "'\n\n"  //
         "What's wrong with it:\n",
         absl::StrJoin(violations_, /* separator= */ "\n",
@@ -975,6 +986,15 @@ bool ShouldCheckErrorFormat() {
   }
   return GetBooleanEnvOnce<kTorchTpuInternalCheckErrorFormatEnvVar>().value_or(
       false);
+}
+
+void MaybeCheckErrorMessageFormatOrDie(const std::string_view message,
+                                       const std::string_view file,
+                                       const int line,
+                                       const std::string_view function) {
+  if (ShouldCheckErrorFormat()) {
+    ErrorFormatChecker().CheckOrDie(message, file, line, function);
+  }
 }
 
 absl::StatusOr<int64_t> SafeAdd(const int64_t x, const int64_t y) {

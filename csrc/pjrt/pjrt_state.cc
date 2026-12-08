@@ -51,6 +51,7 @@
 #include "tsl/profiler/lib/profiler_interface.h"
 #include "xla/backends/profiler/plugin/plugin_tracer.h"  // IWYU pragma: keep for xla::profiler::PluginTracer
 #include "xla/backends/profiler/plugin/profiler_c_api.h"
+#include "xla/future.h"
 #include "xla/layout.h"
 #include "xla/pjrt/c/pjrt_c_api.h"
 #include "xla/pjrt/c/pjrt_c_api_helpers.h"
@@ -525,9 +526,37 @@ absl::StatusOr<xla::Layout> PjrtBackend::GetDefaultLayout(
   return default_layout_cache_.Get(*client, element_type, dims);
 }
 
+void PjrtBackend::RetainUntilReady(
+    xla::Future<> future,
+    std::vector<std::shared_ptr<xla::PjRtBuffer>> ephemeral_buffers) {
+  {
+    absl::MutexLock lock(ephemeral_callbacks_mu_);
+    ++pending_ephemeral_callbacks_;
+  }
+  std::move(future).OnReady([this, buffers = std::move(ephemeral_buffers)](
+                                const absl::Status&) mutable {
+    // Destroy buffers before the decrement lets `Shutdown()` destroy the
+    // client.
+    buffers.clear();
+    absl::MutexLock lock(ephemeral_callbacks_mu_);
+    --pending_ephemeral_callbacks_;
+  });
+}
+
 void PjrtBackend::Shutdown() {
   if (IsInBadFork()) {
     return;
+  }
+  // Wait until every `RetainUntilReady()` callback has destroyed its buffers.
+  // Do not hold `mutex_` while waiting: a runtime thread that must run one of
+  // these callbacks can first block on `mutex_`, for example in `GetClient()`.
+  {
+    const auto no_pending_callbacks = [this] {
+      ephemeral_callbacks_mu_.AssertReaderHeld();  // For annotalysis.
+      return pending_ephemeral_callbacks_ == 0;
+    };
+    absl::MutexLock cb_lock(ephemeral_callbacks_mu_);
+    ephemeral_callbacks_mu_.Await(absl::Condition(&no_pending_callbacks));
   }
   absl::MutexLock lock(mutex_);
   if (!init_attempted_) {

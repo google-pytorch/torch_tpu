@@ -123,6 +123,14 @@ inline constexpr absl::StatusCode kPythonRuntimeError =
 // even in builds where it's disabled.
 [[nodiscard]] bool ShouldCheckErrorFormat();
 
+// Validates `message` against the TorchTPU error message guidelines
+// (go/tt-error-guide) and aborts via ABSL_LOG(FATAL) if
+// `ShouldCheckErrorFormat()` is true and any violations are found. No-op when
+// `ShouldCheckErrorFormat()` is false.
+void MaybeCheckErrorMessageFormatOrDie(std::string_view message,
+                                       std::string_view file, int line,
+                                       std::string_view function);
+
 // Returns true if debug checks are enabled via the
 // TORCH_TPU_ENABLE_DEBUG_CHECKS environment variable. This function is
 // memorized, so calling it is cheap and will always return the same value even
@@ -1331,7 +1339,7 @@ struct is_status_or_ref<absl::StatusOr<T&>> : std::true_type {};
 //   TT_IS_EMPTY_I_(foo), which in turn will expand to
 //   TT_IS_EMPTY_INNER_(_, foo), which will expand to 1.
 #define TT_IS_EMPTY_(...) TT_IS_EMPTY_I_(__VA_ARGS__)
-#define TT_IS_EMPTY_I_(...) TT_IS_EMPTY_INNER_(_ __VA_OPT__(, )##__VA_ARGS__)
+#define TT_IS_EMPTY_I_(...) TT_IS_EMPTY_INNER_(_ __VA_OPT__(, ) ##__VA_ARGS__)
 
 #define TT_EAT_(...)
 #define TT_REM_(...) __VA_ARGS__
