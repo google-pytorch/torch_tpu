@@ -2338,12 +2338,9 @@ class DynamicLinalgTest(seed_test_utils.RepeatableTest):
       compiled = torch.compile(fn, backend="tpu")
 
       for batch, n, nrhs in ((3, 4, 5), (5, 6, 7)):
-        a_cpu = (
-            torch.eye(n, dtype=torch.float32).unsqueeze(0).repeat(batch, 1, 1)
-            * 3.0
-        )
-        a_cpu = a_cpu + 0.2 * torch.randn(batch, n, n)
-        lu_cpu, pivots_cpu = torch.linalg.lu_factor(a_cpu)
+        # Avoid CPU torch.linalg.lu_factor because its LAPACK call fails MSAN.
+        lu_cpu = 3.0 * torch.eye(n) + 0.2 * torch.randn(batch, n, n)
+        pivots_cpu = torch.randint(1, n + 1, (batch, n), dtype=torch.int32)
         b_cpu = torch.randn(batch, n, nrhs, dtype=torch.float32)
 
         lu = lu_cpu.to(self.device).detach().requires_grad_(True)

@@ -2328,8 +2328,10 @@ class DynamismTest(seed_test_utils.RepeatableTest):
     def mark_dynamic(lu: torch.Tensor, unused_pivots: torch.Tensor) -> None:
       dynamism.mark_dynamic(lu, lu_dim, 2, 8)
 
-    a_cpu = torch.randn(batch, m, n, dtype=torch.float32)
-    lu_cpu, pivots_cpu = torch.linalg.lu_factor(a_cpu)
+    # Avoid CPU torch.linalg.lu_factor because its LAPACK call fails MSAN.
+    lu_cpu = torch.randn(batch, m, n, dtype=torch.float32)
+    # unpack_pivots=False ignores pivot values.
+    pivots_cpu = torch.ones(batch, min(m, n), dtype=torch.int32)
     self._run_bounded_dynamism_test(fn, mark_dynamic, lu_cpu, pivots_cpu)
 
   @parameterized.named_parameters(
