@@ -84,8 +84,8 @@ _TPU_DECOMPOSITIONS = get_decompositions([
 
 _ExpectedTypes: TypeAlias = torch.Tensor | torch.nn.Module | torch.SymInt
 # Maximum number of dynamic shape buckets allowed per compilation, matching the
-# worker limit of StaticCompiler._async_compile_executor.
-_MAX_DYNAMIC_BUCKETS = 8
+# worker limit of the shared async compilation executor.
+_MAX_DYNAMIC_BUCKETS = compiler.ASYNC_COMPILE_MAX_WORKERS
 
 
 def get_default_cpu_backend() -> str:
@@ -1231,7 +1231,7 @@ class TpuBackend:
               logging.exception("debug_callback crashed.")
               raise
 
-          compiler.StaticCompiler._async_compile_executor.submit(wait_and_call)
+          compiler.ASYNC_COMPILE_EXECUTOR.submit(wait_and_call)
         else:
           debug_callback(debug)
 

@@ -33,7 +33,9 @@ from torch_tpu._internal.utils import annotations
 from torch_tpu._internal.benchmarks import xprof_adapter
 
 EagerMode: TypeAlias = execution_mode.EagerMode
-_fx_to_mlir_lock = threading.RLock()
+# Process-wide reentrant lock serializing symbolic tracing and its
+# process-global export-mode RNG generator overrides.
+TRACE_LOCK = threading.RLock()
 
 __all__ = [
     "ExportedMlir",
@@ -575,7 +577,7 @@ def fx_to_mlir(
     else:
       internal_layouts = []
 
-    with _fx_to_mlir_lock, _isolated_fx_name_scopes():
+    with TRACE_LOCK, _isolated_fx_name_scopes():
       # Run the module through the EagerLikeFxInterpreter with MLIR location
       # tracebacks enabled by default so that the MLIR we generate has file
       # location info.

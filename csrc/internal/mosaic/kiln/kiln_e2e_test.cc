@@ -915,8 +915,9 @@ TEST_F(KilnE2eTest, PipelinedBlocksInAnyOrder) {
                 {{.hbm = in, .block_shape = {kChunk}, .region = chunk}},
                 {{.hbm = reversed,
                   .block_shape = {kChunk},
-                  .block_index =
-                      [last_pair](Scalar step) { return last_pair - step / 2; },
+                  .block_index = [last_pair](Scalar step) {
+                    return last_pair - step / 2;
+                  },
                   .region = chunk},
                  {.hbm = uneven,
                   .block_shape = {kChunk},

@@ -54,6 +54,13 @@ from torch_tpu._internal.utils import utils
 from torch_tpu._internal.benchmarks import xprof_adapter
 
 
+ASYNC_COMPILE_MAX_WORKERS = 8
+ASYNC_COMPILE_EXECUTOR = concurrent.futures.ThreadPoolExecutor(
+    max_workers=ASYNC_COMPILE_MAX_WORKERS,
+    thread_name_prefix="tpu_async_compile",
+)
+
+
 @dataclasses.dataclass
 class CompilationContext:
   """Compilation state for a single graph module.
@@ -380,10 +387,6 @@ class StaticCompiler(Compiler):
   programs with dynamic shapes by raising an exception.
   """
 
-  _async_compile_executor = concurrent.futures.ThreadPoolExecutor(
-      max_workers=8, thread_name_prefix="tpu_async_compile"
-  )
-
   def __init__(self, *args, async_compile: bool = False, **kwargs):
     """Initializes a StaticCompiler instance.
 
@@ -616,7 +619,7 @@ class StaticCompiler(Compiler):
       )
 
     if self._async_compile:
-      future = StaticCompiler._async_compile_executor.submit(
+      future = ASYNC_COMPILE_EXECUTOR.submit(
           self._compile,
           graph_module,
           example_inputs,
