@@ -354,15 +354,6 @@ class TpuOnlyErrorTest(et.TpuOnlyErrorTestBase):
       with torch.tpu.LayoutContext(layout):
         t.to(et.device())
 
-  @et.why_tpu_only("TODO: support complex128 dtype on TPU")
-  def test_fill_complex128(self):
-    with et.assert_raises_message(
-        NotImplementedError,
-        tpu="""fill_(): complex128 dtype is not supported""",
-    ):
-      t = torch.empty((2, 2), dtype=torch.complex128, device=et.device())
-      t.fill_(1.0)
-
   @et.why_tpu_only(
       "TPU masked_scatter uses int32 source offsets. GPU supports larger"
       " offsets."
@@ -660,25 +651,6 @@ Please use clone() or contiguous() to copy the tensor before writing""",
       with et.assert_raises_message(
           NotImplementedError,
           tpu=f"""{op_name}(): TorchTPU does not yet support dtype complex32""",
-      ):
-        fn()
-
-  @et.why_tpu_only("TODO: support complex128 dtype on TPU.")
-  def test_tensor_factories_complex128_unsupported(self):
-    t = torch.empty((2, 3), dtype=torch.float32, device=et.device())
-    for op_name, fn in (
-        (
-            "full",
-            lambda: torch.full(
-                (2, 3), 1.0, dtype=torch.complex128, device=et.device()
-            ),
-        ),
-        ("full_like", lambda: torch.full_like(t, 1.0, dtype=torch.complex128)),
-        ("new_full", lambda: t.new_full((2, 3), 1.0, dtype=torch.complex128)),
-    ):
-      with et.assert_raises_message(
-          NotImplementedError,
-          tpu=f"""{op_name}(): complex128 dtype is not supported""",
       ):
         fn()
 

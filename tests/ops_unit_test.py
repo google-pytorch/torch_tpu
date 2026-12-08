@@ -6408,6 +6408,31 @@ class OpsUnitTest(TorchTpuVsCpuTestBase):
     start_inplace_scalar.lerp_(end, 0.5)
     self.assertEqual(start_inplace_scalar, expected_scalar)
 
+    # Test high-precision complex128 and float64 scalar weights (eager and
+    # compiled) to verify scalar lowering does not downcast to complex64.
+    start_cpu = start.cpu()
+    end_cpu = end.cpu()
+    for weight_scalar in (complex(1.0 + 1e-9, -2.0 - 1e-9), 0.5 + 1e-9):
+      expected_hp = torch.lerp(start_cpu, end_cpu, weight_scalar)
+      utils.assert_close(
+          torch.lerp(start, end, weight_scalar).cpu(),
+          expected_hp,
+          rtol=1e-12,
+          atol=1e-12,
+      )
+      compiled_hp = torch.compile(
+          lambda a, b, w=weight_scalar: torch.lerp(a, b, w),
+          backend="tpu",
+          fullgraph=True,
+          dynamic=False,
+      )
+      utils.assert_close(
+          compiled_hp(start, end).cpu(),
+          expected_hp,
+          rtol=1e-12,
+          atol=1e-12,
+      )
+
     # Compare TPU vs CPU execution.
     self.assert_close_tpu_vs_cpu(
         lambda dev: torch.lerp(
@@ -23582,6 +23607,255 @@ class OpsUnitTest(TorchTpuVsCpuTestBase):
     base_tpu = torch.zeros((1, 1, 8), dtype=torch.float32, device="tpu")
     op(x_cpu.to("tpu"), (1, 1), out=base_tpu[:, :, 1:7])
     utils.assert_close(base_tpu.cpu(), base_cpu)
+
+  @parameterized.named_parameters(
+      dict(testcase_name="scalar_0d", shape=()),
+      dict(testcase_name="empty", shape=(0, 3)),
+      dict(testcase_name="2d", shape=(2, 3)),
+  )
+  def test_complex128_fill_and_full_exact(self, shape):
+    high_prec_scalar = complex(1.0 + 1e-9, -2.0 - 1e-9)
+
+    # Eager fill_, full, full_like, new_full.
+    expected = torch.full(shape, high_prec_scalar, dtype=torch.complex128)
+    actual_full = torch.full(
+        shape, high_prec_scalar, dtype=torch.complex128, device="tpu"
+    )
+    utils.assert_close(actual_full.cpu(), expected, rtol=0, atol=0)
+
+    actual_fill = torch.empty(shape, dtype=torch.complex128, device="tpu")
+    actual_fill.fill_(high_prec_scalar)
+    utils.assert_close(actual_fill.cpu(), expected, rtol=0, atol=0)
+
+    template_tpu = torch.empty(shape, dtype=torch.complex128, device="tpu")
+    utils.assert_close(
+        torch.full_like(template_tpu, high_prec_scalar).cpu(),
+        expected,
+        rtol=0,
+        atol=0,
+    )
+    utils.assert_close(
+        template_tpu.new_full(shape, high_prec_scalar).cpu(),
+        expected,
+        rtol=0,
+        atol=0,
+    )
+
+    # Compiled full and fill_.
+    compiled_full = torch.compile(
+        lambda: torch.full(
+            shape, high_prec_scalar, dtype=torch.complex128, device="tpu"
+        ),
+        backend="tpu",
+        fullgraph=True,
+        dynamic=False,
+    )
+    utils.assert_close(compiled_full().cpu(), expected, rtol=0, atol=0)
+
+    compiled_fill = torch.compile(
+        lambda t: t.clone().fill_(high_prec_scalar),
+        backend="tpu",
+        fullgraph=True,
+        dynamic=False,
+    )
+    utils.assert_close(
+        compiled_fill(template_tpu).cpu(), expected, rtol=0, atol=0
+    )
+
+  def test_complex128_fill_non_contiguous_view_exact(self):
+    high_prec_scalar = complex(1.0 + 1e-9, -2.0 - 1e-9)
+    init = torch.zeros((2, 4), dtype=torch.complex128)
+    expected = init.clone()
+    expected[:, ::2].fill_(high_prec_scalar)
+
+    actual_eager = init.to("tpu")
+    actual_eager[:, ::2].fill_(high_prec_scalar)
+    utils.assert_close(actual_eager.cpu(), expected, rtol=0, atol=0)
+
+    def fill_view(t):
+      out = t.clone()
+      out[:, ::2].fill_(high_prec_scalar)
+      return out
+
+    compiled_fill_view = torch.compile(
+        fill_view, backend="tpu", fullgraph=True, dynamic=False
+    )
+    utils.assert_close(
+        compiled_fill_view(init.to("tpu")).cpu(), expected, rtol=0, atol=0
+    )
+
+  def test_complex128_scalar_add_and_casts(self):
+    high_prec_scalar = complex(1.0 + 1e-9, -2.0 - 1e-9)
+    base_c128 = torch.tensor(
+        [0.5 - 0.25j, -1.5 + 0.75j], dtype=torch.complex128
+    )
+    base_f64 = torch.tensor([0.5, -1.5], dtype=torch.float64)
+
+    # Complex128 + complex128 scalar (eager + compiled).
+    expected_add = base_c128 + high_prec_scalar
+    utils.assert_close(
+        (base_c128.to("tpu") + high_prec_scalar).cpu(),
+        expected_add,
+        rtol=1e-12,
+        atol=1e-12,
+    )
+    compiled_add = torch.compile(
+        lambda t: t + high_prec_scalar,
+        backend="tpu",
+        fullgraph=True,
+        dynamic=False,
+    )
+    utils.assert_close(
+        compiled_add(base_c128.to("tpu")).cpu(),
+        expected_add,
+        rtol=1e-12,
+        atol=1e-12,
+    )
+
+    # Float64 tensor + complex128 scalar exercises CastInputs (f64 -> c128);
+    # writing into a complex64 `out` buffer also exercises CastOutputs
+    # (c128 -> c64).
+    expected_f64_add = torch.add(base_f64, high_prec_scalar)
+    utils.assert_close(
+        torch.add(base_f64.to("tpu"), high_prec_scalar).cpu(),
+        expected_f64_add,
+        rtol=1e-12,
+        atol=1e-12,
+    )
+    compiled_f64_add = torch.compile(
+        lambda t: torch.add(t, high_prec_scalar),
+        backend="tpu",
+        fullgraph=True,
+        dynamic=False,
+    )
+    utils.assert_close(
+        compiled_f64_add(base_f64.to("tpu")).cpu(),
+        expected_f64_add,
+        rtol=1e-12,
+        atol=1e-12,
+    )
+
+    out_c64_cpu = torch.empty(2, dtype=torch.complex64)
+    torch.add(base_f64, high_prec_scalar, out=out_c64_cpu)
+    out_c64_tpu = torch.empty(2, dtype=torch.complex64, device="tpu")
+    torch.add(base_f64.to("tpu"), high_prec_scalar, out=out_c64_tpu)
+    utils.assert_close(out_c64_tpu.cpu(), out_c64_cpu)
+
+    # 0-D tensor fill_ exercises CastIfNeeded for f64 -> c128 and c128 -> c64.
+    f64_val = torch.tensor(1.0 + 1e-9, dtype=torch.float64)
+    c128_val = torch.tensor(high_prec_scalar, dtype=torch.complex128)
+    expected_c128_from_f64 = torch.empty((2, 2), dtype=torch.complex128).fill_(
+        f64_val
+    )
+    actual_c128_from_f64 = torch.empty(
+        (2, 2), dtype=torch.complex128, device="tpu"
+    ).fill_(f64_val.to("tpu"))
+    utils.assert_close(
+        actual_c128_from_f64.cpu(), expected_c128_from_f64, rtol=0, atol=0
+    )
+
+    compiled_c128_from_f64 = torch.compile(
+        lambda t, v: t.clone().fill_(v),
+        backend="tpu",
+        fullgraph=True,
+        dynamic=False,
+    )
+    utils.assert_close(
+        compiled_c128_from_f64(
+            torch.empty((2, 2), dtype=torch.complex128, device="tpu"),
+            f64_val.to("tpu"),
+        ).cpu(),
+        expected_c128_from_f64,
+        rtol=0,
+        atol=0,
+    )
+
+    expected_c64_from_c128 = torch.empty((2, 2), dtype=torch.complex64).fill_(
+        c128_val
+    )
+    actual_c64_from_c128 = torch.empty(
+        (2, 2), dtype=torch.complex64, device="tpu"
+    ).fill_(c128_val.to("tpu"))
+    utils.assert_close(
+        actual_c64_from_c128.cpu(), expected_c64_from_c128, rtol=0, atol=0
+    )
+
+    compiled_c64_from_c128 = torch.compile(
+        lambda t, v: t.clone().fill_(v),
+        backend="tpu",
+        fullgraph=True,
+        dynamic=False,
+    )
+    utils.assert_close(
+        compiled_c64_from_c128(
+            torch.empty((2, 2), dtype=torch.complex64, device="tpu"),
+            c128_val.to("tpu"),
+        ).cpu(),
+        expected_c64_from_c128,
+        rtol=0,
+        atol=0,
+    )
+
+  def test_complex128_foreach_high_precision_scalar(self):
+    high_prec_scalar = complex(1.0 + 1e-9, -2.0 - 1e-9)
+    base_c128 = torch.tensor(
+        [0.5 - 0.25j, -1.5 + 0.75j], dtype=torch.complex128
+    )
+    other_c128 = torch.tensor(
+        [-0.25 + 0.5j, 3.0 - 0.125j], dtype=torch.complex128
+    )
+    cpus = [base_c128, base_c128 * 2]
+    tpus = [t.to("tpu") for t in cpus]
+    ends_cpu = [other_c128, other_c128 * 2]
+    ends_tpu = [t.to("tpu") for t in ends_cpu]
+
+    for op in (torch._foreach_add, torch._foreach_sub):
+      for actual, expected in zip(
+          op(tpus, high_prec_scalar), op(cpus, high_prec_scalar), strict=True
+      ):
+        utils.assert_close(actual.cpu(), expected, rtol=1e-12, atol=1e-12)
+
+    for actual, expected in zip(
+        torch._foreach_lerp(tpus, ends_tpu, high_prec_scalar),
+        torch._foreach_lerp(cpus, ends_cpu, high_prec_scalar),
+        strict=True,
+    ):
+      utils.assert_close(actual.cpu(), expected, rtol=1e-12, atol=1e-12)
+
+  def test_complex64_scalar_overflow_saturation(self):
+    x_c64 = torch.zeros(2, dtype=torch.complex64)
+    flt_max_round = complex(
+        float.fromhex("0x1.fffffe8p+127"),
+        -float.fromhex("0x1.fffffe8p+127"),
+    )
+    expected_flt_max = x_c64 + flt_max_round
+    utils.assert_close(
+        (x_c64.to("tpu") + flt_max_round).cpu(), expected_flt_max
+    )
+    compiled_flt_max = torch.compile(
+        lambda t: t + flt_max_round,
+        backend="tpu",
+        fullgraph=True,
+        dynamic=False,
+    )
+    utils.assert_close(
+        compiled_flt_max(x_c64.to("tpu")).cpu(), expected_flt_max
+    )
+
+    overflow_scalar = complex(1e40, -1e40)
+    expected_inf = torch.full(
+        (2,), complex(float("inf"), float("-inf")), dtype=torch.complex64
+    )
+    utils.assert_close((x_c64.to("tpu") + overflow_scalar).cpu(), expected_inf)
+    compiled_add_overflow = torch.compile(
+        lambda t: t + overflow_scalar,
+        backend="tpu",
+        fullgraph=True,
+        dynamic=False,
+    )
+    utils.assert_close(
+        compiled_add_overflow(x_c64.to("tpu")).cpu(), expected_inf
+    )
 
 
 class OpsCustomOpUnitTest(TorchTpuVsCpuTestBase):

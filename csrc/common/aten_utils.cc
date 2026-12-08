@@ -214,8 +214,18 @@ absl::StatusOr<bool> CanCastScalarWithoutOverflow(const at::Scalar& scalar,
 
 at::Scalar CastScalarToDtype(const at::Scalar& scalar,
                              const at::ScalarType target_dtype) {
-  if (scalar.isSymbolic() || scalar.isBoolean() || scalar.isComplex() ||
+  if (scalar.isSymbolic() || scalar.isBoolean() ||
       scalar.type() == target_dtype) {
+    return scalar;
+  }
+  if (target_dtype == at::ScalarType::ComplexFloat &&
+      (scalar.isComplex() || scalar.isFloatingPoint())) {
+    const c10::complex<double> val = scalar.toComplexDouble();
+    return at::Scalar(c10::complex<float>(
+        static_cast<float>(SaturateToFloatRange(val.real())),
+        static_cast<float>(SaturateToFloatRange(val.imag()))));
+  }
+  if (scalar.isComplex()) {
     return scalar;
   }
   switch (target_dtype) {

@@ -763,6 +763,59 @@ TEST(CastIfNeeded, I32ToF32) {
   EXPECT_EQ(result.getType(), float_type);
 }
 
+TEST(CastIfNeeded, ComplexSafeConversions) {
+  OpBuilderUtilsBuilder op_builder_utils_builder;
+  mlir::ModuleBuilder& mb = op_builder_utils_builder.get();
+  mlir::func::FunctionBuilder fb(mb, "main");
+  mlir::OpBuilder& op_builder = fb.getOpBuilder();
+  mlir::MlirOp f64_op = mlir::func::Argument(
+      fb, mlir::RankedTensorType::get({2}, op_builder.getF64Type()));
+
+  TT_ASSERT_OK_AND_ASSIGN(mlir::MlirOp c128_op,
+                          CastIfNeeded(f64_op, mlir::ElementType::COMPLEXF64));
+  TT_ASSERT_OK_AND_ASSIGN(mlir::MlirOp c64_op,
+                          CastIfNeeded(c128_op, mlir::ElementType::COMPLEXF32));
+  mlir::func::Return(fb, c64_op);
+
+  mlir::OwningOpRef<mlir::ModuleOp> module = mb.build();
+  ASSERT_TRUE(mlir::succeeded(mlir::verify(*module)));
+
+  bool saw_real = false;
+  bool saw_imag = false;
+  bool saw_c128_complex = false;
+  bool saw_c64_complex = false;
+  const mlir::Type c128_type = mlir::ComplexType::get(op_builder.getF64Type());
+  const mlir::Type c64_type = mlir::ComplexType::get(op_builder.getF32Type());
+
+  module->walk([&](mlir::Operation* op) {
+    if (auto convert_op = mlir::dyn_cast<mlir::stablehlo::ConvertOp>(op)) {
+      const mlir::Type in_elem =
+          mlir::cast<mlir::ShapedType>(convert_op.getOperand().getType())
+              .getElementType();
+      const mlir::Type out_elem =
+          mlir::cast<mlir::ShapedType>(convert_op.getResult().getType())
+              .getElementType();
+      EXPECT_FALSE(mlir::isa<mlir::ComplexType>(in_elem));
+      EXPECT_FALSE(mlir::isa<mlir::ComplexType>(out_elem));
+    } else if (mlir::isa<mlir::stablehlo::RealOp>(op)) {
+      saw_real = true;
+    } else if (mlir::isa<mlir::stablehlo::ImagOp>(op)) {
+      saw_imag = true;
+    } else if (auto complex_op =
+                   mlir::dyn_cast<mlir::stablehlo::ComplexOp>(op)) {
+      const mlir::Type elem =
+          mlir::cast<mlir::ShapedType>(complex_op.getResult().getType())
+              .getElementType();
+      if (elem == c128_type) saw_c128_complex = true;
+      if (elem == c64_type) saw_c64_complex = true;
+    }
+  });
+  EXPECT_TRUE(saw_real);
+  EXPECT_TRUE(saw_imag);
+  EXPECT_TRUE(saw_c128_complex);
+  EXPECT_TRUE(saw_c64_complex);
+}
+
 TEST(InferSize, WorksWithDimsAndScalars) {
   at::Tensor tensor1 = at::ones({4, 2, 1});
   Dimensions dims2 = {1, 3};

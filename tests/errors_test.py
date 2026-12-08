@@ -7893,6 +7893,49 @@ Supported combinations for non-constant padding:
     ):
       torch._foreach_add_(self_list, [1, 1])
 
+  @parameterized.product(
+      (
+          dict(op=torch._foreach_add_, op_name="foreach_add_"),
+          dict(op=torch._foreach_mul_, op_name="foreach_mul_"),
+          dict(op=torch._foreach_pow_, op_name="foreach_pow_"),
+      ),
+      (
+          dict(scalar=1 + 2j),
+          dict(scalar=[1 + 2j]),
+      ),
+      (
+          dict(
+              dtype=torch.float16,
+              tpu_dtype="float16",
+              gpu_result_dtype="ComplexHalf",
+              gpu_out_dtype="Half",
+          ),
+          dict(
+              dtype=torch.bfloat16,
+              tpu_dtype="bfloat16",
+              gpu_result_dtype="BComplex32",
+              gpu_out_dtype="BFloat16",
+          ),
+      ),
+  )
+  def test_foreach_inplace_low_precision_float_and_complex_scalar(
+      self,
+      op,
+      op_name: str,
+      scalar,
+      dtype: torch.dtype,
+      tpu_dtype: str,
+      gpu_result_dtype: str,
+      gpu_out_dtype: str,
+  ):
+    self_list = [torch.tensor([1.0, 2.0], dtype=dtype, device=et.device())]
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu=f"""{op_name}(): expected the scalar dtype to be castable to the tensor dtype (e.g. bool to int or int to float), got complex128 and {tpu_dtype}""",
+        gpu=f"""result type {gpu_result_dtype} can't be cast to the desired output type {gpu_out_dtype}""",
+    ):
+      op(self_list, scalar)
+
   def test_foreach_sub_bool(self):
     self_list = [
         torch.ones(5, device=et.device()),
@@ -8820,6 +8863,68 @@ Supported combinations for non-constant padding:
       torch._foreach_pow_([f, x], [-2, -2])
     if et.is_on_tpu():
       self.assertEqual(f.tolist(), [2.0])
+
+  @parameterized.named_parameters(
+      (
+          "complex_scalar",
+          torch.ops.aten._foreach_lerp.Scalar,
+          "foreach_lerp",
+          0.5 + 1.0j,
+      ),
+      (
+          "complex_scalar_inplace",
+          torch.ops.aten._foreach_lerp_.Scalar,
+          "foreach_lerp_",
+          0.5 + 1.0j,
+      ),
+      (
+          "complex_scalar_list",
+          torch.ops.aten._foreach_lerp.ScalarList,
+          "foreach_lerp",
+          [0.5 + 1.0j],
+      ),
+      (
+          "complex_scalar_list_inplace",
+          torch.ops.aten._foreach_lerp_.ScalarList,
+          "foreach_lerp_",
+          [0.5 + 1.0j],
+      ),
+      (
+          "overflow_scalar",
+          torch.ops.aten._foreach_lerp.Scalar,
+          "foreach_lerp",
+          1e40,
+      ),
+      (
+          "overflow_scalar_inplace",
+          torch.ops.aten._foreach_lerp_.Scalar,
+          "foreach_lerp_",
+          1e40,
+      ),
+      (
+          "overflow_scalar_list",
+          torch.ops.aten._foreach_lerp.ScalarList,
+          "foreach_lerp",
+          [1e40],
+      ),
+      (
+          "overflow_scalar_list_inplace",
+          torch.ops.aten._foreach_lerp_.ScalarList,
+          "foreach_lerp_",
+          [1e40],
+      ),
+  )
+  def test_foreach_lerp_scalar_weight_conversion_error(
+      self, op: Callable[..., Any], op_name: str, weight: Any
+  ):
+    a = [torch.ones(2, device=et.device(), dtype=torch.float32)]
+    b = [torch.ones(2, device=et.device(), dtype=torch.float32)]
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu=f"""{op_name}(): value cannot be converted to type float32 without overflow""",
+        gpu="""value cannot be converted to type float without overflow""",
+    ):
+      op(a, b, weight)
 
   def test_foreach_unary_ops_complex(self):
     for dtype in [torch.complex64, torch.complex128]:

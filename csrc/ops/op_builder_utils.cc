@@ -1614,7 +1614,7 @@ absl::StatusOr<mlir::MlirOp> CastIfNeeded(
                  << "current element type: " << ToString(actual_element_type)
                  << ", expected output type: "
                  << ToString(expected_output_type);
-    return mlir::stablehlo::ConvertElementType(op, expected_output_type);
+    return ComplexSafeConvertElementType(op, expected_output_type);
   }
   ABSL_VLOG(3) << "[CastIfNeeded]: No casting needed. "
                << "Current and expected types are the same: "

@@ -307,9 +307,14 @@ absl::StatusOr<bool> CanCastScalarWithoutOverflow(const at::Scalar& scalar,
 // (overflowing out-of-range floats to ±inf and wrapping out-of-range integers)
 // so that `PromoteScalar` / `MakeConstant` do not throw checked-conversion
 // overflow errors when matching upstream
-// `scalar_to_tensor(s).to(target_dtype)`. Symbolic, boolean, complex, and
-// same-dtype scalars, floating-point scalars cast to an integral dtype, and
-// unsupported target dtypes are returned unchanged.
+// `scalar_to_tensor(s).to(target_dtype)`.
+//
+// Floating-point and complex scalars cast to `ComplexFloat` become complex
+// scalars with per-component `float` saturation (real floating-point inputs
+// change to complex; integral inputs are left unchanged to avoid double
+// rounding). Complex scalars cast to any other dtype (including real dtypes),
+// symbolic, boolean, and same-dtype scalars, floating-point scalars cast to an
+// integral dtype, and unsupported target dtypes are returned unchanged.
 [[nodiscard]] at::Scalar CastScalarToDtype(const at::Scalar& scalar,
                                            at::ScalarType target_dtype);
 

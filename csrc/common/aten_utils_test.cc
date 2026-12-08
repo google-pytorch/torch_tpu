@@ -233,6 +233,72 @@ TEST(AtenUtilsTest, CastScalarToDtypeHandlesRoundingOverflowAndWrapping) {
       5);
 }
 
+TEST(AtenUtilsTest, CastScalarToDtypeComplexFloatSaturationAndPrecision) {
+  constexpr double kFloatMax = std::numeric_limits<float>::max();
+  constexpr double kInf = std::numeric_limits<double>::infinity();
+  constexpr double kNan = std::numeric_limits<double>::quiet_NaN();
+
+  const auto saturated_inf =
+      CastScalarToDtype(at::Scalar(c10::complex<double>(1e40, -1e40)),
+                        at::ScalarType::ComplexFloat)
+          .toComplexDouble();
+  EXPECT_EQ(saturated_inf.real(), kInf);
+  EXPECT_EQ(saturated_inf.imag(), -kInf);
+
+  const auto saturated_max =
+      CastScalarToDtype(
+          at::Scalar(c10::complex<double>(0x1.fffffe8p+127, -0x1.fffffe8p+127)),
+          at::ScalarType::ComplexFloat)
+          .toComplexDouble();
+  EXPECT_EQ(saturated_max.real(), kFloatMax);
+  EXPECT_EQ(saturated_max.imag(), -kFloatMax);
+
+  const double high_prec_real = 1.0 + 1e-12;
+  const double high_prec_imag = -2.0 - 1e-12;
+  const auto narrowed_c64 =
+      CastScalarToDtype(
+          at::Scalar(c10::complex<double>(high_prec_real, high_prec_imag)),
+          at::ScalarType::ComplexFloat)
+          .toComplexDouble();
+  EXPECT_EQ(narrowed_c64.real(),
+            static_cast<double>(static_cast<float>(high_prec_real)));
+  EXPECT_EQ(narrowed_c64.imag(),
+            static_cast<double>(static_cast<float>(high_prec_imag)));
+
+  // Non-finite and signed-zero components pass through without corruption.
+  const auto special_c64 =
+      CastScalarToDtype(at::Scalar(c10::complex<double>(kNan, -kInf)),
+                        at::ScalarType::ComplexFloat)
+          .toComplexDouble();
+  EXPECT_TRUE(std::isnan(special_c64.real()));
+  EXPECT_EQ(special_c64.imag(), -kInf);
+
+  const auto neg_zero_and_pos_inf =
+      CastScalarToDtype(at::Scalar(c10::complex<double>(-0.0, kInf)),
+                        at::ScalarType::ComplexFloat)
+          .toComplexDouble();
+  EXPECT_EQ(neg_zero_and_pos_inf.real(), 0.0);
+  EXPECT_TRUE(std::signbit(neg_zero_and_pos_inf.real()));
+  EXPECT_EQ(neg_zero_and_pos_inf.imag(), kInf);
+
+  // Real floating-point scalars cast to ComplexFloat saturate and become
+  // complex scalars; integral scalars are returned unchanged to avoid double
+  // rounding (int64 -> double -> float).
+  const at::Scalar real_to_c64_scalar =
+      CastScalarToDtype(at::Scalar(1e40), at::ScalarType::ComplexFloat);
+  ASSERT_TRUE(real_to_c64_scalar.isComplex());
+  const auto real_to_c64 = real_to_c64_scalar.toComplexDouble();
+  EXPECT_EQ(real_to_c64.real(), kInf);
+  EXPECT_EQ(real_to_c64.imag(), 0.0);
+
+  constexpr int64_t kDoubleRoundingInt =
+      (int64_t{1} << 60) + (int64_t{1} << 36) + 1;
+  const at::Scalar int_to_c64 = CastScalarToDtype(
+      at::Scalar(kDoubleRoundingInt), at::ScalarType::ComplexFloat);
+  EXPECT_TRUE(int_to_c64.isIntegral(/*includeBool=*/false));
+  EXPECT_EQ(int_to_c64.toLong(), kDoubleRoundingInt);
+}
+
 TEST(AtenUtilsTest, IsShellDtypeIdentifiesShellAndNonShellDtypes) {
   for (const at::ScalarType shell_dtype : {
            at::ScalarType::Float4_e2m1fn_x2,
