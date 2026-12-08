@@ -26,6 +26,7 @@
 #include <vector>
 
 #include "absl/status/status.h"
+#include "absl/status/status_matchers.h"
 #include "absl/status/statusor.h"
 #include "absl/types/span.h"
 #include "csrc/common/cache_key.h"
@@ -36,11 +37,13 @@
 #include "csrc/common/compile_options_key.h"
 #include "csrc/common/dimension_types.h"
 #include "csrc/common/error_utils.h"
+#include "csrc/common/fingerprint_utils.h"
 #include "csrc/common/shape.h"
 #include "csrc/common/status_test_utils.h"
 #include "csrc/common/unbounded_dynamic_kernel_registry.h"
 #include "csrc/eager/device_buffer.h"
 #include "csrc/eager/structured_log_buffer.h"
+#include "csrc/experimental/precompiled_kernels/kernel_utils.h"
 #include "csrc/ops/op_builder_utils.h"
 #include "csrc/ops/op_names.h"
 #include "csrc/ops/python_context.h"
@@ -67,6 +70,8 @@
 
 namespace torch_tpu {
 namespace {
+
+using ::absl_testing::IsOk;
 
 // A dummy MLIR op builder for testing purposes.
 absl::StatusOr<DynamicMlirOpResults> DummyBuilder(
@@ -726,9 +731,21 @@ absl::StatusOr<DynamicMlirOpResults> TwoOutputBuilder(
 
 class TraversalUnboundedDynamicTest : public TraversalTest {
  protected:
+  struct LookupRecorder {
+    int call_count = 0;
+    std::optional<OpName> op_name;
+    const OpParamCacheKeys* op_param_cache_keys = nullptr;
+  };
+
   void SetUp() override {
     TraversalTest::SetUp();
+    CompilationCacheTestHelper::RestartWithRegistry(&registry_);
     CompilationCache::GetInstance().SetAllowCacheMode(true);
+  }
+
+  void TearDown() override {
+    CompilationCache::Restart();
+    TraversalTest::TearDown();
   }
 
   CompilationSpec MakeCompileSpec() const {
@@ -738,34 +755,42 @@ class TraversalUnboundedDynamicTest : public TraversalTest {
     return spec;
   }
 
-  static OpParamCacheKeys MakeUniqueParams(const std::string_view test_name) {
+  static absl::StatusOr<OpParamCacheKeys> MakeUniqueParams(
+      const std::string_view test_name) {
     OpParamCacheKeys params = OpParamCacheKeys::Empty();
-    EXPECT_TRUE(params.SetParam("test_case", test_name).ok());
+    TT_RETURN_IF_ERROR(params.SetParam("test_case", test_name));
     return params;
   }
 
-  void RegisterKernelForTraversal(
-      const Traversal& tr,
-      const absl::Span<const int64_t> donated_inputs = {}) const {
-    const ExtentlessKey extentless_key =
-        tr.GetCacheKey(compile_options_key_, /*argument_layouts=*/{},
-                       donated_inputs)
-            .graph_key()
-            .extentless_key();
-    const CompilationCacheKey kernel_key(
-        GraphKey(extentless_key, DimensionsKey({})), CompileOptionsKey({}),
+  absl::Status RegisterKernelForOp(const OpName op_name,
+                                   const std::string_view test_name) {
+    const CompilationCacheKey storage_key = MakeUnboundedDynamicKernelCacheKey(
+        ExtentlessKey(FingerprintCat(op_name, Fingerprint(test_name))),
         /*id_key=*/0);
-    const absl::Status status =
-        LegacyUnboundedDynamicKernelRegistry::GetInstance().RegisterKernel(
-            LegacyUnboundedDynamicKernelRegistration{
-                .kernel = LegacyUnboundedDynamicKernel{
-                    .build = CreateFailingExecutable,
-                    .metadata = {},
-                    .key = kernel_key,
-                    .enabled_by_default = true,
-                }});
-    ASSERT_TRUE(status.ok() || absl::IsAlreadyExists(status)) << status;
+    return registry_.RegisterKernel(KernelBuilderRegistration{
+        .op_name = op_name,
+        .is_compatible = [recorder = &recorder_](
+                             const UnboundedDynamicKernelRequest& request) {
+          ++recorder->call_count;
+          recorder->op_name = request.op_name;
+          recorder->op_param_cache_keys = request.op_param_cache_keys;
+          return true;
+        },
+        .builder = [storage_key](const UnboundedDynamicKernelRequest&)
+            -> std::optional<UnboundedDynamicKernel> {
+          return UnboundedDynamicKernel{
+              .key = storage_key,
+              .build = CreateFailingExecutable,
+              .make_metadata = MakeDummyDynamicMetadata,
+              .enabled_by_default = true,
+          };
+        },
+    });
   }
+
+  // Declared before `registry_` so recorded state outlives registered lambdas.
+  LookupRecorder recorder_;
+  UnboundedDynamicKernelRegistry registry_;
 };
 
 TEST_F(TraversalUnboundedDynamicTest,
@@ -773,38 +798,47 @@ TEST_F(TraversalUnboundedDynamicTest,
   TT_ASSERT_OK_AND_ASSIGN(
       const DeviceBufferRef input,
       DeviceBufferList::CreatePlaceholder(shape_.dimensions(), shape_.dtype()));
+  TT_ASSERT_OK_AND_ASSIGN(OpParamCacheKeys params,
+                          MakeUniqueParams("eligible"));
   TT_ASSERT_OK_AND_ASSIGN(
       const std::vector<DeviceBufferRef> refs,
       DeviceBufferList::CreateDeferred(OpName::kNeg, NegBuilder, {input},
-                                       MakeUniqueParams("eligible"), {shape_}));
+                                       std::move(params), {shape_}));
   TT_ASSERT_OK_AND_ASSIGN(const std::unique_ptr<Traversal> tr,
                           Traversal::Create({refs[0]}));
-  ASSERT_NO_FATAL_FAILURE(RegisterKernelForTraversal(*tr));
+  ASSERT_THAT(RegisterKernelForOp(OpName::kNeg, "eligible"), IsOk());
 
   TT_ASSERT_OK_AND_ASSIGN(
       const CompiledKernel kernel,
       tr->Compile(MakeCompileSpec(), UnboundedKernelPolicy::kAllow));
   kernel.fixed_shape_kernel.wait();
   EXPECT_TRUE(kernel.is_unbounded_dynamic);
+  EXPECT_EQ(recorder_.call_count, 1);
+  EXPECT_EQ(recorder_.op_name, OpName::kNeg);
+  EXPECT_EQ(recorder_.op_param_cache_keys,
+            &refs[0].deferred_op()->op_param_cache_keys());
 }
 
 TEST_F(TraversalUnboundedDynamicTest, DisallowedPolicyFallsBackToTracing) {
   TT_ASSERT_OK_AND_ASSIGN(
       const DeviceBufferRef input,
       DeviceBufferList::CreatePlaceholder(shape_.dimensions(), shape_.dtype()));
-  TT_ASSERT_OK_AND_ASSIGN(const std::vector<DeviceBufferRef> refs,
-                          DeviceBufferList::CreateDeferred(
-                              OpName::kNeg, NegBuilder, {input},
-                              MakeUniqueParams("disallowed"), {shape_}));
+  TT_ASSERT_OK_AND_ASSIGN(OpParamCacheKeys params,
+                          MakeUniqueParams("disallowed"));
+  TT_ASSERT_OK_AND_ASSIGN(
+      const std::vector<DeviceBufferRef> refs,
+      DeviceBufferList::CreateDeferred(OpName::kNeg, NegBuilder, {input},
+                                       std::move(params), {shape_}));
   TT_ASSERT_OK_AND_ASSIGN(const std::unique_ptr<Traversal> tr,
                           Traversal::Create({refs[0]}));
-  ASSERT_NO_FATAL_FAILURE(RegisterKernelForTraversal(*tr));
+  ASSERT_THAT(RegisterKernelForOp(OpName::kNeg, "disallowed"), IsOk());
 
   TT_ASSERT_OK_AND_ASSIGN(
       const CompiledKernel kernel,
       tr->Compile(MakeCompileSpec(), UnboundedKernelPolicy::kDisallow));
   kernel.fixed_shape_kernel.wait();
   EXPECT_FALSE(kernel.is_unbounded_dynamic);
+  EXPECT_EQ(recorder_.call_count, 0);
 }
 
 TEST_F(TraversalUnboundedDynamicTest, DonatedIndicesFallsBackToTracing) {
@@ -812,36 +846,40 @@ TEST_F(TraversalUnboundedDynamicTest, DonatedIndicesFallsBackToTracing) {
       const DeviceBufferRef input,
       DeviceBufferList::CreatePlaceholder(shape_.dimensions(), shape_.dtype()));
   input.device_buffer_list()->IncrementLiveDataPtrs(input.index());
-  TT_ASSERT_OK_AND_ASSIGN(
-      const std::vector<DeviceBufferRef> refs,
-      DeviceBufferList::CreateDeferred(OpName::kNeg, NegBuilder, {input},
-                                       MakeUniqueParams("donated_indices"),
-                                       {shape_}, OpSplitMode::kNone,
-                                       /*donated_indices=*/{0}));
+  TT_ASSERT_OK_AND_ASSIGN(OpParamCacheKeys params,
+                          MakeUniqueParams("donated_indices"));
+  TT_ASSERT_OK_AND_ASSIGN(const std::vector<DeviceBufferRef> refs,
+                          DeviceBufferList::CreateDeferred(
+                              OpName::kNeg, NegBuilder, {input},
+                              std::move(params), {shape_}, OpSplitMode::kNone,
+                              /*donated_indices=*/{0}));
   ASSERT_FALSE(refs[0].deferred_op()->donated_indices().empty());
   TT_ASSERT_OK_AND_ASSIGN(const std::unique_ptr<Traversal> tr,
                           Traversal::Create({refs[0]}));
-  ASSERT_NO_FATAL_FAILURE(RegisterKernelForTraversal(*tr));
+  ASSERT_THAT(RegisterKernelForOp(OpName::kNeg, "donated_indices"), IsOk());
 
   TT_ASSERT_OK_AND_ASSIGN(
       const CompiledKernel kernel,
       tr->Compile(MakeCompileSpec(), UnboundedKernelPolicy::kAllow));
   kernel.fixed_shape_kernel.wait();
   EXPECT_FALSE(kernel.is_unbounded_dynamic);
+  EXPECT_EQ(recorder_.call_count, 0);
 }
 
 TEST_F(TraversalUnboundedDynamicTest, DonatedInputsFallsBackToTracing) {
   TT_ASSERT_OK_AND_ASSIGN(
       const DeviceBufferRef input,
       DeviceBufferList::CreatePlaceholder(shape_.dimensions(), shape_.dtype()));
-  TT_ASSERT_OK_AND_ASSIGN(const std::vector<DeviceBufferRef> refs,
-                          DeviceBufferList::CreateDeferred(
-                              OpName::kNeg, NegBuilder, {input},
-                              MakeUniqueParams("donated_inputs"), {shape_}));
+  TT_ASSERT_OK_AND_ASSIGN(OpParamCacheKeys params,
+                          MakeUniqueParams("donated_inputs"));
+  TT_ASSERT_OK_AND_ASSIGN(
+      const std::vector<DeviceBufferRef> refs,
+      DeviceBufferList::CreateDeferred(OpName::kNeg, NegBuilder, {input},
+                                       std::move(params), {shape_}));
   TT_ASSERT_OK_AND_ASSIGN(const std::unique_ptr<Traversal> tr,
                           Traversal::Create({refs[0]}));
   const Indices donated_inputs = {0};
-  ASSERT_NO_FATAL_FAILURE(RegisterKernelForTraversal(*tr, donated_inputs));
+  ASSERT_THAT(RegisterKernelForOp(OpName::kNeg, "donated_inputs"), IsOk());
 
   TT_ASSERT_OK_AND_ASSIGN(
       const CompiledKernel kernel,
@@ -850,25 +888,29 @@ TEST_F(TraversalUnboundedDynamicTest, DonatedInputsFallsBackToTracing) {
                   /*argument_layouts=*/{}, donated_inputs));
   kernel.fixed_shape_kernel.wait();
   EXPECT_FALSE(kernel.is_unbounded_dynamic);
+  EXPECT_EQ(recorder_.call_count, 0);
 }
 
 TEST_F(TraversalUnboundedDynamicTest, DuplicatedInputsFallsBackToTracing) {
   TT_ASSERT_OK_AND_ASSIGN(
       const DeviceBufferRef input,
       DeviceBufferList::CreatePlaceholder(shape_.dimensions(), shape_.dtype()));
-  TT_ASSERT_OK_AND_ASSIGN(const std::vector<DeviceBufferRef> refs,
-                          DeviceBufferList::CreateDeferred(
-                              OpName::kAdd, AddBuilder, {input, input},
-                              MakeUniqueParams("duplicated_inputs"), {shape_}));
+  TT_ASSERT_OK_AND_ASSIGN(OpParamCacheKeys params,
+                          MakeUniqueParams("duplicated_inputs"));
+  TT_ASSERT_OK_AND_ASSIGN(
+      const std::vector<DeviceBufferRef> refs,
+      DeviceBufferList::CreateDeferred(OpName::kAdd, AddBuilder, {input, input},
+                                       std::move(params), {shape_}));
   TT_ASSERT_OK_AND_ASSIGN(const std::unique_ptr<Traversal> tr,
                           Traversal::Create({refs[0]}));
-  ASSERT_NO_FATAL_FAILURE(RegisterKernelForTraversal(*tr));
+  ASSERT_THAT(RegisterKernelForOp(OpName::kAdd, "duplicated_inputs"), IsOk());
 
   TT_ASSERT_OK_AND_ASSIGN(
       const CompiledKernel kernel,
       tr->Compile(MakeCompileSpec(), UnboundedKernelPolicy::kAllow));
   kernel.fixed_shape_kernel.wait();
   EXPECT_FALSE(kernel.is_unbounded_dynamic);
+  EXPECT_EQ(recorder_.call_count, 0);
 }
 
 TEST_F(TraversalUnboundedDynamicTest, ReorderedInputsFallsBackToTracing) {
@@ -878,104 +920,120 @@ TEST_F(TraversalUnboundedDynamicTest, ReorderedInputsFallsBackToTracing) {
   TT_ASSERT_OK_AND_ASSIGN(
       const DeviceBufferRef input_b,
       DeviceBufferList::CreatePlaceholder(shape_.dimensions(), shape_.dtype()));
+  TT_ASSERT_OK_AND_ASSIGN(OpParamCacheKeys params,
+                          MakeUniqueParams("reordered_inputs"));
   TT_ASSERT_OK_AND_ASSIGN(const std::vector<DeviceBufferRef> refs,
                           DeviceBufferList::CreateDeferred(
                               OpName::kAdd, AddBuilder, {input_b, input_a},
-                              MakeUniqueParams("reordered_inputs"), {shape_}));
+                              std::move(params), {shape_}));
   TT_ASSERT_OK_AND_ASSIGN(const std::unique_ptr<Traversal> tr,
                           Traversal::Create({refs[0]}));
-  ASSERT_TRUE(tr->ValidateAndReorderArguments({input_a, input_b}).ok());
-  ASSERT_NO_FATAL_FAILURE(RegisterKernelForTraversal(*tr));
+  ASSERT_THAT(tr->ValidateAndReorderArguments({input_a, input_b}), IsOk());
+  ASSERT_THAT(RegisterKernelForOp(OpName::kAdd, "reordered_inputs"), IsOk());
 
   TT_ASSERT_OK_AND_ASSIGN(
       const CompiledKernel kernel,
       tr->Compile(MakeCompileSpec(), UnboundedKernelPolicy::kAllow));
   kernel.fixed_shape_kernel.wait();
   EXPECT_FALSE(kernel.is_unbounded_dynamic);
+  EXPECT_EQ(recorder_.call_count, 0);
 }
 
 TEST_F(TraversalUnboundedDynamicTest, MultiOpTraversalFallsBackToTracing) {
   TT_ASSERT_OK_AND_ASSIGN(
       const DeviceBufferRef input,
       DeviceBufferList::CreatePlaceholder(shape_.dimensions(), shape_.dtype()));
-  TT_ASSERT_OK_AND_ASSIGN(const std::vector<DeviceBufferRef> mid,
-                          DeviceBufferList::CreateDeferred(
-                              OpName::kNeg, NegBuilder, {input},
-                              MakeUniqueParams("multi_op_1"), {shape_}));
-  TT_ASSERT_OK_AND_ASSIGN(const std::vector<DeviceBufferRef> out,
-                          DeviceBufferList::CreateDeferred(
-                              OpName::kNeg, NegBuilder, {mid[0]},
-                              MakeUniqueParams("multi_op_2"), {shape_}));
+  TT_ASSERT_OK_AND_ASSIGN(OpParamCacheKeys params_1,
+                          MakeUniqueParams("multi_op_1"));
+  TT_ASSERT_OK_AND_ASSIGN(
+      const std::vector<DeviceBufferRef> mid,
+      DeviceBufferList::CreateDeferred(OpName::kNeg, NegBuilder, {input},
+                                       std::move(params_1), {shape_}));
+  TT_ASSERT_OK_AND_ASSIGN(OpParamCacheKeys params_2,
+                          MakeUniqueParams("multi_op_2"));
+  TT_ASSERT_OK_AND_ASSIGN(
+      const std::vector<DeviceBufferRef> out,
+      DeviceBufferList::CreateDeferred(OpName::kNeg, NegBuilder, {mid[0]},
+                                       std::move(params_2), {shape_}));
   TT_ASSERT_OK_AND_ASSIGN(const std::unique_ptr<Traversal> tr,
                           Traversal::Create({out[0]}));
-  ASSERT_NO_FATAL_FAILURE(RegisterKernelForTraversal(*tr));
+  ASSERT_THAT(RegisterKernelForOp(OpName::kNeg, "multi_op"), IsOk());
 
   TT_ASSERT_OK_AND_ASSIGN(
       const CompiledKernel kernel,
       tr->Compile(MakeCompileSpec(), UnboundedKernelPolicy::kAllow));
   kernel.fixed_shape_kernel.wait();
   EXPECT_FALSE(kernel.is_unbounded_dynamic);
+  EXPECT_EQ(recorder_.call_count, 0);
 }
 
 TEST_F(TraversalUnboundedDynamicTest, NonSimpleTraversalFallsBackToTracing) {
   TT_ASSERT_OK_AND_ASSIGN(
       const DeviceBufferRef input,
       DeviceBufferList::CreatePlaceholder(shape_.dimensions(), shape_.dtype()));
+  TT_ASSERT_OK_AND_ASSIGN(OpParamCacheKeys params,
+                          MakeUniqueParams("non_simple"));
   TT_ASSERT_OK_AND_ASSIGN(
       const std::vector<DeviceBufferRef> refs,
       DeviceBufferList::CreateDeferred(OpName::kNeg, TwoOutputBuilder, {input},
-                                       MakeUniqueParams("non_simple"),
-                                       {shape_, shape_}));
+                                       std::move(params), {shape_, shape_}));
   TT_ASSERT_OK_AND_ASSIGN(const std::unique_ptr<Traversal> tr,
                           Traversal::Create({refs[0]}));
-  ASSERT_NO_FATAL_FAILURE(RegisterKernelForTraversal(*tr));
+  ASSERT_THAT(RegisterKernelForOp(OpName::kNeg, "non_simple"), IsOk());
 
   TT_ASSERT_OK_AND_ASSIGN(
       const CompiledKernel kernel,
       tr->Compile(MakeCompileSpec(), UnboundedKernelPolicy::kAllow));
   kernel.fixed_shape_kernel.wait();
   EXPECT_FALSE(kernel.is_unbounded_dynamic);
+  EXPECT_EQ(recorder_.call_count, 0);
 }
 
 TEST_F(TraversalUnboundedDynamicTest, PinnedCoreModeFallsBackToTracing) {
   TT_ASSERT_OK_AND_ASSIGN(
       const DeviceBufferRef input,
       DeviceBufferList::CreatePlaceholder(shape_.dimensions(), shape_.dtype()));
-  TT_ASSERT_OK_AND_ASSIGN(const std::vector<DeviceBufferRef> refs,
-                          DeviceBufferList::CreateDeferred(
-                              OpName::kNeg, NegBuilder, {input},
-                              MakeUniqueParams("pinned_core"), {shape_}));
+  TT_ASSERT_OK_AND_ASSIGN(OpParamCacheKeys params,
+                          MakeUniqueParams("pinned_core"));
+  TT_ASSERT_OK_AND_ASSIGN(
+      const std::vector<DeviceBufferRef> refs,
+      DeviceBufferList::CreateDeferred(OpName::kNeg, NegBuilder, {input},
+                                       std::move(params), {shape_}));
   TT_ASSERT_OK_AND_ASSIGN(const std::unique_ptr<Traversal> tr,
                           Traversal::Create({refs[0]}));
   tr->SetCorePinningMode(CorePinningMode::kTensorCore);
-  ASSERT_NO_FATAL_FAILURE(RegisterKernelForTraversal(*tr));
+  ASSERT_THAT(RegisterKernelForOp(OpName::kNeg, "pinned_core"), IsOk());
 
   TT_ASSERT_OK_AND_ASSIGN(
       const CompiledKernel kernel,
       tr->Compile(MakeCompileSpec(), UnboundedKernelPolicy::kAllow));
   kernel.fixed_shape_kernel.wait();
   EXPECT_FALSE(kernel.is_unbounded_dynamic);
+  EXPECT_EQ(recorder_.call_count, 0);
 }
 
 TEST_F(TraversalUnboundedDynamicTest, DeviceAssignmentFallsBackToTracing) {
   TT_ASSERT_OK_AND_ASSIGN(
       const DeviceBufferRef input,
       DeviceBufferList::CreatePlaceholder(shape_.dimensions(), shape_.dtype()));
-  TT_ASSERT_OK_AND_ASSIGN(
-      const std::vector<DeviceBufferRef> refs,
-      DeviceBufferList::CreateDeferred(
-          OpName::kNeg, NegBuilder, {input},
-          MakeUniqueParams("device_assignment"), {shape_}, OpSplitMode::kNone,
-          /*donated_indices=*/{}, /*device_assignment=*/{0, 1}));
+  TT_ASSERT_OK_AND_ASSIGN(OpParamCacheKeys params,
+                          MakeUniqueParams("device_assignment"));
+  TT_ASSERT_OK_AND_ASSIGN(const std::vector<DeviceBufferRef> refs,
+                          DeviceBufferList::CreateDeferred(
+                              OpName::kNeg, NegBuilder, {input},
+                              std::move(params), {shape_}, OpSplitMode::kNone,
+                              /*donated_indices=*/{},
+                              /*device_assignment=*/{0, 1}));
   TT_ASSERT_OK_AND_ASSIGN(const std::unique_ptr<Traversal> tr,
                           Traversal::Create({refs[0]}));
-  ASSERT_NO_FATAL_FAILURE(RegisterKernelForTraversal(*tr));
+  ASSERT_THAT(RegisterKernelForOp(OpName::kNeg, "device_assignment"), IsOk());
 
   TT_ASSERT_OK_AND_ASSIGN(
       const CompiledKernel kernel,
       tr->Compile(MakeCompileSpec(), UnboundedKernelPolicy::kAllow));
   kernel.fixed_shape_kernel.wait();
   EXPECT_FALSE(kernel.is_unbounded_dynamic);
+  EXPECT_EQ(recorder_.call_count, 0);
 }
 
 TEST_F(TraversalUnboundedDynamicTest, PinnedHostInputFallsBackToTracing) {
@@ -983,19 +1041,22 @@ TEST_F(TraversalUnboundedDynamicTest, PinnedHostInputFallsBackToTracing) {
       const DeviceBufferRef input,
       DeviceBufferList::CreatePlaceholder(shape_.dimensions(), shape_.dtype(),
                                           /*is_pinned_host=*/true));
-  TT_ASSERT_OK_AND_ASSIGN(const std::vector<DeviceBufferRef> refs,
-                          DeviceBufferList::CreateDeferred(
-                              OpName::kNeg, NegBuilder, {input},
-                              MakeUniqueParams("pinned_host"), {shape_}));
+  TT_ASSERT_OK_AND_ASSIGN(OpParamCacheKeys params,
+                          MakeUniqueParams("pinned_host"));
+  TT_ASSERT_OK_AND_ASSIGN(
+      const std::vector<DeviceBufferRef> refs,
+      DeviceBufferList::CreateDeferred(OpName::kNeg, NegBuilder, {input},
+                                       std::move(params), {shape_}));
   TT_ASSERT_OK_AND_ASSIGN(const std::unique_ptr<Traversal> tr,
                           Traversal::Create({refs[0]}));
-  ASSERT_NO_FATAL_FAILURE(RegisterKernelForTraversal(*tr));
+  ASSERT_THAT(RegisterKernelForOp(OpName::kNeg, "pinned_host"), IsOk());
 
   TT_ASSERT_OK_AND_ASSIGN(
       const CompiledKernel kernel,
       tr->Compile(MakeCompileSpec(), UnboundedKernelPolicy::kAllow));
   kernel.fixed_shape_kernel.wait();
   EXPECT_FALSE(kernel.is_unbounded_dynamic);
+  EXPECT_EQ(recorder_.call_count, 0);
 }
 
 }  // namespace

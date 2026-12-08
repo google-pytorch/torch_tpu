@@ -33,7 +33,7 @@ csrc/common/libtpu_version.cc: {total: 1, infeasible: 0}
 csrc/common/static_shape_check.cc: {total: 1, infeasible: 0}
 csrc/common/tier2_compilation_cache.cc: {total: 3, infeasible: 3}
 csrc/common/tpu_hardware.cc: {total: 1, infeasible: 1}
-csrc/common/unbounded_dynamic_kernel_registry.cc: {total: 1, infeasible: 1}
+csrc/common/unbounded_dynamic_kernel_registry.cc: {total: 3, infeasible: 3}
 csrc/common/version.cc: {total: 2, infeasible: 0}
 csrc/distributed/process_group_tpu.cc: {total: 103, infeasible: 46}
 csrc/distributed/slicebuilder/discovery.cc: {total: 4, infeasible: 0}

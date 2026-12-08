@@ -55,8 +55,12 @@
 
 namespace torch_tpu {
 
-CompilationCacheKey MakeUnboundedDynamicKernelCacheKey(ExtentlessKey key,
-                                                       int id_key) {
+CompilationCacheKey MakeUnboundedDynamicKernelCacheKey(const ExtentlessKey key,
+                                                       const int id_key) {
+  ABSL_CHECK_GE(  // CRASH_OK=negative id_key is reserved for static keys
+      id_key, 0)
+      << "Unbounded dynamic kernel id_key must be non-negative, got " << id_key
+      << ". This is a TorchTPU bug.";
   return CompilationCacheKey(GraphKey(key, DimensionsKey({})),
                              CompileOptionsKey({}), id_key);
 }

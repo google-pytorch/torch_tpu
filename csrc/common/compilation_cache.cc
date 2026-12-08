@@ -229,7 +229,10 @@ void CompilationCache::EnsureInitialized() {
   initialized_ = true;
 }
 
-CompilationCache::CompilationCache() {
+CompilationCache::CompilationCache(
+    const UnboundedDynamicKernelRegistry* absl_nonnull const
+        unbounded_dynamic_kernel_registry)
+    : unbounded_dynamic_kernel_registry_(unbounded_dynamic_kernel_registry) {
   TT_ASSIGN_OR_CRASH(  // CRASH_OK=invalid env var, fail at startup
       unbounded_dynamic_kernel_mode_, GetUnboundedDynamicKernelModeFromEnv());
 }
@@ -559,8 +562,9 @@ CompilationCache::AddBoundedDynamicCacheEntry(
 
 std::optional<CompilationCache::CacheLookupInternal>
 CompilationCache::GetOrCreateUnboundedDynamicCacheEntry(
-    const CompilationCacheKey& key, absl::Span<const Shape> input_shapes,
-    absl::Span<const Shape> output_shapes) {
+    const UnboundedDynamicOpInfo& unbounded_dynamic_op_info,
+    const absl::Span<const Shape> input_shapes,
+    const absl::Span<const Shape> output_shapes) {
   if (unbounded_dynamic_kernel_mode_ == UnboundedDynamicKernelMode::kNone) {
     return std::nullopt;
   }
@@ -573,15 +577,18 @@ CompilationCache::GetOrCreateUnboundedDynamicCacheEntry(
   if (input_is_bounded_dynamic || output_is_bounded_dynamic) {
     return std::nullopt;
   }
-  const LegacyUnboundedDynamicKernel* dynamic_kernel =
-      LegacyUnboundedDynamicKernelRegistry::GetInstance()
-          .FindUnboundedDynamicKernel(key.graph_key().extentless_key(),
-                                      input_shapes, output_shapes);
-  if (dynamic_kernel == nullptr) {
+  std::optional<UnboundedDynamicKernel> dynamic_kernel =
+      unbounded_dynamic_kernel_registry_->FindUnboundedDynamicKernel(
+          {.op_name = unbounded_dynamic_op_info.op_name,
+           .input_shapes = input_shapes,
+           .output_shapes = output_shapes,
+           .op_param_cache_keys =
+               unbounded_dynamic_op_info.op_param_cache_keys});
+  if (!dynamic_kernel.has_value()) {
     return std::nullopt;
   }
 
-  const CompilationCacheKey& dynamic_key = dynamic_kernel->key;
+  const CompilationCacheKey dynamic_key = dynamic_kernel->key;
   std::optional<CacheLookupInternal> cache_lookup =
       GetCacheEntry(dynamic_key, CacheEntryKind::kUnboundedDynamic);
   if (!cache_lookup.has_value()) {
@@ -593,11 +600,18 @@ CompilationCache::GetOrCreateUnboundedDynamicCacheEntry(
     if (cache_only_mode_ || !mode_enables_kernel) {
       return std::nullopt;
     }
+    ABSL_CHECK(  // CRASH_OK=null kernel callback is a registration bug
+        dynamic_kernel->build != nullptr &&
+        dynamic_kernel->make_metadata != nullptr)
+        << "Unbounded dynamic kernel for op "
+        << unbounded_dynamic_op_info.op_name
+        << " must provide non-null build and make_metadata callbacks. This is "
+           "a TorchTPU bug.";
     ABSL_VLOG(2) << "Creating an unbounded dynamic cache entry for key: "
                  << dynamic_key;
-    cache_lookup = AddCacheEntry(dynamic_key, dynamic_kernel->metadata);
+    cache_lookup = AddCacheEntry(dynamic_key, dynamic_kernel->make_metadata());
     cache_lookup->unbounded_dynamic_key = dynamic_key;
-    cache_lookup->unbounded_dynamic_builder = dynamic_kernel->build;
+    cache_lookup->unbounded_dynamic_builder = std::move(dynamic_kernel->build);
     perf_stats_.num_unbounded_dynamic_hits++;
     return cache_lookup;
   }
@@ -624,7 +638,7 @@ absl::StatusOr<CompilationCache::CacheLookupInternal>
 CompilationCache::GetOrCreateCacheEntry(
     const CompilationCacheKey& key, const std::vector<Shape>& input_shapes,
     const std::vector<Shape>& output_shapes,
-    const std::optional<UnboundedDynamicOpInfo> unbounded_dynamic_op,
+    const std::optional<UnboundedDynamicOpInfo> unbounded_dynamic_op_info,
     bool skip_dynamic_lookup_and_compilation) {
   if (!allow_cache_mode_) {
     ABSL_LOG(WARNING) << "CompilationCache is disabled. key: " << key;
@@ -632,15 +646,15 @@ CompilationCache::GetOrCreateCacheEntry(
     // safely evict it later.
     auto cache_lookup_or = GetCacheEntry(key, CacheEntryKind::kStatic);
     if (cache_lookup_or.has_value()) {
-      return *cache_lookup_or;
+      return *std::move(cache_lookup_or);
     }
     return AddCacheEntry(key);
   }
 
   // 1. Try to find a static CacheEntry.
-  if (const auto cache_lookup_or = GetCacheEntry(key, CacheEntryKind::kStatic);
+  if (auto cache_lookup_or = GetCacheEntry(key, CacheEntryKind::kStatic);
       cache_lookup_or.has_value()) {
-    return *cache_lookup_or;
+    return *std::move(cache_lookup_or);
   }
   ABSL_VLOG(2) << "Compilation cache STATIC MISS #"
                << perf_stats_.num_cache_misses() << " for key: " << key;
@@ -654,10 +668,10 @@ CompilationCache::GetOrCreateCacheEntry(
   // Note that the static lookup above takes precedence: if a disallowing
   // request (e.g. torch.compile) already created a static entry for this exact
   // key, an allowing request is served the traced executable instead.
-  if (unbounded_dynamic_op.has_value()) {
+  if (unbounded_dynamic_op_info.has_value()) {
     if (std::optional<CacheLookupInternal> cache_lookup =
-            GetOrCreateUnboundedDynamicCacheEntry(key, input_shapes,
-                                                  output_shapes);
+            GetOrCreateUnboundedDynamicCacheEntry(*unbounded_dynamic_op_info,
+                                                  input_shapes, output_shapes);
         cache_lookup.has_value()) {
       return *std::move(cache_lookup);
     }
@@ -683,7 +697,7 @@ CompilationCache::GetOrCreateCacheEntry(
             auto cache_lookup,
             GetOrCreateCacheEntry(
                 entry.middle_executable_key, input_shapes, output_shapes,
-                /*unbounded_dynamic_op=*/std::nullopt,
+                /*unbounded_dynamic_op_info=*/std::nullopt,
                 /*skip_dynamic_lookup_and_compilation=*/true));
         cache_lookup.shape_dynamism_metadata = entry.shape_dynamism_metadata;
         return cache_lookup;
@@ -830,7 +844,7 @@ CompilationCache::CreatePaddingKernel(
                    static_padded_input_shapes,
                    std::move(padding_module_builder),
                    std::move(compile_options),
-                   /*unbounded_dynamic_op=*/std::nullopt));
+                   /*unbounded_dynamic_op_info=*/std::nullopt));
   return std::move(padding_kernel.fixed_shape_kernel);
 }
 
@@ -893,7 +907,7 @@ CompilationCache::CreateSlicingKernel(
       CompiledKernel slice_kernel,
       GetOrCompile(slicing_cache_key, padded_output_shapes, output_shapes,
                    std::move(slice_module_builder), std::move(compile_options),
-                   /*unbounded_dynamic_op=*/std::nullopt));
+                   /*unbounded_dynamic_op_info=*/std::nullopt));
   return std::move(slice_kernel.fixed_shape_kernel);
 }
 
@@ -957,7 +971,7 @@ absl::StatusOr<CompiledKernel> CompilationCache::GetOrCompileImpl(
     MlirComputationBuilder computation_builder,
     const xla::CompileOptions& compile_options,
     absl_nullable std::unique_ptr<xla::CompileOptions> owned_compile_options,
-    const std::optional<UnboundedDynamicOpInfo> unbounded_dynamic_op,
+    const std::optional<UnboundedDynamicOpInfo> unbounded_dynamic_op_info,
     bool use_dynamic_adapters) {
   // Critical section for cache lookups and insertion.
   TT_ASSIGN_OR_RETURN(
@@ -968,7 +982,7 @@ absl::StatusOr<CompiledKernel> CompilationCache::GetOrCompileImpl(
         perf_stats_.num_cache_reqs++;
         TT_ASSIGN_OR_RETURN(
             auto lookup, GetOrCreateCacheEntry(key, input_shapes, output_shapes,
-                                               unbounded_dynamic_op));
+                                               unbounded_dynamic_op_info));
         lookup.dump_on_cache_miss = dump_on_cache_miss_;
         return lookup;
       }());
@@ -1019,7 +1033,7 @@ absl::StatusOr<CompiledKernel> CompilationCache::GetOrCompileImpl(
       const CompilationCacheKey& dynamic_key =
           *cache_lookup.unbounded_dynamic_key;
       EnqueueCompilation(dynamic_key, CacheEntryKind::kUnboundedDynamic,
-                         cache_lookup.unbounded_dynamic_builder,
+                         std::move(cache_lookup.unbounded_dynamic_builder),
                          std::make_unique<xla::CompileOptions>());
       ABSL_VLOG(1) << "[TtPerf] Scheduled compilation of unbounded dynamic "
                       "kernel for key: "
@@ -1061,12 +1075,12 @@ absl::StatusOr<CompiledKernel> CompilationCache::GetOrCompile(
     const std::vector<Shape>& output_shapes,
     MlirComputationBuilder computation_builder,
     const xla::CompileOptions& compile_options,
-    const std::optional<UnboundedDynamicOpInfo> unbounded_dynamic_op,
+    const std::optional<UnboundedDynamicOpInfo> unbounded_dynamic_op_info,
     bool use_dynamic_adapters) {
   return GetOrCompileImpl(key, input_shapes, output_shapes,
                           std::move(computation_builder), compile_options,
                           /*owned_compile_options=*/nullptr,
-                          unbounded_dynamic_op, use_dynamic_adapters);
+                          unbounded_dynamic_op_info, use_dynamic_adapters);
 }
 
 absl::StatusOr<CompiledKernel> CompilationCache::GetOrCompile(
@@ -1074,12 +1088,12 @@ absl::StatusOr<CompiledKernel> CompilationCache::GetOrCompile(
     const std::vector<Shape>& output_shapes,
     MlirComputationBuilder computation_builder,
     UniqueCompileOptions compile_options,
-    const std::optional<UnboundedDynamicOpInfo> unbounded_dynamic_op,
+    const std::optional<UnboundedDynamicOpInfo> unbounded_dynamic_op_info,
     bool use_dynamic_adapters) {
   const xla::CompileOptions& compile_options_ref = *compile_options;
   return GetOrCompileImpl(key, input_shapes, output_shapes,
                           std::move(computation_builder), compile_options_ref,
-                          std::move(compile_options), unbounded_dynamic_op,
+                          std::move(compile_options), unbounded_dynamic_op_info,
                           use_dynamic_adapters);
 }
 

@@ -37,10 +37,12 @@
 #include "csrc/common/dimension_types.h"
 #include "csrc/common/env_vars.h"
 #include "csrc/common/error_utils.h"
+#include "csrc/common/fingerprint_utils.h"
 #include "csrc/common/shape.h"
 #include "csrc/common/tier2_compilation_cache.h"
 #include "csrc/common/tier3_compilation_cache.h"
 #include "csrc/common/unbounded_dynamic_kernel_registry.h"
+#include "csrc/experimental/precompiled_kernels/kernel_utils.h"
 #include "csrc/ops/op_names.h"
 #include "csrc/pjrt/pjrt_state.h"
 #include "gtest/gtest.h"
@@ -67,22 +69,14 @@ class TieredCompilationCacheTest : public testing::Test {
     // tests rely on.
   }
 
-  TieredCompilationCacheTest() {
+  void SetUp() override {
     PjrtBackend::GetInstance().SetPjRtInitializationOptions(
         {.device_type = "tpu"});
     ABSL_CHECK_OK(PjrtBackend::GetInstance().EnsureInitialized());
-    CompilationCache::Restart();
+    CompilationCacheTestHelper::RestartWithRegistry(&registry_);
   }
 
-  // Registers a dummy kernel under `key` and returns the lookup key that
-  // resolves to it (same extentless key, different dimensions).
-  static CompilationCacheKey RegisterAndMakeLookupKey(
-      const CompilationCacheKey& key) {
-    RegisterDummyKernel(key);
-    return CompilationCacheKey(
-        GraphKey(key.graph_key().extentless_key(), DimensionsKey({128, 128})),
-        key.compile_options_key());
-  }
+  void TearDown() override { CompilationCache::Restart(); }
 
   // Looks `lookup_key` up with shapes the dummy kernel accepts. The traced
   // computation must never be built: the registered kernel is used instead.
@@ -103,13 +97,18 @@ class TieredCompilationCacheTest : public testing::Test {
             UnboundedDynamicOpInfo{.op_name = OpName::kNonzero}));
     return kernel.fixed_shape_kernel.get().status();
   }
+
+  UnboundedDynamicKernelRegistry registry_;
 };
 
 TEST_F(TieredCompilationCacheTest, UnboundedDynamicCacheTier2Hit) {
   CompilationCache& cache = CompilationCache::GetInstance();
-  const CompilationCacheKey key(GraphKey(ExtentlessKey(2), DimensionsKey({})),
-                                CompileOptionsKey({}), /*id_key=*/2);
-  const CompilationCacheKey lookup_key = RegisterAndMakeLookupKey(key);
+  const CompilationCacheKey key = MakeUnboundedDynamicKernelCacheKey(
+      ExtentlessKey(FingerprintCat(OpName::kNonzero, 2)), /*id_key=*/2);
+  RegisterDummyKernel(registry_, OpName::kNonzero, key);
+  const CompilationCacheKey lookup_key(
+      GraphKey(ExtentlessKey(2), DimensionsKey({128, 128})),
+      CompileOptionsKey({}));
   EXPECT_TRUE(GetOrCompileDummy(cache, lookup_key).ok());
   EXPECT_EQ(cache.GetCacheStats().num_compilations, 1);
 
@@ -124,9 +123,12 @@ TEST_F(TieredCompilationCacheTest, UnboundedDynamicCacheTier2Hit) {
 
 TEST_F(TieredCompilationCacheTest, UnboundedDynamicCacheTier3Hit) {
   CompilationCache& cache = CompilationCache::GetInstance();
-  const CompilationCacheKey key(GraphKey(ExtentlessKey(3), DimensionsKey({})),
-                                CompileOptionsKey({}), /*id_key=*/3);
-  const CompilationCacheKey lookup_key = RegisterAndMakeLookupKey(key);
+  const CompilationCacheKey key = MakeUnboundedDynamicKernelCacheKey(
+      ExtentlessKey(FingerprintCat(OpName::kNonzero, 3)), /*id_key=*/3);
+  RegisterDummyKernel(registry_, OpName::kNonzero, key);
+  const CompilationCacheKey lookup_key(
+      GraphKey(ExtentlessKey(3), DimensionsKey({128, 128})),
+      CompileOptionsKey({}));
   EXPECT_TRUE(GetOrCompileDummy(cache, lookup_key).ok());
   EXPECT_EQ(cache.GetCacheStats().num_compilations, 1);
 
