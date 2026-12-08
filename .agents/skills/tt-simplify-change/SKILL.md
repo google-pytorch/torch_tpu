@@ -5,9 +5,10 @@ description: >-
   whose only goal is the smallest diff that still meets the requirement and
   passes the same tests, then applying the cuts that hold up. Use once a new
   change's tests pass and before it is sent for review, when a diff exceeds
-  its size budget, or when asked to simplify, slim down, or de-bloat a change.
-  Don't use for addressing review comments (change only what the comments
-  ask) or for reviewing someone else's change (use tt-review-code).
+  its size budget, or when the user or another agent asks to simplify, slim
+  down, or de-bloat a change, even one already out for review. Don't use for
+  addressing review comments or presubmit failures (change only what they ask)
+  or for reviewing someone else's change (use tt-review-code).
 ---
 
 # Simplifying a Change
@@ -28,7 +29,8 @@ author: delete.
     Least Code That Works" in `AGENTS.md`).
 
 Skip it for changes under about 50 changed non-test lines, pure moves or
-renames, generated files, and updates that address review comments.
+renames, generated files, and updates that address review comments, unless the
+user or another agent explicitly asks to simplify the change.
 
 ## Step 1. Gather the Inputs
 
