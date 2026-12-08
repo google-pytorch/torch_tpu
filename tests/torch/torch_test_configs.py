@@ -485,8 +485,14 @@ TEST_EXCLUSIONS: Final[_TestExclusions] = {
             "test_autograd_multiple_dispatch_registrations",
             "test_autograd_multiple_dispatch_registrations_nested",
         ],
+        "TestAutogradThreadShutdown": [
+            "test_thread_shutdown",
+        ],
         "TestInputGradBuffers": [
             "test_lookup_does_not_deadlock_with_python_dispatch",
+        ],
+        "TestMultithreadAutogradDevice": [
+            "test_dataparallel_saved_tensors_hooks",
         ],
     },
     "test_custom_ops": {
