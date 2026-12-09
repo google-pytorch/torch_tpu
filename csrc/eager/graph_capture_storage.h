@@ -94,14 +94,17 @@ void BeginGraphCaptureStorageTracking(DeviceStreamId capture_stream,
 // was not begun or has already ended.
 CapturedGraphStorages EndGraphCaptureStorageTracking(uint64_t capture_id);
 
+enum class StorageClearMode { kNormal, kAborted };
+
 // Replaces the buffers of storages created during capture that still hold a
-// captured DeferredOp, placeholder, or un-fulfilled pending execution buffer
-// with empty buffers on the storage's device (preserving layout and
-// `is_pinned_host`), so that they remain readable before the first replay. Must
-// be called after the captured DeferredOps have been extracted from the capture
-// stream.
+// captured DeferredOp, placeholder, or un-fulfilled pending execution buffer.
+// When `mode` is `kNormal`, replaces them with empty buffers on the storage's
+// device (preserving layout and `is_pinned_host`) so they remain readable
+// before the first replay; when `mode` is `kAborted`, marks them with an error
+// buffer without dispatching empty fills. Must be called after the captured
+// DeferredOps have been extracted from the capture stream.
 absl::Status ClearCapturedDeferredStorages(
-    const CapturedGraphStorages& captured);
+    const CapturedGraphStorages& captured, StorageClearMode mode);
 
 namespace internal {
 

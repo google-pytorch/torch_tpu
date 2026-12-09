@@ -53,10 +53,12 @@
 #include "csrc/eager/device_gen_impl.h"
 #include "csrc/eager/eager_mode.h"
 #include "csrc/eager/events_queue.h"
+#include "csrc/eager/graph_capture_state.h"
 #include "csrc/eager/host_allocator.h"
 #include "csrc/eager/materialize.h"
 #include "csrc/eager/structured_log_buffer.h"
 #include "csrc/eager/tensor_to_buffer.h"
+#include "csrc/eager/tpu_graph.h"
 #include "csrc/ops/macros/kernel.h"
 #include "csrc/ops/op_names.h"
 #include "csrc/pjrt/pjrt_state.h"
@@ -297,6 +299,12 @@ c10::Stream TpuDeviceGuardImpl::ExchangeStream(c10::Stream s) const {
     return s;
   }
 
+  // While a graph capture is active, switch streams without materializing:
+  // deferred ops on capturing streams belong to the graph and must not execute.
+  if (IsGraphCaptureActive()) {
+    return c10::Stream(c10::Stream::UNSAFE, s.device(), old_stream_id);
+  }
+
   if (GetBooleanEnvOnce<kTorchTpuInternalBlockOnStreamExitEnvVar>().value_or(
           true)) {
     // Defensively block the calling thread until all deferred ops on the old
@@ -365,13 +373,14 @@ c10::Stream TpuDeviceGuardImpl::GetDefaultStream(c10::Device d) const {
 void TpuDeviceGuardImpl::Record(void** event, const c10::Stream& stream,
                                 const c10::DeviceIndex device_index,
                                 const c10::EventFlag flag) const {
-  if (*event != nullptr) {
-    this->destroyEvent(*event, device_index);
-  }
   TT_ASSIGN_OR_THROW(EventSnapshot snapshot,
                      MaterializeStream(stream.device_index(), stream.id(),
                                        MaterializationReason::kExplicitSync));
-  *event = new EventSnapshot(std::move(snapshot));
+  auto* new_snapshot = new EventSnapshot(std::move(snapshot));
+  if (*event != nullptr) {
+    this->destroyEvent(*event, device_index);
+  }
+  *event = new_snapshot;
 }
 void TpuDeviceGuardImpl::Block(void* event, const c10::Stream& stream) const {
   EventSnapshot* snapshot = reinterpret_cast<EventSnapshot*>(event);
@@ -580,6 +589,7 @@ at::PrivateUse1HooksInterface* GetTpuHooks() {
 
 absl::Status AddTpuHooks() {
   at::RegisterPrivateUse1HooksInterface(GetTpuHooks());
+  RegisterTpuGraphImpl();
 
   return absl::OkStatus();
 }

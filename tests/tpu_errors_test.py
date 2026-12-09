@@ -42,6 +42,7 @@ import contextlib
 import os
 import re
 import tempfile
+import threading
 import types
 from typing import Any, Final, TypeAlias
 from unittest import mock
@@ -74,6 +75,7 @@ from torch_tpu._internal.export import export as torch_tpu_export
 from torch_tpu._internal.pallas import tpu_torch_pallas
 from torch_tpu._internal.sync import sync
 from torch_tpu._internal.utils import hardware
+from torch_tpu._internal.utils import test_utils as utils
 from torch_tpu._internal.distributed import multiprocessing
 from tests import error_testing as et
 from tests.distributed import distributed_utils
@@ -8500,6 +8502,304 @@ class ConvertIndicesTpuErrorTest(et.TpuOnlyErrorTestBase):
           [crow_batch_ph, col_batch_ph],
           use_stablehlo_bounds=True,
       )
+
+
+@absltest.skipIf(
+    utils.get_torch_version() < (2, 12),
+    "torch.accelerator.Graph requires PyTorch >= 2.12.",
+)
+class TpuGraphErrorsTest(et.TpuOnlyErrorTestBase):
+  """Tests error messages for torch.accelerator.Graph on TPU."""
+
+  def _device(self) -> torch.device:
+    return torch.device("tpu", torch.accelerator.current_device_index())
+
+  @et.why_tpu_only("CUDA does not implement torch.accelerator.Graph.")
+  def test_graph_errors_before_capture(self):
+    device = self._device()
+    stream = torch.Stream(device=device)
+    g = torch.accelerator.Graph()
+
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""graphs must be captured on a non-default stream (after capture, they can be replayed on the default stream)""",
+    ):
+      g.capture_begin()
+
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""cannot call capture_end() without a matching capture_begin()""",
+    ):
+      g.capture_end()
+
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""cannot call instantiate() before capture_end()""",
+    ):
+      g.instantiate()
+
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""cannot replay a graph without a preceding successful capture""",
+    ):
+      g.replay()
+
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""cannot call pool() without a preceding successful capture""",
+    ):
+      g.pool()
+
+    with (
+        stream,
+        execution_mode.set_eager_mode(
+            execution_mode.EagerMode._INTERNAL_COMPILE_FX_GRAPH
+        ),
+    ):
+      with et.assert_raises_message(
+          RuntimeError,
+          tpu="""cannot capture a graph while tracing an FX graph""",
+      ):
+        g.capture_begin()
+
+  @et.why_tpu_only("CUDA does not implement torch.accelerator.Graph.")
+  def test_graph_errors_during_capture(self):
+    device = self._device()
+    stream = torch.Stream(device=device)
+    other_stream = torch.Stream(device=device)
+    x = torch.tensor([1.0, 2.0], device=device)
+
+    g = torch.accelerator.Graph()
+    with stream:
+      g.capture_begin()
+      try:
+        with et.assert_raises_message(
+            RuntimeError,
+            tpu="""graph capture is already in progress""",
+        ):
+          g.capture_begin()
+        with et.assert_raises_message(
+            RuntimeError,
+            tpu="""cannot begin a graph capture while another graph capture is in progress""",
+        ):
+          torch.accelerator.Graph().capture_begin()
+        with other_stream:
+          with et.assert_raises_message(
+              RuntimeError,
+              tpu="""capture must end on the same device and stream it began on""",
+          ):
+            g.capture_end()
+          with et.assert_raises_message(
+              NotImplementedError,
+              tpu=f"""add(): multi-stream graph capture is not yet implemented; capture began on (device {device.index}, stream {stream.stream_id}), but an operation ran on device {device.index}, stream {other_stream.stream_id}""",
+          ):
+            x.add_(1.0)
+
+        other_thread_error: list[BaseException] = []
+
+        def end_on_other_thread():
+          try:
+            g.capture_end()
+          except BaseException as exc:  # pylint: disable=broad-exception-caught
+            other_thread_error.append(exc)
+
+        t = threading.Thread(target=end_on_other_thread)
+        t.start()
+        t.join()
+        self.assertLen(other_thread_error, 1)
+        with et.assert_raises_message(
+            RuntimeError,
+            tpu="""capture must end on the same thread it began on""",
+        ):
+          raise other_thread_error[0]
+
+        other_thread_reset_error: list[BaseException] = []
+
+        def reset_on_other_thread():
+          try:
+            g.reset()
+          # Capture any worker exception so the test thread can assert on it.
+          except BaseException as exc:  # pylint: disable=broad-exception-caught
+            other_thread_reset_error.append(exc)
+
+        t_reset = threading.Thread(target=reset_on_other_thread)
+        t_reset.start()
+        t_reset.join()
+        self.assertLen(other_thread_reset_error, 1)
+        with et.assert_raises_message(
+            RuntimeError,
+            tpu="""cannot reset a graph being captured on another thread""",
+        ):
+          raise other_thread_reset_error[0]
+
+        _ = x + 1.0
+      finally:
+        g.capture_end()
+
+  @et.why_tpu_only("CUDA does not implement torch.accelerator.Graph.")
+  def test_graph_errors_after_capture(self):
+    device = self._device()
+    stream = torch.Stream(device=device)
+    x = torch.tensor([1.0, 2.0], device=device)
+
+    g = torch.accelerator.Graph()
+    with stream, g:
+      _ = x + 1.0
+
+    with stream:
+      with et.assert_raises_message(
+          RuntimeError,
+          tpu="""this Graph instance already owns a captured graph; call reset() or create a new Graph instance before capturing again""",
+      ):
+        g.capture_begin()
+
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""cannot call instantiate() explicitly unless keep_graph=True""",
+    ):
+      g.instantiate()
+
+    with execution_mode.set_eager_mode(
+        execution_mode.EagerMode._INTERNAL_COMPILE_FX_GRAPH
+    ):
+      with et.assert_raises_message(
+          RuntimeError,
+          tpu="""cannot replay a graph while tracing an FX graph""",
+      ):
+        g.replay()
+
+    g_abort = torch.accelerator.Graph()
+    with stream:
+      g_abort.capture_begin()
+      aborted_y = x + 1.0
+      g_abort.reset()
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""cannot use a tensor created during an aborted graph capture""",
+    ):
+      _ = aborted_y.cpu()
+
+    _ensure_ao_ops_registered()
+    x_pin = torch.tensor([1.0, 2.0], device=device)
+    g_pin = torch.accelerator.Graph()
+    with stream, g_pin:
+      _ = x_pin + 1.0
+    x_pin.copy_(torch.ops.ao.offload(x_pin))
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""cannot replay a graph because an input tensor's host-pinning placement changed after capture""",
+    ):
+      g_pin.replay()
+
+    x_layout = torch.ones((128, 128), device=device)
+    g_layout = torch.accelerator.Graph()
+    with stream, g_layout:
+      y_layout = x_layout + 1.0
+    g_layout.replay()
+    col_major = torch.tpu.TpuLayout(minor_to_major=[0, 1], tiles=[[8, 128]])
+    with torch.tpu.LayoutContext(col_major):
+      x_col = torch.full((128, 128), 3.0).to(device)
+    x_layout.copy_(x_col)
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""cannot replay a graph because an input tensor's on-device layout changed after capture""",
+    ):
+      g_layout.replay()
+    # A failed replay must leave previously replayed output values intact.
+    self.assertEqual(y_layout[0, 0].item(), 2.0)
+
+  @et.why_tpu_only("CUDA does not implement torch.accelerator.Graph.")
+  def test_replay_storage_resized_errors(self):
+    device = self._device()
+    stream = torch.Stream(device=device)
+
+    x_in = torch.tensor([1.0, 2.0], device=device)
+    g_in = torch.accelerator.Graph()
+    with stream, g_in:
+      _ = x_in + 1.0
+    x_in.resize_(4)
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""cannot replay a graph because an input tensor storage was resized from 8 to 16 bytes after capture""",
+    ):
+      g_in.replay()
+
+    x_out = torch.tensor([1.0, 2.0], device=device)
+    g_out = torch.accelerator.Graph()
+    with stream, g_out:
+      y_out = x_out + 1.0
+    y_out.resize_(4)
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""cannot replay a graph because an output tensor storage was resized from 8 to 16 bytes after capture""",
+    ):
+      g_out.replay()
+
+  @et.why_tpu_only("CUDA does not implement torch.accelerator.Graph.")
+  def test_invalidating_operations_during_capture(self):
+    device = self._device()
+    stream = torch.Stream(device=device)
+    x = torch.tensor([1.0, 2.0], device=device)
+
+    other_graph = torch.accelerator.Graph()
+    with stream, other_graph:
+      _ = x * 2.0
+
+    g = torch.accelerator.Graph()
+    with stream:
+      g.capture_begin()
+      try:
+        with et.assert_raises_message(
+            RuntimeError,
+            tpu="""cannot replay a graph while capturing a graph""",
+        ):
+          other_graph.replay()
+        with et.assert_raises_message(
+            RuntimeError,
+            tpu="""graph capture failed because of an earlier error during capture: cannot replay a graph while capturing a graph""",
+        ):
+          g.capture_end()
+      finally:
+        g.reset()
+
+    g_sync = torch.accelerator.Graph()
+    with stream:
+      g_sync.capture_begin()
+      try:
+        with et.assert_raises_message(
+            RuntimeError,
+            tpu="""cannot materialize tensors or synchronize streams while capturing a graph""",
+        ):
+          torch.accelerator.synchronize()
+        with et.assert_raises_message(
+            RuntimeError,
+            tpu="""graph capture failed because of an earlier error during capture: cannot materialize tensors or synchronize streams while capturing a graph""",
+        ):
+          g_sync.capture_end()
+      finally:
+        g_sync.reset()
+
+    @torch.compile(backend="tpu")
+    def compiled_add(t):
+      return t + 1.0
+
+    _ = compiled_add(x)
+    g_compiled = torch.accelerator.Graph()
+    with stream:
+      g_compiled.capture_begin()
+      try:
+        with et.assert_raises_message(
+            RuntimeError,
+            tpu="""execute(): cannot run compiled executables while capturing a graph""",
+        ):
+          _ = compiled_add(x)
+        with et.assert_raises_message(
+            RuntimeError,
+            tpu="""graph capture failed because of an earlier error during capture: cannot run compiled executables while capturing a graph""",
+        ):
+          g_compiled.capture_end()
+      finally:
+        g_compiled.reset()
 
 
 if __name__ == "__main__":

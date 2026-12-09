@@ -64,6 +64,13 @@ absl::Status InvalidateActiveGraphCapture(absl::Status error);
 // no error invalidated it or no capture is active.
 absl::Status GetActiveGraphCaptureError();
 
+// Returns `kPythonNotImplementedError`, without invalidating the capture, if
+// `stream` is not `capture_stream`.
+// TODO(cbasile): Support multi-stream fork-join graph capture once event-based
+// stream enrollment lands.
+absl::Status ValidateGraphCaptureStream(DeviceStreamId capture_stream,
+                                        DeviceStreamId stream);
+
 namespace internal {
 
 // Atomically checks that no process-wide graph capture is active, invokes

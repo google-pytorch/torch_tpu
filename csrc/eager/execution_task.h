@@ -49,6 +49,21 @@ struct CompilationTraceInfo {
   KernelType kernel_type = KernelType::kStatic;
 };
 
+struct CompiledTraversal {
+  CompilationCacheKey compilation_cache_key;
+  CompiledKernel compiled_kernel;
+};
+
+// Verifies and compiles `traversal` without mutating its outputs or consuming
+// its DeferredOps. If `out_mlir_text` is non-null, stores the traced StableHLO
+// module text there.
+absl::StatusOr<CompiledTraversal> VerifyAndCompileTraversal(
+    Traversal& traversal, mlir::MLIRContext& mlir_context,
+    const CompilationSpec& compilation_spec,
+    std::string* absl_nullable out_mlir_text = nullptr,
+    UnboundedKernelPolicy unbounded_kernel_policy =
+        UnboundedKernelPolicy::kAllow);
+
 // To materialize a tensor's data, we need to execute it on-device.
 // This requires identifying the arguments to the executable, the MLIR for the
 // executable, both of which may only be available asynchronously due to async

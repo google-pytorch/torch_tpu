@@ -232,6 +232,48 @@ TEST(PrepareTraversalsTest, OpSplitMode) {
   EXPECT_THAT(actual[2]->outputs(), testing::ElementsAre(ref_c));
 }
 
+TEST(PrepareTraversalsTest, CrossSplitIntermediateCarriedAcrossOpSplit) {
+  ScopedPythonContextCapturer capturer(OpName::kEmpty);
+  Shape shape(Dimensions{8}, mlir::ElementType::F32);
+  // `a` is consumed both within segment 0 (`b`) and after the `kSplitBoth` op
+  // `c` (`d`), while only `d` is in `nodes_to_materialize`. `a` must still be
+  // emitted as an output of segment 0 so segment 2 can read it.
+  TT_ASSERT_OK_AND_ASSIGN(auto refs_a, DeviceBufferList::CreateDeferred(
+                                           OpName::kAdd, DummyBuilder, {},
+                                           OpParamCacheKeys::Empty(), {shape}));
+  const DeviceBufferRef ref_a = refs_a[0];
+  const SharedDeviceBufferList list_a = ref_a.device_buffer_list();
+  TT_ASSERT_OK_AND_ASSIGN(auto refs_b, DeviceBufferList::CreateDeferred(
+                                           OpName::kAdd, DummyBuilder, {ref_a},
+                                           OpParamCacheKeys::Empty(), {shape}));
+  const DeviceBufferRef ref_b = refs_b[0];
+  const SharedDeviceBufferList list_b = ref_b.device_buffer_list();
+  TT_ASSERT_OK_AND_ASSIGN(auto refs_c, DeviceBufferList::CreateDeferred(
+                                           OpName::kAdd, DummyBuilder, {ref_b},
+                                           OpParamCacheKeys::Empty(), {shape},
+                                           OpSplitMode::kSplitBoth));
+  const DeviceBufferRef ref_c = refs_c[0];
+  const SharedDeviceBufferList list_c = ref_c.device_buffer_list();
+  TT_ASSERT_OK_AND_ASSIGN(auto refs_d,
+                          DeviceBufferList::CreateDeferred(
+                              OpName::kAdd, DummyBuilder, {ref_a, ref_c},
+                              OpParamCacheKeys::Empty(), {shape}));
+  const DeviceBufferRef ref_d = refs_d[0];
+  const SharedDeviceBufferList list_d = ref_d.device_buffer_list();
+
+  const auto actual = PrepareTraversals(
+      {list_a, list_b, list_c, list_d}, {list_d},
+      PrepareTraversalsOptions{.graph_split_mode = GraphSplitMode::kFullGraph});
+  ASSERT_EQ(actual.size(), 3);
+  EXPECT_THAT(actual[0]->execution_order(),
+              testing::ElementsAre(list_a, list_b));
+  EXPECT_THAT(actual[0]->outputs(), testing::ElementsAre(ref_a, ref_b));
+  EXPECT_THAT(actual[1]->execution_order(), testing::ElementsAre(list_c));
+  EXPECT_THAT(actual[1]->outputs(), testing::ElementsAre(ref_c));
+  EXPECT_THAT(actual[2]->execution_order(), testing::ElementsAre(list_d));
+  EXPECT_THAT(actual[2]->outputs(), testing::ElementsAre(ref_d));
+}
+
 TEST(PrepareTraversalsTest, MustMaterializeConstant) {
   ScopedPythonContextCapturer capturer(OpName::kEmpty);
   Shape shape(Dimensions{8}, mlir::ElementType::F32);

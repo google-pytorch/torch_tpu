@@ -209,6 +209,11 @@ bool IsFullStorageReinterpretView(const at::Tensor& tensor,
 absl::Status AssignBufferAsStorageBase(DeviceBufferRef new_base,
                                        const at::Tensor& tensor);
 
+// Replaces the base DeviceBufferRef of `storage` with `buffer`, without moving
+// any data. Callers must ensure `buffer` matches the physical byte size and
+// device index of `storage`.
+void AssignBufferToStorage(DeviceBufferRef buffer, const c10::Storage& storage);
+
 // Returns the C10 allocator singleton for TPU.
 // Not to be confused with TpuPinnedAllocator (see host_allocator.h) which is
 // the host-side allocator; this allocator is for device-side memory that is

@@ -229,11 +229,6 @@ ExtractArgumentLayoutsIfDifferentFromDefault(const Traversal& traversal) {
   return argument_layouts;
 }
 
-struct CompiledTraversal {
-  CompilationCacheKey compilation_cache_key;
-  CompiledKernel compiled_kernel;
-};
-
 // Returns the type of `compiled_kernel`, as served by the compilation cache.
 KernelType GetKernelType(const CompiledKernel& compiled_kernel) {
   if (compiled_kernel.is_unbounded_dynamic) {
@@ -245,10 +240,25 @@ KernelType GetKernelType(const CompiledKernel& compiled_kernel) {
   return KernelType::kStatic;
 }
 
+std::vector<Shape> GetShapesFromDeviceBuffers(
+    absl::Span<const DeviceBufferRef> buffers) {
+  std::vector<Shape> shapes;
+  shapes.reserve(buffers.size());
+  for (const auto& buffer : buffers) {
+    // Only copy the immutable dimensions and element_type needed by Execute().
+    shapes.push_back(
+        Shape(CopyIntVector(buffer.dimensions()), buffer.element_type()));
+  }
+  return shapes;
+}
+
+}  // namespace
+
 absl::StatusOr<CompiledTraversal> VerifyAndCompileTraversal(
     Traversal& traversal, mlir::MLIRContext& mlir_context,
     const CompilationSpec& compilation_spec,
-    std::string* absl_nullable out_mlir_text) {
+    std::string* absl_nullable out_mlir_text,
+    const UnboundedKernelPolicy unbounded_kernel_policy) {
   // Propagate bounded dynamism annotations if needed.
   if (traversal.IsBoundedDynamic()) {
     TT_RETURN_IF_ERROR(PropagateBoundedDynamism(traversal, mlir_context));
@@ -283,7 +293,7 @@ absl::StatusOr<CompiledTraversal> VerifyAndCompileTraversal(
     tsl::profiler::TraceMe t("CompileTraversal");
     TT_ASSIGN_OR_RETURN(
         compiled_kernel,
-        traversal.Compile(compilation_spec, UnboundedKernelPolicy::kAllow,
+        traversal.Compile(compilation_spec, unbounded_kernel_policy,
                           out_mlir_text,
                           /*use_stablehlo_bounds=*/false, argument_layouts,
                           /*donated_inputs=*/{}, /*module_name=*/std::nullopt,
@@ -296,20 +306,6 @@ absl::StatusOr<CompiledTraversal> VerifyAndCompileTraversal(
       .compilation_cache_key = std::move(*compilation_cache_key),
       .compiled_kernel = std::move(compiled_kernel)};
 }
-
-std::vector<Shape> GetShapesFromDeviceBuffers(
-    absl::Span<const DeviceBufferRef> buffers) {
-  std::vector<Shape> shapes;
-  shapes.reserve(buffers.size());
-  for (const auto& buffer : buffers) {
-    // Only copy the immutable dimensions and element_type needed by Execute().
-    shapes.push_back(
-        Shape(CopyIntVector(buffer.dimensions()), buffer.element_type()));
-  }
-  return shapes;
-}
-
-}  // namespace
 
 absl::StatusOr<ExecutionTask> ExecutionTask::FromTraversal(
     absl_nonnull std::unique_ptr<Traversal> traversal,

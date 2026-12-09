@@ -1308,6 +1308,75 @@ inline void DeviceBufferRef::set_layout(CustomLayout layout) const {
   device_buffer_list_->set_layout(index_, std::move(layout));
 }
 
+// Returns the number of physical PyTorch storage bytes backing `buffer`.
+// Sub-byte packed types (e.g. F4E2M1FN) unpack elements in XLA dimensions, so
+// `TorchEquivalentBitwidth` reflects their packed physical size.
+[[nodiscard]] inline size_t PhysicalByteSize(const DeviceBufferRef& buffer) {
+  return static_cast<size_t>(
+      (buffer.num_elements() * TorchEquivalentBitwidth(buffer.element_type()) +
+       7) /
+      8);
+}
+
+// Holds a `DeviceBufferRef` while incrementing its buffer slot's
+// `live_data_ptrs` count, preventing eager in-place auto-donation from
+// donating a buffer that a captured graph still references.
+class PinnedDeviceBufferRef {
+ public:
+  explicit PinnedDeviceBufferRef(DeviceBufferRef ref) : ref_(std::move(ref)) {
+    ref_->device_buffer_list()->IncrementLiveDataPtrs(ref_->index());
+  }
+
+  ~PinnedDeviceBufferRef() { Reset(); }
+
+  PinnedDeviceBufferRef(const PinnedDeviceBufferRef& other) : ref_(other.ref_) {
+    if (ref_.has_value()) {
+      ref_->device_buffer_list()->IncrementLiveDataPtrs(ref_->index());
+    }
+  }
+
+  PinnedDeviceBufferRef& operator=(const PinnedDeviceBufferRef& other) {
+    if (this == &other) {
+      return *this;
+    }
+    Reset();
+    ref_ = other.ref_;
+    if (ref_.has_value()) {
+      ref_->device_buffer_list()->IncrementLiveDataPtrs(ref_->index());
+    }
+    return *this;
+  }
+
+  PinnedDeviceBufferRef(PinnedDeviceBufferRef&& other) noexcept
+      : ref_(std::move(other.ref_)) {
+    other.ref_.reset();
+  }
+
+  PinnedDeviceBufferRef& operator=(PinnedDeviceBufferRef&& other) noexcept {
+    if (this == &other) {
+      return *this;
+    }
+    Reset();
+    ref_ = std::move(other.ref_);
+    other.ref_.reset();
+    return *this;
+  }
+
+  [[nodiscard]] const DeviceBufferRef& get() const { return *ref_; }
+  [[nodiscard]] const DeviceBufferRef& operator*() const { return *ref_; }
+  [[nodiscard]] const DeviceBufferRef* operator->() const { return &*ref_; }
+
+ private:
+  void Reset() {
+    if (ref_.has_value()) {
+      ref_->device_buffer_list()->DecrementLiveDataPtrs(ref_->index());
+      ref_.reset();
+    }
+  }
+
+  std::optional<DeviceBufferRef> ref_;
+};
+
 }  // namespace torch_tpu
 
 #endif  // TORCH_TPU_CSRC_EAGER_DEVICE_BUFFER_H_

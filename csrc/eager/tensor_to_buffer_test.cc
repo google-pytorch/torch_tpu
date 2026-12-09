@@ -488,5 +488,28 @@ TEST(GetFreeAndTotalMemoryTest, IsZeroWithoutLimit) {
   EXPECT_THAT(internal::GetFreeAndTotalMemory(stats), testing::Pair(0, 0));
 }
 
+TEST(TensorToBufferTest, PhysicalByteSizeAndAssignBufferToStorageHandlesFp4) {
+  ScopedPythonContextCapturer capturer(OpName::kAdd);
+  const EagerMode prev_mode = GetEagerMode();
+  SetEagerMode(EagerMode::kInternalDeferAll);
+  const auto cleanup_mode =
+      absl::MakeCleanup([prev_mode]() { SetEagerMode(prev_mode); });
+
+  TT_ASSERT_OK_AND_ASSIGN(
+      const DeviceBufferRef fp4_buf,
+      CreateEmptyDeviceBufferRef({8}, mlir::ElementType::F4E2M1FN));
+  EXPECT_EQ(PhysicalByteSize(fp4_buf), 4);
+  at::Tensor fp4_tensor = MakeTensor(fp4_buf);
+
+  TT_ASSERT_OK_AND_ASSIGN(
+      const DeviceBufferRef u8_buf,
+      CreateEmptyDeviceBufferRef({4}, mlir::ElementType::UI8));
+  EXPECT_EQ(PhysicalByteSize(u8_buf), 4);
+  AssignBufferToStorage(u8_buf, fp4_tensor.storage());
+  TT_ASSERT_OK_AND_ASSIGN(const DeviceBufferRef read_buf,
+                          GetBaseBuffer(fp4_tensor));
+  EXPECT_EQ(read_buf, u8_buf);
+}
+
 }  // namespace
 }  // namespace torch_tpu

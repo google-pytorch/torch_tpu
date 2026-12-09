@@ -45,13 +45,15 @@ csrc/eager/device_buffer_utils.cc: {total: 12, infeasible: 10}
 csrc/eager/device_gen_impl.cc: {total: 18, infeasible: 10}
 csrc/eager/events_queue.cc: {total: 9, infeasible: 7}
 csrc/eager/execution_task.cc: {total: 8, infeasible: 8}
-csrc/eager/graph_capture_storage.cc: {total: 3, infeasible: 3}
+csrc/eager/graph_capture_state.cc: {total: 1, infeasible: 0}
+csrc/eager/graph_capture_storage.cc: {total: 4, infeasible: 3}
 csrc/eager/host_allocator.cc: {total: 1, infeasible: 0}
-csrc/eager/materialize.cc: {total: 5, infeasible: 3}
+csrc/eager/materialize.cc: {total: 7, infeasible: 3}
 csrc/eager/op_dispatcher.cc: {total: 1, infeasible: 1}
 csrc/eager/op_dispatcher.h: {total: 1, infeasible: 0}
 csrc/eager/tensor_to_buffer.cc: {total: 11, infeasible: 7}
 csrc/eager/tpu_aten_kernels.cc: {total: 3, infeasible: 0}
+csrc/eager/tpu_graph.cc: {total: 24, infeasible: 4}
 csrc/eager/tpu_hooks.cc: {total: 5, infeasible: 3}
 csrc/eager/traversal.cc: {total: 13, infeasible: 11}
 csrc/experimental/batch_transfer/batch_transfer.cc: {total: 19, infeasible: 2}

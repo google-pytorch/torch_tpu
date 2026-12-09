@@ -27,6 +27,7 @@
 #include <variant>
 #include <vector>
 
+#include "absl/base/optimization.h"
 #include "absl/log/absl_check.h"
 #include "absl/log/absl_log.h"
 #include "absl/status/status.h"
@@ -46,6 +47,7 @@
 #include "csrc/eager/device_buffer.h"
 #include "csrc/eager/eager_mode.h"
 #include "csrc/eager/events_queue.h"
+#include "csrc/eager/graph_capture_state.h"
 #include "csrc/eager/materialize.h"
 #include "csrc/eager/split_traversal.h"
 #include "csrc/eager/structured_log_buffer.h"
@@ -243,6 +245,32 @@ absl::Status DeferAndFuseDispatch(absl::Span<const DeviceBufferRef> results,
   return absl::OkStatus();
 }
 
+// Creates the deferred op of `params` for the active graph capture on
+// `capture_stream`, and records it on the capture stream without running it,
+// whatever the eager mode: only the replays of the graph run it.
+absl::StatusOr<std::vector<DeviceBufferRef>> CreateCapturedDeferredOp(
+    internal::DeferredOpParams&& params, DeviceStreamId capture_stream) {
+  // TODO(cbasile): Support multi-stream graph capture. Currently, graph
+  // captures do not trace through side streams, so recording a deferred op on
+  // a non-captured stream would cause it to be lost.
+  TT_RETURN_IF_ERROR(
+      ValidateGraphCaptureStream(capture_stream, GetCurrentDeviceStreamId()));
+  // Every replay reads the buffers that the tensors read during capture hold
+  // at replay time, which other tensors can share, so the graph must not
+  // donate them. Without donation, XLA writes the outputs to new buffers.
+  params.donated_indices.clear();
+  TT_ASSIGN_OR_RETURN(
+      std::vector<DeviceBufferRef> results,
+      DeviceBufferList::CreateDeferred(
+          params.op_name, std::move(params.op_builder),
+          std::move(params.inputs), std::move(params.op_param_cache_keys),
+          std::move(params.output_shapes), params.split_mode,
+          std::move(params.donated_indices),
+          std::move(params.device_assignment)));
+  RecordDeferredOpCreated(results[0].device_buffer_list());
+  return results;
+}
+
 }  // namespace
 
 namespace internal {
@@ -250,6 +278,12 @@ namespace internal {
 absl::StatusOr<std::vector<DeviceBufferRef>> CreateDeferredDeviceBufferList(
     DeferredOpParams&& params) {
   ApplyComputationDtype(params);
+
+  if (const std::optional<DeviceStreamId> capture_stream =
+          GetActiveGraphCaptureStream();
+      ABSL_PREDICT_FALSE(capture_stream.has_value())) {
+    return CreateCapturedDeferredOp(std::move(params), *capture_stream);
+  }
 
   TT_ASSIGN_OR_RETURN(
       std::vector<DeviceBufferRef> results,
@@ -284,6 +318,10 @@ absl::StatusOr<std::vector<DeviceBufferRef>> CreateDeferredDeviceBufferList(
 }
 
 absl::Status RunPostponedMaterialization() {
+  // The ops recorded while capturing a graph run only when the graph replays.
+  if (IsGraphCaptureActive()) {
+    return absl::OkStatus();
+  }
   const EagerMode eager_mode = GetEagerMode();
   switch (eager_mode) {
     case EagerMode::kDeferNever:
@@ -638,10 +676,7 @@ absl::StatusOr<DeviceBufferRef> CreateViewDeviceBufferRef(
       RequiredStorageBytes(view_dimensions, view_strides, view_element_type,
                            view_storage_offset));
   const int64_t actual_bytes =
-      (base_buffer_ref.num_elements() *
-           TorchEquivalentBitwidth(base_buffer_ref.element_type()) +
-       7) /
-      8;
+      static_cast<int64_t>(PhysicalByteSize(base_buffer_ref));
 
   TT_RET_CHECK(required_bytes <= actual_bytes, error::kPythonIndexError)
       << "cannot read " << required_bytes << " bytes ("

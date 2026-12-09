@@ -59,6 +59,7 @@
 #include "csrc/eager/eager_mode.h"
 #include "csrc/eager/events_queue.h"
 #include "csrc/eager/execution_task.h"
+#include "csrc/eager/graph_capture_state.h"
 #include "csrc/eager/split_traversal.h"
 #include "csrc/eager/structured_log_buffer.h"
 #include "csrc/eager/traversal_utils.h"
@@ -737,6 +738,9 @@ absl::Status MaterializeSpan(absl::Span<const T> items,
   if (items.empty()) {
     return absl::OkStatus();
   }
+  if (ABSL_PREDICT_FALSE(IsGraphCaptureActive())) {
+    return InvalidateGraphCaptureOnMaterialize();
+  }
 
   // In the majority of cases, we expect that there will very few distinct
   // streams, so we use a vector instead of a map.
@@ -813,6 +817,12 @@ absl::StatusOr<std::vector<DeviceBufferRef>> EnqueueExecutableWithOutputs(
     std::vector<DeviceBufferRef> outputs, const c10::DeviceIndex device_index,
     const c10::StreamId stream_id, const EagerMode eager_mode,
     const std::string_view task_name) {
+  // A compiled executable would run during capture instead of being captured.
+  if (ABSL_PREDICT_FALSE(IsGraphCaptureActive())) {
+    return InvalidateActiveGraphCapture(
+        TT_ERROR(error::kFailedPrecondition)
+        << "cannot run compiled executables while capturing a graph");
+  }
   TT_RETURN_IF_ERROR(MarkPinnedHostOutputs(outputs, executable));
 
   // FromExecutable will check to make sure all arguments are materializing
@@ -888,6 +898,9 @@ absl::StatusOr<EventSnapshot> MaterializeStream(
     c10::DeviceIndex device_index, c10::StreamId stream_id,
     MaterializationReason reason, GraphSplitMode mode,
     absl::Span<const SharedDeviceBufferList> must_materialize) {
+  if (ABSL_PREDICT_FALSE(IsGraphCaptureActive())) {
+    return InvalidateGraphCaptureOnMaterialize();
+  }
 #ifndef NDEBUG
   for (const auto& node : must_materialize) {
     ABSL_CHECK_EQ(node->device_index(),  // CRASH_OK=not visible to Python
@@ -915,6 +928,9 @@ absl::StatusOr<std::vector<EventSnapshot>> MaterializeDevice(
     c10::DeviceIndex device_index, MaterializationReason reason,
     GraphSplitMode mode,
     absl::Span<const SharedDeviceBufferList> must_materialize) {
+  if (ABSL_PREDICT_FALSE(IsGraphCaptureActive())) {
+    return InvalidateGraphCaptureOnMaterialize();
+  }
 #ifndef NDEBUG
   for (const auto& node : must_materialize) {
     ABSL_CHECK_EQ(node->device_index(),  // CRASH_OK=not visible to Python
@@ -958,6 +974,9 @@ absl::Status EagerlyExecuteStream(
     c10::DeviceIndex device_index, c10::StreamId stream_id,
     MaterializationReason reason, GraphSplitMode mode,
     absl::Span<const SharedDeviceBufferList> must_materialize) {
+  if (ABSL_PREDICT_FALSE(IsGraphCaptureActive())) {
+    return InvalidateGraphCaptureOnMaterialize();
+  }
   TT_RETURN_IF_ERROR(
       InsertGraphBreak(device_index, stream_id,
                        std::vector<SharedDeviceBufferList>(
@@ -973,6 +992,13 @@ absl::Status EagerlyExecuteCurrentStream(
   const auto [device_index, stream_id] = GetCurrentDeviceStreamId();
   return EagerlyExecuteStream(device_index, stream_id, reason, mode,
                               must_materialize);
+}
+
+absl::Status InvalidateGraphCaptureOnMaterialize() {
+  return InvalidateActiveGraphCapture(
+      TT_ERROR(error::kFailedPrecondition)
+      << "cannot materialize tensors or synchronize streams while capturing a "
+         "graph");
 }
 
 }  // namespace torch_tpu

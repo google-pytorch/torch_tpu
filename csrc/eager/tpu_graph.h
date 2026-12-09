@@ -1,0 +1,235 @@
+/*
+ * Copyright 2026 Google LLC
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+#ifndef TORCH_TPU_CSRC_EAGER_TPU_GRAPH_H_
+#define TORCH_TPU_CSRC_EAGER_TPU_GRAPH_H_
+
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <optional>
+#include <string>
+#include <thread>  // NOLINT(build/c++11)
+#include <variant>
+#include <vector>
+
+#include "absl/base/nullability.h"
+#include "absl/base/thread_annotations.h"
+#include "absl/container/flat_hash_map.h"
+#include "absl/synchronization/mutex.h"
+#include "absl/types/span.h"
+#include "csrc/common/macro_utils.h"
+#if TT_TORCH_VERSION_GE(2, 12)
+#include "ATen/core/GraphImplInterface.h"
+#endif
+#include "c10/core/Allocator.h"
+#include "c10/core/Device.h"
+#include "c10/core/Storage.h"
+#include "csrc/common/compilation.h"
+#include "csrc/eager/current_stream.h"
+#include "csrc/eager/device_buffer.h"
+#include "csrc/eager/graph_capture_storage.h"
+#include "csrc/eager/traversal.h"
+
+namespace torch_tpu {
+
+#if TT_TORCH_VERSION_GE(2, 12)  // PyTorch 2.12 added torch.accelerator.Graph.
+
+// Implements `torch.accelerator.Graph` on TPU.
+//
+// Capture and compilation:
+// - Records deferred ops issued during graph capture on a non-default capture
+//   stream in any eager mode and compiles them as a full graph
+//   (`GraphSplitMode::kFullGraph`, splitting only at hard `OpSplitMode`
+//   boundaries). The capture stream reports `is_capturing() == True` until
+//   capture ends.
+// - Capture is process-wide: at most one graph capture may be active per
+//   process, and no other thread may concurrently execute TPU ops while
+//   capture is active (PyTorch's autograd device worker thread runs backward
+//   ops serially on the capture stream while the capturing thread waits).
+//   Non-global capture modes (`ThreadLocal`, `Relaxed`) warn and behave like
+//   global mode. Capture must begin and end on the same thread, device, and
+//   stream.
+// - Operations incompatible with capture (e.g. materialization, stream/device
+//   synchronization, compiled executables, or replaying another graph)
+//   invalidate the capture so `capture_end()` fails; `reset()` is required
+//   before capturing again.
+// - Custom memory pools are not supported on TPU: passing a non-zero `pool` to
+//   `capture_begin()` warns once and is ignored, and `pool()` always returns
+//   `{0, 0}`.
+// - `enable_debug_mode()` and `debug_dump()` are stubs until follow-up changes
+//   implement graph dumping.
+//
+// Storages and replay:
+// - First reads of pre-existing tensor storages capture placeholders so every
+//   replay reads their runtime contents anew.
+// - Every replay overwrites captured output storages (both pre-existing and
+//   live capture-created storages).
+// - Strong references to accessed storages are retained until `reset()` or
+//   destruction; constant write sources are pinned via `PinnedDeviceBufferRef`
+//   so post-replay eager in-place ops cannot auto-donate them. Replay fails if
+//   any accessed storage was resized, or if an input's host-pinning placement
+//   or on-device layout changed after capture.
+//
+// Thread safety:
+// - Methods on a `TpuGraphImpl` instance are serialized by `mu_`.
+class TpuGraphImpl final : public at::GraphImplInterface {
+ public:
+  explicit TpuGraphImpl(const at::GraphImplArgs& args = {});
+  ~TpuGraphImpl() override;
+
+  TpuGraphImpl(const TpuGraphImpl&) = delete;
+  TpuGraphImpl& operator=(const TpuGraphImpl&) = delete;
+
+  void capture_begin(at::MempoolId_t pool,
+                     at::GraphCaptureMode capture_mode) override;
+  void capture_end() override;
+  void instantiate() override;
+  void replay() override;
+  void reset() override;
+  at::MempoolId_t pool() const override;
+  void enable_debug_mode() override;
+  void debug_dump(const std::string& path) override;
+
+ private:
+  struct GraphCaptureSession {
+    // The root stream that the capture records operations from.
+    DeviceStreamId stream;
+    // Monotonic capture ID matching `GetActiveGraphCaptureId()`.
+    uint64_t capture_id = 0;
+    // Thread that began the capture.
+    std::thread::id capturing_thread_id;
+  };
+
+  // The index of an input in `inputs_`.
+  struct InputRef {
+    size_t input_idx = 0;
+  };
+
+  struct StageOutputRef {
+    size_t stage_idx = 0;
+    size_t output_idx = 0;
+  };
+
+  // The source of a buffer used by a replay: the contents of an input at the
+  // start of the replay, an output of a stage, or a pinned constant buffer.
+  using ArgSource =
+      std::variant<InputRef, StageOutputRef, PinnedDeviceBufferRef>;
+
+  // A tensor storage that existed before capture and was read by the graph.
+  struct StorageInput {
+    c10::Storage storage;
+    // The placeholder that stands for the contents of `storage` in the
+    // captured stages.
+    DeviceBufferRef placeholder;
+  };
+
+  // A tensor storage that every replay overwrites with the buffer from
+  // `source`.
+  struct StorageWrite {
+    ArgSource source;
+    c10::Storage target;
+    // The size of the buffer from `source`.
+    size_t size_bytes = 0;
+  };
+
+  // A single compiled or pending stage of the captured graph.
+  struct Stage {
+    absl_nullable std::unique_ptr<Traversal> traversal;
+    std::optional<SharedLoadedExecutableWithMetadata> executable;
+    std::vector<ArgSource> arg_sources;
+    std::string task_name;
+  };
+
+  // Maps the buffers used during capture to their sources at replay time.
+  using SourceMap = absl::flat_hash_map<DeviceBufferRef, ArgSource>;
+
+  static void AbortGraphCapture(const GraphCaptureSession& session);
+  void ClearCapturedGraphDataLocked() ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);
+  void ClearCapturedGraphLocked() ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);
+  void CaptureBeginImpl(at::MempoolId_t pool,
+                        at::GraphCaptureMode capture_mode);
+  void CaptureEndImpl();
+  void InstantiateImpl();
+  void ReplayImpl();
+  void ResetImpl();
+  at::MempoolId_t PoolImpl() const;
+  // Compiles captured stages into PJRT executables.
+  void InstantiateLocked() ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);
+  // Returns the source at replay time of `buffer`, a buffer used during
+  // capture. Adds the input storage that `buffer` stands for to `inputs_` on
+  // its first use.
+  ArgSource ResolveCapturedBufferLocked(const DeviceBufferRef& buffer,
+                                        const CapturedGraphStorages& captured,
+                                        SourceMap& sources)
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);
+  Stage BuildCapturedStageLocked(size_t stage_idx,
+                                 std::unique_ptr<Traversal> traversal,
+                                 const CapturedGraphStorages& captured,
+                                 SourceMap& sources)
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);
+  // Returns the current buffers of the input storages, in the order of
+  // `inputs_`.
+  std::vector<DeviceBufferRef> ReadInputsLocked() const
+      ABSL_SHARED_LOCKS_REQUIRED(mu_);
+  // Checks that every storage that replay overwrites still has the size it had
+  // at the end of capture.
+  void ValidateWriteTargetsLocked() const ABSL_SHARED_LOCKS_REQUIRED(mu_);
+  // Enqueues materialization once for all deferred buffers consumed by stages
+  // so multi-stage replays do not insert redundant graph breaks.
+  void MaterializeStageInputsLocked(absl::Span<const DeviceBufferRef> inputs)
+      const ABSL_SHARED_LOCKS_REQUIRED(mu_);
+  static void CollectDeferredArgSource(
+      const ArgSource& source, absl::Span<const DeviceBufferRef> inputs,
+      std::vector<bool>& seen_input,
+      std::vector<DeviceBufferRef>& deferred_inputs);
+  static DeviceBufferRef ResolveSingleArg(
+      const ArgSource& source, absl::Span<const DeviceBufferRef> inputs,
+      const std::vector<std::vector<DeviceBufferRef>>& stage_outputs);
+  static std::vector<DeviceBufferRef> ResolveStageArgs(
+      const Stage& stage, absl::Span<const DeviceBufferRef> inputs,
+      const std::vector<std::vector<DeviceBufferRef>>& stage_outputs);
+  void ApplyWritesLocked(
+      absl::Span<const DeviceBufferRef> inputs,
+      const std::vector<std::vector<DeviceBufferRef>>& stage_outputs) const
+      ABSL_SHARED_LOCKS_REQUIRED(mu_);
+
+  const bool keep_graph_;
+  mutable absl::Mutex mu_;
+  bool capture_ended_ ABSL_GUARDED_BY(mu_) = false;
+  bool instantiated_ ABSL_GUARDED_BY(mu_) = false;
+  // Populated while a capture that this graph began is in progress.
+  std::optional<GraphCaptureSession> capture_ ABSL_GUARDED_BY(mu_);
+  c10::DeviceIndex capture_device_index_ ABSL_GUARDED_BY(mu_) = 0;
+  // Set once `capture_begin()` starts and cleared only by `reset()`, so even a
+  // failed `capture_end()` requires `reset()` before capturing again.
+  bool has_attempted_capture_ ABSL_GUARDED_BY(mu_) = false;
+  std::shared_ptr<const CompilationContext> compilation_context_
+      ABSL_GUARDED_BY(mu_);
+  std::vector<StorageInput> inputs_ ABSL_GUARDED_BY(mu_);
+  std::vector<StorageWrite> writes_ ABSL_GUARDED_BY(mu_);
+  std::vector<Stage> stages_ ABSL_GUARDED_BY(mu_);
+};
+
+#endif  // TT_TORCH_VERSION_GE(2, 12)
+
+// Ensures TpuGraphImpl is linked and registered with at::GraphImplRegistry
+// when building against PyTorch 2.12 or later.
+void RegisterTpuGraphImpl();
+
+}  // namespace torch_tpu
+
+#endif  // TORCH_TPU_CSRC_EAGER_TPU_GRAPH_H_

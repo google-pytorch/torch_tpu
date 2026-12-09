@@ -25,9 +25,11 @@ import textwrap
 import types
 import typing
 from unittest import mock
+import warnings
 
 from absl.testing import absltest
 import torch_tpu
+from torch_tpu._internal import warnings as tt_warnings
 from torch_tpu._internal.utils import annotations
 from tests import seed_test_utils
 from tests.api import scan_tt_apis
@@ -1505,6 +1507,58 @@ class ScanTtApisTest(seed_test_utils.RepeatableTest):
             ),
             scan_tt_apis.ApiEntry(
                 name="torch.accelerator.current_device_index",
+                category="Public Python API",
+                stage=Stage.STABLE,
+                defined_in="runtime",
+            ),
+        ],
+    )
+
+  def test_discover_accelerator_apis_marks_experimental_warning_apis(self):
+    """Verifies APIs emitting an ExperimentalApi warning are marked experimental."""
+    fake_acc = types.ModuleType("torch.accelerator")
+    fake_submod = types.ModuleType("torch.accelerator.graphs")
+    fake_acc.__all__ = ["Graph", "graphs", "stable_fn"]
+    fake_submod.__all__ = ["Graph"]
+
+    class FakeGraph:
+
+      def __init__(self):
+        warnings.warn(
+            tt_warnings.format_message(
+                tt_warnings.EXPERIMENTAL_API,
+                "torch.accelerator.Graph on TPU is experimental.",
+            ),
+            UserWarning,
+        )
+
+    def stable_fn():
+      return 0
+
+    fake_acc.Graph = FakeGraph
+    fake_submod.Graph = FakeGraph
+    fake_acc.graphs = fake_submod
+    fake_acc.stable_fn = stable_fn
+
+    entries = scan_tt_apis.discover_accelerator_apis(fake_acc)
+
+    self.assertEqual(
+        entries,
+        [
+            scan_tt_apis.ApiEntry(
+                name="torch.accelerator.Graph",
+                category="Public Python API",
+                stage=Stage.EXPERIMENTAL,
+                defined_in="runtime",
+            ),
+            scan_tt_apis.ApiEntry(
+                name="torch.accelerator.graphs.Graph",
+                category="Public Python API",
+                stage=Stage.EXPERIMENTAL,
+                defined_in="runtime",
+            ),
+            scan_tt_apis.ApiEntry(
+                name="torch.accelerator.stable_fn",
                 category="Public Python API",
                 stage=Stage.STABLE,
                 defined_in="runtime",

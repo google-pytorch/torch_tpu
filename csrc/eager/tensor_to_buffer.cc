@@ -753,4 +753,13 @@ absl::StatusOr<at::Tensor> MakeEmptyTensor(
                                /*memory_format_opt=*/c10::nullopt);
 }
 
+void AssignBufferToStorage(DeviceBufferRef buffer,
+                           const c10::Storage& storage) {
+  ABSL_DCHECK(!internal::IsGraphCaptureStorageTrackingActive());
+  ABSL_DCHECK_EQ(PhysicalByteSize(buffer),
+                 PhysicalByteSize(internal::GetStorageSlot(storage)));
+  ABSL_DCHECK_EQ(buffer.device_index(), storage.device().index());
+  TT_THROW_IF_ERROR(OverwriteDataPtr(storage, std::move(buffer)));
+}
+
 }  // namespace torch_tpu

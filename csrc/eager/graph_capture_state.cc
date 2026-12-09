@@ -28,6 +28,8 @@
 #include "absl/functional/function_ref.h"
 #include "absl/status/status.h"
 #include "absl/synchronization/mutex.h"
+#include "csrc/common/error_utils.h"
+#include "csrc/common/status_builder.h"
 #include "csrc/eager/current_stream.h"
 
 namespace torch_tpu {
@@ -186,6 +188,24 @@ absl::Status InvalidateActiveGraphCapture(absl::Status error) {
 
 absl::Status GetActiveGraphCaptureError() {
   return GetActiveGraphCapture().Error();
+}
+
+absl::Status ValidateGraphCaptureStream(const DeviceStreamId capture_stream,
+                                        const DeviceStreamId stream) {
+  if (stream.device_index == capture_stream.device_index &&
+      stream.stream_id == capture_stream.stream_id) {
+    return absl::OkStatus();
+  }
+  // TODO(cbasile): Support multi-stream fork-join graph capture once
+  // event-based stream enrollment lands.
+  // DeviceIndex is a char type, so it is cast to int to print as a number.
+  return TT_ERROR(error::kPythonNotImplementedError)
+         << "multi-stream graph capture is not yet implemented; capture began "
+            "on (device "
+         << static_cast<int>(capture_stream.device_index) << ", stream "
+         << capture_stream.stream_id << "), but an operation ran on device "
+         << static_cast<int>(stream.device_index) << ", stream "
+         << stream.stream_id;
 }
 
 }  // namespace torch_tpu

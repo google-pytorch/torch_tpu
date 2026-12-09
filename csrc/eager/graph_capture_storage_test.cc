@@ -59,6 +59,7 @@
 #include "gtest/gtest.h"
 #include "stablehlo/integrations/cpp/builder/AttrTypeBuilderUtil.h"
 #include "stablehlo/integrations/cpp/builder/MlirBuilder.h"
+#include "xla/future.h"
 #include "xla/pjrt/pjrt_client.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
@@ -226,9 +227,17 @@ TEST(GraphCaptureStorageTest,
 
   // A partial-view write to an unread pre-existing storage takes the
   // non-contiguous branch: it reads the base (installing a placeholder) and
-  // records the inverse-view result as the final write.
-  ASSERT_EQ(AssignBufferToAtTensor(partial_write_buf, partial_view),
-            absl::OkStatus());
+  // records the inverse-view result as the final write. Switch to
+  // `capture_stream` so the inverse-view op runs on the capture stream.
+  {
+    const StreamId prev_stream = ExchangeCurrentStreamId(
+        capture_stream.device_index, capture_stream.stream_id);
+    const absl::Cleanup restore_stream = [capture_stream, prev_stream] {
+      ExchangeCurrentStreamId(capture_stream.device_index, prev_stream);
+    };
+    ASSERT_EQ(AssignBufferToAtTensor(partial_write_buf, partial_view),
+              absl::OkStatus());
+  }
   TT_ASSERT_OK_AND_ASSIGN(const DeviceBufferRef partial_final_buf,
                           GetBaseBuffer(partial_write.storage()));
 
@@ -519,7 +528,8 @@ TEST(GraphCaptureStorageTest,
     ExchangeCurrentDeviceIndex(prev_device);
   };
   ASSERT_EQ(GetCurrentDeviceIndex(), 1);
-  ASSERT_EQ(ClearCapturedDeferredStorages(captured), absl::OkStatus());
+  ASSERT_EQ(ClearCapturedDeferredStorages(captured, StorageClearMode::kNormal),
+            absl::OkStatus());
   EXPECT_EQ(GetCurrentDeviceIndex(), 1);
 
   // Created storages holding captured deferred ops, placeholders, or
@@ -760,6 +770,51 @@ TEST(GraphCaptureStorageTest, IsThreadSafeAcrossBeginAndEnd) {
   TT_ASSERT_OK_AND_ASSIGN(const DeviceBufferRef restored,
                           GetBuffer(captured_tensor));
   EXPECT_EQ(restored, init_buf);
+}
+
+TEST(GraphCaptureStorageTest, ClearCapturedDeferredStoragesAbortedSetsErrors) {
+  ScopedPythonContextCapturer capturer(OpName::kAdd);
+  const EagerMode prev_mode = GetEagerMode();
+  SetEagerMode(EagerMode::kInternalDeferAll);
+  const auto cleanup_mode =
+      absl::MakeCleanup([prev_mode]() { SetEagerMode(prev_mode); });
+
+  TT_ASSERT_OK_AND_ASSIGN(
+      const DeviceBufferRef deferred_one,
+      CreateEmptyDeviceBufferRef({2, 3}, mlir::ElementType::F32));
+  TT_ASSERT_OK_AND_ASSIGN(
+      const DeviceBufferRef deferred_two,
+      CreateEmptyDeviceBufferRef({2, 3}, mlir::ElementType::F32));
+
+  const uint64_t capture_id = BeginTestGraphCapture(GetCurrentDeviceStreamId());
+  absl::Cleanup end_tracking = [capture_id] {
+    EndGraphCaptureStorageTracking(capture_id);
+    EndActiveGraphCapture();
+  };
+
+  at::Tensor t1 = MakeTensor(deferred_one);
+  at::Tensor t2 = MakeTensor(deferred_two);
+
+  std::move(end_tracking).Cancel();
+  const CapturedGraphStorages captured =
+      EndGraphCaptureStorageTracking(capture_id);
+  EndActiveGraphCapture();
+  ASSERT_EQ(captured.writes.size(), 2);
+
+  ASSERT_EQ(ClearCapturedDeferredStorages(captured, StorageClearMode::kAborted),
+            absl::OkStatus());
+  for (const at::Tensor& tensor : {t1, t2}) {
+    TT_ASSERT_OK_AND_ASSIGN(const DeviceBufferRef buf, GetBaseBuffer(tensor));
+    const xla::Future<> future =
+        buf.device_buffer_list()->GetMaterializationFuture();
+    ASSERT_TRUE(future.IsValid());
+    ASSERT_TRUE(future.IsKnownReady());
+    const absl::Status status = future.Await();
+    EXPECT_FALSE(status.ok());
+    EXPECT_THAT(status.message(), testing::HasSubstr("aborted graph capture"));
+    EXPECT_THAT(status.message(),
+                testing::Not(testing::HasSubstr("storage()")));
+  }
 }
 
 }  // namespace

@@ -65,16 +65,16 @@ absl::Status TensorAccessedByGraphCaptureError() {
   // Clear the creation-time root op name so callers that later await the
   // placeholder do not see an unrelated op prefix from when it was installed.
   return internal::SetRootOpNamePayload(
-      TT_ERROR(  // ERROR_COV_INFEASIBLE=graph capture is not yet wired to
-                 // Python
+      TT_ERROR(  // ERROR_COV_INFEASIBLE=MaterializeSpan fails first during
+                 // capture.
           error::kFailedPrecondition)
           << "cannot use a tensor accessed by a graph capture in progress",
       "");
 }
 
 absl::Status ValidateOwningStorageForCapture(const c10::Storage& storage) {
-  TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=graph capture is not yet wired to
-                 // Python
+  TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=Python callers only pass owning TPU
+                 // DataPtrs from MakeDataPtr or MakeTensor.
       internal::IsOwningTpuDataPtr(storage.data_ptr()),
       error::kPythonNotImplementedError)
       << "cannot capture a graph over a tensor with non-owning storage";
@@ -233,8 +233,8 @@ class ActiveCaptureStorage {
       TT_RETURN_IF_ERROR(ValidateOwningStorageForCapture(storage));
       DeviceBufferRef& slot = internal::GetStorageSlot(storage);
       if (!IsTrackedLocked(storage, slot)) {
-        TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=graph capture is not yet wired to
-                       // Python
+        TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=Requires a dynamic tensor before
+                       // capture.
             !HasDynamicShape(slot), error::kPythonNotImplementedError)
             << "cannot capture a graph over a tensor with a dynamic shape";
         // Placeholders represent fixed-shape storage slots at replay time.
@@ -402,37 +402,71 @@ CapturedGraphStorages EndGraphCaptureStorageTracking(
 }
 
 absl::Status ClearCapturedDeferredStorages(
-    const CapturedGraphStorages& captured) {
-  ScopedPythonContextCapturer _(OpName::kTorchTpuStorageAllocate);
+    const CapturedGraphStorages& captured, const StorageClearMode mode) {
+  // Build the aborted-capture status outside any op capturer and clear its
+  // root op name so callers that later read the tensor do not see a stale
+  // internal op prefix (e.g. `storage():`).
+  const absl::Status aborted_error =
+      mode == StorageClearMode::kAborted
+          ? internal::SetRootOpNamePayload(
+                TT_ERROR(error::kFailedPrecondition)
+                    << "cannot use a tensor created during an aborted graph "
+                       "capture",
+                "")
+          : absl::OkStatus();
+  std::optional<ScopedPythonContextCapturer> alloc_capturer;
+  if (mode == StorageClearMode::kNormal) {
+    alloc_capturer.emplace(OpName::kTorchTpuStorageAllocate);
+  }
+
   for (const CapturedStorageWrite& write : captured.writes) {
     const DeviceBufferRef& final_buffer = write.final_buffer;
     if (!write.created ||
         !ShouldClearCapturedCreatedBuffer(final_buffer, captured)) {
       continue;
     }
-    const c10::Device storage_device = write.storage.device();
-    const std::optional<DeviceIndex> prev_device =
-        storage_device.has_index() && storage_device.index() >= 0
-            ? std::optional<DeviceIndex>(
-                  ExchangeCurrentDeviceIndex(storage_device.index()))
-            : std::nullopt;
-    const absl::Cleanup restore_device = [prev_device] {
-      if (prev_device.has_value()) {
-        ExchangeCurrentDeviceIndex(*prev_device);
+    if (!aborted_error.ok()) {
+      Shape poisoned_shape(CopyIntVector(final_buffer.dimensions()),
+                           final_buffer.element_type());
+      if (final_buffer.shape().layout().has_value()) {
+        poisoned_shape.set_layout(*final_buffer.shape().layout());
       }
-    };
-    TT_ASSIGN_OR_RETURN(
-        DeviceBufferRef empty_buffer,
-        CreateEmptyDeviceBufferRef(CopyIntVector(final_buffer.dimensions()),
-                                   final_buffer.element_type()));
-    if (final_buffer.shape().layout().has_value()) {
-      empty_buffer.set_layout(*final_buffer.shape().layout());
+      TT_ASSIGN_OR_RETURN(
+          DeviceBufferRef poisoned,
+          DeviceBufferList::CreatePendingExecution(std::move(poisoned_shape),
+                                                   final_buffer.device_index(),
+                                                   final_buffer.stream_id()));
+      if (final_buffer.is_pinned_host()) {
+        poisoned.set_is_pinned_host();
+      }
+      poisoned.device_buffer_list()->SetAsError(aborted_error);
+      internal::ReplaceSlotBuffer(internal::GetStorageSlot(write.storage),
+                                  std::move(poisoned));
+    } else {
+      const c10::Device storage_device = write.storage.device();
+      const std::optional<DeviceIndex> prev_device =
+          storage_device.has_index() && storage_device.index() >= 0
+              ? std::optional<DeviceIndex>(
+                    ExchangeCurrentDeviceIndex(storage_device.index()))
+              : std::nullopt;
+      const absl::Cleanup restore_device = [prev_device] {
+        if (prev_device.has_value()) {
+          ExchangeCurrentDeviceIndex(*prev_device);
+        }
+      };
+      TT_ASSIGN_OR_RETURN(
+          DeviceBufferRef empty_buffer,
+          CreateEmptyDeviceBufferRef(CopyIntVector(final_buffer.dimensions()),
+                                     final_buffer.element_type()));
+      if (final_buffer.shape().layout().has_value()) {
+        empty_buffer.set_layout(*final_buffer.shape().layout());
+      }
+      if (final_buffer.is_pinned_host()) {
+        empty_buffer.set_is_pinned_host();
+      }
+      internal::ReplaceSlotBuffer(internal::GetStorageSlot(write.storage),
+                                  std::move(empty_buffer));
     }
-    if (final_buffer.is_pinned_host()) {
-      empty_buffer.set_is_pinned_host();
-    }
-    internal::ReplaceSlotBuffer(internal::GetStorageSlot(write.storage),
-                                std::move(empty_buffer));
   }
   return absl::OkStatus();
 }

@@ -86,6 +86,8 @@ process. Use it at your own risk. Using it triggers a one-time warning.
 
 ### Python APIs
 
+*   `torch.accelerator.Graph`
+*   `torch.accelerator.graphs.Graph`
 *   `torch.tpu.EagerMode`
 *   `torch.tpu.EagerMode.DEFER_AND_FUSE`
 *   `torch.tpu.EagerMode.DEFER_NEVER`
