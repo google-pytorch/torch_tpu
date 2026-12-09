@@ -150,6 +150,9 @@ Per
     entry points with static type checking need at most a mock-free smoke test
     that builds/validates the artifact and resolves runtime `data` resources,
     not a parameterized matrix over flag combinations.
+*   **Avoid test redundancy**: Always check for redundant test cases while
+    authoring tests (e.g. multiplying dtype-independent edge cases across every
+    dtype, or duplicating coverage already provided elsewhere).
 
 ## Examples
 
