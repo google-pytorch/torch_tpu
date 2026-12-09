@@ -20,17 +20,20 @@
 #include <limits>
 #include <memory>
 #include <optional>
+#include <string_view>
 #include <utility>
 #include <vector>
 
+#include "absl/algorithm/container.h"
+#include "absl/base/no_destructor.h"
 #include "absl/log/absl_check.h"
 #include "absl/status/statusor.h"
 #include "absl/types/span.h"
 #include "csrc/common/cache_key.h"
 #include "csrc/common/compilation.h"
 #include "csrc/common/compilation_spec.h"
-#include "csrc/common/dimension_types.h"
 #include "csrc/common/error_utils.h"
+#include "csrc/common/fingerprint_utils.h"
 #include "csrc/common/shape.h"
 #include "csrc/common/unbounded_dynamic_kernel_registry.h"
 #include "csrc/experimental/precompiled_kernels/kernel_utils.h"
@@ -256,10 +259,13 @@ std::vector<xla::Shape> MatmulParameters(const ElementType dtype) {
   return {matrix, matrix, matrix, dimensions, dimensions, dimensions};
 }
 
+// Builds and compiles the kernel for matrices of the dtype of `lhs` at
+// `precision`.
 absl::StatusOr<std::unique_ptr<xla::PjRtLoadedExecutable>>
-BuildMatmulExecutable(const ElementType dtype, const Precision precision,
+BuildMatmulExecutable(const Shape& lhs, const Precision precision,
                       xla::PjRtClient& client,
                       UniqueCompileOptions compile_options) {
+  const ElementType dtype = lhs.dtype();
   TT_ASSIGN_OR_RETURN(kiln::Kernel kernel, BuildMatmulKernel(dtype, precision));
   const std::vector<xla::Shape> parameters = MatmulParameters(dtype);
   return CompileMosaicKernel(client, std::move(compile_options),
@@ -269,20 +275,13 @@ BuildMatmulExecutable(const ElementType dtype, const Precision precision,
                              /*aliased_parameter=*/2);
 }
 
-template <ElementType kDtype, Precision kPrecision>
-absl::StatusOr<std::unique_ptr<xla::PjRtLoadedExecutable>>
-BuildMatmulExecutableFn(xla::PjRtClient& client,
-                        UniqueCompileOptions compile_options) {
-  return BuildMatmulExecutable(kDtype, kPrecision, client,
-                               std::move(compile_options));
-}
-
-template <ElementType kDtype>
-bool IsMatmulCompatible(const absl::Span<const Shape> input_shapes,
-                        const absl::Span<const Shape> output_shapes) {
-  // The extentless key already fixes two rank-2 inputs and a rank-2 output of
-  // `kDtype`.
-  const xla::Layout layout = MatrixLayout(kDtype);
+// Whether the kernel for `dtype` matrices serves these shapes.
+bool IsShapeSupported(const ElementType dtype,
+                      const absl::Span<const Shape> input_shapes,
+                      const absl::Span<const Shape> output_shapes) {
+  // `IsCompatible` already fixes two rank-2 inputs and a rank-2 output of
+  // `dtype`.
+  const xla::Layout layout = MatrixLayout(dtype);
   // Empty products (K = 0 wouldn't write zeros) and dimensions that overflow
   // S32 runtime metadata or `CeilDiv(..., kBlock)` are left to XLA.
   constexpr int64_t kMaxDim =
@@ -297,8 +296,10 @@ bool IsMatmulCompatible(const absl::Span<const Shape> input_shapes,
          HasDeviceLayouts(output_shapes, {layout});
 }
 
+// Returns the execution metadata of the kernel for matrices of the dtype of
+// `lhs`.
 UnboundedDynamicExecutionMetadata MakeMatmulMetadata(
-    const ElementType dtype,
+    const Shape& lhs,
     const UnboundedDynamicExecutionMetadata::CompatibilityFunc is_compatible) {
   using Metadata = UnboundedDynamicExecutionMetadata;
   return Metadata{
@@ -313,66 +314,105 @@ UnboundedDynamicExecutionMetadata MakeMatmulMetadata(
           Metadata::MetadataParamBinding{.buffer_pjrt_idx = 2,
                                          .shape_pjrt_idx = 5},
       },
-      .pjrt_param_shapes = MatmulParameters(dtype),
+      .pjrt_param_shapes = MatmulParameters(lhs.dtype()),
       .is_compatible = is_compatible,
   };
 }
 
-// Returns the ExtentlessKey of the graph that `torch.mm` traces for two
-// matrices of `dtype` at matmul precision `precision`.
-ExtentlessKey MmCacheKey(const ElementType dtype, const Precision precision) {
-  absl::StatusOr<OpParamCacheKeys> param_keys =
+// Returns the op param cache keys that `torch.mm` traces at `precision`.
+OpParamCacheKeys MakeMmPrecisionParams(const Precision precision) {
+  absl::StatusOr<OpParamCacheKeys> params =
       *OpParamCacheKeysBuilder().SetParam("precision", precision);
-  ABSL_CHECK_OK(param_keys);  // CRASH_OK=static-init registration bug
-  // Only ranks and dtypes reach the extentless key, so the extents are
-  // placeholders.
-  const Dimensions dims = {-1, -1};
-  GraphSignature graph;
-  graph.SetCorePinningMode(CorePinningMode::kUnpinned);
-  const int lhs = graph.AddInput(dims, dtype);
-  const int rhs = graph.AddInput(dims, dtype);
-  int out = -1;
-  graph.AddOp(
-      OpName::kMmOut, *std::move(param_keys), /*donated_inputs=*/{},
-      [lhs, rhs, &dims, dtype, &out](GraphSignature::OpSignatureBuilder& op) {
-        op.AddInput(lhs);
-        op.AddInput(rhs);
-        out = op.AddOutput(dims, dtype);
-      });
-  graph.AddGraphOutput(out);
-  return graph.GetKey().extentless_key();
+  ABSL_CHECK_OK(params);  // CRASH_OK=constant precision param
+  return *std::move(params);
 }
 
-template <ElementType kDtype, Precision kPrecision>
-LegacyUnboundedDynamicKernel GetMatmulKernel() {
-  return LegacyUnboundedDynamicKernel{
-      .build = BuildMatmulExecutableFn<kDtype, kPrecision>,
-      .metadata = MakeMatmulMetadata(kDtype, IsMatmulCompatible<kDtype>),
+// Returns the matmul precision whose `torch.mm` op param cache keys are
+// exactly `params`, or std::nullopt if there is none.
+std::optional<Precision> GetMmPrecision(const OpParamCacheKeys* params) {
+  if (params == nullptr) {
+    return std::nullopt;
+  }
+  // Built once, because each lookup runs this under the cache mutex.
+  static const absl::NoDestructor<OpParamCacheKeys> kDefaultParams(
+      MakeMmPrecisionParams(Precision::DEFAULT));  // EXPLICIT_PRECISION_OK=key
+  static const absl::NoDestructor<OpParamCacheKeys> kHighParams(
+      MakeMmPrecisionParams(Precision::HIGH));  // EXPLICIT_PRECISION_OK=key
+  static const absl::NoDestructor<OpParamCacheKeys> kHighestParams(
+      MakeMmPrecisionParams(Precision::HIGHEST));  // EXPLICIT_PRECISION_OK=key
+  if (absl::c_equal(*params, *kDefaultParams)) {
+    return Precision::DEFAULT;  // EXPLICIT_PRECISION_OK=key
+  }
+  if (absl::c_equal(*params, *kHighParams)) {
+    return Precision::HIGH;  // EXPLICIT_PRECISION_OK=key
+  }
+  if (absl::c_equal(*params, *kHighestParams)) {
+    return Precision::HIGHEST;  // EXPLICIT_PRECISION_OK=key
+  }
+  return std::nullopt;
+}
+
+// Whether a kernel serves `request`. It requires the precision op param and two
+// rank-2 inputs and a rank-2 output of F32 or BF16.
+bool IsCompatible(const UnboundedDynamicKernelRequest& request) {
+  if (request.input_shapes.size() != 2 || request.output_shapes.size() != 1 ||
+      !GetMmPrecision(request.op_param_cache_keys).has_value()) {
+    return false;
+  }
+  const ElementType dtype = request.input_shapes[0].dtype();
+  const auto is_matrix = [dtype](const Shape& shape) {
+    return shape.dtype() == dtype && shape.dimensions().size() == 2;
+  };
+  return (dtype == ElementType::F32 || dtype == ElementType::BF16) &&
+         absl::c_all_of(request.input_shapes, is_matrix) &&
+         is_matrix(request.output_shapes[0]) &&
+         IsShapeSupported(dtype, request.input_shapes, request.output_shapes);
+}
+
+std::optional<UnboundedDynamicKernel> BuildMatmulUnboundedDynamicKernel(
+    const UnboundedDynamicKernelRequest& request) {
+  // `is_compatible` already checked `request`, including its precision.
+  const std::optional<Precision> precision =
+      GetMmPrecision(request.op_param_cache_keys);
+  ABSL_CHECK(  // CRASH_OK=IsCompatible checks the precision
+      precision.has_value())
+      << "No matmul kernel serves a request that IsCompatible accepted. This "
+         "is a TorchTPU bug.";
+  const Shape& lhs = request.input_shapes[0];
+  const ElementType dtype = lhs.dtype();
+  // BF16 operands are exact in a single bf16 pass, so one kernel serves every
+  // precision.
+  const Precision kernel_precision =
+      dtype == ElementType::BF16
+          ? Precision::DEFAULT  // EXPLICIT_PRECISION_OK=key
+          : *precision;
+  const std::string_view precision_name(
+      mlir::stablehlo::stringifyPrecision(kernel_precision));
+  return UnboundedDynamicKernel{
       .key = MakeUnboundedDynamicKernelCacheKey(
-          MmCacheKey(kDtype, kPrecision),
+          ExtentlessKey(FingerprintCat(OpName::kMmOut, dtype, precision_name)),
           static_cast<int>(MatmulKernelId::kBlock512)),
+      // The callbacks copy `lhs`, because the cache may call them after this
+      // returns.
+      .build = [lhs, kernel_precision](xla::PjRtClient& client,
+                                       UniqueCompileOptions compile_options) {
+        return BuildMatmulExecutable(lhs, kernel_precision, client,
+                                     std::move(compile_options));
+      },
+      .make_metadata = [lhs]() {
+        return MakeMatmulMetadata(lhs, /*is_compatible=*/nullptr);
+      },
       .enabled_by_default = false,
   };
 }
 
 }  // namespace
 
-std::vector<LegacyUnboundedDynamicKernelRegistration>
-GetMatmulUnboundedDynamicKernels() {
-  constexpr Precision kDefault =
-      Precision::DEFAULT;                       // EXPLICIT_PRECISION_OK=key
-  constexpr Precision kHigh = Precision::HIGH;  // EXPLICIT_PRECISION_OK=key
-  constexpr Precision kHighest =
-      Precision::HIGHEST;  // EXPLICIT_PRECISION_OK=key
+KernelBuilderRegistration GetMatmulUnboundedDynamicKernel() {
   return {
-      {.kernel = GetMatmulKernel<ElementType::F32, kDefault>()},
-      {.kernel = GetMatmulKernel<ElementType::F32, kHigh>()},
-      {.kernel = GetMatmulKernel<ElementType::F32, kHighest>()},
-      // BF16 operands are exact in a single bf16 pass, so one kernel serves
-      // every precision.
-      {.kernel = GetMatmulKernel<ElementType::BF16, kDefault>(),
-       .additional_search_keys = {MmCacheKey(ElementType::BF16, kHigh),
-                                  MmCacheKey(ElementType::BF16, kHighest)}},
+      .op_name = OpName::kMmOut,
+      .is_compatible = IsCompatible,
+      .builder = BuildMatmulUnboundedDynamicKernel,
   };
 }
 

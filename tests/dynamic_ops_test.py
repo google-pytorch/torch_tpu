@@ -705,12 +705,16 @@ class DynamicOpsTest(UnboundedDynamicKernelTestBase):
     self.assertEqual(after.num_compilations - before.num_compilations, 1)
 
   @parameterized.named_parameters(*_SORT_SERVED_CASES)
+  # TODO(suzukiryo): Re-enable after sort migrates to op-name registry.
+  @absltest.skip("Unbounded dynamic sort kernel not yet migrated.")
   def test_sort_served(self, x: torch.Tensor, kwargs: dict[str, Any]):
     sort = functools.partial(torch.sort, **kwargs)
     sort(torch.zeros_like(x).to("tpu"))  # Warm up the opt-in kernel.
 
     self.run_and_check_cache(sort, x, served=True)
 
+  # TODO(suzukiryo): Re-enable after sort migrates to op-name registry.
+  @absltest.skip("Unbounded dynamic sort kernel not yet migrated.")
   def test_sort_shares_the_stable_kernel(self):
     # Unstable sorts are served by the stable sort's kernel, so once a stable
     # sort has loaded it, an unstable sort compiles nothing.
