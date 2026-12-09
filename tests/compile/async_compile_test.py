@@ -890,6 +890,74 @@ class AsyncCompileTest(seed_test_utils.RepeatableTest):
       )
     self.assertIn("async_compile_test.py", async_reenabled_mlir)
 
+  # TODO(b/594846959): Remove once AsyncCompilationSubmitted includes a
+  # descriptive message.
+  @absltest.expectedFailure
+  def test_async_compilation_submitted_has_non_empty_message(self):
+    model = SimpleModel().to("tpu")
+    compiled = torch.compile(
+        torch.no_grad()(model),
+        backend="tpu",
+        fullgraph=True,
+        dynamic=False,
+        options={"async_compile": True},
+    )
+    x = torch.ones(4, 8, device="tpu")
+    with self.assertRaises(  # ASSERT_RAISES_OK=async warmup signal.
+        tpu_compile.AsyncCompilationSubmitted
+    ) as cm:
+      compiled(x)
+    try:
+      self.assertNotEmpty(str(cm.exception))
+    finally:
+      tpu_compile.resolve_compilations([cm.exception])
+
+  # TODO(b/594846959): Remove once failed async compiles drop the failed future
+  # so callers can retry without dynamo reset.
+  @absltest.expectedFailure
+  def test_async_compile_retries_after_background_failure(self):
+    model = SimpleModel().to("tpu")
+    orig_compile = tpu_compiler_mod.StaticCompiler._compile
+    attempts = 0
+
+    def fail_once(self_compiler, *args, **kwargs):
+      nonlocal attempts
+      attempts += 1
+      if attempts == 1:
+        raise RuntimeError("transient async compile failure")
+      return orig_compile(self_compiler, *args, **kwargs)
+
+    with mock.patch.object(
+        tpu_compiler_mod.StaticCompiler,
+        "_compile",
+        autospec=True,
+        side_effect=fail_once,
+    ):
+      compiled = torch.compile(
+          torch.no_grad()(model),
+          backend="tpu",
+          fullgraph=True,
+          dynamic=False,
+          options={"async_compile": True, "serializable": False},
+      )
+      x = torch.ones(4, 8, device="tpu")
+      with self.assertRaises(  # ASSERT_RAISES_OK=async warmup signal.
+          tpu_compile.AsyncCompilationSubmitted
+      ) as cm:
+        compiled(x)
+      with self.assertRaisesRegex(  # ASSERT_RAISES_OK=injected failure.
+          RuntimeError, "transient async compile failure"
+      ):
+        cm.exception.resolve()
+
+      # Next call must retry without requiring torch._dynamo.reset().
+      try:
+        out = compiled(x)
+      except tpu_compile.AsyncCompilationSubmitted as retry_cm:
+        tpu_compile.resolve_compilations([retry_cm])
+        out = compiled(x)
+      test_utils.assert_close(out.cpu(), (x + 1.0).cpu())
+
 
 if __name__ == "__main__":
   absltest.main()

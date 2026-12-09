@@ -20,6 +20,7 @@ import torch
 from torch._subclasses import fake_tensor
 from torch_tpu._internal.device import _device_ops_backend
 from torch_tpu._internal.utils import annotations
+from torch_tpu._internal.utils import test_utils as utils
 from tests import seed_test_utils
 
 
@@ -279,6 +280,30 @@ class RngTest(seed_test_utils.RepeatableTest):
       self.assertFalse(torch.equal(initial_state, new_state))
     else:
       self.assertTrue(torch.equal(initial_state, new_state))
+
+  # TODO(b/594847631): Remove once eager normal_() passes mean and std as
+  # runtime parameters instead of HLO constants.
+  @absltest.expectedFailure
+  def test_normal_distinct_mean_std_reuses_single_compilation(self):
+    device = torch.device("tpu")
+    torch.manual_seed(0)
+    buf = torch.empty(4096, dtype=torch.float32, device=device)
+    params = [(0.0, 0.5), (0.0, 1.5), (2.0, 0.25), (-1.5, 2.0)]
+    buf.normal_(mean=params[0][0], std=params[0][1])
+    samples = [buf.cpu()]
+    torch.accelerator.synchronize()
+
+    with utils.count_tpu_compilations(clear_cache=False) as compilations:
+      for mean, std in params[1:]:
+        buf.normal_(mean=mean, std=std)
+        samples.append(buf.cpu())
+
+    for (mean, std), sample in zip(params, samples, strict=True):
+      self.assertAlmostEqual(
+          sample.mean().item(), mean, delta=max(0.05, 0.1 * std)
+      )
+      self.assertAlmostEqual(sample.std().item(), std, delta=0.15 * std)
+    self.assertEqual(compilations.count, 0)
 
 
 if __name__ == "__main__":

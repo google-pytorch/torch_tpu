@@ -18,6 +18,7 @@ from unittest import mock
 
 from absl.testing import absltest
 import torch
+from torch._inductor.runtime.cache_dir_utils import temporary_cache_dir
 from torch_tpu._internal import testing as tt_testing
 from torch_tpu._internal.compile import _backend
 from torch_tpu._internal.compile import torch_tpu_compiled_executable
@@ -297,6 +298,54 @@ class MultiBucketCompilationTest(seed_test_utils.RepeatableTest):
       expected_grad = torch.zeros(max_len, dim, device=self.device)
       expected_grad[:length] = 2.0
       utils.assert_close(pos_emb.grad, expected_grad)
+
+  # TODO(b/594847139): Remove once bucket bounds derive from declared
+  # mark_dynamic min/max instead of the first request size.
+  @absltest.expectedFailure
+  def test_bucket_bounds_independent_of_first_request_length(self):
+    def fn(x: torch.Tensor) -> torch.Tensor:
+      return x + 1.0
+
+    orig_static_call = _backend.compiler.StaticCompiler.__call__
+
+    def compile_and_get_bounds(first_length: int) -> list[int]:
+      torch._dynamo.reset()
+      bounds_seen: list[int] = []
+
+      def wrapped_static_call(static_self, gm, example_inputs, *args, **kwargs):
+        for inp in example_inputs:
+          if isinstance(inp, torch.Tensor) and inp.dim() == 1:
+            bounds_seen.append(inp.shape[0])
+            break
+        return orig_static_call(
+            static_self, gm, example_inputs, *args, **kwargs
+        )
+
+      with (
+          temporary_cache_dir(self.create_tempdir().full_path),
+          mock.patch.object(
+              _backend.compiler.StaticCompiler,
+              "__call__",
+              autospec=True,
+              side_effect=wrapped_static_call,
+          ),
+      ):
+        compiled = torch.compile(
+            fn,
+            backend="tpu",
+            dynamic=None,
+            options={"num_dynamic_buckets": 4, "bucket_size": 16},
+        )
+        x = torch.ones(first_length, device=self.device)
+        torch._dynamo.mark_dynamic(x, 0, min=4, max=64)
+        out = compiled(x)
+        utils.assert_close(out.cpu(), (x + 1.0).cpu())
+      return bounds_seen
+
+    short_first_bounds = compile_and_get_bounds(8)
+    long_first_bounds = compile_and_get_bounds(64)
+    self.assertEqual(short_first_bounds, [16, 32, 48, 64])
+    self.assertEqual(long_first_bounds, short_first_bounds)
 
 
 if __name__ == "__main__":

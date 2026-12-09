@@ -22,6 +22,7 @@ via `--test_mode`) compiles with the TPU backend. See
 """
 
 from collections.abc import Sequence
+import contextlib
 import enum
 import glob
 import os
@@ -48,6 +49,26 @@ class TestMode(enum.Enum):
   HIGHEST = "highest"
   ASYNC_HIGHEST_CONTEXT = "async_highest_context"
   HIGHEST_CONTEXT = "highest_context"
+  COMPILER_OPTIONS_DEFAULT = "compiler_options_default"
+  COMPILER_OPTIONS_O1 = "compiler_options_o1"
+  TRAIN_EXTERNAL_BACKWARD = "train_external_backward"
+  BOUNDED_DYNAMIC = "bounded_dynamic"
+  NON_DEFAULT_LAYOUT = "non_default_layout"
+
+
+_PRECISION_MODES = frozenset({
+    TestMode.MEDIUM,
+    TestMode.HIGHEST,
+    TestMode.ASYNC_HIGHEST_CONTEXT,
+    TestMode.HIGHEST_CONTEXT,
+})
+_WARM_START_MODES = frozenset({
+    TestMode.COMPILER_OPTIONS_DEFAULT,
+    TestMode.COMPILER_OPTIONS_O1,
+    TestMode.TRAIN_EXTERNAL_BACKWARD,
+    TestMode.BOUNDED_DYNAMIC,
+    TestMode.NON_DEFAULT_LAYOUT,
+})
 
 
 # The --test_mode flag controls whether the process runs as the parent test
@@ -64,8 +85,8 @@ class AotAutogradCacheTest(seed_test_utils.RepeatableTest):
   def setUp(self) -> None:
     # When running in the parent process, --test_mode is None. Skip these tests
     # so that only ParentAotAutogradCacheTest executes in the parent process.
-    if _TEST_MODE.value is None:
-      self.skipTest("test_mode flag not provided.")
+    if _TEST_MODE.value != TestMode.FALLBACK:
+      self.skipTest("test_mode flag not set to FALLBACK.")
     super().setUp()
     tt_testing.reset_eager_state()
 
@@ -100,73 +121,19 @@ class AotAutogradCacheTest(seed_test_utils.RepeatableTest):
 _EXPECTED_HIGHEST = 1.0 + 2**-7 + 2**-16
 
 
-class AotAutogradCachePrecisionTest(seed_test_utils.RepeatableTest):
-  """Compiles one graph at the matmul precision named by `--test_mode`."""
-
-  def setUp(self) -> None:
-    if _TEST_MODE.value in (None, TestMode.FALLBACK):
-      self.skipTest("test_mode flag not provided.")
-    super().setUp()
-    tt_testing.reset_eager_state()
-    device = torch.accelerator.current_accelerator()
-    self.a = torch.eye(256, device=device) * (1 + 2**-8)
-    counters.clear()
-
-  def _assert_cache_lookup(self) -> None:
-    # "hit" or "miss", set by the parent for this process start.
-    lookup = os.environ["AOT_AUTOGRAD_CACHE_TEST_EXPECTED_LOOKUP"]
-    self.assertEqual(counters["aot_autograd"][f"autograd_cache_{lookup}"], 1)
-
-  def _compile_at_precision(self) -> None:
-    mode = _TEST_MODE.value
-    assert mode is not None
-    precision = mode.value
-    expected = _EXPECTED_HIGHEST if precision == "highest" else 1.0
-    saved = torch.get_float32_matmul_precision()
-    try:
-      torch.set_float32_matmul_precision(precision)
-      with torch.inference_mode():
-        actual = torch.compile(lambda a: a @ a)(self.a)[0, 0].item()
-    finally:
-      torch.set_float32_matmul_precision(saved)
-    self.assertEqual(actual, expected)
-    self._assert_cache_lookup()
-
-  def test_medium_precision_program(self) -> None:
-    self._compile_at_precision()
-
-  def test_highest_precision_program(self) -> None:
-    self._compile_at_precision()
-
-  def test_async_highest_context_precision_program(self) -> None:
-    # The worker thread inherits the calling thread's HIGHEST context and
-    # caches the compiled program under HIGHEST precision.
-    with torch.tpu.precision(torch.tpu.Precision.HIGHEST):
-      compiled = tpu_compile.async_compile(lambda a: a @ a, [(self.a,)])
-      actual = compiled(self.a)[0, 0].item()
-    self.assertEqual(actual, _EXPECTED_HIGHEST)
-    self._assert_cache_lookup()
-
-  def test_highest_context_precision_program(self) -> None:
-    # The same graph and grad mode as the async start, compiled synchronously.
-    with torch.tpu.precision(torch.tpu.Precision.HIGHEST), torch.no_grad():
-      compiled = torch.compile(
-          lambda a: a @ a, backend="tpu", fullgraph=True, dynamic=False
-      )
-      actual = compiled(self.a)[0, 0].item()
-    self.assertEqual(actual, _EXPECTED_HIGHEST)
-    self._assert_cache_lookup()
+def _assert_expected_cache_lookup(
+    test_case: seed_test_utils.RepeatableTest,
+) -> None:
+  # "hit" or "miss", set by the parent for this process start.
+  lookup = os.environ["AOT_AUTOGRAD_CACHE_TEST_EXPECTED_LOOKUP"]
+  test_case.assertEqual(counters["aot_autograd"][f"autograd_cache_{lookup}"], 1)
 
 
-class ParentAotAutogradCachePrecisionTest(
+class _ParentAotAutogradCacheBase(
     subprocess_test_utils.SubprocessTestMixin,
     seed_test_utils.MultiProcessRepeatableTest,
 ):
-  """Process starts at different precisions share one AOTAutogradCache dir."""
-
-  WORKER_TEST_METHOD_TEMPLATE = (
-      "AotAutogradCachePrecisionTest.test_{mode.value}_precision_program"
-  )
+  """Shared parent harness running process starts against one cache dir."""
 
   def setUp(self) -> None:
     super().setUp()
@@ -189,6 +156,67 @@ class ParentAotAutogradCachePrecisionTest(
               "AOT_AUTOGRAD_CACHE_TEST_EXPECTED_LOOKUP": lookup,
           },
       )
+
+
+class AotAutogradCachePrecisionTest(seed_test_utils.RepeatableTest):
+  """Compiles one graph at the matmul precision named by `--test_mode`."""
+
+  def setUp(self) -> None:
+    if _TEST_MODE.value not in _PRECISION_MODES:
+      self.skipTest("test_mode flag not set to a precision mode.")
+    super().setUp()
+    tt_testing.reset_eager_state()
+    device = torch.accelerator.current_accelerator()
+    self.a = torch.eye(256, device=device) * (1 + 2**-8)
+    counters.clear()
+
+  def _compile_at_precision(self) -> None:
+    mode = _TEST_MODE.value
+    assert mode is not None
+    precision = mode.value
+    expected = _EXPECTED_HIGHEST if precision == "highest" else 1.0
+    saved = torch.get_float32_matmul_precision()
+    try:
+      torch.set_float32_matmul_precision(precision)
+      with torch.inference_mode():
+        actual = torch.compile(lambda a: a @ a)(self.a)[0, 0].item()
+    finally:
+      torch.set_float32_matmul_precision(saved)
+    self.assertEqual(actual, expected)
+    _assert_expected_cache_lookup(self)
+
+  def test_medium_precision_program(self) -> None:
+    self._compile_at_precision()
+
+  def test_highest_precision_program(self) -> None:
+    self._compile_at_precision()
+
+  def test_async_highest_context_precision_program(self) -> None:
+    # The worker thread inherits the calling thread's HIGHEST context and
+    # caches the compiled program under HIGHEST precision.
+    with torch.tpu.precision(torch.tpu.Precision.HIGHEST):
+      compiled = tpu_compile.async_compile(lambda a: a @ a, [(self.a,)])
+      actual = compiled(self.a)[0, 0].item()
+    self.assertEqual(actual, _EXPECTED_HIGHEST)
+    _assert_expected_cache_lookup(self)
+
+  def test_highest_context_precision_program(self) -> None:
+    # The same graph and grad mode as the async start, compiled synchronously.
+    with torch.tpu.precision(torch.tpu.Precision.HIGHEST), torch.no_grad():
+      compiled = torch.compile(
+          lambda a: a @ a, backend="tpu", fullgraph=True, dynamic=False
+      )
+      actual = compiled(self.a)[0, 0].item()
+    self.assertEqual(actual, _EXPECTED_HIGHEST)
+    _assert_expected_cache_lookup(self)
+
+
+class ParentAotAutogradCachePrecisionTest(_ParentAotAutogradCacheBase):
+  """Process starts at different precisions share one AOTAutogradCache dir."""
+
+  WORKER_TEST_METHOD_TEMPLATE = (
+      "AotAutogradCachePrecisionTest.test_{mode.value}_precision_program"
+  )
 
   def test_precision_is_part_of_the_cache_key(self) -> None:
     """A warm cache entry from one precision must not serve another."""
@@ -258,6 +286,152 @@ class ParentAotAutogradCacheTest(
     self.assertEmpty(
         glob.glob(os.path.join(cache_dir, "aotautograd", "*", "*"))
     )
+
+
+class AotAutogradCacheWarmStartWorkerTest(seed_test_utils.RepeatableTest):
+  """Worker tests exercising AOTAutogradCache across isolated process starts."""
+
+  def setUp(self) -> None:
+    if _TEST_MODE.value not in _WARM_START_MODES:
+      self.skipTest("test_mode flag not set to a warm-start mode.")
+    super().setUp()
+    tt_testing.reset_eager_state()
+    counters.clear()
+
+  def _run_compiler_options_program(self, opt_level: str | None) -> None:
+    def fn(x: torch.Tensor) -> torch.Tensor:
+      return torch.tanh(x * 2.0 + 5.0) + x
+
+    x = torch.ones(64, 64, device="tpu")
+    expected = fn(x.cpu())
+    if opt_level is not None:
+      ctx = torch.tpu.compiler.custom_compiler_options(
+          {"xla_optimization_level": opt_level}
+      )
+    else:
+      ctx = contextlib.nullcontext()
+    with ctx, torch.inference_mode():
+      actual = torch.compile(fn, backend="tpu", fullgraph=True, dynamic=False)(
+          x
+      )
+    utils.assert_close(actual.cpu(), expected)
+    _assert_expected_cache_lookup(self)
+
+  def test_compiler_options_default(self) -> None:
+    self._run_compiler_options_program(None)
+
+  def test_compiler_options_o1(self) -> None:
+    self._run_compiler_options_program("O1")
+
+  def test_train_external_backward(self) -> None:
+    torch.manual_seed(0)
+    eager_model = torch.nn.Sequential(
+        torch.nn.Linear(32, 32),
+        torch.nn.Tanh(),
+        torch.nn.Linear(32, 1),
+    ).to("tpu")
+    torch.manual_seed(0)
+    comp_model = torch.nn.Sequential(
+        torch.nn.Linear(32, 32),
+        torch.nn.Tanh(),
+        torch.nn.Linear(32, 1),
+    ).to("tpu")
+    x = torch.ones(8, 32, device="tpu")
+
+    eager_loss = eager_model(x).sum()
+    eager_loss.backward()
+
+    compiled = torch.compile(
+        comp_model, backend="tpu", fullgraph=True, dynamic=False
+    )
+    comp_loss = compiled(x).sum()
+    comp_loss.backward()
+
+    utils.assert_close(comp_loss.detach().cpu(), eager_loss.detach().cpu())
+    for p_eager, p_comp in zip(
+        eager_model.parameters(), comp_model.parameters(), strict=True
+    ):
+      utils.assert_close(p_comp.grad.cpu(), p_eager.grad.cpu())
+    _assert_expected_cache_lookup(self)
+
+  def test_bounded_dynamic(self) -> None:
+    def fn(t: torch.Tensor) -> torch.Tensor:
+      return torch.tanh(t * 2.0 + 5.0) + t
+
+    compiled = torch.compile(fn, backend="tpu", fullgraph=True, dynamic=None)
+    tokens = torch.ones(2, 64, device="tpu")
+    torch._dynamo.mark_dynamic(tokens, 1, min=32, max=128)
+    with torch.inference_mode():
+      actual = compiled(tokens)
+    utils.assert_close(actual.cpu(), fn(tokens.cpu()))
+    _assert_expected_cache_lookup(self)
+
+    # Verify a second dynamic length executes cleanly on the compiled program.
+    tokens_alt = torch.ones(2, 96, device="tpu") * 2.0
+    torch._dynamo.mark_dynamic(tokens_alt, 1, min=32, max=128)
+    with torch.inference_mode():
+      actual_alt = compiled(tokens_alt)
+    utils.assert_close(actual_alt.cpu(), fn(tokens_alt.cpu()))
+
+  def test_non_default_layout(self) -> None:
+    def fn(x: torch.Tensor) -> torch.Tensor:
+      return x * 2.0 + 1.0
+
+    t = torch.arange(128 * 128, dtype=torch.float32).reshape(128, 128) / 1000.0
+    layout = torch.tpu.TpuLayout(minor_to_major=[0, 1], tiles=[[8, 128]])
+    with torch.tpu.LayoutContext(layout):
+      x = t.to("tpu")
+    with torch.inference_mode():
+      actual = torch.compile(fn, backend="tpu", fullgraph=True, dynamic=False)(
+          x
+      )
+    utils.assert_close(actual.cpu(), fn(t))
+    _assert_expected_cache_lookup(self)
+
+
+class ParentAotAutogradCacheWarmStartTest(_ParentAotAutogradCacheBase):
+  """Spawns isolated process starts sharing one AOTAutogradCache directory."""
+
+  WORKER_TEST_METHOD_TEMPLATE = (
+      "AotAutogradCacheWarmStartWorkerTest.test_{mode.value}"
+  )
+
+  # TODO(b/594847095): Remove once effective compiler options enter
+  # AOTAutogradCache keys.
+  @absltest.expectedFailure
+  def test_compiler_options_are_part_of_the_cache_key(self) -> None:
+    self._run_process_starts((
+        (TestMode.COMPILER_OPTIONS_DEFAULT, "miss"),
+        (TestMode.COMPILER_OPTIONS_O1, "miss"),
+        (TestMode.COMPILER_OPTIONS_DEFAULT, "hit"),
+    ))
+
+  # TODO(b/594846758): Remove once bundled autograd caching supports external
+  # backward().
+  @absltest.expectedFailure
+  def test_compiled_forward_with_external_backward_hits_cache(self) -> None:
+    self._run_process_starts((
+        (TestMode.TRAIN_EXTERNAL_BACKWARD, "miss"),
+        (TestMode.TRAIN_EXTERNAL_BACKWARD, "hit"),
+    ))
+
+  # TODO(b/594846761): Remove once DynamicExecutable is serializable and uses
+  # AOTAutogradCache.
+  @absltest.expectedFailure
+  def test_bounded_dynamic_hits_cache_across_processes(self) -> None:
+    self._run_process_starts((
+        (TestMode.BOUNDED_DYNAMIC, "miss"),
+        (TestMode.BOUNDED_DYNAMIC, "hit"),
+    ))
+
+  # TODO(b/594847175): Remove once input device layouts are folded into
+  # AOTAutogradCache keys.
+  @absltest.expectedFailure
+  def test_non_default_layout_hits_cache_across_processes(self) -> None:
+    self._run_process_starts((
+        (TestMode.NON_DEFAULT_LAYOUT, "miss"),
+        (TestMode.NON_DEFAULT_LAYOUT, "hit"),
+    ))
 
 
 if __name__ == "__main__":
