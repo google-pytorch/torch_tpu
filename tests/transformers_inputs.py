@@ -1558,27 +1558,94 @@ def _build_seggpt_vision_inputs(
   )
 
 
-def _build_qwen3_vision_inputs(
-    ctx: InputContext, input_kwargs: MutableMapping[str, Any]
+_PATCHIFIED_HIDDEN_STATES_VISION_TYPES = (
+    # go/keep-sorted start
+    "cohere_compass_vision",
+    "exaone4_5_vision",
+    "glm4v_moe_vision",
+    "glm4v_vision",
+    "glm5_next_vision",
+    "glm_ocr_vision",
+    "qwen2_5_vl_vision",
+    # go/keep-sorted end
+)
+
+_PATCHIFIED_PIXEL_VALUES_VISION_TYPES = (
+    # go/keep-sorted start
+    "cosmos3_edge_vision",
+    "glm_image_vision",
+    "hunyuan_vl_vision",
+    "kimi_k25_vision",
+    "lfm3_vl_vision",
+    "minimax_m3_vl_vision",
+    "muse_glimmer_vision",
+    "video_llama_3_vision",
+    # go/keep-sorted end
+)
+
+
+def _build_patchified_vision_inputs(
+    ctx: InputContext,
+    input_kwargs: MutableMapping[str, Any],
+    *,
+    input_key: str = "hidden_states",
 ) -> None:
+  """Builds flattened patch tensor and grid_thw for standalone vision models."""
   image_size = parse_image_size(ctx.config)
   num_channels = get_num_channels(ctx.config)
   patch_size = _cfg_int(ctx.config, "patch_size", default=14)
-  temporal_patch_size = _cfg_int(ctx.config, "temporal_patch_size", default=2)
-  grid_h = image_size // patch_size
-  grid_w = image_size // patch_size
+  if input_key == "hidden_states" or any(
+      k in ctx.type_str
+      for k in (
+          "lfm3_vl_vision",
+          "minimax_m3_vl_vision",
+          "muse_glimmer_vision",
+      )
+  ):
+    default_temporal_patch_size = 2
+  else:
+    default_temporal_patch_size = 1
+  temporal_patch_size = _cfg_int(
+      ctx.config,
+      "temporal_patch_size",
+      "patch_temporal",
+      default=default_temporal_patch_size,
+  )
+  merge_size = _cfg_int(
+      ctx.config, "spatial_merge_size", "merge_size", default=2
+  )
+  grid_h = max(
+      merge_size, (image_size // patch_size // merge_size) * merge_size
+  )
+  grid_w = max(
+      merge_size, (image_size // patch_size // merge_size) * merge_size
+  )
   num_patches = grid_h * grid_w
   in_channels = _cfg_int(ctx.config, "in_channels", default=num_channels)
-  input_kwargs["hidden_states"] = ctx.randn(
-      ctx.batch_size * num_patches,
-      in_channels * temporal_patch_size * patch_size * patch_size,
-  )
+  if "kimi_k25_vision" in ctx.type_str:
+    patches = ctx.randn(
+        ctx.batch_size * num_patches,
+        in_channels,
+        patch_size,
+        patch_size,
+    )
+  else:
+    patches = ctx.randn(
+        ctx.batch_size * num_patches,
+        in_channels * temporal_patch_size * patch_size * patch_size,
+    )
+  input_kwargs[input_key] = patches
   input_kwargs["grid_thw"] = torch.tensor(
       [[1, grid_h, grid_w]] * ctx.batch_size,
       device=ctx.device,
       dtype=torch.long,
   )
-  input_kwargs.pop("pixel_values", None)
+  if "video_llama_3_vision" in ctx.type_str:
+    input_kwargs["merge_sizes"] = torch.tensor(
+        [merge_size] * ctx.batch_size, device=ctx.device, dtype=torch.long
+    )
+  if input_key == "hidden_states":
+    input_kwargs.pop("pixel_values", None)
 
 
 def _build_mllama_vision_inputs(
@@ -1686,8 +1753,24 @@ _VISION_EXTRA_BUILDERS: tuple[tuple[_Matcher, _Builder], ...] = (
     (_type_contains("seggpt"), _build_seggpt_vision_inputs),
     (_type_contains("mllama"), _build_mllama_vision_inputs),
     (
-        lambda ctx: "qwen3" in ctx.type_str and "vision" in ctx.type_str,
-        _build_qwen3_vision_inputs,
+        lambda ctx: (
+            ("qwen3" in ctx.type_str and "vision" in ctx.type_str)
+            or any(
+                k in ctx.type_str
+                for k in _PATCHIFIED_HIDDEN_STATES_VISION_TYPES
+            )
+        ),
+        lambda ctx, kw: _build_patchified_vision_inputs(
+            ctx, kw, input_key="hidden_states"
+        ),
+    ),
+    (
+        lambda ctx: any(
+            k in ctx.type_str for k in _PATCHIFIED_PIXEL_VALUES_VISION_TYPES
+        ),
+        lambda ctx, kw: _build_patchified_vision_inputs(
+            ctx, kw, input_key="pixel_values"
+        ),
     ),
     (_type_contains("videomae"), _build_videomae_vision_inputs),
     (_type_contains("vitpose"), _build_vitpose_vision_inputs),

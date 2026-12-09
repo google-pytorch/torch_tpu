@@ -117,6 +117,59 @@ class MultimodalInputsTest(seed_test_utils.RepeatableTest):
     self.assertEqual(int((inputs["input_ids"] == 120120).sum()), 2 * 58)
     self.assertEqual(int(inputs["mm_token_type_ids"].sum()), 2 * 58)
 
+  def test_patchified_vision_encoders(self):
+    glm_inputs = transformers_inputs.generate_transformers_inputs(
+        {
+            "model_type": "glm4v_vision",
+            "image_size": 224,
+            "patch_size": 14,
+            "temporal_patch_size": 2,
+            "in_channels": 3,
+        },
+        "vision",
+    )
+    self.assertIn("hidden_states", glm_inputs)
+    self.assertNotIn("pixel_values", glm_inputs)
+    self.assertEqual(glm_inputs["hidden_states"].shape, (256, 3 * 2 * 14 * 14))
+    self.assertEqual(glm_inputs["grid_thw"].tolist(), [[1, 16, 16]])
+
+    muse_inputs = transformers_inputs.generate_transformers_inputs(
+        {
+            "model_type": "muse_glimmer_vision",
+            "image_size": 224,
+            "patch_size": 14,
+            "patch_temporal": 1,
+        },
+        "vision",
+    )
+    self.assertEqual(muse_inputs["pixel_values"].shape, (256, 3 * 14 * 14))
+    self.assertEqual(muse_inputs["grid_thw"].tolist(), [[1, 16, 16]])
+
+    lfm3_inputs = transformers_inputs.generate_transformers_inputs(
+        {"model_type": "lfm3_vl_vision", "image_size": 224, "patch_size": 14},
+        "vision",
+    )
+    self.assertEqual(lfm3_inputs["pixel_values"].shape, (256, 3 * 2 * 14 * 14))
+
+    kimi_inputs = transformers_inputs.generate_transformers_inputs(
+        {"model_type": "kimi_k25_vision", "image_size": 224, "patch_size": 14},
+        "vision",
+    )
+    self.assertEqual(kimi_inputs["pixel_values"].shape, (256, 3, 14, 14))
+    self.assertEqual(kimi_inputs["grid_thw"].tolist(), [[1, 16, 16]])
+
+    vllama_inputs = transformers_inputs.generate_transformers_inputs(
+        {
+            "model_type": "video_llama_3_vision",
+            "image_size": 224,
+            "patch_size": 14,
+            "merge_size": 2,
+        },
+        "vision",
+    )
+    self.assertEqual(vllama_inputs["pixel_values"].shape, (256, 3 * 14 * 14))
+    self.assertEqual(vllama_inputs["merge_sizes"].tolist(), [2])
+
 
 if __name__ == "__main__":
   absltest.main()
