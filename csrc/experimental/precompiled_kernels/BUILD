@@ -227,6 +227,7 @@ torch_tpu_cc_test(
         ":kernel_utils",
         ":mosaic_custom_call",
         "//csrc/common:cache_key",
+        "//csrc/common:fingerprint_utils",
         "//csrc/common:oss_test_main",
         "//csrc/common:shape",
         "//csrc/common:status_test_utils",

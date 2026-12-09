@@ -49,11 +49,17 @@ inline constexpr int64_t kTile = kSublanes * kLanes;
 inline constexpr int64_t kTileShift = kSublaneShift + kLaneShift;
 
 // Returns the compilation cache key that a precompiled unbounded dynamic kernel
-// serving graphs with extentless key `key` is registered under: `key` with
-// empty dimensions and compile options keys, and `id_key`, which tells apart
-// kernels that share an extentless key.
-CompilationCacheKey MakeUnboundedDynamicKernelCacheKey(ExtentlessKey key,
-                                                       int id_key);
+// is stored under in tier-1/2/3 caches: `key` with empty dimensions and compile
+// options keys, and `id_key` (>= 0), which separates unbounded dynamic keys
+// from static keys (`id_key == -1`) and tells apart kernels that share an
+// extentless key.
+//
+// `key` must be stable across processes and builds (for example, constructed
+// with `FingerprintCat` of stable values; not `absl::Hash` or raw enum
+// integers), because tier-2/3 caches persist this key and their unique file id
+// includes only `kTorchTpuBinaryVersion` and the PJRT version.
+[[nodiscard]] CompilationCacheKey MakeUnboundedDynamicKernelCacheKey(
+    ExtentlessKey key, int id_key);
 
 // Compiles a Mosaic kernel, wrapped by `BuildMosaicCustomCall` with the other
 // arguments, for exactly the given input and output shapes and layouts: only
