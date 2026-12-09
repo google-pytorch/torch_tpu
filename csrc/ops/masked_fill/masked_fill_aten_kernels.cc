@@ -34,7 +34,8 @@
 #include "csrc/eager/device_buffer.h"
 #include "csrc/eager/op_dispatcher.h"
 #include "csrc/eager/tensor_to_buffer.h"
-#include "csrc/ops/copy_from/copy_from_aten_kernels.h"
+#include "csrc/ops/copy_from/copy_common.h"
+#include "csrc/ops/copy_from/tpu_to_cpu.h"
 #include "csrc/ops/macros/kernel.h"
 #include "csrc/ops/op_builder_utils.h"
 #include "csrc/ops/op_names.h"
@@ -159,7 +160,8 @@ ReturnType ResolveTensorValueAndDispatch(const at::ScalarType self_dtype,
   // Force the materialization of `value` so that we can run the overflow
   // check. This aligns TorchTPU implementation with the GPU kernel.
   at::Tensor cpu_value = at::empty({}, value.options().device(c10::kCPU));
-  CopyTensor(value, cpu_value, /* non_blocking= */ false);
+  TT_RETURN_IF_ERROR(CopyTpuToCpu(value, cpu_value,
+                                  GetTransferSyncMode(/*non_blocking=*/false)));
   TT_RETURN_IF_ERROR(
       ValidateValueCastableWithoutOverflow(cpu_value.item(), self_dtype));
   return std::forward<DispatchFn>(dispatch_fn)(value);

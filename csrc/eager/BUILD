@@ -435,6 +435,7 @@ torch_tpu_cc_library(
         ":device_buffer",
         ":eager_mode",
         ":events_queue",
+        ":graph_capture_state",
         ":materialize",
         ":op_dispatcher",
         ":structured_log_buffer",

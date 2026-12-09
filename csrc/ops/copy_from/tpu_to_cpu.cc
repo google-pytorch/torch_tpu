@@ -24,6 +24,7 @@
 #include "ATen/core/ATen_fwd.h"
 #include "ATen/core/TensorBody.h"
 #include "ATen/ops/empty.h"
+#include "absl/base/optimization.h"
 #include "absl/cleanup/cleanup.h"
 #include "absl/log/absl_check.h"
 #include "absl/log/absl_log.h"
@@ -39,6 +40,7 @@
 #include "csrc/eager/current_stream.h"
 #include "csrc/eager/device_buffer.h"
 #include "csrc/eager/events_queue.h"
+#include "csrc/eager/graph_capture_state.h"
 #include "csrc/eager/host_allocator.h"
 #include "csrc/eager/materialize.h"
 #include "csrc/eager/split_traversal.h"
@@ -133,6 +135,15 @@ absl::Status CopyDeviceBufferRefToCpuPtrImpl(
         << "cannot materialize a tensor during a stream-isolated copy, "
            "materialization requires an active stream";
     return transfer.Run().Await();
+  }
+
+  // Invalidate the capture before scheduling the transfer: on the blocking
+  // same-stream path below, ScheduleDeviceToHostTransfer() would otherwise
+  // start a transfer of a captured buffer, which never executes during capture,
+  // before MaterializeCurrentStream() invalidates the capture. Isolated copies
+  // (above) only read buffers that are already materializing.
+  if (ABSL_PREDICT_FALSE(IsGraphCaptureActive())) {
+    return InvalidateGraphCaptureOnMaterialize();
   }
 
   if (transfer_sync_mode == TransferSyncMode::kEagerNonBlocking) {

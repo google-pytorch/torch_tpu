@@ -15,9 +15,11 @@
 """Unit tests for torch.accelerator.Graph on TPU."""
 
 import gc
+import threading
 
 from absl.testing import absltest
 import torch
+from torch_tpu._internal import testing as tt_testing
 from torch_tpu._internal.utils import test_utils as utils
 from tests import seed_test_utils
 
@@ -529,6 +531,39 @@ class GraphTest(seed_test_utils.RepeatableTest):
     g.replay()
     utils.assert_close(out.cpu(), torch.tensor([11.0, 11.0]))
     utils.assert_close(lazy_out.cpu(), torch.tensor([2.0, 3.0]))
+
+  def test_default_generator_capture_does_not_poison_init(self):
+    tt_testing.reset_default_device_generators()
+    try:
+      g = torch.accelerator.Graph()
+      with self.stream, g:
+        with self.assertRaises(RuntimeError):  # ASSERT_RAISES_OK=state check
+          torch.tpu.manual_seed(4321)
+      # Generator initialization must not be poisoned after capture ends.
+      torch.tpu.manual_seed(4321)
+    finally:
+      tt_testing.reset_default_device_generators()
+
+  def test_other_thread_rejected_during_process_wide_capture(self):
+    x = torch.tensor([1.0, 2.0], device=self.device)
+    other_error = []
+
+    def worker():
+      try:
+        _ = x.cpu()
+      except RuntimeError as exc:
+        other_error.append(exc)
+
+    g = torch.accelerator.Graph()
+    with self.stream, g:
+      y = x + 1.0
+      t = threading.Thread(target=worker)
+      t.start()
+      t.join()
+
+    self.assertLen(other_error, 1)
+    g.replay()
+    utils.assert_close(y.cpu(), torch.tensor([2.0, 3.0]))
 
 
 if __name__ == "__main__":

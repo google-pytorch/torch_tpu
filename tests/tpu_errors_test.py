@@ -8741,72 +8741,137 @@ class TpuGraphErrorsTest(et.TpuOnlyErrorTestBase):
     stream = torch.Stream(device=device)
     x = torch.tensor([1.0, 2.0], device=device)
 
+    scalar = torch.tensor(1.0, device=device)
+    mask = torch.tensor([True, False], device=device)
+    recorded_event = torch.Event(device=device)
+    recorded_event.record(stream)
+
     other_graph = torch.accelerator.Graph()
     with stream, other_graph:
       _ = x * 2.0
 
-    g = torch.accelerator.Graph()
-    with stream:
-      g.capture_begin()
-      try:
-        with et.assert_raises_message(
-            RuntimeError,
-            tpu="""cannot replay a graph while capturing a graph""",
-        ):
-          other_graph.replay()
-        with et.assert_raises_message(
-            RuntimeError,
-            tpu="""graph capture failed because of an earlier error during capture: cannot replay a graph while capturing a graph""",
-        ):
-          g.capture_end()
-      finally:
-        g.reset()
-
-    g_sync = torch.accelerator.Graph()
-    with stream:
-      g_sync.capture_begin()
-      try:
-        with et.assert_raises_message(
-            RuntimeError,
-            tpu="""cannot materialize tensors or synchronize streams while capturing a graph""",
-        ):
-          torch.accelerator.synchronize()
-        with et.assert_raises_message(
-            RuntimeError,
-            tpu="""graph capture failed because of an earlier error during capture: cannot materialize tensors or synchronize streams while capturing a graph""",
-        ):
-          g_sync.capture_end()
-      finally:
-        g_sync.reset()
-
-    @torch.compile(backend="tpu")
-    def compiled_add(t):
+    @torch.compile(backend="tpu", fullgraph=True)
+    def compiled_fn(t):
       return t + 1.0
 
-    _ = compiled_add(x)
-    g_compiled = torch.accelerator.Graph()
-    with stream:
-      g_compiled.capture_begin()
-      try:
-        with et.assert_raises_message(
-            RuntimeError,
-            tpu="""execute(): cannot run compiled executables while capturing a graph""",
-        ):
-          _ = compiled_add(x)
-        with et.assert_raises_message(
-            RuntimeError,
-            tpu="""graph capture failed because of an earlier error during capture: cannot run compiled executables while capturing a graph""",
-        ):
-          g_compiled.capture_end()
-      finally:
-        g_compiled.reset()
+    _ = compiled_fn(x)
+    torch.accelerator.synchronize()
+
+    cases = (
+        (
+            torch.accelerator.synchronize,
+            (
+                "cannot materialize tensors or synchronize streams while"
+                " capturing a graph"
+            ),
+            (
+                "cannot materialize tensors or synchronize streams while"
+                " capturing a graph"
+            ),
+        ),
+        (
+            lambda: recorded_event.record(stream),
+            (
+                "cannot materialize tensors or synchronize streams while"
+                " capturing a graph"
+            ),
+            (
+                "cannot materialize tensors or synchronize streams while"
+                " capturing a graph"
+            ),
+        ),
+        (
+            scalar.item,
+            (
+                "local_scalar_dense(): cannot read the value of a tensor while"
+                " capturing a graph"
+            ),
+            "cannot read the value of a tensor while capturing a graph",
+        ),
+        (
+            lambda: torch.unique(x),
+            (
+                "unique2(): cannot materialize tensors or synchronize streams"
+                " while capturing a graph"
+            ),
+            (
+                "cannot materialize tensors or synchronize streams while"
+                " capturing a graph"
+            ),
+        ),
+        (
+            lambda: x.masked_fill(mask, scalar),
+            (
+                "masked_fill(): cannot materialize tensors or synchronize"
+                " streams while capturing a graph"
+            ),
+            (
+                "cannot materialize tensors or synchronize streams while"
+                " capturing a graph"
+            ),
+        ),
+        (
+            lambda: compiled_fn(x),
+            (
+                "execute(): cannot run compiled executables while capturing a"
+                " graph"
+            ),
+            "cannot run compiled executables while capturing a graph",
+        ),
+        (
+            other_graph.replay,
+            "cannot replay a graph while capturing a graph",
+            "cannot replay a graph while capturing a graph",
+        ),
+    )
+
+    for call, call_msg, cause_msg in cases:
+      with self.subTest(call_msg=call_msg):
+        g = torch.accelerator.Graph()
+        with stream:
+          g.capture_begin()
+          try:
+            with et.assert_raises_message(RuntimeError, tpu=call_msg):
+              call()
+            with et.assert_raises_message(
+                RuntimeError,
+                tpu=f"""graph capture failed because of an earlier error during capture: {cause_msg}""",
+            ):
+              g.capture_end()
+          finally:
+            g.reset()
+
+    # Re-recording an existing event during capture must not free its snapshot.
+    recorded_event.synchronize()
 
   @et.why_tpu_only("CUDA does not implement torch.accelerator.Graph.")
   def test_non_invalidating_and_cow_errors_during_capture(self):
     device = self._device()
+    device_idx = torch.accelerator.current_device_index()
     stream = torch.Stream(device=device)
     other_stream = torch.Stream(device=device)
     x = torch.ones(2, device=device)
+
+    generator = torch.tpu.default_generators[device_idx]
+    local_generator = torch.Generator(device=device)
+    offset_before = generator.get_offset()
+    state_before = generator.get_state()
+    local_state_before = local_generator.get_state()
+
+    def run_in_other_thread(fn):
+      other_error = []
+
+      def worker():
+        try:
+          fn()
+        except RuntimeError as exc:
+          other_error.append(exc)
+
+      t = threading.Thread(target=worker)
+      t.start()
+      t.join()
+      if other_error:
+        raise other_error[0]
 
     cow_base = torch.tensor([1.0, 2.0], device=device)
     lazy = torch._lazy_clone(cow_base)
@@ -8855,6 +8920,112 @@ class TpuGraphErrorsTest(et.TpuOnlyErrorTestBase):
             tpu=f"""copy_(): multi-stream graph capture is not yet implemented; capture began on (device {stream.device_index}, stream {stream.stream_id}), but an operation ran on device {other_stream.device_index}, stream {other_stream.stream_id}""",
         ):
           x.copy_(y)
+
+      with et.assert_raises_message(
+          NotImplementedError,
+          tpu="""copy_(): copying a CPU tensor to a TPU tensor while capturing a graph is not supported yet""",
+      ):
+        x.copy_(torch.zeros(2), non_blocking=True)
+
+      with et.assert_raises_message(
+          RuntimeError,
+          tpu="""to_copy(): copying a TPU tensor to a CPU tensor while capturing a graph is not supported""",
+      ):
+        _ = x.cpu()
+
+      with et.assert_raises_message(
+          RuntimeError,
+          tpu="""to_copy(): copying a TPU tensor to a CPU tensor while capturing a graph is not supported""",
+      ):
+        run_in_other_thread(x.cpu)
+
+      with et.assert_raises_message(
+          NotImplementedError,
+          tpu="""uniform_(): random number generation while capturing a graph is not supported yet""",
+      ):
+        x.uniform_()
+
+      with et.assert_raises_message(
+          NotImplementedError,
+          tpu="""uniform_(): random number generation while capturing a graph is not supported yet""",
+      ):
+        x.uniform_(generator=local_generator)
+
+      with et.assert_raises_message(
+          NotImplementedError,
+          tpu="""set_current_seed(): random number generation while capturing a graph is not supported yet""",
+      ):
+        local_generator.manual_seed(4321)
+
+      with et.assert_raises_message(
+          NotImplementedError,
+          tpu="""set_offset(): random number generation while capturing a graph is not supported yet""",
+      ):
+        generator.set_offset(0)
+
+      with et.assert_raises_message(
+          NotImplementedError,
+          tpu="""get_offset(): random number generation while capturing a graph is not supported yet""",
+      ):
+        _ = generator.get_offset()
+
+      with et.assert_raises_message(
+          NotImplementedError,
+          tpu="""current_seed(): random number generation while capturing a graph is not supported yet""",
+      ):
+        _ = generator.initial_seed()
+
+      with et.assert_raises_message(
+          NotImplementedError,
+          tpu="""get_state(): random number generation while capturing a graph is not supported yet""",
+      ):
+        _ = generator.get_state()
+
+      with et.assert_raises_message(
+          NotImplementedError,
+          tpu="""set_state(): random number generation while capturing a graph is not supported yet""",
+      ):
+        generator.set_state(state_before)
+
+      with et.assert_raises_message(
+          NotImplementedError,
+          tpu="""graphsafe_get_state(): random number generation while capturing a graph is not supported yet""",
+      ):
+        _ = generator.graphsafe_get_state()
+
+      with et.assert_raises_message(
+          NotImplementedError,
+          tpu="""graphsafe_set_state(): random number generation while capturing a graph is not supported yet""",
+      ):
+        generator.graphsafe_set_state(local_generator)
+
+      with et.assert_raises_message(
+          NotImplementedError,
+          tpu="""clone_state(): random number generation while capturing a graph is not supported yet""",
+      ):
+        _ = local_generator.clone_state()
+
+      _ = x + 1.0
+
+    # Rejected ops must leave tensor contents and generator state untouched.
+    utils.assert_close(x.cpu(), torch.ones(2))
+    self.assertEqual(generator.get_offset(), offset_before)
+    self.assertTrue(torch.equal(generator.get_state(), state_before))
+    self.assertTrue(
+        torch.equal(local_generator.get_state(), local_state_before)
+    )
+
+    tt_testing.reset_default_device_generators()
+    try:
+      g_gen = torch.accelerator.Graph()
+      with stream, g_gen:
+        with et.assert_raises_message(
+            NotImplementedError,
+            tpu="""manual_seed(): random number generation while capturing a graph is not supported yet""",
+        ):
+          torch.tpu.manual_seed(4321)
+    finally:
+      tt_testing.reset_default_device_generators()
 
   @parameterized.named_parameters(
       ("keep_created", False),

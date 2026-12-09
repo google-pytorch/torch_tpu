@@ -56,6 +56,7 @@
 #include "csrc/eager/device_buffer.h"
 #include "csrc/eager/eager_mode.h"
 #include "csrc/eager/events_queue.h"
+#include "csrc/eager/graph_capture_state.h"
 #include "csrc/eager/materialize.h"
 #include "csrc/eager/op_dispatcher.h"
 #include "csrc/eager/structured_log_buffer.h"
@@ -120,6 +121,16 @@ absl::StatusOr<DeviceBufferRef> UpdateDeviceRngOffset(at::Tensor rng_state,
   return UpdateDeviceRngState(rng_state, value, /*position=*/1);
 }
 
+// TODO(cbasile): Support random number generation in graph capture by updating
+// generator state in place so that every replay advances the offset, like CUDA
+// graphs.
+absl::Status ValidateNotCapturingGraphForRng() {
+  TT_RET_CHECK(!IsGraphCaptureActive(), error::kPythonNotImplementedError)
+      << "random number generation while capturing a graph is not supported "
+         "yet";
+  return absl::OkStatus();
+}
+
 // Allocates and initializes the 1D uint64 RNG state tensor ({seed, offset})
 // eagerly on the device using host-to-device memory copy.
 //
@@ -146,6 +157,7 @@ absl::StatusOr<at::Tensor> CreateDeviceRngStateTensor(c10::Device device,
       << "cannot initialize or seed a TPU generator inside "
          "`set_eager_mode(EagerMode._INTERNAL_COMPILE_FX_GRAPH)`; move "
          "generator creation or seeding outside this context";
+  TT_RETURN_IF_ERROR(ValidateNotCapturingGraphForRng());
   const uint64_t host_data[2] = {seed, offset};
   std::vector<uint8_t> host_data_bytes(
       reinterpret_cast<const uint8_t*>(host_data),
@@ -316,6 +328,7 @@ absl::Status DeviceGeneratorState::WriteStateToDevice(uint64_t seed,
 }
 
 c10::intrusive_ptr<DeviceGeneratorState> DeviceGeneratorState::clone() const {
+  TT_THROW_IF_ERROR(ValidateNotCapturingGraphForRng());
   auto new_state =
       c10::make_intrusive<DeviceGeneratorState>(device_state_tensor_.clone());
   TT_THROW_IF_ERROR(new_state->MaybeMaterializeDeviceStateTensor(
@@ -369,6 +382,7 @@ DeviceGenerators::GetEagerDefaultGenerator(at::DeviceIndex idx) {
   ABSL_VLOG(1) << "[DeviceGenerators::GetEagerDefaultGenerator] idx: "
                << static_cast<int>(idx);
   TT_ASSIGN_OR_RETURN(idx, NormalizeDeviceIndex(idx));
+  TT_RETURN_IF_ERROR(ValidateNotCapturingGraphForRng());
 
   auto& generator = generators_[idx];
   c10::call_once(generator_init_flags_[idx],
@@ -521,6 +535,7 @@ EagerModeDeviceGeneratorImpl::EagerModeDeviceGeneratorImpl(
     : DeviceGeneratorImplBase(device_index), state_(std::move(state)) {}
 
 at::Tensor EagerModeDeviceGeneratorImpl::DeviceStateTensor() const {
+  TT_THROW_IF_ERROR(ValidateNotCapturingGraphForRng());
   return state_->DeviceStateTensor();
 }
 
@@ -538,24 +553,28 @@ void EagerModeDeviceGeneratorImpl::set_current_seed(uint64_t seed) {
 
 void EagerModeDeviceGeneratorImpl::set_offset(uint64_t offset) {
   // set_offset() is invoked by PyTorch and behaves like an op.
-  TT_KERNEL(OpName::kRngSetOffset, _,
-            (IgnoreInCacheKey(offset, "delegates to UpdateRngOffset()")), {
-              TT_ASSIGN_OR_THROW(
-                  auto rng_state_buffer,
-                  UpdateDeviceRngOffset(state_->DeviceStateTensor(), offset));
-              auto new_rng_state = MakeTensor(std::move(rng_state_buffer),
-                                              this->device().index());
-              TT_THROW_IF_ERROR(ValidateDeviceStateTensor(new_rng_state));
-              TT_THROW_IF_ERROR(SetDeviceStateTensor(std::move(new_rng_state)));
-            });
+  TT_KERNEL(
+      OpName::kRngSetOffset, _,
+      (IgnoreInCacheKey(offset, "delegates to UpdateRngOffset()")), {
+        TT_ASSIGN_OR_THROW(auto rng_state_buffer,
+                           UpdateDeviceRngOffset(DeviceStateTensor(), offset));
+        auto new_rng_state =
+            MakeTensor(std::move(rng_state_buffer), this->device().index());
+        TT_THROW_IF_ERROR(ValidateDeviceStateTensor(new_rng_state));
+        TT_THROW_IF_ERROR(SetDeviceStateTensor(std::move(new_rng_state)));
+      });
 }
 
 uint64_t EagerModeDeviceGeneratorImpl::get_offset() const {
-  return state_->DeviceStateTensor()[1].item<int64_t>();
+  return RunWithApiErrorHandling("get_offset", [this]() -> uint64_t {
+    return DeviceStateTensor()[1].item<int64_t>();
+  });
 }
 
 uint64_t EagerModeDeviceGeneratorImpl::current_seed() const {
-  return state_->DeviceStateTensor()[0].item<int64_t>();
+  return RunWithApiErrorHandling("current_seed", [this]() -> uint64_t {
+    return DeviceStateTensor()[0].item<int64_t>();
+  });
 }
 
 uint64_t EagerModeDeviceGeneratorImpl::seed() {
@@ -569,12 +588,15 @@ uint64_t EagerModeDeviceGeneratorImpl::seed() {
 
 c10::intrusive_ptr<c10::TensorImpl> EagerModeDeviceGeneratorImpl::get_state()
     const {
-  ABSL_VLOG(1) << "[get_state]";
-  c10::impl::ExcludeDispatchKeyGuard guard(c10::DispatchKey::Python);
-  return state_->DeviceStateTensor()
-      .view(at::kByte)
-      .to(at::kCPU)
-      .getIntrusivePtr();
+  return RunWithApiErrorHandling(
+      "get_state", [this]() -> c10::intrusive_ptr<c10::TensorImpl> {
+        ABSL_VLOG(1) << "[get_state]";
+        c10::impl::ExcludeDispatchKeyGuard guard(c10::DispatchKey::Python);
+        return DeviceStateTensor()
+            .view(at::kByte)
+            .to(at::kCPU)
+            .getIntrusivePtr();
+      });
 }
 
 void EagerModeDeviceGeneratorImpl::set_state(
@@ -588,6 +610,7 @@ void EagerModeDeviceGeneratorImpl::SetStateImpl(
     const c10::TensorImpl& new_state_impl) {
   ABSL_VLOG(1) << "[EagerModeDeviceGeneratorImpl::set_state]"
                << new_state_impl.dtype();
+  TT_THROW_IF_ERROR(ValidateNotCapturingGraphForRng());
   c10::impl::ExcludeDispatchKeyGuard guard(c10::DispatchKey::Python);
 
   auto impl_ptr = c10::intrusive_ptr<c10::TensorImpl>::reclaim_copy(
@@ -617,8 +640,13 @@ void EagerModeDeviceGeneratorImpl::SetStateImpl(
 
 c10::intrusive_ptr<c10::GeneratorImpl>
 EagerModeDeviceGeneratorImpl::graphsafe_get_state() const {
-  return c10::make_intrusive<EagerModeDeviceGeneratorImpl>(device().index(),
-                                                           state_);
+  return RunWithApiErrorHandling(
+      "graphsafe_get_state",
+      [this]() -> c10::intrusive_ptr<c10::GeneratorImpl> {
+        TT_THROW_IF_ERROR(ValidateNotCapturingGraphForRng());
+        return c10::make_intrusive<EagerModeDeviceGeneratorImpl>(
+            device().index(), state_);
+      });
 }
 
 void EagerModeDeviceGeneratorImpl::graphsafe_set_state(
@@ -630,6 +658,7 @@ void EagerModeDeviceGeneratorImpl::graphsafe_set_state(
 
 void EagerModeDeviceGeneratorImpl::GraphsafeSetStateImpl(
     const c10::intrusive_ptr<c10::GeneratorImpl>& state) {
+  TT_THROW_IF_ERROR(ValidateNotCapturingGraphForRng());
   if (const auto* eager_other =
           dynamic_cast<const EagerModeDeviceGeneratorImpl*>(state.get())) {
     state_ = eager_other->state_;
