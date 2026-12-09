@@ -583,8 +583,6 @@ DYNAMISM_DENY_LISTS: DenyList = {
         "as_strided": ALL_MODES,
         # Fails to inline MLIR functions on bounded inputs.
         "bincount": {EAGER},
-        # chlo.ScanOp fails MLIR function inlining.
-        "cumprod": ALL_MODES,
         # embedding_renorm_ validates static shapes via ValidateStaticShape and
         # raises RuntimeError on bounded dynamic inputs.
         "embedding_renorm_": {EAGER},
@@ -691,6 +689,7 @@ DYNAMISM_DENY_LISTS: DenyList = {
         "clone": {COMPILE},
         "cummax": {COMPILE},
         "cummin": {COMPILE},
+        "cumprod": {COMPILE},
         "cumsum": {COMPILE},
         "eq": {COMPILE},
         "flip": {COMPILE},
