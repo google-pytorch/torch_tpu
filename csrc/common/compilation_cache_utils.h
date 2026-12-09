@@ -49,8 +49,9 @@ void AbslStringify(Sink& sink, const CacheTier tier) {
   absl::Format(&sink, "%s", absl::FormatStreamed(tier));
 }
 
-// Returns a string that identifies the PjRt runtime behind `client`: its
-// platform version, C API version, and runtime ABI version if it reports one.
+// Returns a string that identifies the PjRt runtime and topology behind
+// `client`: its platform version, C API version, runtime ABI version, and
+// topology/multi-slice state if it reports them.
 absl::StatusOr<std::string> GetPjRtVersion(const xla::PjRtClient& client);
 
 // Returns the fingerprint of the TorchTPU binary version. The intent is to

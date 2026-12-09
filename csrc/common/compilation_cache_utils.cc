@@ -21,6 +21,7 @@
 #include <sys/mman.h>
 
 #include <atomic>
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <ostream>
@@ -43,6 +44,7 @@
 #include "csrc/pjrt/pjrt_state.h"
 #include "xla/pjrt/pjrt_abi_version.h"
 #include "xla/pjrt/pjrt_client.h"
+#include "xla/pjrt/pjrt_compiler.h"
 #include "xla/pjrt/pjrt_device_dimensions.h"
 #include "xla/pjrt/pjrt_executable.h"
 #include "xla/pjrt/proto/pjrt_abi_version.pb.h"
@@ -70,6 +72,28 @@ std::ostream& operator<<(std::ostream& os, const CacheTier tier) {
   }
 }
 
+// Returns the single-slice PJRT topology fingerprint, or "unavailable" if
+// unimplemented. Propagates other errors so incompatible topologies cannot
+// collide on the same cache key.
+static absl::StatusOr<std::string> GetTopologyFingerprint(
+    const xla::PjRtClient& client) {
+  const absl::StatusOr<const xla::PjRtTopologyDescription*> topology =
+      client.GetTopologyDescription();
+  if (absl::IsUnimplemented(topology.status())) {
+    return "unavailable";
+  }
+  TT_RETURN_IF_ERROR(topology.status());
+  if (*topology == nullptr) {
+    return "unavailable";
+  }
+  const absl::StatusOr<uint64_t> fp = (*topology)->Fingerprint();
+  if (absl::IsUnimplemented(fp.status())) {
+    return "unavailable";
+  }
+  TT_RETURN_IF_ERROR(fp.status());
+  return absl::StrCat(absl::Hex(*fp, absl::kZeroPad16));
+}
+
 absl::StatusOr<std::string> GetPjRtVersion(const xla::PjRtClient& client) {
   // Get the PjRt C API version.
   const auto attrib_opt = client.plugin_attributes();
@@ -95,10 +119,21 @@ absl::StatusOr<std::string> GetPjRtVersion(const xla::PjRtClient& client) {
     TT_RETURN_IF_ERROR(abi_version.status());
   }
 
+  TT_ASSIGN_OR_RETURN(const std::string topology_fp,
+                      GetTopologyFingerprint(client));
+  // MegaScale's GetTopologyDescription() describes only one slice; also
+  // include global device count and slice_index presence.
+  const bool is_multislice =
+      !client.devices().empty() &&
+      client.devices()[0]->Attributes().contains("slice_index");
+
   // Get the full version string.
   return absl::StrCat(client.platform_version(),
                       "\nC API version: ", attrib.pjrt_c_api_major_version, ".",
                       attrib.pjrt_c_api_minor_version,
+                      "\nTopology: ", topology_fp,
+                      " (devices=", client.device_count(),
+                      is_multislice ? ", multislice)" : ")",
                       "\nRuntime ABI fingerprint: ", abi_fingerprint);
 }
 
