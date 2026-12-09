@@ -3,12 +3,14 @@ name: tt-write-tests
 description: >-
   Provides guidance and patterns for testing in TorchTPU and configuring test
   targets in BUILD and BUILD.bazel files. Use when applying Test-Driven
-  Development (TDD) principles, writing Python or C++ unit tests (e.g.
+  Development (TDD) principles to TorchTPU code, writing TorchTPU Python or C++
+  unit tests (e.g.
   ops_unit_test.py, csrc/**/*_test.cc, or CI tools under ci/tools/), testing
   error conditions in errors_test.py or tpu_errors_test.py, verifying bounded
   dynamism in dynamism_test.py, adding or modifying test rules in BUILD or
   BUILD.bazel files, choosing which CI jobs run a test or its test
-  tags/parameters, or choosing test doubles (fakes vs mocks, mock.patch).
+  tags/parameters, or choosing test doubles (fakes vs mocks, mock.patch). Don't
+  use for code or tests outside the TorchTPU repository.
 ---
 
 # TorchTPU Testing
