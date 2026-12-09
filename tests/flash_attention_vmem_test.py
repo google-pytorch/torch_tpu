@@ -70,36 +70,13 @@ def _make_sdpa_inputs(
 class FlashAttentionVmemTest(seed_test_utils.RepeatableTest):
 
   @parameterized.named_parameters(
-      # Multi-pass f32 (HIGH/HIGHEST), DEFAULT f32, and bf16 across sub-block
-      # counts, head dims, masks, causal, and dropout.
-      # TODO(b/594837161): Trim overlapping d=64/d=128 HIGHEST and DEFAULT/bf16
-      # cases to keep TPU presubmit time lean.
+      # Multi-pass f32 (HIGH/HIGHEST) across sub-block counts, head dims, masks,
+      # causal, and dropout. DEFAULT f32 and bf16 are covered by the backward
+      # tests below (which run both forward and backward).
       dict(
           testcase_name="f32_highest_2048",
           q_len=2048,
           kv_len=2048,
-          head_dim=64,
-          precision=torch.tpu.Precision.HIGHEST,
-      ),
-      dict(
-          testcase_name="f32_default_2048",
-          q_len=2048,
-          kv_len=2048,
-          head_dim=64,
-          precision=torch.tpu.Precision.DEFAULT,
-      ),
-      dict(
-          testcase_name="bf16_highest_2305",
-          q_len=2305,
-          kv_len=2305,
-          head_dim=64,
-          precision=torch.tpu.Precision.HIGHEST,
-          dtype=torch.bfloat16,
-      ),
-      dict(
-          testcase_name="f32_highest_2305",
-          q_len=2305,
-          kv_len=2305,
           head_dim=64,
           precision=torch.tpu.Precision.HIGHEST,
       ),
@@ -133,20 +110,6 @@ class FlashAttentionVmemTest(seed_test_utils.RepeatableTest):
           head_dim=64,
           precision=torch.tpu.Precision.HIGHEST,
           dropout_p=0.1,
-      ),
-      dict(
-          testcase_name="f32_highest_4251",
-          q_len=4251,
-          kv_len=4251,
-          head_dim=64,
-          precision=torch.tpu.Precision.HIGHEST,
-      ),
-      dict(
-          testcase_name="f32_highest_4096_d128",
-          q_len=4096,
-          kv_len=4096,
-          head_dim=128,
-          precision=torch.tpu.Precision.HIGHEST,
       ),
       dict(
           testcase_name="f32_highest_4096_d256",
@@ -272,14 +235,6 @@ class FlashAttentionVmemTest(seed_test_utils.RepeatableTest):
           q_len=3137,
           kv_len=3137,
           head_dim=64,
-          precision=torch.tpu.Precision.HIGHEST,
-          has_mask=True,
-      ),
-      dict(
-          testcase_name="f32_highest_4096_d128_mask",
-          q_len=4096,
-          kv_len=4096,
-          head_dim=128,
           precision=torch.tpu.Precision.HIGHEST,
           has_mask=True,
       ),
