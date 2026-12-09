@@ -17,6 +17,7 @@
 import copy
 import gc
 import glob
+import importlib.metadata
 import os
 import pickle
 import random
@@ -569,40 +570,48 @@ class BackendSerializationTest(seed_test_utils.RepeatableTest):
       ):
         torch.compiler.load_compiled_function(f)
 
-  # TODO(b/594847095): Remove once _default_device_assignment keys on
-  # global_device_id() at world size 1.
-  @absltest.expectedFailure
-  def test_single_device_tag_isolates_dual_core_chip(self):
-    gm = torch.fx.symbolic_trace(lambda x: x + 1)
-    self.addCleanup(_backend._default_device_assignment.cache_clear)
+  def test_runtime_cache_key_tag_invalidates_aot_autograd_cache(self):
+    self.addCleanup(_backend._tpu_runtime_cache_key_tag.cache_clear)
+    _backend._tpu_runtime_cache_key_tag.cache_clear()
+    real_binary = _backend.compiler_options_impl.get_torch_tpu_binary_key()
+    orig_version = importlib.metadata.version
 
-    with mock.patch.object(
-        _backend.tpu_distributed,
-        "all_global_device_ids",
-        autospec=True,
-        return_value=[0, 1],
+    with (
+        tempfile.TemporaryDirectory() as cache_dir,
+        temporary_cache_dir(cache_dir),
     ):
-      _backend._default_device_assignment.cache_clear()
-      with mock.patch.object(
-          _backend.tpu_distributed,
-          "global_device_id",
-          autospec=True,
-          return_value=0,
-      ):
-        tag_dev0 = _backend._device_cache_key_tag(gm)
+      first = self._compile_simple_with_registered_backend()
+      self.assertEqual(first.get("autograd_cache_miss"), 1)
+      self.assertEqual(first.get("autograd_cache_saved"), 1)
 
-      _backend._default_device_assignment.cache_clear()
-      with mock.patch.object(
-          _backend.tpu_distributed,
-          "global_device_id",
-          autospec=True,
-          return_value=1,
-      ):
-        tag_dev1 = _backend._device_cache_key_tag(gm)
+      second = self._compile_simple_with_registered_backend()
+      self.assertEqual(second.get("autograd_cache_hit"), 1)
 
-    self.assertNotEmpty(tag_dev0)
-    self.assertNotEmpty(tag_dev1)
-    self.assertNotEqual(tag_dev0, tag_dev1)
+      _backend._tpu_runtime_cache_key_tag.cache_clear()
+      with mock.patch.object(
+          _backend.compiler_options_impl,
+          "get_torch_tpu_binary_key",
+          autospec=True,
+          return_value=f"{int(real_binary, 16) ^ 1:016x}",
+      ):
+        diff_binary = self._compile_simple_with_registered_backend()
+      self.assertEqual(diff_binary.get("autograd_cache_miss"), 1)
+
+      _backend._tpu_runtime_cache_key_tag.cache_clear()
+      with mock.patch.object(
+          importlib.metadata,
+          "version",
+          autospec=True,
+          side_effect=lambda name: (
+              "99.0.0-test" if name == "torch_tpu" else orig_version(name)
+          ),
+      ):
+        diff_version = self._compile_simple_with_registered_backend()
+      self.assertEqual(diff_version.get("autograd_cache_miss"), 1)
+
+      _backend._tpu_runtime_cache_key_tag.cache_clear()
+      restored = self._compile_simple_with_registered_backend()
+      self.assertEqual(restored.get("autograd_cache_hit"), 1)
 
 
 if __name__ == "__main__":

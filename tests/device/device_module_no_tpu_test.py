@@ -14,12 +14,15 @@
 
 """Tests for the device module on hosts without a TPU."""
 
+import importlib.metadata
+import json
 import os
 from unittest import mock
 
 from absl.testing import absltest
 from absl.testing import parameterized
 import torch
+from torch_tpu._internal.device import _device_module
 from torch_tpu._internal.utils import hardware
 
 
@@ -359,6 +362,66 @@ class NoTpuDeviceModuleTest(
   def test_event_is_type(self):
     self.assertTrue(issubclass(torch.tpu.Event, torch.Event))
     self.assertIsInstance(None, torch.tpu.Event | None)
+
+  def test_get_cache_system_info_without_tpu(self):
+    info = _device_module.TpuDeviceInterface.get_cache_system_info()
+    self.assertIsInstance(info, dict)
+    self.assertEqual(
+        info, _device_module.TpuDeviceInterface.get_cache_system_info()
+    )
+    self.assertNotEmpty(json.dumps(info, sort_keys=True))
+    self.assertNotEmpty(info["torchtpu_version"])
+    self.assertFalse(torch.tpu.is_initialized())
+
+  def test_get_cache_system_info_fields_and_fallbacks(self):
+    tpu_spec = hardware.TpuSpec.for_version(hardware.TpuVersion.V6E)
+    with (
+        mock.patch.object(
+            importlib.metadata,
+            "version",
+            autospec=True,
+            return_value="1.2.3",
+        ),
+        mock.patch.object(
+            _device_module.env,
+            "get_libtpu_version",
+            autospec=True,
+            return_value="0.0.42",
+        ),
+        mock.patch.object(
+            hardware, "get_tpu_spec", autospec=True, return_value=tpu_spec
+        ),
+    ):
+      self.assertEqual(
+          _device_module.TpuDeviceInterface.get_cache_system_info(),
+          {
+              "torchtpu_version": "1.2.3",
+              "libtpu_version": "0.0.42",
+              "tpu_version": tpu_spec.name,
+          },
+      )
+
+    with (
+        mock.patch.object(
+            importlib.metadata,
+            "version",
+            autospec=True,
+            side_effect=importlib.metadata.PackageNotFoundError("torch_tpu"),
+        ),
+        mock.patch.object(
+            _device_module.env,
+            "get_libtpu_version",
+            autospec=True,
+            return_value="",
+        ),
+        mock.patch.object(
+            hardware, "get_tpu_spec", autospec=True, return_value=None
+        ),
+    ):
+      self.assertEqual(
+          _device_module.TpuDeviceInterface.get_cache_system_info(),
+          {"torchtpu_version": "dev"},
+      )
 
 
 if __name__ == "__main__":

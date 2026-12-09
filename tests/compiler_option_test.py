@@ -19,6 +19,7 @@ import concurrent
 from absl.testing import absltest
 import torch
 from torch_tpu._internal import compiler_options as compiler
+from torch_tpu._internal.compiler_options import compiler_options_impl
 from tests import op_testing
 
 
@@ -145,6 +146,23 @@ class CompilerOptionTest(op_testing.TorchTpuTestBase):
         self.assertEqual(future.result(), 1)
       for future in exp_futures:
         self.assertEqual(future.result(), 7.389047622680664)
+
+  def test_compile_options_key_reflects_overrides(self):
+    default_key = compiler_options_impl.get_compile_options_key()
+    self.assertRegex(default_key, r"^[0-9a-f]{16}$")
+    with compiler.custom_compiler_options({"xla_optimization_level": "O1"}):
+      o1_key = compiler_options_impl.get_compile_options_key()
+    self.assertNotEqual(o1_key, default_key)
+    self.assertEqual(
+        compiler_options_impl.get_compile_options_key(), default_key
+    )
+
+  def test_torch_tpu_binary_key_format_and_stability(self):
+    binary_key = compiler_options_impl.get_torch_tpu_binary_key()
+    self.assertRegex(binary_key, r"^[0-9a-f]{16}$")
+    self.assertEqual(
+        compiler_options_impl.get_torch_tpu_binary_key(), binary_key
+    )
 
 
 if __name__ == "__main__":

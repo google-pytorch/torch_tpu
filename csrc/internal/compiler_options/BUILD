@@ -34,13 +34,16 @@ torch_tpu_cc_library(
     srcs = ["compiler_options_impl.cc"],
     deps = [
         "//csrc/common:compilation",
+        "//csrc/common:compilation_cache_utils",
         "//csrc/common:compilation_spec",
         "//csrc/common:error_utils",
         "//csrc/common:pybind_error_utils",
+        "//csrc/pjrt:pjrt_state",
         "//shims/pybind11",
         "//shims/torch",
         "//shims/torch:aten",
         "//shims/torch:torch_headers",
+        "@com_google_absl//absl/strings",
     ],
 )
 

@@ -1986,6 +1986,7 @@ torch_tpu_cc_test(
         "//csrc/pjrt:pjrt_state",
         "@com_google_absl//absl/log:absl_check",
         "@xla//xla/pjrt:pjrt_executable",
+        "@xla//xla/service:device_assignment",
     ],
 )
 

@@ -27,6 +27,7 @@
 #include "csrc/pjrt/pjrt_state.h"
 #include "gtest/gtest.h"
 #include "xla/pjrt/pjrt_executable.h"
+#include "xla/service/device_assignment.h"
 
 namespace torch_tpu {
 namespace {
@@ -200,6 +201,32 @@ TEST_F(CompileOptionsKeyTest, TupledArgumentsAffectFingerprint) {
       << "Fingerprint stability is vital for the compilation cache "
          "correctness. Do not change the expected value to make the test pass "
          "unless the code changes how `xla::CompileOptions` is fingerprinted.";
+}
+
+TEST_F(CompileOptionsKeyTest, DeviceAssignmentAffectsFingerprint) {
+  const auto make_key = [](const xla::DeviceAssignment& da) {
+    xla::CompileOptions options;
+    options.executable_build_options.mutable_debug_options();
+    options.executable_build_options.set_num_replicas(da.replica_count());
+    options.executable_build_options.set_num_partitions(da.computation_count());
+    options.executable_build_options.set_device_assignment(da);
+    return MakeCompileOptionsKey(options);
+  };
+
+  xla::DeviceAssignment da_core0(1, 1);
+  da_core0(0, 0) = 0;
+  xla::DeviceAssignment da_core1(1, 1);
+  da_core1(0, 0) = 1;
+  xla::DeviceAssignment da_two_cores(1, 2);
+  da_two_cores(0, 0) = 0;
+  da_two_cores(0, 1) = 1;
+
+  const CompileOptionsKey key_core0 = make_key(da_core0);
+  const CompileOptionsKey key_core1 = make_key(da_core1);
+  const CompileOptionsKey key_two_cores = make_key(da_two_cores);
+  EXPECT_NE(key_core0.key(), key_core1.key());
+  EXPECT_NE(key_core0.key(), key_two_cores.key());
+  EXPECT_NE(key_core1.key(), key_two_cores.key());
 }
 
 }  // namespace

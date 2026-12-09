@@ -21,12 +21,13 @@ via `--test_mode`) compiles with the TPU backend. See
 `torch_tpu.tests.subprocess_test_utils` for the shared scaffolding.
 """
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 import contextlib
 import enum
 import glob
 import os
 import shutil
+from typing import NamedTuple
 import uuid
 
 from absl import flags
@@ -51,6 +52,7 @@ class TestMode(enum.Enum):
   HIGHEST_CONTEXT = "highest_context"
   COMPILER_OPTIONS_DEFAULT = "compiler_options_default"
   COMPILER_OPTIONS_O1 = "compiler_options_o1"
+  ASYNC_COMPILER_OPTIONS_O1 = "async_compiler_options_o1"
   TRAIN_EXTERNAL_BACKWARD = "train_external_backward"
   BOUNDED_DYNAMIC = "bounded_dynamic"
   NON_DEFAULT_LAYOUT = "non_default_layout"
@@ -65,6 +67,7 @@ _PRECISION_MODES = frozenset({
 _WARM_START_MODES = frozenset({
     TestMode.COMPILER_OPTIONS_DEFAULT,
     TestMode.COMPILER_OPTIONS_O1,
+    TestMode.ASYNC_COMPILER_OPTIONS_O1,
     TestMode.TRAIN_EXTERNAL_BACKWARD,
     TestMode.BOUNDED_DYNAMIC,
     TestMode.NON_DEFAULT_LAYOUT,
@@ -129,6 +132,12 @@ def _assert_expected_cache_lookup(
   test_case.assertEqual(counters["aot_autograd"][f"autograd_cache_{lookup}"], 1)
 
 
+class _ProcessStart(NamedTuple):
+  mode: TestMode
+  lookup: str
+  extra_env: Mapping[str, str] | None = None
+
+
 class _ParentAotAutogradCacheBase(
     subprocess_test_utils.SubprocessTestMixin,
     seed_test_utils.MultiProcessRepeatableTest,
@@ -141,19 +150,20 @@ class _ParentAotAutogradCacheBase(
     if _TEST_MODE.value is not None:
       self.skipTest("Skipping parent test in sub-test mode.")
 
-  def _run_process_starts(self, starts: Sequence[tuple[TestMode, str]]) -> None:
-    """Runs one process start per (mode, expected lookup) on one cache dir."""
+  def _run_process_starts(self, starts: Sequence[_ProcessStart]) -> None:
+    """Runs process starts on one shared AOTAutogradCache directory."""
     env_updates = {
         "TORCHINDUCTOR_AUTOGRAD_CACHE": "1",
         "TORCHINDUCTOR_CACHE_DIR": self.create_tempdir().full_path,
         "TORCH_TPU_TIER2_COMPILATION_CACHE": "disabled",
     }
-    for mode, lookup in starts:
+    for start in starts:
       self.run_sub_test(
-          mode,
+          start.mode,
           env_updates={
               **env_updates,
-              "AOT_AUTOGRAD_CACHE_TEST_EXPECTED_LOOKUP": lookup,
+              **(start.extra_env or {}),
+              "AOT_AUTOGRAD_CACHE_TEST_EXPECTED_LOOKUP": start.lookup,
           },
       )
 
@@ -223,9 +233,9 @@ class ParentAotAutogradCachePrecisionTest(_ParentAotAutogradCacheBase):
     # The highest start must miss the medium entry, and the second medium start
     # must still hit the first one.
     self._run_process_starts((
-        (TestMode.MEDIUM, "miss"),
-        (TestMode.HIGHEST, "miss"),
-        (TestMode.MEDIUM, "hit"),
+        _ProcessStart(TestMode.MEDIUM, "miss"),
+        _ProcessStart(TestMode.HIGHEST, "miss"),
+        _ProcessStart(TestMode.MEDIUM, "hit"),
     ))
 
   def test_async_compile_entry_keys_on_lowering_precision(self) -> None:
@@ -233,9 +243,9 @@ class ParentAotAutogradCachePrecisionTest(_ParentAotAutogradCacheBase):
     # The async start propagates HIGHEST to its worker, so a synchronous start
     # under HIGHEST hits the same entry while a medium start misses it.
     self._run_process_starts((
-        (TestMode.ASYNC_HIGHEST_CONTEXT, "miss"),
-        (TestMode.HIGHEST_CONTEXT, "hit"),
-        (TestMode.MEDIUM, "miss"),
+        _ProcessStart(TestMode.ASYNC_HIGHEST_CONTEXT, "miss"),
+        _ProcessStart(TestMode.HIGHEST_CONTEXT, "hit"),
+        _ProcessStart(TestMode.MEDIUM, "miss"),
     ))
 
 
@@ -298,7 +308,9 @@ class AotAutogradCacheWarmStartWorkerTest(seed_test_utils.RepeatableTest):
     tt_testing.reset_eager_state()
     counters.clear()
 
-  def _run_compiler_options_program(self, opt_level: str | None) -> None:
+  def _run_compiler_options_program(
+      self, opt_level: str | None, *, async_compile: bool = False
+  ) -> None:
     def fn(x: torch.Tensor) -> torch.Tensor:
       return torch.tanh(x * 2.0 + 5.0) + x
 
@@ -311,9 +323,13 @@ class AotAutogradCacheWarmStartWorkerTest(seed_test_utils.RepeatableTest):
     else:
       ctx = contextlib.nullcontext()
     with ctx, torch.inference_mode():
-      actual = torch.compile(fn, backend="tpu", fullgraph=True, dynamic=False)(
-          x
-      )
+      if async_compile:
+        compiled = tpu_compile.async_compile(fn, [(x,)], no_grad=False)
+      else:
+        compiled = torch.compile(
+            fn, backend="tpu", fullgraph=True, dynamic=False
+        )
+      actual = compiled(x)
     utils.assert_close(actual.cpu(), expected)
     _assert_expected_cache_lookup(self)
 
@@ -322,6 +338,9 @@ class AotAutogradCacheWarmStartWorkerTest(seed_test_utils.RepeatableTest):
 
   def test_compiler_options_o1(self) -> None:
     self._run_compiler_options_program("O1")
+
+  def test_async_compiler_options_o1(self) -> None:
+    self._run_compiler_options_program("O1", async_compile=True)
 
   def test_train_external_backward(self) -> None:
     torch.manual_seed(0)
@@ -396,14 +415,31 @@ class ParentAotAutogradCacheWarmStartTest(_ParentAotAutogradCacheBase):
       "AotAutogradCacheWarmStartWorkerTest.test_{mode.value}"
   )
 
-  # TODO(b/594847095): Remove once effective compiler options enter
-  # AOTAutogradCache keys.
-  @absltest.expectedFailure
   def test_compiler_options_are_part_of_the_cache_key(self) -> None:
     self._run_process_starts((
-        (TestMode.COMPILER_OPTIONS_DEFAULT, "miss"),
-        (TestMode.COMPILER_OPTIONS_O1, "miss"),
-        (TestMode.COMPILER_OPTIONS_DEFAULT, "hit"),
+        _ProcessStart(TestMode.COMPILER_OPTIONS_DEFAULT, "miss"),
+        _ProcessStart(TestMode.COMPILER_OPTIONS_O1, "miss"),
+        _ProcessStart(TestMode.COMPILER_OPTIONS_DEFAULT, "hit"),
+    ))
+
+  def test_internal_xla_options_env_is_part_of_the_cache_key(self) -> None:
+    self._run_process_starts((
+        _ProcessStart(TestMode.COMPILER_OPTIONS_DEFAULT, "miss"),
+        _ProcessStart(
+            TestMode.COMPILER_OPTIONS_DEFAULT,
+            "miss",
+            {"TORCH_TPU_INTERNAL_XLA_OPTIONS": "xla_optimization_level=O1"},
+        ),
+        _ProcessStart(TestMode.COMPILER_OPTIONS_DEFAULT, "hit"),
+    ))
+
+  def test_async_compile_compiler_options_key_matches_worker(self) -> None:
+    # Async workers inherit custom_compiler_options, so sync O1 hits and sync
+    # default misses the entry saved by async compile under O1.
+    self._run_process_starts((
+        _ProcessStart(TestMode.ASYNC_COMPILER_OPTIONS_O1, "miss"),
+        _ProcessStart(TestMode.COMPILER_OPTIONS_O1, "hit"),
+        _ProcessStart(TestMode.COMPILER_OPTIONS_DEFAULT, "miss"),
     ))
 
   # TODO(b/594846758): Remove once bundled autograd caching supports external
@@ -411,8 +447,8 @@ class ParentAotAutogradCacheWarmStartTest(_ParentAotAutogradCacheBase):
   @absltest.expectedFailure
   def test_compiled_forward_with_external_backward_hits_cache(self) -> None:
     self._run_process_starts((
-        (TestMode.TRAIN_EXTERNAL_BACKWARD, "miss"),
-        (TestMode.TRAIN_EXTERNAL_BACKWARD, "hit"),
+        _ProcessStart(TestMode.TRAIN_EXTERNAL_BACKWARD, "miss"),
+        _ProcessStart(TestMode.TRAIN_EXTERNAL_BACKWARD, "hit"),
     ))
 
   # TODO(b/594846761): Remove once DynamicExecutable is serializable and uses
@@ -420,8 +456,8 @@ class ParentAotAutogradCacheWarmStartTest(_ParentAotAutogradCacheBase):
   @absltest.expectedFailure
   def test_bounded_dynamic_hits_cache_across_processes(self) -> None:
     self._run_process_starts((
-        (TestMode.BOUNDED_DYNAMIC, "miss"),
-        (TestMode.BOUNDED_DYNAMIC, "hit"),
+        _ProcessStart(TestMode.BOUNDED_DYNAMIC, "miss"),
+        _ProcessStart(TestMode.BOUNDED_DYNAMIC, "hit"),
     ))
 
   # TODO(b/594847175): Remove once input device layouts are folded into
@@ -429,8 +465,8 @@ class ParentAotAutogradCacheWarmStartTest(_ParentAotAutogradCacheBase):
   @absltest.expectedFailure
   def test_non_default_layout_hits_cache_across_processes(self) -> None:
     self._run_process_starts((
-        (TestMode.NON_DEFAULT_LAYOUT, "miss"),
-        (TestMode.NON_DEFAULT_LAYOUT, "hit"),
+        _ProcessStart(TestMode.NON_DEFAULT_LAYOUT, "miss"),
+        _ProcessStart(TestMode.NON_DEFAULT_LAYOUT, "hit"),
     ))
 
 

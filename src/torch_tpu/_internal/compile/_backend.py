@@ -65,9 +65,10 @@ from torch_tpu._internal.compile import compiler
 from torch_tpu._internal.compile import split_compiler
 from torch_tpu._internal.compile.debug import TpuCompileDebug
 from torch_tpu._internal.compile.dynamic import dynamic_compiler
+from torch_tpu._internal.compiler_options import compiler_options_impl
+from torch_tpu._internal.device import _device_module
 from torch_tpu._internal.distributed import device_mesh
 from torch_tpu._internal.distributed import process_group_utils
-from torch_tpu._internal.distributed import tpu_distributed
 from torch_tpu._internal.precision import precision_impl
 from torch_tpu._internal.sync import sync
 from torch_tpu._internal.utils import utils
@@ -353,55 +354,27 @@ def _mark_device_layouts(
 
 
 @functools.cache
-def _default_device_assignment() -> tuple[int, ...]:
-  """Returns the devices that executables without collectives are built for.
-
-  Mirrors `SetDefaultDeviceAssignment` in csrc/common/compilation.cc: with one
-  device, this process's device; otherwise all devices of the PJRT client. The
-  devices are fixed once the runtime is initialized, so this is computed once.
-  Runtime errors propagate: a cache key without the devices would let runs of
-  different world sizes share executables.
-  """
-  device_ids = tuple(tpu_distributed.all_global_device_ids())
-  if len(device_ids) == 1:
-    return (tpu_distributed.global_device_id(),)
-  return device_ids
+def _tpu_runtime_cache_key_tag() -> str:
+  """Returns process-wide TorchTPU, compiler, and chip cache key identity."""
+  # Inductor only queries DeviceInterface.get_cache_system_info() on
+  # torch >= 2.15, so fold it explicitly into cache_key_tag here.
+  info = _device_module.TpuDeviceInterface.get_cache_system_info()
+  parts = [f"{key}={value}" for key, value in sorted(info.items())]
+  parts.append(f"tpu_binary={compiler_options_impl.get_torch_tpu_binary_key()}")
+  return ";".join(parts)
 
 
 def _device_cache_key_tag(graph_module: torch.fx.GraphModule) -> str:
-  """Returns the devices that the executables of `graph_module` run on.
+  """Returns process-group device tags for collectives in `graph_module`.
 
-  Cached executables embed the devices they were compiled for:
-  - every executable, the default device assignment (this process's device if
-    it sees one device, all devices of the PJRT client otherwise);
-  - executables with collectives, the devices of the groups they use. Graphs
-    name groups by creation order, which does not determine their members.
-
-  The default device assignment matters when jobs of different world sizes (or
-  single processes on different devices) compile the same graph with one
-  on-disk cache (`TORCHINDUCTOR_CACHE_DIR`, by default shared by all processes
-  of a user on a host), e.g. a world-size-1 baseline followed by a
-  tensor-parallel run of the same model. Without it in the key, a graph without
-  collectives would load the executable cached by the world-size-1 run on every
-  rank of the world-size-N run. Only the rank owning that one device could run
-  it; every other rank would fail with "attempted to execute with 1 argument
-  lists when local device count is 0 (total replica count: 1, partition count:
-  1)" in the background executor and then hang.
-
-  Args:
-    graph_module: The Dynamo graph being compiled.
-
-  Returns:
-    A tag for the cache key.
+  Graphs name process groups by creation order, which does not determine their
+  members. The default non-collective device assignment is already covered by
+  `compile_options_key`.
   """
   groups = process_group_utils.get_process_groups(graph_module)
-  default_da = ",".join(map(str, _default_device_assignment()))
   return ";".join(
-      [f"default_da:{default_da}"]
-      + [
-          f"{name}:{','.join(map(str, device_mesh.get_device_assignment(pg)))}"
-          for name, pg in sorted(groups.items())
-      ]
+      f"{name}:{','.join(map(str, device_mesh.get_device_assignment(pg)))}"
+      for name, pg in sorted(groups.items())
   )
 
 
@@ -427,12 +400,14 @@ def _serialization_context(
   ``cache_info`` (so the bundled entry is created) and suppresses
   ``generate_guards_expression`` (which requires a TracingContext with a
   ShapeEnv that we cannot safely provide without leaking FakeTensorMode
-  into subsequent compilations). It also tags cache keys with the devices of
-  the process groups the graph uses.
+  into subsequent compilations). It also tags cache keys with the graph's
+  process-group devices, the compile-options fingerprint, and the process
+  runtime and binary identity.
 
   Args:
-    graph_module: The Dynamo graph being compiled; its process groups tag the
-      cache key.
+    graph_module: The Dynamo graph being compiled; its process-group devices are
+      included in the cache key tag alongside compile options and runtime
+      identity.
     example_inputs: Example inputs to differentiate cache keys based on input
       properties such as storage offsets.
     enable: If True, activate the serialization patches and yield a one-element
@@ -469,11 +444,20 @@ def _serialization_context(
     stack.enter_context(
         functorch_config.patch("bundled_autograd_cache", True),
     )
-    device_tag = _device_cache_key_tag(graph_module)
+    compile_options_key = compiler_options_impl.get_compile_options_key()
+    tpu_tag = ";".join(
+        part
+        for part in (
+            _device_cache_key_tag(graph_module),
+            f"compile_options={compile_options_key}",
+            _tpu_runtime_cache_key_tag(),
+        )
+        if part
+    )
     tag = compiler_config.cache_key_tag
     stack.enter_context(
         compiler_config.patch(  # pyrefly: ignore[missing-attribute]
-            cache_key_tag=f"{tag}:{device_tag}" if tag else device_tag
+            cache_key_tag=f"{tag}:{tpu_tag}" if tag else tpu_tag
         )
     )
 
