@@ -1757,6 +1757,9 @@ def _build_vision_inputs(
       h, w = parsed_h, parsed_w
   elif "vitpose" in ctx.type_str:
     h, w = 256, 192
+  elif "pp_ocr" in ctx.type_str and "_rec" in ctx.type_str:
+    # PaddleOCR text recognition standard input shape (rec_image_shape 3x48x320).
+    h, w = 48, 320
   elif (
       "hear" in ctx.type_str
       or "hear"

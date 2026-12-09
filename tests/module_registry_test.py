@@ -3868,6 +3868,23 @@ class ModuleRegistryTest(seed_test_utils.RepeatableTest):
     self.assertEqual(tuple(raft_args[1].shape), (1, 3, 224, 224))
     self.assertEmpty(raft_kwargs)
 
+  def test_is_vision_recognizes_paddleocr_and_uvdoc_types(self):
+    for model_type in (
+        "pp_doclayout_v4",
+        "pp_lcnet_v3",
+        "pp_ocrv5_mobile_det",
+        "pp_ocrv5_server_rec",
+        "pp_ocrv6_medium_det",
+        "pp_ocrv6_tiny_rec",
+        "slanext",
+        "uvdoc",
+        "uvdoc_backbone",
+    ):
+      with self.subTest(model_type=model_type):
+        self.assertTrue(
+            module_registry._is_vision(model_type, "", False, False)
+        )
+
 
 if __name__ == "__main__":
   absltest.main()
