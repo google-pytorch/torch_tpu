@@ -578,5 +578,232 @@ class UpdateCommandTest(absltest.TestCase):  # ABSLTEST_OK=No RNG used.
     self.assertIn("--test_arg=--print_coverage_data", command)
 
 
+class PythonErrorCoverageTest(absltest.TestCase):  # ABSLTEST_OK=No RNG used.
+
+  def test_canonicalizes_oss_python_overlay_path(self):
+    self.assertEqual(
+        error_coverage_lib.canonicalize_path(
+            "oss/torch_tpu/_internal/distributed/multiprocessing.py"
+        ),
+        "_internal/distributed/multiprocessing.py",
+    )
+    self.assertEqual(
+        error_coverage_lib.canonicalize_path(
+            "src/torch_tpu/_internal/profiler/profiler_config.py"
+        ),
+        "_internal/profiler/profiler_config.py",
+    )
+
+  def test_get_py_error_locs_scans_raises_and_infeasible_comments(self):
+    py_path = self.create_tempfile(
+        "sample.py",
+        content=(
+            "def f(x):\n  if x < 0:\n    raise ValueError(\n        'bad'\n   "
+            " )\n  if x == 0:\n    raise RuntimeError('unreachable')  #"
+            " ERROR_COV_INFEASIBLE=defensive\n  try:\n    return 1 / x\n "
+            " except ZeroDivisionError as exc:\n    if x == 1:\n      raise\n  "
+            "  raise exc from None\n"
+        ),
+    ).full_path
+
+    locs = error_coverage_lib.get_py_error_locs(py_path)
+    self.assertEqual(
+        [
+            (loc.line_num, loc.end_line_num, loc.cov_feasible, loc.macro)
+            for loc in locs
+        ],
+        [
+            (3, 5, True, "PY_RAISE"),
+            (7, 7, False, "PY_RAISE"),
+        ],
+    )
+
+  def test_get_py_error_locs_skips_generated_pywrap_shim(self):
+    py_path = self.create_tempfile(
+        "shim.py",
+        content=(
+            "def __try_import():\n"
+            '  raise RuntimeError("Could not import original test/binary'
+            ' location")\n'
+        ),
+    ).full_path
+    self.assertEmpty(error_coverage_lib.get_py_error_locs(py_path))
+
+  def test_python_multiline_span_coverage_matching(self):
+    file_to_locs = {
+        "_internal/foo.py": [
+            error_coverage_lib.ErrorMacroLine(
+                3, True, "PY_RAISE", end_line_num=5
+            ),
+        ]
+    }
+    # Line 4 is inside the multiline raise [3, 5], so it covers line 3.
+    covered = {error_coverage_lib.SourceLoc("_internal/foo.py", 4)}
+    per_file = error_coverage_lib.get_per_file_coverage(file_to_locs, covered)
+    self.assertEqual(per_file[0].covered_locs, [3])
+    self.assertEmpty(per_file[0].to_cover_locs)
+
+    # Line 6 is outside [3, 5], so it must not falsely cover line 3.
+    not_covered = {error_coverage_lib.SourceLoc("_internal/foo.py", 6)}
+    per_file = error_coverage_lib.get_per_file_coverage(
+        file_to_locs, not_covered
+    )
+    self.assertEmpty(per_file[0].covered_locs)
+    self.assertEqual(per_file[0].to_cover_locs, [3])
+
+  def test_check_coverage_ratchets_python_not_covered(self):
+    expected = {
+        "_internal/foo.py": {"total": 3, "infeasible": 0, "not_covered": 2},
+    }
+    # Matches baseline cap (2 uncovered) -> passes.
+    actual_ok = [
+        error_coverage_lib.CoverageForFile(
+            "_internal/foo.py",
+            locs=[1, 2, 3],
+            covered_locs=[1],
+            infeasible_locs=[],
+        )
+    ]
+    res_ok = error_coverage_lib.check_coverage(expected, actual_ok)
+    self.assertEmpty(res_ok.regressions)
+
+    # Exceeds baseline cap (3 uncovered > 2) -> fails.
+    actual_regressed = [
+        error_coverage_lib.CoverageForFile(
+            "_internal/foo.py",
+            locs=[1, 2, 3],
+            covered_locs=[],
+            infeasible_locs=[],
+        )
+    ]
+    res_reg = error_coverage_lib.check_coverage(expected, actual_regressed)
+    self.assertLen(res_reg.regressions, 1)
+
+    # Brand-new .py file with uncovered raises -> fails.
+    actual_new = [
+        error_coverage_lib.CoverageForFile(
+            "_internal/new_mod.py",
+            locs=[10],
+            covered_locs=[],
+            infeasible_locs=[],
+        )
+    ]
+    res_new = error_coverage_lib.check_coverage({}, actual_new)
+    self.assertLen(res_new.regressions, 1)
+
+  def test_is_library_py_rel_path_and_iter_library_py_files_exclusions(self):
+    self.assertTrue(
+        error_coverage_lib.is_library_py_rel_path("_internal/foo.py")
+    )
+    self.assertTrue(
+        error_coverage_lib.is_library_py_rel_path("oss/torch_tpu/bar.py")
+    )
+    excluded = [
+        "csrc/foo.cc",
+        "oss/noxfile.py",
+        "docs/conf.py",
+        "examples/demo.py",
+        "google/tools/helper.py",
+        "oss/bazel/rules.py",
+        "oss/ci/run.py",
+        "oss/tools/check.py",
+        "perflab/run.py",
+        "prototypes/exp.py",
+        "tests/error_testing.py",
+        "_internal/benchmarks/bench.py",
+        "_internal/examples/sample.py",
+        "_internal/foo_test.py",
+        "_internal/foo_test_utils.py",
+        "_internal/test_utils.py",
+        "_internal/test_fixtures.py",
+        "_internal/test_helper.py",
+    ]
+    for path in excluded:
+      with self.subTest(path=path):
+        self.assertFalse(error_coverage_lib.is_library_py_rel_path(path))
+
+    repo_root = self.create_tempdir().full_path
+    for rel in [
+        "_internal/lib.py",
+        "oss/torch_tpu/overlay.py",
+        "tests/some_test.py",
+        "google/internal.py",
+        "oss/noxfile.py",
+        "_internal/benchmarks/b.py",
+        "blaze-out/gen.py",
+        "bazel-bin/gen.py",
+        ".git/hook.py",
+        "venv/pkg.py",
+    ]:
+      full_path = os.path.join(repo_root, rel)
+      os.makedirs(os.path.dirname(full_path), exist_ok=True)
+      with open(full_path, "w", encoding="utf-8") as f:
+        f.write("x = 1\n")
+
+    found = error_coverage_lib.iter_library_py_files(repo_root)
+    self.assertEqual(
+        [canonical for canonical, _ in found],
+        ["_internal/lib.py", "overlay.py"],
+    )
+
+  def test_coverage_for_file_to_dict_omits_zero_not_covered(self):
+    fully_covered_py = error_coverage_lib.CoverageForFile(
+        "_internal/foo.py",
+        locs=[1, 2],
+        covered_locs=[1],
+        infeasible_locs=[2],
+    )
+    self.assertEqual(fully_covered_py.to_dict(), {"infeasible": 1, "total": 2})
+
+    partial_py = error_coverage_lib.CoverageForFile(
+        "_internal/foo.py",
+        locs=[1, 2, 3],
+        covered_locs=[1],
+        infeasible_locs=[2],
+    )
+    self.assertEqual(
+        partial_py.to_dict(), {"infeasible": 1, "total": 3, "not_covered": 1}
+    )
+
+    uncovered_cpp = error_coverage_lib.CoverageForFile(
+        "csrc/foo.cc",
+        locs=[1, 2],
+        covered_locs=[1],
+        infeasible_locs=[],
+    )
+    self.assertEqual(uncovered_cpp.to_dict(), {"infeasible": 0, "total": 2})
+
+  def test_check_coverage_rejects_cpp_not_covered_and_warns_on_py_improvement(
+      self,
+  ):
+    expected_cpp = {
+        "csrc/foo.cc": {"total": 1, "infeasible": 0, "not_covered": 1},
+    }
+    actual_cpp = [
+        error_coverage_lib.CoverageForFile(
+            "csrc/foo.cc", locs=[1], covered_locs=[1], infeasible_locs=[]
+        )
+    ]
+    res_cpp = error_coverage_lib.check_coverage(expected_cpp, actual_cpp)
+    self.assertLen(res_cpp.regressions, 1)
+    self.assertIn("forbidden `not_covered`", res_cpp.regressions[0])
+
+    expected_py = {
+        "_internal/foo.py": {"total": 3, "infeasible": 0, "not_covered": 2},
+    }
+    actual_py = [
+        error_coverage_lib.CoverageForFile(
+            "_internal/foo.py",
+            locs=[1, 2, 3],
+            covered_locs=[1, 2],
+            infeasible_locs=[],
+        )
+    ]
+    res_py = error_coverage_lib.check_coverage(expected_py, actual_py)
+    self.assertEmpty(res_py.regressions)
+    self.assertLen(res_py.warnings, 1)
+    self.assertIn("not_covered improved from 2 to 1", res_py.warnings[0])
+
+
 if __name__ == "__main__":
   absltest.main()

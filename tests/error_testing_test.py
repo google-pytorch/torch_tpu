@@ -14,6 +14,8 @@
 
 """Tests for `error_testing.py` functions."""
 
+import contextlib
+import io
 import multiprocessing
 import os
 from typing import Any
@@ -447,6 +449,69 @@ class ErrorTestBaseTest(seed_test_utils.RepeatableTest):
 
     self.assertFalse(res.wasSuccessful())
     self.assertLen(res.errors, 1)
+
+  def test_cov_mode_records_python_error_locs(self):
+    buf = io.StringIO()
+    with flagsaver.flagsaver(test_mode="cov"), contextlib.redirect_stdout(buf):
+      # 1. Stamped `__tt_error_locs__` plus chained `__cause__`.
+      with et.assert_raises_message(ValueError, tpu="""ignored in cov mode"""):
+        cause = RuntimeError("inner")
+        setattr(cause, "__tt_error_locs__", ("_internal/cause.py:12",))
+        outer = ValueError("outer")
+        setattr(outer, "__tt_error_locs__", ("_internal/outer.py:34",))
+        raise outer from cause
+
+      # 2. Traceback fallback for legacy Python `raise` without `__tt_error_locs__`.
+      ns: dict[str, Any] = {}
+      exec(  # pylint: disable=exec-used
+          compile(
+              "\n\n\ndef _raise_legacy():\n  raise ValueError('legacy')\n",
+              "third_party/py/torch_tpu/_internal/legacy.py",
+              "exec",
+          ),
+          ns,
+      )
+      with et.assert_raises_message(ValueError, tpu="""ignored in cov mode"""):
+        ns["_raise_legacy"]()
+
+    output = buf.getvalue()
+    self.assertIn("Covered _internal/outer.py:34", output)
+    self.assertIn("Covered _internal/cause.py:12", output)
+    self.assertIn("Covered _internal/legacy.py:5", output)
+
+  def test_cov_mode_subprocess_parses_python_error_origin_note(self):
+    buf = io.StringIO()
+    tb_msg = (
+        "-- Process 0 terminated with the following error:\n"
+        "Traceback (most recent call last):\n"
+        "  ...\n"
+        "RuntimeError: inner C++ failure\n"
+        "\n"
+        "C++ error trace (starting from the origin):\n"
+        "third_party/py/torch_tpu/csrc/foo.cc:10: Foo()\n"
+        "\n"
+        "Exception raised from Bar at third_party/py/torch_tpu/csrc/foo.cc:42"
+        " (most recent call first):\n"
+        "frame #0: some_frame\n"
+        "\n"
+        "The above exception was the direct cause of the following"
+        " exception:\n"
+        "\n"
+        "Traceback (most recent call last):\n"
+        "  ...\n"
+        "ValueError: foo(): expected x > 0, got -1\n"
+        "TorchTPU python error origin: _internal/subproc.py:99\n"
+    )
+    with flagsaver.flagsaver(test_mode="cov"), contextlib.redirect_stdout(buf):
+      with et.assert_subprocess_raises_message(
+          ValueError, "ignored in cov mode"
+      ):
+        raise et.mp.ProcessRaisedException(tb_msg, error_index=0, error_pid=123)
+
+    output = buf.getvalue()
+    self.assertIn("Covered third_party/py/torch_tpu/csrc/foo.cc:10", output)
+    self.assertIn("Covered third_party/py/torch_tpu/csrc/foo.cc:42", output)
+    self.assertIn("Covered _internal/subproc.py:99", output)
 
 
 if __name__ == "__main__":

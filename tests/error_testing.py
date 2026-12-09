@@ -93,6 +93,83 @@ _EXCEPTION_RAISED_RE = re.compile(
     r"Exception raised from .* at ([/\w\.]+:\d+).*"
 )
 
+# Matches a Python error origin note attached via `BaseException.add_note()`
+# when `TORCH_TPU_INTERNAL_COLLECT_PY_ERROR_COV=1`.
+_PY_ERROR_ORIGIN_RE = re.compile(
+    r"TorchTPU python error origin:\s*([/\w\.]+:\d+)"
+)
+
+_PY_REPO_PATH_MARKERS = (
+    "third_party/py/torch_tpu/",
+    "src/torch_tpu/",
+    "torch_tpu/",
+)
+
+
+def _canonicalize_py_filename(filename: str) -> str | None:
+  """Canonicalizes a Python source filename to a torch_tpu-relative path.
+
+  Args:
+    filename: Source filename from a Python traceback frame.
+
+  Returns:
+    The canonical repository-relative path if `filename` refers to a shipped
+    TorchTPU library `.py` file, or `None` otherwise (e.g. for test files,
+    internal `google/` files, or non-TorchTPU modules).
+  """
+  normalized = filename.replace("\\", "/")
+  for marker in _PY_REPO_PATH_MARKERS:
+    idx = normalized.rfind(marker)
+    if idx != -1:
+      rel = normalized[idx + len(marker) :]
+      if rel.startswith("oss/torch_tpu/"):
+        rel = rel.removeprefix("oss/torch_tpu/")
+      if (
+          rel.endswith(".py")
+          and not rel.startswith(("tests/", "google/"))
+          and not rel.endswith("_test.py")
+      ):
+        return rel
+  return None
+
+
+def _record_python_error_locs(exc: BaseException) -> None:
+  """Prints `Covered <file>:<line>` for Python/C++ origins of `exc`."""
+  visited: set[int] = set()
+  stack: list[BaseException] = [exc]
+  while stack:
+    cur = stack.pop()
+    if id(cur) in visited:
+      continue
+    visited.add(id(cur))
+
+    _parse_error(str(cur))
+
+    locs = getattr(cur, "__tt_error_locs__", None)
+    if locs:
+      for loc in locs:
+        print(f"\nCovered {loc}")
+    elif cur.__traceback__ is not None:
+      # Fallback for legacy or `# RAW_RAISE_OK` Python raises: record the
+      # innermost TorchTPU library frame from the traceback.
+      innermost: str | None = None
+      tb = cur.__traceback__
+      while tb is not None:
+        canonical = _canonicalize_py_filename(tb.tb_frame.f_code.co_filename)
+        if canonical is not None:
+          innermost = f"{canonical}:{tb.tb_lineno}"
+        tb = tb.tb_next
+      if innermost is not None:
+        print(f"\nCovered {innermost}")
+
+    if cur.__cause__ is not None:
+      stack.append(cur.__cause__)
+    if cur.__context__ is not None:
+      stack.append(cur.__context__)
+    if isinstance(cur, BaseExceptionGroup):
+      stack.extend(cur.exceptions)
+
+
 # Whether to allow `gpu=...` in `assert_raises_message()`.
 # If False, passing `gpu` will raise an error. This prevents accidental
 # misuse of the function in a TPU-only error test.
@@ -119,7 +196,17 @@ def _parse_error(msg: str):
   #
   # We need to extract the source locations from the C++ error trace and the
   # "Exception raised from ..." line.
+  in_cpp_backtrace = False
   for line in msg.splitlines():
+    py_match = _PY_ERROR_ORIGIN_RE.search(line)
+    if py_match:
+      print(f"\nCovered {py_match.group(1)}")
+      continue
+    if line.startswith("Traceback (most recent call last):"):
+      in_cpp_backtrace = False
+      continue
+    if in_cpp_backtrace:
+      continue
     m = _SOURCE_LOC_RE.match(line)
     if m:
       print(f"\nCovered {m.group(1)}")
@@ -127,7 +214,7 @@ def _parse_error(msg: str):
       m = _EXCEPTION_RAISED_RE.match(line)
       if m:
         print(f"\nCovered {m.group(1)}")
-        break
+        in_cpp_backtrace = True
 
 
 class _MatchType(enum.Enum):
@@ -145,9 +232,6 @@ def _check_error_message(
 ):
   """Checks that the error message matches the expected message.
 
-  Or, in the coverage mode and when `device_type` is "tpu", parses the error
-  message and prints the covered error macro locations to stdout.
-
   Args:
     msg: The error message to check.
     expected_msg: The expected error message. Can be either a string or a
@@ -159,11 +243,6 @@ def _check_error_message(
     device_type: The device the error message is for (either "tpu" or "gpu").
     match_type: The type of match to perform on the error message.
   """
-
-  if TEST_MODE.value == "cov":
-    if device_type == "tpu":
-      _parse_error(msg)
-    return
 
   if match_type == _MatchType.SUFFIX:
     assert isinstance(
@@ -301,7 +380,9 @@ def assert_raises_message(
     yield
   except exception_type as e:
     msg = str(e)
-    if TEST_MODE.value == "gpu":
+    if TEST_MODE.value == "cov":
+      _record_python_error_locs(e)
+    elif TEST_MODE.value == "gpu":
       _check_error_message(msg, gpu, "gpu")
     else:
       _check_error_message(msg, tpu, "tpu")
@@ -346,6 +427,10 @@ def assert_subprocess_raises_message(exception_type, expected_msg: str):
       match = re.search(r"traceback : (.*?)(?:\n\s*==+|$)", msg, re.DOTALL)
       if match:
         msg = match.group(1).strip()
+
+    if TEST_MODE.value == "cov":
+      _parse_error(msg)
+      return
 
     # Both mp.spawn and torchrun include Tracebacks. We want to find the
     # final line which should be "ExceptionType: Expected Message"

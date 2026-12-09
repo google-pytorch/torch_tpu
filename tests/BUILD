@@ -3470,6 +3470,7 @@ torch_tpu_py_test(
         "//src/torch_tpu:all_py_files_recursive",
     ],
     deps = [
+        ":error_coverage_lib",
         ":repo_paths",
         "//shims/absl_py/testing:absltest",
         "//src/torch_tpu",
@@ -3542,6 +3543,7 @@ torch_tpu_py_test(
         ":errors_test_cov",
         ":tpu_errors_test_cov",
         "//csrc:all_cpp_files_recursive",
+        "//src/torch_tpu:all_py_files_recursive",
         "//tests/distributed:collective_errors_test_cov",
     ],
     env = {

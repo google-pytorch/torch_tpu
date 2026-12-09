@@ -25,14 +25,17 @@ are in the canonical form returned by `canonicalize_path()`, so that both
 builds compute the same keys.
 """
 
+import ast
 import bisect
 import collections
 from collections.abc import Iterable, Mapping, Sequence, Set
 import concurrent.futures
 import dataclasses
+import io
 import os
 import re
 import subprocess
+import tokenize
 
 from absl import logging
 from tests import repo_paths
@@ -62,6 +65,7 @@ COV_ENV = {
     "TORCH_SHOW_CPP_STACKTRACES": "1",
     "TORCH_TPU_ENABLE_DEBUG_CHECKS": "1",
     "TORCH_TPU_INTERNAL_CHECK_ERROR_FORMAT": "1",
+    "TORCH_TPU_INTERNAL_COLLECT_PY_ERROR_COV": "1",
 }
 
 # The environment variables that blaze/bazel set for the test that runs the
@@ -87,6 +91,7 @@ _NEED_TO_COVER_MACROS = (
     "TT_ERROR",
     "TT_RET_CHECK",
     "TT_CHECK_THROW",
+    "PY_RAISE",
 )
 
 # The prefix of paths in google3, e.g. in `__FILE__`.
@@ -96,27 +101,49 @@ _G3_PREFIX = repo_paths.G3_REPO_PATH + "/"
 # macros aren't checked, so that google3 and OSS can share the baseline.
 _INTERNAL_PREFIX = "google/"
 
-# The internal C++ directory that Copybara moves to `csrc/` in OSS.
-_OSS_OVERLAY_CSRC_PREFIX = "oss/torch_tpu/csrc/"
+# The internal overlay prefix that Copybara moves to the package root in OSS.
+_OSS_OVERLAY_PREFIX = "oss/torch_tpu/"
+
+# Non-library Python prefixes excluded from Python error coverage. Matches
+# `custom_lint_rules.METADATA` (`CheckPythonRawRaise`) and `py_style_test.py`.
+_EXCLUDED_PY_PREFIXES = (
+    "docs/",
+    "examples/",
+    "google/",
+    "oss/bazel/",
+    "oss/ci/",
+    "oss/tools/",
+    "perflab/",
+    "prototypes/",
+    "tests/",
+)
+
+_EXCLUDED_PY_DIR_NAMES = frozenset({"benchmarks", "examples"})
 
 
 def canonicalize_path(path: str) -> str:
   """Returns the path relative to the google3 package root.
 
-  This equals the OSS path for `csrc/`, which Copybara doesn't move: google3
-  paths (`third_party/py/torch_tpu/csrc/...`) and OSS paths (`csrc/...` or
-  `./csrc/...`) of the same file have the same canonical form. So do the
-  internal `oss/torch_tpu/csrc/X` and its exported path `csrc/X`.
+  This equals the OSS path for `csrc/` and shipped Python modules, which
+  Copybara doesn't move: google3 paths (`third_party/py/torch_tpu/csrc/...`,
+  `third_party/py/torch_tpu/_internal/...`) and OSS paths (`csrc/...`,
+  `src/torch_tpu/_internal/...`, `./csrc/...`) of the same file have the same
+  canonical form. So do internal `oss/torch_tpu/X` overlays and their exported
+  path `X`.
 
   Args:
     path: A path relative to the google3 root or to the repository root.
   """
   # In OSS, `__FILE__` of a header is relative to the current directory, e.g.
   # `./csrc/common/aten_utils.h`.
-  path = path.removeprefix("./")
+  path = path.replace("\\", "/").removeprefix("./")
   path = path.removeprefix(_G3_PREFIX)
-  if path.startswith(_OSS_OVERLAY_CSRC_PREFIX):
-    path = "csrc/" + path.removeprefix(_OSS_OVERLAY_CSRC_PREFIX)
+  if path.endswith(".py"):
+    path = path.removeprefix("src/torch_tpu/")
+  if path.startswith("oss/torch_tpu/csrc/") or (
+      path.startswith(_OSS_OVERLAY_PREFIX) and path.endswith(".py")
+  ):
+    path = path.removeprefix(_OSS_OVERLAY_PREFIX)
   return path
 
 
@@ -139,54 +166,175 @@ def _get_cpp_files(repo_root: str) -> Sequence[str]:
   return cpp_files
 
 
-class ErrorMacroLine:
-  """Represents a line containing an error macro."""
+def is_library_py_rel_path(rel_path: str) -> bool:
+  """Returns whether `rel_path` (relative to repo root) is a library `.py`."""
+  if not rel_path.endswith(".py"):
+    return False
+  if rel_path == "oss/noxfile.py" or rel_path.startswith(_EXCLUDED_PY_PREFIXES):
+    return False
+  parts = rel_path.split("/")
+  if any(part in _EXCLUDED_PY_DIR_NAMES for part in parts[:-1]):
+    return False
+  base = parts[-1]
+  if (
+      base.endswith(("_test.py", "_test_utils.py"))
+      or base in ("test_utils.py", "test_fixtures.py")
+      or base.startswith("test_")
+  ):
+    return False
+  return True
 
-  def __init__(self, line_num: int, cov_feasible: bool, macro: str):
+
+def iter_library_py_files(repo_root: str) -> Sequence[tuple[str, str]]:
+  """Returns sorted `(canonical_path, abs_path)` pairs for library `.py` files."""
+  found: list[tuple[str, str]] = []
+  for root, dirs, files in os.walk(repo_root):
+    dirs[:] = [
+        d
+        for d in dirs
+        if not repo_paths.is_ignored_dir(d)
+        and not d.startswith(("blaze-", "bazel-"))
+    ]
+    for file in files:
+      if not file.endswith(".py"):
+        continue
+      abs_path = os.path.join(root, file)
+      rel_path = os.path.relpath(abs_path, repo_root).replace("\\", "/")
+      if is_library_py_rel_path(rel_path):
+        found.append((canonicalize_path(rel_path), abs_path))
+  return sorted(found)
+
+
+def _get_py_files(repo_root: str) -> Sequence[str]:
+  """Returns the paths of shipped library Python files in the repository."""
+  return [abs_path for _, abs_path in iter_library_py_files(repo_root)]
+
+
+class ErrorMacroLine:
+  """Represents a line (or line span) containing an error macro or Python raise."""
+
+  def __init__(
+      self,
+      line_num: int,
+      cov_feasible: bool,
+      macro: str,
+      end_line_num: int | None = None,
+  ):
     """Creates an ErrorMacroLine object.
 
     Args:
-      line_num: The 1-based line number of the error macro.
-      cov_feasible: Whether the error macro is feasible to test.
-      macro: The name of the error macro.
+      line_num: The 1-based start line number of the error macro or `raise`.
+      cov_feasible: Whether the error site is feasible to test.
+      macro: The name of the error macro (or `"PY_RAISE"` for Python raises).
+      end_line_num: Optional 1-based inclusive end line number (for multiline
+        Python `raise` statements).
     """
 
     self.line_num = line_num
     self.cov_feasible = cov_feasible
     self.macro = macro
+    self.end_line_num = end_line_num
+
+
+def collect_except_handler_vars(tree: ast.AST) -> Mapping[int, Set[str]]:
+  """Maps `id(ast.Raise)` to enclosing `except ... as var` handler names."""
+  bound_by_raise: dict[int, set[str]] = {}
+
+  def _visit(node: ast.AST, bound: frozenset[str]) -> None:
+    if isinstance(node, ast.ExceptHandler):
+      next_bound = bound | ({node.name} if node.name else frozenset())
+      for child in ast.iter_child_nodes(node):
+        _visit(child, next_bound)
+      return
+    if isinstance(node, ast.Raise):
+      bound_by_raise[id(node)] = set(bound)
+    for child in ast.iter_child_nodes(node):
+      _visit(child, bound)
+
+  _visit(tree, frozenset())
+  return bound_by_raise
+
+
+def is_generated_pywrap_shim(source: str) -> bool:
+  """Returns True for Bazel rules_pywrap generated `.py` extension shims."""
+  return (
+      "def __try_import():" in source
+      and "Could not import original test/binary location" in source
+  )
+
+
+def get_py_error_locs(py_file: str) -> Sequence[ErrorMacroLine]:
+  """Scans a Python library file for non-bare `raise` statements via AST."""
+  if py_file.endswith(("_test.py", "_test_utils.py")):
+    return []
+  with open(py_file, "r", encoding="utf-8") as f:
+    source = f.read()
+  if is_generated_pywrap_shim(source):
+    return []
+  tree = ast.parse(source, filename=py_file)
+  except_vars = collect_except_handler_vars(tree)
+  comments: dict[int, str] = {}
+  for tok in tokenize.generate_tokens(io.StringIO(source).readline):
+    if tok.type == tokenize.COMMENT:
+      comments[tok.start[0]] = tok.string
+
+  locs: list[ErrorMacroLine] = []
+  for node in ast.walk(tree):
+    if not isinstance(node, ast.Raise) or node.exc is None:
+      continue
+    if isinstance(node.exc, ast.Name) and node.exc.id in except_vars.get(
+        id(node), set()
+    ):
+      continue
+    start = node.lineno
+    end = node.end_lineno or start
+    cov_feasible = not any(
+        _COV_INFEASIBLE_RE.match(comments.get(ln, ""))
+        for ln in range(start, end + 1)
+    )
+    locs.append(ErrorMacroLine(start, cov_feasible, "PY_RAISE", end))
+  locs.sort(key=lambda loc: loc.line_num)
+  return locs
 
 
 def get_file_to_locs(repo_root: str) -> Mapping[str, Sequence[ErrorMacroLine]]:
-  """Scans all torch_tpu C++ files for error macros.
+  """Scans all torch_tpu C++ and library Python files for error sites.
 
   Args:
     repo_root: The repository root, e.g. from
       `repo_paths.get_repo_root_in_runfiles()`.
 
   Returns:
-    The error macros in each C++ file that has any, keyed by the canonical
-    path of the file. Internal files (under `google/`) are skipped.
+    The error sites in each C++ or library Python file that has any, keyed by
+    the canonical path of the file. Internal files (under `google/`) are
+    skipped.
 
   Raises:
     ValueError: If two files have the same canonical path.
   """
   cpp_files = _get_cpp_files(repo_root)
-  file_to_locs: dict[str, list[ErrorMacroLine]] = {}
+  py_files = _get_py_files(repo_root)
+  file_to_locs: dict[str, Sequence[ErrorMacroLine]] = {}
   canonical_to_file: dict[str, str] = {}
   with concurrent.futures.ThreadPoolExecutor() as executor:
-    results = executor.map(lambda f: (f, get_error_macro_locs(f)), cpp_files)
-    for cpp_file, locs in results:
+    cpp_results = list(
+        executor.map(lambda f: (f, get_error_macro_locs(f)), cpp_files)
+    )
+    py_results = list(
+        executor.map(lambda f: (f, get_py_error_locs(f)), py_files)
+    )
+    for src_file, locs in cpp_results + py_results:
       if not locs:
         continue
-      path = canonicalize_path(os.path.relpath(cpp_file, repo_root))
+      path = canonicalize_path(os.path.relpath(src_file, repo_root))
       if path.startswith(_INTERNAL_PREFIX):
         continue
       if path in canonical_to_file:
         raise ValueError(
-            f"{canonical_to_file[path]} and {cpp_file} have the same canonical"
+            f"{canonical_to_file[path]} and {src_file} have the same canonical"
             f" path {path}."
         )
-      canonical_to_file[path] = cpp_file
+      canonical_to_file[path] = src_file
       file_to_locs[path] = locs
   return file_to_locs
 
@@ -420,10 +568,13 @@ class CoverageForFile:
 
   def to_dict(self) -> Mapping[str, int]:
     """Returns the serialized statistics map for the file."""
-    return {
+    stats = {
         "infeasible": len(self.infeasible_locs),
         "total": len(self.locs),
     }
+    if self.cpp_file.endswith(".py") and self.to_cover_locs:
+      stats["not_covered"] = len(self.to_cover_locs)
+    return stats
 
 
 def sub_coverage_report(
@@ -476,21 +627,18 @@ def get_per_file_coverage(
 
   result = []
   for cpp_file, locs in file_to_locs.items():
-    covered_locs = []
+    covered_locs: set[int] = set()
     covered_raw_lines = file_to_covered_raw_locs.get(cpp_file)
     if covered_raw_lines:
       loc_line_nums = [loc.line_num for loc in locs]
       for line_num in covered_raw_lines:
-        # Find the largest line number in locs that is smaller than or equal to
-        # the covered line number. This is necessary as the line numbers in locs
-        # are for the lines containing the *start* of the error macros, while the
-        # line numbers in covered_raw_locs are for the lines containing the
-        # *end* (i.e. the closing parenthesis) of the error macros.
         idx = bisect.bisect_right(loc_line_nums, line_num) - 1
         if idx >= 0:
           loc = locs[idx]
+          if loc.end_line_num is not None and line_num > loc.end_line_num:
+            continue
           if _need_to_cover(loc):
-            covered_locs.append(loc.line_num)
+            covered_locs.add(loc.line_num)
 
     need_to_cover_locs = [l.line_num for l in locs if _need_to_cover(l)]
     if not need_to_cover_locs:
@@ -500,7 +648,7 @@ def get_per_file_coverage(
         CoverageForFile(
             cpp_file,
             locs=need_to_cover_locs,
-            covered_locs=covered_locs,
+            covered_locs=sorted(covered_locs),
             infeasible_locs=[
                 l.line_num
                 for l in locs
@@ -517,7 +665,7 @@ COVERAGE_DATA_PATH = "tests/error_coverage_data.yaml"
 
 # The order of the per-file statistics in the coverage data file, from the most
 # to the least important.
-_STATS_ORDER = ("total", "infeasible")
+_STATS_ORDER = ("not_covered", "total", "infeasible")
 
 
 class _FlowDict(dict):
@@ -735,16 +883,43 @@ def check_coverage(
         )
       continue
 
-    if actual_remaining > 0:
+    expected_file_data = expected_coverages[file_path]
+    expected_not_covered = (
+        expected_file_data.get("not_covered", 0)
+        if file_path.endswith(".py")
+        else 0
+    )
+    if not file_path.endswith(".py") and "not_covered" in expected_file_data:
       regressions.append(
-          f"{file_path} has an error coverage regression.\n{actual_remaining}"
-          f" error macros in the file are uncovered:\n{report}\nMake sure all"
-          f" {actual_remaining} of them are covered, or marked with `//"
-          " ERROR_COV_INFEASIBLE=<why>` if they cannot be triggered via normal"
-          " user Python code through public APIs."
+          f"{file_path} has a forbidden `not_covered` entry in"
+          f" {COVERAGE_DATA_PATH}. C++ files must have 0 uncovered feasible"
+          " error macros."
+      )
+    elif actual_remaining > expected_not_covered:
+      if file_path.endswith(".py"):
+        regressions.append(
+            f"{file_path} has an error coverage regression.\n"
+            f"{actual_remaining} Python raise site(s) in the file are"
+            f" uncovered (baseline allows {expected_not_covered}):\n{report}\n"
+            "Make sure new raise sites are covered, or marked with"
+            " `# ERROR_COV_INFEASIBLE=<why>` if they cannot be triggered via"
+            " normal user Python code through public APIs."
+        )
+      else:
+        regressions.append(
+            f"{file_path} has an error coverage regression.\n"
+            f"{actual_remaining} error macros in the file are uncovered:\n"
+            f"{report}\nMake sure all {actual_remaining} of them are covered,"
+            " or marked with `// ERROR_COV_INFEASIBLE=<why>` if they cannot be"
+            " triggered via normal user Python code through public APIs."
+        )
+    elif actual_remaining < expected_not_covered:
+      warnings.append(
+          f"In {file_path!r}: not_covered improved from"
+          f" {expected_not_covered} to {actual_remaining}. Update"
+          f" {COVERAGE_DATA_PATH} to lock in the improvement."
       )
 
-    expected_file_data = expected_coverages[file_path]
     expected_total = expected_file_data.get("total", 0)
     expected_infeasible = expected_file_data.get("infeasible", 0)
     actual_total = len(actual_coverage.locs)

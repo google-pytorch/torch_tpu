@@ -345,4 +345,6 @@ def internal_check(condition: bool, message: str | Callable[[], str]) -> None:
   msg = message() if callable(message) else message
   if not msg.endswith("This is a TorchTPU bug."):
     msg = f"{msg.rstrip('.')}. This is a TorchTPU bug."
-  raise AssertionError(msg)  # RAW_RAISE_OK=internal invariant check.
+  raise AssertionError(  # RAW_RAISE_OK=internal invariant check; ERROR_COV_INFEASIBLE=internal invariant check (TorchTPU bug).
+      msg
+  )

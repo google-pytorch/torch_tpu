@@ -23,30 +23,14 @@ regexes cannot reliably detect.
 import ast
 from collections.abc import Mapping, Sequence
 import io
-import os
 import re
 import textwrap
 import tokenize
 import types
 
 from absl.testing import absltest
+from tests import error_coverage_lib
 from tests import repo_paths
-
-# Directory prefixes excluded from library Python error-style checks. Matches
-# the exclusions in `custom_lint_rules.METADATA` (`CheckPythonRawRaise`).
-_EXCLUDED_PREFIXES = (
-    "docs/",
-    "examples/",
-    "google/",
-    "oss/bazel/",
-    "oss/ci/",
-    "oss/tools/",
-    "perflab/",
-    "prototypes/",
-    "tests/",
-)
-
-_EXCLUDED_DIR_NAMES = frozenset({"benchmarks", "examples"})
 
 _RAW_RAISE_OK_RE = re.compile(r"\bRAW_RAISE_OK\b")
 _RAW_RAISE_OK_WITH_REASON_RE = re.compile(r"\bRAW_RAISE_OK\s*=\s*\S+")
@@ -128,52 +112,6 @@ _LEGACY_RAW_RAISE_MAX_COUNTS: Mapping[str, int] = types.MappingProxyType({
 })
 
 
-def _canonicalize_py_path(rel_path: str) -> str:
-  rel_path = rel_path.replace("\\", "/").removeprefix("./")
-  if rel_path.startswith("src/torch_tpu/"):
-    rel_path = rel_path.removeprefix("src/torch_tpu/")
-  if rel_path.startswith("oss/torch_tpu/"):
-    rel_path = rel_path.removeprefix("oss/torch_tpu/")
-  return rel_path
-
-
-def _is_library_py_file(rel_path: str) -> bool:
-  if not rel_path.endswith(".py"):
-    return False
-  if rel_path == "oss/noxfile.py" or rel_path.startswith(_EXCLUDED_PREFIXES):
-    return False
-  parts = rel_path.split("/")
-  if any(part in _EXCLUDED_DIR_NAMES for part in parts[:-1]):
-    return False
-  base = parts[-1]
-  if (
-      base.endswith(("_test.py", "_test_utils.py"))
-      or base in ("test_utils.py", "test_fixtures.py")
-      or base.startswith("test_")
-  ):
-    return False
-  return True
-
-
-def _collect_except_handler_vars(tree: ast.AST) -> dict[int, set[str]]:
-  """Maps `id(ast.Raise)` to the set of enclosing `except ... as var` names."""
-  bound_by_raise: dict[int, set[str]] = {}
-
-  def _visit(node: ast.AST, bound: frozenset[str]) -> None:
-    if isinstance(node, ast.ExceptHandler):
-      next_bound = bound | ({node.name} if node.name else frozenset())
-      for child in ast.iter_child_nodes(node):
-        _visit(child, next_bound)
-      return
-    if isinstance(node, ast.Raise):
-      bound_by_raise[id(node)] = set(bound)
-    for child in ast.iter_child_nodes(node):
-      _visit(child, bound)
-
-  _visit(tree, frozenset())
-  return bound_by_raise
-
-
 def _collect_sanctioned_error_aliases(
     tree: ast.AST,
 ) -> tuple[set[str], set[str]]:
@@ -230,7 +168,7 @@ def check_source_for_raw_raises(
     `suppression_errors` are malformed `RAW_RAISE_OK` comment diagnostics.
   """
   tree = ast.parse(source, filename=filename)
-  except_vars = _collect_except_handler_vars(tree)
+  except_vars = error_coverage_lib.collect_except_handler_vars(tree)
   module_aliases, direct_funcs = _collect_sanctioned_error_aliases(tree)
 
   comments: dict[int, str] = {}
@@ -268,41 +206,6 @@ def check_source_for_raw_raises(
     raw_raise_lines.append(start)
 
   return sorted(raw_raise_lines), suppression_errors
-
-
-def _is_generated_pywrap_shim(source: str) -> bool:
-  """Returns True for Bazel rules_pywrap generated `.py` extension shims.
-
-  In OSS Bazel builds, `rules_pywrap` generates a `.py` loader wrapper
-  (`pybind_extension.py.tpl`) alongside each `pybind_extension` in runfiles.
-  These generated shims are not checked-in source files.
-  """
-  return (
-      "def __try_import():" in source
-      and "Could not import original test/binary location" in source
-  )
-
-
-def _iter_library_py_files(repo_root: str) -> list[tuple[str, str]]:
-  """Returns sorted `(canonical_path, abs_path)` pairs for library `.py` files."""
-  found: list[tuple[str, str]] = []
-  for root, dirs, files in os.walk(repo_root):
-    dirs[:] = [
-        d
-        for d in dirs
-        if not repo_paths.is_ignored_dir(d)
-        and not d.startswith(("blaze-", "bazel-"))
-    ]
-    for name in files:
-      if not name.endswith(".py"):
-        continue
-      abs_path = os.path.join(root, name)
-      raw_rel = os.path.relpath(abs_path, repo_root).replace("\\", "/")
-      if not _is_library_py_file(raw_rel):
-        continue
-      canonical = _canonicalize_py_path(raw_rel)
-      found.append((canonical, abs_path))
-  return sorted(found)
 
 
 class PyStyleTest(absltest.TestCase):  # ABSLTEST_OK=pure AST style test
@@ -356,18 +259,24 @@ class PyStyleTest(absltest.TestCase):  # ABSLTEST_OK=pure AST style test
               "Could not import original test/binary location"
           )
         """)
-    self.assertTrue(_is_generated_pywrap_shim(shim))
-    self.assertFalse(_is_generated_pywrap_shim("raise ValueError('oops')\n"))
+    self.assertTrue(error_coverage_lib.is_generated_pywrap_shim(shim))
+    self.assertFalse(
+        error_coverage_lib.is_generated_pywrap_shim(
+            "raise ValueError('oops')\n"
+        )
+    )
 
   def test_no_new_raw_raises_in_library_code(self):
     repo_root = repo_paths.get_repo_root_in_runfiles()
     violations: list[str] = []
     seen_files: set[str] = set()
 
-    for canonical, abs_path in _iter_library_py_files(repo_root):
+    for canonical, abs_path in error_coverage_lib.iter_library_py_files(
+        repo_root
+    ):
       with open(abs_path, encoding="utf-8") as f:
         source = f.read()
-      if _is_generated_pywrap_shim(source):
+      if error_coverage_lib.is_generated_pywrap_shim(source):
         continue
       seen_files.add(canonical)
       raw_lines, sup_errs = check_source_for_raw_raises(source, canonical)

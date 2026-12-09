@@ -12,6 +12,73 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+_internal/compile/_backend.py: {not_covered: 6, total: 6, infeasible: 0}
+_internal/compile/compiler.py: {not_covered: 1, total: 1, infeasible: 0}
+_internal/compile/dynamic/dynamic_executable.py: {not_covered: 6, total: 6, infeasible: 0}
+_internal/compile/dynamic/dynamic_view_pass.py: {not_covered: 1, total: 1, infeasible: 0}
+_internal/compile/dynamic/graph_transform_context.py: {not_covered: 3, total: 3, infeasible: 0}
+_internal/compile/dynamic/graph_transformations.py: {not_covered: 1, total: 1, infeasible: 0}
+_internal/compile/dynamic/output_sym_shape.py: {not_covered: 3, total: 3, infeasible: 0}
+_internal/compile/dynamic/sym_bounds_manager.py: {not_covered: 3, total: 3, infeasible: 0}
+_internal/compile/dynamic/sym_utils.py: {not_covered: 1, total: 1, infeasible: 0}
+_internal/compile/dynamic/symbol_bounds.py: {not_covered: 4, total: 4, infeasible: 0}
+_internal/compile/dynamic/view_decomposition.py: {not_covered: 7, total: 7, infeasible: 0}
+_internal/compile/dynamic/view_ops_passes.py: {not_covered: 4, total: 4, infeasible: 0}
+_internal/compile/dynamic/wide_plane_bounds.py: {not_covered: 1, total: 1, infeasible: 0}
+_internal/compile/flex_attention.py: {total: 2, infeasible: 0}
+_internal/compile/fx_passes/mark_activation_checkpoints.py: {not_covered: 1, total: 1, infeasible: 0}
+_internal/compile/fx_passes/sink_get_attr_constants.py: {not_covered: 1, total: 1, infeasible: 0}
+_internal/compile/meta_registration_overrides.py: {not_covered: 1, total: 1, infeasible: 0}
+_internal/compile/nested_compile_region.py: {not_covered: 2, total: 2, infeasible: 0}
+_internal/compile/scan.py: {not_covered: 4, total: 4, infeasible: 0}
+_internal/compile/split_compiler.py: {not_covered: 13, total: 14, infeasible: 0}
+_internal/compile/torch_tpu_compiled_executable.py: {not_covered: 2, total: 2, infeasible: 0}
+_internal/device/_device_module.py: {not_covered: 21, total: 24, infeasible: 0}
+_internal/device_utils/annotations.py: {not_covered: 1, total: 1, infeasible: 0}
+_internal/distributed/_distributed_module.py: {not_covered: 1, total: 1, infeasible: 0}
+_internal/distributed/device_mesh.py: {not_covered: 11, total: 11, infeasible: 0}
+_internal/distributed/device_utils.py: {not_covered: 12, total: 12, infeasible: 0}
+_internal/distributed/distributed.py: {total: 6, infeasible: 0}
+_internal/distributed/gpu_env.py: {not_covered: 2, total: 2, infeasible: 0}
+_internal/distributed/handshake.py: {not_covered: 15, total: 15, infeasible: 0}
+_internal/distributed/handshake_consensus.py: {not_covered: 4, total: 4, infeasible: 0}
+_internal/distributed/handshake_messages.py: {not_covered: 7, total: 7, infeasible: 0}
+_internal/distributed/largest_common_spanning_subgraph.py: {not_covered: 7, total: 7, infeasible: 0}
+_internal/distributed/process_group_utils.py: {not_covered: 10, total: 10, infeasible: 0}
+_internal/distributed/torchcomm_tpu.py: {not_covered: 36, total: 36, infeasible: 0}
+_internal/errors.py: {total: 1, infeasible: 1}
+_internal/export/export.py: {not_covered: 1, total: 1, infeasible: 0}
+_internal/ops/collectives.py: {not_covered: 1, total: 1, infeasible: 0}
+_internal/ops/scaled_grouped_mm/kernels/rowwise_scaled_grouped_mm_kernel.py: {not_covered: 9, total: 9, infeasible: 0}
+_internal/ops/scaled_grouped_mm/kernels/scaled_grouped_mm_generate.py: {not_covered: 3, total: 3, infeasible: 0}
+_internal/ops/scaled_mm/kernels/blockwise128_scaled_mm_kernel.py: {not_covered: 1, total: 1, infeasible: 0}
+_internal/ops/scaled_mm/kernels/blockwise_scaled_mm_kernel.py: {not_covered: 5, total: 5, infeasible: 0}
+_internal/ops/scaled_mm/kernels/scaled_mm_generate.py: {not_covered: 6, total: 6, infeasible: 0}
+_internal/ops/splash_attention.py: {not_covered: 14, total: 14, infeasible: 0}
+_internal/optim/adamw.py: {not_covered: 3, total: 3, infeasible: 0}
+_internal/optimizers/muon.py: {not_covered: 4, total: 4, infeasible: 0}
+_internal/optimizers/single_trace_trainer.py: {not_covered: 6, total: 6, infeasible: 0}
+_internal/pallas/__init__.py: {not_covered: 1, total: 1, infeasible: 0}
+_internal/pallas/pallas.py: {not_covered: 21, total: 25, infeasible: 0}
+_internal/pallas/verify/findings.py: {not_covered: 15, total: 15, infeasible: 0}
+_internal/pallas/verify/fx_verifier.py: {not_covered: 8, total: 8, infeasible: 0}
+_internal/pallas/verify/interpret_verifier.py: {not_covered: 2, total: 2, infeasible: 0}
+_internal/pallas/verify/jaxpr_model.py: {not_covered: 2, total: 2, infeasible: 0}
+_internal/pallas/verify/verifier.py: {not_covered: 12, total: 12, infeasible: 0}
+_internal/performance/micro/qwen3_explore.py: {not_covered: 1, total: 1, infeasible: 0}
+_internal/performance/micro/utils.py: {not_covered: 1, total: 1, infeasible: 0}
+_internal/precision/precision.py: {not_covered: 1, total: 1, infeasible: 0}
+_internal/profiler/_api.py: {not_covered: 2, total: 2, infeasible: 0}
+_internal/profiler/_impl.py: {not_covered: 5, total: 5, infeasible: 0}
+_internal/profiler/named_scope.py: {not_covered: 4, total: 4, infeasible: 0}
+_internal/profiler/profiler_config.py: {not_covered: 4, total: 4, infeasible: 0}
+_internal/public_api.py: {not_covered: 7, total: 7, infeasible: 0}
+_internal/stream/streams.py: {not_covered: 6, total: 6, infeasible: 0}
+_internal/utils/annotations.py: {not_covered: 9, total: 9, infeasible: 0}
+_internal/utils/tracer_utils.py: {not_covered: 4, total: 4, infeasible: 0}
+_internal/utils/utils.py: {not_covered: 1, total: 1, infeasible: 0}
+_loader.py: {not_covered: 4, total: 4, infeasible: 0}
+_versioned_so_loader.py: {not_covered: 5, total: 5, infeasible: 0}
 csrc/api/tensor_buffer.cc: {total: 3, infeasible: 3}
 csrc/common/aten_utils.cc: {total: 4, infeasible: 0}
 csrc/common/aten_utils.h: {total: 6, infeasible: 1}
