@@ -1120,8 +1120,10 @@ class OpTestingTest(op_testing.OpInfoTestBase):
         )
         self.assertEmpty(empty_samples)
 
-  @torch._dynamo.config.patch(fail_on_recompile_limit_hit=True)  # pylint: disable=protected-access
   def test_dynamo_cache_limit_disabled_across_subtests(self):
+    self.assertTrue(
+        torch._dynamo.config.fail_on_recompile_limit_hit  # pylint: disable=protected-access
+    )
     cnt = torch._dynamo.testing.CompileCounter()  # pylint: disable=protected-access
     compiled_fn = torch.compile(lambda x: x + 1, backend=cnt, dynamic=False)
 

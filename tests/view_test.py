@@ -2183,11 +2183,10 @@ class CompileTest(LayoutTest):
       return v.transpose(1, 2).contiguous().reshape(v.shape[0], -1)
 
     out_expected = fn(x_cpu)
-    with torch._dynamo.config.patch(fail_on_recompile_limit_hit=True):
-      compiled_fn = torch.compile(
-          fn, backend=compile_lib.TpuBackend(), fullgraph=True
-      )
-      out_compiled = compiled_fn(x_tpu)
+    compiled_fn = torch.compile(
+        fn, backend=compile_lib.TpuBackend(), fullgraph=True
+    )
+    out_compiled = compiled_fn(x_tpu)
     self.assertEqual(out_compiled.shape, out_expected.shape)
     utils.assert_close(out_compiled.cpu(), out_expected)
 

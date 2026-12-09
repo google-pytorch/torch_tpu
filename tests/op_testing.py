@@ -7698,12 +7698,6 @@ class OpInfoTestBase(TorchTpuTestBase):
     # The @unimplemented_on_tpu reason of a test that do_test_op() records
     # without running, or None.
     self._unimplemented_on_tpu_reason: str | None = unimplemented_reason
-    if is_compiled_mode():
-      # Fail loudly if Dynamo's recompile limit is ever hit instead of silently
-      # falling back to eager execution (see b/568080282).
-      self.enterContext(
-          torch._dynamo.config.patch(fail_on_recompile_limit_hit=True)  # pylint: disable=protected-access
-      )
     # Each test records its goldens on one GPU: the one set by
     # @record_gpu_goldens_on, or the default GPU if untagged.
     if _gen_gpu_golden_mode():
