@@ -35,7 +35,10 @@
 #include "csrc/common/dtype.h"
 #include "csrc/common/error_utils.h"
 #include "csrc/common/layout_utils.h"
+#include "csrc/common/libtpu_version.h"
 #include "csrc/common/shape.h"
+#include "csrc/common/unbounded_dynamic_kernel_registry.h"
+#include "csrc/common/version.h"
 #include "csrc/experimental/precompiled_kernels/mosaic_custom_call.h"
 #include "csrc/internal/mosaic/kiln/kiln.h"
 #include "csrc/ops/op_names.h"
@@ -212,6 +215,19 @@ OperandsTransform MakeKernelInputTypeTransform(const xla::PrimitiveType type) {
     operands[0] = builder.AddInstruction(
         xla::HloInstruction::CreateBitcast(shape, operands[0]));
   };
+}
+
+bool LibtpuSupportsUnboundedDynamicBitcast() {
+  constexpr Version kMinLibtpuForUnboundedDynamicBitcast(
+      0, 0, 54, Version::Dev(20261125));
+  return GetLibtpuVersion() >= kMinLibtpuForUnboundedDynamicBitcast;
+}
+
+bool IsUnaryRequestWithoutOpParams(
+    const UnboundedDynamicKernelRequest& request) {
+  return (request.op_param_cache_keys == nullptr ||
+          request.op_param_cache_keys->empty()) &&
+         request.input_shapes.size() == 1 && request.output_shapes.size() == 1;
 }
 
 UnboundedDynamicExecutionMetadata MakeUnaryDonatedOutputMetadata(

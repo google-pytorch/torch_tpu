@@ -44,10 +44,12 @@
 #include "csrc/common/dimension_types.h"
 #include "csrc/common/env_vars.h"
 #include "csrc/common/error_utils.h"
+#include "csrc/common/fingerprint_utils.h"
 #include "csrc/common/shape.h"
 #include "csrc/common/tier2_compilation_cache.h"
 #include "csrc/common/tier3_compilation_cache.h"
 #include "csrc/common/unbounded_dynamic_kernel_registry.h"
+#include "csrc/experimental/precompiled_kernels/kernel_utils.h"
 #include "csrc/ops/op_names.h"
 #include "csrc/pjrt/pjrt_state.h"
 #include "gtest/gtest.h"
@@ -59,56 +61,6 @@
 #include "xla/pjrt/pjrt_executable.h"
 
 namespace torch_tpu {
-
-class CompilationCacheTestHelper {
- public:
-  static void SetTier3ReadGraceTimeout(CompilationCache& cache,
-                                       const absl::Duration timeout) {
-    absl::MutexLock lock(cache.cache_mutex_);
-    cache.tier3_read_grace_timeout_for_testing_ = timeout;
-  }
-
-  static void SetTier3Reader(CompilationCache& cache,
-                             CompilationCache::Tier3Reader reader) {
-    absl::MutexLock lock(cache.cache_mutex_);
-    cache.tier3_reader_for_testing_ =
-        reader != nullptr
-            ? std::make_shared<const CompilationCache::Tier3Reader>(
-                  std::move(reader))
-            : nullptr;
-  }
-
-  static void SetTier3ReadDoneCallback(
-      CompilationCache& cache,
-      CompilationCache::Tier3ReadDoneCallback callback) {
-    absl::MutexLock lock(cache.cache_mutex_);
-    cache.tier3_read_done_for_testing_ =
-        callback != nullptr
-            ? std::make_shared<const CompilationCache::Tier3ReadDoneCallback>(
-                  std::move(callback))
-            : nullptr;
-  }
-
-  static bool HasBackupCompilationPool(const CompilationCache& cache) {
-    absl::MutexLock lock(cache.cache_mutex_);
-    return cache.backup_compilation_pool_ != nullptr;
-  }
-
-  static SharedLoadedExecutableWithMetadataFuture EnqueueStaticCompilation(
-      CompilationCache& cache, const CompilationCacheKey& key,
-      LoadedExecutableBuilder builder) {
-    SharedLoadedExecutableWithMetadataFuture future;
-    {
-      absl::MutexLock lock(cache.cache_mutex_);
-      future = cache.AddCacheEntry(key).executable_future;
-    }
-    cache.EnqueueCompilation(key, CompilationCache::CacheEntryKind::kStatic,
-                             std::move(builder),
-                             std::make_unique<xla::CompileOptions>());
-    return future;
-  }
-};
-
 namespace {
 
 CompilationCacheKey MakeStaticKey(const uint64_t extentless_key) {
@@ -139,22 +91,14 @@ class TieredCompilationCacheTest : public testing::Test {
     // tests rely on.
   }
 
-  TieredCompilationCacheTest() {
+  void SetUp() override {
     PjrtBackend::GetInstance().SetPjRtInitializationOptions(
         {.device_type = "tpu"});
     ABSL_CHECK_OK(PjrtBackend::GetInstance().EnsureInitialized());
-    CompilationCache::Restart();
+    CompilationCacheTestHelper::RestartWithRegistry(&registry_);
   }
 
-  // Registers a dummy kernel under `key` and returns the lookup key that
-  // resolves to it (same extentless key, different dimensions).
-  static CompilationCacheKey RegisterAndMakeLookupKey(
-      const CompilationCacheKey& key) {
-    RegisterDummyKernel(key);
-    return CompilationCacheKey(
-        GraphKey(key.graph_key().extentless_key(), DimensionsKey({128, 128})),
-        key.compile_options_key());
-  }
+  void TearDown() override { CompilationCache::Restart(); }
 
   // Looks `lookup_key` up with shapes the dummy kernel accepts. The traced
   // computation must never be built: the registered kernel is used instead.
@@ -175,13 +119,18 @@ class TieredCompilationCacheTest : public testing::Test {
             UnboundedDynamicOpInfo{.op_name = OpName::kNonzero}));
     return kernel.fixed_shape_kernel.get().status();
   }
+
+  UnboundedDynamicKernelRegistry registry_;
 };
 
 TEST_F(TieredCompilationCacheTest, UnboundedDynamicCacheTier2Hit) {
   CompilationCache& cache = CompilationCache::GetInstance();
-  const CompilationCacheKey key(GraphKey(ExtentlessKey(2), DimensionsKey({})),
-                                CompileOptionsKey({}), /*id_key=*/2);
-  const CompilationCacheKey lookup_key = RegisterAndMakeLookupKey(key);
+  const CompilationCacheKey key = MakeUnboundedDynamicKernelCacheKey(
+      ExtentlessKey(FingerprintCat(OpName::kNonzero, 2)), /*id_key=*/2);
+  RegisterDummyKernel(registry_, OpName::kNonzero, key);
+  const CompilationCacheKey lookup_key(
+      GraphKey(ExtentlessKey(2), DimensionsKey({128, 128})),
+      CompileOptionsKey({}));
   EXPECT_TRUE(GetOrCompileDummy(cache, lookup_key).ok());
   EXPECT_EQ(cache.GetCacheStats().num_compilations, 1);
 
@@ -195,9 +144,12 @@ TEST_F(TieredCompilationCacheTest, UnboundedDynamicCacheTier2Hit) {
 }
 
 TEST_F(TieredCompilationCacheTest, UnboundedDynamicCacheTier3Hit) {
-  const CompilationCacheKey key(GraphKey(ExtentlessKey(3), DimensionsKey({})),
-                                CompileOptionsKey({}), /*id_key=*/3);
-  const CompilationCacheKey lookup_key = RegisterAndMakeLookupKey(key);
+  const CompilationCacheKey key = MakeUnboundedDynamicKernelCacheKey(
+      ExtentlessKey(FingerprintCat(OpName::kNonzero, 3)), /*id_key=*/3);
+  RegisterDummyKernel(registry_, OpName::kNonzero, key);
+  const CompilationCacheKey lookup_key(
+      GraphKey(ExtentlessKey(3), DimensionsKey({128, 128})),
+      CompileOptionsKey({}));
   {
     CompilationCache& cache = CompilationCache::GetInstance();
     EXPECT_TRUE(GetOrCompileDummy(cache, lookup_key).ok());
@@ -206,7 +158,7 @@ TEST_F(TieredCompilationCacheTest, UnboundedDynamicCacheTier3Hit) {
 
   // Drain the compilation pool so the async tier-3 write finishes before
   // removing tier-2 and forcing a tier-3 lookup.
-  CompilationCache::Restart();
+  CompilationCacheTestHelper::RestartWithRegistry(&registry_);
   ASSERT_EQ(unlink(GetTier2CacheEntryPath(key).c_str()), 0);
 
   CompilationCache& cache = CompilationCache::GetInstance();

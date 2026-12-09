@@ -27,6 +27,7 @@
 #include "csrc/common/compilation.h"
 #include "csrc/common/compilation_spec.h"
 #include "csrc/common/shape.h"
+#include "csrc/common/unbounded_dynamic_kernel_registry.h"
 #include "csrc/experimental/precompiled_kernels/mosaic_custom_call.h"
 #include "csrc/internal/mosaic/kiln/kiln.h"
 #include "csrc/ops/op_names.h"
@@ -136,6 +137,16 @@ BitcastToLogical1D(std::vector<std::unique_ptr<xla::PjRtBuffer>> results,
 // newer.
 [[nodiscard]] OperandsTransform MakeKernelInputTypeTransform(
     xla::PrimitiveType type);
+
+// Whether libtpu supports unbounded dynamic HLO bitcasts, which XLA:TPU added
+// in libtpu 0.0.54.dev20261125.
+// TODO(suzukiryo): Remove when libtpu version updated in OSS
+[[nodiscard]] bool LibtpuSupportsUnboundedDynamicBitcast();
+
+// Whether `request` has no op params, one input and one output, like the graph
+// of a unary op.
+[[nodiscard]] bool IsUnaryRequestWithoutOpParams(
+    const UnboundedDynamicKernelRequest& request);
 
 // Returns execution metadata for a kernel with one logical input (param 0),
 // one donated dynamic output (param 1), and their runtime dimension metadata

@@ -31,6 +31,18 @@
 namespace torch_tpu {
 namespace {
 
+// Registers kernels with `UnboundedDynamicKernelRegistry` when constructed.
+// Prefer `TT_REGISTER_DYNAMIC_KERNEL` over instantiating this class directly.
+class UnboundedDynamicKernelRegistrar {
+ public:
+  explicit UnboundedDynamicKernelRegistrar(
+      KernelBuilderRegistration registration) {
+    ABSL_CHECK_OK(  // CRASH_OK=static-init registration bug
+        UnboundedDynamicKernelRegistry::GetInstance().RegisterKernel(
+            std::move(registration)));
+  }
+};
+
 // Registers kernels with `LegacyUnboundedDynamicKernelRegistry` when
 // constructed. Prefer `TT_REGISTER_LEGACY_DYNAMIC_KERNEL` or
 // `TT_REGISTER_LEGACY_DYNAMIC_KERNELS` over instantiating this class directly.
@@ -89,14 +101,24 @@ class LegacyUnboundedDynamicKernelRegistrar {
 // `TT_REGISTER_LEGACY_DYNAMIC_KERNEL`. `registrations` is a
 // `std::vector<LegacyUnboundedDynamicKernelRegistration>`:
 //
-//   TT_REGISTER_LEGACY_DYNAMIC_KERNELS(GetNonzeroUnboundedDynamicKernels());
+//   TT_REGISTER_LEGACY_DYNAMIC_KERNELS(GetFooUnboundedDynamicKernels());
 #define TT_REGISTER_LEGACY_DYNAMIC_KERNELS(registrations)               \
   const ::torch_tpu::LegacyUnboundedDynamicKernelRegistrar              \
   TT_REGISTER_DYNAMIC_KERNEL_CONCAT_(kUnboundedDynamicKernelRegistrar_, \
                                      __COUNTER__)((registrations))
 
+// Registers an unbounded dynamic kernel builder with
+// `UnboundedDynamicKernelRegistry` at static initialization time, like
+// `TT_REGISTER_LEGACY_DYNAMIC_KERNEL`. `registration` is a
+// `KernelBuilderRegistration`; registering two for the same `OpName` is a
+// programming error and crashes at startup.
+#define TT_REGISTER_DYNAMIC_KERNEL(registration)                        \
+  const ::torch_tpu::UnboundedDynamicKernelRegistrar                    \
+  TT_REGISTER_DYNAMIC_KERNEL_CONCAT_(kUnboundedDynamicKernelRegistrar_, \
+                                     __COUNTER__)((registration))
+
 TT_REGISTER_LEGACY_DYNAMIC_KERNELS(GetMatmulUnboundedDynamicKernels());
-TT_REGISTER_LEGACY_DYNAMIC_KERNELS(GetNonzeroUnboundedDynamicKernels());
+TT_REGISTER_DYNAMIC_KERNEL(GetNonzeroUnboundedDynamicKernel());
 TT_REGISTER_LEGACY_DYNAMIC_KERNEL(GetSortUnboundedDynamicKernel());
 TT_REGISTER_LEGACY_DYNAMIC_KERNELS(GetUniqueUnboundedDynamicKernels());
 
