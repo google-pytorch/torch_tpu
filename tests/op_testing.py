@@ -6786,15 +6786,10 @@ def _dummy_grad(device: torch.device) -> torch.Tensor:
 _COMPILED_DENY_LIST: frozenset[str] = frozenset(
     [
         ####
-        # TODO: Materialize was called on a placeholder tensor.
-        #  Dynamo handing our compile backend a graph with data dependent ops.
-        "masked_scatter",
-        ####
         # TODO: failed to validate and reorder inputs.
         # This is mostly the same as the numel == 0 case, but for embedded
         # constants in the graph.
         "arange",
-        "tril_indices",
         ####
         # TODO: Precision mismatch, need to update tolerance.
         "nn.functional.gelu",
@@ -6820,10 +6815,6 @@ _COMPILED_DENY_LIST: frozenset[str] = frozenset(
         "randint.out",
         "randn",
         "uniform",
-        # Zero-element 1D (0,) out tensor passed by _prepare_out fails shape
-        # expansion in Inductor for 4D _masked_softmax inputs.
-        "_masked_softmax.out",
-        "_masked_softmax_backward.out",
     ]
     + (
         # Before PyTorch 2.15, Dynamo does not treat a torch.return_types

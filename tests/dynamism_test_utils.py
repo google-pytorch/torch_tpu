@@ -607,6 +607,8 @@ DYNAMISM_DENY_LISTS: DenyList = {
         # SliceOp::build fails return type inference on bounded hidden slices.
         # Aborts the test process.
         "lstm.input": ALL_MODES,
+        # Calls getNumElements() on bounded operands. Aborts the test process.
+        "masked_scatter": {COMPILE, COMPILE_GRAD},
         # Backward pass calls local_scalar_dense on a placeholder tensor.
         "mean": {COMPILE_GRAD},
         # Allocates a zero-sized shape with no zero dimension. Aborts the test
