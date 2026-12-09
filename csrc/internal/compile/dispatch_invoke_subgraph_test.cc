@@ -631,6 +631,14 @@ TEST_F(DispatchInvokeSubgraphTest, PreservesNonFuncSymbolsAndDeduplicates) {
 }
 
 TEST_F(DispatchInvokeSubgraphTest, DeduplicatesRepeatedCallsAndSharesCacheKey) {
+  constexpr std::string_view kNamedSiteSubgraphMlir = R"mlir(
+    module @tt_jit_site_b {
+      func.func @main(%x: tensor<2x3xf32>, %y: tensor<2x3xf32>) -> tensor<2x3xf32> {
+        %0 = stablehlo.add %x, %y : tensor<2x3xf32>
+        return %0 : tensor<2x3xf32>
+      }
+    }
+  )mlir";
   constexpr std::string_view kSubtractSubgraphMlir = R"mlir(
     module {
       func.func @main(%x: tensor<2x3xf32>, %y: tensor<2x3xf32>) -> tensor<2x3xf32> {
@@ -646,6 +654,8 @@ TEST_F(DispatchInvokeSubgraphTest, DeduplicatesRepeatedCallsAndSharesCacheKey) {
       CreateSubgraphModule(kAddSubgraphMlir);
   const std::shared_ptr<ContextedModule> sub_with_loc =
       CreateSubgraphModule(kAddSubgraphWithLocationsMlir);
+  const std::shared_ptr<ContextedModule> sub_named_site =
+      CreateSubgraphModule(kNamedSiteSubgraphMlir);
   const std::shared_ptr<ContextedModule> sub_diff =
       CreateSubgraphModule(kSubtractSubgraphMlir);
 
@@ -653,25 +663,32 @@ TEST_F(DispatchInvokeSubgraphTest, DeduplicatesRepeatedCallsAndSharesCacheKey) {
       PyCreateInvokeSubgraphOp({x, y}, sub_a, "block");
   const std::vector<at::Tensor> r2 =
       PyCreateInvokeSubgraphOp({x, y}, sub_with_loc, "block");
+  const std::vector<at::Tensor> r_named_site =
+      PyCreateInvokeSubgraphOp({x, y}, sub_named_site, "block");
   const std::vector<at::Tensor> r_diff_id =
       PyCreateInvokeSubgraphOp({x, y}, sub_a, "other_block");
   const std::vector<at::Tensor> r_diff_mlir =
       PyCreateInvokeSubgraphOp({x, y}, sub_diff, "block");
   ASSERT_EQ(r1.size(), 1);
   ASSERT_EQ(r2.size(), 1);
+  ASSERT_EQ(r_named_site.size(), 1);
   ASSERT_EQ(r_diff_id.size(), 1);
   ASSERT_EQ(r_diff_mlir.size(), 1);
 
-  // Debug locations and human-readable identifiers do not alter the cache key.
+  // Debug locations, ModuleOp sym_name, and human-readable identifiers do not
+  // alter the cache key.
   TT_ASSERT_OK_AND_ASSIGN(const OpParamCacheKeys k1,
                           GetOpParamCacheKeys(r1[0]));
   TT_ASSERT_OK_AND_ASSIGN(const OpParamCacheKeys k2,
                           GetOpParamCacheKeys(r2[0]));
+  TT_ASSERT_OK_AND_ASSIGN(const OpParamCacheKeys k_named_site,
+                          GetOpParamCacheKeys(r_named_site[0]));
   TT_ASSERT_OK_AND_ASSIGN(const OpParamCacheKeys k_diff_id,
                           GetOpParamCacheKeys(r_diff_id[0]));
   TT_ASSERT_OK_AND_ASSIGN(const OpParamCacheKeys k_diff_mlir,
                           GetOpParamCacheKeys(r_diff_mlir[0]));
   EXPECT_THAT(k2, ElementsAreArray(k1.begin(), k1.end()));
+  EXPECT_THAT(k_named_site, ElementsAreArray(k1.begin(), k1.end()));
   EXPECT_THAT(k_diff_id, ElementsAreArray(k1.begin(), k1.end()));
   EXPECT_THAT(k_diff_mlir, Not(ElementsAreArray(k1.begin(), k1.end())));
 
@@ -685,6 +702,18 @@ TEST_F(DispatchInvokeSubgraphTest, DeduplicatesRepeatedCallsAndSharesCacheKey) {
   const std::string printed = DebugString(*lowered.module);
   EXPECT_EQ(CountOccurrences(printed, "func.call @block_"), 2);
   EXPECT_EQ(CountOccurrences(printed, "func.func private @block_"), 1);
+
+  TT_ASSERT_OK_AND_ASSIGN(const DeviceBufferRef b_named_site,
+                          GetBuffer(r_named_site[0]));
+  const LoweringResults lowered_named_site = LowerOpsToSingleModule(
+      {x, y}, b1.deferred_op().get(), {x, y}, b_named_site.deferred_op().get());
+  ASSERT_THAT(lowered_named_site.results, IsOk());
+  EXPECT_TRUE(mlir::succeeded(mlir::verify(*lowered_named_site.module)));
+  const std::string named_site_printed =
+      DebugString(*lowered_named_site.module);
+  EXPECT_EQ(CountOccurrences(named_site_printed, "func.call @block_"), 2);
+  EXPECT_EQ(CountOccurrences(named_site_printed, "func.func private @block_"),
+            1);
 
   TT_ASSERT_OK_AND_ASSIGN(const DeviceBufferRef b_diff_id,
                           GetBuffer(r_diff_id[0]));

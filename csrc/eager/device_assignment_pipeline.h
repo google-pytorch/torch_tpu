@@ -57,6 +57,13 @@ ResolveDeviceAssignment(
     absl::Span<const OpDeviceAssignment> ops,
     absl::Span<const PallasDeviceAssignment> pallas_ops = {});
 
+// Resolves the full target `DeviceAssignment` (`.local`, wider coset
+// `.global` when no Pallas kernel is present, and `.contains_pallas_kernel`)
+// across `ops` and `pallas_ops`.
+absl::StatusOr<DeviceAssignment> ResolveCombinedDeviceAssignment(
+    absl::Span<const OpDeviceAssignment> ops,
+    absl::Span<const PallasDeviceAssignment> pallas_ops);
+
 // Resolves the target `DeviceAssignment` (`.local`, `.global`, and
 // `.contains_pallas_kernel`) across all deferred operations in
 // `execution_order`.

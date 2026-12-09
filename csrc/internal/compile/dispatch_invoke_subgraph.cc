@@ -614,12 +614,10 @@ std::vector<at::Tensor> PyCreateInvokeSubgraphOp(
     return {};
   }
 
-  // TODO: b/556849778 - Cache the MLIR fingerprint and serialized bytecode on
-  // ContextedModule so repeated calls do not re-serialize the module.
-  const FingerprintType cache_key_fp = Fingerprint(
-      DebugString(src_module, DebugStringOptions::kDisableDebugInfo));
-  TT_ASSIGN_OR_THROW(std::string serialized_mlir,
-                     SerializeBytecode(src_module));
+  const FingerprintType cache_key_fp =
+      subgraph_module->GetCacheKeyFingerprint();
+  TT_ASSIGN_OR_THROW(std::shared_ptr<const std::string> serialized_mlir,
+                     subgraph_module->GetSerializedBytecode());
 
   // Include the device assignment in the entry symbol fingerprint so subgraphs
   // lowered under different mesh topologies within the same parent module
@@ -644,7 +642,7 @@ std::vector<at::Tensor> PyCreateInvokeSubgraphOp(
                         mlir::MlirBuilder& builder,
                         absl::Span<mlir::MlirOp> op_inputs)
       -> absl::StatusOr<DynamicMlirOpResults> {
-    return BuildInvokeSubgraph(builder, op_inputs, serialized_mlir, entry_name,
+    return BuildInvokeSubgraph(builder, op_inputs, *serialized_mlir, entry_name,
                                expected_output_shapes);
   };
 

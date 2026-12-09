@@ -857,6 +857,7 @@ enum class OpName {
   kTorchTpuInternalConstant,
   kTorchTpuInternalDataDependency,
   kTorchTpuInternalInvokeSubgraph,
+  kTorchTpuInternalWhileLoop,
   kTorchTpuInternalZeroSize,
   kTorchTpuOptimizationBarrier,
   kTorchTpuStorageAllocate,
@@ -2607,6 +2608,8 @@ ToString(  // NOLINT(google-readability-function-size)
       return "_torchtpu_internal_data_dependency";
     case OpName::kTorchTpuInternalInvokeSubgraph:
       return "_torchtpu_internal_invoke_subgraph";
+    case OpName::kTorchTpuInternalWhileLoop:
+      return "_torchtpu_internal_while_loop";
     case OpName::kTorchTpuInternalZeroSize:
       return "_torchtpu_internal_zero_size";
     case OpName::kTorchTpuOptimizationBarrier:

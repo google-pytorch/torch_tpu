@@ -36,6 +36,7 @@
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/Types.h"
 #include "mlir/Support/DebugStringHelper.h"
+#include "mlir/Support/LLVM.h"
 #include "stablehlo/integrations/cpp/builder/AttrTypeBuilderUtil.h"
 #include "torch/headeronly/core/ScalarType.h"
 #include "xla/shape_util.h"
@@ -601,6 +602,75 @@ std::string_view ToShortString(const mlir::ElementType element_type) {
     case mlir::ElementType::COMPLEXF64:
       return "complexf64";
   }
+}
+
+std::string_view FormatElementTypeForError(
+    const mlir::ElementType element_type) {
+  switch (element_type) {
+    // Elements with an at::ScalarType mapping in ToScalarType above.
+    // Deliberately no default case so new mlir::ElementType values are checked
+    // at compile time.
+    case mlir::ElementType::PRED:
+    case mlir::ElementType::I2:
+    case mlir::ElementType::I4:
+    case mlir::ElementType::I8:
+    case mlir::ElementType::I16:
+    case mlir::ElementType::I32:
+    case mlir::ElementType::I64:
+    case mlir::ElementType::UI2:
+    case mlir::ElementType::UI4:
+    case mlir::ElementType::UI8:
+    case mlir::ElementType::UI16:
+    case mlir::ElementType::UI32:
+    case mlir::ElementType::UI64:
+    case mlir::ElementType::BF16:
+    case mlir::ElementType::F16:
+    case mlir::ElementType::F32:
+    case mlir::ElementType::F64:
+    case mlir::ElementType::F4E2M1FN:
+    case mlir::ElementType::F8E4M3:
+    case mlir::ElementType::F8E4M3FN:
+    case mlir::ElementType::F8E4M3FNUZ:
+    case mlir::ElementType::F8E5M2:
+    case mlir::ElementType::F8E5M2FNUZ:
+    case mlir::ElementType::F8E8M0FNU:
+    case mlir::ElementType::COMPLEXF32:
+    case mlir::ElementType::COMPLEXF64:
+      return ToString(element_type);
+    // These types have no at::ScalarType mapping in ToScalarType above.
+    case mlir::ElementType::F6E2M3FN:
+    case mlir::ElementType::F6E3M2FN:
+    case mlir::ElementType::F8E3M4:
+    case mlir::ElementType::F8E4M3B11FNUZ:
+    case mlir::ElementType::F8E5M3FNU:
+      return ToShortString(element_type);
+  }
+}
+
+std::string FormatElementTypeForError(const mlir::Type element_type) {
+  if (const auto int_type = mlir::dyn_cast<mlir::IntegerType>(element_type);
+      int_type != nullptr &&
+      int_type.isSigned()) {  // MLIR_SIGNED_INT_OK=format non-canonical siN
+    const absl::StatusOr<mlir::ElementType> signless_dtype =
+        ConvertTo<mlir::ElementType>(mlir::IntegerType::get(
+            element_type.getContext(), int_type.getWidth()));
+    if (!signless_dtype.ok()) {
+      return "unsupported dtype";
+    }
+    return absl::StrCat("non-canonical ",
+                        FormatElementTypeForError(*signless_dtype));
+  }
+  const absl::StatusOr<mlir::ElementType> dtype =
+      ConvertTo<mlir::ElementType>(element_type);
+  if (!dtype.ok()) {
+    return "unsupported dtype";
+  }
+  const std::string_view dtype_str = FormatElementTypeForError(*dtype);
+  if (element_type !=
+      mlir::getElementType(*element_type.getContext(), *dtype)) {
+    return absl::StrCat("non-canonical ", dtype_str);
+  }
+  return std::string(dtype_str);
 }
 
 namespace {

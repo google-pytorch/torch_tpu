@@ -152,6 +152,17 @@ torch_tpu_cc_library(
     ],
 )
 
+torch_tpu_cc_test(
+    name = "dtype_test",
+    srcs = ["dtype_test.cc"],
+    deps = [
+        ":dtype",
+        "//csrc/common:oss_test_main",
+        "@llvm-project//mlir:IR",
+        "@stablehlo//stablehlo/integrations/cpp/builder:attr_type_builder_util",
+    ],
+)
+
 torch_tpu_cc_library(
     name = "dimension_types",
     hdrs = ["dimension_types.h"],
@@ -414,6 +425,7 @@ torch_tpu_cc_library(
         "//csrc/mlir:pipeline",
         "//csrc/ops:op_builder_utils",
         "//csrc/pjrt:pjrt_state",
+        "@com_google_absl//absl/base:core_headers",
         "@com_google_absl//absl/base:no_destructor",
         "@com_google_absl//absl/base:nullability",
         "@com_google_absl//absl/functional:any_invocable",
@@ -422,6 +434,7 @@ torch_tpu_cc_library(
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/synchronization",
         "@com_google_absl//absl/types:span",
         "@llvm-project//mlir:FuncDialect",
         "@llvm-project//mlir:IR",
@@ -1780,10 +1793,13 @@ torch_tpu_cc_test(
         ":context_manager",
         ":error_utils",
         ":excess_precision",
+        ":fingerprint_utils",
         ":mlir_test_modules",
         ":shape",
         ":status_test_utils",
         "//csrc/common:oss_test_main",
+        "//csrc/eager:device_assignment",
+        "//csrc/ops:op_builder_utils",
         "//csrc/pjrt:pjrt_state",
         "//shims/torch:torch_headers",
         "@com_google_absl//absl/base:nullability",
@@ -1793,12 +1809,15 @@ torch_tpu_cc_test(
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/types:span",
+        "@llvm-project//mlir:IR",
+        "@llvm-project//mlir:Parser",
         "@xla//xla:shape_util",
         "@xla//xla:xla_data_proto_cc",
         "@xla//xla:xla_proto_cc",
         "@xla//xla/hlo/builder:xla_builder",
         "@xla//xla/hlo/builder:xla_computation",
         "@xla//xla/hlo/ir:hlo",
+        "@xla//xla/pjrt:maybe_owning_mlir_module",
         "@xla//xla/pjrt:pjrt_client",
         "@xla//xla/pjrt:pjrt_executable",
         "@xla//xla/pjrt/plugin/xla_tpu:xla_tpu_pjrt_client",  # buildcleaner: keep

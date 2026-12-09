@@ -103,6 +103,7 @@ torch_tpu_py_library(
         ":nested_compile_region",
         ":scan",
         ":tpu_backend",
+        ":while_loop",
         "//shims/torch:pytorch",
     ],
 )
@@ -193,6 +194,21 @@ torch_tpu_py_library(
     ],
 )
 
+torch_tpu_py_library(
+    name = "while_loop",
+    srcs = ["while_loop.py"],
+    deps = [
+        ":tpu_torch_compile",
+        "//shims/torch:pytorch",
+        "//src/torch_tpu/_internal:errors",
+        "//src/torch_tpu/_internal/compile/fx_passes:mark_embedded_constants",
+        "//src/torch_tpu/_internal/device:_device_ops_backend",
+        "//src/torch_tpu/_internal/dynamism",
+        "//src/torch_tpu/_internal/execution_mode",
+        "//src/torch_tpu/_internal/export",
+    ],
+)
+
 pybind_extension(
     name = "tpu_torch_compile",
     srcs = ["//csrc/internal/compile:tpu_torch_compile.cc"],
@@ -225,8 +241,10 @@ pybind_extension(
         "//csrc/eager:device_buffer",
         "//csrc/eager:device_gen_impl",
         "//csrc/eager:tensor_to_buffer",
+        "//csrc/eager:traversal",
         "//csrc/internal/compile:compiled_mode",
         "//csrc/internal/compile:dispatch_scan",
+        "//csrc/internal/compile:dispatch_while_loop",
         "//csrc/internal/dynamism:dynamism_ops",
         "//csrc/ops:op_builder_utils",
         "//csrc/ops:op_names",

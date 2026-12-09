@@ -22,6 +22,7 @@
 #include <limits>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "ATen/core/ATen_fwd.h"
@@ -38,6 +39,7 @@
 #include "csrc/common/dimension_types.h"
 #include "csrc/common/dtype.h"
 #include "csrc/common/error_utils.h"
+#include "csrc/common/fingerprint_utils.h"
 #include "csrc/common/status_test_utils.h"
 #include "csrc/eager/eager_mode.h"
 #include "gmock/gmock.h"
@@ -45,7 +47,9 @@
 #include "llvm/ADT/APFloat.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Support/raw_ostream.h"
+#include "mlir/Dialect/DLTI/DLTI.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
+#include "mlir/IR/AsmState.h"
 #include "mlir/IR/Attributes.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/BuiltinAttributes.h"
@@ -57,6 +61,7 @@
 #include "mlir/IR/OwningOpRef.h"
 #include "mlir/IR/Value.h"
 #include "mlir/IR/Verifier.h"
+#include "mlir/Parser/Parser.h"
 #include "mlir/Support/LLVM.h"
 #include "stablehlo/dialect/Register.h"
 #include "stablehlo/dialect/StablehloOps.h"
@@ -77,6 +82,7 @@ using testing::ElementsAre;
 using testing::HasSubstr;
 using ::testing::Not;
 using ::testing::StartsWith;
+using ::testing::UnorderedElementsAre;
 
 class OpBuilderUtilsBuilder {
  public:
@@ -1162,7 +1168,7 @@ TEST(GetVerifiedMinFiniteValue, RejectsNonFloatAndUnmappedElementTypes) {
   EXPECT_THAT(GetVerifiedMinFiniteValue(builder, index_tensor).status(),
               StatusIs(error::kInvalidArgument,
                        HasSubstr("expected floating-point input dtype, got "
-                                 "index")));
+                                 "unsupported dtype")));
 }
 
 TEST(BroadcastIfNeeded, MultipleBoundedDimsVerifiesModule) {
@@ -4135,6 +4141,211 @@ TEST(RunBatchedMatrixOpAtStaticBounds, RejectsBoundedDimAboveInt32Max) {
                HasSubstr("bounded dynamic dimension 1 upper bound 2147483648 "
                          "exceeds int32 maximum")));
   EXPECT_FALSE(builder_called);
+}
+
+class FingerprintModuleForCacheKeyTest : public testing::Test {
+ protected:
+  FingerprintModuleForCacheKeyTest() {
+    mlir::DialectRegistry registry;
+    mlir::stablehlo::registerAllDialects(registry);
+    registry.insert<mlir::func::FuncDialect, mlir::DLTIDialect>();
+    ctx_.appendDialectRegistry(registry);
+    ctx_.loadAllAvailableDialects();
+  }
+
+  absl::StatusOr<mlir::OwningOpRef<mlir::ModuleOp>> ParseTestModule(
+      std::string_view mlir_text) {
+    mlir::OwningOpRef<mlir::ModuleOp> mod =
+        mlir::parseSourceString<mlir::ModuleOp>(
+            llvm::StringRef(mlir_text.data(), mlir_text.size()),
+            mlir::ParserConfig{&ctx_});
+    TT_RET_CHECK(mod.get() != nullptr, error::kInvalidArgument)
+        << "failed to parse test MLIR module:\n"
+        << mlir_text;
+    return mod;
+  }
+
+  mlir::MLIRContext ctx_;
+};
+
+TEST_F(FingerprintModuleForCacheKeyTest,
+       IgnoresLocationsAndModuleSymNameAndVisibility) {
+  // Guard that `ModuleOp`'s inherent attribute list only contains attributes
+  // explicitly handled or excluded by `FingerprintModuleForCacheKey`.
+  EXPECT_THAT(mlir::ModuleOp::getAttributeNames(),
+              UnorderedElementsAre("sym_name", "sym_visibility", "dlti"));
+
+  TT_ASSERT_OK_AND_ASSIGN(const mlir::OwningOpRef<mlir::ModuleOp> unnamed,
+                          ParseTestModule(R"mlir(
+    module {
+      func.func @main(%x: tensor<2x3xf32>) -> tensor<2x3xf32> {
+        %0 = stablehlo.add %x, %x : tensor<2x3xf32>
+        return %0 : tensor<2x3xf32>
+      }
+    }
+  )mlir"));
+  TT_ASSERT_OK_AND_ASSIGN(const mlir::OwningOpRef<mlir::ModuleOp> site_a,
+                          ParseTestModule(R"mlir(
+    module @tt_jit_site_a {
+      func.func @main(%x: tensor<2x3xf32>) -> tensor<2x3xf32> {
+        %0 = stablehlo.add %x, %x : tensor<2x3xf32> loc("site_a")
+        return %0 : tensor<2x3xf32>
+      }
+    }
+  )mlir"));
+  TT_ASSERT_OK_AND_ASSIGN(const mlir::OwningOpRef<mlir::ModuleOp> site_b,
+                          ParseTestModule(R"mlir(
+    module @tt_jit_site_b {
+      func.func @main(%x: tensor<2x3xf32>) -> tensor<2x3xf32> {
+        %0 = stablehlo.add %x, %x : tensor<2x3xf32> loc("site_b")
+        return %0 : tensor<2x3xf32>
+      }
+    }
+  )mlir"));
+  TT_ASSERT_OK_AND_ASSIGN(mlir::OwningOpRef<mlir::ModuleOp> private_mod,
+                          ParseTestModule(R"mlir(
+    module @tt_jit_site_c {
+      func.func @main(%x: tensor<2x3xf32>) -> tensor<2x3xf32> {
+        %0 = stablehlo.add %x, %x : tensor<2x3xf32>
+        return %0 : tensor<2x3xf32>
+      }
+    }
+  )mlir"));
+  private_mod->setSymVisibility("private");
+  TT_ASSERT_OK_AND_ASSIGN(const mlir::OwningOpRef<mlir::ModuleOp> different_op,
+                          ParseTestModule(R"mlir(
+    module {
+      func.func @main(%x: tensor<2x3xf32>) -> tensor<2x3xf32> {
+        %0 = stablehlo.multiply %x, %x : tensor<2x3xf32>
+        return %0 : tensor<2x3xf32>
+      }
+    }
+  )mlir"));
+
+  const FingerprintType fp_unnamed = FingerprintModuleForCacheKey(*unnamed);
+  EXPECT_EQ(FingerprintModuleForCacheKey(*site_a), fp_unnamed);
+  EXPECT_EQ(FingerprintModuleForCacheKey(*site_b), fp_unnamed);
+  EXPECT_EQ(FingerprintModuleForCacheKey(*private_mod), fp_unnamed);
+  EXPECT_NE(FingerprintModuleForCacheKey(*different_op), fp_unnamed);
+}
+
+TEST_F(FingerprintModuleForCacheKeyTest,
+       DistinguishesDltiAndDiscardableModuleAttrs) {
+  TT_ASSERT_OK_AND_ASSIGN(const mlir::OwningOpRef<mlir::ModuleOp> plain,
+                          ParseTestModule(R"mlir(
+    module {
+      func.func @main(%x: tensor<2xf32>) -> tensor<2xf32> {
+        return %x : tensor<2xf32>
+      }
+    }
+  )mlir"));
+  TT_ASSERT_OK_AND_ASSIGN(const mlir::OwningOpRef<mlir::ModuleOp> with_dlti_a,
+                          ParseTestModule(R"mlir(
+    module <{dlti = #dlti.map<"chip" = "v5">}> {
+      func.func @main(%x: tensor<2xf32>) -> tensor<2xf32> {
+        return %x : tensor<2xf32>
+      }
+    }
+  )mlir"));
+  TT_ASSERT_OK_AND_ASSIGN(const mlir::OwningOpRef<mlir::ModuleOp> with_dlti_b,
+                          ParseTestModule(R"mlir(
+    module <{dlti = #dlti.map<"chip" = "v6">}> {
+      func.func @main(%x: tensor<2xf32>) -> tensor<2xf32> {
+        return %x : tensor<2xf32>
+      }
+    }
+  )mlir"));
+  TT_ASSERT_OK_AND_ASSIGN(
+      const mlir::OwningOpRef<mlir::ModuleOp> with_discardable_a,
+      ParseTestModule(R"mlir(
+    module attributes {mhlo.frontend_attributes = {a = "1"}} {
+      func.func @main(%x: tensor<2xf32>) -> tensor<2xf32> {
+        return %x : tensor<2xf32>
+      }
+    }
+  )mlir"));
+  TT_ASSERT_OK_AND_ASSIGN(
+      const mlir::OwningOpRef<mlir::ModuleOp> with_discardable_b,
+      ParseTestModule(R"mlir(
+    module attributes {mhlo.frontend_attributes = {a = "2"}} {
+      func.func @main(%x: tensor<2xf32>) -> tensor<2xf32> {
+        return %x : tensor<2xf32>
+      }
+    }
+  )mlir"));
+
+  const FingerprintType fp_plain = FingerprintModuleForCacheKey(*plain);
+  const FingerprintType fp_dlti_a = FingerprintModuleForCacheKey(*with_dlti_a);
+  const FingerprintType fp_dlti_b = FingerprintModuleForCacheKey(*with_dlti_b);
+  const FingerprintType fp_attr_a =
+      FingerprintModuleForCacheKey(*with_discardable_a);
+  const FingerprintType fp_attr_b =
+      FingerprintModuleForCacheKey(*with_discardable_b);
+
+  EXPECT_NE(fp_dlti_a, fp_plain);
+  EXPECT_NE(fp_dlti_b, fp_plain);
+  EXPECT_NE(fp_dlti_a, fp_dlti_b);
+  EXPECT_NE(fp_attr_a, fp_plain);
+  EXPECT_NE(fp_attr_b, fp_plain);
+  EXPECT_NE(fp_attr_a, fp_attr_b);
+  EXPECT_NE(fp_dlti_a, fp_attr_a);
+}
+
+TEST_F(FingerprintModuleForCacheKeyTest,
+       DistinguishesDenseConstantsAndMultiBlockTailEdits) {
+  // Dense constant (64 elements > 16 default threshold) differing only at the
+  // last element, guarding against accidental small elision limits.
+  auto make_large_const_module = [](int last_val) {
+    std::string elems;
+    for (int i = 0; i < 64; ++i) {
+      if (i > 0) {
+        absl::StrAppend(&elems, ", ");
+      }
+      absl::StrAppend(&elems, i == 63 ? last_val : i);
+    }
+    return absl::StrCat(
+        "module { func.func @main() -> tensor<64xi32> { "
+        "%c = stablehlo.constant dense<[",
+        elems, "]> : tensor<64xi32> return %c : tensor<64xi32> } }");
+  };
+  TT_ASSERT_OK_AND_ASSIGN(const mlir::OwningOpRef<mlir::ModuleOp> large_a,
+                          ParseTestModule(make_large_const_module(63)));
+  TT_ASSERT_OK_AND_ASSIGN(const mlir::OwningOpRef<mlir::ModuleOp> large_b,
+                          ParseTestModule(make_large_const_module(999)));
+  EXPECT_NE(FingerprintModuleForCacheKey(*large_a),
+            FingerprintModuleForCacheKey(*large_b));
+
+  // Multi-block streaming (> 8192 location-free printed bytes) to exercise
+  // multiple 4096-byte FingerprintOstream chunk flushes and tail sensitivity.
+  auto make_long_module = [](int tail_const) {
+    std::string body =
+        "module { func.func @main(%x: tensor<2x3xf32>) -> tensor<2x3xf32> {\n";
+    std::string prev = "%x";
+    for (int i = 0; i < 200; ++i) {
+      const std::string cur = absl::StrCat("%v", i);
+      absl::StrAppend(&body, "  ", cur, " = stablehlo.add ", prev, ", ", prev,
+                      " : tensor<2x3xf32>\n");
+      prev = cur;
+    }
+    absl::StrAppend(&body, "  %tail = stablehlo.constant dense<", tail_const,
+                    ".0> : tensor<2x3xf32>\n");
+    absl::StrAppend(&body, "  %out = stablehlo.add ", prev,
+                    ", %tail : tensor<2x3xf32>\n");
+    absl::StrAppend(&body, "  return %out : tensor<2x3xf32>\n} }\n");
+    return body;
+  };
+  TT_ASSERT_OK_AND_ASSIGN(const mlir::OwningOpRef<mlir::ModuleOp> long_a1,
+                          ParseTestModule(make_long_module(1)));
+  ASSERT_GT(DebugString(*long_a1, DebugStringOptions::kDisableDebugInfo).size(),
+            8192);
+  TT_ASSERT_OK_AND_ASSIGN(const mlir::OwningOpRef<mlir::ModuleOp> long_a2,
+                          ParseTestModule(make_long_module(1)));
+  TT_ASSERT_OK_AND_ASSIGN(const mlir::OwningOpRef<mlir::ModuleOp> long_b,
+                          ParseTestModule(make_long_module(2)));
+  EXPECT_EQ(FingerprintModuleForCacheKey(*long_a1),
+            FingerprintModuleForCacheKey(*long_a2));
+  EXPECT_NE(FingerprintModuleForCacheKey(*long_a1),
+            FingerprintModuleForCacheKey(*long_b));
 }
 
 }  // namespace

@@ -18,6 +18,7 @@
 #define TORCH_TPU_CSRC_COMMON_DTYPE_H_
 
 #include <cstdint>
+#include <string>
 #include <string_view>
 #include <type_traits>
 
@@ -52,6 +53,18 @@ namespace torch_tpu {
 // E.g. "f32", "ui8". This is suitable for use in cache keys but not for user
 // messages.
 [[nodiscard]] std::string_view ToShortString(mlir::ElementType element_type);
+
+// Formats an `mlir::ElementType` for error messages using its PyTorch dtype
+// name when mapped, falling back to `ToShortString` for element types without a
+// PyTorch `ScalarType` mapping (e.g. FP6/FP8 variants).
+[[nodiscard]] std::string_view FormatElementTypeForError(
+    mlir::ElementType element_type);
+
+// Formats an `mlir::Type` element type for error messages without leaking raw
+// StableHLO dtype tokens: returns the mapped PyTorch/short dtype name for
+// canonical types, `"non-canonical <dtype>"` for non-canonical variants (e.g.
+// `si32`, `ui1`), and `"unsupported dtype"` for unmapped MLIR types.
+[[nodiscard]] std::string FormatElementTypeForError(mlir::Type element_type);
 
 // Validates that `size` is a valid tensor size, and returns that size in bytes.
 // Sizes must have no negative dimensions, and the total size of the tensor
