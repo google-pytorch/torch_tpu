@@ -175,10 +175,10 @@ csrc/ops/histc/histc_aten_kernels.cc: {total: 9, infeasible: 0}
 csrc/ops/im2col/im2col_aten_kernels.cc: {total: 11, infeasible: 0}
 csrc/ops/index/index_aten_kernels.cc: {total: 6, infeasible: 4}
 csrc/ops/index_fill/index_fill_aten_kernels.cc: {total: 3, infeasible: 0}
-csrc/ops/index_put/index_put_aten_kernels.cc: {total: 5, infeasible: 0}
+csrc/ops/index_put/index_put_aten_kernels.cc: {total: 4, infeasible: 0}
 csrc/ops/index_reduce/index_reduce_aten_kernels.cc: {total: 3, infeasible: 0}
 csrc/ops/index_select/index_select_aten_kernels.cc: {total: 5, infeasible: 0}
-csrc/ops/index_utils.cc: {total: 12, infeasible: 1}
+csrc/ops/index_utils.cc: {total: 13, infeasible: 1}
 csrc/ops/int_mm/int_mm_aten_kernels.cc: {total: 7, infeasible: 0}
 csrc/ops/jagged/jagged_aten_kernels.cc: {total: 16, infeasible: 2}
 csrc/ops/layer_norm/layer_norm.cc: {total: 1, infeasible: 1}
