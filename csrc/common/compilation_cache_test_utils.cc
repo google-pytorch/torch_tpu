@@ -17,19 +17,21 @@
 #include "csrc/common/compilation_cache_test_utils.h"
 
 #include <memory>
+#include <optional>
 #include <utility>
-#include <vector>
 
+#include "absl/base/nullability.h"
 #include "absl/log/absl_check.h"
-#include "absl/status/status.h"
 #include "absl/status/statusor.h"
-#include "absl/types/span.h"
+#include "absl/synchronization/mutex.h"
 #include "csrc/common/cache_key.h"
 #include "csrc/common/compilation.h"
+#include "csrc/common/compilation_cache.h"
 #include "csrc/common/compilation_spec.h"
 #include "csrc/common/error_utils.h"
 #include "csrc/common/shape.h"
 #include "csrc/common/unbounded_dynamic_kernel_registry.h"
+#include "csrc/ops/op_names.h"
 #include "xla/hlo/builder/xla_builder.h"
 #include "xla/hlo/builder/xla_computation.h"
 #include "xla/layout_util.h"
@@ -40,20 +42,33 @@
 #include "xla/xla_data.pb.h"
 
 namespace torch_tpu {
-namespace {
 
-bool IsCompatible(absl::Span<const Shape> input_shapes,
-                  absl::Span<const Shape> output_shapes) {
-  return input_shapes.size() == 1 && input_shapes[0].dimensions().size() == 2 &&
-         output_shapes.size() == 1 && output_shapes[0].dimensions().size() == 2;
+void CompilationCacheTestHelper::RestartWithRegistry(
+    const UnboundedDynamicKernelRegistry* absl_nonnull const registry) {
+  absl::MutexLock lock(CompilationCache::cache_instance_mutex_);
+  // Cannot call std::make_unique here as the ctor is private.
+  CompilationCache::GetInstanceNoLock().reset(new CompilationCache(registry));
 }
 
-}  // namespace
+std::optional<CacheEntryStats>
+CompilationCacheTestHelper::GetUnboundedDynamicCacheEntryStats(
+    CompilationCache& cache, const CompilationCacheKey& key) {
+  absl::MutexLock lock(cache.cache_mutex_);
+  auto it = cache.unbounded_dynamic_cache_.find(key);
+  if (it == cache.unbounded_dynamic_cache_.end()) {
+    return std::nullopt;
+  }
+  return it->second.stats();
+}
+
+void CompilationCacheTestHelper::SetUnboundedDynamicKernelMode(
+    CompilationCache& cache, const UnboundedDynamicKernelMode mode) {
+  absl::MutexLock lock(cache.cache_mutex_);
+  cache.unbounded_dynamic_kernel_mode_ = mode;
+}
 
 UnboundedDynamicExecutionMetadata MakeDummyDynamicMetadata() {
-  UnboundedDynamicExecutionMetadata dynamic_meta;
-  dynamic_meta.is_compatible = IsCompatible;
-  return dynamic_meta;
+  return UnboundedDynamicExecutionMetadata{};
 }
 
 absl::StatusOr<std::unique_ptr<xla::PjRtLoadedExecutable>>
@@ -79,23 +94,39 @@ CreateFailingExecutable(xla::PjRtClient& client,
 }
 
 void RegisterDummyKernel(
-    const CompilationCacheKey& key, LegacyUnboundedDynamicKernel::BuildFn build,
+    UnboundedDynamicKernelRegistry& registry, const OpName op_name,
+    const CompilationCacheKey& storage_key,
+    absl::StatusOr<std::unique_ptr<xla::PjRtLoadedExecutable>> (*const build)(
+        xla::PjRtClient&, UniqueCompileOptions),
     const DummyKernelLoading loading,
-    const absl::Span<const ExtentlessKey> additional_search_keys) {
-  const absl::Status status =
-      LegacyUnboundedDynamicKernelRegistry::GetInstance().RegisterKernel(
-          LegacyUnboundedDynamicKernelRegistration{
-              .kernel = LegacyUnboundedDynamicKernel{
-                  .build = build,
-                  .metadata = MakeDummyDynamicMetadata(),
-                  .key = key,
-                  .enabled_by_default =
-                      loading == DummyKernelLoading::kEnabledByDefault},
-              .additional_search_keys =
-                  std::vector<ExtentlessKey>(additional_search_keys.begin(),
-                                             additional_search_keys.end())});
-  ABSL_CHECK(status.ok() || absl::IsAlreadyExists(status))  // CRASH_OK
-      << status;
+    int* absl_nullable const make_metadata_count) {
+  const bool enabled_by_default =
+      loading == DummyKernelLoading::kEnabledByDefault;
+  ABSL_CHECK_OK(  // CRASH_OK=test setup bug
+      registry.RegisterKernel(KernelBuilderRegistration{
+          .op_name = op_name,
+          .is_compatible = [](const UnboundedDynamicKernelRequest& request) {
+            return request.input_shapes.size() == 1 &&
+                   request.input_shapes[0].dimensions().size() == 2 &&
+                   request.output_shapes.size() == 1 &&
+                   request.output_shapes[0].dimensions().size() == 2;
+          },
+          .builder = [storage_key, build, enabled_by_default,
+                      make_metadata_count](const UnboundedDynamicKernelRequest&)
+              -> std::optional<UnboundedDynamicKernel> {
+            return UnboundedDynamicKernel{
+                .key = storage_key,
+                .build = build,
+                .make_metadata = [make_metadata_count]() {
+                  if (make_metadata_count != nullptr) {
+                    ++(*make_metadata_count);
+                  }
+                  return MakeDummyDynamicMetadata();
+                },
+                .enabled_by_default = enabled_by_default,
+            };
+          },
+      }));
 }
 
 }  // namespace torch_tpu

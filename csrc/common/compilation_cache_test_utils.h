@@ -18,55 +18,76 @@
 #define TORCH_TPU_CSRC_COMMON_COMPILATION_CACHE_TEST_UTILS_H_
 
 #include <memory>
+#include <optional>
 
+#include "absl/base/nullability.h"
 #include "absl/status/statusor.h"
-#include "absl/types/span.h"
 #include "csrc/common/cache_key.h"
 #include "csrc/common/compilation.h"
+#include "csrc/common/compilation_cache.h"
 #include "csrc/common/compilation_spec.h"
 #include "csrc/common/unbounded_dynamic_kernel_registry.h"
+#include "csrc/ops/op_names.h"
 #include "xla/pjrt/pjrt_client.h"
 #include "xla/pjrt/pjrt_executable.h"
 
 namespace torch_tpu {
 
-// Returns dummy unbounded dynamic execution metadata whose compatibility check
-// accepts exactly one rank-2 shape.
+// Friend class of `CompilationCache` that gives tests access to its private
+// members.
+class CompilationCacheTestHelper {
+ public:
+  // Replaces the `CompilationCache` singleton with a new instance that looks up
+  // unbounded dynamic kernels in `*registry` instead of
+  // `UnboundedDynamicKernelRegistry::GetInstance()`. `*registry` must outlive
+  // the new instance; call `CompilationCache::Restart()` or
+  // `CompilationCache::ShutDown()` before destroying `*registry`.
+  static void RestartWithRegistry(
+      const UnboundedDynamicKernelRegistry* absl_nonnull registry);
+
+  // Returns the stats of the unbounded dynamic cache entry for `key` in
+  // `cache`, or nullopt if there is no such entry.
+  static std::optional<CacheEntryStats> GetUnboundedDynamicCacheEntryStats(
+      CompilationCache& cache, const CompilationCacheKey& key);
+
+  // Overrides the value read from
+  // TORCH_TPU_INTERNAL_USE_UNBOUNDED_DYNAMIC_KERNELS, which is memoized and
+  // thus cannot be toggled per test.
+  static void SetUnboundedDynamicKernelMode(CompilationCache& cache,
+                                            UnboundedDynamicKernelMode mode);
+};
+
+// Returns dummy unbounded dynamic execution metadata.
 UnboundedDynamicExecutionMetadata MakeDummyDynamicMetadata();
 
-// Compiles a trivial identity computation with `client`. Matches the
-// LegacyUnboundedDynamicKernel::BuildFn signature, so it can be registered
-// directly with LegacyUnboundedDynamicKernelRegistry.
+// Compiles a trivial identity computation with `client`.
 absl::StatusOr<std::unique_ptr<xla::PjRtLoadedExecutable>>
 CreateDummyExecutable(xla::PjRtClient& client,
                       UniqueCompileOptions compile_options);
 
-// Always fails. Matches the LegacyUnboundedDynamicKernel::BuildFn signature,
-// for tests that need a registered kernel whose build fails.
+// Always fails, for tests that need a registered kernel whose build fails.
 absl::StatusOr<std::unique_ptr<xla::PjRtLoadedExecutable>>
 CreateFailingExecutable(xla::PjRtClient& client,
                         UniqueCompileOptions compile_options);
 
 // How the compilation cache treats a dummy kernel, as recorded in
-// `LegacyUnboundedDynamicKernel::enabled_by_default`.
+// `UnboundedDynamicKernel::enabled_by_default`.
 enum class DummyKernelLoading {
   kEnabledByDefault,  // Loaded unless the mode is `kNone`.
   kOptIn,             // Loaded only in mode `kAll`.
 };
 
-// Registers a kernel built by `build` with `MakeDummyDynamicMetadata()` under
-// `key`, ignoring kAlreadyExists so that tests sharing a process can register
-// the same key repeatedly. Graphs with `key`'s extentless key, or one of
-// `additional_search_keys`, can find it. The registry is process-wide and
-// append-only, so tests must use keys that are unique to the behaviour they
-// exercise. Unlike production kernels, dummy kernels are enabled by default
-// unless `loading` says otherwise; re-registering a key keeps its first
-// registration.
+// Registers a dummy kernel builder in `registry` for `op_name` that accepts
+// exactly one rank-2 input and one rank-2 output, builds a kernel with
+// `storage_key` and `build`, and increments `*make_metadata_count` (if
+// non-null) whenever `make_metadata` is invoked.
 void RegisterDummyKernel(
-    const CompilationCacheKey& key,
-    LegacyUnboundedDynamicKernel::BuildFn build = CreateDummyExecutable,
+    UnboundedDynamicKernelRegistry& registry, OpName op_name,
+    const CompilationCacheKey& storage_key,
+    absl::StatusOr<std::unique_ptr<xla::PjRtLoadedExecutable>> (*build)(
+        xla::PjRtClient&, UniqueCompileOptions) = CreateDummyExecutable,
     DummyKernelLoading loading = DummyKernelLoading::kEnabledByDefault,
-    absl::Span<const ExtentlessKey> additional_search_keys = {});
+    int* absl_nullable make_metadata_count = nullptr);
 
 }  // namespace torch_tpu
 

@@ -17,6 +17,7 @@
 #include "csrc/common/unbounded_dynamic_kernel_registry.h"
 
 #include <memory>
+#include <optional>
 #include <utility>
 
 #include "absl/base/no_destructor.h"
@@ -27,8 +28,43 @@
 #include "csrc/common/compilation.h"
 #include "csrc/common/error_utils.h"
 #include "csrc/common/shape.h"
+#include "csrc/ops/op_names.h"
 
 namespace torch_tpu {
+
+UnboundedDynamicKernelRegistry& UnboundedDynamicKernelRegistry::GetInstance() {
+  static absl::NoDestructor<UnboundedDynamicKernelRegistry> instance;
+  return *instance;
+}
+
+absl::Status UnboundedDynamicKernelRegistry::RegisterKernel(
+    KernelBuilderRegistration registration) {
+  TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=unreachable from Python.
+      registration.is_compatible != nullptr && registration.builder != nullptr,
+      error::kInvalidArgument)
+      << "unbounded dynamic kernel compatibility and builder callbacks for op "
+      << registration.op_name << " must not be null";
+  TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=unreachable from Python.
+      !kernel_builders_.contains(registration.op_name), error::kAlreadyExists)
+      << "an unbounded dynamic kernel builder is already registered for op "
+      << registration.op_name;
+  const OpName op_name = registration.op_name;
+  kernel_builders_.emplace(op_name, std::move(registration));
+  return absl::OkStatus();
+}
+
+std::optional<UnboundedDynamicKernel>
+UnboundedDynamicKernelRegistry::FindUnboundedDynamicKernel(
+    const UnboundedDynamicKernelRequest& request) const {
+  const auto it = kernel_builders_.find(request.op_name);
+  if (it == kernel_builders_.end()) {
+    return std::nullopt;
+  }
+  if (!it->second.is_compatible(request)) {
+    return std::nullopt;
+  }
+  return it->second.builder(request);
+}
 
 LegacyUnboundedDynamicKernelRegistry&
 LegacyUnboundedDynamicKernelRegistry::GetInstance() {

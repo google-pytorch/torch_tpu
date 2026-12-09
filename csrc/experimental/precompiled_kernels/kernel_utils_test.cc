@@ -24,6 +24,7 @@
 
 #include "absl/types/span.h"
 #include "csrc/common/cache_key.h"
+#include "csrc/common/fingerprint_utils.h"
 #include "csrc/common/shape.h"
 #include "csrc/common/status_test_utils.h"
 #include "csrc/experimental/precompiled_kernels/mosaic_custom_call.h"
@@ -188,6 +189,38 @@ TEST(KernelUtilsTest, UnaryOpExtentlessKeyDistinguishesSignature) {
                                              ElementType::I64));
   EXPECT_NE(nonzero_1d, nonzero_2d);
   EXPECT_NE(nonzero_1d, unique_1d);
+}
+
+TEST(KernelUtilsTest,
+     MakeUnboundedDynamicKernelCacheKeyDistinguishesExtentlessKeyAndId) {
+  const ExtentlessKey base_extentless(
+      FingerprintCat(OpName::kNonzero, ElementType::F32, int64_t{2}));
+  const ExtentlessKey other_op_extentless(
+      FingerprintCat(OpName::kMmOut, ElementType::F32, int64_t{2}));
+  const ExtentlessKey other_spec_extentless(
+      FingerprintCat(OpName::kNonzero, ElementType::F32, int64_t{3}));
+
+  const CompilationCacheKey base =
+      MakeUnboundedDynamicKernelCacheKey(base_extentless, /*id_key=*/1);
+  EXPECT_EQ(base.id_key(), 1);
+  EXPECT_EQ(base,
+            MakeUnboundedDynamicKernelCacheKey(base_extentless, /*id_key=*/1));
+  EXPECT_NE(base, MakeUnboundedDynamicKernelCacheKey(other_op_extentless,
+                                                     /*id_key=*/1));
+  EXPECT_NE(base, MakeUnboundedDynamicKernelCacheKey(other_spec_extentless,
+                                                     /*id_key=*/1));
+  EXPECT_NE(base,
+            MakeUnboundedDynamicKernelCacheKey(base_extentless, /*id_key=*/2));
+}
+
+TEST(KernelUtilsDeathTest,
+     MakeUnboundedDynamicKernelCacheKeyRejectsNegativeIdKey) {
+  EXPECT_DEATH(
+      static_cast<void>(MakeUnboundedDynamicKernelCacheKey(
+          ExtentlessKey(FingerprintCat(OpName::kNonzero, int64_t{1})),
+          /*id_key=*/-1)),
+      "Unbounded dynamic kernel id_key must be non-negative, got -1\\. This is "
+      "a TorchTPU bug\\.");
 }
 
 }  // namespace

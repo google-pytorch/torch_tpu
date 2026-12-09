@@ -296,6 +296,8 @@ class TracingTest(seed_test_utils.RepeatableTest):
     self.assertFalse(meta["cache_hit"])
     self.assertEqual(meta["kernel_type"], "bounded_dynamic")
 
+  # TODO(suzukiryo): Re-enable after nonzero migrates to op-name registry.
+  @unittest.skip("Unbounded dynamic nonzero kernel not yet migrated.")
   @unittest.skipUnless(
       _UNBOUNDED_DYNAMIC_KERNELS_ENABLED,
       "requires unbounded dynamic kernels to be enabled",

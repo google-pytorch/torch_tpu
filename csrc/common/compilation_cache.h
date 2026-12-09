@@ -29,7 +29,6 @@
 #include "absl/base/nullability.h"
 #include "absl/base/thread_annotations.h"
 #include "absl/container/flat_hash_map.h"
-#include "absl/functional/any_invocable.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/synchronization/mutex.h"
@@ -38,7 +37,6 @@
 #include "absl/types/span.h"
 #include "csrc/common/cache_key.h"
 #include "csrc/common/compilation.h"
-#include "csrc/common/compilation_cache_utils.h"
 #include "csrc/common/compilation_spec.h"
 #include "csrc/common/compile_options_key.h"
 #include "csrc/common/shape.h"
@@ -317,7 +315,7 @@ class CompilationCache {
   // and enqueues compilations if necessary.
   //
   // A static cache miss is served by a compatible kernel from
-  // `LegacyUnboundedDynamicKernelRegistry` only if `unbounded_dynamic_op` is
+  // `UnboundedDynamicKernelRegistry` only if `unbounded_dynamic_op_info` is
   // populated (for an eligible single-op eager graph) and
   // TORCH_TPU_INTERNAL_USE_UNBOUNDED_DYNAMIC_KERNELS enables the kernel (by
   // default, only kernels that are `enabled_by_default`).
@@ -326,7 +324,8 @@ class CompilationCache {
       const std::vector<Shape>& output_shapes,
       MlirComputationBuilder computation_builder,
       UniqueCompileOptions compile_options,
-      std::optional<UnboundedDynamicOpInfo> unbounded_dynamic_op = std::nullopt,
+      std::optional<UnboundedDynamicOpInfo> unbounded_dynamic_op_info =
+          std::nullopt,
       bool use_dynamic_adapters = true) ABSL_LOCKS_EXCLUDED(cache_mutex_);
 
   // Zero-copy fast path overload for cache hits: reads `compile_options`
@@ -338,7 +337,8 @@ class CompilationCache {
       const std::vector<Shape>& output_shapes,
       MlirComputationBuilder computation_builder,
       const xla::CompileOptions& compile_options,
-      std::optional<UnboundedDynamicOpInfo> unbounded_dynamic_op = std::nullopt,
+      std::optional<UnboundedDynamicOpInfo> unbounded_dynamic_op_info =
+          std::nullopt,
       bool use_dynamic_adapters = true) ABSL_LOCKS_EXCLUDED(cache_mutex_);
 
   // Schedules compilation of the given module associated to the key.
@@ -372,7 +372,10 @@ class CompilationCache {
   static absl::Mutex cache_instance_mutex_;
 
   // Private constructor to enforce singleton pattern.
-  CompilationCache();
+  explicit CompilationCache(
+      const UnboundedDynamicKernelRegistry* absl_nonnull
+          unbounded_dynamic_kernel_registry =
+              &UnboundedDynamicKernelRegistry::GetInstance());
 
   // Returns the singleton cache instance without performing full internal
   // initialization. Unlike GetInstance(), this function doesn't acquire any
@@ -403,11 +406,10 @@ class CompilationCache {
     bool dump_on_cache_miss = false;
     bool is_unbounded_dynamic = false;
     // Set only on an unbounded dynamic tier-1 cache miss (`needs_compilation`
-    // is true); passed to `EnqueueCompilation` instead of building the traced
+    // is true); moved into `EnqueueCompilation` instead of building the traced
     // computation.
     std::optional<CompilationCacheKey> unbounded_dynamic_key;
-    LegacyUnboundedDynamicKernel::BuildFn
-        absl_nullable unbounded_dynamic_builder = nullptr;
+    LoadedExecutableBuilder unbounded_dynamic_builder;
   };
 
   // Returns a pointer to the tier-1 cache entry for `key` in the cache selected
@@ -432,21 +434,22 @@ class CompilationCache {
   std::optional<BoundedDynamicCache::iterator> GetBoundedDynamicCacheEntries(
       ExtentlessKey extentless_key) ABSL_EXCLUSIVE_LOCKS_REQUIRED(cache_mutex_);
 
-  // Looks `key` up against the unbounded dynamic kernel registry. Returns
-  // nullopt without querying the registry if any shape in `input_shapes` or
-  // `output_shapes` is bounded-dynamic (`on_device_shape_is_dynamic()` or
-  // non-empty `dynamic_dimensions()`), since unbounded dynamic kernels read
-  // physical `on_device_shape()` dimensions and allocate static donated
-  // outputs. Otherwise, if the first registered kernel under the key's
-  // extentless key that accepts `input_shapes` / `output_shapes` has a tier-1
-  // entry that is in flight or succeeded, returns a lookup for it. Otherwise,
-  // if `unbounded_dynamic_kernel_mode_` enables the kernel, returns a newly
-  // created pending entry (with `unbounded_dynamic_key` and
-  // `unbounded_dynamic_builder` set so the kernel is built instead of the
-  // traced computation). Returns nullopt in every other case, in which the
-  // caller falls back to the other tiers.
+  // Looks `unbounded_dynamic_op_info` up in `UnboundedDynamicKernelRegistry`.
+  // Returns nullopt without querying the registry if any shape in
+  // `input_shapes` or `output_shapes` is bounded-dynamic
+  // (`on_device_shape_is_dynamic()` or non-empty `dynamic_dimensions()`), since
+  // unbounded dynamic kernels read physical `on_device_shape()` dimensions and
+  // allocate static donated outputs. Otherwise, if the built kernel has a
+  // tier-1 entry that is in flight or succeeded, returns a lookup for it.
+  // Otherwise, if `unbounded_dynamic_kernel_mode_` enables the kernel,
+  // materializes its execution metadata via `make_metadata`, creates a pending
+  // entry, and returns a lookup carrying `unbounded_dynamic_key` and
+  // `unbounded_dynamic_builder` so the kernel is built instead of the traced
+  // computation. Returns nullopt in every other case, in which the caller falls
+  // back to the other tiers.
   std::optional<CacheLookupInternal> GetOrCreateUnboundedDynamicCacheEntry(
-      const CompilationCacheKey& key, absl::Span<const Shape> input_shapes,
+      const UnboundedDynamicOpInfo& unbounded_dynamic_op_info,
+      absl::Span<const Shape> input_shapes,
       absl::Span<const Shape> output_shapes)
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(cache_mutex_);
 
@@ -489,9 +492,9 @@ class CompilationCache {
   //  - output_shapes: The output shapes to the computation, in the order given
   // by a Traversal. This is used to create metadata for bounded dynamic cache
   // entries.
-  //  - unbounded_dynamic_op: Single-op metadata when a static cache miss may
-  //    be served by a compatible kernel from
-  //    `LegacyUnboundedDynamicKernelRegistry`.
+  //  - unbounded_dynamic_op_info: Single-op metadata when a static cache miss
+  //    may be served by a compatible kernel from
+  //    `UnboundedDynamicKernelRegistry`.
   //  - skip_dynamic_lookup_and_compilation: If true, only do lookups in the
   // static cache, and create a new static cache entry if needed.
   //
@@ -500,7 +503,7 @@ class CompilationCache {
   absl::StatusOr<CacheLookupInternal> GetOrCreateCacheEntry(
       const CompilationCacheKey& key, const std::vector<Shape>& input_shapes,
       const std::vector<Shape>& output_shapes,
-      std::optional<UnboundedDynamicOpInfo> unbounded_dynamic_op,
+      std::optional<UnboundedDynamicOpInfo> unbounded_dynamic_op_info,
       bool skip_dynamic_lookup_and_compilation = false)
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(cache_mutex_);
 
@@ -519,7 +522,7 @@ class CompilationCache {
       MlirComputationBuilder computation_builder,
       const xla::CompileOptions& compile_options,
       absl_nullable std::unique_ptr<xla::CompileOptions> owned_compile_options,
-      std::optional<UnboundedDynamicOpInfo> unbounded_dynamic_op,
+      std::optional<UnboundedDynamicOpInfo> unbounded_dynamic_op_info,
       bool use_dynamic_adapters) ABSL_LOCKS_EXCLUDED(cache_mutex_);
 
   // Creates a padding kernel for the dynamic kernel adapter based on the shape
@@ -649,13 +652,19 @@ class CompilationCache {
   // If true, the cache will dump the input StableHLO module for any cache
   // misses.
   bool dump_on_cache_miss_ ABSL_GUARDED_BY(cache_mutex_) = false;
-  // Which kernels of the `LegacyUnboundedDynamicKernelRegistry` a cache miss
-  // may load instead of compiling the traced computation, provided
-  // `unbounded_dynamic_op` is populated. Initialized from
+  // Which kernels of the `UnboundedDynamicKernelRegistry` a cache miss may load
+  // instead of compiling the traced computation, provided
+  // `unbounded_dynamic_op_info` is populated. Initialized from
   // TORCH_TPU_INTERNAL_USE_UNBOUNDED_DYNAMIC_KERNELS when the cache is created,
   // which crashes if the value is invalid; `kDefault` when unset.
   UnboundedDynamicKernelMode unbounded_dynamic_kernel_mode_
       ABSL_GUARDED_BY(cache_mutex_) = UnboundedDynamicKernelMode::kDefault;
+
+  // Registry queried for unbounded dynamic kernels on static cache misses.
+  // Defaults to `&UnboundedDynamicKernelRegistry::GetInstance()`, and may be
+  // overridden in tests via `CompilationCacheTestHelper::RestartWithRegistry`.
+  const UnboundedDynamicKernelRegistry* absl_nonnull
+      unbounded_dynamic_kernel_registry_;
 
   // The current initialization options.
   CompilationCacheInitializationOptions options_ ABSL_GUARDED_BY(cache_mutex_);

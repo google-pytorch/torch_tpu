@@ -1036,19 +1036,19 @@ absl::StatusOr<CompiledKernel> Traversal::Compile(
         std::move(compilation_cache_key), argument_shapes, output_shapes,
         std::move(final_op_builder),
         std::move(mutable_compilation_spec->xla_compile_options),
-        /*unbounded_dynamic_op=*/std::nullopt,
+        /*unbounded_dynamic_op_info=*/std::nullopt,
         /*use_dynamic_adapters=*/!use_stablehlo_bounds);
   }
 
   // Keep the single DeferredOp alive across GetOrCompile() so the non-owning
-  // OpParamCacheKeys pointer inside `unbounded_dynamic_op` stays valid.
+  // OpParamCacheKeys pointer inside `unbounded_dynamic_op_info` stays valid.
   // Device assignments and pinned-host buffers were excluded above; top-level
   // and op-level input donation are excluded because unbounded dynamic kernels
   // do not alias inputs; custom layouts are checked by each kernel's
   // `is_compatible`; bounded-dynamic and dynamic-on-device shapes are rejected
   // by the registry.
   std::shared_ptr<const DeferredOp> single_op;
-  std::optional<UnboundedDynamicOpInfo> unbounded_dynamic_op;
+  std::optional<UnboundedDynamicOpInfo> unbounded_dynamic_op_info;
   if (unbounded_kernel_policy == UnboundedKernelPolicy::kAllow &&
       donated_inputs.empty() && execution_order_.size() == 1 &&
       IsSimpleNodeTraversal(*this) &&
@@ -1062,7 +1062,7 @@ absl::StatusOr<CompiledKernel> Traversal::Compile(
     // inputs.
     if (single_op->donated_indices().empty() &&
         absl::c_equal(single_op->inputs(), arguments_)) {
-      unbounded_dynamic_op = UnboundedDynamicOpInfo{
+      unbounded_dynamic_op_info = UnboundedDynamicOpInfo{
           .op_name = single_op->op_name(),
           .op_param_cache_keys = &single_op->op_param_cache_keys(),
       };
@@ -1072,7 +1072,8 @@ absl::StatusOr<CompiledKernel> Traversal::Compile(
   return CompilationCache::GetInstance().GetOrCompile(
       std::move(compilation_cache_key), argument_shapes, output_shapes,
       std::move(final_op_builder),
-      *effective_compilation_spec.xla_compile_options, unbounded_dynamic_op,
+      *effective_compilation_spec.xla_compile_options,
+      unbounded_dynamic_op_info,
       /*use_dynamic_adapters=*/!use_stablehlo_bounds);
 }
 
