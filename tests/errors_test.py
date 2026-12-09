@@ -8957,6 +8957,111 @@ Supported combinations for non-constant padding:
     ):
       op(self_list, tensor1_list, tensor2_list, scalars)
 
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="add",
+          op_name="foreach_add_",
+          op=lambda s, o, _: torch._foreach_add_(s, o),
+      ),
+      dict(
+          testcase_name="sub",
+          op_name="foreach_sub_",
+          op=lambda s, o, _: torch._foreach_sub_(s, o),
+      ),
+      dict(
+          testcase_name="mul",
+          op_name="foreach_mul_",
+          op=lambda s, o, _: torch._foreach_mul_(s, o),
+      ),
+      dict(
+          testcase_name="div",
+          op_name="foreach_div_",
+          op=lambda s, o, _: torch._foreach_div_(s, o),
+      ),
+      dict(
+          testcase_name="addcdiv",
+          op_name="foreach_addcdiv_",
+          op=torch._foreach_addcdiv_,
+      ),
+      dict(
+          testcase_name="addcmul",
+          op_name="foreach_addcmul_",
+          op=torch._foreach_addcmul_,
+      ),
+      dict(
+          testcase_name="lerp_list",
+          op_name="foreach_lerp_",
+          op=torch._foreach_lerp_,
+      ),
+      dict(
+          testcase_name="lerp_scalar",
+          op_name="foreach_lerp_",
+          op=lambda s, o, _: torch._foreach_lerp_(s, o, 0.5),
+      ),
+  )
+  def test_foreach_inplace_invalid_broadcast(self, op_name: str, op):
+    device = et.device()
+    self_list = [torch.ones((1, 4), dtype=torch.float32, device=device)]
+    other_list = [torch.ones((3, 4), dtype=torch.float32, device=device)]
+    aux_list = [torch.ones((1, 4), dtype=torch.float32, device=device)]
+
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu=f"""{op_name}(): output with shape [1, 4] doesn't match the broadcast shape [3, 4]""",
+        gpu="""output with shape [1, 4] doesn't match the broadcast shape [3, 4]""",
+    ):
+      op(self_list, other_list, aux_list)
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="add",
+          op_name="foreach_add",
+          op=lambda s, o, _: torch._foreach_add(s, o),
+      ),
+      dict(
+          testcase_name="sub",
+          op_name="foreach_sub",
+          op=lambda s, o, _: torch._foreach_sub(s, o),
+      ),
+      dict(
+          testcase_name="mul",
+          op_name="foreach_mul",
+          op=lambda s, o, _: torch._foreach_mul(s, o),
+      ),
+      dict(
+          testcase_name="div",
+          op_name="foreach_div",
+          op=lambda s, o, _: torch._foreach_div(s, o),
+      ),
+      dict(
+          testcase_name="addcdiv",
+          op_name="foreach_addcdiv",
+          op=torch._foreach_addcdiv,
+      ),
+      dict(
+          testcase_name="addcmul",
+          op_name="foreach_addcmul",
+          op=torch._foreach_addcmul,
+      ),
+      dict(
+          testcase_name="lerp",
+          op_name="foreach_lerp",
+          op=torch._foreach_lerp,
+      ),
+  )
+  def test_foreach_incompatible_broadcast_shapes(self, op_name: str, op):
+    device = et.device()
+    self_list = [torch.ones((2, 4), dtype=torch.float32, device=device)]
+    other_list = [torch.ones((3, 4), dtype=torch.float32, device=device)]
+    aux_list = [torch.ones((1, 4), dtype=torch.float32, device=device)]
+
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu=f"""{op_name}(): could not infer broadcast shape for shapes [2, 4] and [3, 4] -- PyTorch failed with: The size of tensor a (2) must match the size of tensor b (3) at non-singleton dimension 0""",
+        gpu="""The size of tensor a (2) must match the size of tensor b (3) at non-singleton dimension 0""",
+    ):
+      op(self_list, other_list, aux_list)
+
   def test_foreach_pow_scalar_and_tensor_bool_rejected(self):
     t = torch.tensor([True, False], dtype=torch.bool, device=et.device())
     with et.assert_raises_message(
@@ -31652,7 +31757,7 @@ class OpsErrorCoverageTest(et.ErrorTestBase):
     b = torch.ones((4, 5), device=et.device())
     with et.assert_raises_message(
         RuntimeError,
-        tpu="""foreach_add(): failed to broadcast tensors with shapes [2, 3] and [4, 5] -- the XLA compiler failed with: <unknown>:0: error: incompatible shapes for broadcasting 3 and 5""",
+        tpu="""foreach_add(): could not infer broadcast shape for shapes [2, 3] and [4, 5] -- PyTorch failed with: The size of tensor a (3) must match the size of tensor b (5) at non-singleton dimension 1""",
         gpu="""The size of tensor a (3) must match the size of tensor b (5) at non-singleton dimension 1""",
     ):
       torch._foreach_add([a], [b])[0].cpu()

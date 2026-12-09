@@ -17128,6 +17128,121 @@ class OpsUnitTest(TorchTpuVsCpuTestBase):
 
     self.assert_close_tpu_vs_cpu(foreach_addc_inside_fn)
 
+  @staticmethod
+  def _make_foreach_broadcast_tensors(
+      shapes, device, *, offset: float, scale: float = 0.25
+  ):
+    return [
+        (
+            torch.arange(
+                math.prod(shape), dtype=torch.float32, device=device
+            ).reshape(shape)
+            * scale
+            + offset
+            + i
+        )
+        for i, shape in enumerate(shapes)
+    ]
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="add",
+          op=lambda s, o, *_: torch._foreach_add(s, o, alpha=2),
+      ),
+      dict(
+          testcase_name="sub",
+          op=lambda s, o, *_: torch._foreach_sub(s, o, alpha=2),
+      ),
+      dict(testcase_name="mul", op=lambda s, o, *_: torch._foreach_mul(s, o)),
+      dict(testcase_name="div", op=lambda s, o, *_: torch._foreach_div(s, o)),
+      dict(
+          testcase_name="addcdiv_scalar",
+          op=lambda s, o, a, _: torch._foreach_addcdiv(s, o, a, value=0.5),
+      ),
+      dict(testcase_name="addcdiv_tensor", op=torch._foreach_addcdiv),
+      dict(
+          testcase_name="addcmul_scalar",
+          op=lambda s, o, a, _: torch._foreach_addcmul(s, o, a, value=0.5),
+      ),
+      dict(testcase_name="addcmul_tensor", op=torch._foreach_addcmul),
+      dict(
+          testcase_name="lerp_list",
+          op=lambda s, o, a, _: torch._foreach_lerp(s, o, a),
+      ),
+      dict(
+          testcase_name="lerp_scalar",
+          op=lambda s, o, *_: torch._foreach_lerp(s, o, 0.25),
+      ),
+  )
+  def test_foreach_list_broadcast_out_of_place(self, op):
+    """Tests out-of-place foreach ops when operands expand self shapes."""
+
+    def fn(device):
+      # Exercises singleton, mutual, and higher-rank broadcasting that expands
+      # self[i] to (3, 4), (3, 4), and (2, 3, 4).
+      self_list = self._make_foreach_broadcast_tensors(
+          ((1, 4), (3, 1), (4,)), device, offset=1.0
+      )
+      other_list = self._make_foreach_broadcast_tensors(
+          ((3, 4), (1, 4), (2, 3, 4)), device, offset=2.0
+      )
+      aux_list = self._make_foreach_broadcast_tensors(
+          ((3, 1), (1, 4), (2, 1, 4)), device, offset=0.1, scale=0.05
+      )
+      scalars = torch.tensor([0.5, 1.5, -0.25], dtype=torch.float32)
+      return op(self_list, other_list, aux_list, scalars)
+
+    self.assert_close_tpu_vs_cpu(fn)
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="add",
+          op=lambda s, o, *_: torch._foreach_add_(s, o, alpha=2),
+      ),
+      dict(
+          testcase_name="sub",
+          op=lambda s, o, *_: torch._foreach_sub_(s, o, alpha=2),
+      ),
+      dict(testcase_name="mul", op=lambda s, o, *_: torch._foreach_mul_(s, o)),
+      dict(testcase_name="div", op=lambda s, o, *_: torch._foreach_div_(s, o)),
+      dict(
+          testcase_name="addcdiv_scalar",
+          op=lambda s, o, a, _: torch._foreach_addcdiv_(s, o, a, value=0.5),
+      ),
+      dict(testcase_name="addcdiv_tensor", op=torch._foreach_addcdiv_),
+      dict(
+          testcase_name="addcmul_scalar",
+          op=lambda s, o, a, _: torch._foreach_addcmul_(s, o, a, value=0.5),
+      ),
+      dict(testcase_name="addcmul_tensor", op=torch._foreach_addcmul_),
+      dict(
+          testcase_name="lerp_list",
+          op=lambda s, o, a, _: torch._foreach_lerp_(s, o, a),
+      ),
+      dict(
+          testcase_name="lerp_scalar",
+          op=lambda s, o, *_: torch._foreach_lerp_(s, o, 0.25),
+      ),
+  )
+  def test_foreach_list_broadcast_inplace_into_self(self, op):
+    """Tests in-place foreach ops when operands broadcast into self shapes."""
+
+    def fn(device):
+      self_list = self._make_foreach_broadcast_tensors(
+          ((3, 4), (2, 3, 4)), device, offset=1.0
+      )
+      other_list = self._make_foreach_broadcast_tensors(
+          ((1, 4), (3, 1)), device, offset=2.0
+      )
+      aux_list = self._make_foreach_broadcast_tensors(
+          ((3, 1), (1, 4)), device, offset=0.1, scale=0.05
+      )
+      scalars = torch.tensor([0.5, 1.5], dtype=torch.float32)
+      op(self_list, other_list, aux_list, scalars)
+      return self_list
+
+    self.assert_close_tpu_vs_cpu(fn)
+
   @absltest.skip("b/535216136")
   def test_arange_large_int_with_float_step(self):
     """Tests arange with large integer bounds and a float step.

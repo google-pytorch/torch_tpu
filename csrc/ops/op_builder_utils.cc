@@ -1315,8 +1315,9 @@ absl::StatusOr<std::vector<mlir::MlirOp>> ApplyBroadcastIfNeeded(
   mlir::MlirOp first_op = ops[0];
   auto broadcasted_values_or_fail = mlir::stablehlo::numpyBroadcastIfNeeded(
       first_op.getBuilder().getOpBuilder(), values);
-  TT_RET_CHECK(mlir::succeeded(broadcasted_values_or_fail),
-               error::kInvalidArgument)
+  TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=Callers validate broadcastable shapes
+                 // before ApplyBroadcastIfNeeded
+      mlir::succeeded(broadcasted_values_or_fail), error::kInvalidArgument)
       << ConsumeMlirDiagnostics(diag_handler,
                                 /* context= */ FormatBroadcastFailure(ops));
   mlir::SmallVector<mlir::Value> broadcasted_values =

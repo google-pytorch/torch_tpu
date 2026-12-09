@@ -28,6 +28,7 @@
 
 #include "ATen/core/ATen_fwd.h"
 #include "ATen/ops/result_type.h"
+#include "absl/base/attributes.h"
 #include "absl/functional/any_invocable.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
@@ -319,6 +320,17 @@ std::vector<absl::Span<const int64_t>> GetDimsList(at::TensorList tensor_list) {
   return dims_list;
 }
 
+// Returns non-owning spans pointing into each element of `dims_list`.
+[[nodiscard]] std::vector<absl::Span<const int64_t>> GetDimsList(
+    const std::vector<Dimensions>& dims_list ABSL_ATTRIBUTE_LIFETIME_BOUND) {
+  std::vector<absl::Span<const int64_t>> spans;
+  spans.reserve(dims_list.size());
+  for (const Dimensions& dims : dims_list) {
+    spans.push_back(dims);
+  }
+  return spans;
+}
+
 // Returns true if the active TT_KERNEL() op name represents an in-place op.
 // In PyTorch/TorchTPU ATen op naming, in-place foreach ops end with '_' (e.g.
 // "_foreach_abs_") or contain "_." before an overload (e.g.
@@ -328,6 +340,31 @@ bool IsCurrentOpInPlace() {
   if (!maybe_op.has_value()) return false;
   std::string_view name = ToBaseName(*maybe_op);
   return name.ends_with('_') || absl::StrContains(name, "_.");
+}
+
+// Infers element-wise broadcasted output dimensions across `self[i]` and each
+// corresponding tensor in `others`. For in-place foreach ops, validates that
+// the broadcasted shape equals `self[i].sizes()`.
+absl::StatusOr<std::vector<Dimensions>> InferForeachBroadcastDims(
+    at::TensorList self, absl::Span<const at::TensorList> others) {
+  std::vector<Dimensions> dims_list;
+  dims_list.reserve(self.size());
+  const bool is_inplace = IsCurrentOpInPlace();
+  for (size_t i = 0; i < self.size(); ++i) {
+    Dimensions broadcast_dims = CopyIntVector(self[i].sizes());
+    for (const at::TensorList other : others) {
+      TT_ASSIGN_OR_RETURN(broadcast_dims,
+                          InferSize(broadcast_dims, other[i].sizes()));
+    }
+    if (is_inplace) {
+      TT_RET_CHECK(absl::MakeConstSpan(self[i].sizes()) == broadcast_dims,
+                   error::kInvalidArgument)
+          << "output with shape " << ToString(self[i].sizes())
+          << " doesn't match the broadcast shape " << ToString(broadcast_dims);
+    }
+    dims_list.push_back(std::move(broadcast_dims));
+  }
+  return dims_list;
 }
 
 bool CanDispatchInPlace(at::TensorList self, DtypeSpan out_dtypes) {
@@ -754,6 +791,10 @@ std::vector<DeviceBufferRef> ForeachAddList(
     OpParamCacheKeys param_keys = OpParamCacheKeys::Empty(),
     ForeachAddMode mode = ForeachAddMode::kAdd) {
   // Callers validate that self and other have the same size.
+  TT_ASSIGN_OR_THROW(const std::vector<Dimensions> broadcast_dims,
+                     InferForeachBroadcastDims(self, {other}));
+  const std::vector<absl::Span<const int64_t>> out_dims_list =
+      GetDimsList(broadcast_dims);
   size_t num_tensors = self.size();
 
   // The op builder.
@@ -799,13 +840,12 @@ std::vector<DeviceBufferRef> ForeachAddList(
   };
 
   // Dispatch the op and prepare results.
-  const auto out_dims_list = GetDimsList(self);
   DispatchOpOptions<kDynamicSize> options = {
       // Share the same OpName for all ForeachAddList() calls, as the underlying
       // Shlo is the same.
       .op_name = OpName::kForeachAddCommon,
       .out_dtypes = out_dtypes,
-      .out_dims_list = absl::MakeConstSpan(out_dims_list),
+      .out_dims_list = out_dims_list,
       .op_param_cache_keys = std::move(param_keys),
   };
   TT_ASSIGN_OR_THROW(auto result_buffers,
@@ -916,6 +956,11 @@ std::vector<DeviceBufferRef> ForeachAddcdiv(at::TensorList self,
                                             at::TensorList tensor2,
                                             at::TensorList value,
                                             DtypeSpan out_dtypes) {
+  TT_ASSIGN_OR_THROW(
+      const std::vector<Dimensions> broadcast_dims,
+      InferForeachBroadcastDims(self, {tensor1, tensor2, value}));
+  const std::vector<absl::Span<const int64_t>> out_dims_list =
+      GetDimsList(broadcast_dims);
   size_t num_tensors = self.size();
 
   std::vector<at::Tensor> inputs;
@@ -942,7 +987,6 @@ std::vector<DeviceBufferRef> ForeachAddcdiv(at::TensorList self,
                                    value_ops, out_dtypes, builder);
   };
 
-  const auto out_dims_list = GetDimsList(self);
   DispatchOpOptions<kDynamicSize> options = {
       // Share the same OpName for all ForeachAddcdiv() calls, as the underlying
       // Shlo is the same.
@@ -963,6 +1007,11 @@ std::vector<DeviceBufferRef> ForeachAddcmul(at::TensorList self,
                                             at::TensorList tensor2,
                                             at::TensorList value,
                                             DtypeSpan out_dtypes) {
+  TT_ASSIGN_OR_THROW(
+      const std::vector<Dimensions> broadcast_dims,
+      InferForeachBroadcastDims(self, {tensor1, tensor2, value}));
+  const std::vector<absl::Span<const int64_t>> out_dims_list =
+      GetDimsList(broadcast_dims);
   size_t num_tensors = self.size();
 
   std::vector<at::Tensor> inputs;
@@ -989,7 +1038,6 @@ std::vector<DeviceBufferRef> ForeachAddcmul(at::TensorList self,
                                    value_ops, out_dtypes, builder);
   };
 
-  const auto out_dims_list = GetDimsList(self);
   DispatchOpOptions<kDynamicSize> options = {
       // Share the same OpName for all calls ForeachAddcmul(), as the
       // underlying Shlo is the same.
@@ -1040,6 +1088,10 @@ absl::StatusOr<mlir::MlirOp> BuildSafeIntegralDivision(
 std::vector<DeviceBufferRef> ForeachDiv(at::TensorList self,
                                         at::TensorList other,
                                         DtypeSpan out_dtypes) {
+  TT_ASSIGN_OR_THROW(const std::vector<Dimensions> broadcast_dims,
+                     InferForeachBroadcastDims(self, {other}));
+  const std::vector<absl::Span<const int64_t>> out_dims_list =
+      GetDimsList(broadcast_dims);
   const size_t num_tensors = self.size();
 
   std::vector<at::Tensor> inputs(self.begin(), self.end());
@@ -1083,7 +1135,6 @@ std::vector<DeviceBufferRef> ForeachDiv(at::TensorList self,
     return results;
   };
 
-  const auto out_dims_list = GetDimsList(self);
   DispatchOpOptions<kDynamicSize> options = {
       // Share the same OpName for all ForeachDiv() calls, as the underlying
       // Shlo is the same.
@@ -1103,6 +1154,10 @@ std::vector<DeviceBufferRef> ForeachLerp(at::TensorList self,
                                          at::TensorList other,
                                          at::TensorList weight,
                                          DtypeSpan out_dtypes) {
+  TT_ASSIGN_OR_THROW(const std::vector<Dimensions> broadcast_dims,
+                     InferForeachBroadcastDims(self, {other, weight}));
+  const std::vector<absl::Span<const int64_t>> out_dims_list =
+      GetDimsList(broadcast_dims);
   size_t num_tensors = self.size();
 
   std::vector<at::Tensor> inputs;
@@ -1126,7 +1181,6 @@ std::vector<DeviceBufferRef> ForeachLerp(at::TensorList self,
                                 builder);
   };
 
-  const auto out_dims_list = GetDimsList(self);
   DispatchOpOptions<kDynamicSize> options = {
       // Share the same OpName for all ForeachLerp() calls, as the underlying
       // Shlo is the same.
@@ -1146,6 +1200,10 @@ std::vector<DeviceBufferRef> ForeachMulList(at::TensorList self,
                                             at::TensorList other,
                                             DtypeSpan out_dtypes) {
   // Callers validate that self and other have the same size.
+  TT_ASSIGN_OR_THROW(const std::vector<Dimensions> broadcast_dims,
+                     InferForeachBroadcastDims(self, {other}));
+  const std::vector<absl::Span<const int64_t>> out_dims_list =
+      GetDimsList(broadcast_dims);
   const size_t num_tensors = self.size();
   auto op_builder =
       [num_tensors,
@@ -1161,7 +1219,6 @@ std::vector<DeviceBufferRef> ForeachMulList(at::TensorList self,
 
   std::vector<at::Tensor> inputs(self.begin(), self.end());
   inputs.insert(inputs.end(), other.begin(), other.end());
-  const auto out_dims_list = GetDimsList(self);
   DispatchOpOptions<kDynamicSize> options = {
       // Share the same OpName for all ForeachMulList() calls, as the underlying
       // Shlo is the same.
