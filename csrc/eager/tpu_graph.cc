@@ -48,6 +48,7 @@
 #include "c10/core/DeviceGuard.h"
 #include "c10/core/Storage.h"
 #include "c10/core/Stream.h"
+#include "c10/core/impl/COW.h"
 #include "csrc/common/cache_key.h"
 #include "csrc/common/compilation.h"
 #include "csrc/common/compilation_spec.h"
@@ -280,6 +281,20 @@ EndedCaptureSession EndCaptureSessionImpl(DeviceStreamId stream,
   return ended;
 }
 
+bool HasCapturedCowStorage(const CapturedGraphStorages& captured) {
+  for (const CapturedStorageWrite& write : captured.writes) {
+    if (c10::impl::cow::is_cow_data_ptr(write.storage.data_ptr())) {
+      return true;
+    }
+  }
+  for (const auto& [placeholder, storage] : captured.placeholder_to_storage) {
+    if (c10::impl::cow::is_cow_data_ptr(storage.data_ptr())) {
+      return true;
+    }
+  }
+  return false;
+}
+
 }  // namespace
 
 void TpuGraphImpl::AbortGraphCapture(const GraphCaptureSession& session) {
@@ -474,6 +489,12 @@ void TpuGraphImpl::CaptureEndImpl() {
             .IgnoreError();  // IGNORE_ERROR_OK=re-throwing primary error.
         ClearCapturedGraphDataLocked();
       };
+
+  // Reject tensors that were lazily cloned (`torch._lazy_clone`) during
+  // capture: replay would materialize the original storage away from the clone.
+  TT_CHECK_THROW(!HasCapturedCowStorage(ended.captured),
+                 error::kPythonNotImplementedError)
+      << "cannot capture a graph that lazily clones a tensor";
 
   // Build traversals before clearing deferred storages so deferred outputs
   // still reflect their captured state.

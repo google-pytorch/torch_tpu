@@ -348,6 +348,188 @@ class GraphTest(seed_test_utils.RepeatableTest):
     with self.assertRaises(RuntimeError):  # ASSERT_RAISES_OK=state check
       _ = y.cpu()
 
+  def test_resize_created_tensor_during_capture(self):
+    g = torch.accelerator.Graph()
+    with self.stream, g:
+      created = torch.empty(2, device=self.device)
+      created.resize_(4)
+      created.fill_(7.0)
+
+      stor_resized = torch.empty(2, device=self.device)
+      stor_resized.untyped_storage().resize_(0)
+      stor_resized.untyped_storage().resize_(16)
+      stor_resized.untyped_storage().resize_(8)
+      stor_resized.resize_(2)
+      stor_resized.fill_(3.0)
+    g.replay()
+    utils.assert_close(created.cpu(), torch.full((4,), 7.0))
+    utils.assert_close(stor_resized.cpu(), torch.full((2,), 3.0))
+
+  def test_two_output_op_out_variant_during_capture(self):
+    x = torch.tensor([0.5, -0.5], device=self.device)
+    out = torch.empty_like(x)
+    buf = torch.empty_like(x)
+    g = torch.accelerator.Graph()
+    with self.stream, g:
+      torch.ops.aten.log_sigmoid_forward(x, output=out, buffer=buf)
+    x.copy_(torch.tensor([1.0, -1.0], device=self.device))
+    g.replay()
+    utils.assert_close(
+        out.cpu(), torch.nn.functional.logsigmoid(torch.tensor([1.0, -1.0]))
+    )
+
+  def test_shrink_and_same_size_resize_during_capture(self):
+    x = torch.tensor([1.0, 2.0, 3.0, 4.0], device=self.device)
+    untouched = torch.tensor([5.0, 6.0], device=self.device)
+    cow_base = torch.tensor([7.0, 8.0, 9.0, 10.0], device=self.device)
+    cow_shrink = torch._lazy_clone(cow_base)
+    g = torch.accelerator.Graph()
+    with self.stream, g:
+      # Resizes that fit within existing storage capacity update only metadata
+      # and are allowed on pre-existing tensors (including COW tensors) during
+      # capture without polluting capture tracking (matching CUDA).
+      x.resize_(2, 2)
+      x.resize_(2)
+      cow_shrink.resize_(2)
+      # A rejected growing resize on a pre-existing tensor must not pollute
+      # capture tracking (e.g. a later _lazy_clone must not break capture_end).
+      with self.assertRaisesRegex(  # ASSERT_RAISES_OK=state check
+          RuntimeError,
+          "cannot resize a tensor storage created before graph capture",
+      ):
+        untouched.resize_(4)
+      untouched_clone = torch._lazy_clone(untouched)
+      y = x + 10.0
+    g.replay()
+    utils.assert_close(y.cpu(), torch.tensor([11.0, 12.0]))
+    utils.assert_close(cow_shrink.cpu(), torch.tensor([7.0, 8.0]))
+    utils.assert_close(cow_base.cpu(), torch.tensor([7.0, 8.0, 9.0, 10.0]))
+    utils.assert_close(untouched_clone.cpu(), torch.tensor([5.0, 6.0]))
+
+  def test_set_during_capture(self):
+    src = torch.tensor([1.0, 2.0, 3.0, 4.0], device=self.device)
+    dst = torch.empty(0, device=self.device)
+    g = torch.accelerator.Graph()
+    with self.stream, g:
+      dst.set_(src.untyped_storage(), 0, (4,), (1,))
+      out = dst * 2.0
+    g.replay()
+    utils.assert_close(out.cpu(), torch.tensor([2.0, 4.0, 6.0, 8.0]))
+
+    src.fill_(5.0)
+    g.replay()
+    utils.assert_close(out.cpu(), torch.full((4,), 10.0))
+
+  def test_cow_eager_inplace_resize_and_partial_view_preserve_clone(self):
+    cow_base = torch.tensor([1.0, 2.0], device=self.device)
+    lazy = torch._lazy_clone(cow_base)
+
+    # Eager in-place writes materialize COW in O(1) without mutating the
+    # original tensor, clearing the materializer for data_ptr/resize_.
+    lazy.fill_(9.0)
+    self.assertNotEqual(lazy.data_ptr(), 0)
+    lazy.resize_(4)
+    lazy.fill_(11.0)
+    utils.assert_close(cow_base.cpu(), torch.tensor([1.0, 2.0]))
+    utils.assert_close(lazy.cpu(), torch.full((4,), 11.0))
+
+    lazy_view = torch._lazy_clone(cow_base)
+    lazy_view[:1].copy_(torch.tensor([7.0], device=self.device))
+    utils.assert_close(cow_base.cpu(), torch.tensor([1.0, 2.0]))
+    utils.assert_close(lazy_view.cpu(), torch.tensor([7.0, 2.0]))
+
+    # Deleting a lazy clone lets subsequent direct in-place writes unwrap the
+    # unique COW storage in place while preserving its data address.
+    orig_data_ptr = torch._C._data_address(cow_base)
+    lazy_deleted = torch._lazy_clone(cow_base)
+    del lazy_deleted
+    self.assertTrue(torch._C._is_cow_tensor(cow_base))
+    cow_base.fill_(5.0)
+    self.assertFalse(torch._C._is_cow_tensor(cow_base))
+    self.assertEqual(torch._C._data_address(cow_base), orig_data_ptr)
+    utils.assert_close(cow_base.cpu(), torch.tensor([5.0, 5.0]))
+
+  def test_cow_materialize_via_data_ptr_preserves_clone(self):
+    base = torch.tensor([1.0, 2.0], device=self.device)
+    lazy = torch._lazy_clone(base)
+    self.assertNotEqual(lazy.data_ptr(), 0)
+    self.assertFalse(torch._C._is_cow_tensor(lazy))
+    self.assertNotEqual(
+        torch._C._data_address(lazy), torch._C._data_address(base)
+    )
+    lazy.add_(1.0)
+    base.mul_(3.0)
+    utils.assert_close(lazy.cpu(), torch.tensor([2.0, 3.0]))
+    utils.assert_close(base.cpu(), torch.tensor([3.0, 6.0]))
+
+  def test_cow_eager_direct_resize_preserves_clone(self):
+    cow_base = torch.tensor([1.0, 2.0], device=self.device)
+    lazy_resized = torch._lazy_clone(cow_base)
+    lazy_resized.resize_(4)
+    self.assertNotEqual(lazy_resized.data_ptr(), 0)
+    lazy_resized[2:].fill_(9.0)
+    utils.assert_close(cow_base.cpu(), torch.tensor([1.0, 2.0]))
+    utils.assert_close(lazy_resized.cpu(), torch.tensor([1.0, 2.0, 9.0, 9.0]))
+
+    lazy_storage = torch._lazy_clone(cow_base)
+    lazy_storage.untyped_storage().resize_(16)
+    self.assertNotEqual(lazy_storage.data_ptr(), 0)
+    lazy_storage.fill_(5.0)
+    utils.assert_close(cow_base.cpu(), torch.tensor([1.0, 2.0]))
+    utils.assert_close(lazy_storage.cpu(), torch.tensor([5.0, 5.0]))
+
+  def test_cow_eager_fused_sgd_and_foreach_preserve_clone(self):
+    param = torch.tensor([1.0, 2.0], device=self.device)
+    param_lazy = torch._lazy_clone(param)
+    grad = torch.tensor([0.5, 1.0], device=self.device)
+    torch._fused_sgd_(
+        [param],
+        [grad],
+        [],
+        weight_decay=0.0,
+        momentum=0.0,
+        lr=1.0,
+        dampening=0.0,
+        nesterov=False,
+        maximize=False,
+        is_first_step=True,
+    )
+    utils.assert_close(param.cpu(), torch.tensor([0.5, 1.0]))
+    utils.assert_close(param_lazy.cpu(), torch.tensor([1.0, 2.0]))
+
+    cow_base = torch.tensor([1.0, 2.0], device=self.device)
+    other = torch.tensor([3.0, 4.0], device=self.device)
+    lazy = torch._lazy_clone(cow_base)
+    torch._foreach_add_([other, lazy], 1.0)
+    utils.assert_close(other.cpu(), torch.tensor([4.0, 5.0]))
+    utils.assert_close(cow_base.cpu(), torch.tensor([1.0, 2.0]))
+    utils.assert_close(lazy.cpu(), torch.tensor([2.0, 3.0]))
+
+    # Multi-output dispatch with a COW output followed by an autodonated
+    # partial view under DEFER_NEVER must not prematurely execute the stream.
+    with torch.tpu.set_eager_mode(torch.tpu.EagerMode.DEFER_NEVER):
+      cow_base = torch.tensor([1.0, 2.0], device=self.device)
+      lazy = torch._lazy_clone(cow_base)
+      view_base = torch.tensor([10.0, 20.0], device=self.device)
+      torch._foreach_add_([lazy, view_base[:1]], 1.0)
+      utils.assert_close(cow_base.cpu(), torch.tensor([1.0, 2.0]))
+      utils.assert_close(lazy.cpu(), torch.tensor([2.0, 3.0]))
+      utils.assert_close(view_base.cpu(), torch.tensor([11.0, 20.0]))
+
+  def test_cow_post_capture_replay_preserves_clone(self):
+    x = torch.tensor([1.0, 2.0], device=self.device)
+    g = torch.accelerator.Graph()
+    with self.stream, g:
+      out = x + 1.0
+    g.replay()
+    utils.assert_close(out.cpu(), torch.tensor([2.0, 3.0]))
+
+    lazy_out = torch._lazy_clone(out)
+    x.fill_(10.0)
+    g.replay()
+    utils.assert_close(out.cpu(), torch.tensor([11.0, 11.0]))
+    utils.assert_close(lazy_out.cpu(), torch.tensor([2.0, 3.0]))
+
 
 if __name__ == "__main__":
   absltest.main()

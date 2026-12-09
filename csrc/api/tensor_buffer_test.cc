@@ -16,6 +16,7 @@
 
 #include "csrc/api/tensor_buffer.h"
 
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <string>
@@ -24,7 +25,9 @@
 
 #include "ATen/core/TensorBody.h"
 #include "ATen/ops/zeros.h"
+#include "absl/cleanup/cleanup.h"
 #include "absl/status/status.h"
+#include "absl/status/status_matchers.h"
 #include "absl/status/statusor.h"
 #include "absl/types/span.h"
 #include "c10/core/ScalarType.h"
@@ -34,9 +37,13 @@
 #include "csrc/common/cache_key.h"
 #include "csrc/common/compilation_cache.h"
 #include "csrc/common/dimension_types.h"
+#include "csrc/common/error_utils.h"
 #include "csrc/common/shape.h"
 #include "csrc/common/status_test_utils.h"
+#include "csrc/eager/current_stream.h"
 #include "csrc/eager/device_buffer.h"
+#include "csrc/eager/graph_capture_state.h"
+#include "csrc/eager/graph_capture_storage.h"
 #include "csrc/eager/materialize.h"
 #include "csrc/eager/tensor_to_buffer.h"
 #include "csrc/eager/tpu_hooks.h"
@@ -242,6 +249,31 @@ TEST_F(TensorBufferTest, DeletedBufferRejection) {
 TEST_F(TensorBufferTest, NullBufferRejection) {
   std::unique_ptr<xla::PjRtBuffer> null_buf;
   EXPECT_FALSE(MakeTensorBuffer(std::move(null_buf)).ok());
+}
+
+TEST_F(TensorBufferTest, ToTensorRejectsActiveGraphCaptureOnAnotherStream) {
+  const Shape shape(Dimensions{4}, mlir::ElementType::F32);
+  const at::Tensor tensor = CreateDeferredTpuTensor(shape);
+  TT_ASSERT_OK_AND_ASSIGN(const TensorBufferHandle handle,
+                          GetBaseTensorBuffer(tensor));
+
+  const DeviceStreamId capture_stream{
+      .device_index = 0, .stream_id = NextStreamId(/*device_index=*/0)};
+  const std::optional<uint64_t> capture_id =
+      internal::TryBeginActiveGraphCaptureWithLock(capture_stream,
+                                                   [] { return true; });
+  ASSERT_TRUE(capture_id.has_value());
+  BeginGraphCaptureStorageTracking(capture_stream, *capture_id);
+  const absl::Cleanup end_capture = [capture_id = *capture_id] {
+    EndGraphCaptureStorageTracking(capture_id);
+    EndActiveGraphCapture();
+  };
+
+  EXPECT_THAT(handle.ToTensor(),
+              absl_testing::StatusIs(
+                  error::kPythonNotImplementedError,
+                  testing::HasSubstr(
+                      "multi-stream graph capture is not yet implemented")));
 }
 
 }  // namespace

@@ -29,6 +29,10 @@ namespace torch_tpu {
 using DeviceIndex = int8_t;
 using StreamId = int64_t;
 
+// Maximum number of local TPU devices per host supported by the per-device
+// stream tables (valid device indices are in `[0, kMaxDevices)`).
+inline constexpr int kMaxDevices = 8;
+
 // Returns the current device index for the calling thread.
 DeviceIndex GetCurrentDeviceIndex();
 

@@ -32,6 +32,7 @@
 #include "csrc/common/error_utils.h"
 #include "csrc/common/utils.h"
 #include "csrc/eager/device_buffer.h"
+#include "csrc/eager/graph_capture_storage.h"
 #include "csrc/eager/tensor_to_buffer.h"
 #include "csrc/ops/as_strided/as_strided_aten_kernels.h"
 #include "csrc/ops/macros/kernel.h"
@@ -50,16 +51,18 @@ absl::Status ResizeTensor(const at::Tensor& self, c10::IntArrayRef size) {
   // Compare the required storage span in bytes (storage_offset plus the new
   // elements when non-empty) against the current physical storage capacity in
   // bytes (implied by the base buffer) to determine whether storage must grow.
-  TT_ASSIGN_OR_RETURN(DeviceBufferRef base_buffer_ref, GetBaseBuffer(self));
-  Dimensions base_logical_dims = CopyIntVector(base_buffer_ref.dimensions());
-  if (base_buffer_ref.element_type() == mlir::ElementType::F4E2M1FN) {
+  TT_ASSIGN_OR_RETURN(const DeviceBufferRef peeked_base_buffer,
+                      PeekBaseBuffer(self));
+  Dimensions base_logical_dims = CopyIntVector(peeked_base_buffer.dimensions());
+  if (peeked_base_buffer.element_type() == mlir::ElementType::F4E2M1FN) {
     ABSL_CHECK(!base_logical_dims.empty() &&  // CRASH_OK
                base_logical_dims.back() % 2 == 0);
     base_logical_dims.back() /= 2;
   }
-  TT_ASSIGN_OR_RETURN(const int64_t old_storage_capacity_bytes,
-                      ValidateTensorByteSize(base_logical_dims,
-                                             base_buffer_ref.element_type()));
+  TT_ASSIGN_OR_RETURN(
+      const int64_t old_storage_capacity_bytes,
+      ValidateTensorByteSize(base_logical_dims,
+                             peeked_base_buffer.element_type()));
   TT_ASSIGN_OR_RETURN(const auto self_mlir_dtype,
                       ConvertTo<mlir::ElementType>(self.scalar_type()));
   Dimensions new_size_vec = CopyIntVector(size);
@@ -86,6 +89,9 @@ absl::Status ResizeTensor(const at::Tensor& self, c10::IntArrayRef size) {
                     "existing capacity. Updating layout on existing tensor "
                     "without allocating new storage.";
   } else {
+    TT_RETURN_IF_ERROR(
+        ValidateStorageResizableDuringGraphCapture(self.storage()));
+    TT_ASSIGN_OR_RETURN(DeviceBufferRef base_buffer_ref, GetBaseBuffer(self));
     ABSL_VLOG(1) << "[C++ KERNEL AtenResize_] Resize is growing. Swapping "
                     "tensor storage with a new empty storage.";
 
@@ -124,8 +130,8 @@ absl::Status ResizeTensor(const at::Tensor& self, c10::IntArrayRef size) {
     // This ensures that all views will use this new larger storage; this
     // will not invalidate any existing views as they will all have at least as
     // much data as they require.
-    self.storage().set_data_ptr(
-        std::move(larger_empty.storage().mutable_data_ptr()));
+    TT_RETURN_IF_ERROR(ReplaceStorageDataPtr(
+        self.storage(), std::move(larger_empty.storage().mutable_data_ptr())));
     self.storage().set_nbytes(larger_empty.storage().nbytes());
   }
   // The tensor is always interpreted as contiguous after a resize, preserving

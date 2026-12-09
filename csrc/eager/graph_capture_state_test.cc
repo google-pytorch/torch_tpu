@@ -23,9 +23,11 @@
 
 #include "absl/cleanup/cleanup.h"
 #include "absl/status/status.h"
+#include "absl/status/status_matchers.h"
 #include "csrc/common/error_utils.h"
 #include "csrc/eager/current_stream.h"
 #include "csrc/eager/events_queue.h"
+#include "gmock/gmock.h"
 #include "gtest/gtest.h"
 
 namespace torch_tpu {
@@ -170,6 +172,32 @@ TEST(GraphCaptureStateTest,
   }
   EXPECT_FALSE(IsGraphCaptureActive());
   EXPECT_TRUE(GetActiveGraphCaptureError().ok());
+}
+
+TEST(GraphCaptureStateTest, ValidatesTheCaptureStream) {
+  using absl_testing::IsOk;
+  using absl_testing::StatusIs;
+  using testing::HasSubstr;
+
+  const DeviceStreamId capture_stream{.device_index = 0, .stream_id = 3};
+  EXPECT_THAT(ValidateGraphCaptureStream(capture_stream, capture_stream),
+              IsOk());
+
+  const absl::Status other_stream_status = ValidateGraphCaptureStream(
+      capture_stream, DeviceStreamId{.device_index = 0, .stream_id = 4});
+  EXPECT_THAT(other_stream_status,
+              StatusIs(error::kPythonNotImplementedError,
+                       HasSubstr("multi-stream graph capture is not yet "
+                                 "implemented; capture began on (device 0, "
+                                 "stream 3), but an operation ran on device "
+                                 "0, stream 4")));
+
+  const absl::Status other_device_status = ValidateGraphCaptureStream(
+      capture_stream, DeviceStreamId{.device_index = 1, .stream_id = 3});
+  EXPECT_THAT(
+      other_device_status,
+      StatusIs(error::kPythonNotImplementedError,
+               HasSubstr("but an operation ran on device 1, stream 3")));
 }
 
 }  // namespace

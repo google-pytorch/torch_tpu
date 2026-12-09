@@ -32,10 +32,14 @@
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/types/span.h"
+#include "c10/core/Allocator.h"
 #include "c10/core/ScalarType.h"
 #include "c10/core/ScalarTypeToTypeMeta.h"
 #include "c10/core/Storage.h"
+#include "c10/core/StorageImpl.h"
 #include "c10/core/TensorImpl.h"
+#include "c10/core/impl/COW.h"
+#include "c10/util/UniqueVoidPtr.h"
 #include "c10/util/intrusive_ptr.h"
 #include "csrc/common/cache_key.h"
 #include "csrc/common/dimension_types.h"
@@ -77,6 +81,7 @@ namespace {
 
 using ::testing::ElementsAre;
 using ::testing::Eq;
+using ::testing::IsEmpty;
 using ::testing::Optional;
 using ::testing::Property;
 
@@ -834,6 +839,74 @@ TEST(CreateDeferred, DoesNotDonateZeroElementBuffers) {
   ASSERT_TRUE(custom_refs[0].deferred_op() != nullptr);
   EXPECT_THAT(custom_refs[0].deferred_op()->donated_indices(),
               ElementsAre(0, 1));
+}
+
+TEST(DispatchOpTest, CustomKernelFiltersCowDonatedIndices) {
+  constexpr auto f32_type = mlir::ElementType::F32;
+  internal::ScopedOpName scoped_op(OpName::kCustomKernel);
+  ScopedPythonContextCapturer capturer(OpName::kCustomKernel);
+  const EagerMode prev_mode = GetEagerMode();
+  SetEagerMode(EagerMode::kDeferAndFuse);
+  const auto cleanup_mode =
+      absl::MakeCleanup([prev_mode]() { SetEagerMode(prev_mode); });
+
+  TT_ASSERT_OK_AND_ASSIGN(const DeviceBufferRef cow_buf,
+                          CreateEmptyDeviceBufferRef({2, 4}, f32_type));
+  TT_ASSERT_OK_AND_ASSIGN(const DeviceBufferRef owned_buf,
+                          CreateEmptyDeviceBufferRef({2, 4}, f32_type));
+  const at::Tensor cow_input = MakeTensor(cow_buf);
+  c10::Storage borrowing_storage(c10::make_intrusive<c10::StorageImpl>(
+      c10::StorageImpl::use_byte_size_t(), cow_input.storage().nbytes(),
+      c10::DataPtr(cow_input.storage().data_ptr().get(), /*ctx=*/nullptr,
+                   &c10::detail::deleteNothing, cow_input.device()),
+      /*allocator=*/nullptr, /*resizable=*/false));
+  at::Tensor borrowing_input(c10::make_intrusive<c10::TensorImpl>(
+      std::move(borrowing_storage), cow_input.key_set(), cow_input.dtype()));
+  borrowing_input.unsafeGetTensorImpl()->set_sizes_contiguous(
+      cow_input.sizes());
+  const c10::intrusive_ptr<c10::StorageImpl> cow_clone_impl =
+      c10::impl::cow::lazy_clone_storage(
+          *cow_input.storage().unsafeGetStorageImpl());
+  ASSERT_NE(cow_clone_impl, nullptr);
+  const c10::Storage cow_clone_storage(cow_clone_impl);
+  const at::Tensor owned_input = MakeTensor(owned_buf);
+
+  auto dummy_builder = [](absl::Span<const mlir::MlirOp> inputs,
+                          mlir::MlirBuilder&) -> DynamicMlirOpResults {
+    return DynamicMlirOpResults(inputs.begin(), inputs.end());
+  };
+  const std::vector<mlir::ElementType> out_dtypes = {f32_type, f32_type,
+                                                     f32_type};
+  const Dimensions dims = {2, 4};
+  const std::vector<absl::Span<const int64_t>> out_dims = {dims, dims, dims};
+  DispatchOpOptions<kDynamicSize> options{
+      .out_dtypes = out_dtypes,
+      .out_dims_list = out_dims,
+      .op_param_cache_keys = OpParamCacheKeys::Empty(),
+      .donated_indices = Indices{0, 1, 2},
+  };
+
+  TT_ASSERT_OK_AND_ASSIGN(
+      const std::vector<DeviceBufferRef> results,
+      (DispatchOp<kDynamicSize, kDynamicSize>(
+          dummy_builder,
+          std::vector<at::Tensor>{cow_input, borrowing_input, owned_input},
+          std::move(options))));
+  ASSERT_EQ(results.size(), 3);
+  ASSERT_TRUE(results[0].deferred_op() != nullptr);
+  EXPECT_THAT(results[0].deferred_op()->donated_indices(), ElementsAre(2));
+
+  // AutoDonateInPlaceBuffers must also refuse to donate a borrowing storage
+  // aliasing a live lazy clone.
+  const std::array<mlir::ElementType, 1> single_dtype = {f32_type};
+  const std::array<absl::Span<const int64_t>, 1> single_dims = {dims};
+  Indices auto_donated;
+  std::vector<uint8_t> output_donated = {0};
+  EXPECT_FALSE(internal::AutoDonateInPlaceBuffers(
+      {borrowing_input}, single_dtype, single_dims, {borrowing_input},
+      OpSplitMode::kNone, auto_donated, output_donated));
+  EXPECT_THAT(auto_donated, IsEmpty());
+  EXPECT_THAT(output_donated, ElementsAre(0));
 }
 
 TEST(AssignBufferToOutput, ErrorOnUndefinedOutput) {

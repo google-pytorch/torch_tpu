@@ -56,7 +56,7 @@ namespace {
 // e.g. the SparseCore layout of an embedding table.
 std::optional<xla::Layout> GetNonDefaultLayout(const at::Tensor& tensor) {
   const absl::StatusOr<std::optional<DeviceBufferRef>> existing_buffer =
-      GetBufferWithoutCreatingView(tensor);
+      PeekBufferWithoutCreatingView(tensor);
   if (!existing_buffer.ok() || !existing_buffer->has_value()) {
     return std::nullopt;
   }

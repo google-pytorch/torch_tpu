@@ -17,8 +17,12 @@
 #ifndef TORCH_TPU_CSRC_EAGER_STORAGE_SLOT_H_
 #define TORCH_TPU_CSRC_EAGER_STORAGE_SLOT_H_
 
+#include <utility>
+
 #include "c10/core/Allocator.h"
 #include "c10/core/Storage.h"
+#include "c10/core/StorageImpl.h"
+#include "csrc/common/macro_utils.h"
 #include "csrc/eager/device_buffer.h"
 
 // Package-private helpers for the `DeviceBufferRef*` slot stored inside a TPU
@@ -48,6 +52,23 @@ void DeleteDeviceBufferRef(void* ctx_ptr);
 // previous buffer so callers can drop it after releasing any mutex.
 DeviceBufferRef ReplaceSlotBuffer(DeviceBufferRef& slot,
                                   DeviceBufferRef new_ref);
+
+// Replaces `storage`'s `DataPtr` without invoking `maybe_materialize()`, and
+// clears any stale materializer on PyTorch < 2.16 where `set_data_ptr_noswap()`
+// does not clear `materialize_fn_`. Uses a dependent `StorageImplT*` pointer so
+// builds against PyTorch 2.11 releases lacking `clear_materializer()` do not
+// fail semantic checking in the discarded `if constexpr` branch.
+template <typename StorageImplT = c10::StorageImpl>
+void SetDataPtrNoSwapClearingMaterializer(const c10::Storage& storage,
+                                          c10::DataPtr new_data_ptr) {
+  storage.set_data_ptr_noswap(std::move(new_data_ptr));
+#if !TT_TORCH_VERSION_GE(2, 16)
+  if constexpr (requires(StorageImplT& impl) { impl.clear_materializer(); }) {
+    StorageImplT* const impl = storage.unsafeGetStorageImpl();
+    impl->clear_materializer();
+  }
+#endif
+}
 
 }  // namespace torch_tpu::internal
 

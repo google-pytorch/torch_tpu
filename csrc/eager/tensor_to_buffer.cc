@@ -48,6 +48,8 @@
 #include "c10/core/StorageImpl.h"
 #include "c10/core/Stream.h"
 #include "c10/core/TensorImpl.h"
+#include "c10/core/impl/COW.h"
+#include "c10/core/impl/COWDeleter.h"
 #include "c10/core/impl/DeviceGuardImplInterface.h"
 #include "c10/core/impl/VirtualGuardImpl.h"
 #include "c10/util/Optional.h"
@@ -58,11 +60,20 @@
 #include "csrc/common/dtype.h"
 #include "csrc/common/error_utils.h"
 #include "csrc/common/layout_utils.h"
+#include "csrc/common/macro_utils.h"
 #include "csrc/common/to_string.h"
+#include "torch/headeronly/core/DeviceType.h"
+#include "torch/headeronly/core/Layout.h"
+#include "torch/headeronly/core/MemoryFormat.h"
+#include "torch/headeronly/core/ScalarType.h"
+#if !TT_TORCH_VERSION_GE(2, 16)
+#include <variant>
+#endif
 #include "csrc/common/utils.h"
 #include "csrc/common/warnings.h"
 #include "csrc/eager/device_buffer.h"
 #include "csrc/eager/device_buffer_utils.h"
+#include "csrc/eager/graph_capture_state.h"
 #include "csrc/eager/graph_capture_storage.h"
 #include "csrc/eager/host_allocator.h"
 #include "csrc/eager/materialize.h"
@@ -72,13 +83,76 @@
 #include "csrc/ops/python_context.h"
 #include "csrc/pjrt/pjrt_state.h"
 #include "stablehlo/integrations/cpp/builder/AttrTypeBuilderUtil.h"
-#include "torch/headeronly/core/Layout.h"
-#include "torch/headeronly/core/MemoryFormat.h"
-#include "torch/headeronly/core/ScalarType.h"
 #include "tsl/profiler/lib/traceme.h"
 
 namespace torch_tpu {
 namespace {
+
+// Overwrites `storage`'s buffer outside graph capture. For a unique
+// copy-on-write storage, unwraps the COW wrapper in place without cloning so
+// `storage.data_ptr().get()` is preserved. For a shared copy-on-write storage,
+// replaces the COW `DataPtr` directly with a fresh owning `DataPtr`, avoiding a
+// throwaway `FillUninitialized` buffer allocation that could prematurely
+// execute the stream mid-dispatch in `kDeferNever` modes.
+absl::Status OverwriteNonCapturedStorageSlot(const c10::Storage& storage,
+                                             DeviceBufferRef buffer_ref) {
+  if (ABSL_PREDICT_FALSE(c10::impl::cow::is_cow_data_ptr(storage.data_ptr()))) {
+    TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=Requires C++ construction of an
+                   // allocator-less PrivateUse1 COW storage.
+        storage.allocator() == GetTpuAllocator(), error::kFailedPrecondition)
+        << "cannot materialize a copy-on-write TPU storage without "
+           "TpuAllocator";
+#if TT_TORCH_VERSION_GE(2, 16)
+    const auto* const cow_ref =
+        storage.data_ptr().cast_context<c10::impl::cow::COWReference>(
+            c10::impl::cow::cow_deleter);
+    if (cow_ref != nullptr && cow_ref->ctx != nullptr &&
+        cow_ref->ctx->is_unique()) {
+      // Unwraps the unique COW reference in place: `materialize_cow()` takes
+      // back the original slot without cloning, preserving `data_ptr().get()`.
+      storage.mutable_data_ptr();
+    } else {
+      storage.set_data_ptr_noswap(
+          MakeDataPtr(std::move(buffer_ref), storage.device().index()));
+      return absl::OkStatus();
+    }
+#else
+    // PyTorch < 2.16 stores `COWDeleterContext*` directly as the `DataPtr`
+    // context (before `COWReference` and `is_unique()` were added).
+    auto* const cow_ctx =
+        storage.data_ptr().cast_context<c10::impl::cow::COWDeleterContext>(
+            c10::impl::cow::cow_deleter);
+    const c10::Device device = storage.device();
+    if (cow_ctx != nullptr) {
+      auto result = cow_ctx->decrement_refcount();
+      // The refcount was already decremented above, so release the old context
+      // before replacing `data_ptr_` so `cow_deleter` does not run twice.
+      storage.unsafeGetStorageImpl()
+          ->_mutable_data_ptr_no_checks()
+          .release_context();
+      if (auto* last_ref =
+              std::get_if<c10::impl::cow::COWDeleterContext::LastReference>(
+                  &result)) {
+        const c10::DeleterFnPtr deleter = last_ref->get_deleter();
+        void* const raw_ptr = last_ref->release();
+        internal::SetDataPtrNoSwapClearingMaterializer(
+            storage, c10::DataPtr(raw_ptr, raw_ptr, deleter, device));
+      } else {
+        internal::SetDataPtrNoSwapClearingMaterializer(
+            storage, MakeDataPtr(std::move(buffer_ref), device.index()));
+        return absl::OkStatus();
+      }
+    } else {
+      internal::SetDataPtrNoSwapClearingMaterializer(
+          storage, MakeDataPtr(std::move(buffer_ref), device.index()));
+      return absl::OkStatus();
+    }
+#endif
+  }
+  internal::ReplaceSlotBuffer(internal::GetStorageSlot(storage),
+                              std::move(buffer_ref));
+  return absl::OkStatus();
+}
 
 // Overwrites the referent of the storage's data_ptr to be the new buffer_ref.
 //
@@ -91,14 +165,46 @@ namespace {
 // be reflected in the owning DataPtr and other borrowing DataPtrs as well;
 // this means that the address of the data_ must be unchanged, but needs to be
 // replaced with the SharedDeviceBufferList and list index of the new
-// buffer_ref so that it references the updated data.
+// buffer_ref so that it references the updated data. The one exception is
+// materializing a shared copy-on-write storage outside capture, which installs
+// a fresh owning slot so lazy clones keep observing the original buffer.
 absl::Status OverwriteDataPtr(const c10::Storage& storage,
                               DeviceBufferRef buffer_ref) {
   if (ABSL_PREDICT_FALSE(internal::IsGraphCaptureStorageTrackingActive())) {
-    return internal::WriteCapturedStorageSlot(storage, std::move(buffer_ref));
+    TT_ASSIGN_OR_RETURN(
+        std::optional<DeviceBufferRef> unconsumed,
+        internal::TryWriteCapturedStorage(storage, std::move(buffer_ref)));
+    if (!unconsumed.has_value()) {
+      return absl::OkStatus();
+    }
+    buffer_ref = std::move(*unconsumed);
   }
-  internal::ReplaceSlotBuffer(internal::GetStorageSlot(storage),
-                              std::move(buffer_ref));
+  return OverwriteNonCapturedStorageSlot(storage, std::move(buffer_ref));
+}
+
+absl::Status NullDataPtrFakeTensorError() {
+  return TT_ERROR(  // ERROR_COV_INFEASIBLE=FakeTensor __torch_dispatch__
+                    // intercepts ops before reaching C++
+             error::kPythonNotImplementedError)
+         << "tensor is on the custom PrivateUse1 device. But its storage "
+            "data_ptr is null. This is usually caused by FakeTensor being "
+            "run on TPU ops. And it is not supported";
+}
+
+absl::Status ValidateTpuStorage(const c10::Storage& storage) {
+  TT_RET_CHECK(storage.device_type() == GetPrivateUse1DeviceType(),
+               error::kInvalidArgument)
+      << "expected storage to be on " << GetPrivateUse1DeviceDebugName()
+      << ", got " << storage.device();
+
+  if (ABSL_PREDICT_FALSE(!storage.data_ptr())) {
+    return NullDataPtrFakeTensorError();
+  }
+
+  ABSL_CHECK(storage.allocator() == nullptr ||  // CRASH_OK
+             storage.allocator() == GetTpuAllocator())
+      << "Owning tensor storage must be allocated by TpuAllocator. This is a "
+         "TorchTPU bug.";
   return absl::OkStatus();
 }
 
@@ -113,27 +219,28 @@ absl::Status ValidateTpuTensorStorage(const at::Tensor& tensor) {
       << "expected tensor to be on " << GetPrivateUse1DeviceDebugName()
       << ", got " << tensor.device();
 
-  TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=FakeTensor __torch_dispatch__
-                 // intercepts ops before reaching C++
-      tensor.storage().data_ptr(), error::kPythonNotImplementedError)
-      << "tensor is on the custom PrivateUse1 device. But its storage data_ptr "
-         "is null. This is usually caused by FakeTensor being run on TPU ops. "
-         "And it is not supported";
+  const c10::Storage& storage = tensor.storage();
+  if (ABSL_PREDICT_FALSE(!storage.data_ptr() &&
+                         storage.device_type() == c10::DeviceType::Meta)) {
+    return NullDataPtrFakeTensorError();
+  }
 
-  ABSL_CHECK(tensor.storage().allocator() == nullptr ||  // CRASH_OK
-             tensor.storage().allocator() == GetTpuAllocator())
-      << "Owning tensor storage must be allocated by TpuAllocator. This is a "
-         "TorchTPU bug.";
-  return absl::OkStatus();
+  return ValidateTpuStorage(storage);
 }
 
 absl::StatusOr<std::optional<DeviceBufferRef>> GetBufferImpl(
-    const at::Tensor& tensor, std::optional<DonateBase> donate_base) {
+    const at::Tensor& tensor, std::optional<DonateBase> donate_base,
+    const internal::CaptureReadMode read_mode) {
+  ABSL_DCHECK(read_mode == internal::CaptureReadMode::kTrackCapture ||
+              !donate_base.has_value());
   TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=checked by dispatcher/caller before
                  // GetBufferImpl
       tensor.defined(), error::kInvalidArgument)
       << "tensor is undefined";
-  TT_ASSIGN_OR_RETURN(DeviceBufferRef base_buffer_ref, GetBaseBuffer(tensor));
+  TT_ASSIGN_OR_RETURN(DeviceBufferRef base_buffer_ref,
+                      read_mode == internal::CaptureReadMode::kPeek
+                          ? PeekBaseBuffer(tensor)
+                          : GetBaseBuffer(tensor));
   TT_ASSIGN_OR_RETURN(const TpuLayout tpu_layout, ResolveTpuLayout(tensor));
 
   if (!tensor.is_conj() && tensor.is_contiguous() &&
@@ -152,7 +259,26 @@ absl::StatusOr<std::optional<DeviceBufferRef>> GetBufferImpl(
                                    tensor.is_conj(), *donate_base);
 }
 
+absl::StatusOr<DeviceBufferRef> ReadStorageSlot(
+    const c10::Storage& storage, const internal::CaptureReadMode read_mode) {
+  if (ABSL_PREDICT_FALSE(internal::IsGraphCaptureStorageTrackingActive())) {
+    return internal::ReadCapturedStorageSlot(storage, read_mode);
+  }
+  return internal::GetStorageSlot(storage);
+}
+
 }  // namespace
+
+absl::Status ReplaceStorageDataPtr(const c10::Storage& storage,
+                                   c10::DataPtr new_data_ptr) {
+  if (ABSL_PREDICT_FALSE(internal::IsGraphCaptureStorageTrackingActive())) {
+    return internal::ReplaceCapturedStorageDataPtr(storage,
+                                                   std::move(new_data_ptr));
+  }
+  internal::SetDataPtrNoSwapClearingMaterializer(storage,
+                                                 std::move(new_data_ptr));
+  return absl::OkStatus();
+}
 
 absl::Status AssignBufferToAtTensor(DeviceBufferRef result_buf,
                                     const at::Tensor& tensor,
@@ -258,10 +384,12 @@ absl::Status AssignBufferToAtTensor(DeviceBufferRef result_buf,
     //  - Autodonation is enabled, and
     //  - The write is not a full overwrite of the base buffer, and
     //  - The base buffer doesn't need expansion to hold non-boolean data, and
+    //  - The storage holds an owning non-COW TPU DataPtr, and
     //  - We're overwriting the last live data pointer of the base buffer.
-    const bool auto_donate = enable_autodonation && !full_overwrite &&
-                             !write_bytes_to_bool &&
-                             base_buffer_ref.live_data_ptrs() <= 1;
+    const bool auto_donate =
+        enable_autodonation && !full_overwrite && !write_bytes_to_bool &&
+        internal::IsOwningTpuDataPtr(tensor.storage().data_ptr()) &&
+        base_buffer_ref.live_data_ptrs() <= 1;
 
     TT_ASSIGN_OR_RETURN(DeviceBufferRef new_base_buffer_ref,
                         CreateInverseViewDeviceBufferRef(
@@ -345,29 +473,36 @@ absl::Status AssignBufferAsStorageBase(DeviceBufferRef new_base,
 
 absl::StatusOr<DeviceBufferRef> GetBaseBuffer(const at::Tensor& tensor) {
   TT_RETURN_IF_ERROR(ValidateTpuTensorStorage(tensor));
-  return GetBaseBuffer(tensor.storage());
+  return ReadStorageSlot(tensor.storage(),
+                         internal::CaptureReadMode::kTrackCapture);
 }
 
 absl::StatusOr<DeviceBufferRef> GetBaseBuffer(const c10::Storage& storage) {
-  // The DeviceBufferRef in the c10::StorageImpl represents the "contiguous
-  // base" buffer--this is the shape of the original tensor that was used to
-  // construct the tensor, and represents all of the data available to all
-  // views that share the same Storage.
-  if (ABSL_PREDICT_FALSE(internal::IsGraphCaptureStorageTrackingActive())) {
-    return internal::ReadCapturedStorageSlot(storage);
-  }
-  return internal::GetStorageSlot(storage);
+  TT_RETURN_IF_ERROR(ValidateTpuStorage(storage));
+  return ReadStorageSlot(storage, internal::CaptureReadMode::kTrackCapture);
 }
 
-absl::StatusOr<std::optional<DeviceBufferRef>> GetBufferWithoutCreatingView(
+absl::StatusOr<DeviceBufferRef> PeekBaseBuffer(const at::Tensor& tensor) {
+  TT_RETURN_IF_ERROR(ValidateTpuTensorStorage(tensor));
+  return ReadStorageSlot(tensor.storage(), internal::CaptureReadMode::kPeek);
+}
+
+absl::StatusOr<DeviceBufferRef> PeekBaseBuffer(const c10::Storage& storage) {
+  TT_RETURN_IF_ERROR(ValidateTpuStorage(storage));
+  return ReadStorageSlot(storage, internal::CaptureReadMode::kPeek);
+}
+
+absl::StatusOr<std::optional<DeviceBufferRef>> PeekBufferWithoutCreatingView(
     const at::Tensor& tensor) {
-  return GetBufferImpl(tensor, /*donate_base=*/std::nullopt);
+  return GetBufferImpl(tensor, /*donate_base=*/std::nullopt,
+                       internal::CaptureReadMode::kPeek);
 }
 
 absl::StatusOr<DeviceBufferRef> GetBuffer(const at::Tensor& tensor,
                                           DonateBase donate_base) {
   TT_ASSIGN_OR_RETURN(std::optional<DeviceBufferRef> buffer,
-                      GetBufferImpl(tensor, donate_base));
+                      GetBufferImpl(tensor, donate_base,
+                                    internal::CaptureReadMode::kTrackCapture));
   return std::move(*buffer);
 }
 
@@ -474,6 +609,11 @@ class TpuAllocator final : public c10::DeviceAllocator {
   c10::DataPtr allocate(size_t nbytes) override {
     ScopedPythonContextCapturer _(OpName::kTorchTpuStorageAllocate);
     return TranslateTtErrorToC10Error([nbytes]() -> c10::DataPtr {
+      // Graph capture tracks the storages created by MakeStorage. A storage
+      // allocated directly via TpuAllocator would be mistaken for one that
+      // existed before capture.
+      TT_CHECK_THROW(!IsGraphCaptureActive(), error::kFailedPrecondition)
+          << "cannot allocate an untyped storage while capturing a graph";
       // Propagate the initialization error (e.g. VFIO collision) instead of a
       // generic one.
       TT_THROW_IF_ERROR(PjrtBackend::GetInstance().EnsureInitialized());
@@ -501,9 +641,16 @@ class TpuAllocator final : public c10::DeviceAllocator {
     });
   }
 
+  // Performs an O(1) shallow copy of the immutable `DeviceBufferRef` slot from
+  // `src` to `dest` (used by PyTorch's copy-on-write storage materialization).
   void copy_data(void* dest, const void* src,
-                 std::size_t count) const override {
-    TranslateTtErrorToC10Error(&TpuAllocator::CopyDataImpl);
+                 std::size_t /*count*/) const override {
+    TranslateTtErrorToC10Error([dest, src]() { CopySlotData(dest, src); });
+  }
+
+  bool is_simple_data_ptr(const c10::DataPtr& data_ptr) const override {
+    return data_ptr.get() == data_ptr.get_context() &&
+           internal::IsOwningTpuDataPtr(data_ptr);
   }
 
   c10::DeleterFnPtr raw_deleter() const override {
@@ -602,14 +749,22 @@ class TpuAllocator final : public c10::DeviceAllocator {
   }
 
  private:
-  // Implements `copy_data()`, which TorchTPU never uses. Throws `TtError`,
-  // which `copy_data()` translates to `c10::Error`.
-  static void CopyDataImpl() {
-    TT_CHECK_THROW(  // ERROR_COV_INFEASIBLE=unreachable; TorchTPU overrides
-                     // copy_from instead of using Allocator::copy_data
-        false, error::kPythonNotImplementedError)
-        << "TpuAllocator::copy_data is not implemented and should not be "
-           "called directly for this conceptual allocator type.";
+  static void CopySlotData(void* const dest, const void* const src) {
+    ABSL_CHECK_NE(dest, nullptr)  // CRASH_OK=PyTorch allocator contract.
+        << "Destination DataPtr is null. This is a TorchTPU bug.";
+    ABSL_CHECK_NE(src, nullptr)  // CRASH_OK=PyTorch allocator contract.
+        << "Source DataPtr is null. This is a TorchTPU bug.";
+    auto* const dest_slot = static_cast<DeviceBufferRef*>(dest);
+    const auto* const src_slot = static_cast<const DeviceBufferRef*>(src);
+    TT_CHECK_THROW(  // ERROR_COV_INFEASIBLE=Requires cross-device COW
+                     // materialization without a DeviceGuard.
+        dest_slot->device_index() == src_slot->device_index(),
+        error::kInvalidArgument)
+        << "cannot materialize copy-on-write storage across different TPU "
+           "devices (source device "
+        << static_cast<int>(src_slot->device_index()) << ", destination device "
+        << static_cast<int>(dest_slot->device_index()) << ")";
+    internal::ReplaceSlotBuffer(*dest_slot, *src_slot);
   }
 
   static void ValidateDevice(c10::DeviceIndex device) {
@@ -644,6 +799,9 @@ GetFreeAndTotalMemory(const tsl::AllocatorStats& stats) {
 
 c10::DataPtr MakeDataPtr(DeviceBufferRef buffer_ref,
                          const c10::DeviceIndex device_idx) {
+  if (ABSL_PREDICT_FALSE(internal::IsGraphCaptureStorageTrackingActive())) {
+    TT_THROW_IF_ERROR(internal::ValidateMakeCapturedDataPtr(device_idx));
+  }
   internal::AddDataPtrAlias(buffer_ref);
   auto* absl_nonnull const raw_ref_ptr =
       new DeviceBufferRef(std::move(buffer_ref));
@@ -755,11 +913,13 @@ absl::StatusOr<at::Tensor> MakeEmptyTensor(
 
 void AssignBufferToStorage(DeviceBufferRef buffer,
                            const c10::Storage& storage) {
+  ABSL_DCHECK(!IsGraphCaptureActive());
   ABSL_DCHECK(!internal::IsGraphCaptureStorageTrackingActive());
   ABSL_DCHECK_EQ(PhysicalByteSize(buffer),
                  PhysicalByteSize(internal::GetStorageSlot(storage)));
   ABSL_DCHECK_EQ(buffer.device_index(), storage.device().index());
-  TT_THROW_IF_ERROR(OverwriteDataPtr(storage, std::move(buffer)));
+  TT_THROW_IF_ERROR(
+      OverwriteNonCapturedStorageSlot(storage, std::move(buffer)));
 }
 
 }  // namespace torch_tpu

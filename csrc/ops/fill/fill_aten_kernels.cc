@@ -55,7 +55,7 @@ bool HasBoundedDynamicShape(const at::Tensor& tensor) {
     return false;
   }
   const absl::StatusOr<std::optional<DeviceBufferRef>> buf =
-      GetBufferWithoutCreatingView(tensor);
+      PeekBufferWithoutCreatingView(tensor);
   if (!buf.ok() || !buf->has_value()) {
     return false;
   }

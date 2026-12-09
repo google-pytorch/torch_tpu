@@ -19,11 +19,14 @@
 
 #include <atomic>
 #include <cstdint>
+#include <optional>
 #include <vector>
 
 #include "absl/container/flat_hash_map.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
+#include "c10/core/Allocator.h"
+#include "c10/core/Device.h"
 #include "c10/core/Storage.h"
 #include "csrc/eager/current_stream.h"
 #include "csrc/eager/device_buffer.h"
@@ -74,14 +77,17 @@ struct CapturedGraphStorages {
 // of baking in its current value, and anything that awaits the placeholder
 // fails immediately rather than hanging. The first storage accessed through
 // each slot, and every storage created during capture, is kept alive until
-// tracking ends.
+// tracking ends. Tracked reads, writes, `MakeDataPtr` allocations, and
+// `ReplaceStorageDataPtr` replacements fail if the current stream or target
+// device does not match `capture_stream`. Reading, writing, or replacing a
+// copy-on-write storage, or replacing a storage that existed before capture,
+// also fails.
 //
 // Preconditions:
-// - Tracking is process-wide: no other thread may create, read, or write TPU
-//   tensors while a capture is in progress.
-// - Pre-existing storages accessed during capture must belong to
-//   `capture_stream.device_index` and must not be resized (`set_data_ptr`)
-//   during capture (enforced by downstream capture guards).
+// - Tracking is process-wide: no other thread may concurrently create, read,
+//   or write TPU tensors while a capture is in progress (PyTorch's autograd
+//   device worker thread runs backward ops serially on the capture stream while
+//   the capturing thread waits).
 // - Non-owning (borrowing) `c10::DataPtr` slots are rejected during capture so
 //   tracked storages cannot outlive their owning `DeviceBufferRef*` slot.
 void BeginGraphCaptureStorageTracking(DeviceStreamId capture_stream,
@@ -106,7 +112,24 @@ enum class StorageClearMode { kNormal, kAborted };
 absl::Status ClearCapturedDeferredStorages(
     const CapturedGraphStorages& captured, StorageClearMode mode);
 
+// Returns an error if a graph capture is active in the process and `storage`
+// existed before it began: capture cannot restore the original size of such a
+// storage when it ends.
+absl::Status ValidateStorageResizableDuringGraphCapture(
+    const c10::Storage& storage);
+
 namespace internal {
+
+// Controls how `ReadCapturedStorageSlot` interacts with an active graph
+// capture.
+enum class CaptureReadMode {
+  // Validates capture invariants (stream, non-COW, owning slot) and replaces
+  // pre-existing storages with a capture placeholder on first read.
+  kTrackCapture,
+  // Reads the storage's current `DeviceBufferRef` without validating capture
+  // state or installing a placeholder (for metadata inspection and tests).
+  kPeek,
+};
 
 // Fast-path flag so non-capturing tensor accesses avoid taking a mutex.
 extern std::atomic<bool> g_capture_storage_tracking_active;
@@ -117,9 +140,12 @@ extern std::atomic<bool> g_capture_storage_tracking_active;
 
 // Hooks invoked by `tensor_to_buffer` while capture storage tracking is active.
 absl::StatusOr<DeviceBufferRef> ReadCapturedStorageSlot(
-    const c10::Storage& storage);
-absl::Status WriteCapturedStorageSlot(const c10::Storage& storage,
-                                      DeviceBufferRef buffer_ref);
+    const c10::Storage& storage, CaptureReadMode read_mode);
+absl::StatusOr<std::optional<DeviceBufferRef>> TryWriteCapturedStorage(
+    const c10::Storage& storage, DeviceBufferRef buffer_ref);
+absl::Status ValidateMakeCapturedDataPtr(c10::DeviceIndex device_idx);
+absl::Status ReplaceCapturedStorageDataPtr(const c10::Storage& storage,
+                                           c10::DataPtr new_data_ptr);
 void RecordCreatedCapturedStorage(const c10::Storage& storage);
 
 // Restores pre-existing storages and clears any active capture storage tracking

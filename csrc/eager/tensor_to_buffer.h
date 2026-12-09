@@ -76,6 +76,10 @@ namespace torch_tpu {
 
 // Creates a c10::DataPtr to hold the given DeviceBufferRef on the given
 // PrivateUse1 device index.
+//
+// Throws if a graph capture is active in the process and either the current
+// stream or `device_idx` does not match the capture stream (see
+// BeginGraphCaptureStorageTracking()).
 [[nodiscard]] c10::DataPtr MakeDataPtr(DeviceBufferRef buffer_ref,
                                        c10::DeviceIndex device_idx);
 
@@ -93,15 +97,25 @@ namespace torch_tpu {
 absl::StatusOr<DeviceBufferRef> GetBaseBuffer(const at::Tensor& tensor);
 absl::StatusOr<DeviceBufferRef> GetBaseBuffer(const c10::Storage& storage);
 
+// Like GetBaseBuffer(), except that it reads the storage's current
+// DeviceBufferRef while skipping all graph-capture read checks (capture-stream
+// validation, copy-on-write storage rejection, and placeholder installation).
+absl::StatusOr<DeviceBufferRef> PeekBaseBuffer(const at::Tensor& tensor);
+absl::StatusOr<DeviceBufferRef> PeekBaseBuffer(const c10::Storage& storage);
+
 // Returns the tensor's existing base DeviceBufferRef if `tensor` directly
 // matches its storage's base buffer (non-conjugated, contiguous, zero storage
 // offset, with the same dimensions and element type as the base buffer).
 //
-// Unlike GetBuffer(), this never synthesizes a deferred view op: if `tensor`
+// Unlike GetBuffer(), this never synthesizes a deferred view op (if `tensor`
 // is a view that does not directly match its base buffer, returns
-// `std::nullopt`. Returns an error status for undefined tensors, non-TPU
-// tensors, or tensors with a null storage data_ptr (e.g., FakeTensor).
-absl::StatusOr<std::optional<DeviceBufferRef>> GetBufferWithoutCreatingView(
+// `std::nullopt`) and, like PeekBaseBuffer(), skips all graph-capture read
+// checks (capture-stream validation, copy-on-write storage rejection, and
+// placeholder installation). Intended for metadata inspection (e.g., layout or
+// dynamism queries), not op inputs. Returns an error status for undefined
+// tensors, non-TPU tensors, or tensors with a null storage data_ptr (e.g.,
+// FakeTensor).
+absl::StatusOr<std::optional<DeviceBufferRef>> PeekBufferWithoutCreatingView(
     const at::Tensor& tensor);
 
 // Extracts the DeviceBufferRef from the given ATen tensor.
@@ -209,9 +223,21 @@ bool IsFullStorageReinterpretView(const at::Tensor& tensor,
 absl::Status AssignBufferAsStorageBase(DeviceBufferRef new_base,
                                        const at::Tensor& tensor);
 
+// Replaces `storage`'s DataPtr with `new_data_ptr`, updating active graph
+// capture created-slot tracking while a graph capture is active in the process.
+// Returns an error during an active capture if `storage` existed before capture
+// began, if the current stream or `storage`'s device does not match the
+// capture stream, if either `storage` or `new_data_ptr` is a copy-on-write
+// storage, or if a non-null `new_data_ptr` is not an owning TPU DataPtr on
+// `storage.device()`.
+absl::Status ReplaceStorageDataPtr(const c10::Storage& storage,
+                                   c10::DataPtr new_data_ptr);
+
 // Replaces the base DeviceBufferRef of `storage` with `buffer`, without moving
 // any data. Callers must ensure `buffer` matches the physical byte size and
-// device index of `storage`.
+// device index of `storage`, and must only call this outside graph capture.
+// Throws `TtError` if `storage` is a copy-on-write storage without
+// `TpuAllocator`.
 void AssignBufferToStorage(DeviceBufferRef buffer, const c10::Storage& storage);
 
 // Returns the C10 allocator singleton for TPU.

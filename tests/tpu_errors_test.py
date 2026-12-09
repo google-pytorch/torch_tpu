@@ -8801,6 +8801,118 @@ class TpuGraphErrorsTest(et.TpuOnlyErrorTestBase):
       finally:
         g_compiled.reset()
 
+  @et.why_tpu_only("CUDA does not implement torch.accelerator.Graph.")
+  def test_non_invalidating_and_cow_errors_during_capture(self):
+    device = self._device()
+    stream = torch.Stream(device=device)
+    other_stream = torch.Stream(device=device)
+    x = torch.ones(2, device=device)
+
+    cow_base = torch.tensor([1.0, 2.0], device=device)
+    lazy = torch._lazy_clone(cow_base)
+
+    g = torch.accelerator.Graph()
+    with stream, g:
+      with et.assert_raises_message(
+          NotImplementedError,
+          tpu="""add(): cannot read a copy-on-write tensor storage while capturing a graph""",
+      ):
+        _ = lazy + 1.0
+
+      with et.assert_raises_message(
+          NotImplementedError,
+          tpu="""fill_(): cannot write to a copy-on-write tensor storage while capturing a graph""",
+      ):
+        lazy.fill_(3.0)
+
+      with et.assert_raises_message(
+          RuntimeError,
+          tpu="""storage(): cannot allocate an untyped storage while capturing a graph""",
+      ):
+        torch.UntypedStorage(16, device=device)
+
+      with et.assert_raises_message(
+          RuntimeError,
+          tpu="""resize_(): cannot resize a tensor storage created before graph capture while capturing a graph""",
+      ):
+        x.resize_(4)
+
+      with et.assert_raises_message(
+          RuntimeError,
+          tpu="""untyped_storage_resize_(): cannot resize a tensor storage created before graph capture while capturing a graph""",
+      ):
+        x.untyped_storage().resize_(16)
+
+      y = x + 1.0
+      with other_stream:
+        with et.assert_raises_message(
+            NotImplementedError,
+            tpu=f"""empty(): multi-stream graph capture is not yet implemented; capture began on (device {stream.device_index}, stream {stream.stream_id}), but an operation ran on device {other_stream.device_index}, stream {other_stream.stream_id}""",
+        ):
+          _ = x.neg()
+        with et.assert_raises_message(
+            NotImplementedError,
+            tpu=f"""copy_(): multi-stream graph capture is not yet implemented; capture began on (device {stream.device_index}, stream {stream.stream_id}), but an operation ran on device {other_stream.device_index}, stream {other_stream.stream_id}""",
+        ):
+          x.copy_(y)
+
+  @parameterized.named_parameters(
+      ("keep_created", False),
+      ("delete_created", True),
+  )
+  @et.why_tpu_only("CUDA does not implement torch.accelerator.Graph.")
+  def test_lazy_clone_created_tensor_during_capture_error(
+      self, delete_created: bool
+  ):
+    device = self._device()
+    stream = torch.Stream(device=device)
+    x = torch.ones(2, device=device)
+
+    # Lazily cloning a tensor created during capture fails at capture_end() and
+    # poisons both tensors' shared slot (including when the original created
+    # tensor is deleted before capture_end() so only the COW alias remains).
+    g_lazy = torch.accelerator.Graph()
+    with stream:
+      g_lazy.capture_begin()
+      created = x + 1.0
+      cloned = torch._lazy_clone(created)
+      if delete_created:
+        del created
+      with et.assert_raises_message(
+          NotImplementedError,
+          tpu="""cannot capture a graph that lazily clones a tensor""",
+      ):
+        g_lazy.capture_end()
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""cannot use a tensor created during an aborted graph capture""",
+    ):
+      _ = cloned.cpu()
+
+  @et.why_tpu_only("CUDA does not implement torch.accelerator.Graph.")
+  def test_lazy_clone_read_only_input_during_capture_error(self):
+    device = self._device()
+    stream = torch.Stream(device=device)
+
+    # Lazily cloning a read-only pre-existing tensor during capture is also
+    # rejected at capture_end().
+    read_only_input = torch.tensor([1.0, 2.0], device=device)
+    g_lazy_input = torch.accelerator.Graph()
+    with stream:
+      g_lazy_input.capture_begin()
+      _ = read_only_input + 1.0
+      cloned_input = torch._lazy_clone(read_only_input)
+      with et.assert_raises_message(
+          NotImplementedError,
+          tpu="""cannot capture a graph that lazily clones a tensor""",
+      ):
+        g_lazy_input.capture_end()
+    self.assertEqual(read_only_input.cpu().tolist(), [1.0, 2.0])
+    self.assertEqual(cloned_input.cpu().tolist(), [1.0, 2.0])
+    read_only_input.fill_(5.0)
+    self.assertEqual(cloned_input.cpu().tolist(), [1.0, 2.0])
+    del cloned_input
+
 
 if __name__ == "__main__":
   multiprocessing.handle_test_main(absltest.main)

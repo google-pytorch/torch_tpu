@@ -109,7 +109,11 @@ absl::StatusOr<TensorBufferHandle> GetBaseTensorBuffer(
 
 absl::StatusOr<at::Tensor> TensorBufferHandle::ToTensor() const {
   const int dev_idx = impl_->buffer_ref().device_index();
-  return MakeTensor(impl_->buffer_ref(), dev_idx);
+  try {
+    return MakeTensor(impl_->buffer_ref(), dev_idx);
+  } catch (const TtError& e) {
+    return e.status();
+  }
 }
 
 absl::StatusOr<TensorBufferHandle> MakeTensorBuffer(

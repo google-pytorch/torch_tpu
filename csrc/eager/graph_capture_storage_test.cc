@@ -29,12 +29,15 @@
 #include "absl/cleanup/cleanup.h"
 #include "absl/log/absl_check.h"
 #include "absl/status/status.h"
+#include "absl/status/status_matchers.h"
 #include "absl/status/statusor.h"
 #include "absl/types/span.h"
 #include "c10/core/Allocator.h"
+#include "c10/core/Device.h"
 #include "c10/core/Storage.h"
 #include "c10/core/StorageImpl.h"
 #include "c10/core/TensorImpl.h"
+#include "c10/core/impl/COW.h"
 #include "c10/util/UniqueVoidPtr.h"
 #include "c10/util/intrusive_ptr.h"
 #include "csrc/common/cache_key.h"
@@ -59,6 +62,7 @@
 #include "gtest/gtest.h"
 #include "stablehlo/integrations/cpp/builder/AttrTypeBuilderUtil.h"
 #include "stablehlo/integrations/cpp/builder/MlirBuilder.h"
+#include "torch/headeronly/core/DeviceType.h"
 #include "xla/future.h"
 #include "xla/pjrt/pjrt_client.h"
 #include "xla/shape.h"
@@ -136,9 +140,9 @@ TEST(GraphCaptureStorageTest,
       absl::MakeCleanup([prev_mode]() { SetEagerMode(prev_mode); });
   constexpr auto f32_type = mlir::ElementType::F32;
 
-  // Leave the default stream current so asserting
-  // `placeholder.stream_id() == capture_stream.stream_id` proves placeholders
-  // are created on `capture_stream` rather than the current/original stream.
+  // Start on the default stream so pre-existing buffers are created there and
+  // the off-stream read rejection below is verified before switching to
+  // `capture_stream`.
   const DeviceStreamId capture_stream{
       .device_index = 0, .stream_id = NextStreamId(/*device_index=*/0)};
 
@@ -184,6 +188,17 @@ TEST(GraphCaptureStorageTest,
     EndActiveGraphCapture();
   };
 
+  // Reading on a stream other than `capture_stream` fails without installing
+  // a placeholder.
+  EXPECT_THAT(GetBuffer(read_only).status(),
+              absl_testing::StatusIs(error::kPythonNotImplementedError));
+
+  const StreamId prev_stream = ExchangeCurrentStreamId(
+      capture_stream.device_index, capture_stream.stream_id);
+  const absl::Cleanup restore_stream = [capture_stream, prev_stream] {
+    ExchangeCurrentStreamId(capture_stream.device_index, prev_stream);
+  };
+
   // First read installs an error-marked static-shape placeholder on
   // `capture_stream`; reading again returns the same placeholder without
   // installing another or marking a write.
@@ -227,17 +242,9 @@ TEST(GraphCaptureStorageTest,
 
   // A partial-view write to an unread pre-existing storage takes the
   // non-contiguous branch: it reads the base (installing a placeholder) and
-  // records the inverse-view result as the final write. Switch to
-  // `capture_stream` so the inverse-view op runs on the capture stream.
-  {
-    const StreamId prev_stream = ExchangeCurrentStreamId(
-        capture_stream.device_index, capture_stream.stream_id);
-    const absl::Cleanup restore_stream = [capture_stream, prev_stream] {
-      ExchangeCurrentStreamId(capture_stream.device_index, prev_stream);
-    };
-    ASSERT_EQ(AssignBufferToAtTensor(partial_write_buf, partial_view),
-              absl::OkStatus());
-  }
+  // records the inverse-view result as the final write.
+  ASSERT_THAT(AssignBufferToAtTensor(partial_write_buf, partial_view),
+              absl_testing::IsOk());
   TT_ASSERT_OK_AND_ASSIGN(const DeviceBufferRef partial_final_buf,
                           GetBaseBuffer(partial_write.storage()));
 
@@ -815,6 +822,212 @@ TEST(GraphCaptureStorageTest, ClearCapturedDeferredStoragesAbortedSetsErrors) {
     EXPECT_THAT(status.message(),
                 testing::Not(testing::HasSubstr("storage()")));
   }
+}
+
+TEST(GraphCaptureStorageTest,
+     ValidateCaptureStreamRejectsMismatchedOrOobDevice) {
+  ScopedPythonContextCapturer capturer(OpName::kAdd);
+  const EagerMode prev_mode = GetEagerMode();
+  SetEagerMode(EagerMode::kInternalDeferAll);
+  const auto cleanup_mode =
+      absl::MakeCleanup([prev_mode]() { SetEagerMode(prev_mode); });
+
+  TT_ASSERT_OK_AND_ASSIGN(
+      const DeviceBufferRef buf,
+      CreateEmptyDeviceBufferRef({4}, mlir::ElementType::F32));
+
+  const uint64_t capture_id = BeginTestGraphCapture(GetCurrentDeviceStreamId());
+  absl::Cleanup end_tracking = [capture_id] {
+    EndGraphCaptureStorageTracking(capture_id);
+    EndActiveGraphCapture();
+  };
+
+  for (const c10::DeviceIndex bad_device :
+       {c10::DeviceIndex{1}, c10::DeviceIndex{-1},
+        static_cast<c10::DeviceIndex>(kMaxDevices)}) {
+    try {
+      [[maybe_unused]] c10::DataPtr ptr = MakeDataPtr(buf, bad_device);
+      FAIL() << "Expected MakeDataPtr to fail for device "
+             << static_cast<int>(bad_device);
+    } catch (const TtError& e) {
+      EXPECT_THAT(e.status(),
+                  absl_testing::StatusIs(error::kPythonNotImplementedError));
+    }
+  }
+}
+
+TEST(GraphCaptureStorageTest,
+     ReplaceStorageDataPtrValidatesCaptureOwnershipAndStream) {
+  using absl_testing::IsOk;
+  using absl_testing::IsOkAndHolds;
+  using absl_testing::StatusIs;
+
+  ScopedPythonContextCapturer capturer(OpName::kAdd);
+  const EagerMode prev_mode = GetEagerMode();
+  SetEagerMode(EagerMode::kInternalDeferAll);
+  const auto cleanup_mode =
+      absl::MakeCleanup([prev_mode]() { SetEagerMode(prev_mode); });
+  constexpr auto f32_type = mlir::ElementType::F32;
+
+  TT_ASSERT_OK_AND_ASSIGN(const DeviceBufferRef preexisting_buf,
+                          CreateEmptyDeviceBufferRef({4}, f32_type));
+  TT_ASSERT_OK_AND_ASSIGN(const DeviceBufferRef created_buf,
+                          CreateEmptyDeviceBufferRef({4}, f32_type));
+  TT_ASSERT_OK_AND_ASSIGN(const DeviceBufferRef replacement_buf,
+                          CreateEmptyDeviceBufferRef({8}, f32_type));
+  const at::Tensor preexisting = MakeTensor(preexisting_buf);
+
+  const DeviceStreamId capture_stream{
+      .device_index = 0, .stream_id = NextStreamId(/*device_index=*/0)};
+  const uint64_t capture_id = BeginTestGraphCapture(capture_stream);
+  absl::Cleanup end_tracking = [capture_id] {
+    EndGraphCaptureStorageTracking(capture_id);
+    EndActiveGraphCapture();
+  };
+
+  // Switch onto the capture stream to create a storage and test replacing a
+  // pre-existing storage directly via ReplaceStorageDataPtr.
+  {
+    const StreamId prev_stream = ExchangeCurrentStreamId(
+        capture_stream.device_index, capture_stream.stream_id);
+    const absl::Cleanup restore_stream = [capture_stream, prev_stream] {
+      ExchangeCurrentStreamId(capture_stream.device_index, prev_stream);
+    };
+
+    const at::Tensor created = MakeTensor(created_buf);
+    c10::DataPtr rejected_ptr = MakeDataPtr(replacement_buf, /*device_idx=*/0);
+    EXPECT_THAT(
+        ReplaceStorageDataPtr(preexisting.storage(), std::move(rejected_ptr)),
+        StatusIs(error::kFailedPrecondition));
+
+    // Replacing a capture-created storage on the capture stream succeeds.
+    c10::DataPtr valid_ptr = MakeDataPtr(replacement_buf, /*device_idx=*/0);
+    ASSERT_THAT(ReplaceStorageDataPtr(created.storage(), std::move(valid_ptr)),
+                IsOk());
+    EXPECT_THAT(GetBaseBuffer(created.storage()),
+                IsOkAndHolds(replacement_buf));
+
+    // Replacing a capture-created storage with a COW DataPtr or replacing a
+    // COW storage is rejected during active capture.
+    const at::Tensor cow_target = MakeTensor(created_buf);
+    const c10::intrusive_ptr<c10::StorageImpl> cow_clone_impl =
+        c10::impl::cow::lazy_clone_storage(
+            *cow_target.storage().unsafeGetStorageImpl());
+    ASSERT_NE(cow_clone_impl, nullptr);
+    const c10::Storage cow_clone_storage(cow_clone_impl);
+    EXPECT_THAT(
+        ReplaceStorageDataPtr(cow_target.storage(),
+                              MakeDataPtr(replacement_buf, /*device_idx=*/0)),
+        StatusIs(error::kPythonNotImplementedError));
+    c10::DataPtr cow_new_data_ptr =
+        std::move(cow_clone_storage.unsafeGetStorageImpl()
+                      ->_mutable_data_ptr_no_checks());
+    EXPECT_THAT(
+        ReplaceStorageDataPtr(created.storage(), std::move(cow_new_data_ptr)),
+        StatusIs(error::kPythonNotImplementedError));
+    // Verify `created` was not mutated by the rejected COW replacement.
+    EXPECT_THAT(PeekBaseBuffer(created.storage()),
+                IsOkAndHolds(replacement_buf));
+
+    // Replacing a capture-created storage with a non-TPU, cross-device, or
+    // non-owning non-null DataPtr is rejected without mutating the storage.
+    int dummy_cpu_data = 0;
+    c10::DataPtr cpu_data_ptr(&dummy_cpu_data, /*ctx=*/nullptr,
+                              &c10::detail::deleteNothing,
+                              c10::Device(c10::DeviceType::CPU));
+    EXPECT_THAT(
+        ReplaceStorageDataPtr(created.storage(), std::move(cpu_data_ptr)),
+        StatusIs(error::kInvalidArgument));
+    c10::DataPtr other_device_ptr(created.storage().data_ptr().get(),
+                                  /*ctx=*/nullptr, &c10::detail::deleteNothing,
+                                  c10::Device(created.device().type(), 1));
+    EXPECT_THAT(
+        ReplaceStorageDataPtr(created.storage(), std::move(other_device_ptr)),
+        StatusIs(error::kInvalidArgument));
+    c10::DataPtr non_owning_tpu_ptr(
+        created.storage().data_ptr().get(),
+        /*ctx=*/nullptr, &c10::detail::deleteNothing, created.device());
+    EXPECT_THAT(
+        ReplaceStorageDataPtr(created.storage(), std::move(non_owning_tpu_ptr)),
+        StatusIs(error::kInvalidArgument));
+    EXPECT_THAT(PeekBaseBuffer(created.storage()),
+                IsOkAndHolds(replacement_buf));
+
+    // Replacing a capture-created storage on a non-capture stream fails
+    // without mutating the storage.
+    ExchangeCurrentStreamId(capture_stream.device_index, prev_stream);
+    c10::DataPtr wrong_stream_ptr(nullptr, created.device());
+    EXPECT_THAT(
+        ReplaceStorageDataPtr(created.storage(), std::move(wrong_stream_ptr)),
+        StatusIs(error::kPythonNotImplementedError));
+    EXPECT_THAT(PeekBaseBuffer(created.storage()),
+                IsOkAndHolds(replacement_buf));
+  }
+
+  std::move(end_tracking).Cancel();
+  EndGraphCaptureStorageTracking(capture_id);
+  EndActiveGraphCapture();
+
+  EXPECT_THAT(GetBaseBuffer(preexisting.storage()),
+              IsOkAndHolds(preexisting_buf));
+}
+
+TEST(GraphCaptureStorageTest,
+     PeekBufferWithoutCreatingViewSkipsCaptureTrackingAndHandlesFp4AndViews) {
+  using absl_testing::IsOkAndHolds;
+  using testing::Eq;
+  using testing::IsEmpty;
+  using testing::Optional;
+
+  ScopedPythonContextCapturer capturer(OpName::kAdd);
+  const EagerMode prev_mode = GetEagerMode();
+  SetEagerMode(EagerMode::kInternalDeferAll);
+  const auto cleanup_mode =
+      absl::MakeCleanup([prev_mode]() { SetEagerMode(prev_mode); });
+
+  TT_ASSERT_OK_AND_ASSIGN(
+      const DeviceBufferRef preexisting_buf,
+      CreateEmptyDeviceBufferRef({2, 3}, mlir::ElementType::F32));
+  const at::Tensor preexisting = MakeTensor(preexisting_buf);
+  at::Tensor transposed = MakeTensor(preexisting_buf);
+  transposed.t_();
+
+  TT_ASSERT_OK_AND_ASSIGN(
+      const DeviceBufferRef fp4_buf,
+      CreateEmptyDeviceBufferRef({8}, mlir::ElementType::F4E2M1FN));
+  const at::Tensor fp4_tensor = MakeTensor(fp4_buf);
+
+  const DeviceStreamId capture_stream{
+      .device_index = 0, .stream_id = NextStreamId(/*device_index=*/0)};
+  const uint64_t capture_id = BeginTestGraphCapture(capture_stream);
+  absl::Cleanup end_tracking = [capture_id] {
+    EndGraphCaptureStorageTracking(capture_id);
+    EndActiveGraphCapture();
+  };
+
+  // Peeking off-stream during active capture succeeds without installing
+  // placeholders or creating deferred view ops, and resolves packed FP4 shapes
+  // via `ResolveTpuLayout`.
+  EXPECT_THAT(PeekBufferWithoutCreatingView(preexisting),
+              IsOkAndHolds(Optional(preexisting_buf)));
+  EXPECT_THAT(PeekBufferWithoutCreatingView(fp4_tensor),
+              IsOkAndHolds(Optional(fp4_buf)));
+  EXPECT_THAT(PeekBufferWithoutCreatingView(transposed),
+              IsOkAndHolds(Eq(std::nullopt)));
+
+  EXPECT_EQ(preexisting_buf.device_buffer_list()->num_child_ops(), 0);
+  EXPECT_EQ(fp4_buf.device_buffer_list()->num_child_ops(), 0);
+  EXPECT_THAT(PeekBaseBuffer(preexisting.storage()),
+              IsOkAndHolds(preexisting_buf));
+  EXPECT_THAT(PeekBaseBuffer(fp4_tensor.storage()), IsOkAndHolds(fp4_buf));
+
+  std::move(end_tracking).Cancel();
+  const CapturedGraphStorages captured =
+      EndGraphCaptureStorageTracking(capture_id);
+  EndActiveGraphCapture();
+
+  EXPECT_THAT(captured.placeholder_to_storage, IsEmpty());
+  EXPECT_THAT(captured.writes, IsEmpty());
 }
 
 }  // namespace

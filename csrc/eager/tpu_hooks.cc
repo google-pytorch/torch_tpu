@@ -54,6 +54,7 @@
 #include "csrc/eager/eager_mode.h"
 #include "csrc/eager/events_queue.h"
 #include "csrc/eager/graph_capture_state.h"
+#include "csrc/eager/graph_capture_storage.h"
 #include "csrc/eager/host_allocator.h"
 #include "csrc/eager/materialize.h"
 #include "csrc/eager/structured_log_buffer.h"
@@ -509,6 +510,8 @@ struct TORCH_API TpuHooksInterface : public at::PrivateUse1HooksInterface {
         (IgnoreInCacheKey(storage, "Doesn't affect SHLO"),
          IgnoreInCacheKey(new_bytes, "Doesn't affect SHLO")),
         {
+          TT_THROW_IF_ERROR(
+              ValidateStorageResizableDuringGraphCapture(storage));
           const size_t current_bytes = storage.nbytes();
           TT_ASSIGN_OR_THROW(const DeviceBufferRef old_buffer_ref,
                              GetBaseBuffer(storage));
@@ -529,7 +532,8 @@ struct TORCH_API TpuHooksInterface : public at::PrivateUse1HooksInterface {
                 CreateEmptyDeviceBufferRef({new_numel}, element_type));
             c10::DataPtr data_ptr =
                 MakeDataPtr(std::move(buffer_ref), storage.device().index());
-            storage.set_data_ptr(std::move(data_ptr));
+            TT_THROW_IF_ERROR(
+                ReplaceStorageDataPtr(storage, std::move(data_ptr)));
             storage.set_nbytes(new_bytes);
             return;
           }
@@ -562,7 +566,8 @@ struct TORCH_API TpuHooksInterface : public at::PrivateUse1HooksInterface {
           new_tensor.copy_(
               dummy_tensor.slice(/*dim=*/0, /*start=*/0, /*end=*/new_numel));
           // Transfers the new tensor's storage pointer to the original storage.
-          storage.set_data_ptr(new_tensor.storage().set_data_ptr({}));
+          TT_THROW_IF_ERROR(ReplaceStorageDataPtr(
+              storage, new_tensor.storage().set_data_ptr({})));
           storage.set_nbytes(new_bytes);
         });
   }

@@ -24,11 +24,21 @@
 
 #include "ATen/core/ATen_fwd.h"
 #include "absl/cleanup/cleanup.h"
+#include "absl/status/status.h"
+#include "absl/status/status_matchers.h"
 #include "absl/types/span.h"
+#include "c10/core/Allocator.h"
+#include "c10/core/Device.h"
 #include "c10/core/Storage.h"
+#include "c10/core/StorageImpl.h"
 #include "c10/core/TensorImpl.h"
+#include "c10/core/impl/COW.h"
+#include "c10/util/Exception.h"
+#include "c10/util/UniqueVoidPtr.h"
 #include "c10/util/intrusive_ptr.h"
 #include "csrc/common/dimension_types.h"
+#include "csrc/common/error_utils.h"
+#include "csrc/common/shape.h"
 #include "csrc/common/status_test_utils.h"
 #include "csrc/eager/device_buffer.h"
 #include "csrc/eager/device_buffer_utils.h"
@@ -39,6 +49,7 @@
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
 #include "stablehlo/integrations/cpp/builder/AttrTypeBuilderUtil.h"
+#include "torch/headeronly/core/DeviceType.h"
 #include "xla/tsl/framework/allocator.h"
 
 namespace torch_tpu {
@@ -62,7 +73,7 @@ TEST(TensorToBufferTest, GetBufferContiguous) {
   EXPECT_EQ(read_buffer, dummy_buffer);
 }
 
-TEST(TensorToBufferTest, GetBufferWithoutCreatingViewReturnsContiguousBase) {
+TEST(TensorToBufferTest, PeekBufferWithoutCreatingViewReturnsContiguousBase) {
   ScopedPythonContextCapturer capturer(OpName::kAdd);
   const EagerMode prev_mode = GetEagerMode();
   SetEagerMode(EagerMode::kInternalDeferAll);
@@ -75,13 +86,13 @@ TEST(TensorToBufferTest, GetBufferWithoutCreatingViewReturnsContiguousBase) {
   const at::Tensor tensor = MakeTensor(dummy_buffer);
 
   TT_ASSERT_OK_AND_ASSIGN(const std::optional<DeviceBufferRef> read_buffer,
-                          GetBufferWithoutCreatingView(tensor));
+                          PeekBufferWithoutCreatingView(tensor));
   EXPECT_THAT(read_buffer, testing::Optional(dummy_buffer));
   EXPECT_EQ(dummy_buffer.device_buffer_list()->num_child_ops(), 0);
 }
 
 TEST(TensorToBufferTest,
-     GetBufferWithoutCreatingViewReturnsNulloptForViewsWithoutOp) {
+     PeekBufferWithoutCreatingViewReturnsNulloptForViewsWithoutOp) {
   ScopedPythonContextCapturer capturer(OpName::kAdd);
   const EagerMode prev_mode = GetEagerMode();
   SetEagerMode(EagerMode::kInternalDeferAll);
@@ -97,7 +108,7 @@ TEST(TensorToBufferTest,
   at::Tensor transposed = MakeTensor(dummy_buffer);
   transposed.t_();
   TT_ASSERT_OK_AND_ASSIGN(const std::optional<DeviceBufferRef> transposed_buf,
-                          GetBufferWithoutCreatingView(transposed));
+                          PeekBufferWithoutCreatingView(transposed));
   EXPECT_EQ(transposed_buf, std::nullopt);
 
   // Contiguous reshaped view with different dimensions.
@@ -106,7 +117,7 @@ TEST(TensorToBufferTest,
       base_tensor.dtype()));
   reshaped.unsafeGetTensorImpl()->set_sizes_contiguous({6});
   TT_ASSERT_OK_AND_ASSIGN(const std::optional<DeviceBufferRef> reshaped_buf,
-                          GetBufferWithoutCreatingView(reshaped));
+                          PeekBufferWithoutCreatingView(reshaped));
   EXPECT_EQ(reshaped_buf, std::nullopt);
 
   // Contiguous view with non-zero storage offset.
@@ -116,7 +127,7 @@ TEST(TensorToBufferTest,
   offset_slice.unsafeGetTensorImpl()->set_sizes_contiguous({1, 3});
   offset_slice.unsafeGetTensorImpl()->set_storage_offset(3);
   TT_ASSERT_OK_AND_ASSIGN(const std::optional<DeviceBufferRef> offset_buf,
-                          GetBufferWithoutCreatingView(offset_slice));
+                          PeekBufferWithoutCreatingView(offset_slice));
   EXPECT_EQ(offset_buf, std::nullopt);
 
   // Contiguous view with reinterpreted element type.
@@ -126,7 +137,7 @@ TEST(TensorToBufferTest,
   reinterpreted.unsafeGetTensorImpl()->set_sizes_contiguous({2, 3});
   TT_ASSERT_OK_AND_ASSIGN(
       const std::optional<DeviceBufferRef> reinterpreted_buf,
-      GetBufferWithoutCreatingView(reinterpreted));
+      PeekBufferWithoutCreatingView(reinterpreted));
   EXPECT_EQ(reinterpreted_buf, std::nullopt);
 
   // Conjugated view on a complex buffer.
@@ -136,7 +147,7 @@ TEST(TensorToBufferTest,
   at::Tensor conjugated = MakeTensor(complex_buffer);
   conjugated.unsafeGetTensorImpl()->_set_conj(true);
   TT_ASSERT_OK_AND_ASSIGN(const std::optional<DeviceBufferRef> conjugated_buf,
-                          GetBufferWithoutCreatingView(conjugated));
+                          PeekBufferWithoutCreatingView(conjugated));
   EXPECT_EQ(conjugated_buf, std::nullopt);
 
   // None of the view lookups should have created a deferred child op.
@@ -144,9 +155,9 @@ TEST(TensorToBufferTest,
   EXPECT_EQ(complex_buffer.device_buffer_list()->num_child_ops(), 0);
 }
 
-TEST(TensorToBufferTest, GetBufferWithoutCreatingViewRejectsInvalidTensors) {
+TEST(TensorToBufferTest, PeekBufferWithoutCreatingViewRejectsInvalidTensors) {
   const at::Tensor undefined_tensor;  // UNINITIALIZED_TENSOR_OK
-  EXPECT_FALSE(GetBufferWithoutCreatingView(undefined_tensor).ok());
+  EXPECT_FALSE(PeekBufferWithoutCreatingView(undefined_tensor).ok());
 
   // A non-TPU tensor must still return an error even when non-contiguous /
   // non-zero offset (not std::nullopt).
@@ -157,7 +168,7 @@ TEST(TensorToBufferTest, GetBufferWithoutCreatingViewRejectsInvalidTensors) {
   cpu_tensor.unsafeGetTensorImpl()->set_sizes_and_strides(
       at::IntArrayRef({2, 3}), at::IntArrayRef({1, 2}));
   cpu_tensor.unsafeGetTensorImpl()->set_storage_offset(1);
-  EXPECT_FALSE(GetBufferWithoutCreatingView(cpu_tensor).ok());
+  EXPECT_FALSE(PeekBufferWithoutCreatingView(cpu_tensor).ok());
 }
 
 TEST(TensorToBufferTest, GetBufferContiguousDonated) {
@@ -509,6 +520,128 @@ TEST(TensorToBufferTest, PhysicalByteSizeAndAssignBufferToStorageHandlesFp4) {
   TT_ASSERT_OK_AND_ASSIGN(const DeviceBufferRef read_buf,
                           GetBaseBuffer(fp4_tensor));
   EXPECT_EQ(read_buf, u8_buf);
+}
+
+TEST(TensorToBufferTest, PeekBaseBufferRejectsMetaStorageAsWrongDevice) {
+  const c10::Storage meta_storage(
+      c10::Storage::use_byte_size_t(), /*size_bytes=*/16,
+      c10::DataPtr(nullptr, c10::Device(c10::DeviceType::Meta)),
+      /*allocator=*/nullptr, /*resizable=*/false);
+  EXPECT_THAT(
+      PeekBaseBuffer(meta_storage).status(),
+      absl_testing::StatusIs(error::kInvalidArgument,
+                             testing::HasSubstr("expected storage to be on")));
+}
+
+TEST(TensorToBufferTest, TpuAllocatorCopyDataRejectsCrossDeviceCopy) {
+  TT_ASSERT_OK_AND_ASSIGN(
+      DeviceBufferRef dev0_slot,
+      DeviceBufferList::CreatePendingExecution(
+          Shape({4}, mlir::ElementType::F32), /*device_index=*/0,
+          /*stream_id=*/0));
+  TT_ASSERT_OK_AND_ASSIGN(
+      DeviceBufferRef dev1_slot,
+      DeviceBufferList::CreatePendingExecution(
+          Shape({4}, mlir::ElementType::F32), /*device_index=*/1,
+          /*stream_id=*/0));
+  EXPECT_THROW(GetTpuAllocator()->copy_data(&dev0_slot, &dev1_slot,
+                                            sizeof(DeviceBufferRef)),
+               c10::Error);
+}
+
+TEST(TensorToBufferTest, MaterializeCowRejectsAllocatorLessTpuStorage) {
+  using absl_testing::IsOkAndHolds;
+  using absl_testing::StatusIs;
+  using testing::HasSubstr;
+
+  ScopedPythonContextCapturer capturer(OpName::kAdd);
+  const EagerMode prev_mode = GetEagerMode();
+  SetEagerMode(EagerMode::kInternalDeferAll);
+  const auto cleanup_mode =
+      absl::MakeCleanup([prev_mode]() { SetEagerMode(prev_mode); });
+
+  TT_ASSERT_OK_AND_ASSIGN(
+      const DeviceBufferRef init_buf,
+      CreateEmptyDeviceBufferRef({4}, mlir::ElementType::F32));
+  TT_ASSERT_OK_AND_ASSIGN(
+      const DeviceBufferRef new_buf,
+      CreateEmptyDeviceBufferRef({4}, mlir::ElementType::F32));
+  const at::Tensor owner = MakeTensor(init_buf);
+  void* const raw_slot = owner.storage().data_ptr().get();
+
+  // TpuAllocator::is_simple_data_ptr rejects non-owning DataPtrs even when
+  // data == ctx.
+  const c10::DataPtr non_owning_ptr(
+      raw_slot, /*ctx=*/raw_slot, &c10::detail::deleteNothing, owner.device());
+  EXPECT_FALSE(GetTpuAllocator()->is_simple_data_ptr(non_owning_ptr));
+  EXPECT_TRUE(
+      GetTpuAllocator()->is_simple_data_ptr(owner.storage().data_ptr()));
+
+  // An allocator-less PrivateUse1 storage with data == ctx can still be lazily
+  // cloned because c10::impl::cow::lazy_clone_storage only checks for a
+  // non-null allocator on CUDA.
+  c10::Storage external_storage(c10::make_intrusive<c10::StorageImpl>(
+      c10::StorageImpl::use_byte_size_t(), owner.storage().nbytes(),
+      c10::DataPtr(raw_slot, /*ctx=*/raw_slot, &c10::detail::deleteNothing,
+                   owner.device()),
+      /*allocator=*/nullptr, /*resizable=*/false));
+  const c10::intrusive_ptr<c10::StorageImpl> cow_clone_impl =
+      c10::impl::cow::lazy_clone_storage(
+          *external_storage.unsafeGetStorageImpl());
+  ASSERT_NE(cow_clone_impl, nullptr);
+  const c10::Storage cow_clone_storage(cow_clone_impl);
+  at::Tensor external_tensor(c10::make_intrusive<c10::TensorImpl>(
+      c10::Storage(external_storage), owner.key_set(), owner.dtype()));
+  external_tensor.unsafeGetTensorImpl()->set_sizes_contiguous(owner.sizes());
+
+  EXPECT_THAT(AssignBufferToAtTensor(new_buf, external_tensor),
+              StatusIs(error::kFailedPrecondition, HasSubstr("TpuAllocator")));
+  try {
+    AssignBufferToStorage(new_buf, external_storage);
+    FAIL() << "Expected AssignBufferToStorage to reject allocator-less COW "
+              "storage";
+  } catch (const TtError& e) {
+    EXPECT_THAT(e.status(), StatusIs(error::kFailedPrecondition,
+                                     HasSubstr("TpuAllocator")));
+  }
+  EXPECT_THAT(PeekBaseBuffer(external_storage), IsOkAndHolds(init_buf));
+}
+
+TEST(TensorToBufferTest,
+     AssignBufferToAtTensorSkipsAutoDonationForBorrowingStorage) {
+  using absl_testing::IsOk;
+  using testing::IsEmpty;
+
+  ScopedPythonContextCapturer capturer(OpName::kAdd);
+  const EagerMode prev_mode = GetEagerMode();
+  SetEagerMode(EagerMode::kInternalDeferAll);
+  const auto cleanup_mode =
+      absl::MakeCleanup([prev_mode]() { SetEagerMode(prev_mode); });
+
+  TT_ASSERT_OK_AND_ASSIGN(
+      const DeviceBufferRef base_buf,
+      CreateEmptyDeviceBufferRef({4}, mlir::ElementType::F32));
+  TT_ASSERT_OK_AND_ASSIGN(
+      const DeviceBufferRef slice_buf,
+      CreateEmptyDeviceBufferRef({2}, mlir::ElementType::F32));
+  const at::Tensor owner = MakeTensor(base_buf);
+  c10::Storage borrowing_storage(c10::make_intrusive<c10::StorageImpl>(
+      c10::StorageImpl::use_byte_size_t(), owner.storage().nbytes(),
+      c10::DataPtr(owner.storage().data_ptr().get(), /*ctx=*/nullptr,
+                   &c10::detail::deleteNothing, owner.device()),
+      /*allocator=*/nullptr, /*resizable=*/false));
+  at::Tensor borrowing_slice(c10::make_intrusive<c10::TensorImpl>(
+      std::move(borrowing_storage), owner.key_set(), owner.dtype()));
+  borrowing_slice.unsafeGetTensorImpl()->set_sizes_contiguous({2});
+  borrowing_slice.unsafeGetTensorImpl()->set_storage_offset(1);
+
+  ASSERT_THAT(AssignBufferToAtTensor(slice_buf, borrowing_slice,
+                                     /*enable_autodonation=*/true),
+              IsOk());
+  TT_ASSERT_OK_AND_ASSIGN(const DeviceBufferRef updated_base,
+                          GetBaseBuffer(owner));
+  ASSERT_TRUE(updated_base.deferred_op() != nullptr);
+  EXPECT_THAT(updated_base.deferred_op()->donated_indices(), IsEmpty());
 }
 
 }  // namespace

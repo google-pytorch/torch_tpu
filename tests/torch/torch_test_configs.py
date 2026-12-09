@@ -971,7 +971,6 @@ TEST_EXCLUSIONS: Final[_TestExclusions] = {
             "test_invalid_shapes_grid_sampler": "*",
             "test_is_set_to": "*",
             "test_item": {"dtypes": [torch.complex32]},
-            "test_lazy_clone_view_materialize": "*",
             "test_log_normal": "*",
             "test_logcumsumexp": "*",
             "test_lognormal_kstest": "*",

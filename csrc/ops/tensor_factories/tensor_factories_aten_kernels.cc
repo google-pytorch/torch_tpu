@@ -207,7 +207,7 @@ bool HasDynamicDimensions(const at::Tensor& tensor) {
       !tensor.has_storage()) {
     return false;
   }
-  absl::StatusOr<DeviceBufferRef> base = GetBaseBuffer(tensor);
+  absl::StatusOr<DeviceBufferRef> base = PeekBaseBuffer(tensor);
   if (!base.ok()) {
     return false;
   }

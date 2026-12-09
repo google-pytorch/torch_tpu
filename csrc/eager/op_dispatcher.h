@@ -321,6 +321,13 @@ absl::Status AssignBuffersToOutputs(
     absl::Span<DeviceBufferRef> result_buffers,
     absl::Span<const uint8_t> enable_autodonation);
 
+// Removes indices from `donated_indices` whose input tensor holds a shared
+// copy-on-write storage (`torch._lazy_clone`) or a non-owning TPU `DataPtr`
+// (which may alias a lazily cloned owning storage), since donating the
+// underlying `PjRtBuffer` would invalidate live aliases.
+void FilterCowDonatedIndices(absl::Span<const at::Tensor> inputs,
+                             Indices& donated_indices);
+
 // Automatically detects and populates buffer donations from `inputs` into
 // `outputs` in eager mode if `donated_indices` is empty.
 //
@@ -432,6 +439,10 @@ absl::StatusOr<DeviceBufferRefArray<kNumOutputs>> DispatchOp(
 
   const absl::Span<const at::Tensor> inputs_span =
       internal::GetTensorSpan<kArity>(inputs);
+
+  if (!options.donated_indices.empty()) {
+    internal::FilterCowDonatedIndices(inputs_span, options.donated_indices);
+  }
 
   std::vector<DeviceBufferRef> inputs_vec;
   if (options.autodonated) {

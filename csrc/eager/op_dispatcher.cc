@@ -30,6 +30,7 @@
 #include "absl/algorithm/container.h"
 #include "absl/base/no_destructor.h"
 #include "absl/container/flat_hash_map.h"
+#include "absl/container/inlined_vector.h"
 #include "absl/log/absl_check.h"
 #include "absl/log/log.h"
 #include "absl/status/status.h"
@@ -37,6 +38,7 @@
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
+#include "c10/core/impl/COW.h"
 #include "c10/util/Optional.h"
 #include "csrc/common/aten_utils.h"
 #include "csrc/common/cache_key.h"
@@ -52,6 +54,7 @@
 #include "csrc/eager/eager_mode.h"
 #include "csrc/eager/events_queue.h"
 #include "csrc/eager/graph_capture_state.h"
+#include "csrc/eager/storage_slot.h"
 #include "csrc/eager/tensor_to_buffer.h"
 #include "csrc/ops/macros/kernel.h"
 #include "csrc/ops/op_builder_utils.h"
@@ -344,7 +347,11 @@ BaseDonation GetBaseDonation(const at::Tensor& out, mlir::ElementType out_dtype,
   if (out.device().type() != GetPrivateUse1DeviceType()) {
     return BaseDonation::kToOp;
   }
-  const absl::StatusOr<DeviceBufferRef> base_buf = GetBaseBuffer(out);
+  if (!out.has_storage() ||
+      !internal::IsOwningTpuDataPtr(out.storage().data_ptr())) {
+    return BaseDonation::kNone;
+  }
+  const absl::StatusOr<DeviceBufferRef> base_buf = PeekBaseBuffer(out);
   if (!base_buf.ok() || !IsBaseWritableInPlace(*base_buf, out_dtype)) {
     return BaseDonation::kNone;
   }
@@ -449,6 +456,23 @@ void SetOpDispatchFailure(std::string op_base_name,
 
 std::string EncodeParamCacheKey(const std::optional<PromotedScalar>& value) {
   return value.has_value() ? "s" : "";
+}
+
+void FilterCowDonatedIndices(const absl::Span<const at::Tensor> inputs,
+                             Indices& donated_indices) {
+  absl::erase_if(donated_indices, [inputs](const int64_t idx) {
+    if (idx < 0 || static_cast<size_t>(idx) >= inputs.size()) {
+      return false;
+    }
+    const at::Tensor& input = inputs[idx];
+    if (!input.defined() || !input.has_storage()) {
+      return false;
+    }
+    if (input.device().type() == GetPrivateUse1DeviceType()) {
+      return !internal::IsOwningTpuDataPtr(input.storage().data_ptr());
+    }
+    return c10::impl::cow::is_cow_data_ptr(input.storage().data_ptr());
+  });
 }
 
 // Automatically detects and configures buffer donations from `inputs` into
