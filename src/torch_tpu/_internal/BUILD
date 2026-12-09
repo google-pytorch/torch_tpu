@@ -111,6 +111,32 @@ pybind_extension(
 )
 
 torch_tpu_py_library(
+    name = "errors",
+    srcs = ["errors.py"],
+    deps = [
+        ":errors_impl",
+        "//shims/torch:pytorch",
+    ],
+)
+
+torch_tpu_py_test(
+    name = "errors_test",
+    srcs = ["errors_test.py"],
+    env = {"TORCH_TPU_INTERNAL_CHECK_ERROR_FORMAT": "1"},
+    strict = True,
+    tags = [
+        "nosan",  # Error format death test; *san builds are low-value for error tests.
+    ],
+    deps = [
+        ":errors",
+        "//shims/absl_py/testing:absltest",
+        "//shims/torch:pytorch",
+        "//src/torch_tpu",  # build_cleaner: keep
+        "//src/torch_tpu/_internal/distributed:multiprocessing",
+    ],
+)
+
+torch_tpu_py_library(
     name = "env_utils",
     srcs = ["env_utils.py"],
 )
@@ -146,6 +172,7 @@ torch_tpu_py_library(
     # on first attribute access, so `build_cleaner` cannot see static `import`
     # statements for them.
     deps = [
+        ":errors",
         "//src/torch_tpu/_internal/compiler_options",  # build_cleaner: keep
         "//src/torch_tpu/_internal/device:_device_module",  # build_cleaner: keep
         "//src/torch_tpu/_internal/distributed",  # build_cleaner: keep
@@ -175,6 +202,7 @@ torch_tpu_py_test(
     srcs = ["public_api_test.py"],
     strict = True,
     deps = [
+        ":errors",
         ":public_api",
         "//shims/absl_py/testing:absltest",
         "//src/torch_tpu",  # build_cleaner: keep

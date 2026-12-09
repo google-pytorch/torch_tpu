@@ -32,6 +32,7 @@ import sys
 import types
 from typing import Any, Final, TypeAlias
 
+from torch_tpu._internal import errors as tt_errors
 from torch_tpu._internal.utils import annotations
 
 
@@ -406,6 +407,7 @@ class _PublicApiModule(types.ModuleType):
     target = self._attr_exports.get(name)
     if target is not None:
       val = _import_target(target)
+      tt_errors.register_api_name(val, name)
       if self._spec.stages is None or name not in self._get_stages_map():
         setattr(self, name, val)
       return val
@@ -475,6 +477,7 @@ class _PublicApiLoader(importlib.abc.Loader):
               f" {self._module_name}.{export_name} resolved to {type(prop)!r},"
               " expected property."
           )
+        tt_errors.register_api_name(prop, export_name)
         prop_exports[export_name] = prop
       else:
         raise TypeError(f"Unsupported export spec: {export_spec!r}")

@@ -87,6 +87,7 @@ WHEEL_PY_TARGETS = [
     "//src/torch_tpu/_internal/utils:log_utils",
     "//src/torch_tpu/_internal/utils:tracer_utils",
     "//src/torch_tpu/_internal:env_utils",
+    "//src/torch_tpu/_internal:errors",
     "//src/torch_tpu/_internal:public_api",
     "//src/torch_tpu/_internal:warnings",
     "//src/torch_tpu/_internal/benchmarks:export_adapter",

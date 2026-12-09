@@ -19,12 +19,14 @@ import importlib
 import inspect
 import runpy
 import sys
+import textwrap
 import types
 from typing import Any
 from unittest import mock
 import warnings
 
 from absl.testing import absltest
+from torch_tpu._internal import errors as tt_errors
 from torch_tpu._internal import public_api
 from torch_tpu._internal.utils import annotations
 
@@ -311,6 +313,57 @@ class PublicApiTest(absltest.TestCase):  # ABSLTEST_OK=pure Python; no RNG
       exec("from fake_root.tpu import ExpConst", {"__name__": __name__})  # pylint: disable=exec-used
     self.assertLen(w, 1)
     self.assertEqual(w[0].filename, "<string>")
+
+  def test_property_export_registers_api_name(self) -> None:
+    prop_mod = types.ModuleType("torch_tpu._internal._fake_prop_impl")
+    ns: dict[str, Any] = {
+        "__name__": "torch_tpu._internal._fake_prop_impl",
+        "tt_errors": tt_errors,
+    }
+    exec(  # pylint: disable=exec-used
+        textwrap.dedent("""\
+            class _InternalProps:
+              @property
+              def internal_prop(self) -> int:
+                raise tt_errors.tt_error(ValueError, "expected valid get, got invalid")
+
+              @internal_prop.setter
+              def internal_prop(self, value: int) -> None:
+                raise tt_errors.tt_error(ValueError, f"expected > 0, got {value}")
+            """),
+        ns,
+    )
+    setattr(prop_mod, "_InternalProps", ns["_InternalProps"])
+    sys.modules[prop_mod.__name__] = prop_mod
+    try:
+      public_api.install({
+          "fake_root.tpu": public_api.ModuleSpec(
+              exports={
+                  "public_prop": public_api.Property(
+                      f"{prop_mod.__name__}:_InternalProps.internal_prop"
+                  ),
+              },
+          ),
+      })
+      tpu_mod = sys.modules["fake_root.tpu"]
+      with self.assertRaises(
+          ValueError
+      ) as get_ctx:  # ASSERT_RAISES_OK=testing Property api_name registration
+        _ = getattr(tpu_mod, "public_prop")
+      self.assertEqual(
+          str(get_ctx.exception),
+          """public_prop(): expected valid get, got invalid""",
+      )
+      with self.assertRaises(
+          ValueError
+      ) as set_ctx:  # ASSERT_RAISES_OK=testing Property api_name registration
+        setattr(tpu_mod, "public_prop", -1)
+      self.assertEqual(
+          str(set_ctx.exception),
+          """public_prop(): expected > 0, got -1""",
+      )
+    finally:
+      sys.modules.pop(prop_mod.__name__, None)
 
 
 if __name__ == "__main__":
