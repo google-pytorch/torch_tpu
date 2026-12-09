@@ -165,6 +165,24 @@ jobs:
       benchmark_filter: ${{ steps.select.outputs.benchmark_filter }}
       environment_filter: ${{ steps.select.outputs.environment_filter }}
     steps:
+      # Re-verify maintainer permission inside the reusable workflow for
+      # defense-in-depth and so CodeQL recognizes the gate without propagating
+      # checks across workflow_call.
+      - name: Verify actor permission for issue_comment caller
+        if: ${{ github.event_name == 'issue_comment' }}
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3  # v9.0.0
+        with:
+          script: |
+            const { data } = await github.rest.repos.getCollaboratorPermissionLevel({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              username: context.actor,
+            });
+            if (!['admin', 'maintain', 'write'].includes(data.permission)) {
+              core.setFailed(
+                `Actor ${context.actor} has permission '${data.permission}'; write required.`
+              );
+            }
       - name: Checkout TorchTPU
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       # Pin the commit(s), so that wheel builds and BAP benchmark jobs all
