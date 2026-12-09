@@ -25,12 +25,13 @@
 
 #include "ATen/core/ATen_fwd.h"
 #include "ATen/core/Generator.h"
-#include "absl/functional/any_invocable.h"
+#include "ATen/core/TensorBody.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
-#include "c10/util/Optional.h"
+#include "absl/types/span.h"
 #include "csrc/common/aten_utils.h"
 #include "csrc/common/cache_key.h"
+#include "csrc/common/const_tensor.h"
 #include "csrc/common/dimension_types.h"
 #include "csrc/common/dtype.h"
 #include "csrc/common/error_utils.h"
@@ -38,7 +39,6 @@
 #include "csrc/common/to_string.h"
 #include "csrc/common/utils.h"
 #include "csrc/eager/device_buffer.h"
-#include "csrc/eager/device_gen_impl.h"
 #include "csrc/eager/eager_mode.h"
 #include "csrc/eager/op_dispatcher.h"
 #include "csrc/eager/tensor_to_buffer.h"
@@ -52,6 +52,8 @@
 #include "csrc/ops/rng_utils.h"
 #include "csrc/ops/uniform/uniform.h"
 #include "llvm/ADT/APFloat.h"
+#include "llvm/ADT/ArrayRef.h"
+#include "llvm/ADT/SmallVector.h"
 #include "mlir/IR/BuiltinTypeInterfaces.h"
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/Types.h"
@@ -96,41 +98,27 @@ absl::StatusOr<MlirOpResults<1>> BuildStandardNormalShlo(
 // mean and standard deviation for real-valued outputs:
 // Y = std * X_std + mean.
 absl::StatusOr<MlirOpResults<1>> BuildNormalRealShlo(
-    mlir::MlirOp rng_state, std::optional<mlir::MlirOp> mean_op,
-    std::optional<mlir::MlirOp> std_op, double mean_val, double std_val,
-    llvm::ArrayRef<int64_t> out_dims, mlir::ElementType out_dtype) {
-  TT_ASSIGN_OR_RETURN(auto std_normal_res,
+    mlir::MlirOp rng_state, mlir::MlirOp mean_op, mlir::MlirOp std_op,
+    const llvm::ArrayRef<int64_t> out_dims, const mlir::ElementType out_dtype) {
+  TT_ASSIGN_OR_RETURN(mlir::MlirOp std_normal,
                       BuildStandardNormalShlo(rng_state, out_dims, out_dtype));
-  auto std_normal = std_normal_res;
 
-  mlir::MlirOp mean;
-  if (mean_op.has_value()) {
-    mean = *mean_op;
-    TT_ASSIGN_OR_RETURN(mean, BroadcastIfNeeded(mean, out_dims));
-    TT_ASSIGN_OR_RETURN(mean, CastIfNeeded(mean, out_dtype));
-  } else {
-    mean = MakeConstantLike(std_normal, mean_val, out_dtype);
-  }
+  TT_ASSIGN_OR_RETURN(mlir::MlirOp mean, CastIfNeeded(mean_op, out_dtype));
+  TT_ASSIGN_OR_RETURN(mean, BroadcastIfNeeded(mean, out_dims));
 
-  mlir::MlirOp std;
-  if (std_op.has_value()) {
-    std = *std_op;
-    TT_ASSIGN_OR_RETURN(std, BroadcastIfNeeded(std, out_dims));
-    TT_ASSIGN_OR_RETURN(std, CastIfNeeded(std, out_dtype));
-  } else {
-    std = MakeConstantLike(std_normal, std_val, out_dtype);
-  }
+  TT_ASSIGN_OR_RETURN(mlir::MlirOp std, CastIfNeeded(std_op, out_dtype));
+  TT_ASSIGN_OR_RETURN(std, BroadcastIfNeeded(std, out_dims));
 
-  auto normal_with_variance = mlir::stablehlo::Mul(std_normal, std);
-  auto normal = mlir::stablehlo::Add(normal_with_variance, mean);
+  mlir::MlirOp normal_with_variance = mlir::stablehlo::Mul(std_normal, std);
+  mlir::MlirOp normal = mlir::stablehlo::Add(normal_with_variance, mean);
   return normal;
 }
 
 enum class ComplexScalarMeanMode {
-  // Scalar mean shifts only the real component (E[Z] = mean + 0j), matching
+  // Real mean shifts only the real component (E[Z] = mean + 0j), matching
   // `at::full({}, mean, output.options())` in `normal.float_Tensor_out`.
   kRealOnly,
-  // Scalar mean shifts both real and imaginary components
+  // Real mean shifts both real and imaginary components
   // (E[Z] = mean + i * mean), matching
   // `view_as_real(self).normal_(mean, std / sqrt(2))` in `normal_`.
   kBothComponents,
@@ -147,20 +135,18 @@ enum class ComplexScalarMeanMode {
 // to get independent random numbers for both components, slice them, apply the
 // scaling and shifting, and combine them using stablehlo::Complex.
 absl::StatusOr<MlirOpResults<1>> BuildNormalComplexShlo(
-    mlir::MlirOp rng_state, std::optional<mlir::MlirOp> mean_op,
-    std::optional<mlir::MlirOp> std_op, double mean_val, double std_val,
-    llvm::ArrayRef<int64_t> out_dims, mlir::ElementType out_dtype,
-    ComplexScalarMeanMode scalar_mean_mode) {
-  auto real_dtype = RealComponentOf(out_dtype);
+    mlir::MlirOp rng_state, mlir::MlirOp mean_op, mlir::MlirOp std_op,
+    const llvm::ArrayRef<int64_t> out_dims, const mlir::ElementType out_dtype,
+    const ComplexScalarMeanMode scalar_mean_mode) {
+  const mlir::ElementType real_dtype = RealComponentOf(out_dtype);
 
   // 1. Generate standard normal [S, 2]
   llvm::SmallVector<int64_t> rng_shape(out_dims.begin(), out_dims.end());
   rng_shape.push_back(2);
 
   TT_ASSIGN_OR_RETURN(
-      auto std_normal_raw_res,
+      mlir::MlirOp std_normal_raw,
       BuildStandardNormalShlo(rng_state, rng_shape, real_dtype));
-  auto std_normal_raw = std_normal_raw_res;
 
   // 2. Slice and Squeeze to get real and imag components [S]
   const int64_t rank = out_dims.size();
@@ -171,8 +157,8 @@ absl::StatusOr<MlirOpResults<1>> BuildNormalComplexShlo(
   limit_indices_real[rank] = 1;
   const llvm::SmallVector<int64_t> strides(rank + 1, 1);
 
-  auto slice_real = mlir::stablehlo::Slice(std_normal_raw, start_indices_real,
-                                           limit_indices_real, strides);
+  mlir::MlirOp slice_real = mlir::stablehlo::Slice(
+      std_normal_raw, start_indices_real, limit_indices_real, strides);
 
   llvm::SmallVector<int64_t> start_indices_imag(rank + 1, 0);
   start_indices_imag[rank] = 1;
@@ -180,64 +166,44 @@ absl::StatusOr<MlirOpResults<1>> BuildNormalComplexShlo(
                                                 rng_shape.end());
   limit_indices_imag[rank] = 2;
 
-  auto slice_imag = mlir::stablehlo::Slice(std_normal_raw, start_indices_imag,
-                                           limit_indices_imag, strides);
+  mlir::MlirOp slice_imag = mlir::stablehlo::Slice(
+      std_normal_raw, start_indices_imag, limit_indices_imag, strides);
 
-  const llvm::SmallVector<int64_t> squeezed_shape(out_dims.begin(),
-                                                  out_dims.end());
-  auto std_normal_real = mlir::stablehlo::Reshape(slice_real, squeezed_shape);
-  auto std_normal_imag = mlir::stablehlo::Reshape(slice_imag, squeezed_shape);
+  mlir::MlirOp std_normal_real = mlir::stablehlo::Reshape(slice_real, out_dims);
+  mlir::MlirOp std_normal_imag = mlir::stablehlo::Reshape(slice_imag, out_dims);
 
   // 3. Prepare mean components [S]
   mlir::MlirOp mean_real, mean_imag;
-  if (mean_op.has_value()) {
-    auto mean_type = GetTensorTypeOrDie(*mean_op);
-    if (mlir::isa<mlir::ComplexType>(mean_type.getElementType())) {
-      mean_real = mlir::stablehlo::Real(*mean_op);
-      mean_imag = mlir::stablehlo::Imag(*mean_op);
-    } else {
-      mean_real = *mean_op;
-      mean_imag = MakeConstantLike(std_normal_real, 0.0, real_dtype);
-    }
-    TT_ASSIGN_OR_RETURN(mean_real,
-                        BroadcastIfNeeded(mean_real, squeezed_shape));
-    TT_ASSIGN_OR_RETURN(mean_imag,
-                        BroadcastIfNeeded(mean_imag, squeezed_shape));
+  const mlir::RankedTensorType mean_type = GetTensorTypeOrDie(mean_op);
+  if (mlir::isa<mlir::ComplexType>(mean_type.getElementType())) {
+    mean_real = mlir::stablehlo::Real(mean_op);
+    mean_imag = mlir::stablehlo::Imag(mean_op);
     TT_ASSIGN_OR_RETURN(mean_real, CastIfNeeded(mean_real, real_dtype));
     TT_ASSIGN_OR_RETURN(mean_imag, CastIfNeeded(mean_imag, real_dtype));
+    TT_ASSIGN_OR_RETURN(mean_real, BroadcastIfNeeded(mean_real, out_dims));
+    TT_ASSIGN_OR_RETURN(mean_imag, BroadcastIfNeeded(mean_imag, out_dims));
   } else {
-    mean_real = MakeConstantLike(std_normal_real, mean_val, real_dtype);
-    const double imag_mean_val =
-        scalar_mean_mode == ComplexScalarMeanMode::kBothComponents ? mean_val
-                                                                   : 0.0;
-    mean_imag = MakeConstantLike(std_normal_real, imag_mean_val);
+    TT_ASSIGN_OR_RETURN(mean_real, CastIfNeeded(mean_op, real_dtype));
+    TT_ASSIGN_OR_RETURN(mean_real, BroadcastIfNeeded(mean_real, out_dims));
+    mean_imag = scalar_mean_mode == ComplexScalarMeanMode::kBothComponents
+                    ? mean_real
+                    : MakeConstantLike(std_normal_real, 0.0, real_dtype);
   }
 
   // 4. Prepare std [S]
-  mlir::MlirOp std_real;
-  if (std_op.has_value()) {
-    auto std_type = GetTensorTypeOrDie(*std_op);
-    if (mlir::isa<mlir::ComplexType>(std_type.getElementType())) {
-      std_real = mlir::stablehlo::Real(*std_op);
-    } else {
-      std_real = *std_op;
-    }
-    TT_ASSIGN_OR_RETURN(std_real, BroadcastIfNeeded(std_real, squeezed_shape));
-    TT_ASSIGN_OR_RETURN(std_real, CastIfNeeded(std_real, real_dtype));
-  } else {
-    std_real = MakeConstantLike(std_normal_real, std_val, real_dtype);
-  }
+  TT_ASSIGN_OR_RETURN(mlir::MlirOp std_real, CastIfNeeded(std_op, real_dtype));
+  TT_ASSIGN_OR_RETURN(std_real, BroadcastIfNeeded(std_real, out_dims));
 
   // 5. Scale std by 1/sqrt(2)
-  auto std_scale =
+  mlir::MlirOp std_scale =
       MakeConstantLike(std_normal_real, 1.0 / std::sqrt(2.0), real_dtype);
-  auto scaled_std = mlir::stablehlo::Mul(std_real, std_scale);
+  mlir::MlirOp scaled_std = mlir::stablehlo::Mul(std_real, std_scale);
 
   // 6. Compute real and imag parts
-  auto mul_real = mlir::stablehlo::Mul(std_normal_real, scaled_std);
-  auto real_part = mlir::stablehlo::Add(mul_real, mean_real);
-  auto mul_imag = mlir::stablehlo::Mul(std_normal_imag, scaled_std);
-  auto imag_part = mlir::stablehlo::Add(mul_imag, mean_imag);
+  mlir::MlirOp mul_real = mlir::stablehlo::Mul(std_normal_real, scaled_std);
+  mlir::MlirOp real_part = mlir::stablehlo::Add(mul_real, mean_real);
+  mlir::MlirOp mul_imag = mlir::stablehlo::Mul(std_normal_imag, scaled_std);
+  mlir::MlirOp imag_part = mlir::stablehlo::Add(mul_imag, mean_imag);
 
   // 7. Combine
   return mlir::stablehlo::Complex(real_part, imag_part);
@@ -246,21 +212,20 @@ absl::StatusOr<MlirOpResults<1>> BuildNormalComplexShlo(
 // Unified entry point for building normal distribution graphs. Dispatches to
 // the real or complex implementation based on the output data type.
 absl::StatusOr<MlirOpResults<1>> BuildNormalShlo(
-    mlir::MlirOp rng_state, std::optional<mlir::MlirOp> mean_op,
-    std::optional<mlir::MlirOp> std_op, double mean_val, double std_val,
-    llvm::ArrayRef<int64_t> out_dims, mlir::ElementType out_dtype,
-    ComplexScalarMeanMode scalar_mean_mode = ComplexScalarMeanMode::kRealOnly) {
+    mlir::MlirOp rng_state, mlir::MlirOp mean_op, mlir::MlirOp std_op,
+    const llvm::ArrayRef<int64_t> out_dims, const mlir::ElementType out_dtype,
+    const ComplexScalarMeanMode scalar_mean_mode =
+        ComplexScalarMeanMode::kRealOnly) {
   if (mlir::IsComplex(out_dtype)) {
-    return BuildNormalComplexShlo(rng_state, mean_op, std_op, mean_val, std_val,
-                                  out_dims, out_dtype, scalar_mean_mode);
+    return BuildNormalComplexShlo(rng_state, mean_op, std_op, out_dims,
+                                  out_dtype, scalar_mean_mode);
   }
-  return BuildNormalRealShlo(rng_state, mean_op, std_op, mean_val, std_val,
-                             out_dims, out_dtype);
+  return BuildNormalRealShlo(rng_state, mean_op, std_op, out_dims, out_dtype);
 }
 
-absl::Status ValidateNormalPreconditions(const at::Tensor& tensor,
-                                         std::string_view arg_name) {
-  TT_RET_CHECK(IsFloatingPoint(tensor) || IsComplex(tensor),
+absl::Status ValidateNormalPreconditions(const ConstTensor& tensor,
+                                         const std::string_view arg_name) {
+  TT_RET_CHECK(tensor.is_floating_point() || tensor.is_complex(),
                error::kInvalidArgument)
       << "expected the " << arg_name
       << " tensor to be floating point or complex type, got "
@@ -268,7 +233,7 @@ absl::Status ValidateNormalPreconditions(const at::Tensor& tensor,
   return absl::OkStatus();
 }
 
-absl::Status ValidateNormalStdPreconditions(double std) {
+absl::Status ValidateNormalStdPreconditions(const double std) {
   TT_RET_CHECK(std >= 0.0, error::kInvalidArgument)
       << "expected std >= 0.0, got " << std;
   return absl::OkStatus();
@@ -317,305 +282,198 @@ absl::Status ValidateNormalStdPreconditions(
   return absl::OkStatus();
 }
 
-NAryMlirOpBuilder<1, 1> GetNormalScalarScalarBuilder(
-    double mean, double std, llvm::ArrayRef<int64_t> out_dims,
-    at::ScalarType out_dtype) {
-  return [mean, std, out_dims = CopyIntVector(out_dims), out_dtype](
-             mlir::MlirOp rng_state) -> absl::StatusOr<MlirOpResults<1>> {
-    TT_ASSIGN_OR_RETURN(auto mlir_dtype,
-                        ConvertTo<mlir::ElementType>(out_dtype));
-    return BuildNormalShlo(rng_state,
-                           /*mean_op=*/std::nullopt,
-                           /*std_op=*/std::nullopt,
-                           /*mean_val=*/mean,
-                           /*std_val=*/std, out_dims, mlir_dtype,
-                           ComplexScalarMeanMode::kBothComponents);
-  };
-}
-
-absl::StatusOr<DeviceBufferRef> DispatchNormal1(
-    c10::optional<at::Generator> generator, NAryMlirOpBuilder<1, 1> builder,
-    const mlir::ElementType mlir_type, llvm::ArrayRef<int64_t> out_dims,
-    OpParamCacheKeys param_keys) {
-  return DispatchRngOpAndReturnBuffer(
-      generator,
-      [builder = std::move(builder), mlir_type, out_dims,
-       param_keys = std::move(param_keys)](at::Tensor rng_input_state) mutable
-          -> absl::StatusOr<std::vector<DeviceBufferRef>> {
-        TT_ASSIGN_OR_RETURN(
-            auto buf,
-            (DispatchOp<1, 1>(std::move(builder), {rng_input_state},
-                              {.out_dtype = mlir_type,
-                               .out_dims = out_dims,
-                               .op_param_cache_keys = std::move(param_keys)})));
-        return std::vector<DeviceBufferRef>{std::move(buf)};
-      });
-}
-
-absl::StatusOr<DeviceBufferRef> DispatchNormal2(
-    c10::optional<at::Generator> generator, NAryMlirOpBuilder<2, 1> builder,
-    const at::Tensor& input_tensor, const mlir::ElementType mlir_type,
-    llvm::ArrayRef<int64_t> out_dims, OpParamCacheKeys param_keys,
-    Indices donated_indices = {}) {
-  return DispatchRngOpAndReturnBuffer(
-      generator,
-      [builder = std::move(builder), input_tensor, mlir_type, out_dims,
-       param_keys = std::move(param_keys),
-       donated_indices =
-           std::move(donated_indices)](at::Tensor rng_input_state) mutable
-          -> absl::StatusOr<std::vector<DeviceBufferRef>> {
-        TT_ASSIGN_OR_RETURN(
-            auto buf, (DispatchOp<2, 1>(
-                          std::move(builder), {input_tensor, rng_input_state},
-                          {.out_dtype = mlir_type,
-                           .out_dims = out_dims,
-                           .op_param_cache_keys = std::move(param_keys),
-                           .donated_indices = std::move(donated_indices)})));
-        return std::vector<DeviceBufferRef>{std::move(buf)};
-      });
-}
-
-absl::Status DispatchNormal2Out(c10::optional<at::Generator> generator,
-                                NAryMlirOpBuilder<2, 1> builder,
-                                const at::Tensor& input_tensor, at::Tensor& out,
-                                const mlir::ElementType mlir_type,
-                                llvm::ArrayRef<int64_t> out_dims,
-                                OpParamCacheKeys param_keys) {
-  return DispatchRngOpOut(out, generator, mlir_type,
-                          [&]  // REF_CAPTURE_OK=called synchronously
-                          (at::Tensor rng_input_state) -> absl::Status {
-                            return DispatchOpOut<2, 1>(
-                                std::move(builder),
-                                {input_tensor, rng_input_state}, out,
-                                {.out_dtype = mlir_type,
-                                 .out_dims = CopyIntVector(out_dims),
-                                 .op_param_cache_keys = std::move(param_keys)});
-                          });
-}
-
-NAryMlirOpBuilder<2, 1> GetNormalFloatTensorBuilder(
-    double mean, llvm::ArrayRef<int64_t> out_dims, at::ScalarType out_dtype) {
-  return [mean, out_dims = CopyIntVector(out_dims),
-          out_dtype](FixedSizeSpan<mlir::MlirOp, 2> inputs)
-             -> absl::StatusOr<MlirOpResults<1>> {
-    auto [std_op, rng_state] = inputs;
-    TT_ASSIGN_OR_RETURN(auto mlir_dtype,
-                        ConvertTo<mlir::ElementType>(out_dtype));
-    return BuildNormalShlo(rng_state,
-                           /*mean_op=*/std::nullopt,
-                           /*std_op=*/std_op,
-                           /*mean_val=*/mean,
-                           /*std_val=*/0.0, out_dims, mlir_dtype);
-  };
-}
-
-NAryMlirOpBuilder<2, 1> GetNormalTensorFloatBuilder(
-    double std, llvm::ArrayRef<int64_t> out_dims, at::ScalarType out_dtype) {
-  return [std, out_dims = CopyIntVector(out_dims),
-          out_dtype](FixedSizeSpan<mlir::MlirOp, 2> inputs)
-             -> absl::StatusOr<MlirOpResults<1>> {
-    auto [mean_op, rng_state] = inputs;
-    TT_ASSIGN_OR_RETURN(auto mlir_dtype,
-                        ConvertTo<mlir::ElementType>(out_dtype));
-    return BuildNormalShlo(rng_state,
-                           /*mean_op=*/mean_op,
-                           /*std_op=*/std::nullopt,
-                           /*mean_val=*/0.0,
-                           /*std_val=*/std, out_dims, mlir_dtype);
-  };
-}
-
-absl::StatusOr<DeviceBufferRef> DispatchNormal3(
-    c10::optional<at::Generator> generator, NAryMlirOpBuilder<3, 1> builder,
-    const at::Tensor& input_tensor1, const at::Tensor& input_tensor2,
-    const mlir::ElementType mlir_type, llvm::ArrayRef<int64_t> out_dims,
-    OpParamCacheKeys param_keys, Indices donated_indices = {}) {
-  return DispatchRngOpAndReturnBuffer(
-      generator,
-      [builder = std::move(builder), input_tensor1, input_tensor2, mlir_type,
-       out_dims, param_keys = std::move(param_keys),
-       donated_indices =
-           std::move(donated_indices)](at::Tensor rng_input_state) mutable
-          -> absl::StatusOr<std::vector<DeviceBufferRef>> {
-        TT_ASSIGN_OR_RETURN(
-            auto buf, (DispatchOp<3, 1>(
-                          std::move(builder),
-                          {input_tensor1, input_tensor2, rng_input_state},
-                          {.out_dtype = mlir_type,
-                           .out_dims = out_dims,
-                           .op_param_cache_keys = std::move(param_keys),
-                           .donated_indices = std::move(donated_indices)})));
-        return std::vector<DeviceBufferRef>{std::move(buf)};
-      });
-}
-
-absl::Status DispatchNormal3Out(
-    c10::optional<at::Generator> generator, NAryMlirOpBuilder<3, 1> builder,
-    const at::Tensor& input_tensor1, const at::Tensor& input_tensor2,
-    at::Tensor& out, const mlir::ElementType mlir_type,
-    llvm::ArrayRef<int64_t> out_dims, OpParamCacheKeys param_keys) {
-  return DispatchRngOpOut(out, generator, mlir_type,
-                          [&]  // REF_CAPTURE_OK=called synchronously
-                          (at::Tensor rng_input_state) -> absl::Status {
-                            return DispatchOpOut<3, 1>(
-                                std::move(builder),
-                                {input_tensor1, input_tensor2, rng_input_state},
-                                out,
-                                {.out_dtype = mlir_type,
-                                 .out_dims = CopyIntVector(out_dims),
-                                 .op_param_cache_keys = std::move(param_keys)});
-                          });
-}
-
-NAryMlirOpBuilder<3, 1> GetNormalTensorTensorBuilder(
-    llvm::ArrayRef<int64_t> out_dims, at::ScalarType out_dtype) {
-  return [out_dims = CopyIntVector(out_dims),
-          out_dtype](FixedSizeSpan<mlir::MlirOp, 3> inputs)
+NAryMlirOpBuilder<3, 1> GetNormalBuilder(
+    const absl::Span<const int64_t> out_dims, const mlir::ElementType mlir_type,
+    const ComplexScalarMeanMode scalar_mean_mode =
+        ComplexScalarMeanMode::kRealOnly) {
+  return [out_dims = CopyIntVector(out_dims), mlir_type,
+          scalar_mean_mode](FixedSizeSpan<mlir::MlirOp, 3> inputs)
              -> absl::StatusOr<MlirOpResults<1>> {
     auto [mean_op, std_op, rng_state] = inputs;
-    TT_ASSIGN_OR_RETURN(auto mlir_dtype,
-                        ConvertTo<mlir::ElementType>(out_dtype));
-    return BuildNormalShlo(rng_state,
-                           /*mean_op=*/mean_op,
-                           /*std_op=*/std_op,
-                           /*mean_val=*/0.0,
-                           /*std_val=*/0.0, out_dims, mlir_dtype);
+    return BuildNormalShlo(rng_state, mean_op, std_op, out_dims, mlir_type,
+                           scalar_mean_mode);
   };
+}
+
+absl::StatusOr<at::Tensor> DispatchNormal(
+    std::optional<at::Generator> generator, const at::Tensor& mean,
+    const at::Tensor& std, const mlir::ElementType mlir_type,
+    const absl::Span<const int64_t> out_dims) {
+  NAryMlirOpBuilder<3, 1> builder = GetNormalBuilder(out_dims, mlir_type);
+  TT_ASSIGN_OR_RETURN(
+      DeviceBufferRef output_buf,
+      DispatchRngOpAndReturnBuffer(
+          std::move(generator),
+          [&]  // REF_CAPTURE_OK=called synchronously
+          (at::Tensor rng_input_state)
+              -> absl::StatusOr<std::vector<DeviceBufferRef>> {
+            TT_ASSIGN_OR_RETURN(
+                DeviceBufferRef buf,
+                (DispatchOp<3, 1>(
+                    std::move(builder), {mean, std, rng_input_state},
+                    {.out_dtype = mlir_type,
+                     .out_dims = out_dims,
+                     .op_param_cache_keys = OpParamCacheKeys::Empty()})));
+            return std::vector<DeviceBufferRef>{std::move(buf)};
+          }));
+  return MakeTensor(std::move(output_buf));
+}
+
+absl::Status DispatchNormalOut(std::optional<at::Generator> generator,
+                               const at::Tensor& mean, const at::Tensor& std,
+                               at::Tensor& out,
+                               const mlir::ElementType mlir_type,
+                               const absl::Span<const int64_t> out_dims,
+                               const ComplexScalarMeanMode scalar_mean_mode =
+                                   ComplexScalarMeanMode::kRealOnly) {
+  NAryMlirOpBuilder<3, 1> builder =
+      GetNormalBuilder(out_dims, mlir_type, scalar_mean_mode);
+  return DispatchRngOpOut(
+      out, std::move(generator), mlir_type,
+      [&]  // REF_CAPTURE_OK=called synchronously
+      (at::Tensor rng_input_state) -> absl::Status {
+        return DispatchOpOut<3, 1>(
+            std::move(builder), {mean, std, rng_input_state}, out,
+            {.out_dtype = mlir_type,
+             .out_dims = out_dims,
+             .op_param_cache_keys = OpParamCacheKeys::Empty()});
+      });
 }
 
 }  // namespace
 
-at::Tensor& AtenNormal_(at::Tensor& self, double mean, double std,
+at::Tensor& AtenNormal_(at::Tensor& self, const double mean, const double std,
                         std::optional<at::Generator> generator) {
+  PromotedScalar promoted_mean = PromoteScalar(at::Scalar(mean));
+  PromotedScalar promoted_std = PromoteScalar(at::Scalar(std));
   TT_KERNEL(
-      OpName::kNormal_, param_keys,
-      (self, mean, std, IgnoreInCacheKey(generator, "Doesn't affect SHLO")), {
+      OpName::kNormal_, _,
+      (self, promoted_mean, promoted_std,
+       IgnoreInCacheKey(generator, "Doesn't affect SHLO")),
+      {
         TT_THROW_IF_ERROR(
             ValidateNormalPreconditions(self, /*arg_name=*/"self"));
         TT_THROW_IF_ERROR(ValidateNormalStdPreconditions(std));
 
-        auto out_dims = CopyIntVector(self.sizes());
-        auto out_dtype = self.scalar_type();
+        TT_ASSIGN_OR_THROW(const mlir::ElementType mlir_type,
+                           ConvertTo<mlir::ElementType>(self.scalar_type()));
+        const at::ScalarType real_scalar_type =
+            ConvertTo<at::ScalarType>(RealComponentOf(mlir_type));
+        TT_ASSIGN_OR_THROW(const at::Tensor mean_tensor,
+                           promoted_mean.GetTensor(real_scalar_type));
+        TT_ASSIGN_OR_THROW(const at::Tensor std_tensor,
+                           promoted_std.GetTensor(real_scalar_type));
 
-        auto builder =
-            GetNormalScalarScalarBuilder(mean, std, out_dims, out_dtype);
-
-        TT_ASSIGN_OR_THROW(const auto mlir_type,
-                           ConvertTo<mlir::ElementType>(out_dtype));
-
-        TT_ASSIGN_OR_THROW(
-            auto output_buf,
-            DispatchNormal1(generator, std::move(builder), mlir_type, out_dims,
-                            std::move(param_keys)));
-
-        TT_THROW_IF_ERROR(AssignBufferToAtTensor(std::move(output_buf), self));
+        TT_THROW_IF_ERROR(DispatchNormalOut(
+            std::move(generator), mean_tensor, std_tensor, self, mlir_type,
+            self.sizes(), ComplexScalarMeanMode::kBothComponents));
         return self;
       });
 }
 
-at::Tensor AtenNormalFloatTensor(double mean, const at::Tensor& std,
+at::Tensor AtenNormalFloatTensor(const double mean, const at::Tensor& std,
                                  std::optional<at::Generator> generator) {
+  PromotedScalar promoted_mean = PromoteScalar(at::Scalar(mean));
   TT_KERNEL(
-      OpName::kNormalFloatTensor, param_keys,
-      (mean, std, IgnoreInCacheKey(generator, "Doesn't affect SHLO")), {
+      OpName::kNormalFloatTensor, _,
+      (promoted_mean, std, IgnoreInCacheKey(generator, "Doesn't affect SHLO")),
+      {
         TT_THROW_IF_ERROR(
             // This variant (scalar mean, tensor std) does not allow
             // integer std.
             ValidateNormalStdPreconditions(std, StdDtypeMode::kFloatOnly));
 
-        auto out_dims = CopyIntVector(std.sizes());
-        auto out_dtype = std.scalar_type();
-
-        auto builder = GetNormalFloatTensorBuilder(mean, out_dims, out_dtype);
-
-        TT_ASSIGN_OR_THROW(const auto mlir_type,
+        const at::ScalarType out_dtype = std.scalar_type();
+        TT_ASSIGN_OR_THROW(const mlir::ElementType mlir_type,
                            ConvertTo<mlir::ElementType>(out_dtype));
+        TT_ASSIGN_OR_THROW(const at::Tensor mean_tensor,
+                           promoted_mean.GetTensor(out_dtype));
 
-        TT_ASSIGN_OR_THROW(
-            auto output_buf,
-            DispatchNormal2(generator, std::move(builder), std, mlir_type,
-                            out_dims, std::move(param_keys)));
-
-        return MakeTensor(std::move(output_buf));
+        TT_ASSIGN_OR_THROW(at::Tensor result,
+                           DispatchNormal(std::move(generator), mean_tensor,
+                                          std, mlir_type, std.sizes()));
+        return result;
       });
 }
 
-at::Tensor& AtenNormalFloatTensorOut(double mean, const at::Tensor& std,
+at::Tensor& AtenNormalFloatTensorOut(const double mean, const at::Tensor& std,
                                      std::optional<at::Generator> generator,
                                      at::Tensor& out) {
+  PromotedScalar promoted_mean = PromoteScalar(at::Scalar(mean));
   TT_KERNEL(
-      OpName::kNormalFloatTensorOut, param_keys,
-      (mean, std, IgnoreInCacheKey(generator, "Doesn't affect SHLO"), out), {
+      OpName::kNormalFloatTensorOut, _,
+      (promoted_mean, std, IgnoreInCacheKey(generator, "Doesn't affect SHLO"),
+       out),
+      {
         TT_THROW_IF_ERROR(
-            // This variant (scalar mean, tensor std) does not allow integer
-            // std.
+            // This variant (scalar mean, tensor std) does not allow
+            // integer std.
             ValidateNormalStdPreconditions(std, StdDtypeMode::kFloatOnly));
         TT_THROW_IF_ERROR(ValidateNormalPreconditions(out, /*arg_name=*/"out"));
 
-        const Dimensions out_dims = CopyIntVector(std.sizes());
-        const at::ScalarType out_dtype = out.scalar_type();
+        TT_ASSIGN_OR_THROW(const mlir::ElementType mlir_type,
+                           ConvertTo<mlir::ElementType>(out.scalar_type()));
+        const at::ScalarType real_scalar_type =
+            ConvertTo<at::ScalarType>(RealComponentOf(mlir_type));
+        TT_ASSIGN_OR_THROW(const at::Tensor mean_tensor,
+                           promoted_mean.GetTensor(real_scalar_type));
 
-        auto builder = GetNormalFloatTensorBuilder(mean, out_dims, out_dtype);
-
-        TT_ASSIGN_OR_THROW(const auto mlir_type,
-                           ConvertTo<mlir::ElementType>(out_dtype));
-
-        TT_THROW_IF_ERROR(DispatchNormal2Out(generator, std::move(builder), std,
-                                             out, mlir_type, out_dims,
-                                             std::move(param_keys)));
+        TT_THROW_IF_ERROR(DispatchNormalOut(std::move(generator), mean_tensor,
+                                            std, out, mlir_type, std.sizes()));
         return out;
       });
 }
 
-at::Tensor AtenNormalTensorFloat(const at::Tensor& mean, double std,
+at::Tensor AtenNormalTensorFloat(const at::Tensor& mean, const double std,
                                  std::optional<at::Generator> generator) {
-  TT_KERNEL(OpName::kNormalTensorFloat, param_keys,
-            (mean, std, IgnoreInCacheKey(generator, "Doesn't affect SHLO")), {
-              TT_THROW_IF_ERROR(
-                  ValidateNormalPreconditions(mean, /*arg_name=*/"mean"));
-              TT_THROW_IF_ERROR(ValidateNormalStdPreconditions(std));
+  PromotedScalar promoted_std = PromoteScalar(at::Scalar(std));
+  TT_KERNEL(
+      OpName::kNormalTensorFloat, _,
+      (mean, promoted_std, IgnoreInCacheKey(generator, "Doesn't affect SHLO")),
+      {
+        TT_THROW_IF_ERROR(
+            ValidateNormalPreconditions(mean, /*arg_name=*/"mean"));
+        TT_THROW_IF_ERROR(ValidateNormalStdPreconditions(std));
 
-              auto out_dims = CopyIntVector(mean.sizes());
-              auto out_dtype = mean.scalar_type();
+        TT_ASSIGN_OR_THROW(const mlir::ElementType mlir_type,
+                           ConvertTo<mlir::ElementType>(mean.scalar_type()));
+        const at::ScalarType real_scalar_type =
+            ConvertTo<at::ScalarType>(RealComponentOf(mlir_type));
+        TT_ASSIGN_OR_THROW(const at::Tensor std_tensor,
+                           promoted_std.GetTensor(real_scalar_type));
 
-              auto builder =
-                  GetNormalTensorFloatBuilder(std, out_dims, out_dtype);
-
-              TT_ASSIGN_OR_THROW(const auto mlir_type,
-                                 ConvertTo<mlir::ElementType>(out_dtype));
-
-              TT_ASSIGN_OR_THROW(
-                  auto output_buf,
-                  DispatchNormal2(generator, std::move(builder), mean,
-                                  mlir_type, out_dims, std::move(param_keys)));
-
-              return MakeTensor(std::move(output_buf));
-            });
+        TT_ASSIGN_OR_THROW(at::Tensor result,
+                           DispatchNormal(std::move(generator), mean,
+                                          std_tensor, mlir_type, mean.sizes()));
+        return result;
+      });
 }
 
-at::Tensor& AtenNormalTensorFloatOut(const at::Tensor& mean, double std,
+at::Tensor& AtenNormalTensorFloatOut(const at::Tensor& mean, const double std,
                                      std::optional<at::Generator> generator,
                                      at::Tensor& out) {
+  PromotedScalar promoted_std = PromoteScalar(at::Scalar(std));
   TT_KERNEL(
-      OpName::kNormalTensorFloatOut, param_keys,
-      (mean, std, IgnoreInCacheKey(generator, "Doesn't affect SHLO"), out), {
+      OpName::kNormalTensorFloatOut, _,
+      (mean, promoted_std, IgnoreInCacheKey(generator, "Doesn't affect SHLO"),
+       out),
+      {
         TT_THROW_IF_ERROR(
             ValidateNormalPreconditions(mean, /*arg_name=*/"mean"));
         TT_THROW_IF_ERROR(ValidateNormalStdPreconditions(std));
         TT_THROW_IF_ERROR(ValidateNormalPreconditions(out, /*arg_name=*/"out"));
         TT_THROW_IF_ERROR(ValidateOutDtype(out, mean.scalar_type()));
 
-        const Dimensions out_dims = CopyIntVector(mean.sizes());
-        const at::ScalarType out_dtype = out.scalar_type();
+        TT_ASSIGN_OR_THROW(const mlir::ElementType mlir_type,
+                           ConvertTo<mlir::ElementType>(out.scalar_type()));
+        const at::ScalarType real_scalar_type =
+            ConvertTo<at::ScalarType>(RealComponentOf(mlir_type));
+        TT_ASSIGN_OR_THROW(const at::Tensor std_tensor,
+                           promoted_std.GetTensor(real_scalar_type));
 
-        auto builder = GetNormalTensorFloatBuilder(std, out_dims, out_dtype);
-
-        TT_ASSIGN_OR_THROW(const auto mlir_type,
-                           ConvertTo<mlir::ElementType>(out_dtype));
-
-        TT_THROW_IF_ERROR(DispatchNormal2Out(generator, std::move(builder),
-                                             mean, out, mlir_type, out_dims,
-                                             std::move(param_keys)));
+        TT_THROW_IF_ERROR(DispatchNormalOut(std::move(generator), mean,
+                                            std_tensor, out, mlir_type,
+                                            mean.sizes()));
         return out;
       });
 }
@@ -630,19 +488,13 @@ at::Tensor AtenNormalTensorTensor(const at::Tensor& mean, const at::Tensor& std,
         TT_THROW_IF_ERROR(ValidateNormalStdPreconditions(std));
 
         TT_ASSIGN_OR_THROW(const Dimensions out_dims, InferSize(mean, std));
-        const at::ScalarType out_dtype = mean.scalar_type();
+        TT_ASSIGN_OR_THROW(const mlir::ElementType mlir_type,
+                           ConvertTo<mlir::ElementType>(mean.scalar_type()));
 
-        auto builder = GetNormalTensorTensorBuilder(out_dims, out_dtype);
-
-        TT_ASSIGN_OR_THROW(const auto mlir_type,
-                           ConvertTo<mlir::ElementType>(out_dtype));
-
-        TT_ASSIGN_OR_THROW(
-            auto output_buf,
-            DispatchNormal3(generator, std::move(builder), mean, std, mlir_type,
-                            out_dims, OpParamCacheKeys::Empty()));
-
-        return MakeTensor(std::move(output_buf));
+        TT_ASSIGN_OR_THROW(at::Tensor result,
+                           DispatchNormal(std::move(generator), mean, std,
+                                          mlir_type, out_dims));
+        return result;
       });
 }
 
@@ -660,16 +512,11 @@ at::Tensor& AtenNormalTensorTensorOut(const at::Tensor& mean,
         TT_THROW_IF_ERROR(ValidateNormalPreconditions(out, /*arg_name=*/"out"));
         TT_THROW_IF_ERROR(ValidateOutDtype(out, mean.scalar_type()));
 
-        const at::ScalarType out_dtype = out.scalar_type();
+        TT_ASSIGN_OR_THROW(const mlir::ElementType mlir_type,
+                           ConvertTo<mlir::ElementType>(out.scalar_type()));
 
-        auto builder = GetNormalTensorTensorBuilder(out_dims, out_dtype);
-
-        TT_ASSIGN_OR_THROW(const auto mlir_type,
-                           ConvertTo<mlir::ElementType>(out_dtype));
-
-        TT_THROW_IF_ERROR(
-            DispatchNormal3Out(generator, std::move(builder), mean, std, out,
-                               mlir_type, out_dims, OpParamCacheKeys::Empty()));
+        TT_THROW_IF_ERROR(DispatchNormalOut(std::move(generator), mean, std,
+                                            out, mlir_type, out_dims));
         return out;
       });
 }
