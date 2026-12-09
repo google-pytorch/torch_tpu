@@ -464,6 +464,7 @@ torch_tpu_cc_library(
         ":error_utils",
         ":fingerprint_utils",
         ":tpu_subslice_utils",
+        ":unique_file_descriptor",
         "//csrc/pjrt:pjrt_state",
         "@com_google_absl//absl/base:no_destructor",
         "@com_google_absl//absl/cleanup",
@@ -591,22 +592,24 @@ torch_tpu_cc_test(
         ":unique_file_descriptor",
         "//csrc/common:oss_test_main",
         "//csrc/pjrt:pjrt_state",
+        "@com_google_absl//absl/cleanup",
         "@com_google_absl//absl/log:absl_check",
         "@com_google_absl//absl/log:absl_log",
         "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_matchers",
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/time",
         "@xla//xla/pjrt:pjrt_client",
     ],
 )
 
-# Tests that the tier-2 cache is disabled by default for world size 1.
+# Tests that the tier-2 cache is enabled by default for world size 1.
 torch_tpu_cc_test(
     name = "tier2_compilation_cache_enablement_test_default_one_device",
     srcs = ["tier2_compilation_cache_enablement_test.cc"],
     # Do not set the TORCH_TPU_TIER2_COMPILATION_CACHE environment variable.
     args = [
-        "--expected_tier2_cache_name=",
+        "--expected_tier2_cache_name=default",
     ],
     exec_properties = {
         "cpp_link.mem": "16g",  # Needed for asan.
@@ -1829,6 +1832,11 @@ torch_tpu_cc_library(
 torch_tpu_cc_test(
     name = "compilation_cache_test",
     srcs = ["compilation_cache_test.cc"],
+    # Exercises Tier-1 cache behavior in isolation; Tier-2/3 are covered by
+    # compilation_cache_tiered_test.
+    env = {
+        "TORCH_TPU_TIER2_COMPILATION_CACHE": "disabled",
+    },
     # go/cppdebugflags#increasing-your-size-limits
     exec_properties = {"cpp_link.mem": "16g"},  # multiline select
     requires_libtpu = True,

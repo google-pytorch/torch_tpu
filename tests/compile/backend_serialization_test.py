@@ -569,20 +569,23 @@ class BackendSerializationTest(seed_test_utils.RepeatableTest):
       ):
         torch.compiler.load_compiled_function(f)
 
-  # TODO(b/594847095): Remove once _default_device_assignment keys on
-  # global_device_id() at world size 1.
-  @absltest.expectedFailure
-  def test_single_device_tag_isolates_dual_core_chip(self):
+  def test_single_device_tag_is_portable_and_isolated_from_multi_device(self):
     gm = torch.fx.symbolic_trace(lambda x: x + 1)
-    self.addCleanup(_backend._default_device_assignment.cache_clear)
 
-    with mock.patch.object(
-        _backend.tpu_distributed,
-        "all_global_device_ids",
-        autospec=True,
-        return_value=[0, 1],
+    with (
+        mock.patch.object(
+            _backend.tpu_distributed,
+            "all_global_device_ids",
+            autospec=True,
+            return_value=[0, 1],
+        ),
+        mock.patch.object(
+            _backend.tpu_distributed,
+            "global_device_count",
+            autospec=True,
+            return_value=1,
+        ),
     ):
-      _backend._default_device_assignment.cache_clear()
       with mock.patch.object(
           _backend.tpu_distributed,
           "global_device_id",
@@ -591,7 +594,6 @@ class BackendSerializationTest(seed_test_utils.RepeatableTest):
       ):
         tag_dev0 = _backend._device_cache_key_tag(gm)
 
-      _backend._default_device_assignment.cache_clear()
       with mock.patch.object(
           _backend.tpu_distributed,
           "global_device_id",
@@ -600,9 +602,26 @@ class BackendSerializationTest(seed_test_utils.RepeatableTest):
       ):
         tag_dev1 = _backend._device_cache_key_tag(gm)
 
-    self.assertNotEmpty(tag_dev0)
-    self.assertNotEmpty(tag_dev1)
-    self.assertNotEqual(tag_dev0, tag_dev1)
+    with (
+        mock.patch.object(
+            _backend.tpu_distributed,
+            "all_global_device_ids",
+            autospec=True,
+            return_value=[0, 1, 2, 3],
+        ),
+        mock.patch.object(
+            _backend.tpu_distributed,
+            "global_device_count",
+            autospec=True,
+            return_value=2,
+        ),
+    ):
+      tag_multi = _backend._device_cache_key_tag(gm)
+
+    self.assertEqual(tag_dev0, "default_da:portable")
+    self.assertEqual(tag_dev0, tag_dev1)
+    self.assertEqual(tag_multi, "default_da:0,1")
+    self.assertNotEqual(tag_dev0, tag_multi)
 
 
 if __name__ == "__main__":

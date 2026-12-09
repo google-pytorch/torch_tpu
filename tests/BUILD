@@ -2822,7 +2822,11 @@ torch_tpu_py_test(
 torch_tpu_py_test(
     name = "dynamic_ops_test",
     srcs = ["dynamic_ops_test.py"],
-    env = {"TORCH_TPU_INTERNAL_USE_UNBOUNDED_DYNAMIC_KERNELS": "all"},
+    env = {
+        "TORCH_TPU_INTERNAL_USE_UNBOUNDED_DYNAMIC_KERNELS": "all",
+        # Tests call _clear_cache() (Tier-1 only) and assert compilation counts.
+        "TORCH_TPU_TIER2_COMPILATION_CACHE": "disabled",
+    },
     main = "dynamic_ops_test.py",
     run_on_accelerators = [
         "requires-tpu-v6e",

@@ -927,8 +927,18 @@ absl::Status Traversal::ApplyDeviceAssignmentToCompileSpec(
     CompilationSpec& spec, absl::Span<const int64_t> resolved_da) const {
   // A non-empty resolved device assignment (collectives, Pallas, SparseCore)
   // pins compilation to those devices, in order, with a distinct options key.
+  // Keep single-partition traversals portable when the base spec is already
+  // portable (single-device client), e.g. a 1-device Pallas mesh, so
+  // cross-device caches can share the executable.
   if (!resolved_da.empty()) {
+    if (resolved_da.size() == 1 &&
+        spec.xla_compile_options->compile_portable_executable &&
+        !spec.xla_compile_options->executable_build_options
+             .has_device_assignment()) {
+      return absl::OkStatus();
+    }
     const int num_partitions = resolved_da.size();
+    spec.xla_compile_options->compile_portable_executable = false;
     xla::ExecutableBuildOptions& exec_options =
         spec.xla_compile_options->executable_build_options;
     exec_options.set_num_replicas(1);

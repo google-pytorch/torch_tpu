@@ -103,7 +103,12 @@ def empty_dir(dir_path: pathlib.Path) -> None:
     shutil.rmtree(dir_path)
   except FileNotFoundError:
     pass
-  dir_path.mkdir(parents=True, exist_ok=True)
+  if str(dir_path).startswith("/dev/shm/"):
+    dir_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    dir_path.mkdir(mode=0o700, exist_ok=True)
+    os.chmod(dir_path, 0o700)
+  else:
+    dir_path.mkdir(parents=True, exist_ok=True)
 
 
 def list_bin_files(dir_path: pathlib.Path) -> list[pathlib.Path]:
@@ -377,11 +382,10 @@ class ParentCacheTest(
         },
     )
 
-  # TODO(b/594847230): Remove once Tier-2 cache is enabled by default for
-  # single-device processes.
-  @absltest.expectedFailure
   def test_tier2_enabled_by_default_for_single_device(self) -> None:
-    default_tier2_dir = get_tier2_cache_dir("default")
+    default_tier2_dir = (
+        pathlib.Path(f"/dev/shm/torch_tpu_cache_{os.geteuid()}") / "default"
+    )
     existing_files = (
         {p for p in default_tier2_dir.rglob("*") if p.is_file()}
         if default_tier2_dir.exists()

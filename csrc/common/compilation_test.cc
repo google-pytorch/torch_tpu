@@ -106,6 +106,10 @@ UniqueCompileOptions GetCompileOptions(const CompilationMode mode) {
 TEST_F(MakeCompilerOptionsTest, DefaultOptionsInEagerMode) {
   UniqueCompileOptions options =
       GetCompileOptions(CompilationMode::kFastCompile);
+  EXPECT_TRUE(options->compile_portable_executable);
+  EXPECT_FALSE(options->executable_build_options.has_device_assignment());
+  EXPECT_EQ(options->executable_build_options.num_replicas(), 1);
+  EXPECT_EQ(options->executable_build_options.num_partitions(), 1);
   EXPECT_EQ(options->executable_build_options.optimization_level(),
             xla::ExecutionOptions::EFFORT_O1);
   EXPECT_THAT(options->env_option_overrides,
@@ -126,6 +130,10 @@ TEST_F(MakeCompilerOptionsTest, DefaultOptionsInEagerMode) {
 TEST_F(MakeCompilerOptionsTest, DefaultOptionsInTorchCompileMode) {
   UniqueCompileOptions options =
       GetCompileOptions(CompilationMode::kFastRuntime);
+  EXPECT_TRUE(options->compile_portable_executable);
+  EXPECT_FALSE(options->executable_build_options.has_device_assignment());
+  EXPECT_EQ(options->executable_build_options.num_replicas(), 1);
+  EXPECT_EQ(options->executable_build_options.num_partitions(), 1);
   EXPECT_EQ(options->executable_build_options.optimization_level(),
             xla::ExecutionOptions::EFFORT_UNKNOWN);
   EXPECT_THAT(options->env_option_overrides,
@@ -210,6 +218,18 @@ TEST_F(MakeCompilerOptionsTest, ContextStateSnapshotSharesCompilationContext) {
                           Pair("xla_optimization_level", "O2")));
   EXPECT_NE(worker_context_after.get(), expected_context.get());
   EXPECT_THAT(worker_context_after->compiler_option_overrides(), IsEmpty());
+}
+
+TEST_F(MakeCompilerOptionsTest, CompileOptionsKeyTracksPortableFlag) {
+  xla::CompileOptions base;
+  base.executable_build_options.mutable_debug_options();
+  xla::CompileOptions portable = base;
+  portable.compile_portable_executable = true;
+  xla::CompileOptions tupled = base;
+  tupled.parameter_is_tupled_arguments = true;
+
+  EXPECT_NE(MakeCompileOptionsKey(base), MakeCompileOptionsKey(portable));
+  EXPECT_NE(MakeCompileOptionsKey(portable), MakeCompileOptionsKey(tupled));
 }
 
 TEST_F(MakeCompilerOptionsTest, LocksExcessPrecision) {
@@ -303,6 +323,39 @@ TEST_F(ExecutableUniqueIdentifierTest, HasFingerprintAndDeviceAssignment) {
   EXPECT_THAT(unique_identifier,
               MatchesRegex(absl::StrCat(absl::BytesToHexString(fingerprint),
                                         ";device_assignment=[0-9a-f]{16}")));
+}
+
+TEST_F(ExecutableUniqueIdentifierTest,
+       PortableExecutableHasNoDeviceAssignment) {
+  xla::XlaBuilder builder("portable_passthrough");
+  const xla::XlaOp p0 = xla::Parameter(
+      &builder, 0, xla::ShapeUtil::MakeShape(xla::F32, {2, 3}), "p0");
+  TT_ASSERT_OK_AND_ASSIGN(const xla::XlaComputation computation,
+                          builder.Build(p0));
+  UniqueCompileOptions options =
+      GetCompileOptions(CompilationMode::kFastRuntime);
+  ASSERT_TRUE(options->compile_portable_executable);
+  TT_ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<xla::PjRtLoadedExecutable> raw_executable,
+      client_->CompileAndLoad(computation, *options));
+  EXPECT_THAT(raw_executable->addressable_devices(), IsEmpty());
+
+  TT_ASSERT_OK_AND_ASSIGN(const std::string serialized,
+                          raw_executable->SerializeExecutable());
+  TT_ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<xla::PjRtLoadedExecutable> reloaded,
+      client_->LoadSerializedExecutable(serialized, /*options=*/std::nullopt,
+                                        xla::LoadOptions{}));
+  EXPECT_THAT(reloaded->addressable_devices(), IsEmpty());
+
+  TT_ASSERT_OK_AND_ASSIGN(
+      const SharedLoadedExecutableWithMetadata executable,
+      LoadedExecutableWithMetadata::MakeShared(std::move(reloaded)));
+  TT_ASSERT_OK_AND_ASSIGN(const std::string fingerprint,
+                          executable->GetExecutable()->FingerprintExecutable());
+  EXPECT_THAT(executable->unique_identifier(),
+              IsOkAndHolds(absl::StrCat(absl::BytesToHexString(fingerprint),
+                                        ";device_assignment=none")));
 }
 
 TEST_F(ExecutableUniqueIdentifierTest, IsKeptByCopiesOfTheExecutable) {

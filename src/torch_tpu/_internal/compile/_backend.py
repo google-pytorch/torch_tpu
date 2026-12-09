@@ -352,41 +352,36 @@ def _mark_device_layouts(
       example_input._tpu_device_layout = layout
 
 
-@functools.cache
-def _default_device_assignment() -> tuple[int, ...]:
+def _default_device_assignment() -> tuple[int, ...] | None:
   """Returns the devices that executables without collectives are built for.
 
-  Mirrors `SetDefaultDeviceAssignment` in csrc/common/compilation.cc: with one
-  device, this process's device; otherwise all devices of the PJRT client. The
-  devices are fixed once the runtime is initialized, so this is computed once.
-  Runtime errors propagate: a cache key without the devices would let runs of
-  different world sizes share executables.
+  Mirrors `SetDefaultDeviceAssignment` in csrc/common/compilation.cc: when the
+  global device count is 1, single-device executables are compiled as portable
+  without a device assignment (`None`); otherwise, the first `num_devices`
+  devices of the PJRT client. Runtime errors propagate so runs of different
+  world sizes cannot share executables.
   """
-  device_ids = tuple(tpu_distributed.all_global_device_ids())
-  if len(device_ids) == 1:
-    return (tpu_distributed.global_device_id(),)
-  return device_ids
+  num_devices = tpu_distributed.global_device_count()
+  if num_devices == 1:
+    return None
+  return tuple(tpu_distributed.all_global_device_ids()[:num_devices])
 
 
 def _device_cache_key_tag(graph_module: torch.fx.GraphModule) -> str:
-  """Returns the devices that the executables of `graph_module` run on.
+  """Returns the device tag for the executables of `graph_module`.
 
-  Cached executables embed the devices they were compiled for:
-  - every executable, the default device assignment (this process's device if
-    it sees one device, all devices of the PJRT client otherwise);
+  Cached executables encode how they are assigned to devices:
+  - every executable, the default assignment ("portable" when the global device
+    count is 1, or the first `num_devices` devices of the PJRT client
+    otherwise);
   - executables with collectives, the devices of the groups they use. Graphs
     name groups by creation order, which does not determine their members.
 
-  The default device assignment matters when jobs of different world sizes (or
-  single processes on different devices) compile the same graph with one
-  on-disk cache (`TORCHINDUCTOR_CACHE_DIR`, by default shared by all processes
-  of a user on a host), e.g. a world-size-1 baseline followed by a
-  tensor-parallel run of the same model. Without it in the key, a graph without
-  collectives would load the executable cached by the world-size-1 run on every
-  rank of the world-size-N run. Only the rank owning that one device could run
-  it; every other rank would fail with "attempted to execute with 1 argument
-  lists when local device count is 0 (total replica count: 1, partition count:
-  1)" in the background executor and then hang.
+  Keeping the single-device portable tag distinct from multi-device assignments
+  prevents jobs of different world sizes that share one on-disk cache
+  (`TORCHINDUCTOR_CACHE_DIR`) from loading each other's executables, while
+  letting single-device processes on different cores share cached portable
+  executables.
 
   Args:
     graph_module: The Dynamo graph being compiled.
@@ -395,7 +390,12 @@ def _device_cache_key_tag(graph_module: torch.fx.GraphModule) -> str:
     A tag for the cache key.
   """
   groups = process_group_utils.get_process_groups(graph_module)
-  default_da = ",".join(map(str, _default_device_assignment()))
+  default_da_devices = _default_device_assignment()
+  default_da = (
+      "portable"
+      if default_da_devices is None
+      else ",".join(map(str, default_da_devices))
+  )
   return ";".join(
       [f"default_da:{default_da}"]
       + [

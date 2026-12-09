@@ -401,8 +401,7 @@ static void UpdateFromXlaFlags(xla::CompileOptions& options) {
   // LINT.ThenChange(:xla_flags_overrides_fingerprint)
 }
 
-static absl::Status SetDefaultDeviceAssignment(
-    xla::ExecutableBuildOptions& options) {
+static absl::Status SetDefaultDeviceAssignment(xla::CompileOptions& options) {
   TT_ASSIGN_OR_RETURN(const int num_devices,
                       PjrtBackend::GetInstance().GetGlobalDeviceCount());
   // These options are sensible for 1 partition and 1 replica per device,
@@ -413,29 +412,30 @@ static absl::Status SetDefaultDeviceAssignment(
   // Use of multiple partitions aligns with JAX collective behavior and is
   // required by Pallas/Mosaic.
   // LINT.IfChange
-  options.set_num_replicas(1);
-  options.set_num_partitions(num_devices);
-  xla::DeviceAssignment da(1, num_devices);
+  xla::ExecutableBuildOptions& build_options = options.executable_build_options;
+  build_options.set_num_replicas(1);
+  build_options.set_num_partitions(num_devices);
   if (num_devices == 1) {
-    TT_ASSIGN_OR_RETURN(const int global_device_id,
-                        PjrtBackend::GetInstance().GetGlobalDeviceId());
-    da(0, 0) = global_device_id;
+    // Compile single-device programs as portable executables without a device
+    // assignment so processes on different devices can share cached binaries.
+    options.compile_portable_executable = true;
   } else {
+    xla::DeviceAssignment da(1, num_devices);
     TT_ASSIGN_OR_RETURN(const xla::PjRtClient* const pjrt_client,
                         PjrtBackend::GetInstance().GetClient());
     for (int idx = 0; idx < num_devices; ++idx) {
       da(0, idx) = pjrt_client->devices()[idx]->global_device_id().value();
     }
+    build_options.set_device_assignment(da);
   }
-  options.set_device_assignment(da);
 
   // Enable SPMD partitioning in order to compile Pallas / Mosaic
   // kernels with RDMAs. Enable Shardy as it is needed for ragged_dot. Since
   // TorchTPU generates StableHLO without sharding annotations, the partitioning
   // will be a no-op.
-  options.set_use_spmd_partitioning(true);
-  options.set_use_shardy_partitioner(true);
-  // LINT.ThenChange(:xla_executable_build_options_fingerprint)
+  build_options.set_use_spmd_partitioning(true);
+  build_options.set_use_shardy_partitioner(true);
+  // LINT.ThenChange(:compile_options_key)
 
   return absl::OkStatus();
 }
@@ -621,6 +621,9 @@ absl::Status ApplyCompilerOptionOverrides(
   if (options.parameter_is_tupled_arguments) {
     fp = FingerprintCat(fp, options.parameter_is_tupled_arguments);
   }
+  if (options.compile_portable_executable) {
+    fp = FingerprintCat(fp, Fingerprint("portable"));
+  }
   return fp;
 }
 
@@ -681,10 +684,9 @@ absl::StatusOr<CompilationSpecsByMode> MakeCompilationSpecs(
     // `executable_build_options.debug_options` field.
     UpdateFromXlaFlags(*compile_options);
 
-    // Set device-related options, primarily global device count, in the
-    // `executable_build_options` field.
-    TT_RETURN_IF_ERROR(
-        SetDefaultDeviceAssignment(compile_options->executable_build_options));
+    // Set device-related options, primarily global device count, in
+    // `compile_options`.
+    TT_RETURN_IF_ERROR(SetDefaultDeviceAssignment(*compile_options));
 
     // Finally, override the default flags if needed. The overrides are
     // eventually reflected in the `env_option_overrides` field.

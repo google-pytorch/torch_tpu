@@ -154,9 +154,8 @@ cache:
 *   **Tier 1:** Process-local in-memory cache for sharing compilation within the
     same process. This is the fastest of the three tiers. It is always enabled.
 *   **Tier 2:** Machine-local shared memory that enables cross-process sharing
-    on the same host. This is useful for multi-device training/inference. Tier-2
-    is enabled by default for distributed programs, but for single-device
-    programs it offers no benefit so is disabled.
+    on the same host across both distributed and single-device processes. Tier-2
+    is enabled by default.
 *   **Tier 3:** Persistent cache backed by a remote file system (e.g., Google
     Cloud Storage), allowing reuse across hosts, programs, and job restarts.
     This is useful when running TPU programs in execution environments like

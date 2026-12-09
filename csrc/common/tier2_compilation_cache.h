@@ -19,6 +19,7 @@
 
 #include <optional>
 #include <string>
+#include <string_view>
 
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
@@ -85,6 +86,21 @@ absl::StatusOr<SharedLoadedExecutableWithMetadata> GetFromTier2Cache(
 [[nodiscard]] std::string GetTier2CacheEntryPath(
     const CompilationCacheKey& key);
 
+namespace internal {
+
+// Creates `path` with mode 0700 if absent and verifies it is a real directory
+// owned by the effective UID and not group/world writable.
+[[nodiscard]] bool EnsureSecureTier2CacheDirForTesting(const std::string& path);
+
+// Ensures the configured tier-2 cache directory hierarchy exists with mode
+// 0700 and passes ownership and permission checks.
+[[nodiscard]] bool EnsureTier2CacheDirExistsForTesting();
+
+// Returns true iff `name` is a valid single path component for a tier-2 cache.
+[[nodiscard]] bool IsValidTier2CacheNameForTesting(std::string_view name);
+
+}  // namespace internal
+
 // RAII class for locking and unlocking a tier-2 cache entry.
 class Tier2CacheEntryLock {
  public:
@@ -99,6 +115,10 @@ class Tier2CacheEntryLock {
   Tier2CacheEntryLock& operator=(const Tier2CacheEntryLock&) = delete;
   Tier2CacheEntryLock(Tier2CacheEntryLock&&) = delete;
   Tier2CacheEntryLock& operator=(Tier2CacheEntryLock&&) = delete;
+
+  // Returns true iff the directory and lock file passed trust checks and the
+  // exclusive flock is currently held.
+  [[nodiscard]] bool is_locked() const { return lock_fd_.valid(); }
 
   // Releases the lock for the key specified in the constructor.
   void Release();
