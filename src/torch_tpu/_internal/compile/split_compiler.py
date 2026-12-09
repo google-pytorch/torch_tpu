@@ -102,7 +102,7 @@ def _submit_handshake(
       _RANK_COLLECTIVE_COUNTS.increment_pg_collective_counts(
           pg_to_num_collectives
       )
-      pg_collective_counts = copy.deepcopy(_RANK_COLLECTIVE_COUNTS)
+      pg_collective_counts = _RANK_COLLECTIVE_COUNTS.snapshot()
 
     rank = dist.get_rank()
 

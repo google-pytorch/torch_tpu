@@ -249,6 +249,16 @@ class RankCollectiveCounts:
       )
     return counts
 
+  def snapshot(self) -> "RankCollectiveCounts":
+    """Returns an independent snapshot of this RankCollectiveCounts."""
+    return RankCollectiveCounts({
+        pg: ProcessGroupCollectiveCount(
+            collective_count_before=count.collective_count_before,
+            num_collectives_in_graph=count.num_collectives_in_graph,
+        )
+        for pg, count in self._pg_to_count.items()
+    })
+
   def items(
       self,
   ) -> ItemsView[ProcessGroupId, ProcessGroupCollectiveCount]:

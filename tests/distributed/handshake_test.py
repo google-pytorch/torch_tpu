@@ -273,6 +273,22 @@ class RankCollectiveCountsTest(seed_test_utils.RepeatableTest):
     })
     self.assertNotEqual(counts1, counts5)
 
+  def test_snapshot_is_independent_snapshot(self) -> None:
+    pg1 = ProcessGroupId([0, 1])
+    pg2 = ProcessGroupId([0, 1, 2])
+    counts = RankCollectiveCounts()
+    counts.increment_pg_collective_counts({pg1: 2})
+
+    copied = counts.snapshot()
+    self.assertEqual(copied, counts)
+    self.assertIsNot(copied, counts)
+    self.assertIsNot(copied[pg1], counts[pg1])
+
+    counts.increment_pg_collective_counts({pg1: 3, pg2: 1})
+    self.assertEqual(copied[pg1].collective_count_before, 0)
+    self.assertEqual(copied[pg1].num_collectives_in_graph, 2)
+    self.assertNotIn(pg2, copied)
+
   def test_collective_count_valid(self) -> None:
     pg = ProcessGroupId([0, 1, 2, 3])
     counts = RankCollectiveCounts({
