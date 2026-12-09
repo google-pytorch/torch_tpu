@@ -619,8 +619,6 @@ DYNAMISM_DENY_LISTS: DenyList = {
         "_native_multi_head_attention": {EAGER},
         # ViewPrimitiveShlo does not support slicing a dynamic dimension.
         "as_strided": ALL_MODES,
-        # Fails to inline MLIR functions on bounded inputs.
-        "bincount": {EAGER},
         # embedding_renorm_ validates static shapes via ValidateStaticShape and
         # raises RuntimeError on bounded dynamic inputs.
         "embedding_renorm_": {EAGER},
