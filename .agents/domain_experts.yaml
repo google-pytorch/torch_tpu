@@ -1,0 +1,624 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# TorchTPU semantic domain experts.
+#
+# Domain IDs, descriptions, related_domains, and growing_experts are
+# curated by humans. The experts lists (GitHub handles, most expert
+# first) are regenerated periodically from commit history.
+
+domains:
+  - id: ops/core-lowerings
+    description: >-
+      Core ATen operator kernels and StableHLO lowerings (elementwise math,
+      activations, reductions, comparisons, sorting, scan, tensor creation, and
+      composite-to-native migrations), plus shared op-authoring macros and MLIR
+      builder helpers (TT_KERNEL). Excludes attention, NN layers, linalg/FFT,
+      views/indexing, sparse/ragged, quantization, and RNG ops.
+    related_domains:
+      - ops/nn-layers
+      - ops/dtypes
+      - ops/views-indexing
+      - numerics/precision-tolerances
+    experts:
+      - ghpvnist
+      - zhanyong-wan
+      - adivinpatel04
+      - cbasile-g
+      - haifeng-jin
+      - yilingyuan
+      - mkhanna15
+
+  - id: ops/nn-layers
+    description: >-
+      Neural-network layer operators and StableHLO lowerings, including
+      convolutions, pooling, normalization layers (BatchNorm, LayerNorm,
+      RMSNorm, GroupNorm), softmax, dropout, recurrent ops (RNN, GRU, LSTM),
+      upsampling, and grid sampling. Excludes attention mechanisms
+      (ops/attention) and optimizers (optimizers).
+    related_domains:
+      - ops/core-lowerings
+      - ops/attention
+      - ops/linalg-matmul
+      - numerics/precision-tolerances
+    experts:
+      - adivinpatel04
+      - ghpvnist
+      - cbasile-g
+      - yilingyuan
+      - leehowes
+      - zhanyong-wan
+      - haifeng-jin
+
+  - id: ops/attention
+    description: >-
+      Attention operators and TPU attention kernels, including
+      scaled_dot_product_attention (SDPA), FlashAttention, SplashAttention,
+      FlexAttention, causal/sliding-window/document masks, and attention-fusion
+      or mask-elimination passes.
+    related_domains:
+      - ops/nn-layers
+      - kernels/mosaic-mlir
+      - kernels/pallas
+      - compile/fx-backend
+    experts:
+      - willfroom
+      - tudorpip
+      - ghpvnist
+      - elliotenglishggl
+      - adivinpatel04
+      - lukeboyer
+      - agarwalt
+
+  - id: ops/linalg-matmul
+    description: >-
+      Matrix multiplication operators (mm, bmm, addmm, matmul, linear, einsum),
+      linear algebra decompositions and solvers (torch.linalg.*), and spectral
+      or FFT operators (torch.fft.*). Excludes quantized scaled matmuls
+      (ops/quantization) and ragged/grouped matmuls (ops/sparse-ragged).
+    related_domains:
+      - ops/core-lowerings
+      - ops/quantization
+      - ops/sparse-ragged
+      - numerics/precision-tolerances
+    experts:
+      - adivinpatel04
+      - ghpvnist
+      - agarwalt
+      - gjh8
+      - fcounda
+      - leehowes
+      - haitong
+
+  - id: ops/views-indexing
+    description: >-
+      Strided tensor view decomposition and inversion, in-place and out-variant
+      mutation semantics, slicing, concatenation, splitting, reshaping,
+      permutation, indexing (index, gather, scatter, take), and host-device or
+      cross-dtype tensor copy ops.
+    related_domains:
+      - ops/core-lowerings
+      - runtime/eager-execution
+      - compile/dynamism
+    experts:
+      - benawilson
+      - ghpvnist
+      - gjh8
+      - mkhanna15
+      - cbasile-g
+      - fcounda
+      - zhanyong-wan
+
+  - id: ops/sparse-ragged
+    description: >-
+      SparseCore acceleration, sparse COO and embedding operators (Embedding,
+      EmbeddingBag, sparse_dense_matmul), jagged and nested tensors, and ragged
+      or Mixture-of-Experts operators (ragged_dot, ragged_all_to_all, grouped
+      matmul).
+    related_domains:
+      - ops/linalg-matmul
+      - distributed/collectives
+      - runtime/eager-execution
+    experts:
+      - cbasile-g
+      - pineapplejuice233
+      - songbai-blip
+      - zhanyong-wan
+      - ghpvnist
+      - adamomainz
+      - dighamber
+
+  - id: ops/quantization
+    description: >-
+      Low-bit and quantized computation on TPU, including FP8, FP4, INT8, and
+      INT4 dtypes, block-scaled and rowwise scaled_mm and scaled_grouped_mm
+      kernels, quantization/dequantization lowerings, and torchao integration.
+    related_domains:
+      - ops/linalg-matmul
+      - ops/dtypes
+      - numerics/precision-tolerances
+      - kernels/pallas
+    experts:
+      - adamomainz
+      - chizhang529
+      - ghpvnist
+      - adivinpatel04
+      - minospapa
+
+  - id: ops/dtypes
+    description: >-
+      Standard data-type support, type and scalar promotion, dtype exclusions,
+      and CUDA parity across bfloat16, float16, float64, complex,
+      signed/unsigned integer, and bool tensors. Excludes low-bit quantized
+      formats (ops/quantization) and precision-mode or tolerance tuning
+      (numerics/precision-tolerances).
+    related_domains:
+      - ops/core-lowerings
+      - numerics/precision-tolerances
+      - ops/quantization
+      - testing/op-harness-goldens
+    experts:
+      - adivinpatel04
+      - ghpvnist
+      - zhanyong-wan
+      - chizhang529
+      - cbasile-g
+
+  - id: ops/rng
+    description: >-
+      Random number generation on TPU, including torch.Generator state, seeding
+      (manual_seed, get_rng_state), Philox counter management, cross-device
+      determinism, and random sampling or distribution operators (rand, randn,
+      bernoulli, multinomial, normal, uniform).
+    related_domains:
+      - ops/core-lowerings
+      - runtime/eager-execution
+      - runtime/pjrt-device
+    experts:
+      - haifeng-jin
+      - ghpvnist
+      - zhanyong-wan
+
+  - id: numerics/precision-tolerances
+    description: >-
+      Numerical accuracy parity against CPU/GPU references, MXU matmul precision
+      modes (torch.tpu.precision, allow_excess_precision), lowering precision
+      and numerical stability fixes (NaN/Inf/ULP handling), and operator test
+      tolerance calibration.
+    related_domains:
+      - ops/core-lowerings
+      - ops/dtypes
+      - ops/linalg-matmul
+      - testing/op-harness-goldens
+    experts:
+      - adivinpatel04
+      - ghpvnist
+      - haifeng-jin
+      - zhanyong-wan
+
+  - id: runtime/eager-execution
+    description: >-
+      Eager execution engine (csrc/eager), deferred-op graph construction and
+      materialization, DEFER_AND_FUSE and DEFER_NEVER execution modes, graph
+      splitting, buffer donation, copy-on-write storage, and PrivateUse1 PyTorch
+      dispatcher hooks.
+    related_domains:
+      - runtime/streams-graphs
+      - runtime/pjrt-device
+      - runtime/compilation-cache
+      - ops/views-indexing
+    experts:
+      - benawilson
+      - cbasile-g
+      - zhanyong-wan
+
+  - id: runtime/streams-graphs
+    description: >-
+      TPU streams, events, synchronization primitives, torch.accelerator.Graph
+      capture and replay, asynchronous host-device transfers (pinned H2D/D2H,
+      batch transfers), and device memory management or allocator accounting.
+    related_domains:
+      - runtime/eager-execution
+      - runtime/pjrt-device
+      - runtime/error-handling
+    experts:
+      - benawilson
+      - yilingyuan
+      - jparkerh
+      - cbasile-g
+
+  - id: runtime/pjrt-device
+    description: >-
+      PJRT client and runtime integration (csrc/pjrt), TPU device discovery and
+      initialization, torch.accelerator and torch.tpu device properties, libtpu
+      version gating, TPU hardware generation differences, autoloading, and
+      subprocess fork safety.
+    related_domains:
+      - runtime/eager-execution
+      - runtime/streams-graphs
+      - runtime/compilation-cache
+      - api/public-surface
+    experts:
+      - zhanyong-wan
+      - jparkerh
+      - benawilson
+      - cbasile-g
+      - yilingyuan
+      - bhavya01
+      - haifeng-jin
+
+  - id: runtime/compilation-cache
+    description: >-
+      Multi-tier compilation caching (Tier 1 in-memory, Tier 2 shared memory,
+      Tier 3 persistent cache), AOTAutogradCache integration, cache-key
+      fingerprinting, and executable serialization or runtime ABI versioning.
+    related_domains:
+      - compile/fx-backend
+      - runtime/eager-execution
+      - runtime/pjrt-device
+    experts:
+      - zhanyong-wan
+      - chizhang529
+      - adivinpatel04
+
+  - id: runtime/error-handling
+    description: >-
+      C++ and Python error propagation, user-facing exception types and message
+      formatting conventions, invariant checks, warning hierarchies, and
+      error-coverage tests (errors_test, tpu_errors_test).
+    related_domains:
+      - runtime/eager-execution
+      - api/public-surface
+      - testing/op-harness-goldens
+    experts:
+      - zhanyong-wan
+      - adivinpatel04
+      - ghpvnist
+
+  - id: compile/fx-backend
+    description: >-
+      The torch.compile TPU backend (_internal/compile), TorchDynamo
+      integration, FX graph tracing and passes, AOTAutograd lowering, async
+      compilation, compiled executable dispatch, custom compiler options,
+      torch.export, and scan/control-flow lowering.
+    related_domains:
+      - compile/dynamism
+      - runtime/compilation-cache
+      - runtime/eager-execution
+      - distributed/spmd-parallelism
+    experts:
+      - arfaian
+      - basioli-k
+      - mkhanna15
+      - zhanyong-wan
+      - benawilson
+      - cbasile-g
+      - lukeboyer
+
+  - id: compile/dynamism
+    description: >-
+      Bounded and unbounded dynamic shapes (SymInt, bucketed compilation,
+      ShapeEnv guards, dynamic-shape operator lowerings, and dynamism
+      deny-lists), plus precompiled unbounded-dynamic TPU kernels such as
+      nonzero.
+    related_domains:
+      - compile/fx-backend
+      - ops/views-indexing
+      - kernels/mosaic-mlir
+    experts:
+      - mkhanna15
+      - ryo-not-rio
+      - zhanyong-wan
+      - haitong
+      - salkan0
+
+  - id: kernels/pallas
+    description: >-
+      Pallas and JAX custom kernel interoperability (torch.tpu.pallas.jax_op,
+      get_pallas_mesh), the Pallas kernel verifier (static, interpret, and
+      concurrency model-checking phases), distributed Pallas RDMA kernels, and
+      Tokamax or Helion custom kernel integrations.
+    related_domains:
+      - kernels/mosaic-mlir
+      - distributed/collectives
+      - compile/fx-backend
+      - ops/attention
+    experts:
+      - cbasile-g
+      - willfroom
+      - zhanyong-wan
+      - jparkerh
+      - minospapa
+      - nvgrw
+      - cota
+
+  - id: kernels/mosaic-mlir
+    description: >-
+      Low-level TPU MLIR dialects, custom MLIR compiler passes (csrc/mlir), and
+      the C++ Mosaic TPU / Kiln kernel builder (csrc/internal/mosaic) used to
+      construct and lower native TPU custom calls.
+    related_domains:
+      - kernels/pallas
+      - ops/attention
+      - compile/dynamism
+      - ops/core-lowerings
+    experts:
+      - willfroom
+      - tudorpip
+      - thcmbs
+      - ryo-not-rio
+
+  - id: distributed/collectives
+    description: >-
+      The tpu_dist ProcessGroup backend (c10d), collective op lowerings
+      (all_reduce, all_gather, reduce_scatter, all_to_all, send/recv),
+      c10d::Window RDMA transfers, global replica-group resolution, and
+      distributed launch or slicebuilder environment setup.
+    related_domains:
+      - distributed/spmd-parallelism
+      - runtime/pjrt-device
+      - kernels/pallas
+    experts:
+      - zhanyong-wan
+      - jparkerh
+      - zacmustin
+      - cbasile-g
+      - ghpvnist
+      - bfolie
+      - basioli-k
+
+  - id: distributed/spmd-parallelism
+    description: >-
+      SPMD and MPMD execution safety (@spmd_safe, compilation and dispatch
+      handshake consensus), topology-aware DeviceMesh mapping, multi-slice
+      ICI/DCN parallelism, and distributed training frameworks (DDP, FSDPv2,
+      SimpleFSDP, DTensor, tensor/expert parallelism, activation offloading).
+    related_domains:
+      - distributed/collectives
+      - compile/fx-backend
+      - models/examples-prototypes
+    experts:
+      - basioli-k
+      - bfolie
+
+  - id: api/public-surface
+    description: >-
+      Public Python and C++ API lifecycle and stability stages (tests/api,
+      tt_apis.yaml), experimental/stable/deprecated annotations, environment
+      variable and knob registries, and public API surface scanning and audits.
+    related_domains:
+      - runtime/pjrt-device
+      - runtime/error-handling
+      - docs
+    experts:
+      - zhanyong-wan
+      - yilingyuan
+
+  - id: optimizers
+    description: >-
+      TPU-native optimizers (torch.tpu.optimizers AdamW, Muon, SGD),
+      SingleTraceTrainer single-graph training wrappers, and fused or functional
+      optimizer step implementations.
+    related_domains:
+      - compile/fx-backend
+      - benchmarks/perflab
+      - ops/nn-layers
+    experts:
+      - lukeboyer
+      - adivinpatel04
+      - zhanyong-wan
+      - songbai-blip
+      - yilingyuan
+      - cbasile-g
+      - ghpvnist
+
+  - id: profiling
+    description: >-
+      Performance profiling and tracing on TPU, including torch.tpu.profiler,
+      torch.profiler integration, XProf trace capture, named_scope annotations,
+      performance logging markers, and TPU execution visualizers.
+    related_domains:
+      - benchmarks/perflab
+      - runtime/pjrt-device
+      - runtime/eager-execution
+    experts:
+      - muditgokhale2
+      - bdubey
+      - zhanyong-wan
+      - bhavya01
+      - thcmbs
+      - nvgrw
+      - gjh8
+
+  - id: benchmarks/perflab
+    description: >-
+      Model and layer performance benchmarking frameworks (perflab/), benchmark
+      runners and sweeps, MFU/FLOPs/memory measurement, and benchmark health or
+      known-failure tracking.
+    related_domains:
+      - models/examples-prototypes
+      - profiling
+      - optimizers
+      - infra/internal-tooling
+    experts:
+      - bhavya01
+      - lukeboyer
+      - cbasile-g
+      - gjh8
+      - zhanyong-wan
+      - ghpvnist
+      - pgmoka
+
+  - id: models/examples-prototypes
+    description: >-
+      End-to-end model implementations, training and inference optimization case
+      studies, runnable user examples and sample scripts (examples/), and
+      experimental model prototypes (LLM, MoE, diffusion, vision, LoRA).
+    related_domains:
+      - benchmarks/perflab
+      - distributed/spmd-parallelism
+      - docs
+    experts:
+      - pgmoka
+      - ghpvnist
+      - yaoshiang
+      - mkhanna15
+      - leehowes
+      - bhavya01
+      - vladbelous
+
+  - id: testing/op-harness-goldens
+    description: >-
+      Operator testing infrastructure (op_testing.py, ops_test.py,
+      ops_unit_test.py), GPU reference golden file generation and refreshes, op
+      coverage reporting, and shared Python/C++ test harness utilities.
+    related_domains:
+      - numerics/precision-tolerances
+      - ops/core-lowerings
+      - testing/upstream-pytorch
+      - ci/internal
+    experts:
+      - zhanyong-wan
+      - haifeng-jin
+      - ghpvnist
+      - zacmustin
+
+  - id: testing/upstream-pytorch
+    description: >-
+      Upstream PyTorch device-generic test suites (tests/torch),
+      torch_test_runner, PrivateUse1 test capability declarations, and
+      compatibility shims or upgrades for new PyTorch releases.
+    related_domains:
+      - testing/op-harness-goldens
+      - build/bazel-packaging
+      - ci/github-oss
+    experts:
+      - chizhang529
+      - nvgrw
+
+  - id: testing/model-coverage
+    description: >-
+      Automated large-scale model coverage testing across Hugging Face
+      Transformers, Diffusers, and TIMM suites, including model registries,
+      offline model configurations, input generation, and coverage failure
+      triage.
+    related_domains:
+      - models/examples-prototypes
+      - benchmarks/perflab
+      - testing/op-harness-goldens
+    experts:
+      - yilingyuan
+      - arfaian
+      - haifeng-jin
+
+  - id: build/bazel-packaging
+    description: >-
+      Bazel build rules and Starlark macros (build_files/), Python wheel builds
+      and packaging, Docker containers, remote build configurations, and
+      third-party dependency pins (XLA, PyTorch, Python requirements).
+    related_domains:
+      - ci/github-oss
+      - ci/internal
+      - testing/upstream-pytorch
+    experts:
+      - zhanyong-wan
+      - pganssle-google
+      - jialei-chen
+      - rickeylev
+      - chizhang529
+      - ghpvnist
+      - jparkerh
+
+  - id: ci/github-oss
+    description: >-
+      Open-source GitHub Actions CI workflows (.github/workflows/), self-hosted
+      CPU/TPU runners, OSS presubmit/postsubmit/nightly/release pipelines,
+      GitHub issue and PR automation, and open-source repository syncing.
+    related_domains:
+      - build/bazel-packaging
+      - ci/internal
+      - testing/upstream-pytorch
+    experts:
+      - jialei-chen
+      - zhanyong-wan
+      - pganssle-google
+      - rickeylev
+      - jonathan1920
+      - chizhang529
+      - ghpvnist
+
+  - id: ci/internal
+    description: >-
+      Google-internal CI, test orchestration, presubmit and postsubmit project
+      configurations, custom presubmit lint checks, and internal test sharding,
+      timeout, and sanitizer (ASan, MSan, TSan) configurations.
+    related_domains:
+      - infra/internal-tooling
+      - ci/github-oss
+      - build/bazel-packaging
+      - testing/op-harness-goldens
+    experts:
+      - zhanyong-wan
+      - chizhang529
+      - haifeng-jin
+      - ghpvnist
+      - yilingyuan
+
+  - id: infra/internal-tooling
+    description: >-
+      Google-internal developer tooling, repository automation scripts, custom
+      C++ static analysis (clang-tidy), internal benchmark orchestration and
+      dashboards, and developer productivity utilities.
+    related_domains:
+      - ci/internal
+      - agents/skills-instructions
+      - benchmarks/perflab
+    experts:
+      - zhanyong-wan
+      - bhavya01
+      - yilingyuan
+      - pganssle-google
+      - ghpvnist
+      - lukeboyer
+      - cbasile-g
+
+  - id: agents/skills-instructions
+    description: >-
+      AI coding agent instructions (AGENTS.md), specialized tt-* skills, agent
+      workflows and review plugins, and keeping internal and open-source
+      (.agents/skills/) agent guidance synchronized.
+    related_domains:
+      - infra/internal-tooling
+      - docs
+      - ci/internal
+    experts:
+      - zhanyong-wan
+      - ghpvnist
+
+  - id: docs
+    description: >-
+      Public user and developer documentation (docs/, Markdown guides, API
+      reference pages, tutorials, interactive notebooks, CONTRIBUTING.md,
+      changelogs) and developer handbooks or design documents.
+    related_domains:
+      - api/public-surface
+      - models/examples-prototypes
+      - agents/skills-instructions
+    experts:
+      - zhanyong-wan
+      - leehowes
+      - chrishjones20
+      - ghpvnist
+      - pganssle-google
+      - yilingyuan
