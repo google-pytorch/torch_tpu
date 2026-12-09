@@ -439,6 +439,14 @@ class GraphTest(seed_test_utils.RepeatableTest):
 
     self.assertFalse(self.stream.is_capturing())
 
+  @absltest.skipIf(
+      utils.get_torch_version() < (2, 15),
+      "PyTorch 2.15 generalized"
+      " Optimizer._accelerator_graph_capture_health_check from CUDA/XPU to all"
+      " accelerators (accelerator is not None). On PyTorch < 2.15 it ignores"
+      " TPU graph capture and does not raise RuntimeError when"
+      " capturable=False.",
+  )
   def test_optimizer_step_capture_requires_capturable(self):
     w = torch.ones(4, device="tpu", requires_grad=True)
     w.sum().backward()
