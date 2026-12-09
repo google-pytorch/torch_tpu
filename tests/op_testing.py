@@ -7816,10 +7816,16 @@ class OpInfoTestBase(TorchTpuTestBase):
         out_dtype_override=out_dtype_override,
     )
     if not samples:
+      out_dtype_msg = (
+          f" (out_dtype_override={out_dtype_override})"
+          if out_dtype_override is not None
+          else ""
+      )
       self.fail(
           "No GPU golden samples found for"
-          f" {_op_name_for_logging(op, variant)}() with dtype {dtype}. Please"
-          " re-generate the GPU golden files to cover the new (op, dtype)."
+          f" {_op_name_for_logging(op, variant)}() with dtype"
+          f" {dtype}{out_dtype_msg}. Please re-generate the GPU golden files"
+          " to cover the new (op, dtype)."
       )
     if max_samples == 0:
       return []

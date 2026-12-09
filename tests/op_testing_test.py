@@ -35,6 +35,8 @@ from absl.testing import absltest
 from absl.testing import flagsaver
 from absl.testing import parameterized
 import torch
+from torch._dynamo import utils as dynamo_utils
+from torch._inductor import codecache
 from torch._subclasses import fake_tensor
 from torch.testing._internal import common_methods_invocations
 from torch.utils import _pytree
@@ -2168,6 +2170,209 @@ class OpTestingTest(op_testing.OpInfoTestBase):
     self.assertEqual(
         type(pairs[1][1].output_value).__name__, "BackendCompilerFailed"
     )
+
+  def _seed_compiler_caches(self) -> tuple[types.ModuleType, str]:
+    """Seeds real Dynamo and Inductor caches and schedules restoration."""
+    sentinel_mod = types.ModuleType("_test_inductor_sentinel")
+    sentinel_warn = "_test_dynamo_sentinel_warning"
+    codecache.PyCodeCache.modules.append(sentinel_mod)
+    dynamo_utils.warn_once_cache.add(sentinel_warn)
+
+    def _cleanup() -> None:
+      if sentinel_mod in codecache.PyCodeCache.modules:
+        codecache.PyCodeCache.modules.remove(sentinel_mod)
+      dynamo_utils.warn_once_cache.discard(sentinel_warn)
+
+    self.addCleanup(_cleanup)
+    return sentinel_mod, sentinel_warn
+
+  def test_generate_golden_pairs_frees_compiled_caches_only_when_compiled(self):
+    op = next(op for op in op_db if op.name == "add")
+    samples = [FakeSample("s0", torch.ones(2), (torch.ones(2),), {})]
+    expected_out = torch.full((2,), 2.0)
+    self.golden_device = torch.device("cpu")
+    sentinel_mod, sentinel_warn = self._seed_compiler_caches()
+
+    with (
+        mock.patch.object(
+            op_testing, "_sample_inputs", return_value=samples, autospec=True
+        ),
+        mock.patch.object(
+            self, "_run_op", return_value=expected_out, autospec=True
+        ),
+        mock.patch.object(
+            torch.cuda, "is_available", return_value=True, autospec=True
+        ),
+        mock.patch.object(
+            torch.cuda, "empty_cache", autospec=True
+        ) as mock_empty_cache,
+    ):
+      eager_pairs = self._generate_golden_pairs(
+          op,
+          torch.float32,
+          op_testing.OpVariant.BASE,
+          max_samples=-1,
+          use_compiled=False,
+      )
+      self.assertLen(eager_pairs, 1)
+      test_utils.assert_close(eager_pairs[0][1].output_value, expected_out)
+      self.assertIn(sentinel_mod, codecache.PyCodeCache.modules)
+      self.assertIn(sentinel_warn, dynamo_utils.warn_once_cache)
+      mock_empty_cache.assert_not_called()
+
+      compiled_pairs = self._generate_golden_pairs(
+          op,
+          torch.float32,
+          op_testing.OpVariant.BASE,
+          max_samples=-1,
+          use_compiled=True,
+      )
+      self.assertLen(compiled_pairs, 1)
+      test_utils.assert_close(compiled_pairs[0][1].output_value, expected_out)
+      self.assertNotIn(sentinel_mod, codecache.PyCodeCache.modules)
+      self.assertNotIn(sentinel_warn, dynamo_utils.warn_once_cache)
+      mock_empty_cache.assert_called_once()
+
+  def test_generate_golden_pairs_frees_compiled_caches_on_error(self):
+    op = next(op for op in op_db if op.name == "add")
+    samples = [FakeSample("s0", torch.ones(2), (torch.ones(2),), {})]
+    self.golden_device = torch.device("cpu")
+    sentinel_mod, sentinel_warn = self._seed_compiler_caches()
+
+    with (
+        mock.patch.object(
+            op_testing, "_sample_inputs", return_value=samples, autospec=True
+        ),
+        mock.patch.object(
+            self, "_run_op", side_effect=RuntimeError("boom"), autospec=True
+        ),
+        mock.patch.object(
+            torch.cuda, "is_available", return_value=True, autospec=True
+        ),
+        mock.patch.object(
+            torch.cuda, "empty_cache", autospec=True
+        ) as mock_empty_cache,
+    ):
+      with self.assertRaisesRegex(  # ASSERT_RAISES_OK=Testing finally cleanup.
+          RuntimeError, "boom"
+      ):
+        self._generate_golden_pairs(
+            op,
+            torch.float32,
+            op_testing.OpVariant.BASE,
+            max_samples=-1,
+            use_compiled=True,
+        )
+    self.assertNotIn(sentinel_mod, codecache.PyCodeCache.modules)
+    self.assertNotIn(sentinel_warn, dynamo_utils.warn_once_cache)
+    mock_empty_cache.assert_called_once()
+
+  def test_compiled_mode_fails_on_missing_golden_samples(self):
+    op = next(op for op in op_db if op.name == "add")
+    empty_goldens = op_testing.GoldenGpuData()
+    with (
+        flagsaver.flagsaver(
+            test_mode=op_testing.TestMode.TORCH_TPU_VS_GPU,
+            use_compiled=True,
+        ),
+        mock.patch.object(op_testing, "_GOLDEN_GPU_DATA", empty_goldens),
+    ):
+      with self.assertRaisesRegex(  # ASSERT_RAISES_OK=Testing missing golden failure.
+          AssertionError, "No GPU golden samples found"
+      ):
+        self._get_golden_input_output_pairs(
+            op=op,
+            dtype=torch.float32,
+            variant=op_testing.OpVariant.BASE,
+            use_compiled=True,
+            max_samples=None,
+        )
+      with self.assertRaisesRegex(  # ASSERT_RAISES_OK=Testing missing out-cast golden failure.
+          AssertionError, r"out_dtype_override=torch\.float64"
+      ):
+        self._get_golden_input_output_pairs(
+            op=op,
+            dtype=torch.float32,
+            variant=op_testing.OpVariant.OUT,
+            use_compiled=True,
+            max_samples=None,
+            out_dtype_override=torch.float64,
+        )
+
+  def test_do_test_op_compiled_fails_when_zero_subtests_run(self):
+    class InductorError(Exception):
+      pass
+
+    sample_in = op_testing.OpInput(
+        FakeSample("s", torch.ones(2), (torch.ones(2),), {})
+    )
+    writer = op_testing.GoldenGpuData()
+    writer.add(
+        self._testMethodName,
+        op_testing.OpVariant.BASE,
+        torch.float32,
+        sample_in,
+        op_testing.OpOutput(InductorError("triton fail")),
+    )
+    golden_data = op_testing.GoldenGpuData()
+    golden_data.merge_plistlib_pytree(writer.to_plistlib_pytree())
+    exclude_non_f32 = tuple(
+        d for d in op_testing.UNQUANTIZED_NUMERIC_DTYPES if d != torch.float32
+    )
+    with (
+        flagsaver.flagsaver(
+            test_mode=op_testing.TestMode.TORCH_TPU_VS_GPU,
+            use_compiled=True,
+        ),
+        mock.patch.object(op_testing, "_GOLDEN_GPU_DATA", golden_data),
+    ):
+      # Even when recorded samples are compiler failures, filtering every sample
+      # via skip_if must fail the zero-subtest guard.
+      with self.assertRaisesRegex(  # ASSERT_RAISES_OK=Testing 0-subtest guard in compiled mode.
+          AssertionError, "executed 0 subtests"
+      ):
+        self.do_test_op(
+            "add",
+            check_out_variant=False,
+            exclude_dtypes=exclude_non_f32,
+            exclude_inplace_dtypes=op_testing.UNQUANTIZED_NUMERIC_DTYPES,
+            skip_if=lambda _variant, _op_input: True,
+        )
+
+  def test_do_test_op_compiled_counts_visible_compiler_failure_skip(self):
+    class InductorError(Exception):
+      pass
+
+    sample_in = op_testing.OpInput(
+        FakeSample("s", torch.ones(2), (torch.ones(2),), {})
+    )
+    writer = op_testing.GoldenGpuData()
+    writer.add(
+        self._testMethodName,
+        op_testing.OpVariant.BASE,
+        torch.float32,
+        sample_in,
+        op_testing.OpOutput(InductorError("triton fail")),
+    )
+    golden_data = op_testing.GoldenGpuData()
+    golden_data.merge_plistlib_pytree(writer.to_plistlib_pytree())
+    exclude_non_f32 = tuple(
+        d for d in op_testing.UNQUANTIZED_NUMERIC_DTYPES if d != torch.float32
+    )
+    with (
+        flagsaver.flagsaver(
+            test_mode=op_testing.TestMode.TORCH_TPU_VS_GPU,
+            use_compiled=True,
+        ),
+        mock.patch.object(op_testing, "_GOLDEN_GPU_DATA", golden_data),
+    ):
+      self.do_test_op(
+          "add",
+          check_out_variant=False,
+          exclude_dtypes=exclude_non_f32,
+          exclude_inplace_dtypes=op_testing.UNQUANTIZED_NUMERIC_DTYPES,
+      )
+    self.assertEqual(self._subtests_run, 1)
 
 
 @dataclasses.dataclass(frozen=True)
