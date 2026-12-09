@@ -963,7 +963,8 @@ absl::StatusOr<mlir::MlirOp> BuildRngStateUpdateShlo(mlir::MlirOp state,
 //  - Collapse: [AxBxC] -> [A*BxC]
 //  - Flatten: [AxBxC] -> [A*B*C] (special case of collapse, full collapse)
 //  - Expand:   [A*B] -> [AxB]
-//  - TransposeLike: [Ax1xBx1] -> [1xAx1xB] (only 1s can move around)
+//  - TransposeLike: [Ax1xBx1] -> [1xAx1xB] or [AxBx1xC] -> [Ax1x1xBxC]
+//                   (size-1 dims can be added, removed, or moved around)
 //
 // This list may expand as support is added for other reshape types, such as:
 //   - [AxB] -> [AxB] no-op
@@ -1017,7 +1018,9 @@ absl::StatusOr<ReshapeReassociation> GetReshapeReassociation(
 // the dimension mapping and propagate upper bounds from `op` to the output.
 // Supported transitions (others return `error::kInvalidArgument`):
 //   - Full flatten to rank 1 (e.g., `[a, b, c] -> [a*b*c]`).
-//   - Same-rank moves of size-1 dims (e.g., `[1, a, b, 1] -> [a, 1, 1, b]`).
+//   - Adding, removing, or moving size-1 dims while preserving non-1 dim order
+//     (e.g., `[1, a, b, 1] -> [a, 1, 1, b]`, `[a, b, 1, c] -> [a, 1, 1, b,
+//     c]`).
 //   - Contiguous collapse or expand (e.g., `[a, b, c] -> [a*b, c]`,
 //     `[a, b*c] -> [a, b, c]`), provided each expanded bounded dim maps to a
 //     single output dim or a group with exactly one non-unit (`!= 1`) dim.

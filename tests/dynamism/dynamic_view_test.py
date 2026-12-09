@@ -705,6 +705,27 @@ class DynamicViewTest(seed_test_utils.RepeatableTest):
         "Unsupported view decomposition", str(cm.exception.inner_exception)
     )
 
+  def test_cross_rank_unit_dim_view_dynamic_broadcast(self):
+    """Tests broadcasting a view that moves a size-1 dim across a dynamic dim."""
+
+    class Model(torch.nn.Module):
+
+      def forward(self, x):
+        # [4, seq, 1, 32] -> [4, 1, 1, seq, 32] -> [4, 1, 2, seq, 32].
+        return x.transpose(1, 2).unsqueeze(2).expand(-1, -1, 2, -1, -1) + 1.0
+
+    model_cpu = Model()
+    torch._dynamo.reset()  # pylint: disable=protected-access
+    compiled_model = torch.compile(Model(), backend="tpu", dynamic=None)
+
+    with torch.no_grad():
+      for seq_len in (12, 20, 16):
+        x_cpu = torch.randn(4, seq_len, 1, 32)
+        x_tpu = x_cpu.to(self.device)
+        torch._dynamo.mark_dynamic(x_tpu, 1, min=4, max=32)  # pylint: disable=protected-access
+        out_tpu = compiled_model(x_tpu)
+        utils.assert_close(out_tpu.cpu(), model_cpu(x_cpu))
+
 
 def _storage_numel(tensor: torch.Tensor) -> int:
   return tensor.untyped_storage().nbytes() // tensor.element_size()

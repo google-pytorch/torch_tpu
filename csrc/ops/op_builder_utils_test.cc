@@ -1422,7 +1422,21 @@ INSTANTIATE_TEST_SUITE_P(
           /*static_output_shape=*/{4, 6, 6, 5, 1, 1},
           /*expected_bounded_output_shape=*/{10, 10, 6, 5, 1, 1},
           /*expected_output_bounded=*/
-          {true, true, false, false, false, false}}}),
+          {true, true, false, false, false, false}},
+         {"TransposeLikeCrossRankExpand",
+          /*bounded_input_shape=*/{4, 128, 1, 32},
+          /*bound_dims=*/{1},
+          /*static_input_shape=*/{4, 128, 1, 32},
+          /*static_output_shape=*/{4, 1, 1, 128, 32},
+          /*expected_bounded_output_shape=*/{4, 1, 1, 128, 32},
+          /*expected_output_bounded=*/{false, false, false, true, false}},
+         {"TransposeLikeCrossRankShrinkMultipleBoundedDims",
+          /*bounded_input_shape=*/{10, 1, 1, 20, 32},
+          /*bound_dims=*/{0, 3},
+          /*static_input_shape=*/{6, 1, 1, 12, 32},
+          /*static_output_shape=*/{6, 12, 1, 32},
+          /*expected_bounded_output_shape=*/{10, 20, 1, 32},
+          /*expected_output_bounded=*/{true, true, false, false}}}),
     [](const testing::TestParamInfo<
         DynamicReshapeFromStaticDimensionsTest::ParamType>& info) {
       return info.param.test_name;
@@ -1474,6 +1488,42 @@ TEST(DynamicReshapeFromStaticDimensions, ErrorNonTransposeLikeReshape) {
       result.reshaped_op.status().message(),
       testing::HasSubstr(
           "reshape reassociation not supported for same sized reshapes"));
+}
+
+TEST(DynamicReshapeFromStaticDimensions, ErrorTransposeLikeBoundedUnitDim) {
+  Dimensions bounded_input_shape = {4, 1, 8};
+  int64_t bound_dim = 1;
+  Dimensions static_input_shape = {4, 1, 8};
+  Dimensions static_output_shape = {4, 8, 1};
+  OpBuilderUtilsBuilder op_builder_utils_builder;
+  ReshapeTestResult result =
+      BuildReshapeGraph(bounded_input_shape, {bound_dim}, static_input_shape,
+                        static_output_shape, op_builder_utils_builder);
+  ASSERT_FALSE(result.reshaped_op.ok());
+  EXPECT_EQ(result.reshaped_op.status().code(), error::kInternal);
+  EXPECT_THAT(
+      result.reshaped_op.status().message(),
+      testing::HasSubstr("bounded input dimension 1 has static size 1"));
+  ExpectRaisedAsC10Error(result.reshaped_op.status());
+}
+
+TEST(DynamicReshapeFromStaticDimensions,
+     ErrorTransposeLikeTrailingBoundedUnitDim) {
+  // The output runs out of non-1 dimensions before the input does, so the
+  // trailing bounded size-1 input dimension is only checked if the scan
+  // continues until both shapes are exhausted.
+  Dimensions bounded_input_shape = {4, 1, 32, 1};
+  int64_t bound_dim = 3;
+  Dimensions static_input_shape = {4, 1, 32, 1};
+  Dimensions static_output_shape = {1, 4, 32};
+  OpBuilderUtilsBuilder op_builder_utils_builder;
+  ReshapeTestResult result =
+      BuildReshapeGraph(bounded_input_shape, {bound_dim}, static_input_shape,
+                        static_output_shape, op_builder_utils_builder);
+  EXPECT_THAT(
+      result.reshaped_op,
+      StatusIs(error::kInternal,
+               HasSubstr("bounded input dimension 3 has static size 1")));
 }
 
 // Returns the indices of the bounded dims of `op`.

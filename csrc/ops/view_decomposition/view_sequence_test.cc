@@ -431,6 +431,24 @@ TEST(SymbolicViewPrimitive, ReshapeViewCacheKeys) {
   EXPECT_THAT(
       param_keys,
       ElementsAre(Pair("view", Fingerprint("reshape:transpose_like:d1=1"))));
+
+  ViewSequence transpose_like_cross_rank_expand = {ReshapePrimitive{
+      .base_sizes = {4, 128, 1, 32}, .new_sizes = {4, 1, 1, 128, 32}}};
+  TT_ASSERT_OK_AND_ASSIGN(param_keys,
+                          ViewSequenceCacheKey(transpose_like_cross_rank_expand,
+                                               *tensor.unsafeGetTensorImpl()));
+  EXPECT_THAT(param_keys,
+              ElementsAre(Pair(
+                  "view", Fingerprint("reshape:transpose_like:d1=1,d2=1"))));
+
+  ViewSequence transpose_like_cross_rank_shrink = {ReshapePrimitive{
+      .base_sizes = {4, 1, 1, 128, 32}, .new_sizes = {4, 128, 1, 32}}};
+  TT_ASSERT_OK_AND_ASSIGN(param_keys,
+                          ViewSequenceCacheKey(transpose_like_cross_rank_shrink,
+                                               *tensor.unsafeGetTensorImpl()));
+  EXPECT_THAT(
+      param_keys,
+      ElementsAre(Pair("view", Fingerprint("reshape:transpose_like:d2=1"))));
 }
 
 TEST(SymbolicViewPrimitive, TransposeViewCacheKeys) {

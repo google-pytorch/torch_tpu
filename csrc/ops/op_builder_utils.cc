@@ -2304,28 +2304,34 @@ absl::Status HandleTransposeLikeReshape(
     mlir::MlirOp op, const mlir::stablehlo::Dimensions& op_dims,
     const Dimensions& shape_before, const Dimensions& shape_after,
     mlir::SmallVector<mlir::stablehlo::DimensionInfo>& output_dims) {
-  // Transpose-like: ranks are same, non-1 dimensions don't move relative to
-  // each other. We extract core shapes and mappings to transfer bounds.
-  ABSL_CHECK(  // CRASH_OK=a valid transpose-like reshape requires this.
-      shape_before.size() == shape_after.size())
-      << "mismatched ranks for transpose-like reshape "
-      << ShapeTransitionToString(shape_before, shape_after);
-  int rank = shape_before.size();
+  // Transpose-like: non-1 dimensions keep their relative order across
+  // `shape_before` and `shape_after`, while size-1 dimensions may be added,
+  // removed, or moved. We map non-1 dimensions to transfer bounds.
+  const int rank_before = shape_before.size();
+  const int rank_after = shape_after.size();
 
-  for (int i = 0, j = 0; i < rank || j < rank; ++i, ++j) {
+  for (int i = 0, j = 0; i < rank_before || j < rank_after; ++i, ++j) {
     // Find the next non-one dimension in both input and output shapes.
-    while (i < rank && shape_before[i] == 1) {
+    while (i < rank_before && shape_before[i] == 1) {
+      TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=MarkDynamic requires
+                     // lower_bound >= 2, so public Python APIs cannot
+                     // mark a size-1 dimension as bounded dynamic.
+          !op_dims[i].boundOp.has_value(), error::kInternal)
+          << "bounded input dimension " << i
+          << " has static size 1 when reshaping "
+          << ShapeTransitionToString(shape_before, shape_after)
+          << "; this is a TorchTPU bug";
       ++i;
     }
-    while (j < rank && shape_after[j] == 1) {
+    while (j < rank_after && shape_after[j] == 1) {
       ++j;
     }
 
     // If we've reached the end of either shape, we must have also reached
     // the end of the other shape for a valid transpose-like reshape.
-    if (i == rank || j == rank) {
+    if (i == rank_before || j == rank_after) {
       ABSL_CHECK(  // CRASH_OK=invalid transpose-like reshape
-          i == rank && j == rank)
+          i == rank_before && j == rank_after)
           << "mismatched non-one dimensions for transpose-like reshape "
           << ShapeTransitionToString(shape_before, shape_after);
       return absl::OkStatus();
@@ -2437,6 +2443,13 @@ absl::StatusOr<ReshapeReassociation> GetReshapeReassociation(
   // and the bound value.
   auto reassociation = GetReassociationIndicesForReshape(static_shape_before,
                                                          static_shape_after);
+  if (!reassociation.has_value() &&
+      GetCoreShape(static_shape_before) == GetCoreShape(static_shape_after)) {
+    // Moving size-1 dimensions across non-1 dimensions while changing rank
+    // cannot be represented as a contiguous collapse/expand, but leaves the
+    // non-1 core shape unchanged.
+    return ReshapeReassociation{ReshapeType::kTransposeLike, {}};
+  }
 
   TT_RET_CHECK(reassociation.has_value(), error::kInvalidArgument)
       << "unable to determine reassociation indices "
