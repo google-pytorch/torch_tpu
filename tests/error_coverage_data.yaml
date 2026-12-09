@@ -220,7 +220,7 @@ csrc/ops/op_builder_utils.cc: {total: 32, infeasible: 13}
 csrc/ops/op_builder_utils.h: {total: 2, infeasible: 1}
 csrc/ops/polygamma/polygamma_aten_kernels.cc: {total: 3, infeasible: 0}
 csrc/ops/pooling/adaptive_avg_pool_aten_kernels.cc: {total: 14, infeasible: 0}
-csrc/ops/pooling/adaptive_max_pool_aten_kernels.cc: {total: 8, infeasible: 0}
+csrc/ops/pooling/adaptive_max_pool_aten_kernels.cc: {total: 9, infeasible: 0}
 csrc/ops/pooling/avg_pool_aten_kernels.cc: {total: 7, infeasible: 1}
 csrc/ops/pooling/max_pool_aten_kernels.cc: {total: 6, infeasible: 2}
 csrc/ops/pooling/pooling.cc: {total: 2, infeasible: 1}
