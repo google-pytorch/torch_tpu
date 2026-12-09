@@ -169,6 +169,38 @@ class TraceContextTest(seed_test_utils.RepeatableTest):
     ):
       fut.result()
 
+  def test_export_mlir_text(self):
+    x = torch.randn(4, 4, device="tpu")
+    unused = torch.ones(4, 4, device="tpu") * 99.0
+    custom_layout = torch.tpu.TpuLayout(minor_to_major=[0, 1])
+    with torch.tpu.LayoutContext(custom_layout):
+      y = torch.randn(4, 4).to("tpu")
+
+    with trace_context.trace_context() as ctx:
+      ph_x, ph_unused, ph_y = ctx.prepare_inputs([x, unused, y])
+      out = ph_x + ph_y * 2.0
+      mlir_text = ctx.export_mlir_text(
+          [out],
+          [ph_x, ph_unused, ph_y],
+          donated_inputs=[0],
+          module_name="my-model.layer_0",
+      )
+      mlir_debug = ctx.export_mlir_text([out], [ph_x, ph_y], debug_info=True)
+      exe = ctx.compile([out], [ph_x, ph_y])
+
+    self.assertIsInstance(mlir_text, str)
+    self.assertIn("stablehlo", mlir_text)
+    self.assertIn("my_model_layer_0", mlir_text)
+    self.assertIn("jax.buffer_donor = true", mlir_text)
+    self.assertIn("mhlo.layout_mode", mlir_text)
+    self.assertIn("%arg0", mlir_text)
+    self.assertIn("%arg2", mlir_text)
+    self.assertNotIn("%arg3", mlir_text)
+    self.assertIsInstance(mlir_debug, str)
+    self.assertIn("loc(", mlir_debug)
+    (res,) = exe([x, y])
+    test_utils.assert_close(res.cpu(), (x + y * 2.0).cpu())
+
   def test_prepare_inputs_decouples_sliced_views_and_preserves_layouts(self):
     pool_64 = torch.arange(64, dtype=torch.float32, device="tpu")
     pool_16 = torch.arange(16, dtype=torch.float32, device="tpu") * 3.0
@@ -546,6 +578,10 @@ class TraceContextTest(seed_test_utils.RepeatableTest):
     ):
       for method_name, call in (
           ("prepare_inputs", lambda c=inactive_ctx: c.prepare_inputs([x])),
+          (
+              "export_mlir_text",
+              lambda c=inactive_ctx: c.export_mlir_text([out], [ph_x]),
+          ),
           ("compile", lambda c=inactive_ctx: c.compile([out], [ph_x])),
           (
               "compile_async",
@@ -743,6 +779,10 @@ class TraceContextTest(seed_test_utils.RepeatableTest):
         ("trace_context", lambda x: _enter(trace_context.trace_context(), x)),
         ("precreated_trace_context", lambda x: _enter(precreated_ctx, x)),
         ("prepare_inputs", lambda x: precreated_ctx.prepare_inputs([x])),
+        (
+            "export_mlir_text",
+            lambda x: precreated_ctx.export_mlir_text([x], [x]),
+        ),
         ("compile", lambda x: precreated_ctx.compile([x], [x])),
         ("compile_async", lambda x: precreated_ctx.compile_async([x], [x])),
     ):
@@ -761,12 +801,19 @@ class TraceContextTest(seed_test_utils.RepeatableTest):
     with torch.inference_mode():
       with trace_context.trace_context() as ctx:
         (ph,) = ctx.prepare_inputs([x])
-        exe = ctx.compile([ph * 2.0], [ph])
+        out = ph * 2.0
+        mlir_text = ctx.export_mlir_text([out], [ph])
+        exe = ctx.compile([out], [ph])
         ph.add_(1.0)
         with self.assertRaisesRegex(  # ASSERT_RAISES_OK=validation
             ValueError, "modified in-place"
         ):
           ctx.compile([ph + 1.0], [ph])
+        with self.assertRaisesRegex(  # ASSERT_RAISES_OK=validation
+            ValueError, "modified in-place"
+        ):
+          ctx.export_mlir_text([ph + 1.0], [ph])
+      self.assertIn("stablehlo", mlir_text)
       test_utils.assert_close(exe([x])[0].cpu(), (x * 2.0).cpu())
 
     # `.data`, `copy_` aliasing (concrete and placeholder), and functional

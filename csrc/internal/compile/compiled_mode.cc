@@ -319,7 +319,11 @@ absl::StatusOr<at::Tensor> MakePlaceholder(Shape shape, bool requires_grad,
 
 absl::StatusOr<ContextedModule> ExtractMlirFromGraph(
     const std::vector<at::Tensor>& arg_tensors,
-    const std::vector<at::Tensor>& result_tensors, bool use_stablehlo_bounds) {
+    const std::vector<at::Tensor>& result_tensors,
+    const bool use_stablehlo_bounds,
+    const absl::Span<const CustomLayout> argument_layouts,
+    const absl::Span<const int64_t> donated_inputs,
+    const std::optional<std::string_view> module_name) {
   // Use artificial python context for compiled mode to that modules have better
   // names when dumped. Currently this will always point to `_export_to_fx`, and
   // can be improved in the future, but it is useful for distinguishing torch
@@ -373,7 +377,9 @@ absl::StatusOr<ContextedModule> ExtractMlirFromGraph(
       [&]  // REF_CAPTURE_OK=called synchronously
       (mlir::MLIRContext& mlir_context)
           -> absl::StatusOr<mlir::OwningOpRef<mlir::ModuleOp>> {
-        return traversal->BuildMlirModule(mlir_context, use_stablehlo_bounds);
+        return traversal->BuildMlirModule(mlir_context, use_stablehlo_bounds,
+                                          donated_inputs, module_name,
+                                          argument_layouts);
       });
 }
 
