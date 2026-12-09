@@ -3584,7 +3584,7 @@ torch_tpu_py_test(
         "requires-tpu-v5lite",
         "requires-tpu-v7x",
     ],
-    shard_count = 4,
+    shard_count = 25,
     deps = [
         ":seed_test_utils",
         "//shims/absl_py/testing:absltest",
