@@ -12,15 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Domain experts for this package:
-# jialei-chen
-# pganssle-google
-# chizhang529
-# jparkerh
-# gr455
-# cbasile-g
-# basioli-k
-
 load("//:visibility.bzl", "PACKAGE_DEFAULT_VISIBILITY")
 
 package(default_visibility = PACKAGE_DEFAULT_VISIBILITY)

@@ -12,15 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Domain experts for this package:
-# minospapa
-# cbasile-g
-# haifeng-jin
-# zhanyong-wan
-# ghpvnist
-# ryo-not-rio
-# nvgrw
-
 load(
     "//build_files:build_defs.bzl",
     "REQUIRES_V5_MULTI_DEVICE",

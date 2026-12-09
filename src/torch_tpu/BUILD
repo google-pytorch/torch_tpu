@@ -12,11 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Domain experts for this package:
-# zhanyong-wan
-# chizhang529
-# cbasile-g
-
 load("@rules_license//rules:license.bzl", "license")
 load("@torch_tpu_version//:version.bzl", "WHEEL_VERSION")  # copybara:comment(oss-only)
 load(

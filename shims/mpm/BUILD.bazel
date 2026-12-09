@@ -1,5 +1,1 @@
-# Domain experts for this package:
-# pganssle-google
-# chizhang529
-
 exports_files(["genmpm.bzl"])

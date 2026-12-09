@@ -33,8 +33,8 @@ and the steps to implement and register an API.
 ## 1. Design Docs & Approvals
 
 *   Non-trivial architectural changes or new public APIs need a design doc
-    reviewed by the API owners (the domain experts listed in `tests/api/BUILD`)
-    before implementation.
+    reviewed by the API owners (the `api/public-surface` domain experts in
+    `.agents/domain_experts.yaml`) before implementation.
 *   Any change to `tests/api/tt_apis.yaml` requires approval from the API
     owners.
 *   The pull request description must state the user-facing rationale and API

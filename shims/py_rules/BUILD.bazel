@@ -12,10 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Domain experts for this package:
-# zhanyong-wan
-# pganssle-google
-
 load("//shims/build_defs_testing:bzl_library.bzl", "bzl_library")
 
 package(

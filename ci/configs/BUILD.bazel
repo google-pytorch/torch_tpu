@@ -12,10 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Domain experts for this package:
-# jialei-chen
-# chizhang529
-
 load("@rules_shell//shell:sh_binary.bzl", "sh_binary")
 
 sh_binary(
