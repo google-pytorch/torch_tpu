@@ -21,6 +21,7 @@
 #include <sys/mman.h>
 
 #include <atomic>
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <ostream>
@@ -43,6 +44,7 @@
 #include "csrc/pjrt/pjrt_state.h"
 #include "xla/pjrt/pjrt_abi_version.h"
 #include "xla/pjrt/pjrt_client.h"
+#include "xla/pjrt/pjrt_compiler.h"
 #include "xla/pjrt/pjrt_device_dimensions.h"
 #include "xla/pjrt/pjrt_executable.h"
 #include "xla/pjrt/proto/pjrt_abi_version.pb.h"
@@ -95,10 +97,33 @@ absl::StatusOr<std::string> GetPjRtVersion(const xla::PjRtClient& client) {
     TT_RETURN_IF_ERROR(abi_version.status());
   }
 
+  // Include the single-slice PJRT topology fingerprint.
+  std::string topology_fp = "unavailable";
+  const absl::StatusOr<const xla::PjRtTopologyDescription*> topology =
+      client.GetTopologyDescription();
+  if (topology.ok() && *topology != nullptr) {
+    const absl::StatusOr<uint64_t> fp = (*topology)->Fingerprint();
+    if (fp.ok()) {
+      topology_fp = absl::StrCat(absl::Hex(*fp, absl::kZeroPad16));
+    } else if (!absl::IsUnimplemented(fp.status())) {
+      TT_RETURN_IF_ERROR(fp.status());
+    }
+  } else if (!topology.ok() && !absl::IsUnimplemented(topology.status())) {
+    TT_RETURN_IF_ERROR(topology.status());
+  }
+  // MegaScale's GetTopologyDescription() describes only one slice; also
+  // include global device count and slice_index presence.
+  const bool is_multislice =
+      !client.devices().empty() &&
+      client.devices()[0]->Attributes().contains("slice_index");
+
   // Get the full version string.
   return absl::StrCat(client.platform_version(),
                       "\nC API version: ", attrib.pjrt_c_api_major_version, ".",
                       attrib.pjrt_c_api_minor_version,
+                      "\nTopology: ", topology_fp,
+                      " (devices=", client.device_count(),
+                      is_multislice ? ", multislice)" : ")",
                       "\nRuntime ABI fingerprint: ", abi_fingerprint);
 }
 
