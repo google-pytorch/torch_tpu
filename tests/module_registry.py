@@ -1022,21 +1022,25 @@ class TorchvisionProvider(BaseProvider):
           f"load_weights cannot be set to True for {name} when no cache"
           " directory is available."
       )
+    lower_name = name.lower()
     if any(
-        k in name.lower() for k in ("mvit", "r3d", "mc3", "r2plus1d", "s3d")
+        k in lower_name
+        for k in ("mvit", "r3d", "mc3", "r2plus1d", "s3d", "swin3d")
     ):
       default_shape = (1, 3, 16, 224, 224)
     else:
       default_shape = (1, 3, 224, 224)
+    is_optical_flow = lower_name.startswith("raft")
 
     def _torchvision_input_factory(shape=None, device="cpu"):
       g = torch.Generator(device="cpu").manual_seed(42)
+      input_shape = shape if shape is not None else default_shape
+      if is_optical_flow:
+        img1 = torch.randn(input_shape, generator=g).to(device)
+        img2 = torch.randn(input_shape, generator=g).to(device)
+        return ((img1, img2), {})
       return (
-          (
-              torch.randn(
-                  shape if shape is not None else default_shape, generator=g
-              ).to(device),
-          ),
+          (torch.randn(input_shape, generator=g).to(device),),
           {},
       )
 

@@ -3851,6 +3851,23 @@ class ModuleRegistryTest(seed_test_utils.RepeatableTest):
             provider._load_config_and_model_dir(model_name, load_weights=False)
           mock_gcs.assert_called_once_with(f"{model_name}/config.json")
 
+  def test_torchvision_swin3d_and_raft_inputs(self):
+    provider = module_registry.TorchvisionProvider()
+    swin_args, swin_kwargs = provider.get_module_spec(
+        "swin3d_b"
+    ).sample_inputs_factory(device="meta")
+    self.assertLen(swin_args, 1)
+    self.assertEqual(tuple(swin_args[0].shape), (1, 3, 16, 224, 224))
+    self.assertEmpty(swin_kwargs)
+
+    raft_args, raft_kwargs = provider.get_module_spec(
+        "raft_large"
+    ).sample_inputs_factory(device="meta")
+    self.assertLen(raft_args, 2)
+    self.assertEqual(tuple(raft_args[0].shape), (1, 3, 224, 224))
+    self.assertEqual(tuple(raft_args[1].shape), (1, 3, 224, 224))
+    self.assertEmpty(raft_kwargs)
+
 
 if __name__ == "__main__":
   absltest.main()
