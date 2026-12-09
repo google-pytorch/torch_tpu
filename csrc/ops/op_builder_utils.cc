@@ -56,6 +56,7 @@
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/SmallVectorExtras.h"
+#include "llvm/ADT/StringRef.h"
 #include "llvm/Support/raw_ostream.h"
 #include "mlir/Bytecode/BytecodeWriter.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
@@ -1877,6 +1878,75 @@ mlir::MlirOp ClampLike(mlir::MlirOp min, mlir::MlirOp operand,
   // Same semantics as stablehlo.clamp: min(max(operand, min), max).
   mlir::MlirOp lower_clamped = stablehlo::Max(operand, min);
   return stablehlo::Min(lower_clamped, max);
+}
+
+absl::StatusOr<TopKLikeResults> TopKLike(mlir::MlirOp operand, const int64_t k,
+                                         const TopKStability stability) {
+  const mlir::RankedTensorType operand_type = GetTensorTypeOrDie(operand);
+  const int64_t rank = operand_type.getRank();
+  ABSL_CHECK_GE(rank, 1)  // CRASH_OK=internal invariant.
+      << "TopKLike requires operand rank >= 1, got " << rank
+      << ". This is a TorchTPU bug.";
+  ABSL_CHECK_GE(k, 0)  // CRASH_OK=internal invariant.
+      << "TopKLike requires k >= 0, got " << k << ". This is a TorchTPU bug.";
+  const bool is_stable = stability == TopKStability::kStable;
+
+  if (operand_type.hasStaticShape()) {
+    llvm::SmallVector<mlir::MlirOp, 2> outputs =
+        mlir::chlo::TopK(operand, static_cast<uint64_t>(k), is_stable);
+    return TopKLikeResults{.values = outputs[0], .indices = outputs[1]};
+  }
+
+  TT_RETURN_IF_ERROR(ValidateDynamicBoundsFitInt32(operand));
+  const int64_t last_dim = rank - 1;
+  if (!operand_type.isDynamicDim(last_dim)) {
+    StaticAtBounds static_operand = MakeStaticAtBounds(operand);
+    llvm::SmallVector<mlir::MlirOp, 2> outputs = mlir::chlo::TopK(
+        static_operand.op, static_cast<uint64_t>(k), is_stable);
+    return TopKLikeResults{
+        .values =
+            RestoreDynamicDimSizes(outputs[0], static_operand.runtime_sizes),
+        .indices =
+            RestoreDynamicDimSizes(outputs[1], static_operand.runtime_sizes),
+    };
+  }
+
+  mlir::MlirBuilder& builder = operand.getBuilder();
+  const mlir::Type elem_type = operand_type.getElementType();
+  const mlir::Type i32_type = builder.getOpBuilder().getI32Type();
+  mlir::MlirOp indices =
+      stablehlo::IotaLike(operand, last_dim, mlir::ElementType::I32);
+  auto comparator = [elem_type, i32_type](mlir::RegionBuilder& rb) {
+    mlir::OpBuilder& op_builder = rb.getOpBuilder();
+    std::optional<llvm::StringRef> compare_type = std::nullopt;
+    if (mlir::isa<mlir::FloatType>(elem_type)) {
+      compare_type = "TOTALORDER";
+    }
+    stablehlo::buildSortComparisonBody(
+        {elem_type, i32_type}, stablehlo::ComparisonDirection::GT, compare_type,
+        &rb.getRegion(), &op_builder);
+  };
+  const llvm::SmallVector<mlir::MlirOp> sorted = stablehlo::Sort(
+      builder, {operand, indices}, comparator, last_dim, is_stable);
+
+  const Dimensions starts(rank, 0);
+  Dimensions limits = GetStaticShape(operand);
+  ABSL_CHECK_LE(k, limits[last_dim])  // CRASH_OK=internal invariant.
+      << "TopKLike requires k <= upper bound (" << limits[last_dim] << "), got "
+      << k << ". This is a TorchTPU bug.";
+  limits[last_dim] = k;
+  const Dimensions strides(rank, 1);
+
+  std::vector<std::optional<mlir::MlirOp>> out_runtime_sizes(rank);
+  for (int64_t dim = 0; dim < last_dim; ++dim) {
+    if (operand_type.isDynamicDim(dim)) {
+      out_runtime_sizes[dim] = stablehlo::GetDimensionSize(operand, dim);
+    }
+  }
+  return TopKLikeResults{
+      .values = Slice(sorted[0], starts, limits, strides, out_runtime_sizes),
+      .indices = Slice(sorted[1], starts, limits, strides, out_runtime_sizes),
+  };
 }
 
 mlir::MlirOp GetNumElements(mlir::MlirOp input, mlir::Type element_type,

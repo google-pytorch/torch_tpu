@@ -28,13 +28,11 @@
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/Support/LLVM.h"
 #include "stablehlo/integrations/cpp/builder/AttrTypeBuilderUtil.h"
-#include "stablehlo/integrations/cpp/builder/ChloBuilder.h"
 #include "stablehlo/integrations/cpp/builder/MlirBuilder.h"
 #include "stablehlo/integrations/cpp/builder/StablehloBuilder.h"
 
 namespace torch_tpu {
 
-namespace chlo = mlir::chlo;
 namespace stablehlo = mlir::stablehlo;
 
 namespace {
@@ -76,15 +74,17 @@ absl::StatusOr<TopKOutputs> BuildTopKShlo(
     sort_input = ReverseOrder(sort_input);
   }
 
-  // Call chlo::TopK along the innermost dimension (rank - 1). The chlo::TopK
-  // builder defaults is_stable to true; derive it from topk_stable_mode instead
-  // so the default preserves the historical unstable-sort tie-selection
-  // semantics. See github.com/google-pytorch/torch_tpu/issues/3392.
-  llvm::SmallVector<mlir::MlirOp, 2> outputs =
-      chlo::TopK(sort_input, static_cast<uint64_t>(k),
-                 /*is_stable=*/topk_stable_mode == TopKStableMode::kStable);
-  mlir::MlirOp topk_values = outputs[0];
-  mlir::MlirOp topk_indices = outputs[1];
+  // Call TopKLike along the innermost dimension (rank - 1). TopKLike defaults
+  // to stable sorting; derive stability from topk_stable_mode instead so the
+  // default preserves the historical unstable-sort tie-selection semantics.
+  // See github.com/google-pytorch/torch_tpu/issues/3392.
+  const TopKStability stability = topk_stable_mode == TopKStableMode::kStable
+                                      ? TopKStability::kStable
+                                      : TopKStability::kUnstable;
+  TT_ASSIGN_OR_RETURN(TopKLikeResults topk_outputs,
+                      TopKLike(sort_input, k, stability));
+  mlir::MlirOp topk_values = topk_outputs.values;
+  mlir::MlirOp topk_indices = topk_outputs.indices;
 
   if (topk_mode == TopKMode::kSmallest) {
     topk_values = ReverseOrder(topk_values);

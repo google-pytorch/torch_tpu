@@ -4137,5 +4137,140 @@ TEST(RunBatchedMatrixOpAtStaticBounds, RejectsBoundedDimAboveInt32Max) {
   EXPECT_FALSE(builder_called);
 }
 
+TEST(TopKLikeTest, StaticOperandEmitsChloTopK) {
+  OpBuilderUtilsBuilder op_builder_utils_builder;
+  mlir::ModuleBuilder& mb = op_builder_utils_builder.get();
+  mlir::func::FunctionBuilder fb(mb, "main");
+  mlir::MlirOp arg = MakeBoundedArg(fb, {4, 6}, {});
+
+  TT_ASSERT_OK_AND_ASSIGN(TopKLikeResults result,
+                          TopKLike(arg, /*k=*/3, TopKStability::kUnstable));
+  mlir::func::Return(fb, {result.values, result.indices});
+
+  EXPECT_TRUE(GetTensorTypeOrDie(result.values).hasStaticShape());
+  EXPECT_EQ(GetStaticShape(result.values), (Dimensions{4, 3}));
+  EXPECT_EQ(GetElementTypeOrDie(result.values), mlir::ElementType::F32);
+  EXPECT_TRUE(GetTensorTypeOrDie(result.indices).hasStaticShape());
+  EXPECT_EQ(GetStaticShape(result.indices), (Dimensions{4, 3}));
+  EXPECT_EQ(GetElementTypeOrDie(result.indices), mlir::ElementType::I32);
+
+  mlir::OwningOpRef<mlir::ModuleOp> module = mb.build();
+  ASSERT_TRUE(mlir::succeeded(mlir::verify(module.get())));
+  const std::string ir =
+      DebugString(module.get(), DebugStringOptions::kDisableDebugInfo);
+  EXPECT_THAT(ir, HasSubstr("chlo.top_k"));
+  EXPECT_THAT(ir, Not(HasSubstr("stablehlo.sort")));
+}
+
+TEST(TopKLikeTest, BoundedBatchDimRunsChloTopKAtStaticBounds) {
+  OpBuilderUtilsBuilder op_builder_utils_builder;
+  mlir::ModuleBuilder& mb = op_builder_utils_builder.get();
+  mlir::func::FunctionBuilder fb(mb, "main");
+  mlir::MlirOp arg = MakeBoundedArg(fb, {8, 6}, {0});
+
+  TT_ASSERT_OK_AND_ASSIGN(TopKLikeResults result,
+                          TopKLike(arg, /*k=*/3, TopKStability::kStable));
+  mlir::func::Return(fb, {result.values, result.indices});
+
+  const mlir::RankedTensorType values_type = GetTensorTypeOrDie(result.values);
+  const mlir::RankedTensorType indices_type =
+      GetTensorTypeOrDie(result.indices);
+  EXPECT_TRUE(values_type.isDynamicDim(0));
+  EXPECT_FALSE(values_type.isDynamicDim(1));
+  EXPECT_EQ(GetStaticShape(result.values), (Dimensions{8, 3}));
+  EXPECT_TRUE(indices_type.isDynamicDim(0));
+  EXPECT_FALSE(indices_type.isDynamicDim(1));
+  EXPECT_EQ(GetStaticShape(result.indices), (Dimensions{8, 3}));
+  EXPECT_EQ(GetElementTypeOrDie(result.indices), mlir::ElementType::I32);
+
+  mlir::OwningOpRef<mlir::ModuleOp> module = mb.build();
+  ASSERT_TRUE(mlir::succeeded(mlir::verify(module.get())));
+  const std::string ir =
+      DebugString(module.get(), DebugStringOptions::kDisableDebugInfo);
+  EXPECT_THAT(ir, HasSubstr("chlo.top_k"));
+  EXPECT_THAT(ir, Not(HasSubstr("stablehlo.sort")));
+}
+
+TEST(TopKLikeTest, BoundedInnermostDimLowersViaSortAndSlice) {
+  OpBuilderUtilsBuilder op_builder_utils_builder;
+  mlir::ModuleBuilder& mb = op_builder_utils_builder.get();
+  mlir::func::FunctionBuilder fb(mb, "main");
+  mlir::MlirOp arg = MakeBoundedArg(fb, {8, 10}, {0, 1});
+
+  TT_ASSERT_OK_AND_ASSIGN(TopKLikeResults result,
+                          TopKLike(arg, /*k=*/4, TopKStability::kUnstable));
+  mlir::func::Return(fb, {result.values, result.indices});
+
+  const mlir::RankedTensorType values_type = GetTensorTypeOrDie(result.values);
+  const mlir::RankedTensorType indices_type =
+      GetTensorTypeOrDie(result.indices);
+  EXPECT_TRUE(values_type.isDynamicDim(0));
+  EXPECT_FALSE(values_type.isDynamicDim(1));
+  EXPECT_EQ(GetStaticShape(result.values), (Dimensions{8, 4}));
+  EXPECT_TRUE(indices_type.isDynamicDim(0));
+  EXPECT_FALSE(indices_type.isDynamicDim(1));
+  EXPECT_EQ(GetStaticShape(result.indices), (Dimensions{8, 4}));
+  EXPECT_EQ(GetElementTypeOrDie(result.indices), mlir::ElementType::I32);
+
+  mlir::OwningOpRef<mlir::ModuleOp> module = mb.build();
+  ASSERT_TRUE(mlir::succeeded(mlir::verify(module.get())));
+  const std::string ir =
+      DebugString(module.get(), DebugStringOptions::kDisableDebugInfo);
+  EXPECT_THAT(ir, HasSubstr("stablehlo.sort"));
+  EXPECT_THAT(ir, HasSubstr("TOTALORDER"));
+  EXPECT_THAT(ir, HasSubstr("stablehlo.slice"));
+  EXPECT_THAT(ir, Not(HasSubstr("chlo.top_k")));
+  EXPECT_THAT(ir, Not(HasSubstr("stablehlo.dynamic_iota")));
+}
+
+TEST(TopKLikeTest, BoundedInnermostDimIntStableAndZeroK) {
+  OpBuilderUtilsBuilder op_builder_utils_builder;
+  mlir::ModuleBuilder& mb = op_builder_utils_builder.get();
+  mlir::func::FunctionBuilder fb(mb, "main");
+  mlir::OpBuilder& op_builder = fb.getOpBuilder();
+  mlir::MlirOp arg = mlir::func::Argument(
+      fb, mlir::RankedTensorType::get({4, 10}, op_builder.getI32Type()));
+  mlir::MlirOp dim1_size = mlir::func::Argument(
+      fb, mlir::RankedTensorType::get({}, op_builder.getI32Type()));
+  arg = mlir::stablehlo::SetDimensionSize(arg, dim1_size, /*dimension=*/1);
+
+  TT_ASSERT_OK_AND_ASSIGN(TopKLikeResults stable_res,
+                          TopKLike(arg, /*k=*/3, TopKStability::kStable));
+  TT_ASSERT_OK_AND_ASSIGN(TopKLikeResults zero_k_res,
+                          TopKLike(arg, /*k=*/0, TopKStability::kStable));
+  mlir::func::Return(fb, {stable_res.values, stable_res.indices,
+                          zero_k_res.values, zero_k_res.indices});
+
+  EXPECT_TRUE(GetTensorTypeOrDie(stable_res.values).hasStaticShape());
+  EXPECT_EQ(GetStaticShape(stable_res.values), (Dimensions{4, 3}));
+  EXPECT_EQ(GetElementTypeOrDie(stable_res.values), mlir::ElementType::I32);
+  EXPECT_EQ(GetStaticShape(stable_res.indices), (Dimensions{4, 3}));
+  EXPECT_EQ(GetElementTypeOrDie(stable_res.indices), mlir::ElementType::I32);
+  EXPECT_TRUE(GetTensorTypeOrDie(zero_k_res.values).hasStaticShape());
+  EXPECT_EQ(GetStaticShape(zero_k_res.values), (Dimensions{4, 0}));
+  EXPECT_EQ(GetStaticShape(zero_k_res.indices), (Dimensions{4, 0}));
+
+  mlir::OwningOpRef<mlir::ModuleOp> module = mb.build();
+  ASSERT_TRUE(mlir::succeeded(mlir::verify(module.get())));
+  const std::string ir =
+      DebugString(module.get(), DebugStringOptions::kDisableDebugInfo);
+  EXPECT_THAT(ir, HasSubstr("stablehlo.sort"));
+  EXPECT_THAT(ir, HasSubstr("is_stable = true"));
+  EXPECT_THAT(ir, Not(HasSubstr("TOTALORDER")));
+  EXPECT_THAT(ir, Not(HasSubstr("chlo.top_k")));
+}
+
+TEST(TopKLikeTest, RejectsBoundExceedingInt32Max) {
+  OpBuilderUtilsBuilder op_builder_utils_builder;
+  mlir::ModuleBuilder& mb = op_builder_utils_builder.get();
+  mlir::func::FunctionBuilder fb(mb, "main");
+  const int64_t over_int32 =
+      static_cast<int64_t>(std::numeric_limits<int32_t>::max()) + 1;
+  mlir::MlirOp arg = MakeBoundedArg(fb, {over_int32}, {0});
+
+  EXPECT_THAT(
+      TopKLike(arg, /*k=*/2, TopKStability::kUnstable).status(),
+      StatusIs(error::kInvalidArgument, HasSubstr("exceeds int32 maximum")));
+}
 }  // namespace
 }  // namespace torch_tpu
