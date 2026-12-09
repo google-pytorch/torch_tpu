@@ -1527,7 +1527,7 @@ class DistributedRunnerTest(seed_test_utils.RepeatableTest):
     os.environ["TORCHINDUCTOR_CACHE_DIR"] = shared_inductor_cache
 
     with distributed_runner._owned_compilation_caches(
-        8, tier2_cache_root=tier2_root
+        tier2_cache_root=tier2_root
     ):
       inductor_cache = os.environ["TORCHINDUCTOR_CACHE_DIR"]
       tier2_cache = os.path.join(
@@ -1554,9 +1554,8 @@ class DistributedRunnerTest(seed_test_utils.RepeatableTest):
 
     caches = []
     for _ in range(2):
-      # An explicitly named Tier-2 cache is enabled even for a single process.
       with distributed_runner._owned_compilation_caches(
-          1, tier2_cache_root=tier2_root
+          tier2_cache_root=tier2_root
       ):
         caches.append((
             os.environ["TORCHINDUCTOR_CACHE_DIR"],
@@ -1576,67 +1575,37 @@ class DistributedRunnerTest(seed_test_utils.RepeatableTest):
     os.environ["TORCH_TPU_TIER2_COMPILATION_CACHE"] = "disabled"
 
     with distributed_runner._owned_compilation_caches(
-        8, tier2_cache_root=tier2_root
+        tier2_cache_root=tier2_root
     ):
       tier2_cache_name = os.environ["TORCH_TPU_TIER2_COMPILATION_CACHE"]
 
     self.assertEqual(tier2_cache_name, "disabled")
 
-  def test_owned_compilation_caches_keep_tier2_cache_off_for_single_process(
-      self,
+  @parameterized.named_parameters(
+      dict(testcase_name="multi_host", world_size="16"),
+      dict(testcase_name="single_rank", world_size="1"),
+  )
+  def test_owned_compilation_caches_own_tier2_cache_by_default(
+      self, world_size
   ):
     tier2_root = self._enter_fake_tier2_cache_root()
     os.makedirs(os.path.join(tier2_root, "default"))
-
-    with distributed_runner._owned_compilation_caches(
-        1, tier2_cache_root=tier2_root
-    ):
-      env_during_target = dict(os.environ)
-
-    self.assertNotIn("TORCH_TPU_TIER2_COMPILATION_CACHE", env_during_target)
-    self.assertEqual(os.listdir(tier2_root), ["default"])
-
-  @parameterized.named_parameters(
-      dict(testcase_name="multi_host", world_size="16", uses_tier2_cache=True),
-      dict(testcase_name="single_rank", world_size="1", uses_tier2_cache=False),
-  )
-  def test_owned_compilation_caches_follow_worker_world_size(
-      self, world_size, uses_tier2_cache
-  ):
-    tier2_root = self._enter_fake_tier2_cache_root()
-    # The workers keep an inherited WORLD_SIZE over the per-node process count.
     os.environ["WORLD_SIZE"] = world_size
 
     with distributed_runner._owned_compilation_caches(
-        1 if uses_tier2_cache else 8, tier2_cache_root=tier2_root
-    ):
-      env_during_target = dict(os.environ)
-
-    self.assertEqual(
-        "TORCH_TPU_TIER2_COMPILATION_CACHE" in env_during_target,
-        uses_tier2_cache,
-    )
-
-  def test_owned_compilation_caches_own_tier2_cache_with_tier3_cache(self):
-    tier2_root = self._enter_fake_tier2_cache_root()
-    # The Tier-3 cache turns on the Tier-2 cache even for a single process.
-    os.environ["TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT"] = (
-        self.create_tempdir().full_path
-    )
-
-    with distributed_runner._owned_compilation_caches(
-        1, tier2_cache_root=tier2_root
+        tier2_cache_root=tier2_root
     ):
       tier2_cache_name = os.environ["TORCH_TPU_TIER2_COMPILATION_CACHE"]
 
     self.assertStartsWith(tier2_cache_name, "perflab_")
+    self.assertEqual(os.listdir(tier2_root), ["default"])
 
   def test_owned_compilation_caches_removed_when_target_fails(self):
     tier2_root = self._enter_fake_tier2_cache_root()
 
     with self.assertRaisesRegex(RuntimeError, "target failed"):
       with distributed_runner._owned_compilation_caches(
-          8, tier2_cache_root=tier2_root
+          tier2_cache_root=tier2_root
       ):
         inductor_cache = os.environ["TORCHINDUCTOR_CACHE_DIR"]
         tier2_cache = os.path.join(

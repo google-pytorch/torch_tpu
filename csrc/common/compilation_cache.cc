@@ -1346,36 +1346,43 @@ void CompilationCache::GetFromTier3OrCompile(
     return;
   }
 
-  // Write to tier-2 cache.
-  const absl::Time write_start = absl::Now();
-  const std::string tier2_entry_path = GetTier2CacheEntryPath(key);
-  ABSL_VLOG(1) << "Writing to tier-2 cache for key " << key << " at path "
-               << tier2_entry_path;
-  const absl::Status status =
-      AtomicWriteToCacheFile(tier2_entry_path, *executable_or);
-  // Release the lock on the tier-2 cache entry now to unblock
-  // processes that are waiting for it sooner.
-  lock.Release();
-
-  const absl::Duration write_duration = absl::Now() - write_start;
-  if (!status.ok()) {
-    // Writing to the tier-2 cache is best-effort - we don't need to fail
-    // the user if it fails (the program will just run slower).
-    ABSL_LOG(ERROR) << status;
+  // Skip writing tier-2 if directory trust checks or entry locking failed,
+  // while still allowing independent tier-3 cache writes below.
+  if (!lock.is_locked()) {
+    ABSL_LOG(WARNING) << "Skipping tier-2 cache write for key " << key
+                      << " because entry lock was not acquired.";
   } else {
-    ABSL_VLOG(2) << "Tier-2 cache WRITE for key: " << key
-                 << "\n  Pre-compile wait: " << pre_compile_duration
-                 << "\n  Write duration: " << write_duration;
-    absl::MutexLock lock(cache_mutex_);
-    // Skip updating stats if the cache entry has been concurrently evicted.
-    const CacheEntry* cache_entry = FindCacheEntryOrNull(key, kind);
-    if (cache_entry != nullptr) {
-      auto& tier2_stats = cache_entry->stats().tier2;
-      if (!tier2_stats.has_value()) {
-        tier2_stats.emplace();
+    // Write to tier-2 cache.
+    const absl::Time write_start = absl::Now();
+    const std::string tier2_entry_path = GetTier2CacheEntryPath(key);
+    ABSL_VLOG(1) << "Writing to tier-2 cache for key " << key << " at path "
+                 << tier2_entry_path;
+    const absl::Status status =
+        AtomicWriteToCacheFile(tier2_entry_path, *executable_or);
+    // Release the lock on the tier-2 cache entry now to unblock
+    // processes that are waiting for it sooner.
+    lock.Release();
+
+    const absl::Duration write_duration = absl::Now() - write_start;
+    if (!status.ok()) {
+      // Writing to the tier-2 cache is best-effort - we don't need to fail
+      // the user if it fails (the program will just run slower).
+      ABSL_LOG(ERROR) << status;
+    } else {
+      ABSL_VLOG(2) << "Tier-2 cache WRITE for key: " << key
+                   << "\n  Pre-compile wait: " << pre_compile_duration
+                   << "\n  Write duration: " << write_duration;
+      absl::MutexLock lock(cache_mutex_);
+      // Skip updating stats if the cache entry has been concurrently evicted.
+      const CacheEntry* cache_entry = FindCacheEntryOrNull(key, kind);
+      if (cache_entry != nullptr) {
+        auto& tier2_stats = cache_entry->stats().tier2;
+        if (!tier2_stats.has_value()) {
+          tier2_stats.emplace();
+        }
+        tier2_stats->pre_compile_duration = pre_compile_duration;
+        tier2_stats->write_duration = write_duration;
       }
-      tier2_stats->pre_compile_duration = pre_compile_duration;
-      tier2_stats->write_duration = write_duration;
     }
   }
 

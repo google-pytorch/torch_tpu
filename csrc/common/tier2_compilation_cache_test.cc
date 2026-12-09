@@ -31,9 +31,11 @@
 #include <thread>
 #include <vector>
 
+#include "absl/cleanup/cleanup.h"
 #include "absl/log/absl_check.h"
 #include "absl/log/absl_log.h"
 #include "absl/status/status.h"
+#include "absl/status/status_matchers.h"
 #include "absl/strings/str_cat.h"
 #include "absl/time/clock.h"
 #include "csrc/common/cache_key.h"
@@ -61,6 +63,7 @@ namespace fs = std::filesystem;
 
 using testing::ContainsRegex;
 using testing::ElementsAre;
+using testing::HasSubstr;
 using testing::MatchesRegex;
 using testing::StartsWith;
 
@@ -139,10 +142,10 @@ class Tier2CacheTest : public testing::Test {
   Tier2CacheTest() {
     cache_path_ = GetTier2CompilationCachePath();
 
-    // Ensure the cache directory exists. Otherwise tests that run first
-    // without acquiring a Tier2CacheEntryLock (like
+    // Ensure the cache directory exists with mode 0700. Otherwise tests that
+    // run first without acquiring a Tier2CacheEntryLock (like
     // ConcurrentWritesDoNotCorruptCacheFile) will fail to write.
-    ABSL_CHECK_OK(EnsureDirExistsRecursively(cache_path_));
+    ABSL_CHECK(internal::EnsureTier2CacheDirExistsForTesting());  // CRASH_OK
 
     // Clear the cache directory before each test, in case any previous tests
     // didn't clean up properly.
@@ -177,7 +180,7 @@ TEST_F(Tier2CacheEntryLockTest, DoesNotCreateLockFileIfItExists) {
   const std::string lock_path =
       absl::StrCat(cache_path_, "/", key.CompactFormat(), ".lock");
   const UniqueFileDescriptor fd(
-      open(lock_path.c_str(), O_CREAT | O_RDWR, 0666));
+      open(lock_path.c_str(), O_CREAT | O_RDWR, 0600));
   ABSL_CHECK(fd.valid()) << "Failed to create lock file: " << lock_path;
 
   // The lock file should exist.
@@ -356,6 +359,141 @@ TEST_F(Tier2CacheTest, GetFromTier2CacheFailsIfCacheFileIsInvalid) {
   // The error should not be kNotFound, because the file exists.
   EXPECT_NE(status_code, error::kOk);
   EXPECT_NE(status_code, error::kNotFound);
+}
+
+TEST_F(Tier2CacheTest, GetFromTier2CacheRejectsSymlink) {
+  const auto key = MakeCacheKey(/*extentless_key=*/789, /*num_dims=*/0);
+  const std::string target_path = absl::StrCat(cache_path_, "/target.bin");
+  ASSERT_THAT(AtomicWriteToCacheFile(target_path, "symlink target"),
+              absl_testing::IsOk());
+  const std::string entry_path = GetTier2CacheEntryPath(key);
+  ASSERT_EQ(symlink(target_path.c_str(), entry_path.c_str()), 0);
+
+  Tier2CacheEntryStats tier2_stats;
+  EXPECT_THAT(GetFromTier2Cache(key, absl::Now(), tier2_stats).status(),
+              absl_testing::StatusIs(error::kNotFound));
+}
+
+TEST_F(Tier2CacheTest, GetFromTier2CacheRejectsWorldWritableFile) {
+  const auto key = MakeCacheKey(/*extentless_key=*/790, /*num_dims=*/0);
+  const std::string entry_path = GetTier2CacheEntryPath(key);
+  ASSERT_THAT(AtomicWriteToCacheFile(entry_path, "world writable"),
+              absl_testing::IsOk());
+  ASSERT_EQ(chmod(entry_path.c_str(), 0666), 0);
+
+  Tier2CacheEntryStats tier2_stats;
+  EXPECT_THAT(
+      GetFromTier2Cache(key, absl::Now(), tier2_stats).status(),
+      absl_testing::StatusIs(
+          error::kInternal, HasSubstr("refusing to map untrusted cache file")));
+}
+
+TEST_F(Tier2CacheEntryLockTest, RejectsSymlinkLockFile) {
+  const auto key = MakeCacheKey(/*extentless_key=*/791, /*num_dims=*/0);
+  const std::string target_path = absl::StrCat(cache_path_, "/target.lock");
+  const UniqueFileDescriptor target_fd(
+      open(target_path.c_str(), O_CREAT | O_RDWR, 0600));
+  ASSERT_TRUE(target_fd.valid());
+  const std::string lock_path =
+      absl::StrCat(cache_path_, "/", key.CompactFormat(), ".lock");
+  ASSERT_EQ(symlink(target_path.c_str(), lock_path.c_str()), 0);
+
+  Tier2CacheEntryLock lock(key);
+  EXPECT_FALSE(lock.is_locked());
+}
+
+TEST_F(Tier2CacheEntryLockTest, RejectsWorldWritableLockFile) {
+  const auto key = MakeCacheKey(/*extentless_key=*/792, /*num_dims=*/0);
+  const std::string lock_path =
+      absl::StrCat(cache_path_, "/", key.CompactFormat(), ".lock");
+  const UniqueFileDescriptor fd(
+      open(lock_path.c_str(), O_CREAT | O_RDWR, 0600));
+  ASSERT_TRUE(fd.valid());
+  ASSERT_EQ(chmod(lock_path.c_str(), 0666), 0);
+
+  Tier2CacheEntryLock lock(key);
+  EXPECT_FALSE(lock.is_locked());
+}
+
+TEST_F(Tier2CacheTest, GetFromTier2CacheRejectsFifo) {
+  const auto key = MakeCacheKey(/*extentless_key=*/794, /*num_dims=*/0);
+  const std::string entry_path = GetTier2CacheEntryPath(key);
+  ASSERT_EQ(mkfifo(entry_path.c_str(), 0600), 0);
+
+  Tier2CacheEntryStats tier2_stats;
+  EXPECT_THAT(
+      GetFromTier2Cache(key, absl::Now(), tier2_stats).status(),
+      absl_testing::StatusIs(
+          error::kInternal, HasSubstr("refusing to map untrusted cache file")));
+}
+
+TEST_F(Tier2CacheEntryLockTest, RejectsFifoLockFile) {
+  const auto key = MakeCacheKey(/*extentless_key=*/795, /*num_dims=*/0);
+  const std::string lock_path =
+      absl::StrCat(cache_path_, "/", key.CompactFormat(), ".lock");
+  ASSERT_EQ(mkfifo(lock_path.c_str(), 0600), 0);
+
+  Tier2CacheEntryLock lock(key);
+  EXPECT_FALSE(lock.is_locked());
+}
+
+TEST_F(Tier2CacheTest, IsValidTier2CacheNameRejectsTraversalAndSeparators) {
+  EXPECT_TRUE(internal::IsValidTier2CacheNameForTesting("default"));
+  EXPECT_TRUE(internal::IsValidTier2CacheNameForTesting("my_cache_123"));
+  EXPECT_FALSE(internal::IsValidTier2CacheNameForTesting(""));
+  EXPECT_FALSE(internal::IsValidTier2CacheNameForTesting("."));
+  EXPECT_FALSE(internal::IsValidTier2CacheNameForTesting(".."));
+  EXPECT_FALSE(internal::IsValidTier2CacheNameForTesting("a/b"));
+  EXPECT_FALSE(internal::IsValidTier2CacheNameForTesting("a\\b"));
+}
+
+TEST_F(Tier2CacheTest, EnsureSecureDirRejectsUntrustedDirectories) {
+  const std::string secure_dir = absl::StrCat(cache_path_, "/secure_dir");
+  EXPECT_TRUE(internal::EnsureSecureTier2CacheDirForTesting(secure_dir));
+  struct stat sb;
+  ASSERT_EQ(lstat(secure_dir.c_str(), &sb), 0);
+  EXPECT_EQ(sb.st_mode & 0777, 0700);
+
+  const std::string symlink_dir = absl::StrCat(cache_path_, "/symlink_dir");
+  ASSERT_EQ(symlink(secure_dir.c_str(), symlink_dir.c_str()), 0);
+  EXPECT_FALSE(internal::EnsureSecureTier2CacheDirForTesting(symlink_dir));
+
+  const std::string group_writable_dir =
+      absl::StrCat(cache_path_, "/group_writable_dir");
+  ASSERT_EQ(mkdir(group_writable_dir.c_str(), 0700), 0);
+  ASSERT_EQ(chmod(group_writable_dir.c_str(), 0770), 0);
+  EXPECT_FALSE(
+      internal::EnsureSecureTier2CacheDirForTesting(group_writable_dir));
+
+  const std::string world_writable_dir =
+      absl::StrCat(cache_path_, "/world_writable_dir");
+  ASSERT_EQ(mkdir(world_writable_dir.c_str(), 0700), 0);
+  ASSERT_EQ(chmod(world_writable_dir.c_str(), 0777), 0);
+  EXPECT_FALSE(
+      internal::EnsureSecureTier2CacheDirForTesting(world_writable_dir));
+}
+
+TEST_F(Tier2CacheTest, AtomicWriteToShmEnforcesOwnerOnlyPermissions) {
+  const auto key = MakeCacheKey(/*extentless_key=*/793, /*num_dims=*/0);
+  const std::string entry_path = GetTier2CacheEntryPath(key);
+  const mode_t old_umask = umask(0000);
+  const absl::Cleanup restore_umask = [old_umask]() { umask(old_umask); };
+
+  ASSERT_THAT(AtomicWriteToCacheFile(entry_path, "owner only"),
+              absl_testing::IsOk());
+  struct stat sb;
+  ASSERT_EQ(lstat(entry_path.c_str(), &sb), 0);
+  EXPECT_EQ(sb.st_mode & 0777, 0600);
+}
+
+TEST_F(Tier2CacheTest, AtomicWriteToShmRejectsIntermediateSymlink) {
+  const std::string target_dir = absl::StrCat(cache_path_, "/real_subdir");
+  ASSERT_EQ(mkdir(target_dir.c_str(), 0700), 0);
+  const std::string symlink_dir = absl::StrCat(cache_path_, "/symlink_subdir");
+  ASSERT_EQ(symlink(target_dir.c_str(), symlink_dir.c_str()), 0);
+  EXPECT_THAT(
+      AtomicWriteToCacheFile(absl::StrCat(symlink_dir, "/entry.bin"), "data"),
+      absl_testing::StatusIs(error::kInternal));
 }
 
 // The TPU plugin reports its runtime ABI version, so the cache path tracks it.

@@ -85,7 +85,6 @@ _INDUCTOR_CACHE_ENV = "TORCHINDUCTOR_CACHE_DIR"
 _TIER2_CACHE_ENV = "TORCH_TPU_TIER2_COMPILATION_CACHE"
 _TIER2_CACHE_DISABLED = "disabled"
 _TIER2_CACHE_ROOT = "/dev/shm/torch_tpu_cache"
-_TIER3_CACHE_ROOT_ENV = "TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT"
 
 _BACKEND_BY_DEVICE_KIND = {
     target_lib.DeviceKind.CPU: "gloo",
@@ -639,7 +638,7 @@ def _scoped_env(updates: Mapping[str, str]) -> Iterator[None]:
 
 @contextlib.contextmanager
 def _owned_compilation_caches(
-    nproc_per_node: int, *, tier2_cache_root: str | None = None
+    *, tier2_cache_root: str | None = None
 ) -> Iterator[None]:
   """Points the workers of a target at fresh compilation caches it owns.
 
@@ -650,7 +649,6 @@ def _owned_compilation_caches(
   the user is left as is, so targets can still hit its entries.
 
   Args:
-    nproc_per_node: Number of workers of the target on this node.
     tier2_cache_root: Directory holding the host-wide Tier-2 caches. Defaults to
       the one TorchTPU uses.
 
@@ -659,21 +657,12 @@ def _owned_compilation_caches(
   """
   inductor_cache_dir = tempfile.mkdtemp(prefix="perflab_inductor_")
   owned_env = {_INDUCTOR_CACHE_ENV: inductor_cache_dir}
-  # The world size the workers see, as set by
-  # `distributed_utils.set_worker_env`.
-  world_size = int(
-      os.environ.get("WORLD_SIZE", nproc_per_node)  # PY_ENVIRON_OK=benchmark
+  # Mirrors GetTier2CacheName(), so that the Tier-2 cache stays enabled unless
+  # explicitly disabled.
+  uses_tier2_cache = (
+      os.environ.get(_TIER2_CACHE_ENV)  # PY_ENVIRON_OK=benchmark
+      != _TIER2_CACHE_DISABLED
   )
-  # Mirrors GetTier2CacheName(), so that the Tier-2 cache stays enabled exactly
-  # when it would be otherwise.
-  if user_tier2_cache := os.environ.get(  # PY_ENVIRON_OK=benchmark
-      _TIER2_CACHE_ENV
-  ):
-    uses_tier2_cache = user_tier2_cache != _TIER2_CACHE_DISABLED
-  else:
-    uses_tier2_cache = world_size > 1 or bool(
-        os.environ.get(_TIER3_CACHE_ROOT_ENV)  # PY_ENVIRON_OK=benchmark
-    )
   tier2_cache_dir = None
   if uses_tier2_cache:
     # A cache name set by the user is replaced too, so that the target compiles
@@ -719,7 +708,7 @@ def _run_target(
     # or `ProcessExitedException` after terminating the surviving ranks, so a
     # broken target must not abort the remaining ones.
     try:
-      with _owned_compilation_caches(local_nproc):
+      with _owned_compilation_caches():
         distributed_utils.dist_run(
             local_nproc,
             _run_single_target_task,

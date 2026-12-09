@@ -26,6 +26,7 @@
 #include <vector>
 
 #include "absl/status/status.h"
+#include "absl/status/status_matchers.h"
 #include "absl/status/statusor.h"
 #include "absl/types/span.h"
 #include "csrc/common/cache_key.h"
@@ -517,6 +518,7 @@ TEST_F(TraversalTest, ApplyDeviceAssignmentToCompileSpecUpdatesSpec) {
 
   CompilationSpec spec(std::make_unique<xla::CompileOptions>(),
                        CompileOptionsKey(12345));
+  spec.xla_compile_options->compile_portable_executable = true;
   spec.xla_compile_options->executable_build_options.mutable_debug_options();
   const CompileOptionsKey initial_key = spec.compile_options_key;
 
@@ -525,6 +527,7 @@ TEST_F(TraversalTest, ApplyDeviceAssignmentToCompileSpecUpdatesSpec) {
 
   EXPECT_TRUE(traversal->ApplyDeviceAssignmentToCompileSpec(spec).ok());
 
+  EXPECT_FALSE(spec.xla_compile_options->compile_portable_executable);
   const auto& exec_options = spec.xla_compile_options->executable_build_options;
   EXPECT_TRUE(exec_options.has_device_assignment());
   EXPECT_EQ(exec_options.num_replicas(), 1);
@@ -533,6 +536,30 @@ TEST_F(TraversalTest, ApplyDeviceAssignmentToCompileSpecUpdatesSpec) {
   EXPECT_EQ(da(0, 0), 2);
   EXPECT_EQ(da(0, 1), 3);
   EXPECT_NE(spec.compile_options_key, initial_key);
+}
+
+TEST_F(TraversalTest, ApplyDeviceAssignmentKeepsSingleDevicePortable) {
+  TT_ASSERT_OK_AND_ASSIGN(
+      const std::vector<DeviceBufferRef> refs,
+      DeviceBufferList::CreateDeferred(
+          OpName::kAdd, DummyBuilder, {}, OpParamCacheKeys::Empty(), {shape_},
+          OpSplitMode::kNone, /*donated_indices=*/{},
+          /*device_assignment=*/{0}));
+  TT_ASSERT_OK_AND_ASSIGN(const std::unique_ptr<Traversal> traversal,
+                          Traversal::Create({refs[0]}));
+
+  CompilationSpec spec(std::make_unique<xla::CompileOptions>(),
+                       CompileOptionsKey(12345));
+  spec.xla_compile_options->compile_portable_executable = true;
+  spec.xla_compile_options->executable_build_options.mutable_debug_options();
+  const CompileOptionsKey initial_key = spec.compile_options_key;
+
+  EXPECT_THAT(traversal->ApplyDeviceAssignmentToCompileSpec(spec),
+              absl_testing::IsOk());
+  EXPECT_TRUE(spec.xla_compile_options->compile_portable_executable);
+  EXPECT_FALSE(spec.xla_compile_options->executable_build_options
+                   .has_device_assignment());
+  EXPECT_EQ(spec.compile_options_key, initial_key);
 }
 
 TEST_F(TraversalTest, PreCompileAndCompileCacheKeyMatch) {

@@ -267,10 +267,8 @@ inline constexpr char kTorchTpuSlicebuilderAddressesEnvVar[] =
 inline constexpr char kTorchTpuSpmdHandshakeStageEnvVar[] =
     "TORCH_TPU_SPMD_HANDSHAKE_STAGE";
 // The name of the tier-2 compilation cache. The special name "disabled" can be
-// used to disable the tier-2 cache. If not set, TorchTPU decides whether to use
-// the tier-2 cache or not based on the world size: if the world size is 1, the
-// tier-2 cache is disabled; otherwise, it is enabled and the name is set to
-// "default".
+// used to disable the tier-2 cache. If not set, the tier-2 cache is enabled
+// with the default name "default".
 inline constexpr char kTorchTpuTier2CompilationCacheEnvVar[] =
     "TORCH_TPU_TIER2_COMPILATION_CACHE";
 // The root path of the tier-3 compilation cache. If not set, the tier-3

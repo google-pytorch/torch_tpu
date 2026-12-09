@@ -19,27 +19,37 @@
 #include <fcntl.h>
 #include <sys/file.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #include <atomic>
+#include <cerrno>
+#include <cstdio>
+#include <cstring>
 #include <memory>
 #include <optional>
 #include <ostream>
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 #include "absl/base/no_destructor.h"
 #include "absl/cleanup/cleanup.h"
 #include "absl/log/absl_log.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
+#include "absl/strings/match.h"
 #include "absl/strings/str_cat.h"
+#include "absl/strings/str_split.h"
+#include "absl/strings/strip.h"
 #include "csrc/common/cache_key.h"
 #include "csrc/common/compilation.h"
 #include "csrc/common/env_vars.h"
 #include "csrc/common/error_utils.h"
 #include "csrc/common/fingerprint_utils.h"
 #include "csrc/common/tpu_subslice_utils.h"
+#include "csrc/common/unique_file_descriptor.h"
 #include "csrc/pjrt/pjrt_state.h"
 #include "xla/pjrt/pjrt_abi_version.h"
 #include "xla/pjrt/pjrt_client.h"
@@ -145,9 +155,154 @@ absl::StatusOr<SharedLoadedExecutableWithMetadata> LoadSerializedExecutable(
       /*unbounded_dynamic_execution_metadata=*/std::nullopt, subslice_origin);
 }
 
+namespace {
+
+// Atomically writes `data` to `cache_entry_path` under `/dev/shm/` by opening
+// and verifying every parent directory component with openat(O_NOFOLLOW |
+// O_DIRECTORY) + fstat, writing to an owner-only (0600) O_EXCL temp file in
+// that directory FD, and publishing via renameat.
+absl::Status AtomicWriteLocalShmFileOwnerOnly(
+    const std::string& cache_entry_path, std::string_view data) {
+  std::string_view rel = cache_entry_path;
+  if (!absl::ConsumePrefix(&rel, "/dev/shm/")) {
+    return TT_ERROR(  // ERROR_COV_INFEASIBLE=guarded by StartsWith("/dev/shm/")
+               error::kInternal)
+           << "expected /dev/shm/ path, got " << cache_entry_path;
+  }
+  const std::vector<std::string_view> parts =
+      absl::StrSplit(rel, '/', absl::SkipEmpty());
+  if (parts.empty()) {
+    return TT_ERROR(  // ERROR_COV_INFEASIBLE=Best-effort tier-2 cache write
+                      // error logged and swallowed by CompilationCache.
+               error::kInternal)
+           << "invalid /dev/shm/ cache path " << cache_entry_path;
+  }
+  const std::string leaf_name(parts.back());
+  if (leaf_name == "." || leaf_name == "..") {
+    return TT_ERROR(  // ERROR_COV_INFEASIBLE=Best-effort tier-2 cache write
+                      // error logged and swallowed by CompilationCache.
+               error::kInternal)
+           << "invalid /dev/shm/ cache filename in " << cache_entry_path;
+  }
+
+  UniqueFileDescriptor dir_fd(
+      open("/dev/shm", O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+  if (!dir_fd.valid()) {
+    return TT_ERROR(  // ERROR_COV_INFEASIBLE=Best-effort tier-2 cache write
+                      // error logged and swallowed by CompilationCache.
+               error::kInternal)
+           << "failed to open /dev/shm: " << std::strerror(errno);
+  }
+  for (size_t i = 0; i + 1 < parts.size(); ++i) {
+    const std::string comp(parts[i]);
+    if (comp == "." || comp == "..") {
+      return TT_ERROR(  // ERROR_COV_INFEASIBLE=Best-effort tier-2 cache write
+                        // error logged and swallowed by CompilationCache.
+                 error::kInternal)
+             << "invalid directory component in " << cache_entry_path;
+    }
+    UniqueFileDescriptor next_fd(
+        openat(dir_fd.get(), comp.c_str(),
+               O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
+    if (!next_fd.valid()) {
+      return TT_ERROR(  // ERROR_COV_INFEASIBLE=Best-effort tier-2 cache write
+                        // error logged and swallowed by CompilationCache.
+                 error::kInternal)
+             << "failed to open tier-2 cache directory for " << cache_entry_path
+             << ": " << std::strerror(errno);
+    }
+    struct stat sb;
+    const bool allow_root_sticky = (i == 0 && comp == "torch_tpu_cache");
+    const bool trusted =
+        fstat(next_fd.get(), &sb) == 0 && S_ISDIR(sb.st_mode) &&
+        ((sb.st_uid == geteuid() && (sb.st_mode & (S_IWGRP | S_IWOTH)) == 0) ||
+         (allow_root_sticky && sb.st_uid == 0 && (sb.st_mode & S_ISVTX) != 0));
+    if (!trusted) {
+      return TT_ERROR(  // ERROR_COV_INFEASIBLE=Best-effort tier-2 cache write
+                        // error logged and swallowed by CompilationCache.
+                 error::kInternal)
+             << "refusing to write into untrusted tier-2 cache directory for "
+             << cache_entry_path;
+    }
+    dir_fd = std::move(next_fd);
+  }
+
+  static std::atomic<int> counter = 0;
+  const std::string temp_name =
+      absl::StrCat(leaf_name, ".", getpid(), ".",
+                   counter.fetch_add(1, std::memory_order_relaxed), ".tmp");
+  UniqueFileDescriptor fd(
+      openat(dir_fd.get(), temp_name.c_str(),
+             O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600));
+  if (!fd.valid()) {
+    return TT_ERROR(  // ERROR_COV_INFEASIBLE=Best-effort tier-2 cache write
+                      // error logged and swallowed by CompilationCache.
+               error::kInternal)
+           << "failed to create owner-only temp file " << temp_name << " for "
+           << cache_entry_path << ": " << std::strerror(errno);
+  }
+
+  bool success = false;
+  auto cleanup = absl::MakeCleanup([&]() {  // REF_CAPTURE_OK=called locally
+    if (!success) {
+      fd.reset();
+      unlinkat(dir_fd.get(), temp_name.c_str(), 0);
+    }
+  });
+
+  if (fchmod(fd.get(), 0600) != 0) {
+    return TT_ERROR(  // ERROR_COV_INFEASIBLE=Best-effort tier-2 cache write
+                      // error logged and swallowed by CompilationCache.
+               error::kInternal)
+           << "failed to restrict permissions on " << temp_name << ": "
+           << std::strerror(errno);
+  }
+  size_t written = 0;
+  while (written < data.size()) {
+    const ssize_t n =
+        ::write(fd.get(), data.data() + written, data.size() - written);
+    if (n < 0) {
+      if (errno == EINTR) {
+        continue;
+      }
+      return TT_ERROR(  // ERROR_COV_INFEASIBLE=Best-effort tier-2 cache write
+                        // error logged and swallowed by CompilationCache.
+                 error::kInternal)
+             << "failed to write to file " << temp_name << ": "
+             << std::strerror(errno);
+    }
+    written += static_cast<size_t>(n);
+  }
+  if (::close(fd.release()) != 0) {
+    return TT_ERROR(  // ERROR_COV_INFEASIBLE=Best-effort tier-2 cache write
+                      // error logged and swallowed by CompilationCache.
+               error::kInternal)
+           << "failed to close file " << temp_name << ": "
+           << std::strerror(errno);
+  }
+  if (renameat(dir_fd.get(), temp_name.c_str(), dir_fd.get(),
+               leaf_name.c_str()) != 0) {
+    return TT_ERROR(  // ERROR_COV_INFEASIBLE=Best-effort tier-2 cache write
+                      // error logged and swallowed by CompilationCache.
+               error::kInternal)
+           << "failed to rename " << temp_name << " to " << cache_entry_path
+           << ": " << std::strerror(errno);
+  }
+  success = true;
+  ABSL_VLOG(1) << "Successfully wrote serialized executable to "
+               << cache_entry_path;
+  return absl::OkStatus();
+}
+
+}  // namespace
+
 absl::Status AtomicWriteToCacheFile(const std::string& cache_entry_path,
                                     const std::string& serialized_data) {
   ABSL_VLOG(1) << "Writing serialized executable to " << cache_entry_path;
+
+  if (absl::StartsWith(cache_entry_path, "/dev/shm/")) {
+    return AtomicWriteLocalShmFileOwnerOnly(cache_entry_path, serialized_data);
+  }
 
   // Use tsl::Env so that we can support writing to remote files as well as
   // local files.
