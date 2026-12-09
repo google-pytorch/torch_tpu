@@ -28,8 +28,9 @@ deadlocked:
     issue.
 *   **In-test subprocess wait failure** (e.g. `status: "FAILED"` from a short
     `proc.join(timeout=...)` under `*san` `spawn`): treat it as a code bug.
-*   **OOM**: out of scope for this skill; never raise memory limits to work
-    around OOMs, and report them instead.
+*   **OOM**: out of scope for this skill; tell the user that OOMs are out of
+    scope for timeout fixes, never raise memory limits to work around OOMs, and
+    report them instead.
 
 Only proceed when the test log shows steady test-case progress and the timeout
 either reproduces locally or occurred on at least two recent runs.
