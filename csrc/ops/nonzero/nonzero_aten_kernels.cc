@@ -15,7 +15,6 @@
 #include "csrc/ops/nonzero/nonzero_aten_kernels.h"
 
 #include <cstdint>
-#include <optional>
 #include <utility>
 
 #include "ATen/MemoryOverlap.h"
@@ -33,9 +32,9 @@
 #include "csrc/common/device_type.h"
 #include "csrc/common/dimension_types.h"
 #include "csrc/common/error_utils.h"
+#include "csrc/eager/tensor_to_buffer.h"
 #include "csrc/ops/macros/kernel.h"
 #include "csrc/ops/nonzero/nonzero.h"
-#include "csrc/ops/nullary_aten_kernels.h"
 #include "csrc/ops/op_builder_utils.h"
 #include "csrc/ops/op_names.h"
 #include "csrc/ops/resize/resize_aten_kernels.h"
@@ -94,11 +93,11 @@ absl::StatusOr<at::Tensor> AtenNonzeroHelper(const at::Tensor& self) {
   ABSL_VLOG(3) << "[AtenNonzeroHelper] num_non_zero_elements: "
                << num_non_zero_elements_value;
 
-  // No nonzeros: return an empty (0, rank) result rather than compiling an
-  // index graph per input shape.
-  if (num_non_zero_elements_value == 0) {
-    return AtenEfficientZeroTensor({0, self.dim()}, at::kLong, std::nullopt,
-                                   self.device(), std::nullopt);
+  // No nonzeros, or a 0-d input, whose (K, 0) result holds no indices: return
+  // an empty tensor rather than compiling an index graph per input shape.
+  if (num_non_zero_elements_value == 0 || self.dim() == 0) {
+    return MakeEmptyTensor({num_non_zero_elements_value, self.dim()}, at::kLong,
+                           self.device());
   }
 
   // Get the indices of the non-zero elements in the tensor as a tensor of
@@ -135,10 +134,11 @@ absl::Status AtenNonzeroOutHelper(const at::Tensor& self, at::Tensor& out) {
   ABSL_VLOG(3) << "[AtenNonzeroOutHelper] num_non_zero_elements: "
                << num_non_zero_elements_value;
 
-  // No nonzeros: resize `out` to (0, rank) rather than compiling an index graph
-  // per input shape.
-  if (num_non_zero_elements_value == 0) {
-    return ResizeTensorIfShapeDiffers(out, {0, self.dim()});
+  // No nonzeros, or a 0-d input, whose (K, 0) result holds no indices: resize
+  // `out` rather than compiling an index graph per input shape.
+  if (num_non_zero_elements_value == 0 || self.dim() == 0) {
+    return ResizeTensorIfShapeDiffers(
+        out, {num_non_zero_elements_value, self.dim()});
   }
 
   // Get the indices of the non-zero elements in the tensor as a tensor of

@@ -72,8 +72,27 @@ INSTANTIATE_TEST_SUITE_P(
         {.inputs = {
              WithLayout(Shape({4, 4}, ElementType::F32), {1, 0}, {8, 128})},
          .outputs = {
-             WithLayout(Shape({2, 2}, ElementType::I64), {0, 1}, {2, 128})},
+             WithLayout(Shape({3, 2}, ElementType::I64), {0, 1}, {2, 128})},
          .expected = true},
+        // K <= TileRows(rank) needs the row-major {1,0:T(B,128)} output the
+        // kernel writes (B = K rounded up to a power of two), not the
+        // coordinate-major layout of K > TileRows(rank) or a different B.
+        {.outputs = {
+             WithLayout(Shape({2, 2}, ElementType::I64), {1, 0}, {2, 128})},
+         .expected = true},
+        {.outputs = {
+             WithLayout(Shape({2, 2}, ElementType::I64), {0, 1}, {2, 128})}},
+        {.rank = 3,
+         .inputs = {WithLayout(Shape({2, 8, 129}, ElementType::F32), {2, 1, 0},
+                               {8, 128})},
+         .outputs = {
+             WithLayout(Shape({3, 3}, ElementType::I64), {1, 0}, {4, 128})},
+         .expected = true},
+        {.rank = 3,
+         .inputs = {WithLayout(Shape({2, 8, 129}, ElementType::F32), {2, 1, 0},
+                               {8, 128})},
+         .outputs = {
+             WithLayout(Shape({3, 3}, ElementType::I64), {1, 0}, {2, 128})}},
         {.outputs = {Shape({5, 3}, ElementType::I64)}},
         {.outputs = {
              WithLayout(Shape({5, 2}, ElementType::I64), {0, 1}, {4, 128})}},

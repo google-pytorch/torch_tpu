@@ -143,6 +143,7 @@ StagedOutput::StagedOutput(const kiln::HbmRef output, const int64_t planes,
       planes_(planes),
       tile_rows_(tile_rows),
       packing_(packing),
+      max_rows_(max_rows),
       max_groups_(packing > 1
                       ? max_rows * packing
                       : max_rows >>
@@ -317,6 +318,30 @@ void StagedOutput::Finish() {
     for (int c = 0; c < planes_; ++c) {
       kiln::SyncCopy(stage_(c, kiln::Slice(r, 1)), OutputRows(out_row + c, 1));
     }
+  });
+}
+
+kiln::Scalar StagedOutput::LoadFill() const { return kiln::Load(fill_); }
+
+void StagedOutput::FinishRowMajor(const kiln::Scalar count) {
+  ABSL_CHECK_EQ(  // CRASH_OK=compile-time kernel construction bug
+      packing_, 1)
+      << "Row-major output does not support packing. This is a TorchTPU bug.";
+  ABSL_CHECK_LE(  // CRASH_OK=compile-time kernel construction bug
+      tile_rows_, kSublanes)
+      << "Row-major output must fit in one tile of staged rows. This is a "
+         "TorchTPU bug.";
+  // Nothing has been flushed, so flush slot 0 is free to assemble the rows in.
+  kiln::Tile rows = kiln::Zeros(kiln::i32(kSublanes, kLanes));
+  for (int c = 0; c < planes_; ++c) {
+    const kiln::Tile plane = kiln::Load(stage_(c, kiln::Slice(0, 1)));
+    for (int k = 0; k < tile_rows_; ++k) {
+      rows = Select(pos_ == k * kLanes + c, plane.Extract({0, k}), rows);
+    }
+  }
+  kiln::Store(packed_(0, kiln::Slice(0, kSublanes)), rows);
+  kiln::For(Min(Min(count, max_rows_), tile_rows_), [this](kiln::Scalar k) {
+    kiln::SyncCopy(packed_(0, kiln::Slice(k, 1)), OutputRows(k, 1));
   });
 }
 

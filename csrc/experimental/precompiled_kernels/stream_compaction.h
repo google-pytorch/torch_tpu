@@ -126,6 +126,15 @@ class StagedOutput {
   // Waits for in-flight async flushes and copies any remaining partial rows.
   void Finish();
 
+  // Returns the number of elements appended so far.
+  kiln::Scalar LoadFill() const;
+
+  // Instead of `Finish`, writes the `count` appended elements row-major:
+  // element k to storage row k, its plane c to lane c. Requires `packing == 1`
+  // and `count <= tile_rows <= 8`, so nothing has been flushed. Like the other
+  // writes, it skips rows past `max_rows`.
+  void FinishRowMajor(kiln::Scalar count);
+
  private:
   static constexpr int64_t kSlots = 2;
 
@@ -144,6 +153,7 @@ class StagedOutput {
   int64_t planes_;
   int64_t tile_rows_;
   int64_t packing_;
+  kiln::Scalar max_rows_;
   kiln::Scalar max_groups_;
   kiln::VmemRef stage_;
   kiln::VmemRef packed_;
