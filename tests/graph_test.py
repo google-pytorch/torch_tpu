@@ -18,10 +18,14 @@ import gc
 import threading
 
 from absl.testing import absltest
+from absl.testing import parameterized
 import torch
+from torch_tpu._internal import execution_mode
 from torch_tpu._internal import testing as tt_testing
 from torch_tpu._internal.utils import test_utils as utils
 from tests import seed_test_utils
+
+_LARGE_TENSOR_BYTES = 64 * 1024 * 1024
 
 
 @absltest.skipIf(
@@ -176,19 +180,22 @@ class GraphTest(seed_test_utils.RepeatableTest):
     utils.assert_close(dst.cpu(), torch.tensor([1.0, 99.0, 99.0, 4.0]))
 
   def test_reinterpret_view_input_replay(self):
-    # Overwrite the input storage through a reinterpreted shape and dtype
+    # Overwrite the input storage through views with different shapes and dtypes
     # between capture and replay to exercise ReadStorageInput's view path.
-    x = torch.tensor(
-        [[1.0, 2.0], [3.0, 4.0]], dtype=torch.float32, device="tpu"
-    )
+    x = torch.zeros(4, dtype=torch.float32, device="tpu")
     g = torch.accelerator.Graph()
     with self.stream, g:
-      y = x + 1.0
+      y = x * 2.0
 
-    new_vals = torch.tensor([10.0, 20.0, 30.0, 40.0], dtype=torch.float32)
-    x.view(-1).view(torch.int32).copy_(new_vals.view(torch.int32).to("tpu"))
+    x.view(2, 2).copy_(torch.tensor([[1.0, 2.0], [3.0, 4.0]]))
     g.replay()
-    utils.assert_close(y.cpu(), torch.tensor([[11.0, 21.0], [31.0, 41.0]]))
+    utils.assert_close(y.cpu(), torch.tensor([2.0, 4.0, 6.0, 8.0]))
+
+    x.view(torch.int32).copy_(
+        torch.tensor([5.0, 6.0, 7.0, 8.0]).view(torch.int32)
+    )
+    g.replay()
+    utils.assert_close(y.cpu(), torch.tensor([10.0, 12.0, 14.0, 16.0]))
 
   def test_backward_pass_capture_and_replay(self):
     w = torch.tensor([2.0, -3.0, 4.0], device="tpu", requires_grad=True)
@@ -237,6 +244,70 @@ class GraphTest(seed_test_utils.RepeatableTest):
     g.replay()
     utils.assert_close(y.cpu(), torch.tensor([2.0, 3.0, 4.0]))
 
+  def test_write_after_read_and_tensors_created_in_capture(self):
+    x = torch.tensor([1.0, 2.0, 3.0], device="tpu")
+    z = torch.tensor([10.0, 20.0, 30.0], device="tpu")
+
+    g = torch.accelerator.Graph()
+    with self.stream, g:
+      a = torch.full((3,), 4.0, device="tpu")
+      y = x + a
+      x.copy_(z)
+
+    # First replay: y reads initial x ([1, 2, 3]) + 4 = [5, 6, 7], while x is
+    # overwritten with z ([10, 20, 30]).
+    g.replay()
+    utils.assert_close(a.cpu(), torch.full((3,), 4.0))
+    utils.assert_close(y.cpu(), torch.tensor([5.0, 6.0, 7.0]))
+    utils.assert_close(x.cpu(), torch.tensor([10.0, 20.0, 30.0]))
+
+    # Second replay: y reads updated x ([10, 20, 30]) + 4 = [14, 24, 34].
+    z.fill_(100.0)
+    g.replay()
+    utils.assert_close(y.cpu(), torch.tensor([14.0, 24.0, 34.0]))
+    utils.assert_close(x.cpu(), torch.full((3,), 100.0))
+
+  def test_replay_after_inputs_and_outputs_are_freed(self):
+    x = torch.tensor([1.0, 2.0], device="tpu")
+    keep = torch.zeros_like(x)
+    g = torch.accelerator.Graph()
+    with self.stream, g:
+      y = x + 1.0
+      keep.copy_(y * 2.0)
+
+    # Like a CUDA graph, the graph keeps reading and writing the storages of
+    # its inputs and outputs after the user frees them.
+    del x, y
+    g.replay()
+    utils.assert_close(keep.cpu(), torch.tensor([4.0, 6.0]))
+
+  @parameterized.named_parameters(
+      dict(testcase_name="small", num_elements=4),
+      dict(testcase_name="large", num_elements=_LARGE_TENSOR_BYTES // 4 + 1),
+  )
+  def test_small_and_large_multi_output_graphs(self, num_elements: int):
+    def run_body(inp):
+      tmp = inp + 1.0
+      y = tmp * 2.0
+      return y, tmp + y
+
+    # Verify both small and large (>_LARGE_TENSOR_BYTES float32) multi-output
+    # graphs replay correctly when an intermediate (`tmp`) is shared across
+    # outputs (`y` and `z`).
+    x = torch.ones(num_elements, dtype=torch.float32, device="tpu")
+    g = torch.accelerator.Graph()
+    with self.stream, g:
+      y, z = run_body(x)
+
+    g.replay()
+    utils.assert_close(y.cpu(), torch.full((num_elements,), 4.0))
+    utils.assert_close(z.cpu(), torch.full((num_elements,), 6.0))
+
+    x.fill_(2.0)
+    g.replay()
+    utils.assert_close(y.cpu(), torch.full((num_elements,), 6.0))
+    utils.assert_close(z.cpu(), torch.full((num_elements,), 9.0))
+
   def test_reset_and_pool_sharing(self):
     x = torch.tensor([2.0, 3.0], device="tpu")
 
@@ -264,6 +335,36 @@ class GraphTest(seed_test_utils.RepeatableTest):
       y1_new = x - 1.0
     g1.replay()
     utils.assert_close(y1_new.cpu(), torch.tensor([1.0, 2.0]))
+
+  def test_backward_and_optimizer_step_in_captured_graph(self):
+    gen = torch.Generator().manual_seed(0)
+    w0 = torch.randn(4, generator=gen)
+    xs = [torch.randn(4, generator=gen) for _ in range(3)]
+    ts = [torch.randn((), generator=gen) for _ in range(3)]
+
+    w_ref = w0.clone().requires_grad_()
+    opt_ref = torch.optim.SGD([w_ref], lr=0.1)
+    for x, t in zip(xs, ts, strict=True):
+      opt_ref.zero_grad(set_to_none=True)
+      (((w_ref * x).sum() - t) ** 2).backward()
+      opt_ref.step()
+
+    w = w0.clone().to("tpu").requires_grad_()
+    opt = torch.optim.SGD([w], lr=0.1)
+    static_x = torch.zeros(4, device="tpu")
+    static_t = torch.zeros((), device="tpu")
+    g = torch.accelerator.Graph()
+    with self.stream, g:
+      (((w * static_x).sum() - static_t) ** 2).backward()
+      opt.step()
+
+    self.assertTrue(torch._C._is_multithreading_enabled())
+    utils.assert_close(w.detach().cpu(), w0)
+    for x, t in zip(xs, ts, strict=True):
+      static_x.copy_(x)
+      static_t.copy_(t)
+      g.replay()
+    utils.assert_close(w.detach().cpu(), w_ref.detach(), rtol=1e-4, atol=1e-4)
 
   def test_capture_end_on_other_stream_keeps_capture(self):
     x = torch.tensor([1.0, 2.0], device="tpu")
@@ -338,6 +439,182 @@ class GraphTest(seed_test_utils.RepeatableTest):
 
     self.assertFalse(self.stream.is_capturing())
 
+  def test_optimizer_step_capture_requires_capturable(self):
+    w = torch.ones(4, device="tpu", requires_grad=True)
+    w.sum().backward()
+    opt = torch.optim.Adam([w], lr=0.1, capturable=False)
+    g = torch.accelerator.Graph()
+    with self.stream:
+      g.capture_begin()
+      try:
+        # PyTorch optimizers find out about the capture from
+        # `torch.Stream.is_capturing()`.
+        with self.assertRaisesRegex(  # ASSERT_RAISES_OK=raised by PyTorch
+            RuntimeError, "capturable is False"
+        ):
+          opt.step()
+      finally:
+        g.reset()
+
+  @parameterized.product(
+      fused=(False, True),
+      alias_during_capture=(False, True),
+  )
+  def test_capturable_and_fused_adam_step_replays(
+      self, fused: bool, alias_during_capture: bool
+  ):
+    """Checks replays of a captured Adam step against eager CPU steps.
+
+    Parameterizes fused vs. unfused and alias creation during capture to ensure
+    fused Adam does not donate graph inputs shared by aliases, and that tensors
+    sharing the parameter buffer when a replay reads it keep its pre-step value.
+
+    Args:
+      fused: Whether the TPU optimizer uses the fused implementation, which
+        donates the buffers of its arguments.
+      alias_during_capture: Whether tensors also share the buffer of the
+        parameter during capture.
+    """
+    gen = torch.Generator().manual_seed(0)
+    w0 = torch.randn(4, generator=gen)
+    xs = [torch.randn(4, generator=gen) for _ in range(4)]
+
+    def loss_fn(w, x):
+      return ((w * x).sum() - 1.0) ** 2
+
+    w_ref = w0.clone().requires_grad_()
+    opt_ref = torch.optim.Adam([w_ref], lr=0.1)
+
+    def step_ref(x):
+      opt_ref.zero_grad(set_to_none=True)
+      loss_fn(w_ref, x).backward()
+      opt_ref.step()
+
+    w = w0.to("tpu").requires_grad_()
+    opt = torch.optim.Adam([w], lr=0.1, fused=fused, capturable=True)
+    static_x = xs[0].to("tpu")
+    snapshot_of_w = torch.zeros(4, device="tpu")
+    # Like for CUDA graphs, warm up on the capture stream, so that the
+    # optimizer state exists before capture.
+    with self.stream:
+      loss_fn(w, static_x).backward()
+      opt.step()
+    step_ref(xs[0])
+
+    g = torch.accelerator.Graph()
+    with self.stream, g:
+      if alias_during_capture:
+        snapshot_of_w.copy_(w.detach())
+        clone_of_w = w.detach().clone()
+      opt.zero_grad(set_to_none=True)
+      loss_fn(w, static_x).backward()
+      opt.step()
+
+    for x in xs[1:]:
+      w_before_step = w_ref.detach().clone()
+      step_ref(x)
+      static_x.copy_(x)
+      # Tensors that share the buffer of `w` when the replay reads it.
+      aliases = [
+          w.detach().clone(),
+          torch.zeros(4, device="tpu").copy_(w.detach()),
+      ]
+      g.replay()
+      if alias_during_capture:
+        aliases.extend((snapshot_of_w, clone_of_w))
+      for alias in aliases:
+        utils.assert_close(alias.cpu(), w_before_step, rtol=1e-4, atol=1e-4)
+      utils.assert_close(w.detach().cpu(), w_ref.detach(), rtol=1e-4, atol=1e-4)
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="defer_never",
+          mode=execution_mode.EagerMode.DEFER_NEVER,
+      ),
+      dict(
+          testcase_name="defer_never_and_launch_blocking",
+          mode=execution_mode.EagerMode.DEFER_NEVER_AND_LAUNCH_BLOCKING,
+      ),
+      dict(
+          testcase_name="defer_and_fuse",
+          mode=execution_mode.EagerMode.DEFER_AND_FUSE,
+      ),
+  )
+  def test_capture_and_replay_in_every_eager_mode(
+      self, mode: execution_mode.EagerMode
+  ):
+    with execution_mode.set_eager_mode(mode):
+      x = torch.tensor([1.0, 2.0, 3.0], device="tpu")
+      y = torch.zeros_like(x)
+      g = torch.accelerator.Graph()
+      with self.stream, g:
+        y.copy_(x * 2.0 + 1.0)
+
+      utils.assert_close(y.cpu(), torch.zeros(3))
+      g.replay()
+      utils.assert_close(y.cpu(), torch.tensor([3.0, 5.0, 7.0]))
+      x.fill_(-1.0)
+      g.replay()
+      utils.assert_close(y.cpu(), torch.full((3,), -1.0))
+
+  def test_capture_preserves_precision_context_across_scope_exit(self):
+    # Verify that capture_begin() and capture_end() can span different Python
+    # context scopes and that ops captured inside Precision.HIGHEST retain fp32
+    # matmul precision on replay (1.0 + 2**-12 is lost in default bf16 MXU).
+    val = 1.0 + 2.0**-12
+    a = torch.full((2, 2), val, dtype=torch.float32, device="tpu")
+    b = torch.eye(2, dtype=torch.float32, device="tpu")
+    g = torch.accelerator.Graph()
+    with self.stream:
+      try:
+        with torch.tpu.precision(torch.tpu.Precision.HIGHEST):
+          g.capture_begin()
+          y = a @ b
+        z = y + 1.0
+        g.capture_end()
+      except BaseException:
+        g.reset()
+        raise
+
+    g.replay()
+    expected = torch.full((2, 2), val + 1.0, dtype=torch.float32)
+    utils.assert_close(z.cpu(), expected, rtol=0.0, atol=1e-6)
+
+  @absltest.skipIf(
+      not hasattr(torch.autograd.graph, "set_override_stale_capture_stream"),
+      "set_override_stale_capture_stream() requires PyTorch >= 2.13.",
+  )
+  def test_backward_with_accumulate_grad_node_from_warmup(self):
+    w = torch.ones(4, device="tpu", requires_grad=True)
+    x = torch.full((4,), 2.0, device="tpu")
+    # Keeping the autograd graph of the warmup alive keeps the AccumulateGrad
+    # node of `w`, which runs on the default stream.
+    loss = (w * x).sum()
+    loss.backward()
+    w.grad = None
+
+    g = torch.accelerator.Graph()
+    with self.stream:
+      g.capture_begin()
+      try:
+        with self.assertRaisesRegex(  # ASSERT_RAISES_OK=raised by PyTorch
+            RuntimeError, "stale reference to the default stream"
+        ):
+          (w * x).sum().backward()
+      finally:
+        g.reset()
+
+    torch.autograd.graph.set_override_stale_capture_stream(True)
+    try:
+      g = torch.accelerator.Graph()
+      with self.stream, g:
+        (w * x).sum().backward()
+    finally:
+      torch.autograd.graph.set_override_stale_capture_stream(False)
+    g.replay()
+    utils.assert_close(w.grad.cpu(), torch.full((4,), 2.0))
+    del loss
+
   def test_destroying_graph_mid_capture_aborts_capture(self):
     x = torch.tensor([1.0, 2.0], device="tpu")
     g = torch.accelerator.Graph()
@@ -351,6 +628,7 @@ class GraphTest(seed_test_utils.RepeatableTest):
       _ = y.cpu()
 
   def test_resize_created_tensor_during_capture(self):
+    x = torch.tensor([0.5, -0.5], device=self.device)
     g = torch.accelerator.Graph()
     with self.stream, g:
       created = torch.empty(2, device=self.device)
@@ -363,9 +641,17 @@ class GraphTest(seed_test_utils.RepeatableTest):
       stor_resized.untyped_storage().resize_(8)
       stor_resized.resize_(2)
       stor_resized.fill_(3.0)
+
+      out_resized = torch.empty(0, device=self.device)
+      torch.add(x, 1.0, out=out_resized)
     g.replay()
     utils.assert_close(created.cpu(), torch.full((4,), 7.0))
     utils.assert_close(stor_resized.cpu(), torch.full((2,), 3.0))
+    utils.assert_close(out_resized.cpu(), torch.tensor([1.5, 0.5]))
+
+    x.fill_(5.0)
+    g.replay()
+    utils.assert_close(out_resized.cpu(), torch.full((2,), 6.0))
 
   def test_two_output_op_out_variant_during_capture(self):
     x = torch.tensor([0.5, -0.5], device=self.device)
@@ -557,9 +843,10 @@ class GraphTest(seed_test_utils.RepeatableTest):
     g = torch.accelerator.Graph()
     with self.stream, g:
       y = x + 1.0
-      t = threading.Thread(target=worker)
+      t = threading.Thread(target=worker, daemon=True)
       t.start()
-      t.join()
+      t.join(timeout=60)
+      self.assertFalse(t.is_alive())
 
     self.assertLen(other_error, 1)
     g.replay()
