@@ -141,6 +141,34 @@ presubmit {
       "`# RAW_WARNINGS_OK=<reason>` comment on the same line."
     check_delta_only: true  # Only check new/changed lines.
   }
+
+  check_contents {
+    base {
+      id: "CheckPythonRawRaise"
+      disable_tags: "ROLLBACK_OF"  # Don't require for rollback CLs.
+    }
+    # Matches non-bare `raise <expr>` statements in Python library code
+    # (while allowing bare `raise` even when followed by an inline comment).
+    prohibited_regexp: "^\\s*raise\\s+[^#\\s]"
+    suppression_regexp:
+      # Allow sanctioned TorchTPU error constructors.
+      "^\\s*raise\\s+(tt_)?errors\\.tt_error\\(|"
+      # Allow explicit suppression with a reason (e.g. pre-torch bootstrap,
+      # protocol AttributeError/ImportError, or internal control-flow).
+      "\\bRAW_RAISE_OK=.+|"
+      # Ignore occurrences in comments or inline backticked prose.
+      "#.*\\braise\\s+|`raise\\s+"
+    failure_message:
+      "Please do not raise raw Python exceptions directly from torch_tpu "
+      "library code. Use `raise tt_errors.tt_error(ExcType, msg)` from "
+      "`torch_tpu._internal.errors` so the message is validated by "
+      "ErrorFormatChecker, prefixed with the API name, and tracked for "
+      "error-test coverage. For legitimate exceptions (e.g. pre-torch "
+      "bootstrap, CPython protocol AttributeError/ImportError, or internal "
+      "control-flow exceptions), add a `# RAW_RAISE_OK=<reason>` comment on "
+      "the same line."
+    check_delta_only: true  # Only check new/changed lines.
+  }
 }
 
 # Checks for singular kernel file names.
@@ -1480,6 +1508,28 @@ presubmit {
       "Please avoid using backslashes in TPU and GPU error messages in "
       "error tests. They are unnecessary in triple-quoted strings and "
       "make the error messages harder to read and update by agents."
+    check_delta_only: true
+  }
+}
+
+# Check for assertRaises* in error_testing-based Python error tests.
+presubmit {
+  path_regexp: "torch_tpu/tests/(errors_test|tpu_errors_test|distributed/collective_errors_test)\\.py$"
+
+  check_contents {
+    base {
+      id: "CheckAssertRaisesInErrorTests"
+      disable_tags: "ROLLBACK_OF"
+    }
+    prohibited_regexp: "\\bassertRaises\\w*\\b"
+    suppression_regexp: "\\bASSERT_RAISES_OK=.+|#.*\\bassertRaises\\w*\\b"
+    failure_message:
+      "Please use `et.assert_raises_message(...)` (or "
+      "`et.assert_subprocess_raises_message(...)`) instead of `assertRaises` / "
+      "`assertRaisesRegex` in `*_errors_test.py` files so that exact error "
+      "messages are verified and error coverage is recorded. If you have a "
+      "legitimate reason to bypass this check, add `# ASSERT_RAISES_OK=<reason>` "
+      "on the same line."
     check_delta_only: true
   }
 }

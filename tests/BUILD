@@ -3459,6 +3459,19 @@ torch_tpu_py_test(
 )
 
 torch_tpu_py_test(
+    name = "py_style_test",
+    srcs = ["py_style_test.py"],
+    data = [
+        "//src/torch_tpu:all_py_files_recursive",
+    ],
+    deps = [
+        ":repo_paths",
+        "//shims/absl_py/testing:absltest",
+        "//src/torch_tpu",
+    ],
+)
+
+torch_tpu_py_test(
     name = "cpp_namespace_test",
     srcs = ["cpp_namespace_test.py"],
     data = [
