@@ -2134,6 +2134,7 @@ torch_tpu_py_library(
     srcs = ["error_testing.py"],
     visibility = ["//:__subpackages__"],
     deps = [
+        ":oss_utils",
         ":seed_test_utils",
         "//csrc/eager:tpu_aten_kernels",
         "//shims/absl_py/flags",
@@ -2158,10 +2159,13 @@ torch_tpu_py_test(
     ],
     deps = [
         ":error_testing",
+        ":oss_utils",
         ":seed_test_utils",
+        "//shims/absl_py/flags",
         "//shims/absl_py/testing:absltest",
         "//shims/absl_py/testing:flagsaver",
         "//shims/absl_py/testing:parameterized",
+        "//shims/torch:pytorch",
         "//src/torch_tpu",
     ],
 )

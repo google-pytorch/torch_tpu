@@ -14,7 +14,7 @@
 
 """Utilities for testing error messages."""
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 import contextlib
 import dataclasses
 import enum
@@ -35,6 +35,7 @@ from torch.distributed.elastic.multiprocessing import errors
 import torch.multiprocessing as mp
 from torch_tpu._internal import testing as tt_testing
 from torch_tpu._internal.distributed import multiprocessing
+from tests import oss_utils
 from tests import seed_test_utils
 
 ChildFailedError = errors.ChildFailedError
@@ -557,6 +558,7 @@ def _subprocess_test_worker(
     method_name: str,
     conn: mp_connection.Connection,
     output_file: str,
+    argv: Sequence[str],
 ) -> None:
   """Executes a single TestCase method in an isolated child process.
 
@@ -567,6 +569,7 @@ def _subprocess_test_worker(
     method_name: The name of the test method to run.
     conn: The connection to send the result to.
     output_file: The file path for binding the child process stdout and stderr.
+    argv: Command-line arguments from the parent process for absl flag parsing.
   """
   # Make stdout (1) and stderr (2) point to `output_file`, so that we can
   # retrieve both stdout and stderr if this child process ends up crashing.
@@ -575,6 +578,8 @@ def _subprocess_test_worker(
     os.dup2(f.fileno(), 2)
 
   try:
+    if not flags.FLAGS.is_parsed():
+      flags.FLAGS(list(argv), known_only=True)
     instance = cls(method_name)
     res = unittest.TestResult()  # UNITTEST_OK=TestResult object for subprocess
     absltest.TestCase.run(  # ABSLTEST_OK=Subprocess runner execution
@@ -758,6 +763,15 @@ def _populate_result_on_outcome(
   _record_subprocess_error(test, result, bad_outcome_error, data)
 
 
+def _subprocess_start_method() -> str:
+  """Returns the multiprocessing start method for isolated error-test workers."""
+  # In OSS, standard `forkserver` inherits CUDA initialization state in child
+  # processes and fails with "Cannot re-initialize CUDA in forked subprocess",
+  # while `spawn` works cleanly because OSS runs in a regular Python venv with
+  # a valid `sys.executable`.
+  return "spawn" if oss_utils.is_oss() else "forkserver"
+
+
 def _run_in_subprocess(
     cls: type[absltest.TestCase],  # ABSLTEST_OK=TestCase type annotation.
     method_name: str,
@@ -775,7 +789,7 @@ def _run_in_subprocess(
   # 3. Standard `subprocess.run` lacks object pickling / IPC exception
   #    transport needed to execute single parameterized `TestCase` class
   #    methods mid-flight.
-  ctx = multiprocessing.get_context("forkserver")
+  ctx = multiprocessing.get_context(_subprocess_start_method())
 
   # Pipe for sending the payload: (outcome, detail) pair.
   payload_receiver_conn, payload_sender_conn = ctx.Pipe(duplex=False)
@@ -785,7 +799,13 @@ def _run_in_subprocess(
     # Create a subprocess to run the test method.
     p = ctx.Process(
         target=_subprocess_test_worker,
-        args=(cls, method_name, payload_sender_conn, child_output_file.name),
+        args=(
+            cls,
+            method_name,
+            payload_sender_conn,
+            child_output_file.name,
+            sys.argv,
+        ),
     )
 
     p.start()
@@ -1087,3 +1107,18 @@ def skip_if(predicate: Callable[[], bool], reason: str):
     return wrapper
 
   return decorator
+
+
+def skip_if_oss_gpu_device_capability_below(
+    min_major: int, min_minor: int = 0
+) -> Callable[[Any], Any]:
+  """Skips a test in OSS on CUDA GPUs with device capability below (min_major, min_minor).
+
+  This is a no-op in internal builds and on non-GPU backends (such as TPU).
+  """
+  return skip_if(
+      lambda: oss_utils.is_oss()
+      and is_on_gpu()
+      and torch.cuda.get_device_capability() < (min_major, min_minor),
+      f"Requires CUDA device capability >= {min_major}.{min_minor}.",
+  )
