@@ -16,17 +16,39 @@
 # pganssle-google
 # jialei-chen
 
+load("@rules_python//python:py_library.bzl", "py_library")
 load("//:visibility.bzl", "PACKAGE_DEFAULT_VISIBILITY")
 
 package(default_visibility = PACKAGE_DEFAULT_VISIBILITY)
 
+# PyPI does not currently publish aarch64 libtpu wheels; aarch64 builds supply
+# libtpu.so externally at runtime.
+py_library(
+    # PY_LIBRARY_OK=OSS libtpu shim target over CPU architecture
+    name = "libtpu_arm64_stub",
+)
+
+# C++ TPU tests expect an actual libtpu*.whl in runfiles (run_cc_tpu_test.sh);
+# mark pypi_libtpu_whl incompatible on aarch64 so `bazel test //...` skips them
+# cleanly while wheel builds stay buildable.
+filegroup(
+    name = "pypi_libtpu_whl_incompatible",
+    target_compatible_with = ["@platforms//:incompatible"],
+)
+
 alias(
     name = "libtpu",
-    actual = "@pypi//libtpu",
+    actual = select({
+        "@platforms//cpu:aarch64": ":libtpu_arm64_stub",
+        "//conditions:default": "@pypi//libtpu",
+    }),
 )
 
 alias(
     name = "pypi_libtpu_whl",
-    actual = "@pypi//libtpu:whl",
+    actual = select({
+        "@platforms//cpu:aarch64": ":pypi_libtpu_whl_incompatible",
+        "//conditions:default": "@pypi//libtpu:whl",
+    }),
     visibility = ["//visibility:public"],
 )
