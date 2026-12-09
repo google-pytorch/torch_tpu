@@ -112,6 +112,7 @@ py_library_providing_imports_info(
     # used by the user. This tag prevents build_cleaner from removing the dependency.
     tags = ["keep_dep"],
     visibility = [
+        # copybara:uncomment "//devtools/ml/xloop:__subpackages__",
         "@pypi//tokamax:__subpackages__",
         "//:__subpackages__",
         # copybara:uncomment "@pypi//torch_tpu_embedding:__subpackages__",
