@@ -1570,14 +1570,13 @@ class OpTestingTest(op_testing.OpInfoTestBase):
       ):
         self.do_test_op("add", check_grad=False, check_out_variant=False)
 
-  def test_compiled_supports_op_rejects_empty_tensor_in_kwargs(self):
-    op = op_testing._get_op("add")
+  def test_compiled_supports_op_input_rejects_empty_tensor_in_kwargs(self):
     sample_with_empty_kw = op_testing.OpInput(
         FakeSample("empty_kw", torch.ones(2), (), {"bias": torch.ones(0)})
     )
     self.assertFalse(
-        op_testing._compiled_supports_op(
-            op, sample_with_empty_kw, op_testing.OpVariant.BASE
+        op_testing._compiled_supports_op_input(
+            sample_with_empty_kw, op_testing.OpVariant.BASE
         )
     )
     # Non-OUT variants must not exempt an `out` kwarg carrying an empty tensor.
@@ -1585,19 +1584,18 @@ class OpTestingTest(op_testing.OpInfoTestBase):
         FakeSample("base_out", torch.ones(2), (), {"out": torch.empty((0,))})
     )
     self.assertFalse(
-        op_testing._compiled_supports_op(
-            op, sample_base_empty_out, op_testing.OpVariant.BASE
+        op_testing._compiled_supports_op_input(
+            sample_base_empty_out, op_testing.OpVariant.BASE
         )
     )
 
-  def test_compiled_supports_op_allows_zero_element_out_buffer(self):
-    op = op_testing._get_op("add")
+  def test_compiled_supports_op_input_allows_zero_element_out_buffer(self):
     sample_single_out = op_testing.OpInput(
         FakeSample("single_out", torch.ones(2), (), {"out": torch.empty((0,))})
     )
     self.assertTrue(
-        op_testing._compiled_supports_op(
-            op, sample_single_out, op_testing.OpVariant.OUT
+        op_testing._compiled_supports_op_input(
+            sample_single_out, op_testing.OpVariant.OUT
         )
     )
     sample_tuple_out = op_testing.OpInput(
@@ -1609,8 +1607,8 @@ class OpTestingTest(op_testing.OpInfoTestBase):
         )
     )
     self.assertTrue(
-        op_testing._compiled_supports_op(
-            op, sample_tuple_out, op_testing.OpVariant.OUT
+        op_testing._compiled_supports_op_input(
+            sample_tuple_out, op_testing.OpVariant.OUT
         )
     )
     # Other empty kwargs alongside `out=` must still be rejected.
@@ -1623,8 +1621,8 @@ class OpTestingTest(op_testing.OpInfoTestBase):
         )
     )
     self.assertFalse(
-        op_testing._compiled_supports_op(
-            op, sample_other_empty_kw, op_testing.OpVariant.OUT
+        op_testing._compiled_supports_op_input(
+            sample_other_empty_kw, op_testing.OpVariant.OUT
         )
     )
     # Sparse `out=` placeholders must still be rejected by `has_sparse`.
@@ -1637,10 +1635,58 @@ class OpTestingTest(op_testing.OpInfoTestBase):
         FakeSample("sparse_out", torch.ones(2), (), {"out": sparse_out})
     )
     self.assertFalse(
-        op_testing._compiled_supports_op(
-            op, sample_sparse_out, op_testing.OpVariant.OUT
+        op_testing._compiled_supports_op_input(
+            sample_sparse_out, op_testing.OpVariant.OUT
         )
     )
+
+  def test_compiled_deny_list_key(self):
+    add_op = op_testing._get_op("add")
+    with mock.patch.object(
+        op_testing, "_COMPILED_DENY_LIST", frozenset({"add"})
+    ):
+      self.assertEqual(
+          op_testing._compiled_deny_list_key(add_op, op_testing.OpVariant.BASE),
+          "add",
+      )
+      self.assertEqual(
+          op_testing._compiled_deny_list_key(
+              add_op, op_testing.OpVariant.INPLACE
+          ),
+          "add",
+      )
+      self.assertEqual(
+          op_testing._compiled_deny_list_key(add_op, op_testing.OpVariant.OUT),
+          "add",
+      )
+
+    with mock.patch.object(
+        op_testing, "_COMPILED_DENY_LIST", frozenset({"add.out"})
+    ):
+      self.assertIsNone(
+          op_testing._compiled_deny_list_key(add_op, op_testing.OpVariant.BASE)
+      )
+      self.assertIsNone(
+          op_testing._compiled_deny_list_key(
+              add_op, op_testing.OpVariant.INPLACE
+          )
+      )
+      self.assertEqual(
+          op_testing._compiled_deny_list_key(add_op, op_testing.OpVariant.OUT),
+          "add.out",
+      )
+
+    with mock.patch.object(
+        op_testing, "_COMPILED_DENY_LIST", frozenset({"add", "add.out"})
+    ):
+      self.assertEqual(
+          op_testing._compiled_deny_list_key(add_op, op_testing.OpVariant.BASE),
+          "add",
+      )
+      self.assertEqual(
+          op_testing._compiled_deny_list_key(add_op, op_testing.OpVariant.OUT),
+          "add.out",
+      )
 
   def test_read_golden_pairs_filters_before_compiler_failures_and_cap(self):
     class InductorError(Exception):

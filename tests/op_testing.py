@@ -4637,7 +4637,7 @@ def _sample_inputs_cdist_zero_norm(
   )
 
   # 4–5. Empty-tensor edge cases (omitted in compiled mode, where
-  # `_compiled_supports_op` skips the whole test method on 0-element inputs).
+  # `_compiled_supports_op_input` skips the test method on 0-element inputs).
   if not is_compiled_mode():
     yield SampleInput(
         torch.empty(
@@ -4714,7 +4714,7 @@ def _sample_inputs_pdist_zero_norm(
   )
 
   # 4. Zero-length feature dimension (m == 0; omitted in compiled mode, where
-  # `_compiled_supports_op` skips the whole test method on 0-element inputs).
+  # `_compiled_supports_op_input` skips the test method on 0-element inputs).
   if not is_compiled_mode():
     yield SampleInput(
         torch.empty(
@@ -6853,19 +6853,12 @@ _COMPILED_DENY_LIST: frozenset[str] = frozenset(
 )
 
 
-def _compiled_supports_op(
-    op: OpInfo, device_op_input: OpInput, variant: OpVariant
+def _compiled_supports_op_input(
+    device_op_input: OpInput, variant: OpVariant
 ) -> bool:
-  """Returns true if torch.compile supports the given op.
-
-  All ops should be supported in compiled mode, as a user can write all of these
-  patterns. This includes data dependent ops since dynamo should graph break and
-  handle them. In that regard, consider this is a list of bugs to be fixed.
-
-  Note some of these bugs are only in grad mode.
+  """Returns true if torch.compile supports non-empty, non-sparse inputs.
 
   Args:
-    op: The op to check.
     device_op_input: The op input on the device.
     variant: The op variant to check.
   """
@@ -6898,23 +6891,36 @@ def _compiled_supports_op(
       if variant == OpVariant.OUT
       else device_op_input.kwargs
   )
-  if (
+  return not (
       has_empty(device_op_input.input_value)
       or has_empty(device_op_input.args)
       or has_empty(kwargs_for_empty)
       or has_sparse(device_op_input.input_value)
       or has_sparse(device_op_input.args)
       or has_sparse(device_op_input.kwargs)
-  ):
-    return False
+  )
 
-  return not _is_compiled_deny_listed(op, variant)
+
+def _compiled_deny_list_key(op: OpInfo, variant: OpVariant) -> str | None:
+  """Returns the `_COMPILED_DENY_LIST` key covering `(op, variant)`, or None.
+
+  Checks `f"{op.name}.out"` first for `OpVariant.OUT` so an explicit `.out`
+  entry is tracked independently from the base entry. Falls back to `op.name`
+  so base entries also cover `OUT` (whose `_prepare_out()` runs `BASE`) and
+  `INPLACE`, while `.out`-only entries never cover `BASE` or `INPLACE`.
+  """
+  if variant == OpVariant.OUT:
+    out_key = f"{op.name}.out"
+    if out_key in _COMPILED_DENY_LIST:
+      return out_key
+  if op.name in _COMPILED_DENY_LIST:
+    return op.name
+  return None
 
 
 def _is_compiled_deny_listed(op: OpInfo, variant: OpVariant) -> bool:
   """Returns True if `variant` of `op` is in `_COMPILED_DENY_LIST`."""
-  key = op.name + (".out" if variant == OpVariant.OUT else "")
-  return key in _COMPILED_DENY_LIST
+  return _compiled_deny_list_key(op, variant) is not None
 
 
 _GOLDEN_COMPILER_EXCEPTION_TYPES: Final[frozenset[str]] = frozenset({
@@ -8341,20 +8347,20 @@ class OpInfoTestBase(TorchTpuTestBase):
     op_name = _op_name_for_logging(op, variant)
     # Skipping during GPU golden generation drops all remaining samples for the
     # op/dtype; record Inductor errors instead and apply TPU skips at test time.
-    if device.type == "tpu" and not _compiled_supports_op(
-        op, device_op_input, variant
-    ):
-      if self._op_coverage is not None:
-        if _is_compiled_deny_listed(op, variant):
+    if device.type == "tpu":
+      if not _compiled_supports_op_input(device_op_input, variant):
+        if self._op_coverage is not None:
+          self._op_coverage.skip_categories["empty_or_sparse"] += 1
+        self.skipTest(f"TpuBackend does not support {op_name} currently.")
+      if _is_compiled_deny_listed(op, variant):
+        if self._op_coverage is not None:
           category = (
               "compiled_deny_listed_out"
               if variant == OpVariant.OUT
               else "compiled_deny_listed"
           )
-        else:
-          category = "empty_or_sparse"
-        self._op_coverage.skip_categories[category] += 1
-      self.skipTest(f"TpuBackend does not support {op_name} currently.")
+          self._op_coverage.skip_categories[category] += 1
+        self.skipTest(f"TpuBackend does not support {op_name} currently.")
     logging.getLogger(tt_compile.TpuBackend.__module__).setLevel(logging.DEBUG)
     backend = "tpu" if device.type == "tpu" else "inductor"
     print(f"Compiling {op_name} for device {device} ...", flush=True)
@@ -8679,7 +8685,7 @@ class OpInfoTestBase(TorchTpuTestBase):
           flush=True,
       )
       return
-    # torch.compile doesn't support sparse tensors (see _compiled_supports_op).
+    # torch.compile rejects sparse tensors (see _compiled_supports_op_input).
     if any(
         isinstance(t, torch.Tensor) and t.layout != torch.strided
         for t in _pytree.tree_leaves(

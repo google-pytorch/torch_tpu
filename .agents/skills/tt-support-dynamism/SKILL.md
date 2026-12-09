@@ -30,7 +30,7 @@ Playbook for supporting bounded dynamism in TorchTPU op lowerings and
     `src/torch_tpu/_internal/compile/dynamic/`.
 *   **Target `COMPILE` and `COMPILE_GRAD`, not `EAGER`**: Eager dynamism is not
     a goal (e.g., view ops cannot support it). *Exception*: for ops skipped in
-    `COMPILE` mode (`compiled_deny_list` in `_compiled_supports_op` in
+    `COMPILE` mode (`_COMPILED_DENY_LIST` / `_is_compiled_deny_listed()` in
     `tests/op_testing.py`, or `exclude_dtypes` / `skip_if` in
     `tests/ops_test.py`), reproduce C++ lowering fixes in `EAGER` mode, or
     enable `COMPILE` mode first if feasible.
@@ -77,7 +77,8 @@ the op, and new lowerings must support bounded shapes from the start:
 
 Find the op in `DYNAMISM_DENY_LISTS` and note its failing modes and triage
 reason. In `tests/ops_test.py`, find `test_<op>` and check whether `COMPILE` is
-filtered there or in `_compiled_supports_op`.
+filtered there or via `_COMPILED_DENY_LIST` (`_is_compiled_deny_listed()` in
+`tests/op_testing.py`).
 
 ## 2. Run the Reproducer (TDD)
 
