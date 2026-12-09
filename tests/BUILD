@@ -3577,6 +3577,24 @@ torch_tpu_py_test(
 )
 
 torch_tpu_py_test(
+    name = "flash_attention_vmem_test",
+    srcs = ["flash_attention_vmem_test.py"],
+    main = "flash_attention_vmem_test.py",
+    run_on_accelerators = [
+        "requires-tpu-v5lite",
+        "requires-tpu-v7x",
+    ],
+    shard_count = 4,
+    deps = [
+        ":seed_test_utils",
+        "//shims/absl_py/testing:absltest",
+        "//shims/absl_py/testing:parameterized",
+        "//shims/torch:pytorch",
+        "//src/torch_tpu",
+    ],
+)
+
+torch_tpu_py_test(
     name = "parameter_tying_test",
     srcs = ["parameter_tying_test.py"],
     tags = ["requires-tpu-v5lite"],
