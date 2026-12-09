@@ -344,9 +344,6 @@ class ParentCacheTest(
         },
     )
 
-  # TODO(b/549168647): Remove once persistent cache keys normalize XLA_FLAGS and
-  # exclude diagnostic dump flags.
-  @absltest.expectedFailure
   def test_persistent_cache_normalizes_xla_flags(self) -> None:
     tier2_name = self._create_tier2_cache_name()
     tier3_dir = self.create_tempdir().full_path

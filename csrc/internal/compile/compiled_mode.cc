@@ -498,7 +498,8 @@ absl::StatusOr<AsyncCompileResult> TraverseAndCompile(
                 -> absl::StatusOr<mlir::OwningOpRef<mlir::ModuleOp>> {
               return traversal->BuildMlirModule(
                   mlir_context, options.use_stablehlo_bounds,
-                  unique_donated_inputs, options.module_name);
+                  unique_donated_inputs, options.module_name,
+                  base_argument_layouts);
             }),
         _ << "failed to build MLIR module");
     // BuildMlirModule() already resolved (and cached) the device assignment.

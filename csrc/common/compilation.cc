@@ -18,7 +18,6 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <map>
 #include <memory>
 #include <optional>
 #include <string>
@@ -29,13 +28,18 @@
 
 #include "absl/base/no_destructor.h"
 #include "absl/base/nullability.h"
+#include "absl/container/btree_map.h"
 #include "absl/log/absl_check.h"
 #include "absl/log/absl_log.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
+#include "absl/strings/ascii.h"
 #include "absl/strings/escaping.h"
+#include "absl/strings/match.h"
 #include "absl/strings/str_cat.h"
+#include "absl/strings/str_join.h"
 #include "absl/strings/str_split.h"
+#include "absl/strings/strip.h"
 #include "absl/types/span.h"
 #include "csrc/common/compilation_spec.h"
 #include "csrc/common/compile_options_key.h"
@@ -199,6 +203,118 @@ absl::StatusOr<std::string> ComputeUniqueIdentifier(
                       ";device_assignment=", device_assignment);
 }
 
+std::string NormalizeFlagName(std::string_view raw_name) {
+  while (!raw_name.empty() && raw_name.front() == '-') {
+    raw_name.remove_prefix(1);
+  }
+  std::string normalized(raw_name);
+  for (char& c : normalized) {
+    if (c == '-') {
+      c = '_';
+    }
+  }
+  return normalized;
+}
+
+bool IsDiagnosticFlagNameExact(const std::string_view name) {
+  return absl::StartsWith(name, "xla_dump_") ||
+         absl::StartsWith(name, "xla_tpu_dump_") ||
+         absl::StartsWith(name, "xla_jf_dump_") ||
+         absl::StartsWith(name, "xla_gpu_dump_") ||
+         name == "xla_enable_dumping" || name == "xla_detailed_logging" ||
+         name == "xla_jf_llvm_use_bitcode_dump" ||
+         name == "bf16_coalescing_dump_killed_candidate_pairs" || name == "v" ||
+         name == "vmodule" || name == "minloglevel" ||
+         name == "alsologtostderr" || name == "stderrthreshold" ||
+         name == "logtostderr" || name == "log_dir" || name == "log_prefix";
+}
+
+bool IsAccumulatingXlaFlag(const std::string_view name) {
+  return name == "xla_disable_hlo_passes" ||
+         name == "xla_enable_hlo_passes_only" ||
+         name == "xla_backend_extra_options" ||
+         name == "xla_gpu_hlo_custom_call_allowlist" ||
+         name == "xla_gpu_ptx_file" || name == "xla_gpu_llvm_ir_file" ||
+         name == "xla_enable_nccl_symmetric_buffers_for_collectives" ||
+         name == "xla_gpu_analytical_latency_estimator_options";
+}
+
+bool LooksLikeNegativeNumber(const std::string_view token) {
+  return token.size() >= 2 && token[0] == '-' &&
+         (absl::ascii_isdigit(static_cast<unsigned char>(token[1])) ||
+          token[1] == '.');
+}
+
+std::string EscapeFlagValueIfNeeded(const std::string_view value) {
+  bool needs_escaping = false;
+  for (const char c : value) {
+    if (absl::ascii_isspace(static_cast<unsigned char>(c)) || c == '"' ||
+        c == '\'' || c == '\\') {
+      needs_escaping = true;
+      break;
+    }
+  }
+  if (!needs_escaping) {
+    return std::string(value);
+  }
+  return absl::StrCat("\"", absl::CEscape(value), "\"");
+}
+
+std::vector<std::string> TokenizeCompileFlags(const std::string_view input) {
+  std::vector<std::string> tokens;
+  std::string current;
+  bool in_token = false;
+  char quote = '\0';
+  for (size_t i = 0; i < input.size(); ++i) {
+    const char c = input[i];
+    if (quote != '\0') {
+      if (c == '\\' && quote == '"' && i + 1 < input.size()) {
+        current.push_back(input[++i]);
+      } else if (c == quote) {
+        quote = '\0';
+      } else {
+        current.push_back(c);
+      }
+      continue;
+    }
+    if (absl::ascii_isspace(static_cast<unsigned char>(c))) {
+      if (in_token) {
+        tokens.push_back(std::move(current));
+        current.clear();
+        in_token = false;
+      }
+      continue;
+    }
+    if (c == '\'' || c == '"') {
+      quote = c;
+      in_token = true;
+      continue;
+    }
+    if (c == '\\' && i + 1 < input.size()) {
+      current.push_back(input[++i]);
+      in_token = true;
+      continue;
+    }
+    current.push_back(c);
+    in_token = true;
+  }
+  if (in_token) {
+    tokens.push_back(std::move(current));
+  }
+  return tokens;
+}
+
+std::string NormalizeBoolTokenIfApplicable(const std::string_view raw_value) {
+  const std::string lower = absl::AsciiStrToLower(raw_value);
+  if (lower == "true") {
+    return "true";
+  }
+  if (lower == "false") {
+    return "false";
+  }
+  return std::string(raw_value);
+}
+
 }  // namespace
 
 absl_nonnull std::unique_ptr<mlir::MLIRContext> MakeMlirContext() {
@@ -293,10 +409,8 @@ MlirComputationBuilderToExecutableBuilder(
   };
 }
 
-absl::StatusOr<std::unique_ptr<xla::PjRtLoadedExecutable>>
-CompileAndLoadMlirModule(xla::PjRtClient& client,
-                         xla::MaybeOwningMlirModule module,
-                         xla::CompileOptions options) {
+void MaybeTupleCompileOptions(mlir::ModuleOp module,
+                              xla::CompileOptions& options, const bool is_tpu) {
   // XLA:TPU limits the number of parameters of a program (about 16K on v7),
   // which a training step over thousands of parameters can exceed. Like JAX,
   // pass the arguments of a TPU program with many of them as a single tuple.
@@ -311,10 +425,8 @@ CompileAndLoadMlirModule(xla::PjRtClient& client,
   // PJRT tuples the argument buffers at launch, and donated arguments still
   // alias the outputs. If the caller already tupled the arguments, keep its
   // options as they are.
-  if (!options.parameter_is_tupled_arguments &&
-      client.platform_id() == xla::TpuId()) {
-    mlir::func::FuncOp main =
-        module.mlir_module().lookupSymbol<mlir::func::FuncOp>("main");
+  if (!options.parameter_is_tupled_arguments && is_tpu) {
+    mlir::func::FuncOp main = module.lookupSymbol<mlir::func::FuncOp>("main");
     if (main && static_cast<int64_t>(main.getNumArguments()) >
                     kTupleArgumentsThreshold) {
       ABSL_VLOG(1) << "Passing the " << main.getNumArguments()
@@ -329,6 +441,14 @@ CompileAndLoadMlirModule(xla::PjRtClient& client,
       }
     }
   }
+}
+
+absl::StatusOr<std::unique_ptr<xla::PjRtLoadedExecutable>>
+CompileAndLoadMlirModule(xla::PjRtClient& client,
+                         xla::MaybeOwningMlirModule module,
+                         xla::CompileOptions options) {
+  MaybeTupleCompileOptions(module.mlir_module(), options,
+                           client.platform_id() == xla::TpuId());
   return WrapXlaError(CompileAndLoadMaybeSubslice(client, std::move(module),
                                                   std::move(options)),
                       /* context= */ "failed to compile MLIR module");
@@ -624,23 +744,104 @@ absl::Status ApplyCompilerOptionOverrides(
   return fp;
 }
 
+bool IsDiagnosticCompileFlag(const std::string_view flag_name) {
+  const std::string normalized = NormalizeFlagName(flag_name);
+  if (IsDiagnosticFlagNameExact(normalized)) {
+    return true;
+  }
+  std::string_view stripped = normalized;
+  if (absl::ConsumePrefix(&stripped, "no") && !stripped.empty()) {
+    return IsDiagnosticFlagNameExact(stripped);
+  }
+  return false;
+}
+
+std::string NormalizeCompileFlags(const std::string_view flags_str) {
+  const std::string_view trimmed = absl::StripAsciiWhitespace(flags_str);
+  if (trimmed.empty()) {
+    return "";
+  }
+  // XLA supports `XLA_FLAGS=/path/to/flags_file` when the first non-whitespace
+  // character is not '-'. Preserve such values verbatim so they never collapse
+  // to an empty string and collide with unset flags.
+  if (trimmed.front() != '-') {
+    return std::string(trimmed);
+  }
+
+  absl::btree_map<std::string, std::vector<std::string>> normalized_flags;
+  std::vector<std::string> positional_tokens;
+  const std::vector<std::string> tokens = TokenizeCompileFlags(trimmed);
+  for (size_t i = 0; i < tokens.size(); ++i) {
+    const std::string_view token = tokens[i];
+    if (token.empty() || token == "-" || token == "--") {
+      continue;
+    }
+    if (token.front() != '-') {
+      positional_tokens.push_back(EscapeFlagValueIfNeeded(token));
+      continue;
+    }
+    const size_t eq_pos = token.find('=');
+    const bool has_eq = eq_pos != std::string_view::npos;
+    const std::string_view raw_name = has_eq ? token.substr(0, eq_pos) : token;
+    std::string name = NormalizeFlagName(raw_name);
+    if (name.empty()) {
+      continue;
+    }
+    std::string value;
+    std::string_view unnegated = name;
+    if (has_eq) {
+      value = NormalizeBoolTokenIfApplicable(token.substr(eq_pos + 1));
+    } else if (absl::ConsumePrefix(&unnegated, "no") && !unnegated.empty() &&
+               (absl::StartsWith(unnegated, "xla_") ||
+                IsDiagnosticFlagNameExact(unnegated))) {
+      name = std::string(unnegated);
+      value = "false";
+    } else if (i + 1 < tokens.size() && !tokens[i + 1].empty() &&
+               (tokens[i + 1].front() != '-' ||
+                LooksLikeNegativeNumber(tokens[i + 1]))) {
+      value = NormalizeBoolTokenIfApplicable(tokens[++i]);
+    } else {
+      value = "true";
+    }
+    if (IsDiagnosticCompileFlag(name)) {
+      continue;
+    }
+    std::vector<std::string>& values = normalized_flags[name];
+    if (IsAccumulatingXlaFlag(name)) {
+      values.push_back(std::move(value));
+    } else {
+      values.clear();
+      values.push_back(std::move(value));
+    }
+  }
+  if (normalized_flags.empty() && positional_tokens.empty()) {
+    return "";
+  }
+  std::vector<std::string> entries;
+  entries.reserve(normalized_flags.size() + positional_tokens.size());
+  for (const auto& [key, values] : normalized_flags) {
+    for (const std::string& val : values) {
+      entries.push_back(
+          absl::StrCat("--", key, "=", EscapeFlagValueIfNeeded(val)));
+    }
+  }
+  for (const std::string& pos : positional_tokens) {
+    entries.push_back(pos);
+  }
+  return absl::StrJoin(entries, " ");
+}
+
 [[nodiscard]] CompileOptionsKey MakeCompileOptionsKey(
     const xla::CompileOptions& options) {
   return CompileOptionsKey(FingerprintCat(
-      // Fingerprint of XLA_FLAGS and LIBTPU_INIT_ARGS environment variables,
-      // effectively fingerprint of flags that might impact the compiled
-      // executable.
-      //
-      // It is intended not to replicate parsing XLA_FLAGS into `tsl::Flag` or
-      // LIBTPU_INIT_ARGS into `absl::Flag`. The current approach is simpler and
-      // practically sufficient to capture XLA behavioral changes controlled by
-      // these environment variables. Semantically identical flags in a
-      // different order will yield different keys, but it is an acceptable
-      // trade-off.
+      // Normalize XLA_FLAGS and LIBTPU_INIT_ARGS so flag ordering, duplicates,
+      // and diagnostic dump/logging flags do not invalidate cache keys.
       // LINT.IfChange(xla_flags_fingerprint)
-      Fingerprint(ExpandAndGetXlaFlagsEnvVarOnce().value_or("")),
+      Fingerprint(
+          NormalizeCompileFlags(ExpandAndGetXlaFlagsEnvVarOnce().value_or(""))),
       // LINT.ThenChange()
-      Fingerprint(ExpandAndGetLibtpuInitArgsEnvVarOnce().value_or("")),
+      Fingerprint(NormalizeCompileFlags(
+          ExpandAndGetLibtpuInitArgsEnvVarOnce().value_or(""))),
       Fingerprint(options)));
 }
 // LINT.ThenChange()

@@ -2819,9 +2819,6 @@ class CompileApiTest(seed_test_utils.RepeatableTest):
     self.assertLen(results, 1)
     utils.assert_close(results[0].cpu(), (x + x).cpu())
 
-  # TODO(b/594847666): Remove once traverse_and_compile(...,
-  # build_mlir_module=True) annotates mhlo.layout_mode.
-  @absltest.expectedFailure
   def test_traverse_and_compile_mlir_module_includes_layout_mode(self):
     with eager_mode_compile_fx_graph():
       x = torch.ones(2, 3, device='cpu').to(device=torch.device('tpu'))
@@ -2832,7 +2829,14 @@ class CompileApiTest(seed_test_utils.RepeatableTest):
     )
     self.assertIsNotNone(compile_result.module)
     mlir_text = tpu_torch_compile.serialize_mlir_text(compile_result.module)
-    self.assertIn('mhlo.layout_mode', mlir_text)
+    self.assertIn('mhlo.layout_mode = "{0,1}"', mlir_text)
+
+    dedup_result = tpu_torch_compile.traverse_and_compile(
+        [z], [x, x], argument_layouts=[[0, 1], [0, 1]], build_mlir_module=True
+    )
+    self.assertIsNotNone(dedup_result.module)
+    dedup_mlir_text = tpu_torch_compile.serialize_mlir_text(dedup_result.module)
+    self.assertIn('mhlo.layout_mode = "{0,1}"', dedup_mlir_text)
 
 
 def _make_static(
