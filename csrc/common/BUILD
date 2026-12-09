@@ -467,16 +467,40 @@ torch_tpu_cc_library(
         "//csrc/pjrt:pjrt_state",
         "@com_google_absl//absl/base:no_destructor",
         "@com_google_absl//absl/cleanup",
-        "@com_google_absl//absl/log:absl_check",
         "@com_google_absl//absl/log:absl_log",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/strings:str_format",
+        "@xla//xla/pjrt:pjrt_abi_version",
         "@xla//xla/pjrt:pjrt_client",
         "@xla//xla/pjrt:pjrt_device_dimensions",
         "@xla//xla/pjrt:pjrt_executable",
+        "@xla//xla/pjrt/proto:pjrt_abi_version_proto_cc",
         "@xla//xla/tsl/platform:env",
+    ],
+)
+
+torch_tpu_cc_test(
+    name = "compilation_cache_utils_test",
+    srcs = ["compilation_cache_utils_test.cc"],
+    exec_properties = {
+        "cpp_link.mem": "16g",  # Needed for asan.
+    },
+    requires_libtpu = True,
+    deps = [
+        ":compilation_cache_utils",
+        ":error_utils",
+        ":status_test_utils",
+        "//csrc/common:oss_test_main",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_matchers",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/types:span",
+        "@xla//xla/pjrt:pjrt_abi_version",
+        "@xla//xla/pjrt:pjrt_client",
+        "@xla//xla/pjrt:pjrt_common",
+        "@xla//xla/pjrt/proto:pjrt_abi_version_proto_cc",
     ],
 )
 
@@ -562,6 +586,7 @@ torch_tpu_cc_test(
         ":dimension_types",
         ":env_vars",
         ":error_utils",
+        ":status_test_utils",
         ":tier2_compilation_cache",
         ":unique_file_descriptor",
         "//csrc/common:oss_test_main",
@@ -571,6 +596,7 @@ torch_tpu_cc_test(
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/time",
+        "@xla//xla/pjrt:pjrt_client",
     ],
 )
 
