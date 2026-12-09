@@ -113,7 +113,7 @@ csrc/eager/device_gen_impl.cc: {total: 19, infeasible: 10}
 csrc/eager/events_queue.cc: {total: 9, infeasible: 7}
 csrc/eager/execution_task.cc: {total: 8, infeasible: 8}
 csrc/eager/graph_capture_state.cc: {total: 1, infeasible: 0}
-csrc/eager/graph_capture_storage.cc: {total: 10, infeasible: 6}
+csrc/eager/graph_capture_storage.cc: {total: 10, infeasible: 4}
 csrc/eager/host_allocator.cc: {total: 1, infeasible: 0}
 csrc/eager/materialize.cc: {total: 7, infeasible: 3}
 csrc/eager/op_dispatcher.cc: {total: 1, infeasible: 1}
@@ -131,7 +131,7 @@ csrc/internal/compile/dispatch_invoke_subgraph.cc: {total: 17, infeasible: 17}
 csrc/internal/compile/dispatch_scan.cc: {total: 19, infeasible: 19}
 csrc/internal/compile/tpu_torch_compile.cc: {total: 22, infeasible: 3}
 csrc/internal/device/device_rt.cc: {total: 8, infeasible: 6}
-csrc/internal/dynamism/dynamism.cc: {total: 1, infeasible: 0}
+csrc/internal/dynamism/dynamism.cc: {total: 2, infeasible: 0}
 csrc/internal/dynamism/dynamism_ops.cc: {total: 10, infeasible: 8}
 csrc/internal/dynamism/dynamism_py.cc: {total: 2, infeasible: 0}
 csrc/internal/mosaic/kiln/core/kernel.cc: {total: 7, infeasible: 7}

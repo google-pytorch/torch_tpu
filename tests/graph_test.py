@@ -16,10 +16,13 @@
 
 import gc
 import threading
+import warnings
 
 from absl.testing import absltest
 from absl.testing import parameterized
 import torch
+from torch import _higher_order_ops
+from torch_tpu._internal import dynamism
 from torch_tpu._internal import execution_mode
 from torch_tpu._internal import testing as tt_testing
 from torch_tpu._internal.utils import test_utils as utils
@@ -565,6 +568,36 @@ class GraphTest(seed_test_utils.RepeatableTest):
       g.replay()
       utils.assert_close(y.cpu(), torch.full((3,), -1.0))
 
+  def test_async_assertions_are_not_checked_during_capture(self):
+    x = torch.tensor([1.0, -1.0], device="tpu")
+    g = torch.accelerator.Graph()
+    prev_warn_always = torch.is_warn_always_enabled()
+    torch.set_warn_always(True)
+    try:
+      with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        with self.stream, g:
+          # Only the replays compute the condition, which is false, and replays
+          # do not check assertions (unlike CUDA, which checks them on every
+          # replay).
+          torch._assert_async((x > 0).all())
+          y = x + 1.0
+    finally:
+      torch.set_warn_always(prev_warn_always)
+
+    self.assertTrue(
+        any(
+            "torch._assert_async() is not checked while a graph capture is"
+            " active"
+            in str(w.message)
+            for w in caught
+        ),
+        f"Expected async-assertion capture warning, got: {caught}",
+    )
+    g.replay()
+    utils.assert_close(y.cpu(), torch.tensor([2.0, 0.0]))
+    utils.assert_close((x * 2.0).cpu(), torch.tensor([2.0, -2.0]))
+
   def test_capture_preserves_precision_context_across_scope_exit(self):
     # Verify that capture_begin() and capture_end() can span different Python
     # context scopes and that ops captured inside Precision.HIGHEST retain fp32
@@ -587,6 +620,209 @@ class GraphTest(seed_test_utils.RepeatableTest):
     g.replay()
     expected = torch.full((2, 2), val + 1.0, dtype=torch.float32)
     utils.assert_close(z.cpu(), expected, rtol=0.0, atol=1e-6)
+
+  def test_associative_scan_during_capture(self):
+    # Tracing the combine function of the scan runs an FX trace during
+    # capture, which capture does not record. Use a test-local lambda so the
+    # scan body MLIR cache is cold and tracing definitely runs during capture.
+    x = torch.tensor([1.0, 2.0, 3.0, 4.0], device="tpu")
+    g = torch.accelerator.Graph()
+    with self.stream, g:
+      y = _higher_order_ops.associative_scan(
+          lambda a, b: a + b, x, dim=0, combine_mode="pointwise"
+      )
+
+    g.replay()
+    utils.assert_close(y.cpu(), torch.tensor([1.0, 3.0, 6.0, 10.0]))
+    x.fill_(1.0)
+    g.replay()
+    utils.assert_close(y.cpu(), torch.tensor([1.0, 2.0, 3.0, 4.0]))
+
+  def test_fx_trace_during_capture_is_not_captured(self):
+    x = torch.tensor([1.0, 2.0], device="tpu")
+    write_only = torch.tensor([13.0, 14.0], device="tpu")
+    untracked = torch.tensor([5.0, 6.0], device="tpu")
+    tracked_scalar = torch.tensor(9.0, device="tpu")
+    untracked_scalar = torch.tensor(11.0, device="tpu")
+    g = torch.accelerator.Graph()
+    with self.stream, g:
+      y = x + 1.0
+      write_only.fill_(7.0)
+      tracked_scalar_out = tracked_scalar + 1.0
+      empty_captured = torch.empty(0, device=self.device)
+      with execution_mode.set_eager_mode(
+          execution_mode.EagerMode._INTERNAL_COMPILE_FX_GRAPH
+      ):
+        # Allocations, copies, .item(), ops, and mark_dynamic on untracked or
+        # FX-local storages inside an FX sub-trace bypass the enclosing capture.
+        _ = torch.UntypedStorage(16, device=self.device)
+        copied = torch.tensor([3.0, 4.0], device="tpu")
+        copied_cpu = copied.cpu()
+        untracked_cpu = untracked.cpu()
+        fx_scalar_item = torch.tensor(7.0, device="tpu").item()
+        untracked_scalar_item = untracked_scalar.item()
+        fx_dyn = torch.ones(4, device="tpu")
+        dynamism.mark_dynamic(fx_dyn, 0, 2, 8)
+        fx_dyn_info = dynamism.get_dynamism_info(fx_dyn)
+        # Reading, writing, resizing, or marking dynamic a storage already
+        # tracked by the enclosing capture fails without invalidating capture.
+        with self.assertRaisesRegex(  # ASSERT_RAISES_OK=state check
+            RuntimeError,
+            "cannot use a tensor accessed by a graph capture in progress",
+        ):
+          _ = x.cpu()
+        with self.assertRaisesRegex(  # ASSERT_RAISES_OK=state check
+            RuntimeError,
+            "cannot use a tensor accessed by a graph capture in progress",
+        ):
+          _ = y.cpu()
+        with self.assertRaisesRegex(  # ASSERT_RAISES_OK=state check
+            RuntimeError,
+            "cannot use a tensor accessed by a graph capture in progress",
+        ):
+          _ = y + 1.0
+        with self.assertRaisesRegex(  # ASSERT_RAISES_OK=state check
+            RuntimeError,
+            "cannot use a tensor accessed by a graph capture in progress",
+        ):
+          _ = write_only + 1.0
+        with self.assertRaisesRegex(  # ASSERT_RAISES_OK=state check
+            RuntimeError,
+            "cannot use a tensor accessed by a graph capture in progress",
+        ):
+          untracked.copy_(x)
+        with self.assertRaisesRegex(  # ASSERT_RAISES_OK=state check
+            RuntimeError,
+            "cannot use a tensor accessed by a graph capture in progress",
+        ):
+          untracked.copy_(y)
+        with self.assertRaisesRegex(  # ASSERT_RAISES_OK=state check
+            RuntimeError,
+            "cannot use a tensor accessed by a graph capture in progress",
+        ):
+          untracked.copy_(write_only)
+        with self.assertRaisesRegex(  # ASSERT_RAISES_OK=state check
+            RuntimeError,
+            "cannot use a tensor accessed by a graph capture in progress",
+        ):
+          _ = tracked_scalar.item()
+        with self.assertRaisesRegex(  # ASSERT_RAISES_OK=state check
+            RuntimeError,
+            "cannot use a tensor accessed by a graph capture in progress",
+        ):
+          x.add_(1.0)
+        with self.assertRaisesRegex(  # ASSERT_RAISES_OK=state check
+            RuntimeError,
+            "cannot use a tensor accessed by a graph capture in progress",
+        ):
+          x.resize_(4)
+        with self.assertRaisesRegex(  # ASSERT_RAISES_OK=state check
+            RuntimeError,
+            "cannot use a tensor accessed by a graph capture in progress",
+        ):
+          y.resize_(4)
+        with self.assertRaisesRegex(  # ASSERT_RAISES_OK=state check
+            RuntimeError,
+            "cannot use a tensor accessed by a graph capture in progress",
+        ):
+          x.copy_(torch.tensor([9.0, 9.0]))
+        with self.assertRaisesRegex(  # ASSERT_RAISES_OK=state check
+            RuntimeError,
+            "cannot use a tensor accessed by a graph capture in progress",
+        ):
+          torch.empty(2).copy_(x)
+        with self.assertRaisesRegex(  # ASSERT_RAISES_OK=state check
+            RuntimeError,
+            "cannot use a tensor accessed by a graph capture in progress",
+        ):
+          empty_captured.copy_(torch.empty(0))
+        with self.assertRaisesRegex(  # ASSERT_RAISES_OK=state check
+            RuntimeError,
+            "cannot use a tensor accessed by a graph capture in progress",
+        ):
+          torch.empty(0).copy_(empty_captured)
+        with self.assertRaisesRegex(  # ASSERT_RAISES_OK=state check
+            RuntimeError,
+            "cannot use a tensor accessed by a graph capture in progress",
+        ):
+          empty_captured.copy_(
+              torch.empty(0, dtype=torch.bfloat16, device=self.device)
+          )
+        with self.assertRaisesRegex(  # ASSERT_RAISES_OK=state check
+            RuntimeError,
+            "cannot use a tensor accessed by a graph capture in progress",
+        ):
+          torch.empty(0, dtype=torch.bfloat16, device=self.device).copy_(
+              empty_captured
+          )
+        with self.assertRaisesRegex(  # ASSERT_RAISES_OK=state check
+            RuntimeError,
+            "cannot mark a tensor dynamic while capturing a graph",
+        ):
+          dynamism.mark_dynamic(x, 0, 2, 4)
+    utils.assert_close(copied_cpu, torch.tensor([3.0, 4.0]))
+    utils.assert_close(copied.cpu(), torch.tensor([3.0, 4.0]))
+    utils.assert_close(untracked_cpu, torch.tensor([5.0, 6.0]))
+    utils.assert_close(untracked.cpu(), torch.tensor([5.0, 6.0]))
+    utils.assert_close(write_only.cpu(), torch.tensor([13.0, 14.0]))
+    self.assertEqual(fx_scalar_item, 7.0)
+    self.assertEqual(untracked_scalar_item, 11.0)
+    self.assertLen(fx_dyn_info, 1)
+    self.assertEqual(fx_dyn_info[0].upper_bound, 8)
+    g.replay()
+    utils.assert_close(y.cpu(), torch.tensor([2.0, 3.0]))
+    utils.assert_close(write_only.cpu(), torch.tensor([7.0, 7.0]))
+    utils.assert_close(tracked_scalar_out.cpu(), torch.tensor(10.0))
+
+  def test_dynamism_during_capture(self):
+    x = torch.ones(4, device="tpu")
+    dynamism.mark_dynamic(x, 0, 2, 8)
+    unused_dyn = torch.ones(4, device="tpu")
+    dynamism.mark_dynamic(unused_dyn, 0, 2, 8)
+    static = torch.tensor([1.0, 2.0, 3.0, 4.0], device="tpu")
+
+    g = torch.accelerator.Graph()
+    with self.stream, g:
+      self.assertEmpty(dynamism.get_dynamism_info(static))
+      # Inspecting dynamism before a tensor is read in capture reports its
+      # pre-capture dynamic bounds without installing a placeholder.
+      unused_info = dynamism.get_dynamism_info(unused_dyn)
+      self.assertLen(unused_info, 1)
+      self.assertEqual(unused_info[0].upper_bound, 8)
+      with execution_mode.set_eager_mode(
+          execution_mode.EagerMode._INTERNAL_COMPILE_FX_GRAPH
+      ):
+        unused_dyn_cpu = unused_dyn.cpu()
+
+      # Reading a tensor with bounded-dynamic dimensions fails closed without
+      # invalidating capture, while static ops in the same capture succeed.
+      with self.assertRaisesRegex(  # ASSERT_RAISES_OK=fail-closed dynamic input
+          NotImplementedError,
+          "cannot capture a graph over a tensor with a dynamic shape",
+      ):
+        _ = x + static
+      y = static + 1.0
+      self.assertEmpty(dynamism.get_dynamism_info(y))
+      with self.assertRaisesRegex(  # ASSERT_RAISES_OK=state check
+          RuntimeError,
+          "cannot mark a tensor dynamic while capturing a graph",
+      ):
+        dynamism.mark_dynamic(static, 0, 2, 8)
+
+    utils.assert_close(unused_dyn_cpu, torch.ones(4))
+
+    # Pre-capture dynamic bounds on `x` remain intact after capture.
+    info = dynamism.get_dynamism_info(x)
+    self.assertLen(info, 1)
+    self.assertEqual(info[0].dimension, 0)
+    self.assertEqual(info[0].lower_bound, 2)
+    self.assertEqual(info[0].upper_bound, 8)
+
+    g.replay()
+    utils.assert_close(y.cpu(), torch.tensor([2.0, 3.0, 4.0, 5.0]))
+    static.fill_(10.0)
+    g.replay()
+    utils.assert_close(y.cpu(), torch.tensor([11.0, 11.0, 11.0, 11.0]))
 
   @absltest.skipIf(
       not hasattr(torch.autograd.graph, "set_override_stale_capture_stream"),

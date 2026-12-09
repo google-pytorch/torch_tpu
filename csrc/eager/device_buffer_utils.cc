@@ -279,10 +279,15 @@ absl::StatusOr<std::vector<DeviceBufferRef>> CreateDeferredDeviceBufferList(
     DeferredOpParams&& params) {
   ApplyComputationDtype(params);
 
-  if (const std::optional<DeviceStreamId> capture_stream =
-          GetActiveGraphCaptureStream();
-      ABSL_PREDICT_FALSE(capture_stream.has_value())) {
-    return CreateCapturedDeferredOp(std::move(params), *capture_stream);
+  const EagerMode eager_mode = GetEagerMode();
+  // An explicit FX trace, such as the tracing of a higher-order op like `scan`
+  // during capture, records nothing on device.
+  if (eager_mode != EagerMode::kInternalCompileFxGraph) {
+    if (const std::optional<DeviceStreamId> capture_stream =
+            GetActiveGraphCaptureStream();
+        ABSL_PREDICT_FALSE(capture_stream.has_value())) {
+      return CreateCapturedDeferredOp(std::move(params), *capture_stream);
+    }
   }
 
   TT_ASSIGN_OR_RETURN(
@@ -294,7 +299,6 @@ absl::StatusOr<std::vector<DeviceBufferRef>> CreateDeferredDeviceBufferList(
           std::move(params.donated_indices),
           std::move(params.device_assignment)));
 
-  const EagerMode eager_mode = GetEagerMode();
   switch (eager_mode) {
     case EagerMode::kDeferNever:
     case EagerMode::kDeferNeverAndLaunchBlocking:

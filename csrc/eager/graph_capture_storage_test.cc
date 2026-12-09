@@ -1030,5 +1030,204 @@ TEST(GraphCaptureStorageTest,
   EXPECT_THAT(captured.writes, IsEmpty());
 }
 
+TEST(GraphCaptureStorageTest, FxSubTraceRejectsTrackedStorageAccessesOnly) {
+  using absl_testing::IsOk;
+  using absl_testing::IsOkAndHolds;
+  using absl_testing::StatusIs;
+  using testing::HasSubstr;
+  using testing::UnorderedElementsAre;
+
+  ScopedPythonContextCapturer capturer(OpName::kAdd);
+  const EagerMode prev_mode = GetEagerMode();
+  SetEagerMode(EagerMode::kInternalDeferAll);
+  const auto cleanup_mode =
+      absl::MakeCleanup([prev_mode]() { SetEagerMode(prev_mode); });
+
+  TT_ASSERT_OK_AND_ASSIGN(
+      const DeviceBufferRef preexisting_tracked_buf,
+      CreateEmptyDeviceBufferRef({2}, mlir::ElementType::F32));
+  const at::Tensor preexisting_tracked = MakeTensor(preexisting_tracked_buf);
+  TT_ASSERT_OK_AND_ASSIGN(
+      const DeviceBufferRef preexisting_write_only_buf,
+      CreateEmptyDeviceBufferRef({2}, mlir::ElementType::F32));
+  const at::Tensor preexisting_write_only =
+      MakeTensor(preexisting_write_only_buf);
+  TT_ASSERT_OK_AND_ASSIGN(
+      const DeviceBufferRef preexisting_untracked_buf,
+      CreateEmptyDeviceBufferRef({2}, mlir::ElementType::F32));
+  const at::Tensor preexisting_untracked =
+      MakeTensor(preexisting_untracked_buf);
+
+  const uint64_t capture_id = BeginTestGraphCapture(GetCurrentDeviceStreamId());
+  absl::Cleanup end_tracking = [capture_id] {
+    EndGraphCaptureStorageTracking(capture_id);
+    EndActiveGraphCapture();
+  };
+
+  // Read `preexisting_tracked`, write `preexisting_write_only`, allocate
+  // `created_during_capture`, and allocate a compile-mode placeholder inside
+  // the active capture so all four are tracked.
+  ASSERT_THAT(GetBaseBuffer(preexisting_tracked.storage()).status(), IsOk());
+  TT_ASSERT_OK_AND_ASSIGN(
+      const DeviceBufferRef capture_write_buf,
+      CreateEmptyDeviceBufferRef({2}, mlir::ElementType::F32));
+  ASSERT_THAT(
+      AssignBufferAsStorageBase(capture_write_buf, preexisting_write_only),
+      IsOk());
+  TT_ASSERT_OK_AND_ASSIGN(
+      const DeviceBufferRef created_buf,
+      CreateEmptyDeviceBufferRef({2}, mlir::ElementType::F32));
+  const at::Tensor created_during_capture = MakeTensor(created_buf);
+  TT_ASSERT_OK_AND_ASSIGN(
+      const DeviceBufferRef fx_placeholder_buf,
+      DeviceBufferList::CreatePlaceholder({2}, mlir::ElementType::F32));
+  std::optional<at::Tensor> fx_placeholder = MakeTensor(fx_placeholder_buf);
+
+  // Switch to an explicit FX sub-trace during the active capture.
+  SetEagerMode(EagerMode::kInternalCompileFxGraph);
+
+  EXPECT_TRUE(
+      IsStorageTrackedByActiveGraphCapture(preexisting_tracked.storage()));
+  EXPECT_TRUE(
+      IsStorageTrackedByActiveGraphCapture(preexisting_write_only.storage()));
+  EXPECT_TRUE(
+      IsStorageTrackedByActiveGraphCapture(created_during_capture.storage()));
+  EXPECT_TRUE(IsStorageTrackedByActiveGraphCapture(fx_placeholder->storage()));
+  EXPECT_FALSE(
+      IsStorageTrackedByActiveGraphCapture(preexisting_untracked.storage()));
+
+  TT_ASSERT_OK_AND_ASSIGN(
+      const DeviceBufferRef fx_local_buf,
+      CreateEmptyDeviceBufferRef({2}, mlir::ElementType::F32));
+  const at::Tensor fx_local = MakeTensor(fx_local_buf);
+  EXPECT_FALSE(IsStorageTrackedByActiveGraphCapture(fx_local.storage()));
+
+  TT_ASSERT_OK_AND_ASSIGN(
+      const DeviceBufferRef write_buf,
+      CreateEmptyDeviceBufferRef({2}, mlir::ElementType::F32));
+
+  // Tracked storages (pre-existing read, pre-existing write-only, and
+  // capture-created) reject tracked reads during FX sub-traces while keeping
+  // peek reads and compile-mode placeholders readable.
+  for (const at::Tensor* tracked :
+       {&preexisting_tracked, &preexisting_write_only,
+        &created_during_capture}) {
+    EXPECT_THAT(
+        GetBaseBuffer(tracked->storage()).status(),
+        StatusIs(error::kFailedPrecondition,
+                 HasSubstr("cannot use a tensor accessed by a graph capture")));
+    EXPECT_THAT(
+        GetBuffer(*tracked).status(),
+        StatusIs(error::kFailedPrecondition,
+                 HasSubstr("cannot use a tensor accessed by a graph capture")));
+    EXPECT_THAT(PeekBufferWithoutCreatingView(*tracked).status(), IsOk());
+    EXPECT_THAT(PeekBaseBuffer(tracked->storage()).status(), IsOk());
+  }
+  EXPECT_THAT(GetBaseBuffer(fx_placeholder->storage()),
+              IsOkAndHolds(fx_placeholder_buf));
+  EXPECT_THAT(GetBuffer(*fx_placeholder), IsOkAndHolds(fx_placeholder_buf));
+  EXPECT_THAT(GetBaseBuffer(preexisting_untracked.storage()),
+              IsOkAndHolds(preexisting_untracked_buf));
+  EXPECT_THAT(GetBaseBuffer(fx_local.storage()), IsOkAndHolds(fx_local_buf));
+
+  // Tracked storages (pre-existing and capture-created) reject writes and
+  // resizes during FX sub-traces.
+  EXPECT_THAT(
+      AssignBufferAsStorageBase(write_buf, preexisting_tracked),
+      StatusIs(error::kFailedPrecondition,
+               HasSubstr("cannot use a tensor accessed by a graph capture")));
+  EXPECT_THAT(
+      AssignBufferAsStorageBase(write_buf, created_during_capture),
+      StatusIs(error::kFailedPrecondition,
+               HasSubstr("cannot use a tensor accessed by a graph capture")));
+  EXPECT_THAT(
+      ValidateStorageResizableDuringGraphCapture(preexisting_tracked.storage()),
+      StatusIs(error::kFailedPrecondition,
+               HasSubstr("cannot use a tensor accessed by a graph capture")));
+  EXPECT_THAT(
+      ValidateStorageResizableDuringGraphCapture(
+          created_during_capture.storage()),
+      StatusIs(error::kFailedPrecondition,
+               HasSubstr("cannot use a tensor accessed by a graph capture")));
+  EXPECT_THAT(
+      ReplaceStorageDataPtr(preexisting_tracked.storage(),
+                            MakeDataPtr(write_buf, /*device_idx=*/0)),
+      StatusIs(error::kFailedPrecondition,
+               HasSubstr("cannot use a tensor accessed by a graph capture")));
+  EXPECT_THAT(
+      ReplaceStorageDataPtr(created_during_capture.storage(),
+                            MakeDataPtr(write_buf, /*device_idx=*/0)),
+      StatusIs(error::kFailedPrecondition,
+               HasSubstr("cannot use a tensor accessed by a graph capture")));
+
+  // Untracked pre-existing and FX-local storages remain writable and resizable.
+  EXPECT_THAT(AssignBufferAsStorageBase(write_buf, preexisting_untracked),
+              IsOk());
+  EXPECT_THAT(AssignBufferAsStorageBase(write_buf, fx_local), IsOk());
+  EXPECT_THAT(ValidateStorageResizableDuringGraphCapture(
+                  preexisting_untracked.storage()),
+              IsOk());
+  EXPECT_THAT(ValidateStorageResizableDuringGraphCapture(fx_local.storage()),
+              IsOk());
+  EXPECT_THAT(ReplaceStorageDataPtr(preexisting_untracked.storage(),
+                                    MakeDataPtr(write_buf, /*device_idx=*/0)),
+              IsOk());
+  EXPECT_THAT(ReplaceStorageDataPtr(fx_local.storage(),
+                                    MakeDataPtr(write_buf, /*device_idx=*/0)),
+              IsOk());
+
+  // `ValidateFxTraceStorageAccessDuringGraphCapture` rejects tracked storages
+  // up front, while allowing reads (`kRead`) of compile-mode placeholders and
+  // any access to untracked/FX-local storages.
+  EXPECT_THAT(
+      ValidateFxTraceStorageAccessDuringGraphCapture(
+          preexisting_tracked.storage(), FxTraceStorageAccess::kWrite),
+      StatusIs(error::kFailedPrecondition,
+               HasSubstr("cannot use a tensor accessed by a graph capture")));
+  EXPECT_THAT(
+      ValidateFxTraceStorageAccessDuringGraphCapture(
+          created_during_capture.storage(), FxTraceStorageAccess::kRead),
+      StatusIs(error::kFailedPrecondition,
+               HasSubstr("cannot use a tensor accessed by a graph capture")));
+  EXPECT_THAT(ValidateFxTraceStorageAccessDuringGraphCapture(
+                  fx_placeholder->storage(), FxTraceStorageAccess::kRead),
+              IsOk());
+  EXPECT_THAT(
+      ValidateFxTraceStorageAccessDuringGraphCapture(
+          fx_placeholder->storage(), FxTraceStorageAccess::kWrite),
+      StatusIs(error::kFailedPrecondition,
+               HasSubstr("cannot use a tensor accessed by a graph capture")));
+  EXPECT_THAT(
+      ValidateFxTraceStorageAccessDuringGraphCapture(
+          preexisting_untracked.storage(), FxTraceStorageAccess::kWrite),
+      IsOk());
+  EXPECT_THAT(ValidateFxTraceStorageAccessDuringGraphCapture(
+                  fx_local.storage(), FxTraceStorageAccess::kWrite),
+              IsOk());
+
+  fx_placeholder.reset();
+  SetEagerMode(EagerMode::kInternalDeferAll);
+  std::move(end_tracking).Cancel();
+  const CapturedGraphStorages captured =
+      EndGraphCaptureStorageTracking(capture_id);
+  EndActiveGraphCapture();
+
+  EXPECT_THAT(GetBaseBuffer(preexisting_tracked.storage()),
+              IsOkAndHolds(preexisting_tracked_buf));
+  EXPECT_THAT(GetBaseBuffer(preexisting_write_only.storage()),
+              IsOkAndHolds(preexisting_write_only_buf));
+  EXPECT_THAT(ValidateFxTraceStorageAccessDuringGraphCapture(
+                  preexisting_tracked.storage(), FxTraceStorageAccess::kWrite),
+              IsOk());
+  ASSERT_EQ(captured.writes.size(), 2);
+  const std::vector<const c10::StorageImpl*> written_impls = {
+      captured.writes[0].storage.unsafeGetStorageImpl(),
+      captured.writes[1].storage.unsafeGetStorageImpl()};
+  EXPECT_THAT(written_impls,
+              UnorderedElementsAre(
+                  preexisting_write_only.storage().unsafeGetStorageImpl(),
+                  created_during_capture.storage().unsafeGetStorageImpl()));
+}
+
 }  // namespace
 }  // namespace torch_tpu

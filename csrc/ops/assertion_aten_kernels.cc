@@ -24,13 +24,18 @@
 #include "ATen/core/ATen_fwd.h"
 #include "ATen/core/TensorBody.h"
 #include "absl/algorithm/container.h"
+#include "absl/base/optimization.h"
 #include "absl/status/status.h"
+#include "absl/status/statusor.h"
 #include "csrc/common/cache_key.h"
 #include "csrc/common/error_utils.h"
 #include "csrc/common/status_builder.h"
+#include "csrc/common/warnings.h"
 #include "csrc/eager/current_stream.h"
+#include "csrc/eager/device_buffer.h"
 #include "csrc/eager/eager_mode.h"
 #include "csrc/eager/events_queue.h"
+#include "csrc/eager/graph_capture_state.h"
 #include "csrc/eager/structured_log_buffer.h"
 #include "csrc/eager/tensor_to_buffer.h"
 #include "csrc/ops/macros/kernel.h"
@@ -55,18 +60,25 @@ void ValidateAssertionInput(const at::Tensor& self) {
 // Determines whether the assertion check should be scheduled asynchronously on
 // the host. Returns false during graph compilation or when dealing with
 // symbolic / placeholder tensors (e.g. during FX graph tracing or
-// torch.compile).
-bool ShouldScheduleAsyncCheck(const at::Tensor& self) {
+// torch.compile), or while a graph capture is active in the process (across
+// all threads).
+// TODO(b/594728121): Support evaluating captured `_assert_async` checks on
+// replay to match CUDA graph semantics.
+absl::StatusOr<bool> ShouldScheduleAsyncCheck(const at::Tensor& self) {
   const EagerMode mode = GetEagerMode();
   if (mode == EagerMode::kInternalCompileFxGraph ||
       mode == EagerMode::kInternalDeferAll) {
     return false;
   }
-  const auto buffer_ref_or = GetBuffer(self);
-  if (!buffer_ref_or.ok() || buffer_ref_or->is_placeholder()) {
+  if (ABSL_PREDICT_FALSE(IsGraphCaptureActive())) {
+    TT_WARN_ONCE(
+        WarningCategory::kCorrectness,
+        "torch._assert_async() is not checked while a graph capture is active, "
+        "and TPU graph replays do not check captured assertions");
     return false;
   }
-  return true;
+  TT_ASSIGN_OR_RETURN(const DeviceBufferRef buffer_ref, GetBuffer(self));
+  return !buffer_ref.is_placeholder();
 }
 
 // Schedules an asynchronous assertion check for `self` on the background thread
@@ -75,7 +87,9 @@ bool ShouldScheduleAsyncCheck(const at::Tensor& self) {
 // thread.
 void ScheduleAsyncAssertionCheck(const at::Tensor& self,
                                  const std::string_view assert_msg) {
-  if (!ShouldScheduleAsyncCheck(self)) {
+  TT_ASSIGN_OR_THROW(const bool should_schedule,
+                     ShouldScheduleAsyncCheck(self));
+  if (!should_schedule) {
     return;
   }
 

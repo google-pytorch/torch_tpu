@@ -77,7 +77,8 @@ namespace torch_tpu {
 // - First reads of pre-existing tensor storages capture placeholders so every
 //   replay reads their runtime contents anew.
 // - Every replay overwrites captured output storages (both pre-existing and
-//   live capture-created storages).
+//   live capture-created storages) and skips `torch._assert_async()` checks
+//   (unlike CUDA, which evaluates device assertions on every replay).
 // - Strong references to accessed storages are retained until `reset()` or
 //   destruction; constant write sources are pinned via `PinnedDeviceBufferRef`
 //   so post-replay eager in-place ops cannot auto-donate them. Replay fails if

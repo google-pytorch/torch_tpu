@@ -73,6 +73,7 @@
 #include "csrc/common/warnings.h"
 #include "csrc/eager/device_buffer.h"
 #include "csrc/eager/device_buffer_utils.h"
+#include "csrc/eager/eager_mode.h"
 #include "csrc/eager/graph_capture_state.h"
 #include "csrc/eager/graph_capture_storage.h"
 #include "csrc/eager/host_allocator.h"
@@ -611,8 +612,10 @@ class TpuAllocator final : public c10::DeviceAllocator {
     return TranslateTtErrorToC10Error([nbytes]() -> c10::DataPtr {
       // Graph capture tracks the storages created by MakeStorage. A storage
       // allocated directly via TpuAllocator would be mistaken for one that
-      // existed before capture.
-      TT_CHECK_THROW(!IsGraphCaptureActive(), error::kFailedPrecondition)
+      // existed before capture. FX sub-traces bypass capture tracking.
+      TT_CHECK_THROW(GetEagerMode() == EagerMode::kInternalCompileFxGraph ||
+                         !IsGraphCaptureActive(),
+                     error::kFailedPrecondition)
           << "cannot allocate an untyped storage while capturing a graph";
       // Propagate the initialization error (e.g. VFIO collision) instead of a
       // generic one.

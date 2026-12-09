@@ -81,7 +81,9 @@ struct CapturedGraphStorages {
 // `ReplaceStorageDataPtr` replacements fail if the current stream or target
 // device does not match `capture_stream`. Reading, writing, or replacing a
 // copy-on-write storage, or replacing a storage that existed before capture,
-// also fails.
+// also fails. An explicit FX trace during capture does not track new storages,
+// while tracked reads (except compile-mode placeholders), writes, and resizes
+// of storages already tracked by the active capture are still rejected.
 //
 // Preconditions:
 // - Tracking is process-wide: no other thread may concurrently create, read,
@@ -117,6 +119,27 @@ absl::Status ClearCapturedDeferredStorages(
 // storage when it ends.
 absl::Status ValidateStorageResizableDuringGraphCapture(
     const c10::Storage& storage);
+
+// Returns true if a graph capture is active in the process and `storage` is
+// already tracked by that capture (either as a pre-existing storage that has
+// been accessed during capture or as a storage created during capture).
+[[nodiscard]] bool IsStorageTrackedByActiveGraphCapture(
+    const c10::Storage& storage);
+
+// Access kind checked by `ValidateFxTraceStorageAccessDuringGraphCapture`.
+enum class FxTraceStorageAccess {
+  // Read access: rejects capture-tracked storages except compile-mode
+  // placeholder buffers.
+  kRead,
+  // Write access: rejects all capture-tracked storages.
+  kWrite,
+};
+
+// Validates that an FX sub-trace (`EagerMode::kInternalCompileFxGraph`)
+// running during an active graph capture does not read or write a storage
+// tracked by that capture.
+absl::Status ValidateFxTraceStorageAccessDuringGraphCapture(
+    const c10::Storage& storage, FxTraceStorageAccess access);
 
 namespace internal {
 

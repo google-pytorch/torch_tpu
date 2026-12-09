@@ -34,7 +34,9 @@
 #include "csrc/common/cache_key.h"
 #include "csrc/common/device_type.h"
 #include "csrc/common/error_utils.h"
+#include "csrc/eager/eager_mode.h"
 #include "csrc/eager/graph_capture_state.h"
+#include "csrc/eager/graph_capture_storage.h"
 #include "csrc/eager/tensor_to_buffer.h"
 #include "csrc/ops/copy_from/copy_common.h"
 #include "csrc/ops/copy_from/cpu_to_tpu.h"
@@ -192,21 +194,35 @@ at::Tensor CopyTensor(const at::Tensor& src, const at::Tensor& self_dest,
       ValidateShellDtypeCast(src.scalar_type(), self_dest.scalar_type()));
 
   TT_ASSIGN_OR_THROW(CopyType to_copy_type, GetCopyType(src, self_dest));
-  const bool capturing = IsGraphCaptureActive();
-  if (ABSL_PREDICT_FALSE(capturing)) {
-    // Reject without invalidating capture to match CUDA's handling of copies
-    // involving pageable (unpinned) CPU memory.
-    // TODO(cbasile): Copy pinned CPU tensors to TPU tensors at replay time
-    // (non-blocking) and invalidate capture on blocking pinned copies, matching
-    // CUDA graphs.
-    TT_CHECK_THROW(to_copy_type != CopyType::kCpuToTpu,
-                   error::kPythonNotImplementedError)
-        << "copying a CPU tensor to a TPU tensor while capturing a graph is "
-           "not supported yet";
-    TT_CHECK_THROW(to_copy_type != CopyType::kTpuToCpu,
-                   error::kFailedPrecondition)
-        << "copying a TPU tensor to a CPU tensor while capturing a graph is "
-           "not supported";
+  if (ABSL_PREDICT_FALSE(IsGraphCaptureActive())) {
+    if (GetEagerMode() == EagerMode::kInternalCompileFxGraph) {
+      // An FX trace during capture records nothing into the graph, so its
+      // copies take the FX path, as outside capture, while still rejecting
+      // copies to or from capture-tracked storages up front (before transfers
+      // or empty-copy shortcuts).
+      if (to_copy_type != CopyType::kTpuToCpu && self_dest.has_storage()) {
+        TT_THROW_IF_ERROR(ValidateFxTraceStorageAccessDuringGraphCapture(
+            self_dest.storage(), FxTraceStorageAccess::kWrite));
+      }
+      if (to_copy_type != CopyType::kCpuToTpu && src.has_storage()) {
+        TT_THROW_IF_ERROR(ValidateFxTraceStorageAccessDuringGraphCapture(
+            src.storage(), FxTraceStorageAccess::kRead));
+      }
+    } else {
+      // Reject without invalidating capture to match CUDA's handling of copies
+      // involving pageable (unpinned) CPU memory.
+      // TODO(cbasile): Copy pinned CPU tensors to TPU tensors at replay time
+      // (non-blocking) and invalidate capture on blocking pinned copies,
+      // matching CUDA graphs.
+      TT_CHECK_THROW(to_copy_type != CopyType::kCpuToTpu,
+                     error::kPythonNotImplementedError)
+          << "copying a CPU tensor to a TPU tensor while capturing a graph is "
+             "not supported yet";
+      TT_CHECK_THROW(to_copy_type != CopyType::kTpuToCpu,
+                     error::kFailedPrecondition)
+          << "copying a TPU tensor to a CPU tensor while capturing a graph is "
+             "not supported";
+    }
   }
   const TransferSyncMode transfer_sync_mode = GetTransferSyncMode(non_blocking);
 
@@ -255,7 +271,8 @@ at::Scalar AtenLocalScalarDense(const at::Tensor& self) {
   TT_KERNEL(OpName::kLocalScalarDense, _, (self), {
     TT_CHECK_THROW(self.numel() == 1, error::kInvalidArgument)
         << "expected the input tensor to have 1 element, got " << self.numel();
-    if (ABSL_PREDICT_FALSE(IsGraphCaptureActive())) {
+    if (ABSL_PREDICT_FALSE(IsGraphCaptureActive()) &&
+        GetEagerMode() != EagerMode::kInternalCompileFxGraph) {
       // Like on CUDA, reading the value waits for the device, which
       // invalidates the capture.
       TT_THROW_IF_ERROR(InvalidateActiveGraphCapture(

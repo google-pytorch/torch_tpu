@@ -335,6 +335,7 @@ torch_tpu_cc_library(
     deps = [
         ":device_buffer",
         ":device_buffer_utils",
+        ":eager_mode",
         ":graph_capture_state",
         ":graph_capture_storage",
         ":host_allocator",
@@ -1566,6 +1567,7 @@ torch_tpu_cc_library(
         ":current_stream",
         ":device_buffer",
         ":device_buffer_utils",
+        ":eager_mode",
         ":graph_capture_state",
         ":storage_slot",
         "//csrc/common:device_type",

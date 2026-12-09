@@ -8884,6 +8884,9 @@ class TpuGraphErrorsTest(et.TpuOnlyErrorTestBase):
     cow_base = torch.tensor([1.0, 2.0], device=device)
     lazy = torch._lazy_clone(cow_base)
 
+    dynamic_x = torch.ones(4, device=device)
+    dynamism.mark_dynamic(dynamic_x, 0, 2, 8)
+
     g = torch.accelerator.Graph()
     with stream, g:
       with et.assert_raises_message(
@@ -8915,6 +8918,18 @@ class TpuGraphErrorsTest(et.TpuOnlyErrorTestBase):
           tpu="""untyped_storage_resize_(): cannot resize a tensor storage created before graph capture while capturing a graph""",
       ):
         x.untyped_storage().resize_(16)
+
+      with et.assert_raises_message(
+          RuntimeError,
+          tpu="""mark_dynamic(): cannot mark a tensor dynamic while capturing a graph""",
+      ):
+        dynamism.mark_dynamic(x, 0, 2, 4)
+
+      with et.assert_raises_message(
+          NotImplementedError,
+          tpu="""add(): cannot capture a graph over a tensor with a dynamic shape""",
+      ):
+        _ = dynamic_x + 1.0
 
       y = x + 1.0
       with other_stream:
@@ -9012,6 +9027,13 @@ class TpuGraphErrorsTest(et.TpuOnlyErrorTestBase):
           tpu="""clone_state(): random number generation while capturing a graph is not supported yet""",
       ):
         _ = local_generator.clone_state()
+
+      with execution_mode.set_eager_mode(EagerMode._INTERNAL_COMPILE_FX_GRAPH):
+        with et.assert_raises_message(
+            RuntimeError,
+            tpu="""cannot use a tensor accessed by a graph capture in progress""",
+        ):
+          _ = x.cpu()
 
       _ = x + 1.0
 
