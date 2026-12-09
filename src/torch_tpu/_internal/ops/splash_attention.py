@@ -517,11 +517,16 @@ class _SplashAttentionFn(torch.autograd.Function):
       ctx.has_segment_ids = False
     ctx.torch_bwd_fn = torch_bwd_fn
     ctx.mark_non_differentiable(logsumexp)
+    # Pass missing grads as None instead of allocating zeros on the device:
+    # grad_logsumexp is always unused, and grad_output may be None too.
+    ctx.set_materialize_grads(False)
 
   @staticmethod
   @torch.autograd.function.once_differentiable
   def backward(ctx, grad_output, grad_logsumexp):  # pyrefly: ignore[bad-override]
     del grad_logsumexp  # logsumexp is not differentiable.
+    if grad_output is None:
+      return (None,) * 6
     if ctx.has_segment_ids:
       q, k, v, out, logsumexp, segment_ids = ctx.saved_tensors
     else:
