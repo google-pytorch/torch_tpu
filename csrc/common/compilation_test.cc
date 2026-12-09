@@ -16,10 +16,13 @@
 
 #include "csrc/common/compilation.h"
 
+#include <unistd.h>
+
 #include <cstdint>
 #include <memory>
 #include <optional>
 #include <string>
+#include <thread>  // NOLINT(build/c++11)
 #include <utility>
 #include <vector>
 
@@ -33,6 +36,7 @@
 #include "absl/types/span.h"
 #include "csrc/common/compilation_spec.h"
 #include "csrc/common/compilation_test_helper.h"
+#include "csrc/common/context_manager.h"
 #include "csrc/common/error_utils.h"
 #include "csrc/common/excess_precision.h"
 #include "csrc/common/mlir_test_modules.h"
@@ -60,8 +64,26 @@ using absl_testing::IsOkAndHolds;
 using absl_testing::StatusIs;
 using testing::Contains;
 using testing::ElementsAre;
+using testing::IsEmpty;
 using testing::MatchesRegex;
 using testing::Pair;
+
+TEST(ContextStateSnapshotDeathTest, CaptureDoesNotInitializeRuntime) {
+  GTEST_FLAG_SET(death_test_style, "threadsafe");
+  EXPECT_EXIT(
+      {
+        const auto& backend = PjrtBackend::GetInstance();
+        EXPECT_FALSE(backend.InitAttempted());
+        {
+          ContextStateSnapshot snapshot = CaptureContextState();
+          PushContextStateSnapshot(std::move(snapshot));
+          PopContextStateSnapshot();
+        }
+        EXPECT_FALSE(backend.InitAttempted());
+        _exit(testing::Test::HasFailure() ? 1 : 0);
+      },
+      testing::ExitedWithCode(0), "");
+}
 
 // Initializes the TPU PjRt client once per test suite.
 class TpuClientTest : public testing::Test {
@@ -155,6 +177,39 @@ TEST_F(MakeCompilerOptionsTest, CompilerOptionOverrides) {
                  xla::CompileOptions::OptionOverride(
                      std::string("SAFE_IFF_KERNEL_REQUIRED")))));
   }
+}
+
+TEST_F(MakeCompilerOptionsTest, ContextStateSnapshotSharesCompilationContext) {
+  std::shared_ptr<const CompilationContext> expected_context;
+  ContextStateSnapshot snapshot;
+  {
+    ScopedCompilerOptionOverrides outer({{"xla_optimization_level", "O1"}});
+    ScopedCompilerOptionOverrides inner({
+        {"xla_optimization_level", "O2"},
+        {"xla_memory_fitting_level", "O0"},
+    });
+    expected_context = GetCompilationContext();
+    snapshot = CaptureContextState();
+  }
+
+  std::shared_ptr<const CompilationContext> worker_context;
+  std::shared_ptr<const CompilationContext> worker_context_after;
+  std::thread worker([&]() {
+    {
+      PushContextStateSnapshot(snapshot);
+      worker_context = GetCompilationContext();
+      PopContextStateSnapshot();
+    }
+    worker_context_after = GetCompilationContext();
+  });
+  worker.join();
+
+  EXPECT_EQ(worker_context.get(), expected_context.get());
+  EXPECT_THAT(worker_context->compiler_option_overrides(),
+              ElementsAre(Pair("xla_memory_fitting_level", "O0"),
+                          Pair("xla_optimization_level", "O2")));
+  EXPECT_NE(worker_context_after.get(), expected_context.get());
+  EXPECT_THAT(worker_context_after->compiler_option_overrides(), IsEmpty());
 }
 
 TEST_F(MakeCompilerOptionsTest, LocksExcessPrecision) {

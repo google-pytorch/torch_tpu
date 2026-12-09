@@ -1746,6 +1746,7 @@ torch_tpu_cc_test(
         ":compilation",
         ":compilation_spec",
         ":compilation_test_helper",
+        ":context_manager",
         ":error_utils",
         ":excess_precision",
         ":mlir_test_modules",
@@ -2138,6 +2139,7 @@ torch_tpu_cc_test(
         "//csrc/common:oss_test_main",
         "//csrc/eager:eager_mode",
         "//shims/torch",
+        "//shims/torch/c10/util:base_headers",
         "@com_google_absl//absl/cleanup",
     ],
 )

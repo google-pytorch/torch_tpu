@@ -811,15 +811,8 @@ def _guard_input_storage_offsets(graph_module: torch.fx.GraphModule) -> None:
 def _lowering_precision_getter(
     async_compile: bool, example_inputs: Sequence[Any]
 ) -> str:
-  """Returns the `precision_impl` getter for the precision programs lower with.
-
-  StaticCompiler with `async_compile`, and DynamicCompiler for every bucket,
-  lower on worker threads. Those threads do not see the calling thread's
-  `torch.tpu.precision` context or `at::NoTF32Guard`, so they lower with the
-  global precision.
-  """
-  if async_compile or compiler.has_dynamic_symints(example_inputs):
-    return "_get_global_precision"
+  """Returns the `precision_impl` getter used during lowering."""
+  del async_compile, example_inputs
   return "_get_precision"
 
 

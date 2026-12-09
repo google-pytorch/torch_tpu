@@ -17,6 +17,7 @@
 #include "csrc/common/context_manager.h"
 
 #include <memory>
+#include <utility>
 
 #include "absl/base/nullability.h"
 #include "absl/log/absl_check.h"
@@ -42,14 +43,9 @@ void CrashIfContextStateAccessIsDisallowed() {
 }
 
 void PushContextStateUntyped(ContextManagerState state) {
-  // Get the current top node of the shared slot to use as parent.
-  const auto* const top = dynamic_cast<ContextManagerNode*>(
-      c10::ThreadLocalDebugInfo::get(internal::kTpuContextSlot));
-
-  // _push sets the new state for the current python thread.
   c10::ThreadLocalDebugInfo::_push(
-      internal::kTpuContextSlot,
-      std::make_shared<ContextManagerNode>(state, top));
+      internal::kTpuContextSlot, std::make_shared<ContextManagerNode>(
+                                     std::move(state), CaptureContextState()));
 }
 
 absl_nonnull std::shared_ptr<const ContextManagerNode>
@@ -66,4 +62,33 @@ PopContextStateUntyped() {
 }
 
 }  // namespace internal
+
+ContextStateSnapshot CaptureContextState() {
+  internal::CrashIfContextStateAccessIsDisallowed();
+  c10::DebugInfoBase* const untyped_node =
+      c10::ThreadLocalDebugInfo::get(internal::kTpuContextSlot);
+  if (untyped_node == nullptr) {
+    return nullptr;
+  }
+  auto* const node = dynamic_cast<ContextManagerNode*>(untyped_node);
+  ABSL_CHECK(node != nullptr)  // CRASH_OK
+      << "The state in the TorchTPU context slot must be a ContextManagerNode. "
+         "This is a TorchTPU bug.";
+  return node->shared_from_this();
+}
+
+void PushContextStateSnapshot(ContextStateSnapshot snapshot) {
+  internal::CrashIfContextStateAccessIsDisallowed();
+  // Push only TorchTPU's slot on top of the current thread's debug info so
+  // unrelated PyTorch DebugInfoKind slots remain intact. Pushing nullptr masks
+  // any pre-existing TorchTPU context state on this thread.
+  c10::ThreadLocalDebugInfo::_push(internal::kTpuContextSlot,
+                                   std::move(snapshot));
+}
+
+void PopContextStateSnapshot() {
+  internal::CrashIfContextStateAccessIsDisallowed();
+  c10::ThreadLocalDebugInfo::_pop(internal::kTpuContextSlot);
+}
+
 }  // namespace torch_tpu

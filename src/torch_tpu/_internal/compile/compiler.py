@@ -616,8 +616,20 @@ class StaticCompiler(Compiler):
       )
 
     if self._async_compile:
+      # ThreadPoolExecutor worker threads do not inherit C++ thread-local
+      # TorchTPU context states (e.g. custom_compiler_options, precision,
+      # enable_tracebacks), so capture and re-install them on the worker.
+      context_state = tpu_torch_compile.capture_context_state()
+
+      def _run(*args: Any) -> CompiledArtifact:
+        tpu_torch_compile.push_context_state_snapshot(context_state)
+        try:
+          return self._compile(*args)
+        finally:
+          tpu_torch_compile.pop_context_state_snapshot()
+
       future = StaticCompiler._async_compile_executor.submit(
-          self._compile,
+          _run,
           graph_module,
           example_inputs,
           is_fwd,

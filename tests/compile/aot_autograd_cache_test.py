@@ -139,10 +139,12 @@ class AotAutogradCachePrecisionTest(seed_test_utils.RepeatableTest):
     self._compile_at_precision()
 
   def test_async_highest_context_precision_program(self) -> None:
-    # The worker thread that lowers this program does not see the HIGHEST
-    # context, so it lowers with the global DEFAULT precision.
+    # The worker thread inherits the calling thread's HIGHEST context and
+    # caches the compiled program under HIGHEST precision.
     with torch.tpu.precision(torch.tpu.Precision.HIGHEST):
-      tpu_compile.async_compile(lambda a: a @ a, [(self.a,)])
+      compiled = tpu_compile.async_compile(lambda a: a @ a, [(self.a,)])
+      actual = compiled(self.a)[0, 0].item()
+    self.assertEqual(actual, _EXPECTED_HIGHEST)
     self._assert_cache_lookup()
 
   def test_highest_context_precision_program(self) -> None:
@@ -199,12 +201,13 @@ class ParentAotAutogradCachePrecisionTest(
     ))
 
   def test_async_compile_entry_keys_on_lowering_precision(self) -> None:
-    """An async compile under a context must not serve a sync one under it."""
-    # The async start lowers with the global DEFAULT precision, so the
-    # synchronous start under the same HIGHEST context must miss its entry.
+    """Async HIGHEST shares its cache entry with sync HIGHEST, not medium."""
+    # The async start propagates HIGHEST to its worker, so a synchronous start
+    # under HIGHEST hits the same entry while a medium start misses it.
     self._run_process_starts((
         (TestMode.ASYNC_HIGHEST_CONTEXT, "miss"),
-        (TestMode.HIGHEST_CONTEXT, "miss"),
+        (TestMode.HIGHEST_CONTEXT, "hit"),
+        (TestMode.MEDIUM, "miss"),
     ))
 
 

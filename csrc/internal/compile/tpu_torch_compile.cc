@@ -2478,6 +2478,12 @@ TT_PYBIND11_MODULE(tpu_torch_compile, m) {
   m.def("pop_name_scopes", &PyPopNameScopes,
         "Pops the top name scope hierarchy from the name scope stack, "
         "restoring the previous hierarchy.");
+  PyBindClass<ContextManagerNode,  // NOLINT(bugprone-unused-raii)
+              std::shared_ptr<ContextManagerNode>>(m, "ContextStateSnapshot");
+  m.def("capture_context_state", &CaptureContextState);
+  m.def("push_context_state_snapshot", &PushContextStateSnapshot,
+        py::arg("snapshot"));
+  m.def("pop_context_state_snapshot", &PopContextStateSnapshot);
   m.def("serialize_executable", PySerializeExecutable, py::arg("executable"),
         "Serializes a PjRtLoadedExecutable to bytes for caching.");
   m.def("load_serialized_executable", PyLoadSerializedExecutable,

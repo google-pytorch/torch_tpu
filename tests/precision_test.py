@@ -393,6 +393,7 @@ class PrecisionTest(seed_test_utils.RepeatableTest):
     x = torch.eye(200, 256, device=device) * (1 + 2**-8)
     w = torch.eye(256, device=device) * (1 + 2**-8)
     torch._dynamo.mark_dynamic(x, 0, min=2, max=256)
+    expected_default = 1.0
     expected_highest = 1.0 + 2**-7 + 2**-16
     counter = dynamo_testing.CompileCounterWithBackend("tpu")
     compiled = torch.compile(
@@ -403,12 +404,16 @@ class PrecisionTest(seed_test_utils.RepeatableTest):
     try:
       torch.set_float32_matmul_precision("medium")
       with precision(Precision.HIGHEST):
-        compiled(x, w)
-        # DynamicCompiler lowered that program on a worker thread, with the
-        # global DEFAULT precision rather than this thread's HIGHEST context,
-        # so selecting HIGHEST globally must compile the frame again.
-        torch.set_float32_matmul_precision("highest")
+        # DynamicCompiler propagates the HIGHEST context to its worker thread,
+        # so the first call already computes at HIGHEST precision.
         self.assertEqual(compiled(x, w)[0, 0].item(), expected_highest)
+      # Outside the HIGHEST context, global precision is medium (DEFAULT), so
+      # Dynamo must recompile for DEFAULT precision.
+      self.assertEqual(compiled(x, w)[0, 0].item(), expected_default)
+      self.assertEqual(counter.frame_count, 2)
+      # Switching global precision to highest reuses the HIGHEST frame.
+      torch.set_float32_matmul_precision("highest")
+      self.assertEqual(compiled(x, w)[0, 0].item(), expected_highest)
       self.assertEqual(counter.frame_count, 2)
     finally:
       torch.set_float32_matmul_precision(saved)
