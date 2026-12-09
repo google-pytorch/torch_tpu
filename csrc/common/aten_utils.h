@@ -303,6 +303,12 @@ bool operator==(const HashableScalar& lhs, const HashableScalar& rhs);
 absl::StatusOr<bool> CanCastScalarWithoutOverflow(const at::Scalar& scalar,
                                                   at::ScalarType scalar_type);
 
+// Validates that `scalar` can be cast to `scalar_type` without overflow,
+// returning `error::kInvalidArgument` if overflow would occur or if casting to
+// `scalar_type` is unsupported.
+absl::Status ValidateScalarCanCast(const at::Scalar& scalar,
+                                   at::ScalarType scalar_type);
+
 // Casts `scalar` to `target_dtype` using PyTorch tensor-cast semantics
 // (overflowing out-of-range floats to ±inf and wrapping out-of-range integers)
 // so that `PromoteScalar` / `MakeConstant` do not throw checked-conversion

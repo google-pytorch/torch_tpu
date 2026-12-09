@@ -387,12 +387,7 @@ absl::Status ValidateAddAlphaInputs(at::ScalarType promoted_scalar_type,
 
   TT_RETURN_IF_ERROR(ValidateAlphaTypeSupported(alpha));
 
-  TT_ASSIGN_OR_RETURN(const bool can_cast_alpha,
-                      CanCastScalarWithoutOverflow(alpha, opmath_type));
-  TT_RET_CHECK(can_cast_alpha, error::kInvalidArgument)
-      << "value cannot be converted to type " << ToString(opmath_type)
-      << " without overflow";
-  return absl::OkStatus();
+  return ValidateScalarCanCast(alpha, opmath_type);
 }
 
 absl::StatusOr<mlir::MlirOp> BuildAlphaMulShlo(mlir::MlirOp other_op,
@@ -1888,8 +1883,8 @@ at::Tensor& AtenPowTensorScalarOut(const at::Tensor& self,
           return out;
         }
 
-        // Exponent == ±0.5 is not specialized to Sqrt/Rsqrt because XLA:TPU
-        // float64 rsqrt(-0.0) and sqrt(-0.0) do not yet match IEEE sign/inf
+        // TODO(b/594728017): Specialize exponent == ±0.5 to Sqrt/Rsqrt once
+        // XLA:TPU float64 rsqrt(-0.0) and sqrt(-0.0) match IEEE sign/inf
         // semantics.
         TT_THROW_IF_ERROR(ValidatePowInputs(self, exponent));
         const at::ScalarType result_type = at::result_type(self, exponent);

@@ -536,5 +536,37 @@ TEST(AtenUtilsTest, HashableScalarDistinguishesSignedZeroAndNaNSign) {
       complex_neg_nan,
   }));
 }
+
+TEST(AtenUtilsTest, ValidateScalarCanCastAcceptsValidAndRejectsOverflow) {
+  EXPECT_THAT(ValidateScalarCanCast(at::Scalar(42), at::ScalarType::Char),
+              IsOk());
+  EXPECT_THAT(ValidateScalarCanCast(at::Scalar(1.5), at::ScalarType::Float),
+              IsOk());
+  EXPECT_THAT(ValidateScalarCanCast(at::Scalar(c10::complex<double>(1.0, 2.0)),
+                                    at::ScalarType::ComplexFloat),
+              IsOk());
+
+  EXPECT_THAT(
+      ValidateScalarCanCast(at::Scalar(1000), at::ScalarType::Char),
+      StatusIs(error::kInvalidArgument,
+               HasSubstr(
+                   "value cannot be converted to type int8 without overflow")));
+  EXPECT_THAT(
+      ValidateScalarCanCast(at::Scalar(1e40), at::ScalarType::Float),
+      StatusIs(
+          error::kInvalidArgument,
+          HasSubstr(
+              "value cannot be converted to type float32 without overflow")));
+  EXPECT_THAT(
+      ValidateScalarCanCast(at::Scalar(c10::complex<double>(1.0, 2.0)),
+                            at::ScalarType::Double),
+      StatusIs(
+          error::kInvalidArgument,
+          HasSubstr(
+              "value cannot be converted to type float64 without overflow")));
+  EXPECT_THAT(ValidateScalarCanCast(at::Scalar(1.0), at::ScalarType::Bits8),
+              StatusIs(error::kInvalidArgument,
+                       HasSubstr("unsupported cast of float64 scalar")));
+}
 }  // namespace
 }  // namespace torch_tpu

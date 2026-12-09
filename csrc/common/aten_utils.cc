@@ -212,6 +212,16 @@ absl::StatusOr<bool> CanCastScalarWithoutOverflow(const at::Scalar& scalar,
   return true;
 }
 
+absl::Status ValidateScalarCanCast(const at::Scalar& scalar,
+                                   const at::ScalarType scalar_type) {
+  TT_ASSIGN_OR_RETURN(const bool can_cast,
+                      CanCastScalarWithoutOverflow(scalar, scalar_type));
+  TT_RET_CHECK(can_cast, error::kInvalidArgument)
+      << "value cannot be converted to type " << ToString(scalar_type)
+      << " without overflow";
+  return absl::OkStatus();
+}
+
 at::Scalar CastScalarToDtype(const at::Scalar& scalar,
                              const at::ScalarType target_dtype) {
   if (scalar.isSymbolic() || scalar.isBoolean() ||

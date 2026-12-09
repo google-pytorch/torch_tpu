@@ -1257,12 +1257,8 @@ absl::StatusOr<at::Tensor> GetForeachLerpWeightTensor(
     PromotedScalar& promoted_weight, const mlir::ElementType out_dtype) {
   const at::ScalarType weight_dtype =
       InferComputationDtype(ConvertTo<at::ScalarType>(out_dtype));
-  TT_ASSIGN_OR_RETURN(
-      const bool can_cast_weight,
-      CanCastScalarWithoutOverflow(promoted_weight.scalar(), weight_dtype));
-  TT_RET_CHECK(can_cast_weight, error::kInvalidArgument)
-      << "value cannot be converted to type " << ToString(weight_dtype)
-      << " without overflow";
+  TT_RETURN_IF_ERROR(
+      ValidateScalarCanCast(promoted_weight.scalar(), weight_dtype));
   return promoted_weight.GetTensor(weight_dtype);
 }
 

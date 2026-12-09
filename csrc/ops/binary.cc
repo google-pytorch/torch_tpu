@@ -44,8 +44,8 @@ namespace {
 // special-value rules (`±0`, `±inf`, `1^exp`, `base^0`, `NaN`). Model those
 // special cases explicitly on top of `Pow(abs(base), exp)`.
 //
-// Known XLA:TPU DF64 limitation: when both operands are finite and
-// `|exp * log(|base|)| > FLT_MAX` (e.g., `pow(1e30, 1e37)`), DF64 `Mul`
+// Known XLA:TPU DF64 limitation (b/594728498): when both operands are finite
+// and `|exp * log(|base|)| > FLT_MAX` (e.g., `pow(1e30, 1e37)`), DF64 `Mul`
 // overflows its `f32` `hi` limb and produces `NaN` instead of `±inf` or `0`.
 [[nodiscard]] mlir::MlirOp BuildF64PowShlo(mlir::MlirOp base_op,
                                            mlir::MlirOp exp_op) {

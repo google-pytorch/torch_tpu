@@ -13,7 +13,7 @@
 # limitations under the License.
 
 csrc/api/tensor_buffer.cc: {total: 3, infeasible: 3}
-csrc/common/aten_utils.cc: {total: 3, infeasible: 0}
+csrc/common/aten_utils.cc: {total: 4, infeasible: 0}
 csrc/common/aten_utils.h: {total: 6, infeasible: 1}
 csrc/common/cache_key.cc: {total: 3, infeasible: 3}
 csrc/common/compilation.cc: {total: 3, infeasible: 1}
@@ -77,8 +77,8 @@ csrc/internal/sync/sync_py.cc: {total: 2, infeasible: 0}
 csrc/internal/testing.cc: {total: 3, infeasible: 0}
 csrc/mlir/pipeline.cc: {total: 1, infeasible: 1}
 csrc/ops/a_min_max/a_min_max_aten_kernels.cc: {total: 7, infeasible: 0}
-csrc/ops/addcdiv/addcdiv_aten_kernels.cc: {total: 4, infeasible: 0}
-csrc/ops/addcmul/addcmul_aten_kernels.cc: {total: 4, infeasible: 0}
+csrc/ops/addcdiv/addcdiv_aten_kernels.cc: {total: 3, infeasible: 0}
+csrc/ops/addcmul/addcmul_aten_kernels.cc: {total: 3, infeasible: 0}
 csrc/ops/addmm/addmm_aten_kernels.cc: {total: 15, infeasible: 0}
 csrc/ops/addmv/addmv_aten_kernels.cc: {total: 11, infeasible: 0}
 csrc/ops/all_any/all_any_aten_kernels.cc: {total: 1, infeasible: 0}
@@ -90,7 +90,7 @@ csrc/ops/assertion_aten_kernels.cc: {total: 3, infeasible: 0}
 csrc/ops/baddbmm/baddbmm_aten_kernels.cc: {total: 11, infeasible: 0}
 csrc/ops/bernoulli/bernoulli_aten_kernels.cc: {total: 7, infeasible: 0}
 csrc/ops/binary.cc: {total: 5, infeasible: 5}
-csrc/ops/binary_aten_kernels.cc: {total: 36, infeasible: 1}
+csrc/ops/binary_aten_kernels.cc: {total: 35, infeasible: 1}
 csrc/ops/binary_cross_entropy/binary_cross_entropy_aten_kernels.cc: {total: 6, infeasible: 0}
 csrc/ops/bincount/bincount_aten_kernels.cc: {total: 6, infeasible: 0}
 csrc/ops/bmm/bmm_aten_kernels.cc: {total: 8, infeasible: 0}
@@ -154,7 +154,7 @@ csrc/ops/flex_attention/flex_attention_aten_kernels.cc: {total: 11, infeasible: 
 csrc/ops/flip/flip_aten_kernels.cc: {total: 1, infeasible: 0}
 csrc/ops/fmax/fmax_aten_kernels.cc: {total: 2, infeasible: 0}
 csrc/ops/fmin/fmin_aten_kernels.cc: {total: 2, infeasible: 0}
-csrc/ops/foreach_aten_kernels.cc: {total: 25, infeasible: 0}
+csrc/ops/foreach_aten_kernels.cc: {total: 24, infeasible: 0}
 csrc/ops/fused_adagrad/fused_adagrad_aten_kernels.cc: {total: 12, infeasible: 0}
 csrc/ops/fused_adam/fused_adam_aten_kernels.cc: {total: 15, infeasible: 0}
 csrc/ops/fused_adamw/fused_adamw_aten_kernels.cc: {total: 15, infeasible: 0}
@@ -171,7 +171,7 @@ csrc/ops/gru/gru_aten_kernels.cc: {total: 19, infeasible: 3}
 csrc/ops/hardsigmoid/hardsigmoid_aten_kernels.cc: {total: 2, infeasible: 0}
 csrc/ops/hardswish/hardswish_aten_kernels.cc: {total: 4, infeasible: 0}
 csrc/ops/hardtanh/hardtanh_aten_kernels.cc: {total: 7, infeasible: 0}
-csrc/ops/histc/histc_aten_kernels.cc: {total: 10, infeasible: 0}
+csrc/ops/histc/histc_aten_kernels.cc: {total: 9, infeasible: 0}
 csrc/ops/im2col/im2col_aten_kernels.cc: {total: 11, infeasible: 0}
 csrc/ops/index/index_aten_kernels.cc: {total: 6, infeasible: 4}
 csrc/ops/index_fill/index_fill_aten_kernels.cc: {total: 3, infeasible: 0}
@@ -185,7 +185,7 @@ csrc/ops/layer_norm/layer_norm.cc: {total: 1, infeasible: 1}
 csrc/ops/layer_norm/layer_norm_aten_kernels.cc: {total: 5, infeasible: 0}
 csrc/ops/lcm/lcm_aten_kernels.cc: {total: 2, infeasible: 0}
 csrc/ops/leaky_relu/leaky_relu_aten_kernels.cc: {total: 8, infeasible: 0}
-csrc/ops/lerp/lerp_aten_kernels.cc: {total: 6, infeasible: 0}
+csrc/ops/lerp/lerp_aten_kernels.cc: {total: 5, infeasible: 0}
 csrc/ops/linalg/cholesky/linalg_cholesky_kernels.cc: {total: 4, infeasible: 1}
 csrc/ops/linalg/cross/linalg_cross_kernels.cc: {total: 5, infeasible: 0}
 csrc/ops/linalg/linalg_kernels.cc: {total: 8, infeasible: 0}
@@ -195,7 +195,7 @@ csrc/ops/linalg/qr/linalg_qr_kernels.cc: {total: 4, infeasible: 0}
 csrc/ops/linalg/solve_triangular/linalg_solve_triangular_kernels.cc: {total: 8, infeasible: 0}
 csrc/ops/linalg/vector_norm/aten_vector_norm_kernels.cc: {total: 8, infeasible: 0}
 csrc/ops/linear/linear_aten_kernels.cc: {total: 9, infeasible: 0}
-csrc/ops/linspace/linspace_aten_kernels.cc: {total: 3, infeasible: 0}
+csrc/ops/linspace/linspace_aten_kernels.cc: {total: 2, infeasible: 0}
 csrc/ops/logcumsumexp/logcumsumexp_aten_kernels.cc: {total: 2, infeasible: 0}
 csrc/ops/logit/logit_aten_kernels.cc: {total: 4, infeasible: 0}
 csrc/ops/lstm/lstm_aten_kernels.cc: {total: 26, infeasible: 3}
@@ -263,7 +263,7 @@ csrc/ops/softmax/_masked_softmax_aten_kernels.cc: {total: 11, infeasible: 0}
 csrc/ops/softmax/softmax.cc: {total: 2, infeasible: 2}
 csrc/ops/softmax/softmax_aten_kernels.cc: {total: 3, infeasible: 0}
 csrc/ops/softplus/softplus_aten_kernels.cc: {total: 3, infeasible: 0}
-csrc/ops/sparse_coo/sparse_coo_aten_kernels.cc: {total: 28, infeasible: 0}
+csrc/ops/sparse_coo/sparse_coo_aten_kernels.cc: {total: 27, infeasible: 0}
 csrc/ops/split_with_sizes_copy/split_with_sizes_copy_aten_kernels.cc: {total: 4, infeasible: 0}
 csrc/ops/stride/stride_helper.cc: {total: 5, infeasible: 0}
 csrc/ops/take/take_aten_kernels.cc: {total: 4, infeasible: 0}

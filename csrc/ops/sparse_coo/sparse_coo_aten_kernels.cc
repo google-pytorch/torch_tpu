@@ -509,11 +509,7 @@ void CheckSparseAlpha(const at::ScalarType common_dtype,
       << "for non-complex input tensors, argument alpha must not be a "
          "complex number";
   const at::ScalarType opmath_type = InferComputationDtype(common_dtype);
-  TT_ASSIGN_OR_THROW(const bool can_cast_alpha,
-                     CanCastScalarWithoutOverflow(alpha, opmath_type));
-  TT_CHECK_THROW(can_cast_alpha, error::kInvalidArgument)
-      << "value cannot be converted to type " << ToString(opmath_type)
-      << " without overflow";
+  TT_THROW_IF_ERROR(ValidateScalarCanCast(alpha, opmath_type));
 }
 
 at::Tensor& AddOutSparseImpl(const at::Tensor& self, const at::Tensor& other,

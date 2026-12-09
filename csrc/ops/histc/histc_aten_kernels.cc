@@ -317,11 +317,7 @@ absl::Status ValidateScalarBoundsTypes(const at::Scalar& min,
 // Precondition: ValidateScalarBoundsTypes succeeded for `scalar`.
 absl::StatusOr<at::Scalar> CastScalarToAccumulateType(
     const at::Scalar& scalar, const at::ScalarType acc_dtype) {
-  TT_ASSIGN_OR_RETURN(const bool can_cast,
-                      CanCastScalarWithoutOverflow(scalar, acc_dtype));
-  TT_RET_CHECK(can_cast, error::kInvalidArgument)
-      << "value cannot be converted to type " << ToString(acc_dtype)
-      << " without overflow";
+  TT_RETURN_IF_ERROR(ValidateScalarCanCast(scalar, acc_dtype));
   switch (acc_dtype) {
     case at::ScalarType::Long:
       return at::Scalar(scalar.toLong());

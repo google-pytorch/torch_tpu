@@ -24,7 +24,6 @@
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/types/span.h"
-#include "c10/core/ScalarType.h"
 #include "csrc/common/aten_utils.h"
 #include "csrc/common/cache_key.h"
 #include "csrc/common/device_type.h"
@@ -175,30 +174,26 @@ at::Tensor& AtenLerpTensorOut(const at::Tensor& self, const at::Tensor& end,
 at::Tensor& AtenLerpScalarOut(const at::Tensor& self, const at::Tensor& end,
                               const at::Scalar& weight, at::Tensor& out) {
   auto promoted_weight = PromoteScalar(weight);
-  TT_KERNEL(OpName::kLerpScalarOut, param_keys,
-            (self, end, promoted_weight, out), {
-              TT_THROW_IF_ERROR(ValidateLerpCommonInputs(self, end, out));
+  TT_KERNEL(
+      OpName::kLerpScalarOut, param_keys, (self, end, promoted_weight, out), {
+        TT_THROW_IF_ERROR(ValidateLerpCommonInputs(self, end, out));
 
-              const at::ScalarType result_dtype = self.scalar_type();
-              TT_THROW_IF_ERROR(ValidateLerpResultAndOutDtype(
-                  result_dtype, out, OutDtypePolicy::kSafeCast));
+        const at::ScalarType result_dtype = self.scalar_type();
+        TT_THROW_IF_ERROR(ValidateLerpResultAndOutDtype(
+            result_dtype, out, OutDtypePolicy::kSafeCast));
 
-              const at::ScalarType compute_dtype =
-                  InferComputationDtype(result_dtype);
-              TT_ASSIGN_OR_THROW(const bool can_cast_weight,
-                                 CanCastScalarWithoutOverflow(
-                                     promoted_weight.scalar(), compute_dtype));
-              TT_CHECK_THROW(can_cast_weight, error::kInvalidArgument)
-                  << "value cannot be converted to type "
-                  << ToString(compute_dtype) << " without overflow";
+        const at::ScalarType compute_dtype =
+            InferComputationDtype(result_dtype);
+        TT_THROW_IF_ERROR(
+            ValidateScalarCanCast(promoted_weight.scalar(), compute_dtype));
 
-              TT_ASSIGN_OR_THROW(const at::Tensor weight_tensor,
-                                 promoted_weight.GetTensor(compute_dtype));
-              TT_THROW_IF_ERROR(DispatchLerpOut(self, end, weight_tensor, out,
-                                                compute_dtype,
-                                                std::move(param_keys)));
-              return out;
-            });
+        TT_ASSIGN_OR_THROW(const at::Tensor weight_tensor,
+                           promoted_weight.GetTensor(compute_dtype));
+        TT_THROW_IF_ERROR(DispatchLerpOut(self, end, weight_tensor, out,
+                                          compute_dtype,
+                                          std::move(param_keys)));
+        return out;
+      });
 }
 
 }  // namespace torch_tpu

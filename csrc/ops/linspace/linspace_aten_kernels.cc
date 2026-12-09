@@ -458,16 +458,6 @@ absl::Status ValidateRangeStepsAndDtype(const int64_t steps,
   return absl::OkStatus();
 }
 
-absl::Status ValidateScalarCanCast(const at::Scalar& scalar,
-                                   const at::ScalarType target_dtype) {
-  TT_ASSIGN_OR_RETURN(const bool can_cast,
-                      CanCastScalarWithoutOverflow(scalar, target_dtype));
-  TT_RET_CHECK(can_cast, error::kInvalidArgument)
-      << "value cannot be converted to type " << ToString(target_dtype)
-      << " without overflow";
-  return absl::OkStatus();
-}
-
 absl::StatusOr<Dimensions> GetDeviceOutDims(
     const at::Tensor& out, const int64_t steps,
     const mlir::ElementType output_mlir_type) {
