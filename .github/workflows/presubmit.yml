@@ -67,8 +67,38 @@ concurrency:
   cancel-in-progress: ${{ github.ref_name != 'main' }}
 
 jobs:
+  # Skips every build and test job below for PRs that only touch documentation
+  # or repository metadata. Runs on a self-hosted CPU runner rather than
+  # `ubuntu-latest` so it doesn't add the GitHub-hosted queue time to every PR.
+  check_diff:
+    name: "Inspect PR diff for build-affecting changes"
+    runs-on: linux-x86-n4-16
+    container:
+      image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build@sha256:b2c17f237085d2c4da3934d5b1a3e0c776e032a1e6720050d4fd64b99384e449"  # Tag infrastructure-public-image-ba4c011a794e (built 2026-11-30)
+    outputs:
+      should_build: ${{ steps.check_diff.outputs.should_build }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ inputs.override_current_sha || github.sha }}
+          # Keep the current commit's first parent fetchable
+          # to resolve the base branch tip at CI runtime.
+          fetch-depth: 2
+      - name: Fix Git Workspace Ownership
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+      - name: Inspect PR diff for build-affecting changes
+        id: check_diff
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ inputs.override_base_sha }}
+          HEAD_SHA: ${{ inputs.override_current_sha || github.sha }}
+          FORCE_BUILD: ${{ contains(github.event.pull_request.labels.*.name, 'ci:disable-bazel-diff') }}
+        run: ci/check_wheel_diff.sh
+
   run_tests:
     name: "Presubmit on ${{ matrix.job_info.name || matrix.job_info.runner }}"
+    needs: check_diff
+    if: ${{ needs.check_diff.outputs.should_build == 'true' }}
     # Available self-hosted runners.
     strategy:
       fail-fast: false
@@ -111,21 +141,32 @@ jobs:
   # The RBE job and its self-hosted fallback are gated here rather than as
   # separate Copybara check runs so that a red RBE run does not block a merge
   # once the fallback has passed. A skipped RBE job on an opted-out dispatch is
-  # still a pass.
+  # still a pass. On documentation-only PRs `check_diff` skips every other job,
+  # which is a pass as long as `check_diff` itself succeeded.
   presubmit_tests_passed:
     name: "Presubmit"
-    needs: [run_tests, tpu_v5_newest_deps, rbe_presubmit, rbe_tpu_v5_fallback]
+    needs: [check_diff, run_tests, tpu_v5_newest_deps, rbe_presubmit, rbe_tpu_v5_fallback]
     if: ${{ always() }}
     runs-on: ubuntu-latest
     steps:
       - name: Check presubmit results
         env:
+          CHECK_DIFF_RESULT: ${{ needs.check_diff.result }}
+          SHOULD_BUILD: ${{ needs.check_diff.outputs.should_build }}
           RUN_TESTS_RESULT: ${{ needs.run_tests.result }}
           NEWEST_DEPS_RESULT: ${{ needs.tpu_v5_newest_deps.result }}
           RBE_EXPECTED: ${{ inputs.run_rbe_presubmit || github.event_name == 'pull_request' }}
           RBE_RESULT: ${{ needs.rbe_presubmit.result }}
           RBE_FALLBACK_RESULT: ${{ needs.rbe_tpu_v5_fallback.result }}
         run: |
+          if [[ "${CHECK_DIFF_RESULT}" != "success" ]]; then
+            echo "::error::check_diff did not succeed (result: ${CHECK_DIFF_RESULT})"
+            exit 1
+          fi
+          if [[ "${SHOULD_BUILD}" == "false" ]]; then
+            echo "Presubmit skipped for documentation/metadata-only change."
+            exit 0
+          fi
           echo "run_tests: ${RUN_TESTS_RESULT}"
           echo "tpu_v5_newest_deps: ${NEWEST_DEPS_RESULT}"
           echo "rbe_expected: ${RBE_EXPECTED}"
@@ -155,7 +196,9 @@ jobs:
   rbe_presubmit:
     name: "Presubmit on RBE"
     timeout-minutes: 120
+    needs: check_diff
     if: >-
+      needs.check_diff.outputs.should_build == 'true' &&
       vars.RBE_PRESUBMIT_ENABLED != 'false' &&
       (inputs.run_rbe_presubmit || github.event_name == 'pull_request')
     runs-on: linux-x86-n4-16
@@ -245,9 +288,12 @@ jobs:
   # RBE_PRESUBMIT_ENABLED kill switch.
   rbe_tpu_v5_fallback:
     name: "Presubmit on linux-x86-ct5lp-224-8tpu (RBE fallback)"
-    needs: rbe_presubmit
+    needs: [check_diff, rbe_presubmit]
+    # The `should_build` check keeps this from treating the RBE job's skip on
+    # documentation-only PRs as an RBE outage.
     if: >-
       !cancelled() &&
+      needs.check_diff.outputs.should_build == 'true' &&
       (inputs.run_rbe_presubmit || github.event_name == 'pull_request') && (
         needs.rbe_presubmit.result == 'skipped' ||
         needs.rbe_presubmit.result == 'cancelled' ||
@@ -270,6 +316,8 @@ jobs:
   # them.
   tpu_v5_newest_deps:
     name: "Presubmit on TPU v5 (newest deps)"
+    needs: check_diff
+    if: ${{ needs.check_diff.outputs.should_build == 'true' }}
     runs-on: linux-x86-ct5lp-224-8tpu
     container:
       image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build@sha256:b2c17f237085d2c4da3934d5b1a3e0c776e032a1e6720050d4fd64b99384e449"  # Tag infrastructure-public-image-ba4c011a794e (built 2026-11-30)
