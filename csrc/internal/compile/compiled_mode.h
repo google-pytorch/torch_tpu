@@ -20,6 +20,7 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -32,10 +33,8 @@
 #include "absl/types/span.h"
 #include "csrc/common/compilation.h"
 #include "csrc/common/compilation_spec.h"
+#include "csrc/common/dimension_types.h"
 #include "csrc/common/shape.h"
-#include "mlir/IR/BuiltinOps.h"
-#include "mlir/IR/MLIRContext.h"
-#include "mlir/IR/OwningOpRef.h"
 #include "torch/headeronly/core/ScalarType.h"
 #include "xla/pjrt/maybe_owning_mlir_module.h"
 
@@ -67,22 +66,21 @@ absl::StatusOr<at::Tensor> MakePlaceholder(absl::Span<const int64_t> sizes,
 absl::StatusOr<at::Tensor> MakePlaceholder(Shape shape, bool requires_grad,
                                            bool is_pinned_host = false);
 
-// Extracts the MLIR module from the given graph without compiling or
-// materializing.
+// Extracts the MLIR `ContextedModule` (including its resolved
+// `DeviceAssignment`) from the given graph without compiling or materializing.
 //
 // Args:
-//   mlir_context: The MLIR context to use for the module.
-//   result_tensors: The result tensors of the graph.
 //   arg_tensors: The argument tensors of the graph.
+//   result_tensors: The result tensors of the graph.
 //   use_stablehlo_bounds: If true, use StableHLO style bounds in the generated
-//     MLIR for dynamic inputs
+//     MLIR for dynamic inputs.
 //
 // Returns:
-//   The MLIR module.
+//   The extracted `ContextedModule` with its resolved `DeviceAssignment`.
 //
-// If the tensors are already materialized, will return status.
-absl::StatusOr<mlir::OwningOpRef<mlir::ModuleOp>> ExtractMlirFromGraph(
-    mlir::MLIRContext& mlir_context, const std::vector<at::Tensor>& arg_tensors,
+// If the tensors are already materialized, returns an error status.
+absl::StatusOr<ContextedModule> ExtractMlirFromGraph(
+    const std::vector<at::Tensor>& arg_tensors,
     const std::vector<at::Tensor>& result_tensors, bool use_stablehlo_bounds);
 
 // Result of `TraverseAndCompile`, containing the compiled executable and

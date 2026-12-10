@@ -35,6 +35,7 @@
 #include "csrc/common/compilation_spec.h"
 #include "csrc/common/compile_options_key.h"
 #include "csrc/common/dimension_types.h"
+#include "csrc/common/fingerprint_utils.h"
 #include "csrc/common/shape.h"
 #include "csrc/eager/device_assignment.h"
 #include "csrc/ops/op_builder_utils.h"
@@ -317,25 +318,45 @@ class ContextedModule {
                            mlir::OwningOpRef<mlir::ModuleOp> module);
 
   // This class is move-only.
+  ~ContextedModule();
   ContextedModule(const ContextedModule&) = delete;
   ContextedModule& operator=(const ContextedModule&) = delete;
-  ContextedModule(ContextedModule&&) = default;
-  ContextedModule& operator=(ContextedModule&&) = default;
+  ContextedModule(ContextedModule&&) noexcept;
+  ContextedModule& operator=(ContextedModule&&) noexcept;
 
   // Makes a ContextedSharedModule for the given computation builder.
   static absl::StatusOr<ContextedModule> Make(
       const MlirComputationBuilder& computation_builder);
 
-  // Returns the underlying MLIR module.
+  // Returns the underlying MLIR module. Callers that mutate the module in place
+  // must call `InvalidateCache()` (with no concurrent readers).
   [[nodiscard]] mlir::ModuleOp get() const { return *module_; }
 
   // Returns the underlying MLIR context.
   [[nodiscard]] mlir::MLIRContext& context() { return *context_; }
 
   // Destructively converts this ContextedModule into a MaybeOwningMlirModule.
-  [[nodiscard]] xla::MaybeOwningMlirModule ToMaybeOwningMlirModule() && {
-    return xla::MaybeOwningMlirModule(std::move(context_), std::move(module_));
-  }
+  [[nodiscard]] xla::MaybeOwningMlirModule ToMaybeOwningMlirModule() &&;
+
+  // Returns the cached module fingerprint for compilation cache keys
+  // (location- and top-level `sym_name`-invariant; see
+  // `FingerprintModuleForCacheKey`). Safe for concurrent calls to
+  // `GetCacheKeyFingerprint()` and `GetSerializedBytecode()` while the
+  // underlying MLIR module is not mutated.
+  [[nodiscard]] FingerprintType GetCacheKeyFingerprint() const;
+
+  // Returns the cached MLIR bytecode (preserving debug locations; see
+  // `SerializeBytecode`). Safe for concurrent calls to
+  // `GetCacheKeyFingerprint()` and `GetSerializedBytecode()` while the
+  // underlying MLIR module is not mutated.
+  absl::StatusOr<absl_nonnull std::shared_ptr<const std::string>>
+  GetSerializedBytecode() const;
+
+  // Clears any cached fingerprint and serialized bytecode. Must be called (with
+  // no concurrent readers) after mutating the underlying MLIR module through
+  // `get()` (or both before and after if another thread might read during
+  // mutation).
+  void InvalidateCache();
 
   // The resolved device assignment of the traced graph (empty if no op carries
   // one), which ops that embed this module (e.g. scans) must carry.
@@ -348,6 +369,8 @@ class ContextedModule {
   }
 
  private:
+  struct CachedArtifacts;
+
   ContextedModule() = delete;
 
   // The MLIR context for the module. This must outlive the module.
@@ -358,6 +381,7 @@ class ContextedModule {
   mlir::OwningOpRef<mlir::ModuleOp> module_;
   // See device_assignment().
   DeviceAssignment device_assignment_;
+  std::unique_ptr<CachedArtifacts> cached_artifacts_;
 };
 
 // Lifts a MlirComputationBuilder into an ExecutableBuilder.

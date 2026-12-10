@@ -40,6 +40,7 @@
 #include "c10/util/Optional.h"
 #include "csrc/common/dimension_types.h"  // IWYU pragma: export
 #include "csrc/common/error_utils.h"
+#include "csrc/common/fingerprint_utils.h"
 #include "csrc/common/fixed_size_span.h"
 #include "csrc/common/to_string.h"
 #include "csrc/common/utils.h"
@@ -255,6 +256,19 @@ mlir::MlirOp ResolveDynamicIndex(mlir::MlirOp operand, int64_t dim,
 // Returns `operand` unchanged when every dimension's upper bound is already
 // `<= target`'s upper bound.
 mlir::MlirOp ClampToTargetBounds(mlir::MlirOp operand, mlir::MlirOp target);
+
+// Computes a deterministic 64-bit fingerprint of `module` for compilation
+// cache keys without materializing a full MLIR string on the heap.
+//
+// Includes `module`'s `dlti` attribute, discardable module attributes, and all
+// body operations with full dense constants (never elided), while ignoring
+// `loc(...)` debug info and `ModuleOp`'s `sym_name` / `sym_visibility`
+// (`Traversal::BuildMlirModule` sets `sym_name` from the Python call site).
+//
+// Note: Top-level printing does not serialize external `dialect_resources`
+// blobs; TorchTPU currently emits no `dense_resource` attributes.
+[[nodiscard]] FingerprintType FingerprintModuleForCacheKey(
+    mlir::ModuleOp module);
 
 // Returns the bytecode of the module.
 absl::StatusOr<std::string> SerializeBytecode(mlir::ModuleOp module);

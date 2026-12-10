@@ -39,16 +39,25 @@
 #include "csrc/common/context_manager.h"
 #include "csrc/common/error_utils.h"
 #include "csrc/common/excess_precision.h"
+#include "csrc/common/fingerprint_utils.h"
 #include "csrc/common/mlir_test_modules.h"
 #include "csrc/common/shape.h"
 #include "csrc/common/status_test_utils.h"
+#include "csrc/eager/device_assignment.h"
+#include "csrc/ops/op_builder_utils.h"
 #include "csrc/pjrt/pjrt_state.h"
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
+#include "mlir/IR/BuiltinAttributes.h"
+#include "mlir/IR/BuiltinOps.h"
+#include "mlir/IR/MLIRContext.h"
+#include "mlir/IR/OwningOpRef.h"
+#include "mlir/Parser/Parser.h"
 #include "xla/hlo/builder/xla_builder.h"
 #include "xla/hlo/builder/xla_computation.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/layout_util.h"
+#include "xla/pjrt/maybe_owning_mlir_module.h"
 #include "xla/pjrt/pjrt_client.h"
 #include "xla/pjrt/pjrt_executable.h"
 #include "xla/service/computation_layout.h"
@@ -633,6 +642,155 @@ TEST_F(TupleArgumentsTest, KeepsArgumentLayoutsOfAlreadyTupledArguments) {
   ASSERT_EQ(parameter_shapes.size(), 1);
   ASSERT_TRUE(parameter_shapes[0].IsTuple());
   EXPECT_EQ(parameter_shapes[0].tuple_shapes().size(), kTupledArguments);
+}
+
+TEST(ContextedModuleCacheTest, CachesFingerprintAndBytecodeThreadSafely) {
+  constexpr const char* kModuleA = R"mlir(
+    module @site_a {
+      func.func @main(%x: tensor<2xf32>) -> tensor<2xf32> {
+        %y = stablehlo.add %x, %x : tensor<2xf32> loc("a.py":10:1)
+        return %y : tensor<2xf32>
+      }
+    }
+  )mlir";
+  constexpr const char* kModuleB = R"mlir(
+    module @site_b {
+      func.func @main(%x: tensor<2xf32>) -> tensor<2xf32> {
+        %y = stablehlo.add %x, %x : tensor<2xf32> loc("b.py":99:2)
+        return %y : tensor<2xf32>
+      }
+    }
+  )mlir";
+  auto parse_module = [](const char* src) {
+    std::unique_ptr<mlir::MLIRContext> ctx = MakeMlirContext();
+    mlir::OwningOpRef<mlir::ModuleOp> mod =
+        mlir::parseSourceString<mlir::ModuleOp>(src, ctx.get());
+    ABSL_CHECK(mod);
+    return ContextedModule(std::move(ctx), std::move(mod));
+  };
+
+  ContextedModule mod_a = parse_module(kModuleA);
+  ContextedModule mod_b = parse_module(kModuleB);
+
+  // Fingerprints ignore module sym_name and locations; bytecode preserves
+  // locations and returns the exact same cached std::string pointer across
+  // repeated and concurrent calls.
+  const FingerprintType fp_a = mod_a.GetCacheKeyFingerprint();
+  EXPECT_EQ(fp_a, mod_b.GetCacheKeyFingerprint());
+  TT_ASSERT_OK_AND_ASSIGN(const std::shared_ptr<const std::string> bc_a1,
+                          mod_a.GetSerializedBytecode());
+  TT_ASSERT_OK_AND_ASSIGN(const std::shared_ptr<const std::string> bc_a2,
+                          mod_a.GetSerializedBytecode());
+  EXPECT_EQ(bc_a1.get(), bc_a2.get());
+
+  // Reparsed bytecode must preserve debug locations from kModuleA.
+  std::unique_ptr<mlir::MLIRContext> parse_ctx = MakeMlirContext();
+  mlir::OwningOpRef<mlir::ModuleOp> reparsed =
+      mlir::parseSourceString<mlir::ModuleOp>(*bc_a1, parse_ctx.get());
+  ASSERT_TRUE(reparsed);
+  EXPECT_THAT(DebugString(*reparsed, DebugStringOptions::kEnableDebugInfo),
+              testing::HasSubstr("a.py"));
+
+  // Move construction preserves cached artifacts without re-serializing.
+  ContextedModule moved_a = std::move(mod_a);
+  EXPECT_EQ(moved_a.GetCacheKeyFingerprint(), fp_a);
+  TT_ASSERT_OK_AND_ASSIGN(const std::shared_ptr<const std::string> bc_moved,
+                          moved_a.GetSerializedBytecode());
+  EXPECT_EQ(bc_moved.get(), bc_a1.get());
+
+  // Concurrent first-time reads across threads must remain race-free and share
+  // the exact same cached bytecode allocation.
+  const std::shared_ptr<ContextedModule> shared_mod =
+      std::make_shared<ContextedModule>(parse_module(kModuleA));
+  constexpr int kThreads = 8;
+  std::vector<FingerprintType> fps(kThreads);
+  std::vector<std::shared_ptr<const std::string>> bcs(kThreads);
+  std::vector<std::thread> threads;
+  threads.reserve(kThreads);
+  for (int t = 0; t < kThreads; ++t) {
+    threads.emplace_back([&, t]() {
+      fps[t] = shared_mod->GetCacheKeyFingerprint();
+      absl::StatusOr<std::shared_ptr<const std::string>> bc =
+          shared_mod->GetSerializedBytecode();
+      ABSL_CHECK_OK(bc);
+      bcs[t] = std::move(*bc);
+    });
+  }
+  for (std::thread& thread : threads) {
+    thread.join();
+  }
+  for (int t = 0; t < kThreads; ++t) {
+    EXPECT_EQ(fps[t], fp_a);
+    EXPECT_EQ(bcs[t].get(), bcs[0].get());
+  }
+
+  // Move assignment onto a live ContextedModule destroys the old module before
+  // its MLIRContext (note: only sanitizer builds such as ASAN catch a reversed
+  // destruction order) and preserves the moved module's cached artifacts and
+  // device_assignment.
+  ContextedModule target_live = parse_module(kModuleB);
+  moved_a.set_device_assignment(DeviceAssignment(/*local=*/{0, 1}));
+  target_live = std::move(moved_a);
+  EXPECT_EQ(target_live.GetCacheKeyFingerprint(), fp_a);
+  EXPECT_THAT(target_live.device_assignment().local,
+              testing::ElementsAre(0, 1));
+  TT_ASSERT_OK_AND_ASSIGN(
+      const std::shared_ptr<const std::string> bc_move_assigned,
+      target_live.GetSerializedBytecode());
+  EXPECT_EQ(bc_move_assigned.get(), bc_a1.get());
+
+  // InvalidateCache clears cached fingerprint and bytecode after in-place
+  // mutation of the module, and the regenerated bytecode reflects the edit.
+  target_live.get()->setAttr("test.mutated",
+                             mlir::UnitAttr::get(&target_live.context()));
+  target_live.InvalidateCache();
+  EXPECT_NE(target_live.GetCacheKeyFingerprint(), fp_a);
+  TT_ASSERT_OK_AND_ASSIGN(
+      const std::shared_ptr<const std::string> bc_after_invalidate,
+      target_live.GetSerializedBytecode());
+  EXPECT_NE(bc_after_invalidate.get(), bc_a1.get());
+  std::unique_ptr<mlir::MLIRContext> mut_ctx = MakeMlirContext();
+  mlir::OwningOpRef<mlir::ModuleOp> reparsed_mut =
+      mlir::parseSourceString<mlir::ModuleOp>(*bc_after_invalidate,
+                                              mut_ctx.get());
+  ASSERT_TRUE(reparsed_mut);
+  EXPECT_THAT(DebugString(*reparsed_mut, DebugStringOptions::kEnableDebugInfo),
+              testing::HasSubstr("test.mutated"));
+
+  // Converting to MaybeOwningMlirModule leaves the module intact.
+  xla::MaybeOwningMlirModule maybe_owning =
+      std::move(target_live).ToMaybeOwningMlirModule();
+  EXPECT_TRUE(maybe_owning.mlir_module() != nullptr);
+}
+
+TEST(ContextedModuleCacheTest, MoveSelfAssignAndMovedFromEdgeCases) {
+  constexpr const char* kModuleA = R"mlir(
+    module {
+      func.func @main(%x: tensor<2xf32>) -> tensor<2xf32> {
+        return %x : tensor<2xf32>
+      }
+    }
+  )mlir";
+  std::unique_ptr<mlir::MLIRContext> ctx = MakeMlirContext();
+  mlir::OwningOpRef<mlir::ModuleOp> mlir_mod =
+      mlir::parseSourceString<mlir::ModuleOp>(kModuleA, ctx.get());
+  ABSL_CHECK(mlir_mod);
+  ContextedModule mod(std::move(ctx), std::move(mlir_mod));
+  const FingerprintType fp = mod.GetCacheKeyFingerprint();
+
+  // Self-move-assignment must leave the module and its cached fingerprint
+  // intact.
+  ContextedModule* alias_ptr = &mod;
+  mod = std::move(*alias_ptr);
+  EXPECT_EQ(mod.GetCacheKeyFingerprint(), fp);
+
+  // Moved-from InvalidateCache is a no-op; cached lookups fail loudly.
+  ContextedModule destination = std::move(mod);
+  mod.InvalidateCache();  // NOLINT(bugprone-use-after-move)
+  EXPECT_DEATH(
+      (void)mod.GetCacheKeyFingerprint(),  // NOLINT(bugprone-use-after-move)
+      "moved-from");
+  EXPECT_EQ(destination.GetCacheKeyFingerprint(), fp);
 }
 
 }  // namespace

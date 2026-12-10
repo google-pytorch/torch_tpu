@@ -63,8 +63,10 @@
 #include "csrc/eager/device_buffer.h"
 #include "csrc/eager/device_gen_impl.h"
 #include "csrc/eager/tensor_to_buffer.h"
+#include "csrc/eager/traversal.h"
 #include "csrc/internal/compile/compiled_mode.h"
 #include "csrc/internal/compile/dispatch_scan.h"
+#include "csrc/internal/compile/dispatch_while_loop.h"
 #include "csrc/internal/dynamism/dynamism_ops.h"
 #include "csrc/ops/op_builder_utils.h"
 #include "csrc/ops/op_names.h"
@@ -476,14 +478,9 @@ std::shared_ptr<ContextedModule> PyBuildMlir(
     const std::vector<at::Tensor>& result_tensors,
     const std::vector<at::Tensor>& argument_tensors,
     bool use_stablehlo_bounds) {  // INT_VEC_OK
-  TT_ASSIGN_OR_THROW(
-      ContextedModule module,
-      ContextedModule::Make([&]  // REF_CAPTURE_OK=called synchronously
-                            (mlir::MLIRContext& context) {
-                              return ExtractMlirFromGraph(
-                                  context, argument_tensors, result_tensors,
-                                  use_stablehlo_bounds);
-                            }));
+  TT_ASSIGN_OR_THROW(ContextedModule module,
+                     ExtractMlirFromGraph(argument_tensors, result_tensors,
+                                          use_stablehlo_bounds));
 
   mlir::BaseScopedDiagnosticHandler diag_handler(&module.context());
   if (failed(mlir::verify(module.get()))) {
@@ -674,14 +671,24 @@ SharedLoadedExecutableWithMetadata PyCompileMlir(
         std::move(xla_arg_layouts);
   }
 
+  // `CompileMlirExecutable` lowers the non-owning `ModuleOp` in place. Clear
+  // any cached fingerprint/bytecode before releasing the GIL (so stale shared
+  // strings can be reclaimed) and again after lowering completes (so any reader
+  // during in-place mutation cannot leave a stale entry cached).
+  module->InvalidateCache();
+
   // PJRT compilation can take minutes. Release the GIL after all Python
   // context capture and MLIR inspection so independent modules can compile
   // concurrently from Python worker threads.
-  py::gil_scoped_release release;
-  TT_ASSIGN_OR_THROW(
-      auto executable,
-      CompileMlirExecutable(xla::MaybeOwningMlirModule(module->get()),
-                            std::move(compilation_spec.xla_compile_options)));
+  absl::StatusOr<SharedLoadedExecutableWithMetadata> executable_or;
+  {
+    py::gil_scoped_release release;
+    executable_or =
+        CompileMlirExecutable(xla::MaybeOwningMlirModule(module->get()),
+                              std::move(compilation_spec.xla_compile_options));
+  }
+  module->InvalidateCache();
+  TT_ASSIGN_OR_THROW(auto executable, std::move(executable_or));
   return executable;
 }
 
@@ -830,6 +837,22 @@ void PySetExportModeDefaultDeviceGenerator(c10::optional<at::Generator> gen,
 // Clears all registered export-mode default generator overrides.
 void PyClearExportModeDefaultDeviceGenerators() {
   ClearExportModeDefaultDeviceGenerators();
+}
+
+// Returns whether `placeholder` is an input argument in the deferred graph
+// computing `result_tensors`.
+bool PyUsesPlaceholder(const std::vector<at::Tensor>& result_tensors,
+                       const at::Tensor& placeholder) {
+  TT_ASSIGN_OR_THROW(const DeviceBufferRef target_buf, GetBuffer(placeholder));
+  std::vector<DeviceBufferRef> result_bufs;
+  result_bufs.reserve(result_tensors.size());
+  for (const at::Tensor& t : result_tensors) {
+    TT_ASSIGN_OR_THROW(DeviceBufferRef buf, GetBuffer(t));
+    result_bufs.push_back(std::move(buf));
+  }
+  TT_ASSIGN_OR_THROW(std::unique_ptr<Traversal> traversal,
+                     Traversal::Create(std::move(result_bufs)));
+  return absl::c_linear_search(traversal->arguments(), target_buf);
 }
 
 namespace {
@@ -2518,6 +2541,10 @@ TT_PYBIND11_MODULE(tpu_torch_compile, m) {
   m.def("clear_export_mode_default_device_generators",
         &PyClearExportModeDefaultDeviceGenerators,
         "Clears all export-mode default generator overrides.");
+  m.def("uses_placeholder", &PyUsesPlaceholder, py::arg("result_tensors"),
+        py::arg("placeholder"),
+        "Returns whether `placeholder` is referenced in the deferred graph "
+        "computing `result_tensors`.");
   m.def("force_strides", PyForceStrides, py::arg("tensor"),
         py::arg("target_strides"), py::arg("target_storage_offset"),
         "Returns a tensor with equivalent logical values to the input tensor, "
@@ -2559,6 +2586,11 @@ TT_PYBIND11_MODULE(tpu_torch_compile, m) {
         py::arg("inputs"), py::arg("body_module"), py::arg("scan_direction"),
         py::arg("dim"), py::arg("num_scan_inputs"),
         "Creates a deferred associative scan operation and returns the output "
+        "tensors.");
+  m.def("create_while_loop_op", &PyCreateWhileLoopOp, py::arg("carries"),
+        py::arg("additional_inputs"), py::arg("cond_module"),
+        py::arg("body_module"),
+        "Creates a deferred while_loop operation and returns the final carry "
         "tensors.");
 }
 

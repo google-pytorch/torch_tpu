@@ -1525,5 +1525,56 @@ TEST(DeviceAssignmentPipelineTest,
   EXPECT_FALSE(resolved_da4.contains_pallas_kernel);
 }
 
+TEST(DeviceAssignmentPipelineTest,
+     ResolveCombinedDeviceAssignmentTracksGlobalAndPallasFlag) {
+  const std::vector<int64_t> subgroup_da = {0, 1};      // INT_VEC_OK
+  const std::vector<int64_t> layout_da = {0, 1, 2, 3};  // INT_VEC_OK
+  const std::vector<int64_t> small_pallas = {1, 0};     // INT_VEC_OK
+
+  // Without Pallas entries, preserves global coset layout and leaves
+  // contains_pallas_kernel false.
+  TT_ASSERT_OK_AND_ASSIGN(
+      const DeviceAssignment subgroup_only,
+      ResolveCombinedDeviceAssignment(
+          {OpDeviceAssignment{OpName::kTorchTpuInternalWhileLoop, subgroup_da,
+                              layout_da}},
+          /*pallas_ops=*/{}));
+  EXPECT_EQ(subgroup_only.local, subgroup_da);
+  EXPECT_EQ(subgroup_only.global, layout_da);
+  EXPECT_FALSE(subgroup_only.contains_pallas_kernel);
+
+  // Non-empty Pallas entry anchors local DA and clears global coset even when
+  // smaller than the subgroup op's global layout, distinguishing the
+  // !contains_pallas_kernel guard.
+  TT_ASSERT_OK_AND_ASSIGN(
+      const DeviceAssignment with_pallas,
+      ResolveCombinedDeviceAssignment(
+          {OpDeviceAssignment{OpName::kTorchTpuInternalWhileLoop, subgroup_da,
+                              layout_da}},
+          {PallasDeviceAssignment{small_pallas}}));
+  EXPECT_EQ(with_pallas.local, small_pallas);
+  EXPECT_TRUE(with_pallas.global.empty());
+  EXPECT_TRUE(with_pallas.contains_pallas_kernel);
+
+  // An empty PallasDeviceAssignment entry is skipped without setting
+  // contains_pallas_kernel or clearing non-Pallas global cosets.
+  TT_ASSERT_OK_AND_ASSIGN(
+      const DeviceAssignment empty_pallas_only,
+      ResolveCombinedDeviceAssignment(/*ops=*/{}, {PallasDeviceAssignment{}}));
+  EXPECT_TRUE(empty_pallas_only.local.empty());
+  EXPECT_TRUE(empty_pallas_only.global.empty());
+  EXPECT_FALSE(empty_pallas_only.contains_pallas_kernel);
+
+  TT_ASSERT_OK_AND_ASSIGN(
+      const DeviceAssignment empty_pallas_with_subgroup,
+      ResolveCombinedDeviceAssignment(
+          {OpDeviceAssignment{OpName::kTorchTpuInternalWhileLoop, subgroup_da,
+                              layout_da}},
+          {PallasDeviceAssignment{}}));
+  EXPECT_EQ(empty_pallas_with_subgroup.local, subgroup_da);
+  EXPECT_EQ(empty_pallas_with_subgroup.global, layout_da);
+  EXPECT_FALSE(empty_pallas_with_subgroup.contains_pallas_kernel);
+}
+
 }  // namespace
 }  // namespace torch_tpu

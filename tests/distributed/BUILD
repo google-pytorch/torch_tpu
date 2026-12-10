@@ -198,6 +198,38 @@ torch_tpu_py_test(
 )
 
 torch_tpu_py_test(
+    name = "while_loop_collectives_test",
+    timeout = "long",
+    srcs = ["while_loop_collectives_test.py"],
+    oss_presubmit_tpu_generation = tpu_gen(
+        "v7",
+        reason = "Only multi-core-per-chip TPU v7x has a non-identity rank-to-device mapping",
+    ),
+    tags = if_oss(
+        ["exclusive"],
+        [],
+    ) + [
+        "noasan",  # TODO(b/497035517): fix the test in asan mode.
+        "nomsan",  # TODO(b/497035517): fix the test in msan mode.
+        "notsan",  # TODO(b/497035517): fix the test in tsan mode.
+        "ok-to-wait-for-v7x-in-presubmit",
+        "requires-tpu-v7x:4",
+    ],
+    deps = [
+        ":continuous_test_utils",
+        "//shims/absl_py/testing:absltest",
+        "//shims/jax:pallas",
+        "//shims/torch:pytorch",
+        "//src/torch_tpu",
+        "//src/torch_tpu/_internal/distributed:multiprocessing",
+        "//src/torch_tpu/_internal/execution_mode",
+        "//src/torch_tpu/_internal/pallas",
+        "//src/torch_tpu/_internal/utils:test_utils",
+        "@pypi//jax",
+    ],
+)
+
+torch_tpu_py_test(
     name = "sparse_core_collectives_test",
     timeout = "long",
     srcs = ["sparse_core_collectives_test.py"],
