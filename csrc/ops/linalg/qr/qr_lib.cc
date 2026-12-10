@@ -167,9 +167,7 @@ absl::StatusOr<mlir::MlirOp> BuildTriuShlo(mlir::MlirOp input,
   return mlir::stablehlo::Select(full_mask, input, zero);
 }
 
-}  // namespace
-
-absl::StatusOr<MlirOpResults<2>> BuildGeqrfShlo(mlir::MlirOp input) {
+absl::StatusOr<MlirOpResults<2>> BuildStaticGeqrfShlo(mlir::MlirOp input) {
   const mlir::RankedTensorType a_type = GetTensorTypeOrDie(input);
   const int64_t a_rank = a_type.getRank();
   const llvm::ArrayRef<int64_t> a_shape = a_type.getShape();
@@ -201,8 +199,8 @@ absl::StatusOr<MlirOpResults<2>> BuildGeqrfShlo(mlir::MlirOp input) {
   return BuildGeqrfCustomCallOp(input, /*out_a_type=*/a_type, tau_type);
 }
 
-absl::StatusOr<MlirOpResults<2>> BuildQrShlo(mlir::MlirOp input,
-                                             std::string_view mode) {
+absl::StatusOr<MlirOpResults<2>> BuildStaticQrShlo(mlir::MlirOp input,
+                                                   std::string_view mode) {
   const mlir::RankedTensorType a_type = GetTensorTypeOrDie(input);
   const int64_t a_rank = a_type.getRank();
   const llvm::ArrayRef<int64_t> a_shape = a_type.getShape();
@@ -221,7 +219,8 @@ absl::StatusOr<MlirOpResults<2>> BuildQrShlo(mlir::MlirOp input,
                             batch_dims, mode);
   }
 
-  TT_ASSIGN_OR_RETURN(const MlirOpResults<2> geqrf, BuildGeqrfShlo(input));
+  TT_ASSIGN_OR_RETURN(const MlirOpResults<2> geqrf,
+                      BuildStaticGeqrfShlo(input));
   mlir::MlirOp packed_qr = geqrf[0];
   mlir::MlirOp taus = geqrf[1];
 
@@ -270,6 +269,33 @@ absl::StatusOr<MlirOpResults<2>> BuildQrShlo(mlir::MlirOp input,
       r, BuildTriuShlo(r, element_type, m > n && !full_matrices ? n : m, n));
 
   return {{q, r}};
+}
+
+}  // namespace
+
+absl::StatusOr<MlirOpResults<2>> BuildGeqrfShlo(mlir::MlirOp input) {
+  return RunBatchedMatrixOpAtStaticBounds<2>(
+      input,
+      {MatrixOutputSpec{
+           .trailing_dims = {MatrixDimKind::kRows, MatrixDimKind::kCols}},
+       MatrixOutputSpec{.trailing_dims = {MatrixDimKind::kMinRowsCols}}},
+      BuildStaticGeqrfShlo);
+}
+
+absl::StatusOr<MlirOpResults<2>> BuildQrShlo(mlir::MlirOp input,
+                                             std::string_view mode) {
+  const MatrixDimKind k_dim =
+      mode == "complete" ? MatrixDimKind::kRows : MatrixDimKind::kMinRowsCols;
+  const MatrixOutputSpec q_spec =
+      mode == "r"
+          ? MatrixOutputSpec{.trailing_dims = {MatrixDimKind::kStatic},
+                             .batch_mode = MatrixBatchMode::kNoBatchDims}
+          : MatrixOutputSpec{.trailing_dims = {MatrixDimKind::kRows, k_dim}};
+  const MatrixOutputSpec r_spec{.trailing_dims = {k_dim, MatrixDimKind::kCols}};
+  return RunBatchedMatrixOpAtStaticBounds<2>(
+      input, {q_spec, r_spec}, [mode](mlir::MlirOp static_input) {
+        return BuildStaticQrShlo(static_input, mode);
+      });
 }
 
 }  // namespace torch_tpu

@@ -2639,6 +2639,38 @@ class DynamismTest(seed_test_utils.RepeatableTest):
         pool_fn, mark_dynamic, torch.randn(shape, dtype=dtype)
     )
 
+  @parameterized.named_parameters(
+      ("dynamic_batch", (3, 5, 4), 0, 2, 6),
+      ("tall_dynamic_rows", (3, 5, 4), 1, 2, 8),
+      ("wide_dynamic_rows", (2, 3, 5), 1, 2, 8),
+      ("dynamic_cols", (2, 5, 3), 2, 2, 8),
+  )
+  def test_geqrf_batched_dynamic(
+      self,
+      shape: tuple[int, ...],
+      dynamic_dim: int,
+      lower: int,
+      upper: int,
+  ) -> None:
+    x_cpu = torch.randn(shape, dtype=torch.float32)
+
+    # Compare against static TPU torch.geqrf on the runtime-sized input because
+    # XLA and LAPACK can choose different Householder sign conventions.
+    a_ref, tau_ref = torch.geqrf(x_cpu.to(self.device) + 1.0)
+    a_ref_cpu = a_ref.cpu()
+    tau_ref_cpu = tau_ref.cpu()
+
+    # Adding a non-zero constant populates out-of-bounds buffer slots so
+    # zero-padding before the static QR custom call is exercised.
+    x_dyn = x_cpu.to(self.device)
+    dynamism.mark_dynamic(x_dyn, dynamic_dim, lower, upper)
+    a_dyn, tau_dyn = torch.geqrf(x_dyn + 1.0)
+
+    self.assertEqual(a_dyn.shape, a_ref_cpu.shape)
+    self.assertEqual(tau_dyn.shape, tau_ref_cpu.shape)
+    utils.assert_close(a_dyn.cpu(), a_ref_cpu, rtol=1e-4, atol=1e-4)
+    utils.assert_close(tau_dyn.cpu(), tau_ref_cpu, rtol=1e-4, atol=1e-4)
+
 
 if __name__ == "__main__":
   absltest.main()

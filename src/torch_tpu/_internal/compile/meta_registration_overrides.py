@@ -492,14 +492,16 @@ def _lu_unpack_meta(
   return p_out, l_out, u_out
 
 
-# TODO: b/592644524 - Remove once minimum supported PyTorch includes the
-# upstream `lu_unpack_meta` shape check for `LU_pivots`.
-def _patch_lu_unpack_meta(meta_lib: torch.library.Library) -> None:
-  """Patches `aten.lu_unpack` default and out Meta kernels."""
+def _register_meta_override(
+    meta_lib: torch.library.Library,
+    ops: tuple[Any, ...],
+    fn: Callable[..., Any],
+) -> None:
+  """Registers a Meta and FakeTensor override across all given ATen ops."""
   # pylint: disable=protected-access
   meta_key = torch._C.DispatchKey.Meta
-  wrapped_fn = _decomp._convert_out_params(_lu_unpack_meta)
-  for op in (torch.ops.aten.lu_unpack.default, torch.ops.aten.lu_unpack.out):
+  wrapped_fn = _decomp._convert_out_params(fn)
+  for op in ops:
     _decomp.meta_table[op] = wrapped_fn
     if hasattr(torch._C, "_fake_dispatch_register_meta"):
       schema = op._schema
@@ -508,6 +510,76 @@ def _patch_lu_unpack_meta(meta_lib: torch.library.Library) -> None:
     meta_lib.impl(op, wrapped_fn, allow_override=True)
     op.py_impl(meta_key)(wrapped_fn)
   # pylint: enable=protected-access
+
+
+# TODO: b/592644524 - Remove once minimum supported PyTorch includes the
+# upstream `lu_unpack_meta` shape check for `LU_pivots`.
+def _patch_lu_unpack_meta(meta_lib: torch.library.Library) -> None:
+  """Patches `aten.lu_unpack` default and out Meta kernels."""
+  _register_meta_override(
+      meta_lib,
+      (torch.ops.aten.lu_unpack.default, torch.ops.aten.lu_unpack.out),
+      _lu_unpack_meta,
+  )
+
+
+@decompositions.out_wrapper("Q", "R")
+def _linalg_qr_meta(
+    A: torch.Tensor,  # pylint: disable=invalid-name
+    mode: str = "reduced",
+) -> tuple[torch.Tensor, torch.Tensor]:
+  """Meta kernel for `aten.linalg_qr` preserving symbolic `sym_min(m, n)`."""
+  # pylint: disable=protected-access
+  _meta_registrations.checkIsMatrix(A, "linalg.qr")
+  _meta_registrations.checkFloatingOrComplex(A, "linalg.qr")
+  compute_q, reduced_mode = _meta_registrations._parse_qr_mode(mode)
+  # pylint: enable=protected-access
+
+  m = A.shape[-2]
+  n = A.shape[-1]
+  # PyTorch 2.11 uses Python built-in `min(m, n)`, which adds an ordering guard
+  # (m < n or n <= m) and triggers ConstraintViolationError when both matrix dims
+  # are marked dynamic with overlapping bounds.
+  k = torch.sym_min(m, n)
+
+  if compute_q:
+    q_shape = list(A.shape)
+    q_shape[-1] = k if reduced_mode else m
+    q = A.new_empty(q_shape)
+    q.as_strided_(
+        q_shape,
+        _meta_registrations.make_contiguous_strides_for(
+            q_shape, row_major=False
+        ),
+    )
+  else:
+    q = A.new_empty([0])
+
+  r_shape = list(A.shape)
+  r_shape[-2] = k if reduced_mode or not compute_q else m
+  r = A.new_empty(r_shape)
+  r.as_strided_(
+      r_shape,
+      _meta_registrations.make_contiguous_strides_for(r_shape, row_major=False),
+  )
+  return q, r
+
+
+# TODO: b/576283069 - Remove once minimum supported PyTorch uses `torch.sym_min`
+# in `linalg_qr_meta` (PyTorch 2.12+).
+def _patch_linalg_qr_meta(meta_lib: torch.library.Library) -> None:
+  """Patches `aten.linalg_qr` default and out Meta kernels on PyTorch < 2.12."""
+  upstream = getattr(_meta_registrations, "linalg_qr_meta", None)
+  if upstream is None:
+    return
+  code = getattr(inspect.unwrap(upstream), "__code__", None)
+  if code is None or "sym_min" in code.co_names or "min" not in code.co_names:
+    return
+  _register_meta_override(
+      meta_lib,
+      (torch.ops.aten.linalg_qr.default, torch.ops.aten.linalg_qr.out),
+      _linalg_qr_meta,
+  )
 
 
 def register() -> None:
@@ -521,3 +593,4 @@ def register() -> None:
   _patch_bmm_dtype_meta(_meta_lib)
   _patch_fused_dropout_meta(_meta_lib)
   _patch_lu_unpack_meta(_meta_lib)
+  _patch_linalg_qr_meta(_meta_lib)

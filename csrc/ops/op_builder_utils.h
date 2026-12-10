@@ -44,6 +44,7 @@
 #include "csrc/common/to_string.h"
 #include "csrc/common/utils.h"
 #include "csrc/ops/python_context.h"
+#include "llvm/ADT/SmallVector.h"
 #include "mlir/Dialect/Utils/ReshapeOpsUtils.h"
 #include "mlir/IR/Attributes.h"
 #include "mlir/IR/Builders.h"
@@ -868,6 +869,84 @@ absl::StatusOr<DynamicMlirOpResults> ToResultVector(
 absl::StatusOr<mlir::stablehlo::Dimensions> InferBroadcastDimensions(
     absl::Span<const mlir::stablehlo::DimensionInfo> lhs_dims,
     absl::Span<const mlir::stablehlo::DimensionInfo> rhs_dims);
+
+// Describes how a trailing dimension of a batched matrix op's output relates to
+// the input matrix's row (`M`, dim `rank - 2`) and column (`N`, dim `rank - 1`)
+// dimensions.
+enum class MatrixDimKind {
+  // Static dimension unchanged from `static_builder`'s output.
+  kStatic,
+  // Matches the input's row dimension `M` (`rank - 2`).
+  kRows,
+  // Matches the input's column dimension `N` (`rank - 1`).
+  kCols,
+  // Matches `min(M, N)`.
+  kMinRowsCols,
+};
+
+// Controls whether a batched matrix op's output inherits the input's leading
+// batch dimensions.
+enum class MatrixBatchMode {
+  // Prepends the input's batch dimensions (`0..rank-3`) before `trailing_dims`.
+  kInheritInputBatch,
+  // Omits input batch dimensions, e.g. for fixed-shape outputs such as
+  // `mode == "r"`'s `{0}` `Q` tensor.
+  kNoBatchDims,
+};
+
+// Describes the output shape structure of a batched matrix op passed to
+// `RunBatchedMatrixOpAtStaticBounds`. The output rank is
+// `(batch_mode == kInheritInputBatch ? input_batch_rank : 0) +
+// trailing_dims.size()`, with each trailing dimension restored according to
+// its `MatrixDimKind`.
+struct MatrixOutputSpec {
+  llvm::SmallVector<MatrixDimKind, 2> trailing_dims;
+  MatrixBatchMode batch_mode = MatrixBatchMode::kInheritInputBatch;
+};
+
+// Runs `static_builder` on `input` (of shape `(B..., M, N)`) made static at its
+// upper bounds with out-of-bounds elements zeroed, then restores bounded
+// dynamic batch and matrix dimension sizes on each output according to
+// `output_specs`. If `input` already has a static shape, calls `static_builder`
+// directly.
+absl::StatusOr<DynamicMlirOpResults> RunBatchedMatrixOpAtStaticBounds(
+    mlir::MlirOp input, absl::Span<const MatrixOutputSpec> output_specs,
+    NAryMlirOpBuilder<1, kDynamicSize> static_builder);
+
+template <int kNumOutputs>
+absl::StatusOr<MlirOpResults<kNumOutputs>> RunBatchedMatrixOpAtStaticBounds(
+    mlir::MlirOp input,
+    const std::array<MatrixOutputSpec, kNumOutputs>& output_specs,
+    NAryMlirOpBuilder<1, kNumOutputs> static_builder) {
+  TT_ASSIGN_OR_RETURN(
+      DynamicMlirOpResults dyn_results,
+      RunBatchedMatrixOpAtStaticBounds(
+          input, output_specs,
+          [static_builder =
+               std::move(static_builder)](mlir::MlirOp static_input)
+              -> absl::StatusOr<DynamicMlirOpResults> {
+            TT_ASSIGN_OR_RETURN(MlirOpResults<kNumOutputs> results,
+                                static_builder(static_input));
+            if constexpr (kNumOutputs == 1) {
+              return DynamicMlirOpResults{results};
+            } else {
+              return DynamicMlirOpResults(results.begin(), results.end());
+            }
+          }));
+  ABSL_CHECK_EQ(  // CRASH_OK=internal invariant.
+      static_cast<int64_t>(dyn_results.size()), kNumOutputs)
+      << "Expected " << kNumOutputs << " outputs, got " << dyn_results.size()
+      << ". This is a TorchTPU bug.";
+  if constexpr (kNumOutputs == 1) {
+    return dyn_results[0];
+  } else {
+    std::array<mlir::MlirOp, kNumOutputs> out;
+    for (int i = 0; i < kNumOutputs; ++i) {
+      out[i] = dyn_results[i];
+    }
+    return out;
+  }
+}
 
 // Builds a module name from the current Python stack frame.
 // In most cases this frame is the one that triggered a materialization.

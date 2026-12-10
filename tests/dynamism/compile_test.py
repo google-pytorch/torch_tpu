@@ -2449,6 +2449,54 @@ class DynamicLinalgTest(seed_test_utils.RepeatableTest):
       # Both shapes run the same bounded compilation without recompiling.
       mock_dc.assert_called_once()
 
+  @parameterized.named_parameters(
+      ("complete", "complete"),
+      ("reduced", "reduced"),
+      ("r", "r"),
+  )
+  def test_linalg_qr_batched_dynamic(self, mode: str):
+    def fn(a):
+      return torch.linalg.qr(a, mode=mode)
+
+    with mock.patch.object(
+        _backend.dynamic_compiler,
+        "DynamicCompiler",
+        wraps=_backend.dynamic_compiler.DynamicCompiler,
+    ) as mock_dc:
+      compiled = torch.compile(fn, backend="tpu")
+
+      for shape in ((3, 5, 3), (5, 3, 5)):
+        a_cpu = torch.randn(*shape, dtype=torch.float32)
+        a_tpu = a_cpu.to(self.device)
+        torch._dynamo.mark_dynamic(a_tpu, 0, min=2, max=8)
+        torch._dynamo.mark_dynamic(a_tpu, 1, min=2, max=10)
+        torch._dynamo.mark_dynamic(a_tpu, 2, min=2, max=10)
+
+        q_tpu, r_tpu = compiled(a_tpu)
+        q_ref, r_ref = fn(a_cpu)
+        self.assertEqual(q_tpu.shape, q_ref.shape)
+        self.assertEqual(r_tpu.shape, r_ref.shape)
+
+        r_out = r_tpu.cpu()
+        utils.assert_close(
+            torch.tril(r_out, diagonal=-1),
+            torch.zeros_like(r_out),
+            rtol=1e-4,
+            atol=1e-4,
+        )
+        if mode == "r":
+          self.assertEqual(tuple(q_tpu.shape), (0,))
+          utils.assert_close(r_out.abs(), r_ref.abs(), rtol=1e-4, atol=1e-4)
+        else:
+          q_out = q_tpu.cpu()
+          k = q_out.shape[-1]
+          eye = torch.eye(k, dtype=q_out.dtype).expand(*q_out.shape[:-2], k, k)
+          utils.assert_close(q_out.mT @ q_out, eye, rtol=1e-4, atol=1e-4)
+          utils.assert_close(q_out @ r_out, a_cpu, rtol=1e-4, atol=1e-4)
+
+      # Both tall and wide shapes reuse a single bounded compilation.
+      mock_dc.assert_called_once()
+
 
 class DynamicCdistTest(seed_test_utils.RepeatableTest):
 

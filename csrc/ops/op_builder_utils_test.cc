@@ -3713,5 +3713,429 @@ TEST(ClampToTargetBoundsTest, ReturnsOperandUnchangedWhenWithinTargetBounds) {
   ASSERT_TRUE(mlir::succeeded(mlir::verify(module.get())));
 }
 
+TEST(RunBatchedMatrixOpAtStaticBounds, KeepsSingleColumnMinRowsColsStatic) {
+  OpBuilderUtilsBuilder op_builder_utils_builder;
+  mlir::ModuleBuilder& mb = op_builder_utils_builder.get();
+  mlir::func::FunctionBuilder fb(mb, "main");
+  // M is bounded (<= 8), N is static 1, so min(M, N) is statically 1.
+  mlir::MlirOp input = MakeBoundedArg(fb, {6, 8, 1}, {0, 1});
+
+  const std::array<MatrixOutputSpec, 2> specs = {
+      MatrixOutputSpec{
+          .trailing_dims = {MatrixDimKind::kRows, MatrixDimKind::kMinRowsCols}},
+      MatrixOutputSpec{.trailing_dims = {MatrixDimKind::kMinRowsCols}},
+  };
+  TT_ASSERT_OK_AND_ASSIGN(
+      auto qr_outs,
+      RunBatchedMatrixOpAtStaticBounds<2>(
+          input, specs,
+          [](mlir::MlirOp static_in) -> absl::StatusOr<MlirOpResults<2>> {
+            EXPECT_TRUE(GetTensorTypeOrDie(static_in).hasStaticShape());
+            mlir::MlirOp s = mlir::stablehlo::Reshape(
+                mlir::stablehlo::Slice(static_in, {0, 0, 0}, {6, 1, 1},
+                                       {1, 1, 1}),
+                {6, 1});
+            return MlirOpResults<2>{static_in, s};
+          }));
+  auto [q_out, s_out] = qr_outs;
+  mlir::func::Return(fb, {q_out, s_out});
+  mlir::OwningOpRef<mlir::ModuleOp> module = mb.build();
+  ASSERT_TRUE(mlir::succeeded(mlir::verify(module.get())))
+      << DebugString(module.get());
+
+  const mlir::stablehlo::Dimensions q_dims = GetDimensions(q_out);
+  ASSERT_EQ(q_dims.size(), 3);
+  EXPECT_TRUE(q_dims[0].boundOp.has_value());
+  EXPECT_TRUE(q_dims[1].boundOp.has_value());
+  EXPECT_EQ(q_dims[2].size, 1);
+  EXPECT_FALSE(q_dims[2].boundOp.has_value());
+
+  const mlir::stablehlo::Dimensions s_dims = GetDimensions(s_out);
+  ASSERT_EQ(s_dims.size(), 2);
+  EXPECT_TRUE(s_dims[0].boundOp.has_value());
+  EXPECT_EQ(s_dims[1].size, 1);
+  EXPECT_FALSE(s_dims[1].boundOp.has_value());
+}
+
+TEST(RunBatchedMatrixOpAtStaticBounds, RestoresBoundedMinRowsColsViaMin) {
+  OpBuilderUtilsBuilder op_builder_utils_builder;
+  mlir::ModuleBuilder& mb = op_builder_utils_builder.get();
+  mlir::func::FunctionBuilder fb(mb, "main");
+  mlir::MlirOp input = MakeBoundedArg(fb, {6, 8, 4}, {0, 1, 2});
+
+  const std::array<MatrixOutputSpec, 2> specs = {
+      MatrixOutputSpec{
+          .trailing_dims = {MatrixDimKind::kRows, MatrixDimKind::kMinRowsCols}},
+      MatrixOutputSpec{.trailing_dims = {MatrixDimKind::kMinRowsCols}},
+  };
+  TT_ASSERT_OK_AND_ASSIGN(
+      auto qr_outs,
+      RunBatchedMatrixOpAtStaticBounds<2>(
+          input, specs,
+          [](mlir::MlirOp static_in) -> absl::StatusOr<MlirOpResults<2>> {
+            EXPECT_TRUE(GetTensorTypeOrDie(static_in).hasStaticShape());
+            mlir::MlirOp q = mlir::stablehlo::Slice(static_in, {0, 0, 0},
+                                                    {6, 8, 4}, {1, 1, 1});
+            mlir::MlirOp s = mlir::stablehlo::Reshape(
+                mlir::stablehlo::Slice(static_in, {0, 0, 0}, {6, 4, 1},
+                                       {1, 1, 1}),
+                {6, 4});
+            return MlirOpResults<2>{q, s};
+          }));
+  auto [q_out, s_out] = qr_outs;
+  mlir::func::Return(fb, {q_out, s_out});
+  mlir::OwningOpRef<mlir::ModuleOp> module = mb.build();
+  ASSERT_TRUE(mlir::succeeded(mlir::verify(module.get())))
+      << DebugString(module.get());
+
+  int num_mins = 0;
+  module->walk([&](mlir::stablehlo::MinOp) { ++num_mins; });
+  EXPECT_GE(num_mins, 1);
+
+  const mlir::stablehlo::Dimensions q_dims = GetDimensions(q_out);
+  ASSERT_EQ(q_dims.size(), 3);
+  EXPECT_EQ(q_dims[0].size, 6);
+  EXPECT_TRUE(q_dims[0].boundOp.has_value());
+  EXPECT_EQ(q_dims[1].size, 8);
+  EXPECT_TRUE(q_dims[1].boundOp.has_value());
+  EXPECT_EQ(q_dims[2].size, 4);
+  EXPECT_TRUE(q_dims[2].boundOp.has_value());
+
+  const mlir::stablehlo::Dimensions s_dims = GetDimensions(s_out);
+  ASSERT_EQ(s_dims.size(), 2);
+  EXPECT_EQ(s_dims[0].size, 6);
+  EXPECT_TRUE(s_dims[0].boundOp.has_value());
+  EXPECT_EQ(s_dims[1].size, 4);
+  EXPECT_TRUE(s_dims[1].boundOp.has_value());
+}
+
+TEST(RunBatchedMatrixOpAtStaticBounds, SkipsMinWhenUnusedOrRedundant) {
+  // Case 1: No output spec uses kMinRowsCols -> no MinOp emitted.
+  {
+    OpBuilderUtilsBuilder op_builder_utils_builder;
+    mlir::ModuleBuilder& mb = op_builder_utils_builder.get();
+    mlir::func::FunctionBuilder fb(mb, "main");
+    mlir::MlirOp input = MakeBoundedArg(fb, {6, 8, 4}, {0, 1, 2});
+    const std::array<MatrixOutputSpec, 1> specs = {
+        MatrixOutputSpec{
+            .trailing_dims = {MatrixDimKind::kRows, MatrixDimKind::kCols}},
+    };
+    TT_ASSERT_OK_AND_ASSIGN(
+        mlir::MlirOp out,
+        RunBatchedMatrixOpAtStaticBounds<1>(
+            input, specs,
+            [](mlir::MlirOp static_in) -> absl::StatusOr<mlir::MlirOp> {
+              return static_in;
+            }));
+    mlir::func::Return(fb, {out});
+    mlir::OwningOpRef<mlir::ModuleOp> module = mb.build();
+    ASSERT_TRUE(mlir::succeeded(mlir::verify(module.get())))
+        << DebugString(module.get());
+
+    int num_mins = 0;
+    module->walk([&](mlir::stablehlo::MinOp) { ++num_mins; });
+    EXPECT_EQ(num_mins, 0);
+  }
+
+  // Case 2: M is bounded (<= 4) and N is static 8 (m_bound <= n_bound), so
+  // min(M, N) == M without emitting a MinOp.
+  {
+    OpBuilderUtilsBuilder op_builder_utils_builder;
+    mlir::ModuleBuilder& mb = op_builder_utils_builder.get();
+    mlir::func::FunctionBuilder fb(mb, "main");
+    mlir::MlirOp input = MakeBoundedArg(fb, {6, 4, 8}, {0, 1});
+    const std::array<MatrixOutputSpec, 1> specs = {
+        MatrixOutputSpec{.trailing_dims = {MatrixDimKind::kMinRowsCols}},
+    };
+    TT_ASSERT_OK_AND_ASSIGN(
+        mlir::MlirOp out,
+        RunBatchedMatrixOpAtStaticBounds<1>(
+            input, specs,
+            [](mlir::MlirOp static_in) -> absl::StatusOr<mlir::MlirOp> {
+              return mlir::stablehlo::Reshape(
+                  mlir::stablehlo::Slice(static_in, {0, 0, 0}, {6, 4, 1},
+                                         {1, 1, 1}),
+                  {6, 4});
+            }));
+    mlir::func::Return(fb, {out});
+    mlir::OwningOpRef<mlir::ModuleOp> module = mb.build();
+    ASSERT_TRUE(mlir::succeeded(mlir::verify(module.get())))
+        << DebugString(module.get());
+
+    int num_mins = 0;
+    module->walk([&](mlir::stablehlo::MinOp) { ++num_mins; });
+    EXPECT_EQ(num_mins, 0);
+
+    const mlir::stablehlo::Dimensions dims = GetDimensions(out);
+    ASSERT_EQ(dims.size(), 2);
+    EXPECT_EQ(dims[0].size, 6);
+    EXPECT_TRUE(dims[0].boundOp.has_value());
+    EXPECT_EQ(dims[1].size, 4);
+    EXPECT_TRUE(dims[1].boundOp.has_value());
+  }
+
+  // Case 3: M is static 8 and N is bounded (<= 4) (n_bound <= m_bound), so
+  // min(M, N) == N without emitting a MinOp.
+  {
+    OpBuilderUtilsBuilder op_builder_utils_builder;
+    mlir::ModuleBuilder& mb = op_builder_utils_builder.get();
+    mlir::func::FunctionBuilder fb(mb, "main");
+    mlir::MlirOp input = MakeBoundedArg(fb, {6, 8, 4}, {0, 2});
+    const std::array<MatrixOutputSpec, 1> specs = {
+        MatrixOutputSpec{.trailing_dims = {MatrixDimKind::kMinRowsCols}},
+    };
+    TT_ASSERT_OK_AND_ASSIGN(
+        mlir::MlirOp out,
+        RunBatchedMatrixOpAtStaticBounds<1>(
+            input, specs,
+            [](mlir::MlirOp static_in) -> absl::StatusOr<mlir::MlirOp> {
+              return mlir::stablehlo::Reshape(
+                  mlir::stablehlo::Slice(static_in, {0, 0, 0}, {6, 1, 4},
+                                         {1, 1, 1}),
+                  {6, 4});
+            }));
+    mlir::func::Return(fb, {out});
+    mlir::OwningOpRef<mlir::ModuleOp> module = mb.build();
+    ASSERT_TRUE(mlir::succeeded(mlir::verify(module.get())))
+        << DebugString(module.get());
+
+    int num_mins = 0;
+    module->walk([&](mlir::stablehlo::MinOp) { ++num_mins; });
+    EXPECT_EQ(num_mins, 0);
+
+    const mlir::stablehlo::Dimensions dims = GetDimensions(out);
+    ASSERT_EQ(dims.size(), 2);
+    EXPECT_EQ(dims[0].size, 6);
+    EXPECT_TRUE(dims[0].boundOp.has_value());
+    EXPECT_EQ(dims[1].size, 4);
+    EXPECT_TRUE(dims[1].boundOp.has_value());
+  }
+}
+
+TEST(RunBatchedMatrixOpAtStaticBounds,
+     RestoresBoundedMinRowsColsWhenOneMatrixDimIsStatic) {
+  // Case 1: M is bounded (<= 8) and N is static 4 -> emits MinOp with constant
+  // N bound and restores bound 4 on kMinRowsCols.
+  {
+    OpBuilderUtilsBuilder op_builder_utils_builder;
+    mlir::ModuleBuilder& mb = op_builder_utils_builder.get();
+    mlir::func::FunctionBuilder fb(mb, "main");
+    mlir::MlirOp input = MakeBoundedArg(fb, {6, 8, 4}, {0, 1});
+    const std::array<MatrixOutputSpec, 1> specs = {
+        MatrixOutputSpec{.trailing_dims = {MatrixDimKind::kMinRowsCols}},
+    };
+    TT_ASSERT_OK_AND_ASSIGN(
+        mlir::MlirOp out,
+        RunBatchedMatrixOpAtStaticBounds<1>(
+            input, specs,
+            [](mlir::MlirOp static_in) -> absl::StatusOr<mlir::MlirOp> {
+              return mlir::stablehlo::Reshape(
+                  mlir::stablehlo::Slice(static_in, {0, 0, 0}, {6, 4, 1},
+                                         {1, 1, 1}),
+                  {6, 4});
+            }));
+    mlir::func::Return(fb, {out});
+    mlir::OwningOpRef<mlir::ModuleOp> module = mb.build();
+    ASSERT_TRUE(mlir::succeeded(mlir::verify(module.get())))
+        << DebugString(module.get());
+
+    int num_mins = 0;
+    module->walk([&](mlir::stablehlo::MinOp) { ++num_mins; });
+    EXPECT_EQ(num_mins, 1);
+
+    const mlir::stablehlo::Dimensions dims = GetDimensions(out);
+    ASSERT_EQ(dims.size(), 2);
+    EXPECT_EQ(dims[0].size, 6);
+    EXPECT_TRUE(dims[0].boundOp.has_value());
+    EXPECT_EQ(dims[1].size, 4);
+    EXPECT_TRUE(dims[1].boundOp.has_value());
+  }
+
+  // Case 2: M is static 4 and N is bounded (<= 8) -> emits MinOp with constant
+  // M bound and restores bound 4 on kMinRowsCols.
+  {
+    OpBuilderUtilsBuilder op_builder_utils_builder;
+    mlir::ModuleBuilder& mb = op_builder_utils_builder.get();
+    mlir::func::FunctionBuilder fb(mb, "main");
+    mlir::MlirOp input = MakeBoundedArg(fb, {6, 4, 8}, {0, 2});
+    const std::array<MatrixOutputSpec, 1> specs = {
+        MatrixOutputSpec{.trailing_dims = {MatrixDimKind::kMinRowsCols}},
+    };
+    TT_ASSERT_OK_AND_ASSIGN(
+        mlir::MlirOp out,
+        RunBatchedMatrixOpAtStaticBounds<1>(
+            input, specs,
+            [](mlir::MlirOp static_in) -> absl::StatusOr<mlir::MlirOp> {
+              return mlir::stablehlo::Reshape(
+                  mlir::stablehlo::Slice(static_in, {0, 0, 0}, {6, 4, 1},
+                                         {1, 1, 1}),
+                  {6, 4});
+            }));
+    mlir::func::Return(fb, {out});
+    mlir::OwningOpRef<mlir::ModuleOp> module = mb.build();
+    ASSERT_TRUE(mlir::succeeded(mlir::verify(module.get())))
+        << DebugString(module.get());
+
+    int num_mins = 0;
+    module->walk([&](mlir::stablehlo::MinOp) { ++num_mins; });
+    EXPECT_EQ(num_mins, 1);
+
+    const mlir::stablehlo::Dimensions dims = GetDimensions(out);
+    ASSERT_EQ(dims.size(), 2);
+    EXPECT_EQ(dims[0].size, 6);
+    EXPECT_TRUE(dims[0].boundOp.has_value());
+    EXPECT_EQ(dims[1].size, 4);
+    EXPECT_TRUE(dims[1].boundOp.has_value());
+  }
+}
+
+TEST(RunBatchedMatrixOpAtStaticBounds, ZeroesInputPastRuntimeSizes) {
+  OpBuilderUtilsBuilder op_builder_utils_builder;
+  mlir::ModuleBuilder& mb = op_builder_utils_builder.get();
+  mlir::func::FunctionBuilder fb(mb, "main");
+  mlir::MlirOp input = MakeBoundedArg(fb, {6, 8, 4}, {1, 2});
+
+  const std::array<MatrixOutputSpec, 1> specs = {
+      MatrixOutputSpec{
+          .trailing_dims = {MatrixDimKind::kRows, MatrixDimKind::kCols}},
+  };
+  std::optional<mlir::MlirOp> builder_input;
+  TT_ASSERT_OK_AND_ASSIGN(mlir::MlirOp out,
+                          RunBatchedMatrixOpAtStaticBounds<1>(
+                              input, specs,
+                              [&builder_input](mlir::MlirOp static_in)
+                                  -> absl::StatusOr<mlir::MlirOp> {
+                                builder_input = static_in;
+                                return static_in;
+                              }));
+  mlir::func::Return(fb, {out});
+  mlir::OwningOpRef<mlir::ModuleOp> module = mb.build();
+  ASSERT_TRUE(mlir::succeeded(mlir::verify(module.get())))
+      << DebugString(module.get());
+
+  // `static_builder` must see the static input with elements past the runtime
+  // sizes replaced by zero, i.e. `select(in_bounds, static_input, zeros)`.
+  ASSERT_TRUE(builder_input.has_value());
+  EXPECT_TRUE(GetTensorTypeOrDie(*builder_input).hasStaticShape());
+  auto select =
+      builder_input->getValue().getDefiningOp<mlir::stablehlo::SelectOp>();
+  ASSERT_TRUE(select) << DebugString(module.get());
+  EXPECT_TRUE(
+      select.getOnTrue().getDefiningOp<mlir::stablehlo::SetDimensionSizeOp>())
+      << DebugString(module.get());
+  int num_compares = 0;
+  module->walk([&](mlir::stablehlo::CompareOp) { ++num_compares; });
+  EXPECT_EQ(num_compares, 2);
+}
+
+TEST(RunBatchedMatrixOpAtStaticBounds, RunsStaticInputDirectly) {
+  OpBuilderUtilsBuilder op_builder_utils_builder;
+  mlir::ModuleBuilder& mb = op_builder_utils_builder.get();
+  mlir::func::FunctionBuilder fb(mb, "main");
+  mlir::MlirOp input = MakeBoundedArg(fb, {3, 5, 4}, {});
+
+  const std::array<MatrixOutputSpec, 2> specs = {
+      MatrixOutputSpec{.trailing_dims = {MatrixDimKind::kStatic},
+                       .batch_mode = MatrixBatchMode::kNoBatchDims},
+      MatrixOutputSpec{
+          .trailing_dims = {MatrixDimKind::kMinRowsCols, MatrixDimKind::kCols}},
+  };
+  TT_ASSERT_OK_AND_ASSIGN(
+      auto outs,
+      RunBatchedMatrixOpAtStaticBounds<2>(
+          input, specs,
+          [](mlir::MlirOp static_in) -> absl::StatusOr<MlirOpResults<2>> {
+            EXPECT_TRUE(GetTensorTypeOrDie(static_in).hasStaticShape());
+            mlir::MlirOp empty_q = MakeConstant(
+                static_in.getBuilder(), 0.0f,
+                static_in.getBuilder().getOpBuilder().getF32Type(), {0});
+            mlir::MlirOp r = mlir::stablehlo::Slice(static_in, {0, 0, 0},
+                                                    {3, 4, 4}, {1, 1, 1});
+            return MlirOpResults<2>{empty_q, r};
+          }));
+  auto [q_out, r_out] = outs;
+  mlir::func::Return(fb, {q_out, r_out});
+  mlir::OwningOpRef<mlir::ModuleOp> module = mb.build();
+  ASSERT_TRUE(mlir::succeeded(mlir::verify(module.get())))
+      << DebugString(module.get());
+
+  int num_set_dim_sizes = 0;
+  module->walk(
+      [&](mlir::stablehlo::SetDimensionSizeOp) { ++num_set_dim_sizes; });
+  EXPECT_EQ(num_set_dim_sizes, 0);
+  EXPECT_TRUE(GetTensorTypeOrDie(q_out).hasStaticShape());
+  EXPECT_TRUE(GetTensorTypeOrDie(r_out).hasStaticShape());
+}
+
+TEST(RunBatchedMatrixOpAtStaticBounds, RestoresNoBatchStaticAndColsSpecs) {
+  OpBuilderUtilsBuilder op_builder_utils_builder;
+  mlir::ModuleBuilder& mb = op_builder_utils_builder.get();
+  mlir::func::FunctionBuilder fb(mb, "main");
+  mlir::MlirOp input = MakeBoundedArg(fb, {6, 8, 4}, {0, 1, 2});
+
+  const std::array<MatrixOutputSpec, 2> specs = {
+      MatrixOutputSpec{.trailing_dims = {MatrixDimKind::kStatic},
+                       .batch_mode = MatrixBatchMode::kNoBatchDims},
+      MatrixOutputSpec{
+          .trailing_dims = {MatrixDimKind::kMinRowsCols, MatrixDimKind::kCols}},
+  };
+  TT_ASSERT_OK_AND_ASSIGN(
+      auto outs,
+      RunBatchedMatrixOpAtStaticBounds<2>(
+          input, specs,
+          [](mlir::MlirOp static_in) -> absl::StatusOr<MlirOpResults<2>> {
+            mlir::MlirOp empty_q = MakeConstant(
+                static_in.getBuilder(), 0.0f,
+                static_in.getBuilder().getOpBuilder().getF32Type(), {0});
+            mlir::MlirOp r = mlir::stablehlo::Slice(static_in, {0, 0, 0},
+                                                    {6, 4, 4}, {1, 1, 1});
+            return MlirOpResults<2>{empty_q, r};
+          }));
+  auto [q_out, r_out] = outs;
+  mlir::func::Return(fb, {q_out, r_out});
+  mlir::OwningOpRef<mlir::ModuleOp> module = mb.build();
+  ASSERT_TRUE(mlir::succeeded(mlir::verify(module.get())))
+      << DebugString(module.get());
+
+  const mlir::stablehlo::Dimensions q_dims = GetDimensions(q_out);
+  ASSERT_EQ(q_dims.size(), 1);
+  EXPECT_EQ(q_dims[0].size, 0);
+  EXPECT_FALSE(q_dims[0].boundOp.has_value());
+
+  const mlir::stablehlo::Dimensions r_dims = GetDimensions(r_out);
+  ASSERT_EQ(r_dims.size(), 3);
+  EXPECT_EQ(r_dims[0].size, 6);
+  EXPECT_TRUE(r_dims[0].boundOp.has_value());
+  EXPECT_EQ(r_dims[1].size, 4);
+  EXPECT_TRUE(r_dims[1].boundOp.has_value());
+  EXPECT_EQ(r_dims[2].size, 4);
+  EXPECT_TRUE(r_dims[2].boundOp.has_value());
+}
+
+TEST(RunBatchedMatrixOpAtStaticBounds, RejectsBoundedDimAboveInt32Max) {
+  OpBuilderUtilsBuilder op_builder_utils_builder;
+  mlir::ModuleBuilder& mb = op_builder_utils_builder.get();
+  mlir::func::FunctionBuilder fb(mb, "main");
+  mlir::MlirOp input =
+      MakeBoundedArg(fb, {4, int64_t{1} << 31}, /*bound_dims=*/{1});
+
+  const std::array<MatrixOutputSpec, 1> specs = {
+      MatrixOutputSpec{
+          .trailing_dims = {MatrixDimKind::kRows, MatrixDimKind::kCols}},
+  };
+  bool builder_called = false;
+  EXPECT_THAT(
+      RunBatchedMatrixOpAtStaticBounds<1>(
+          input, specs,
+          [&](mlir::MlirOp static_in) -> absl::StatusOr<MlirOpResults<1>> {
+            builder_called = true;
+            return MlirOpResults<1>{static_in};
+          }),
+      StatusIs(error::kInvalidArgument,
+               HasSubstr("bounded dynamic dimension 1 upper bound 2147483648 "
+                         "exceeds int32 maximum")));
+  EXPECT_FALSE(builder_called);
+}
+
 }  // namespace
 }  // namespace torch_tpu

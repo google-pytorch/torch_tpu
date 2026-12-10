@@ -567,7 +567,6 @@ DYNAMISM_DENY_LISTS: DenyList = {
     "the lowering broadcasts a bounded input to a static shape": {
         # These abort the test process with a CHECK failure in
         # BroadcastIfNeeded (op_builder_utils.cc).
-        "linalg.qr": {EAGER, COMPILE},
         "linalg.svd": {EAGER, COMPILE},
         "linalg.svdvals": ALL_MODES,
         "masked_scatter": {EAGER},

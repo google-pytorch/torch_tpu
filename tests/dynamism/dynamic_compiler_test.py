@@ -27,7 +27,10 @@ from absl.testing import absltest
 from absl.testing import parameterized
 import torch
 from torch._dynamo.backends import common as dynamo_common
+from torch._subclasses import fake_tensor
+from torch.fx.experimental import symbolic_shapes
 from torch_tpu._internal.compile import compiler
+from torch_tpu._internal.compile import meta_registration_overrides
 from torch_tpu._internal.compile.dynamic import dynamic_compiler
 from torch_tpu._internal.compile.dynamic import dynamic_executable
 from torch_tpu._internal.compile.dynamic import sym_bounds_manager
@@ -699,6 +702,131 @@ class DynamicCompilerTest(seed_test_utils.RepeatableTest):
         lambda t: t[:2] + 1
     )(x)
     self.assertTrue(seen["checked"])
+
+  def _make_symbolic_qr_input(
+      self, shape_env: symbolic_shapes.ShapeEnv
+  ) -> tuple[torch.Tensor, torch.SymInt, torch.SymInt, torch.SymInt]:
+    s_b, s_m, s_n = (
+        shape_env.create_symintnode(
+            shape_env.create_symbol(
+                val, source=torch._dynamo.source.LocalSource(name)
+            ),
+            hint=val,
+        )
+        for name, val in (("s_b", 3), ("s_m", 5), ("s_n", 3))
+    )
+    a = torch.empty((s_b, s_m, s_n), dtype=torch.float32, device="meta")
+    return a, s_b, s_m, s_n
+
+  def test_linalg_qr_meta_preserves_symbolic_min(self):
+    shape_env = symbolic_shapes.ShapeEnv(duck_shape=False)
+    with fake_tensor.FakeTensorMode(shape_env=shape_env):
+      a, s_b, s_m, s_n = self._make_symbolic_qr_input(shape_env)
+      # pylint: disable=protected-access
+      meta_fn = meta_registration_overrides._linalg_qr_meta
+      converted_fn = torch._decomp._convert_out_params(meta_fn)
+      # pylint: enable=protected-access
+
+      q_reduced, r_reduced = meta_fn(a, mode="reduced")
+      self.assertEqual(q_reduced.shape, (s_b, s_m, torch.sym_min(s_m, s_n)))
+      self.assertEqual(r_reduced.shape, (s_b, torch.sym_min(s_m, s_n), s_n))
+
+      q_complete, r_complete = meta_fn(a, mode="complete")
+      self.assertEqual(q_complete.shape, (s_b, s_m, s_m))
+      self.assertEqual(r_complete.shape, (s_b, s_m, s_n))
+
+      q_r, r_r = meta_fn(a, mode="r")
+      self.assertEqual(q_r.shape, (0,))
+      self.assertEqual(r_r.shape, (s_b, torch.sym_min(s_m, s_n), s_n))
+
+      out_q = torch.empty((0,), dtype=torch.float32, device="meta")
+      out_r = torch.empty((0,), dtype=torch.float32, device="meta")
+      ret_q, ret_r = converted_fn(a, mode="reduced", Q=out_q, R=out_r)
+      self.assertIs(ret_q, out_q)
+      self.assertIs(ret_r, out_r)
+      self.assertEqual(out_q.shape, (s_b, s_m, torch.sym_min(s_m, s_n)))
+      self.assertEqual(out_r.shape, (s_b, torch.sym_min(s_m, s_n), s_n))
+
+    self.assertEmpty(shape_env.guards)
+
+  def test_patch_linalg_qr_meta_only_patches_builtin_min(self):
+    def fake_builtin_min_meta(tensor_a):
+      return min(tensor_a.shape[-2], tensor_a.shape[-1])
+
+    def fake_sym_min_meta(tensor_a):
+      return torch.sym_min(tensor_a.shape[-2], tensor_a.shape[-1])
+
+    # pylint: disable=protected-access
+    meta_key = torch._C.DispatchKey.Meta
+    qr_ops = (torch.ops.aten.linalg_qr.default, torch.ops.aten.linalg_qr.out)
+    orig_meta_table = {
+        op: (op in torch._decomp.meta_table, torch._decomp.meta_table.get(op))
+        for op in qr_ops
+    }
+    orig_py_kernels = {op: op.py_kernels.get(meta_key) for op in qr_ops}
+    temp_lib = torch.library.Library("aten", "IMPL", "Meta")
+    try:
+      with mock.patch.object(
+          meta_registration_overrides._meta_registrations,
+          "linalg_qr_meta",
+          fake_sym_min_meta,
+      ):
+        meta_registration_overrides._patch_linalg_qr_meta(temp_lib)
+      for op in qr_ops:
+        was_present, orig_entry = orig_meta_table[op]
+        self.assertEqual(op in torch._decomp.meta_table, was_present)
+        if was_present:
+          self.assertIs(torch._decomp.meta_table[op], orig_entry)
+        self.assertIs(op.py_kernels.get(meta_key), orig_py_kernels[op])
+
+      with mock.patch.object(
+          meta_registration_overrides._meta_registrations,
+          "linalg_qr_meta",
+          fake_builtin_min_meta,
+      ):
+        meta_registration_overrides._patch_linalg_qr_meta(temp_lib)
+
+      for op in qr_ops:
+        self.assertIs(
+            getattr(torch._decomp.meta_table[op], "__wrapped__", None),
+            meta_registration_overrides._linalg_qr_meta,
+        )
+        self.assertIs(
+            getattr(op.py_kernels.get(meta_key), "__wrapped__", None),
+            meta_registration_overrides._linalg_qr_meta,
+        )
+
+      shape_env = symbolic_shapes.ShapeEnv(duck_shape=False)
+      with fake_tensor.FakeTensorMode(shape_env=shape_env):
+        a, s_b, s_m, s_n = self._make_symbolic_qr_input(shape_env)
+        q_out, r_out = torch.ops.aten.linalg_qr(a, "reduced")
+        self.assertEqual(q_out.shape, (s_b, s_m, torch.sym_min(s_m, s_n)))
+        self.assertEqual(r_out.shape, (s_b, torch.sym_min(s_m, s_n), s_n))
+
+        buf_q = torch.empty((0,), dtype=torch.float32, device="meta")
+        buf_r = torch.empty((0,), dtype=torch.float32, device="meta")
+        torch.ops.aten.linalg_qr.out(a, "reduced", Q=buf_q, R=buf_r)
+        self.assertEqual(buf_q.shape, (s_b, s_m, torch.sym_min(s_m, s_n)))
+        self.assertEqual(buf_r.shape, (s_b, torch.sym_min(s_m, s_n), s_n))
+      self.assertEmpty(shape_env.guards)
+    finally:
+      del temp_lib
+      for op in qr_ops:
+        was_present, orig_entry = orig_meta_table[op]
+        if was_present:
+          torch._decomp.meta_table[op] = orig_entry
+        else:
+          torch._decomp.meta_table.pop(op, None)
+        if orig_py_kernels[op] is None:
+          op.py_kernels.pop(meta_key, None)
+        else:
+          op.py_kernels[meta_key] = orig_py_kernels[op]
+        if hasattr(torch._C, "_fake_dispatch_register_meta") and was_present:
+          schema = op._schema
+          torch._C._fake_dispatch_register_meta(
+              schema.name, schema.overload_name
+          )
+    # pylint: enable=protected-access
 
 
 if __name__ == "__main__":

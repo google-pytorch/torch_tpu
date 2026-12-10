@@ -1540,6 +1540,156 @@ absl::StatusOr<DynamicMlirOpResults> ToResultVector(
   return DynamicMlirOpResults{results_value};
 }
 
+namespace {
+
+bool HasMinRowsColsSpec(const absl::Span<const MatrixOutputSpec> output_specs) {
+  return absl::c_any_of(output_specs, [](const MatrixOutputSpec& spec) {
+    return absl::c_linear_search(spec.trailing_dims,
+                                 MatrixDimKind::kMinRowsCols);
+  });
+}
+
+std::optional<mlir::MlirOp> BuildMinRowsColsRuntimeSize(
+    mlir::MlirBuilder& builder, const int64_t m_bound, const int64_t n_bound,
+    const std::optional<mlir::MlirOp>& m_runtime,
+    const std::optional<mlir::MlirOp>& n_runtime) {
+  // Bounded dims always have lower bound >= 2 (DeviceBufferList::MarkDynamic).
+  // If min(m_bound, n_bound) < 2, the smaller dim is statically 0 or 1 so
+  // min(M, N) is constant; keeping it static also avoids marking a size-1 dim
+  // dynamic, which would fail PropagateBoundedDynamism.
+  if ((!m_runtime.has_value() && !n_runtime.has_value()) ||
+      std::min(m_bound, n_bound) < 2) {
+    return std::nullopt;
+  }
+  if (!n_runtime.has_value() && m_bound <= n_bound) {
+    return m_runtime;
+  }
+  if (!m_runtime.has_value() && n_bound <= m_bound) {
+    return n_runtime;
+  }
+  mlir::MlirOp m_op =
+      m_runtime.has_value()
+          ? *m_runtime
+          : MakeScalarConstant(builder, m_bound, mlir::ElementType::I32);
+  mlir::MlirOp n_op =
+      n_runtime.has_value()
+          ? *n_runtime
+          : MakeScalarConstant(builder, n_bound, mlir::ElementType::I32);
+  return stablehlo::Min(m_op, n_op);
+}
+
+int64_t ExpectedBatchedMatrixOutputRank(const MatrixOutputSpec& spec,
+                                        const int64_t batch_rank) {
+  const int64_t expected_batch_rank =
+      spec.batch_mode == MatrixBatchMode::kInheritInputBatch ? batch_rank : 0;
+  return expected_batch_rank + static_cast<int64_t>(spec.trailing_dims.size());
+}
+
+void CheckBatchedMatrixOutputRank(mlir::MlirOp output,
+                                  const size_t output_index,
+                                  const MatrixOutputSpec& spec,
+                                  const int64_t batch_rank) {
+  ABSL_CHECK_EQ(  // CRASH_OK=internal invariant.
+      GetTensorTypeOrDie(output).getRank(),
+      ExpectedBatchedMatrixOutputRank(spec, batch_rank))
+      << "Output " << output_index << " rank mismatch. This is a TorchTPU bug.";
+}
+
+mlir::MlirOp RestoreBatchedMatrixOutput(
+    mlir::MlirOp output, const size_t output_index,
+    const MatrixOutputSpec& spec, const int64_t batch_rank,
+    const absl::Span<const std::optional<mlir::MlirOp>> input_runtime_sizes,
+    const std::optional<mlir::MlirOp>& m_runtime,
+    const std::optional<mlir::MlirOp>& n_runtime,
+    const std::optional<mlir::MlirOp>& min_mn_runtime) {
+  CheckBatchedMatrixOutputRank(output, output_index, spec, batch_rank);
+  const int64_t expected_batch_rank =
+      spec.batch_mode == MatrixBatchMode::kInheritInputBatch ? batch_rank : 0;
+  const int64_t out_rank = ExpectedBatchedMatrixOutputRank(spec, batch_rank);
+
+  std::vector<std::optional<mlir::MlirOp>> out_runtime_sizes(out_rank);
+  for (int64_t d = 0; d < expected_batch_rank; ++d) {
+    out_runtime_sizes[d] = input_runtime_sizes[d];
+  }
+  for (int64_t t = 0; t < static_cast<int64_t>(spec.trailing_dims.size());
+       ++t) {
+    const int64_t out_dim = expected_batch_rank + t;
+    switch (spec.trailing_dims[t]) {
+      case MatrixDimKind::kStatic:
+        break;
+      case MatrixDimKind::kRows:
+        out_runtime_sizes[out_dim] = m_runtime;
+        break;
+      case MatrixDimKind::kCols:
+        out_runtime_sizes[out_dim] = n_runtime;
+        break;
+      case MatrixDimKind::kMinRowsCols:
+        out_runtime_sizes[out_dim] = min_mn_runtime;
+        break;
+    }
+  }
+  return RestoreDynamicDimSizes(output, out_runtime_sizes);
+}
+
+}  // namespace
+
+absl::StatusOr<DynamicMlirOpResults> RunBatchedMatrixOpAtStaticBounds(
+    mlir::MlirOp input, const absl::Span<const MatrixOutputSpec> output_specs,
+    NAryMlirOpBuilder<1, kDynamicSize> static_builder) {
+  const mlir::RankedTensorType input_type = GetTensorTypeOrDie(input);
+  const int64_t input_rank = input_type.getRank();
+  ABSL_CHECK_GE(input_rank, 2)  // CRASH_OK=internal invariant.
+      << "Expected batched matrix input rank >= 2, got " << input_rank
+      << ". This is a TorchTPU bug.";
+
+  const int64_t batch_rank = input_rank - 2;
+  if (input_type.hasStaticShape()) {
+    TT_ASSIGN_OR_RETURN(DynamicMlirOpResults results,
+                        std::move(static_builder)(input));
+    ABSL_CHECK_EQ(  // CRASH_OK=internal invariant.
+        results.size(), output_specs.size())
+        << "Expected " << output_specs.size() << " outputs, got "
+        << results.size() << ". This is a TorchTPU bug.";
+    for (size_t i = 0; i < results.size(); ++i) {
+      CheckBatchedMatrixOutputRank(results[i], i, output_specs[i], batch_rank);
+    }
+    return results;
+  }
+
+  TT_RETURN_IF_ERROR(ValidateDynamicBoundsFitInt32(input));
+  const StaticAtBounds static_input = MakeStaticAtBounds(input);
+  const mlir::RankedTensorType static_in_type =
+      GetTensorTypeOrDie(static_input.op);
+  const int64_t m_bound = static_in_type.getDimSize(input_rank - 2);
+  const int64_t n_bound = static_in_type.getDimSize(input_rank - 1);
+  const std::optional<mlir::MlirOp>& m_runtime =
+      static_input.runtime_sizes[input_rank - 2];
+  const std::optional<mlir::MlirOp>& n_runtime =
+      static_input.runtime_sizes[input_rank - 1];
+
+  mlir::MlirOp zeroed_input =
+      ZeroPastRuntimeSizes(static_input.op, static_input.runtime_sizes);
+  TT_ASSIGN_OR_RETURN(DynamicMlirOpResults results,
+                      std::move(static_builder)(zeroed_input));
+  ABSL_CHECK_EQ(  // CRASH_OK=internal invariant.
+      results.size(), output_specs.size())
+      << "Expected " << output_specs.size() << " outputs, got "
+      << results.size() << ". This is a TorchTPU bug.";
+
+  const std::optional<mlir::MlirOp> min_mn_runtime =
+      HasMinRowsColsSpec(output_specs)
+          ? BuildMinRowsColsRuntimeSize(input.getBuilder(), m_bound, n_bound,
+                                        m_runtime, n_runtime)
+          : std::nullopt;
+
+  for (size_t i = 0; i < results.size(); ++i) {
+    results[i] = RestoreBatchedMatrixOutput(
+        results[i], i, output_specs[i], batch_rank, static_input.runtime_sizes,
+        m_runtime, n_runtime, min_mn_runtime);
+  }
+  return results;
+}
+
 std::string BuildModuleNameFromPyContext(
     mlir::MLIRContext& mlir_context,
     const PythonContext* absl_nullable python_context) {
