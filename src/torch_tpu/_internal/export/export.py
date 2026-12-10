@@ -474,15 +474,25 @@ def _process_fx_outputs(
   deduped_dynamic_outputs: list[bool] = []
   unique_output_indices: list[int] = []
   output_map: list[_DedupedTensorOutput | _NonTensorPassthrough | None] = []
-  index_by_dedupe_key: dict[_TensorDedupeKey, int] = {}
+  index_by_dedupe_key: dict[tuple[_TensorDedupeKey, bool], int] = {}
 
   for idx, item in enumerate(flat_outputs):
     if item is None:
       output_map.append(None)
     elif isinstance(item, torch.Tensor):
       key = _TensorDedupeKey.from_tensor(item)
-      if key not in index_by_dedupe_key:
-        index_by_dedupe_key[key] = len(deduped_outputs)
+      is_dyn = (
+          dynamic_outputs[idx]
+          if dynamic_outputs is not None and idx < len(dynamic_outputs)
+          else False
+      )
+      # Keep aliases with differing dynamic flags in separate output slots so
+      # `FxOutputReconstructor` and per-output `OutputShape` stay aligned with
+      # each pre-deduplication flag (e.g. a static slice folded onto a
+      # concretized-`SymInt` alias).
+      dedupe_key = (key, is_dyn)
+      if dedupe_key not in index_by_dedupe_key:
+        index_by_dedupe_key[dedupe_key] = len(deduped_outputs)
         if item.is_neg():
           # The buffer of a lazy negative view holds the opposite of its
           # values, which is what the executable would return for it.
@@ -490,13 +500,8 @@ def _process_fx_outputs(
         deduped_outputs.append(item)
         expected_layouts.append(key.layout)
         unique_output_indices.append(idx)
-        is_dyn = (
-            dynamic_outputs[idx]
-            if dynamic_outputs is not None and idx < len(dynamic_outputs)
-            else False
-        )
         deduped_dynamic_outputs.append(is_dyn)
-      output_map.append(_DedupedTensorOutput(index_by_dedupe_key[key]))
+      output_map.append(_DedupedTensorOutput(index_by_dedupe_key[dedupe_key]))
     elif idx in output_to_input_map:
       output_map.append(_NonTensorPassthrough(output_to_input_map[idx]))
     else:

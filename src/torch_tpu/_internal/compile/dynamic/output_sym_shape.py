@@ -234,7 +234,7 @@ def get_output_node_meta_val(
     graph_module: The FX graph module whose output node metadata to read.
 
   Returns:
-    A list of output node meta values.
+    A list of flattened output node meta leaf values.
 
   Raises:
     ValueError: If the graph has no output node.
@@ -254,7 +254,7 @@ def get_output_node_meta_val(
   metas = []
   for node in flat_output_nodes:
     if isinstance(node, torch.fx.Node) and "val" in node.meta:
-      metas.append(node.meta["val"])
+      metas.extend(_pytree.tree_leaves(node.meta["val"]))
     elif isinstance(node, torch.fx.Node):
       raise RuntimeError(f"Node {node} is in output but missing 'val' in meta.")
     else:

@@ -1465,6 +1465,122 @@ class SplitCompileTest(seed_test_utils.RepeatableTest):
     self.assertEqual(out_alias.storage_offset(), 0)
     self.assertTrue(torch.equal(out_alias.view(torch.uint8).cpu(), base_u8))
 
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="nonzero_offset_slice",
+          # Align start and length to 1024 so TPU host-offload async slices
+          # start on a lane/tile chunk boundary when materialized.
+          numel=2048,
+          make_view=lambda tensor: tensor[1024:2048],
+          expected_stride=(1,),
+          expect_pinned=True,
+      ),
+      dict(
+          testcase_name="expanded_view",
+          numel=4,
+          make_view=lambda tensor: tensor.view(1, 4).expand(4, 4),
+          expected_stride=(4, 1),
+          expect_pinned=True,
+      ),
+      dict(
+          testcase_name="transposed_view",
+          numel=6,
+          make_view=lambda tensor: tensor.view(2, 3).transpose(0, 1),
+          expected_stride=(2, 1),
+          expect_pinned=True,
+      ),
+      dict(
+          testcase_name="non_contiguous_target",
+          numel=6,
+          make_view=lambda tensor: tensor.view(2, 3),
+          expected_stride=(1, 2),
+          expect_pinned=True,
+      ),
+      dict(
+          testcase_name="zero_element_channels_last",
+          numel=24,
+          make_view=lambda tensor: tensor.as_strided(
+              (1, 2, 0, 4), (24, 1, 8, 2), 0
+          ),
+          expected_stride=(8, 1, 8, 2),
+          expect_pinned=True,
+      ),
+      dict(
+          testcase_name="zero_element_nonzero_offset_slice",
+          numel=6,
+          make_view=lambda tensor: tensor[2:2],
+          expected_stride=(1,),
+          expect_pinned=False,
+      ),
+  )
+  @utils.skip_if_torch_lt(
+      (2, 11),
+      require_attr="_functorch._activation_offloading.offload_ops",
+  )
+  def test_wrapper_module_coercion_pinned_host_on_tpu(
+      self,
+      numel: int,
+      make_view: Callable[[torch.Tensor], torch.Tensor],
+      expected_stride: tuple[int, ...],
+      expect_pinned: bool,
+  ):
+    src_cpu = torch.arange(numel, dtype=torch.float32)
+    offloaded = torch.ops.ao.offload(src_cpu.to("tpu"))
+    view = make_view(offloaded)
+    wrapper = split_compiler._WrapperModule(  # pylint: disable=protected-access
+        lambda tensor: (tensor,),
+        unwrap_singleton_tuple=True,
+        eager_tpu_arg_layouts=[(0, expected_stride, None)],
+    )
+    out = wrapper(view)
+    self.assertEqual(out.stride(), expected_stride)
+    self.assertEqual(out.storage_offset(), 0)
+    self.assertEqual(tpu_torch_compile.is_pinned_host(out), expect_pinned)
+    utils.assert_close(out.cpu(), make_view(src_cpu))
+
+  def test_split_graph_dynamic_transposed_output_fwd_bwd(self):
+    def fn(
+        x: torch.Tensor, weight: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+      y = torch.exp(x).permute(2, 1, 0)
+      # `mul` splits the graph so `y` crosses a partition boundary as a
+      # materialized contiguous `(2, 2, s0)` output; `y.permute(2, 1, 0)` then
+      # has stride `(1, s0, 2*s0)`, so `.view(s0, 4)` requires rewriting to
+      # `aten.reshape.default` (and avoids a `4*s0` backward shape symbol).
+      scaled = y * weight
+      merged = y.permute(2, 1, 0).view(x.shape[0], 4)
+      return scaled, merged
+
+    compiled_fn = torch.compile(fn, backend="tpu")
+    col_w_cpu = torch.tensor([1.0, 2.0, 3.0, 4.0])
+    col_w_tpu = col_w_cpu.to("tpu")
+    with self._assert_splits_on_mul():
+      for rows in (5, 6):
+        x_cpu = torch.linspace(-0.5, 0.5, rows * 4).reshape(rows, 2, 2)
+        x_cpu.requires_grad_(True)
+        w_cpu = torch.tensor(
+            [[[0.5], [-1.0]], [[1.5], [2.0]]], requires_grad=True
+        )
+        exp_scaled, exp_merged = fn(x_cpu, w_cpu)
+        (exp_scaled.sum() + (exp_merged * col_w_cpu).sum()).backward()
+
+        x_tpu = x_cpu.detach().to("tpu").requires_grad_(True)
+        w_tpu = w_cpu.detach().to("tpu").requires_grad_(True)
+        torch._dynamo.mark_dynamic(x_tpu, 0, min=2, max=8)
+        out_scaled, out_merged = compiled_fn(x_tpu, w_tpu)
+        (out_scaled.sum() + (out_merged * col_w_tpu).sum()).backward()
+
+        utils.assert_close(
+            out_scaled.detach().cpu(), exp_scaled.detach(), rtol=1e-5, atol=1e-5
+        )
+        utils.assert_close(
+            out_merged.detach().cpu(), exp_merged.detach(), rtol=1e-5, atol=1e-5
+        )
+        self.assertIsNotNone(x_tpu.grad)
+        self.assertIsNotNone(w_tpu.grad)
+        utils.assert_close(x_tpu.grad.cpu(), x_cpu.grad, rtol=1e-5, atol=1e-5)
+        utils.assert_close(w_tpu.grad.cpu(), w_cpu.grad, rtol=1e-5, atol=1e-5)
+
 
 class SplitCompileHermeticTest(seed_test_utils.RepeatableTest):
 
