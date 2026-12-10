@@ -24,6 +24,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -411,6 +412,25 @@ absl::Status PushCompilerOptionOverrides(CompilerOptionOverrides overrides);
 // custom compiler option stack. Thread-safe. Requires that the stack is
 // non-empty.
 void PopCompilerOptionOverrides();
+
+// If `is_tpu` is true, `options.parameter_is_tupled_arguments` is false, and
+// `module`'s `main` function exceeds the TPU flat-argument threshold, sets
+// `parameter_is_tupled_arguments = true` and wraps `argument_layouts` into a
+// single tuple shape.
+void MaybeTupleCompileOptions(mlir::ModuleOp module,
+                              xla::CompileOptions& options, bool is_tpu);
+
+// Returns true if `flag_name` (with or without leading '-'/'--' or boolean 'no'
+// prefix) is a diagnostic dump or logging flag that does not affect compiled
+// binaries (b/549168647).
+[[nodiscard]] bool IsDiagnosticCompileFlag(std::string_view flag_name);
+
+// Normalizes a shell-style flag string (e.g. XLA_FLAGS or LIBTPU_INIT_ARGS) by
+// stripping diagnostic dump/logging flags, deduplicating scalar flags with
+// last-wins semantics while preserving repeated accumulating flags, and
+// emitting canonical sorted `--key=value` tokens. File-path inputs (not
+// starting with '-') are preserved verbatim.
+[[nodiscard]] std::string NormalizeCompileFlags(std::string_view flags_str);
 
 // Returns the compile options key for the given compile options.
 [[nodiscard]] CompileOptionsKey MakeCompileOptionsKey(

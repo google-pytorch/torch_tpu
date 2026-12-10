@@ -682,7 +682,10 @@ absl::StatusOr<std::string> SerializeBytecode(mlir::ModuleOp module) {
   return bytecode_str;
 }
 
-absl::StatusOr<std::string> SerializePortableArtifact(mlir::ModuleOp module) {
+namespace {
+
+absl::StatusOr<std::string> SerializePortableArtifactImpl(mlir::ModuleOp module,
+                                                          const bool inplace) {
   std::string portable_artifact_str;
   llvm::raw_string_ostream os(portable_artifact_str);
   // TODO(hyeontaek): Migrate this call to supply a Shardy target version once
@@ -695,10 +698,21 @@ absl::StatusOr<std::string> SerializePortableArtifact(mlir::ModuleOp module) {
           mlir::vhlo::Version::fromCompatibilityRequirement(
               mlir::vhlo::Version::CompatibilityRequirement::WEEK_12)
               .toString(),
-          /*inplace=*/false,
+          inplace,
           /*allow_mixed_serialization=*/true),
       _.SetPrepend() << "failed to serialize MLIR module to StableHLO: ");
   return serialized;
+}
+
+}  // namespace
+
+absl::StatusOr<std::string> SerializePortableArtifact(mlir::ModuleOp module) {
+  return SerializePortableArtifactImpl(module, /*inplace=*/false);
+}
+
+absl::StatusOr<std::string> SerializePortableArtifactInPlace(
+    mlir::ModuleOp module) {
+  return SerializePortableArtifactImpl(module, /*inplace=*/true);
 }
 
 mlir::RankedTensorType GetTensorTypeOrDie(const mlir::MlirOp& input) {

@@ -262,6 +262,10 @@ absl::StatusOr<std::string> SerializeBytecode(mlir::ModuleOp module);
 // Returns the portable artifact (serialized Versioned StableHLO) of the module.
 absl::StatusOr<std::string> SerializePortableArtifact(mlir::ModuleOp module);
 
+// Like SerializePortableArtifact, mutating `module` in place to avoid cloning.
+absl::StatusOr<std::string> SerializePortableArtifactInPlace(
+    mlir::ModuleOp module);
+
 // Returns a debugstring of the current operation or module
 [[nodiscard]] std::string DebugString(
     mlir::Operation* absl_nonnull op,

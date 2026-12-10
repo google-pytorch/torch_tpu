@@ -584,6 +584,60 @@ void AnnotateMlirPlacements(mlir::ModuleOp module,
   }
 }
 
+void AnnotateArgumentLayouts(mlir::ModuleOp module,
+                             absl::Span<const DeviceBufferRef> arguments,
+                             absl::Span<const CustomLayout> argument_layouts) {
+  if (argument_layouts.empty()) return;
+
+  mlir::func::FuncOp main = module.lookupSymbol<mlir::func::FuncOp>("main");
+  ABSL_CHECK(main)  // CRASH_OK: Should never call API on a malformed module.
+      << "MLIR module does not contain a main function for argument layouts.";
+
+  ABSL_CHECK_EQ(argument_layouts.size(), arguments.size())  // CRASH_OK
+      << "argument_layouts size (" << argument_layouts.size()
+      << ") must match arguments size (" << arguments.size() << ")";
+  ABSL_CHECK_LE(argument_layouts.size(), main.getNumArguments())  // CRASH_OK
+      << "argument_layouts size (" << argument_layouts.size()
+      << ") exceeds MLIR main argument count (" << main.getNumArguments()
+      << ")";
+
+  mlir::Builder builder(main.getContext());
+  for (size_t i = 0; i < argument_layouts.size(); ++i) {
+    const CustomLayout& layout = argument_layouts[i];
+    if (!layout.minor_to_major.empty()) {
+      absl::Span<const int64_t> dims = arguments[i].dimensions();
+      ABSL_CHECK_GE(layout.minor_to_major.size(), dims.size())  // CRASH_OK
+          << "minor_to_major size (" << layout.minor_to_major.size()
+          << ") is smaller than argument " << i << " rank (" << dims.size()
+          << ")";
+      main.setArgAttr(i, "mhlo.layout_mode",
+                      builder.getStringAttr(ToXlaLayout(layout).ToString()));
+    }
+  }
+}
+
+void AnnotateOutputLayouts(mlir::ModuleOp module,
+                           absl::Span<const DeviceBufferRef> outputs) {
+  mlir::func::FuncOp main = module.lookupSymbol<mlir::func::FuncOp>("main");
+  ABSL_CHECK(main)  // CRASH_OK: Should never call API on a malformed module.
+      << "MLIR module does not contain a main function for output layouts.";
+  ABSL_CHECK_LE(outputs.size(), main.getNumResults())  // CRASH_OK
+      << "outputs size (" << outputs.size()
+      << ") exceeds MLIR main result count (" << main.getNumResults() << ")";
+
+  mlir::Builder builder(main.getContext());
+  for (size_t i = 0; i < outputs.size(); ++i) {
+    if (!outputs[i].shape().layout().has_value()) continue;
+    const CustomLayout& layout = *outputs[i].shape().layout();
+    if (!layout.minor_to_major.empty() &&
+        !IsDefaultDeviceLayout(layout, outputs[i].element_type(),
+                               outputs[i].dimensions())) {
+      main.setResultAttr(i, "mhlo.layout_mode",
+                         builder.getStringAttr(ToXlaLayout(layout).ToString()));
+    }
+  }
+}
+
 }  // namespace
 
 const PythonContext* absl_nullable Traversal::GetPythonContext() const {
@@ -599,12 +653,21 @@ const PythonContext* absl_nullable Traversal::GetPythonContext() const {
 absl::StatusOr<mlir::OwningOpRef<mlir::ModuleOp>> Traversal::BuildMlirModule(
     mlir::MLIRContext& mlir_context, bool use_stablehlo_bounds,
     absl::Span<const int64_t> donated_inputs,
-    std::optional<std::string_view> module_name) const {
+    std::optional<std::string_view> module_name,
+    absl::Span<const CustomLayout> argument_layouts) const {
   TT_ASSIGN_OR_RETURN(const DeviceAssignment resolved_da,
                       ResolveDeviceAssignment());
 
   // Read the traversal's values.
   absl::Span<const DeviceBufferRef> arguments = this->arguments();
+  if (!argument_layouts.empty()) {
+    TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=covered in C++ traversal_test;
+                   // Python callers pass empty or arguments_.size()
+        arguments.size() == argument_layouts.size(), error::kInvalidArgument)
+        << "expected the size of argument layouts to be equal to "
+        << arguments.size() << " (number of arguments), got "
+        << argument_layouts.size();
+  }
   absl::Span<const SharedDeviceBufferList> execution_order =
       this->execution_order();
   absl::Span<const DeviceBufferRef> outputs = this->outputs();
@@ -789,6 +852,9 @@ absl::StatusOr<mlir::OwningOpRef<mlir::ModuleOp>> Traversal::BuildMlirModule(
       mlir::succeeded(pm.run(module.get())), error::kInternal)
       << "failed to inline functions in MLIR module";
 
+  AnnotateArgumentLayouts(*module, arguments, argument_layouts);
+  AnnotateOutputLayouts(*module, outputs);
+
   return module;
 }
 
@@ -800,60 +866,6 @@ std::vector<Shape> GetShapes(absl::Span<const DeviceBufferRef> buffers) {
     shapes.push_back(buffer.shape());
   }
   return shapes;
-}
-
-void AnnotateArgumentLayouts(mlir::ModuleOp module,
-                             absl::Span<const DeviceBufferRef> arguments,
-                             absl::Span<const CustomLayout> argument_layouts) {
-  if (argument_layouts.empty()) return;
-
-  mlir::func::FuncOp main = module.lookupSymbol<mlir::func::FuncOp>("main");
-  ABSL_CHECK(main)  // CRASH_OK: Should never call API on a malformed module.
-      << "MLIR module does not contain a main function for argument layouts.";
-
-  ABSL_CHECK_EQ(argument_layouts.size(), arguments.size())  // CRASH_OK
-      << "argument_layouts size (" << argument_layouts.size()
-      << ") must match arguments size (" << arguments.size() << ")";
-  ABSL_CHECK_LE(argument_layouts.size(), main.getNumArguments())  // CRASH_OK
-      << "argument_layouts size (" << argument_layouts.size()
-      << ") exceeds MLIR main argument count (" << main.getNumArguments()
-      << ")";
-
-  mlir::Builder builder(main.getContext());
-  for (size_t i = 0; i < argument_layouts.size(); ++i) {
-    const CustomLayout& layout = argument_layouts[i];
-    if (!layout.minor_to_major.empty()) {
-      absl::Span<const int64_t> dims = arguments[i].dimensions();
-      ABSL_CHECK_GE(layout.minor_to_major.size(), dims.size())  // CRASH_OK
-          << "minor_to_major size (" << layout.minor_to_major.size()
-          << ") is smaller than argument " << i << " rank (" << dims.size()
-          << ")";
-      main.setArgAttr(i, "mhlo.layout_mode",
-                      builder.getStringAttr(ToXlaLayout(layout).ToString()));
-    }
-  }
-}
-
-void AnnotateOutputLayouts(mlir::ModuleOp module,
-                           absl::Span<const DeviceBufferRef> outputs) {
-  mlir::func::FuncOp main = module.lookupSymbol<mlir::func::FuncOp>("main");
-  ABSL_CHECK(main)  // CRASH_OK: Should never call API on a malformed module.
-      << "MLIR module does not contain a main function for output layouts.";
-  ABSL_CHECK_LE(outputs.size(), main.getNumResults())  // CRASH_OK
-      << "outputs size (" << outputs.size()
-      << ") exceeds MLIR main result count (" << main.getNumResults() << ")";
-
-  mlir::Builder builder(main.getContext());
-  for (size_t i = 0; i < outputs.size(); ++i) {
-    if (!outputs[i].shape().layout().has_value()) continue;
-    const CustomLayout& layout = *outputs[i].shape().layout();
-    if (!layout.minor_to_major.empty() &&
-        !IsDefaultDeviceLayout(layout, outputs[i].element_type(),
-                               outputs[i].dimensions())) {
-      main.setResultAttr(i, "mhlo.layout_mode",
-                         builder.getStringAttr(ToXlaLayout(layout).ToString()));
-    }
-  }
 }
 
 std::string MlirModuleToString(mlir::ModuleOp module) {
@@ -1003,11 +1015,10 @@ absl::StatusOr<CompiledKernel> Traversal::Compile(
       [this, use_stablehlo_bounds, donated_inputs, argument_layouts,
        module_name, out_mlir_text](mlir::MLIRContext& mlir_context)
       -> absl::StatusOr<mlir::OwningOpRef<mlir::ModuleOp>> {
-    TT_ASSIGN_OR_RETURN(auto module,
-                        BuildMlirModule(mlir_context, use_stablehlo_bounds,
-                                        donated_inputs, module_name));
-    AnnotateArgumentLayouts(*module, arguments_, argument_layouts);
-    AnnotateOutputLayouts(*module, outputs_);
+    TT_ASSIGN_OR_RETURN(
+        auto module,
+        BuildMlirModule(mlir_context, use_stablehlo_bounds, donated_inputs,
+                        module_name, argument_layouts));
     if (out_mlir_text != nullptr) {
       *out_mlir_text = MlirModuleToString(*module);
     }

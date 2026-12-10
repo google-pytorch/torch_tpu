@@ -51,6 +51,7 @@
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/IR/Block.h"
 #include "mlir/IR/Builders.h"
+#include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/DialectRegistry.h"
@@ -363,6 +364,93 @@ TEST_F(TraversalTest, CompileAnnotatesArgumentLayoutsWithTilingAndCaching) {
                       /*donated_inputs=*/{});
   EXPECT_NE(key_untiled, key_tiled8);
   EXPECT_NE(key_tiled8, key_tiled16);
+}
+
+TEST_F(TraversalTest, BuildMlirModuleAnnotatesArgumentAndOutputLayouts) {
+  Shape shape_2d(Dimensions{128, 64}, mlir::ElementType::F32);
+  TT_ASSERT_OK_AND_ASSIGN(
+      std::vector<DeviceBufferRef> refs_a,
+      DeviceBufferList::CreateDeferred(OpName::kAdd, DummyBuilder, {},
+                                       OpParamCacheKeys::Empty(), {shape_2d}));
+  DeviceBufferRef ref_a = refs_a[0];
+
+  MlirOpBuilder identity_builder = [](mlir::MlirBuilder& /*builder*/,
+                                      absl::Span<mlir::MlirOp> inputs)
+      -> absl::StatusOr<DynamicMlirOpResults> {
+    return DynamicMlirOpResults{inputs[0]};
+  };
+
+  TT_ASSERT_OK_AND_ASSIGN(std::vector<DeviceBufferRef> refs_b,
+                          DeviceBufferList::CreateDeferred(
+                              OpName::kAdd, std::move(identity_builder),
+                              {ref_a}, OpParamCacheKeys::Empty(), {shape_2d}));
+  DeviceBufferRef ref_b = refs_b[0];
+
+  TT_ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<Traversal> tr,
+      Traversal::Create({ref_b}, {ref_a.device_buffer_list().get()}));
+
+  const CustomLayout tiled_layout{.minor_to_major = {1, 0}, .tiles = {{8}}};
+  ref_b.set_layout(tiled_layout);
+
+  mlir::MLIRContext mlir_context;
+  mlir::DialectRegistry registry;
+  mlir::stablehlo::registerAllDialects(registry);
+  mlir_context.appendDialectRegistry(registry);
+  mlir_context.loadAllAvailableDialects();
+
+  TT_ASSERT_OK_AND_ASSIGN(
+      mlir::OwningOpRef<mlir::ModuleOp> module,
+      tr->BuildMlirModule(mlir_context, /*use_stablehlo_bounds=*/false,
+                          /*donated_inputs=*/{}, /*module_name=*/"layout_test",
+                          /*argument_layouts=*/{tiled_layout}));
+  mlir::func::FuncOp main_func =
+      module->lookupSymbol<mlir::func::FuncOp>("main");
+  ASSERT_NE(main_func, nullptr);
+  EXPECT_EQ(main_func.getArgAttrOfType<mlir::StringAttr>(0, "mhlo.layout_mode"),
+            "{1,0:T(8)}");
+  EXPECT_EQ(
+      main_func.getResultAttrOfType<mlir::StringAttr>(0, "mhlo.layout_mode"),
+      "{1,0:T(8)}");
+}
+
+TEST_F(TraversalTest, BuildMlirModuleRejectsMismatchedArgumentLayouts) {
+  TT_ASSERT_OK_AND_ASSIGN(
+      std::vector<DeviceBufferRef> refs_a,
+      DeviceBufferList::CreateDeferred(OpName::kAdd, DummyBuilder, {},
+                                       OpParamCacheKeys::Empty(), {shape_}));
+  DeviceBufferRef ref_a = refs_a[0];
+
+  MlirOpBuilder identity_builder = [](mlir::MlirBuilder& /*builder*/,
+                                      absl::Span<mlir::MlirOp> inputs)
+      -> absl::StatusOr<DynamicMlirOpResults> {
+    return DynamicMlirOpResults{inputs[0]};
+  };
+
+  TT_ASSERT_OK_AND_ASSIGN(std::vector<DeviceBufferRef> refs_b,
+                          DeviceBufferList::CreateDeferred(
+                              OpName::kAdd, std::move(identity_builder),
+                              {ref_a}, OpParamCacheKeys::Empty(), {shape_}));
+  TT_ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<Traversal> tr,
+      Traversal::Create({refs_b[0]}, {ref_a.device_buffer_list().get()}));
+
+  mlir::MLIRContext mlir_context;
+  mlir::DialectRegistry registry;
+  mlir::stablehlo::registerAllDialects(registry);
+  mlir_context.appendDialectRegistry(registry);
+  mlir_context.loadAllAvailableDialects();
+
+  const CustomLayout layout{.minor_to_major = {0}};
+  const absl::StatusOr<mlir::OwningOpRef<mlir::ModuleOp>> result =
+      tr->BuildMlirModule(mlir_context, /*use_stablehlo_bounds=*/false,
+                          /*donated_inputs=*/{}, /*module_name=*/"layout_test",
+                          /*argument_layouts=*/{layout, layout});
+  EXPECT_EQ(result.status().code(), error::kInvalidArgument);
+  EXPECT_THAT(
+      result.status().message(),
+      testing::HasSubstr("expected the size of argument layouts to be equal "
+                         "to 1 (number of arguments), got 2"));
 }
 
 TEST_F(TraversalTest, ValidateAndReorderArgumentsErrorCases) {

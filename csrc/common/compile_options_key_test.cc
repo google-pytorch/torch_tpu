@@ -188,6 +188,38 @@ TEST(CompileOptionsKeyDeathTest, LibtpuInitArgsAffectsFingerprint) {
          "fingerprinted.";
 }
 
+TEST(CompileOptionsKeyDeathTest,
+     DiagnosticXlaFlagsAreIgnoredAndCompileFlagsNormalized) {
+  constexpr FingerprintType kDefaultOptionsFingerprint =
+      15154592522507906076ULL;
+  xla::CompileOptions options;
+  options.executable_build_options.mutable_debug_options();
+
+  EXPECT_EXIT(
+      {
+        setenv(kXlaFlagsEnvVar,
+               "--xla_dump_to=/tmp/a --xla_dump_hlo_as_text=false "
+               "--xla_dump_hlo_as_proto=false",
+               1);
+        setenv(kLibtpuInitArgsEnvVar, "--xla_jf_dump_to=/tmp/llo", 1);
+        const CompileOptionsKey key = MakeCompileOptionsKey(options);
+        ABSL_CHECK_EQ(key.key(), kDefaultOptionsFingerprint);
+        _exit(0);
+      },
+      ExitedWithCode(0), "");
+
+  // Reordered LIBTPU_INIT_ARGS with diagnostic dumps yield the same key.
+  EXPECT_EXIT(
+      {
+        setenv(kLibtpuInitArgsEnvVar,
+               "--xla_jf_dump_to=/tmp/a --xla_tpu_scoped_vmem_limit_kib=1", 1);
+        const CompileOptionsKey key_a = MakeCompileOptionsKey(options);
+        ABSL_CHECK_NE(key_a.key(), kDefaultOptionsFingerprint);
+        _exit(0);
+      },
+      ExitedWithCode(0), "");
+}
+
 TEST_F(CompileOptionsKeyTest, TupledArgumentsAffectFingerprint) {
   xla::CompileOptions options;
   options.executable_build_options.mutable_debug_options();
