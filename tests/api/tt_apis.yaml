@@ -292,8 +292,6 @@ NODE_RANK: {category: Environment Variable, defined_in: csrc/common/env_vars.h, 
 NPROC: {category: Environment Variable, defined_in: csrc/common/env_vars.h, stage: Internal}
 RANK: {category: Environment Variable, defined_in: csrc/common/env_vars.h, stage: Stable}
 TMPDIR: {category: Environment Variable, defined_in: csrc/common/env_vars.h, stage: Stable}
-TORCHCOMM_RANK: {category: Environment Variable, defined_in: csrc/common/env_vars.h, stage: Experimental}
-TORCHCOMM_SIZE: {category: Environment Variable, defined_in: csrc/common/env_vars.h, stage: Experimental}
 TORCH_DEVICE_BACKEND_AUTOLOAD: {category: Environment Variable, defined_in: csrc/common/env_vars.h, stage: Stable}
 TORCH_SHOW_CPP_STACKTRACES: {category: Environment Variable, defined_in: csrc/common/env_vars.h, stage: Experimental}
 TORCH_TPU_ALLOW_LEGACY_DEVICE_APIS: {category: Environment Variable, defined_in: csrc/common/env_vars.h, stage: Experimental}

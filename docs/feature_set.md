@@ -28,7 +28,7 @@ two tiers:
 | **Model Architectures** | <ul><li>Transformer (Dense \+ MoE): Qwen, Llama, Muse Glimmer, Gemma</li><li>Diffusion: WAN, FLUX</li><li>CNN</li></ul> | <ul><li>GLM, Kimi, DeepSeek, GPT OSS, many more (hill climb)</li><li>Mamba</li><li>LSTM/GRU</li><li>DLRM</li></ul> |
 | **Kernel Support** | <ul><li>Pallas</li><li>Tokamax</li></ul> | <ul><li>Helion</li></ul> |
 | **Quantization** | <ul><li>Full tensor FP8/FP4</li><li>Per-channel FP8</li></ul> |  |
-| **Distributed** | <ul><li>Optimal mesh</li><li>SimpleFSDP</li><li>Checkpointing</li><li>Activation offloading</li><li>Multi-slice up to 8K chip</li></ul> | <ul><li>FSDPv2 (low perf)</li><li>MPMD (low perf)</li><li>TorchComm</li></ul> |
+| **Distributed** | <ul><li>Optimal mesh</li><li>SimpleFSDP</li><li>Checkpointing</li><li>Activation offloading</li><li>Multi-slice up to 8K chip</li></ul> | <ul><li>FSDPv2 (low perf)</li><li>MPMD (low perf)</li></ul> |
 | **Ecosystem Integrations** | <ul><li>Hugging Face</li><li>Ray</li><li>vLLM / SGLang</li><li>TorchTitan</li><li>TorchRec</li></ul> |  |
 | **Production-ready Solutions** | <ul><li>Inference (multi-host, P/D disagg)</li><li>Fine-tuning (up to \~8K chips)</li></ul> |  |
 <!-- mdformat on -->

@@ -298,15 +298,12 @@ def _init_device_impl(device: str) -> torch.device:
     # register_backend string-handling bug fixed upstream in
     # pytorch/pytorch#187960; the list form is correct regardless.
     print("Initializing TPU distributed runtime", file=sys.stderr)
-    from torch_tpu._internal.distributed import torchcomm_tpu  # pylint: disable=g-import-not-at-top
-
     torch.distributed.Backend.register_backend(
         "tpu_dist", tpu_distributed.create_process_group, devices=["tpu"]
     )
     torch.distributed.Backend.register_backend(
         "tpu", tpu_distributed.create_process_group, devices=["tpu"]
     )
-    torchcomm_tpu.register_torchcomms_tpu()
 
   # Register the Kineto backend using the internal C++ lifecycle module.
   from torch_tpu._internal import profiler  # pylint: disable=g-import-not-at-top

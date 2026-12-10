@@ -74,7 +74,6 @@ _LEGACY_RAW_RAISE_MAX_COUNTS: Mapping[str, int] = types.MappingProxyType({
     "_internal/distributed/handshake_messages.py": 7,
     "_internal/distributed/largest_common_spanning_subgraph.py": 7,
     "_internal/distributed/process_group_utils.py": 10,
-    "_internal/distributed/torchcomm_tpu.py": 36,
     "_internal/export/export.py": 1,
     "_internal/ops/collectives.py": 1,
     "_internal/ops/scaled_grouped_mm/kernels/rowwise_scaled_grouped_mm_kernel.py": (
