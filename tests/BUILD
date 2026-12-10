@@ -570,6 +570,22 @@ torch_tpu_py_test(
 )
 
 torch_tpu_py_library(
+    name = "unbounded_dynamic_test_launcher",
+    testonly = True,
+    srcs = ["unbounded_dynamic_test_launcher.py"],
+)
+
+torch_tpu_py_test(
+    name = "unbounded_dynamic_test_launcher_test",
+    srcs = ["unbounded_dynamic_test_launcher_test.py"],
+    deps = [
+        ":unbounded_dynamic_test_launcher",
+        "//shims/absl_py/testing:absltest",
+        "//src/torch_tpu",
+    ],
+)
+
+torch_tpu_py_library(
     name = "op_testing",
     testonly = True,
     srcs = ["op_testing.py"],
@@ -580,6 +596,7 @@ torch_tpu_py_library(
         ":quantize_utils",
         ":seed_test_utils",
         ":test_utils",
+        ":unbounded_dynamic_test_launcher",
         "//csrc/eager:tpu_aten_kernels",
         "//shims/absl_py/flags",
         "//shims/etils/epath",
@@ -603,6 +620,7 @@ torch_tpu_py_library(
         ":op_testing",
         ":oss_utils",
         ":quantize_utils",
+        ":unbounded_dynamic_test_launcher",
         "//shims/absl_py/flags",
         "//shims/absl_py/testing:absltest",
         "//shims/torch:pytorch",
@@ -652,8 +670,6 @@ torch_tpu_py_library(
 # * ops_test_dynamic_compiled: TPU vs GPU, bounds a dimension under torch.compile.
 # * ops_test_dynamic_compiled_grad: gradient on TPU vs GPU, bounds dimensions under torch.compile.
 # * ops_test_compiled: TPU vs GPU (torch.compile TpuBackend vs GPU inductor backend).
-# * ops_test_static: TPU vs GPU, with unbounded dynamic kernels disabled, for
-#   tests marked with @also_run_static only.
 
 # We chose to manually maintain the duplicate tests instead of using a for-loop to generate the
 # targets because:
@@ -693,6 +709,7 @@ torch_tpu_py_test(
         ":op_testing",
         ":oss_utils",
         ":quantize_utils",
+        ":unbounded_dynamic_test_launcher",
         "//csrc/eager:tpu_aten_kernels",
         "//shims/absl_py/flags",
         "//shims/absl_py/testing:absltest",
@@ -733,6 +750,7 @@ torch_tpu_py_test(
         ":op_testing",
         ":oss_utils",
         ":quantize_utils",
+        ":unbounded_dynamic_test_launcher",
         "//csrc/eager:tpu_aten_kernels",
         "//shims/absl_py/flags",
         "//shims/absl_py/testing:absltest",
@@ -773,6 +791,7 @@ torch_tpu_py_test(
         ":op_testing",
         ":oss_utils",
         ":quantize_utils",
+        ":unbounded_dynamic_test_launcher",
         "//csrc/eager:tpu_aten_kernels",
         "//shims/absl_py/flags",
         "//shims/absl_py/testing:absltest",
@@ -812,6 +831,7 @@ torch_tpu_py_test(
         ":op_testing",
         ":oss_utils",
         ":quantize_utils",
+        ":unbounded_dynamic_test_launcher",
         "//csrc/eager:tpu_aten_kernels",
         "//shims/absl_py/flags",
         "//shims/absl_py/testing:absltest",
@@ -851,6 +871,7 @@ torch_tpu_py_test(
         ":op_testing",
         ":oss_utils",
         ":quantize_utils",
+        ":unbounded_dynamic_test_launcher",
         "//csrc/eager:tpu_aten_kernels",
         "//shims/absl_py/flags",
         "//shims/absl_py/testing:absltest",
@@ -892,6 +913,7 @@ torch_tpu_py_test(
         ":op_testing",
         ":oss_utils",
         ":quantize_utils",
+        ":unbounded_dynamic_test_launcher",
         "//csrc/eager:tpu_aten_kernels",
         "//shims/absl_py/flags",
         "//shims/absl_py/testing:absltest",
@@ -933,6 +955,7 @@ torch_tpu_py_test(
         ":op_testing",
         ":oss_utils",
         ":quantize_utils",
+        ":unbounded_dynamic_test_launcher",
         "//csrc/eager:tpu_aten_kernels",
         "//shims/absl_py/flags",
         "//shims/absl_py/testing:absltest",
@@ -971,6 +994,7 @@ torch_tpu_py_test(
         ":op_testing",
         ":oss_utils",
         ":quantize_utils",
+        ":unbounded_dynamic_test_launcher",
         "//csrc/eager:tpu_aten_kernels",
         "//shims/absl_py/flags",
         "//shims/absl_py/testing:absltest",
@@ -986,8 +1010,9 @@ torch_tpu_py_test(
     srcs = ["ops_test.py"],
     args = [
         "--test_categories=unique",
-        # No sample limit, so @also_run_static checks that a dynamic kernel
-        # served test_unique, which sets its own sample limit.
+        # No CLI sample limit so unbounded_dynamic_kernel_mode=REQUIRED checks
+        # that an unbounded dynamic kernel served test_unique, which sets its
+        # own sample limit.
     ],
     data = _GPU_GOLDENS_DATA,
     main = "ops_test.py",
@@ -1009,40 +1034,7 @@ torch_tpu_py_test(
         ":op_testing",
         ":oss_utils",
         ":quantize_utils",
-        "//csrc/eager:tpu_aten_kernels",
-        "//shims/absl_py/flags",
-        "//shims/absl_py/testing:absltest",
-        "//shims/torch:pytorch",
-        "//src/torch_tpu",
-        "//src/torch_tpu/_internal/utils:test_utils",
-    ],
-)
-
-# Runs only the ops_test tests marked with @also_run_static with dynamic kernels disabled.
-torch_tpu_py_test(
-    name = "ops_test_static",
-    timeout = "long",
-    srcs = ["ops_test.py"],
-    args = [
-        "--max_samples_per_op_dtype=10",
-    ],
-    data = _GPU_GOLDENS_DATA,
-    env = {"TORCH_TPU_INTERNAL_USE_UNBOUNDED_DYNAMIC_KERNELS": "none"},
-    main = "ops_test.py",
-    nopresubmit_oss = _WHEN_OSS_PRESUBMIT_OVERLOADED,
-    run_on_accelerators = [
-        "requires-tpu-v6e",
-        "requires-tpu-v5lite",
-    ],
-    shard_count = 1,  # Increase as more tests are marked with @also_run_static.
-    tags = [
-        "ops-test",  # Heavy ops test: see run_bazel_diff.py for details.
-    ] + _OSS_GOLDEN_TAGS,
-    deps = [
-        ":dynamism_test_utils",
-        ":op_testing",
-        ":oss_utils",
-        ":quantize_utils",
+        ":unbounded_dynamic_test_launcher",
         "//csrc/eager:tpu_aten_kernels",
         "//shims/absl_py/flags",
         "//shims/absl_py/testing:absltest",
@@ -1084,6 +1076,7 @@ torch_tpu_py_test(
         ":op_testing",
         ":oss_utils",
         ":quantize_utils",
+        ":unbounded_dynamic_test_launcher",
         "//csrc/eager:tpu_aten_kernels",
         "//shims/absl_py/flags",
         "//shims/absl_py/testing:absltest",
@@ -1135,6 +1128,7 @@ torch_tpu_py_test(
         ":op_testing",
         ":oss_utils",
         ":quantize_utils",
+        ":unbounded_dynamic_test_launcher",
         "//csrc/eager:tpu_aten_kernels",
         "//shims/absl_py/flags",
         "//shims/absl_py/testing:absltest",
@@ -1170,6 +1164,7 @@ torch_tpu_py_test(
         ":op_testing",
         ":oss_utils",
         ":quantize_utils",
+        ":unbounded_dynamic_test_launcher",
         "//csrc/eager:tpu_aten_kernels",
         "//shims/absl_py/flags",
         "//shims/absl_py/testing:absltest",
@@ -1207,6 +1202,7 @@ torch_tpu_py_test(
         ":op_testing",
         ":oss_utils",
         ":quantize_utils",
+        ":unbounded_dynamic_test_launcher",
         "//csrc/eager:tpu_aten_kernels",
         "//shims/absl_py/flags",
         "//shims/absl_py/testing:absltest",
@@ -1247,6 +1243,7 @@ torch_tpu_py_test(
         ":op_testing",
         ":oss_utils",
         ":quantize_utils",
+        ":unbounded_dynamic_test_launcher",
         "//csrc/eager:tpu_aten_kernels",
         "//shims/absl_py/flags",
         "//shims/absl_py/testing:absltest",
@@ -1284,6 +1281,7 @@ torch_tpu_py_test(
         ":op_testing",
         ":oss_utils",
         ":quantize_utils",
+        ":unbounded_dynamic_test_launcher",
         "//csrc/eager:tpu_aten_kernels",
         "//shims/absl_py/flags",
         "//shims/absl_py/testing:absltest",
@@ -1314,6 +1312,7 @@ torch_tpu_py_test(
         ":op_testing",
         ":oss_utils",
         ":quantize_utils",
+        ":unbounded_dynamic_test_launcher",
         "//csrc/eager:tpu_aten_kernels",
         "//shims/absl_py/flags",
         "//shims/absl_py/testing:absltest",
@@ -1359,6 +1358,7 @@ torch_tpu_py_test(
         ":op_testing",
         ":oss_utils",
         ":quantize_utils",
+        ":unbounded_dynamic_test_launcher",
         "//csrc/eager:tpu_aten_kernels",
         "//shims/absl_py/flags",
         "//shims/absl_py/testing:absltest",
@@ -1395,6 +1395,7 @@ torch_tpu_py_test(
         ":op_testing",
         ":oss_utils",
         ":quantize_utils",
+        ":unbounded_dynamic_test_launcher",
         "//csrc/eager:tpu_aten_kernels",
         "//shims/absl_py/flags",
         "//shims/absl_py/testing:absltest",
@@ -1431,6 +1432,7 @@ torch_tpu_py_test(
         ":op_testing",
         ":oss_utils",
         ":quantize_utils",
+        ":unbounded_dynamic_test_launcher",
         "//csrc/eager:tpu_aten_kernels",
         "//shims/absl_py/flags",
         "//shims/absl_py/testing:absltest",
@@ -1467,6 +1469,7 @@ torch_tpu_py_test(
         ":op_testing",
         ":oss_utils",
         ":quantize_utils",
+        ":unbounded_dynamic_test_launcher",
         "//csrc/eager:tpu_aten_kernels",
         "//shims/absl_py/flags",
         "//shims/absl_py/testing:absltest",
@@ -1503,6 +1506,7 @@ torch_tpu_py_test(
         ":op_testing",
         ":oss_utils",
         ":quantize_utils",
+        ":unbounded_dynamic_test_launcher",
         "//csrc/eager:tpu_aten_kernels",
         "//shims/absl_py/flags",
         "//shims/absl_py/testing:absltest",
@@ -1541,6 +1545,7 @@ torch_tpu_py_test(
         ":op_testing",
         ":oss_utils",
         ":quantize_utils",
+        ":unbounded_dynamic_test_launcher",
         "//csrc/eager:tpu_aten_kernels",
         "//shims/absl_py/flags",
         "//shims/absl_py/testing:absltest",
@@ -1566,6 +1571,7 @@ torch_tpu_py_test(
         ":op_testing",
         ":oss_utils",
         ":quantize_utils",
+        ":unbounded_dynamic_test_launcher",
         "//csrc/eager:tpu_aten_kernels",
         "//shims/absl_py/flags",
         "//shims/absl_py/testing:absltest",
@@ -1595,6 +1601,7 @@ torch_tpu_py_test(
         ":op_testing",
         ":oss_utils",
         ":quantize_utils",
+        ":unbounded_dynamic_test_launcher",
         "//csrc/eager:tpu_aten_kernels",
         "//shims/absl_py/flags",
         "//shims/absl_py/testing:absltest",
@@ -1616,6 +1623,7 @@ torch_tpu_py_test(
         ":op_testing",
         ":oss_utils",
         ":quantize_utils",
+        ":unbounded_dynamic_test_launcher",
         "//csrc/eager:tpu_aten_kernels",
         "//shims/absl_py/flags",
         "//shims/absl_py/testing:absltest",
@@ -1687,6 +1695,7 @@ torch_tpu_py_test(
         ":oss_utils",
         ":seed_test_utils",
         ":test_utils",
+        ":unbounded_dynamic_test_launcher",
         "//shims/absl_py/testing:absltest",
         "//shims/absl_py/testing:flagsaver",
         "//shims/absl_py/testing:parameterized",
@@ -1714,6 +1723,7 @@ torch_tpu_py_test(
         ":op_testing",
         ":oss_utils",
         ":quantize_utils",
+        ":unbounded_dynamic_test_launcher",
         "//csrc/eager:tpu_aten_kernels",
         "//shims/absl_py/flags",
         "//shims/absl_py/testing:absltest",
@@ -1738,6 +1748,7 @@ torch_tpu_py_test(
         ":op_testing",
         ":oss_utils",
         ":quantize_utils",
+        ":unbounded_dynamic_test_launcher",
         "//csrc/eager:tpu_aten_kernels",
         "//shims/absl_py/flags",
         "//shims/absl_py/testing:absltest",
@@ -1767,6 +1778,7 @@ torch_tpu_py_test(
         ":op_testing",
         ":oss_utils",
         ":quantize_utils",
+        ":unbounded_dynamic_test_launcher",
         "//csrc/eager:tpu_aten_kernels",
         "//shims/absl_py/flags",
         "//shims/absl_py/testing:absltest",

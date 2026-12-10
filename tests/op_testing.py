@@ -71,6 +71,7 @@ from tests import dynamism_test_utils
 from tests import quantize_utils
 from tests import seed_test_utils
 from tests import test_utils as tests_test_utils
+from tests import unbounded_dynamic_test_launcher
 import yaml
 
 # In this file, we use the following naming convention for variables:
@@ -141,6 +142,11 @@ class TestMode(enum.Enum):
   DUMP_DTYPE_EXCLUSIONS = (  # Dump dtype exclusions in `do_test_op`.
       "dump_dtype_exclusions"
   )
+
+
+UnboundedDynamicKernelTestMode = (
+    unbounded_dynamic_test_launcher.UnboundedDynamicKernelTestMode
+)
 
 
 _TEST_MODE: Final[flags.FlagHolder[TestMode]] = flags.DEFINE_enum_class(
@@ -6221,16 +6227,16 @@ def is_tpu_vs_gpu_compiled() -> bool:
   return _torch_tpu_vs_gpu_mode() and is_compiled_mode()
 
 
-def runs_all_samples(max_samples_per_op_dtype: int | None = None) -> bool:
-  """Returns True if neither --dtypes nor a sample limit filter the samples.
-
-  Args:
-    max_samples_per_op_dtype: The sample limit passed to do_test_op(), if any.
-      If None, --max_samples_per_op_dtype applies.
-  """
-  if max_samples_per_op_dtype is None:
-    max_samples_per_op_dtype = _MAX_SAMPLES_PER_OP_DTYPE.value
-  return "all" in _DTYPES.value and max_samples_per_op_dtype < 0
+def _unbounded_dynamic_hits() -> int | None:
+  """Returns unbounded dynamic hit count on TPU, or None without a TPU."""
+  accelerator = torch.accelerator.current_accelerator()
+  if (
+      accelerator is None
+      or accelerator.type != "tpu"
+      or not torch.accelerator.is_available()
+  ):
+    return None
+  return torch.tpu._get_cache_stats().num_unbounded_dynamic_hits  # pylint: disable=protected-access
 
 
 def _is_enum(obj: Any) -> bool:
@@ -9437,6 +9443,9 @@ class OpInfoTestBase(TorchTpuTestBase):
       skip_if: Callable[[OpVariant, OpInput], bool] | None = None,
       max_samples_per_op_dtype: int | None = None,
       variant_test_name: str | None = None,
+      unbounded_dynamic_kernel_mode: UnboundedDynamicKernelTestMode = (
+          UnboundedDynamicKernelTestMode.NOT_REQUIRED
+      ),
   ) -> None:
     """Does the standard suite of testing for the given op.
 
@@ -9474,6 +9483,8 @@ class OpInfoTestBase(TorchTpuTestBase):
         variant_test_name field of the OpInfo, when named variants are
         available. If None, the base variant set, filtering only on the op_name,
         will be tested.
+      unbounded_dynamic_kernel_mode: Policy for unbounded dynamic kernel testing
+        in two-phase runs (NOT_REQUIRED, REQUIRED, or OPTIONAL).
 
     Raises:
       RuntimeError: If this is called twice in the same test method.
@@ -9680,6 +9691,11 @@ class OpInfoTestBase(TorchTpuTestBase):
           check_out_variant=check_out_variant,
           check_grad=check_grad,
       )
+    hits_before = (
+        _unbounded_dynamic_hits()
+        if _torch_tpu_vs_gpu_mode() and not _CHECK_SYMBOLIC_SHAPES.value
+        else None
+    )
     try:
       try:
         _run_and_print_exception(_test_op_variants)
@@ -9710,6 +9726,25 @@ class OpInfoTestBase(TorchTpuTestBase):
               f"golden_device={self.golden_device_name()}. "
               f"Check exclude_dtypes ({exclude_dtypes}) vs candidate dtypes."
           )
+
+      if hits_before is not None:
+        torch.accelerator.synchronize()
+        hits_after = _unbounded_dynamic_hits()
+        if hits_after is not None:
+          error = unbounded_dynamic_test_launcher.validate_hits(
+              hits_after - hits_before,
+              mode=unbounded_dynamic_kernel_mode,
+              enforce_hits=(
+                  not use_compiled
+                  and not compute_grad
+                  and not _CHECK_DYNAMISM.value
+                  and "all" in _DTYPES.value
+                  and _MAX_SAMPLES_PER_OP_DTYPE.value < 0
+              ),
+              test_name=f"{self._testMethodName} ({op_name})",
+          )
+          if error:
+            self.fail(error)
     except unittest.case.SkipTest as e:
       if self._op_coverage is not None and not self._op_coverage.op_skip_reason:
         self._op_coverage.op_skip_reason = str(e)
@@ -9719,6 +9754,13 @@ class OpInfoTestBase(TorchTpuTestBase):
         self._op_coverage.op_error = f"{type(e).__name__}: {e}"
       raise
     finally:
+      if hits_before is not None and self._subtests_run > 0:
+        hits_after = _unbounded_dynamic_hits()
+        unbounded_dynamic_test_launcher.record_primary_run(
+            f"{type(self).__name__}.{self._testMethodName}",
+            had_hits=hits_after is not None and hits_after > hits_before,
+            mode=unbounded_dynamic_kernel_mode,
+        )
       if self._op_coverage is not None:
         _OP_COVERAGE.append(self._op_coverage)
         self._op_coverage = None
@@ -10137,6 +10179,8 @@ def set_up_test_module() -> None:
 
 def tear_down_test_module() -> None:
   """Tears down the entire test module."""
+  if unbounded_dynamic_test_launcher.is_followup_phase():
+    return
 
   if _gen_gpu_golden_mode():
     _save_golden_file()

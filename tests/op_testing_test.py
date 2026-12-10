@@ -48,6 +48,7 @@ from tests import ops_test
 from tests import oss_utils
 from tests import seed_test_utils
 from tests import test_utils as tests_test_utils
+from tests import unbounded_dynamic_test_launcher
 
 op_db = common_methods_invocations.op_db
 
@@ -3350,6 +3351,184 @@ class CoupledDimDiscoveryTest(seed_test_utils.RepeatableTest):
           mode=dynamism_test_utils.DynamismMode.EAGER,
           op_func=untraceable_op,
       )
+
+
+class UnboundedDynamicDualTest(op_testing.OpInfoTestBase):
+  """Tests for unbounded-dynamic + static fallback wiring in do_test_op()."""
+
+  def _exclude_non_float32(self) -> tuple[torch.dtype, ...]:
+    op = op_testing._get_op("abs")
+    all_dtypes = dict.fromkeys((*op_testing.ALL_NUMERIC_DTYPES, *op.dtypes))
+    return tuple(d for d in all_dtypes if d != torch.float32)
+
+  def _run_abs_op(
+      self,
+      *,
+      mode: op_testing.UnboundedDynamicKernelTestMode,
+      hits_delta: int,
+      env: Mapping[str, str],
+      extra_flags: Mapping[str, Any] | None = None,
+  ) -> None:
+    hits = [10]
+
+    def _fake_sub_test(*_args, **_kwargs):
+      hits[0] += hits_delta
+
+    flag_kwargs: dict[str, Any] = {
+        "test_mode": op_testing.TestMode.TORCH_TPU_VS_GPU,
+        "dtypes": ["all"],
+        "max_samples_per_op_dtype": -1,
+        **(extra_flags or {}),
+    }
+    fake_pair = [(
+        op_testing.OpInput(FakeSample("s0", torch.tensor([1.0]), (), {})),
+        op_testing.OpOutput(torch.tensor([1.0])),
+    )]
+    with (
+        mock.patch.dict(os.environ, env, clear=True),
+        flagsaver.flagsaver(**flag_kwargs),
+        mock.patch.object(torch.accelerator, "synchronize"),
+        mock.patch.object(
+            op_testing, "_unbounded_dynamic_hits", side_effect=lambda: hits[0]
+        ),
+        mock.patch.object(
+            self, "_get_golden_input_output_pairs", return_value=fake_pair
+        ),
+        mock.patch.object(self, "_sub_test", side_effect=_fake_sub_test),
+    ):
+      self.do_test_op(
+          "abs",
+          exclude_dtypes=self._exclude_non_float32(),
+          check_out_variant=False,
+          unbounded_dynamic_kernel_mode=mode,
+      )
+
+  def test_primary_records_manifests_and_validates_hits(self):
+    expected_id = f"{type(self).__name__}.{self._testMethodName}"
+    with tempfile.TemporaryDirectory() as tmp_dir:
+      static_manifest = os.path.join(tmp_dir, "static.txt")
+      all_manifest = os.path.join(tmp_dir, "all.txt")
+      primary_env = {
+          unbounded_dynamic_test_launcher.PHASE_ENV_VAR: (
+              unbounded_dynamic_test_launcher.PHASE_PRIMARY
+          ),
+          unbounded_dynamic_test_launcher.STATIC_MANIFEST_ENV_VAR: (
+              static_manifest
+          ),
+          unbounded_dynamic_test_launcher.ALL_MANIFEST_ENV_VAR: all_manifest,
+      }
+      self._run_abs_op(
+          mode=op_testing.UnboundedDynamicKernelTestMode.NOT_REQUIRED,
+          hits_delta=1,
+          env=primary_env,
+      )
+      self.assertEqual(
+          unbounded_dynamic_test_launcher._read_manifest(static_manifest),
+          [expected_id],
+      )
+      self.assertEmpty(
+          unbounded_dynamic_test_launcher._read_manifest(all_manifest)
+      )
+
+      self._do_test_op_called = False
+      self._run_abs_op(
+          mode=op_testing.UnboundedDynamicKernelTestMode.OPTIONAL,
+          hits_delta=0,
+          env=primary_env,
+      )
+      self.assertEqual(
+          unbounded_dynamic_test_launcher._read_manifest(all_manifest),
+          [expected_id],
+      )
+
+    self._do_test_op_called = False
+    with self.assertRaisesRegex(  # ASSERT_RAISES_OK=Testing harness failure.
+        self.failureException, "No unbounded dynamic kernel served"
+    ):
+      self._run_abs_op(
+          mode=op_testing.UnboundedDynamicKernelTestMode.REQUIRED,
+          hits_delta=0,
+          env={
+              unbounded_dynamic_test_launcher.PHASE_ENV_VAR: (
+                  unbounded_dynamic_test_launcher.PHASE_PRIMARY
+              )
+          },
+      )
+
+    self._do_test_op_called = False
+    self._run_abs_op(
+        mode=op_testing.UnboundedDynamicKernelTestMode.REQUIRED,
+        hits_delta=0,
+        env={},
+        extra_flags={"max_samples_per_op_dtype": 5},
+    )
+
+  def test_followup_none_and_all_validation(self):
+    none_env = {
+        unbounded_dynamic_test_launcher.PHASE_ENV_VAR: (
+            unbounded_dynamic_test_launcher.PHASE_FOLLOWUP
+        ),
+        unbounded_dynamic_test_launcher.UNBOUNDED_DYNAMIC_KERNELS_ENV_VAR: (
+            "none"
+        ),
+    }
+    self._run_abs_op(
+        mode=op_testing.UnboundedDynamicKernelTestMode.REQUIRED,
+        hits_delta=0,
+        env=none_env,
+    )
+    self._do_test_op_called = False
+    with self.assertRaisesRegex(  # ASSERT_RAISES_OK=Testing harness failure.
+        self.failureException, "static fallback pass"
+    ):
+      self._run_abs_op(
+          mode=op_testing.UnboundedDynamicKernelTestMode.REQUIRED,
+          hits_delta=1,
+          env=none_env,
+      )
+
+    all_env = {
+        unbounded_dynamic_test_launcher.PHASE_ENV_VAR: (
+            unbounded_dynamic_test_launcher.PHASE_FOLLOWUP
+        ),
+        unbounded_dynamic_test_launcher.UNBOUNDED_DYNAMIC_KERNELS_ENV_VAR: (
+            "all"
+        ),
+    }
+    self._do_test_op_called = False
+    self._run_abs_op(
+        mode=op_testing.UnboundedDynamicKernelTestMode.OPTIONAL,
+        hits_delta=1,
+        env=all_env,
+    )
+    self._do_test_op_called = False
+    with self.assertRaisesRegex(  # ASSERT_RAISES_OK=Testing harness failure.
+        self.failureException, "No unbounded dynamic kernel served"
+    ):
+      self._run_abs_op(
+          mode=op_testing.UnboundedDynamicKernelTestMode.OPTIONAL,
+          hits_delta=0,
+          env=all_env,
+      )
+
+  def test_tear_down_test_module_skips_in_followup_phase(self):
+    with (
+        mock.patch.dict(
+            os.environ,
+            {
+                unbounded_dynamic_test_launcher.PHASE_ENV_VAR: (
+                    unbounded_dynamic_test_launcher.PHASE_FOLLOWUP
+                )
+            },
+        ),
+        mock.patch.object(op_testing, "_save_op_coverage") as mock_op_cov,
+        mock.patch.object(
+            op_testing, "_save_dynamism_coverage"
+        ) as mock_dyn_cov,
+    ):
+      op_testing.tear_down_test_module()
+    mock_op_cov.assert_not_called()
+    mock_dyn_cov.assert_not_called()
 
 
 if __name__ == "__main__":
