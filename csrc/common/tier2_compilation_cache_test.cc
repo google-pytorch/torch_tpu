@@ -51,10 +51,6 @@
 #include "xla/pjrt/pjrt_client.h"
 
 namespace torch_tpu {
-
-absl::Status AtomicWriteToCacheFile(const std::string& cache_entry_path,
-                                    const std::string& serialized_data);
-
 namespace {
 
 namespace fs = std::filesystem;

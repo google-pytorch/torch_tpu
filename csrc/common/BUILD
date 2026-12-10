@@ -788,7 +788,6 @@ torch_tpu_cc_library(
     hdrs = ["tier3_compilation_cache.h"],
     deps = [
         ":cache_key",
-        ":compilation",
         ":compilation_cache_utils",
         ":env_vars",
         ":error_utils",
@@ -799,8 +798,6 @@ torch_tpu_cc_library(
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",
-        "@xla//xla/pjrt:pjrt_device_dimensions",
-        "@xla//xla/pjrt:pjrt_executable",
         "@xla//xla/tsl/platform:env",
         "@xla//xla/tsl/platform/cloud:gcs_file_system",  # buildcleaner: keep - for GCS support
     ] + add_internal_filesystem_dependencies(),
@@ -1898,6 +1895,8 @@ torch_tpu_cc_test(
         ":compilation",
         ":compilation_cache",
         ":compilation_cache_test_utils",
+        ":compilation_cache_utils",
+        ":compilation_spec",
         ":compile_options_key",
         ":dimension_types",
         ":env_vars",
@@ -1909,13 +1908,16 @@ torch_tpu_cc_test(
         "//csrc/common:oss_test_main",
         "//csrc/ops:op_names",
         "//csrc/pjrt:pjrt_state",
+        "@com_google_absl//absl/cleanup",
         "@com_google_absl//absl/log:absl_check",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/synchronization",
         "@com_google_absl//absl/time",
         "@llvm-project//mlir:IR",
         "@stablehlo//stablehlo/integrations/cpp/builder:attr_type_builder_util",
+        "@xla//xla/pjrt:pjrt_client",
         "@xla//xla/pjrt:pjrt_executable",
         "@xla//xla/pjrt/plugin/xla_tpu:xla_tpu_pjrt_client",  # buildcleaner: keep
     ],
@@ -2009,7 +2011,6 @@ torch_tpu_cc_test(
     ],
     deps = [
         ":cache_key",
-        ":compilation",
         ":compilation_cache_utils",
         ":compilation_spec",
         ":dimension_types",
@@ -2020,6 +2021,7 @@ torch_tpu_cc_test(
         "//csrc/pjrt:pjrt_state",
         "@com_google_absl//absl/log:absl_check",
         "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",
     ],
 )
@@ -2046,7 +2048,6 @@ torch_tpu_cc_test(
     ),
     deps = [
         ":cache_key",
-        ":compilation",
         ":compilation_cache_utils",
         ":compilation_spec",
         ":dimension_types",
@@ -2057,6 +2058,7 @@ torch_tpu_cc_test(
         "//csrc/pjrt:pjrt_state",
         "@com_google_absl//absl/log:absl_check",
         "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",
     ],
 )
@@ -2081,7 +2083,6 @@ torch_tpu_cc_test(
     ),
     deps = [
         ":cache_key",
-        ":compilation",
         ":compilation_cache_utils",
         ":compilation_spec",
         ":env_vars",
@@ -2092,6 +2093,7 @@ torch_tpu_cc_test(
         "@com_google_absl//absl/log:absl_check",
         "@com_google_absl//absl/log:absl_log",
         "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",
         "@tsl//tsl/platform:path",
         "@xla//xla/tsl/platform:env",

@@ -20,26 +20,19 @@
 #include "absl/log/absl_check.h"
 #include "absl/log/absl_log.h"
 #include "absl/status/status.h"
+#include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
 #include "csrc/common/cache_key.h"
-#include "csrc/common/compilation.h"
 #include "csrc/common/compilation_cache_utils.h"
 #include "csrc/common/compilation_spec.h"
 #include "csrc/common/env_vars.h"
 #include "csrc/common/tier3_compilation_cache.h"
 #include "csrc/pjrt/pjrt_state.h"
-#include "gmock/gmock.h"
 #include "gtest/gtest.h"
 #include "xla/tsl/platform/env.h"
 
 namespace torch_tpu {
-
-absl::Status AtomicWriteToCacheFile(const std::string& cache_entry_path,
-                                    const std::string& serialized_data);
-
 namespace {
-
-using testing::HasSubstr;
 
 // A test environment that initializes the PjRt client, which is required for
 // GetFromTier2Cache() to work.
@@ -166,7 +159,7 @@ TEST_F(RemoteCacheTest, CreatesCacheDirectory) {
   ASSERT_EQ(env_->IsDirectory(test_subdir), absl::OkStatus());
 }
 
-TEST_F(RemoteCacheTest, GetFromTier3Cache) {
+TEST_F(RemoteCacheTest, ReadFromTier3Cache) {
   const CompilationCacheKey key(
       GraphKey(ExtentlessKey(123), DimensionsKey({10})),
       GetCompilationSpec(CompilationMode::kFastCompile).compile_options_key);
@@ -176,15 +169,13 @@ TEST_F(RemoteCacheTest, GetFromTier3Cache) {
   test_file_ = cache_entry_path;
   ABSL_LOG(INFO) << "Writing to " << cache_entry_path;
   const std::string content = "test_data_content";
-  absl::Status status = AtomicWriteToCacheFile(cache_entry_path, content);
+  const absl::Status status = AtomicWriteToCacheFile(cache_entry_path, content);
   ASSERT_EQ(status, absl::OkStatus());
 
-  // Read back using GetFromTier3Cache.
-  // We expect failure because the data is invalid, but we want to verify that
-  // it *successfully read the file*.
-  auto result = GetFromTier3Cache(key);
-  ASSERT_NE(result.status(), absl::OkStatus());
-  EXPECT_THAT(result.status().message(), HasSubstr("load serialized"));
+  // Read back using ReadFromTier3Cache.
+  const absl::StatusOr<std::string> result = ReadFromTier3Cache(key);
+  ASSERT_TRUE(result.ok()) << result.status();
+  EXPECT_EQ(*result, content);
 }
 
 }  // namespace

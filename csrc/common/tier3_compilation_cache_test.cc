@@ -23,9 +23,9 @@
 
 #include "absl/log/absl_check.h"
 #include "absl/status/status.h"
+#include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
 #include "csrc/common/cache_key.h"
-#include "csrc/common/compilation.h"
 #include "csrc/common/compilation_cache_utils.h"
 #include "csrc/common/compilation_spec.h"
 #include "csrc/common/dimension_types.h"
@@ -36,10 +36,6 @@
 #include "gtest/gtest.h"
 
 namespace torch_tpu {
-
-absl::Status AtomicWriteToCacheFile(const std::string& cache_entry_path,
-                                    const std::string& serialized_data);
-
 namespace {
 
 using testing::StartsWith;
@@ -90,28 +86,21 @@ TEST_F(Tier3CompilationCacheTest, GetTier3CacheEntryPath) {
   EXPECT_EQ(suffix, absl::StrCat(key.CompactFormat(), ".bin"));
 }
 
-// GetFromTier3Cache() should return a not-found error if the cache file does
-// not exist.
 TEST_F(Tier3CompilationCacheTest,
-       GetFromTier3CacheFailsIfCacheFileDoesNotExist) {
-  const auto key = MakeCacheKey(/*extentless_key=*/123, /*num_dims=*/0);
-  EXPECT_EQ(GetFromTier3Cache(key).status().code(), error::kNotFound);
+       ReadFromTier3CacheFailsIfCacheFileDoesNotExist) {
+  const auto key = MakeCacheKey(/*extentless_key=*/125, /*num_dims=*/0);
+  EXPECT_EQ(ReadFromTier3Cache(key).status().code(), error::kNotFound);
 }
 
-// GetFromTier3Cache() should return an error if the cache file exists
-// but has invalid data.
-TEST_F(Tier3CompilationCacheTest, GetFromTier3CacheFailsIfCacheFileIsInvalid) {
-  const auto key = MakeCacheKey(/*extentless_key=*/124, /*num_dims=*/0);
-  const std::string serialized_data = "invalid data";
-  ASSERT_EQ(
-      AtomicWriteToCacheFile(GetTier3CacheEntryPath(key), serialized_data),
-      absl::OkStatus());
+TEST_F(Tier3CompilationCacheTest, ReadFromTier3CacheReturnsRawBytes) {
+  const auto key = MakeCacheKey(/*extentless_key=*/126, /*num_dims=*/0);
+  const std::string raw_bytes = "raw_serialized_payload";
+  ASSERT_EQ(AtomicWriteToCacheFile(GetTier3CacheEntryPath(key), raw_bytes),
+            absl::OkStatus());
 
-  const auto status_code = GetFromTier3Cache(key).status().code();
-
-  // The error should not be kNotFound, because the file exists.
-  EXPECT_NE(status_code, error::kOk);
-  EXPECT_NE(status_code, error::kNotFound);
+  const absl::StatusOr<std::string> data = ReadFromTier3Cache(key);
+  ASSERT_TRUE(data.ok()) << data.status();
+  EXPECT_EQ(*data, raw_bytes);
 }
 
 }  // namespace

@@ -72,6 +72,8 @@ class TestMode(enum.Enum):
 
   TIER2 = "tier2"
   TIER3 = "tier3"
+  TIER3_WARM_POPULATE = "tier3_warm_populate"
+  TIER3_WARM_HIT = "tier3_warm_hit"
   XLA_FLAGS_NORMALIZE_POPULATE = "xla_flags_normalize_populate"
   XLA_FLAGS_NORMALIZE_HIT = "xla_flags_normalize_hit"
   SINGLE_DEVICE_TIER2_POPULATE = "single_device_tier2_populate"
@@ -213,6 +215,19 @@ class CacheTest(seed_test_utils.RepeatableTest):
     empty_dir(cache_dir)
     self._run_persistent_cache_logic(cache_dir)
 
+  def test_persistent_cache_tier3_warm_populate(self) -> None:
+    self.assertEqual(_TEST_MODE.value, TestMode.TIER3_WARM_POPULATE)
+    x, y = self._warmup_eager_inputs()
+    self._run_sample_graph(x, y)
+
+  def test_persistent_cache_tier3_warm_hit(self) -> None:
+    self.assertEqual(_TEST_MODE.value, TestMode.TIER3_WARM_HIT)
+    x, y = self._warmup_eager_inputs()
+    before = torch.tpu._get_cache_stats().num_compilations
+    self._run_sample_graph(x, y)
+    after = torch.tpu._get_cache_stats().num_compilations
+    self.assertEqual(after, before)
+
   def _warmup_eager_inputs(self) -> tuple[torch.Tensor, torch.Tensor]:
     device = torch.accelerator.current_accelerator()
     x = torch.ones((2, 2), device=device)
@@ -223,7 +238,7 @@ class CacheTest(seed_test_utils.RepeatableTest):
     clear_in_memory_caches()
     return x, y
 
-  def _run_xla_flags_graph(self, x: torch.Tensor, y: torch.Tensor) -> None:
+  def _run_sample_graph(self, x: torch.Tensor, y: torch.Tensor) -> None:
     @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
     def fn(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
       return torch.sin(a + b) * torch.cos(a - b)
@@ -237,7 +252,7 @@ class CacheTest(seed_test_utils.RepeatableTest):
         os.environ["TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT"]
     )
     x, y = self._warmup_eager_inputs()
-    self._run_xla_flags_graph(x, y)
+    self._run_sample_graph(x, y)
     self.assertNotEmpty(list_bin_files(cache_dir))
 
   def test_persistent_cache_xla_flags_normalize_hit(self) -> None:
@@ -248,7 +263,7 @@ class CacheTest(seed_test_utils.RepeatableTest):
     x, y = self._warmup_eager_inputs()
     initial_bins = set(list_bin_files(cache_dir))
     before = torch.tpu._get_cache_stats().num_compilations
-    self._run_xla_flags_graph(x, y)
+    self._run_sample_graph(x, y)
     after = torch.tpu._get_cache_stats().num_compilations
     self.assertEqual(after, before)
     self.assertEqual(set(list_bin_files(cache_dir)), initial_bins)
@@ -342,6 +357,35 @@ class ParentCacheTest(
                 self.create_tempdir().full_path
             ),
         },
+    )
+
+  def test_cache_tier3_warm_hit_skips_compilation(self) -> None:
+    """Verifies a warm Tier-3 hit with empty Tier-2 skips local compilation."""
+    tier3_path = pathlib.Path(self.create_tempdir().full_path)
+    tier2_populate = self._create_tier2_cache_name()
+    tier2_hit = self._create_tier2_cache_name()
+    self.run_sub_test(
+        TestMode.TIER3_WARM_POPULATE,
+        env_updates={
+            "TORCHINDUCTOR_AUTOGRAD_CACHE": "0",
+            "TORCH_TPU_TIER2_COMPILATION_CACHE": tier2_populate,
+            "TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT": str(tier3_path),
+        },
+    )
+    tier3_bins_after_populate = set(list_bin_files(tier3_path))
+    self.assertNotEmpty(tier3_bins_after_populate)
+    self.run_sub_test(
+        TestMode.TIER3_WARM_HIT,
+        env_updates={
+            "TORCHINDUCTOR_AUTOGRAD_CACHE": "0",
+            "TORCH_TPU_TIER2_COMPILATION_CACHE": tier2_hit,
+            "TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT": str(tier3_path),
+        },
+    )
+    self.assertEqual(set(list_bin_files(tier3_path)), tier3_bins_after_populate)
+    self.assertEqual(
+        {p.name for p in list_bin_files(get_tier2_cache_dir(tier2_hit))},
+        {p.name for p in tier3_bins_after_populate},
     )
 
   # TODO(b/549168647): Remove once persistent cache keys normalize XLA_FLAGS and

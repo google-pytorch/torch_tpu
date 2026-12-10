@@ -71,6 +71,15 @@ absl::StatusOr<SharedLoadedExecutableWithMetadata> LoadSerializedExecutable(
     CacheTier tier, const CompilationCacheKey& key, std::string_view data,
     const std::optional<xla::PjRtDeviceDimensions>& subslice_origin);
 
+// Writes serialized bytes to the given tier-2 or tier-3 cache file. This is
+// best effort.
+//
+// Calling this concurrently with the same path is safe (i.e. won't produce a
+// corrupted file) - the function first writes to a unique temp file in the same
+// directory, and then atomically renames it to the final cache file path.
+absl::Status AtomicWriteToCacheFile(const std::string& cache_entry_path,
+                                    std::string_view serialized_data);
+
 // Writes a compiled executable to the given tier-2 or tier-3 cache file. This
 // is best effort.
 //

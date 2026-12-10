@@ -146,7 +146,7 @@ absl::StatusOr<SharedLoadedExecutableWithMetadata> LoadSerializedExecutable(
 }
 
 absl::Status AtomicWriteToCacheFile(const std::string& cache_entry_path,
-                                    const std::string& serialized_data) {
+                                    const std::string_view serialized_data) {
   ABSL_VLOG(1) << "Writing serialized executable to " << cache_entry_path;
 
   // Use tsl::Env so that we can support writing to remote files as well as
