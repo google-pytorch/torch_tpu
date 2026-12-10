@@ -526,6 +526,9 @@ ACCURACY_OVERRIDES_VS_GPU = {
     "log_softmax": {
         torch.float32: {"rtol": 5.7e-5, "atol": 8.3e-5},
     },
+    "logaddexp": {
+        torch.float32: {"rtol": 1.1e-4, "atol": 1.2e-4},
+    },
     "logcumsumexp": {
         torch.bfloat16: {"atol": 3.7e-5},
         torch.float16: {"rtol": 1.2e-3, "atol": 5.9e-4},
