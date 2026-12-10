@@ -38,6 +38,7 @@
 #include "csrc/common/dtype.h"
 #include "csrc/common/error_utils.h"
 #include "csrc/common/to_string.h"
+#include "csrc/common/utils.h"
 #include "csrc/eager/op_dispatcher.h"
 #include "csrc/ops/index_utils.h"
 #include "csrc/ops/macros/kernel.h"
@@ -76,6 +77,25 @@ bool AreConsecutive(const Indices& indexed_dims) {
 
 namespace stablehlo = mlir::stablehlo;
 
+absl::StatusOr<std::vector<mlir::MlirOp>> PromoteAndBroadcastIndices(
+    mlir::ArrayRef<mlir::MlirOp> indices) {
+  const bool has_i64 = absl::c_any_of(indices, [](const mlir::MlirOp& op) {
+    return GetElementTypeOrDie(op) == mlir::ElementType::I64;
+  });
+  const mlir::ElementType common_type =
+      has_i64 ? mlir::ElementType::I64 : mlir::ElementType::I32;
+
+  std::vector<mlir::MlirOp> typed_indices;
+  typed_indices.reserve(indices.size());
+  for (const mlir::MlirOp& index_op : indices) {
+    typed_indices.push_back(
+        GetElementTypeOrDie(index_op) == common_type
+            ? index_op
+            : stablehlo::ConvertElementType(index_op, common_type));
+  }
+  return ApplyBroadcastIfNeeded(typed_indices);
+}
+
 // Builds StableHLO for tensor indexing with integer index tensors.
 // `input_ops[0]` is `self`, and `input_ops[1..]` are the index tensors
 // corresponding to `indexed_dims`.
@@ -107,9 +127,9 @@ absl::StatusOr<mlir::MlirOp> BuildIndexShlo(
     return self;
   }
 
-  // Indexing tensors need to be broadcastable together.
+  // Indexing tensors need to share an integer type and broadcast together.
   TT_ASSIGN_OR_RETURN(std::vector<mlir::MlirOp> broadcasted_indices,
-                      ApplyBroadcastIfNeeded(indices));
+                      PromoteAndBroadcastIndices(indices));
 
   const int64_t broadcasted_rank =
       GetTensorTypeOrDie(broadcasted_indices[0]).getRank();
@@ -320,48 +340,86 @@ absl::StatusOr<int64_t> GetNumNonZeroElements(const at::Tensor& mask) {
 }
 
 // Converts the parsed `entries` of `self` (see `ParseIndexEntries`) into
-// `IndicesInfo`, with all index tensors moved to the device of `self`. Only
-// checks the `index`-specific rule that a boolean mask is the only defined
-// index.
+// `IndicesInfo`, with all index tensors moved to the device of `self`. A single
+// boolean mask uses the fused `BuildBooleanMaskIndexShlo` path; multiple or
+// mixed boolean masks are expanded into 1D integer index tensors via
+// `ConvertBooleanIndicesToPositional`.
 absl::StatusOr<IndicesInfo> GetIndicesInfo(const at::Tensor& self,
                                            std::vector<IndexEntry> entries) {
+  IndicesInfo info;
+  if (entries.size() == 1 && entries[0].is_mask) {
+    // Compute the number of `True` elements for the output shape, and store
+    // the unflattened mask along with its first indexed dimension so that all
+    // reshapes, nonzero extraction, and gathering happen inside a single
+    // StableHLO `op_builder` lowering (`BuildBooleanMaskIndexShlo`).
+    // An M-D mask consumes M dimensions of `self` (a 0D mask consumes 0
+    // dimensions and inserts a new dimension at its first indexed dimension).
+    // The count is computed before moving a CPU mask to TPU so that it can
+    // be done on the host.
+    TT_ASSIGN_OR_RETURN(info.num_non_zero_elements,
+                        GetNumNonZeroElements(entries[0].tensor));
+    TT_ASSIGN_OR_RETURN(entries[0].tensor,
+                        MoveIndexToDevice(entries[0].tensor, self.device()));
+    info.entries = std::move(entries);
+    return info;
+  }
+
   const bool has_bool_mask = absl::c_any_of(
       entries, [](const IndexEntry& entry) { return entry.is_mask; });
-  // TODO(b/567574040): Add support for more than one bool index tensor.
-  TT_RET_CHECK(!has_bool_mask || entries.size() == 1,
-               error::kPythonNotImplementedError)
-      << "indexing with more than one bool tensor is not yet supported";
-
-  IndicesInfo info;
   for (IndexEntry& entry : entries) {
-    if (entry.is_mask) {
-      // Compute the number of `True` elements for the output shape, and store
-      // the unflattened mask along with its first indexed dimension so that all
-      // reshapes, nonzero extraction, and gathering happen inside a single
-      // StableHLO `op_builder` lowering (`BuildBooleanMaskIndexShlo`).
-      // An M-D mask consumes M dimensions of `self` (a 0D mask consumes 0
-      // dimensions and inserts a new dimension at its first indexed dimension).
-      // The count is computed before moving a CPU mask to TPU so that it can
-      // be done on the host.
-      TT_ASSIGN_OR_RETURN(info.num_non_zero_elements,
-                          GetNumNonZeroElements(entry.tensor));
+    if (!entry.is_mask) {
+      TT_ASSIGN_OR_RETURN(entry.tensor,
+                          MoveIndexToDevice(entry.tensor, self.device()));
     }
-    TT_ASSIGN_OR_RETURN(entry.tensor,
-                        MoveIndexToDevice(entry.tensor, self.device()));
   }
-  info.entries = std::move(entries);
 
   // Negative integer indices are wrapped on TPU by adding the size of the
   // indexed dimension (no bounds checking is done; see
-  // `ResolveNegativeIndices`). This is skipped for boolean masks, whose
-  // positions are generated on-device by `BuildNonzeroShlo` and are guaranteed
-  // to be non-negative `[0, dim_size)`.
-  if (!has_bool_mask) {
-    TT_RETURN_IF_ERROR(
-        ResolveNegativeIndices(absl::MakeSpan(info.entries), self.sizes()));
-  }
+  // `ResolveNegativeIndices`). Boolean masks are skipped here because their
+  // positions are generated by `nonzero` and are guaranteed to be in
+  // `[0, dim_size)`.
+  TT_RETURN_IF_ERROR(
+      ResolveNegativeIndices(absl::MakeSpan(entries), self.sizes()));
 
+  if (has_bool_mask) {
+    TT_ASSIGN_OR_RETURN(entries,
+                        ConvertBooleanIndicesToPositional(self, entries));
+  }
+  info.entries = std::move(entries);
   return info;
+}
+
+Dimensions GetBooleanMaskOutputDims(const at::Tensor& self,
+                                    const IndexEntry& mask_entry,
+                                    int64_t num_non_zero_elements) {
+  const int64_t dim_indexed = mask_entry.indexed_dim;
+  const int64_t dims_consumed = mask_entry.tensor.dim();
+  Dimensions output_dims;
+  output_dims.reserve(self.dim() - dims_consumed + 1);
+  for (int64_t i = 0; i < dim_indexed; ++i) {
+    output_dims.push_back(self.size(i));
+  }
+  output_dims.push_back(num_non_zero_elements);
+  for (int64_t i = dim_indexed + dims_consumed; i < self.dim(); ++i) {
+    output_dims.push_back(self.size(i));
+  }
+  return output_dims;
+}
+
+absl::StatusOr<Dimensions> InferIndexBroadcastShape(
+    absl::Span<const IndexEntry> entries) {
+  Dimensions broadcasted_shape = CopyIntVector(entries[0].tensor.sizes());
+  for (size_t j = 1; j < entries.size(); ++j) {
+    absl::StatusOr<Dimensions> inferred =
+        InferSize(broadcasted_shape, entries[j].tensor.sizes());
+    if (!inferred.ok()) {
+      return TT_ERROR(error::kIndexError)
+             << "failed to broadcast index tensors: "
+             << inferred.status().message();
+    }
+    broadcasted_shape = *std::move(inferred);
+  }
+  return broadcasted_shape;
 }
 
 absl::StatusOr<Dimensions> GetOutputDims(const at::Tensor& self,
@@ -372,18 +430,8 @@ absl::StatusOr<Dimensions> GetOutputDims(const at::Tensor& self,
   // `dims_consumed == 0`, so a new dimension is inserted at `dim_indexed`),
   // while leading and trailing unindexed dimensions are preserved.
   if (info.num_non_zero_elements.has_value()) {
-    const int64_t dim_indexed = info.entries[0].indexed_dim;
-    const int64_t dims_consumed = info.entries[0].tensor.dim();
-    Dimensions output_dims;
-    output_dims.reserve(self.dim() - dims_consumed + 1);
-    for (int64_t i = 0; i < dim_indexed; ++i) {
-      output_dims.push_back(self.size(i));
-    }
-    output_dims.push_back(*info.num_non_zero_elements);
-    for (int64_t i = dim_indexed + dims_consumed; i < self.dim(); ++i) {
-      output_dims.push_back(self.size(i));
-    }
-    return output_dims;
+    return GetBooleanMaskOutputDims(self, info.entries[0],
+                                    *info.num_non_zero_elements);
   }
 
   // The shape of the output tensor is the combination of the shape of the
@@ -391,13 +439,14 @@ absl::StatusOr<Dimensions> GetOutputDims(const at::Tensor& self,
   // the input tensor. Unless the indexed dimensions are consecutive, they will
   // be mapped to the first dimension of the output. See
   // https://numpy.org/devdocs/user/basics.indexing.html#combining-advanced-and-basic-indexing.
-  Dimensions broadcasted_index_shape;
-  Dimensions unindexed_dims_shape;
+  const std::vector<IndexEntry>& entries = info.entries;
+  TT_ASSIGN_OR_RETURN(Dimensions broadcasted_index_shape,
+                      InferIndexBroadcastShape(entries));
 
+  Dimensions unindexed_dims_shape;
   bool indexed_dimensions_consecutive = true;
   bool has_zero_indexed_dim = false;
 
-  const std::vector<IndexEntry>& entries = info.entries;
   for (int i = 0, j = 0; i < self.dim(); ++i) {
     if (j < entries.size() && i == entries[j].indexed_dim) {
       has_zero_indexed_dim |= (self.size(i) == 0);
@@ -405,12 +454,7 @@ absl::StatusOr<Dimensions> GetOutputDims(const at::Tensor& self,
           entries[j - 1].indexed_dim != i - 1) {
         indexed_dimensions_consecutive = false;
       }
-
-      TT_ASSIGN_OR_RETURN(
-          broadcasted_index_shape,
-          InferSize(broadcasted_index_shape, entries[j].tensor.sizes()));
-
-      j++;
+      ++j;
     } else {
       unindexed_dims_shape.push_back(self.size(i));
     }
@@ -453,6 +497,8 @@ at::Tensor& AtenIndexTensorOut(
                         "This is being tracked by the dimensions variable"),
        out),
       {
+        TT_THROW_IF_ERROR(ValidateOutDtype(out, self.scalar_type(),
+                                           /*allow_out_dtype_cast=*/false));
         TT_ASSIGN_OR_THROW(std::vector<IndexEntry> entries,
                            ParseIndexEntries(self, indices_list_opt));
         TT_ASSIGN_OR_THROW(IndicesInfo info,
