@@ -48,6 +48,15 @@ jax_op = pallas.jax_op
 P = jax.sharding.PartitionSpec
 Category = verifier.FindingCategory
 STATIC = verifier.VerificationMode.STATIC
+
+# Whether this JAX release passes `decrement` to `semaphore_wait` as a static
+# equation parameter (a traced flag then fails tracing) rather than as an
+# operand in `args_tree` (a traced flag is then silently ignored by Mosaic).
+_SEMAPHORE_WAIT_DECREMENT_IS_STATIC = (
+    "decrement" in inspect.signature(
+        inspect.getmodule(pl.semaphore_wait).semaphore_wait_p.abstract_eval
+    ).parameters
+)
 HBM_SPEC = pl.BlockSpec(memory_space=pltpu.MemorySpace.HBM)
 
 
@@ -1655,10 +1664,8 @@ class KernelVerifierTest(seed_test_utils.RepeatableTest):
     self.assertTrue(dc_rep.passed, msg=dc_rep.summary())
 
     # 4. Flow-insensitive compile-legality checks: dead `@pl.when` v5e regular
-    # DMA, barrier semaphore in `dma_start`, dynamic `decrement` in
-    # `semaphore_wait`, `jax.empty_ref(pltpu.HBM(...))`, and argument-bound v5e
-    # mesh target unification.
-    x8 = jax.ShapeDtypeStruct((8, 128), jnp.float32)
+    # DMA, barrier semaphore in `dma_start`, `jax.empty_ref(pltpu.HBM(...))`,
+    # and argument-bound v5e mesh target unification.
 
     def dead_branch_v5e_regular_dma(
         x: jax.Array, *, mesh: jax.sharding.Mesh
@@ -1757,6 +1764,10 @@ class KernelVerifierTest(seed_test_utils.RepeatableTest):
     )
     self.assertIn("barrier semaphore", barrier_rep.summary())
 
+  def _verify_dynamic_decrement_wait(self) -> verifier.VerificationReport:
+    """Verifies a kernel that passes a traced `decrement` to `semaphore_wait`."""
+    x8 = jax.ShapeDtypeStruct((8, 128), jnp.float32)
+
     def dynamic_decrement_wait(flag: jax.Array, x: jax.Array) -> jax.Array:
       def kernel(flag_smem, x_ref, o_ref, sem):
         pl.semaphore_signal(sem, 1)
@@ -1774,17 +1785,34 @@ class KernelVerifierTest(seed_test_utils.RepeatableTest):
           ),
       )(flag, x)
 
-    dyn_dec_rep = verifier.verify(
+    return verifier.verify(
         dynamic_decrement_wait,
         (jax.ShapeDtypeStruct((1,), jnp.int32), x8),
         mode=STATIC,
     )
-    self.assertFalse(dyn_dec_rep.passed, msg=dyn_dec_rep.summary())
+
+  def test_dynamic_semaphore_wait_decrement_fails_lowering(self):
+    if not _SEMAPHORE_WAIT_DECREMENT_IS_STATIC:
+      self.skipTest("this JAX release traces `decrement` as an operand")
+    # JAX rejects a traced `decrement` while tracing the kernel.
+    report = self._verify_dynamic_decrement_wait()
+    self.assertFalse(report.passed, msg=report.summary())
     self.assertNotEmpty(
-        dyn_dec_rep.findings_by_category(
-            Category.HARDWARE_CONSTRAINT_VIOLATION
-        ),
-        msg=dyn_dec_rep.summary(),
+        report.findings_by_category(Category.LOWERING_FAILURE),
+        msg=report.summary(),
+    )
+
+  def test_dynamic_semaphore_wait_decrement_flagged_by_model_check(self):
+    if _SEMAPHORE_WAIT_DECREMENT_IS_STATIC:
+      self.skipTest(
+          "this JAX release rejects a traced `decrement` when tracing"
+      )
+    # Mosaic silently ignores a traced `decrement`, so the model check flags it.
+    report = self._verify_dynamic_decrement_wait()
+    self.assertFalse(report.passed, msg=report.summary())
+    self.assertNotEmpty(
+        report.findings_by_category(Category.HARDWARE_CONSTRAINT_VIOLATION),
+        msg=report.summary(),
     )
 
   def test_empty_ref_hbm_allocation_rejected(self):
