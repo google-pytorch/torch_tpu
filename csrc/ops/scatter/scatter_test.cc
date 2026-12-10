@@ -21,6 +21,7 @@
 #include <cstdint>
 #include <string>
 
+#include "absl/status/statusor.h"
 #include "csrc/common/status_test_utils.h"
 #include "gtest/gtest.h"
 #include "llvm/ADT/ArrayRef.h"
@@ -176,6 +177,126 @@ INSTANTIATE_TEST_SUITE_P(
             .expect_row_scatter = false,
         }),
     [](const testing::TestParamInfo<RowBroadcastCase>& info) {
+      return info.param.name;
+    });
+
+struct ComplexMeanCase {
+  std::string name;
+  mlir::ElementType element_type;
+  ScatterIncludeSelf include_self;
+};
+
+class ScatterComplexMeanTest : public testing::TestWithParam<ComplexMeanCase> {
+ protected:
+  ScatterComplexMeanTest()
+      : context_(), module_builder_(context_, mlir::unknownLoc(context_)) {
+    mlir::DialectRegistry registry;
+    mlir::stablehlo::registerAllDialects(registry);
+    context_.appendDialectRegistry(registry);
+    context_.loadAllAvailableDialects();
+  }
+
+  mlir::Type ComplexElemType() {
+    return mlir::getElementType(context_, GetParam().element_type);
+  }
+
+  mlir::Type RealElemType() {
+    return mlir::cast<mlir::ComplexType>(ComplexElemType()).getElementType();
+  }
+
+  absl::StatusOr<mlir::OwningOpRef<mlir::ModuleOp>> BuildMeanModule() {
+    const ComplexMeanCase& tc = GetParam();
+    const mlir::Type complex_elem_type = ComplexElemType();
+    const mlir::Type i64 = mlir::IntegerType::get(&context_, 64);
+
+    mlir::func::FunctionBuilder fb(module_builder_, "main");
+    mlir::MlirOp self = mlir::func::Argument(
+        fb, mlir::RankedTensorType::get({8, 2}, complex_elem_type));
+    mlir::MlirOp index =
+        mlir::func::Argument(fb, mlir::RankedTensorType::get({3, 2}, i64));
+    mlir::MlirOp src = mlir::func::Argument(
+        fb, mlir::RankedTensorType::get({3, 2}, complex_elem_type));
+
+    absl::StatusOr<mlir::MlirOp> result =
+        BuildScatterShlo(self, /*dim=*/0, index, src, ScatterOp::kMean,
+                         tc.element_type, tc.include_self);
+    if (!result.ok()) {
+      return result.status();
+    }
+    mlir::func::Return(fb, *result);
+    return module_builder_.build();
+  }
+
+  mlir::MLIRContext context_;
+  mlir::ModuleBuilder module_builder_;
+};
+
+TEST_P(ScatterComplexMeanTest, ComparesCountsInRealComponentType) {
+  TT_ASSERT_OK_AND_ASSIGN(mlir::OwningOpRef<mlir::ModuleOp> module,
+                          BuildMeanModule());
+  ASSERT_TRUE(mlir::succeeded(mlir::verify(*module)));
+
+  const mlir::Type real_elem_type = RealElemType();
+  int compare_count = 0;
+  module->walk([&](mlir::stablehlo::CompareOp op) {
+    ++compare_count;
+    const auto lhs_type =
+        mlir::cast<mlir::RankedTensorType>(op.getLhs().getType());
+    EXPECT_EQ(lhs_type.getElementType(), real_elem_type);
+  });
+  EXPECT_GT(compare_count, 0);
+}
+
+TEST_P(ScatterComplexMeanTest, DividesComponentWiseAndRecombines) {
+  TT_ASSERT_OK_AND_ASSIGN(mlir::OwningOpRef<mlir::ModuleOp> module,
+                          BuildMeanModule());
+  ASSERT_TRUE(mlir::succeeded(mlir::verify(*module)));
+
+  const mlir::Type real_elem_type = RealElemType();
+  const mlir::Type complex_elem_type = ComplexElemType();
+  int div_count = 0;
+  module->walk([&](mlir::stablehlo::DivOp op) {
+    ++div_count;
+    const auto res_type =
+        mlir::cast<mlir::RankedTensorType>(op.getResult().getType());
+    EXPECT_EQ(res_type.getElementType(), real_elem_type);
+  });
+  EXPECT_EQ(div_count, 2);
+
+  int complex_count = 0;
+  module->walk([&](mlir::stablehlo::ComplexOp op) {
+    ++complex_count;
+    const auto res_type =
+        mlir::cast<mlir::RankedTensorType>(op.getResult().getType());
+    EXPECT_EQ(res_type.getElementType(), complex_elem_type);
+  });
+  EXPECT_EQ(complex_count, 1);
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    ComplexMeanCases, ScatterComplexMeanTest,
+    testing::Values(
+        ComplexMeanCase{
+            .name = "Complex64IncludeSelf",
+            .element_type = mlir::ElementType::COMPLEXF32,
+            .include_self = ScatterIncludeSelf::kYes,
+        },
+        ComplexMeanCase{
+            .name = "Complex64ExcludeSelf",
+            .element_type = mlir::ElementType::COMPLEXF32,
+            .include_self = ScatterIncludeSelf::kNo,
+        },
+        ComplexMeanCase{
+            .name = "Complex128IncludeSelf",
+            .element_type = mlir::ElementType::COMPLEXF64,
+            .include_self = ScatterIncludeSelf::kYes,
+        },
+        ComplexMeanCase{
+            .name = "Complex128ExcludeSelf",
+            .element_type = mlir::ElementType::COMPLEXF64,
+            .include_self = ScatterIncludeSelf::kNo,
+        }),
+    [](const testing::TestParamInfo<ComplexMeanCase>& info) {
       return info.param.name;
     });
 
