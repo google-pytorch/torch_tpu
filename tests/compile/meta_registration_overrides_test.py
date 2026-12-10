@@ -21,6 +21,7 @@ from absl.testing import absltest
 from absl.testing import parameterized
 import torch
 from torch._subclasses import fake_tensor
+from torch.fx.experimental import symbolic_shapes
 from torch_tpu import _loader
 from torch_tpu._internal.compile import meta_registration_overrides
 
@@ -118,6 +119,50 @@ class MetaOverridesTest(parameterized.TestCase):  # ABSLTEST_OK=No RNG used.
       self.assertEqual(tpu_out.shape, x.shape)
       self.assertEqual(tpu_out.dtype, x.dtype)
       self.assertTrue(tpu_out.is_contiguous())
+
+  def test_masked_scatter_inplace_meta_checks_broadcast_and_couples_dims(
+      self,
+  ) -> None:
+    shape_env = symbolic_shapes.ShapeEnv(duck_shape=False)
+    with fake_tensor.FakeTensorMode(shape_env=shape_env):
+      s_x = shape_env.create_symintnode(
+          shape_env.create_symbol(
+              4, source=torch._dynamo.source.LocalSource("s_x")
+          ),
+          hint=4,
+      )
+      s_m = shape_env.create_symintnode(
+          shape_env.create_symbol(
+              4, source=torch._dynamo.source.LocalSource("s_m")
+          ),
+          hint=4,
+      )
+      s_b = shape_env.create_symintnode(
+          shape_env.create_symbol(
+              3, source=torch._dynamo.source.LocalSource("s_b")
+          ),
+          hint=3,
+      )
+      # Run on CPU to match FakeTensor dimension-coupling discovery.
+      x = torch.empty((s_b, s_x), dtype=torch.float32, device="cpu")
+      mask = torch.empty((1, s_m), dtype=torch.bool, device="cpu")
+      source = torch.empty((12,), dtype=torch.float32, device="cpu")
+      out = aten.masked_scatter_.default(x, mask, source)
+      self.assertIs(out, x)
+      self.assertEqual(
+          shape_env.replace(s_m.node.expr), shape_env.replace(s_x.node.expr)
+      )
+
+      with self.assertRaisesRegex(  # ASSERT_RAISES_OK=Meta broadcast validation.
+          RuntimeError,
+          r"output with shape torch\.Size\(\[1, 3\]\) doesn't match the"
+          r" broadcast shape \(4, 3\)",
+      ):
+        aten.masked_scatter_.default(
+            torch.empty((1, 3), dtype=torch.float32, device="cpu"),
+            torch.empty((4, 3), dtype=torch.bool, device="cpu"),
+            torch.empty((12,), dtype=torch.float32, device="cpu"),
+        )
 
 
 if __name__ == "__main__":
