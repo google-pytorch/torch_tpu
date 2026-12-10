@@ -95,6 +95,14 @@ torch_tpu_py_library(
 )
 
 torch_tpu_py_library(
+    name = "rewrite_views_to_reshape",
+    srcs = ["rewrite_views_to_reshape.py"],
+    deps = [
+        "//shims/torch:pytorch",
+    ],
+)
+
+torch_tpu_py_library(
     name = "sink_get_attr_constants",
     srcs = ["sink_get_attr_constants.py"],
     deps = [

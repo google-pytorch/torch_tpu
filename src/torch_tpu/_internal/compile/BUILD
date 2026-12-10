@@ -68,6 +68,7 @@ torch_tpu_py_library(
         "//src/torch_tpu/_internal/compile/fx_passes:mark_embedded_constants",
         "//src/torch_tpu/_internal/compile/fx_passes:propagate_symints",
         "//src/torch_tpu/_internal/compile/fx_passes:reorder_symints",
+        "//src/torch_tpu/_internal/compile/fx_passes:rewrite_views_to_reshape",
         "//src/torch_tpu/_internal/compile/fx_passes:sink_get_attr_constants",
         "//src/torch_tpu/_internal/distributed:collective_ops",
         "//src/torch_tpu/_internal/distributed:handshake",
