@@ -22,6 +22,7 @@ from torch_tpu._internal import execution_mode
 from torch_tpu._internal import testing as tt_testing
 from torch_tpu._internal.utils import test_utils as utils
 from tests import op_testing
+from tests import oss_utils
 from tests import seed_test_utils
 
 EagerMode: TypeAlias = execution_mode.EagerMode
@@ -2832,6 +2833,52 @@ class DynamismTest(seed_test_utils.RepeatableTest):
         a,
         b,
     )
+
+  @oss_utils.skip_if_libtpu_version(
+      lambda v: v < (0, 0, 54),
+      "Requires libtpu >= 0.0.54 for 1-byte multi-dim dynamic layouts.",
+  )
+  def test_masked_scatter_compiled_bounded_dynamism(self) -> None:
+    # Compiled masked_scatter reused across multiple runtime shapes without
+    # recompilation, including non-outer bounded dim 1.
+    compiled = torch.compile(torch.masked_scatter, backend="tpu")
+    x1 = torch.randn(5, 3)
+    m1 = torch.tensor([
+        [True, False, True],
+        [False, True, False],
+        [True, True, False],
+        [False, False, True],
+        [True, False, False],
+    ])
+    s1 = torch.randn(5, 8) + 3.0
+    x1_tpu, m1_tpu, s1_tpu = (
+        x1.to(self.device),
+        m1.to(self.device),
+        s1.to(self.device),
+    )
+    torch._dynamo.mark_dynamic(x1_tpu, 1, min=2, max=16)
+    torch._dynamo.mark_dynamic(m1_tpu, 1, min=2, max=16)
+    utils.assert_close(
+        compiled(x1_tpu, m1_tpu, s1_tpu).cpu(),
+        torch.masked_scatter(x1, m1, s1),
+    )
+
+    x2 = torch.randn(5, 7)
+    m2 = torch.tensor([
+        [True, False, True, False, True, False, True],
+        [False, True, False, True, False, True, False],
+        [True, True, False, False, True, True, False],
+        [False, False, True, True, False, False, True],
+        [True, False, False, True, False, True, False],
+    ])
+    s2 = torch.randn(5, 8) + 3.0
+    with torch._dynamo.config.patch(error_on_recompile=True):
+      utils.assert_close(
+          compiled(
+              x2.to(self.device), m2.to(self.device), s2.to(self.device)
+          ).cpu(),
+          torch.masked_scatter(x2, m2, s2),
+      )
 
 
 if __name__ == "__main__":
