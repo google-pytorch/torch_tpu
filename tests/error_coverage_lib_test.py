@@ -19,11 +19,12 @@ import os
 from unittest import mock
 
 from absl.testing import absltest
+from absl.testing import parameterized
 from tests import error_coverage_lib
 from tests import repo_paths
 
 
-class GetErrorMacroLocsTest(absltest.TestCase):  # ABSLTEST_OK=No RNG used.
+class GetErrorMacroLocsTest(parameterized.TestCase):  # ABSLTEST_OK=No RNG used.
 
   def test_skips_test_files(self):
     self.assertEqual(error_coverage_lib.get_error_macro_locs("foo_test.cc"), [])
@@ -60,6 +61,110 @@ absl::Status Foo(int x) {
             (13, False, "TT_RET_CHECK"),
         ],
     )
+
+  def test_ignores_multiline_block_comments_but_keeps_string_literals(self):
+    cpp_file = self.create_tempfile(
+        "comments.cc",
+        content="""\
+/*
+  return TT_ERROR(error::kInternal);
+  #if TT_TORCH_VERSION_GE(2, 16)
+*/
+absl::Status Foo() {
+  const char* s = "/* not a comment";
+  return TT_ERROR(error::kInvalidArgument) << s;
+}
+absl::Status Bar() {
+  /* inline comment */ return TT_RET_CHECK(false, error::kInternal);
+}
+""",
+    )
+    locs = error_coverage_lib.get_error_macro_locs(
+        cpp_file.full_path, torch_version=(2, 14)
+    )
+    self.assertEqual(
+        [(loc.line_num, loc.macro) for loc in locs],
+        [(7, "TT_ERROR"), (10, "TT_RET_CHECK")],
+    )
+
+  def test_multiline_define_with_block_comment_continuations(self):
+    cpp_file = self.create_tempfile(
+        "macro_comment.h",
+        content="""\
+#define MY_KERNEL(x) \\
+  /* Multi-line block comment inside a macro \\
+   * with trailing backslash continuations. \\
+   */ \\
+  do { \\
+    if (!(x)) { \\
+      return TT_ERROR(error::kInternal); \\
+    } \\
+  } while (0)
+
+absl::Status RealFunc() {
+  return TT_ERROR(error::kInvalidArgument);
+}
+""",
+    )
+    locs = error_coverage_lib.get_error_macro_locs(
+        cpp_file.full_path, torch_version=(2, 16)
+    )
+    self.assertEqual(
+        [(loc.line_num, loc.macro) for loc in locs],
+        [(12, "TT_ERROR")],
+    )
+
+  @parameterized.named_parameters(
+      ("older_2_14", (2, 14), [2, 11, 14, 23, 30, 32]),
+      ("middle_2_15", (2, 15), [2, 9, 18, 23, 27, 30, 32]),
+      ("newer_2_16", (2, 16), [2, 6, 21, 23, 27, 30, 32]),
+      ("unfiltered", None, [2, 6, 9, 11, 14, 18, 21, 23, 27, 30, 32]),
+  )
+  def test_filters_torch_version_preprocessor_branches(
+      self, torch_version, expected_lines
+  ):
+    cpp_file = self.create_tempfile(
+        "versioned.cc",
+        content="""\
+absl::Status Always() {
+  return TT_ERROR(error::kInternal);
+}
+#if TT_TORCH_VERSION_GE(2, 16)  // trailing comment
+absl::Status V16() {
+  return TT_ERROR(error::kInvalidArgument);
+}
+#elif TT_TORCH_VERSION_GE(2, 15)
+absl::Status V15() { return TT_RET_CHECK(false, error::kInternal); }
+#else
+absl::Status Old() { return TT_CHECK_THROW(false, error::kInternal); }
+#endif
+#if !TT_TORCH_VERSION_GE(2, 15)
+absl::Status Pre15() { return TT_ERROR(error::kInternal); }
+#endif
+#if TT_TORCH_VERSION_GE(2, 15) && \\
+    !TT_TORCH_VERSION_GE(2, 16)
+absl::Status Only15() { return TT_ERROR(error::kInternal); }
+#endif
+#if defined(FOO) && TT_TORCH_VERSION_GE(2, 16)
+absl::Status FooAnd16() { return TT_ERROR(error::kInternal); }
+#else
+absl::Status NotFooOrOld() { return TT_ERROR(error::kInternal); }
+#endif
+#if !(TT_TORCH_VERSION_GE(2, 15) && TT_TORCH_VERSION_GE(2, 14))
+#else
+absl::Status Inverted() { return TT_ERROR(error::kInternal); }
+#endif
+#ifdef UNKNOWN_FEATURE
+absl::Status UnknownA() { return TT_ERROR(error::kInternal); }
+#else
+absl::Status UnknownB() { return TT_ERROR(error::kInternal); }
+#endif
+""",
+    )
+    locs = error_coverage_lib.get_error_macro_locs(
+        cpp_file.full_path, torch_version=torch_version
+    )
+    self.assertEqual([loc.line_num for loc in locs], expected_lines)
 
 
 class CanonicalizePathTest(absltest.TestCase):  # ABSLTEST_OK=No RNG used.
@@ -189,6 +294,106 @@ class GetFileToLocsTest(absltest.TestCase):  # ABSLTEST_OK=No RNG used.
         ValueError, "csrc/common/environment.cc"
     ):
       error_coverage_lib.get_file_to_locs(repo_root)
+
+  def test_tracks_files_whose_coverable_macros_are_all_version_gated(self):
+    repo_root = self.create_tempdir().full_path
+    self._create_file(
+        repo_root,
+        "csrc/ops/gated.cc",
+        "#if TT_TORCH_VERSION_GE(2, 16)\n"
+        "absl::Status F() { return TT_ERROR(error::kInternal); }\n"
+        "#endif\n",
+    )
+    self._create_file(
+        repo_root,
+        "csrc/ops/mixed.cc",
+        "absl::Status G() { TT_RETURN_IF_ERROR(absl::OkStatus()); }\n"
+        "#if TT_TORCH_VERSION_GE(2, 16)\n"
+        "absl::Status H() { return TT_ERROR(error::kInternal); }\n"
+        "#endif\n",
+    )
+    self._create_file(
+        repo_root,
+        "csrc/ops/partial.cc",
+        "absl::Status A() { return TT_ERROR(error::kInternal); }\n"
+        "#if TT_TORCH_VERSION_GE(2, 16)\n"
+        "absl::Status B() { return TT_ERROR(error::kInternal); }\n"
+        "#endif\n",
+    )
+    self._create_file(
+        repo_root,
+        "csrc/ops/no_coverable.cc",
+        "absl::Status C() { TT_RETURN_IF_ERROR(absl::OkStatus()); }\n",
+    )
+    self._create_file(
+        repo_root,
+        "google/csrc/internal_gated.cc",
+        "#if TT_TORCH_VERSION_GE(2, 16)\n"
+        "absl::Status D() { return TT_ERROR(error::kInternal); }\n"
+        "#endif\n",
+    )
+
+    scan_old = error_coverage_lib.scan_repo_error_macros(
+        repo_root, torch_version=(2, 14)
+    )
+    self.assertCountEqual(
+        scan_old.file_to_locs.keys(),
+        [
+            "csrc/ops/mixed.cc",
+            "csrc/ops/partial.cc",
+            "csrc/ops/no_coverable.cc",
+        ],
+    )
+    self.assertCountEqual(
+        scan_old.version_gated_files,
+        ["csrc/ops/gated.cc", "csrc/ops/mixed.cc", "csrc/ops/partial.cc"],
+    )
+
+    scan_new = error_coverage_lib.scan_repo_error_macros(
+        repo_root, torch_version=(2, 16)
+    )
+    self.assertCountEqual(
+        scan_new.file_to_locs.keys(),
+        [
+            "csrc/ops/gated.cc",
+            "csrc/ops/mixed.cc",
+            "csrc/ops/partial.cc",
+            "csrc/ops/no_coverable.cc",
+        ],
+    )
+    self.assertEmpty(scan_new.version_gated_files)
+
+  def test_legacy_else_and_negated_branches_not_version_gated_on_latest(self):
+    repo_root = self.create_tempdir().full_path
+    self._create_file(
+        repo_root,
+        "csrc/ops/if_else.cc",
+        "#if TT_TORCH_VERSION_GE(2, 16)\n"
+        "absl::Status NewPath() { return TT_ERROR(error::kInternal); }\n"
+        "#else\n"
+        "absl::Status OldPath() { return TT_ERROR(error::kInternal); }\n"
+        "#endif\n",
+    )
+    self._create_file(
+        repo_root,
+        "csrc/ops/legacy_only.cc",
+        "#if !TT_TORCH_VERSION_GE(2, 15)\n"
+        "absl::Status Legacy() { return TT_ERROR(error::kInternal); }\n"
+        "#endif\n",
+    )
+
+    scan_old = error_coverage_lib.scan_repo_error_macros(
+        repo_root, torch_version=(2, 14)
+    )
+    self.assertEqual(scan_old.version_gated_files, {"csrc/ops/if_else.cc"})
+
+    scan_latest = error_coverage_lib.scan_repo_error_macros(
+        repo_root, torch_version=(2, 16)
+    )
+    self.assertEmpty(scan_latest.version_gated_files)
+    self.assertCountEqual(
+        scan_latest.file_to_locs.keys(), ["csrc/ops/if_else.cc"]
+    )
 
 
 class GetPerFileCoverageTest(absltest.TestCase):  # ABSLTEST_OK=No RNG used.
@@ -483,6 +688,23 @@ class CheckCoverageTest(absltest.TestCase):  # ABSLTEST_OK=No RNG used.
     self.assertIn("csrc/a.cc", warning)
     self.assertIn("total=9, infeasible=2", warning)
     self.assertIn("total=3, infeasible=1", warning)
+
+  def test_warns_instead_of_failing_outdated_for_version_gated_files(self):
+    result = error_coverage_lib.check_coverage(
+        {
+            "csrc/gated.cc": _stats(infeasible=0, total=2),
+            "csrc/deleted.cc": _stats(infeasible=0, total=1),
+        },
+        [],
+        ignored_outdated_files={"csrc/gated.cc"},
+    )
+
+    self.assertEqual(result.regressions, [])
+    [outdated] = result.outdated
+    self.assertIn("csrc/deleted.cc", outdated)
+    [warning] = result.warnings
+    self.assertIn("csrc/gated.cc", warning)
+    self.assertIn("skipping outdated check", warning)
 
 
 class FailureMessageTest(absltest.TestCase):  # ABSLTEST_OK=No RNG used.

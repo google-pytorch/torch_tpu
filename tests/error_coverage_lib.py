@@ -35,6 +35,7 @@ import io
 import os
 import re
 import subprocess
+import sys
 import tokenize
 
 from absl import logging
@@ -297,6 +298,86 @@ def get_py_error_locs(py_file: str) -> Sequence[ErrorMacroLine]:
   return locs
 
 
+@dataclasses.dataclass(frozen=True)
+class RepoErrorMacros:
+  """Error macro scan results across a torch_tpu repository.
+
+  Attributes:
+    file_to_locs: Active error macros per canonical C++ file path.
+    version_gated_files: Canonical paths of existing files that had at least one
+      coverable error macro excluded for the requested PyTorch version that is
+      active on newer PyTorch versions.
+  """
+
+  file_to_locs: Mapping[str, Sequence[ErrorMacroLine]]
+  version_gated_files: Set[str]
+
+
+def scan_repo_error_macros(
+    repo_root: str,
+    *,
+    torch_version: tuple[int, ...] | None = None,
+) -> RepoErrorMacros:
+  """Scans all torch_tpu C++ and library Python files for error sites.
+
+  Args:
+    repo_root: The repository root, e.g. from
+      `repo_paths.get_repo_root_in_runfiles()`.
+    torch_version: Optional PyTorch version tuple (e.g. `(2, 16, 0)`). When
+      provided, error macros inside inactive `TT_TORCH_VERSION_GE(...)`
+      preprocessor branches in C++ files are excluded, and files with any
+      skipped coverable macros are recorded in `version_gated_files`.
+
+  Returns:
+    A `RepoErrorMacros` containing active error sites per canonical path and the
+    canonical paths of files with version-gated coverable macros.
+
+  Raises:
+    ValueError: If two files have the same canonical path.
+  """
+  cpp_files = _get_cpp_files(repo_root)
+  py_files = _get_py_files(repo_root)
+  file_to_locs: dict[str, Sequence[ErrorMacroLine]] = {}
+  version_gated_files: set[str] = set()
+  canonical_to_file: dict[str, str] = {}
+  with concurrent.futures.ThreadPoolExecutor() as executor:
+    cpp_results = list(
+        executor.map(
+            lambda f: (
+                f,
+                _scan_file_error_macros(f, torch_version=torch_version),
+            ),
+            cpp_files,
+        )
+    )
+    py_results = list(
+        executor.map(
+            lambda f: (f, (get_py_error_locs(f), False)),
+            py_files,
+        )
+    )
+    for src_file, (locs, has_skipped_coverable) in cpp_results + py_results:
+      if not locs and not has_skipped_coverable:
+        continue
+      path = canonicalize_path(os.path.relpath(src_file, repo_root))
+      if path.startswith(_INTERNAL_PREFIX):
+        continue
+      if locs:
+        if path in canonical_to_file:
+          raise ValueError(
+              f"{canonical_to_file[path]} and {src_file} have the same"
+              f" canonical path {path}."
+          )
+        canonical_to_file[path] = src_file
+        file_to_locs[path] = locs
+      if has_skipped_coverable:
+        version_gated_files.add(path)
+  return RepoErrorMacros(
+      file_to_locs=file_to_locs,
+      version_gated_files=frozenset(version_gated_files),
+  )
+
+
 def get_file_to_locs(repo_root: str) -> Mapping[str, Sequence[ErrorMacroLine]]:
   """Scans all torch_tpu C++ and library Python files for error sites.
 
@@ -312,31 +393,7 @@ def get_file_to_locs(repo_root: str) -> Mapping[str, Sequence[ErrorMacroLine]]:
   Raises:
     ValueError: If two files have the same canonical path.
   """
-  cpp_files = _get_cpp_files(repo_root)
-  py_files = _get_py_files(repo_root)
-  file_to_locs: dict[str, Sequence[ErrorMacroLine]] = {}
-  canonical_to_file: dict[str, str] = {}
-  with concurrent.futures.ThreadPoolExecutor() as executor:
-    cpp_results = list(
-        executor.map(lambda f: (f, get_error_macro_locs(f)), cpp_files)
-    )
-    py_results = list(
-        executor.map(lambda f: (f, get_py_error_locs(f)), py_files)
-    )
-    for src_file, locs in cpp_results + py_results:
-      if not locs:
-        continue
-      path = canonicalize_path(os.path.relpath(src_file, repo_root))
-      if path.startswith(_INTERNAL_PREFIX):
-        continue
-      if path in canonical_to_file:
-        raise ValueError(
-            f"{canonical_to_file[path]} and {src_file} have the same canonical"
-            f" path {path}."
-        )
-      canonical_to_file[path] = src_file
-      file_to_locs[path] = locs
-  return file_to_locs
+  return scan_repo_error_macros(repo_root).file_to_locs
 
 
 class SourceLoc:
@@ -380,41 +437,228 @@ _TT_ERROR_API_RE = re.compile(
 # Matches an ERROR_COV_INFEASIBLE comment.
 _COV_INFEASIBLE_RE = re.compile(r".*\bERROR_COV_INFEASIBLE\s*=.+")
 
+# Matches C++ string/char literals and single-line or multiline comments.
+_CPP_COMMENT_OR_LITERAL_RE = re.compile(
+    r'"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])*\'|//[^\n]*|/\*.*?\*/',
+    re.DOTALL,
+)
 
-def get_error_macro_locs(cpp_file: str) -> list[ErrorMacroLine]:
+# Matches preprocessor conditional directives.
+_PP_DIRECTIVE_RE = re.compile(
+    r"^#\s*(ifdef|ifndef|if|elifdef|elifndef|elif|else|endif)\b(.*)$"
+)
+
+_TORCH_VERSION_GE_RE = re.compile(
+    r"\bTT_TORCH_VERSION_GE\s*\(\s*(\d+)\s*,\s*(\d+)\s*\)"
+)
+
+# Matches C++ logical negation (`!`), excluding inequality (`!=`).
+_LOGICAL_NOT_RE = re.compile(r"!(?!=)")
+
+# Sentinel newer than any real PyTorch version, used to tell whether an inactive
+# branch belongs to a newer PyTorch version (as opposed to a legacy `#else` or
+# `!TT_TORCH_VERSION_GE(...)` fallback).
+_FUTURE_TORCH_VERSION = (sys.maxsize, 0)
+
+
+def _eval_bool_ast(node: ast.AST) -> bool | None:
+  """Evaluates a boolean Python AST node using three-valued logic.
+
+  Returns `True` or `False` when `node` resolves definitively, or `None` for
+  unknown subexpressions (such as unresolved identifiers or unsupported nodes).
+  """
+  if isinstance(node, ast.Constant) and isinstance(node.value, bool):
+    return node.value
+  if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
+    operand = _eval_bool_ast(node.operand)
+    return None if operand is None else not operand
+  if isinstance(node, ast.BoolOp):
+    values = [_eval_bool_ast(child) for child in node.values]
+    if isinstance(node.op, ast.And):
+      if False in values:
+        return False
+      return True if all(values) else None
+    if isinstance(node.op, ast.Or):
+      if True in values:
+        return True
+      return False if all(value is False for value in values) else None
+  return None
+
+
+def _eval_version_expr(
+    expr: str, torch_version: tuple[int, ...]
+) -> bool | None:
+  """Evaluates a C++ `#if`/`#elif` expression with three-valued logic.
+
+  Args:
+    expr: Preprocessor condition expression following `#if` or `#elif`.
+    torch_version: Active PyTorch version tuple (e.g. `(2, 16, 0)`).
+
+  Returns:
+    `True` or `False` when the expression resolves definitively from
+    `torch_version`, or `None` when it cannot be determined from `torch_version`
+    alone (e.g. expressions without `TT_TORCH_VERSION_GE`, unresolved macros, or
+    unsupported syntax).
+  """
+  if "TT_TORCH_VERSION_GE" not in expr:
+    return None
+  py_expr = _TORCH_VERSION_GE_RE.sub(
+      lambda match: str(
+          torch_version >= (int(match.group(1)), int(match.group(2)))
+      ),
+      expr,
+  )
+  py_expr = (
+      _LOGICAL_NOT_RE.sub(" not ", py_expr)
+      .replace("&&", " and ")
+      .replace("||", " or ")
+  )
+  try:
+    tree = ast.parse(py_expr.strip(), mode="eval").body
+  except SyntaxError:
+    return None
+  return _eval_bool_ast(tree)
+
+
+@dataclasses.dataclass
+class _CondFrame:
+  """State of an active C++ preprocessor conditional block."""
+
+  parent_active: bool
+  branch_active: bool
+  known_taken: bool
+
+
+def _update_cond_stack(
+    cond_stack: list[_CondFrame],
+    directive: str,
+    torch_version: tuple[int, ...],
+) -> None:
+  """Updates `cond_stack` for a joined C++ preprocessor directive."""
+  match = _PP_DIRECTIVE_RE.match(directive)
+  if match is None:
+    return
+  kind = match.group(1)
+  expr = match.group(2).strip()
+  parent_active = not cond_stack or cond_stack[-1].branch_active
+
+  if kind in ("if", "ifdef", "ifndef"):
+    val = _eval_version_expr(expr, torch_version) if kind == "if" else None
+    cond_stack.append(
+        _CondFrame(
+            parent_active, parent_active and val is not False, val is True
+        )
+    )
+    return
+
+  if not cond_stack:
+    return
+  frame = cond_stack[-1]
+  if kind == "endif":
+    cond_stack.pop()
+  elif kind == "else":
+    frame.branch_active = frame.parent_active and not frame.known_taken
+    frame.known_taken = True
+  else:  # elif / elifdef / elifndef
+    val = (
+        _eval_version_expr(expr, torch_version)
+        if kind == "elif" and not frame.known_taken
+        else None
+    )
+    frame.branch_active = (
+        frame.parent_active and not frame.known_taken and val is not False
+    )
+    frame.known_taken = frame.known_taken or val is True
+
+
+def _scan_file_error_macros(
+    cpp_file: str,
+    *,
+    torch_version: tuple[int, ...] | None = None,
+) -> tuple[list[ErrorMacroLine], bool]:
+  """Scans a C++ file for active error macros and skipped coverable macros."""
+  if cpp_file.endswith(("_test.cc", "_test_helper.h")):
+    return [], False
+  macro_lines: list[ErrorMacroLine] = []
+  has_skipped_coverable = False
+  in_preprocessor = False
+  directive_parts: list[str] = []
+  cond_stack: list[_CondFrame] = []
+  future_cond_stack: list[_CondFrame] = []
+
+  with open(cpp_file, "r") as f:
+    raw_text = f.read()
+  code_text = _CPP_COMMENT_OR_LITERAL_RE.sub(
+      lambda match: (
+          match.group(0)
+          if match.group(0)[0] in ('"', "'")
+          else "\n" * match.group(0).count("\n") + " "
+      ),
+      raw_text,
+  )
+  for line_num, (raw_line, code_line) in enumerate(
+      zip(raw_text.split("\n"), code_text.split("\n"), strict=True), start=1
+  ):
+    code_line = code_line.strip()
+
+    if in_preprocessor or code_line.startswith("#"):
+      # C++ splices trailing `\` continuations before stripping comments, so
+      # inspect `raw_line` to keep `#define` blocks containing `/* ... \ ... */`
+      # comments inside the preprocessor directive.
+      continued = raw_line.rstrip().endswith("\\")
+      part = code_line[:-1].rstrip() if code_line.endswith("\\") else code_line
+      directive_parts.append(part)
+      if continued:
+        in_preprocessor = True
+      else:
+        in_preprocessor = False
+        if torch_version is not None:
+          joined_directive = " ".join(directive_parts)
+          _update_cond_stack(cond_stack, joined_directive, torch_version)
+          _update_cond_stack(
+              future_cond_stack, joined_directive, _FUTURE_TORCH_VERSION
+          )
+        directive_parts.clear()
+      continue
+
+    if not code_line or code_line.startswith('"'):
+      continue
+
+    match = _TT_ERROR_API_RE.search(code_line)
+    if match:
+      macro_name = match.group(1)
+      is_active = not cond_stack or cond_stack[-1].branch_active
+      if is_active:
+        # If we cannot find the ERROR_COV_INFEASIBLE comment, we assume the
+        # error macro is feasible to test.
+        cov_feasible = _COV_INFEASIBLE_RE.match(raw_line) is None
+        macro_lines.append(ErrorMacroLine(line_num, cov_feasible, macro_name))
+      elif macro_name in _NEED_TO_COVER_MACROS and (
+          not future_cond_stack or future_cond_stack[-1].branch_active
+      ):
+        has_skipped_coverable = True
+  return macro_lines, has_skipped_coverable
+
+
+def get_error_macro_locs(
+    cpp_file: str,
+    *,
+    torch_version: tuple[int, ...] | None = None,
+) -> list[ErrorMacroLine]:
   """Scans a C++ file for error macros.
 
   Args:
     cpp_file: The C++ filepath to scan.
+    torch_version: Optional PyTorch version tuple. When provided, error macros
+      inside inactive `TT_TORCH_VERSION_GE(...)` preprocessor branches are
+      excluded.
 
   Returns:
     The 1-based line numbers of the error macros found in the file, or an empty
     list if the file is a test file. The numbers are 1-based and sorted in
     ascending order.
   """
-
-  if cpp_file.endswith(("_test.cc", "_test_helper.h")):
-    return []
-  macro_lines = []
-  in_preprocessor = False
-  with open(cpp_file, "r") as f:
-    for line_num, line in enumerate(f, start=1):
-      line = line.strip()
-
-      # Ignore comments and preprocessor directives.
-      if in_preprocessor or line.startswith("#"):
-        in_preprocessor = line.endswith("\\")
-        continue
-      if line.startswith(("//", '"')):
-        continue
-
-      m = _TT_ERROR_API_RE.search(line)
-      if m:
-        # If we cannot find the ERROR_COV_INFEASIBLE comment, we assume the
-        # error macro is feasible to test.
-        cov_feasible = _COV_INFEASIBLE_RE.match(line) is None
-        macro_lines.append(ErrorMacroLine(line_num, cov_feasible, m.group(1)))
-  return macro_lines
+  return _scan_file_error_macros(cpp_file, torch_version=torch_version)[0]
 
 
 # Matches the covered locations output by the errors_test_cov target.
@@ -820,6 +1064,8 @@ class CoverageCheckResult:
 def check_coverage(
     expected_coverages: Mapping[str, Mapping[str, int]],
     actual_coverages: Sequence[CoverageForFile],
+    *,
+    ignored_outdated_files: Set[str] = frozenset(),
 ) -> CoverageCheckResult:
   """Checks the actual coverage against the coverage data file.
 
@@ -830,9 +1076,11 @@ def check_coverage(
     data file.
 
   Entries of files that no longer have error macros to cover (e.g. deleted
-  files) are outdated. This assumes that every file in the coverage data
-  file exists in both google3 and OSS: the internal files under `google/`,
-  which Copybara doesn't export, are never in it.
+  files) are outdated, unless they appear in `ignored_outdated_files` (for
+  example, files whose coverable macros are all gated out for the active
+  PyTorch version, which produce a warning instead). This assumes that every
+  file in the coverage data file exists in both google3 and OSS: the internal
+  files under `google/`, which Copybara doesn't export, are never in it.
 
   Error macros marked as ERROR_COV_INFEASIBLE but covered are reported too, as
   their tests could be removed unnoticed.
@@ -846,6 +1094,8 @@ def check_coverage(
       path.
     actual_coverages: The actual coverage of each file that has error macros to
       cover, from `get_per_file_coverage()`.
+    ignored_outdated_files: Canonical paths of existing files whose coverable
+      macros are all excluded for the active PyTorch version.
 
   Returns:
     The regressions, outdated entries, infeasible but covered error macros, and
@@ -937,10 +1187,16 @@ def check_coverage(
   actual_paths = {coverage.cpp_file for coverage in actual_coverages}
   for file_path in sorted(expected_coverages):
     if file_path not in actual_paths:
-      outdated.append(
-          f"{file_path}: the file no longer exists or has no error macros to"
-          " cover. Delete its entry."
-      )
+      if file_path in ignored_outdated_files:
+        warnings.append(
+            f"{file_path!r} has no active error macros for this PyTorch"
+            " version; skipping outdated check."
+        )
+      else:
+        outdated.append(
+            f"{file_path}: the file no longer exists or has no error macros to"
+            " cover. Delete its entry."
+        )
 
   return CoverageCheckResult(
       regressions=regressions,

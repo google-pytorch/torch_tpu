@@ -3528,6 +3528,7 @@ torch_tpu_py_test(
         ":error_coverage_lib",
         ":repo_paths",
         "//shims/absl_py/testing:absltest",
+        "//shims/absl_py/testing:parameterized",
         "//src/torch_tpu",
     ],
 )
@@ -3575,6 +3576,7 @@ torch_tpu_py_test(
         "//shims/absl_py/logging",
         "//shims/absl_py/testing:absltest",
         "//src/torch_tpu",
+        "//src/torch_tpu/_internal/utils:annotations",
     ],
 )
 
