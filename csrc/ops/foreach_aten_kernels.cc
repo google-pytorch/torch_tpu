@@ -66,6 +66,7 @@
 #include "csrc/ops/unary.h"
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/Support/LLVM.h"
+#include "stablehlo/dialect/StablehloOps.h"
 #include "stablehlo/integrations/cpp/builder/AttrTypeBuilderUtil.h"
 #include "stablehlo/integrations/cpp/builder/MlirBuilder.h"
 #include "stablehlo/integrations/cpp/builder/StablehloBuilder.h"
@@ -236,7 +237,7 @@ absl::StatusOr<mlir::SmallVector<mlir::MlirOp>> BuildForeachLerpShlo(
     mlir::MlirBuilder& builder) {
   mlir::SmallVector<mlir::MlirOp> results;
   results.reserve(self.size());
-  for (auto i = 0; i < self.size(); ++i) {
+  for (size_t i = 0; i < self.size(); ++i) {
     mlir::MlirOp current_self = self[i];
     mlir::MlirOp current_other = other[i];
     mlir::MlirOp current_weight = weight[i];
@@ -251,13 +252,54 @@ absl::StatusOr<mlir::SmallVector<mlir::MlirOp>> BuildForeachLerpShlo(
     TT_ASSIGN_OR_RETURN(current_weight,
                         CastIfNeeded(current_weight, compute_dtype));
 
-    // lerp(start, end, weight) = start + weight * (end - start)
+    // Match PyTorch's two-branch lerp formula (ATen/native/Lerp.h):
+    //   is_weight_small ? start + weight * (end - start)
+    //                   : end - (end - start) * (1 - weight)
+    // where is_weight_small is |weight| < 0.5 (real) or
+    // re(weight)^2 + im(weight)^2 < 0.25 (complex).
+    mlir::MlirOp is_weight_small;
+    mlir::MlirOp one;
+    if (IsComplex(compute_dtype)) {
+      mlir::MlirOp real_weight = mlir::stablehlo::Real(current_weight);
+      mlir::MlirOp imag_weight = mlir::stablehlo::Imag(current_weight);
+      mlir::MlirOp real_sq = mlir::stablehlo::Mul(real_weight, real_weight);
+      mlir::MlirOp imag_sq = mlir::stablehlo::Mul(imag_weight, imag_weight);
+      mlir::MlirOp norm_sq = mlir::stablehlo::Add(real_sq, imag_sq);
+      mlir::MlirOp quarter = MakeConstantLike(norm_sq, 0.25);
+      is_weight_small = mlir::stablehlo::Compare(
+          norm_sq, quarter, mlir::stablehlo::ComparisonDirection::LT);
+      mlir::MlirOp real_one = MakeConstantLike(real_weight, 1.0);
+      mlir::MlirOp real_zero = MakeConstantLike(real_weight, 0.0);
+      one = mlir::stablehlo::Complex(real_one, real_zero);
+    } else {
+      mlir::MlirOp abs_weight = mlir::stablehlo::Abs(current_weight);
+      mlir::MlirOp half = MakeConstantLike(abs_weight, 0.5);
+      is_weight_small = mlir::stablehlo::Compare(
+          abs_weight, half, mlir::stablehlo::ComparisonDirection::LT);
+      one = MakeConstantLike(current_weight, 1.0);
+    }
+
     TT_ASSIGN_OR_RETURN(mlir::MlirOp diff,
                         BuildSubShlo(current_other, current_self));
     TT_ASSIGN_OR_RETURN(mlir::MlirOp weighted_diff,
                         BuildMulShlo(current_weight, diff));
-    TT_ASSIGN_OR_RETURN(mlir::MlirOp result,
+    TT_ASSIGN_OR_RETURN(mlir::MlirOp small_weight_result,
                         BuildAddShlo(current_self, weighted_diff));
+
+    TT_ASSIGN_OR_RETURN(mlir::MlirOp one_minus_weight,
+                        BuildSubShlo(one, current_weight));
+    TT_ASSIGN_OR_RETURN(mlir::MlirOp complement_diff,
+                        BuildMulShlo(diff, one_minus_weight));
+    TT_ASSIGN_OR_RETURN(mlir::MlirOp large_weight_result,
+                        BuildSubShlo(current_other, complement_diff));
+
+    std::array<mlir::MlirOp, 3> broadcasted_ops;
+    TT_ASSIGN_OR_RETURN(
+        broadcasted_ops,
+        ApplyBroadcastIfNeeded(is_weight_small, small_weight_result,
+                               large_weight_result));
+    mlir::MlirOp result = mlir::stablehlo::Select(
+        broadcasted_ops[0], broadcasted_ops[1], broadcasted_ops[2]);
     TT_ASSIGN_OR_RETURN(result, CastIfNeeded(result, out_dtypes[i]));
     results.push_back(result);
   }
