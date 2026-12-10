@@ -25,6 +25,7 @@ WHEEL_PY_TARGETS = [
     "//src/torch_tpu/_internal/compile/fx_passes:clone_mutated_returned_placeholders",
     "//src/torch_tpu/_internal/compile/fx_passes:propagate_symints",
     "//src/torch_tpu/_internal/compile/fx_passes:reorder_symints",
+    "//src/torch_tpu/_internal/compile/fx_passes:rewrite_views_to_reshape",
     "//src/torch_tpu/_internal/compile/fx_passes:sink_get_attr_constants",
     "//src/torch_tpu/_internal/compile:tpu_backend",
     "//src/torch_tpu/_internal/compiler_options",

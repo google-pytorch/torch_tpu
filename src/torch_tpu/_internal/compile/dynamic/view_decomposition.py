@@ -132,18 +132,29 @@ def _is_contiguous_tensor(val: Any) -> bool:
   if any(symbolic_shapes.statically_known_true(d == 0) for d in shape):
     return True
 
-  # Non-zero storage offset is not standard contiguous
-  if storage_offset != 0:
+  # Non-zero or potentially non-zero symbolic storage offset is not contiguous.
+  if not symbolic_shapes.statically_known_true(storage_offset == 0):
     return False
 
-  # Check if standard contiguous row-major strides match current strides
+  # Check if standard contiguous row-major strides match current strides.
+  # FakeTensor factory ops (e.g. `new_empty`) clamp empty/symbolic strides with
+  # `sym_max(1, dim)`; check against that clamped form statically first so
+  # `backed_size_oblivious` dims that may be zero do not emit `dim >= 1` guards.
   expected_st = 1
-  for d, st in zip(reversed(shape), reversed(strides)):
-    if _is_unit_dim(d):
+  expected_clamped_st = 1
+  for dim, st in zip(reversed(shape), reversed(strides), strict=True):
+    if _is_unit_dim(dim):
       continue
-    if st != expected_st:
+    if not (
+        symbolic_shapes.statically_known_true(st == expected_clamped_st)
+        or symbolic_shapes.statically_known_true(st == expected_st)
+    ):
       return False
-    expected_st = expected_st * d
+    expected_st = expected_st * dim
+    clamped_dim = (
+        torch.sym_max(1, dim) if isinstance(dim, torch.SymInt) else max(1, dim)
+    )
+    expected_clamped_st = expected_clamped_st * clamped_dim
 
   return True
 
