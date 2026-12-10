@@ -71,7 +71,7 @@ _internal/precision/precision.py: {not_covered: 1, total: 1, infeasible: 0}
 _internal/profiler/_api.py: {not_covered: 2, total: 2, infeasible: 0}
 _internal/profiler/_impl.py: {not_covered: 5, total: 5, infeasible: 0}
 _internal/profiler/named_scope.py: {not_covered: 4, total: 4, infeasible: 0}
-_internal/profiler/profiler_config.py: {not_covered: 4, total: 4, infeasible: 0}
+_internal/profiler/profiler_config.py: {total: 4, infeasible: 0}
 _internal/public_api.py: {not_covered: 7, total: 7, infeasible: 0}
 _internal/stream/streams.py: {not_covered: 6, total: 6, infeasible: 0}
 _internal/utils/annotations.py: {not_covered: 9, total: 9, infeasible: 0}

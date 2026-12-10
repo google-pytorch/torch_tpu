@@ -101,7 +101,6 @@ _LEGACY_RAW_RAISE_MAX_COUNTS: Mapping[str, int] = types.MappingProxyType({
     "_internal/profiler/_api.py": 2,
     "_internal/profiler/_impl.py": 5,
     "_internal/profiler/named_scope.py": 4,
-    "_internal/profiler/profiler_config.py": 4,
     "_internal/public_api.py": 7,
     "_internal/stream/streams.py": 6,
     "_internal/utils/annotations.py": 9,

@@ -9115,5 +9115,55 @@ class TpuGraphErrorsTest(et.TpuOnlyErrorTestBase):
     del cloned_input
 
 
+class TpuProfilerConfigErrorsTest(et.TpuOnlyErrorTestBase):
+
+  @et.why_tpu_only("TpuProfilerConfig is a TPU-specific profiler config.")
+  def test_tpu_profiler_config_worker_rank_not_str(self):
+    bad_rank: Any = 3
+    with et.assert_raises_message(
+        TypeError,
+        tpu="""TpuProfilerConfig(): expected worker_rank to be a str, got int""",
+    ):
+      torch.tpu.profiler.TpuProfilerConfig(worker_rank=bad_rank)
+
+  @parameterized.named_parameters(
+      dict(testcase_name="colon", worker_rank="worker:1"),
+      dict(testcase_name="comma", worker_rank="worker,1"),
+  )
+  @et.why_tpu_only("TpuProfilerConfig is a TPU-specific profiler config.")
+  def test_tpu_profiler_config_worker_rank_invalid_characters(
+      self, worker_rank
+  ):
+    with et.assert_raises_message(
+        ValueError,
+        tpu=f"""TpuProfilerConfig(): expected worker_rank to contain no ':' or ',', got '{worker_rank}'""",
+    ):
+      torch.tpu.profiler.TpuProfilerConfig(worker_rank=worker_rank)
+
+  @et.why_tpu_only("TpuProfilerConfig is a TPU-specific profiler config.")
+  def test_tpu_profiler_config_experimental_option_clashes_with_stable(self):
+    with et.assert_raises_message(
+        ValueError,
+        tpu="""TpuProfilerConfig(): expected experimental option key to not clash with a stable option, got 'run_dir'""",
+    ):
+      torch.tpu.profiler.TpuProfilerConfig(
+          experimental_options={"run_dir": "/tmp"}
+      )
+
+  @parameterized.named_parameters(
+      dict(testcase_name="colon", key="invalid:key"),
+      dict(testcase_name="comma", key="invalid,key"),
+  )
+  @et.why_tpu_only("TpuProfilerConfig is a TPU-specific profiler config.")
+  def test_tpu_profiler_config_experimental_option_invalid_characters(
+      self, key
+  ):
+    with et.assert_raises_message(
+        ValueError,
+        tpu=f"""TpuProfilerConfig(): expected experimental option key to contain no ':' or ',', got '{key}'""",
+    ):
+      torch.tpu.profiler.TpuProfilerConfig(experimental_options={key: "value"})
+
+
 if __name__ == "__main__":
   multiprocessing.handle_test_main(absltest.main)

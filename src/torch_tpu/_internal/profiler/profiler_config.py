@@ -21,6 +21,7 @@ import os
 from typing import TypeAlias
 
 import torch
+from torch_tpu._internal import errors as tt_errors
 from torch_tpu._internal.utils import annotations
 
 
@@ -135,23 +136,31 @@ class TpuProfilerConfig(torch.profiler._ExperimentalConfig):  # pylint: disable=
     """
     if worker_rank is not None:
       if not isinstance(worker_rank, str):
-        raise TypeError(
-            f"worker_rank must be a string, got {type(worker_rank)}"
+        raise tt_errors.tt_error(
+            TypeError,
+            "expected worker_rank to be a str, got"
+            f" {tt_errors.to_string(type(worker_rank))}",
         )
       if ":" in worker_rank or "," in worker_rank:
-        raise ValueError(
-            f"worker_rank string cannot contain ':' or ',': {worker_rank!r}"
+        raise tt_errors.tt_error(
+            ValueError,
+            "expected worker_rank to contain no ':' or ',', got"
+            f" {tt_errors.to_string(worker_rank)}",
         )
 
     run_dir_posix = os.fspath(run_dir) if run_dir is not None else None
     for key in experimental_options or {}:
       if key in _STABLE_KEYS:
-        raise ValueError(
-            f"Experimental option key cannot clash with stable option: {key!r}"
+        raise tt_errors.tt_error(
+            ValueError,
+            "expected experimental option key to not clash with a stable"
+            f" option, got {tt_errors.to_string(key)}",
         )
       if ":" in key or "," in key:
-        raise ValueError(
-            f"Experimental option keys cannot contain ':' or ',': {key!r}"
+        raise tt_errors.tt_error(
+            ValueError,
+            "expected experimental option key to contain no ':' or ',', got"
+            f" {tt_errors.to_string(key)}",
         )
 
     def _get_parts() -> Iterator[str]:

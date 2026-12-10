@@ -1274,19 +1274,6 @@ class ProfilerIntegrationTest(seed_test_utils.RepeatableTest):
       b = torch.ones((16, 16)).to(device)
       _ = a @ b
 
-  @parameterized.named_parameters(
-      dict(testcase_name="colon", key="invalid:key", value="value"),
-      dict(testcase_name="comma", key="invalid,key", value="value"),
-  )
-  def test_tpu_profiler_config_invalid_characters_in_experimental_options(
-      self, key, value
-  ):
-    with self.assertRaisesRegex(
-        ValueError,
-        r"Experimental option keys cannot contain ':' or ','",
-    ):
-      TpuProfilerConfig(experimental_options={key: value})
-
   def test_concurrent_profiling_and_execution(self):
     stop_workers = False
 
@@ -1418,7 +1405,7 @@ class ProfilerIntegrationTest(seed_test_utils.RepeatableTest):
     _ = TpuProfilerConfig(worker_rank="worker_A")
     _ = TpuProfilerConfig(worker_rank=None)
 
-    # Invalid values should raise TypeError or ValueError:
+    # Invalid values should raise TypeError:
     with self.assertRaises(TypeError):
       TpuProfilerConfig(worker_rank=0)
     with self.assertRaises(TypeError):
@@ -1431,10 +1418,6 @@ class ProfilerIntegrationTest(seed_test_utils.RepeatableTest):
       TpuProfilerConfig(worker_rank=True)
     with self.assertRaises(TypeError):
       TpuProfilerConfig(worker_rank={"rank": 1})
-    with self.assertRaises(ValueError):
-      TpuProfilerConfig(worker_rank="worker:1")
-    with self.assertRaises(ValueError):
-      TpuProfilerConfig(worker_rank="worker,1")
 
 
 if __name__ == "__main__":
