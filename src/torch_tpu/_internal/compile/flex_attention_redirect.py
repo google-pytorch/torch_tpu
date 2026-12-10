@@ -72,8 +72,13 @@ def patch() -> None:
     with query.device:
       return original_bwd(query, key, value, *args, **kwargs)
 
-  original_flex_attention = flex_attention.flex_attention
+  flex_attention.flex_attention = _wrap_flex_attention(
+      flex_attention.flex_attention
+  )
 
+
+def _wrap_flex_attention(original_flex_attention):
+  """Wraps `original_flex_attention` with the TPU SDPA redirect."""
   _doc_len_cache = weakref.WeakKeyDictionary()
 
   @torch.compiler.assume_constant_result
@@ -181,6 +186,7 @@ def patch() -> None:
       kernel_options=None,
       *,
       return_aux=None,
+      out_dtype: torch.dtype | None = None,
   ):
     need_aux = return_lse or (
         return_aux is not None
@@ -194,6 +200,7 @@ def patch() -> None:
         and score_mod is None
         and not need_aux
         and query.dtype in (torch.bfloat16, torch.float32)
+        and out_dtype is None
     ):
       q_len = query.shape[-2]
       kv_len = key.shape[-2]
@@ -253,6 +260,9 @@ def patch() -> None:
         return out, flex_attention.AuxOutput()
       return out
 
+    # Only forward out_dtype when provided so older PyTorch versions whose
+    # flex_attention lacks out_dtype keep working when out_dtype is omitted.
+    extra_kwargs = {"out_dtype": out_dtype} if out_dtype is not None else {}
     return original_flex_attention(
         query,
         key,
@@ -264,6 +274,7 @@ def patch() -> None:
         return_lse=return_lse,
         kernel_options=kernel_options,
         return_aux=return_aux,
+        **extra_kwargs,
     )
 
-  flex_attention.flex_attention = _flex_attention_tpu
+  return _flex_attention_tpu

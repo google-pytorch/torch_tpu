@@ -21,6 +21,8 @@ import dataclasses
 import enum
 import functools
 import gc
+import importlib
+import inspect
 import itertools
 import math
 import os
@@ -65,6 +67,12 @@ from tests import quantize_utils
 #   (either CPU or GPU)
 # - tpu_*: a value for the TPU device
 
+
+# `torch._higher_order_ops.flex_attention` resolves to the re-exported
+# FlexAttentionHOP rather than its module, so look the module up by name.
+flex_attention_hop = importlib.import_module(
+    "torch._higher_order_ops.flex_attention"
+)
 
 OpInput = op_testing.OpInput
 TorchTpuVsCpuTestBase = op_testing.TorchTpuVsCpuTestBase
@@ -35053,6 +35061,85 @@ class OpsGradUnitTest(TorchTpuVsCpuTestBase):
         q, k, v, attn_mask=mask_2d
     )
     utils.assert_close(out, expected)
+
+  @parameterized.named_parameters(
+      ("eager", False),
+      ("compiled", True),
+  )
+  def test_flex_attention_out_dtype_uses_upstream(self, compiled: bool):
+    # Check the unpatched math_attention signature since flex_attention is
+    # already wrapped at import time.
+    if (
+        "out_dtype" not in inspect.signature(
+            flex_attention_hop.math_attention
+        ).parameters
+    ):
+      self.skipTest("PyTorch flex_attention does not support out_dtype.")
+    if compiled:
+      torch._dynamo.reset()
+    q, k, v = (
+        torch.randn(1, 2, 128, 64, device="tpu", dtype=torch.bfloat16)
+        for _ in range(3)
+    )
+    fn = (
+        torch.compile(flex_attention.flex_attention, backend="tpu")
+        if compiled
+        else flex_attention.flex_attention
+    )
+    out = fn(q, k, v, out_dtype=torch.float32)
+    expected = flex_attention.flex_attention(
+        q.cpu(), k.cpu(), v.cpu(), out_dtype=torch.float32
+    )
+    self.assertEqual(out.dtype, torch.float32)
+    self.assert_close(
+        golden_result=expected,
+        torch_tpu_result=out.cpu(),
+        atol=2e-2,
+        rtol=2e-2,
+    )
+
+  def test_flex_attention_out_dtype_older_pytorch_compat(self):
+    def old_flex_attention(
+        query,
+        key,
+        value,
+        score_mod=None,
+        block_mask=None,
+        scale=None,
+        enable_gqa=False,
+        return_lse=False,
+        kernel_options=None,
+        *,
+        return_aux=None,
+    ):
+      del (
+          score_mod,
+          block_mask,
+          scale,
+          enable_gqa,
+          return_lse,
+          kernel_options,
+          return_aux,
+      )
+      return (
+          torch.nn.functional.scaled_dot_product_attention(query, key, value)
+          + 1.0
+      )
+
+    q, k, v = (
+        torch.randn(1, 2, 4, 8, device="tpu", dtype=torch.bfloat16)
+        for _ in range(3)
+    )
+    # pylint: disable=protected-access
+    wrapped = flex_attention_redirect._wrap_flex_attention(old_flex_attention)
+    # pylint: enable=protected-access
+    out = wrapped(q, k, v, score_mod=lambda score, b, h, q_i, kv_i: score)
+    expected = torch.nn.functional.scaled_dot_product_attention(q, k, v) + 1.0
+    self.assert_close(golden_result=expected, torch_tpu_result=out)
+    with self.assertRaisesRegex(  # ASSERT_RAISES_OK=Older PyTorch compat test.
+        TypeError, "out_dtype"
+    ):
+      wrapped(q, k, v, out_dtype=torch.float32)
 
   @staticmethod
   def _causal_mask(n: int) -> torch.Tensor:
