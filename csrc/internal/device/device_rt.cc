@@ -159,6 +159,12 @@ void RegisterForkHandler() {
 // triggered the initialization.
 void OnTpuRuntimeInitialized() { RegisterForkHandler(); }
 
+int PyGetAddressableDeviceCount() {
+  TT_ASSIGN_OR_THROW(xla::PjRtClient* const client,
+                     PjrtBackend::GetInstance().GetClient());
+  return client->addressable_device_count();
+}
+
 void InitRuntimeOptions(const std::string& device_type) {
   const bool is_tpu = device_type == "tpu";
   if (is_tpu) {
@@ -390,15 +396,12 @@ TT_PYBIND11_MODULE(_device_ops_backend, m) {
       },
       "Returns the number of TPU devices visible to this process.");
 
-  m.def(
-      "_get_addressable_device_count",
-      []() -> int {
-        TT_ASSIGN_OR_THROW(xla::PjRtClient* const client,
-                           PjrtBackend::GetInstance().GetClient());
-        return client->addressable_device_count();
-      },
-      "Returns the PJRT addressable device count, i.e. the devices this "
-      "process uses.");
+  m.def("get_addressable_device_count", &PyGetAddressableDeviceCount,
+        "Returns the PJRT addressable device count, i.e. the devices this "
+        "process uses.");
+  m.def("_get_addressable_device_count", &PyGetAddressableDeviceCount,
+        "Returns the PJRT addressable device count, i.e. the devices this "
+        "process uses.");
 
   m.def(
       "_get_local_device_attributes", &PyGetLocalDeviceAttributes,
