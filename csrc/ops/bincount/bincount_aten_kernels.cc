@@ -37,6 +37,9 @@
 #include "csrc/common/error_utils.h"
 #include "csrc/common/fixed_size_span.h"
 #include "csrc/common/to_string.h"
+#include "csrc/eager/device_buffer.h"
+#include "csrc/eager/eager_mode.h"
+#include "csrc/eager/graph_capture_state.h"
 #include "csrc/eager/op_dispatcher.h"
 #include "csrc/eager/tensor_to_buffer.h"
 #include "csrc/ops/a_min_max/a_min_max.h"
@@ -45,6 +48,7 @@
 #include "csrc/ops/macros/kernel.h"
 #include "csrc/ops/op_builder_utils.h"
 #include "csrc/ops/op_names.h"
+#include "csrc/ops/reductions/reductions.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/BuiltinTypes.h"
 #include "stablehlo/dialect/StablehloOps.h"
@@ -150,6 +154,17 @@ at::Tensor AtenBinCount(const at::Tensor& self,
               << "expected input and weights lengths to match, got "
               << self.size(0) << " vs " << weights_->size(0);
         }
+
+        // `DispatchOp<1>` + `CopyDeviceBufferRefToCpuPtr` would otherwise
+        // materialize the min/max reduction and invalidate the capture; fail
+        // without invalidating capture before recording ops (matching CUDA for
+        // signed integer inputs; CUDA invalidates for `uint8` via `.item()`).
+        // Explicit FX sub-traces do not record onto the enclosing capture.
+        TT_CHECK_THROW(!IsGraphCaptureActive() ||
+                           GetEagerMode() == EagerMode::kInternalCompileFxGraph,
+                       error::kFailedPrecondition)
+            << "cannot run while capturing a graph because output size depends "
+               "on tensor values";
 
         // Compute the minimum and maximum element in the input using a single
         // fused TPU kernel and copy directly into a stack buffer. This avoids

@@ -159,7 +159,7 @@ csrc/ops/bernoulli/bernoulli_aten_kernels.cc: {total: 7, infeasible: 0}
 csrc/ops/binary.cc: {total: 5, infeasible: 5}
 csrc/ops/binary_aten_kernels.cc: {total: 35, infeasible: 1}
 csrc/ops/binary_cross_entropy/binary_cross_entropy_aten_kernels.cc: {total: 6, infeasible: 0}
-csrc/ops/bincount/bincount_aten_kernels.cc: {total: 6, infeasible: 0}
+csrc/ops/bincount/bincount_aten_kernels.cc: {total: 7, infeasible: 0}
 csrc/ops/bmm/bmm_aten_kernels.cc: {total: 8, infeasible: 0}
 csrc/ops/bucketize/bucketize_aten_kernels.cc: {total: 5, infeasible: 1}
 csrc/ops/cat/cat.cc: {total: 2, infeasible: 2}

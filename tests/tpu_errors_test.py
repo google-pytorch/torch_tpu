@@ -8522,6 +8522,27 @@ class TpuGraphErrorsTest(et.TpuOnlyErrorTestBase):
   def _device(self) -> torch.device:
     return torch.device("tpu", torch.accelerator.current_device_index())
 
+  @parameterized.named_parameters(
+      ("int64", torch.int64),
+      ("uint8", torch.uint8),
+  )
+  @et.why_tpu_only("CUDA does not implement torch.accelerator.Graph.")
+  def test_bincount_during_capture_error(self, dtype: torch.dtype):
+    device = self._device()
+    stream = torch.Stream(device=device)
+    x = torch.tensor([0, 1], device=device, dtype=dtype)
+    g = torch.accelerator.Graph()
+    with stream, g:
+      with et.assert_raises_message(
+          RuntimeError,
+          tpu="""bincount(): cannot run while capturing a graph because output size depends on tensor values""",
+      ):
+        x.bincount()
+      # Must not invalidate capture (unlike CUDA for uint8 via `.item()`).
+      y = x.to(torch.float32) + 1.0
+    g.replay()
+    utils.assert_close(y.cpu(), torch.tensor([1.0, 2.0]))
+
   @et.why_tpu_only("CUDA does not implement torch.accelerator.Graph.")
   def test_graph_errors_before_capture(self):
     device = self._device()

@@ -777,6 +777,20 @@ class GraphTest(seed_test_utils.RepeatableTest):
     graph.replay()
     utils.assert_close(keep.cpu(), torch.tensor([4.0, 6.0]))
 
+  def test_repeat_interleave_skips_output_size_validation_on_replay(self):
+    vals = torch.tensor([1.0, 2.0], device=self.device)
+    repeats = torch.tensor([1, 2], device=self.device)
+
+    graph = torch.accelerator.Graph()
+    with self.stream, graph:
+      out_sized = vals.repeat_interleave(repeats, output_size=3)
+
+    # Unlike CUDA, TPU skips runtime `output_size` validation on replay when the
+    # sum of `repeats` differs from `output_size`.
+    repeats.copy_(torch.tensor([1, 1], device=self.device))
+    graph.replay()
+    self.assertEqual(tuple(out_sized.shape), (3,))
+
 
 if __name__ == "__main__":
   absltest.main()

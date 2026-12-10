@@ -24,7 +24,10 @@ divergences from CUDA:
 * Rejecting operations on other streams, untyped storage allocation,
   pre-existing storage growth, copy-on-write storages, pinned CPU/TPU copies,
   and RNG ops during capture (until follow-up changes add capture support).
-* Skipping `_assert_async` during capture.
+* Skipping `_assert_async` during capture and `repeat_interleave`
+  `output_size` / non-negative `repeats` checks on replay.
+* Rejecting `uint8` `bincount` without invalidating capture (CUDA invalidates
+  via `.item()`).
 * Retaining pre-capture input storages after the Python tensor is freed.
 * FX sub-traces, bounded dynamism, eager execution modes, and precision
   contexts.
@@ -360,6 +363,63 @@ class GraphCudaRefTest(
     self._assert_values(product, [[3.0, 3.0], [48.0, 48.0]])
     self._assert_values(truncated, [0, 1, 2, 12, 16, 20])
 
+  def test_replays_repeat_interleave_with_output_size(self):
+    x = torch.tensor([1.0, 2.0], device=self.device)
+    x_grad = torch.tensor([1.0, 2.0], device=self.device, requires_grad=True)
+    empty_1d = torch.empty(0, device=self.device)
+    empty_grad = torch.empty(0, device=self.device, requires_grad=True)
+    empty_2d = torch.empty(2, 0, device=self.device)
+    repeats = torch.tensor([1, 2], device=self.device)
+    one_repeat = torch.tensor([2], device=self.device)
+    scalar_repeat = torch.tensor(2, device=self.device)
+    self._warm_up(lambda: x.repeat_interleave(repeats, output_size=3))
+    self._warm_up(lambda: x.repeat_interleave(one_repeat, output_size=4))
+    self._warm_up(lambda: x.repeat_interleave(scalar_repeat, output_size=4))
+    self._warm_up(
+        lambda: x_grad.repeat_interleave(one_repeat, output_size=4)
+        .sum()
+        .backward()
+    )
+    x_grad.grad = None
+
+    graph = self._new_graph()
+    with self._capture(graph):
+      # Unlike without output_size, the output shape does not depend on the
+      # values of repeats, so capture records the operation. Also test 0D
+      # repeats, empty repeated dims (with and without output_size), and the
+      # requires_grad autograd path with 1-element tensor repeats.
+      y = x.repeat_interleave(repeats, output_size=3)
+      z = x.repeat_interleave(one_repeat, output_size=4)
+      z_0d = x.repeat_interleave(scalar_repeat, output_size=4)
+      out_empty_1d = empty_1d.repeat_interleave(one_repeat, output_size=4)
+      out_empty_grad = empty_grad.repeat_interleave(one_repeat, output_size=4)
+      out_empty_1d_no_size = empty_1d.repeat_interleave(one_repeat)
+      out_empty_2d = empty_2d.repeat_interleave(
+          one_repeat, dim=1, output_size=4
+      )
+      out_empty_2d_no_size = empty_2d.repeat_interleave(one_repeat, dim=1)
+      loss = x_grad.repeat_interleave(one_repeat, output_size=4).sum()
+      loss.backward()
+
+    graph.replay()
+    self._assert_values(y, [1.0, 2.0, 2.0])
+    self._assert_values(z, [1.0, 1.0, 2.0, 2.0])
+    self._assert_values(z_0d, [1.0, 1.0, 2.0, 2.0])
+    self.assertEqual(tuple(out_empty_1d.shape), (0,))
+    self.assertEqual(tuple(out_empty_grad.shape), (0,))
+    self.assertEqual(tuple(out_empty_1d_no_size.shape), (0,))
+    self.assertEqual(tuple(out_empty_2d.shape), (2, 0))
+    self.assertEqual(tuple(out_empty_2d_no_size.shape), (2, 0))
+    self._assert_values(x_grad.grad, [2.0, 2.0])
+    x.copy_(torch.tensor([3.0, 4.0]))
+    repeats.copy_(torch.tensor([2, 1]))
+    x_grad.grad.zero_()
+    graph.replay()
+    self._assert_values(y, [3.0, 3.0, 4.0])
+    self._assert_values(z, [3.0, 3.0, 4.0, 4.0])
+    self._assert_values(z_0d, [3.0, 3.0, 4.0, 4.0])
+    self._assert_values(x_grad.grad, [2.0, 2.0])
+
   def test_assert_async_true_condition_replays(self):
     x = torch.tensor([1.0, 2.0], device=self.device)
     graph = self._new_graph()
@@ -582,9 +642,26 @@ class GraphCudaRefTest(
       ("replay", lambda self, other_graph, **_: other_graph.replay()),
       # The shapes of these outputs depend on the values of tensors.
       ("unique_dim", lambda self, x, **_: x.unsqueeze(0).unique(dim=0)),
+      (
+          "repeat_interleave",
+          lambda self, x, repeats, **_: x.repeat_interleave(repeats),
+      ),
+      (
+          "repeat_interleave_one_repeat",
+          lambda self, x, one_repeat, **_: x.repeat_interleave(one_repeat),
+      ),
+      (
+          "repeat_interleave_autograd_one_repeat",
+          lambda self, x_grad, one_repeat, **_: x_grad.repeat_interleave(
+              one_repeat
+          ),
+      ),
   )
   def test_waiting_for_device_invalidates_capture(self, wait_fn):
     x = torch.tensor([1.0, 2.0], device=self.device)
+    x_grad = torch.tensor([1.0, 2.0], device=self.device, requires_grad=True)
+    repeats = torch.tensor([1, 2], device=self.device)
+    one_repeat = torch.tensor([2], device=self.device)
     other_stream = torch.Stream(device=self.device)
     other_graph = self._new_graph()
     with self._capture(other_graph):
@@ -601,6 +678,9 @@ class GraphCudaRefTest(
             wait_fn(
                 self,
                 x=x,
+                x_grad=x_grad,
+                repeats=repeats,
+                one_repeat=one_repeat,
                 other_stream=other_stream,
                 other_graph=other_graph,
             )
@@ -638,8 +718,9 @@ class GraphCudaRefTest(
   @parameterized.named_parameters(
       ("mismatched_shapes", lambda x: x + x[:3]),
       ("mismatched_matrix_shapes", lambda x: x.view(2, 2) @ x.view(4, 1)),
-      # Unpinned `.cpu()` raises without invalidating capture on both CUDA
-      # and TPU.
+      # Signed int bincount and unpinned `.cpu()` raise without invalidating
+      # capture on both CUDA and TPU (uint8 bincount differs on CUDA).
+      ("bincount", lambda x: x.long().bincount()),
       ("cpu_copy", lambda x: x.cpu()),
   )
   def test_non_invalidating_errors_during_capture(self, call):
