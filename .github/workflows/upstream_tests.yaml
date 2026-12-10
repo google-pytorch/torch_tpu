@@ -29,11 +29,11 @@ on:
       pytorch-git-ref:
         description: 'Git ref to checkout pytorch/pytorch'
         type: string
-        default: 'b4d5f47e3d0b1ff9d458aa03816e669f0a22c793'
+        default: '186c856b7a68774f495510be1cf2e55344c17009'
       torch-pip-spec:
         description: 'The pip requirement of the torch wheel'
         type: string
-        default: 'torch==2.16.0.dev20261123+cpu'
+        default: 'torch==2.17.0.dev20261207+cpu'
       torch-pip-index:
         description: 'The pip index URL to download the torch wheel from'
         type: string
@@ -97,7 +97,7 @@ jobs:
         with:
           repository: pytorch/pytorch
           path: pytorch
-          ref: ${{ inputs.pytorch-git-ref || 'b4d5f47e3d0b1ff9d458aa03816e669f0a22c793' }}
+          ref: ${{ inputs.pytorch-git-ref || '186c856b7a68774f495510be1cf2e55344c17009' }}
 
       - name: Extract Default Python Version
         run: |
@@ -107,7 +107,7 @@ jobs:
 
       - name: Download PyTorch Wheel
         env:
-          TORCH_PIP_SPEC: ${{ inputs.torch-pip-spec || 'torch==2.16.0.dev20261123+cpu' }}
+          TORCH_PIP_SPEC: ${{ inputs.torch-pip-spec || 'torch==2.17.0.dev20261207+cpu' }}
           TORCH_PIP_INDEX: ${{ inputs.torch-pip-index || 'https://download.pytorch.org/whl/nightly/cpu' }}
         run: |
           mkdir -p dist/local

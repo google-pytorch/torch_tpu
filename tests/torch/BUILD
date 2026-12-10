@@ -82,6 +82,11 @@ torch_tpu_torch_test(
 )
 
 torch_tpu_torch_test(
+    name = "cpp_extensions_open_registration_extension_torch_openreg_tests_utils_test",
+    torch_test_module = "cpp_extensions/open_registration_extension/torch_openreg/tests/test_utils",
+)
+
+torch_tpu_torch_test(
     name = "distributed__composable_fsdp_fully_shard_comm_test",
     torch_test_module = "distributed/_composable/fsdp/test_fully_shard_comm",
 )
@@ -92,19 +97,20 @@ torch_tpu_torch_test(
 )
 
 torch_tpu_torch_test(
-    name = "distributed_fsdp_distributed_checkpoint_test",
-    torch_test_module = "distributed/fsdp/test_distributed_checkpoint",
+    name = "distributed__tools_runtime_estimator_test",
+    notap = "b/563402379",
+    torch_test_module = "distributed/_tools/test_runtime_estimator",
+)
+
+torch_tpu_torch_test(
+    name = "distributed__tools_sac_ilp_test",
+    torch_test_module = "distributed/_tools/test_sac_ilp",
 )
 
 torch_tpu_torch_test(
     name = "distributed_fsdp_fsdp_apply_test",
     notap = "b/563402379",
     torch_test_module = "distributed/fsdp/test_fsdp_apply",
-)
-
-torch_tpu_torch_test(
-    name = "distributed_fsdp_fsdp_backward_prefetch_test",
-    torch_test_module = "distributed/fsdp/test_fsdp_backward_prefetch",
 )
 
 torch_tpu_torch_test(
@@ -147,11 +153,6 @@ torch_tpu_torch_test(
     name = "distributed_fsdp_fsdp_fine_tune_test",
     notap = "b/563402379",
     torch_test_module = "distributed/fsdp/test_fsdp_fine_tune",
-)
-
-torch_tpu_torch_test(
-    name = "distributed_fsdp_fsdp_freezing_weights_test",
-    torch_test_module = "distributed/fsdp/test_fsdp_freezing_weights",
 )
 
 torch_tpu_torch_test(
@@ -245,16 +246,6 @@ torch_tpu_torch_test(
 )
 
 torch_tpu_torch_test(
-    name = "distributed_collective_utils_test",
-    torch_test_module = "distributed/test_collective_utils",
-)
-
-torch_tpu_torch_test(
-    name = "distributed_dynamo_distributed_test",
-    torch_test_module = "distributed/test_dynamo_distributed",
-)
-
-torch_tpu_torch_test(
     name = "distributed_functional_api_test",
     notap = "b/563402379",
     torch_test_module = "distributed/test_functional_api",
@@ -267,6 +258,12 @@ torch_tpu_torch_test(
 )
 
 torch_tpu_torch_test(
+    name = "distributed_local_tensor_test",
+    notap = "b/563402379",
+    torch_test_module = "distributed/test_local_tensor",
+)
+
+torch_tpu_torch_test(
     name = "distributed_multi_threaded_pg_test",
     torch_test_module = "distributed/test_multi_threaded_pg",
 )
@@ -274,11 +271,6 @@ torch_tpu_torch_test(
 torch_tpu_torch_test(
     name = "distributed_serialization_test",
     torch_test_module = "distributed/test_serialization",
-)
-
-torch_tpu_torch_test(
-    name = "distributed_token_switch_test",
-    torch_test_module = "distributed/test_token_switch",
 )
 
 torch_tpu_torch_test(
@@ -361,23 +353,8 @@ torch_tpu_torch_test(
 )
 
 torch_tpu_torch_test(
-    name = "dynamo_fx_graph_runnable_test",
-    torch_test_module = "dynamo/test_fx_graph_runnable",
-)
-
-torch_tpu_torch_test(
-    name = "dynamo_getitem_test",
-    torch_test_module = "dynamo/test_getitem",
-)
-
-torch_tpu_torch_test(
     name = "dynamo_guard_serialization_test",
     torch_test_module = "dynamo/test_guard_serialization",
-)
-
-torch_tpu_torch_test(
-    name = "dynamo_higher_order_ops_test",
-    torch_test_module = "dynamo/test_higher_order_ops",
 )
 
 torch_tpu_torch_test(
@@ -442,11 +419,6 @@ torch_tpu_torch_test(
 )
 
 torch_tpu_torch_test(
-    name = "dynamo_wrap_inductor_compiled_regions_test",
-    torch_test_module = "dynamo/test_wrap_inductor_compiled_regions",
-)
-
-torch_tpu_torch_test(
     name = "export_converter_test",
     torch_test_module = "export/test_converter",
 )
@@ -505,11 +477,6 @@ torch_tpu_torch_test(
 )
 
 torch_tpu_torch_test(
-    name = "functorch_compile_to_python_test",
-    torch_test_module = "functorch/test_compile_to_python",
-)
-
-torch_tpu_torch_test(
     name = "functorch_control_flow_test",
     notap = "b/563402379",
     torch_test_module = "functorch/test_control_flow",
@@ -558,11 +525,6 @@ torch_tpu_torch_test(
     name = "higher_order_ops_with_effects_test",
     notap = "b/563402379",
     torch_test_module = "higher_order_ops/test_with_effects",
-)
-
-torch_tpu_torch_test(
-    name = "inductor_analysis_test",
-    torch_test_module = "inductor/test_analysis",
 )
 
 torch_tpu_torch_test(
@@ -625,6 +587,11 @@ torch_tpu_torch_test(
 )
 
 torch_tpu_torch_test(
+    name = "inductor_graph_transform_observer_test",
+    torch_test_module = "inductor/test_graph_transform_observer",
+)
+
+torch_tpu_torch_test(
     name = "inductor_inductor_scheduler_test",
     notap = "b/563402379",
     torch_test_module = "inductor/test_inductor_scheduler",
@@ -641,29 +608,14 @@ torch_tpu_torch_test(
 )
 
 torch_tpu_torch_test(
-    name = "inductor_snode_runtime_test",
-    torch_test_module = "inductor/test_snode_runtime",
-)
-
-torch_tpu_torch_test(
     name = "inductor_split_cat_fx_passes_test",
     torch_test_module = "inductor/test_split_cat_fx_passes",
-)
-
-torch_tpu_torch_test(
-    name = "inductor_static_triton_launcher_test",
-    torch_test_module = "inductor/test_static_triton_launcher",
 )
 
 torch_tpu_torch_test(
     name = "inductor_torchbind_test",
     notap = "b/563402379",
     torch_test_module = "inductor/test_torchbind",
-)
-
-torch_tpu_torch_test(
-    name = "inductor_torchinductor_codegen_config_overrides_test",
-    torch_test_module = "inductor/test_torchinductor_codegen_config_overrides",
 )
 
 torch_tpu_torch_test(
@@ -677,6 +629,11 @@ torch_tpu_torch_test(
     name = "inductor_torchinductor_opinfo_properties_test",
     shard_count = 8,
     torch_test_module = "inductor/test_torchinductor_opinfo_properties",
+)
+
+torch_tpu_torch_test(
+    name = "inductor_triton_wrapper_test",
+    torch_test_module = "inductor/test_triton_wrapper",
 )
 
 torch_tpu_torch_test(
@@ -773,9 +730,9 @@ torch_tpu_torch_test(
 )
 
 torch_tpu_torch_test(
-    name = "profiler_profiler_tree_test",
-    notap = "b/563402379",
-    torch_test_module = "profiler/test_profiler_tree",
+    name = "python_native_aot_manifest_test",
+    notap = if_oss(None, "torch_test_runner rewrites sys.argv[0] to the .py module, leaving sys.executable unexecutable for subprocess.run."),
+    torch_test_module = "python_native/test_aot_manifest",
 )
 
 torch_tpu_torch_test(
@@ -1043,6 +1000,12 @@ torch_tpu_torch_test(
 )
 
 torch_tpu_torch_test(
+    name = "rounded_conversion_test",
+    notap = "b/563402379",
+    torch_test_module = "test_rounded_conversion",
+)
+
+torch_tpu_torch_test(
     name = "scaled_matmul_cuda_test",
     torch_test_module = "test_scaled_matmul_cuda",
 )
@@ -1104,11 +1067,6 @@ torch_tpu_torch_test(
     name = "spectral_ops_test",
     notap = "b/563402379",
     torch_test_module = "test_spectral_ops",
-)
-
-torch_tpu_torch_test(
-    name = "stateless_test",
-    torch_test_module = "test_stateless",
 )
 
 torch_tpu_torch_test(
