@@ -37,6 +37,7 @@
 #include "absl/types/span.h"
 #include "c10/core/TensorImpl.h"
 #include "csrc/common/cache_key.h"
+#include "csrc/common/dimension_types.h"
 #include "csrc/common/dtype.h"
 #include "csrc/common/error_utils.h"
 #include "csrc/common/to_string.h"
@@ -52,6 +53,7 @@
 #include "csrc/ops/view_decomposition/transpose_primitive.h"
 #include "csrc/ops/view_decomposition/unfold_primitive.h"
 #include "llvm/ADT/STLExtras.h"
+#include "mlir/IR/BuiltinTypes.h"
 #include "stablehlo/integrations/cpp/builder/MlirBuilder.h"
 
 namespace torch_tpu {
@@ -242,6 +244,39 @@ bool ComputeStartAndLimit(const StridedLayout& layout_before_reshape,
   return true;
 }
 
+// Approximate number of TPU tiles an array of these sizes occupies: size-1
+// dimensions are dropped (they are not tiled), the two minor-most remaining
+// dimensions are split into (8, 128) tiles, and a single remaining dimension
+// into 1024-element tiles. Only used as a relative heuristic to compare the
+// sliced pre-reshape intermediate against the full reshape output. The tile
+// count never exceeds the element count, so it does not overflow int64_t.
+int64_t TpuTileCount(absl::Span<const int64_t> sizes) {
+  constexpr int64_t kSublanes = 8;
+  constexpr int64_t kLanes = 128;
+  auto ceil_div = [](int64_t x, int64_t m) { return (x + m - 1) / m; };
+  Dimensions dims;
+  for (int64_t size : sizes) {
+    if (size == 0) {
+      return 0;
+    }
+    if (size != 1) {
+      dims.push_back(size);
+    }
+  }
+  if (dims.empty()) {
+    return 1;
+  }
+  if (dims.size() == 1) {
+    return ceil_div(dims[0], kSublanes * kLanes);
+  }
+  int64_t count = 1;
+  for (size_t i = 0; i + 2 < dims.size(); ++i) {
+    count *= dims[i];
+  }
+  return count * ceil_div(dims[dims.size() - 2], kSublanes) *
+         ceil_div(dims.back(), kLanes);
+}
+
 // Suppose we have a non-overlapping, row-major layout, to which we apply a
 // reshape, and then a slice. Ideally, we would like to apply the slice
 // before the reshape, for several reasons:
@@ -258,7 +293,9 @@ bool ComputeStartAndLimit(const StridedLayout& layout_before_reshape,
 // necessitate a strided slice, due to negative effects on view inversion
 // (strided slices require an expensive interior-pad operation to invert).
 bool ApplySliceBeforeReshape(const StridedLayout& layout_before,
-                             ViewPrimitive& first, ViewPrimitive& second) {
+                             ViewPrimitive& first, ViewPrimitive& second,
+                             const ReshapePrimitive* next_reshape,
+                             SliceBeforeReshapePolicy policy) {
   auto* reshape_ptr = std::get_if<ReshapePrimitive>(&first);
   if (reshape_ptr == nullptr) {
     return false;
@@ -294,6 +331,33 @@ bool ApplySliceBeforeReshape(const StridedLayout& layout_before,
   if (!ValidateReshape(actual_layout, post_slice_reshape)) {
     return false;
   }
+  if (policy == SliceBeforeReshapePolicy::kCheckTilePadding) {
+    // The rewrite saves work by not reshaping the whole base, but the slice is
+    // then materialized in the pre-reshape shape. TPU pads the two minor-most
+    // dimensions of an array to its tile, so when the pre-reshape shape has a
+    // narrow minor-most dimension that the reshape would have merged, the
+    // sliced intermediate can take more HBM than reshaping the whole base.
+    // E.g. the Qwen-Image VAE decoder reshapes (1, 576, 1, 2, 256, 2, 256, 2)
+    // -> (576, 1024, 512) and slices rows [512, 1024); slicing first yields
+    // (1, 576, 1, 1, 256, 2, 256, 2), which takes 32x the bytes of the whole
+    // (576, 1024, 512) reshape. Keep the original order in that case.
+    //
+    // When another reshape immediately follows the slice (e.g.
+    // BuildHeadFlatten -> Slice -> Reshape back to the view shape),
+    // MergeAllSequential will fuse `post_slice_reshape` into `next_reshape`
+    // (eliminating both reshapes when they cancel). Compare against the larger
+    // of `reshape.new_sizes` and `next_reshape->new_sizes` so we do not keep a
+    // temporary 1-D flatten when the following reshape already produces at
+    // least as many tiles.
+    int64_t max_allowed_tiles = TpuTileCount(reshape.new_sizes);
+    if (next_reshape != nullptr) {
+      max_allowed_tiles =
+          std::max(max_allowed_tiles, TpuTileCount(next_reshape->new_sizes));
+    }
+    if (TpuTileCount(post_slice_reshape.base_sizes) > max_allowed_tiles) {
+      return false;
+    }
+  }
   // The slice only matches the storage offset and the last element of the
   // desired layout, so the reshape may still select other elements. E.g. for
   // torch.arange(16).view(8, 2).view(2, 8)[:, :3], the slice [0:6, 0:1] of the
@@ -309,16 +373,21 @@ bool ApplySliceBeforeReshape(const StridedLayout& layout_before,
 }
 
 bool MoveSlicesBeforeReshapes(ViewSequence& view_sequence,
-                              absl::Span<const int64_t> contiguous_base_shape) {
+                              absl::Span<const int64_t> contiguous_base_shape,
+                              SliceBeforeReshapePolicy policy) {
   if (view_sequence.size() < 2) {
     return false;
   }
 
   StridedLayout layout = MakeContiguousBaseLayout(contiguous_base_shape);
   bool any_changes = false;
-  for (int i = 0; i < view_sequence.size() - 1; ++i) {
-    any_changes |=
-        ApplySliceBeforeReshape(layout, view_sequence[i], view_sequence[i + 1]);
+  for (size_t i = 0; i + 1 < view_sequence.size(); ++i) {
+    const auto* next_reshape =
+        i + 2 < view_sequence.size()
+            ? std::get_if<ReshapePrimitive>(&view_sequence[i + 2])
+            : nullptr;
+    any_changes |= ApplySliceBeforeReshape(
+        layout, view_sequence[i], view_sequence[i + 1], next_reshape, policy);
     UpdateLayout(layout, view_sequence[i]);
   }
   return any_changes;
@@ -462,7 +531,8 @@ bool UpdateLayout(StridedLayout& layout, ViewSequenceSpan view_sequence) {
 
 void Simplify(ViewSequence& sequence,
               absl::Span<const int64_t> contiguous_base_shape,
-              bool allow_reorder) {
+              bool allow_reorder,
+              SliceBeforeReshapePolicy slice_before_reshape_policy) {
   ABSL_VLOG(3) << "[Simplify] Pre-simplified view sequence: "
                << ToString(sequence);
   bool any_changes = false;
@@ -470,7 +540,8 @@ void Simplify(ViewSequence& sequence,
     const bool any_no_ops = RemoveNoOps(sequence, contiguous_base_shape);
     const bool any_reorders =
         allow_reorder &&
-        MoveSlicesBeforeReshapes(sequence, contiguous_base_shape);
+        MoveSlicesBeforeReshapes(sequence, contiguous_base_shape,
+                                 slice_before_reshape_policy);
     const bool any_merges = MergeAllSequential(sequence);
     any_changes = any_no_ops || any_reorders || any_merges;
   } while (any_changes);
@@ -479,6 +550,21 @@ void Simplify(ViewSequence& sequence,
 
 absl::StatusOr<mlir::MlirOp> ViewSequenceShlo(mlir::MlirOp input,
                                               ViewSequenceSpan view_sequence) {
+  ViewSequence dynamic_sequence;
+  const bool has_slice =
+      absl::c_any_of(view_sequence, [](const ViewPrimitive& primitive) {
+        return std::holds_alternative<SlicePrimitive>(primitive);
+      });
+  if (has_slice && !GetTensorTypeOrDie(input).hasStaticShape()) {
+    // Bounded-dynamic reshapes can merge a static dim with a dynamic dim so
+    // that a following slice lands on a dynamic dimension, which
+    // ViewPrimitiveShlo cannot lower. Re-run simplification without the
+    // tile-padding heuristic so slices still move ahead of reshapes.
+    dynamic_sequence.assign(view_sequence.begin(), view_sequence.end());
+    Simplify(dynamic_sequence, GetStaticShape(input), /*allow_reorder=*/true,
+             SliceBeforeReshapePolicy::kIgnoreTilePadding);
+    view_sequence = dynamic_sequence;
+  }
   mlir::MlirOp current = input;
   for (const auto& primitive : view_sequence) {
     TT_ASSIGN_OR_RETURN(current, ViewPrimitiveShlo(current, primitive));
