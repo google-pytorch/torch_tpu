@@ -417,7 +417,7 @@ def _process_fx_outputs(
     dynamic_outputs: Sequence[bool] | None = None,
 ) -> tuple[
     list[torch.Tensor],
-    Callable[[Sequence[Any], Sequence[torch.Tensor]], Any],
+    tpu_torch_compile.FxOutputReconstructor,
     list[bool],
     list[int],
 ]:
@@ -519,6 +519,96 @@ def _isolated_fx_name_scopes():
     tpu_torch_compile.pop_name_scopes()
 
 
+def _snapshot_tensor_input(
+    x: Any,
+) -> tuple[Any, torch.Size, tuple[int, ...], int] | None:
+  if not isinstance(x, torch.Tensor):
+    return None
+  return (
+      tpu_torch_compile.base_buffer(x),
+      x.shape,
+      x.stride(),
+      x.storage_offset(),
+  )
+
+
+def _covers_full_tensor(returned: torch.Tensor, target: torch.Tensor) -> bool:
+  """Returns True if `returned` aliases and covers all bytes of `target`."""
+  if (
+      returned.untyped_storage() != target.untyped_storage()
+      or tpu_torch_compile.base_buffer(returned)
+      != tpu_torch_compile.base_buffer(target)
+      or returned.storage_offset() != target.storage_offset()
+      or returned.nbytes != target.nbytes
+  ):
+    return False
+  if returned.shape == target.shape and returned.stride() == target.stride():
+    return True
+  return returned.is_contiguous() and target.is_contiguous()
+
+
+def _append_mutated_input_write_backs(
+    mapped_args: Sequence[Any],
+    inputs_before: Sequence[
+        tuple[Any, torch.Size, tuple[int, ...], int] | None
+    ],
+    result_tensors: list[torch.Tensor],
+    reconstruct_fx_outputs_fn: Any,
+    *,
+    donated_inputs: Sequence[int] | None,
+    has_dynamic_shapes: bool,
+) -> Any:
+  """Appends mutated input values to `result_tensors` and wires write-back."""
+  donated_set = set(donated_inputs) if donated_inputs else set()
+  mutated_inputs, new_values = [], []
+  tensor_idx = 0
+  for i, (x, before) in enumerate(zip(mapped_args, inputs_before, strict=True)):
+    if before is None:
+      continue
+    current_tensor_idx = tensor_idx
+    tensor_idx += 1
+    if _snapshot_tensor_input(x) == before:
+      continue
+    if current_tensor_idx in donated_set and any(
+        _covers_full_tensor(t, x) for t in result_tensors
+    ):
+      # Donated inputs already returned in full by the graph (e.g.
+      # SingleTraceTrainer) transfer ownership to the returned output;
+      # appending a second output would double HBM.
+      continue
+    shape = before[1]
+    if x.shape != shape:
+      if [d for d in x.shape if d != 1] != [d for d in shape if d != 1]:
+        logging.warning(
+            "In-place write to graph input %d is dropped: it changed"
+            " the input's shape from %s to %s, which write-back cannot"
+            " copy.",
+            i,
+            list(shape),
+            list(x.shape),
+        )
+        continue
+      x = x.reshape(shape)
+    mutated_inputs.append(i)
+    new_values.append(x)
+  if mutated_inputs and has_dynamic_shapes:
+    logging.warning(
+        "In-place writes to graph inputs %s are dropped: write-back"
+        " is not supported with dynamic shapes.",
+        mutated_inputs,
+    )
+    return reconstruct_fx_outputs_fn
+  if not mutated_inputs:
+    return reconstruct_fx_outputs_fn
+  output_start = len(result_tensors)
+  result_tensors.extend(new_values)
+  write_back_pairs = [
+      (input_idx, output_start + offset)
+      for offset, input_idx in enumerate(mutated_inputs)
+  ]
+  return reconstruct_fx_outputs_fn.with_write_back_inputs(write_back_pairs)
+
+
 # TODO(cnchan): change build_mlir_module default to False after migrating all
 # test usages with the new traverse_and_compile API.
 def fx_to_mlir(
@@ -535,6 +625,7 @@ def fx_to_mlir(
     dynamic_outputs: Sequence[bool] | None = None,
     donated_inputs: Sequence[int] | None = None,
     module_name: str | None = None,
+    write_back_mutated_inputs: bool = False,
 ) -> ExportedMlir:
   """Converts an FX graph module to MLIR using TorchTPU's FX-tracing mode.
 
@@ -555,6 +646,9 @@ def fx_to_mlir(
       output is dynamic.
     donated_inputs: A list of argument indices to donate.
     module_name: Optional custom identifier for the compiled region.
+    write_back_mutated_inputs: Whether in-place writes to `args` become extra
+      outputs that the returned reconstruct function copies back into the
+      inputs. Otherwise, a write that no output reads is dropped.
 
   Returns:
     An `ExportedMlir` object containing the MLIR representation of the graph and
@@ -628,6 +722,11 @@ def fx_to_mlir(
             else (x.clone() if isinstance(x, torch.Tensor) else x)
             for x in args
         ]
+        inputs_before = (
+            [_snapshot_tensor_input(x) for x in mapped_args]
+            if write_back_mutated_inputs
+            else []
+        )
         with xprof_adapter.TraceMe("EagerLikeFxInterpreter.run"):
           fx_outputs = EagerLikeFxInterpreter(module).run(*mapped_args)
 
@@ -639,6 +738,18 @@ def fx_to_mlir(
         ) = _process_fx_outputs(
             module, fx_outputs, dynamic_outputs=dynamic_outputs
         )
+
+        if write_back_mutated_inputs:
+          reconstruct_fx_outputs_fn = _append_mutated_input_write_backs(
+              mapped_args,
+              inputs_before,
+              result_tensors,
+              reconstruct_fx_outputs_fn,
+              donated_inputs=donated_inputs,
+              has_dynamic_shapes=(
+                  use_stablehlo_bounds or any(deduped_dynamic_outputs)
+              ),
+          )
 
         # Plumb the final state tensor as the last output of the graph so
         # that the updated RNG state can be returned from the executable and

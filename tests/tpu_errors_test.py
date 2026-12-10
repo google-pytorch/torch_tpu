@@ -2874,6 +2874,22 @@ Please use clone() or contiguous() to copy the tensor before writing""",
           inputs=inputs, deduped_outputs=[torch.ones(4, device=et.device())]
       )
 
+  @et.why_tpu_only("For testing FxOutputReconstructor write-back validation.")
+  def test_fx_output_reconstructor_write_back_non_tensor_input(self):
+    reconstructor = self._make_fx_output_reconstructor(
+        0
+    ).with_write_back_inputs([(0, 0)])
+    deduped_outputs = [torch.ones(4, device=et.device())]
+
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""FxOutputReconstructor.__call__(): expected tensor at mutated input index 0, got str""",
+    ):
+      reconstructor(
+          inputs=["not_a_tensor"],
+          deduped_outputs=deduped_outputs,
+      )
+
   @et.why_tpu_only("build_mlir() input validation is TPU-only.")
   def test_build_mlir_duplicate_input(self):
     with execution_mode.set_eager_mode(EagerMode._INTERNAL_COMPILE_FX_GRAPH):

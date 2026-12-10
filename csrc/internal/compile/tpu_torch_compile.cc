@@ -43,6 +43,7 @@
 #include "absl/types/span.h"
 #include "c10/core/Device.h"
 #include "c10/core/DeviceGuard.h"
+#include "c10/core/GradMode.h"
 #include "c10/core/ScalarType.h"
 #include "c10/util/Optional.h"
 #include "csrc/common/cache_key.h"
@@ -1704,12 +1705,14 @@ class FxOutputReconstructor {
 
   FxOutputReconstructor(py::object output_map, py::object expected_layouts,
                         py::object spec,
-                        py::object dynamic_outputs = py::none())
+                        py::object dynamic_outputs = py::none(),
+                        py::object write_back_inputs = py::none())
       : spec_kind_(DetermineSpecKind(spec)),
         output_map_py_(std::move(output_map)),
         expected_layouts_py_(std::move(expected_layouts)),
         spec_py_(std::move(spec)),
-        dynamic_outputs_py_(std::move(dynamic_outputs)) {
+        dynamic_outputs_py_(std::move(dynamic_outputs)),
+        write_back_inputs_py_(std::move(write_back_inputs)) {
     for (py::handle item : output_map_py_) {
       entries_.push_back(ParseEntry(item));
     }
@@ -1730,6 +1733,38 @@ class FxOutputReconstructor {
     }
 
     InitExpectedLayouts();
+    InitWriteBackInputs();
+  }
+
+  void InitWriteBackInputs() {
+    if (write_back_inputs_py_.is_none()) {
+      return;
+    }
+    for (const py::handle pair : write_back_inputs_py_) {
+      const py::sequence seq = pair.cast<py::sequence>();
+      if (seq.size() != 2) {
+        throw py::value_error(  // For pybind11.
+            absl::StrCat("expected (input_idx, output_idx) pair, got length ",
+                         seq.size()));
+      }
+      const int input_idx = seq[0].cast<int>();
+      const int raw_output_idx = seq[1].cast<int>();
+      if (raw_output_idx < 0) {
+        throw py::index_error(  // For pybind11.
+            absl::StrCat("expected write-back output index >= 0, got ",
+                         raw_output_idx));
+      }
+      const size_t output_idx = static_cast<size_t>(raw_output_idx);
+      write_back_inputs_.push_back({input_idx, output_idx});
+      num_output_tensors_ = std::max(num_output_tensors_, output_idx + 1);
+    }
+  }
+
+  [[nodiscard]] FxOutputReconstructor WithWriteBackInputs(
+      py::object write_back_inputs) const {
+    return FxOutputReconstructor(output_map_py_, expected_layouts_py_, spec_py_,
+                                 dynamic_outputs_py_,
+                                 std::move(write_back_inputs));
   }
 
   void InitExpectedLayouts() {
@@ -1800,6 +1835,24 @@ class FxOutputReconstructor {
         << "expected the number of output tensors to be at least "
         << num_output_tensors_ << ", got " << deduped_outputs.size();
     const RawPyObjPtr inputs_ptr = inputs_handle.ptr();
+    if (!write_back_inputs_.empty()) {
+      // Write updated input values back before returning outputs. For a
+      // same-shape TPU tensor that owns its buffer, copy_ rebinds its buffer
+      // with no data copy.
+      const c10::NoGradGuard no_grad;
+      py::object fast_holder;
+      const RawPyObjPtr fast_inputs = AsFastSequence(inputs_ptr, &fast_holder);
+      for (const auto& [input_idx, output_idx] : write_back_inputs_) {
+        CheckInputIndex(PySequence_Fast_GET_SIZE(fast_inputs), input_idx);
+        const RawPyObjPtr item =
+            PySequence_Fast_GET_ITEM(fast_inputs, input_idx);
+        TT_CHECK_THROW(THPVariable_Check(item), error::kInvalidArgument)
+            << "expected tensor at mutated input index " << input_idx
+            << ", got " << Py_TYPE(item)->tp_name;
+        at::Tensor dst = THPVariable_Unpack(item);
+        dst.copy_(deduped_outputs[output_idx]);
+      }
+    }
     if (spec_kind_ == SpecKind::kLeaf && entries_.size() == 1) {
       return py::reinterpret_steal<py::object>(GetReconstructedLeafNewRef(
           0, inputs_ptr, deduped_outputs, outputs_are_fresh_pjrt));
@@ -1852,10 +1905,15 @@ class FxOutputReconstructor {
             .attr("FxOutputReconstructor");
     return py::make_tuple(
         cls, py::make_tuple(output_map_py_, expected_layouts_py_, spec_py_,
-                            dynamic_outputs_py_));
+                            dynamic_outputs_py_, write_back_inputs_py_));
   }
 
  private:
+  struct WriteBackInput {
+    int input_idx;
+    size_t output_idx;
+  };
+
   static void CheckInputIndex(const Py_ssize_t size, const int index) {
     TT_CHECK_THROW(index >= 0 && index < size, error::kPythonIndexError)
         << "expected input index to be in [0, " << size << "), got " << index;
@@ -1912,13 +1970,16 @@ class FxOutputReconstructor {
 
   std::vector<Entry> entries_;
   std::vector<ExpectedTensorLayout> layouts_;
-  // The number of deduplicated outputs that `entries_` read.
+  // The number of deduplicated outputs read by `entries_` and
+  // `write_back_inputs_`.
   size_t num_output_tensors_ = 0;
   SpecKind spec_kind_;
   py::object output_map_py_;
   py::object expected_layouts_py_;
   py::object spec_py_;
   py::object dynamic_outputs_py_;
+  py::object write_back_inputs_py_;
+  std::vector<WriteBackInput> write_back_inputs_;
 };
 
 // Dynamo's boxed calling convention passes compiled graph inputs as either
@@ -2214,9 +2275,17 @@ TT_PYBIND11_MODULE(tpu_torch_compile, m) {
       m, "FxOutputReconstructor",
       "Reconstructs original FX graph output structure from flattened MLIR "
       "outputs.")
-      .def(py::init<py::object, py::object, py::object, py::object>(),
+      .def(py::init<py::object, py::object, py::object, py::object,
+                    py::object>(),
            py::arg("output_map"), py::arg("expected_layouts"), py::arg("spec"),
-           py::arg("dynamic_outputs") = py::none())
+           py::arg("dynamic_outputs") = py::none(),
+           py::arg("write_back_inputs") = py::none())
+      .def(
+          "with_write_back_inputs",
+          [](const FxOutputReconstructor& self, py::object write_back_inputs) {
+            return self.WithWriteBackInputs(std::move(write_back_inputs));
+          },
+          py::arg("write_back_inputs"))
       .def(
           "__call__",
           [](const FxOutputReconstructor& self, py::handle inputs,
@@ -2228,6 +2297,20 @@ TT_PYBIND11_MODULE(tpu_torch_compile, m) {
            [](const FxOutputReconstructor& self) { return self.Reduce(); });
   m.attr("FxOutputReconstructor").attr("__module__") =
       "torch_tpu._internal.compile.tpu_torch_compile";
+
+  PyBindClass<DeviceBufferRef>(m, "BufferRef")
+      .def(
+          "__eq__",
+          [](const DeviceBufferRef& a, const DeviceBufferRef& b) {
+            return a == b;
+          },
+          py::is_operator());
+  m.def("base_buffer",
+        [](const at::Tensor& t) -> std::optional<DeviceBufferRef> {
+          absl::StatusOr<DeviceBufferRef> ref = PeekBaseBuffer(t);
+          return ref.ok() ? std::optional<DeviceBufferRef>(*std::move(ref))
+                          : std::nullopt;
+        });
 
   PyBindClass<TensorInfo>(m, "TensorInfo")
       .def(py::init([](const py::tuple& t) {

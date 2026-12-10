@@ -26,11 +26,13 @@ from typing import Any, TypeAlias
 from absl.testing import absltest
 from absl.testing import parameterized
 import torch
+from torch import _higher_order_ops
 import torch._dynamo.backends.registry as backend_registry
 from torch._subclasses import fake_tensor
 from torch.fx.experimental.proxy_tensor import make_fx
 from torch_tpu import _loader
 from torch_tpu._internal import execution_mode
+from torch_tpu._internal import export as torch_tpu_export
 from torch_tpu._internal import testing as tt_testing
 from torch_tpu._internal.compile import _backend
 from torch_tpu._internal.compile import compiler
@@ -1958,6 +1960,315 @@ class CompileApiTest(seed_test_utils.RepeatableTest):
 
         comp(gm, [x, y], donated_inputs=[0] if donated_first else [])
         self.assertEqual(torch.tpu._get_cache_hits(), initial_hits + 1)
+
+  @parameterized.named_parameters(
+      ('basic', lambda buf, x: buf.add_(x), False),
+      ('unsqueezed', lambda buf, x: buf.unsqueeze_(0).add_(x), False),
+      ('inference_mode', lambda buf, x: buf.add_(x), True),
+  )
+  def test_static_compiler_writes_back_input_mutation(
+      self, write, inference_mode
+  ):
+    def step(buf, x):
+      write(buf, x)
+      return (x * 2,)
+
+    buf = torch.zeros(4, device=self.device)
+    x = torch.arange(4, dtype=torch.float32, device=self.device)
+    gm = make_fx(step)(buf.clone(), x)
+    with torch.inference_mode(inference_mode):
+      if inference_mode:
+        buf = torch.zeros(4, device=self.device)
+      compiled_executable = StaticCompiler()(gm, [buf, x])
+      for calls in (1, 2):
+        (res,) = compiled_executable(buf, x)
+        utils.assert_close(res.cpu(), x.cpu() * 2)
+        utils.assert_close(buf.cpu(), x.cpu() * calls)
+
+  def test_static_compiler_write_back_disabled_leaves_input_unchanged(self):
+    def step(buf, x):
+      buf.add_(x)
+      return (x * 2,)
+
+    buf = torch.zeros(4, device=self.device)
+    x = torch.arange(4, dtype=torch.float32, device=self.device)
+    gm = make_fx(step)(buf.clone(), x)
+    compiled_executable = StaticCompiler(write_back_mutated_inputs=False)(
+        gm, [buf, x]
+    )
+    (res,) = compiled_executable(buf, x)
+    utils.assert_close(res.cpu(), x.cpu() * 2)
+    utils.assert_close(buf.cpu(), torch.zeros(4))
+
+  def test_static_compiler_writes_back_input_mutation_through_view(self):
+    def step(buf, x):
+      buf[1].add_(x)
+      buf.t()[0].mul_(2)
+      return (x + 1,)
+
+    buf = torch.ones(3, 4, device=self.device)
+    x = torch.arange(4, dtype=torch.float32, device=self.device)
+    expected = buf.cpu().clone()
+    step(expected, x.cpu())
+    gm = make_fx(step)(buf.clone(), x)
+    compiled_executable = StaticCompiler()(gm, [buf, x])
+
+    (res,) = compiled_executable(buf, x)
+    utils.assert_close(res.cpu(), x.cpu() + 1)
+    utils.assert_close(buf.cpu(), expected)
+
+  def test_static_compiler_writes_back_zero_output_graph(self):
+    def step(buf, x):
+      buf.add_(x)
+      return ()
+
+    buf = torch.zeros(4, device=self.device)
+    x = torch.arange(4, dtype=torch.float32, device=self.device)
+    gm = make_fx(step)(buf.clone(), x)
+    compiled_executable = StaticCompiler()(gm, [buf, x])
+
+    for calls in (1, 2):
+      self.assertEqual(compiled_executable(buf, x), ())
+      utils.assert_close(buf.cpu(), x.cpu() * calls)
+
+  def test_static_compiler_write_back_is_picklable(self):
+    def step(buf, x):
+      buf.add_(x)
+      return (x * 2,)
+
+    buf = torch.zeros(4, device=self.device)
+    x = torch.arange(4, dtype=torch.float32, device=self.device)
+    gm = make_fx(step)(buf.clone(), x)
+    compiled_executable = StaticCompiler()(gm, [buf, x])
+    unpickled = pickle.loads(pickle.dumps(compiled_executable))
+
+    (res,) = unpickled(buf, x)
+    utils.assert_close(res.cpu(), x.cpu() * 2)
+    utils.assert_close(buf.cpu(), x.cpu())
+
+  def test_static_compiler_donated_input_mutation_is_written_back(self):
+    def step(buf, x):
+      buf.mul_(x)
+      return (x.sum(),)
+
+    buf = torch.full((8, 128), 3.0, device=self.device)
+    x = torch.full((8, 128), 2.0, device=self.device)
+    gm = make_fx(step)(buf.clone(), x)
+    debug = TpuCompileDebug()
+    compiled_executable = StaticCompiler(debug=debug)(
+        gm, [buf, x], donated_inputs=[0]
+    )
+
+    self.assertIn('jax.buffer_donor = true', debug.stablehlo_forward_text[0])
+    compiled_executable(buf, x)
+    utils.assert_close(buf.cpu(), torch.full((8, 128), 6.0))
+
+  def test_static_compiler_donated_partial_view_return_still_writes_back(self):
+    def step(buf, x):
+      buf.add_(x)
+      return (buf[0],)
+
+    buf = torch.zeros(8, 128, device=self.device)
+    x = torch.arange(8 * 128, dtype=torch.float32, device=self.device).reshape(
+        8, 128
+    )
+    gm = make_fx(step)(buf.clone(), x)
+    compiled_executable = StaticCompiler()(gm, [buf, x], donated_inputs=[0])
+
+    (first_row,) = compiled_executable(buf, x)
+    utils.assert_close(first_row.cpu(), x.cpu()[0])
+    utils.assert_close(buf.cpu(), x.cpu())
+
+  def test_static_compiler_non_tensor_before_donated_returned_mutated_input(
+      self,
+  ):
+    # A non-tensor argument shifts args indices relative to tensor-only
+    # donated_inputs indices. Donated+returned buf (tensor index 0, arg index 1)
+    # must still skip write-back rather than duplicating the output.
+    def step(scale, buf, x):
+      return (buf.add_(x * scale),)
+
+    buf = torch.zeros(8, 128, device=self.device)
+    x = torch.ones(8, 128, device=self.device)
+    gm = make_fx(step)(2.0, buf.clone(), x)
+    compiled_executable = StaticCompiler()(
+        gm, [2.0, buf, x], donated_inputs=[0]
+    )
+
+    (res,) = compiled_executable(2.0, buf, x)
+    utils.assert_close(res.cpu(), torch.full((8, 128), 2.0))
+    with self.assertRaisesRegex(  # ASSERT_RAISES_OK=verify buffer donation
+        RuntimeError,
+        r'to_copy\(\): cannot start a device to host copy from a donated or'
+        r' deleted buffer',
+    ):
+      buf.cpu()
+
+  def test_static_compiler_warns_on_input_mutation_with_dynamic_shapes(self):
+    def step(buf, x):
+      buf.mul_(x)
+      return (x.sum(),)
+
+    buf = torch.full((8, 128), 3.0, device=self.device)
+    x = torch.full((8, 128), 2.0, device=self.device)
+    gm = make_fx(step)(buf.clone(), x)
+
+    # Write-back is not supported with bounds yet: warn, keep the old output.
+    with self.assertLogs(level='WARNING') as logs:
+      compiled_executable = StaticCompiler(use_stablehlo_bounds=True)(
+          gm, [buf, x]
+      )
+    self.assertIn('write-back is not supported', '\n'.join(logs.output))
+    compiled_executable(buf, x)
+    utils.assert_close(buf.cpu(), torch.full((8, 128), 3.0))
+
+  @parameterized.named_parameters(
+      ('pure', False, (4, 4), (2, 4)),
+      ('write_to_scan_result', True, (4, 16, 16), (2, 16)),
+  )
+  def test_fx_to_mlir_without_input_mutation_is_unchanged(
+      self, use_scan, a_shape, b_shape
+  ):
+    if use_scan:
+
+      def step(ws, h):
+        def body(c, w):
+          n = c @ w
+          return n, n.sum()
+
+        h_n, ys = _higher_order_ops.scan(body, h, ws)
+        h_n.mul_(0.5)
+        return (h_n, ys)
+
+    else:
+
+      def step(w, x):
+        return (x @ w, w.sum())
+
+    a = torch.randn(a_shape, device=self.device)
+    b = torch.randn(b_shape, device=self.device)
+    gm = make_fx(step)(a.clone(), b.clone())
+
+    texts = []
+    for write_back in (False, True):
+      exported = torch_tpu_export.fx_to_mlir(
+          gm,
+          [tpu_torch_compile.placeholder_like(t) for t in (a, b)],
+          write_back_mutated_inputs=write_back,
+      )
+      self.assertLen(exported.mlir_result_tensors, 2)
+      texts.append(exported.serialize_text())
+    self.assertEqual(texts[0], texts[1])
+
+  def test_static_compiler_writes_back_scan_output_to_input_buffers(self):
+    def step(h, ws, c0, c1):
+      def body(carry, w):
+        nxt = carry + w
+        count = torch.zeros_like(nxt[0])
+        count.add_(nxt.sum(dim=0))
+        return nxt, count
+
+      carry, ys = _higher_order_ops.scan(body, h, ws)
+      c0.add_(ys[0])
+      c1.add_(ys[1])
+      return (carry,)
+
+    h = torch.ones(2, 4, device=self.device)
+    ws = torch.arange(16, dtype=torch.float32, device=self.device).reshape(
+        2, 2, 4
+    )
+    c0 = torch.zeros(4, device=self.device)
+    c1 = torch.zeros(4, device=self.device)
+    exp_c0, exp_c1 = c0.cpu().clone(), c1.cpu().clone()
+    (exp_out,) = step(h.cpu(), ws.cpu(), exp_c0, exp_c1)
+
+    gm = make_fx(step, tracing_mode='fake')(h, ws, c0.clone(), c1.clone())
+    compiled_executable = StaticCompiler()(gm, [h, ws, c0, c1])
+    for calls in (1, 2):
+      (out,) = compiled_executable(h, ws, c0, c1)
+      utils.assert_close(out.cpu(), exp_out)
+      utils.assert_close(c0.cpu(), exp_c0 * calls)
+      utils.assert_close(c1.cpu(), exp_c1 * calls)
+
+  def test_static_compiler_writes_back_raw_library_op_mutation(self):
+    lib = torch.library.Library('custom_tpu_test_raw', 'DEF')
+    self.addCleanup(lib._destroy)  # pylint: disable=protected-access
+    lib.define('add_into(Tensor(a!) t, Tensor u) -> ()')
+
+    def add_into(t, u):
+      t.add_(u)
+
+    lib.impl('add_into', add_into, 'CompositeExplicitAutograd')
+    lib.impl('add_into', lambda t, u: None, 'Meta')
+
+    def step(buf, x):
+      torch.ops.custom_tpu_test_raw.add_into(buf, x)
+      return (x * 2,)
+
+    buf = torch.zeros(4, device=self.device)
+    x = torch.arange(4, dtype=torch.float32, device=self.device)
+    gm = make_fx(step)(buf.clone(), x)
+    compiled_executable = StaticCompiler()(gm, [buf, x])
+    for calls in (1, 2):
+      compiled_executable(buf, x)
+      utils.assert_close(buf.cpu(), x.cpu() * calls)
+
+  def test_static_compiler_inputs_written_from_one_source_stay_separate(self):
+    def step(a, b, c):
+      a.copy_(c)
+      b.copy_(c)
+      return (c * 2,)
+
+    a = torch.zeros(8, 128, device=self.device)
+    b = torch.zeros(8, 128, device=self.device)
+    c = torch.zeros(8, 128, device=self.device)
+    gm = make_fx(step)(a.clone(), b.clone(), c)
+    compiled_executable = StaticCompiler()(gm, [a, b, c], donated_inputs=[0])
+
+    # If a and b shared one buffer, donating a on call 2 would delete b's.
+    for value in (1.0, 2.0):
+      c = torch.full((8, 128), value, device=self.device)
+      compiled_executable(a, b, c)
+      utils.assert_close(a.cpu(), c.cpu())
+      utils.assert_close(b.cpu(), c.cpu())
+
+  def test_static_compiler_writes_back_returned_input_mutation(self):
+    def step(buf, x):
+      return (buf.add_(x),)
+
+    buf = torch.zeros(4, device=self.device)
+    x = torch.ones(4, device=self.device)
+    gm = make_fx(step)(buf.clone(), x)
+    compiled_executable = StaticCompiler()(gm, [buf, x])
+
+    for calls in (1, 2):
+      (res,) = compiled_executable(buf, x)
+      utils.assert_close(res.cpu(), x.cpu() * calls)
+      utils.assert_close(buf.cpu(), x.cpu() * calls)
+
+  @parameterized.named_parameters(
+      ('resize_same_numel', lambda buf: buf.resize_(2, 2).add_(1)),
+      ('as_strided', lambda buf: buf.as_strided_((2,), (2,)).add_(1)),
+      ('resize_larger', lambda buf: buf.resize_(8).fill_(1)),
+  )
+  def test_static_compiler_drops_shape_changing_input_write(self, write):
+    def step(buf, x):
+      write(buf)
+      return (x * 2,)
+
+    buf = torch.zeros(4, device=self.device)
+    x = torch.arange(4, dtype=torch.float32, device=self.device)
+    gm = make_fx(step)(buf.clone(), x)
+
+    # The new value does not fit back into a (4,) tensor: warn, and drop the
+    # write as before, instead of raising on every call.
+    with self.assertLogs(level='WARNING') as logs:
+      compiled_executable = StaticCompiler()(gm, [buf, x])
+    self.assertIn("changed the input's shape", '\n'.join(logs.output))
+    for _ in range(2):
+      (res,) = compiled_executable(buf, x)
+      utils.assert_close(res.cpu(), x.cpu() * 2)
+    utils.assert_close(buf.cpu(), torch.zeros(4))
 
   def test_static_compiler_auto_buffer_donation_with_mutable_custom_op(self):
     @torch.library.custom_op(
