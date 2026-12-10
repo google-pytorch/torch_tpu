@@ -906,6 +906,8 @@ enum class OpName {
   kUpsampleNearestExact2dOut,
   kUpsampleNearestExact3dBackwardGradInput,
   kUpsampleNearestExact3dOut,
+  kUpsampleTrilinear3dBackwardGradInput,
+  kUpsampleTrilinear3dOut,
   kValues,
   kValuesInternal,
   kVar,
@@ -2705,6 +2707,10 @@ ToString(  // NOLINT(google-readability-function-size)
       return "_upsample_nearest_exact3d_backward.grad_input";
     case OpName::kUpsampleNearestExact3dOut:
       return "_upsample_nearest_exact3d.out";
+    case OpName::kUpsampleTrilinear3dBackwardGradInput:
+      return "upsample_trilinear3d_backward.grad_input";
+    case OpName::kUpsampleTrilinear3dOut:
+      return "upsample_trilinear3d.out";
     case OpName::kValues:
       return "values";
     case OpName::kValuesInternal:

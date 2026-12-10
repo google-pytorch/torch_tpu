@@ -908,11 +908,11 @@ TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
   ImplStable<OpName::kMaxPool3dWithIndicesBackwardGradInput>(
       m, AtenMaxPool3dWithIndicesBackwardGradInput);
   ImplStable<OpName::kMaxPool3dWithIndicesOut>(m, AtenMaxPool3dWithIndicesOut);
+  ImplStable<OpName::kMaxUnaryOut>(m, AtenMaxUnaryOut);
   ImplStable<OpName::kMaxUnpool2d>(m, AtenMaxUnpool2d);
   ImplStable<OpName::kMaxUnpool2dOut>(m, AtenMaxUnpool2dOut);
   ImplStable<OpName::kMaxUnpool3d>(m, AtenMaxUnpool3d);
   ImplStable<OpName::kMaxUnpool3dOut>(m, AtenMaxUnpool3dOut);
-  ImplStable<OpName::kMaxUnaryOut>(m, AtenMaxUnaryOut);
   ImplStable<OpName::kMaximumOut>(m, AtenMaximumOut);
   ImplStable<OpName::kMeanOut>(m, AtenMeanOut);
   ImplStable<OpName::kMin>(m, AtenMin);
@@ -1178,6 +1178,9 @@ TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
       m, AtenUpsampleNearestExact3dBackwardGradInput);
   ImplStable<OpName::kUpsampleNearestExact3dOut>(m,
                                                  AtenUpsampleNearestExact3dOut);
+  ImplStable<OpName::kUpsampleTrilinear3dBackwardGradInput>(
+      m, AtenUpsampleTrilinear3dBackwardGradInput);
+  ImplStable<OpName::kUpsampleTrilinear3dOut>(m, AtenUpsampleTrilinear3dOut);
   ImplStable<OpName::kVarCorrection>(m, AtenVar);
   ImplStable<OpName::kVarCorrectionOut>(m, AtenVarOut);
   ImplStable<OpName::kVarMeanCorrection>(m, AtenVarMeanCorrection);

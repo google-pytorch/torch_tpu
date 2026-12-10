@@ -370,8 +370,6 @@ UNREGISTERED_OPS = frozenset([
     'trace',
     'triangular_solve.X',
     'triu_indices',
-    'upsample_trilinear3d.out',
-    'upsample_trilinear3d_backward.grad_input',
     # go/keep-sorted end
 ])
 

@@ -1035,6 +1035,116 @@ class TpuVsGpuErrorTest(et.ErrorTestBase):
           grad_input=grad_input,
       )
 
+  def test_upsample_trilinear3d_invalid_output_size(self):
+    t = torch.ones(1, 2, 4, 4, 4, device=et.device(), dtype=torch.float32)
+    out = torch.empty(1, 2, 8, 8, 8, device=et.device(), dtype=torch.float32)
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""upsample_trilinear3d(): expected output_size to have 3 elements, got 2""",
+        gpu="""It is expected output_size equals to 3, but got size 2""",
+    ):
+      torch.ops.aten.upsample_trilinear3d.out(t, [8, 8], False, out=out)
+
+  def test_upsample_trilinear3d_invalid_rank(self):
+    t = torch.ones(1, 2, 4, 4, device=et.device(), dtype=torch.float32)
+    out = torch.empty(1, 2, 8, 8, 8, device=et.device(), dtype=torch.float32)
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""upsample_trilinear3d(): expected input_size to have 5 elements, got 4""",
+        gpu="""It is expected input_size equals to 5, but got size 4""",
+    ):
+      torch.ops.aten.upsample_trilinear3d.out(t, [8, 8, 8], False, out=out)
+
+  def test_upsample_trilinear3d_invalid_size(self):
+    t = torch.ones(1, 2, 4, 4, 4, device=et.device(), dtype=torch.float32)
+    out = torch.empty(1, 2, 8, 8, 8, device=et.device(), dtype=torch.float32)
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""upsample_trilinear3d(): expected input and output sizes to be greater than 0, got input (D: 4, H: 4, W: 4) and output (D: 0, H: 8, W: 8)""",
+        gpu="""Input and output sizes should be greater than 0, but got input (D: 4, H: 4, W: 4) output (D: 0, H: 8, W: 8)""",
+    ):
+      torch.ops.aten.upsample_trilinear3d.out(t, [0, 8, 8], False, out=out)
+
+  def test_upsample_trilinear3d_empty_channels(self):
+    t = torch.ones(1, 0, 4, 4, 4, device=et.device(), dtype=torch.float32)
+    out = torch.empty(1, 2, 8, 8, 8, device=et.device(), dtype=torch.float32)
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""upsample_trilinear3d(): expected non-empty 5D input tensor, got tensor with sizes [1, 0, 4, 4, 4]""",
+        gpu="""Non-empty 5D data tensor expected but got a tensor with sizes [1, 0, 4, 4, 4]""",
+    ):
+      torch.ops.aten.upsample_trilinear3d.out(t, [8, 8, 8], False, out=out)
+
+  def test_upsample_trilinear3d_dtype_mismatch(self):
+    t = torch.ones(1, 2, 4, 4, 4, device=et.device(), dtype=torch.float32)
+    out = torch.empty(1, 2, 8, 8, 8, device=et.device(), dtype=torch.int32)
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""upsample_trilinear3d(): expected out dtype float32, got int32""",
+        gpu="""Expected out tensor to have dtype float, but got int instead""",
+    ):
+      torch.ops.aten.upsample_trilinear3d.out(t, [8, 8, 8], False, out=out)
+
+  @parameterized.named_parameters(
+      ("uint8", torch.uint8, "uint8", "Byte"),
+      ("float8_e4m3fn", torch.float8_e4m3fn, "float8_e4m3fn", "Float8_e4m3fn"),
+  )
+  def test_upsample_trilinear3d_unsupported_dtype(
+      self, dtype, tpu_name, gpu_name
+  ):
+    t = torch.ones(1, 2, 4, 4, 4, device=et.device()).to(dtype)
+    with et.assert_raises_message(
+        NotImplementedError,
+        tpu=f"""upsample_trilinear3d(): not implemented for {tpu_name}""",
+        gpu=f""""upsample_trilinear3d_out_frame" not implemented for '{gpu_name}'""",
+    ):
+      torch.ops.aten.upsample_trilinear3d(t, [8, 8, 8], False)
+
+  def test_upsample_trilinear3d_backward_grad_output_shape_mismatch(self):
+    grad_output = torch.ones(
+        1, 2, 8, 8, 4, device=et.device(), dtype=torch.float32
+    )
+    grad_input = torch.empty(
+        1, 2, 4, 4, 4, device=et.device(), dtype=torch.float32
+    )
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""upsample_trilinear3d_backward(): expected grad_output to have size [1, 2, 8, 8, 8], got [1, 2, 8, 8, 4]""",
+        gpu="""Expected grad_output to have the same shape as output; output.size(4) = 8 but got grad_output.size(4) = 4""",
+    ):
+      torch.ops.aten.upsample_trilinear3d_backward.grad_input(
+          grad_output, [8, 8, 8], [1, 2, 4, 4, 4], False, grad_input=grad_input
+      )
+
+  def test_upsample_trilinear3d_backward_grad_input_dtype_mismatch(self):
+    grad_output = torch.ones(
+        1, 2, 8, 8, 8, device=et.device(), dtype=torch.float32
+    )
+    grad_input = torch.empty(
+        1, 2, 4, 4, 4, device=et.device(), dtype=torch.int32
+    )
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""upsample_trilinear3d_backward(): expected grad_input dtype float32, got int32""",
+        gpu="""Expected out tensor to have dtype float, but got int instead""",
+    ):
+      torch.ops.aten.upsample_trilinear3d_backward.grad_input(
+          grad_output, [8, 8, 8], [1, 2, 4, 4, 4], False, grad_input=grad_input
+      )
+
+  def test_upsample_trilinear3d_backward_unsupported_dtype(self):
+    grad_output = torch.ones(
+        1, 2, 8, 8, 8, device=et.device(), dtype=torch.uint8
+    )
+    with et.assert_raises_message(
+        NotImplementedError,
+        tpu="""upsample_trilinear3d_backward(): not implemented for uint8""",
+        gpu=""""upsample_trilinear3d_backward_out_frame" not implemented for 'Byte'""",
+    ):
+      torch.ops.aten.upsample_trilinear3d_backward(
+          grad_output, [8, 8, 8], [1, 2, 4, 4, 4], False
+      )
+
   def test_upsample_linear1d_backward_invalid_size(self):
     grad_output = torch.ones(1, 2, 0, device=et.device(), dtype=torch.float32)
     grad_input = torch.empty(1, 2, 4, device=et.device(), dtype=torch.float32)
