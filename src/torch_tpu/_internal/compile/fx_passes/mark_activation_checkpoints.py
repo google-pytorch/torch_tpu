@@ -56,6 +56,11 @@ _IGNORED_REMAT_TARGETS = frozenset({
 # `aten.view` ops that happen to share the same local graph topology.
 _BARRIER_VIEW_META_KEY: Final[str] = "_tpu_barrier_view"
 
+# TPU (8, 128) tile minor dimension. Flattening tensors with a smaller trailing
+# dimension (e.g. interleaved RoPE `[..., 64, 2, 2]` or `[..., 64, 2]` pairs)
+# across an opaque optimization barrier pads the 2D buffer to 128 lanes.
+_MIN_BARRIER_FLATTEN_MINOR_DIM = 128
+
 
 def _is_getitem(node: fx.Node) -> bool:
   """Returns True if `node` is an `operator.getitem` call."""
@@ -122,12 +127,19 @@ def _is_barrier_unflatten_view(node: fx.Node) -> bool:
 
 
 def _can_flatten_for_barrier(val: torch.Tensor) -> bool:
-  """Returns True if `val` can be zero-copy flattened to 2D across a barrier."""
+  """Returns True if `val` should be flattened to 2D across a barrier.
+
+  Only contiguous 3D `[B, S, D]` tensors with `D >= 128` are flattened: smaller
+  minor dimensions trigger `(8, 128)` padding relayout copies across opaque
+  barriers, and rank >= 4 tensors (such as `[B, S, H, 128]` attention outputs)
+  add unnecessary layout conversions against 4D backward kernels.
+  """
   return (
       val.layout is torch.strided
-      and val.ndim >= 3
+      and val.ndim == 3
       and all(isinstance(d, int) for d in val.shape)
       and all(isinstance(s, int) for s in val.stride())
+      and val.shape[-1] >= _MIN_BARRIER_FLATTEN_MINOR_DIM
       and val.numel() > 0
       and val.is_contiguous()
   )
@@ -560,14 +572,14 @@ def apply(gm_or_graph: fx.GraphModule | fx.Graph) -> None:
         for k in ("autograd_backward", "stack_trace", "nn_module_stack")
         if k in entry_node.meta
     }
-    # Flatten contiguous >= 3D inputs (such as `[B, S, D]` activations) to 2D
-    # before the barrier and unflatten back after `getitem`. Keeping barrier
-    # operands <= 2D allows XLA `AlgebraicSimplifier` to cancel adjacent
+    # Flatten contiguous 3D `[B, S, D]` inputs (`D >= 128`) to 2D before the
+    # barrier and unflatten back after `getitem`. Keeping these barrier operands
+    # 2D allows XLA `AlgebraicSimplifier` to cancel adjacent
     # `unflatten -> flatten` reshapes before 2D matmuls instead of folding 3D
     # barrier outputs into multi-contracting 3D `dot`s (which trigger mismatched
     # `{1, 2, 0}` layout assignment and deferred SparseCore transposes on TPU
-    # v7x), while 3D consumers still receive a zero-copy bitcast of the 2D
-    # barrier output.
+    # v7x), while leaving rank >= 4 and small-minor-dim tensors unflattened to
+    # avoid `(8, 128)` tiling padding and extra layout copies.
     plumbing_nodes: set[fx.Node] = set()
     with graph.inserting_before(entry_node):
       gated_inputs: list[fx.Node] = []

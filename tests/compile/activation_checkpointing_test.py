@@ -197,12 +197,14 @@ def _sac_context_fn():
 
 class _TwoLayerCheckpointedMLP(torch.nn.Module):
 
-  def __init__(self, use_checkpoint: bool = True):
+  def __init__(self, use_checkpoint: bool = True, hidden_dim: int = 8):
     super().__init__()
     self.use_checkpoint = use_checkpoint
     self.layers = torch.nn.ModuleList([
         torch.nn.Sequential(
-            torch.nn.Linear(8, 16), torch.nn.GELU(), torch.nn.Linear(16, 8)
+            torch.nn.Linear(hidden_dim, hidden_dim * 2),
+            torch.nn.GELU(),
+            torch.nn.Linear(hidden_dim * 2, hidden_dim),
         )
         for _ in range(2)
     ])
@@ -238,12 +240,12 @@ class _SharedWeightCheckpointedMLP(torch.nn.Module):
 
 class _SACBlock(torch.nn.Module):
 
-  def __init__(self):
+  def __init__(self, hidden_dim: int = 8):
     super().__init__()
-    self.ln = torch.nn.LayerNorm(8)
-    self.fc1 = torch.nn.Linear(8, 8)
+    self.ln = torch.nn.LayerNorm(hidden_dim)
+    self.fc1 = torch.nn.Linear(hidden_dim, hidden_dim)
     self.act = torch.nn.GELU(approximate="none")
-    self.fc2 = torch.nn.Linear(8, 8)
+    self.fc2 = torch.nn.Linear(hidden_dim, hidden_dim)
 
   def forward(self, x: torch.Tensor) -> torch.Tensor:
     return self.fc2(self.act(self.fc1(self.ln(x))))
@@ -251,10 +253,10 @@ class _SACBlock(torch.nn.Module):
 
 class _TwoLayerSACModel(torch.nn.Module):
 
-  def __init__(self, use_sac: bool):
+  def __init__(self, use_sac: bool, hidden_dim: int = 8):
     super().__init__()
-    self.block1 = _SACBlock()
-    self.block2 = _SACBlock()
+    self.block1 = _SACBlock(hidden_dim)
+    self.block2 = _SACBlock(hidden_dim)
     self.use_sac = use_sac
 
   def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -699,9 +701,9 @@ class ActivationCheckpointingTest(seed_test_utils.RepeatableTest):
         super().__init__()
         self.layers = torch.nn.ModuleList([
             torch.nn.Sequential(
-                torch.nn.Linear(8, 16),
+                torch.nn.Linear(128, 256),
                 torch.nn.GELU(),
-                torch.nn.Linear(16, 8),
+                torch.nn.Linear(256, 128),
             )
             for _ in range(4)
         ])
@@ -757,7 +759,7 @@ class ActivationCheckpointingTest(seed_test_utils.RepeatableTest):
         bw_graphs.clear()
         with torch._functorch.config.patch(recompute_views=recompute_views):
           model = FourLayerCheckpointedMLP()
-          x = torch.randn(2, 4, 8)
+          x = torch.randn(2, 4, 128)
           compiled = torch.compile(model, backend=backend, fullgraph=True)
           out = compiled(x)
           out.sum().backward()
@@ -806,96 +808,126 @@ class ActivationCheckpointingTest(seed_test_utils.RepeatableTest):
   def test_three_d_barrier_inputs_flattened_to_2d_and_idempotent(self):
     graph = fx.Graph()
     x_shared_3d = graph.placeholder("x_shared_3d")
-    x_shared_3d.meta["val"] = torch.empty(2, 4, 8)
+    x_shared_3d.meta["val"] = torch.empty(2, 64, 128)
+    x_small_minor_3d = graph.placeholder("x_small_minor_3d")
+    x_small_minor_3d.meta["val"] = torch.empty(2, 4, 127)
     x_4d = graph.placeholder("x_4d")
-    x_4d.meta["val"] = torch.empty(2, 3, 4, 8)
+    x_4d.meta["val"] = torch.empty(2, 3, 4, 128)
+    x_rope_5d = graph.placeholder("x_rope_5d")
+    x_rope_5d.meta["val"] = torch.empty(8, 1, 64, 2, 2)
     x_noncontig = graph.placeholder("x_noncontig")
-    x_noncontig.meta["val"] = torch.empty(2, 8, 4).transpose(1, 2)
+    x_noncontig.meta["val"] = torch.empty(2, 128, 64).transpose(1, 2)
     x_empty = graph.placeholder("x_empty")
-    x_empty.meta["val"] = torch.empty(2, 0, 8)
+    x_empty.meta["val"] = torch.empty(2, 0, 128)
     dy_3d = graph.placeholder("dy_3d")
-    dy_3d.meta["val"] = torch.empty(2, 4, 8)
+    dy_3d.meta["val"] = torch.empty(2, 64, 128)
 
     # Pre-region 2D view of `x_shared_3d` whose only consumer is a backward
-    # `aten.view` inside Region 1 that reshapes back to `[2, 4, 8]`. Without
+    # `aten.view` inside Region 1 that reshapes back to `[2, 64, 128]`. Without
     # explicit `_BARRIER_VIEW_META_KEY` tagging on synthetic barrier views,
     # rewiring `v_pre` into Region 1's barrier would make `v_pre` and
     # `b1_user_unflat` match the local graph topology of synthetic flatten and
     # unflatten views, silently dropping `b1_user_unflat` from Region 0's
     # barrier.
     v_pre = _add_bwd_node(
-        graph, torch.ops.aten.view.default, (x_shared_3d, [8, 8]), "v_pre"
+        graph, torch.ops.aten.view.default, (x_shared_3d, [128, 128]), "v_pre"
     )
-    v_pre.meta["val"] = torch.empty(8, 8)
+    v_pre.meta["val"] = torch.empty(128, 128)
 
-    # Region 1 (ac_graph_id = 1): consumes contiguous 3D/4D, non-contiguous 3D,
+    # Region 1 (ac_graph_id = 1): consumes tile-wide 3D (`D=128`), narrow 3D
+    # (`D=127`), tile-wide 4D (`D=128`), 5D RoPE (`D=2`), non-contiguous 3D,
     # and empty 3D inputs.
     r1_3d = _add_remat_node(
         graph, torch.ops.aten.gelu.default, (x_shared_3d,), 1, "r1_3d"
     )
-    r1_3d.meta["val"] = torch.empty(2, 4, 8)
+    r1_3d.meta["val"] = torch.empty(2, 64, 128)
     r1_3d.meta["stack_trace"] = "r1_trace"
+    r1_small = _add_remat_node(
+        graph, torch.ops.aten.relu.default, (x_small_minor_3d,), 1, "r1_small"
+    )
+    r1_small.meta["val"] = torch.empty(2, 4, 127)
     r1_4d = _add_remat_node(
         graph, torch.ops.aten.relu.default, (x_4d,), 1, "r1_4d"
     )
-    r1_4d.meta["val"] = torch.empty(2, 3, 4, 8)
+    r1_4d.meta["val"] = torch.empty(2, 3, 4, 128)
+    r1_5d = _add_remat_node(
+        graph, torch.ops.aten.relu.default, (x_rope_5d,), 1, "r1_5d"
+    )
+    r1_5d.meta["val"] = torch.empty(8, 1, 64, 2, 2)
     r1_empty = _add_remat_node(
         graph, torch.ops.aten.neg.default, (x_empty,), 1, "r1_empty"
     )
-    r1_empty.meta["val"] = torch.empty(2, 0, 8)
+    r1_empty.meta["val"] = torch.empty(2, 0, 128)
     b1_user_unflat = _add_bwd_node(
         graph,
         torch.ops.aten.view.default,
-        (v_pre, [2, 4, 8]),
+        (v_pre, [2, 64, 128]),
         "b1_user_unflat",
     )
-    b1_user_unflat.meta["val"] = torch.empty(2, 4, 8)
+    b1_user_unflat.meta["val"] = torch.empty(2, 64, 128)
     b1_mul = _add_bwd_node(
         graph, torch.ops.aten.mul.Tensor, (r1_3d, dy_3d), "b1_mul"
     )
-    b1_mul.meta["val"] = torch.empty(2, 4, 8)
+    b1_mul.meta["val"] = torch.empty(2, 64, 128)
     b1_unflat_term = _add_bwd_node(
         graph,
         torch.ops.aten.mul.Tensor,
         (r1_3d, b1_user_unflat),
         "b1_unflat_term",
     )
-    b1_unflat_term.meta["val"] = torch.empty(2, 4, 8)
+    b1_unflat_term.meta["val"] = torch.empty(2, 64, 128)
     b1_with_unflat = _add_bwd_node(
         graph,
         torch.ops.aten.add.Tensor,
         (b1_mul, b1_unflat_term),
         "b1_with_unflat",
     )
-    b1_with_unflat.meta["val"] = torch.empty(2, 4, 8)
+    b1_with_unflat.meta["val"] = torch.empty(2, 64, 128)
     b1_noncontig_term = _add_bwd_node(
         graph,
         torch.ops.aten.mul.Tensor,
         (r1_3d, x_noncontig),
         "b1_noncontig_term",
     )
-    b1_noncontig_term.meta["val"] = torch.empty(2, 4, 8)
+    b1_noncontig_term.meta["val"] = torch.empty(2, 64, 128)
     b1_noncontig = _add_bwd_node(
         graph,
         torch.ops.aten.add.Tensor,
         (b1_with_unflat, b1_noncontig_term),
         "b1_noncontig",
     )
-    b1_noncontig.meta["val"] = torch.empty(2, 4, 8)
+    b1_noncontig.meta["val"] = torch.empty(2, 64, 128)
+    b1_small = _add_bwd_node(
+        graph,
+        torch.ops.aten.mul.Tensor,
+        (r1_small, x_small_minor_3d),
+        "b1_small",
+    )
+    b1_small.meta["val"] = torch.empty(2, 4, 127)
     b1_4d = _add_bwd_node(
         graph, torch.ops.aten.mul.Tensor, (r1_4d, x_4d), "b1_4d"
     )
-    b1_4d.meta["val"] = torch.empty(2, 3, 4, 8)
+    b1_4d.meta["val"] = torch.empty(2, 3, 4, 128)
+    b1_5d = _add_bwd_node(
+        graph, torch.ops.aten.mul.Tensor, (r1_5d, x_rope_5d), "b1_5d"
+    )
+    b1_5d.meta["val"] = torch.empty(8, 1, 64, 2, 2)
     b1_empty = _add_bwd_node(
         graph, torch.ops.aten.neg.default, (r1_empty,), "b1_empty"
     )
-    b1_empty.meta["val"] = torch.empty(2, 0, 8)
+    b1_empty.meta["val"] = torch.empty(2, 0, 128)
     # Multi-hop backward consumer of `x_shared_3d` (analogous to `dW1`).
     x_2d_bwd = _add_bwd_node(
-        graph, torch.ops.aten.view.default, (x_shared_3d, [8, 8]), "x_2d_bwd"
+        graph,
+        torch.ops.aten.view.default,
+        (x_shared_3d, [128, 128]),
+        "x_2d_bwd",
     )
     b1_2d_grad = _add_bwd_node(
-        graph, torch.ops.aten.view.default, (b1_noncontig, [8, 8]), "b1_2d_grad"
+        graph,
+        torch.ops.aten.view.default,
+        (b1_noncontig, [128, 128]),
+        "b1_2d_grad",
     )
     dw_1 = _add_bwd_node(
         graph, torch.ops.aten.mm.default, (b1_2d_grad, x_2d_bwd), "dw_1"
@@ -906,27 +938,27 @@ class ActivationCheckpointingTest(seed_test_utils.RepeatableTest):
     r0_3d = _add_remat_node(
         graph, torch.ops.aten.gelu.default, (x_shared_3d,), 0, "r0_3d"
     )
-    r0_3d.meta["val"] = torch.empty(2, 4, 8)
+    r0_3d.meta["val"] = torch.empty(2, 64, 128)
     dx_0_base = _add_bwd_node(
         graph, torch.ops.aten.mul.Tensor, (r0_3d, b1_noncontig), "dx_0_base"
     )
-    dx_0_base.meta["val"] = torch.empty(2, 4, 8)
+    dx_0_base.meta["val"] = torch.empty(2, 64, 128)
     dx_0_unflat_term = _add_bwd_node(
         graph,
         torch.ops.aten.mul.Tensor,
         (r0_3d, b1_user_unflat),
         "dx_0_unflat_term",
     )
-    dx_0_unflat_term.meta["val"] = torch.empty(2, 4, 8)
+    dx_0_unflat_term.meta["val"] = torch.empty(2, 64, 128)
     dx_0 = _add_bwd_node(
         graph,
         torch.ops.aten.add.Tensor,
         (dx_0_base, dx_0_unflat_term),
         "dx_0",
     )
-    dx_0.meta["val"] = torch.empty(2, 4, 8)
+    dx_0.meta["val"] = torch.empty(2, 64, 128)
 
-    graph.output((dx_0, dw_1, b1_4d, b1_empty))
+    graph.output((dx_0, dw_1, b1_small, b1_4d, b1_5d, b1_empty))
     gm = fx.GraphModule(torch.nn.Module(), graph)
     ref_gm = copy.deepcopy(gm)
 
@@ -935,28 +967,36 @@ class ActivationCheckpointingTest(seed_test_utils.RepeatableTest):
     barriers = _get_barriers(gm)
     self.assertLen(barriers, 2)
 
-    # Region 1 barrier: `x_shared_3d` ([8, 8]), `x_4d` ([24, 8]), and `dy_3d`
-    # ([8, 8]) are flattened to 2D; `v_pre` is already 2D ([8, 8]);
-    # `x_noncontig` stays 3D; `x_empty` (0-byte buffer) is excluded.
+    # Region 1 barrier: `x_shared_3d` ([128, 128]) and `dy_3d` ([128, 128]) are
+    # flattened to 2D; `v_pre` is already 2D ([128, 128]); `x_small_minor_3d`
+    # (`D=127 < 128`), `x_4d` (rank 4), `x_rope_5d` (rank 5, `D=2`), and
+    # `x_noncontig` keep their original shapes; `x_empty` is excluded.
     b0_args = list(barriers[0].args[0])
+    unflattened = {
+        x_small_minor_3d: torch.Size([2, 4, 127]),
+        x_4d: torch.Size([2, 3, 4, 128]),
+        x_rope_5d: torch.Size([8, 1, 64, 2, 2]),
+        x_noncontig: torch.Size([2, 64, 128]),
+    }
     self.assertIn(v_pre, b0_args)
-    self.assertIn(x_noncontig, b0_args)
+    for node in unflattened:
+      self.assertIn(node, b0_args)
     self.assertNotIn(x_empty, b0_args)
     for inp in b0_args:
-      if inp is x_noncontig:
-        self.assertEqual(inp.meta["val"].ndim, 3)
+      if inp in unflattened:
+        self.assertEqual(inp.meta["val"].shape, unflattened[inp])
       else:
-        self.assertEqual(inp.meta["val"].ndim, 2)
+        self.assertEqual(inp.meta["val"].shape, torch.Size([128, 128]))
         self.assertEqual(inp.target, torch.ops.aten.view.default)
         if inp is not v_pre:
           self.assertEqual(inp.meta.get("stack_trace"), "r1_trace")
 
     # Region 0 barrier: `x_shared_3d`, `b1_noncontig`, and `b1_user_unflat` are
-    # all flattened to 2D `[8, 8]` and gated by `barriers[1]`.
+    # all flattened to 2D `[128, 128]` and gated by `barriers[1]`.
     b1_args = list(barriers[1].args[0])
     self.assertLen(b1_args, 3)
     for inp in b1_args:
-      self.assertEqual(inp.meta["val"].shape, torch.Size([8, 8]))
+      self.assertEqual(inp.meta["val"].shape, torch.Size([128, 128]))
       self.assertEqual(inp.target, torch.ops.aten.view.default)
     self.assertEqual(
         {inp.args[0] for inp in b1_args},
@@ -971,11 +1011,13 @@ class ActivationCheckpointingTest(seed_test_utils.RepeatableTest):
     # Verify numerical equivalence on TPU before vs. after the pass.
     device = torch.device("tpu")
     tpu_inputs = (
-        torch.randn(2, 4, 8, device=device),
-        torch.randn(2, 3, 4, 8, device=device),
-        torch.randn(2, 8, 4, device=device).transpose(1, 2),
-        torch.empty(2, 0, 8, device=device),
-        torch.randn(2, 4, 8, device=device),
+        torch.randn(2, 64, 128, device=device),
+        torch.randn(2, 4, 127, device=device),
+        torch.randn(2, 3, 4, 128, device=device),
+        torch.randn(8, 1, 64, 2, 2, device=device),
+        torch.randn(2, 128, 64, device=device).transpose(1, 2),
+        torch.empty(2, 0, 128, device=device),
+        torch.randn(2, 64, 128, device=device),
     )
     expected_outs = ref_gm(*tpu_inputs)
     actual_outs = gm(*tpu_inputs)
@@ -1004,8 +1046,8 @@ class ActivationCheckpointingTest(seed_test_utils.RepeatableTest):
         (
             "mlp_unfused",
             lambda: (
-                _TwoLayerCheckpointedMLP(use_checkpoint=True),
-                _TwoLayerCheckpointedMLP(use_checkpoint=False),
+                _TwoLayerCheckpointedMLP(use_checkpoint=True, hidden_dim=128),
+                _TwoLayerCheckpointedMLP(use_checkpoint=False, hidden_dim=128),
             ),
             False,
             4,
@@ -1017,8 +1059,10 @@ class ActivationCheckpointingTest(seed_test_utils.RepeatableTest):
           (
               "mlp_fused",
               lambda: (
-                  _TwoLayerCheckpointedMLP(use_checkpoint=True),
-                  _TwoLayerCheckpointedMLP(use_checkpoint=False),
+                  _TwoLayerCheckpointedMLP(use_checkpoint=True, hidden_dim=128),
+                  _TwoLayerCheckpointedMLP(
+                      use_checkpoint=False, hidden_dim=128
+                  ),
               ),
               True,
               6,
@@ -1027,8 +1071,8 @@ class ActivationCheckpointingTest(seed_test_utils.RepeatableTest):
           (
               "sac_fused",
               lambda: (
-                  _TwoLayerSACModel(use_sac=True),
-                  _TwoLayerSACModel(use_sac=False),
+                  _TwoLayerSACModel(use_sac=True, hidden_dim=128),
+                  _TwoLayerSACModel(use_sac=False, hidden_dim=128),
               ),
               True,
               6,
@@ -1044,7 +1088,7 @@ class ActivationCheckpointingTest(seed_test_utils.RepeatableTest):
             model,
             ref_model,
             fuse_step=fuse_step,
-            input_shape=(2, 4, 8),
+            input_shape=(2, 4, 128),
         )
         mlir_text = (
             debug.stablehlo_forward_text[0]
@@ -1058,8 +1102,8 @@ class ActivationCheckpointingTest(seed_test_utils.RepeatableTest):
         ]
         self.assertLen(barrier_lines, 2)
         for line in barrier_lines:
-          self.assertNotIn("tensor<2x4x8xf32>", line)
-          self.assertIn("tensor<8x8xf32>", line)
+          self.assertNotIn("tensor<2x4x128xf32>", line)
+          self.assertIn("tensor<8x128xf32>", line)
         self._assert_hlo_cse_idempotent(
             expected_barriers=2,
             expected_exponentials=exponentials,
