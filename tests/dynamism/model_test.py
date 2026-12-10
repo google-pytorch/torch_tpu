@@ -188,7 +188,6 @@ class ModelTest(seed_test_utils.RepeatableTest):
           )
     self.assertEqual(counter.frame_count, 1)
 
-  @absltest.skip("TODO(b/582377587): Enable with general view decomposition.")
   def test_gemma3_sliding_window_decode_dynamic(self):
     cfg = transformers.Gemma3TextConfig(
         vocab_size=64,

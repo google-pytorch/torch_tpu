@@ -92,7 +92,10 @@ def _sym_min(*args):
 
 CUSTOM_SYMPY_FUNCS = {
     "FloorDiv": operator.floordiv,
+    "CleanDiv": operator.floordiv,
     "CeilDiv": lambda a, b: -(-a // b),
+    "Mod": operator.mod,
+    "PythonMod": operator.mod,
     "Max": _sym_max,
     "Min": _sym_min,
 }
