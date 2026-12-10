@@ -219,7 +219,69 @@ implementation.
     landing to verify they do not time out. Sanitizers amplify host compile time
     ~10×–30×, serving as an early warning signal for hidden HLO blowups.
 
-### 4. Code Health and Formatting
+### 4. PyTorch Multi-Version Compatibility
+
+TorchTPU builds and tests against multiple PyTorch versions in CI (including
+mid-cycle nightly builds whose `(major, minor)` version may already match a
+release before newer ops land). When implementing an operator introduced or
+changed in a newer PyTorch version `(M, m)`:
+
+*   **C++ guards**: Wrap declarations, definitions, and `TORCH_LIBRARY_IMPL`
+    registrations in `#if TT_TORCH_VERSION_GE(M, m)` from
+    `csrc/common/macro_utils.h`. Place the guard *inside* `#ifndef` include
+    guards and keep `namespace torch_tpu { ... }` balanced so older PyTorch
+    builds compile cleanly. In `csrc/eager/tpu_aten_kernels.cc` (`PrivateUse1`,
+    `AutogradPrivateUse1`, and non-`aten` namespaces) and
+    `csrc/eager/amp_policies.cc` (wrapping both the `ATen/ops/*_ops.h` include
+    and `TT_AMP_POLICY`), place guarded entries *outside* the sorted
+    registration blocks. Non-`aten` C++ `TORCH_LIBRARY_IMPL` blocks for upstream
+    Python `custom_op`s (e.g., `torch_nn::*`) must be guarded to the version
+    where the schema stabilized; `csrc/ops/op_names.{h,cc}` enums do not need
+    guards. Because `tests/error_coverage_lib.py` scans every `.cc` and `.h`
+    file standalone without following `#include`, wrap every version-gated error
+    macro in `#if TT_TORCH_VERSION_GE(M, m)` directly in the file where it lives
+    (guarding only `tpu_aten_kernels.cc` is insufficient).
+*   **OpInfo tests (`tests/ops_test.py`, `tests/op_testing.py`)**: Decorate
+    newer-op tests with `@op_testing.min_torch_version((M, m), require_attr=...,
+    require_opinfo=...)` (for example, `require_attr="ops.aten.<op>.<overload>"`
+    or `require_opinfo=("<op>", "<variant>")`) so older releases and mid-cycle
+    nightlies skip cleanly across all test modes and inspection tests. When
+    adding custom `OpInfo`s to `_ADDITIONAL_TORCH_TPU_OPS`, conditionally
+    include them inline (for example,
+    `*((OpInfo(...),) if test_utils.has_torch_attr(...) else ())`). When an
+    existing 2.11+ op gains a newer `.out` overload or golden recipe, gate
+    `supports_out=test_utils.has_torch_attr("ops.aten.<op>.out")` and filter
+    newer golden samples with a version-gated `skip_if`.
+*   **Unit, error, and dynamism tests (`tests/ops_unit_test.py`,
+    `tests/errors_test.py`, `tests/tpu_errors_test.py`, `tests/dynamism/`)**:
+    Decorate test classes or methods with
+    `@test_utils.skip_if_torch_lt((M, m), require_attr=...)`. On parameterized
+    methods, place `@test_utils.skip_if_torch_lt` **below** `@parameterized.*`
+    (or on the test class). For lazily-imported Python custom ops (e.g.,
+    `torch_nn::*`, which have no dispatcher schema until imported), gate on an
+    eager public symbol or submodule path (e.g.,
+    `"nn.LinearCrossEntropyOptions"` or
+    `"nn.modules.linear_cross_entropy.<sym>"`). Note that `torch.foreach.*`
+    landed in PyTorch 2.15 while `torch._foreach_*` ops span 2.11–2.14.
+*   **Dynamism deny lists (`tests/dynamism_test_utils.py`,
+    `tests/ops_test.py`)**: Gate entries for newer ops with
+    `**dynamism_test_utils.if_torch_ge((M, m), {...}, require_attr="...")`. Use
+    a trailing dot (`"<op>."`) in `DYNAMISM_DENY_LISTS` /
+    `DYNAMISM_NOT_APPLICABLE_OPS` to deny-list only the unnamed base variant of
+    an op that also has named variants.
+*   **Meta overrides
+    (`src/torch_tpu/_internal/compile/meta_registration_overrides.py`,
+    `src/torch_tpu/_internal/compile/grouped_mm_meta.py`)**: Register overrides
+    through `meta_registration_overrides.register_meta_override(op_name, fn,
+    overload=..., namespace=..., tpu_only=...)`, which safely no-ops without
+    mutating `torch.ops` when the op or overload is absent in the active PyTorch
+    version.
+*   **Optional dtypes**: Resolve newer low-precision `torch.<dtype>` attributes
+    via `getattr(torch, name, None)` (or check
+    `dtype.is_floating_point and dtype.itemsize < 2`) instead of referencing
+    them unconditionally at import time.
+
+### 5. Code Health and Formatting
 
 *   Follow [tt-create-change](../tt-create-change/SKILL.md) for formatting
     (`nox -s format`), opening the pull request early, and post-push validation.

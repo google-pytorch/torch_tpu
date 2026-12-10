@@ -98,6 +98,8 @@ _DEFAULT_GPU_GOLDEN_ARCH: Final[str] = GPU_SM100
 _GPU_GOLDEN_ARCH_ATTR: Final[str] = "gpu_golden_arch"
 # Test method attribute set by @unimplemented_on_tpu.
 _UNIMPLEMENTED_ON_TPU_ATTR: Final[str] = "unimplemented_on_tpu"
+# Test method attribute set by @min_torch_version.
+_MIN_TORCH_VERSION_ATTR: Final[str] = "min_torch_version"
 
 _GPU_GOLDEN_HOPPER_SUFFIX: Final[str] = "_hopper"
 
@@ -6009,6 +6011,77 @@ def unimplemented_on_tpu(
   return decorator
 
 
+def min_torch_version(
+    version: tuple[int, ...],
+    *,
+    require_attr: str | Sequence[str] | None = None,
+    require_opinfo: str | tuple[str, str | None] | None = None,
+    reason: str | None = None,
+) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
+  """Marks an op test as requiring at least PyTorch `version`.
+
+  Tags the test method in-place without wrapping it so test-inspection suites
+  (`op_testing_test` and `DynamismDenyListsTest`) can inspect the method
+  directly. Skipping is enforced in `OpInfoTestBase.setUp()` before
+  `super().setUp()`, across all modes including `GEN_GPU_GOLDEN` and
+  `DUMP_DTYPE_EXCLUSIONS`.
+
+  Args:
+    version: Non-empty minimum PyTorch version tuple, e.g. `(2, 16)`.
+    require_attr: Optional dotted attribute path (or sequence of paths) under
+      `torch` that must also exist (e.g. `"ops.aten._scaled_addmm.default"`).
+    require_opinfo: Optional OpInfo that must be registered, given either as
+      `"op_name"` or as `(op_name, variant_test_name)`.
+    reason: Optional custom skip message overriding the default reason.
+
+  Returns:
+    A decorator tagging the test method in-place with the version requirement.
+
+  Raises:
+    ValueError: If `version` is empty.
+  """
+  if not version:
+    raise ValueError("min_torch_version version must not be empty.")
+  min_version = tuple(version)
+  opinfo_req = (
+      (require_opinfo, None)
+      if isinstance(require_opinfo, str)
+      else require_opinfo
+  )
+
+  def _check() -> str | None:
+    if skip_reason := test_utils.torch_version_skip_reason(
+        min_version, require_attr=require_attr, reason=reason
+    ):
+      return skip_reason
+    if opinfo_req is not None:
+      op_name, variant = opinfo_req
+      try:
+        _get_op(op_name, variant_test_name=variant)
+      except ValueError:
+        op_desc = f"{op_name}.{variant}" if variant else op_name
+        return reason or (
+            f"Requires OpInfo {op_desc} (absent in PyTorch {torch.__version__})"
+        )
+    return None
+
+  def decorator(func: Callable[..., Any]) -> Callable[..., Any]:
+    setattr(func, _MIN_TORCH_VERSION_ATTR, _check)
+    return func
+
+  return decorator
+
+
+def _check_min_torch_version(method: Any) -> str | None:
+  """Returns a skip reason if `method`'s `@min_torch_version` is unmet.
+
+  Returns `None` when `method` is undecorated or all `@min_torch_version`
+  requirements are met.
+  """
+  check = getattr(method, _MIN_TORCH_VERSION_ATTR, None)
+  return check() if check is not None else None
+
+
 def _dump_dtype_exclusions_mode() -> bool:
   """Returns true if the test is running in dump_dtype_exclusions mode."""
   return _TEST_MODE.value == TestMode.DUMP_DTYPE_EXCLUSIONS
@@ -7689,6 +7762,10 @@ class OpInfoTestBase(TorchTpuTestBase):
             f"Outside golden partition {_GOLDEN_PARTITION.value}."
         )
     method = getattr(self, self._testMethodName, None)
+    if skip_reason := _check_min_torch_version(method):
+      # Raise unittest.SkipTest directly rather than calling self.skipTest() so
+      # DUMP_DTYPE_EXCLUSIONS mode cannot bypass the skip on older PyTorch.
+      raise unittest.SkipTest(skip_reason)
     unimplemented_reason = None
     if not _records_unimplemented_ops():
       if reason := getattr(method, _UNIMPLEMENTED_ON_TPU_ATTR, None):

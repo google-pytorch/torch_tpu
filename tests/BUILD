@@ -632,6 +632,7 @@ torch_tpu_py_library(
         "//src/torch_tpu/_internal/compile/dynamic:symbol_bounds",
         "//src/torch_tpu/_internal/dynamism",
         "//src/torch_tpu/_internal/utils",
+        "//src/torch_tpu/_internal/utils:test_utils",
         "@pypi//sympy",
     ],
 )

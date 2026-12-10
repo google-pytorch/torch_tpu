@@ -1001,6 +1001,15 @@ class ErrorTestBase(seed_test_utils.RepeatableTest):
     if TEST_MODE.value != "gpu":
       return super().run(result)
 
+    # Short-circuit static class/method skips (e.g. `@unittest.skipIf`,
+    # `@test_utils.skip_if_torch_lt`) so skipped GPU error tests don't spawn a
+    # subprocess only to immediately report a skip.
+    test_method = getattr(self, self._testMethodName, None)
+    if getattr(type(self), "__unittest_skip__", False) or getattr(
+        test_method, "__unittest_skip__", False
+    ):
+      return super().run(result)
+
     with self._testcase_run_context(result) as r:
       # Instead of conditionally instantiating `result` here, we pass it to the
       # `_testcase_run_context()` context manager because if it's `None`,

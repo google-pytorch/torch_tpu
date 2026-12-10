@@ -513,6 +513,37 @@ class ErrorTestBaseTest(seed_test_utils.RepeatableTest):
     self.assertIn("Covered third_party/py/torch_tpu/csrc/foo.cc:42", output)
     self.assertIn("Covered _internal/subproc.py:99", output)
 
+  def test_gpu_mode_skips_decorated_tests_without_spawning_subprocess(self):
+    class SkippedMethodTest(et.ErrorTestBase):
+
+      @unittest.skipIf(True, "method skip reason")
+      def test_skipped(self):
+        self.fail("skipped test body must not run")
+
+    @unittest.skipIf(True, "class skip reason")
+    class SkippedClassTest(et.ErrorTestBase):
+
+      def test_skipped(self):
+        self.fail("skipped class test body must not run")
+
+    for test_cls, expected_reason in (
+        (SkippedMethodTest, "method skip reason"),
+        (SkippedClassTest, "class skip reason"),
+    ):
+      with self.subTest(test_cls=test_cls.__name__):
+        res = (
+            unittest.TestResult()
+        )  # UNITTEST_OK=TestResult object for mock run
+        with flagsaver.flagsaver(test_mode="gpu"):
+          with mock.patch.object(
+              et, "_run_in_subprocess", autospec=True
+          ) as mock_subproc:
+            test_cls("test_skipped").run(res)
+        mock_subproc.assert_not_called()
+        self.assertTrue(res.wasSuccessful())
+        self.assertLen(res.skipped, 1)
+        self.assertEqual(res.skipped[0][1], expected_reason)
+
 
 if __name__ == "__main__":
   absltest.main()

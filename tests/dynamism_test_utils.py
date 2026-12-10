@@ -26,7 +26,7 @@ import dataclasses
 import enum
 import itertools
 import types
-from typing import Any
+from typing import Any, TypeVar
 
 from absl import logging
 import sympy
@@ -39,6 +39,7 @@ from torch.utils import _pytree
 from torch.utils._sympy import numbers as sympy_numbers
 from torch_tpu._internal import dynamism
 from torch_tpu._internal.compile.dynamic import symbol_bounds
+from torch_tpu._internal.utils import test_utils
 from torch_tpu._internal.utils import utils
 
 
@@ -541,12 +542,47 @@ def _should_skip_input_marking(
   return _check_tensor_supported_for_dynamism(op_info, input_value)
 
 
+_V = TypeVar("_V")
+
+
+def if_torch_ge(
+    min_version: tuple[int, ...],
+    entries: Mapping[str, _V],
+    *,
+    require_attr: str | Sequence[str] | None = None,
+) -> Mapping[str, _V]:
+  """Returns `entries` when PyTorch meets `min_version` and `require_attr`.
+
+  Use when declaring version-gated entries in `DYNAMISM_DENY_LISTS` or
+  `SYMBOLIC_SHAPES_KNOWN_FAILURES` so that older PyTorch versions (and
+  mid-cycle nightlies lacking `require_attr`) omit ops that do not exist yet.
+
+  Args:
+    min_version: Non-empty minimum PyTorch version tuple, e.g. `(2, 16)`.
+    entries: Mapping of op keys to deny-list modes or failure reasons.
+    require_attr: Optional dotted attribute path (or sequence of paths) on
+      `torch` that must exist.
+
+  Returns:
+    A shallow dict copy of `entries` if requirements are met, or `{}` otherwise.
+  """
+  if (
+      test_utils.torch_version_skip_reason(
+          min_version, require_attr=require_attr
+      )
+      is not None
+  ):
+    return {}
+  return dict(entries)
+
+
 DenyList = dict[str, dict[str, set[DynamismMode] | frozenset[DynamismMode]]]
 
 # Mode-aware deny lists for bounded dynamism op tests, keyed by the reason for
 # the skip. The reason is included in the skip message. Each inner dict maps an
-# `OpInfo.name` (or `f"{OpInfo.name}.{OpInfo.variant_test_name}"` to narrow to
-# a single variant) to the excluded modes.
+# `OpInfo.name` (matching all variants), `f"{OpInfo.name}.{OpInfo.variant_test_name}"`
+# (matching one named variant), or `f"{OpInfo.name}."` (matching only the
+# unnamed base variant) to the excluded modes.
 #
 # Policy: every entry is a known bug in a lowering, XLA or TorchTPU, or a gap
 # in the dynamism test harness. The goal is to drive this to empty, so remove
@@ -933,9 +969,7 @@ def op_deny_list_key(op_info: core.OpInfo) -> str:
 
 def _op_deny_list_lookup_keys(op_info: core.OpInfo) -> tuple[str, ...]:
   """Returns deny-list lookup keys for `op_info`, most specific first."""
-  if op_info.variant_test_name:
-    return (f"{op_info.name}.{op_info.variant_test_name}", op_info.name)
-  return (op_info.name,)
+  return (f"{op_info.name}.{op_info.variant_test_name}", op_info.name)
 
 
 def _find_reason(

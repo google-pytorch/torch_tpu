@@ -1320,6 +1320,107 @@ class OpTestingTest(op_testing.OpInfoTestBase):
 
     self.assertEqual(ran, ["test_hopper_tagged"])
 
+  def test_min_torch_version_tags_function_in_place(self):
+    def sample(self):
+      del self
+
+    decorated = op_testing.min_torch_version(
+        (2, 16), require_attr="ops.aten.add.Tensor", reason="needs add"
+    )(sample)
+    self.assertIs(decorated, sample)
+    self.assertIsNotNone(
+        getattr(decorated, op_testing._MIN_TORCH_VERSION_ATTR, None)
+    )
+
+    with self.assertRaisesRegex(  # ASSERT_RAISES_OK=Testing framework decorator error.
+        ValueError, "must not be empty"
+    ):
+      op_testing.min_torch_version(())
+
+  @parameterized.named_parameters(
+      ("gen_gpu_golden", op_testing.TestMode.GEN_GPU_GOLDEN, False),
+      ("torch_tpu_vs_gpu", op_testing.TestMode.TORCH_TPU_VS_GPU, False),
+      ("torch_tpu_vs_gpu_compiled", op_testing.TestMode.TORCH_TPU_VS_GPU, True),
+      ("perf", op_testing.TestMode.PERF, False),
+      (
+          "dump_dtype_exclusions",
+          op_testing.TestMode.DUMP_DTYPE_EXCLUSIONS,
+          False,
+      ),
+  )
+  def test_min_torch_version_mode_gating(self, mode, use_compiled):
+    ran = []
+
+    class DummyVersionedTest(op_testing.OpInfoTestBase):
+
+      @op_testing.min_torch_version((2, 16))
+      def test_requires_2_16(self):
+        ran.append(self._testMethodName)
+
+      @op_testing.min_torch_version(
+          (2, 16), require_attr="ops.aten._missing_nightly_op"
+      )
+      def test_requires_missing_attr(self):
+        ran.append(self._testMethodName)
+
+      @op_testing.min_torch_version((2, 16), require_attr="nn.functional.relu")
+      def test_requires_present_attr(self):
+        ran.append(self._testMethodName)
+
+      @op_testing.min_torch_version(
+          (2, 16), require_opinfo=("cdist", "nonexistent_variant")
+      )
+      def test_requires_missing_opinfo_variant(self):
+        ran.append(self._testMethodName)
+
+      @op_testing.min_torch_version(
+          (2, 16), require_opinfo=("cdist", "zero_norm")
+      )
+      def test_requires_present_opinfo_variant(self):
+        ran.append(self._testMethodName)
+
+    all_methods = (
+        "test_requires_2_16",
+        "test_requires_missing_attr",
+        "test_requires_present_attr",
+        "test_requires_missing_opinfo_variant",
+        "test_requires_present_opinfo_variant",
+    )
+    with (
+        flagsaver.flagsaver(test_mode=mode, use_compiled=use_compiled),
+        mock.patch.object(
+            op_testing,
+            "golden_target_gpu_arch",
+            return_value=op_testing.GPU_SM100,
+            autospec=True,
+        ),
+    ):
+      for torch_version, expected_ran in (
+          ((2, 14), []),
+          (
+              (2, 16),
+              [
+                  "test_requires_2_16",
+                  "test_requires_present_attr",
+                  "test_requires_present_opinfo_variant",
+              ],
+          ),
+      ):
+        ran.clear()
+        with mock.patch.object(
+            test_utils,
+            "get_torch_version",
+            return_value=torch_version,
+            autospec=True,
+        ):
+          for method_name in all_methods:
+            result = unittest.TestResult()
+            DummyVersionedTest(method_name).run(result)
+            self.assertEmpty(result.errors)
+            self.assertEmpty(result.failures)
+            self.assertLen(result.skipped, int(method_name not in expected_ran))
+        self.assertEqual(ran, expected_ran)
+
   def test_golden_partition_is_disjoint_complete_over_ops_test(self):
     all_names = op_testing._sorted_test_case_names(ops_test.TestOps)
     total_shards = 50
@@ -2044,6 +2145,8 @@ class OpTestingTest(op_testing.OpInfoTestBase):
         if not callable(method):
           continue
         existing_method_names.add(attr_name)
+        if op_testing._check_min_torch_version(method):
+          continue
         has_foreach_category = "foreach" in getattr(method, "categories", set())
         is_unimplemented = bool(
             getattr(method, op_testing._UNIMPLEMENTED_ON_TPU_ATTR, None)
@@ -2429,7 +2532,7 @@ class _RecordedDoTestOpCall:
 
   test_name: str
   op_name: str
-  variant_test_name: str | None
+  variant_test_name: str
   check_grad: bool
 
   @property
@@ -2437,6 +2540,10 @@ class _RecordedDoTestOpCall:
     if self.variant_test_name:
       return f"{self.op_name}.{self.variant_test_name}"
     return self.op_name
+
+  @property
+  def exact_key(self) -> str:
+    return f"{self.op_name}.{self.variant_test_name}"
 
 
 class DynamismDenyListsTest(seed_test_utils.RepeatableTest):
@@ -2462,11 +2569,14 @@ class DynamismDenyListsTest(seed_test_utils.RepeatableTest):
         **kwargs: Any,
     ) -> None:
       del test_self, kwargs
+      resolved = op_testing._get_op(
+          op_name, variant_test_name=variant_test_name
+      )
       calls.append(
           _RecordedDoTestOpCall(
               test_name=current_test_name,
               op_name=op_name,
-              variant_test_name=variant_test_name,
+              variant_test_name=resolved.variant_test_name,
               check_grad=check_grad,
           )
       )
@@ -2480,6 +2590,8 @@ class DynamismDenyListsTest(seed_test_utils.RepeatableTest):
         if not callable(method):
           continue
         if getattr(method, op_testing._UNIMPLEMENTED_ON_TPU_ATTR, None):
+          continue
+        if op_testing._check_min_torch_version(method):
           continue
         before = len(calls)
         current_test_name = attr_name
@@ -2496,20 +2608,17 @@ class DynamismDenyListsTest(seed_test_utils.RepeatableTest):
     base_names = {op.name for op in op_testing._KNOWN_OPS}
     mapping: dict[str, str] = {}
     for op in op_testing._KNOWN_OPS:
-      if op.variant_test_name:
-        variant_key = dynamism_test_utils.op_deny_list_key(op)
-        if variant_key not in base_names:
-          mapping[variant_key] = op.name
+      variant_key = f"{op.name}.{op.variant_test_name}"
+      if variant_key not in base_names:
+        mapping[variant_key] = op.name
     return mapping
 
   def test_entries_are_known_ops(self):
-    # verify_op_supports_dynamism() matches OpInfo.name or
-    # OpInfo.name.variant_test_name, so a misspelled or stale entry would
-    # silently stop skipping its op.
+    # verify_op_supports_dynamism() matches OpInfo.name,
+    # OpInfo.name.variant_test_name, or OpInfo.name. (base variant only), so a
+    # misspelled or stale entry would silently stop skipping its op.
     known_op_keys = {op.name for op in op_testing._KNOWN_OPS} | {
-        dynamism_test_utils.op_deny_list_key(op)
-        for op in op_testing._KNOWN_OPS
-        if op.variant_test_name
+        f"{op.name}.{op.variant_test_name}" for op in op_testing._KNOWN_OPS
     }
     for list_name, deny_lists in self._DENY_LISTS.items():
       for reason, ops in deny_lists.items():
@@ -2552,7 +2661,7 @@ class DynamismDenyListsTest(seed_test_utils.RepeatableTest):
   def test_entries_have_live_test_ops_coverage(self):
     calls = self._collect_test_ops_calls()
     tested_keys = {call.op_name for call in calls} | {
-        call.full_key for call in calls
+        call.exact_key for call in calls
     }
     tested_full_keys = {call.full_key for call in calls}
 
@@ -2575,7 +2684,7 @@ class DynamismDenyListsTest(seed_test_utils.RepeatableTest):
   def test_no_compile_grad_entries_on_check_grad_false_ops(self):
     calls = self._collect_test_ops_calls()
     grad_checked_keys = {call.op_name for call in calls if call.check_grad} | {
-        call.full_key for call in calls if call.check_grad
+        call.exact_key for call in calls if call.check_grad
     }
     dead_entries = [
         op_key
@@ -2683,6 +2792,76 @@ class DynamismDenyListsTest(seed_test_utils.RepeatableTest):
       )
       self.assertIsNotNone(replicate_compile)
       self.assertIn("all pad in compile", replicate_compile.reason)
+
+  def test_verify_op_supports_dynamism_base_only_key(self):
+    cdist_base = next(
+        op
+        for op in op_testing._KNOWN_OPS
+        if op.name == "cdist" and not op.variant_test_name
+    )
+    cdist_zero = next(
+        op
+        for op in op_testing._KNOWN_OPS
+        if op.name == "cdist" and op.variant_test_name == "zero_norm"
+    )
+    with mock.patch.dict(
+        dynamism_test_utils.DYNAMISM_DENY_LISTS,
+        {
+            "base cdist only": {
+                "cdist.": {dynamism_test_utils.EAGER},
+            },
+        },
+        clear=True,
+    ):
+      base_skip = dynamism_test_utils.verify_op_supports_dynamism(
+          cdist_base, mode=dynamism_test_utils.EAGER
+      )
+      self.assertIsNotNone(base_skip)
+      self.assertIn("base cdist only", base_skip.reason)
+      self.assertIsNone(
+          dynamism_test_utils.verify_op_supports_dynamism(
+              cdist_zero, mode=dynamism_test_utils.EAGER
+          )
+      )
+
+  def test_collect_test_ops_calls_resolves_default_variant(self):
+    calls = self._collect_test_ops_calls()
+    div_calls = [call for call in calls if call.test_name == "test_div"]
+    self.assertLen(div_calls, 1)
+    self.assertEqual(div_calls[0].variant_test_name, "no_rounding_mode")
+    self.assertEqual(div_calls[0].exact_key, "div.no_rounding_mode")
+    self.assertEqual(div_calls[0].full_key, "div.no_rounding_mode")
+    cdist_calls = [call for call in calls if call.test_name == "test_cdist"]
+    self.assertLen(cdist_calls, 1)
+    self.assertEqual(cdist_calls[0].variant_test_name, "")
+    self.assertEqual(cdist_calls[0].exact_key, "cdist.")
+    self.assertEqual(cdist_calls[0].full_key, "cdist")
+
+  def test_if_torch_ge(self):
+    entries = {"_scaled_addmm": {dynamism_test_utils.EAGER}}
+    with mock.patch.object(
+        test_utils, "get_torch_version", return_value=(2, 14), autospec=True
+    ):
+      self.assertEmpty(dynamism_test_utils.if_torch_ge((2, 16), entries))
+      self.assertEqual(
+          dynamism_test_utils.if_torch_ge((2, 14), entries), entries
+      )
+    with mock.patch.object(
+        test_utils, "get_torch_version", return_value=(2, 16), autospec=True
+    ):
+      self.assertEmpty(
+          dynamism_test_utils.if_torch_ge(
+              (2, 16),
+              entries,
+              require_attr="ops.aten._missing_nightly_op",
+          )
+      )
+      self.assertEqual(
+          dynamism_test_utils.if_torch_ge(
+              (2, 16), entries, require_attr="nn.functional.relu"
+          ),
+          entries,
+      )
 
   @parameterized.named_parameters(
       ("in_tree_google3", None, True),

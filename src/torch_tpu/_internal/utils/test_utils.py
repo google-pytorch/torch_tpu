@@ -17,13 +17,16 @@
 import collections
 from collections.abc import Callable
 from collections.abc import Iterator
+from collections.abc import Sequence
 import contextlib
 import ctypes
 import dataclasses
 import enum
+import importlib
 import logging  # PYTHON_LOGGING_OK=Needs logging.Handler to capture torch's stdlib trace_log records.
 import math
 import re
+import types
 from typing import Any, TypeAlias, TypeVar
 import unittest
 
@@ -912,6 +915,109 @@ libtpu_version = utils.libtpu_version
 parse_version = utils.parse_version
 
 
+def has_torch_attr(path: str) -> bool:
+  """Returns True if a dotted attribute or submodule path exists on `torch`.
+
+  For `ops.<namespace>.<op>[.<overload>]` paths, queries PyTorch's operator
+  dispatcher directly (or `_HigherOrderNamespace` for `ops.higher_order.<op>`)
+  without invoking `torch.ops.__getattr__` (which would otherwise lazily create
+  an empty `_OpNamespace` and return True for any 2-segment `ops.<namespace>`
+  path). For non-`ops` paths, falls back to `importlib.import_module` when
+  traversing lazily-loaded submodules (such as
+  `nn.modules.linear_cross_entropy`).
+  """
+  parts = path.split(".")
+  if any(not part for part in parts):
+    return False
+  if parts[0] == "ops":
+    if len(parts) not in (3, 4):
+      return False
+    if parts[1] == "higher_order":
+      if len(parts) != 3:
+        return False
+      higher_order = vars(torch.ops).get("higher_order")
+      return (
+          higher_order is not None
+          and getattr(higher_order, parts[2], None) is not None
+      )
+    qualname = f"{parts[1]}::{parts[2]}"
+    try:
+      if len(parts) == 3:
+        op, _ = torch._C._jit_get_operation(qualname)  # pylint: disable=protected-access
+        return op is not None
+      overload = "" if parts[3] == "default" else parts[3]
+      return (
+          torch._C._get_operation_overload(qualname, overload) is not None  # pylint: disable=protected-access
+      )
+    except RuntimeError:
+      return False
+  current: Any = torch
+  for part in parts:
+    next_attr = getattr(current, part, None)
+    if (
+        next_attr is None
+        and isinstance(current, types.ModuleType)
+        and hasattr(current, "__path__")
+    ):
+      try:
+        next_attr = importlib.import_module(f"{current.__name__}.{part}")
+      except ImportError:
+        return False
+    if next_attr is None:
+      return False
+    current = next_attr
+  return True
+
+
+def torch_version_skip_reason(
+    min_version: tuple[int, ...],
+    *,
+    require_attr: str | Sequence[str] | None = None,
+    reason: str | None = None,
+) -> str | None:
+  """Returns a skip reason if PyTorch lacks `min_version` or `require_attr`.
+
+  Args:
+    min_version: Non-empty minimum PyTorch version tuple, e.g. `(2, 16)`.
+    require_attr: Optional dotted attribute path (or sequence of paths) on
+      `torch` that must exist (e.g. `"ops.aten._scaled_addmm.out"`). Guards
+      against mid-cycle nightly builds whose `(major, minor)` matches
+      `min_version` before an op landed.
+    reason: Optional custom skip reason to return instead of the default
+      message.
+
+  Returns:
+    A human-readable skip reason string if the current PyTorch environment does
+    not meet the requirements, or `None` if it does.
+
+  Raises:
+    ValueError: If `min_version` is empty.
+  """
+  if not min_version:
+    raise ValueError(  # RAW_RAISE_OK=Test utility helper.
+        "min_version must not be empty."
+    )
+  version_str = ".".join(str(part) for part in min_version)
+  if get_torch_version() < min_version:
+    return reason or (
+        f"Requires PyTorch >= {version_str} (got {torch.__version__})"
+    )
+  if require_attr is not None:
+    attrs = (
+        (require_attr,)
+        if isinstance(require_attr, str)
+        else tuple(require_attr)
+    )
+    missing = [attr for attr in attrs if not has_torch_attr(attr)]
+    if missing:
+      missing_str = ", ".join(f"torch.{attr}" for attr in missing)
+      return reason or (
+          f"Requires PyTorch >= {version_str} with {missing_str}"
+          f" (got {torch.__version__})"
+      )
+  return None
+
+
 def _has_sanitizer_symbol(symbol: str) -> bool:
   """Returns True if the current process exports the given sanitizer symbol."""
   try:
@@ -954,3 +1060,26 @@ def skip_if_msan(reason: str) -> Callable[[_T], _T]:
 def skip_if_tsan(reason: str) -> Callable[[_T], _T]:
   """Decorator to skip a test method or class when running under TSAN."""
   return unittest.skipIf(is_tsan(), reason)
+
+
+def skip_if_torch_lt(
+    min_version: tuple[int, ...],
+    *,
+    require_attr: str | Sequence[str] | None = None,
+    reason: str | None = None,
+) -> Callable[[_T], _T]:
+  """Skips a test class or method when PyTorch < `min_version` or lacks attrs.
+
+  Args:
+    min_version: Non-empty minimum PyTorch version tuple, e.g. `(2, 16)`.
+    require_attr: Optional dotted attribute path (or sequence of paths) on
+      `torch` that must exist, e.g. `"nn.functional.quantize_tensor"`.
+    reason: Optional custom skip reason.
+
+  Returns:
+    A `unittest.skipIf` decorator for test classes or methods.
+  """
+  skip_reason = torch_version_skip_reason(
+      min_version, require_attr=require_attr, reason=reason
+  )
+  return unittest.skipIf(skip_reason is not None, skip_reason or "")
