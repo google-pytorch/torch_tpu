@@ -37818,6 +37818,26 @@ class OpTestingFrameworkTest(op_testing.OpInfoTestBase):
 
     self.assert_close_tpu_vs_cpu(test_fn)
 
+  @parameterized.named_parameters(
+      ("float8_e4m3fn", torch.float8_e4m3fn),
+      ("float8_e5m2", torch.float8_e5m2),
+      ("float8_e4m3fnuz", torch.float8_e4m3fnuz),
+      ("float8_e5m2fnuz", torch.float8_e5m2fnuz),
+      ("float4_e2m1fn_x2", torch.float4_e2m1fn_x2),
+  )
+  def test_searchsorted_empty_low_precision_float(self, dtype):
+    """Tests that empty low-precision float queries return an empty output."""
+
+    def test_fn(device):
+      seq = torch.empty((2,), dtype=dtype, device=device)
+      values = torch.empty((0,), dtype=dtype, device=device)
+      res = torch.searchsorted(seq, values)
+      out = torch.empty((3,), dtype=torch.int32, device=device)
+      torch.searchsorted(seq, values, out_int32=True, out=out)
+      return res, out
+
+    self.assert_close_tpu_vs_cpu(test_fn)
+
   def test_sort_out_resize(self):
     def test_fn(device):
       t = torch.tensor([[3.0, 1.0, 2.0], [6.0, 4.0, 5.0]], device=device)

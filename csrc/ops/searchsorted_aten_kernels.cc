@@ -100,18 +100,38 @@ absl::Status ValidateNonComplex(const T& input, std::string_view name) {
   return absl::OkStatus();
 }
 
+// Rejects dtypes unsupported by searchsorted on non-empty queries, matching
+// CUDA's dispatch set.
+absl::Status ValidateSearchsortedCommonDtype(
+    const at::ScalarType common_dtype) {
+  TT_RET_CHECK(!IsBool(common_dtype), error::kPythonNotImplementedError)
+      << "not implemented for " << ToString(common_dtype);
+  return ValidateNotLowPrecisionFloat(common_dtype);
+}
+
+// Validates the output tensor's device and dtype before any buffer allocation
+// or dispatch.
+absl::Status ValidateSearchsortedOut(const at::Tensor& out, bool out_int32) {
+  TT_RET_CHECK(IsPrivateUse1Device(out), error::kInvalidArgument)
+      << "expected the output tensor to be on "
+      << GetPrivateUse1DeviceDebugName() << ", got " << out.device();
+  return ValidateOutDtype(
+      out, out_int32 ? at::ScalarType::Int : at::ScalarType::Long,
+      /*allow_out_dtype_cast=*/false);
+}
+
 // Validates the inputs, where `common_dtype` is the dtype that `sorted` and
 // `values` are compared in.
 absl::Status ValidateSearchsortedInputs(const at::Tensor& sorted,
                                         const at::Tensor& values,
                                         const c10::optional<at::Tensor>& sorter,
                                         const at::ScalarType common_dtype) {
-  // Reject booleans for non-empty inputs to keep consistent with CUDA impl,
-  // which short-circuits and returns success for empty inputs before
-  // dispatching on the common dtype.
-  TT_RET_CHECK(values.numel() == 0 || !IsBool(common_dtype),
-               error::kPythonNotImplementedError)
-      << "not implemented for " << ToString(common_dtype);
+  // Reject booleans and low-precision floats for non-empty inputs to keep
+  // consistent with CUDA impl, which short-circuits and returns success for
+  // empty inputs before dispatching on the common dtype.
+  if (values.numel() > 0) {
+    TT_RETURN_IF_ERROR(ValidateSearchsortedCommonDtype(common_dtype));
+  }
   TT_RET_CHECK(sorted.dim() != 0, error::kInvalidArgument)
       << "expected sorted_sequence to have >0 dimension, got 0";
 
@@ -397,9 +417,6 @@ absl::Status SearchsortedTensorOut(const at::Tensor& sorted_sequence,
                                    const c10::optional<at::Tensor>& sorter,
                                    at::Tensor& out,
                                    OpParamCacheKeys&& param_keys) {
-  TT_RETURN_IF_ERROR(ValidateOutDtype(
-      out, out_int32 ? at::ScalarType::Int : at::ScalarType::Long,
-      /*allow_out_dtype_cast=*/false));
   return SearchsortedTensorCommon<absl::Status>(
       sorted_sequence, values, out_int32, right, side, sorter,
       std::move(param_keys),
@@ -428,7 +445,10 @@ absl::StatusOr<at::Tensor> PromoteValue(const at::Tensor& sorted_sequence,
   // Validate inputs before promoting `value` against `sorted_sequence`'s dtype.
   TT_RETURN_IF_ERROR(ValidateNonComplex(sorted_sequence, "sorted_sequence"));
   TT_RETURN_IF_ERROR(ValidateNonComplex(value.scalar(), "values"));
-  return value.GetTensor(at::result_type(sorted_sequence, value.scalar()));
+  const at::ScalarType common_dtype =
+      at::result_type(sorted_sequence, value.scalar());
+  TT_RETURN_IF_ERROR(ValidateSearchsortedCommonDtype(common_dtype));
+  return value.GetTensor(common_dtype);
 }
 
 }  // namespace
@@ -456,6 +476,7 @@ at::Tensor& AtenSearchsortedTensorOut(const at::Tensor& sorted_sequence,
                                       at::Tensor& out) {
   TT_KERNEL(OpName::kSearchsortedTensorOut, param_keys,
             (sorted_sequence, values, out_int32, right, side, sorter, out), {
+              TT_THROW_IF_ERROR(ValidateSearchsortedOut(out, out_int32));
               TT_THROW_IF_ERROR(SearchsortedTensorOut(
                   sorted_sequence, values, out_int32, right, side, sorter, out,
                   std::move(param_keys)));
@@ -491,6 +512,7 @@ at::Tensor& AtenSearchsortedScalarOut(const at::Tensor& sorted_sequence,
   TT_KERNEL(
       OpName::kSearchsortedScalarOut, param_keys,
       (sorted_sequence, promoted_value, out_int32, right, side, sorter, out), {
+        TT_THROW_IF_ERROR(ValidateSearchsortedOut(out, out_int32));
         TT_ASSIGN_OR_THROW(at::Tensor values,
                            PromoteValue(sorted_sequence, promoted_value));
         TT_THROW_IF_ERROR(SearchsortedTensorOut(sorted_sequence, values,

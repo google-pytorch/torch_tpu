@@ -20613,6 +20613,132 @@ Note: this function is intended to be used with the output produced by torch.lin
     ):
       torch.searchsorted(sorted_seq, True)
 
+  @parameterized.named_parameters(
+      ("float8_e4m3fn", torch.float8_e4m3fn),
+      ("float8_e5m2", torch.float8_e5m2),
+      ("float8_e4m3fnuz", torch.float8_e4m3fnuz),
+      ("float8_e5m2fnuz", torch.float8_e5m2fnuz),
+      ("float4_e2m1fn_x2", torch.float4_e2m1fn_x2),
+  )
+  def test_searchsorted_low_precision_float_unsupported(
+      self, dtype: torch.dtype
+  ):
+    sorted_seq = torch.empty((2,), dtype=dtype, device=et.device())
+    values = torch.empty((1,), dtype=dtype, device=et.device())
+    out = torch.empty((1,), dtype=torch.int64, device=et.device())
+    tpu_msg = (
+        f"""searchsorted(): not implemented for {_get_short_dtype_str(dtype)}"""
+    )
+    gpu_msg = f""""searchsorted_out_cuda" not implemented for '{_get_torch_dtype_str(dtype)}'"""
+
+    with self.subTest("default"):
+      with et.assert_raises_message(
+          NotImplementedError,
+          tpu=tpu_msg,
+          gpu=gpu_msg,
+      ):
+        torch.searchsorted(sorted_seq, values)
+
+    with self.subTest("out"):
+      with et.assert_raises_message(
+          NotImplementedError,
+          tpu=tpu_msg,
+          gpu=gpu_msg,
+      ):
+        torch.searchsorted(sorted_seq, values, out=out)
+
+  @parameterized.named_parameters(
+      ("float8_e4m3fn", torch.float8_e4m3fn),
+      ("float8_e5m2", torch.float8_e5m2),
+      ("float8_e4m3fnuz", torch.float8_e4m3fnuz),
+      ("float8_e5m2fnuz", torch.float8_e5m2fnuz),
+      ("float4_e2m1fn_x2", torch.float4_e2m1fn_x2),
+  )
+  def test_searchsorted_scalar_low_precision_float_unsupported(
+      self, dtype: torch.dtype
+  ):
+    sorted_seq = torch.empty((2,), dtype=dtype, device=et.device())
+    out = torch.empty((), dtype=torch.int64, device=et.device())
+    tpu_msg = (
+        f"""searchsorted(): not implemented for {_get_short_dtype_str(dtype)}"""
+    )
+    if dtype == torch.float4_e2m1fn_x2:
+      gpu_msg = """Casting from Double to Float4_e2m1fn_x2 is not supported. torch.float4_e2m1fn_x2 packs two fp4 values per byte, so there is no elementwise conversion. To decode, use .view(torch.uint8) and unpack the nibbles (low 4 bits are the first element, high 4 bits the second); to encode, pack fp4 codes into torch.uint8 and .view(torch.float4_e2m1fn_x2)."""
+    else:
+      gpu_msg = f""""searchsorted_out_cuda" not implemented for '{_get_torch_dtype_str(dtype)}'"""
+
+    with self.subTest("default"):
+      with et.assert_raises_message(
+          NotImplementedError,
+          tpu=tpu_msg,
+          gpu=gpu_msg,
+      ):
+        torch.searchsorted(sorted_seq, 1.5)
+
+    with self.subTest("out"):
+      with et.assert_raises_message(
+          NotImplementedError,
+          tpu=tpu_msg,
+          gpu=gpu_msg,
+      ):
+        torch.searchsorted(sorted_seq, 1.5, out=out)
+
+  def test_searchsorted_out_device_mismatch(self):
+    sorted_seq = torch.tensor([1.0, 2.0], device=et.device())
+    empty_values = torch.empty(0, device=et.device())
+    values = torch.tensor([1.5], device=et.device())
+    out_cpu_empty = torch.empty(0, dtype=torch.int64, device="cpu")
+    out_cpu_diff = torch.empty(5, dtype=torch.int64, device="cpu")
+    out_cpu_scalar = torch.empty((), dtype=torch.int64, device="cpu")
+    tpu_msg = (
+        """searchsorted(): expected the output tensor to be on tpu, got cpu"""
+    )
+    gpu_tensor_msg = """Expected all tensors to be on the same device, but got sorted_sequence is on cuda:0, different from other tensors on cpu (when checking argument in method wrapper_CUDA_Tensor_out_searchsorted_out)"""
+    gpu_scalar_msg = """Expected all tensors to be on the same device, but got sorted_sequence is on cuda:0, different from other tensors on cpu (when checking argument in method wrapper_CUDA_Scalar_out_searchsorted_out)"""
+
+    with self.subTest("empty_same_shape"):
+      with et.assert_raises_message(
+          RuntimeError,
+          tpu=tpu_msg,
+          gpu=gpu_tensor_msg,
+      ):
+        torch.searchsorted(sorted_seq, empty_values, out=out_cpu_empty)
+
+    with self.subTest("empty_diff_shape"):
+      with et.assert_raises_message(
+          RuntimeError,
+          tpu=tpu_msg,
+          gpu=gpu_tensor_msg,
+      ):
+        torch.searchsorted(sorted_seq, empty_values, out=out_cpu_diff)
+      self.assertEqual(out_cpu_diff.shape, (5,))
+
+    with self.subTest("non_empty"):
+      with et.assert_raises_message(
+          RuntimeError,
+          tpu=tpu_msg,
+          gpu=gpu_tensor_msg,
+      ):
+        torch.searchsorted(sorted_seq, values, out=out_cpu_diff)
+      self.assertEqual(out_cpu_diff.shape, (5,))
+
+    with self.subTest("scalar"):
+      with et.assert_raises_message(
+          RuntimeError,
+          tpu=tpu_msg,
+          gpu=gpu_scalar_msg,
+      ):
+        torch.searchsorted(sorted_seq, 1.5, out=out_cpu_scalar)
+
+    with self.subTest("scalar_diff_shape"):
+      with et.assert_raises_message(
+          RuntimeError,
+          tpu=tpu_msg,
+          gpu=gpu_scalar_msg,
+      ):
+        torch.searchsorted(sorted_seq, 1.5, out=out_cpu_diff)
+      self.assertEqual(out_cpu_diff.shape, (5,))
+
   def test_fused_adagrad_default_int32_dtype(self):
     device = et.device()
     p = torch.tensor([1, 2], dtype=torch.int32, device=device)
