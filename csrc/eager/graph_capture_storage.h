@@ -22,12 +22,14 @@
 #include <optional>
 #include <vector>
 
+#include "ATen/core/TensorBody.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "c10/core/Allocator.h"
 #include "c10/core/Device.h"
 #include "c10/core/Storage.h"
+#include "csrc/common/dimension_types.h"
 #include "csrc/eager/current_stream.h"
 #include "csrc/eager/device_buffer.h"
 
@@ -54,13 +56,17 @@ struct CapturedStorageWrite {
 //
 // Capture "placeholders" installed here are pending-execution buffers
 // (`DeviceBufferList::CreatePendingExecution`, error-marked until replaced at
-// replay time) that stand in for a pre-existing storage's replay-time contents;
-// they are distinct from `DeviceBufferRef::is_placeholder()` (FX/compile-mode
+// replay time) that stand in for a pre-existing storage's or pinned CPU host
+// input's replay-time contents; they are distinct from
+// `DeviceBufferRef::is_placeholder()` (FX/compile-mode
 // `NoDataType::kPlaceholder`).
 struct CapturedGraphStorages {
   // Maps each capture placeholder, installed on the first read of a storage
   // that existed before capture, to that storage.
   absl::flat_hash_map<DeviceBufferRef, c10::Storage> placeholder_to_storage;
+  // Maps each placeholder buffer standing for the contents of a pinned CPU
+  // tensor that capture copied to the device to that CPU tensor.
+  absl::flat_hash_map<DeviceBufferRef, at::Tensor> placeholder_to_host_tensor;
   // Storages that existed before capture and were written during capture,
   // and storages created during capture that are still alive.
   std::vector<CapturedStorageWrite> writes;
@@ -101,6 +107,15 @@ void BeginGraphCaptureStorageTracking(DeviceStreamId capture_stream,
 // returns an empty result without modifying state if tracking for `capture_id`
 // was not begun or has already ended.
 CapturedGraphStorages EndGraphCaptureStorageTracking(uint64_t capture_id);
+
+// Returns a placeholder for the contents of `host`, a pinned CPU tensor that
+// the active graph capture copies to the TPU device `device_index`, so that
+// every replay copies the contents that `host` has at replay time. Preserves
+// `custom_layout` on the placeholder when provided. Returns an error if the
+// copy is not on a capturing stream.
+absl::StatusOr<DeviceBufferRef> CreateCapturedHostInput(
+    const at::Tensor& host, c10::DeviceIndex device_index,
+    std::optional<CustomLayout> custom_layout = std::nullopt);
 
 enum class StorageClearMode { kNormal, kAborted };
 

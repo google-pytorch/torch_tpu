@@ -23,11 +23,13 @@
 #include <utility>
 #include <vector>
 
+#include "ATen/core/TensorBody.h"
 #include "absl/base/attributes.h"
 #include "absl/base/no_destructor.h"
 #include "absl/base/optimization.h"
 #include "absl/base/thread_annotations.h"
 #include "absl/cleanup/cleanup.h"
+#include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
 #include "absl/log/absl_check.h"
 #include "absl/status/status.h"
@@ -41,6 +43,7 @@
 #include "csrc/common/device_type.h"
 #include "csrc/common/dimension_types.h"
 #include "csrc/common/error_utils.h"
+#include "csrc/common/layout_utils.h"
 #include "csrc/common/shape.h"
 #include "csrc/common/status_builder.h"
 #include "csrc/common/utils.h"
@@ -124,7 +127,8 @@ bool HasDynamicShape(const DeviceBufferRef& buffer) {
 bool ShouldClearCapturedCreatedBuffer(const DeviceBufferRef& final_buffer,
                                       const CapturedGraphStorages& captured) {
   if (final_buffer.is_deferred() ||
-      captured.placeholder_to_storage.contains(final_buffer)) {
+      captured.placeholder_to_storage.contains(final_buffer) ||
+      captured.placeholder_to_host_tensor.contains(final_buffer)) {
     return true;
   }
   // Un-fulfilled pending execution buffers (not yet materialized/errored and
@@ -161,6 +165,9 @@ struct GraphCaptureStorageState {
   absl::flat_hash_set<const c10::StorageImpl*> created_impls;
   // Slots of `preexisting` and `created`, shared by aliasing storages.
   absl::flat_hash_set<const DeviceBufferRef*> tracked_slots;
+  // Maps the placeholders standing for the contents of the pinned CPU tensors
+  // that capture copied to the device to these tensors.
+  absl::flat_hash_map<DeviceBufferRef, at::Tensor> host_inputs;
 };
 
 // Validates that both the thread's current stream and the active stream on
@@ -390,6 +397,31 @@ class ActiveCaptureStorage {
     return absl::OkStatus();
   }
 
+  absl::StatusOr<DeviceBufferRef> CreateHostInput(
+      const at::Tensor& host, const c10::DeviceIndex device_index,
+      std::optional<CustomLayout> custom_layout) ABSL_LOCKS_EXCLUDED(mu_) {
+    absl::MutexLock lock(mu_);
+    TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=Checked by caller.
+        IsActiveCaptureLocked(), error::kInternal)
+        << "no graph capture is in progress";
+    TT_RETURN_IF_ERROR(ValidateCaptureStreamForDevice(*state_, device_index));
+    const DeviceStreamId stream = state_->capture_stream;
+    TT_ASSIGN_OR_RETURN(TpuLayout layout, ResolveTpuLayout(host));
+    Shape placeholder_shape(std::move(layout.sizes), layout.element_type);
+    if (custom_layout.has_value()) {
+      placeholder_shape.set_layout(std::move(*custom_layout));
+    }
+    TT_ASSIGN_OR_RETURN(DeviceBufferRef placeholder,
+                        DeviceBufferList::CreatePendingExecution(
+                            std::move(placeholder_shape), stream.device_index,
+                            stream.stream_id));
+    // Only the replays of the graph provide the contents of the placeholder.
+    placeholder.device_buffer_list()->SetAsError(
+        TensorAccessedByGraphCaptureError());
+    state_->host_inputs.emplace(placeholder, host);
+    return placeholder;
+  }
+
   void RecordCreatedStorage(const c10::Storage& storage)
       ABSL_LOCKS_EXCLUDED(mu_) {
     absl::MutexLock lock(mu_);
@@ -536,9 +568,10 @@ class ActiveCaptureStorage {
                                    .placeholder = std::move(placeholder)});
   }
 
-  CapturedGraphStorages CollectCapturedStoragesLocked() const
+  CapturedGraphStorages CollectCapturedStoragesLocked()
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_) {
     CapturedGraphStorages captured;
+    captured.placeholder_to_host_tensor = std::move(state_->host_inputs);
     for (const c10::Storage& storage : state_->created) {
       // A storage referenced only by `state_` was freed during capture unless
       // an external lazy-cloned COW alias (`torch._lazy_clone`) still shares
@@ -653,6 +686,13 @@ void BeginGraphCaptureStorageTracking(const DeviceStreamId capture_stream,
 CapturedGraphStorages EndGraphCaptureStorageTracking(
     const uint64_t capture_id) {
   return GetActiveCaptureStorage().End(capture_id);
+}
+
+absl::StatusOr<DeviceBufferRef> CreateCapturedHostInput(
+    const at::Tensor& host, const c10::DeviceIndex device_index,
+    std::optional<CustomLayout> custom_layout) {
+  return GetActiveCaptureStorage().CreateHostInput(host, device_index,
+                                                   std::move(custom_layout));
 }
 
 absl::Status ClearCapturedDeferredStorages(

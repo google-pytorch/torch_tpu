@@ -43,6 +43,7 @@
 #if TT_TORCH_VERSION_GE(2, 12)
 #include "ATen/core/GraphImplInterface.h"
 #endif
+#include "ATen/core/TensorBody.h"
 #include "c10/core/Allocator.h"
 #include "c10/core/Device.h"
 #include "c10/core/DeviceGuard.h"
@@ -54,6 +55,7 @@
 #include "csrc/common/compilation_spec.h"
 #include "csrc/common/error_utils.h"
 #include "csrc/common/layout_utils.h"
+#include "csrc/common/shape.h"
 #include "csrc/common/utils.h"
 #include "csrc/common/warnings.h"
 #include "csrc/eager/current_stream.h"
@@ -64,6 +66,7 @@
 #include "csrc/eager/execution_task.h"
 #include "csrc/eager/graph_capture_state.h"
 #include "csrc/eager/graph_capture_storage.h"
+#include "csrc/eager/host_allocator.h"
 #include "csrc/eager/materialize.h"
 #include "csrc/eager/split_traversal.h"
 #include "csrc/eager/structured_log_buffer.h"
@@ -71,6 +74,7 @@
 #include "csrc/eager/traversal.h"
 #include "csrc/eager/traversal_utils.h"
 #include "csrc/ops/stride/stride_helper.h"
+#include "csrc/pjrt/pjrt_transfer.h"
 #include "torch/headeronly/core/DeviceType.h"
 #include "xla/layout.h"
 
@@ -295,6 +299,40 @@ bool HasCapturedCowStorage(const CapturedGraphStorages& captured) {
   return false;
 }
 
+// Checks that `host` can still be copied cleanly into its captured host input.
+absl::Status ValidateHostInput(const at::Tensor& host) {
+  // Resizing the storage of `host` after capture, e.g. through another tensor
+  // that shares it, can leave fewer bytes than the copy reads.
+  const size_t storage_bytes = host.storage().nbytes();
+  const size_t required_bytes =
+      host.storage_offset() * host.element_size() + host.nbytes();
+  TT_RET_CHECK(required_bytes <= storage_bytes, error::kFailedPrecondition)
+      << "cannot replay a graph because the storage of a pinned CPU tensor "
+         "that capture copied to the device was resized to "
+      << storage_bytes << " bytes after capture, but the copy reads "
+      << required_bytes << " bytes";
+  TT_RET_CHECK(IsTpuPinnedPtr(host.storage().data_ptr().get()),
+               error::kFailedPrecondition)
+      << "cannot replay a graph because a CPU tensor that capture copied to "
+         "the device is no longer pinned";
+  return absl::OkStatus();
+}
+
+// Schedules the device transfer of the validated pinned CPU tensor `host` using
+// the capture-time `layout` rather than any ambient replay-time
+// `LayoutContextState`.
+absl::StatusOr<DeviceBufferRef> ScheduleHostInput(
+    const at::Tensor& host, const DeviceBufferRef& placeholder,
+    const std::optional<std::shared_ptr<const xla::Layout>>& layout) {
+  const void* const pinned_ptr = host.storage().data_ptr().get();
+  // `HostToDeviceTransfer` retains `pinned_ptr` until transfer completion in
+  // both `RunAfter` and `StartTransfer` (and FP4 unpacks synchronously).
+  HostToDeviceTransfer transfer = HostToDeviceTransfer::FromTensorWithLayout(
+      host.const_data_ptr(), pinned_ptr, placeholder.element_type(),
+      placeholder.dimensions(), layout);
+  return ScheduleHostToDeviceTransfer(std::move(transfer));
+}
+
 }  // namespace
 
 void TpuGraphImpl::AbortGraphCapture(const GraphCaptureSession& session) {
@@ -403,13 +441,25 @@ TpuGraphImpl::ArgSource TpuGraphImpl::ResolveCapturedBufferLocked(
   if (const auto it = sources.find(buffer); it != sources.end()) {
     return it->second;
   }
-  const auto storage_it = captured.placeholder_to_storage.find(buffer);
-  if (storage_it == captured.placeholder_to_storage.end()) {
+  const InputRef input_ref{.input_idx = inputs_.size()};
+  if (const auto storage_it = captured.placeholder_to_storage.find(buffer);
+      storage_it != captured.placeholder_to_storage.end()) {
+    inputs_.push_back(
+        StorageInput{.storage = storage_it->second, .placeholder = buffer});
+  } else if (const auto host_it =
+                 captured.placeholder_to_host_tensor.find(buffer);
+             host_it != captured.placeholder_to_host_tensor.end()) {
+    std::optional<std::shared_ptr<const xla::Layout>> host_layout;
+    if (buffer.shape().layout().has_value()) {
+      host_layout = std::make_shared<const xla::Layout>(
+          ToXlaLayout(*buffer.shape().layout()));
+    }
+    inputs_.push_back(HostInput{.host = host_it->second,
+                                .placeholder = buffer,
+                                .layout = std::move(host_layout)});
+  } else {
     return PinnedDeviceBufferRef(buffer);
   }
-  const InputRef input_ref{.input_idx = inputs_.size()};
-  inputs_.push_back(
-      StorageInput{.storage = storage_it->second, .placeholder = buffer});
   sources.emplace(buffer, input_ref);
   return input_ref;
 }
@@ -600,18 +650,20 @@ void TpuGraphImpl::InstantiateLocked() {
   instantiated_ = true;
 }
 
-std::vector<DeviceBufferRef> TpuGraphImpl::ReadInputsLocked() const {
-  std::vector<DeviceBufferRef> buffers;
-  buffers.reserve(inputs_.size());
-  for (const StorageInput& input : inputs_) {
-    TT_ASSIGN_OR_THROW(DeviceBufferRef buffer,
-                       ReadStorageInput(input.storage, input.placeholder));
-    buffers.push_back(std::move(buffer));
+std::vector<DeviceBufferRef> TpuGraphImpl::ReadInputsAndValidateTargetsLocked()
+    const {
+  std::vector<std::optional<DeviceBufferRef>> staged(inputs_.size());
+  for (size_t i = 0; i < inputs_.size(); ++i) {
+    if (const auto* storage_input = std::get_if<StorageInput>(&inputs_[i])) {
+      TT_ASSIGN_OR_THROW(
+          staged[i],
+          ReadStorageInput(storage_input->storage, storage_input->placeholder));
+    } else {
+      TT_THROW_IF_ERROR(
+          ValidateHostInput(std::get<HostInput>(inputs_[i]).host));
+    }
   }
-  return buffers;
-}
 
-void TpuGraphImpl::ValidateWriteTargetsLocked() const {
   for (const StorageWrite& write : writes_) {
     TT_ASSIGN_OR_THROW(const DeviceBufferRef target_buffer,
                        GetBaseBuffer(write.target));
@@ -621,6 +673,22 @@ void TpuGraphImpl::ValidateWriteTargetsLocked() const {
         << "from " << write.size_bytes << " to " << target_bytes
         << " bytes after capture";
   }
+
+  std::vector<DeviceBufferRef> buffers;
+  buffers.reserve(inputs_.size());
+  for (size_t i = 0; i < inputs_.size(); ++i) {
+    if (staged[i].has_value()) {
+      buffers.push_back(std::move(*staged[i]));
+    } else {
+      const auto& host_input = std::get<HostInput>(inputs_[i]);
+      TT_ASSIGN_OR_THROW(
+          DeviceBufferRef buffer,
+          ScheduleHostInput(host_input.host, host_input.placeholder,
+                            host_input.layout));
+      buffers.push_back(std::move(buffer));
+    }
+  }
+  return buffers;
 }
 
 void TpuGraphImpl::CollectDeferredArgSource(
@@ -714,11 +782,11 @@ void TpuGraphImpl::ReplayImpl() {
     InstantiateLocked();
   }
 
-  // Reads every input before any write, as the captured stages do, and checks
-  // every write target before running any stage, so that a failed replay
-  // leaves all tensors unchanged.
-  const std::vector<DeviceBufferRef> inputs = ReadInputsLocked();
-  ValidateWriteTargetsLocked();
+  // Validates every input and write target before scheduling any host-to-device
+  // transfer, so a replay that fails validation leaves both streams and tensors
+  // unchanged.
+  const std::vector<DeviceBufferRef> inputs =
+      ReadInputsAndValidateTargetsLocked();
   MaterializeStageInputsLocked(inputs);
   std::vector<std::vector<DeviceBufferRef>> stage_outputs;
   stage_outputs.reserve(stages_.size());

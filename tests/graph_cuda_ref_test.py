@@ -21,17 +21,17 @@ messages only for errors raised by PyTorch.
 
 graph_test.py and tpu_errors_test.py cover TPU-specific features and intentional
 divergences from CUDA:
-* Rejecting event recording, operations on other streams, untyped storage
-  allocation, pre-existing storage growth, copy-on-write storages, pinned
-  CPU/TPU copies, and RNG ops during capture (until follow-up changes add
-  capture support).
+* Rejecting event recording, operations on other streams, copying TPU tensors
+  to pinned CPU tensors without blocking, untyped storage allocation,
+  pre-existing storage growth, copy-on-write storages, and RNG ops during
+  capture (until follow-up changes add capture support).
 * Skipping `_assert_async` during capture and `repeat_interleave`
   `output_size` / non-negative `repeats` checks on replay.
 * Rejecting `uint8` `bincount` without invalidating capture (CUDA invalidates
   via `.item()`).
 * Retaining pre-capture input storages after the Python tensor is freed.
-* FX sub-traces, bounded dynamism, eager execution modes, and precision
-  contexts.
+* FX sub-traces, bounded dynamism, eager execution modes, layout contexts, and
+  precision contexts.
 """
 
 import contextlib
@@ -649,6 +649,14 @@ class GraphCudaRefTest(
       ("wait_on_event", lambda self, event, **_: self.stream.wait_event(event)),
       ("item", lambda self, x, **_: x.sum().item()),
       ("replay", lambda self, other_graph, **_: other_graph.replay()),
+      (
+          "blocking_copy_from_pinned",
+          lambda self, x, pinned, **_: x.copy_(pinned),
+      ),
+      (
+          "blocking_copy_to_pinned",
+          lambda self, x, pinned, **_: pinned.copy_(x),
+      ),
       # The shapes of these outputs depend on the values of tensors.
       ("nonzero", lambda self, x, **_: x.nonzero()),
       ("boolean_mask_indexing", lambda self, x, **_: x[x > 1.0]),
@@ -674,6 +682,7 @@ class GraphCudaRefTest(
     x_grad = torch.tensor([1.0, 2.0], device=self.device, requires_grad=True)
     repeats = torch.tensor([1, 2], device=self.device)
     one_repeat = torch.tensor([2], device=self.device)
+    pinned = torch.zeros(2).pin_memory()
     event = torch.Event(device=self.device)
     event.record()
     other_stream = torch.Stream(device=self.device)
@@ -695,6 +704,7 @@ class GraphCudaRefTest(
                 x_grad=x_grad,
                 repeats=repeats,
                 one_repeat=one_repeat,
+                pinned=pinned,
                 event=event,
                 other_stream=other_stream,
                 other_graph=other_graph,
@@ -733,10 +743,6 @@ class GraphCudaRefTest(
   @parameterized.named_parameters(
       ("mismatched_shapes", lambda x: x + x[:3]),
       ("mismatched_matrix_shapes", lambda x: x.view(2, 2) @ x.view(4, 1)),
-      # Signed int bincount and unpinned `.cpu()` raise without invalidating
-      # capture on both CUDA and TPU (uint8 bincount differs on CUDA).
-      ("bincount", lambda x: x.long().bincount()),
-      ("cpu_copy", lambda x: x.cpu()),
   )
   def test_non_invalidating_errors_during_capture(self, call):
     x = torch.ones(4, device=self.device)
@@ -747,6 +753,111 @@ class GraphCudaRefTest(
       y = x + 1.0
     graph.replay()
     self._assert_values(y, [2.0] * 4)
+
+  @parameterized.named_parameters(
+      ("blocking_copy", lambda self, x, **_: x.copy_(torch.zeros(4))),
+      (
+          "non_blocking_copy",
+          lambda self, x, **_: x.copy_(torch.zeros(4), non_blocking=True),
+      ),
+      ("0d_copy", lambda self, x, **_: x.copy_(torch.tensor(2.0))),
+      (
+          "tensor_literal",
+          lambda self, **_: torch.tensor([1.0, 2.0], device=self.device),
+      ),
+      (
+          "0d_tensor_literal",
+          lambda self, **_: torch.tensor(2.0, device=self.device),
+      ),
+      # These copies go through temporary CPU tensors, which are not pinned.
+      (
+          "broadcasting_copy_from_pinned",
+          lambda self, x, pinned_scalar, **_: x.copy_(
+              pinned_scalar, non_blocking=True
+          ),
+      ),
+      (
+          "non_contiguous_copy_from_pinned",
+          lambda self, x, pinned_strided, **_: x.copy_(
+              pinned_strided, non_blocking=True
+          ),
+      ),
+      (
+          "blocking_dtype_conversion_from_pinned",
+          lambda self, x, pinned_int, **_: x.copy_(pinned_int),
+      ),
+      ("cpu", lambda self, x, **_: x.cpu()),
+      ("tolist", lambda self, x, **_: x.tolist()),
+      # bincount copies a reduction of its input to a CPU tensor, which is
+      # not pinned.
+      ("bincount", lambda self, x, **_: x.long().bincount()),
+  )
+  def test_copies_of_unpinned_cpu_memory_during_capture_raise(self, call):
+    # Pinned memory is allocated before capture.
+    pinned_scalar = torch.zeros(1).pin_memory()
+    pinned_strided = torch.zeros(8).pin_memory()[::2]
+    pinned_int = torch.zeros(4, dtype=torch.int32).pin_memory()
+    x = torch.ones(4, device=self.device)
+    g = self._new_graph()
+    with self._capture(g):
+      with self.assertRaises(RuntimeError):  # ASSERT_RAISES_OK=CUDA parity
+        call(
+            self,
+            x=x,
+            pinned_scalar=pinned_scalar,
+            pinned_strided=pinned_strided,
+            pinned_int=pinned_int,
+        )
+      y = x + 1.0
+    g.replay()
+    self._assert_values(y, [2.0] * 4)
+
+  def test_non_blocking_copies_from_pinned_memory_read_it_at_replay(self):
+    host = torch.ones(4).pin_memory()
+    int_host = torch.ones(4, dtype=torch.int32).pin_memory()
+    scalar_host = torch.tensor(1.0).pin_memory()
+    x = torch.zeros(4, device=self.device)
+    prev_x = torch.full((4,), 10.0, device=self.device)
+    converted = torch.zeros(4, device=self.device)
+    g = self._new_graph()
+    with self._capture(g):
+      before_overwrite = prev_x * 2.0
+      prev_x.copy_(host, non_blocking=True)
+      x.copy_(host, non_blocking=True)
+      y = x * 2.0
+      converted.copy_(int_host, non_blocking=True)
+      z = scalar_host.to(self.device, non_blocking=True) + 1.0
+    self._assert_values(x, [0.0] * 4)
+
+    # Every replay copies the values that the pinned tensors have when it runs,
+    # while earlier reads of an overwritten tensor still see its pre-replay
+    # value.
+    expected_prev = 10.0
+    for value in (7.0, 3.0):
+      host.fill_(value)
+      int_host.fill_(int(value))
+      scalar_host.fill_(value)
+      g.replay()
+      self._assert_values(before_overwrite, [2 * expected_prev] * 4)
+      self._assert_values(prev_x, [value] * 4)
+      self._assert_values(x, [value] * 4)
+      self._assert_values(y, [2 * value] * 4)
+      self._assert_values(converted, [value] * 4)
+      self._assert_values(z, value + 1.0)
+      expected_prev = value
+
+  def test_copying_no_elements_during_capture(self):
+    x = torch.tensor([1.0, 2.0], device=self.device)
+    g = self._new_graph()
+    with self._capture(g):
+      torch.empty(0, device=self.device).copy_(torch.empty(0))
+      torch.empty(0).copy_(torch.empty(0, device=self.device))
+      torch.empty(0, 2, device=self.device).copy_(torch.empty(1, 2))
+      with self.assertRaises(RuntimeError):  # ASSERT_RAISES_OK=CUDA parity
+        torch.empty(0, 2, device=self.device).copy_(torch.empty(0, 3))
+      y = x + 1.0
+    g.replay()
+    self._assert_values(y, [2.0, 3.0])
 
 
 if __name__ == "__main__":

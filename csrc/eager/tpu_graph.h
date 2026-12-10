@@ -35,6 +35,7 @@
 #if TT_TORCH_VERSION_GE(2, 12)
 #include "ATen/core/GraphImplInterface.h"
 #endif
+#include "ATen/core/TensorBody.h"
 #include "c10/core/Allocator.h"
 #include "c10/core/Device.h"
 #include "c10/core/Storage.h"
@@ -43,6 +44,7 @@
 #include "csrc/eager/device_buffer.h"
 #include "csrc/eager/graph_capture_storage.h"
 #include "csrc/eager/traversal.h"
+#include "xla/layout.h"
 
 namespace torch_tpu {
 
@@ -75,15 +77,20 @@ namespace torch_tpu {
 //
 // Storages and replay:
 // - First reads of pre-existing tensor storages capture placeholders so every
-//   replay reads their runtime contents anew.
+//   replay reads their runtime contents anew; likewise, non-blocking copies
+//   from pinned CPU tensors copy their runtime contents asynchronously at
+//   replay start (as on CUDA, the host must not mutate them until the replay's
+//   transfers complete).
 // - Every replay overwrites captured output storages (both pre-existing and
 //   live capture-created storages) and skips `torch._assert_async()` checks
 //   (unlike CUDA, which evaluates device assertions on every replay).
-// - Strong references to accessed storages are retained until `reset()` or
-//   destruction; constant write sources are pinned via `PinnedDeviceBufferRef`
-//   so post-replay eager in-place ops cannot auto-donate them. Replay fails if
-//   any accessed storage was resized, or if an input's host-pinning placement
-//   or on-device layout changed after capture.
+// - Strong references to accessed storages and captured pinned CPU tensors are
+//   retained until `reset()` or destruction; constant write sources are pinned
+//   via `PinnedDeviceBufferRef` so post-replay eager in-place ops cannot
+//   auto-donate them. Replay fails if any accessed storage or captured pinned
+//   CPU tensor's storage was resized, if a captured CPU tensor was unpinned,
+//   or if an input's host-pinning placement or on-device layout changed after
+//   capture.
 //
 // Thread safety:
 // - Methods on a `TpuGraphImpl` instance are serialized by `mu_`.
@@ -138,6 +145,19 @@ class TpuGraphImpl final : public at::GraphImplInterface {
     DeviceBufferRef placeholder;
   };
 
+  // A pinned CPU tensor that capture copied to the device.
+  struct HostInput {
+    at::Tensor host;  // UNINITIALIZED_TENSOR_OK=set on construction
+    // The placeholder that stands for the contents of `host` in the captured
+    // stages.
+    DeviceBufferRef placeholder;
+    // Cached capture-time XLA layout converted from `placeholder.shape()`, or
+    // `std::nullopt` for the default device layout.
+    std::optional<std::shared_ptr<const xla::Layout>> layout;
+  };
+
+  using Input = std::variant<StorageInput, HostInput>;
+
   // A tensor storage that every replay overwrites with the buffer from
   // `source`.
   struct StorageWrite {
@@ -171,8 +191,8 @@ class TpuGraphImpl final : public at::GraphImplInterface {
   // Compiles captured stages into PJRT executables.
   void InstantiateLocked() ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);
   // Returns the source at replay time of `buffer`, a buffer used during
-  // capture. Adds the input storage that `buffer` stands for to `inputs_` on
-  // its first use.
+  // capture. Adds the input storage or pinned CPU tensor that `buffer` stands
+  // for to `inputs_` on its first use.
   ArgSource ResolveCapturedBufferLocked(const DeviceBufferRef& buffer,
                                         const CapturedGraphStorages& captured,
                                         SourceMap& sources)
@@ -182,13 +202,11 @@ class TpuGraphImpl final : public at::GraphImplInterface {
                                  const CapturedGraphStorages& captured,
                                  SourceMap& sources)
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);
-  // Returns the current buffers of the input storages, in the order of
-  // `inputs_`.
-  std::vector<DeviceBufferRef> ReadInputsLocked() const
+  // Reads storage inputs and validates host inputs and write targets before
+  // scheduling any host-to-device transfers, then returns the replay input
+  // buffers.
+  std::vector<DeviceBufferRef> ReadInputsAndValidateTargetsLocked() const
       ABSL_SHARED_LOCKS_REQUIRED(mu_);
-  // Checks that every storage that replay overwrites still has the size it had
-  // at the end of capture.
-  void ValidateWriteTargetsLocked() const ABSL_SHARED_LOCKS_REQUIRED(mu_);
   // Enqueues materialization once for all deferred buffers consumed by stages
   // so multi-stage replays do not insert redundant graph breaks.
   void MaterializeStageInputsLocked(absl::Span<const DeviceBufferRef> inputs)
@@ -220,7 +238,7 @@ class TpuGraphImpl final : public at::GraphImplInterface {
   bool has_attempted_capture_ ABSL_GUARDED_BY(mu_) = false;
   std::shared_ptr<const CompilationContext> compilation_context_
       ABSL_GUARDED_BY(mu_);
-  std::vector<StorageInput> inputs_ ABSL_GUARDED_BY(mu_);
+  std::vector<Input> inputs_ ABSL_GUARDED_BY(mu_);
   std::vector<StorageWrite> writes_ ABSL_GUARDED_BY(mu_);
   std::vector<Stage> stages_ ABSL_GUARDED_BY(mu_);
 };

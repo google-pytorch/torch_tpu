@@ -8932,16 +8932,23 @@ class TpuGraphErrorsTest(et.TpuOnlyErrorTestBase):
       ):
         g.replay()
 
+    host_abort = torch.tensor([1.0, 2.0]).pin_memory()
     g_abort = torch.accelerator.Graph()
     with stream:
       g_abort.capture_begin()
       aborted_y = x + 1.0
+      aborted_host_w = host_abort.to(device, non_blocking=True)
       g_abort.reset()
     with et.assert_raises_message(
         RuntimeError,
         tpu="""cannot use a tensor created during an aborted graph capture""",
     ):
       _ = aborted_y.cpu()
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""cannot use a tensor created during an aborted graph capture""",
+    ):
+      _ = aborted_host_w.cpu()
 
     _ensure_ao_ops_registered()
     x_pin = torch.tensor([1.0, 2.0], device=device)
@@ -8999,6 +9006,33 @@ class TpuGraphErrorsTest(et.TpuOnlyErrorTestBase):
     ):
       g_out.replay()
 
+    # Use pin_memory=True so the pinned storage is resizable (tensor.pin_memory()
+    # creates a non-resizable storage).
+    host = torch.ones(4, pin_memory=True)
+    x_host = torch.zeros(4, device=device)
+    g_host = torch.accelerator.Graph()
+    with stream, g_host:
+      x_host.copy_(host, non_blocking=True)
+    # The replay would read 16 bytes from the storage of `host`.
+    host.untyped_storage().resize_(8)
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""cannot replay a graph because the storage of a pinned CPU tensor that capture copied to the device was resized to 8 bytes after capture, but the copy reads 16 bytes""",
+    ):
+      g_host.replay()
+
+    host_shared = torch.ones(4).pin_memory()
+    x_shared = torch.zeros(4, device=device)
+    g_shared = torch.accelerator.Graph()
+    with stream, g_shared:
+      x_shared.copy_(host_shared, non_blocking=True)
+    host_shared.share_memory_()
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""cannot replay a graph because a CPU tensor that capture copied to the device is no longer pinned""",
+    ):
+      g_shared.replay()
+
   @et.why_tpu_only("CUDA does not implement torch.accelerator.Graph.")
   def test_invalidating_operations_during_capture(self):
     device = self._device()
@@ -9006,6 +9040,7 @@ class TpuGraphErrorsTest(et.TpuOnlyErrorTestBase):
     x = torch.tensor([1.0, 2.0], device=device)
     scalar = torch.tensor(1.0, device=device)
     mask = torch.tensor([True, False], device=device)
+    pinned = torch.zeros(2).pin_memory()
     event = torch.Event(device=device, enable_timing=True)
     event.record()
     event2 = torch.Event(device=device, enable_timing=True)
@@ -9102,6 +9137,28 @@ class TpuGraphErrorsTest(et.TpuOnlyErrorTestBase):
             "cannot synchronize events while capturing a graph",
             "cannot synchronize events while capturing a graph",
         ),
+        (
+            lambda: x.copy_(pinned),
+            (
+                "copy_(): cannot copy a CPU tensor to a TPU tensor"
+                " synchronously while capturing a graph; use non_blocking=True"
+            ),
+            (
+                "cannot copy a CPU tensor to a TPU tensor synchronously while"
+                " capturing a graph; use non_blocking=True"
+            ),
+        ),
+        (
+            lambda: pinned.copy_(x),
+            (
+                "copy_(): cannot copy a TPU tensor to a CPU tensor"
+                " synchronously while capturing a graph"
+            ),
+            (
+                "cannot copy a TPU tensor to a CPU tensor synchronously while"
+                " capturing a graph"
+            ),
+        ),
     )
 
     for call, call_msg, cause_msg in cases:
@@ -9144,6 +9201,8 @@ class TpuGraphErrorsTest(et.TpuOnlyErrorTestBase):
     stream = torch.Stream(device=device)
     other_stream = torch.Stream(device=device)
     x = torch.ones(2, device=device)
+    pinned = torch.zeros(2).pin_memory()
+    pinned_scalar = torch.zeros(1).pin_memory()
 
     generator = torch.tpu.default_generators[device_idx]
     local_generator = torch.Generator(device=device)
@@ -9234,22 +9293,33 @@ class TpuGraphErrorsTest(et.TpuOnlyErrorTestBase):
             tpu=f"""copy_(): multi-stream graph capture is not yet implemented; capture began on (device {stream.device_index}, stream {stream.stream_id}), but an operation ran on device {other_stream.device_index}, stream {other_stream.stream_id}""",
         ):
           x.copy_(y)
+        with et.assert_raises_message(
+            NotImplementedError,
+            tpu=f"""copy_(): multi-stream graph capture is not yet implemented; capture began on (device {stream.device_index}, stream {stream.stream_id}), but an operation ran on device {other_stream.device_index}, stream {other_stream.stream_id}""",
+        ):
+          x.copy_(pinned, non_blocking=True)
 
       with et.assert_raises_message(
-          NotImplementedError,
-          tpu="""copy_(): copying a CPU tensor to a TPU tensor while capturing a graph is not supported yet""",
+          RuntimeError,
+          tpu="""copy_(): cannot copy a CPU tensor to a TPU tensor while capturing a graph unless the CPU tensor is pinned; use tensor.pin_memory()""",
       ):
         x.copy_(torch.zeros(2), non_blocking=True)
 
       with et.assert_raises_message(
           RuntimeError,
-          tpu="""to_copy(): copying a TPU tensor to a CPU tensor while capturing a graph is not supported""",
+          tpu="""copy_(): cannot copy a pinned CPU tensor to a TPU tensor while capturing a graph if the copy broadcasts it, it is not contiguous, or a blocking copy converts its dtype, as the copy then transfers a temporary CPU tensor that is not pinned""",
       ):
-        _ = x.cpu()
+        x.copy_(pinned_scalar, non_blocking=True)
 
       with et.assert_raises_message(
           RuntimeError,
-          tpu="""to_copy(): copying a TPU tensor to a CPU tensor while capturing a graph is not supported""",
+          tpu="""copy_(): copying a TPU tensor to a pinned CPU tensor without blocking while capturing a graph is not supported""",
+      ):
+        pinned.copy_(x, non_blocking=True)
+
+      with et.assert_raises_message(
+          RuntimeError,
+          tpu="""to_copy(): cannot copy a TPU tensor to a CPU tensor while capturing a graph when the copy transfers unpinned memory""",
       ):
         _run_in_other_thread(x.cpu)
 

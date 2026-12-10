@@ -25,6 +25,7 @@ from torch import _higher_order_ops
 from torch_tpu._internal import dynamism
 from torch_tpu._internal import execution_mode
 from torch_tpu._internal import testing as tt_testing
+from torch_tpu._internal.device_utils import annotations as layout_annotations
 from torch_tpu._internal.utils import test_utils as utils
 from tests import seed_test_utils
 
@@ -332,6 +333,7 @@ class GraphTest(seed_test_utils.RepeatableTest):
     untracked = torch.tensor([5.0, 6.0], device="tpu")
     tracked_scalar = torch.tensor(9.0, device="tpu")
     untracked_scalar = torch.tensor(11.0, device="tpu")
+    pinned = torch.tensor([7.0, 8.0]).pin_memory()
     g = torch.accelerator.Graph()
     with self.stream, g:
       y = x + 1.0
@@ -345,6 +347,7 @@ class GraphTest(seed_test_utils.RepeatableTest):
         # FX-local storages inside an FX sub-trace bypass the enclosing capture.
         _ = torch.UntypedStorage(16, device=self.device)
         copied = torch.tensor([3.0, 4.0], device="tpu")
+        copied_pinned = pinned.to("tpu", non_blocking=True)
         copied_cpu = copied.cpu()
         untracked_cpu = untracked.cpu()
         fx_scalar_item = torch.tensor(7.0, device="tpu").item()
@@ -448,8 +451,10 @@ class GraphTest(seed_test_utils.RepeatableTest):
             "cannot mark a tensor dynamic while capturing a graph",
         ):
           dynamism.mark_dynamic(x, 0, 2, 4)
+    pinned.fill_(0.0)
     utils.assert_close(copied_cpu, torch.tensor([3.0, 4.0]))
     utils.assert_close(copied.cpu(), torch.tensor([3.0, 4.0]))
+    utils.assert_close(copied_pinned.cpu(), torch.tensor([7.0, 8.0]))
     utils.assert_close(untracked_cpu, torch.tensor([5.0, 6.0]))
     utils.assert_close(untracked.cpu(), torch.tensor([5.0, 6.0]))
     utils.assert_close(write_only.cpu(), torch.tensor([13.0, 14.0]))
@@ -458,6 +463,7 @@ class GraphTest(seed_test_utils.RepeatableTest):
     self.assertLen(fx_dyn_info, 1)
     self.assertEqual(fx_dyn_info[0].upper_bound, 8)
     g.replay()
+    utils.assert_close(copied_pinned.cpu(), torch.tensor([7.0, 8.0]))
     utils.assert_close(y.cpu(), torch.tensor([2.0, 3.0]))
     utils.assert_close(write_only.cpu(), torch.tensor([7.0, 7.0]))
     utils.assert_close(tracked_scalar_out.cpu(), torch.tensor(10.0))
@@ -809,6 +815,173 @@ class GraphTest(seed_test_utils.RepeatableTest):
     g.replay()
     utils.assert_close(y.cpu(), torch.tensor([2.0, 3.0]))
 
+  def test_non_blocking_copy_from_pinned_cpu_tensor_during_capture(self):
+    # Copy-only graph (no compute stages): StorageWrite resolves directly to
+    # HostInput.
+    host_only = torch.tensor([1.0, 2.0, 3.0, 4.0]).pin_memory()
+    dst_only = torch.zeros(4, device="tpu")
+    g_copy_only = torch.accelerator.Graph()
+    with self.stream, g_copy_only:
+      dst_only.copy_(host_only, non_blocking=True)
+    host_only.copy_(torch.tensor([5.0, 6.0, 7.0, 8.0]))
+    g_copy_only.replay()
+    utils.assert_close(dst_only.cpu(), torch.tensor([5.0, 6.0, 7.0, 8.0]))
+
+    # Non-contiguous TPU destination, bool (PRED) host input, and deferred
+    # stream-wait transfer retaining pinned memory until completion.
+    host = torch.ones(4).pin_memory()
+    bool_host = torch.tensor([True, False, True, False]).pin_memory()
+    strided_dst = torch.zeros(8, device="tpu")
+    bool_dst = torch.zeros(4, dtype=torch.bool, device="tpu")
+
+    g = torch.accelerator.Graph()
+    with self.stream, g:
+      strided_dst[::2].copy_(host, non_blocking=True)
+      bool_dst.copy_(bool_host, non_blocking=True)
+      y = strided_dst * 2.0
+
+    work_stream = torch.Stream(device=self.device)
+    replay_stream = torch.Stream(device=self.device)
+    event = torch.Event(device="tpu")
+    with work_stream:
+      pending = torch.ones(1024, device="tpu") + 1.0
+      event.record()
+    host.fill_(9.0)
+    bool_host.copy_(torch.tensor([False, True, False, True]))
+    with replay_stream:
+      replay_stream.wait_event(event)
+      g.replay()
+    torch.accelerator.current_stream().wait_stream(replay_stream)
+    self.assertEqual(pending[0].item(), 2.0)
+    utils.assert_close(
+        strided_dst.cpu(),
+        torch.tensor([9.0, 0.0, 9.0, 0.0, 9.0, 0.0, 9.0, 0.0]),
+    )
+    utils.assert_close(
+        y.cpu(), torch.tensor([18.0, 0.0, 18.0, 0.0, 18.0, 0.0, 18.0, 0.0])
+    )
+    self.assertEqual(bool_dst.cpu().tolist(), [False, True, False, True])
+
+    # Sub-byte dtypes such as float4_e2m1fn_x2 pack two elements per byte on
+    # the host, whereas their device layout is unpacked.
+    fp4_host = (
+        torch.zeros(2, 4, dtype=torch.uint8)
+        .pin_memory()
+        .view(torch.float4_e2m1fn_x2)
+    )
+    fp4_x = torch.empty(2, 4, dtype=torch.float4_e2m1fn_x2, device="tpu")
+    g_fp4 = torch.accelerator.Graph()
+    with self.stream, g_fp4:
+      fp4_x.copy_(fp4_host, non_blocking=True)
+    fp4_host.view(torch.uint8).fill_(0x21)
+    g_fp4.replay()
+    utils.assert_close(fp4_x.cpu(), fp4_host)
+
+  def test_host_input_preserves_capture_layout_context(self):
+    # Capturing a 1D host copy outside LayoutContext must ignore an ambient 2D
+    # LayoutContext at replay time.
+    host_1d = torch.ones(4).pin_memory()
+    dst_1d = torch.zeros(4, device="tpu")
+    g_default = torch.accelerator.Graph()
+    with self.stream, g_default:
+      dst_1d.copy_(host_1d, non_blocking=True)
+      out_1d = dst_1d + 1.0
+    host_1d.fill_(3.0)
+    col_major_2d = layout_annotations.TpuLayout(minor_to_major=[0, 1])
+    with layout_annotations.LayoutContext(col_major_2d):
+      g_default.replay()
+    utils.assert_close(out_1d.cpu(), torch.full((4,), 4.0))
+
+    # Capturing inside a custom LayoutContext preserves that layout on replay
+    # even outside the context, and copying into a tensor with a non-default
+    # layout preserves the destination's layout without a LayoutContext —
+    # including on the pending RunAfter path (after wait_event) and for lazy
+    # conj/neg pinned views.
+    host_2d = torch.arange(6, dtype=torch.float32).reshape(2, 3).pin_memory()
+    host_2d_complex = torch.tensor(
+        [
+            [1.0 + 2.0j, 3.0 - 4.0j, 5.0 + 6.0j],
+            [-1.0 + 1.0j, 2.0 - 3.0j, 4.0 + 0.5j],
+        ],
+        dtype=torch.complex64,
+    ).pin_memory()
+    dst_ctx = torch.zeros(2, 3, device="tpu")
+    dst_ctx_neg = torch.zeros(2, 3, device="tpu")
+    dst_ctx_conj = torch.zeros(2, 3, dtype=torch.complex64, device="tpu")
+    with layout_annotations.LayoutContext(col_major_2d):
+      dst_existing = torch.zeros(2, 3).to("tpu")
+      dst_existing_neg = torch.zeros(2, 3).to("tpu")
+      dst_existing_conj = torch.zeros(2, 3, dtype=torch.complex64).to("tpu")
+      g_ctx = torch.accelerator.Graph()
+      with self.stream, g_ctx:
+        dst_ctx.copy_(host_2d, non_blocking=True)
+        dst_ctx_neg.copy_(torch._neg_view(host_2d), non_blocking=True)
+        dst_ctx_conj.copy_(host_2d_complex.conj(), non_blocking=True)
+    g_existing = torch.accelerator.Graph()
+    with self.stream, g_existing:
+      dst_existing.copy_(host_2d, non_blocking=True)
+      dst_existing_neg.copy_(torch._neg_view(host_2d), non_blocking=True)
+      dst_existing_conj.copy_(host_2d_complex.conj(), non_blocking=True)
+
+    # Exercise the pending HostToDeviceTransfer::RunAfter path by making the
+    # replay stream wait on an active event from another stream.
+    other_stream = torch.Stream(device=self.device)
+    big = torch.ones((512, 512), device=self.device)
+    ev = torch.Event(device=self.device)
+    with other_stream:
+      _ = big @ big
+      ev.record(other_stream)
+    host_2d.fill_(5.0)
+    with self.stream:
+      self.stream.wait_event(ev)
+      g_ctx.replay()
+      g_existing.replay()
+      after_compute = dst_ctx + 1.0
+      dst_ctx.copy_(torch.full((2, 3), 7.0))
+    torch.accelerator.synchronize()
+    for tensor in (
+        dst_ctx,
+        dst_ctx_neg,
+        dst_ctx_conj,
+        dst_existing,
+        dst_existing_neg,
+        dst_existing_conj,
+    ):
+      self.assertEqual(
+          layout_annotations.get_device_layout_if_materialized(tensor)[0],
+          [0, 1],
+      )
+    utils.assert_close(after_compute.cpu(), torch.full((2, 3), 6.0))
+    utils.assert_close(dst_ctx.cpu(), torch.full((2, 3), 7.0))
+    utils.assert_close(dst_ctx_neg.cpu(), torch.full((2, 3), -5.0))
+    utils.assert_close(dst_ctx_conj.cpu(), host_2d_complex.conj())
+    utils.assert_close(dst_existing.cpu(), torch.full((2, 3), 5.0))
+    utils.assert_close(dst_existing_neg.cpu(), torch.full((2, 3), -5.0))
+    utils.assert_close(dst_existing_conj.cpu(), host_2d_complex.conj())
+
+  def test_non_blocking_copy_to_pinned_cpu_during_capture_raises(self):
+    x = torch.ones(4, device="tpu")
+    pinned = torch.zeros(4).pin_memory()
+    g = torch.accelerator.Graph()
+    with self.stream, g:
+      # Unlike on CUDA, non-blocking copies to pinned CPU tensors are not
+      # supported and raise without invalidating the capture.
+      non_blocking_copies_to_pinned = (
+          ("copy_", lambda: pinned.copy_(x, non_blocking=True)),
+          ("to", lambda: x.to("cpu", non_blocking=True)),
+      )
+      for name, copy in non_blocking_copies_to_pinned:
+        with self.subTest(name):
+          with self.assertRaisesRegex(  # ASSERT_RAISES_OK=capture continues
+              RuntimeError,
+              "copying a TPU tensor to a pinned CPU tensor without blocking"
+              " while capturing a graph is not supported",
+          ):
+            copy()
+      y = x + 1.0
+    g.replay()
+    utils.assert_close(y.cpu(), torch.full((4,), 2.0))
+
   def test_debug_check_ops_during_capture(self):
     vals = torch.tensor([1.0, 2.0, 3.0, 4.0], device="tpu")
     idx = torch.tensor([0, 2, 1], device="tpu", dtype=torch.int64)
@@ -850,6 +1023,104 @@ class GraphTest(seed_test_utils.RepeatableTest):
     x.fill_(-1.0)
     g.replay()
     utils.assert_close(y.cpu(), torch.full((2,), 2.0))
+
+  def test_failed_replay_validation_leaves_tensors_unchanged(self):
+    host = torch.tensor([1.0, 2.0]).pin_memory()
+    x_host = torch.zeros(2, device="tpu")
+    x_out = torch.tensor([1.0, 2.0], device="tpu")
+    y = torch.zeros(2, device="tpu")
+
+    g = torch.accelerator.Graph()
+    with self.stream, g:
+      x_host.copy_(host, non_blocking=True)
+      torch.add(x_out, 1.0, out=y)
+
+    # Resize output `y` so write-target validation fails after every input
+    # (including `host`) has been validated.
+    host.fill_(42.0)
+    y.resize_(4)
+    with self.assertRaisesRegex(  # ASSERT_RAISES_OK=verifies atomicity
+        RuntimeError, "output tensor storage was resized"
+    ):
+      g.replay()
+    utils.assert_close(x_host.cpu(), torch.zeros(2))
+
+  def test_capture_created_tensor_holding_host_input(self):
+    host = torch.tensor([1.0, 2.0]).pin_memory()
+    g = torch.accelerator.Graph()
+    with self.stream, g:
+      w = host.to("tpu", non_blocking=True)
+    # Readable (empty fill) before the first replay, not poisoned.
+    self.assertEqual(tuple(w.cpu().shape), (2,))
+    host.fill_(5.0)
+    g.replay()
+    utils.assert_close(w.cpu(), torch.tensor([5.0, 5.0]))
+
+  def test_host_input_slice_lifetime_conj_and_neg(self):
+    # Pinned slice with storage_offset > 0 and dropped Python host handle.
+    base = torch.arange(8, dtype=torch.float32).pin_memory()
+    sliced = base[2:6]
+    out_slice = torch.zeros(4, device="tpu")
+    out_dropped = torch.zeros(2, device="tpu")
+    pinned_temp = torch.tensor([9.0, 10.0]).pin_memory()
+
+    # Lazy conj and neg views of pinned CPU tensors.
+    pinned_complex = torch.tensor(
+        [1.0 + 2.0j, 3.0 - 4.0j], dtype=torch.complex64
+    ).pin_memory()
+    out_complex = torch.zeros(2, dtype=torch.complex64, device="tpu")
+    pinned_neg = torch.tensor([2.0, -5.0]).pin_memory()
+    out_neg = torch.zeros(2, device="tpu")
+
+    g = torch.accelerator.Graph()
+    with self.stream, g:
+      out_slice.copy_(sliced, non_blocking=True)
+      out_dropped.copy_(pinned_temp, non_blocking=True)
+      out_complex.copy_(pinned_complex.conj(), non_blocking=True)
+      out_neg.copy_(torch._neg_view(pinned_neg), non_blocking=True)
+
+    del pinned_temp, sliced
+    gc.collect()
+    base[2:6].copy_(torch.tensor([11.0, 12.0, 13.0, 14.0]))
+    pinned_complex.copy_(torch.tensor([5.0 + 6.0j, -7.0 + 8.0j]))
+    pinned_neg.copy_(torch.tensor([-3.0, 8.0]))
+
+    g.replay()
+    utils.assert_close(out_slice.cpu(), torch.tensor([11.0, 12.0, 13.0, 14.0]))
+    utils.assert_close(out_dropped.cpu(), torch.tensor([9.0, 10.0]))
+    utils.assert_close(
+        out_complex.cpu(),
+        torch.tensor([5.0 - 6.0j, -7.0 - 8.0j], dtype=torch.complex64),
+    )
+    utils.assert_close(out_neg.cpu(), torch.tensor([3.0, -8.0]))
+
+  def test_copy_shape_mismatch_higher_rank_src_does_not_invalidate_capture(
+      self,
+  ):
+    tpu_2d = torch.ones((2, 4), device=self.device)
+    pinned_1d = torch.zeros(4).pin_memory()
+    pinned_2d = torch.zeros((2, 2)).pin_memory()
+    tpu_empty_1d = torch.empty(0, device=self.device)
+    cpu_empty_2d = torch.empty(2, 0)
+    x = torch.tensor([1.0, 2.0], device=self.device)
+
+    g = torch.accelerator.Graph()
+    with self.stream, g:
+      with self.assertRaisesRegex(  # ASSERT_RAISES_OK=verifies broadcast check
+          RuntimeError, "doesn't match the broadcast shape"
+      ):
+        x.copy_(pinned_2d, non_blocking=True)
+      with self.assertRaisesRegex(  # ASSERT_RAISES_OK=verifies broadcast check
+          RuntimeError, "doesn't match the broadcast shape"
+      ):
+        pinned_1d.copy_(tpu_2d)
+      with self.assertRaisesRegex(  # ASSERT_RAISES_OK=verifies broadcast check
+          RuntimeError, "doesn't match the broadcast shape"
+      ):
+        tpu_empty_1d.copy_(cpu_empty_2d)
+      y = x + 1.0
+    g.replay()
+    utils.assert_close(y.cpu(), torch.tensor([2.0, 3.0]))
 
 
 if __name__ == "__main__":

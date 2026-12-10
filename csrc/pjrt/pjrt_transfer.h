@@ -27,8 +27,6 @@
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/types/span.h"
-#include "csrc/common/context_manager.h"
-#include "csrc/common/context_states.h"
 #include "csrc/common/dimension_types.h"
 #include "csrc/common/utils.h"
 #include "csrc/eager/device_buffer.h"
@@ -50,14 +48,22 @@ class HostToDeviceTransfer {
 
   // Defines a host-to-device transfer from a tensor's data pointer and storage
   // pointer.
-  // If the element type is FP4E2M1FN, the tensor data will be unpacked and will
-  // delegate to FromBytesVector.
+  // If the element type is FP4E2M1FN, the tensor data is unpacked into a
+  // backing vector.
   // If tensor_storage_ptr is a pinned pointer, it will be used to keep the
   // host data alive until the transfer completes.
   static HostToDeviceTransfer FromTensor(
       const void* absl_nonnull tensor_data_ptr,
       const void* absl_nonnull tensor_storage_ptr,
       mlir::ElementType element_type, absl::Span<const int64_t> dimensions);
+
+  // Like FromTensor, except that it uses `layout` instead of reading the
+  // thread-local `LayoutContextState`.
+  static HostToDeviceTransfer FromTensorWithLayout(
+      const void* absl_nonnull tensor_data_ptr,
+      const void* absl_nonnull tensor_storage_ptr,
+      mlir::ElementType element_type, absl::Span<const int64_t> dimensions,
+      std::optional<std::shared_ptr<const xla::Layout>> layout);
 
   // Defines a host-to-device transfer from a bytes vector. The backing bytes
   // are kept alive until the transfer completes.
@@ -82,14 +88,14 @@ class HostToDeviceTransfer {
 
  private:
   // Private constructor. Use static methods to create HostToDevice objects.
-  explicit HostToDeviceTransfer(const void* host_data,
-                                const void* host_pinned_ptr,
-                                mlir::ElementType element_type,
-                                absl::Span<const int64_t> dimensions,
-                                std::vector<uint8_t> backing_data)
+  explicit HostToDeviceTransfer(
+      const void* host_data, const void* host_pinned_ptr,
+      mlir::ElementType element_type, absl::Span<const int64_t> dimensions,
+      std::vector<uint8_t> backing_data,
+      std::optional<std::shared_ptr<const xla::Layout>> layout)
       : impl_(std::make_unique<HostToDeviceTransferImpl>(
             host_data, host_pinned_ptr, element_type, CopyIntVector(dimensions),
-            std::move(backing_data), GetContextState<LayoutContextState>())) {}
+            std::move(backing_data), std::move(layout))) {}
 
   // Helper function, common across multiple factories; unpacks FP4E2M1FN data
   // before construction.
@@ -109,8 +115,9 @@ class HostToDeviceTransfer {
     Dimensions dimensions;
     // The backing data for the host data, if one is provided.
     std::vector<uint8_t> backing_data;
-    // The layout pulled from the context state. This is determined when the
-    // transfer is defined, **not** when it is run.
+    // The device layout of the transfer (`LayoutContextState` at definition
+    // time, or the explicit layout passed to FromTensorWithLayout). This is
+    // determined when the transfer is defined, **not** when it is run.
     std::optional<std::shared_ptr<const xla::Layout>> layout = std::nullopt;
   };
 
