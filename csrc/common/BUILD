@@ -1646,6 +1646,7 @@ torch_tpu_cc_library(
         "@com_google_absl//absl/base:no_destructor",
         "@com_google_absl//absl/base:nullability",
         "@com_google_absl//absl/container:flat_hash_map",
+        "@com_google_absl//absl/functional:any_invocable",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/types:span",
@@ -1657,6 +1658,8 @@ torch_tpu_cc_library(
 torch_tpu_cc_test(
     name = "unbounded_dynamic_kernel_registry_test",
     srcs = ["unbounded_dynamic_kernel_registry_test.cc"],
+    # go/cppdebugflags#increasing-your-size-limits
+    exec_properties = {"cpp_link.mem": "16g"},  # multiline select
     requires_libtpu = True,
     deps = [
         ":cache_key",
@@ -1669,6 +1672,8 @@ torch_tpu_cc_test(
         ":shape",
         ":unbounded_dynamic_kernel_registry",
         "//csrc/common:oss_test_main",
+        "//csrc/experimental/precompiled_kernels:kernel_utils",
+        "//csrc/ops:op_names",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:status_matchers",
         "@com_google_absl//absl/status:statusor",
