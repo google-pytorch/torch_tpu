@@ -1022,7 +1022,8 @@ def _pickle_graph(state: _SnapshotState) -> bytes:
   """Pickles `state` with `GraphPickler`."""
   for example_input in state.example_inputs:
     if isinstance(example_input, torch.Generator):
-      # Export-mode TPU generators abort in C++ when `get_state()` is called.
+      # Export-mode TPU generators raise a RuntimeError when `get_state()` is
+      # called.
       raise pickle.PicklingError("Cannot pickle a graph with generator inputs.")
     # TODO: b/590227168 - Support pinned-host and custom-layout inputs.
     # `GraphPickler` does not preserve custom attributes on `FakeTensor`s.

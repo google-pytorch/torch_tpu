@@ -64,6 +64,7 @@
 #include "csrc/ops/macros/kernel.h"
 #include "csrc/ops/op_builder_utils.h"
 #include "csrc/ops/op_names.h"
+#include "csrc/ops/python_context.h"
 #include "csrc/pjrt/pjrt_state.h"
 #include "csrc/pjrt/pjrt_transfer.h"
 #include "llvm/ADT/SmallVector.h"
@@ -754,40 +755,43 @@ absl::Status ExportModeDeviceGeneratorImpl::SetDeviceStateTensor(
 }
 
 namespace {
-// Helper for unsupported eager accessors. In Python, user-level calls to these
-// generator methods (e.g., manual_seed, seed, get_state, set_state) trigger a
-// Dynamo graph break, falling back to eager execution on the eager generator.
-// Consequently, these methods should never be reached on an export placeholder
-// generator during graph capture; this crash serves as a defensive fail-safe.
-[[noreturn]] void CrashExportModeGeneratorUnsupported(std::string_view name) {
-  ABSL_CHECK(false)  // CRASH_OK
-      << "method " << name
-      << " is not supported in ExportModeDeviceGeneratorImpl";
+// Helper for unsupported eager accessors on export-mode placeholder generators.
+// User code tracing directly (without Dynamo graph breaks) can invoke eager RNG
+// APIs such as `get_rng_state` or `initial_seed`, so raise a clean error rather
+// than aborting the process.
+[[noreturn]] void ThrowExportModeGeneratorUnsupported(std::string_view name) {
+  ScopedPythonContextCapturer capturer(PythonApiName{name});
+  TranslateToC10ErrorAndThrow(
+      TtError(TT_ERROR(error::kFailedPrecondition)
+                  << "not supported on an export-mode TPU generator because "
+                     "RNG state is symbolic during graph capture; move RNG "
+                     "seed or state access outside the tracing context",
+              TT_SOURCE_LOCATION));
 }
 }  // namespace
 
 uint64_t ExportModeDeviceGeneratorImpl::get_offset() const {
-  CrashExportModeGeneratorUnsupported("get_offset");
+  ThrowExportModeGeneratorUnsupported("get_offset");
 }
 uint64_t ExportModeDeviceGeneratorImpl::current_seed() const {
-  CrashExportModeGeneratorUnsupported("current_seed");
+  ThrowExportModeGeneratorUnsupported("current_seed");
 }
 uint64_t ExportModeDeviceGeneratorImpl::seed() {
-  CrashExportModeGeneratorUnsupported("seed");
+  ThrowExportModeGeneratorUnsupported("seed");
 }
 c10::intrusive_ptr<c10::TensorImpl> ExportModeDeviceGeneratorImpl::get_state()
     const {
-  CrashExportModeGeneratorUnsupported("get_state");
+  ThrowExportModeGeneratorUnsupported("get_state");
 }
 void ExportModeDeviceGeneratorImpl::set_current_seed(uint64_t seed) {
-  CrashExportModeGeneratorUnsupported("set_current_seed");
+  ThrowExportModeGeneratorUnsupported("set_current_seed");
 }
 void ExportModeDeviceGeneratorImpl::set_offset(uint64_t offset) {
-  CrashExportModeGeneratorUnsupported("set_offset");
+  ThrowExportModeGeneratorUnsupported("set_offset");
 }
 void ExportModeDeviceGeneratorImpl::set_state(
     const c10::TensorImpl& new_state) {
-  CrashExportModeGeneratorUnsupported("set_state");
+  ThrowExportModeGeneratorUnsupported("set_state");
 }
 
 c10::intrusive_ptr<c10::GeneratorImpl>

@@ -332,8 +332,8 @@ absl::StatusOr<mlir::OwningOpRef<mlir::ModuleOp>> ExtractMlirFromGraph(
   for (const at::Tensor& tensor : result_tensors) {
     TT_ASSIGN_OR_RETURN(DeviceBufferRef buffer_ref, GetBuffer(tensor),
                         _.SetPrepend()
-                            << "failed to get buffer from result tensor: "
-                            << ToString(tensor));
+                            << "failed to get buffer from result tensor ("
+                            << ToString(tensor) << "): ");
     TT_RET_CHECK(!buffer_ref.is_materializing(), error::kInternal)
         << "result tensor is already materializing: " << ToString(tensor);
     ABSL_VLOG(3) << "[ExtractMlirFromGraph] result_tensor: "
@@ -361,8 +361,7 @@ absl::StatusOr<AsyncCompileResult> TraverseAndCompile(
     const TraverseAndCompileOptions& options) {
   tsl::profiler::TraceMe trace_await("TraverseAndCompile");
 
-  ABSL_CHECK(  // CRASH_OK=implies a bug in compile backend if this happens
-      !result_tensors.empty())
+  TT_RET_CHECK(!result_tensors.empty(), error::kInvalidArgument)
       << "no result tensors provided";
 
   std::vector<DeviceBufferRef> argument_refs;
@@ -376,8 +375,7 @@ absl::StatusOr<AsyncCompileResult> TraverseAndCompile(
                         _.SetPrepend()
                             << "failed to get buffer from argument tensor ("
                             << ToString(tensor) << "): ");
-    ABSL_CHECK(  // CRASH_OK=implies a bug in compile backend if this happens
-        !buffer_ref.is_deferred())
+    TT_RET_CHECK(!buffer_ref.is_deferred(), error::kInternal)
         << "argument tensor has deferred ops: " << ToString(tensor);
 
     // Using a vector scan instead of a hashset for deduplication
@@ -397,21 +395,17 @@ absl::StatusOr<AsyncCompileResult> TraverseAndCompile(
   std::vector<DeviceBufferRef> result_refs;
   result_refs.reserve(result_tensors.size());
   for (const at::Tensor& tensor : result_tensors) {
-    TT_ASSIGN_OR_CRASH(  // CRASH_OK=implies a bug in compile backend if this
-                         // happens
-        auto buffer_ref, GetBuffer(tensor),
-        _ << "failed to get device buffer from result tensor: "
-          << ToString(tensor));
-    ABSL_CHECK(  // CRASH_OK=implies a bug in compile backend if this happens
-        !buffer_ref.is_materializing())
+    TT_ASSIGN_OR_RETURN(DeviceBufferRef buffer_ref, GetBuffer(tensor),
+                        _.SetPrepend()
+                            << "failed to get buffer from result tensor ("
+                            << ToString(tensor) << "): ");
+    TT_RET_CHECK(!buffer_ref.is_materializing(), error::kInternal)
         << "result tensor is already materializing: " << ToString(tensor);
     result_refs.push_back(std::move(buffer_ref));
   }
 
-  TT_ASSIGN_OR_CRASH(  // CRASH_OK=implies a bug in compile backend if this
-                       // happens
-      auto traversal, Traversal::Create(std::move(result_refs)),
-      _ << "failed to create traversal");
+  TT_ASSIGN_OR_RETURN(auto traversal, Traversal::Create(std::move(result_refs)),
+                      _.SetPrepend() << "failed to traverse graph: ");
   traversal->SortByCreationOrder();
 
   TT_RETURN_IF_ERROR(
@@ -489,8 +483,7 @@ absl::StatusOr<AsyncCompileResult> TraverseAndCompile(
   if (options.build_mlir_module) {
     ABSL_VLOG(1) << "Building MLIR module as requested.";
 
-    TT_ASSIGN_OR_CRASH(  // CRASH_OK=implies a bug in compile backend if this
-                         // happens
+    TT_ASSIGN_OR_RETURN(
         auto contexted_module,
         ContextedModule::Make(
             [&]  // REF_CAPTURE_OK=called synchronously
@@ -500,7 +493,7 @@ absl::StatusOr<AsyncCompileResult> TraverseAndCompile(
                   mlir_context, options.use_stablehlo_bounds,
                   unique_donated_inputs, options.module_name);
             }),
-        _ << "failed to build MLIR module");
+        _.SetPrepend() << "failed to build MLIR module: ");
     // BuildMlirModule() already resolved (and cached) the device assignment.
     TT_ASSIGN_OR_RETURN(DeviceAssignment device_assignment,
                         traversal->ResolveDeviceAssignment());

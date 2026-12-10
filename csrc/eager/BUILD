@@ -449,6 +449,7 @@ torch_tpu_cc_library(
         "//csrc/common:to_string",
         "//csrc/ops:op_builder_utils",
         "//csrc/ops:op_names",
+        "//csrc/ops:python_context",
         "//csrc/ops/macros:kernel",
         "//csrc/pjrt:pjrt_state",
         "//csrc/pjrt:pjrt_transfer",

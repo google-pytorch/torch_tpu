@@ -7841,6 +7841,77 @@ class InternalApiTpuErrorsTest(et.TpuOnlyErrorTestBase):
     ):
       tpu_torch_compile.build_mlir([x], [x])
 
+  @et.why_tpu_only(
+      "tpu_torch_compile.traverse_and_compile is a TPU-only compile API."
+  )
+  def test_traverse_and_compile_empty_results(self):
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""traverse_and_compile(): no result tensors provided""",
+    ):
+      tpu_torch_compile.traverse_and_compile([], [])
+
+  @et.why_tpu_only(
+      "tpu_torch_compile.traverse_and_compile is a TPU-only compile API."
+  )
+  def test_traverse_and_compile_deferred_argument(self):
+    x = tpu_torch_compile.placeholder([2], torch.float32, False)
+    with execution_mode.set_eager_mode(
+        EagerMode._INTERNAL_COMPILE_FX_GRAPH  # pylint: disable=protected-access
+    ):
+      y = x + 1
+      with et.assert_raises_message(
+          RuntimeError,
+          tpu="""traverse_and_compile(): argument tensor has deferred ops: shape=[2], strides=[1], numel=2, dtype=float32, device=tpu:0, is_contiguous=1, is_cpu=0, is_cuda=0, is_meta=0, has_storage=1, storage_offset=0""",
+      ):
+        tpu_torch_compile.traverse_and_compile([y], [y])
+
+  @et.why_tpu_only(
+      "tpu_torch_compile.traverse_and_compile is a TPU-only compile API."
+  )
+  def test_traverse_and_compile_materializing_result(self):
+    x = torch.ones(2, device=et.device())
+    _ = x.cpu()
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""traverse_and_compile(): result tensor is already materializing: shape=[2], strides=[1], numel=2, dtype=float32, device=tpu:0, is_contiguous=1, is_cpu=0, is_cuda=0, is_meta=0, has_storage=1, storage_offset=0""",
+    ):
+      tpu_torch_compile.traverse_and_compile([x], [x])
+
+  @et.why_tpu_only(
+      "tpu_torch_compile.traverse_and_compile is a TPU-only compile API."
+  )
+  def test_traverse_and_compile_non_tpu_result(self):
+    x = torch.ones(2)
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""traverse_and_compile(): failed to get buffer from result tensor (shape=[2], strides=[1], numel=2, dtype=float32, device=cpu, is_contiguous=1, is_cpu=1, is_cuda=0, is_meta=0, has_storage=1, storage_offset=0): expected tensor to be on tpu, got cpu""",
+    ):
+      tpu_torch_compile.traverse_and_compile([x], [])
+
+  @parameterized.named_parameters(
+      ("get_offset", "get_offset", lambda gen: gen.get_offset()),
+      ("current_seed", "current_seed", lambda gen: gen.initial_seed()),
+      ("seed", "seed", lambda gen: gen.seed()),
+      ("get_state", "get_state", lambda gen: gen.get_state()),
+      ("set_current_seed", "set_current_seed", lambda gen: gen.manual_seed(0)),
+      ("set_offset", "set_offset", lambda gen: gen.set_offset(0)),
+      (
+          "set_state",
+          "set_state",
+          lambda gen: gen.set_state(torch.empty(16, dtype=torch.uint8)),
+      ),
+  )
+  @et.why_tpu_only("Export-mode TPU RNG generators are TPU-only.")
+  def test_export_mode_generator_unsupported_method(self, api_name, call_fn):
+    orig_gen = torch.tpu.default_generators[0]
+    export_gen = tpu_torch_compile.make_export_mode_device_generator(orig_gen)
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu=f"""{api_name}(): not supported on an export-mode TPU generator because RNG state is symbolic during graph capture; move RNG seed or state access outside the tracing context""",
+    ):
+      call_fn(export_gen)
+
   @et.why_tpu_only("tpu_torch_compile.make_constant_tensor is a TPU-only API.")
   def test_make_constant_tensor_non_cpu(self):
     x = torch.ones(2, device=et.device())

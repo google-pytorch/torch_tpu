@@ -126,7 +126,7 @@ csrc/eager/traversal.cc: {total: 13, infeasible: 11}
 csrc/experimental/batch_transfer/batch_transfer.cc: {total: 19, infeasible: 2}
 csrc/experimental/precompiled_kernels/kernel_utils.cc: {total: 2, infeasible: 2}
 csrc/experimental/precompiled_kernels/mosaic_custom_call.cc: {total: 1, infeasible: 1}
-csrc/internal/compile/compiled_mode.cc: {total: 13, infeasible: 1}
+csrc/internal/compile/compiled_mode.cc: {total: 16, infeasible: 1}
 csrc/internal/compile/dispatch_invoke_subgraph.cc: {total: 17, infeasible: 17}
 csrc/internal/compile/dispatch_scan.cc: {total: 19, infeasible: 19}
 csrc/internal/compile/tpu_torch_compile.cc: {total: 22, infeasible: 3}

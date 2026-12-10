@@ -257,8 +257,8 @@ class EagerModeDeviceGeneratorImpl : public DeviceGeneratorImplBase {
 
 // Concrete generator implementation used exclusively during graph export
 // tracing. Manages symbolic MLIR placeholder state tensors via
-// ExportModeDeviceGeneratorState and triggers fatal check failures if
-// unreachable eager accessors are invoked.
+// ExportModeDeviceGeneratorState and raises a RuntimeError if unsupported
+// eager accessors are invoked.
 class ExportModeDeviceGeneratorImpl : public DeviceGeneratorImplBase {
  public:
   // Constructs an export mode generator by cloning the underlying state tensor
@@ -274,7 +274,7 @@ class ExportModeDeviceGeneratorImpl : public DeviceGeneratorImplBase {
   at::Tensor DeviceStateTensor() const override;
 
   // Export mode does not support eager read accessors.
-  // Implemented to trigger fatal check failures.
+  // Implemented to raise a RuntimeError.
   uint64_t get_offset() const override;
   uint64_t current_seed() const override;
   c10::intrusive_ptr<c10::TensorImpl> get_state() const override;
