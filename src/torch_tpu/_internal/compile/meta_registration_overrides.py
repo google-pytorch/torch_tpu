@@ -24,8 +24,144 @@ from torch import _decomp
 from torch import _meta_registrations
 from torch._decomp import decompositions
 from torch._subclasses import fake_tensor
+from torch.utils import _pytree
+from torch_tpu._internal import warnings
+from torch_tpu._internal.utils import tt_warnings
 
-_meta_lib: torch.library.Library | None = None
+_registered = False
+_meta_libs: dict[str, torch.library.Library] = {}
+
+
+def _get_meta_lib(namespace: str) -> torch.library.Library:
+  lib = _meta_libs.get(namespace)
+  if lib is None:
+    lib = torch.library.Library(namespace, "IMPL", "Meta")
+    _meta_libs[namespace] = lib
+  return lib
+
+
+def register_meta_override(
+    op_name: str,
+    fn: Callable[..., Any],
+    *,
+    overload: str = "default",
+    namespace: str = "aten",
+    tpu_only: bool = False,
+) -> bool:
+  """Registers a Meta kernel override for `<namespace>::<op_name>.<overload>`.
+
+  Safely returns False without modifying `torch.ops` when the op or overload
+  does not exist in the active PyTorch version.
+
+  When `tpu_only=True`, wraps `fn` so TPU tensors run `fn` while non-TPU
+  tensors delegate to the active upstream Python Meta kernel
+  (`op.py_kernels[Meta]`, falling back to `_decomp.meta_table` when no
+  non-Python Meta/composite kernel is registered). Warns and returns False
+  without overwriting if the op is a view op, has a `CompositeImplicitAutograd`
+  kernel, has a decomposition in `_decomp.decomposition_table` /
+  `_decomp.pre_autograd_decomposition_table` without a `_decomp.meta_table`
+  entry, or has no `op.py_kernels[Meta]` kernel and instead has a non-Python
+  `Meta`, `CompositeExplicitAutograd`, or
+  `CompositeExplicitAutogradNonFunctional` kernel.
+
+  Args:
+    op_name: Operator name within `namespace` (e.g. `"_grouped_mm"`).
+    fn: Meta kernel callable to register.
+    overload: Overload name on the op packet; `"default"` and `""` both map to
+      the unnamed default overload (`packet.default`).
+    namespace: PyTorch operator namespace (defaults to `"aten"`).
+    tpu_only: If True, dispatch only TPU tensors to `fn` and delegate non-TPU
+      tensors to the upstream Python Meta kernel.
+
+  Returns:
+    True if the override was registered, False if the op/overload is absent or
+    if a `tpu_only=True` registration was skipped to avoid clobbering an
+    upstream decomposition or non-Python Meta/composite kernel.
+  """
+  # pylint: disable=protected-access
+  qualname = f"{namespace}::{op_name}"
+  overload = overload or "default"
+  use_overload = "" if overload == "default" else overload
+  try:
+    if torch._C._get_operation_overload(qualname, use_overload) is None:
+      return False
+  except RuntimeError:
+    return False
+  packet = getattr(getattr(torch.ops, namespace), op_name)
+  op = getattr(packet, overload, None)
+  if op is None:
+    return False
+
+  meta_key = torch._C.DispatchKey.Meta
+  impl_fn: Callable[..., Any] = fn
+  if tpu_only:
+    py_meta = op.py_kernels.get(meta_key)
+    non_python_meta_keys = (
+        meta_key,
+        torch._C.DispatchKey.CompositeExplicitAutograd,
+        torch._C.DispatchKey.CompositeExplicitAutogradNonFunctional,
+    )
+    # `activate_meta()` populates `op.py_kernels[Meta]` for decompositions,
+    # `CompositeImplicitAutograd` ops, and views at import time, so check those
+    # unconditionally instead of gating on `py_meta is None`. Conversely, ops in
+    # `cpp_meta_supports_symint_ops` keep `op.py_kernels[Meta]` unset even when
+    # `_decomp.meta_table` has an entry, so gate `non_python_meta_keys` on
+    # `py_meta is None`.
+    has_unwrappable_upstream = (
+        op.has_kernel_for_dispatch_key(
+            torch._C.DispatchKey.CompositeImplicitAutograd
+        )
+        or op.is_view
+        or (
+            op not in _decomp.meta_table
+            and (
+                op in _decomp.decomposition_table
+                or op in _decomp.pre_autograd_decomposition_table
+            )
+        )
+        or (
+            py_meta is None
+            and any(
+                op.has_kernel_for_dispatch_key(key)
+                for key in non_python_meta_keys
+            )
+        )
+    )
+    if has_unwrappable_upstream:
+      tt_warnings.warn(
+          f"torch {torch.__version__} has a view, decomposition, or non-Python"
+          f" Meta / composite kernel for {op}; TPU-only meta override not"
+          " installed to avoid clobbering non-TPU tensors.",
+          warnings.TORCH_TPU,
+      )
+      return False
+
+    upstream_meta = py_meta or _decomp.meta_table.get(op)
+
+    def _tpu_only_wrapper(*args: Any, **kwargs: Any) -> Any:
+      if any(
+          isinstance(arg, torch.Tensor)
+          and _meta_registrations.device_hint(arg) == "tpu"
+          for arg in _pytree.tree_iter((args, kwargs))
+      ):
+        return fn(*args, **kwargs)
+      if upstream_meta is not None:
+        return upstream_meta(*args, **kwargs)
+      raise NotImplementedError(  # RAW_RAISE_OK=PyTorch Meta dispatcher protocol
+          f"No upstream Meta implementation for {op} on non-TPU tensors"
+      )  # ERROR_COV_INFEASIBLE=Only reachable if tpu_only wraps an op with no upstream Meta.
+
+    impl_fn = _tpu_only_wrapper
+
+  _get_meta_lib(namespace).impl(op, impl_fn, allow_override=True)
+  if hasattr(torch._C, "_fake_dispatch_register_meta"):
+    schema = op._schema
+    torch._C._fake_dispatch_register_meta(schema.name, schema.overload_name)
+  _decomp.meta_table[op] = impl_fn
+  op.py_kernels.pop(meta_key, None)
+  op.py_impl(meta_key)(impl_fn)
+  # pylint: enable=protected-access
+  return True
 
 
 @decompositions.out_wrapper(exact_dtype=True)
@@ -97,11 +233,14 @@ def _bmm_dtype_meta(
 
 # TODO: b/576283069 - Remove once minimum supported PyTorch includes
 # https://github.com/pytorch/pytorch/pull/175619 (PyTorch 2.12+).
-def _patch_bmm_dtype_meta(meta_lib: torch.library.Library) -> None:
+def _patch_bmm_dtype_meta() -> None:
   """Patches `aten.bmm.dtype` and `aten.bmm.dtype_out` Meta kernels."""
   # pylint: disable=protected-access
   meta_key = torch._C.DispatchKey.Meta
-  for op in (torch.ops.aten.bmm.dtype, torch.ops.aten.bmm.dtype_out):
+  for overload in ("dtype", "dtype_out"):
+    op = getattr(torch.ops.aten.bmm, overload, None)
+    if op is None:
+      continue
     existing = op.py_kernels.get(meta_key)
     if (
         existing is not None and "out" in inspect.signature(existing).parameters
@@ -110,16 +249,7 @@ def _patch_bmm_dtype_meta(meta_lib: torch.library.Library) -> None:
         and torch._C._dispatch_has_kernel_for_dispatch_key(op.name(), meta_key)
     ):
       continue
-    if op not in _decomp.meta_table and hasattr(
-        torch._C, "_fake_dispatch_register_meta"
-    ):
-      torch._C._fake_dispatch_register_meta(
-          op._schema.name, op._schema.overload_name
-      )
-    _decomp.meta_table[op] = _bmm_dtype_meta
-    op.py_kernels.pop(meta_key, None)
-    meta_lib.impl(op, _bmm_dtype_meta, allow_override=True)
-    op.py_impl(meta_key)(_bmm_dtype_meta)
+    register_meta_override("bmm", _bmm_dtype_meta, overload=overload)
   # pylint: enable=protected-access
 
 
@@ -351,11 +481,10 @@ def _patch_sdpa_meta(meta_lib: torch.library.Library) -> None:
 # Upstream PyTorch's `_fused_dropout` decomposition does not accept a
 # `generator` argument, rejects `complex64`, and on older PyTorch versions
 # returns a non-`uint8` mask. Override Meta on TPU to match `AtenFusedDropout`.
-def _patch_fused_dropout_meta(meta_lib: torch.library.Library) -> None:
+def _patch_fused_dropout_meta() -> None:
   """Patches `aten._fused_dropout` default and out Meta kernels."""
   # pylint: disable=protected-access
   default_op = torch.ops.aten._fused_dropout.default
-  out_op = torch.ops.aten._fused_dropout.out
   meta_key = torch._C.DispatchKey.Meta
   upstream_decomp = _decomp.decomposition_table.get(default_op)
   upstream_meta = default_op.py_kernels.get(meta_key)
@@ -416,14 +545,8 @@ def _patch_fused_dropout_meta(meta_lib: torch.library.Library) -> None:
     )
 
   wrapped_fn = _decomp._convert_out_params(_fused_dropout_meta)
-  for op in (default_op, out_op):
-    _decomp.meta_table[op] = wrapped_fn
-    if hasattr(torch._C, "_fake_dispatch_register_meta"):
-      schema = op._schema
-      torch._C._fake_dispatch_register_meta(schema.name, schema.overload_name)
-    op.py_kernels.pop(meta_key, None)
-    meta_lib.impl(op, wrapped_fn, allow_override=True)
-    op.py_impl(meta_key)(wrapped_fn)
+  for overload in ("default", "out"):
+    register_meta_override("_fused_dropout", wrapped_fn, overload=overload)
   # pylint: enable=protected-access
 
 
@@ -492,35 +615,15 @@ def _lu_unpack_meta(
   return p_out, l_out, u_out
 
 
-def _register_meta_override(
-    meta_lib: torch.library.Library,
-    ops: tuple[Any, ...],
-    fn: Callable[..., Any],
-) -> None:
-  """Registers a Meta and FakeTensor override across all given ATen ops."""
-  # pylint: disable=protected-access
-  meta_key = torch._C.DispatchKey.Meta
-  wrapped_fn = _decomp._convert_out_params(fn)
-  for op in ops:
-    _decomp.meta_table[op] = wrapped_fn
-    if hasattr(torch._C, "_fake_dispatch_register_meta"):
-      schema = op._schema
-      torch._C._fake_dispatch_register_meta(schema.name, schema.overload_name)
-    op.py_kernels.pop(meta_key, None)
-    meta_lib.impl(op, wrapped_fn, allow_override=True)
-    op.py_impl(meta_key)(wrapped_fn)
-  # pylint: enable=protected-access
-
-
 # TODO: b/592644524 - Remove once minimum supported PyTorch includes the
 # upstream `lu_unpack_meta` shape check for `LU_pivots`.
-def _patch_lu_unpack_meta(meta_lib: torch.library.Library) -> None:
+def _patch_lu_unpack_meta() -> None:
   """Patches `aten.lu_unpack` default and out Meta kernels."""
-  _register_meta_override(
-      meta_lib,
-      (torch.ops.aten.lu_unpack.default, torch.ops.aten.lu_unpack.out),
-      _lu_unpack_meta,
-  )
+  # pylint: disable=protected-access
+  wrapped_fn = _decomp._convert_out_params(_lu_unpack_meta)
+  for overload in ("default", "out"):
+    register_meta_override("lu_unpack", wrapped_fn, overload=overload)
+  # pylint: enable=protected-access
 
 
 @decompositions.out_wrapper("Q", "R")
@@ -567,7 +670,7 @@ def _linalg_qr_meta(
 
 # TODO: b/576283069 - Remove once minimum supported PyTorch uses `torch.sym_min`
 # in `linalg_qr_meta` (PyTorch 2.12+).
-def _patch_linalg_qr_meta(meta_lib: torch.library.Library) -> None:
+def _patch_linalg_qr_meta() -> None:
   """Patches `aten.linalg_qr` default and out Meta kernels on PyTorch < 2.12."""
   upstream = getattr(_meta_registrations, "linalg_qr_meta", None)
   if upstream is None:
@@ -575,22 +678,23 @@ def _patch_linalg_qr_meta(meta_lib: torch.library.Library) -> None:
   code = getattr(inspect.unwrap(upstream), "__code__", None)
   if code is None or "sym_min" in code.co_names or "min" not in code.co_names:
     return
-  _register_meta_override(
-      meta_lib,
-      (torch.ops.aten.linalg_qr.default, torch.ops.aten.linalg_qr.out),
-      _linalg_qr_meta,
-  )
+  # pylint: disable=protected-access
+  wrapped_fn = _decomp._convert_out_params(_linalg_qr_meta)
+  for overload in ("default", "out"):
+    register_meta_override("linalg_qr", wrapped_fn, overload=overload)
+  # pylint: enable=protected-access
 
 
 def register() -> None:
   """Registers TPU Meta kernel overrides."""
-  global _meta_lib
-  if _meta_lib is not None:
+  global _registered
+  if _registered:
     return
-  _meta_lib = torch.library.Library("aten", "IMPL", "Meta")
-  _patch_sdpa_meta(_meta_lib)
-  _patch_addmm_dtype_meta(_meta_lib)
-  _patch_bmm_dtype_meta(_meta_lib)
-  _patch_fused_dropout_meta(_meta_lib)
-  _patch_lu_unpack_meta(_meta_lib)
-  _patch_linalg_qr_meta(_meta_lib)
+  _registered = True
+  meta_lib = _get_meta_lib("aten")
+  _patch_sdpa_meta(meta_lib)
+  _patch_addmm_dtype_meta(meta_lib)
+  _patch_bmm_dtype_meta()
+  _patch_fused_dropout_meta()
+  _patch_lu_unpack_meta()
+  _patch_linalg_qr_meta()

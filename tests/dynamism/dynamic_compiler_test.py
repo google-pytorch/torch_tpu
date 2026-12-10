@@ -766,25 +766,28 @@ class DynamicCompilerTest(seed_test_utils.RepeatableTest):
     orig_py_kernels = {op: op.py_kernels.get(meta_key) for op in qr_ops}
     temp_lib = torch.library.Library("aten", "IMPL", "Meta")
     try:
-      with mock.patch.object(
-          meta_registration_overrides._meta_registrations,
-          "linalg_qr_meta",
-          fake_sym_min_meta,
+      with mock.patch.dict(
+          meta_registration_overrides._meta_libs, {"aten": temp_lib}
       ):
-        meta_registration_overrides._patch_linalg_qr_meta(temp_lib)
-      for op in qr_ops:
-        was_present, orig_entry = orig_meta_table[op]
-        self.assertEqual(op in torch._decomp.meta_table, was_present)
-        if was_present:
-          self.assertIs(torch._decomp.meta_table[op], orig_entry)
-        self.assertIs(op.py_kernels.get(meta_key), orig_py_kernels[op])
+        with mock.patch.object(
+            meta_registration_overrides._meta_registrations,
+            "linalg_qr_meta",
+            fake_sym_min_meta,
+        ):
+          meta_registration_overrides._patch_linalg_qr_meta()
+        for op in qr_ops:
+          was_present, orig_entry = orig_meta_table[op]
+          self.assertEqual(op in torch._decomp.meta_table, was_present)
+          if was_present:
+            self.assertIs(torch._decomp.meta_table[op], orig_entry)
+          self.assertIs(op.py_kernels.get(meta_key), orig_py_kernels[op])
 
-      with mock.patch.object(
-          meta_registration_overrides._meta_registrations,
-          "linalg_qr_meta",
-          fake_builtin_min_meta,
-      ):
-        meta_registration_overrides._patch_linalg_qr_meta(temp_lib)
+        with mock.patch.object(
+            meta_registration_overrides._meta_registrations,
+            "linalg_qr_meta",
+            fake_builtin_min_meta,
+        ):
+          meta_registration_overrides._patch_linalg_qr_meta()
 
       for op in qr_ops:
         self.assertIs(

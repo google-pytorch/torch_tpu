@@ -25,6 +25,7 @@ load(
     "//build_files:build_defs.bzl",
     "torch_tpu_package_end",
     "torch_tpu_py_library",
+    "torch_tpu_py_test",
 )
 load("//shims/pybind11:pybind.bzl", "pybind_extension")
 
@@ -128,9 +129,8 @@ torch_tpu_py_library(
     name = "grouped_mm_meta",
     srcs = ["grouped_mm_meta.py"],
     deps = [
+        ":meta_registration_overrides",
         "//shims/torch:pytorch",
-        "//src/torch_tpu/_internal:warnings",
-        "//src/torch_tpu/_internal/utils:tt_warnings",
     ],
 )
 
@@ -149,7 +149,24 @@ torch_tpu_py_library(
 torch_tpu_py_library(
     name = "meta_registration_overrides",
     srcs = ["meta_registration_overrides.py"],
-    deps = ["//shims/torch:pytorch"],
+    deps = [
+        "//shims/torch:pytorch",
+        "//src/torch_tpu/_internal:warnings",
+        "//src/torch_tpu/_internal/utils:tt_warnings",
+    ],
+)
+
+torch_tpu_py_test(
+    name = "meta_registration_overrides_test",
+    srcs = ["meta_registration_overrides_test.py"],
+    deps = [
+        ":meta_registration_overrides",
+        "//shims/absl_py/testing:absltest",
+        "//shims/torch:pytorch",
+        "//src/torch_tpu",
+        "//src/torch_tpu/_internal:warnings",
+        "//tests:seed_test_utils",
+    ],
 )
 
 torch_tpu_py_library(
