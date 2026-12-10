@@ -275,10 +275,11 @@ def _register_output_namedtuple_globals(gm: torch.fx.GraphModule) -> None:
 
 
 class _Device(enum.StrEnum):
-  """Execution device for a partitioned FX node."""
+  """Execution domain for a partitioned FX node."""
 
   CPU = "cpu"
   TPU = "tpu"
+  EAGER_TPU = "eager_tpu"
 
 
 @functools.total_ordering
@@ -288,10 +289,15 @@ class _Stage:
 
   Attributes:
     ORDER: The order in which stages repeat.
-    device: Device on which the submodule runs (`_Device.CPU` or `_Device.TPU`).
+    device: Execution domain of the submodule (`CPU`, compiled `TPU`, or
+      `EAGER_TPU`).
   """
 
-  ORDER: ClassVar[tuple[_Device, ...]] = (_Device.CPU, _Device.TPU)
+  ORDER: ClassVar[tuple[_Device, ...]] = (
+      _Device.CPU,
+      _Device.TPU,
+      _Device.EAGER_TPU,
+  )
 
   device: _Device = _Device.CPU
 
@@ -379,6 +385,17 @@ class _ScheduledStage:
     return self.stage.is_tpu
 
 
+def _free_unbacked_symbols(val: Any) -> Set[Any]:
+  """Returns the unbacked sympy symbols in `val`."""
+  return symbolic_shapes.free_unbacked_symbols([
+      x
+      for x in pytree.tree_leaves(val)
+      if isinstance(
+          x, (torch.Tensor, torch.SymInt, torch.SymFloat, torch.SymBool)
+      )
+  ])
+
+
 # Ops with these tags are never constant expressions, even if all their inputs
 # are constants: tracing them into a TPU program would change their random
 # stream or require concrete input values.
@@ -415,17 +432,22 @@ def _assign_devices(
   also run on TPU: fake tensors report them as CPU tensors, but TPU programs
   keep them in pinned host memory.
 
+  TPU `while_loop_stack_output` nodes, their tuple `getitem` unpacks, and
+  non-CPU nodes consuming TPU-originated unbacked symbols run eagerly on TPU
+  (`_Device.EAGER_TPU`) because compiled TPU programs require static shapes.
+
   Args:
     graph: The graph to assign devices to.
 
   Returns:
     A mapping from each node other than placeholders and outputs to
-    `_Device.CPU`, `_Device.TPU`, or `None`.
+    `_Device.CPU`, `_Device.TPU`, `_Device.EAGER_TPU`, or `None`.
   """
   # Registered when torch._functorch._activation_offloading is imported.
   offload = getattr(torch.ops.ao, "offload", None)
   constants = set()
   pinned_host = set()
+  tpu_unbacked_symbols: set[Any] = set()
   devices: dict[torch.fx.Node, _Device | None] = {}
   for node in graph.nodes:
     if node.op in ("placeholder", "output"):
@@ -444,6 +466,27 @@ def _assign_devices(
         for n in node.all_input_nodes
         if n not in pinned_host
     ))
+    is_tpu_stack = (
+        node.target is torch.ops.higher_order.while_loop_stack_output
+        and (_Device.TPU in (outputs | inputs) or "val" not in node.meta)
+    )
+    uses_tpu_unbacked = bool(tpu_unbacked_symbols) and not (
+        tpu_unbacked_symbols.isdisjoint(
+            _free_unbacked_symbols([
+                node.meta.get("val"),
+                *(n.meta.get("val") for n in node.all_input_nodes),
+            ])
+        )
+    )
+    if (
+        node.target is operator.getitem
+        and bool(node.args)
+        and isinstance(node.args[0], torch.fx.Node)
+        and devices.get(node.args[0]) == _Device.EAGER_TPU
+    ) or (outputs != {_Device.CPU} and (is_tpu_stack or uses_tpu_unbacked)):
+      devices[node] = _Device.EAGER_TPU
+      tpu_unbacked_symbols.update(_free_unbacked_symbols(node.meta.get("val")))
+      continue
     if node.op == "get_attr" or (
         node.all_input_nodes
         and constants.issuperset(node.all_input_nodes)
@@ -602,7 +645,8 @@ class _SubmodCompiler(torch.fx.interpreter.Interpreter):
 
   This class traverses the topologically-sorted split GraphModule sequentially,
   compiles all TPU submodules and propagates input/output shapes from one
-  submodule to the next. CPU submodules are left uncompiled to run eagerly.
+  submodule to the next. CPU and eager-TPU submodules are left uncompiled to
+  run eagerly.
   """
 
   def __init__(
@@ -612,12 +656,14 @@ class _SubmodCompiler(torch.fx.interpreter.Interpreter):
       fake_mode: torch._subclasses.fake_tensor.FakeTensorMode,
       base_module_name: str | None = None,
       cpu_submods: Collection[str] = frozenset(),
+      eager_tpu_submods: Collection[str] = frozenset(),
   ):
     super().__init__(module)
     self.compiler_fn = compiler_fn
     self.fake_mode = fake_mode
     self.base_module_name = base_module_name
     self.cpu_submods = cpu_submods
+    self.eager_tpu_submods = eager_tpu_submods
     self.has_multiple_submods = (
         sum(1 for n in module.graph.nodes if n.op == "call_module") > 1
     )
@@ -721,10 +767,36 @@ class _SubmodCompiler(torch.fx.interpreter.Interpreter):
       else:
         new_args.append(arg)
 
-    if n.op == "call_module" and n.target in self.cpu_submods:
-      # CPU submodules run eagerly, so only their output shapes are propagated.
+    if n.op == "call_module" and (
+        n.target in self.cpu_submods or n.target in self.eager_tpu_submods
+    ):
+      submod = self.fetch_attr(str(n.target))
+      if n.target in self.eager_tpu_submods:
+        # Reuse existing AOTAutograd FakeTensor metadata so ops like
+        # `while_loop_stack_output` are not re-traced with fresh unconstrained
+        # unbacked symbols (which would fail bounds checks on downstream
+        # `select`/`slice` and leak symbols into `shape_env`).
+        leaves, spec = pytree.tree_flatten(submod.graph.output_node().args[0])
+        if all(
+            not isinstance(x, torch.fx.Node) or "val" in x.meta for x in leaves
+        ):
+          vals = [
+              x.meta["val"] if isinstance(x, torch.fx.Node) else x
+              for x in leaves
+          ]
+          if all(
+              not isinstance(v, torch.Tensor)
+              or (
+                  isinstance(v, torch._subclasses.FakeTensor)  # pylint: disable=protected-access
+                  and v.fake_mode is self.fake_mode
+              )
+              for v in pytree.tree_leaves(vals)
+          ):
+            return pytree.tree_unflatten(vals, spec)
+      # Eager submodules are not compiled, so only their output shapes are
+      # propagated.
       with self.fake_mode, _allow_non_fake_inputs(self.fake_mode):
-        return self.fetch_attr(str(n.target))(*new_args, **kwargs)
+        return submod(*new_args, **kwargs)
 
     if n.op == "call_module":
       real_mod = self.fetch_attr(str(n.target))
@@ -937,6 +1009,25 @@ def _calls_subgraph(module: torch.fx.GraphModule, node: torch.fx.Node) -> bool:
       )
       for arg in node.all_input_nodes
   )
+
+
+def _has_seeded_random_op(
+    module: torch.fx.GraphModule, node: torch.fx.Node
+) -> bool:
+  """Returns whether `node` (or any subgraph it calls) uses seeded randomness."""
+  if torch.Tag.nondeterministic_seeded in getattr(node.target, "tags", ()):
+    return True
+  if not _calls_subgraph(module, node):
+    return False
+  for arg in node.all_input_nodes:
+    if arg.op == "get_attr":
+      submod = getattr(module, str(arg.target), None)
+      if isinstance(submod, torch.fx.GraphModule) and any(
+          _has_seeded_random_op(submod, sub_node)
+          for sub_node in submod.graph.nodes
+      ):
+        return True
+  return False
 
 
 def _unpacks_container(node: torch.fx.Node) -> bool:
@@ -1156,10 +1247,12 @@ class SplitCompiler(compiler.Compiler):
 
       device = devices[node]
       inputs = list(node.all_input_nodes)
-      if torch.Tag.nondeterministic_seeded in getattr(node.target, "tags", ()):
-        # Random ops on each device keep their order to draw the same values.
-        inputs.append(last_random_ops.get(device))
-        last_random_ops[device] = node
+      if _has_seeded_random_op(graph_module, node):
+        # Random ops on each physical device keep their order to draw the same
+        # values across CPU, compiled-TPU, and eager-TPU partitions.
+        rng_domain = _Device.CPU if device == _Device.CPU else _Device.TPU
+        inputs.append(last_random_ops.get(rng_domain))
+        last_random_ops[rng_domain] = node
       stage = _ScheduledStage.after(stages[n] for n in inputs if n in stages)
       # `device` is None for unconstrained constants / SymInt ops (`deferred`).
       if device is not None:
@@ -1242,10 +1335,17 @@ class SplitCompiler(compiler.Compiler):
     cpu_submods = {
         f"submod_{i}" for (_, stage), i in partition_ids.items() if stage.is_cpu
     }
+    eager_tpu_submods = {
+        f"submod_{i}"
+        for (_, stage), i in partition_ids.items()
+        if stage.stage.device == _Device.EAGER_TPU
+    }
     logging.info(
-        "Split graph into %d partitions, %d of which run on CPU",
+        "Split graph into %d partitions, %d of which run on CPU and %d eagerly"
+        " on TPU",
         len(partition_ids),
         len(cpu_submods),
+        len(eager_tpu_submods),
     )
 
     # WARNING: agents tend to fix regressions by falling back to the base_compiler
@@ -1296,6 +1396,7 @@ class SplitCompiler(compiler.Compiler):
         fake_mode,
         base_module_name=module_name,
         cpu_submods=cpu_submods,
+        eager_tpu_submods=eager_tpu_submods,
     )
 
     # See NOTE: [Deferring tensor pack/unpack hooks until runtime]

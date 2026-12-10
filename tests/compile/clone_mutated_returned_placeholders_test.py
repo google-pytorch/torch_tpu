@@ -565,6 +565,116 @@ class CloneMutatedReturnedPlaceholdersTest(seed_test_utils.RepeatableTest):
 
     self.assertEqual(_cloned_placeholders(graph), set(buffers))
 
+  @parameterized.named_parameters(
+      ("default_kwargs", torch.ops.higher_order.while_loop, {}, True),
+      (
+          "empty_mutated_arg_indices",
+          torch.ops.higher_order.while_loop,
+          {"mutated_arg_indices": ""},
+          True,
+      ),
+      (
+          "stack_output",
+          torch.ops.higher_order.while_loop_stack_output,
+          {},
+          False,
+      ),
+  )
+  def test_while_loop_clones_returned_carries_but_not_additional_inputs(
+      self, op, kwargs, clones_carries
+  ):
+    graph = Graph()
+    p_step = graph.placeholder("step")
+    p_kv = graph.placeholder("kv_cache")
+    p_weight = graph.placeholder("weight")
+    kv_view = _view(graph, p_kv)
+    cond_fn = graph.get_attr("cond_fn")
+    body_fn = graph.get_attr("body_fn")
+
+    loop_out = graph.call_function(
+        op,
+        (cond_fn, body_fn, (p_step, kv_view), (p_weight,)),
+        kwargs,
+    )
+    out_kv = graph.call_function(operator.getitem, (loop_out, 1))
+    # In-place mutation of `while_loop`'s returned carry must not mark
+    # `p_weight` mutated because `while_loop` outputs do not alias its inputs.
+    _add_one_in_place(graph, out_kv)
+    graph.output((out_kv, p_step, p_kv, p_weight))
+
+    clone_mutated_returned_placeholders.apply(graph)
+
+    expected = {p_step, p_kv} if clones_carries else set()
+    self.assertEqual(_cloned_placeholders(graph), expected)
+
+  @parameterized.named_parameters(
+      (
+          "non_empty_mutated_arg_indices",
+          torch.ops.higher_order.while_loop,
+          "valid",
+          {"mutated_arg_indices": "2"},
+      ),
+      (
+          "unknown_kwarg",
+          torch.ops.higher_order.while_loop,
+          "valid",
+          {"unexpected": True},
+      ),
+      (
+          "stack_output_unknown_kwarg",
+          torch.ops.higher_order.while_loop_stack_output,
+          "valid",
+          {"unexpected": True},
+      ),
+      (
+          "non_sequence_carried",
+          torch.ops.higher_order.while_loop,
+          "non_seq_carried",
+          {},
+      ),
+      (
+          "non_sequence_additional",
+          torch.ops.higher_order.while_loop,
+          "non_seq_additional",
+          {},
+      ),
+      (
+          "wrong_arity",
+          torch.ops.higher_order.while_loop,
+          "short_args",
+          {},
+      ),
+  )
+  def test_non_empty_or_malformed_while_loop_falls_back_conservatively(
+      self, op, shape_kind, kwargs
+  ):
+    graph = Graph()
+    p_step = graph.placeholder("step")
+    p_kv = graph.placeholder("kv_cache")
+    p_weight = graph.placeholder("weight")
+    cond_fn = graph.get_attr("cond_fn")
+    body_fn = graph.get_attr("body_fn")
+
+    if shape_kind == "non_seq_carried":
+      args = (cond_fn, body_fn, p_step, (p_kv, p_weight))
+    elif shape_kind == "non_seq_additional":
+      args = (cond_fn, body_fn, (p_step, p_kv), p_weight)
+    elif shape_kind == "short_args":
+      args = (cond_fn, body_fn, (p_step, p_kv, p_weight))
+    else:
+      args = (cond_fn, body_fn, (p_step, p_kv), (p_weight,))
+
+    loop_out = graph.call_function(
+        op,
+        args,
+        kwargs,
+    )
+    graph.output((loop_out, p_step, p_kv, p_weight))
+
+    clone_mutated_returned_placeholders.apply(graph)
+
+    self.assertEqual(_cloned_placeholders(graph), {p_step, p_kv, p_weight})
+
 
 if __name__ == "__main__":
   absltest.main()
