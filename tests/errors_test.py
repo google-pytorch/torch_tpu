@@ -19282,6 +19282,108 @@ Note: this function is intended to be used with the output produced by torch.lin
     ):
       torch.ops.aten.log_sigmoid(t)
 
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="float8_e4m3fn",
+          dtype=torch.float8_e4m3fn,
+          tpu_dtype="float8_e4m3fn",
+          gpu_dtype="Float8_e4m3fn",
+      ),
+      dict(
+          testcase_name="float4_e2m1fn_x2",
+          dtype=torch.float4_e2m1fn_x2,
+          tpu_dtype="float4_e2m1fn_x2",
+          gpu_dtype="Float4_e2m1fn_x2",
+      ),
+  )
+  def test_log_sigmoid_low_precision_float_dtype(
+      self, dtype, tpu_dtype, gpu_dtype
+  ):
+    self_tensor = torch.empty((2, 4), device=et.device(), dtype=dtype)
+    out = torch.empty((2, 4), device=et.device(), dtype=dtype)
+    buf = torch.empty(0, device=et.device(), dtype=dtype)
+
+    with self.subTest("forward"):
+      with et.assert_raises_message(
+          NotImplementedError,
+          tpu=f"""log_sigmoid_forward(): not implemented for {tpu_dtype}""",
+          gpu=f""""log_sigmoid_forward_cuda" not implemented for '{gpu_dtype}'""",
+      ):
+        torch.ops.aten.log_sigmoid_forward(self_tensor)
+
+    with self.subTest("forward_out"):
+      with et.assert_raises_message(
+          NotImplementedError,
+          tpu=f"""log_sigmoid_forward(): not implemented for {tpu_dtype}""",
+          gpu=f""""log_sigmoid_forward_cuda" not implemented for '{gpu_dtype}'""",
+      ):
+        torch.ops.aten.log_sigmoid_forward.output(
+            self_tensor, output=out, buffer=buf
+        )
+
+    with self.subTest("backward"):
+      with et.assert_raises_message(
+          NotImplementedError,
+          tpu=f"""log_sigmoid_backward(): not implemented for {tpu_dtype}""",
+          gpu=f""""log_sigmoid_backward_cuda" not implemented for '{gpu_dtype}'""",
+      ):
+        torch.ops.aten.log_sigmoid_backward(self_tensor, self_tensor, buf)
+
+    with self.subTest("backward_grad_input"):
+      with et.assert_raises_message(
+          NotImplementedError,
+          tpu=f"""log_sigmoid_backward(): not implemented for {tpu_dtype}""",
+          gpu=f""""log_sigmoid_backward_cuda" not implemented for '{gpu_dtype}'""",
+      ):
+        torch.ops.aten.log_sigmoid_backward.grad_input(
+            self_tensor, self_tensor, buf, grad_input=out
+        )
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="grad_output_f32_self_bf16",
+          grad_output_dtype=torch.float32,
+          self_dtype=torch.bfloat16,
+          tpu_msg="""log_sigmoid_backward(): expected grad_output and self to have the same dtype, got grad_output=float32 and self=bfloat16""",
+          gpu_msg="""Found dtype Float but expected BFloat16""",
+      ),
+      dict(
+          testcase_name="grad_output_f64_self_f32",
+          grad_output_dtype=torch.float64,
+          self_dtype=torch.float32,
+          tpu_msg="""log_sigmoid_backward(): expected grad_output and self to have the same dtype, got grad_output=float64 and self=float32""",
+          gpu_msg="""Found dtype Double but expected Float""",
+      ),
+  )
+  def test_log_sigmoid_backward_mismatched_dtypes(
+      self, grad_output_dtype, self_dtype, tpu_msg, gpu_msg
+  ):
+    grad_output = torch.ones(4, device=et.device(), dtype=grad_output_dtype)
+    self_tensor = torch.ones(4, device=et.device(), dtype=self_dtype)
+    buf = torch.empty(0, device=et.device(), dtype=self_dtype)
+
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu=tpu_msg,
+        gpu=gpu_msg,
+    ):
+      torch.ops.aten.log_sigmoid_backward(grad_output, self_tensor, buf)
+
+  def test_log_sigmoid_backward_grad_input_mismatched_dtype(self):
+    grad_output = torch.ones(4, device=et.device(), dtype=torch.float32)
+    self_tensor = torch.ones(4, device=et.device(), dtype=torch.float32)
+    buf = torch.empty(0, device=et.device(), dtype=torch.float32)
+    grad_input = torch.empty(4, device=et.device(), dtype=torch.bfloat16)
+
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""log_sigmoid_backward(): expected the output dtype to be float32, got bfloat16""",
+        gpu="""Found dtype BFloat16 but expected Float""",
+    ):
+      torch.ops.aten.log_sigmoid_backward.grad_input(
+          grad_output, self_tensor, buf, grad_input=grad_input
+      )
+
   def test_scaled_mm_non_2d_self(self):
     """Tests that scaled_mm fails if self is not 2D."""
     device = et.device()

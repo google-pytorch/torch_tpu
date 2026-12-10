@@ -551,17 +551,19 @@ class GraphTest(seed_test_utils.RepeatableTest):
     utils.assert_close(out_resized.cpu(), torch.full((2,), 6.0))
 
   def test_two_output_op_out_variant_during_capture(self):
-    x = torch.tensor([0.5, -0.5], device=self.device)
-    out = torch.empty_like(x)
-    buf = torch.empty_like(x)
+    x = torch.tensor([0.5, -0.5, 2.0], device=self.device)
+    values = torch.empty_like(x)
+    indices = torch.empty(x.shape, dtype=torch.int64, device=self.device)
     g = torch.accelerator.Graph()
     with self.stream, g:
-      torch.ops.aten.log_sigmoid_forward(x, output=out, buffer=buf)
-    x.copy_(torch.tensor([1.0, -1.0], device=self.device))
+      torch.sort(x, out=(values, indices))
+    x.copy_(torch.tensor([1.0, -2.0, 0.25], device=self.device))
     g.replay()
-    utils.assert_close(
-        out.cpu(), torch.nn.functional.logsigmoid(torch.tensor([1.0, -1.0]))
+    expected_values, expected_indices = torch.sort(
+        torch.tensor([1.0, -2.0, 0.25])
     )
+    utils.assert_close(values.cpu(), expected_values, rtol=0, atol=0)
+    utils.assert_close(indices.cpu(), expected_indices, rtol=0, atol=0)
 
   def test_shrink_and_same_size_resize_during_capture(self):
     x = torch.tensor([1.0, 2.0, 3.0, 4.0], device=self.device)

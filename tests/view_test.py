@@ -1088,14 +1088,16 @@ class ResizeTest(LayoutTest):
     )
 
     self._assert_same_layout(out_cpu, out_tpu)
-    # CPU's log_sigmoid_forward_out_cpu explicitly restrides `buffer` to
-    # MemoryFormat::Contiguous, whereas CUDA's log_sigmoid_forward_out_cuda
-    # ignores `buffer` entirely, so keeping `buf_tpu`'s view layout intact via
-    # ResizeTensorIfShapeDiffers is acceptable.
+    # CPU's log_sigmoid_forward_out_cpu populates and restrides `buffer` to
+    # MemoryFormat::Contiguous, whereas CUDA's log_sigmoid_forward_out_cuda and
+    # TPU ignore `buffer` entirely, leaving `buf_tpu`'s layout and contents
+    # untouched.
     self.assertEqual(buf_tpu.storage_offset(), 1)
     self.assertEqual(buf_tpu.stride(), (4, 1))
     utils.assert_close(base_tpu.cpu(), base_cpu)
-    utils.assert_close(buf_base_tpu[:, 1:3].cpu(), buf_cpu)
+    utils.assert_close(
+        buf_base_tpu.cpu(), torch.zeros_like(buf_base_cpu), rtol=0, atol=0
+    )
 
 
 class SqueezeTest(LayoutTest):
