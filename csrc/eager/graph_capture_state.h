@@ -50,6 +50,15 @@ void EndActiveGraphCapture();
 // Returns whether a graph capture is currently active in this process.
 [[nodiscard]] bool IsGraphCaptureActive();
 
+// Returns whether synchronous host-side validation checks are allowed (false
+// during FX graph tracing or manual-sync deferral on the calling thread, or
+// while a graph capture is active anywhere in the process).
+[[nodiscard]] bool AllowsHostSyncValidation();
+
+// Returns whether optional host-side debug checks should run
+// (`GetEnableDebugChecks() && AllowsHostSyncValidation()`).
+[[nodiscard]] bool ShouldRunHostDebugChecks();
+
 // Returns the monotonic ID of the active graph capture, or nullopt if no graph
 // capture is active.
 [[nodiscard]] std::optional<uint64_t> GetActiveGraphCaptureId();

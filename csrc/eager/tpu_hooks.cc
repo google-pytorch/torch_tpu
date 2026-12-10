@@ -374,9 +374,15 @@ c10::Stream TpuDeviceGuardImpl::GetDefaultStream(c10::Device d) const {
 void TpuDeviceGuardImpl::Record(void** event, const c10::Stream& stream,
                                 const c10::DeviceIndex device_index,
                                 const c10::EventFlag flag) const {
+  // TODO(cbasile): Record events on streams captured into a graph, so that
+  // graphs can fork work onto other streams and join it back, like CUDA graphs.
+  TT_CHECK_THROW(!IsGraphCaptureActive(), error::kPythonNotImplementedError)
+      << "recording events while capturing a graph is not supported yet";
   TT_ASSIGN_OR_THROW(EventSnapshot snapshot,
                      MaterializeStream(stream.device_index(), stream.id(),
                                        MaterializationReason::kExplicitSync));
+  // The previous snapshot is destroyed only once the new one exists, so that
+  // the event remains valid if recording fails.
   auto* new_snapshot = new EventSnapshot(std::move(snapshot));
   if (*event != nullptr) {
     this->destroyEvent(*event, device_index);
@@ -384,6 +390,13 @@ void TpuDeviceGuardImpl::Record(void** event, const c10::Stream& stream,
   *event = new_snapshot;
 }
 void TpuDeviceGuardImpl::Block(void* event, const c10::Stream& stream) const {
+  // TODO(cbasile): Support cross-stream waits on events recorded during graph
+  // capture, while still invalidating capture on external events like CUDA.
+  if (IsStreamCapturing(stream)) {
+    TT_THROW_IF_ERROR(InvalidateActiveGraphCapture(
+        TT_ERROR(error::kPythonNotImplementedError)
+        << "cross-stream waits in captured graphs are not supported yet"));
+  }
   EventSnapshot* snapshot = reinterpret_cast<EventSnapshot*>(event);
   c10::DeviceIndex device_index = stream.device_index();
   c10::StreamId stream_id = stream.id();
@@ -391,11 +404,25 @@ void TpuDeviceGuardImpl::Block(void* event, const c10::Stream& stream) const {
 }
 
 bool TpuDeviceGuardImpl::QueryEvent(void* event) const {
+  // Like CUDA, which does not permit potentially synchronizing calls during
+  // graph capture.
+  if (IsGraphCaptureActive()) {
+    TT_THROW_IF_ERROR(InvalidateActiveGraphCapture(
+        TT_ERROR(error::kFailedPrecondition)
+        << "cannot query events while capturing a graph"));
+  }
   EventSnapshot* snapshot = reinterpret_cast<EventSnapshot*>(event);
   TT_ASSIGN_OR_THROW(bool ready, snapshot->Query());
   return ready;
 }
 bool TpuDeviceGuardImpl::QueryStream(const c10::Stream& stream) const {
+  // Like CUDA, which does not permit potentially synchronizing calls during
+  // graph capture.
+  if (IsGraphCaptureActive()) {
+    TT_THROW_IF_ERROR(InvalidateActiveGraphCapture(
+        TT_ERROR(error::kFailedPrecondition)
+        << "cannot query streams while capturing a graph"));
+  }
   const QueryStreamResult query_result =
       QueryStreamImpl(stream.device_index(), stream.id());
   if (query_result == QueryStreamResult::kNeedsMaterialize) {
@@ -438,6 +465,12 @@ void TpuDeviceGuardImpl::destroyEvent(
 }
 
 void TpuDeviceGuardImpl::SynchronizeEvent(void* event) const {
+  // Like CUDA, which does not permit synchronizing calls during graph capture.
+  if (IsGraphCaptureActive()) {
+    TT_THROW_IF_ERROR(InvalidateActiveGraphCapture(
+        TT_ERROR(error::kFailedPrecondition)
+        << "cannot synchronize events while capturing a graph"));
+  }
   EventSnapshot* snapshot = reinterpret_cast<EventSnapshot*>(event);
   TT_THROW_IF_ERROR(snapshot->Synchronize());
 }

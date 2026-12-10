@@ -8729,6 +8729,24 @@ class ConvertIndicesTpuErrorTest(et.TpuOnlyErrorTestBase):
       )
 
 
+def _run_in_other_thread(fn):
+  """Runs `fn` on a worker thread and re-raises any exception it produces."""
+  other_error = []
+
+  def worker():
+    try:
+      fn()
+    except BaseException as exc:  # pylint: disable=broad-exception-caught
+      # Propagate any worker-thread failure back to the test thread.
+      other_error.append(exc)
+
+  t = threading.Thread(target=worker)
+  t.start()
+  t.join()
+  if other_error:
+    raise other_error[0]
+
+
 @absltest.skipIf(
     utils.get_torch_version() < (2, 12),
     "torch.accelerator.Graph requires PyTorch >= 2.12.",
@@ -8986,11 +9004,12 @@ class TpuGraphErrorsTest(et.TpuOnlyErrorTestBase):
     device = self._device()
     stream = torch.Stream(device=device)
     x = torch.tensor([1.0, 2.0], device=device)
-
     scalar = torch.tensor(1.0, device=device)
     mask = torch.tensor([True, False], device=device)
-    recorded_event = torch.Event(device=device)
-    recorded_event.record(stream)
+    event = torch.Event(device=device, enable_timing=True)
+    event.record()
+    event2 = torch.Event(device=device, enable_timing=True)
+    event2.record()
 
     other_graph = torch.accelerator.Graph()
     with stream, other_graph:
@@ -9006,17 +9025,6 @@ class TpuGraphErrorsTest(et.TpuOnlyErrorTestBase):
     cases = (
         (
             torch.accelerator.synchronize,
-            (
-                "cannot materialize tensors or synchronize streams while"
-                " capturing a graph"
-            ),
-            (
-                "cannot materialize tensors or synchronize streams while"
-                " capturing a graph"
-            ),
-        ),
-        (
-            lambda: recorded_event.record(stream),
             (
                 "cannot materialize tensors or synchronize streams while"
                 " capturing a graph"
@@ -9069,6 +9077,31 @@ class TpuGraphErrorsTest(et.TpuOnlyErrorTestBase):
             "cannot replay a graph while capturing a graph",
             "cannot replay a graph while capturing a graph",
         ),
+        (
+            event.query,
+            "cannot query events while capturing a graph",
+            "cannot query events while capturing a graph",
+        ),
+        (
+            lambda: _run_in_other_thread(event.query),
+            "cannot query events while capturing a graph",
+            "cannot query events while capturing a graph",
+        ),
+        (
+            lambda: event.elapsed_time(event2),
+            "cannot query events while capturing a graph",
+            "cannot query events while capturing a graph",
+        ),
+        (
+            stream.query,
+            "cannot query streams while capturing a graph",
+            "cannot query streams while capturing a graph",
+        ),
+        (
+            event.synchronize,
+            "cannot synchronize events while capturing a graph",
+            "cannot synchronize events while capturing a graph",
+        ),
     )
 
     for call, call_msg, cause_msg in cases:
@@ -9087,8 +9120,22 @@ class TpuGraphErrorsTest(et.TpuOnlyErrorTestBase):
           finally:
             g.reset()
 
-    # Re-recording an existing event during capture must not free its snapshot.
-    recorded_event.synchronize()
+    g_wait = torch.accelerator.Graph()
+    with stream:
+      g_wait.capture_begin()
+      try:
+        with et.assert_raises_message(
+            NotImplementedError,
+            tpu="""cross-stream waits in captured graphs are not supported yet""",
+        ):
+          stream.wait_event(event)
+        with et.assert_raises_message(
+            RuntimeError,
+            tpu="""graph capture failed because of an earlier error during capture: cross-stream waits in captured graphs are not supported yet""",
+        ):
+          g_wait.capture_end()
+      finally:
+        g_wait.reset()
 
   @et.why_tpu_only("CUDA does not implement torch.accelerator.Graph.")
   def test_non_invalidating_and_cow_errors_during_capture(self):
@@ -9104,23 +9151,11 @@ class TpuGraphErrorsTest(et.TpuOnlyErrorTestBase):
     state_before = generator.get_state()
     local_state_before = local_generator.get_state()
 
-    def run_in_other_thread(fn):
-      other_error = []
-
-      def worker():
-        try:
-          fn()
-        except RuntimeError as exc:
-          other_error.append(exc)
-
-      t = threading.Thread(target=worker)
-      t.start()
-      t.join()
-      if other_error:
-        raise other_error[0]
-
+    probs = torch.full((2,), 0.5, device=device)
     cow_base = torch.tensor([1.0, 2.0], device=device)
     lazy = torch._lazy_clone(cow_base)
+    recorded_event = torch.Event(device=device)
+    recorded_event.record(stream)
 
     dynamic_x = torch.ones(4, device=device)
     dynamism.mark_dynamic(dynamic_x, 0, 2, 8)
@@ -9138,6 +9173,24 @@ class TpuGraphErrorsTest(et.TpuOnlyErrorTestBase):
           tpu="""fill_(): cannot write to a copy-on-write tensor storage while capturing a graph""",
       ):
         lazy.fill_(3.0)
+
+      with et.assert_raises_message(
+          NotImplementedError,
+          tpu="""recording events while capturing a graph is not supported yet""",
+      ):
+        recorded_event.record(stream)
+
+      with et.assert_raises_message(
+          NotImplementedError,
+          tpu="""recording events while capturing a graph is not supported yet""",
+      ):
+        stream.wait_stream(other_stream)
+
+      with et.assert_raises_message(
+          NotImplementedError,
+          tpu="""recording events while capturing a graph is not supported yet""",
+      ):
+        other_stream.wait_stream(stream)
 
       with et.assert_raises_message(
           RuntimeError,
@@ -9198,13 +9251,25 @@ class TpuGraphErrorsTest(et.TpuOnlyErrorTestBase):
           RuntimeError,
           tpu="""to_copy(): copying a TPU tensor to a CPU tensor while capturing a graph is not supported""",
       ):
-        run_in_other_thread(x.cpu)
+        _run_in_other_thread(x.cpu)
 
       with et.assert_raises_message(
           NotImplementedError,
           tpu="""uniform_(): random number generation while capturing a graph is not supported yet""",
       ):
         x.uniform_()
+
+      with et.assert_raises_message(
+          NotImplementedError,
+          tpu="""normal(): random number generation while capturing a graph is not supported yet""",
+      ):
+        _ = torch.normal(x, x)
+
+      with et.assert_raises_message(
+          NotImplementedError,
+          tpu="""bernoulli(): random number generation while capturing a graph is not supported yet""",
+      ):
+        _ = torch.bernoulli(probs)
 
       with et.assert_raises_message(
           NotImplementedError,
@@ -9283,6 +9348,9 @@ class TpuGraphErrorsTest(et.TpuOnlyErrorTestBase):
         torch.equal(local_generator.get_state(), local_state_before)
     )
 
+    # Re-recording an existing event during capture must not free its snapshot.
+    recorded_event.synchronize()
+
     tt_testing.reset_default_device_generators()
     try:
       g_gen = torch.accelerator.Graph()
@@ -9351,6 +9419,30 @@ class TpuGraphErrorsTest(et.TpuOnlyErrorTestBase):
     read_only_input.fill_(5.0)
     self.assertEqual(cloned_input.cpu().tolist(), [1.0, 2.0])
     del cloned_input
+
+  @et.why_tpu_only("CUDA does not implement torch.accelerator.Graph.")
+  def test_tpu_stream_query_errors(self):
+    device = self._device()
+    tpu_stream = torch.tpu.Stream(device=device)
+    g = torch.accelerator.Graph()
+    with tpu_stream:
+      g.capture_begin()
+      ended = False
+      try:
+        with et.assert_raises_message(
+            RuntimeError,
+            tpu="""cannot query streams while capturing a graph""",
+        ):
+          tpu_stream.query()
+        with et.assert_raises_message(
+            RuntimeError,
+            tpu="""graph capture failed because of an earlier error during capture: cannot query streams while capturing a graph""",
+        ):
+          g.capture_end()
+        ended = True
+      finally:
+        if not ended:
+          g.reset()
 
 
 class TpuProfilerConfigErrorsTest(et.TpuOnlyErrorTestBase):

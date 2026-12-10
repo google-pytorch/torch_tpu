@@ -31,6 +31,7 @@
 #include "csrc/common/error_utils.h"
 #include "csrc/common/status_builder.h"
 #include "csrc/eager/current_stream.h"
+#include "csrc/eager/eager_mode.h"
 
 namespace torch_tpu {
 namespace {
@@ -175,6 +176,16 @@ std::optional<DeviceStreamId> GetActiveGraphCaptureStream() {
 
 bool IsGraphCaptureActive() {
   return GetActiveGraphCaptureStream().has_value();
+}
+
+bool AllowsHostSyncValidation() {
+  const EagerMode mode = GetEagerMode();
+  return mode != EagerMode::kInternalCompileFxGraph &&
+         mode != EagerMode::kInternalDeferAll && !IsGraphCaptureActive();
+}
+
+bool ShouldRunHostDebugChecks() {
+  return GetEnableDebugChecks() && AllowsHostSyncValidation();
 }
 
 std::optional<uint64_t> GetActiveGraphCaptureId() {

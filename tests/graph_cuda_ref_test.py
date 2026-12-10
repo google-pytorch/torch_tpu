@@ -21,9 +21,10 @@ messages only for errors raised by PyTorch.
 
 graph_test.py and tpu_errors_test.py cover TPU-specific features and intentional
 divergences from CUDA:
-* Rejecting operations on other streams, untyped storage allocation,
-  pre-existing storage growth, copy-on-write storages, pinned CPU/TPU copies,
-  and RNG ops during capture (until follow-up changes add capture support).
+* Rejecting event recording, operations on other streams, untyped storage
+  allocation, pre-existing storage growth, copy-on-write storages, pinned
+  CPU/TPU copies, and RNG ops during capture (until follow-up changes add
+  capture support).
 * Skipping `_assert_async` during capture and `repeat_interleave`
   `output_size` / non-negative `repeats` checks on replay.
 * Rejecting `uint8` `bincount` without invalidating capture (CUDA invalidates
@@ -638,9 +639,20 @@ class GraphCudaRefTest(
           "synchronize_other_stream",
           lambda self, other_stream, **_: other_stream.synchronize(),
       ),
+      ("query_capture_stream", lambda self, **_: self.stream.query()),
+      (
+          "query_other_stream",
+          lambda self, other_stream, **_: other_stream.query(),
+      ),
+      ("query_event", lambda self, event, **_: event.query()),
+      ("synchronize_event", lambda self, event, **_: event.synchronize()),
+      ("wait_on_event", lambda self, event, **_: self.stream.wait_event(event)),
       ("item", lambda self, x, **_: x.sum().item()),
       ("replay", lambda self, other_graph, **_: other_graph.replay()),
       # The shapes of these outputs depend on the values of tensors.
+      ("nonzero", lambda self, x, **_: x.nonzero()),
+      ("boolean_mask_indexing", lambda self, x, **_: x[x > 1.0]),
+      ("unique", lambda self, x, **_: x.unique()),
       ("unique_dim", lambda self, x, **_: x.unsqueeze(0).unique(dim=0)),
       (
           "repeat_interleave",
@@ -662,6 +674,8 @@ class GraphCudaRefTest(
     x_grad = torch.tensor([1.0, 2.0], device=self.device, requires_grad=True)
     repeats = torch.tensor([1, 2], device=self.device)
     one_repeat = torch.tensor([2], device=self.device)
+    event = torch.Event(device=self.device)
+    event.record()
     other_stream = torch.Stream(device=self.device)
     other_graph = self._new_graph()
     with self._capture(other_graph):
@@ -681,6 +695,7 @@ class GraphCudaRefTest(
                 x_grad=x_grad,
                 repeats=repeats,
                 one_repeat=one_repeat,
+                event=event,
                 other_stream=other_stream,
                 other_graph=other_graph,
             )

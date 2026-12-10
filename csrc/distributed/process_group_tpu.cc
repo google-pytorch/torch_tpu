@@ -105,6 +105,7 @@
 #include "csrc/eager/device_buffer.h"
 #include "csrc/eager/eager_mode.h"
 #include "csrc/eager/events_queue.h"
+#include "csrc/eager/graph_capture_state.h"
 #include "csrc/eager/materialize.h"
 #include "csrc/eager/op_dispatcher.h"
 #include "csrc/eager/structured_log_buffer.h"
@@ -236,7 +237,9 @@ class TpuWork : public c10d::Work {
   explicit TpuWork(std::vector<at::Tensor> result_tensors, int rank = -1,
                    c10d::OpType op_type = c10d::OpType::UNKNOWN,
                    c10::intrusive_ptr<c10::ivalue::Future> future = nullptr)
-      : Work(rank, op_type), results_(std::move(result_tensors)) {
+      : Work(rank, op_type),
+        results_(std::move(result_tensors)),
+        has_external_future_(future != nullptr) {
     results_future_ = c10::make_intrusive<c10::ivalue::Future>(
         c10::ListType::create(c10::TensorType::get()));
     if (future) {
@@ -337,6 +340,12 @@ class TpuWork : public c10d::Work {
       const DeviceStreamId current = GetCurrentDeviceStreamId();
       if (current.device_index != issuing_stream_->device_index ||
           current.stream_id != issuing_stream_->stream_id) {
+        if (IsStreamCapturing(current.device_index, current.stream_id)) {
+          TT_THROW_IF_ERROR(InvalidateActiveGraphCapture(
+              TT_ERROR(error::kFailedPrecondition)
+              << "cannot synchronize a stream with work from another stream "
+                 "while capturing a graph on the stream"));
+        }
         TT_ASSIGN_OR_THROW(xla::Future<void> completion, Completion());
         EventSnapshot snapshot(issuing_stream_->device_index,
                                issuing_stream_->stream_id);
@@ -349,11 +358,17 @@ class TpuWork : public c10d::Work {
 
   bool WaitImpl(std::chrono::milliseconds timeout) {
     if (!issuing_stream_.has_value()) {
+      if (has_external_future_ && IsGraphCaptureActive()) {
+        TT_THROW_IF_ERROR(InvalidateGraphCaptureOnMaterialize());
+      }
       results_future_->waitAndThrow();
       return true;
     }
     SynchronizeImpl();
     if (timeout > kNoTimeout) {
+      if (IsGraphCaptureActive()) {
+        TT_THROW_IF_ERROR(InvalidateGraphCaptureOnMaterialize());
+      }
       TT_ASSIGN_OR_THROW(const xla::Future<void> completion, Completion());
       TT_CHECK_THROW(AwaitFutureWithTimeout(completion, timeout),
                      error::kDeadlineExceeded)
@@ -363,6 +378,9 @@ class TpuWork : public c10d::Work {
       return true;
     }
     if (opType_ == c10d::OpType::BARRIER) {
+      if (IsGraphCaptureActive()) {
+        TT_THROW_IF_ERROR(InvalidateGraphCaptureOnMaterialize());
+      }
       TT_ASSIGN_OR_THROW(const xla::Future<void> completion, Completion());
       TT_THROW_IF_ERROR(completion.Await());
       return true;
@@ -424,6 +442,8 @@ class TpuWork : public c10d::Work {
   }
 
   std::vector<at::Tensor> results_;
+  // True when `results_future_` wraps an async external future (e.g. P2P).
+  const bool has_external_future_ = false;
   // Null for a collective Work until getFuture() is called.
   c10::intrusive_ptr<c10::ivalue::Future> results_future_;
   // Set for a collective Work; unset for P2P and completed-at-once Works.

@@ -102,7 +102,7 @@ csrc/common/tier2_compilation_cache.cc: {total: 3, infeasible: 3}
 csrc/common/tpu_hardware.cc: {total: 1, infeasible: 1}
 csrc/common/unbounded_dynamic_kernel_registry.cc: {total: 3, infeasible: 3}
 csrc/common/version.cc: {total: 2, infeasible: 0}
-csrc/distributed/process_group_tpu.cc: {total: 103, infeasible: 46}
+csrc/distributed/process_group_tpu.cc: {total: 104, infeasible: 46}
 csrc/distributed/slicebuilder/discovery.cc: {total: 4, infeasible: 0}
 csrc/distributed/utils.cc: {total: 3, infeasible: 0}
 csrc/distributed/window_tpu.cc: {total: 13, infeasible: 1}
@@ -121,7 +121,7 @@ csrc/eager/op_dispatcher.h: {total: 1, infeasible: 0}
 csrc/eager/tensor_to_buffer.cc: {total: 14, infeasible: 8}
 csrc/eager/tpu_aten_kernels.cc: {total: 3, infeasible: 0}
 csrc/eager/tpu_graph.cc: {total: 25, infeasible: 4}
-csrc/eager/tpu_hooks.cc: {total: 5, infeasible: 3}
+csrc/eager/tpu_hooks.cc: {total: 10, infeasible: 3}
 csrc/eager/traversal.cc: {total: 13, infeasible: 11}
 csrc/experimental/batch_transfer/batch_transfer.cc: {total: 19, infeasible: 2}
 csrc/experimental/precompiled_kernels/kernel_utils.cc: {total: 2, infeasible: 2}

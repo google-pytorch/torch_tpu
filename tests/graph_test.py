@@ -791,6 +791,66 @@ class GraphTest(seed_test_utils.RepeatableTest):
     graph.replay()
     self.assertEqual(tuple(out_sized.shape), (3,))
 
+  def test_recording_event_during_capture_raises(self):
+    x = torch.tensor([1.0, 2.0], device="tpu")
+    other_stream = torch.Stream(device=self.device)
+    pre_event = torch.Event(device="tpu")
+    pre_event.record(other_stream)
+    g = torch.accelerator.Graph()
+    with self.stream, g:
+      # Recording events during capture is not supported yet and raises
+      # without invalidating the capture.
+      with self.assertRaises(NotImplementedError):  # ASSERT_RAISES_OK=state
+        torch.Event(device="tpu").record()
+      # Making a non-capturing stream wait on an event must not invalidate
+      # capture (the wait check is per stream).
+      other_stream.wait_event(pre_event)
+      y = x + 1.0
+    g.replay()
+    utils.assert_close(y.cpu(), torch.tensor([2.0, 3.0]))
+
+  def test_debug_check_ops_during_capture(self):
+    vals = torch.tensor([1.0, 2.0, 3.0, 4.0], device="tpu")
+    idx = torch.tensor([0, 2, 1], device="tpu", dtype=torch.int64)
+    dst = torch.zeros(4, device="tpu")
+    mask = torch.tensor([True, False, True, False], device="tpu")
+    src = torch.tensor([9.0, 8.0], device="tpu")
+
+    g = torch.accelerator.Graph()
+    with execution_mode.set_eager_mode(
+        execution_mode.EagerMode.DEFER_NEVER_AND_LAUNCH_BLOCKING
+    ):
+      with self.stream, g:
+        taken = torch.take(vals, idx)
+        hist = torch.histc(vals, bins=4, min=0.0, max=0.0)
+        dst.masked_scatter_(mask, src)
+
+    g.replay()
+    utils.assert_close(taken.cpu(), torch.tensor([1.0, 3.0, 2.0]))
+    utils.assert_close(hist.cpu(), torch.tensor([1.0, 1.0, 1.0, 1.0]))
+    utils.assert_close(dst.cpu(), torch.tensor([9.0, 0.0, 8.0, 0.0]))
+
+  def test_tpu_stream_query_outside_capture(self):
+    s = torch.tpu.Stream(device=self.device)
+    self.assertTrue(s.query())
+
+  def test_assert_async_false_at_replay_and_mismatched_equal(self):
+    x = torch.ones(2, device="tpu")
+    a = torch.ones(2, device="tpu")
+    b = torch.ones(3, device="tpu")
+    g = torch.accelerator.Graph()
+    with self.stream, g:
+      torch._assert_async((x > 0).all())
+      y = x + 3.0
+      # Shape-mismatched torch.equal returns False without materializing.
+      self.assertFalse(torch.equal(a, b))
+
+    # Flipping x to negative would fail an eager assertion, but replays skip
+    # async assertions cleanly.
+    x.fill_(-1.0)
+    g.replay()
+    utils.assert_close(y.cpu(), torch.full((2,), 2.0))
+
 
 if __name__ == "__main__":
   absltest.main()

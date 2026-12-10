@@ -1517,6 +1517,7 @@ torch_tpu_cc_library(
     hdrs = ["graph_capture_state.h"],
     deps = [
         ":current_stream",
+        ":eager_mode",
         "//csrc/common:error_utils",
         "//csrc/common:status_builder",
         "@com_google_absl//absl/base:core_headers",
@@ -1536,6 +1537,7 @@ torch_tpu_cc_test(
     requires_libtpu = True,
     deps = [
         ":current_stream",
+        ":eager_mode",
         ":events_queue",
         ":graph_capture_state",
         "//csrc/common:error_utils",

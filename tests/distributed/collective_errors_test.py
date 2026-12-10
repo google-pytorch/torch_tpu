@@ -1620,6 +1620,94 @@ class CollectiveErrorsTest(
   def test_all_to_all_collective_errors(self):
     run_all_to_all_collective_errors()
 
+  @absltest.skipIf(
+      utils.get_torch_version() < (2, 12),
+      "torch.accelerator.Graph requires PyTorch >= 2.12.",
+  )
+  def test_async_work_wait_during_graph_capture(self):
+    stream_a = torch.tpu.Stream()
+    stream_b = torch.tpu.Stream()
+    with torch.tpu.stream(stream_a):
+      t = torch.ones((4,), dtype=torch.float32, device="tpu")
+      work = dist.all_reduce(t, op=dist.ReduceOp.SUM, async_op=True)
+
+    # Synchronizing the capturing stream with a collective issued on another
+    # stream invalidates the capture.
+    for call_name, work_call, expected_msg in (
+        (
+            "wait",
+            work.wait,
+            (
+                "wait(): cannot synchronize a stream with work from another"
+                " stream while capturing a graph on the stream"
+            ),
+        ),
+        (
+            "synchronize",
+            work.synchronize,
+            (
+                "synchronize(): cannot synchronize a stream with work from"
+                " another stream while capturing a graph on the stream"
+            ),
+        ),
+    ):
+      with self.subTest(call=call_name):
+        g = torch.accelerator.Graph()
+        with torch.tpu.stream(stream_b):
+          g.capture_begin()
+          try:
+            with et.assert_raises_message(RuntimeError, tpu=expected_msg):
+              work_call()
+            with et.assert_raises_message(
+                RuntimeError,
+                tpu="""graph capture failed because of an earlier error during capture: cannot synchronize a stream with work from another stream while capturing a graph on the stream""",
+            ):
+              g.capture_end()
+          finally:
+            g.reset()
+
+    # Host-blocking synchronizations (`work.wait(timeout=...)`,
+    # `barrier_work.wait()`, and P2P `isend`/`irecv` `work.wait()`) also
+    # invalidate capture.
+    rank = dist.get_rank()
+    world_size = dist.get_world_size()
+    p2p_send_buf = torch.ones((4,), dtype=torch.float32, device="tpu")
+    p2p_recv_buf = torch.zeros((4,), dtype=torch.float32, device="tpu")
+    if rank % 2 == 0:
+      p2p_work = dist.isend(p2p_send_buf, dst=(rank + 1) % world_size, tag=0)
+    else:
+      p2p_work = dist.irecv(p2p_recv_buf, src=(rank - 1) % world_size, tag=0)
+
+    with torch.tpu.stream(stream_a):
+      barrier_work = dist.barrier(async_op=True)
+      for call_name, blocking_call in (
+          (
+              "wait_timeout",
+              lambda: work.wait(timeout=datetime.timedelta(seconds=1)),
+          ),
+          ("barrier_wait", barrier_work.wait),
+          ("p2p_wait", p2p_work.wait),
+      ):
+        with self.subTest(call=call_name):
+          g_blocking = torch.accelerator.Graph()
+          g_blocking.capture_begin()
+          try:
+            with et.assert_raises_message(
+                RuntimeError,
+                tpu="""wait(): cannot materialize tensors or synchronize streams while capturing a graph""",
+            ):
+              blocking_call()
+            with et.assert_raises_message(
+                RuntimeError,
+                tpu="""graph capture failed because of an earlier error during capture: cannot materialize tensors or synchronize streams while capturing a graph""",
+            ):
+              g_blocking.capture_end()
+          finally:
+            g_blocking.reset()
+
+    p2p_work.wait()
+    stream_a.synchronize()
+
   @unittest.skipIf(
       not hasattr(dist, "_supports_window"),
       "PyTorch distributed window API is not available.",

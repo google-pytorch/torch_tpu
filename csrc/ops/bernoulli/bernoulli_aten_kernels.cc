@@ -40,7 +40,7 @@
 #include "csrc/common/utils.h"
 #include "csrc/common/warnings.h"
 #include "csrc/eager/device_buffer.h"
-#include "csrc/eager/eager_mode.h"
+#include "csrc/eager/graph_capture_state.h"
 #include "csrc/eager/op_dispatcher.h"
 #include "csrc/eager/tensor_to_buffer.h"
 #include "csrc/ops/all_any/all_any.h"
@@ -156,10 +156,9 @@ absl::Status ValidateProbabilitiesRange(const at::Tensor& p) {
     return absl::OkStatus();
   }
   // Skip synchronous device-to-host transfer during compilation/tracing or
-  // manual-sync deferral.
-  const EagerMode mode = GetEagerMode();
-  if (mode == EagerMode::kInternalCompileFxGraph ||
-      mode == EagerMode::kInternalDeferAll) {
+  // manual-sync deferral on the calling thread, or while a graph capture is
+  // active in the process.
+  if (!AllowsHostSyncValidation()) {
     return absl::OkStatus();
   }
   // Look at the base buffer: the buffer of a view is a deferred node that is

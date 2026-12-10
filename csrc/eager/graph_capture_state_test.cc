@@ -26,6 +26,7 @@
 #include "absl/status/status_matchers.h"
 #include "csrc/common/error_utils.h"
 #include "csrc/eager/current_stream.h"
+#include "csrc/eager/eager_mode.h"
 #include "csrc/eager/events_queue.h"
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
@@ -198,6 +199,45 @@ TEST(GraphCaptureStateTest, ValidatesTheCaptureStream) {
       other_device_status,
       StatusIs(error::kPythonNotImplementedError,
                HasSubstr("but an operation ran on device 1, stream 3")));
+}
+
+TEST(GraphCaptureStateTest, AllowsHostSyncValidationAndDebugChecks) {
+  const EagerMode prev_mode = GetEagerMode();
+  const absl::Cleanup restore_mode = [prev_mode] { SetEagerMode(prev_mode); };
+
+  SetEagerMode(EagerMode::kDeferAndFuse);
+  EXPECT_TRUE(AllowsHostSyncValidation());
+  EXPECT_EQ(ShouldRunHostDebugChecks(), GetEnableDebugChecks());
+
+  SetEagerMode(EagerMode::kInternalCompileFxGraph);
+  EXPECT_FALSE(AllowsHostSyncValidation());
+  EXPECT_FALSE(ShouldRunHostDebugChecks());
+
+  SetEagerMode(EagerMode::kInternalDeferAll);
+  EXPECT_FALSE(AllowsHostSyncValidation());
+  EXPECT_FALSE(ShouldRunHostDebugChecks());
+
+  SetEagerMode(EagerMode::kDeferNeverAndLaunchBlocking);
+  EXPECT_TRUE(AllowsHostSyncValidation());
+  EXPECT_EQ(ShouldRunHostDebugChecks(), GetEnableDebugChecks());
+
+  const DeviceStreamId stream = NewNonDefaultStream();
+  ASSERT_TRUE(TryBeginActiveGraphCapture(stream).has_value());
+  const absl::Cleanup end_capture = [stream] { EndCapture(stream); };
+
+  EXPECT_FALSE(AllowsHostSyncValidation());
+  EXPECT_FALSE(ShouldRunHostDebugChecks());
+
+  // Capture suppression is process-wide across threads.
+  bool other_thread_allows = true;
+  bool other_thread_debug = true;
+  std::thread other([&other_thread_allows, &other_thread_debug] {
+    other_thread_allows = AllowsHostSyncValidation();
+    other_thread_debug = ShouldRunHostDebugChecks();
+  });
+  other.join();
+  EXPECT_FALSE(other_thread_allows);
+  EXPECT_FALSE(other_thread_debug);
 }
 
 }  // namespace

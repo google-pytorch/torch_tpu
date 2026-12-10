@@ -36,7 +36,7 @@
 #include "csrc/common/utils.h"
 #include "csrc/common/warnings.h"
 #include "csrc/eager/device_buffer.h"
-#include "csrc/eager/eager_mode.h"
+#include "csrc/eager/graph_capture_state.h"
 #include "csrc/eager/op_dispatcher.h"
 #include "csrc/ops/copy_from/copy_common.h"
 #include "csrc/ops/copy_from/tpu_to_cpu.h"
@@ -317,9 +317,9 @@ at::Tensor NarrowBroadcastTrailingDims(const at::Tensor& mask) {
 // entries in `mask` after broadcasting to `self.sizes()`.
 //
 // Counting `True` entries requires a device-to-host sync, so the check only
-// runs when debug checks are enabled (and never during FX graph compilation or
-// deferred tracing), and is skipped whenever `source.numel() >= self.numel()`
-// statically guarantees sufficiency.
+// runs when debug checks are enabled (and never during FX graph compilation,
+// deferred tracing, or an active graph capture), and is skipped whenever
+// `source.numel() >= self.numel()` statically guarantees sufficiency.
 absl::Status ValidateSourceSize(const at::Tensor& self,
                                 const at::Tensor& narrowed_mask,
                                 const at::Tensor& source) {
@@ -330,10 +330,9 @@ absl::Status ValidateSourceSize(const at::Tensor& self,
   }
 
   // Skip synchronous device-to-host transfer during compilation/tracing or
-  // manual-sync deferral.
-  const EagerMode mode = GetEagerMode();
-  if (mode == EagerMode::kInternalCompileFxGraph ||
-      mode == EagerMode::kInternalDeferAll) {
+  // manual-sync deferral on the calling thread, or while a graph capture is
+  // active in the process.
+  if (!AllowsHostSyncValidation()) {
     return absl::OkStatus();
   }
 

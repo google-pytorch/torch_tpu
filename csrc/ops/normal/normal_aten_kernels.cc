@@ -26,6 +26,7 @@
 #include "ATen/core/ATen_fwd.h"
 #include "ATen/core/Generator.h"
 #include "ATen/core/TensorBody.h"
+#include "absl/base/optimization.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/types/span.h"
@@ -38,8 +39,9 @@
 #include "csrc/common/fixed_size_span.h"
 #include "csrc/common/to_string.h"
 #include "csrc/common/utils.h"
+#include "csrc/common/warnings.h"
 #include "csrc/eager/device_buffer.h"
-#include "csrc/eager/eager_mode.h"
+#include "csrc/eager/graph_capture_state.h"
 #include "csrc/eager/op_dispatcher.h"
 #include "csrc/eager/tensor_to_buffer.h"
 #include "csrc/ops/copy_from/copy_common.h"
@@ -260,10 +262,15 @@ absl::Status ValidateNormalStdPreconditions(
   }
 
   // Skip synchronous device-to-host transfer during compilation/tracing or
-  // manual-sync deferral.
-  const EagerMode mode = GetEagerMode();
-  if (mode == EagerMode::kInternalCompileFxGraph ||
-      mode == EagerMode::kInternalDeferAll) {
+  // manual-sync deferral on the calling thread, or while a graph capture is
+  // active in the process.
+  if (!AllowsHostSyncValidation()) {
+    if (ABSL_PREDICT_FALSE(IsGraphCaptureActive())) {
+      TT_WARN_ONCE(
+          WarningCategory::kCorrectness,
+          "skipping std >= 0 validation in torch.normal() while a graph "
+          "capture is active");
+    }
     return absl::OkStatus();
   }
 
