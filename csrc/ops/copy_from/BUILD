@@ -41,6 +41,7 @@ torch_tpu_cc_library(
         "//csrc/common:cache_key",
         "//csrc/common:device_type",
         "//csrc/common:error_utils",
+        "//csrc/common:warnings",
         "//csrc/eager:eager_mode",
         "//csrc/eager:graph_capture_state",
         "//csrc/eager:graph_capture_storage",

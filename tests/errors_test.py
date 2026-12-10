@@ -27739,6 +27739,16 @@ Got a.dtype()=Float8_e4m3fn, scale_a.dtype()=Float, scale_a.size()=[1], scale_a.
     ):
       dst.copy_(src)
 
+  def test_copy_internally_overlapping_dest(self):
+    dst = torch.empty(1, 3, device=et.device()).expand(2, 3)
+    src = torch.ones(2, 3, device=et.device())
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""copy_(): unsupported operation: more than one element of the written-to tensor refers to a single memory location""",
+        gpu="""unsupported operation: more than one element of the written-to tensor refers to a single memory location. Please clone() the tensor before performing the operation.""",
+    ):
+      dst.copy_(src)
+
   @et.gpu_crashes_or_raises(
       "0-Division: embed_dim % num_heads crashes with SIGFPE"
   )

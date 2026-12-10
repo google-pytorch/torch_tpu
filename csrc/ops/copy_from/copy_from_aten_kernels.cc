@@ -25,6 +25,7 @@
 #include "absl/base/optimization.h"
 #include "absl/status/statusor.h"
 #include "c10/core/Device.h"
+#include "c10/core/ScalarType.h"
 #include "c10/core/ScalarTypeToTypeMeta.h"
 #include "c10/core/TensorImpl.h"
 #include "c10/core/TensorOptions.h"
@@ -34,6 +35,7 @@
 #include "csrc/common/cache_key.h"
 #include "csrc/common/device_type.h"
 #include "csrc/common/error_utils.h"
+#include "csrc/common/warnings.h"
 #include "csrc/eager/eager_mode.h"
 #include "csrc/eager/graph_capture_state.h"
 #include "csrc/eager/graph_capture_storage.h"
@@ -192,6 +194,12 @@ at::Tensor CopyTensor(const at::Tensor& src, const at::Tensor& self_dest,
 
   TT_THROW_IF_ERROR(
       ValidateShellDtypeCast(src.scalar_type(), self_dest.scalar_type()));
+  TT_THROW_IF_ERROR(ValidateNoOutOverlap(self_dest, {}));
+  if (src.is_complex() && !self_dest.is_complex() &&
+      self_dest.scalar_type() != at::kBool) {
+    TT_WARN_ONCE(WarningCategory::kCorrectness,
+                 "casting complex values to real discards the imaginary part");
+  }
 
   TT_ASSIGN_OR_THROW(CopyType to_copy_type, GetCopyType(src, self_dest));
   if (ABSL_PREDICT_FALSE(IsGraphCaptureActive())) {
