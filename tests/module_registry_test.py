@@ -2365,6 +2365,23 @@ class ModuleRegistryTest(seed_test_utils.RepeatableTest):
         }),
         module_registry.Modality.AUDIO,
     )
+    # Standalone AudioFlamingo3 encoder is AUDIO, not MULTIMODAL.
+    self.assertEqual(
+        module_registry._determine_modality({
+            "model_type": "audioflamingo3_encoder",
+        }),
+        module_registry.Modality.AUDIO,
+    )
+    # Audio codecs and BigVGAN resolve to AUDIO, not MULTIMODAL or text.
+    for audio_model_type in (
+        "qwen2_5_omni_bigvgan",
+        "neucodec",
+        "wavtokenizer",
+    ):
+      self.assertEqual(
+          module_registry._determine_modality({"model_type": audio_model_type}),
+          module_registry.Modality.AUDIO,
+      )
 
   def test_sanitize_transformers_config_dict(self):
     raw_config = {
