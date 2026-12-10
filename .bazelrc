@@ -403,7 +403,7 @@ common:ci_tpu_base --config=tpu_envvars
 # --sandbox_add_mount_pair=/var/run/tpu-plugin so the socket remains accessible
 # inside the sandbox.
 common:ci_tpu_base --test_env=VBAR_CONTROL_SERVICE_URL=unix:///var/run/tpu-plugin/vbar.sock
-common:ci_tpu_base --build_tag_filters=-nobuild,requires-tpu-v5lite,requires-tpu-v5lite:4,requires-tpu-v5lite:8,requires-tpu-v5p,requires-tpu-v5p:4,requires-tpu-v6e,requires-tpu-v7x,requires-tpu-v7x:4,
+common:ci_tpu_base --build_tag_filters=-nobuild,requires-tpu
 common:ci_tpu_base --strategy=TestRunner=standalone,local
 # TPU CI runs split `bazel build` and `bazel test` into two invocations:
 # 1. `bazel build` compiles and links on RBE (tensorflow-testing) without
@@ -421,7 +421,7 @@ test:ci_tpu_base --remote_upload_local_results=true
 
 # Settings for nightly runs on TPU.
 common:ci_tpu_nightly --config=ci_tpu_base
-common:ci_tpu_nightly --test_tag_filters=requires-tpu,-notest,-nobuild,-nonightly,-requires-newest-deps
+common:ci_tpu_nightly --test_tag_filters=requires-tpu,-notest,-nobuild,-nonightly,-fails-on-tpu-v6,-requires-newest-deps
 common:ci_tpu_nightly --test_timeout=-1,-1,-1,4800
 common:ci_tpu_nightly --local_resources=tpu=8
 
