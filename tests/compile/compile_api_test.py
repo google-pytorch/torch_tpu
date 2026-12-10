@@ -839,6 +839,28 @@ class CompileApiTest(seed_test_utils.RepeatableTest):
     expected = torch.full((dim,), 2.0, dtype=torch.float32)
     utils.assert_close(results[0].cpu(), expected)
 
+  def test_compile_mlir_executes_cached_module_and_rejects_invalid_mlir(self):
+    valid_mod = tpu_torch_compile.parse_mlir_text("""
+      module {
+        func.func @main(%x: tensor<2xf32>) -> tensor<2xf32> {
+          %y = stablehlo.add %x, %x : tensor<2xf32>
+          return %y : tensor<2xf32>
+        }
+      }
+    """)
+    executable = tpu_torch_compile.compile_mlir(valid_mod)
+    (out,) = tpu_torch_compile.execute(
+        executable,
+        [torch.tensor([1.5, -2.0], dtype=torch.float32, device=self.device)],
+    )
+    utils.assert_close(out.cpu(), torch.tensor([3.0, -4.0]))
+
+    invalid_mod = tpu_torch_compile.parse_mlir_text('module {}')
+    with self.assertRaisesRegex(  # ASSERT_RAISES_OK=verifying PyCompileMlir error path
+        RuntimeError, r'failed to compile MLIR module'
+    ):
+      tpu_torch_compile.compile_mlir(invalid_mod)
+
   def test_get_or_compile_pad_module(self):
     tensor_info = [([1, 4], torch.int64)]
     bounds_list = [([1], [8])]

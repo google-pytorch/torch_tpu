@@ -169,6 +169,10 @@ class DeviceGeneratorImplBase : public c10::GeneratorImpl {
   // Returns the active TPU RNG state tensor {seed, offset}.
   virtual at::Tensor DeviceStateTensor() const = 0;
 
+  // Returns true if this generator is an export-mode generator used during
+  // graph tracing.
+  virtual bool is_export_mode() const { return false; }
+
   static c10::DeviceType device_type();
 
   // Validates the shape, dtype, and device of the RNG state tensor.
@@ -273,6 +277,8 @@ class ExportModeDeviceGeneratorImpl : public DeviceGeneratorImplBase {
 
   at::Tensor DeviceStateTensor() const override;
 
+  bool is_export_mode() const override { return true; }
+
   // Export mode does not support eager read accessors.
   // Implemented to raise a RuntimeError.
   uint64_t get_offset() const override;
@@ -321,6 +327,14 @@ absl::StatusOr<at::Generator> MakeExportModePlaceholderGenerator(
 // the eager default generator.
 absl::StatusOr<at::Generator* absl_nonnull> GetDefaultDeviceGenerator(
     c10::DeviceIndex idx = -1);
+
+// Resolves the TPU generator implementation for an RNG op. If `generator` is
+// provided and defined, validates that it is a TPU generator and rejects
+// non-export generators during `EagerMode::kInternalCompileFxGraph` graph
+// tracing so external generator state is not mutated during tracing.
+// Otherwise returns the active default TPU generator.
+absl::StatusOr<DeviceGeneratorImplBase*> GetDeviceGeneratorImpl(
+    const c10::optional<at::Generator>& generator);
 
 // Sets the export-mode default generator for override. If idx is -1, sets the
 // export-mode default generator for the current device.

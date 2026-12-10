@@ -39,6 +39,7 @@ Tests that don't belong in this file:
 import collections
 from collections.abc import Callable, Mapping, Sequence
 import contextlib
+import inspect
 import os
 import re
 import tempfile
@@ -51,6 +52,7 @@ from absl.testing import parameterized
 import torch
 from torch._subclasses import fake_tensor
 import torch.distributed as dist
+import torch.export
 from torch.fx.experimental.proxy_tensor import make_fx
 import torch.multiprocessing as mp
 from torch.nn.attention import flex_attention
@@ -69,6 +71,7 @@ from torch_tpu._internal.compile import flex_attention as tpu_flex_attention
 from torch_tpu._internal.compile import split_compiler
 from torch_tpu._internal.compile import tpu_torch_compile
 from torch_tpu._internal.compile.compiler import StaticCompiler
+from torch_tpu._internal.device import _device_ops_backend
 from torch_tpu._internal.distributed import distributed as internal_distributed
 from torch_tpu._internal.distributed import spmd_util
 from torch_tpu._internal.export import export as torch_tpu_export
@@ -3237,6 +3240,838 @@ Please use clone() or contiguous() to copy the tensor before writing""",
       with execution_mode.set_eager_mode(EagerMode.DEFER_AND_FUSE):
         carry, _ = torch.ops.higher_order.scan(gm, [init], [xs], [])
         carry.cpu()
+
+  @et.why_tpu_only("TPU while_loop v1 does not support RNG inside cond_fn.")
+  def test_while_loop_rng_in_cond_fn(self):
+    step = torch.tensor(0, dtype=torch.int32, device=et.device())
+    x = torch.ones((2,), device=et.device())
+    expected = (
+        """torch.while_loop(): random number generation inside cond_fn is not"""
+        """ supported on TPU"""
+    )
+    with et.assert_raises_message(RuntimeError, tpu=expected):
+      torch.ops.higher_order.while_loop(
+          lambda s, a: (torch.rand((), device=a.device) > 0.5) & (s < 3),
+          lambda s, a: (s + 1, a + 1.0),
+          (step, x),
+          (),
+      )
+
+    def cond_with_zero_elem_normal(s, a):
+      z = torch.normal(torch.zeros((0,), device=a.device), 1.0)
+      return (s < 3) & (z.sum() == 0)
+
+    with et.assert_raises_message(RuntimeError, tpu=expected):
+      torch.ops.higher_order.while_loop(
+          cond_with_zero_elem_normal,
+          lambda s, a: (s + 1, a + 1.0),
+          (step, x),
+          (),
+      )
+
+  @parameterized.named_parameters(
+      ("get_state", "get_state", lambda g: g.get_state()),
+      (
+          "set_state",
+          "set_state",
+          lambda g: g.set_state(torch.zeros((16,), dtype=torch.uint8)),
+      ),
+      ("current_seed", "current_seed", lambda g: g.initial_seed()),
+      ("set_current_seed", "set_current_seed", lambda g: g.manual_seed(1)),
+      ("get_offset", "get_offset", lambda g: g.get_offset()),
+      ("set_offset", "set_offset", lambda g: g.set_offset(4)),
+      ("seed", "seed", lambda g: g.seed()),
+  )
+  @et.why_tpu_only(
+      "TPU while_loop tracing installs an export-mode placeholder generator"
+      " that rejects eager RNG state accessors."
+  )
+  def test_while_loop_rng_state_accessor_unsupported(self, cpp_name, fn):
+    step = torch.tensor(0, dtype=torch.int32, device=et.device())
+    x = torch.ones((2,), device=et.device())
+    suffix = (
+        "not supported on an export-mode TPU generator because RNG state is"
+        " symbolic during graph capture; move RNG seed or state access outside"
+        " the tracing context"
+    )
+
+    def body_with_accessor(s, a):
+      _ = fn(torch.tpu.default_generators[0])
+      return s + 1, a + 1.0
+
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu=f"""{cpp_name}(): {suffix}""",
+    ):
+      torch.ops.higher_order.while_loop(
+          lambda s, a: s < 2,
+          body_with_accessor,
+          (step, x),
+          (),
+      )
+
+  @et.why_tpu_only(
+      "TPU while_loop v1 does not support mutating captured tensors or buffers"
+      " (mutated_arg_indices)."
+  )
+  def test_while_loop_mutated_arg_indices_unsupported(self):
+    if (
+        "mutated_arg_indices" not in inspect.signature(
+            type(torch.ops.higher_order.while_loop).__call__
+        ).parameters
+    ):
+      self.skipTest("PyTorch WhileLoopOp does not accept mutated_arg_indices")
+    step = torch.tensor(0, dtype=torch.int32, device=et.device())
+    x = torch.ones((2,), device=et.device())
+    expected = (
+        """torch.while_loop(): in-place mutation of captured tensors or"""
+        """ buffers inside cond_fn/body_fn is not supported on TPU"""
+    )
+    with et.assert_raises_message(NotImplementedError, tpu=expected):
+      torch.ops.higher_order.while_loop(
+          lambda s, a: s < 2,
+          lambda s, a: (s + 1, a + 1.0),
+          (step, x),
+          (),
+          mutated_arg_indices="1",
+      )
+
+    # Also exercise the public `torch.while_loop` path under `torch.no_grad()`
+    # where mutating a captured tensor populates `mutated_arg_indices`.
+    buf = torch.zeros((2,), device=et.device())
+
+    def loop_mutating_captured(s0, a0):
+      def body(s, a):
+        buf.add_(1.0)
+        return s + 1, a + buf
+
+      return torch.while_loop(lambda s, a: s < 2, body, (s0, a0))
+
+    with torch.no_grad():
+      with et.assert_raises_message(NotImplementedError, tpu=expected):
+        loop_mutating_captured(step, x)
+
+  @et.why_tpu_only(
+      "TPU while_loop_stack_output uses a host-driven chunk loop that cannot be"
+      " traced inside a compiled TPU region."
+  )
+  def test_while_loop_stack_output_nested_tracing_unsupported(self):
+    step = torch.tensor(0, dtype=torch.int32, device=et.device())
+    x = torch.ones((2,), device=et.device())
+    with et.assert_raises_message(
+        NotImplementedError,
+        tpu="""torch.while_loop(): while_loop_stack_output cannot be traced inside a compiled TPU region""",
+    ):
+      with execution_mode.set_eager_mode(
+          execution_mode.EagerMode._INTERNAL_COMPILE_FX_GRAPH
+      ):
+        torch.ops.higher_order.while_loop_stack_output(
+            lambda s, a: s < 2,
+            lambda s, a: (s + 1, a + 1.0),
+            (step, x),
+            (),
+        )
+
+  @parameterized.named_parameters(
+      ("non_scalar_int", lambda: torch.zeros((2,), dtype=torch.int64)),
+      ("scalar_float", lambda: torch.tensor(0.0, dtype=torch.float32)),
+  )
+  @et.why_tpu_only(
+      "TPU while_loop only promotes 0D integer CPU carries outside compiled"
+      " tracing; non-scalar or non-integer CPU carries are rejected."
+  )
+  def test_while_loop_cpu_carry_unsupported(self, make_carry):
+    bad_carry = make_carry()
+    x = torch.ones((2,), device=et.device())
+    with et.assert_raises_message(
+        ValueError,
+        tpu="""torch.while_loop(): expected carried_inputs leaf 0 to be on tpu, got cpu""",
+    ):
+      torch.ops.higher_order.while_loop(
+          lambda c, a: a.sum() < 5,
+          lambda c, a: (c + 1, a + 1.0),
+          (bad_carry, x),
+          (),
+      )
+
+  @et.why_tpu_only(
+      "TPU while_loop rejects 0D integer CPU carries during compiled graph"
+      " tracing."
+  )
+  def test_while_loop_traced_cpu_scalar_carry_unsupported(self):
+    cpu_zero = torch.zeros((), dtype=torch.int64, device="cpu")
+    with execution_mode.set_eager_mode(
+        execution_mode.EagerMode._INTERNAL_COMPILE_FX_GRAPH
+    ):
+      ph_x = tpu_torch_compile.placeholder([2], torch.float32)
+      with et.assert_raises_message(
+          ValueError,
+          tpu="""torch.while_loop(): expected carried_inputs leaf 0 to be on tpu, got cpu""",
+      ):
+        torch.ops.higher_order.while_loop(
+            lambda c, a: c < 2,
+            lambda c, a: (c + 1, a + 1.0),
+            (cpu_zero, ph_x),
+            (),
+        )
+
+  @et.why_tpu_only(
+      "TPU while_loop v1 requires tensor carries (Python int carries are not"
+      " supported)."
+  )
+  def test_while_loop_int_carry_unsupported(self):
+    x = torch.ones((2,), device=et.device())
+    with et.assert_raises_message(
+        NotImplementedError,
+        tpu="""torch.while_loop(): expected carried_inputs leaf 0 to be a tensor, got int""",
+    ):
+      torch.ops.higher_order.while_loop(
+          lambda s, a: s < 2,
+          lambda s, a: (s + 1, a + 1.0),
+          (0, x),
+          (),
+      )
+
+  @et.why_tpu_only("TPU while_loop v1 does not support bounded dynamic shapes.")
+  def test_while_loop_dynamic_carry_unsupported(self):
+    step = torch.tensor(0, dtype=torch.int32, device=et.device())
+    x = torch.ones((4,), device=et.device())
+    dynamism.mark_dynamic(x, 0, 2, 8)
+    expected = (
+        """torch.while_loop(): dynamic shapes are not supported for"""
+        """ carried_inputs leaf 1"""
+    )
+    with et.assert_raises_message(NotImplementedError, tpu=expected):
+      torch.ops.higher_order.while_loop(
+          lambda s, a: s < 2,
+          lambda s, a: (s + 1, a + 1.0),
+          (step, x),
+          (),
+      )
+
+    # Also cover a tensor whose device buffer carries dynamic shape metadata
+    # without Python `dynamism.mark_dynamic` annotations.
+    pad_res = tpu_torch_compile.get_dynamic_pad_module(
+        [([1, 4], torch.float32)], [([1], [8])]
+    )
+    (dyn_device_x,) = tpu_torch_compile.execute(
+        pad_res.executable,
+        [torch.ones((1, 4), dtype=torch.float32, device=et.device())],
+        output_shapes=[tpu_torch_compile.OutputShape(is_dynamic=True)],
+    )
+    self.assertFalse(bool(dynamism.get_dynamism_info(dyn_device_x)))
+    self.assertTrue(tpu_torch_compile.is_device_shape_dynamic(dyn_device_x))
+    # Views of a dynamic tensor are checked through their base buffer rather
+    # than through a static view op.
+    for dyn_input in (dyn_device_x, dyn_device_x.t(), dyn_device_x.view(-1)):
+      with et.assert_raises_message(NotImplementedError, tpu=expected):
+        torch.ops.higher_order.while_loop(
+            lambda s, a: s < 2,
+            lambda s, a: (s + 1, a + 1.0),
+            (step, dyn_input),
+            (),
+        )
+
+    # A materialized `_set_dimension_logical_size` output reports its dynamic
+    # shape only through `known_device_shape()`.
+    static_x = torch.ones((4,), device=et.device())
+    size = torch.tensor(2, dtype=torch.int32, device=et.device())
+    with execution_mode.set_eager_mode(execution_mode.EagerMode.DEFER_NEVER):
+      known_dyn_x = torch.ops.tpu._set_dimension_logical_size(static_x, 0, size)
+      torch.accelerator.synchronize()
+    self.assertFalse(tpu_torch_compile.is_device_shape_dynamic(known_dyn_x))
+    with et.assert_raises_message(NotImplementedError, tpu=expected):
+      torch.ops.higher_order.while_loop(
+          lambda s, a: s < 2,
+          lambda s, a: (s + 1, a + 1.0),
+          (step, known_dyn_x),
+          (),
+      )
+
+    # Deferred ops that lower to bounded dynamic tensors are detected through
+    # downstream deferred ops without materializing them, even when all their
+    # inputs are static.
+    start = torch.tensor(0.0, device=et.device())
+    end = torch.tensor(2.0, device=et.device())
+    step_size = torch.tensor(1.0, device=et.device())
+    full_size = torch.tensor(4, dtype=torch.int32, device=et.device())
+    with execution_mode.set_eager_mode(execution_mode.EagerMode.DEFER_AND_FUSE):
+      for deferred_dyn_x in (
+          torch.ops.tpu._set_dimension_logical_size(static_x, 0, size) * 2.0,
+          torch.ops.tpu._pad_real_to_static(static_x, [size], [4], [True]),
+          torch.ops.tpu._dynamic_arange(
+              start, end, step_size, 4, torch.float32
+          ),
+          torch.ops.tpu._dynamic_broadcast(step_size, [size], [], [4], [True]),
+          torch.ops.tpu._dynamic_reshape(static_x, [full_size], [4], [True]),
+      ):
+        with et.assert_raises_message(NotImplementedError, tpu=expected):
+          torch.ops.higher_order.while_loop(
+              lambda s, a: s < 2,
+              lambda s, a: (s + 1, a + 1.0),
+              (step, deferred_dyn_x),
+              (),
+          )
+
+    # The TPU backend rejects bounded dynamic `torch.compile` inputs before
+    # they reach `while_loop`, which receives their symbolic sizes as inputs.
+    def compiled_loop(s0, a0):
+      return torch.while_loop(
+          lambda s, a: s < 2, lambda s, a: (s + 1, a + 1.0), (s0, a0)
+      )
+
+    dyn_compile_x = torch.ones((4, 8), device=et.device())
+    torch._dynamo.mark_dynamic(dyn_compile_x, 0, min=2, max=16)
+    compiled = torch.compile(compiled_loop, backend="tpu", fullgraph=True)
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu=re.compile(
+            r".*NotImplementedError: Detected following unhandled SymInt"
+            r" usage\(s\) in FX graph\..*Node 'while_loop'.*",
+            re.DOTALL,
+        ),
+    ):
+      compiled(step, dyn_compile_x)
+
+  @et.why_tpu_only(
+      "GPU eager while_loop does not require unused additional_inputs to live"
+      " on the accelerator."
+  )
+  def test_while_loop_cpu_additional_input(self):
+    step = torch.tensor(0, dtype=torch.int32, device=et.device())
+    x = torch.tensor([1.0, 2.0], dtype=torch.float32, device=et.device())
+    cpu_t = torch.tensor([1.0, 2.0], dtype=torch.float32, device="cpu")
+    with et.assert_raises_message(
+        ValueError,
+        tpu="""torch.while_loop(): expected additional_inputs leaf 0 to be on tpu, got cpu""",
+    ):
+      torch.ops.higher_order.while_loop(
+          lambda s, a, c: s < 1,
+          lambda s, a, c: (s + 1, a),
+          (step, x),
+          (cpu_t,),
+      )
+    if _device_ops_backend.get_addressable_device_count() >= 2:
+      x_dev1 = torch.tensor([1.0, 2.0], dtype=torch.float32, device="tpu:1")
+      with et.assert_raises_message(
+          ValueError,
+          tpu="""torch.while_loop(): expected all inputs to be on the same device, got tpu:0 and tpu:1""",
+      ):
+        torch.ops.higher_order.while_loop(
+            lambda s, a: s < 1,
+            lambda s, a: (s + 1, a + 1.0),
+            (step, x_dev1),
+            (),
+        )
+
+  @et.why_tpu_only(
+      "TPU traces body_fn statically even when cond_fn returns False, whereas"
+      " GPU eager skips body_fn."
+  )
+  def test_while_loop_body_fn_wrong_output_count(self):
+    step = torch.tensor(0, dtype=torch.int32, device=et.device())
+    x = torch.tensor([1.0, 2.0], dtype=torch.float32, device=et.device())
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""torch.while_loop(): expected body_fn to return 2 outputs, got 1""",
+    ):
+      torch.ops.higher_order.while_loop(
+          lambda s, a: False,
+          lambda s, a: (s + 1,),
+          (step, x),
+          (),
+      )
+
+  @et.why_tpu_only(
+      "GPU eager while_loop permits non-tensor body_fn outputs, whereas TPU"
+      " requires tensors."
+  )
+  def test_while_loop_body_fn_non_tensor_output(self):
+    step = torch.tensor(0, dtype=torch.int32, device=et.device())
+    x = torch.tensor([1.0, 2.0], dtype=torch.float32, device=et.device())
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""torch.while_loop(): expected body_fn output 1 to be a tensor, got int""",
+    ):
+      torch.ops.higher_order.while_loop(
+          lambda s, a: s < 1,
+          lambda s, a: (s + 1, 42),
+          (step, x),
+          (),
+      )
+
+  @et.why_tpu_only(
+      "GPU eager while_loop does not validate that body_fn outputs match carry"
+      " shape and dtype."
+  )
+  def test_while_loop_body_fn_dtype_mismatch(self):
+    step = torch.tensor(0, dtype=torch.int32, device=et.device())
+    x = torch.tensor([1.0, 2.0], dtype=torch.float32, device=et.device())
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""torch.while_loop(): expected body_fn output 1 to have shape [2] and dtype float32, got shape [2] and dtype int64""",
+    ):
+      torch.ops.higher_order.while_loop(
+          lambda s, a: s < 1,
+          lambda s, a: (s + 1, a.to(torch.int64)),
+          (step, x),
+          (),
+      )
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""torch.while_loop(): expected body_fn output 1 to have shape [2] and dtype float32, got shape [1, 2] and dtype float32""",
+    ):
+      torch.ops.higher_order.while_loop(
+          lambda s, a: s < 1,
+          lambda s, a: (s + 1, a.unsqueeze(0)),
+          (step, x),
+          (),
+      )
+
+  @et.why_tpu_only(
+      "TPU requires cond_fn to return a 0D bool tensor on the same TPU device"
+      " as the loop inputs."
+  )
+  def test_while_loop_cond_fn_wrong_device(self):
+    step = torch.tensor(0, dtype=torch.int32, device=et.device())
+    x = torch.tensor([1.0, 2.0], dtype=torch.float32, device=et.device())
+    # Device mismatch only (0D bool on cpu).
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""torch.while_loop(): expected cond_fn to return a 0D bool tensor on tpu:0 or a bool, got 0D bool tensor on cpu""",
+    ):
+      torch.ops.higher_order.while_loop(
+          lambda s, a: torch.tensor(True, dtype=torch.bool, device="cpu"),
+          lambda s, a: (s + 1, a),
+          (step, x),
+          (),
+      )
+
+  @et.why_tpu_only(
+      "TPU preserves the torch.while_loop(): prefix under synchronous"
+      " torch.compile tracing."
+  )
+  def test_while_loop_error_prefix_under_compile(self):
+    step = torch.tensor(0, dtype=torch.int32, device=et.device())
+    x = torch.ones((2,), device=et.device())
+
+    def compiled_cond_rng(s0, a0):
+      return torch.while_loop(
+          lambda s, a: (torch.rand((), device=a.device) > 0.5) & (s < 3),
+          lambda s, a: (s + 1, a + 1.0),
+          (s0, a0),
+      )
+
+    compiled = torch.compile(
+        compiled_cond_rng, backend="tpu", fullgraph=True, dynamic=False
+    )
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu=re.compile(
+            r".*RuntimeError: torch\.while_loop\(\): random number generation"
+            r" inside cond_fn is not supported on TPU.*",
+            re.DOTALL,
+        ),
+    ):
+      compiled(step, x)
+
+  @et.why_tpu_only(
+      "GPU eager while_loop executes 0-carry loops without requiring a TPU"
+      " dispatch target, whereas TPU requires at least 1 carry tensor."
+  )
+  def test_while_loop_empty_carries(self):
+    extra = torch.ones((2,), device=et.device())
+    with et.assert_raises_message(
+        ValueError,
+        tpu="""torch.while_loop(): expected at least 1 carry tensor, got 0""",
+    ):
+      torch.ops.higher_order.while_loop(
+          lambda e: False,
+          lambda e: (),
+          (),
+          (extra,),
+      )
+
+  @et.why_tpu_only(
+      "GPU eager while_loop allows Python closures to capture external tensors"
+      " without passing them via additional_inputs."
+  )
+  def test_while_loop_captured_external_tensor(self):
+    step = torch.tensor(0, dtype=torch.int32, device=et.device())
+    x = torch.ones((2,), device=et.device())
+    captured = torch.full((2,), 3.0, device=et.device())
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""torch.while_loop(): body_fn captured an external tensor; pass captured tensors via additional_inputs""",
+    ):
+      torch.ops.higher_order.while_loop(
+          lambda s, a: s < 2,
+          lambda s, a: (s + 1, a + captured),
+          (step, x),
+          (),
+      )
+    captured_limit = torch.tensor(2, dtype=torch.int32, device=et.device())
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""torch.while_loop(): cond_fn captured an external tensor; pass captured tensors via additional_inputs""",
+    ):
+      torch.ops.higher_order.while_loop(
+          lambda s, a: s < captured_limit,
+          lambda s, a: (s + 1, a + 1.0),
+          (step, x),
+          (),
+      )
+    # Returning a captured tensor directly reaches `build_mlir` as an
+    # already-materialized result rather than as an unprovided argument.
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""torch.while_loop(): body_fn captured an external tensor; pass captured tensors via additional_inputs""",
+    ):
+      torch.ops.higher_order.while_loop(
+          lambda s, a: s < 2,
+          lambda s, a: (s + 1, captured),
+          (step, x),
+          (),
+      )
+    captured_pred = torch.tensor(True, device=et.device())
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""torch.while_loop(): cond_fn captured an external tensor; pass captured tensors via additional_inputs""",
+    ):
+      torch.ops.higher_order.while_loop(
+          lambda s, a: captured_pred,
+          lambda s, a: (s + 1, a + 1.0),
+          (step, x),
+          (),
+      )
+
+  @et.why_tpu_only(
+      "TPU while_loop v1 does not lift ExportedProgram parameters/buffers into"
+      " subgraph arguments."
+  )
+  def test_while_loop_stateful_exported_program_unsupported(self):
+    class StatefulBody(torch.nn.Module):
+
+      def __init__(self):
+        super().__init__()
+        self.weight = torch.nn.Parameter(
+            torch.full((2,), 2.0, device=et.device())
+        )
+
+      def forward(self, s, a):
+        return s + 1, a * self.weight
+
+    class BufferOnlyBody(torch.nn.Module):
+
+      def __init__(self):
+        super().__init__()
+        self.register_buffer("bias", torch.full((2,), 0.5, device=et.device()))
+
+      def forward(self, s, a):
+        return s + 1, a + self.bias
+
+    class ConstantOnlyBody(torch.nn.Module):
+
+      def __init__(self):
+        super().__init__()
+        self.const = torch.full((2,), 3.0, device=et.device())
+
+      def forward(self, s, a):
+        return s + 1, a + self.const
+
+    step = torch.tensor(0, dtype=torch.int32, device=et.device())
+    x = torch.ones((2,), device=et.device())
+    with torch.no_grad():
+      body_ep = torch.export.export(StatefulBody(), (step, x))
+      buf_ep = torch.export.export(BufferOnlyBody(), (step, x))
+      const_ep = torch.export.export(ConstantOnlyBody(), (step, x))
+    self.assertTrue(bool(body_ep.graph_signature.parameters))
+    self.assertFalse(bool(buf_ep.graph_signature.parameters))
+    self.assertTrue(bool(buf_ep.graph_signature.buffers))
+    self.assertFalse(bool(const_ep.graph_signature.parameters))
+    self.assertFalse(bool(const_ep.graph_signature.buffers))
+    self.assertTrue(
+        bool(getattr(const_ep.graph_signature, "lifted_tensor_constants", ()))
+    )
+    expected = (
+        """torch.while_loop(): stateful ExportedProgram subgraphs (with"""
+        """ parameters or buffers) are not supported on TPU"""
+    )
+    for stateful_ep in (body_ep, buf_ep, const_ep):
+      with et.assert_raises_message(NotImplementedError, tpu=expected):
+        torch.ops.higher_order.while_loop(
+            lambda s, a: s < 2, stateful_ep, (step, x), ()
+        )
+    with execution_mode.set_eager_mode(_EagerMode.INTERNAL_COMPILE_FX_GRAPH):
+      ph_step = tpu_torch_compile.placeholder([], torch.int32)
+      ph_x = tpu_torch_compile.placeholder([2], torch.float32)
+      with et.assert_raises_message(NotImplementedError, tpu=expected):
+        torch.ops.higher_order.while_loop(
+            lambda s, a: s < 2, body_ep, (ph_step, ph_x), ()
+        )
+
+  @et.why_tpu_only(
+      "TPU while_loop traces a user GraphModule without mutating its tensor"
+      " attributes into constants, so captured module buffers surface as"
+      " external tensors."
+  )
+  def test_while_loop_user_graph_module_not_mutated(self):
+    class BodyWithBuffer(torch.nn.Module):
+
+      def __init__(self):
+        super().__init__()
+        self.register_buffer("bias", torch.full((2,), 2.0, device=et.device()))
+
+      def forward(self, s, a):
+        return s + 1, a + self.bias
+
+    step = torch.tensor(0, dtype=torch.int32, device=et.device())
+    x = torch.ones((2,), device=et.device())
+    body_gm = torch.fx.symbolic_trace(BodyWithBuffer())
+    orig_bias = body_gm.bias
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""torch.while_loop(): body_fn captured an external tensor; pass captured tensors via additional_inputs""",
+    ):
+      torch.ops.higher_order.while_loop(
+          lambda s, a: s < 2,
+          body_gm,
+          (step, x),
+          (),
+      )
+    self.assertIs(body_gm.bias, orig_bias)
+    self.assertFalse(tpu_torch_compile.is_constant_tensor(body_gm.bias))
+
+  @et.why_tpu_only(
+      "GPU eager while_loop supports explicit torch.Generator instances inside"
+      " body_fn and cond_fn."
+  )
+  def test_while_loop_explicit_generator_unsupported(self):
+    step = torch.tensor(0, dtype=torch.int32, device=et.device())
+    x = torch.ones((2,), device=et.device())
+    gen = torch.Generator(device=et.device())
+    gen.manual_seed(42)
+    offset_before = gen.get_offset()
+    expected_msg = (
+        """uniform_(): explicit TPU generator is not supported during graph"""
+        """ tracing (e.g. inside torch.while_loop or torch.compile)"""
+    )
+    with et.assert_raises_message(NotImplementedError, tpu=expected_msg):
+      torch.ops.higher_order.while_loop(
+          lambda s, a: s < 2,
+          lambda s, a: (
+              s + 1,
+              a + torch.rand((2,), generator=gen, device=a.device),
+          ),
+          (step, x),
+          (),
+      )
+    self.assertEqual(gen.get_offset(), offset_before)
+
+    def cond_with_unused_draw(s, a):
+      _ = torch.rand((2,), generator=gen, device=a.device)
+      return s < 2
+
+    with et.assert_raises_message(NotImplementedError, tpu=expected_msg):
+      torch.ops.higher_order.while_loop(
+          cond_with_unused_draw,
+          lambda s, a: (s + 1, a + 1.0),
+          (step, x),
+          (),
+      )
+    self.assertEqual(gen.get_offset(), offset_before)
+
+    # Also verify non-export rejection fires cleanly under export tracing even
+    # when no export-mode default generator override is installed.
+    tpu_torch_compile.clear_export_mode_default_device_generators()
+    with execution_mode.set_eager_mode(_EagerMode.INTERNAL_COMPILE_FX_GRAPH):
+      with et.assert_raises_message(NotImplementedError, tpu=expected_msg):
+        _ = torch.rand((2,), generator=gen, device=et.device())
+    self.assertEqual(gen.get_offset(), offset_before)
+
+  @et.why_tpu_only(
+      "Export-mode graph tracing without an active export generator is a"
+      " TPU-internal tracing state."
+  )
+  def test_while_loop_nested_rng_without_export_generator(self):
+    tpu_torch_compile.clear_export_mode_default_device_generators()
+    with execution_mode.set_eager_mode(_EagerMode.INTERNAL_COMPILE_FX_GRAPH):
+      step = tpu_torch_compile.placeholder([], torch.int32)
+      x = tpu_torch_compile.placeholder([2], torch.float32)
+      with et.assert_raises_message(
+          RuntimeError,
+          tpu="""torch.while_loop(): random number generation inside a nested trace without an active export generator is not supported on TPU""",
+      ):
+        torch.ops.higher_order.while_loop(
+            lambda s, a: s < 2,
+            lambda s, a: (s + 1, a + torch.rand_like(a)),
+            (step, x),
+            (),
+        )
+      # Cleanup must leave no export-mode generator override behind.
+      with et.assert_raises_message(
+          RuntimeError,
+          tpu="""get_default_generator(): expected export mode default generator to be set for device 0, got none""",
+      ):
+        _ = _device_ops_backend.get_default_generator(0)
+
+  @et.why_tpu_only(
+      "GPU eager while_loop does not require body_fn outputs to remain on the"
+      " accelerator."
+  )
+  def test_while_loop_body_fn_cpu_output(self):
+    step = torch.tensor(0, dtype=torch.int32, device=et.device())
+    x = torch.ones((2,), device=et.device())
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""torch.while_loop(): expected body_fn output 1 to be on tpu:0, got cpu""",
+    ):
+      torch.ops.higher_order.while_loop(
+          lambda s, a: s < 2,
+          lambda s, a: (s + 1, torch.ones((2,), device="cpu")),
+          (step, x),
+          (),
+      )
+
+  @et.why_tpu_only(
+      "TPU while_loop lowers packed float4_e2m1fn_x2 tensors only when they"
+      " are packed along their last dimension."
+  )
+  def test_while_loop_packed_sub_byte_layout_unsupported(self):
+    step = torch.tensor(0, dtype=torch.int32, device=et.device())
+    fp4 = torch.empty((2, 4), dtype=torch.float4_e2m1fn_x2, device=et.device())
+    fp4_slice = fp4[:, 1:3]
+    self.assertFalse(fp4_slice.is_contiguous())
+    with et.assert_raises_message(
+        NotImplementedError,
+        tpu="""torch.while_loop(): non-contiguous float4_e2m1fn_x2 tensors are not supported for carried_inputs leaf 1""",
+    ):
+      torch.ops.higher_order.while_loop(
+          lambda s, a: s < 2,
+          lambda s, a: (s + 1, a),
+          (step, fp4_slice),
+          (),
+      )
+    with et.assert_raises_message(
+        NotImplementedError,
+        tpu="""torch.while_loop(): non-contiguous float4_e2m1fn_x2 tensors are not supported for additional_inputs leaf 0""",
+    ):
+      torch.ops.higher_order.while_loop(
+          lambda s, a, extra: s < 2,
+          lambda s, a, extra: (s + 1, a),
+          (step, fp4),
+          (fp4_slice,),
+      )
+
+    square = torch.empty(
+        (2, 2), dtype=torch.float4_e2m1fn_x2, device=et.device()
+    )
+    with et.assert_raises_message(
+        NotImplementedError,
+        tpu="""torch.while_loop(): non-contiguous float4_e2m1fn_x2 tensors are not supported for body_fn output 1""",
+    ):
+      torch.ops.higher_order.while_loop(
+          lambda s, a: s < 2,
+          lambda s, a: (s + 1, a.t()),
+          (step, square),
+          (),
+      )
+
+    # A contiguous view with a size-1 last dimension can be packed along dim 0,
+    # which the traced `@main` arguments cannot express.
+    dim0_packed = torch.empty(
+        (3, 1), dtype=torch.float4_e2m1fn_x2, device=et.device()
+    ).t()
+    self.assertTrue(dim0_packed.is_contiguous())
+    dim0_packed_re = re.compile(
+        r".*packed sub-byte input 1 must be packed along the last dimension;"
+        r" got buffer shape \[2, 3\] for input shape \[1, 3\].*",
+        re.DOTALL,
+    )
+    with et.assert_raises_message(NotImplementedError, tpu=dim0_packed_re):
+      torch.ops.higher_order.while_loop(
+          lambda s, a: s < 2,
+          lambda s, a: (s + 1, a),
+          (step, dim0_packed),
+          (),
+      )
+    with et.assert_raises_message(NotImplementedError, tpu=dim0_packed_re):
+      torch.ops.higher_order.while_loop(
+          lambda s, extra: s < 2,
+          lambda s, extra: (s + 1,),
+          (step,),
+          (dim0_packed,),
+      )
+    # A contiguous `body_fn` output can likewise be packed along dim 0, which
+    # changes its traced `@main` result type.
+    fp4_row = torch.empty(
+        (1, 3), dtype=torch.float4_e2m1fn_x2, device=et.device()
+    )
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu=re.compile(
+            r".*expected body_module @main result 1 to be 2D \S+ tensor with"
+            r" shape \[1, 6\], got 2D \S+ tensor with shape \[2, 3\].*",
+            re.DOTALL,
+        ),
+    ):
+      torch.ops.higher_order.while_loop(
+          lambda s, a: s < 2,
+          lambda s, a: (s + 1, a.reshape(3, 1).t()),
+          (step, fp4_row),
+          (),
+      )
+
+  @et.why_tpu_only(
+      "TPU pinned-host activation offloading (torch.ops.ao.offload) is a"
+      " TPU-specific tensor representation."
+  )
+  def test_while_loop_pinned_host_tensor_unsupported(self):
+    _ensure_ao_ops_registered()
+    step = torch.tensor(0, dtype=torch.int32, device=et.device())
+    x = torch.ones((2,), device=et.device())
+    offloaded = torch.ops.ao.offload(x)
+    for pinned_carry in (offloaded, offloaded[1:]):
+      with et.assert_raises_message(
+          NotImplementedError,
+          tpu="""torch.while_loop(): pinned host tensors are not supported for carried_inputs leaf 1""",
+      ):
+        torch.ops.higher_order.while_loop(
+            lambda s, a: s < 2,
+            lambda s, a: (s + 1, a + 1.0),
+            (step, pinned_carry),
+            (),
+        )
+    with et.assert_raises_message(
+        NotImplementedError,
+        tpu="""torch.while_loop(): pinned host tensors are not supported for additional_inputs leaf 0""",
+    ):
+      torch.ops.higher_order.while_loop(
+          lambda s, a, extra: s < 2,
+          lambda s, a, extra: (s + 1, a + 1.0),
+          (step, x),
+          (offloaded,),
+      )
+    with et.assert_raises_message(
+        NotImplementedError,
+        tpu="""torch.while_loop(): pinned host tensors are not supported for body_fn output 1""",
+    ):
+      torch.ops.higher_order.while_loop(
+          lambda s, a: s < 2,
+          lambda s, a: (s + 1, torch.ops.ao.offload(a + 1.0)),
+          (step, x),
+          (),
+      )
+    with et.assert_raises_message(
+        NotImplementedError,
+        tpu="""torch.while_loop(): pinned host tensors are not supported for cond_fn output""",
+    ):
+      torch.ops.higher_order.while_loop(
+          lambda s, a: torch.ops.ao.offload(s < 2),
+          lambda s, a: (s + 1, a + 1.0),
+          (step, x),
+          (),
+      )
 
   @et.why_tpu_only("For testing TPU compile API validation.")
   def test_missing_input_to_build_mlir(self):
