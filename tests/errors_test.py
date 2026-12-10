@@ -19180,6 +19180,15 @@ Note: this function is intended to be used with the output produced by torch.lin
     ):
       torch.geqrf(input_tensor)
 
+  def test_logaddexp_integral_dtype(self):
+    x = torch.tensor([1, 2], device=et.device())
+    with et.assert_raises_message(
+        NotImplementedError,
+        tpu="""logaddexp(): not implemented for int64""",
+        gpu=""""logaddexp_cuda" not implemented for 'Long'""",
+    ):
+      torch.logaddexp(x, x)
+
   def test_xlogy_unsupported_complex_dtype(self):
     complex_val = torch.complex(torch.tensor(1.0), torch.tensor(1.0))
     complex_val = complex_val.to(et.device())

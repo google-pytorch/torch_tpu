@@ -20493,6 +20493,33 @@ class OpsUnitTest(TorchTpuVsCpuTestBase):
 
     self.assert_close_tpu_vs_cpu(run, rtol=4e-6, atol=1e-6)
 
+  def test_logaddexp(self):
+    inf = float("inf")
+    a_data = [0.0, 1.0, -1.0, 100.0, -100.0, inf, -inf, inf, float("nan")]
+    b_data = [0.0, -1.0, 1.0, -100.0, 100.0, inf, -inf, -inf, 1.0]
+
+    def compute(device):
+      a = torch.tensor(a_data, device=device)
+      b = torch.tensor(b_data, device=device)
+      out = torch.empty_like(a)
+      torch.logaddexp(a, b, out=out)
+      return torch.logaddexp(a, b), out
+
+    self.assert_close_tpu_vs_cpu(compute)
+
+  def test_logaddexp_broadcast_and_bfloat16(self):
+    def compute(device, dtype):
+      a = torch.arange(6.0, device=device, dtype=dtype).reshape(2, 3)
+      b = torch.tensor([0.5, -2.0, 3.0], device=device, dtype=dtype)
+      return torch.logaddexp(a, b)
+
+    # The lowering uses log1p, whose float32 result on TPU differs from the
+    # CPU result by up to about 1e-4 (see "log1p" in ops_test.py).
+    self.assert_close_tpu_vs_cpu(
+        lambda device: compute(device, torch.float32), rtol=1.1e-4, atol=1.2e-4
+    )
+    self.assert_close_tpu_vs_cpu(lambda device: compute(device, torch.bfloat16))
+
   def test_xlogy(self):
     x_data = [0.0, 0.0, 1.0, 0.0, 2.0, -1.0]
     y_data = [0.0, -1.0, float("nan"), float("nan"), 2.0, 3.0]

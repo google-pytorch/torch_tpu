@@ -356,6 +356,15 @@ class TpuOnlyErrorTest(et.TpuOnlyErrorTestBase):
       with torch.tpu.LayoutContext(layout):
         t.to(et.device())
 
+  @et.why_tpu_only("TODO: support complex dtypes in logaddexp on TPU")
+  def test_logaddexp_complex_dtype(self):
+    x = torch.tensor([1 + 1j, 2 - 1j], device=et.device())
+    with et.assert_raises_message(
+        NotImplementedError,
+        tpu="""logaddexp(): not implemented for complex64""",
+    ):
+      torch.logaddexp(x, x)
+
   @et.why_tpu_only(
       "TPU masked_scatter uses int32 source offsets. GPU supports larger"
       " offsets."
