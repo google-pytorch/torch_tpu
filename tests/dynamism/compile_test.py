@@ -2473,9 +2473,17 @@ class DynamicLinalgTest(seed_test_utils.RepeatableTest):
         torch._dynamo.mark_dynamic(a_tpu, 2, min=2, max=10)
 
         q_tpu, r_tpu = compiled(a_tpu)
-        q_ref, r_ref = fn(a_cpu)
-        self.assertEqual(q_tpu.shape, q_ref.shape)
-        self.assertEqual(r_tpu.shape, r_ref.shape)
+        # Avoid CPU torch.linalg.qr because its LAPACK call fails MSAN.
+        batch, m, n = shape
+        k = min(m, n)
+        q_shape = {
+            "complete": (batch, m, m),
+            "reduced": (batch, m, k),
+            "r": (0,),
+        }[mode]
+        r_shape = (batch, m, n) if mode == "complete" else (batch, k, n)
+        self.assertEqual(tuple(q_tpu.shape), q_shape)
+        self.assertEqual(tuple(r_tpu.shape), r_shape)
 
         r_out = r_tpu.cpu()
         utils.assert_close(
@@ -2485,8 +2493,10 @@ class DynamicLinalgTest(seed_test_utils.RepeatableTest):
             atol=1e-4,
         )
         if mode == "r":
-          self.assertEqual(tuple(q_tpu.shape), (0,))
-          utils.assert_close(r_out.abs(), r_ref.abs(), rtol=1e-4, atol=1e-4)
+          # R is unique up to row signs, so compare R^T R against A^T A.
+          utils.assert_close(
+              r_out.mT @ r_out, a_cpu.mT @ a_cpu, rtol=1e-4, atol=1e-4
+          )
         else:
           q_out = q_tpu.cpu()
           k = q_out.shape[-1]
