@@ -63,15 +63,15 @@ Cheatsheet for testing in TorchTPU.
 *   **`tests/errors_test.py`**: Tests ensuring quality and parity (w.r.t. GPU)
     of error messages. Add tests here when the error condition occurs on both
     TPU and GPU (or crashes on GPU). Always try this file first before
-    `tpu_errors_test.py`. For more details, see
-    [tt-write-error-tests](../tt-write-error-tests/SKILL.md).
+    `tpu_errors_test.py`. For more details, use the `tt-write-error-tests`
+    skill.
 *   **`tests/tpu_errors_test.py`**: Tests ensuring quality of error messages for
     TPU-only behaviors (no GPU counterpart). Every test method must be decorated
-    with `@et.why_tpu_only("reason")`. For more details, see
-    [tt-write-error-tests](../tt-write-error-tests/SKILL.md).
+    with `@et.why_tpu_only("reason")`. For more details, use the
+    `tt-write-error-tests` skill.
 *   **`tests/distributed/collective_errors_test.py`**: Tests for error handling
     in distributed collective operations across multiple TPUs. For more details,
-    see [tt-write-error-tests](../tt-write-error-tests/SKILL.md).
+    use the `tt-write-error-tests` skill.
 *   **`tests/dynamism_test.py`**: Unit tests for bounded dynamism support and
     APIs (`get_dynamism_info`, `mark_dynamic`).
 
@@ -91,8 +91,8 @@ When testing an operator, ensure coverage for:
 *   [ ] **Do not artificially create error tests on TPU for behaviors that GPU
     supports** (e.g., if GPU supports a dtype, TPU should too).
 *   [ ] If error tests are added, ensure they are tested on both GPU and TPU in
-    `errors_test.py` to confirm behavior parity. For details, see
-    [tt-write-error-tests](../tt-write-error-tests/SKILL.md).
+    `errors_test.py` to confirm behavior parity. For details, use the
+    `tt-write-error-tests` skill.
 
 ## Test Doubles
 
