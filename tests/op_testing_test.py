@@ -2610,6 +2610,30 @@ class DynamismDenyListsTest(seed_test_utils.RepeatableTest):
         " masked.",
     )
 
+  def test_partial_support_ops_are_known_and_enabled(self):
+    known_op_keys = {op.name for op in op_testing._KNOWN_OPS} | {
+        dynamism_test_utils.op_deny_list_key(op)
+        for op in op_testing._KNOWN_OPS
+        if op.variant_test_name
+    }
+    not_applicable_ops: set[str] = set()
+    for ops in dynamism_test_utils.DYNAMISM_NOT_APPLICABLE_OPS.values():
+      not_applicable_ops.update(ops)
+    fully_denied_ops: set[str] = set()
+    for ops in dynamism_test_utils.DYNAMISM_DENY_LISTS.values():
+      for op_key, modes in ops.items():
+        if modes == dynamism_test_utils.ALL_MODES:
+          fully_denied_ops.add(op_key)
+    for (
+        op_key,
+        reason,
+    ) in dynamism_test_utils.DYNAMISM_PARTIAL_SUPPORT_OPS.items():
+      with self.subTest(op=op_key):
+        self.assertIn(op_key, known_op_keys)
+        self.assertTrue(reason)
+        self.assertNotIn(op_key, not_applicable_ops)
+        self.assertNotIn(op_key, fully_denied_ops)
+
   def test_verify_op_supports_dynamism_variant_keys(self):
     pad_reflect = next(
         op

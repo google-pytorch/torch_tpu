@@ -25,6 +25,7 @@ from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 import dataclasses
 import enum
 import itertools
+import types
 from typing import Any
 
 from absl import logging
@@ -555,7 +556,9 @@ DenyList = dict[str, dict[str, set[DynamismMode] | frozenset[DynamismMode]]]
 #
 # Do not disable dynamism for an op in its test (ops_test.py); add it here.
 # For ops where dynamism is out of scope by design, use
-# `DYNAMISM_NOT_APPLICABLE_OPS` instead.
+# `DYNAMISM_NOT_APPLICABLE_OPS` instead. For ops enabled via a `DynamicOpInfo`
+# adapter that restricts which dimensions can be marked dynamic, track the
+# restriction in `DYNAMISM_PARTIAL_SUPPORT_OPS`.
 #
 # TODO: b/449736443 - Fix the underlying issues and remove every entry, so that
 # DYNAMISM_DENY_LISTS is empty.
@@ -609,9 +612,6 @@ DYNAMISM_DENY_LISTS: DenyList = {
         "masked_scatter": {COMPILE, COMPILE_GRAD},
         # Backward pass calls local_scalar_dense on a placeholder tensor.
         "mean": {COMPILE_GRAD},
-        # Allocates a zero-sized shape with no zero dimension. Aborts the test
-        # process.
-        "nn.functional.adaptive_avg_pool3d": ALL_MODES,
         # PropagateBoundedDynamism fails MarkDynamic when pooling reduces a
         # bounded spatial dimension to size 1 (eager), and dynamic pad shape
         # exceeds TPU size limit (compile and compile_grad).
@@ -810,8 +810,6 @@ DYNAMISM_DENY_LISTS: DenyList = {
         "index_reduce.amax": {COMPILE_GRAD},
         "index_reduce.amin": {COMPILE_GRAD},
         "index_reduce.mean": {COMPILE_GRAD},
-        # Allocates a zero-sized shape with no zero dimension.
-        "nn.functional.adaptive_avg_pool2d": ALL_MODES,
         "nn.functional.embedding": {COMPILE_GRAD},
         "nn.functional.embedding_bag": {COMPILE, COMPILE_GRAD},
         "nn.functional.grid_sample": ALL_MODES,
@@ -875,6 +873,58 @@ DYNAMISM_NOT_APPLICABLE_OPS: DenyList = {
         "_fused_sgd_.tensor_lr": ALL_MODES,
     },
 }
+
+# Ops enabled in dynamism tests via a `DynamicOpInfo` adapter that restricts
+# which dimensions can be marked dynamic (i.e., partial bounded dynamism
+# support rather than full support across all dimensions).
+#
+# Maps each op name to the restriction description. Add a tracking TODO when
+# the restriction is a temporary lowering gap rather than a design invariant.
+DYNAMISM_PARTIAL_SUPPORT_OPS: Mapping[str, str] = types.MappingProxyType({
+    # TODO: b/449736443 - Support bounded dynamic dims for repeated labels
+    # (stablehlo.iota / diagonal_scatter) and uncontracted single-operand dims
+    # in backward.
+    "einsum": (
+        "excludes repeated operand labels and uncontracted single-operand dims"
+        " in backward"
+    ),
+    # TODO: b/449736443 - Support bounded dynamic spatial dimensions.
+    "nn.functional.adaptive_avg_pool2d": (
+        "batch/channel dims only; spatial dims must be static"
+    ),
+    "nn.functional.adaptive_avg_pool3d": (
+        "batch/channel dims only; spatial dims must be static"
+    ),
+    "nn.functional.adaptive_max_pool2d": (
+        "batch/channel dims only; spatial dims must be static"
+    ),
+    # StableHLO requires static convolution weights/biases, so input channels
+    # must stay static.
+    "nn.functional.conv1d": (
+        "batch and spatial dims only; input channels and weights must be static"
+    ),
+    "nn.functional.conv2d": (
+        "batch and spatial dims only; input channels and weights must be static"
+    ),
+    "nn.functional.conv3d": (
+        "batch and spatial dims only; input channels and weights must be static"
+    ),
+    "nn.functional.conv_transpose1d": (
+        "batch and spatial dims only; input channels and weights must be static"
+    ),
+    "nn.functional.conv_transpose2d": (
+        "batch and spatial dims only; input channels and weights must be static"
+    ),
+    "nn.functional.conv_transpose3d": (
+        "batch and spatial dims only; input channels and weights must be static"
+    ),
+    # TODO: b/449736443 - Support a bounded dynamic split dimension in glu.
+    "nn.functional.glu": "excludes the split dimension",
+    # TODO: b/449736443 - Support bounded dynamic non-batch dims in SDPA tests.
+    "nn.functional.scaled_dot_product_attention": (
+        "batch dims only (rank >= 4, dims 0..ndim-4)"
+    ),
+})
 
 
 def op_deny_list_key(op_info: core.OpInfo) -> str:
@@ -998,7 +1048,7 @@ class DynamicOpInfo:
         EinsumDynamicOpInfo,
         SdpaDynamicOpInfo,
         ConvolutionDynamicOpInfo,
-        AdaptiveMaxPool2dDynamicOpInfo,
+        AdaptivePoolDynamicOpInfo,
         GluDynamicOpInfo,
         WeightNormBackwardDynamicOpInfo,
         FusedMovingAvgObsFqHelperDynamicOpInfo,
@@ -1647,21 +1697,30 @@ class ConvolutionDynamicOpInfo(DynamicOpInfo):
     ]
 
 
-class AdaptiveMaxPool2dDynamicOpInfo(DynamicOpInfo):
-  """A wrapper around adaptive_max_pool2d that keeps spatial dims static."""
+# TODO: b/449736443 - Remove entries once adaptive pooling ops support bounded
+# dynamic spatial dimensions (see `DYNAMISM_PARTIAL_SUPPORT_OPS`).
+class AdaptivePoolDynamicOpInfo(DynamicOpInfo):
+  """A wrapper around adaptive pool OpInfos keeping spatial dims static."""
+
+  _SPATIAL_DIMS: Mapping[str, int] = types.MappingProxyType({
+      "nn.functional.adaptive_avg_pool2d": 2,
+      "nn.functional.adaptive_avg_pool3d": 3,
+      "nn.functional.adaptive_max_pool2d": 2,
+  })
 
   @staticmethod
   def adapter_supports_op(op_info: core.OpInfo) -> bool:
     """Method to declare ops supported by this adapter."""
-    return op_info.name == "nn.functional.adaptive_max_pool2d"
+    return op_info.name in AdaptivePoolDynamicOpInfo._SPATIAL_DIMS
 
   def dynamic_dimension_candidates(
       self, input_value: torch.Tensor, args: Sequence[Any]
   ) -> Sequence[int]:
-    """Returns batch/channel dims, keeping the last 2 spatial dims static."""
-    if input_value.ndim < 3:
+    """Returns batch/channel dims, keeping trailing spatial dims static."""
+    spatial_dims = self._SPATIAL_DIMS[self.op_info.name]
+    if input_value.ndim < spatial_dims + 1:
       return ()
-    spatial_start = input_value.ndim - 2
+    spatial_start = input_value.ndim - spatial_dims
     return [
         dim
         for dim in super().dynamic_dimension_candidates(input_value, args)

@@ -186,6 +186,8 @@ absl::StatusOr<mlir::MlirOp> BuildAdaptiveAvgPool2dShlo(
   mlir::MlirBuilder& builder = batch_input.getBuilder();
 
   auto input_type = GetTensorTypeOrDie(batch_input);
+  TT_RETURN_IF_ERROR(ValidateStaticSpatialDims(input_type, spatial_dim_count));
+
   const int64_t h_dim = input_type.getRank() - 2;
   const int64_t w_dim = input_type.getRank() - 1;
 
@@ -219,6 +221,8 @@ absl::StatusOr<mlir::MlirOp> BuildAdaptiveAvgPool3dShlo(
   mlir::MlirBuilder& builder = batch_input.getBuilder();
 
   auto input_type = GetTensorTypeOrDie(batch_input);
+  TT_RETURN_IF_ERROR(ValidateStaticSpatialDims(input_type, spatial_dim_count));
+
   const int64_t num_dims = input_type.getRank();
   const int64_t d_dim = num_dims - 3;
   const int64_t h_dim = num_dims - 2;
@@ -260,6 +264,9 @@ absl::StatusOr<mlir::MlirOp> BuildAdaptiveAvgPool2dBackwardShlo(
 
   auto input_type = GetTensorTypeOrDie(batch_input_info.batch_input);
   auto grad_output_type = GetTensorTypeOrDie(batch_grad_info.batch_input);
+  TT_RETURN_IF_ERROR(ValidateStaticSpatialDims(input_type, spatial_dim_count));
+  TT_RETURN_IF_ERROR(ValidateStaticSpatialDims(
+      grad_output_type, spatial_dim_count, "grad_output"));
 
   const int64_t h_dim = input_type.getRank() - 2;
   const int64_t w_dim = input_type.getRank() - 1;
@@ -303,6 +310,9 @@ absl::StatusOr<mlir::MlirOp> BuildAdaptiveAvgPool3dBackwardShlo(
 
   auto input_type = GetTensorTypeOrDie(batch_input_info.batch_input);
   auto grad_output_type = GetTensorTypeOrDie(batch_grad_info.batch_input);
+  TT_RETURN_IF_ERROR(ValidateStaticSpatialDims(input_type, spatial_dim_count));
+  TT_RETURN_IF_ERROR(ValidateStaticSpatialDims(
+      grad_output_type, spatial_dim_count, "grad_output"));
 
   const int64_t d_dim = input_type.getRank() - 3;
   const int64_t h_dim = input_type.getRank() - 2;
@@ -440,7 +450,8 @@ absl::StatusOr<at::Tensor> AdaptiveAvgPool2dHelper(
           BuildAvgPoolOutNd(
               self, kernel_size, stride, padding, /*ceil_mode=*/false,
               /*count_include_pad=*/true, /*divisor_override=*/std::nullopt,
-              out->get(), spatial_dim_count, std::move(param_keys))
+              out->get(), spatial_dim_count, std::move(param_keys),
+              SpatialDimMode::kRequireStatic)
               .status());
       return out->get();
     }
@@ -452,7 +463,8 @@ absl::StatusOr<at::Tensor> AdaptiveAvgPool2dHelper(
                        out_dims, spatial_dim_count, std::move(param_keys),
                        // Override the OpName to kAvgPool2dOut, since we are
                        // lowering into it, anyway.
-                       /*override_op_name=*/OpName::kAvgPool2dOut));
+                       /*override_op_name=*/OpName::kAvgPool2dOut,
+                       SpatialDimMode::kRequireStatic));
     return MakeTensor(std::move(buffer));
   } else {
     const mlir::stablehlo::Precision precision =
@@ -624,19 +636,20 @@ absl::StatusOr<at::Tensor> AdaptiveAvgPool3dHelper(
                                            /*count_include_pad=*/true,
                                            /*divisor_override=*/std::nullopt,
                                            out->get(), spatial_dim_count,
-                                           std::move(param_keys))
+                                           std::move(param_keys),
+                                           SpatialDimMode::kRequireStatic)
                              .status());
       return out->get();
     }
     TT_ASSIGN_OR_RETURN(
-        auto buffer,
-        BuildAvgPoolNd(self, kernel_size, stride, padding,
-                       /*ceil_mode=*/false,
-                       /*count_include_pad=*/true,
-                       /*divisor_override=*/std::nullopt, output_dtype,
-                       expected_out_shape, spatial_dim_count,
-                       std::move(param_keys),
-                       /*override_op_name=*/OpName::kAvgPool3dOut));
+        auto buffer, BuildAvgPoolNd(self, kernel_size, stride, padding,
+                                    /*ceil_mode=*/false,
+                                    /*count_include_pad=*/true,
+                                    /*divisor_override=*/std::nullopt,
+                                    output_dtype, expected_out_shape,
+                                    spatial_dim_count, std::move(param_keys),
+                                    /*override_op_name=*/OpName::kAvgPool3dOut,
+                                    SpatialDimMode::kRequireStatic));
     return MakeTensor(std::move(buffer));
   }
 
@@ -717,7 +730,7 @@ absl::Status AdaptiveAvgPool3dBackwardHelper(const at::Tensor& grad_output,
                grad_output, self, kernel_size, stride, padding,
                /*ceil_mode=*/false, /*count_include_pad=*/true,
                /*divisor_override=*/std::nullopt, grad_input, spatial_dim_count,
-               std::move(param_keys))
+               std::move(param_keys), SpatialDimMode::kRequireStatic)
         .status();
   }
 
@@ -816,7 +829,8 @@ at::Tensor AtenAdaptiveAvgPool2dBackward(const at::Tensor& grad_output,
                                 grad_output, self, kernel_size, stride, padding,
                                 /*ceil_mode=*/false, /*count_include_pad=*/true,
                                 /*divisor_override=*/std::nullopt, grad_input,
-                                spatial_dim_count, std::move(param_keys))
+                                spatial_dim_count, std::move(param_keys),
+                                SpatialDimMode::kRequireStatic)
                                 .status());
           return grad_input;
         }
