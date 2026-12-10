@@ -199,6 +199,8 @@ _AUDIO_MODEL_TYPES = (
     "audio-spectrogram-transformer",
     "audio_flamingo",
     "bark",
+    "bigvgan",
+    "canary",
     "clap",
     "cohere_asr",
     "csm",
@@ -208,20 +210,26 @@ _AUDIO_MODEL_TYPES = (
     "encodec",
     "fastspeech",
     "fastspeech2",
+    "fun_asr_nano",
+    "fun_asr_nano_encoder",
     "gemma3naudio",
     "gemma4_audio",
     "gemma4audio",
+    "glmasr_encoder",
     "granite-speech",
     "granite_speech",
     "higgs_audio_v2",
     "higgs_audio_v2_tokenizer",
     "hubert",
     "lasr_ctc",
+    "lasr_encoder",
     "mimi",
     "moonshine",
     "moonshine_streaming",
     "moshi",
     "musicgen",
+    "neucodec",
+    "omniasr",
     "omnitoken2wav",
     "parakeet",
     "parakeet_ctc",
@@ -236,6 +244,7 @@ _AUDIO_MODEL_TYPES = (
     "qwen2-audio",
     "qwen2_5_omni_audio_encoder",
     "qwen2_audio",
+    "qwen3_asr_encoder",
     "qwen3_omni_moe_audio_encoder",
     "scail",
     "sew",
@@ -244,6 +253,7 @@ _AUDIO_MODEL_TYPES = (
     "speecht5",
     "unispeech-sat",
     "univnet",
+    "vibevoice",
     "vibevoice_acoustic_tokenizer",
     "vibevoice_asr",
     "vits",
@@ -252,6 +262,7 @@ _AUDIO_MODEL_TYPES = (
     "wav2vec2",
     "wav2vec2-conformer",
     "wavlm",
+    "wavtokenizer",
     "whisper",
     "xcodec",
     "xcodec2",
@@ -299,6 +310,7 @@ _VISION_MODEL_TYPES = (
     "mobilenetv2",
     "oneformer",
     "owlv2",
+    "pe_video",
     "pixio",
     "poolformer",
     "pp_doclayout",
@@ -1448,7 +1460,8 @@ def _is_multimodal(
   if (
       "audio_encoder" in model_type
       or "audioencoder" in model_type
-      or model_type == "sam3_video"
+      or "bigvgan" in model_type
+      or model_type in {"audioflamingo3_encoder", "sam3_video"}
   ):
     return False
   return (

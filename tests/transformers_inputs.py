@@ -118,6 +118,7 @@ _VISION_LANGUAGE_MODEL_TYPES = (
 
 _VIDEO_MODEL_TYPES: frozenset[str] = frozenset({
     # go/keep-sorted start
+    "pe_video",
     "timesformer",
     "videomae",
     "videomt",
@@ -1858,13 +1859,36 @@ def _build_vision_inputs(
     num_frames = _cfg_int(
         ctx.config, "vision_config.num_frames", "num_frames", default=8
     )
-    dummy_video = ctx.randn(ctx.batch_size, num_frames, num_channels, h, w)
-    input_kwargs["pixel_values"] = dummy_video
-    if "vjepa2" in ctx.type_str:
+    if "pe_video" in ctx.type_str:
+      raw_timm_img_size = _cfg_lookup(
+          ctx.config,
+          "vision_config.model_args.img_size",
+          "video_config.vision_config.model_args.img_size",
+          "vision_config.image_size",
+      )
+      if isinstance(raw_timm_img_size, (list, tuple)) and raw_timm_img_size:
+        timm_img_size = safe_int(raw_timm_img_size[0], default=h, min_val=1)
+      else:
+        timm_img_size = safe_int(raw_timm_img_size, default=h, min_val=1)
+      dummy_video = ctx.randn(
+          ctx.batch_size, num_frames, num_channels, timm_img_size, timm_img_size
+      )
       input_kwargs["pixel_values_videos"] = dummy_video
-    elif "videomt" in ctx.type_str or "videoprism" in ctx.type_str:
-      input_kwargs["pixel_values_videos"] = dummy_video
-      input_kwargs.pop("pixel_values", None)
+      if ctx.model_type == "pe_video":
+        vocab_size = _cfg_int(
+            ctx.config, "text_config.vocab_size", "vocab_size", default=32000
+        )
+        input_kwargs.update(
+            _build_text_tokens(ctx, seq_len=8, vocab_size=vocab_size)
+        )
+    else:
+      dummy_video = ctx.randn(ctx.batch_size, num_frames, num_channels, h, w)
+      input_kwargs["pixel_values"] = dummy_video
+      if "vjepa2" in ctx.type_str:
+        input_kwargs["pixel_values_videos"] = dummy_video
+      elif "videomt" in ctx.type_str or "videoprism" in ctx.type_str:
+        input_kwargs["pixel_values_videos"] = dummy_video
+        input_kwargs.pop("pixel_values", None)
   elif any(k in ctx.type_str for k in _STEREO_PAIR_MODEL_TYPES):
     input_kwargs["pixel_values"] = ctx.randn(
         ctx.batch_size, 2, num_channels, h, w
@@ -1987,6 +2011,7 @@ def _build_w2v_bert_audio_inputs(
   enc_cfg = (
       ctx.config.get("encoder_config")
       or ctx.config.get("encoder")
+      or ctx.config.get("audio_config")
       or ctx.config
   )
   subsampling_channels = _cfg_lookup(
@@ -2166,6 +2191,7 @@ def _build_codec_audio_inputs(
     ctx: InputContext, input_kwargs: MutableMapping[str, Any]
 ) -> None:
   seq_len = ctx.shape[1] if ctx.shape and len(ctx.shape) > 1 else 16000
+  seq_len = max(seq_len, _min_feature_encoder_samples(ctx.config))
   channels = _cfg_int(ctx.config, "audio_channels", default=1)
   input_kwargs["input_values"] = ctx.randn(ctx.batch_size, channels, seq_len)
 
@@ -2266,6 +2292,7 @@ def _build_cohere_asr_audio_inputs(
   enc_cfg = (
       ctx.config.get("encoder_config")
       or ctx.config.get("encoder")
+      or ctx.config.get("audio_config")
       or ctx.config
   )
   num_mel = safe_int(
@@ -2376,18 +2403,17 @@ def _build_granite_audio_inputs(
       ctx.config.get("encoder_config")
       or ctx.config.get("encoder")
       or ctx.config.get("speech_config")
+      or ctx.config
   )
-  num_mel = safe_int(
-      (encoder_cfg.get("input_dim") or encoder_cfg.get("num_mel_bins"))
-      if encoder_cfg
-      else None,
-      default=160,
-      min_val=1,
-  )
+  num_mel = _cfg_int(encoder_cfg, "input_dim", "num_mel_bins", default=160)
+  if "granite_speech5" in ctx.type_str:
+    num_mel *= _cfg_int(encoder_cfg, "frame_stacking", "stride", default=4)
   window_size = _cfg_int(ctx.config, "window_size", default=15)
   downsample_rate = _cfg_int(ctx.config, "downsample_rate", default=5)
   audio_len = window_size  # nblocks = 1
   input_kwargs["input_features"] = ctx.randn(ctx.batch_size, audio_len, num_mel)
+  if "encoder" in ctx.type_str or "ctc" in ctx.type_str:
+    return
   # Calculate exact number of audio tokens expected by GraniteSpeech
   num_audio_tokens = window_size // downsample_rate
   audio_token_id = safe_int(
@@ -2420,21 +2446,37 @@ def _build_pe_audio_inputs(
     ctx: InputContext, input_kwargs: MutableMapping[str, Any]
 ) -> None:
   safe_seq_len = min(_get_max_seq_len(ctx.config), 16)
-  text_cfg = ctx.config.get("text_config")
-  vocab_size = safe_int(
-      ctx.config.get("vocab_size")
-      or (text_cfg.get("vocab_size") if text_cfg else None),
-      default=32000,
-      min_val=1,
-  )
-  input_kwargs.update(
-      _build_text_tokens(ctx, seq_len=safe_seq_len, vocab_size=vocab_size)
-  )
-  audio_cfg = ctx.config.get("audio_config")
+  if "encoder" not in ctx.type_str:
+    text_cfg = ctx.config.get("text_config")
+    vocab_size = safe_int(
+        ctx.config.get("vocab_size")
+        or (text_cfg.get("vocab_size") if text_cfg else None),
+        default=32000,
+        min_val=1,
+    )
+    input_kwargs.update(
+        _build_text_tokens(ctx, seq_len=safe_seq_len, vocab_size=vocab_size)
+    )
+  audio_cfg = ctx.config.get("audio_config") or ctx.config
   dac_cfg = audio_cfg.get("dac_config") if audio_cfg else None
   hop_length = _cfg_int(dac_cfg, "hop_length", default=1920)
   audio_len = safe_seq_len * hop_length
   input_kwargs["input_values"] = ctx.randn(ctx.batch_size, 1, audio_len)
+  if "pe_audio_video_encoder" in ctx.type_str:
+    num_channels = get_num_channels(ctx.config)
+    raw_img = _cfg_lookup(
+        ctx.config,
+        "video_config.vision_config.model_args.img_size",
+        "vision_config.model_args.img_size",
+    )
+    img_size = (
+        safe_int(raw_img[0], default=224, min_val=1)
+        if isinstance(raw_img, (list, tuple)) and raw_img
+        else safe_int(raw_img, default=224, min_val=1)
+    )
+    input_kwargs["pixel_values_videos"] = ctx.randn(
+        ctx.batch_size, 4, num_channels, img_size, img_size
+    )
 
 
 def _build_qwen_omni_audio_encoder_inputs(
@@ -2452,6 +2494,45 @@ def _build_qwen_omni_audio_encoder_inputs(
   input_kwargs["feature_lens"] = ctx.full(
       (ctx.batch_size,), frames_per_sample, dtype=torch.long
   )
+
+
+def _build_standalone_audio_encoder_inputs(
+    ctx: InputContext, input_kwargs: MutableMapping[str, Any]
+) -> None:
+  """Builds input_features (and optional mask) for standalone audio encoders."""
+  if "fun_asr_nano_encoder" in ctx.type_str:
+    input_dim = _cfg_int(
+        ctx.config,
+        "input_size",
+        default=_cfg_int(ctx.config, "num_mel_bins", default=80)
+        * _cfg_int(ctx.config, "num_stacked_frames", default=7),
+    )
+    seq_len = 16
+    input_kwargs["input_features"] = ctx.randn(
+        ctx.batch_size, seq_len, input_dim
+    )
+    input_kwargs["input_features_mask"] = ctx.ones(
+        (ctx.batch_size, seq_len), dtype=torch.long
+    )
+    return
+
+  num_mel = _cfg_int(ctx.config, "num_mel_bins", "feature_size", default=128)
+  if "qwen3_asr_encoder" in ctx.type_str:
+    n_window = _cfg_int(ctx.config, "n_window", default=50)
+    frames = n_window * 2
+    input_kwargs["input_features"] = ctx.randn(ctx.batch_size, num_mel, frames)
+    input_kwargs["input_features_mask"] = ctx.ones(
+        (ctx.batch_size, frames), dtype=torch.long
+    )
+    return
+
+  max_positions = _cfg_int(ctx.config, "max_source_positions", default=1500)
+  frames = max_positions * 2
+  input_kwargs["input_features"] = ctx.randn(ctx.batch_size, num_mel, frames)
+  if "audioflamingo3_encoder" in ctx.type_str:
+    input_kwargs["input_features_mask"] = ctx.ones(
+        (ctx.batch_size, frames), dtype=torch.long
+    )
 
 
 _AUDIO_EXTRA_BUILDERS: tuple[tuple[_Matcher, _Builder], ...] = (
@@ -2476,21 +2557,48 @@ _AUDIO_EXTRA_BUILDERS: tuple[tuple[_Matcher, _Builder], ...] = (
     ),
     (
         _type_contains(
-            "w2v-bert",
-            "wav2vec2-bert",
-            "lasr_ctc",
-            "parakeet",
-            "nemotron",
-            "gemma4_audio",
-            "gemma4audio",
-            "qwen2_audio",
-            "qwen2-audio",
-            "qwen2audio",
-            "qwen2a",
+            "audioflamingo3_encoder",
+            "fun_asr_nano_encoder",
+            "glmasr_encoder",
+            "qwen3_asr_encoder",
+            "voxtral_encoder",
+        ),
+        _build_standalone_audio_encoder_inputs,
+    ),
+    (
+        lambda ctx: (
+            "nemo_speechlm" not in ctx.type_str
+            and any(
+                k in ctx.type_str
+                for k in (
+                    "w2v-bert",
+                    "wav2vec2-bert",
+                    "lasr_ctc",
+                    "lasr_encoder",
+                    "parakeet",
+                    "nemotron",
+                    "gemma4_audio",
+                    "gemma4audio",
+                    "qwen2_audio",
+                    "qwen2-audio",
+                    "qwen2audio",
+                    "qwen2a",
+                )
+            )
         ),
         _build_w2v_bert_audio_inputs,
     ),
     (_type_contains("gemma3n", "usm"), _build_gemma3n_audio_inputs),
+    (
+        _type_contains("bigvgan"),
+        lambda ctx, kw: kw.update({
+            "mel_spectrogram": ctx.randn(
+                ctx.batch_size,
+                _cfg_int(ctx.config, "mel_dim", "num_mel_bins", default=80),
+                32,
+            )
+        }),
+    ),
     (
         _type_contains("omnitoken2wav", "scail"),
         _build_omnitoken2wav_audio_inputs,
@@ -2502,21 +2610,29 @@ _AUDIO_EXTRA_BUILDERS: tuple[tuple[_Matcher, _Builder], ...] = (
     ),
     (_type_contains("moshi"), _build_moshi_audio_inputs),
     (
-        _type_contains(
-            "glmasr",
-            "glm_asr",
-            "glm-asr",
-            "qwen3_asr",
-            "qwen3-asr",
-            "qwen3asr",
-            "vibevoice_asr",
-            "vibevoice-asr",
-            "vibevoiceasr",
+        lambda ctx: (
+            any(
+                k in ctx.type_str
+                for k in (
+                    "fun_asr_nano",
+                    "glmasr",
+                    "glm_asr",
+                    "glm-asr",
+                    "nemo_speechlm",
+                    "qwen3_asr",
+                    "qwen3-asr",
+                    "qwen3asr",
+                    "vibevoice_asr",
+                    "vibevoice-asr",
+                    "vibevoiceasr",
+                )
+            )
+            or ctx.model_type in {"omniasr", "vibevoice"}
         ),
         _build_glmasr_audio_inputs,
     ),
     (
-        _type_contains("cohere_asr", "cohere-asr"),
+        _type_contains("canary", "cohere_asr", "cohere-asr"),
         _build_cohere_asr_audio_inputs,
     ),
     (
@@ -2536,12 +2652,30 @@ _AUDIO_EXTRA_BUILDERS: tuple[tuple[_Matcher, _Builder], ...] = (
     (_type_contains("univnet"), _build_univnet_audio_inputs),
     (_type_contains("xcodec2"), _build_xcodec2_audio_inputs),
     (
+        _type_contains("neucodec"),
+        lambda ctx, kw: kw.update({
+            "input_values": ctx.randn(ctx.batch_size, 1, 16000),
+            "input_features": ctx.randn(
+                ctx.batch_size,
+                100,
+                _cfg_int(
+                    ctx.config,
+                    "semantic_model_config.feature_projection_input_dim",
+                    "semantic_model_config.num_mel_bins",
+                    default=160,
+                ),
+            ),
+        }),
+    ),
+    (
         _type_contains(
             "dac",
             "encodec",
             "higgs_audio_v2_tokenizer",
             "mimi",
+            "omniasr_ctc",
             "vibevoice_acoustic_tokenizer",
+            "wavtokenizer",
             "xcodec",
         ),
         _build_codec_audio_inputs,
@@ -2582,8 +2716,8 @@ def _min_feature_encoder_samples(config: Any) -> int:
     The receptive field of one frame, or 0 if the model has no convolutional
     feature encoder.
   """
-  kernels = _cfg_lookup(config, "conv_kernel")
-  strides = _cfg_lookup(config, "conv_stride")
+  kernels = _cfg_lookup(config, "conv_kernel", "audio_config.conv_kernel")
+  strides = _cfg_lookup(config, "conv_stride", "audio_config.conv_stride")
   if not isinstance(kernels, Sequence) or not isinstance(strides, Sequence):
     return 0
   samples = 1
@@ -3181,6 +3315,10 @@ def _build_multimodal_inputs(ctx: InputContext) -> dict[str, Any]:
       elif "llava_next" in ctx.model_type:
         input_kwargs["pixel_values"] = ctx.randn(
             batch_size, 3, num_channels, image_size, image_size
+        )
+      elif "instructblipvideo" in ctx.model_type:
+        input_kwargs["pixel_values"] = ctx.randn(
+            batch_size, 4, num_channels, image_size, image_size
         )
       elif "tvp" in ctx.type_str:
         input_kwargs["pixel_values"] = ctx.randn(
