@@ -262,11 +262,6 @@ torch_tpu_py_test(
     name = "compile_cache_process_groups_test",
     timeout = "long",
     srcs = ["compile_cache_process_groups_test.py"],
-    nopresubmit_oss = "TODO(b/568095515): Flaking in GitHub TPU v7 presubmit with START_SESSION failed.",
-    oss_presubmit_tpu_generation = tpu_gen(
-        "v7",
-        reason = "Only multi-core-per-chip TPU v7x has a non-identity rank-to-device mapping",
-    ),
     tags = if_oss(
         ["exclusive"],
         [],
@@ -274,8 +269,7 @@ torch_tpu_py_test(
         "noasan",  # TODO(b/497035517): fix the test in asan mode.
         "nomsan",  # TODO(b/497035517): fix the test in msan mode.
         "notsan",  # TODO(b/497035517): fix the test in tsan mode.
-        "ok-to-wait-for-v7x-in-presubmit",
-        "requires-tpu-v7x:4",
+        "requires-tpu-v5lite:8",
     ],
     deps = [
         ":continuous_test_utils",

@@ -12,14 +12,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Tests SingleTraceTrainer on SimpleFSDP (DTensor) models with 2 ranks.
+"""Tests SingleTraceTrainer on SimpleFSDP (DTensor) models across ranks.
 
-With `--device=cpu` (the default) the ranks use gloo and the traced step runs
-uncompiled (`compile_fn` returns the FX graph). With `--device=tpu` they use
-`tpu_dist` and StaticCompiler, with every forward wrapped in
-`spmd_safe`. Either way the trained losses and parameter shards are compared
-against eager SimpleFSDP plus the same functional optimizer applied to the
-local gradient shards.
+With `--device=cpu` (the default) 2 ranks use gloo and the traced step runs
+uncompiled (`compile_fn` returns the FX graph). With `--device=tpu` all host
+devices (e.g. 8 ranks on TPU v5e) use `tpu_dist` and StaticCompiler, with
+every forward wrapped in `spmd_safe`. Either way the trained losses and
+parameter shards are compared against eager SimpleFSDP plus the same
+functional optimizer applied to the local gradient shards.
 """
 
 from collections.abc import Mapping, Sequence
@@ -48,7 +48,7 @@ _DEVICE = flags.DEFINE_enum(
     "device", "cpu", ["cpu", "tpu"], "Device the ranks train on."
 )
 
-_WORLD_SIZE = 2
+_CPU_WORLD_SIZE = 2
 _BATCH = 4
 _IN_DIM = 16
 _HIDDEN = 32
@@ -60,10 +60,11 @@ _TOLERANCES = {"cpu": {}, "tpu": {"atol": 2e-3, "rtol": 2e-3}}
 class _Mlp(nn.Module):
   """Two linear layers and a buffer, with the first block checkpointed.
 
-  Under fully sharded SimpleFSDP with 2 ranks, `fc1` (dim 0 = 32) is sharded
-  and `fc2` (dim 0 = 1 < world size) is replicated. Activation checkpointing
-  recomputes `fc1` (and its all-gather) in backward, as in the torchtitan
-  benchmarks. `unused` never contributes to the loss.
+  Under fully sharded SimpleFSDP across multiple ranks (2 on CPU, 8 on v5e),
+  `fc1` (dim 0 = 32) is sharded and `fc2` (dim 0 = 1 < world size) is
+  replicated. Activation checkpointing recomputes `fc1` (and its all-gather) in
+  backward, as in the torchtitan benchmarks. `unused` never contributes to the
+  loss.
   """
 
   def __init__(self, with_unused: bool = False):
@@ -114,7 +115,7 @@ class _BufferOnly(nn.Module):
 
 def _mesh(device: str) -> torch.distributed.device_mesh.DeviceMesh:
   return torch.distributed.device_mesh.init_device_mesh(
-      device, (_WORLD_SIZE,), mesh_dim_names=("fsdp",)
+      device, (torch.distributed.get_world_size(),), mesh_dim_names=("fsdp",)
   )
 
 
@@ -193,7 +194,9 @@ def _eager_reference(
 class DistributedSingleTraceTrainerTest(
     continuous_test_utils.TpuMultiProcContinuousTest
 ):
-  world_size = _WORLD_SIZE
+  # Used for CPU gloo tests; on TPU, TpuMultiProcContinuousTest._get_world_size
+  # overrides this with distributed_utils.get_tpu_device_count() (8 on v5e).
+  world_size = _CPU_WORLD_SIZE
 
   @classmethod
   def _resolved_device_type(cls) -> str:
