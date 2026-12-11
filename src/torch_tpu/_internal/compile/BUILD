@@ -244,6 +244,7 @@ pybind_extension(
         "//csrc/eager:tensor_to_buffer",
         "//csrc/internal/compile:compiled_mode",
         "//csrc/internal/compile:dispatch_scan",
+        "//csrc/internal/compile:dispatch_while_loop",
         "//csrc/internal/dynamism:dynamism_ops",
         "//csrc/ops:op_builder_utils",
         "//csrc/ops:op_names",

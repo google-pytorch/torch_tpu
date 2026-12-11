@@ -53,6 +53,12 @@ namespace torch_tpu {
 // messages.
 [[nodiscard]] std::string_view ToShortString(mlir::ElementType element_type);
 
+// Formats an `mlir::ElementType` for error messages using its PyTorch dtype
+// name when mapped, falling back to `ToShortString` for element types without a
+// PyTorch `ScalarType` mapping (e.g. FP6/FP8 variants).
+[[nodiscard]] std::string_view FormatElementTypeForError(
+    mlir::ElementType element_type);
+
 // Validates that `size` is a valid tensor size, and returns that size in bytes.
 // Sizes must have no negative dimensions, and the total size of the tensor
 // in bytes must fit in an int64_t. Returns an error if the given type is not

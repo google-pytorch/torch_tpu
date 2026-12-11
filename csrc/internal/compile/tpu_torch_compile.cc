@@ -65,6 +65,7 @@
 #include "csrc/eager/tensor_to_buffer.h"
 #include "csrc/internal/compile/compiled_mode.h"
 #include "csrc/internal/compile/dispatch_scan.h"
+#include "csrc/internal/compile/dispatch_while_loop.h"
 #include "csrc/internal/dynamism/dynamism_ops.h"
 #include "csrc/ops/op_builder_utils.h"
 #include "csrc/ops/op_names.h"
@@ -2559,6 +2560,11 @@ TT_PYBIND11_MODULE(tpu_torch_compile, m) {
         py::arg("inputs"), py::arg("body_module"), py::arg("scan_direction"),
         py::arg("dim"), py::arg("num_scan_inputs"),
         "Creates a deferred associative scan operation and returns the output "
+        "tensors.");
+  m.def("create_while_loop_op", &PyCreateWhileLoopOp, py::arg("carries"),
+        py::arg("additional_inputs"), py::arg("cond_module"),
+        py::arg("body_module"),
+        "Creates a deferred while_loop operation and returns the final carry "
         "tensors.");
 }
 

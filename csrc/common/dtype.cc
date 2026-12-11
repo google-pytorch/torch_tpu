@@ -603,6 +603,49 @@ std::string_view ToShortString(const mlir::ElementType element_type) {
   }
 }
 
+std::string_view FormatElementTypeForError(
+    const mlir::ElementType element_type) {
+  switch (element_type) {
+    // Elements with an at::ScalarType mapping in ToScalarType above.
+    // Deliberately no default case so new mlir::ElementType values are checked
+    // at compile time.
+    case mlir::ElementType::PRED:
+    case mlir::ElementType::I2:
+    case mlir::ElementType::I4:
+    case mlir::ElementType::I8:
+    case mlir::ElementType::I16:
+    case mlir::ElementType::I32:
+    case mlir::ElementType::I64:
+    case mlir::ElementType::UI2:
+    case mlir::ElementType::UI4:
+    case mlir::ElementType::UI8:
+    case mlir::ElementType::UI16:
+    case mlir::ElementType::UI32:
+    case mlir::ElementType::UI64:
+    case mlir::ElementType::BF16:
+    case mlir::ElementType::F16:
+    case mlir::ElementType::F32:
+    case mlir::ElementType::F64:
+    case mlir::ElementType::F4E2M1FN:
+    case mlir::ElementType::F8E4M3:
+    case mlir::ElementType::F8E4M3FN:
+    case mlir::ElementType::F8E4M3FNUZ:
+    case mlir::ElementType::F8E5M2:
+    case mlir::ElementType::F8E5M2FNUZ:
+    case mlir::ElementType::F8E8M0FNU:
+    case mlir::ElementType::COMPLEXF32:
+    case mlir::ElementType::COMPLEXF64:
+      return ToString(element_type);
+    // These types have no at::ScalarType mapping in ToScalarType above.
+    case mlir::ElementType::F6E2M3FN:
+    case mlir::ElementType::F6E3M2FN:
+    case mlir::ElementType::F8E3M4:
+    case mlir::ElementType::F8E4M3B11FNUZ:
+    case mlir::ElementType::F8E5M3FNU:
+      return ToShortString(element_type);
+  }
+}
+
 namespace {
 
 bool IsSupportedBufferType(mlir::ElementType type) {
