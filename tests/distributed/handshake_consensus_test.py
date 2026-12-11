@@ -537,6 +537,36 @@ class RejectedProgramsTest(_ConsensusTestCase):
         self.submit(1, {group_0_1: claim_c}), {0: False, 1: False, 2: False}
     )
 
+  def test_complete_non_latest_part_accepted_when_rank_settles_in_same_submit(
+      self,
+  ) -> None:
+    # Rank 0 mismatches rank 1 on `group_0_1` while also claiming `group_0_2`,
+    # so rank 2 is a lagging rank of rank 0.
+    group_0_1 = ProcessGroupId([0, 1])
+    group_0_2 = ProcessGroupId([0, 2])
+    group_0_3 = ProcessGroupId([0, 3])
+    group_4_5 = ProcessGroupId([4, 5])
+    pre_0 = _Claim(0, 1, "pre_0")
+    self.assertEmpty(self.submit(0, {group_0_1: pre_0, group_0_2: pre_0}))
+    self.assertEqual(
+        self.submit(1, {group_0_1: _Claim(0, 1, "pre_1")}),
+        {0: False, 1: False},
+    )
+
+    # Ranks 0 and 3 form a complete pending part K on `group_0_3`, held back
+    # only because rank 0 waits for rank 2 on `group_0_2`. Rank 4 starts a
+    # separate incomplete pending part so K is not `latest_pending_part`.
+    self.assertEmpty(self.submit(0, {group_0_3: _Claim(0, 1, "k")}))
+    self.assertEmpty(self.submit(3, {group_0_3: _Claim(0, 1, "k")}))
+    self.assertEmpty(self.submit(4, {group_4_5: _Claim(0, 1, "p")}))
+
+    # Rank 2 gets rejected by R1 on `group_0_2`, settling rank 0 mid-submit.
+    # R2 must still accept complete part K in this submit.
+    self.assertEqual(
+        self.submit(2, {group_0_2: _Claim(0, 1, "r")}),
+        {0: True, 2: False, 3: True},
+    )
+
 
 class ContractViolationsTest(seed_test_utils.RepeatableTest):
   """Requests that do not continue where the previous ones of the rank ended.
@@ -627,6 +657,33 @@ class ContractViolationsTest(seed_test_utils.RepeatableTest):
         submit(0, group_0_2, _Claim(1, 2, "a")), {0: False, 1: True, 3: True}
     )
 
+  def test_empty_request_of_unsettled_rank_waits_until_settled(self) -> None:
+    group_0_1_2 = ProcessGroupId([0, 1, 2])
+    self.assertEmpty(
+        self.consensus.submit(_request(0, {group_0_1_2: _Claim(0, 1, "a")}))
+    )
+    self.assertEqual(
+        _handshake_successes(
+            self.consensus.submit(_request(1, {group_0_1_2: _Claim(0, 1, "b")}))
+        ),
+        {0: False, 1: False},
+    )
+
+    # Outside debug mode a request may claim no process groups. It must still
+    # wait until rank 0 is settled.
+    empty_request = CollectiveHandshakeRequest(
+        pg_collective_counts=RankCollectiveCounts({}),
+        executable_unique_identifier="empty",
+        rank=0,
+    )
+    self.assertEmpty(self.consensus.submit(empty_request))
+    self.assertEqual(
+        _handshake_successes(
+            self.consensus.submit(_request(2, {group_0_1_2: _Claim(0, 1, "a")}))
+        ),
+        {0: True, 2: False},
+    )
+
 
 class ProcessGroupStateTest(seed_test_utils.RepeatableTest):
   """Tests for the state of one process group."""
@@ -660,6 +717,16 @@ class ProcessGroupStateTest(seed_test_utils.RepeatableTest):
 
     self.assertTrue(self.state.mismatch_rule_applies(_Claim(1, 3, "a")))
     self.assertFalse(self.state.mismatch_rule_applies(_Claim(2, 3, "a")))
+
+  def test_mismatch_rule_applies_to_claimants(self) -> None:
+    self.assertFalse(self.state.mismatch_rule_applies_to_claimants())
+
+    self.state.advance_rank(0, 1)
+    self.state.set_claim(_Claim(1, 3, "a"), _PendingClusterPart([]))
+    self.assertFalse(self.state.mismatch_rule_applies_to_claimants())
+
+    self.state.advance_rank(0, 2)
+    self.assertTrue(self.state.mismatch_rule_applies_to_claimants())
 
   def test_has_rank_without_response_before_tracks_minimum_across_levels(
       self,
@@ -783,6 +850,19 @@ class PendingRequestsTest(seed_test_utils.RepeatableTest):
     pending_part = self.pending.pending_part_of_rank[0]
     self.assertEqual(pending_part.num_missing_claims, 1)
     self.assertFalse(pending_part.is_complete())
+
+  def test_complete_pending_parts_tracks_complete_parts_until_removed(
+      self,
+  ) -> None:
+    self.add_request(0, [self.group_0_1])
+    self.assertEmpty(self.pending.complete_pending_parts)
+
+    self.add_request(1, [self.group_0_1])
+    complete_part = self.pending.pending_part_of_rank[0]
+    self.assertCountEqual(self.pending.complete_pending_parts, [complete_part])
+
+    self.pending.remove_pending_part(complete_part)
+    self.assertEmpty(self.pending.complete_pending_parts)
 
   def test_removed_pending_part_leaves_no_request_and_no_claimant(self) -> None:
     self.add_request(0, [self.group_0_1])
@@ -945,7 +1025,53 @@ class RulesOnPendingClusterPartsTest(seed_test_utils.RepeatableTest):
     # Rank 1 gets a response for collective 0, so R1 now applies to the pending
     # request of rank 0.
     self.consensus._states[group_0_1].advance_rank(1, 1)
-    responses = self.consensus._apply_mismatch_rule()
+    rejected = self.consensus._with_process_group_claims(
+        _request(1, {group_0_1: _Claim(0, 1, "b")})
+    )
+    responses = self.consensus._apply_mismatch_rule(rejected)
+
+    self.assertEqual(_handshake_successes(responses), {0: False})
+    self.assertFalse(self.consensus._pending.has_request_of(0))
+
+  def test_mismatch_rule_skips_unrelated_pending_parts(self) -> None:
+    group_0_1 = ProcessGroupId([0, 1])
+    group_2_3 = ProcessGroupId([2, 3])
+    self.assertEmpty(
+        self.consensus.submit(_request(0, {group_0_1: _Claim(0, 1, "a")}))
+    )
+    self.assertEmpty(
+        self.consensus.submit(_request(2, {group_2_3: _Claim(0, 1, "b")}))
+    )
+
+    # Advance both groups so `group_2_3` would also mismatch under a full scan.
+    self.consensus._states[group_0_1].advance_rank(1, 1)
+    self.consensus._states[group_2_3].advance_rank(3, 1)
+    rejected = self.consensus._with_process_group_claims(
+        _request(1, {group_0_1: _Claim(0, 1, "c")})
+    )
+    responses = self.consensus._apply_mismatch_rule(rejected)
+
+    self.assertEqual(_handshake_successes(responses), {0: False})
+    self.assertFalse(self.consensus._pending.has_request_of(0))
+    self.assertTrue(self.consensus._pending.has_request_of(2))
+
+  def test_mismatch_rule_rejects_part_once_when_matched_on_two_groups(
+      self,
+  ) -> None:
+    group_0_1 = ProcessGroupId([0, 1])
+    group_0_2 = ProcessGroupId([0, 2])
+    claim = _Claim(0, 1, "a")
+    self.assertEmpty(
+        self.consensus.submit(_request(0, {group_0_1: claim, group_0_2: claim}))
+    )
+
+    self.consensus._states[group_0_1].advance_rank(1, 1)
+    self.consensus._states[group_0_2].advance_rank(2, 1)
+    rejected_claim = _Claim(0, 1, "b")
+    rejected = self.consensus._with_process_group_claims(
+        _request(1, {group_0_1: rejected_claim, group_0_2: rejected_claim})
+    )
+    responses = self.consensus._apply_mismatch_rule(rejected)
 
     self.assertEqual(_handshake_successes(responses), {0: False})
     self.assertFalse(self.consensus._pending.has_request_of(0))
