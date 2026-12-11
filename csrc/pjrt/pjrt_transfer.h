@@ -71,6 +71,13 @@ class HostToDeviceTransfer {
       std::vector<uint8_t> backing_data, mlir::ElementType element_type,
       absl::Span<const int64_t> dimensions);
 
+  // Like FromBytesVector, except that it uses `layout` instead of reading the
+  // thread-local `LayoutContextState`.
+  [[nodiscard]] static HostToDeviceTransfer FromBytesVectorWithLayout(
+      std::vector<uint8_t> backing_data, mlir::ElementType element_type,
+      absl::Span<const int64_t> dimensions,
+      std::optional<std::shared_ptr<const xla::Layout>> layout);
+
   // Starts the transfer, and returns the DeviceBufferRef that will hold the
   // transferred data.
   // Idempotent; repeated calls will return the same DeviceBufferRef.
@@ -116,8 +123,9 @@ class HostToDeviceTransfer {
     // The backing data for the host data, if one is provided.
     std::vector<uint8_t> backing_data;
     // The device layout of the transfer (`LayoutContextState` at definition
-    // time, or the explicit layout passed to FromTensorWithLayout). This is
-    // determined when the transfer is defined, **not** when it is run.
+    // time, or the explicit layout passed to FromTensorWithLayout /
+    // FromBytesVectorWithLayout). This is determined when the transfer is
+    // defined, **not** when it is run.
     std::optional<std::shared_ptr<const xla::Layout>> layout = std::nullopt;
   };
 

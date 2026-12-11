@@ -199,6 +199,7 @@ torch_tpu_cc_library(
         "//csrc/common:error_utils",
         "//csrc/eager:device_buffer",
         "//csrc/eager:device_gen_impl",
+        "//csrc/eager:eager_mode",
         "//csrc/eager:tensor_to_buffer",
         "//shims/torch:aten_headers",
         "//shims/torch/c10/util:base_headers",

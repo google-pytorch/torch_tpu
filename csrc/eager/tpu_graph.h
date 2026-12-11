@@ -101,6 +101,12 @@ namespace torch_tpu {
 //   CPU tensor's storage was resized, if a captured CPU tensor was unpinned,
 //   or if an input's host-pinning placement or on-device layout changed after
 //   capture.
+// - Accessing a generator during capture isolates its state from other threads
+//   until capture ends and advances its device-resident offset across replays
+//   (unless reseeded outside capture). Helpers that save and restore full RNG
+//   state tensors (such as `torch.utils.checkpoint(...,
+//   preserve_rng_state=True)` and `fork_rng`) are not supported inside capture
+//   because reading or setting generator states raises during capture.
 //
 // Thread safety:
 // - Methods on a `TpuGraphImpl` instance are serialized by `mu_`.

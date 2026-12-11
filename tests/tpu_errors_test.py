@@ -69,6 +69,7 @@ from torch_tpu._internal.compile import flex_attention as tpu_flex_attention
 from torch_tpu._internal.compile import split_compiler
 from torch_tpu._internal.compile import tpu_torch_compile
 from torch_tpu._internal.compile.compiler import StaticCompiler
+from torch_tpu._internal.device import _device_ops_backend
 from torch_tpu._internal.distributed import distributed as internal_distributed
 from torch_tpu._internal.distributed import spmd_util
 from torch_tpu._internal.export import export as torch_tpu_export
@@ -5916,6 +5917,48 @@ module {
       with execution_mode.set_eager_mode(EagerMode._INTERNAL_COMPILE_FX_GRAPH):
         torch.manual_seed(42)
 
+  @et.why_tpu_only("Export-mode generators are TPU-specific.")
+  def test_graphsafe_set_state_rejects_export_mode_generator(self):
+    local_gen = torch.Generator(device="tpu")
+    local_gen.manual_seed(1234)
+    alias_gen = local_gen.graphsafe_get_state()
+    state_before = local_gen.get_state()
+    placeholder_gen = (
+        _device_ops_backend.make_export_mode_placeholder_generator(
+            local_gen.device.index
+        )
+    )
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""graphsafe_set_state(): cannot set an eager TPU generator to an export-mode generator state""",
+    ):
+      local_gen.graphsafe_set_state(placeholder_gen)
+    self.assertTrue(torch.equal(local_gen.get_state(), state_before))
+    self.assertTrue(torch.equal(alias_gen.get_state(), state_before))
+
+  @parameterized.named_parameters(
+      ("zero_bytes", 0, 0),
+      ("truncated_bytes", 8, 0),
+      ("offset_exceeds_storage", 16, 8),
+  )
+  @et.why_tpu_only(
+      "CUDA generator set_state() omits backing storage bounds validation."
+  )
+  def test_generator_set_state_storage_out_of_bounds(
+      self, resized_nbytes: int, offset: int
+  ):
+    gen = torch.Generator(device="tpu")
+    state_before = gen.get_state()
+    bad_state = torch.zeros(32, dtype=torch.uint8)[offset : offset + 16]
+    bad_state.untyped_storage().resize_(resized_nbytes)
+
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu=f"""set_state(): expected rng state storage to hold at least 16 bytes at offset {offset}, got {resized_nbytes} bytes""",
+    ):
+      gen.set_state(bad_state)
+    self.assertTrue(torch.equal(gen.get_state(), state_before))
+
   @et.why_tpu_only("TorchTPU specific eager mode")
   def test_record_event_during_fx_trace(self):
     with et.assert_raises_message(
@@ -9305,13 +9348,11 @@ class TpuGraphErrorsTest(et.TpuOnlyErrorTestBase):
     pinned = torch.zeros(2).pin_memory()
     pinned_scalar = torch.zeros(1).pin_memory()
 
+    torch.manual_seed(1234)
     generator = torch.tpu.default_generators[device_idx]
-    local_generator = torch.Generator(device=device)
     offset_before = generator.get_offset()
-    state_before = generator.get_state()
-    local_state_before = local_generator.get_state()
+    rng_state = generator.get_state()
 
-    probs = torch.full((2,), 0.5, device=device)
     cow_base = torch.tensor([1.0, 2.0], device=device)
     lazy = torch._lazy_clone(cow_base)
     recorded_event = torch.Event(device=device)
@@ -9446,82 +9487,52 @@ class TpuGraphErrorsTest(et.TpuOnlyErrorTestBase):
         _run_in_other_thread(x.cpu)
 
       with et.assert_raises_message(
-          NotImplementedError,
-          tpu="""uniform_(): random number generation while capturing a graph is not supported yet""",
+          RuntimeError,
+          tpu="""cannot construct a new generator while capturing a graph""",
       ):
-        x.uniform_()
+        torch.Generator(device=device)
 
       with et.assert_raises_message(
-          NotImplementedError,
-          tpu="""normal(): random number generation while capturing a graph is not supported yet""",
+          RuntimeError,
+          tpu="""set_current_seed(): cannot set the seed of a generator while capturing a graph, except to its current seed""",
       ):
-        _ = torch.normal(x, x)
+        generator.manual_seed(4321)
 
       with et.assert_raises_message(
-          NotImplementedError,
-          tpu="""bernoulli(): random number generation while capturing a graph is not supported yet""",
-      ):
-        _ = torch.bernoulli(probs)
-
-      with et.assert_raises_message(
-          NotImplementedError,
-          tpu="""uniform_(): random number generation while capturing a graph is not supported yet""",
-      ):
-        x.uniform_(generator=local_generator)
-
-      with et.assert_raises_message(
-          NotImplementedError,
-          tpu="""set_current_seed(): random number generation while capturing a graph is not supported yet""",
-      ):
-        local_generator.manual_seed(4321)
-
-      with et.assert_raises_message(
-          NotImplementedError,
-          tpu="""set_offset(): random number generation while capturing a graph is not supported yet""",
+          RuntimeError,
+          tpu="""set_offset(): cannot set the offset of a generator while capturing a graph""",
       ):
         generator.set_offset(0)
 
       with et.assert_raises_message(
-          NotImplementedError,
-          tpu="""get_offset(): random number generation while capturing a graph is not supported yet""",
+          RuntimeError,
+          tpu="""clone_state(): cannot clone a generator while capturing a graph""",
       ):
-        _ = generator.get_offset()
+        _ = generator.clone_state()
 
       with et.assert_raises_message(
-          NotImplementedError,
-          tpu="""current_seed(): random number generation while capturing a graph is not supported yet""",
+          RuntimeError,
+          tpu="""get_offset(): cannot read the offset of a generator while capturing a graph""",
       ):
-        _ = generator.initial_seed()
+        generator.get_offset()
 
       with et.assert_raises_message(
-          NotImplementedError,
-          tpu="""get_state(): random number generation while capturing a graph is not supported yet""",
+          RuntimeError,
+          tpu="""seed(): cannot seed a generator randomly while capturing a graph""",
       ):
-        _ = generator.get_state()
+        generator.seed()
 
       with et.assert_raises_message(
-          NotImplementedError,
-          tpu="""set_state(): random number generation while capturing a graph is not supported yet""",
+          RuntimeError,
+          tpu="""get_state(): cannot read the state of a generator while capturing a graph""",
       ):
-        generator.set_state(state_before)
+        generator.get_state()
 
       with et.assert_raises_message(
-          NotImplementedError,
-          tpu="""graphsafe_get_state(): random number generation while capturing a graph is not supported yet""",
+          RuntimeError,
+          tpu="""set_state(): cannot set the state of a generator while capturing a graph""",
       ):
-        _ = generator.graphsafe_get_state()
-
-      with et.assert_raises_message(
-          NotImplementedError,
-          tpu="""graphsafe_set_state(): random number generation while capturing a graph is not supported yet""",
-      ):
-        generator.graphsafe_set_state(local_generator)
-
-      with et.assert_raises_message(
-          NotImplementedError,
-          tpu="""clone_state(): random number generation while capturing a graph is not supported yet""",
-      ):
-        _ = local_generator.clone_state()
+        generator.set_state(rng_state)
 
       with execution_mode.set_eager_mode(EagerMode._INTERNAL_COMPILE_FX_GRAPH):
         with et.assert_raises_message(
@@ -9535,21 +9546,20 @@ class TpuGraphErrorsTest(et.TpuOnlyErrorTestBase):
     # Rejected ops must leave tensor contents and generator state untouched.
     utils.assert_close(x.cpu(), torch.ones(2))
     self.assertEqual(generator.get_offset(), offset_before)
-    self.assertTrue(torch.equal(generator.get_state(), state_before))
-    self.assertTrue(
-        torch.equal(local_generator.get_state(), local_state_before)
-    )
+    self.assertTrue(torch.equal(generator.get_state(), rng_state))
 
     # Re-recording an existing event during capture must not free its snapshot.
     recorded_event.synchronize()
 
-    tt_testing.reset_default_device_generators()
     try:
       g_gen = torch.accelerator.Graph()
       with stream, g_gen:
+        # capture_begin() pre-initializes default generators; reset them during
+        # capture to verify uninitialized capture access raises cleanly.
+        tt_testing.reset_default_device_generators()
         with et.assert_raises_message(
-            NotImplementedError,
-            tpu="""manual_seed(): random number generation while capturing a graph is not supported yet""",
+            RuntimeError,
+            tpu="""manual_seed(): cannot initialize the default generator while capturing a graph""",
         ):
           torch.tpu.manual_seed(4321)
     finally:

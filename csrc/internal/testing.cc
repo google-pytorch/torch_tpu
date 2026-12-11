@@ -179,7 +179,8 @@ TT_PYBIND11_MODULE(testing, m) {
         "Resets the eager mode maintained state.");
   m.def("set_init_default_generator_failure",
         PySetInitDefaultGeneratorFailureForTesting, py::arg("failure_message"),
-        "Forces InitDefaultGenerator to fail with the given message.");
+        "Forces default generator initialization to fail with the given "
+        "message.");
   m.def("reset_default_device_generators", ResetDefaultDeviceGenerators,
         "Resets the default device generators state in both C++ and Python.");
   m.def("get_memory_kind", PyGetMemoryKind, py::arg("tensor"),

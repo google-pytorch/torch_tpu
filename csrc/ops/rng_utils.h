@@ -24,6 +24,7 @@
 #include <vector>
 
 #include "ATen/core/Generator.h"
+#include "ATen/core/TensorBody.h"
 #include "absl/log/absl_check.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
@@ -32,6 +33,7 @@
 #include "csrc/common/error_utils.h"
 #include "csrc/eager/device_buffer.h"
 #include "csrc/eager/device_gen_impl.h"
+#include "csrc/eager/eager_mode.h"
 #include "csrc/eager/tensor_to_buffer.h"
 #include "stablehlo/integrations/cpp/builder/AttrTypeBuilderUtil.h"
 
@@ -49,6 +51,19 @@ inline absl::StatusOr<DeviceGeneratorImplBase*> GetDeviceGeneratorImpl(
   }
   TT_ASSIGN_OR_RETURN(at::Generator * default_gen, GetDefaultDeviceGenerator());
   return at::check_generator<DeviceGeneratorImplBase>(*default_gen);
+}
+
+// Returns a tensor holding `rng_state`'s current contents for the backward
+// pass: eager generators update their state tensor in place, whereas FX
+// graph (export-mode) generators replace it and tracing must keep the original
+// placeholder tensor.
+inline absl::StatusOr<at::Tensor> SnapshotRngStateForBackward(
+    const at::Tensor& rng_state) {
+  if (GetEagerMode() == EagerMode::kInternalCompileFxGraph) {
+    return rng_state;
+  }
+  TT_ASSIGN_OR_RETURN(DeviceBufferRef rng_state_buf, GetBuffer(rng_state));
+  return MakeTensor(std::move(rng_state_buf), rng_state.device().index());
 }
 
 // Dispatches an RNG operation, handling locking, state retrieval, and

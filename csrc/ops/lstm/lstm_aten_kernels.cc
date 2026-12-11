@@ -6213,8 +6213,11 @@ AtenLstmInputForwardCached(const at::Tensor& input, const at::TensorList hx,
                     DispatchRngOpGeneral(
                         /*generator=*/std::nullopt,
                         [&]  // REF_CAPTURE_OK=called synchronously
-                        (at::Tensor rng_state) {
-                          saved_rng_state = rng_state;
+                        (at::Tensor rng_state)
+                            -> absl::StatusOr<std::vector<DeviceBufferRef>> {
+                          TT_ASSIGN_OR_RETURN(
+                              saved_rng_state,
+                              SnapshotRngStateForBackward(rng_state));
                           return LstmInputForwardCachedImpl(
                               input, hx, params, has_biases, num_layers,
                               dropout, train, bidirectional, batch_first,

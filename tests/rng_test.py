@@ -19,7 +19,9 @@ from absl.testing import absltest
 from absl.testing import parameterized
 import torch
 from torch._subclasses import fake_tensor
+from torch_tpu._internal.compile import tpu_torch_compile
 from torch_tpu._internal.device import _device_ops_backend
+from torch_tpu._internal.device_utils import annotations as layout_annotations
 from torch_tpu._internal.utils import annotations
 from torch_tpu._internal.utils import test_utils as utils
 from tests import seed_test_utils
@@ -199,6 +201,51 @@ class RngTest(seed_test_utils.RepeatableTest):
       state2 = g.get_state()
       self.assertEqual(state2.dtype, torch.uint8)
       self.assertEqual(state2.shape, (16,))
+
+  def test_generator_set_state_unaligned_slice_and_layout_context(self):
+    device = torch.device("tpu")
+    g = torch.Generator(device=device)
+    g.manual_seed(42)
+    g.set_offset(128)
+    state = g.get_state()
+
+    # Slice starting at byte offset 1 is contiguous but not 8-byte aligned.
+    padded = torch.zeros(17, dtype=torch.uint8)
+    padded[1:].copy_(state)
+    unaligned_state = padded[1:]
+
+    # Setting state, seeding, or constructing a generator inside a 2D
+    # LayoutContext must ignore the ambient layout for the internal 1D RNG state
+    # tensor.
+    col_major_2d = layout_annotations.TpuLayout(minor_to_major=[0, 1])
+    with layout_annotations.LayoutContext(col_major_2d):
+      g2 = torch.Generator(device=device)
+      g2.manual_seed(7)
+      g2.set_state(unaligned_state)
+    self.assertEqual(g2.initial_seed(), 42)
+    self.assertEqual(g2.get_offset(), 128)
+    self.assertTrue(torch.equal(g2.get_state(), state))
+
+  def test_generator_created_and_cloned_in_inference_mode(self):
+    device = torch.device("tpu")
+    with torch.inference_mode():
+      g = torch.Generator(device=device)
+      g.manual_seed(42)
+      g_clone = g.clone_state()
+
+    self.assertFalse(
+        tpu_torch_compile.get_device_state_tensor(g).is_inference()
+    )
+    self.assertFalse(
+        tpu_torch_compile.get_device_state_tensor(g_clone).is_inference()
+    )
+    a = torch.randn(8, device=device, generator=g)
+    b = torch.randn(8, device=device, generator=g_clone)
+    utils.assert_close(a.cpu(), b.cpu())
+    g.manual_seed(99)
+    g_clone.manual_seed(99)
+    self.assertEqual(g.initial_seed(), 99)
+    self.assertEqual(g_clone.initial_seed(), 99)
 
   def test_generator_graphsafe_get_set_state(self):
     device = torch.device("tpu")

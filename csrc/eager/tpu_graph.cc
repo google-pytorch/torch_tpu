@@ -63,6 +63,7 @@
 #include "csrc/eager/current_stream.h"
 #include "csrc/eager/device_buffer.h"
 #include "csrc/eager/device_buffer_utils.h"
+#include "csrc/eager/device_gen_impl.h"
 #include "csrc/eager/eager_mode.h"
 #include "csrc/eager/events_queue.h"
 #include "csrc/eager/execution_task.h"
@@ -298,6 +299,11 @@ void TpuGraphImpl::CaptureBeginImpl(at::MempoolId_t pool,
       << "graphs must be captured on a non-default stream (after capture, "
          "they can be replayed on the default stream)";
 
+  // Initialize default generators for all addressable TPU devices before
+  // capture begins, as initializing their state tensors transfers from host
+  // memory and `torch.tpu.default_generators` sees initialized generators for
+  // all devices.
+  TT_THROW_IF_ERROR(InitializeAllDefaultDeviceGenerators());
   // Flush and synchronize all streams on the active device before starting
   // graph capture so pre-existing deferred ops do not leak into the captured
   // graph.

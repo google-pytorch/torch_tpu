@@ -108,7 +108,7 @@ csrc/distributed/window_tpu.cc: {total: 13, infeasible: 1}
 csrc/eager/device_assignment_pipeline.cc: {total: 5, infeasible: 4}
 csrc/eager/device_buffer.cc: {total: 16, infeasible: 11}
 csrc/eager/device_buffer_utils.cc: {total: 12, infeasible: 10}
-csrc/eager/device_gen_impl.cc: {total: 19, infeasible: 10}
+csrc/eager/device_gen_impl.cc: {total: 30, infeasible: 11}
 csrc/eager/events_queue.cc: {total: 9, infeasible: 7}
 csrc/eager/execution_task.cc: {total: 8, infeasible: 8}
 csrc/eager/graph_capture_state.cc: {total: 2, infeasible: 0}

@@ -22,9 +22,9 @@ messages only for errors raised by PyTorch.
 graph_test.py and tpu_errors_test.py cover TPU-specific features and intentional
 divergences from CUDA:
 * Rejecting event recording, operations on other streams, copying TPU tensors
-  to pinned CPU tensors without blocking, untyped storage allocation,
-  pre-existing storage growth, copy-on-write storages, and RNG ops during
-  capture (until follow-up changes add capture support).
+  to pinned CPU tensors without blocking, reading or setting generator states
+  during capture, untyped storage allocation, pre-existing storage growth, and
+  copy-on-write storages during capture.
 * Skipping `_assert_async` during capture and `repeat_interleave`
   `output_size` / non-negative `repeats` checks on replay.
 * Rejecting `uint8` `bincount` without invalidating capture (CUDA invalidates
@@ -73,6 +73,8 @@ class GraphCudaRefTest(
     self.device = torch.device(
         device_type, torch.accelerator.current_device_index()
     )
+    self.device_module = torch.get_device_module(device_type)
+    torch.manual_seed(1234)
     # Graphs must be captured on a non-default stream.
     self.stream = torch.Stream(device=self.device)
 
@@ -641,6 +643,39 @@ class GraphCudaRefTest(
     self._assert_values(w.grad, [2.0] * 4)
     del loss
 
+  def test_replays_advance_rng_offset(self):
+    out = torch.empty(16, device=self.device)
+    g = self._new_graph()
+    with self._capture(g):
+      out.uniform_()
+
+    g.replay()
+    sample1 = out.cpu()
+    g.replay()
+    self.assertFalse(torch.equal(out.cpu(), sample1))
+
+    # Setting the seed resets the offset that the next replay starts from.
+    torch.manual_seed(1234)
+    g.replay()
+    self.assertTrue(torch.equal(out.cpu(), sample1))
+
+  def test_replays_draw_same_numbers_as_eager_operations(self):
+    out = torch.empty(16, device=self.device)
+    g = self._new_graph()
+    with self._capture(g):
+      out.uniform_()
+
+    torch.manual_seed(7)
+    first = torch.empty(16, device=self.device).uniform_()
+    second = torch.empty(16, device=self.device).uniform_()
+    # A replay draws the numbers that the captured operation would draw if it
+    # ran eagerly instead, and advances the offset as much.
+    torch.manual_seed(7)
+    g.replay()
+    after_replay = torch.empty(16, device=self.device).uniform_()
+    self.assertTrue(torch.equal(out.cpu(), first.cpu()))
+    self.assertTrue(torch.equal(after_replay.cpu(), second.cpu()))
+
   @parameterized.named_parameters(
       ("synchronize_device", lambda self, **_: torch.accelerator.synchronize()),
       (
@@ -765,6 +800,133 @@ class GraphCudaRefTest(
       y = x + 1.0
     graph.replay()
     self._assert_values(y, [2.0] * 4)
+
+  @parameterized.named_parameters(
+      (
+          "new_generator",
+          lambda generator: torch.Generator(device=generator.device),
+      ),
+      ("clone_state", lambda generator: generator.clone_state()),
+      ("manual_seed", lambda generator: generator.manual_seed(4321)),
+      ("seed", lambda generator: generator.seed()),
+      ("get_offset", lambda generator: generator.get_offset()),
+      ("set_offset", lambda generator: generator.set_offset(0)),
+  )
+  def test_unsupported_generator_ops_during_capture_raises(self, call):
+    generator = self.device_module.default_generators[self.device.index]
+    x = torch.ones(4, device=self.device)
+    g = self._new_graph()
+    with self._capture(g):
+      with self.assertRaises(RuntimeError):  # ASSERT_RAISES_OK=CUDA parity
+        call(generator)
+      y = x + 1.0
+    g.replay()
+    self._assert_values(y, [2.0] * 4)
+    self.assertEqual(generator.initial_seed(), 1234)
+
+  def test_graphsafe_set_get_rng_state(self):
+    gen1 = torch.Generator(device=self.device)
+    gen1.manual_seed(1111)
+    gen2 = torch.Generator(device=self.device)
+    gen2.graphsafe_set_state(gen1.graphsafe_get_state())
+
+    out = torch.empty(16, device=self.device)
+    gen3 = torch.Generator(device=self.device)
+    g = self._new_graph()
+    with self._capture(g):
+      out.uniform_(generator=gen1)
+      # Sharing generator state handles via graphsafe_get/set_state is safe
+      # during capture as well as before capture.
+      gen3.graphsafe_set_state(gen1.graphsafe_get_state())
+
+    g.replay()
+    sample1 = out.cpu().clone()
+    offset1 = gen2.get_offset()
+    self.assertGreater(offset1, 0)
+    self.assertEqual(gen1.get_offset(), offset1)
+    self.assertEqual(gen3.get_offset(), offset1)
+
+    g.replay()
+    self.assertFalse(torch.equal(out.cpu(), sample1))
+    self.assertGreater(gen2.get_offset(), offset1)
+
+    # Reseeding the shared state through gen2 outside capture resets replays.
+    gen2.manual_seed(1111)
+    g.replay()
+    self.assertTrue(torch.equal(out.cpu(), sample1))
+
+  def test_two_generators_in_one_graph(self):
+    gen1 = torch.Generator(device=self.device)
+    gen1.manual_seed(101)
+    gen2 = torch.Generator(device=self.device)
+    gen2.manual_seed(202)
+    out1 = torch.empty(16, device=self.device)
+    out2 = torch.empty(16, device=self.device)
+
+    g = self._new_graph()
+    with self._capture(g):
+      out1.uniform_(generator=gen1)
+      out2.uniform_(generator=gen2)
+
+    g.replay()
+    s1_1 = out1.cpu().clone()
+    s2_1 = out2.cpu().clone()
+    g.replay()
+    s1_2 = out1.cpu().clone()
+    s2_2 = out2.cpu().clone()
+    self.assertFalse(torch.equal(s1_2, s1_1))
+    self.assertFalse(torch.equal(s2_2, s2_1))
+
+    # Re-seeding only gen1 resets out1 without rewinding gen2.
+    gen1.manual_seed(101)
+    g.replay()
+    self.assertTrue(torch.equal(out1.cpu(), s1_1))
+    self.assertFalse(torch.equal(out2.cpu(), s2_1))
+    self.assertFalse(torch.equal(out2.cpu(), s2_2))
+
+  def test_two_graphs_sharing_default_generator(self):
+    self.device_module.manual_seed(3333)
+    e1 = torch.empty(16, device=self.device)
+    e1.uniform_()
+    e2 = torch.empty(8, device=self.device)
+    e2.normal_()
+    e3 = torch.empty(16, device=self.device)
+    e3.uniform_()
+    expected = (e1.cpu(), e2.cpu(), e3.cpu())
+
+    out1 = torch.empty(16, device=self.device)
+    out2 = torch.empty(8, device=self.device)
+    g1 = self._new_graph()
+    with self._capture(g1):
+      out1.uniform_()
+    g2 = self._new_graph()
+    with self._capture(g2):
+      out2.normal_()
+
+    self.device_module.manual_seed(3333)
+    g1.replay()
+    self.assertTrue(torch.equal(out1.cpu(), expected[0]))
+    g2.replay()
+    self.assertTrue(torch.equal(out2.cpu(), expected[1]))
+    g1.replay()
+    self.assertTrue(torch.equal(out1.cpu(), expected[2]))
+
+  def test_setting_current_seed_during_capture(self):
+    generator = self.device_module.default_generators[self.device.index]
+    out = torch.empty(16, device=self.device)
+    g = self._new_graph()
+    with self._capture(g):
+      torch.manual_seed(1234)
+      self.device_module.manual_seed(1234)
+      generator.manual_seed(1234)
+      self.assertEqual(generator.initial_seed(), 1234)
+      out.uniform_()
+
+    # Setting the current seed keeps the offset, so replays still advance it.
+    g.replay()
+    sample1 = out.cpu()
+    g.replay()
+    self.assertFalse(torch.equal(out.cpu(), sample1))
 
   @parameterized.named_parameters(
       ("blocking_copy", lambda self, x, **_: x.copy_(torch.zeros(4))),

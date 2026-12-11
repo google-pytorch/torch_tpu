@@ -14,7 +14,9 @@
 
 """Unit tests for torch.accelerator.Graph on TPU."""
 
+import copy
 import gc
+import itertools
 import os
 import threading
 import warnings
@@ -28,6 +30,7 @@ from torch_tpu._internal import dynamism
 from torch_tpu._internal import execution_mode
 from torch_tpu._internal import testing as tt_testing
 from torch_tpu._internal.compile import compiler
+from torch_tpu._internal.device import _device_ops_backend
 from torch_tpu._internal.device_utils import annotations as layout_annotations
 from torch_tpu._internal.utils import test_utils as utils
 from tests import seed_test_utils
@@ -264,6 +267,60 @@ class GraphTest(seed_test_utils.RepeatableTest):
     with warnings.catch_warnings():
       warnings.simplefilter("error")
       self.assertEqual(self._debug_dump(empty_graph), "")
+
+  def test_many_rng_ops_in_captured_graph(self):
+    # Outside of capture, the state of a generator is materialized every few
+    # updates, which would invalidate the capture.
+    torch.tpu.manual_seed(1234)
+    outs = [torch.empty(8, device="tpu") for _ in range(6)]
+    g = torch.accelerator.Graph()
+    with self.stream, g:
+      for out in outs:
+        out.uniform_()
+
+    g.replay()
+    first = [out.cpu() for out in outs]
+    for a, b in itertools.combinations(first, 2):
+      self.assertFalse(torch.equal(a, b))
+    g.replay()
+    for a, out in zip(first, outs, strict=True):
+      self.assertFalse(torch.equal(a, out.cpu()))
+    torch.tpu.manual_seed(1234)
+    g.replay()
+    for a, out in zip(first, outs, strict=True):
+      utils.assert_close(out.cpu(), a)
+
+  def test_default_generators_during_capture(self):
+    device_idx = torch.accelerator.current_device_index()
+    generators = torch.tpu.default_generators
+
+    def has_fx_graph_generator():
+      with execution_mode.set_eager_mode(
+          execution_mode.EagerMode._INTERNAL_COMPILE_FX_GRAPH
+      ):
+        try:
+          _device_ops_backend.get_default_generator(device_idx)
+        except RuntimeError:
+          return False
+      return True
+
+    had_fx_graph_generator = has_fx_graph_generator()
+    torch.tpu.manual_seed(1234)
+    out = torch.empty(8, device="tpu")
+    g = torch.accelerator.Graph()
+    with self.stream, g:
+      # Capture does not trace an FX graph, so the default generators remain
+      # the eager ones, which capture records the updates of.
+      self.assertIs(torch.tpu.default_generators, generators)
+      out.uniform_(generator=generators[device_idx])
+    # Nor does capture register the generators of FX graphs.
+    self.assertEqual(has_fx_graph_generator(), had_fx_graph_generator)
+
+    g.replay()
+    sample = out.cpu()
+    torch.tpu.manual_seed(1234)
+    expected = torch.empty(8, device="tpu").uniform_()
+    utils.assert_close(sample, expected.cpu())
 
   @parameterized.product(
       fused=(False, True),
@@ -833,10 +890,12 @@ class GraphTest(seed_test_utils.RepeatableTest):
     utils.assert_close(lazy_out.cpu(), torch.tensor([2.0, 3.0]))
 
   def test_default_generator_capture_does_not_poison_init(self):
-    tt_testing.reset_default_device_generators()
     try:
       g = torch.accelerator.Graph()
       with self.stream, g:
+        # capture_begin() pre-initializes default generators; reset them during
+        # capture to verify uninitialized access does not poison later init.
+        tt_testing.reset_default_device_generators()
         with self.assertRaises(RuntimeError):  # ASSERT_RAISES_OK=state check
           torch.tpu.manual_seed(4321)
       # Generator initialization must not be poisoned after capture ends.
@@ -923,6 +982,181 @@ class GraphTest(seed_test_utils.RepeatableTest):
       y = x + 1.0
     g.replay()
     utils.assert_close(y.cpu(), torch.tensor([2.0, 3.0]))
+
+  def test_rng_under_inference_mode(self):
+    try:
+      with torch.inference_mode():
+        tt_testing.reset_default_device_generators()
+        local_gen = torch.Generator(device=self.device)
+        out_default = torch.empty((16,), device=self.device)
+        out_local = torch.empty((16,), device=self.device)
+        g = torch.accelerator.Graph()
+        with self.stream, g:
+          out_default.uniform_()
+          out_local.uniform_(generator=local_gen)
+
+      # Updating RNG state outside inference_mode after capture/init under
+      # inference_mode must not fail on inference tensor version counters.
+      eager_default = torch.rand((16,), device=self.device)
+      eager_local = torch.rand((16,), device=self.device, generator=local_gen)
+      self.assertEqual(eager_default.shape, (16,))
+      self.assertEqual(eager_local.shape, (16,))
+
+      g.replay()
+      sample1 = out_default.cpu().clone()
+      local1 = out_local.cpu().clone()
+      g.replay()
+      self.assertFalse(torch.equal(sample1, out_default.cpu()))
+      self.assertFalse(torch.equal(local1, out_local.cpu()))
+    finally:
+      tt_testing.reset_default_device_generators()
+
+  def test_aborted_capture_and_failed_replay_do_not_advance_rng_state(self):
+    torch.tpu.manual_seed(1234)
+    generator = torch.tpu.default_generators[
+        torch.accelerator.current_device_index()
+    ]
+    expected_next = torch.empty(16, device="tpu").uniform_().cpu()
+
+    torch.tpu.manual_seed(1234)
+    offset_before = generator.get_offset()
+    g_abort = torch.accelerator.Graph()
+    with self.stream:
+      g_abort.capture_begin()
+      _ = torch.empty(16, device="tpu").uniform_()
+      with self.assertRaises(RuntimeError):  # ASSERT_RAISES_OK=invalidates
+        torch.accelerator.synchronize()
+      with self.assertRaises(RuntimeError):  # ASSERT_RAISES_OK=aborted
+        g_abort.capture_end()
+    self.assertEqual(generator.get_offset(), offset_before)
+    utils.assert_close(
+        torch.empty(16, device="tpu").uniform_().cpu(), expected_next
+    )
+
+    torch.tpu.manual_seed(1234)
+    out = torch.empty(16, device="tpu")
+    g_fail = torch.accelerator.Graph()
+    with self.stream, g_fail:
+      out.uniform_()
+    out.resize_(32)
+    with self.assertRaisesRegex(  # ASSERT_RAISES_OK=verifies atomicity
+        RuntimeError, "storage was resized"
+    ):
+      g_fail.replay()
+    self.assertEqual(generator.get_offset(), offset_before)
+    utils.assert_close(
+        torch.empty(16, device="tpu").uniform_().cpu(), expected_next
+    )
+
+  @parameterized.named_parameters(
+      ("gru", torch.nn.GRU),
+      ("lstm", torch.nn.LSTM),
+  )
+  def test_gru_and_lstm_with_dropout_in_captured_graph(self, rnn_cls):
+    torch.manual_seed(42)
+    rnn = rnn_cls(input_size=4, hidden_size=4, num_layers=2, dropout=0.5).to(
+        "tpu"
+    )
+    rnn.train()
+    eager_rnn = copy.deepcopy(rnn)
+    x = torch.randn(3, 2, 4, device="tpu", requires_grad=True)
+    eager_x = x.detach().clone().requires_grad_(True)
+
+    torch.tpu.manual_seed(999)
+    g = torch.accelerator.Graph()
+    with self.stream, g:
+      out, _ = rnn(x)
+      loss = out.sum()
+      loss.backward()
+
+    torch.tpu.manual_seed(77)
+    g.replay()
+    out1 = out.detach().cpu().clone()
+    grad1 = x.grad.detach().cpu().clone()
+
+    # Second replay advances RNG state and uses fresh dropout masks.
+    g.replay()
+    out2 = out.detach().cpu().clone()
+    grad2 = x.grad.detach().cpu().clone()
+    self.assertFalse(torch.equal(out1, out2))
+    self.assertFalse(torch.equal(grad1, grad2))
+
+    # Each replay draws the same dropout masks as eager execution from the
+    # same initial seed.
+    torch.tpu.manual_seed(77)
+    eager_out1, _ = eager_rnn(eager_x)
+    eager_out1.sum().backward()
+    utils.assert_close(out1, eager_out1.detach().cpu())
+    utils.assert_close(grad1, eager_x.grad.detach().cpu())
+
+    eager_x.grad = None
+    eager_rnn.zero_grad(set_to_none=True)
+    eager_out2, _ = eager_rnn(eager_x)
+    eager_out2.sum().backward()
+    utils.assert_close(out2, eager_out2.detach().cpu())
+    utils.assert_close(grad2, eager_x.grad.detach().cpu())
+
+    # Re-seeding reproduces the first replay exactly.
+    torch.tpu.manual_seed(77)
+    g.replay()
+    utils.assert_close(out.detach().cpu(), out1)
+    utils.assert_close(x.grad.detach().cpu(), grad1)
+
+  @parameterized.named_parameters(
+      ("gru", torch.nn.GRU),
+      ("lstm", torch.nn.LSTM),
+  )
+  def test_gru_and_lstm_forward_capture_with_eager_backward(self, rnn_cls):
+    torch.manual_seed(42)
+    rnn = rnn_cls(input_size=4, hidden_size=4, num_layers=2, dropout=0.5).to(
+        "tpu"
+    )
+    rnn.train()
+    eager_rnn = copy.deepcopy(rnn)
+    x = torch.randn(3, 2, 4, device="tpu", requires_grad=True)
+    eager_x = x.detach().clone().requires_grad_(True)
+
+    torch.tpu.manual_seed(999)
+    g = torch.accelerator.Graph()
+    with self.stream, g:
+      out, _ = rnn(x)
+
+    torch.tpu.manual_seed(77)
+    g.replay()
+    out1 = out.detach().cpu().clone()
+    # Advance the default generator between forward replay and eager backward so
+    # backward would read the wrong dropout mask if it aliased the live state.
+    _ = torch.rand(64, device="tpu")
+    out.sum().backward(retain_graph=True)
+    grad1 = x.grad.detach().cpu().clone()
+
+    x.grad = None
+    rnn.zero_grad(set_to_none=True)
+    g.replay()
+    out2 = out.detach().cpu().clone()
+    _ = torch.rand(64, device="tpu")
+    out.sum().backward()
+    grad2 = x.grad.detach().cpu().clone()
+    self.assertFalse(torch.equal(out1, out2))
+    self.assertFalse(torch.equal(grad1, grad2))
+
+    # Each replay's eager backward uses the pre-advance RNG snapshot captured
+    # during that forward replay, matching eager execution.
+    torch.tpu.manual_seed(77)
+    eager_out1, _ = eager_rnn(eager_x)
+    eager_out1.sum().backward()
+    utils.assert_close(out1, eager_out1.detach().cpu())
+    utils.assert_close(grad1, eager_x.grad.detach().cpu())
+    # Match the extra draw after replay 1 so forward 2 starts from the same
+    # RNG state.
+    _ = torch.rand(64, device="tpu")
+
+    eager_x.grad = None
+    eager_rnn.zero_grad(set_to_none=True)
+    eager_out2, _ = eager_rnn(eager_x)
+    eager_out2.sum().backward()
+    utils.assert_close(out2, eager_out2.detach().cpu())
+    utils.assert_close(grad2, eager_x.grad.detach().cpu())
 
   def test_non_blocking_copy_from_pinned_cpu_tensor_during_capture(self):
     # Copy-only graph (no compute stages): StorageWrite resolves directly to
@@ -1079,14 +1313,14 @@ class GraphTest(seed_test_utils.RepeatableTest):
           ("copy_", lambda: pinned.copy_(x, non_blocking=True)),
           ("to", lambda: x.to("cpu", non_blocking=True)),
       )
-      for name, copy in non_blocking_copies_to_pinned:
+      for name, copy_fn in non_blocking_copies_to_pinned:
         with self.subTest(name):
           with self.assertRaisesRegex(  # ASSERT_RAISES_OK=capture continues
               RuntimeError,
               "copying a TPU tensor to a pinned CPU tensor without blocking"
               " while capturing a graph is not supported",
           ):
-            copy()
+            copy_fn()
       y = x + 1.0
     g.replay()
     utils.assert_close(y.cpu(), torch.full((4,), 2.0))
@@ -1097,6 +1331,7 @@ class GraphTest(seed_test_utils.RepeatableTest):
     dst = torch.zeros(4, device="tpu")
     mask = torch.tensor([True, False, True, False], device="tpu")
     src = torch.tensor([9.0, 8.0], device="tpu")
+    probs = torch.full((64,), 0.5, device="tpu")
 
     g = torch.accelerator.Graph()
     with execution_mode.set_eager_mode(
@@ -1106,11 +1341,20 @@ class GraphTest(seed_test_utils.RepeatableTest):
         taken = torch.take(vals, idx)
         hist = torch.histc(vals, bins=4, min=0.0, max=0.0)
         dst.masked_scatter_(mask, src)
+        bern = torch.bernoulli(probs)
 
+    torch.tpu.manual_seed(123)
     g.replay()
     utils.assert_close(taken.cpu(), torch.tensor([1.0, 3.0, 2.0]))
     utils.assert_close(hist.cpu(), torch.tensor([1.0, 1.0, 1.0, 1.0]))
     utils.assert_close(dst.cpu(), torch.tensor([9.0, 0.0, 8.0, 0.0]))
+    self.assertEqual(bern.shape, (64,))
+    bern1 = bern.cpu().clone()
+    g.replay()
+    self.assertFalse(torch.equal(bern1, bern.cpu()))
+    torch.tpu.manual_seed(123)
+    g.replay()
+    self.assertTrue(torch.equal(bern1, bern.cpu()))
 
   def test_tpu_stream_query_outside_capture(self):
     s = torch.tpu.Stream(device=self.device)
@@ -1472,6 +1716,107 @@ class GraphTest(seed_test_utils.RepeatableTest):
         torch.arange(6, dtype=torch.float32).reshape(2, 3) + 3.0,
     )
     utils.assert_close(compiled_out.cpu(), torch.full((4,), 2.0))
+
+  def test_normal_tensor_std_during_capture(self):
+    mean = torch.zeros(8, device="tpu")
+    std = torch.full((8,), 2.0, device="tpu")
+
+    g = torch.accelerator.Graph()
+    with self.stream, g:
+      sample = torch.normal(mean, std)
+      sample_scalar_mean = torch.normal(1.5, std)
+
+    torch.tpu.manual_seed(456)
+    g.replay()
+    self.assertEqual(sample.shape, (8,))
+    self.assertEqual(sample_scalar_mean.shape, (8,))
+    sample1 = sample.cpu().clone()
+    scalar_mean1 = sample_scalar_mean.cpu().clone()
+    g.replay()
+    self.assertFalse(torch.equal(sample1, sample.cpu()))
+    self.assertFalse(torch.equal(scalar_mean1, sample_scalar_mean.cpu()))
+    torch.tpu.manual_seed(456)
+    g.replay()
+    self.assertTrue(torch.equal(sample1, sample.cpu()))
+    self.assertTrue(torch.equal(scalar_mean1, sample_scalar_mean.cpu()))
+
+  def test_local_generator_high_bits_during_capture(self):
+    high_seed = (1 << 63) + 12345
+    high_offset = (1 << 63) + 16
+    local_gen = torch.Generator(device=self.device)
+    local_gen.manual_seed(high_seed)
+    local_gen.set_offset(high_offset)
+    self.assertEqual(local_gen.initial_seed(), high_seed)
+    self.assertEqual(local_gen.get_offset(), high_offset)
+
+    saved_state = local_gen.graphsafe_get_state()
+    other_gen = torch.Generator(device=self.device)
+    other_gen.graphsafe_set_state(saved_state)
+
+    out_local = torch.empty(8, device="tpu")
+    g_local = torch.accelerator.Graph()
+    with self.stream, g_local:
+      out_local.uniform_(generator=local_gen)
+    g_local.replay()
+    sample1 = out_local.cpu().clone()
+    g_local.replay()
+    self.assertFalse(torch.equal(sample1, out_local.cpu()))
+    # `other_gen` shares the captured state object via graphsafe_get/set_state.
+    self.assertGreater(other_gen.get_offset(), high_offset)
+
+  def test_checkpoint_preserve_rng_state_during_capture(self):
+    x = torch.tensor(
+        [1.0, 2.0, 3.0, 4.0], device=self.device, requires_grad=True
+    )
+    g = torch.accelerator.Graph()
+    with self.stream, g:
+      with self.assertRaisesRegex(  # ASSERT_RAISES_OK=capture continues
+          RuntimeError,
+          "get_rng_state\\(\\): cannot read the state of a generator while"
+          " capturing a graph",
+      ):
+        torch.utils.checkpoint.checkpoint(
+            lambda t: t * 2.0 + 1.0,
+            x,
+            use_reentrant=False,
+            preserve_rng_state=True,
+        )
+      y = torch.utils.checkpoint.checkpoint(
+          lambda t: t * 2.0 + 1.0,
+          x,
+          use_reentrant=False,
+          preserve_rng_state=False,
+      )
+      y.sum().backward()
+
+    g.replay()
+    utils.assert_close(y.detach().cpu(), torch.tensor([3.0, 5.0, 7.0, 9.0]))
+    utils.assert_close(x.grad.detach().cpu(), torch.full((4,), 2.0))
+
+  def test_torch_compile_rng_inside_graph_capture(self):
+    @torch.compile(backend="tpu", fullgraph=True)
+    def compiled_with_rng_and_mutation(buf):
+      noise = torch.rand_like(buf)
+      buf.add_(1.0)
+      return noise
+
+    acc = torch.zeros((4,), device="tpu")
+    _ = compiled_with_rng_and_mutation(acc)
+    acc.zero_()
+    torch.accelerator.synchronize()
+
+    g = torch.accelerator.Graph()
+    with self.stream, g:
+      rng_sample = compiled_with_rng_and_mutation(acc)
+
+    g.replay()
+    utils.assert_close(acc.cpu(), torch.ones(4))
+    sample1 = rng_sample.cpu().clone()
+
+    g.replay()
+    utils.assert_close(acc.cpu(), torch.full((4,), 2.0))
+    sample2 = rng_sample.cpu().clone()
+    self.assertFalse(torch.equal(sample1, sample2))
 
 
 if __name__ == "__main__":

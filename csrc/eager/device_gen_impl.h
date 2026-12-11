@@ -50,7 +50,6 @@
 #include <optional>
 #include <string>
 #include <utility>
-#include <vector>
 
 #include "ATen/core/Generator.h"
 #include "ATen/ops/tensor.h"  // IWYU pragma: keep
@@ -70,14 +69,11 @@ class DeviceBufferRef;
 class EagerModeDeviceGeneratorImpl;
 using DeviceGeneratorImpl = EagerModeDeviceGeneratorImpl;
 
-// Initializes the default generator with the given seed.
-absl::Status InitDefaultGenerator(DeviceGeneratorImpl* gen_impl, uint64_t seed);
-
 // Resets all default device generators for testing.
 void PyResetDefaultDeviceGeneratorsForTesting();
 
-// Injects a failure message to be returned by the next InitDefaultGenerator().
-// For testing only.
+// Injects a failure message to be returned by the next default generator
+// initialization. For testing only.
 void PySetInitDefaultGeneratorFailureForTesting(std::string failure_message);
 
 // Holds the device-resident state of the generator (seed and offset) as a
@@ -87,24 +83,33 @@ class DeviceGeneratorState : public c10::intrusive_ptr_target {
  public:
   static constexpr int kMaterializationThreshold = 4;
 
-  DeviceGeneratorState() = default;
-  explicit DeviceGeneratorState(at::Tensor device_state_tensor)
-      : device_state_tensor_(std::move(device_state_tensor)) {}
+  DeviceGeneratorState(at::Tensor device_state_tensor, uint64_t seed)
+      : device_state_tensor_(std::move(device_state_tensor)), seed_(seed) {}
 
   c10::intrusive_ptr<DeviceGeneratorState> clone() const;
 
   at::Tensor DeviceStateTensor() const { return device_state_tensor_; }
 
-  // Sets the device-resident RNG state tensor.
-  absl::Status SetDeviceStateTensor(at::Tensor device_state_tensor);
+  // Returns the seed in the device state tensor.
+  [[nodiscard]] uint64_t seed() const { return seed_; }
+
+  // Writes the buffer of `device_state_tensor` into the existing state tensor
+  // in place, so that graph capture records the update as a write to the
+  // generator's state and tensors returned by `DeviceStateTensor()` observe it.
+  // If `new_seed` is provided, updates the cached seed; otherwise preserves the
+  // existing seed.
+  absl::Status SetDeviceStateTensor(
+      const at::Tensor& device_state_tensor,
+      std::optional<uint64_t> new_seed = std::nullopt);
 
   // Writes seed and offset to device state tensor.
   absl::Status WriteStateToDevice(uint64_t seed, uint64_t offset);
 
  private:
   // Materializes the RNG state tensor if the materialization counter reaches
-  // the kMaterializationThreshold. If the tensor is a placeholder or depends on
-  // a placeholder, it does not materialize.
+  // the kMaterializationThreshold. It does not materialize while tracing an FX
+  // graph (where the tensor is or depends on a placeholder) or while capturing
+  // a graph, where materialization would invalidate the capture.
   //
   // To prevent the deferred execution graph from growing indefinitely (which
   // causes host-side memory leaks and OOM during compilation), this method
@@ -117,6 +122,9 @@ class DeviceGeneratorState : public c10::intrusive_ptr_target {
 
   // 1D uint64 tensor of 2 elements: {seed, offset}
   at::Tensor device_state_tensor_ = at::Tensor();
+
+  // The seed in `device_state_tensor_`.
+  uint64_t seed_ = 0;
 
   // Counter to throttle materialization of RNG state updates.
   int materialize_state_counter_ = 0;
@@ -202,9 +210,9 @@ class DeviceGeneratorImplBase : public c10::GeneratorImpl {
   void graphsafe_set_state(
       const c10::intrusive_ptr<c10::GeneratorImpl>& new_state) override = 0;
 
-  // Overwrites the active TPU RNG state tensor.
-  // `t` must be a 1D tensor of dtype UInt64 and size 2 containing
-  // {seed, offset} on this generator's TPU device.
+  // Overwrites the active TPU RNG state tensor, preserving the current seed.
+  // `t` must be a 1D tensor of dtype UInt64 and size 2 on this generator's TPU
+  // device containing {seed, offset} with the generator's current seed.
   virtual absl::Status SetDeviceStateTensor(at::Tensor t) = 0;
 };
 
@@ -213,22 +221,22 @@ class DeviceGeneratorImplBase : public c10::GeneratorImpl {
 // DeviceGeneratorState.
 class EagerModeDeviceGeneratorImpl : public DeviceGeneratorImplBase {
  public:
-  static absl::StatusOr<at::Generator> Create(c10::DeviceIndex device_index);
+  static absl::StatusOr<at::Generator> Create(c10::DeviceIndex device_index,
+                                              uint64_t seed = 0);
 
   EagerModeDeviceGeneratorImpl(c10::DeviceIndex device_index,
                                c10::intrusive_ptr<DeviceGeneratorState> state);
 
-  at::Tensor DeviceStateTensor() const override;
+  [[nodiscard]] at::Tensor DeviceStateTensor() const override;
 
   // Implement eager RNG read accessors.
-  uint64_t get_offset() const override;
-  uint64_t current_seed() const override;
-  c10::intrusive_ptr<c10::TensorImpl> get_state() const override;
-  c10::intrusive_ptr<c10::GeneratorImpl> graphsafe_get_state() const override;
+  [[nodiscard]] uint64_t get_offset() const override;
+  [[nodiscard]] uint64_t current_seed() const override;
+  [[nodiscard]] c10::intrusive_ptr<c10::TensorImpl> get_state() const override;
+  [[nodiscard]] c10::intrusive_ptr<c10::GeneratorImpl> graphsafe_get_state()
+      const override;
 
  private:
-  friend absl::Status InitDefaultGenerator(
-      EagerModeDeviceGeneratorImpl* gen_impl, uint64_t seed);
   friend absl::Status SetManualSeed(uint64_t seed, c10::DeviceIndex idx);
 
   friend at::Tensor PyGetDeviceStateTensor(const at::Generator& gen);
@@ -241,6 +249,9 @@ class EagerModeDeviceGeneratorImpl : public DeviceGeneratorImplBase {
   // the state. Only approved friends are allowed to call them.
 
   uint64_t seed() override;
+  [[nodiscard]] uint64_t GetOffsetImpl() const;
+  [[nodiscard]] c10::intrusive_ptr<c10::TensorImpl> GetStateImpl() const;
+  absl::Status SetCurrentSeedStatus(uint64_t seed);
   void set_current_seed(uint64_t seed) override;
   void set_offset(uint64_t offset) override;
   void set_state(const c10::TensorImpl& new_state) override;
@@ -321,6 +332,12 @@ absl::StatusOr<at::Generator> MakeExportModePlaceholderGenerator(
 // the eager default generator.
 absl::StatusOr<at::Generator* absl_nonnull> GetDefaultDeviceGenerator(
     c10::DeviceIndex idx = -1);
+
+// Initializes the eager default generators for all addressable TPU devices
+// before graph capture begins so the first RNG op on any device does not
+// transfer its initial state from host memory during capture and
+// `torch.tpu.default_generators` sees initialized generators for all devices.
+absl::Status InitializeAllDefaultDeviceGenerators();
 
 // Sets the export-mode default generator for override. If idx is -1, sets the
 // export-mode default generator for the current device.
