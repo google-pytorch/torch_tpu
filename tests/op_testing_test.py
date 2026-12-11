@@ -711,21 +711,12 @@ class OpTestingTest(op_testing.OpInfoTestBase):
     exclude = tuple(
         d for d in op_testing.UNQUANTIZED_NUMERIC_DTYPES if d != torch.float32
     )
-    tpu_device = types.SimpleNamespace(type="tpu")
 
     def fake_run_on_tpu(
         subtest_name, op, variant, dtype, *, golden_input, **kwargs
     ):
-      del subtest_name, dtype, kwargs
-      self._compile(
-          op,
-          op,
-          variant,
-          tpu_device,
-          golden_input,
-          is_dynamic_test=False,
-      )
-      return torch.tensor([1.0]), golden_input
+      del subtest_name, op, variant, dtype, kwargs
+      return RuntimeError("expected compiled failure"), golden_input
 
     with (
         tempfile.TemporaryDirectory() as tmpdir,
@@ -735,18 +726,27 @@ class OpTestingTest(op_testing.OpInfoTestBase):
         ),
         mock.patch.object(op_testing, "_OP_COVERAGE", []),
         mock.patch.object(
-            self, "_get_golden_input_output_pairs", return_value=[ok_pair]
+            op_testing, "_COMPILED_DENY_LIST", frozenset({"randn"})
         ),
-        # op_testing_test runs without libtpu, so stub _run_on_tpu to reach
-        # _compile() with a mock tpu device.
-        mock.patch.object(self, "_run_on_tpu", side_effect=fake_run_on_tpu),
+        mock.patch.object(
+            self,
+            "_get_golden_input_output_pairs",
+            return_value=[ok_pair],
+            autospec=True,
+        ),
+        # op_testing_test runs without libtpu, so stub _run_on_tpu to simulate a
+        # failing compiled run on a deny-listed op.
+        mock.patch.object(
+            self, "_run_on_tpu", side_effect=fake_run_on_tpu, autospec=True
+        ),
         flagsaver.flagsaver(dump_op_coverage=True, use_compiled=True),
     ):
-      with self._isolated_test_result():
+      with self._isolated_test_result() as dummy_result:
         self.do_test_op(
             "randn", exclude_dtypes=exclude, check_out_variant=False
         )
       op_testing.tear_down_test_module()
+      self.assertEmpty(dummy_result.errors + dummy_result.failures)
       record = json.loads(
           (pathlib.Path(tmpdir) / "op_coverage00.jsonl")
           .read_text()
@@ -757,6 +757,206 @@ class OpTestingTest(op_testing.OpInfoTestBase):
       self.assertEqual(record["subtests_passed"], 0)
       self.assertGreater(record["subtests_skipped"], 0)
       self.assertGreater(record["skip_categories"]["compiled_deny_listed"], 0)
+
+  def test_compiled_deny_list_expected_failure_passes_and_short_circuits(self):
+    self.set_accuracy_overrides(tpu_gpu_overrides={}, grad_gpu_overrides={})
+    sample0 = op_testing.OpInput(FakeSample("s0", torch.tensor([1.0]), (), {}))
+    sample1 = op_testing.OpInput(FakeSample("s1", torch.tensor([2.0]), (), {}))
+    pairs = [
+        (sample0, op_testing.OpOutput(torch.tensor([1.0]))),
+        (sample1, op_testing.OpOutput(torch.tensor([2.0]))),
+    ]
+    exclude = tuple(
+        d
+        for d in op_testing.UNQUANTIZED_NUMERIC_DTYPES
+        if d not in (torch.float32, torch.float16)
+    )
+    calls = []
+
+    def fake_run_on_tpu(
+        subtest_name, op, variant, dtype, *, golden_input, **kwargs
+    ):
+      del subtest_name, op, kwargs
+      calls.append((variant, dtype, golden_input.name))
+      return RuntimeError("compiled failure"), golden_input
+
+    with (
+        mock.patch.object(
+            op_testing, "_COMPILED_DENY_LIST", frozenset({"abs"})
+        ),
+        mock.patch.object(
+            self,
+            "_get_golden_input_output_pairs",
+            return_value=pairs,
+            autospec=True,
+        ),
+        mock.patch.object(
+            self, "_run_on_tpu", side_effect=fake_run_on_tpu, autospec=True
+        ),
+        flagsaver.flagsaver(use_compiled=True),
+        self._isolated_test_result() as dummy_result,
+    ):
+      self.do_test_op("abs", exclude_dtypes=exclude)
+    self.assertEmpty(dummy_result.errors + dummy_result.failures)
+    # Short-circuits after the first failure across samples, dtypes, and
+    # variants sharing the same deny-list key.
+    self.assertLen(calls, 1)
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="op_entry",
+          deny_list_entry="abs",
+          check_out_variant=False,
+      ),
+      dict(
+          testcase_name="out_only_entry",
+          deny_list_entry="abs.out",
+          check_out_variant=True,
+      ),
+  )
+  def test_compiled_deny_list_unexpected_pass_fails(
+      self, deny_list_entry, check_out_variant
+  ):
+    self.set_accuracy_overrides(tpu_gpu_overrides={}, grad_gpu_overrides={})
+    sample_in = op_testing.OpInput(
+        FakeSample("s0", torch.tensor([1.0]), (), {})
+    )
+    ok_pair = (sample_in, op_testing.OpOutput(torch.tensor([1.0])))
+    exclude = tuple(
+        d for d in op_testing.UNQUANTIZED_NUMERIC_DTYPES if d != torch.float32
+    )
+
+    with (
+        mock.patch.object(
+            op_testing, "_COMPILED_DENY_LIST", frozenset({deny_list_entry})
+        ),
+        mock.patch.object(
+            self,
+            "_get_golden_input_output_pairs",
+            return_value=[ok_pair],
+            autospec=True,
+        ),
+        mock.patch.object(
+            self,
+            "_run_on_tpu",
+            side_effect=lambda *args, golden_input, **kwargs: (
+                torch.tensor([1.0]),
+                golden_input,
+            ),
+            autospec=True,
+        ),
+        flagsaver.flagsaver(use_compiled=True),
+    ):
+      with self.assertRaisesRegex(  # ASSERT_RAISES_OK=Testing xpass failure.
+          self.failureException,
+          rf"'{re.escape(deny_list_entry)}' in _COMPILED_DENY_LIST passed all"
+          r" tested compiled subtests.*Remove the entry from"
+          r" _COMPILED_DENY_LIST",
+      ):
+        self.do_test_op(
+            "abs",
+            exclude_dtypes=exclude,
+            exclude_inplace_dtypes=exclude,
+            check_out_variant=check_out_variant,
+        )
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="filtered_dtypes",
+          deny_list_entry="abs",
+          check_out_variant=False,
+          flags_kwargs={"use_compiled": True, "dtypes": ["float32"]},
+      ),
+      dict(
+          testcase_name="compute_grad_out_only",
+          deny_list_entry="abs.out",
+          check_out_variant=True,
+          flags_kwargs={"use_compiled": True, "compute_grad": True},
+      ),
+  )
+  def test_compiled_deny_list_skips_xpass_check(
+      self, deny_list_entry, check_out_variant, flags_kwargs
+  ):
+    self.set_accuracy_overrides(tpu_gpu_overrides={}, grad_gpu_overrides={})
+    sample_in = op_testing.OpInput(
+        FakeSample("s0", torch.tensor([1.0]), (), {})
+    )
+    ok_pair = (sample_in, op_testing.OpOutput(torch.tensor([1.0])))
+    exclude = tuple(
+        d for d in op_testing.UNQUANTIZED_NUMERIC_DTYPES if d != torch.float32
+    )
+
+    with (
+        mock.patch.object(
+            op_testing, "_COMPILED_DENY_LIST", frozenset({deny_list_entry})
+        ),
+        mock.patch.object(
+            self,
+            "_get_golden_input_output_pairs",
+            return_value=[ok_pair],
+            autospec=True,
+        ),
+        mock.patch.object(
+            self,
+            "_run_on_tpu",
+            side_effect=lambda *args, golden_input, **kwargs: (
+                torch.tensor([1.0]),
+                golden_input,
+            ),
+            autospec=True,
+        ),
+        flagsaver.flagsaver(**flags_kwargs),
+    ):
+      self.do_test_op(
+          "abs",
+          exclude_dtypes=exclude,
+          exclude_inplace_dtypes=exclude,
+          check_out_variant=check_out_variant,
+      )
+
+  def test_compiled_deny_list_out_only_does_not_mask_base_failures(self):
+    self.set_accuracy_overrides(tpu_gpu_overrides={}, grad_gpu_overrides={})
+    sample_in = op_testing.OpInput(
+        FakeSample("s0", torch.tensor([1.0]), (), {})
+    )
+    ok_pair = (sample_in, op_testing.OpOutput(torch.tensor([1.0])))
+    exclude = tuple(
+        d for d in op_testing.UNQUANTIZED_NUMERIC_DTYPES if d != torch.float32
+    )
+
+    def fake_run_on_tpu(
+        subtest_name, op, variant, dtype, *, golden_input, **kwargs
+    ):
+      del subtest_name, op, dtype, kwargs
+      if variant == op_testing.OpVariant.BASE:
+        return RuntimeError("base regression"), golden_input
+      if variant == op_testing.OpVariant.OUT:
+        return RuntimeError("expected out failure"), golden_input
+      return torch.tensor([1.0]), golden_input
+
+    with (
+        mock.patch.object(
+            op_testing, "_COMPILED_DENY_LIST", frozenset({"abs.out"})
+        ),
+        mock.patch.object(
+            self,
+            "_get_golden_input_output_pairs",
+            return_value=[ok_pair],
+            autospec=True,
+        ),
+        mock.patch.object(
+            self, "_run_on_tpu", side_effect=fake_run_on_tpu, autospec=True
+        ),
+        flagsaver.flagsaver(use_compiled=True),
+        self._isolated_test_result() as dummy_result,
+    ):
+      self.do_test_op(
+          "abs", exclude_dtypes=exclude, exclude_inplace_dtypes=exclude
+      )
+    # BASE failed loudly while OUT's expected failure did not add a failure.
+    self.assertLen(dummy_result.failures, 1)
+    self.assertEmpty(dummy_result.errors)
+    self.assertIn("base regression", dummy_result.failures[0][1])
 
   def test_dump_op_coverage_writes_empty_shard_file(self):
     with (
@@ -2238,40 +2438,109 @@ class OpTestingTest(op_testing.OpInfoTestBase):
           f" ops_test.py:\n\n{stubs_text[:4000]}"
       )
 
-  @parameterized.named_parameters(
-      ("denied_op", "randn", torch.ones(2)),
-      ("empty_input", "add", torch.ones(0)),
-  )
-  def test_compile_ignores_tpu_deny_list_on_golden_device(
-      self, op_name, input_value
-  ):
-    # Skipping during GPU golden generation drops remaining samples for the
-    # op/dtype, whereas TPU devices must still skip denied ops and empty inputs.
-    op = next(op for op in op_db if op.name == op_name)
-    op_input = op_testing.OpInput(FakeSample("s", input_value, (), {}))
-    compiled = self._compile(
-        op,
-        op,
-        op_testing.OpVariant.BASE,
-        torch.device("cpu"),
-        op_input,
-        is_dynamic_test=False,
+  def test_compile_tpu_deny_list_and_empty_input_behavior(self):
+    # Empty inputs skip on TPU (even in static compiled mode) but compile on the
+    # golden device so golden generation does not drop remaining samples.
+    add_op = next(op for op in op_db if op.name == "add")
+    empty_input = op_testing.OpInput(FakeSample("s", torch.ones(0), (), {}))
+    self.assertTrue(
+        callable(
+            self._compile(
+                add_op,
+                add_op,
+                op_testing.OpVariant.BASE,
+                torch.device("cpu"),
+                empty_input,
+                is_dynamic_test=False,
+            )
+        )
     )
-    self.assertTrue(callable(compiled))
     # CPU-only unit tests do not register the `tpu` PyTorch device, so pass a
     # lightweight device-like object with `type == "tpu"`.
     tpu_device = types.SimpleNamespace(type="tpu")
-    with self.assertRaisesRegex(  # ASSERT_RAISES_OK=Testing TPU deny-list skip.
+    with self.assertRaisesRegex(  # ASSERT_RAISES_OK=Testing TPU empty skip.
         unittest.SkipTest, r"TpuBackend does not support"
     ):
       self._compile(
-          op,
-          op,
+          add_op,
+          add_op,
           op_testing.OpVariant.BASE,
           tpu_device,  # pytype: disable=wrong-arg-types
-          op_input,
+          empty_input,
           is_dynamic_test=False,
       )
+
+    # Deny-listed ops compile on the golden device AND on TPU in static compiled
+    # TPU-vs-GPU mode (so do_test_op can verify they still fail), while dynamic
+    # compiled mode still skips them early.
+    randn_op = next(op for op in op_db if op.name == "randn")
+    non_empty_input = op_testing.OpInput(FakeSample("s", torch.ones(2), (), {}))
+    with mock.patch.object(
+        op_testing, "_COMPILED_DENY_LIST", frozenset({"randn"})
+    ):
+      self.assertTrue(
+          callable(
+              self._compile(
+                  randn_op,
+                  randn_op,
+                  op_testing.OpVariant.BASE,
+                  torch.device("cpu"),
+                  non_empty_input,
+                  is_dynamic_test=False,
+              )
+          )
+      )
+      self.assertTrue(
+          callable(
+              self._compile(
+                  randn_op,
+                  randn_op,
+                  op_testing.OpVariant.BASE,
+                  tpu_device,  # pytype: disable=wrong-arg-types
+                  non_empty_input,
+                  is_dynamic_test=False,
+              )
+          )
+      )
+      with self.assertRaisesRegex(  # ASSERT_RAISES_OK=Testing dynamic skip.
+          unittest.SkipTest, r"TpuBackend does not support"
+      ):
+        self._compile(
+            randn_op,
+            randn_op,
+            op_testing.OpVariant.BASE,
+            tpu_device,  # pytype: disable=wrong-arg-types
+            non_empty_input,
+            is_dynamic_test=True,
+        )
+      with (
+          flagsaver.flagsaver(test_mode=op_testing.TestMode.PERF),
+          self.assertRaisesRegex(  # ASSERT_RAISES_OK=Testing perf skip.
+              unittest.SkipTest, r"TpuBackend does not support"
+          ),
+      ):
+        self._compile(
+            randn_op,
+            randn_op,
+            op_testing.OpVariant.BASE,
+            tpu_device,  # pytype: disable=wrong-arg-types
+            non_empty_input,
+            is_dynamic_test=False,
+        )
+      with (
+          flagsaver.flagsaver(compute_grad=True),
+          self.assertRaisesRegex(  # ASSERT_RAISES_OK=Testing grad skip.
+              unittest.SkipTest, r"TpuBackend does not support"
+          ),
+      ):
+        self._compile(
+            randn_op,
+            randn_op,
+            op_testing.OpVariant.BASE,
+            tpu_device,  # pytype: disable=wrong-arg-types
+            non_empty_input,
+            is_dynamic_test=False,
+        )
 
   def test_generate_compiled_golden_pairs_records_empty_and_compiler_errors(
       self,
