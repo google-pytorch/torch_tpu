@@ -8842,6 +8842,12 @@ class TpuGraphErrorsTest(et.TpuOnlyErrorTestBase):
     ):
       g.pool()
 
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""cannot call debug_dump() without a preceding successful capture""",
+    ):
+      g.debug_dump("unused.mlir")
+
     with (
         stream,
         execution_mode.set_eager_mode(
@@ -8947,7 +8953,14 @@ class TpuGraphErrorsTest(et.TpuOnlyErrorTestBase):
 
     with et.assert_raises_message(
         RuntimeError,
-        tpu="""cannot call instantiate() explicitly unless keep_graph=True""",
+        tpu="""cannot call instantiate() explicitly because the captured graph was already instantiated and discarded (pass keep_graph=True or call enable_debug_mode() before capture_end())""",
+    ):
+      g.instantiate()
+
+    g.enable_debug_mode()
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""cannot call instantiate() explicitly because the captured graph was already instantiated and discarded (pass keep_graph=True or call enable_debug_mode() before capture_end())""",
     ):
       g.instantiate()
 
@@ -8960,7 +8973,31 @@ class TpuGraphErrorsTest(et.TpuOnlyErrorTestBase):
       ):
         g.replay()
 
+    kept_graph = torch.accelerator.Graph(keep_graph=True)
+    with stream, kept_graph:
+      _ = x + 1.0
+    bad_path = os.path.join(
+        self.create_tempdir().full_path, "missing_dir", "dump.mlir"
+    )
+    for invalid_path in (bad_path, "", os.path.join(bad_path, "")):
+      with self.subTest(invalid_path=invalid_path):
+        with et.assert_raises_message(
+            RuntimeError,
+            tpu=re.compile(
+                r"^cannot write debug_dump\(\) path"
+                rf" '{re.escape(invalid_path)}': .+"
+            ),
+        ):
+          kept_graph.debug_dump(invalid_path)
+
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu=re.compile(r"^cannot write debug_dump\(\) path '/dev/full': .+"),
+    ):
+      kept_graph.debug_dump("/dev/full")
+
     host_abort = torch.tensor([1.0, 2.0]).pin_memory()
+
     g_abort = torch.accelerator.Graph()
     with stream:
       g_abort.capture_begin()

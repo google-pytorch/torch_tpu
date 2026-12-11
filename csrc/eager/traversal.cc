@@ -995,6 +995,17 @@ std::optional<CompilationSpec> Traversal::MaybeUpdateSpecWithLayout(
   return mutable_compilation_spec;
 }
 
+absl::StatusOr<std::string> Traversal::BuildMlirText(
+    mlir::MLIRContext& mlir_context,
+    const absl::Span<const CustomLayout> argument_layouts) const {
+  TT_ASSIGN_OR_RETURN(
+      const mlir::OwningOpRef<mlir::ModuleOp> module,
+      BuildMlirModule(mlir_context, /*use_stablehlo_bounds=*/false,
+                      /*donated_inputs=*/{}, /*module_name=*/std::nullopt,
+                      argument_layouts));
+  return MlirModuleToString(*module);
+}
+
 absl::StatusOr<CompiledKernel> Traversal::Compile(
     const CompilationSpec& spec,
     const UnboundedKernelPolicy unbounded_kernel_policy,

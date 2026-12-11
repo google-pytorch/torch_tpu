@@ -19,8 +19,10 @@
 #include <atomic>
 #include <cstdint>
 #include <exception>
+#include <fstream>
 #include <memory>
 #include <optional>
+#include <sstream>
 #include <string>
 #include <thread>  // NOLINT(build/c++11)
 #include <utility>
@@ -31,6 +33,7 @@
 #include "absl/status/status_matchers.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/match.h"
+#include "absl/strings/str_cat.h"
 #include "absl/synchronization/barrier.h"
 #include "absl/types/span.h"
 #include "csrc/common/macro_utils.h"
@@ -183,7 +186,15 @@ absl::StatusOr<at::Tensor> CaptureAddOp(
   return MakeTensor(std::move(results[0]), /*device_idx=*/0);
 }
 
-TEST_F(TpuGraphTest, MultiStageCaptureAndReplay) {
+std::string ReadFileContents(const std::string& path) {
+  std::ifstream file(path);
+  EXPECT_TRUE(file.is_open()) << "Failed to open " << path;
+  std::ostringstream ss;
+  ss << file.rdbuf();
+  return ss.str();
+}
+
+TEST_F(TpuGraphTest, MultiStageCaptureAndReplayAndDebugDump) {
   ScopedPythonContextCapturer capturer(OpName::kAdd);
   TT_ASSERT_OK_AND_ASSIGN(at::Tensor x,
                           CreateFloatTensor({1.0f, 2.0f, 3.0f, 4.0f}));
@@ -204,6 +215,15 @@ TEST_F(TpuGraphTest, MultiStageCaptureAndReplay) {
   TT_ASSERT_OK_AND_ASSIGN(at::Tensor stage2,
                           CaptureDoubleOp(stage1, OpSplitMode::kNone));
   graph.capture_end();
+
+  const std::string dump_path =
+      absl::StrCat(testing::TempDir(), "multi_stage_graph_dump.mlir");
+  graph.debug_dump(dump_path);
+  const std::string mlir = ReadFileContents(dump_path);
+  EXPECT_THAT(mlir, testing::StartsWith("// Stage 0 of 3\n"));
+  EXPECT_THAT(mlir, testing::HasSubstr("\n// -----\n// Stage 1 of 3\n"));
+  EXPECT_THAT(mlir, testing::HasSubstr("\n// -----\n// Stage 2 of 3\n"));
+  EXPECT_THAT(mlir, testing::HasSubstr("stablehlo.add"));
 
   graph.replay();
   TT_ASSERT_OK_AND_ASSIGN(std::vector<float> out1, ReadFloatTensor(stage2));

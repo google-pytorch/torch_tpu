@@ -30,6 +30,8 @@ divergences from CUDA:
 * Rejecting `uint8` `bincount` without invalidating capture (CUDA invalidates
   via `.item()`).
 * Retaining pre-capture input storages after the Python tensor is freed.
+* Dumping StableHLO MLIR rather than Graphviz DOT from `debug_dump()`, and
+  warning rather than raising when the captured graph was discarded.
 * FX sub-traces, bounded dynamism, eager execution modes, layout contexts, and
   precision contexts.
 """
@@ -238,18 +240,28 @@ class GraphCudaRefTest(
   def test_kept_graphs_instantiate_on_first_replay_or_when_asked(self):
     x = torch.tensor([1.0, 2.0], device=self.device)
     kept = self._new_graph(keep_graph=True)
+    debug = self._new_graph()
+    # Debug mode keeps the captured graph, like keep_graph=True.
+    debug.enable_debug_mode()
     with self._capture(kept):
       y = x + 1.0
+    with self._capture(debug):
+      z = x * 2.0
 
     kept.replay()
+    debug.instantiate()
+    debug.replay()
     self._assert_values(y, [2.0, 3.0])
+    self._assert_values(z, [2.0, 4.0])
 
     # Graphs that keep the captured graph can be instantiated repeatedly.
     x.fill_(5.0)
-    kept.instantiate()
-    kept.instantiate()
-    kept.replay()
+    for graph in (kept, debug):
+      graph.instantiate()
+      graph.instantiate()
+      graph.replay()
     self._assert_values(y, [6.0, 6.0])
+    self._assert_values(z, [10.0, 10.0])
 
   def test_replays_rerun_captured_operations_on_current_values(self):
     x = torch.tensor([1.0, 2.0], device=self.device)

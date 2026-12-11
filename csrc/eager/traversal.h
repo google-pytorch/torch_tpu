@@ -201,6 +201,12 @@ class Traversal {
       std::optional<std::string_view> module_name = std::nullopt,
       absl::Span<const CustomLayout> argument_layouts = {}) const;
 
+  // Builds the MLIR module for the Traversal, annotates argument and output
+  // layouts, and returns its textual representation.
+  absl::StatusOr<std::string> BuildMlirText(
+      mlir::MLIRContext& mlir_context,
+      absl::Span<const CustomLayout> argument_layouts) const;
+
   // Compiles the Traversal into a CompiledKernel. For static graphs, this will
   // be a single executable future. For bounded dynamic graphs, this will
   // in addition contain futures for dynamic adapters (unless

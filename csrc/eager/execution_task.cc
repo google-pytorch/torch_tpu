@@ -307,6 +307,13 @@ absl::StatusOr<CompiledTraversal> VerifyAndCompileTraversal(
       .compiled_kernel = std::move(compiled_kernel)};
 }
 
+absl::StatusOr<std::string> BuildTraversalMlirText(
+    const Traversal& traversal, mlir::MLIRContext& mlir_context) {
+  TT_ASSIGN_OR_RETURN(const std::vector<CustomLayout> argument_layouts,
+                      ExtractArgumentLayoutsIfDifferentFromDefault(traversal));
+  return traversal.BuildMlirText(mlir_context, argument_layouts);
+}
+
 absl::StatusOr<ExecutionTask> ExecutionTask::FromTraversal(
     absl_nonnull std::unique_ptr<Traversal> traversal,
     mlir::MLIRContext& mlir_context, const CompilationSpec& compilation_spec,

@@ -77,6 +77,7 @@
 #include "csrc/pjrt/pjrt_transfer.h"
 #include "torch/headeronly/core/DeviceType.h"
 #include "xla/layout.h"
+#include "xla/tsl/platform/env.h"
 
 namespace torch_tpu {
 
@@ -573,6 +574,7 @@ void TpuGraphImpl::CaptureEndImpl() {
                      .size_bytes = PhysicalByteSize(write.final_buffer)});
   }
 
+  has_captured_graph_ = true;
   if (!keep_graph_) {
     InstantiateLocked();
   }
@@ -589,8 +591,10 @@ void TpuGraphImpl::InstantiateImpl() {
   TT_CHECK_THROW(capture_ended_, error::kFailedPrecondition)
       << "cannot call instantiate() before capture_end()";
   if (instantiated_) {
-    TT_CHECK_THROW(keep_graph_, error::kFailedPrecondition)
-        << "cannot call instantiate() explicitly unless keep_graph=True";
+    TT_CHECK_THROW(has_captured_graph_, error::kFailedPrecondition)
+        << "cannot call instantiate() explicitly because the captured graph "
+           "was already instantiated and discarded (pass keep_graph=True or "
+           "call enable_debug_mode() before capture_end())";
   }
   InstantiateLocked();
 }
@@ -646,6 +650,9 @@ void TpuGraphImpl::InstantiateLocked() {
     if (!keep_graph_) {
       stages_[stage_idx].traversal.reset();
     }
+  }
+  if (!keep_graph_) {
+    has_captured_graph_ = false;
   }
   instantiated_ = true;
 }
@@ -819,6 +826,7 @@ void TpuGraphImpl::ResetImpl() {
 
 void TpuGraphImpl::ClearCapturedGraphDataLocked() {
   capture_ended_ = false;
+  has_captured_graph_ = false;
   instantiated_ = false;
   compilation_context_.reset();
   inputs_.clear();
@@ -843,12 +851,60 @@ at::MempoolId_t TpuGraphImpl::PoolImpl() const {
 }
 
 void TpuGraphImpl::enable_debug_mode() {
-  // Debug mode has no effect, as debug_dump() is not supported yet.
+  absl::MutexLock lock(mu_);
+  // Like a CUDA graph, debug mode keeps the captured graph after capture, as
+  // keep_graph=True does, so that it can be dumped.
+  keep_graph_ = true;
 }
 
-void TpuGraphImpl::debug_dump(const std::string& /*path*/) {
-  TT_WARN(WarningCategory::kTorchTpu,
-          "debug_dump() is not supported on TPU yet; no graph dump produced");
+std::string TpuGraphImpl::BuildDebugDumpTextLocked() const {
+  if (stages_.empty()) {
+    return "";
+  }
+  const absl_nonnull std::unique_ptr<mlir::MLIRContext> mlir_context =
+      MakeMlirContext();
+  std::string dump;
+  for (size_t stage_idx = 0; stage_idx < stages_.size(); ++stage_idx) {
+    const Stage& stage = stages_[stage_idx];
+    ABSL_CHECK(stage.traversal != nullptr)  // CRASH_OK=kept while
+                                            // has_captured_graph_
+        << "Captured stage traversal is unexpectedly null. "
+           "This is a TorchTPU bug.";
+    TT_ASSIGN_OR_THROW(const std::string stage_text,
+                       BuildTraversalMlirText(*stage.traversal, *mlir_context));
+    if (stages_.size() > 1) {
+      absl::StrAppend(&dump, stage_idx == 0 ? "" : "\n// -----\n", "// Stage ",
+                      stage_idx, " of ", stages_.size(), "\n");
+    }
+    absl::StrAppend(&dump, stage_text);
+  }
+  return dump;
+}
+
+void TpuGraphImpl::debug_dump(const std::string& path) {
+  TranslateTtErrorToC10Error(&TpuGraphImpl::DebugDumpImpl, this, path);
+}
+
+void TpuGraphImpl::DebugDumpImpl(const std::string& path) {
+  std::string dump;
+  {
+    absl::MutexLock lock(mu_);
+    TT_CHECK_THROW(capture_ended_, error::kFailedPrecondition)
+        << "cannot call debug_dump() without a preceding successful capture";
+    if (!has_captured_graph_) {
+      TT_WARN(WarningCategory::kTorchTpu,
+              "debug_dump() requires keep_graph=True or enable_debug_mode() "
+              "before capture_end(); no graph dump produced");
+      return;
+    }
+    dump = BuildDebugDumpTextLocked();
+  }
+
+  const absl::Status write_status =
+      tsl::WriteStringToFile(tsl::Env::Default(), path, dump);
+  TT_CHECK_THROW(write_status.ok(), error::kInvalidArgument).SetIsUserMessage()
+      << "cannot write debug_dump() path '" << path
+      << "': " << write_status.message();
 }
 
 #endif  // TT_TORCH_VERSION_GE(2, 12)

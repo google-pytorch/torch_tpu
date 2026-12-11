@@ -54,6 +54,11 @@ struct CompiledTraversal {
   CompiledKernel compiled_kernel;
 };
 
+// Returns the StableHLO text of `traversal`, built and layout-annotated the
+// same way `VerifyAndCompileTraversal` builds it, without compiling it.
+absl::StatusOr<std::string> BuildTraversalMlirText(
+    const Traversal& traversal, mlir::MLIRContext& mlir_context);
+
 // Verifies and compiles `traversal` without mutating its outputs or consuming
 // its DeferredOps. If `out_mlir_text` is non-null, stores the traced StableHLO
 // module text there.

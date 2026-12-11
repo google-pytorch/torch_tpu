@@ -119,7 +119,7 @@ csrc/eager/op_dispatcher.cc: {total: 1, infeasible: 1}
 csrc/eager/op_dispatcher.h: {total: 1, infeasible: 0}
 csrc/eager/tensor_to_buffer.cc: {total: 14, infeasible: 8}
 csrc/eager/tpu_aten_kernels.cc: {total: 3, infeasible: 0}
-csrc/eager/tpu_graph.cc: {total: 27, infeasible: 4}
+csrc/eager/tpu_graph.cc: {total: 29, infeasible: 4}
 csrc/eager/tpu_hooks.cc: {total: 10, infeasible: 3}
 csrc/eager/traversal.cc: {total: 13, infeasible: 11}
 csrc/experimental/batch_transfer/batch_transfer.cc: {total: 19, infeasible: 2}

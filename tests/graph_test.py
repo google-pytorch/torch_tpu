@@ -15,6 +15,7 @@
 """Unit tests for torch.accelerator.Graph on TPU."""
 
 import gc
+import os
 import threading
 import warnings
 
@@ -44,6 +45,13 @@ class GraphTest(seed_test_utils.RepeatableTest):
     self.device = torch.device("tpu", torch.accelerator.current_device_index())
     # Like CUDA graphs, graphs are captured on a non-default stream.
     self.stream = torch.Stream(device=self.device)
+
+  def _debug_dump(self, graph):
+    """Returns the text that graph.debug_dump() writes."""
+    dump_path = os.path.join(self.create_tempdir().full_path, "graph.mlir")
+    graph.debug_dump(dump_path)
+    with open(dump_path, "r", encoding="utf-8") as f:
+      return f.read()
 
   def test_constant_writes_standalone_and_with_compute(self):
     # Standalone constant write (no non-constant eager ops).
@@ -130,22 +138,101 @@ class GraphTest(seed_test_utils.RepeatableTest):
     utils.assert_close(y.cpu(), torch.tensor([2.0, 3.0, 4.0]))
 
   @parameterized.named_parameters(
-      dict(testcase_name="small", num_elements=4),
-      dict(testcase_name="large", num_elements=_LARGE_TENSOR_BYTES // 4 + 1),
+      dict(testcase_name="keep_graph", keep_graph=True, debug_mode=False),
+      dict(testcase_name="debug_mode", keep_graph=False, debug_mode=True),
   )
-  def test_small_and_large_multi_output_graphs(self, num_elements: int):
+  def test_keep_graph_instantiate_and_debug_dump(
+      self, keep_graph: bool, debug_mode: bool
+  ):
+    x = torch.tensor([1.0, 2.0, 3.0, 4.0], device="tpu")
+
+    graph = torch.accelerator.Graph(keep_graph=keep_graph)
+    if debug_mode:
+      graph.enable_debug_mode()
+    with self.stream, graph:
+      y = x + 1.0
+      z = y * 2.0
+
+    graph.instantiate()
+    mlir_text = self._debug_dump(graph)
+    self.assertIn("stablehlo.add", mlir_text)
+    self.assertIn("stablehlo.multiply", mlir_text)
+
+    graph.replay()
+    utils.assert_close(z.cpu(), torch.tensor([4.0, 6.0, 8.0, 10.0]))
+
+  def test_debug_dump_without_keep_graph_or_debug_mode_warns(self):
+    x = torch.tensor([1.0, 2.0], device="tpu")
+    graph = torch.accelerator.Graph()
+    with self.stream, graph:
+      y = x + 1.0
+
+    dump_path = os.path.join(
+        self.create_tempdir().full_path, "missing_dump.mlir"
+    )
+    with self.assertWarnsRegex(
+        UserWarning, r"before capture_end\(\); no graph dump produced"
+    ):
+      graph.debug_dump(dump_path)
+    self.assertFalse(os.path.exists(dump_path))
+
+    # Calling enable_debug_mode() after capture_end() cannot resurrect stages
+    # that were already discarded at capture completion.
+    graph.enable_debug_mode()
+    with self.assertWarnsRegex(
+        UserWarning, r"before capture_end\(\); no graph dump produced"
+    ):
+      graph.debug_dump(dump_path)
+    self.assertFalse(os.path.exists(dump_path))
+
+    graph.replay()
+    utils.assert_close(y.cpu(), torch.tensor([2.0, 3.0]))
+
+    # Debug mode persists across reset(), so recapturing retains debug stages.
+    graph.reset()
+    with self.stream, graph:
+      y = x + 2.0
+    self.assertIn("stablehlo.add", self._debug_dump(graph))
+    graph.replay()
+    utils.assert_close(y.cpu(), torch.tensor([3.0, 4.0]))
+
+  @parameterized.named_parameters(
+      dict(testcase_name="small_default", num_elements=4, debug_mode=False),
+      dict(testcase_name="small_debug", num_elements=4, debug_mode=True),
+      dict(
+          testcase_name="large_default",
+          num_elements=_LARGE_TENSOR_BYTES // 4 + 1,
+          debug_mode=False,
+      ),
+      dict(
+          testcase_name="large_debug",
+          num_elements=_LARGE_TENSOR_BYTES // 4 + 1,
+          debug_mode=True,
+      ),
+  )
+  def test_capture_keeps_full_graph_without_splitting_stages(
+      self, num_elements: int, debug_mode: bool
+  ):
     def run_body(inp):
       tmp = inp + 1.0
       y = tmp * 2.0
       return y, tmp + y
 
     # Verify both small and large (>_LARGE_TENSOR_BYTES float32) multi-output
-    # graphs replay correctly when an intermediate (`tmp`) is shared across
-    # outputs (`y` and `z`).
+    # graphs stay a single unsplit XLA graph even when an intermediate (`tmp`)
+    # is shared across outputs (`y` and `z`).
     x = torch.ones(num_elements, dtype=torch.float32, device="tpu")
     g = torch.accelerator.Graph()
+    if debug_mode:
+      g.enable_debug_mode()
     with self.stream, g:
       y, z = run_body(x)
+
+    if debug_mode:
+      mlir_text = self._debug_dump(g)
+      self.assertIn("stablehlo.multiply", mlir_text)
+      self.assertNotIn("// -----", mlir_text)
+      self.assertNotIn("// Stage ", mlir_text)
 
     g.replay()
     utils.assert_close(y.cpu(), torch.full((num_elements,), 4.0))
@@ -155,6 +242,26 @@ class GraphTest(seed_test_utils.RepeatableTest):
     g.replay()
     utils.assert_close(y.cpu(), torch.full((num_elements,), 6.0))
     utils.assert_close(z.cpu(), torch.full((num_elements,), 9.0))
+
+  def test_instantiate_does_not_change_debug_dump_and_empty_graph_dump(self):
+    x = torch.tensor([1.0, 2.0], device="tpu")
+    graph = torch.accelerator.Graph(keep_graph=True)
+    with self.stream, graph:
+      _ = x + 1.0
+
+    dump_before_instantiate = self._debug_dump(graph)
+    self.assertIn("stablehlo.add", dump_before_instantiate)
+    graph.instantiate()
+    self.assertEqual(self._debug_dump(graph), dump_before_instantiate)
+    graph.instantiate()
+    self.assertEqual(self._debug_dump(graph), dump_before_instantiate)
+
+    empty_graph = torch.accelerator.Graph(keep_graph=True)
+    with self.stream, empty_graph:
+      pass
+    with warnings.catch_warnings():
+      warnings.simplefilter("error")
+      self.assertEqual(self._debug_dump(empty_graph), "")
 
   @parameterized.product(
       fused=(False, True),

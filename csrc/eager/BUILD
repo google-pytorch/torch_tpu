@@ -1064,6 +1064,7 @@ torch_tpu_cc_library(
         "@com_google_absl//absl/types:span",
         "@llvm-project//mlir:IR",
         "@xla//xla:shape_util",
+        "@xla//xla/tsl/platform:env",
     ],
 )
 

@@ -72,8 +72,11 @@ namespace torch_tpu {
 // - Custom memory pools are not supported on TPU: passing a non-zero `pool` to
 //   `capture_begin()` warns once and is ignored, and `pool()` always returns
 //   `{0, 0}`.
-// - `enable_debug_mode()` and `debug_dump()` are stubs until follow-up changes
-//   implement graph dumping.
+// - `enable_debug_mode()` enables `keep_graph` (persisting across `reset()`),
+//   deferring compilation from `capture_end()` to the first `replay()` or
+//   `instantiate()` and retaining captured stages so `debug_dump(path)` can
+//   write their StableHLO MLIR (one module per stage). `keep_graph=True` or
+//   `enable_debug_mode()` must be set before `capture_end()`.
 //
 // Storages and replay:
 // - First reads of pre-existing tensor storages capture placeholders so every
@@ -225,10 +228,17 @@ class TpuGraphImpl final : public at::GraphImplInterface {
       absl::Span<const DeviceBufferRef> inputs,
       const std::vector<std::vector<DeviceBufferRef>>& stage_outputs) const
       ABSL_SHARED_LOCKS_REQUIRED(mu_);
+  void DebugDumpImpl(const std::string& path);
+  // Serializes the StableHLO MLIR of all retained captured stages.
+  std::string BuildDebugDumpTextLocked() const
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);
 
-  const bool keep_graph_;
   mutable absl::Mutex mu_;
+  bool keep_graph_ ABSL_GUARDED_BY(mu_) = false;
   bool capture_ended_ ABSL_GUARDED_BY(mu_) = false;
+  // Whether the captured stages are kept after capture, for `debug_dump()` or
+  // a later `instantiate()`.
+  bool has_captured_graph_ ABSL_GUARDED_BY(mu_) = false;
   bool instantiated_ ABSL_GUARDED_BY(mu_) = false;
   // Populated while a capture that this graph began is in progress.
   std::optional<GraphCaptureSession> capture_ ABSL_GUARDED_BY(mu_);
