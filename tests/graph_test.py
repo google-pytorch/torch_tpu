@@ -23,9 +23,11 @@ from absl.testing import absltest
 from absl.testing import parameterized
 import torch
 from torch import _higher_order_ops
+from torch.fx.experimental.proxy_tensor import make_fx
 from torch_tpu._internal import dynamism
 from torch_tpu._internal import execution_mode
 from torch_tpu._internal import testing as tt_testing
+from torch_tpu._internal.compile import compiler
 from torch_tpu._internal.device_utils import annotations as layout_annotations
 from torch_tpu._internal.utils import test_utils as utils
 from tests import seed_test_utils
@@ -1228,6 +1230,248 @@ class GraphTest(seed_test_utils.RepeatableTest):
       y = x + 1.0
     g.replay()
     utils.assert_close(y.cpu(), torch.tensor([2.0, 3.0]))
+
+  def test_torch_compile_inside_graph_capture(self):
+    @torch.compile(backend="tpu", fullgraph=True)
+    def compiled_affine(a, b):
+      return a * 2.0 + b
+
+    @torch.compile(backend="tpu", fullgraph=True)
+    def compiled_with_mutation(buf):
+      buf.add_(1.0)
+      return buf * 2.0
+
+    x = torch.tensor([[1.0, 2.0], [3.0, 4.0]], device="tpu")
+    bias = torch.tensor([[0.5, 1.5], [2.5, 3.5]], device="tpu")
+    acc = torch.zeros((4,), device="tpu")
+    donor_in = torch.tensor([2.0, 5.0], device="tpu")
+    donated_exec = compiler.StaticCompiler()(
+        make_fx(lambda t: t * 3.0)(donor_in),
+        [donor_in],
+        donated_inputs=[0],
+    )
+    # Warm up compiled functions prior to capture.
+    _ = compiled_affine(x.t(), bias)
+    _ = compiled_with_mutation(acc)
+    acc.zero_()
+    torch.accelerator.synchronize()
+
+    g = torch.accelerator.Graph(keep_graph=True)
+    with self.stream, g:
+      pre = x + 1.0
+      # Passes a transposed view of an eager intermediate and a created constant
+      # into a precompiled torch.compile executable, followed by eager epilogue
+      # ops that also read `pre` across the precompiled boundary.
+      mid = compiled_affine(
+          pre.t(), torch.ones((2, 2), dtype=torch.float32, device="tpu")
+      )
+      out = mid + pre + bias
+      mutated_out = compiled_with_mutation(acc)
+      donated_out = donated_exec(donor_in)
+
+    dump_text = self._debug_dump(g)
+    self.assertIn("// Precompiled executable:", dump_text)
+    self.assertIn("\n// -----\n// Stage 1 of ", dump_text)
+
+    g.replay()
+    expected_pre = torch.tensor([[2.0, 3.0], [4.0, 5.0]])
+    expected_out = (expected_pre.t() * 2.0 + 1.0) + expected_pre + bias.cpu()
+    utils.assert_close(out.cpu(), expected_out)
+    utils.assert_close(acc.cpu(), torch.ones(4))
+    utils.assert_close(mutated_out.cpu(), torch.full((4,), 2.0))
+    utils.assert_close(donated_out.cpu(), torch.tensor([6.0, 15.0]))
+    utils.assert_close(donor_in.cpu(), torch.tensor([2.0, 5.0]))
+
+    x.copy_(torch.tensor([[2.0, -1.0], [0.0, 3.0]]))
+    donor_in.copy_(torch.tensor([4.0, -3.0]))
+    g.replay()
+    expected_pre2 = torch.tensor([[3.0, 0.0], [1.0, 4.0]])
+    expected_out2 = (expected_pre2.t() * 2.0 + 1.0) + expected_pre2 + bias.cpu()
+    utils.assert_close(out.cpu(), expected_out2)
+    utils.assert_close(acc.cpu(), torch.full((4,), 2.0))
+    utils.assert_close(mutated_out.cpu(), torch.full((4,), 4.0))
+    utils.assert_close(donated_out.cpu(), torch.tensor([12.0, -9.0]))
+    utils.assert_close(donor_in.cpu(), torch.tensor([4.0, -3.0]))
+
+  def test_torch_compile_capture_pinned_and_duplicate_inputs(self):
+    @torch.compile(backend="tpu", fullgraph=True)
+    def compiled_multi(a, b):
+      s = a + b
+      d = a * 3.0
+      return s, d, s.view(-1)
+
+    warm_x = torch.ones((2, 2), device="tpu")
+    _ = compiled_multi(warm_x, warm_x)
+    torch.accelerator.synchronize()
+
+    # Pinned HostInput -> precompiled executable, duplicate inputs, and
+    # multi-output with aliased view, discarded output, and external write.
+    host_in = torch.tensor([[1.0, 2.0], [3.0, 4.0]]).pin_memory()
+    tpu_in = torch.zeros((2, 2), device="tpu")
+    ext_out = torch.zeros((4,), device="tpu")
+
+    g = torch.accelerator.Graph()
+    with self.stream, g:
+      tpu_in.copy_(host_in, non_blocking=True)
+      sum_out, _discarded, flat_alias = compiled_multi(tpu_in, tpu_in)
+      eager_from_compiled = sum_out + 10.0
+      ext_out.copy_(flat_alias)
+
+    host_in.copy_(torch.tensor([[2.0, 3.0], [4.0, 5.0]]))
+    g.replay()
+    utils.assert_close(
+        eager_from_compiled.cpu(), torch.tensor([[14.0, 16.0], [18.0, 20.0]])
+    )
+    utils.assert_close(ext_out.cpu(), torch.tensor([4.0, 6.0, 8.0, 10.0]))
+
+  def test_torch_compile_capture_dynamic(self):
+    @torch.compile(backend="tpu", fullgraph=True)
+    def compiled_dynamic(t):
+      return t * 2.0 + 1.0
+
+    # Warm up with torch._dynamo.mark_dynamic bounds.
+    warm_dyn = torch.ones((4,), device="tpu")
+    torch._dynamo.mark_dynamic(warm_dyn, 0, min=2, max=8)
+    _ = compiled_dynamic(warm_dyn)
+    torch.accelerator.synchronize()
+
+    dyn_in = torch.tensor([1.0, 2.0, 3.0, 4.0], device="tpu")
+    g = torch.accelerator.Graph()
+    with self.stream, g:
+      dyn_out = compiled_dynamic(dyn_in)
+      dyn_plus_one = dyn_out + 1.0
+
+    dyn_in.copy_(torch.tensor([3.0, -1.0, 0.0, 2.0]))
+    g.replay()
+    utils.assert_close(dyn_out.cpu(), torch.tensor([7.0, -1.0, 1.0, 5.0]))
+    utils.assert_close(dyn_plus_one.cpu(), torch.tensor([8.0, 0.0, 2.0, 6.0]))
+
+    dyn_in.copy_(torch.tensor([-2.0, 4.0, 1.5, -0.5]))
+    g.replay()
+    utils.assert_close(dyn_out.cpu(), torch.tensor([-3.0, 9.0, 4.0, 0.0]))
+    utils.assert_close(dyn_plus_one.cpu(), torch.tensor([-2.0, 10.0, 5.0, 1.0]))
+
+  def test_torch_compile_capture_aborted_poisons_outputs(self):
+    @torch.compile(backend="tpu", fullgraph=True)
+    def compiled_dynamic(t):
+      return t * 2.0 + 1.0
+
+    warm_dyn = torch.ones((4,), device="tpu")
+    torch._dynamo.mark_dynamic(warm_dyn, 0, min=2, max=8)
+    _ = compiled_dynamic(warm_dyn)
+    torch.accelerator.synchronize()
+
+    dyn_in = torch.tensor([1.0, 2.0, 3.0, 4.0], device="tpu")
+    # Aborted capture containing a precompiled executable poisons its output
+    # with the aborted-capture error rather than leaving it permanently stuck.
+    g_abort = torch.accelerator.Graph()
+    with self.stream:
+      g_abort.capture_begin()
+      aborted_out = compiled_dynamic(dyn_in)
+      with self.assertRaises(RuntimeError):  # ASSERT_RAISES_OK=invalidates
+        torch.accelerator.synchronize()
+      with self.assertRaises(RuntimeError):  # ASSERT_RAISES_OK=aborted
+        g_abort.capture_end()
+    with self.assertRaisesRegex(  # ASSERT_RAISES_OK=aborted output poisoned
+        RuntimeError,
+        "cannot use a tensor created during an aborted graph capture",
+    ):
+      _ = aborted_out.cpu()
+
+  def test_get_device_layout_if_materialized_during_capture(self):
+    col_major_2d = layout_annotations.TpuLayout(minor_to_major=[0, 1])
+    with layout_annotations.LayoutContext(col_major_2d):
+      untouched = torch.arange(6, dtype=torch.float32).reshape(2, 3).to("tpu")
+      tracked = torch.arange(6, dtype=torch.float32).reshape(2, 3).to("tpu")
+      unmaterialized_empty = torch.empty(
+          (2, 3), dtype=torch.float32, device="tpu"
+      )
+    default_h2d = torch.arange(6, dtype=torch.float32).reshape(2, 3).to("tpu")
+    eager_materialized = default_h2d + 2.0
+    torch.accelerator.synchronize()
+    self.assertEqual(
+        torch.tpu.get_device_layout_if_materialized(untouched)[0], [0, 1]
+    )
+    expected_default_h2d_layout = torch.tpu.get_device_layout_if_materialized(
+        default_h2d
+    )
+    self.assertIsNotNone(expected_default_h2d_layout)
+    expected_eager_layout = torch.tpu.get_device_layout_if_materialized(
+        eager_materialized
+    )
+    self.assertIsNotNone(expected_eager_layout)
+    self.assertIsNone(
+        torch.tpu.get_device_layout_if_materialized(unmaterialized_empty)
+    )
+
+    @torch.compile(backend="tpu", fullgraph=True)
+    def compiled_scale(t):
+      return t * 2.0
+
+    warm = torch.ones((4,), device="tpu")
+    warm_out = compiled_scale(warm)
+    torch.accelerator.synchronize()
+    expected_compiled_layout = torch.tpu.get_device_layout_if_materialized(
+        warm_out
+    )
+    self.assertIsNotNone(expected_compiled_layout)
+    default_in = torch.ones((4,), device="tpu")
+
+    g = torch.accelerator.Graph()
+    with self.stream, g:
+      # Untouched pre-capture tensors keep returning their materialized layout.
+      untouched_layout = torch.tpu.get_device_layout_if_materialized(untouched)
+      # Reading pre-capture tensors installs capture placeholders; querying
+      # them during capture resolves their pre-capture buffer layout without
+      # awaiting the placeholder or throwing.
+      tracked_out = tracked + 1.0
+      tracked_layout = torch.tpu.get_device_layout_if_materialized(tracked)
+      default_h2d_out = default_h2d + 1.0
+      default_h2d_layout = torch.tpu.get_device_layout_if_materialized(
+          default_h2d
+      )
+      eager_out = eager_materialized + 1.0
+      eager_layout = torch.tpu.get_device_layout_if_materialized(
+          eager_materialized
+      )
+      # An unmaterialized pre-capture deferred tensor (even created under a
+      # LayoutContext) stays None after capture installs a placeholder for it.
+      _ = unmaterialized_empty * 0.0
+      unmaterialized_empty_layout = torch.tpu.get_device_layout_if_materialized(
+          unmaterialized_empty
+      )
+      # Unmaterialized deferred eager outputs still return None.
+      deferred_layout = torch.tpu.get_device_layout_if_materialized(tracked_out)
+      # Captured precompiled outputs report their compiled layout without
+      # awaiting or throwing.
+      compiled_out = compiled_scale(default_in)
+      compiled_layout = torch.tpu.get_device_layout_if_materialized(
+          compiled_out
+      )
+
+    self.assertIsNotNone(untouched_layout)
+    self.assertEqual(untouched_layout[0], [0, 1])
+    self.assertIsNotNone(tracked_layout)
+    self.assertEqual(tracked_layout[0], [0, 1])
+    self.assertEqual(default_h2d_layout, expected_default_h2d_layout)
+    self.assertEqual(eager_layout, expected_eager_layout)
+    self.assertIsNone(unmaterialized_empty_layout)
+    self.assertIsNone(deferred_layout)
+    self.assertEqual(compiled_layout, expected_compiled_layout)
+    g.replay()
+    utils.assert_close(
+        tracked_out.cpu(),
+        torch.arange(6, dtype=torch.float32).reshape(2, 3) + 1.0,
+    )
+    utils.assert_close(
+        default_h2d_out.cpu(),
+        torch.arange(6, dtype=torch.float32).reshape(2, 3) + 1.0,
+    )
+    utils.assert_close(
+        eager_out.cpu(),
+        torch.arange(6, dtype=torch.float32).reshape(2, 3) + 3.0,
+    )
+    utils.assert_close(compiled_out.cpu(), torch.full((4,), 2.0))
 
 
 if __name__ == "__main__":

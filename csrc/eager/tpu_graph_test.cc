@@ -363,9 +363,9 @@ TEST_F(TpuGraphTest, CrossSplitIntermediateCarriedAcrossOpSplitBoundary) {
   {
     // `t1` is consumed both within segment 0 (`t_intra`) and after the hard
     // `kSplitBoth` split (`out`), and its temporary tensor drops before
-    // `capture_end()` (`live_data_ptrs == 0`). `ExtractCapturedTraversals`
-    // must keep `t1` as a stage-0 output so stage 2 binds it via
-    // `StageOutputRef` instead of pinning a deferred op.
+    // `capture_end()` (`live_data_ptrs == 0`). `capture_end()` must keep `t1`
+    // as a stage-0 output so stage 2 binds it via `StageOutputRef` instead of
+    // pinning a deferred op.
     TT_ASSERT_OK_AND_ASSIGN(at::Tensor t1, CaptureDoubleOp(x));
     TT_ASSERT_OK_AND_ASSIGN(at::Tensor t_intra, CaptureDoubleOp(t1));
     TT_ASSERT_OK_AND_ASSIGN(at::Tensor t2,

@@ -22,11 +22,13 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <thread>  // NOLINT(build/c++11)
 #include <utility>
 #include <variant>
 #include <vector>
 
+#include "absl/algorithm/container.h"
 #include "absl/base/nullability.h"
 #include "absl/base/thread_annotations.h"
 #include "absl/cleanup/cleanup.h"
@@ -74,9 +76,13 @@
 #include "csrc/eager/traversal.h"
 #include "csrc/eager/traversal_utils.h"
 #include "csrc/ops/stride/stride_helper.h"
+#include "csrc/pjrt/pjrt_execute.h"
 #include "csrc/pjrt/pjrt_transfer.h"
 #include "torch/headeronly/core/DeviceType.h"
+#include "xla/hlo/ir/hlo_module.h"
 #include "xla/layout.h"
+#include "xla/pjrt/pjrt_client.h"
+#include "xla/pjrt/pjrt_executable.h"
 #include "xla/tsl/platform/env.h"
 
 namespace torch_tpu {
@@ -85,132 +91,20 @@ namespace torch_tpu {
 
 namespace {
 
-struct CapturedWriteNodes {
-  absl::flat_hash_set<const DeviceBufferList*> write_nodes;
-  std::vector<SharedDeviceBufferList> pending_constants;
-};
-
-// Collects the deferred DeviceBufferLists written to tensor storages during
-// capture, plus standalone deferred constants that must be materialized.
-CapturedWriteNodes CollectCapturedWriteNodes(
-    const CapturedGraphStorages& captured) {
-  CapturedWriteNodes result;
-  for (const CapturedStorageWrite& write : captured.writes) {
-    const DeviceBufferRef& buffer = write.final_buffer;
-    if (!buffer.is_deferred()) {
-      continue;
-    }
-    const SharedDeviceBufferList& node = buffer.device_buffer_list();
-    if (!result.write_nodes.insert(node.get()).second) {
-      continue;
-    }
-    if (node->is_constant()) {
-      result.pending_constants.push_back(node);
-    }
-  }
-  return result;
-}
-
-// Builds full-graph traversals for one drained `EagerExecution` block, ensuring
-// every captured storage write and (when `pending_constants` is non-null) any
-// standalone captured constants are marked must-materialize.
-std::vector<absl_nonnull std::unique_ptr<Traversal>> BuildEagerBlockTraversals(
-    EagerExecution eager,
-    const absl::flat_hash_set<const DeviceBufferList*>& write_nodes,
-    std::vector<SharedDeviceBufferList>* absl_nullable pending_constants,
-    const SkinnySparseCoreOffload skinny_offload) {
-  std::vector<SharedDeviceBufferList> block_must_materialize =
-      std::move(eager.must_materialize);
-  absl::flat_hash_set<const DeviceBufferList*> seen;
-  seen.reserve(block_must_materialize.size() + write_nodes.size());
-  for (const SharedDeviceBufferList& node : block_must_materialize) {
-    seen.insert(node.get());
-  }
-  for (const SharedDeviceBufferList& node : eager.must_execute) {
-    if (write_nodes.contains(node.get()) && seen.insert(node.get()).second) {
-      block_must_materialize.push_back(node);
-    }
-  }
-  if (pending_constants != nullptr) {
-    for (SharedDeviceBufferList& constant : *pending_constants) {
-      if (seen.insert(constant.get()).second) {
-        block_must_materialize.push_back(std::move(constant));
+// Records all output buffers produced by drained `CompiledExecution` tasks so
+// `ClearCapturedDeferredStorages()` can clear created storages holding them.
+void CollectCapturedExecutableOutputs(
+    absl::Span<const StreamWork> drained_streams,
+    CapturedGraphStorages& captured) {
+  for (const StreamWork& sw : drained_streams) {
+    for (const CapturedWorkItem& item : sw.work_items) {
+      if (const auto* compiled = std::get_if<CompiledExecution>(&item)) {
+        for (const DeviceBufferRef& out : compiled->outputs()) {
+          captured.captured_executable_outputs.insert(out);
+        }
       }
     }
-    pending_constants->clear();
   }
-  return PrepareTraversals(
-      std::move(eager.must_execute), block_must_materialize,
-      PrepareTraversalsOptions{
-          .graph_split_mode = GraphSplitMode::kFullGraph,
-          .core_pinning_mode = eager.core_pinning_mode,
-          .skinny_sparse_core_offload_mode = skinny_offload,
-      });
-}
-
-// Validates that every drained work item is an `EagerExecution`, collects them
-// in order, and returns the root stream's core pinning mode.
-std::pair<std::vector<EagerExecution>,  // STD_PAIR_OK=file-local helper.
-          CorePinningMode>
-ExtractEagerExecutions(std::vector<StreamWork> drained_streams,
-                       c10::StreamId root_stream_id) {
-  std::vector<EagerExecution> eager_items;
-  CorePinningMode root_core_pinning_mode = CorePinningMode::kUnpinned;
-  for (StreamWork& sw : drained_streams) {
-    if (sw.stream_id == root_stream_id) {
-      root_core_pinning_mode = sw.core_pinning_mode;
-    }
-    for (auto& item : sw.work_items) {
-      // TODO(cbasile): Support non-eager work items (compiled executions,
-      // cross-stream waits, and snapshots) in captured graphs.
-      auto* eager = std::get_if<EagerExecution>(&item);
-      TT_CHECK_THROW(  // ERROR_COV_INFEASIBLE=materialize.cc rejects non-eager
-                       // work items during capture.
-          eager != nullptr, error::kPythonNotImplementedError)
-          << "capturing non-eager work items in a graph is not implemented yet";
-      eager_items.push_back(std::move(*eager));
-    }
-  }
-  return {std::move(eager_items), root_core_pinning_mode};
-}
-
-// Converts drained `EagerExecution` work items (plus any standalone captured
-// constants written to storages) into full-graph traversals.
-std::vector<absl_nonnull std::unique_ptr<Traversal>> ExtractCapturedTraversals(
-    std::vector<StreamWork> drained_streams, c10::StreamId root_stream_id,
-    const CapturedGraphStorages& captured) {
-  auto [write_nodes, pending_constants] = CollectCapturedWriteNodes(captured);
-  auto [eager_items, root_core_pinning_mode] =
-      ExtractEagerExecutions(std::move(drained_streams), root_stream_id);
-
-  const SkinnySparseCoreOffload skinny_offload =
-      GetSkinnySparseCoreOffloadMode();
-  std::vector<absl_nonnull std::unique_ptr<Traversal>> traversals;
-  for (size_t i = 0; i < eager_items.size(); ++i) {
-    std::vector<absl_nonnull std::unique_ptr<Traversal>> block_traversals =
-        BuildEagerBlockTraversals(
-            std::move(eager_items[i]), write_nodes,
-            i + 1 == eager_items.size() ? &pending_constants : nullptr,
-            skinny_offload);
-    traversals.insert(traversals.end(),
-                      std::make_move_iterator(block_traversals.begin()),
-                      std::make_move_iterator(block_traversals.end()));
-  }
-
-  if (!pending_constants.empty()) {
-    std::vector<absl_nonnull std::unique_ptr<Traversal>> const_traversals =
-        PrepareTraversals(
-            /*must_execute=*/{}, pending_constants,
-            PrepareTraversalsOptions{
-                .graph_split_mode = GraphSplitMode::kFullGraph,
-                .core_pinning_mode = root_core_pinning_mode,
-                .skinny_sparse_core_offload_mode = skinny_offload,
-            });
-    traversals.insert(traversals.end(),
-                      std::make_move_iterator(const_traversals.begin()),
-                      std::make_move_iterator(const_traversals.end()));
-  }
-  return traversals;
 }
 
 // Returns the current buffer of `storage`, an input of the graph, interpreted
@@ -281,6 +175,7 @@ EndedCaptureSession EndCaptureSessionImpl(DeviceStreamId stream,
   // `ClearAllStreams()`).
   if (GetActiveGraphCaptureId() == capture_id) {
     ended.drained_streams = DrainCapturedDeviceWork(stream.device_index);
+    CollectCapturedExecutableOutputs(ended.drained_streams, ended.captured);
     EndActiveGraphCapture();
   }
   return ended;
@@ -485,6 +380,297 @@ TpuGraphImpl::Stage TpuGraphImpl::BuildCapturedStageLocked(
   return stage;
 }
 
+TpuGraphImpl::Stage TpuGraphImpl::BuildPrecompiledCapturedStageLocked(
+    const size_t stage_idx, SharedLoadedExecutableWithMetadata executable,
+    const absl::Span<const DeviceBufferRef> arguments,
+    const absl::Span<const DeviceBufferRef> outputs,
+    const std::string_view task_name, const CapturedGraphStorages& captured,
+    SourceMap& sources) {
+  Stage stage;
+  stage.executable = std::move(executable);
+  stage.task_name = task_name.empty()
+                        ? absl::StrCat("tpu_graph_precompiled_", stage_idx)
+                        : std::string(task_name);
+  stage.arg_sources.reserve(arguments.size());
+  for (const DeviceBufferRef& arg : arguments) {
+    stage.arg_sources.push_back(
+        ResolveCapturedBufferLocked(arg, captured, sources));
+  }
+  stage.output_shapes.reserve(outputs.size());
+  for (size_t out_idx = 0; out_idx < outputs.size(); ++out_idx) {
+    const DeviceBufferRef& out_ref = outputs[out_idx];
+    stage.output_shapes.push_back(out_ref.shape());
+    sources.emplace(
+        out_ref, StageOutputRef{.stage_idx = stage_idx, .output_idx = out_idx});
+  }
+  return stage;
+}
+
+namespace {
+
+// A block of eager ops that capture recorded between precompiled executables.
+struct EagerCaptureSegment {
+  std::vector<SharedDeviceBufferList> deferred_ops;
+};
+
+// A precompiled executable that capture recorded.
+struct PrecompiledCaptureSegment {
+  SharedLoadedExecutableWithMetadata executable;
+  std::vector<DeviceBufferRef> arguments;
+  std::vector<DeviceBufferRef> outputs;
+  std::string task_name;
+};
+
+using CaptureSegment =
+    std::variant<EagerCaptureSegment, PrecompiledCaptureSegment>;
+
+// Returns the eager blocks and precompiled executables that capture recorded,
+// in order. The first segment is always eager, so that it can also materialize
+// the deferred constants that precompiled executables or storage writes read.
+[[nodiscard]] std::vector<CaptureSegment> CollectCaptureSegments(
+    std::vector<StreamWork> drained_streams) {
+  std::vector<CaptureSegment> segments;
+  for (StreamWork& sw : drained_streams) {
+    for (CapturedWorkItem& item : sw.work_items) {
+      if (auto* eager = std::get_if<EagerExecution>(&item)) {
+        if (!eager->must_execute.empty()) {
+          segments.push_back(EagerCaptureSegment{
+              .deferred_ops = std::move(eager->must_execute)});
+        }
+      } else if (const auto* compiled = std::get_if<CompiledExecution>(&item)) {
+        TT_ASSIGN_OR_THROW(
+            SharedLoadedExecutableWithMetadata executable,
+            compiled->compiled_kernel().fixed_shape_kernel.get());
+        segments.push_back(PrecompiledCaptureSegment{
+            .executable = std::move(executable),
+            .arguments = std::vector<DeviceBufferRef>(
+                compiled->arguments().begin(), compiled->arguments().end()),
+            .outputs = std::vector<DeviceBufferRef>(compiled->outputs().begin(),
+                                                    compiled->outputs().end()),
+            .task_name = compiled->name(),
+        });
+      } else {
+        // TODO(cbasile): Support captured events and cross-stream waits.
+        ABSL_DCHECK(false)
+            << "Unexpected non-eager, non-compiled work item during capture. "
+               "This is a TorchTPU bug.";
+      }
+    }
+  }
+  if (segments.empty() ||
+      !std::holds_alternative<EagerCaptureSegment>(segments.front())) {
+    segments.insert(segments.begin(), EagerCaptureSegment{});
+  }
+  return segments;
+}
+
+// How a reader of a deferred constant uses it.
+enum class ConstantRead {
+  // An eager op embeds the constant into its traversal.
+  kEmbedded,
+  // A precompiled executable or a storage write reads the constant's buffer.
+  kBuffer,
+};
+
+// The deferred buffers that later segments or storage writes read, which the
+// eager segments producing them must output.
+struct SegmentLivenessTracker {
+  absl::flat_hash_map<const DeviceBufferList*, SharedDeviceBufferList>
+      needed_ops;
+  absl::flat_hash_map<const DeviceBufferList*, SharedDeviceBufferList>
+      needed_constants;
+
+  void MarkNeeded(const DeviceBufferRef& ref,
+                  const ConstantRead constant_read) {
+    if (!ref.is_deferred()) {
+      return;
+    }
+    const SharedDeviceBufferList& list = ref.device_buffer_list();
+    if (!list->is_constant()) {
+      needed_ops.try_emplace(list.get(), list);
+    } else if (constant_read == ConstantRead::kBuffer) {
+      needed_constants.try_emplace(list.get(), list);
+    }
+  }
+};
+
+void PropagateEagerSegmentLiveness(
+    const EagerCaptureSegment& eager, SegmentLivenessTracker& tracker,
+    std::vector<SharedDeviceBufferList>& must_materialize) {
+  absl::flat_hash_set<const DeviceBufferList*> segment_defs;
+  segment_defs.reserve(eager.deferred_ops.size());
+  for (const SharedDeviceBufferList& node : eager.deferred_ops) {
+    segment_defs.insert(node.get());
+    if (tracker.needed_ops.erase(node.get()) > 0) {
+      must_materialize.push_back(node);
+    }
+  }
+  for (const SharedDeviceBufferList& node : eager.deferred_ops) {
+    const std::shared_ptr<DeferredOp> op = node->deferred_op();
+    if (op == nullptr) {
+      continue;
+    }
+    for (const DeviceBufferRef& input : op->inputs()) {
+      if (!segment_defs.contains(input.device_buffer_list().get())) {
+        tracker.MarkNeeded(input, ConstantRead::kEmbedded);
+      }
+    }
+  }
+}
+
+void AppendSortedConstantsToMaterialize(
+    absl::flat_hash_map<const DeviceBufferList*, SharedDeviceBufferList>
+        needed_constants,
+    std::vector<SharedDeviceBufferList>& first_materialize) {
+  if (needed_constants.empty()) {
+    return;
+  }
+  std::vector<SharedDeviceBufferList> constants;
+  constants.reserve(needed_constants.size());
+  for (auto& [_, list] : needed_constants) {
+    constants.push_back(std::move(list));
+  }
+  absl::c_sort(constants, [](const SharedDeviceBufferList& a,
+                             const SharedDeviceBufferList& b) {
+    return a->creation_index() < b->creation_index();
+  });
+  first_materialize.insert(first_materialize.end(),
+                           std::make_move_iterator(constants.begin()),
+                           std::make_move_iterator(constants.end()));
+}
+
+// Returns, for each eager segment of `segments`, the deferred ops it must
+// output because a later segment or a storage write reads them. The first
+// segment also outputs the deferred constants that precompiled executables or
+// storage writes read.
+[[nodiscard]] std::vector<std::vector<SharedDeviceBufferList>>
+ComputeEagerMustMaterialize(absl::Span<const CaptureSegment> segments,
+                            const CapturedGraphStorages& captured) {
+  // Propagate liveness backward from final storage writes across precompiled
+  // and eager segment boundaries so every cross-segment intermediate is
+  // materialized while intra-segment intermediates remain fused.
+  SegmentLivenessTracker tracker;
+  for (const CapturedStorageWrite& write : captured.writes) {
+    tracker.MarkNeeded(write.final_buffer, ConstantRead::kBuffer);
+  }
+
+  std::vector<std::vector<SharedDeviceBufferList>> eager_must_materialize(
+      segments.size());
+  for (size_t rev_idx = segments.size(); rev_idx > 0; --rev_idx) {
+    const size_t seg_idx = rev_idx - 1;
+    if (const auto* precompiled =
+            std::get_if<PrecompiledCaptureSegment>(&segments[seg_idx])) {
+      for (const DeviceBufferRef& arg : precompiled->arguments) {
+        tracker.MarkNeeded(arg, ConstantRead::kBuffer);
+      }
+      continue;
+    }
+    PropagateEagerSegmentLiveness(
+        std::get<EagerCaptureSegment>(segments[seg_idx]), tracker,
+        eager_must_materialize[seg_idx]);
+  }
+
+  ABSL_DCHECK(tracker.needed_ops.empty())
+      << "A deferred op required by the captured graph was not produced by "
+         "any captured eager segment. This is a TorchTPU bug.";
+  AppendSortedConstantsToMaterialize(std::move(tracker.needed_constants),
+                                     eager_must_materialize[0]);
+  return eager_must_materialize;
+}
+
+}  // namespace
+
+void TpuGraphImpl::BuildCapturedStagesLocked(
+    std::vector<StreamWork> drained_streams,
+    const CorePinningMode core_pinning_mode,
+    const CapturedGraphStorages& captured, SourceMap& sources) {
+  std::vector<CaptureSegment> segments =
+      CollectCaptureSegments(std::move(drained_streams));
+  const std::vector<std::vector<SharedDeviceBufferList>> must_materialize =
+      ComputeEagerMustMaterialize(segments, captured);
+  const PrepareTraversalsOptions traversal_options{
+      .graph_split_mode = GraphSplitMode::kFullGraph,
+      .core_pinning_mode = core_pinning_mode,
+      .skinny_sparse_core_offload_mode = GetSkinnySparseCoreOffloadMode(),
+  };
+  stages_.clear();
+  for (size_t seg_idx = 0; seg_idx < segments.size(); ++seg_idx) {
+    if (auto* precompiled =
+            std::get_if<PrecompiledCaptureSegment>(&segments[seg_idx])) {
+      const size_t stage_idx = stages_.size();
+      stages_.push_back(BuildPrecompiledCapturedStageLocked(
+          stage_idx, std::move(precompiled->executable), precompiled->arguments,
+          precompiled->outputs, precompiled->task_name, captured, sources));
+      continue;
+    }
+    // Like eager execution, this splits the segment only at hard `OpSplitMode`
+    // boundaries and outputs the ops that later traversals of the segment read.
+    std::vector<absl_nonnull std::unique_ptr<Traversal>> traversals =
+        PrepareTraversals(
+            std::move(
+                std::get<EagerCaptureSegment>(segments[seg_idx]).deferred_ops),
+            must_materialize[seg_idx], traversal_options);
+    for (std::unique_ptr<Traversal>& traversal : traversals) {
+      const size_t stage_idx = stages_.size();
+      stages_.push_back(BuildCapturedStageLocked(
+          stage_idx, std::move(traversal), captured, sources));
+    }
+  }
+}
+
+void TpuGraphImpl::FinishCaptureEndLocked() {
+  const GraphCaptureSession session = *capture_;
+  capture_.reset();
+  EndedCaptureSession ended =
+      EndCaptureSessionImpl(session.stream, session.capture_id);
+
+  // If extracting segments, clearing deferred storages, or compiling throws,
+  // poison created storages (including precompiled executable outputs) and
+  // clear partial graph state while keeping `has_attempted_capture_` set so
+  // `reset()` is still required before recapturing.
+  absl::Cleanup cleanup_on_failure =
+      [this, &ended]() ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_) {
+        ClearCapturedDeferredStorages(ended.captured,
+                                      StorageClearMode::kAborted)
+            .IgnoreError();  // IGNORE_ERROR_OK=re-throwing primary error.
+        ClearCapturedGraphDataLocked();
+      };
+
+  // Reject tensors that were lazily cloned (`torch._lazy_clone`) during
+  // capture: replay would materialize the original storage away from the clone.
+  TT_CHECK_THROW(!HasCapturedCowStorage(ended.captured),
+                 error::kPythonNotImplementedError)
+      << "cannot capture a graph that lazily clones a tensor";
+
+  // Build stages before clearing deferred storages so deferred outputs still
+  // reflect their captured state.
+  SourceMap sources;
+  inputs_.clear();
+  BuildCapturedStagesLocked(
+      std::move(ended.drained_streams),
+      GetCorePinningMode(session.stream.device_index, session.stream.stream_id),
+      ended.captured, sources);
+  TT_THROW_IF_ERROR(
+      ClearCapturedDeferredStorages(ended.captured, StorageClearMode::kNormal));
+
+  writes_.clear();
+  writes_.reserve(ended.captured.writes.size());
+  for (const CapturedStorageWrite& write : ended.captured.writes) {
+    writes_.push_back(
+        StorageWrite{.source = ResolveCapturedBufferLocked(
+                         write.final_buffer, ended.captured, sources),
+                     .target = write.storage,
+                     .size_bytes = PhysicalByteSize(write.final_buffer)});
+  }
+
+  has_captured_graph_ = true;
+  if (!keep_graph_) {
+    InstantiateLocked();
+  }
+  capture_ended_ = true;
+  std::move(cleanup_on_failure).Cancel();
+}
+
 void TpuGraphImpl::capture_end() {
   TranslateTtErrorToC10Error(&TpuGraphImpl::CaptureEndImpl, this);
 }
@@ -524,62 +710,7 @@ void TpuGraphImpl::CaptureEndImpl() {
         << capture_error.message());
   }
 
-  const GraphCaptureSession session = *capture_;
-  capture_.reset();
-  EndedCaptureSession ended =
-      EndCaptureSessionImpl(session.stream, session.capture_id);
-
-  // If extracting traversals, clearing deferred storages, or compiling throws,
-  // poison created storages and clear partial graph state while keeping
-  // `has_attempted_capture_` set so `reset()` is still required before
-  // recapturing.
-  absl::Cleanup cleanup_on_failure =
-      [this, &ended]() ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_) {
-        ClearCapturedDeferredStorages(ended.captured,
-                                      StorageClearMode::kAborted)
-            .IgnoreError();  // IGNORE_ERROR_OK=re-throwing primary error.
-        ClearCapturedGraphDataLocked();
-      };
-
-  // Reject tensors that were lazily cloned (`torch._lazy_clone`) during
-  // capture: replay would materialize the original storage away from the clone.
-  TT_CHECK_THROW(!HasCapturedCowStorage(ended.captured),
-                 error::kPythonNotImplementedError)
-      << "cannot capture a graph that lazily clones a tensor";
-
-  // Build traversals before clearing deferred storages so deferred outputs
-  // still reflect their captured state.
-  std::vector<absl_nonnull std::unique_ptr<Traversal>> traversals =
-      ExtractCapturedTraversals(std::move(ended.drained_streams),
-                                session.stream.stream_id, ended.captured);
-  TT_THROW_IF_ERROR(
-      ClearCapturedDeferredStorages(ended.captured, StorageClearMode::kNormal));
-
-  SourceMap sources;
-  inputs_.clear();
-  stages_.clear();
-  stages_.reserve(traversals.size());
-  for (size_t stage_idx = 0; stage_idx < traversals.size(); ++stage_idx) {
-    stages_.push_back(BuildCapturedStageLocked(
-        stage_idx, std::move(traversals[stage_idx]), ended.captured, sources));
-  }
-
-  writes_.clear();
-  writes_.reserve(ended.captured.writes.size());
-  for (const CapturedStorageWrite& write : ended.captured.writes) {
-    writes_.push_back(
-        StorageWrite{.source = ResolveCapturedBufferLocked(
-                         write.final_buffer, ended.captured, sources),
-                     .target = write.storage,
-                     .size_bytes = PhysicalByteSize(write.final_buffer)});
-  }
-
-  has_captured_graph_ = true;
-  if (!keep_graph_) {
-    InstantiateLocked();
-  }
-  capture_ended_ = true;
-  std::move(cleanup_on_failure).Cancel();
+  FinishCaptureEndLocked();
 }
 
 void TpuGraphImpl::instantiate() {
@@ -603,50 +734,67 @@ void TpuGraphImpl::InstantiateLocked() {
   const CompilationSpec& compilation_spec =
       compilation_context_->compilation_specs().at(
           CompilationMode::kFastRuntime);
-  std::unique_ptr<mlir::MLIRContext> mlir_context = MakeMlirContext();
+  std::unique_ptr<mlir::MLIRContext> mlir_context;
 
-  // Executables compile in the background, so starting all compilations before
-  // waiting for any compiles the stages concurrently.
-  std::vector<CompiledTraversal> compiled_traversals;
-  compiled_traversals.reserve(stages_.size());
-  for (const Stage& stage : stages_) {
-    ABSL_CHECK(stage.traversal != nullptr)  // CRASH_OK=traversal is retained
-                                            // until non-keep_graph instantiate
-        << "captured stage traversal is unexpectedly null";
+  // Executables compile in the background, so starting all eager compilations
+  // before waiting for any compiles the stages concurrently.
+  std::vector<std::optional<CompiledTraversal>> compiled_traversals(
+      stages_.size());
+  for (size_t stage_idx = 0; stage_idx < stages_.size(); ++stage_idx) {
+    const Stage& stage = stages_[stage_idx];
+    if (stage.traversal == nullptr) {
+      ABSL_DCHECK(stage.executable.has_value())
+          << "A captured eager stage lost its traversal before "
+             "instantiation. This is a TorchTPU bug.";
+      continue;
+    }
+    if (mlir_context == nullptr) {
+      mlir_context = MakeMlirContext();
+    }
     TT_ASSIGN_OR_THROW(
         CompiledTraversal compiled,
         VerifyAndCompileTraversal(*stage.traversal, *mlir_context,
                                   compilation_spec, /*out_mlir_text=*/nullptr,
                                   UnboundedKernelPolicy::kDisallow));
-    compiled_traversals.push_back(std::move(compiled));
+    compiled_traversals[stage_idx] = std::move(compiled);
   }
 
   struct CompiledStageKernel {
     SharedLoadedExecutableWithMetadata executable;
     std::string task_name;
   };
-  std::vector<CompiledStageKernel> compiled_kernels;
-  compiled_kernels.reserve(stages_.size());
-  for (CompiledTraversal& compiled : compiled_traversals) {
-    TT_CHECK_THROW(  // ERROR_COV_INFEASIBLE=Captured graph placeholders are
-                     // static and MarkDynamic fails during capture.
+  std::vector<std::optional<CompiledStageKernel>> compiled_kernels(
+      stages_.size());
+  for (size_t stage_idx = 0; stage_idx < stages_.size(); ++stage_idx) {
+    if (!compiled_traversals[stage_idx].has_value()) {
+      continue;
+    }
+    CompiledTraversal& compiled = *compiled_traversals[stage_idx];
+    TT_CHECK_THROW(  // ERROR_COV_INFEASIBLE=Captured placeholders reject
+                     // bounded-dynamic inputs, MarkDynamic fails during
+                     // capture, precompiled outputs carry no
+                     // BoundedDynamicDimensions, and
+                     // UnboundedKernelPolicy::kDisallow blocks unbounded
+                     // dynamic kernels.
         !compiled.compiled_kernel.dynamic_kernel_adapter.has_value() &&
             !compiled.compiled_kernel.is_unbounded_dynamic,
         error::kPythonNotImplementedError)
         << "graphs with dynamically-shaped tensors are not supported yet";
     TT_ASSIGN_OR_THROW(SharedLoadedExecutableWithMetadata executable,
                        compiled.compiled_kernel.fixed_shape_kernel.get());
-    compiled_kernels.push_back(CompiledStageKernel{
+    compiled_kernels[stage_idx] = CompiledStageKernel{
         .executable = std::move(executable),
         .task_name = absl::StrCat("tpu_graph_", compiled.compilation_cache_key),
-    });
+    };
   }
 
   for (size_t stage_idx = 0; stage_idx < stages_.size(); ++stage_idx) {
-    stages_[stage_idx].executable =
-        std::move(compiled_kernels[stage_idx].executable);
-    stages_[stage_idx].task_name =
-        std::move(compiled_kernels[stage_idx].task_name);
+    if (compiled_kernels[stage_idx].has_value()) {
+      stages_[stage_idx].executable =
+          std::move(compiled_kernels[stage_idx]->executable);
+      stages_[stage_idx].task_name =
+          std::move(compiled_kernels[stage_idx]->task_name);
+    }
     if (!keep_graph_) {
       stages_[stage_idx].traversal.reset();
     }
@@ -802,7 +950,13 @@ void TpuGraphImpl::ReplayImpl() {
         ResolveStageArgs(stage, inputs, stage_outputs);
     TT_ASSIGN_OR_THROW(
         std::vector<DeviceBufferRef> outputs,
-        EnqueueExecutable(*stage.executable, std::move(args), stage.task_name));
+        stage.output_shapes.empty()
+            ? EnqueueExecutable(*stage.executable, std::move(args),
+                                stage.task_name,
+                                BufferDonationPolicy::kSuppress)
+            : EnqueueExecutable(*stage.executable, std::move(args),
+                                stage.output_shapes, stage.task_name,
+                                BufferDonationPolicy::kSuppress));
     stage_outputs.push_back(std::move(outputs));
   }
   ApplyWritesLocked(inputs, stage_outputs);
@@ -857,21 +1011,44 @@ void TpuGraphImpl::enable_debug_mode() {
   keep_graph_ = true;
 }
 
+namespace {
+
+[[nodiscard]] std::string PrecompiledStageDebugText(
+    const SharedLoadedExecutableWithMetadata& executable,
+    const std::string_view task_name) {
+  const absl::StatusOr<std::vector<std::shared_ptr<xla::HloModule>>>
+      hlo_modules = executable->GetLoadedExecutable()->GetHloModules();
+  if (hlo_modules.ok() && !hlo_modules->empty()) {
+    return absl::StrCat(
+        "// Precompiled executable: ", (*hlo_modules)[0]->name(), "\n",
+        (*hlo_modules)[0]->ToString());
+  }
+  const auto* const exec = executable->GetExecutable();
+  return absl::StrCat("// Precompiled executable: ",
+                      exec != nullptr ? exec->name() : task_name, "\n");
+}
+
+}  // namespace
+
 std::string TpuGraphImpl::BuildDebugDumpTextLocked() const {
   if (stages_.empty()) {
     return "";
   }
-  const absl_nonnull std::unique_ptr<mlir::MLIRContext> mlir_context =
-      MakeMlirContext();
+  std::unique_ptr<mlir::MLIRContext> mlir_context;
   std::string dump;
   for (size_t stage_idx = 0; stage_idx < stages_.size(); ++stage_idx) {
     const Stage& stage = stages_[stage_idx];
-    ABSL_CHECK(stage.traversal != nullptr)  // CRASH_OK=kept while
-                                            // has_captured_graph_
-        << "Captured stage traversal is unexpectedly null. "
-           "This is a TorchTPU bug.";
-    TT_ASSIGN_OR_THROW(const std::string stage_text,
-                       BuildTraversalMlirText(*stage.traversal, *mlir_context));
+    std::string stage_text;
+    if (stage.traversal != nullptr) {
+      if (mlir_context == nullptr) {
+        mlir_context = MakeMlirContext();
+      }
+      TT_ASSIGN_OR_THROW(
+          stage_text, BuildTraversalMlirText(*stage.traversal, *mlir_context));
+    } else if (stage.executable.has_value()) {
+      stage_text =
+          PrecompiledStageDebugText(*stage.executable, stage.task_name);
+    }
     if (stages_.size() > 1) {
       absl::StrAppend(&dump, stage_idx == 0 ? "" : "\n// -----\n", "// Stage ",
                       stage_idx, " of ", stages_.size(), "\n");

@@ -871,6 +871,40 @@ class GraphCudaRefTest(
     g.replay()
     self._assert_values(y, [2.0, 3.0])
 
+  @torch._inductor.config.patch(compile_threads=1)
+  def test_torch_compile_inside_graph_capture(self):
+    backend = "tpu" if self.device.type == "tpu" else "inductor"
+
+    @torch.compile(backend=backend, fullgraph=True)
+    def compiled_affine(a, b):
+      return a * 2.0 + b
+
+    @torch.compile(backend=backend, fullgraph=True)
+    def compiled_unwarmed(a):
+      return a * 3.0 - 1.0
+
+    x = torch.tensor([1.0, 2.0, 3.0, 4.0], device=self.device)
+    bias = torch.tensor([0.5, 1.5, 2.5, 3.5], device=self.device)
+    _ = compiled_affine(x, bias)
+    torch.accelerator.synchronize()
+
+    g = self._new_graph()
+    with self._capture(g):
+      pre = x + 1.0
+      mid = compiled_affine(pre, bias)
+      out = mid + 10.0
+      with self.assertRaisesRegex(  # ASSERT_RAISES_OK=raised by PyTorch
+          RuntimeError, "cannot JIT compile during"
+      ):
+        _ = compiled_unwarmed(x)
+
+    g.replay()
+    self._assert_values(out, [14.5, 17.5, 20.5, 23.5])
+
+    x.copy_(torch.tensor([2.0, -1.0, 0.0, 3.0], device=self.device))
+    g.replay()
+    self._assert_values(out, [16.5, 11.5, 14.5, 21.5])
+
 
 if __name__ == "__main__":
   absltest.main()

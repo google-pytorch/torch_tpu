@@ -1229,5 +1229,51 @@ TEST(GraphCaptureStorageTest, FxSubTraceRejectsTrackedStorageAccessesOnly) {
                   created_during_capture.storage().unsafeGetStorageImpl()));
 }
 
+TEST(GraphCaptureStorageTest,
+     GetCapturedPlaceholderInitialBufferMapsPlaceholdersOnlyWhileActive) {
+  ScopedPythonContextCapturer capturer(OpName::kAdd);
+  const EagerMode prev_mode = GetEagerMode();
+  SetEagerMode(EagerMode::kInternalDeferAll);
+  const auto cleanup_mode =
+      absl::MakeCleanup([prev_mode]() { SetEagerMode(prev_mode); });
+
+  TT_ASSERT_OK_AND_ASSIGN(
+      const DeviceBufferRef preexisting_buf,
+      CreateEmptyDeviceBufferRef({2}, mlir::ElementType::F32));
+  const at::Tensor preexisting = MakeTensor(preexisting_buf);
+  EXPECT_EQ(GetCapturedPlaceholderInitialBuffer(preexisting_buf), std::nullopt);
+
+  const uint64_t capture_id = BeginTestGraphCapture(GetCurrentDeviceStreamId());
+  absl::Cleanup end_tracking = [capture_id] {
+    EndGraphCaptureStorageTracking(capture_id);
+    EndActiveGraphCapture();
+  };
+
+  TT_ASSERT_OK_AND_ASSIGN(const DeviceBufferRef placeholder,
+                          GetBaseBuffer(preexisting.storage()));
+  EXPECT_NE(placeholder, preexisting_buf);
+  EXPECT_THAT(GetCapturedPlaceholderInitialBuffer(placeholder),
+              testing::Optional(preexisting_buf));
+
+  // Capture-created buffers and overwritten pre-existing slots are not
+  // pre-existing placeholders.
+  TT_ASSERT_OK_AND_ASSIGN(
+      const DeviceBufferRef created_buf,
+      CreateEmptyDeviceBufferRef({2}, mlir::ElementType::F32));
+  const at::Tensor created = MakeTensor(created_buf);
+  EXPECT_EQ(GetCapturedPlaceholderInitialBuffer(created_buf), std::nullopt);
+  ASSERT_THAT(AssignBufferAsStorageBase(created_buf, preexisting),
+              absl_testing::IsOk());
+  TT_ASSERT_OK_AND_ASSIGN(const DeviceBufferRef overwritten_slot,
+                          PeekBaseBuffer(preexisting.storage()));
+  EXPECT_EQ(GetCapturedPlaceholderInitialBuffer(overwritten_slot),
+            std::nullopt);
+
+  std::move(end_tracking).Cancel();
+  EndGraphCaptureStorageTracking(capture_id);
+  EndActiveGraphCapture();
+  EXPECT_EQ(GetCapturedPlaceholderInitialBuffer(placeholder), std::nullopt);
+}
+
 }  // namespace
 }  // namespace torch_tpu

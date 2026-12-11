@@ -9115,13 +9115,6 @@ class TpuGraphErrorsTest(et.TpuOnlyErrorTestBase):
     with stream, other_graph:
       _ = x * 2.0
 
-    @torch.compile(backend="tpu", fullgraph=True)
-    def compiled_fn(t):
-      return t + 1.0
-
-    _ = compiled_fn(x)
-    torch.accelerator.synchronize()
-
     cases = (
         (
             torch.accelerator.synchronize,
@@ -9163,14 +9156,6 @@ class TpuGraphErrorsTest(et.TpuOnlyErrorTestBase):
                 "cannot materialize tensors or synchronize streams while"
                 " capturing a graph"
             ),
-        ),
-        (
-            lambda: compiled_fn(x),
-            (
-                "execute(): cannot run compiled executables while capturing a"
-                " graph"
-            ),
-            "cannot run compiled executables while capturing a graph",
         ),
         (
             other_graph.replay,
@@ -9284,6 +9269,17 @@ class TpuGraphErrorsTest(et.TpuOnlyErrorTestBase):
     dynamic_x = torch.ones(4, device=device)
     dynamism.mark_dynamic(dynamic_x, 0, 2, 8)
 
+    @torch.compile(backend="tpu", fullgraph=True)
+    def compiled_fn(t):
+      return t + 1.0
+
+    @torch.compile(backend="tpu", fullgraph=True)
+    def compiled_const():
+      return torch.ones(2, device=device)
+
+    _ = compiled_fn(x)
+    _ = compiled_const()
+    torch.accelerator.synchronize()
     g = torch.accelerator.Graph()
     with stream, g:
       with et.assert_raises_message(
@@ -9363,6 +9359,16 @@ class TpuGraphErrorsTest(et.TpuOnlyErrorTestBase):
             tpu=f"""copy_(): multi-stream graph capture is not yet implemented; capture began on (device {stream.device_index}, stream {stream.stream_id}), but an operation ran on device {other_stream.device_index}, stream {other_stream.stream_id}""",
         ):
           x.copy_(pinned, non_blocking=True)
+        with et.assert_raises_message(
+            NotImplementedError,
+            tpu=f"""execute(): failed to prepare compiled mode arguments: failed to get buffer from argument tensor (shape=[2], strides=[1], numel=2, dtype=float32, device={device}, is_contiguous=1, is_cpu=0, is_cuda=0, is_meta=0, has_storage=1, storage_offset=0): multi-stream graph capture is not yet implemented; capture began on (device {stream.device_index}, stream {stream.stream_id}), but an operation ran on device {other_stream.device_index}, stream {other_stream.stream_id}""",
+        ):
+          _ = compiled_fn(x)
+        with et.assert_raises_message(
+            NotImplementedError,
+            tpu=f"""execute(): multi-stream graph capture is not yet implemented; capture began on (device {stream.device_index}, stream {stream.stream_id}), but an operation ran on device {other_stream.device_index}, stream {other_stream.stream_id}""",
+        ):
+          _ = compiled_const()
 
       with et.assert_raises_message(
           RuntimeError,

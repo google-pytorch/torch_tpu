@@ -374,7 +374,8 @@ absl::StatusOr<ExecutionTask> ExecutionTask::FromTraversal(
 absl::StatusOr<ExecutionTask> ExecutionTask::FromExecutable(
     SharedLoadedExecutableWithMetadata executable,
     std::vector<DeviceBufferRef> arguments,
-    std::vector<DeviceBufferRef> outputs, std::string_view task_name) {
+    std::vector<DeviceBufferRef> outputs, std::string_view task_name,
+    const BufferDonationPolicy donation_policy) {
 #ifndef NDEBUG
   for (const auto& argument : arguments) {
     if (argument.is_placeholder()) {
@@ -397,7 +398,9 @@ absl::StatusOr<ExecutionTask> ExecutionTask::FromExecutable(
   promise.set_value(std::move(executable));
 
   return ExecutionTask(std::string(task_name), std::move(arguments),
-                       std::move(outputs), std::move(compiled_kernel));
+                       std::move(outputs), std::move(compiled_kernel),
+                       ArgumentLayoutValidation::kValidate,
+                       CorePinningMode::kUnpinned, donation_policy);
 }
 
 absl::StatusOr<ExecutionTask> ExecutionTask::FromTraversalWithLogging(
@@ -466,18 +469,23 @@ absl::StatusOr<PjRtBufferPointers> RunSequentialExecutables(
     std::vector<xla::PjRtBuffer*> argument_buffers,
     absl::Span<const Shape> logical_output_shapes, std::string_view task_name,
     const ArgumentLayoutValidation layout_validation,
-    absl::Span<const xla::Shape* absl_nullable const> known_argument_shapes) {
+    absl::Span<const xla::Shape* absl_nullable const> known_argument_shapes,
+    const BufferDonationPolicy donation_policy) {
   std::vector<PjRtBufferPointers> intermediate_results;
   absl::InlinedVector<const xla::Shape* absl_nullable, 64> stage_known_shapes;
+  BufferDonationPolicy stage_donation_policy = donation_policy;
   for (const SharedLoadedExecutableWithMetadata& executable : executables) {
-    TT_ASSIGN_OR_RETURN(
-        PjRtBufferPointers results,
-        Execute(executable, std::move(argument_buffers), logical_output_shapes,
-                layout_validation, known_argument_shapes),
-        _.SetPrepend() << "failed to enqueue execution for task_name="
-                       << task_name << ": ");
-    // Subsequent stages (e.g. fixed-shape kernel after preamble, or postamble)
-    // consume `results` from the current stage 1-for-1.
+    TT_ASSIGN_OR_RETURN(PjRtBufferPointers results,
+                        Execute(executable, std::move(argument_buffers),
+                                logical_output_shapes, layout_validation,
+                                known_argument_shapes, stage_donation_policy),
+                        _.SetPrepend()
+                            << "failed to enqueue execution for task_name="
+                            << task_name << ": ");
+    // Only the first stage receives caller-owned logical arguments; subsequent
+    // stages (e.g. fixed-shape kernel after preamble, or postamble) consume
+    // this task's own intermediate `results` 1-for-1 and may donate them.
+    stage_donation_policy = BufferDonationPolicy::kAllow;
     stage_known_shapes.clear();
     const absl::Span<const xla::Shape> stage_output_shapes =
         executable->output_device_shapes();
@@ -728,7 +736,7 @@ absl::Status ExecutionTask::RunInternal() {
       PjRtBufferPointers final_results,
       RunSequentialExecutables(cached_executables, std::move(argument_buffers),
                                output_shapes, task_name, layout_validation_,
-                               known_argument_shapes),
+                               known_argument_shapes, donation_policy_),
       TranslateXlaTensorOomError(_, ToString(output.element_type()),
                                  output.dimensions()));
 

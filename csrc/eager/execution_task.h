@@ -108,10 +108,13 @@ class ExecutionTask {
 
   // Creates an execution task from a pre-compiled executable.
   // This will set all outputs to the "pending materialization" state.
+  // `donation_policy` controls whether PJRT may donate logical arguments marked
+  // `jax.buffer_donor` when executing this task.
   static absl::StatusOr<ExecutionTask> FromExecutable(
       SharedLoadedExecutableWithMetadata executable,
       std::vector<DeviceBufferRef> arguments,
-      std::vector<DeviceBufferRef> outputs, std::string_view task_name = "");
+      std::vector<DeviceBufferRef> outputs, std::string_view task_name = "",
+      BufferDonationPolicy donation_policy = BufferDonationPolicy::kAllow);
 
   // Runs the execution task. This will:
   //   * Wait for all arguments to be materialized
@@ -126,6 +129,10 @@ class ExecutionTask {
 
   absl::Span<const DeviceBufferRef> arguments() const { return arguments_; }
   absl::Span<const DeviceBufferRef> outputs() const { return outputs_; }
+  [[nodiscard]] const std::string& name() const { return name_; }
+  [[nodiscard]] const CompiledKernel& compiled_kernel() const {
+    return compiled_kernel_;
+  }
 
   [[nodiscard]] CorePinningMode core_pinning_mode() const {
     return core_pinning_mode_;
@@ -137,13 +144,15 @@ class ExecutionTask {
       std::vector<DeviceBufferRef> outputs, CompiledKernel compiled_kernel,
       ArgumentLayoutValidation layout_validation =
           ArgumentLayoutValidation::kValidate,
-      CorePinningMode core_pinning_mode = CorePinningMode::kUnpinned)
+      CorePinningMode core_pinning_mode = CorePinningMode::kUnpinned,
+      BufferDonationPolicy donation_policy = BufferDonationPolicy::kAllow)
       : name_(std::move(name)),
         arguments_(std::move(arguments)),
         outputs_(std::move(outputs)),
         compiled_kernel_(std::move(compiled_kernel)),
         layout_validation_(layout_validation),
-        core_pinning_mode_(core_pinning_mode) {}
+        core_pinning_mode_(core_pinning_mode),
+        donation_policy_(donation_policy) {}
 
   // Runs the execution task and early-returns if there is any failure.
   absl::Status RunInternal();
@@ -182,6 +191,8 @@ class ExecutionTask {
   // The core pinning mode of the originating Traversal, or kUnpinned for
   // pre-compiled executables.
   CorePinningMode core_pinning_mode_;
+  // Controls whether PJRT may donate logical inputs marked `jax.buffer_donor`.
+  BufferDonationPolicy donation_policy_;
 };
 
 // The result of attempting to make a batch of ExecutionTasks from a list of

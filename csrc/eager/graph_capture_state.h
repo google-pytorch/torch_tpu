@@ -80,6 +80,11 @@ absl::Status GetActiveGraphCaptureError();
 absl::Status ValidateGraphCaptureStream(DeviceStreamId capture_stream,
                                         DeviceStreamId stream);
 
+// Returns the error for using the contents of a tensor that a graph capture in
+// progress read or wrote: until the capture ends, its contents are only known
+// to the captured graph.
+absl::Status TensorAccessedByGraphCaptureError();
+
 namespace internal {
 
 // Atomically checks that no process-wide graph capture is active, invokes

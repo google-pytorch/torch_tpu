@@ -31,6 +31,7 @@
 #include "csrc/eager/events_queue.h"
 #include "csrc/eager/split_traversal.h"
 #include "csrc/eager/structured_log_buffer.h"
+#include "csrc/pjrt/pjrt_execute.h"
 
 // When an aten op is dispatched, we always create a DeviceBufferList to contain
 // the result. This DeviceBufferList will contain a DeferredOp, which describes
@@ -86,17 +87,25 @@ inline absl::Status Materialize(
 // Enqueues an executable for materialization using
 // `executable->output_shapes()` (converting each `xla::Shape` inline without
 // allocating a `std::vector<Shape>`), or using explicit `output_shapes` when
-// runtime output shape overrides apply. These outputs will be materialized,
-// i.e. will hold PjRtBuffers, but these PjRtBuffers will not be ready until the
-// executable reaches the front of the materialization queue, is Executed, and
-// the execution completes.
+// runtime output shape overrides apply. Outside graph capture, outputs are
+// scheduled for execution and hold PjRtBuffers once execution completes.
+//
+// While a `torch.accelerator.Graph` capture is active, the executable is
+// recorded on the capture stream instead of being queued: deferred `arguments`
+// stay deferred, outputs fail with `TensorAccessedByGraphCaptureError()` until
+// the graph replays, and calls from any other stream fail with
+// `kPythonNotImplementedError` without invalidating the capture.
+// `donation_policy` controls whether PJRT may donate logical arguments marked
+// `jax.buffer_donor`; graph replays pass `BufferDonationPolicy::kSuppress`.
 absl::StatusOr<std::vector<DeviceBufferRef>> EnqueueExecutable(
     SharedLoadedExecutableWithMetadata executable,
-    std::vector<DeviceBufferRef> arguments, std::string_view task_name = "");
+    std::vector<DeviceBufferRef> arguments, std::string_view task_name = "",
+    BufferDonationPolicy donation_policy = BufferDonationPolicy::kAllow);
 absl::StatusOr<std::vector<DeviceBufferRef>> EnqueueExecutable(
     SharedLoadedExecutableWithMetadata executable,
     std::vector<DeviceBufferRef> arguments,
-    absl::Span<const Shape> output_shapes, std::string_view task_name = "");
+    absl::Span<const Shape> output_shapes, std::string_view task_name = "",
+    BufferDonationPolicy donation_policy = BufferDonationPolicy::kAllow);
 
 // Shuts down the materialization worker and joins its threads.
 void ShutDownMaterializationState();

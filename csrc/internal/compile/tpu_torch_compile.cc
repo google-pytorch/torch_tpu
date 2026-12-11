@@ -32,6 +32,7 @@
 #include "ATen/core/TensorBody.h"
 #include "absl/algorithm/container.h"
 #include "absl/base/nullability.h"
+#include "absl/base/optimization.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
 #include "absl/container/inlined_vector.h"
@@ -54,6 +55,7 @@
 #include "csrc/common/dimension_types.h"
 #include "csrc/common/dtype.h"
 #include "csrc/common/error_utils.h"
+#include "csrc/common/layout_utils.h"
 #include "csrc/common/pybind_error_utils.h"
 #include "csrc/common/shape.h"
 #include "csrc/common/to_string.h"
@@ -62,6 +64,7 @@
 #include "csrc/distributed/handshake.h"
 #include "csrc/eager/device_buffer.h"
 #include "csrc/eager/device_gen_impl.h"
+#include "csrc/eager/graph_capture_storage.h"
 #include "csrc/eager/tensor_to_buffer.h"
 #include "csrc/internal/compile/compiled_mode.h"
 #include "csrc/internal/compile/dispatch_scan.h"
@@ -346,6 +349,36 @@ std::optional<PyLayout> PyGetDeviceLayoutIfMaterialized(
   DeviceBufferRef buffer_ref = std::move(*buffer_ref_or).value();
   if (!buffer_ref.is_materializing()) {
     return std::nullopt;
+  }
+  // During graph capture, capture input placeholders, captured host inputs, and
+  // outputs of captured executables are `is_materializing()` but error-marked
+  // until replay, so awaiting them would throw
+  // TensorAccessedByGraphCaptureError().
+  if (std::optional<DeviceBufferRef> initial_buffer =
+          GetCapturedPlaceholderInitialBuffer(buffer_ref);
+      ABSL_PREDICT_FALSE(initial_buffer.has_value())) {
+    // A capture input placeholder stands for the buffer that the storage held
+    // before capture, so report that buffer's layout, as outside capture (the
+    // placeholder's `Shape` only carries explicitly requested layouts).
+    if (!initial_buffer->is_materializing()) {
+      return std::nullopt;
+    }
+    buffer_ref = *std::move(initial_buffer);
+  } else if (ABSL_PREDICT_FALSE(
+                 IsStorageTrackedByActiveGraphCapture(tensor.storage()))) {
+    // Captured host inputs and executable outputs report the layout recorded
+    // on the buffer's `Shape`, so layout-keyed caches (e.g.
+    // DynamicTpuCompiledExecutable) keep their warm-up keys.
+    const Shape& shape = buffer_ref.shape();
+    if (!shape.layout().has_value()) {
+      return std::nullopt;
+    }
+    const absl::StatusOr<std::vector<xla::Layout>> layouts =
+        ResolveXlaLayouts(absl::MakeConstSpan(&shape, 1));
+    if (!layouts.ok()) {
+      TT_THROW_TT_ERROR_(layouts.status(), TT_SOURCE_LOCATION);
+    }
+    return ToPyLayout((*layouts)[0]);
   }
 
   auto pjrt_buffer_or = buffer_ref.AwaitBuffer();

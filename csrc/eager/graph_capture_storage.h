@@ -24,6 +24,7 @@
 
 #include "ATen/core/TensorBody.h"
 #include "absl/container/flat_hash_map.h"
+#include "absl/container/flat_hash_set.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "c10/core/Allocator.h"
@@ -67,6 +68,11 @@ struct CapturedGraphStorages {
   // Maps each placeholder buffer standing for the contents of a pinned CPU
   // tensor that capture copied to the device to that CPU tensor.
   absl::flat_hash_map<DeviceBufferRef, at::Tensor> placeholder_to_host_tensor;
+  // Outputs of precompiled executables captured during graph capture. Not
+  // populated by `EndGraphCaptureStorageTracking()`; `TpuGraphImpl` fills this
+  // from drained `CompiledExecution` items so `ClearCapturedDeferredStorages()`
+  // clears or poisons created storages holding them.
+  absl::flat_hash_set<DeviceBufferRef> captured_executable_outputs;
   // Storages that existed before capture and were written during capture,
   // and storages created during capture that are still alive.
   std::vector<CapturedStorageWrite> writes;
@@ -140,6 +146,13 @@ absl::Status ValidateStorageResizableDuringGraphCapture(
 // been accessed during capture or as a storage created during capture).
 [[nodiscard]] bool IsStorageTrackedByActiveGraphCapture(
     const c10::Storage& storage);
+
+// If a graph capture is active in the process and `buffer` is a capture input
+// placeholder installed for a pre-existing storage, returns the buffer that
+// the storage held before capture first accessed it; otherwise returns
+// `std::nullopt`.
+[[nodiscard]] std::optional<DeviceBufferRef>
+GetCapturedPlaceholderInitialBuffer(const DeviceBufferRef& buffer);
 
 // Access kind checked by `ValidateFxTraceStorageAccessDuringGraphCapture`.
 enum class FxTraceStorageAccess {

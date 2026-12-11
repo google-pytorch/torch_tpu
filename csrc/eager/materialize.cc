@@ -63,6 +63,7 @@
 #include "csrc/eager/split_traversal.h"
 #include "csrc/eager/structured_log_buffer.h"
 #include "csrc/eager/traversal_utils.h"
+#include "csrc/pjrt/pjrt_execute.h"
 #include "mlir/IR/MLIRContext.h"
 #include "xla/future.h"
 #include "xla/pjrt/pjrt_client.h"
@@ -816,23 +817,31 @@ absl::StatusOr<std::vector<DeviceBufferRef>> EnqueueExecutableWithOutputs(
     std::vector<DeviceBufferRef> arguments,
     std::vector<DeviceBufferRef> outputs, const c10::DeviceIndex device_index,
     const c10::StreamId stream_id, const EagerMode eager_mode,
-    const std::string_view task_name) {
-  // A compiled executable would run during capture instead of being captured.
-  if (ABSL_PREDICT_FALSE(IsGraphCaptureActive())) {
-    return InvalidateActiveGraphCapture(
-        TT_ERROR(error::kFailedPrecondition)
-        << "cannot run compiled executables while capturing a graph");
-  }
+    const std::string_view task_name,
+    const BufferDonationPolicy donation_policy) {
   TT_RETURN_IF_ERROR(MarkPinnedHostOutputs(outputs, executable));
 
-  // FromExecutable will check to make sure all arguments are materializing
-  // and error if they are not.
+  const std::optional<DeviceStreamId> capture_stream =
+      GetActiveGraphCaptureStream();
+  if (ABSL_PREDICT_FALSE(capture_stream.has_value())) {
+    TT_RETURN_IF_ERROR(ValidateGraphCaptureStream(
+        *capture_stream,
+        DeviceStreamId{.device_index = device_index, .stream_id = stream_id}));
+    for (const DeviceBufferRef& output : outputs) {
+      output.device_buffer_list()->SetAsError(
+          TensorAccessedByGraphCaptureError());
+    }
+  }
+
+  // Outside graph capture, arguments are already materializing; during
+  // capture, deferred arguments remain unmaterialized for `TpuGraphImpl` stage
+  // resolution.
   // Intentional copy on outputs; we need to both include them in the task
   // and return them to the caller.
   TT_ASSIGN_OR_RETURN(
       ExecutionTask task,
       ExecutionTask::FromExecutable(std::move(executable), std::move(arguments),
-                                    outputs, task_name));
+                                    outputs, task_name, donation_policy));
 
   // Insert the task into the stream's event queue with a snapshot. This ensures
   // that anything which refers to the output of this task will be enqueued
@@ -840,8 +849,13 @@ absl::StatusOr<std::vector<DeviceBufferRef>> EnqueueExecutableWithOutputs(
   RecordCompiledExecutionTask(std::move(task), device_index, stream_id,
                               eager_mode);
 
-  // Notify the materialization worker that there is work to do on this stream.
-  GetMaterializationWorker().EnqueueStream(device_index, stream_id);
+  // While capturing a graph, `events_queue` retains the work for
+  // `DrainCapturedDeviceWork()` instead of waking the materialization worker.
+  if (ABSL_PREDICT_TRUE(!capture_stream.has_value())) {
+    // Notify the materialization worker that there is work to do on this
+    // stream.
+    GetMaterializationWorker().EnqueueStream(device_index, stream_id);
+  }
 
   return outputs;
 }
@@ -850,7 +864,8 @@ absl::StatusOr<std::vector<DeviceBufferRef>> EnqueueExecutableWithOutputs(
 
 absl::StatusOr<std::vector<DeviceBufferRef>> EnqueueExecutable(
     SharedLoadedExecutableWithMetadata executable,
-    std::vector<DeviceBufferRef> arguments, const std::string_view task_name) {
+    std::vector<DeviceBufferRef> arguments, const std::string_view task_name,
+    const BufferDonationPolicy donation_policy) {
   // Get the stream from the calling thread, not from the execution worker
   // thread.
   const auto [device_index, stream_id] = GetCurrentDeviceStreamId();
@@ -868,13 +883,14 @@ absl::StatusOr<std::vector<DeviceBufferRef>> EnqueueExecutable(
   }
   return EnqueueExecutableWithOutputs(
       std::move(executable), std::move(arguments), std::move(outputs),
-      device_index, stream_id, eager_mode, task_name);
+      device_index, stream_id, eager_mode, task_name, donation_policy);
 }
 
 absl::StatusOr<std::vector<DeviceBufferRef>> EnqueueExecutable(
     SharedLoadedExecutableWithMetadata executable,
     std::vector<DeviceBufferRef> arguments,
-    absl::Span<const Shape> output_shapes, std::string_view task_name) {
+    absl::Span<const Shape> output_shapes, std::string_view task_name,
+    const BufferDonationPolicy donation_policy) {
   // Get the stream from the calling thread, not from the execution worker
   // thread.
   const auto [device_index, stream_id] = GetCurrentDeviceStreamId();
@@ -891,7 +907,7 @@ absl::StatusOr<std::vector<DeviceBufferRef>> EnqueueExecutable(
   }
   return EnqueueExecutableWithOutputs(
       std::move(executable), std::move(arguments), std::move(outputs),
-      device_index, stream_id, eager_mode, task_name);
+      device_index, stream_id, eager_mode, task_name, donation_policy);
 }
 
 absl::StatusOr<EventSnapshot> MaterializeStream(

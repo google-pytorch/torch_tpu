@@ -66,18 +66,6 @@ ABSL_CONST_INIT std::atomic<bool> g_capture_storage_tracking_active{false};
 
 namespace {
 
-// Returns the error for using the contents of a tensor that a graph capture in
-// progress read or wrote (including from an FX sub-trace): until the capture
-// ends, its contents are only known to the captured graph.
-absl::Status TensorAccessedByGraphCaptureError() {
-  // Clear the creation-time root op name so callers that later await the
-  // placeholder do not see an unrelated op prefix from when it was installed.
-  return internal::SetRootOpNamePayload(
-      TT_ERROR(error::kFailedPrecondition)
-          << "cannot use a tensor accessed by a graph capture in progress",
-      "");
-}
-
 absl::Status ValidateOwningStorageForCapture(const c10::Storage& storage) {
   TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=Python callers only pass owning TPU
                  // DataPtrs from MakeDataPtr or MakeTensor.
@@ -128,7 +116,8 @@ bool ShouldClearCapturedCreatedBuffer(const DeviceBufferRef& final_buffer,
                                       const CapturedGraphStorages& captured) {
   if (final_buffer.is_deferred() ||
       captured.placeholder_to_storage.contains(final_buffer) ||
-      captured.placeholder_to_host_tensor.contains(final_buffer)) {
+      captured.placeholder_to_host_tensor.contains(final_buffer) ||
+      captured.captured_executable_outputs.contains(final_buffer)) {
     return true;
   }
   // Un-fulfilled pending execution buffers (not yet materialized/errored and
@@ -165,6 +154,10 @@ struct GraphCaptureStorageState {
   absl::flat_hash_set<const c10::StorageImpl*> created_impls;
   // Slots of `preexisting` and `created`, shared by aliasing storages.
   absl::flat_hash_set<const DeviceBufferRef*> tracked_slots;
+  // Maps each capture input placeholder installed for a pre-existing storage to
+  // the buffer that storage held before capture accessed it.
+  absl::flat_hash_map<DeviceBufferRef, DeviceBufferRef>
+      placeholder_to_initial_buffer;
   // Maps the placeholders standing for the contents of the pinned CPU tensors
   // that capture copied to the device to these tensors.
   absl::flat_hash_map<DeviceBufferRef, at::Tensor> host_inputs;
@@ -352,6 +345,19 @@ class ActiveCaptureStorage {
   bool IsStorageTracked(const c10::Storage& storage) ABSL_LOCKS_EXCLUDED(mu_) {
     absl::MutexLock lock(mu_);
     return HasActiveCaptureLocked() && IsStorageTrackedLocked(storage);
+  }
+
+  std::optional<DeviceBufferRef> GetPlaceholderInitialBuffer(
+      const DeviceBufferRef& buffer) ABSL_LOCKS_EXCLUDED(mu_) {
+    absl::MutexLock lock(mu_);
+    if (!HasActiveCaptureLocked()) {
+      return std::nullopt;
+    }
+    const auto it = state_->placeholder_to_initial_buffer.find(buffer);
+    if (it == state_->placeholder_to_initial_buffer.end()) {
+      return std::nullopt;
+    }
+    return it->second;
   }
 
   absl::Status ValidateFxTraceStorageAccess(const c10::Storage& storage,
@@ -562,6 +568,9 @@ class ActiveCaptureStorage {
                               std::optional<DeviceBufferRef> placeholder)
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_) {
     state_->tracked_slots.insert(&slot);
+    if (placeholder.has_value()) {
+      state_->placeholder_to_initial_buffer.emplace(*placeholder, slot);
+    }
     state_->preexisting.push_back(
         PreexistingCapturedStorage{.storage = storage,
                                    .initial_buffer = slot,
@@ -746,6 +755,14 @@ bool IsStorageTrackedByActiveGraphCapture(const c10::Storage& storage) {
     return false;
   }
   return GetActiveCaptureStorage().IsStorageTracked(storage);
+}
+
+std::optional<DeviceBufferRef> GetCapturedPlaceholderInitialBuffer(
+    const DeviceBufferRef& buffer) {
+  if (ABSL_PREDICT_TRUE(!internal::IsGraphCaptureStorageTrackingActive())) {
+    return std::nullopt;
+  }
+  return GetActiveCaptureStorage().GetPlaceholderInitialBuffer(buffer);
 }
 
 absl::Status ValidateFxTraceStorageAccessDuringGraphCapture(

@@ -22,6 +22,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <thread>  // NOLINT(build/c++11)
 #include <variant>
 #include <vector>
@@ -39,9 +40,12 @@
 #include "c10/core/Allocator.h"
 #include "c10/core/Device.h"
 #include "c10/core/Storage.h"
+#include "csrc/common/cache_key.h"
 #include "csrc/common/compilation.h"
+#include "csrc/common/shape.h"
 #include "csrc/eager/current_stream.h"
 #include "csrc/eager/device_buffer.h"
+#include "csrc/eager/events_queue.h"
 #include "csrc/eager/graph_capture_storage.h"
 #include "csrc/eager/traversal.h"
 #include "xla/layout.h"
@@ -53,30 +57,31 @@ namespace torch_tpu {
 // Implements `torch.accelerator.Graph` on TPU.
 //
 // Capture and compilation:
-// - Records deferred ops issued during graph capture on a non-default capture
-//   stream in any eager mode and compiles them as a full graph
-//   (`GraphSplitMode::kFullGraph`, splitting only at hard `OpSplitMode`
-//   boundaries). The capture stream reports `is_capturing() == True` until
-//   capture ends.
+// - Records deferred ops and precompiled `torch.compile` executables issued
+//   during graph capture on a non-default capture stream in any eager mode and
+//   compiles eager segments as full graphs (`GraphSplitMode::kFullGraph`,
+//   splitting only at hard `OpSplitMode` or precompiled executable boundaries).
+//   The capture stream reports `is_capturing() == True` until capture ends.
 // - Capture is process-wide: at most one graph capture may be active per
 //   process, and no other thread may concurrently execute TPU ops while
 //   capture is active (PyTorch's autograd device worker thread runs backward
 //   ops serially on the capture stream while the capturing thread waits).
 //   Non-global capture modes (`ThreadLocal`, `Relaxed`) warn and behave like
-//   global mode. Capture must begin and end on the same thread, device, and
+//   global mode. Issuing ops on another stream fails without invalidating
+//   capture; capture must begin and end on the same thread, device, and
 //   stream.
 // - Operations incompatible with capture (e.g. materialization, stream/device
-//   synchronization, compiled executables, or replaying another graph)
-//   invalidate the capture so `capture_end()` fails; `reset()` is required
-//   before capturing again.
+//   synchronization, or replaying another graph) invalidate the capture so
+//   `capture_end()` fails; `reset()` is required before capturing again.
 // - Custom memory pools are not supported on TPU: passing a non-zero `pool` to
 //   `capture_begin()` warns once and is ignored, and `pool()` always returns
 //   `{0, 0}`.
 // - `enable_debug_mode()` enables `keep_graph` (persisting across `reset()`),
 //   deferring compilation from `capture_end()` to the first `replay()` or
 //   `instantiate()` and retaining captured stages so `debug_dump(path)` can
-//   write their StableHLO MLIR (one module per stage). `keep_graph=True` or
-//   `enable_debug_mode()` must be set before `capture_end()`.
+//   write StableHLO MLIR for eager stages and HLO for precompiled stages (one
+//   module per stage). `keep_graph=True` or `enable_debug_mode()` must be set
+//   before `capture_end()`.
 //
 // Storages and replay:
 // - First reads of pre-existing tensor storages capture placeholders so every
@@ -85,8 +90,10 @@ namespace torch_tpu {
 //   replay start (as on CUDA, the host must not mutate them until the replay's
 //   transfers complete).
 // - Every replay overwrites captured output storages (both pre-existing and
-//   live capture-created storages) and skips `torch._assert_async()` checks
-//   (unlike CUDA, which evaluates device assertions on every replay).
+//   live capture-created storages), executes precompiled stages with input
+//   buffer donation suppressed so captured inputs remain valid across replays,
+//   and skips `torch._assert_async()` checks (unlike CUDA, which evaluates
+//   device assertions on every replay).
 // - Strong references to accessed storages and captured pinned CPU tensors are
 //   retained until `reset()` or destruction; constant write sources are pinned
 //   via `PinnedDeviceBufferRef` so post-replay eager in-place ops cannot
@@ -171,10 +178,19 @@ class TpuGraphImpl final : public at::GraphImplInterface {
   };
 
   // A single compiled or pending stage of the captured graph.
+  // - Eager stages hold a non-null `traversal` until discarded on
+  //   instantiation when `!keep_graph_`, and populate `executable` at
+  //   instantiation.
+  // - Precompiled stages have a null `traversal` and populate `executable` at
+  //   `capture_end()`.
   struct Stage {
     absl_nullable std::unique_ptr<Traversal> traversal;
     std::optional<SharedLoadedExecutableWithMetadata> executable;
     std::vector<ArgSource> arg_sources;
+    // Explicit output shapes for precompiled stages (preserving dynamic output
+    // shape overrides from `compiled_mode.cc`). Empty for eager stages, which
+    // derive output shapes and compiled layouts from `executable`.
+    std::vector<Shape> output_shapes;
     std::string task_name;
   };
 
@@ -205,6 +221,21 @@ class TpuGraphImpl final : public at::GraphImplInterface {
                                  const CapturedGraphStorages& captured,
                                  SourceMap& sources)
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);
+  [[nodiscard]] Stage BuildPrecompiledCapturedStageLocked(
+      size_t stage_idx, SharedLoadedExecutableWithMetadata executable,
+      absl::Span<const DeviceBufferRef> arguments,
+      absl::Span<const DeviceBufferRef> outputs, std::string_view task_name,
+      const CapturedGraphStorages& captured, SourceMap& sources)
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);
+  // Builds `stages_` from the work drained from the capture stream, compiling
+  // eager segments for `core_pinning_mode`, and adds the inputs that the stages
+  // read to `inputs_`.
+  void BuildCapturedStagesLocked(std::vector<StreamWork> drained_streams,
+                                 CorePinningMode core_pinning_mode,
+                                 const CapturedGraphStorages& captured,
+                                 SourceMap& sources)
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);
+  void FinishCaptureEndLocked() ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);
   // Reads storage inputs and validates host inputs and write targets before
   // scheduling any host-to-device transfers, then returns the replay input
   // buffers.
@@ -229,7 +260,8 @@ class TpuGraphImpl final : public at::GraphImplInterface {
       const std::vector<std::vector<DeviceBufferRef>>& stage_outputs) const
       ABSL_SHARED_LOCKS_REQUIRED(mu_);
   void DebugDumpImpl(const std::string& path);
-  // Serializes the StableHLO MLIR of all retained captured stages.
+  // Serializes the StableHLO MLIR of all retained captured eager stages and the
+  // HLO of precompiled stages.
   std::string BuildDebugDumpTextLocked() const
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);
 

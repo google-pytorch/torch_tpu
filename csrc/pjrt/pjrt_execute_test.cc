@@ -61,6 +61,7 @@ using testing::ElementsAre;
 using testing::HasSubstr;
 using testing::IsEmpty;
 using testing::Optional;
+using testing::UnorderedElementsAre;
 
 class PjrtExecuteTest : public testing::Test {
  protected:
@@ -752,6 +753,172 @@ TEST_F(PjrtExecuteTest,
   TT_ASSERT_OK_AND_ASSIGN(std::shared_ptr<xla::Literal> out_literal,
                           outputs[0]->ToLiteral().Await());
   EXPECT_THAT(out_literal->data<float>(), Each(3.0f));
+}
+
+TEST_F(PjrtExecuteTest, Execute_SuppressesDonationForStaticExecutable) {
+  TT_ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<xla::PjRtLoadedExecutable> loaded_exec,
+      CompileAndLoadMlirModule(*client_,
+                               MakeSumOfArgumentsModule(/*num_arguments=*/2),
+                               xla::CompileOptions()));
+  auto counting_exec =
+      std::make_unique<CountingPjRtLoadedExecutable>(std::move(loaded_exec));
+  const CountingPjRtLoadedExecutable* const counting_exec_ptr =
+      counting_exec.get();
+  TT_ASSERT_OK_AND_ASSIGN(
+      const SharedLoadedExecutableWithMetadata executable,
+      LoadedExecutableWithMetadata::MakeShared(std::move(counting_exec)));
+
+  TT_ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<xla::PjRtBuffer> input0,
+      MakeFilledBuffer(*client_, memory_space_, /*value=*/1.0f));
+  TT_ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<xla::PjRtBuffer> input1,
+      MakeFilledBuffer(*client_, memory_space_, /*value=*/2.0f));
+
+  // `MakeSumOfArgumentsModule` marks arg 0 as `jax.buffer_donor`; suppressing
+  // donation marks all logical inputs non-donatable and keeps `input0` alive.
+  TT_ASSERT_OK_AND_ASSIGN(
+      PjRtBufferPointers suppressed_outputs,
+      Execute(executable, {input0.get(), input1.get()},
+              /*logical_output_shapes=*/{}, ArgumentLayoutValidation::kValidate,
+              /*known_argument_shapes=*/{}, BufferDonationPolicy::kSuppress));
+  EXPECT_THAT(counting_exec_ptr->last_non_donatable_input_indices(),
+              UnorderedElementsAre(0, 1));
+  EXPECT_FALSE(input0->IsDeleted());
+  EXPECT_FALSE(input1->IsDeleted());
+  ASSERT_EQ(suppressed_outputs.size(), 1);
+  TT_ASSERT_OK_AND_ASSIGN(std::shared_ptr<xla::Literal> suppressed_literal,
+                          suppressed_outputs[0]->ToLiteral().Await());
+  EXPECT_THAT(suppressed_literal->data<float>(), Each(3.0f));
+
+  // Allowing donation leaves `non_donatable_input_indices` empty and donates
+  // `input0`.
+  TT_ASSERT_OK_AND_ASSIGN(
+      PjRtBufferPointers donated_outputs,
+      Execute(executable, {input0.get(), input1.get()},
+              /*logical_output_shapes=*/{}, ArgumentLayoutValidation::kValidate,
+              /*known_argument_shapes=*/{}, BufferDonationPolicy::kAllow));
+  EXPECT_THAT(counting_exec_ptr->last_non_donatable_input_indices(), IsEmpty());
+  EXPECT_TRUE(input0->IsDeleted());
+  EXPECT_FALSE(input1->IsDeleted());
+  ASSERT_EQ(donated_outputs.size(), 1);
+  TT_ASSERT_OK_AND_ASSIGN(std::shared_ptr<xla::Literal> donated_literal,
+                          donated_outputs[0]->ToLiteral().Await());
+  EXPECT_THAT(donated_literal->data<float>(), Each(3.0f));
+}
+
+TEST_F(
+    PjrtExecuteTest,
+    Execute_WithDynamicExecutionMetadata_SuppressesOnlyLogicalInputDonation) {
+  // Place the pre-allocated donated output at physical param 0 and logical
+  // input 0 at physical param 1 so `non_donatable_input_indices` distinguishes
+  // `logical_input_to_pjrt_param` ({1}) from sequential logical indices ({0}).
+  // Logical input 0 is a buffer donor, so its donation is observable.
+  xla::XlaBuilder builder("dynamic_suppress_donation_test");
+  xla::Shape data_shape =
+      xla::ShapeUtil::MakeShape(xla::F32, /*dimensions=*/{2, 3});
+  xla::LayoutUtil::SetToDefaultLayout(&data_shape);
+  xla::Shape meta_shape =
+      xla::ShapeUtil::MakeShape(xla::S32, /*dimensions=*/{2});
+  xla::LayoutUtil::SetToDefaultLayout(&meta_shape);
+
+  const xla::XlaOp p0_out =
+      xla::Parameter(&builder, 0, data_shape, "donated_out_0");
+  const xla::XlaOp p1_in = xla::Parameter(&builder, 1, data_shape, "input_0");
+  const xla::XlaOp p2_meta_in =
+      xla::Parameter(&builder, 2, meta_shape, "meta_in0_s32");
+  const xla::XlaOp p3_meta_out =
+      xla::Parameter(&builder, 3, meta_shape, "meta_out0_s32");
+
+  const xla::XlaOp dim0_f32 = xla::ConvertElementType(
+      xla::Reshape(xla::Slice(p2_meta_in, {0}, {1}, {1}), {}), xla::F32);
+  const xla::XlaOp dim1_f32 = xla::ConvertElementType(
+      xla::Reshape(xla::Slice(p3_meta_out, {1}, {2}, {1}), {}), xla::F32);
+  const xla::XlaOp c0 = xla::ConstantR0<int32_t>(&builder, 0);
+  const xla::XlaOp result = xla::DynamicUpdateSlice(
+      p0_out,
+      xla::Add(p1_in, xla::Broadcast(xla::Add(dim0_f32, dim1_f32), {2, 3})),
+      {c0, c0});
+  builder.AddBufferDonor(/*param_number=*/1, /*param_index=*/{});
+  TT_ASSERT_OK_AND_ASSIGN(const xla::XlaComputation computation,
+                          builder.Build(result));
+
+  UnboundedDynamicExecutionMetadata dynamic_meta;
+  dynamic_meta.logical_input_to_pjrt_param = {1};
+  dynamic_meta.donated_output_params.push_back(
+      UnboundedDynamicExecutionMetadata::DonatedOutputParam{
+          .logical_output_idx = 0,
+          .pjrt_param_idx = 0,
+      });
+  dynamic_meta.metadata_params = {
+      UnboundedDynamicExecutionMetadata::MetadataParamBinding{
+          .buffer_pjrt_idx = 1,
+          .shape_pjrt_idx = 2,
+      },
+      UnboundedDynamicExecutionMetadata::MetadataParamBinding{
+          .buffer_pjrt_idx = 0,
+          .shape_pjrt_idx = 3,
+      }};
+  dynamic_meta.pjrt_param_shapes = {
+      data_shape,
+      data_shape,
+      meta_shape,
+      meta_shape,
+  };
+
+  TT_ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<xla::PjRtLoadedExecutable> loaded_exec,
+      client_->CompileAndLoad(computation, xla::CompileOptions()));
+  auto counting_exec =
+      std::make_unique<CountingPjRtLoadedExecutable>(std::move(loaded_exec));
+  const CountingPjRtLoadedExecutable* const counting_exec_ptr =
+      counting_exec.get();
+  TT_ASSERT_OK_AND_ASSIGN(
+      const SharedLoadedExecutableWithMetadata executable,
+      LoadedExecutableWithMetadata::MakeShared(std::move(counting_exec),
+                                               /*argument_indices=*/{},
+                                               std::move(dynamic_meta)));
+
+  const std::vector<float> host_input(6, 10.0f);
+  TT_ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<xla::PjRtBuffer> input_buf,
+      client_->BufferFromHostBuffer(
+          host_input.data(), xla::F32, /*dims=*/{2, 3},
+          /*byte_strides=*/std::nullopt,
+          xla::PjRtClient::HostBufferSemantics::kImmutableOnlyDuringCall,
+          /*on_done_with_host_buffer=*/nullptr, memory_space_,
+          /*device_layout=*/nullptr));
+
+  const Shape logical_shape({2, 3}, mlir::ElementType::F32);
+  TT_ASSERT_OK_AND_ASSIGN(
+      PjRtBufferPointers suppressed_outputs,
+      Execute(executable, {input_buf.get()},
+              /*logical_output_shapes=*/{logical_shape},
+              ArgumentLayoutValidation::kValidate,
+              /*known_argument_shapes=*/{}, BufferDonationPolicy::kSuppress));
+  EXPECT_THAT(counting_exec_ptr->last_non_donatable_input_indices(),
+              UnorderedElementsAre(1));
+  EXPECT_FALSE(input_buf->IsDeleted());
+  ASSERT_EQ(suppressed_outputs.size(), 1);
+  TT_ASSERT_OK_AND_ASSIGN(std::shared_ptr<xla::Literal> suppressed_literal,
+                          suppressed_outputs[0]->ToLiteral().Await());
+  EXPECT_THAT(suppressed_literal->data<float>(),
+              ElementsAre(15.0f, 15.0f, 15.0f, 15.0f, 15.0f, 15.0f));
+
+  TT_ASSERT_OK_AND_ASSIGN(
+      PjRtBufferPointers allowed_outputs,
+      Execute(executable, {input_buf.get()},
+              /*logical_output_shapes=*/{logical_shape},
+              ArgumentLayoutValidation::kValidate,
+              /*known_argument_shapes=*/{}, BufferDonationPolicy::kAllow));
+  EXPECT_THAT(counting_exec_ptr->last_non_donatable_input_indices(), IsEmpty());
+  EXPECT_TRUE(input_buf->IsDeleted());
+  ASSERT_EQ(allowed_outputs.size(), 1);
+  TT_ASSERT_OK_AND_ASSIGN(std::shared_ptr<xla::Literal> allowed_literal,
+                          allowed_outputs[0]->ToLiteral().Await());
+  EXPECT_THAT(allowed_literal->data<float>(),
+              ElementsAre(15.0f, 15.0f, 15.0f, 15.0f, 15.0f, 15.0f));
 }
 
 }  // namespace

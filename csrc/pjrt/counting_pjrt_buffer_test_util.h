@@ -27,6 +27,7 @@
 #include <vector>
 
 #include "absl/base/nullability.h"
+#include "absl/container/flat_hash_set.h"
 #include "absl/functional/any_invocable.h"
 #include "absl/status/statusor.h"
 #include "absl/types/span.h"
@@ -192,6 +193,7 @@ class CountingPjRtLoadedExecutable final : public xla::PjRtLoadedExecutable {
           const xla::ExecuteOptions& options,
           std::optional<std::vector<xla::Future<>>>& returned_futures)
       const override {
+    last_non_donatable_input_indices_ = options.non_donatable_input_indices;
     std::vector<std::vector<xla::PjRtBuffer*>> unwrapped_args;
     unwrapped_args.reserve(argument_handles.size());
     for (const auto& device_args : argument_handles) {
@@ -210,6 +212,7 @@ class CountingPjRtLoadedExecutable final : public xla::PjRtLoadedExecutable {
       xla::PjRtDevice* device, const xla::ExecuteOptions& options,
       std::optional<xla::Future<>>& returned_future,
       bool fill_future) const override {
+    last_non_donatable_input_indices_ = options.non_donatable_input_indices;
     const std::vector<xla::PjRtBuffer*> unwrapped_args =
         UnwrapBuffers(argument_handles);
     TT_ASSIGN_OR_RETURN(
@@ -225,6 +228,7 @@ class CountingPjRtLoadedExecutable final : public xla::PjRtLoadedExecutable {
       std::optional<xla::Future<>>& returned_future,
       bool fill_future) const override {
     last_portable_fill_future_ = fill_future;
+    last_non_donatable_input_indices_ = options.non_donatable_input_indices;
     const std::vector<xla::PjRtBuffer*> unwrapped_args =
         UnwrapBuffers(argument_handles);
     TT_ASSIGN_OR_RETURN(
@@ -238,6 +242,12 @@ class CountingPjRtLoadedExecutable final : public xla::PjRtLoadedExecutable {
   // `std::nullopt` if there was no such call. Not thread-safe.
   std::optional<bool> last_portable_fill_future() const {
     return last_portable_fill_future_;
+  }
+
+  // The `non_donatable_input_indices` passed to the last `Execute`,
+  // `ExecuteSharded`, or `ExecutePortable` call. Not thread-safe.
+  const absl::flat_hash_set<int>& last_non_donatable_input_indices() const {
+    return last_non_donatable_input_indices_;
   }
 
  private:
@@ -267,6 +277,7 @@ class CountingPjRtLoadedExecutable final : public xla::PjRtLoadedExecutable {
   absl_nonnull std::unique_ptr<xla::PjRtLoadedExecutable> wrapped_;
   absl_nullable std::shared_ptr<std::atomic<int>> output_on_device_shape_calls_;
   mutable std::optional<bool> last_portable_fill_future_;
+  mutable absl::flat_hash_set<int> last_non_donatable_input_indices_;
 };
 
 }  // namespace torch_tpu

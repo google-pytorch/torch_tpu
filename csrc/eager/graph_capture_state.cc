@@ -219,4 +219,13 @@ absl::Status ValidateGraphCaptureStream(const DeviceStreamId capture_stream,
          << stream.stream_id;
 }
 
+absl::Status TensorAccessedByGraphCaptureError() {
+  // Clear the creation-time root op name so callers that later await the
+  // placeholder do not see an unrelated op prefix from when it was installed.
+  return internal::SetRootOpNamePayload(
+      TT_ERROR(error::kFailedPrecondition)
+          << "cannot use a tensor accessed by a graph capture in progress",
+      "");
+}
+
 }  // namespace torch_tpu
