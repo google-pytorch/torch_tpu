@@ -423,16 +423,22 @@ absl::StatusOr<mlir::MlirOp> BuildLogspaceOp(
 
   if (pow_type != mlir_type) {
     if (auto int_type = mlir::dyn_cast<mlir::IntegerType>(mlir_type);
-        int_type && int_type.getWidth() > 1 && int_type.getWidth() < 64) {
-      // XPrecisionRewriteVisitor lowers F64 -> I64 as
-      // ConvertRealF32ToI64(hi) + ConvertRealF32ToI64(lo)
-      // (xprecision_rewriter.cc:2068-2075), preserving exact-power boundaries
-      // like 5**1 = 5 - eps (which direct F64 -> S32 truncates to 4). Narrow
-      // via i64 for narrower non-bool integer dtypes (note: out-of-range
-      // integer values wrap on I64 -> narrow int, matching CPU x86; CUDA
-      // saturates).
-      result = mlir::stablehlo::ConvertElementType(
-          result, builder.getOpBuilder().getI64Type());
+        int_type && int_type.getWidth() > 1) {
+      // XLA:TPU's f64 Pow can land a hair below an exact power (10**3 gives
+      // 1000 - 2.3e-13), which a plain truncating F64 -> I64 conversion turns
+      // into 999. Convert as trunc(hi) + trunc(lo) instead, where hi is the
+      // result rounded to f32 and lo the remainder, so results within f32
+      // rounding of an integer keep that integer. Narrower non-bool integer
+      // dtypes are then narrowed from i64 (note: out-of-range integer values
+      // wrap on I64 -> narrow int, matching CPU x86; CUDA saturates).
+      const mlir::Type i64_type = builder.getOpBuilder().getI64Type();
+      mlir::MlirOp hi = mlir::stablehlo::ConvertElementType(
+          result, builder.getOpBuilder().getF32Type());
+      mlir::MlirOp hi_f64 = mlir::stablehlo::ConvertElementType(hi, pow_type);
+      mlir::MlirOp lo = mlir::stablehlo::Subtract(result, hi_f64);
+      mlir::MlirOp hi_i64 = mlir::stablehlo::ConvertElementType(hi, i64_type);
+      mlir::MlirOp lo_i64 = mlir::stablehlo::ConvertElementType(lo, i64_type);
+      result = mlir::stablehlo::Add(hi_i64, lo_i64);
     }
     TT_ASSIGN_OR_RETURN(
         result, ComplexSafeConvertElementType(result, output_mlir_type));
