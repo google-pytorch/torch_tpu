@@ -143,7 +143,7 @@ using the `"tpu"` device type string.
 <!-- mdformat off(reason: standard GFM table rendering in Critique and Code Search) -->
 | CUDA API | TPU API | Description |
 | :--- | :--- | :--- |
-| `torch.amp.autocast("cuda", ...)` | `torch.amp.autocast("tpu", ...)` | Context manager / decorator that enables automatic mixed precision (`bfloat16` by default on TPU). |
+| `torch.amp.autocast("cuda", ...)` | `torch.amp.autocast("tpu", ...)` | Context manager / decorator that enables automatic mixed precision (`bfloat16` by default on the import thread; pass `dtype=torch.bfloat16` on other threads). |
 | `torch.cuda.get_amp_supported_dtype()` | `torch.tpu.get_amp_supported_dtype()` | Lists supported dtypes on TPU (`bfloat16`, `float16`, `float32`, `float64`, `float8_*`, integer, boolean, and complex types). |
 <!-- mdformat on -->
 
