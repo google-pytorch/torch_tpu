@@ -45,6 +45,7 @@
 #include "c10/core/SymInt.h"
 #include "csrc/common/api_error_utils.h"
 #include "csrc/common/error_utils.h"
+#include "csrc/common/macro_utils.h"
 #include "csrc/common/to_string.h"
 #include "csrc/common/warnings.h"
 #include "csrc/ops/a_min_max/a_min_max_aten_kernels.h"
@@ -1063,7 +1064,6 @@ TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
       m, AtenScaledDotProductFusedAttentionOverrideableBackward);
   ImplStable<OpName::kScaledGroupedMm>(m, AtenScaledGroupedMm);
   ImplStable<OpName::kScaledGroupedMmV2>(m, AtenScaledGroupedMmV2);
-  ImplStable<OpName::kScaledGroupedMmV2Out>(m, AtenScaledGroupedMmV2Out);
   ImplStable<OpName::kScaledMm>(m, AtenScaledMm);
   ImplStable<OpName::kScaledMmOut>(m, AtenScaledMmOut);
   ImplStable<OpName::kScaledMmV2>(m, AtenScaledMmV2);
@@ -1197,6 +1197,12 @@ TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
   ImplStable<OpName::kZeros>(m, AtenZeros);
   ImplStable<OpName::kZerosLike>(m, AtenZerosLike);
   // go/keep-sorted end
+
+  // Version-gated ATen ops (PyTorch 2.12+) live outside the keep-sorted block
+  // above so `#if TT_TORCH_VERSION_GE(...)` guards stay intact.
+#if TT_TORCH_VERSION_GE(2, 14)
+  ImplStable<OpName::kScaledGroupedMmV2Out>(m, AtenScaledGroupedMmV2Out);
+#endif  // TT_TORCH_VERSION_GE(2, 14)
 }
 
 // Register the cpu_fallback for missing operators. This is mostly for testing

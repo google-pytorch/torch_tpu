@@ -1118,16 +1118,6 @@ at::Tensor& AtenScaledGroupedMmV2Out(
     const std::optional<at::Tensor>& bias,
     std::optional<at::ScalarType> out_dtype, at::IntArrayRef contraction_dim,
     bool use_fast_accum, at::Tensor& out) {
-#else
-at::Tensor& AtenScaledGroupedMmV2Out(
-    const at::Tensor& self, const at::Tensor& mat2, at::TensorList scale_a,
-    at::IntArrayRef recipe_a, at::IntArrayRef swizzle_a, at::TensorList scale_b,
-    at::IntArrayRef recipe_b, at::IntArrayRef swizzle_b,
-    const std::optional<at::Tensor>& offs,
-    const std::optional<at::Tensor>& bias,
-    std::optional<at::ScalarType> out_dtype, at::IntArrayRef contraction_dim,
-    bool use_fast_accum, at::Tensor& out) {
-#endif
   TT_KERNEL(
       OpName::kScaledGroupedMmV2Out, param_keys,
       (self, mat2, scale_a,
@@ -1156,5 +1146,6 @@ at::Tensor& AtenScaledGroupedMmV2Out(
         return out;
       });
 }
+#endif  // TT_TORCH_VERSION_GE(2, 14)
 
 }  // namespace torch_tpu

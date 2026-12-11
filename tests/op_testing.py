@@ -4117,7 +4117,9 @@ _ADDITIONAL_TORCH_TPU_OPS: Final[Sequence[OpInfo]] = [
         # Input matrices for _scaled_grouped_mm_v2 are quantized FP8 tensors.
         dtypes=common_methods_invocations.float8_types(),
         sample_inputs_func=_sample_inputs_scaled_grouped_mm_v2,
-        supports_out=True,
+        supports_out=test_utils.has_torch_attr(
+            "ops.aten._scaled_grouped_mm_v2.out"
+        ),
         # Quantized primitive without autograd formula.
         supports_autograd=False,
     ),
