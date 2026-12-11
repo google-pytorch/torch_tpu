@@ -927,12 +927,9 @@ class GraphTest(seed_test_utils.RepeatableTest):
 
   def test_foreign_pool_id_is_ignored(self):
     x = torch.tensor([1.0, 2.0], device=self.device)
-    graph = torch.accelerator.Graph()
-    with self.stream:
-      graph.graph_pool = (1, 0)
-      graph.capture_begin()
+    graph = torch.accelerator.Graph(pool=(1, 0))
+    with self.stream, graph:
       y = x + 1.0
-      graph.capture_end()
     self.assertEqual(graph.pool(), (0, 0))
     graph.replay()
     utils.assert_close(y.cpu(), torch.tensor([2.0, 3.0]))

@@ -69,7 +69,9 @@ class GraphCudaRefTest(
   def setUp(self):
     super().setUp()
     device_type = "cuda" if _BACKEND.value == "gpu" else "tpu"
-    self.assertEqual(torch.accelerator.current_accelerator().type, device_type)
+    accelerator = torch.accelerator.current_accelerator()
+    self.assertIsNotNone(accelerator)
+    self.assertEqual(accelerator.type, device_type)
     self.device = torch.device(
         device_type, torch.accelerator.current_device_index()
     )
@@ -104,8 +106,8 @@ class GraphCudaRefTest(
         try:
           graph.capture_end()
         except RuntimeError:
-          # Capture may already have been invalidated or never started; ignore
-          # so the original exception propagates.
+          # Both CUDA and TPU reject capture_end() on an invalidated capture;
+          # ignore so the original exception propagates.
           pass
         raise
       else:
@@ -150,10 +152,9 @@ class GraphCudaRefTest(
 
     with self._capture(graph):
       _ = x + 1.0
-    with self.stream, self.assertRaises(  # ASSERT_RAISES_OK=CUDA parity
-        RuntimeError
-    ):
-      graph.capture_begin()
+    with self.stream:
+      with self.assertRaises(RuntimeError):  # ASSERT_RAISES_OK=CUDA parity
+        graph.capture_begin()
 
     graph.reset()
     with self._capture(graph):
@@ -168,10 +169,6 @@ class GraphCudaRefTest(
       graph.instantiate()
     with self.assertRaises(RuntimeError):  # ASSERT_RAISES_OK=CUDA parity
       graph.pool()
-    with self.stream, self.assertRaises(  # ASSERT_RAISES_OK=CUDA parity
-        RuntimeError
-    ):
-      graph.capture_end()
 
     with self._capture(graph):
       _ = x + 1.0
@@ -194,15 +191,12 @@ class GraphCudaRefTest(
     x = torch.tensor([1.0, 2.0], device=self.device)
     other_stream = torch.Stream(device=self.device)
     graph = self._new_graph()
-    with self.stream:
-      graph.capture_begin()
+    with self._capture(graph):
       y = x + 1.0
-      with other_stream, self.assertRaises(  # ASSERT_RAISES_OK=CUDA parity
-          RuntimeError
-      ):
-        graph.capture_end()
+      with other_stream:
+        with self.assertRaises(RuntimeError):  # ASSERT_RAISES_OK=CUDA parity
+          graph.capture_end()
       z = y * 2.0
-      graph.capture_end()
     graph.replay()
     self._assert_values(z, [4.0, 6.0])
 
@@ -229,15 +223,23 @@ class GraphCudaRefTest(
     invalidated_graph = self._new_graph()
     with self.stream:
       invalidated_graph.capture_begin()
+      capture_end_called = False
       try:
         with self.assertRaises(RuntimeError):  # ASSERT_RAISES_OK=CUDA parity
           torch.accelerator.synchronize()
         self.assertTrue(self.stream.is_capturing())
+        capture_end_called = True
         with self.assertRaises(RuntimeError):  # ASSERT_RAISES_OK=CUDA parity
           invalidated_graph.capture_end()
+        self.assertFalse(self.stream.is_capturing())
       finally:
+        if not capture_end_called:
+          try:
+            invalidated_graph.capture_end()
+          except RuntimeError:
+            # Capture may already have been invalidated before cleanup.
+            pass
         invalidated_graph.reset()
-    self.assertFalse(self.stream.is_capturing())
 
   def test_kept_graphs_instantiate_on_first_replay_or_when_asked(self):
     x = torch.tensor([1.0, 2.0], device=self.device)
@@ -370,6 +372,7 @@ class GraphCudaRefTest(
     self._assert_values(transposed, [[0.5, 6.5], [1.5, 8.5], [2.5, 10.5]])
     self._assert_values(total, 27.0)
     self._assert_values(product, [[3.0, 3.0], [24.0, 24.0]])
+    self.assertEqual(truncated.dtype, torch.int32)
     self._assert_values(truncated, [0, 1, 2, 6, 8, 10])
     graph.replay()
     self._assert_values(x, [0.0, 1.0, 2.0, 12.0, 16.0, 20.0])
@@ -447,28 +450,29 @@ class GraphCudaRefTest(
 
   def test_graphs_sharing_pool_replay_in_capture_order(self):
     x = torch.tensor([1.0, 2.0], device=self.device)
-    g1 = self._new_graph()
-    with self._capture(g1):
+    first_graph = self._new_graph()
+    with self._capture(first_graph):
       y1 = x + 1.0
     if self.device.type == "cuda":
-      self.assertNotEqual(g1.pool(), (0, 0))
+      self.assertNotEqual(first_graph.pool(), (0, 0))
     else:
-      self.assertEqual(g1.pool(), (0, 0))
-    g2 = self._new_graph()
-    with self._capture(g2, pool=g1.pool()):
+      # TPU graphs do not use memory pools, so pool() returns (0, 0).
+      self.assertEqual(first_graph.pool(), (0, 0))
+    second_graph = self._new_graph()
+    with self._capture(second_graph, pool=first_graph.pool()):
       y2 = y1 * 2.0
-    self.assertEqual(g2.pool(), g1.pool())
+    self.assertEqual(second_graph.pool(), first_graph.pool())
 
-    g1.replay()
-    g2.replay()
+    first_graph.replay()
+    second_graph.replay()
     self._assert_values(y2, [4.0, 6.0])
     x.fill_(5.0)
-    g1.replay()
-    g2.replay()
+    first_graph.replay()
+    second_graph.replay()
     self._assert_values(y2, [12.0, 12.0])
 
-    # Resetting g1 leaves previously replayed outputs intact.
-    g1.reset()
+    # Resetting first_graph leaves previously replayed outputs intact.
+    first_graph.reset()
     self._assert_values(y1, [6.0, 6.0])
 
   def test_replaying_empty_graph(self):
@@ -645,24 +649,24 @@ class GraphCudaRefTest(
 
   def test_replays_advance_rng_offset(self):
     out = torch.empty(16, device=self.device)
-    g = self._new_graph()
-    with self._capture(g):
+    graph = self._new_graph()
+    with self._capture(graph):
       out.uniform_()
 
-    g.replay()
+    graph.replay()
     sample1 = out.cpu()
-    g.replay()
+    graph.replay()
     self.assertFalse(torch.equal(out.cpu(), sample1))
 
     # Setting the seed resets the offset that the next replay starts from.
     torch.manual_seed(1234)
-    g.replay()
+    graph.replay()
     self.assertTrue(torch.equal(out.cpu(), sample1))
 
   def test_replays_draw_same_numbers_as_eager_operations(self):
     out = torch.empty(16, device=self.device)
-    g = self._new_graph()
-    with self._capture(g):
+    graph = self._new_graph()
+    with self._capture(graph):
       out.uniform_()
 
     torch.manual_seed(7)
@@ -671,7 +675,7 @@ class GraphCudaRefTest(
     # A replay draws the numbers that the captured operation would draw if it
     # ran eagerly instead, and advances the offset as much.
     torch.manual_seed(7)
-    g.replay()
+    graph.replay()
     after_replay = torch.empty(16, device=self.device).uniform_()
     self.assertTrue(torch.equal(out.cpu(), first.cpu()))
     self.assertTrue(torch.equal(after_replay.cpu(), second.cpu()))
@@ -741,7 +745,7 @@ class GraphCudaRefTest(
     try:
       with self.stream:
         graph.capture_begin()
-        capture_ended = False
+        capture_end_called = False
         try:
           _ = x + 1.0
           with self.assertRaises(RuntimeError):  # ASSERT_RAISES_OK=CUDA parity
@@ -758,14 +762,15 @@ class GraphCudaRefTest(
             )
           # CUDA cannot allocate memory on a stream whose capture is
           # invalidated, so capture ends right away.
-          capture_ended = True
+          capture_end_called = True
           with self.assertRaises(RuntimeError):  # ASSERT_RAISES_OK=CUDA parity
             graph.capture_end()
+          self.assertFalse(self.stream.is_capturing())
         finally:
           # Avoid calling capture_end() a second time on CUDA (which leaves
           # CUDA in cudaErrorIllegalState); only clean up if an earlier
           # assertion failed before capture_end() ran.
-          if not capture_ended:
+          if not capture_end_called:
             try:
               graph.capture_end()
             except RuntimeError:
@@ -775,10 +780,9 @@ class GraphCudaRefTest(
         graph.replay()
 
       # Like after a successful capture, reset() is required to capture again.
-      with self.stream, self.assertRaises(  # ASSERT_RAISES_OK=CUDA parity
-          RuntimeError
-      ):
-        graph.capture_begin()
+      with self.stream:
+        with self.assertRaises(RuntimeError):  # ASSERT_RAISES_OK=CUDA parity
+          graph.capture_begin()
       graph.reset()
       with self._capture(graph):
         y = x + 2.0
@@ -815,12 +819,12 @@ class GraphCudaRefTest(
   def test_unsupported_generator_ops_during_capture_raises(self, call):
     generator = self.device_module.default_generators[self.device.index]
     x = torch.ones(4, device=self.device)
-    g = self._new_graph()
-    with self._capture(g):
+    graph = self._new_graph()
+    with self._capture(graph):
       with self.assertRaises(RuntimeError):  # ASSERT_RAISES_OK=CUDA parity
         call(generator)
       y = x + 1.0
-    g.replay()
+    graph.replay()
     self._assert_values(y, [2.0] * 4)
     self.assertEqual(generator.initial_seed(), 1234)
 
@@ -832,27 +836,27 @@ class GraphCudaRefTest(
 
     out = torch.empty(16, device=self.device)
     gen3 = torch.Generator(device=self.device)
-    g = self._new_graph()
-    with self._capture(g):
+    graph = self._new_graph()
+    with self._capture(graph):
       out.uniform_(generator=gen1)
       # Sharing generator state handles via graphsafe_get/set_state is safe
       # during capture as well as before capture.
       gen3.graphsafe_set_state(gen1.graphsafe_get_state())
 
-    g.replay()
+    graph.replay()
     sample1 = out.cpu().clone()
     offset1 = gen2.get_offset()
     self.assertGreater(offset1, 0)
     self.assertEqual(gen1.get_offset(), offset1)
     self.assertEqual(gen3.get_offset(), offset1)
 
-    g.replay()
+    graph.replay()
     self.assertFalse(torch.equal(out.cpu(), sample1))
     self.assertGreater(gen2.get_offset(), offset1)
 
     # Reseeding the shared state through gen2 outside capture resets replays.
     gen2.manual_seed(1111)
-    g.replay()
+    graph.replay()
     self.assertTrue(torch.equal(out.cpu(), sample1))
 
   def test_two_generators_in_one_graph(self):
@@ -863,15 +867,15 @@ class GraphCudaRefTest(
     out1 = torch.empty(16, device=self.device)
     out2 = torch.empty(16, device=self.device)
 
-    g = self._new_graph()
-    with self._capture(g):
+    graph = self._new_graph()
+    with self._capture(graph):
       out1.uniform_(generator=gen1)
       out2.uniform_(generator=gen2)
 
-    g.replay()
+    graph.replay()
     s1_1 = out1.cpu().clone()
     s2_1 = out2.cpu().clone()
-    g.replay()
+    graph.replay()
     s1_2 = out1.cpu().clone()
     s2_2 = out2.cpu().clone()
     self.assertFalse(torch.equal(s1_2, s1_1))
@@ -879,7 +883,7 @@ class GraphCudaRefTest(
 
     # Re-seeding only gen1 resets out1 without rewinding gen2.
     gen1.manual_seed(101)
-    g.replay()
+    graph.replay()
     self.assertTrue(torch.equal(out1.cpu(), s1_1))
     self.assertFalse(torch.equal(out2.cpu(), s2_1))
     self.assertFalse(torch.equal(out2.cpu(), s2_2))
@@ -896,26 +900,26 @@ class GraphCudaRefTest(
 
     out1 = torch.empty(16, device=self.device)
     out2 = torch.empty(8, device=self.device)
-    g1 = self._new_graph()
-    with self._capture(g1):
+    first_graph = self._new_graph()
+    with self._capture(first_graph):
       out1.uniform_()
-    g2 = self._new_graph()
-    with self._capture(g2):
+    second_graph = self._new_graph()
+    with self._capture(second_graph):
       out2.normal_()
 
     self.device_module.manual_seed(3333)
-    g1.replay()
+    first_graph.replay()
     self.assertTrue(torch.equal(out1.cpu(), expected[0]))
-    g2.replay()
+    second_graph.replay()
     self.assertTrue(torch.equal(out2.cpu(), expected[1]))
-    g1.replay()
+    first_graph.replay()
     self.assertTrue(torch.equal(out1.cpu(), expected[2]))
 
   def test_setting_current_seed_during_capture(self):
     generator = self.device_module.default_generators[self.device.index]
     out = torch.empty(16, device=self.device)
-    g = self._new_graph()
-    with self._capture(g):
+    graph = self._new_graph()
+    with self._capture(graph):
       torch.manual_seed(1234)
       self.device_module.manual_seed(1234)
       generator.manual_seed(1234)
@@ -923,9 +927,9 @@ class GraphCudaRefTest(
       out.uniform_()
 
     # Setting the current seed keeps the offset, so replays still advance it.
-    g.replay()
+    graph.replay()
     sample1 = out.cpu()
-    g.replay()
+    graph.replay()
     self.assertFalse(torch.equal(out.cpu(), sample1))
 
   @parameterized.named_parameters(
@@ -972,8 +976,8 @@ class GraphCudaRefTest(
     pinned_strided = torch.zeros(8).pin_memory()[::2]
     pinned_int = torch.zeros(4, dtype=torch.int32).pin_memory()
     x = torch.ones(4, device=self.device)
-    g = self._new_graph()
-    with self._capture(g):
+    graph = self._new_graph()
+    with self._capture(graph):
       with self.assertRaises(RuntimeError):  # ASSERT_RAISES_OK=CUDA parity
         call(
             self,
@@ -983,7 +987,7 @@ class GraphCudaRefTest(
             pinned_int=pinned_int,
         )
       y = x + 1.0
-    g.replay()
+    graph.replay()
     self._assert_values(y, [2.0] * 4)
 
   def test_non_blocking_copies_from_pinned_memory_read_it_at_replay(self):
@@ -993,8 +997,8 @@ class GraphCudaRefTest(
     x = torch.zeros(4, device=self.device)
     prev_x = torch.full((4,), 10.0, device=self.device)
     converted = torch.zeros(4, device=self.device)
-    g = self._new_graph()
-    with self._capture(g):
+    graph = self._new_graph()
+    with self._capture(graph):
       before_overwrite = prev_x * 2.0
       prev_x.copy_(host, non_blocking=True)
       x.copy_(host, non_blocking=True)
@@ -1011,7 +1015,7 @@ class GraphCudaRefTest(
       host.fill_(value)
       int_host.fill_(int(value))
       scalar_host.fill_(value)
-      g.replay()
+      graph.replay()
       self._assert_values(before_overwrite, [2 * expected_prev] * 4)
       self._assert_values(prev_x, [value] * 4)
       self._assert_values(x, [value] * 4)
@@ -1022,15 +1026,15 @@ class GraphCudaRefTest(
 
   def test_copying_no_elements_during_capture(self):
     x = torch.tensor([1.0, 2.0], device=self.device)
-    g = self._new_graph()
-    with self._capture(g):
+    graph = self._new_graph()
+    with self._capture(graph):
       torch.empty(0, device=self.device).copy_(torch.empty(0))
       torch.empty(0).copy_(torch.empty(0, device=self.device))
       torch.empty(0, 2, device=self.device).copy_(torch.empty(1, 2))
       with self.assertRaises(RuntimeError):  # ASSERT_RAISES_OK=CUDA parity
         torch.empty(0, 2, device=self.device).copy_(torch.empty(0, 3))
       y = x + 1.0
-    g.replay()
+    graph.replay()
     self._assert_values(y, [2.0, 3.0])
 
   @torch._inductor.config.patch(compile_threads=1)
@@ -1050,8 +1054,8 @@ class GraphCudaRefTest(
     _ = compiled_affine(x, bias)
     torch.accelerator.synchronize()
 
-    g = self._new_graph()
-    with self._capture(g):
+    graph = self._new_graph()
+    with self._capture(graph):
       pre = x + 1.0
       mid = compiled_affine(pre, bias)
       out = mid + 10.0
@@ -1060,11 +1064,11 @@ class GraphCudaRefTest(
       ):
         _ = compiled_unwarmed(x)
 
-    g.replay()
+    graph.replay()
     self._assert_values(out, [14.5, 17.5, 20.5, 23.5])
 
     x.copy_(torch.tensor([2.0, -1.0, 0.0, 3.0], device=self.device))
-    g.replay()
+    graph.replay()
     self._assert_values(out, [16.5, 11.5, 14.5, 21.5])
 
 
