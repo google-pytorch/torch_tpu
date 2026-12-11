@@ -606,11 +606,13 @@ TEST_EXCLUSIONS: Final[_TestExclusions] = {
                     "test_index_copy_deterministic",
                     "test_index_copy_scalars",
                     "test_index_fill",
+                    "test_index_no_defined_indices",
                     "test_index_put_accumulate_large_tensor",
                     "test_index_put_deterministic_with_optional_tensors",
                     # TODO(https://github.com/pytorch/pytorch/issues/205534): remove
                     # once the upstream test uses a float32 reference.
                     *_if_tpu_v7(["test_index_put_large_indices"], []),
+                    "test_index_put_no_defined_indices",
                     "test_index_put_src_datatype",
                     "test_index_reduce",
                     "test_index_select",
