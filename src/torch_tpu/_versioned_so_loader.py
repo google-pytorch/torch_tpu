@@ -188,6 +188,15 @@ def resolve_suffix(
   return max(candidates, key=_parse)
 
 
+def _is_undefined_symbol(error: ImportError) -> bool:
+  """Returns whether `error` is the dynamic loader missing a glue's symbol.
+
+  glibc reports a glue built against another PyTorch this way: the glue needs
+  a libtorch symbol that the running PyTorch does not export.
+  """
+  return "undefined symbol: " in str(error)
+
+
 class ExtensionProxyLoader(importlib.abc.Loader):
   """Loads a version-suffixed glue under its unversioned module name.
 
@@ -212,23 +221,25 @@ class ExtensionProxyLoader(importlib.abc.Loader):
       spec.name = self._unversioned_name
       return self._real_loader.create_module(spec)
     except ImportError as e:
-      raise self._describe_failure(e) from e
+      # The dynamic loader opens the glue here (exec_module does nothing for
+      # these single-phase extensions), so a version mismatch surfaces only
+      # here.
+      if not _is_undefined_symbol(e):
+        raise
+      raise self._describe_version_mismatch(e) from e
     finally:
       spec.name = original_name
 
   def exec_module(self, module):
     if hasattr(self._real_loader, "exec_module"):
-      try:
-        self._real_loader.exec_module(module)
-      except ImportError as e:
-        raise self._describe_failure(e) from e
+      self._real_loader.exec_module(module)
 
-  def _describe_failure(self, error: ImportError) -> ImportError:
+  def _describe_version_mismatch(self, error: ImportError) -> ImportError:
     """Returns an ImportError that names the glue and the running PyTorch.
 
-    The dynamic loader reports a failed extension load as an undefined symbol
-    or a missing library, without saying which PyTorch the glue was built for
-    or which one is installed; mismatches are the usual cause.
+    The dynamic loader reports a glue built against another PyTorch as an
+    undefined symbol, without saying which PyTorch the glue was built for or
+    which one is installed.
     """
     glue_version = _glue_suffix(f"{self._versioned_name}.so")
     glue_version = (
