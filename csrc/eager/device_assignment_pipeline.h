@@ -47,15 +47,23 @@ struct PallasDeviceAssignment {
 
 // Resolves a single target device assignment across `ops` and `pallas_ops`.
 // If `pallas_ops` is non-empty, its device assignment serves as the
-// authoritative anchor. If the ops run on different device sets, resolves to
-// the smallest closed union of subgroup tiles (the least common denominator of
-// the ops' layouts, up to the full world) that covers all ops in the
-// traversal. Otherwise, differing device assignments emit an explicit
-// diagnostic warning and return an error (or throw if Pallas DAs conflict).
+// authoritative anchor, and differing Pallas device assignments return an
+// error. If the ops run on different device sets, resolves to the smallest
+// closed union of subgroup tiles (the least common denominator of the ops'
+// layouts, up to the full world) that covers all ops in the traversal.
+// Otherwise, differing device assignments emit an explicit diagnostic warning
+// and return an error.
 absl::StatusOr<std::vector<int64_t>>  // INT_VEC_OK
 ResolveDeviceAssignment(
     absl::Span<const OpDeviceAssignment> ops,
     absl::Span<const PallasDeviceAssignment> pallas_ops = {});
+
+// Resolves the full target `DeviceAssignment` (`.local`, wider coset
+// `.global` when no Pallas kernel is present, and `.contains_pallas_kernel`)
+// across `ops` and `pallas_ops`.
+absl::StatusOr<DeviceAssignment> ResolveCombinedDeviceAssignment(
+    absl::Span<const OpDeviceAssignment> ops,
+    absl::Span<const PallasDeviceAssignment> pallas_ops);
 
 // Resolves the target `DeviceAssignment` (`.local`, `.global`, and
 // `.contains_pallas_kernel`) across all deferred operations in

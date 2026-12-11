@@ -929,6 +929,23 @@ absl::StatusOr<at::Generator* absl_nonnull> GetDefaultDeviceGenerator(
   return instances->GetDefaultGenerator(idx);
 }
 
+absl::StatusOr<DeviceGeneratorImplBase*> GetDeviceGeneratorImpl(
+    const c10::optional<at::Generator>& generator) {
+  if (generator.has_value() && generator->defined()) {
+    DeviceGeneratorImplBase* const gen =
+        at::check_generator<DeviceGeneratorImplBase>(*generator);
+    TT_RET_CHECK(GetEagerMode() != EagerMode::kInternalCompileFxGraph ||
+                     gen->is_export_mode(),
+                 error::kPythonNotImplementedError)
+        << "explicit TPU generator is not supported during graph tracing (e.g. "
+           "inside torch.while_loop or torch.compile)";
+    return gen;
+  }
+  TT_ASSIGN_OR_RETURN(at::Generator* const default_gen,
+                      GetDefaultDeviceGenerator());
+  return at::check_generator<DeviceGeneratorImplBase>(*default_gen);
+}
+
 absl::StatusOr<at::Generator> MakeExportModePlaceholderGenerator(
     c10::DeviceIndex device_index) {
   TT_ASSIGN_OR_RETURN(const c10::DeviceIndex normalized_index,

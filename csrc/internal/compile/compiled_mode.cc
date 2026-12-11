@@ -297,8 +297,8 @@ absl::StatusOr<at::Tensor> MakePlaceholder(Shape shape, bool requires_grad,
   return new_tensor;
 }
 
-absl::StatusOr<mlir::OwningOpRef<mlir::ModuleOp>> ExtractMlirFromGraph(
-    mlir::MLIRContext& mlir_context, const std::vector<at::Tensor>& arg_tensors,
+absl::StatusOr<ContextedModule> ExtractMlirFromGraph(
+    const std::vector<at::Tensor>& arg_tensors,
     const std::vector<at::Tensor>& result_tensors, bool use_stablehlo_bounds) {
   // Use artificial python context for compiled mode to that modules have better
   // names when dumped. Currently this will always point to `_export_to_fx`, and
@@ -349,10 +349,19 @@ absl::StatusOr<mlir::OwningOpRef<mlir::ModuleOp>> ExtractMlirFromGraph(
           .SetPrepend()
       << "failed to validate and reorder inputs: ";
   TT_ASSIGN_OR_RETURN(
-      mlir::OwningOpRef<mlir::ModuleOp> mlir_module,
-      traversal->BuildMlirModule(mlir_context, use_stablehlo_bounds));
-
-  return mlir_module;
+      ContextedModule module,
+      ContextedModule::Make(
+          [&]  // REF_CAPTURE_OK=called synchronously
+          (mlir::MLIRContext& mlir_context)
+              -> absl::StatusOr<mlir::OwningOpRef<mlir::ModuleOp>> {
+            return traversal->BuildMlirModule(mlir_context,
+                                              use_stablehlo_bounds);
+          }));
+  // BuildMlirModule() already resolved (and cached) the device assignment.
+  TT_ASSIGN_OR_RETURN(DeviceAssignment device_assignment,
+                      traversal->ResolveDeviceAssignment());
+  module.set_device_assignment(std::move(device_assignment));
+  return module;
 }
 
 absl::StatusOr<AsyncCompileResult> TraverseAndCompile(
@@ -574,6 +583,21 @@ absl::StatusOr<SharedLoadedExecutableWithMetadata> CompileMlirExecutable(
           xla::PjRtClient& client,
           UniqueCompileOptions compile_options) mutable {
         return CompileAndLoadMlirModule(client, std::move(module),
+                                        std::move(*compile_options));
+      };
+  return Compile(*client, std::move(executable_builder),
+                 std::move(compile_options));
+}
+
+absl::StatusOr<SharedLoadedExecutableWithMetadata> CompileMlirExecutable(
+    const ContextedModule& module, UniqueCompileOptions compile_options) {
+  TT_ASSIGN_OR_RETURN(xla::PjRtClient* const client,
+                      PjrtBackend::GetInstance().GetClient());
+
+  LoadedExecutableBuilder executable_builder =
+      [&module](  // REF_CAPTURE_OK=Compile() invokes builder synchronously.
+          xla::PjRtClient& client, UniqueCompileOptions compile_options) {
+        return CompileAndLoadMlirModule(client, module,
                                         std::move(*compile_options));
       };
   return Compile(*client, std::move(executable_builder),
