@@ -285,15 +285,18 @@ class AmpTest(seed_test_utils.RepeatableTest):
     self.assertEqual(actual.dtype, torch.bfloat16)
     test_utils.assert_close(actual.cpu(), expected.cpu(), rtol=2e-2, atol=2e-2)
 
-  # TODO(b/584735273): Remove once default TPU autocast dtype is bfloat16.
-  @absltest.expectedFailure
   def test_default_autocast_dtype_is_bfloat16(self):
     self.assertEqual(torch.get_autocast_dtype("tpu"), torch.bfloat16)
     linear = torch.nn.Linear(8, 8, device="tpu")
     x = torch.randn(4, 8, device="tpu")
     with torch.autocast("tpu"):
-      out = linear(x)
-    self.assertEqual(out.dtype, torch.bfloat16)
+      eager_out = linear(x)
+      compiled_out = torch.compile(linear, backend="tpu", fullgraph=True)(x)
+    self.assertEqual(eager_out.dtype, torch.bfloat16)
+    self.assertEqual(compiled_out.dtype, torch.bfloat16)
+    test_utils.assert_close(
+        compiled_out.cpu(), eager_out.cpu(), rtol=2e-2, atol=2e-2
+    )
 
 
 if __name__ == "__main__":

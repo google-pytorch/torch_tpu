@@ -690,6 +690,7 @@ try:
       torch._C.DispatchKey.Meta,
   ):
     torch.ops.higher_order.scan.py_impl(key)(_handle_scan_impl)
+  torch.ops.higher_order.scan.fallthrough(torch.DispatchKey.AutocastPrivateUse1)
 
   for key in (
       torch._C.DispatchKey.XLA,
@@ -698,6 +699,9 @@ try:
     torch.ops.higher_order.associative_scan.py_impl(key)(
         _handle_associative_scan_impl
     )
+  torch.ops.higher_order.associative_scan.fallthrough(
+      torch.DispatchKey.AutocastPrivateUse1
+  )
 
   _install_associative_scan_patch()
 except (AttributeError, RuntimeError):
