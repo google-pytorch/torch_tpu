@@ -300,7 +300,8 @@ def _handle_associative_scan_impl(combine_fn, xs, additional_inputs):
 
 
 # Traced combine bodies for the eager fast path, keyed by
-# `(_callable_cache_key(combine_fn), xs tree spec, per-leaf slice signature)`.
+# `(_callable_cache_key(combine_fn), xs tree spec, per-leaf slice signature,
+# TPU autocast state)`.
 _MAX_BODY_MLIR_CACHE_SIZE = 256
 _ASSOCIATIVE_BODY_MLIR_CACHE: dict[
     tuple[object, ...], tuple[tpu_torch_compile.ContextedModule, bool]
@@ -434,7 +435,11 @@ def _eager_tpu_associative_scan(
       (tuple(s), t.dtype, compiler.is_pinned_host_tensor(t))
       for s, t in zip(slice_shapes, leaves_xs, strict=True)
   )
-  cache_key = (fn_key, spec_xs, sig_key)
+  autocast_key = (
+      torch.is_autocast_enabled("tpu"),
+      torch.get_autocast_dtype("tpu"),
+  )
+  cache_key = (fn_key, spec_xs, sig_key, autocast_key)
   cached = _ASSOCIATIVE_BODY_MLIR_CACHE.get(cache_key)
   if cached is None:
     num_leaves = len(leaves_xs)
@@ -690,6 +695,7 @@ try:
       torch._C.DispatchKey.Meta,
   ):
     torch.ops.higher_order.scan.py_impl(key)(_handle_scan_impl)
+  torch.ops.higher_order.scan.fallthrough(torch.DispatchKey.AutocastPrivateUse1)
 
   for key in (
       torch._C.DispatchKey.XLA,
@@ -698,6 +704,9 @@ try:
     torch.ops.higher_order.associative_scan.py_impl(key)(
         _handle_associative_scan_impl
     )
+  torch.ops.higher_order.associative_scan.fallthrough(
+      torch.DispatchKey.AutocastPrivateUse1
+  )
 
   _install_associative_scan_patch()
 except (AttributeError, RuntimeError):
