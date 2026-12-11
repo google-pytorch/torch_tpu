@@ -192,11 +192,14 @@ class Traversal {
   //   return %1
   std::string ReadableString(MaterializationReason reason) const;
 
-  // Builds the MLIR module for the Traversal.
+  // Builds the MLIR module for the Traversal, annotating output layouts.
+  // If non-empty, `argument_layouts` must match `arguments().size()`, and
+  // non-empty entries annotate `mhlo.layout_mode` on `@main` arguments.
   absl::StatusOr<mlir::OwningOpRef<mlir::ModuleOp>> BuildMlirModule(
       mlir::MLIRContext& mlir_context, bool use_stablehlo_bounds = false,
       absl::Span<const int64_t> donated_inputs = {},
-      std::optional<std::string_view> module_name = std::nullopt) const;
+      std::optional<std::string_view> module_name = std::nullopt,
+      absl::Span<const CustomLayout> argument_layouts = {}) const;
 
   // Compiles the Traversal into a CompiledKernel. For static graphs, this will
   // be a single executable future. For bounded dynamic graphs, this will

@@ -26,6 +26,7 @@
 #include <vector>
 
 #include "absl/status/status.h"
+#include "absl/status/status_matchers.h"
 #include "absl/status/statusor.h"
 #include "absl/types/span.h"
 #include "csrc/common/cache_key.h"
@@ -67,6 +68,10 @@
 
 namespace torch_tpu {
 namespace {
+
+using absl_testing::IsOk;
+using absl_testing::StatusIs;
+using testing::HasSubstr;
 
 // A dummy MLIR op builder for testing purposes.
 absl::StatusOr<DynamicMlirOpResults> DummyBuilder(
@@ -363,6 +368,103 @@ TEST_F(TraversalTest, CompileAnnotatesArgumentLayoutsWithTilingAndCaching) {
                       /*donated_inputs=*/{});
   EXPECT_NE(key_untiled, key_tiled8);
   EXPECT_NE(key_tiled8, key_tiled16);
+}
+
+TEST_F(TraversalTest, BuildMlirModuleAnnotatesArgumentAndOutputLayouts) {
+  const Shape shape_2d(Dimensions{128, 64}, mlir::ElementType::F32);
+  TT_ASSERT_OK_AND_ASSIGN(const DeviceBufferRef ref_a,
+                          DeviceBufferList::CreatePlaceholder(
+                              shape_2d.dimensions(), shape_2d.dtype()));
+  TT_ASSERT_OK_AND_ASSIGN(
+      const std::vector<DeviceBufferRef> refs_b,
+      DeviceBufferList::CreateDeferred(OpName::kNeg, NegBuilder, {ref_a},
+                                       OpParamCacheKeys::Empty(), {shape_2d}));
+  const CustomLayout arg_layout{.minor_to_major = {0, 1}, .tiles = {{8}}};
+  const CustomLayout output_layout{.minor_to_major = {1, 0}, .tiles = {{16}}};
+  refs_b[0].set_layout(output_layout);
+  TT_ASSERT_OK_AND_ASSIGN(const std::unique_ptr<Traversal> tr,
+                          Traversal::Create({refs_b[0]}));
+
+  const std::unique_ptr<mlir::MLIRContext> mlir_context = MakeMlirContext();
+  TT_ASSERT_OK_AND_ASSIGN(
+      const mlir::OwningOpRef<mlir::ModuleOp> module,
+      tr->BuildMlirModule(*mlir_context, /*use_stablehlo_bounds=*/false,
+                          /*donated_inputs=*/{}, /*module_name=*/std::nullopt,
+                          /*argument_layouts=*/{arg_layout}));
+  EXPECT_THAT(
+      DebugString(module.get(), DebugStringOptions::kDisableDebugInfo),
+      HasSubstr("func.func @main(%arg0: tensor<128x64xf32> {mhlo.layout_mode = "
+                "\"{0,1:T(8)}\"}) -> (tensor<128x64xf32> {mhlo.layout_mode = "
+                "\"{1,0:T(16)}\"})"));
+
+  TT_ASSERT_OK_AND_ASSIGN(
+      const mlir::OwningOpRef<mlir::ModuleOp> default_arg_module,
+      tr->BuildMlirModule(*mlir_context));
+  EXPECT_THAT(
+      DebugString(default_arg_module.get(),
+                  DebugStringOptions::kDisableDebugInfo),
+      HasSubstr("func.func @main(%arg0: tensor<128x64xf32>) -> "
+                "(tensor<128x64xf32> {mhlo.layout_mode = \"{1,0:T(16)}\"})"));
+
+  EXPECT_THAT(
+      tr->BuildMlirModule(*mlir_context, /*use_stablehlo_bounds=*/false,
+                          /*donated_inputs=*/{}, /*module_name=*/std::nullopt,
+                          /*argument_layouts=*/{arg_layout, arg_layout}),
+      StatusIs(error::kInvalidArgument,
+               HasSubstr("expected the size of argument layouts to be equal "
+                         "to 1 (number of arguments), got 2")));
+}
+
+TEST_F(TraversalTest,
+       BuildMlirModuleMapsArgumentLayoutsPastBoundedDynamicDims) {
+  const Shape dyn_shape(Dimensions{64, 64}, mlir::ElementType::F32);
+  const Shape static_shape(Dimensions{128, 64}, mlir::ElementType::F32);
+  TT_ASSERT_OK_AND_ASSIGN(const DeviceBufferRef dyn_arg,
+                          DeviceBufferList::CreatePlaceholder(
+                              dyn_shape.dimensions(), dyn_shape.dtype()));
+  ASSERT_THAT(dyn_arg.MarkDynamic(/*dimension=*/0, /*lower_bound=*/2,
+                                  /*upper_bound=*/128),
+              IsOk());
+  TT_ASSERT_OK_AND_ASSIGN(const DeviceBufferRef static_arg,
+                          DeviceBufferList::CreatePlaceholder(
+                              static_shape.dimensions(), static_shape.dtype()));
+  MlirOpBuilder second_neg_builder = [](mlir::MlirBuilder& builder,
+                                        absl::Span<mlir::MlirOp> inputs)
+      -> absl::StatusOr<DynamicMlirOpResults> {
+    return DynamicMlirOpResults{
+        builder.create<mlir::stablehlo::NegOp>(inputs[1].getValue())};
+  };
+  TT_ASSERT_OK_AND_ASSIGN(
+      const std::vector<DeviceBufferRef> refs_out,
+      DeviceBufferList::CreateDeferred(
+          OpName::kNeg, std::move(second_neg_builder), {dyn_arg, static_arg},
+          OpParamCacheKeys::Empty(), {static_shape}));
+  TT_ASSERT_OK_AND_ASSIGN(const std::unique_ptr<Traversal> tr,
+                          Traversal::Create({refs_out[0]}));
+  ASSERT_THAT(tr->ValidateAndReorderArguments({dyn_arg, static_arg}), IsOk());
+
+  const CustomLayout arg_layout{.minor_to_major = {0, 1}, .tiles = {{8}}};
+  const std::unique_ptr<mlir::MLIRContext> mlir_context = MakeMlirContext();
+  TT_ASSERT_OK_AND_ASSIGN(
+      const mlir::OwningOpRef<mlir::ModuleOp> padded_module,
+      tr->BuildMlirModule(*mlir_context, /*use_stablehlo_bounds=*/false,
+                          /*donated_inputs=*/{}, /*module_name=*/std::nullopt,
+                          /*argument_layouts=*/{CustomLayout{}, arg_layout}));
+  EXPECT_THAT(
+      DebugString(padded_module.get(), DebugStringOptions::kDisableDebugInfo),
+      HasSubstr(
+          "func.func @main(%arg0: tensor<128x64xf32>, %arg1: tensor<i32>, "
+          "%arg2: tensor<128x64xf32> {mhlo.layout_mode = \"{0,1:T(8)}\"})"));
+
+  TT_ASSERT_OK_AND_ASSIGN(
+      const mlir::OwningOpRef<mlir::ModuleOp> bounded_module,
+      tr->BuildMlirModule(*mlir_context, /*use_stablehlo_bounds=*/true,
+                          /*donated_inputs=*/{}, /*module_name=*/std::nullopt,
+                          /*argument_layouts=*/{CustomLayout{}, arg_layout}));
+  EXPECT_THAT(
+      DebugString(bounded_module.get(), DebugStringOptions::kDisableDebugInfo),
+      HasSubstr(
+          "%arg1: tensor<128x64xf32> {mhlo.layout_mode = \"{0,1:T(8)}\"}"));
 }
 
 TEST_F(TraversalTest, ValidateAndReorderArgumentsErrorCases) {
