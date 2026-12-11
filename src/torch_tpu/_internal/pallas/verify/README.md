@@ -170,10 +170,10 @@ even without OR-Tools).
     in CPU interpret mode when model checking proves that their waits can
     complete: they have no waits, or their synchronization is fully modeled and
     CP-SAT finds a schedule that completes every wait.
-*   `pl.pallas_call` and `pl.kernel` read `pltpu.force_tpu_interpret_mode` when
-    they are built, so kernels built before `verify` runs (for example at module
-    level) cannot run in CPU interpret mode and are reported as
-    `verification_incomplete`.
+*   On older JAX releases, `pl.pallas_call` and `pl.kernel` read
+    `pltpu.force_tpu_interpret_mode` when they are built, so kernels built
+    before `verify` runs (for example at module level) cannot run in CPU
+    interpret mode and are reported as `verification_incomplete`.
 *   VMEM and SMEM capacity are not checked.
 *   Every bounded or skipped check is reported as `verification_incomplete`.
 

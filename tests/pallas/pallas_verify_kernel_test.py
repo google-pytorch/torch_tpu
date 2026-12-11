@@ -60,6 +60,27 @@ _SEMAPHORE_WAIT_DECREMENT_IS_STATIC = (
 HBM_SPEC = pl.BlockSpec(memory_space=pltpu.MemorySpace.HBM)
 
 
+@functools.cache
+def _pallas_call_reads_interpret_at_call_time() -> bool:
+  """Returns whether pre-built `pl.pallas_call` honors call-time interpret."""
+  spec = jax.ShapeDtypeStruct((8, 128), jnp.float32)
+  fn = pl.pallas_call(
+      lambda x_ref, o_ref: o_ref.__setitem__(Ellipsis, x_ref[...]),
+      out_shape=spec,
+  )
+  try:
+    with (
+        jax.default_device(jax.devices("cpu")[0]),
+        pltpu.force_tpu_interpret_mode(),
+    ):
+      jax.jit(fn).lower(spec)
+    return True
+  except ValueError as exc:
+    if interpret_verifier.fx_verifier.is_prebuilt_kernel_error(str(exc)):
+      return False
+    raise
+
+
 def _make_mock_tpu_mesh(num_devices: int, axis_name: str = "rank"):
   devs = np.array(
       [_mock_device._PallasDevice(id=i) for i in range(num_devices)]
@@ -5840,7 +5861,7 @@ class KernelVerifierTest(seed_test_utils.RepeatableTest):
     )
     self.assertTrue(revisit_any_rep.passed, msg=revisit_any_rep.summary())
 
-  def test_preconstructed_pallas_call_is_reported_instead_of_interpreted(self):
+  def test_preconstructed_pallas_call_in_interpret_mode(self):
     shape = (8, 128)
     spec = jax.ShapeDtypeStruct(shape, jnp.float32)
 
@@ -5859,18 +5880,37 @@ class KernelVerifierTest(seed_test_utils.RepeatableTest):
           ),
       )
 
-    # `pl.pallas_call` reads `pltpu.force_tpu_interpret_mode` when it is built,
-    # so a kernel built before verification cannot run in CPU TPU interpret.
     rep = verifier.verify(build_call(), (spec,))
-    self.assertNotIn(verifier.Phase.INTERPRET, rep.checked_phases)
-    skips = [
-        f
-        for f in rep.findings_by_category(Category.VERIFICATION_INCOMPLETE)
-        if f.phase is verifier.Phase.INTERPRET
-    ]
-    self.assertLen(skips, 1, msg=rep.summary())
-    self.assertIs(skips[0].severity, verifier.Severity.INFO)
-    self.assertIn("built outside the verified function", skips[0].message)
+    if _pallas_call_reads_interpret_at_call_time():
+      # JAX reads `pltpu.force_tpu_interpret_mode` at call time, so a kernel
+      # built before verification runs and reads uninitialized VMEM.
+      self.assertFalse(rep.passed, msg=rep.summary())
+      self.assertIn(verifier.Phase.INTERPRET, rep.checked_phases)
+      self.assertNotEmpty(
+          rep.findings_by_category(Category.NAN_OR_UNINIT_READ),
+          msg=rep.summary(),
+      )
+      skip_finding = interpret_verifier.classify_interpret_exception(
+          ValueError("Only interpret mode is supported on CPU backend."),
+          "prebuilt_op",
+          "dma=on_wait, seed=0",
+      )
+      self.assertEqual(skip_finding.category, Category.VERIFICATION_INCOMPLETE)
+      self.assertIs(skip_finding.severity, verifier.Severity.INFO)
+      self.assertIn("built outside the verified function", skip_finding.message)
+    else:
+      # Older JAX releases read `pltpu.force_tpu_interpret_mode` when
+      # `pl.pallas_call` is built, so a kernel built before verification cannot
+      # run in CPU TPU interpret.
+      self.assertNotIn(verifier.Phase.INTERPRET, rep.checked_phases)
+      skips = [
+          f
+          for f in rep.findings_by_category(Category.VERIFICATION_INCOMPLETE)
+          if f.phase is verifier.Phase.INTERPRET
+      ]
+      self.assertLen(skips, 1, msg=rep.summary())
+      self.assertIs(skips[0].severity, verifier.Severity.INFO)
+      self.assertIn("built outside the verified function", skips[0].message)
 
     # Built inside the verified function, it runs and reads uninitialized VMEM.
     inside_rep = verifier.verify(lambda x: build_call()(x), (spec,))

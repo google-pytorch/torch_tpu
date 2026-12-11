@@ -120,8 +120,8 @@ PREBUILT_KERNEL_SKIP_REASON = (
     " pltpu.force_tpu_interpret_mode applies"
 )
 # Lowercase error that Pallas raises for kernels without interpret mode on CPU.
-# `pl.pallas_call` and `pl.kernel` read `pltpu.force_tpu_interpret_mode` when
-# they are built, not when they are called.
+# Older JAX releases read `pltpu.force_tpu_interpret_mode` when `pl.pallas_call`
+# or `pl.kernel` is built rather than when it is called.
 _PREBUILT_KERNEL_ERROR = "only interpret mode is supported on cpu backend"
 
 
