@@ -3916,7 +3916,15 @@ class TestOps(op_testing.OpInfoTestBase):
     self.do_test_op("nn.functional.elu")
 
   def test_nn_functional_gelu(self):
-    self.do_test_op("nn.functional.gelu")
+    self.do_test_op(
+        "nn.functional.gelu",
+        # TODO(b/584809741): Eager CUDA rejects integral and complex dtypes
+        # (TorchTPU matches eager); compiled CUDA/Inductor widens via
+        # decomposition (see b/589910660).
+        exclude_dtypes=_if_tpu_vs_gpu_compiled(
+            INTEGRAL_DTYPES + COMPLEX_DTYPES, ()
+        ),
+    )
 
   def test_nn_functional_glu(self):
     self.do_test_op(
