@@ -61,31 +61,6 @@ _SEMAPHORE_WAIT_DECREMENT_IS_STATIC = (
 HBM_SPEC = pl.BlockSpec(memory_space=pltpu.MemorySpace.HBM)
 
 
-@functools.cache
-def _interpret_mode_is_read_at_call_time() -> bool:
-  """Returns whether a kernel built earlier runs in CPU TPU interpret mode.
-
-  Newer JAX reads `pltpu.force_tpu_interpret_mode` when a kernel is called.
-  Older JAX reads it when `pl.pallas_call` is built, so a kernel built outside
-  that context cannot run on CPU.
-  """
-  x = jnp.zeros((8, 128), jnp.float32)
-  prebuilt = pl.pallas_call(
-      lambda x_ref, o_ref: o_ref.__setitem__(Ellipsis, x_ref[...]),
-      out_shape=jax.ShapeDtypeStruct(x.shape, x.dtype),
-  )
-  with pltpu.force_tpu_interpret_mode(pltpu.InterpretParams()):
-    try:
-      prebuilt(x)
-    # JAX does not document which exception type reports this, so match the
-    # message as the verifier does and re-raise anything else.
-    except Exception as e:  # pylint: disable=broad-exception-caught
-      if fx_verifier.is_prebuilt_kernel_error(str(e)):
-        return False
-      raise
-  return True
-
-
 def _make_mock_tpu_mesh(num_devices: int, axis_name: str = "rank"):
   devs = np.array(
       [_mock_device._PallasDevice(id=i) for i in range(num_devices)]
@@ -108,6 +83,30 @@ def _shard_mapped(per_shard, mesh, axis_spec=P("rank")):
       out_specs=axis_spec,
       check_vma=False,
   )
+
+
+@functools.cache
+def _pallas_delays_interpret_lookup() -> bool:
+  """Whether `pl.pallas_call` reads `force_tpu_interpret_mode` at call time."""
+  preconstructed = pl.pallas_call(
+      lambda x_ref, o_ref: o_ref.__setitem__(Ellipsis, x_ref[...]),
+      out_shape=jax.ShapeDtypeStruct((8, 128), jnp.float32),
+  )
+  with (
+      jax.default_device(jax.devices("cpu")[0]),
+      pltpu.force_tpu_interpret_mode(pltpu.InterpretParams()),
+  ):
+    try:
+      preconstructed(jnp.zeros((8, 128), jnp.float32)).block_until_ready()
+    # JAX does not document which exception type reports this, so match the
+    # message as the verifier does and re-raise anything else.
+    except Exception as exc:  # pylint: disable=broad-exception-caught
+      if fx_verifier.is_prebuilt_kernel_error(str(exc)):
+        return False
+      raise
+    finally:
+      pltpu.reset_tpu_interpret_mode_state()
+  return True
 
 
 def _distributed_op(name, fn, mesh):
@@ -5884,38 +5883,48 @@ class KernelVerifierTest(seed_test_utils.RepeatableTest):
         ),
     )
 
+  def _assert_prebuilt_interpret_skip(
+      self, report: verifier.VerificationReport
+  ) -> None:
+    self.assertNotIn(verifier.Phase.INTERPRET, report.checked_phases)
+    skips = [
+        f
+        for f in report.findings_by_category(Category.VERIFICATION_INCOMPLETE)
+        if f.phase is verifier.Phase.INTERPRET
+    ]
+    self.assertLen(skips, 1, msg=report.summary())
+    self.assertIs(skips[0].severity, verifier.Severity.INFO)
+    self.assertIn("built outside the verified function", skips[0].message)
+
   def test_preconstructed_pallas_call_is_interpreted(self):
-    if not _interpret_mode_is_read_at_call_time():
+    if not _pallas_delays_interpret_lookup():
       self.skipTest("this JAX release reads interpret mode at build time")
     spec = jax.ShapeDtypeStruct((8, 128), jnp.float32)
-    # A kernel built before verification runs and reads uninitialized VMEM.
     rep = verifier.verify(self._build_uninit_vmem_read_call(), (spec,))
     self.assertFalse(rep.passed, msg=rep.summary())
     self.assertIn(verifier.Phase.INTERPRET, rep.checked_phases)
+    self.assertEmpty(
+        [
+            f
+            for f in rep.findings_by_category(Category.VERIFICATION_INCOMPLETE)
+            if f.phase is verifier.Phase.INTERPRET
+        ],
+        msg=rep.summary(),
+    )
     self.assertNotEmpty(
         rep.findings_by_category(Category.NAN_OR_UNINIT_READ),
         msg=rep.summary(),
     )
 
   def test_preconstructed_pallas_call_is_reported_instead_of_interpreted(self):
-    if _interpret_mode_is_read_at_call_time():
+    if _pallas_delays_interpret_lookup():
       self.skipTest("this JAX release reads interpret mode at call time")
     spec = jax.ShapeDtypeStruct((8, 128), jnp.float32)
-    # A kernel built before verification cannot run in CPU TPU interpret.
     rep = verifier.verify(self._build_uninit_vmem_read_call(), (spec,))
-    self.assertNotIn(verifier.Phase.INTERPRET, rep.checked_phases)
-    skips = [
-        f
-        for f in rep.findings_by_category(Category.VERIFICATION_INCOMPLETE)
-        if f.phase is verifier.Phase.INTERPRET
-    ]
-    self.assertLen(skips, 1, msg=rep.summary())
-    self.assertIs(skips[0].severity, verifier.Severity.INFO)
-    self.assertIn("built outside the verified function", skips[0].message)
+    self._assert_prebuilt_interpret_skip(rep)
 
   def test_pallas_call_built_inside_verified_function_is_interpreted(self):
     spec = jax.ShapeDtypeStruct((8, 128), jnp.float32)
-    # Built inside the verified function, it runs and reads uninitialized VMEM.
     inside_rep = verifier.verify(
         lambda x: self._build_uninit_vmem_read_call()(x), (spec,)
     )
@@ -5925,6 +5934,23 @@ class KernelVerifierTest(seed_test_utils.RepeatableTest):
         inside_rep.findings_by_category(Category.NAN_OR_UNINIT_READ),
         msg=inside_rep.summary(),
     )
+
+  def test_prebuilt_kernel_error_is_downgraded_to_incomplete(self):
+    # Newer JAX no longer raises this error, so raise it at run time from
+    # `jax.pure_callback` (keeping tracing, model checking, and lowering clean)
+    # to keep the `VERIFICATION_INCOMPLETE` downgrade covered on every JAX.
+    spec = jax.ShapeDtypeStruct((8, 128), jnp.float32)
+
+    def raise_prebuilt(x):
+      del x
+      raise ValueError("Only interpret mode is supported on CPU backend.")
+
+    def legacy_prebuilt_fn(x: jax.Array) -> jax.Array:
+      return jax.pure_callback(raise_prebuilt, spec, x)
+
+    legacy_rep = verifier.verify(legacy_prebuilt_fn, (spec,))
+    self.assertTrue(legacy_rep.passed, msg=legacy_rep.summary())
+    self._assert_prebuilt_interpret_skip(legacy_rep)
 
   def test_runtime_semaphore_nonzero_exit_detected_in_interpret(self):
     def leaky_sem_fn(x: jax.Array) -> jax.Array:
