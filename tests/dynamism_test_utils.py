@@ -638,6 +638,9 @@ DYNAMISM_DENY_LISTS: DenyList = {
         "index_fill": ALL_MODES,
         # XLA customCall "Cholesky" does not support bounded dynamic shapes.
         "linalg.cholesky_ex": {COMPILE},
+        # XLA's Eigh custom call does not support bounded dynamic shapes.
+        "linalg.eigh": {EAGER, COMPILE},
+        "linalg.eigvalsh": ALL_MODES,
         # SliceOp::build fails return type inference on bounded hidden slices.
         # Aborts the test process.
         "lstm.input": ALL_MODES,

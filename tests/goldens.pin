@@ -14,16 +14,16 @@
       "sha256": "1586c033abb97bb4ebcc0cb6bbc002a1c5731343146c41100e03959adc74c8ae"
     },
     "ops_test_gpu_golden3.gz": {
-      "gcs_path": "ops_test/20261204_193109/ops_test_gpu_golden3.gz",
-      "sha256": "46e60b8284e99bd588efdda087d93ca8c94a742c2504925013119afeb8673b25"
+      "gcs_path": "ops_test/20261210_004236/ops_test_gpu_golden3.gz",
+      "sha256": "08c3d6b16dcd8c58fcba5ddeffc14cb40fb73a5da4a26f1afd8dbef4be20e6e1"
     },
     "ops_test_gpu_golden4.gz": {
       "gcs_path": "ops_test/20261204_193109/ops_test_gpu_golden4.gz",
       "sha256": "2294b4149dba456ae2734b506d6a4c0010e7b34c48b1df606aac78900ab9712e"
     },
     "ops_test_gpu_golden5.gz": {
-      "gcs_path": "ops_test/20261204_193109/ops_test_gpu_golden5.gz",
-      "sha256": "97219956622713a837587ed1221c2f3adfedffa690af5b5799f10516d629d18b"
+      "gcs_path": "ops_test/20261210_004236/ops_test_gpu_golden5.gz",
+      "sha256": "6a32e35defda4cdc5d8328c4ee34596e02f04566315713e6d43ce5c91a7f3290"
     },
     "ops_test_gpu_golden_compiled0.gz": {
       "gcs_path": "ops_test/20261204_193109/ops_test_gpu_golden_compiled0.gz",
@@ -38,16 +38,16 @@
       "sha256": "e2490069b0beed87075f8180a84671069ce1bccf6f6d8630589a5997d0a803b7"
     },
     "ops_test_gpu_golden_compiled3.gz": {
-      "gcs_path": "ops_test/20261204_193109/ops_test_gpu_golden_compiled3.gz",
-      "sha256": "a03539574ba5dfdbcd315f011a9f4531df181f84d3581c14e98fea31020bf302"
+      "gcs_path": "ops_test/20261210_004236/ops_test_gpu_golden_compiled3.gz",
+      "sha256": "75e526c5ea08110993c9cae09b5073e96f1cd8972c8289ff83d1accfb2c6c0f2"
     },
     "ops_test_gpu_golden_compiled4.gz": {
       "gcs_path": "ops_test/20261204_193109/ops_test_gpu_golden_compiled4.gz",
       "sha256": "2ee3cda9c5b75625ff85c9fd1b14361ab290a600386fd178da632626e60ca80a"
     },
     "ops_test_gpu_golden_compiled5.gz": {
-      "gcs_path": "ops_test/20261204_193109/ops_test_gpu_golden_compiled5.gz",
-      "sha256": "0e4317e67007022cdd0aa7d120e8f93b50e34ac08d2aca71e3301dbd5bf9635c"
+      "gcs_path": "ops_test/20261210_004236/ops_test_gpu_golden_compiled5.gz",
+      "sha256": "24e47609dfbfc4d4b3a462cd72b6b253e26415eb5e90d9b5809893f4cde1a590"
     },
     "ops_test_gpu_golden_compiled_hopper0.gz": {
       "gcs_path": "ops_test/20261204_193109/ops_test_gpu_golden_compiled_hopper0.gz",

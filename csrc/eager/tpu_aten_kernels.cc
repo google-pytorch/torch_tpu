@@ -155,6 +155,7 @@
 #include "csrc/ops/lerp/lerp_aten_kernels.h"
 #include "csrc/ops/linalg/cholesky/linalg_cholesky_kernels.h"
 #include "csrc/ops/linalg/cross/linalg_cross_kernels.h"
+#include "csrc/ops/linalg/eigh/linalg_eigh_kernels.h"
 #include "csrc/ops/linalg/linalg_kernels.h"
 #include "csrc/ops/linalg/linalg_svd_kernels.h"
 #include "csrc/ops/linalg/lu/linalg_lu_kernels.h"
@@ -838,6 +839,7 @@ TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
   ImplStable<OpName::kLgammaOut>(m, AtenLgammaOut);
   ImplStable<OpName::kLinalgCholeskyExL>(m, AtenLinalgCholeskyExL);
   ImplStable<OpName::kLinalgCrossOut>(m, AtenLinalgCrossOut);
+  ImplStable<OpName::kLinalgEighEigenvalues>(m, AtenLinalgEighEigenvalues);
   ImplStable<OpName::kLinalgInvExInverse>(m, AtenLinalgInvExInverse);
   ImplStable<OpName::kLinalgLuFactorExOut>(m, AtenLinalgLuFactorExOut);
   ImplStable<OpName::kLinalgLuOut>(m, AtenLinalgLuOut);
@@ -908,11 +910,11 @@ TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
   ImplStable<OpName::kMaxPool3dWithIndicesBackwardGradInput>(
       m, AtenMaxPool3dWithIndicesBackwardGradInput);
   ImplStable<OpName::kMaxPool3dWithIndicesOut>(m, AtenMaxPool3dWithIndicesOut);
+  ImplStable<OpName::kMaxUnaryOut>(m, AtenMaxUnaryOut);
   ImplStable<OpName::kMaxUnpool2d>(m, AtenMaxUnpool2d);
   ImplStable<OpName::kMaxUnpool2dOut>(m, AtenMaxUnpool2dOut);
   ImplStable<OpName::kMaxUnpool3d>(m, AtenMaxUnpool3d);
   ImplStable<OpName::kMaxUnpool3dOut>(m, AtenMaxUnpool3dOut);
-  ImplStable<OpName::kMaxUnaryOut>(m, AtenMaxUnaryOut);
   ImplStable<OpName::kMaximumOut>(m, AtenMaximumOut);
   ImplStable<OpName::kMeanOut>(m, AtenMeanOut);
   ImplStable<OpName::kMin>(m, AtenMin);
