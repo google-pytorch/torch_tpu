@@ -368,7 +368,15 @@ class FP4Test(seed_test_utils.RepeatableTest):
     scale_a = torch.tensor([1.5], dtype=torch.float32, device=device)
     scale_b = torch.tensor([2.0], dtype=torch.float32, device=device)
 
-    # _scaled_mm.out producing float4_e2m1fn_x2 and growing a non-empty out=
+    # _scaled_mm and _scaled_mm.out producing float4_e2m1fn_x2
+    out_fp4_default = torch._scaled_mm(a, b, scale_a, scale_b)
+    self.assertEqual(out_fp4_default.shape, torch.Size([m, n // 2]))
+    self.assertEqual(out_fp4_default.dtype, torch.float4_e2m1fn_x2)
+    out_fp4_explicit = torch._scaled_mm(
+        a, b, scale_a, scale_b, out_dtype=torch.float4_e2m1fn_x2
+    )
+    self.assertEqual(out_fp4_explicit.shape, torch.Size([m, n // 2]))
+    self.assertEqual(out_fp4_explicit.dtype, torch.float4_e2m1fn_x2)
     out_fp4 = torch.empty((4, 4), dtype=torch.float4_e2m1fn_x2, device=device)
     torch.ops.aten._scaled_mm.out(
         a,
