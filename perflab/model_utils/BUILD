@@ -77,6 +77,27 @@ torch_tpu_py_library(
     srcs = ["__init__.py"],
 )
 
+# A vanilla PyTorch Muse Glimmer 30B, which unlike :torchtitan_muse_glimmer
+# runs on GPUs and in OSS.
+torch_tpu_py_library(
+    name = "muse_glimmer",
+    srcs = ["muse_glimmer.py"],
+    deps = ["//shims/torch:pytorch"],
+)
+
+torch_tpu_py_test(
+    name = "muse_glimmer_test",
+    srcs = ["muse_glimmer_test.py"],
+    deps = [
+        ":muse_glimmer",
+        "//shims/absl_py/testing:absltest",
+        "//shims/torch:pytorch",
+        "//src/torch_tpu",
+        "//src/torch_tpu/_internal/utils:test_utils",
+        "//tests:seed_test_utils",
+    ],
+)
+
 torch_tpu_py_test(
     name = "ragged_moe_test",
     srcs = ["ragged_moe_test.py"],
