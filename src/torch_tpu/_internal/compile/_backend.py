@@ -30,7 +30,7 @@ The `torch.compile()` function has the following relevant arguments:
     Disables the compilation. No ops for us.
 """
 
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence, Set as AbstractSet
 import concurrent.futures
 import contextlib
 import dataclasses
@@ -60,6 +60,7 @@ import torch._functorch.config as functorch_config
 import torch.compiler.config as compiler_config
 from torch.utils import _python_dispatch
 from torch.utils import _pytree
+from torch_tpu._internal import errors as tt_errors
 from torch_tpu._internal import execution_mode
 from torch_tpu._internal.compile import compiler
 from torch_tpu._internal.compile import split_compiler
@@ -759,6 +760,333 @@ class AsyncCompilationSubmitted(Exception):
         resolve_fn()
 
 
+def _unwrap_tensor_leaves(value: Any) -> Sequence[torch.Tensor]:
+  """Extracts all `torch.Tensor` leaves from `value`, unwrapping FX nodes."""
+  tensors: list[torch.Tensor] = []
+  for leaf in _pytree.tree_leaves(value):
+    unwrapped = (
+        leaf.meta.get("example_value")
+        if isinstance(leaf, torch.fx.Node)
+        else leaf
+    )
+    for inner in _pytree.tree_leaves(unwrapped):
+      if isinstance(inner, torch.Tensor):
+        tensors.append(inner)
+  return tensors
+
+
+def _resolve_submodule(
+    gm: torch.fx.GraphModule, target: Any
+) -> torch.fx.GraphModule | None:
+  """Resolves a dotted submodule name on `gm` to a child GraphModule.
+
+  Returns:
+    The child `GraphModule`, or `None` if `target` is not a string, is not
+    found on `gm`, or does not resolve to a `GraphModule`.
+  """
+  if not isinstance(target, str):
+    return None
+  try:
+    sub = gm.get_submodule(target)
+  except AttributeError:
+    return None
+  return sub if isinstance(sub, torch.fx.GraphModule) else None
+
+
+def _invoke_subgraph_key(
+    sub_gm: torch.fx.GraphModule, node: torch.fx.Node
+) -> Any:
+  """Returns a reuse-matching key for an `invoke_subgraph` FX node."""
+  if node.args[1]:
+    return node.args[1]
+  body_arg = node.args[0]
+  if isinstance(body_arg, torch.fx.Node) and body_arg.op == "get_attr":
+    child_gm = _resolve_submodule(sub_gm, body_arg.target)
+    if child_gm is not None:
+      return id(child_gm)
+    return (id(sub_gm), body_arg.target)
+  return (id(sub_gm), body_arg)
+
+
+_GradEdge: TypeAlias = tuple[Any, int]
+
+
+def _walk_autograd_graph(
+    roots: Sequence[torch.Tensor],
+    *,
+    stop_edges: AbstractSet[_GradEdge] = frozenset(),
+    stop_tensor_ids: AbstractSet[int] = frozenset(),
+    bridge: Mapping[int, Sequence[torch.Tensor]] | None = None,
+) -> tuple[AbstractSet[_GradEdge], AbstractSet[int]]:
+  """Walks FakeTensor `(grad_fn, output_nr)` edges, optionally bridging leaves.
+
+  Args:
+    roots: Starting tensors whose autograd graphs to traverse.
+    stop_edges: `(grad_fn, output_nr)` edges to record without expanding past.
+    stop_tensor_ids: Leaf tensor IDs to record without crossing `bridge`.
+    bridge: Optional map from stamped leaf tensor `id` to upstream operand
+      tensors; `None` disables bridging across stamped outputs.
+
+  Returns:
+    `(visited_edges, visited_tensor_ids)` reachable from `roots`.
+  """
+  visited_edges: set[_GradEdge] = set()
+  expanded_fns: set[Any] = set()
+  visited_tensor_ids: set[int] = set()
+  tensor_stack = list(roots)
+  edge_stack: list[_GradEdge] = []
+  while tensor_stack or edge_stack:
+    while tensor_stack:
+      tensor = tensor_stack.pop()
+      tensor_id = id(tensor)
+      if tensor_id in visited_tensor_ids:
+        continue
+      visited_tensor_ids.add(tensor_id)
+      if bridge is not None and tensor_id not in stop_tensor_ids:
+        bridged = bridge.get(tensor_id)
+        if bridged:
+          tensor_stack.extend(bridged)
+      if tensor.grad_fn is not None:
+        edge_stack.append((tensor.grad_fn, tensor.output_nr))
+    if not edge_stack:
+      break
+    edge = edge_stack.pop()
+    if edge in visited_edges:
+      continue
+    visited_edges.add(edge)
+    if edge in stop_edges:
+      continue
+    fn = edge[0]
+    if fn in expanded_fns:
+      continue
+    expanded_fns.add(fn)
+    var = getattr(fn, "variable", None)
+    if isinstance(var, torch.Tensor):
+      tensor_stack.append(var)
+    for next_fn, input_nr in getattr(fn, "next_functions", ()):
+      if next_fn is not None:
+        edge_stack.append((next_fn, input_nr))
+  return visited_edges, visited_tensor_ids
+
+
+def _differentiable_operand_indices(
+    first_node: torch.fx.Node,
+    first_out: torch.Tensor,
+    bridge: Mapping[int, Sequence[torch.Tensor]],
+) -> AbstractSet[int]:
+  """Returns operand indices reaching `first_out` via autograd."""
+  operand_tensors = [_unwrap_tensor_leaves(op) for op in first_node.args[2:]]
+  stop_edges: set[_GradEdge] = set()
+  stop_tensor_ids: set[int] = set()
+  for tensors in operand_tensors:
+    for tensor in tensors:
+      stop_tensor_ids.add(id(tensor))
+      if tensor.grad_fn is not None:
+        stop_edges.add((tensor.grad_fn, tensor.output_nr))
+  visited_edges, visited_tensor_ids = _walk_autograd_graph(
+      [first_out],
+      stop_edges=stop_edges,
+      stop_tensor_ids=stop_tensor_ids,
+      bridge=bridge,
+  )
+  reached: set[int] = set()
+  for idx, tensors in enumerate(operand_tensors):
+    for tensor in tensors:
+      if (
+          tensor.grad_fn is not None
+          and (tensor.grad_fn, tensor.output_nr) in visited_edges
+      ) or (tensor.grad_fn is None and id(tensor) in visited_tensor_ids):
+        reached.add(idx)
+  return reached
+
+
+def _collect_invoke_subgraph_outputs(
+    graph_modules: Sequence[torch.fx.GraphModule],
+) -> tuple[
+    Mapping[tuple[Any, int], tuple[torch.fx.Node, torch.Tensor]],
+    Sequence[tuple[torch.fx.Node, Any, int, torch.Tensor]],
+]:
+  """Splits `invoke_subgraph` outputs into traced (`grad_fn`) and stamped."""
+  traced_outputs: dict[tuple[Any, int], tuple[torch.fx.Node, torch.Tensor]] = {}
+  stamped_outputs: list[tuple[torch.fx.Node, Any, int, torch.Tensor]] = []
+  # Dynamo >= 2.12 stamps out reused invoke_subgraph outputs as grad_fn=None
+  # leaves while the first trace keeps grad_fn, dropping upstream gradients.
+  for sub_gm in graph_modules:
+    for node in sub_gm.graph.find_nodes(
+        op="call_function", target=torch.ops.higher_order.invoke_subgraph
+    ):
+      if len(node.args) < 2:
+        continue
+      key = _invoke_subgraph_key(sub_gm, node)
+      input_ids = {id(t) for t in _unwrap_tensor_leaves(node.args[2:])}
+      example_value = node.meta.get("example_value")
+      raw_outputs = (
+          example_value
+          if isinstance(example_value, (tuple, list))
+          else _pytree.tree_leaves(example_value)
+      )
+      for out_idx, out in enumerate(raw_outputs):
+        if (
+            isinstance(out, torch.Tensor)
+            and out.requires_grad
+            and id(out) not in input_ids
+        ):
+          if out.grad_fn is None:
+            stamped_outputs.append((node, key, out_idx, out))
+          else:
+            traced_outputs.setdefault((key, out_idx), (node, out))
+  return traced_outputs, stamped_outputs
+
+
+def _select_stamped_operands(
+    operands: Sequence[Any],
+    first_operands: Sequence[Any],
+    used_indices: AbstractSet[int],
+) -> Sequence[torch.Tensor]:
+  """Returns tensor leaves from `operands` that can feed a stamped output."""
+  if len(operands) != len(first_operands):
+    return _unwrap_tensor_leaves(operands)
+  selected: list[Any] = []
+  for idx, (operand, first_operand) in enumerate(
+      zip(operands, first_operands, strict=True)
+  ):
+    if idx in used_indices or (
+        any(t.requires_grad for t in _unwrap_tensor_leaves(operand))
+        and not any(
+            t.requires_grad for t in _unwrap_tensor_leaves(first_operand)
+        )
+    ):
+      selected.append(operand)
+  return _unwrap_tensor_leaves(selected)
+
+
+def _build_stamped_invoke_subgraph_bridge(
+    graph_modules: Sequence[torch.fx.GraphModule],
+) -> Mapping[int, Sequence[torch.Tensor]]:
+  """Maps stamped `invoke_subgraph` output tensor IDs to feeding operands."""
+  traced_outputs, stamped_outputs = _collect_invoke_subgraph_outputs(
+      graph_modules
+  )
+  bridge: dict[int, list[torch.Tensor]] = {}
+  seen_feed_ids: dict[int, set[int]] = {}
+  changed = True
+  # Iterate to a fixed point so outer regions calling stamped inner regions
+  # bridge all inner operands into the outer stamped output.
+  while changed:
+    changed = False
+    operand_index_cache: dict[tuple[Any, int], AbstractSet[int]] = {}
+    for node, key, out_idx, out in stamped_outputs:
+      traced = traced_outputs.get((key, out_idx))
+      if traced is None:
+        continue
+      first_node, first_out = traced
+      used_indices = operand_index_cache.get((key, out_idx))
+      if used_indices is None:
+        used_indices = _differentiable_operand_indices(
+            first_node, first_out, bridge
+        )
+        operand_index_cache[(key, out_idx)] = used_indices
+      feed = _select_stamped_operands(
+          node.args[2:], first_node.args[2:], used_indices
+      )
+      out_id = id(out)
+      feed_list = bridge.setdefault(out_id, [])
+      feed_seen = seen_feed_ids.setdefault(out_id, set())
+      for tensor in feed:
+        if id(tensor) not in feed_seen:
+          feed_seen.add(id(tensor))
+          feed_list.append(tensor)
+          changed = True
+  return bridge
+
+
+def _grad_node_drops_stamped_input(
+    grad_node: torch.fx.Node,
+    stamped_bridge: Mapping[int, Sequence[torch.Tensor]],
+) -> bool:
+  """Returns whether `grad_node` drops a gradient through `stamped_bridge`."""
+  outputs_arg = (
+      grad_node.args[0] if grad_node.args else grad_node.kwargs.get("outputs")
+  )
+  inputs_arg = (
+      grad_node.args[1]
+      if len(grad_node.args) >= 2
+      else grad_node.kwargs.get("inputs")
+  )
+  input_nodes = [
+      leaf
+      for leaf in _pytree.tree_leaves(inputs_arg)
+      if isinstance(leaf, torch.fx.Node)
+  ]
+  grad_vals = grad_node.meta.get("example_value")
+  if not isinstance(grad_vals, (tuple, list)) or len(grad_vals) != len(
+      input_nodes
+  ):
+    return False
+  dropped_tensors = _unwrap_tensor_leaves([
+      inp
+      for inp, grad_val in zip(input_nodes, grad_vals, strict=True)
+      if grad_val is None
+  ])
+  if not dropped_tensors:
+    return False
+  output_tensors = _unwrap_tensor_leaves(outputs_arg)
+  _, reached_tensor_ids = _walk_autograd_graph(output_tensors)
+  reached_stamped_ids = reached_tensor_ids & stamped_bridge.keys()
+  if not reached_stamped_ids:
+    return False
+  feed_roots: list[torch.Tensor] = []
+  for tensor_id in reached_stamped_ids:
+    feed_roots.extend(stamped_bridge[tensor_id])
+  upstream_edges, upstream_tensor_ids = _walk_autograd_graph(
+      feed_roots, bridge=stamped_bridge
+  )
+  dropped_tensor_ids = {id(t) for t in dropped_tensors}
+  dropped_edges = {
+      (t.grad_fn, t.output_nr) for t in dropped_tensors if t.grad_fn is not None
+  }
+  return bool(
+      (upstream_tensor_ids & dropped_tensor_ids)
+      or (upstream_edges & dropped_edges)
+  )
+
+
+def _check_reused_nested_region_with_traced_backward(
+    graph_module: torch.fx.GraphModule,
+) -> None:
+  """Raises if a reused nested_compile_region would drop gradients."""
+  graph_modules = [
+      module
+      for module in graph_module.modules()
+      if isinstance(module, torch.fx.GraphModule)
+  ]
+  grad_nodes: list[torch.fx.Node] = []
+  for sub_gm in graph_modules:
+    grad_nodes.extend(
+        sub_gm.graph.find_nodes(op="call_function", target=torch.autograd.grad)
+    )
+  if not grad_nodes:
+    return
+  stamped_bridge = _build_stamped_invoke_subgraph_bridge(graph_modules)
+  if not stamped_bridge:
+    return
+  if any(
+      _grad_node_drops_stamped_input(grad_node, stamped_bridge)
+      for grad_node in grad_nodes
+  ):
+    raise tt_errors.tt_error(
+        RuntimeError,
+        "reused @torch.compiler.nested_compile_region with traced backward"
+        " (backward() or torch.autograd.grad() inside torch.compile with"
+        " torch._dynamo.config.trace_autograd_ops=True) would silently drop"
+        " gradients because Dynamo reused the subgraph without autograd"
+        " history; move backward() or torch.autograd.grad() outside"
+        " torch.compile, remove @torch.compiler.nested_compile_region, or set"
+        " torch._dynamo.config.trace_autograd_ops=False",
+        api_name="torch.compile",
+    )
+
+
 def _guard_input_storage_offsets(graph_module: torch.fx.GraphModule) -> None:
   """Installs Dynamo guards on storage_offset for all tensor placeholder inputs.
 
@@ -1026,6 +1354,7 @@ class TpuBackend:
       )
 
     _log_gm_and_inputs("__call__", "Pre", graph_module, example_inputs)
+    _check_reused_nested_region_with_traced_backward(graph_module)
     _guard_input_storage_offsets(graph_module)
     _guard_matmul_precision()
     input_layouts = {}
