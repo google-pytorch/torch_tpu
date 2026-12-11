@@ -25,7 +25,8 @@ from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 import dataclasses
 import enum
 import itertools
-from typing import Any
+import types
+from typing import Any, TypeVar
 
 from absl import logging
 import sympy
@@ -38,6 +39,7 @@ from torch.utils import _pytree
 from torch.utils._sympy import numbers as sympy_numbers
 from torch_tpu._internal import dynamism
 from torch_tpu._internal.compile.dynamic import symbol_bounds
+from torch_tpu._internal.utils import test_utils
 from torch_tpu._internal.utils import utils
 
 
@@ -53,6 +55,59 @@ EAGER = DynamismMode.EAGER
 COMPILE = DynamismMode.COMPILE
 COMPILE_GRAD = DynamismMode.COMPILE_GRAD
 ALL_MODES = frozenset(DynamismMode)
+
+
+class SkipCategory(enum.Enum):
+  """Category of the reason why a dynamism test is skipped."""
+
+  # The op is in `DYNAMISM_NOT_APPLICABLE_OPS`.
+  NOT_APPLICABLE = "not_applicable"
+  # The op is in `DYNAMISM_DENY_LISTS`.
+  DENY_LISTED = "deny_listed"
+  # An input tensor has a dtype that is not supported with dynamism.
+  UNSUPPORTED_DTYPE = "unsupported_dtype"
+  # An input tensor is empty.
+  EMPTY_TENSOR = "empty_tensor"
+  # The primary input is not a tensor (e.g., the size of a factory op).
+  NOT_TENSOR_INPUT = "not_tensor_input"
+  # The primary input has no dimension that can be marked dynamic.
+  NO_CANDIDATES = "no_candidates"
+  # `FakeTensorMode` cannot trace the op symbolically.
+  UNTRACEABLE = "untraceable"
+  # No marking plan matched `--dynamism_plan_filter`.
+  NO_PLAN_MATCHED = "no_plan_matched"
+  # Gradients cannot be computed for the sample, or the op test sets
+  # `check_grad=False`.
+  NO_GRAD = "no_grad"
+  # No golden samples exist for the op variant and dtype (compiled mode only;
+  # eager mode fails the test instead).
+  NO_GOLDEN_SAMPLES = "no_golden_samples"
+  # The op variant is in `_COMPILED_DENY_LIST` in op_testing.py, so compiled
+  # modes do not test it.
+  COMPILED_DENY_LISTED = "compiled_deny_listed"
+  # The op test excludes every dtype applicable to the mode (e.g., all floating
+  # point dtypes when computing gradients).
+  ALL_DTYPES_EXCLUDED = "all_dtypes_excluded"
+  # The op failed on the golden device for the sample, and the op test does not
+  # check op failures.
+  GOLDEN_FAILED = "golden_failed"
+  # The op test's `skip_if` function filtered out the sample.
+  FILTERED_BY_SKIP_IF = "filtered_by_skip_if"
+
+
+@dataclasses.dataclass(frozen=True)
+class DynamismSkip:
+  """A dynamism skip reason tagged with its `SkipCategory`."""
+
+  reason: str
+  category: SkipCategory
+
+
+class UntraceableOpError(Exception):
+  """Raised when `FakeTensorMode` cannot trace an op to discover marking plans.
+
+  The original exception is available as `__cause__`.
+  """
 
 
 @dataclasses.dataclass(frozen=True, order=True)
@@ -133,6 +188,20 @@ def _collect_tensors(op_args: _OpArgs) -> list[torch.Tensor]:
       )
       if isinstance(x, torch.Tensor)
   ]
+
+
+_MIN_1BYTE_MULTI_DIM_LAYOUT_LIBTPU_RELEASE = (0, 0, 54)
+_TILE_LAYOUT_1BYTE_DENY_REASON = (
+    "XLA fails layout verification with 'layout does not match any allowed"
+    " tile kind'"
+)
+
+
+def supports_1byte_multi_dim_layout() -> bool:
+  """Returns whether XLA/PJRT preserves dynamic dims in 1-byte entry layouts."""
+  return (
+      ver := utils.libtpu_version()
+  ) is None or ver >= _MIN_1BYTE_MULTI_DIM_LAYOUT_LIBTPU_RELEASE
 
 
 # Exceptions indicating `FakeTensorMode` cannot trace the op at all.
@@ -398,7 +467,7 @@ def _get_canonical_input_value(
 
 def verify_dtype_supports_dynamism(
     op_info: core.OpInfo, dtype: torch.dtype
-) -> None | str:
+) -> DynamismSkip | None:
   """Verifies that `dtype` is supported for `op_info` under dynamism.
 
   Args:
@@ -406,17 +475,21 @@ def verify_dtype_supports_dynamism(
     dtype: The input dtype to check.
 
   Returns:
-    None if `dtype` is supported for dynamism testing, or a skip reason string.
+    None if `dtype` is supported for dynamism testing, or a skip reason.
   """
+
+  def skip(reason: str) -> DynamismSkip:
+    return DynamismSkip(reason, SkipCategory.UNSUPPORTED_DTYPE)
+
   # TODO: b/449736443 - [XLA] Crash in complex rewriter.
   if dtype in (torch.complex64, torch.complex128):
-    return f"{op_info.name} op is not supported with dtype {dtype}."
+    return skip(f"{op_info.name} op is not supported with dtype {dtype}.")
   return None
 
 
 def _check_tensor_supported_for_dynamism(
     op_info: core.OpInfo, tensor: torch.Tensor
-) -> None | str:
+) -> DynamismSkip | None:
   """Verifies that `tensor` has no dtype or shape hazards for dynamism.
 
   Args:
@@ -424,21 +497,24 @@ def _check_tensor_supported_for_dynamism(
     tensor: An input tensor passed to the op (either primary or secondary).
 
   Returns:
-    None if `tensor` is safe for dynamism testing, or a skip reason string.
+    None if `tensor` is safe for dynamism testing, or a skip reason.
   """
   skip_dtype = verify_dtype_supports_dynamism(op_info, tensor.dtype)
   if skip_dtype is not None:
     return skip_dtype
   # TODO: b/449736443 - Empty tensor handling needs reworking.
   if tensor.numel() == 0:
-    return "Empty tensors are currently not supported."
+    return DynamismSkip(
+        "Empty tensors are currently not supported.",
+        SkipCategory.EMPTY_TENSOR,
+    )
 
   return None
 
 
 def _should_skip_input_marking(
     op_info: core.OpInfo, input_value: torch.Tensor | Any
-) -> None | str:
+) -> DynamismSkip | None:
   """Verifies that the input_value is a valid primary input for dynamism.
 
   Args:
@@ -446,26 +522,67 @@ def _should_skip_input_marking(
     input_value: The primary input value for the op test.
 
   Returns:
-    None if the op is safe to run, or a string containing the reason why
-    the test is not safe to run.
+    None if the op is safe to run, or the reason why the test is not safe to
+    run.
   """
 
   if not isinstance(input_value, torch.Tensor):
     # Some ops take scalar inputs
     # empty, empty_strided, full, tril, ones, zeros, stack, tril_indices.
-    return f"Input value is not a tensor, got {type(input_value)}."
+    return DynamismSkip(
+        f"Input value is not a tensor, got {type(input_value)}.",
+        SkipCategory.NOT_TENSOR_INPUT,
+    )
   candidates = _get_dynamic_dimension_candidates(input_value)
   if not candidates:
-    return "No valid input dimensions to mark dynamic."
+    return DynamismSkip(
+        "No valid input dimensions to mark dynamic.",
+        SkipCategory.NO_CANDIDATES,
+    )
   return _check_tensor_supported_for_dynamism(op_info, input_value)
+
+
+_V = TypeVar("_V")
+
+
+def if_torch_ge(
+    min_version: tuple[int, ...],
+    entries: Mapping[str, _V],
+    *,
+    require_attr: str | Sequence[str] | None = None,
+) -> Mapping[str, _V]:
+  """Returns `entries` when PyTorch meets `min_version` and `require_attr`.
+
+  Use when declaring version-gated entries in `DYNAMISM_DENY_LISTS` or
+  `SYMBOLIC_SHAPES_KNOWN_FAILURES` so that older PyTorch versions (and
+  mid-cycle nightlies lacking `require_attr`) omit ops that do not exist yet.
+
+  Args:
+    min_version: Non-empty minimum PyTorch version tuple, e.g. `(2, 16)`.
+    entries: Mapping of op keys to deny-list modes or failure reasons.
+    require_attr: Optional dotted attribute path (or sequence of paths) on
+      `torch` that must exist.
+
+  Returns:
+    A shallow dict copy of `entries` if requirements are met, or `{}` otherwise.
+  """
+  if (
+      test_utils.torch_version_skip_reason(
+          min_version, require_attr=require_attr
+      )
+      is not None
+  ):
+    return {}
+  return dict(entries)
 
 
 DenyList = dict[str, dict[str, set[DynamismMode] | frozenset[DynamismMode]]]
 
 # Mode-aware deny lists for bounded dynamism op tests, keyed by the reason for
 # the skip. The reason is included in the skip message. Each inner dict maps an
-# `OpInfo.name` (or `f"{OpInfo.name}.{OpInfo.variant_test_name}"` to narrow to
-# a single variant) to the excluded modes.
+# `OpInfo.name` (matching all variants), `f"{OpInfo.name}.{OpInfo.variant_test_name}"`
+# (matching one named variant), or `f"{OpInfo.name}."` (matching only the
+# unnamed base variant) to the excluded modes.
 #
 # Policy: every entry is a known bug in a lowering, XLA or TorchTPU, or a gap
 # in the dynamism test harness. The goal is to drive this to empty, so remove
@@ -475,7 +592,9 @@ DenyList = dict[str, dict[str, set[DynamismMode] | frozenset[DynamismMode]]]
 #
 # Do not disable dynamism for an op in its test (ops_test.py); add it here.
 # For ops where dynamism is out of scope by design, use
-# `DYNAMISM_NOT_APPLICABLE_OPS` instead.
+# `DYNAMISM_NOT_APPLICABLE_OPS` instead. For ops enabled via a `DynamicOpInfo`
+# adapter that restricts which dimensions can be marked dynamic, track the
+# restriction in `DYNAMISM_PARTIAL_SUPPORT_OPS`.
 #
 # TODO: b/449736443 - Fix the underlying issues and remove every entry, so that
 # DYNAMISM_DENY_LISTS is empty.
@@ -484,7 +603,6 @@ DYNAMISM_DENY_LISTS: DenyList = {
     "the lowering broadcasts a bounded input to a static shape": {
         # These abort the test process with a CHECK failure in
         # BroadcastIfNeeded (op_builder_utils.cc).
-        "linalg.qr": {EAGER, COMPILE},
         "linalg.svd": {EAGER, COMPILE},
         "linalg.svdvals": ALL_MODES,
         "masked_scatter": {EAGER},
@@ -503,67 +621,39 @@ DYNAMISM_DENY_LISTS: DenyList = {
         "as_strided": ALL_MODES,
         # Fails to inline MLIR functions on bounded inputs.
         "bincount": {EAGER},
-        # BuildMlirModule fails to inline MLIR functions on bounded inputs.
-        "cdist": {COMPILE, COMPILE_GRAD},
-        # cummax_helper and cummin_helper emit static stablehlo.iota and query
-        # static dim sizes (-9223372036854775808). Aborts the test process.
-        "cummax": ALL_MODES,
-        "cummin": ALL_MODES,
-        # chlo.ScanOp fails MLIR function inlining.
-        "cumprod": ALL_MODES,
-        # cumsum.out segfaults (eager), and chlo.ScanOp fails MLIR function
-        # inlining (compile).
-        "cumsum": ALL_MODES,
-        # Fails the getDotResultType assertion on bounded 1D operands. Aborts
-        # the test process in builds with MLIR assertions enabled.
-        "dot": ALL_MODES,
-        # embedding_renorm_ uses static BroadcastInDim and Scatter shapes.
-        # Aborts the test process.
-        "embedding_renorm_": {EAGER, COMPILE},
+        # embedding_renorm_ validates static shapes via ValidateStaticShape and
+        # raises RuntimeError on bounded dynamic inputs.
+        "embedding_renorm_": {EAGER},
         # RFFT requires innermost dimension to be static.
         "fft.rfft": {COMPILE},
         # Checks index.size(d) <= input.size(d) against INT64_MIN.
         "gather": ALL_MODES,
         # Compiled backward loses grad_fn when hidden size is dynamic.
         "gru.input": {COMPILE_GRAD},
-        # Fails to inline MLIR functions on bounded inputs. COMPILE is triaged
-        # under "XLA fails layout verification with 'layout does not match any
-        # allowed tile kind'".
-        "index_copy": {COMPILE_GRAD},
+        # TensorType::clone() preserves rank-2 bounds on a rank-0 scalar
+        # tensor, aborting in builds with MLIR assertions enabled (compile),
+        # and fails to inline MLIR functions on bounded inputs (compile_grad).
+        "index_copy": {COMPILE, COMPILE_GRAD},
         # BuildMlirModule fails to inline MLIR functions on bounded inputs.
         "index_fill": ALL_MODES,
         # XLA customCall "Cholesky" does not support bounded dynamic shapes.
         "linalg.cholesky_ex": {COMPILE},
-        # chlo.ScanOp fails MLIR function inlining.
-        "logcumsumexp": ALL_MODES,
+        # XLA's Eigh custom call does not support bounded dynamic shapes.
+        "linalg.eigh": {EAGER, COMPILE},
+        "linalg.eigvalsh": ALL_MODES,
         # SliceOp::build fails return type inference on bounded hidden slices.
         # Aborts the test process.
         "lstm.input": ALL_MODES,
-        # Slicing a dynamic dimension is not supported in ViewPrimitiveShlo
-        # (eager), and LU_pivots shape check fails (compile / compile_grad).
-        "lu_unpack": ALL_MODES,
+        # Calls getNumElements() on bounded operands. Aborts the test process.
+        "masked_scatter": {COMPILE, COMPILE_GRAD},
         # Backward pass calls local_scalar_dense on a placeholder tensor.
         "mean": {COMPILE_GRAD},
-        # Allocates a zero-sized shape with no zero dimension. Aborts the test
-        # process.
-        "nn.functional.adaptive_avg_pool3d": ALL_MODES,
-        # Queries static dim size (slice size -9223372036854775808). Aborts the
-        # test process.
-        "nn.functional.adaptive_max_pool2d": {EAGER, COMPILE},
-        # Fails to inline MLIR functions (compile) / aborts (compile_grad).
-        "nn.functional.avg_pool1d": {COMPILE, COMPILE_GRAD},
-        # SliceBackwardResult queries static input shape. Aborts the test
-        # process.
-        "nn.functional.avg_pool2d": {COMPILE_GRAD},
         # PropagateBoundedDynamism fails MarkDynamic when pooling reduces a
-        # bounded spatial dimension to size 1 (eager), dynamic pad shape
-        # exceeds TPU size limit (compile), and avg_pool3d_backward queries
-        # static input shape, aborting the test process (compile_grad).
+        # bounded spatial dimension to size 1 (eager), and dynamic pad shape
+        # exceeds TPU size limit (compile and compile_grad).
         "nn.functional.avg_pool3d": ALL_MODES,
         # Fails to inline MLIR functions on bounded inputs.
         "nn.functional.channel_shuffle": ALL_MODES,
-        # BuildMlirModule fails to inline MLIR functions on bounded inputs.
-        "nn.functional.conv2d": {COMPILE},
         # cross_entropy_loss queries a dynamic dim size, failing an MLIR
         # assertion that aborts the test process in builds with MLIR assertions
         # enabled (eager), and its backward fails to inline MLIR functions
@@ -587,10 +677,10 @@ DYNAMISM_DENY_LISTS: DenyList = {
         # reflection_pad*d and replication_pad*d query static input shape.
         # Aborts the test process.
         "nn.functional.pad": ALL_MODES,
-        # Calls getNumElements() on a dynamic shaped type, failing an MLIR
-        # assertion that aborts the test process in builds with MLIR
-        # assertions enabled.
-        "norm": {EAGER, COMPILE},
+        # BuildPdistForwardHlo and BuildPdistBackwardShlo query static dim sizes
+        # (-9223372036854775808), and BuildIndexSelectShlo passes static slice
+        # sizes to Gather. Aborts the test process when n >= 2.
+        "nn.functional.pdist": ALL_MODES,
         # Variable repeats fail MLIR function inlining in Cumsum/ScanOp.
         "repeat_interleave": {EAGER},
         # Queries static input shape (limit index -9223372036854775808). Aborts
@@ -598,23 +688,12 @@ DYNAMISM_DENY_LISTS: DenyList = {
         "scatter": {EAGER, COMPILE},
         # AtenSelectScatter checks static src shape against padded self slice.
         "select_scatter": {COMPILE, COMPILE_GRAD},
-        # sort backward lowers via scatter, which fails MLIR function inlining
-        # on multi-dim bounded shapes.
-        "sort": {COMPILE_GRAD},
-        # Fails to inline MLIR functions on bounded inputs.
-        "squeeze": {COMPILE, COMPILE_GRAD},
-        "squeeze_copy": {COMPILE, COMPILE_GRAD},
         # Lowers via sort with %iota, which lacks XLA dynamic_padder support.
         "topk": ALL_MODES,
         # Calls getNumElements() and static scale checks on bounded operands.
         # torch._scaled_mm_v2 aborts the test process.
         "torch._scaled_mm.rowwise": {EAGER, COMPILE},
         "torch._scaled_mm_v2": {EAGER, COMPILE},
-        # stablehlo.reshape allows at most one bounded dimension. This fails
-        # when dims 0 and 2 are both dynamic, which happens in compile mode
-        # because dims marked in earlier subtests stay dynamic.
-        # TODO: b/566327707 - Remove once marked dims no longer carry over.
-        "torch.ops.aten._safe_softmax.default": {COMPILE, COMPILE_GRAD},
         # View decomposition reshape reassociation fails on bounded dimensions.
         "unfold": ALL_MODES,
     },
@@ -624,31 +703,16 @@ DYNAMISM_DENY_LISTS: DenyList = {
         "linalg.inv": {COMPILE, COMPILE_GRAD},
         "linalg.lu": {EAGER, COMPILE},
         "linalg.lu_factor_ex": {COMPILE},
-        "linalg.lu_solve": {COMPILE},
         # Slicing a dynamic dimension is not supported.
         "linalg.solve_ex": {COMPILE, COMPILE_GRAD},
     },
     # TODO: b/449736443 - Support bounded dimensions in these lowerings.
     "the result has wrong values": {
         "nn.functional.cross_entropy": {COMPILE},
-        # TODO: b/566327914 - With dim 0 bounded, the result matches the
-        # transposed golden output.
-        "nn.functional.hardtanh": {EAGER},
     },
-    # Fix MLIR function inlining in compiled as_strided
-    # view lowerings.
-    "compiled as_strided view lowering fails to inline MLIR functions": {
-        "max": {COMPILE_GRAD},
-        "min": {COMPILE_GRAD},
-        "permute": {COMPILE, COMPILE_GRAD},
-        "stack": {COMPILE, COMPILE_GRAD},
-        "transpose": {COMPILE, COMPILE_GRAD},
-        "unsqueeze": {COMPILE, COMPILE_GRAD},
-        "unsqueeze_copy": {COMPILE, COMPILE_GRAD},
-    },
-    # Fix XLA TPU tile layout verification for multi-dim
-    # <=128 bounded 1-byte (pred/s8/u8/f8) shapes.
-    "XLA fails layout verification with 'layout does not match any allowed tile kind'": {
+    # Only enforced on libtpu < 0.0.54 (see `supports_1byte_multi_dim_layout`).
+    # TODO: b/449736443 - Remove once OSS requires libtpu >= 0.0.54.
+    _TILE_LAYOUT_1BYTE_DENY_REASON: {
         "__lshift__": {COMPILE},
         "__rshift__": {COMPILE},
         # The bool `mask` output has the bounded dimensions of the input.
@@ -657,16 +721,19 @@ DYNAMISM_DENY_LISTS: DenyList = {
         "addcmul": {COMPILE},
         "cat": {COMPILE},
         "ceil": {COMPILE},
-        # Eager mode is triaged under "untriaged: invalid result".
         "clamp": {COMPILE, COMPILE_GRAD},
         "clone": {COMPILE},
+        "cummax": {COMPILE},
+        "cummin": {COMPILE},
+        "cumprod": {COMPILE},
+        "cumsum": {COMPILE},
         "eq": {COMPILE},
         "flip": {COMPILE},
         "floor": {COMPILE},
         "full_like": {COMPILE},
-        "index_copy": {COMPILE},
-        # COMPILE is triaged under "untriaged: buffer dimension mismatch".
-        "isinf": {COMPILE_GRAD},
+        "gcd": {COMPILE},
+        "index_select": {COMPILE},
+        "isinf": {COMPILE, COMPILE_GRAD},
         "isnan": {COMPILE, COMPILE_GRAD},
         "isneginf": {COMPILE, COMPILE_GRAD},
         "isposinf": {COMPILE, COMPILE_GRAD},
@@ -675,15 +742,16 @@ DYNAMISM_DENY_LISTS: DenyList = {
         "logical_and": {COMPILE},
         "lt": {COMPILE},
         "masked_fill": {COMPILE, COMPILE_GRAD},
-        # COMPILE_GRAD is triaged under "compiled as_strided view lowering
-        # fails to inline MLIR functions".
         "max": {COMPILE},
         "min": {COMPILE},
         "native_dropout_backward": {COMPILE, COMPILE_GRAD},
         "ne": {COMPILE},
         "neg": {COMPILE},
+        "nn.functional.embedding": {COMPILE},
+        "nn.functional.hardshrink": {COMPILE},
         "nn.functional.hardtanh": {COMPILE},
         "ones_like": {COMPILE},
+        "permute": {COMPILE},
         # OpInfo runs `x.clone().resize_(shape)` and compiles the
         # pre-graph-break `clone`.
         "resize_": {COMPILE},
@@ -702,10 +770,17 @@ DYNAMISM_DENY_LISTS: DenyList = {
         # reshape", and compile_grad under "untriaged: XLA compile or runtime
         # failure".
         "split": {COMPILE},
+        "split_with_sizes": {COMPILE},
         "split_with_sizes_copy": {COMPILE},
+        "squeeze": {COMPILE},
+        "squeeze_copy": {COMPILE},
+        "stack": {COMPILE},
+        "transpose": {COMPILE},
         "tril": {COMPILE},
         "triu": {COMPILE},
         "trunc": {COMPILE},
+        "unsqueeze": {COMPILE},
+        "unsqueeze_copy": {COMPILE},
         "where": {COMPILE, COMPILE_GRAD},
         "zero_": {COMPILE},
         "zeros_like": {COMPILE},
@@ -725,11 +800,6 @@ DYNAMISM_DENY_LISTS: DenyList = {
     "compiled backward differs from eager GPU grad goldens in low precision": {
         "atanh": {COMPILE_GRAD},
     },
-    "untriaged: invalid result": {
-        # TODO: fix clamp() returning enormous errors or nans when dynamism is
-        # enabled.
-        "clamp": {EAGER},
-    },
     "untriaged: numerical mismatch": {
         "_foreach_acos": {COMPILE_GRAD},  # float16 compiled backward tolerance
         "_foreach_asin": {COMPILE_GRAD},  # float16 compiled backward tolerance
@@ -742,22 +812,7 @@ DYNAMISM_DENY_LISTS: DenyList = {
         "erf": {COMPILE_GRAD},  # float16 compiled backward tolerance
         "erfinv": {COMPILE_GRAD},  # bfloat16 compiled backward tolerance
         "nn.functional.nll_loss": {COMPILE},
-        "std": {COMPILE},
         "tanh": {COMPILE_GRAD},  # float16/bfloat16 compiled backward tolerance
-        "var": {COMPILE},
-        "var_mean": {COMPILE},
-    },
-    "untriaged: buffer dimension mismatch": {
-        # These abort the test process with a CHECK failure in
-        # device_buffer.cc.
-        "fill": {COMPILE_GRAD},  # backward emits zeros_like
-        "isinf": {COMPILE},
-    },
-    # These fail an MLIR RankedTensorType invariant check, which aborts the test
-    # process in builds with MLIR assertions enabled (not in -c opt).
-    "untriaged: MLIR assertion failure (bounds length vs rank)": {
-        "matmul": {EAGER, COMPILE_GRAD},
-        "vdot": ALL_MODES,
     },
     "untriaged: materialization failure (negative dimension size)": {
         # Aborts the test process.
@@ -787,16 +842,15 @@ DYNAMISM_DENY_LISTS: DenyList = {
     # These abort the test process.
     "untriaged: crash": {
         "_transformer_encoder_layer_fwd": {EAGER, COMPILE},
-        "erfinv": {COMPILE},
         "fft.irfft": {COMPILE_GRAD},  # buffer != nullptr CHECK in shape.h
-        "index_select": ALL_MODES,
-        # Allocates a zero-sized shape with no zero dimension.
-        "nn.functional.adaptive_avg_pool2d": ALL_MODES,
-        "nn.functional.embedding": {COMPILE, COMPILE_GRAD},
+        "index_reduce.amax": {COMPILE_GRAD},
+        "index_reduce.amin": {COMPILE_GRAD},
+        "index_reduce.mean": {COMPILE_GRAD},
+        "nn.functional.embedding": {COMPILE_GRAD},
         "nn.functional.embedding_bag": {COMPILE, COMPILE_GRAD},
         "nn.functional.grid_sample": ALL_MODES,
         "searchsorted": ALL_MODES,  # buffer != nullptr CHECK in shape.h
-        "slice_scatter": {EAGER, COMPILE},  # buffer != nullptr CHECK in shape.h
+        "slice_scatter": {COMPILE},  # buffer != nullptr CHECK in shape.h
         "unique": {EAGER, COMPILE},
         "unique_consecutive": {EAGER},
         "view_as_complex": {COMPILE, COMPILE_GRAD},
@@ -809,7 +863,7 @@ DYNAMISM_DENY_LISTS: DenyList = {
         # Slicing a dynamic dimension is not supported.
         "select": {EAGER},
         "split": {EAGER},
-        "split_with_sizes": ALL_MODES,
+        "split_with_sizes": {EAGER, COMPILE_GRAD},
         "split_with_sizes_copy": {EAGER},
         # Reshape has mismatched element counts (eager), and unflatten is
         # ambiguous for a bounded dimension (compile_grad).
@@ -821,6 +875,7 @@ DYNAMISM_DENY_LISTS: DenyList = {
         # Compile marks self dim bounded but not source.
         "index_add": {COMPILE, COMPILE_GRAD},
         "index_put": {COMPILE, COMPILE_GRAD},
+        "index_reduce": {COMPILE},
         "nn.functional.logsigmoid": {COMPILE_GRAD},  # inferred bound [0]
         # src does not match the bounded self slice.
         "slice_scatter": {COMPILE_GRAD},
@@ -855,6 +910,58 @@ DYNAMISM_NOT_APPLICABLE_OPS: DenyList = {
     },
 }
 
+# Ops enabled in dynamism tests via a `DynamicOpInfo` adapter that restricts
+# which dimensions can be marked dynamic (i.e., partial bounded dynamism
+# support rather than full support across all dimensions).
+#
+# Maps each op name to the restriction description. Add a tracking TODO when
+# the restriction is a temporary lowering gap rather than a design invariant.
+DYNAMISM_PARTIAL_SUPPORT_OPS: Mapping[str, str] = types.MappingProxyType({
+    # TODO: b/449736443 - Support bounded dynamic dims for repeated labels
+    # (stablehlo.iota / diagonal_scatter) and uncontracted single-operand dims
+    # in backward.
+    "einsum": (
+        "excludes repeated operand labels and uncontracted single-operand dims"
+        " in backward"
+    ),
+    # TODO: b/449736443 - Support bounded dynamic spatial dimensions.
+    "nn.functional.adaptive_avg_pool2d": (
+        "batch/channel dims only; spatial dims must be static"
+    ),
+    "nn.functional.adaptive_avg_pool3d": (
+        "batch/channel dims only; spatial dims must be static"
+    ),
+    "nn.functional.adaptive_max_pool2d": (
+        "batch/channel dims only; spatial dims must be static"
+    ),
+    # StableHLO requires static convolution weights/biases, so input channels
+    # must stay static.
+    "nn.functional.conv1d": (
+        "batch and spatial dims only; input channels and weights must be static"
+    ),
+    "nn.functional.conv2d": (
+        "batch and spatial dims only; input channels and weights must be static"
+    ),
+    "nn.functional.conv3d": (
+        "batch and spatial dims only; input channels and weights must be static"
+    ),
+    "nn.functional.conv_transpose1d": (
+        "batch and spatial dims only; input channels and weights must be static"
+    ),
+    "nn.functional.conv_transpose2d": (
+        "batch and spatial dims only; input channels and weights must be static"
+    ),
+    "nn.functional.conv_transpose3d": (
+        "batch and spatial dims only; input channels and weights must be static"
+    ),
+    # TODO: b/449736443 - Support a bounded dynamic split dimension in glu.
+    "nn.functional.glu": "excludes the split dimension",
+    # TODO: b/449736443 - Support bounded dynamic non-batch dims in SDPA tests.
+    "nn.functional.scaled_dot_product_attention": (
+        "batch dims only (rank >= 4, dims 0..ndim-4)"
+    ),
+})
+
 
 def op_deny_list_key(op_info: core.OpInfo) -> str:
   """Returns the most specific deny-list key for `op_info`."""
@@ -865,9 +972,7 @@ def op_deny_list_key(op_info: core.OpInfo) -> str:
 
 def _op_deny_list_lookup_keys(op_info: core.OpInfo) -> tuple[str, ...]:
   """Returns deny-list lookup keys for `op_info`, most specific first."""
-  if op_info.variant_test_name:
-    return (f"{op_info.name}.{op_info.variant_test_name}", op_info.name)
-  return (op_info.name,)
+  return (f"{op_info.name}.{op_info.variant_test_name}", op_info.name)
 
 
 def _find_reason(
@@ -884,7 +989,7 @@ def _find_reason(
 def verify_op_supports_dynamism(
     op_info: core.OpInfo,
     mode: DynamismMode = DynamismMode.EAGER,
-) -> None | str:
+) -> DynamismSkip | None:
   """Checks if an op is supported in `mode` with dynamism.
 
   Args:
@@ -897,15 +1002,22 @@ def verify_op_supports_dynamism(
   display_name = op_deny_list_key(op_info)
   reason = _find_reason(DYNAMISM_NOT_APPLICABLE_OPS, op_info, mode)
   if reason is not None:
-    return (
+    return DynamismSkip(
         f"Dynamism is not applicable to {display_name} in {mode.value} mode:"
-        f" {reason}."
+        f" {reason}.",
+        SkipCategory.NOT_APPLICABLE,
     )
   reason = _find_reason(DYNAMISM_DENY_LISTS, op_info, mode)
+  if (
+      reason == _TILE_LAYOUT_1BYTE_DENY_REASON
+      and supports_1byte_multi_dim_layout()
+  ):
+    reason = None
   if reason is not None:
-    return (
+    return DynamismSkip(
         f"Op {display_name} is not supported in {mode.value} dynamism mode:"
-        f" {reason}."
+        f" {reason}.",
+        SkipCategory.DENY_LISTED,
     )
   return None
 
@@ -915,7 +1027,7 @@ def verify_sample_supports_dynamism(
     input_value: torch.Tensor,
     args: Sequence[Any],
     kwargs: Mapping[str, Any] | None = None,
-) -> None | str:
+) -> DynamismSkip | None:
   """Checks if a sample input is supported with dynamism.
 
   Args:
@@ -936,7 +1048,7 @@ def verify_sample_supports_dynamism(
   op_args = _OpArgs(input_value, tuple(args), kwargs or {})
   for value in _collect_tensors(op_args):
     skip_tensor = _check_tensor_supported_for_dynamism(op_info, value)
-    if skip_tensor:
+    if skip_tensor is not None:
       return skip_tensor
 
   # The loop above sees no tensors in a non-tensor or empty input (e.g., the
@@ -944,10 +1056,13 @@ def verify_sample_supports_dynamism(
   # `mark_dynamic` will mark.
   _, canonical_input = _get_canonical_input_value(op_info, input_value)
   skip_input = _should_skip_input_marking(op_info, canonical_input)
-  if skip_input:
+  if skip_input is not None:
     return skip_input
   if not DynamicOpInfo.get(op_info).get_candidate_dims(input_value, args):
-    return "No valid input dimensions to mark dynamic."
+    return DynamismSkip(
+        "No valid input dimensions to mark dynamic.",
+        SkipCategory.NO_CANDIDATES,
+    )
 
   # Valid testcase!
   return None
@@ -967,6 +1082,7 @@ class DynamicOpInfo:
         EinsumDynamicOpInfo,
         SdpaDynamicOpInfo,
         ConvolutionDynamicOpInfo,
+        AdaptivePoolDynamicOpInfo,
         GluDynamicOpInfo,
         WeightNormBackwardDynamicOpInfo,
         FusedMovingAvgObsFqHelperDynamicOpInfo,
@@ -1308,6 +1424,10 @@ class DynamicOpInfo:
     Returns:
       A sequence of validated `DynamicMarkingPlan` instances, or `()` if no
       dimensions on the canonical input tensor can be marked dynamic.
+
+    Raises:
+      UntraceableOpError: If `FakeTensorMode` cannot trace the op at all, e.g.,
+        because its output shape depends on input values.
     """
     candidates = list(self.get_candidate_dims(input_value, args))
     if not candidates:
@@ -1330,8 +1450,11 @@ class DynamicOpInfo:
       return self._validate_coupled_plans(
           candidates, proposed_by_candidate, op_args, effective_op_func, mode
       )
-    except _UNTRACEABLE_FAKE_OP_EXCEPTIONS:
-      return ()
+    except _UNTRACEABLE_FAKE_OP_EXCEPTIONS as e:
+      raise UntraceableOpError(
+          f"FakeTensorMode cannot trace {self.op_info.name} in {mode.value}"
+          f" mode: {type(e).__name__}: {e}"
+      ) from e
 
   def mark_dynamic(
       self,
@@ -1605,6 +1728,37 @@ class ConvolutionDynamicOpInfo(DynamicOpInfo):
         dim
         for dim in super().dynamic_dimension_candidates(input_value, args)
         if dim != channel_dim
+    ]
+
+
+# TODO: b/449736443 - Remove entries once adaptive pooling ops support bounded
+# dynamic spatial dimensions (see `DYNAMISM_PARTIAL_SUPPORT_OPS`).
+class AdaptivePoolDynamicOpInfo(DynamicOpInfo):
+  """A wrapper around adaptive pool OpInfos keeping spatial dims static."""
+
+  _SPATIAL_DIMS: Mapping[str, int] = types.MappingProxyType({
+      "nn.functional.adaptive_avg_pool2d": 2,
+      "nn.functional.adaptive_avg_pool3d": 3,
+      "nn.functional.adaptive_max_pool2d": 2,
+  })
+
+  @staticmethod
+  def adapter_supports_op(op_info: core.OpInfo) -> bool:
+    """Method to declare ops supported by this adapter."""
+    return op_info.name in AdaptivePoolDynamicOpInfo._SPATIAL_DIMS
+
+  def dynamic_dimension_candidates(
+      self, input_value: torch.Tensor, args: Sequence[Any]
+  ) -> Sequence[int]:
+    """Returns batch/channel dims, keeping trailing spatial dims static."""
+    spatial_dims = self._SPATIAL_DIMS[self.op_info.name]
+    if input_value.ndim < spatial_dims + 1:
+      return ()
+    spatial_start = input_value.ndim - spatial_dims
+    return [
+        dim
+        for dim in super().dynamic_dimension_candidates(input_value, args)
+        if dim < spatial_start
     ]
 
 
@@ -1918,6 +2072,9 @@ def generate_exhaustive_input_marking_plans(
   Returns:
     A sequence of `DynamicMarkingPlan` instances for the sample, or `()` if no
     dimensions can be marked dynamic.
+
+  Raises:
+    UntraceableOpError: If `FakeTensorMode` cannot trace the op at all.
   """
   return DynamicOpInfo.get(op_info).generate_exhaustive_marking_plans(
       input_value,

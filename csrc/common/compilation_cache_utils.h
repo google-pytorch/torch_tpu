@@ -28,6 +28,7 @@
 #include "csrc/common/cache_key.h"
 #include "csrc/common/compilation.h"
 #include "csrc/common/fingerprint_utils.h"
+#include "xla/pjrt/pjrt_client.h"
 #include "xla/pjrt/pjrt_device_dimensions.h"
 #include "xla/pjrt/pjrt_executable.h"
 
@@ -48,6 +49,10 @@ void AbslStringify(Sink& sink, const CacheTier tier) {
   absl::Format(&sink, "%s", absl::FormatStreamed(tier));
 }
 
+// Returns a string that identifies the PjRt runtime behind `client`: its
+// platform version, C API version, and runtime ABI version if it reports one.
+absl::StatusOr<std::string> GetPjRtVersion(const xla::PjRtClient& client);
+
 // Returns the fingerprint of the TorchTPU binary version. The intent is to
 // detect potential change in TorchTPU's behavior: whenever this changes, we
 // invalidate the tier-2 and tier-3 caches to be safe.
@@ -65,6 +70,15 @@ absl::Status EnsureDirExistsRecursively(const std::string& path);
 absl::StatusOr<SharedLoadedExecutableWithMetadata> LoadSerializedExecutable(
     CacheTier tier, const CompilationCacheKey& key, std::string_view data,
     const std::optional<xla::PjRtDeviceDimensions>& subslice_origin);
+
+// Writes serialized bytes to the given tier-2 or tier-3 cache file. This is
+// best effort.
+//
+// Calling this concurrently with the same path is safe (i.e. won't produce a
+// corrupted file) - the function first writes to a unique temp file in the same
+// directory, and then atomically renames it to the final cache file path.
+absl::Status AtomicWriteToCacheFile(const std::string& cache_entry_path,
+                                    std::string_view serialized_data);
 
 // Writes a compiled executable to the given tier-2 or tier-3 cache file. This
 // is best effort.

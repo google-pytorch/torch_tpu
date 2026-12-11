@@ -154,8 +154,9 @@ class RunBazelDiffTest(unittest.TestCase):
     cases = [
         (
             [
-                "README.md",
-                "docs/guide.md",
+                "CONTRIBUTING.md",
+                ".agents/skills/tt-write-tests/SKILL.md",
+                "docs/images/logo.png",
                 "csrc/OWNERS",
                 "OWNERS",
                 "LICENSE",
@@ -166,7 +167,14 @@ class RunBazelDiffTest(unittest.TestCase):
             ],
             True,
         ),
-        (["README.md", "csrc/ops/add.cc"], False),
+        (["CONTRIBUTING.md", "csrc/ops/add.cc"], False),
+        # Markdown that Bazel targets read: the wheel's description, the docs
+        # checked by //tests:markdown_tables_test and //tests/api, and the
+        # examples' doc tests.
+        (["README.md"], False),
+        (["docs/guide.md"], False),
+        (["examples/fsdp/manual/README.md"], False),
+        (["src/torch_tpu/_internal/pallas/verify/README.md"], False),
         # The patterns match whole paths, so these near-misses are code.
         (["csrc/ops/markdown_writer.cc"], False),
         (["tools/docs_generator.py"], False),
@@ -1295,7 +1303,9 @@ class MainTest(unittest.TestCase):
     self.assertEqual(self._github_output(), {})
 
   def test_calculate_mode_reports_no_work_for_doc_only_change(self):
-    exit_code = self._run_main("--mode=calculate", changed_files=["README.md"])
+    exit_code = self._run_main(
+        "--mode=calculate", changed_files=["CONTRIBUTING.md"]
+    )
 
     self.assertEqual(exit_code, 0)
     self.mock_bazel_test.assert_not_called()

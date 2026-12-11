@@ -28,6 +28,7 @@ torch_tpu_cc_library(
     srcs = ["sparse_coo.cc"],
     hdrs = ["sparse_coo.h"],
     deps = [
+        "//csrc/common:aten_utils",
         "//csrc/common:dimension_types",
         "//csrc/common:error_utils",
         "//csrc/common:utils",
@@ -48,11 +49,24 @@ torch_tpu_cc_library(
 )
 
 torch_tpu_cc_library(
+    name = "tpu_sparse_tensor_impl",
+    hdrs = ["tpu_sparse_tensor_impl.h"],
+    deps = [
+        "//shims/torch:aten_headers",
+        "//shims/torch:torch_headers",
+        "//shims/torch/c10/core:base_headers",
+        "//shims/torch/c10/util:base_headers",
+        "@com_google_absl//absl/log:absl_check",
+    ],
+)
+
+torch_tpu_cc_library(
     name = "sparse_coo_aten_kernels",
     srcs = ["sparse_coo_aten_kernels.cc"],
     hdrs = ["sparse_coo_aten_kernels.h"],
     deps = [
         ":sparse_coo",
+        ":tpu_sparse_tensor_impl",
         "//csrc/common:aten_utils",
         "//csrc/common:cache_key",
         "//csrc/common:device_type",
@@ -77,8 +91,10 @@ torch_tpu_cc_library(
         "//shims/torch/c10/core:base_headers",
         "//shims/torch/c10/util:base_headers",
         "//shims/torch/torch/headeronly:torch_headeronly",
+        "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/types:span",
+        "@llvm-project//mlir:Support",
         "@stablehlo//stablehlo/integrations/cpp/builder:attr_type_builder_util",
         "@stablehlo//stablehlo/integrations/cpp/builder:mlir_builder",
     ],

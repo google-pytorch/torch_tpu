@@ -178,9 +178,8 @@ absl::StatusOr<mlir::ElementType> ToElementType(
 #if TT_TORCH_VERSION_GE(2, 14)
     case at::ScalarType::BComplex32:
 #endif
-// Float8_e5m3fnu is not in the internal PyTorch snapshot; it was added
-// upstream in PyTorch 2.16 nightly (PR #201269).
-#if TT_HAS_FLOAT8_E5M3FNU
+// Float8_e5m3fnu was added in PyTorch 2.16 (PR #201269).
+#if TT_TORCH_VERSION_GE(2, 16)
     case at::ScalarType::Float8_e5m3fnu:
 #endif
       // These cases should never happen.
@@ -305,14 +304,18 @@ absl::StatusOr<mlir::ElementType> ToElementType(
     case xla::PrimitiveType::U1:
     // go/keep-sorted end
     default:
-      return TT_ERROR(error::kInvalidArgument)
+      return TT_ERROR(  // ERROR_COV_INFEASIBLE=All TorchTPU tensor dtypes map
+                        // to supported XLA PrimitiveTypes.
+                 error::kInvalidArgument)
              << "unsupported XLA PrimitiveType: " << xla_type;
       // Deliberately omitting the default case. Without the default case, if an
       // enum value is added in the future and the author forgets to update this
       // switch statement, the C++ compiler will generate a warning (treated as
       // an error), forcing the author to handle the new case.
   }
-  return TT_ERROR(error::kInvalidArgument)
+  return TT_ERROR(  // ERROR_COV_INFEASIBLE=Unreachable code after switch
+                    // statement with default return.
+             error::kInvalidArgument)
          << "invalid XLA PrimitiveType: " << xla_type;
 }
 
@@ -377,7 +380,9 @@ absl::StatusOr<mlir::ElementType> ToElementType(mlir::Type type) {
           .Default([](mlir::Type) { return std::nullopt; });
 
   if (!element_type) {
-    return TT_ERROR(error::kInvalidArgument)
+    return TT_ERROR(  // ERROR_COV_INFEASIBLE=All MLIR types produced by
+                      // TorchTPU lowerings are supported.
+               error::kInvalidArgument)
            << "unsupported MLIR type: " << ToString(type);
   }
   return *element_type;
@@ -598,6 +603,49 @@ std::string_view ToShortString(const mlir::ElementType element_type) {
   }
 }
 
+std::string_view FormatElementTypeForError(
+    const mlir::ElementType element_type) {
+  switch (element_type) {
+    // Elements with an at::ScalarType mapping in ToScalarType above.
+    // Deliberately no default case so new mlir::ElementType values are checked
+    // at compile time.
+    case mlir::ElementType::PRED:
+    case mlir::ElementType::I2:
+    case mlir::ElementType::I4:
+    case mlir::ElementType::I8:
+    case mlir::ElementType::I16:
+    case mlir::ElementType::I32:
+    case mlir::ElementType::I64:
+    case mlir::ElementType::UI2:
+    case mlir::ElementType::UI4:
+    case mlir::ElementType::UI8:
+    case mlir::ElementType::UI16:
+    case mlir::ElementType::UI32:
+    case mlir::ElementType::UI64:
+    case mlir::ElementType::BF16:
+    case mlir::ElementType::F16:
+    case mlir::ElementType::F32:
+    case mlir::ElementType::F64:
+    case mlir::ElementType::F4E2M1FN:
+    case mlir::ElementType::F8E4M3:
+    case mlir::ElementType::F8E4M3FN:
+    case mlir::ElementType::F8E4M3FNUZ:
+    case mlir::ElementType::F8E5M2:
+    case mlir::ElementType::F8E5M2FNUZ:
+    case mlir::ElementType::F8E8M0FNU:
+    case mlir::ElementType::COMPLEXF32:
+    case mlir::ElementType::COMPLEXF64:
+      return ToString(element_type);
+    // These types have no at::ScalarType mapping in ToScalarType above.
+    case mlir::ElementType::F6E2M3FN:
+    case mlir::ElementType::F6E3M2FN:
+    case mlir::ElementType::F8E3M4:
+    case mlir::ElementType::F8E4M3B11FNUZ:
+    case mlir::ElementType::F8E5M3FNU:
+      return ToShortString(element_type);
+  }
+}
+
 namespace {
 
 bool IsSupportedBufferType(mlir::ElementType type) {
@@ -660,8 +708,9 @@ template <typename Container>
 
 absl::StatusOr<int64_t> ValidateTensorByteSize(at::IntArrayRef size,
                                                mlir::ElementType element_type) {
-  TT_RET_CHECK(IsSupportedBufferType(element_type),
-               error::kPythonNotImplementedError)
+  TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=All ScalarTypes accepted by
+                 // ToElementType are in IsSupportedBufferType.
+      IsSupportedBufferType(element_type), error::kPythonNotImplementedError)
       << "element type " << ToShortString(element_type)
       << " is not supported as a tensor element type";
   const auto negative_dims = GetNegativeValuesIn(size);
@@ -842,7 +891,7 @@ at::ScalarType ToAccumulateType(at::ScalarType type) {
     case at::ScalarType::Float8_e4m3fnuz:
     case at::ScalarType::Float8_e8m0fnu:
     case at::ScalarType::Float4_e2m1fn_x2:
-#if TT_HAS_FLOAT8_E5M3FNU
+#if TT_TORCH_VERSION_GE(2, 16)
     case at::ScalarType::Float8_e5m3fnu:
 #endif
       return at::ScalarType::Float;

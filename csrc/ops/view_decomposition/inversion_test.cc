@@ -141,8 +141,8 @@ TEST(ComputeInverseViewOperation, ReshapeTensorToScalar) {
       ComputeInverseViewOperation(contiguous_base_shape, contiguous_base_dtype,
                                   view_layout, view_dtype));
   InverseViewOperation expected = {
-      .base_transform = {ReshapePrimitive{.base_sizes = {1, 1},
-                                          .new_sizes = {}}},
+      .base_transform = {
+          ReshapePrimitive{.base_sizes = {1, 1}, .new_sizes = {}}},
       .bitcast_view = {},
       .stages = {InverseViewStage()},
       .final_shape = Shape({}, mlir::ElementType::F32)};
@@ -190,8 +190,8 @@ TEST(ComputeInverseViewOperation, ReshapeTensorToTensor) {
       ComputeInverseViewOperation(contiguous_base_shape, contiguous_base_dtype,
                                   view_layout, view_dtype));
   InverseViewOperation expected = {
-      .base_transform = {ReshapePrimitive{.base_sizes = {27, 2},
-                                          .new_sizes = {6, 9}}},
+      .base_transform = {
+          ReshapePrimitive{.base_sizes = {27, 2}, .new_sizes = {6, 9}}},
       .bitcast_view = {},
       .stages = {InverseViewStage()},
       .final_shape = Shape({6, 9}, mlir::ElementType::F32)};
@@ -217,10 +217,10 @@ TEST(ComputeInverseViewOperation, ReshapeTensorToTensorPreserveBase) {
       .base_transform = {},
       .bitcast_view = {},
       .stages = {InverseViewStage{
-          .forward = {ReshapePrimitive{.base_sizes = {27, 2},
-                                       .new_sizes = {6, 9}}},
-          .inverse = {ReshapePrimitive{.base_sizes = {6, 9},
-                                       .new_sizes = {27, 2}}},
+          .forward = {
+              ReshapePrimitive{.base_sizes = {27, 2}, .new_sizes = {6, 9}}},
+          .inverse = {
+              ReshapePrimitive{.base_sizes = {6, 9}, .new_sizes = {27, 2}}},
       }},
       .final_shape = Shape({27, 2}, mlir::ElementType::F32)};
   EXPECT_EQ(inverse_view_operation.base_transform, expected.base_transform);
@@ -271,17 +271,14 @@ TEST(ComputeInverseViewOperation, SliceTensorLow) {
   InverseViewOperation expected = {
       .base_transform = {},
       .bitcast_view = {},
-      .stages = {InverseViewStage{
-                     .slice = SlicePrimitive{.slice_dims = {{.start_index = 0,
-                                                             .limit_index = 2,
-                                                             .stride = 1},
-                                                            {.start_index = 1,
-                                                             .limit_index = 3,
-                                                             .stride = 1},
-                                                            {.start_index = 1,
-                                                             .limit_index = 4,
-                                                             .stride = 1}}}},
-                 InverseViewStage()},
+      .stages = {
+          InverseViewStage{
+              .slice = SlicePrimitive{
+                  .slice_dims = {
+                      {.start_index = 0, .limit_index = 2, .stride = 1},
+                      {.start_index = 1, .limit_index = 3, .stride = 1},
+                      {.start_index = 1, .limit_index = 4, .stride = 1}}}},
+          InverseViewStage()},
       .final_shape = Shape({2, 3, 4}, mlir::ElementType::F32)};
   EXPECT_EQ(inverse_view_operation.base_transform, expected.base_transform);
   EXPECT_EQ(inverse_view_operation.bitcast_view, expected.bitcast_view);
@@ -305,17 +302,14 @@ TEST(ComputeInverseViewOperation, SliceTensorHigh) {
   InverseViewOperation expected = {
       .base_transform = {},
       .bitcast_view = {},
-      .stages = {InverseViewStage{
-                     .slice = SlicePrimitive{.slice_dims = {{.start_index = 0,
-                                                             .limit_index = 1,
-                                                             .stride = 1},
-                                                            {.start_index = 0,
-                                                             .limit_index = 2,
-                                                             .stride = 1},
-                                                            {.start_index = 0,
-                                                             .limit_index = 3,
-                                                             .stride = 1}}}},
-                 InverseViewStage()},
+      .stages = {
+          InverseViewStage{
+              .slice = SlicePrimitive{
+                  .slice_dims = {
+                      {.start_index = 0, .limit_index = 1, .stride = 1},
+                      {.start_index = 0, .limit_index = 2, .stride = 1},
+                      {.start_index = 0, .limit_index = 3, .stride = 1}}}},
+          InverseViewStage()},
       .final_shape = Shape({2, 3, 4}, mlir::ElementType::F32)};
   EXPECT_EQ(inverse_view_operation.base_transform, expected.base_transform);
   EXPECT_EQ(inverse_view_operation.bitcast_view, expected.bitcast_view);
@@ -340,18 +334,55 @@ TEST(ComputeInverseViewOperation, SliceTensorHighPreserveBase) {
   InverseViewOperation expected = {
       .base_transform = {},
       .bitcast_view = {},
-      .stages = {InverseViewStage{
-                     .slice = SlicePrimitive{.slice_dims = {{.start_index = 0,
-                                                             .limit_index = 1,
-                                                             .stride = 1},
-                                                            {.start_index = 0,
-                                                             .limit_index = 2,
-                                                             .stride = 1},
-                                                            {.start_index = 0,
-                                                             .limit_index = 3,
-                                                             .stride = 1}}}},
-                 InverseViewStage()},
+      .stages = {
+          InverseViewStage{
+              .slice = SlicePrimitive{
+                  .slice_dims = {
+                      {.start_index = 0, .limit_index = 1, .stride = 1},
+                      {.start_index = 0, .limit_index = 2, .stride = 1},
+                      {.start_index = 0, .limit_index = 3, .stride = 1}}}},
+          InverseViewStage()},
       .final_shape = Shape({2, 3, 4}, mlir::ElementType::F32)};
+  EXPECT_EQ(inverse_view_operation.base_transform, expected.base_transform);
+  EXPECT_EQ(inverse_view_operation.bitcast_view, expected.bitcast_view);
+  EXPECT_EQ(inverse_view_operation.stages, expected.stages);
+  EXPECT_EQ(inverse_view_operation.final_shape, expected.final_shape);
+}
+
+TEST(ComputeInverseViewOperation, MovesSliceBeforeReshapeWithNarrowMinorDim) {
+  // Equivalent to torch.empty(2, 128, 4, 2).narrow(0, 1, 1).reshape(128, 8).
+  // Even though (1, 128, 4, 2) takes more TPU tiles than (2048) or (128, 8),
+  // view inversion must still move the slice ahead of the reshape so it
+  // updates the base in-place on dim 0 rather than flattening base_transform
+  // and slicing a flattened 1-D (potentially dynamic) dimension.
+  const Dimensions contiguous_base_shape = {2, 128, 4, 2};
+  const mlir::ElementType contiguous_base_dtype = mlir::ElementType::F32;
+  const StridedLayout view_layout = {
+      .strided_dims = {{.size = 128, .stride = 8}, {.size = 8, .stride = 1}},
+      .storage_offset = 1024};
+  const mlir::ElementType view_dtype = mlir::ElementType::F32;
+
+  TT_ASSERT_OK_AND_ASSIGN(
+      auto inverse_view_operation,
+      ComputeInverseViewOperation(contiguous_base_shape, contiguous_base_dtype,
+                                  view_layout, view_dtype));
+  InverseViewOperation expected = {
+      .base_transform = {},
+      .bitcast_view = {},
+      .stages = {
+          InverseViewStage{
+              .slice = SlicePrimitive{
+                  .slice_dims = {
+                      {.start_index = 1, .limit_index = 2, .stride = 1},
+                      {.start_index = 0, .limit_index = 128, .stride = 1},
+                      {.start_index = 0, .limit_index = 4, .stride = 1},
+                      {.start_index = 0, .limit_index = 2, .stride = 1}}}},
+          InverseViewStage{
+              .forward = {ReshapePrimitive{.base_sizes = {1, 128, 4, 2},
+                                           .new_sizes = {128, 8}}},
+              .inverse = {ReshapePrimitive{.base_sizes = {128, 8},
+                                           .new_sizes = {1, 128, 4, 2}}}}},
+      .final_shape = Shape({2, 128, 4, 2}, mlir::ElementType::F32)};
   EXPECT_EQ(inverse_view_operation.base_transform, expected.base_transform);
   EXPECT_EQ(inverse_view_operation.bitcast_view, expected.bitcast_view);
   EXPECT_EQ(inverse_view_operation.stages, expected.stages);
@@ -381,47 +412,35 @@ TEST(ComputeInverseViewOperation, SliceTensorStridedNonContiguous) {
   InverseViewOperation expected = {
       .base_transform = {},
       .bitcast_view = {},
-      .stages = {InverseViewStage{
-                     .slice = SlicePrimitive{.slice_dims = {{.start_index = 1,
-                                                             .limit_index = 7,
-                                                             .stride = 1}}}},
-                 InverseViewStage{
-                     .forward = {ReshapePrimitive{.base_sizes = {6},
-                                                  .new_sizes = {2, 3}},
-                                 PadPrimitive{
-                                     .pad_dims = {PadDimension(),
-                                                  PadDimension{.high_padding =
-                                                                   1}}},
-                                 ReshapePrimitive{.base_sizes = {2, 4},
-                                                  .new_sizes = {2, 2, 2}}},
-                     .slice = SlicePrimitive{.slice_dims = {{.start_index = 0,
-                                                             .limit_index = 2,
-                                                             .stride = 1},
-                                                            {.start_index = 0,
-                                                             .limit_index = 2,
-                                                             .stride = 1},
-                                                            {.start_index = 0,
-                                                             .limit_index = 1,
-                                                             .stride = 1}}},
-                     .inverse = {ReshapePrimitive{.base_sizes = {2, 2, 2},
-                                                  .new_sizes = {2, 4}},
-                                 SlicePrimitive{
-                                     .slice_dims = {{.start_index = 0,
-                                                     .limit_index = 2,
-                                                     .stride = 1},
-                                                    {.start_index = 0,
-                                                     .limit_index = 3,
-                                                     .stride = 1}}},
-                                 ReshapePrimitive{.base_sizes = {2, 3},
-                                                  .new_sizes = {6}}}},
-                 InverseViewStage{.forward = {ReshapePrimitive{
-                                      .base_sizes =
-                                          {2, 2, 1},
-                                      .new_sizes = {2, 2}}},
-                                  .inverse = {ReshapePrimitive{
-                                      .base_sizes =
-                                          {2, 2},
-                                      .new_sizes = {2, 2, 1}}}}},
+      .stages = {
+          InverseViewStage{.slice =
+                               SlicePrimitive{.slice_dims = {{.start_index = 1,
+                                                              .limit_index = 7,
+                                                              .stride = 1}}}},
+          InverseViewStage{
+              .forward = {
+                  ReshapePrimitive{.base_sizes = {6}, .new_sizes = {2, 3}},
+                  PadPrimitive{.pad_dims = {PadDimension(),
+                                            PadDimension{.high_padding = 1}}},
+                  ReshapePrimitive{.base_sizes = {2, 4},
+                                   .new_sizes = {2, 2, 2}}},
+              .slice = SlicePrimitive{
+                  .slice_dims = {
+                      {.start_index = 0, .limit_index = 2, .stride = 1},
+                      {.start_index = 0, .limit_index = 2, .stride = 1},
+                      {.start_index = 0, .limit_index = 1, .stride = 1}}},
+              .inverse = {
+                  ReshapePrimitive{.base_sizes = {2, 2, 2},
+                                   .new_sizes = {2, 4}},
+                  SlicePrimitive{
+                      .slice_dims = {
+                          {.start_index = 0, .limit_index = 2, .stride = 1},
+                          {.start_index = 0, .limit_index = 3, .stride = 1}}},
+                  ReshapePrimitive{.base_sizes = {2, 3}, .new_sizes = {6}}}},
+          InverseViewStage{.forward = {ReshapePrimitive{.base_sizes = {2, 2, 1},
+                                                        .new_sizes = {2, 2}}},
+                           .inverse = {ReshapePrimitive{
+                               .base_sizes = {2, 2}, .new_sizes = {2, 2, 1}}}}},
       .final_shape = Shape({7}, mlir::ElementType::F32)};
   EXPECT_EQ(inverse_view_operation.base_transform, expected.base_transform);
   EXPECT_EQ(inverse_view_operation.bitcast_view, expected.bitcast_view);
@@ -443,25 +462,23 @@ TEST(ComputeInverseViewOperation, SliceTensorStridedContiguous) {
       ComputeInverseViewOperation(contiguous_base_shape, contiguous_base_dtype,
                                   view_layout, view_dtype));
 
-  InverseViewOperation expected =
-      {.base_transform = {ReshapePrimitive{.base_sizes = {2, 4, 4},
-                                           .new_sizes = {4, 4, 2}}},
-       .bitcast_view = {},
-       .stages =
-           {InverseViewStage{
-                .slice =
-                    SlicePrimitive{
-                        .slice_dims =
-                            {{.start_index = 0, .limit_index = 2, .stride = 1},
+  InverseViewOperation expected = {
+      .base_transform = {
+          ReshapePrimitive{.base_sizes = {2, 4, 4}, .new_sizes = {4, 4, 2}}},
+      .bitcast_view = {},
+      .stages = {InverseViewStage{
+                     .slice = SlicePrimitive{
+                         .slice_dims = {
+                             {.start_index = 0, .limit_index = 2, .stride = 1},
                              {.start_index = 0, .limit_index = 2, .stride = 1},
                              {.start_index = 0, .limit_index = 1, .stride = 1}},
-                    }},
-            InverseViewStage{
-                .forward = {ReshapePrimitive{.base_sizes = {2, 2, 1},
-                                             .new_sizes = {1, 2, 2}}},
-                .inverse = {ReshapePrimitive{.base_sizes = {1, 2, 1},
-                                             .new_sizes = {2, 2, 1}}}}},
-       .final_shape = Shape({4, 4, 2}, mlir::ElementType::F32)};
+                     }},
+                 InverseViewStage{
+                     .forward = {ReshapePrimitive{.base_sizes = {2, 2, 1},
+                                                  .new_sizes = {1, 2, 2}}},
+                     .inverse = {ReshapePrimitive{.base_sizes = {1, 2, 1},
+                                                  .new_sizes = {2, 2, 1}}}}},
+      .final_shape = Shape({4, 4, 2}, mlir::ElementType::F32)};
   EXPECT_EQ(inverse_view_operation.base_transform, expected.base_transform);
   EXPECT_EQ(inverse_view_operation.bitcast_view, expected.bitcast_view);
   EXPECT_EQ(inverse_view_operation.stages, expected.stages);
@@ -489,18 +506,12 @@ TEST(ComputeInverseViewOperation, SliceTensorStridedContiguousPreserveBase) {
       .stages = {InverseViewStage{
                      .forward = {ReshapePrimitive{.base_sizes = {2, 4, 4},
                                                   .new_sizes = {4, 4, 2}}},
-                     .slice =
-                         SlicePrimitive{
-                             .slice_dims = {{.start_index = 0,
-                                             .limit_index = 2,
-                                             .stride = 1},
-                                            {.start_index = 0,
-                                             .limit_index = 2,
-                                             .stride = 1},
-                                            {.start_index = 0,
-                                             .limit_index = 1,
-                                             .stride = 1}},
-                         },
+                     .slice = SlicePrimitive{
+                         .slice_dims = {
+                             {.start_index = 0, .limit_index = 2, .stride = 1},
+                             {.start_index = 0, .limit_index = 2, .stride = 1},
+                             {.start_index = 0, .limit_index = 1, .stride = 1}},
+                     },
                      .inverse = {ReshapePrimitive{.base_sizes = {4, 4, 2},
                                                   .new_sizes = {2, 4, 4}}}},
                  InverseViewStage{
@@ -529,21 +540,19 @@ TEST(ComputeInverseViewOperation, SliceTensorStridedWithLowAndHighIndex) {
                                   view_layout, view_dtype));
 
   InverseViewOperation expected = {
-      .base_transform = {ReshapePrimitive{.base_sizes = {30},
-                                          .new_sizes = {5, 6}}},
+      .base_transform = {
+          ReshapePrimitive{.base_sizes = {30}, .new_sizes = {5, 6}}},
       .bitcast_view = {},
-      .stages = {InverseViewStage{
-                     .slice = SlicePrimitive{.slice_dims = {{.start_index = 0,
-                                                             .limit_index = 3,
-                                                             .stride = 1},
-                                                            {.start_index = 5,
-                                                             .limit_index = 6,
-                                                             .stride = 1}}}},
-                 InverseViewStage{
-                     .forward = {ReshapePrimitive{.base_sizes = {3, 1},
-                                                  .new_sizes = {3}}},
-                     .inverse = {ReshapePrimitive{.base_sizes = {3},
-                                                  .new_sizes = {3, 1}}}}},
+      .stages = {
+          InverseViewStage{
+              .slice = SlicePrimitive{
+                  .slice_dims = {
+                      {.start_index = 0, .limit_index = 3, .stride = 1},
+                      {.start_index = 5, .limit_index = 6, .stride = 1}}}},
+          InverseViewStage{.forward = {ReshapePrimitive{.base_sizes = {3, 1},
+                                                        .new_sizes = {3}}},
+                           .inverse = {ReshapePrimitive{.base_sizes = {3},
+                                                        .new_sizes = {3, 1}}}}},
       .final_shape = Shape({5, 6}, mlir::ElementType::F32)};
   EXPECT_EQ(inverse_view_operation.base_transform, expected.base_transform);
   EXPECT_EQ(inverse_view_operation.bitcast_view, expected.bitcast_view);
@@ -569,22 +578,20 @@ TEST(ComputeInverseViewOperation,
   InverseViewOperation expected = {
       .base_transform = {},
       .bitcast_view = {},
-      .stages = {InverseViewStage{
-                     .forward = {ReshapePrimitive{.base_sizes = {30},
-                                                  .new_sizes = {5, 6}}},
-                     .slice = SlicePrimitive{.slice_dims = {{.start_index = 0,
-                                                             .limit_index = 3,
-                                                             .stride = 1},
-                                                            {.start_index = 5,
-                                                             .limit_index = 6,
-                                                             .stride = 1}}},
-                     .inverse = {ReshapePrimitive{.base_sizes = {5, 6},
-                                                  .new_sizes = {30}}}},
-                 InverseViewStage{
-                     .forward = {ReshapePrimitive{.base_sizes = {3, 1},
-                                                  .new_sizes = {3}}},
-                     .inverse = {ReshapePrimitive{
-                         .base_sizes = {3}, .new_sizes = {3, 1}}}}},
+      .stages = {
+          InverseViewStage{
+              .forward = {
+                  ReshapePrimitive{.base_sizes = {30}, .new_sizes = {5, 6}}},
+              .slice = SlicePrimitive{
+                  .slice_dims = {
+                      {.start_index = 0, .limit_index = 3, .stride = 1},
+                      {.start_index = 5, .limit_index = 6, .stride = 1}}},
+              .inverse = {
+                  ReshapePrimitive{.base_sizes = {5, 6}, .new_sizes = {30}}}},
+          InverseViewStage{.forward = {ReshapePrimitive{.base_sizes = {3, 1},
+                                                        .new_sizes = {3}}},
+                           .inverse = {ReshapePrimitive{.base_sizes = {3},
+                                                        .new_sizes = {3, 1}}}}},
       .final_shape = Shape({30}, mlir::ElementType::F32)};
   EXPECT_EQ(inverse_view_operation.base_transform, expected.base_transform);
   EXPECT_EQ(inverse_view_operation.bitcast_view, expected.bitcast_view);
@@ -610,35 +617,30 @@ TEST(ComputeInverseViewOperation, StridedSliceOfMiddleDimension) {
   // Each row of 12 elements is padded to 16 elements, which can be reshaped
   // to (2, 8) and sliced to (2, 4).
   InverseViewOperation expected = {
-      .base_transform = {ReshapePrimitive{.base_sizes = {2, 3, 4},
-                                          .new_sizes = {2, 12}}},
+      .base_transform = {
+          ReshapePrimitive{.base_sizes = {2, 3, 4}, .new_sizes = {2, 12}}},
       .bitcast_view = {},
-      .stages = {InverseViewStage{
-                     .forward = {PadPrimitive{
-                                     .pad_dims = {PadDimension(),
-                                                  PadDimension{.high_padding =
-                                                                   4}}},
-                                 ReshapePrimitive{.base_sizes = {2, 16},
-                                                  .new_sizes = {2, 2, 8}}},
-                     .slice = SlicePrimitive{.slice_dims = {{.start_index = 0,
-                                                             .limit_index = 2,
-                                                             .stride = 1},
-                                                            {.start_index = 0,
-                                                             .limit_index = 2,
-                                                             .stride = 1},
-                                                            {.start_index = 0,
-                                                             .limit_index = 4,
-                                                             .stride = 1}}},
-                     .inverse = {ReshapePrimitive{.base_sizes = {2, 2, 8},
-                                                  .new_sizes = {2, 16}},
-                                 SlicePrimitive{
-                                     .slice_dims = {{.start_index = 0,
-                                                     .limit_index = 2,
-                                                     .stride = 1},
-                                                    {.start_index = 0,
-                                                     .limit_index = 12,
-                                                     .stride = 1}}}}},
-                 InverseViewStage()},
+      .stages = {
+          InverseViewStage{
+              .forward = {
+                  PadPrimitive{.pad_dims = {PadDimension(),
+                                            PadDimension{.high_padding = 4}}},
+                  ReshapePrimitive{.base_sizes = {2, 16},
+                                   .new_sizes = {2, 2, 8}}},
+              .slice = SlicePrimitive{
+                  .slice_dims = {
+                      {.start_index = 0, .limit_index = 2, .stride = 1},
+                      {.start_index = 0, .limit_index = 2, .stride = 1},
+                      {.start_index = 0, .limit_index = 4, .stride = 1}}},
+              .inverse = {ReshapePrimitive{.base_sizes = {2, 2, 8},
+                                           .new_sizes = {2, 16}},
+                          SlicePrimitive{.slice_dims = {{.start_index = 0,
+                                                         .limit_index = 2,
+                                                         .stride = 1},
+                                                        {.start_index = 0,
+                                                         .limit_index = 12,
+                                                         .stride = 1}}}}},
+          InverseViewStage()},
       .final_shape = Shape({2, 12}, mlir::ElementType::F32)};
   EXPECT_EQ(inverse_view_operation.base_transform, expected.base_transform);
   EXPECT_EQ(inverse_view_operation.bitcast_view, expected.bitcast_view);
@@ -667,36 +669,31 @@ TEST(ComputeInverseViewOperation, StridedSliceOfMiddleDimensionWithUnitDim) {
   InverseViewOperation expected = {
       .base_transform = {},
       .bitcast_view = {},
-      .stages = {InverseViewStage{
-                     .forward = {PadPrimitive{
-                                     .pad_dims = {PadDimension(),
-                                                  PadDimension{.high_padding =
-                                                                   16}}},
-                                 ReshapePrimitive{.base_sizes = {12, 48},
-                                                  .new_sizes = {12, 2, 24}}},
-                     .slice = SlicePrimitive{.slice_dims = {{.start_index = 0,
-                                                             .limit_index = 12,
-                                                             .stride = 1},
-                                                            {.start_index = 0,
-                                                             .limit_index = 2,
-                                                             .stride = 1},
-                                                            {.start_index = 0,
-                                                             .limit_index = 8,
-                                                             .stride = 1}}},
-                     .inverse = {ReshapePrimitive{.base_sizes = {12, 2, 24},
-                                                  .new_sizes = {12, 48}},
-                                 SlicePrimitive{
-                                     .slice_dims = {{.start_index = 0,
-                                                     .limit_index = 12,
-                                                     .stride = 1},
-                                                    {.start_index = 0,
-                                                     .limit_index = 32,
-                                                     .stride = 1}}}}},
-                 InverseViewStage{
-                     .forward = {ReshapePrimitive{.base_sizes = {12, 2, 8},
-                                                  .new_sizes = {12, 2, 8, 1}}},
-                     .inverse = {ReshapePrimitive{.base_sizes = {12, 2, 8, 1},
-                                                  .new_sizes = {12, 2, 8}}}}},
+      .stages = {
+          InverseViewStage{
+              .forward = {
+                  PadPrimitive{.pad_dims = {PadDimension(),
+                                            PadDimension{.high_padding = 16}}},
+                  ReshapePrimitive{.base_sizes = {12, 48},
+                                   .new_sizes = {12, 2, 24}}},
+              .slice = SlicePrimitive{
+                  .slice_dims = {
+                      {.start_index = 0, .limit_index = 12, .stride = 1},
+                      {.start_index = 0, .limit_index = 2, .stride = 1},
+                      {.start_index = 0, .limit_index = 8, .stride = 1}}},
+              .inverse = {ReshapePrimitive{.base_sizes = {12, 2, 24},
+                                           .new_sizes = {12, 48}},
+                          SlicePrimitive{.slice_dims = {{.start_index = 0,
+                                                         .limit_index = 12,
+                                                         .stride = 1},
+                                                        {.start_index = 0,
+                                                         .limit_index = 32,
+                                                         .stride = 1}}}}},
+          InverseViewStage{
+              .forward = {ReshapePrimitive{.base_sizes = {12, 2, 8},
+                                           .new_sizes = {12, 2, 8, 1}}},
+              .inverse = {ReshapePrimitive{.base_sizes = {12, 2, 8, 1},
+                                           .new_sizes = {12, 2, 8}}}}},
       .final_shape = Shape({12, 32}, mlir::ElementType::F32)};
   EXPECT_EQ(inverse_view_operation.base_transform, expected.base_transform);
   EXPECT_EQ(inverse_view_operation.bitcast_view, expected.bitcast_view);
@@ -716,8 +713,8 @@ TEST(ComputeInverseViewOperation, NoDtypeChange) {
       ComputeInverseViewOperation(contiguous_base_shape, contiguous_base_dtype,
                                   view_layout, view_dtype));
   InverseViewOperation expected = {
-      .base_transform = {ReshapePrimitive{.base_sizes = {2, 3, 4},
-                                          .new_sizes = {4, 3, 2}}},
+      .base_transform = {
+          ReshapePrimitive{.base_sizes = {2, 3, 4}, .new_sizes = {4, 3, 2}}},
       .bitcast_view = {},
       .stages = {InverseViewStage()},
       .final_shape = Shape({4, 3, 2}, mlir::ElementType::F32)};
@@ -740,8 +737,8 @@ TEST(ComputeInverseViewOperation, RealToRealSameSize) {
                                   view_layout, view_dtype));
   // Prefers casting into the base dtype.
   InverseViewOperation expected = {
-      .base_transform = {ReshapePrimitive{.base_sizes = {2, 3, 4},
-                                          .new_sizes = {4, 3, 2}}},
+      .base_transform = {
+          ReshapePrimitive{.base_sizes = {2, 3, 4}, .new_sizes = {4, 3, 2}}},
       .bitcast_view = {RealToRealBitcast{.from_type = mlir::ElementType::UI32,
                                          .to_type = mlir::ElementType::F32}},
       .stages = {InverseViewStage()},
@@ -794,8 +791,8 @@ TEST(ComputeInverseViewOperation, RealToRealLargerSize) {
       ComputeInverseViewOperation(contiguous_base_shape, contiguous_base_dtype,
                                   view_layout, view_dtype));
   InverseViewOperation expected = {
-      .base_transform = {ReshapePrimitive{.base_sizes = {2, 3, 4},
-                                          .new_sizes = {3, 2, 2, 2}}},
+      .base_transform = {
+          ReshapePrimitive{.base_sizes = {2, 3, 4}, .new_sizes = {3, 2, 2, 2}}},
       .bitcast_view = {RealToRealBitcast{.from_type = mlir::ElementType::UI64,
                                          .to_type = mlir::ElementType::F32}},
       .stages = {InverseViewStage()},
@@ -853,10 +850,10 @@ TEST(ComputeInverseViewOperation, RealToRealSmallerSize) {
       ComputeInverseViewOperation(contiguous_base_shape, contiguous_base_dtype,
                                   view_layout, view_dtype));
   InverseViewOperation expected = {
-      .base_transform = {RealToRealBitcast{.from_type = mlir::ElementType::UI64,
-                                           .to_type = mlir::ElementType::F32},
-                         ReshapePrimitive{.base_sizes = {2, 3, 4, 2},
-                                          .new_sizes = {4, 3, 4}}},
+      .base_transform = {
+          RealToRealBitcast{.from_type = mlir::ElementType::UI64,
+                            .to_type = mlir::ElementType::F32},
+          ReshapePrimitive{.base_sizes = {2, 3, 4, 2}, .new_sizes = {4, 3, 4}}},
       .bitcast_view = {},
       .stages = {InverseViewStage()},
       .final_shape = Shape({4, 3, 4}, mlir::ElementType::F32)};
@@ -911,8 +908,8 @@ TEST(ComputeInverseViewOperation, BoolToBool) {
                                   view_layout, view_dtype));
   // bool-to-bool is also a no-op, same as any other no-op typecast.
   InverseViewOperation expected = {
-      .base_transform = {ReshapePrimitive{.base_sizes = {2, 3, 4},
-                                          .new_sizes = {4, 3, 2}}},
+      .base_transform = {
+          ReshapePrimitive{.base_sizes = {2, 3, 4}, .new_sizes = {4, 3, 2}}},
       .bitcast_view = {},
       .stages = {InverseViewStage()},
       .final_shape = Shape({4, 3, 2}, mlir::ElementType::PRED)};
@@ -964,10 +961,10 @@ TEST(ComputeInverseViewOperation, BoolToByte) {
                                   view_layout, view_dtype));
   // Writes to booleans force the base to be stored as UI8.
   InverseViewOperation expected = {
-      .base_transform = {RealToRealBitcast{.from_type = mlir::ElementType::PRED,
-                                           .to_type = mlir::ElementType::UI8},
-                         ReshapePrimitive{.base_sizes = {2, 3, 4},
-                                          .new_sizes = {4, 3, 2}}},
+      .base_transform = {
+          RealToRealBitcast{.from_type = mlir::ElementType::PRED,
+                            .to_type = mlir::ElementType::UI8},
+          ReshapePrimitive{.base_sizes = {2, 3, 4}, .new_sizes = {4, 3, 2}}},
       .bitcast_view = {},
       .stages = {InverseViewStage()},
       .final_shape = Shape({4, 3, 2}, mlir::ElementType::UI8)};
@@ -1023,10 +1020,10 @@ TEST(ComputeInverseViewOperation, BoolToLargerSize) {
   // Writes to booleans force the base to be stored as UI8, and we also need
   // to cast the write to UI8.
   InverseViewOperation expected = {
-      .base_transform = {RealToRealBitcast{.from_type = mlir::ElementType::PRED,
-                                           .to_type = mlir::ElementType::UI8},
-                         ReshapePrimitive{.base_sizes = {2, 3, 4},
-                                          .new_sizes = {3, 2, 4}}},
+      .base_transform = {
+          RealToRealBitcast{.from_type = mlir::ElementType::PRED,
+                            .to_type = mlir::ElementType::UI8},
+          ReshapePrimitive{.base_sizes = {2, 3, 4}, .new_sizes = {3, 2, 4}}},
       .bitcast_view = {RealToRealBitcast{.from_type = mlir::ElementType::F32,
                                          .to_type = mlir::ElementType::UI8}},
       .stages = {InverseViewStage()},
@@ -1087,10 +1084,10 @@ TEST(ComputeInverseViewOperation, LargerSizeToBool) {
       ComputeInverseViewOperation(contiguous_base_shape, contiguous_base_dtype,
                                   view_layout, view_dtype));
   InverseViewOperation expected = {
-      .base_transform = {RealToRealBitcast{.from_type = mlir::ElementType::BF16,
-                                           .to_type = mlir::ElementType::UI8},
-                         ReshapePrimitive{.base_sizes = {2, 3, 4, 2},
-                                          .new_sizes = {4, 3, 4}}},
+      .base_transform = {
+          RealToRealBitcast{.from_type = mlir::ElementType::BF16,
+                            .to_type = mlir::ElementType::UI8},
+          ReshapePrimitive{.base_sizes = {2, 3, 4, 2}, .new_sizes = {4, 3, 4}}},
       .bitcast_view = {RealToRealBitcast{.from_type = mlir::ElementType::PRED,
                                          .to_type = mlir::ElementType::UI8}},
       .stages = {InverseViewStage()},
@@ -1148,8 +1145,8 @@ TEST(ComputeInverseViewOperation, ByteToBool) {
                                   view_layout, view_dtype));
   // Base is already stored as UI8, so no bitcasting is needed.
   InverseViewOperation expected = {
-      .base_transform = {ReshapePrimitive{.base_sizes = {2, 3, 4},
-                                          .new_sizes = {4, 3, 2}}},
+      .base_transform = {
+          ReshapePrimitive{.base_sizes = {2, 3, 4}, .new_sizes = {4, 3, 2}}},
       .bitcast_view = {RealToRealBitcast{.from_type = mlir::ElementType::PRED,
                                          .to_type = mlir::ElementType::UI8}},
       .stages = {InverseViewStage()},
@@ -1203,13 +1200,12 @@ TEST(ComputeInverseViewOperation, ViewAsReal) {
       ComputeInverseViewOperation(contiguous_base_shape, contiguous_base_dtype,
                                   view_layout, view_dtype));
   InverseViewOperation expected = {
-      .base_transform = {ComplexToRealBitcast{
-                             .complex_element_type =
-                                 ComplexElementType::kComplexFloat,
-                             .bitcast_type =
-                                 ComplexToRealBitcastType::kViewAsReal},
-                         ReshapePrimitive{.base_sizes = {2, 3, 4, 2},
-                                          .new_sizes = {2, 2, 4, 3}}},
+      .base_transform = {
+          ComplexToRealBitcast{
+              .complex_element_type = ComplexElementType::kComplexFloat,
+              .bitcast_type = ComplexToRealBitcastType::kViewAsReal},
+          ReshapePrimitive{.base_sizes = {2, 3, 4, 2},
+                           .new_sizes = {2, 2, 4, 3}}},
       .bitcast_view = {},
       .stages = {InverseViewStage()},
       .final_shape = Shape({2, 2, 4, 3}, mlir::ElementType::F32)};
@@ -1235,12 +1231,12 @@ TEST(ComputeInverseViewOperation, ViewAsRealPreserveBase) {
       .base_transform = {},
       .bitcast_view = {},
       .stages = {InverseViewStage{
-          .forward =
-              {ComplexToRealBitcast{
-                   .complex_element_type = ComplexElementType::kComplexFloat,
-                   .bitcast_type = ComplexToRealBitcastType::kViewAsReal},
-               ReshapePrimitive{.base_sizes = {2, 3, 4, 2},
-                                .new_sizes = {2, 2, 4, 3}}},
+          .forward = {
+              ComplexToRealBitcast{
+                  .complex_element_type = ComplexElementType::kComplexFloat,
+                  .bitcast_type = ComplexToRealBitcastType::kViewAsReal},
+              ReshapePrimitive{.base_sizes = {2, 3, 4, 2},
+                               .new_sizes = {2, 2, 4, 3}}},
           .inverse = {ReshapePrimitive{.base_sizes = {2, 2, 4, 3},
                                        .new_sizes = {2, 3, 4, 2}},
                       ViewAsComplex{.complex_element_type =
@@ -1334,25 +1330,23 @@ TEST(ComputeInverseViewOperation, RealPartPreserveBase) {
   InverseViewOperation expected = {
       .base_transform = {},
       .bitcast_view = {},
-      .stages = {InverseViewStage{
-                     .forward = {ComplexToRealBitcast{
-                         .complex_element_type =
-                             ComplexElementType::kComplexFloat,
-                         .bitcast_type =
-                             ComplexToRealBitcastType::kViewAsReal}},
-                     .slice = std::move(expected_slice),
-                     .inverse = {ViewAsComplex{
-                                     .complex_element_type =
-                                         ComplexElementType::kComplexFloat},
-                                 ReshapePrimitive{.base_sizes = {2, 3, 4, 1},
-                                                  .new_sizes = {2, 3, 4}}}},
-                 InverseViewStage{
-                     .forward = {ReshapePrimitive{.base_sizes = {2, 3, 4, 1},
-                                                  .new_sizes = {2, 3, 4}},
-                                 TransposePrimitive{.permutation = {0, 2, 1}}},
-                     .inverse = {TransposePrimitive{.permutation = {0, 2, 1}},
-                                 ReshapePrimitive{.base_sizes = {2, 3, 4},
-                                                  .new_sizes = {2, 3, 4, 1}}}}},
+      .stages = {
+          InverseViewStage{
+              .forward = {ComplexToRealBitcast{
+                  .complex_element_type = ComplexElementType::kComplexFloat,
+                  .bitcast_type = ComplexToRealBitcastType::kViewAsReal}},
+              .slice = std::move(expected_slice),
+              .inverse = {ViewAsComplex{.complex_element_type =
+                                            ComplexElementType::kComplexFloat},
+                          ReshapePrimitive{.base_sizes = {2, 3, 4, 1},
+                                           .new_sizes = {2, 3, 4}}}},
+          InverseViewStage{
+              .forward = {ReshapePrimitive{.base_sizes = {2, 3, 4, 1},
+                                           .new_sizes = {2, 3, 4}},
+                          TransposePrimitive{.permutation = {0, 2, 1}}},
+              .inverse = {TransposePrimitive{.permutation = {0, 2, 1}},
+                          ReshapePrimitive{.base_sizes = {2, 3, 4},
+                                           .new_sizes = {2, 3, 4, 1}}}}},
       .final_shape = Shape({2, 3, 4}, mlir::ElementType::COMPLEXF32)};
   EXPECT_EQ(inverse_view_operation.base_transform, expected.base_transform);
   EXPECT_EQ(inverse_view_operation.bitcast_view, expected.bitcast_view);
@@ -1443,25 +1437,23 @@ TEST(ComputeInverseViewOperation, ImaginaryPartPreserveBase) {
   InverseViewOperation expected = {
       .base_transform = {},
       .bitcast_view = {},
-      .stages = {InverseViewStage{
-                     .forward = {ComplexToRealBitcast{
-                         .complex_element_type =
-                             ComplexElementType::kComplexFloat,
-                         .bitcast_type =
-                             ComplexToRealBitcastType::kViewAsReal}},
-                     .slice = std::move(expected_slice),
-                     .inverse = {ViewAsComplex{
-                                     .complex_element_type =
-                                         ComplexElementType::kComplexFloat},
-                                 ReshapePrimitive{.base_sizes = {2, 3, 4, 1},
-                                                  .new_sizes = {2, 3, 4}}}},
-                 InverseViewStage{
-                     .forward = {ReshapePrimitive{.base_sizes = {2, 3, 4, 1},
-                                                  .new_sizes = {2, 3, 4}},
-                                 TransposePrimitive{.permutation = {0, 2, 1}}},
-                     .inverse = {TransposePrimitive{.permutation = {0, 2, 1}},
-                                 ReshapePrimitive{.base_sizes = {2, 3, 4},
-                                                  .new_sizes = {2, 3, 4, 1}}}}},
+      .stages = {
+          InverseViewStage{
+              .forward = {ComplexToRealBitcast{
+                  .complex_element_type = ComplexElementType::kComplexFloat,
+                  .bitcast_type = ComplexToRealBitcastType::kViewAsReal}},
+              .slice = std::move(expected_slice),
+              .inverse = {ViewAsComplex{.complex_element_type =
+                                            ComplexElementType::kComplexFloat},
+                          ReshapePrimitive{.base_sizes = {2, 3, 4, 1},
+                                           .new_sizes = {2, 3, 4}}}},
+          InverseViewStage{
+              .forward = {ReshapePrimitive{.base_sizes = {2, 3, 4, 1},
+                                           .new_sizes = {2, 3, 4}},
+                          TransposePrimitive{.permutation = {0, 2, 1}}},
+              .inverse = {TransposePrimitive{.permutation = {0, 2, 1}},
+                          ReshapePrimitive{.base_sizes = {2, 3, 4},
+                                           .new_sizes = {2, 3, 4, 1}}}}},
       .final_shape = Shape({2, 3, 4}, mlir::ElementType::COMPLEXF32)};
   EXPECT_EQ(inverse_view_operation.base_transform, expected.base_transform);
   EXPECT_EQ(inverse_view_operation.bitcast_view, expected.bitcast_view);
@@ -1539,15 +1531,14 @@ TEST(ComputeInverseViewOperation, ComplexF32ToComplexF64) {
   InverseViewOperation expected = {
       .base_transform = {ReshapePrimitive{.base_sizes = {2, 3, 4},
                                           .new_sizes = {2, 3, 2, 2, 1}}},
-      .bitcast_view = {ComplexToRealBitcast{
-                           .complex_element_type =
-                               ComplexElementType::kComplexDouble,
-                           .bitcast_type =
-                               ComplexToRealBitcastType::kViewAsReal},
-                       RealToRealBitcast{.from_type = mlir::ElementType::F64,
-                                         .to_type = mlir::ElementType::F32},
-                       ViewAsComplex{.complex_element_type =
-                                         ComplexElementType::kComplexFloat}},
+      .bitcast_view = {
+          ComplexToRealBitcast{
+              .complex_element_type = ComplexElementType::kComplexDouble,
+              .bitcast_type = ComplexToRealBitcastType::kViewAsReal},
+          RealToRealBitcast{.from_type = mlir::ElementType::F64,
+                            .to_type = mlir::ElementType::F32},
+          ViewAsComplex{.complex_element_type =
+                            ComplexElementType::kComplexFloat}},
       .stages = {InverseViewStage()},
       .final_shape = Shape({2, 3, 2, 2, 1}, mlir::ElementType::COMPLEXF32)};
   EXPECT_EQ(inverse_view_operation.base_transform, expected.base_transform);
@@ -1572,15 +1563,14 @@ TEST(ComputeInverseViewOperation, ComplexF32ToComplexF64PreserveBase) {
   // View gets cast from C64 -> F64 -> F32 -> C32.
   InverseViewOperation expected = {
       .base_transform = {},
-      .bitcast_view = {ComplexToRealBitcast{
-                           .complex_element_type =
-                               ComplexElementType::kComplexDouble,
-                           .bitcast_type =
-                               ComplexToRealBitcastType::kViewAsReal},
-                       RealToRealBitcast{.from_type = mlir::ElementType::F64,
-                                         .to_type = mlir::ElementType::F32},
-                       ViewAsComplex{.complex_element_type =
-                                         ComplexElementType::kComplexFloat}},
+      .bitcast_view = {
+          ComplexToRealBitcast{
+              .complex_element_type = ComplexElementType::kComplexDouble,
+              .bitcast_type = ComplexToRealBitcastType::kViewAsReal},
+          RealToRealBitcast{.from_type = mlir::ElementType::F64,
+                            .to_type = mlir::ElementType::F32},
+          ViewAsComplex{.complex_element_type =
+                            ComplexElementType::kComplexFloat}},
       .stages = {InverseViewStage{
           .forward = {ReshapePrimitive{.base_sizes = {2, 3, 4},
                                        .new_sizes = {2, 3, 2, 2, 1}}},
@@ -1607,17 +1597,16 @@ TEST(ComputeInverseViewOperation, ComplexF64ToComplexF32) {
                                   view_layout, view_dtype));
   // Base gets cast from C64 -> F64 -> F32 -> C32.
   InverseViewOperation expected = {
-      .base_transform = {ComplexToRealBitcast{
-                             .complex_element_type =
-                                 ComplexElementType::kComplexDouble,
-                             .bitcast_type =
-                                 ComplexToRealBitcastType::kViewAsReal},
-                         RealToRealBitcast{.from_type = mlir::ElementType::F64,
-                                           .to_type = mlir::ElementType::F32},
-                         ViewAsComplex{.complex_element_type =
-                                           ComplexElementType::kComplexFloat},
-                         ReshapePrimitive{.base_sizes = {2, 3, 2, 2, 1},
-                                          .new_sizes = {4, 3, 2}}},
+      .base_transform = {
+          ComplexToRealBitcast{
+              .complex_element_type = ComplexElementType::kComplexDouble,
+              .bitcast_type = ComplexToRealBitcastType::kViewAsReal},
+          RealToRealBitcast{.from_type = mlir::ElementType::F64,
+                            .to_type = mlir::ElementType::F32},
+          ViewAsComplex{.complex_element_type =
+                            ComplexElementType::kComplexFloat},
+          ReshapePrimitive{.base_sizes = {2, 3, 2, 2, 1},
+                           .new_sizes = {4, 3, 2}}},
       .bitcast_view = {},
       .stages = {InverseViewStage()},
       .final_shape = Shape({4, 3, 2}, mlir::ElementType::COMPLEXF32)};
@@ -1646,42 +1635,38 @@ TEST(ComputeInverseViewOperation, ComplexF64ToComplexF32PreserveBase) {
   //   c32[4, 3, 2] -> c32[2, 3, 2, 2, 1] -> f32[2, 3, 2, 2, 1, 2]
   //     -> f32[2, 3, 2, 2, 2] -> f64[2, 3, 2, 2] -> c64[2, 3, 2, 1]
   //     -> c64[2, 3, 2]
-  InverseViewOperation expected =
-      {.base_transform = {},
-       .bitcast_view = {},
-       .stages =
-           {
-               InverseViewStage{
-                   .forward =
-                       {ComplexToRealBitcast{
-                            .complex_element_type =
-                                ComplexElementType::kComplexDouble,
-                            .bitcast_type =
-                                ComplexToRealBitcastType::kViewAsReal},
-                        RealToRealBitcast{.from_type = mlir::ElementType::F64,
-                                          .to_type = mlir::ElementType::F32},
-                        ViewAsComplex{.complex_element_type =
-                                          ComplexElementType::kComplexFloat},
-                        ReshapePrimitive{.base_sizes = {2, 3, 2, 2, 1},
-                                         .new_sizes = {4, 3, 2}}},
-                   .inverse =
-                       {ReshapePrimitive{.base_sizes = {4, 3, 2},
-                                         .new_sizes = {2, 3, 2, 2, 1}},
-                        ComplexToRealBitcast{
-                            .complex_element_type =
-                                ComplexElementType::kComplexFloat,
-                            .bitcast_type =
-                                ComplexToRealBitcastType::kViewAsReal},
-                        ReshapePrimitive{.base_sizes = {2, 3, 2, 2, 1, 2},
-                                         .new_sizes = {2, 3, 2, 2, 2}},
-                        RealToRealBitcast{.from_type = mlir::ElementType::F32,
-                                          .to_type = mlir::ElementType::F64},
-                        ViewAsComplex{.complex_element_type =
-                                          ComplexElementType::kComplexDouble},
-                        ReshapePrimitive{.base_sizes = {2, 3, 2, 1},
-                                         .new_sizes = {2, 3, 2}}}},
-           },
-       .final_shape = Shape({2, 3, 2}, mlir::ElementType::COMPLEXF64)};
+  InverseViewOperation expected = {
+      .base_transform = {},
+      .bitcast_view = {},
+      .stages = {
+          InverseViewStage{
+              .forward = {
+                  ComplexToRealBitcast{
+                      .complex_element_type =
+                          ComplexElementType::kComplexDouble,
+                      .bitcast_type = ComplexToRealBitcastType::kViewAsReal},
+                  RealToRealBitcast{.from_type = mlir::ElementType::F64,
+                                    .to_type = mlir::ElementType::F32},
+                  ViewAsComplex{.complex_element_type =
+                                    ComplexElementType::kComplexFloat},
+                  ReshapePrimitive{.base_sizes = {2, 3, 2, 2, 1},
+                                   .new_sizes = {4, 3, 2}}},
+              .inverse = {
+                  ReshapePrimitive{.base_sizes = {4, 3, 2},
+                                   .new_sizes = {2, 3, 2, 2, 1}},
+                  ComplexToRealBitcast{
+                      .complex_element_type = ComplexElementType::kComplexFloat,
+                      .bitcast_type = ComplexToRealBitcastType::kViewAsReal},
+                  ReshapePrimitive{.base_sizes = {2, 3, 2, 2, 1, 2},
+                                   .new_sizes = {2, 3, 2, 2, 2}},
+                  RealToRealBitcast{.from_type = mlir::ElementType::F32,
+                                    .to_type = mlir::ElementType::F64},
+                  ViewAsComplex{.complex_element_type =
+                                    ComplexElementType::kComplexDouble},
+                  ReshapePrimitive{.base_sizes = {2, 3, 2, 1},
+                                   .new_sizes = {2, 3, 2}}}},
+      },
+      .final_shape = Shape({2, 3, 2}, mlir::ElementType::COMPLEXF64)};
   EXPECT_EQ(inverse_view_operation.base_transform, expected.base_transform);
   EXPECT_EQ(inverse_view_operation.bitcast_view, expected.bitcast_view);
   EXPECT_EQ(inverse_view_operation.stages, expected.stages);

@@ -31,10 +31,12 @@
 #include "absl/types/span.h"
 #include "c10/util/Optional.h"
 #include "csrc/common/aten_utils.h"
+#include "csrc/common/cache_key.h"
 #include "csrc/common/dimension_types.h"
 #include "csrc/common/dtype.h"
 #include "csrc/common/error_utils.h"
 #include "csrc/common/to_string.h"
+#include "csrc/common/utils.h"
 #include "csrc/eager/device_buffer.h"
 #include "csrc/eager/op_dispatcher.h"
 #include "csrc/eager/tensor_to_buffer.h"
@@ -44,17 +46,31 @@
 #include "csrc/ops/op_names.h"
 #include "stablehlo/integrations/cpp/builder/AttrTypeBuilderUtil.h"
 #include "stablehlo/integrations/cpp/builder/MlirBuilder.h"
-#include "xla/xla_data.pb.h"
 
 namespace torch_tpu {
 
 namespace {
 
 absl::Status ValidateInputs(const at::Tensor& input,
-                            const at::IntArrayRef normalized_shape) {
+                            const at::IntArrayRef normalized_shape,
+                            const std::optional<at::Tensor>& weight,
+                            const std::optional<at::Tensor>& bias) {
   TT_RET_CHECK(IsFloatingPoint(input), error::kInvalidArgument)
       << "expected the input dtype to be floating point, got "
       << ToString(input.scalar_type());
+
+  // The parameters may have a different floating point dtype than the input
+  // (e.g. float32 parameters with a bfloat16 input under autocast), but must
+  // not be silently converted from a non-floating point dtype.
+  TT_RET_CHECK(!weight.has_value() || IsFloatingPoint(*weight),
+               error::kInvalidArgument)
+      << "expected the weight dtype to be floating point, got "
+      << ToString(weight->scalar_type());
+
+  TT_RET_CHECK(!bias.has_value() || IsFloatingPoint(*bias),
+               error::kInvalidArgument)
+      << "expected the bias dtype to be floating point, got "
+      << ToString(bias->scalar_type());
 
   TT_RET_CHECK(!normalized_shape.empty(), error::kInvalidArgument)
       << "the normalized shape must have >= 1 dimensions";
@@ -76,10 +92,11 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> AtenNativeLayerNorm(
   TT_KERNEL(
       OpName::kLayerNorm, param_keys,
       (input, normalized_shape, weight_opt, bias_opt, eps), {
-        TT_THROW_IF_ERROR(ValidateInputs(input, normalized_shape));
-
         const auto sanitized_weight = SanitizeOptionalTensor(weight_opt);
         const auto sanitized_bias = SanitizeOptionalTensor(bias_opt);
+        TT_THROW_IF_ERROR(ValidateInputs(input, normalized_shape,
+                                         sanitized_weight, sanitized_bias));
+
         const bool has_weight = sanitized_weight.has_value();
         const bool has_bias = sanitized_bias.has_value();
         const size_t normalized_shape_dims = normalized_shape.size();
@@ -180,8 +197,6 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> AtenLayerNormBackward(
       (dY, input, normalized_shape, mean, rstd, weight_opt, bias_opt,
        grad_input_mask),
       {
-        TT_THROW_IF_ERROR(ValidateInputs(input, normalized_shape));
-
         // Alias input to x, for readability.
         const at::Tensor& x = input;
 
@@ -190,14 +205,36 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> AtenLayerNormBackward(
         // from dy.
         const auto sanitized_bias = SanitizeOptionalTensor(bias_opt);
         const auto sanitized_weight = SanitizeOptionalTensor(weight_opt);
+        TT_THROW_IF_ERROR(ValidateInputs(input, normalized_shape,
+                                         sanitized_weight, sanitized_bias));
+
         const bool compute_dbeta = sanitized_bias.has_value();
         const bool has_weight = sanitized_weight.has_value();
 
+        // Get output dtypes. The parameter gradients have the dtypes of the
+        // parameters, which may differ from the input dtype (e.g. under
+        // autocast).
+        TT_ASSIGN_OR_THROW(const auto output_dtype,
+                           ConvertTo<mlir::ElementType>(x.scalar_type()));
+        mlir::ElementType grad_weight_dtype = output_dtype;
+        if (has_weight) {
+          TT_ASSIGN_OR_THROW(
+              grad_weight_dtype,
+              ConvertTo<mlir::ElementType>(sanitized_weight->scalar_type()));
+        }
+        std::optional<mlir::ElementType> bias_dtype;
+        if (compute_dbeta) {
+          TT_ASSIGN_OR_THROW(bias_dtype, ConvertTo<mlir::ElementType>(
+                                             sanitized_bias->scalar_type()));
+        }
+
         Dimensions normalized_shape_vec = CopyIntVector(normalized_shape);
-        auto op_builder = [has_weight, compute_dbeta, normalized_shape_vec](
-                              absl::Span<const mlir::MlirOp> inputs,
-                              mlir::MlirBuilder& builder)
-            -> absl::StatusOr<MlirOpResults<3>> {
+        // Builds all the gradients. Each op below returns some of them, and XLA
+        // removes the computation of the others.
+        const auto build_gradients =
+            [has_weight, bias_dtype,
+             normalized_shape_vec](absl::Span<const mlir::MlirOp> inputs)
+            -> absl::StatusOr<LayerNormBackwardShloResults> {
           std::optional<mlir::MlirOp> weight_op;
           auto dy = inputs[0];
           auto x = inputs[1];
@@ -212,24 +249,13 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> AtenLayerNormBackward(
                 inputs.size(), 4);
           }
 
-          TT_ASSIGN_OR_RETURN(
-              LayerNormBackwardShloResults results,
-              BuildLayerNormBackwardShlo(dy, x, mean, rstd, weight_op,
-                                         normalized_shape_vec, compute_dbeta));
-          return {{results.grad_input, results.grad_weight, results.grad_bias}};
+          return BuildLayerNormBackwardShlo(dy, x, mean, rstd, weight_op,
+                                            normalized_shape_vec, bias_dtype);
         };
 
-        // Get output dtype and output dims.
-        TT_ASSIGN_OR_THROW(const auto output_dtype,
-                           ConvertTo<mlir::ElementType>(x.scalar_type()));
         const auto elem_dtype = output_dtype;
 
         Dimensions input_dims = CopyIntVector(x.sizes());
-        Dimensions normalized_dims = CopyIntVector(normalized_shape);
-        Dimensions weight_grad_dims =
-            has_weight ? normalized_dims : Dimensions();
-        Dimensions bias_grad_dims =
-            compute_dbeta ? normalized_dims : Dimensions();
 
         // Build inputs for the op.
         std::vector<at::Tensor> inputs = {dY, x, mean, rstd};
@@ -237,23 +263,75 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> AtenLayerNormBackward(
           inputs.push_back(*sanitized_weight);
         }
 
-        TT_ASSIGN_OR_THROW(
-            (auto [grad_input_buf, grad_weight_buf, grad_bias_buf]),
-            (DispatchOp<kDynamicSize, 3>(
-                std::move(op_builder), inputs,
-                {.out_dtypes = {elem_dtype, elem_dtype, elem_dtype},
-                 .out_dims_list = {input_dims, weight_grad_dims,
-                                   bias_grad_dims},
-                 .op_param_cache_keys = std::move(param_keys)})));
+        // The input gradient is dispatched as its own op, apart from the
+        // parameter gradients. The outputs of one op share a
+        // `DeviceBufferList`, which frees its device memory only when all of
+        // them are dead, so a single op would keep the activation-sized input
+        // gradient allocated for as long as a parameter's `.grad` lives. The
+        // parameter gradients are small, so they share an op.
+        at::Tensor grad_input;  // UNINITIALIZED_TENSOR_OK
+        if (grad_input_mask[0]) {
+          // The "gradient" key tells the two ops apart in the compilation
+          // cache. The key also holds the whole `grad_input_mask`, although
+          // neither op depends on it.
+          OpParamCacheKeys grad_input_keys = param_keys.Clone();
+          TT_THROW_IF_ERROR(grad_input_keys.SetParam("gradient", "input"));
+          auto op_builder =
+              [build_gradients](
+                  absl::Span<const mlir::MlirOp> mlir_inputs,
+                  mlir::MlirBuilder& builder) -> absl::StatusOr<mlir::MlirOp> {
+            TT_ASSIGN_OR_RETURN(LayerNormBackwardShloResults results,
+                                build_gradients(mlir_inputs));
+            return results.grad_input;
+          };
+          TT_ASSIGN_OR_THROW(
+              DeviceBufferRef grad_input_buf,
+              DispatchOp<kDynamicSize>(
+                  std::move(op_builder), inputs,
+                  {.out_dtype = elem_dtype,
+                   .out_dims = input_dims,
+                   .op_param_cache_keys = std::move(grad_input_keys)}));
+          grad_input = MakeTensor(std::move(grad_input_buf));
+        }
 
-        return {grad_input_mask[0] ? MakeTensor(std::move(grad_input_buf))
-                                   : at::Tensor(),
-                grad_input_mask[1] && has_weight
-                    ? MakeTensor(std::move(grad_weight_buf))
-                    : at::Tensor(),
-                grad_input_mask[2] && compute_dbeta
-                    ? MakeTensor(std::move(grad_bias_buf))
-                    : at::Tensor()};
+        at::Tensor grad_weight;  // UNINITIALIZED_TENSOR_OK
+        at::Tensor grad_bias;    // UNINITIALIZED_TENSOR_OK
+        const bool return_grad_weight = grad_input_mask[1] && has_weight;
+        const bool return_grad_bias = grad_input_mask[2] && compute_dbeta;
+        if (return_grad_weight || return_grad_bias) {
+          TT_THROW_IF_ERROR(param_keys.SetParam("gradient", "parameters"));
+          auto op_builder = [build_gradients](
+                                absl::Span<const mlir::MlirOp> mlir_inputs,
+                                mlir::MlirBuilder& builder)
+              -> absl::StatusOr<MlirOpResults<2>> {
+            TT_ASSIGN_OR_RETURN(LayerNormBackwardShloResults results,
+                                build_gradients(mlir_inputs));
+            return MlirOpResults<2>{results.grad_weight, results.grad_bias};
+          };
+          const Dimensions normalized_dims = CopyIntVector(normalized_shape);
+          // An absent parameter's gradient is a scalar placeholder.
+          const Dimensions weight_grad_dims =
+              has_weight ? normalized_dims : Dimensions();
+          const Dimensions bias_grad_dims =
+              compute_dbeta ? normalized_dims : Dimensions();
+          TT_ASSIGN_OR_THROW(
+              (auto [grad_weight_buf, grad_bias_buf]),
+              (DispatchOp<kDynamicSize, 2>(
+                  std::move(op_builder), inputs,
+                  {.out_dtypes = {grad_weight_dtype,
+                                  bias_dtype.value_or(elem_dtype)},
+                   .out_dims_list = {weight_grad_dims, bias_grad_dims},
+                   .op_param_cache_keys = std::move(param_keys)})));
+          if (return_grad_weight) {
+            grad_weight = MakeTensor(std::move(grad_weight_buf));
+          }
+          if (return_grad_bias) {
+            grad_bias = MakeTensor(std::move(grad_bias_buf));
+          }
+        }
+
+        return {std::move(grad_input), std::move(grad_weight),
+                std::move(grad_bias)};
       });
 }
 

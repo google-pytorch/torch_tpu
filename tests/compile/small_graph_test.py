@@ -16,6 +16,7 @@
 
 from collections.abc import Sequence
 import contextlib
+import copy
 import os
 import pickle
 import re
@@ -24,6 +25,7 @@ import warnings
 
 from absl.testing import absltest
 import torch
+from torch.utils import checkpoint
 from torch_tpu._internal import compile as compile_lib
 from torch_tpu._internal import testing as tt_testing
 from torch_tpu._internal.compile import _backend
@@ -624,6 +626,104 @@ class FunctionTest(seed_test_utils.RepeatableTest):
     y_cpu = torch.tensor([5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0])
     expected = (x_cpu.sin() * 2.0).sum() + (y_cpu.sin() * 2.0).sum()
     utils.assert_close(res, expected)
+
+  # TODO(b/594846398): Remove once handle_invoke_subgraph preserves operand
+  # strides across nested_compile_region boundaries.
+  @absltest.expectedFailure
+  def test_nested_compile_region_transposed_view_backward(self):
+    class AttentionBlock(torch.nn.Module):
+
+      def __init__(self):
+        super().__init__()
+        self.lin = torch.nn.Linear(8, 8)
+        self.proj = torch.nn.Linear(8, 8)
+
+      @torch.compiler.nested_compile_region
+      def forward(self, x: torch.Tensor) -> torch.Tensor:
+        batch_size, seq_len, dim = x.shape
+        q = self.lin(x).view(batch_size, seq_len, 2, dim // 2).transpose(1, 2)
+        y = torch.nn.functional.scaled_dot_product_attention(
+            q, q, q, is_causal=True
+        )
+        return x + self.proj(
+            y.transpose(1, 2).contiguous().view(batch_size, seq_len, dim)
+        )
+
+    eager_model = torch.nn.Sequential(
+        torch.nn.Linear(8, 8),
+        AttentionBlock(),
+        AttentionBlock(),
+        torch.nn.Linear(8, 1),
+    ).to("tpu")
+    comp_model = copy.deepcopy(eager_model)
+    x_eager = torch.randn(4, 3, 8, device="tpu", requires_grad=True)
+    x_comp = x_eager.detach().clone().requires_grad_(True)
+    target = torch.randn(4, 3, 1, device="tpu")
+
+    out_eager = eager_model(x_eager)
+    torch.nn.functional.mse_loss(out_eager, target).backward()
+
+    compiled = torch.compile(comp_model, backend="tpu", fullgraph=True)
+    out_comp = compiled(x_comp)
+    torch.nn.functional.mse_loss(out_comp, target).backward()
+
+    utils.assert_close(out_comp.detach().cpu(), out_eager.detach().cpu())
+    utils.assert_close(x_comp.grad.cpu(), x_eager.grad.cpu())
+    for (name, p_eager), p_comp in zip(
+        eager_model.named_parameters(), comp_model.parameters(), strict=True
+    ):
+      self.assertIsNotNone(p_comp.grad, f"Missing gradient for {name}")
+      utils.assert_close(p_comp.grad.cpu(), p_eager.grad.cpu())
+
+  # TODO(b/594847825): Remove once nested_compile_region runs per-partition FX
+  # passes such as activation checkpointing barriers.
+  @absltest.expectedFailure
+  def test_nested_compile_region_activation_checkpointing(self):
+    class CheckpointedBlock(torch.nn.Module):
+
+      def __init__(self):
+        super().__init__()
+        self.fc1 = torch.nn.Linear(8, 16)
+        self.fc2 = torch.nn.Linear(16, 8)
+
+      def _body(self, x: torch.Tensor) -> torch.Tensor:
+        return self.fc2(torch.nn.functional.gelu(self.fc1(x)))
+
+      @torch.compiler.nested_compile_region
+      def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return x + checkpoint.checkpoint(self._body, x, use_reentrant=False)
+
+    eager_model = torch.nn.Sequential(
+        CheckpointedBlock(), CheckpointedBlock()
+    ).to("tpu")
+    comp_model = copy.deepcopy(eager_model)
+    x_eager = torch.randn(4, 8, device="tpu", requires_grad=True)
+    x_comp = x_eager.detach().clone().requires_grad_(True)
+
+    out_eager = eager_model(x_eager)
+    out_eager.sum().backward()
+
+    debugs: list[compile_lib.TpuCompileDebug] = []
+    compiled = torch.compile(
+        comp_model,
+        backend="tpu",
+        fullgraph=True,
+        options={"serializable": False, "debug_callback": debugs.append},
+    )
+    out_comp = compiled(x_comp)
+    out_comp.sum().backward()
+
+    utils.assert_close(out_comp.detach().cpu(), out_eager.detach().cpu())
+    utils.assert_close(x_comp.grad.cpu(), x_eager.grad.cpu())
+    for p_eager, p_comp in zip(
+        eager_model.parameters(), comp_model.parameters(), strict=True
+    ):
+      utils.assert_close(p_comp.grad.cpu(), p_eager.grad.cpu())
+    self.assertLen(debugs, 1)
+    self.assertNotEmpty(debugs[0].stablehlo_backward_text)
+    self.assertIn(
+        "stablehlo.optimization_barrier", debugs[0].stablehlo_backward_text[0]
+    )
 
   def test_fx_graph_generates_more_than_one_graph_to_compile(self):
     # The if case trigger a graph break, so tpu_backend will generate two graphs

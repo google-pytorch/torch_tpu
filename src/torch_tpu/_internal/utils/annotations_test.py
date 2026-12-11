@@ -407,6 +407,8 @@ class AnnotationsTest(seed_test_utils.RepeatableTest):
     # 3. Members' instance __dict__ does NOT contain stage attribute (inherited from class)
     self.assertNotIn(annotations.TT_API_STAGE, SampleEnum.FOO.__dict__)
     self.assertNotIn(annotations.TT_API_STAGE, SampleEnum.BAR.__dict__)
+    # 4. `__init__` is not wrapped, so TorchDynamo can construct members.
+    self.assertNotIn("__init__", SampleEnum.__dict__)
 
   # ---------------------------------------------------------------------------
   # 5. Integration Verification Tests with Real TorchTPU APIs

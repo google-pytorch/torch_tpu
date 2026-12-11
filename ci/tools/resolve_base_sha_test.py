@@ -15,27 +15,32 @@
 """Unit tests for CI base SHA resolution and diff isolation scripts.
 
 These tests verify that `ci/tools/resolve_base_sha.sh`,
-`ci/check_wheel_diff.sh`, and `ci/tools/run_bazel_diff.py` correctly isolate
+`ci/tools/check_docs_only_diff.py`, and `ci/tools/run_bazel_diff.py` correctly
+isolate
 pull request changes across various Git topologies (multi-parent PR merge
 commits, shallow clones, single-parent commits, and explicit overrides) without
 leaking unrelated commits from `main`.
 """
 
+from collections.abc import Callable
 import os
 import pathlib
-import shutil
 import subprocess
+import sys
 import tempfile
 from typing import Final
 import unittest
 
 _CI_TOOLS_DIR: Final[pathlib.Path] = pathlib.Path(__file__).resolve().parent
-_REPO_ROOT: Final[pathlib.Path] = _CI_TOOLS_DIR.parents[1]
 _RESOLVE_BASE_SHA_SCRIPT: Final[pathlib.Path] = (
     _CI_TOOLS_DIR / "resolve_base_sha.sh"
 )
-_CHECK_WHEEL_DIFF_SCRIPT: Final[pathlib.Path] = (
-    _REPO_ROOT / "ci" / "check_wheel_diff.sh"
+_REPO_ROOT: Final[pathlib.Path] = _CI_TOOLS_DIR.parents[1]
+# Runs ci/tools/check_docs_only_diff.py on the git repository in the cwd.
+_CHECK_DOCS_ONLY_DIFF_COMMAND: Final[tuple[str, ...]] = (
+    sys.executable,
+    "-m",
+    "ci.tools.check_docs_only_diff",
 )
 
 
@@ -295,17 +300,10 @@ class ResolveBaseShaTest(unittest.TestCase):
       )
       self.assertEqual(res.returncode, 0)
 
-  def test_check_wheel_diff_integration(self):
-    """check_wheel_diff.sh skips build on docs-only PR despite main commit."""
+  def test_check_docs_only_diff_integration(self):
+    """Skips builds on a docs-only PR merge despite a main commit."""
     with tempfile.TemporaryDirectory() as td:
       self._init_repo(td)
-
-      # Copy ci directory structure into test repo so relative paths resolve
-      os.makedirs(os.path.join(td, "ci", "tools"), exist_ok=True)
-      shutil.copy(
-          str(_RESOLVE_BASE_SHA_SCRIPT), os.path.join(td, "ci", "tools")
-      )
-      shutil.copy(str(_CHECK_WHEEL_DIFF_SCRIPT), os.path.join(td, "ci"))
 
       # Commit A on main
       readme = pathlib.Path(td) / "README.md"
@@ -315,10 +313,9 @@ class ResolveBaseShaTest(unittest.TestCase):
 
       # PR branch: docs only
       self._run_git(td, "checkout", "-b", "docs-branch")
-      docs_file = pathlib.Path(td) / "docs" / "api.md"
-      docs_file.parent.mkdir(parents=True, exist_ok=True)
-      docs_file.write_text("api docs\n")
-      self._run_git(td, "add", "docs/api.md")
+      docs_file = pathlib.Path(td) / "CONTRIBUTING.md"
+      docs_file.write_text("contributing\n")
+      self._run_git(td, "add", "CONTRIBUTING.md")
       self._run_git(td, "commit", "-m", "Docs PR")
 
       # Main branch: modifies MODULE.bazel (wheel-affecting file)
@@ -339,12 +336,13 @@ class ResolveBaseShaTest(unittest.TestCase):
       env["HEAD_SHA"] = merge_sha
       env["BASE_SHA"] = ""
       env["GITHUB_OUTPUT"] = gh_output
+      env["PYTHONPATH"] = os.fspath(_REPO_ROOT)
 
       # 1. PR event should detect docs-only and emit should_build=false
       env["EVENT_NAME"] = "pull_request"
       env["FORCE_BUILD"] = "false"
       res = subprocess.run(
-          ["bash", os.path.join(td, "ci", "check_wheel_diff.sh")],
+          _CHECK_DOCS_ONLY_DIFF_COMMAND,
           cwd=td,
           env=env,
           capture_output=True,
@@ -358,7 +356,7 @@ class ResolveBaseShaTest(unittest.TestCase):
       )
       self.assertIn(
           "All modified files are documentation or repo metadata. Skipping"
-          " wheel build.",
+          " builds and tests.",
           res.stdout,
       )
       with open(gh_output) as f:
@@ -369,7 +367,7 @@ class ResolveBaseShaTest(unittest.TestCase):
       pathlib.Path(gh_output).unlink()
       env["EVENT_NAME"] = "push"
       res = subprocess.run(
-          ["bash", os.path.join(td, "ci", "check_wheel_diff.sh")],
+          _CHECK_DOCS_ONLY_DIFF_COMMAND,
           cwd=td,
           env=env,
           capture_output=True,
@@ -394,7 +392,7 @@ class ResolveBaseShaTest(unittest.TestCase):
       env["EVENT_NAME"] = "pull_request"
       env["FORCE_BUILD"] = "true"
       res = subprocess.run(
-          ["bash", os.path.join(td, "ci", "check_wheel_diff.sh")],
+          _CHECK_DOCS_ONLY_DIFF_COMMAND,
           cwd=td,
           env=env,
           capture_output=True,
@@ -413,6 +411,59 @@ class ResolveBaseShaTest(unittest.TestCase):
       with open(gh_output) as f:
         out = f.read()
       self.assertIn("should_build=true", out)
+
+  def _check_docs_only_diff_on_commit(
+      self, edit: Callable[[str], object]
+  ) -> str:
+    """Commits edit(td) on top of a base with README.md; returns the output."""
+    with tempfile.TemporaryDirectory() as td:
+      self._init_repo(td)
+      (pathlib.Path(td) / "README.md").write_text("initial\n")
+      self._run_git(td, "add", "README.md")
+      self._run_git(td, "commit", "-m", "Base")
+      base_sha = self._run_git(td, "rev-parse", "HEAD")
+      edit(td)
+      self._run_git(td, "commit", "-am", "Change")
+      gh_output = os.path.join(td, "gh_output.txt")
+      env = self.git_env | {
+          "EVENT_NAME": "pull_request",
+          "FORCE_BUILD": "false",
+          "BASE_SHA": base_sha,
+          "HEAD_SHA": self._run_git(td, "rev-parse", "HEAD"),
+          "GITHUB_OUTPUT": gh_output,
+          "PYTHONPATH": os.fspath(_REPO_ROOT),
+      }
+
+      res = subprocess.run(
+          _CHECK_DOCS_ONLY_DIFF_COMMAND,
+          cwd=td,
+          env=env,
+          capture_output=True,
+          text=True,
+          check=False,
+      )
+
+      self.assertEqual(
+          res.returncode,
+          0,
+          f"stdout:\n{res.stdout}\nstderr:\n{res.stderr}",
+      )
+      with open(gh_output) as f:
+        return f.read()
+
+  def test_check_docs_only_diff_builds_on_top_level_readme(self):
+    """The top-level README.md is a wheel input, so changing it builds."""
+    output = self._check_docs_only_diff_on_commit(
+        lambda td: (pathlib.Path(td) / "README.md").write_text("changed\n")
+    )
+    self.assertIn("should_build=true", output)
+
+  def test_check_docs_only_diff_builds_on_renamed_bazel_input(self):
+    """Renaming README.md to a docs-only name still builds."""
+    output = self._check_docs_only_diff_on_commit(
+        lambda td: self._run_git(td, "mv", "README.md", "NOTES.md")
+    )
+    self.assertIn("should_build=true", output)
 
 
 if __name__ == "__main__":

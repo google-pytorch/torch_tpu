@@ -21,21 +21,25 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
 #include "absl/status/status.h"
+#include "absl/status/status_matchers.h"
 #include "absl/status/statusor.h"
 #include "absl/types/span.h"
 #include "csrc/common/cache_key.h"
 #include "csrc/common/compilation.h"
 #include "csrc/common/compilation_cache.h"
+#include "csrc/common/compilation_cache_test_utils.h"
 #include "csrc/common/compilation_spec.h"
 #include "csrc/common/compile_options_key.h"
 #include "csrc/common/dimension_types.h"
 #include "csrc/common/error_utils.h"
 #include "csrc/common/shape.h"
 #include "csrc/common/status_test_utils.h"
+#include "csrc/common/unbounded_dynamic_kernel_registry.h"
 #include "csrc/eager/device_buffer.h"
 #include "csrc/eager/structured_log_buffer.h"
 #include "csrc/ops/op_builder_utils.h"
@@ -64,6 +68,10 @@
 
 namespace torch_tpu {
 namespace {
+
+using absl_testing::IsOk;
+using absl_testing::StatusIs;
+using testing::HasSubstr;
 
 // A dummy MLIR op builder for testing purposes.
 absl::StatusOr<DynamicMlirOpResults> DummyBuilder(
@@ -360,6 +368,103 @@ TEST_F(TraversalTest, CompileAnnotatesArgumentLayoutsWithTilingAndCaching) {
                       /*donated_inputs=*/{});
   EXPECT_NE(key_untiled, key_tiled8);
   EXPECT_NE(key_tiled8, key_tiled16);
+}
+
+TEST_F(TraversalTest, BuildMlirModuleAnnotatesArgumentAndOutputLayouts) {
+  const Shape shape_2d(Dimensions{128, 64}, mlir::ElementType::F32);
+  TT_ASSERT_OK_AND_ASSIGN(const DeviceBufferRef ref_a,
+                          DeviceBufferList::CreatePlaceholder(
+                              shape_2d.dimensions(), shape_2d.dtype()));
+  TT_ASSERT_OK_AND_ASSIGN(
+      const std::vector<DeviceBufferRef> refs_b,
+      DeviceBufferList::CreateDeferred(OpName::kNeg, NegBuilder, {ref_a},
+                                       OpParamCacheKeys::Empty(), {shape_2d}));
+  const CustomLayout arg_layout{.minor_to_major = {0, 1}, .tiles = {{8}}};
+  const CustomLayout output_layout{.minor_to_major = {1, 0}, .tiles = {{16}}};
+  refs_b[0].set_layout(output_layout);
+  TT_ASSERT_OK_AND_ASSIGN(const std::unique_ptr<Traversal> tr,
+                          Traversal::Create({refs_b[0]}));
+
+  const std::unique_ptr<mlir::MLIRContext> mlir_context = MakeMlirContext();
+  TT_ASSERT_OK_AND_ASSIGN(
+      const mlir::OwningOpRef<mlir::ModuleOp> module,
+      tr->BuildMlirModule(*mlir_context, /*use_stablehlo_bounds=*/false,
+                          /*donated_inputs=*/{}, /*module_name=*/std::nullopt,
+                          /*argument_layouts=*/{arg_layout}));
+  EXPECT_THAT(
+      DebugString(module.get(), DebugStringOptions::kDisableDebugInfo),
+      HasSubstr("func.func @main(%arg0: tensor<128x64xf32> {mhlo.layout_mode = "
+                "\"{0,1:T(8)}\"}) -> (tensor<128x64xf32> {mhlo.layout_mode = "
+                "\"{1,0:T(16)}\"})"));
+
+  TT_ASSERT_OK_AND_ASSIGN(
+      const mlir::OwningOpRef<mlir::ModuleOp> default_arg_module,
+      tr->BuildMlirModule(*mlir_context));
+  EXPECT_THAT(
+      DebugString(default_arg_module.get(),
+                  DebugStringOptions::kDisableDebugInfo),
+      HasSubstr("func.func @main(%arg0: tensor<128x64xf32>) -> "
+                "(tensor<128x64xf32> {mhlo.layout_mode = \"{1,0:T(16)}\"})"));
+
+  EXPECT_THAT(
+      tr->BuildMlirModule(*mlir_context, /*use_stablehlo_bounds=*/false,
+                          /*donated_inputs=*/{}, /*module_name=*/std::nullopt,
+                          /*argument_layouts=*/{arg_layout, arg_layout}),
+      StatusIs(error::kInvalidArgument,
+               HasSubstr("expected the size of argument layouts to be equal "
+                         "to 1 (number of arguments), got 2")));
+}
+
+TEST_F(TraversalTest,
+       BuildMlirModuleMapsArgumentLayoutsPastBoundedDynamicDims) {
+  const Shape dyn_shape(Dimensions{64, 64}, mlir::ElementType::F32);
+  const Shape static_shape(Dimensions{128, 64}, mlir::ElementType::F32);
+  TT_ASSERT_OK_AND_ASSIGN(const DeviceBufferRef dyn_arg,
+                          DeviceBufferList::CreatePlaceholder(
+                              dyn_shape.dimensions(), dyn_shape.dtype()));
+  ASSERT_THAT(dyn_arg.MarkDynamic(/*dimension=*/0, /*lower_bound=*/2,
+                                  /*upper_bound=*/128),
+              IsOk());
+  TT_ASSERT_OK_AND_ASSIGN(const DeviceBufferRef static_arg,
+                          DeviceBufferList::CreatePlaceholder(
+                              static_shape.dimensions(), static_shape.dtype()));
+  MlirOpBuilder second_neg_builder = [](mlir::MlirBuilder& builder,
+                                        absl::Span<mlir::MlirOp> inputs)
+      -> absl::StatusOr<DynamicMlirOpResults> {
+    return DynamicMlirOpResults{
+        builder.create<mlir::stablehlo::NegOp>(inputs[1].getValue())};
+  };
+  TT_ASSERT_OK_AND_ASSIGN(
+      const std::vector<DeviceBufferRef> refs_out,
+      DeviceBufferList::CreateDeferred(
+          OpName::kNeg, std::move(second_neg_builder), {dyn_arg, static_arg},
+          OpParamCacheKeys::Empty(), {static_shape}));
+  TT_ASSERT_OK_AND_ASSIGN(const std::unique_ptr<Traversal> tr,
+                          Traversal::Create({refs_out[0]}));
+  ASSERT_THAT(tr->ValidateAndReorderArguments({dyn_arg, static_arg}), IsOk());
+
+  const CustomLayout arg_layout{.minor_to_major = {0, 1}, .tiles = {{8}}};
+  const std::unique_ptr<mlir::MLIRContext> mlir_context = MakeMlirContext();
+  TT_ASSERT_OK_AND_ASSIGN(
+      const mlir::OwningOpRef<mlir::ModuleOp> padded_module,
+      tr->BuildMlirModule(*mlir_context, /*use_stablehlo_bounds=*/false,
+                          /*donated_inputs=*/{}, /*module_name=*/std::nullopt,
+                          /*argument_layouts=*/{CustomLayout{}, arg_layout}));
+  EXPECT_THAT(
+      DebugString(padded_module.get(), DebugStringOptions::kDisableDebugInfo),
+      HasSubstr(
+          "func.func @main(%arg0: tensor<128x64xf32>, %arg1: tensor<i32>, "
+          "%arg2: tensor<128x64xf32> {mhlo.layout_mode = \"{0,1:T(8)}\"})"));
+
+  TT_ASSERT_OK_AND_ASSIGN(
+      const mlir::OwningOpRef<mlir::ModuleOp> bounded_module,
+      tr->BuildMlirModule(*mlir_context, /*use_stablehlo_bounds=*/true,
+                          /*donated_inputs=*/{}, /*module_name=*/std::nullopt,
+                          /*argument_layouts=*/{CustomLayout{}, arg_layout}));
+  EXPECT_THAT(
+      DebugString(bounded_module.get(), DebugStringOptions::kDisableDebugInfo),
+      HasSubstr(
+          "%arg1: tensor<128x64xf32> {mhlo.layout_mode = \"{0,1:T(8)}\"}"));
 }
 
 TEST_F(TraversalTest, ValidateAndReorderArgumentsErrorCases) {
@@ -708,6 +813,291 @@ TEST_F(TraversalTest, NameScopesAttachToMlirLocationsWithoutChangingCacheKey) {
       DebugString(layer0_module.get(), DebugStringOptions::kEnableDebugInfo);
   EXPECT_THAT(mlir_text,
               testing::HasSubstr("loc(\"layers.0[Block]/empty/empty\""));
+}
+
+absl::StatusOr<DynamicMlirOpResults> AddBuilder(
+    mlir::MlirBuilder& builder, absl::Span<mlir::MlirOp> inputs) {
+  return DynamicMlirOpResults{builder.create<mlir::stablehlo::AddOp>(
+      inputs[0].getValue(), inputs[1].getValue())};
+}
+
+absl::StatusOr<DynamicMlirOpResults> TwoOutputBuilder(
+    mlir::MlirBuilder& /*builder*/, absl::Span<mlir::MlirOp> inputs) {
+  return DynamicMlirOpResults{inputs[0], inputs[0]};
+}
+
+class TraversalUnboundedDynamicTest : public TraversalTest {
+ protected:
+  void SetUp() override {
+    TraversalTest::SetUp();
+    CompilationCache::GetInstance().SetAllowCacheMode(true);
+  }
+
+  CompilationSpec MakeCompileSpec() const {
+    CompilationSpec spec(std::make_unique<xla::CompileOptions>(),
+                         compile_options_key_);
+    spec.xla_compile_options->executable_build_options.mutable_debug_options();
+    return spec;
+  }
+
+  static OpParamCacheKeys MakeUniqueParams(const std::string_view test_name) {
+    OpParamCacheKeys params = OpParamCacheKeys::Empty();
+    EXPECT_TRUE(params.SetParam("test_case", test_name).ok());
+    return params;
+  }
+
+  void RegisterKernelForTraversal(
+      const Traversal& tr,
+      const absl::Span<const int64_t> donated_inputs = {}) const {
+    const ExtentlessKey extentless_key =
+        tr.GetCacheKey(compile_options_key_, /*argument_layouts=*/{},
+                       donated_inputs)
+            .graph_key()
+            .extentless_key();
+    const CompilationCacheKey kernel_key(
+        GraphKey(extentless_key, DimensionsKey({})), CompileOptionsKey({}),
+        /*id_key=*/0);
+    const absl::Status status =
+        LegacyUnboundedDynamicKernelRegistry::GetInstance().RegisterKernel(
+            LegacyUnboundedDynamicKernelRegistration{
+                .kernel = LegacyUnboundedDynamicKernel{
+                    .build = CreateFailingExecutable,
+                    .metadata = {},
+                    .key = kernel_key,
+                    .enabled_by_default = true,
+                }});
+    ASSERT_TRUE(status.ok() || absl::IsAlreadyExists(status)) << status;
+  }
+};
+
+TEST_F(TraversalUnboundedDynamicTest,
+       EligibleSingleOpHitsUnboundedDynamicKernel) {
+  TT_ASSERT_OK_AND_ASSIGN(
+      const DeviceBufferRef input,
+      DeviceBufferList::CreatePlaceholder(shape_.dimensions(), shape_.dtype()));
+  TT_ASSERT_OK_AND_ASSIGN(
+      const std::vector<DeviceBufferRef> refs,
+      DeviceBufferList::CreateDeferred(OpName::kNeg, NegBuilder, {input},
+                                       MakeUniqueParams("eligible"), {shape_}));
+  TT_ASSERT_OK_AND_ASSIGN(const std::unique_ptr<Traversal> tr,
+                          Traversal::Create({refs[0]}));
+  ASSERT_NO_FATAL_FAILURE(RegisterKernelForTraversal(*tr));
+
+  TT_ASSERT_OK_AND_ASSIGN(
+      const CompiledKernel kernel,
+      tr->Compile(MakeCompileSpec(), UnboundedKernelPolicy::kAllow));
+  kernel.fixed_shape_kernel.wait();
+  EXPECT_TRUE(kernel.is_unbounded_dynamic);
+}
+
+TEST_F(TraversalUnboundedDynamicTest, DisallowedPolicyFallsBackToTracing) {
+  TT_ASSERT_OK_AND_ASSIGN(
+      const DeviceBufferRef input,
+      DeviceBufferList::CreatePlaceholder(shape_.dimensions(), shape_.dtype()));
+  TT_ASSERT_OK_AND_ASSIGN(const std::vector<DeviceBufferRef> refs,
+                          DeviceBufferList::CreateDeferred(
+                              OpName::kNeg, NegBuilder, {input},
+                              MakeUniqueParams("disallowed"), {shape_}));
+  TT_ASSERT_OK_AND_ASSIGN(const std::unique_ptr<Traversal> tr,
+                          Traversal::Create({refs[0]}));
+  ASSERT_NO_FATAL_FAILURE(RegisterKernelForTraversal(*tr));
+
+  TT_ASSERT_OK_AND_ASSIGN(
+      const CompiledKernel kernel,
+      tr->Compile(MakeCompileSpec(), UnboundedKernelPolicy::kDisallow));
+  kernel.fixed_shape_kernel.wait();
+  EXPECT_FALSE(kernel.is_unbounded_dynamic);
+}
+
+TEST_F(TraversalUnboundedDynamicTest, DonatedIndicesFallsBackToTracing) {
+  TT_ASSERT_OK_AND_ASSIGN(
+      const DeviceBufferRef input,
+      DeviceBufferList::CreatePlaceholder(shape_.dimensions(), shape_.dtype()));
+  input.device_buffer_list()->IncrementLiveDataPtrs(input.index());
+  TT_ASSERT_OK_AND_ASSIGN(
+      const std::vector<DeviceBufferRef> refs,
+      DeviceBufferList::CreateDeferred(OpName::kNeg, NegBuilder, {input},
+                                       MakeUniqueParams("donated_indices"),
+                                       {shape_}, OpSplitMode::kNone,
+                                       /*donated_indices=*/{0}));
+  ASSERT_FALSE(refs[0].deferred_op()->donated_indices().empty());
+  TT_ASSERT_OK_AND_ASSIGN(const std::unique_ptr<Traversal> tr,
+                          Traversal::Create({refs[0]}));
+  ASSERT_NO_FATAL_FAILURE(RegisterKernelForTraversal(*tr));
+
+  TT_ASSERT_OK_AND_ASSIGN(
+      const CompiledKernel kernel,
+      tr->Compile(MakeCompileSpec(), UnboundedKernelPolicy::kAllow));
+  kernel.fixed_shape_kernel.wait();
+  EXPECT_FALSE(kernel.is_unbounded_dynamic);
+}
+
+TEST_F(TraversalUnboundedDynamicTest, DonatedInputsFallsBackToTracing) {
+  TT_ASSERT_OK_AND_ASSIGN(
+      const DeviceBufferRef input,
+      DeviceBufferList::CreatePlaceholder(shape_.dimensions(), shape_.dtype()));
+  TT_ASSERT_OK_AND_ASSIGN(const std::vector<DeviceBufferRef> refs,
+                          DeviceBufferList::CreateDeferred(
+                              OpName::kNeg, NegBuilder, {input},
+                              MakeUniqueParams("donated_inputs"), {shape_}));
+  TT_ASSERT_OK_AND_ASSIGN(const std::unique_ptr<Traversal> tr,
+                          Traversal::Create({refs[0]}));
+  const Indices donated_inputs = {0};
+  ASSERT_NO_FATAL_FAILURE(RegisterKernelForTraversal(*tr, donated_inputs));
+
+  TT_ASSERT_OK_AND_ASSIGN(
+      const CompiledKernel kernel,
+      tr->Compile(MakeCompileSpec(), UnboundedKernelPolicy::kAllow,
+                  /*out_mlir_text=*/nullptr, /*use_stablehlo_bounds=*/false,
+                  /*argument_layouts=*/{}, donated_inputs));
+  kernel.fixed_shape_kernel.wait();
+  EXPECT_FALSE(kernel.is_unbounded_dynamic);
+}
+
+TEST_F(TraversalUnboundedDynamicTest, DuplicatedInputsFallsBackToTracing) {
+  TT_ASSERT_OK_AND_ASSIGN(
+      const DeviceBufferRef input,
+      DeviceBufferList::CreatePlaceholder(shape_.dimensions(), shape_.dtype()));
+  TT_ASSERT_OK_AND_ASSIGN(const std::vector<DeviceBufferRef> refs,
+                          DeviceBufferList::CreateDeferred(
+                              OpName::kAdd, AddBuilder, {input, input},
+                              MakeUniqueParams("duplicated_inputs"), {shape_}));
+  TT_ASSERT_OK_AND_ASSIGN(const std::unique_ptr<Traversal> tr,
+                          Traversal::Create({refs[0]}));
+  ASSERT_NO_FATAL_FAILURE(RegisterKernelForTraversal(*tr));
+
+  TT_ASSERT_OK_AND_ASSIGN(
+      const CompiledKernel kernel,
+      tr->Compile(MakeCompileSpec(), UnboundedKernelPolicy::kAllow));
+  kernel.fixed_shape_kernel.wait();
+  EXPECT_FALSE(kernel.is_unbounded_dynamic);
+}
+
+TEST_F(TraversalUnboundedDynamicTest, ReorderedInputsFallsBackToTracing) {
+  TT_ASSERT_OK_AND_ASSIGN(
+      const DeviceBufferRef input_a,
+      DeviceBufferList::CreatePlaceholder(shape_.dimensions(), shape_.dtype()));
+  TT_ASSERT_OK_AND_ASSIGN(
+      const DeviceBufferRef input_b,
+      DeviceBufferList::CreatePlaceholder(shape_.dimensions(), shape_.dtype()));
+  TT_ASSERT_OK_AND_ASSIGN(const std::vector<DeviceBufferRef> refs,
+                          DeviceBufferList::CreateDeferred(
+                              OpName::kAdd, AddBuilder, {input_b, input_a},
+                              MakeUniqueParams("reordered_inputs"), {shape_}));
+  TT_ASSERT_OK_AND_ASSIGN(const std::unique_ptr<Traversal> tr,
+                          Traversal::Create({refs[0]}));
+  ASSERT_TRUE(tr->ValidateAndReorderArguments({input_a, input_b}).ok());
+  ASSERT_NO_FATAL_FAILURE(RegisterKernelForTraversal(*tr));
+
+  TT_ASSERT_OK_AND_ASSIGN(
+      const CompiledKernel kernel,
+      tr->Compile(MakeCompileSpec(), UnboundedKernelPolicy::kAllow));
+  kernel.fixed_shape_kernel.wait();
+  EXPECT_FALSE(kernel.is_unbounded_dynamic);
+}
+
+TEST_F(TraversalUnboundedDynamicTest, MultiOpTraversalFallsBackToTracing) {
+  TT_ASSERT_OK_AND_ASSIGN(
+      const DeviceBufferRef input,
+      DeviceBufferList::CreatePlaceholder(shape_.dimensions(), shape_.dtype()));
+  TT_ASSERT_OK_AND_ASSIGN(const std::vector<DeviceBufferRef> mid,
+                          DeviceBufferList::CreateDeferred(
+                              OpName::kNeg, NegBuilder, {input},
+                              MakeUniqueParams("multi_op_1"), {shape_}));
+  TT_ASSERT_OK_AND_ASSIGN(const std::vector<DeviceBufferRef> out,
+                          DeviceBufferList::CreateDeferred(
+                              OpName::kNeg, NegBuilder, {mid[0]},
+                              MakeUniqueParams("multi_op_2"), {shape_}));
+  TT_ASSERT_OK_AND_ASSIGN(const std::unique_ptr<Traversal> tr,
+                          Traversal::Create({out[0]}));
+  ASSERT_NO_FATAL_FAILURE(RegisterKernelForTraversal(*tr));
+
+  TT_ASSERT_OK_AND_ASSIGN(
+      const CompiledKernel kernel,
+      tr->Compile(MakeCompileSpec(), UnboundedKernelPolicy::kAllow));
+  kernel.fixed_shape_kernel.wait();
+  EXPECT_FALSE(kernel.is_unbounded_dynamic);
+}
+
+TEST_F(TraversalUnboundedDynamicTest, NonSimpleTraversalFallsBackToTracing) {
+  TT_ASSERT_OK_AND_ASSIGN(
+      const DeviceBufferRef input,
+      DeviceBufferList::CreatePlaceholder(shape_.dimensions(), shape_.dtype()));
+  TT_ASSERT_OK_AND_ASSIGN(
+      const std::vector<DeviceBufferRef> refs,
+      DeviceBufferList::CreateDeferred(OpName::kNeg, TwoOutputBuilder, {input},
+                                       MakeUniqueParams("non_simple"),
+                                       {shape_, shape_}));
+  TT_ASSERT_OK_AND_ASSIGN(const std::unique_ptr<Traversal> tr,
+                          Traversal::Create({refs[0]}));
+  ASSERT_NO_FATAL_FAILURE(RegisterKernelForTraversal(*tr));
+
+  TT_ASSERT_OK_AND_ASSIGN(
+      const CompiledKernel kernel,
+      tr->Compile(MakeCompileSpec(), UnboundedKernelPolicy::kAllow));
+  kernel.fixed_shape_kernel.wait();
+  EXPECT_FALSE(kernel.is_unbounded_dynamic);
+}
+
+TEST_F(TraversalUnboundedDynamicTest, PinnedCoreModeFallsBackToTracing) {
+  TT_ASSERT_OK_AND_ASSIGN(
+      const DeviceBufferRef input,
+      DeviceBufferList::CreatePlaceholder(shape_.dimensions(), shape_.dtype()));
+  TT_ASSERT_OK_AND_ASSIGN(const std::vector<DeviceBufferRef> refs,
+                          DeviceBufferList::CreateDeferred(
+                              OpName::kNeg, NegBuilder, {input},
+                              MakeUniqueParams("pinned_core"), {shape_}));
+  TT_ASSERT_OK_AND_ASSIGN(const std::unique_ptr<Traversal> tr,
+                          Traversal::Create({refs[0]}));
+  tr->SetCorePinningMode(CorePinningMode::kTensorCore);
+  ASSERT_NO_FATAL_FAILURE(RegisterKernelForTraversal(*tr));
+
+  TT_ASSERT_OK_AND_ASSIGN(
+      const CompiledKernel kernel,
+      tr->Compile(MakeCompileSpec(), UnboundedKernelPolicy::kAllow));
+  kernel.fixed_shape_kernel.wait();
+  EXPECT_FALSE(kernel.is_unbounded_dynamic);
+}
+
+TEST_F(TraversalUnboundedDynamicTest, DeviceAssignmentFallsBackToTracing) {
+  TT_ASSERT_OK_AND_ASSIGN(
+      const DeviceBufferRef input,
+      DeviceBufferList::CreatePlaceholder(shape_.dimensions(), shape_.dtype()));
+  TT_ASSERT_OK_AND_ASSIGN(
+      const std::vector<DeviceBufferRef> refs,
+      DeviceBufferList::CreateDeferred(
+          OpName::kNeg, NegBuilder, {input},
+          MakeUniqueParams("device_assignment"), {shape_}, OpSplitMode::kNone,
+          /*donated_indices=*/{}, /*device_assignment=*/{0, 1}));
+  TT_ASSERT_OK_AND_ASSIGN(const std::unique_ptr<Traversal> tr,
+                          Traversal::Create({refs[0]}));
+  ASSERT_NO_FATAL_FAILURE(RegisterKernelForTraversal(*tr));
+
+  TT_ASSERT_OK_AND_ASSIGN(
+      const CompiledKernel kernel,
+      tr->Compile(MakeCompileSpec(), UnboundedKernelPolicy::kAllow));
+  kernel.fixed_shape_kernel.wait();
+  EXPECT_FALSE(kernel.is_unbounded_dynamic);
+}
+
+TEST_F(TraversalUnboundedDynamicTest, PinnedHostInputFallsBackToTracing) {
+  TT_ASSERT_OK_AND_ASSIGN(
+      const DeviceBufferRef input,
+      DeviceBufferList::CreatePlaceholder(shape_.dimensions(), shape_.dtype(),
+                                          /*is_pinned_host=*/true));
+  TT_ASSERT_OK_AND_ASSIGN(const std::vector<DeviceBufferRef> refs,
+                          DeviceBufferList::CreateDeferred(
+                              OpName::kNeg, NegBuilder, {input},
+                              MakeUniqueParams("pinned_host"), {shape_}));
+  TT_ASSERT_OK_AND_ASSIGN(const std::unique_ptr<Traversal> tr,
+                          Traversal::Create({refs[0]}));
+  ASSERT_NO_FATAL_FAILURE(RegisterKernelForTraversal(*tr));
+
+  TT_ASSERT_OK_AND_ASSIGN(
+      const CompiledKernel kernel,
+      tr->Compile(MakeCompileSpec(), UnboundedKernelPolicy::kAllow));
+  kernel.fixed_shape_kernel.wait();
+  EXPECT_FALSE(kernel.is_unbounded_dynamic);
 }
 
 }  // namespace

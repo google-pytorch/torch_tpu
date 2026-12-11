@@ -1547,6 +1547,85 @@ class DynamismTest(seed_test_utils.RepeatableTest):
     utils.assert_close(act_even.to("cpu"), pool_fn(even_input))
 
   @parameterized.named_parameters(
+      dict(
+          testcase_name="avg_pool1d",
+          pool_fn=torch.nn.functional.avg_pool1d,
+          input_shape=(2, 3, 16),
+      ),
+      dict(
+          testcase_name="avg_pool2d",
+          pool_fn=torch.nn.functional.avg_pool2d,
+          input_shape=(2, 3, 4, 16),
+      ),
+      dict(
+          testcase_name="avg_pool3d",
+          pool_fn=torch.nn.functional.avg_pool3d,
+          input_shape=(2, 2, 3, 4, 10),
+      ),
+  )
+  def test_avg_pool_backward_compiled_dynamic_spatial(
+      self, pool_fn: Callable[..., torch.Tensor], input_shape: tuple[int, ...]
+  ) -> None:
+    def pool(tensor: torch.Tensor) -> torch.Tensor:
+      return pool_fn(tensor, kernel_size=3, stride=2, padding=1)
+
+    compiled_pool = torch.compile(pool, backend="tpu", fullgraph=True)
+
+    def check(size: int, mark_dynamic: bool) -> None:
+      x = torch.randn(*input_shape[:-1], size, requires_grad=True)
+      x_tpu = x.detach().to(self.device).requires_grad_(True)
+      if mark_dynamic:
+        torch._dynamo.mark_dynamic(x_tpu, x_tpu.dim() - 1)
+      expected = pool(x)
+      act = compiled_pool(x_tpu)
+      utils.assert_close(act.to("cpu"), expected)
+      grad_output = torch.randn_like(expected)
+      expected.backward(grad_output)
+      act.backward(grad_output.to(self.device))
+      utils.assert_close(x_tpu.grad.to("cpu"), x.grad)
+
+    check(input_shape[-1], mark_dynamic=True)
+    # Keep the last dimension even because PyTorch < 2.12 guards on its parity
+    # with stride 2.
+    with torch._dynamo.config.patch(error_on_recompile=True):
+      check(input_shape[-1] + 8, mark_dynamic=False)
+
+  def test_avg_pool_backward_compiled_ceil_mode_multi_dynamic_spatial(
+      self,
+  ) -> None:
+    def pool_fn(tensor: torch.Tensor) -> torch.Tensor:
+      return torch.nn.functional.avg_pool2d(
+          tensor,
+          3,
+          stride=2,
+          padding=1,
+          ceil_mode=True,
+          count_include_pad=False,
+      )
+
+    compiled_fn = torch.compile(pool_fn, backend="tpu", dynamic=None)
+
+    def check(shape: tuple[int, ...], mark_dynamic: bool) -> None:
+      x = (-torch.rand(*shape)).requires_grad_(True)
+      x_tpu = x.detach().to(self.device).requires_grad_(True)
+      if mark_dynamic:
+        torch._dynamo.mark_dynamic(x_tpu, 2)
+        torch._dynamo.mark_dynamic(x_tpu, 3)
+      expected = pool_fn(x)
+      act = compiled_fn(x_tpu)
+      utils.assert_close(act.to("cpu"), expected)
+      grad_output = torch.randn_like(expected)
+      expected.backward(grad_output)
+      act.backward(grad_output.to(self.device))
+      utils.assert_close(x_tpu.grad.to("cpu"), x.grad)
+
+    check((1, 2, 7, 5), mark_dynamic=True)
+    # Keep spatial sizes odd because PyTorch < 2.12's meta `div_rtn` guards on
+    # `(size % stride) != 0`.
+    with torch._dynamo.config.patch(error_on_recompile=True):
+      check((1, 2, 5, 9), mark_dynamic=False)
+
+  @parameterized.named_parameters(
       dict(testcase_name="max_pool1d", spatial_dim_count=1),
       dict(testcase_name="max_pool2d", spatial_dim_count=2),
       dict(testcase_name="max_pool3d", spatial_dim_count=3),
@@ -1866,6 +1945,16 @@ class DynamismTest(seed_test_utils.RepeatableTest):
           expected_dynamic_dims=(1, 2),
       ),
       dict(
+          testcase_name="both_rows_single_feature_p2",
+          p=2.0,
+          x1_shape=(2, 4, 1),
+          x2_shape=(2, 6, 1),
+          x1_dynamic_dim=1,
+          x2_dynamic_dim=1,
+          expected_dynamic_dims=(1, 2),
+          compute_mode="donot_use_mm_for_euclid_dist",
+      ),
+      dict(
           testcase_name="broadcast_batch_p1",
           p=1.0,
           x1_shape=(4, 3),
@@ -2136,6 +2225,451 @@ class DynamismTest(seed_test_utils.RepeatableTest):
     self._run_bounded_dynamism_test(
         fq_fn, mark_dynamic, *args, rtol=2e-2, atol=2e-2
     )
+
+  @parameterized.named_parameters(
+      dict(testcase_name="clamp", is_clamp_min=False),
+      dict(testcase_name="clamp_min", is_clamp_min=True),
+  )
+  def test_clamp_compiled_multi_dim_broadcast_and_grad(
+      self, is_clamp_min: bool
+  ):
+    # Exercises multi-bounded-dimension tensor broadcasting (both rank-expanding
+    # `(s1, s2)` and size-1 `(s0, 1, s2)` into `(s0, s1, s2)`) in forward and
+    # backward graphs without recompilation across shape changes.
+    def run_ref(x, lo, hi, grad_out):
+      x_ref = x.detach().clone().requires_grad_(True)
+      lo_ref = lo.detach().clone().requires_grad_(True)
+      hi_ref = hi.detach().clone().requires_grad_(True)
+      if is_clamp_min:
+        y = torch.clamp_min(torch.clamp_min(x_ref, lo_ref), hi_ref)
+      else:
+        y = torch.clamp(x_ref, lo_ref, hi_ref)
+      y.backward(grad_out)
+      return y.detach(), x_ref.grad, lo_ref.grad, hi_ref.grad
+
+    def step(x, lo, hi, grad_out):
+      if is_clamp_min:
+        y = torch.clamp_min(torch.clamp_min(x, lo), hi)
+      else:
+        y = torch.clamp(x, lo, hi)
+      gx, glo, ghi = torch.autograd.grad(y, (x, lo, hi), grad_out)
+      return y, gx, glo, ghi
+
+    compiled = torch.compile(step, backend="tpu", dynamic=None)
+
+    def make_inputs(s0: int, s1: int, s2: int):
+      # Distinct magnitudes and overlapping lo/hi ranges avoid boundary ties and
+      # ensure both lo and hi receive non-zero gradients in clamp and clamp_min.
+      n = s0 * s1 * s2
+      x = torch.linspace(-3.1, 3.1, n, dtype=torch.float32).reshape(s0, s1, s2)
+      lo = torch.linspace(-1.7, 1.4, s1 * s2, dtype=torch.float32).reshape(
+          s1, s2
+      )
+      hi = torch.linspace(1.3, -1.1, s0 * s2, dtype=torch.float32).reshape(
+          s0, 1, s2
+      )
+      grad_out = torch.randn(s0, s1, s2, dtype=torch.float32)
+      return x, lo, hi, grad_out
+
+    x1, lo1, hi1, go1 = make_inputs(5, 10, 6)
+    exp1 = run_ref(x1, lo1, hi1, go1)
+    self.assertGreater(exp1[2].abs().sum().item(), 0.0)
+    self.assertGreater(exp1[3].abs().sum().item(), 0.0)
+
+    x1_tpu = x1.to(self.device).requires_grad_(True)
+    lo1_tpu = lo1.to(self.device).requires_grad_(True)
+    hi1_tpu = hi1.to(self.device).requires_grad_(True)
+    go1_tpu = go1.to(self.device)
+    for dim, ub in ((0, 15), (1, 20), (2, 15)):
+      torch._dynamo.mark_dynamic(x1_tpu, dim, min=2, max=ub)
+      torch._dynamo.mark_dynamic(go1_tpu, dim, min=2, max=ub)
+    torch._dynamo.mark_dynamic(lo1_tpu, 0, min=2, max=20)
+    torch._dynamo.mark_dynamic(lo1_tpu, 1, min=2, max=15)
+    torch._dynamo.mark_dynamic(hi1_tpu, 0, min=2, max=15)
+    torch._dynamo.mark_dynamic(hi1_tpu, 2, min=2, max=15)
+
+    act1 = compiled(x1_tpu, lo1_tpu, hi1_tpu, go1_tpu)
+    for a, e in zip(act1, exp1):
+      utils.assert_close(a.to("cpu"), e, rtol=1e-5, atol=1e-5)
+
+    # Smaller runtime sizes on all three bounded dimensions reuse the same XLA
+    # graph without recompiling.
+    x2, lo2, hi2, go2 = make_inputs(3, 7, 4)
+    exp2 = run_ref(x2, lo2, hi2, go2)
+    x2_tpu = x2.to(self.device).requires_grad_(True)
+    lo2_tpu = lo2.to(self.device).requires_grad_(True)
+    hi2_tpu = hi2.to(self.device).requires_grad_(True)
+    go2_tpu = go2.to(self.device)
+    with torch._dynamo.config.patch(error_on_recompile=True):
+      act2 = compiled(x2_tpu, lo2_tpu, hi2_tpu, go2_tpu)
+    for a, e in zip(act2, exp2):
+      utils.assert_close(a.to("cpu"), e, rtol=1e-5, atol=1e-5)
+
+  @parameterized.named_parameters(
+      dict(testcase_name="tall_m_bounded", batch=3, m=6, n=4, lu_dim=1),
+      dict(testcase_name="wide_m_bounded", batch=4, m=3, n=5, lu_dim=1),
+      dict(testcase_name="tall_n_bounded", batch=3, m=6, n=4, lu_dim=2),
+      dict(testcase_name="wide_n_bounded", batch=4, m=3, n=5, lu_dim=2),
+  )
+  def test_lu_unpack_rectangular_batched_dynamic(
+      self, batch: int, m: int, n: int, lu_dim: int
+  ) -> None:
+    # Exercises `BuildLuUnpackDataShlo`'s `k_runtime = Min(m_op, n_op)` path
+    # on both tall (`m > n`) and wide (`m < n`) rectangular inputs with either
+    # `m` or `n` bounded dynamic.
+    def fn(lu: torch.Tensor, pivots: torch.Tensor):
+      _, l, u = torch.lu_unpack(lu, pivots, unpack_pivots=False)
+      return l, u
+
+    def mark_dynamic(lu: torch.Tensor, unused_pivots: torch.Tensor) -> None:
+      dynamism.mark_dynamic(lu, lu_dim, 2, 8)
+
+    # Avoid CPU torch.linalg.lu_factor because its LAPACK call fails MSAN.
+    lu_cpu = torch.randn(batch, m, n, dtype=torch.float32)
+    # unpack_pivots=False ignores pivot values.
+    pivots_cpu = torch.ones(batch, min(m, n), dtype=torch.int32)
+    self._run_bounded_dynamism_test(fn, mark_dynamic, lu_cpu, pivots_cpu)
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="float32_keepdim",
+          reduce_dim=1,
+          keepdim=True,
+          dtype=torch.float32,
+      ),
+      dict(
+          testcase_name="float32_reduce_dynamic_dim",
+          reduce_dim=0,
+          keepdim=False,
+          dtype=torch.float32,
+      ),
+      dict(
+          testcase_name="complex64_keepdim",
+          reduce_dim=1,
+          keepdim=True,
+          dtype=torch.complex64,
+      ),
+  )
+  def test_norm_zero_ord_compiled_multi_dynamic(
+      self,
+      reduce_dim: int,
+      keepdim: bool,
+      dtype: torch.dtype,
+  ) -> None:
+    def norm_fn(input_tensor: torch.Tensor) -> torch.Tensor:
+      # Call Tensor.norm so AtenNormOut (BuildZeroNormShlo) is exercised
+      # directly; torch.norm delegates to linalg.vector_norm.
+      return input_tensor.norm(0.0, dim=reduce_dim, keepdim=keepdim)
+
+    compiled_fn = torch.compile(norm_fn, backend="tpu", dynamic=None)
+
+    def run_step(shape: tuple[int, int, int], mark_dims: bool) -> None:
+      numel = shape[0] * shape[1] * shape[2]
+      if dtype.is_complex:
+        real = torch.arange(1, numel + 1, dtype=torch.float32).reshape(shape)
+        imag = torch.arange(numel, 0, -1, dtype=torch.float32).reshape(shape)
+        x_cpu = torch.complex(real, imag)
+      else:
+        x_cpu = torch.arange(1, numel + 1, dtype=dtype).reshape(shape)
+      x_cpu[0, 0, 0] = 0.0
+      expected_out = norm_fn(x_cpu)
+
+      x_tpu = x_cpu.to(self.device)
+      if mark_dims:
+        torch._dynamo.mark_dynamic(x_tpu, 0, min=2, max=16)
+        torch._dynamo.mark_dynamic(x_tpu, 2, min=2, max=16)
+
+      act_out = compiled_fn(x_tpu)
+      utils.assert_close(act_out.to("cpu"), expected_out, rtol=1e-5, atol=1e-5)
+
+    run_step((4, 3, 6), mark_dims=True)
+    with torch._dynamo.config.patch(error_on_recompile=True):
+      run_step((6, 3, 5), mark_dims=False)
+
+  def test_select_scatter_bounded_dynamic(self) -> None:
+    # Non-selected dimension bounded dynamic on both self and src.
+    def select_dim1(x, src):
+      return torch.select_scatter(x, src, dim=1, index=2)
+
+    x_cpu = torch.randn(4, 5)
+    src_cpu = torch.randn(4) + 10.0
+    self._run_bounded_dynamism_test(
+        select_dim1,
+        lambda x, src: (
+            dynamism.mark_dynamic(x, 0, 2, 8),
+            dynamism.mark_dynamic(src, 0, 2, 8),
+        ),
+        x_cpu,
+        src_cpu,
+    )
+
+    # Target dimension has size 1 while another dimension is bounded dynamic.
+    x_len1 = torch.randn(4, 1, 3)
+    src_len1 = torch.randn(4, 3) + 5.0
+    self._run_bounded_dynamism_test(
+        lambda x, src: torch.select_scatter(x, src, dim=1, index=0),
+        lambda x, src: (
+            dynamism.mark_dynamic(x, 0, 2, 8),
+            dynamism.mark_dynamic(src, 0, 2, 8),
+        ),
+        x_len1,
+        src_len1,
+    )
+
+    # Selected dimension itself is bounded dynamic (src has static shape).
+    self._run_bounded_dynamism_test(
+        lambda x, src: torch.select_scatter(x, src, dim=0, index=1),
+        lambda x, src: dynamism.mark_dynamic(x, 0, 2, 8),
+        torch.randn(4, 5),
+        torch.randn(5) + 3.0,
+    )
+
+    # Multi-dim bounded dynamism under torch.compile.
+    compiled_fn = torch.compile(
+        lambda x, src: torch.select_scatter(x, src, dim=1, index=2),
+        backend="tpu",
+    )
+    x_3d = torch.randn(3, 5, 4)
+    src_2d = torch.randn(3, 4) + 7.0
+    x_3d_tpu = x_3d.to(self.device)
+    src_2d_tpu = src_2d.to(self.device)
+    torch._dynamo.mark_dynamic(x_3d_tpu, 0, min=2, max=8)
+    torch._dynamo.mark_dynamic(x_3d_tpu, 2, min=2, max=8)
+    torch._dynamo.mark_dynamic(src_2d_tpu, 0, min=2, max=8)
+    torch._dynamo.mark_dynamic(src_2d_tpu, 1, min=2, max=8)
+    utils.assert_close(
+        compiled_fn(x_3d_tpu, src_2d_tpu).cpu(),
+        torch.select_scatter(x_3d, src_2d, dim=1, index=2),
+    )
+
+    # Negative index along a bounded dynamic dimension resolves against the
+    # runtime size across invocations without recompiling.
+    compiled_neg = torch.compile(
+        lambda x, src: torch.select_scatter(x, src, dim=0, index=-1),
+        backend="tpu",
+    )
+    x_neg_1 = torch.randn(4, 5)
+    src_neg_1 = torch.randn(5) + 11.0
+    x_neg_1_tpu = x_neg_1.to(self.device)
+    torch._dynamo.mark_dynamic(x_neg_1_tpu, 0, min=2, max=8)
+    utils.assert_close(
+        compiled_neg(x_neg_1_tpu, src_neg_1.to(self.device)).cpu(),
+        torch.select_scatter(x_neg_1, src_neg_1, dim=0, index=-1),
+    )
+    x_neg_2 = torch.randn(6, 5)
+    src_neg_2 = torch.randn(5) + 13.0
+    with torch._dynamo.config.patch(error_on_recompile=True):
+      utils.assert_close(
+          compiled_neg(
+              x_neg_2.to(self.device), src_neg_2.to(self.device)
+          ).cpu(),
+          torch.select_scatter(x_neg_2, src_neg_2, dim=0, index=-1),
+      )
+
+    # Static self with bounded dynamic src on a non-selected dimension.
+    self._run_bounded_dynamism_test(
+        select_dim1,
+        lambda x, src: dynamism.mark_dynamic(src, 0, 2, 8),
+        torch.randn(4, 5),
+        torch.randn(4) + 9.0,
+    )
+
+  def test_slice_scatter_bounded_dynamic(self) -> None:
+    # Interior, boundary-anchored, full-replacement, and strided (divisible and
+    # non-divisible) slices with a bounded dynamic non-sliced dimension.
+    cases = [
+        ("interior", (4, 10, 3), (4, 3, 3), 1, 2, 5, 1),
+        ("boundary_start", (4, 10, 3), (4, 7, 3), 1, 0, 7, 1),
+        ("boundary_end", (4, 10, 3), (4, 6, 3), 1, 4, 10, 1),
+        ("full", (4, 6, 3), (4, 6, 3), 1, 0, 6, 1),
+        ("strided_div", (4, 10, 3), (4, 5, 3), 1, 0, 10, 2),
+        ("strided_nondiv", (4, 11, 3), (4, 2, 3), 1, 4, 10, 3),
+    ]
+    for name, self_shape, src_shape, dim, start, end, step in cases:
+      with self.subTest(name):
+        x_cpu = torch.randn(self_shape)
+        src_cpu = torch.randn(src_shape) + 5.0
+        self._run_bounded_dynamism_test(
+            lambda x, src, d=dim, s=start, e=end, st=step: torch.slice_scatter(
+                x, src, dim=d, start=s, end=e, step=st
+            ),
+            lambda x, src: (
+                dynamism.mark_dynamic(x, 0, 2, 8),
+                dynamism.mark_dynamic(src, 0, 2, 8),
+            ),
+            x_cpu,
+            src_cpu,
+        )
+
+    # Sliced dimension itself is bounded dynamic (unit stride and strided).
+    self._run_bounded_dynamism_test(
+        lambda x, src: torch.slice_scatter(
+            x, src, dim=0, start=1, end=3, step=1
+        ),
+        lambda x, src: dynamism.mark_dynamic(x, 0, 4, 10),
+        torch.randn(6, 4),
+        torch.randn(2, 4) + 2.0,
+    )
+    self._run_bounded_dynamism_test(
+        lambda x, src: torch.slice_scatter(
+            x, src, dim=0, start=1, end=5, step=2
+        ),
+        lambda x, src: dynamism.mark_dynamic(x, 0, 6, 11),
+        torch.randn(6, 4),
+        torch.randn(2, 4) + 2.0,
+    )
+
+    # Multi-dim bounded dynamism under torch.compile for strided slice_scatter.
+    compiled_fn = torch.compile(
+        lambda x, src: torch.slice_scatter(
+            x, src, dim=1, start=1, end=9, step=2
+        ),
+        backend="tpu",
+    )
+    x_3d = torch.randn(3, 11, 4)
+    src_3d = torch.randn(3, 4, 4) + 7.0
+    x_3d_tpu = x_3d.to(self.device)
+    src_3d_tpu = src_3d.to(self.device)
+    torch._dynamo.mark_dynamic(x_3d_tpu, 0, min=2, max=8)
+    torch._dynamo.mark_dynamic(x_3d_tpu, 2, min=2, max=8)
+    torch._dynamo.mark_dynamic(src_3d_tpu, 0, min=2, max=8)
+    torch._dynamo.mark_dynamic(src_3d_tpu, 2, min=2, max=8)
+    utils.assert_close(
+        compiled_fn(x_3d_tpu, src_3d_tpu).cpu(),
+        torch.slice_scatter(x_3d, src_3d, dim=1, start=1, end=9, step=2),
+    )
+
+    # Negative start along a bounded dynamic dimension resolves against the
+    # runtime size across invocations without recompiling.
+    compiled_neg = torch.compile(
+        lambda x, src: torch.slice_scatter(
+            x, src, dim=0, start=-2, end=None, step=1
+        ),
+        backend="tpu",
+    )
+    x_neg_1 = torch.randn(4, 3)
+    src_neg_1 = torch.randn(2, 3) + 11.0
+    x_neg_1_tpu = x_neg_1.to(self.device)
+    torch._dynamo.mark_dynamic(x_neg_1_tpu, 0, min=3, max=8)
+    utils.assert_close(
+        compiled_neg(x_neg_1_tpu, src_neg_1.to(self.device)).cpu(),
+        torch.slice_scatter(x_neg_1, src_neg_1, dim=0, start=-2, end=None),
+    )
+    x_neg_2 = torch.randn(6, 3)
+    src_neg_2 = torch.randn(2, 3) + 13.0
+    with torch._dynamo.config.patch(error_on_recompile=True):
+      utils.assert_close(
+          compiled_neg(
+              x_neg_2.to(self.device), src_neg_2.to(self.device)
+          ).cpu(),
+          torch.slice_scatter(x_neg_2, src_neg_2, dim=0, start=-2, end=None),
+      )
+
+    # Static self with bounded dynamic src on a non-sliced dimension.
+    self._run_bounded_dynamism_test(
+        lambda x, src: torch.slice_scatter(
+            x, src, dim=1, start=1, end=3, step=1
+        ),
+        lambda x, src: dynamism.mark_dynamic(src, 0, 2, 8),
+        torch.randn(4, 6),
+        torch.randn(4, 2) + 9.0,
+    )
+    self._run_bounded_dynamism_test(
+        lambda x, src: torch.slice_scatter(
+            x, src, dim=1, start=0, end=6, step=2
+        ),
+        lambda x, src: dynamism.mark_dynamic(src, 0, 2, 8),
+        torch.randn(4, 6),
+        torch.randn(4, 3) + 9.0,
+    )
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="4d_non_divisible_batch_f32",
+          shape=(4, 2, 5, 5),
+          output_size=(2, 2),
+          dynamic_dim=0,
+          dtype=torch.float32,
+      ),
+      dict(
+          testcase_name="4d_non_divisible_channel_f32",
+          shape=(2, 3, 5, 7),
+          output_size=(3, 2),
+          dynamic_dim=1,
+          dtype=torch.float32,
+      ),
+      dict(
+          testcase_name="4d_divisible_batch_f32",
+          shape=(4, 2, 4, 4),
+          output_size=(2, 2),
+          dynamic_dim=0,
+          dtype=torch.float32,
+      ),
+      dict(
+          testcase_name="4d_divisible_batch_f64",
+          shape=(4, 2, 4, 4),
+          output_size=(2, 2),
+          dynamic_dim=0,
+          dtype=torch.float64,
+      ),
+      dict(
+          testcase_name="3d_non_divisible_channel_f32",
+          shape=(3, 5, 7),
+          output_size=(2, 3),
+          dynamic_dim=0,
+          dtype=torch.float32,
+      ),
+  )
+  def test_adaptive_max_pool2d_bounded_dynamism(
+      self,
+      shape: tuple[int, ...],
+      output_size: tuple[int, int],
+      dynamic_dim: int,
+      dtype: torch.dtype,
+  ) -> None:
+    def pool_fn(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+      return torch.nn.functional.adaptive_max_pool2d(
+          x, output_size, return_indices=True
+      )
+
+    def mark_dynamic(x: torch.Tensor) -> None:
+      dynamism.mark_dynamic(x, dynamic_dim, 2, 8)
+
+    self._run_bounded_dynamism_test(
+        pool_fn, mark_dynamic, torch.randn(shape, dtype=dtype)
+    )
+
+  @parameterized.named_parameters(
+      ("dynamic_batch", (3, 5, 4), 0, 2, 6),
+      ("tall_dynamic_rows", (3, 5, 4), 1, 2, 8),
+      ("wide_dynamic_rows", (2, 3, 5), 1, 2, 8),
+      ("dynamic_cols", (2, 5, 3), 2, 2, 8),
+  )
+  def test_geqrf_batched_dynamic(
+      self,
+      shape: tuple[int, ...],
+      dynamic_dim: int,
+      lower: int,
+      upper: int,
+  ) -> None:
+    x_cpu = torch.randn(shape, dtype=torch.float32)
+
+    # Compare against static TPU torch.geqrf on the runtime-sized input because
+    # XLA and LAPACK can choose different Householder sign conventions.
+    a_ref, tau_ref = torch.geqrf(x_cpu.to(self.device) + 1.0)
+    a_ref_cpu = a_ref.cpu()
+    tau_ref_cpu = tau_ref.cpu()
+
+    # Adding a non-zero constant populates out-of-bounds buffer slots so
+    # zero-padding before the static QR custom call is exercised.
+    x_dyn = x_cpu.to(self.device)
+    dynamism.mark_dynamic(x_dyn, dynamic_dim, lower, upper)
+    a_dyn, tau_dyn = torch.geqrf(x_dyn + 1.0)
+
+    self.assertEqual(a_dyn.shape, a_ref_cpu.shape)
+    self.assertEqual(tau_dyn.shape, tau_ref_cpu.shape)
+    utils.assert_close(a_dyn.cpu(), a_ref_cpu, rtol=1e-4, atol=1e-4)
+    utils.assert_close(tau_dyn.cpu(), tau_ref_cpu, rtol=1e-4, atol=1e-4)
 
 
 if __name__ == "__main__":

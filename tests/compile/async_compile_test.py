@@ -15,6 +15,7 @@
 """Unit tests for experimental asynchronous compilation and warmup overlapping."""
 
 from collections.abc import Callable, Mapping, MutableMapping
+import concurrent.futures
 import threading
 from typing import Any
 from unittest import mock
@@ -35,6 +36,8 @@ from torch.fx.experimental.proxy_tensor import make_fx
 from torch_tpu._internal import compile as tpu_compile
 from torch_tpu._internal import testing as tt_testing
 from torch_tpu._internal.compile import compiler as tpu_compiler_mod
+from torch_tpu._internal.export import export as torch_tpu_export
+from torch_tpu._internal.precision import precision_impl
 from torch_tpu._internal.utils import test_utils
 from tests import seed_test_utils
 
@@ -538,6 +541,7 @@ class AsyncCompileTest(seed_test_utils.RepeatableTest):
     # Under DEFAULT (bf16 math), the product rounds to 1.0. Under HIGHEST
     # (f32 math), it keeps the bits below bf16 precision.
     a = torch.eye(256, device="tpu") * (1 + 2**-8)
+    expected_default = 1.0
     expected_highest = 1.0 + 2**-7 + 2**-16
     compiled = torch.compile(
         torch.no_grad()(lambda a: a @ a),
@@ -558,15 +562,23 @@ class AsyncCompileTest(seed_test_utils.RepeatableTest):
           ) as cm:
             compiled(a)
         cm.exception.resolve()
-        # The worker thread lowered that program with the global DEFAULT
-        # precision, not this thread's HIGHEST context, so selecting HIGHEST
-        # globally must compile the frame again.
-        torch.set_float32_matmul_precision("highest")
+        # The worker thread propagated the HIGHEST context, so running inside
+        # HIGHEST produces exact f32 math.
+        with torch.tpu.precision(torch.tpu.Precision.HIGHEST):
+          self.assertEqual(compiled(a)[0, 0].item(), expected_highest)
+
+        # Outside the HIGHEST context, global precision is still medium
+        # (DEFAULT), so Dynamo must recompile for DEFAULT precision.
         with self.assertRaises(  # ASSERT_RAISES_OK=AsyncCompilationSubmitted warmup signal.
             tpu_compile.AsyncCompilationSubmitted
         ) as cm:
           compiled(a)
         cm.exception.resolve()
+        self.assertEqual(compiled(a)[0, 0].item(), expected_default)
+
+        # Switching global precision to highest matches the first frame's
+        # HIGHEST guard and produces exact f32 math.
+        torch.set_float32_matmul_precision("highest")
         self.assertEqual(compiled(a)[0, 0].item(), expected_highest)
       finally:
         torch.set_float32_matmul_precision(saved)
@@ -679,6 +691,272 @@ class AsyncCompileTest(seed_test_utils.RepeatableTest):
       cm.exception.artifact.resolve()
       self.assertTrue(callback_called.wait(timeout=5.0))
       self.assertEqual(captured_mlir_counts, [1])
+
+  def _compile_and_capture_debug(
+      self,
+      model: nn.Module,
+      x: torch.Tensor,
+      *,
+      async_compile: bool,
+  ) -> tuple[str, str]:
+    """Compiles `model` and returns `(mlir_text, executable_fingerprint)`."""
+    done = threading.Event()
+    captured: list[tuple[str, str]] = []
+
+    def debug_cb(debug):
+      captured.append((
+          debug.stablehlo_forward_text[0],
+          debug.compiled_executables[0].executable_unique_identifier(),
+      ))
+      done.set()
+
+    compiled = torch.compile(
+        torch.no_grad()(model),
+        backend="tpu",
+        fullgraph=True,
+        dynamic=False,
+        options={"async_compile": async_compile, "debug_callback": debug_cb},
+    )
+    if async_compile:
+      with self.assertRaises(  # ASSERT_RAISES_OK=AsyncCompilationSubmitted warmup signal.
+          tpu_compile.AsyncCompilationSubmitted
+      ) as cm:
+        compiled(x)
+      self.assertEqual(
+          tpu_compile.resolve_compilations([cm.exception.artifact]), 1
+      )
+    else:
+      compiled(x)
+
+    self.assertTrue(done.wait(timeout=10.0), "debug_callback did not fire")
+    self.assertLen(captured, 1)
+    return captured[0]
+
+  def test_async_compile_context_survives_caller_scope_exit(self):
+    barrier = CompileBarrier()
+    self.addCleanup(barrier.release_all)
+    model = TrainableModel().to("tpu")
+    x = torch.randn(4, 8, device="tpu")
+
+    with torch.tpu.precision(torch.tpu.Precision.HIGHEST):
+      _, highest_only_fp = self._compile_and_capture_debug(
+          model, x, async_compile=False
+      )
+
+    _reset()
+    with (
+        torch.tpu.compiler.custom_compiler_options(
+            {"xla_optimization_level": "O0"}
+        ),
+        torch.tpu.precision(torch.tpu.Precision.HIGHEST),
+    ):
+      _, expected_fp = self._compile_and_capture_debug(
+          model, x, async_compile=False
+      )
+    self.assertNotEqual(
+        expected_fp,
+        highest_only_fp,
+        "Expected xla_optimization_level=O0 to change executable fingerprint.",
+    )
+
+    done = threading.Event()
+    captured: list[tuple[str, str]] = []
+
+    def debug_cb(debug):
+      captured.append((
+          debug.stablehlo_forward_text[0],
+          debug.compiled_executables[0].executable_unique_identifier(),
+      ))
+      done.set()
+
+    _reset()
+    with mock.patch.object(
+        tpu_compiler_mod.StaticCompiler,
+        "_compile",
+        barrier.intercept_compile(tpu_compiler_mod.StaticCompiler._compile),
+    ):
+      compiled = torch.compile(
+          torch.no_grad()(model),
+          backend="tpu",
+          fullgraph=True,
+          dynamic=False,
+          options={"async_compile": True, "debug_callback": debug_cb},
+      )
+      with (
+          torch.tpu.compiler.custom_compiler_options(
+              {"xla_optimization_level": "O0"}
+          ),
+          torch.tpu.precision(torch.tpu.Precision.HIGHEST),
+      ):
+        with self.assertRaises(  # ASSERT_RAISES_OK=AsyncCompilationSubmitted warmup signal.
+            tpu_compile.AsyncCompilationSubmitted
+        ) as cm:
+          compiled(x)
+        artifact = cm.exception.artifact
+        self.assertTrue(barrier.wait_for_compile_start(0))
+
+      # Caller has now exited both context managers before the worker compiles.
+      barrier.release_all()
+      artifact.resolve()
+      self.assertTrue(done.wait(timeout=10.0))
+
+    self.assertLen(captured, 1)
+    mlir_text, async_fp = captured[0]
+    self.assertIn("HIGHEST", mlir_text)
+    self.assertIn("mm/mm", mlir_text)
+    self.assertIn("async_compile_test.py", mlir_text)
+    self.assertNotIn("push_context_state_snapshot", mlir_text)
+    self.assertNotIn("pop_context_state_snapshot", mlir_text)
+    self.assertEqual(async_fp, expected_fp)
+
+  def test_async_compile_restores_context_after_worker_error(self):
+    single_worker_executor = concurrent.futures.ThreadPoolExecutor(
+        max_workers=1, thread_name_prefix="async-context-cleanup-test"
+    )
+    self.addCleanup(single_worker_executor.shutdown, wait=True)
+
+    # Pre-seed a baseline context on the single worker thread so we can verify
+    # both exact replacement during compilation and exact restoration after an
+    # exception by probing the worker's raw TLS directly.
+    single_worker_executor.submit(
+        precision_impl._push_precision, torch.tpu.Precision.HIGH
+    ).result(timeout=10)
+    self.addCleanup(
+        lambda: single_worker_executor.submit(
+            precision_impl._pop_precision
+        ).result(timeout=10)
+    )
+
+    with mock.patch.object(
+        tpu_compiler_mod.StaticCompiler,
+        "_async_compile_executor",
+        single_worker_executor,
+    ):
+      model = TrainableModel().to("tpu")
+      x = torch.randn(4, 8, device="tpu")
+      observed_during_error: list[Any] = []
+
+      def failing_compile(*args, **kwargs):
+        del args, kwargs
+        observed_during_error.append(precision_impl._get_precision())
+        raise RuntimeError("boom")
+
+      with mock.patch.object(
+          tpu_compiler_mod.StaticCompiler, "_compile", failing_compile
+      ):
+        compiled = torch.compile(
+            torch.no_grad()(model),
+            backend="tpu",
+            fullgraph=True,
+            dynamic=False,
+            options={"async_compile": True},
+        )
+        with torch.tpu.precision(torch.tpu.Precision.HIGHEST):
+          with self.assertRaises(  # ASSERT_RAISES_OK=AsyncCompilationSubmitted warmup signal.
+              tpu_compile.AsyncCompilationSubmitted
+          ) as cm:
+            compiled(x)
+        with self.assertRaisesRegex(  # ASSERT_RAISES_OK=verify worker error propagation and cleanup.
+            RuntimeError, "boom"
+        ):
+          cm.exception.artifact.resolve()
+
+      self.assertEqual(observed_during_error, [torch.tpu.Precision.HIGHEST])
+      # Probe the worker's raw TLS directly so a missing cleanup path cannot be
+      # masked by a subsequent task's push_context_state_snapshot().
+      worker_precision_after = single_worker_executor.submit(
+          precision_impl._get_precision
+      ).result(timeout=10)
+      self.assertEqual(worker_precision_after, torch.tpu.Precision.HIGH)
+
+  def test_async_compile_preserves_enable_tracebacks(self):
+    model = TrainableModel().to("tpu")
+    x = torch.randn(4, 8, device="tpu")
+
+    with torch_tpu_export.enable_tracebacks(False):
+      async_disabled_mlir, _ = self._compile_and_capture_debug(
+          model, x, async_compile=True
+      )
+    self.assertNotIn("async_compile_test.py", async_disabled_mlir)
+    self.assertNotRegex(async_disabled_mlir, r"loc.*\.py")
+
+    _reset()
+    with (
+        torch_tpu_export.enable_tracebacks(False),
+        torch_tpu_export.enable_tracebacks(True),
+    ):
+      async_reenabled_mlir, _ = self._compile_and_capture_debug(
+          model, x, async_compile=True
+      )
+    self.assertIn("async_compile_test.py", async_reenabled_mlir)
+
+  # TODO(b/594846959): Remove once AsyncCompilationSubmitted includes a
+  # descriptive message.
+  @absltest.expectedFailure
+  def test_async_compilation_submitted_has_non_empty_message(self):
+    model = SimpleModel().to("tpu")
+    compiled = torch.compile(
+        torch.no_grad()(model),
+        backend="tpu",
+        fullgraph=True,
+        dynamic=False,
+        options={"async_compile": True},
+    )
+    x = torch.ones(4, 8, device="tpu")
+    with self.assertRaises(  # ASSERT_RAISES_OK=async warmup signal.
+        tpu_compile.AsyncCompilationSubmitted
+    ) as cm:
+      compiled(x)
+    try:
+      self.assertNotEmpty(str(cm.exception))
+    finally:
+      tpu_compile.resolve_compilations([cm.exception])
+
+  # TODO(b/594846959): Remove once failed async compiles drop the failed future
+  # so callers can retry without dynamo reset.
+  @absltest.expectedFailure
+  def test_async_compile_retries_after_background_failure(self):
+    model = SimpleModel().to("tpu")
+    orig_compile = tpu_compiler_mod.StaticCompiler._compile
+    attempts = 0
+
+    def fail_once(self_compiler, *args, **kwargs):
+      nonlocal attempts
+      attempts += 1
+      if attempts == 1:
+        raise RuntimeError("transient async compile failure")
+      return orig_compile(self_compiler, *args, **kwargs)
+
+    with mock.patch.object(
+        tpu_compiler_mod.StaticCompiler,
+        "_compile",
+        autospec=True,
+        side_effect=fail_once,
+    ):
+      compiled = torch.compile(
+          torch.no_grad()(model),
+          backend="tpu",
+          fullgraph=True,
+          dynamic=False,
+          options={"async_compile": True, "serializable": False},
+      )
+      x = torch.ones(4, 8, device="tpu")
+      with self.assertRaises(  # ASSERT_RAISES_OK=async warmup signal.
+          tpu_compile.AsyncCompilationSubmitted
+      ) as cm:
+        compiled(x)
+      with self.assertRaisesRegex(  # ASSERT_RAISES_OK=injected failure.
+          RuntimeError, "transient async compile failure"
+      ):
+        cm.exception.resolve()
+
+      # Next call must retry without requiring torch._dynamo.reset().
+      try:
+        out = compiled(x)
+      except tpu_compile.AsyncCompilationSubmitted as retry_cm:
+        tpu_compile.resolve_compilations([retry_cm])
+        out = compiled(x)
+      test_utils.assert_close(out.cpu(), (x + 1.0).cpu())
 
 
 if __name__ == "__main__":

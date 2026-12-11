@@ -103,6 +103,8 @@ _SHARED_CI_PATHS_REGEX: Final[re.Pattern[str]] = re.compile(
 
 # Documentation and repository metadata (one regex per entry). These files don't
 # change any code, so changes to them should not trigger tests to run.
+# ci/tools/check_docs_only_diff.py, which decides whether a PR runs any build or
+# test at all, uses this list too (via is_doc_or_metadata_file).
 DOC_OR_METADATA_PATTERNS: Final[Sequence[str]] = (
     # go/keep-sorted start
     r"(.*/)?OWNERS",
@@ -117,11 +119,23 @@ DOC_OR_METADATA_PATTERNS: Final[Sequence[str]] = (
     r"\.clang.*",
     r"\.gitignore",
     r"\.vscode/.*",
-    r"docs/.*",
     # go/keep-sorted end
 )
 _DOC_OR_METADATA_REGEX: Final[re.Pattern[str]] = re.compile(
     r"^(" + "|".join(DOC_OR_METADATA_PATTERNS) + r")$"
+)
+# Exceptions to DOC_OR_METADATA_PATTERNS that are Bazel inputs (one regex per
+# entry): README.md is the wheel's PyPI description (//:README.md), and the
+# Markdown under docs/, examples/ and src/torch_tpu/ is checked by
+# //tests:markdown_tables_test, //tests/api tests and the examples' doc tests.
+BAZEL_INPUT_DOC_PATTERNS: Final[Sequence[str]] = (
+    # go/keep-sorted start
+    r"(docs|examples|src/torch_tpu)/.*\.md",
+    r"README\.md",
+    # go/keep-sorted end
+)
+_BAZEL_INPUT_DOC_REGEX: Final[re.Pattern[str]] = re.compile(
+    r"^(" + "|".join(BAZEL_INPUT_DOC_PATTERNS) + r")$"
 )
 
 # The OpInfo matrix tests (tagged as "ops-test") are by far the most expensive
@@ -300,7 +314,9 @@ def is_ci_definition_modified(
 
 def is_doc_or_metadata_file(path: str) -> bool:
   """Returns True if path is a documentation, image, or repo metadata file."""
-  return bool(_DOC_OR_METADATA_REGEX.search(path))
+  return bool(_DOC_OR_METADATA_REGEX.search(path)) and not (
+      _BAZEL_INPUT_DOC_REGEX.search(path)
+  )
 
 
 def are_all_files_doc_or_metadata(changed_files: Sequence[str]) -> bool:
@@ -518,7 +534,9 @@ def get_changed_files(base_sha: str, current_sha: str) -> Sequence[str]:
       check=False,
   )
   changed_files_out = subprocess.run(
-      ["git", "diff", "--name-only", base_sha, current_sha],
+      # --no-renames lists both paths of a rename, e.g. a Bazel input renamed
+      # to a docs-only name.
+      ["git", "diff", "--name-only", "--no-renames", base_sha, current_sha],
       capture_output=True,
       text=True,
       check=True,

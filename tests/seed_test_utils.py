@@ -14,6 +14,8 @@
 
 """Provides base classes and utilities for controlling RNG seeds in tests."""
 
+from collections.abc import Iterator
+import contextlib
 import random
 import time
 from typing import Final
@@ -31,6 +33,26 @@ def seed_rngs(seed: int) -> None:
   # TODO: b/542689633 - Seed NumPy RNG here as well.
   random.seed(seed)
   torch.manual_seed(seed)
+
+
+@contextlib.contextmanager
+def reset_dynamo_for_test() -> Iterator[None]:
+  """Resets Dynamo caches, disables its recompile limit, and fails if hit."""
+  # Clear Dynamo's compile caches so compiled graphs from earlier test methods
+  # cannot be reused by this one. Newer PyTorch versions do this in
+  # common_utils.TestCase.run(), but older releases (e.g. the one used in
+  # OSS CI) do not, and stale cache entries without sufficient guards can
+  # leak across tests.
+  torch._dynamo.reset()  # pylint: disable=protected-access
+  # Disable Dynamo's recompilation limit (default 8) so tests that call
+  # torch.compile across many inputs/dtypes/subtests do not hit the cache
+  # limit and silently fall back to eager execution, and fail loudly if a
+  # test overrides recompile_limit and hits it.
+  with (
+      torch._dynamo.utils.disable_cache_limit(),  # pylint: disable=protected-access
+      torch._dynamo.config.patch(fail_on_recompile_limit_hit=True),  # pylint: disable=protected-access
+  ):
+    yield
 
 
 class SeededTest(parameterized.TestCase):  # ABSLTEST_OK=base seed class
@@ -67,16 +89,7 @@ class SeededTest(parameterized.TestCase):  # ABSLTEST_OK=base seed class
     if self.seed_in_setup:
       # Set the random seed for Python and Torch.
       seed_rngs(self.test_random_seed)
-    # Clear Dynamo's compile caches so compiled graphs from earlier test methods
-    # cannot be reused by this one. Newer PyTorch versions do this in
-    # common_utils.TestCase.run(), but older releases (e.g. the one used in
-    # OSS CI) do not, and stale cache entries without sufficient guards can
-    # leak across tests.
-    torch._dynamo.reset()  # pylint: disable=protected-access
-    # Disable Dynamo's recompilation limit (default 8) so tests that call
-    # torch.compile across many inputs/dtypes/subtests do not hit the cache
-    # limit and silently fall back to eager execution.
-    self.enterContext(torch._dynamo.utils.disable_cache_limit())  # pylint: disable=protected-access
+    self.enterContext(reset_dynamo_for_test())
 
   def tearDown(self) -> None:
     if (

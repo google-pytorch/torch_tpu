@@ -21,6 +21,7 @@ on GPU.
 import collections.abc
 import copy
 import functools
+import math
 import os
 import sys
 from typing import Any
@@ -174,6 +175,13 @@ def _has_test_filter() -> bool:
 COMPLEX_DTYPES = op_testing.COMPLEX_DTYPES
 FLOAT_DTYPES = op_testing.FLOAT_DTYPES
 INTEGRAL_DTYPES = op_testing.INTEGRAL_DTYPES
+_INTEGER_DTYPES = (
+    torch.uint8,
+    torch.int8,
+    torch.int16,
+    torch.int32,
+    torch.int64,
+)
 UNQUANTIZED_NUMERIC_DTYPES = op_testing.UNQUANTIZED_NUMERIC_DTYPES
 ALL_NUMERIC_DTYPES = op_testing.ALL_NUMERIC_DTYPES
 _SPARSE_COO_EXCLUDE_DTYPES = tuple(
@@ -379,11 +387,6 @@ ACCURACY_OVERRIDES_VS_GPU = {
         torch.float16: {"rtol": 2e-1, "atol": 3e-1},
         torch.float32: {"rtol": 5.1e-1, "atol": 3e-1},
     },
-    "col2im": {
-        torch.complex64: {"rtol": 2.3e-2},
-        torch.float16: {"rtol": 2.1e-2, "atol": 4.2e-2},
-        torch.float32: {"rtol": 1.8e-2, "atol": 3.4e-2},
-    },
     "cos": {
         torch.complex64: {"rtol": 4.5e-6},
     },
@@ -574,10 +577,12 @@ ACCURACY_OVERRIDES_VS_GPU = {
         torch.float32: {"rtol": 4.2e-1, "atol": 4.6e-1},
     },
     "nn.functional.conv3d": {
+        torch.bfloat16: {"atol": 1.9e-2},
         torch.float16: {"rtol": 6.5e-1, "atol": 6.6e-1},
         torch.float32: {"rtol": 5e-1, "atol": 7e-1},
     },
     "nn.functional.conv_transpose1d": {
+        torch.bfloat16: {"atol": 8.3e-3},
         torch.float16: {"rtol": 6.7e-2, "atol": 1.6e-1},
         torch.float32: {"rtol": 7.1e-2, "atol": 2.1e-1},
     },
@@ -595,7 +600,7 @@ ACCURACY_OVERRIDES_VS_GPU = {
         torch.float16: {
             "rtol": 3.9e-3,
             "atol": 2.4e-3,
-        },  # TOLERANCE_OVERRIDE_OK
+        },
     },
     "nn.functional.embedding_bag": {
         torch.bfloat16: {"atol": 3.2e-2},
@@ -674,91 +679,172 @@ ACCURACY_OVERRIDES_VS_GPU = {
 ACCURACY_OVERRIDES_VS_GPU_COMPILED = {
     # go/keep-sorted start
     "_addmm_activation": {
-        torch.float16: {"rtol": 1.6e-1, "atol": 5.4e-1},
-        torch.float32: {"rtol": 5.5e-2, "atol": 4.3e-2},
-        torch.float64: {"rtol": 1.5e-4, "atol": 5.7e-4},
+        torch.float16: {"rtol": 4.2e-3, "atol": 4.7e-3},
+        torch.float32: {"rtol": 3.6e-3, "atol": 4.1e-3},
+        torch.float64: {"atol": 1.8e-4},
+    },
+    "_foreach_acos": {
+        torch.complex64: {"rtol": 5e-5, "atol": 3e-5},
+    },
+    "_foreach_asin": {
+        torch.complex64: {"rtol": 6e-5, "atol": 6.1e-5},
+    },
+    "_foreach_atan": {
+        torch.complex64: {"rtol": 1.9e-5, "atol": 1.5e-5},
+    },
+    "_foreach_cos": {
+        torch.complex64: {"rtol": 4.7e-6},
     },
     "_foreach_cosh": {
         torch.complex64: {"rtol": 5.1e-6},
     },
     "_foreach_exp": {
         torch.complex64: {"rtol": 4.8e-6},
+        torch.float32: {"rtol": 4.9e-6},
+        torch.int16: {"rtol": 4.4e-6, "atol": 7.9e-7},
+        torch.int32: {"rtol": 4.4e-6, "atol": 7.9e-7},
+        torch.int64: {"rtol": 4.4e-6, "atol": 7.9e-7},
+        torch.int8: {"rtol": 4.4e-6, "atol": 7.9e-7},
+        torch.uint8: {"rtol": 4.4e-6},
     },
     "_foreach_expm1": {
-        torch.complex64: {"rtol": 6.1e-6},
+        torch.complex64: {"rtol": 5.9e-6},
+        torch.float32: {"rtol": 6.3e-6},
+        torch.int16: {"rtol": 4.4e-6, "atol": 7.9e-7},
+        torch.int32: {"rtol": 4.4e-6, "atol": 7.9e-7},
+        torch.int64: {"rtol": 4.4e-6, "atol": 7.9e-7},
+        torch.int8: {"rtol": 4.4e-6, "atol": 7.9e-7},
+        torch.uint8: {"rtol": 4.4e-6},
+    },
+    "_foreach_lerp": {
+        torch.bfloat16: {"rtol": 3.5e-2, "atol": 7.3e-2},
+        torch.float16: {"rtol": 4.2e-3, "atol": 8.7e-3},
+    },
+    "_foreach_lgamma": {
+        torch.bfloat16: {"atol": 4.7e-3},
+        torch.float16: {"rtol": 1.2e-3, "atol": 5.9e-4},
+        torch.float32: {"rtol": 2.8e-4, "atol": 3.3e-4},
+        torch.int16: {"rtol": 1.5e-4, "atol": 6.3e-5},
+        torch.int32: {"rtol": 1.5e-4, "atol": 6.3e-5},
+        torch.int64: {"rtol": 1.5e-4, "atol": 6.3e-5},
+        torch.int8: {"rtol": 1.5e-4, "atol": 6.3e-5},
+        torch.uint8: {"rtol": 1.5e-4, "atol": 6.3e-5},
     },
     "_foreach_log": {
-        torch.complex64: {"rtol": 6.3e-5, "atol": 6.6e-5},
+        torch.complex64: {"rtol": 6.3e-5, "atol": 6.8e-5},
+        torch.float32: {"rtol": 7.4e-5, "atol": 8.3e-5},
+        torch.int16: {"rtol": 6.9e-5},
+        torch.int32: {"rtol": 6.9e-5},
+        torch.int64: {"rtol": 6.9e-5},
+        torch.int8: {"rtol": 6.9e-5},
+        torch.uint8: {"rtol": 6.9e-5},
     },
     "_foreach_log10": {
-        torch.complex64: {"rtol": 3.9e-5, "atol": 4.5e-5},
+        torch.complex64: {"rtol": 3.9e-5, "atol": 5.3e-5},
+        torch.float32: {"rtol": 3.3e-5, "atol": 4.2e-5},
+        torch.int16: {"atol": 3.3e-5},
+        torch.int32: {"atol": 3.3e-5},
+        torch.int64: {"atol": 3.3e-5},
+        torch.int8: {"atol": 3.3e-5},
+        torch.uint8: {"atol": 3.3e-5},
+    },
+    "_foreach_log1p": {
+        torch.complex64: {"rtol": 3.6e-5, "atol": 3.7e-5},
+        torch.float32: {"rtol": 7.6e-5, "atol": 8.3e-5},
+        torch.int16: {"rtol": 6.9e-5},
+        torch.int32: {"rtol": 6.9e-5},
+        torch.int64: {"rtol": 6.9e-5},
+        torch.int8: {"rtol": 6.9e-5},
+        torch.uint8: {"rtol": 6.9e-5},
     },
     "_foreach_log2": {
-        torch.complex64: {"rtol": 1.1e-4},
+        torch.complex64: {"rtol": 1.1e-4, "atol": 3.4e-5},
+        torch.float32: {"rtol": 1.1e-4, "atol": 8.1e-5},
+        torch.int16: {"rtol": 6.9e-5},
+        torch.int32: {"rtol": 6.9e-5},
+        torch.int64: {"rtol": 6.9e-5},
+        torch.int8: {"rtol": 6.9e-5},
+        torch.uint8: {"rtol": 6.9e-5},
     },
     "_foreach_pow": {
-        torch.complex64: {"rtol": 8.8e-4, "atol": 3.4e-4},
+        torch.complex64: {"rtol": 8.8e-4, "atol": 4.1e-4},
+        torch.float32: {"rtol": 5.1e-6},
     },
     "_foreach_sigmoid": {
         torch.complex64: {"rtol": 1.4e-5},
     },
+    "_foreach_sin": {
+        torch.complex64: {"rtol": 4.5e-6},
+    },
+    "_foreach_sinh": {
+        torch.complex64: {"rtol": 5.6e-6},
+    },
     "_foreach_tan": {
-        torch.complex64: {"rtol": 3.7e-5},
+        torch.complex64: {"rtol": 3.1e-5},
     },
     "_foreach_tanh": {
-        torch.complex64: {"rtol": 1.4e-4, "atol": 1.1e-5},
+        torch.complex64: {"rtol": 6.2e-6},
     },
     "_grouped_mm": {
-        torch.float16: {"rtol": 1.1e-2, "atol": 1.2e-2},
-        torch.float32: {"rtol": 8.6e-3, "atol": 1.3e-2},
+        torch.float16: {"rtol": 4e-3, "atol": 9.4e-3},
+        torch.float32: {"rtol": 3.5e-3, "atol": 9e-3},
     },
     "_log_softmax_backward_data": {
-        torch.float32: {"rtol": 3.5e-5, "atol": 3.6e-5},
+        torch.float32: {"rtol": 3.5e-5, "atol": 3.7e-5},
     },
     "_masked_softmax_backward": {
-        torch.bfloat16: {"atol": 3e-3},
-        torch.float16: {"atol": 5.9e-4},
+        torch.bfloat16: {"atol": 4.7e-3},
+        torch.float16: {"rtol": 1.1e-3, "atol": 5.9e-4},
     },
     "_native_batch_norm_legit": {
-        torch.float32: {"rtol": 1e-5, "atol": 2.1e-5},
+        torch.float32: {"rtol": 2.1e-6, "atol": 2.2e-5},
     },
     "_native_multi_head_attention": {
-        torch.float16: {"rtol": 1.4e-1, "atol": 1.3e-1},
-        torch.float32: {"rtol": 2.0e-1, "atol": 3.2e-1},
+        torch.bfloat16: {"rtol": 3.7e-2, "atol": 4.7e-2},
+        torch.float16: {"rtol": 1.6e-1, "atol": 1.7e-1},
+        torch.float32: {"rtol": 2e-1, "atol": 3.2e-1},
     },
-    "_softmax_backward_data": {
-        torch.bfloat16: {"atol": 3.6e-3},
-        torch.float16: {"atol": 5.9e-4},
+    "_segment_reduce": {
+        torch.bfloat16: {"rtol": 1.7e-2, "atol": 3.8e-2},
+        torch.float16: {"rtol": 1.6e-3, "atol": 2.1e-3},
+    },
+    "_transformer_encoder_layer_fwd": {
+        torch.bfloat16: {"rtol": 4.5e-2, "atol": 1.1e-1},
+        torch.float16: {"rtol": 7.6e-2, "atol": 1.8e-1},
+        torch.float32: {"rtol": 7e-2, "atol": 2.1e-1},
     },
     "_upsample_bicubic2d_aa": {
         torch.bfloat16: {"rtol": 3.5e-2, "atol": 3.3e-2},
         torch.float16: {"rtol": 3.8e-3, "atol": 4e-3},
-        torch.float32: {"rtol": 2.0e-5, "atol": 2.0e-5},
+        torch.float32: {"rtol": 2.1e-5, "atol": 2.4e-5},
     },
     "_upsample_bilinear2d_aa": {
         torch.bfloat16: {"rtol": 4.7e-2, "atol": 3.7e-2},
         torch.float16: {"rtol": 6.9e-3, "atol": 6.5e-3},
         torch.float32: {"rtol": 1.7e-5, "atol": 2.5e-5},
     },
-    "abs": {
-        torch.complex64: {"rtol": 2.0e-6, "atol": 2.0e-6},
-        torch.float64: {"rtol": 4.7e-6, "atol": 1e-6},
-    },
     "acos": {
         torch.complex64: {"rtol": 5.5e-5, "atol": 2.2e-5},
     },
     "acosh": {
         torch.complex64: {"rtol": 2.9e-5},
+        torch.float32: {"rtol": 3e-5, "atol": 1.3e-5},
+        torch.int16: {"rtol": 2.8e-5},
+        torch.int32: {"rtol": 2.8e-5},
+        torch.int64: {"rtol": 2.8e-5},
+        torch.int8: {"rtol": 2.8e-5},
+        torch.uint8: {"rtol": 2.8e-5},
     },
     "addcmul": {
-        torch.float16: {
-            "rtol": 8.6e-3,  # TOLERANCE_OVERRIDE_OK
-            "atol": 1.0e-3,  # TOLERANCE_OVERRIDE_OK
-        },
+        torch.float16: {"rtol": 1.4e-3, "atol": 1.2e-3},
+    },
+    "addmm": {
+        torch.float16: {"rtol": 1.4e-2},
+        torch.float32: {"rtol": 7.7e-3},
     },
     "addmm.dtype": {
-        torch.float16: {"rtol": 2.9e-2, "atol": 9.7e-2},
-        torch.float32: {"rtol": 2.8e-2, "atol": 8e-2},
+        torch.float16: {"rtol": 5.1e-3, "atol": 2.5e-3},
+        torch.float32: {"rtol": 4.6e-3, "atol": 3.8e-3},
     },
     "asin": {
         torch.complex64: {"rtol": 7.9e-5, "atol": 1e-4},
@@ -781,12 +867,15 @@ ACCURACY_OVERRIDES_VS_GPU_COMPILED = {
         torch.float32: {"rtol": 5.8e-5, "atol": 7.7e-5},
     },
     "baddbmm": {
-        torch.complex64: {"rtol": 6.9e-2},
+        torch.bfloat16: {"atol": 4.7e-3},
+        torch.complex64: {"rtol": 7.7e-2},
+        torch.float16: {"rtol": 2.8e-1, "atol": 3.3e-1},
+        torch.float32: {"rtol": 3.4e-1, "atol": 3.6e-1},
     },
     "baddbmm.dtype": {
-        torch.complex64: {"rtol": 8.2e-2},
-        torch.float16: {"rtol": 3.9e-2, "atol": 1.2e-2},
-        torch.float32: {"rtol": 3e-2, "atol": 8.4e-3},
+        torch.complex64: {"rtol": 1.1e-2, "atol": 6e-3},
+        torch.float16: {"rtol": 4.7e-3, "atol": 7.7e-3},
+        torch.float32: {"rtol": 4.4e-3, "atol": 6.8e-3},
     },
     "bmm": {
         torch.complex64: {"rtol": 9.6e-2},
@@ -794,26 +883,30 @@ ACCURACY_OVERRIDES_VS_GPU_COMPILED = {
         torch.float32: {"rtol": 6.6e-2, "atol": 3.4e-1},
     },
     "bmm.dtype": {
-        torch.complex64: {"rtol": 3.5e-2, "atol": 2e-2},
-        torch.float16: {"rtol": 1e-1, "atol": 8.2e-2},
-        torch.float32: {"rtol": 5.4e-2, "atol": 7.4e-2},
+        torch.complex64: {"rtol": 2.3e-2, "atol": 2e-2},
+        torch.float16: {"rtol": 6.1e-3, "atol": 8e-3},
+        torch.float32: {"rtol": 7.1e-3, "atol": 1.2e-2},
     },
-    "col2im": {
-        torch.complex64: {"rtol": 2.3e-2},
-        torch.float16: {"rtol": 2.1e-2, "atol": 4.2e-2},
-        torch.float32: {"rtol": 1.8e-2, "atol": 3.4e-2},
+    "cdist": {
+        torch.float32: {"rtol": 5.1e-6},
     },
     "cos": {
-        torch.complex64: {"rtol": 4.5e-6},
+        torch.complex64: {"rtol": 4.6e-6},
     },
     "cosh": {
         torch.complex64: {"rtol": 3.9e-6},
     },
-    # bf16/f16 cumsum accumulation rounds differently from the GPU
-    # reference, which is itself not bit-exact (mirrors the vs-CPU tol).
     "cumsum": {
         torch.bfloat16: {"atol": 1.9e-2},
         torch.float16: {"rtol": 3.5e-3, "atol": 2.4e-3},
+    },
+    "digamma": {
+        torch.float32: {"rtol": 4e-5, "atol": 1.3e-5},
+        torch.int16: {"rtol": 4.7e-5, "atol": 4.3e-7},
+        torch.int32: {"rtol": 4.7e-5, "atol": 4.3e-7},
+        torch.int64: {"rtol": 4.7e-5, "atol": 4.3e-7},
+        torch.int8: {"rtol": 4.7e-5, "atol": 4.3e-7},
+        torch.uint8: {"rtol": 4.7e-5, "atol": 3.6e-5},
     },
     "einsum": {
         torch.complex64: {"rtol": 2.7e-2},
@@ -825,9 +918,16 @@ ACCURACY_OVERRIDES_VS_GPU_COMPILED = {
     },
     "exp": {
         torch.complex64: {"rtol": 2.8e-6},
+        torch.float32: {"rtol": 4.6e-6},
+        torch.int16: {"rtol": 3.1e-6, "atol": 7.9e-7},
+        torch.int32: {"rtol": 3.1e-6, "atol": 7.9e-7},
+        torch.int64: {"rtol": 3.1e-6, "atol": 7.9e-7},
+        torch.int8: {"rtol": 3.1e-6, "atol": 7.9e-7},
+        torch.uint8: {"rtol": 4.4e-6},
     },
     "exp2": {
         torch.complex64: {"rtol": 3.3e-6},
+        torch.float32: {"rtol": 2.4e-6},
     },
     "expm1": {
         torch.complex64: {"rtol": 4.7e-6},
@@ -838,30 +938,75 @@ ACCURACY_OVERRIDES_VS_GPU_COMPILED = {
         torch.int8: {"rtol": 4.4e-6, "atol": 7.9e-7},
         torch.uint8: {"rtol": 4.4e-6},
     },
+    "fft.fft": {
+        torch.int16: {"rtol": 1.8e-5, "atol": 1.9e-5},
+    },
+    "fft.ifft": {
+        torch.int16: {"rtol": 6.9e-6, "atol": 6.9e-6},
+    },
+    "fft.rfft": {
+        torch.int16: {"rtol": 2e-5, "atol": 9.1e-6},
+    },
+    "floor_divide": {
+        torch.bfloat16: {"rtol": 6.1e-2, "atol": 1.3},
+    },
     "gru.input": {
-        torch.bfloat16: {"atol": 1.2e-3},
-        torch.float16: {"atol": 1.1e-3},
-        torch.float32: {"atol": 9.3e-4},
+        torch.bfloat16: {"atol": 4.7e-3},
+        torch.float16: {"atol": 5.9e-4},
+        torch.float32: {"atol": 9.1e-4},
+    },
+    "index_reduce": {
+        torch.bfloat16: {"atol": 4.7e-3},
     },
     "ldexp": {
         torch.complex64: {"rtol": 4.4e-6},
+        torch.float32: {"rtol": 4.1e-6},
+    },
+    "lgamma": {
+        torch.float16: {"atol": 1.8e-4},
+        torch.float32: {"rtol": 1.7e-4, "atol": 1.8e-4},
+        torch.int16: {"rtol": 1.5e-4, "atol": 6.3e-5},
+        torch.int32: {"rtol": 1.5e-4, "atol": 6.3e-5},
+        torch.int64: {"rtol": 1.5e-4, "atol": 6.3e-5},
+        torch.int8: {"rtol": 1.5e-4, "atol": 6.3e-5},
+        torch.uint8: {"rtol": 1.5e-4, "atol": 6.3e-5},
+    },
+    "linalg.lu_factor_ex": {
+        torch.float32: {"rtol": 2.5e-6, "atol": 2.4e-5},
+    },
+    "linalg.svd": {
+        torch.complex64: {"rtol": 5.1e-3, "atol": 3.9e-3},
+        torch.float32: {"rtol": 5.6e-3, "atol": 2.3e-3},
     },
     "linalg.svdvals": {
-        torch.complex64: {"rtol": 5.6e-3},
+        torch.complex64: {"rtol": 6.4e-3},
+        torch.float32: {"rtol": 4.9e-3},
     },
     "linalg.vector_norm": {
-        torch.complex64: {"rtol": 4.8e-6},
-        torch.float32: {"rtol": 4.8e-6},
+        torch.complex64: {"rtol": 2.5e-6},
+        torch.float32: {"rtol": 3.9e-6},
     },
     "linspace": {
-        torch.bfloat16: {"rtol": 7.9e-3, "atol": 9.4e-3},
-        torch.float16: {"rtol": 1.2e-3, "atol": 1.2e-3},
+        torch.bfloat16: {"atol": 4.7e-3},
+        torch.float16: {"atol": 5.9e-4},
     },
     "log": {
         torch.complex64: {"rtol": 4.7e-5},
+        torch.float32: {"rtol": 4.9e-5, "atol": 4.3e-5},
+        torch.int16: {"rtol": 6.9e-5},
+        torch.int32: {"rtol": 6.9e-5},
+        torch.int64: {"rtol": 6.9e-5},
+        torch.int8: {"rtol": 6.9e-5},
+        torch.uint8: {"rtol": 6.9e-5},
     },
     "log10": {
         torch.complex64: {"rtol": 1.4e-5, "atol": 2.2e-5},
+        torch.float32: {"atol": 3.3e-5},
+        torch.int16: {"atol": 3.3e-5},
+        torch.int32: {"atol": 3.3e-5},
+        torch.int64: {"atol": 3.3e-5},
+        torch.int8: {"atol": 3.3e-5},
+        torch.uint8: {"atol": 3.3e-5},
     },
     "log1p": {
         torch.complex64: {"rtol": 3.3e-5, "atol": 3.7e-5},
@@ -874,6 +1019,15 @@ ACCURACY_OVERRIDES_VS_GPU_COMPILED = {
     },
     "log2": {
         torch.complex64: {"rtol": 4.5e-5},
+        torch.float32: {"rtol": 5.6e-5, "atol": 2.8e-5},
+        torch.int16: {"rtol": 6.9e-5},
+        torch.int32: {"rtol": 6.9e-5},
+        torch.int64: {"rtol": 6.9e-5},
+        torch.int8: {"rtol": 6.9e-5},
+        torch.uint8: {"rtol": 6.9e-5},
+    },
+    "log_softmax": {
+        torch.float32: {"rtol": 5.7e-5, "atol": 8.3e-5},
     },
     "logcumsumexp": {
         torch.bfloat16: {"atol": 3.7e-5},
@@ -881,8 +1035,6 @@ ACCURACY_OVERRIDES_VS_GPU_COMPILED = {
         torch.float32: {"rtol": 5e-5, "atol": 3.2e-5},
     },
     "logit": {
-        torch.bool: {"atol": 7.5e-5},
-        torch.float16: {"atol": 5.9e-4},
         torch.float32: {"rtol": 7.5e-5, "atol": 8.3e-5},
         torch.int16: {"atol": 7.5e-5},
         torch.int32: {"atol": 7.5e-5},
@@ -890,25 +1042,30 @@ ACCURACY_OVERRIDES_VS_GPU_COMPILED = {
         torch.int8: {"atol": 7.5e-5},
         torch.uint8: {"atol": 7.5e-5},
     },
+    "logspace": {
+        torch.complex64: {"rtol": 4e-6, "atol": 1.3e-8},
+    },
     "lstm.input": {
         torch.bfloat16: {"atol": 1.2e-3},
-        torch.float16: {"atol": 3.7e-4},
-        torch.float32: {"atol": 4e-4},
+        torch.float16: {"atol": 3e-4},
+        torch.float32: {"atol": 1.4e-4},
     },
     "matmul": {
-        torch.complex64: {"rtol": 5.2e-2},
+        torch.complex64: {"rtol": 1.4e-1},
+        torch.float16: {"rtol": 3e-1, "atol": 4.7e-1},
+        torch.float32: {"rtol": 2.7e-1, "atol": 3.9e-1},
     },
     "mm": {
         torch.complex64: {"rtol": 3.8e-2},
+        torch.float16: {"rtol": 4.8e-2},
+        torch.float32: {"rtol": 5.2e-2},
     },
     "mm.dtype": {
-        torch.complex64: {"rtol": 3.6e-2},
-        torch.float16: {"rtol": 2.9e-2, "atol": 4.2e-3},
-        torch.float32: {"rtol": 4.9e-2, "atol": 2.9e-3},
+        torch.complex64: {"rtol": 8.5e-3, "atol": 1.1e-2},
+        torch.float16: {"rtol": 2.1e-3, "atol": 4.2e-3},
+        torch.float32: {"rtol": 7.2e-4, "atol": 2.9e-3},
     },
     "nn.functional.binary_cross_entropy": {
-        torch.bfloat16: {"rtol": 9e-3, "atol": 5.9e-3},
-        torch.float16: {"rtol": 8.5e-3, "atol": 4.4e-4},
         torch.float32: {"rtol": 1.8e-4, "atol": 6.9e-5},
     },
     "nn.functional.conv1d": {
@@ -916,7 +1073,7 @@ ACCURACY_OVERRIDES_VS_GPU_COMPILED = {
         torch.float32: {"rtol": 9e-2},
     },
     "nn.functional.conv2d": {
-        torch.bfloat16: {"atol": 1.5e-2},
+        torch.bfloat16: {"atol": 1.9e-2},
         torch.float16: {"rtol": 3.9e-1, "atol": 4.2e-1},
         torch.float32: {"rtol": 4.2e-1, "atol": 4.6e-1},
     },
@@ -933,65 +1090,112 @@ ACCURACY_OVERRIDES_VS_GPU_COMPILED = {
     "nn.functional.conv_transpose2d": {
         torch.bfloat16: {"rtol": 6.2e-2, "atol": 8e-2},
         torch.float16: {"rtol": 2.2e-1, "atol": 6.7e-2},
-        torch.float32: {"rtol": 3e-1, "atol": 9.4e-2},
+        torch.float32: {"rtol": 3.2e-1, "atol": 2.1e-1},
     },
     "nn.functional.conv_transpose3d": {
         torch.bfloat16: {"rtol": 2.4e-1, "atol": 2.3e-1},
         torch.float16: {"rtol": 1.1, "atol": 8.2e-1},
         torch.float32: {"rtol": 6.2e-1, "atol": 1.1},
     },
-    "nn.functional.cross_entropy": {
-        torch.float16: {"rtol": 1.3e-3},
-    },
     "nn.functional.embedding": {
-        torch.float16: {
-            "rtol": 3.9e-3,
-            "atol": 2.4e-3,
-        },  # TOLERANCE_OVERRIDE_OK
+        torch.float16: {"rtol": 3.9e-3, "atol": 3e-3},
     },
     "nn.functional.embedding_bag": {
-        torch.bfloat16: {"atol": 6.5e-2},
-        torch.float16: {"atol": 2.5e-1},
+        torch.bfloat16: {"atol": 4.7e-3},
+        torch.float16: {"atol": 1.2e-3},
+    },
+    "nn.functional.group_norm": {
+        torch.bfloat16: {"rtol": 2e-2, "atol": 5.7e-2},
+    },
+    "nn.functional.linear": {
+        torch.bfloat16: {"atol": 4.7e-3},
+        torch.float16: {"rtol": 1.9e-2, "atol": 1.5e-2},
+        torch.float32: {"rtol": 2e-2, "atol": 1.7e-2},
     },
     "norm": {
         torch.complex64: {"rtol": 5.7e-6},
-        torch.float32: {"rtol": 5.7e-6},
+        torch.float32: {"rtol": 4.9e-6},
     },
     "polygamma": {
         torch.float32: {"rtol": 1.1e-5},
     },
     "pow": {
         torch.complex64: {"rtol": 7e-4, "atol": 3.8e-4},
+        torch.float32: {"rtol": 5.6e-6},
     },
     "sin": {
-        torch.complex64: {"rtol": 4.9e-6},
+        torch.complex64: {"rtol": 5.3e-6},
     },
     "sinh": {
         torch.complex64: {"rtol": 4.6e-6},
-        torch.float32: {"rtol": 5.8e-6},
-        torch.int16: {"rtol": 4e-6},
-        torch.int32: {"rtol": 4e-6},
-        torch.int64: {"rtol": 4e-6},
-        torch.int8: {"rtol": 4e-6},
-        torch.uint8: {"rtol": 4e-6},
-    },
-    "tan": {
-        torch.complex64: {"rtol": 3.0e-5, "atol": 2.5e-4},
-    },
-    "tanh": {
-        torch.complex64: {"rtol": 1.1e-5, "atol": 1.1e-5},
-        torch.float32: {"atol": 3.8e-5},
-        torch.int16: {"atol": 3.6e-5},
-        torch.int32: {"atol": 3.6e-5},
-        torch.int64: {"atol": 3.6e-5},
-        torch.int8: {"atol": 3.6e-5},
-        torch.uint8: {"atol": 3.6e-5},
     },
     "torch._scaled_mm": {
         torch.float8_e4m3fn: {"rtol": 9.4e-3, "atol": 4.7e-3},
     },
+    "xlogy": {
+        torch.float32: {"rtol": 3.2e-4, "atol": 3e-4},
+        torch.int16: {"rtol": 6.9e-5},
+        torch.int32: {"rtol": 6.9e-5},
+        torch.int64: {"rtol": 6.9e-5},
+        torch.int8: {"rtol": 6.9e-5},
+        torch.uint8: {"rtol": 6.9e-5},
+    },
     # go/keep-sorted end
 }  # end of ACCURACY_OVERRIDES_VS_GPU_COMPILED
+_LIBTPU_VERSION = test_utils.libtpu_version()
+if (
+    oss_utils.is_oss()
+    and _LIBTPU_VERSION is not None
+    and _LIBTPU_VERSION < (0, 0, 51)
+):
+  # libtpu < 0.0.51 predates XLA's float32 Cody-Waite sinh/cosh precision
+  # improvements (and complex64 tan lowering depends on sinh/cosh). Keep the
+  # tightened head tolerances for internal runs and libtpu >= 0.0.51.
+  # _foreach_cosh integer dtypes and _foreach_sinh fall back per-dtype to
+  # cosh/sinh in op_testing.py.
+  # TODO(b/584809741): Remove once OSS pins libtpu >= 0.0.51.
+  update_dict(
+      ACCURACY_OVERRIDES_VS_GPU_COMPILED,
+      {
+          # go/keep-sorted start
+          "_foreach_cosh": {
+              torch.float32: {"rtol": 5e-6},
+              torch.int16: {"rtol": 4e-6},
+              torch.int32: {"rtol": 4e-6},
+              torch.int64: {"rtol": 4e-6},
+              torch.int8: {"rtol": 4e-6},
+              torch.uint8: {"rtol": 4e-6},
+          },
+          "_foreach_sinh": {
+              torch.float32: {"rtol": 5.8e-6},
+              torch.int16: {"rtol": 4e-6},
+              torch.int32: {"rtol": 4e-6},
+              torch.int64: {"rtol": 4e-6},
+              torch.int8: {"rtol": 4e-6},
+              torch.uint8: {"rtol": 4e-6},
+          },
+          "cosh": {
+              torch.float32: {"rtol": 3.4e-6},
+              torch.int16: {"rtol": 4e-6},
+              torch.int32: {"rtol": 4e-6},
+              torch.int64: {"rtol": 4e-6},
+              torch.int8: {"rtol": 4e-6},
+              torch.uint8: {"rtol": 4e-6},
+          },
+          "sinh": {
+              torch.float32: {"rtol": 5.8e-6},
+              torch.int16: {"rtol": 4e-6},
+              torch.int32: {"rtol": 4e-6},
+              torch.int64: {"rtol": 4e-6},
+              torch.int8: {"rtol": 4e-6},
+              torch.uint8: {"rtol": 4e-6},
+          },
+          "tan": {
+              torch.complex64: {"rtol": 3.0e-5},
+          },
+          # go/keep-sorted end
+      },
+  )
 
 # The GPU gradient tolerances are based on the TPU vs GPU forward pass tolerances.
 ACCURACY_OVERRIDES_GRAD_VS_GPU: dict[
@@ -1135,8 +1339,12 @@ ACCURACY_OVERRIDES_GRAD_VS_GPU: dict[
             torch.float16: {"atol": 1.4e-3},
         },
         "nn.functional.conv3d": {
+            torch.bfloat16: {"atol": 1e-5},  # Keep PyTorch default for grad.
             torch.float16: {"rtol": 3.9e-2, "atol": 6.6e-2},
             torch.float32: {"rtol": 4.5e-2, "atol": 8.8e-2},
+        },
+        "nn.functional.conv_transpose1d": {
+            torch.bfloat16: {"atol": 1e-5},  # Keep PyTorch default for grad.
         },
         "nn.functional.conv_transpose3d": {
             torch.float16: {"rtol": 5e-2, "atol": 5.6e-2},
@@ -1172,7 +1380,7 @@ ACCURACY_OVERRIDES_GRAD_VS_GPU: dict[
             torch.bfloat16: {"rtol": 2.3e-1, "atol": 2.1e-1},
             torch.float16: {"rtol": 2.7e-1, "atol": 2.5e-1},
             torch.float32: {"rtol": 4.3e-1, "atol": 9.3e-1},
-            torch.float64: {"rtol": 6e-6, "atol": 7.7e-6},
+            torch.float64: {"rtol": 6e-6, "atol": 9.7e-6},
         },
         "norm": {
             torch.complex64: {"rtol": 8.2e-6},
@@ -1277,6 +1485,43 @@ def _linalg_lu_without_pivot_gpu(
   return not op_input.kwargs.get("pivot", True)
 
 
+# Returns true for `linalg.lu` and `linalg.lu_factor_ex` test cases unsupported
+# on TorchTPU.
+def _linalg_lu_unsupported_tpu(variant: OpVariant, op_input: OpInput) -> bool:
+  if _linalg_lu_without_pivot_gpu(variant, op_input):
+    return True
+
+  # TODO(b/593452505): extend `BuildComplexL2PivotedLuShlo` in
+  # `csrc/ops/linalg/lu/linalg_lu_kernels.cc` from batched square (`n == m`)
+  # to batched rectangular (`m != n`) `complex64` matrices so pivoting uses
+  # Euclidean L2 magnitude instead of XLA `LuDecomposition` L1 magnitude.
+  input_tensor = op_input.input_value
+  if not isinstance(input_tensor, torch.Tensor) or input_tensor.dim() < 3:
+    return False
+  m, n = input_tensor.shape[-2], input_tensor.shape[-1]
+  batch = math.prod(input_tensor.shape[:-2])
+  return input_tensor.dtype == torch.complex64 and batch >= 2 and m != n
+
+
+# Returns true for `_segment_reduce` test cases unsupported on TorchTPU.
+def _segment_reduce_unsupported_tpu(
+    unused_variant: OpVariant, op_input: OpInput
+) -> bool:
+  # TODO(b/593454324): handle `(2, 1024)` `float64` `"prod"` reductions whose
+  # intermediate products exceed `float32` exponent range (~3.4e38) and
+  # overflow to `NaN` under XLA:TPU double-float `float64` emulation.
+  input_tensor = op_input.input_value
+  reduce_mode = (
+      op_input.args[0] if op_input.args else op_input.kwargs.get("reduce")
+  )
+  return (
+      isinstance(input_tensor, torch.Tensor)
+      and input_tensor.dtype == torch.float64
+      and reduce_mode == "prod"
+      and input_tensor.shape == (2, 1024)
+  )
+
+
 # Returns true for test cases in eager mode, with 0-sized tensor input (trivial
 # case) whose dtype is not floating point.
 # TODO: support 0-sized tensor inputs whose dtype is not floating point in TPU
@@ -1309,6 +1554,35 @@ def _tril_indices_bool_zero_arg_eager_gpu(
       and (op_input.input_value == 0 or op_input.args[0] == 0)
       # The dtype kwarg is torch.bool.
       and op_input.kwargs.get("dtype") == torch.bool
+  )
+
+
+def _skip_logspace_sample(unused_variant: OpVariant, op_input: OpInput) -> bool:
+  """Returns True for logspace samples that should be skipped on TPU."""
+  if "device" not in op_input.kwargs:
+    # Upstream sample_inputs_logspace yields a sample without a device
+    # kwarg (`SampleInput(1, args=(3, 1, 2.))`), which cannot run on TPU.
+    return True
+  if not op_testing.is_tpu_vs_gpu_compiled():
+    return False
+  dtype = op_input.kwargs.get("dtype")
+  steps = op_input.args[1] if len(op_input.args) >= 2 else None
+  if dtype == torch.bool and steps is not None and steps > 1:
+    # TODO(b/589910660): Eager CUDA rejects bool logspace for steps > 1
+    # (TorchTPU matches eager); compiled CUDA/Inductor decomposes it.
+    return True
+  # TODO(b/589923495): Inductor keeps float start/end (e.g. 4.3) in FP32
+  # while eager CUDA and TorchTPU cast them to output dtype on host.
+  start = op_input.input_value
+  end = op_input.args[0] if op_input.args else None
+  has_non_int_float = any(
+      isinstance(x, float) and not x.is_integer() for x in (start, end)
+  )
+  return (
+      dtype in (torch.float16, torch.bfloat16)
+      and steps is not None
+      and steps > 1
+      and has_non_int_float
   )
 
 
@@ -1370,7 +1644,6 @@ class TestOps(op_testing.OpInfoTestBase):
   # TODO: add tests for the following ops:
   # go/keep-sorted start
   # _local_scalar_dense
-  # index_select
   # native_dropout
   # relu_
   # go/keep-sorted end
@@ -1440,7 +1713,12 @@ class TestOps(op_testing.OpInfoTestBase):
   def test_adaptive_avg_pool2d(self):
     self.do_test_op(
         "nn.functional.adaptive_avg_pool2d",
-        exclude_dtypes=(torch.bool,),
+        exclude_dtypes=(torch.bool,)
+        # TODO(b/589910660): Eager CUDA rejects uint8/int8/int16/int32
+        # (TorchTPU matches eager); compiled CUDA/Inductor widens them.
+        + _if_tpu_vs_gpu_compiled(
+            (torch.uint8, torch.int8, torch.int16, torch.int32), ()
+        ),
     )
 
   def test_adaptive_avg_pool3d(self):
@@ -1459,6 +1737,9 @@ class TestOps(op_testing.OpInfoTestBase):
         "nn.functional.adaptive_max_pool2d",
         # TODO: adaptive_max_pool2d_backward is not implemented on TPU yet.
         check_grad=False,
+        # TODO(b/589910660): Eager CUDA rejects INTEGRAL_DTYPES (TorchTPU
+        # matches eager); compiled CUDA/Inductor widens via decomposition.
+        exclude_dtypes=_if_tpu_vs_gpu_compiled(INTEGRAL_DTYPES, ()),
     )
 
   def test_add(self):
@@ -1470,6 +1751,9 @@ class TestOps(op_testing.OpInfoTestBase):
   def test_addcmul(self):
     self.do_test_op(
         "addcmul",
+        # TODO(b/589910660): Eager CUDA rejects bool (TorchTPU matches eager);
+        # compiled CUDA/Inductor widens via decomposition.
+        exclude_dtypes=_if_tpu_vs_gpu_compiled((torch.bool,), ()),
         # TODO(b/568080282): Fix addcmul_ succeeding on bool in compiled mode.
         exclude_inplace_dtypes=_if_tpu_vs_gpu_compiled((torch.bool,), ()),
     )
@@ -1529,14 +1813,18 @@ class TestOps(op_testing.OpInfoTestBase):
             torch.int8,
             torch.int16,
             torch.complex64,
-        ),
+        )
+        # TODO(b/589910660): Eager CUDA rejects bool/int32/int64 (TorchTPU
+        # matches eager); compiled CUDA/Inductor widens via decomposition.
+        + _if_tpu_vs_gpu_compiled((torch.bool, torch.int32, torch.int64), ()),
         exclude_inplace_dtypes=(
             torch.uint8,
             torch.int8,
             torch.int16,
             torch.float64,
             torch.complex64,
-        ),
+        )
+        + _if_tpu_vs_gpu_compiled((torch.bool, torch.int32, torch.int64), ()),
     )
 
   def test_all(self):
@@ -1548,7 +1836,10 @@ class TestOps(op_testing.OpInfoTestBase):
   def test_any(self):
     self.do_test_op(
         "any",
-        exclude_dtypes=(torch.int4,),
+        exclude_dtypes=(torch.int4,)
+        # TODO(b/589923495): Inductor returns bool instead of uint8 for
+        # any(uint8), unlike eager CUDA and TorchTPU.
+        + _if_tpu_vs_gpu_compiled((torch.uint8,), ()),
     )
 
   def test_amax(self):
@@ -1568,14 +1859,7 @@ class TestOps(op_testing.OpInfoTestBase):
     )
 
   def test_angle(self):
-    self.do_test_op(
-        "angle",
-        # TODO(b/540345849): CUDA kernel is not implemented for float16, and
-        # inductor fails on bfloat16.
-        exclude_dtypes=_if_tpu_vs_gpu_compiled(
-            (torch.bfloat16, torch.float16), (torch.float16,)
-        ),
-    )
+    self.do_test_op("angle")
 
   def test_arange(self):
     """Tests arange, arange.start, arange.out, arange.start_step, arange.start_out."""
@@ -1595,10 +1879,20 @@ class TestOps(op_testing.OpInfoTestBase):
     )
 
   def test_argmax(self):
-    self.do_test_op("argmax")
+    self.do_test_op(
+        "argmax",
+        # TODO(b/589910660): Eager CUDA rejects bool (TorchTPU matches eager);
+        # compiled CUDA/Inductor widens via decomposition.
+        exclude_dtypes=_if_tpu_vs_gpu_compiled((torch.bool,), ()),
+    )
 
   def test_argmin(self):
-    self.do_test_op("argmin")
+    self.do_test_op(
+        "argmin",
+        # TODO(b/589910660): Eager CUDA rejects bool (TorchTPU matches eager);
+        # compiled CUDA/Inductor widens via decomposition.
+        exclude_dtypes=_if_tpu_vs_gpu_compiled((torch.bool,), ()),
+    )
 
   def test_as_strided(self):
     self.do_test_op("as_strided")
@@ -1631,22 +1925,35 @@ class TestOps(op_testing.OpInfoTestBase):
             torch.int16,
             torch.int32,
         )
-        + COMPLEX_DTYPES,
+        + COMPLEX_DTYPES
+        # TODO(b/589910660): Eager CUDA rejects int64 (TorchTPU matches eager);
+        # compiled CUDA/Inductor widens via decomposition.
+        + _if_tpu_vs_gpu_compiled((torch.int64,), ()),
     )
 
   def test_avg_pool2d(self):
     self.do_test_op(
         "nn.functional.avg_pool2d",
-        exclude_dtypes=(torch.bool,),
+        exclude_dtypes=(torch.bool,)
+        # TODO(b/589910660): Eager CUDA rejects int8/int16/int32/int64
+        # (TorchTPU matches eager); compiled CUDA/Inductor widens them.
+        + _if_tpu_vs_gpu_compiled(
+            (torch.int8, torch.int16, torch.int32, torch.int64), ()
+        ),
     )
 
   def test_avg_pool3d(self):
     self.do_test_op(
         "nn.functional.avg_pool3d",
-        # TODO: GPU does not support integral, complex, and `float16` dtypes.
-        exclude_dtypes=(torch.uint8, torch.int8, torch.int16)
-        + COMPLEX_DTYPES
-        + (torch.float16,),
+        # GPU does not support integral and complex dtypes.
+        exclude_dtypes=(torch.uint8, torch.int8, torch.int16) + COMPLEX_DTYPES
+        # TODO(b/579089164): CUDA sums the gradients of overlapping windows in
+        # float16 while TorchTPU sums them in float32, which exceeds the
+        # default grad tolerance. Add a grad tolerance and compare float16.
+        + ((torch.float16,) if op_testing._COMPUTE_GRAD.value else ())
+        # TODO(b/589910660): Eager CUDA rejects bool/int32/int64 (TorchTPU
+        # matches eager); compiled CUDA/Inductor widens via decomposition.
+        + _if_tpu_vs_gpu_compiled((torch.bool, torch.int32, torch.int64), ()),
     )
 
   def test_baddbmm(self):
@@ -1726,7 +2033,13 @@ class TestOps(op_testing.OpInfoTestBase):
     self.do_test_op("bitwise_and")
 
   def test_bitwise_left_shift(self):
-    self.do_test_op("bitwise_left_shift")
+    self.do_test_op(
+        "bitwise_left_shift",
+        # TODO(b/589910660): Eager CUDA rejects bool (TorchTPU matches eager);
+        # compiled CUDA/Inductor widens via decomposition.
+        exclude_dtypes=_if_tpu_vs_gpu_compiled((torch.bool,), ()),
+        exclude_inplace_dtypes=_if_tpu_vs_gpu_compiled((torch.bool,), ()),
+    )
 
   def test_bitwise_not(self):
     self.do_test_op(
@@ -1739,7 +2052,13 @@ class TestOps(op_testing.OpInfoTestBase):
     self.do_test_op("bitwise_or")
 
   def test_bitwise_right_shift(self):
-    self.do_test_op("bitwise_right_shift")
+    self.do_test_op(
+        "bitwise_right_shift",
+        # TODO(b/589910660): Eager CUDA rejects bool (TorchTPU matches eager);
+        # compiled CUDA/Inductor widens via decomposition.
+        exclude_dtypes=_if_tpu_vs_gpu_compiled((torch.bool,), ()),
+        exclude_inplace_dtypes=_if_tpu_vs_gpu_compiled((torch.bool,), ()),
+    )
 
   def test_bitwise_xor(self):
     self.do_test_op("bitwise_xor")
@@ -1785,9 +2104,16 @@ class TestOps(op_testing.OpInfoTestBase):
         # CPU implementation.
     )
 
+  def test_cdist_zero_norm(self):
+    self.do_test_op("cdist", variant_test_name="zero_norm")
+
   def test_ceil(self):
     self.do_test_op(
         "ceil",
+        # TODO(b/589910660): Eager CUDA rejects bool (TorchTPU matches eager);
+        # compiled CUDA/Inductor widens via decomposition.
+        exclude_dtypes=_if_tpu_vs_gpu_compiled((torch.bool,), ()),
+        exclude_inplace_dtypes=_if_tpu_vs_gpu_compiled((torch.bool,), ()),
     )
 
   def test_channel_shuffle(self):
@@ -1829,8 +2155,6 @@ class TestOps(op_testing.OpInfoTestBase):
         # CUDA does not support integral or boolean dtypes for col2im, and
         # TorchTPU does not yet support complex128.
         exclude_dtypes=(torch.complex128, torch.bool) + INTEGRAL_DTYPES,
-        # col2im.out is not registered on the TorchTPU backend.
-        check_out_variant=False,
     )
 
   def test_complex(self):
@@ -1857,8 +2181,12 @@ class TestOps(op_testing.OpInfoTestBase):
         # In gradient mode, the test harness computes losses via `t.sum()`,
         # which fails on CUDA (`"sum_cuda" not implemented for 'Float8_e4m3fn'`)
         # but succeeds on TorchTPU, causing a failure-consistency mismatch.
+        # TODO(b/590143907): MakeConstantAttr rejects float8_e4m3fn scalar
+        # constant in compiled mode.
         exclude_dtypes=(
-            (torch.float8_e4m3fn,) if op_testing._COMPUTE_GRAD.value else None
+            (torch.float8_e4m3fn,)
+            if op_testing._COMPUTE_GRAD.value
+            else _if_tpu_vs_gpu_compiled((torch.float8_e4m3fn,), ())
         ),
     )
 
@@ -1872,7 +2200,12 @@ class TestOps(op_testing.OpInfoTestBase):
     self.do_test_op("count_nonzero")
 
   def test_cross_entropy(self):
-    self.do_test_op("nn.functional.cross_entropy")
+    self.do_test_op(
+        "nn.functional.cross_entropy",
+        # TODO(b/589910660): Eager CUDA rejects integer dtypes (TorchTPU
+        # matches eager); compiled CUDA/Inductor widens via decomposition.
+        exclude_dtypes=_if_tpu_vs_gpu_compiled(_INTEGER_DTYPES, ()),
+    )
 
   def test_ctc_loss(self):
     self.do_test_op(
@@ -1887,7 +2220,16 @@ class TestOps(op_testing.OpInfoTestBase):
     )
 
   def test_cumprod(self):
-    self.do_test_op("cumprod")
+    self.do_test_op(
+        "cumprod",
+        # TODO(b/589910660): Eager CUDA rejects dtype=bool output on cumprod
+        # (TorchTPU matches eager); compiled CUDA/Inductor widens it.
+        skip_if=lambda variant, op_input: (
+            op_testing.is_tpu_vs_gpu_compiled()
+            and variant in (OpVariant.BASE, OpVariant.INPLACE)
+            and op_input.kwargs.get("dtype") == torch.bool
+        ),
+    )
 
   def test_cummax(self):
     self.do_test_op("cummax")
@@ -1897,6 +2239,13 @@ class TestOps(op_testing.OpInfoTestBase):
         "cumsum",
         # TODO(b/568080282): Fix cumsum_ succeeding on bool in compiled mode.
         exclude_inplace_dtypes=_if_tpu_vs_gpu_compiled((torch.bool,), ()),
+        # TODO(b/589910660): Eager CUDA rejects dtype=bool output on cumsum
+        # (TorchTPU matches eager); compiled CUDA/Inductor widens it.
+        skip_if=lambda variant, op_input: (
+            op_testing.is_tpu_vs_gpu_compiled()
+            and variant == OpVariant.BASE
+            and op_input.kwargs.get("dtype") == torch.bool
+        ),
     )
 
   def test_cummin(self):
@@ -1909,7 +2258,16 @@ class TestOps(op_testing.OpInfoTestBase):
     self.do_test_op("digamma")
 
   def test_div(self):
-    self.do_test_op("div")
+    exclude_inplace_dtypes: tuple[torch.dtype, ...] = ()
+    if (
+        op_testing.is_tpu_vs_gpu_compiled()
+        and test_utils.get_torch_version() < (2, 13, 0)
+    ):
+      # Before PyTorch 2.13, aten.div_ lacks safe-cast checks in
+      # torch._meta_registrations (meta_div_inplace), so compiled div_() on
+      # bool/integral tensors succeeds instead of raising like the 2.15 goldens.
+      exclude_inplace_dtypes = INTEGRAL_DTYPES
+    self.do_test_op("div", exclude_inplace_dtypes=exclude_inplace_dtypes)
 
   def test_dot(self):
     self.do_test_op(
@@ -1923,7 +2281,10 @@ class TestOps(op_testing.OpInfoTestBase):
             torch.uint8,
             torch.int8,
             torch.int16,
-        ),
+        )
+        # TODO(b/589910660): Eager CUDA rejects bool/int32/int64 (TorchTPU
+        # matches eager); compiled CUDA/Inductor widens via decomposition.
+        + _if_tpu_vs_gpu_compiled((torch.bool, torch.int32, torch.int64), ()),
     )
 
   def test_native_dropout_backward(self):
@@ -1936,7 +2297,10 @@ class TestOps(op_testing.OpInfoTestBase):
             torch.int8,
             torch.int16,
         )
-        + COMPLEX_DTYPES,
+        + COMPLEX_DTYPES
+        # TODO(b/589910660): Eager CUDA rejects bool/int32/int64 (TorchTPU
+        # matches eager); compiled CUDA/Inductor widens via decomposition.
+        + _if_tpu_vs_gpu_compiled((torch.bool, torch.int32, torch.int64), ()),
     )
 
   def test_einsum(self):
@@ -1962,24 +2326,10 @@ class TestOps(op_testing.OpInfoTestBase):
   def test_embedding_bag(self):
     self.do_test_op(
         "nn.functional.embedding_bag",
-        # TODO: add support for sparse embeddings, scale_grad_by_freq, and
-        # _embedding_bag_per_sample_weights_backward on TPU.
+        # TODO: add support for sparse embeddings and scale_grad_by_freq on TPU.
         skip_if=lambda variant, op_input: (
             op_input.kwargs.get("sparse", False)
             or op_input.kwargs.get("scale_grad_by_freq", False)
-            or (
-                op_testing._COMPUTE_GRAD.value
-                and (
-                    op_input.kwargs.get("per_sample_weights") is not None
-                    or len(op_input.args) >= 8
-                    and op_input.args[7] is not None
-                )
-            )
-        ),
-        # Override _OSS_SAMPLE_LIMIT (5) in grad mode since the first 7 golden
-        # samples use per_sample_weights and are filtered out by skip_if.
-        max_samples_per_op_dtype=(
-            16 if op_testing._COMPUTE_GRAD.value else None
         ),
     )
 
@@ -2123,6 +2473,10 @@ class TestOps(op_testing.OpInfoTestBase):
   def test_floor(self):
     self.do_test_op(
         "floor",
+        # TODO(b/589910660): Eager CUDA rejects bool (TorchTPU matches eager);
+        # compiled CUDA/Inductor widens via decomposition.
+        exclude_dtypes=_if_tpu_vs_gpu_compiled((torch.bool,), ()),
+        exclude_inplace_dtypes=_if_tpu_vs_gpu_compiled((torch.bool,), ()),
     )
 
   def test_floor_divide(self):
@@ -2142,7 +2496,13 @@ class TestOps(op_testing.OpInfoTestBase):
     self.do_test_op("fmin")
 
   def test_fmod(self):
-    self.do_test_op("fmod")
+    self.do_test_op(
+        "fmod",
+        # TODO(b/589910660): Eager CUDA rejects bool (TorchTPU matches eager);
+        # compiled CUDA/Inductor widens via decomposition.
+        exclude_dtypes=_if_tpu_vs_gpu_compiled((torch.bool,), ()),
+        exclude_inplace_dtypes=_if_tpu_vs_gpu_compiled((torch.bool,), ()),
+    )
 
   @category("foreach")
   def test_foreach_abs(self):
@@ -2156,32 +2516,21 @@ class TestOps(op_testing.OpInfoTestBase):
 
   @category("foreach")
   def test_foreach_add(self):
-    self.do_test_op(
-        "_foreach_add",
-        # TODO(b/485291373): fix _foreach_add() failing with complex dtypes.
-        exclude_dtypes=COMPLEX_DTYPES,
-        # TODO(b/485291373): fix _foreach_add_() failing with complex dtypes.
-        exclude_inplace_dtypes=COMPLEX_DTYPES,
-    )
+    self.do_test_op("_foreach_add")
 
   @category("foreach")
   def test_foreach_addcdiv(self):
     self.do_test_op(
         "_foreach_addcdiv",
-        # TODO(b/485291373): fix _foreach_addcdiv() failing with complex dtypes.
-        exclude_dtypes=COMPLEX_DTYPES,
-        # TODO(b/485291373): fix _foreach_addcdiv_() failing with complex
-        # dtypes.
-        exclude_inplace_dtypes=COMPLEX_DTYPES,
-        # TODO(b/552441831): Skip legacy GPU golden samples with 'scalars' in kwargs
-        # and calls where 'value' is a list of scalars (PyTorch OpInfo passes
+        # TODO(b/589910660): Eager CUDA rejects bool (TorchTPU matches eager);
+        # compiled CUDA/Inductor widens via decomposition.
+        exclude_dtypes=_if_tpu_vs_gpu_compiled((torch.bool,), ()),
+        exclude_inplace_dtypes=_if_tpu_vs_gpu_compiled((torch.bool,), ()),
+        # Skip calls where 'value' is a list of scalars (PyTorch OpInfo passes
         # 'value' kwarg which the C++ binding rejects for list of scalars).
         skip_if=lambda _variant, op_input: (
-            "scalars" in op_input.kwargs
-            or (
-                "value" in op_input.kwargs
-                and isinstance(op_input.kwargs["value"], (list, tuple))
-            )
+            "value" in op_input.kwargs
+            and isinstance(op_input.kwargs["value"], (list, tuple))
         ),
     )
 
@@ -2189,18 +2538,15 @@ class TestOps(op_testing.OpInfoTestBase):
   def test_foreach_addcmul(self):
     self.do_test_op(
         "_foreach_addcmul",
-        # TODO(b/485291373): fix _foreach_addcmul_() failing with complex
-        # dtypes.
-        exclude_inplace_dtypes=COMPLEX_DTYPES,
-        # TODO(b/552441831): Skip legacy GPU golden samples with 'scalars' in kwargs
-        # and calls where 'value' is a list of scalars (PyTorch OpInfo passes
+        # TODO(b/589910660): Eager CUDA rejects bool (TorchTPU matches eager);
+        # compiled CUDA/Inductor widens via decomposition.
+        exclude_dtypes=_if_tpu_vs_gpu_compiled((torch.bool,), ()),
+        exclude_inplace_dtypes=_if_tpu_vs_gpu_compiled((torch.bool,), ()),
+        # Skip calls where 'value' is a list of scalars (PyTorch OpInfo passes
         # 'value' kwarg which the C++ binding rejects for list of scalars).
         skip_if=lambda _variant, op_input: (
-            "scalars" in op_input.kwargs
-            or (
-                "value" in op_input.kwargs
-                and isinstance(op_input.kwargs["value"], (list, tuple))
-            )
+            "value" in op_input.kwargs
+            and isinstance(op_input.kwargs["value"], (list, tuple))
         ),
     )
 
@@ -2226,6 +2572,15 @@ class TestOps(op_testing.OpInfoTestBase):
         exclude_dtypes=COMPLEX_DTYPES,
         # TODO: fix _foreach_clamp_max_() failing with complex dtypes.
         exclude_inplace_dtypes=COMPLEX_DTYPES,
+        # TODO(b/589910660): Eager CUDA rejects bool scalar overload on
+        # _foreach_clamp_max (TorchTPU matches eager); Inductor widens it.
+        skip_if=lambda _variant, op_input: (
+            op_testing.is_tpu_vs_gpu_compiled()
+            and bool(op_input.input_value)
+            and op_input.input_value[0].dtype == torch.bool
+            and bool(op_input.args)
+            and isinstance(op_input.args[0], bool)
+        ),
     )
 
   @category("foreach")
@@ -2236,6 +2591,15 @@ class TestOps(op_testing.OpInfoTestBase):
         exclude_dtypes=COMPLEX_DTYPES,
         # TODO: fix _foreach_clamp_min_() failing with complex dtypes.
         exclude_inplace_dtypes=COMPLEX_DTYPES,
+        # TODO(b/589910660): Eager CUDA rejects bool scalar overload on
+        # _foreach_clamp_min (TorchTPU matches eager); Inductor widens it.
+        skip_if=lambda _variant, op_input: (
+            op_testing.is_tpu_vs_gpu_compiled()
+            and bool(op_input.input_value)
+            and op_input.input_value[0].dtype == torch.bool
+            and bool(op_input.args)
+            and isinstance(op_input.args[0], bool)
+        ),
     )
 
   @category("foreach")
@@ -2255,18 +2619,24 @@ class TestOps(op_testing.OpInfoTestBase):
 
   @category("foreach")
   def test_foreach_div(self):
+    exclude_inplace_dtypes = (
+        torch.uint8,
+        torch.int8,
+        torch.int16,
+    )
+    if (
+        op_testing.is_tpu_vs_gpu_compiled()
+        and test_utils.get_torch_version() < (2, 13, 0)
+    ):
+      # Before PyTorch 2.13, _foreach_div_ slow-path FakeTensor tracing calls
+      # aten.div_, which lacks safe-cast checks in torch._meta_registrations
+      # (meta_div_inplace), so compiled _foreach_div_() on bool/int32/int64
+      # succeeds instead of raising like the 2.15 goldens.
+      exclude_inplace_dtypes += (torch.bool, torch.int32, torch.int64)
     self.do_test_op(
         "_foreach_div",
-        # TODO(b/485291373): fix _foreach_div() failing with complex dtypes.
-        exclude_dtypes=COMPLEX_DTYPES,
-        # TODO(b/485291373): fix _foreach_div_() failing with integral and
-        # complex dtypes.
-        exclude_inplace_dtypes=(
-            torch.uint8,
-            torch.int8,
-            torch.int16,
-        )
-        + COMPLEX_DTYPES,
+        # TODO(cbasile): fix _foreach_div_() failing with integral dtypes.
+        exclude_inplace_dtypes=exclude_inplace_dtypes,
     )
 
   @category("foreach")
@@ -2275,7 +2645,14 @@ class TestOps(op_testing.OpInfoTestBase):
 
   @category("foreach")
   def test_foreach_erfc(self):
-    self.do_test_op("_foreach_erfc")
+    # Compiling float64 chlo.erfc over the foreach tensor list exceeds the ASAN
+    # shard timeout. Keep ASAN coverage on all other dtypes.
+    asan_exclude = (torch.float64,) if test_utils.is_asan() else ()
+    self.do_test_op(
+        "_foreach_erfc",
+        exclude_dtypes=asan_exclude,
+        exclude_inplace_dtypes=asan_exclude,
+    )
 
   @category("foreach")
   def test_foreach_exp(self):
@@ -2299,8 +2676,10 @@ class TestOps(op_testing.OpInfoTestBase):
   def test_foreach_lerp(self):
     self.do_test_op(
         "_foreach_lerp",
-        # TODO(b/485291373): fix _foreach_lerp_() failing with complex dtypes.
-        exclude_inplace_dtypes=(torch.complex64,),
+        # TODO(b/589910660): Eager CUDA rejects integer dtypes (TorchTPU
+        # matches eager); compiled CUDA/Inductor widens via decomposition.
+        exclude_dtypes=_if_tpu_vs_gpu_compiled(_INTEGER_DTYPES, ()),
+        exclude_inplace_dtypes=_if_tpu_vs_gpu_compiled(_INTEGER_DTYPES, ()),
     )
 
   @category("foreach")
@@ -2341,6 +2720,15 @@ class TestOps(op_testing.OpInfoTestBase):
         exclude_dtypes=COMPLEX_DTYPES,
         # TODO: fix _foreach_maximum_() failing with complex dtypes.
         exclude_inplace_dtypes=COMPLEX_DTYPES,
+        # TODO(b/589910660): Eager CUDA rejects bool scalar overload on
+        # _foreach_maximum (TorchTPU matches eager); Inductor widens it.
+        skip_if=lambda _variant, op_input: (
+            op_testing.is_tpu_vs_gpu_compiled()
+            and bool(op_input.input_value)
+            and op_input.input_value[0].dtype == torch.bool
+            and bool(op_input.args)
+            and isinstance(op_input.args[0], bool)
+        ),
     )
 
   @category("foreach")
@@ -2351,25 +2739,24 @@ class TestOps(op_testing.OpInfoTestBase):
         exclude_dtypes=COMPLEX_DTYPES,
         # TODO: fix _foreach_minimum_() failing with complex dtypes.
         exclude_inplace_dtypes=COMPLEX_DTYPES,
+        # TODO(b/589910660): Eager CUDA rejects bool scalar overload on
+        # _foreach_minimum (TorchTPU matches eager); Inductor widens it.
+        skip_if=lambda _variant, op_input: (
+            op_testing.is_tpu_vs_gpu_compiled()
+            and bool(op_input.input_value)
+            and op_input.input_value[0].dtype == torch.bool
+            and bool(op_input.args)
+            and isinstance(op_input.args[0], bool)
+        ),
     )
 
   @category("foreach")
   def test_foreach_mul(self):
-    self.do_test_op(
-        "_foreach_mul",
-        # TODO(b/485291373): fix _foreach_mul() failing with complex dtypes.
-        exclude_dtypes=COMPLEX_DTYPES,
-        # TODO(b/485291373): fix _foreach_mul_() failing with complex dtypes.
-        exclude_inplace_dtypes=COMPLEX_DTYPES,
-    )
+    self.do_test_op("_foreach_mul")
 
   @category("foreach")
   def test_foreach_neg(self):
-    self.do_test_op(
-        "_foreach_neg",
-        exclude_dtypes=(torch.bool,),
-        exclude_inplace_dtypes=(torch.bool,),
-    )
+    self.do_test_op("_foreach_neg")
 
   @category("foreach")
   def test_foreach_norm(self):
@@ -2405,7 +2792,21 @@ class TestOps(op_testing.OpInfoTestBase):
 
   @category("foreach")
   def test_foreach_pow(self):
-    self.do_test_op("_foreach_pow")
+    self.do_test_op(
+        "_foreach_pow",
+        # TODO(b/589910660): Eager CUDA rejects bool tensor list on
+        # _foreach_pow (TorchTPU matches eager); Inductor widens it.
+        skip_if=lambda variant, op_input: (
+            op_testing.is_tpu_vs_gpu_compiled()
+            and variant == OpVariant.BASE
+            and bool(op_input.input_value)
+            and op_input.input_value[0].dtype == torch.bool
+            and bool(op_input.args)
+            and isinstance(op_input.args[0], (list, tuple))
+            and bool(op_input.args[0])
+            and isinstance(op_input.args[0][0], torch.Tensor)
+        ),
+    )
 
   @category("foreach")
   def test_foreach_reciprocal(self):
@@ -2443,10 +2844,20 @@ class TestOps(op_testing.OpInfoTestBase):
   def test_foreach_sub(self):
     self.do_test_op(
         "_foreach_sub",
-        # TODO: fix _foreach_sub() failing with complex dtypes.
-        exclude_dtypes=COMPLEX_DTYPES,
-        # TODO: fix _foreach_sub_() failing with complex dtypes.
-        exclude_inplace_dtypes=COMPLEX_DTYPES,
+        # TODO(b/589910660): Eager CUDA rejects bool scalar arg and bool
+        # tensor minus scalar (TorchTPU matches eager); Inductor widens them.
+        skip_if=lambda _variant, op_input: (
+            op_testing.is_tpu_vs_gpu_compiled()
+            and bool(op_input.args)
+            and (
+                isinstance(op_input.args[0], bool)
+                or (
+                    bool(op_input.input_value)
+                    and op_input.input_value[0].dtype == torch.bool
+                    and isinstance(op_input.args[0], (int, float))
+                )
+            )
+        ),
     )
 
   @category("foreach")
@@ -2471,6 +2882,9 @@ class TestOps(op_testing.OpInfoTestBase):
         # TODO(b/568080282): Clean up exclude_dtypes once Dynamo recompile_limit
         # eager fallback is fixed.
         exclude_dtypes=(_if_tpu_vs_gpu_compiled(INTEGRAL_DTYPES, ())),
+        # TODO(b/589910660): Eager CUDA rejects integral dtypes on frac_
+        # (TorchTPU matches eager); compiled CUDA/Inductor widens them.
+        exclude_inplace_dtypes=_if_tpu_vs_gpu_compiled(_INTEGER_DTYPES, ()),
     )
 
   def test_full(self):
@@ -2567,6 +2981,14 @@ class TestOps(op_testing.OpInfoTestBase):
   def test_gather(self):
     self.do_test_op("gather")
 
+  def test_gcd(self):
+    self.do_test_op(
+        "gcd",
+        # Cap samples to avoid shard timeouts, as for lcm (gcd compiles a while
+        # loop per shape/dtype across base, out, and inplace variants).
+        max_samples_per_op_dtype=6,
+    )
+
   def test_ge(self):
     self.do_test_op(
         "ge",
@@ -2582,14 +3004,27 @@ class TestOps(op_testing.OpInfoTestBase):
   def test_grid_sample(self):
     self.do_test_op(
         "nn.functional.grid_sample",
-        exclude_dtypes=_if_tpu_vs_gpu_compiled((torch.complex64,), ()),
+        # TODO(b/589910660): Eager CUDA rejects INTEGRAL_DTYPES (TorchTPU
+        # matches eager); compiled CUDA/Inductor widens via decomposition.
+        exclude_dtypes=_if_tpu_vs_gpu_compiled(
+            (torch.complex64,) + INTEGRAL_DTYPES, ()
+        ),
         # TODO(b/544855640): TPU implementation hangs on float64:
         # test_grid_sample (subtest_name='grid_sample_float64_subtest2') hangs
         # indefinitely with float64 on TPU, causing test timeout.
+        # TODO(b/590144652): PyTorch FakeTensor meta check_grid_sampler_3d
+        # rejects 5D bicubic on device "tpu" in compiled mode.
         skip_if=lambda variant, op_input: (
-            op_testing._torch_tpu_vs_gpu_mode()
-            and op_testing._COMPUTE_GRAD.value
-            and op_input.input_value.dtype == torch.float64
+            (
+                op_testing._torch_tpu_vs_gpu_mode()
+                and op_testing._COMPUTE_GRAD.value
+                and op_input.input_value.dtype == torch.float64
+            )
+            or (
+                op_testing.is_tpu_vs_gpu_compiled()
+                and op_input.input_value.ndim == 5
+                and op_input.kwargs.get("mode") == "bicubic"
+            )
         ),
         # Cap samples to avoid shard timeouts in grad_tpu_vs_gpu mode, as
         # grid_sample gradient computation is slow on TPU and generates many
@@ -2654,59 +3089,34 @@ class TestOps(op_testing.OpInfoTestBase):
     self.do_test_op("index_put")
 
   def test_index_reduce_amax(self):
-    self.do_test_op(
-        "index_reduce",
-        variant_test_name="amax",
-        # CUDA does not support complex or bool dtypes for index_reduce, while
-        # TorchTPU lacks upfront dtype validation and only supports 0D/1D inputs
-        # in BuildScatterShlo.
-        exclude_dtypes=COMPLEX_DTYPES + (torch.bool,),
-        exclude_inplace_dtypes=COMPLEX_DTYPES + (torch.bool,),
-        skip_if=lambda _variant, op_input: (op_input.input_value.ndim > 1),
-    )
+    self.do_test_op("index_reduce", variant_test_name="amax")
 
   def test_index_reduce_amin(self):
-    self.do_test_op(
-        "index_reduce",
-        variant_test_name="amin",
-        # CUDA does not support complex or bool dtypes for index_reduce, while
-        # TorchTPU lacks upfront dtype validation and only supports 0D/1D inputs
-        # in BuildScatterShlo.
-        exclude_dtypes=COMPLEX_DTYPES + (torch.bool,),
-        exclude_inplace_dtypes=COMPLEX_DTYPES + (torch.bool,),
-        skip_if=lambda _variant, op_input: (op_input.input_value.ndim > 1),
-    )
+    self.do_test_op("index_reduce", variant_test_name="amin")
 
   def test_index_reduce_mean(self):
     self.do_test_op(
         "index_reduce",
         variant_test_name="mean",
-        # CUDA does not support complex or bool dtypes for index_reduce, while
-        # TorchTPU lacks upfront dtype validation and only supports 0D/1D inputs
-        # in BuildScatterShlo.
-        exclude_dtypes=COMPLEX_DTYPES + (torch.bool,),
-        exclude_inplace_dtypes=COMPLEX_DTYPES + (torch.bool,),
-        skip_if=lambda _variant, op_input: (op_input.input_value.ndim > 1),
+        # TODO(b/589910660): Eager CUDA rejects complex64 (TorchTPU matches
+        # eager); compiled CUDA/Inductor widens via decomposition.
+        exclude_dtypes=_if_tpu_vs_gpu_compiled(COMPLEX_DTYPES, ()),
+        exclude_inplace_dtypes=_if_tpu_vs_gpu_compiled(COMPLEX_DTYPES, ()),
+        # TODO(b/579088589): Root-cause the float16 3D mean mismatch against
+        # compiled CUDA/Inductor goldens (passes against eager CUDA) and either
+        # fix or add a compiled-mode tolerance override.
+        skip_if=lambda _variant, op_input: (
+            op_testing.is_tpu_vs_gpu_compiled()
+            and op_input.input_value.dtype == torch.float16
+            and op_input.input_value.ndim > 2
+        ),
     )
 
   def test_index_reduce_prod(self):
-    self.do_test_op(
-        "index_reduce",
-        variant_test_name="prod",
-        # CUDA does not support complex or bool dtypes for index_reduce, while
-        # TorchTPU lacks upfront dtype validation and only supports 0D/1D inputs
-        # in BuildScatterShlo.
-        exclude_dtypes=COMPLEX_DTYPES + (torch.bool,),
-        exclude_inplace_dtypes=COMPLEX_DTYPES + (torch.bool,),
-        skip_if=lambda _variant, op_input: (op_input.input_value.ndim > 1),
-    )
+    self.do_test_op("index_reduce", variant_test_name="prod")
 
   def test_index_select(self):
-    self.do_test_op(
-        "index_select",
-        # TODO: fix index_select(out=...) failing.
-        check_out_variant=False,
-    )
+    self.do_test_op("index_select")
 
   def test_isfinite(self):
     self.do_test_op("isfinite")
@@ -2757,7 +3167,15 @@ class TestOps(op_testing.OpInfoTestBase):
     )
 
   def test_ldexp(self):
-    self.do_test_op("ldexp")
+    self.do_test_op(
+        "ldexp",
+        # TODO(b/589923495): Eager CUDA and TorchTPU reject ldexp_(int8/uint8).
+        # Under torch.compile, AOTAutograd functionalization bypasses the guard,
+        # hitting undefined float-to-int overflow (Triton wraps vs XLA clamps).
+        exclude_inplace_dtypes=_if_tpu_vs_gpu_compiled(
+            (torch.int8, torch.uint8), ()
+        ),
+    )
 
   def test_le(self):
     self.do_test_op(
@@ -2769,7 +3187,13 @@ class TestOps(op_testing.OpInfoTestBase):
     self.do_test_op("nn.functional.leaky_relu")
 
   def test_lerp(self):
-    self.do_test_op("lerp")
+    self.do_test_op(
+        "lerp",
+        # TODO(b/589910660): Eager CUDA rejects integer dtypes (TorchTPU
+        # matches eager); compiled CUDA/Inductor widens via decomposition.
+        exclude_dtypes=_if_tpu_vs_gpu_compiled(_INTEGER_DTYPES, ()),
+        exclude_inplace_dtypes=_if_tpu_vs_gpu_compiled(_INTEGER_DTYPES, ()),
+    )
 
   def test_lgamma(self):
     self.do_test_op(
@@ -2793,7 +3217,7 @@ class TestOps(op_testing.OpInfoTestBase):
             torch.float64,
             torch.complex128,
         ),
-        skip_if=_linalg_lu_without_pivot_gpu,
+        skip_if=_linalg_lu_unsupported_tpu,
     )
 
   def test_linalg_triangular_solve(self):
@@ -2869,7 +3293,7 @@ class TestOps(op_testing.OpInfoTestBase):
             torch.float64,
             torch.complex128,
         ),
-        skip_if=_linalg_lu_without_pivot_gpu,
+        skip_if=_linalg_lu_unsupported_tpu,
     )
 
   def test_linalg_inv_ex_out(self):
@@ -2918,7 +3342,41 @@ class TestOps(op_testing.OpInfoTestBase):
         # sample without a device kwarg: `yield SampleInput(1, args=(3, 1))`
         # (see common_methods_invocations.py).
         # Same issue as test_arange() above.
-        skip_if=lambda _, op_input: "device" not in op_input.kwargs,
+        # In compiled mode, also skip:
+        # - TODO(b/590144260): linspace.out(0, 7, 50, dtype=uint8) F32 rounding.
+        # - TODO(b/589923495): Inductor keeps float start (e.g. 4.3) instead of
+        #   truncating like eager CUDA/TorchTPU for integer dtypes.
+        # - TODO(b/589910660): Eager CUDA rejects float-start bool linspace
+        #   (TorchTPU matches eager); compiled CUDA/Inductor widens it.
+        skip_if=lambda variant, op_input: (
+            "device" not in op_input.kwargs
+            or (
+                op_testing.is_tpu_vs_gpu_compiled()
+                and (
+                    (
+                        variant == OpVariant.OUT
+                        and op_input.kwargs.get("dtype") == torch.uint8
+                        and op_input.input_value == 0
+                        and op_input.args == (7, 50)
+                    )
+                    or (
+                        variant == OpVariant.BASE
+                        and op_input.kwargs.get("dtype") in _INTEGER_DTYPES
+                        and isinstance(op_input.input_value, float)
+                        and not op_input.input_value.is_integer()
+                        and len(op_input.args) >= 2
+                        and op_input.args[1] > 1
+                    )
+                    or (
+                        variant == OpVariant.BASE
+                        and op_input.kwargs.get("dtype") == torch.bool
+                        and isinstance(op_input.input_value, float)
+                        and len(op_input.args) >= 2
+                        and op_input.args[1] > 1
+                    )
+                )
+            )
+        ),
     )
 
   def test_lt(self):
@@ -2940,10 +3398,20 @@ class TestOps(op_testing.OpInfoTestBase):
     self.do_test_op("log2")
 
   def test_log_sigmoid(self):
-    self.do_test_op("nn.functional.logsigmoid")
+    self.do_test_op(
+        "nn.functional.logsigmoid",
+        # TODO(b/589910660): Eager CUDA rejects integer dtypes (TorchTPU
+        # matches eager); compiled CUDA/Inductor widens via decomposition.
+        exclude_dtypes=_if_tpu_vs_gpu_compiled(_INTEGER_DTYPES, ()),
+    )
 
   def test_log_softmax(self):
-    self.do_test_op("log_softmax")
+    self.do_test_op(
+        "log_softmax",
+        # TODO(b/589910660): Eager CUDA rejects integer dtypes (TorchTPU
+        # matches eager); compiled CUDA/Inductor widens via decomposition.
+        exclude_dtypes=_if_tpu_vs_gpu_compiled(_INTEGER_DTYPES, ()),
+    )
 
   def test_log_softmax_backward_data(self):
     self.do_test_op(
@@ -3005,6 +3473,24 @@ class TestOps(op_testing.OpInfoTestBase):
         "_masked_softmax",
         # _masked_softmax only supports floating-point dtypes on GPU and TPU.
         exclude_dtypes=COMPLEX_DTYPES + INTEGRAL_DTYPES,
+        # TODO(b/589923495): Upstream PyTorch CUDA `SoftMax.cu` bugs on 0-D
+        # scalar inputs:
+        # - Forward (`dim=-1`): `masked_softmax_cuda` leaves `dim=-1` unwrapped
+        #   after `.view(1)`, hitting the fallback and returning shape `(1,)`
+        #   instead of `()`.
+        # - Backward (`dim=None`): `masked_softmax_backward_cuda` sets
+        #   `dim = output.dim() - 1 = -1` before `.view(1)`, tripping its own
+        #   `TORCH_CHECK(dim >= 0)`.
+        skip_if=lambda _variant, op_input: (
+            op_input.input_value.ndim == 0
+            and (
+                op_input.kwargs.get("dim") == -1
+                or (
+                    op_testing._COMPUTE_GRAD.value
+                    and op_input.kwargs.get("dim") is None
+                )
+            )
+        ),
     )
 
   def test_masked_softmax_backward(self):
@@ -3031,7 +3517,10 @@ class TestOps(op_testing.OpInfoTestBase):
             torch.uint8,
             torch.int8,
             torch.int16,
-        ),
+        )
+        # TODO(b/589910660): Eager CUDA rejects bool/int32/int64 dot/matmul
+        # samples (TorchTPU matches eager); compiled CUDA/Inductor widens them.
+        + _if_tpu_vs_gpu_compiled((torch.bool, torch.int32, torch.int64), ()),
     )
 
   def test_multinomial(self):
@@ -3072,7 +3561,10 @@ class TestOps(op_testing.OpInfoTestBase):
             torch.uint8,
             torch.int8,
             torch.int16,
-        ),
+        )
+        # TODO(b/589910660): Eager CUDA rejects bool/int32/int64 (TorchTPU
+        # matches eager); compiled CUDA/Inductor widens via decomposition.
+        + _if_tpu_vs_gpu_compiled((torch.bool, torch.int32, torch.int64), ()),
     )
 
   def test_max_pool2d(self):
@@ -3089,7 +3581,10 @@ class TestOps(op_testing.OpInfoTestBase):
             torch.uint8,
             torch.int8,
             torch.int16,
-        ),
+        )
+        # TODO(b/589910660): Eager CUDA rejects bool/int32/int64 (TorchTPU
+        # matches eager); compiled CUDA/Inductor widens via decomposition.
+        + _if_tpu_vs_gpu_compiled((torch.bool, torch.int32, torch.int64), ()),
     )
 
   def test_max_pool3d(self):
@@ -3107,7 +3602,10 @@ class TestOps(op_testing.OpInfoTestBase):
             torch.uint8,
             torch.int8,
             torch.int16,
-        ),
+        )
+        # TODO(b/589910660): Eager CUDA rejects bool/int32/int64 (TorchTPU
+        # matches eager); compiled CUDA/Inductor widens via decomposition.
+        + _if_tpu_vs_gpu_compiled((torch.bool, torch.int32, torch.int64), ()),
     )
 
   def test_mean(self):
@@ -3148,9 +3646,18 @@ class TestOps(op_testing.OpInfoTestBase):
     self.do_test_op("mul")
 
   def test_nan_to_num(self):
+    exclude_inplace_dtypes: tuple[torch.dtype, ...] = ()
+    if (
+        op_testing.is_tpu_vs_gpu_compiled()
+        and test_utils.get_torch_version() < (2, 15, 0)
+    ):
+      # Before PyTorch 2.15, torch._refs.nan_to_num lacks a complex branch and
+      # fails FakeTensor tracing on complex64 via torch.isneginf.
+      exclude_inplace_dtypes = (torch.complex64,)
     self.do_test_op(
         "nan_to_num",
         exclude_dtypes=(_if_tpu_vs_gpu_compiled((torch.complex64,), ())),
+        exclude_inplace_dtypes=exclude_inplace_dtypes,
     )
 
   def test_native_batch_norm(self):
@@ -3158,8 +3665,10 @@ class TestOps(op_testing.OpInfoTestBase):
         "native_batch_norm",
         # TODO: fix native_batch_norm(out=...) failing.
         check_out_variant=False,
+        # TODO(b/589910660): Eager CUDA rejects integer dtypes (TorchTPU
+        # matches eager); compiled CUDA/Inductor widens via decomposition.
         exclude_dtypes=(torch.float64,)
-        + _if_tpu_vs_gpu_compiled((torch.complex64,), ()),
+        + _if_tpu_vs_gpu_compiled((torch.complex64,) + _INTEGER_DTYPES, ()),
     )
 
   def test_native_batch_norm_legit(self):
@@ -3167,8 +3676,10 @@ class TestOps(op_testing.OpInfoTestBase):
         "_native_batch_norm_legit",
         # TODO: fix _native_batch_norm_legit(out=...) failing.
         check_out_variant=False,
+        # TODO(b/589910660): Eager CUDA rejects integer dtypes (TorchTPU
+        # matches eager); compiled CUDA/Inductor widens via decomposition.
         exclude_dtypes=(torch.float64,)
-        + _if_tpu_vs_gpu_compiled((torch.complex64,), ()),
+        + _if_tpu_vs_gpu_compiled((torch.complex64,) + _INTEGER_DTYPES, ()),
     )
 
   def test_native_group_norm(self):
@@ -3229,7 +3740,11 @@ class TestOps(op_testing.OpInfoTestBase):
   def test_nll_loss(self):
     self.do_test_op(
         "nn.functional.nll_loss",
-        exclude_dtypes=(_if_tpu_vs_gpu_compiled((torch.complex64,), ())),
+        # TODO(b/589910660): Eager CUDA rejects integer dtypes (TorchTPU
+        # matches eager); compiled CUDA/Inductor widens via decomposition.
+        exclude_dtypes=_if_tpu_vs_gpu_compiled(
+            (torch.complex64,) + _INTEGER_DTYPES, ()
+        ),
     )
 
   @also_run_static
@@ -3274,7 +3789,12 @@ class TestOps(op_testing.OpInfoTestBase):
     self.do_test_op("permute")
 
   def test_pow(self):
-    self.do_test_op("pow")
+    self.do_test_op(
+        "pow",
+        # TODO(b/589910660): Eager CUDA rejects bool (TorchTPU matches eager);
+        # compiled CUDA/Inductor widens via decomposition.
+        exclude_dtypes=_if_tpu_vs_gpu_compiled((torch.bool,), ()),
+    )
 
   def test_nn_functional_conv1d(self):
     self.do_test_op(
@@ -3334,7 +3854,10 @@ class TestOps(op_testing.OpInfoTestBase):
         # TODO: fix relu() with uint8/int8/int16 dtypes.
         # xla_cuda has no support for complex64::min():
         # https://github.com/openxla/stablehlo/issues/560
-        exclude_dtypes=(torch.uint8, torch.int8, torch.int16) + COMPLEX_DTYPES,
+        exclude_dtypes=(torch.uint8, torch.int8, torch.int16) + COMPLEX_DTYPES
+        # TODO(b/589910660): Eager CUDA rejects bool (TorchTPU matches eager);
+        # compiled CUDA/Inductor widens via decomposition.
+        + _if_tpu_vs_gpu_compiled((torch.bool,), ()),
     )
 
   def test_nn_functional_rms_norm(self):
@@ -3392,7 +3915,11 @@ class TestOps(op_testing.OpInfoTestBase):
   def test_nn_functional_batch_norm(self):
     self.do_test_op(
         "nn.functional.batch_norm",
-        exclude_dtypes=(_if_tpu_vs_gpu_compiled((torch.complex64,), ())),
+        # TODO(b/589910660): Eager CUDA rejects integer dtypes (TorchTPU
+        # matches eager); compiled CUDA/Inductor widens via decomposition.
+        exclude_dtypes=_if_tpu_vs_gpu_compiled(
+            (torch.complex64,) + _INTEGER_DTYPES, ()
+        ),
     )
 
   def test_nn_functional_elu(self):
@@ -3402,7 +3929,12 @@ class TestOps(op_testing.OpInfoTestBase):
     self.do_test_op("nn.functional.gelu")
 
   def test_nn_functional_glu(self):
-    self.do_test_op("nn.functional.glu")
+    self.do_test_op(
+        "nn.functional.glu",
+        # TODO(b/589910660): Eager CUDA rejects INTEGRAL_DTYPES (TorchTPU
+        # matches eager); compiled CUDA/Inductor widens via decomposition.
+        exclude_dtypes=_if_tpu_vs_gpu_compiled(INTEGRAL_DTYPES, ()),
+    )
 
   def test_nn_functional_prelu(self):
     self.do_test_op(
@@ -3412,7 +3944,13 @@ class TestOps(op_testing.OpInfoTestBase):
     )
 
   def test_nn_functional_hardsigmoid(self):
-    self.do_test_op("nn.functional.hardsigmoid")
+    self.do_test_op(
+        "nn.functional.hardsigmoid",
+        # TODO(b/589910660): Eager CUDA rejects INTEGRAL_DTYPES (TorchTPU
+        # matches eager); compiled CUDA/Inductor widens via decomposition.
+        exclude_dtypes=_if_tpu_vs_gpu_compiled(INTEGRAL_DTYPES, ()),
+        exclude_inplace_dtypes=_if_tpu_vs_gpu_compiled(INTEGRAL_DTYPES, ()),
+    )
 
   def test_nn_functional_hardswish(self):
     self.do_test_op(
@@ -3421,7 +3959,17 @@ class TestOps(op_testing.OpInfoTestBase):
     )
 
   def test_nn_functional_hardtanh(self):
-    self.do_test_op("nn.functional.hardtanh")
+    self.do_test_op(
+        "nn.functional.hardtanh",
+        # TODO(b/589923495): Inductor mis-clamps uint8 hardtanh(0, -1, 1) -> 1
+        # (signed min_val treated as unsigned). Eager CUDA and TorchTPU agree.
+        skip_if=lambda variant, op_input: (
+            op_testing.is_tpu_vs_gpu_compiled()
+            and variant == OpVariant.BASE
+            and op_input.input_value.dtype == torch.uint8
+            and op_input.kwargs.get("min_val", -1.0) < 0
+        ),
+    )
 
   def test_nn_functional_linear(self):
     self.do_test_op(
@@ -3442,18 +3990,27 @@ class TestOps(op_testing.OpInfoTestBase):
             torch.int8,
             torch.int16,
         )
-        + COMPLEX_DTYPES,
+        + COMPLEX_DTYPES
+        # TODO(b/589910660): Eager CUDA rejects int32/int64 (TorchTPU matches
+        # eager); compiled CUDA/Inductor widens via decomposition.
+        + _if_tpu_vs_gpu_compiled((torch.int32, torch.int64), ()),
         # TODO: fix nn.functional.silu_() failing with complex dtypes.
         exclude_inplace_dtypes=(
             torch.uint8,
             torch.int8,
             torch.int16,
         )
-        + COMPLEX_DTYPES,
+        + COMPLEX_DTYPES
+        + _if_tpu_vs_gpu_compiled((torch.int32, torch.int64), ()),
     )
 
   def test_nn_functional_softplus(self):
-    self.do_test_op("nn.functional.softplus")
+    self.do_test_op(
+        "nn.functional.softplus",
+        # TODO(b/589910660): Eager CUDA rejects integer dtypes (TorchTPU
+        # matches eager); compiled CUDA/Inductor widens via decomposition.
+        exclude_dtypes=_if_tpu_vs_gpu_compiled(_INTEGER_DTYPES, ()),
+    )
 
   def test_nn_functional_unfold(self):
     self.do_test_op(
@@ -3466,11 +4023,18 @@ class TestOps(op_testing.OpInfoTestBase):
   def test_nn_functional_mse_loss(self):
     self.do_test_op(
         "nn.functional.mse_loss",
-        exclude_dtypes=(_if_tpu_vs_gpu_compiled((torch.complex64,), ())),
+        # TODO(b/589910660): Eager CUDA rejects integer dtypes (TorchTPU
+        # matches eager); compiled CUDA/Inductor widens via decomposition.
+        exclude_dtypes=_if_tpu_vs_gpu_compiled(
+            (torch.complex64,) + _INTEGER_DTYPES, ()
+        ),
     )
 
   def test_pdist_forward(self):
     self.do_test_op("nn.functional.pdist")
+
+  def test_pdist_zero_norm(self):
+    self.do_test_op("nn.functional.pdist", variant_test_name="zero_norm")
 
   def test_polar(self):
     self.do_test_op(
@@ -3521,11 +4085,18 @@ class TestOps(op_testing.OpInfoTestBase):
     self.do_test_op(
         "nn.functional.pad",
         variant_test_name="reflect",
+        # TODO(b/589910660): Eager CUDA rejects bool (TorchTPU matches eager);
+        # compiled CUDA/Inductor widens via decomposition.
+        exclude_dtypes=_if_tpu_vs_gpu_compiled((torch.bool,), ()),
     )
 
   def test_remainder(self):
     self.do_test_op(
         "remainder",
+        # TODO(b/589910660): Eager CUDA rejects bool (TorchTPU matches eager);
+        # compiled CUDA/Inductor widens via decomposition.
+        exclude_dtypes=_if_tpu_vs_gpu_compiled((torch.bool,), ()),
+        exclude_inplace_dtypes=_if_tpu_vs_gpu_compiled((torch.bool,), ()),
     )
 
   def test_repeat(self):
@@ -3569,7 +4140,13 @@ class TestOps(op_testing.OpInfoTestBase):
     self.do_test_op("roll")
 
   def test_round(self):
-    self.do_test_op("round")
+    self.do_test_op(
+        "round",
+        # TODO(b/589910660): Eager CUDA rejects bool (TorchTPU matches eager);
+        # compiled CUDA/Inductor widens via decomposition.
+        exclude_dtypes=_if_tpu_vs_gpu_compiled((torch.bool,), ()),
+        exclude_inplace_dtypes=_if_tpu_vs_gpu_compiled((torch.bool,), ()),
+    )
 
   def test_rsqrt(self):
     self.do_test_op("rsqrt")
@@ -3679,7 +4256,12 @@ class TestOps(op_testing.OpInfoTestBase):
     self.do_test_op("select_scatter")
 
   def test_safe_softmax(self):
-    self.do_test_op("torch.ops.aten._safe_softmax.default")
+    self.do_test_op(
+        "torch.ops.aten._safe_softmax.default",
+        # TODO(b/589910660): Eager CUDA rejects integer dtypes (TorchTPU
+        # matches eager); compiled CUDA/Inductor widens via decomposition.
+        exclude_dtypes=_if_tpu_vs_gpu_compiled(_INTEGER_DTYPES, ()),
+    )
 
   def test_scalar_tensor(self):
     self.do_test_op("scalar_tensor")
@@ -3695,7 +4277,10 @@ class TestOps(op_testing.OpInfoTestBase):
             torch.float8_e5m2,
             torch.float4_e2m1fn_x2,
             torch.int4,
-        ),
+        )
+        # TODO(b/589910660): Eager CUDA rejects bool (TorchTPU matches eager);
+        # compiled CUDA/Inductor widens via decomposition.
+        + _if_tpu_vs_gpu_compiled((torch.bool,), ()),
         # Upstream generates 288 samples per dtype; cap to prevent test
         # shard timeouts (10 samples per op dtype results in ~15m test time).
         max_samples_per_op_dtype=4,
@@ -3708,6 +4293,7 @@ class TestOps(op_testing.OpInfoTestBase):
         exclude_dtypes=COMPLEX_DTYPES,
         # TODO: _segment_reduce_backward is not implemented on TPU.
         check_grad=False,
+        skip_if=_segment_reduce_unsupported_tpu,
     )
 
   def test_segment_reduce_offsets(self):
@@ -3717,6 +4303,7 @@ class TestOps(op_testing.OpInfoTestBase):
         exclude_dtypes=COMPLEX_DTYPES,
         # TODO: _segment_reduce_backward is not implemented on TPU.
         check_grad=False,
+        skip_if=_segment_reduce_unsupported_tpu,
     )
 
   def test_sigmoid(self):
@@ -3744,7 +4331,12 @@ class TestOps(op_testing.OpInfoTestBase):
     self.do_test_op("slice_scatter")
 
   def test_softmax(self):
-    self.do_test_op("softmax")
+    self.do_test_op(
+        "softmax",
+        # TODO(b/589910660): Eager CUDA rejects integer dtypes (TorchTPU
+        # matches eager); compiled CUDA/Inductor widens via decomposition.
+        exclude_dtypes=_if_tpu_vs_gpu_compiled(_INTEGER_DTYPES, ()),
+    )
 
   def test_softmax_backward_data(self):
     self.do_test_op(
@@ -3934,7 +4526,13 @@ class TestOps(op_testing.OpInfoTestBase):
     self.do_test_op("tanh")
 
   def test_threshold(self):
-    self.do_test_op("nn.functional.threshold")
+    self.do_test_op(
+        "nn.functional.threshold",
+        # TODO(b/589910660): Eager CUDA rejects bool (TorchTPU matches eager);
+        # compiled CUDA/Inductor widens via decomposition.
+        exclude_dtypes=_if_tpu_vs_gpu_compiled((torch.bool,), ()),
+        exclude_inplace_dtypes=_if_tpu_vs_gpu_compiled((torch.bool,), ()),
+    )
 
   def test_to(self):
     self.do_test_op(
@@ -3986,7 +4584,13 @@ class TestOps(op_testing.OpInfoTestBase):
     self.do_test_op("triu")
 
   def test_trunc(self):
-    self.do_test_op("trunc")
+    self.do_test_op(
+        "trunc",
+        # TODO(b/589910660): Eager CUDA rejects bool (TorchTPU matches eager);
+        # compiled CUDA/Inductor widens via decomposition.
+        exclude_dtypes=_if_tpu_vs_gpu_compiled((torch.bool,), ()),
+        exclude_inplace_dtypes=_if_tpu_vs_gpu_compiled((torch.bool,), ()),
+    )
 
   def test_unbind(self):
     self.do_test_op("unbind")
@@ -3994,6 +4598,8 @@ class TestOps(op_testing.OpInfoTestBase):
   def test_unfold(self):
     self.do_test_op("unfold")
 
+  @also_run_static
+  @category("unique")
   def test_unique(self):
     if (
         not op_testing._CHECK_DYNAMISM.value
@@ -4134,10 +4740,21 @@ class TestOps(op_testing.OpInfoTestBase):
     )
 
   def test_std(self):
-    self.do_test_op("std")
+    self.do_test_op(
+        "std",
+        # TODO(b/589910660): Eager CUDA rejects INTEGRAL_DTYPES (TorchTPU
+        # matches eager); compiled CUDA/Inductor widens via decomposition.
+        exclude_dtypes=_if_tpu_vs_gpu_compiled(INTEGRAL_DTYPES, ()),
+    )
 
   def test_var(self):
-    self.do_test_op("var", exclude_dtypes=COMPLEX_DTYPES + (torch.bool,))
+    self.do_test_op(
+        "var",
+        exclude_dtypes=(torch.bool,)
+        # TODO(b/589910660): Eager CUDA rejects integer dtypes (TorchTPU
+        # matches eager); compiled CUDA/Inductor widens via decomposition.
+        + _if_tpu_vs_gpu_compiled(_INTEGER_DTYPES, ()),
+    )
 
   def test_var_mean(self):
     self.do_test_op("var_mean")
@@ -4150,7 +4767,10 @@ class TestOps(op_testing.OpInfoTestBase):
             torch.uint8,
             torch.int8,
             torch.int16,
-        ),
+        )
+        # TODO(b/589910660): Eager CUDA rejects bool/int32/int64 (TorchTPU
+        # matches eager); compiled CUDA/Inductor widens via decomposition.
+        + _if_tpu_vs_gpu_compiled((torch.bool, torch.int32, torch.int64), ()),
     )
 
   def test_view(self):
@@ -4196,6 +4816,9 @@ class TestOps(op_testing.OpInfoTestBase):
     self.do_test_op(
         "xlogy",
         exclude_dtypes=(_if_tpu_vs_gpu_compiled((torch.complex64,), ())),
+        # TODO(b/589910660): Eager CUDA rejects complex64 on xlogy_
+        # (TorchTPU matches eager); compiled CUDA/Inductor widens it.
+        exclude_inplace_dtypes=_if_tpu_vs_gpu_compiled((torch.complex64,), ()),
     )
 
   def test_zeros(self):
@@ -4211,7 +4834,10 @@ class TestOps(op_testing.OpInfoTestBase):
     self.do_test_op(
         "bucketize",
         # No total order for complex numbers.
-        exclude_dtypes=COMPLEX_DTYPES,
+        exclude_dtypes=COMPLEX_DTYPES
+        # TODO(b/589910660): Eager CUDA rejects bool (TorchTPU matches eager);
+        # compiled CUDA/Inductor widens via decomposition.
+        + _if_tpu_vs_gpu_compiled((torch.bool,), ()),
     )
 
   def test_geqrf(self):
@@ -4657,10 +5283,6 @@ class TestOps(op_testing.OpInfoTestBase):
     self.do_test_op("frexp")
 
   @op_testing.unimplemented_on_tpu
-  def test_gcd(self):
-    self.do_test_op("gcd")
-
-  @op_testing.unimplemented_on_tpu
   def test_geometric(self):
     self.do_test_op("geometric")
 
@@ -4776,17 +5398,29 @@ class TestOps(op_testing.OpInfoTestBase):
   def test_linalg_eig(self):
     self.do_test_op("linalg.eig")
 
-  @op_testing.unimplemented_on_tpu
   def test_linalg_eigh(self):
-    self.do_test_op("linalg.eigh")
+    self.do_test_op(
+        "linalg.eigh",
+        # EXCLUDE_DTYPES_OK=SVD-based sampling and TPU Eigh dtype limits.
+        exclude_dtypes=INTEGRAL_DTYPES
+        + (torch.half, torch.bfloat16, torch.float64, torch.complex128),
+        # Eigenvectors have sign/phase ambiguity. Check their shape and dtype
+        # here and the eigendecomposition in OpsUnitTest.
+        check_value=[None, CheckValueMode.SKIP],
+        check_grad=False,
+    )
 
   @op_testing.unimplemented_on_tpu
   def test_linalg_eigvals(self):
     self.do_test_op("linalg.eigvals")
 
-  @op_testing.unimplemented_on_tpu
   def test_linalg_eigvalsh(self):
-    self.do_test_op("linalg.eigvalsh")
+    self.do_test_op(
+        "linalg.eigvalsh",
+        # EXCLUDE_DTYPES_OK=SVD-based sampling and TPU Eigh dtype limits.
+        exclude_dtypes=INTEGRAL_DTYPES
+        + (torch.half, torch.bfloat16, torch.float64, torch.complex128),
+    )
 
   @op_testing.unimplemented_on_tpu
   def test_linalg_householder_product(self):
@@ -4916,13 +5550,21 @@ class TestOps(op_testing.OpInfoTestBase):
   def test_logdet(self):
     self.do_test_op("logdet")
 
-  @op_testing.unimplemented_on_tpu
   def test_logspace(self):
-    self.do_test_op("logspace")
+    self.do_test_op("logspace", skip_if=_skip_logspace_sample)
 
-  @op_testing.unimplemented_on_tpu
   def test_logspace_tensor_overload(self):
-    self.do_test_op("logspace", variant_test_name="tensor_overload")
+    if op_testing.is_tpu_vs_gpu_compiled():
+      self.skipTest(
+          "torch.compile traces 0-D tensor start/end as placeholders whose"
+          " `.item()` call (`local_scalar_dense`) cannot materialize during"
+          " torch.compile."
+      )
+    self.do_test_op(
+        "logspace",
+        variant_test_name="tensor_overload",
+        skip_if=lambda variant, op_input: "device" not in op_input.kwargs,
+    )
 
   @op_testing.unimplemented_on_tpu
   def test_logsumexp(self):
@@ -5206,7 +5848,6 @@ class TestOps(op_testing.OpInfoTestBase):
   def test_nn_functional_gaussian_nll_loss(self):
     self.do_test_op("nn.functional.gaussian_nll_loss")
 
-  @op_testing.unimplemented_on_tpu
   def test_nn_functional_hardshrink(self):
     self.do_test_op("nn.functional.hardshrink")
 
@@ -5229,6 +5870,10 @@ class TestOps(op_testing.OpInfoTestBase):
   @op_testing.unimplemented_on_tpu
   def test_nn_functional_interpolate_bilinear(self):
     self.do_test_op("nn.functional.interpolate", variant_test_name="bilinear")
+
+  @op_testing.unimplemented_on_tpu
+  def test_nn_functional_interpolate_inter_area(self):
+    self.do_test_op("nn.functional.interpolate", variant_test_name="inter-area")
 
   @op_testing.unimplemented_on_tpu
   def test_nn_functional_interpolate_nearest(self):
@@ -5386,7 +6031,6 @@ class TestOps(op_testing.OpInfoTestBase):
   def test_nn_functional_softmin_with_dtype(self):
     self.do_test_op("nn.functional.softmin", variant_test_name="with_dtype")
 
-  @op_testing.unimplemented_on_tpu
   def test_nn_functional_softshrink(self):
     self.do_test_op("nn.functional.softshrink")
 

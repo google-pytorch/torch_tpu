@@ -17,7 +17,9 @@
 #include "csrc/eager/op_dispatcher.h"
 
 #include <array>
+#include <complex>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <string>
 #include <tuple>
@@ -30,16 +32,21 @@
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/types/span.h"
+#include "c10/core/Allocator.h"
 #include "c10/core/ScalarType.h"
 #include "c10/core/ScalarTypeToTypeMeta.h"
 #include "c10/core/Storage.h"
+#include "c10/core/StorageImpl.h"
 #include "c10/core/TensorImpl.h"
+#include "c10/core/impl/COW.h"
+#include "c10/util/UniqueVoidPtr.h"
 #include "c10/util/intrusive_ptr.h"
 #include "csrc/common/cache_key.h"
 #include "csrc/common/dimension_types.h"
 #include "csrc/common/dtype.h"
 #include "csrc/common/error_utils.h"
 #include "csrc/common/layout_utils.h"
+#include "csrc/common/op_name_stack.h"
 #include "csrc/common/shape.h"
 #include "csrc/common/status_test_utils.h"
 #include "csrc/common/utils.h"
@@ -52,20 +59,29 @@
 #include "csrc/ops/python_context.h"
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
+#include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/IR/BuiltinAttributes.h"
+#include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/MLIRContext.h"
+#include "mlir/IR/OwningOpRef.h"
 #include "mlir/IR/Types.h"
+#include "mlir/IR/Verifier.h"
+#include "mlir/Support/LLVM.h"
+#include "mlir/Support/LogicalResult.h"
 #include "stablehlo/dialect/StablehloOps.h"
 #include "stablehlo/integrations/cpp/builder/AttrTypeBuilderUtil.h"
+#include "stablehlo/integrations/cpp/builder/FuncBuilder.h"
 #include "stablehlo/integrations/cpp/builder/MlirBuilder.h"
 #include "torch/headeronly/core/ScalarType.h"
+#include "torch/headeronly/util/complex.h"
 
 namespace torch_tpu {
 namespace {
 
 using ::testing::ElementsAre;
 using ::testing::Eq;
+using ::testing::IsEmpty;
 using ::testing::Optional;
 using ::testing::Property;
 
@@ -163,6 +179,153 @@ TEST(OpDispatcher, OutputCastingWithoutComputationDtype) {
   // The output should have been casted to BF16
   auto res_type = GetTensorTypeOrDie(wrapped_results[0]);
   EXPECT_EQ(res_type.getElementType(), bf16_mlir_type);
+}
+
+TEST(OpDispatcher,
+     MakeTensorComplexDoubleScalarConstantModePreservesPrecision) {
+  const internal::ScopedOpName scoped_op_name(OpName::kAdd);
+  ScopedPythonContextCapturer capturer(OpName::kAdd);
+  const EagerMode prev_mode = GetEagerMode();
+  SetEagerMode(EagerMode::kInternalCompileFxGraph);
+  auto cleanup_mode =
+      absl::MakeCleanup([prev_mode]() { SetEagerMode(prev_mode); });
+
+  const double expected_real = 1.0 + 1e-12;
+  const double expected_imag = -2.0 - 1e-12;
+  const at::Scalar c128_scalar(
+      c10::complex<double>(expected_real, expected_imag));
+  TT_ASSERT_OK_AND_ASSIGN(
+      const at::Tensor scalar_tensor,
+      MakeTensor(c128_scalar, at::ScalarType::ComplexDouble));
+  EXPECT_EQ(scalar_tensor.scalar_type(), at::ScalarType::ComplexDouble);
+
+  TT_ASSERT_OK_AND_ASSIGN(const DeviceBufferRef scalar_buf,
+                          GetBaseBuffer(scalar_tensor));
+  const std::shared_ptr<DeferredOp> deferred_op = scalar_buf.deferred_op();
+  ASSERT_NE(deferred_op.get(), nullptr);
+
+  mlir::MLIRContext context;
+  context.loadDialect<mlir::func::FuncDialect,
+                      mlir::stablehlo::StablehloDialect>();
+  mlir::ModuleBuilder builder(context);
+  mlir::func::FunctionBuilder fb(builder, "main");
+  TT_ASSERT_OK_AND_ASSIGN(
+      DynamicMlirOpResults constant_results,
+      deferred_op->op_builder()(fb, absl::Span<mlir::MlirOp>{}));
+  ASSERT_EQ(constant_results.size(), 1);
+  mlir::func::Return(fb, constant_results[0]);
+
+  mlir::OwningOpRef<mlir::ModuleOp> module = builder.build();
+  ASSERT_TRUE(mlir::succeeded(mlir::verify(*module)));
+
+  const mlir::Type expected_c128_type =
+      mlir::ComplexType::get(builder.getOpBuilder().getF64Type());
+  std::vector<mlir::stablehlo::ConstantOp> constant_ops;
+  module->walk([&](mlir::stablehlo::ConstantOp constant_op) {
+    constant_ops.push_back(constant_op);
+  });
+  ASSERT_EQ(constant_ops.size(), 1);
+  const auto result_type =
+      mlir::cast<mlir::RankedTensorType>(constant_ops[0].getResult().getType());
+  ASSERT_EQ(result_type.getElementType(), expected_c128_type);
+  const auto dense_attr =
+      mlir::dyn_cast<mlir::DenseElementsAttr>(constant_ops[0].getValue());
+  ASSERT_TRUE(dense_attr);
+  ASSERT_TRUE(dense_attr.isSplat());
+  const std::complex<double> actual =
+      dense_attr.getSplatValue<std::complex<double>>();
+  EXPECT_EQ(actual.real(), expected_real);
+  EXPECT_EQ(actual.imag(), expected_imag);
+}
+
+TEST(OpDispatcher, CastInputsAndOutputsComplexSafe) {
+  ScopedPythonContextCapturer capturer(OpName::kAdd);
+  const EagerMode prev_mode = GetEagerMode();
+  SetEagerMode(EagerMode::kInternalDeferAll);
+  auto cleanup_mode =
+      absl::MakeCleanup([prev_mode]() { SetEagerMode(prev_mode); });
+
+  mlir::MLIRContext context;
+  context.loadDialect<mlir::func::FuncDialect,
+                      mlir::stablehlo::StablehloDialect>();
+  mlir::ModuleBuilder builder(context);
+  mlir::func::FunctionBuilder fb(builder, "main");
+  const mlir::Type f64_mlir_type =
+      mlir::getElementType(context, mlir::ElementType::F64);
+  mlir::MlirOp input_op = mlir::func::Argument(
+      fb, mlir::RankedTensorType::get({2, 2}, f64_mlir_type));
+
+  auto original_builder = [](mlir::MlirBuilder& /*b*/,
+                             absl::Span<mlir::MlirOp> inputs)
+      -> absl::StatusOr<DynamicMlirOpResults> {
+    return DynamicMlirOpResults{inputs[0]};
+  };
+
+  TT_ASSERT_OK_AND_ASSIGN(DeviceBufferRef input_ref,
+                          DeviceBufferList::CreatePlaceholder(
+                              Dimensions{2, 2}, mlir::ElementType::F64));
+
+  internal::DeferredOpParams params{
+      .op_name = OpName::kAdd,
+      .op_builder = original_builder,
+      .op_param_cache_keys = OpParamCacheKeys::Empty(),
+      .inputs = {input_ref},
+      .output_shapes = {Shape(Dimensions{2, 2}, mlir::ElementType::COMPLEXF32)},
+      .computation_dtype = mlir::ElementType::COMPLEXF64,
+  };
+
+  TT_ASSERT_OK_AND_ASSIGN(
+      std::vector<DeviceBufferRef> results,
+      internal::CreateDeferredDeviceBufferList(std::move(params)));
+  ASSERT_EQ(results.size(), 1);
+  const std::shared_ptr<DeferredOp> deferred_op = results[0].deferred_op();
+  ASSERT_NE(deferred_op.get(), nullptr);
+
+  TT_ASSERT_OK_AND_ASSIGN(
+      DynamicMlirOpResults wrapped_results,
+      deferred_op->op_builder()(fb, absl::MakeSpan(&input_op, 1)));
+  ASSERT_EQ(wrapped_results.size(), 1);
+  mlir::func::Return(fb, wrapped_results[0]);
+
+  mlir::OwningOpRef<mlir::ModuleOp> module = builder.build();
+  ASSERT_TRUE(mlir::succeeded(mlir::verify(*module)));
+
+  bool saw_real = false;
+  bool saw_imag = false;
+  bool saw_c128_complex = false;
+  bool saw_c64_complex = false;
+  const mlir::Type c128_type =
+      mlir::ComplexType::get(builder.getOpBuilder().getF64Type());
+  const mlir::Type c64_type =
+      mlir::ComplexType::get(builder.getOpBuilder().getF32Type());
+
+  module->walk([&](mlir::Operation* op) {
+    if (auto convert_op = mlir::dyn_cast<mlir::stablehlo::ConvertOp>(op)) {
+      const mlir::Type in_elem =
+          mlir::cast<mlir::ShapedType>(convert_op.getOperand().getType())
+              .getElementType();
+      const mlir::Type out_elem =
+          mlir::cast<mlir::ShapedType>(convert_op.getResult().getType())
+              .getElementType();
+      EXPECT_FALSE(mlir::isa<mlir::ComplexType>(in_elem));
+      EXPECT_FALSE(mlir::isa<mlir::ComplexType>(out_elem));
+    } else if (mlir::isa<mlir::stablehlo::RealOp>(op)) {
+      saw_real = true;
+    } else if (mlir::isa<mlir::stablehlo::ImagOp>(op)) {
+      saw_imag = true;
+    } else if (auto complex_op =
+                   mlir::dyn_cast<mlir::stablehlo::ComplexOp>(op)) {
+      const mlir::Type elem =
+          mlir::cast<mlir::ShapedType>(complex_op.getResult().getType())
+              .getElementType();
+      if (elem == c128_type) saw_c128_complex = true;
+      if (elem == c64_type) saw_c64_complex = true;
+    }
+  });
+  EXPECT_TRUE(saw_real);
+  EXPECT_TRUE(saw_imag);
+  EXPECT_TRUE(saw_c128_complex);
+  EXPECT_TRUE(saw_c64_complex);
 }
 
 TEST(MakeDeferredOpParams, SetsOutputLayout) {
@@ -612,6 +775,138 @@ TEST(AutoDonateInPlaceBuffers,
   EXPECT_EQ(multi_refs[1].live_data_ptrs(), 1);
 
   SetEagerMode(EagerMode::kDeferAndFuse);
+}
+
+TEST(CreateDeferred, DoesNotDonateZeroElementBuffers) {
+  constexpr auto f32_type = mlir::ElementType::F32;
+  absl::Cleanup reset_mode = [] { SetEagerMode(EagerMode::kDeferAndFuse); };
+  ScopedPythonContextCapturer capturer(OpName::kFusedAdamw);
+
+  auto dummy_builder = [](mlir::MlirBuilder& b, absl::Span<mlir::MlirOp> inputs)
+      -> absl::StatusOr<DynamicMlirOpResults> {
+    return DynamicMlirOpResults(inputs.begin(), inputs.end());
+  };
+
+  TT_ASSERT_OK_AND_ASSIGN(auto empty_in,
+                          CreateEmptyDeviceBufferRef({0, 4}, f32_type));
+  TT_ASSERT_OK_AND_ASSIGN(auto nonempty_in,
+                          CreateEmptyDeviceBufferRef({2, 4}, f32_type));
+  at::Tensor t_empty = MakeTensor(empty_in);
+  at::Tensor t_nonempty = MakeTensor(nonempty_in);
+  EXPECT_EQ(empty_in.live_data_ptrs(), 1);
+  EXPECT_EQ(nonempty_in.live_data_ptrs(), 1);
+
+  const std::vector<Shape> out_shapes = {
+      Shape(Dimensions{0, 4}, f32_type),
+      Shape(Dimensions{2, 4}, f32_type),
+  };
+
+  // In eager mode, explicit donated_indices (e.g. from fused optimizers) must
+  // skip 0-element inputs even when live_data_ptrs == 1, while still donating
+  // non-empty exclusively owned inputs.
+  SetEagerMode(EagerMode::kDeferNever);
+  TT_ASSERT_OK_AND_ASSIGN(
+      auto eager_refs,
+      DeviceBufferList::CreateDeferred(
+          OpName::kFusedAdamw, dummy_builder, {empty_in, nonempty_in},
+          OpParamCacheKeys::Empty(), out_shapes, OpSplitMode::kNone,
+          /*donated_indices=*/Indices{0, 1}));
+  ASSERT_TRUE(eager_refs[0].deferred_op() != nullptr);
+  EXPECT_THAT(eager_refs[0].deferred_op()->donated_indices(), ElementsAre(1));
+
+  // In FX graph compilation mode, 0-element inputs are also excluded while
+  // non-empty inputs bypass the live_data_ptrs exclusivity check.
+  at::Tensor t_nonempty_alias = MakeTensor(nonempty_in);
+  EXPECT_EQ(nonempty_in.live_data_ptrs(), 2);
+  SetEagerMode(EagerMode::kInternalCompileFxGraph);
+  TT_ASSERT_OK_AND_ASSIGN(
+      auto compile_refs,
+      DeviceBufferList::CreateDeferred(
+          OpName::kFusedAdamw, dummy_builder, {empty_in, nonempty_in},
+          OpParamCacheKeys::Empty(), out_shapes, OpSplitMode::kNone,
+          /*donated_indices=*/Indices{0, 1}));
+  ASSERT_TRUE(compile_refs[0].deferred_op() != nullptr);
+  EXPECT_THAT(compile_refs[0].deferred_op()->donated_indices(), ElementsAre(1));
+
+  // Custom kernels preserve explicit donated_indices unchanged.
+  SetEagerMode(EagerMode::kDeferNever);
+  TT_ASSERT_OK_AND_ASSIGN(
+      auto custom_refs,
+      DeviceBufferList::CreateDeferred(
+          OpName::kCustomKernel, dummy_builder, {empty_in, nonempty_in},
+          OpParamCacheKeys::Empty(), out_shapes, OpSplitMode::kNone,
+          /*donated_indices=*/Indices{0, 1}));
+  ASSERT_TRUE(custom_refs[0].deferred_op() != nullptr);
+  EXPECT_THAT(custom_refs[0].deferred_op()->donated_indices(),
+              ElementsAre(0, 1));
+}
+
+TEST(DispatchOpTest, CustomKernelFiltersCowDonatedIndices) {
+  constexpr auto f32_type = mlir::ElementType::F32;
+  internal::ScopedOpName scoped_op(OpName::kCustomKernel);
+  ScopedPythonContextCapturer capturer(OpName::kCustomKernel);
+  const EagerMode prev_mode = GetEagerMode();
+  SetEagerMode(EagerMode::kDeferAndFuse);
+  const auto cleanup_mode =
+      absl::MakeCleanup([prev_mode]() { SetEagerMode(prev_mode); });
+
+  TT_ASSERT_OK_AND_ASSIGN(const DeviceBufferRef cow_buf,
+                          CreateEmptyDeviceBufferRef({2, 4}, f32_type));
+  TT_ASSERT_OK_AND_ASSIGN(const DeviceBufferRef owned_buf,
+                          CreateEmptyDeviceBufferRef({2, 4}, f32_type));
+  const at::Tensor cow_input = MakeTensor(cow_buf);
+  c10::Storage borrowing_storage(c10::make_intrusive<c10::StorageImpl>(
+      c10::StorageImpl::use_byte_size_t(), cow_input.storage().nbytes(),
+      c10::DataPtr(cow_input.storage().data_ptr().get(), /*ctx=*/nullptr,
+                   &c10::detail::deleteNothing, cow_input.device()),
+      /*allocator=*/nullptr, /*resizable=*/false));
+  at::Tensor borrowing_input(c10::make_intrusive<c10::TensorImpl>(
+      std::move(borrowing_storage), cow_input.key_set(), cow_input.dtype()));
+  borrowing_input.unsafeGetTensorImpl()->set_sizes_contiguous(
+      cow_input.sizes());
+  const c10::intrusive_ptr<c10::StorageImpl> cow_clone_impl =
+      c10::impl::cow::lazy_clone_storage(
+          *cow_input.storage().unsafeGetStorageImpl());
+  ASSERT_NE(cow_clone_impl, nullptr);
+  const c10::Storage cow_clone_storage(cow_clone_impl);
+  const at::Tensor owned_input = MakeTensor(owned_buf);
+
+  auto dummy_builder = [](absl::Span<const mlir::MlirOp> inputs,
+                          mlir::MlirBuilder&) -> DynamicMlirOpResults {
+    return DynamicMlirOpResults(inputs.begin(), inputs.end());
+  };
+  const std::vector<mlir::ElementType> out_dtypes = {f32_type, f32_type,
+                                                     f32_type};
+  const Dimensions dims = {2, 4};
+  const std::vector<absl::Span<const int64_t>> out_dims = {dims, dims, dims};
+  DispatchOpOptions<kDynamicSize> options{
+      .out_dtypes = out_dtypes,
+      .out_dims_list = out_dims,
+      .op_param_cache_keys = OpParamCacheKeys::Empty(),
+      .donated_indices = Indices{0, 1, 2},
+  };
+
+  TT_ASSERT_OK_AND_ASSIGN(
+      const std::vector<DeviceBufferRef> results,
+      (DispatchOp<kDynamicSize, kDynamicSize>(
+          dummy_builder,
+          std::vector<at::Tensor>{cow_input, borrowing_input, owned_input},
+          std::move(options))));
+  ASSERT_EQ(results.size(), 3);
+  ASSERT_TRUE(results[0].deferred_op() != nullptr);
+  EXPECT_THAT(results[0].deferred_op()->donated_indices(), ElementsAre(2));
+
+  // AutoDonateInPlaceBuffers must also refuse to donate a borrowing storage
+  // aliasing a live lazy clone.
+  const std::array<mlir::ElementType, 1> single_dtype = {f32_type};
+  const std::array<absl::Span<const int64_t>, 1> single_dims = {dims};
+  Indices auto_donated;
+  std::vector<uint8_t> output_donated = {0};
+  EXPECT_FALSE(internal::AutoDonateInPlaceBuffers(
+      {borrowing_input}, single_dtype, single_dims, {borrowing_input},
+      OpSplitMode::kNone, auto_donated, output_donated));
+  EXPECT_THAT(auto_donated, IsEmpty());
+  EXPECT_THAT(output_donated, ElementsAre(0));
 }
 
 TEST(AssignBufferToOutput, ErrorOnUndefinedOutput) {

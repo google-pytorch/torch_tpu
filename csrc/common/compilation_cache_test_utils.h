@@ -35,20 +35,20 @@ namespace torch_tpu {
 UnboundedDynamicExecutionMetadata MakeDummyDynamicMetadata();
 
 // Compiles a trivial identity computation with `client`. Matches the
-// UnboundedDynamicKernel::BuildFn signature, so it can be registered directly
-// with UnboundedDynamicKernelRegistry.
+// LegacyUnboundedDynamicKernel::BuildFn signature, so it can be registered
+// directly with LegacyUnboundedDynamicKernelRegistry.
 absl::StatusOr<std::unique_ptr<xla::PjRtLoadedExecutable>>
 CreateDummyExecutable(xla::PjRtClient& client,
                       UniqueCompileOptions compile_options);
 
-// Always fails. Matches the UnboundedDynamicKernel::BuildFn signature, for
-// tests that need a registered kernel whose build fails.
+// Always fails. Matches the LegacyUnboundedDynamicKernel::BuildFn signature,
+// for tests that need a registered kernel whose build fails.
 absl::StatusOr<std::unique_ptr<xla::PjRtLoadedExecutable>>
 CreateFailingExecutable(xla::PjRtClient& client,
                         UniqueCompileOptions compile_options);
 
 // How the compilation cache treats a dummy kernel, as recorded in
-// `UnboundedDynamicKernel::enabled_by_default`.
+// `LegacyUnboundedDynamicKernel::enabled_by_default`.
 enum class DummyKernelLoading {
   kEnabledByDefault,  // Loaded unless the mode is `kNone`.
   kOptIn,             // Loaded only in mode `kAll`.
@@ -64,7 +64,7 @@ enum class DummyKernelLoading {
 // registration.
 void RegisterDummyKernel(
     const CompilationCacheKey& key,
-    UnboundedDynamicKernel::BuildFn build = CreateDummyExecutable,
+    LegacyUnboundedDynamicKernel::BuildFn build = CreateDummyExecutable,
     DummyKernelLoading loading = DummyKernelLoading::kEnabledByDefault,
     absl::Span<const ExtentlessKey> additional_search_keys = {});
 

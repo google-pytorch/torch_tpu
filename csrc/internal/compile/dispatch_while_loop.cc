@@ -1,0 +1,688 @@
+/*
+ * Copyright 2026 Google LLC
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+#include "csrc/internal/compile/dispatch_while_loop.h"
+
+#include <algorithm>
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <iterator>
+#include <limits>
+#include <memory>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+#include "ATen/core/TensorBody.h"
+#include "absl/cleanup/cleanup.h"
+#include "absl/log/absl_check.h"
+#include "absl/status/status.h"
+#include "absl/status/statusor.h"
+#include "absl/strings/str_cat.h"
+#include "absl/types/span.h"
+#include "c10/core/Device.h"
+#include "c10/util/ArrayRef.h"
+#include "csrc/common/cache_key.h"
+#include "csrc/common/compilation.h"
+#include "csrc/common/device_type.h"
+#include "csrc/common/dimension_types.h"
+#include "csrc/common/dtype.h"
+#include "csrc/common/error_utils.h"
+#include "csrc/common/fingerprint_utils.h"
+#include "csrc/common/mlir_error_utils.h"
+#include "csrc/common/shape.h"
+#include "csrc/common/to_string.h"
+#include "csrc/eager/current_stream.h"
+#include "csrc/eager/device_assignment.h"
+#include "csrc/eager/device_buffer.h"
+#include "csrc/eager/device_buffer_utils.h"
+#include "csrc/eager/tensor_to_buffer.h"
+#include "csrc/ops/op_builder_utils.h"
+#include "csrc/ops/op_names.h"
+#include "csrc/ops/python_context.h"
+#include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/SmallVector.h"
+#include "llvm/Support/raw_ostream.h"
+#include "mlir/Dialect/Func/IR/FuncOps.h"
+#include "mlir/IR/AsmState.h"
+#include "mlir/IR/Attributes.h"
+#include "mlir/IR/Block.h"
+#include "mlir/IR/Builders.h"
+#include "mlir/IR/BuiltinAttributes.h"
+#include "mlir/IR/BuiltinOps.h"
+#include "mlir/IR/BuiltinTypes.h"
+#include "mlir/IR/IRMapping.h"
+#include "mlir/IR/MLIRContext.h"
+#include "mlir/IR/Operation.h"
+#include "mlir/IR/OperationSupport.h"
+#include "mlir/IR/OwningOpRef.h"
+#include "mlir/IR/Region.h"
+#include "mlir/IR/SymbolTable.h"
+#include "mlir/IR/Types.h"
+#include "mlir/IR/Value.h"
+#include "mlir/Parser/Parser.h"
+#include "mlir/Support/LLVM.h"
+#include "stablehlo/dialect/StablehloOps.h"
+#include "stablehlo/integrations/cpp/builder/AttrTypeBuilderUtil.h"
+#include "stablehlo/integrations/cpp/builder/MlirBuilder.h"
+#include "torch/headeronly/core/DeviceType.h"
+#include "tsl/platform/fingerprint.h"
+#include "xla/mlir/utils/error_util.h"
+#include "xla/shape.h"
+
+namespace torch_tpu {
+namespace {
+
+// Streaming raw_ostream that computes a deterministic 64-bit fingerprint over
+// fixed-size blocks so the result is independent of write chunking and avoids
+// materializing a full MLIR string on the heap.
+class FingerprintOstream final : public llvm::raw_ostream {
+ public:
+  FingerprintOstream() { SetUnbuffered(); }
+
+  [[nodiscard]] FingerprintType Finish() {
+    if (buf_len_ > 0) {
+      fp_ = FingerprintCat(
+          fp_,
+          tsl::Fingerprint64(
+              std::string_view(buf_.data(), buf_.size()).substr(0, buf_len_)));
+      buf_len_ = 0;
+    }
+    return FingerprintCat(fp_, total_bytes_);
+  }
+
+ private:
+  void write_impl(const char* ptr, size_t size) override {
+    total_bytes_ += size;
+    while (size > 0) {
+      const size_t copy_len = std::min(size, buf_.size() - buf_len_);
+      std::memcpy(buf_.data() + buf_len_, ptr, copy_len);
+      buf_len_ += copy_len;
+      ptr += copy_len;
+      size -= copy_len;
+      if (buf_len_ == buf_.size()) {
+        fp_ = FingerprintCat(fp_, tsl::Fingerprint64(std::string_view(
+                                      buf_.data(), buf_.size())));
+        buf_len_ = 0;
+      }
+    }
+  }
+
+  uint64_t current_pos() const override { return total_bytes_; }
+
+  std::array<char, 4096> buf_;
+  size_t buf_len_ = 0;
+  uint64_t total_bytes_ = 0;
+  FingerprintType fp_ = 0;
+};
+
+// Computes a deterministic fingerprint of `module` ignoring `loc(...)` debug
+// info and `ModuleOp`'s `sym_name` (which `Traversal::BuildMlirModule` sets
+// from the Python call site), without allocating a full MLIR string.
+//
+// Preconditions and caveats:
+// - `LookupAndValidateModuleStructure` rejects module `dlti` and discardable
+//   attributes, so only body ops affect semantics.
+// - Explicit `elideLargeElementsAttrs(max)` ensures debug flags cannot cause
+//   large constant differences to alias.
+// - Top-level printing does not serialize external `dialect_resources` blobs;
+//   TorchTPU currently emits no `dense_resource` attributes.
+[[nodiscard]] FingerprintType FingerprintModuleForCacheKey(
+    mlir::ModuleOp module) {
+  FingerprintOstream os;
+  mlir::OpPrintingFlags flags;
+  flags.enableDebugInfo(false);
+  flags.elideLargeElementsAttrs(std::numeric_limits<int64_t>::max());
+  mlir::AsmState state(module, flags);
+  for (mlir::Operation& op : module.getBody()->getOperations()) {
+    op.print(os, state);
+    os << '\n';
+  }
+  return os.Finish();
+}
+
+[[nodiscard]] std::string FormatElementType(const mlir::Type element_type) {
+  const absl::StatusOr<mlir::ElementType> dtype =
+      ConvertTo<mlir::ElementType>(element_type);
+  if (!dtype.ok()) {
+    return "unsupported dtype";
+  }
+  const std::string_view dtype_str = FormatElementTypeForError(*dtype);
+  if (element_type !=
+      mlir::getElementType(*element_type.getContext(), *dtype)) {
+    return absl::StrCat("non-canonical ", dtype_str);
+  }
+  return std::string(dtype_str);
+}
+
+[[nodiscard]] std::string FormatTensorType(const mlir::Type type) {
+  if (const auto unranked = mlir::dyn_cast<mlir::UnrankedTensorType>(type)) {
+    return absl::StrCat(
+        "unranked ", FormatElementType(unranked.getElementType()), " tensor");
+  }
+  const auto ranked = mlir::dyn_cast<mlir::RankedTensorType>(type);
+  if (ranked == nullptr) {
+    return "non-tensor type";
+  }
+  std::string result = absl::StrCat(
+      ranked.getRank(), "D ", FormatElementType(ranked.getElementType()),
+      " tensor with shape ", MlirShapeToString(ranked.getShape()));
+  if (ranked.getEncoding() != nullptr) {
+    absl::StrAppend(&result, " and encoding");
+  }
+  return result;
+}
+
+// TODO: b/586640131 - Revisit ERROR_COV_INFEASIBLE markers here once
+// `torch.while_loop` is registered on public APIs.
+absl::Status ValidateStaticInputMatches(const DeviceBufferRef& input,
+                                        const mlir::Type expected_type) {
+  const Shape& actual = input.shape();
+  const xla::Shape* const known_shape = input.known_device_shape();
+  TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=Not yet reachable from public APIs.
+      actual.dynamic_dimensions().empty() &&
+          !actual.on_device_shape_is_dynamic() &&
+          (known_shape == nullptr || !known_shape->is_dynamic()),
+      error::kInvalidArgument)
+      << "expected static shape, got dynamic shape "
+      << ToString(actual.dimensions());
+  const mlir::Type actual_type = mlir::makeTensorType(
+      *expected_type.getContext(), actual.dimensions(), actual.dtype());
+  TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=Not yet reachable from public APIs.
+      expected_type == actual_type, error::kInvalidArgument)
+      << "expected " << FormatTensorType(expected_type) << ", got "
+      << FormatTensorType(actual_type);
+  return absl::OkStatus();
+}
+
+// Verifies that packed sub-byte carries (e.g., `float4_e2m1fn_x2`) have their
+// packing factor applied to the last dimension so `MakeTensor` recovers
+// `carries[i].sizes()` from `output_shapes[i]`.
+absl::Status ValidatePackedSubByteCarries(
+    const absl::Span<const at::Tensor> carries,
+    const absl::Span<const DeviceBufferRef> input_refs) {
+  for (size_t i = 0; i < carries.size(); ++i) {
+    const mlir::ElementType dtype = input_refs[i].shape().dtype();
+    if (!IsPackedSubByteType(dtype)) {
+      continue;
+    }
+    const int64_t packing_factor = TorchPackingFactor(dtype);
+    const Dimensions& dims = input_refs[i].shape().dimensions();
+    const c10::IntArrayRef carry_sizes = carries[i].sizes();
+    bool matches = !dims.empty() && dims.size() == carry_sizes.size();
+    for (size_t d = 0; matches && d + 1 < dims.size(); ++d) {
+      if (dims[d] != carry_sizes[d]) {
+        matches = false;
+      }
+    }
+    if (matches && (dims.back() % packing_factor != 0 ||
+                    dims.back() / packing_factor != carry_sizes.back())) {
+      matches = false;
+    }
+    TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=Not yet reachable from public APIs.
+        matches, error::kPythonNotImplementedError)
+        << "packed sub-byte carry " << i << " must be packed along the last "
+        << "dimension; got buffer shape " << ToString(dims)
+        << " for carry shape " << ToString(carry_sizes);
+  }
+  return absl::OkStatus();
+}
+
+absl::StatusOr<mlir::func::FuncOp> LookupAndValidateModuleStructure(
+    const std::shared_ptr<ContextedModule>& module,
+    const std::string_view label, const size_t expected_num_inputs) {
+  TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=Not yet reachable from public APIs.
+      module != nullptr && module->get() != nullptr, error::kInvalidArgument)
+      << label << " must not be null";
+  const DeviceAssignment& da = module->device_assignment();
+  // TODO: b/586640131 - Resolve and forward device_assignment in follow-up CL;
+  // note `PyBuildMlir` does not currently propagate traversal
+  // `device_assignment`, so collectives and Pallas kernels in `build_mlir`
+  // modules are not caught here until `PyBuildMlir` attaches it.
+  TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=Not yet reachable from public APIs.
+      da.local.empty() && da.global.empty() && !da.contains_pallas_kernel,
+      error::kPythonNotImplementedError)
+      << label << " with non-empty device_assignment is not yet supported";
+
+  mlir::ModuleOp src_mod = module->get();
+  TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=Not yet reachable from public APIs.
+      src_mod->getDiscardableAttrs().empty() && !src_mod.getDltiAttr(),
+      error::kPythonNotImplementedError)
+      << label << " with module attributes is not yet supported";
+
+  mlir::func::FuncOp main_func =
+      src_mod.lookupSymbol<mlir::func::FuncOp>("main");
+  TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=Not yet reachable from public APIs.
+      main_func != nullptr && !main_func.isDeclaration(),
+      error::kInvalidArgument)
+      << label << " must define a @main function";
+
+  for (mlir::Operation& op : src_mod.getBody()->getOperations()) {
+    if (&op == main_func.getOperation()) {
+      continue;
+    }
+    auto helper = mlir::dyn_cast<mlir::func::FuncOp>(op);
+    TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=Not yet reachable from public APIs.
+        helper != nullptr && !helper.isDeclaration(), error::kInvalidArgument)
+        << label << " top-level helper operations must be defined functions";
+  }
+  TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=Not yet reachable from public APIs.
+      mlir::SymbolTable::symbolKnownUseEmpty(main_func.getOperation(),
+                                             src_mod.getOperation()),
+      error::kInvalidArgument)
+      << label << " must not reference @main";
+
+  TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=Not yet reachable from public APIs.
+      main_func.getBlocks().size() == 1, error::kInvalidArgument)
+      << "expected " << label << " @main to have 1 block, got "
+      << main_func.getBlocks().size();
+  TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=Not yet reachable from public APIs.
+      mlir::isa<mlir::func::ReturnOp>(main_func.front().getTerminator()),
+      error::kInvalidArgument)
+      << label << " @main must end with a return terminator";
+
+  TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=Not yet reachable from public APIs.
+      main_func->getDiscardableAttrs().empty() && !main_func.getDltiAttr(),
+      error::kPythonNotImplementedError)
+      << label << " @main attributes are not yet supported";
+  for (unsigned i = 0; i < main_func.getNumArguments(); ++i) {
+    const mlir::DictionaryAttr arg_attrs = main_func.getArgAttrDict(i);
+    // TODO: b/586640131 - Forward `jax.buffer_donor` for carry donation in
+    // follow-up CL; ignore it here so traced donating bodies are not rejected.
+    const bool has_unsupported_arg_attr =
+        arg_attrs != nullptr &&
+        llvm::any_of(arg_attrs, [](const mlir::NamedAttribute attr) {
+          return attr.getName() != "jax.buffer_donor";
+        });
+    TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=Not yet reachable from public APIs.
+        !has_unsupported_arg_attr, error::kPythonNotImplementedError)
+        << label << " @main argument " << i
+        << " attributes are not yet supported";
+  }
+  for (unsigned i = 0; i < main_func.getNumResults(); ++i) {
+    const mlir::DictionaryAttr result_attrs = main_func.getResultAttrDict(i);
+    TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=Not yet reachable from public APIs.
+        result_attrs == nullptr || result_attrs.empty(),
+        error::kPythonNotImplementedError)
+        << label << " @main result " << i
+        << " attributes are not yet supported";
+  }
+
+  TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=Not yet reachable from public APIs.
+      main_func.getNumArguments() == expected_num_inputs,
+      error::kInvalidArgument)
+      << "expected " << label << " @main to take "
+      << FormatCount(static_cast<int64_t>(expected_num_inputs), "argument",
+                     "arguments")
+      << ", got " << main_func.getNumArguments();
+  return main_func;
+}
+
+absl::Status ValidateInputsMatch(
+    mlir::func::FuncOp main_func, const std::string_view label,
+    const absl::Span<const DeviceBufferRef> inputs) {
+  const mlir::ArrayRef<mlir::Type> arg_types = main_func.getArgumentTypes();
+  for (size_t i = 0; i < inputs.size(); ++i) {
+    TT_RETURN_IF_ERROR(ValidateStaticInputMatches(inputs[i], arg_types[i]))
+            .SetPrepend()
+        << "failed to validate " << label << " input " << i << ": ";
+  }
+  return absl::OkStatus();
+}
+
+[[nodiscard]] mlir::OwningOpRef<mlir::ModuleOp> ParseSerializedWhileModule(
+    mlir::MLIRContext& context, const std::string_view bytecode) {
+  mlir::BaseScopedDiagnosticHandler diag_handler(&context);
+  mlir::OwningOpRef<mlir::ModuleOp> src_mod =
+      mlir::parseSourceString<mlir::ModuleOp>(bytecode,
+                                              mlir::ParserConfig{&context});
+  ABSL_CHECK(src_mod.get() != nullptr)  // CRASH_OK=Serialized from valid
+                                        // module.
+      << ConsumeMlirDiagnostics(diag_handler,
+                                "failed to parse serialized while_loop module");
+  return src_mod;
+}
+
+[[nodiscard]] mlir::func::FuncOp LookupSerializedMain(mlir::ModuleOp src_mod) {
+  mlir::func::FuncOp src_main =
+      src_mod.lookupSymbol<mlir::func::FuncOp>("main");
+  ABSL_CHECK(src_main != nullptr)  // CRASH_OK=Validated at dispatch time.
+      << "Missing @main function in serialized while_loop module. This is a "
+         "TorchTPU bug.";
+  return src_main;
+}
+
+absl::Status ValidateLoweredInputsMatch(
+    mlir::func::FuncOp src_main, const std::string_view label,
+    const absl::Span<const mlir::MlirOp> op_inputs) {
+  const mlir::ArrayRef<mlir::Type> expected_types = src_main.getArgumentTypes();
+  ABSL_CHECK_EQ(op_inputs.size(), expected_types.size())  // CRASH_OK=Validated
+                                                          // at dispatch time.
+      << "Expected input count to match. This is a TorchTPU bug.";
+  for (size_t i = 0; i < op_inputs.size(); ++i) {
+    const mlir::Type actual_type = op_inputs[i].getValue().getType();
+    TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=Internal invariant validated at
+                   // dispatch time; not reachable from public APIs.
+        actual_type == expected_types[i], error::kInternal)
+        << "expected " << label << " input " << i << " to be "
+        << FormatTensorType(expected_types[i]) << ", got "
+        << FormatTensorType(actual_type);
+  }
+  return absl::OkStatus();
+}
+
+// Imports `src_mod`'s helper functions (renaming all colliding symbols before
+// cloning so nested `@outer -> @inner` chains stay valid) and clones `src_main`
+// into `dst_region` with `additional_ops` captured from above.
+absl::Status PopulateWhileRegion(
+    mlir::MlirBuilder& builder, mlir::SymbolTable& dst_st,
+    mlir::Region& dst_region, mlir::ModuleOp src_mod,
+    mlir::func::FuncOp src_main,
+    const absl::Span<const mlir::MlirOp> additional_ops) {
+  llvm::SmallVector<mlir::func::FuncOp> helpers;
+  for (mlir::func::FuncOp func : src_mod.getOps<mlir::func::FuncOp>()) {
+    if (func != src_main) {
+      helpers.push_back(func);
+    }
+  }
+  // TODO: b/556849778 - Consolidate symbol-table cloning and renaming with
+  // ImportSubgraphSymbols and ImportStepFunctionCallees.
+  if (!helpers.empty()) {
+    mlir::SymbolTable src_st(src_mod);
+    for (mlir::func::FuncOp helper : helpers) {
+      if (dst_st.lookup(helper.getName()) != nullptr) {
+        TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=Helper symbol references stay
+                       // local to src_mod and are always rewritable.
+            mlir::succeeded(
+                src_st.renameToUnique(helper.getOperation(), &dst_st)),
+            error::kInternal)
+            << "failed to rename colliding while_loop helper symbol '"
+            << helper.getName().str() << "'";
+      }
+    }
+    for (mlir::func::FuncOp helper : helpers) {
+      auto cloned = mlir::cast<mlir::func::FuncOp>(helper->clone());
+      cloned.setVisibility(mlir::SymbolTable::Visibility::Private);
+      dst_st.insert(cloned);
+    }
+  }
+
+  mlir::OpBuilder& op_builder = builder.getOpBuilder();
+  mlir::OpBuilder::InsertionGuard guard(op_builder);
+  mlir::Block* const dst_block = op_builder.createBlock(&dst_region);
+  const mlir::TypeRange carry_types =
+      dst_region.getParentOp()->getResultTypes();
+  const size_t num_carries = carry_types.size();
+
+  mlir::IRMapping mapper;
+  for (size_t i = 0; i < num_carries; ++i) {
+    const mlir::BlockArgument src_arg = src_main.getArgument(i);
+    mapper.map(src_arg,
+               dst_block->addArgument(carry_types[i], src_arg.getLoc()));
+  }
+  for (size_t j = 0; j < additional_ops.size(); ++j) {
+    mapper.map(src_main.getArgument(num_carries + j),
+               additional_ops[j].getValue());
+  }
+
+  mlir::Block& src_block = src_main.front();
+  for (mlir::Operation& op : src_block.without_terminator()) {
+    op_builder.clone(op, mapper);
+  }
+
+  mlir::Operation* const terminator = src_block.getTerminator();
+  llvm::SmallVector<mlir::Value> return_values;
+  return_values.reserve(terminator->getNumOperands());
+  for (const mlir::Value operand : terminator->getOperands()) {
+    return_values.push_back(mapper.lookup(operand));
+  }
+  mlir::stablehlo::ReturnOp::create(op_builder, terminator->getLoc(),
+                                    return_values);
+  return absl::OkStatus();
+}
+
+absl::StatusOr<DynamicMlirOpResults> BuildWhileLoop(
+    mlir::MlirBuilder& builder, const std::string_view cond_bytecode,
+    const std::string_view body_bytecode, const size_t num_carries,
+    const absl::Span<const mlir::MlirOp> op_inputs) {
+  mlir::MLIRContext& context = builder.getContext();
+  mlir::OwningOpRef<mlir::ModuleOp> cond_mod =
+      ParseSerializedWhileModule(context, cond_bytecode);
+  mlir::OwningOpRef<mlir::ModuleOp> body_mod =
+      ParseSerializedWhileModule(context, body_bytecode);
+  mlir::func::FuncOp cond_main = LookupSerializedMain(*cond_mod);
+  mlir::func::FuncOp body_main = LookupSerializedMain(*body_mod);
+  ABSL_CHECK(  // CRASH_OK=Both validated against identical inputs at dispatch.
+      cond_main.getArgumentTypes() == body_main.getArgumentTypes())
+      << "Expected cond_module and body_module @main argument types to match. "
+         "This is a TorchTPU bug.";
+  TT_RETURN_IF_ERROR(
+      ValidateLoweredInputsMatch(cond_main, "cond_module", op_inputs));
+
+  llvm::SmallVector<mlir::Value> carry_operands;
+  carry_operands.reserve(num_carries);
+  for (size_t i = 0; i < num_carries; ++i) {
+    carry_operands.push_back(op_inputs[i].getValue());
+  }
+  auto while_op = mlir::stablehlo::WhileOp::create(
+      builder.getOpBuilder(), builder.getLoc(), carry_operands);
+
+  mlir::SymbolTable dst_st(GetModuleOp(builder));
+  const absl::Span<const mlir::MlirOp> additional_ops =
+      op_inputs.subspan(num_carries);
+  TT_RETURN_IF_ERROR(PopulateWhileRegion(builder, dst_st, while_op.getCond(),
+                                         *cond_mod, cond_main, additional_ops));
+  TT_RETURN_IF_ERROR(PopulateWhileRegion(builder, dst_st, while_op.getBody(),
+                                         *body_mod, body_main, additional_ops));
+
+  DynamicMlirOpResults results;
+  results.reserve(num_carries);
+  for (size_t i = 0; i < num_carries; ++i) {
+    results.push_back(mlir::MlirOp(builder, while_op.getResult(i)));
+  }
+  return results;
+}
+
+}  // namespace
+
+std::vector<at::Tensor> PyCreateWhileLoopOp(
+    const std::vector<at::Tensor>& carries,
+    const std::vector<at::Tensor>& additional_inputs,
+    const std::shared_ptr<ContextedModule>& cond_module,
+    const std::shared_ptr<ContextedModule>& body_module) {
+  ScopedPythonContextCapturer capturer(OpName::kTorchTpuInternalWhileLoop);
+
+  TT_CHECK_THROW(  // ERROR_COV_INFEASIBLE=Not yet reachable from public APIs.
+      !carries.empty(), error::kInvalidArgument)
+      << "expected at least 1 carry tensor, got 0";
+
+  const size_t num_carries = carries.size();
+  const size_t total_inputs = num_carries + additional_inputs.size();
+
+  // Validate module structure before inspecting/materializing input buffers
+  // (which may run view decomposition for non-contiguous tensors).
+  TT_ASSIGN_OR_THROW(mlir::func::FuncOp cond_main,
+                     LookupAndValidateModuleStructure(
+                         cond_module, "cond_module", total_inputs));
+  TT_ASSIGN_OR_THROW(mlir::func::FuncOp body_main,
+                     LookupAndValidateModuleStructure(
+                         body_module, "body_module", total_inputs));
+
+  TT_CHECK_THROW(  // ERROR_COV_INFEASIBLE=Not yet reachable from public APIs.
+      cond_main.getNumResults() == 1, error::kInvalidArgument)
+      << "expected cond_module @main to return 1 result, got "
+      << cond_main.getNumResults();
+  const mlir::Type cond_result_type = cond_main.getResultTypes()[0];
+  const auto cond_ranked =
+      mlir::dyn_cast<mlir::RankedTensorType>(cond_result_type);
+  TT_CHECK_THROW(  // ERROR_COV_INFEASIBLE=Not yet reachable from public APIs.
+      cond_ranked != nullptr && cond_ranked.getRank() == 0 &&
+          cond_ranked.getElementType().isSignlessInteger(1) &&
+          cond_ranked.getEncoding() == nullptr,
+      error::kInvalidArgument)
+      << "expected cond_module @main result to be 0D bool tensor, got "
+      << FormatTensorType(cond_result_type);
+
+  TT_CHECK_THROW(  // ERROR_COV_INFEASIBLE=Not yet reachable from public APIs.
+      body_main.getNumResults() == num_carries, error::kInvalidArgument)
+      << "expected body_module @main to return "
+      << FormatCount(static_cast<int64_t>(num_carries), "result", "results")
+      << ", got " << body_main.getNumResults();
+  const mlir::ArrayRef<mlir::Type> body_args = body_main.getArgumentTypes();
+  const mlir::ArrayRef<mlir::Type> body_results = body_main.getResultTypes();
+  for (size_t i = 0; i < num_carries; ++i) {
+    TT_CHECK_THROW(  // ERROR_COV_INFEASIBLE=Not yet reachable from public APIs.
+        body_results[i] == body_args[i], error::kInvalidArgument)
+        << "expected body_module @main result " << i << " to be "
+        << FormatTensorType(body_args[i]) << ", got "
+        << FormatTensorType(body_results[i]);
+  }
+
+  // Validate TPU device membership and determine the common `device_index`
+  // before `GetBuffers(...)`, so view materialization runs with the target
+  // device active.
+  constexpr c10::DeviceType kExpectedDeviceType = GetPrivateUse1DeviceType();
+  std::optional<c10::DeviceIndex> device_index;
+  auto validate_tensor_device =
+      [&device_index](const at::Tensor& tensor) -> absl::Status {
+    TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=Not yet reachable from public
+                   // APIs.
+        tensor.defined(), error::kInvalidArgument)
+        << "tensor is undefined";
+    TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=Not yet reachable from public
+                   // APIs.
+        tensor.device().type() == kExpectedDeviceType, error::kInvalidArgument)
+        << "expected tensor to be on " << GetPrivateUse1DeviceDebugName()
+        << ", got " << tensor.device().str();
+    const c10::DeviceIndex idx = tensor.device().index();
+    TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=Not yet reachable from public
+                   // APIs.
+        idx >= 0 && idx < kMaxDevices, error::kInvalidArgument)
+        << "expected tensor device index in [0, " << kMaxDevices << "), got "
+        << static_cast<int>(idx);
+    if (!device_index.has_value()) {
+      device_index = idx;
+    } else {
+      TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=Not yet reachable from public
+                     // APIs.
+          idx == *device_index, error::kInvalidArgument)
+          << "expected all inputs to be on the same device, got "
+          << GetPrivateUse1DeviceDebugName() << ":"
+          << static_cast<int>(*device_index) << " and "
+          << GetPrivateUse1DeviceDebugName() << ":" << static_cast<int>(idx);
+    }
+    return absl::OkStatus();
+  };
+  for (const at::Tensor& carry : carries) {
+    TT_THROW_IF_ERROR(validate_tensor_device(carry));
+  }
+  for (const at::Tensor& additional : additional_inputs) {
+    TT_THROW_IF_ERROR(validate_tensor_device(additional));
+  }
+
+  // Ensure both view materialization in `GetBuffers` and the deferred
+  // `DeviceBufferList` inherit the inputs' device index and active stream.
+  const c10::DeviceIndex prev_device_index =
+      ExchangeCurrentDeviceIndex(*device_index);
+  const absl::Cleanup restore_device_index = [prev_device_index] {
+    ExchangeCurrentDeviceIndex(prev_device_index);
+  };
+
+  TT_ASSIGN_OR_THROW(std::vector<DeviceBufferRef> input_refs,
+                     GetBuffers(carries));
+  TT_ASSIGN_OR_THROW(std::vector<DeviceBufferRef> additional_refs,
+                     GetBuffers(additional_inputs));
+  input_refs.insert(input_refs.end(),
+                    std::make_move_iterator(additional_refs.begin()),
+                    std::make_move_iterator(additional_refs.end()));
+
+  for (size_t i = 0; i < input_refs.size(); ++i) {
+    TT_CHECK_THROW(  // ERROR_COV_INFEASIBLE=Not yet reachable from public APIs.
+        input_refs[i].device_index() == *device_index, error::kInvalidArgument)
+        << "expected input " << i << " buffer device to match tensor device "
+        << GetPrivateUse1DeviceDebugName() << ":"
+        << static_cast<int>(*device_index) << ", got "
+        << GetPrivateUse1DeviceDebugName() << ":"
+        << static_cast<int>(input_refs[i].device_index());
+    TT_CHECK_THROW(  // ERROR_COV_INFEASIBLE=Not yet reachable from public APIs.
+        !input_refs[i].is_pinned_host(), error::kPythonNotImplementedError)
+        << "pinned host tensors are not supported as while_loop inputs";
+  }
+
+  TT_THROW_IF_ERROR(ValidatePackedSubByteCarries(carries, input_refs));
+  TT_THROW_IF_ERROR(ValidateInputsMatch(cond_main, "cond_module", input_refs));
+  TT_THROW_IF_ERROR(ValidateInputsMatch(body_main, "body_module", input_refs));
+
+  // Construct logical output shapes without copying physical `CustomLayout`
+  // from materialized inputs; while_loop outputs do not preserve input layouts.
+  // `ValidatePackedSubByteCarries` guarantees `MakeTensor` recovers
+  // `carries[i].sizes()` from `output_shapes[i]` for packed sub-byte carries.
+  std::vector<Shape> output_shapes;
+  output_shapes.reserve(num_carries);
+  for (size_t i = 0; i < num_carries; ++i) {
+    output_shapes.emplace_back(input_refs[i].shape().dimensions(),
+                               input_refs[i].shape().dtype());
+  }
+
+  TT_ASSIGN_OR_THROW(
+      OpParamCacheKeys op_param_cache_keys,
+      *(OpParamCacheKeysBuilder()
+            .SetParam("cond_mlir",
+                      FingerprintModuleForCacheKey(cond_module->get()))
+            .SetParam("body_mlir",
+                      FingerprintModuleForCacheKey(body_module->get()))));
+  // Snapshot bytecode eagerly to isolate deferred lowering on background
+  // compilation threads from any later mutations to the caller's
+  // `ContextedModule` (e.g. `compile_mlir`).
+  // TODO: b/586640131 - Cache fingerprint and bytecode on immutable
+  // ContextedModule instances so repeated calls avoid re-serialization.
+  TT_ASSIGN_OR_THROW(std::string cond_bytecode,
+                     SerializeBytecode(cond_module->get()));
+  TT_ASSIGN_OR_THROW(std::string body_bytecode,
+                     SerializeBytecode(body_module->get()));
+
+  auto op_builder = [cond_bytecode = std::move(cond_bytecode),
+                     body_bytecode = std::move(body_bytecode),
+                     num_carries](mlir::MlirBuilder& builder,
+                                  const absl::Span<mlir::MlirOp> op_inputs)
+      -> absl::StatusOr<DynamicMlirOpResults> {
+    return BuildWhileLoop(builder, cond_bytecode, body_bytecode, num_carries,
+                          op_inputs);
+  };
+
+  TT_ASSIGN_OR_THROW(
+      std::vector<DeviceBufferRef> outputs,
+      internal::CreateDeferredDeviceBufferList(internal::DeferredOpParams{
+          .op_name = OpName::kTorchTpuInternalWhileLoop,
+          .op_builder = std::move(op_builder),
+          .op_param_cache_keys = std::move(op_param_cache_keys),
+          .inputs = std::move(input_refs),
+          .output_shapes = std::move(output_shapes),
+      }));
+
+  std::vector<at::Tensor> result_tensors;
+  result_tensors.reserve(outputs.size());
+  for (DeviceBufferRef& output : outputs) {
+    result_tensors.push_back(MakeTensor(std::move(output)));
+  }
+  return result_tensors;
+}
+
+}  // namespace torch_tpu

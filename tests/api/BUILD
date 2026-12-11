@@ -83,6 +83,7 @@ torch_tpu_py_test(
         ":scan_tt_apis_lib",
         "//shims/absl_py/testing:absltest",
         "//src/torch_tpu",
+        "//src/torch_tpu/_internal:warnings",
         "//src/torch_tpu/_internal/utils:annotations",
         "//tests:seed_test_utils",
         "@pypi//typing_extensions",

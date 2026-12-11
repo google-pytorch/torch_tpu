@@ -21,11 +21,15 @@
 
 #include "ATen/core/TensorBody.h"
 #include "absl/status/statusor.h"
+#include "stablehlo/integrations/cpp/builder/AttrTypeBuilderUtil.h"
 #include "stablehlo/integrations/cpp/builder/MlirBuilder.h"
 
 namespace torch_tpu {
 
-absl::StatusOr<mlir::MlirOp> BuildSigmoidShlo(mlir::MlirOp input_op);
+// Builds StableHLO ops for `sigmoid(input_op)`. Integral and boolean inputs are
+// promoted to `out_dtype` before evaluating sigmoid.
+absl::StatusOr<mlir::MlirOp> BuildSigmoidShlo(mlir::MlirOp input_op,
+                                              mlir::ElementType out_dtype);
 
 at::Tensor& AtenSigmoidOut(const at::Tensor& self, at::Tensor& out);
 

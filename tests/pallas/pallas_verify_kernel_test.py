@@ -38,6 +38,7 @@ import torch
 from torch.tpu import pallas
 from torch.tpu.pallas import verifier
 from torch_tpu._internal.pallas import _mock_device
+from torch_tpu._internal.pallas.verify import fx_verifier
 from torch_tpu._internal.pallas.verify import interpret_verifier
 from torch_tpu._internal.pallas.verify import jaxpr_model
 from torch_tpu._internal.pallas.verify import smt_checker
@@ -48,6 +49,15 @@ jax_op = pallas.jax_op
 P = jax.sharding.PartitionSpec
 Category = verifier.FindingCategory
 STATIC = verifier.VerificationMode.STATIC
+
+# Whether this JAX release passes `decrement` to `semaphore_wait` as a static
+# equation parameter (a traced flag then fails tracing) rather than as an
+# operand in `args_tree` (a traced flag is then silently ignored by Mosaic).
+_SEMAPHORE_WAIT_DECREMENT_IS_STATIC = (
+    "decrement" in inspect.signature(
+        inspect.getmodule(pl.semaphore_wait).semaphore_wait_p.abstract_eval
+    ).parameters
+)
 HBM_SPEC = pl.BlockSpec(memory_space=pltpu.MemorySpace.HBM)
 
 
@@ -73,6 +83,30 @@ def _shard_mapped(per_shard, mesh, axis_spec=P("rank")):
       out_specs=axis_spec,
       check_vma=False,
   )
+
+
+@functools.cache
+def _pallas_delays_interpret_lookup() -> bool:
+  """Whether `pl.pallas_call` reads `force_tpu_interpret_mode` at call time."""
+  preconstructed = pl.pallas_call(
+      lambda x_ref, o_ref: o_ref.__setitem__(Ellipsis, x_ref[...]),
+      out_shape=jax.ShapeDtypeStruct((8, 128), jnp.float32),
+  )
+  with (
+      jax.default_device(jax.devices("cpu")[0]),
+      pltpu.force_tpu_interpret_mode(pltpu.InterpretParams()),
+  ):
+    try:
+      preconstructed(jnp.zeros((8, 128), jnp.float32)).block_until_ready()
+    # JAX does not document which exception type reports this, so match the
+    # message as the verifier does and re-raise anything else.
+    except Exception as exc:  # pylint: disable=broad-exception-caught
+      if fx_verifier.is_prebuilt_kernel_error(str(exc)):
+        return False
+      raise
+    finally:
+      pltpu.reset_tpu_interpret_mode_state()
+  return True
 
 
 def _distributed_op(name, fn, mesh):
@@ -1655,10 +1689,8 @@ class KernelVerifierTest(seed_test_utils.RepeatableTest):
     self.assertTrue(dc_rep.passed, msg=dc_rep.summary())
 
     # 4. Flow-insensitive compile-legality checks: dead `@pl.when` v5e regular
-    # DMA, barrier semaphore in `dma_start`, dynamic `decrement` in
-    # `semaphore_wait`, `jax.empty_ref(pltpu.HBM(...))`, and argument-bound v5e
-    # mesh target unification.
-    x8 = jax.ShapeDtypeStruct((8, 128), jnp.float32)
+    # DMA, barrier semaphore in `dma_start`, `jax.empty_ref(pltpu.HBM(...))`,
+    # and argument-bound v5e mesh target unification.
 
     def dead_branch_v5e_regular_dma(
         x: jax.Array, *, mesh: jax.sharding.Mesh
@@ -1757,6 +1789,10 @@ class KernelVerifierTest(seed_test_utils.RepeatableTest):
     )
     self.assertIn("barrier semaphore", barrier_rep.summary())
 
+  def _verify_dynamic_decrement_wait(self) -> verifier.VerificationReport:
+    """Verifies a kernel that passes a traced `decrement` to `semaphore_wait`."""
+    x8 = jax.ShapeDtypeStruct((8, 128), jnp.float32)
+
     def dynamic_decrement_wait(flag: jax.Array, x: jax.Array) -> jax.Array:
       def kernel(flag_smem, x_ref, o_ref, sem):
         pl.semaphore_signal(sem, 1)
@@ -1774,17 +1810,34 @@ class KernelVerifierTest(seed_test_utils.RepeatableTest):
           ),
       )(flag, x)
 
-    dyn_dec_rep = verifier.verify(
+    return verifier.verify(
         dynamic_decrement_wait,
         (jax.ShapeDtypeStruct((1,), jnp.int32), x8),
         mode=STATIC,
     )
-    self.assertFalse(dyn_dec_rep.passed, msg=dyn_dec_rep.summary())
+
+  def test_dynamic_semaphore_wait_decrement_fails_lowering(self):
+    if not _SEMAPHORE_WAIT_DECREMENT_IS_STATIC:
+      self.skipTest("this JAX release traces `decrement` as an operand")
+    # JAX rejects a traced `decrement` while tracing the kernel.
+    report = self._verify_dynamic_decrement_wait()
+    self.assertFalse(report.passed, msg=report.summary())
     self.assertNotEmpty(
-        dyn_dec_rep.findings_by_category(
-            Category.HARDWARE_CONSTRAINT_VIOLATION
-        ),
-        msg=dyn_dec_rep.summary(),
+        report.findings_by_category(Category.LOWERING_FAILURE),
+        msg=report.summary(),
+    )
+
+  def test_dynamic_semaphore_wait_decrement_flagged_by_model_check(self):
+    if _SEMAPHORE_WAIT_DECREMENT_IS_STATIC:
+      self.skipTest(
+          "this JAX release rejects a traced `decrement` when tracing"
+      )
+    # Mosaic silently ignores a traced `decrement`, so the model check flags it.
+    report = self._verify_dynamic_decrement_wait()
+    self.assertFalse(report.passed, msg=report.summary())
+    self.assertNotEmpty(
+        report.findings_by_category(Category.HARDWARE_CONSTRAINT_VIOLATION),
+        msg=report.summary(),
     )
 
   def test_empty_ref_hbm_allocation_rejected(self):
@@ -2308,10 +2361,13 @@ class KernelVerifierTest(seed_test_utils.RepeatableTest):
     def emit_pipeline_full(x: jax.Array) -> jax.Array:
       def outer_kernel(x_hbm, y_hbm):
         pltpu.emit_pipeline(
-            lambda x_vmem, y_vmem: y_vmem.__setitem__(Ellipsis, x_vmem[...]),
+            lambda _step, x_vmem, y_vmem: y_vmem.__setitem__(
+                Ellipsis, x_vmem[...]
+            ),
             grid=(2,),
             in_specs=[pl.BlockSpec((8, 128), lambda i: (i, 0))],
             out_specs=pl.BlockSpec((8, 128), lambda i: (i, 0)),
+            _explicit_indices=True,
         )(x_hbm, y_hbm)
 
       return pl.pallas_call(
@@ -2324,10 +2380,13 @@ class KernelVerifierTest(seed_test_utils.RepeatableTest):
     def emit_pipeline_short(x: jax.Array) -> jax.Array:
       def outer_kernel(x_hbm, y_hbm):
         pltpu.emit_pipeline(
-            lambda x_vmem, y_vmem: y_vmem.__setitem__(Ellipsis, x_vmem[...]),
+            lambda _step, x_vmem, y_vmem: y_vmem.__setitem__(
+                Ellipsis, x_vmem[...]
+            ),
             grid=(1,),
             in_specs=[pl.BlockSpec((8, 128), lambda i: (i, 0))],
             out_specs=pl.BlockSpec((8, 128), lambda i: (i, 0)),
+            _explicit_indices=True,
         )(x_hbm, y_hbm)
 
       return pl.pallas_call(
@@ -3665,16 +3724,15 @@ class KernelVerifierTest(seed_test_utils.RepeatableTest):
       return per_step_copy
 
     x_spec = jax.ShapeDtypeStruct((grid * 8, 128), jnp.float32)
-    options = verifier.VerificationOptions(solver_timeout_seconds=float("inf"))
     leak_rep = verifier.verify(
-        make_per_step_copy(leak=True), (x_spec,), mode=STATIC, options=options
+        make_per_step_copy(leak=True), (x_spec,), mode=STATIC
     )
     self.assertNotEmpty(
         leak_rep.findings_by_category(Category.SEMAPHORE_NONZERO_EXIT),
         msg=leak_rep.summary(),
     )
     race_rep = verifier.verify(
-        make_per_step_copy(leak=False), (x_spec,), mode=STATIC, options=options
+        make_per_step_copy(leak=False), (x_spec,), mode=STATIC
     )
     self.assertNotEmpty(
         race_rep.findings_by_category(Category.DATA_RACE),
@@ -4423,12 +4481,8 @@ class KernelVerifierTest(seed_test_utils.RepeatableTest):
           ),
       )(x)
 
-    options = verifier.VerificationOptions(solver_timeout_seconds=float("inf"))
     dl_rep = verifier.verify(
-        step0_wait_before_signal_deadlock,
-        (x_spec,),
-        mode=STATIC,
-        options=options,
+        step0_wait_before_signal_deadlock, (x_spec,), mode=STATIC
     )
     self.assertFalse(dl_rep.passed, msg=dl_rep.summary())
     self.assertNotEmpty(
@@ -4437,10 +4491,7 @@ class KernelVerifierTest(seed_test_utils.RepeatableTest):
     )
 
     zs_rep = verifier.verify(
-        zero_signal_wait_on_truncated_grid,
-        (x_spec,),
-        mode=STATIC,
-        options=options,
+        zero_signal_wait_on_truncated_grid, (x_spec,), mode=STATIC
     )
     self.assertFalse(zs_rep.passed, msg=zs_rep.summary())
     self.assertNotEmpty(
@@ -4449,10 +4500,7 @@ class KernelVerifierTest(seed_test_utils.RepeatableTest):
     )
 
     pr_rep = verifier.verify(
-        prefix_race_with_tail_wait_on_truncated_grid,
-        (x_spec,),
-        mode=STATIC,
-        options=options,
+        prefix_race_with_tail_wait_on_truncated_grid, (x_spec,), mode=STATIC
     )
     self.assertFalse(pr_rep.passed, msg=pr_rep.summary())
     self.assertNotEmpty(
@@ -5817,46 +5865,92 @@ class KernelVerifierTest(seed_test_utils.RepeatableTest):
     )
     self.assertTrue(revisit_any_rep.passed, msg=revisit_any_rep.summary())
 
-  def test_preconstructed_pallas_call_is_reported_instead_of_interpreted(self):
+  def _build_uninit_vmem_read_call(self) -> Callable[..., jax.Array]:
+    """Builds a `pl.pallas_call` whose kernel reads uninitialized VMEM."""
     shape = (8, 128)
-    spec = jax.ShapeDtypeStruct(shape, jnp.float32)
 
     def kernel(x_ref, o_ref, uninit_ref):
       o_ref[...] = x_ref[...] + uninit_ref[...]
 
-    def build_call() -> Callable[..., jax.Array]:
-      return pl.pallas_call(
-          kernel,
-          out_shape=spec,
-          grid_spec=pltpu.PrefetchScalarGridSpec(
-              num_scalar_prefetch=0,
-              in_specs=[pl.BlockSpec(shape)],
-              out_specs=pl.BlockSpec(shape),
-              scratch_shapes=(pltpu.VMEM(shape, jnp.float32),),
-          ),
-      )
+    return pl.pallas_call(
+        kernel,
+        out_shape=jax.ShapeDtypeStruct(shape, jnp.float32),
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=0,
+            in_specs=[pl.BlockSpec(shape)],
+            out_specs=pl.BlockSpec(shape),
+            scratch_shapes=(pltpu.VMEM(shape, jnp.float32),),
+        ),
+    )
 
-    # `pl.pallas_call` reads `pltpu.force_tpu_interpret_mode` when it is built,
-    # so a kernel built before verification cannot run in CPU TPU interpret.
-    rep = verifier.verify(build_call(), (spec,))
-    self.assertNotIn(verifier.Phase.INTERPRET, rep.checked_phases)
+  def _assert_prebuilt_interpret_skip(
+      self, report: verifier.VerificationReport
+  ) -> None:
+    self.assertNotIn(verifier.Phase.INTERPRET, report.checked_phases)
     skips = [
         f
-        for f in rep.findings_by_category(Category.VERIFICATION_INCOMPLETE)
+        for f in report.findings_by_category(Category.VERIFICATION_INCOMPLETE)
         if f.phase is verifier.Phase.INTERPRET
     ]
-    self.assertLen(skips, 1, msg=rep.summary())
+    self.assertLen(skips, 1, msg=report.summary())
     self.assertIs(skips[0].severity, verifier.Severity.INFO)
     self.assertIn("built outside the verified function", skips[0].message)
 
-    # Built inside the verified function, it runs and reads uninitialized VMEM.
-    inside_rep = verifier.verify(lambda x: build_call()(x), (spec,))
+  def test_preconstructed_pallas_call_is_interpreted(self):
+    if not _pallas_delays_interpret_lookup():
+      self.skipTest("this JAX release reads interpret mode at build time")
+    spec = jax.ShapeDtypeStruct((8, 128), jnp.float32)
+    rep = verifier.verify(self._build_uninit_vmem_read_call(), (spec,))
+    self.assertFalse(rep.passed, msg=rep.summary())
+    self.assertIn(verifier.Phase.INTERPRET, rep.checked_phases)
+    self.assertEmpty(
+        [
+            f
+            for f in rep.findings_by_category(Category.VERIFICATION_INCOMPLETE)
+            if f.phase is verifier.Phase.INTERPRET
+        ],
+        msg=rep.summary(),
+    )
+    self.assertNotEmpty(
+        rep.findings_by_category(Category.NAN_OR_UNINIT_READ),
+        msg=rep.summary(),
+    )
+
+  def test_preconstructed_pallas_call_is_reported_instead_of_interpreted(self):
+    if _pallas_delays_interpret_lookup():
+      self.skipTest("this JAX release reads interpret mode at call time")
+    spec = jax.ShapeDtypeStruct((8, 128), jnp.float32)
+    rep = verifier.verify(self._build_uninit_vmem_read_call(), (spec,))
+    self._assert_prebuilt_interpret_skip(rep)
+
+  def test_pallas_call_built_inside_verified_function_is_interpreted(self):
+    spec = jax.ShapeDtypeStruct((8, 128), jnp.float32)
+    inside_rep = verifier.verify(
+        lambda x: self._build_uninit_vmem_read_call()(x), (spec,)
+    )
     self.assertFalse(inside_rep.passed, msg=inside_rep.summary())
     self.assertIn(verifier.Phase.INTERPRET, inside_rep.checked_phases)
     self.assertNotEmpty(
         inside_rep.findings_by_category(Category.NAN_OR_UNINIT_READ),
         msg=inside_rep.summary(),
     )
+
+  def test_prebuilt_kernel_error_is_downgraded_to_incomplete(self):
+    # Newer JAX no longer raises this error, so raise it at run time from
+    # `jax.pure_callback` (keeping tracing, model checking, and lowering clean)
+    # to keep the `VERIFICATION_INCOMPLETE` downgrade covered on every JAX.
+    spec = jax.ShapeDtypeStruct((8, 128), jnp.float32)
+
+    def raise_prebuilt(x):
+      del x
+      raise ValueError("Only interpret mode is supported on CPU backend.")
+
+    def legacy_prebuilt_fn(x: jax.Array) -> jax.Array:
+      return jax.pure_callback(raise_prebuilt, spec, x)
+
+    legacy_rep = verifier.verify(legacy_prebuilt_fn, (spec,))
+    self.assertTrue(legacy_rep.passed, msg=legacy_rep.summary())
+    self._assert_prebuilt_interpret_skip(legacy_rep)
 
   def test_runtime_semaphore_nonzero_exit_detected_in_interpret(self):
     def leaky_sem_fn(x: jax.Array) -> jax.Array:

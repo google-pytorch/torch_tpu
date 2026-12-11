@@ -68,17 +68,18 @@ absl::StatusOr<SegmentReduceOp> ParseSegmentReduceOp(
   if (reduce_str == "mean") {
     return SegmentReduceOp::kMean;
   }
-  if (reduce_str == "max") {
+  if (reduce_str == "max" || reduce_str == "amax") {
     return SegmentReduceOp::kMax;
   }
-  if (reduce_str == "min") {
+  if (reduce_str == "min" || reduce_str == "amin") {
     return SegmentReduceOp::kMin;
   }
   if (reduce_str == "prod") {
     return SegmentReduceOp::kProd;
   }
   return TT_ERROR(error::kInvalidArgument)
-         << "expected reduce mode to be sum, mean, max, min, or prod, got "
+         << "expected reduce mode to be sum, mean, max, amax, min, amin, or "
+            "prod, got "
          << reduce_str;
 }
 

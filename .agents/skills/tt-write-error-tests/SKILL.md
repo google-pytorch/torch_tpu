@@ -32,6 +32,17 @@ structuring, and placing error tests in TorchTPU.
     rather than C++ internals, and format values and PyTorch dtype names (e.g.,
     `float32`, not `f32`) with `ToString(value)`. Write tensor dimensionality as
     `<N>D` (e.g., `0D`, `2D`) or symbolic `<n>-D`.
+*   **Validate in TorchTPU first; use error sentinels only as a fallback**:
+    Detect invalid inputs with TorchTPU's own checks (e.g., `TT_CHECK_THROW` or
+    `TT_RET_CHECK` on shapes, dtypes, and value ranges) before calling into XLA,
+    JAX, or other external libraries, so that the error follows the rules above
+    and describes the user's input in PyTorch terms. The error sentinels
+    (`kXlaCompilerFailedWith` and `kJaxFailedWith`, added by `WrapXlaError()`
+    and `WrapJaxError()`) pass the external message through verbatim, so use
+    them only as a fallback for failures that TorchTPU can't reasonably detect
+    itself. An error test whose expected message contains a sentinel (e.g.,
+    `-- JAX failed with:`) usually means a TorchTPU check is missing: add the
+    check and update the test instead.
 *   **Internal error messages**: Error messages for crashing macros (e.g.,
     `ABSL_CHECK`) should be complete sentences with proper capitalization and
     ending punctuation; include a `". This is a TorchTPU bug."` suffix to make
@@ -79,6 +90,15 @@ unless the error condition is known to be TPU-only.
     -   Every test method must be decorated with `@et.why_tpu_only("reason")`.
     -   Never use `gpu=...` kwargs here.
 
+Do not guess test target names from filenames (a single `*_errors_test.py` file
+can back multiple targets with different `--test_mode=` flags, e.g., TPU vs. GPU
+vs. coverage). Look up the exact target in the package's `BUILD.bazel` file by
+searching for the filename in `srcs`.
+
+Keep `tests/error_coverage_data.yaml` in sync (verified by the error-coverage
+test target in `tests/BUILD.bazel`) and delete obsolete entries in
+`tpu_errors_test.py` when enabling previously unsupported behavior.
+
 --------------------------------------------------------------------------------
 
 ## 2. Test Structure
@@ -103,7 +123,8 @@ unless the error condition is known to be TPU-only.
     `with et.assert_raises_message(...)`.
 -   **Use `et.assert_raises_message`**: Never use `assertRaisesRegex` (banned).
 -   **Kwargs**:
-    -   `errors_test.py`: Specify both `tpu="""..."""` and `gpu="""..."""`.
+    -   `errors_test.py`: Specify `tpu="""..."""` and `gpu="""..."""` (`gpu`
+        defaults to `tpu` when omitted).
     -   `tpu_errors_test.py`: Specify only `tpu="""..."""`.
 -   **Device**: In `errors_test.py`, always use `device=et.device()`. In
     `tpu_errors_test.py`, use `device=et.device()` or `"tpu"`.

@@ -25,10 +25,13 @@ import portpicker
 import torch.distributed as dist
 from torch_tpu._internal import env
 from torch_tpu._internal.distributed import handshake
+from torch_tpu._internal.distributed import handshake_consensus
 from torch_tpu._internal.distributed import handshake_messages
 from tests import seed_test_utils
 import zmq
 
+_ExpectedHandshakeClaim = handshake_consensus._ExpectedHandshakeClaim
+_ProcessGroupState = handshake_consensus._ProcessGroupState
 _CollectiveHandshakeConsensus = handshake._CollectiveHandshakeConsensus
 _CollectiveHandshakeRequestZMQEnvelope = (
     handshake._CollectiveHandshakeRequestZMQEnvelope
@@ -61,7 +64,7 @@ def _make_request(
   })
   return CollectiveHandshakeRequest(
       pg_collective_counts=pg_counts,
-      executable_fingerprint=fingerprint,
+      executable_unique_identifier=fingerprint,
       rank=rank,
   )
 
@@ -140,7 +143,7 @@ class CollectiveHandshakeRequestTest(seed_test_utils.RepeatableTest):
     ):
       CollectiveHandshakeRequest(
           pg_collective_counts=RankCollectiveCounts(),
-          executable_fingerprint="fp",
+          executable_unique_identifier="fp",
           rank=0,
       )
 
@@ -154,13 +157,13 @@ class CollectiveHandshakeRequestTest(seed_test_utils.RepeatableTest):
     ):
       CollectiveHandshakeRequest(
           pg_collective_counts=pg_counts,
-          executable_fingerprint="fp",
+          executable_unique_identifier="fp",
           rank=4,
       )
     with self.assertRaisesRegex(ValueError, "rank must be non-negative"):
       CollectiveHandshakeRequest(
           pg_collective_counts=pg_counts,
-          executable_fingerprint="fp",
+          executable_unique_identifier="fp",
           rank=-1,
       )
 
@@ -235,6 +238,111 @@ class CollectiveHandshakeConsensusTest(seed_test_utils.RepeatableTest):
         await consensus.get_from_ranks([0, 4])
 
     asyncio.run(_test())
+
+
+class HandshakeConsensusSubmitTest(seed_test_utils.RepeatableTest):
+  """Unit tests for requests that the consensus for arbitrary groups refuses.
+
+  The consensus is `handshake_consensus.CollectiveHandshakeConsensus`.
+  """
+
+  def setUp(self) -> None:
+    super().setUp()
+    self.consensus = handshake_consensus.CollectiveHandshakeConsensus()
+
+  def submit(self, rank: int, start: int, end: int) -> dict[int, bool]:
+    """Submits a request of `rank` for collectives `[start, end)` of {0, 1}.
+
+    Args:
+      rank: The rank sending the request.
+      start: The number of collectives of the process group before the graph.
+      end: `start` plus the number of collectives of the process group in the
+        graph.
+
+    Returns:
+      Whether each response is a success, by rank.
+    """
+    responses = self.consensus.submit(
+        _make_request(
+            rank,
+            participating_ranks=[0, 1],
+            num_collectives_in_graph=end - start,
+            collective_count_before=start,
+        )
+    )
+    return {
+        responder: response.success for responder, response in responses.items()
+    }
+
+  def test_second_request_of_a_rank_before_the_response(self) -> None:
+    self.submit(0, 0, 1)
+
+    with self.assertRaisesRegex(ValueError, "already has a pending request"):
+      self.submit(0, 1, 2)
+
+  def test_debug_mode_rejects_requests_that_restart_or_skip(self) -> None:
+    self.enter_context(
+        mock.patch.object(
+            handshake_messages,
+            "is_torch_tpu_debug_mode",
+            autospec=True,
+            return_value=True,
+        )
+    )
+    self.submit(0, 0, 2)
+    self.submit(1, 0, 2)
+
+    with self.assertRaisesRegex(ValueError, "earlier requests end at 2"):
+      self.submit(0, 1, 3)
+    with self.assertRaisesRegex(ValueError, "earlier requests end at 2"):
+      self.submit(0, 3, 4)
+    # The refused requests are ignored.
+    self.assertEmpty(self.submit(0, 2, 3))
+    self.assertEqual(self.submit(1, 2, 3), {0: True, 1: True})
+
+  def test_debug_mode_ignores_request_for_a_process_group_without_its_rank(
+      self,
+  ) -> None:
+    self.enter_context(
+        mock.patch.object(
+            handshake_messages,
+            "is_torch_tpu_debug_mode",
+            autospec=True,
+            return_value=True,
+        )
+    )
+    one_collective = ProcessGroupCollectiveCount(
+        collective_count_before=0, num_collectives_in_graph=1
+    )
+    # Rank 0 is a member of the first process group, but not of the second.
+    request = CollectiveHandshakeRequest(
+        pg_collective_counts=RankCollectiveCounts({
+            ProcessGroupId([0, 1]): one_collective,
+            ProcessGroupId([1, 2]): one_collective,
+        }),
+        executable_unique_identifier="fp",
+        rank=0,
+    )
+
+    with self.assertRaisesRegex(ValueError, "not a member"):
+      self.consensus.submit(request)
+
+    self.assertEmpty(self.submit(0, 0, 1))
+    self.assertEqual(self.submit(1, 0, 1), {0: True, 1: True})
+
+
+class HandshakeConsensusProcessGroupStateTest(seed_test_utils.RepeatableTest):
+  """Unit tests for `handshake_consensus._ProcessGroupState` error handling."""
+
+  def test_claimants_have_to_make_the_same_claim(self) -> None:
+    state = _ProcessGroupState(ProcessGroupId([0, 1, 2]))
+    state.add_claimant(0, _ExpectedHandshakeClaim(0, 2, "a"))
+
+    with self.assertRaisesRegex(ValueError, "rank 1 cannot claim"):
+      state.add_claimant(1, _ExpectedHandshakeClaim(0, 2, "b"))
+    with self.assertRaisesRegex(ValueError, "rank 1 cannot claim"):
+      state.add_claimant(1, _ExpectedHandshakeClaim(0, 1, "a"))
+    self.assertCountEqual(state.claimants, [0])
 
 
 class GetValidatedHandshakePortTest(seed_test_utils.RepeatableTest):
@@ -348,7 +456,7 @@ class HandshakeServerTest(seed_test_utils.RepeatableTest):
       dict(
           testcase_name="non_integer_rank",
           payload=(
-              b'{"executable_fingerprint": "fp", "rank": 1.5,'
+              b'{"executable_unique_identifier": "fp", "rank": 1.5,'
               b' "pg_collective_counts": [[{"start": 0, "stop": 2}, 0, 2]]}'
           ),
       ),

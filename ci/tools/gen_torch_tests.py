@@ -33,6 +33,7 @@ The script exits with 0 on success, and non-zero on failure.
 
 import argparse
 from collections.abc import Sequence, Set
+import json
 import os
 import pathlib
 import re
@@ -99,15 +100,22 @@ def torch_test_target(test_module: str) -> str:
   *dirs, basename = test_module.split("/")
   name = "_".join([*dirs, basename.removeprefix("test_"), "test"])
 
-  notap = (
-      '    notap = "b/563402379",  # NOTAP_OK=torch tests\n'
-      if test_module in torch_test_module_utils.DISABLED_TEST_MODULES
-      else ""
-  )
+  notap = ""
+  if test_module in torch_test_module_utils.DISABLED_TEST_MODULES:
+    notap = '    notap = "b/563402379",\n'
+  elif reason := (
+      torch_test_module_utils.GOOGLE_INTERNAL_DISABLED_TEST_MODULES.get(
+          test_module
+      )
+  ):
+    # Disable the test in Google-internal builds but keep running it in OSS.
+    # JSON string literals are valid Starlark string literals.
+    notap = f"    notap = if_oss(None, {json.dumps(reason)}),\n"
 
   num_shards = torch_test_module_utils.TEST_MODULE_SHARDS.get(test_module)
   shard_count = f"    shard_count = {num_shards},\n" if num_shards else ""
 
+  # LINT.IfChange(torch_test_module_format)
   return (
       "torch_tpu_torch_test(\n"
       f'    name = "{name}",\n'
@@ -116,6 +124,10 @@ def torch_test_target(test_module: str) -> str:
       f'    torch_test_module = "{test_module}",\n'
       ")"
   )
+  # LINT.ThenChange(
+  #     ../../bazel/pytorch_test_repo.bzl:torch_test_module_format,
+  #     oot_impacted_targets.py:torch_test_module_format,
+  # )
 
 
 def write_to_build_file(

@@ -23,6 +23,8 @@
 #include <optional>
 #include <ostream>
 #include <string>
+#include <string_view>
+#include <utility>
 #include <vector>
 
 #include "absl/base/nullability.h"
@@ -86,13 +88,14 @@ class CompilationCache;
 // Invariant: executable_future is associated with executable_promise.
 class CacheEntry {
  public:
-  // `unbounded_dynamic_kernel` is the registered kernel whose executable the
-  // entry holds, if any.
-  explicit CacheEntry(const UnboundedDynamicKernel* absl_nullable
-                          unbounded_dynamic_kernel = nullptr)
+  // `unbounded_dynamic_execution_metadata` is set when the entry holds an
+  // unbounded dynamic kernel executable.
+  explicit CacheEntry(std::optional<UnboundedDynamicExecutionMetadata>
+                          unbounded_dynamic_execution_metadata = std::nullopt)
       : executable_promise_(std::make_shared<LoadedExecutablePromise>()),
         executable_future_(executable_promise_->get_future().share()),
-        unbounded_dynamic_kernel_(unbounded_dynamic_kernel) {}
+        unbounded_dynamic_execution_metadata_(
+            std::move(unbounded_dynamic_execution_metadata)) {}
 
   // This class is movable but not copyable.
   CacheEntry(CacheEntry&&) = default;
@@ -112,12 +115,11 @@ class CacheEntry {
 
   [[nodiscard]] CacheEntryStats& stats() const { return stats_; }
 
-  // The registered unbounded dynamic kernel whose executable the entry holds,
-  // or null. Points into the process-wide registry, which never frees or moves
-  // its kernels.
-  [[nodiscard]] const UnboundedDynamicKernel* absl_nullable
-  unbounded_dynamic_kernel() const {
-    return unbounded_dynamic_kernel_;
+  // Execution metadata for an unbounded dynamic kernel entry, or nullopt for
+  // static entries.
+  [[nodiscard]] const std::optional<UnboundedDynamicExecutionMetadata>&
+  unbounded_dynamic_execution_metadata() const {
+    return unbounded_dynamic_execution_metadata_;
   }
 
  private:
@@ -126,7 +128,8 @@ class CacheEntry {
   std::shared_ptr<LoadedExecutablePromise> executable_promise_;
   SharedLoadedExecutableWithMetadataFuture executable_future_;
   mutable CacheEntryStats stats_;
-  const UnboundedDynamicKernel* absl_nullable unbounded_dynamic_kernel_;
+  std::optional<UnboundedDynamicExecutionMetadata>
+      unbounded_dynamic_execution_metadata_;
 };
 
 struct BoundedDynamicCacheEntry {
@@ -315,15 +318,17 @@ class CompilationCache {
   // and enqueues compilations if necessary.
   //
   // A static cache miss is served by a compatible kernel from
-  // `UnboundedDynamicKernelRegistry` only if `unbounded_kernel_policy` is
-  // `kAllow` and TORCH_TPU_INTERNAL_USE_UNBOUNDED_DYNAMIC_KERNELS enables the
+  // `LegacyUnboundedDynamicKernelRegistry` only if
+  // `unbounded_dynamic_op_info` is populated (for an eligible single-op eager
+  // graph) and TORCH_TPU_INTERNAL_USE_UNBOUNDED_DYNAMIC_KERNELS enables the
   // kernel (by default, only kernels that are `enabled_by_default`).
   absl::StatusOr<CompiledKernel> GetOrCompile(
       const CompilationCacheKey& key, const std::vector<Shape>& input_shapes,
       const std::vector<Shape>& output_shapes,
       MlirComputationBuilder computation_builder,
       UniqueCompileOptions compile_options,
-      UnboundedKernelPolicy unbounded_kernel_policy,
+      std::optional<UnboundedDynamicOpInfo> unbounded_dynamic_op_info =
+          std::nullopt,
       bool use_dynamic_adapters = true) ABSL_LOCKS_EXCLUDED(cache_mutex_);
 
   // Zero-copy fast path overload for cache hits: reads `compile_options`
@@ -335,7 +340,8 @@ class CompilationCache {
       const std::vector<Shape>& output_shapes,
       MlirComputationBuilder computation_builder,
       const xla::CompileOptions& compile_options,
-      UnboundedKernelPolicy unbounded_kernel_policy,
+      std::optional<UnboundedDynamicOpInfo> unbounded_dynamic_op_info =
+          std::nullopt,
       bool use_dynamic_adapters = true) ABSL_LOCKS_EXCLUDED(cache_mutex_);
 
   // Schedules compilation of the given module associated to the key.
@@ -361,6 +367,38 @@ class CompilationCache {
 
  private:
   friend class CompilationCacheTestHelper;
+
+  // Returns the raw serialized executable bytes stored in tier-3 for a key,
+  // matching `ReadFromTier3Cache` and `LoadSerializedExecutable`.
+  using Tier3Reader = absl::AnyInvocable<absl::StatusOr<std::string>(
+      const CompilationCacheKey&) const>;
+  using Tier3ReadDoneCallback = absl::AnyInvocable<void() const>;
+
+  struct LocalCompileResult {
+    absl::StatusOr<SharedLoadedExecutableWithMetadata> executable;
+    absl::Duration duration;
+  };
+
+  struct Tier3OrCompileResult {
+    absl::StatusOr<SharedLoadedExecutableWithMetadata> executable;
+    CacheEntryStats stats;
+    // Raw serialized bytes from tier-3 when tier-3 won, used to backfill tier-2
+    // without re-serializing `executable`; unset when local compilation won.
+    std::optional<std::string> raw_tier3_bytes;
+    // True when local compilation won and the tier-3 read finished with a miss
+    // or load error, avoiding writes to a stalled tier-3 mount.
+    bool should_write_tier3 = false;
+  };
+
+  // Mutex-protected rendezvous state shared across the coordinator thread, the
+  // in-flight tier-3 read task, and (after a timeout) the backup compile task.
+  class Tier3ReadState;
+
+  // Typical tier-3 reads take milliseconds to a few seconds while local XLA
+  // compiles take seconds to minutes; 15s absorbs normal remote storage jitter
+  // and starts backup compilation only on rare stalled reads.
+  static constexpr absl::Duration kDefaultTier3ReadGraceTimeout =
+      absl::Seconds(15);
 
   // Protects the creation and lifecycle of the CompilationCache singleton
   // object itself. This is distinct from cache_mutex_ (a non-static member of
@@ -398,12 +436,13 @@ class CompilationCache {
     std::optional<ShapeDynamismMetadata> shape_dynamism_metadata;
     bool needs_compilation = false;
     bool dump_on_cache_miss = false;
-    // Set when the entry belongs to a registered unbounded dynamic kernel; if
-    // `needs_compilation` is true, the kernel is built instead of the traced
-    // computation. Points into the process-wide registry, which never
-    // frees or moves its kernels.
-    const UnboundedDynamicKernel* absl_nullable unbounded_dynamic_kernel =
-        nullptr;
+    bool is_unbounded_dynamic = false;
+    // Set only on an unbounded dynamic tier-1 cache miss (`needs_compilation`
+    // is true); passed to `EnqueueCompilation` instead of building the traced
+    // computation.
+    std::optional<CompilationCacheKey> unbounded_dynamic_key;
+    LegacyUnboundedDynamicKernel::BuildFn
+        absl_nullable unbounded_dynamic_builder = nullptr;
   };
 
   // Returns a pointer to the tier-1 cache entry for `key` in the cache selected
@@ -428,25 +467,31 @@ class CompilationCache {
   std::optional<BoundedDynamicCache::iterator> GetBoundedDynamicCacheEntries(
       ExtentlessKey extentless_key) ABSL_EXCLUSIVE_LOCKS_REQUIRED(cache_mutex_);
 
-  // Looks `key` up against the unbounded dynamic kernel registry. If the first
-  // registered kernel under the key's extentless key that accepts
-  // `input_shapes` / `output_shapes` has a tier-1 entry that is in flight or
-  // succeeded, returns a lookup for it. Otherwise, if
-  // `unbounded_dynamic_kernel_mode_` enables the kernel, returns a newly
-  // created pending entry (with `unbounded_dynamic_kernel` set so the kernel is
-  // built instead of the traced computation). Returns nullopt in every other
-  // case, in which the caller falls back to the other tiers.
+  // Looks `key` up against the unbounded dynamic kernel registry. Returns
+  // nullopt without querying the registry if any shape in `input_shapes` or
+  // `output_shapes` is bounded-dynamic (`on_device_shape_is_dynamic()` or
+  // non-empty `dynamic_dimensions()`), since unbounded dynamic kernels read
+  // physical `on_device_shape()` dimensions and allocate static donated
+  // outputs. Otherwise, if the first registered kernel under the key's
+  // extentless key that accepts `input_shapes` / `output_shapes` has a tier-1
+  // entry that is in flight or succeeded, returns a lookup for it. Otherwise,
+  // if `unbounded_dynamic_kernel_mode_` enables the kernel, returns a newly
+  // created pending entry (with `unbounded_dynamic_key` and
+  // `unbounded_dynamic_builder` set so the kernel is built instead of the
+  // traced computation). Returns nullopt in every other case, in which the
+  // caller falls back to the other tiers.
   std::optional<CacheLookupInternal> GetOrCreateUnboundedDynamicCacheEntry(
       const CompilationCacheKey& key, absl::Span<const Shape> input_shapes,
       absl::Span<const Shape> output_shapes)
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(cache_mutex_);
 
   // Creates a pending entry for `key` in the static tier-1 cache, or, if
-  // `unbounded_dynamic_kernel` is set, in the unbounded dynamic one for that
-  // kernel's executable. Crashes if the key is already present in that cache.
-  CacheLookupInternal AddCacheEntry(const CompilationCacheKey& key,
-                                    const UnboundedDynamicKernel* absl_nullable
-                                        unbounded_dynamic_kernel = nullptr)
+  // `unbounded_dynamic_execution_metadata` is set, in the unbounded dynamic
+  // tier-1 cache. Crashes if the key is already present in that cache.
+  CacheLookupInternal AddCacheEntry(
+      const CompilationCacheKey& key,
+      std::optional<UnboundedDynamicExecutionMetadata>
+          unbounded_dynamic_execution_metadata = std::nullopt)
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(cache_mutex_);
 
   // Creates a new bounded dynamic cache entry for the given key and input
@@ -479,8 +524,9 @@ class CompilationCache {
   //  - output_shapes: The output shapes to the computation, in the order given
   // by a Traversal. This is used to create metadata for bounded dynamic cache
   // entries.
-  //  - unbounded_kernel_policy: Whether a static cache miss may be served by a
-  // compatible kernel from `UnboundedDynamicKernelRegistry`.
+  //  - unbounded_dynamic_op_info: Single-op metadata when a static cache miss
+  //    may be served by a compatible kernel from
+  //    `LegacyUnboundedDynamicKernelRegistry`.
   //  - skip_dynamic_lookup_and_compilation: If true, only do lookups in the
   // static cache, and create a new static cache entry if needed.
   //
@@ -489,7 +535,7 @@ class CompilationCache {
   absl::StatusOr<CacheLookupInternal> GetOrCreateCacheEntry(
       const CompilationCacheKey& key, const std::vector<Shape>& input_shapes,
       const std::vector<Shape>& output_shapes,
-      UnboundedKernelPolicy unbounded_kernel_policy,
+      std::optional<UnboundedDynamicOpInfo> unbounded_dynamic_op_info,
       bool skip_dynamic_lookup_and_compilation = false)
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(cache_mutex_);
 
@@ -508,8 +554,8 @@ class CompilationCache {
       MlirComputationBuilder computation_builder,
       const xla::CompileOptions& compile_options,
       absl_nullable std::unique_ptr<xla::CompileOptions> owned_compile_options,
-      UnboundedKernelPolicy unbounded_kernel_policy, bool use_dynamic_adapters)
-      ABSL_LOCKS_EXCLUDED(cache_mutex_);
+      std::optional<UnboundedDynamicOpInfo> unbounded_dynamic_op_info,
+      bool use_dynamic_adapters) ABSL_LOCKS_EXCLUDED(cache_mutex_);
 
   // Creates a padding kernel for the dynamic kernel adapter based on the shape
   // dynamism metadata and resolved dynamic shapes.
@@ -542,22 +588,6 @@ class CompilationCache {
       absl::StatusOr<SharedLoadedExecutableWithMetadata> executable,
       CacheEntryStats stats) ABSL_LOCKS_EXCLUDED(cache_mutex_);
 
-  // Compiles the graph and stores the executable in the tier-1 cache selected
-  // by `kind`.
-  //
-  // Precondition:
-  //  - `key` is already in the cache selected by `kind`.
-  //  - `cache_mutex_` is not held.
-  // After the compilation is done successfully, the cache entry for `key` will
-  // be updated with the compiled executable.
-  //
-  // This function is used by `GetFromTier2OrCompile()` to compile the graph
-  // after a failed tier-2 cache lookup.
-  void Compile(const CompilationCacheKey& key, CacheEntryKind kind,
-               LoadedExecutableBuilder executable_builder,
-               UniqueCompileOptions compile_options)
-      ABSL_LOCKS_EXCLUDED(cache_mutex_);
-
   // Returns true if the cache is enabled and the tier-2 cache is configured.
   [[nodiscard]] bool ShouldUseTier2Cache() const
       ABSL_LOCKS_EXCLUDED(cache_mutex_);
@@ -576,6 +606,46 @@ class CompilationCache {
                              CacheEntryKind kind,
                              LoadedExecutableBuilder executable_builder,
                              UniqueCompileOptions compile_options)
+      ABSL_LOCKS_EXCLUDED(cache_mutex_);
+
+  // Returns the lazily created backup compilation pool, creating it on first
+  // tier-3 read timeout.
+  [[nodiscard]] ThreadPool* absl_nonnull GetOrCreateBackupCompilationPool()
+      ABSL_LOCKS_EXCLUDED(cache_mutex_);
+
+  // Handles a tier-3 read that completed within the grace timeout.
+  [[nodiscard]] Tier3OrCompileResult HandleFastTier3ReadResult(
+      const CompilationCacheKey& key, absl::StatusOr<std::string> read_result,
+      LoadedExecutableBuilder executable_builder,
+      UniqueCompileOptions compile_options,
+      const std::optional<xla::PjRtDeviceDimensions>& subslice_origin)
+      ABSL_LOCKS_EXCLUDED(cache_mutex_);
+
+  // After a tier-3 read timeout, races a backup local compilation against the
+  // in-flight tier-3 read sharing rendezvous `state` and returns the winner.
+  [[nodiscard]] Tier3OrCompileResult RunBackupCompileRace(
+      const CompilationCacheKey& key, absl::Duration grace_timeout,
+      absl_nonnull std::shared_ptr<Tier3ReadState> state,
+      LoadedExecutableBuilder executable_builder,
+      UniqueCompileOptions compile_options) ABSL_LOCKS_EXCLUDED(cache_mutex_);
+
+  // Resolves a tier-2 miss using a read-first tier-3 lookup bounded by
+  // `kDefaultTier3ReadGraceTimeout`, falling back to a local compile on miss,
+  // corrupt entry, or timeout.
+  [[nodiscard]] Tier3OrCompileResult ResolveFromTier3OrCompile(
+      const CompilationCacheKey& key,
+      LoadedExecutableBuilder executable_builder,
+      UniqueCompileOptions compile_options,
+      const std::optional<xla::PjRtDeviceDimensions>& subslice_origin)
+      ABSL_LOCKS_EXCLUDED(cache_mutex_);
+
+  // Writes the executable (or raw tier-3 bytes when present) to tier-2,
+  // releases `lock`, and records tier-2 write stats on the tier-1 entry.
+  void WriteTier2CacheAndUpdateStats(
+      const CompilationCacheKey& key, CacheEntryKind kind,
+      std::optional<std::string_view> raw_bytes,
+      const SharedLoadedExecutableWithMetadata& executable,
+      Tier2CacheEntryLock& lock, absl::Duration pre_compile_duration)
       ABSL_LOCKS_EXCLUDED(cache_mutex_);
 
   // Tries to get the compilation result from the tier-3 cache; if not found,
@@ -600,15 +670,48 @@ class CompilationCache {
       Tier2CacheEntryLock& lock, absl::Time request_start)
       ABSL_LOCKS_EXCLUDED(cache_mutex_);
 
+  // Compiles `executable_builder` on the local PjRt client and measures compile
+  // duration without publishing the result to the tier-1 cache.
+  [[nodiscard]] LocalCompileResult CompileLocal(
+      LoadedExecutableBuilder executable_builder,
+      UniqueCompileOptions compile_options) ABSL_LOCKS_EXCLUDED(cache_mutex_);
+
+  // Compiles the graph and stores the executable in the tier-1 cache selected
+  // by `kind`.
+  //
+  // Precondition:
+  //  - `key` is already in the cache selected by `kind`.
+  //  - `cache_mutex_` is not held.
+  // After the compilation is done successfully, the cache entry for `key` will
+  // be updated with the compiled executable.
+  //
+  // This function is used by `GetFromTier2OrCompile()` to compile the graph
+  // after a failed tier-2 cache lookup.
+  void Compile(const CompilationCacheKey& key, CacheEntryKind kind,
+               LoadedExecutableBuilder executable_builder,
+               UniqueCompileOptions compile_options)
+      ABSL_LOCKS_EXCLUDED(cache_mutex_);
+
   // Main mutex for protecting cache statistics and cache-only mode.
   mutable absl::Mutex cache_mutex_;
 
   // Thread pool for running compilations concurrently.
   std::unique_ptr<ThreadPool> compilation_pool_;
 
-  // Lower-priority thread pool for running backup compilations.
-  // Set only when tier-3 cache is enabled and local backup task is enabled.
-  std::unique_ptr<ThreadPool> backup_compilation_pool_;
+  // Worker count of `compilation_pool_`, cached so lazy backup-pool creation
+  // does not dereference `compilation_pool_` while `~CompilationCache()` resets
+  // it.
+  int num_compilation_threads_ ABSL_GUARDED_BY(cache_mutex_) = 0;
+
+  // Thread pool for running tier-3 cache reads so slow remote reads can be
+  // bounded by `kDefaultTier3ReadGraceTimeout` without blocking compilation.
+  absl_nullable std::unique_ptr<ThreadPool> tier3_read_pool_;
+
+  // Lower-priority thread pool for running backup compilations when a tier-3
+  // cache read exceeds `kDefaultTier3ReadGraceTimeout`. Created lazily on the
+  // first timeout.
+  absl_nullable std::unique_ptr<ThreadPool> backup_compilation_pool_
+      ABSL_GUARDED_BY(cache_mutex_);
 
   // The cache of successfully compiled and in flight executables.
   absl::flat_hash_map<CompilationCacheKey, CacheEntry,
@@ -638,13 +741,27 @@ class CompilationCache {
   // If true, the cache will dump the input StableHLO module for any cache
   // misses.
   bool dump_on_cache_miss_ ABSL_GUARDED_BY(cache_mutex_) = false;
-  // Which kernels of the `UnboundedDynamicKernelRegistry` a cache miss may load
-  // instead of compiling the traced computation, provided the request's
-  // `UnboundedKernelPolicy` is `kAllow`. Initialized from
+  // Which kernels of the `LegacyUnboundedDynamicKernelRegistry` a cache miss
+  // may load instead of compiling the traced computation, provided
+  // `unbounded_dynamic_op_info` is populated. Initialized from
   // TORCH_TPU_INTERNAL_USE_UNBOUNDED_DYNAMIC_KERNELS when the cache is created,
   // which crashes if the value is invalid; `kDefault` when unset.
   UnboundedDynamicKernelMode unbounded_dynamic_kernel_mode_
       ABSL_GUARDED_BY(cache_mutex_) = UnboundedDynamicKernelMode::kDefault;
+
+  // Override for `kDefaultTier3ReadGraceTimeout`, used only in tests so
+  // timeout tests do not wait 15s each.
+  absl::Duration tier3_read_grace_timeout_for_testing_
+      ABSL_GUARDED_BY(cache_mutex_) = kDefaultTier3ReadGraceTimeout;
+
+  // Optional override for `ReadFromTier3Cache`, used only in tests.
+  absl_nullable std::shared_ptr<const Tier3Reader> tier3_reader_for_testing_
+      ABSL_GUARDED_BY(cache_mutex_);
+
+  // Optional callback invoked after `Tier3ReadState::RunRead` finishes updating
+  // `Tier3ReadState`, used only in tests.
+  absl_nullable std::shared_ptr<const Tier3ReadDoneCallback>
+      tier3_read_done_for_testing_ ABSL_GUARDED_BY(cache_mutex_);
 
   // The current initialization options.
   CompilationCacheInitializationOptions options_ ABSL_GUARDED_BY(cache_mutex_);

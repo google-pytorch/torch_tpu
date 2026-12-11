@@ -27,6 +27,7 @@
 #include <variant>
 #include <vector>
 
+#include "absl/base/optimization.h"
 #include "absl/log/absl_check.h"
 #include "absl/log/absl_log.h"
 #include "absl/status/status.h"
@@ -46,6 +47,7 @@
 #include "csrc/eager/device_buffer.h"
 #include "csrc/eager/eager_mode.h"
 #include "csrc/eager/events_queue.h"
+#include "csrc/eager/graph_capture_state.h"
 #include "csrc/eager/materialize.h"
 #include "csrc/eager/split_traversal.h"
 #include "csrc/eager/structured_log_buffer.h"
@@ -69,18 +71,19 @@ namespace torch_tpu {
 namespace {
 
 // Upcasts inputs to computation_dtype if specified.
-std::vector<mlir::MlirOp> CastInputs(
+absl::StatusOr<std::vector<mlir::MlirOp>> CastInputs(
     mlir::MlirBuilder& builder, absl::Span<mlir::MlirOp> inputs,
-    std::optional<mlir::ElementType> computation_dtype) {
+    const std::optional<mlir::ElementType> computation_dtype) {
   std::vector<mlir::MlirOp> casted_inputs;
   casted_inputs.reserve(inputs.size());
   if (computation_dtype) {
-    mlir::Type computation_type =
+    const mlir::Type computation_type =
         mlir::getElementType(builder.getContext(), *computation_dtype);
-    for (auto input : inputs) {
+    for (mlir::MlirOp input : inputs) {
       const mlir::RankedTensorType input_type = GetTensorTypeOrDie(input);
       if (input_type.getElementType() != computation_type) {
-        input = mlir::stablehlo::ConvertElementType(input, *computation_dtype);
+        TT_ASSIGN_OR_RETURN(
+            input, ComplexSafeConvertElementType(input, *computation_dtype));
       }
       casted_inputs.push_back(input);
     }
@@ -91,9 +94,9 @@ std::vector<mlir::MlirOp> CastInputs(
 }
 
 // Downcasts outputs to their expected dtypes.
-DynamicMlirOpResults CastOutputs(
+absl::StatusOr<DynamicMlirOpResults> CastOutputs(
     mlir::MlirBuilder& builder, const DynamicMlirOpResults& results,
-    absl::Span<const mlir::ElementType> expected_out_dtypes) {
+    const absl::Span<const mlir::ElementType> expected_out_dtypes) {
   DynamicMlirOpResults casted_results;
   casted_results.reserve(results.size());
   for (size_t i = 0; i < results.size(); ++i) {
@@ -102,7 +105,8 @@ DynamicMlirOpResults CastOutputs(
     const mlir::Type expected_type =
         mlir::getElementType(builder.getContext(), expected_out_dtypes[i]);
     if (res_type.getElementType() != expected_type) {
-      res = mlir::stablehlo::ConvertElementType(res, expected_out_dtypes[i]);
+      TT_ASSIGN_OR_RETURN(
+          res, ComplexSafeConvertElementType(res, expected_out_dtypes[i]));
     }
     casted_results.push_back(res);
   }
@@ -124,8 +128,8 @@ void ApplyComputationDtype(internal::DeferredOpParams& params) {
                           mlir::MlirBuilder& builder,
                           absl::Span<mlir::MlirOp> inputs)
       -> absl::StatusOr<DynamicMlirOpResults> {
-    std::vector<mlir::MlirOp> casted_inputs =
-        CastInputs(builder, inputs, computation_dtype);
+    TT_ASSIGN_OR_RETURN(std::vector<mlir::MlirOp> casted_inputs,
+                        CastInputs(builder, inputs, computation_dtype));
 
     // 2. Run the original op builder.
     TT_ASSIGN_OR_RETURN(DynamicMlirOpResults results,
@@ -241,6 +245,32 @@ absl::Status DeferAndFuseDispatch(absl::Span<const DeviceBufferRef> results,
   return absl::OkStatus();
 }
 
+// Creates the deferred op of `params` for the active graph capture on
+// `capture_stream`, and records it on the capture stream without running it,
+// whatever the eager mode: only the replays of the graph run it.
+absl::StatusOr<std::vector<DeviceBufferRef>> CreateCapturedDeferredOp(
+    internal::DeferredOpParams&& params, DeviceStreamId capture_stream) {
+  // TODO(cbasile): Support multi-stream graph capture. Currently, graph
+  // captures do not trace through side streams, so recording a deferred op on
+  // a non-captured stream would cause it to be lost.
+  TT_RETURN_IF_ERROR(
+      ValidateGraphCaptureStream(capture_stream, GetCurrentDeviceStreamId()));
+  // Every replay reads the buffers that the tensors read during capture hold
+  // at replay time, which other tensors can share, so the graph must not
+  // donate them. Without donation, XLA writes the outputs to new buffers.
+  params.donated_indices.clear();
+  TT_ASSIGN_OR_RETURN(
+      std::vector<DeviceBufferRef> results,
+      DeviceBufferList::CreateDeferred(
+          params.op_name, std::move(params.op_builder),
+          std::move(params.inputs), std::move(params.op_param_cache_keys),
+          std::move(params.output_shapes), params.split_mode,
+          std::move(params.donated_indices),
+          std::move(params.device_assignment)));
+  RecordDeferredOpCreated(results[0].device_buffer_list());
+  return results;
+}
+
 }  // namespace
 
 namespace internal {
@@ -248,6 +278,17 @@ namespace internal {
 absl::StatusOr<std::vector<DeviceBufferRef>> CreateDeferredDeviceBufferList(
     DeferredOpParams&& params) {
   ApplyComputationDtype(params);
+
+  const EagerMode eager_mode = GetEagerMode();
+  // An explicit FX trace, such as the tracing of a higher-order op like `scan`
+  // during capture, records nothing on device.
+  if (eager_mode != EagerMode::kInternalCompileFxGraph) {
+    if (const std::optional<DeviceStreamId> capture_stream =
+            GetActiveGraphCaptureStream();
+        ABSL_PREDICT_FALSE(capture_stream.has_value())) {
+      return CreateCapturedDeferredOp(std::move(params), *capture_stream);
+    }
+  }
 
   TT_ASSIGN_OR_RETURN(
       std::vector<DeviceBufferRef> results,
@@ -258,7 +299,6 @@ absl::StatusOr<std::vector<DeviceBufferRef>> CreateDeferredDeviceBufferList(
           std::move(params.donated_indices),
           std::move(params.device_assignment)));
 
-  const EagerMode eager_mode = GetEagerMode();
   switch (eager_mode) {
     case EagerMode::kDeferNever:
     case EagerMode::kDeferNeverAndLaunchBlocking:
@@ -282,6 +322,10 @@ absl::StatusOr<std::vector<DeviceBufferRef>> CreateDeferredDeviceBufferList(
 }
 
 absl::Status RunPostponedMaterialization() {
+  // The ops recorded while capturing a graph run only when the graph replays.
+  if (IsGraphCaptureActive()) {
+    return absl::OkStatus();
+  }
   const EagerMode eager_mode = GetEagerMode();
   switch (eager_mode) {
     case EagerMode::kDeferNever:
@@ -349,7 +393,9 @@ absl::StatusOr<DeviceBufferRef> CreateConstantDeviceBufferRefImpl(
                         mlir::MlirBuilder& builder,
                         absl::Span<mlir::MlirOp> inputs)
       -> absl::StatusOr<DynamicMlirOpResults> {
-    TT_RET_CHECK(inputs.empty(), error::kInvalidArgument)
+    TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=internal op_builder invariant; inputs
+                   // is always empty
+        inputs.empty(), error::kInvalidArgument)
         << "unexpected input to constant op";
 
     auto ranked_tensor_type =
@@ -398,7 +444,9 @@ absl::StatusOr<DeviceBufferRef> CreateConstantDeviceBufferRefImpl(
 
   TT_ASSIGN_OR_RETURN(auto results, internal::CreateDeferredDeviceBufferList(
                                         std::move(params)));
-  TT_RET_CHECK(results.size() == 1, error::kInternal)
+  TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=internal invariant; output_shapes
+                 // always has size 1
+      results.size() == 1, error::kInternal)
       << "CreateConstantDeviceBufferRef should return exactly one output";
   return std::move(results[0]);
 }
@@ -421,7 +469,9 @@ absl::StatusOr<DeviceBufferRef> CreateEmptyDeviceBufferRef(
                      element_type](mlir::MlirBuilder& builder,
                                    absl::Span<mlir::MlirOp> inputs)
       -> absl::StatusOr<DynamicMlirOpResults> {
-    TT_RET_CHECK(inputs.empty(), error::kInvalidArgument)
+    TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=internal op_builder invariant; inputs
+                   // is always empty
+        inputs.empty(), error::kInvalidArgument)
         << "CreateEmptyDeviceBufferRef should not be called with any inputs";
     return DynamicMlirOpResults{
         BuildFillUninitialized(builder, element_type, dimensions)};
@@ -450,7 +500,9 @@ absl::StatusOr<DeviceBufferRef> CreateZeroSizeDeviceBufferRef(
       break;
     }
   }
-  TT_RET_CHECK(is_zero_sized, error::kInvalidArgument)
+  TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=callers check for zero-sized dimensions
+                 // first
+      is_zero_sized, error::kInvalidArgument)
       << "CreateZeroSizeDeviceBufferRef requires a zero-sized tensor, but got: "
       << ToString(dimensions);
   return CreateConstantDeviceBufferRefImpl({}, std::move(dimensions),
@@ -464,8 +516,9 @@ absl::StatusOr<int64_t> RequiredStorageBytes(
     absl::Span<const int64_t> view_dimensions,
     absl::Span<const int64_t> view_strides, mlir::ElementType view_element_type,
     int64_t view_storage_offset) {
-  TT_RET_CHECK(view_dimensions.size() == view_strides.size(),
-               error::kInvalidArgument)
+  TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=at::Tensor sizes and strides always
+                 // have equal length
+      view_dimensions.size() == view_strides.size(), error::kInvalidArgument)
       << "view dimensions and strides must have the same size.";
   // The number of storage elements required is
   //  storage_offset + 1 + maximum element index.
@@ -552,7 +605,9 @@ AsStridedInverseBuilderResult MakeAsStridedInverseBuilder(
                           mlir::MlirBuilder& builder,
                           absl::Span<mlir::MlirOp> inputs)
         -> absl::StatusOr<DynamicMlirOpResults> {
-      TT_RET_CHECK(inputs.size() == 1, error::kInternal)
+      TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=internal op_builder invariant;
+                     // inputs always has size 1
+          inputs.size() == 1, error::kInternal)
           << "expected 1 input, got " << inputs.size();
       mlir::MlirOp sliced_input =
           SliceOperandIfNeeded(inputs[0], view_dimensions);
@@ -576,7 +631,9 @@ AsStridedInverseBuilderResult MakeAsStridedInverseBuilder(
                         mlir::MlirBuilder& builder,
                         absl::Span<mlir::MlirOp> inputs)
       -> absl::StatusOr<DynamicMlirOpResults> {
-    TT_RET_CHECK(inputs.size() == 2, error::kInternal)
+    TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=internal op_builder invariant; inputs
+                   // always has size 2
+        inputs.size() == 2, error::kInternal)
         << "expected 2 inputs, got " << inputs.size();
     mlir::MlirOp sliced_input =
         SliceOperandIfNeeded(inputs[1], view_dimensions);
@@ -602,8 +659,9 @@ absl::StatusOr<DeviceBufferRef> CreateViewDeviceBufferRef(
   absl::Span<const int64_t> view_strides = tpu_layout.strides;
   int64_t view_storage_offset = tpu_layout.storage_offset;
   mlir::ElementType view_element_type = tpu_layout.element_type;
-  TT_RET_CHECK(view_dimensions.size() == view_strides.size(),
-               error::kInvalidArgument)
+  TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=at::Tensor sizes and strides always
+                 // have equal length
+      view_dimensions.size() == view_strides.size(), error::kInvalidArgument)
       << "view dimensions and strides must have the same size.";
   // If the view is zero-sized, then we don't need a view decomposition; a view
   // of nothing is valid.
@@ -622,10 +680,7 @@ absl::StatusOr<DeviceBufferRef> CreateViewDeviceBufferRef(
       RequiredStorageBytes(view_dimensions, view_strides, view_element_type,
                            view_storage_offset));
   const int64_t actual_bytes =
-      (base_buffer_ref.num_elements() *
-           TorchEquivalentBitwidth(base_buffer_ref.element_type()) +
-       7) /
-      8;
+      static_cast<int64_t>(PhysicalByteSize(base_buffer_ref));
 
   TT_RET_CHECK(required_bytes <= actual_bytes, error::kPythonIndexError)
       << "cannot read " << required_bytes << " bytes ("
@@ -667,7 +722,9 @@ absl::StatusOr<DeviceBufferRef> CreateViewDeviceBufferRef(
                         mlir::MlirBuilder& builder,
                         absl::Span<mlir::MlirOp> inputs)
       -> absl::StatusOr<DynamicMlirOpResults> {
-    TT_RET_CHECK(inputs.size() == 1, error::kInternal)
+    TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=internal op_builder invariant; inputs
+                   // always has size 1
+        inputs.size() == 1, error::kInternal)
         << "expected 1 input, got " << inputs.size();
     TT_ASSIGN_OR_RETURN(auto output,
                         ViewSequenceShlo(inputs[0], view_sequence));
@@ -710,8 +767,9 @@ absl::StatusOr<DeviceBufferRef> CreateInverseViewDeviceBufferRef(
   absl::Span<const int64_t> view_strides = tpu_layout.strides;
   int64_t view_storage_offset = tpu_layout.storage_offset;
   mlir::ElementType view_element_type = tpu_layout.element_type;
-  TT_RET_CHECK(view_dimensions.size() == view_strides.size(),
-               error::kInvalidArgument)
+  TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=at::Tensor sizes and strides always
+                 // have equal length
+      view_dimensions.size() == view_strides.size(), error::kInvalidArgument)
       << "view dimensions and strides must have the same size.";
   TT_RET_CHECK(!IsOverlapping(view_dimensions, view_strides),
                error::kFailedPrecondition)

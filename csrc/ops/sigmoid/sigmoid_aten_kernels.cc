@@ -40,6 +40,7 @@
 #include "stablehlo/integrations/cpp/builder/AttrTypeBuilderUtil.h"
 #include "stablehlo/integrations/cpp/builder/MlirBuilder.h"
 #include "stablehlo/integrations/cpp/builder/StablehloBuilder.h"
+#include "torch/headeronly/core/ScalarType.h"
 
 namespace torch_tpu {
 
@@ -68,61 +69,73 @@ absl::StatusOr<mlir::MlirOp> BuildSigmoidBackwardShlo(mlir::MlirOp grad_output,
   return CastIfNeeded(result, orig_dtype);
 }
 
-absl::Status LogSigmoidForward(const at::Tensor& self, at::Tensor& out,
-                               at::Tensor& buffer) {
+absl::Status ValidateLogSigmoidDtype(const at::Tensor& self) {
   TT_RET_CHECK(self.is_floating_point(), error::kInvalidArgument)
       << "expected the input dtype to be floating point, got "
       << ToString(self.scalar_type());
+  return ValidateNotLowPrecisionFloat(self);
+}
+
+absl::Status ValidateLogSigmoidBackwardDtypes(const at::Tensor& grad_output,
+                                              const at::Tensor& self) {
+  TT_RETURN_IF_ERROR(ValidateLogSigmoidDtype(self));
+  TT_RET_CHECK(grad_output.scalar_type() == self.scalar_type(),
+               error::kInvalidArgument)
+      << "expected grad_output and self to have the same dtype, got "
+      << "grad_output=" << ToString(grad_output.scalar_type())
+      << " and self=" << ToString(self.scalar_type());
+  return absl::OkStatus();
+}
+
+absl::Status LogSigmoidForward(const at::Tensor& self, at::Tensor& out) {
+  TT_RETURN_IF_ERROR(ValidateLogSigmoidDtype(self));
 
   TT_RETURN_IF_ERROR(ValidateOutDtype(out, self.scalar_type(),
                                       /*allow_out_dtype_cast=*/false));
-  TT_RETURN_IF_ERROR(ValidateOutDtype(buffer, self.scalar_type(),
-                                      /*allow_out_dtype_cast=*/false));
+  TT_RETURN_IF_ERROR(ResizeTensorIfShapeDiffers(out, self.sizes()));
 
-  TT_RETURN_IF_ERROR(ResizeTensor(out, self.sizes()));
-  TT_RETURN_IF_ERROR(ResizeTensor(buffer, self.sizes()));
-
-  auto op_builder =
-      [](mlir::MlirOp self_op) -> absl::StatusOr<MlirOpResults<2>> {
-    TT_ASSIGN_OR_RETURN(self_op,
-                        ConvertIfInteger(self_op, mlir::ElementType::F32));
+  auto op_builder = [](mlir::MlirOp self_op) -> absl::StatusOr<mlir::MlirOp> {
+    const mlir::ElementType orig_dtype = GetElementTypeOrDie(self_op);
+    TT_ASSIGN_OR_RETURN(const mlir::ElementType compute_dtype,
+                        InferComputationDtype(orig_dtype));
+    TT_ASSIGN_OR_RETURN(self_op, CastIfNeeded(self_op, compute_dtype));
 
     // Stable formula for log_sigmoid:
     // log_sigmoid(x) = -softplus(-x) = -(max(-x, 0) + log1p(exp(-|x|)))
-    auto neg_self_op = mlir::stablehlo::Neg(self_op);
-    auto zero = MakeConstantLike(self_op, 0.0);
-    auto max_val = mlir::stablehlo::Max(neg_self_op, zero);
+    mlir::MlirOp neg_self_op = mlir::stablehlo::Neg(self_op);
+    mlir::MlirOp zero = MakeConstantLike(self_op, 0.0);
+    mlir::MlirOp max_val = mlir::stablehlo::Max(neg_self_op, zero);
 
-    auto is_nan = mlir::stablehlo::Compare(
+    mlir::MlirOp is_nan = mlir::stablehlo::Compare(
         neg_self_op, neg_self_op, mlir::stablehlo::ComparisonDirection::NE);
 
-    auto abs_val = mlir::stablehlo::Abs(self_op);
-    auto neg_abs = mlir::stablehlo::Neg(abs_val);
-    auto exp_val = mlir::stablehlo::Exp(neg_abs);
+    mlir::MlirOp abs_val = mlir::stablehlo::Abs(self_op);
+    mlir::MlirOp neg_abs = mlir::stablehlo::Neg(abs_val);
+    mlir::MlirOp exp_val = mlir::stablehlo::Exp(neg_abs);
 
     mlir::MlirOp log1p_val;
-    if (GetElementTypeOrDie(self_op) == mlir::ElementType::F32) {
+    if (compute_dtype == mlir::ElementType::F32) {
       // Evaluate log1p(z) = 2 * artanh(s)
       // = s * (2 + 2/3*s^2 + 2/5*s^4 + ... + 2/13*s^12)
       // via Horner's scheme, where z = exp(-|x|) in [0, 1] and
       // s = z / (2 + z) in [0, 1/3].
-      auto two = MakeConstantLike(self_op, 2.0);
-      auto c1 = MakeConstantLike(self_op, 2.0 / 3.0);
-      auto c2 = MakeConstantLike(self_op, 2.0 / 5.0);
-      auto c3 = MakeConstantLike(self_op, 2.0 / 7.0);
-      auto c4 = MakeConstantLike(self_op, 2.0 / 9.0);
-      auto c5 = MakeConstantLike(self_op, 2.0 / 11.0);
-      auto c6 = MakeConstantLike(self_op, 2.0 / 13.0);
+      mlir::MlirOp two = MakeConstantLike(self_op, 2.0);
+      mlir::MlirOp c1 = MakeConstantLike(self_op, 2.0 / 3.0);
+      mlir::MlirOp c2 = MakeConstantLike(self_op, 2.0 / 5.0);
+      mlir::MlirOp c3 = MakeConstantLike(self_op, 2.0 / 7.0);
+      mlir::MlirOp c4 = MakeConstantLike(self_op, 2.0 / 9.0);
+      mlir::MlirOp c5 = MakeConstantLike(self_op, 2.0 / 11.0);
+      mlir::MlirOp c6 = MakeConstantLike(self_op, 2.0 / 13.0);
 
-      auto two_plus_z = mlir::stablehlo::Add(two, exp_val);
-      auto s = mlir::stablehlo::Div(exp_val, two_plus_z);
-      auto s2 = mlir::stablehlo::Mul(s, s);
+      mlir::MlirOp two_plus_z = mlir::stablehlo::Add(two, exp_val);
+      mlir::MlirOp s = mlir::stablehlo::Div(exp_val, two_plus_z);
+      mlir::MlirOp s2 = mlir::stablehlo::Mul(s, s);
       auto MulAdd = [](mlir::MlirOp a, mlir::MlirOp b, mlir::MlirOp c) {
-        auto mul_res = mlir::stablehlo::Mul(a, b);
+        mlir::MlirOp mul_res = mlir::stablehlo::Mul(a, b);
         return mlir::stablehlo::Add(mul_res, c);
       };
 
-      auto p = MulAdd(c6, s2, c5);
+      mlir::MlirOp p = MulAdd(c6, s2, c5);
       p = MulAdd(p, s2, c4);
       p = MulAdd(p, s2, c3);
       p = MulAdd(p, s2, c2);
@@ -133,84 +146,86 @@ absl::Status LogSigmoidForward(const at::Tensor& self, at::Tensor& out,
       log1p_val = mlir::stablehlo::Log1p(exp_val);
     }
 
-    auto sum_val = mlir::stablehlo::Add(max_val, log1p_val);
+    mlir::MlirOp sum_val = mlir::stablehlo::Add(max_val, log1p_val);
 
-    auto res = mlir::stablehlo::Select(is_nan, neg_self_op, sum_val);
-    auto output = mlir::stablehlo::Neg(res);
+    mlir::MlirOp res = mlir::stablehlo::Select(is_nan, neg_self_op, sum_val);
+    mlir::MlirOp output = mlir::stablehlo::Neg(res);
 
-    return MlirOpResults<2>{output, exp_val};
+    return CastIfNeeded(output, orig_dtype);
   };
 
-  c10::ScalarType out_scalar_type = self.scalar_type();
-  if (IsIntegral(out_scalar_type)) {
-    out_scalar_type = c10::ScalarType::Float;
-  }
-  TT_ASSIGN_OR_RETURN(mlir::ElementType dtype,
-                      ConvertTo<mlir::ElementType>(out_scalar_type));
+  TT_ASSIGN_OR_RETURN(const mlir::ElementType dtype,
+                      ConvertTo<mlir::ElementType>(self.scalar_type()));
 
-  return DispatchOpOut<1, 2>(
-      std::move(op_builder), self, {out, buffer},
-      {.out_dtypes = {dtype, dtype},
-       .out_dims_list = {self.sizes(), self.sizes()},
-       .op_param_cache_keys = OpParamCacheKeys::Empty()});
+  return DispatchOpOut<1>(std::move(op_builder), self, out,
+                          {.out_dtype = dtype,
+                           .out_dims = self.sizes(),
+                           .op_param_cache_keys = OpParamCacheKeys::Empty()});
 }
 
 absl::Status LogSigmoidBackward(const at::Tensor& grad_output,
                                 const at::Tensor& self,
-                                const at::Tensor& buffer,
                                 at::Tensor& grad_input) {
-  TT_RET_CHECK(self.is_floating_point(), error::kInvalidArgument)
-      << "expected the input dtype to be floating point, got "
-      << ToString(self.scalar_type());
+  TT_RETURN_IF_ERROR(ValidateLogSigmoidBackwardDtypes(grad_output, self));
+  TT_RETURN_IF_ERROR(ValidateOutDtype(grad_input, self.scalar_type(),
+                                      /*allow_out_dtype_cast=*/false));
 
-  auto op_builder = [](FixedSizeSpan<mlir::MlirOp, 3> inputs)
+  auto op_builder = [](FixedSizeSpan<mlir::MlirOp, 2> inputs)
       -> absl::StatusOr<mlir::MlirOp> {
-    auto& [grad_output_op, self_op, buffer_op] = inputs;
+    auto& [grad_output_op, self_op] = inputs;
 
-    mlir::MlirOp float_self_op = self_op;
-    TT_ASSIGN_OR_RETURN(
-        float_self_op, ConvertIfInteger(float_self_op, mlir::ElementType::F32));
+    const mlir::ElementType orig_dtype = GetElementTypeOrDie(self_op);
+    TT_ASSIGN_OR_RETURN(const mlir::ElementType compute_dtype,
+                        InferComputationDtype(orig_dtype));
+    TT_ASSIGN_OR_RETURN(grad_output_op,
+                        CastIfNeeded(grad_output_op, compute_dtype));
+    TT_ASSIGN_OR_RETURN(self_op, CastIfNeeded(self_op, compute_dtype));
 
-    auto zero = MakeConstantLike(float_self_op, 0.0);
-    auto one = MakeConstantLike(float_self_op, 1.0);
-    auto neg_one = MakeConstantLike(float_self_op, -1.0);
+    mlir::MlirOp zero = MakeConstantLike(self_op, 0.0);
+    mlir::MlirOp one = MakeConstantLike(self_op, 1.0);
+    mlir::MlirOp neg_one = MakeConstantLike(self_op, -1.0);
 
-    auto self_lt_zero = mlir::stablehlo::Compare(
-        float_self_op, zero, mlir::stablehlo::ComparisonDirection::LT);
+    mlir::MlirOp self_lt_zero = mlir::stablehlo::Compare(
+        self_op, zero, mlir::stablehlo::ComparisonDirection::LT);
 
-    auto max_deriv = mlir::stablehlo::Select(self_lt_zero, one, zero);
-    auto sign = mlir::stablehlo::Select(self_lt_zero, one, neg_one);
+    mlir::MlirOp max_deriv = mlir::stablehlo::Select(self_lt_zero, one, zero);
+    mlir::MlirOp sign = mlir::stablehlo::Select(self_lt_zero, one, neg_one);
 
-    auto one_plus_buffer = mlir::stablehlo::Add(one, buffer_op);
-    auto buffer_div = mlir::stablehlo::Div(buffer_op, one_plus_buffer);
-    auto sign_mul = mlir::stablehlo::Mul(sign, buffer_div);
-    auto deriv = mlir::stablehlo::Subtract(max_deriv, sign_mul);
+    // Recompute z = exp(-|self|) in compute_dtype (matching CUDA) rather than
+    // reading `buffer`, which is unused on accelerators.
+    mlir::MlirOp abs_self = mlir::stablehlo::Abs(self_op);
+    mlir::MlirOp neg_abs_self = mlir::stablehlo::Neg(abs_self);
+    mlir::MlirOp z = mlir::stablehlo::Exp(neg_abs_self);
 
-    return mlir::stablehlo::Mul(grad_output_op, deriv);
+    mlir::MlirOp one_plus_z = mlir::stablehlo::Add(one, z);
+    mlir::MlirOp z_div = mlir::stablehlo::Div(z, one_plus_z);
+    mlir::MlirOp sign_mul = mlir::stablehlo::Mul(sign, z_div);
+    mlir::MlirOp deriv = mlir::stablehlo::Subtract(max_deriv, sign_mul);
+    mlir::MlirOp result = mlir::stablehlo::Mul(grad_output_op, deriv);
+
+    return CastIfNeeded(result, orig_dtype);
   };
 
-  c10::ScalarType out_scalar_type = grad_output.scalar_type();
-  TT_ASSIGN_OR_RETURN(mlir::ElementType dtype,
-                      ConvertTo<mlir::ElementType>(out_scalar_type));
+  TT_ASSIGN_OR_RETURN(const mlir::ElementType dtype,
+                      ConvertTo<mlir::ElementType>(grad_output.scalar_type()));
 
   DispatchOpOptions<1> options = {
       .out_dtype = dtype,
       .out_dims = grad_output.sizes(),
       .op_param_cache_keys = OpParamCacheKeys::Empty(),
   };
-  return DispatchOpOut<3>(std::move(op_builder), {grad_output, self, buffer},
+  return DispatchOpOut<2>(std::move(op_builder), {grad_output, self},
                           grad_input, std::move(options));
 }
 
 }  // namespace
 
-absl::StatusOr<mlir::MlirOp> BuildSigmoidShlo(mlir::MlirOp input_op) {
-  // TODO: We should not be converting unsupported dtypes to support certain
-  // dtypes. This leads to unexpected precision loss.
-  // Convert integral dtypes to float since StableHLO doesn't support
-  // floating-point ops for integer dtypes.
-  TT_ASSIGN_OR_RETURN(input_op,
-                      ConvertIfInteger(input_op, mlir::ElementType::F32));
+absl::StatusOr<mlir::MlirOp> BuildSigmoidShlo(
+    mlir::MlirOp input_op, const mlir::ElementType out_dtype) {
+  // Convert integral and boolean dtypes to `out_dtype` before evaluating
+  // sigmoid since StableHLO doesn't support floating-point ops for integer
+  // dtypes.
+  TT_ASSIGN_OR_RETURN(input_op, ConvertIfInteger(input_op, out_dtype));
   const mlir::ElementType orig_dtype = GetElementTypeOrDie(input_op);
   TT_ASSIGN_OR_RETURN(const mlir::ElementType compute_dtype,
                       InferComputationDtype(orig_dtype));
@@ -225,17 +240,20 @@ absl::StatusOr<mlir::MlirOp> BuildSigmoidShlo(mlir::MlirOp input_op) {
 }
 
 at::Tensor& AtenSigmoidOut(const at::Tensor& self, at::Tensor& out) {
-  TT_KERNEL(OpName::kSigmoidOut, _, (self, out), {
-    const auto comp_type = ToAccumulateType(self.scalar_type());
-    TT_ASSIGN_OR_THROW(const auto computation_dtype,
-                       ConvertTo<mlir::ElementType>(comp_type));
-    TT_ASSIGN_OR_THROW(const auto out_dtype,
-                       ConvertTo<mlir::ElementType>(InferOutputDtype(self)));
-    TT_THROW_IF_ERROR(
-        UnaryOpOut(self, out, BuildSigmoidShlo,
-                   {.op_param_cache_keys = OpParamCacheKeys::Empty(),
-                    .out_dtype = out_dtype,
-                    .computation_dtype = computation_dtype}));
+  TT_KERNEL(OpName::kSigmoidOut, param_keys, (self, out), {
+    const c10::ScalarType out_scalar_type = InferOutputDtype(self);
+    if (!IsFloatingPoint(self) && !IsComplex(self)) {
+      TT_THROW_IF_ERROR(param_keys.SetParam("default_dtype", out_scalar_type));
+    }
+    TT_ASSIGN_OR_THROW(const mlir::ElementType out_dtype,
+                       ConvertTo<mlir::ElementType>(out_scalar_type));
+    MlirUnaryOpBuilder op_builder =
+        [out_dtype](mlir::MlirOp input_op) -> absl::StatusOr<mlir::MlirOp> {
+      return BuildSigmoidShlo(input_op, out_dtype);
+    };
+    TT_THROW_IF_ERROR(UnaryOpOut(self, out, std::move(op_builder),
+                                 {.op_param_cache_keys = std::move(param_keys),
+                                  .out_dtype = out_dtype}));
     return out;
   });
 }
@@ -245,11 +263,8 @@ at::Tensor& AtenSigmoidBackwardGradInput(const at::Tensor& grad_output,
                                          at::Tensor& grad_input) {
   TT_KERNEL(
       OpName::kSigmoidBackwardGradInput, _, (grad_output, output, grad_input), {
-        TT_CHECK_THROW(  // ERROR_COV_INFEASIBLE=input checked during forward
-                         // pass. It is guaranteed to be floating point or
-                         // complex in the backward pass.
-            output.is_floating_point() || output.is_complex(),
-            error::kPythonNotImplementedError)
+        TT_CHECK_THROW(output.is_floating_point() || output.is_complex(),
+                       error::kPythonNotImplementedError)
             << "not implemented for input type "
             << ToString(output.scalar_type());
         TT_ASSIGN_OR_THROW(  // ERROR_COV_INFEASIBLE=all dtypes are supported.
@@ -279,7 +294,8 @@ at::Tensor& AtenSigmoidBackwardGradInput(const at::Tensor& grad_output,
 std::tuple<at::Tensor&, at::Tensor&> AtenLogSigmoidForwardOut(
     const at::Tensor& self, at::Tensor& out, at::Tensor& buffer) {
   TT_KERNEL(OpName::kLogSigmoidForwardOut, _, (self, out, buffer), {
-    TT_THROW_IF_ERROR(LogSigmoidForward(self, out, buffer));
+    // `buffer` is only used by CPU dispatch; ignore it to match CUDA.
+    TT_THROW_IF_ERROR(LogSigmoidForward(self, out));
     return {out, buffer};
   });
 }
@@ -287,13 +303,15 @@ std::tuple<at::Tensor&, at::Tensor&> AtenLogSigmoidForwardOut(
 std::tuple<at::Tensor, at::Tensor> AtenLogSigmoidForward(
     const at::Tensor& self) {
   TT_KERNEL(OpName::kLogSigmoidForward, _, (self), {
+    TT_THROW_IF_ERROR(ValidateLogSigmoidDtype(self));
     TT_ASSIGN_OR_THROW(
         at::Tensor output,
         MakeEmptyTensor(self.sizes(), self.scalar_type(), self.device()));
-    TT_ASSIGN_OR_THROW(
-        at::Tensor buffer,
-        MakeEmptyTensor(self.sizes(), self.scalar_type(), self.device()));
-    TT_THROW_IF_ERROR(LogSigmoidForward(self, output, buffer));
+    // Allocate a {0} buffer matching log_sigmoid_forward_cuda and PyTorch's
+    // PrivateUse1 decomposition contract.
+    TT_ASSIGN_OR_THROW(at::Tensor buffer,
+                       MakeEmptyTensor({0}, self.scalar_type(), self.device()));
+    TT_THROW_IF_ERROR(LogSigmoidForward(self, output));
     return {output, buffer};
   });
 }
@@ -302,24 +320,24 @@ at::Tensor& AtenLogSigmoidBackwardGradInput(const at::Tensor& grad_output,
                                             const at::Tensor& self,
                                             const at::Tensor& buffer,
                                             at::Tensor& grad_input) {
-  TT_KERNEL(OpName::kLogSigmoidBackwardGradInput, _,
-            (grad_output, self, buffer, grad_input), {
-              TT_THROW_IF_ERROR(
-                  LogSigmoidBackward(grad_output, self, buffer, grad_input));
-              return grad_input;
-            });
+  TT_KERNEL(
+      OpName::kLogSigmoidBackwardGradInput, _,
+      (grad_output, self, buffer, grad_input), {
+        TT_THROW_IF_ERROR(LogSigmoidBackward(grad_output, self, grad_input));
+        return grad_input;
+      });
 }
 
 at::Tensor AtenLogSigmoidBackward(const at::Tensor& grad_output,
                                   const at::Tensor& self,
                                   const at::Tensor& buffer) {
   TT_KERNEL(OpName::kLogSigmoidBackward, _, (grad_output, self, buffer), {
+    TT_THROW_IF_ERROR(ValidateLogSigmoidBackwardDtypes(grad_output, self));
     TT_ASSIGN_OR_THROW(
         at::Tensor grad_input,
         MakeEmptyTensor(grad_output.sizes(), grad_output.scalar_type(),
                         grad_output.device()));
-    TT_THROW_IF_ERROR(
-        LogSigmoidBackward(grad_output, self, buffer, grad_input));
+    TT_THROW_IF_ERROR(LogSigmoidBackward(grad_output, self, grad_input));
     return grad_input;
   });
 }

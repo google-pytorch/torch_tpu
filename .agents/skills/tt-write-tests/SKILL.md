@@ -3,12 +3,14 @@ name: tt-write-tests
 description: >-
   Provides guidance and patterns for testing in TorchTPU and configuring test
   targets in BUILD and BUILD.bazel files. Use when applying Test-Driven
-  Development (TDD) principles, writing unit tests in ops_unit_test.py or CI
-  tools under ci/tools/, testing error conditions in errors_test.py or
-  tpu_errors_test.py, verifying bounded dynamism in dynamism_test.py, adding or
-  modifying test rules in BUILD or BUILD.bazel files, choosing which CI jobs run
-  a test or its test tags/parameters, or choosing test doubles (fakes vs mocks,
-  mock.patch).
+  Development (TDD) principles to TorchTPU code, writing TorchTPU Python or C++
+  unit tests (e.g.
+  ops_unit_test.py, csrc/**/*_test.cc, or CI tools under ci/tools/), testing
+  error conditions in errors_test.py or tpu_errors_test.py, verifying bounded
+  dynamism in dynamism_test.py, adding or modifying test rules in BUILD or
+  BUILD.bazel files, choosing which CI jobs run a test or its test
+  tags/parameters, or choosing test doubles (fakes vs mocks, mock.patch). Don't
+  use for code or tests outside the TorchTPU repository.
 ---
 
 # TorchTPU Testing
@@ -25,11 +27,12 @@ Cheatsheet for testing in TorchTPU.
 
 ### TDD Enforcement Checklist
 
-*   **Strict Verification**: When requested to verify a failure, run the
-    specific test, confirm it fails, and that the failure is related to the
-    missing feature or bug.
-*   **Success Verification**: After the developer implements the fix, run the
-    test again to verify it passes.
+*   **Strict Verification**: Run the specific test command before implementing
+    the change and confirm it fails.
+*   **Success Verification**: After implementing the fix, re-run the **exact
+    same test command line** (without modifying the test) to confirm it passes;
+    if the test itself needed a fix, re-verify that it fails without the
+    production change.
 *   **Report Results**: Provide clear, concise output.
 
 ## Test Locations
@@ -41,21 +44,34 @@ Cheatsheet for testing in TorchTPU.
     instead of adding a duplicate: remove `@op_testing.unimplemented_on_tpu`,
     remove newly supported dtypes from `exclude_dtypes` /
     `exclude_inplace_dtypes`, and drop `check_grad=False` or
-    `check_out_variant=False` once those paths work.
-*   **`tests/ops_unit_test.py`**: Thorough unit tests for edge cases, dtypes,
-    shapes, and non-contiguous inputs. **Always** add tests here.
+    `check_out_variant=False` once those paths work. A single `do_test_op` entry
+    already expands across eager, grad (`ops_test_grad_tpu_vs_gpu`),
+    `torch.compile` (`ops_test_compiled`), bounded dynamism
+    (`ops_test_dynamic*`), symbolic shapes (`ops_test_symbolic_shapes`), `BASE`
+    / `OUT` (zero-element resize and out-dtype casting) / `INPLACE` variants,
+    supported dtypes, and `OpInfo.sample_inputs`; never place custom imperative
+    assertions inside `TestOps.test_<op>`.
+*   **`tests/ops_unit_test.py`**: Targeted unit tests **only** for net-new
+    coverage not already exercised by `ops_test.py` (or `dynamism_test.py`) —
+    such as ops without `OpInfo` / `do_test_op` coverage, omitted edge inputs
+    (`-0.0` signbits, specific broadcasts or non-contiguous strides), modes or
+    dtypes currently excluded in `ops_test.py` or `DYNAMISM_DENY_LISTS`, or
+    TPU-specific execution modes and IR checks. Never duplicate grad, dynamism,
+    op-variant, dtype, or `sample_inputs` coverage already expanded by
+    `do_test_op`. Use `self.assertEqual` or `self.assert_close` (never raw
+    `torch.testing.assert_close`) and `@parameterized.named_parameters`.
 *   **`tests/errors_test.py`**: Tests ensuring quality and parity (w.r.t. GPU)
     of error messages. Add tests here when the error condition occurs on both
     TPU and GPU (or crashes on GPU). Always try this file first before
-    `tpu_errors_test.py`. For more details, see
-    [tt-write-error-tests](../tt-write-error-tests/SKILL.md).
+    `tpu_errors_test.py`. For more details, use the `tt-write-error-tests`
+    skill.
 *   **`tests/tpu_errors_test.py`**: Tests ensuring quality of error messages for
     TPU-only behaviors (no GPU counterpart). Every test method must be decorated
-    with `@et.why_tpu_only("reason")`. For more details, see
-    [tt-write-error-tests](../tt-write-error-tests/SKILL.md).
+    with `@et.why_tpu_only("reason")`. For more details, use the
+    `tt-write-error-tests` skill.
 *   **`tests/distributed/collective_errors_test.py`**: Tests for error handling
     in distributed collective operations across multiple TPUs. For more details,
-    see [tt-write-error-tests](../tt-write-error-tests/SKILL.md).
+    use the `tt-write-error-tests` skill.
 *   **`tests/dynamism_test.py`**: Unit tests for bounded dynamism support and
     APIs (`get_dynamism_info`, `mark_dynamic`).
 
@@ -75,8 +91,8 @@ When testing an operator, ensure coverage for:
 *   [ ] **Do not artificially create error tests on TPU for behaviors that GPU
     supports** (e.g., if GPU supports a dtype, TPU should too).
 *   [ ] If error tests are added, ensure they are tested on both GPU and TPU in
-    `errors_test.py` to confirm behavior parity. For details, see
-    [tt-write-error-tests](../tt-write-error-tests/SKILL.md).
+    `errors_test.py` to confirm behavior parity. For details, use the
+    `tt-write-error-tests` skill.
 
 ## Test Doubles
 
@@ -86,9 +102,14 @@ Per
 *   **Preference order**: real implementation > fake > stub > mock.
 *   **Mock only true external boundaries** (network/GitHub, Cloud Storage, RPCs,
     wall clock), and prefer a stateful fake there over call-recording mocks.
-*   **Assert observable results**: every test must check a returned value or
-    resulting state. `assert_called*` / `call_args` checks alone are not
-    sufficient, and never assert a mocked return value back.
+*   **Assert observable results**: every test must check a value returned by, or
+    state left behind by, the code under test. Interaction checks alone are not
+    sufficient in any language: `assert_called*` / `call_args` in Python,
+    `EXPECT_CALL` in C++, and call counters or captured arguments in a
+    hand-written fake all count. Have the fake return an identifiable result
+    (e.g. a fake loaded executable that records the bytes it was loaded from)
+    and assert on what the code under test returns. Never assert a mocked return
+    value back.
 *   **Never stub the logic under test** (e.g. `mock.patch` of the functions
     being tested). Swapping a module-level seam (a root-path constant, or a
     boundary dependency such as `subprocess.run`) for a real temp resource or a
@@ -99,6 +120,13 @@ Per
 *   **Use real resources where cheap**: temporary directories for the
     filesystem, real (test-scoped) environment variables, and multi-process
     `gloo` groups for `torch.distributed`.
+*   **Spawn subprocesses only when process isolation is under test** (such as
+    distributed multi-process tests, crash/death tests, or fresh-process
+    initialization tests): otherwise prefer in-process calls, threads, or
+    boundary fakes, as each `torch_tpu` subprocess pays full startup overhead
+    and can push a test past its timeout. Never initialize TPU at module import
+    time, since `spawn`-based multiprocess tests re-import the module in each
+    worker.
 *   **Mutation check**: when adding or rewriting a test, verify that it fails if
     the covered behavior is removed or broken.
 
@@ -108,6 +136,25 @@ Good in-repo examples:
 *   `csrc/common/error_utils_test.cc` (`ScopedFakeProcDir` real temp tree).
 *   `tests/_versioned_so_loader_test.py` (real temp-dir inputs; only patches
     `sys.modules` with a `SimpleNamespace` fake).
+
+## Change-Detector and Boilerplate Tests
+
+Per
+["Change-Detector Tests Considered Harmful"](https://testing.googleblog.com/2015/01/testing-on-toilet-change-detector-tests.html):
+
+*   **Test behavior through the real consumer, not literal mirroring**: Do not
+    assert that a builder or wrapper emits a hardcoded list of flag strings,
+    dict keys, or struct literals copied from the implementation — that breaks
+    on benign edits while missing typos rejected by the real callee. Exercise
+    the real parser, validator, serializer, or execution path on the output
+    instead.
+*   **Scale test surface to logic complexity**: Thin declarative configs and CLI
+    entry points with static type checking need at most a mock-free smoke test
+    that builds/validates the artifact and resolves runtime `data` resources,
+    not a parameterized matrix over flag combinations.
+*   **Avoid test redundancy**: Always check for redundant test cases while
+    authoring tests (e.g. multiplying dtype-independent edge cases across every
+    dtype, or duplicating coverage already provided elsewhere).
 
 ## Examples
 

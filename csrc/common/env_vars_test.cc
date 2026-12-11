@@ -240,10 +240,10 @@ TEST(EnvVarsDeathTest, SetEnvAfterGetEnvOnceCrashes) {
 TEST(EnvVarsDeathTest, UnsetEnvAfterGetIntegerEnvOnceCrashes) {
   EXPECT_DEATH(
       {
-        static_cast<void>(GetIntegerEnvOnce<kTorchcommRankEnvVar>());
-        SafeUnsetEnv<kTorchcommRankEnvVar>();
+        static_cast<void>(GetIntegerEnvOnce<kWorldSizeEnvVar>());
+        SafeUnsetEnv<kWorldSizeEnvVar>();
       },
-      "TORCHCOMM_RANK.*GetEnvOnce");
+      "WORLD_SIZE.*GetEnvOnce");
 }
 
 }  // namespace

@@ -19,6 +19,7 @@
 #include <array>
 #include <cstdint>
 #include <optional>
+#include <string_view>
 #include <utility>
 
 #include "ATen/SparseTensorImpl.h"
@@ -27,12 +28,11 @@
 #include "ATen/native/SparseTensorUtils.h"
 #include "ATen/ops/empty.h"
 #include "ATen/ops/result_type.h"
+#include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/types/span.h"
 #include "c10/core/DefaultDtype.h"
 #include "c10/core/Device.h"
-#include "c10/core/DispatchKey.h"
-#include "c10/core/DispatchKeySet.h"
 #include "c10/core/Scalar.h"
 #include "c10/core/ScalarType.h"
 #include "c10/core/ScalarTypeToTypeMeta.h"
@@ -40,7 +40,6 @@
 #include "c10/core/TensorOptions.h"
 #include "c10/util/ArrayRef.h"
 #include "c10/util/intrusive_ptr.h"
-#include "c10/util/typeid.h"
 #include "csrc/common/aten_utils.h"
 #include "csrc/common/cache_key.h"
 #include "csrc/common/device_type.h"
@@ -61,6 +60,8 @@
 #include "csrc/ops/op_names.h"
 #include "csrc/ops/resize/resize_aten_kernels.h"
 #include "csrc/ops/sparse_coo/sparse_coo.h"
+#include "csrc/ops/sparse_coo/tpu_sparse_tensor_impl.h"
+#include "mlir/Support/LLVM.h"
 #include "stablehlo/integrations/cpp/builder/AttrTypeBuilderUtil.h"
 #include "stablehlo/integrations/cpp/builder/MlirBuilder.h"
 #include "torch/headeronly/core/DeviceType.h"
@@ -75,11 +76,6 @@ at::Tensor ShallowCopyDetach(const at::Tensor& t) {
   return at::Tensor(t.unsafeGetTensorImpl()->shallow_copy_and_detach(
       t.unsafeGetTensorImpl()->version_counter(),
       /*allow_tensor_metadata_change=*/true));
-}
-
-c10::DispatchKey GetSparseDispatchKey(const at::Device& device) {
-  return device.is_cpu() ? c10::DispatchKey::SparseCPU
-                         : c10::DispatchKey::SparsePrivateUse1;
 }
 
 void SetSparseCooTensorInPlace(const at::Tensor& out, const int64_t sparse_dim,
@@ -192,8 +188,9 @@ at::Tensor& AddOutDenseSparse(const at::Tensor& self, const at::Tensor& other,
                               OpParamCacheKeys pk, at::Tensor& out) {
   std::optional<at::Tensor> alpha_tensor_opt;
   if (!promoted_alpha.IsOne()) {
-    TT_ASSIGN_OR_THROW(alpha_tensor_opt,
-                       promoted_alpha.GetTensor(out.scalar_type()));
+    TT_ASSIGN_OR_THROW(
+        alpha_tensor_opt,
+        promoted_alpha.GetTensor(InferComputationDtype(out.scalar_type())));
   }
   TT_CHECK_THROW(!out.is_sparse(), error::kInvalidArgument)
       << "expected dense output tensor when adding dense and sparse tensors, "
@@ -372,17 +369,6 @@ at::Tensor& AddOutSparseSparse(const at::Tensor& self, const at::Tensor& other,
 
 }  // namespace
 
-struct TpuSparseTensorImpl final : public at::SparseTensorImpl {
-  TpuSparseTensorImpl(const at::DispatchKeySet key_set,
-                      const caffe2::TypeMeta data_type,
-                      const c10::Device device)
-      : at::SparseTensorImpl(at::DispatchKeySet(c10::DispatchKey::SparseCPU),
-                             data_type) {
-    key_set_ = key_set;
-    device_opt_ = device;
-  }
-};
-
 at::Tensor MakeSparseCooTensor(const int64_t sparse_dim,
                                const int64_t dense_dim,
                                const at::IntArrayRef sizes,
@@ -390,7 +376,6 @@ at::Tensor MakeSparseCooTensor(const int64_t sparse_dim,
                                const at::Tensor& values,
                                const bool is_coalesced) {
   auto impl = c10::make_intrusive<TpuSparseTensorImpl>(
-      at::DispatchKeySet(GetSparseDispatchKey(values.device())),
       c10::scalarTypeToTypeMeta(values.scalar_type()), values.device());
   impl->raw_resize_(sparse_dim, dense_dim, sizes);
   impl->set_indices_and_values_unsafe(ShallowCopyDetach(indices),
@@ -401,10 +386,39 @@ at::Tensor MakeSparseCooTensor(const int64_t sparse_dim,
 
 namespace {
 
+absl::Status ValidateSparseCooDims(const int64_t sparse_dim,
+                                   const int64_t dense_dim,
+                                   const at::IntArrayRef size) {
+  TT_RET_CHECK(sparse_dim >= 0, error::kInvalidArgument)
+      << "expected sparse_dim to be >= 0, got " << sparse_dim;
+  TT_RET_CHECK(dense_dim >= 0, error::kInvalidArgument)
+      << "expected dense_dim to be >= 0, got " << dense_dim;
+  const int64_t ndim = static_cast<int64_t>(size.size());
+  TT_RET_CHECK(sparse_dim <= ndim && dense_dim == ndim - sparse_dim,
+               error::kInvalidArgument)
+      << "expected sparse_dim + dense_dim to equal len(size) (" << size.size()
+      << "), got sparse_dim=" << sparse_dim << " and dense_dim=" << dense_dim;
+  return absl::OkStatus();
+}
+
+absl::Status ValidateTensorDevice(const at::Tensor& tensor,
+                                  const std::string_view name,
+                                  const c10::Device requested_device) {
+  const bool same_device =
+      requested_device.type() == tensor.device().type() &&
+      (!requested_device.has_index() ||
+       requested_device.index() == tensor.device().index());
+  TT_RET_CHECK(same_device, error::kInvalidArgument)
+      << "expected " << name << " device to match requested device "
+      << requested_device << ", got " << tensor.device();
+  return absl::OkStatus();
+}
+
 at::Tensor SparseCooTensorWithDimsImpl(
     const int64_t sparse_dim, const int64_t dense_dim,
     const at::IntArrayRef size, const std::optional<at::ScalarType> dtype,
     const std::optional<at::Device> device) {
+  TT_THROW_IF_ERROR(ValidateSparseCooDims(sparse_dim, dense_dim, size));
   const at::ScalarType target_dtype =
       dtype.value_or(c10::get_default_dtype_as_scalartype());
   const at::Device target_device =
@@ -479,14 +493,36 @@ const at::Tensor& SparseResizeAndClearImpl(const at::Tensor& self,
   return self;
 }
 
+void CheckSparseAlpha(const at::ScalarType common_dtype,
+                      const c10::Scalar& alpha) {
+  TT_CHECK_THROW(!alpha.isBoolean() || common_dtype == at::ScalarType::Bool,
+                 error::kInvalidArgument)
+      << "boolean alpha only supported for boolean results";
+  TT_CHECK_THROW(c10::isFloatingType(common_dtype) ||
+                     c10::isComplexType(common_dtype) ||
+                     alpha.isIntegral(/*includeBool=*/true),
+                 error::kInvalidArgument)
+      << "for integral input tensors, argument alpha must not be a floating "
+         "point number";
+  TT_CHECK_THROW(c10::isComplexType(common_dtype) || !alpha.isComplex(),
+                 error::kInvalidArgument)
+      << "for non-complex input tensors, argument alpha must not be a "
+         "complex number";
+  const at::ScalarType opmath_type = InferComputationDtype(common_dtype);
+  TT_THROW_IF_ERROR(ValidateScalarCanCast(alpha, opmath_type));
+}
+
 at::Tensor& AddOutSparseImpl(const at::Tensor& self, const at::Tensor& other,
                              MaybePromotedScalar& promoted_alpha,
                              OpParamCacheKeys pk, at::Tensor& out) {
-  if (!self.is_sparse() && other.is_sparse()) {
-    return AddOutDenseSparse(self, other, promoted_alpha, std::move(pk), out);
-  }
-  if (self.is_sparse() && other.is_sparse()) {
-    return AddOutSparseSparse(self, other, promoted_alpha, std::move(pk), out);
+  const bool is_dense_sparse = !self.is_sparse() && other.is_sparse();
+  const bool is_sparse_sparse = self.is_sparse() && other.is_sparse();
+  if (is_dense_sparse || is_sparse_sparse) {
+    CheckSparseAlpha(at::result_type(self, other), promoted_alpha.scalar());
+    return is_dense_sparse ? AddOutDenseSparse(self, other, promoted_alpha,
+                                               std::move(pk), out)
+                           : AddOutSparseSparse(self, other, promoted_alpha,
+                                                std::move(pk), out);
   }
   if (!promoted_alpha.IsOne()) {
     const at::ScalarType alpha_dtype =
@@ -633,6 +669,8 @@ void CheckSubNotBool(const at::Tensor& self, const at::Tensor& other) {
 
 MaybePromotedScalar PromoteNegAlpha(const c10::Scalar& alpha) {
   if (alpha.isBoolean()) {
+    // Defer boolean alpha rejection into TT_KERNEL so CheckSubNotBool and
+    // CheckSparseAlpha run with the proper op name prefix.
     return PromoteScalar(alpha).AvoidPromoting(ScalarValue::kOne);
   }
   return PromoteScalar(-alpha).AvoidPromoting(ScalarValue::kOne);
@@ -928,20 +966,37 @@ at::Tensor AtenSparseCooTensorWithDimsAndTensors(
   for (const auto& s : size) {
     int_size_vec.push_back(s.guard_int(__FILE__, __LINE__));
   }
-  TT_KERNEL(OpName::kSparseCooTensorWithDimsAndTensors, _,
-            (IgnoreInCacheKey(sparse_dim, "Doesn't affect SHLO"),
-             IgnoreInCacheKey(dense_dim, "Doesn't affect SHLO"),
-             IgnoreInCacheKey(int_size_vec, "Doesn't affect SHLO"), indices,
-             values, IgnoreInCacheKey(dtype, "Metadata wrapper"),
-             IgnoreInCacheKey(layout, "Metadata wrapper"),
-             IgnoreInCacheKey(device, "Metadata wrapper"),
-             IgnoreInCacheKey(pin_memory, "Metadata wrapper"),
-             IgnoreInCacheKey(is_coalesced, "Metadata wrapper")),
-            {
-              const bool coalesced = is_coalesced.value_or(values.size(0) < 2);
-              return MakeSparseCooTensor(sparse_dim, dense_dim, int_size_vec,
-                                         indices, values, coalesced);
-            });
+  TT_KERNEL(
+      OpName::kSparseCooTensorWithDimsAndTensors, _,
+      (IgnoreInCacheKey(sparse_dim, "Doesn't affect SHLO"),
+       IgnoreInCacheKey(dense_dim, "Doesn't affect SHLO"),
+       IgnoreInCacheKey(int_size_vec, "Doesn't affect SHLO"), indices, values,
+       IgnoreInCacheKey(dtype, "Metadata wrapper"),
+       IgnoreInCacheKey(layout, "Metadata wrapper"),
+       IgnoreInCacheKey(device, "Metadata wrapper"),
+       IgnoreInCacheKey(pin_memory, "Metadata wrapper"),
+       IgnoreInCacheKey(is_coalesced, "Metadata wrapper")),
+      {
+        TT_THROW_IF_ERROR(
+            ValidateSparseCooDims(sparse_dim, dense_dim, int_size_vec));
+        if (dtype.has_value()) {
+          TT_CHECK_THROW(values.scalar_type() == *dtype,
+                         error::kInvalidArgument)
+              << "expected values dtype to match requested dtype "
+              << ToString(*dtype) << ", got " << ToString(values.scalar_type());
+        }
+        if (device.has_value()) {
+          TT_THROW_IF_ERROR(ValidateTensorDevice(values, "values", *device));
+          TT_THROW_IF_ERROR(ValidateTensorDevice(indices, "indices", *device));
+        }
+        TT_CHECK_THROW(indices.device() == values.device(),
+                       error::kInvalidArgument)
+            << "expected indices device to match values device "
+            << values.device() << ", got " << indices.device();
+        const bool coalesced = is_coalesced.value_or(values.size(0) < 2);
+        return MakeSparseCooTensor(sparse_dim, dense_dim, int_size_vec, indices,
+                                   values, coalesced);
+      });
 }
 
 const at::Tensor& AtenSparseResize_(const at::Tensor& self,

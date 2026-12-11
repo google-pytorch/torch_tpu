@@ -15,11 +15,14 @@
 """Ensure we error out at torch.compile() when "dynamic" is applied."""
 
 from collections.abc import Callable
+import copy
+import gc
 import os
 
 from absl import logging
 from absl.testing import absltest
 import torch
+from torch.fx.experimental.proxy_tensor import make_fx
 from torch_tpu._internal import testing as tt_testing
 from torch_tpu._internal.compile import compiler
 from torch_tpu._internal.utils import test_utils as utils
@@ -166,6 +169,95 @@ class OutputModifyTest(seed_test_utils.RepeatableTest):
     # restored.
     self.assertLen(results, 3)
     utils.assert_close(actual=results[0], expected=results[2])
+
+  # TODO(b/591862164): Remove once StaticCompiler propagates raw in-place writes
+  # on input placeholders.
+  @absltest.expectedFailure
+  def test_static_compiler_raw_input_mutation(self):
+    def fn(counts: torch.Tensor, x: torch.Tensor) -> tuple[torch.Tensor, ...]:
+      counts.add_(x)
+      return (x * 2.0,)
+
+    counts = torch.zeros(8, device="tpu")
+    x = torch.arange(8.0, device="tpu")
+    gm = make_fx(fn, tracing_mode="fake")(counts.clone(), x)
+    compiled = compiler.StaticCompiler()(gm, [counts, x])
+
+    (out,) = compiled(counts, x)
+    utils.assert_close(out.cpu(), (x.cpu() * 2.0))
+    utils.assert_close(counts.cpu(), x.cpu())
+
+  def test_compiled_inplace_mutation_preserves_clones_views_and_batchnorm(self):
+    def write_slice(buf: torch.Tensor, update: torch.Tensor) -> torch.Tensor:
+      buf[7:8] = update
+      return update.sum()
+
+    small_eager = torch.zeros(16, 16, device="tpu")
+    small_comp = small_eager.clone()
+    upd = torch.randn(1, 16, device="tpu")
+    pre_clone_eager = small_eager.clone()
+    pre_clone_comp = small_comp.clone()
+    view_eager = small_eager[7:8]
+    view_comp = small_comp[7:8]
+
+    compiled_small = torch.compile(write_slice, backend="tpu", fullgraph=True)
+    with torch.no_grad():
+      out_eager = write_slice(small_eager, upd)
+      out_comp = compiled_small(small_comp, upd)
+    utils.assert_close(out_comp.cpu(), out_eager.cpu())
+    utils.assert_close(small_comp.cpu(), small_eager.cpu())
+    utils.assert_close(pre_clone_comp.cpu(), pre_clone_eager.cpu())
+    utils.assert_close(view_comp.cpu(), view_eager.cpu())
+
+    bn_eager = torch.nn.BatchNorm1d(16, device="tpu").train()
+    bn_comp = copy.deepcopy(bn_eager)
+    compiled_bn = torch.compile(bn_comp, backend="tpu", fullgraph=True)
+    x1 = torch.randn(4, 16, device="tpu", requires_grad=True)
+    x2 = torch.randn(4, 16, device="tpu", requires_grad=True)
+    x1_c = x1.detach().clone().requires_grad_(True)
+    x2_c = x2.detach().clone().requires_grad_(True)
+
+    # Warm up two forward calls before one backward.
+    (bn_eager(x1).sum() + bn_eager(x2).sum()).backward()
+    (compiled_bn(x1_c).sum() + compiled_bn(x2_c).sum()).backward()
+    utils.assert_close(bn_comp.running_mean.cpu(), bn_eager.running_mean.cpu())
+    utils.assert_close(bn_comp.running_var.cpu(), bn_eager.running_var.cpu())
+    utils.assert_close(x1_c.grad.cpu(), x1.grad.cpu())
+    utils.assert_close(x2_c.grad.cpu(), x2.grad.cpu())
+
+    # Steady-state two-batch BatchNorm must trigger zero extra compilations.
+    bn_comp.zero_grad(set_to_none=True)
+    x1_c.grad = None
+    x2_c.grad = None
+    with utils.count_tpu_compilations(clear_cache=False) as compilations:
+      (compiled_bn(x1_c).sum() + compiled_bn(x2_c).sum()).backward()
+    self.assertEqual(compilations.count, 0)
+
+  # TODO(b/545738245): Remove once compiled input mutations donate buffers with
+  # runtime non-donatable guards.
+  @absltest.expectedFailure
+  def test_compiled_inplace_mutation_donates_buffer(self):
+    def write_slice(buf: torch.Tensor, update: torch.Tensor) -> torch.Tensor:
+      buf[7:8] = update
+      return update.sum()
+
+    buf = torch.zeros(1024, 8192, dtype=torch.float32, device="tpu")
+    buf_bytes = buf.numel() * buf.element_size()
+    large_upd = torch.randn(1, 8192, dtype=torch.float32, device="tpu")
+    compiled_large = torch.compile(write_slice, backend="tpu", fullgraph=True)
+    with torch.no_grad():
+      # Warm up compilation and runtime allocations before measuring peak HBM.
+      float(compiled_large(buf, large_upd).cpu())
+      torch.accelerator.synchronize()
+      gc.collect()
+      torch.accelerator.reset_peak_memory_stats()
+      mem_base = torch.accelerator.memory_allocated()
+
+      float(compiled_large(buf, large_upd).cpu())
+      torch.accelerator.synchronize()
+    peak_above_base = torch.accelerator.max_memory_allocated() - mem_base
+    # Buffer is donated in-place without allocating another 32 MiB copy.
+    self.assertLess(peak_above_base, 0.5 * buf_bytes)
 
 
 if __name__ == "__main__":

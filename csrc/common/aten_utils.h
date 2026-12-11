@@ -17,27 +17,30 @@
 #ifndef TORCH_TPU_CSRC_COMMON_ATEN_UTILS_H_
 #define TORCH_TPU_CSRC_COMMON_ATEN_UTILS_H_
 
-#include <cmath>
-#include <limits>
+#include <cstdint>
 #include <optional>
 #include <string_view>
 #include <utility>
 
 #include "ATen/core/ATen_fwd.h"
 #include "ATen/core/TensorBody.h"
+#include "absl/base/casts.h"
 #include "absl/log/absl_check.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
+#include "absl/types/span.h"
 #include "c10/core/ScalarType.h"
 #include "c10/core/SymIntArrayRef.h"
 #include "csrc/common/device_type.h"
 #include "csrc/common/dimension_types.h"
 #include "csrc/common/error_utils.h"
+#include "csrc/common/macro_utils.h"
 #include "csrc/common/to_string.h"
 #include "csrc/common/utils.h"
 #include "stablehlo/integrations/cpp/builder/AttrTypeBuilderUtil.h"
 #include "torch/headeronly/core/DeviceType.h"
 #include "torch/headeronly/core/ScalarType.h"
+#include "torch/headeronly/util/complex.h"
 
 namespace torch_tpu {
 
@@ -100,13 +103,48 @@ inline absl::StatusOr<Dimensions> ConcreteSizeToDimensions(
   return CopyIntVector(*dims);
 }
 
+// Returns whether `dtype` is a shell dtype with no defined value conversions
+// (`float4_e2m1fn_x2`, `bits*`, or sub-byte integers), delegating to PyTorch's
+// `c10::isShellType` on PyTorch >= 2.16.
+[[nodiscard]] inline bool IsShellDtype(const at::ScalarType dtype) {
+#if TT_TORCH_VERSION_GE(2, 16)
+  return c10::isShellType(dtype);
+#else
+  // PyTorch < 2.16 (OSS multi-ABI wheel glues 2.11-2.15) does not define
+  // `c10::isShellType` or `c10::isSubByteIntType`.
+  if (dtype == at::ScalarType::Float4_e2m1fn_x2 || c10::isBitsType(dtype)) {
+    return true;
+  }
+  switch (dtype) {
+    case at::ScalarType::UInt1:
+    case at::ScalarType::UInt2:
+    case at::ScalarType::UInt3:
+    case at::ScalarType::UInt4:
+    case at::ScalarType::UInt5:
+    case at::ScalarType::UInt6:
+    case at::ScalarType::UInt7:
+    case at::ScalarType::Int1:
+    case at::ScalarType::Int2:
+    case at::ScalarType::Int3:
+    case at::ScalarType::Int4:
+    case at::ScalarType::Int5:
+    case at::ScalarType::Int6:
+    case at::ScalarType::Int7:
+      return true;
+    default:
+      return false;
+  }
+#endif
+}
+
 // Verifies that result_dtype matches or can be safely cast to the out tensor's
 // dtype according to PyTorch type casting rules.
 //
 // If allow_out_dtype_cast is false, requires out.scalar_type() == result_dtype
 // (matching PyTorch TensorIterator's check_all_same_dtype(true)).
 // Otherwise, verifies that result_dtype can be safely cast to out.scalar_type()
-// via c10::canCast.
+// via c10::canCast, and then rejects casts involving shell dtypes (matching
+// PyTorch TensorIterator's check_shell_dtype_cast).
 inline absl::Status ValidateOutDtype(const at::Tensor& out,
                                      const at::ScalarType result_dtype,
                                      const bool allow_out_dtype_cast = true) {
@@ -121,8 +159,21 @@ inline absl::Status ValidateOutDtype(const at::Tensor& out,
       << "result type " << ToString(result_dtype)
       << " can't be cast to the desired output type "
       << ToString(out.scalar_type());
+  TT_RET_CHECK(
+      out.scalar_type() == result_dtype ||
+          (!IsShellDtype(result_dtype) && !IsShellDtype(out.scalar_type())),
+      error::kPythonNotImplementedError)
+      << "casting from " << ToString(result_dtype) << " to "
+      << ToString(out.scalar_type()) << " is not supported";
   return absl::OkStatus();
 }
+
+// Verifies that `out` has no internal memory overlap and does not alias any of
+// `inputs`, matching PyTorch's `at::assert_no_internal_overlap` and
+// `at::assert_no_overlap` while returning an `absl::Status` instead of
+// throwing `c10::Error`.
+absl::Status ValidateNoOutOverlap(const at::Tensor& out,
+                                  absl::Span<const at::Tensor> inputs);
 
 // Returns whether `thing` holds boolean data.
 //
@@ -252,6 +303,27 @@ bool operator==(const HashableScalar& lhs, const HashableScalar& rhs);
 absl::StatusOr<bool> CanCastScalarWithoutOverflow(const at::Scalar& scalar,
                                                   at::ScalarType scalar_type);
 
+// Validates that `scalar` can be cast to `scalar_type` without overflow,
+// returning `error::kInvalidArgument` if overflow would occur or if casting to
+// `scalar_type` is unsupported.
+absl::Status ValidateScalarCanCast(const at::Scalar& scalar,
+                                   at::ScalarType scalar_type);
+
+// Casts `scalar` to `target_dtype` using PyTorch tensor-cast semantics
+// (overflowing out-of-range floats to ±inf and wrapping out-of-range integers)
+// so that `PromoteScalar` / `MakeConstant` do not throw checked-conversion
+// overflow errors when matching upstream
+// `scalar_to_tensor(s).to(target_dtype)`.
+//
+// Floating-point and complex scalars cast to `ComplexFloat` become complex
+// scalars with per-component `float` saturation (real floating-point inputs
+// change to complex; integral inputs are left unchanged to avoid double
+// rounding). Complex scalars cast to any other dtype (including real dtypes),
+// symbolic, boolean, and same-dtype scalars, floating-point scalars cast to an
+// integral dtype, and unsupported target dtypes are returned unchanged.
+[[nodiscard]] at::Scalar CastScalarToDtype(const at::Scalar& scalar,
+                                           at::ScalarType target_dtype);
+
 // Make c10::Scalar hashable for absl containers. This encodes both the target
 // type and host value of the scalar.
 template <typename H>
@@ -267,24 +339,17 @@ H AbslHashValue(H h, const HashableScalar& hashable_scalar) {
   const c10::ScalarType desired_scalar_type = hashable_scalar.scalar_type;
 
   switch (host_scalar_type) {
+    // Hash raw IEEE-754 bits to match operator== (identical NaNs hash equal,
+    // ±0 and NaN signs stay distinct, matching compiled EncodeParamCacheKey).
     case c10::ScalarType::ComplexDouble: {
-      double real = scalar.toComplexDouble().real();
-      double imag = scalar.toComplexDouble().imag();
-      if (std::isnan(real)) {
-        real = std::numeric_limits<double>::quiet_NaN();
-      }
-      if (std::isnan(imag)) {
-        imag = std::numeric_limits<double>::quiet_NaN();
-      }
-      return H::combine(std::move(h), desired_scalar_type, real, imag);
+      const c10::complex<double> complex_value = scalar.toComplexDouble();
+      return H::combine(std::move(h), desired_scalar_type,
+                        absl::bit_cast<uint64_t>(complex_value.real()),
+                        absl::bit_cast<uint64_t>(complex_value.imag()));
     }
-    case c10::ScalarType::Double: {
-      double val = scalar.toDouble();
-      if (std::isnan(val)) {
-        val = std::numeric_limits<double>::quiet_NaN();
-      }
-      return H::combine(std::move(h), desired_scalar_type, val);
-    }
+    case c10::ScalarType::Double:
+      return H::combine(std::move(h), desired_scalar_type,
+                        absl::bit_cast<uint64_t>(scalar.toDouble()));
     case c10::ScalarType::UInt64:
       return H::combine(std::move(h), desired_scalar_type, scalar.toUInt64());
     case c10::ScalarType::Long:

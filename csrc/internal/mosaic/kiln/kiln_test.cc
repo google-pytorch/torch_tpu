@@ -352,6 +352,24 @@ INSTANTIATE_TEST_SUITE_P(
                           std::get<2>(info.param) ? "Scratch" : "NoScratch");
     });
 
+// Float `!=` is unordered, so that NaN differs from everything, unlike `==`,
+// which is ordered.
+TEST(KilnTest, FloatNotEqualIsUnordered) {
+  absl::StatusOr<Kernel> kernel = CreateKernel(
+      GridSpec{.name = "float_ne", .grid = {1}}, InSpec{f32(8, 128)},
+      InSpec{f32(8, 128)}, OutSpec{f32(8, 128)},
+      [](VmemRef a_in, VmemRef b_in, VmemRef out) {
+        Tile a = Load(a_in);
+        Tile b = Load(b_in);
+        Store(out, Select(a != b, a, Select(a == b, b, 0.0)));
+      });
+  EXPECT_THAT(kernel, IsOkAndMatchesIr(R"(
+    CHECK-LABEL: func.func @float_ne(
+    CHECK:         arith.cmpf une, %{{.*}}, %{{.*}} : vector<8x128xf32>
+    CHECK:         arith.cmpf oeq, %{{.*}}, %{{.*}} : vector<8x128xf32>
+  )"));
+}
+
 TEST(KilnTest, LiteralOverloads) {
   absl::StatusOr<Kernel> kernel = CreateKernel(
       GridSpec{.name = "literal_ops", .grid = {1}}, InSpec{f32(32, 128)},
@@ -2954,6 +2972,23 @@ TEST(KilnTest, WindowedLoadDynamicOffset) {
     CHECK:         %[[W:.*]] = vector.load %{{.*}}[%[[R]], %{{.*}}] : memref<128x256xbf16, #tpu.memory_space<vmem>>, vector<16x128xbf16>
     CHECK:         tpu.vector_store %{{.*}}[{{.*}}], %[[W]]
   )"));
+}
+
+TEST(KilnTest, SmemSliceFoldedInsideLoopDominance) {
+  absl::StatusOr<Kernel> kernel = CreateKernel(
+      GridSpec{.name = "smem_slice_loop", .grid = {1}},
+      ScalarPrefetchSpec{i32(32)}, OutSpec{i32(8, 128)},
+      [](SmemRef tbl, VmemRef out) {
+        const Scalar base = Load(tbl(0));
+        const SmemRef win = tbl(Slice(base, 16));
+        Scalar sum = I32(0);
+        For(0, 8, 1, {&sum}, [&](Scalar i) { sum = sum + Load(win(i)); });
+        Store(out, Splat(sum, {8, 128}));
+      });
+  ASSERT_THAT(kernel, IsOk());
+  ASSERT_THAT(kernel->Verify(), IsOk());
+  // `Serialize()` runs `FoldMemRefSlicePass` and re-verifies dominance.
+  EXPECT_THAT(std::move(*kernel).Serialize(), IsOk());
 }
 
 }  // namespace

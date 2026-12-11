@@ -48,6 +48,7 @@
 #include "csrc/pjrt/pjrt_state.h"
 #include "pybind11/chrono.h"
 #include "pybind11/gil.h"
+#include "pybind11/native_enum.h"
 #include "pybind11/pybind11.h"
 #include "pybind11/stl.h"
 #include "torch/csrc/Event.h"
@@ -87,19 +88,15 @@ void PySynchronizeDevice(int device_index, bool wait) {
   if (wait) {
     const c10::impl::DeviceGuardImplInterface* impl =
         c10::impl::getDeviceGuardImpl(GetPrivateUse1DeviceType());
-    TT_CHECK_THROW(impl != nullptr, error::kInternal)
+    TT_CHECK_THROW(  // ERROR_COV_INFEASIBLE=TpuDeviceGuardImpl is statically
+                     // registered via C10_REGISTER_GUARD_IMPL.
+        impl != nullptr, error::kInternal)
         << "TPU DeviceGuardImpl not found";
 
     impl->synchronizeDevice(device_index);
   } else {
-    TT_ASSIGN_OR_THROW(
-        std::vector<EventSnapshot> device_snapshots,
+    TT_THROW_IF_ERROR(
         MaterializeDevice(device_index, MaterializationReason::kExplicitSync));
-    // Wait until each stream has enqueued its materialization task, but don't
-    // wait for the materialization to complete.
-    for (const auto& snapshot : device_snapshots) {
-      TT_THROW_IF_ERROR(snapshot.BlockUntilStarted());
-    }
   }
 }
 
@@ -107,7 +104,9 @@ PyTpuEventBase PyRecordEvent(std::optional<int> device_index,
                              std::optional<int64_t> stream_id) {
   const c10::impl::DeviceGuardImplInterface* impl =
       c10::impl::getDeviceGuardImpl(GetPrivateUse1DeviceType());
-  TT_CHECK_THROW(impl != nullptr, error::kInternal)
+  TT_CHECK_THROW(  // ERROR_COV_INFEASIBLE=TpuDeviceGuardImpl is statically
+                   // registered via C10_REGISTER_GUARD_IMPL.
+      impl != nullptr, error::kInternal)
       << "TPU DeviceGuardImpl not found";
 
   c10::DeviceIndex index = device_index.has_value()
@@ -125,7 +124,6 @@ PyTpuEventBase PyRecordEvent(std::optional<int> device_index,
   TT_ASSIGN_OR_THROW(
       EventSnapshot event_snapshot,
       MaterializeStream(index, id, MaterializationReason::kExplicitSync));
-  TT_THROW_IF_ERROR(event_snapshot.BlockUntilStarted());
   return PyTpuEventBase(std::move(event_snapshot));
 }
 
@@ -159,10 +157,7 @@ void RegisterForkHandler() {
 
 // Runs once the TPU runtime has initialized successfully, whichever call
 // triggered the initialization.
-void OnTpuRuntimeInitialized() {
-  RegisterForkHandler();
-  CheckTpuDeviceNodesAfterInitialization();
-}
+void OnTpuRuntimeInitialized() { RegisterForkHandler(); }
 
 void InitRuntimeOptions(const std::string& device_type) {
   const bool is_tpu = device_type == "tpu";
@@ -182,7 +177,9 @@ void InitRuntimeOptions(const std::string& device_type) {
 int64_t PyGetCurrentStreamId(std::optional<int> device_index) {
   const c10::impl::DeviceGuardImplInterface* impl =
       c10::impl::getDeviceGuardImpl(GetPrivateUse1DeviceType());
-  TT_CHECK_THROW(impl != nullptr, error::kInternal)
+  TT_CHECK_THROW(  // ERROR_COV_INFEASIBLE=TpuDeviceGuardImpl is statically
+                   // registered via C10_REGISTER_GUARD_IMPL.
+      impl != nullptr, error::kInternal)
       << "TPU DeviceGuardImpl not found";
 
   c10::DeviceIndex index = device_index.has_value()
@@ -207,7 +204,9 @@ c10::Stream MakeStream(const c10::impl::DeviceGuardImplInterface& impl,
 void PySetCurrentStreamId(int64_t stream_id, std::optional<int> device_index) {
   const c10::impl::DeviceGuardImplInterface* impl =
       c10::impl::getDeviceGuardImpl(GetPrivateUse1DeviceType());
-  TT_CHECK_THROW(impl != nullptr, error::kInternal)
+  TT_CHECK_THROW(  // ERROR_COV_INFEASIBLE=TpuDeviceGuardImpl is statically
+                   // registered via C10_REGISTER_GUARD_IMPL.
+      impl != nullptr, error::kInternal)
       << "TPU DeviceGuardImpl not found";
   impl->exchangeStream(MakeStream(*impl, stream_id, device_index));
 }
@@ -215,7 +214,9 @@ void PySetCurrentStreamId(int64_t stream_id, std::optional<int> device_index) {
 void PySynchronizeStream(int64_t stream_id, std::optional<int> device_index) {
   const c10::impl::DeviceGuardImplInterface* impl =
       c10::impl::getDeviceGuardImpl(GetPrivateUse1DeviceType());
-  TT_CHECK_THROW(impl != nullptr, error::kInternal)
+  TT_CHECK_THROW(  // ERROR_COV_INFEASIBLE=TpuDeviceGuardImpl is statically
+                   // registered via C10_REGISTER_GUARD_IMPL.
+      impl != nullptr, error::kInternal)
       << "TPU DeviceGuardImpl not found";
   impl->synchronizeStream(MakeStream(*impl, stream_id, device_index));
 }
@@ -249,6 +250,24 @@ py::dict PyGetLocalDeviceAttributes() {
   }
 
   return attrs;
+}
+
+void PySetManualSeed(uint64_t seed) { TT_THROW_IF_ERROR(SetManualSeed(seed)); }
+
+void PySetManualSeedAll(uint64_t seed) {
+  TT_THROW_IF_ERROR(SetManualSeedAll(seed));
+}
+
+void PySetRngState(at::Tensor state, int device_index) {
+  TT_ASSIGN_OR_THROW(at::Generator * gen,
+                     GetDefaultDeviceGenerator(device_index));
+  gen->set_state(state);
+}
+
+void PySetExportModeDefaultDeviceGenerator(at::Generator gen,
+                                           int device_index) {
+  TT_THROW_IF_ERROR(
+      SetExportModeDefaultDeviceGenerator(std::move(gen), device_index));
 }
 
 }  // namespace
@@ -448,11 +467,9 @@ TT_PYBIND11_MODULE(_device_ops_backend, m) {
       "_hbm_usage_summary",
       []() { return CompilationCache::GetInstance().HbmUsageSummary(); },
       "Return the total HBM usage of the compilation cache.");
-  m.def(
-      "manual_seed", [](uint64_t seed) { SetManualSeed(seed); },
-      py::arg("seed"),
-      "Manually set the seed for the generator of the current device.");
-  m.def("manual_seed_all", &SetManualSeedAll, py::arg("seed"),
+  m.def("manual_seed", &PySetManualSeed, py::arg("seed"),
+        "Manually set the seed for the generator of the current device.");
+  m.def("manual_seed_all", &PySetManualSeedAll, py::arg("seed"),
         "Manually set the seed for all generators (one per device).");
 
   m.def(
@@ -460,26 +477,21 @@ TT_PYBIND11_MODULE(_device_ops_backend, m) {
       [](int device_index) -> at::Tensor {
         // Gets the current internal state of the generator for a given device
         // index. The internal state is returned as a CPU byte tensor.
-        const at::Generator& gen = GetDefaultDeviceGenerator(device_index);
-        return gen.get_state();
+        TT_ASSIGN_OR_THROW(const at::Generator* gen,
+                           GetDefaultDeviceGenerator(device_index));
+        return gen->get_state();
       },
       py::arg("device_index"), "Get RNG state for the given device index.");
 
-  m.def(
-      "set_rng_state",
-      [](at::Tensor state, int device_index) {
-        // Sets the internal state of the generator for a given device index.
-        // The new internal state must be a CPU byte tensor.
-        at::Generator& gen = GetDefaultDeviceGenerator(device_index);
-        gen.set_state(state);
-      },
-      py::arg("state"), py::arg("device_index"),
-      "Set RNG state for the given device index.");
+  m.def("set_rng_state", &PySetRngState, py::arg("state"),
+        py::arg("device_index"), "Set RNG state for the given device index.");
 
   m.def(
       "get_default_generator",
       [](int device_index) -> at::Generator {
-        return GetDefaultDeviceGenerator(device_index);
+        TT_ASSIGN_OR_THROW(at::Generator * gen,
+                           GetDefaultDeviceGenerator(device_index));
+        return *gen;
       },
       py::arg("device_index"),
       "Get the default generator for the given device index.");
@@ -487,20 +499,19 @@ TT_PYBIND11_MODULE(_device_ops_backend, m) {
   m.def(
       "make_export_mode_placeholder_generator",
       [](int device_index) -> at::Generator {
-        return MakeExportModePlaceholderGenerator(device_index);
+        TT_ASSIGN_OR_THROW(at::Generator gen,
+                           MakeExportModePlaceholderGenerator(device_index));
+        return gen;
       },
       py::arg("device_index"),
       "Construct an export mode placeholder generator for the given device"
       " index.");
 
-  m.def(
-      "set_export_mode_default_device_generator",
-      [](at::Generator gen, int device_index) {
-        SetExportModeDefaultDeviceGenerator(std::move(gen), device_index);
-      },
-      py::arg("generator"), py::arg("device_index"),
-      "Sets the export-mode default generator override for the given device"
-      " index.");
+  m.def("set_export_mode_default_device_generator",
+        &PySetExportModeDefaultDeviceGenerator, py::arg("generator"),
+        py::arg("device_index"),
+        "Sets the export-mode default generator override for the given device"
+        " index.");
 
   PyBindClass<CacheEntryStats>(m, "CacheEntryStats")
       .def_property_readonly(
@@ -553,11 +564,15 @@ TT_PYBIND11_MODULE(_device_ops_backend, m) {
       "Returns True if this is an optimized build (compiled with -c opt / "
       "NDEBUG defined).");
 
-  py::enum_<CorePinningMode>(GetPyBindHandle(m), "CorePinningMode")
+  py::native_enum<CorePinningMode>(
+      // TODO(b/593055793): Pass GetPyBindHandle(m) directly.
+      py::reinterpret_borrow<py::object>(GetPyBindHandle(m)), "CorePinningMode",
+      "enum.Enum")
       .value("UNPINNED", CorePinningMode::kUnpinned)
       .value("TENSOR_CORE", CorePinningMode::kTensorCore)
       .value("SPARSE_CORE", CorePinningMode::kSparseCore)
-      .export_values();
+      .export_values()
+      .finalize();
 
   m.def("_set_core_pinning_mode", &SetCorePinningMode, py::arg("device_index"),
         py::arg("stream_id"), py::arg("pinned"),

@@ -276,6 +276,7 @@ torch_tpu_py_library(
     srcs = ["compile.py"],
     deps = [
         ":device_utils",
+        ":flags",
         ":target",
         "//perflab/steps:common",
         "//shims/torch:pytorch",

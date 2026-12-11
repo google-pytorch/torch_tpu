@@ -30,7 +30,6 @@
 
 #include "absl/base/no_destructor.h"
 #include "absl/cleanup/cleanup.h"
-#include "absl/log/absl_check.h"
 #include "absl/log/absl_log.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
@@ -42,9 +41,11 @@
 #include "csrc/common/fingerprint_utils.h"
 #include "csrc/common/tpu_subslice_utils.h"
 #include "csrc/pjrt/pjrt_state.h"
+#include "xla/pjrt/pjrt_abi_version.h"
 #include "xla/pjrt/pjrt_client.h"
 #include "xla/pjrt/pjrt_device_dimensions.h"
 #include "xla/pjrt/pjrt_executable.h"
+#include "xla/pjrt/proto/pjrt_abi_version.pb.h"
 #include "xla/tsl/platform/env.h"
 #include "xla/tsl/platform/file_system.h"
 
@@ -69,14 +70,9 @@ std::ostream& operator<<(std::ostream& os, const CacheTier tier) {
   }
 }
 
-// Returns the PjRt version string.
-[[nodiscard]] static std::string GetPjRtVersion() {
-  TT_ASSIGN_OR_CRASH(  // CRASH_OK
-      xla::PjRtClient* const client, PjrtBackend::GetInstance().GetClient(),
-      _ << "PjRtClient must be initialized before accessing the tier-2 cache");
-
+absl::StatusOr<std::string> GetPjRtVersion(const xla::PjRtClient& client) {
   // Get the PjRt C API version.
-  const auto attrib_opt = client->plugin_attributes();
+  const auto attrib_opt = client.plugin_attributes();
   const auto attrib = attrib_opt.has_value()
                           ? *attrib_opt
                           : xla::PjRtPluginAttributes{
@@ -84,15 +80,36 @@ std::ostream& operator<<(std::ostream& os, const CacheTier tier) {
                                 .pjrt_c_api_minor_version = 0,
                             };
 
+  // Get the runtime ABI fingerprint. Only a plugin without the ABI-version
+  // extension has none.
+  std::string abi_fingerprint = "unavailable";
+  const absl::StatusOr<std::unique_ptr<xla::PjRtRuntimeAbiVersion>>
+      abi_version = client.RuntimeAbiVersion();
+  if (abi_version.ok()) {
+    TT_ASSIGN_OR_RETURN(const xla::PjRtRuntimeAbiVersionProto abi_proto,
+                        (*abi_version)->ToProto());
+    abi_fingerprint = absl::StrCat(
+        absl::Hex(FingerprintCat(abi_proto.platform(), abi_proto.version()),
+                  absl::kZeroPad16));
+  } else if (!absl::IsUnimplemented(abi_version.status())) {
+    TT_RETURN_IF_ERROR(abi_version.status());
+  }
+
   // Get the full version string.
-  return absl::StrCat(client->platform_version(),
+  return absl::StrCat(client.platform_version(),
                       "\nC API version: ", attrib.pjrt_c_api_major_version, ".",
-                      attrib.pjrt_c_api_minor_version);
+                      attrib.pjrt_c_api_minor_version,
+                      "\nRuntime ABI fingerprint: ", abi_fingerprint);
 }
 
 FingerprintType GetTorchTpuBinaryFingerprint() {
   static const FingerprintType fingerprint = []() {
-    const std::string pjrt_version = GetPjRtVersion();
+    TT_ASSIGN_OR_CRASH(  // CRASH_OK
+        xla::PjRtClient* const client, PjrtBackend::GetInstance().GetClient(),
+        _ << "PjRtClient must be initialized before accessing the tier-2 "
+             "cache");
+    TT_ASSIGN_OR_CRASH(  // CRASH_OK=the cache key must not miss the runtime ABI
+        const std::string pjrt_version, GetPjRtVersion(*client));
     // The fingerprint has two components: the TorchTPU binary version and the
     // PjRt version.  Whenever either changes, we invalidate the tier-2 cache
     // to be safe.
@@ -129,7 +146,7 @@ absl::StatusOr<SharedLoadedExecutableWithMetadata> LoadSerializedExecutable(
 }
 
 absl::Status AtomicWriteToCacheFile(const std::string& cache_entry_path,
-                                    const std::string& serialized_data) {
+                                    const std::string_view serialized_data) {
   ABSL_VLOG(1) << "Writing serialized executable to " << cache_entry_path;
 
   // Use tsl::Env so that we can support writing to remote files as well as
@@ -147,11 +164,14 @@ absl::Status AtomicWriteToCacheFile(const std::string& cache_entry_path,
   // AtomicWriteToCacheFile() is called in rapid succession with the same
   // host/pid/thread/timestamp combination.
   static std::atomic<int> counter = 0;
-  TT_RET_CHECK(env->CreateUniqueFileName(
-                   &temp_file_path,                                 // prefix
-                   absl::StrCat(".", counter.fetch_add(1), ".tmp")  // suffix
-                   ),
-               error::kInternal)
+  TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=Only reachable on a non-deterministic
+                 // microsecond+tid+pid+counter temp filename collision.
+      env->CreateUniqueFileName(
+          &temp_file_path,  // prefix
+          absl::StrCat(".", counter.fetch_add(1, std::memory_order_relaxed),
+                       ".tmp")  // suffix
+          ),
+      error::kInternal)
       << "failed to create unique temp file for " << cache_entry_path;
 
   {

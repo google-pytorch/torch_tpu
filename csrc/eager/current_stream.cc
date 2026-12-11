@@ -25,8 +25,6 @@ namespace torch_tpu {
 
 namespace {
 
-constexpr int kMaxDevices = 8;
-
 // TODO: make this per-python-thread.
 // clang-format off
 // NOLINTNEXTLINE(whitespace/line_length)

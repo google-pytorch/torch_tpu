@@ -19,7 +19,7 @@ on:
   workflow_dispatch:
     inputs:
       benchmark_filter:
-        description: "Regex to filter by benchmark name (e.g., 'torch_benchmarks_shard_00_of_16')."
+        description: "Regex to filter by benchmark name (e.g., 'torch_benchmarks_shard_00_of_16'). Empty runs every benchmark but the B200 batch sweep; pass '^batch_sweep_' to run only the sweep, which runs on gpu-b200 only (a filter containing 'batch_sweep' skips the TPU benchmarks job)."
         required: false
         type: string
         default: ""
@@ -42,6 +42,10 @@ on:
   schedule:
     - cron: "0 0 * * *"           # Daily 00:00 UTC: full TPU + GPU baseline
     - cron: "0 4,8,12,16,20 * * *" # Every 4h (except 00:00 UTC): fast compiled TPU lane of the torch_* benchmarks
+    # Daily 06:00 UTC: the B200 batch sweep (the batch_sweep_* benchmarks)
+    # only. It gets its own run so that its 9 long shards do not delay the
+    # 00:00 GPU baseline on the shared B200 runners, which finishes by ~05:00.
+    - cron: "0 6 * * *"
 
 permissions:
   contents: read
@@ -51,7 +55,7 @@ jobs:
     name: Build torch_tpu wheel
     runs-on: linux-x86-n4-16
     container:
-      image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build@sha256:dddf008479144c57182b56a6d00bfc1f38f8f2ef206e2bc26ff6c0a401ded47e"  # Tag infrastructure-public-image-083516c6af6a (built 2026-10-13)
+      image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build@sha256:b2c17f237085d2c4da3934d5b1a3e0c776e032a1e6720050d4fd64b99384e449"  # Tag infrastructure-public-image-ba4c011a794e (built 2026-11-30)
       # Disable ipc isolation to prevent shm limit issues.
       options: --ipc=host
     permissions:
@@ -79,14 +83,16 @@ jobs:
   run_tpu_benchmarks:
     name: Run TorchTPU TPU benchmarks
     needs: [build_wheel]
-    if: ${{ !inputs.environment_filter || contains(inputs.environment_filter, 'tpu') }}
+    # The 06:00 UTC run is the GPU batch sweep only, and so is a manual run
+    # whose benchmark_filter selects the sweep, which has no TPU environment.
+    if: ${{ github.event.schedule != '0 6 * * *' && !contains(inputs.benchmark_filter, 'batch_sweep') && (!inputs.environment_filter || contains(inputs.environment_filter, 'tpu')) }}
     permissions:
       contents: read
       pull-requests: write
-    uses: google-ml-infra/bap/.github/workflows/run-benchmarks.yaml@df45de4a2390d7510af1e9d747f47cd6f6b9bb94 # main
+    uses: google-ml-infra/bap/.github/workflows/run-benchmarks.yaml@2d9c9f79db77f1896526008e8a30e181fa39ab6d # main
     with:
       registry_file: "perflab/benchmark_registry.pbtxt"
-      bap_ref: "df45de4a2390d7510af1e9d747f47cd6f6b9bb94"
+      bap_ref: "2d9c9f79db77f1896526008e8a30e181fa39ab6d"
       # The 4-hourly lane runs only the torch_* benchmarks (the model shards
       # and the distributed benchmarks), not the layer shards. The filter
       # selects benchmarks whose names start with torch_.
@@ -104,26 +110,33 @@ jobs:
       runner: "linux-x86-n4-16"
       # absltest rejects a TEST_RANDOMIZE_ORDERING_SEED that is not a positive
       # integer, so the run ID rather than the commit SHA seeds the test order.
+      # Scope both the 4-hourly schedule and autobisect dispatches (which set
+      # bisect_run_id in custom_metadata) to compiled-only cases so bisect
+      # steps match the compiled regression config and ignore unrelated eager
+      # failures.
       custom_env_vars: |
         TORCH_TPU_WHEEL=${{ needs.build_wheel.outputs.gcs_wheel_path }}
         TORCH_TPU_PYTHON_VERSION=3.12
         TORCH_TPU_BENCHMARK_ORDER_SEED=${{ needs.build_wheel.outputs.resolved_sha }}
         TEST_RANDOMIZE_ORDERING_SEED=${{ github.run_id }}
-        TESTBRIDGE_TEST_ONLY=${{ (github.event_name == 'schedule' && github.event.schedule != '0 0 * * *') && '*_compiled' || '' }}
+        TESTBRIDGE_TEST_ONLY=${{ ((github.event_name == 'schedule' && github.event.schedule != '0 0 * * *') || (github.event_name == 'workflow_dispatch' && fromJSON(inputs.custom_metadata || '{}').bisect_run_id)) && '*_compiled' || '' }}
 
   run_gpu_benchmarks:
     name: Run GPU baseline benchmarks
     # The GPU benchmarks also import torch_tpu, so they need the wheel too.
     needs: [build_wheel]
-    if: ${{ (github.event_name == 'workflow_dispatch' && (!inputs.environment_filter || contains(inputs.environment_filter, 'gpu'))) || github.event.schedule == '0 0 * * *' }}
+    if: ${{ (github.event_name == 'workflow_dispatch' && (!inputs.environment_filter || contains(inputs.environment_filter, 'gpu'))) || github.event.schedule == '0 0 * * *' || github.event.schedule == '0 6 * * *' }}
     permissions:
       contents: read
       pull-requests: write
-    uses: google-ml-infra/bap/.github/workflows/run-benchmarks.yaml@df45de4a2390d7510af1e9d747f47cd6f6b9bb94 # main
+    uses: google-ml-infra/bap/.github/workflows/run-benchmarks.yaml@2d9c9f79db77f1896526008e8a30e181fa39ab6d # main
     with:
       registry_file: "perflab/benchmark_registry.pbtxt"
-      bap_ref: "df45de4a2390d7510af1e9d747f47cd6f6b9bb94"
-      benchmark_filter: ${{ inputs.benchmark_filter }}
+      bap_ref: "2d9c9f79db77f1896526008e8a30e181fa39ab6d"
+      # The 06:00 UTC run runs only the batch sweep, and every other run
+      # without a benchmark_filter runs everything else (BAP matches the filter
+      # with Python's re.search).
+      benchmark_filter: ${{ inputs.benchmark_filter || (github.event.schedule == '0 6 * * *' && '^batch_sweep_' || '^(?!batch_sweep_)') }}
       environment_filter: ${{ inputs.environment_filter || 'gpu-b200' }}
       # experiment_ref is pinned to a commit SHA, so BAP would otherwise record
       # the SHA as the result's branch. When experiment_ref is unset, default

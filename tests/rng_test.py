@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import math
 from unittest import mock
 
 from absl.testing import absltest
@@ -20,6 +21,7 @@ import torch
 from torch._subclasses import fake_tensor
 from torch_tpu._internal.device import _device_ops_backend
 from torch_tpu._internal.utils import annotations
+from torch_tpu._internal.utils import test_utils as utils
 from tests import seed_test_utils
 
 
@@ -146,7 +148,8 @@ class RngTest(seed_test_utils.RepeatableTest):
     device = torch.device("tpu")
     state = torch.tpu.get_rng_state(device).to(device)
     with self.assertRaisesRegex(
-        RuntimeError, "expect rng state to be a torch.ByteTensor"
+        RuntimeError,
+        r"set_rng_state\(\): expected rng state to be a CPU ByteTensor",
     ):
       torch.tpu.set_rng_state(state, device)
 
@@ -155,7 +158,8 @@ class RngTest(seed_test_utils.RepeatableTest):
     g = torch.Generator(device=device)
     state = g.get_state().to(device)
     with self.assertRaisesRegex(
-        RuntimeError, "expect rng state to be a torch.ByteTensor"
+        RuntimeError,
+        r"set_state\(\): expected rng state to be a CPU ByteTensor",
     ):
       g.set_state(state)
 
@@ -277,6 +281,188 @@ class RngTest(seed_test_utils.RepeatableTest):
       self.assertFalse(torch.equal(initial_state, new_state))
     else:
       self.assertTrue(torch.equal(initial_state, new_state))
+
+  @parameterized.named_parameters(
+      dict(testcase_name="float32", dtype=torch.float32),
+      dict(testcase_name="bfloat16", dtype=torch.bfloat16),
+      dict(testcase_name="complex64", dtype=torch.complex64),
+  )
+  def test_normal_distinct_mean_std_reuses_single_compilation(
+      self, dtype: torch.dtype
+  ):
+    device = torch.device("tpu")
+    torch.manual_seed(0)
+    buf = torch.empty(4096, dtype=dtype, device=device)
+    params = [(0.0, 0.5), (0.0, 1.5), (2.0, 0.25), (-1.5, 2.0), (5.0, 0.0)]
+    buf.normal_(mean=params[0][0], std=params[0][1])
+    samples = [buf.cpu()]
+    torch.accelerator.synchronize()
+
+    with utils.count_tpu_compilations(clear_cache=False) as compilations:
+      for mean, std in params[1:]:
+        buf.normal_(mean=mean, std=std)
+        samples.append(buf.cpu())
+
+    for (mean, std), sample in zip(params, samples, strict=True):
+      if std == 0.0:
+        expected_val = complex(mean, mean) if dtype.is_complex else mean
+        self.assertTrue(
+            torch.equal(sample, torch.full((4096,), expected_val, dtype=dtype))
+        )
+      elif dtype.is_complex:
+        real_imag = torch.view_as_real(sample).float()
+        expected_std = std / math.sqrt(2.0)
+        self.assertAlmostEqual(
+            real_imag.mean().item(), mean, delta=max(0.05, 0.1 * expected_std)
+        )
+        self.assertAlmostEqual(
+            real_imag.std().item(), expected_std, delta=0.15 * expected_std
+        )
+      else:
+        vals = sample.float()
+        self.assertAlmostEqual(
+            vals.mean().item(), mean, delta=max(0.05, 0.1 * std)
+        )
+        self.assertAlmostEqual(vals.std().item(), std, delta=0.15 * std)
+    self.assertEqual(compilations.count, 0)
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="float_tensor",
+          scalar_arg="mean",
+          use_out=False,
+          out_dtype=torch.float32,
+      ),
+      dict(
+          testcase_name="float_tensor_out",
+          scalar_arg="mean",
+          use_out=True,
+          out_dtype=torch.float32,
+      ),
+      dict(
+          testcase_name="float_tensor_out_complex",
+          scalar_arg="mean",
+          use_out=True,
+          out_dtype=torch.complex64,
+      ),
+      dict(
+          testcase_name="tensor_float",
+          scalar_arg="std",
+          use_out=False,
+          out_dtype=torch.float32,
+      ),
+      dict(
+          testcase_name="tensor_float_out",
+          scalar_arg="std",
+          use_out=True,
+          out_dtype=torch.float32,
+      ),
+  )
+  def test_normal_scalar_overloads_reuse_single_compilation(
+      self, scalar_arg: str, use_out: bool, out_dtype: torch.dtype
+  ):
+    device = torch.device("tpu")
+    torch.manual_seed(0)
+    shape = (4096,)
+    out = (
+        torch.empty(shape, dtype=out_dtype, device=device) if use_out else None
+    )
+
+    if scalar_arg == "mean":
+      std_val = 0.0 if out_dtype.is_complex else 0.5
+      tensor_arg = torch.full(
+          shape, std_val, dtype=torch.float32, device=device
+      )
+      scalars = [1.0, 2.5, -3.0, 5.0]
+    else:
+      tensor_arg = torch.full(shape, 1.0, dtype=torch.float32, device=device)
+      scalars = [0.5, 1.5, 0.25, 0.0]
+
+    def run(val: float) -> torch.Tensor:
+      args = (val, tensor_arg) if scalar_arg == "mean" else (tensor_arg, val)
+      if out is not None:
+        torch.normal(*args, out=out)
+        return out.cpu()
+      return torch.normal(*args).cpu()
+
+    samples = [run(scalars[0])]
+    torch.accelerator.synchronize()
+
+    with utils.count_tpu_compilations(clear_cache=False) as compilations:
+      for val in scalars[1:]:
+        samples.append(run(val))
+
+    for val, sample in zip(scalars, samples, strict=True):
+      if out_dtype.is_complex:
+        self.assertTrue(
+            torch.equal(
+                sample, torch.full(shape, complex(val, 0.0), dtype=out_dtype)
+            )
+        )
+      elif scalar_arg == "mean":
+        self.assertAlmostEqual(sample.mean().item(), val, delta=0.1)
+        self.assertAlmostEqual(sample.std().item(), 0.5, delta=0.1)
+      elif val == 0.0:
+        self.assertTrue(torch.equal(sample, torch.full(shape, 1.0)))
+      else:
+        self.assertAlmostEqual(
+            sample.mean().item(), 1.0, delta=max(0.05, 0.1 * val)
+        )
+        self.assertAlmostEqual(sample.std().item(), val, delta=0.15 * val)
+    self.assertEqual(compilations.count, 0)
+
+  @parameterized.named_parameters(
+      dict(testcase_name="float32", dtype=torch.float32),
+      dict(testcase_name="bfloat16", dtype=torch.bfloat16),
+      dict(testcase_name="complex64", dtype=torch.complex64),
+  )
+  def test_normal_zero_std_special_values_and_compile(self, dtype: torch.dtype):
+    device = torch.device("tpu")
+
+    zero = torch.empty(8, dtype=dtype, device=device).normal_(0.0, 0.0).cpu()
+    self.assertTrue(torch.equal(zero, torch.zeros(8, dtype=dtype)))
+
+    inf_t = (
+        torch.empty(8, dtype=dtype, device=device)
+        .normal_(float("inf"), 0.0)
+        .cpu()
+    )
+    if dtype.is_complex:
+      self.assertTrue(torch.isposinf(inf_t.real).all())
+      self.assertTrue(torch.isposinf(inf_t.imag).all())
+    else:
+      self.assertTrue(torch.isposinf(inf_t).all())
+
+    nan_t = (
+        torch.empty(8, dtype=dtype, device=device)
+        .normal_(float("nan"), 0.0)
+        .cpu()
+    )
+    self.assertTrue(torch.isnan(nan_t).all())
+
+    compiled_inplace = torch.compile(
+        lambda t: t.normal_(3.0, 0.0), backend="tpu", fullgraph=True
+    )
+    out = compiled_inplace(torch.empty(8, dtype=dtype, device=device)).cpu()
+    expected_val = complex(3.0, 3.0) if dtype.is_complex else 3.0
+    self.assertTrue(
+        torch.equal(out, torch.full((8,), expected_val, dtype=dtype))
+    )
+
+  def test_normal_empty_and_partial_view_inplace(self):
+    device = torch.device("tpu")
+
+    empty = torch.empty(0, dtype=torch.float32, device=device).normal_(1.0, 2.0)
+    self.assertEqual(empty.shape, (0,))
+
+    # Materialize base first so write-back buffer donation is exercised.
+    base = torch.zeros(16, dtype=torch.float32, device=device)
+    _ = base.cpu()
+    base[4:12].normal_(5.0, 0.0)
+    base_cpu = base.cpu()
+    self.assertTrue(torch.equal(base_cpu[:4], torch.zeros(4)))
+    self.assertTrue(torch.equal(base_cpu[4:12], torch.full((8,), 5.0)))
+    self.assertTrue(torch.equal(base_cpu[12:], torch.zeros(4)))
 
 
 if __name__ == "__main__":

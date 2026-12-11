@@ -44,6 +44,7 @@
 #include "csrc/common/dtype.h"
 #include "csrc/common/error_utils.h"
 #include "csrc/common/fixed_size_span.h"
+#include "csrc/common/to_string.h"
 #include "csrc/common/utils.h"
 #include "csrc/eager/device_buffer.h"
 #include "csrc/eager/op_dispatcher.h"
@@ -140,6 +141,24 @@ int64_t VmemArrayBytes(int64_t rows, int64_t cols, int64_t elem_size) {
          elem_size;
 }
 
+// Maps StableHLO precision to Mosaic's contraction precision for f32 inputs.
+// Returns std::nullopt for non-f32 inputs or DEFAULT precision, selecting
+// Mosaic's default single-pass BF16 contraction.
+[[nodiscard]] std::optional<kiln::ContractPrecision> GetContractPrecision(
+    const bool is_f32, const mlir::stablehlo::Precision precision) {
+  if (!is_f32) {
+    return std::nullopt;
+  }
+  switch (precision) {
+    case mlir::stablehlo::Precision::HIGHEST:  // EXPLICIT_PRECISION_OK=sdpa
+      return kiln::ContractPrecision::kFP32;
+    case mlir::stablehlo::Precision::HIGH:  // EXPLICIT_PRECISION_OK=sdpa
+      return kiln::ContractPrecision::kBF16x3;
+    case mlir::stablehlo::Precision::DEFAULT:  // EXPLICIT_PRECISION_OK=sdpa
+      return std::nullopt;
+  }
+}
+
 // The parameters of a flash attention call, other than the tile sizes, that
 // determine the VMEM footprint of its kernels.
 struct TileVmemParams {
@@ -155,6 +174,7 @@ struct TileVmemParams {
   bool mask_kv_broadcast = false;
   bool has_dropout = false;
   bool is_backward = false;
+  bool has_multipass_contraction = false;
 };
 
 int64_t MaskBlockBytes(const TileVmemParams& params, int64_t qt, int64_t kt) {
@@ -165,12 +185,19 @@ int64_t MaskBlockBytes(const TileVmemParams& params, int64_t qt, int64_t kt) {
                         params.mask_kv_broadcast ? 1 : kt, params.elem_size);
 }
 
+// Number of 128-lane head-dim chunks, capped at 2 for the multi-pass allowance.
+int64_t MultipassHeadDimChunks(const TileVmemParams& params) {
+  return std::min<int64_t>(
+      2, llvm::divideCeil(std::max(params.qk_head_dim, params.vo_head_dim),
+                          kLanes));
+}
+
 // The estimates below are upper bounds of the scoped VMEM that the flash
 // attention kernels need for [qt, kt] tiles. They follow the kernel specs:
 // Mosaic double buffers the blocks of the pipelined operands, allocates the
 // scratch operands once, and spills the vector values that don't fit in vregs
 // to VMEM. The allowances for the spilled values are calibrated against the
-// scoped VMEM that XLA reports for the kernels on TPU v7.
+// scoped VMEM that XLA reports for the kernels on TPU v5e and TPU v7.
 
 int64_t EstimateForwardVmemBytes(const TileVmemParams& params, int64_t qt,
                                  int64_t kt) {
@@ -193,13 +220,19 @@ int64_t EstimateForwardVmemBytes(const TileVmemParams& params, int64_t qt,
   //    values (K / V tiles, PV, new row statistics).
   //  * One f32 logits-shaped tile, as P is computed in place of S. It is sized
   //    [qt, kt] rather than [qt, kc], as the scheduler overlaps the [qt, kc]
-  //    sub-blocks of the unrolled KV loop. Dropout adds ~5 more for the
-  //    per-element intermediates of its keep mask.
+  //    sub-blocks of the unrolled KV loop. Multi-pass f32 contractions
+  //    (kBF16x3 / kFP32) keep up to 1 more logits-shaped tile live for head
+  //    dims <= 128 and 2 for head dims > 128 (measured on TPU v5e and v7 up to
+  //    d = 256); dropout adds ~5 more for the per-element intermediates of its
+  //    keep mask.
   //  * The f32 [qt, kc] mask sub-block (zero-padded on a ragged tail), which
   //    is live alongside S.
-  int64_t value_bytes =
-      2 * VmemArrayBytes(qt, d_qk, elem_size) + scratch_bytes +
-      (params.has_dropout ? 6 : 1) * VmemArrayBytes(qt, kt, kF32Bytes);
+  const int64_t num_logits_tiles =
+      (params.has_dropout ? 6 : 1) +
+      (params.has_multipass_contraction ? MultipassHeadDimChunks(params) : 0);
+  int64_t value_bytes = 2 * VmemArrayBytes(qt, d_qk, elem_size) +
+                        scratch_bytes +
+                        num_logits_tiles * VmemArrayBytes(qt, kt, kF32Bytes);
   if (params.has_mask) {
     value_bytes += VmemArrayBytes(qt, GetKvComputeTileSize(kt), kF32Bytes);
   }
@@ -218,11 +251,17 @@ int64_t BackwardQkvdoBytes(const TileVmemParams& params, int64_t qt,
 }
 
 // The f32 [qt, kt] logits-shaped tiles that the backward kernels spill (S / P,
-// dP and dS). Dropout adds the intermediates of its keep mask and of applying
-// it to P and dP.
+// dP and dS). Multi-pass f32 contractions (kBF16x3 / kFP32) keep up to 2 more
+// logits-shaped tiles live for head dims <= 128 and 3 for head dims > 128
+// (measured on TPU v5e and v7 up to d = 256), and dropout adds the
+// intermediates of its keep mask and of applying it to P and dP.
 int64_t BackwardLogitsBytes(const TileVmemParams& params, int64_t qt,
                             int64_t kt) {
-  return (params.has_dropout ? 12 : 3) * VmemArrayBytes(qt, kt, kF32Bytes);
+  const int64_t num_logits_tiles =
+      (params.has_dropout ? 12 : 3) + (params.has_multipass_contraction
+                                           ? 1 + MultipassHeadDimChunks(params)
+                                           : 0);
+  return num_logits_tiles * VmemArrayBytes(qt, kt, kF32Bytes);
 }
 
 // The dK / dV kernel (see CreateBackwardDkvKernel).
@@ -341,7 +380,8 @@ absl::Status ValidateDtype(at::ScalarType dtype) {
     return absl::OkStatus();
   }
   return TT_ERROR(error::kPythonNotImplementedError)
-         << "unsupported dtype for sdpa custom kernel";
+         << "expected query dtype to be float32 or bfloat16, got "
+         << ToString(dtype);
 }
 
 mlir::MlirOp PadSequenceDim(mlir::MlirOp input, int64_t seq_dim,
@@ -395,19 +435,23 @@ mlir::MlirOp PadBias(mlir::MlirOp bias, int64_t padded_q_len,
 
 Tiling CreateTiling(mlir::MlirOp query, mlir::MlirOp key, mlir::MlirOp value,
                     const std::optional<mlir::MlirOp>& attn_bias,
-                    bool is_backward, bool has_dropout, TileShape shape) {
+                    bool is_backward, bool has_dropout, TileShape shape,
+                    const mlir::stablehlo::Precision precision) {
   const auto query_type = GetTensorTypeOrDie(query);
   const auto key_type = GetTensorTypeOrDie(key);
   const auto value_type = GetTensorTypeOrDie(value);
   const int64_t q_seq_len = query_type.getShape()[query_type.getRank() - 2];
   const int64_t k_seq_len = key_type.getShape()[key_type.getRank() - 2];
+  const bool is_f32 = query_type.getElementType().isF32();
   TileVmemParams params{
       .qk_head_dim = query_type.getShape()[query_type.getRank() - 1],
       .vo_head_dim = value_type.getShape()[value_type.getRank() - 1],
-      .elem_size = query_type.getElementType().isF32() ? 4 : 2,
+      .elem_size = is_f32 ? 4 : 2,
       .has_mask = attn_bias.has_value(),
       .has_dropout = has_dropout,
       .is_backward = is_backward,
+      .has_multipass_contraction =
+          GetContractPrecision(is_f32, precision).has_value(),
   };
   if (attn_bias.has_value()) {
     // As in CreateFlashAttnConfig, size-1 dims of the mask are broadcast.
@@ -437,8 +481,8 @@ mlir::MlirOp PackPhiloxPairTo4xI32(mlir::MlirOp pair_i64) {
 }
 
 // Packs `philox_seed` and `philox_offset` into a 4-element i32 tensor. The
-// inputs may be 0-d (e.g. from the torch.compile meta function) or have shape
-// [1] (from the eager forward kernel).
+// inputs are 0-d scalars (matching PyTorch's SDPA meta functions), and may also
+// have shape [1] if passed by a caller directly.
 mlir::MlirOp PackPhiloxSeedAndOffsetTo4xI32(mlir::MlirOp philox_seed,
                                             mlir::MlirOp philox_offset) {
   return PackPhiloxPairTo4xI32(mlir::stablehlo::Concatenate(
@@ -455,7 +499,7 @@ absl::StatusOr<FlashAttnConfig> CreateFlashAttnConfig(
     const Tiling& tiling, mlir::stablehlo::Precision precision) {
   if (is_causal && attn_bias.has_value()) {
     return TT_ERROR(error::kInvalidArgument)
-           << "Causal mask and attn bias are mutually exclusive.";
+           << "causal mask and attention bias are mutually exclusive";
   }
 
   auto query_type = GetTensorTypeOrDie(query);
@@ -480,7 +524,9 @@ absl::StatusOr<FlashAttnConfig> CreateFlashAttnConfig(
 
   if (num_heads % kv_num_heads != 0) {
     return TT_ERROR(error::kInvalidArgument)
-           << "num_heads must be divisible by kv_num_heads for MQA/GQA";
+           << "expected num_heads to be divisible by kv_num_heads for MQA/GQA, "
+              "got num_heads="
+           << num_heads << " and kv_num_heads=" << kv_num_heads;
   }
 
   FlashAttnConfig config;
@@ -488,15 +534,8 @@ absl::StatusOr<FlashAttnConfig> CreateFlashAttnConfig(
   TT_ASSIGN_OR_RETURN(const mlir::ElementType element_type,
                       GetElementType(query));
   TT_ASSIGN_OR_RETURN(config.element_type, ToKilnDType(element_type));
-  if (config.element_type == kiln::f32) {
-    if (precision ==
-        mlir::stablehlo::Precision::HIGHEST) {  // EXPLICIT_PRECISION_OK=sdpa
-      config.precision = kiln::ContractPrecision::kFP32;
-    } else if (precision == mlir::stablehlo::Precision::
-                                HIGH) {  // EXPLICIT_PRECISION_OK=sdpa
-      config.precision = kiln::ContractPrecision::kBF16x3;
-    }
-  }
+  config.precision =
+      GetContractPrecision(config.element_type == kiln::f32, precision);
   config.batch_size = batch_size;
   config.num_heads = num_heads;
   config.kv_num_heads = kv_num_heads;
@@ -632,10 +671,10 @@ CreateFlashAttentionKernelImpl(const at::Tensor& query, const at::Tensor& key,
       rng_state_mlir = inputs[idx++];
     }
 
-    const auto tiling =
-        CreateTiling(query_mlir, key_mlir, value_mlir, attn_bias_mlir,
-                     /*is_backward=*/false, has_dropout,
-                     is_causal ? TileShape::kSquare : TileShape::kAny);
+    const auto tiling = CreateTiling(
+        query_mlir, key_mlir, value_mlir, attn_bias_mlir, /*is_backward=*/false,
+        has_dropout, is_causal ? TileShape::kSquare : TileShape::kAny,
+        precision);
     TT_ASSIGN_OR_RETURN(
         FlashAttnConfig config,
         CreateFlashAttnConfig(query_mlir, key_mlir, value_mlir, attn_bias_mlir,
@@ -668,8 +707,10 @@ CreateFlashAttentionKernelImpl(const at::Tensor& query, const at::Tensor& key,
       mlir::Type i64_type = builder.getOpBuilder().getI64Type();
       mlir::MlirOp state_i64 =
           mlir::stablehlo::ConvertElementType(*rng_state_mlir, i64_type);
-      philox_seed_mlir = mlir::stablehlo::Slice(state_i64, {0}, {1}, {1});
-      philox_offset_mlir = mlir::stablehlo::Slice(state_i64, {1}, {2}, {1});
+      philox_seed_mlir = mlir::stablehlo::Reshape(
+          mlir::stablehlo::Slice(state_i64, {0}, {1}, {1}), {});
+      philox_offset_mlir = mlir::stablehlo::Reshape(
+          mlir::stablehlo::Slice(state_i64, {1}, {2}, {1}), {});
       operands.push_back(PackPhiloxPairTo4xI32(state_i64).getValue());
     }
     operands.push_back(query_4d.getValue());
@@ -725,7 +766,7 @@ CreateFlashAttentionKernelImpl(const at::Tensor& query, const at::Tensor& key,
     dispatch_inputs.push_back(*attn_bias);
   }
 
-  const Dimensions seed_dims = {1};
+  const Dimensions seed_dims = {};
   std::vector<mlir::ElementType> out_dtypes = {out_dtype};
   std::vector<absl::Span<const int64_t>> out_dims_list = {out_dims};
   if (return_lse) {
@@ -850,9 +891,9 @@ CreateFlashAttentionBackwardKernel(
       philox_offset_mlir = inputs[idx++];
     }
 
-    const auto tiling =
-        CreateTiling(query_mlir, key_mlir, value_mlir, attn_bias_mlir,
-                     /*is_backward=*/true, has_dropout, TileShape::kAny);
+    const auto tiling = CreateTiling(query_mlir, key_mlir, value_mlir,
+                                     attn_bias_mlir, /*is_backward=*/true,
+                                     has_dropout, TileShape::kAny, precision);
     TT_ASSIGN_OR_RETURN(
         FlashAttnConfig config,
         CreateFlashAttnConfig(query_mlir, key_mlir, value_mlir, attn_bias_mlir,

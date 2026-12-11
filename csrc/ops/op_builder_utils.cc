@@ -47,10 +47,12 @@
 #include "csrc/common/dimension_types.h"
 #include "csrc/common/dtype.h"
 #include "csrc/common/error_utils.h"
+#include "csrc/common/mlir_error_utils.h"
 #include "csrc/common/to_string.h"
 #include "csrc/common/utils.h"
 #include "csrc/ops/python_context.h"
 #include "llvm/ADT/APFloat.h"
+#include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/SmallVectorExtras.h"
@@ -68,6 +70,7 @@
 #include "mlir/IR/MLIRContext.h"
 #include "mlir/IR/OperationSupport.h"
 #include "mlir/IR/OwningOpRef.h"
+#include "mlir/IR/Value.h"
 #include "mlir/IR/Verifier.h"
 #include "mlir/Pass/PassManager.h"
 #include "mlir/Support/DebugStringHelper.h"
@@ -96,6 +99,50 @@ namespace {
 template <typename T>
 std::complex<T> ToStdComplex(const c10::complex<T>& complex_value) {
   return std::complex<T>(complex_value.real(), complex_value.imag());
+}
+
+[[nodiscard]] std::string FormatElementTypeForError(
+    const mlir::Type element_type) {
+  if (const absl::StatusOr<mlir::ElementType> converted_element_type =
+          ConvertTo<mlir::ElementType>(element_type);
+      converted_element_type.ok()) {
+    return std::string(
+        torch_tpu::FormatElementTypeForError(*converted_element_type));
+  }
+  return ToString(element_type);
+}
+
+[[nodiscard]] std::string FormatTensorForError(
+    const mlir::RankedTensorType type, const stablehlo::Dimensions& dims) {
+  return absl::StrCat("a ", FormatElementTypeForError(type.getElementType()),
+                      " tensor with shape ", ToString(GetStaticShape(dims)));
+}
+
+// Formats a broadcast failure context for `ops`, listing operand shapes when
+// all operands are ranked tensors and at least one is non-scalar.
+[[nodiscard]] std::string FormatBroadcastFailure(
+    const absl::Span<const mlir::MlirOp> ops) {
+  bool has_non_scalar = false;
+  for (const mlir::MlirOp& op : ops) {
+    const auto ranked_tensor_type =
+        mlir::dyn_cast<mlir::RankedTensorType>(op.getType());
+    if (!ranked_tensor_type) {
+      return "failed to broadcast tensors";
+    }
+    if (!ranked_tensor_type.getShape().empty()) {
+      has_non_scalar = true;
+    }
+  }
+  if (!has_non_scalar) {
+    return "failed to broadcast tensors";
+  }
+
+  return absl::StrCat(
+      "failed to broadcast tensors with shapes ",
+      SequenceToReadableStr(ops, [](const mlir::MlirOp& op) {
+        return MlirShapeToString(
+            mlir::cast<mlir::RankedTensorType>(op.getType()).getShape());
+      }));
 }
 
 // Given a potential filename, extract the filename without extension and path.
@@ -406,6 +453,20 @@ Dimensions GetStaticShape(mlir::MlirOp input) {
   return GetStaticShape(GetDimensions(input));
 }
 
+absl::Status ValidateDynamicBoundsFitInt32(mlir::MlirOp op) {
+  const mlir::RankedTensorType type = GetTensorTypeOrDie(op);
+  const Dimensions static_shape = GetStaticShape(op);
+  for (int64_t dim = 0; dim < type.getRank(); ++dim) {
+    if (type.isDynamicDim(dim)) {
+      TT_RET_CHECK(static_shape[dim] <= std::numeric_limits<int32_t>::max(),
+                   error::kInvalidArgument)
+          << "bounded dynamic dimension " << dim << " upper bound "
+          << static_shape[dim] << " exceeds int32 maximum";
+    }
+  }
+  return absl::OkStatus();
+}
+
 StaticAtBounds MakeStaticAtBounds(mlir::MlirOp input) {
   const mlir::RankedTensorType type = GetTensorTypeOrDie(input);
   const stablehlo::Dimensions dims = GetDimensions(input);
@@ -442,6 +503,29 @@ mlir::MlirOp RestoreDynamicDimSizes(
     }
   }
   return operand;
+}
+
+mlir::MlirOp Slice(
+    mlir::MlirOp input, absl::Span<const int64_t> start_indices,
+    absl::Span<const int64_t> limit_indices, absl::Span<const int64_t> strides,
+    absl::Span<const std::optional<mlir::MlirOp>> out_runtime_sizes) {
+  const mlir::RankedTensorType input_type = GetTensorTypeOrDie(input);
+  ABSL_CHECK_EQ(  // CRASH_OK
+      static_cast<int64_t>(out_runtime_sizes.size()), input_type.getRank())
+      << "Expected out_runtime_sizes to match input rank. This is a TorchTPU "
+         "bug.";
+  const llvm::ArrayRef<int64_t> starts(start_indices.data(),
+                                       start_indices.size());
+  const llvm::ArrayRef<int64_t> limits(limit_indices.data(),
+                                       limit_indices.size());
+  const llvm::ArrayRef<int64_t> slice_strides(strides.data(), strides.size());
+  if (input_type.hasStaticShape()) {
+    return mlir::stablehlo::Slice(input, starts, limits, slice_strides);
+  }
+  StaticAtBounds static_input = MakeStaticAtBounds(input);
+  mlir::MlirOp sliced =
+      mlir::stablehlo::Slice(static_input.op, starts, limits, slice_strides);
+  return RestoreDynamicDimSizes(sliced, out_runtime_sizes);
 }
 
 mlir::MlirOp FillPastRuntimeSizes(
@@ -487,6 +571,55 @@ mlir::MlirOp FillPastRuntimeSizes(
   return mlir::stablehlo::Select(*in_bounds, input, fill_tensor);
 }
 
+mlir::MlirOp ResolveDynamicIndex(mlir::MlirOp operand, int64_t dim,
+                                 int64_t raw_index, int64_t wrapped_index) {
+  mlir::MlirBuilder& builder = operand.getBuilder();
+  const mlir::RankedTensorType type = GetTensorTypeOrDie(operand);
+  if (raw_index >= 0 || !type.isDynamicDim(dim)) {
+    return MakeScalarConstant(builder, wrapped_index, mlir::ElementType::I64);
+  }
+  mlir::MlirOp dim_size = mlir::stablehlo::ConvertElementType(
+      mlir::stablehlo::GetDimensionSize(operand, dim), mlir::ElementType::I64);
+  mlir::MlirOp offset =
+      MakeScalarConstant(builder, raw_index, mlir::ElementType::I64);
+  mlir::MlirOp zero = MakeScalarConstant(builder, 0, mlir::ElementType::I64);
+  mlir::MlirOp shifted = mlir::stablehlo::Add(dim_size, offset);
+  return mlir::stablehlo::Max(shifted, zero);
+}
+
+mlir::MlirOp ClampToTargetBounds(mlir::MlirOp operand, mlir::MlirOp target) {
+  const mlir::RankedTensorType target_type = GetTensorTypeOrDie(target);
+  const Dimensions operand_static = GetStaticShape(operand);
+  const Dimensions target_static = GetStaticShape(target);
+  ABSL_CHECK_EQ(operand_static.size(), target_static.size())  // CRASH_OK
+      << "Expected operand and target to have the same rank. This is a "
+         "TorchTPU bug.";
+
+  bool needs_clamp = false;
+  Dimensions limit_indices = operand_static;
+  for (size_t i = 0; i < operand_static.size(); ++i) {
+    if (operand_static[i] > target_static[i]) {
+      limit_indices[i] = target_static[i];
+      needs_clamp = true;
+    }
+  }
+  if (!needs_clamp) {
+    return operand;
+  }
+
+  StaticAtBounds static_operand = MakeStaticAtBounds(operand);
+  const Dimensions starts(operand_static.size(), 0);
+  const Dimensions strides(operand_static.size(), 1);
+  mlir::MlirOp sliced =
+      mlir::stablehlo::Slice(static_operand.op, starts, limit_indices, strides);
+  for (size_t i = 0; i < operand_static.size(); ++i) {
+    if (operand_static[i] > target_static[i] && !target_type.isDynamicDim(i)) {
+      static_operand.runtime_sizes[i] = std::nullopt;
+    }
+  }
+  return RestoreDynamicDimSizes(sliced, static_operand.runtime_sizes);
+}
+
 std::string DebugString(mlir::Operation* absl_nonnull op,
                         DebugStringOptions opts) {
   std::string result;
@@ -500,8 +633,9 @@ std::string DebugString(mlir::Operation* absl_nonnull op,
 absl::StatusOr<std::string> SerializeBytecode(mlir::ModuleOp module) {
   std::string bytecode_str;
   llvm::raw_string_ostream os(bytecode_str);
-  TT_RET_CHECK(mlir::succeeded(mlir::writeBytecodeToFile(module, os)),
-               error::kInternal)
+  TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=In-memory bytecode serialization on a
+                 // valid MLIR module cannot fail
+      mlir::succeeded(mlir::writeBytecodeToFile(module, os)), error::kInternal)
       << "Failed to serialize MLIR module to bytecode.";
   return bytecode_str;
 }
@@ -574,7 +708,8 @@ absl::StatusOr<mlir::DenseElementsAttr> GetVerifiedMinFiniteValue(
   mlir::FloatType dtype_float =
       mlir::dyn_cast<mlir::FloatType>(constant_tensor_type.getElementType());
   TT_RET_CHECK(dtype_float, error::kInvalidArgument)
-      << "Input type is not float type.";
+      << "expected floating-point input dtype, got "
+      << FormatElementTypeForError(constant_tensor_type.getElementType());
 
   mlir::APFloat min_finite_value = mlir::APFloat::getLargest(
       dtype_float.getFloatSemantics(), /*negative=*/true);
@@ -673,8 +808,11 @@ double GetMinFiniteDouble(mlir::Type element_type) {
 absl::StatusOr<mlir::MlirOp> MakeZeroSizedTensor(
     mlir::MlirBuilder& builder, mlir::Type element_type,
     mlir::ArrayRef<int64_t> shape) {
-  TT_RET_CHECK(absl::c_linear_search(shape, 0), error::kInvalidArgument)
-      << "Shape must contain at least one dimension of size 0 to be "
+  TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=Callers pass {0} or shapes with
+                 // output_num_elements == 0
+      absl::c_linear_search(shape, 0), error::kInvalidArgument)
+      << "Shape must contain at least one dimension "
+         "of size 0 to be "
          "zero-sized.";
   auto& ctx = builder.getContext();
   auto tensor_type = mlir::makeTensorType(ctx, shape, element_type);
@@ -685,8 +823,11 @@ absl::StatusOr<mlir::MlirOp> MakeZeroSizedTensor(
 absl::StatusOr<mlir::MlirOp> MakeZeroSizedTensor(
     mlir::MlirBuilder& builder, mlir::ElementType element_type,
     mlir::ArrayRef<int64_t> shape) {
-  TT_RET_CHECK(absl::c_linear_search(shape, 0), error::kInvalidArgument)
-      << "Shape must contain at least one dimension of size 0 to be "
+  TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=Callers pass {0} or shapes with
+                 // output_num_elements == 0
+      absl::c_linear_search(shape, 0), error::kInvalidArgument)
+      << "Shape must contain at least one dimension "
+         "of size 0 to be "
          "zero-sized.";
   auto& ctx = builder.getContext();
   auto tensor_type = mlir::makeTensorType(ctx, shape, element_type);
@@ -785,8 +926,8 @@ absl::StatusOr<mlir::DenseElementsAttr> MakeConstantAttr(
       break;
   }
   return TT_ERROR(error::kInvalidArgument)
-         << "unsupported at::Scalar type "
-         << static_cast<int>(scalar_value_type);
+         << "unsupported scalar constant dtype "
+         << torch_tpu::FormatElementTypeForError(element_type);
 }
 
 }  // namespace
@@ -826,6 +967,19 @@ mlir::MlirOp GetNonzeroMask(mlir::MlirOp input) {
   if (IsBooleanType(input_type)) {
     return input;
   }
+  if (IsComplexType(input_type)) {
+    mlir::MlirOp real_nz = GetNonzeroMask(mlir::stablehlo::Real(input));
+    mlir::MlirOp imag_nz = GetNonzeroMask(mlir::stablehlo::Imag(input));
+    return mlir::stablehlo::Or(real_nz, imag_nz);
+  }
+
+  // Decompose complex into real/imag so complex64 inherits the f32 bitcast
+  // subnormal handling below.
+  if (IsComplexType(input_type)) {
+    mlir::MlirOp real_nonzero = GetNonzeroMask(mlir::stablehlo::Real(input));
+    mlir::MlirOp imag_nonzero = GetNonzeroMask(mlir::stablehlo::Imag(input));
+    return mlir::stablehlo::Or(real_nonzero, imag_nonzero);
+  }
 
   // Test the bits instead: the float comparator would flush subnormals to
   // zero. Clearing the sign bit keeps -0.0 zero.
@@ -837,6 +991,20 @@ mlir::MlirOp GetNonzeroMask(mlir::MlirOp input) {
     mlir::MlirOp magnitude = mlir::stablehlo::And(input_bits, sign_bit_mask);
     mlir::MlirOp zero_bits = MakeConstantLike(magnitude, 0);
     return mlir::stablehlo::Compare(magnitude, zero_bits,
+                                    mlir::stablehlo::ComparisonDirection::NE);
+  }
+
+  // TPU flushes bf16 subnormals to zero on entry, while host constant folding
+  // does not. Check only the exponent bits so both paths and the precompiled
+  // nonzero kernel agree on bf16 subnormals and -0.0.
+  if (input_type.getElementType().isBF16()) {
+    mlir::Type i16_type = input.getBuilder().getOpBuilder().getI16Type();
+    mlir::MlirOp input_bits =
+        mlir::stablehlo::BitcastConvert(input_type.clone(i16_type), input);
+    mlir::MlirOp exponent_mask = MakeConstantLike(input_bits, 0x7F80);
+    mlir::MlirOp exponent = mlir::stablehlo::And(input_bits, exponent_mask);
+    mlir::MlirOp zero_bits = MakeConstantLike(exponent, 0);
+    return mlir::stablehlo::Compare(exponent, zero_bits,
                                     mlir::stablehlo::ComparisonDirection::NE);
   }
 
@@ -952,9 +1120,10 @@ absl::StatusOr<mlir::MlirOp> ConvolutionLike(
     TT_RET_CHECK(GetStaticShape(*result_dims) == result_shape,
                  error::kPythonNotImplementedError)
         << "expected the convolution result shape inferred at the upper bounds "
-           "of the lhs operand of type "
-        << mlir::debugString(lhs_type) << " and the rhs operand of type "
-        << mlir::debugString(rhs_type) << " to be "
+           "of the lhs operand of "
+        << FormatTensorForError(lhs_type, lhs_dims)
+        << " and the rhs operand of "
+        << FormatTensorForError(rhs_type, rhs_dims) << " to be "
         << ToString(GetStaticShape(*result_dims)) << ", got "
         << ToString(result_shape) << kSupportedBounds;
   }
@@ -997,21 +1166,16 @@ absl::StatusOr<stablehlo::Dimensions> InferBroadcastDimensions(
         << " and " << dim_b.size;
     TT_RET_CHECK(dim_a.boundOp.has_value() == dim_b.boundOp.has_value(),
                  error::kInvalidArgument)
-        << "cannot mix bounded and static dimensions in broadcast";
+        << "cannot mix bounded and static dimensions in broadcast at output "
+           "dimension "
+        << res_idx << ": lhs dimension " << (lhs_dims.size() - i) << " is "
+        << (dim_a.boundOp.has_value() ? "bounded" : "static") << " (size "
+        << dim_a.size << ") and rhs dimension " << (rhs_dims.size() - i)
+        << " is " << (dim_b.boundOp.has_value() ? "bounded" : "static")
+        << " (size " << dim_b.size << ")";
     result[res_idx] = dim_a;
   }
   return result;
-}
-
-std::string ConsumeMlirDiagnostics(
-    mlir::BaseScopedDiagnosticHandler& diag_handler) {
-  // A non-OK status is always UNKNOWN with the diagnostics as its message, so
-  // the status code carries no information.
-  const absl::Status status = diag_handler.ConsumeStatus();
-  if (status.ok()) {
-    return "no MLIR diagnostic was reported";
-  }
-  return AdaptExternalErrorMessage(status.message());
 }
 
 absl::StatusOr<mlir::MlirOp> BroadcastIfNeeded(
@@ -1028,16 +1192,17 @@ absl::StatusOr<mlir::MlirOp> BroadcastIfNeeded(
     return input;
   }
   TT_RET_CHECK(input_shape.size() <= shape.size(), error::kInvalidArgument)
-      << "Input shape cannot be larger than output shape.";
+      << "expected input rank <= target rank (" << shape.size() << "), got "
+      << input_shape.size();
   size_t rank_diff = shape.size() - input_shape.size();
   Dimensions bcast_dims;
   bcast_dims.reserve(input_shape.size());
   for (size_t i = 0; i < input_shape.size(); ++i) {
     TT_RET_CHECK(input_shape[i] == 1 || input_shape[i] == shape[i + rank_diff],
                  error::kInvalidArgument)
-        << "Cannot broadcast input shape: "
-        << ToString(absl::MakeSpan(input_shape))
-        << " to target shape: " << ToString(shape);
+        << "cannot broadcast input shape "
+        << ToString(absl::MakeSpan(input_shape)) << " to target shape "
+        << ToString(shape);
     bcast_dims.push_back(i + rank_diff);
   }
   mlir::RankedTensorType output_type = input_type.clone(AsArrayRef(shape));
@@ -1057,9 +1222,11 @@ absl::StatusOr<mlir::MlirOp> BroadcastIfNeeded(
     broadcasted_value_or_fail = mlir::stablehlo::numpyBroadcastIfNeeded(
         input.getBuilder().getOpBuilder(), input.getValue(), shape);
   }
-  TT_RET_CHECK(mlir::succeeded(broadcasted_value_or_fail),
-               error::kInvalidArgument)
-      << "failed to broadcast tensor: " << ConsumeMlirDiagnostics(diag_handler);
+  TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=Callers validate shapes before
+                 // BroadcastIfNeeded
+      mlir::succeeded(broadcasted_value_or_fail), error::kInvalidArgument)
+      << ConsumeMlirDiagnostics(diag_handler,
+                                /* context= */ "failed to broadcast tensor");
   return mlir::MlirOp(input.getBuilder(), *broadcasted_value_or_fail);
 }
 
@@ -1082,7 +1249,8 @@ absl::StatusOr<mlir::MlirOp> BroadcastIfNeeded(
 
   TT_RET_CHECK(mlir::succeeded(broadcasted_value_or_fail),
                error::kInvalidArgument)
-      << "failed to broadcast tensor: " << ConsumeMlirDiagnostics(diag_handler);
+      << ConsumeMlirDiagnostics(diag_handler,
+                                /* context= */ "failed to broadcast tensor");
   return mlir::MlirOp(input.getBuilder(), *broadcasted_value_or_fail);
 }
 
@@ -1105,10 +1273,11 @@ absl::StatusOr<std::vector<mlir::MlirOp>> ApplyBroadcastIfNeeded(
   mlir::MlirOp first_op = ops[0];
   auto broadcasted_values_or_fail = mlir::stablehlo::numpyBroadcastIfNeeded(
       first_op.getBuilder().getOpBuilder(), values);
-  TT_RET_CHECK(mlir::succeeded(broadcasted_values_or_fail),
-               error::kInvalidArgument)
-      << "failed to broadcast tensors: "
-      << ConsumeMlirDiagnostics(diag_handler);
+  TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=Callers validate broadcastable shapes
+                 // before ApplyBroadcastIfNeeded
+      mlir::succeeded(broadcasted_values_or_fail), error::kInvalidArgument)
+      << ConsumeMlirDiagnostics(diag_handler,
+                                /* context= */ FormatBroadcastFailure(ops));
   mlir::SmallVector<mlir::Value> broadcasted_values =
       std::move(*broadcasted_values_or_fail);
   std::vector<mlir::MlirOp> result;
@@ -1131,7 +1300,9 @@ absl::StatusOr<mlir::MlirOp> Broadcast(mlir::MlirOp input,
   const int64_t input_rank = input_type.getRank();
   const int64_t output_rank = output_dims.size();
 
-  TT_RET_CHECK(input_rank <= output_rank, error::kInvalidArgument)
+  TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=Callers validate input_rank <=
+                 // output_rank before calling Broadcast
+      input_rank <= output_rank, error::kInvalidArgument)
       << "input rank " << input_rank << " must not be more than output rank "
       << output_rank << " for broadcast of input "
       << mlir::debugString(input_type) << " to output shape "
@@ -1246,13 +1417,13 @@ absl::StatusOr<mlir::MlirOp> ComplexSafeConvertElementType(
   if (current_type == target_type) {
     return op;
   }
+  const bool current_is_complex =
+      current_type == mlir::ElementType::COMPLEXF32 ||
+      current_type == mlir::ElementType::COMPLEXF64;
   if (target_type == mlir::ElementType::COMPLEXF32 ||
       target_type == mlir::ElementType::COMPLEXF64) {
-    const mlir::ElementType component_type =
-        (target_type == mlir::ElementType::COMPLEXF64) ? mlir::ElementType::F64
-                                                       : mlir::ElementType::F32;
-    if (current_type == mlir::ElementType::COMPLEXF32 ||
-        current_type == mlir::ElementType::COMPLEXF64) {
+    const mlir::ElementType component_type = RealComponentOf(target_type);
+    if (current_is_complex) {
       mlir::MlirOp real = mlir::stablehlo::Real(op);
       mlir::MlirOp imag = mlir::stablehlo::Imag(op);
       real = mlir::stablehlo::ConvertElementType(real, component_type);
@@ -1262,6 +1433,13 @@ absl::StatusOr<mlir::MlirOp> ComplexSafeConvertElementType(
     mlir::MlirOp real = mlir::stablehlo::ConvertElementType(op, component_type);
     mlir::MlirOp zero = MakeConstantLike(real, 0.0);
     return mlir::stablehlo::Complex(real, zero);
+  }
+  if (current_is_complex) {
+    if (target_type == mlir::ElementType::PRED) {
+      return GetNonzeroMask(op);
+    }
+    mlir::MlirOp real = mlir::stablehlo::Real(op);
+    return mlir::stablehlo::ConvertElementType(real, target_type);
   }
   return mlir::stablehlo::ConvertElementType(op, target_type);
 }
@@ -1318,6 +1496,156 @@ absl::StatusOr<DynamicMlirOpResults> ToResultVector(
     absl::StatusOr<mlir::MlirOp> results) {
   TT_ASSIGN_OR_RETURN(auto results_value, results);
   return DynamicMlirOpResults{results_value};
+}
+
+namespace {
+
+bool HasMinRowsColsSpec(const absl::Span<const MatrixOutputSpec> output_specs) {
+  return absl::c_any_of(output_specs, [](const MatrixOutputSpec& spec) {
+    return absl::c_linear_search(spec.trailing_dims,
+                                 MatrixDimKind::kMinRowsCols);
+  });
+}
+
+std::optional<mlir::MlirOp> BuildMinRowsColsRuntimeSize(
+    mlir::MlirBuilder& builder, const int64_t m_bound, const int64_t n_bound,
+    const std::optional<mlir::MlirOp>& m_runtime,
+    const std::optional<mlir::MlirOp>& n_runtime) {
+  // Bounded dims always have lower bound >= 2 (DeviceBufferList::MarkDynamic).
+  // If min(m_bound, n_bound) < 2, the smaller dim is statically 0 or 1 so
+  // min(M, N) is constant; keeping it static also avoids marking a size-1 dim
+  // dynamic, which would fail PropagateBoundedDynamism.
+  if ((!m_runtime.has_value() && !n_runtime.has_value()) ||
+      std::min(m_bound, n_bound) < 2) {
+    return std::nullopt;
+  }
+  if (!n_runtime.has_value() && m_bound <= n_bound) {
+    return m_runtime;
+  }
+  if (!m_runtime.has_value() && n_bound <= m_bound) {
+    return n_runtime;
+  }
+  mlir::MlirOp m_op =
+      m_runtime.has_value()
+          ? *m_runtime
+          : MakeScalarConstant(builder, m_bound, mlir::ElementType::I32);
+  mlir::MlirOp n_op =
+      n_runtime.has_value()
+          ? *n_runtime
+          : MakeScalarConstant(builder, n_bound, mlir::ElementType::I32);
+  return stablehlo::Min(m_op, n_op);
+}
+
+int64_t ExpectedBatchedMatrixOutputRank(const MatrixOutputSpec& spec,
+                                        const int64_t batch_rank) {
+  const int64_t expected_batch_rank =
+      spec.batch_mode == MatrixBatchMode::kInheritInputBatch ? batch_rank : 0;
+  return expected_batch_rank + static_cast<int64_t>(spec.trailing_dims.size());
+}
+
+void CheckBatchedMatrixOutputRank(mlir::MlirOp output,
+                                  const size_t output_index,
+                                  const MatrixOutputSpec& spec,
+                                  const int64_t batch_rank) {
+  ABSL_CHECK_EQ(  // CRASH_OK=internal invariant.
+      GetTensorTypeOrDie(output).getRank(),
+      ExpectedBatchedMatrixOutputRank(spec, batch_rank))
+      << "Output " << output_index << " rank mismatch. This is a TorchTPU bug.";
+}
+
+mlir::MlirOp RestoreBatchedMatrixOutput(
+    mlir::MlirOp output, const size_t output_index,
+    const MatrixOutputSpec& spec, const int64_t batch_rank,
+    const absl::Span<const std::optional<mlir::MlirOp>> input_runtime_sizes,
+    const std::optional<mlir::MlirOp>& m_runtime,
+    const std::optional<mlir::MlirOp>& n_runtime,
+    const std::optional<mlir::MlirOp>& min_mn_runtime) {
+  CheckBatchedMatrixOutputRank(output, output_index, spec, batch_rank);
+  const int64_t expected_batch_rank =
+      spec.batch_mode == MatrixBatchMode::kInheritInputBatch ? batch_rank : 0;
+  const int64_t out_rank = ExpectedBatchedMatrixOutputRank(spec, batch_rank);
+
+  std::vector<std::optional<mlir::MlirOp>> out_runtime_sizes(out_rank);
+  for (int64_t d = 0; d < expected_batch_rank; ++d) {
+    out_runtime_sizes[d] = input_runtime_sizes[d];
+  }
+  for (int64_t t = 0; t < static_cast<int64_t>(spec.trailing_dims.size());
+       ++t) {
+    const int64_t out_dim = expected_batch_rank + t;
+    switch (spec.trailing_dims[t]) {
+      case MatrixDimKind::kStatic:
+        break;
+      case MatrixDimKind::kRows:
+        out_runtime_sizes[out_dim] = m_runtime;
+        break;
+      case MatrixDimKind::kCols:
+        out_runtime_sizes[out_dim] = n_runtime;
+        break;
+      case MatrixDimKind::kMinRowsCols:
+        out_runtime_sizes[out_dim] = min_mn_runtime;
+        break;
+    }
+  }
+  return RestoreDynamicDimSizes(output, out_runtime_sizes);
+}
+
+}  // namespace
+
+absl::StatusOr<DynamicMlirOpResults> RunBatchedMatrixOpAtStaticBounds(
+    mlir::MlirOp input, const absl::Span<const MatrixOutputSpec> output_specs,
+    NAryMlirOpBuilder<1, kDynamicSize> static_builder) {
+  const mlir::RankedTensorType input_type = GetTensorTypeOrDie(input);
+  const int64_t input_rank = input_type.getRank();
+  ABSL_CHECK_GE(input_rank, 2)  // CRASH_OK=internal invariant.
+      << "Expected batched matrix input rank >= 2, got " << input_rank
+      << ". This is a TorchTPU bug.";
+
+  const int64_t batch_rank = input_rank - 2;
+  if (input_type.hasStaticShape()) {
+    TT_ASSIGN_OR_RETURN(DynamicMlirOpResults results,
+                        std::move(static_builder)(input));
+    ABSL_CHECK_EQ(  // CRASH_OK=internal invariant.
+        results.size(), output_specs.size())
+        << "Expected " << output_specs.size() << " outputs, got "
+        << results.size() << ". This is a TorchTPU bug.";
+    for (size_t i = 0; i < results.size(); ++i) {
+      CheckBatchedMatrixOutputRank(results[i], i, output_specs[i], batch_rank);
+    }
+    return results;
+  }
+
+  TT_RETURN_IF_ERROR(ValidateDynamicBoundsFitInt32(input));
+  const StaticAtBounds static_input = MakeStaticAtBounds(input);
+  const mlir::RankedTensorType static_in_type =
+      GetTensorTypeOrDie(static_input.op);
+  const int64_t m_bound = static_in_type.getDimSize(input_rank - 2);
+  const int64_t n_bound = static_in_type.getDimSize(input_rank - 1);
+  const std::optional<mlir::MlirOp>& m_runtime =
+      static_input.runtime_sizes[input_rank - 2];
+  const std::optional<mlir::MlirOp>& n_runtime =
+      static_input.runtime_sizes[input_rank - 1];
+
+  mlir::MlirOp zeroed_input =
+      ZeroPastRuntimeSizes(static_input.op, static_input.runtime_sizes);
+  TT_ASSIGN_OR_RETURN(DynamicMlirOpResults results,
+                      std::move(static_builder)(zeroed_input));
+  ABSL_CHECK_EQ(  // CRASH_OK=internal invariant.
+      results.size(), output_specs.size())
+      << "Expected " << output_specs.size() << " outputs, got "
+      << results.size() << ". This is a TorchTPU bug.";
+
+  const std::optional<mlir::MlirOp> min_mn_runtime =
+      HasMinRowsColsSpec(output_specs)
+          ? BuildMinRowsColsRuntimeSize(input.getBuilder(), m_bound, n_bound,
+                                        m_runtime, n_runtime)
+          : std::nullopt;
+
+  for (size_t i = 0; i < results.size(); ++i) {
+    results[i] = RestoreBatchedMatrixOutput(
+        results[i], i, output_specs[i], batch_rank, static_input.runtime_sizes,
+        m_runtime, n_runtime, min_mn_runtime);
+  }
+  return results;
 }
 
 std::string BuildModuleNameFromPyContext(
@@ -1409,7 +1737,7 @@ absl::StatusOr<mlir::MlirOp> CastIfNeeded(
                  << "current element type: " << ToString(actual_element_type)
                  << ", expected output type: "
                  << ToString(expected_output_type);
-    return mlir::stablehlo::ConvertElementType(op, expected_output_type);
+    return ComplexSafeConvertElementType(op, expected_output_type);
   }
   ABSL_VLOG(3) << "[CastIfNeeded]: No casting needed. "
                << "Current and expected types are the same: "
@@ -1449,14 +1777,20 @@ absl::Status BuildReduceBody(mlir::RegionBuilder& rb, mlir::Type element_type,
           element_type, rb.getRegion(), rb.getOpBuilder());
       break;
     case c10d::ReduceOp::AVG:
-      return TT_ERROR(error::kInvalidArgument)
+      return TT_ERROR(  // ERROR_COV_INFEASIBLE=allreduce.cc converts AVG to SUM
+                        // before calling BuildReduceBody
+                 error::kInvalidArgument)
              << "BuildReduceBody: 'avg' reduction should be handled using "
                 "'sum'";
     case c10d::ReduceOp::PREMUL_SUM:
-      return TT_ERROR(error::kInvalidArgument)
+      return TT_ERROR(  // ERROR_COV_INFEASIBLE=ProcessGroupTpu rejects
+                        // PREMUL_SUM before BuildReduceBody
+                 error::kInvalidArgument)
              << "BuildReduceBody: 'premul_sum' reduction is not supported";
     case c10d::ReduceOp::UNUSED:
-      return TT_ERROR(error::kInvalidArgument)
+      return TT_ERROR(  // ERROR_COV_INFEASIBLE=ProcessGroupTpu rejects UNUSED
+                        // before BuildReduceBody
+                 error::kInvalidArgument)
              << "BuildReduceBody: 'unused' is not a valid reduction type";
       // default case not needed, since the switch is exhaustive.
   }
@@ -1596,6 +1930,98 @@ mlir::ModuleOp GetModuleOp(mlir::MlirBuilder& builder) {
   return parent->getParentOfType<mlir::ModuleOp>();
 }
 
+namespace {
+
+bool NeedsDynamicReshape(mlir::MlirOp input,
+                         const mlir::stablehlo::Dimensions& output_dims) {
+  const mlir::RankedTensorType input_type = GetTensorTypeOrDie(input);
+  if (input_type.hasStaticShape() || output_dims.empty()) {
+    return false;
+  }
+
+  // stablehlo.reshape restricts its result to at most one bounded dimension,
+  // and XLA's HLO reshape shape inference rejects non-outer degenerate bounded
+  // dimensions.
+  const int64_t num_bounded_dims =
+      absl::c_count_if(output_dims, [](const stablehlo::DimensionInfo& dim) {
+        return dim.boundOp.has_value();
+      });
+  if (num_bounded_dims > 1) {
+    return true;
+  }
+  return absl::c_any_of(GetDimensions(input),
+                        [](const stablehlo::DimensionInfo& dim) {
+                          return dim.boundOp.has_value() && dim.size == 1;
+                        });
+}
+
+// Returns the runtime size of each dimension in `dims` as an i32 scalar: the
+// size of its `boundOp` at `boundOpDim` (which must be set) if bounded, or a
+// constant `size` if static.
+std::vector<mlir::MlirOp> GetRuntimeSizes(
+    mlir::MlirBuilder& builder, const mlir::stablehlo::Dimensions& dims) {
+  const mlir::Type i32_type = builder.getOpBuilder().getI32Type();
+  std::vector<mlir::MlirOp> sizes;
+  sizes.reserve(dims.size());
+  for (const mlir::stablehlo::DimensionInfo& dim : dims) {
+    if (!dim.boundOp.has_value()) {
+      sizes.push_back(MakeScalarConstant(builder, dim.size, i32_type));
+      continue;
+    }
+    ABSL_CHECK_GE(  // CRASH_OK=bounded dims need a boundOpDim.
+        dim.boundOpDim, 0);
+    mlir::MlirOp bound_op(builder, *dim.boundOp);
+    sizes.push_back(
+        mlir::stablehlo::GetDimensionSize(bound_op, dim.boundOpDim));
+  }
+  return sizes;
+}
+
+// Reshapes `op` to `output_dims` with `stablehlo.dynamic_reshape` using the
+// provided i32 scalar `output_sizes`.
+mlir::MlirOp DynamicReshapeWithRuntimeSizes(
+    mlir::MlirOp op, const mlir::stablehlo::Dimensions& output_dims,
+    absl::Span<const mlir::MlirOp> output_sizes) {
+  ABSL_CHECK_EQ(  // CRASH_OK=internal invariant.
+      output_dims.size(), output_sizes.size());
+  // A rank-0 result has no bounded dimension, and Concatenate needs at least
+  // one input.
+  ABSL_CHECK(  // CRASH_OK=internal invariant.
+      !output_dims.empty())
+      << "DynamicReshapeWithRuntimeSizes requires a result of rank at least 1";
+  std::vector<mlir::MlirOp> shape_parts;
+  shape_parts.reserve(output_sizes.size());
+  for (mlir::MlirOp size : output_sizes) {
+    shape_parts.push_back(mlir::stablehlo::Reshape(size, {1}));
+  }
+  mlir::MlirOp output_shape =
+      mlir::stablehlo::Concatenate(op.getBuilder(), shape_parts, /*dim=*/0);
+  mlir::RankedTensorType result_type = mlir::stablehlo::getRankedTensorType(
+      output_dims, GetTensorTypeOrDie(op).getElementType());
+  return mlir::stablehlo::DynamicReshape(result_type, op, output_shape);
+}
+
+}  // namespace
+
+mlir::MlirOp Reshape(mlir::MlirOp input,
+                     const mlir::stablehlo::Dimensions& output_dims,
+                     absl::Span<const mlir::MlirOp> output_sizes) {
+  if (!output_sizes.empty()) {
+    ABSL_CHECK_EQ(  // CRASH_OK=internal invariant.
+        output_dims.size(), output_sizes.size());
+  }
+  if (NeedsDynamicReshape(input, output_dims)) {
+    if (output_sizes.empty()) {
+      return DynamicReshapeWithRuntimeSizes(
+          input, output_dims, GetRuntimeSizes(input.getBuilder(), output_dims));
+    }
+    return DynamicReshapeWithRuntimeSizes(input, output_dims, output_sizes);
+  }
+  const mlir::RankedTensorType result_type = stablehlo::getRankedTensorType(
+      output_dims, GetTensorTypeOrDie(input).getElementType());
+  return stablehlo::Reshape(result_type, input);
+}
+
 absl::StatusOr<mlir::MlirOp> Unsqueeze(mlir::MlirOp input, int64_t dim) {
   // Get input dimensions
   auto type = GetTensorTypeOrDie(input);
@@ -1606,11 +2032,7 @@ absl::StatusOr<mlir::MlirOp> Unsqueeze(mlir::MlirOp input, int64_t dim) {
   TT_ASSIGN_OR_RETURN(dim, SafeWrapDim(dim, rank + 1));
   output_dims.insert(output_dims.begin() + dim, {1});
 
-  // Build reshape op
-  // Dim expanding reshapes support dynamic shapes.
-  auto result_type =
-      mlir::stablehlo::getRankedTensorType(output_dims, type.getElementType());
-  return mlir::stablehlo::Reshape(result_type, input);
+  return Reshape(input, output_dims);
 }
 
 absl::StatusOr<mlir::MlirOp> Squeeze(mlir::MlirOp input,
@@ -1645,9 +2067,7 @@ absl::StatusOr<mlir::MlirOp> Squeeze(mlir::MlirOp input,
     }
   }
 
-  auto result_type =
-      mlir::stablehlo::getRankedTensorType(output_dims, type.getElementType());
-  return mlir::stablehlo::Reshape(result_type, input);
+  return Reshape(input, output_dims);
 }
 
 mlir::MlirOp Flatten(mlir::MlirOp input) {
@@ -1679,6 +2099,8 @@ absl::StatusOr<mlir::MlirOp> BuildMaybeSlice(mlir::MlirOp op, int64_t dimension,
   if (left_pad >= 0 && right_pad >= 0) {
     return op;
   }
+
+  TT_RETURN_IF_ERROR(ValidateDynamicBoundsFitInt32(op));
 
   // Slice at the upper bounds of bounded dynamic dimensions. This is a no-op
   // for static shapes.
@@ -1777,7 +2199,9 @@ absl::StatusOr<mlir::MlirOp> PromoteFloatDtype(
     return op;
   }
   if (!min_type.isFloat()) {
-    return TT_ERROR(error::kInvalidArgument)
+    return TT_ERROR(  // ERROR_COV_INFEASIBLE=All callers pass default F32
+                      // min_precision
+               error::kInvalidArgument)
            << "min_precision must be a float type, got "
            << mlir::debugString(min_type);
   }
@@ -1944,13 +2368,20 @@ absl::Status HandleExpandReshape(
         output_dyn_bound =
             op_dims[inputIdx].size;  // Bound is directly transferred
       } else {
+        const std::string_view reason =
+            non_one_output_dims.empty()
+                ? " maps only to unit output dimensions "
+                : " splits into multiple non-unit output dimensions ";
+        const absl::Span<const int64_t> ambiguous_dims =
+            non_one_output_dims.empty()
+                ? absl::MakeConstSpan(outputGroup)
+                : absl::MakeConstSpan(non_one_output_dims);
         return TT_ERROR(error::kInvalidArgument)
-               << "unflatten ambiguous as input bound dim " << inputIdx
-               << " expands to multiple non one output dims "
-               << absl::StrJoin(non_one_output_dims, ",")
-               << " for reassociation "
-               << ShapeTransitionToString(static_shape_before,
-                                          static_shape_after);
+               << "cannot infer which output dimension should be bounded "
+                  "dynamic when reshaping from "
+               << ToString(static_shape_before) << " to "
+               << ToString(static_shape_after) << ": bounded input dimension "
+               << inputIdx << reason << ToString(ambiguous_dims);
       }
     }
     ABSL_CHECK(  // CRASH_OK=should not happen, would imply a bug in the code
@@ -1982,28 +2413,34 @@ absl::Status HandleTransposeLikeReshape(
     mlir::MlirOp op, const mlir::stablehlo::Dimensions& op_dims,
     const Dimensions& shape_before, const Dimensions& shape_after,
     mlir::SmallVector<mlir::stablehlo::DimensionInfo>& output_dims) {
-  // Transpose-like: ranks are same, non-1 dimensions don't move relative to
-  // each other. We extract core shapes and mappings to transfer bounds.
-  ABSL_CHECK(  // CRASH_OK=a valid transpose-like reshape requires this.
-      shape_before.size() == shape_after.size())
-      << "mismatched ranks for transpose-like reshape "
-      << ShapeTransitionToString(shape_before, shape_after);
-  int rank = shape_before.size();
+  // Transpose-like: non-1 dimensions keep their relative order across
+  // `shape_before` and `shape_after`, while size-1 dimensions may be added,
+  // removed, or moved. We map non-1 dimensions to transfer bounds.
+  const int rank_before = shape_before.size();
+  const int rank_after = shape_after.size();
 
-  for (int i = 0, j = 0; i < rank || j < rank; ++i, ++j) {
+  for (int i = 0, j = 0; i < rank_before || j < rank_after; ++i, ++j) {
     // Find the next non-one dimension in both input and output shapes.
-    while (i < rank && shape_before[i] == 1) {
+    while (i < rank_before && shape_before[i] == 1) {
+      TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=MarkDynamic requires
+                     // lower_bound >= 2, so public Python APIs cannot
+                     // mark a size-1 dimension as bounded dynamic.
+          !op_dims[i].boundOp.has_value(), error::kInternal)
+          << "bounded input dimension " << i
+          << " has static size 1 when reshaping "
+          << ShapeTransitionToString(shape_before, shape_after)
+          << "; this is a TorchTPU bug";
       ++i;
     }
-    while (j < rank && shape_after[j] == 1) {
+    while (j < rank_after && shape_after[j] == 1) {
       ++j;
     }
 
     // If we've reached the end of either shape, we must have also reached
     // the end of the other shape for a valid transpose-like reshape.
-    if (i == rank || j == rank) {
+    if (i == rank_before || j == rank_after) {
       ABSL_CHECK(  // CRASH_OK=invalid transpose-like reshape
-          i == rank && j == rank)
+          i == rank_before && j == rank_after)
           << "mismatched non-one dimensions for transpose-like reshape "
           << ShapeTransitionToString(shape_before, shape_after);
       return absl::OkStatus();
@@ -2054,47 +2491,6 @@ std::vector<mlir::MlirOp> GetReshapeOutputRuntimeSizes(
 }
 
 }  // namespace
-
-mlir::MlirOp DynamicReshapeWithRuntimeSizes(
-    mlir::MlirOp op, const mlir::stablehlo::Dimensions& output_dims,
-    absl::Span<const mlir::MlirOp> output_sizes) {
-  ABSL_CHECK_EQ(  // CRASH_OK=internal invariant.
-      output_dims.size(), output_sizes.size());
-  // A rank-0 result has no bounded dimension, and Concatenate needs at least
-  // one input.
-  ABSL_CHECK(  // CRASH_OK=internal invariant.
-      !output_dims.empty())
-      << "DynamicReshapeWithRuntimeSizes requires a result of rank at least 1";
-  std::vector<mlir::MlirOp> shape_parts;
-  shape_parts.reserve(output_sizes.size());
-  for (mlir::MlirOp size : output_sizes) {
-    shape_parts.push_back(mlir::stablehlo::Reshape(size, {1}));
-  }
-  mlir::MlirOp output_shape =
-      mlir::stablehlo::Concatenate(op.getBuilder(), shape_parts, /*dim=*/0);
-  mlir::RankedTensorType result_type = mlir::stablehlo::getRankedTensorType(
-      output_dims, GetTensorTypeOrDie(op).getElementType());
-  return mlir::stablehlo::DynamicReshape(result_type, op, output_shape);
-}
-
-std::vector<mlir::MlirOp> GetRuntimeSizes(
-    mlir::MlirBuilder& builder, const mlir::stablehlo::Dimensions& dims) {
-  const mlir::Type i32_type = builder.getOpBuilder().getI32Type();
-  std::vector<mlir::MlirOp> sizes;
-  sizes.reserve(dims.size());
-  for (const mlir::stablehlo::DimensionInfo& dim : dims) {
-    if (!dim.boundOp.has_value()) {
-      sizes.push_back(MakeScalarConstant(builder, dim.size, i32_type));
-      continue;
-    }
-    ABSL_CHECK_GE(  // CRASH_OK=bounded dims need a boundOpDim.
-        dim.boundOpDim, 0);
-    mlir::MlirOp bound_op(builder, *dim.boundOp);
-    sizes.push_back(
-        mlir::stablehlo::GetDimensionSize(bound_op, dim.boundOpDim));
-  }
-  return sizes;
-}
 
 // Returns a string representation of the reassociation indices for debugging.
 std::string ReassociationToString(const ReshapeReassociation& reassociation) {
@@ -2156,6 +2552,13 @@ absl::StatusOr<ReshapeReassociation> GetReshapeReassociation(
   // and the bound value.
   auto reassociation = GetReassociationIndicesForReshape(static_shape_before,
                                                          static_shape_after);
+  if (!reassociation.has_value() &&
+      GetCoreShape(static_shape_before) == GetCoreShape(static_shape_after)) {
+    // Moving size-1 dimensions across non-1 dimensions while changing rank
+    // cannot be represented as a contiguous collapse/expand, but leaves the
+    // non-1 core shape unchanged.
+    return ReshapeReassociation{ReshapeType::kTransposeLike, {}};
+  }
 
   TT_RET_CHECK(reassociation.has_value(), error::kInvalidArgument)
       << "unable to determine reassociation indices "
@@ -2221,22 +2624,14 @@ absl::StatusOr<mlir::MlirOp> ReshapeFromStaticDimensions(
         op, op_dims, static_shape_before, static_shape_after, output_dims));
   }
 
-  // StableHLO `reshape` results may have at most one bounded dimension. Use
-  // `dynamic_reshape` with the runtime result sizes otherwise, which XLA's
-  // dynamic padder lowers.
-  const int64_t num_bounded_output_dims = absl::c_count_if(
-      output_dims, [](const mlir::stablehlo::DimensionInfo& dim) {
-        return dim.boundOp.has_value();
-      });
-  if (num_bounded_output_dims > 1) {
-    return DynamicReshapeWithRuntimeSizes(
+  // Compute explicit runtime sizes only when dynamic_reshape is required, to
+  // avoid emitting unused size ops for static or single-bounded reshapes.
+  if (NeedsDynamicReshape(op, output_dims)) {
+    return Reshape(
         op, output_dims,
         GetReshapeOutputRuntimeSizes(op, reassociation, output_dims));
   }
-
-  mlir::RankedTensorType dynamic_shape_after =
-      mlir::stablehlo::getRankedTensorType(output_dims, type.getElementType());
-  return mlir::stablehlo::Reshape(dynamic_shape_after, op);
+  return Reshape(op, output_dims);
 }
 
 absl::StatusOr<mlir::MlirOp> ReshapeToStaticDimensions(

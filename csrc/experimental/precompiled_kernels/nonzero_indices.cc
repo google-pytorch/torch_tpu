@@ -17,32 +17,36 @@
 #include "csrc/experimental/precompiled_kernels/nonzero_indices.h"
 
 #include <bit>
-#include <cstddef>
 #include <cstdint>
-#include <iterator>
+#include <limits>
 #include <memory>
 #include <numeric>
+#include <optional>
 #include <utility>
 #include <vector>
 
-#include "absl/algorithm/container.h"
 #include "absl/functional/any_invocable.h"
-#include "absl/status/status.h"
+#include "absl/log/absl_check.h"
 #include "absl/status/statusor.h"
 #include "absl/types/span.h"
-#include "csrc/common/cache_key.h"
 #include "csrc/common/compilation.h"
 #include "csrc/common/compilation_spec.h"
 #include "csrc/common/dimension_types.h"
 #include "csrc/common/dtype.h"
 #include "csrc/common/error_utils.h"
+#include "csrc/common/libtpu_version.h"
 #include "csrc/common/shape.h"
 #include "csrc/common/unbounded_dynamic_kernel_registry.h"
+#include "csrc/common/version.h"
 #include "csrc/experimental/precompiled_kernels/kernel_utils.h"
+#include "csrc/experimental/precompiled_kernels/mosaic_custom_call.h"
+#include "csrc/experimental/precompiled_kernels/stream_compaction.h"
 #include "csrc/internal/mosaic/kiln/kiln.h"
 #include "csrc/internal/mosaic/kiln_utils.h"
 #include "csrc/ops/op_names.h"
 #include "stablehlo/integrations/cpp/builder/AttrTypeBuilderUtil.h"
+#include "xla/hlo/ir/hlo_computation.h"
+#include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/layout.h"
 #include "xla/pjrt/pjrt_client.h"
 #include "xla/pjrt/pjrt_executable.h"
@@ -60,10 +64,8 @@ namespace {
 // entries, so values must be explicit, non-negative, and must never be reused
 // or renumbered. -1 is reserved for keys that don't identify a dynamic kernel.
 enum class NonzeroKernelId : int {
-  // The nonzero indices kernel for 2D inputs.
-  kNonzeroKGreaterThan2 = 1,
   // The nonzero indices kernels named by the minor dimension of their input's
-  // first tile: 1D inputs, and 3D to 8D inputs with kNonzeroInputMinorTile128.
+  // first tile: 1D inputs, and 2D to 8D inputs with kNonzeroInputMinorTile128.
   kNonzeroInputMinorTile1024 = 2,
   kNonzeroInputMinorTile512 = 3,
   kNonzeroInputMinorTile256 = 4,
@@ -73,25 +75,65 @@ enum class NonzeroKernelId : int {
 using kiln::Scalar;
 using kiln::Tile;
 
-constexpr int64_t kSublanes = 8;
-constexpr int64_t kLanes = 128;
-constexpr int64_t kTile = kSublanes * kLanes;  // Elements per compaction step.
-constexpr int64_t kDistanceShift = 10;  // Distance field of a packed word.
-constexpr int64_t kAlive = 1 << 20;     // Alive bit of a packed word.
-constexpr int64_t kWindow = 16384;      // Scratch capacity, not an input limit.
-constexpr int64_t kZeroRows = 16;  // Storage rows per high-word zeroing DMA.
-constexpr int64_t kSlots = 2;      // Double-buffered flush slots.
-// Shifts for the power-of-two geometry above, used to divide device values.
-constexpr int64_t kSublaneShift = 3;  // kSublanes == 1 << kSublaneShift
-constexpr int64_t kLaneShift = 7;     // kLanes == 1 << kLaneShift
-constexpr int64_t kTileShift = 10;    // kTile == 1 << kTileShift
-constexpr int64_t kWindowShift = 14;  // kWindow == 1 << kWindowShift
+// Distance field of a position word.
+constexpr int64_t kDistanceShift = kTileShift;
 
 // Storage rows per 128 coordinate tuples in each word plane of the S64[K,rank]
 // output: the second-minor tile of its layout {0,1:T(P,128)}, which rounds the
 // rank up to a power of two.
 constexpr int64_t TileRows(int64_t rank) {
   return static_cast<int64_t>(std::bit_ceil(static_cast<uint64_t>(rank)));
+}
+
+// XLA's default layout of the S64[K,rank] output: coordinate-major
+// {0,1:T(P,128)}, P = TileRows(rank), if K > P, else row-major
+// {1,0:T(B,128)}, B = K rounded up to a power of two.
+xla::Layout NonzeroOutputLayout(int64_t k, int64_t rank) {
+  if (k > TileRows(rank)) {
+    return xla::Layout({0, 1}, {xla::Tile({TileRows(rank), 128})});
+  }
+  return xla::Layout({1, 0}, {xla::Tile({TileRows(k), 128})});
+}
+
+// How the kernel reads an input of some dtype: as `kernel_dtype`, a dtype of
+// the same element width that the Mosaic kernel is built for (an HLO bitcast
+// converts other dtypes to it; see MakeNonzeroOperandsTransform), packed
+// `per_word` elements to a 32-bit word in the input's layout, and with `mask`
+// selecting the bits of an element that make it nonzero: all of an integer's,
+// and all but a float's sign, so that -0.0 is zero.
+struct NonzeroElement {
+  mlir::ElementType kernel_dtype;
+  int64_t per_word;
+  int64_t mask;
+};
+
+// Returns the datatype, number of elements per word, and datatype-specific mask
+// for nonzero detection, or nullopt if `dtype` is unsupported.
+constexpr std::optional<NonzeroElement> FindNonzeroElement(
+    const mlir::ElementType dtype) {
+  switch (dtype) {
+    case mlir::ElementType::F32:
+      return NonzeroElement{mlir::ElementType::F32, 1, 0x7fffffff};
+    case mlir::ElementType::I32:
+    case mlir::ElementType::UI32:
+      return NonzeroElement{mlir::ElementType::I32, 1, -1};
+    case mlir::ElementType::BF16:
+      // Only the exponent: TPU computations flush BF16 subnormals to zero as
+      // they read them, and GetNonzeroMask checks the same exponent bits so
+      // host constant folding agrees and K counts exactly the elements found.
+      return NonzeroElement{mlir::ElementType::UI16, 2, 0x7f80};
+    case mlir::ElementType::F16:
+      return NonzeroElement{mlir::ElementType::UI16, 2, 0x7fff};
+    case mlir::ElementType::I16:
+    case mlir::ElementType::UI16:
+      return NonzeroElement{mlir::ElementType::UI16, 2, 0xffff};
+    case mlir::ElementType::I8:
+    case mlir::ElementType::UI8:
+    case mlir::ElementType::PRED:
+      return NonzeroElement{mlir::ElementType::UI8, 4, 0xff};
+    default:
+      return std::nullopt;
+  }
 }
 
 // Index phase of nonzero for a rank-two F32 input: write the (row, column)
@@ -104,10 +146,12 @@ constexpr int64_t TileRows(int64_t rank) {
 // A rank-one F32 input is handled as the single row of a rank-two input, and
 // only its column coordinates are written, into an S64[K,1] allocation. An
 // input of rank 3 to 8 is handled as its [M,N] slices in row-major order, in
-// one loop whose index is split into the leading coordinates. A U8 input is
-// handled like an F32 one, but rows of a U8 block are packed four to a 32-bit
-// word, so RowSegment reads them through an I32 view of the block and
-// NonzeroFlags checks the byte of the row in each word.
+// one loop whose index is split into the leading coordinates. Other dtypes
+// are read as F32, S32, U16 or U8 of the same width, and only the bits of
+// `mask` make an element nonzero; see NonzeroElement. A U16 or U8 input is
+// handled like an F32 one, but rows of its blocks are packed two or four to a
+// 32-bit word, so RowSegment reads them through an I32 view of the block and
+// NonzeroFlags checks the element of the row in each word.
 //
 // This is a stream compaction: each nonzero's rank is computed directly and the
 // element is routed to it, at a fixed number of vector operations per input
@@ -120,23 +164,23 @@ constexpr int64_t TileRows(int64_t rank) {
 //      inside the logical input, so padding introduced by the physical tiling
 //      is masked here rather than trimmed later.
 //
-//   2. Rank. Prefix counts the zeros strictly before each element, which is
-//      exactly how far left a live element must travel. Counting within a
-//      128-lane row is one MXU matmul against an upper-triangular matrix;
-//      carrying the row totals down the eight sublanes is three
+//   2. Rank. ComputePrefixRanks counts the zeros strictly before each element,
+//      which is exactly how far left a live element must travel. Counting
+//      within a 128-lane row is one MXU matmul against an upper-triangular
+//      matrix; carrying the row totals down the eight sublanes is three
 //      rotate-and-add steps.
 //
-//   3. Route. CompactPositions packs each live element into one i32 word,
+//   3. Route. CompactSegment packs each live element into one i32 word,
 //
-//          bit 20 | bits 19..10 | bits 9..0
-//          alive  | distance    | position
+//          bits 19..10 | bits 9..0
+//          distance    | position
 //
-//      then runs a ten-round butterfly: round s moves every word whose
-//      distance still has bit s set exactly 2^s slots to the left and clears
-//      that bit. A distance is below 1024, so ten rounds drive all of them to
-//      zero, leaving each live word in the slot its rank names. A round is one
-//      lane rotate, plus a sublane rotate for the lanes that cross a row
-//      boundary.
+//      then runs CompactTile's ten-round butterfly: round s moves every word
+//      whose distance still has bit s set exactly 2^s slots to the left and
+//      clears that bit. A distance is below 1024, so ten rounds drive all of
+//      them to zero, leaving each live position in the slot its rank names. A
+//      round is one lane rotate, plus a sublane rotate for the lanes that cross
+//      a row boundary.
 //
 //      Take the tile [0, a, 0, b]: a sits at position 1 behind one zero and b
 //      at position 3 behind two, so round 0 moves a to slot 0 and round 1
@@ -148,10 +192,11 @@ constexpr int64_t TileRows(int64_t rank) {
 //
 // Input arrives by DMA eight physical rows at a time, but compaction always
 // visits logical rows in order, so the output never needs reordering. A row
-// too wide for the kWindow scratch buffer, and the single row of a rank-one
-// input, is processed one window at a time. In all cases kiln::EmitPipeline
-// prefetches the next input block while the current one is compacted, and two
-// output slots let a packed tile drain to HBM while the next stage fills.
+// too wide for the kCompactionWindow scratch buffer, and the single row of a
+// rank-one input, is processed one window at a time. In all cases
+// kiln::EmitPipeline prefetches the next input block while the current one is
+// compacted, and two output slots let a packed tile drain to HBM while the
+// next stage fills.
 //
 // The output operand is an S32 view of the int64 allocation, shaped as
 // 128-word storage rows; see the buffer contract in the header. Coordinates are
@@ -161,102 +206,42 @@ constexpr int64_t TileRows(int64_t rank) {
 // input, every 128 indices occupy one storage row. Above rank two, every 128
 // tuples occupy TileRows(rank) storage rows, one per coordinate and then tile
 // padding. Every write lands inside the allocation's ordinary tile padding, so
-// the caller need not over-allocate.
+// the caller need not over-allocate. If K <= TileRows(rank), the output is
+// row-major instead (see NonzeroOutputLayout), and FinishOutput writes tuple k
+// to storage row k, its coordinates in lanes 0 to rank - 1.
 //
 // Written in Kiln, so a `kiln::Scalar` or `kiln::Tile` is a device value and
 // `kiln::For` / `kiln::If` emit device control flow; the C++ runs once at
 // build time, and ordinary C++ loops unroll fixed instruction patterns.
 
-// Geometry of one scratch window (a whole row block unless n_ > kWindow or the
-// input is rank one).
-struct Window {
-  Scalar base;   // Logical column origin
-  Scalar n_pad;  // Width padded to whole input tiles
-  Scalar tiles;  // 1024-column compaction steps
-};
-
-// Pad physical transfer width to a multiple of `granule`; NonzeroFlags masks
-// the logical tail.
-Window MakeWindow(Scalar base, Scalar width, int64_t granule) {
-  // TODO(b/562066667): Drop MultipleOf once the OSS jaxlib proves `& -kLanes`.
-  const Scalar n_pad =
-      kiln::MultipleOf((width + (granule - 1)) & -granule, granule);
-  return {base, n_pad, (n_pad + (kTile - 1)) >> kTileShift};
-}
-
-// Compacted 1024-column segment: packed positions, live count, and origin.
+// Compacted 1024-column segment: positions in [0, total), live count, origin.
 struct Stream {
   Tile positions;
   Scalar total, row, col0;
 };
 
-// Zeros strictly before each live element, and the tile's live count.
-struct Ranks {
-  Tile distance;
-  Scalar total;
-};
-
-// T[i,j] = (i <= j), so z*T gives inclusive zero counts along each 128-lane
-// row. Inputs are 0/1 BF16 and accumulation is F32, so counts are exact.
-Tile Triangle() {
-  const Tile i = kiln::Iota(kiln::i32(kLanes, kLanes), 0);
-  const Tile j = kiln::Iota(kiln::i32(kLanes, kLanes), 1);
-  const Tile one = kiln::Full(kiln::bf16(kLanes, kLanes), 1.0);
-  return Select(i <= j, one, 0.0);
-}
-
 class NonzeroKernel {
  public:
   // Allocate scratch and prebuild constant tiles inside `CreateKernel`.
-  NonzeroKernel(kiln::HbmRef x, kiln::HbmRef output)
+  NonzeroKernel(kiln::HbmRef x, kiln::HbmRef output, int64_t mask)
       : x_(x),
         output_(output),
-        tile_rows_(TileRows(x.rank())),
-        stage_(kiln::AllocaVmem(kiln::i32(x.rank(), 2 * kSublanes, kLanes))),
-        packed_(kiln::AllocaVmem(
-            kiln::i32(kSlots, tile_rows_ * kSublanes, kLanes))),
-        fill_(kiln::AllocaSmem(kiln::i32())),
-        flush_count_(kiln::AllocaSmem(kiln::i32())),
-        flush_sems_(kiln::AllocaDmaSemaphore({kSlots})),
-        lane_(kiln::Iota(kiln::i32(kSublanes, kLanes), 1)),
-        sublane_(kiln::Iota(kiln::i32(kSublanes, kLanes), 0)),
-        pos_(sublane_ * kLanes + lane_),
-        tri_(Triangle()),
+        element_bits_(x.dtype().GetIntOrFloatBitWidth()),
+        per_word_(32 / element_bits_),
+        mask_(mask),
+        vectors_(MakeCompactionVectors()),
+        staged_(output, x.rank(), TileRows(x.rank()), output.Dim(0) >> 1),
         // A rank-one input is a single row.
         m_(x.rank() == 1 ? kiln::I32(1) : x.Dim(x.rank() - 2)),
         n_(x.Dim(x.rank() - 1)) {}
 
   void Build() {
-    kiln::Store(fill_, kiln::I32(0));
-    kiln::Store(flush_count_, kiln::I32(0));
-    kiln::Store(stage_,
-                kiln::Zeros(kiln::i32(x_.rank(), 2 * kSublanes, kLanes)));
-    ZeroHighWords();
+    ZeroHighWords(output_);
     ProcessInput();
     FinishOutput();
   }
 
  private:
-  // View `rows` 128-word storage rows of the S32 output at `q`.
-  kiln::HbmRef OutputRows(Scalar q, int64_t rows) {
-    return output_(kiln::Slice(q, rows), kiln::Slice(0, kLanes));
-  }
-
-  // Zero the high-word half of S64 storage in 16-row DMAs plus 1-row tails.
-  void ZeroHighWords() {
-    const Scalar rows = output_.Dim(0);
-    const Scalar half = rows >> 1;
-    const Scalar end = rows - (half & (kZeroRows - 1));
-    // Borrow a zeroed staging plane as a zero source before anything is staged.
-    const kiln::VmemRef zeros = stage_(0);
-    kiln::For(half, end, kZeroRows, [this, &zeros](Scalar q) {
-      kiln::SyncCopy(zeros, OutputRows(q, kZeroRows));
-    });
-    kiln::For(end, rows, [this, &zeros](Scalar q) {
-      kiln::SyncCopy(zeros(kiln::Slice(0, 1)), OutputRows(q, 1));
-    });
-  }
-
   // Scan a rank-one input by row windows. Otherwise scan each [M,N] slice in
   // row-major order, with its leading indices in `lead_`.
   void ProcessInput() {
@@ -277,9 +262,9 @@ class NonzeroKernel {
         slice = slice / x_.Dim(axis);
       }
       kiln::If(
-          n_ > kWindow, [this] { ProcessWideRows(); },
+          n_ > kCompactionWindow, [this] { ProcessWideRows(); },
           [this] {
-            const Window w = MakeWindow(kiln::I32(0), n_, kLanes);
+            const TileWindow w = MakeTileWindow(kiln::I32(0), n_);
             const Scalar row_blocks = (m_ + (kSublanes - 1)) >> kSublaneShift;
             kiln::EmitPipeline(
                 0, row_blocks, {InputBlocks([this, w](Scalar rb) {
@@ -292,10 +277,12 @@ class NonzeroKernel {
     });
   }
 
-  // Above kWindow columns, scan each row window by window to preserve order.
+  // Above kCompactionWindow columns, scan each row window by window to
+  // preserve order.
   void ProcessWideRows() {
-    // Count windows so `base + kWindow` cannot overflow S32 near INT32_MAX.
-    const Scalar windows = ((n_ - 1) >> kWindowShift) + 1;
+    // Count windows so `base + kCompactionWindow` cannot overflow S32 near
+    // INT32_MAX.
+    const Scalar windows = ((n_ - 1) >> kCompactionWindowShift) + 1;
     kiln::For(m_, [this, windows](Scalar row) {
       const Scalar rb = row >> kSublaneShift;
       kiln::EmitPipeline(
@@ -303,40 +290,40 @@ class NonzeroKernel {
             return BlockRows(WideWindow(window), rb);
           })},
           /*outputs=*/{}, [this, row](const kiln::PipelineStep& s) {
-            const Window w = WideWindow(s.step);
+            const TileWindow w = WideWindow(s.step);
             const kiln::VmemRef block = s.inputs[0].ref;
             kiln::For(w.tiles, [this, &w, &block, row](Scalar tile_idx) {
-              Append(
-                  CompactTile(w, block, tile_idx, row & (kSublanes - 1), row));
+              Append(CompactSegment(w, block, tile_idx, row & (kSublanes - 1),
+                                    row));
             });
           });
     });
   }
 
-  // Window `window` of a row wider than kWindow.
-  Window WideWindow(Scalar window) {
-    const Scalar base = window * kWindow;
-    // DMAs of a rank-one U8 input move whole T(512)(128)(4,1) tiles, four
-    // 128-element rows packed into 128 words.
-    const int64_t granule =
-        x_.rank() == 1 && x_.dtype() == kiln::u8 ? 4 * kLanes : kLanes;
-    return MakeWindow(base, Min(n_ - base, kWindow), granule);
+  // Window `window` of a row wider than kCompactionWindow.
+  TileWindow WideWindow(Scalar window) {
+    const Scalar base = window * kCompactionWindow;
+    // DMAs of a rank-one U16 or U8 input move whole T(256)(128)(2,1) or
+    // T(512)(128)(4,1) tiles, two or four 128-element rows packed into 128
+    // words.
+    const int64_t granule = x_.rank() == 1 ? per_word_ * kLanes : kLanes;
+    return MakeTileWindow(base, Min(n_ - base, kCompactionWindow), granule);
   }
 
   // Input stream whose step `s` holds `region(s)` of the input, prefetched
   // while step `s - 1` is compacted, with the leading dimensions squeezed out.
   kiln::PipelineOperand InputBlocks(
       absl::AnyInvocable<kiln::BlockRegion(Scalar) const> region) {
-    kiln::BlockShape block_shape = x_.rank() == 1
-                                       ? kiln::BlockShape{kWindow}
-                                       : kiln::BlockShape{kSublanes, kWindow};
+    kiln::BlockShape block_shape =
+        x_.rank() == 1 ? kiln::BlockShape{kCompactionWindow}
+                       : kiln::BlockShape{kSublanes, kCompactionWindow};
     block_shape.insert(block_shape.begin(), lead_.size(), kiln::squeezed);
     return {.hbm = x_, .block_shape = block_shape, .region = std::move(region)};
   }
 
   // Eight-row block `rb` of the [M,N] slice at `lead_`, over the columns of
   // `w` (or the window alone when the input is rank one).
-  kiln::BlockRegion BlockRows(const Window& w, Scalar rb) const {
+  kiln::BlockRegion BlockRows(const TileWindow& w, Scalar rb) const {
     if (x_.rank() == 1) {
       return {.offsets = {w.base}, .sizes = {w.n_pad}};
     }
@@ -348,208 +335,100 @@ class NonzeroKernel {
   }
 
   // Consume rows in logical order, independent of physical input tiling.
-  void ProcessBlock(const Window& w, kiln::VmemRef block, Scalar r0) {
+  void ProcessBlock(const TileWindow& w, kiln::VmemRef block, Scalar r0) {
     kiln::For(kSublanes, [this, &w, &block, r0](Scalar r) {
       kiln::For(w.tiles, [this, &w, &block, r0, r](Scalar tile_idx) {
-        Append(CompactTile(w, block, tile_idx, r, r0 + r));
+        Append(CompactSegment(w, block, tile_idx, r, r0 + r));
       });
     });
   }
 
   // Compact one 1024-column segment of row `row_in_block` of an input block.
-  Stream CompactTile(const Window& w, kiln::VmemRef block, Scalar tile_idx,
-                     Scalar row_in_block, Scalar row) {
+  Stream CompactSegment(const TileWindow& w, kiln::VmemRef block,
+                        Scalar tile_idx, Scalar row_in_block, Scalar row) {
     const Scalar offset = tile_idx * kTile;
-    const bool is_u8 = x_.dtype() == kiln::u8;
+    const bool is_packed = per_word_ > 1;
     const Tile loaded =
         kiln::Load(RowSegment(block, row_in_block, kiln::Slice(offset, kTile)));
-    // A rank-one U8 segment is loaded whole, so it's widened here.
-    const Tile values = (is_u8 && x_.rank() == 1 ? loaded.ToI32() : loaded)
+    // A rank-one U16 or U8 segment is loaded whole, so it's widened here.
+    const Tile values = (is_packed && x_.rank() == 1 ? loaded.ToI32() : loaded)
                             .Reshape({kSublanes, kLanes});
-    // Above rank one, a U8 row is byte `row_in_block % 4` of its words.
-    const Scalar shift =
-        is_u8 && x_.rank() != 1 ? (row_in_block & 3) << 3 : kiln::I32(0);
+    // Above rank one, a U16 or U8 row is element `row_in_block % per_word_` of
+    // its words.
+    const Scalar shift = is_packed && x_.rank() != 1
+                             ? (row_in_block & (per_word_ - 1)) * element_bits_
+                             : kiln::I32(0);
     const Scalar col0 = w.base + offset;
-    const Tile flags = NonzeroFlags(values.Bitcast(kiln::i32), shift,
-                                    is_u8 ? 8 : 31, row, col0);
-    const auto [distance, total] = Prefix(1 - flags, flags);
-    return {CompactPositions(flags, distance), total, row, col0};
+    const Tile flags =
+        NonzeroFlags(values.Bitcast(kiln::i32), shift, row, col0);
+    const auto [distance, total] = ComputePrefixRanks(flags, vectors_);
+    const Tile positions = CompactTile(
+        Select(flags == 1, vectors_.pos | (distance << kDistanceShift), 0),
+        kDistanceShift, vectors_);
+    return {positions, total, row, col0};
   }
 
-  // Returns `columns` of row `row_in_block` of `block`. A U8 block packs rows
-  // 4g to 4g+3 into the bytes of row g of its I32 view, the lowest row in the
-  // lowest byte, and Mosaic can't load those rows alone, so above rank one a
-  // U8 row comes with the three rows packed alongside it.
+  // Returns `columns` of row `row_in_block` of `block`. A U16 or U8 block
+  // packs rows p*g to p*g+p-1, p = per_word_, into the elements of row g of its
+  // I32 view, the lowest row in the lowest bits, and Mosaic can't load those
+  // rows alone, so above rank one such a row comes with the rows packed
+  // alongside it.
   kiln::VmemRef RowSegment(kiln::VmemRef block, Scalar row_in_block,
                            kiln::SliceDim columns) const {
     if (x_.rank() == 1) {
       return block(columns);
     }
-    if (x_.dtype() == kiln::u8) {
-      return block.Bitcast(kiln::i32)(kiln::Slice(row_in_block >> 2, 1),
-                                      columns);
+    if (per_word_ > 1) {
+      return block.Bitcast(kiln::i32)(
+          kiln::Slice(row_in_block >>
+                          std::countr_zero(static_cast<uint64_t>(per_word_)),
+                      1),
+          columns);
     }
     return block(kiln::Slice(row_in_block, 1), columns);
   }
 
-  // Mask in-bounds elements with any of the `bits` bits from `shift` of their
-  // I32 words set: those of a U8, or all but the sign of an F32, so that -0.0
-  // is zero (the bitcast to I32 avoids flushing subnormals to zero).
-  Tile NonzeroFlags(Tile words, Scalar shift, int64_t bits, Scalar row,
-                    Scalar col0) {
-    const Tile nonzero = ((words >> shift) & ((int64_t{1} << bits) - 1)) > 0;
-    // Subtract `col0` rather than adding it to `pos_` to avoid S32 overflow.
-    const Tile in_bounds = pos_ < Select(row < m_, n_ - col0, 0);
-    return Select(nonzero & in_bounds, pos_.Full(1), 0);
+  // Mask in-bounds elements with any of the bits of `mask_` set once their I32
+  // words are shifted down by `shift` (the bitcast to I32 avoids flushing F32
+  // subnormals to zero).
+  Tile NonzeroFlags(Tile words, Scalar shift, Scalar row, Scalar col0) {
+    const Tile nonzero = ((words >> shift) & mask_) != 0;
+    // Subtract `col0` rather than adding it to `vectors_.pos` to avoid S32
+    // overflow.
+    const Tile in_bounds = vectors_.pos < Select(row < m_, n_ - col0, 0);
+    return Select(nonzero & in_bounds, vectors_.pos.Full(1), 0);
   }
 
-  // From zero flags `z` and live flags `m`, compute each live element's
-  // left-shift distance (prior zeros) and the tile's live count.
-  Ranks Prefix(Tile z, Tile m) {
-    // Intra-row zero counts via MXU; prior-row totals via 3 sublane rotations.
-    const Tile acc = kiln::Dot(z.ToBF16(), tri_).ToI32();
-    const Tile row_zeros =
-        acc.Slice({0, kLanes - 1}, {kSublanes, 1}).Lanes(kLanes);
-    Tile above = row_zeros;
-    for (int s = 0; s < kSublaneShift; ++s) {
-      const int64_t st = int64_t{1} << s;
-      above += Select(sublane_ >= st, above.Rotate(st, 0), 0);
-    }
-    return {(acc - z + (above - row_zeros)) * m,
-            kTile - above.Extract({kSublanes - 1, 0})};
-  }
-
-  // Pack each live position with its shift distance and route it left bit by
-  // bit, preserving relative order.
-  Tile CompactPositions(Tile flags, Tile distance) {
-    Tile word =
-        Select(flags == 1, pos_ | (distance << kDistanceShift) | kAlive, 0);
-    for (int s = 0; s < kTileShift; ++s) {
-      const int64_t bit = int64_t{1} << (kDistanceShift + s);
-      Tile src = word;
-      if (s < kLaneShift) {
-        // Shift left by `st` lanes, pulling wrapped lanes from the next row.
-        const int64_t st = int64_t{1} << s;
-        const Tile same = word.Rotate(kLanes - st, 1);
-        src = Select(lane_ < kLanes - st, same, same.Rotate(kSublanes - 1, 0));
-      } else {
-        const int64_t st = int64_t{1} << (s - kLaneShift);
-        src = Select(sublane_ < kSublanes - st, word.Rotate(kSublanes - st, 0),
-                     0);
-      }
-      const Tile arriving = (src & bit) != 0;
-      const Tile leaving = (word & bit) != 0;
-      word = Select(arriving, src & ~bit, Select(leaving, 0, word));
-    }
-    return word;
-  }
-
-  // Stage up to 1024 coordinates at `fill_ % 1024`; rows 8..15 hold overflow
-  // until rows 0..7 flush.
+  // Stage up to 1024 coordinates: leading indices, row (above rank one), then
+  // column.
   void Append(const Stream& stream) {
-    const Scalar fill = kiln::Load(fill_);
-    const Scalar lane_offset = fill & (kLanes - 1);
-    const Scalar stage_row = (fill >> kLaneShift) & (kSublanes - 1);
-    const Tile rotated = stream.positions.Rotate(lane_offset, 1);
-    // Rows stage_row..stage_row+7 take wrapped lanes from the row above.
-    const Tile body = Select(lane_ >= lane_offset, rotated,
-                             Select(sublane_ > 0, rotated.Rotate(1, 0), 0));
-    // Row stage_row+8 takes lanes that wrapped past the last row.
-    const Tile tail = Select(kiln::Iota(kiln::i32(1, kLanes), 1) < lane_offset,
-                             rotated.Slice({kSublanes - 1, 0}, {1, kLanes}), 0);
-    Stage(stage_row, body, stream);
-    Stage(stage_row + kSublanes, tail, stream);
-    const Scalar new_fill = fill + stream.total;
-    kiln::Store(fill_, new_fill);
-    kiln::If((new_fill >> kTileShift) > (fill >> kTileShift),
-             [this, fill] { Flush((fill >> kTileShift) << kSublaneShift); });
-  }
-
-  // Masked store of live coordinates into staging rows starting at `first`:
-  // the leading indices, the row (above rank one), then the column.
-  void Stage(Scalar first, Tile words, const Stream& stream) {
-    const Tile live = (words & kAlive) != 0;
-    const int64_t rows = words.dims()[0];
-    std::vector<Tile> coordinates;
-    coordinates.reserve(x_.rank());
-    for (const Scalar& index : lead_) {
-      coordinates.push_back(words.Splat(index));
-    }
+    std::vector<Scalar> scalar_prefix = lead_;
     if (x_.rank() != 1) {
-      coordinates.push_back(words.Splat(stream.row));
+      scalar_prefix.push_back(stream.row);
     }
-    coordinates.push_back(stream.col0 + (words & (kTile - 1)));
-    for (size_t c = 0; c < coordinates.size(); ++c) {
-      kiln::Store(stage_(c, kiln::Slice(first, rows)), coordinates[c],
-                  {.mask = live});
-    }
+    staged_.Append({stream.col0 + stream.positions}, stream.total,
+                   scalar_prefix);
   }
 
-  // DMA descriptor from flush `slot` to the `tile_rows_ * 8` output rows at
-  // `tile_rows_ * q`. `Wait()` only depends on the semaphore and transfer size,
-  // so any `q` suffices.
-  kiln::AsyncCopyDescriptor FlushCopy(kiln::IndexArg slot, Scalar q) {
-    const int64_t rows = tile_rows_ * kSublanes;
-    return kiln::MakeAsyncCopy(packed_(slot, kiln::Slice(0, rows)),
-                               OutputRows(tile_rows_ * q, rows),
-                               flush_sems_(slot));
-  }
-
-  // Interleave 1024 staged tuples, or copy 1024 indices for a rank-one input,
-  // to HBM and shift overflow down.
-  void Flush(Scalar q) {
-    const Scalar flushes = kiln::Load(flush_count_);
-    const Scalar slot = flushes & (kSlots - 1);
-    const kiln::AsyncCopyDescriptor copy = FlushCopy(slot, q);
-    kiln::If(flushes >= kSlots, [&copy] { copy.Wait(); });
-    kiln::VmemRef packed = packed_(slot);
-    if (x_.rank() == 1) {
-      kiln::Store(packed(kiln::Slice(0, kSublanes)),
-                  kiln::Load(stage_(0, kiln::Slice(0, kSublanes))));
-    } else {
-      for (int r = 0; r < kSublanes; ++r) {
-        for (int c = 0; c < x_.rank(); ++c) {
-          kiln::Store(packed(kiln::Slice(tile_rows_ * r + c, 1)),
-                      kiln::Load(stage_(c, kiln::Slice(r, 1))));
-        }
-      }
-    }
-    copy.Start();
-    kiln::Store(flush_count_, flushes + 1);
-    kiln::Store(
-        stage_(kiln::all, kiln::Slice(0, kSublanes)),
-        kiln::Load(stage_(kiln::all, kiln::Slice(kSublanes, kSublanes))));
-    kiln::Store(stage_(kiln::all, kiln::Slice(kSublanes, kSublanes)),
-                kiln::Zeros(kiln::i32(x_.rank(), kSublanes, kLanes)));
-  }
-
-  // Drain in-flight flushes and write any remaining partial stage rows.
+  // Drain in-flight flushes and write the staged coordinates that remain, or,
+  // if K <= TileRows(rank), write all K tuples to the row-major output; see
+  // NonzeroOutputLayout.
   void FinishOutput() {
-    const Scalar flushes = kiln::Load(flush_count_);
-    for (int s = 0; s < kSlots; ++s) {
-      kiln::If(flushes > s, [this, s] { FlushCopy(s, kiln::I32(0)).Wait(); });
-    }
-    const Scalar count = kiln::Load(fill_);
-    const Scalar q = (count >> kTileShift) << kSublaneShift;
-    const Scalar rows = ((count & (kTile - 1)) + (kLanes - 1)) >> kLaneShift;
-    kiln::For(rows, [this, q](Scalar r) {
-      const Scalar out = tile_rows_ * (q + r);
-      for (int c = 0; c < x_.rank(); ++c) {
-        kiln::SyncCopy(stage_(c, kiln::Slice(r, 1)), OutputRows(out + c, 1));
-      }
-    });
+    const Scalar count = staged_.LoadFill();
+    kiln::If(
+        count <= TileRows(x_.rank()),
+        [this, count] { staged_.FinishRowMajor(count); },
+        [this] { staged_.Finish(); });
   }
 
-  kiln::HbmRef x_;             // F32 input of rank 1 to 8
-  kiln::HbmRef output_;        // S32 view of native S64 storage
-  const int64_t tile_rows_;    // Storage rows per 128 tuples; see TileRows
-  kiln::VmemRef stage_;        // (rank, 16, 128) coordinate planes
-  kiln::VmemRef packed_;       // (kSlots, tile_rows_ * 8, 128) flush slots
-  kiln::SmemRef fill_;         // Total appended coordinates
-  kiln::SmemRef flush_count_;  // Flushes issued
-  kiln::SemaphoreArray flush_sems_;  // Flush DMA completion per slot
-  Tile lane_, sublane_, pos_, tri_;  // Constant vectors
-  Scalar m_, n_;                     // Runtime extents of an [M,N] slice
+  kiln::HbmRef x_;              // F32, S32, U16 or U8 input of rank 1 to 8
+  kiln::HbmRef output_;         // S32 view of native S64 storage
+  const int64_t element_bits_;  // Bits per element of `x_`
+  const int64_t per_word_;      // Elements of `x_` per 32-bit word
+  const int64_t mask_;          // Bits of an element that make it nonzero
+  CompactionVectors vectors_;   // Constant vectors
+  StagedOutput staged_;         // Double-buffered HBM output writer
+  Scalar m_, n_;                // Runtime extents of an [M,N] slice
   // Leading indices of the [M,N] slice being emitted.
   std::vector<Scalar> lead_;
 };
@@ -558,45 +437,44 @@ class NonzeroKernel {
 // The HLO wrapper provides runtime dimensions and the result/destination
 // alias.
 absl::StatusOr<kiln::Kernel> BuildNonzeroIndices(int64_t rank,
-                                                 kiln::DType dtype) {
+                                                 kiln::DType dtype,
+                                                 int64_t mask) {
   const kiln::Dimensions dynamic_input(rank, kiln::kDynamic);
   const kiln::Dimensions dynamic_2d = {kiln::kDynamic, kiln::kDynamic};
-  return kiln::CreateKernel(kiln::GridSpec{.name = "main"},
-                            kiln::InSpec::Hbm(dtype(dynamic_input)),
-                            kiln::InSpec::Hbm(kiln::i32(dynamic_2d)),
-                            kiln::OutSpec::Hbm(kiln::i32(dynamic_2d)),
-                            [](kiln::HbmRef input, kiln::HbmRef /*destination*/,
-                               kiln::HbmRef output) {
-                              // The result aliases the private destination;
-                              // only the result is written.
-                              NonzeroKernel(input, output).Build();
-                            });
+  return kiln::CreateKernel(
+      kiln::GridSpec{.name = "main"}, kiln::InSpec::Hbm(dtype(dynamic_input)),
+      kiln::InSpec::Hbm(kiln::i32(dynamic_2d)),
+      kiln::OutSpec::Hbm(kiln::i32(dynamic_2d)),
+      [mask](kiln::HbmRef input, kiln::HbmRef /*destination*/,
+             kiln::HbmRef output) {
+        // The result aliases the private destination;
+        // only the result is written.
+        NonzeroKernel(input, output, mask).Build();
+      });
 }
 
 // Maps the logical S64[K,D] destination onto the S32[R,128] view the Mosaic
 // kernel was compiled against; see the buffer contract in the header. Both
-// occupy 1024 * TileRows(D) * ceil(K/128) bytes.
+// occupy 1024 * T * ceil(K/128) bytes, T the tile rows of NonzeroOutputLayout.
 absl::StatusOr<xla::Shape> DestinationPhysicalShape(const Shape& logical,
                                                     const xla::Layout& layout) {
-  const int64_t rows = 2 * TileRows(logical.dimensions()[1]) *
-                       ((logical.dimensions()[0] + 127) / 128);
+  const Dimensions& dims = logical.dimensions();
+  const int64_t tile_rows =
+      NonzeroOutputLayout(dims[0], dims[1]).tiles()[0].dimensions()[0];
+  const int64_t rows = 2 * tile_rows * ((dims[0] + 127) / 128);
   xla::Shape shape = xla::ShapeUtil::MakeShape(xla::S32, {rows, 128});
   *shape.mutable_layout() = layout;
   return shape;
 }
 
 // Bitcasts the kernel's only result, the S32[R,128] destination, back to the
-// logical S64[K,D]{0,1:T(P,128)} output, P = TileRows(D); see the buffer
-// contract in the header.
+// logical S64[K,D] output in XLA's default layout; see NonzeroOutputLayout and
+// the buffer contract in the header.
 absl::StatusOr<std::vector<std::unique_ptr<xla::PjRtBuffer>>>
 BitcastToLogicalIndices(std::vector<std::unique_ptr<xla::PjRtBuffer>> results,
                         const absl::Span<const Shape> logical_output_shapes) {
-  const Shape& logical = logical_output_shapes[0];
-  // The kernel's documented destination layout; see the buffer contract in
-  // the header. K > P keeps XLA's default S64[K,D] layout at {0,1:T(P,128)}.
-  const xla::Layout layout(
-      {0, 1}, {xla::Tile({TileRows(logical.dimensions()[1]), 128})});
-  const Dimensions dims = logical.dimensions();
+  const Dimensions dims = logical_output_shapes[0].dimensions();
+  const xla::Layout layout = NonzeroOutputLayout(dims[0], dims[1]);
   TT_ASSIGN_OR_RETURN(
       results[0],
       WrapXlaError(results[0]->Bitcast(xla::S64, dims, &layout),
@@ -604,139 +482,158 @@ BitcastToLogicalIndices(std::vector<std::unique_ptr<xla::PjRtBuffer>> results,
   return results;
 }
 
-// Returns the input layout of the buffer contract for rank-`kRank` `kDtype`
-// inputs whose first tile is T(8,kTileMinorDim) or T(kTileMinorDim); see the
-// header. A rank-one F32 array is stored in logical order whatever its tile,
-// and the kernel reads no further than the T(128) padding, so the 1-D kernels
-// differ only in this layout. U8 layouts add inner tiles that pack four rows
-// (of 128 elements for rank one) to a word, which loads unpack.
-template <mlir::ElementType kDtype, int kRank, int64_t kTileMinorDim>
-xla::Layout NonzeroInputLayout() {
-  Indices minor_to_major(kRank);
+// Returns the input layout of the buffer contract for rank-`rank` inputs whose
+// first tile is T(8,tile_minor_dim) or T(tile_minor_dim); see the header. A
+// rank-one F32 array is stored in logical order whatever its tile, and the
+// kernel reads no further than the T(128) padding, so the 1-D kernels differ
+// only in this layout. Layouts of 16-bit and 8-bit dtypes add inner tiles that
+// pack two or four rows (of 128 elements for rank one) to a word, which loads
+// unpack.
+xla::Layout NonzeroInputLayout(const NonzeroElement& element,
+                               const int64_t rank,
+                               const int64_t tile_minor_dim) {
+  Indices minor_to_major(rank);
   std::iota(minor_to_major.rbegin(), minor_to_major.rend(), 0);
-  std::vector<xla::Tile> tiles = {kRank == 1 ? xla::Tile({kTileMinorDim})
-                                             : xla::Tile({8, kTileMinorDim})};
-  if constexpr (kDtype == mlir::ElementType::UI8 && kRank == 1) {
+  std::vector<xla::Tile> tiles = {rank == 1 ? xla::Tile({tile_minor_dim})
+                                            : xla::Tile({8, tile_minor_dim})};
+  const int64_t per_word = element.per_word;
+  ABSL_DCHECK_GE(tile_minor_dim, (rank == 1 ? per_word : 1) * kLanes)
+      << "Tile minor dim must be at least the DMA granule. This is a TorchTPU "
+         "bug.";
+  if (per_word > 1 && rank == 1) {
     tiles.push_back(xla::Tile({kLanes}));
   }
-  if constexpr (kDtype == mlir::ElementType::UI8) {
-    tiles.push_back(xla::Tile({4, 1}));
+  if (per_word > 1) {
+    tiles.push_back(xla::Tile({per_word, 1}));
   }
   return xla::Layout(minor_to_major, tiles);
 }
 
 // Returns the parameters for the nonzero indices kernel.
-template <mlir::ElementType kDtype, int kRank, int64_t kTileMinorDim>
-std::vector<xla::Shape> NonzeroParameters() {
+std::vector<xla::Shape> NonzeroParameters(const mlir::ElementType dtype,
+                                          const NonzeroElement& element,
+                                          const int64_t rank,
+                                          const int64_t tile_minor_dim) {
   const xla::Shape input = MakeUnboundedShape(
-      ConvertTo<xla::PrimitiveType>(kDtype), kRank,
-      NonzeroInputLayout<kDtype, kRank, kTileMinorDim>().tiles());
-  const xla::Shape output_view =
-      MakeUnboundedShape(xla::S32, /*rank=*/2, {xla::Tile({1, 128})});
-  xla::Shape output_dims = xla::ShapeUtil::MakeShape(xla::S32, {2});
-  *output_dims.mutable_layout() = xla::Layout({0}, {xla::Tile({128})});
-  xla::Shape input_dims = xla::ShapeUtil::MakeShape(xla::S32, {kRank});
-  *input_dims.mutable_layout() = output_dims.layout();
-  return {input, output_view, input_dims, output_dims};
+      ConvertTo<xla::PrimitiveType>(dtype), rank,
+      NonzeroInputLayout(element, rank, tile_minor_dim).tiles());
+  return {input, MakeS32RowViewShape(), MakeRuntimeDimsShape(rank),
+          MakeRuntimeDimsShape(2)};
+}
+
+// Whether the kernel serves these shapes: they fit in its signed 32-bit math
+// (with room to round any input dimension up to a whole 1024-element tile) and
+// have the layouts of its buffer contract.
+template <mlir::ElementType kDtype, int kRank, int64_t kTileMinorDim>
+bool IsCompatible(const absl::Span<const Shape> input_shapes,
+                  const absl::Span<const Shape> output_shapes) {
+  // Unbounded dynamic HLO bitcasts, e.g. PRED->U8, require XLA:TPU support
+  // added in libtpu 0.0.54.dev20261125.
+  // TODO(suzukiryo): Remove when libtpu version updated in OSS
+  constexpr NonzeroElement kElement = *FindNonzeroElement(kDtype);
+  if constexpr (kElement.kernel_dtype != kDtype) {
+    constexpr Version kMinLibtpuForUnboundedDynamicBitcast(
+        0, 0, 54, Version::Dev(20261125));
+    if (GetLibtpuVersion() < kMinLibtpuForUnboundedDynamicBitcast) {
+      return false;
+    }
+  }
+  // The extentless key already fixes the number, ranks and dtypes of the
+  // operands: one rank-kRank kDtype input and one rank-2 S64 output.
+  // `CompilationCache` does not query unbounded dynamic kernels with
+  // bounded-dynamic tensors.
+  constexpr int64_t kMaxInt32 = std::numeric_limits<int32_t>::max();
+  constexpr int64_t kMaxDim = kMaxInt32 - (kTile - 1);
+  const Dimensions& in_dims = input_shapes[0].dimensions();
+  const Dimensions& out_dims = output_shapes[0].dimensions();
+  if (out_dims[1] != kRank || out_dims[0] < 1 || out_dims[0] > kMaxInt32) {
+    return false;
+  }
+  for (const int64_t d : in_dims) {
+    if (d < 1 || d > kMaxDim) return false;
+  }
+  int64_t slices = 1;
+  for (int64_t axis = 0; axis + 2 < kRank; ++axis) {
+    slices *= in_dims[axis];  // Both < 2^31, so int64_t cannot overflow.
+    if (slices > kMaxInt32) return false;
+  }
+  return HasDeviceLayouts(input_shapes, {NonzeroInputLayout(kElement, kRank,
+                                                            kTileMinorDim)}) &&
+         HasDeviceLayouts(output_shapes,
+                          {NonzeroOutputLayout(out_dims[0], kRank)});
 }
 
 // Returns the UnboundedDynamicExecutionMetadata for the nonzero indices
 // kernel.
-template <mlir::ElementType kDtype, int kRank, int64_t kTileMinorDim>
-UnboundedDynamicExecutionMetadata MakeNonzeroDynamicMetadata() {
+UnboundedDynamicExecutionMetadata MakeNonzeroDynamicMetadata(
+    const mlir::ElementType dtype, const int64_t rank,
+    const int64_t tile_minor_dim,
+    const UnboundedDynamicExecutionMetadata::CompatibilityFunc is_compatible) {
+  const std::optional<NonzeroElement> element = FindNonzeroElement(dtype);
+  ABSL_CHECK(  // CRASH_OK=caller validates supported nonzero dtype
+      element.has_value());
   // One logical input, the [...,M,N] or [N] payload. The
-  // S64[K,kRank] destination is a donated output: `Execute` allocates it
+  // S64[K,rank] destination is a donated output: `Execute` allocates it
   // directly in the S32[R,128] view the kernel was compiled against, so callers
   // never see the physical view.
-  UnboundedDynamicExecutionMetadata dynamic_meta{
-      .logical_input_to_pjrt_param = {0},
-      .donated_output_params =
-          {
-              UnboundedDynamicExecutionMetadata::DonatedOutputParam{
-                  .logical_output_idx = 0,
-                  .pjrt_param_idx = 1,
-                  .physical_shape_fn = DestinationPhysicalShape,
-              },
-          },
-      .metadata_params =
-          {
-              UnboundedDynamicExecutionMetadata::MetadataParamBinding{
-                  .buffer_pjrt_idx = 0,  // Input -> its dimensions
-                  .shape_pjrt_idx = 2,
-              },
-              UnboundedDynamicExecutionMetadata::MetadataParamBinding{
-                  .buffer_pjrt_idx = 1,  // S32[R,128] destination -> [R,128]
-                  .shape_pjrt_idx = 3,
-              },
-          },
-      .pjrt_param_shapes = NonzeroParameters<kDtype, kRank, kTileMinorDim>(),
-      .output_transform = BitcastToLogicalIndices,
-      .is_compatible =
-          [](absl::Span<const Shape> input_shapes,
-             absl::Span<const Shape> output_shapes) {
-            // The extentless key already fixes the number, ranks and dtypes of
-            // the operands: one rank-kRank kDtype input and one rank-2 S64
-            // output. The layouts are those of the kernel's buffer contract.
-            return output_shapes[0].dimensions()[1] == kRank &&
-                   HasDeviceLayouts(
-                       input_shapes,
-                       {NonzeroInputLayout<kDtype, kRank, kTileMinorDim>()}) &&
-                   HasDeviceLayouts(
-                       output_shapes,
-                       {xla::Layout({0, 1},
-                                    {xla::Tile({TileRows(kRank), 128})})});
-          },
-  };
-  return dynamic_meta;
+  return MakeUnaryDonatedOutputMetadata(
+      NonzeroParameters(dtype, *element, rank, tile_minor_dim),
+      DestinationPhysicalShape, BitcastToLogicalIndices, is_compatible);
 }
 
-// Builds and compiles the Mosaic nonzero kernel for rank-`kRank` inputs. See
+// Returns an HLO operands transform for `dtype`, or null if the kernel reads
+// `dtype` directly. Other dtypes are bitcast to the kernel dtype of the same
+// width, which TPU stores with the same layout, e.g. PRED or S8 to U8, or BF16
+// to U16;
+// see NonzeroElement.
+OperandsTransform MakeNonzeroOperandsTransform(const mlir::ElementType dtype,
+                                               const NonzeroElement& element) {
+  if (dtype == element.kernel_dtype) {
+    return nullptr;
+  }
+  const xla::PrimitiveType target_type =
+      ConvertTo<xla::PrimitiveType>(element.kernel_dtype);
+  return [target_type](xla::HloComputation::Builder& builder,
+                       absl::Span<xla::HloInstruction*> operands) {
+    xla::Shape shape = operands[0]->shape();
+    shape.set_element_type(target_type);
+    operands[0] = builder.AddInstruction(
+        xla::HloInstruction::CreateBitcast(shape, operands[0]));
+  };
+}
+
+// Builds and compiles the Mosaic nonzero kernel for rank-`rank` inputs. See
 // `GetNonzeroUnboundedDynamicKernels` in the header for their contracts.
+absl::StatusOr<std::unique_ptr<xla::PjRtLoadedExecutable>>
+BuildNonzeroIndicesExecutable(const mlir::ElementType dtype, const int64_t rank,
+                              const int64_t tile_minor_dim,
+                              xla::PjRtClient& client,
+                              UniqueCompileOptions compile_options) {
+  const std::optional<NonzeroElement> element = FindNonzeroElement(dtype);
+  ABSL_CHECK(  // CRASH_OK=caller validates supported nonzero dtype
+      element.has_value());
+  TT_ASSIGN_OR_RETURN(const kiln::DType kiln_dtype,
+                      ToKilnDType(element->kernel_dtype));
+  TT_ASSIGN_OR_RETURN(kiln::Kernel kernel,
+                      BuildNonzeroIndices(rank, kiln_dtype, element->mask));
+  return CompileMosaicKernel(
+      client, std::move(compile_options), std::move(kernel),
+      NonzeroParameters(dtype, *element, rank, tile_minor_dim),
+      MakeS32RowViewShape(), {2, 3, -1, -1},
+      /*aliased_parameter=*/1, MakeNonzeroOperandsTransform(dtype, *element));
+}
+
 template <mlir::ElementType kDtype, int kRank, int64_t kTileMinorDim>
 absl::StatusOr<std::unique_ptr<xla::PjRtLoadedExecutable>>
-BuildNonzeroIndicesExecutable(xla::PjRtClient& client,
-                              UniqueCompileOptions compile_options) {
-  const xla::Shape output_view =
-      MakeUnboundedShape(xla::S32, /*rank=*/2, {xla::Tile({1, 128})});
-  TT_ASSIGN_OR_RETURN(const kiln::DType kiln_dtype, ToKilnDType(kDtype));
-  TT_ASSIGN_OR_RETURN(kiln::Kernel kernel,
-                      BuildNonzeroIndices(kRank, kiln_dtype));
-  return CompileMosaicKernel(client, std::move(compile_options),
-                             std::move(kernel),
-                             NonzeroParameters<kDtype, kRank, kTileMinorDim>(),
-                             output_view, {2, 3, -1, -1},
-                             /*aliased_parameter=*/1);
+BuildNonzeroIndicesExecutableFn(xla::PjRtClient& client,
+                                UniqueCompileOptions compile_options) {
+  return BuildNonzeroIndicesExecutable(kDtype, kRank, kTileMinorDim, client,
+                                       std::move(compile_options));
 }
 
-// Returns the ExtentlessKey a nonzero graph would be lowered to.
-ExtentlessKey NonZeroCacheKey(const mlir::ElementType dtype,
-                              const int64_t rank) {
-  // Only ranks and dtypes reach the extentless key, so these extents are
-  // placeholders.
-  const Dimensions input_dims(rank, -1);
-  const Dimensions out_dims = {-1, static_cast<int64_t>(input_dims.size())};
-
-  GraphSignature graph;
-  graph.SetCorePinningMode(CorePinningMode::kUnpinned);
-  const int in = graph.AddInput(input_dims, dtype);
-  int out = -1;
-  graph.AddOp(OpName::kNonzero, OpParamCacheKeys::Empty(),
-              /*donated_inputs=*/{},
-              [in, &out, &out_dims](GraphSignature::OpSignatureBuilder& op) {
-                op.AddInput(in);
-                out = op.AddOutput(out_dims, mlir::ElementType::I64);
-              });
-  graph.AddGraphOutput(out);
-  return graph.GetKey().extentless_key();
-}
-
-// Returns the id of the kernel for rank-`rank` inputs whose first tile has
-// minor dimension `tile_minor_dim`; see NonzeroKernelId.
-constexpr NonzeroKernelId GetNonzeroKernelId(const int rank,
-                                             const int64_t tile_minor_dim) {
-  if (rank == 2) {
-    return NonzeroKernelId::kNonzeroKGreaterThan2;
-  }
+// Returns the id of the kernel for inputs whose first tile has minor dimension
+// `tile_minor_dim`; see NonzeroKernelId.
+constexpr NonzeroKernelId GetNonzeroKernelId(const int64_t tile_minor_dim) {
   switch (tile_minor_dim) {
     case 1024:
       return NonzeroKernelId::kNonzeroInputMinorTile1024;
@@ -750,46 +647,64 @@ constexpr NonzeroKernelId GetNonzeroKernelId(const int rank,
 }
 
 template <mlir::ElementType kDtype, int kRank, int64_t kTileMinorDim = 128>
-UnboundedDynamicKernelRegistration GetNonzeroUnboundedDynamicKernel() {
+LegacyUnboundedDynamicKernelRegistration GetNonzeroUnboundedDynamicKernel() {
   return {
-      .kernel =
-          UnboundedDynamicKernel{
-              .build =
-                  BuildNonzeroIndicesExecutable<kDtype, kRank, kTileMinorDim>,
-              .metadata =
-                  MakeNonzeroDynamicMetadata<kDtype, kRank, kTileMinorDim>(),
-              .key = MakeUnboundedDynamicKernelCacheKey(
-                  NonZeroCacheKey(kDtype, kRank),
-                  static_cast<int>(GetNonzeroKernelId(kRank, kTileMinorDim))),
-              .enabled_by_default = true,
-          },
+      .kernel = LegacyUnboundedDynamicKernel{
+          .build =
+              BuildNonzeroIndicesExecutableFn<kDtype, kRank, kTileMinorDim>,
+          .metadata = MakeNonzeroDynamicMetadata(
+              kDtype, kRank, kTileMinorDim,
+              IsCompatible<kDtype, kRank, kTileMinorDim>),
+          .key = MakeUnboundedDynamicKernelCacheKey(
+              UnaryOpExtentlessKey(OpName::kNonzero, kRank, kDtype,
+                                   /*out_rank=*/2, mlir::ElementType::I64),
+              static_cast<int>(GetNonzeroKernelId(kTileMinorDim))),
+          .enabled_by_default = true,
+      },
   };
 }
 
-// Returns the `kDtype` kernels: one 1-D kernel for each of XLA's default 1-D
-// layouts for `kDtype`, whose first tile is T(k1dTileMinorDim), then the 2-D
-// to 8-D kernels. NonzeroInputLayout adds the rest of each layout, e.g. the
-// (128)(4,1) of U8[N]{0:T(1024)(128)(4,1)}.
-template <mlir::ElementType kDtype, int64_t... k1dTileMinorDim>
-std::vector<UnboundedDynamicKernelRegistration> GetNonzeroKernelsOfDtype() {
-  return {GetNonzeroUnboundedDynamicKernel<kDtype, 1, k1dTileMinorDim>()...,
-          GetNonzeroUnboundedDynamicKernel<kDtype, 2>(),
-          GetNonzeroUnboundedDynamicKernel<kDtype, 3>(),
-          GetNonzeroUnboundedDynamicKernel<kDtype, 4>(),
-          GetNonzeroUnboundedDynamicKernel<kDtype, 5>(),
-          GetNonzeroUnboundedDynamicKernel<kDtype, 6>(),
-          GetNonzeroUnboundedDynamicKernel<kDtype, 7>(),
-          GetNonzeroUnboundedDynamicKernel<kDtype, 8>()};
+// Appends the `kDtype` kernels to `kernels`.
+template <mlir::ElementType kDtype>
+void AppendNonzeroKernels(
+    std::vector<LegacyUnboundedDynamicKernelRegistration>& kernels) {
+  // 1-D: one kernel for each of XLA's default 1-D tiles for `kDtype`, T(B),
+  // that holds at least one 128-word storage row. NonzeroInputLayout adds the
+  // rest of the layout, e.g. the (128)(4,1) of U8[N]{0:T(1024)(128)(4,1)}.
+  constexpr int64_t kPerWord = FindNonzeroElement(kDtype)->per_word;
+  kernels.push_back(GetNonzeroUnboundedDynamicKernel<kDtype, 1, 1024>());
+  kernels.push_back(GetNonzeroUnboundedDynamicKernel<kDtype, 1, 512>());
+  if constexpr (kPerWord <= 2) {  // 32-bit and 16-bit
+    kernels.push_back(GetNonzeroUnboundedDynamicKernel<kDtype, 1, 256>());
+  }
+  if constexpr (kPerWord == 1) {  // 32-bit
+    kernels.push_back(GetNonzeroUnboundedDynamicKernel<kDtype, 1, 128>());
+  }
+  // 2-D to 8-D: T(8,128).
+  kernels.push_back(GetNonzeroUnboundedDynamicKernel<kDtype, 2>());
+  kernels.push_back(GetNonzeroUnboundedDynamicKernel<kDtype, 3>());
+  kernels.push_back(GetNonzeroUnboundedDynamicKernel<kDtype, 4>());
+  kernels.push_back(GetNonzeroUnboundedDynamicKernel<kDtype, 5>());
+  kernels.push_back(GetNonzeroUnboundedDynamicKernel<kDtype, 6>());
+  kernels.push_back(GetNonzeroUnboundedDynamicKernel<kDtype, 7>());
+  kernels.push_back(GetNonzeroUnboundedDynamicKernel<kDtype, 8>());
 }
 
 }  // namespace
 
-std::vector<UnboundedDynamicKernelRegistration>
+std::vector<LegacyUnboundedDynamicKernelRegistration>
 GetNonzeroUnboundedDynamicKernels() {
-  std::vector<UnboundedDynamicKernelRegistration> kernels =
-      GetNonzeroKernelsOfDtype<mlir::ElementType::F32, 1024, 512, 256, 128>();
-  absl::c_move(GetNonzeroKernelsOfDtype<mlir::ElementType::UI8, 1024, 512>(),
-               std::back_inserter(kernels));
+  std::vector<LegacyUnboundedDynamicKernelRegistration> kernels;
+  AppendNonzeroKernels<mlir::ElementType::F32>(kernels);
+  AppendNonzeroKernels<mlir::ElementType::UI8>(kernels);
+  AppendNonzeroKernels<mlir::ElementType::PRED>(kernels);
+  AppendNonzeroKernels<mlir::ElementType::I32>(kernels);
+  AppendNonzeroKernels<mlir::ElementType::UI32>(kernels);
+  AppendNonzeroKernels<mlir::ElementType::BF16>(kernels);
+  AppendNonzeroKernels<mlir::ElementType::F16>(kernels);
+  AppendNonzeroKernels<mlir::ElementType::I16>(kernels);
+  AppendNonzeroKernels<mlir::ElementType::UI16>(kernels);
+  AppendNonzeroKernels<mlir::ElementType::I8>(kernels);
   return kernels;
 }
 

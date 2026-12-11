@@ -29,11 +29,11 @@ on:
       pytorch-git-ref:
         description: 'Git ref to checkout pytorch/pytorch'
         type: string
-        default: '68f0e54fd5ad3d7ceba57b36a5c2ebbacd3d6756'
+        default: '186c856b7a68774f495510be1cf2e55344c17009'
       torch-pip-spec:
         description: 'The pip requirement of the torch wheel'
         type: string
-        default: 'torch==2.16.0.dev20261102+cpu'
+        default: 'torch==2.17.0.dev20261207+cpu'
       torch-pip-index:
         description: 'The pip index URL to download the torch wheel from'
         type: string
@@ -79,7 +79,7 @@ jobs:
     # See go/ml-github-actions/getting_started/using_runners.md#supported-runner-scale-set.
     runs-on: ${{ matrix.job_info.runner }}
     container:
-      image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build@sha256:dddf008479144c57182b56a6d00bfc1f38f8f2ef206e2bc26ff6c0a401ded47e"  # Tag infrastructure-public-image-083516c6af6a (built 2026-10-13)
+      image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build@sha256:b2c17f237085d2c4da3934d5b1a3e0c776e032a1e6720050d4fd64b99384e449"  # Tag infrastructure-public-image-ba4c011a794e (built 2026-11-30)
 
     steps:
       - name: Checkout TorchTPU
@@ -97,7 +97,7 @@ jobs:
         with:
           repository: pytorch/pytorch
           path: pytorch
-          ref: ${{ inputs.pytorch-git-ref || '68f0e54fd5ad3d7ceba57b36a5c2ebbacd3d6756' }}
+          ref: ${{ inputs.pytorch-git-ref || '186c856b7a68774f495510be1cf2e55344c17009' }}
 
       - name: Extract Default Python Version
         run: |
@@ -107,7 +107,7 @@ jobs:
 
       - name: Download PyTorch Wheel
         env:
-          TORCH_PIP_SPEC: ${{ inputs.torch-pip-spec || 'torch==2.16.0.dev20261116+cpu' }}
+          TORCH_PIP_SPEC: ${{ inputs.torch-pip-spec || 'torch==2.17.0.dev20261207+cpu' }}
           TORCH_PIP_INDEX: ${{ inputs.torch-pip-index || 'https://download.pytorch.org/whl/nightly/cpu' }}
         run: |
           mkdir -p dist/local
@@ -129,8 +129,8 @@ jobs:
             --config=${{ matrix.job_info.config }} \
             --config=local_torch \
             --repo_env=TORCH_SOURCE="$TORCH_SOURCE" \
+            --repo_env=TORCH_TPU_INTERNAL_PYTORCH_TEST_DIR="$GITHUB_WORKSPACE/pytorch/test" \
             --run_under="$(pwd)/ci/tools/parallel_accelerator_execute.sh" \
-            --test_env=TORCH_TPU_INTERNAL_PYTORCH_TEST_DIR="$GITHUB_WORKSPACE/pytorch/test" \
             --keep_going \
             ${TORCH_TEST_TARGETS}
           # shellcheck disable=SC2086
@@ -138,7 +138,7 @@ jobs:
             --config=${{ matrix.job_info.config }} \
             --config=local_torch \
             --repo_env=TORCH_SOURCE="$TORCH_SOURCE" \
+            --repo_env=TORCH_TPU_INTERNAL_PYTORCH_TEST_DIR="$GITHUB_WORKSPACE/pytorch/test" \
             --run_under="$(pwd)/ci/tools/parallel_accelerator_execute.sh" \
-            --test_env=TORCH_TPU_INTERNAL_PYTORCH_TEST_DIR="$GITHUB_WORKSPACE/pytorch/test" \
             --keep_going \
             ${TORCH_TEST_TARGETS}

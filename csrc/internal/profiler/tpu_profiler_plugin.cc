@@ -52,6 +52,7 @@
 #include "absl/time/time.h"
 #include "c10/core/Device.h"
 #include "c10/core/impl/DeviceGuardImplInterface.h"
+#include "csrc/common/api_error_utils.h"
 #include "csrc/common/device_type.h"
 #include "csrc/common/env_vars.h"
 #include "csrc/common/error_utils.h"
@@ -146,7 +147,7 @@ absl::StatusOr<std::string> UnescapeString(std::string_view s) {
     if (escaped) {
       if (c != '\\' && c != '"') {
         return TT_ERROR(error::kInvalidArgument)
-               << "Invalid escape sequence: \\" << std::string(1, c)
+               << "invalid escape sequence: \\" << std::string(1, c)
                << " (only \\\\ and \\\" are supported)";
       }
       result.push_back(c);
@@ -158,7 +159,7 @@ absl::StatusOr<std::string> UnescapeString(std::string_view s) {
     }
   }
   if (escaped) {
-    return TT_ERROR(error::kInvalidArgument) << "Trailing backslash in string";
+    return TT_ERROR(error::kInvalidArgument) << "trailing backslash in string";
   }
   return result;
 }
@@ -190,7 +191,7 @@ absl::Status SetAdvancedConfigValue(tensorflow::ProfileOptions& opts,
     } else {
       return TT_ERROR(error::kInvalidArgument)
              << "expected the advanced option '" << key
-             << "' to be a quoted string, boolean (true/false), or integer, "
+             << "' to be a quoted string, Boolean (true/false), or integer, "
              << "got '" << val << "'";
     }
   }
@@ -272,6 +273,37 @@ absl::StatusOr<ProfilerOption> SplitConfigItem(std::string_view item) {
   return ProfilerOption{key, val};
 }
 
+namespace {
+
+// Validates that custom_config contains only ASCII characters, returning an
+// InvalidArgument error otherwise. When a non-ASCII byte is found, it walks
+// past any UTF-8 continuation bytes ((byte & 0xC0) == 0x80) so the error
+// message reports the full multi-byte character rather than splitting it.
+absl::Status ValidateAsciiConfig(const std::string_view custom_config) {
+  const auto non_ascii_it = std::find_if(
+      custom_config.begin(), custom_config.end(), [](const char c) {
+        return !absl::ascii_isascii(static_cast<unsigned char>(c));
+      });
+  if (non_ascii_it != custom_config.end()) {
+    const size_t pos =
+        static_cast<size_t>(non_ascii_it - custom_config.begin());
+    size_t end = pos + 1;
+    while (end < custom_config.size() &&
+           (static_cast<unsigned char>(custom_config[end]) & 0xC0) == 0x80) {
+      ++end;
+    }
+    const std::string_view first_non_ascii =
+        custom_config.substr(pos, end - pos);
+    return TT_ERROR(error::kInvalidArgument)
+           << "expected custom_config to contain only ASCII characters, got '"
+           << custom_config << "' where '" << first_non_ascii
+           << "' is not ASCII";
+  }
+  return absl::OkStatus();
+}
+
+}  // namespace
+
 // Parses the custom configuration string from Kineto. Leading and trailing
 // whitespace is ignored around keys and values. The configuration string is
 // expected to be a comma-separated list of key-value pairs, where keys and
@@ -281,16 +313,11 @@ absl::StatusOr<ProfilerOption> SplitConfigItem(std::string_view item) {
 absl::Status UpdateProfileOptions(std::string_view custom_config,
                                   tensorflow::ProfileOptions& opts,
                                   std::string& out_run_dir,
-                                  std::optional<std::string>& out_worker_rank) {
+                                  std::optional<std::string>& out_worker_rank,
+                                  bool& out_python_tracer_level_set) {
   out_worker_rank = std::nullopt;
-  if (!std::all_of(custom_config.begin(), custom_config.end(), [](char c) {
-        return absl::ascii_isascii(static_cast<unsigned char>(c));
-      })) {
-    return TT_ERROR(error::kInvalidArgument)
-           << "custom_config contains non-ASCII characters (this is a known "
-              "limitation): "
-           << custom_config;
-  }
+  out_python_tracer_level_set = false;
+  TT_RETURN_IF_ERROR(ValidateAsciiConfig(custom_config));
   for (std::string_view item : SplitConfig(custom_config, ',')) {
     absl::StatusOr<ProfilerOption> profiler_option = SplitConfigItem(item);
     if (!profiler_option.ok()) {
@@ -317,6 +344,9 @@ absl::Status UpdateProfileOptions(std::string_view custom_config,
       continue;
     }
     TT_RETURN_IF_ERROR(UpdateProfileOption(opts, name, val));
+    if (name == kPythonTracerLevel) {
+      out_python_tracer_level_set = true;
+    }
   }
   return absl::OkStatus();
 }
@@ -325,8 +355,9 @@ absl::Status UpdateProfileOptions(std::string_view custom_config,
                                   tensorflow::ProfileOptions& opts,
                                   std::string& out_run_dir) {
   std::optional<std::string> dummy_worker_rank;
+  bool dummy_python_tracer_level_set = false;
   return UpdateProfileOptions(custom_config, opts, out_run_dir,
-                              dummy_worker_rank);
+                              dummy_worker_rank, dummy_python_tracer_level_set);
 }
 
 // Resolves the base output directory for profiling artifacts.
@@ -405,30 +436,35 @@ absl::StatusOr<std::string> GetXPlaneOutputPath(
 TpuKinetoProfilerSession::TpuKinetoProfilerSession(
     const libkineto::Config& config,
     std::set<libkineto::ActivityType> activity_types)
-    : config_(config), activity_types_(std::move(activity_types)) {}
+    : activity_types_(std::move(activity_types)),
+      parsed_config_(ParseCustomConfig(config.getCustomConfig())),
+      with_stack_(config.isWithStackEnabled()),
+      activities_log_file_(config.activitiesLogFile()) {}
 
+// `start()` doesn't need `RunWithApiErrorHandling()`: it never throws (see the
+// header), so there are no errors to translate.
 void TpuKinetoProfilerSession::start() {
   absl::MutexLock lock(mutex_);
   if (session_ != nullptr) {
     ABSL_LOG(WARNING) << "TpuKinetoProfilerSession already started";
     return;
   }
-  worker_rank_ = std::nullopt;
-  tensorflow::ProfileOptions opts = tsl::ProfilerSession::DefaultOptions();
-  opts.set_device_type(tensorflow::ProfileOptions::TPU);
-  opts.set_raise_error_on_start_failure(true);
+  // An explicit `python_tracer_level` in the custom config takes precedence
+  // over `with_stack`. The PyTorch profiler config is only available here,
+  // after `enableProfiler()` has pushed it.
+  const bool enable_python_tracer =
+      !parsed_config_.python_tracer_level_set &&
+      (with_stack_ ||
+       (torch::autograd::profiler::profilerEnabled() &&
+        torch::autograd::profiler::getProfilerConfig().with_stack));
 
-  bool with_stack = config_.isWithStackEnabled();
-  if (!with_stack && torch::autograd::profiler::profilerEnabled()) {
-    with_stack = torch::autograd::profiler::getProfilerConfig().with_stack;
+  std::optional<tensorflow::ProfileOptions> modified_opts;
+  if (enable_python_tracer && parsed_config_.opts.python_tracer_level() != 1) {
+    modified_opts = parsed_config_.opts;
+    modified_opts->set_python_tracer_level(1);
   }
-
-  if (with_stack) {
-    opts.set_python_tracer_level(1);
-  }
-
-  TT_THROW_IF_ERROR(UpdateProfileOptions(config_.getCustomConfig(), opts,
-                                         run_dir_, worker_rank_));
+  const tensorflow::ProfileOptions& opts =
+      modified_opts.has_value() ? *modified_opts : parsed_config_.opts;
 
   start_time_ns_ = absl::GetCurrentTimeNanos();
 
@@ -444,7 +480,6 @@ void TpuKinetoProfilerSession::start() {
     errors_.push_back(err);
     status_ = libkineto::TraceStatus::ERROR;
     session_.reset();
-    TT_THROW_IF_ERROR(status);
   } else {
     ABSL_LOG(INFO) << "Successfully created Tpu ProfilerSession!";
     status_ = libkineto::TraceStatus::RECORDING;
@@ -505,20 +540,20 @@ void TpuKinetoProfilerSession::stop() {
       session_.reset();
       return;
     }
-    if (worker_rank_.has_value()) {
+    if (parsed_config_.worker_rank.has_value()) {
       for (std::string& hostname : *xspace_.mutable_hostnames()) {
-        absl::StrAppend(&hostname, "_", *worker_rank_);
+        absl::StrAppend(&hostname, "_", *parsed_config_.worker_rank);
       }
     }
     status_ = libkineto::TraceStatus::READY;
 
     std::string run_dir =
-        !run_dir_.empty()
-            ? run_dir_
-            : std::string(tsl::io::Dirname(config_.activitiesLogFile()));
+        !parsed_config_.run_dir.empty()
+            ? parsed_config_.run_dir
+            : std::string(tsl::io::Dirname(activities_log_file_));
 
     absl::StatusOr<std::string> resolved_path =
-        GetXPlaneOutputPath(run_dir, worker_rank_);
+        GetXPlaneOutputPath(run_dir, parsed_config_.worker_rank);
     if (!resolved_path.ok()) {
       errors_.push_back(absl::StrCat("Failed to get XPlane output path: ",
                                      resolved_path.status().ToString()));
@@ -778,6 +813,21 @@ void TpuKinetoProfilerSession::processTrace(libkineto::ActivityLogger& logger) {
     plane.Clear();  // Clear the proto after processing to reclaim memory
   }
   xspace_.Clear();
+}
+
+TpuKinetoProfilerSession::ParsedCustomConfig
+TpuKinetoProfilerSession::ParseCustomConfig(std::string_view custom_config) {
+  return RunWithApiErrorHandling(
+      "configure", [custom_config]() -> ParsedCustomConfig {
+        ParsedCustomConfig parsed;
+        parsed.opts = tsl::ProfilerSession::DefaultOptions();
+        parsed.opts.set_device_type(tensorflow::ProfileOptions::TPU);
+        parsed.opts.set_raise_error_on_start_failure(true);
+        TT_THROW_IF_ERROR(UpdateProfileOptions(
+            custom_config, parsed.opts, parsed.run_dir, parsed.worker_rank,
+            parsed.python_tracer_level_set));
+        return parsed;
+      });
 }
 
 namespace {

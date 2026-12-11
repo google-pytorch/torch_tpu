@@ -14,14 +14,10 @@
 
 r"""Checks the coverage of error macros in the torch_tpu codebase.
 
-This test fails if error_coverage_data.yaml doesn't match the coverage of the
-error macros in the C++ files, in a way that matters:
+This test fails if:
 
-- A file has more uncovered error macros than the baseline allows (a coverage
-  regression).
-- A file has fewer uncovered error macros than the baseline allows, or the
-  baseline has an entry for a file that no longer has error macros to cover. The
-  outdated baseline could hide a future regression.
+- A file has any uncovered feasible error macros (a coverage regression).
+- The baseline has an entry for a file that no longer has error macros to cover.
 - An error macro marked as ERROR_COV_INFEASIBLE is covered.
 
 google3 and OSS share the baseline, so the internal C++ files (under `google/`)
@@ -34,6 +30,7 @@ import os
 from absl import flags
 from absl import logging
 from absl.testing import absltest
+from torch_tpu._internal.utils import annotations
 from tests import error_coverage_lib
 from tests import repo_paths
 
@@ -76,12 +73,23 @@ class ErrorCoverageTest(
     See `error_coverage_lib.check_coverage()` for what fails the test.
     """
     repo_root = repo_paths.get_repo_root_in_runfiles()
-    # file_to_locs["csrc/round/round.cc"] = [loc1, loc2, ...]
-    file_to_locs = error_coverage_lib.get_file_to_locs(repo_root)
+    torch_version = annotations.get_torch_version()
+    # scan.file_to_locs["csrc/round/round.cc"] = [loc1, loc2, ...]
+    scan = error_coverage_lib.scan_repo_error_macros(
+        repo_root, torch_version=torch_version
+    )
+    if _PRINT_COVERAGE_DATA.value and scan.version_gated_files:
+      raise ValueError(
+          f"Cannot regenerate {error_coverage_lib.COVERAGE_DATA_PATH} on"
+          f" PyTorch {'.'.join(map(str, torch_version))}: error macros are"
+          f" version-gated out in {sorted(scan.version_gated_files)}. Run"
+          " --print_coverage_data on the latest supported PyTorch version so"
+          " version-gated baseline entries and counts are not truncated."
+      )
     stdout_str = error_coverage_lib.run_cov_tests(repo_root)
     covered_locs = error_coverage_lib.parse_cov_output(stdout_str)
     per_file_coverage = error_coverage_lib.get_per_file_coverage(
-        file_to_locs, covered_locs
+        scan.file_to_locs, covered_locs
     )
 
     if _PRINT_COVERAGE_DATA.value:
@@ -93,7 +101,9 @@ class ErrorCoverageTest(
         os.path.join(repo_root, error_coverage_lib.COVERAGE_DATA_PATH)
     )
     result = error_coverage_lib.check_coverage(
-        expected_coverages, per_file_coverage
+        expected_coverages,
+        per_file_coverage,
+        ignored_outdated_files=scan.version_gated_files,
     )
     for warning in result.warnings:
       logging.warning("%s", warning)

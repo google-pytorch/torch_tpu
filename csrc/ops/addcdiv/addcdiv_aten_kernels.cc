@@ -38,6 +38,7 @@
 #include "csrc/ops/op_names.h"
 #include "stablehlo/integrations/cpp/builder/AttrTypeBuilderUtil.h"
 #include "stablehlo/integrations/cpp/builder/MlirBuilder.h"
+#include "torch/headeronly/core/ScalarType.h"
 
 namespace torch_tpu {
 namespace {
@@ -116,11 +117,7 @@ at::Tensor& AtenAddcdivOut(const at::Tensor& self, const at::Tensor& tensor1,
                                            /*allow_out_dtype_cast=*/true));
 
         const at::ScalarType acc_type = ToAccumulateType(promoted_type);
-        TT_ASSIGN_OR_THROW(const bool can_cast_value,
-                           CanCastScalarWithoutOverflow(value, acc_type));
-        TT_CHECK_THROW(can_cast_value, error::kInvalidArgument)
-            << "value cannot be converted to type " << ToString(acc_type)
-            << " without overflow";
+        TT_THROW_IF_ERROR(ValidateScalarCanCast(value, acc_type));
 
         TT_ASSIGN_OR_THROW(mlir::ElementType promoted_dtype,
                            ConvertTo<mlir::ElementType>(promoted_type));

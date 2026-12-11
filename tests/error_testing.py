@@ -14,7 +14,7 @@
 
 """Utilities for testing error messages."""
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 import contextlib
 import dataclasses
 import enum
@@ -35,6 +35,7 @@ from torch.distributed.elastic.multiprocessing import errors
 import torch.multiprocessing as mp
 from torch_tpu._internal import testing as tt_testing
 from torch_tpu._internal.distributed import multiprocessing
+from tests import oss_utils
 from tests import seed_test_utils
 
 ChildFailedError = errors.ChildFailedError
@@ -92,6 +93,83 @@ _EXCEPTION_RAISED_RE = re.compile(
     r"Exception raised from .* at ([/\w\.]+:\d+).*"
 )
 
+# Matches a Python error origin note attached via `BaseException.add_note()`
+# when `TORCH_TPU_INTERNAL_COLLECT_PY_ERROR_COV=1`.
+_PY_ERROR_ORIGIN_RE = re.compile(
+    r"TorchTPU python error origin:\s*([/\w\.]+:\d+)"
+)
+
+_PY_REPO_PATH_MARKERS = (
+    "third_party/py/torch_tpu/",
+    "src/torch_tpu/",
+    "torch_tpu/",
+)
+
+
+def _canonicalize_py_filename(filename: str) -> str | None:
+  """Canonicalizes a Python source filename to a torch_tpu-relative path.
+
+  Args:
+    filename: Source filename from a Python traceback frame.
+
+  Returns:
+    The canonical repository-relative path if `filename` refers to a shipped
+    TorchTPU library `.py` file, or `None` otherwise (e.g. for test files,
+    internal `google/` files, or non-TorchTPU modules).
+  """
+  normalized = filename.replace("\\", "/")
+  for marker in _PY_REPO_PATH_MARKERS:
+    idx = normalized.rfind(marker)
+    if idx != -1:
+      rel = normalized[idx + len(marker) :]
+      if rel.startswith("oss/torch_tpu/"):
+        rel = rel.removeprefix("oss/torch_tpu/")
+      if (
+          rel.endswith(".py")
+          and not rel.startswith(("tests/", "google/"))
+          and not rel.endswith("_test.py")
+      ):
+        return rel
+  return None
+
+
+def _record_python_error_locs(exc: BaseException) -> None:
+  """Prints `Covered <file>:<line>` for Python/C++ origins of `exc`."""
+  visited: set[int] = set()
+  stack: list[BaseException] = [exc]
+  while stack:
+    cur = stack.pop()
+    if id(cur) in visited:
+      continue
+    visited.add(id(cur))
+
+    _parse_error(str(cur))
+
+    locs = getattr(cur, "__tt_error_locs__", None)
+    if locs:
+      for loc in locs:
+        print(f"\nCovered {loc}")
+    elif cur.__traceback__ is not None:
+      # Fallback for legacy or `# RAW_RAISE_OK` Python raises: record the
+      # innermost TorchTPU library frame from the traceback.
+      innermost: str | None = None
+      tb = cur.__traceback__
+      while tb is not None:
+        canonical = _canonicalize_py_filename(tb.tb_frame.f_code.co_filename)
+        if canonical is not None:
+          innermost = f"{canonical}:{tb.tb_lineno}"
+        tb = tb.tb_next
+      if innermost is not None:
+        print(f"\nCovered {innermost}")
+
+    if cur.__cause__ is not None:
+      stack.append(cur.__cause__)
+    if cur.__context__ is not None:
+      stack.append(cur.__context__)
+    if isinstance(cur, BaseExceptionGroup):
+      stack.extend(cur.exceptions)
+
+
 # Whether to allow `gpu=...` in `assert_raises_message()`.
 # If False, passing `gpu` will raise an error. This prevents accidental
 # misuse of the function in a TPU-only error test.
@@ -118,7 +196,17 @@ def _parse_error(msg: str):
   #
   # We need to extract the source locations from the C++ error trace and the
   # "Exception raised from ..." line.
+  in_cpp_backtrace = False
   for line in msg.splitlines():
+    py_match = _PY_ERROR_ORIGIN_RE.search(line)
+    if py_match:
+      print(f"\nCovered {py_match.group(1)}")
+      continue
+    if line.startswith("Traceback (most recent call last):"):
+      in_cpp_backtrace = False
+      continue
+    if in_cpp_backtrace:
+      continue
     m = _SOURCE_LOC_RE.match(line)
     if m:
       print(f"\nCovered {m.group(1)}")
@@ -126,7 +214,7 @@ def _parse_error(msg: str):
       m = _EXCEPTION_RAISED_RE.match(line)
       if m:
         print(f"\nCovered {m.group(1)}")
-        break
+        in_cpp_backtrace = True
 
 
 class _MatchType(enum.Enum):
@@ -144,9 +232,6 @@ def _check_error_message(
 ):
   """Checks that the error message matches the expected message.
 
-  Or, in the coverage mode and when `device_type` is "tpu", parses the error
-  message and prints the covered error macro locations to stdout.
-
   Args:
     msg: The error message to check.
     expected_msg: The expected error message. Can be either a string or a
@@ -158,11 +243,6 @@ def _check_error_message(
     device_type: The device the error message is for (either "tpu" or "gpu").
     match_type: The type of match to perform on the error message.
   """
-
-  if TEST_MODE.value == "cov":
-    if device_type == "tpu":
-      _parse_error(msg)
-    return
 
   if match_type == _MatchType.SUFFIX:
     assert isinstance(
@@ -206,13 +286,7 @@ def _append_error_test_failure_protocol(assert_fn):
 
   NOTE: This test might fail depending on which PyTorch version is being used.
 
-  If this is a failure from an `*errors_test` target, you might be seeing this
-  because one of the scenarios below:
-      1. You are updating the version of PyTorch used by TorchTPU.
-      2. You are building against a different PyTorch version than the one used
-         by the main TorchTPU project.
-  In either case, just ignore the failure (the test is not currently enforced
-  for new changes) - the TorchTPU team will fix it later.
+  ...
 
   ----------------------------------------------------------------------
   Ran X test in X.XXXs
@@ -235,18 +309,17 @@ def _append_error_test_failure_protocol(assert_fn):
       with assert_fn(*args, **kwargs):
         yield
     except Exception as e:
-      raise type(e)(
-          f"""{e}
+      raise type(e)(f"""{e}
 
 ----------------------------------------------------------------------
 
 NOTE: This test might fail depending on which PyTorch version is being used.
 
-If this is a failure from an `*errors_test` target, you might be seeing this because one of the scenarios below:
-    1. You are updating the version of PyTorch used by TorchTPU.
-    2. You are building against a different PyTorch version than the one used by the main TorchTPU project.
-In either case, just ignore the failure (the test is not currently enforced for new changes) - the TorchTPU team will fix it later."""
-      )
+If you are updating PyTorch to a new version in Google's internal build and
+your change triggers this failure, you don't have to fix it. The TorchTPU team
+can fix it later.
+
+Otherwise, please fix the failure.""")
 
   return wrapper
 
@@ -307,7 +380,9 @@ def assert_raises_message(
     yield
   except exception_type as e:
     msg = str(e)
-    if TEST_MODE.value == "gpu":
+    if TEST_MODE.value == "cov":
+      _record_python_error_locs(e)
+    elif TEST_MODE.value == "gpu":
       _check_error_message(msg, gpu, "gpu")
     else:
       _check_error_message(msg, tpu, "tpu")
@@ -352,6 +427,10 @@ def assert_subprocess_raises_message(exception_type, expected_msg: str):
       match = re.search(r"traceback : (.*?)(?:\n\s*==+|$)", msg, re.DOTALL)
       if match:
         msg = match.group(1).strip()
+
+    if TEST_MODE.value == "cov":
+      _parse_error(msg)
+      return
 
     # Both mp.spawn and torchrun include Tracebacks. We want to find the
     # final line which should be "ExceptionType: Expected Message"
@@ -483,16 +562,21 @@ _GPU_CRASHES_OR_RAISES_ATTR = "_gpu_crashes_or_raises_reason"
 
 
 def gpu_crashes_or_raises(reason: str):
-  """Decorates a test method expected to crash the GPU subprocess.
+  """Decorates a test method expected to deterministically crash or raise on GPU.
 
-  DO NOT use this decorator for tests that are guaranteed to raise some specific
-  error. This should only be used for tests that would definitely crash on, for
-  example, out-of-bounds access.
+  DO NOT use this decorator for tests that are guaranteed to raise a specific
+  error message (assert the exact message via `gpu=...` instead). Also DO NOT
+  use it for host out-of-bounds or uninitialized-memory reads, which invoke
+  undefined behavior that can silently succeed and flake on GPU; place those in
+  `tpu_errors_test.py` with `@et.why_tpu_only` instead.
+
+  This should only be used for tests that deterministically fail on GPU (e.g.,
+  integer division by zero / SIGFPE, null-pointer dereference, or an internal
+  assertion / unstructured error).
 
   When running in GPU mode (`--test_mode=gpu`), tests decorated with
   `@gpu_crashes_or_raises` expect the isolated child process to either
-  terminate abruptly (non-zero exit code) or raise an exception (e.g. read of
-  uninitialized data).
+  terminate abruptly (non-zero exit code) or raise an exception.
 
   If the process crashes or raises an error, the test succeeds.
   If the process completes normally without raising an error, the test fails.
@@ -501,7 +585,7 @@ def gpu_crashes_or_raises(reason: str):
   decorator has no effect and the test runs normally.
 
   Args:
-    reason: Explanation of why the op is expected to crash on GPU.
+    reason: Explanation of why the op is expected to crash or raise on GPU.
 
   Returns:
     The decorated function.
@@ -559,6 +643,7 @@ def _subprocess_test_worker(
     method_name: str,
     conn: mp_connection.Connection,
     output_file: str,
+    argv: Sequence[str],
 ) -> None:
   """Executes a single TestCase method in an isolated child process.
 
@@ -569,6 +654,7 @@ def _subprocess_test_worker(
     method_name: The name of the test method to run.
     conn: The connection to send the result to.
     output_file: The file path for binding the child process stdout and stderr.
+    argv: Command-line arguments from the parent process for absl flag parsing.
   """
   # Make stdout (1) and stderr (2) point to `output_file`, so that we can
   # retrieve both stdout and stderr if this child process ends up crashing.
@@ -577,6 +663,8 @@ def _subprocess_test_worker(
     os.dup2(f.fileno(), 2)
 
   try:
+    if not flags.FLAGS.is_parsed():
+      flags.FLAGS(list(argv), known_only=True)
     instance = cls(method_name)
     res = unittest.TestResult()  # UNITTEST_OK=TestResult object for subprocess
     absltest.TestCase.run(  # ABSLTEST_OK=Subprocess runner execution
@@ -760,6 +848,15 @@ def _populate_result_on_outcome(
   _record_subprocess_error(test, result, bad_outcome_error, data)
 
 
+def _subprocess_start_method() -> str:
+  """Returns the multiprocessing start method for isolated error-test workers."""
+  # In OSS, standard `forkserver` inherits CUDA initialization state in child
+  # processes and fails with "Cannot re-initialize CUDA in forked subprocess",
+  # while `spawn` works cleanly because OSS runs in a regular Python venv with
+  # a valid `sys.executable`.
+  return "spawn" if oss_utils.is_oss() else "forkserver"
+
+
 def _run_in_subprocess(
     cls: type[absltest.TestCase],  # ABSLTEST_OK=TestCase type annotation.
     method_name: str,
@@ -777,7 +874,7 @@ def _run_in_subprocess(
   # 3. Standard `subprocess.run` lacks object pickling / IPC exception
   #    transport needed to execute single parameterized `TestCase` class
   #    methods mid-flight.
-  ctx = multiprocessing.get_context("forkserver")
+  ctx = multiprocessing.get_context(_subprocess_start_method())
 
   # Pipe for sending the payload: (outcome, detail) pair.
   payload_receiver_conn, payload_sender_conn = ctx.Pipe(duplex=False)
@@ -787,7 +884,13 @@ def _run_in_subprocess(
     # Create a subprocess to run the test method.
     p = ctx.Process(
         target=_subprocess_test_worker,
-        args=(cls, method_name, payload_sender_conn, child_output_file.name),
+        args=(
+            cls,
+            method_name,
+            payload_sender_conn,
+            child_output_file.name,
+            sys.argv,
+        ),
     )
 
     p.start()
@@ -896,6 +999,15 @@ class ErrorTestBase(seed_test_utils.RepeatableTest):
       `@gpu_crashes_or_raises` expectation, or records a test failure.
     """
     if TEST_MODE.value != "gpu":
+      return super().run(result)
+
+    # Short-circuit static class/method skips (e.g. `@unittest.skipIf`,
+    # `@test_utils.skip_if_torch_lt`) so skipped GPU error tests don't spawn a
+    # subprocess only to immediately report a skip.
+    test_method = getattr(self, self._testMethodName, None)
+    if getattr(type(self), "__unittest_skip__", False) or getattr(
+        test_method, "__unittest_skip__", False
+    ):
       return super().run(result)
 
     with self._testcase_run_context(result) as r:
@@ -1026,6 +1138,43 @@ def get_scaled_mm_v2_default_inputs():
   )
 
 
+def get_scaled_grouped_mm_v2_rowwise_rowwise_inputs() -> dict[str, Any]:
+  """Returns valid _scaled_grouped_mm_v2 arguments for GPU rowwise_rowwise.
+
+  Replicates the GPU `rowwise_rowwise` recipe for 2D x 3D grouped matmul:
+  `float8_e4m3fn` operands, `float32` per-row / per-group-column scales
+  (`scale_a` [M], `scale_b` [G, N]), and `NO_SWIZZLE` (repr: 0).
+
+  Input tensors 'a' and 'b' use float8_e4m3fn, since GPU _scaled_grouped_mm_v2
+  kernels do not support float32 operands. Entries are ordered to match the
+  positional signature of `torch.ops.aten._scaled_grouped_mm_v2` so callers
+  can unpack `*inputs.values()`.
+  """
+  dtype = torch.float8_e4m3fn
+
+  rowwise_recipe = 1
+  no_swizzle = 0
+
+  a = torch.randn(16, 16, device=device()).to(dtype)
+  b = torch.randn(2, 16, 16, device=device()).to(dtype)
+
+  return dict(
+      a=a,
+      b=b.transpose(-2, -1),
+      scale_a=[torch.ones(16, device=device())],
+      recipe_a=[rowwise_recipe],
+      swizzle_a=[no_swizzle],
+      scale_b=[torch.ones(2, 16, device=device())],
+      recipe_b=[rowwise_recipe],
+      swizzle_b=[no_swizzle],
+      offs=torch.tensor([8, 16], dtype=torch.int32, device=device()),
+      bias=None,
+      out_dtype=None,
+      contraction_dim=[],
+      use_fast_accum=False,
+  )
+
+
 def skip_if(predicate: Callable[[], bool], reason: str):
   """Decorator to skip a test if a condition is true.
 
@@ -1052,3 +1201,18 @@ def skip_if(predicate: Callable[[], bool], reason: str):
     return wrapper
 
   return decorator
+
+
+def skip_if_oss_gpu_device_capability_below(
+    min_major: int, min_minor: int = 0
+) -> Callable[[Any], Any]:
+  """Skips a test in OSS on CUDA GPUs with device capability below (min_major, min_minor).
+
+  This is a no-op in internal builds and on non-GPU backends (such as TPU).
+  """
+  return skip_if(
+      lambda: oss_utils.is_oss()
+      and is_on_gpu()
+      and torch.cuda.get_device_capability() < (min_major, min_minor),
+      f"Requires CUDA device capability >= {min_major}.{min_minor}.",
+  )

@@ -583,6 +583,24 @@ class LargestCommonSpanningSubgraphTest(seed_test_utils.RepeatableTest):
     # from and feeding into the partition.
     self.assertEqual(partitions, [{"sin": 0}, {"sin": 0}])
 
+  def test_backward_bypass_path_prevents_cycle(self):
+    def build(scale_op):
+      g = fx.Graph()
+      s = g.call_function(torch.sin, (g.placeholder("x"),))
+      m = g.call_function(scale_op, (s, 2))
+      a = g.call_function(torch.add, (s, m))
+      g.output(a)
+      return g, a
+
+    g0, a0 = build(torch.mul)
+    g1, a1 = build(torch.div)
+
+    partitions = _shared_partitions([g0, g1], [(a0, a1)])
+
+    # Growing backward from `add` cannot take `sin` in while `mul`/`div` stays
+    # out, since that op would both read from and feed the partition.
+    self.assertEqual(partitions, [{"add": 0}, {"add": 0}])
+
   def test_asymmetric_diamond_reaches_join_after_longer_branch(self):
     def build():
       g = fx.Graph()
@@ -636,11 +654,14 @@ class LargestCommonSpanningSubgraphTest(seed_test_utils.RepeatableTest):
     a1 = g1.call_function(torch.add, (s1, c1))
     g1.output(a1)
 
-    partitions = _shared_partitions([g0, g1], [(a0, a1)])
+    anchors = [(a0, a1), (s0, s1), (c0, c1)]
+    partitions = _shared_partitions([g0, g1], anchors)
 
     # `sin` and `cos` run in a different order on each graph, so only one of
-    # them can join `add`.
-    with_sin, with_cos = {"sin": 0, "add": 0}, {"cos": 0, "add": 0}
+    # them can join `add`. The other starts its own partition, which runs
+    # first.
+    with_sin = {"cos": 0, "sin": 1, "add": 1}
+    with_cos = {"sin": 0, "cos": 1, "add": 1}
     self.assertIn(partitions, ([with_sin] * 2, [with_cos] * 2))
 
   def test_swapped_external_output_read_order_stops_growth(self):
@@ -775,6 +796,154 @@ class LargestCommonSpanningSubgraphTest(seed_test_utils.RepeatableTest):
     # anchor, `cos`, is left out.
     self.assertEqual(partitions, [{"sin": 0}, {"sin": 0}])
 
+  def test_run_order_conflict_with_earlier_partition_stops_growth(self):
+    g0 = fx.Graph()
+    x0 = g0.placeholder("x")
+    s0 = g0.call_function(torch.sin, (x0,))
+    r0 = g0.call_function(torch.relu, (x0,))
+    # Reads `relu` like `sin` does on `g1`, so `{relu, add}` returns `relu` on
+    # both graphs and only the run order keeps `add` out.
+    t0 = g0.call_function(torch.tanh, (r0,))
+    a0 = g0.call_function(torch.add, (r0, s0))
+    g0.output((t0, a0))
+
+    g1 = fx.Graph()
+    x1, y1 = g1.placeholder("x"), g1.placeholder("y")
+    r1 = g1.call_function(torch.relu, (x1,))
+    s1 = g1.call_function(torch.sin, (r1,))
+    a1 = g1.call_function(torch.add, (r1, y1))
+    g1.output((s1, a1))
+
+    partitions = _shared_partitions([g0, g1], [(s0, s1), (r0, r1)])
+
+    # Adding `add` to `relu`'s partition would require `sin` before `relu` on
+    # `g0`, conflicting with `relu` before `sin` on `g1`.
+    expected = {"relu": 0, "sin": 1}
+    self.assertEqual(partitions, [expected, expected])
+
+  def test_bypass_path_opened_by_backward_growth_prevents_cycle(self):
+    def build(scale_op):
+      g = fx.Graph()
+      s = g.call_function(torch.sin, (g.placeholder("x"),))
+      r = g.call_function(torch.relu, (s,))
+      m = g.call_function(scale_op, (s, 2))
+      g.output(g.call_function(torch.add, (r, m)))
+      return g, r
+
+    g0, r0 = build(torch.mul)
+    g1, r1 = build(torch.div)
+
+    partitions = _shared_partitions([g0, g1], [(r0, r1)])
+
+    # Taking `sin` in backward from `relu` puts `mul`/`div` downstream of the
+    # partition, so `add` can no longer join.
+    expected = {"sin": 0, "relu": 0}
+    self.assertEqual(partitions, [expected, expected])
+
+  def test_bypass_path_opened_by_forward_growth_prevents_cycle(self):
+    def build(scale_op):
+      g = fx.Graph()
+      x = g.placeholder("x")
+      t = g.call_function(torch.tanh, (x,))
+      m = g.call_function(scale_op, (t, 2))
+      s = g.call_function(torch.sin, (x,))
+      a = g.call_function(torch.add, (s, m))
+      g.output(g.call_function(torch.sub, (a, t)))
+      return g, s
+
+    g0, s0 = build(torch.mul)
+    g1, s1 = build(torch.div)
+
+    partitions = _shared_partitions([g0, g1], [(s0, s1)])
+
+    # Taking `add` in forward from `sin` puts `mul`/`div` upstream of the
+    # partition, so `tanh` can no longer join through `sub`.
+    expected = {"sin": 0, "add": 0, "sub": 0}
+    self.assertEqual(partitions, [expected, expected])
+
+  def test_run_order_conflict_through_two_node_partition_stops_growth(self):
+    g0 = fx.Graph()
+    x0, y0 = g0.placeholder("x"), g0.placeholder("y")
+    s0 = g0.call_function(torch.sin, (x0,))
+    c0 = g0.call_function(torch.cos, (s0,))
+    n0 = g0.call_function(torch.neg, (c0,))
+    m0 = g0.call_function(torch.mul, (y0, 2))
+    a0 = g0.call_function(torch.add, (s0, m0))
+    g0.output((n0, a0))
+
+    g1 = fx.Graph()
+    x1 = g1.placeholder("x")
+    s1 = g1.call_function(torch.sin, (x1,))
+    # Reads `sin` like `cos` does on `g0`, so `{sin, add}` returns `sin` on both
+    # graphs and only the run order keeps `add` out.
+    t1 = g1.call_function(torch.tanh, (s1,))
+    c1 = g1.call_function(torch.cos, (x1,))
+    n1 = g1.call_function(torch.neg, (c1,))
+    d1 = g1.call_function(torch.div, (n1, 2))
+    a1 = g1.call_function(torch.add, (s1, d1))
+    g1.output((n1, a1, t1))
+
+    partitions = _shared_partitions([g0, g1], [(c0, c1), (s0, s1)])
+
+    # `sin` feeds `{cos, neg}` through `cos` on `g0`, and `{cos, neg}` feeds
+    # `add` through `neg` and `div` on `g1`.
+    expected = {"sin": 0, "cos": 1, "neg": 1}
+    self.assertEqual(partitions, [expected, expected])
+
+  def test_backward_run_order_conflict_with_earlier_partition(self):
+    g0 = fx.Graph()
+    x0, y0 = g0.placeholder("x"), g0.placeholder("y")
+    s0 = g0.call_function(torch.sin, (x0,))
+    c0 = g0.call_function(torch.cos, (s0,))
+    a0 = g0.call_function(torch.add, (s0, y0))
+    g0.output((c0, a0))
+
+    g1 = fx.Graph()
+    x1 = g1.placeholder("x")
+    s1 = g1.call_function(torch.sin, (x1,))
+    # Reads `sin` like `cos` does on `g0`, so `{sin, add}` returns `sin` on both
+    # graphs and only the run order keeps `sin` out.
+    t1 = g1.call_function(torch.tanh, (s1,))
+    c1 = g1.call_function(torch.cos, (x1,))
+    a1 = g1.call_function(torch.add, (s1, c1))
+    g1.output((t1, a1))
+
+    partitions = _shared_partitions([g0, g1], [(c0, c1), (a0, a1)])
+
+    # Taking `sin` in backward from `add` would require `add` before `cos` on
+    # `g0`, conflicting with `cos` before `add` on `g1`.
+    expected = {"cos": 0, "add": 1}
+    self.assertEqual(partitions, [expected, expected])
+
+  def test_growth_reaching_earlier_partition_stops_later_candidate(self):
+    g0 = fx.Graph()
+    x0, z0 = g0.placeholder("x"), g0.placeholder("z")
+    s0 = g0.call_function(torch.sin, (x0,))
+    c0 = g0.call_function(torch.cos, (s0,))
+    r0 = g0.call_function(torch.relu, (s0,))
+    a0 = g0.call_function(torch.add, (r0, z0))
+    g0.output((c0, a0))
+
+    g1 = fx.Graph()
+    x1, y1 = g1.placeholder("x"), g1.placeholder("y")
+    s1 = g1.call_function(torch.sin, (x1,))
+    # Reads `sin` like `cos` does on `g0`, so `{sin, relu, add}` shares outputs
+    # across graphs and only the run order keeps `add` out.
+    t1 = g1.call_function(torch.tanh, (s1,))
+    c1 = g1.call_function(torch.cos, (y1,))
+    d1 = g1.call_function(torch.div, (c1, 2))
+    r1 = g1.call_function(torch.relu, (s1,))
+    a1 = g1.call_function(torch.add, (r1, d1))
+    g1.output((t1, a1))
+
+    partitions = _shared_partitions([g0, g1], [(c0, c1), (r0, r1)])
+
+    # `relu` starts disjoint from `{cos}`, grows backward to `sin` (which feeds
+    # `cos` on `g0`), and then cannot take `add` because `cos` feeds `add`
+    # through `div` on `g1`.
+    expected = {"sin": 0, "relu": 0, "cos": 1}
+    self.assertEqual(partitions, [expected, expected])
+
   def test_graph_object_passed_twice_counts_as_two_graphs(self):
     g = fx.Graph()
     first = g.call_function(torch.sin, (g.placeholder("x"),))
@@ -813,6 +982,164 @@ class LargestCommonSpanningSubgraphTest(seed_test_utils.RepeatableTest):
     # before `tanh` before `sin`, so the last anchor, `tanh`, is left out.
     expected = {"sin": 0, "cos": 1}
     self.assertEqual(partitions, [expected] * 3)
+
+  @parameterized.named_parameters(
+      ("same_input", True, {"sin": 0, "add": 0}),
+      ("diverging_input", False, {"add": 0}),
+  )
+  def test_backward_growth_checks_shared_external_inputs(
+      self, add0_reads_x, expected
+  ):
+    def build(add_reads_x):
+      g = fx.Graph()
+      x, y = g.placeholder("x"), g.placeholder("y")
+      s = g.call_function(torch.sin, (x,))
+      a = g.call_function(torch.add, (s, x if add_reads_x else y))
+      g.output(a)
+      return g, a
+
+    g0, a0 = build(add_reads_x=add0_reads_x)
+    g1, a1 = build(add_reads_x=True)
+
+    partitions = _shared_partitions([g0, g1], [(a0, a1)])
+
+    # Anchored at `add`, `y` on `g0` pairs with `x` on `g1`, so `sin(x)`
+    # cannot join before `add` unless both `add` nodes read `x`.
+    self.assertEqual(partitions, [expected, expected])
+
+  def test_input_slot_internal_on_only_one_graph_stops_growth(self):
+    def build(add_reads_cos):
+      g = fx.Graph()
+      x, y = g.placeholder("x"), g.placeholder("y")
+      c = g.call_function(torch.cos, (x,))
+      s = g.call_function(torch.sin, (c,))
+      a = g.call_function(torch.add, (s, c if add_reads_cos else y))
+      g.output((a, c))
+      return g, s
+
+    g0, s0 = build(add_reads_cos=True)
+    g1, s1 = build(add_reads_cos=False)
+
+    partitions = _shared_partitions([g0, g1], [(s0, s1)])
+
+    # After `cos` joins, `add` reads an internal member on `g0` and an
+    # outside input on `g1`, so `add` cannot join.
+    expected = {"cos": 0, "sin": 0}
+    self.assertEqual(partitions, [expected, expected])
+
+  def test_outside_reader_joining_cannot_shift_output_order(self):
+    g0 = fx.Graph()
+    s0 = g0.call_function(torch.sin, (g0.placeholder("x"),))
+    c0 = g0.call_function(torch.cos, (s0,))
+    r0 = g0.call_function(torch.relu, (s0,))
+    t0 = g0.call_function(torch.tanh, (s0,))
+    g0.output((c0, t0, r0))
+
+    g1 = fx.Graph()
+    s1 = g1.call_function(torch.sin, (g1.placeholder("x"),))
+    c1 = g1.call_function(torch.cos, (s1,))
+    r1 = g1.call_function(torch.relu, (s1,))
+    g1.output((c1, s1, r1))
+
+    partitions = _shared_partitions([g0, g1], [(s0, s1)])
+
+    # Joining `relu` leaves `sin` read before `cos` on `g0` (`tanh`), but
+    # shifts `sin`'s first outside read past `cos` in `g1`'s output.
+    self.assertEqual(partitions, [{"sin": 0, "cos": 0}, {"sin": 0, "cos": 0}])
+
+  @parameterized.named_parameters(
+      ("tanh_returned_first_on_g0", True),
+      ("cos_returned_first_on_g0", False),
+  )
+  def test_new_output_must_keep_its_order_with_other_outputs(
+      self, tanh_first_on_g0
+  ):
+    def build(return_tanh_first):
+      g = fx.Graph()
+      s = g.call_function(torch.sin, (g.placeholder("x"),))
+      t = g.call_function(torch.tanh, (s,))
+      c = g.call_function(torch.cos, (s,))
+      g.output((t, c) if return_tanh_first else (c, t))
+      return g, s
+
+    g0, s0 = build(return_tanh_first=tanh_first_on_g0)
+    g1, s1 = build(return_tanh_first=not tanh_first_on_g0)
+
+    partitions = _shared_partitions([g0, g1], [(s0, s1)])
+
+    # `tanh` joins first. Taking `cos` in too would return `tanh` and `cos` in
+    # a different order on each graph.
+    expected = {"sin": 0, "tanh": 0}
+    self.assertEqual(partitions, [expected, expected])
+
+  def test_candidate_reached_twice_is_rejected_both_times(self):
+    def build(return_sin_first):
+      g = fx.Graph()
+      s = g.call_function(torch.sin, (g.placeholder("x"),))
+      m = g.call_function(torch.mul, (s, s))
+      g.output((s, m) if return_sin_first else (m, s))
+      return g, m
+
+    g0, m0 = build(return_sin_first=True)
+    g1, m1 = build(return_sin_first=False)
+
+    partitions = _shared_partitions([g0, g1], [(m0, m1)])
+
+    # Growth reaches `sin` once per argument of `mul`. `{sin, mul}` would
+    # return them in a different order on each graph, both times.
+    self.assertEqual(partitions, [{"mul": 0}, {"mul": 0}])
+
+  def test_nothing_grows_from_an_anchor_that_starts_no_partition(self):
+    def build(add_reads_x_twice):
+      g = fx.Graph()
+      x, y = g.placeholder("x"), g.placeholder("y")
+      a = g.call_function(torch.add, (x, x if add_reads_x_twice else y))
+      g.output(g.call_function(torch.relu, (a,)))
+      return g, a
+
+    g0, a0 = build(add_reads_x_twice=True)
+    g1, a1 = build(add_reads_x_twice=False)
+
+    partitions = _shared_partitions([g0, g1], [(a0, a1)])
+
+    # `add` reads one input on `g0` and two on `g1`, so it starts no partition
+    # for `relu` to join.
+    self.assertEqual(partitions, [{}, {}])
+
+  def test_node_that_nothing_reads_can_join(self):
+    def build():
+      g = fx.Graph()
+      s = g.call_function(torch.sin, (g.placeholder("x"),))
+      g.call_function(torch.cos, (s,))
+      g.output(s)
+      return g, s
+
+    (g0, s0), (g1, s1) = build(), build()
+
+    partitions = _shared_partitions([g0, g1], [(s0, s1)])
+
+    # Nothing reads `cos`, so the submodule does not return it.
+    expected = {"sin": 0, "cos": 0}
+    self.assertEqual(partitions, [expected, expected])
+
+  def test_member_still_read_outside_on_one_graph_stops_growth(self):
+    def build(return_sin):
+      g = fx.Graph()
+      s = g.call_function(torch.sin, (g.placeholder("x"),))
+      c = g.call_function(torch.cos, (s,))
+      n = g.call_function(torch.neg, (s,))
+      g.output((n, c, s) if return_sin else (n, c))
+      return g, n
+
+    g0, n0 = build(return_sin=False)
+    g1, n1 = build(return_sin=True)
+
+    partitions = _shared_partitions([g0, g1], [(n0, n1)])
+
+    # With `cos` in, only members read `sin` on `g0`, while the output of `g1`
+    # still reads it. So only the `g1` submodule would return `sin`.
+    expected = {"sin": 0, "neg": 0}
+    self.assertEqual(partitions, [expected, expected])
 
 
 if __name__ == "__main__":

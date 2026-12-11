@@ -28,11 +28,14 @@ on CPU, so for TPU targets only the selected backend object is checked.
 
 from unittest import mock
 from absl.testing import absltest
+from absl.testing import flagsaver
 import torch
 from torch import nn
 from torch_tpu._internal import compile as torch_tpu_compile
 from torch_tpu._internal.utils import test_utils
 from perflab import compile as compile_lib
+from perflab import context as context_lib
+from perflab import flags as flags_lib
 from perflab import target as target_lib
 from tests import seed_test_utils
 
@@ -55,6 +58,13 @@ def _with_graph_break(x: torch.Tensor) -> torch.Tensor:
 
 def _unique_graphs() -> int:
   return torch._dynamo.utils.counters["stats"]["unique_graphs"]  # pylint: disable=protected-access
+
+
+def _inductor_autotune_and_cudagraphs_off():
+  """Turns off max-autotune and CUDA Graphs, restoring them on exit."""
+  return torch._inductor.config.patch(  # pylint: disable=protected-access
+      {"max_autotune": False, "triton.cudagraphs": False}
+  )
 
 
 class CompileConfigTest(seed_test_utils.RepeatableTest):
@@ -146,6 +156,40 @@ class CompileConfigTest(seed_test_utils.RepeatableTest):
     self.assertEqual(
         compile_lib.CompileConfig().select_backend(target), "inductor"
     )
+
+  def test_cuda_batch_sweep_turns_on_max_autotune_only(self):
+    target = target_lib.make_target(target_lib.Platform.B200_1)
+    for batch_sweep in (False, True):
+      with (
+          self.subTest(batch_sweep=batch_sweep),
+          _inductor_autotune_and_cudagraphs_off(),
+          flagsaver.flagsaver(
+              (context_lib.RUN_SCOPE, context_lib.RunScope.FULL),
+              (flags_lib.BATCH_SWEEP, batch_sweep),
+          ),
+      ):
+        self.assertEqual(
+            compile_lib.CompileConfig().select_backend(target), "inductor"
+        )
+        self.assertIs(torch._inductor.config.max_autotune, batch_sweep)  # pylint: disable=protected-access
+        # CUDA graphs stay off: they make the peak device memory unreliable.
+        self.assertFalse(torch._inductor.config.triton.cudagraphs)  # pylint: disable=protected-access
+
+  def test_batch_sweep_leaves_non_cuda_compiles_alone(self):
+    for platform in (target_lib.Platform.CPU, target_lib.Platform.V5E_1X1):
+      with (
+          self.subTest(platform=platform),
+          _inductor_autotune_and_cudagraphs_off(),
+          flagsaver.flagsaver(
+              (context_lib.RUN_SCOPE, context_lib.RunScope.FULL),
+              (flags_lib.BATCH_SWEEP, True),
+          ),
+      ):
+        compile_lib.CompileConfig().select_backend(
+            target_lib.make_target(platform)
+        )
+        self.assertFalse(torch._inductor.config.max_autotune)  # pylint: disable=protected-access
+        self.assertFalse(torch._inductor.config.triton.cudagraphs)  # pylint: disable=protected-access
 
   def test_tpu_backend_dynamism_follows_dynamic(self):
     target = target_lib.make_target(target_lib.Platform.V5E_1X1)

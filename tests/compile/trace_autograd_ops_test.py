@@ -202,6 +202,53 @@ class TraceAutogradOpsTest(seed_test_utils.RepeatableTest):
           cpu_grad,
       )
 
+  # TODO(b/594847606): Remove once reused nested_compile_region with traced
+  # backward preserves gradients on PyTorch >= 2.12.
+  @absltest.skipIf(
+      not hasattr(torch._dynamo.config, 'trace_autograd_ops'),
+      'Test requires the trace_autograd_ops flag in Dynamo.',
+  )
+  @absltest.expectedFailureIf(
+      utils.parse_version(torch.__version__) >= (2, 12, 0),
+      'b/594847606: reused nested_compile_region with traced backward drops'
+      ' gradients on PyTorch >= 2.12.',
+  )
+  def test_reused_nested_compile_region_with_traced_backward(self):
+    class Block(torch.nn.Module):
+
+      def __init__(self):
+        super().__init__()
+        self.lin = torch.nn.Linear(8, 8)
+
+      @torch.compiler.nested_compile_region
+      def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return x + torch.tanh(self.lin(x))
+
+    ref_model = torch.nn.Sequential(
+        torch.nn.Linear(8, 8), Block(), Block(), torch.nn.Linear(8, 1)
+    ).to(self.tpu_device)
+    model = copy.deepcopy(ref_model)
+    x = torch.randn(4, 3, 8, device=self.tpu_device)
+    target = torch.randn(4, 3, 1, device=self.tpu_device)
+
+    ref_loss = torch.nn.functional.mse_loss(ref_model(x), target)
+    ref_loss.backward()
+
+    def train_step(inp: torch.Tensor, tgt: torch.Tensor) -> torch.Tensor:
+      loss = torch.nn.functional.mse_loss(model(inp), tgt)
+      loss.backward()
+      return loss.detach()
+
+    compiled_step = torch.compile(train_step, backend='tpu', fullgraph=True)
+    with torch._dynamo.config.patch(trace_autograd_ops=True):
+      compiled_loss = compiled_step(x, target)
+
+    utils.assert_close(compiled_loss.cpu(), ref_loss.detach().cpu())
+    for name, ref_param in ref_model.named_parameters():
+      grad = model.get_parameter(name).grad
+      self.assertIsNotNone(grad, f'Missing gradient for {name}')
+      utils.assert_close(grad.cpu(), ref_param.grad.cpu())
+
 
 if __name__ == '__main__':
   absltest.main()

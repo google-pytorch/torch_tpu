@@ -83,6 +83,7 @@
 #if TT_TORCH_VERSION_GE(2, 14)
 #include "torch/csrc/distributed/c10d/Window.hpp"
 #endif
+#include "csrc/common/api_error_utils.h"
 #include "csrc/common/cache_key.h"
 #include "csrc/common/device_type.h"
 #include "csrc/common/dimension_types.h"
@@ -104,6 +105,7 @@
 #include "csrc/eager/device_buffer.h"
 #include "csrc/eager/eager_mode.h"
 #include "csrc/eager/events_queue.h"
+#include "csrc/eager/graph_capture_state.h"
 #include "csrc/eager/materialize.h"
 #include "csrc/eager/op_dispatcher.h"
 #include "csrc/eager/structured_log_buffer.h"
@@ -119,12 +121,46 @@
 #include "torch/headeronly/core/ScalarType.h"
 #include "xla/future.h"
 #include "xla/pjrt/pjrt_client.h"
+#include "xla/pjrt/pjrt_common.h"
 #include "xla/runtime/device_id.h"
 #include "xla/shape.h"
 
 namespace torch_tpu {
 
 namespace {
+
+// Converts `e` to an `absl::Status` with `context` and an error code.
+//
+// Special case for timeouts:
+// - Detects "timeout" (case-insensitive) in `e`'s message, ignoring C++
+//   backtrace frames on `c10::Error`.
+// - Uses `error::kDeadlineExceeded` instead of `non_timeout_error_code` and
+//   appends " (timeout)" to `context`.
+absl::Status GetErrorStatusWithContext(
+    const std::exception& e, const absl::StatusCode non_timeout_error_code,
+    const std::string_view context) {
+  const auto* const c10_error = dynamic_cast<const c10::Error*>(&e);
+  const std::string_view raw_msg =
+      c10_error != nullptr ? c10_error->what_without_backtrace() : e.what();
+
+  absl::StatusCode error_code;
+  std::string full_context;
+  if (absl::StrContainsIgnoreCase(raw_msg, "timeout")) {
+    error_code = error::kDeadlineExceeded;
+    full_context = absl::StrCat(context, " (timeout)");
+  } else {
+    error_code = non_timeout_error_code;
+    full_context = std::string(context);
+  }
+
+  if (c10_error != nullptr) {
+    return WrapPyTorchError(*c10_error, error_code, full_context);
+  }
+  return TT_ERROR(  // ERROR_COV_INFEASIBLE=PyTorch stores throw c10::Error;
+                    // only reachable from custom non-c10d stores
+             error_code)
+         << full_context << ": " << raw_msg;
+}
 
 // Waits up to `timeout` for `future` to become ready.
 bool AwaitFutureWithTimeout(const xla::Future<void>& future,
@@ -185,22 +221,32 @@ absl::StatusOr<xla::Future<void>> FlushAndGetCompletionFuture(
   return future;
 }
 
+// Translates `e` into the corresponding `c10::Error` subclass and returns it
+// as a `std::exception_ptr` for async work handles and futures.
+[[nodiscard]] std::exception_ptr TtErrorToC10ExceptionPtr(const TtError& e) {
+  try {
+    TranslateToC10ErrorAndThrow(e);
+  } catch (...) {
+    return std::current_exception();
+  }
+}
+
 class TpuWork : public c10d::Work {
  public:
   // A Work completed by `future` (P2P), or at once when `future` is null.
   explicit TpuWork(std::vector<at::Tensor> result_tensors, int rank = -1,
                    c10d::OpType op_type = c10d::OpType::UNKNOWN,
                    c10::intrusive_ptr<c10::ivalue::Future> future = nullptr)
-      : Work(rank, op_type), results_(std::move(result_tensors)) {
+      : Work(rank, op_type),
+        results_(std::move(result_tensors)),
+        has_external_future_(future != nullptr) {
     results_future_ = c10::make_intrusive<c10::ivalue::Future>(
         c10::ListType::create(c10::TensorType::get()));
     if (future) {
       future->addCallback([results_future = results_future_,
                            results = results_](c10::ivalue::Future& future) {
         if (future.hasError()) {
-          results_future->setError(std::make_exception_ptr(TtError(
-              TT_ERROR(error::kInternal) << future.tryRetrieveErrorMessage(),
-              TT_SOURCE_LOCATION)));
+          results_future->setError(future.exception_ptr());
         } else {
           results_future->markCompleted(c10::IValue(results));
         }
@@ -254,55 +300,20 @@ class TpuWork : public c10d::Work {
     if (!status.has_value() || status->ok()) {
       return nullptr;
     }
-    return std::make_exception_ptr(TtError(*status, TT_SOURCE_LOCATION));
+    return TtErrorToC10ExceptionPtr(TtError(*status, TT_SOURCE_LOCATION));
   }
 
   void synchronize() override {
-    if (issuing_stream_.has_value()) {
-      const DeviceStreamId current = GetCurrentDeviceStreamId();
-      if (current.device_index != issuing_stream_->device_index ||
-          current.stream_id != issuing_stream_->stream_id) {
-        TT_ASSIGN_OR_THROW(xla::Future<void> completion, Completion());
-        EventSnapshot snapshot(issuing_stream_->device_index,
-                               issuing_stream_->stream_id);
-        snapshot.Start(std::move(completion));
-        InsertStreamWait(current.device_index, current.stream_id, snapshot);
-      }
-    }
-    c10d::Work::synchronize();
+    RunWithApiErrorHandling("synchronize", &TpuWork::SynchronizeImpl, this);
   }
 
-  void blockCurrentStream() override { synchronize(); }
+  void blockCurrentStream() override {
+    RunWithApiErrorHandling("blockCurrentStream", &TpuWork::SynchronizeImpl,
+                            this);
+  }
 
   bool wait(std::chrono::milliseconds timeout) override {
-    if (!issuing_stream_.has_value()) {
-      results_future_->wait();
-      TT_CHECK_THROW(!results_future_->hasError(), error::kInternal)
-          << results_future_->tryRetrieveErrorMessage();
-      return true;
-    }
-    synchronize();
-    if (timeout > kNoTimeout) {
-      TT_ASSIGN_OR_THROW(const xla::Future<void> completion, Completion());
-      TT_CHECK_THROW(AwaitFutureWithTimeout(completion, timeout),
-                     error::kDeadlineExceeded)
-          << "timed out waiting for collective after " << timeout.count()
-          << " ms";
-      TT_THROW_IF_ERROR(completion.Await());
-      return true;
-    }
-    if (opType_ == c10d::OpType::BARRIER) {
-      TT_ASSIGN_OR_THROW(const xla::Future<void> completion, Completion());
-      TT_THROW_IF_ERROR(completion.Await());
-      return true;
-    }
-    // Reports a known failure without blocking the host or flushing the
-    // stream, so that a deferred collective can still fuse with later ops.
-    const std::optional<xla::Future<void>> completion = CompletionIfStarted();
-    if (completion.has_value() && completion->IsKnownReady()) {
-      TT_THROW_IF_ERROR(completion->Await());
-    }
-    return true;
+    return RunWithApiErrorHandling("wait", &TpuWork::WaitImpl, this, timeout);
   }
 
   std::vector<at::Tensor> result() override { return results_; }
@@ -324,6 +335,65 @@ class TpuWork : public c10d::Work {
   }
 
  private:
+  void SynchronizeImpl() {
+    if (issuing_stream_.has_value()) {
+      const DeviceStreamId current = GetCurrentDeviceStreamId();
+      if (current.device_index != issuing_stream_->device_index ||
+          current.stream_id != issuing_stream_->stream_id) {
+        if (IsStreamCapturing(current.device_index, current.stream_id)) {
+          TT_THROW_IF_ERROR(InvalidateActiveGraphCapture(
+              TT_ERROR(error::kFailedPrecondition)
+              << "cannot synchronize a stream with work from another stream "
+                 "while capturing a graph on the stream"));
+        }
+        TT_ASSIGN_OR_THROW(xla::Future<void> completion, Completion());
+        EventSnapshot snapshot(issuing_stream_->device_index,
+                               issuing_stream_->stream_id);
+        snapshot.Start(std::move(completion));
+        InsertStreamWait(current.device_index, current.stream_id, snapshot);
+      }
+    }
+    c10d::Work::synchronize();
+  }
+
+  bool WaitImpl(std::chrono::milliseconds timeout) {
+    if (!issuing_stream_.has_value()) {
+      if (has_external_future_ && IsGraphCaptureActive()) {
+        TT_THROW_IF_ERROR(InvalidateGraphCaptureOnMaterialize());
+      }
+      results_future_->waitAndThrow();
+      return true;
+    }
+    SynchronizeImpl();
+    if (timeout > kNoTimeout) {
+      if (IsGraphCaptureActive()) {
+        TT_THROW_IF_ERROR(InvalidateGraphCaptureOnMaterialize());
+      }
+      TT_ASSIGN_OR_THROW(const xla::Future<void> completion, Completion());
+      TT_CHECK_THROW(AwaitFutureWithTimeout(completion, timeout),
+                     error::kDeadlineExceeded)
+          << "timed out waiting for collective after " << timeout.count()
+          << " ms";
+      TT_THROW_IF_ERROR(completion.Await());
+      return true;
+    }
+    if (opType_ == c10d::OpType::BARRIER) {
+      if (IsGraphCaptureActive()) {
+        TT_THROW_IF_ERROR(InvalidateGraphCaptureOnMaterialize());
+      }
+      TT_ASSIGN_OR_THROW(const xla::Future<void> completion, Completion());
+      TT_THROW_IF_ERROR(completion.Await());
+      return true;
+    }
+    // Reports a known failure without blocking the host or flushing the
+    // stream, so that a deferred collective can still fuse with later ops.
+    const std::optional<xla::Future<void>> completion = CompletionIfStarted();
+    if (completion.has_value() && completion->IsKnownReady()) {
+      TT_THROW_IF_ERROR(completion->Await());
+    }
+    return true;
+  }
+
   // Returns the collective's completion, starting the collective if needed.
   absl::StatusOr<xla::Future<void>> Completion() const
       ABSL_LOCKS_EXCLUDED(mu_) {
@@ -372,6 +442,8 @@ class TpuWork : public c10d::Work {
   }
 
   std::vector<at::Tensor> results_;
+  // True when `results_future_` wraps an async external future (e.g. P2P).
+  const bool has_external_future_ = false;
   // Null for a collective Work until getFuture() is called.
   c10::intrusive_ptr<c10::ivalue::Future> results_future_;
   // Set for a collective Work; unset for P2P and completed-at-once Works.
@@ -544,20 +616,20 @@ absl::Status ValidateAllToAllTensors(
     TT_RET_CHECK(input_tensors[i].scalar_type() == dtype,
                  error::kInvalidArgument)
         << "expected all input tensors to have the same dtype, got "
-        << ToString(input_tensors[i].scalar_type()) << " and "
+        << ToString(input_tensors[i].scalar_type()) << " vs "
         << ToString(dtype);
     TT_RET_CHECK(output_tensors[i].scalar_type() == dtype,
                  error::kInvalidArgument)
         << "expected all output tensors to have the same dtype, got "
-        << ToString(output_tensors[i].scalar_type()) << " and "
+        << ToString(output_tensors[i].scalar_type()) << " vs "
         << ToString(dtype);
 
     TT_RET_CHECK(input_tensors[i].dim() == dim, error::kInvalidArgument)
         << "expected all input tensors to have the same number of dimensions, "
-        << "got " << input_tensors[i].dim() << " and " << dim;
+        << "got " << input_tensors[i].dim() << " vs " << dim;
     TT_RET_CHECK(output_tensors[i].dim() == dim, error::kInvalidArgument)
         << "expected all output tensors to have the same number of "
-        << "dimensions, got " << output_tensors[i].dim() << " and " << dim;
+        << "dimensions, got " << output_tensors[i].dim() << " vs " << dim;
 
     if (dim > 0) {
       TT_RET_CHECK(input_tensors[i].sizes().slice(1) == trailing_dims,
@@ -853,9 +925,9 @@ absl::StatusOr<P2pSendQueue::PeerChannel*> P2pSendQueue::GetOrCreateChannel(
     cloned_store = store_->clone();
     cloned_store->setTimeout(store_->getTimeout());
   } catch (const std::exception& e) {
-    return TT_ERROR(  // ERROR_COV_INFEASIBLE=store clone failure
-               error::kInternal)
-           << "failed to clone store for p2p send: " << e.what();
+    return GetErrorStatusWithContext(
+        e, error::kInternal,
+        /* context= */ "failed to clone store for p2p send");
   }
   auto channel = std::make_unique<PeerChannel>(std::move(cloned_store));
   channel->worker = std::thread(&P2pSendQueue::PeerWorkerLoop, channel.get());
@@ -919,7 +991,7 @@ void P2pSendQueue::Shutdown() {
 
 void P2pSendQueue::CancelQueuedTasks(std::deque<PendingSend>& tasks) {
   for (auto& task : tasks) {
-    std::move(task.on_error)(std::make_exception_ptr(TtError(
+    std::move(task.on_error)(TtErrorToC10ExceptionPtr(TtError(
         TT_ERROR(  // ERROR_COV_INFEASIBLE=shutdown race with queued send
             error::kCancelled)
             << "process group is shut down",
@@ -970,12 +1042,18 @@ void P2pSendQueue::WakeInflightWaiters(absl::Span<const std::string> keys) {
 void P2pSendQueue::ExecuteSendTask(PeerChannel* channel, PendingSend task) {
   std::vector<std::vector<uint8_t>> descriptors;
   std::exception_ptr fetch_error;
-  std::string fetch_error_msg;
   try {
     descriptors = channel->store->multiGet(task.descriptor_keys);
   } catch (const std::exception& e) {
-    fetch_error = std::current_exception();
-    fetch_error_msg = e.what();
+    // Route through TT_THROW_IF_ERROR so error coverage sees a pass-through
+    // macro here instead of misattributing this location to CancelQueuedTasks.
+    try {
+      TT_THROW_IF_ERROR(GetErrorStatusWithContext(
+          e, error::kUnavailable,
+          /* context= */ "failed to get p2p send descriptors from store"));
+    } catch (const TtError& tt_error) {
+      fetch_error = TtErrorToC10ExceptionPtr(tt_error);
+    }
   }
 
   bool is_shutdown = false;
@@ -987,7 +1065,7 @@ void P2pSendQueue::ExecuteSendTask(PeerChannel* channel, PendingSend task) {
 
   if (is_shutdown) {
     DeleteConsumedKeys(*channel->store, task.descriptor_keys);
-    std::move(task.on_error)(std::make_exception_ptr(TtError(
+    std::move(task.on_error)(TtErrorToC10ExceptionPtr(TtError(
         TT_ERROR(  // ERROR_COV_INFEASIBLE=shutdown race with active send
             error::kCancelled)
             << "process group is shut down",
@@ -996,16 +1074,7 @@ void P2pSendQueue::ExecuteSendTask(PeerChannel* channel, PendingSend task) {
   }
 
   if (fetch_error) {
-    if (absl::StrContainsIgnoreCase(fetch_error_msg, "timeout")) {
-      std::move(task.on_error)(std::make_exception_ptr(TtError(
-          TT_ERROR(  // ERROR_COV_INFEASIBLE=background store wait timeout
-              error::kDeadlineExceeded)
-              << "p2p send timed out waiting for descriptors: "
-              << fetch_error_msg,
-          TT_SOURCE_LOCATION)));
-    } else {
-      std::move(task.on_error)(std::move(fetch_error));
-    }
+    std::move(task.on_error)(std::move(fetch_error));
     return;
   }
 
@@ -1025,7 +1094,9 @@ ProcessGroupTpu::CrossHostSendBuffers(
     int dst_rank, std::shared_ptr<std::vector<DeviceBufferRef>> held_buffers,
     std::vector<xla::PjRtBuffer*> buffers,
     absl::Span<const xla::CrossHostTransferKey> transfer_keys) {
-  TT_RET_CHECK(transfer_keys.size() == buffers.size(), error::kInvalidArgument)
+  TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=experimental_send builds matching-size
+                 // buffers and transfer_keys
+      transfer_keys.size() == buffers.size(), error::kInvalidArgument)
       << "expected transfer keys to be the same size as buffers, got "
       << transfer_keys.size() << " transfer keys and " << buffers.size()
       << " buffers";
@@ -1064,13 +1135,17 @@ ProcessGroupTpu::CrossHostSendBuffers(
               return;
             }
             if (!status.ok()) {
-              all_sent_future->setErrorIfNeeded(std::make_exception_ptr(
-                  TtError(TT_ERROR(error::kInternal)
+              all_sent_future->setErrorIfNeeded(TtErrorToC10ExceptionPtr(
+                  TtError(TT_ERROR(  // ERROR_COV_INFEASIBLE=internal PJRT
+                                     // CopyToRemoteDevice failure
+                              error::kInternal)
                               << "PjRtBuffer::CopyToRemoteDevice: " << status,
                           TT_SOURCE_LOCATION)));
             } else if (!sends_were_enqueued) {
-              all_sent_future->setErrorIfNeeded(std::make_exception_ptr(
-                  TtError(TT_ERROR(error::kInternal)
+              all_sent_future->setErrorIfNeeded(TtErrorToC10ExceptionPtr(
+                  TtError(TT_ERROR(  // ERROR_COV_INFEASIBLE=internal PJRT
+                                     // CopyToRemoteDevice failure
+                              error::kInternal)
                               << "PjRtBuffer::CopyToRemoteDevice: "
                                  "sends were not enqueued",
                           TT_SOURCE_LOCATION)));
@@ -1105,8 +1180,10 @@ ProcessGroupTpu::CrossHostReceiveBuffers(
            transfer_keys.begin(), transfer_keys.end())](
           absl::StatusOr<xla::PjRtCrossHostRecvState> recv_state) -> void {
     if (!recv_state.ok()) {
-      setup_future->setError(std::make_exception_ptr(TtError(
-          TT_ERROR(error::kInternal)
+      setup_future->setError(TtErrorToC10ExceptionPtr(TtError(
+          TT_ERROR(  // ERROR_COV_INFEASIBLE=internal PJRT
+                     // MakeCrossHostReceiveBuffers failure
+              error::kInternal)
               << "xla::PjRtClient::MakeCrossHostReceiveBuffers: invalid "
                  "recv_state: "
               << recv_state.status(),
@@ -1115,8 +1192,10 @@ ProcessGroupTpu::CrossHostReceiveBuffers(
     }
 
     if (recv_state->descriptors.size() != transfer_keys.size()) {
-      setup_future->setError(std::make_exception_ptr(TtError(
-          TT_ERROR(error::kInternal)
+      setup_future->setError(TtErrorToC10ExceptionPtr(TtError(
+          TT_ERROR(  // ERROR_COV_INFEASIBLE=internal PJRT
+                     // MakeCrossHostReceiveBuffers invariant
+              error::kInternal)
               << "xla::PjRtClient::MakeCrossHostReceiveBuffers: expected "
                  "descriptors to be the same size as transfer keys, got "
               << recv_state->descriptors.size() << " descriptors and "
@@ -1308,14 +1387,9 @@ template <typename F>
 auto CallStore(std::string_view op, F&& f) {
   using R = std::invoke_result_t<F>;
   const auto to_status = [op](const std::exception& e) -> absl::Status {
-    // c10::Error::what() appends a C++ backtrace, which doesn't belong in a
-    // TorchTPU error message.
-    const auto* c10_error = dynamic_cast<const c10::Error*>(&e);
-    const std::string message = AdaptExternalErrorMessage(
-        c10_error != nullptr ? c10_error->what_without_backtrace() : e.what());
-    const bool timed_out = absl::StrContainsIgnoreCase(message, "timeout");
-    return TT_ERROR(timed_out ? error::kDeadlineExceeded : error::kUnavailable)
-           << op << ": " << message;
+    return GetErrorStatusWithContext(
+        e, error::kUnavailable,
+        /* context= */ absl::StrCat(op, ": store call failed"));
   };
   if constexpr (std::is_void_v<R>) {
     try {
@@ -1910,14 +1984,10 @@ absl::Status GatherSubgroupsViaNodeLocalStore(
 
 absl::Status ProcessGroupTpu::InitializeRankToDeviceMappings(
     int64_t world_size) {
-  TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=singleton topology initialization
-                 // invariant
-      size_ == world_size, error::kInvalidArgument)
-      << absl::StrFormat(
-             "the first initialized ProcessGroupTpu "
-             "must be of size WORLD_SIZE "
-             "(expected size %d, got %d)",
-             world_size, size_);
+  TT_RET_CHECK(size_ == world_size, error::kInvalidArgument) << absl::StrFormat(
+      "expected the first initialized TPU process group to have size %d "
+      "(world size), got %d",
+      world_size, size_);
 
   TT_ASSIGN_OR_RETURN(PjRtDeviceAttributes local_attrs,
                       PjrtBackend::GetInstance().GetDeviceAttributes());
@@ -2153,6 +2223,11 @@ ProcessGroupTpu::ProcessGroupTpu(c10::intrusive_ptr<c10d::Store> store,
     : c10d::Backend(rank, group_size),
       store_(std::move(store)),
       p2p_send_queue_(store_) {
+  RunWithApiErrorHandling("ProcessGroupTpu", &ProcessGroupTpu::Init, this, rank,
+                          group_size);
+}
+
+void ProcessGroupTpu::Init(int rank, int group_size) {
   static std::atomic<int64_t> next_pg_id{0};
   const int64_t pg_id = next_pg_id.fetch_add(1);
   const int64_t ctor_t0 = NowMs();
@@ -2165,8 +2240,9 @@ ProcessGroupTpu::ProcessGroupTpu(c10::intrusive_ptr<c10d::Store> store,
   const int64_t world_size = pjrt_client->devices().size();
 
   // Addressable device "assigned" to this process/rank:
-  TT_CHECK_THROW(pjrt_client->addressable_devices().size() == 1,
-                 error::kInternal)
+  TT_CHECK_THROW(  // ERROR_COV_INFEASIBLE=PjrtBackend always initializes with 1
+                   // addressable device per process
+      pjrt_client->addressable_devices().size() == 1, error::kInternal)
       << "expected exactly one TPU device per PyTorch process";
   addressable_device_id_ =
       pjrt_client->addressable_devices()[0]->global_device_id().value();
@@ -2175,8 +2251,8 @@ ProcessGroupTpu::ProcessGroupTpu(c10::intrusive_ptr<c10d::Store> store,
   // (sub)groups. The (sub)group size must evenly divide the world size, i.e.
   // the total number of devices.
   TT_CHECK_THROW(world_size % group_size == 0, error::kInternal)
-      << "TPU slice size (" << world_size << ") must be divisible by "
-      << "process group size (" << group_size << ")";
+      << "expected TPU slice size (" << world_size
+      << ") to be divisible by process group size, got " << group_size;
 
   const bool is_initial_world_pg = WorldTopology().rank_to_device_id.empty();
   if (is_initial_world_pg) {
@@ -2304,7 +2380,7 @@ c10::intrusive_ptr<c10d::Work> ProcessGroupTpu::allreduce(
     // TODO(vladbelous): Implement support for multiple input/output
     // tensors:
     TT_CHECK_THROW(tensors.size() == 1, error::kPythonNotImplementedError)
-        << "does not yet support multiple tensors";
+        << "expected a single tensor, got " << tensors.size();
 
     at::Tensor& tensor = tensors[0];
 
@@ -2377,7 +2453,26 @@ c10::intrusive_ptr<c10d::Work> ProcessGroupTpu::broadcast(
             });
 }
 
+c10::intrusive_ptr<c10d::Work> ProcessGroupTpu::send(
+    std::vector<at::Tensor>& tensors, int dstRank, int tag) {
+  return RunWithApiErrorHandling("send", &ProcessGroupTpu::ExperimentalSendImpl,
+                                 this, tensors, dstRank, tag);
+}
+
+c10::intrusive_ptr<c10d::Work> ProcessGroupTpu::recv(
+    std::vector<at::Tensor>& tensors, int srcRank, int tag) {
+  return RunWithApiErrorHandling("recv", &ProcessGroupTpu::ExperimentalRecvImpl,
+                                 this, tensors, srcRank, tag);
+}
+
 c10::intrusive_ptr<c10d::Work> ProcessGroupTpu::experimental_send(
+    std::vector<at::Tensor>& tensors, int dst_rank, int tag) {
+  return RunWithApiErrorHandling("experimental_send",
+                                 &ProcessGroupTpu::ExperimentalSendImpl, this,
+                                 tensors, dst_rank, tag);
+}
+
+c10::intrusive_ptr<c10d::Work> ProcessGroupTpu::ExperimentalSendImpl(
     std::vector<at::Tensor>& tensors, int dst_rank, int tag) {
   auto held_buffers = std::make_shared<std::vector<DeviceBufferRef>>();
   held_buffers->reserve(tensors.size());
@@ -2419,6 +2514,13 @@ c10::intrusive_ptr<c10d::Work> ProcessGroupTpu::experimental_send(
 }
 
 c10::intrusive_ptr<c10d::Work> ProcessGroupTpu::experimental_recv(
+    std::vector<at::Tensor>& tensors, int src_rank, int tag) {
+  return RunWithApiErrorHandling("experimental_recv",
+                                 &ProcessGroupTpu::ExperimentalRecvImpl, this,
+                                 tensors, src_rank, tag);
+}
+
+c10::intrusive_ptr<c10d::Work> ProcessGroupTpu::ExperimentalRecvImpl(
     std::vector<at::Tensor>& tensors, int src_rank, int tag) {
   if (tensors.empty()) {
     return c10::make_intrusive<TpuWork>(tensors, getRank(), c10d::OpType::RECV);
@@ -2466,7 +2568,7 @@ c10::intrusive_ptr<c10d::Work> ProcessGroupTpu::experimental_recv(
         [recv_ready_future, remaining_recvs,
          held_buffer = std::move(held_buffer)](const absl::Status& status) {
           if (!status.ok()) {
-            recv_ready_future->setErrorIfNeeded(std::make_exception_ptr(
+            recv_ready_future->setErrorIfNeeded(TtErrorToC10ExceptionPtr(
                 TtError(TT_ERROR(  // ERROR_COV_INFEASIBLE=internal PJRT receive
                                    // completion failure
                             error::kInternal)
@@ -2692,7 +2794,8 @@ c10::intrusive_ptr<c10d::Work> ProcessGroupTpu::allgather_into_tensor_coalesced(
         // NOTE: there's no such op in `torch.distributed` module, so it
         // is called indirectly.
         TT_CHECK_THROW(inputs.size() == outputs.size(), error::kInvalidArgument)
-            << "inputs and outputs must have the same size.";
+            << "expected inputs and outputs to have the same size, got "
+            << inputs.size() << " vs " << outputs.size();
 
         // Calls allgather once for each input. This is an acceptable
         // simplification for now as we are primarily focused on supporting
@@ -2875,10 +2978,12 @@ c10::intrusive_ptr<c10d::Work> ProcessGroupTpu::reduce_scatter(
         // Same validation is done in NCCL backend.
         TT_CHECK_THROW(input_tensors.size() == 1,
                        error::kPythonNotImplementedError)
-            << "multiple input tensor lists not supported";
+            << "expected a single input tensor list, got "
+            << input_tensors.size();
         TT_CHECK_THROW(output_tensors.size() == 1,
                        error::kPythonNotImplementedError)
-            << "multiple output tensor lists not supported";
+            << "expected a single output tensor list, got "
+            << output_tensors.size();
 
         std::vector<at::Tensor>& inputs = input_tensors[0];
         at::Tensor& output = output_tensors[0];
@@ -2984,8 +3089,8 @@ c10::intrusive_ptr<c10d::Work> ProcessGroupTpu::reduce_scatter_tensor_coalesced(
        IgnoreInCacheKey(opts, "Delegates to _reduce_scatter_base")),
       {
         TT_CHECK_THROW(inputs.size() == outputs.size(), error::kInvalidArgument)
-            << "inputs and outputs must have the same size, got "
-            << inputs.size() << " inputs and " << outputs.size() << " outputs";
+            << "expected inputs and outputs to have the same size, got "
+            << inputs.size() << " vs " << outputs.size();
 
         // Calls reduce_scatter once for each input. This is an acceptable
         // simplification for now as we are primarily focused on supporting
@@ -3059,7 +3164,7 @@ absl::StatusOr<DeviceBufferRef> ProcessGroupTpu::AllToAllBaseEqualSplits(
   auto& maybe_materialized_input_tensor = input;
   TT_RET_CHECK(output.sizes() == input.sizes(), error::kInvalidArgument)
       << "expected shape of input and output to be the same for equal splits, "
-      << "got " << input.sizes() << " and " << output.sizes();
+      << "got " << input.sizes() << " vs " << output.sizes();
 
   TT_ASSIGN_OR_RETURN(auto param_keys,
                       TT_MAKE_OP_PARAM_CACHE_KEYS(replica_groups_));
@@ -3361,13 +3466,15 @@ c10::intrusive_ptr<c10d::Work> ProcessGroupTpu::barrier(
     TT_CHECK_THROW(opts.device_ids.empty() ||
                        (opts.device_ids.size() == 1 && opts.device_ids[0] == 0),
                    error::kPythonNotImplementedError)
-        << "device_ids in barrier options is not supported, except "
-           "device_ids=[0] which names this process's own device";
+        << "expected device_ids in barrier options to be empty or [0], got "
+        << ToString(opts.device_ids);
     TT_CHECK_THROW(opts.timeout == c10d::kUnsetTimeout,
                    error::kPythonNotImplementedError)
-        << "timeout in barrier options is not supported";
+        << "expected timeout in barrier options to be unset, got "
+        << opts.timeout.count() << " ms";
     TT_CHECK_THROW(!opts.device.has_value(), error::kPythonNotImplementedError)
-        << "device in barrier options is not supported";
+        << "expected device in barrier options to be unset, got '"
+        << ToString(*opts.device) << "'";
 
     at::Tensor dummy_tensor =
         at::ones({1}, at::device(GetPrivateUse1DeviceType()).dtype(at::kLong));

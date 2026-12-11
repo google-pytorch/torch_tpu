@@ -28,6 +28,7 @@
 
 #include "ATen/core/ATen_fwd.h"
 #include "ATen/ops/result_type.h"
+#include "absl/base/attributes.h"
 #include "absl/functional/any_invocable.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
@@ -35,12 +36,14 @@
 #include "absl/strings/str_cat.h"
 #include "absl/types/span.h"
 #include "c10/core/DefaultDtype.h"
+#include "c10/core/Scalar.h"
 #include "c10/core/ScalarType.h"
 #include "csrc/common/aten_utils.h"
 #include "csrc/common/cache_key.h"
 #include "csrc/common/dimension_types.h"
 #include "csrc/common/dtype.h"
 #include "csrc/common/error_utils.h"
+#include "csrc/common/macro_utils.h"
 #include "csrc/common/op_name_stack.h"
 #include "csrc/common/to_string.h"
 #include "csrc/common/utils.h"
@@ -63,32 +66,18 @@
 #include "csrc/ops/unary.h"
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/Support/LLVM.h"
+#include "stablehlo/dialect/StablehloOps.h"
 #include "stablehlo/integrations/cpp/builder/AttrTypeBuilderUtil.h"
 #include "stablehlo/integrations/cpp/builder/MlirBuilder.h"
 #include "stablehlo/integrations/cpp/builder/StablehloBuilder.h"
 #include "torch/headeronly/core/ScalarType.h"
+#include "torch/headeronly/util/BFloat16.h"
+#include "torch/headeronly/util/Half.h"
+#include "torch/headeronly/util/complex.h"
 
 namespace torch_tpu {
 
 namespace {
-
-c10::ScalarType GetOutputDtypeFromTensorAndScalar(const at::Tensor& tensor,
-                                                  const at::Scalar& scalar) {
-  if ((IsFloatingPoint(tensor) && scalar.isFloatingPoint()) ||
-      (IsInteger(tensor) && scalar.isIntegral(/*includeBool=*/true))) {
-    // If both tensor and scalar are floating point or integral, then use the
-    // tensor's dtype, unless the tensor is boolean (see below).
-    return tensor.scalar_type();
-  } else if (IsIntegral(tensor) && scalar.isFloatingPoint()) {
-    // If tensor is integral and scalar is floating point, then use the
-    // default floating point dtype.
-    return c10::get_default_dtype_as_scalartype();
-  } else {
-    // If the tensor is boolean and the scalar is integer, just normally
-    // promote the types to the scalar's integer type.
-    return c10::promoteTypes(tensor.scalar_type(), scalar.type());
-  }
-}
 
 absl::StatusOr<mlir::SmallVector<mlir::MlirOp>> BuildForeachShlo(
     absl::Span<const mlir::MlirOp> self, absl::Span<const mlir::MlirOp> other,
@@ -125,8 +114,8 @@ absl::StatusOr<mlir::SmallVector<mlir::MlirOp>> BuildForeachShlo(
 
 absl::StatusOr<mlir::SmallVector<mlir::MlirOp>> BuildForeachAddShlo(
     absl::Span<const mlir::MlirOp> self, absl::Span<const mlir::MlirOp> other,
-    std::optional<absl::Span<const mlir::MlirOp>> alpha,
-    bool alpha_is_minus_one, absl::Span<const mlir::ElementType> out_dtypes,
+    std::optional<absl::Span<const mlir::MlirOp>> alpha, bool use_sub,
+    absl::Span<const mlir::ElementType> out_dtypes,
     mlir::MlirBuilder& builder) {
   mlir::SmallVector<mlir::MlirOp> results;
   results.reserve(self.size());
@@ -154,7 +143,7 @@ absl::StatusOr<mlir::SmallVector<mlir::MlirOp>> BuildForeachAddShlo(
     }
 
     mlir::MlirOp result;
-    if (alpha_is_minus_one) {
+    if (use_sub) {
       TT_ASSIGN_OR_RETURN(result, BuildSubShlo(current_self, scaled_other));
     } else {
       TT_ASSIGN_OR_RETURN(result, BuildAddShlo(current_self, scaled_other));
@@ -248,7 +237,7 @@ absl::StatusOr<mlir::SmallVector<mlir::MlirOp>> BuildForeachLerpShlo(
     mlir::MlirBuilder& builder) {
   mlir::SmallVector<mlir::MlirOp> results;
   results.reserve(self.size());
-  for (auto i = 0; i < self.size(); ++i) {
+  for (size_t i = 0; i < self.size(); ++i) {
     mlir::MlirOp current_self = self[i];
     mlir::MlirOp current_other = other[i];
     mlir::MlirOp current_weight = weight[i];
@@ -263,13 +252,54 @@ absl::StatusOr<mlir::SmallVector<mlir::MlirOp>> BuildForeachLerpShlo(
     TT_ASSIGN_OR_RETURN(current_weight,
                         CastIfNeeded(current_weight, compute_dtype));
 
-    // lerp(start, end, weight) = start + weight * (end - start)
+    // Match PyTorch's two-branch lerp formula (ATen/native/Lerp.h):
+    //   is_weight_small ? start + weight * (end - start)
+    //                   : end - (end - start) * (1 - weight)
+    // where is_weight_small is |weight| < 0.5 (real) or
+    // re(weight)^2 + im(weight)^2 < 0.25 (complex).
+    mlir::MlirOp is_weight_small;
+    mlir::MlirOp one;
+    if (IsComplex(compute_dtype)) {
+      mlir::MlirOp real_weight = mlir::stablehlo::Real(current_weight);
+      mlir::MlirOp imag_weight = mlir::stablehlo::Imag(current_weight);
+      mlir::MlirOp real_sq = mlir::stablehlo::Mul(real_weight, real_weight);
+      mlir::MlirOp imag_sq = mlir::stablehlo::Mul(imag_weight, imag_weight);
+      mlir::MlirOp norm_sq = mlir::stablehlo::Add(real_sq, imag_sq);
+      mlir::MlirOp quarter = MakeConstantLike(norm_sq, 0.25);
+      is_weight_small = mlir::stablehlo::Compare(
+          norm_sq, quarter, mlir::stablehlo::ComparisonDirection::LT);
+      mlir::MlirOp real_one = MakeConstantLike(real_weight, 1.0);
+      mlir::MlirOp real_zero = MakeConstantLike(real_weight, 0.0);
+      one = mlir::stablehlo::Complex(real_one, real_zero);
+    } else {
+      mlir::MlirOp abs_weight = mlir::stablehlo::Abs(current_weight);
+      mlir::MlirOp half = MakeConstantLike(abs_weight, 0.5);
+      is_weight_small = mlir::stablehlo::Compare(
+          abs_weight, half, mlir::stablehlo::ComparisonDirection::LT);
+      one = MakeConstantLike(current_weight, 1.0);
+    }
+
     TT_ASSIGN_OR_RETURN(mlir::MlirOp diff,
                         BuildSubShlo(current_other, current_self));
     TT_ASSIGN_OR_RETURN(mlir::MlirOp weighted_diff,
                         BuildMulShlo(current_weight, diff));
-    TT_ASSIGN_OR_RETURN(mlir::MlirOp result,
+    TT_ASSIGN_OR_RETURN(mlir::MlirOp small_weight_result,
                         BuildAddShlo(current_self, weighted_diff));
+
+    TT_ASSIGN_OR_RETURN(mlir::MlirOp one_minus_weight,
+                        BuildSubShlo(one, current_weight));
+    TT_ASSIGN_OR_RETURN(mlir::MlirOp complement_diff,
+                        BuildMulShlo(diff, one_minus_weight));
+    TT_ASSIGN_OR_RETURN(mlir::MlirOp large_weight_result,
+                        BuildSubShlo(current_other, complement_diff));
+
+    std::array<mlir::MlirOp, 3> broadcasted_ops;
+    TT_ASSIGN_OR_RETURN(
+        broadcasted_ops,
+        ApplyBroadcastIfNeeded(is_weight_small, small_weight_result,
+                               large_weight_result));
+    mlir::MlirOp result = mlir::stablehlo::Select(
+        broadcasted_ops[0], broadcasted_ops[1], broadcasted_ops[2]);
     TT_ASSIGN_OR_RETURN(result, CastIfNeeded(result, out_dtypes[i]));
     results.push_back(result);
   }
@@ -332,6 +362,17 @@ std::vector<absl::Span<const int64_t>> GetDimsList(at::TensorList tensor_list) {
   return dims_list;
 }
 
+// Returns non-owning spans pointing into each element of `dims_list`.
+[[nodiscard]] std::vector<absl::Span<const int64_t>> GetDimsList(
+    const std::vector<Dimensions>& dims_list ABSL_ATTRIBUTE_LIFETIME_BOUND) {
+  std::vector<absl::Span<const int64_t>> spans;
+  spans.reserve(dims_list.size());
+  for (const Dimensions& dims : dims_list) {
+    spans.push_back(dims);
+  }
+  return spans;
+}
+
 // Returns true if the active TT_KERNEL() op name represents an in-place op.
 // In PyTorch/TorchTPU ATen op naming, in-place foreach ops end with '_' (e.g.
 // "_foreach_abs_") or contain "_." before an overload (e.g.
@@ -341,6 +382,31 @@ bool IsCurrentOpInPlace() {
   if (!maybe_op.has_value()) return false;
   std::string_view name = ToBaseName(*maybe_op);
   return name.ends_with('_') || absl::StrContains(name, "_.");
+}
+
+// Infers element-wise broadcasted output dimensions across `self[i]` and each
+// corresponding tensor in `others`. For in-place foreach ops, validates that
+// the broadcasted shape equals `self[i].sizes()`.
+absl::StatusOr<std::vector<Dimensions>> InferForeachBroadcastDims(
+    at::TensorList self, absl::Span<const at::TensorList> others) {
+  std::vector<Dimensions> dims_list;
+  dims_list.reserve(self.size());
+  const bool is_inplace = IsCurrentOpInPlace();
+  for (size_t i = 0; i < self.size(); ++i) {
+    Dimensions broadcast_dims = CopyIntVector(self[i].sizes());
+    for (const at::TensorList other : others) {
+      TT_ASSIGN_OR_RETURN(broadcast_dims,
+                          InferSize(broadcast_dims, other[i].sizes()));
+    }
+    if (is_inplace) {
+      TT_RET_CHECK(absl::MakeConstSpan(self[i].sizes()) == broadcast_dims,
+                   error::kInvalidArgument)
+          << "output with shape " << ToString(self[i].sizes())
+          << " doesn't match the broadcast shape " << ToString(broadcast_dims);
+    }
+    dims_list.push_back(std::move(broadcast_dims));
+  }
+  return dims_list;
 }
 
 bool CanDispatchInPlace(at::TensorList self, DtypeSpan out_dtypes) {
@@ -436,7 +502,7 @@ absl::StatusOr<DtypeVec> GetOutputDtypes(at::TensorList self,
         c10::isIntegralType(scalar.type(), /*includeBool=*/true)) {
       output_scalar_type = default_aten_type;
     } else {
-      output_scalar_type = GetOutputDtypeFromTensorAndScalar(self[i], scalar);
+      output_scalar_type = at::result_type(self[i], scalar);
     }
     TT_ASSIGN_OR_RETURN(const auto output_element_type,
                         ConvertTo<mlir::ElementType>(output_scalar_type));
@@ -459,8 +525,7 @@ absl::StatusOr<DtypeVec> GetOutputDtypes(at::TensorList self,
         c10::isIntegralType(scalars[i].type(), /*includeBool=*/true)) {
       output_scalar_type = default_aten_type;
     } else {
-      output_scalar_type =
-          GetOutputDtypeFromTensorAndScalar(self[i], scalars[i]);
+      output_scalar_type = at::result_type(self[i], scalars[i]);
     }
     TT_ASSIGN_OR_RETURN(const auto output_element_type,
                         ConvertTo<mlir::ElementType>(output_scalar_type));
@@ -471,41 +536,63 @@ absl::StatusOr<DtypeVec> GetOutputDtypes(at::TensorList self,
 
 // Helper functions for input validation.
 
-absl::Status ValidateScalarType(mlir::ElementType out_dtype,
-                                mlir::ElementType compute_dtype,
-                                at::ScalarType tensor_type,
-                                at::ScalarType scalar_type) {
-  TT_RET_CHECK(out_dtype == compute_dtype ||
-                   (IsComplex(out_dtype) && IsComplex(compute_dtype)),
+absl::Status ValidateForeachNonEmpty(at::TensorList tensors) {
+  TT_RET_CHECK(!tensors.empty(), error::kInvalidArgument)
+      << "expected tensor list to have at least one tensor, got an empty list";
+  return absl::OkStatus();
+}
+
+absl::Status ValidateForeachTensorLists(at::TensorList self,
+                                        at::TensorList other) {
+  TT_RETURN_IF_ERROR(ValidateForeachNonEmpty(self));
+  TT_RETURN_IF_ERROR(ValidateForeachNonEmpty(other));
+  TT_RET_CHECK(self.size() == other.size(), error::kInvalidArgument)
+      << "expected tensor lists to have the same number of tensors, got "
+      << self.size() << " and " << other.size();
+  return absl::OkStatus();
+}
+
+absl::Status ValidateForeachTensorLists(at::TensorList self,
+                                        at::TensorList tensor1,
+                                        at::TensorList tensor2) {
+  TT_RETURN_IF_ERROR(ValidateForeachTensorLists(self, tensor1));
+  TT_RETURN_IF_ERROR(ValidateForeachTensorLists(self, tensor2));
+  return absl::OkStatus();
+}
+
+absl::Status ValidateForeachScalarList(at::TensorList self,
+                                       at::ArrayRef<at::Scalar> scalars) {
+  TT_RETURN_IF_ERROR(ValidateForeachNonEmpty(self));
+  TT_RET_CHECK(self.size() == scalars.size(), error::kInvalidArgument)
+      << "expected tensor list to have the same number of elements as scalar "
+         "list, got "
+      << self.size() << " and " << scalars.size();
+  return absl::OkStatus();
+}
+
+absl::Status ValidateScalarType(const at::Tensor& tensor,
+                                const at::Scalar& scalar) {
+  const at::ScalarType tensor_type = tensor.scalar_type();
+  TT_RET_CHECK(tensor_type == at::result_type(tensor, scalar),
                error::kInvalidArgument)
       << "expected the scalar dtype to be castable to the tensor dtype "
          "(e.g. bool to int or int to float), got "
-      << ToString(scalar_type) << " and " << ToString(tensor_type);
+      << ToString(scalar.type()) << " and " << ToString(tensor_type);
   return absl::OkStatus();
 }
 
 absl::Status ValidateInplaceScalarType(at::TensorList self,
                                        const at::Scalar& scalar) {
-  TT_ASSIGN_OR_RETURN(auto out_dtypes, GetOutputDtypes(self));
-  TT_ASSIGN_OR_RETURN(const auto result_out_dtypes,
-                      GetOutputDtypes(self, scalar));
-  for (size_t i = 0; i < self.size(); ++i) {
-    TT_RETURN_IF_ERROR(ValidateScalarType(out_dtypes[i], result_out_dtypes[i],
-                                          self[i].scalar_type(),
-                                          scalar.type()));
+  for (const at::Tensor& tensor : self) {
+    TT_RETURN_IF_ERROR(ValidateScalarType(tensor, scalar));
   }
   return absl::OkStatus();
 }
 
 absl::Status ValidateInplaceScalarType(at::TensorList self,
                                        at::ArrayRef<at::Scalar> scalars) {
-  TT_ASSIGN_OR_RETURN(auto out_dtypes, GetOutputDtypes(self));
-  TT_ASSIGN_OR_RETURN(const auto result_out_dtypes,
-                      GetOutputDtypes(self, scalars));
   for (size_t i = 0; i < self.size(); ++i) {
-    TT_RETURN_IF_ERROR(ValidateScalarType(out_dtypes[i], result_out_dtypes[i],
-                                          self[i].scalar_type(),
-                                          scalars[i].type()));
+    TT_RETURN_IF_ERROR(ValidateScalarType(self[i], scalars[i]));
   }
   return absl::OkStatus();
 }
@@ -586,6 +673,24 @@ absl::Status ValidateNotComplex(at::TensorList tensors,
   return absl::OkStatus();
 }
 
+absl::Status ValidateForeachAddAlpha(at::TensorList self, at::TensorList other,
+                                     const at::Scalar& alpha) {
+  for (size_t i = 0; i < self.size(); ++i) {
+    TT_RET_CHECK(
+        !(IsIntegral(self[i]) && IsIntegral(other[i]) && !IsIntegral(alpha)),
+        error::kInvalidArgument)
+        << "expected alpha to be integral for integral input tensors, got "
+        << ToString(alpha.type());
+    TT_RET_CHECK(!alpha.isBoolean() || (IsBool(self[i]) && IsBool(other[i])),
+                 error::kInvalidArgument)
+        << "expected input tensor dtypes to be bool when alpha dtype is bool, "
+           "got "
+        << ToString(self[i].scalar_type()) << " and "
+        << ToString(other[i].scalar_type());
+  }
+  return absl::OkStatus();
+}
+
 absl::Status ValidateForeachUnaryNotBool(at::TensorList self) {
   for (const auto& t : self) {
     TT_RET_CHECK(t.scalar_type() != at::kBool,
@@ -604,6 +709,29 @@ absl::StatusOr<at::ScalarType> ForeachScalarResultType(
   TT_RET_CHECK(out_dtype != at::kBool, error::kPythonNotImplementedError)
       << "not implemented for " << ToString(out_dtype);
   return out_dtype;
+}
+
+absl::Status ValidateForeachClampInplaceScalar(const at::Tensor& tensor,
+                                               const at::Scalar& scalar) {
+  TT_ASSIGN_OR_RETURN(const at::ScalarType out_dtype,
+                      ForeachScalarResultType(tensor, scalar));
+  return ValidateOutDtype(tensor, out_dtype);
+}
+
+absl::Status ValidateForeachClampInplaceScalar(at::TensorList self,
+                                               const at::Scalar& scalar) {
+  for (const at::Tensor& tensor : self) {
+    TT_RETURN_IF_ERROR(ValidateForeachClampInplaceScalar(tensor, scalar));
+  }
+  return absl::OkStatus();
+}
+
+absl::Status ValidateForeachClampInplaceScalar(
+    at::TensorList self, at::ArrayRef<at::Scalar> scalars) {
+  for (size_t i = 0; i < self.size(); ++i) {
+    TT_RETURN_IF_ERROR(ValidateForeachClampInplaceScalar(self[i], scalars[i]));
+  }
+  return absl::OkStatus();
 }
 
 absl::Status ValidatePairwiseAddcdivAtLeastOneNotIntegral(
@@ -694,26 +822,37 @@ absl::StatusOr<std::vector<DeviceBufferRef>> ForeachUnaryOp(
                         op_name, cast_inputs);
 }
 
+enum class ForeachAddMode {
+  kAdd,
+  kSub,
+};
+
 std::vector<DeviceBufferRef> ForeachAddList(
     at::TensorList self, at::TensorList other,
     MaybePromotedScalar promoted_alpha, DtypeSpan out_dtypes,
-    OpParamCacheKeys param_keys = OpParamCacheKeys::Empty()) {
-  // self and other are guaranteed to have the same size.
-  // The error is handled by the upstream torch.
+    OpParamCacheKeys param_keys = OpParamCacheKeys::Empty(),
+    ForeachAddMode mode = ForeachAddMode::kAdd) {
+  // Callers validate that self and other have the same size.
+  TT_ASSIGN_OR_THROW(const std::vector<Dimensions> broadcast_dims,
+                     InferForeachBroadcastDims(self, {other}));
+  const std::vector<absl::Span<const int64_t>> out_dims_list =
+      GetDimsList(broadcast_dims);
   size_t num_tensors = self.size();
 
   // The op builder.
   std::vector<at::Tensor> inputs(self.begin(), self.end());
   inputs.insert(inputs.end(), other.begin(), other.end());
-  bool alpha_is_one = promoted_alpha.IsOne();
-  bool alpha_is_minus_one = promoted_alpha.IsMinusOne();
-  // We create different Shlo based on whether alpha is one, minus one or not.
-  // Alpha is not multiplied if equal to 1.0 or -1.0.
-  TT_THROW_IF_ERROR(param_keys.SetParam("alpha_is_one", alpha_is_one));
-  TT_THROW_IF_ERROR(
-      param_keys.SetParam("alpha_is_minus_one", alpha_is_minus_one));
-  if (!alpha_is_one && !alpha_is_minus_one) {
-    for (auto i = 0; i < num_tensors; ++i) {
+  const bool alpha_is_one = promoted_alpha.IsOne();
+  const bool alpha_is_minus_one = promoted_alpha.IsMinusOne();
+  const bool skip_alpha = alpha_is_one || alpha_is_minus_one;
+  const bool use_sub =
+      mode == ForeachAddMode::kSub ? !alpha_is_minus_one : alpha_is_minus_one;
+  // We create different Shlo based on whether alpha is skipped (1 or -1) and
+  // whether the final op adds or subtracts.
+  TT_THROW_IF_ERROR(param_keys.SetParam("skip_alpha", skip_alpha));
+  TT_THROW_IF_ERROR(param_keys.SetParam("use_sub", use_sub));
+  if (!skip_alpha) {
+    for (size_t i = 0; i < num_tensors; ++i) {
       const at::ScalarType scalar_type =
           InferComputationDtype(ConvertTo<at::ScalarType>(out_dtypes[i]));
       TT_ASSIGN_OR_THROW(at::Tensor alpha_tensor,
@@ -723,7 +862,7 @@ std::vector<DeviceBufferRef> ForeachAddList(
   }
 
   auto op_builder =
-      [alpha_is_one, alpha_is_minus_one, num_tensors,
+      [skip_alpha, use_sub, num_tensors,
        out_dtypes = DtypeVec(out_dtypes.begin(), out_dtypes.end())](
           absl::Span<mlir::MlirOp> inputs, mlir::MlirBuilder& builder)
       -> absl::StatusOr<mlir::SmallVector<mlir::MlirOp>> {
@@ -731,26 +870,24 @@ std::vector<DeviceBufferRef> ForeachAddList(
     absl::Span<mlir::MlirOp> other_ops =
         inputs.subspan(num_tensors, num_tensors);
 
-    if (alpha_is_one || alpha_is_minus_one) {
-      return BuildForeachAddShlo(self_ops, other_ops, std::nullopt,
-                                 alpha_is_minus_one, out_dtypes, builder);
+    if (skip_alpha) {
+      return BuildForeachAddShlo(self_ops, other_ops, std::nullopt, use_sub,
+                                 out_dtypes, builder);
     }
 
     absl::Span<mlir::MlirOp> alpha_ops =
         inputs.subspan(2 * num_tensors, num_tensors);
-    return BuildForeachAddShlo(self_ops, other_ops, alpha_ops,
-                               /*alpha_is_minus_one=*/false, out_dtypes,
-                               builder);
+    return BuildForeachAddShlo(self_ops, other_ops, alpha_ops, use_sub,
+                               out_dtypes, builder);
   };
 
   // Dispatch the op and prepare results.
-  const auto out_dims_list = GetDimsList(self);
   DispatchOpOptions<kDynamicSize> options = {
       // Share the same OpName for all ForeachAddList() calls, as the underlying
       // Shlo is the same.
       .op_name = OpName::kForeachAddCommon,
       .out_dtypes = out_dtypes,
-      .out_dims_list = absl::MakeConstSpan(out_dims_list),
+      .out_dims_list = out_dims_list,
       .op_param_cache_keys = std::move(param_keys),
   };
   TT_ASSIGN_OR_THROW(auto result_buffers,
@@ -759,11 +896,113 @@ std::vector<DeviceBufferRef> ForeachAddList(
   return result_buffers;
 }
 
+template <typename T>
+std::vector<at::Scalar> UnpackTypedScalars(const void* const raw_data,
+                                           const int64_t num_scalars) {
+  const auto* const data = static_cast<const T*>(raw_data);
+  std::vector<at::Scalar> values;
+  values.reserve(num_scalars);
+  for (int64_t i = 0; i < num_scalars; ++i) {
+    if constexpr (c10::is_complex<T>::value) {
+      values.emplace_back(
+          c10::complex<double>(static_cast<double>(data[i].real()),
+                               static_cast<double>(data[i].imag())));
+    } else {
+      values.emplace_back(data[i]);
+    }
+  }
+  return values;
+}
+
+// Unpacks a validated 1D contiguous CPU tensor of scalars into `at::Scalar`
+// values using non-templated `const_data_ptr()`. Avoids upstream
+// `at::native::convert_tensor_to_scalar_list`, which instantiates out-of-line
+// `TensorBase::const_data_ptr<T>()` and fails to link against older OSS PyTorch
+// wheels. Supports the same dtypes as upstream `convert_tensor_to_scalar_list`.
+absl::StatusOr<std::vector<at::Scalar>> UnpackScalarTensor(
+    const at::Tensor& scalars) {
+  const int64_t num_scalars = scalars.size(0);
+  const void* const raw_data = scalars.const_data_ptr();
+  switch (scalars.scalar_type()) {
+    case at::ScalarType::Byte:
+      return UnpackTypedScalars<uint8_t>(raw_data, num_scalars);
+    case at::ScalarType::Char:
+      return UnpackTypedScalars<int8_t>(raw_data, num_scalars);
+    case at::ScalarType::Short:
+      return UnpackTypedScalars<int16_t>(raw_data, num_scalars);
+    case at::ScalarType::Int:
+      return UnpackTypedScalars<int32_t>(raw_data, num_scalars);
+    case at::ScalarType::Long:
+      return UnpackTypedScalars<int64_t>(raw_data, num_scalars);
+    case at::ScalarType::Half:
+      return UnpackTypedScalars<c10::Half>(raw_data, num_scalars);
+    case at::ScalarType::BFloat16:
+      return UnpackTypedScalars<c10::BFloat16>(raw_data, num_scalars);
+    case at::ScalarType::Float:
+      return UnpackTypedScalars<float>(raw_data, num_scalars);
+    case at::ScalarType::Double:
+      return UnpackTypedScalars<double>(raw_data, num_scalars);
+    case at::ScalarType::Bool:
+      return UnpackTypedScalars<bool>(raw_data, num_scalars);
+    case at::ScalarType::ComplexHalf:
+      return UnpackTypedScalars<c10::complex<c10::Half>>(raw_data, num_scalars);
+#if TT_TORCH_VERSION_GE(2, 14)
+    case at::ScalarType::BComplex32:
+      return UnpackTypedScalars<c10::complex<c10::BFloat16>>(raw_data,
+                                                             num_scalars);
+#endif
+    case at::ScalarType::ComplexFloat:
+      return UnpackTypedScalars<c10::complex<float>>(raw_data, num_scalars);
+    case at::ScalarType::ComplexDouble:
+      return UnpackTypedScalars<c10::complex<double>>(raw_data, num_scalars);
+    default:
+      return TT_ERROR(error::kPythonNotImplementedError)
+             << "not implemented for " << ToString(scalars.scalar_type());
+  }
+}
+
+// Converts `scalars`, the last argument of the Tensor overloads of
+// _foreach_addcdiv and _foreach_addcmul, to one 0D tensor per tensor in `self`,
+// each on TPU and of the computation dtype of that tensor. As on GPU,
+// `scalars` has to be a contiguous 1D CPU tensor with one element per tensor
+// in `self`. Callers validate that `self` is non-empty.
+absl::StatusOr<std::vector<at::Tensor>> MakeValueTensors(
+    const at::Tensor& scalars, at::TensorList self) {
+  TT_RET_CHECK(IsCpuDevice(scalars), error::kInvalidArgument)
+      << "expected scalars to be on CPU, got " << scalars.device();
+  TT_RET_CHECK(scalars.is_contiguous(), error::kInvalidArgument)
+      << "expected scalars to be contiguous, got non-contiguous tensor";
+  TT_RET_CHECK(scalars.dim() == 1, error::kInvalidArgument)
+      << "expected scalars to be a 1D tensor, got " << scalars.dim() << "D";
+  const int64_t num_tensors = self.size();
+  TT_RET_CHECK(scalars.size(0) == num_tensors, error::kInvalidArgument)
+      << "expected scalars to have the same number of elements as the self "
+         "list, got "
+      << scalars.size(0) << " and " << num_tensors;
+
+  TT_ASSIGN_OR_RETURN(const std::vector<at::Scalar> values,
+                      UnpackScalarTensor(scalars));
+  std::vector<at::Tensor> value_list;
+  value_list.reserve(values.size());
+  for (size_t i = 0; i < values.size(); ++i) {
+    TT_ASSIGN_OR_RETURN(at::Tensor value_tensor,
+                        PromoteScalar(values[i]).GetTensor(
+                            InferComputationDtype(self[i].scalar_type())));
+    value_list.push_back(std::move(value_tensor));
+  }
+  return value_list;
+}
+
 std::vector<DeviceBufferRef> ForeachAddcdiv(at::TensorList self,
                                             at::TensorList tensor1,
                                             at::TensorList tensor2,
                                             at::TensorList value,
                                             DtypeSpan out_dtypes) {
+  TT_ASSIGN_OR_THROW(
+      const std::vector<Dimensions> broadcast_dims,
+      InferForeachBroadcastDims(self, {tensor1, tensor2, value}));
+  const std::vector<absl::Span<const int64_t>> out_dims_list =
+      GetDimsList(broadcast_dims);
   size_t num_tensors = self.size();
 
   std::vector<at::Tensor> inputs;
@@ -790,11 +1029,10 @@ std::vector<DeviceBufferRef> ForeachAddcdiv(at::TensorList self,
                                    value_ops, out_dtypes, builder);
   };
 
-  const auto out_dims_list = GetDimsList(self);
   DispatchOpOptions<kDynamicSize> options = {
       // Share the same OpName for all ForeachAddcdiv() calls, as the underlying
       // Shlo is the same.
-      .op_name = OpName::kForeachAddcdivTensor,
+      .op_name = OpName::kForeachAddcdivCommon,
       .out_dtypes = out_dtypes,
       .out_dims_list = out_dims_list,
       .op_param_cache_keys = OpParamCacheKeys::Empty(),
@@ -811,6 +1049,11 @@ std::vector<DeviceBufferRef> ForeachAddcmul(at::TensorList self,
                                             at::TensorList tensor2,
                                             at::TensorList value,
                                             DtypeSpan out_dtypes) {
+  TT_ASSIGN_OR_THROW(
+      const std::vector<Dimensions> broadcast_dims,
+      InferForeachBroadcastDims(self, {tensor1, tensor2, value}));
+  const std::vector<absl::Span<const int64_t>> out_dims_list =
+      GetDimsList(broadcast_dims);
   size_t num_tensors = self.size();
 
   std::vector<at::Tensor> inputs;
@@ -837,11 +1080,10 @@ std::vector<DeviceBufferRef> ForeachAddcmul(at::TensorList self,
                                    value_ops, out_dtypes, builder);
   };
 
-  const auto out_dims_list = GetDimsList(self);
   DispatchOpOptions<kDynamicSize> options = {
       // Share the same OpName for all calls ForeachAddcmul(), as the
       // underlying Shlo is the same.
-      .op_name = OpName::kForeachAddcmulTensor,
+      .op_name = OpName::kForeachAddcmulCommon,
       .out_dtypes = out_dtypes,
       .out_dims_list = out_dims_list,
       .op_param_cache_keys = OpParamCacheKeys::Empty(),
@@ -888,6 +1130,10 @@ absl::StatusOr<mlir::MlirOp> BuildSafeIntegralDivision(
 std::vector<DeviceBufferRef> ForeachDiv(at::TensorList self,
                                         at::TensorList other,
                                         DtypeSpan out_dtypes) {
+  TT_ASSIGN_OR_THROW(const std::vector<Dimensions> broadcast_dims,
+                     InferForeachBroadcastDims(self, {other}));
+  const std::vector<absl::Span<const int64_t>> out_dims_list =
+      GetDimsList(broadcast_dims);
   const size_t num_tensors = self.size();
 
   std::vector<at::Tensor> inputs(self.begin(), self.end());
@@ -931,7 +1177,6 @@ std::vector<DeviceBufferRef> ForeachDiv(at::TensorList self,
     return results;
   };
 
-  const auto out_dims_list = GetDimsList(self);
   DispatchOpOptions<kDynamicSize> options = {
       // Share the same OpName for all ForeachDiv() calls, as the underlying
       // Shlo is the same.
@@ -951,6 +1196,10 @@ std::vector<DeviceBufferRef> ForeachLerp(at::TensorList self,
                                          at::TensorList other,
                                          at::TensorList weight,
                                          DtypeSpan out_dtypes) {
+  TT_ASSIGN_OR_THROW(const std::vector<Dimensions> broadcast_dims,
+                     InferForeachBroadcastDims(self, {other, weight}));
+  const std::vector<absl::Span<const int64_t>> out_dims_list =
+      GetDimsList(broadcast_dims);
   size_t num_tensors = self.size();
 
   std::vector<at::Tensor> inputs;
@@ -974,7 +1223,6 @@ std::vector<DeviceBufferRef> ForeachLerp(at::TensorList self,
                                 builder);
   };
 
-  const auto out_dims_list = GetDimsList(self);
   DispatchOpOptions<kDynamicSize> options = {
       // Share the same OpName for all ForeachLerp() calls, as the underlying
       // Shlo is the same.
@@ -993,8 +1241,11 @@ std::vector<DeviceBufferRef> ForeachLerp(at::TensorList self,
 std::vector<DeviceBufferRef> ForeachMulList(at::TensorList self,
                                             at::TensorList other,
                                             DtypeSpan out_dtypes) {
-  // self and other are guaranteed to have the same size.
-  // The error is handled by the upstream torch.
+  // Callers validate that self and other have the same size.
+  TT_ASSIGN_OR_THROW(const std::vector<Dimensions> broadcast_dims,
+                     InferForeachBroadcastDims(self, {other}));
+  const std::vector<absl::Span<const int64_t>> out_dims_list =
+      GetDimsList(broadcast_dims);
   const size_t num_tensors = self.size();
   auto op_builder =
       [num_tensors,
@@ -1010,7 +1261,6 @@ std::vector<DeviceBufferRef> ForeachMulList(at::TensorList self,
 
   std::vector<at::Tensor> inputs(self.begin(), self.end());
   inputs.insert(inputs.end(), other.begin(), other.end());
-  const auto out_dims_list = GetDimsList(self);
   DispatchOpOptions<kDynamicSize> options = {
       // Share the same OpName for all ForeachMulList() calls, as the underlying
       // Shlo is the same.
@@ -1098,6 +1348,17 @@ absl::Status ValidateForeachNormInputs(at::TensorList self,
            });
   }
   return ValidateForeachNormDtype(self, dtype);
+}
+
+// Mirrors CUDA's checked weight.to<opmath_t>(); MakeBuffer's cast would
+// silently drop the imaginary part or overflow to inf.
+absl::StatusOr<at::Tensor> GetForeachLerpWeightTensor(
+    PromotedScalar& promoted_weight, const mlir::ElementType out_dtype) {
+  const at::ScalarType weight_dtype =
+      InferComputationDtype(ConvertTo<at::ScalarType>(out_dtype));
+  TT_RETURN_IF_ERROR(
+      ValidateScalarCanCast(promoted_weight.scalar(), weight_dtype));
+  return promoted_weight.GetTensor(weight_dtype);
 }
 
 }  // namespace
@@ -1554,6 +1815,7 @@ void AtenForeachLog2_(at::TensorList self) {
 
 std::vector<at::Tensor> AtenForeachNeg(at::TensorList self) {
   TT_KERNEL(OpName::kForeachNeg, _, (self), {
+    TT_THROW_IF_ERROR(ValidateForeachUnaryNotBool(self));
     TT_ASSIGN_OR_THROW(auto out_dtypes, GetOutputDtypes(self));
     TT_ASSIGN_OR_THROW(auto result_buffers,
                        ForeachUnaryOp(self, out_dtypes, BuildNegShlo));
@@ -1563,6 +1825,7 @@ std::vector<at::Tensor> AtenForeachNeg(at::TensorList self) {
 
 void AtenForeachNeg_(at::TensorList self) {
   TT_KERNEL(OpName::kForeachNeg_, _, (self), {
+    TT_THROW_IF_ERROR(ValidateForeachUnaryNotBool(self));
     TT_ASSIGN_OR_THROW(auto out_dtypes, GetOutputDtypes(self));
     TT_ASSIGN_OR_THROW(auto result_buffers,
                        ForeachUnaryOp(self, std::move(out_dtypes), BuildNegShlo,
@@ -1862,38 +2125,17 @@ std::vector<at::Tensor> AtenForeachAddList(at::TensorList self,
                                            const at::Scalar& alpha) {
   auto promoted_alpha = PromoteScalar(alpha).AvoidPromoting(
       ScalarValue::kOne, ScalarValue::kMinusOne);
-  TT_KERNEL(
-      OpName::kForeachAddList, param_keys, (self, other, promoted_alpha), {
-        TT_ASSIGN_OR_THROW(auto out_dtypes, GetOutputDtypes(self, other));
+  TT_KERNEL(OpName::kForeachAddList, param_keys, (self, other, promoted_alpha),
+            {
+              TT_THROW_IF_ERROR(ValidateForeachTensorLists(self, other));
+              TT_THROW_IF_ERROR(ValidateForeachAddAlpha(self, other, alpha));
+              TT_ASSIGN_OR_THROW(auto out_dtypes, GetOutputDtypes(self, other));
 
-        // Check for invalid input types.
-        size_t num_tensors = self.size();
-        for (size_t i = 0; i < num_tensors; ++i) {
-          TT_CHECK_THROW(
-              !(c10::isIntegralType(self[i].scalar_type(),
-                                    /*includeBool=*/true) &&
-                c10::isIntegralType(other[i].scalar_type(),
-                                    /*includeBool=*/true) &&
-                !c10::isIntegralType(alpha.type(), /*includeBool=*/true)),
-              error::kInvalidArgument)
-              << "expected alpha to be integral for integral input tensors, "
-                 "got "
-              << ToString(alpha.type());
-          TT_CHECK_THROW(!alpha.isBoolean() ||
-                             (self[i].scalar_type() == at::ScalarType::Bool &&
-                              other[i].scalar_type() == at::ScalarType::Bool),
-                         error::kInvalidArgument)
-              << "expected input tensor dtypes to be bool when alpha dtype is "
-                 "bool, got "
-              << ToString(self[i].scalar_type()) << " and "
-              << ToString(other[i].scalar_type());
-        }
-
-        return ForeachConvertToTensor(
-            ForeachAddList(self, other, std::move(promoted_alpha), out_dtypes,
-                           std::move(param_keys)),
-            out_dtypes);
-      });
+              return ForeachConvertToTensor(
+                  ForeachAddList(self, other, std::move(promoted_alpha),
+                                 out_dtypes, std::move(param_keys)),
+                  out_dtypes);
+            });
 }
 
 std::vector<at::Tensor> AtenForeachAddScalar(at::TensorList self,
@@ -1923,6 +2165,7 @@ std::vector<at::Tensor> AtenForeachAddScalarList(
     at::TensorList self, at::ArrayRef<at::Scalar> scalars) {
   auto promoted_scalars = PromoteScalar(scalars);
   TT_KERNEL(OpName::kForeachAddScalarList, _, (self, promoted_scalars), {
+    TT_THROW_IF_ERROR(ValidateForeachScalarList(self, scalars));
     TT_ASSIGN_OR_THROW(auto out_dtypes, GetOutputDtypes(self, scalars));
     std::vector<at::Tensor> other;
     other.reserve(self.size());
@@ -1950,6 +2193,7 @@ std::vector<at::Tensor> AtenForeachAddTensor(at::TensorList self,
   TT_KERNEL(
       OpName::kForeachAddTensor, param_keys, (self, other, promoted_alpha), {
         std::vector<at::Tensor> other_list(self.size(), other);
+        TT_THROW_IF_ERROR(ValidateForeachAddAlpha(self, other_list, alpha));
         TT_ASSIGN_OR_THROW(auto out_dtypes, GetOutputDtypes(self, other_list));
         return ForeachConvertToTensor(
             ForeachAddList(self, other_list, std::move(promoted_alpha),
@@ -1964,6 +2208,8 @@ void AtenForeachAdd_List(at::TensorList self, at::TensorList other,
       ScalarValue::kOne, ScalarValue::kMinusOne);
   TT_KERNEL(OpName::kForeachAdd_List, param_keys, (self, other, promoted_alpha),
             {
+              TT_THROW_IF_ERROR(ValidateForeachTensorLists(self, other));
+              TT_THROW_IF_ERROR(ValidateForeachAddAlpha(self, other, alpha));
               TT_ASSIGN_OR_THROW(auto out_dtypes, GetOutputDtypes(self));
               TT_THROW_IF_ERROR(ForeachAssignToTensor(
                   ForeachAddList(self, other, std::move(promoted_alpha),
@@ -1998,6 +2244,7 @@ void AtenForeachAdd_ScalarList(at::TensorList self,
                                at::ArrayRef<at::Scalar> scalars) {
   auto promoted_scalars = PromoteScalar(scalars);
   TT_KERNEL(OpName::kForeachAdd_ScalarList, _, (self, promoted_scalars), {
+    TT_THROW_IF_ERROR(ValidateForeachScalarList(self, scalars));
     TT_THROW_IF_ERROR(ValidateInplaceScalarType(self, scalars));
     TT_ASSIGN_OR_THROW(auto out_dtypes, GetOutputDtypes(self));
     std::vector<at::Tensor> other;
@@ -2021,15 +2268,16 @@ void AtenForeachAdd_Tensor(at::TensorList self, const at::Tensor& other,
                            const at::Scalar& alpha) {
   auto promoted_alpha = PromoteScalar(alpha).AvoidPromoting(
       ScalarValue::kOne, ScalarValue::kMinusOne);
-  TT_KERNEL(OpName::kForeachAdd_Tensor, param_keys,
-            (self, other, promoted_alpha), {
-              std::vector<at::Tensor> other_list(self.size(), other);
-              TT_ASSIGN_OR_THROW(auto out_dtypes, GetOutputDtypes(self));
-              TT_THROW_IF_ERROR(ForeachAssignToTensor(
-                  ForeachAddList(self, other_list, std::move(promoted_alpha),
-                                 out_dtypes, std::move(param_keys)),
-                  self, out_dtypes));
-            });
+  TT_KERNEL(
+      OpName::kForeachAdd_Tensor, param_keys, (self, other, promoted_alpha), {
+        std::vector<at::Tensor> other_list(self.size(), other);
+        TT_THROW_IF_ERROR(ValidateForeachAddAlpha(self, other_list, alpha));
+        TT_ASSIGN_OR_THROW(auto out_dtypes, GetOutputDtypes(self));
+        TT_THROW_IF_ERROR(ForeachAssignToTensor(
+            ForeachAddList(self, other_list, std::move(promoted_alpha),
+                           out_dtypes, std::move(param_keys)),
+            self, out_dtypes));
+      });
 }
 
 std::vector<at::Tensor> AtenForeachAddcdivScalar(at::TensorList self,
@@ -2040,6 +2288,7 @@ std::vector<at::Tensor> AtenForeachAddcdivScalar(at::TensorList self,
   TT_KERNEL(
       OpName::kForeachAddcdivScalar, _,
       (self, tensor1, tensor2, promoted_value), {
+        TT_THROW_IF_ERROR(ValidateForeachTensorLists(self, tensor1, tensor2));
         // _foreach_div supports two integral tensors, but _foreach_addcdiv
         // doesn't.
         TT_THROW_IF_ERROR(
@@ -2067,6 +2316,8 @@ std::vector<at::Tensor> AtenForeachAddcdivScalarList(
   TT_KERNEL(
       OpName::kForeachAddcdivScalarList, _,
       (self, tensor1, tensor2, promoted_scalars), {
+        TT_THROW_IF_ERROR(ValidateForeachTensorLists(self, tensor1, tensor2));
+        TT_THROW_IF_ERROR(ValidateForeachScalarList(self, scalars));
         // _foreach_div supports two integral tensors, but
         // _foreach_addcdiv doesn't.
         TT_THROW_IF_ERROR(
@@ -2093,12 +2344,14 @@ std::vector<at::Tensor> AtenForeachAddcdivTensor(at::TensorList self,
                                                  const at::Tensor& scalars) {
   TT_KERNEL(
       OpName::kForeachAddcdivTensor, _, (self, tensor1, tensor2, scalars), {
+        TT_THROW_IF_ERROR(ValidateForeachTensorLists(self, tensor1, tensor2));
         // _foreach_div supports two integral tensors, but _foreach_addcdiv
         // doesn't.
         TT_THROW_IF_ERROR(
             ValidatePairwiseAddcdivAtLeastOneNotIntegral(tensor1, tensor2));
         TT_ASSIGN_OR_THROW(auto out_dtypes, GetOutputDtypes(self));
-        std::vector<at::Tensor> value_list(self.size(), scalars);
+        TT_ASSIGN_OR_THROW(const std::vector<at::Tensor> value_list,
+                           MakeValueTensors(scalars, self));
         return ForeachConvertToTensor(
             ForeachAddcdiv(self, tensor1, tensor2, value_list, out_dtypes),
             out_dtypes);
@@ -2112,6 +2365,7 @@ void AtenForeachAddcdiv_Scalar(at::TensorList self, at::TensorList tensor1,
   TT_KERNEL(
       OpName::kForeachAddcdiv_Scalar, _,
       (self, tensor1, tensor2, promoted_value), {
+        TT_THROW_IF_ERROR(ValidateForeachTensorLists(self, tensor1, tensor2));
         // _foreach_div supports two integral tensors, but _foreach_addcdiv
         // doesn't.
         TT_THROW_IF_ERROR(
@@ -2138,6 +2392,8 @@ void AtenForeachAddcdiv_ScalarList(at::TensorList self, at::TensorList tensor1,
   TT_KERNEL(
       OpName::kForeachAddcdiv_ScalarList, _,
       (self, tensor1, tensor2, promoted_scalars), {
+        TT_THROW_IF_ERROR(ValidateForeachTensorLists(self, tensor1, tensor2));
+        TT_THROW_IF_ERROR(ValidateForeachScalarList(self, scalars));
         // _foreach_div supports two integral tensors, but
         // _foreach_addcdiv doesn't.
         TT_THROW_IF_ERROR(
@@ -2162,12 +2418,14 @@ void AtenForeachAddcdiv_Tensor(at::TensorList self, at::TensorList tensor1,
                                const at::Tensor& scalars) {
   TT_KERNEL(
       OpName::kForeachAddcdiv_Tensor, _, (self, tensor1, tensor2, scalars), {
+        TT_THROW_IF_ERROR(ValidateForeachTensorLists(self, tensor1, tensor2));
         // _foreach_div supports two integral tensors, but _foreach_addcdiv
         // doesn't.
         TT_THROW_IF_ERROR(
             ValidatePairwiseAddcdivAtLeastOneNotIntegral(tensor1, tensor2));
         TT_ASSIGN_OR_THROW(auto out_dtypes, GetOutputDtypes(self));
-        std::vector<at::Tensor> value_list(self.size(), scalars);
+        TT_ASSIGN_OR_THROW(const std::vector<at::Tensor> value_list,
+                           MakeValueTensors(scalars, self));
         TT_THROW_IF_ERROR(ForeachAssignToTensor(
             ForeachAddcdiv(self, tensor1, tensor2, value_list, out_dtypes),
             self, out_dtypes));
@@ -2182,6 +2440,7 @@ std::vector<at::Tensor> AtenForeachAddcmulScalar(at::TensorList self,
   TT_KERNEL(
       OpName::kForeachAddcmulScalar, _,
       (self, tensor1, tensor2, promoted_value), {
+        TT_THROW_IF_ERROR(ValidateForeachTensorLists(self, tensor1, tensor2));
         // _foreach_mul and _foreach_add supports bool tensors, but
         // _foreach_addcmul doesn't.
         TT_THROW_IF_ERROR(ValidateNotBool(self, /* arg_name= */ "self"));
@@ -2208,6 +2467,8 @@ std::vector<at::Tensor> AtenForeachAddcmulScalarList(
   TT_KERNEL(
       OpName::kForeachAddcmulScalarList, _,
       (self, tensor1, tensor2, promoted_scalars), {
+        TT_THROW_IF_ERROR(ValidateForeachTensorLists(self, tensor1, tensor2));
+        TT_THROW_IF_ERROR(ValidateForeachScalarList(self, scalars));
         // _foreach_mul and _foreach_add supports bool tensors, but
         // _foreach_addcmul doesn't.
         TT_THROW_IF_ERROR(ValidateNotBool(self, /* arg_name= */ "self"));
@@ -2233,11 +2494,13 @@ std::vector<at::Tensor> AtenForeachAddcmulTensor(at::TensorList self,
                                                  const at::Tensor& scalars) {
   TT_KERNEL(
       OpName::kForeachAddcmulTensor, _, (self, tensor1, tensor2, scalars), {
+        TT_THROW_IF_ERROR(ValidateForeachTensorLists(self, tensor1, tensor2));
         // _foreach_mul and _foreach_add supports bool tensors, but
         // _foreach_addcmul doesn't.
         TT_THROW_IF_ERROR(ValidateNotBool(self, /* arg_name= */ "self"));
         TT_ASSIGN_OR_THROW(auto out_dtypes, GetOutputDtypes(self));
-        std::vector<at::Tensor> value_list(self.size(), scalars);
+        TT_ASSIGN_OR_THROW(const std::vector<at::Tensor> value_list,
+                           MakeValueTensors(scalars, self));
         return ForeachConvertToTensor(
             ForeachAddcmul(self, tensor1, tensor2, value_list, out_dtypes),
             out_dtypes);
@@ -2251,6 +2514,7 @@ void AtenForeachAddcmul_Scalar(at::TensorList self, at::TensorList tensor1,
   TT_KERNEL(
       OpName::kForeachAddcmul_Scalar, _,
       (self, tensor1, tensor2, promoted_value), {
+        TT_THROW_IF_ERROR(ValidateForeachTensorLists(self, tensor1, tensor2));
         // _foreach_mul and _foreach_add supports bool tensors, but
         // _foreach_addcmul doesn't.
         TT_THROW_IF_ERROR(ValidateNotBool(self, /* arg_name= */ "self"));
@@ -2276,6 +2540,8 @@ void AtenForeachAddcmul_ScalarList(at::TensorList self, at::TensorList tensor1,
   TT_KERNEL(
       OpName::kForeachAddcmul_ScalarList, _,
       (self, tensor1, tensor2, promoted_scalars), {
+        TT_THROW_IF_ERROR(ValidateForeachTensorLists(self, tensor1, tensor2));
+        TT_THROW_IF_ERROR(ValidateForeachScalarList(self, scalars));
         // _foreach_mul and _foreach_add supports bool tensors, but
         // _foreach_addcmul doesn't.
         TT_THROW_IF_ERROR(ValidateNotBool(self, /* arg_name= */ "self"));
@@ -2299,11 +2565,13 @@ void AtenForeachAddcmul_Tensor(at::TensorList self, at::TensorList tensor1,
                                const at::Tensor& scalars) {
   TT_KERNEL(
       OpName::kForeachAddcmul_Tensor, _, (self, tensor1, tensor2, scalars), {
+        TT_THROW_IF_ERROR(ValidateForeachTensorLists(self, tensor1, tensor2));
         // _foreach_mul and _foreach_add supports bool tensors, but
         // _foreach_addcmul doesn't.
         TT_THROW_IF_ERROR(ValidateNotBool(self, /* arg_name= */ "self"));
         TT_ASSIGN_OR_THROW(auto out_dtypes, GetOutputDtypes(self));
-        std::vector<at::Tensor> value_list(self.size(), scalars);
+        TT_ASSIGN_OR_THROW(const std::vector<at::Tensor> value_list,
+                           MakeValueTensors(scalars, self));
         TT_THROW_IF_ERROR(ForeachAssignToTensor(
             ForeachAddcmul(self, tensor1, tensor2, value_list, out_dtypes),
             self, out_dtypes));
@@ -2313,6 +2581,7 @@ void AtenForeachAddcmul_Tensor(at::TensorList self, at::TensorList tensor1,
 std::vector<at::Tensor> AtenForeachDivList(at::TensorList self,
                                            at::TensorList other) {
   TT_KERNEL(OpName::kForeachDivList, _, (self, other), {
+    TT_THROW_IF_ERROR(ValidateForeachTensorLists(self, other));
     TT_ASSIGN_OR_THROW(auto out_dtypes,
                        GetOutputDtypes(self, other, /*is_div=*/true));
     return ForeachConvertToTensor(ForeachDiv(self, other, out_dtypes),
@@ -2344,6 +2613,7 @@ std::vector<at::Tensor> AtenForeachDivScalarList(
     at::TensorList self, at::ArrayRef<at::Scalar> scalars) {
   auto promoted_scalars = PromoteScalar(scalars);
   TT_KERNEL(OpName::kForeachDivScalarList, _, (self, promoted_scalars), {
+    TT_THROW_IF_ERROR(ValidateForeachScalarList(self, scalars));
     TT_ASSIGN_OR_THROW(auto out_dtypes,
                        GetOutputDtypes(self, scalars, /*is_div=*/true));
     std::vector<at::Tensor> other;
@@ -2373,6 +2643,7 @@ std::vector<at::Tensor> AtenForeachDivTensor(at::TensorList self,
 
 void AtenForeachDiv_List(at::TensorList self, at::TensorList other) {
   TT_KERNEL(OpName::kForeachDiv_List, _, (self, other), {
+    TT_THROW_IF_ERROR(ValidateForeachTensorLists(self, other));
     // In-place division on integral tensors must fail. The result type
     // promotes to float, which cannot be cast back to the integral inputs.
     TT_THROW_IF_ERROR(ValidateNotIntegral(self, /* arg_name= */ "self"));
@@ -2409,6 +2680,7 @@ void AtenForeachDiv_ScalarList(at::TensorList self,
                                at::ArrayRef<at::Scalar> scalars) {
   auto promoted_scalars = PromoteScalar(scalars);
   TT_KERNEL(OpName::kForeachDiv_ScalarList, _, (self, promoted_scalars), {
+    TT_THROW_IF_ERROR(ValidateForeachScalarList(self, scalars));
     // In-place division on integral tensors must fail. The result type
     // promotes to float, which cannot be cast back to the integral inputs.
     TT_THROW_IF_ERROR(ValidateNotIntegral(self, /* arg_name= */ "self"));
@@ -2445,6 +2717,7 @@ std::vector<at::Tensor> AtenForeachLerpList(at::TensorList self,
                                             at::TensorList other,
                                             at::TensorList weight) {
   TT_KERNEL(OpName::kForeachLerpList, _, (self, other, weight), {
+    TT_THROW_IF_ERROR(ValidateForeachTensorLists(self, other, weight));
     TT_THROW_IF_ERROR(ValidateNotIntegral(self, /* arg_name= */ "self"));
     TT_ASSIGN_OR_THROW(auto out_dtypes, GetOutputDtypes(self));
     return ForeachConvertToTensor(ForeachLerp(self, other, weight, out_dtypes),
@@ -2457,12 +2730,15 @@ std::vector<at::Tensor> AtenForeachLerpScalar(at::TensorList self,
                                               const at::Scalar& weight) {
   auto promoted_weight = PromoteScalar(weight);
   TT_KERNEL(OpName::kForeachLerpScalar, _, (self, other, promoted_weight), {
+    TT_THROW_IF_ERROR(ValidateForeachTensorLists(self, other));
     TT_THROW_IF_ERROR(ValidateNotIntegral(self, /* arg_name= */ "self"));
     TT_ASSIGN_OR_THROW(auto out_dtypes, GetOutputDtypes(self));
     std::vector<at::Tensor> weight_list;
     weight_list.reserve(self.size());
     for (size_t i = 0; i < self.size(); ++i) {
-      TT_ASSIGN_OR_THROW(at::Tensor weight_tensor, promoted_weight.GetTensor());
+      TT_ASSIGN_OR_THROW(
+          at::Tensor weight_tensor,
+          GetForeachLerpWeightTensor(promoted_weight, out_dtypes[i]));
       weight_list.push_back(weight_tensor);
     }
     return ForeachConvertToTensor(
@@ -2476,13 +2752,16 @@ std::vector<at::Tensor> AtenForeachLerpScalarList(
   auto promoted_scalars = PromoteScalar(scalars);
   TT_KERNEL(
       OpName::kForeachLerpScalarList, _, (self, other, promoted_scalars), {
+        TT_THROW_IF_ERROR(ValidateForeachTensorLists(self, other));
+        TT_THROW_IF_ERROR(ValidateForeachScalarList(self, scalars));
         TT_THROW_IF_ERROR(ValidateNotIntegral(self, /* arg_name= */ "self"));
         TT_ASSIGN_OR_THROW(auto out_dtypes, GetOutputDtypes(self));
         std::vector<at::Tensor> weight_list;
         weight_list.reserve(self.size());
         for (size_t i = 0; i < self.size(); ++i) {
-          TT_ASSIGN_OR_THROW(at::Tensor weight_tensor,
-                             promoted_scalars[i].GetTensor());
+          TT_ASSIGN_OR_THROW(
+              at::Tensor weight_tensor,
+              GetForeachLerpWeightTensor(promoted_scalars[i], out_dtypes[i]));
           weight_list.push_back(weight_tensor);
         }
         return ForeachConvertToTensor(
@@ -2493,6 +2772,7 @@ std::vector<at::Tensor> AtenForeachLerpScalarList(
 void AtenForeachLerp_List(at::TensorList self, at::TensorList other,
                           at::TensorList weight) {
   TT_KERNEL(OpName::kForeachLerp_List, _, (self, other, weight), {
+    TT_THROW_IF_ERROR(ValidateForeachTensorLists(self, other, weight));
     TT_THROW_IF_ERROR(ValidateNotIntegral(self, /* arg_name= */ "self"));
     TT_ASSIGN_OR_THROW(auto out_dtypes, GetOutputDtypes(self));
     TT_THROW_IF_ERROR(ForeachAssignToTensor(
@@ -2504,12 +2784,15 @@ void AtenForeachLerp_Scalar(at::TensorList self, at::TensorList other,
                             const at::Scalar& weight) {
   auto promoted_weight = PromoteScalar(weight);
   TT_KERNEL(OpName::kForeachLerp_Scalar, _, (self, other, promoted_weight), {
+    TT_THROW_IF_ERROR(ValidateForeachTensorLists(self, other));
     TT_THROW_IF_ERROR(ValidateNotIntegral(self, /* arg_name= */ "self"));
     TT_ASSIGN_OR_THROW(auto out_dtypes, GetOutputDtypes(self));
     std::vector<at::Tensor> weight_list;
     weight_list.reserve(self.size());
     for (size_t i = 0; i < self.size(); ++i) {
-      TT_ASSIGN_OR_THROW(at::Tensor weight_tensor, promoted_weight.GetTensor());
+      TT_ASSIGN_OR_THROW(
+          at::Tensor weight_tensor,
+          GetForeachLerpWeightTensor(promoted_weight, out_dtypes[i]));
       weight_list.push_back(weight_tensor);
     }
     TT_THROW_IF_ERROR(ForeachAssignToTensor(
@@ -2522,13 +2805,16 @@ void AtenForeachLerp_ScalarList(at::TensorList self, at::TensorList other,
   auto promoted_scalars = PromoteScalar(scalars);
   TT_KERNEL(
       OpName::kForeachLerp_ScalarList, _, (self, other, promoted_scalars), {
+        TT_THROW_IF_ERROR(ValidateForeachTensorLists(self, other));
+        TT_THROW_IF_ERROR(ValidateForeachScalarList(self, scalars));
         TT_THROW_IF_ERROR(ValidateNotIntegral(self, /* arg_name= */ "self"));
         TT_ASSIGN_OR_THROW(auto out_dtypes, GetOutputDtypes(self));
         std::vector<at::Tensor> weight_list;
         weight_list.reserve(self.size());
         for (size_t i = 0; i < self.size(); ++i) {
-          TT_ASSIGN_OR_THROW(at::Tensor weight_tensor,
-                             promoted_scalars[i].GetTensor());
+          TT_ASSIGN_OR_THROW(
+              at::Tensor weight_tensor,
+              GetForeachLerpWeightTensor(promoted_scalars[i], out_dtypes[i]));
           weight_list.push_back(weight_tensor);
         }
         TT_THROW_IF_ERROR(ForeachAssignToTensor(
@@ -2540,6 +2826,7 @@ void AtenForeachLerp_ScalarList(at::TensorList self, at::TensorList other,
 std::vector<at::Tensor> AtenForeachMulList(at::TensorList self,
                                            at::TensorList other) {
   TT_KERNEL(OpName::kForeachMulList, _, (self, other), {
+    TT_THROW_IF_ERROR(ValidateForeachTensorLists(self, other));
     TT_ASSIGN_OR_THROW(auto out_dtypes, GetOutputDtypes(self, other));
     return ForeachConvertToTensor(ForeachMulList(self, other, out_dtypes),
                                   out_dtypes);
@@ -2569,6 +2856,7 @@ std::vector<at::Tensor> AtenForeachMulScalarList(
     at::TensorList self, at::ArrayRef<at::Scalar> scalars) {
   auto promoted_scalars = PromoteScalar(scalars);
   TT_KERNEL(OpName::kForeachMulScalarList, _, (self, promoted_scalars), {
+    TT_THROW_IF_ERROR(ValidateForeachScalarList(self, scalars));
     TT_ASSIGN_OR_THROW(auto out_dtypes, GetOutputDtypes(self, scalars));
     std::vector<at::Tensor> other;
     other.reserve(self.size());
@@ -2596,6 +2884,7 @@ std::vector<at::Tensor> AtenForeachMulTensor(at::TensorList self,
 
 void AtenForeachMul_List(at::TensorList self, at::TensorList other) {
   TT_KERNEL(OpName::kForeachMul_List, _, (self, other), {
+    TT_THROW_IF_ERROR(ValidateForeachTensorLists(self, other));
     TT_ASSIGN_OR_THROW(auto out_dtypes, GetOutputDtypes(self));
     TT_THROW_IF_ERROR(ForeachAssignToTensor(
         ForeachMulList(self, other, out_dtypes), self, out_dtypes));
@@ -2624,6 +2913,7 @@ void AtenForeachMul_ScalarList(at::TensorList self,
                                at::ArrayRef<at::Scalar> scalars) {
   auto promoted_scalars = PromoteScalar(scalars);
   TT_KERNEL(OpName::kForeachMul_ScalarList, _, (self, promoted_scalars), {
+    TT_THROW_IF_ERROR(ValidateForeachScalarList(self, scalars));
     TT_THROW_IF_ERROR(ValidateInplaceScalarType(self, scalars));
     TT_ASSIGN_OR_THROW(auto out_dtypes, GetOutputDtypes(self));
     std::vector<at::Tensor> other;
@@ -2651,77 +2941,51 @@ void AtenForeachMul_Tensor(at::TensorList self, const at::Tensor& other) {
 std::vector<at::Tensor> AtenForeachSubList(at::TensorList self,
                                            at::TensorList other,
                                            const at::Scalar& alpha) {
-  if (self.empty()) {
-    return {};
-  }
-  auto promoted_neg_alpha = PromoteScalar(-alpha).AvoidPromoting(
+  auto promoted_alpha = PromoteScalar(alpha).AvoidPromoting(
       ScalarValue::kOne, ScalarValue::kMinusOne);
   TT_KERNEL(
-      OpName::kForeachSubList, param_keys, (self, other, promoted_neg_alpha), {
+      OpName::kForeachSubList, param_keys, (self, other, promoted_alpha), {
+        TT_THROW_IF_ERROR(ValidateForeachTensorLists(self, other));
         // _foreach_add supports bool, but _foreach_sub does not.
         TT_THROW_IF_ERROR(ValidateNotBool(alpha, /* arg_name= */ "alpha"));
         TT_THROW_IF_ERROR(ValidateNotBool(self, /* arg_name= */ "self"));
         TT_THROW_IF_ERROR(ValidateNotBool(other, /* arg_name= */ "other"));
+        TT_THROW_IF_ERROR(ValidateForeachAddAlpha(self, other, alpha));
         TT_ASSIGN_OR_THROW(auto out_dtypes, GetOutputDtypes(self, other));
 
-        // Check for invalid input types.
-        size_t num_tensors = self.size();
-        for (size_t i = 0; i < num_tensors; ++i) {
-          TT_CHECK_THROW(!(IsIntegral(self[i]) && IsIntegral(other[i]) &&
-                           !IsIntegral(alpha)),
-                         error::kInvalidArgument)
-              << "expected alpha to be integral for integral input tensors, "
-                 "got "
-              << ToString(alpha.type());
-        }
-
         return ForeachConvertToTensor(
-            ForeachAddList(self, other, std::move(promoted_neg_alpha),
-                           out_dtypes, std::move(param_keys)),
+            ForeachAddList(self, other, std::move(promoted_alpha), out_dtypes,
+                           std::move(param_keys), ForeachAddMode::kSub),
             out_dtypes);
       });
 }
 
 void AtenForeachSub_List(at::TensorList self, at::TensorList other,
                          const at::Scalar& alpha) {
-  if (self.empty()) {
-    return;
-  }
-  auto promoted_neg_alpha = PromoteScalar(-alpha).AvoidPromoting(
+  auto promoted_alpha = PromoteScalar(alpha).AvoidPromoting(
       ScalarValue::kOne, ScalarValue::kMinusOne);
   TT_KERNEL(
-      OpName::kForeachSub_List, param_keys, (self, other, promoted_neg_alpha), {
+      OpName::kForeachSub_List, param_keys, (self, other, promoted_alpha), {
+        TT_THROW_IF_ERROR(ValidateForeachTensorLists(self, other));
         // _foreach_add supports bool, but _foreach_sub does not.
         TT_THROW_IF_ERROR(ValidateNotBool(alpha, /* arg_name= */ "alpha"));
         TT_THROW_IF_ERROR(ValidateNotBool(self, /* arg_name= */ "self"));
         TT_THROW_IF_ERROR(ValidateNotBool(other, /* arg_name= */ "other"));
+        TT_THROW_IF_ERROR(ValidateForeachAddAlpha(self, other, alpha));
         TT_ASSIGN_OR_THROW(auto out_dtypes, GetOutputDtypes(self, other));
 
-        // Check for invalid input types.
-        size_t num_tensors = self.size();
-        for (size_t i = 0; i < num_tensors; ++i) {
-          TT_CHECK_THROW(!(IsIntegral(self[i]) && IsIntegral(other[i]) &&
-                           !IsIntegral(alpha)),
-                         error::kInvalidArgument)
-              << "expected alpha to be integral for integral input tensors, "
-                 "got "
-              << ToString(alpha.type());
-        }
-
         TT_THROW_IF_ERROR(ForeachAssignToTensor(
-            ForeachAddList(self, other, std::move(promoted_neg_alpha),
-                           out_dtypes, std::move(param_keys)),
+            ForeachAddList(self, other, std::move(promoted_alpha), out_dtypes,
+                           std::move(param_keys), ForeachAddMode::kSub),
             self, out_dtypes));
       });
 }
 
 std::vector<at::Tensor> AtenForeachSubScalar(at::TensorList self,
                                              const at::Scalar& scalar) {
-  if (self.empty()) {
-    return {};
-  }
   auto promoted_scalar = PromoteScalar(scalar);
   TT_KERNEL(OpName::kForeachSubScalar, _, (self, promoted_scalar), {
+    TT_THROW_IF_ERROR(ValidateForeachNonEmpty(self));
     // _foreach_add supports bool, but _foreach_sub does not.
     TT_THROW_IF_ERROR(ValidateNotBool(scalar, /* arg_name= */ "scalar"));
     TT_THROW_IF_ERROR(ValidateNotBool(self, /* arg_name= */ "self"));
@@ -2729,7 +2993,10 @@ std::vector<at::Tensor> AtenForeachSubScalar(at::TensorList self,
     std::vector<at::Tensor> other;
     other.reserve(self.size());
     for (size_t i = 0; i < self.size(); ++i) {
-      TT_ASSIGN_OR_THROW(at::Tensor scalar_tensor, promoted_scalar.GetTensor());
+      const at::ScalarType scalar_type =
+          InferComputationDtype(ConvertTo<at::ScalarType>(out_dtypes[i]));
+      TT_ASSIGN_OR_THROW(at::Tensor scalar_tensor,
+                         promoted_scalar.GetTensor(scalar_type));
       other.push_back(scalar_tensor);
     }
     return ForeachConvertToTensor(
@@ -2742,19 +3009,22 @@ std::vector<at::Tensor> AtenForeachSubScalar(at::TensorList self,
 }
 
 void AtenForeachSub_Scalar(at::TensorList self, const at::Scalar& scalar) {
-  if (self.empty()) {
-    return;
-  }
   auto promoted_scalar = PromoteScalar(scalar);
   TT_KERNEL(OpName::kForeachSub_Scalar, _, (self, promoted_scalar), {
+    TT_THROW_IF_ERROR(ValidateForeachNonEmpty(self));
     // _foreach_add supports bool, but _foreach_sub does not.
     TT_THROW_IF_ERROR(ValidateNotBool(scalar, /* arg_name= */ "scalar"));
     TT_THROW_IF_ERROR(ValidateNotBool(self, /* arg_name= */ "self"));
+    // TODO(cbasile): Add ValidateInplaceScalarType so incompatible scalar
+    // dtypes (e.g. complex scalar into real tensor) are rejected to match CUDA.
     TT_ASSIGN_OR_THROW(auto out_dtypes, GetOutputDtypes(self, scalar));
     std::vector<at::Tensor> other;
     other.reserve(self.size());
     for (size_t i = 0; i < self.size(); ++i) {
-      TT_ASSIGN_OR_THROW(at::Tensor scalar_tensor, promoted_scalar.GetTensor());
+      const at::ScalarType scalar_type =
+          InferComputationDtype(ConvertTo<at::ScalarType>(out_dtypes[i]));
+      TT_ASSIGN_OR_THROW(at::Tensor scalar_tensor,
+                         promoted_scalar.GetTensor(scalar_type));
       other.push_back(scalar_tensor);
     }
     TT_THROW_IF_ERROR(ForeachAssignToTensor(
@@ -2768,11 +3038,9 @@ void AtenForeachSub_Scalar(at::TensorList self, const at::Scalar& scalar) {
 
 std::vector<at::Tensor> AtenForeachSubScalarList(
     at::TensorList self, at::ArrayRef<at::Scalar> scalars) {
-  if (self.empty()) {
-    return {};
-  }
   auto promoted_scalars = PromoteScalar(scalars);
   TT_KERNEL(OpName::kForeachSubScalarList, _, (self, promoted_scalars), {
+    TT_THROW_IF_ERROR(ValidateForeachScalarList(self, scalars));
     // _foreach_add supports bool, but _foreach_sub does not.
     TT_THROW_IF_ERROR(ValidateNotBool(scalars, /* arg_name= */ "scalars"));
     TT_THROW_IF_ERROR(ValidateNotBool(self, /* arg_name= */ "self"));
@@ -2780,8 +3048,10 @@ std::vector<at::Tensor> AtenForeachSubScalarList(
     std::vector<at::Tensor> other;
     other.reserve(self.size());
     for (size_t i = 0; i < self.size(); ++i) {
+      const at::ScalarType scalar_type =
+          InferComputationDtype(ConvertTo<at::ScalarType>(out_dtypes[i]));
       TT_ASSIGN_OR_THROW(at::Tensor scalar_tensor,
-                         promoted_scalars[i].GetTensor());
+                         promoted_scalars[i].GetTensor(scalar_type));
       other.push_back(scalar_tensor);
     }
     return ForeachConvertToTensor(
@@ -2795,20 +3065,22 @@ std::vector<at::Tensor> AtenForeachSubScalarList(
 
 void AtenForeachSub_ScalarList(at::TensorList self,
                                at::ArrayRef<at::Scalar> scalars) {
-  if (self.empty()) {
-    return;
-  }
   auto promoted_scalars = PromoteScalar(scalars);
   TT_KERNEL(OpName::kForeachSub_ScalarList, _, (self, promoted_scalars), {
+    TT_THROW_IF_ERROR(ValidateForeachScalarList(self, scalars));
     // _foreach_add supports bool, but _foreach_sub does not.
     TT_THROW_IF_ERROR(ValidateNotBool(scalars, /* arg_name= */ "scalars"));
     TT_THROW_IF_ERROR(ValidateNotBool(self, /* arg_name= */ "self"));
+    // TODO(cbasile): Add ValidateInplaceScalarType so incompatible scalar
+    // dtypes (e.g. complex scalar into real tensor) are rejected to match CUDA.
     TT_ASSIGN_OR_THROW(auto out_dtypes, GetOutputDtypes(self, scalars));
     std::vector<at::Tensor> other;
     other.reserve(self.size());
     for (size_t i = 0; i < self.size(); ++i) {
+      const at::ScalarType scalar_type =
+          InferComputationDtype(ConvertTo<at::ScalarType>(out_dtypes[i]));
       TT_ASSIGN_OR_THROW(at::Tensor scalar_tensor,
-                         promoted_scalars[i].GetTensor());
+                         promoted_scalars[i].GetTensor(scalar_type));
       other.push_back(scalar_tensor);
     }
     TT_THROW_IF_ERROR(ForeachAssignToTensor(
@@ -2822,9 +3094,11 @@ void AtenForeachSub_ScalarList(at::TensorList self,
 
 absl::StatusOr<at::Tensor> AtenClampMax(const at::Tensor& self,
                                         const at::Tensor& other) {
-  TT_ASSIGN_OR_RETURN(
-      at::Tensor out,
-      MakeEmptyTensor(self.sizes(), self.scalar_type(), self.device()));
+  TT_ASSIGN_OR_RETURN(const Dimensions out_dims,
+                      InferSize(self.sizes(), other.sizes()));
+  const at::ScalarType out_dtype = at::result_type(self, other);
+  TT_ASSIGN_OR_RETURN(at::Tensor out,
+                      MakeEmptyTensor(out_dims, out_dtype, self.device()));
   AtenClampMaxTensorOut(self, other, out);
   return out;
 }
@@ -2834,7 +3108,11 @@ absl::StatusOr<at::Tensor> AtenClampMax(const at::Tensor& self,
   TT_ASSIGN_OR_RETURN(
       at::Tensor other_tensor,
       other.GetTensor(InferComputationDtype(self.scalar_type())));
-  return AtenClampMax(self, other_tensor);
+  TT_ASSIGN_OR_RETURN(
+      at::Tensor out,
+      MakeEmptyTensor(self.sizes(), self.scalar_type(), self.device()));
+  AtenClampMaxTensorOut(self, other_tensor, out);
+  return out;
 }
 
 std::vector<at::Tensor> AtenForeachClampMaxScalar(at::TensorList self,
@@ -2858,7 +3136,8 @@ std::vector<at::Tensor> AtenForeachClampMaxScalar(at::TensorList self,
 void AtenForeachClampMax_Scalar(at::TensorList self, const at::Scalar& scalar) {
   auto promoted_scalar = PromoteScalar(scalar);
   TT_KERNEL(OpName::kForeachClampMax_Scalar, _, (self, promoted_scalar), {
-    TT_THROW_IF_ERROR(ValidateForeachUnaryNotBool(self));
+    TT_THROW_IF_ERROR(ValidateForeachNonEmpty(self));
+    TT_THROW_IF_ERROR(ValidateForeachClampInplaceScalar(self, scalar));
     for (const auto& tensor : self) {
       TT_ASSIGN_OR_THROW(at::Tensor scalar_tensor,
                          promoted_scalar.GetTensor(
@@ -2872,6 +3151,7 @@ void AtenForeachClampMax_Scalar(at::TensorList self, const at::Scalar& scalar) {
 std::vector<at::Tensor> AtenForeachClampMaxList(at::TensorList self,
                                                 at::TensorList other) {
   TT_KERNEL(OpName::kForeachClampMaxList, _, (self, other), {
+    TT_THROW_IF_ERROR(ValidateForeachTensorLists(self, other));
     std::vector<at::Tensor> result;
     result.reserve(self.size());
     for (size_t i = 0; i < self.size(); ++i) {
@@ -2884,6 +3164,7 @@ std::vector<at::Tensor> AtenForeachClampMaxList(at::TensorList self,
 
 void AtenForeachClampMax_List(at::TensorList self, at::TensorList other) {
   TT_KERNEL(OpName::kForeachClampMax_List, _, (self, other), {
+    TT_THROW_IF_ERROR(ValidateForeachTensorLists(self, other));
     for (size_t i = 0; i < self.size(); ++i) {
       AtenClampMaxTensorOut(self[i], other[i],
                             const_cast<at::Tensor&>(self[i]));
@@ -2895,6 +3176,7 @@ std::vector<at::Tensor> AtenForeachClampMaxScalarList(
     at::TensorList self, at::ArrayRef<at::Scalar> scalars) {
   auto promoted_scalars = PromoteScalar(scalars);
   TT_KERNEL(OpName::kForeachClampMaxScalarList, _, (self, promoted_scalars), {
+    TT_THROW_IF_ERROR(ValidateForeachScalarList(self, scalars));
     std::vector<at::Tensor> result;
     result.reserve(self.size());
     for (size_t i = 0; i < self.size(); ++i) {
@@ -2913,7 +3195,8 @@ void AtenForeachClampMax_ScalarList(at::TensorList self,
                                     at::ArrayRef<at::Scalar> scalars) {
   auto promoted_scalars = PromoteScalar(scalars);
   TT_KERNEL(OpName::kForeachClampMax_ScalarList, _, (self, promoted_scalars), {
-    TT_THROW_IF_ERROR(ValidateForeachUnaryNotBool(self));
+    TT_THROW_IF_ERROR(ValidateForeachScalarList(self, scalars));
+    TT_THROW_IF_ERROR(ValidateForeachClampInplaceScalar(self, scalars));
     for (size_t i = 0; i < self.size(); ++i) {
       TT_ASSIGN_OR_THROW(at::Tensor scalar_tensor,
                          promoted_scalars[i].GetTensor(
@@ -2926,9 +3209,11 @@ void AtenForeachClampMax_ScalarList(at::TensorList self,
 
 absl::StatusOr<at::Tensor> AtenClampMin(const at::Tensor& self,
                                         const at::Tensor& other) {
-  TT_ASSIGN_OR_RETURN(
-      at::Tensor out,
-      MakeEmptyTensor(self.sizes(), self.scalar_type(), self.device()));
+  TT_ASSIGN_OR_RETURN(const Dimensions out_dims,
+                      InferSize(self.sizes(), other.sizes()));
+  const at::ScalarType out_dtype = at::result_type(self, other);
+  TT_ASSIGN_OR_RETURN(at::Tensor out,
+                      MakeEmptyTensor(out_dims, out_dtype, self.device()));
   AtenClampMinTensorOut(self, other, out);
   return out;
 }
@@ -2938,7 +3223,11 @@ absl::StatusOr<at::Tensor> AtenClampMin(const at::Tensor& self,
   TT_ASSIGN_OR_RETURN(
       at::Tensor other_tensor,
       other.GetTensor(InferComputationDtype(self.scalar_type())));
-  return AtenClampMin(self, other_tensor);
+  TT_ASSIGN_OR_RETURN(
+      at::Tensor out,
+      MakeEmptyTensor(self.sizes(), self.scalar_type(), self.device()));
+  AtenClampMinTensorOut(self, other_tensor, out);
+  return out;
 }
 
 std::vector<at::Tensor> AtenForeachClampMinScalar(at::TensorList self,
@@ -2962,7 +3251,8 @@ std::vector<at::Tensor> AtenForeachClampMinScalar(at::TensorList self,
 void AtenForeachClampMin_Scalar(at::TensorList self, const at::Scalar& scalar) {
   auto promoted_scalar = PromoteScalar(scalar);
   TT_KERNEL(OpName::kForeachClampMin_Scalar, _, (self, promoted_scalar), {
-    TT_THROW_IF_ERROR(ValidateForeachUnaryNotBool(self));
+    TT_THROW_IF_ERROR(ValidateForeachNonEmpty(self));
+    TT_THROW_IF_ERROR(ValidateForeachClampInplaceScalar(self, scalar));
     for (const auto& tensor : self) {
       TT_ASSIGN_OR_THROW(at::Tensor scalar_tensor,
                          promoted_scalar.GetTensor(
@@ -2976,6 +3266,7 @@ void AtenForeachClampMin_Scalar(at::TensorList self, const at::Scalar& scalar) {
 std::vector<at::Tensor> AtenForeachClampMinList(at::TensorList self,
                                                 at::TensorList other) {
   TT_KERNEL(OpName::kForeachClampMinList, _, (self, other), {
+    TT_THROW_IF_ERROR(ValidateForeachTensorLists(self, other));
     std::vector<at::Tensor> result;
     result.reserve(self.size());
     for (size_t i = 0; i < self.size(); ++i) {
@@ -2988,6 +3279,7 @@ std::vector<at::Tensor> AtenForeachClampMinList(at::TensorList self,
 
 void AtenForeachClampMin_List(at::TensorList self, at::TensorList other) {
   TT_KERNEL(OpName::kForeachClampMin_List, _, (self, other), {
+    TT_THROW_IF_ERROR(ValidateForeachTensorLists(self, other));
     for (size_t i = 0; i < self.size(); ++i) {
       AtenClampMinTensorOut(self[i], other[i],
                             const_cast<at::Tensor&>(self[i]));
@@ -2999,6 +3291,7 @@ std::vector<at::Tensor> AtenForeachClampMinScalarList(
     at::TensorList self, at::ArrayRef<at::Scalar> scalars) {
   auto promoted_scalars = PromoteScalar(scalars);
   TT_KERNEL(OpName::kForeachClampMinScalarList, _, (self, promoted_scalars), {
+    TT_THROW_IF_ERROR(ValidateForeachScalarList(self, scalars));
     std::vector<at::Tensor> result;
     result.reserve(self.size());
     for (size_t i = 0; i < self.size(); ++i) {
@@ -3017,7 +3310,8 @@ void AtenForeachClampMin_ScalarList(at::TensorList self,
                                     at::ArrayRef<at::Scalar> scalars) {
   auto promoted_scalars = PromoteScalar(scalars);
   TT_KERNEL(OpName::kForeachClampMin_ScalarList, _, (self, promoted_scalars), {
-    TT_THROW_IF_ERROR(ValidateForeachUnaryNotBool(self));
+    TT_THROW_IF_ERROR(ValidateForeachScalarList(self, scalars));
+    TT_THROW_IF_ERROR(ValidateForeachClampInplaceScalar(self, scalars));
     for (size_t i = 0; i < self.size(); ++i) {
       TT_ASSIGN_OR_THROW(at::Tensor scalar_tensor,
                          promoted_scalars[i].GetTensor(
@@ -3085,7 +3379,8 @@ auto MakeConcatSourcesOpBuilder(mlir::ElementType out_dtype, bool skip_first) {
       }
       TT_ASSIGN_OR_RETURN(
           mlir::MlirOp piece,
-          CastIfNeeded(mlir::stablehlo::Reshape(inputs[i], {numel}), out_dtype));
+          CastIfNeeded(mlir::stablehlo::Reshape(inputs[i], {numel}),
+                       out_dtype));
       pieces.push_back(piece);
     }
     return mlir::stablehlo::Concatenate(builder, pieces, 0);
@@ -3099,7 +3394,9 @@ void AtenForeachCopy_(at::TensorList self, at::TensorList src,
   TT_KERNEL(
       OpName::kForeachCopy_, param_keys,
       (self, src, IgnoreInCacheKey(non_blocking, "Delegates to AtenCopy_")), {
-        if (std::optional<at::Tensor> range = TiledDestinationRange(self, src)) {
+        TT_THROW_IF_ERROR(ValidateForeachTensorLists(self, src));
+        if (std::optional<at::Tensor> range =
+                TiledDestinationRange(self, src)) {
           // One program writes every source into the range.
           TT_ASSIGN_OR_THROW(
               const mlir::ElementType out_dtype,
@@ -3240,9 +3537,11 @@ std::vector<at::Tensor> AtenForeachMax(at::TensorList self) {
 
 absl::StatusOr<at::Tensor> AtenMaximum(const at::Tensor& self,
                                        const at::Tensor& other) {
-  TT_ASSIGN_OR_RETURN(
-      at::Tensor out,
-      MakeEmptyTensor(self.sizes(), self.scalar_type(), self.device()));
+  TT_ASSIGN_OR_RETURN(const Dimensions out_dims,
+                      InferSize(self.sizes(), other.sizes()));
+  const at::ScalarType out_dtype = at::result_type(self, other);
+  TT_ASSIGN_OR_RETURN(at::Tensor out,
+                      MakeEmptyTensor(out_dims, out_dtype, self.device()));
   AtenMaximumOut(self, other, out);
   return out;
 }
@@ -3270,9 +3569,12 @@ std::vector<at::Tensor> AtenForeachMaximumScalar(at::TensorList self,
 void AtenForeachMaximum_Scalar(at::TensorList self, const at::Scalar& scalar) {
   auto promoted_scalar = PromoteScalar(scalar);
   TT_KERNEL(OpName::kForeachMaximum_Scalar, _, (self, promoted_scalar), {
-    TT_THROW_IF_ERROR(ValidateForeachUnaryNotBool(self));
-    TT_ASSIGN_OR_THROW(auto scalar_tensor, promoted_scalar.GetTensor());
+    TT_THROW_IF_ERROR(ValidateForeachNonEmpty(self));
+    TT_THROW_IF_ERROR(ValidateForeachClampInplaceScalar(self, scalar));
     for (const auto& tensor : self) {
+      TT_ASSIGN_OR_THROW(at::Tensor scalar_tensor,
+                         promoted_scalar.GetTensor(
+                             InferComputationDtype(tensor.scalar_type())));
       AtenMaximumOut(tensor, scalar_tensor, const_cast<at::Tensor&>(tensor));
     }
   });
@@ -3281,6 +3583,7 @@ void AtenForeachMaximum_Scalar(at::TensorList self, const at::Scalar& scalar) {
 std::vector<at::Tensor> AtenForeachMaximumList(at::TensorList self,
                                                at::TensorList other) {
   TT_KERNEL(OpName::kForeachMaximumList, _, (self, other), {
+    TT_THROW_IF_ERROR(ValidateForeachTensorLists(self, other));
     std::vector<at::Tensor> result;
     result.reserve(self.size());
     for (size_t i = 0; i < self.size(); ++i) {
@@ -3293,6 +3596,7 @@ std::vector<at::Tensor> AtenForeachMaximumList(at::TensorList self,
 
 void AtenForeachMaximum_List(at::TensorList self, at::TensorList other) {
   TT_KERNEL(OpName::kForeachMaximum_List, _, (self, other), {
+    TT_THROW_IF_ERROR(ValidateForeachTensorLists(self, other));
     for (size_t i = 0; i < self.size(); ++i) {
       AtenMaximumOut(self[i], other[i], const_cast<at::Tensor&>(self[i]));
     }
@@ -3303,6 +3607,7 @@ std::vector<at::Tensor> AtenForeachMaximumScalarList(
     at::TensorList self, at::ArrayRef<at::Scalar> scalars) {
   auto promoted_scalars = PromoteScalar(scalars);
   TT_KERNEL(OpName::kForeachMaximumScalarList, _, (self, promoted_scalars), {
+    TT_THROW_IF_ERROR(ValidateForeachScalarList(self, scalars));
     std::vector<at::Tensor> result;
     result.reserve(self.size());
     for (size_t i = 0; i < self.size(); ++i) {
@@ -3323,9 +3628,12 @@ void AtenForeachMaximum_ScalarList(at::TensorList self,
                                    at::ArrayRef<at::Scalar> scalars) {
   auto promoted_scalars = PromoteScalar(scalars);
   TT_KERNEL(OpName::kForeachMaximum_ScalarList, _, (self, promoted_scalars), {
-    TT_THROW_IF_ERROR(ValidateForeachUnaryNotBool(self));
+    TT_THROW_IF_ERROR(ValidateForeachScalarList(self, scalars));
+    TT_THROW_IF_ERROR(ValidateForeachClampInplaceScalar(self, scalars));
     for (size_t i = 0; i < self.size(); ++i) {
-      TT_ASSIGN_OR_THROW(auto scalar_tensor, promoted_scalars[i].GetTensor());
+      TT_ASSIGN_OR_THROW(at::Tensor scalar_tensor,
+                         promoted_scalars[i].GetTensor(
+                             InferComputationDtype(self[i].scalar_type())));
       AtenMaximumOut(self[i], scalar_tensor, const_cast<at::Tensor&>(self[i]));
     }
   });
@@ -3333,9 +3641,11 @@ void AtenForeachMaximum_ScalarList(at::TensorList self,
 
 absl::StatusOr<at::Tensor> AtenMinimum(const at::Tensor& self,
                                        const at::Tensor& other) {
-  TT_ASSIGN_OR_RETURN(
-      at::Tensor out,
-      MakeEmptyTensor(self.sizes(), self.scalar_type(), self.device()));
+  TT_ASSIGN_OR_RETURN(const Dimensions out_dims,
+                      InferSize(self.sizes(), other.sizes()));
+  const at::ScalarType out_dtype = at::result_type(self, other);
+  TT_ASSIGN_OR_RETURN(at::Tensor out,
+                      MakeEmptyTensor(out_dims, out_dtype, self.device()));
   AtenMinimumOut(self, other, out);
   return out;
 }
@@ -3363,9 +3673,12 @@ std::vector<at::Tensor> AtenForeachMinimumScalar(at::TensorList self,
 void AtenForeachMinimum_Scalar(at::TensorList self, const at::Scalar& scalar) {
   auto promoted_scalar = PromoteScalar(scalar);
   TT_KERNEL(OpName::kForeachMinimum_Scalar, _, (self, promoted_scalar), {
-    TT_THROW_IF_ERROR(ValidateForeachUnaryNotBool(self));
-    TT_ASSIGN_OR_THROW(auto scalar_tensor, promoted_scalar.GetTensor());
+    TT_THROW_IF_ERROR(ValidateForeachNonEmpty(self));
+    TT_THROW_IF_ERROR(ValidateForeachClampInplaceScalar(self, scalar));
     for (const auto& tensor : self) {
+      TT_ASSIGN_OR_THROW(at::Tensor scalar_tensor,
+                         promoted_scalar.GetTensor(
+                             InferComputationDtype(tensor.scalar_type())));
       AtenMinimumOut(tensor, scalar_tensor, const_cast<at::Tensor&>(tensor));
     }
   });
@@ -3374,6 +3687,7 @@ void AtenForeachMinimum_Scalar(at::TensorList self, const at::Scalar& scalar) {
 std::vector<at::Tensor> AtenForeachMinimumList(at::TensorList self,
                                                at::TensorList other) {
   TT_KERNEL(OpName::kForeachMinimumList, _, (self, other), {
+    TT_THROW_IF_ERROR(ValidateForeachTensorLists(self, other));
     std::vector<at::Tensor> result;
     result.reserve(self.size());
     for (size_t i = 0; i < self.size(); ++i) {
@@ -3386,6 +3700,7 @@ std::vector<at::Tensor> AtenForeachMinimumList(at::TensorList self,
 
 void AtenForeachMinimum_List(at::TensorList self, at::TensorList other) {
   TT_KERNEL(OpName::kForeachMinimum_List, _, (self, other), {
+    TT_THROW_IF_ERROR(ValidateForeachTensorLists(self, other));
     for (size_t i = 0; i < self.size(); ++i) {
       AtenMinimumOut(self[i], other[i], const_cast<at::Tensor&>(self[i]));
     }
@@ -3396,6 +3711,7 @@ std::vector<at::Tensor> AtenForeachMinimumScalarList(
     at::TensorList self, at::ArrayRef<at::Scalar> scalars) {
   auto promoted_scalars = PromoteScalar(scalars);
   TT_KERNEL(OpName::kForeachMinimumScalarList, _, (self, promoted_scalars), {
+    TT_THROW_IF_ERROR(ValidateForeachScalarList(self, scalars));
     std::vector<at::Tensor> result;
     result.reserve(self.size());
     for (size_t i = 0; i < self.size(); ++i) {
@@ -3416,9 +3732,12 @@ void AtenForeachMinimum_ScalarList(at::TensorList self,
                                    at::ArrayRef<at::Scalar> scalars) {
   auto promoted_scalars = PromoteScalar(scalars);
   TT_KERNEL(OpName::kForeachMinimum_ScalarList, _, (self, promoted_scalars), {
-    TT_THROW_IF_ERROR(ValidateForeachUnaryNotBool(self));
+    TT_THROW_IF_ERROR(ValidateForeachScalarList(self, scalars));
+    TT_THROW_IF_ERROR(ValidateForeachClampInplaceScalar(self, scalars));
     for (size_t i = 0; i < self.size(); ++i) {
-      TT_ASSIGN_OR_THROW(auto scalar_tensor, promoted_scalars[i].GetTensor());
+      TT_ASSIGN_OR_THROW(at::Tensor scalar_tensor,
+                         promoted_scalars[i].GetTensor(
+                             InferComputationDtype(self[i].scalar_type())));
       AtenMinimumOut(self[i], scalar_tensor, const_cast<at::Tensor&>(self[i]));
     }
   });
@@ -3453,32 +3772,6 @@ absl::StatusOr<at::Tensor> AtenPow(const at::Scalar& self,
 }
 
 namespace {
-
-absl::Status ValidateForeachNonEmpty(at::TensorList tensors) {
-  TT_RET_CHECK(!tensors.empty(), error::kInvalidArgument)
-      << "expected tensor list to have at least one tensor, got an empty list";
-  return absl::OkStatus();
-}
-
-absl::Status ValidateForeachTensorLists(at::TensorList self,
-                                        at::TensorList other) {
-  TT_RETURN_IF_ERROR(ValidateForeachNonEmpty(self));
-  TT_RETURN_IF_ERROR(ValidateForeachNonEmpty(other));
-  TT_RET_CHECK(self.size() == other.size(), error::kInvalidArgument)
-      << "expected tensor lists to have the same number of tensors, got "
-      << self.size() << " and " << other.size();
-  return absl::OkStatus();
-}
-
-absl::Status ValidateForeachScalarList(at::TensorList self,
-                                       at::ArrayRef<at::Scalar> scalars) {
-  TT_RETURN_IF_ERROR(ValidateForeachNonEmpty(self));
-  TT_RET_CHECK(self.size() == scalars.size(), error::kInvalidArgument)
-      << "expected tensor list to have the same number of elements as scalar "
-         "list, got "
-      << self.size() << " and " << scalars.size();
-  return absl::OkStatus();
-}
 
 absl::Status ValidateForeachPowScalarExponent(const at::Tensor& self,
                                               const at::Scalar& exponent) {

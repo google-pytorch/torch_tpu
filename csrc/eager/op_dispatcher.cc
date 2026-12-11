@@ -30,6 +30,7 @@
 #include "absl/algorithm/container.h"
 #include "absl/base/no_destructor.h"
 #include "absl/container/flat_hash_map.h"
+#include "absl/container/inlined_vector.h"
 #include "absl/log/absl_check.h"
 #include "absl/log/log.h"
 #include "absl/status/status.h"
@@ -37,6 +38,7 @@
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
+#include "c10/core/impl/COW.h"
 #include "c10/util/Optional.h"
 #include "csrc/common/aten_utils.h"
 #include "csrc/common/cache_key.h"
@@ -51,6 +53,8 @@
 #include "csrc/eager/device_buffer.h"
 #include "csrc/eager/eager_mode.h"
 #include "csrc/eager/events_queue.h"
+#include "csrc/eager/graph_capture_state.h"
+#include "csrc/eager/storage_slot.h"
 #include "csrc/eager/tensor_to_buffer.h"
 #include "csrc/ops/macros/kernel.h"
 #include "csrc/ops/op_builder_utils.h"
@@ -68,7 +72,8 @@ namespace torch_tpu {
 
 namespace {
 
-// The maximum number of scalar device buffers MakeBuffer caches per thread.
+// Number of scalar device buffer misses after which MakeBuffer's per-thread
+// cache turns over a generation; see the cache in MakeBuffer.
 constexpr size_t kMaxCachedScalarBuffers = 1024;
 
 // Internal helper for MakeTensor that returns the
@@ -76,11 +81,7 @@ constexpr size_t kMaxCachedScalarBuffers = 1024;
 absl::StatusOr<DeviceBufferRef> MakeBuffer(
     const at::Scalar& scalar,
     c10::optional<at::ScalarType> scalar_type_opt = std::nullopt) {
-  at::ScalarType scalar_type = scalar_type_opt.value_or(scalar.type());
-  if (scalar_type == at::ScalarType::ComplexDouble) {
-    // TPU does not support complex128. Use complex64 instead.
-    scalar_type = at::ScalarType::ComplexFloat;
-  }
+  const at::ScalarType scalar_type = scalar_type_opt.value_or(scalar.type());
 
   // In compiled mode, variable scalar parameters are identified as FX graph
   // inputs. All non-variable scalars are therefore constants and can be
@@ -88,8 +89,12 @@ absl::StatusOr<DeviceBufferRef> MakeBuffer(
   // In eager modes (DeferNever, DeferAndFuse, or DeferAll) scalars are treated
   // as arguments to increase code reuse, as the benefit of constant folding
   // is not justified at the risk of over-specialization and recompilation.
+  // The scalars of a captured graph are constants too: the graph is compiled
+  // once, and a scalar argument would need a host-to-device copy during
+  // capture.
   const bool constant_mode =
-      GetEagerMode() == EagerMode::kInternalCompileFxGraph;
+      GetEagerMode() == EagerMode::kInternalCompileFxGraph ||
+      IsGraphCaptureActive();
 
   if (!constant_mode) {
     // Variable execution mode: materialize the scalar to a DeviceBufferRef.
@@ -107,11 +112,41 @@ absl::StatusOr<DeviceBufferRef> MakeBuffer(
     // that we may miss some opportunities to reuse scalars across threads,
     // but it might be a net win overall given that scalar buffers are cheap
     // to create.
+    //
+    // RATIONALE FOR TWO GENERATIONS:
+    // A single-generation cache with a hard limit (e.g., 1024 entries) causes a
+    // performance cliff: when the working set exceeds the limit, every miss
+    // triggers a full cache clear. During that clear, scalars used before and
+    // after the boundary end up on the graph input AND in the cache, breaking
+    // deduplication and forcing recompilation (#6037). Two generations solve
+    // this: scalars always survive at least 1024 misses after their last use,
+    // so a working set up to 2048 distinct values avoids the cliff, stale
+    // values are still freed (after two generations), and the common hit path
+    // is a single lookup in the fresh map.
+    //
+    // IMPLEMENTATION: A new scalar is `fresh`; once `fresh` has received
+    // kMaxCachedScalarBuffers misses, its entries become `stale` and the
+    // previous `stale` entries are dropped. A hit in `stale` moves the scalar
+    // back to `fresh`. The two maps together hold at most
+    // 2*kMaxCachedScalarBuffers entries. Pending ops hold their own references
+    // to the buffers they use, so dropping a generation cannot free a buffer in
+    // flight.
     static thread_local  // CPP_THREAD_LOCAL_OK=unrelated to Python threads.
         absl::flat_hash_map<HashableScalar, DeviceBufferRef>
-            scalar_map;
-    if (auto it = scalar_map.find(hashable_scalar); it != scalar_map.end()) {
+            fresh_scalars;
+    static thread_local  // CPP_THREAD_LOCAL_OK=unrelated to Python threads.
+        absl::flat_hash_map<HashableScalar, DeviceBufferRef>
+            stale_scalars;
+    if (auto it = fresh_scalars.find(hashable_scalar);
+        it != fresh_scalars.end()) {
       return it->second;
+    }
+    if (auto it = stale_scalars.find(hashable_scalar);
+        it != stale_scalars.end()) {
+      DeviceBufferRef buf_ref = std::move(it->second);
+      stale_scalars.erase(it);
+      fresh_scalars.insert({hashable_scalar, buf_ref});
+      return buf_ref;
     }
 
     // New scalar, create a DeviceBufferRef for it.
@@ -141,13 +176,14 @@ absl::StatusOr<DeviceBufferRef> MakeBuffer(
     TT_ASSIGN_OR_RETURN(DeviceBufferRef buf_ref,
                         ScheduleHostToDeviceTransfer(std::move(transfer)));
     // Every cached scalar keeps its device buffer alive, so a stream of
-    // distinct values (e.g. a learning rate schedule) would grow device memory
-    // without bound. Start over when the cache is full; pending ops hold their
-    // own references to the buffers they use.
-    if (scalar_map.size() >= kMaxCachedScalarBuffers) {
-      scalar_map.clear();
+    // distinct values would grow device memory without bound. When the fresh
+    // generation is full, it becomes the stale one and the stale one is
+    // dropped.
+    if (fresh_scalars.size() >= kMaxCachedScalarBuffers) {
+      stale_scalars = std::move(fresh_scalars);
+      fresh_scalars.clear();
     }
-    scalar_map.insert({hashable_scalar, buf_ref});
+    fresh_scalars.insert({hashable_scalar, buf_ref});
     return buf_ref;
   }
 
@@ -161,8 +197,11 @@ absl::StatusOr<DeviceBufferRef> MakeBuffer(
 
   TT_ASSIGN_OR_RETURN(auto op_param_cache_keys,
                       TT_MAKE_OP_PARAM_CACHE_KEYS(scalar));
+  // Cast the scalar like the tensor cast of the variable mode above does, so
+  // that out-of-range values overflow or wrap instead of failing the checked
+  // conversion in MakeConstant.
   auto op_builder =
-      [scalar, scalar_element_type](
+      [scalar = CastScalarToDtype(scalar, scalar_type), scalar_element_type](
           mlir::MlirBuilder& builder) -> absl::StatusOr<mlir::MlirOp> {
     return MakeConstant(builder, scalar, scalar_element_type);
   };
@@ -308,7 +347,11 @@ BaseDonation GetBaseDonation(const at::Tensor& out, mlir::ElementType out_dtype,
   if (out.device().type() != GetPrivateUse1DeviceType()) {
     return BaseDonation::kToOp;
   }
-  const absl::StatusOr<DeviceBufferRef> base_buf = GetBaseBuffer(out);
+  if (!out.has_storage() ||
+      !internal::IsOwningTpuDataPtr(out.storage().data_ptr())) {
+    return BaseDonation::kNone;
+  }
+  const absl::StatusOr<DeviceBufferRef> base_buf = PeekBaseBuffer(out);
   if (!base_buf.ok() || !IsBaseWritableInPlace(*base_buf, out_dtype)) {
     return BaseDonation::kNone;
   }
@@ -415,6 +458,23 @@ std::string EncodeParamCacheKey(const std::optional<PromotedScalar>& value) {
   return value.has_value() ? "s" : "";
 }
 
+void FilterCowDonatedIndices(const absl::Span<const at::Tensor> inputs,
+                             Indices& donated_indices) {
+  absl::erase_if(donated_indices, [inputs](const int64_t idx) {
+    if (idx < 0 || static_cast<size_t>(idx) >= inputs.size()) {
+      return false;
+    }
+    const at::Tensor& input = inputs[idx];
+    if (!input.defined() || !input.has_storage()) {
+      return false;
+    }
+    if (input.device().type() == GetPrivateUse1DeviceType()) {
+      return !internal::IsOwningTpuDataPtr(input.storage().data_ptr());
+    }
+    return c10::impl::cow::is_cow_data_ptr(input.storage().data_ptr());
+  });
+}
+
 // Automatically detects and configures buffer donations from `inputs` into
 // multiple `outputs` in eager mode.
 //
@@ -458,8 +518,11 @@ bool AutoDonateInPlaceBuffers(
     absl::Span<const absl::Span<const int64_t>> out_dims_list,
     absl::Span<const at::Tensor> inputs, OpSplitMode split_mode,
     Indices& donated_indices, std::vector<uint8_t>& output_donated) {
+  // A captured graph must not donate the buffers of tensors that existed
+  // before capture (see internal::CreateDeferredDeviceBufferList).
   if (!donated_indices.empty() || !IsInplaceBufferDonationEnabled() ||
-      !SupportsInplaceBufferDonation(GetEagerMode())) {
+      !SupportsInplaceBufferDonation(GetEagerMode()) ||
+      IsGraphCaptureActive()) {
     return false;
   }
 
@@ -511,6 +574,7 @@ bool CanDonateBaseToWriteBack(const at::Tensor& out,
                               mlir::ElementType out_dtype) {
   return out.defined() && IsInplaceBufferDonationEnabled() &&
          SupportsInplaceBufferDonation(GetEagerMode()) &&
+         !IsGraphCaptureActive() &&
          GetBaseDonation(out, out_dtype, out.sizes()) ==
              BaseDonation::kToOpOrWriteBack;
 }

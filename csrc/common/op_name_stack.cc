@@ -55,6 +55,9 @@ void OpNameStack::Push(OpName op_name) {
           OpName::kBinCount,
           OpName::kCatOut,
           OpName::kComplexOut,
+          // Delegates only in its no-op and zero-size fast paths, which return
+          // `self.clone()`, `at::empty()`, or `at::full()`.
+          OpName::kConstantPadNd,
           OpName::kCtcLoss,
           OpName::kCtcLossBackward,
           OpName::kCtcLossBackwardTensor,
@@ -71,7 +74,6 @@ void OpNameStack::Push(OpName op_name) {
           OpName::kDistributedScatter,
           OpName::kDropout,
           OpName::kEmbeddingBagForwardOnly,
-          OpName::kEmbeddingRenorm_,
           OpName::kEmptyStrided,
           OpName::kExponential_,
           OpName::kEyeMOut,

@@ -68,8 +68,8 @@ absl::StatusOr<mlir::MlirOp> BuildEmbeddingGather(mlir::MlirBuilder& builder,
       &builder.getContext(), offset_dims, /*collapsed_slice_dims=*/{0},
       /*operand_batching_dims=*/{}, /*start_index_batching_dims=*/{},
       /*start_index_map=*/{0}, /*index_vector_dim=*/indices_rank);
-  Dimensions slice_sizes = CopyIntVector(weight_type.getShape());
-  slice_sizes[0] = 1;
+  Dimensions slice_sizes = GetStaticShape(weight);
+  slice_sizes[0] = slice_sizes[0] == 0 ? 0 : 1;
   return mlir::stablehlo::Gather(weight, indices, dimension_numbers,
                                  slice_sizes);
 }
@@ -80,23 +80,50 @@ enum class HasWindow {
   kYes,
 };
 
-mlir::MlirOp BuildSimpleScatter(mlir::MlirBuilder& builder,
-                                mlir::MlirOp operand, mlir::MlirOp indices,
-                                mlir::MlirOp updates, HasWindow has_window) {
+enum class ScatterCombiner {
+  kAdd,
+  kReplace,
+};
+
+mlir::MlirOp BuildSimpleScatter(
+    mlir::MlirBuilder& builder, mlir::MlirOp operand, mlir::MlirOp indices,
+    mlir::MlirOp updates, const HasWindow has_window,
+    const ScatterCombiner combiner = ScatterCombiner::kAdd) {
+  const mlir::Type elem_type = GetTensorTypeOrDie(updates).getElementType();
+  if (const auto complex_type = llvm::dyn_cast<mlir::ComplexType>(elem_type);
+      complex_type && complex_type.getElementType().isF64()) {
+    // libtpu < 0.0.52 aborts in XPrecisionRewriter::HandleScatter on 128-bit
+    // complex<f64> scatter output shapes; scatter real and imaginary f64
+    // components separately instead.
+    mlir::MlirOp real_scattered = BuildSimpleScatter(
+        builder, mlir::stablehlo::Real(operand), indices,
+        mlir::stablehlo::Real(updates), has_window, combiner);
+    mlir::MlirOp imag_scattered = BuildSimpleScatter(
+        builder, mlir::stablehlo::Imag(operand), indices,
+        mlir::stablehlo::Imag(updates), has_window, combiner);
+    return mlir::stablehlo::Complex(real_scattered, imag_scattered);
+  }
   llvm::SmallVector<int64_t, 1> update_window_dims;
   if (has_window == HasWindow::kYes) {
     for (int64_t i = 1; i < GetTensorTypeOrDie(operand).getRank(); ++i) {
       update_window_dims.push_back(i);
     }
   }
-  auto scatter_dims = mlir::stablehlo::ScatterDimensionNumbersAttr::get(
+  const auto scatter_dims = mlir::stablehlo::ScatterDimensionNumbersAttr::get(
       &builder.getContext(), update_window_dims, /*inserted_window_dims=*/{0},
       /*input_batching_dims=*/{}, /*scatter_indices_batching_dims=*/{},
       /*scatter_dims_to_operand_dims=*/{0}, /*index_vector_dim=*/1);
-  auto body = [elem_type = GetTensorTypeOrDie(updates).getElementType()](
-                  mlir::RegionBuilder& rb) {
-    mlir::stablehlo::buildReduceBody<mlir::stablehlo::AddOp>(
-        elem_type, rb.getRegion(), rb.getOpBuilder());
+  auto body = [elem_type, combiner](mlir::RegionBuilder& rb) {
+    if (combiner == ScatterCombiner::kAdd) {
+      mlir::stablehlo::buildReduceBody<mlir::stablehlo::AddOp>(
+          elem_type, rb.getRegion(), rb.getOpBuilder());
+    } else {
+      const mlir::RankedTensorType block_type =
+          mlir::RankedTensorType::get({}, elem_type);
+      mlir::Argument(rb, block_type);
+      mlir::MlirOp update_value = mlir::Argument(rb, block_type);
+      mlir::stablehlo::Return(rb, {update_value});
+    }
   };
   return mlir::stablehlo::Scatter({operand}, indices, {updates}, body,
                                   scatter_dims)[0];
@@ -285,7 +312,8 @@ absl::StatusOr<mlir::MlirOp> BuildRenormRow(mlir::MlirBuilder& builder,
 
   mlir::MlirOp mult_bcst = safe_multiplier;
   if (llvm::isa<mlir::ComplexType>(elem_type)) {
-    mult_bcst = mlir::stablehlo::ConvertElementType(safe_multiplier, elem_type);
+    TT_ASSIGN_OR_RETURN(
+        mult_bcst, ComplexSafeConvertElementType(safe_multiplier, elem_dtype));
   }
 
   TT_ASSIGN_OR_RETURN(mult_bcst, BroadcastIfNeeded(mult_bcst, acc_row));
@@ -403,8 +431,31 @@ absl::StatusOr<mlir::MlirOp> BuildMeanBagBackward(mlir::MlirBuilder& builder,
 
 absl::StatusOr<mlir::MlirOp> BuildMaxBagBackward(
     mlir::MlirBuilder& builder, mlir::MlirOp acc_grad, mlir::MlirOp max_indices,
+    mlir::MlirOp bag_size, std::optional<mlir::MlirOp> batch_runtime_size,
     int64_t num_indices, int64_t emb_dim, mlir::MlirOp zeros_float,
     mlir::Type acc_elem_type, mlir::Type i64_type) {
+  if (GetTensorTypeOrDie(bag_size).getDimSize(0) > 0) {
+    mlir::MlirOp zero_bag_size = MakeScalarConstant(
+        builder, 0, GetTensorTypeOrDie(bag_size).getElementType());
+    TT_ASSIGN_OR_RETURN(mlir::MlirOp zero_bag_size_bcst,
+                        BroadcastIfNeeded(zero_bag_size, bag_size));
+    mlir::MlirOp bag_is_empty = mlir::stablehlo::Compare(
+        bag_size, zero_bag_size_bcst, mlir::stablehlo::ComparisonDirection::EQ);
+    TT_ASSIGN_OR_RETURN(mlir::MlirOp bie_u, Unsqueeze(bag_is_empty, 1));
+    TT_ASSIGN_OR_RETURN(mlir::MlirOp bie_b, BroadcastIfNeeded(bie_u, acc_grad));
+    TT_ASSIGN_OR_RETURN(mlir::MlirOp zeros_bcst,
+                        BroadcastIfNeeded(zeros_float, acc_grad));
+    acc_grad = mlir::stablehlo::Select(bie_b, zeros_bcst, acc_grad);
+  }
+  if (batch_runtime_size.has_value() &&
+      GetTensorTypeOrDie(max_indices).getRank() == 2) {
+    mlir::MlirOp neg1 = MakeScalarConstant(
+        builder, -1, GetTensorTypeOrDie(max_indices).getElementType());
+    max_indices = FillPastRuntimeSizes(max_indices, neg1,
+                                       {batch_runtime_size, std::nullopt});
+  }
+  TT_ASSIGN_OR_RETURN(max_indices,
+                      CastIfNeeded(max_indices, mlir::ElementType::I64));
   auto gi_init = mlir::stablehlo::Constant(
       builder,
       mlir::DenseElementsAttr::get(
@@ -443,23 +494,93 @@ absl::StatusOr<mlir::MlirOp> BuildMaxBagBackward(
 
 absl::StatusOr<mlir::MlirOp> ZeroOutPaddingGradIndices(
     mlir::MlirBuilder& builder, mlir::MlirOp grad_indices,
-    mlir::MlirOp flattened_indices, int64_t padding_idx,
-    mlir::MlirOp zeros_float) {
+    mlir::MlirOp flattened_indices, int64_t padding_idx) {
   if (padding_idx < 0) {
     return grad_indices;
   }
-  auto pad_scalar = MakeScalarConstant(
+  mlir::MlirOp pad_scalar = MakeScalarConstant(
       builder, padding_idx,
       GetTensorTypeOrDie(flattened_indices).getElementType());
-  TT_ASSIGN_OR_RETURN(auto pad_bcst,
+  TT_ASSIGN_OR_RETURN(mlir::MlirOp pad_bcst,
                       BroadcastIfNeeded(pad_scalar, flattened_indices));
-  auto is_p = mlir::stablehlo::Compare(
+  mlir::MlirOp mask = mlir::stablehlo::Compare(
       flattened_indices, pad_bcst, mlir::stablehlo::ComparisonDirection::EQ);
-  TT_ASSIGN_OR_RETURN(auto isp_u, Unsqueeze(is_p, 1));
-  TT_ASSIGN_OR_RETURN(auto mask_bcst, BroadcastIfNeeded(isp_u, grad_indices));
-  TT_ASSIGN_OR_RETURN(auto fill_bcst,
+  if (GetTensorTypeOrDie(grad_indices).getRank() > 1) {
+    TT_ASSIGN_OR_RETURN(mlir::MlirOp mask_u, Unsqueeze(mask, 1));
+    TT_ASSIGN_OR_RETURN(mask, BroadcastIfNeeded(mask_u, grad_indices));
+  }
+  mlir::MlirOp zeros_float = MakeScalarConstant(
+      builder, 0.0, GetTensorTypeOrDie(grad_indices).getElementType());
+  TT_ASSIGN_OR_RETURN(mlir::MlirOp fill_bcst,
                       BroadcastIfNeeded(zeros_float, grad_indices));
-  return mlir::stablehlo::Select(mask_bcst, fill_bcst, grad_indices);
+  return mlir::stablehlo::Select(mask, fill_bcst, grad_indices);
+}
+
+bool IsZeroSizedDim(mlir::RankedTensorType type, int64_t dim) {
+  return !type.isDynamicDim(dim) && type.getDimSize(dim) == 0;
+}
+
+struct PaddedIndicesAndOffset2Bag {
+  mlir::MlirOp indices;
+  mlir::MlirOp offset2bag;
+};
+
+PaddedIndicesAndOffset2Bag PadDynamicDenseBackwardIndices(
+    mlir::MlirBuilder& builder, const StaticAtBounds& static_indices,
+    mlir::MlirOp offset2bag_op, int64_t num_indices, int64_t num_weights) {
+  mlir::MlirOp indices_op = static_indices.op;
+  if (!static_indices.runtime_sizes[0].has_value()) {
+    return {indices_op, offset2bag_op};
+  }
+  // Use an out-of-range weight index past the runtime length so padded
+  // elements are dropped by scatter and frequency counting.
+  mlir::MlirOp oob_idx = MakeScalarConstant(
+      builder, num_weights, GetTensorTypeOrDie(indices_op).getElementType());
+  indices_op =
+      FillPastRuntimeSizes(indices_op, oob_idx, static_indices.runtime_sizes);
+  if (GetTensorTypeOrDie(offset2bag_op).getDimSize(0) == num_indices) {
+    mlir::MlirOp zero_o2b = MakeScalarConstant(
+        builder, 0, GetTensorTypeOrDie(offset2bag_op).getElementType());
+    offset2bag_op = FillPastRuntimeSizes(offset2bag_op, zero_o2b,
+                                         static_indices.runtime_sizes);
+  }
+  return {indices_op, offset2bag_op};
+}
+
+absl::StatusOr<PaddedIndicesAndOffset2Bag>
+ResolveDynamicPerSampleWeightsIndices(mlir::MlirBuilder& builder,
+                                      const StaticAtBounds& static_indices,
+                                      const StaticAtBounds& static_offsets,
+                                      const StaticAtBounds& static_offset2bag,
+                                      mlir::RankedTensorType offset2bag_type,
+                                      int64_t batch_size, int64_t num_samples) {
+  mlir::MlirOp indices_op = static_indices.op;
+  mlir::MlirOp active_offset2bag = static_offset2bag.op;
+  if (IsZeroSizedDim(offset2bag_type, 0)) {
+    mlir::MlirOp offsets_op = static_offsets.op;
+    if (static_offsets.runtime_sizes[0].has_value()) {
+      mlir::MlirOp oob_offset =
+          MakeScalarConstant(builder, num_samples,
+                             GetTensorTypeOrDie(offsets_op).getElementType());
+      offsets_op = FillPastRuntimeSizes(offsets_op, oob_offset,
+                                        static_offsets.runtime_sizes);
+    }
+    TT_ASSIGN_OR_RETURN(
+        active_offset2bag,
+        BuildOffset2Bag(builder, indices_op, offsets_op,
+                        builder.getOpBuilder().getI64Type(), batch_size));
+  }
+  if (static_indices.runtime_sizes[0].has_value()) {
+    mlir::MlirOp zero_idx = MakeScalarConstant(
+        builder, 0, GetTensorTypeOrDie(indices_op).getElementType());
+    indices_op = FillPastRuntimeSizes(indices_op, zero_idx,
+                                      static_indices.runtime_sizes);
+    mlir::MlirOp zero_o2b = MakeScalarConstant(
+        builder, 0, GetTensorTypeOrDie(active_offset2bag).getElementType());
+    active_offset2bag = FillPastRuntimeSizes(active_offset2bag, zero_o2b,
+                                             static_indices.runtime_sizes);
+  }
+  return PaddedIndicesAndOffset2Bag{indices_op, active_offset2bag};
 }
 
 absl::StatusOr<mlir::MlirOp> ScaleGradByFrequency(
@@ -523,26 +644,7 @@ absl::StatusOr<mlir::MlirOp> ResolveMeanBagSize(
 absl::StatusOr<mlir::MlirOp> BuildEmbeddingShlo(mlir::MlirOp weight,
                                                 mlir::MlirOp indices) {
   mlir::MlirBuilder& builder = weight.getBuilder();
-  const auto weight_type = GetTensorTypeOrDie(weight);
-  const auto indices_type = GetTensorTypeOrDie(indices);
-  const int64_t num_embeddings = weight_type.getDimSize(0);
-  const int64_t embedding_dim = weight_type.getDimSize(1);
-  const int64_t indices_rank = indices_type.getRank();
-  if (num_embeddings == 0) {
-    Dimensions out_shape;
-    if (indices_rank == 0) {
-      out_shape = {embedding_dim};
-    } else {
-      out_shape = CopyIntVector(indices_type.getShape());
-      out_shape.push_back(embedding_dim);
-    }
-    const auto out_type =
-        mlir::RankedTensorType::get(out_shape, weight_type.getElementType());
-    return mlir::stablehlo::Constant(
-        builder, mlir::DenseElementsAttr::get(
-                     out_type, builder.getOpBuilder().getZeroAttr(
-                                   weight_type.getElementType())));
-  }
+  const int64_t indices_rank = GetTensorTypeOrDie(indices).getRank();
   if (indices_rank == 0) {
     TT_ASSIGN_OR_RETURN(const mlir::MlirOp unsqueezed, Unsqueeze(indices, 0));
     TT_ASSIGN_OR_RETURN(const mlir::MlirOp gathered,
@@ -565,6 +667,11 @@ absl::StatusOr<MlirOpResults<4>> BuildEmbeddingBagShlo(
   if (include_last_offset) batch_size -= 1;
 
   mlir::Type i64_type = builder.getOpBuilder().getI64Type();
+  const bool use_i32_idx =
+      GetTensorTypeOrDie(indices).getElementType().isSignlessInteger(32) &&
+      GetTensorTypeOrDie(offsets).getElementType().isSignlessInteger(32);
+  const mlir::ElementType idx_elem_type =
+      use_i32_idx ? mlir::ElementType::I32 : mlir::ElementType::I64;
   bool needs_upcast = weight_elem_type.isF16() || weight_elem_type.isBF16();
   mlir::Type acc_elem_type =
       needs_upcast ? builder.getOpBuilder().getF32Type() : weight_elem_type;
@@ -583,6 +690,28 @@ absl::StatusOr<MlirOpResults<4>> BuildEmbeddingBagShlo(
       mlir::DenseElementsAttr::get(
           mlir::RankedTensorType::get({batch_size, emb_dim}, acc_elem_type),
           builder.getOpBuilder().getZeroAttr(acc_elem_type)));
+  if (num_indices == 0) {
+    const mlir::Type idx_type =
+        use_i32_idx ? builder.getOpBuilder().getI32Type() : i64_type;
+    auto empty_idx = mlir::stablehlo::Constant(
+        builder, mlir::DenseElementsAttr::get(
+                     mlir::RankedTensorType::get({0}, idx_type),
+                     builder.getOpBuilder().getZeroAttr(idx_type)));
+    auto empty_bag_size = mlir::stablehlo::Constant(
+        builder, mlir::DenseElementsAttr::get(
+                     mlir::RankedTensorType::get({batch_size}, idx_type),
+                     builder.getOpBuilder().getZeroAttr(idx_type)));
+    mlir::RankedTensorType empty_max_indices_type =
+        (mode == 2)
+            ? mlir::RankedTensorType::get({batch_size, emb_dim}, idx_type)
+            : mlir::RankedTensorType::get({batch_size}, idx_type);
+    auto empty_max_indices = mlir::stablehlo::Constant(
+        builder, mlir::DenseElementsAttr::get(
+                     empty_max_indices_type,
+                     builder.getOpBuilder().getZeroAttr(idx_type)));
+    return MlirOpResults<4>(
+        {output_init, empty_idx, empty_bag_size, empty_max_indices});
+  }
   auto bag_size_init = mlir::stablehlo::Constant(
       builder, mlir::DenseElementsAttr::get(
                    mlir::RankedTensorType::get({batch_size}, i64_type),
@@ -594,14 +723,6 @@ absl::StatusOr<MlirOpResults<4>> BuildEmbeddingBagShlo(
       builder,
       mlir::DenseElementsAttr::get(
           max_indices_type, builder.getOpBuilder().getZeroAttr(i64_type)));
-  if (num_indices == 0) {
-    auto empty_idx = mlir::stablehlo::Constant(
-        builder, mlir::DenseElementsAttr::get(
-                     mlir::RankedTensorType::get({0}, i64_type),
-                     builder.getOpBuilder().getZeroAttr(i64_type)));
-    return MlirOpResults<4>(
-        {output_init, empty_idx, bag_size_init, max_indices_init});
-  }
   TT_ASSIGN_OR_RETURN(
       mlir::MlirOp gathered,
       BuildEmbeddingGather(builder, acc_weight, flattened_indices));
@@ -674,104 +795,200 @@ absl::StatusOr<MlirOpResults<4>> BuildEmbeddingBagShlo(
   if (needs_upcast) {
     output = mlir::stablehlo::ConvertElementType(output, weight_elem_type);
   }
+  TT_ASSIGN_OR_RETURN(offset2bag, CastIfNeeded(offset2bag, idx_elem_type));
+  TT_ASSIGN_OR_RETURN(final_bag_size,
+                      CastIfNeeded(final_bag_size, idx_elem_type));
+  TT_ASSIGN_OR_RETURN(max_indices, CastIfNeeded(max_indices, idx_elem_type));
   return MlirOpResults<4>({output, offset2bag, final_bag_size, max_indices});
 }
 
-absl::StatusOr<mlir::MlirOp> BuildEmbeddingBagBackwardShlo(
-    mlir::MlirOp grad, mlir::MlirOp indices, mlir::MlirOp offsets,
-    mlir::MlirOp offset2bag, mlir::MlirOp bag_size, mlir::MlirOp max_indices,
-    at::SymInt num_weights, bool scale_grad_by_freq, int64_t mode, bool sparse,
-    std::optional<mlir::MlirOp> per_sample_weights, int64_t padding_idx) {
+absl::StatusOr<mlir::MlirOp> BuildEmbeddingBagDenseBackwardShlo(
+    mlir::MlirOp grad, mlir::MlirOp indices, mlir::MlirOp offset2bag,
+    mlir::MlirOp bag_size, mlir::MlirOp max_indices, const int64_t num_weights,
+    const bool scale_grad_by_freq, const int64_t mode,
+    std::optional<mlir::MlirOp> per_sample_weights, const int64_t padding_idx) {
   mlir::MlirBuilder& builder = grad.getBuilder();
-  const auto grad_type = GetTensorTypeOrDie(grad);
-  const auto grad_elem_type = grad_type.getElementType();
-  const int64_t emb_dim = grad_type.getDimSize(1),
-                nw = num_weights.expect_int();
-  bool needs_upcast = grad_elem_type.isF16() || grad_elem_type.isBF16();
-  mlir::Type acc_elem_type =
+  const mlir::RankedTensorType grad_type = GetTensorTypeOrDie(grad);
+  const mlir::Type grad_elem_type = grad_type.getElementType();
+
+  mlir::MlirOp flattened_indices =
+      GetTensorTypeOrDie(indices).getRank() != 1 ? Flatten(indices) : indices;
+  const mlir::RankedTensorType flat_indices_type =
+      GetTensorTypeOrDie(flattened_indices);
+
+  const StaticAtBounds static_grad = MakeStaticAtBounds(grad);
+  const StaticAtBounds static_indices = MakeStaticAtBounds(flattened_indices);
+  const StaticAtBounds static_offset2bag = MakeStaticAtBounds(offset2bag);
+  const StaticAtBounds static_bag_size = MakeStaticAtBounds(bag_size);
+  const StaticAtBounds static_max_indices = MakeStaticAtBounds(max_indices);
+  std::optional<mlir::MlirOp> static_psw;
+  if (per_sample_weights.has_value()) {
+    static_psw = MakeStaticAtBounds(*per_sample_weights).op;
+  }
+
+  const int64_t emb_dim = GetTensorTypeOrDie(static_grad.op).getDimSize(1);
+  const int64_t num_indices =
+      GetTensorTypeOrDie(static_indices.op).getDimSize(0);
+  const bool needs_upcast = grad_elem_type.isF16() || grad_elem_type.isBF16();
+  const mlir::Type acc_elem_type =
       needs_upcast ? builder.getOpBuilder().getF32Type() : grad_elem_type;
-  mlir::Type i64_type = builder.getOpBuilder().getI64Type();
-  mlir::MlirOp acc_grad = grad;
+  const mlir::Type i64_type = builder.getOpBuilder().getI64Type();
+
+  if (IsZeroSizedDim(flat_indices_type, 0) || IsZeroSizedDim(grad_type, 0) ||
+      num_weights == 0 || IsZeroSizedDim(grad_type, 1)) {
+    mlir::MlirOp result = mlir::stablehlo::Constant(
+        builder,
+        mlir::DenseElementsAttr::get(
+            mlir::RankedTensorType::get({num_weights, emb_dim}, grad_elem_type),
+            builder.getOpBuilder().getZeroAttr(grad_elem_type)));
+    return RestoreDynamicDimSizes(result,
+                                  {std::nullopt, static_grad.runtime_sizes[1]});
+  }
+
+  mlir::MlirOp grad_weight_init = mlir::stablehlo::Constant(
+      builder,
+      mlir::DenseElementsAttr::get(
+          mlir::RankedTensorType::get({num_weights, emb_dim}, acc_elem_type),
+          builder.getOpBuilder().getZeroAttr(acc_elem_type)));
+
+  mlir::MlirOp acc_grad = static_grad.op;
   if (needs_upcast) {
     TT_ASSIGN_OR_RETURN(acc_grad, PromoteFloatDtype(acc_grad));
   }
-  auto grad_weight_init = mlir::stablehlo::Constant(
-      builder, mlir::DenseElementsAttr::get(
-                   mlir::RankedTensorType::get({nw, emb_dim}, acc_elem_type),
-                   builder.getOpBuilder().getZeroAttr(acc_elem_type)));
-  mlir::MlirOp flattened_indices = indices;
-  if (GetTensorTypeOrDie(indices).getRank() != 1) {
-    flattened_indices = Flatten(indices);
-  }
-  const int64_t num_indices =
-      GetTensorTypeOrDie(flattened_indices).getDimSize(0);
-  if (num_indices == 0) {
-    return needs_upcast ? mlir::stablehlo::ConvertElementType(grad_weight_init,
-                                                              grad_elem_type)
-                        : grad_weight_init;
-  }
-  auto zeros_float = MakeScalarConstant(builder, 0.0, acc_elem_type);
-  auto bag_mode = static_cast<EmbeddingBagMode>(mode);
+  mlir::MlirOp zeros_float = MakeScalarConstant(builder, 0.0, acc_elem_type);
+  acc_grad =
+      FillPastRuntimeSizes(acc_grad, zeros_float, static_grad.runtime_sizes);
 
-  if (bag_mode == EmbeddingBagMode::kMax) {
-    auto bag_size_acc = mlir::stablehlo::ConvertElementType(
-        bag_size, GetTensorTypeOrDie(flattened_indices).getElementType());
-    auto zero_idx_scalar = MakeScalarConstant(
-        builder, 0, GetTensorTypeOrDie(flattened_indices).getElementType());
-    TT_ASSIGN_OR_RETURN(auto zero_idx_bcst,
-                        BroadcastIfNeeded(zero_idx_scalar, bag_size_acc));
-    auto bag_is_empty = mlir::stablehlo::Compare(
-        bag_size_acc, zero_idx_bcst, mlir::stablehlo::ComparisonDirection::EQ);
-    TT_ASSIGN_OR_RETURN(auto bie_u, Unsqueeze(bag_is_empty, 1));
-    TT_ASSIGN_OR_RETURN(auto bie_b, BroadcastIfNeeded(bie_u, acc_grad));
-    TT_ASSIGN_OR_RETURN(auto zeros_bcst,
-                        BroadcastIfNeeded(zeros_float, acc_grad));
-    acc_grad = mlir::stablehlo::Select(bie_b, zeros_bcst, acc_grad);
-  }
+  const PaddedIndicesAndOffset2Bag padded = PadDynamicDenseBackwardIndices(
+      builder, static_indices, static_offset2bag.op, num_indices, num_weights);
+  const mlir::MlirOp indices_op = padded.indices;
+  const mlir::MlirOp offset2bag_op = padded.offset2bag;
 
+  const auto bag_mode = static_cast<EmbeddingBagMode>(mode);
   mlir::MlirOp grad_indices;
   switch (bag_mode) {
     case EmbeddingBagMode::kSum:
     case EmbeddingBagMode::kMean: {
-      TT_ASSIGN_OR_RETURN(grad_indices,
-                          BuildEmbeddingGather(builder, acc_grad, offset2bag));
+      TT_ASSIGN_OR_RETURN(
+          grad_indices, BuildEmbeddingGather(builder, acc_grad, offset2bag_op));
       if (bag_mode == EmbeddingBagMode::kMean) {
         TT_ASSIGN_OR_RETURN(
             grad_indices,
-            BuildMeanBagBackward(builder, grad_indices, bag_size, offset2bag,
-                                 zeros_float, acc_elem_type));
+            BuildMeanBagBackward(builder, grad_indices, static_bag_size.op,
+                                 offset2bag_op, zeros_float, acc_elem_type));
       }
       TT_ASSIGN_OR_RETURN(
-          grad_indices, ApplyPerSampleWeights(grad_indices, per_sample_weights,
-                                              needs_upcast));
+          grad_indices,
+          ApplyPerSampleWeights(grad_indices, static_psw, needs_upcast));
       break;
     }
     case EmbeddingBagMode::kMax: {
+      // Matches BuildEmbeddingBagShlo's convention where max_indices stores
+      // positions within flattened_indices rather than weight row indices.
       TT_ASSIGN_OR_RETURN(
           grad_indices,
-          BuildMaxBagBackward(builder, acc_grad, max_indices, num_indices,
-                              emb_dim, zeros_float, acc_elem_type, i64_type));
+          BuildMaxBagBackward(builder, acc_grad, static_max_indices.op,
+                              static_bag_size.op, static_grad.runtime_sizes[0],
+                              num_indices, emb_dim, zeros_float, acc_elem_type,
+                              i64_type));
       break;
     }
   }
+  grad_indices =
+      FillPastRuntimeSizes(grad_indices, zeros_float,
+                           {static_indices.runtime_sizes[0], std::nullopt});
   TT_ASSIGN_OR_RETURN(
-      grad_indices,
-      ZeroOutPaddingGradIndices(builder, grad_indices, flattened_indices,
-                                padding_idx, zeros_float));
-  if (scale_grad_by_freq) {
-    TT_ASSIGN_OR_RETURN(
-        grad_indices, ScaleGradByFrequency(
-                          builder, grad_indices, flattened_indices, num_indices,
-                          nw, zeros_float, acc_elem_type, i64_type));
+      grad_indices, ZeroOutPaddingGradIndices(builder, grad_indices, indices_op,
+                                              padding_idx));
+  // PyTorch CPU and CUDA ignore scale_grad_by_freq in max mode.
+  if (scale_grad_by_freq && bag_mode != EmbeddingBagMode::kMax) {
+    TT_ASSIGN_OR_RETURN(grad_indices,
+                        ScaleGradByFrequency(
+                            builder, grad_indices, indices_op, num_indices,
+                            num_weights, zeros_float, acc_elem_type, i64_type));
   }
-  TT_ASSIGN_OR_RETURN(auto si_v, Unsqueeze(flattened_indices, 1));
-  auto grad_weight = BuildSimpleScatter(builder, grad_weight_init, si_v,
-                                        grad_indices, HasWindow::kYes);
+  TT_ASSIGN_OR_RETURN(mlir::MlirOp si_v, Unsqueeze(indices_op, 1));
+  mlir::MlirOp grad_weight = BuildSimpleScatter(builder, grad_weight_init, si_v,
+                                                grad_indices, HasWindow::kYes);
   if (needs_upcast) {
     grad_weight =
         mlir::stablehlo::ConvertElementType(grad_weight, grad_elem_type);
   }
-  return grad_weight;
+  return RestoreDynamicDimSizes(grad_weight,
+                                {std::nullopt, static_grad.runtime_sizes[1]});
+}
+
+absl::StatusOr<mlir::MlirOp> BuildEmbeddingBagPerSampleWeightsBackwardShlo(
+    mlir::MlirOp grad, mlir::MlirOp weight, mlir::MlirOp indices,
+    mlir::MlirOp offsets, mlir::MlirOp offset2bag, const int64_t padding_idx) {
+  mlir::MlirBuilder& builder = grad.getBuilder();
+  const mlir::RankedTensorType grad_type = GetTensorTypeOrDie(grad);
+  const mlir::RankedTensorType weight_type = GetTensorTypeOrDie(weight);
+  const mlir::RankedTensorType indices_type = GetTensorTypeOrDie(indices);
+  const mlir::RankedTensorType offset2bag_type = GetTensorTypeOrDie(offset2bag);
+  const mlir::Type grad_elem_type = grad_type.getElementType();
+
+  if (IsZeroSizedDim(indices_type, 0)) {
+    return MakeZeroSizedTensor(builder, grad_elem_type, {0});
+  }
+  if (IsZeroSizedDim(grad_type, 1) || IsZeroSizedDim(grad_type, 0) ||
+      IsZeroSizedDim(weight_type, 0)) {
+    return MakeConstantLike(indices, 0.0, grad_elem_type);
+  }
+
+  const StaticAtBounds static_grad = MakeStaticAtBounds(grad);
+  const StaticAtBounds static_weight = MakeStaticAtBounds(weight);
+  const StaticAtBounds static_indices = MakeStaticAtBounds(indices);
+  const StaticAtBounds static_offsets = MakeStaticAtBounds(offsets);
+  const StaticAtBounds static_offset2bag = MakeStaticAtBounds(offset2bag);
+
+  mlir::MlirOp grad_op = static_grad.op;
+  mlir::MlirOp weight_op = static_weight.op;
+  const int64_t batch_size = GetTensorTypeOrDie(grad_op).getDimSize(0);
+  const int64_t num_samples =
+      GetTensorTypeOrDie(static_indices.op).getDimSize(0);
+  const bool needs_upcast = grad_elem_type.isF16() || grad_elem_type.isBF16();
+
+  if (!grad_type.hasStaticShape() || !weight_type.hasStaticShape()) {
+    mlir::MlirOp zero_native = MakeScalarConstant(builder, 0.0, grad_elem_type);
+    grad_op =
+        FillPastRuntimeSizes(grad_op, zero_native, static_grad.runtime_sizes);
+    weight_op = FillPastRuntimeSizes(weight_op, zero_native,
+                                     static_weight.runtime_sizes);
+  }
+
+  TT_ASSIGN_OR_RETURN(
+      const PaddedIndicesAndOffset2Bag resolved,
+      ResolveDynamicPerSampleWeightsIndices(
+          builder, static_indices, static_offsets, static_offset2bag,
+          offset2bag_type, batch_size, num_samples));
+
+  // Gather in the native dtype before upcasting to FP32 to avoid promoting the
+  // entire weight table in HBM.
+  TT_ASSIGN_OR_RETURN(
+      mlir::MlirOp gathered_weight,
+      BuildEmbeddingGather(builder, weight_op, resolved.indices));
+  TT_ASSIGN_OR_RETURN(
+      mlir::MlirOp gathered_grad,
+      BuildEmbeddingGather(builder, grad_op, resolved.offset2bag));
+  if (needs_upcast) {
+    TT_ASSIGN_OR_RETURN(gathered_weight, PromoteFloatDtype(gathered_weight));
+    TT_ASSIGN_OR_RETURN(gathered_grad, PromoteFloatDtype(gathered_grad));
+  }
+  mlir::MlirOp products = mlir::stablehlo::Mul(gathered_weight, gathered_grad);
+  TT_ASSIGN_OR_RETURN(mlir::MlirOp result,
+                      BuildSumShlo(products, {1}, ReductionMode::kDropDims));
+
+  // Mask after reduction so NaN/Inf in padded weight rows or grad cannot leak
+  // into the zeroed padding gradient, matching CUDA's conditional accumulation.
+  TT_ASSIGN_OR_RETURN(
+      result, ZeroOutPaddingGradIndices(builder, result, resolved.indices,
+                                        padding_idx));
+
+  if (needs_upcast) {
+    result = mlir::stablehlo::ConvertElementType(result, grad_elem_type);
+  }
+  return RestoreDynamicDimSizes(result, static_indices.runtime_sizes);
 }
 
 absl::StatusOr<mlir::MlirOp> BuildEmbeddingBagSparseBackwardIndexGradShlo(
@@ -957,23 +1174,38 @@ absl::StatusOr<mlir::MlirOp> BuildEmbeddingRenormShlo(mlir::MlirOp weight,
                                                       mlir::MlirOp indices,
                                                       double max_norm,
                                                       double norm_type) {
-  const auto wt = GetTensorTypeOrDie(weight);
-  const int64_t ed = wt.getDimSize(1);
-  const auto it = GetTensorTypeOrDie(indices);
-  if (it.getRank() == 0) {
-    mlir::MlirOp z =
-        MakeScalarConstant(weight.getBuilder(), 0, mlir::ElementType::I64);
-    mlir::MlirOp st[] = {indices, z};
-    int64_t sz[] = {1, ed};
-    TT_ASSIGN_OR_RETURN(
-        auto row, BuildRenormRow(weight.getBuilder(),
-                                 mlir::stablehlo::DynamicSlice(weight, st, sz),
-                                 max_norm, norm_type));
-    return mlir::stablehlo::Reshape(row, {ed});
+  mlir::MlirBuilder& builder = weight.getBuilder();
+  const mlir::RankedTensorType wt = GetTensorTypeOrDie(weight);
+  const int64_t num_weights = wt.getDimSize(0);
+  mlir::RankedTensorType it = GetTensorTypeOrDie(indices);
+  // Widen int32 indices to i64 when num_weights does not fit in int32.
+  if (it.getElementType().isInteger(32) &&
+      num_weights > std::numeric_limits<int32_t>::max()) {
+    indices = mlir::stablehlo::ConvertElementType(
+        indices, builder.getOpBuilder().getI64Type());
+    it = GetTensorTypeOrDie(indices);
   }
-  TT_ASSIGN_OR_RETURN(
-      auto rs, BuildEmbeddingGather(weight.getBuilder(), weight, indices));
-  return BuildRenormRow(weight.getBuilder(), rs, max_norm, norm_type);
+
+  // Wrap negative indices in [-num_weights, -1] once so gather and scatter
+  // index the same row (StableHLO gather clamps negative indices to 0).
+  mlir::MlirOp zero = MakeConstantLike(indices, 0);
+  mlir::MlirOp num_weights_const = MakeConstantLike(indices, num_weights);
+  mlir::MlirOp is_neg = mlir::stablehlo::Compare(
+      indices, zero, mlir::stablehlo::ComparisonDirection::LT);
+  mlir::MlirOp add_weights = mlir::stablehlo::Add(indices, num_weights_const);
+  mlir::MlirOp wrapped = mlir::stablehlo::Select(is_neg, add_weights, indices);
+
+  const int64_t num_indices = it.getNumElements();
+  mlir::MlirOp flat_wrapped = mlir::stablehlo::Reshape(wrapped, {num_indices});
+  TT_ASSIGN_OR_RETURN(mlir::MlirOp rows,
+                      BuildEmbeddingGather(builder, weight, flat_wrapped));
+  TT_ASSIGN_OR_RETURN(mlir::MlirOp renorm_rows,
+                      BuildRenormRow(builder, rows, max_norm, norm_type));
+
+  mlir::MlirOp scatter_indices =
+      mlir::stablehlo::Reshape(flat_wrapped, {num_indices, 1});
+  return BuildSimpleScatter(builder, weight, scatter_indices, renorm_rows,
+                            HasWindow::kYes, ScatterCombiner::kReplace);
 }
 
 namespace {

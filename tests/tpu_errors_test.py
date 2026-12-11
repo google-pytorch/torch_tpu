@@ -37,16 +37,19 @@ Tests that don't belong in this file:
 """
 
 import collections
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 import contextlib
 import os
 import re
 import tempfile
-from typing import Any, TypeAlias
+import threading
+import types
+from typing import Any, Final, TypeAlias
 from unittest import mock
 from absl.testing import absltest
 from absl.testing import parameterized
 import torch
+from torch._subclasses import fake_tensor
 import torch.distributed as dist
 from torch.fx.experimental.proxy_tensor import make_fx
 import torch.multiprocessing as mp
@@ -55,6 +58,7 @@ from torch.testing._internal.distributed import fake_pg
 from torch.tpu import distributed  # pyrefly: ignore[missing-import]
 from torch.utils import _pytree as pytree
 from torch.utils import checkpoint
+from torch_tpu._internal import batch_transfer
 from torch_tpu._internal import dynamism
 from torch_tpu._internal import env
 from torch_tpu._internal import env_utils
@@ -100,6 +104,77 @@ def _ensure_ao_ops_registered() -> None:
     )
 
 
+def _call_fused_optimizer(
+    op_kind: str,
+    params: list[torch.Tensor],
+    grads: list[torch.Tensor],
+    state1: list[torch.Tensor],
+    state2: list[torch.Tensor],
+    steps: list[torch.Tensor],
+    lr: float | torch.Tensor | None = None,
+    **kwargs: Any,
+) -> None:
+  """Calls an in-place fused optimizer op with default hyperparameters.
+
+  Args:
+    op_kind: One of "adam", "adamw", "adagrad", or "sgd".
+    params: The parameters to update.
+    grads: The gradients of `params`.
+    state1: The first state buffers: `exp_avgs` for Adam and AdamW, `state_sums`
+      for Adagrad. Unused by SGD.
+    state2: The `exp_avg_sqs` buffers of Adam and AdamW. Unused otherwise.
+    steps: The `state_steps` tensors. Unused by SGD.
+    lr: The learning rate. A tensor selects the `tensor_lr` overload. Defaults
+      to the learning rate that the optimizer's Python class defaults to.
+    **kwargs: Other arguments to forward, such as `grad_scale` and `found_inf`.
+  """
+  overload = "tensor_lr" if isinstance(lr, torch.Tensor) else "default"
+  if op_kind in ("adam", "adamw"):
+    getattr(getattr(torch.ops.aten, f"_fused_{op_kind}_"), overload)(
+        params,
+        grads,
+        state1,
+        state2,
+        [],
+        steps,
+        lr=1e-3 if lr is None else lr,
+        beta1=0.9,
+        beta2=0.999,
+        weight_decay=0.0,
+        eps=1e-8,
+        amsgrad=False,
+        maximize=False,
+        **kwargs,
+    )
+  elif op_kind == "adagrad":
+    getattr(torch.ops.aten._fused_adagrad_, overload)(
+        params,
+        grads,
+        state1,
+        steps,
+        lr=0.1 if lr is None else lr,
+        lr_decay=0.0,
+        weight_decay=0.0,
+        eps=1e-10,
+        maximize=False,
+        **kwargs,
+    )
+  else:
+    getattr(torch.ops.aten._fused_sgd_, overload)(
+        params,
+        grads,
+        [],
+        weight_decay=0.0,
+        momentum=0.0,
+        lr=0.1 if lr is None else lr,
+        dampening=0.0,
+        nesterov=False,
+        maximize=False,
+        is_first_step=False,
+        **kwargs,
+    )
+
+
 class TpuOnlyErrorTest(et.TpuOnlyErrorTestBase):
   """Tests error messages on TPU."""
 
@@ -127,6 +202,44 @@ class TpuOnlyErrorTest(et.TpuOnlyErrorTestBase):
     ):
       x.cpu()
 
+  @et.why_tpu_only(
+      "TPU stores float4_e2m1fn_x2 with its last dimension unpacked."
+  )
+  def test_chunk_cat_float4(self):
+    t = torch.empty(4, 2, dtype=torch.float4_e2m1fn_x2, device=et.device())
+    out = torch.empty(2, 4, dtype=torch.float4_e2m1fn_x2, device=et.device())
+    with et.assert_raises_message(
+        NotImplementedError,
+        tpu="""chunk_cat(): not implemented for float4_e2m1fn_x2""",
+    ):
+      torch._chunk_cat([t], 0, 2, out=out)
+
+  @et.why_tpu_only("Bounded dynamism is a TorchTPU feature.")
+  def test_chunk_cat_dynamic_input(self):
+    t = torch.zeros(8, 4, device=et.device())
+    dynamism.mark_dynamic(t, 0, 2, 8)
+    out = torch.empty(0, device=et.device())
+    with et.assert_raises_message(
+        NotImplementedError,
+        tpu="""chunk_cat(): not implemented for inputs with dynamic dimensions""",
+    ):
+      torch._chunk_cat([t], 0, 2, out=out)
+
+  @et.why_tpu_only("Bounded dynamism is a TorchTPU feature.")
+  def test_chunk_cat_deferred_dynamic_input(self):
+    with execution_mode.set_eager_mode(EagerMode.DEFER_AND_FUSE):
+      t = torch.zeros(8, 4, device=et.device())
+      dynamism.mark_dynamic(t, 0, 2, 8)
+      out = torch.empty(0, device=et.device())
+      with et.assert_raises_message(
+          NotImplementedError,
+          tpu="""chunk_cat(): not implemented for inputs with dynamic dimensions""",
+      ):
+        # t + 1 is not materialized yet, so the op builder sees its dynamic
+        # dimension; cpu() triggers the build.
+        torch._chunk_cat([t + 1], 0, 2, out=out)
+        out.cpu()
+
   @et.why_tpu_only("On-device layouts only exist for TPU tensors.")
   def test_compiled_program_rejects_input_in_another_layout(self):
     @torch.compile(backend="tpu", fullgraph=True)
@@ -147,14 +260,115 @@ class TpuOnlyErrorTest(et.TpuOnlyErrorTestBase):
     ):
       add_one(x).cpu()
 
-  @et.why_tpu_only("TODO: support complex128 dtype on TPU")
-  def test_fill_complex128(self):
+  @parameterized.named_parameters(
+      (
+          "minor_to_major_too_short",
+          (128, 128),
+          [0],
+          [[8, 128]],
+          0,
+          """to_copy(): expected minor_to_major of the TpuLayout to be a permutation of the dimensions of the 2D tensor, got [0]""",
+      ),
+      (
+          "minor_to_major_duplicate",
+          (128, 128),
+          [0, 0],
+          [[8, 128]],
+          0,
+          """to_copy(): expected minor_to_major of the TpuLayout to be a permutation of the dimensions of the 2D tensor, got [0, 0]""",
+      ),
+      (
+          "minor_to_major_out_of_range",
+          (128, 128),
+          [2, 0],
+          [[8, 128]],
+          0,
+          """to_copy(): expected minor_to_major of the TpuLayout to be a permutation of the dimensions of the 2D tensor, got [2, 0]""",
+      ),
+      (
+          "tile_rank_too_large_0d",
+          (),
+          [],
+          [[8, 128]],
+          0,
+          """to_copy(): expected tile of the TpuLayout to have 1 dimension, got tile [8, 128]""",
+      ),
+      (
+          "tile_rank_too_large_1d",
+          (128,),
+          [0],
+          [[8, 128]],
+          0,
+          """to_copy(): expected tile of the TpuLayout to have 1 dimension, got tile [8, 128]""",
+      ),
+      (
+          "tile_rank_too_large_1d_nested",
+          (1024,),
+          [0],
+          [[128], [2, 1, 1]],
+          0,
+          """to_copy(): expected tile of the TpuLayout to have between 1 and 2 dimensions, got tile [2, 1, 1]""",
+      ),
+      (
+          "tile_rank_too_large",
+          (128, 128),
+          [1, 0],
+          [[8, 128, 2]],
+          0,
+          """to_copy(): expected tile of the TpuLayout to have between 1 and 2 dimensions, got tile [8, 128, 2]""",
+      ),
+      (
+          "tile_empty",
+          (128, 128),
+          [1, 0],
+          [[]],
+          0,
+          """to_copy(): expected tile of the TpuLayout to have between 1 and 2 dimensions, got tile []""",
+      ),
+      (
+          "tile_dimension_not_positive",
+          (128, 128),
+          [1, 0],
+          [[0, 128]],
+          0,
+          """to_copy(): expected tile dimensions of the TpuLayout to be > 0, got tile [0, 128]""",
+      ),
+      (
+          "element_size_in_bits_negative",
+          (128, 128),
+          [1, 0],
+          [[8, 128]],
+          -1,
+          """to_copy(): expected element_size_in_bits of the TpuLayout to be >= 0, got -1""",
+      ),
+  )
+  @et.why_tpu_only("TpuLayout and LayoutContext are TPU-specific APIs.")
+  def test_layout_context_invalid_layout(
+      self, shape, minor_to_major, tiles, element_size_in_bits, message
+  ):
+    t = torch.ones(shape)
+    layout = torch.tpu.TpuLayout(
+        minor_to_major=minor_to_major,
+        tiles=tiles,
+        element_size_in_bits=element_size_in_bits,
+    )
+    with et.assert_raises_message(RuntimeError, tpu=message):
+      with torch.tpu.LayoutContext(layout):
+        t.to(et.device())
+
+  @parameterized.named_parameters(
+      ("float64", torch.float64, "float64"),
+      ("complex128", torch.complex128, "complex128"),
+  )
+  @et.why_tpu_only("The TPU Eigh solver is limited to single precision.")
+  def test_linalg_eigh_double_precision(self, dtype, dtype_name):
+    matrix = torch.empty((2, 2), dtype=dtype, device=et.device())
+
     with et.assert_raises_message(
         NotImplementedError,
-        tpu="""fill_(): complex128 dtype is not supported""",
+        tpu=f"""linalg_eigh(): expected the input dtype to be float32 or complex64, got {dtype_name}""",
     ):
-      t = torch.empty((2, 2), dtype=torch.complex128, device=et.device())
-      t.fill_(1.0)
+      torch.linalg.eigh(matrix)
 
   @et.why_tpu_only(
       "TPU masked_scatter uses int32 source offsets. GPU supports larger"
@@ -171,42 +385,6 @@ class TpuOnlyErrorTest(et.TpuOnlyErrorTestBase):
         tpu="""masked_scatter_(): expected the input to contain at most 2147483647 elements because masked_scatter_ uses int32 source offsets, got 2147483648""",
     ):
       torch.masked_scatter(t, mask, source)
-
-  @et.why_tpu_only(
-      "TPU validates reduction_op in ParseScatterOp with TPU-specific error"
-      " messages; PyTorch CPU/GPU uses different validation and error messages."
-  )
-  def test_scatter_reduce_unsupported_reduction_op(self):
-    """Tests that scatter_reduce rejects an unsupported reduction operation."""
-    self_t = torch.zeros(3, 5, device=et.device())
-    index = torch.zeros(3, 2, dtype=torch.int64, device=et.device())
-    src = torch.ones(3, 2, device=et.device())
-    out = torch.zeros(3, 5, device=et.device())
-    with et.assert_raises_message(
-        RuntimeError,
-        tpu="""scatter_reduce(): expected the reduction_op to be 'sum', 'prod', 'mean', 'amax', or 'amin', got 'invalid'""",
-    ):
-      torch.scatter_reduce(self_t, 1, index, src, reduce="invalid", out=out)
-
-  @et.why_tpu_only(
-      "TPU validates reduction_op in ParseScatterOp with TPU-specific error"
-      " messages; PyTorch CPU/GPU uses different validation and error messages."
-  )
-  def test_scatter_reduce_out_unsupported_reduction_op(self):
-    """Tests that scatter.reduce rejects an unsupported reduction operation."""
-    self_t = torch.zeros(3, 5, device=et.device())
-    index = torch.zeros(3, 2, dtype=torch.int64, device=et.device())
-    src = torch.ones(3, 2, device=et.device())
-    out = torch.zeros(3, 5, device=et.device())
-    with et.assert_raises_message(
-        RuntimeError,
-        tpu="""scatter(): expected the reduction_op to be 'add' or 'multiply', got 'invalid'""",
-    ):
-      # Invoke the aten op directly to bypass PyTorch Python frontend argument
-      # validation and exercise the TPU C++ ATen kernel directly.
-      torch.ops.aten.scatter.reduce_out(
-          self_t, 1, index, src, reduce="invalid", out=out
-      )
 
   @et.why_tpu_only("For testing TPU op dispatching.")
   def test_prod_with_op_dispatch_failure(self):
@@ -395,20 +573,6 @@ class TpuOnlyErrorTest(et.TpuOnlyErrorTestBase):
           False,
       )
 
-  @et.why_tpu_only(
-      "PyTorch hits an internal assert in its index_put_ kernel for 0-d bool"
-      " masks with non-scalar values."
-  )
-  def test_index_put_0d_mask_with_non_broadcastable_values(self):
-    """Tests index_put_() with a lone 0-d mask and non-broadcastable values."""
-    x = torch.zeros(2, 3, device="tpu")
-    with et.assert_raises_message(
-        RuntimeError,
-        tpu="""index_put_(): indices must be specified""",
-    ):
-      x.index_put_([torch.tensor(True)], torch.ones(2, 2, 3, device="tpu"))
-      x.to("cpu")
-
   @et.why_tpu_only("The behavior is undefined on CPU.")
   def test_index_put_with_assign_buffer_to_at_tensor_failure(self):
     """Tests that index_put() bubbles up the error from AssignBufferToAtTensor.
@@ -454,26 +618,6 @@ Because multiple logical tensor indices point to the same buffer elements, write
 Please use clone() or contiguous() to copy the tensor before writing""",
     ):
       torch.index_copy(self_tensor, 0, index, source, out=t)
-
-  @et.why_tpu_only(
-      "PyTorch CUDA _mm_dtype_cuda indexes self.size(0) and mat2.size(1)"
-      " before check_mm_shapes, raising IndexError instead of RuntimeError."
-  )
-  def test_mm_dtype_not_a_matrix_rank_below_2(self):
-    matrix_tensor = torch.ones(4, 4, device=et.device())
-    scalar_tensor = torch.tensor(1.0, device=et.device())
-    vector_tensor = torch.ones(4, device=et.device())
-    with et.assert_raises_message(
-        RuntimeError,
-        tpu="""mm(): expected the first argument to be a 2D tensor (matrix), got 0D of shape []""",
-    ):
-      torch.ops.aten.mm.dtype(scalar_tensor, matrix_tensor, torch.float32)
-
-    with et.assert_raises_message(
-        RuntimeError,
-        tpu="""mm(): expected the second argument to be a 2D tensor (matrix), got 1D of shape [4]""",
-    ):
-      torch.ops.aten.mm.dtype(matrix_tensor, vector_tensor, torch.float32)
 
   @et.why_tpu_only("TODO: support complex32 on TPU.")
   def test_dtype_complex32_unsupported(self):
@@ -526,25 +670,6 @@ Please use clone() or contiguous() to copy the tensor before writing""",
       ):
         fn()
 
-  @et.why_tpu_only("TODO: support complex128 dtype on TPU.")
-  def test_tensor_factories_complex128_unsupported(self):
-    t = torch.empty((2, 3), dtype=torch.float32, device=et.device())
-    for op_name, fn in (
-        (
-            "full",
-            lambda: torch.full(
-                (2, 3), 1.0, dtype=torch.complex128, device=et.device()
-            ),
-        ),
-        ("full_like", lambda: torch.full_like(t, 1.0, dtype=torch.complex128)),
-        ("new_full", lambda: t.new_full((2, 3), 1.0, dtype=torch.complex128)),
-    ):
-      with et.assert_raises_message(
-          NotImplementedError,
-          tpu=f"""{op_name}(): complex128 dtype is not supported""",
-      ):
-        fn()
-
   @et.why_tpu_only(
       "TPU stores each float4_e2m1fn_x2 element as two unpacked values along"
       " a packed dimension, so it needs at least one dimension; GPU stores the"
@@ -557,27 +682,6 @@ Please use clone() or contiguous() to copy the tensor before writing""",
         tpu="""empty(): expected float4_e2m1fn_x2 tensors to be at least 1D, got 0D""",
     ):
       torch.empty((), dtype=torch.float4_e2m1fn_x2, device=et.device())
-
-  @parameterized.named_parameters(
-      {"testcase_name": "eq", "op_name": "eq", "op": torch.eq},
-      {"testcase_name": "ne", "op_name": "ne", "op": torch.ne},
-  )
-  @et.why_tpu_only(
-      "TODO: support comparing float4_e2m1fn_x2 with a scalar on TPU; GPU"
-      " supports it."
-  )
-  def test_comparison_ops_float4_with_scalar(self, op_name: str, op: Any):
-    """Tests that comparing a float4_e2m1fn_x2 tensor with a scalar fails."""
-    fp4 = (
-        torch.tensor([[0x11, 0x22]], dtype=torch.uint8)
-        .view(torch.float4_e2m1fn_x2)
-        .to(et.device())
-    )
-    with et.assert_raises_message(
-        RuntimeError,
-        tpu=f"""{op_name}(): scalar comparison is not supported for float4_e2m1fn_x2""",
-    ):
-      op(fp4, 1)
 
   @et.why_tpu_only(
       "ResolveTpuLayout packed-dimension contiguity check is TPU-specific."
@@ -1144,22 +1248,6 @@ Please use clone() or contiguous() to copy the tensor before writing""",
     ):
       torch.ops.aten._add_relu_.Tensor(t, s, alpha=1j)
 
-  # CPU kernel runs successfully, broadcasting the inputs.
-  @et.why_tpu_only("TODO: make the behavior consistent between TPU and CPU.")
-  def test_lu_solve_rank_mismatch(self):
-    lu = torch.ones(4, 4, device=et.device())
-    pivots = torch.ones(4, device=et.device(), dtype=torch.int32)
-    b = torch.ones(4, 4, 4, device=et.device())
-
-    # Call the out overload of linalg.lu_solve() op.
-    out = torch.empty(4, 4, 4, device=et.device())
-
-    with et.assert_raises_message(
-        RuntimeError,
-        tpu="""linalg_lu_solve(): expected b to have the same number of dimensions as lu (2), got 3""",
-    ):
-      torch.linalg.lu_solve(lu, pivots, b, out=out)
-
   @et.why_tpu_only("TODO: investigate why this is TPU-only.")
   def test_index_multiple_bool_indices(self):
     inp = torch.ones(2, 2, device=et.device())
@@ -1254,7 +1342,7 @@ Please use clone() or contiguous() to copy the tensor before writing""",
 
       with et.assert_raises_message(
           RuntimeError,
-          tpu="""bernoulli_(): failed to broadcast tensor: <unknown>:0: error: Cannot broadcast input: 'tensor<?x3xf32, #stablehlo.bounds<8, ?>>' to target shape tensor<4x3>""",
+          tpu="""bernoulli_(): failed to broadcast tensor -- the XLA compiler failed with: <unknown>:0: error: Cannot broadcast input: 'tensor<?x3xf32, #stablehlo.bounds<8, ?>>' to target shape tensor<4x3>""",
       ):
         t.bernoulli_(p)
         # cpu() is needed because the error is triggered inside the op builder.
@@ -1269,11 +1357,74 @@ Please use clone() or contiguous() to copy the tensor before writing""",
 
       with et.assert_raises_message(
           RuntimeError,
-          tpu="""bernoulli_(): failed to broadcast tensor: <unknown>:0: error: Cannot broadcast input: 'tensor<4x3xf32>' to target shape tensor<b8x3>""",
+          tpu="""bernoulli_(): failed to broadcast tensor -- the XLA compiler failed with: <unknown>:0: error: Cannot broadcast input: 'tensor<4x3xf32>' to target shape tensor<b8x3>""",
       ):
         t.bernoulli_(p)
         # cpu() is needed because the error is triggered inside the op builder.
         t.cpu()
+
+  @et.why_tpu_only(
+      "CUDA supports cross-device bernoulli probabilities/out via implicit"
+      " .to(device) copy."
+  )
+  def test_bernoulli_device_mismatch(self):
+    device = et.device()
+    t_tpu = torch.full((2, 2), 0.5, device=device, dtype=torch.float32)
+    t_cpu = torch.full((2, 2), 0.5, device="cpu", dtype=torch.float32)
+    out_tpu = torch.empty((2, 2), device=device, dtype=torch.float32)
+    out_cpu = torch.empty((2, 2), device="cpu", dtype=torch.float32)
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""bernoulli(): expected the output tensor to be on tpu, got cpu""",
+    ):
+      torch.bernoulli(t_tpu, out=out_cpu)
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""bernoulli(): expected probabilities tensor to be on tpu, got cpu""",
+    ):
+      torch.bernoulli(t_cpu, out=out_tpu)
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""bernoulli_(): expected probabilities tensor to be on tpu, got cpu""",
+    ):
+      t_tpu.bernoulli_(t_cpu)
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""bernoulli_(): expected the input tensor to be on tpu, got cpu""",
+    ):
+      t_cpu.bernoulli_(t_tpu)
+    # Empty tensors skip sampling but not device validation.
+    empty_tpu = torch.empty((0,), device=device, dtype=torch.float32)
+    empty_cpu = torch.empty((0,), device="cpu", dtype=torch.float32)
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""bernoulli(): expected probabilities tensor to be on tpu, got cpu""",
+    ):
+      torch.bernoulli(empty_cpu, out=out_tpu)
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""bernoulli_(): expected probabilities tensor to be on tpu, got cpu""",
+    ):
+      empty_tpu.bernoulli_(empty_cpu)
+
+  @et.why_tpu_only(
+      "CUDA casts float8 probabilities tensor p to float32 before sampling."
+  )
+  def test_bernoulli_low_precision_float_p_dtype(self):
+    device = et.device()
+    p_fp8 = torch.zeros((2, 2), device=device, dtype=torch.float8_e4m3fn)
+    t_f32 = torch.zeros((2, 2), device=device, dtype=torch.float32)
+    out_f32 = torch.empty((2, 2), device=device, dtype=torch.float32)
+    with et.assert_raises_message(
+        NotImplementedError,
+        tpu="""bernoulli(): not implemented for float8_e4m3fn""",
+    ):
+      torch.bernoulli(p_fp8, out=out_f32)
+    with et.assert_raises_message(
+        NotImplementedError,
+        tpu="""bernoulli_(): not implemented for float8_e4m3fn""",
+    ):
+      t_f32.bernoulli_(p_fp8)
 
   @et.why_tpu_only("Bounded dynamism is a TPU-specific feature.")
   def test_convolution_dynamic_kernel(self):
@@ -1344,6 +1495,174 @@ Please use clone() or contiguous() to copy the tensor before writing""",
         )
         # cpu() is needed because the error is triggered inside the op builder.
         out.cpu()
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="4d_dynamic_height", shape=(2, 3, 5, 5), dynamic_dim=2
+      ),
+      dict(testcase_name="4d_dynamic_width", shape=(2, 3, 5, 5), dynamic_dim=3),
+      dict(testcase_name="3d_dynamic_height", shape=(3, 5, 5), dynamic_dim=1),
+  )
+  @et.why_tpu_only("Bounded dynamism is a TPU-specific feature.")
+  def test_adaptive_max_pool2d_dynamic_spatial_dim(
+      self, shape: tuple[int, ...], dynamic_dim: int
+  ):
+    with execution_mode.set_eager_mode(EagerMode.DEFER_AND_FUSE):
+      inp = torch.randn(shape, device=et.device())
+      dynamism.mark_dynamic(inp, dynamic_dim, 2, 10)
+      with et.assert_raises_message(
+          NotImplementedError,
+          tpu="""adaptive_max_pool2d(): expected spatial dimensions of input to have static sizes, got dynamic size""",
+      ):
+        out = torch.nn.functional.adaptive_max_pool2d(inp, (2, 2))
+        # cpu() is needed because the error is triggered inside the op builder.
+        out.cpu()
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="2d_4d_non_divisible_h",
+          pool_fn=torch.nn.functional.adaptive_avg_pool2d,
+          op_name="adaptive_avg_pool2d",
+          shape=(2, 3, 5, 5),
+          output_size=(2, 2),
+          dynamic_dim=2,
+      ),
+      dict(
+          testcase_name="2d_4d_divisible_w",
+          pool_fn=torch.nn.functional.adaptive_avg_pool2d,
+          op_name="adaptive_avg_pool2d",
+          shape=(2, 3, 4, 4),
+          output_size=(2, 2),
+          dynamic_dim=3,
+      ),
+      dict(
+          testcase_name="2d_3d_unbatched_h",
+          pool_fn=torch.nn.functional.adaptive_avg_pool2d,
+          op_name="adaptive_avg_pool2d",
+          shape=(3, 5, 5),
+          output_size=(2, 2),
+          dynamic_dim=1,
+      ),
+      dict(
+          testcase_name="3d_5d_non_divisible_d",
+          pool_fn=torch.nn.functional.adaptive_avg_pool3d,
+          op_name="adaptive_avg_pool3d",
+          shape=(2, 3, 5, 5, 5),
+          output_size=(2, 2, 2),
+          dynamic_dim=2,
+      ),
+      dict(
+          testcase_name="3d_5d_divisible_h",
+          pool_fn=torch.nn.functional.adaptive_avg_pool3d,
+          op_name="adaptive_avg_pool3d",
+          shape=(2, 3, 4, 4, 4),
+          output_size=(2, 2, 2),
+          dynamic_dim=3,
+      ),
+      dict(
+          testcase_name="3d_4d_unbatched_w",
+          pool_fn=torch.nn.functional.adaptive_avg_pool3d,
+          op_name="adaptive_avg_pool3d",
+          shape=(3, 5, 5, 5),
+          output_size=(2, 2, 2),
+          dynamic_dim=3,
+      ),
+  )
+  @et.why_tpu_only("Bounded dynamism is a TPU-specific feature.")
+  def test_adaptive_avg_pool_dynamic_spatial_dim(
+      self,
+      pool_fn,
+      op_name: str,
+      shape: tuple[int, ...],
+      output_size: tuple[int, ...],
+      dynamic_dim: int,
+  ):
+    with execution_mode.set_eager_mode(EagerMode.DEFER_AND_FUSE):
+      inp = torch.randn(shape, device=et.device())
+      dynamism.mark_dynamic(inp, dynamic_dim, 2, 10)
+      with et.assert_raises_message(
+          NotImplementedError,
+          tpu=f"""{op_name}(): expected spatial dimensions of input to have static sizes, got dynamic size""",
+      ):
+        out = pool_fn(inp, output_size)
+        # cpu() is needed because the error is triggered inside the op builder.
+        out.cpu()
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="2d_non_divisible_input",
+          bwd_op=torch.ops.aten._adaptive_avg_pool2d_backward,
+          op_name="adaptive_avg_pool2d_backward",
+          inp_shape=(2, 3, 5, 5),
+          grad_shape=(2, 3, 2, 2),
+          mark_grad=False,
+      ),
+      dict(
+          testcase_name="2d_non_divisible_grad_output",
+          bwd_op=torch.ops.aten._adaptive_avg_pool2d_backward,
+          op_name="adaptive_avg_pool2d_backward",
+          inp_shape=(2, 3, 5, 5),
+          grad_shape=(2, 3, 2, 2),
+          mark_grad=True,
+      ),
+      dict(
+          testcase_name="2d_divisible_input",
+          bwd_op=torch.ops.aten._adaptive_avg_pool2d_backward,
+          op_name="adaptive_avg_pool2d_backward",
+          inp_shape=(2, 3, 4, 4),
+          grad_shape=(2, 3, 2, 2),
+          mark_grad=False,
+      ),
+      dict(
+          testcase_name="3d_non_divisible_input",
+          bwd_op=torch.ops.aten._adaptive_avg_pool3d_backward,
+          op_name="adaptive_avg_pool3d_backward",
+          inp_shape=(2, 3, 5, 5, 5),
+          grad_shape=(2, 3, 2, 2, 2),
+          mark_grad=False,
+      ),
+      dict(
+          testcase_name="3d_non_divisible_grad_output",
+          bwd_op=torch.ops.aten._adaptive_avg_pool3d_backward,
+          op_name="adaptive_avg_pool3d_backward",
+          inp_shape=(2, 3, 5, 5, 5),
+          grad_shape=(2, 3, 2, 2, 2),
+          mark_grad=True,
+      ),
+      dict(
+          testcase_name="3d_divisible_grad_output",
+          bwd_op=torch.ops.aten._adaptive_avg_pool3d_backward,
+          op_name="adaptive_avg_pool3d_backward",
+          inp_shape=(2, 3, 4, 4, 4),
+          grad_shape=(2, 3, 2, 2, 2),
+          mark_grad=True,
+      ),
+  )
+  @et.why_tpu_only("Bounded dynamism is a TPU-specific feature.")
+  def test_adaptive_avg_pool_backward_dynamic_spatial_dim(
+      self,
+      bwd_op,
+      op_name: str,
+      inp_shape: tuple[int, ...],
+      grad_shape: tuple[int, ...],
+      mark_grad: bool,
+  ):
+    with execution_mode.set_eager_mode(EagerMode.DEFER_AND_FUSE):
+      inp = torch.randn(inp_shape, device=et.device())
+      grad_out = torch.randn(grad_shape, device=et.device())
+      if mark_grad:
+        dynamism.mark_dynamic(grad_out, 2, 2, 10)
+        tensor_name = "grad_output"
+      else:
+        dynamism.mark_dynamic(inp, 2, 2, 10)
+        tensor_name = "input"
+      with et.assert_raises_message(
+          NotImplementedError,
+          tpu=f"""{op_name}(): expected spatial dimensions of {tensor_name} to have static sizes, got dynamic size""",
+      ):
+        grad_inp = bwd_op(grad_out, inp)
+        # cpu() is needed because the error is triggered inside the op builder.
+        grad_inp.cpu()
 
   @et.why_tpu_only("Bounded dynamism is a TPU-specific feature.")
   def test_convolution_backward_dynamic_channel_dimension(self):
@@ -1481,7 +1800,7 @@ Please use clone() or contiguous() to copy the tensor before writing""",
 
       with et.assert_raises_message(
           NotImplementedError,
-          tpu="""convolution_backward(): expected the convolution result shape inferred at the upper bounds of the lhs operand of type tensor<1x?x8xf32, #stablehlo.bounds<?, 6, ?>> and the rhs operand of type tensor<1x3x6xf32> to be [3, 2, 3], got [3, 6, 3]; only the batch and spatial dimensions of the input (and of grad_output in convolution_backward) may be bounded dynamic""",
+          tpu="""convolution_backward(): expected the convolution result shape inferred at the upper bounds of the lhs operand of a float32 tensor with shape [1, 6, 8] and the rhs operand of a float32 tensor with shape [1, 3, 6] to be [3, 2, 3], got [3, 6, 3]; only the batch and spatial dimensions of the input (and of grad_output in convolution_backward) may be bounded dynamic""",
       ):
         _, grad_weight, _ = torch.ops.aten.convolution_backward(
             grad_output,
@@ -1541,6 +1860,51 @@ Please use clone() or contiguous() to copy the tensor before writing""",
       ):
         torch.nn.functional.embedding_bag(indices, weight, offsets)
 
+  @parameterized.named_parameters(
+      ("dense", "embedding_dense_backward"),
+      ("sparse", "embedding_sparse_backward"),
+  )
+  @et.why_tpu_only("Bounded dynamism is a TPU-specific feature.")
+  def test_embedding_backward_dynamic_shape_arg(self, op_name):
+    op_fn = getattr(torch.ops.aten, op_name)
+    with self.subTest(arg="grad_output"):
+      grad_output = torch.ones(4, 8, dtype=torch.float32, device=et.device())
+      indices = torch.zeros(4, dtype=torch.int64, device=et.device())
+      dynamism.mark_dynamic(grad_output, 0, 2, 8)
+      with et.assert_raises_message(
+          RuntimeError,
+          tpu=f"""{op_name}(): expected all dimensions of the grad_output tensor to be static, got 1 dynamic dimension within shape [4 (up to 8), 8]""",
+      ):
+        op_fn(grad_output, indices, 10, -1, False)
+
+    with self.subTest(arg="indices"):
+      grad_output = torch.ones(4, 8, dtype=torch.float32, device=et.device())
+      indices = torch.zeros(4, dtype=torch.int64, device=et.device())
+      dynamism.mark_dynamic(indices, 0, 2, 8)
+      with et.assert_raises_message(
+          RuntimeError,
+          tpu=f"""{op_name}(): expected all dimensions of the indices tensor to be static, got 1 dynamic dimension within shape [4 (up to 8)]""",
+      ):
+        op_fn(grad_output, indices, 10, -1, False)
+
+  @parameterized.named_parameters(
+      ("self", "self", "[4 (up to 8), 3]"),
+      ("indices", "indices", "[4 (up to 8)]"),
+  )
+  @et.why_tpu_only("Bounded dynamism is a TPU-specific feature.")
+  def test_embedding_renorm_dynamic_shape_arg(self, arg_name, shape_str):
+    weight = torch.ones(4, 3, dtype=torch.float32, device=et.device())
+    indices = torch.zeros(4, dtype=torch.int64, device=et.device())
+    if arg_name == "self":
+      dynamism.mark_dynamic(weight, 0, 2, 8)
+    else:
+      dynamism.mark_dynamic(indices, 0, 2, 8)
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu=f"""embedding_renorm_(): expected all dimensions of the {arg_name} tensor to be static, got 1 dynamic dimension within shape {shape_str}""",
+    ):
+      torch.ops.aten.embedding_renorm_(weight, indices, 1.0, 2.0)
+
   @et.why_tpu_only("Bounded dynamism is a TPU-specific feature.")
   def test_glu_dynamic_split_dim(self):
     with execution_mode.set_eager_mode(EagerMode.DEFER_AND_FUSE):
@@ -1570,6 +1934,22 @@ Please use clone() or contiguous() to copy the tensor before writing""",
       ):
         # cpu() is needed because the error is triggered inside the op builder.
         torch.linalg.solve_triangular(a, b, upper=True).cpu()
+
+  @et.why_tpu_only("Bounded dynamism is a TPU-specific feature.")
+  def test_lu_unpack_mismatched_pivots_batch_upper_bounds(self):
+    with execution_mode.set_eager_mode(EagerMode.DEFER_AND_FUSE):
+      data = torch.eye(4, device=et.device()).unsqueeze(0).repeat(3, 1, 1)
+      pivots = torch.ones(3, 4, dtype=torch.int32, device=et.device())
+      # `data` stays static so the permutation matrix built from it has a
+      # static batch of 3, which mismatches the bounded `pivots` batch.
+      dynamism.mark_dynamic(pivots, 0, 2, 6)
+
+      with et.assert_raises_message(
+          RuntimeError,
+          tpu="""lu_unpack(): expected input and pivots to have matching batch upper bounds at dimension 0, got 3 and 6""",
+      ):
+        # cpu() is needed because the error is triggered inside the op builder.
+        torch.lu_unpack(data, pivots)[0].cpu()
 
   @et.why_tpu_only("Bounded dynamism is a TPU-specific feature.")
   def test_linalg_solve_triangular_mismatched_shared_matrix_upper_bounds(self):
@@ -1610,10 +1990,26 @@ Please use clone() or contiguous() to copy the tensor before writing""",
 
       with et.assert_raises_message(
           RuntimeError,
-          tpu="""linalg_solve_triangular(): cannot mix bounded and static dimensions in broadcast""",
+          tpu="""linalg_solve_triangular(): cannot mix bounded and static dimensions in broadcast at output dimension 0: lhs dimension 0 is static (size 6) and rhs dimension 0 is bounded (size 6)""",
       ):
         # cpu() is needed because the error is triggered inside the op builder.
         torch.linalg.solve_triangular(a, b, upper=True).cpu()
+
+  @et.why_tpu_only("Bounded dynamism is a TPU-specific feature.")
+  def test_scaled_grouped_mm_dynamic_rowwise_scales(self):
+    with execution_mode.set_eager_mode(EagerMode.DEFER_AND_FUSE):
+      a = torch.ones(8, 4, device=et.device())
+      b = torch.ones(2, 4, 6, device=et.device())
+      scale_a = torch.ones(8, device=et.device())
+      scale_b = torch.ones(2, 6, device=et.device())
+      offs = torch.tensor([4, 8], dtype=torch.int32, device=et.device())
+      dynamism.mark_dynamic(a, 0, 2, 16)
+
+      with et.assert_raises_message(
+          NotImplementedError,
+          tpu="""scaled_grouped_mm(): expected static shapes with rowwise scales, got bounded dynamic self of type tensor<?x4xf32, #stablehlo.bounds<16, ?>>""",
+      ):
+        torch._scaled_grouped_mm(a, b, scale_a, scale_b, offs=offs).cpu()
 
   @et.why_tpu_only(
       "aten.linear_backward is only registered for TPU (PrivateUse1), not"
@@ -1644,6 +2040,34 @@ Please use clone() or contiguous() to copy the tensor before writing""",
             inp, grad_out, weight, [True, True, True]
         )
 
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="float8_e4m3fn",
+          dtype=torch.float8_e4m3fn,
+          dtype_str="float8_e4m3fn",
+      ),
+      dict(
+          testcase_name="float8_e5m2",
+          dtype=torch.float8_e5m2,
+          dtype_str="float8_e5m2",
+      ),
+  )
+  @et.why_tpu_only(
+      "aten.linear_backward is only registered for TPU (PrivateUse1), not"
+      " CPU/CUDA."
+  )
+  def test_linear_backward_float8_not_implemented(
+      self, dtype: torch.dtype, dtype_str: str
+  ):
+    inp = torch.empty((2, 4), dtype=dtype, device=et.device())
+    weight = torch.empty((3, 4), dtype=dtype, device=et.device())
+    grad_out = torch.empty((2, 3), dtype=dtype, device=et.device())
+    with et.assert_raises_message(
+        NotImplementedError,
+        tpu=f"""linear_backward(): not implemented for {dtype_str}""",
+    ):
+      torch.ops.aten.linear_backward(inp, grad_out, weight, [True, True, True])
+
   @et.why_tpu_only(
       "Calling aten.einsum with an empty tensor list requires PrivateUse1"
       " redispatch to reach the TPU kernel."
@@ -1659,35 +2083,28 @@ Please use clone() or contiguous() to copy the tensor before writing""",
       )
 
   @et.why_tpu_only(
-      "PyTorch CPU/GPU raises RuntimeError in bmm, whereas TorchTPU raises"
-      " NotImplementedError in einsum."
+      "Packed sub-byte float4_e2m1fn_x2 tensors cannot be transposed across"
+      " dimensions on TPU, so einsum rejects them upfront."
   )
-  def test_einsum_bool_input_error(self):
-    a = torch.ones(2, 3, dtype=torch.bool, device=et.device())
-    b = torch.ones(3, 4, dtype=torch.bool, device=et.device())
+  def test_einsum_float4_non_reducing_error(self):
+    x = torch.zeros((2, 4), dtype=torch.uint8, device=et.device()).view(
+        torch.float4_e2m1fn_x2
+    )
     with et.assert_raises_message(
         NotImplementedError,
-        tpu="""einsum(): expected non-bool dtype, got bool""",
+        tpu="""einsum(): not implemented for float4_e2m1fn_x2""",
     ):
-      torch.einsum("ij,jk->ik", a, b)
+      torch.einsum("ij->ji", x)
 
-  @et.why_tpu_only("Tests TPU-specific mixed-device operand validation.")
-  def test_einsum_mixed_device_error(self):
-    a = torch.ones(2, 3, dtype=torch.float32, device=et.device())
-    b = torch.ones(3, 4, dtype=torch.float32, device="cpu")
-    with et.assert_raises_message(
-        RuntimeError,
-        tpu="""einsum(): expected tensor to be on tpu, got cpu""",
-    ):
-      torch.einsum("ij,jk->ik", a, b)
-
-  @et.why_tpu_only("TODO: investigate why this is TPU-only.")
+  @et.why_tpu_only(
+      "GPU grid_sampler does not validate interpolation_mode on host."
+  )
   def test_grid_sampler_2d_invalid_interpolation_mode(self):
     inp = torch.ones(1, 1, 2, 2, device=et.device())
     grid = torch.zeros(1, 2, 2, 2, device=et.device())
 
     with et.assert_raises_message(
-        RuntimeError,
+        NotImplementedError,
         tpu="""grid_sampler_2d(): expected the interpolation mode to be 0 (bilinear), 1 (nearest), or 2 (bicubic), got 3""",
     ):
       interpolation_mode = 3
@@ -1716,31 +2133,6 @@ Please use clone() or contiguous() to copy the tensor before writing""",
           0,
           False,
           [True, True],
-      )
-
-  @parameterized.named_parameters(
-      ("bool", torch.bool, "bool"),
-      ("int64", torch.int64, "int64"),
-  )
-  @et.why_tpu_only("TODO: make the behavior consistent between TPU and CPU.")
-  def test_elu_backward_unsupported_dtypes(
-      self, dtype: torch.dtype, tpu_dtype_str: str
-  ):
-    grad_output = torch.ones(4, device=et.device(), dtype=dtype)
-
-    alpha = 1.0
-    scale = 1.0
-    input_scale = 1.0
-    is_result = False
-    self_or_result = torch.ones(4, device=et.device())
-
-    with et.assert_raises_message(
-        RuntimeError,
-        tpu="""elu_backward(): expected the grad output dtype to be floating"""
-        f""" point, got {tpu_dtype_str}""",
-    ):
-      torch.ops.aten.elu_backward(
-          grad_output, alpha, scale, input_scale, is_result, self_or_result
       )
 
   @et.why_tpu_only("Bounded dynamism is a TPU-specific feature.")
@@ -1798,9 +2190,50 @@ Please use clone() or contiguous() to copy the tensor before writing""",
           tpu="""scaled_dot_product_fused_attention_overrideable(): expected at most one batch dim not equal to 1 when a batch dim is dynamic, got shape [4, 3, 4, 16, 32]""",
       ):
         # cpu() is needed because the error is triggered inside the op builder.
+        torch.ops.aten._scaled_dot_product_fused_attention_overrideable(
+            query, key, value
+        )[0].cpu()
+
+  @et.why_tpu_only(
+      "Tests TorchTPU bounded-dynamism SDPA batch dimension validation."
+  )
+  def test_scaled_dot_product_attention_mismatched_dynamic_batch_dim(self):
+    with execution_mode.set_eager_mode(EagerMode.DEFER_AND_FUSE):
+      query = torch.ones(2, 4, 16, 32, device=et.device())
+      key = torch.ones(2, 4, 16, 32, device=et.device())
+      value = torch.ones(2, 4, 16, 32, device=et.device())
+      dynamism.mark_dynamic(query, 0, 2, 4)
+
+      with et.assert_raises_message(
+          RuntimeError,
+          tpu="""scaled_dot_product_fused_attention_overrideable(): expected 4D SDPA operands to have matching batch dimension dynamicness and size/bound, got tensor<2x4x16x32xf32> vs target batch size/bound 4 (dynamic)""",
+      ):
+        # cpu() is needed because the error is triggered inside the op builder.
         torch.nn.functional.scaled_dot_product_attention(
             query, key, value
         ).cpu()
+
+  @et.why_tpu_only(
+      "Tests internal _scaled_dot_product_fused_attention_overrideable 5D"
+      " bounded-dynamism batch validation."
+  )
+  def test_scaled_dot_product_fused_attention_overrideable_5d_mismatched_dynamic_batch(
+      self,
+  ):
+    with execution_mode.set_eager_mode(EagerMode.DEFER_AND_FUSE):
+      query = torch.ones(2, 1, 4, 16, 32, device=et.device())
+      key = torch.ones(2, 1, 4, 16, 32, device=et.device())
+      value = torch.ones(2, 1, 4, 16, 32, device=et.device())
+      dynamism.mark_dynamic(query, 0, 2, 4)
+
+      with et.assert_raises_message(
+          RuntimeError,
+          tpu="""scaled_dot_product_fused_attention_overrideable(): expected SDPA operands with rank != 4 to have matching batch dimensions and bounds, got tensor<?x1x4x16x32xf32, #stablehlo.bounds<4, ?, ?, ?, ?>>, tensor<2x1x4x16x32xf32> and tensor<2x1x4x16x32xf32>""",
+      ):
+        # cpu() is needed because the error is triggered inside the op builder.
+        torch.ops.aten._scaled_dot_product_fused_attention_overrideable(
+            query, key, value
+        )[0].cpu()
 
   @et.why_tpu_only(
       "Tests internal _scaled_dot_product_fused_attention_overrideable SHLO"
@@ -1809,13 +2242,13 @@ Please use clone() or contiguous() to copy the tensor before writing""",
   def test_scaled_dot_product_fused_attention_overrideable_mismatched_rank(
       self,
   ):
-    query = torch.ones(2, 4, 16, 32, device=et.device())
-    key = torch.ones(4, 16, 32, device=et.device())
-    value = torch.ones(2, 4, 16, 32, device=et.device())
+    query = torch.ones(2, 3, 4, 16, 32, device=et.device())
+    key = torch.ones(3, 4, 16, 32, device=et.device())
+    value = torch.ones(2, 3, 4, 16, 32, device=et.device())
 
     with et.assert_raises_message(
         RuntimeError,
-        tpu="""scaled_dot_product_fused_attention_overrideable(): expected query, key and value to have the same rank >= 3, got 4, 3 and 4""",
+        tpu="""scaled_dot_product_fused_attention_overrideable(): expected query, key and value to have matching batch dims with rank >= 3 or broadcastable 3D/4D ranks, got 5, 4 and 5""",
     ):
       # cpu() is needed because the error is triggered inside the op builder.
       torch.ops.aten._scaled_dot_product_fused_attention_overrideable(
@@ -2219,13 +2652,9 @@ Please use clone() or contiguous() to copy the tensor before writing""",
 
   @et.why_tpu_only("Dynamic compilation is TPU-only.")
   def test_get_dynamic_pad_module_empty_shapes(self):
-    expected = re.compile(
-        r".*get_dynamic_pad_module\(\): dynamic_pad_module requires at least"
-        r" one shape\..*"
-    )
     with et.assert_raises_message(
         RuntimeError,
-        tpu=expected,
+        tpu="""get_dynamic_pad_module(): failed to build MLIR module: expected at least one shape, got 0""",
     ):
       tpu_torch_compile.get_dynamic_pad_module([], [])
 
@@ -2235,7 +2664,7 @@ Please use clone() or contiguous() to copy the tensor before writing""",
   def test_get_default_layout_0d_fp4(self):
     with et.assert_raises_message(
         RuntimeError,
-        tpu="""get_default_layout(): tensors of float4_e2m1fn_x2 dtype must be at least 1D""",
+        tpu="""get_default_layout(): expected tensors of float4_e2m1fn_x2 dtype to have at least 1 dimension, got 0""",
     ):
       tpu_torch_compile.get_default_layout(torch.float4_e2m1fn_x2, [])
 
@@ -2784,6 +3213,30 @@ Please use clone() or contiguous() to copy the tensor before writing""",
     ):
       with execution_mode.set_eager_mode(EagerMode.DEFER_AND_FUSE):
         torch.ops.higher_order.scan(gm, [init], [xs], [])
+
+  @et.why_tpu_only(
+      "TPU scan uses an int32 loop counter and rejects static scan dims >"
+      " INT32_MAX."
+  )
+  def test_scan_static_dim_exceeds_int32_max(self):
+    """Tests higher_order.scan rejects a static scan dim exceeding INT32_MAX."""
+
+    class Step(torch.nn.Module):
+
+      def forward(self, carry: torch.Tensor, x: torch.Tensor):
+        return carry + x, carry - x
+
+    device = et.device()
+    gm = torch.fx.symbolic_trace(Step())
+    init = torch.zeros((1,), dtype=torch.int8, device=device)
+    xs = torch.empty((2**31, 1), dtype=torch.int8, device=device)
+    with et.assert_raises_message(
+        NotImplementedError,
+        tpu="""create_scan_op(): expected scan dimension size to be <= 2147483647, got 2147483648""",
+    ):
+      with execution_mode.set_eager_mode(EagerMode.DEFER_AND_FUSE):
+        carry, _ = torch.ops.higher_order.scan(gm, [init], [xs], [])
+        carry.cpu()
 
   @et.why_tpu_only("For testing TPU compile API validation.")
   def test_missing_input_to_build_mlir(self):
@@ -3467,6 +3920,240 @@ module {
           maximize=False,
       )
 
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="default_grads",
+          num_params=4,
+          num_grads=1,
+          num_state_sums=4,
+          use_tensor_lr=False,
+          expected_msg="""fused_adagrad_(): expected grads to have size 4, got 1""",
+      ),
+      dict(
+          testcase_name="tensor_lr_grads",
+          num_params=2,
+          num_grads=1,
+          num_state_sums=2,
+          use_tensor_lr=True,
+          expected_msg="""fused_adagrad_(): expected grads to have size 2, got 1""",
+      ),
+      dict(
+          testcase_name="default_state_sums",
+          num_params=2,
+          num_grads=2,
+          num_state_sums=1,
+          use_tensor_lr=False,
+          expected_msg="""fused_adagrad_(): expected state_sums to have size 2, got 1""",
+      ),
+      dict(
+          testcase_name="tensor_lr_state_sums",
+          num_params=2,
+          num_grads=2,
+          num_state_sums=1,
+          use_tensor_lr=True,
+          expected_msg="""fused_adagrad_(): expected state_sums to have size 2, got 1""",
+      ),
+  )
+  @et.why_tpu_only(
+      "GPU missing check: undefined behavior (out-of-bounds read) does not"
+      " consistently crash and leads to flakiness."
+  )
+  def test_fused_adagrad_mismatched_list_size(
+      self, num_params, num_grads, num_state_sums, use_tensor_lr, expected_msg
+  ):
+    device = et.device()
+    params = [
+        torch.tensor([val], dtype=torch.float32, device=device)
+        for val in (1.0, 2.0, 2.0, 2.0)[:num_params]
+    ]
+    grads = [
+        torch.tensor([val], dtype=torch.float32, device=device)
+        for val in (0.1, 0.2)[:num_grads]
+    ]
+    state_sums = [
+        torch.tensor([0.0], dtype=torch.float32, device=device)
+        for _ in range(num_state_sums)
+    ]
+    state_steps = [
+        torch.tensor([val], dtype=torch.float32, device=device)
+        for val in (1.0, 2.0, 2.0, 2.0)[:num_params]
+    ]
+    if use_tensor_lr:
+      op = torch.ops.aten._fused_adagrad_.tensor_lr
+      lr = torch.tensor(0.1, dtype=torch.float32, device=device)
+    else:
+      op = torch.ops.aten._fused_adagrad_.default
+      lr = 0.1
+
+    with et.assert_raises_message(RuntimeError, tpu=expected_msg):
+      op(
+          params,
+          grads,
+          state_sums,
+          state_steps,
+          lr=lr,
+          lr_decay=0.0,
+          weight_decay=0.01,
+          eps=1e-10,
+          maximize=False,
+      )
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="grads",
+          num_grads=1,
+          num_momentum_buffers=2,
+          expected_msg="""fused_sgd_(): expected grads to have the same number of tensors as self, got 1""",
+      ),
+      dict(
+          testcase_name="momentum_buffer_list",
+          num_grads=2,
+          num_momentum_buffers=1,
+          expected_msg="""fused_sgd_(): expected momentum_buffer_list to have the same number of tensors as self, got 1""",
+      ),
+  )
+  @et.why_tpu_only(
+      "GPU missing check: undefined behavior (out-of-bounds read) does not"
+      " consistently crash and leads to flakiness."
+  )
+  def test_fused_sgd_mismatched_list_size(
+      self, num_grads, num_momentum_buffers, expected_msg
+  ):
+    device = et.device()
+    params = [
+        torch.tensor([val], dtype=torch.float32, device=device)
+        for val in (1.0, 2.0)
+    ]
+    grads = [
+        torch.tensor([val], dtype=torch.float32, device=device)
+        for val in (0.1, 0.2)[:num_grads]
+    ]
+    momentum_buffers = [
+        torch.tensor([0.0], dtype=torch.float32, device=device)
+        for _ in range(num_momentum_buffers)
+    ]
+
+    with et.assert_raises_message(RuntimeError, tpu=expected_msg):
+      torch.ops.aten._fused_sgd_.default(
+          params,
+          grads,
+          momentum_buffers,
+          weight_decay=0.01,
+          momentum=0.9,
+          lr=0.1,
+          dampening=0.0,
+          nesterov=False,
+          maximize=False,
+          is_first_step=False,
+      )
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="adam_state_steps",
+          op_kind="adam",
+          arg_name="state_steps",
+      ),
+      dict(testcase_name="adam_lr", op_kind="adam", arg_name="lr"),
+      dict(
+          testcase_name="adam_grad_scale", op_kind="adam", arg_name="grad_scale"
+      ),
+      dict(
+          testcase_name="adam_found_inf", op_kind="adam", arg_name="found_inf"
+      ),
+      dict(
+          testcase_name="adamw_state_steps",
+          op_kind="adamw",
+          arg_name="state_steps",
+      ),
+      dict(testcase_name="adamw_lr", op_kind="adamw", arg_name="lr"),
+      dict(
+          testcase_name="adamw_grad_scale",
+          op_kind="adamw",
+          arg_name="grad_scale",
+      ),
+      dict(
+          testcase_name="adamw_found_inf", op_kind="adamw", arg_name="found_inf"
+      ),
+      dict(
+          testcase_name="adagrad_state_steps",
+          op_kind="adagrad",
+          arg_name="state_steps",
+      ),
+      dict(testcase_name="adagrad_lr", op_kind="adagrad", arg_name="lr"),
+      dict(
+          testcase_name="adagrad_grad_scale",
+          op_kind="adagrad",
+          arg_name="grad_scale",
+      ),
+      dict(
+          testcase_name="adagrad_found_inf",
+          op_kind="adagrad",
+          arg_name="found_inf",
+      ),
+      dict(testcase_name="sgd_lr", op_kind="sgd", arg_name="lr"),
+      dict(
+          testcase_name="sgd_grad_scale", op_kind="sgd", arg_name="grad_scale"
+      ),
+      dict(testcase_name="sgd_found_inf", op_kind="sgd", arg_name="found_inf"),
+  )
+  @et.why_tpu_only(
+      "GPU does not validate that state_steps, lr, grad_scale, or found_inf "
+      "have numel == 1 and silently reads element 0."
+  )
+  def test_fused_optimizer_non_scalar_step_or_scale(self, op_kind, arg_name):
+    device = et.device()
+    params = [torch.ones(4, dtype=torch.float32, device=device)]
+    grads = [torch.ones(4, dtype=torch.float32, device=device)]
+    state1 = [torch.zeros(4, dtype=torch.float32, device=device)]
+    state2 = [torch.zeros(4, dtype=torch.float32, device=device)]
+    bad_scalar = torch.ones(2, dtype=torch.float32, device=device)
+    steps = [
+        bad_scalar
+        if arg_name == "state_steps"
+        else torch.tensor(1.0, dtype=torch.float32, device=device)
+    ]
+    grad_scale = bad_scalar if arg_name == "grad_scale" else None
+    found_inf = bad_scalar if arg_name == "found_inf" else None
+    target_name = "state_steps[0]" if arg_name == "state_steps" else arg_name
+
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu=f"""fused_{op_kind}_(): expected {target_name} to be a 1-element tensor, got shape [2]""",
+    ):
+      _call_fused_optimizer(
+          op_kind,
+          params,
+          grads,
+          state1,
+          state2,
+          steps,
+          lr=bad_scalar if arg_name == "lr" else None,
+          grad_scale=grad_scale,
+          found_inf=found_inf,
+      )
+
+  @parameterized.named_parameters(
+      dict(testcase_name="adam", op_kind="adam"),
+      dict(testcase_name="adamw", op_kind="adamw"),
+      dict(testcase_name="adagrad", op_kind="adagrad"),
+  )
+  @et.why_tpu_only(
+      "GPU reinterprets state_steps bytes as float* without validating dtype."
+  )
+  def test_fused_optimizer_complex_state_steps(self, op_kind):
+    device = et.device()
+    params = [torch.ones(4, dtype=torch.float32, device=device)]
+    grads = [torch.ones(4, dtype=torch.float32, device=device)]
+    state1 = [torch.zeros(4, dtype=torch.float32, device=device)]
+    state2 = [torch.zeros(4, dtype=torch.float32, device=device)]
+    steps = [torch.tensor(1.0 + 0.0j, dtype=torch.complex64, device=device)]
+
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu=f"""fused_{op_kind}_(): expected state_steps[0] to have a real numeric dtype, got complex64""",
+    ):
+      _call_fused_optimizer(op_kind, params, grads, state1, state2, steps)
+
   @et.why_tpu_only(
       "Custom op sparse_dense_matmul_grad_with_adagrad is TPU only."
   )
@@ -3830,6 +4517,7 @@ module {
 
     with et.assert_raises_message(
         RuntimeError,
+        # No "sparse_gather(): " prefix because the device is "meta".
         tpu="""expected row_pointers to be a 1D tensor, got a 2D tensor of shape [1, 2]""",
     ):
       torch.tpu.ops.sparse_gather(row_pointers_2d, indices, operand, 8)
@@ -3842,6 +4530,7 @@ module {
 
     with et.assert_raises_message(
         RuntimeError,
+        # No "sparse_gather(): " prefix because the device is "meta".
         tpu="""expected indices to be a 1D tensor, got a 2D tensor of shape [1, 8]""",
     ):
       torch.tpu.ops.sparse_gather(row_pointers, indices_2d, operand, 8)
@@ -3854,6 +4543,7 @@ module {
 
     with et.assert_raises_message(
         RuntimeError,
+        # No "sparse_gather(): " prefix because the device is "meta".
         tpu="""expected operand to be a 2D tensor, got a 1D tensor of shape [10]""",
     ):
       torch.tpu.ops.sparse_gather(row_pointers, indices, operand_1d, 8)
@@ -3866,6 +4556,7 @@ module {
 
     with et.assert_raises_message(
         RuntimeError,
+        # No "sparse_gather(): " prefix because the device is "meta".
         tpu="""expected indices length to match the maximum number of non-zeroes, i.e. row_pointers length * maximum number of non-zeroes per row (2 * 8 = 16), got 7""",
     ):
       torch.tpu.ops.sparse_gather(row_pointers, indices_wrong_len, operand, 8)
@@ -3875,6 +4566,7 @@ module {
     row_pointers_2d = torch.tensor([[0, 8]], dtype=torch.int32, device="meta")
     with et.assert_raises_message(
         RuntimeError,
+        # No "sparse_iota(): " prefix because the device is "meta".
         tpu="""expected row_pointers to be a 1D tensor, got a 2D tensor of shape [1, 2]""",
     ):
       torch.tpu.ops.sparse_iota(row_pointers_2d, 2048, 256)
@@ -3886,6 +4578,7 @@ module {
     )
     with et.assert_raises_message(
         RuntimeError,
+        # No "sparse_iota(): " prefix because the device is "meta".
         tpu="""expected row_pointers dtype to be int32, got float32""",
     ):
       torch.tpu.ops.sparse_iota(row_pointers_float, 2048, 256)
@@ -3895,6 +4588,7 @@ module {
     row_pointers = torch.tensor([0, 8], dtype=torch.int32, device="meta")
     with et.assert_raises_message(
         RuntimeError,
+        # No "sparse_iota(): " prefix because the device is "meta".
         tpu="""expected max_non_zeroes to be positive, got 0""",
     ):
       torch.tpu.ops.sparse_iota(row_pointers, 0, 256)
@@ -3904,6 +4598,7 @@ module {
     row_pointers = torch.tensor([0, 8], dtype=torch.int32, device="meta")
     with et.assert_raises_message(
         RuntimeError,
+        # No "sparse_iota(): " prefix because the device is "meta".
         tpu="""expected max_non_zeroes_per_row to be positive, got 0""",
     ):
       torch.tpu.ops.sparse_iota(row_pointers, 2048, 0)
@@ -3915,6 +4610,7 @@ module {
     stacked_1d = torch.empty(64, device="meta", dtype=torch.float32)
     with et.assert_raises_message(
         RuntimeError,
+        # No "sparse_dense_matmul_activation_unstack(): " prefix because the device is "meta".
         tpu="""expected stacked_activations to be a 2D tensor, got a 1D tensor of shape [64]""",
     ):
       torch.tpu.ops.sparse_dense_matmul_activation_unstack(
@@ -3928,6 +4624,7 @@ module {
     stacked_int = torch.empty(64, 32, device="meta", dtype=torch.int32)
     with et.assert_raises_message(
         RuntimeError,
+        # No "sparse_dense_matmul_activation_unstack(): " prefix because the device is "meta".
         tpu="""expected stacked_activations to have float32 dtype, got int32""",
     ):
       torch.tpu.ops.sparse_dense_matmul_activation_unstack(
@@ -3941,7 +4638,8 @@ module {
     stacked_2d = torch.empty(64, 32, device="meta", dtype=torch.float32)
     with et.assert_raises_message(
         RuntimeError,
-        tpu="""expected at least one feature, but per_feature_batch_sizes is empty""",
+        # No "sparse_dense_matmul_activation_unstack(): " prefix because the device is "meta".
+        tpu="""expected at least one feature in per_feature_batch_sizes, got 0""",
     ):
       torch.tpu.ops.sparse_dense_matmul_activation_unstack(stacked_2d, [], [])
 
@@ -3954,6 +4652,7 @@ module {
     stacked_2d = torch.empty(64, 32, device="meta", dtype=torch.float32)
     with et.assert_raises_message(
         RuntimeError,
+        # No "sparse_dense_matmul_activation_unstack(): " prefix because the device is "meta".
         tpu="""expected per_feature_batch_sizes and per_feature_dims to have the same size, got 1 and 2""",
     ):
       torch.tpu.ops.sparse_dense_matmul_activation_unstack(
@@ -3969,6 +4668,7 @@ module {
     stacked_2d = torch.empty(64, 32, device="meta", dtype=torch.float32)
     with et.assert_raises_message(
         RuntimeError,
+        # No "sparse_dense_matmul_activation_unstack(): " prefix because the device is "meta".
         tpu="""expected per_feature_batch_sizes[1] to be positive, got 0""",
     ):
       torch.tpu.ops.sparse_dense_matmul_activation_unstack(
@@ -3982,6 +4682,7 @@ module {
     stacked_2d = torch.empty(64, 32, device="meta", dtype=torch.float32)
     with et.assert_raises_message(
         RuntimeError,
+        # No "sparse_dense_matmul_activation_unstack(): " prefix because the device is "meta".
         tpu="""expected per_feature_dims[0] to be positive, got 0""",
     ):
       torch.tpu.ops.sparse_dense_matmul_activation_unstack(
@@ -3997,7 +4698,8 @@ module {
     stacked_2d = torch.empty(64, 32, device="meta", dtype=torch.float32)
     with et.assert_raises_message(
         RuntimeError,
-        tpu="""expected stacked_activations dim 0 (64) to match total stacked batch size (48)""",
+        # No "sparse_dense_matmul_activation_unstack(): " prefix because the device is "meta".
+        tpu="""expected stacked_activations dim 0 to match total stacked batch size (48), got 64""",
     ):
       torch.tpu.ops.sparse_dense_matmul_activation_unstack(
           stacked_2d, [32, 16], [16, 32]
@@ -4012,7 +4714,8 @@ module {
     stacked_2d = torch.empty(64, 32, device="meta", dtype=torch.float32)
     with et.assert_raises_message(
         RuntimeError,
-        tpu="""expected per_feature_dims[1] (48) to be at most stacked_embedding_dim (32)""",
+        # No "sparse_dense_matmul_activation_unstack(): " prefix because the device is "meta".
+        tpu="""expected per_feature_dims[1] to be at most stacked_embedding_dim (32), got 48""",
     ):
       torch.tpu.ops.sparse_dense_matmul_activation_unstack(
           stacked_2d, [32, 32], [16, 48]
@@ -4023,6 +4726,7 @@ module {
     g_1d = torch.empty(32, device="meta", dtype=torch.float32)
     with et.assert_raises_message(
         RuntimeError,
+        # No "sparse_dense_matmul_gradient_stack(): " prefix because the device is "meta".
         tpu="""expected unstacked_gradients[0] to be a 2D tensor, got a 1D tensor of shape [32]""",
     ):
       torch.tpu.ops.sparse_dense_matmul_gradient_stack([g_1d], 32, 32)
@@ -4033,6 +4737,7 @@ module {
     g2_int = torch.empty(32, 32, device="meta", dtype=torch.int32)
     with et.assert_raises_message(
         RuntimeError,
+        # No "sparse_dense_matmul_gradient_stack(): " prefix because the device is "meta".
         tpu="""expected unstacked_gradients[1] to have float32 dtype, got int32""",
     ):
       torch.tpu.ops.sparse_dense_matmul_gradient_stack([g1, g2_int], 64, 32)
@@ -4043,6 +4748,7 @@ module {
     g2 = torch.empty(32, 32, device="meta", dtype=torch.float32)
     with et.assert_raises_message(
         RuntimeError,
+        # No "sparse_dense_matmul_gradient_stack(): " prefix because the device is "meta".
         tpu="""expected stacked_batch_size to be positive, got 0""",
     ):
       torch.tpu.ops.sparse_dense_matmul_gradient_stack([g1, g2], 0, 32)
@@ -4055,6 +4761,7 @@ module {
     g2 = torch.empty(32, 32, device="meta", dtype=torch.float32)
     with et.assert_raises_message(
         RuntimeError,
+        # No "sparse_dense_matmul_gradient_stack(): " prefix because the device is "meta".
         tpu="""expected stacked_feature_dim to be positive, got 0""",
     ):
       torch.tpu.ops.sparse_dense_matmul_gradient_stack([g1, g2], 64, 0)
@@ -4065,7 +4772,8 @@ module {
     g2 = torch.empty(32, 32, device="meta", dtype=torch.float32)
     with et.assert_raises_message(
         RuntimeError,
-        tpu="""expected sum of unstacked gradient batch sizes (64) to match stacked_batch_size (60)""",
+        # No "sparse_dense_matmul_gradient_stack(): " prefix because the device is "meta".
+        tpu="""expected sum of unstacked gradient batch sizes to match stacked_batch_size (60), got 64""",
     ):
       torch.tpu.ops.sparse_dense_matmul_gradient_stack([g1, g2], 60, 32)
 
@@ -4075,7 +4783,8 @@ module {
     g2 = torch.empty(32, 32, device="meta", dtype=torch.float32)
     with et.assert_raises_message(
         RuntimeError,
-        tpu="""expected unstacked_gradients[1] dim 1 (32) to be at most stacked_feature_dim (24)""",
+        # No "sparse_dense_matmul_gradient_stack(): " prefix because the device is "meta".
+        tpu="""expected unstacked_gradients[1] dim 1 to be at most stacked_feature_dim (24), got 32""",
     ):
       torch.tpu.ops.sparse_dense_matmul_gradient_stack([g1, g2], 64, 24)
 
@@ -4180,6 +4889,30 @@ module {
       torch.tpu.ops.sparse_map_row(
           [dummy], [1], [], "mlir", [dummy], 16, 0, 8, 0.5, 0
       )
+
+  @et.why_tpu_only(
+      "PyTorch GPU sparse add_ and add.out do not run alpha_check for boolean"
+      " alpha on float tensors."
+  )
+  def test_sparse_coo_add_bool_alpha_inplace_and_out(self):
+    indices = torch.tensor([[0, 1], [1, 2]], device="tpu")
+    values = torch.tensor([1.0, 2.0], device="tpu")
+    sp = torch.sparse_coo_tensor(indices, values, (2, 3), device="tpu")
+
+    with self.subTest("add_inplace_float_bool_alpha"):
+      with et.assert_raises_message(
+          RuntimeError,
+          tpu="""add_(): boolean alpha only supported for boolean results""",
+      ):
+        sp.clone().add_(sp, alpha=True)
+
+    with self.subTest("add_out_float_bool_alpha"):
+      out_sp = torch.empty_like(sp)
+      with et.assert_raises_message(
+          RuntimeError,
+          tpu="""add(): boolean alpha only supported for boolean results""",
+      ):
+        torch.add(sp, sp, alpha=True, out=out_sp)
 
   @et.why_tpu_only("Sparse operations fallback to SparsePrivateUse1 on TPU.")
   def test_sparse_ops_not_supported(self):
@@ -4309,13 +5042,6 @@ module {
       ):
         torch.neg(sp, out=sp_i32)
 
-    with self.subTest("sub_sparse_bool"):
-      with et.assert_raises_message(
-          RuntimeError,
-          tpu="""sub(): expected non-bool tensors for subtraction, got bool and bool""",
-      ):
-        torch.sub(sp_bool, sp_bool)
-
     with self.subTest("to_dense_sparse_dtype"):
       with et.assert_raises_message(
           RuntimeError,
@@ -4371,6 +5097,71 @@ module {
         torch.ops.aten.embedding_sparse_backward(
             torch.ones(2, 3, device="tpu"),
             torch.tensor([0.0, 1.0], dtype=torch.float32, device="tpu"),
+            5,
+            -1,
+            False,
+        )
+
+    with self.subTest("embedding_sparse_backward_float8_grad_output"):
+      with et.assert_raises_message(
+          NotImplementedError,
+          tpu="""embedding_sparse_backward(): not implemented for float8_e4m3fn""",
+      ):
+        torch.ops.aten.embedding_sparse_backward(
+            torch.ones(2, 3, device="tpu").to(torch.float8_e4m3fn),
+            torch.tensor([0, 1], dtype=torch.long, device="tpu"),
+            5,
+            -1,
+            False,
+        )
+
+    with self.subTest("embedding_sparse_backward_0d_grad_output"):
+      with et.assert_raises_message(
+          IndexError,
+          tpu="""embedding_sparse_backward(): expected grad_output to have at least 1 dimension, got 0D""",
+      ):
+        torch.ops.aten.embedding_sparse_backward(
+            torch.tensor(1.0, device="tpu"),
+            torch.tensor(0, dtype=torch.long, device="tpu"),
+            5,
+            -1,
+            False,
+        )
+
+    with self.subTest("embedding_sparse_backward_negative_num_weights"):
+      with et.assert_raises_message(
+          RuntimeError,
+          tpu="""embedding_sparse_backward(): expected num_weights to be >= 0, got -1""",
+      ):
+        torch.ops.aten.embedding_sparse_backward(
+            torch.ones(2, 3, device="tpu"),
+            torch.tensor([0, 1], dtype=torch.long, device="tpu"),
+            -1,
+            -1,
+            False,
+        )
+
+    with self.subTest("embedding_sparse_backward_grad_shape_mismatch"):
+      with et.assert_raises_message(
+          RuntimeError,
+          tpu="""embedding_sparse_backward(): expected grad_output leading dimensions to have 2 elements matching indices shape [2], got grad_output shape [3, 3]""",
+      ):
+        torch.ops.aten.embedding_sparse_backward(
+            torch.ones(3, 3, device="tpu"),
+            torch.tensor([0, 1], dtype=torch.long, device="tpu"),
+            5,
+            -1,
+            False,
+        )
+
+    with self.subTest("embedding_sparse_backward_cpu_indices"):
+      with et.assert_raises_message(
+          RuntimeError,
+          tpu="""embedding_sparse_backward(): expected tensor to be on tpu, got cpu""",
+      ):
+        torch.ops.aten.embedding_sparse_backward(
+            torch.ones(2, 3, device="tpu"),
+            torch.tensor([0, 1], dtype=torch.long, device="cpu"),
             5,
             -1,
             False,
@@ -4460,6 +5251,71 @@ module {
             -1,
         )
 
+  @et.why_tpu_only(
+      "CUDA reads grad/offset2bag as flat pointers without rank checks and does"
+      " not recompute empty offset2bag from offsets; TPU validates tensor ranks"
+      " and offsets length."
+  )
+  def test_embedding_bag_backward_tpu_shape_checks(self):
+    grad = torch.randn(2, 3, device="tpu")
+    weight = torch.randn(5, 3, device="tpu")
+    indices = torch.tensor([0, 1], dtype=torch.long, device="tpu")
+    offsets = torch.tensor([0, 1], dtype=torch.long, device="tpu")
+    o2b = torch.tensor([0, 1], dtype=torch.long, device="tpu")
+    o2b_2d = torch.tensor([[0, 1]], dtype=torch.long, device="tpu")
+    bs = torch.tensor([1, 1], dtype=torch.long, device="tpu")
+    maxi = torch.tensor([0, 1], dtype=torch.long, device="tpu")
+
+    with self.subTest("dense_backward_grad_not_2d"):
+      grad_1d = torch.randn(3, device="tpu")
+      with et.assert_raises_message(
+          RuntimeError,
+          tpu="""embedding_bag_dense_backward(): expected grad to be 2D, got 1D""",
+      ):
+        torch.ops.aten._embedding_bag_dense_backward(
+            grad_1d, indices, o2b, bs, maxi, 5, False, 0, None, -1
+        )
+
+    with self.subTest("dense_backward_offset2bag_not_1d"):
+      with et.assert_raises_message(
+          RuntimeError,
+          tpu="""embedding_bag_dense_backward(): expected offset2bag to be 1D, got 2D""",
+      ):
+        torch.ops.aten._embedding_bag_dense_backward(
+            grad, indices, o2b_2d, bs, maxi, 5, False, 0, None, -1
+        )
+
+    with self.subTest("psw_backward_offset2bag_not_1d"):
+      with et.assert_raises_message(
+          RuntimeError,
+          tpu="""embedding_bag_per_sample_weights_backward(): expected offset2bag to be 1D, got 2D""",
+      ):
+        torch.ops.aten._embedding_bag_per_sample_weights_backward(
+            grad, weight, indices, offsets, o2b_2d, 0, -1
+        )
+
+    with self.subTest("psw_backward_empty_o2b_offsets_not_1d"):
+      empty_o2b = torch.empty(0, dtype=torch.long, device="tpu")
+      offsets_2d = torch.tensor([[0, 1]], dtype=torch.long, device="tpu")
+      with et.assert_raises_message(
+          RuntimeError,
+          tpu="""embedding_bag_per_sample_weights_backward(): expected offsets to be 1D, got 2D""",
+      ):
+        torch.ops.aten._embedding_bag_per_sample_weights_backward(
+            grad, weight, indices, offsets_2d, empty_o2b, 0, -1
+        )
+
+    with self.subTest("psw_backward_empty_o2b_offsets_too_short"):
+      empty_o2b = torch.empty(0, dtype=torch.long, device="tpu")
+      short_offsets = torch.tensor([0], dtype=torch.long, device="tpu")
+      with et.assert_raises_message(
+          RuntimeError,
+          tpu="""embedding_bag_per_sample_weights_backward(): expected offsets length >= batch size (2), got 1""",
+      ):
+        torch.ops.aten._embedding_bag_per_sample_weights_backward(
+            grad, weight, indices, short_offsets, empty_o2b, 0, -1
+        )
+
   @et.why_tpu_only("PReLU weight shape broadcastability check on TPU.")
   def test_prelu_kernel_weight_shape_not_broadcastable(self):
     self_tensor = torch.ones(2, 3, device=et.device(), dtype=torch.float32)
@@ -4511,129 +5367,81 @@ module {
           a, b, scale_a, scale_b, scale_result=scale_result, offs=offs
       )
 
+  @et.why_tpu_only(
+      "GPU supports BlockWise1x32 (3) and BlockWise1x16 (2) scaling recipes."
+      " TPU only supports TensorWise (0) and RowWise (1)."
+  )
+  def test_scaled_grouped_mm_v2_blockwise_recipe(self):
+    # GPU mxfp8_mxfp8 recipe.
+    # BlockWise1x32 (repr: 3) and SWIZZLE_32_4_4 (repr: 1).
+    dtype = torch.float8_e4m3fn
+    scale_dtype = torch.float8_e8m0fnu
+
+    a = torch.randn(16, 32, device=et.device()).to(dtype)
+    b = torch.randn(2, 128, 32, device=et.device()).to(dtype).transpose(-2, -1)
+    scale_a = [torch.ones(128, 4, dtype=scale_dtype, device=et.device())]
+    recipe_a = [3]
+    swizzle_a = [1]
+    scale_b = [torch.ones(2, 512, dtype=scale_dtype, device=et.device())]
+    recipe_b = [3]
+    swizzle_b = [1]
+    offs = torch.tensor([8, 16], dtype=torch.int32, device=et.device())
+
+    with et.assert_raises_message(
+        NotImplementedError,
+        tpu="""scaled_grouped_mm_v2(): expected scaling recipe for scale_a to be TensorWise or RowWise, got 3""",
+    ):
+      torch.ops.aten._scaled_grouped_mm_v2(
+          a,
+          b,
+          scale_a,
+          recipe_a,
+          swizzle_a,
+          scale_b,
+          recipe_b,
+          swizzle_b,
+          offs=offs,
+      )
+
   @parameterized.named_parameters(
-      (
-          "contraction_dim_size",
-          {"contraction_dim": [1]},
-          "expected contraction_dim list to contain exactly 2 elements, got 1",
-      ),
-      (
-          "contraction_dim_value",
-          {"contraction_dim": [0, 1]},
-          "expected contraction_dim to be [-1, -2], got [0, 1]",
-      ),
-      (
-          "scale_a_size",
-          {"scale_a": []},
-          "expected scale_a list to contain exactly 1 tensor, got 0",
-      ),
-      (
-          "scale_b_size",
-          {"scale_b": []},
-          "expected scale_b list to contain exactly 1 tensor, got 0",
-      ),
-      (
-          "recipe_a_size",
-          {"recipe_a": [0, 0]},
-          "expected recipe_a list to contain exactly 1 recipe, got 2",
-      ),
-      (
-          "recipe_b_size",
-          {"recipe_b": [0, 0]},
-          "expected recipe_b list to contain exactly 1 recipe, got 2",
-      ),
-      (
-          "swizzle_a_size",
-          {"swizzle_a": [0, 0]},
-          "expected swizzle_a list to contain at most 1 swizzle mode, got 2",
-      ),
-      (
-          "swizzle_b_size",
-          {"swizzle_b": [0, 0]},
-          "expected swizzle_b list to contain at most 1 swizzle mode, got 2",
-      ),
-      (
-          "blockwise_recipe",
-          {"recipe_a": [2]},  # at::blas::ScalingType::BlockWise1x16.
-          (
-              "expected scaling recipe for scale_a to be TensorWise or RowWise,"
-              " got 2"
-          ),
-      ),
-      (
-          "unsupported_recipe",
-          {"recipe_b": [3]},  # at::blas::ScalingType::BlockWise1x32.
-          (
-              "expected scaling recipe for scale_b to be TensorWise or RowWise,"
-              " got 3"
-          ),
-      ),
-      (
-          "mismatched_recipes",
-          {"recipe_b": [1]},  # RowWise vs TensorWise.
-          "expected recipe_a and recipe_b to match, got 0 and 1",
-      ),
-      (
-          "scale_recipe_mismatch",
-          {"recipe_a": [1], "recipe_b": [1]},  # RowWise with scalar scales.
-          (
-              "expected scale_a and scale_b shapes to match scaling recipe 1,"
-              " got scale_a [] and scale_b []"
-          ),
-      ),
-      (
-          "swizzle_a",
-          {"swizzle_a": [1]},  # at::blas::SwizzleType::SWIZZLE_32_4_4.
-          "expected swizzle_a to be NO_SWIZZLE, got 1",
-      ),
-      (
-          "swizzle_b",
-          {"swizzle_b": [1]},
-          "expected swizzle_b to be NO_SWIZZLE, got 1",
-      ),
+      dict(testcase_name="a", swizzle_arg="swizzle_a"),
+      dict(testcase_name="b", swizzle_arg="swizzle_b"),
   )
   @et.why_tpu_only(
-      "GPU _scaled_grouped_mm_v2 supports these recipes, swizzles and options."
+      "GPU ignores swizzle list length under row-wise scaling. TPU requires"
+      " swizzle list size <= 1."
   )
-  def test_scaled_grouped_mm_v2_unsupported_args(
-      self, overrides: Mapping[str, Any], message: str
+  def test_scaled_grouped_mm_v2_rowwise_rowwise_swizzle_size(
+      self, swizzle_arg: str
   ):
-    a = torch.randn(16, 8, device=et.device())
-    b = torch.randn(2, 8, 8, device=et.device())
-    scale = torch.tensor(1.0, device=et.device())
-    offs = torch.tensor([8, 16], dtype=torch.int32, device=et.device())
-    # Valid TensorWise (0), NO_SWIZZLE (0) args; `overrides` breaks one.
-    kwargs = {
-        "scale_a": [scale],
-        "recipe_a": [0],
-        "swizzle_a": [0],
-        "scale_b": [scale],
-        "recipe_b": [0],
-        "swizzle_b": [0],
-        "offs": offs,
-    }
-    kwargs.update(overrides)
-    with et.assert_raises_message(
-        RuntimeError, tpu=f"scaled_grouped_mm_v2(): {message}"
-    ):
-      torch.ops.aten._scaled_grouped_mm_v2(a, b, **kwargs)
+    # [0, 0] has 2 elements instead of <= 1; ignored by GPU RowWise.
+    inputs = et.get_scaled_grouped_mm_v2_rowwise_rowwise_inputs()
+    inputs[swizzle_arg] = [0, 0]
 
-  @et.why_tpu_only("Checks the TPU _scaled_grouped_mm_v2.out dtype validation.")
-  def test_scaled_grouped_mm_v2_out_wrong_dtype(self):
-    if utils.parse_version(torch.__version__) < (2, 14, 0):
-      self.skipTest("_scaled_grouped_mm_v2.out requires PyTorch >= 2.14.")
-    a = torch.randn(16, 8, device=et.device())
-    b = torch.randn(2, 8, 8, device=et.device())
-    scale = torch.tensor(1.0, device=et.device())
-    offs = torch.tensor([8, 16], dtype=torch.int32, device=et.device())
-    out = torch.empty(0, dtype=torch.bfloat16, device=et.device())
     with et.assert_raises_message(
         RuntimeError,
-        tpu="""scaled_grouped_mm_v2(): expected the output dtype to be float32, got bfloat16""",
+        tpu=f"""scaled_grouped_mm_v2(): expected {swizzle_arg} list to contain at most 1 swizzle mode, got 2""",
     ):
-      torch.ops.aten._scaled_grouped_mm_v2.out(
-          a, b, [scale], [0], [0], [scale], [0], [0], offs=offs, out=out
-      )
+      torch.ops.aten._scaled_grouped_mm_v2(*inputs.values())
+
+  @parameterized.named_parameters(
+      dict(testcase_name="a", swizzle_arg="swizzle_a"),
+      dict(testcase_name="b", swizzle_arg="swizzle_b"),
+  )
+  @et.why_tpu_only(
+      "GPU supports SWIZZLE_32_4_4 (1) and other swizzle modes. TPU only"
+      " supports NO_SWIZZLE (0)."
+  )
+  def test_scaled_grouped_mm_v2_rowwise_rowwise_swizzle(self, swizzle_arg: str):
+    # [1] (SWIZZLE_32_4_4) instead of [0] (NO_SWIZZLE); ignored by GPU RowWise.
+    inputs = et.get_scaled_grouped_mm_v2_rowwise_rowwise_inputs()
+    inputs[swizzle_arg] = [1]
+
+    with et.assert_raises_message(
+        NotImplementedError,
+        tpu=f"""scaled_grouped_mm_v2(): expected {swizzle_arg} to be NO_SWIZZLE, got 1""",
+    ):
+      torch.ops.aten._scaled_grouped_mm_v2(*inputs.values())
 
   @et.why_tpu_only("GPU linear allows broadcastable 2-D bias.")
   def test_native_multi_head_attention_invalid_proj_bias_dim(self):
@@ -4811,7 +5619,9 @@ module {
     ):
       torch.tpu.distributed.window_stripe_chunk_mb = -1
 
-  @et.why_tpu_only("Only default driver ('gesvd') is supported on TPU")
+  @et.why_tpu_only(
+      "GPU supports all drivers. TPU only supports the default driver (gesvd)."
+  )
   def test_linalg_svd_unsupported_driver(self):
     t = torch.randn(5, 3, device=et.device(), dtype=torch.float32)
     with et.assert_raises_message(
@@ -4947,13 +5757,6 @@ module {
     with self.assertRaises(RuntimeError):
       torch.ops.ao.reload(x, torch.device("tpu"))
 
-  @et.why_tpu_only("ao.offload is implemented for device=tpu.")
-  def test_offload_cpu_tensor(self):
-    _ensure_ao_ops_registered()
-    x = torch.tensor([1.0, 2.0], device="cpu", dtype=torch.float32)
-    with self.assertRaises((RuntimeError, ValueError)):
-      torch.ops.ao.offload(x)
-
   @et.why_tpu_only("ao.reload is implemented for device=tpu.")
   def test_reload_mismatched_device_index(self):
     _ensure_ao_ops_registered()
@@ -4966,6 +5769,14 @@ module {
     ):
       torch.ops.ao.reload(y, torch.device("tpu", 1))
 
+  def _reset_libtpu_version_for_test(self) -> None:
+    original_version = env.get_libtpu_version()
+    # Cleanups run LIFO: reset to unset first, then restore original_version.
+    if original_version is not None:
+      self.addCleanup(env.set_libtpu_version, original_version)
+    self.addCleanup(env.reset_libtpu_version_for_testing)
+    env.reset_libtpu_version_for_testing()
+
   @parameterized.named_parameters(
       ("non_numeric", "not_a_version"),
       ("double_dot", "1..2"),
@@ -4973,8 +5784,7 @@ module {
   )
   @et.why_tpu_only("libtpu only present for TPU devices.")
   def test_invalid_libtpu_version(self, version: str):
-    env.reset_libtpu_version_for_testing()
-    self.addCleanup(env.reset_libtpu_version_for_testing)
+    self._reset_libtpu_version_for_test()
 
     with et.assert_raises_message(
         RuntimeError,
@@ -4992,8 +5802,7 @@ module {
   )
   @et.why_tpu_only("libtpu only present for TPU devices.")
   def test_overflowing_libtpu_version(self, version: str, component: str):
-    env.reset_libtpu_version_for_testing()
-    self.addCleanup(env.reset_libtpu_version_for_testing)
+    self._reset_libtpu_version_for_test()
 
     with et.assert_raises_message(
         RuntimeError,
@@ -5003,8 +5812,7 @@ module {
 
   @et.why_tpu_only("libtpu only present for TPU devices.")
   def test_reset_different_libtpu_version(self):
-    env.reset_libtpu_version_for_testing()
-    self.addCleanup(env.reset_libtpu_version_for_testing)
+    self._reset_libtpu_version_for_test()
 
     env.set_libtpu_version("0.1.0")
     with et.assert_raises_message(
@@ -5012,6 +5820,19 @@ module {
         tpu="""set_libtpu_version(): expected libtpu version to match previously set version '0.1.0', got '0.2.0'""",
     ):
       env.set_libtpu_version("0.2.0")
+
+  @et.why_tpu_only(
+      "CUDAHooks::getNewGenerator does not validate device_index on GPU."
+  )
+  def test_generator_invalid_device(self):
+    expected_msg = re.compile(
+        r"expected device_index between 0 and \d+, got 100"
+    )
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu=expected_msg,
+    ):
+      torch.Generator(device="tpu:100")
 
   @et.why_tpu_only("TorchTPU specific export mode generator error.")
   def test_set_export_mode_default_device_generator_invalid_device(self):
@@ -5120,6 +5941,7 @@ module {
     embedding_table = torch.empty(16, dtype=torch.float32, device="meta")
     with et.assert_raises_message(
         RuntimeError,
+        # No "_sparse_dense_matmul(): " prefix because the device is "meta".
         tpu="""expected embedding_table to be a 2D tensor, got a 1D tensor of shape [16]""",
     ):
       torch.ops.tpu._sparse_dense_matmul(
@@ -5132,217 +5954,6 @@ module {
           16,
           16,
       )
-
-  @parameterized.named_parameters(
-      dict(
-          testcase_name="float8_e4m3fn_neg",
-          op_fn=lambda t: torch.neg(t),
-          dtype=torch.float8_e4m3fn,
-          expected_msg="neg(): not implemented for float8_e4m3fn",
-      ),
-      dict(
-          testcase_name="float8_e4m3fn_abs",
-          op_fn=lambda t: torch.abs(t),
-          dtype=torch.float8_e4m3fn,
-          expected_msg="abs(): not implemented for float8_e4m3fn",
-      ),
-      dict(
-          testcase_name="float8_e4m3fn_sin",
-          op_fn=lambda t: torch.sin(t),
-          dtype=torch.float8_e4m3fn,
-          expected_msg="sin(): not implemented for float8_e4m3fn",
-      ),
-      dict(
-          testcase_name="float8_e4m3fn_exp",
-          op_fn=lambda t: torch.exp(t),
-          dtype=torch.float8_e4m3fn,
-          expected_msg="exp(): not implemented for float8_e4m3fn",
-      ),
-      dict(
-          testcase_name="float8_e4m3fn_add",
-          op_fn=lambda t: torch.add(t, t),
-          dtype=torch.float8_e4m3fn,
-          expected_msg="add(): not implemented for float8_e4m3fn",
-      ),
-      dict(
-          testcase_name="float8_e4m3fn_mul",
-          op_fn=lambda t: torch.mul(t, t),
-          dtype=torch.float8_e4m3fn,
-          expected_msg="mul(): not implemented for float8_e4m3fn",
-      ),
-      dict(
-          testcase_name="float8_e4m3fn_clamp",
-          op_fn=lambda t: torch.clamp(t, -1.0, 1.0),
-          dtype=torch.float8_e4m3fn,
-          expected_msg="clamp(): not implemented for float8_e4m3fn",
-      ),
-      dict(
-          testcase_name="float8_e4m3fn_sum",
-          op_fn=lambda t: torch.sum(t),
-          dtype=torch.float8_e4m3fn,
-          expected_msg="sum(): not implemented for float8_e4m3fn",
-      ),
-      dict(
-          testcase_name="float8_e4m3fn_mean",
-          op_fn=lambda t: torch.mean(t),
-          dtype=torch.float8_e4m3fn,
-          expected_msg="mean(): not implemented for float8_e4m3fn",
-      ),
-      dict(
-          testcase_name="float8_e4m3fn_amax",
-          op_fn=lambda t: torch.amax(t),
-          dtype=torch.float8_e4m3fn,
-          expected_msg="amax(): not implemented for float8_e4m3fn",
-      ),
-      dict(
-          testcase_name="float8_e4m3fn_max",
-          op_fn=lambda t: torch.max(t),
-          dtype=torch.float8_e4m3fn,
-          expected_msg="max(): not implemented for float8_e4m3fn",
-      ),
-      dict(
-          testcase_name="float8_e4m3fn_mm",
-          op_fn=lambda t: torch.mm(t, t),
-          dtype=torch.float8_e4m3fn,
-          expected_msg="mm(): not implemented for float8_e4m3fn",
-      ),
-      dict(
-          testcase_name="float8_e4m3fn_bmm",
-          op_fn=lambda t: torch.bmm(t.unsqueeze(0), t.unsqueeze(0)),
-          dtype=torch.float8_e4m3fn,
-          expected_msg="bmm(): not implemented for float8_e4m3fn",
-      ),
-      dict(
-          testcase_name="float8_e4m3fn_addmm",
-          op_fn=lambda t: torch.addmm(t, t, t),
-          dtype=torch.float8_e4m3fn,
-          expected_msg="addmm(): not implemented for float8_e4m3fn",
-      ),
-      dict(
-          testcase_name="float8_e4m3fn_baddbmm",
-          op_fn=lambda t: torch.baddbmm(
-              t.unsqueeze(0), t.unsqueeze(0), t.unsqueeze(0)
-          ),
-          dtype=torch.float8_e4m3fn,
-          expected_msg="baddbmm(): not implemented for float8_e4m3fn",
-      ),
-      dict(
-          testcase_name="float8_e4m3fn_dot",
-          op_fn=lambda t: torch.dot(t.flatten(), t.flatten()),
-          dtype=torch.float8_e4m3fn,
-          expected_msg="dot(): not implemented for float8_e4m3fn",
-      ),
-      dict(
-          testcase_name="float8_e4m3fn_multinomial",
-          op_fn=lambda t: torch.multinomial(t, 1),
-          dtype=torch.float8_e4m3fn,
-          expected_msg="multinomial(): not implemented for float8_e4m3fn",
-      ),
-      dict(
-          testcase_name="float8_e4m3fn_prod",
-          op_fn=lambda t: torch.prod(t),
-          dtype=torch.float8_e4m3fn,
-          expected_msg="prod(): not implemented for float8_e4m3fn",
-      ),
-      dict(
-          testcase_name="float8_e4m3fn_argmax",
-          op_fn=lambda t: torch.argmax(t),
-          dtype=torch.float8_e4m3fn,
-          expected_msg="argmax(): not implemented for float8_e4m3fn",
-      ),
-      dict(
-          testcase_name="float8_e4m3fn_relu",
-          op_fn=lambda t: torch.relu(t),
-          dtype=torch.float8_e4m3fn,
-          expected_msg="relu(): not implemented for float8_e4m3fn",
-      ),
-      dict(
-          testcase_name="float8_e4m3fn_relu_",
-          op_fn=lambda t: torch.relu_(t),
-          dtype=torch.float8_e4m3fn,
-          expected_msg="relu_(): not implemented for float8_e4m3fn",
-      ),
-      dict(
-          testcase_name="float8_e4m3fn_lt",
-          op_fn=lambda t: torch.lt(t, t),
-          dtype=torch.float8_e4m3fn,
-          expected_msg="lt(): not implemented for float8_e4m3fn",
-      ),
-      dict(
-          testcase_name="float8_e4m3fn_gelu",
-          op_fn=lambda t: torch.nn.functional.gelu(t),
-          dtype=torch.float8_e4m3fn,
-          expected_msg="gelu(): not implemented for float8_e4m3fn",
-      ),
-      dict(
-          testcase_name="float8_e4m3fn_gelu_backward_mixed_input",
-          op_fn=lambda t: torch.ops.aten.gelu_backward.grad_input(
-              t,
-              torch.ones_like(t, dtype=torch.float32),
-              grad_input=torch.empty_like(t, dtype=torch.float32),
-          ),
-          dtype=torch.float8_e4m3fn,
-          expected_msg="gelu_backward(): not implemented for float8_e4m3fn",
-      ),
-      dict(
-          testcase_name="float8_e4m3fn_gelu_backward_grad_input",
-          op_fn=lambda t: torch.ops.aten.gelu_backward.grad_input(
-              torch.ones_like(t, dtype=torch.float32),
-              torch.ones_like(t, dtype=torch.float32),
-              grad_input=t,
-          ),
-          dtype=torch.float8_e4m3fn,
-          expected_msg="gelu_backward(): not implemented for float8_e4m3fn",
-      ),
-      dict(
-          testcase_name="float8_e4m3fn_silu",
-          op_fn=lambda t: torch.nn.functional.silu(t),
-          dtype=torch.float8_e4m3fn,
-          expected_msg="silu(): not implemented for float8_e4m3fn",
-      ),
-      dict(
-          testcase_name="float8_e4m3fn_signbit",
-          op_fn=lambda t: torch.signbit(t),
-          dtype=torch.float8_e4m3fn,
-          expected_msg="signbit(): not implemented for float8_e4m3fn",
-      ),
-      dict(
-          testcase_name="float8_e4m3fn_logical_not",
-          op_fn=lambda t: torch.logical_not(t),
-          dtype=torch.float8_e4m3fn,
-          expected_msg="logical_not(): not implemented for float8_e4m3fn",
-      ),
-      dict(
-          testcase_name="float8_e4m3fn_sin_out_fp32",
-          op_fn=lambda t: torch.sin(
-              t, out=torch.empty_like(t, dtype=torch.float32)
-          ),
-          dtype=torch.float8_e4m3fn,
-          expected_msg="sin(): not implemented for float8_e4m3fn",
-      ),
-      dict(
-          testcase_name="float8_e5m2_add",
-          op_fn=lambda t: torch.add(t, t),
-          dtype=torch.float8_e5m2,
-          expected_msg="add(): not implemented for float8_e5m2",
-      ),
-      dict(
-          testcase_name="float4_e2m1fn_x2_neg",
-          op_fn=lambda t: torch.neg(t),
-          dtype=torch.float4_e2m1fn_x2,
-          expected_msg="neg(): not implemented for float4_e2m1fn_x2",
-      ),
-  )
-  @et.why_tpu_only("Low-precision float guard rejects unsupported ops on TPU.")
-  def test_low_precision_float_rejected_by_op_guards(
-      self, op_fn, dtype, expected_msg
-  ):
-    t = torch.empty((2, 2), dtype=dtype, device=et.device())
-    with et.assert_raises_message(
-        NotImplementedError,
-        tpu=expected_msg,
-    ):
-      op_fn(t)
 
   @et.why_tpu_only(
       "CUDA nonzero.out omits assert_no_overlap(out, self) and silently"
@@ -5446,6 +6057,551 @@ module {
         ),
     ):
       fn(t, repeats)
+
+  @et.why_tpu_only(
+      "TPU guards update_from against INT64_MAX overflow and validates dtype on"
+      " empty tensors in random_()."
+  )
+  def test_random_from_overflow_and_empty_unsupported_dtype(self):
+    t = torch.ones(5, dtype=torch.float32, device=et.device())
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""random_(): expected 'from' casted to dtype to be less than or equal to 'to_inc' casted to dtype, got from=9223372036854775807 > to_inc=16777216""",
+    ):
+      t.random_(2**63 - 1, None)
+
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""random_(): expected 'from' casted to dtype to be less than or equal to 'to_inc' casted to dtype, got from=9223372036854775308 > to_inc=16777216""",
+    ):
+      t.random_(2**63 - 500, None)
+
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""random_(): expected 'from' casted to dtype to be less than 'to' casted to dtype, got from=9223372036854775807 >= to=9223371487098961920""",
+    ):
+      t.random_(2**63 - 1000, 2**63 - 1)
+
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""random_(): expected 'from' casted to dtype to be less than 'to' casted to dtype, got from=9223372036854775807 >= to=9223371761976868864""",
+    ):
+      t.random_(2**63 - 2**39 + 1, 2**63 - 2**38)
+
+    empty_complex = torch.empty(0, dtype=torch.complex64, device=et.device())
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""random_(): expected the input dtype to be integral, floating point, or bool, got complex64""",
+    ):
+      empty_complex.random_()
+
+  @parameterized.named_parameters(
+      ("negative_p", -0.5),
+      ("p_greater_than_one", 1.5),
+  )
+  @et.why_tpu_only(
+      "Testing TPU Meta _fused_dropout probability range validation."
+  )
+  def test_fused_dropout_meta_invalid_p(self, p: float):
+    with fake_tensor.FakeTensorMode():
+      x = torch.empty((2, 3), device=et.device(), dtype=torch.float32)
+      with et.assert_raises_message(
+          RuntimeError,
+          tpu=f"""fused_dropout(): expected p to be in the range [0, 1], got {p}""",
+      ):
+        torch.ops.aten._fused_dropout(x, p=p)
+
+  @parameterized.named_parameters(
+      ("int32", torch.int32, "int32"),
+      ("bool", torch.bool, "bool"),
+      ("float8_e4m3fn", torch.float8_e4m3fn, "float8_e4m3fn"),
+  )
+  @et.why_tpu_only(
+      "Testing TPU Meta _fused_dropout unsupported input dtype validation."
+  )
+  def test_fused_dropout_meta_unsupported_dtype(
+      self, dtype: torch.dtype, expected_dtype: str
+  ):
+    with fake_tensor.FakeTensorMode():
+      x = torch.empty((2, 3), device=et.device(), dtype=dtype)
+      with et.assert_raises_message(
+          RuntimeError,
+          tpu=f"""fused_dropout(): expected input to be floating point or complex, got {expected_dtype}""",
+      ):
+        torch.ops.aten._fused_dropout(x, p=0.5)
+
+  @parameterized.named_parameters(
+      ("p_zero", (2, 3), 0.0),
+      ("p_one", (2, 3), 1.0),
+      ("empty", (0, 3), 0.5),
+  )
+  @et.why_tpu_only(
+      "Testing TPU _fused_dropout generator device validation before"
+      " short-circuit returns."
+  )
+  def test_fused_dropout_wrong_device_generator_short_circuits(
+      self, shape: tuple[int, ...], p: float
+  ):
+    x = torch.empty(shape, device=et.device(), dtype=torch.float32)
+    cpu_gen = torch.Generator(device="cpu")
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""Expected a 'tpu' device type for generator but found 'cpu'""",
+    ):
+      torch.ops.aten._fused_dropout(x, p=p, generator=cpu_gen)
+
+  @et.why_tpu_only("PyTorch CUDA _cdist_backward does not validate negative p.")
+  def test_cdist_backward_negative_p(self):
+    grad = torch.ones(2, 2, device=et.device())
+    x1 = torch.ones(2, 2, device=et.device())
+    x2 = torch.ones(2, 2, device=et.device())
+    cdist = torch.ones(2, 2, device=et.device())
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""cdist_backward(): expected p to be >= 0, got -1""",
+    ):
+      torch.ops.aten._cdist_backward(grad, x1, x2, -1.0, cdist)
+
+  @et.why_tpu_only("batch_transfer is a TPU-specific internal DMA API.")
+  def test_batch_transfer_d2h_mismatched_lengths(self):
+    tpu_t = torch.ones(4, dtype=torch.float32, device=et.device())
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""batch_transfer_d2h(): expected src_arrs and dst_arrs to have the same length, got 1 vs 0""",
+    ):
+      batch_transfer.batch_transfer_d2h([tpu_t], [])
+
+  @et.why_tpu_only("batch_transfer is a TPU-specific internal DMA API.")
+  def test_batch_transfer_h2d_mismatched_lengths(self):
+    cpu_t = torch.ones(4, dtype=torch.float32)
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""batch_transfer_h2d(): expected src_arrs and dst_arrs to have the same length, got 1 vs 0""",
+    ):
+      batch_transfer.batch_transfer_h2d([cpu_t], [])
+
+  @et.why_tpu_only("batch_transfer is a TPU-specific internal DMA API.")
+  def test_batch_transfer_d2h_partial_spec_mismatch(self):
+    tpu_t = torch.ones((2, 128, 128), dtype=torch.float32, device=et.device())
+    cpu_t = torch.empty((2, 128, 128), dtype=torch.float32, pin_memory=True)
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""batch_transfer_d2h(): expected src_offsets_major_dim, dst_offsets_major_dim, and copy_sizes_major_dim to have the same size, got 1, 1, and 0""",
+    ):
+      batch_transfer.batch_transfer_d2h(
+          [tpu_t],
+          [cpu_t],
+          src_offsets_major_dim=[0],
+          dst_offsets_major_dim=[0],
+          copy_sizes_major_dim=[],
+      )
+
+  @et.why_tpu_only("batch_transfer is a TPU-specific internal DMA API.")
+  def test_batch_transfer_d2h_src_not_tpu(self):
+    cpu_src = torch.ones(4, dtype=torch.float32)
+    cpu_dst = torch.empty(4096 * 2, dtype=torch.float32, pin_memory=True)
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""batch_transfer_d2h(): expected TPU tensor, got CPU""",
+    ):
+      batch_transfer.batch_transfer_d2h([cpu_src], [cpu_dst])
+
+  @et.why_tpu_only("batch_transfer is a TPU-specific internal DMA API.")
+  def test_batch_transfer_d2h_dst_not_cpu(self):
+    tpu_src = torch.ones(4, dtype=torch.float32, device=et.device())
+    tpu_dst = torch.empty(4096 * 2, dtype=torch.float32, device=et.device())
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""batch_transfer_d2h(): expected destination to be on CPU, got TPU""",
+    ):
+      batch_transfer.batch_transfer_d2h([tpu_src], [tpu_dst])
+
+  @et.why_tpu_only("batch_transfer is a TPU-specific internal DMA API.")
+  def test_batch_transfer_d2h_partial_rank_lt_3(self):
+    tpu_t = torch.ones((8, 128), dtype=torch.float32, device=et.device())
+    cpu_t = torch.empty((8, 128), dtype=torch.float32, pin_memory=True)
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""batch_transfer_d2h(): expected tensor to have at least 3 dimensions for partial copies, got 2 (shape [8, 128])""",
+    ):
+      batch_transfer.batch_transfer_d2h(
+          [tpu_t],
+          [cpu_t],
+          src_offsets_major_dim=[0],
+          dst_offsets_major_dim=[0],
+          copy_sizes_major_dim=[1],
+      )
+
+  @et.why_tpu_only("batch_transfer is a TPU-specific internal DMA API.")
+  def test_batch_transfer_d2h_partial_unaligned_stride(self):
+    tpu_t = torch.ones((4, 4, 4), dtype=torch.float32, device=et.device())
+    cpu_t = torch.empty((4, 4, 4), dtype=torch.float32, pin_memory=True)
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""batch_transfer_d2h(): expected the product of non-major dimensions in bytes to be a multiple of tile size (4096 bytes) for partial copies, got shape [4, 4, 4] whose non-major dimensions [4, 4] total 64 bytes""",
+    ):
+      batch_transfer.batch_transfer_d2h(
+          [tpu_t],
+          [cpu_t],
+          src_offsets_major_dim=[0],
+          dst_offsets_major_dim=[0],
+          copy_sizes_major_dim=[1],
+      )
+
+  @et.why_tpu_only("batch_transfer is a TPU-specific internal DMA API.")
+  def test_batch_transfer_d2h_mismatched_shapes_in_batch(self):
+    tpu_t1 = torch.ones((128, 128), dtype=torch.float32, device=et.device())
+    tpu_t2 = torch.ones((128, 256), dtype=torch.float32, device=et.device())
+    cpu_t1 = torch.empty((128, 128), dtype=torch.float32, pin_memory=True)
+    cpu_t2 = torch.empty((128, 256), dtype=torch.float32, pin_memory=True)
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""batch_transfer_d2h(): expected tensor at index 1 to have shape [128, 128], dtype float32, and on-device layout {1,0:T(8,128)}, got shape [128, 256], dtype float32, and on-device layout {1,0:T(8,128)}""",
+    ):
+      batch_transfer.batch_transfer_d2h([tpu_t1, tpu_t2], [cpu_t1, cpu_t2])
+
+  @et.why_tpu_only("batch_transfer is a TPU-specific internal DMA API.")
+  def test_batch_transfer_d2h_mismatched_layouts_in_batch(self):
+    t = torch.ones((128, 128), dtype=torch.float32)
+    tpu_t1 = t.to(et.device())
+    alt_layout = torch.tpu.TpuLayout(minor_to_major=[0, 1], tiles=[[8, 128]])
+    with torch.tpu.LayoutContext(alt_layout):
+      tpu_t2 = t.to(et.device())
+    cpu_t1 = torch.empty((128, 128), dtype=torch.float32, pin_memory=True)
+    cpu_t2 = torch.empty((128, 128), dtype=torch.float32, pin_memory=True)
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""batch_transfer_d2h(): expected tensor at index 1 to have shape [128, 128], dtype float32, and on-device layout {1,0:T(8,128)}, got shape [128, 128], dtype float32, and on-device layout {0,1:T(8,128)}""",
+    ):
+      batch_transfer.batch_transfer_d2h([tpu_t1, tpu_t2], [cpu_t1, cpu_t2])
+
+  @et.why_tpu_only("batch_transfer is a TPU-specific internal DMA API.")
+  def test_batch_transfer_d2h_dst_buffer_too_small(self):
+    tpu_t = torch.ones(4, dtype=torch.float32, device=et.device())
+    cpu_t = torch.empty(4, dtype=torch.float32, pin_memory=True)
+    # Padded PJRT raw buffer size varies by TPU generation (e.g. 512 vs 4096 bytes).
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu=re.compile(
+            r"batch_transfer_d2h\(\): expected destination buffer size to be at"
+            r" least \d+ bytes for raw copy, got 16 bytes"
+        ),
+    ):
+      batch_transfer.batch_transfer_d2h([tpu_t], [cpu_t])
+
+  @et.why_tpu_only("batch_transfer is a TPU-specific internal DMA API.")
+  def test_batch_transfer_d2h_partial_src_out_of_bounds(self):
+    tpu_t = torch.ones((8, 128, 128), dtype=torch.float32, device=et.device())
+    cpu_t = torch.empty((4, 128, 128), dtype=torch.float32, pin_memory=True)
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""batch_transfer_d2h(): expected copy end offset to be <= source buffer size (524288 bytes), got 655360 bytes (offset 393216, size 262144)""",
+    ):
+      batch_transfer.batch_transfer_d2h(
+          [tpu_t],
+          [cpu_t],
+          src_offsets_major_dim=[6],
+          dst_offsets_major_dim=[0],
+          copy_sizes_major_dim=[4],
+      )
+
+  @et.why_tpu_only("batch_transfer is a TPU-specific internal DMA API.")
+  def test_batch_transfer_d2h_partial_dst_out_of_bounds(self):
+    tpu_t = torch.ones((8, 128, 128), dtype=torch.float32, device=et.device())
+    cpu_t = torch.empty((2, 128, 128), dtype=torch.float32, pin_memory=True)
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""batch_transfer_d2h(): expected copy end offset to be <= destination buffer size (131072 bytes), got 196608 bytes (offset 65536, size 131072)""",
+    ):
+      batch_transfer.batch_transfer_d2h(
+          [tpu_t],
+          [cpu_t],
+          src_offsets_major_dim=[0],
+          dst_offsets_major_dim=[1],
+          copy_sizes_major_dim=[2],
+      )
+
+  @parameterized.named_parameters(
+      (
+          "non_contiguous_transpose",
+          lambda: torch.ones(
+              (8, 4), dtype=torch.float32, device=et.device()
+          ).t(),
+          "non-contiguous tensor, view shape [4, 8] != base shape [8, 4]",
+      ),
+      (
+          "sliced_storage_offset",
+          lambda: torch.ones(20, dtype=torch.float32, device=et.device())[2:12],
+          "storage_offset 2, view shape [10] != base shape [20]",
+      ),
+      (
+          "view_dtype_mismatch",
+          lambda: (
+              torch.ones((4, 8), dtype=torch.float32, device=et.device()).view(
+                  torch.int32
+              )
+          ),
+          "view dtype int32 != base dtype float32",
+      ),
+  )
+  @et.why_tpu_only("batch_transfer is a TPU-specific internal DMA API.")
+  def test_batch_transfer_h2d_non_contiguous_dst(
+      self,
+      make_dst: Callable[[], torch.Tensor],
+      expected_detail: str,
+  ):
+    cpu_t = torch.ones((4, 8), dtype=torch.float32, pin_memory=True)
+    tpu_t = make_dst()
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu=f"""batch_transfer_h2d(): expected destination TPU tensor to be a contiguous base tensor (non-base views are not supported), got {expected_detail}""",
+    ):
+      batch_transfer.batch_transfer_h2d([cpu_t], [tpu_t])
+
+  @et.why_tpu_only("batch_transfer is a TPU-specific internal DMA API.")
+  def test_batch_transfer_h2d_partial_rank_lt_3(self):
+    cpu_t = torch.ones((8, 128), dtype=torch.float32, pin_memory=True)
+    tpu_t = torch.empty((8, 128), dtype=torch.float32, device=et.device())
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""batch_transfer_h2d(): expected tensor to have at least 3 dimensions for partial copies, got 2 (shape [8, 128])""",
+    ):
+      batch_transfer.batch_transfer_h2d(
+          [cpu_t],
+          [tpu_t],
+          src_offsets_major_dim=[0],
+          dst_offsets_major_dim=[0],
+          copy_sizes_major_dim=[1],
+      )
+
+  @et.why_tpu_only("batch_transfer is a TPU-specific internal DMA API.")
+  def test_batch_transfer_h2d_partial_unaligned_stride(self):
+    cpu_t = torch.ones((4, 4, 4), dtype=torch.float32, pin_memory=True)
+    tpu_t = torch.empty((4, 4, 4), dtype=torch.float32, device=et.device())
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""batch_transfer_h2d(): expected the product of non-major dimensions in bytes to be a multiple of tile size (4096 bytes) for partial copies, got shape [4, 4, 4] whose non-major dimensions [4, 4] total 64 bytes""",
+    ):
+      batch_transfer.batch_transfer_h2d(
+          [cpu_t],
+          [tpu_t],
+          src_offsets_major_dim=[0],
+          dst_offsets_major_dim=[0],
+          copy_sizes_major_dim=[1],
+      )
+
+  @et.why_tpu_only("batch_transfer is a TPU-specific internal DMA API.")
+  def test_batch_transfer_h2d_src_not_cpu(self):
+    tpu_src = torch.ones(4, dtype=torch.float32, device=et.device())
+    tpu_dst = torch.empty(4, dtype=torch.float32, device=et.device())
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""batch_transfer_h2d(): expected source to be on CPU, got TPU""",
+    ):
+      batch_transfer.batch_transfer_h2d([tpu_src], [tpu_dst])
+
+  @et.why_tpu_only("batch_transfer is a TPU-specific internal DMA API.")
+  def test_batch_transfer_h2d_mismatched_shapes_in_batch(self):
+    cpu_t1 = torch.empty((128, 128), dtype=torch.float32, pin_memory=True)
+    cpu_t2 = torch.empty((128, 256), dtype=torch.float32, pin_memory=True)
+    tpu_t1 = torch.empty((128, 128), dtype=torch.float32, device=et.device())
+    tpu_t2 = torch.empty((128, 256), dtype=torch.float32, device=et.device())
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""batch_transfer_h2d(): expected tensor at index 1 to have shape [128, 128], dtype float32, and on-device layout {1,0:T(8,128)}, got shape [128, 256], dtype float32, and on-device layout {1,0:T(8,128)}""",
+    ):
+      batch_transfer.batch_transfer_h2d([cpu_t1, cpu_t2], [tpu_t1, tpu_t2])
+
+  @et.why_tpu_only("batch_transfer is a TPU-specific internal DMA API.")
+  def test_batch_transfer_h2d_mismatched_layouts_in_batch(self):
+    t = torch.ones((128, 128), dtype=torch.float32)
+    tpu_t1 = t.to(et.device())
+    alt_layout = torch.tpu.TpuLayout(minor_to_major=[0, 1], tiles=[[8, 128]])
+    with torch.tpu.LayoutContext(alt_layout):
+      tpu_t2 = t.to(et.device())
+    cpu_t1 = torch.empty((128, 128), dtype=torch.float32, pin_memory=True)
+    cpu_t2 = torch.empty((128, 128), dtype=torch.float32, pin_memory=True)
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""batch_transfer_h2d(): expected tensor at index 1 to have shape [128, 128], dtype float32, and on-device layout {1,0:T(8,128)}, got shape [128, 128], dtype float32, and on-device layout {0,1:T(8,128)}""",
+    ):
+      batch_transfer.batch_transfer_h2d([cpu_t1, cpu_t2], [tpu_t1, tpu_t2])
+
+  @et.why_tpu_only("batch_transfer is a TPU-specific internal DMA API.")
+  def test_batch_transfer_h2d_src_buffer_too_small(self):
+    cpu_t = torch.ones(4, dtype=torch.float32, pin_memory=True)
+    tpu_t = torch.empty(4, dtype=torch.float32, device=et.device())
+    # Padded PJRT raw buffer size varies by TPU generation (e.g. 512 vs 4096 bytes).
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu=re.compile(
+            r"batch_transfer_h2d\(\): expected source buffer size to be at"
+            r" least \d+ bytes for raw copy, got 16 bytes"
+        ),
+    ):
+      batch_transfer.batch_transfer_h2d([cpu_t], [tpu_t])
+
+  @et.why_tpu_only("batch_transfer is a TPU-specific internal DMA API.")
+  def test_batch_transfer_h2d_partial_src_out_of_bounds(self):
+    cpu_t = torch.ones((2, 128, 128), dtype=torch.float32, pin_memory=True)
+    tpu_t = torch.empty((8, 128, 128), dtype=torch.float32, device=et.device())
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""batch_transfer_h2d(): expected copy end offset to be <= source buffer size (131072 bytes), got 196608 bytes (offset 65536, size 131072)""",
+    ):
+      batch_transfer.batch_transfer_h2d(
+          [cpu_t],
+          [tpu_t],
+          src_offsets_major_dim=[1],
+          dst_offsets_major_dim=[0],
+          copy_sizes_major_dim=[2],
+      )
+
+  @et.why_tpu_only("batch_transfer is a TPU-specific internal DMA API.")
+  def test_batch_transfer_h2d_partial_dst_out_of_bounds(self):
+    cpu_t = torch.ones((4, 128, 128), dtype=torch.float32, pin_memory=True)
+    tpu_t = torch.empty((8, 128, 128), dtype=torch.float32, device=et.device())
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""batch_transfer_h2d(): expected copy end offset to be <= destination buffer size (524288 bytes), got 655360 bytes (offset 393216, size 262144)""",
+    ):
+      batch_transfer.batch_transfer_h2d(
+          [cpu_t],
+          [tpu_t],
+          src_offsets_major_dim=[0],
+          dst_offsets_major_dim=[6],
+          copy_sizes_major_dim=[4],
+      )
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="excess_windows",
+          grad_shape=(5, 2),
+          input_sizes=[4],
+          size=2,
+          step=1,
+          tpu_msg="""unfold_backward(): expected grad_in shape [3, 2], got [5, 2]""",
+      ),
+      dict(
+          testcase_name="size_too_large_overlapping",
+          grad_shape=(1, 5),
+          input_sizes=[4],
+          size=5,
+          step=1,
+          tpu_msg="""unfold_backward(): expected size <= dimension size (4), got 5""",
+      ),
+  )
+  @et.why_tpu_only(
+      "CUDA's overlapping unfold_backward kernel (step < size) does not"
+      " validate canonical unfolded grad_in shape or size <= max_size,"
+      " whereas TorchTPU validates them before lowering to StableHLO."
+  )
+  def test_unfold_backward_overlapping_validation(
+      self, grad_shape, input_sizes, size, step, tpu_msg
+  ):
+    """Unfold backward rejects invalid overlapping shapes/sizes cleanly."""
+    grad_in = torch.ones(grad_shape, device=et.device())
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu=tpu_msg,
+    ):
+      torch.ops.aten.unfold_backward(grad_in, input_sizes, 0, size, step)
+
+  @et.why_tpu_only(
+      "PyTorch CUDA allows cross-device copy_() between CPU and CUDA tensors in"
+      " select_scatter."
+  )
+  def test_select_scatter_mixed_device_errors(self):
+    self_empty_tpu = torch.empty(0, 3, dtype=torch.float32, device=et.device())
+    src_empty_cpu = torch.empty(0, dtype=torch.float32, device="cpu")
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""select_scatter(): expected src to be on tpu, got cpu""",
+    ):
+      torch.select_scatter(self_empty_tpu, src_empty_cpu, dim=1, index=0)
+
+    self_empty_cpu = torch.empty(0, 3, dtype=torch.float32, device="cpu")
+    src_empty_tpu = torch.empty(0, dtype=torch.float32, device=et.device())
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""select_scatter(): expected self to be on tpu, got cpu""",
+    ):
+      torch.select_scatter(self_empty_cpu, src_empty_tpu, dim=1, index=0)
+
+  @et.why_tpu_only(
+      "PyTorch CUDA allows cross-device copy_() between CPU and CUDA tensors in"
+      " slice_scatter."
+  )
+  def test_slice_scatter_mixed_device_errors(self):
+    self_tpu = torch.zeros(4, 3, dtype=torch.float32, device=et.device())
+    src_empty_slice_cpu = torch.zeros(0, 3, dtype=torch.float32, device="cpu")
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""slice_scatter(): expected src to be on tpu, got cpu""",
+    ):
+      torch.slice_scatter(
+          self_tpu, src_empty_slice_cpu, dim=0, start=2, end=2, step=1
+      )
+
+    self_empty_cpu = torch.zeros(0, 3, dtype=torch.float32, device="cpu")
+    src_empty_tpu = torch.zeros(0, 2, dtype=torch.float32, device=et.device())
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""slice_scatter(): expected self to be on tpu, got cpu""",
+    ):
+      torch.slice_scatter(
+          self_empty_cpu, src_empty_tpu, dim=1, start=0, end=2, step=1
+      )
+
+  @et.why_tpu_only("Bounded dynamism is TPU-specific.")
+  def test_slice_scatter_dynamic_src_strided_unsupported(self):
+    with execution_mode.set_eager_mode(EagerMode.DEFER_AND_FUSE):
+      self_tpu = torch.zeros(10, 3, dtype=torch.float32, device=et.device())
+      src_tpu = torch.ones(4, 3, dtype=torch.float32, device=et.device())
+      dynamism.mark_dynamic(src_tpu, 0, 2, 8)
+      with et.assert_raises_message(
+          NotImplementedError,
+          tpu="""slice_scatter(): dynamic slice dimension 0 with step > 1 is not supported""",
+      ):
+        torch.slice_scatter(
+            self_tpu, src_tpu, dim=0, start=0, end=8, step=2
+        ).cpu()
+
+      self_dyn = torch.zeros(10, 3, dtype=torch.float32, device=et.device())
+      src_static = torch.ones(2, 3, dtype=torch.float32, device=et.device())
+      dynamism.mark_dynamic(self_dyn, 0, 6, 12)
+      with et.assert_raises_message(
+          NotImplementedError,
+          tpu="""slice_scatter(): dynamic slice dimension 0 with negative start and step > 1 is not supported""",
+      ):
+        torch.slice_scatter(
+            self_dyn, src_static, dim=0, start=-4, end=None, step=2
+        ).cpu()
+
+  @parameterized.named_parameters(
+      ("linspace", "linspace"),
+      ("logspace", "logspace"),
+  )
+  @et.why_tpu_only(
+      "TorchTPU expands packed float4_e2m1fn_x2 dimensions by 2 on device and"
+      " rejects int64 overflow in SafeMultiply, whereas CUDA does not pack"
+      " device dimensions by 2x."
+  )
+  def test_range_float4_zero_sized_out_packed_dim_overflow(self, op_name):
+    out = (
+        torch.empty((0,), dtype=torch.uint8, device=et.device())
+        .view(torch.float4_e2m1fn_x2)
+        .as_strided((0, 5_000_000_000_000_000_000), (1, 1))
+    )
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu=f"""{op_name}(): product of 5000000000000000000 and 2 overflows as int64""",
+    ):
+      if op_name == "logspace":
+        torch.logspace(0, 1, steps=0, out=out)
+      else:
+        torch.linspace(0, 1, steps=0, out=out)
+
 
 class PyBindErrorUtilsErrorsTest(et.TpuOnlyErrorTestBase):
 
@@ -5588,6 +6744,22 @@ class PyBindErrorUtilsErrorsTest(et.TpuOnlyErrorTestBase):
     ):
       torch.nn.functional.rms_norm(x_empty, (8,), weight=w_int, eps=1e-5)
 
+  @et.why_tpu_only(
+      "Upstream CUDA _fused_rms_norm_backward only checks rstd.numel() == M and"
+      " accepts flattened 1D rstd."
+  )
+  def test_rms_norm_backward_rstd_wrong_rank(self):
+    inp = torch.randn(2, 4, device=et.device())
+    grad_out = torch.randn(2, 4, device=et.device())
+    rstd_1d = torch.ones(2, device=et.device())
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""fused_rms_norm_backward(): expected rstd to have shape [2, 1], got [2]""",
+    ):
+      torch.ops.aten._fused_rms_norm_backward(
+          grad_out, inp, [4], rstd_1d, None, [True, False]
+      )
+
 
 def _tensor_too_large_for_the_device() -> torch.Tensor:
   """Returns a tensor that runs out of memory when it is materialized."""
@@ -5656,12 +6828,15 @@ class DeviceGuardErrorsTest(et.TpuOnlyErrorTestBase):
       unsupported = _glu_with_dynamic_split_dimension()
       event = torch.Event(device=et.device())
 
+      # Recording materializes the deferred ops of the stream but the error
+      # is raised later, when the event is synchronized (or queried late enough)
+      event.record()
+
       with et.assert_raises_message(
           NotImplementedError,
           tpu="""glu(): expected dimension 1 of input to have a static size, got dynamic size""",
       ):
-        # Recording materializes the deferred ops of the stream.
-        event.record()
+        event.synchronize()
     del unsupported
 
   @et.why_tpu_only("Bounded dynamism is a TPU-specific feature.")
@@ -5669,15 +6844,19 @@ class DeviceGuardErrorsTest(et.TpuOnlyErrorTestBase):
     default_stream = torch.accelerator.current_stream()
     self.addCleanup(torch.accelerator.set_stream, default_stream)
     with execution_mode.set_eager_mode(EagerMode.DEFER_AND_FUSE):
-      torch.accelerator.set_stream(torch.tpu.Stream())
+      side_stream = torch.tpu.Stream()
+      torch.accelerator.set_stream(side_stream)
       unsupported = _glu_with_dynamic_split_dimension()
+
+      # Leaving a stream materializes its deferred ops but the error
+      # is raised later, when the stream is synchronized
+      torch.accelerator.set_stream(default_stream)
 
       with et.assert_raises_message(
           NotImplementedError,
           tpu="""glu(): expected dimension 1 of input to have a static size, got dynamic size""",
       ):
-        # Leaving a stream materializes its deferred ops.
-        torch.accelerator.set_stream(default_stream)
+        side_stream.synchronize()
     del unsupported
 
 
@@ -6053,6 +7232,30 @@ class CompilationCacheErrorsTest(et.TpuOnlyErrorTestBase):
       for loc in re.findall(r"cpp_error_trace='([/\w\.]+:\d+)", stderr.read()):
         print(f"\nCovered {loc}")
 
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="unknown_effort_level",
+          options={"xla_optimization_level": "bogus"},
+          expected_msg="unknown XLA compiler effort level: bogus",
+      ),
+      dict(
+          testcase_name="empty_option_name",
+          options={"": "bogus"},
+          expected_msg="XLA compiler option name must not be empty",
+      ),
+  )
+  @et.why_tpu_only(
+      "torch.tpu.compiler.custom_compiler_options is a TPU-specific API."
+  )
+  def test_custom_compiler_options_invalid(
+      self, options: dict[str, str], expected_msg: str
+  ):
+    with et.assert_raises_message(
+        RuntimeError, tpu=f"push_compiler_options(): {expected_msg}"
+    ):
+      with torch.tpu.compiler.custom_compiler_options(options):
+        pass
+
 
 class ForkErrorsTest(et.TpuOnlyErrorTestBase):
 
@@ -6086,9 +7289,7 @@ class FlexAttentionErrorsTest(et.TpuOnlyErrorTestBase):
   @et.why_tpu_only("The flex_attention Kiln kernel only exists on TPU.")
   def test_non_tile_aligned_sequence(self):
     q, k, v = self._inputs(1024)
-    block_mask = flex_attention.create_block_mask(
-        flex_attention.noop_mask, 1, 1, 1024, 1024, device="cpu"
-    )
+    block_mask = self._causal_mask()
     with et.assert_raises_message(
         RuntimeError,
         tpu="""flex_attention_fwd(): sequence lengths must be multiples of the block sizes (got q_len=1000, kv_len=1024, q_block=128, kv_block=1024)""",
@@ -6231,6 +7432,26 @@ class FlexAttentionErrorsTest(et.TpuOnlyErrorTestBase):
           self._causal_mask(),
           score_mod=lambda score, b, h, q_idx, kv_idx: score.sum(-1),
       )
+
+  # TODO: Skip empty @main splices for identity score_mod so behavior matches
+  # GPU, then remove this test and mark stablehlo_splice.cc ERROR_COV_INFEASIBLE.
+  @et.why_tpu_only("The flex_attention Kiln kernel only exists on TPU.")
+  def test_identity_score_mod_computes_nothing(self):
+    q, k, v = self._inputs(1024)
+    block_mask = self._causal_mask()
+    block_mask.mask_mod = flex_attention.noop_mask
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""flex_attention_fwd(): @main computes nothing; skip the splice instead""",
+    ):
+      out, _ = tpu_flex_attention.flex_attention_fwd(
+          q,
+          k,
+          v,
+          block_mask,
+          score_mod=lambda score, b, h, q_idx, kv_idx: score,
+      )
+      out.cpu()
 
   def _bwd_dkv(self, **overrides):
     """Calls the dK / dV op directly with valid arguments except `overrides`."""
@@ -6526,6 +7747,1887 @@ class DimensionalCollectivesErrorTest(et.TpuOnlyErrorTestBase):
         tpu="""reduce_scatter_dim(): expected the TPU backend of process group 0 to be an unwrapped ProcessGroupTpu, got a wrapped or non-TPU backend""",
     ):
       torch.ops.tpu._reduce_scatter_dim(x, "sum", 0, 2, "0")
+
+
+class MaxPoolErrorsTest(et.TpuOnlyErrorTestBase):
+
+  @et.why_tpu_only("torch.tpu.ops.max_pool2d_backward is a TPU-specific API.")
+  def test_max_pool2d_backward_non_trivial_dilation(self):
+    grad_output = torch.ones(
+        (1, 1, 2, 2), dtype=torch.float32, device=et.device()
+    )
+    x = torch.ones((1, 1, 4, 4), dtype=torch.float32, device=et.device())
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""max_pool2d_backward(): expected all dilation values to be 1, got [2, 2]""",
+    ):
+      torch.tpu.ops.max_pool2d_backward(
+          grad_output, x, [2, 2], [1, 1], [0, 0], [2, 2], False
+      ).cpu()
+
+
+class ProfilerErrorsTest(et.TpuOnlyErrorTestBase):
+
+  @et.why_tpu_only("The custom profiler config is parsed by the TPU profiler.")
+  def test_invalid_custom_profiler_config(self):
+    activities = [
+        torch.profiler.ProfilerActivity.CPU,
+        torch.profiler.ProfilerActivity.TPU,  # type: ignore
+    ]
+    bad_config = torch.profiler._ExperimentalConfig(
+        custom_profiler_config="invalid_option_missing_colon"
+    )
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""configure(): expected the config item to be in the 'key:value' format, got 'invalid_option_missing_colon'""",
+    ):
+      with torch.profiler.profile(
+          activities=activities, experimental_config=bad_config
+      ):
+        pass
+
+    # The failed start must not leave profiler state behind on this thread.
+    # `custom_compiler_options` pushes thread-local debug info on top of any
+    # leaked profiler state, which made the next profile fail with "Expected
+    # debug info of type PROFILER_STATE".
+    self.assertFalse(torch.autograd._profiler_enabled())
+    with torch.tpu.compiler.custom_compiler_options(
+        {"xla_enable_custom_call_region_trace": "true"}
+    ):
+      with torch.profiler.profile(activities=activities):
+        c = torch.ones((16, 16), device="tpu") @ torch.ones(
+            (16, 16), device="tpu"
+        )
+        sync.synchronize(c)
+
+
+class InternalApiTpuErrorsTest(et.TpuOnlyErrorTestBase):
+  """Tests TPU-only error handling for internal compile, dynamism, and profiler APIs."""
+
+  @et.why_tpu_only("Bounded dynamism is a TPU-specific feature.")
+  def test_mark_dynamic_non_tpu_tensor(self):
+    x = torch.ones(2)
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""mark_dynamic(): expected tensor to be on TPU, got CPU""",
+    ):
+      dynamism.mark_dynamic(x, 0, 2, 4)
+
+  @et.why_tpu_only("Bounded dynamism is a TPU-specific feature.")
+  def test_get_dynamism_info_non_tpu_tensor(self):
+    x = torch.ones(2)
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""get_dynamism_info(): expected tensor to be on TPU, got CPU""",
+    ):
+      dynamism.get_dynamism_info(x)
+
+  @et.why_tpu_only("Dynamic compilation is TPU-only.")
+  def test_get_or_compile_pad_module_empty_shapes(self):
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""get_or_compile_pad_module(): expected at least one shape, got 0""",
+    ):
+      tpu_torch_compile.get_or_compile_pad_module([], [])
+
+  @et.why_tpu_only("tpu_torch_compile.placeholder is a TPU-only compile API.")
+  def test_placeholder_0d_fp4(self):
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""placeholder(): failed to create placeholder tensor: expected tensors of float4_e2m1fn_x2 dtype to have at least 1 dimension, got 0""",
+    ):
+      tpu_torch_compile.placeholder([], torch.float4_e2m1fn_x2, False)
+
+  @et.why_tpu_only("tpu_torch_compile.build_mlir is a TPU-only compile API.")
+  def test_build_mlir_empty_results(self):
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""build_mlir(): no result tensors provided""",
+    ):
+      tpu_torch_compile.build_mlir([], [])
+
+  @et.why_tpu_only("tpu_torch_compile.build_mlir is a TPU-only compile API.")
+  def test_build_mlir_deferred_argument(self):
+    x = tpu_torch_compile.placeholder([2], torch.float32, False)
+    with execution_mode.set_eager_mode(
+        EagerMode._INTERNAL_COMPILE_FX_GRAPH  # pylint: disable=protected-access
+    ):
+      y = x + 1
+      with et.assert_raises_message(
+          RuntimeError,
+          tpu="""build_mlir(): argument tensor has deferred ops: shape=[2], strides=[1], numel=2, dtype=float32, device=tpu:0, is_contiguous=1, is_cpu=0, is_cuda=0, is_meta=0, has_storage=1, storage_offset=0""",
+      ):
+        tpu_torch_compile.build_mlir([y], [y])
+
+  @et.why_tpu_only("tpu_torch_compile.build_mlir is a TPU-only compile API.")
+  def test_build_mlir_materializing_result(self):
+    x = torch.ones(2, device=et.device())
+    _ = x.cpu()
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""build_mlir(): result tensor is already materializing: shape=[2], strides=[1], numel=2, dtype=float32, device=tpu:0, is_contiguous=1, is_cpu=0, is_cuda=0, is_meta=0, has_storage=1, storage_offset=0""",
+    ):
+      tpu_torch_compile.build_mlir([x], [x])
+
+  @et.why_tpu_only(
+      "tpu_torch_compile.traverse_and_compile is a TPU-only compile API."
+  )
+  def test_traverse_and_compile_empty_results(self):
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""traverse_and_compile(): no result tensors provided""",
+    ):
+      tpu_torch_compile.traverse_and_compile([], [])
+
+  @et.why_tpu_only(
+      "tpu_torch_compile.traverse_and_compile is a TPU-only compile API."
+  )
+  def test_traverse_and_compile_deferred_argument(self):
+    x = tpu_torch_compile.placeholder([2], torch.float32, False)
+    with execution_mode.set_eager_mode(
+        EagerMode._INTERNAL_COMPILE_FX_GRAPH  # pylint: disable=protected-access
+    ):
+      y = x + 1
+      with et.assert_raises_message(
+          RuntimeError,
+          tpu="""traverse_and_compile(): argument tensor has deferred ops: shape=[2], strides=[1], numel=2, dtype=float32, device=tpu:0, is_contiguous=1, is_cpu=0, is_cuda=0, is_meta=0, has_storage=1, storage_offset=0""",
+      ):
+        tpu_torch_compile.traverse_and_compile([y], [y])
+
+  @et.why_tpu_only(
+      "tpu_torch_compile.traverse_and_compile is a TPU-only compile API."
+  )
+  def test_traverse_and_compile_materializing_result(self):
+    x = torch.ones(2, device=et.device())
+    _ = x.cpu()
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""traverse_and_compile(): result tensor is already materializing: shape=[2], strides=[1], numel=2, dtype=float32, device=tpu:0, is_contiguous=1, is_cpu=0, is_cuda=0, is_meta=0, has_storage=1, storage_offset=0""",
+    ):
+      tpu_torch_compile.traverse_and_compile([x], [x])
+
+  @et.why_tpu_only(
+      "tpu_torch_compile.traverse_and_compile is a TPU-only compile API."
+  )
+  def test_traverse_and_compile_non_tpu_result(self):
+    x = torch.ones(2)
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""traverse_and_compile(): failed to get buffer from result tensor (shape=[2], strides=[1], numel=2, dtype=float32, device=cpu, is_contiguous=1, is_cpu=1, is_cuda=0, is_meta=0, has_storage=1, storage_offset=0): expected tensor to be on tpu, got cpu""",
+    ):
+      tpu_torch_compile.traverse_and_compile([x], [])
+
+  @parameterized.named_parameters(
+      ("get_offset", "get_offset", lambda gen: gen.get_offset()),
+      ("current_seed", "current_seed", lambda gen: gen.initial_seed()),
+      ("seed", "seed", lambda gen: gen.seed()),
+      ("get_state", "get_state", lambda gen: gen.get_state()),
+      ("set_current_seed", "set_current_seed", lambda gen: gen.manual_seed(0)),
+      ("set_offset", "set_offset", lambda gen: gen.set_offset(0)),
+      (
+          "set_state",
+          "set_state",
+          lambda gen: gen.set_state(torch.empty(16, dtype=torch.uint8)),
+      ),
+  )
+  @et.why_tpu_only("Export-mode TPU RNG generators are TPU-only.")
+  def test_export_mode_generator_unsupported_method(self, api_name, call_fn):
+    orig_gen = torch.tpu.default_generators[0]
+    export_gen = tpu_torch_compile.make_export_mode_device_generator(orig_gen)
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu=f"""{api_name}(): not supported on an export-mode TPU generator because RNG state is symbolic during graph capture; move RNG seed or state access outside the tracing context""",
+    ):
+      call_fn(export_gen)
+
+  @et.why_tpu_only("tpu_torch_compile.make_constant_tensor is a TPU-only API.")
+  def test_make_constant_tensor_non_cpu(self):
+    x = torch.ones(2, device=et.device())
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""make_constant_tensor(): expected CPU tensor, got TPU""",
+    ):
+      tpu_torch_compile.make_constant_tensor(x)
+
+  @et.why_tpu_only(
+      "tpu_torch_compile.assign_constant_tensor is a TPU-only API."
+  )
+  def test_assign_constant_tensor_non_cpu_src(self):
+    src = torch.ones(2, device=et.device())
+    dst = torch.ones(2, device=et.device())
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""assign_constant_tensor(): expected cpu_src_tensor to be on CPU, got TPU""",
+    ):
+      tpu_torch_compile.assign_constant_tensor(src, dst)
+
+  @et.why_tpu_only(
+      "tpu_torch_compile.assign_constant_tensor is a TPU-only API."
+  )
+  def test_assign_constant_tensor_shape_mismatch(self):
+    src = torch.ones(2)
+    dst = torch.ones(3, device=et.device())
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""assign_constant_tensor(): expected cpu_src_tensor and tpu_dst_tensor to have the same shape, got [2] vs [3]""",
+    ):
+      tpu_torch_compile.assign_constant_tensor(src, dst)
+
+  @et.why_tpu_only(
+      "tpu_torch_compile.assign_constant_tensor is a TPU-only API."
+  )
+  def test_assign_constant_tensor_dtype_mismatch(self):
+    src = torch.ones(2, dtype=torch.float32)
+    dst = torch.ones(2, dtype=torch.int32, device=et.device())
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""assign_constant_tensor(): expected cpu_src_tensor and tpu_dst_tensor to have the same dtype, got float32 vs int32""",
+    ):
+      tpu_torch_compile.assign_constant_tensor(src, dst)
+
+  @et.why_tpu_only("tpu_torch_compile.force_strides is a TPU-only API.")
+  def test_force_strides_rank_mismatch(self):
+    x = torch.ones(2, 3, device=et.device())
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""force_strides(): expected target strides to have the same number of dimensions as the tensor, got 1 vs 2""",
+    ):
+      tpu_torch_compile.force_strides(x, [1], 0)
+
+  @et.why_tpu_only("tpu_torch_compile.force_strides is a TPU-only API.")
+  def test_force_strides_negative_offset(self):
+    x = torch.ones(2, 3, device=et.device())
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""force_strides(): expected target_storage_offset to be >= 0, got -1""",
+    ):
+      tpu_torch_compile.force_strides(x, [3, 1], -1)
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="non_int_tracer_level",
+          custom_config="host_tracer_level:abc",
+          expected_msg=(
+              "configure(): expected the value of parameter host_tracer_level"
+              " to be an integer, got 'abc'"
+          ),
+      ),
+      dict(
+          testcase_name="invalid_escape_sequence",
+          custom_config='foo:"\\a"',
+          expected_msg=(
+              r"configure(): invalid escape sequence: \a (only \\ and \" are"
+              r" supported)"
+          ),
+      ),
+      dict(
+          testcase_name="trailing_backslash",
+          custom_config='foo:"abc\\"',
+          expected_msg="configure(): trailing backslash in string",
+      ),
+      dict(
+          testcase_name="invalid_advanced_option",
+          custom_config="foo:bar",
+          expected_msg=(
+              "configure(): expected the advanced option 'foo' to be a quoted"
+              " string, Boolean (true/false), or integer, got 'bar'"
+          ),
+      ),
+      dict(
+          testcase_name="non_ascii_config",
+          custom_config="foo:ü",
+          expected_msg=(
+              "configure(): expected custom_config to contain only ASCII"
+              " characters, got 'foo:ü' where 'ü' is not ASCII"
+          ),
+      ),
+  )
+  @et.why_tpu_only("TPU Kineto profiler plugin only runs for TPU activity.")
+  def test_tpu_profiler_plugin_invalid_custom_config(
+      self, custom_config, expected_msg
+  ):
+    config = torch.profiler._ExperimentalConfig(  # pylint: disable=protected-access
+        custom_profiler_config=custom_config
+    )
+    with et.assert_raises_message(RuntimeError, tpu=expected_msg):
+      with torch.profiler.profile(
+          activities=[
+              torch.profiler.ProfilerActivity.CPU,
+              torch.profiler.ProfilerActivity.TPU,  # pytype: disable=attribute-error
+          ],
+          experimental_config=config,
+      ):
+        pass
+
+
+class OpsTpuOnlyErrorCoverageTest(et.TpuOnlyErrorTestBase):
+  """Tests TPU-only error messages for ops."""
+
+  @et.why_tpu_only("torch.ops.tpu._send is a TPU-specific distributed op.")
+  def test_experimental_send_fake_tpu_backend(self):
+    x = torch.ones((2, 2), device=et.device())
+    dist.init_process_group(
+        f"{et.device().type}:fake",
+        store=fake_pg.FakeStore(),
+        rank=0,
+        world_size=2,
+    )
+    try:
+      with et.assert_raises_message(
+          RuntimeError,
+          tpu="""send(): expected default process group TPU backend to be a TPU process group, got a non-TPU backend""",
+      ):
+        torch.ops.tpu._send([x], 0, 0)
+    finally:
+      dist.destroy_process_group()
+
+  @et.why_tpu_only("GPU grid_sampler does not validate padding_mode on host.")
+  def test_grid_sampler_2d_invalid_padding_mode(self):
+    inp = torch.ones((1, 1, 2, 2), device=et.device())
+    grid = torch.zeros((1, 2, 2, 2), device=et.device())
+    with et.assert_raises_message(
+        NotImplementedError,
+        tpu="""grid_sampler_2d(): expected the padding mode to be 0 (zeros), 1 (border), or 2 (reflection), got 3""",
+    ):
+      torch.ops.aten.grid_sampler_2d(inp, grid, 0, 3, False)
+
+  @et.why_tpu_only(
+      "GPU missing check: undefined behavior (out-of-bounds read) does not"
+      " consistently crash and leads to flakiness."
+  )
+  def test_reflection_pad2d_backward_invalid_padding_len(self):
+    inp = torch.randn(1, 1, 4, 4, device=et.device())
+    grad_output = torch.randn(1, 1, 6, 6, device=et.device())
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""reflection_pad2d_backward(): expected padding to have 4 elements, got 2 elements""",
+    ):
+      torch.ops.aten.reflection_pad2d_backward(grad_output, inp, [1, 1])
+
+  @et.why_tpu_only(
+      "GPU supports 3D bicubic interpolation (interpolation_mode=2), whereas"
+      " TPU grid_sampler_3d only supports bilinear and nearest."
+  )
+  def test_grid_sampler_3d_invalid_interpolation_mode(self):
+    inp = torch.ones((1, 1, 2, 2, 2), device=et.device())
+    grid = torch.zeros((1, 2, 2, 2, 3), device=et.device())
+    with et.assert_raises_message(
+        NotImplementedError,
+        tpu="""grid_sampler_3d(): expected the interpolation mode to be 0 (bilinear) or 1 (nearest), got 2""",
+    ):
+      torch.ops.aten.grid_sampler_3d(inp, grid, 2, 0, False)
+
+  @et.why_tpu_only(
+      "SDPA custom kernel on TPU does not support causal mask with attn_bias;"
+      " GPU supports it."
+  )
+  def test_sdpa_cudnn_causal_and_attn_bias_mutually_exclusive(self):
+    q = torch.ones((1, 2, 4, 8), dtype=torch.bfloat16, device=et.device())
+    k = torch.ones((1, 2, 4, 8), dtype=torch.bfloat16, device=et.device())
+    v = torch.ones((1, 2, 4, 8), dtype=torch.bfloat16, device=et.device())
+    bias = torch.zeros((1, 2, 4, 4), dtype=torch.bfloat16, device=et.device())
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""scaled_dot_product_cudnn_attention(): causal mask and attention bias are mutually exclusive""",
+    ):
+      torch.ops.aten._scaled_dot_product_cudnn_attention(
+          q, k, v, bias, False, 0.0, True, False, scale=None
+      )[0].cpu()
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="expand_ambiguous",
+          input_shape=(6, 4),
+          dynamic_dim=0,
+          target_shape=(2, 3, 4),
+          expected_msg=(
+              "add(): cannot infer which output dimension should be bounded"
+              " dynamic when reshaping from [6, 4] to [2, 3, 4]: bounded input"
+              " dimension 0 splits into multiple non-unit output dimensions"
+              " [0, 1]"
+          ),
+      ),
+      dict(
+          testcase_name="same_rank_mismatch",
+          input_shape=(2, 6),
+          dynamic_dim=1,
+          target_shape=(3, 4),
+          expected_msg=(
+              "add(): reshape reassociation not supported for same sized"
+              " reshapes: from [2, 6] to [3, 4]"
+          ),
+      ),
+      dict(
+          testcase_name="no_reassociation",
+          input_shape=(2, 3, 4),
+          dynamic_dim=1,
+          target_shape=(4, 6),
+          expected_msg=(
+              "add(): unable to determine reassociation indices from [2, 3, 4]"
+              " to [4, 6]"
+          ),
+      ),
+  )
+  @et.why_tpu_only("Bounded dynamic reshape checks are TPU-specific.")
+  def test_dynamic_reshape_error(
+      self, input_shape, dynamic_dim, target_shape, expected_msg
+  ):
+    with execution_mode.set_eager_mode(EagerMode.DEFER_AND_FUSE):
+      x = torch.ones(input_shape, device=et.device())
+      dynamism.mark_dynamic(x, dynamic_dim, 2, 8)
+      with et.assert_raises_message(RuntimeError, tpu=expected_msg):
+        (x.reshape(*target_shape) + 1.0).cpu()
+
+
+def _trigger_discovery_in_fresh_process(
+    local_rank: int, env_overrides: Mapping[str, str | None]
+) -> None:
+  """Worker that configures distributed env vars and initializes the TPU."""
+  del local_rank  # Unused.
+  for key, val in env_overrides.items():
+    if val is None:
+      os.environ.pop(key, None)
+    else:
+      os.environ[key] = val
+  torch.ones(1, device="tpu")
+
+
+class SlicebuilderDiscoveryErrorsTest(et.TpuOnlyErrorTestBase):
+  """Tests distributed worker discovery environment validation errors."""
+
+  _BASE_ENV: Final[Mapping[str, str | None]] = types.MappingProxyType({
+      "RANK": "0",
+      "LOCAL_RANK": "0",
+      "WORLD_SIZE": "2",
+      "MASTER_ADDR": "localhost",
+      "MASTER_PORT": "12345",
+      "TORCH_TPU_SLICEBUILDER_ADDRESSES": "localhost:54321,localhost:54322",
+      "TORCH_TPU_TOPOLOGY": "1x1x1",
+  })
+
+  def _assert_discovery_error(
+      self, overrides: Mapping[str, str | None], expected_msg: str
+  ) -> None:
+    env_overrides = dict(self._BASE_ENV)
+    env_overrides.update(overrides)
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu=re.compile(r".*" + re.escape(expected_msg) + r".*", re.DOTALL),
+    ):
+      try:
+        mp.spawn(
+            _trigger_discovery_in_fresh_process,
+            args=(env_overrides,),
+            nprocs=1,
+            join=True,
+        )
+      except mp.ProcessRaisedException as e:
+        raise RuntimeError(str(e)) from e
+
+  @parameterized.named_parameters(
+      (
+          "missing_required_distributed_env_vars",
+          {
+              "TORCH_TPU_SLICEBUILDER_ADDRESSES": None,
+              "TORCH_TPU_TOPOLOGY": None,
+          },
+          """missing or invalid required environment variables for distributed training: TORCH_TPU_SLICEBUILDER_ADDRESSES, TORCH_TPU_TOPOLOGY; please call torch.tpu.distributed.set_tpu_launch_env() before spawning workers or export eval "$(python3 -m torch.tpu.distributed)" before launching""",
+      ),
+      (
+          "empty_slicebuilder_addresses",
+          {"TORCH_TPU_SLICEBUILDER_ADDRESSES": ""},
+          """the TORCH_TPU_SLICEBUILDER_ADDRESSES environment variable must not be empty""",
+      ),
+      (
+          "negative_rank",
+          {"RANK": "-1"},
+          """expected environment variable RANK to be >= 0, got -1""",
+      ),
+      (
+          "invalid_slicebuilder_address_format",
+          {"TORCH_TPU_SLICEBUILDER_ADDRESSES": "invalid_address"},
+          """expected the TORCH_TPU_SLICEBUILDER_ADDRESSES environment variable to be in the '<host>:<port>' format for rank 0, got 'invalid_address'""",
+      ),
+  )
+  @et.why_tpu_only("Slicebuilder distributed worker discovery is TPU-specific.")
+  def test_discovery_error(
+      self, overrides: Mapping[str, str | None], expected_msg: str
+  ):
+    self._assert_discovery_error(overrides, expected_msg)
+
+
+class NativeBatchNormErrorsTest(et.TpuOnlyErrorTestBase):
+
+  @parameterized.named_parameters(
+      (
+          "weight_wrong_size",
+          "weight",
+          (5,),
+          True,
+          "native_batch_norm(): expected weight to have shape [3], got [5]",
+      ),
+      (
+          "bias_wrong_size",
+          "bias",
+          (5,),
+          True,
+          "native_batch_norm(): expected bias to have shape [3], got [5]",
+      ),
+      (
+          "running_var_wrong_size_eval",
+          "running_var",
+          (5,),
+          False,
+          (
+              "native_batch_norm(): expected running_var to have shape [3],"
+              " got [5]"
+          ),
+      ),
+  )
+  @et.why_tpu_only(
+      "CUDA's raw aten::native_batch_norm kernel does not validate 1D"
+      " parameter lengths when size > C and silently reads the first C"
+      " elements, whereas TPU validates strictly to prevent StableHLO"
+      " verification failures."
+  )
+  def test_native_batch_norm_invalid_param_1d_shape(
+      self, bad_arg, bad_shape, training, tpu_msg
+  ):
+    inp = torch.ones((2, 3, 4, 4), device=et.device())
+    params = {
+        "weight": torch.ones((3,), device=et.device()),
+        "bias": torch.zeros((3,), device=et.device()),
+        "running_mean": torch.zeros((3,), device=et.device()),
+        "running_var": torch.ones((3,), device=et.device()),
+    }
+    params[bad_arg] = torch.ones(bad_shape, device=et.device())
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu=tpu_msg,
+    ):
+      torch.ops.aten.native_batch_norm(
+          inp,
+          params["weight"],
+          params["bias"],
+          params["running_mean"],
+          params["running_var"],
+          training,
+          0.1,
+          1e-5,
+      )
+
+  @parameterized.named_parameters(
+      (
+          "native_batch_norm_out",
+          "native_batch_norm_out",
+          "native_batch_norm(): expected weight to have shape [3], got [5]",
+      ),
+      (
+          "legit",
+          "legit",
+          (
+              "native_batch_norm_legit(): expected weight to have shape [3],"
+              " got [5]"
+          ),
+      ),
+      (
+          "legit_no_stats",
+          "legit_no_stats",
+          (
+              "native_batch_norm_legit(): expected weight to have shape [3],"
+              " got [5]"
+          ),
+      ),
+      (
+          "legit_out",
+          "legit_out",
+          (
+              "native_batch_norm_legit(): expected weight to have shape [3],"
+              " got [5]"
+          ),
+      ),
+      (
+          "legit_no_stats_out",
+          "legit_no_stats_out",
+          (
+              "native_batch_norm_legit(): expected weight to have shape [3],"
+              " got [5]"
+          ),
+      ),
+  )
+  @et.why_tpu_only(
+      "CUDA's raw aten::native_batch_norm* kernels do not validate 1D"
+      " parameter lengths when size > C, whereas TPU validates strictly."
+  )
+  def test_native_batch_norm_variant_invalid_weight_shape(
+      self, variant, tpu_msg
+  ):
+    inp = torch.ones((2, 3, 4, 4), device=et.device())
+    bad_weight = torch.ones((5,), device=et.device())
+    bias = torch.zeros((3,), device=et.device())
+    running_mean = torch.zeros((3,), device=et.device())
+    running_var = torch.ones((3,), device=et.device())
+    out = torch.empty(0, device=et.device())
+    save_mean = torch.empty(0, device=et.device())
+    save_invstd = torch.empty(0, device=et.device())
+
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu=tpu_msg,
+    ):
+      if variant == "native_batch_norm_out":
+        torch.ops.aten.native_batch_norm.out(
+            inp,
+            bad_weight,
+            bias,
+            running_mean,
+            running_var,
+            True,
+            0.1,
+            1e-5,
+            out=out,
+            save_mean=save_mean,
+            save_invstd=save_invstd,
+        )
+      elif variant == "legit":
+        torch.ops.aten._native_batch_norm_legit(
+            inp, bad_weight, bias, running_mean, running_var, True, 0.1, 1e-5
+        )
+      elif variant == "legit_no_stats":
+        torch.ops.aten._native_batch_norm_legit.no_stats(
+            inp, bad_weight, bias, True, 0.1, 1e-5
+        )
+      elif variant == "legit_out":
+        torch.ops.aten._native_batch_norm_legit.out(
+            inp,
+            bad_weight,
+            bias,
+            running_mean,
+            running_var,
+            True,
+            0.1,
+            1e-5,
+            out=out,
+            save_mean=save_mean,
+            save_invstd=save_invstd,
+        )
+      else:
+        torch.ops.aten._native_batch_norm_legit.no_stats_out(
+            inp,
+            bad_weight,
+            bias,
+            True,
+            0.1,
+            1e-5,
+            out=out,
+            save_mean=save_mean,
+            save_invstd=save_invstd,
+        )
+
+  @et.why_tpu_only(
+      "CUDA's training batch_norm_update_stats_and_invert only dispatches on"
+      " running_mean's dtype and silently accepts complex64 running_var,"
+      " whereas TPU validates all parameter dtypes."
+  )
+  def test_native_batch_norm_training_non_floating_running_var(self):
+    inp = torch.ones((2, 3, 4, 4), device=et.device())
+    weight = torch.ones((3,), device=et.device())
+    bias = torch.zeros((3,), device=et.device())
+    running_mean = torch.zeros((3,), device=et.device())
+    running_var = torch.ones((3,), dtype=torch.complex64, device=et.device())
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""native_batch_norm(): expected running_var to be floating point, got complex64""",
+    ):
+      torch.ops.aten.native_batch_norm(
+          inp, weight, bias, running_mean, running_var, True, 0.1, 1e-5
+      )
+
+  @parameterized.named_parameters(
+      (
+          "weight_wrong_size",
+          "weight",
+          (5,),
+          True,
+          (
+              "native_batch_norm_backward(): expected weight to have shape [3],"
+              " got [5]"
+          ),
+      ),
+      (
+          "running_mean_wrong_size",
+          "running_mean",
+          (5,),
+          False,
+          (
+              "native_batch_norm_backward(): expected running_mean to have"
+              " shape [3], got [5]"
+          ),
+      ),
+      (
+          "save_mean_wrong_size",
+          "save_mean",
+          (5,),
+          True,
+          (
+              "native_batch_norm_backward(): expected save_mean to have shape"
+              " [3], got [5]"
+          ),
+      ),
+      (
+          "save_invstd_wrong_size",
+          "save_invstd",
+          (5,),
+          True,
+          (
+              "native_batch_norm_backward(): expected save_invstd to have shape"
+              " [3], got [5]"
+          ),
+      ),
+      (
+          "save_mean_wrong_size_eval",
+          "save_mean",
+          (5,),
+          False,
+          (
+              "native_batch_norm_backward(): expected save_mean to have shape"
+              " [3], got [5]"
+          ),
+      ),
+  )
+  @et.why_tpu_only(
+      "CUDA's raw aten::native_batch_norm_backward kernel does not validate 1D"
+      " parameter lengths when size > C and silently reads the first C"
+      " elements, whereas TPU validates strictly."
+  )
+  def test_native_batch_norm_backward_invalid_param_1d_shape(
+      self, bad_arg, bad_shape, training, tpu_msg
+  ):
+    inp = torch.ones((2, 3, 4, 4), device=et.device())
+    grad_out = torch.ones((2, 3, 4, 4), device=et.device())
+    params = {
+        "weight": torch.ones((3,), device=et.device()),
+        "running_mean": torch.zeros((3,), device=et.device()),
+        "running_var": torch.ones((3,), device=et.device()),
+        "save_mean": torch.zeros((3,), device=et.device()),
+        "save_invstd": torch.ones((3,), device=et.device()),
+    }
+    params[bad_arg] = torch.ones(bad_shape, device=et.device())
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu=tpu_msg,
+    ):
+      torch.ops.aten.native_batch_norm_backward(
+          grad_out,
+          inp,
+          params["weight"],
+          params["running_mean"],
+          params["running_var"],
+          params["save_mean"],
+          params["save_invstd"],
+          training,
+          1e-5,
+          [True, True, True],
+      )
+
+  @et.why_tpu_only(
+      "CUDA reshapes grad_out to [N, C, H*W] without validating individual"
+      " spatial dims when numel matches, whereas TPU validates"
+      " grad_out.sizes() == input.sizes()."
+  )
+  def test_native_batch_norm_backward_mismatched_spatial_grad_out_shape(self):
+    inp = torch.ones((2, 3, 4, 4), device=et.device())
+    grad_out = torch.ones((2, 3, 2, 8), device=et.device())
+    weight = torch.ones((3,), device=et.device())
+    running_mean = torch.zeros((3,), device=et.device())
+    running_var = torch.ones((3,), device=et.device())
+    save_mean = torch.zeros((3,), device=et.device())
+    save_invstd = torch.ones((3,), device=et.device())
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""native_batch_norm_backward(): expected grad_out to have shape [2, 3, 4, 4], got [2, 3, 2, 8]""",
+    ):
+      torch.ops.aten.native_batch_norm_backward(
+          grad_out,
+          inp,
+          weight,
+          running_mean,
+          running_var,
+          save_mean,
+          save_invstd,
+          True,
+          1e-5,
+          [True, True, True],
+      )
+
+
+class ThnnFusedRnnCellErrorsTest(et.TpuOnlyErrorTestBase):
+
+  @et.why_tpu_only(
+      "CUDA _thnn_fused_gru_cell only checks `if (input_bias->defined())` and"
+      " silently ignores `hidden_bias` when `input_bias` is None; TPU rejects"
+      " mismatched bias presence instead of silently dropping `hidden_bias`."
+  )
+  def test_thnn_fused_gru_cell_only_hidden_bias(self):
+    device = et.device()
+    ig = torch.randn(2, 12, device=device)
+    hg = torch.randn(2, 12, device=device)
+    hx = torch.randn(2, 4, device=device)
+    hb = torch.randn(12, device=device)
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""thnn_fused_gru_cell(): expected 'input_bias' and 'hidden_bias' to both be provided or both be None, got input_bias: None, hidden_bias: Tensor""",
+    ):
+      torch.ops.aten._thnn_fused_gru_cell(ig, hg, hx, None, hb)
+
+  @et.why_tpu_only(
+      "CUDA _thnn_fused_lstm_cell only checks `if (input_bias->defined())` and"
+      " silently ignores `hidden_bias` when `input_bias` is None; TPU rejects"
+      " mismatched bias presence instead of silently dropping `hidden_bias`."
+  )
+  def test_thnn_fused_lstm_cell_only_hidden_bias(self):
+    device = et.device()
+    ig = torch.randn(2, 16, device=device)
+    hg = torch.randn(2, 16, device=device)
+    cx = torch.randn(2, 4, device=device)
+    hb = torch.randn(16, device=device)
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""thnn_fused_lstm_cell(): expected 'input_bias' and 'hidden_bias' to both be provided or both be None, got input_bias: None, hidden_bias: Tensor""",
+    ):
+      torch.ops.aten._thnn_fused_lstm_cell(ig, hg, cx, None, hb)
+
+
+class ConvertIndicesTpuErrorTest(et.TpuOnlyErrorTestBase):
+  """TPU-only overlap checks for index conversion out kernels."""
+
+  @et.why_tpu_only(
+      "PyTorch's structured _convert_indices_from_coo_to_csr.out kernel uses"
+      " set_output_raw_strided without memory overlap checks on CPU/CUDA,"
+      " whereas TorchTPU validates out= overlap explicitly."
+  )
+  def test_convert_indices_from_coo_to_csr_out_overlap(self):
+    row_indices = torch.tensor([0, 1], dtype=torch.int64, device=et.device())
+    input_overlap_msg = """convert_indices_from_coo_to_csr(): unsupported operation: some elements of the input tensor and the written-to tensor refer to a single memory location"""
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu=input_overlap_msg,
+    ):
+      torch._convert_indices_from_coo_to_csr(
+          row_indices, size=2, out=row_indices
+      )
+
+    base = torch.zeros((4,), dtype=torch.int64, device=et.device())
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu=input_overlap_msg,
+    ):
+      torch._convert_indices_from_coo_to_csr(base[:2], size=2, out=base[1:])
+
+    expanded = torch.zeros((1,), dtype=torch.int64, device=et.device()).expand(
+        3
+    )
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""convert_indices_from_coo_to_csr(): unsupported operation: more than one element of the written-to tensor refers to a single memory location""",
+    ):
+      torch._convert_indices_from_coo_to_csr(row_indices, size=2, out=expanded)
+
+  @et.why_tpu_only(
+      "PyTorch's structured _convert_indices_from_csr_to_coo.out kernel uses"
+      " set_output_raw_strided without memory overlap checks on CPU/CUDA,"
+      " whereas TorchTPU validates out= overlap explicitly."
+  )
+  def test_convert_indices_from_csr_to_coo_out_overlap(self):
+    crow = torch.tensor([0, 2], dtype=torch.int64, device=et.device())
+    col = torch.tensor([0, 1], dtype=torch.int64, device=et.device())
+    input_overlap_msg = """convert_indices_from_csr_to_coo(): unsupported operation: some elements of the input tensor and the written-to tensor refer to a single memory location"""
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu=input_overlap_msg,
+    ):
+      torch._convert_indices_from_csr_to_coo(crow, col, out=crow)
+
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu=input_overlap_msg,
+    ):
+      torch._convert_indices_from_csr_to_coo(crow, col, out=col)
+
+    expanded = torch.zeros((1,), dtype=torch.int64, device=et.device()).expand(
+        2, 2
+    )
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""convert_indices_from_csr_to_coo(): unsupported operation: more than one element of the written-to tensor refers to a single memory location""",
+    ):
+      torch._convert_indices_from_csr_to_coo(crow, col, out=expanded)
+
+  @parameterized.named_parameters(
+      ("total_nnz_zero", [0, 0], (0,)),
+      ("nrows_zero", [0], (1,)),
+  )
+  @et.why_tpu_only(
+      "CPU/CUDA return early on total_nnz == 0 or nrows == 0 before invoking"
+      " copy_ on col_indices, whereas TorchTPU uniformly rejects shell"
+      " col_indices up front."
+  )
+  def test_convert_indices_from_csr_to_coo_empty_shell_col_dtype(
+      self, crow_vals, col_shape
+  ):
+    crow = torch.tensor(crow_vals, dtype=torch.int64, device=et.device())
+    col = torch.zeros(col_shape, dtype=torch.uint8, device=et.device()).view(
+        torch.float4_e2m1fn_x2
+    )
+    with et.assert_raises_message(
+        NotImplementedError,
+        tpu="""convert_indices_from_csr_to_coo(): not implemented for float4_e2m1fn_x2""",
+    ):
+      torch._convert_indices_from_csr_to_coo(crow, col)
+
+  @et.why_tpu_only("Bounded dynamism is a TorchTPU feature.")
+  def test_convert_indices_from_coo_to_csr_dynamic_bound_exceeds_int32(self):
+    self_ph = tpu_torch_compile.dynamic_placeholder(
+        [2], torch.int32, tpu_torch_compile.TensorBounds(([0], [1 << 31]))
+    )
+    with execution_mode.set_eager_mode(EagerMode._INTERNAL_COMPILE_FX_GRAPH):
+      out_ph = torch._convert_indices_from_coo_to_csr(self_ph, size=4)
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""convert_indices_from_coo_to_csr(): bounded dynamic dimension 0 upper bound 2147483648 exceeds int32 maximum""",
+    ):
+      tpu_torch_compile.build_mlir(
+          [out_ph], [self_ph], use_stablehlo_bounds=True
+      )
+
+  @et.why_tpu_only("Bounded dynamism is a TorchTPU feature.")
+  def test_convert_indices_from_csr_to_coo_dynamic_bounds_errors(self):
+    crow_ph = tpu_torch_compile.dynamic_placeholder(
+        [2], torch.int32, tpu_torch_compile.TensorBounds(([0], [1 << 31]))
+    )
+    col_ph = tpu_torch_compile.placeholder([2], torch.int32, False)
+    with execution_mode.set_eager_mode(EagerMode._INTERNAL_COMPILE_FX_GRAPH):
+      out_ph = torch._convert_indices_from_csr_to_coo(crow_ph, col_ph)
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""convert_indices_from_csr_to_coo(): bounded dynamic dimension 0 upper bound 2147483648 exceeds int32 maximum""",
+    ):
+      tpu_torch_compile.build_mlir(
+          [out_ph], [crow_ph, col_ph], use_stablehlo_bounds=True
+      )
+
+    crow_static_ph = tpu_torch_compile.placeholder([3], torch.int32, False)
+    col_over_ph = tpu_torch_compile.dynamic_placeholder(
+        [2], torch.int32, tpu_torch_compile.TensorBounds(([0], [1 << 31]))
+    )
+    with execution_mode.set_eager_mode(EagerMode._INTERNAL_COMPILE_FX_GRAPH):
+      out_col_over_ph = torch._convert_indices_from_csr_to_coo(
+          crow_static_ph, col_over_ph
+      )
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""convert_indices_from_csr_to_coo(): bounded dynamic dimension 0 upper bound 2147483648 exceeds int32 maximum""",
+    ):
+      tpu_torch_compile.build_mlir(
+          [out_col_over_ph],
+          [crow_static_ph, col_over_ph],
+          use_stablehlo_bounds=True,
+      )
+
+    crow_batch_ph = tpu_torch_compile.dynamic_placeholder(
+        [2, 3], torch.int32, tpu_torch_compile.TensorBounds(([0], [1 << 30]))
+    )
+    col_batch_ph = tpu_torch_compile.dynamic_placeholder(
+        [2, 2],
+        torch.int32,
+        tpu_torch_compile.TensorBounds(([0, 1], [1 << 30, 1 << 35])),
+    )
+    with execution_mode.set_eager_mode(EagerMode._INTERNAL_COMPILE_FX_GRAPH):
+      out_overflow_ph = torch._convert_indices_from_csr_to_coo(
+          crow_batch_ph, col_batch_ph
+      )
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""convert_indices_from_csr_to_coo(): product of dimension sizes [1073741824, 34359738368] overflows as int64""",
+    ):
+      tpu_torch_compile.build_mlir(
+          [out_overflow_ph],
+          [crow_batch_ph, col_batch_ph],
+          use_stablehlo_bounds=True,
+      )
+
+
+def _run_in_other_thread(fn):
+  """Runs `fn` on a worker thread and re-raises any exception it produces."""
+  other_error = []
+
+  def worker():
+    try:
+      fn()
+    except BaseException as exc:  # pylint: disable=broad-exception-caught
+      # Propagate any worker-thread failure back to the test thread.
+      other_error.append(exc)
+
+  t = threading.Thread(target=worker)
+  t.start()
+  t.join()
+  if other_error:
+    raise other_error[0]
+
+
+@absltest.skipIf(
+    utils.get_torch_version() < (2, 12),
+    "torch.accelerator.Graph requires PyTorch >= 2.12.",
+)
+class TpuGraphErrorsTest(et.TpuOnlyErrorTestBase):
+  """Tests error messages for torch.accelerator.Graph on TPU."""
+
+  def _device(self) -> torch.device:
+    return torch.device("tpu", torch.accelerator.current_device_index())
+
+  @parameterized.named_parameters(
+      ("int64", torch.int64),
+      ("uint8", torch.uint8),
+  )
+  @et.why_tpu_only("CUDA does not implement torch.accelerator.Graph.")
+  def test_bincount_during_capture_error(self, dtype: torch.dtype):
+    device = self._device()
+    stream = torch.Stream(device=device)
+    x = torch.tensor([0, 1], device=device, dtype=dtype)
+    g = torch.accelerator.Graph()
+    with stream, g:
+      with et.assert_raises_message(
+          RuntimeError,
+          tpu="""bincount(): cannot run while capturing a graph because output size depends on tensor values""",
+      ):
+        x.bincount()
+      # Must not invalidate capture (unlike CUDA for uint8 via `.item()`).
+      y = x.to(torch.float32) + 1.0
+    g.replay()
+    utils.assert_close(y.cpu(), torch.tensor([1.0, 2.0]))
+
+  @et.why_tpu_only("CUDA does not implement torch.accelerator.Graph.")
+  def test_graph_errors_before_capture(self):
+    device = self._device()
+    stream = torch.Stream(device=device)
+    g = torch.accelerator.Graph()
+
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""graphs must be captured on a non-default stream (after capture, they can be replayed on the default stream)""",
+    ):
+      g.capture_begin()
+
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""cannot call capture_end() without a matching capture_begin()""",
+    ):
+      g.capture_end()
+
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""cannot call instantiate() before capture_end()""",
+    ):
+      g.instantiate()
+
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""cannot replay a graph without a preceding successful capture""",
+    ):
+      g.replay()
+
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""cannot call pool() without a preceding successful capture""",
+    ):
+      g.pool()
+
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""cannot call debug_dump() without a preceding successful capture""",
+    ):
+      g.debug_dump("unused.mlir")
+
+    with (
+        stream,
+        execution_mode.set_eager_mode(
+            execution_mode.EagerMode._INTERNAL_COMPILE_FX_GRAPH
+        ),
+    ):
+      with et.assert_raises_message(
+          RuntimeError,
+          tpu="""cannot capture a graph while tracing an FX graph""",
+      ):
+        g.capture_begin()
+
+  @et.why_tpu_only("CUDA does not implement torch.accelerator.Graph.")
+  def test_graph_errors_during_capture(self):
+    device = self._device()
+    stream = torch.Stream(device=device)
+    other_stream = torch.Stream(device=device)
+    x = torch.tensor([1.0, 2.0], device=device)
+
+    g = torch.accelerator.Graph()
+    with stream:
+      g.capture_begin()
+      try:
+        with et.assert_raises_message(
+            RuntimeError,
+            tpu="""graph capture is already in progress""",
+        ):
+          g.capture_begin()
+        with et.assert_raises_message(
+            RuntimeError,
+            tpu="""cannot begin a graph capture while another graph capture is in progress""",
+        ):
+          torch.accelerator.Graph().capture_begin()
+        with other_stream:
+          with et.assert_raises_message(
+              RuntimeError,
+              tpu="""capture must end on the same device and stream it began on""",
+          ):
+            g.capture_end()
+          with et.assert_raises_message(
+              NotImplementedError,
+              tpu=f"""add(): multi-stream graph capture is not yet implemented; capture began on (device {device.index}, stream {stream.stream_id}), but an operation ran on device {device.index}, stream {other_stream.stream_id}""",
+          ):
+            x.add_(1.0)
+
+        other_thread_error: list[BaseException] = []
+
+        def end_on_other_thread():
+          try:
+            g.capture_end()
+          except BaseException as exc:  # pylint: disable=broad-exception-caught
+            other_thread_error.append(exc)
+
+        t = threading.Thread(target=end_on_other_thread)
+        t.start()
+        t.join()
+        self.assertLen(other_thread_error, 1)
+        with et.assert_raises_message(
+            RuntimeError,
+            tpu="""capture must end on the same thread it began on""",
+        ):
+          raise other_thread_error[0]
+
+        other_thread_reset_error: list[BaseException] = []
+
+        def reset_on_other_thread():
+          try:
+            g.reset()
+          # Capture any worker exception so the test thread can assert on it.
+          except BaseException as exc:  # pylint: disable=broad-exception-caught
+            other_thread_reset_error.append(exc)
+
+        t_reset = threading.Thread(target=reset_on_other_thread)
+        t_reset.start()
+        t_reset.join()
+        self.assertLen(other_thread_reset_error, 1)
+        with et.assert_raises_message(
+            RuntimeError,
+            tpu="""cannot reset a graph being captured on another thread""",
+        ):
+          raise other_thread_reset_error[0]
+
+        _ = x + 1.0
+      finally:
+        g.capture_end()
+
+  @et.why_tpu_only("CUDA does not implement torch.accelerator.Graph.")
+  def test_graph_errors_after_capture(self):
+    device = self._device()
+    stream = torch.Stream(device=device)
+    x = torch.tensor([1.0, 2.0], device=device)
+
+    g = torch.accelerator.Graph()
+    with stream, g:
+      _ = x + 1.0
+
+    with stream:
+      with et.assert_raises_message(
+          RuntimeError,
+          tpu="""this Graph instance already owns a captured graph; call reset() or create a new Graph instance before capturing again""",
+      ):
+        g.capture_begin()
+
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""cannot call instantiate() explicitly because the captured graph was already instantiated and discarded (pass keep_graph=True or call enable_debug_mode() before capture_end())""",
+    ):
+      g.instantiate()
+
+    g.enable_debug_mode()
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""cannot call instantiate() explicitly because the captured graph was already instantiated and discarded (pass keep_graph=True or call enable_debug_mode() before capture_end())""",
+    ):
+      g.instantiate()
+
+    with execution_mode.set_eager_mode(
+        execution_mode.EagerMode._INTERNAL_COMPILE_FX_GRAPH
+    ):
+      with et.assert_raises_message(
+          RuntimeError,
+          tpu="""cannot replay a graph while tracing an FX graph""",
+      ):
+        g.replay()
+
+    kept_graph = torch.accelerator.Graph(keep_graph=True)
+    with stream, kept_graph:
+      _ = x + 1.0
+    bad_path = os.path.join(
+        self.create_tempdir().full_path, "missing_dir", "dump.mlir"
+    )
+    for invalid_path in (bad_path, "", os.path.join(bad_path, "")):
+      with self.subTest(invalid_path=invalid_path):
+        with et.assert_raises_message(
+            RuntimeError,
+            tpu=re.compile(
+                r"^cannot write debug_dump\(\) path"
+                rf" '{re.escape(invalid_path)}': .+"
+            ),
+        ):
+          kept_graph.debug_dump(invalid_path)
+
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu=re.compile(r"^cannot write debug_dump\(\) path '/dev/full': .+"),
+    ):
+      kept_graph.debug_dump("/dev/full")
+
+    host_abort = torch.tensor([1.0, 2.0]).pin_memory()
+
+    g_abort = torch.accelerator.Graph()
+    with stream:
+      g_abort.capture_begin()
+      aborted_y = x + 1.0
+      aborted_host_w = host_abort.to(device, non_blocking=True)
+      g_abort.reset()
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""cannot use a tensor created during an aborted graph capture""",
+    ):
+      _ = aborted_y.cpu()
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""cannot use a tensor created during an aborted graph capture""",
+    ):
+      _ = aborted_host_w.cpu()
+
+    _ensure_ao_ops_registered()
+    x_pin = torch.tensor([1.0, 2.0], device=device)
+    g_pin = torch.accelerator.Graph()
+    with stream, g_pin:
+      _ = x_pin + 1.0
+    x_pin.copy_(torch.ops.ao.offload(x_pin))
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""cannot replay a graph because an input tensor's host-pinning placement changed after capture""",
+    ):
+      g_pin.replay()
+
+    x_layout = torch.ones((128, 128), device=device)
+    g_layout = torch.accelerator.Graph()
+    with stream, g_layout:
+      y_layout = x_layout + 1.0
+    g_layout.replay()
+    col_major = torch.tpu.TpuLayout(minor_to_major=[0, 1], tiles=[[8, 128]])
+    with torch.tpu.LayoutContext(col_major):
+      x_col = torch.full((128, 128), 3.0).to(device)
+    x_layout.copy_(x_col)
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""cannot replay a graph because an input tensor's on-device layout changed after capture""",
+    ):
+      g_layout.replay()
+    # A failed replay must leave previously replayed output values intact.
+    self.assertEqual(y_layout[0, 0].item(), 2.0)
+
+  @et.why_tpu_only("CUDA does not implement torch.accelerator.Graph.")
+  def test_replay_storage_resized_errors(self):
+    device = self._device()
+    stream = torch.Stream(device=device)
+
+    x_in = torch.tensor([1.0, 2.0], device=device)
+    g_in = torch.accelerator.Graph()
+    with stream, g_in:
+      _ = x_in + 1.0
+    x_in.resize_(4)
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""cannot replay a graph because an input tensor storage was resized from 8 to 16 bytes after capture""",
+    ):
+      g_in.replay()
+
+    x_out = torch.tensor([1.0, 2.0], device=device)
+    g_out = torch.accelerator.Graph()
+    with stream, g_out:
+      y_out = x_out + 1.0
+    y_out.resize_(4)
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""cannot replay a graph because an output tensor storage was resized from 8 to 16 bytes after capture""",
+    ):
+      g_out.replay()
+
+    # Use pin_memory=True so the pinned storage is resizable (tensor.pin_memory()
+    # creates a non-resizable storage).
+    host = torch.ones(4, pin_memory=True)
+    x_host = torch.zeros(4, device=device)
+    g_host = torch.accelerator.Graph()
+    with stream, g_host:
+      x_host.copy_(host, non_blocking=True)
+    # The replay would read 16 bytes from the storage of `host`.
+    host.untyped_storage().resize_(8)
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""cannot replay a graph because the storage of a pinned CPU tensor that capture copied to the device was resized to 8 bytes after capture, but the copy reads 16 bytes""",
+    ):
+      g_host.replay()
+
+    host_shared = torch.ones(4).pin_memory()
+    x_shared = torch.zeros(4, device=device)
+    g_shared = torch.accelerator.Graph()
+    with stream, g_shared:
+      x_shared.copy_(host_shared, non_blocking=True)
+    host_shared.share_memory_()
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""cannot replay a graph because a CPU tensor that capture copied to the device is no longer pinned""",
+    ):
+      g_shared.replay()
+
+  @et.why_tpu_only("CUDA does not implement torch.accelerator.Graph.")
+  def test_invalidating_operations_during_capture(self):
+    device = self._device()
+    stream = torch.Stream(device=device)
+    x = torch.tensor([1.0, 2.0], device=device)
+    scalar = torch.tensor(1.0, device=device)
+    mask = torch.tensor([True, False], device=device)
+    pinned = torch.zeros(2).pin_memory()
+    event = torch.Event(device=device, enable_timing=True)
+    event.record()
+    event2 = torch.Event(device=device, enable_timing=True)
+    event2.record()
+
+    other_graph = torch.accelerator.Graph()
+    with stream, other_graph:
+      _ = x * 2.0
+
+    @torch.compile(backend="tpu", fullgraph=True)
+    def compiled_fn(t):
+      return t + 1.0
+
+    _ = compiled_fn(x)
+    torch.accelerator.synchronize()
+
+    cases = (
+        (
+            torch.accelerator.synchronize,
+            (
+                "cannot materialize tensors or synchronize streams while"
+                " capturing a graph"
+            ),
+            (
+                "cannot materialize tensors or synchronize streams while"
+                " capturing a graph"
+            ),
+        ),
+        (
+            scalar.item,
+            (
+                "local_scalar_dense(): cannot read the value of a tensor while"
+                " capturing a graph"
+            ),
+            "cannot read the value of a tensor while capturing a graph",
+        ),
+        (
+            lambda: torch.unique(x),
+            (
+                "unique2(): cannot materialize tensors or synchronize streams"
+                " while capturing a graph"
+            ),
+            (
+                "cannot materialize tensors or synchronize streams while"
+                " capturing a graph"
+            ),
+        ),
+        (
+            lambda: x.masked_fill(mask, scalar),
+            (
+                "masked_fill(): cannot materialize tensors or synchronize"
+                " streams while capturing a graph"
+            ),
+            (
+                "cannot materialize tensors or synchronize streams while"
+                " capturing a graph"
+            ),
+        ),
+        (
+            lambda: compiled_fn(x),
+            (
+                "execute(): cannot run compiled executables while capturing a"
+                " graph"
+            ),
+            "cannot run compiled executables while capturing a graph",
+        ),
+        (
+            other_graph.replay,
+            "cannot replay a graph while capturing a graph",
+            "cannot replay a graph while capturing a graph",
+        ),
+        (
+            event.query,
+            "cannot query events while capturing a graph",
+            "cannot query events while capturing a graph",
+        ),
+        (
+            lambda: _run_in_other_thread(event.query),
+            "cannot query events while capturing a graph",
+            "cannot query events while capturing a graph",
+        ),
+        (
+            lambda: event.elapsed_time(event2),
+            "cannot query events while capturing a graph",
+            "cannot query events while capturing a graph",
+        ),
+        (
+            stream.query,
+            "cannot query streams while capturing a graph",
+            "cannot query streams while capturing a graph",
+        ),
+        (
+            event.synchronize,
+            "cannot synchronize events while capturing a graph",
+            "cannot synchronize events while capturing a graph",
+        ),
+        (
+            lambda: x.copy_(pinned),
+            (
+                "copy_(): cannot copy a CPU tensor to a TPU tensor"
+                " synchronously while capturing a graph; use non_blocking=True"
+            ),
+            (
+                "cannot copy a CPU tensor to a TPU tensor synchronously while"
+                " capturing a graph; use non_blocking=True"
+            ),
+        ),
+        (
+            lambda: pinned.copy_(x),
+            (
+                "copy_(): cannot copy a TPU tensor to a CPU tensor"
+                " synchronously while capturing a graph"
+            ),
+            (
+                "cannot copy a TPU tensor to a CPU tensor synchronously while"
+                " capturing a graph"
+            ),
+        ),
+    )
+
+    for call, call_msg, cause_msg in cases:
+      with self.subTest(call_msg=call_msg):
+        g = torch.accelerator.Graph()
+        with stream:
+          g.capture_begin()
+          try:
+            with et.assert_raises_message(RuntimeError, tpu=call_msg):
+              call()
+            with et.assert_raises_message(
+                RuntimeError,
+                tpu=f"""graph capture failed because of an earlier error during capture: {cause_msg}""",
+            ):
+              g.capture_end()
+          finally:
+            g.reset()
+
+    g_wait = torch.accelerator.Graph()
+    with stream:
+      g_wait.capture_begin()
+      try:
+        with et.assert_raises_message(
+            NotImplementedError,
+            tpu="""cross-stream waits in captured graphs are not supported yet""",
+        ):
+          stream.wait_event(event)
+        with et.assert_raises_message(
+            RuntimeError,
+            tpu="""graph capture failed because of an earlier error during capture: cross-stream waits in captured graphs are not supported yet""",
+        ):
+          g_wait.capture_end()
+      finally:
+        g_wait.reset()
+
+  @et.why_tpu_only("CUDA does not implement torch.accelerator.Graph.")
+  def test_non_invalidating_and_cow_errors_during_capture(self):
+    device = self._device()
+    device_idx = torch.accelerator.current_device_index()
+    stream = torch.Stream(device=device)
+    other_stream = torch.Stream(device=device)
+    x = torch.ones(2, device=device)
+    pinned = torch.zeros(2).pin_memory()
+    pinned_scalar = torch.zeros(1).pin_memory()
+
+    generator = torch.tpu.default_generators[device_idx]
+    local_generator = torch.Generator(device=device)
+    offset_before = generator.get_offset()
+    state_before = generator.get_state()
+    local_state_before = local_generator.get_state()
+
+    probs = torch.full((2,), 0.5, device=device)
+    cow_base = torch.tensor([1.0, 2.0], device=device)
+    lazy = torch._lazy_clone(cow_base)
+    recorded_event = torch.Event(device=device)
+    recorded_event.record(stream)
+
+    dynamic_x = torch.ones(4, device=device)
+    dynamism.mark_dynamic(dynamic_x, 0, 2, 8)
+
+    g = torch.accelerator.Graph()
+    with stream, g:
+      with et.assert_raises_message(
+          NotImplementedError,
+          tpu="""add(): cannot read a copy-on-write tensor storage while capturing a graph""",
+      ):
+        _ = lazy + 1.0
+
+      with et.assert_raises_message(
+          NotImplementedError,
+          tpu="""fill_(): cannot write to a copy-on-write tensor storage while capturing a graph""",
+      ):
+        lazy.fill_(3.0)
+
+      with et.assert_raises_message(
+          NotImplementedError,
+          tpu="""recording events while capturing a graph is not supported yet""",
+      ):
+        recorded_event.record(stream)
+
+      with et.assert_raises_message(
+          NotImplementedError,
+          tpu="""recording events while capturing a graph is not supported yet""",
+      ):
+        stream.wait_stream(other_stream)
+
+      with et.assert_raises_message(
+          NotImplementedError,
+          tpu="""recording events while capturing a graph is not supported yet""",
+      ):
+        other_stream.wait_stream(stream)
+
+      with et.assert_raises_message(
+          RuntimeError,
+          tpu="""storage(): cannot allocate an untyped storage while capturing a graph""",
+      ):
+        torch.UntypedStorage(16, device=device)
+
+      with et.assert_raises_message(
+          RuntimeError,
+          tpu="""resize_(): cannot resize a tensor storage created before graph capture while capturing a graph""",
+      ):
+        x.resize_(4)
+
+      with et.assert_raises_message(
+          RuntimeError,
+          tpu="""untyped_storage_resize_(): cannot resize a tensor storage created before graph capture while capturing a graph""",
+      ):
+        x.untyped_storage().resize_(16)
+
+      with et.assert_raises_message(
+          RuntimeError,
+          tpu="""mark_dynamic(): cannot mark a tensor dynamic while capturing a graph""",
+      ):
+        dynamism.mark_dynamic(x, 0, 2, 4)
+
+      with et.assert_raises_message(
+          NotImplementedError,
+          tpu="""add(): cannot capture a graph over a tensor with a dynamic shape""",
+      ):
+        _ = dynamic_x + 1.0
+
+      y = x + 1.0
+      with other_stream:
+        with et.assert_raises_message(
+            NotImplementedError,
+            tpu=f"""empty(): multi-stream graph capture is not yet implemented; capture began on (device {stream.device_index}, stream {stream.stream_id}), but an operation ran on device {other_stream.device_index}, stream {other_stream.stream_id}""",
+        ):
+          _ = x.neg()
+        with et.assert_raises_message(
+            NotImplementedError,
+            tpu=f"""copy_(): multi-stream graph capture is not yet implemented; capture began on (device {stream.device_index}, stream {stream.stream_id}), but an operation ran on device {other_stream.device_index}, stream {other_stream.stream_id}""",
+        ):
+          x.copy_(y)
+        with et.assert_raises_message(
+            NotImplementedError,
+            tpu=f"""copy_(): multi-stream graph capture is not yet implemented; capture began on (device {stream.device_index}, stream {stream.stream_id}), but an operation ran on device {other_stream.device_index}, stream {other_stream.stream_id}""",
+        ):
+          x.copy_(pinned, non_blocking=True)
+
+      with et.assert_raises_message(
+          RuntimeError,
+          tpu="""copy_(): cannot copy a CPU tensor to a TPU tensor while capturing a graph unless the CPU tensor is pinned; use tensor.pin_memory()""",
+      ):
+        x.copy_(torch.zeros(2), non_blocking=True)
+
+      with et.assert_raises_message(
+          RuntimeError,
+          tpu="""copy_(): cannot copy a pinned CPU tensor to a TPU tensor while capturing a graph if the copy broadcasts it, it is not contiguous, or a blocking copy converts its dtype, as the copy then transfers a temporary CPU tensor that is not pinned""",
+      ):
+        x.copy_(pinned_scalar, non_blocking=True)
+
+      with et.assert_raises_message(
+          RuntimeError,
+          tpu="""copy_(): copying a TPU tensor to a pinned CPU tensor without blocking while capturing a graph is not supported""",
+      ):
+        pinned.copy_(x, non_blocking=True)
+
+      with et.assert_raises_message(
+          RuntimeError,
+          tpu="""to_copy(): cannot copy a TPU tensor to a CPU tensor while capturing a graph when the copy transfers unpinned memory""",
+      ):
+        _run_in_other_thread(x.cpu)
+
+      with et.assert_raises_message(
+          NotImplementedError,
+          tpu="""uniform_(): random number generation while capturing a graph is not supported yet""",
+      ):
+        x.uniform_()
+
+      with et.assert_raises_message(
+          NotImplementedError,
+          tpu="""normal(): random number generation while capturing a graph is not supported yet""",
+      ):
+        _ = torch.normal(x, x)
+
+      with et.assert_raises_message(
+          NotImplementedError,
+          tpu="""bernoulli(): random number generation while capturing a graph is not supported yet""",
+      ):
+        _ = torch.bernoulli(probs)
+
+      with et.assert_raises_message(
+          NotImplementedError,
+          tpu="""uniform_(): random number generation while capturing a graph is not supported yet""",
+      ):
+        x.uniform_(generator=local_generator)
+
+      with et.assert_raises_message(
+          NotImplementedError,
+          tpu="""set_current_seed(): random number generation while capturing a graph is not supported yet""",
+      ):
+        local_generator.manual_seed(4321)
+
+      with et.assert_raises_message(
+          NotImplementedError,
+          tpu="""set_offset(): random number generation while capturing a graph is not supported yet""",
+      ):
+        generator.set_offset(0)
+
+      with et.assert_raises_message(
+          NotImplementedError,
+          tpu="""get_offset(): random number generation while capturing a graph is not supported yet""",
+      ):
+        _ = generator.get_offset()
+
+      with et.assert_raises_message(
+          NotImplementedError,
+          tpu="""current_seed(): random number generation while capturing a graph is not supported yet""",
+      ):
+        _ = generator.initial_seed()
+
+      with et.assert_raises_message(
+          NotImplementedError,
+          tpu="""get_state(): random number generation while capturing a graph is not supported yet""",
+      ):
+        _ = generator.get_state()
+
+      with et.assert_raises_message(
+          NotImplementedError,
+          tpu="""set_state(): random number generation while capturing a graph is not supported yet""",
+      ):
+        generator.set_state(state_before)
+
+      with et.assert_raises_message(
+          NotImplementedError,
+          tpu="""graphsafe_get_state(): random number generation while capturing a graph is not supported yet""",
+      ):
+        _ = generator.graphsafe_get_state()
+
+      with et.assert_raises_message(
+          NotImplementedError,
+          tpu="""graphsafe_set_state(): random number generation while capturing a graph is not supported yet""",
+      ):
+        generator.graphsafe_set_state(local_generator)
+
+      with et.assert_raises_message(
+          NotImplementedError,
+          tpu="""clone_state(): random number generation while capturing a graph is not supported yet""",
+      ):
+        _ = local_generator.clone_state()
+
+      with execution_mode.set_eager_mode(EagerMode._INTERNAL_COMPILE_FX_GRAPH):
+        with et.assert_raises_message(
+            RuntimeError,
+            tpu="""cannot use a tensor accessed by a graph capture in progress""",
+        ):
+          _ = x.cpu()
+
+      _ = x + 1.0
+
+    # Rejected ops must leave tensor contents and generator state untouched.
+    utils.assert_close(x.cpu(), torch.ones(2))
+    self.assertEqual(generator.get_offset(), offset_before)
+    self.assertTrue(torch.equal(generator.get_state(), state_before))
+    self.assertTrue(
+        torch.equal(local_generator.get_state(), local_state_before)
+    )
+
+    # Re-recording an existing event during capture must not free its snapshot.
+    recorded_event.synchronize()
+
+    tt_testing.reset_default_device_generators()
+    try:
+      g_gen = torch.accelerator.Graph()
+      with stream, g_gen:
+        with et.assert_raises_message(
+            NotImplementedError,
+            tpu="""manual_seed(): random number generation while capturing a graph is not supported yet""",
+        ):
+          torch.tpu.manual_seed(4321)
+    finally:
+      tt_testing.reset_default_device_generators()
+
+  @parameterized.named_parameters(
+      ("keep_created", False),
+      ("delete_created", True),
+  )
+  @et.why_tpu_only("CUDA does not implement torch.accelerator.Graph.")
+  def test_lazy_clone_created_tensor_during_capture_error(
+      self, delete_created: bool
+  ):
+    device = self._device()
+    stream = torch.Stream(device=device)
+    x = torch.ones(2, device=device)
+
+    # Lazily cloning a tensor created during capture fails at capture_end() and
+    # poisons both tensors' shared slot (including when the original created
+    # tensor is deleted before capture_end() so only the COW alias remains).
+    g_lazy = torch.accelerator.Graph()
+    with stream:
+      g_lazy.capture_begin()
+      created = x + 1.0
+      cloned = torch._lazy_clone(created)
+      if delete_created:
+        del created
+      with et.assert_raises_message(
+          NotImplementedError,
+          tpu="""cannot capture a graph that lazily clones a tensor""",
+      ):
+        g_lazy.capture_end()
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""cannot use a tensor created during an aborted graph capture""",
+    ):
+      _ = cloned.cpu()
+
+  @et.why_tpu_only("CUDA does not implement torch.accelerator.Graph.")
+  def test_lazy_clone_read_only_input_during_capture_error(self):
+    device = self._device()
+    stream = torch.Stream(device=device)
+
+    # Lazily cloning a read-only pre-existing tensor during capture is also
+    # rejected at capture_end().
+    read_only_input = torch.tensor([1.0, 2.0], device=device)
+    g_lazy_input = torch.accelerator.Graph()
+    with stream:
+      g_lazy_input.capture_begin()
+      _ = read_only_input + 1.0
+      cloned_input = torch._lazy_clone(read_only_input)
+      with et.assert_raises_message(
+          NotImplementedError,
+          tpu="""cannot capture a graph that lazily clones a tensor""",
+      ):
+        g_lazy_input.capture_end()
+    self.assertEqual(read_only_input.cpu().tolist(), [1.0, 2.0])
+    self.assertEqual(cloned_input.cpu().tolist(), [1.0, 2.0])
+    read_only_input.fill_(5.0)
+    self.assertEqual(cloned_input.cpu().tolist(), [1.0, 2.0])
+    del cloned_input
+
+  @et.why_tpu_only("CUDA does not implement torch.accelerator.Graph.")
+  def test_tpu_stream_query_errors(self):
+    device = self._device()
+    tpu_stream = torch.tpu.Stream(device=device)
+    g = torch.accelerator.Graph()
+    with tpu_stream:
+      g.capture_begin()
+      ended = False
+      try:
+        with et.assert_raises_message(
+            RuntimeError,
+            tpu="""cannot query streams while capturing a graph""",
+        ):
+          tpu_stream.query()
+        with et.assert_raises_message(
+            RuntimeError,
+            tpu="""graph capture failed because of an earlier error during capture: cannot query streams while capturing a graph""",
+        ):
+          g.capture_end()
+        ended = True
+      finally:
+        if not ended:
+          g.reset()
+
+
+class TpuProfilerConfigErrorsTest(et.TpuOnlyErrorTestBase):
+
+  @et.why_tpu_only("TpuProfilerConfig is a TPU-specific profiler config.")
+  def test_tpu_profiler_config_worker_rank_not_str(self):
+    bad_rank: Any = 3
+    with et.assert_raises_message(
+        TypeError,
+        tpu="""TpuProfilerConfig(): expected worker_rank to be a str, got int""",
+    ):
+      torch.tpu.profiler.TpuProfilerConfig(worker_rank=bad_rank)
+
+  @parameterized.named_parameters(
+      dict(testcase_name="colon", worker_rank="worker:1"),
+      dict(testcase_name="comma", worker_rank="worker,1"),
+  )
+  @et.why_tpu_only("TpuProfilerConfig is a TPU-specific profiler config.")
+  def test_tpu_profiler_config_worker_rank_invalid_characters(
+      self, worker_rank
+  ):
+    with et.assert_raises_message(
+        ValueError,
+        tpu=f"""TpuProfilerConfig(): expected worker_rank to contain no ':' or ',', got '{worker_rank}'""",
+    ):
+      torch.tpu.profiler.TpuProfilerConfig(worker_rank=worker_rank)
+
+  @et.why_tpu_only("TpuProfilerConfig is a TPU-specific profiler config.")
+  def test_tpu_profiler_config_experimental_option_clashes_with_stable(self):
+    with et.assert_raises_message(
+        ValueError,
+        tpu="""TpuProfilerConfig(): expected experimental option key to not clash with a stable option, got 'run_dir'""",
+    ):
+      torch.tpu.profiler.TpuProfilerConfig(
+          experimental_options={"run_dir": "/tmp"}
+      )
+
+  @parameterized.named_parameters(
+      dict(testcase_name="colon", key="invalid:key"),
+      dict(testcase_name="comma", key="invalid,key"),
+  )
+  @et.why_tpu_only("TpuProfilerConfig is a TPU-specific profiler config.")
+  def test_tpu_profiler_config_experimental_option_invalid_characters(
+      self, key
+  ):
+    with et.assert_raises_message(
+        ValueError,
+        tpu=f"""TpuProfilerConfig(): expected experimental option key to contain no ':' or ',', got '{key}'""",
+    ):
+      torch.tpu.profiler.TpuProfilerConfig(experimental_options={key: "value"})
 
 
 if __name__ == "__main__":

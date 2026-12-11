@@ -43,20 +43,19 @@
 #include "csrc/common/dimension_types.h"
 #include "csrc/common/env_vars.h"
 #include "csrc/common/error_utils.h"
+#include "csrc/common/status_test_utils.h"
 #include "csrc/common/unique_file_descriptor.h"
 #include "csrc/pjrt/pjrt_state.h"
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
+#include "xla/pjrt/pjrt_client.h"
 
 namespace torch_tpu {
-
-absl::Status AtomicWriteToCacheFile(const std::string& cache_entry_path,
-                                    const std::string& serialized_data);
-
 namespace {
 
 namespace fs = std::filesystem;
 
+using testing::ContainsRegex;
 using testing::ElementsAre;
 using testing::MatchesRegex;
 using testing::StartsWith;
@@ -353,6 +352,16 @@ TEST_F(Tier2CacheTest, GetFromTier2CacheFailsIfCacheFileIsInvalid) {
   // The error should not be kNotFound, because the file exists.
   EXPECT_NE(status_code, error::kOk);
   EXPECT_NE(status_code, error::kNotFound);
+}
+
+// The TPU plugin reports its runtime ABI version, so the cache path tracks it.
+TEST_F(Tier2CacheTest, PjRtVersionOfTpuClientHasRuntimeAbiFingerprint) {
+  TT_ASSERT_OK_AND_ASSIGN(xla::PjRtClient* const client,
+                          PjrtBackend::GetInstance().GetClient());
+  TT_ASSERT_OK_AND_ASSIGN(const std::string pjrt_version,
+                          GetPjRtVersion(*client));
+  EXPECT_THAT(pjrt_version,
+              ContainsRegex("Runtime ABI fingerprint: [a-f0-9]{16}$"));
 }
 
 }  // namespace

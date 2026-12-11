@@ -346,6 +346,20 @@ def get_max_total_device_time(
     return -1.0
 
 
+def _jax_memory_stats() -> Mapping[str, Any] | None:
+  """Returns `memory_stats()` for the first local JAX device, or None."""
+  try:
+    import jax  # pylint: disable=g-import-not-at-top
+
+    devices = jax.local_devices()
+    if not devices or not hasattr(devices[0], 'memory_stats'):
+      return None
+    stats = devices[0].memory_stats()
+    return stats if isinstance(stats, Mapping) else None
+  except Exception:  # pylint: disable=broad-except
+    return None
+
+
 def get_jax_peak_memory_mb() -> float | None:
   """Returns peak HBM usage in MB from JAX device stats, or None if unavailable.
 
@@ -355,35 +369,48 @@ def get_jax_peak_memory_mb() -> float | None:
   matching `torch.accelerator.max_memory_allocated()` (`peak_allocated_bytes`)
   and XProf's `MemoryProfileSummary.peak_bytes_in_use`.
   """
-  try:
-    import jax  # pylint: disable=g-import-not-at-top
+  stats = _jax_memory_stats()
+  if not stats:
+    return None
+  peak_allocated = stats.get('peak_allocated_bytes')
+  if peak_allocated is not None and peak_allocated >= 0:
+    return float(peak_allocated) / _BYTES_IN_MB
+  peak_in_use = stats.get('peak_bytes_in_use')
+  in_use_bytes = (
+      peak_in_use
+      if (peak_in_use is not None and peak_in_use >= 0)
+      else stats.get('bytes_in_use')
+  )
+  if in_use_bytes is not None and in_use_bytes >= 0:
+    peak_reserved = stats.get('peak_bytes_reserved')
+    reserved_bytes = (
+        peak_reserved
+        if (peak_reserved is not None and peak_reserved >= 0)
+        else stats.get('bytes_reserved')
+    )
+    if reserved_bytes is None or reserved_bytes < 0:
+      reserved_bytes = 0
+    return float(in_use_bytes + reserved_bytes) / _BYTES_IN_MB
+  return None
 
-    devices = jax.local_devices()
-    if not devices or not hasattr(devices[0], 'memory_stats'):
-      return None
-    stats = devices[0].memory_stats()
-    if stats:
-      peak_allocated = stats.get('peak_allocated_bytes')
-      if peak_allocated is not None and peak_allocated >= 0:
-        return float(peak_allocated) / _BYTES_IN_MB
-      peak_in_use = stats.get('peak_bytes_in_use')
-      in_use_bytes = (
-          peak_in_use
-          if (peak_in_use is not None and peak_in_use >= 0)
-          else stats.get('bytes_in_use')
-      )
-      if in_use_bytes is not None and in_use_bytes >= 0:
-        peak_reserved = stats.get('peak_bytes_reserved')
-        reserved_bytes = (
-            peak_reserved
-            if (peak_reserved is not None and peak_reserved >= 0)
-            else stats.get('bytes_reserved')
-        )
-        if reserved_bytes is None or reserved_bytes < 0:
-          reserved_bytes = 0
-        return float(in_use_bytes + reserved_bytes) / _BYTES_IN_MB
-  except Exception:  # pylint: disable=broad-except
-    pass
+
+def get_jax_allocated_memory_mb() -> float | None:
+  """Returns current HBM allocation in MB from JAX device stats.
+
+  Returns:
+    Current allocated HBM in MB (including compiled executable stack
+    reservations), or None if JAX devices or memory stats are unavailable or
+    report negative sentinel values.
+  """
+  stats = _jax_memory_stats()
+  if not stats:
+    return None
+  in_use_bytes = stats.get('bytes_in_use')
+  if in_use_bytes is not None and in_use_bytes >= 0:
+    reserved_bytes = stats.get('bytes_reserved')
+    if reserved_bytes is None or reserved_bytes < 0:
+      reserved_bytes = 0
+    return float(in_use_bytes + reserved_bytes) / _BYTES_IN_MB
   return None
 
 
@@ -515,6 +542,16 @@ def synchronize(
     raise ValueError(f'Unsupported device: {device}')
 
 
+def launch_tpu() -> None:
+  """Starts pending deferred TPU work without waiting for it to finish."""
+  from torch_tpu._internal import sync as tpu_sync  # pylint: disable=g-import-not-at-top
+
+  # Materializes every live deferred tensor on the device, such as the
+  # parameters that a training step's optimizer updated, not only the step's
+  # output. Without waiting, this only waits until the work has started.
+  tpu_sync.synchronize(None, wait=False)
+
+
 def cache_miss_count(device: str) -> int:
   """Get cache miss count for the specified device. Always returns 0 for CUDA.
 
@@ -555,12 +592,25 @@ def get_peak_host_compilation_memory_mb(device: str) -> float | None:
   return perf_stats.peak_compilation_host_memory_bytes / _BYTES_IN_MB
 
 
-def configure_inductor_for_benchmarks() -> None:
-  """Configures PyTorch Inductor and Triton overrides for benchmark compilation."""
+def configure_inductor_for_benchmarks(max_autotune: bool = False) -> None:
+  """Configures PyTorch Inductor and Triton overrides for benchmark compilation.
+
+  Args:
+    max_autotune: Whether to also turn on Inductor's max-autotune, for CUDA
+      compiles only (perflab turns it on in CUDA batch sweep runs). If False, it
+      is left as it is, e.g. as TORCHINDUCTOR_MAX_AUTOTUNE sets it.
+  """
   # Spawning multiple worker processes for Inductor compilation
   # takes several seconds per subprocess and can leave worker processes
   # initializing during benchmark timing steps.
   torch._inductor.config.compile_threads = 1
+  if max_autotune:
+    # Benchmarks candidate kernels (e.g. GEMM templates) for each matmul at
+    # compile time and keeps the fastest. With one compile thread, the first
+    # step of a case takes 4-5x longer on B200 (e.g. ~20 s -> ~90-100 s for
+    # gpt_oss_120b_4_layers_forward). CUDA graphs (`triton.cudagraphs`) stay
+    # off: with them, the measured peak device memory is badly under-reported.
+    torch._inductor.config.max_autotune = True
   if getattr(torch._inductor.config.cpp, 'cxx', (None,))[0] is None:
     found_cxx = False
     for cxx_candidate in ('/usr/bin/clang++', '/usr/bin/g++'):

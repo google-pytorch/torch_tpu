@@ -61,6 +61,22 @@ pybind_extension(
 )
 
 pybind_extension(
+    name = "errors_impl",
+    srcs = ["//csrc/internal:errors_impl.cc"],
+    common_lib_packages = [
+        "torch_tpu/csrc/common",
+    ],
+    py_deps = [
+        "//shims/torch:pytorch",
+    ],
+    deps = [
+        "//csrc/common:error_utils",
+        "//csrc/common:pybind_error_utils",
+        "//shims/torch:torch_headers",
+    ],
+)
+
+pybind_extension(
     # Internal testing utilities.
     name = "testing",
     srcs = ["//csrc/internal:testing.cc"],
@@ -79,6 +95,7 @@ pybind_extension(
         "//csrc/common:warnings",
         "//csrc/eager:device_gen_impl",
         "//csrc/eager:events_queue",
+        "//csrc/eager:graph_capture_storage",
         "//csrc/eager:op_dispatcher",
         "//csrc/eager:structured_log_buffer",
         "//csrc/eager:tensor_to_buffer",
@@ -90,6 +107,32 @@ pybind_extension(
         "//shims/torch:torch_headers",
         "//shims/torch/c10/util:base_headers",
         "@xla//xla/pjrt:pjrt_client",
+    ],
+)
+
+torch_tpu_py_library(
+    name = "errors",
+    srcs = ["errors.py"],
+    deps = [
+        ":errors_impl",
+        "//shims/torch:pytorch",
+    ],
+)
+
+torch_tpu_py_test(
+    name = "errors_test",
+    srcs = ["errors_test.py"],
+    env = {"TORCH_TPU_INTERNAL_CHECK_ERROR_FORMAT": "1"},
+    strict = True,
+    tags = [
+        "nosan",  # Error format death test; *san builds are low-value for error tests.
+    ],
+    deps = [
+        ":errors",
+        "//shims/absl_py/testing:absltest",
+        "//shims/torch:pytorch",
+        "//src/torch_tpu",  # build_cleaner: keep
+        "//src/torch_tpu/_internal/distributed:multiprocessing",
     ],
 )
 
@@ -129,6 +172,7 @@ torch_tpu_py_library(
     # on first attribute access, so `build_cleaner` cannot see static `import`
     # statements for them.
     deps = [
+        ":errors",
         "//src/torch_tpu/_internal/compiler_options",  # build_cleaner: keep
         "//src/torch_tpu/_internal/device:_device_module",  # build_cleaner: keep
         "//src/torch_tpu/_internal/distributed",  # build_cleaner: keep
@@ -158,6 +202,7 @@ torch_tpu_py_test(
     srcs = ["public_api_test.py"],
     strict = True,
     deps = [
+        ":errors",
         ":public_api",
         "//shims/absl_py/testing:absltest",
         "//src/torch_tpu",  # build_cleaner: keep

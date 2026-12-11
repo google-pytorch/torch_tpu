@@ -51,6 +51,7 @@ torch_tpu_py_library(
     srcs = ["profiler_config.py"],
     deps = [
         "//shims/torch:pytorch",
+        "//src/torch_tpu/_internal:errors",
         "//src/torch_tpu/_internal/utils:annotations",
     ],
 )

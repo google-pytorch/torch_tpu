@@ -68,7 +68,8 @@ mlir::MlirOp GetIdentityValue(mlir::MlirBuilder& builder, mlir::Type type,
   return MakeScalarConstant(builder, 0.0, type);
 }
 
-// If `index` is a broadcast of a 1-D tensor that is constant along every
+// If `index` (guaranteed statically shaped by the caller) is a broadcast of a
+// static 1-D tensor of length `index.size(dim)` that is constant along every
 // dimension except `dim` -- i.e. the `ids[:, None].expand_as(src)` form emitted
 // by the idiomatic top-k MoE token-combine -- returns that original 1-D tensor,
 // else nullopt. For such an index the per-element scatter update
@@ -76,26 +77,35 @@ mlir::MlirOp GetIdentityValue(mlir::MlirBuilder& builder, mlir::Type type,
 // collapses exactly to an index_add over the 1-D tensor. Both eager and
 // compiled execution hand this builder the broadcast, so detecting it here
 // fixes the lowering for every execution mode.
-std::optional<mlir::MlirOp> GetRowBroadcastIndex(mlir::MlirOp index,
-                                                 int64_t dim) {
+std::optional<mlir::MlirOp> GetRowBroadcastIndex(
+    mlir::MlirOp index, const mlir::RankedTensorType index_type,
+    const int64_t dim) {
+  if (index_type.getRank() < 2) {
+    return std::nullopt;
+  }
   auto broadcast = mlir::dyn_cast_or_null<mlir::stablehlo::BroadcastInDimOp>(
       index.getValue().getDefiningOp());
   if (!broadcast) {
     return std::nullopt;
   }
-  auto operand_type =
+  const auto operand_type =
       mlir::dyn_cast<mlir::RankedTensorType>(broadcast.getOperand().getType());
   if (!operand_type || operand_type.getRank() != 1) {
     return std::nullopt;
   }
   // The single input dim must map only to the scatter dim, so the broadcast
   // introduces constant values along every other dim.
-  llvm::ArrayRef<int64_t> broadcast_dims = broadcast.getBroadcastDimensions();
+  const llvm::ArrayRef<int64_t> broadcast_dims =
+      broadcast.getBroadcastDimensions();
   if (broadcast_dims.size() != 1 || broadcast_dims[0] != dim) {
     return std::nullopt;
   }
-  // The pre-broadcast operand is the original 1-D index (length
-  // index.size(dim)).
+  // Reject length-changing (e.g. size 1 -> 4) or dynamic-extent (kDynamic !=
+  // static extent) broadcasts along `dim`; index_add requires a static 1-D
+  // index matching `index.size(dim)`.
+  if (operand_type.getDimSize(0) != index_type.getDimSize(dim)) {
+    return std::nullopt;
+  }
   return mlir::MlirOp(index.getBuilder(), broadcast.getOperand());
 }
 
@@ -371,6 +381,22 @@ mlir::MlirOp ApplyScatterMeanCount(
   mlir::MlirOp div_res = mlir::stablehlo::Div(sum_result, total_count);
   mlir::MlirOp zero_bcast =
       mlir::stablehlo::BroadcastInDim(total_count_type, zero, {});
+  if (computation_type.isSignlessInteger() && !computation_type.isInteger(1)) {
+    // PyTorch floors an integer mean, while `Div` truncates it. For lanes that
+    // survive `is_hit` below (`total_count > 0`), the two differ (by 1) exactly
+    // when the remainder, which has the sign of the sum, is < 0. Compute the
+    // remainder from `div_res` instead of `Rem` to avoid a second integer
+    // division on TPU.
+    mlir::MlirOp truncated_sum = mlir::stablehlo::Mul(div_res, total_count);
+    mlir::MlirOp remainder =
+        mlir::stablehlo::Subtract(sum_result, truncated_sum);
+    mlir::MlirOp has_negative_remainder = mlir::stablehlo::Compare(
+        remainder, zero_bcast, mlir::stablehlo::ComparisonDirection::LT);
+    mlir::MlirOp one_bcast =
+        mlir::stablehlo::BroadcastInDim(total_count_type, one, {});
+    mlir::MlirOp floored = mlir::stablehlo::Subtract(div_res, one_bcast);
+    div_res = mlir::stablehlo::Select(has_negative_remainder, floored, div_res);
+  }
   mlir::MlirOp is_hit = mlir::stablehlo::Compare(
       total_count, zero_bcast, mlir::stablehlo::ComparisonDirection::GT);
   return mlir::stablehlo::Select(is_hit, div_res, self);
@@ -436,15 +462,20 @@ absl::StatusOr<mlir::MlirOp> BuildScatterShlo(
   // per-element scalar scatter built below, which materializes a full index
   // tensor. Restricted to what index_add can express: add/sum with include_self
   // and matching shapes.
+  // Require static self and index shapes: bounded dims compare equal in
+  // ShapesMatchOffScatterDim and getShape(), but index_add and broadcast-dot
+  // require equal runtime extents (static index + matching getShape() implies
+  // static src).
   const mlir::Type original_element_type = self_type.getElementType();
   const bool is_matching_add =
       (scatter_op == ScatterOp::kAdd || scatter_op == ScatterOp::kSum) &&
       include_self == ScatterIncludeSelf::kYes &&
       self_src_match_off_scatter_dim &&
-      src_type.getShape() == index_type.getShape();
+      src_type.getShape() == index_type.getShape() &&
+      self_type.hasStaticShape() && index_type.hasStaticShape();
   if (is_matching_add) {
     if (std::optional<mlir::MlirOp> index_1d =
-            GetRowBroadcastIndex(index, dim)) {
+            GetRowBroadcastIndex(index, index_type, dim)) {
       mlir::MlirBuilder& fast_builder = self.getBuilder();
       mlir::Type fast_computation_type =
           mlir::getElementType(self.getContext(), computation_element_type);
@@ -468,8 +499,7 @@ absl::StatusOr<mlir::MlirOp> BuildScatterShlo(
   // `free_dims` and the scatter axis is bounded, contract `src` with the shared
   // 1-bit indicator matrix on the MXU instead of flattening all batching
   // dimensions into a 64-bit scalar scatter loop.
-  if (is_matching_add && self_type.hasStaticShape() &&
-      index_type.hasStaticShape()) {
+  if (is_matching_add) {
     const mlir::Type fast_comp_type =
         mlir::getElementType(self.getContext(), computation_element_type);
     if ((fast_comp_type.isF32() || fast_comp_type.isBF16()) &&

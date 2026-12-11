@@ -13,6 +13,8 @@
 # limitations under the License.
 
 import concurrent.futures
+import enum
+import json
 import threading
 import warnings
 
@@ -280,6 +282,45 @@ class PrecisionTest(seed_test_utils.RepeatableTest):
     t.start()
     t.join()
 
+  def test_precision_is_python_native_int_enum(self):
+    self.assertTrue(issubclass(Precision, enum.IntEnum))
+    self.assertIs(Precision, p_impl.Precision)
+    self.assertEqual(
+        [m.name for m in Precision], ["DEFAULT", "HIGH", "HIGHEST"]
+    )
+    self.assertEqual([int(m) for m in Precision], [0, 1, 2])
+    # Values returned from C++ are the canonical enum singletons.
+    self.assertIs(p_impl._get_precision(), Precision.DEFAULT)
+    with precision(Precision.HIGH):
+      self.assertIs(p_impl._get_precision(), Precision.HIGH)
+    self.assertIs(Precision(2), Precision.HIGHEST)
+    # Members serialize like any other Python enum.
+    self.assertEqual(json.dumps(Precision.HIGH), "1")
+    self.assertEqual(
+        torch.utils._pytree.EnumEncoder().default(Precision.HIGH)["name"],
+        "HIGH",
+    )
+
+  def test_precision_enum_traceable_by_dynamo(self):
+    def branch_on_precision(x, mode):
+      if mode == Precision.HIGHEST:
+        return x + 1.0
+      return x * 2.0
+
+    def construct_from_value(x, value):
+      return x * (Precision(value) + 1)
+
+    x = torch.tensor([1.0, 2.0])
+    compiled_branch = torch.compile(
+        branch_on_precision, backend="eager", fullgraph=True
+    )
+    self.assertTrue(torch.equal(compiled_branch(x, Precision.HIGHEST), x + 1.0))
+    self.assertTrue(torch.equal(compiled_branch(x, Precision.DEFAULT), x * 2.0))
+    compiled_construct = torch.compile(
+        construct_from_value, backend="eager", fullgraph=True
+    )
+    self.assertTrue(torch.equal(compiled_construct(x, 2), x * 3.0))
+
   def test_torch_compile_precision_caching_bug(self):
     # Arrange
     n = 256
@@ -352,6 +393,7 @@ class PrecisionTest(seed_test_utils.RepeatableTest):
     x = torch.eye(200, 256, device=device) * (1 + 2**-8)
     w = torch.eye(256, device=device) * (1 + 2**-8)
     torch._dynamo.mark_dynamic(x, 0, min=2, max=256)
+    expected_default = 1.0
     expected_highest = 1.0 + 2**-7 + 2**-16
     counter = dynamo_testing.CompileCounterWithBackend("tpu")
     compiled = torch.compile(
@@ -362,12 +404,16 @@ class PrecisionTest(seed_test_utils.RepeatableTest):
     try:
       torch.set_float32_matmul_precision("medium")
       with precision(Precision.HIGHEST):
-        compiled(x, w)
-        # DynamicCompiler lowered that program on a worker thread, with the
-        # global DEFAULT precision rather than this thread's HIGHEST context,
-        # so selecting HIGHEST globally must compile the frame again.
-        torch.set_float32_matmul_precision("highest")
+        # DynamicCompiler propagates the HIGHEST context to its worker thread,
+        # so the first call already computes at HIGHEST precision.
         self.assertEqual(compiled(x, w)[0, 0].item(), expected_highest)
+      # Outside the HIGHEST context, global precision is medium (DEFAULT), so
+      # Dynamo must recompile for DEFAULT precision.
+      self.assertEqual(compiled(x, w)[0, 0].item(), expected_default)
+      self.assertEqual(counter.frame_count, 2)
+      # Switching global precision to highest reuses the HIGHEST frame.
+      torch.set_float32_matmul_precision("highest")
+      self.assertEqual(compiled(x, w)[0, 0].item(), expected_highest)
       self.assertEqual(counter.frame_count, 2)
     finally:
       torch.set_float32_matmul_precision(saved)

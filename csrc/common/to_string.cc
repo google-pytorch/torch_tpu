@@ -23,14 +23,17 @@
 #include <vector>
 
 #include "ATen/core/ATen_fwd.h"
+#include "ATen/core/ivalue_inl.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_format.h"
 #include "absl/strings/str_join.h"
+#include "absl/types/span.h"
 #include "c10/core/Device.h"
 #include "csrc/common/const_tensor.h"
 #include "csrc/common/macro_utils.h"
 #include "llvm/Support/raw_ostream.h"
+#include "mlir/IR/BuiltinTypeInterfaces.h"
 #include "mlir/IR/Types.h"
 #include "torch/csrc/distributed/c10d/Types.hpp"
 #include "torch/headeronly/core/Layout.h"
@@ -177,6 +180,25 @@ std::string ToString(const at::Scalar& scalar, const std::string_view name) {
   return result;
 }
 
+std::string ToString(const c10::IValue& value) {
+  if (value.isString()) {
+    return value.toStringRef();
+  }
+  if (value.isTensor()) {
+    return ToString(value.toTensor());
+  }
+  if (value.isInt()) {
+    return absl::StrCat(value.toInt());
+  }
+  if (value.isBool()) {
+    return std::string(ToString(value.toBool()));
+  }
+  if (value.isDouble()) {
+    return absl::StrCat(value.toDouble());
+  }
+  return absl::StrCat("<IValue:", value.type()->str(), ">");
+}
+
 std::string_view ToString(const at::ScalarType scalar_type) {
   // See https://docs.pytorch.org/docs/stable/tensor_attributes.html#torch-dtype
   // for the list of supported PyTorch dtype names. When there are aliases (e.g.
@@ -288,7 +310,7 @@ std::string_view ToString(const at::ScalarType scalar_type) {
       return "float8_e5m2fnuz";
     case at::ScalarType::Float8_e8m0fnu:
       return "float8_e8m0fnu";
-#if TT_HAS_FLOAT8_E5M3FNU
+#if TT_TORCH_VERSION_GE(2, 16)
     case at::ScalarType::Float8_e5m3fnu:
       return "float8_e5m3fnu";
 #endif
@@ -309,6 +331,19 @@ std::string ToString(const mlir::Type type) {
   llvm::raw_string_ostream os(str);
   os << type;
   return str;
+}
+
+std::string MlirShapeToString(const absl::Span<const int64_t> shape) {
+  return absl::StrCat("[",
+                      absl::StrJoin(shape, ", ",
+                                    [](std::string* out, const int64_t dim) {
+                                      if (mlir::ShapedType::isDynamic(dim)) {
+                                        absl::StrAppend(out, "dyn");
+                                      } else {
+                                        absl::StrAppend(out, dim);
+                                      }
+                                    }),
+                      "]");
 }
 
 }  // namespace torch_tpu

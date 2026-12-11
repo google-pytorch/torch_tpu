@@ -51,6 +51,7 @@
 #include "tsl/profiler/lib/profiler_interface.h"
 #include "xla/backends/profiler/plugin/plugin_tracer.h"  // IWYU pragma: keep for xla::profiler::PluginTracer
 #include "xla/backends/profiler/plugin/profiler_c_api.h"
+#include "xla/future.h"
 #include "xla/layout.h"
 #include "xla/pjrt/c/pjrt_c_api.h"
 #include "xla/pjrt/c/pjrt_c_api_helpers.h"
@@ -267,6 +268,28 @@ absl::Status PjrtBackend::InitializeInternal() {
   std::string plugin_name;
   int64_t visible_device_count = 0;
   if (options_.device_type == "tpu") {
+    // On a host without TPUs but with libtpu installed (e.g. a CPU-only CI
+    // worker), initializing the runtime can take ~10 minutes before it fails.
+    // Without a device node it cannot find a TPU, so fail right away. Any call
+    // that needs the runtime, e.g. a device guard validating a device index
+    // while tracing with fake TPU tensors, gets this cached error.
+    //
+    // Known gaps: device nodes at non-default paths are only found if they are
+    // configured explicitly, and TPU device-plugin setups
+    // (VBAR_CONTROL_SERVICE_URL) are assumed to expose /dev/vfio.
+    if (!MayReachTpuDevice()) {
+      tpu_reachable_ = false;
+      // Error coverage runs on TPU hosts, so it can't reach this error;
+      // pjrt_state_test and tests/device:cpu_backward_no_tpu_test cover it.
+      return TT_ERROR(  // ERROR_COV_INFEASIBLE=unreachable on TPU hosts.
+                 error::kFailedPrecondition)
+             << "no TPU device found: no TPU device node exists (checked "
+             << kTpuDeviceNodePathsDescription
+             << ") and no TPU device paths are configured explicitly. If this "
+                "host has a TPU, please file a bug at "
+                "https://github.com/google-pytorch/torch_tpu/issues with the "
+                "TPU device paths of this host";
+    }
     device_type = PjRtDeviceType::kTpu;
     plugin_name = kTpuPjrtName;
 
@@ -289,7 +312,9 @@ absl::Status PjrtBackend::InitializeInternal() {
           << "failed to initialize distributed environment: ";
     }
   } else {
-    return TT_ERROR(error::kInvalidArgument)
+    return TT_ERROR(  // ERROR_COV_INFEASIBLE=device_type is hardcoded to "tpu"
+                      // outside C++ pjrt_init_test.
+               error::kInvalidArgument)
            << "unsupported device type: " << options_.device_type;
   }
   // Move active thread into container for memory tracking, if the flag is
@@ -369,6 +394,11 @@ bool PjrtBackend::IsInitialized() const {
   return client_ != nullptr;
 }
 
+bool PjrtBackend::IsTpuReachable() const {
+  absl::ReaderMutexLock lock(mutex_);
+  return tpu_reachable_;
+}
+
 bool PjrtBackend::InitAttempted() const {
   absl::ReaderMutexLock lock(mutex_);
   return init_attempted_;
@@ -410,7 +440,10 @@ absl::StatusOr<int> PjrtBackend::GetGlobalDeviceCount() {
   TT_RETURN_IF_ERROR(EnsureInitialized());
   absl::ReaderMutexLock lock(mutex_);
   if (client_ == nullptr) {
-    return TT_ERROR(error::kInternal) << "PjRt is not initialized";
+    return TT_ERROR(  // ERROR_COV_INFEASIBLE=Only reachable if Shutdown() races
+                      // with a successful EnsureInitialized().
+               error::kInternal)
+           << "PjRt is not initialized";
   }
   return global_device_count_;
 }
@@ -429,7 +462,10 @@ absl::StatusOr<int> PjrtBackend::GetGlobalDeviceId() {
   TT_RETURN_IF_ERROR(EnsureInitialized());
   absl::ReaderMutexLock lock(mutex_);
   if (client_ == nullptr) {
-    return TT_ERROR(error::kInternal) << "PjRt is not initialized";
+    return TT_ERROR(  // ERROR_COV_INFEASIBLE=Only reachable if Shutdown() races
+                      // with a successful EnsureInitialized().
+               error::kInternal)
+           << "PjRt is not initialized";
   }
   return global_device_id_;
 }
@@ -443,7 +479,10 @@ absl::StatusOr<PjRtDeviceAttributes> PjrtBackend::GetDeviceAttributes() {
   TT_RETURN_IF_ERROR(EnsureInitialized());
   absl::ReaderMutexLock lock(mutex_);
   if (device_ == nullptr) {
-    return TT_ERROR(error::kInternal) << "PjRt device is not initialized";
+    return TT_ERROR(  // ERROR_COV_INFEASIBLE=Only reachable if Shutdown() races
+                      // with a successful EnsureInitialized().
+               error::kInternal)
+           << "PjRt device is not initialized";
   }
 
   const xla::PjRtDevice* const device = device_;
@@ -474,7 +513,9 @@ absl::StatusOr<xla::HostMemoryAllocator*> PjrtBackend::GetHostAllocator() {
       host_allocator != nullptr) {
     return host_allocator;
   }
-  return TT_ERROR(error::kPythonNotImplementedError)
+  return TT_ERROR(  // ERROR_COV_INFEASIBLE=TPU PJRT client implements
+                    // GetHostMemoryAllocator().
+             error::kPythonNotImplementedError)
          << "host memory allocator is not implemented for this client";
 }
 
@@ -485,9 +526,37 @@ absl::StatusOr<xla::Layout> PjrtBackend::GetDefaultLayout(
   return default_layout_cache_.Get(*client, element_type, dims);
 }
 
+void PjrtBackend::RetainUntilReady(
+    xla::Future<> future,
+    std::vector<std::shared_ptr<xla::PjRtBuffer>> ephemeral_buffers) {
+  {
+    absl::MutexLock lock(ephemeral_callbacks_mu_);
+    ++pending_ephemeral_callbacks_;
+  }
+  std::move(future).OnReady([this, buffers = std::move(ephemeral_buffers)](
+                                const absl::Status&) mutable {
+    // Destroy buffers before the decrement lets `Shutdown()` destroy the
+    // client.
+    buffers.clear();
+    absl::MutexLock lock(ephemeral_callbacks_mu_);
+    --pending_ephemeral_callbacks_;
+  });
+}
+
 void PjrtBackend::Shutdown() {
   if (IsInBadFork()) {
     return;
+  }
+  // Wait until every `RetainUntilReady()` callback has destroyed its buffers.
+  // Do not hold `mutex_` while waiting: a runtime thread that must run one of
+  // these callbacks can first block on `mutex_`, for example in `GetClient()`.
+  {
+    const auto no_pending_callbacks = [this] {
+      ephemeral_callbacks_mu_.AssertReaderHeld();  // For annotalysis.
+      return pending_ephemeral_callbacks_ == 0;
+    };
+    absl::MutexLock cb_lock(ephemeral_callbacks_mu_);
+    ephemeral_callbacks_mu_.Await(absl::Condition(&no_pending_callbacks));
   }
   absl::MutexLock lock(mutex_);
   if (!init_attempted_) {
@@ -503,6 +572,7 @@ void PjrtBackend::Shutdown() {
   visible_device_count_ = 0;
   init_attempted_ = false;
   init_status_ = absl::OkStatus();
+  tpu_reachable_ = true;
   ABSL_VLOG(1) << "PjRt shut down.";
 }
 

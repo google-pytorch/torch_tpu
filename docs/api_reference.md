@@ -66,6 +66,49 @@ print(
 )
 ```
 
+## Memory
+
+TorchTPU implements PyTorch's device-agnostic memory APIs. There is no
+`torch.tpu.memory_allocated()`; use `torch.accelerator` as you would for CUDA.
+Values are bytes for the current device.
+
+<!-- mdformat off(reason: standard GFM table rendering in Critique and Code Search) -->
+| CUDA API | TPU / Accelerator API | Description |
+| :--- | :--- | :--- |
+| `torch.cuda.memory_allocated()` | `torch.accelerator.memory_allocated()` | Bytes in use by device buffers plus the memory the TPU runtime reserves, e.g. for the temporaries of compiled programs. |
+| `torch.cuda.max_memory_allocated()` | `torch.accelerator.max_memory_allocated()` | Peak of `memory_allocated()` since the start of the process or the last `reset_peak_memory_stats()`. |
+| `torch.cuda.reset_peak_memory_stats()` | `torch.accelerator.reset_peak_memory_stats()` | Resets the peak to the current allocation. |
+| `torch.cuda.mem_get_info()` | `torch.accelerator.get_memory_info()` | `(free, total)` HBM bytes of the device. `total` is the runtime's allocation limit; `free` excludes the allocated memory, including the memory the runtime reserves. |
+| `torch.cuda.memory_stats()` | `torch.accelerator.memory_stats()` | Allocator statistics with CUDA's keys (`allocated_bytes.all.peak`, ...). Only the aggregate (`all`) allocated, active and reserved bytes and the allocation count are filled in. |
+| `torch.cuda.memory_reserved()` | `torch.accelerator.memory_reserved()` | Equal to `memory_allocated()`, and `max_memory_reserved()` to `max_memory_allocated()`: PJRT does not cache freed memory, so the memory the allocator holds is the allocated memory. |
+| `torch.cuda.empty_cache()` | `torch.accelerator.empty_cache()` | No-op: there is no cache of freed memory to release. |
+| `torch.cuda.reset_accumulated_memory_stats()` | `torch.accelerator.reset_accumulated_memory_stats()` | Not implemented; warns and returns. |
+<!-- mdformat on -->
+
+Operations run asynchronously in every execution mode, and an operation's output
+buffer is allocated when the operation runs on the device, so call
+`torch.accelerator.synchronize()` before reading a value that must include the
+work issued so far. As with `torch.cuda`, these calls report no memory and do
+not initialize the TPU runtime when it is not initialized yet, except that
+`get_memory_info()` does initialize it. The static HBM capacity of the device is
+also available without allocating anything, as
+`torch.tpu.get_device_properties().hbm_bytes_per_device`.
+
+```python
+import torch
+
+x = torch.randn(1024, 1024, device="tpu")
+torch.accelerator.synchronize()
+print(f"allocated: {torch.accelerator.memory_allocated() / 2**20:.1f} MiB")
+print(f"peak:      {torch.accelerator.max_memory_allocated() / 2**20:.1f} MiB")
+free, total = torch.accelerator.get_memory_info()
+print(f"free HBM:  {free / 2**30:.1f} of {total / 2**30:.1f} GiB")
+```
+
+For how memory is used over time, including the HBM footprint of each compiled
+program, see the Memory Profile tool in
+[Performance Profiling with XProf](performance_profiling_with_xprof.md).
+
 ## Random Number Generation (RNG)
 
 <!-- mdformat off(reason: standard GFM table rendering in Critique and Code Search) -->
@@ -126,6 +169,7 @@ TPU `Stream` or `Event` objects directly or configuring TPU core pinning.
 | `torch.cuda.synchronize()` | `torch.accelerator.synchronize()` | Waits for all pending work on the TPU device to complete. |
 | `torch.cuda.Stream` | `torch.tpu.Stream(device=None, priority=0, *, pinned=None)` | Subclasses `torch.Stream`. Supports `synchronize()`, `record_event()`, `wait_event()`, `wait_stream()`, and core pinning (`pinned="dense"` or `"sparse"`, queried via `is_dense` / `is_sparse`). |
 | `torch.cuda.Event` | `torch.tpu.Event(enable_timing=False)` | Subclasses `torch.Event`. Supports `record()`, `synchronize()`, `query()`, and `elapsed_time(end_event)`. |
+| `torch.cuda.CUDAGraph` | `torch.accelerator.Graph` *(PyTorch >= 2.12)* | *Experimental.* Captures a non-default stream sequence of TPU ops for repeated replay via `capture_begin()`, `capture_end()`, `replay()`, `reset()`, `instantiate()`, `pool()`, `enable_debug_mode()`, and `debug_dump()`. `debug_dump(path)` writes the StableHLO MLIR of the captured graph (one module per stage; not Graphviz DOT as on CUDA) and requires `keep_graph=True` or `enable_debug_mode()` before `capture_end()`. |
 <!-- mdformat on -->
 
 The `torch.accelerator` APIs in this table require PyTorch 2.11 or later. In the
@@ -133,10 +177,18 @@ rare case that you use an older PyTorch version, use
 `torch.tpu.current_stream()`, `torch.tpu.set_stream()`, or
 `torch.tpu.synchronize()` instead.
 
-> **Note:** Streams are a CUDA concept with no direct analogy in TPU. In
-> TorchTPU's deferred execution model, the XLA compiler and PjRt runtime
-> schedule and overlap operations automatically based on data dependencies, so
-> manual multi-stream management is not needed.
+> **Note:** Streams are a CUDA concept with no direct analogy in TPU. TorchTPU
+> provides an emulation layer for compatibility. This enables existing workloads
+> which use Streams to run on TPU with the expected scheduling behavior, but may
+> see reduced marginal benefit from multi-stream workloads.
+>
+> Additionally, distributed collectives must be executed in a **consistent,**
+> **deterministic order** across process ranks to prevent deadlocks. Because
+> streams have no deterministic ordering, issuing collectives on multiple
+> streams is discouraged. In eager mode, TorchTPU will defensively insert stream
+> waits to ensure deterministic execution of eager collectives, but partially-
+> or fully-compiled workloads must ensure a universal, deterministic ordering
+> through the `Stream.record_event()` / `Stream.wait_event()` APIs.
 
 ## TPU-Specific APIs
 
@@ -325,8 +377,6 @@ Google Cloud environment.
 | `TORCH_TPU_DEVICES_PER_HOST` | Number of TPU chips per host when deriving slice builder addresses. |
 | `TORCH_TPU_BASE_PORT` | Starting port number when deriving slice builder addresses. |
 | `TORCH_TPU_SPMD_HANDSHAKE_STAGE` | Stage at which ranks verify that collective graphs match across ranks. |
-| `TORCHCOMM_RANK` | Process rank for `torchcomm` (takes precedence over `RANK`). |
-| `TORCHCOMM_SIZE` | World size for `torchcomm` (takes precedence over `WORLD_SIZE`). |
 <!-- mdformat on -->
 
 ### Execution Mode, Compilation, and Caching
@@ -365,8 +415,8 @@ output for TorchTPU.
 
 Setting `TORCH_SHOW_CPP_STACKTRACES=1` before importing `torch` makes it much
 easier to diagnose errors that occur deep within the C++ backend or XLA. Instead
-of a simple Python `RuntimeError`, you receive a detailed `C++
-CapturedTraceback` showing exact execution frames.
+of a simple Python `RuntimeError`, you receive a detailed
+`C++ CapturedTraceback` showing exact execution frames.
 
 ```python
 import os
@@ -386,8 +436,8 @@ By default, the TPU skips bounds checks for speed. Enabling
 `TORCH_TPU_ENABLE_DEBUG_CHECKS=1` catches subtle bugs related to out-of-bounds
 indices (such as in `torch.take`), though it slows down execution due to extra
 CPU/TPU synchronization. Operations that would otherwise fail silently or cause
-data corruption raise an explicit exception like `take(): expected indices to be
-in range`:
+data corruption raise an explicit exception like
+`take(): expected indices to be in range`:
 
 ```python
 import os

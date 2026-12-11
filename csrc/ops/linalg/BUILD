@@ -53,6 +53,7 @@ torch_tpu_cc_library(
     deps = [
         "//csrc/common:aten_utils",
         "//csrc/common:cache_key",
+        "//csrc/common:device_type",
         "//csrc/common:dimension_types",
         "//csrc/common:dtype",
         "//csrc/common:error_utils",
@@ -69,6 +70,7 @@ torch_tpu_cc_library(
         "//csrc/ops/all_any",
         "//csrc/ops/eye:eye_lib",
         "//csrc/ops/gather",
+        "//csrc/ops/linalg/eigh:eigh_builder_kernels",
         "//csrc/ops/linalg/qr:qr_lib",
         "//csrc/ops/linalg/vector_norm:pnorm",
         "//csrc/ops/macros:kernel",

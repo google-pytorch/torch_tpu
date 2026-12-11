@@ -49,6 +49,26 @@ struct CompilationTraceInfo {
   KernelType kernel_type = KernelType::kStatic;
 };
 
+struct CompiledTraversal {
+  CompilationCacheKey compilation_cache_key;
+  CompiledKernel compiled_kernel;
+};
+
+// Returns the StableHLO text of `traversal`, built and layout-annotated the
+// same way `VerifyAndCompileTraversal` builds it, without compiling it.
+absl::StatusOr<std::string> BuildTraversalMlirText(
+    const Traversal& traversal, mlir::MLIRContext& mlir_context);
+
+// Verifies and compiles `traversal` without mutating its outputs or consuming
+// its DeferredOps. If `out_mlir_text` is non-null, stores the traced StableHLO
+// module text there.
+absl::StatusOr<CompiledTraversal> VerifyAndCompileTraversal(
+    Traversal& traversal, mlir::MLIRContext& mlir_context,
+    const CompilationSpec& compilation_spec,
+    std::string* absl_nullable out_mlir_text = nullptr,
+    UnboundedKernelPolicy unbounded_kernel_policy =
+        UnboundedKernelPolicy::kAllow);
+
 // To materialize a tensor's data, we need to execute it on-device.
 // This requires identifying the arguments to the executable, the MLIR for the
 // executable, both of which may only be available asynchronously due to async
@@ -104,6 +124,7 @@ class ExecutionTask {
   // Sets all output nodes as having a specified error.
   void SetOutputNodesAsError(absl::Status status);
 
+  absl::Span<const DeviceBufferRef> arguments() const { return arguments_; }
   absl::Span<const DeviceBufferRef> outputs() const { return outputs_; }
 
   [[nodiscard]] CorePinningMode core_pinning_mode() const {

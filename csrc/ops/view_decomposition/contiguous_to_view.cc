@@ -265,9 +265,20 @@ absl::StatusOr<at::Tensor> ContiguousToView(
   TT_RET_CHECK(contiguous_buffer.dimensions().size() == target_strides.size(),
                error::kInvalidArgument)
       << "must specify the same number of strides as dimensions in the tensor";
-  TT_RET_CHECK(target_storage_offset >= 0, error::kInvalidArgument)
-      << "expected target_storage_offset to be >= 0, got "
+  TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=Callers pass storage_offset from a
+                 // validated at::Tensor
+      target_storage_offset >= 0, error::kInvalidArgument)
+      << "expected target_storage_offset to be >= 0, "
+         "got "
       << target_storage_offset;
+
+  if (contiguous_buffer.num_elements() == 0) {
+    Dimensions target_dims = CopyIntVector(contiguous_buffer.dimensions());
+    at::Tensor output_tensor = MakeTensor(std::move(contiguous_buffer));
+    output_tensor.unsafeGetTensorImpl()->set_sizes_and_strides(
+        target_dims, target_strides, target_storage_offset);
+    return output_tensor;
+  }
 
   if (target_storage_offset == 0 &&
       GetStrides(MakeContiguousBaseLayout(contiguous_buffer.dimensions())) ==

@@ -55,6 +55,7 @@
 #include "csrc/common/unbounded_dynamic_kernel_registry.h"
 #include "csrc/common/utils.h"
 #include "csrc/ops/op_builder_utils.h"
+#include "csrc/ops/op_names.h"
 #include "csrc/pjrt/pjrt_state.h"
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
@@ -204,9 +205,9 @@ TEST_F(CompilationCacheTest, GetOrCompileLogsOnMiss) {
           testing::HasSubstr("Dumping StableHLO module due to cache miss")));
 
   log.StartCapturingLogs();
-  auto result = cache.GetOrCompile(
-      key, input_shapes, /*output_shapes=*/{}, std::move(builder),
-      std::move(compile_options), UnboundedKernelPolicy::kDisallow);
+  auto result =
+      cache.GetOrCompile(key, input_shapes, /*output_shapes=*/{},
+                         std::move(builder), std::move(compile_options));
 
   // Clean up.
   cache.SetDumpOnCacheMissMode(initial_mode);
@@ -256,8 +257,7 @@ TEST_F(CompilationCacheInitTest, OptionsApplied) {
       key, /*input_shapes=*/{}, /*output_shapes=*/{},
       /*computation_builder=*/
       [](mlir::MLIRContext&) { return mlir::OwningOpRef<mlir::ModuleOp>(); },
-      /*compile_options=*/std::make_unique<xla::CompileOptions>(),
-      UnboundedKernelPolicy::kDisallow);
+      /*compile_options=*/std::make_unique<xla::CompileOptions>());
 
   ASSERT_FALSE(status_or.ok());
   EXPECT_EQ(status_or.status().code(), error::kFailedPrecondition);
@@ -303,18 +303,18 @@ TEST_F(CompilationCacheTest, AllowCacheModeDisabled) {
   // First compilation.
   TT_ASSERT_OK_AND_ASSIGN(
       auto result1,
-      cache.GetOrCompile(
-          key, input_shapes, /*output_shapes=*/{}, std::move(builder1),
-          GetCompilationSpec(CompilationMode::kFastCompile).xla_compile_options,
-          UnboundedKernelPolicy::kDisallow));
+      cache.GetOrCompile(key, input_shapes, /*output_shapes=*/{},
+                         std::move(builder1),
+                         GetCompilationSpec(CompilationMode::kFastCompile)
+                             .xla_compile_options));
   TT_ASSERT_OK_AND_ASSIGN(auto exec1, result1.fixed_shape_kernel.get());
 
   TT_ASSERT_OK_AND_ASSIGN(
       auto result2,
-      cache.GetOrCompile(
-          key, input_shapes, /*output_shapes=*/{}, std::move(builder2),
-          GetCompilationSpec(CompilationMode::kFastCompile).xla_compile_options,
-          UnboundedKernelPolicy::kDisallow));
+      cache.GetOrCompile(key, input_shapes, /*output_shapes=*/{},
+                         std::move(builder2),
+                         GetCompilationSpec(CompilationMode::kFastCompile)
+                             .xla_compile_options));
   TT_ASSERT_OK_AND_ASSIGN(auto exec2, result2.fixed_shape_kernel.get());
 
   // Verify they are different executables.
@@ -374,10 +374,9 @@ TEST_F(CompilationCacheTest, PeakMemoryReported) {
         GetCompilationSpec(CompilationMode::kFastCompile).xla_compile_options;
 
     auto key = DummyKey(i + 100);
-    TT_ASSERT_OK_AND_ASSIGN(
-        auto result, cache.GetOrCompile(key, {}, {}, std::move(builder),
-                                        std::move(compile_options),
-                                        UnboundedKernelPolicy::kDisallow));
+    TT_ASSERT_OK_AND_ASSIGN(auto result,
+                            cache.GetOrCompile(key, {}, {}, std::move(builder),
+                                               std::move(compile_options)));
     futures.push_back(std::move(result.fixed_shape_kernel));
   }
 
@@ -451,18 +450,16 @@ TEST_F(CompilationCacheTest, DynamicCacheLayoutMismatch) {
 
   TT_ASSERT_OK_AND_ASSIGN(
       auto result1,
-      cache.GetOrCompile(
-          key1, input_shapes, output_shapes, make_builder(),
-          GetCompilationSpec(CompilationMode::kFastCompile).xla_compile_options,
-          UnboundedKernelPolicy::kDisallow));
+      cache.GetOrCompile(key1, input_shapes, output_shapes, make_builder(),
+                         GetCompilationSpec(CompilationMode::kFastCompile)
+                             .xla_compile_options));
   TT_ASSERT_OK_AND_ASSIGN(auto exec1, result1.fixed_shape_kernel.get());
 
   TT_ASSERT_OK_AND_ASSIGN(
       auto result2,
-      cache.GetOrCompile(
-          key2, input_shapes, output_shapes, make_builder(),
-          GetCompilationSpec(CompilationMode::kFastCompile).xla_compile_options,
-          UnboundedKernelPolicy::kDisallow));
+      cache.GetOrCompile(key2, input_shapes, output_shapes, make_builder(),
+                         GetCompilationSpec(CompilationMode::kFastCompile)
+                             .xla_compile_options));
   TT_ASSERT_OK_AND_ASSIGN(auto exec2, result2.fixed_shape_kernel.get());
 
   EXPECT_NE(exec1, exec2);
@@ -489,12 +486,12 @@ CompilationCacheKey LookupKey(const ExtentlessKey& extentless_key) {
 // The registry is process-wide and append-only, so each test uses its own name.
 DummyKernelKeys RegisterDummyKernelFor(
     std::string_view name,
-    UnboundedDynamicKernel::BuildFn build = CreateDummyExecutable,
+    LegacyUnboundedDynamicKernel::BuildFn build = CreateDummyExecutable,
     const DummyKernelLoading loading = DummyKernelLoading::kEnabledByDefault,
     const absl::Span<const ExtentlessKey> additional_search_keys = {}) {
   CompilationCacheKey kernel_key(
       GraphKey(ExtentlessKey(Fingerprint(name)), DimensionsKey({})),
-      CompileOptionsKey({}));
+      CompileOptionsKey({}), /*id_key=*/0);
   RegisterDummyKernel(kernel_key, build, loading, additional_search_keys);
   CompilationCacheKey lookup_key =
       LookupKey(kernel_key.graph_key().extentless_key());
@@ -527,18 +524,16 @@ TEST_F(CompilationCacheTest, ReportsStaticCacheHit) {
   TT_ASSERT_OK_AND_ASSIGN(
       CompiledKernel miss,
       cache.GetOrCompile(key, {}, {}, EmptyModule,
-                         std::make_unique<xla::CompileOptions>(),
-                         UnboundedKernelPolicy::kDisallow));
+                         std::make_unique<xla::CompileOptions>()));
   EXPECT_FALSE(miss.cache_hit);
 
   // The second lookup is served by that entry without building the module.
   TT_ASSERT_OK_AND_ASSIGN(
       CompiledKernel hit,
       cache.GetOrCompile(key, {}, {}, MustNotBeCalled,
-                         std::make_unique<xla::CompileOptions>(),
-                         UnboundedKernelPolicy::kDisallow));
+                         std::make_unique<xla::CompileOptions>()));
   EXPECT_TRUE(hit.cache_hit);
-  EXPECT_EQ(hit.unbounded_dynamic_kernel, nullptr);
+  EXPECT_FALSE(hit.is_unbounded_dynamic);
   CompilationCache::ShutDown();
 }
 
@@ -554,11 +549,10 @@ TEST_F(CompilationCacheTest, UnboundedDynamicCache) {
           test_key, {Shape(Dimensions({128, 128}), mlir::ElementType::F32)},
           {Shape(Dimensions({128, 128}), mlir::ElementType::F32)},
           MustNotBeCalled, std::make_unique<xla::CompileOptions>(),
-          UnboundedKernelPolicy::kAllow));
+          UnboundedDynamicOpInfo{.op_name = OpName::kNonzero}));
   TT_ASSERT_OK_AND_ASSIGN(auto first_exec, first.fixed_shape_kernel.get());
   EXPECT_FALSE(first.cache_hit);
-  ASSERT_NE(first.unbounded_dynamic_kernel, nullptr);
-  EXPECT_EQ(first.unbounded_dynamic_kernel->key, key);
+  EXPECT_TRUE(first.is_unbounded_dynamic);
   EXPECT_EQ(cache.GetCacheHits(), 0);
   EXPECT_EQ(cache.GetCacheMisses(), 1);
   EXPECT_EQ(cache.GetCacheStats().num_compilations, 1);
@@ -582,10 +576,10 @@ TEST_F(CompilationCacheTest, UnboundedDynamicCache) {
           test_key, {Shape(Dimensions({256, 256}), mlir::ElementType::F32)},
           {Shape(Dimensions({256, 256}), mlir::ElementType::F32)},
           MustNotBeCalled, std::make_unique<xla::CompileOptions>(),
-          UnboundedKernelPolicy::kAllow));
+          UnboundedDynamicOpInfo{.op_name = OpName::kNonzero}));
   TT_ASSERT_OK_AND_ASSIGN(auto second_exec, second.fixed_shape_kernel.get());
   EXPECT_TRUE(second.cache_hit);
-  EXPECT_EQ(second.unbounded_dynamic_kernel, first.unbounded_dynamic_kernel);
+  EXPECT_TRUE(second.is_unbounded_dynamic);
   EXPECT_EQ(second_exec->GetLoadedExecutable(),
             first_exec->GetLoadedExecutable());
   EXPECT_EQ(cache.GetCacheHits(), 1);
@@ -618,7 +612,7 @@ TEST_F(CompilationCacheTest, UnboundedDynamicKernelServesAllItsExtentlessKeys) {
           test_key, {Shape(Dimensions({128, 128}), mlir::ElementType::F32)},
           {Shape(Dimensions({128, 128}), mlir::ElementType::F32)},
           MustNotBeCalled, std::make_unique<xla::CompileOptions>(),
-          UnboundedKernelPolicy::kAllow));
+          UnboundedDynamicOpInfo{.op_name = OpName::kNonzero}));
   TT_ASSERT_OK_AND_ASSIGN(auto first_exec, first.fixed_shape_kernel.get());
   EXPECT_TRUE(cache.IsExecutableReady(
       key, CompilationCache::CacheEntryKind::kUnboundedDynamic));
@@ -631,10 +625,10 @@ TEST_F(CompilationCacheTest, UnboundedDynamicKernelServesAllItsExtentlessKeys) {
           {Shape(Dimensions({128, 128}), mlir::ElementType::F32)},
           {Shape(Dimensions({128, 128}), mlir::ElementType::F32)},
           MustNotBeCalled, std::make_unique<xla::CompileOptions>(),
-          UnboundedKernelPolicy::kAllow));
+          UnboundedDynamicOpInfo{.op_name = OpName::kNonzero}));
   TT_ASSERT_OK_AND_ASSIGN(auto second_exec, second.fixed_shape_kernel.get());
   EXPECT_TRUE(second.cache_hit);
-  EXPECT_EQ(second.unbounded_dynamic_kernel, first.unbounded_dynamic_kernel);
+  EXPECT_TRUE(second.is_unbounded_dynamic);
   EXPECT_EQ(second_exec->GetLoadedExecutable(),
             first_exec->GetLoadedExecutable());
   EXPECT_EQ(cache.GetCacheStats().num_compilations, 1);
@@ -645,7 +639,8 @@ TEST_F(CompilationCacheTest, UnboundedDynamicKernelServesAllItsExtentlessKeys) {
 struct UnboundedDynamicCacheMissTestCase {
   std::string test_name;
   bool use_registered_key = true;
-  UnboundedKernelPolicy policy = UnboundedKernelPolicy::kAllow;
+  std::optional<UnboundedDynamicOpInfo> unbounded_dynamic_op =
+      UnboundedDynamicOpInfo{.op_name = OpName::kNonzero};
   Dimensions input_dims = Dimensions({128, 128});
   Dimensions output_dims = Dimensions({128, 128});
 };
@@ -667,10 +662,10 @@ TEST_P(UnboundedDynamicCacheMissTest, FallsBackToStaticPath) {
       cache.GetOrCompile(
           lookup_key, {Shape(param.input_dims, mlir::ElementType::F32)},
           {Shape(param.output_dims, mlir::ElementType::F32)}, EmptyModule,
-          std::make_unique<xla::CompileOptions>(), param.policy));
+          std::make_unique<xla::CompileOptions>(), param.unbounded_dynamic_op));
 
   EXPECT_FALSE(result.fixed_shape_kernel.get().ok());
-  EXPECT_EQ(result.unbounded_dynamic_kernel, nullptr);
+  EXPECT_FALSE(result.is_unbounded_dynamic);
   EXPECT_EQ(cache.GetCacheHits(), 0);
   EXPECT_EQ(cache.GetCacheMisses(), 1);
   EXPECT_EQ(cache.GetCacheStats().num_unbounded_dynamic_hits, 0);
@@ -685,7 +680,7 @@ INSTANTIATE_TEST_SUITE_P(
     testing::ValuesIn<UnboundedDynamicCacheMissTestCase>({
         {
             .test_name = "DisallowedByPolicy",
-            .policy = UnboundedKernelPolicy::kDisallow,
+            .unbounded_dynamic_op = std::nullopt,
         },
         {
             .test_name = "UnregisteredKey",
@@ -728,7 +723,8 @@ class UnboundedDynamicKernelModeTest
     return cache.GetOrCompile(
         key, {Shape(Dimensions({128, 128}), mlir::ElementType::F32)},
         {Shape(Dimensions({128, 128}), mlir::ElementType::F32)}, EmptyModule,
-        std::make_unique<xla::CompileOptions>(), UnboundedKernelPolicy::kAllow);
+        std::make_unique<xla::CompileOptions>(),
+        UnboundedDynamicOpInfo{.op_name = OpName::kNonzero});
   }
 
   static int64_t UnboundedDynamicHits() {
@@ -742,7 +738,7 @@ TEST_P(UnboundedDynamicKernelModeTest, CreatesEntry) {
   const bool expected = GetParam().creates_entry;
   TT_ASSERT_OK_AND_ASSIGN(CompiledKernel kernel,
                           GetOrCompile(RegisterKernel(), GetParam().mode));
-  EXPECT_EQ(kernel.unbounded_dynamic_kernel != nullptr, expected);
+  EXPECT_EQ(kernel.is_unbounded_dynamic, expected);
   EXPECT_EQ(kernel.fixed_shape_kernel.get().ok(), expected);
   EXPECT_EQ(UnboundedDynamicHits(), expected ? 1 : 0);
   CompilationCache::ShutDown();
@@ -754,7 +750,7 @@ TEST_P(UnboundedDynamicKernelModeTest, ServesExistingEntry) {
   ASSERT_TRUE(GetOrCompile(key, UnboundedDynamicKernelMode::kAll).ok());
   TT_ASSERT_OK_AND_ASSIGN(CompiledKernel kernel,
                           GetOrCompile(key, GetParam().mode));
-  EXPECT_EQ(kernel.unbounded_dynamic_kernel != nullptr, expected);
+  EXPECT_EQ(kernel.is_unbounded_dynamic, expected);
   EXPECT_EQ(kernel.fixed_shape_kernel.get().ok(), expected);
   EXPECT_EQ(UnboundedDynamicHits(), expected ? 2 : 1);
   CompilationCache::ShutDown();
@@ -820,8 +816,7 @@ TEST_F(CompilationCacheTest, UnboundedDynamicKernelDisallowedByDefault) {
             builder_called = true;
             return EmptyModule(context);
           },
-          std::make_unique<xla::CompileOptions>(),
-          UnboundedKernelPolicy::kDisallow));
+          std::make_unique<xla::CompileOptions>()));
 
   EXPECT_TRUE(builder_called);
   EXPECT_FALSE(result.fixed_shape_kernel.get().ok());
@@ -843,7 +838,7 @@ TEST_F(CompilationCacheTest, UnboundedDynamicCacheEvictAll) {
           test_key, {Shape(Dimensions({128, 128}), mlir::ElementType::F32)},
           {Shape(Dimensions({128, 128}), mlir::ElementType::F32)},
           MustNotBeCalled, std::make_unique<xla::CompileOptions>(),
-          UnboundedKernelPolicy::kAllow));
+          UnboundedDynamicOpInfo{.op_name = OpName::kNonzero}));
   TT_ASSERT_OK_AND_ASSIGN(auto first_exec,
                           result_first.fixed_shape_kernel.get());
   EXPECT_EQ(cache.GetCacheMisses(), 1);
@@ -866,7 +861,7 @@ TEST_F(CompilationCacheTest, UnboundedDynamicCacheEvictAll) {
           test_key, {Shape(Dimensions({128, 128}), mlir::ElementType::F32)},
           {Shape(Dimensions({128, 128}), mlir::ElementType::F32)},
           MustNotBeCalled, std::make_unique<xla::CompileOptions>(),
-          UnboundedKernelPolicy::kAllow));
+          UnboundedDynamicOpInfo{.op_name = OpName::kNonzero}));
   TT_ASSERT_OK_AND_ASSIGN(auto rebuilt_exec,
                           result_rebuilt.fixed_shape_kernel.get());
   EXPECT_NE(rebuilt_exec->GetLoadedExecutable(),
@@ -895,7 +890,7 @@ TEST_F(CompilationCacheTest,
           test_key, {Shape(Dimensions({128, 128}), mlir::ElementType::F32)},
           {Shape(Dimensions({128, 128}), mlir::ElementType::F32)},
           MustNotBeCalled, std::make_unique<xla::CompileOptions>(),
-          UnboundedKernelPolicy::kAllow));
+          UnboundedDynamicOpInfo{.op_name = OpName::kNonzero}));
   EXPECT_FALSE(failed.fixed_shape_kernel.get().ok());
   EXPECT_EQ(cache.GetCacheHits(), 0);
   EXPECT_EQ(cache.GetCacheMisses(), 1);
@@ -912,10 +907,10 @@ TEST_F(CompilationCacheTest,
           test_key, {Shape(Dimensions({128, 128}), mlir::ElementType::F32)},
           {Shape(Dimensions({128, 128}), mlir::ElementType::F32)}, EmptyModule,
           std::make_unique<xla::CompileOptions>(),
-          UnboundedKernelPolicy::kAllow));
+          UnboundedDynamicOpInfo{.op_name = OpName::kNonzero}));
 
   EXPECT_FALSE(result.fixed_shape_kernel.get().ok());
-  EXPECT_EQ(result.unbounded_dynamic_kernel, nullptr);
+  EXPECT_FALSE(result.is_unbounded_dynamic);
   EXPECT_EQ(cache.GetCacheHits(), 0);
   EXPECT_EQ(cache.GetCacheMisses(), 2);
   auto stats_after =
@@ -924,6 +919,121 @@ TEST_F(CompilationCacheTest,
   ASSERT_TRUE(stats_after.has_value());
   EXPECT_EQ(stats_after->read_count, failed_stats->read_count);
 
+  CompilationCache::ShutDown();
+}
+
+bool IsCompatibleMustNotBeCalled(absl::Span<const Shape>,
+                                 absl::Span<const Shape>) {
+  ADD_FAILURE() << "CompilationCache must not query "
+                   "LegacyUnboundedDynamicKernelRegistry with bounded-dynamic "
+                   "shapes";
+  return true;
+}
+
+struct BoundedDynamicSkipTestCase {
+  std::string test_name;
+  bool input_on_device_dynamic = false;
+  bool input_has_dynamic_dims = false;
+  bool output_on_device_dynamic = false;
+  bool output_has_dynamic_dims = false;
+};
+
+class UnboundedDynamicBoundedDynamicSkipTest
+    : public CompilationCacheTest,
+      public testing::WithParamInterface<BoundedDynamicSkipTestCase> {};
+
+TEST_P(UnboundedDynamicBoundedDynamicSkipTest, SkipsRegistryQuery) {
+  const BoundedDynamicSkipTestCase& param = GetParam();
+  CompilationCache& cache = CompilationCache::GetInstance();
+  const CompilationCacheKey kernel_key(
+      GraphKey(ExtentlessKey(Fingerprint(absl::StrCat(
+                   "bounded_dynamic_skips_registry_", param.test_name))),
+               DimensionsKey({})),
+      CompileOptionsKey({}), /*id_key=*/0);
+  UnboundedDynamicExecutionMetadata dynamic_meta;
+  dynamic_meta.is_compatible = IsCompatibleMustNotBeCalled;
+  const absl::Status status =
+      LegacyUnboundedDynamicKernelRegistry::GetInstance().RegisterKernel(
+          LegacyUnboundedDynamicKernelRegistration{
+              .kernel = LegacyUnboundedDynamicKernel{
+                  .build = CreateDummyExecutable,
+                  .metadata = std::move(dynamic_meta),
+                  .key = kernel_key,
+                  .enabled_by_default = true}});
+  ASSERT_TRUE(status.ok() || absl::IsAlreadyExists(status)) << status;
+  const CompilationCacheKey lookup_key =
+      LookupKey(kernel_key.graph_key().extentless_key());
+
+  Shape input_shape(Dimensions({128, 128}), mlir::ElementType::F32);
+  if (param.input_on_device_dynamic) {
+    input_shape.set_on_device_shape_is_dynamic(true);
+  }
+  if (param.input_has_dynamic_dims) {
+    input_shape.dynamic_dimensions().push_back(
+        {.dimension = 0, .lower_bound = 2, .upper_bound = 256});
+  }
+  Shape output_shape(Dimensions({128, 128}), mlir::ElementType::F32);
+  if (param.output_on_device_dynamic) {
+    output_shape.set_on_device_shape_is_dynamic(true);
+  }
+  if (param.output_has_dynamic_dims) {
+    output_shape.dynamic_dimensions().push_back(
+        {.dimension = 0, .lower_bound = 2, .upper_bound = 256});
+  }
+
+  TT_ASSERT_OK_AND_ASSIGN(
+      CompiledKernel result,
+      cache.GetOrCompile(lookup_key, {input_shape}, {output_shape}, EmptyModule,
+                         std::make_unique<xla::CompileOptions>(),
+                         UnboundedDynamicOpInfo{.op_name = OpName::kNonzero},
+                         /*use_dynamic_adapters=*/false));
+
+  EXPECT_FALSE(result.fixed_shape_kernel.get().ok());
+  EXPECT_FALSE(result.is_unbounded_dynamic);
+  EXPECT_EQ(cache.GetCacheHits(), 0);
+  EXPECT_EQ(cache.GetCacheMisses(), 1);
+  EXPECT_EQ(cache.GetCacheStats().num_unbounded_dynamic_hits, 0);
+  EXPECT_FALSE(CompilationCacheTestHelper::GetUnboundedDynamicCacheEntryStats(
+                   cache, kernel_key)
+                   .has_value());
+  CompilationCache::ShutDown();
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    UnboundedDynamicBoundedDynamicSkipTests,
+    UnboundedDynamicBoundedDynamicSkipTest,
+    testing::ValuesIn<BoundedDynamicSkipTestCase>({
+        {.test_name = "InputOnDeviceShapeDynamic",
+         .input_on_device_dynamic = true},
+        {.test_name = "InputDynamicDimensions", .input_has_dynamic_dims = true},
+        {.test_name = "OutputOnDeviceShapeDynamic",
+         .output_on_device_dynamic = true},
+        {.test_name = "OutputDynamicDimensions",
+         .output_has_dynamic_dims = true},
+    }),
+    [](const testing::TestParamInfo<
+        UnboundedDynamicBoundedDynamicSkipTest::ParamType>& info) {
+      return info.param.test_name;
+    });
+
+TEST(CompilationCacheDeathTest, UnboundedDynamicKernelNegativeIdKeyCrashes) {
+  CompilationCacheTestHelper::RestartCompilationCache();
+  CompilationCache& cache = CompilationCache::GetInstance();
+  const CompilationCacheKey negative_id_key(
+      GraphKey(ExtentlessKey(Fingerprint("negative_id_key_test")),
+               DimensionsKey({})),
+      CompileOptionsKey({}));  // Default id_key is -1.
+  RegisterDummyKernel(negative_id_key);
+  const CompilationCacheKey lookup_key =
+      LookupKey(negative_id_key.graph_key().extentless_key());
+
+  EXPECT_DEATH(
+      static_cast<void>(cache.GetOrCompile(
+          lookup_key, {Shape(Dimensions({128, 128}), mlir::ElementType::F32)},
+          {Shape(Dimensions({128, 128}), mlir::ElementType::F32)},
+          MustNotBeCalled, std::make_unique<xla::CompileOptions>(),
+          UnboundedDynamicOpInfo{.op_name = OpName::kNonzero})),
+      "Unbounded dynamic cache key must have non-negative id_key");
   CompilationCache::ShutDown();
 }
 

@@ -24,8 +24,8 @@ from torch._dynamo import source
 from torch._subclasses import fake_tensor
 from torch.fx.experimental import sym_node
 from torch.fx.experimental import symbolic_shapes
+from torch.utils._sympy import functions as sympy_functions
 from torch.utils._sympy import value_ranges
-from torch.utils._sympy.functions import Mod as TorchMod, PythonMod
 from torch.utils._sympy.numbers import int_oo
 from torch_tpu._internal.compile.dynamic import output_sym_shape
 from torch_tpu._internal.compile.dynamic import sym_bounds_manager
@@ -104,8 +104,8 @@ class SymbolBoundsTest(seed_test_utils.RepeatableTest):
 
   @parameterized.named_parameters(
       ("sympy_mod", sympy.Mod),
-      ("torch_mod", TorchMod),
-      ("python_mod", PythonMod),
+      ("torch_mod", sympy_functions.Mod),
+      ("python_mod", sympy_functions.PythonMod),
   )
   def test_find_violated_guard_multi_symbol_mod_equality_checked(self, mod_fn):
     s0, s1 = sympy.symbols("s0 s1")
@@ -124,6 +124,69 @@ class SymbolBoundsTest(seed_test_utils.RepeatableTest):
         shape_env, {"s0": 12, "s1": 12}
     )
     self.assertIsNone(satisfied)
+
+  @parameterized.named_parameters(
+      ("sympy_min", sympy.Min, {"s0": 128, "s1": 128}, {"s0": 5, "s1": 128}),
+      (
+          "torch_min",
+          sympy_functions.Min,
+          {"s0": 128, "s1": 128},
+          {"s0": 5, "s1": 128},
+      ),
+      ("sympy_max", sympy.Max, {"s0": 128, "s1": 128}, {"s0": 5, "s1": 3}),
+      (
+          "torch_max",
+          sympy_functions.Max,
+          {"s0": 128, "s1": 128},
+          {"s0": 5, "s1": 3},
+      ),
+  )
+  def test_find_violated_guard_multi_symbol_min_max_equality_checked(
+      self, op_fn, violated_ub, satisfied_ub
+  ):
+    s0, s1 = sympy.symbols("s0 s1")
+    guard = FakeGuard(sympy.Eq(op_fn(s0, s1), 5))
+    shape_env = FakeShapeEnv(guards=[guard])
+
+    self.assertIsNotNone(
+        symbol_bounds.find_violated_guard(shape_env, violated_ub)
+    )
+    self.assertIsNone(
+        symbol_bounds.find_violated_guard(shape_env, satisfied_ub)
+    )
+
+  def test_find_violated_guard_multi_symbol_sum_with_min_skipped(self):
+    s0, s1, s2 = sympy.symbols("s0 s1 s2")
+    # Sum conservation containing a nested Min is still a multi-symbol sum
+    # guard and must not be checked at the joint upper-bound corner.
+    guard = FakeGuard(sympy.Eq(s0 + sympy_functions.Min(s1, s2), 64))
+    shape_env = FakeShapeEnv(guards=[guard])
+    self.assertIsNone(
+        symbol_bounds.find_violated_guard(
+            shape_env, {"s0": 64, "s1": 64, "s2": 64}
+        )
+    )
+
+  def test_output_sym_shape_min_max_runtime_evaluation(self):
+    shape_env = symbolic_shapes.ShapeEnv(duck_shape=False)
+    with fake_tensor.FakeTensorMode(shape_env=shape_env):
+      s0 = shape_env.create_symintnode(
+          shape_env.create_symbol(3, source=source.LocalSource("s0")), hint=3
+      )
+      s1 = shape_env.create_symintnode(
+          shape_env.create_symbol(5, source=source.LocalSource("s1")), hint=5
+      )
+      meta_out = torch.empty((torch.sym_min(s0, s1), torch.sym_max(s0, s1)))
+
+    out_shape = output_sym_shape.OutputSymShape.from_output_node_meta_value(
+        meta_out, {str(s0): (0, 0), str(s1): (0, 1)}
+    )
+    self.assertEqual(
+        out_shape.get_output_runtime_shape([torch.empty(4, 7)]), [4, 7]
+    )
+    self.assertEqual(
+        out_shape.get_output_runtime_shape([torch.empty(9, 2)]), [2, 9]
+    )
 
   def test_find_violated_guard_inequality_skipped(self):
     s0 = sympy.Symbol("s0", integer=True)

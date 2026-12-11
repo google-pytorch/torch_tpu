@@ -25,6 +25,7 @@ load(
     "//build_files:build_defs.bzl",
     "torch_tpu_package_end",
     "torch_tpu_py_library",
+    "torch_tpu_py_test",
 )
 load("//shims/pybind11:pybind.bzl", "pybind_extension")
 
@@ -72,6 +73,7 @@ torch_tpu_py_library(
         "//src/torch_tpu/_internal/distributed:handshake",
         "//src/torch_tpu/_internal/distributed:process_group_utils",
         "//src/torch_tpu/_internal/distributed:spmd_util",
+        "//src/torch_tpu/_internal/utils:fx_utils",
     ],
 )
 
@@ -127,9 +129,8 @@ torch_tpu_py_library(
     name = "grouped_mm_meta",
     srcs = ["grouped_mm_meta.py"],
     deps = [
+        ":meta_registration_overrides",
         "//shims/torch:pytorch",
-        "//src/torch_tpu/_internal:warnings",
-        "//src/torch_tpu/_internal/utils:tt_warnings",
     ],
 )
 
@@ -148,7 +149,24 @@ torch_tpu_py_library(
 torch_tpu_py_library(
     name = "meta_registration_overrides",
     srcs = ["meta_registration_overrides.py"],
-    deps = ["//shims/torch:pytorch"],
+    deps = [
+        "//shims/torch:pytorch",
+        "//src/torch_tpu/_internal:warnings",
+        "//src/torch_tpu/_internal/utils:tt_warnings",
+    ],
+)
+
+torch_tpu_py_test(
+    name = "meta_registration_overrides_test",
+    srcs = ["meta_registration_overrides_test.py"],
+    deps = [
+        ":meta_registration_overrides",
+        "//shims/absl_py/testing:absltest",
+        "//shims/torch:pytorch",
+        "//src/torch_tpu",
+        "//src/torch_tpu/_internal:warnings",
+        "//tests:seed_test_utils",
+    ],
 )
 
 torch_tpu_py_library(
@@ -168,9 +186,10 @@ torch_tpu_py_library(
         "//shims/torch:pytorch",
         "//src/torch_tpu/_internal/benchmarks:xprof_adapter",
         "//src/torch_tpu/_internal/compile/dynamic:dynamic_compiler",
+        "//src/torch_tpu/_internal/compiler_options:compiler_options_impl",
+        "//src/torch_tpu/_internal/device:_device_module",
         "//src/torch_tpu/_internal/distributed:device_mesh",
         "//src/torch_tpu/_internal/distributed:process_group_utils",
-        "//src/torch_tpu/_internal/distributed:tpu_distributed",
         "//src/torch_tpu/_internal/execution_mode",
         "//src/torch_tpu/_internal/precision:precision_impl",
         "//src/torch_tpu/_internal/sync",
@@ -225,6 +244,7 @@ pybind_extension(
         "//csrc/eager:tensor_to_buffer",
         "//csrc/internal/compile:compiled_mode",
         "//csrc/internal/compile:dispatch_scan",
+        "//csrc/internal/compile:dispatch_while_loop",
         "//csrc/internal/dynamism:dynamism_ops",
         "//csrc/ops:op_builder_utils",
         "//csrc/ops:op_names",

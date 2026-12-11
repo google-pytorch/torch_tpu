@@ -23,10 +23,12 @@
 #include <utility>
 
 #include "ATen/core/TensorBody.h"
+#include "absl/algorithm/container.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/types/span.h"
 #include "csrc/common/aten_utils.h"
+#include "csrc/common/cache_key.h"
 #include "csrc/common/dimension_types.h"
 #include "csrc/common/dtype.h"
 #include "csrc/common/error_utils.h"
@@ -54,37 +56,44 @@
 #include "stablehlo/integrations/cpp/builder/AttrTypeBuilderUtil.h"
 #include "stablehlo/integrations/cpp/builder/MlirBuilder.h"
 #include "stablehlo/integrations/cpp/builder/StablehloBuilder.h"
+#include "stablehlo/transforms/StablehloBroadcastLowering.h"
 #include "torch/headeronly/core/ScalarType.h"
 
 namespace torch_tpu {
 
 namespace {
 
-// When p=0, compute the 0-norm (Hamming distance equivalent)
-// which is defined as the count of non-zero elements in the vector:
+// When p=0, compute the 0-norm (Hamming distance equivalent), which counts
+// non-zero elements in the vector while propagating NaN elements:
 //
-// 1. Compare input elements with 0.0 to get a boolean tensor.
-// 2. Cast the boolean tensor to the input floating-point type (0.0 or 1.0).
+// 1. Compare input elements with 0.0 to get a boolean non-zero mask, and cast
+//    it to the input floating-point type (0.0 or 1.0).
+// 2. Preserve NaN inputs (where input != input) instead of mapping them to 1.0.
 // 3. Sum the values along the reduction dimension.
 absl::StatusOr<mlir::MlirOp> BuildZeroNorm(mlir::MlirOp input,
-                                           int64_t reduce_dim,
-                                           mlir::Type element_type) {
+                                           const int64_t reduce_dim,
+                                           const mlir::Type element_type) {
   mlir::MlirBuilder& builder = input.getBuilder();
 
   // Create a scalar zero for the reduce initial value.
-  auto zero = MakeScalarConstant(builder, 0.0, element_type);
-  auto input_type = GetTensorTypeOrDie(input);
-  auto zero_bcast = MakeConstantLike(input, 0.0);
+  mlir::MlirOp zero = MakeScalarConstant(builder, 0.0, element_type);
+  const mlir::RankedTensorType input_type = GetTensorTypeOrDie(input);
+  mlir::MlirOp zero_bcast = MakeConstantLike(input, 0.0);
 
-  auto is_non_zero = mlir::stablehlo::Compare(
+  mlir::MlirOp is_non_zero = mlir::stablehlo::Compare(
       input, zero_bcast, mlir::stablehlo::ComparisonDirection::NE);
+  mlir::MlirOp is_nan = mlir::stablehlo::Compare(
+      input, input, mlir::stablehlo::ComparisonDirection::NE);
 
-  // Convert bool to float (0.0 or 1.0)
-  auto is_non_zero_casted = mlir::stablehlo::Convert(input_type, is_non_zero);
+  // Convert bool to float (0.0 or 1.0) while preserving NaN elements.
+  mlir::MlirOp is_non_zero_casted =
+      mlir::stablehlo::Convert(input_type, is_non_zero);
+  mlir::MlirOp terms =
+      mlir::stablehlo::Select(is_nan, input, is_non_zero_casted);
 
-  auto reduce_op = mlir::stablehlo::Reduce(
+  mlir::SmallVector<mlir::MlirOp> reduce_op = mlir::stablehlo::Reduce(
       builder,
-      /*inputs=*/{is_non_zero_casted},
+      /*inputs=*/{terms},
       /*init_values=*/{zero},
       /*body_builder=*/
       [&](mlir::RegionBuilder& rb) {  // REF_CAPTURE_OK=called synchronously
@@ -96,31 +105,52 @@ absl::StatusOr<mlir::MlirOp> BuildZeroNorm(mlir::MlirOp input,
   return reduce_op[0];
 }
 
-struct FeatureDimMapping {
-  int64_t first_dim;
-  int64_t second_dim;
-};
+// Broadcasts `x1_op` of shape (B1..., R1, C) and `x2_op` of shape (B2..., R2,
+// C) to (B_common..., R1, R2, C) directly via `BroadcastIfNeeded` (avoiding an
+// extra `Unsqueeze`/`dynamic_reshape` op) and returns `x1 - x2`.
+absl::StatusOr<mlir::MlirOp> BuildCdistDiffShlo(mlir::MlirOp x1_op,
+                                                mlir::MlirOp x2_op) {
+  const mlir::stablehlo::Dimensions x1_dims = GetDimensions(x1_op);
+  const mlir::stablehlo::Dimensions x2_dims = GetDimensions(x2_op);
+  const int64_t x1_rank = static_cast<int64_t>(x1_dims.size());
+  const int64_t x2_rank = static_cast<int64_t>(x2_dims.size());
+  const int64_t x1_batch_rank = x1_rank - 2;
+  const int64_t x2_batch_rank = x2_rank - 2;
 
-// Helper to broadcast cdist inputs (x1, x2, grad, cdist) to target shape
-// based on their feature dimension mappings.
-mlir::MlirOp BroadcastCdistInput(mlir::MlirOp op,
-                                 mlir::RankedTensorType target_bcast_type,
-                                 const int64_t common_batch_rank,
-                                 FeatureDimMapping feature_dim_mappings) {
-  const mlir::RankedTensorType op_type = GetTensorTypeOrDie(op);
-  const int64_t op_rank = op_type.getRank();
-  const int64_t op_batch_dims_count = op_rank - 2;
-  const int64_t offset = common_batch_rank - op_batch_dims_count;
+  TT_ASSIGN_OR_RETURN(
+      mlir::stablehlo::Dimensions target_dims,
+      InferBroadcastDimensions(
+          absl::MakeConstSpan(x1_dims).subspan(0, x1_batch_rank),
+          absl::MakeConstSpan(x2_dims).subspan(0, x2_batch_rank)));
+  const int64_t common_batch_rank = static_cast<int64_t>(target_dims.size());
+  target_dims.push_back(x1_dims[x1_rank - 2]);  // R1
+  target_dims.push_back(x2_dims[x2_rank - 2]);  // R2
+  target_dims.push_back(x1_dims.back());        // C
 
-  Dimensions bcast_dims;
-  bcast_dims.reserve(op_rank);
-  for (int i = 0; i < op_batch_dims_count; ++i) {
-    bcast_dims.push_back(i + offset);
+  const int64_t x1_offset = common_batch_rank - x1_batch_rank;
+  Dimensions x1_bcast_dims;
+  x1_bcast_dims.reserve(x1_rank);
+  for (int64_t i = 0; i < x1_batch_rank; ++i) {
+    x1_bcast_dims.push_back(i + x1_offset);
   }
-  bcast_dims.push_back(feature_dim_mappings.first_dim);
-  bcast_dims.push_back(feature_dim_mappings.second_dim);
+  x1_bcast_dims.push_back(common_batch_rank);      // R1
+  x1_bcast_dims.push_back(common_batch_rank + 2);  // C
 
-  return mlir::stablehlo::BroadcastInDim(target_bcast_type, op, bcast_dims);
+  const int64_t x2_offset = common_batch_rank - x2_batch_rank;
+  Dimensions x2_bcast_dims;
+  x2_bcast_dims.reserve(x2_rank);
+  for (int64_t i = 0; i < x2_batch_rank; ++i) {
+    x2_bcast_dims.push_back(i + x2_offset);
+  }
+  x2_bcast_dims.push_back(common_batch_rank + 1);  // R2
+  x2_bcast_dims.push_back(common_batch_rank + 2);  // C
+
+  TT_ASSIGN_OR_RETURN(mlir::MlirOp x1_bcast,
+                      BroadcastIfNeeded(x1_op, target_dims, x1_bcast_dims));
+  TT_ASSIGN_OR_RETURN(
+      mlir::MlirOp x2_bcast,
+      BroadcastIfNeeded(x2_op, std::move(target_dims), x2_bcast_dims));
+  return mlir::stablehlo::Subtract(x1_bcast, x2_bcast);
 }
 
 // Computes the p-norm distance of the difference between each pair of row
@@ -138,34 +168,20 @@ absl::StatusOr<mlir::MlirOp> BuildCdistForwardShlo(mlir::MlirOp x1_op,
   TT_ASSIGN_OR_RETURN(x1_op, CastIfNeeded(x1_op, compute_dtype));
   TT_ASSIGN_OR_RETURN(x2_op, CastIfNeeded(x2_op, compute_dtype));
 
-  const mlir::RankedTensorType x1_type = GetTensorTypeOrDie(x1_op);
-  const mlir::Type element_type = x1_type.getElementType();
-  const int64_t x1_rank = x1_type.getRank();
-  const int64_t x2_rank = GetTensorTypeOrDie(x2_op).getRank();
-
-  // Insert singleton dimensions so X1 is (B1..., R1, 1, C) and X2 is
-  // (B2..., 1, R2, C), then broadcast to (B_common..., R1, R2, C) preserving
-  // bounded dynamic dimensions.
-  TT_ASSIGN_OR_RETURN(mlir::MlirOp x1_unsqueezed,
-                      Unsqueeze(x1_op, x1_rank - 1));
-  TT_ASSIGN_OR_RETURN(mlir::MlirOp x2_unsqueezed,
-                      Unsqueeze(x2_op, x2_rank - 2));
-  TT_ASSIGN_OR_RETURN((auto [x1_bcast, x2_bcast]),
-                      ApplyBroadcastIfNeeded(x1_unsqueezed, x2_unsqueezed));
-
-  // Compute diff = X1 - X2
-  mlir::MlirOp diff_op = mlir::stablehlo::Subtract(x1_bcast, x2_bcast);
+  // Compute diff = X1 - X2, shape (B_common..., R1, R2, C).
+  TT_ASSIGN_OR_RETURN(mlir::MlirOp diff_op, BuildCdistDiffShlo(x1_op, x2_op));
 
   // Reduce over the C dimension.
-  const int64_t reduce_dim_idx = GetTensorTypeOrDie(diff_op).getRank() - 1;
-
+  const mlir::RankedTensorType diff_type = GetTensorTypeOrDie(diff_op);
+  const int64_t reduce_dim_idx = diff_type.getRank() - 1;
   if (p == 0.0) {
-    // Special handling for 0-norm (hamming distance equivalent)
-    TT_ASSIGN_OR_RETURN(mlir::MlirOp res,
-                        BuildZeroNorm(diff_op, reduce_dim_idx, element_type));
+    // Special handling for 0-norm (Hamming distance with NaN propagation;
+    // BuildPNormShlo follows vector_norm semantics which map NaN to 1.0).
+    TT_ASSIGN_OR_RETURN(
+        mlir::MlirOp res,
+        BuildZeroNorm(diff_op, reduce_dim_idx, diff_type.getElementType()));
     return CastIfNeeded(res, out_type);
   }
-  // General case for p-norm
   return BuildPNormShlo(diff_op, p, {reduce_dim_idx}, ReductionMode::kDropDims,
                         out_type);
 }
@@ -220,10 +236,9 @@ absl::StatusOr<mlir::MlirOp> BuildPdistForwardHlo(mlir::MlirOp input_op,
     TT_ASSIGN_OR_RETURN(mlir::MlirOp res,
                         BuildZeroNorm(diff_op, /*reduce_dim=*/1, element_type));
     return CastIfNeeded(res, out_type);
-  } else {
-    // General case for p-norm
-    return BuildPNormShlo(diff_op, p, {1}, ReductionMode::kDropDims, out_type);
   }
+  // General case for p-norm
+  return BuildPNormShlo(diff_op, p, {1}, ReductionMode::kDropDims, out_type);
 }
 
 absl::StatusOr<mlir::MlirOp> BuildPdistBackwardShlo(mlir::MlirOp grad_op,
@@ -407,10 +422,11 @@ absl::StatusOr<mlir::MlirOp> BuildPdistBackwardShlo(mlir::MlirOp grad_op,
   return grad_final;
 }
 
-absl::StatusOr<mlir::MlirOp> BuildCdistBackwardShlo(
-    mlir::MlirOp grad_op, mlir::MlirOp x1_op, mlir::MlirOp x2_op,
-    const double p, mlir::MlirOp cdist_op, const Dimensions common_batch_shape,
-    const int64_t r1, const int64_t r2, const int64_t c) {
+absl::StatusOr<mlir::MlirOp> BuildCdistBackwardShlo(mlir::MlirOp grad_op,
+                                                    mlir::MlirOp x1_op,
+                                                    mlir::MlirOp x2_op,
+                                                    const double p,
+                                                    mlir::MlirOp cdist_op) {
   TT_ASSIGN_OR_RETURN(const mlir::ElementType out_type, GetElementType(x1_op));
   TT_ASSIGN_OR_RETURN(const mlir::ElementType compute_dtype,
                       InferComputationDtype(out_type));
@@ -419,37 +435,19 @@ absl::StatusOr<mlir::MlirOp> BuildCdistBackwardShlo(
   TT_ASSIGN_OR_RETURN(x2_op, CastIfNeeded(x2_op, compute_dtype));
   TT_ASSIGN_OR_RETURN(cdist_op, CastIfNeeded(cdist_op, compute_dtype));
 
-  const mlir::RankedTensorType x1_type = GetTensorTypeOrDie(x1_op);
-  const mlir::Type element_type = x1_type.getElementType();
+  // diff = x1 - x2, shape (B_common..., R1, R2, C).
+  TT_ASSIGN_OR_RETURN(mlir::MlirOp diff, BuildCdistDiffShlo(x1_op, x2_op));
 
-  const int64_t common_batch_rank = common_batch_shape.size();
-  Dimensions target_diff_shape = common_batch_shape;
-  target_diff_shape.insert(target_diff_shape.end(), {r1, r2, c});
-  const mlir::RankedTensorType bcast_type =
-      mlir::RankedTensorType::get(target_diff_shape, element_type);
-
-  // Broadcast X1 to (B_common..., R1, 1, C)
-  mlir::MlirOp x1_bcast =
-      BroadcastCdistInput(x1_op, bcast_type, common_batch_rank,
-                          {common_batch_rank, common_batch_rank + 2});
-
-  // Broadcast X2 to (B_common..., 1, R2, C)
-  mlir::MlirOp x2_bcast =
-      BroadcastCdistInput(x2_op, bcast_type, common_batch_rank,
-                          {common_batch_rank + 1, common_batch_rank + 2});
-
-  // Broadcast grad to (B_common..., R1, R2, C)
-  mlir::MlirOp grad_bcast =
-      BroadcastCdistInput(grad_op, bcast_type, common_batch_rank,
-                          {common_batch_rank, common_batch_rank + 1});
-
-  // Broadcast cdist to (B_common..., R1, R2, C)
-  mlir::MlirOp cdist_bcast =
-      BroadcastCdistInput(cdist_op, bcast_type, common_batch_rank,
-                          {common_batch_rank, common_batch_rank + 1});
-
-  // diff = x1_bcast - x2_bcast
-  TT_ASSIGN_OR_RETURN(mlir::MlirOp diff, BuildSubShlo(x1_bcast, x2_bcast));
+  // Broadcast grad and cdist from (B_common..., R1, R2) to
+  // (B_common..., R1, R2, C) directly via BroadcastIfNeeded, avoiding an extra
+  // Unsqueeze/dynamic_reshape op.
+  const int64_t diff_rank = GetTensorTypeOrDie(diff).getRank();
+  Dimensions grad_bcast_dims(diff_rank - 1);
+  absl::c_iota(grad_bcast_dims, 0);
+  TT_ASSIGN_OR_RETURN(mlir::MlirOp grad_bcast,
+                      BroadcastIfNeeded(grad_op, diff, grad_bcast_dims));
+  TT_ASSIGN_OR_RETURN(mlir::MlirOp cdist_bcast,
+                      BroadcastIfNeeded(cdist_op, diff, grad_bcast_dims));
 
   mlir::MlirOp unreduced_grad;
   if (p == 0.0) {
@@ -478,7 +476,8 @@ absl::StatusOr<mlir::MlirOp> BuildCdistBackwardShlo(
     TT_ASSIGN_OR_RETURN(auto abs_diff, BuildAbsShlo(diff));
     auto is_max = mlir::stablehlo::Compare(
         abs_diff, cdist_bcast, mlir::stablehlo::ComparisonDirection::EQ);
-    auto is_max_float = mlir::stablehlo::Convert(bcast_type, is_max);
+    TT_ASSIGN_OR_RETURN(mlir::MlirOp is_max_float,
+                        CastIfNeeded(is_max, compute_dtype));
     TT_ASSIGN_OR_RETURN(auto grad_mul_sign,
                         BuildMulShlo(grad_bcast, sign_diff));
     TT_ASSIGN_OR_RETURN(unreduced_grad,
@@ -520,9 +519,10 @@ absl::StatusOr<mlir::MlirOp> BuildCdistBackwardShlo(
     unreduced_grad = mlir::stablehlo::Select(cond, zero_bcast, div);
   }
 
-  // Reduce sum over R2 (dimension common_batch_rank + 1)
-  return BuildSumShlo(unreduced_grad, {common_batch_rank + 1},
-                      ReductionMode::kDropDims, out_type);
+  // Reduce sum over R2 (second-to-last dimension of (B_common..., R1, R2, C)).
+  const int64_t r2_dim = GetTensorTypeOrDie(unreduced_grad).getRank() - 2;
+  return BuildSumShlo(unreduced_grad, {r2_dim}, ReductionMode::kDropDims,
+                      out_type);
 }
 
 bool IsBFloatOrHalf(const at::Tensor& tensor) {
@@ -614,8 +614,30 @@ absl::Status ValidateCdistBackwardInputs(const at::Tensor& grad,
   TT_RETURN_IF_ERROR(ValidateIsFloatingPoint(grad, "gradient"));
   TT_RETURN_IF_ERROR(ValidateIsFloatingPoint(cdist, "cdist"));
   TT_RET_CHECK(p >= 0, error::kInvalidArgument)
-      << "expected the p value to be >= 0, got " << p;
+      << "expected p to be >= 0, got " << p;
   return absl::OkStatus();
+}
+
+// Returns zeros with the shape, dtype and device of `like`. The zeros are
+// lowered here rather than obtained from another ATen kernel, which
+// CompositeOpCheck does not allow.
+absl::StatusOr<at::Tensor> MakeZerosLike(const at::Tensor& like,
+                                         OpParamCacheKeys param_keys) {
+  if (like.numel() == 0) {
+    return MakeEmptyTensor(like.sizes(), like.scalar_type(), like.device());
+  }
+  TT_ASSIGN_OR_RETURN(const mlir::ElementType dtype,
+                      ConvertTo<mlir::ElementType>(like.scalar_type()));
+  auto op_builder = [](mlir::MlirOp like_op) -> absl::StatusOr<mlir::MlirOp> {
+    return MakeConstantLike(like_op, 0.0);
+  };
+  TT_ASSIGN_OR_RETURN(
+      DeviceBufferRef result_buf,
+      DispatchOp<1>(std::move(op_builder), {like},
+                    {.out_dtype = dtype,
+                     .out_dims = CopyIntVector(like.sizes()),
+                     .op_param_cache_keys = std::move(param_keys)}));
+  return MakeTensor(std::move(result_buf));
 }
 
 }  // namespace
@@ -699,37 +721,33 @@ at::Tensor AtenCdistBackward(const at::Tensor& grad, const at::Tensor& x1,
     TT_ASSIGN_OR_THROW(Dimensions common_batch_shape,
                        InferSize(batch_tensor1, batch_tensor2));
 
+    // Like PyTorch, return zeros shaped like `x1` (and not like its broadcast
+    // shape) when there are no distances to differentiate.
+    if (r1 == 0 || r2 == 0 || c == 0 ||
+        absl::c_linear_search(common_batch_shape, 0)) {
+      TT_ASSIGN_OR_THROW(at::Tensor out,
+                         MakeZerosLike(x1, std::move(param_keys)));
+      return out;
+    }
+
     Dimensions out_shape(common_batch_shape);
     out_shape.insert(out_shape.end(), {r1, c});
 
-    for (int64_t dim : out_shape) {
-      if (dim == 0) {
-        TT_ASSIGN_OR_THROW(
-            at::Tensor out,
-            MakeEmptyTensor(out_shape, x1.scalar_type(), x1.device()));
-        return out;
-      }
-    }
+    TT_THROW_IF_ERROR(ValidateNotBFloatOrHalf(x1, "first argument's"));
+    TT_THROW_IF_ERROR(ValidateNotBFloatOrHalf(x2, "second argument's"));
+    TT_CHECK_THROW(x1.scalar_type() == x2.scalar_type() &&
+                       x1.scalar_type() == grad.scalar_type() &&
+                       x1.scalar_type() == cdist.scalar_type(),
+                   error::kInvalidArgument)
+        << "expected grad, x1, x2, and cdist to have the same dtype, got "
+        << ToString(grad.scalar_type()) << ", " << ToString(x1.scalar_type())
+        << ", " << ToString(x2.scalar_type()) << ", and "
+        << ToString(cdist.scalar_type());
 
-    if (r2 > 0) {
-      TT_THROW_IF_ERROR(ValidateNotBFloatOrHalf(x1, "first argument's"));
-      TT_THROW_IF_ERROR(ValidateNotBFloatOrHalf(x2, "second argument's"));
-      TT_CHECK_THROW(x1.scalar_type() == x2.scalar_type() &&
-                         x1.scalar_type() == grad.scalar_type() &&
-                         x1.scalar_type() == cdist.scalar_type(),
-                     error::kInvalidArgument)
-          << "expected grad, x1, x2, and cdist to have the same dtype, got "
-          << ToString(grad.scalar_type()) << ", " << ToString(x1.scalar_type())
-          << ", " << ToString(x2.scalar_type()) << ", and "
-          << ToString(cdist.scalar_type());
-    }
-
-    auto op_builder = [p, common_batch_shape, r1, r2,
-                       c](FixedSizeSpan<mlir::MlirOp, 4> inputs)
+    auto op_builder = [p](FixedSizeSpan<mlir::MlirOp, 4> inputs)
         -> absl::StatusOr<mlir::MlirOp> {
       auto& [grad_op, x1_op, x2_op, cdist_op] = inputs;
-      return BuildCdistBackwardShlo(grad_op, x1_op, x2_op, p, cdist_op,
-                                    common_batch_shape, r1, r2, c);
+      return BuildCdistBackwardShlo(grad_op, x1_op, x2_op, p, cdist_op);
     };
 
     TT_ASSIGN_OR_THROW(
@@ -796,11 +814,11 @@ at::Tensor AtenPdistBackward(const at::Tensor& grad, const at::Tensor& self,
     const int64_t m = self.size(1);
     Dimensions output_shape = {n, m};
 
-    // Handle empty inputs
+    // With fewer than two rows there are no pairs, so the gradient is all
+    // zeros (and empty if `self` is).
     if (n <= 1 || m == 0) {
-      TT_ASSIGN_OR_THROW(
-          at::Tensor out,
-          MakeEmptyTensor(output_shape, self.scalar_type(), self.device()));
+      TT_ASSIGN_OR_THROW(at::Tensor out,
+                         MakeZerosLike(self, std::move(param_keys)));
       return out;
     }
 

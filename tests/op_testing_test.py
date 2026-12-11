@@ -14,15 +14,19 @@
 
 """Unit tests for the op_testing framework."""
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
+import contextlib
 import dataclasses
 import gzip
 import hashlib
+import json
 import os
 import pathlib
 import plistlib
 import re
+import sys
 import tempfile
+import types
 from typing import Any
 import unittest
 from unittest import mock
@@ -31,6 +35,9 @@ from absl.testing import absltest
 from absl.testing import flagsaver
 from absl.testing import parameterized
 import torch
+from torch._dynamo import utils as dynamo_utils
+from torch._inductor import codecache
+from torch._subclasses import fake_tensor
 from torch.testing._internal import common_methods_invocations
 from torch.utils import _pytree
 from torch_tpu._internal.utils import test_utils
@@ -436,6 +443,365 @@ class OpTestingTest(op_testing.OpInfoTestBase):
         self.do_test_op("abs")
       self.assertIn("executed 0 subtests for golden_device", str(cm.exception))
 
+  def test_dump_dynamism_coverage_smoke(self):
+    op = op_testing._get_op("abs")
+    all_dtypes = tuple(
+        dict.fromkeys((*op_testing.ALL_NUMERIC_DTYPES, *op.dtypes))
+    )
+    with (
+        tempfile.TemporaryDirectory() as tmpdir,
+        mock.patch.dict(
+            os.environ,
+            {"TEST_UNDECLARED_OUTPUTS_DIR": tmpdir, "TEST_SHARD_INDEX": "0"},
+        ),
+        mock.patch.object(op_testing, "_DYNAMISM_COVERAGE", []),
+        flagsaver.flagsaver(check_dynamism=True, dump_dynamism_coverage=True),
+    ):
+      with self.assertRaises(  # ASSERT_RAISES_OK=Testing coverage skip path.
+          unittest.case.SkipTest
+      ):
+        self.do_test_op("abs", exclude_dtypes=all_dtypes)
+      op_testing.tear_down_test_module()
+      output_file = pathlib.Path(tmpdir) / "dynamism_coverage00.jsonl"
+      self.assertTrue(output_file.exists())
+      lines = output_file.read_text().splitlines()
+      self.assertLen(lines, 1)
+      record = json.loads(lines[0])
+      self.assertEqual(record["op_name"], "abs")
+      self.assertEqual(record["subtests_run"], 0)
+      self.assertEqual(record["plans"], [])
+      self.assertNotEmpty(record["skips"])
+
+  def test_dump_op_coverage_all_dtypes_excluded(self):
+    op = op_testing._get_op("abs")
+    all_dtypes = tuple(
+        dict.fromkeys((*op_testing.ALL_NUMERIC_DTYPES, *op.dtypes))
+    )
+    with (
+        tempfile.TemporaryDirectory() as tmpdir,
+        mock.patch.dict(
+            os.environ,
+            {"TEST_UNDECLARED_OUTPUTS_DIR": tmpdir, "TEST_SHARD_INDEX": "0"},
+        ),
+        mock.patch.object(op_testing, "_OP_COVERAGE", []),
+        flagsaver.flagsaver(dump_op_coverage=True),
+    ):
+      with self.assertRaises(  # ASSERT_RAISES_OK=Testing coverage skip path.
+          unittest.case.SkipTest
+      ):
+        self.do_test_op("abs", exclude_dtypes=all_dtypes)
+      op_testing.tear_down_test_module()
+      output_file = pathlib.Path(tmpdir) / "op_coverage00.jsonl"
+      self.assertTrue(output_file.exists())
+      record = json.loads(output_file.read_text().splitlines()[0])
+      self.assertEqual(record["op_name"], "abs")
+      self.assertEqual(record["mode"], "eager")
+      self.assertIn("All dtypes excluded", record["op_skip_reason"])
+      self.assertEqual(record["skip_categories"], {"all_dtypes_excluded": 1})
+      self.assertTrue(record["dtypes"]["float32"]["excluded"])
+
+  @contextlib.contextmanager
+  def _isolated_test_result(self) -> Iterator[unittest.TestResult]:
+    """Isolates subTest skips and failures into a fresh `TestResult`."""
+    dummy_result = unittest.TestResult()
+    orig_outcome = self._outcome
+    self._outcome = unittest.case._Outcome(dummy_result)  # pylint: disable=protected-access
+    try:
+      yield dummy_result
+    finally:
+      self._outcome = orig_outcome
+
+  def test_dump_op_coverage_records_dtype_outcomes(self):
+    sample_in = op_testing.OpInput(
+        FakeSample("s0", torch.tensor([1.0]), (), {})
+    )
+    ok_pair = (sample_in, op_testing.OpOutput(torch.tensor([1.0])))
+    err_pair = (sample_in, op_testing.OpOutput(RuntimeError("unsupported")))
+
+    def fake_pairs(op, dtype, variant, **kwargs):
+      del op, variant, kwargs
+      if dtype == torch.bool:
+        return [err_pair]
+      return [ok_pair]
+
+    def fake_run_on_tpu(
+        subtest_name, op, variant, dtype, *, golden_input, **kwargs
+    ):
+      del subtest_name, op, variant, kwargs
+      if dtype == torch.bool:
+        return RuntimeError("unsupported"), golden_input
+      if dtype == torch.float16:
+        return torch.tensor([999.0]), golden_input
+      return torch.tensor([1.0]), golden_input
+
+    self.set_accuracy_overrides(tpu_gpu_overrides={}, grad_gpu_overrides={})
+    with (
+        tempfile.TemporaryDirectory() as tmpdir,
+        mock.patch.dict(
+            os.environ,
+            {"TEST_UNDECLARED_OUTPUTS_DIR": tmpdir, "TEST_SHARD_INDEX": "0"},
+        ),
+        mock.patch.object(op_testing, "_OP_COVERAGE", []),
+        mock.patch.object(
+            self, "_get_golden_input_output_pairs", side_effect=fake_pairs
+        ),
+        # op_testing_test runs without libtpu, so torch.device("tpu") is
+        # unavailable; stub _run_on_tpu while exercising _sub_test() directly.
+        mock.patch.object(self, "_run_on_tpu", side_effect=fake_run_on_tpu),
+        flagsaver.flagsaver(dump_op_coverage=True),
+    ):
+      # Run do_test_op directly; isolate subTest failures via a dummy result so
+      # the outer test doesn't fail on the intentional float16 mismatch.
+      with self._isolated_test_result():
+        excluded = (
+            torch.complex64,
+            torch.float64,
+            torch.bfloat16,
+            torch.uint8,
+            torch.int8,
+            torch.int16,
+            torch.int32,
+            torch.int64,
+        )
+        self.do_test_op(
+            "abs",
+            exclude_dtypes=excluded,
+            exclude_inplace_dtypes=excluded,
+            check_out_variant=False,
+        )
+      op_testing.tear_down_test_module()
+      record = json.loads(
+          (pathlib.Path(tmpdir) / "op_coverage00.jsonl")
+          .read_text()
+          .splitlines()[0]
+      )
+      self.assertEqual(record["op_name"], "abs")
+      self.assertEqual(record["mode"], "eager")
+      self.assertEqual(record["subtests_passed"], 2)
+      self.assertEqual(record["subtests_failure_parity"], 2)
+      self.assertEqual(record["subtests_failed"], 2)
+      self.assertEqual(record["dtypes"]["float32"]["passed"], 2)
+      self.assertEqual(record["dtypes"]["bool"]["failure_parity"], 2)
+      self.assertEqual(record["dtypes"]["float16"]["failed"], 2)
+      self.assertTrue(record["dtypes"]["complex64"]["excluded"])
+      self.assertTrue(record["dtypes"]["complex64"]["excluded_inplace"])
+
+  def test_dump_op_coverage_out_cast_failure_does_not_fail_input_dtype(self):
+    self.set_accuracy_overrides(tpu_gpu_overrides={}, grad_gpu_overrides={})
+    # A fake float32 -> float64 out-cast golden that no correct abs() result
+    # matches, so that the out-cast subtest genuinely fails.
+    golden_data = op_testing.GoldenGpuData()
+    golden_data.add(
+        self._testMethodName,
+        op_testing.OpVariant.OUT,
+        torch.float32,
+        op_testing.OpInput(FakeSample("s0", torch.tensor([1.0]), (), {})),
+        op_testing.OpOutput(torch.tensor([999.0], dtype=torch.float64)),
+        out_dtype_override=torch.float64,
+    )
+    self._op_coverage = op_testing.OpCoverage(
+        test_name=self._testMethodName,
+        op_name="abs",
+        aten_name="abs",
+        mode="eager",
+    )
+    try:
+      with (
+          mock.patch.object(op_testing, "_GOLDEN_GPU_DATA", golden_data),
+          self._isolated_test_result() as dummy_result,
+      ):
+        self._test_torch_tpu_vs_golden(
+            op_testing._get_op("abs"),
+            torch.float32,
+            op_testing.OpVariant.OUT,
+            compute_grad=False,
+            use_compiled=False,
+            check_value=None,
+            check_dtype=True,
+            check_device=True,
+            check_op_failures=True,
+            skip_output_indices=(),
+            skip_if=None,
+            max_samples_per_op_dtype=1,
+            out_dtype_override=torch.float64,
+        )
+    finally:
+      coverage = self._op_coverage
+      self._op_coverage = None
+    self.assertLen(dummy_result.errors + dummy_result.failures, 1)
+    self.assertEqual(coverage.subtests_failed, 1)
+    self.assertEqual(coverage.dtypes["float32"].failed, 0)
+
+  def _run_unimplemented_abs_test(
+      self, *, dump_op_coverage: bool
+  ) -> tuple[unittest.TestResult, list[dict[str, Any]], bool]:
+    """Runs an @unimplemented_on_tpu abs test.
+
+    Args:
+      dump_op_coverage: The value of --dump_op_coverage for the run.
+
+    Returns:
+      The test result, the op coverage records of the run, and whether the
+      test method ran.
+    """
+    ran = []
+
+    # Defined locally so that the test loader doesn't collect it.
+    class UnimplementedAbsTest(op_testing.OpInfoTestBase):
+
+      @op_testing.unimplemented_on_tpu("abs is not implemented")
+      def test_abs(self):
+        ran.append(True)
+        self.do_test_op("abs", exclude_dtypes=(torch.complex64,))
+
+    start = len(op_testing._OP_COVERAGE)
+    self.addCleanup(op_testing._OP_COVERAGE.__delitem__, slice(start, None))
+    result = unittest.TestResult()
+    with flagsaver.flagsaver(dump_op_coverage=dump_op_coverage):
+      UnimplementedAbsTest("test_abs").run(result)
+    records = [r.to_json() for r in op_testing._OP_COVERAGE[start:]]
+    return result, records, bool(ran)
+
+  def test_dump_op_coverage_records_unimplemented_op(self):
+    result, records, ran = self._run_unimplemented_abs_test(
+        dump_op_coverage=True
+    )
+
+    self.assertTrue(ran)
+    self.assertEmpty(result.errors + result.failures)
+    self.assertEqual(
+        [reason for _, reason in result.skipped],
+        ["Unimplemented on TPU: abs is not implemented"],
+    )
+    self.assertLen(records, 1)
+    record = records[0]
+    self.assertEqual(record["test_name"], "test_abs")
+    self.assertEqual(record["op_name"], "abs")
+    self.assertEqual(record["mode"], "eager")
+    self.assertEqual(
+        record["op_skip_reason"], "Unimplemented on TPU: abs is not implemented"
+    )
+    self.assertEqual(record["skip_categories"], {"unimplemented_on_tpu": 1})
+    self.assertEqual(
+        (record["subtests_passed"], record["subtests_failed"]), (0, 0)
+    )
+    self.assertTrue(record["dtypes"]["complex64"]["excluded"])
+    self.assertFalse(record["dtypes"]["float32"]["excluded"])
+    self.assertEqual(record["dtypes"]["float32"]["passed"], 0)
+
+  def test_unimplemented_op_without_dump_op_coverage_skips_in_set_up(self):
+    result, records, ran = self._run_unimplemented_abs_test(
+        dump_op_coverage=False
+    )
+
+    self.assertFalse(ran)
+    self.assertEmpty(result.errors + result.failures)
+    self.assertEqual(
+        [reason for _, reason in result.skipped],
+        ["Unimplemented on TPU: abs is not implemented"],
+    )
+    self.assertEmpty(records)
+
+  def test_dump_op_coverage_compiled_deny_listed(self):
+    self.set_accuracy_overrides(tpu_gpu_overrides={}, grad_gpu_overrides={})
+    sample_in = op_testing.OpInput(
+        FakeSample("s0", torch.tensor([1.0]), (), {})
+    )
+    ok_pair = (sample_in, op_testing.OpOutput(torch.tensor([1.0])))
+    exclude = tuple(
+        d for d in op_testing.UNQUANTIZED_NUMERIC_DTYPES if d != torch.float32
+    )
+    tpu_device = types.SimpleNamespace(type="tpu")
+
+    def fake_run_on_tpu(
+        subtest_name, op, variant, dtype, *, golden_input, **kwargs
+    ):
+      del subtest_name, dtype, kwargs
+      self._compile(
+          op,
+          op,
+          variant,
+          tpu_device,
+          golden_input,
+          is_dynamic_test=False,
+      )
+      return torch.tensor([1.0]), golden_input
+
+    with (
+        tempfile.TemporaryDirectory() as tmpdir,
+        mock.patch.dict(
+            os.environ,
+            {"TEST_UNDECLARED_OUTPUTS_DIR": tmpdir, "TEST_SHARD_INDEX": "0"},
+        ),
+        mock.patch.object(op_testing, "_OP_COVERAGE", []),
+        mock.patch.object(
+            self, "_get_golden_input_output_pairs", return_value=[ok_pair]
+        ),
+        # op_testing_test runs without libtpu, so stub _run_on_tpu to reach
+        # _compile() with a mock tpu device.
+        mock.patch.object(self, "_run_on_tpu", side_effect=fake_run_on_tpu),
+        flagsaver.flagsaver(dump_op_coverage=True, use_compiled=True),
+    ):
+      with self._isolated_test_result():
+        self.do_test_op(
+            "randn", exclude_dtypes=exclude, check_out_variant=False
+        )
+      op_testing.tear_down_test_module()
+      record = json.loads(
+          (pathlib.Path(tmpdir) / "op_coverage00.jsonl")
+          .read_text()
+          .splitlines()[0]
+      )
+      self.assertEqual(record["op_name"], "randn")
+      self.assertEqual(record["mode"], "compiled")
+      self.assertEqual(record["subtests_passed"], 0)
+      self.assertGreater(record["subtests_skipped"], 0)
+      self.assertGreater(record["skip_categories"]["compiled_deny_listed"], 0)
+
+  def test_dump_op_coverage_writes_empty_shard_file(self):
+    with (
+        tempfile.TemporaryDirectory() as tmpdir,
+        mock.patch.dict(
+            os.environ,
+            {"TEST_UNDECLARED_OUTPUTS_DIR": tmpdir, "TEST_SHARD_INDEX": "0"},
+        ),
+        mock.patch.object(op_testing, "_OP_COVERAGE", []),
+        flagsaver.flagsaver(dump_op_coverage=True),
+    ):
+      op_testing.tear_down_test_module()
+      output_file = pathlib.Path(tmpdir) / "op_coverage00.jsonl"
+      self.assertTrue(output_file.exists())
+      self.assertEqual(output_file.read_text(), "")
+
+  def test_dump_op_coverage_check_grad_false_records_op_metadata(self):
+    with (
+        tempfile.TemporaryDirectory() as tmpdir,
+        mock.patch.dict(
+            os.environ,
+            {"TEST_UNDECLARED_OUTPUTS_DIR": tmpdir, "TEST_SHARD_INDEX": "0"},
+        ),
+        mock.patch.object(op_testing, "_OP_COVERAGE", []),
+        flagsaver.flagsaver(compute_grad=True, dump_op_coverage=True),
+    ):
+      with self.assertRaises(  # ASSERT_RAISES_OK=Testing coverage skip path.
+          unittest.case.SkipTest
+      ):
+        self.do_test_op("abs", check_grad=False)
+      op_testing.tear_down_test_module()
+      record = json.loads(
+          (pathlib.Path(tmpdir) / "op_coverage00.jsonl")
+          .read_text()
+          .splitlines()[0]
+      )
+      self.assertEqual(record["op_name"], "abs")
+      self.assertEqual(record["aten_name"], "abs")
+      self.assertEqual(record["mode"], "grad")
+      self.assertFalse(record["check_grad"])
+      self.assertTrue(record["supports_out"])
+      self.assertTrue(record["supports_inplace"])
+      self.assertIn("check_grad is False", record["op_skip_reason"])
+      self.assertEqual(record["skip_categories"], {"no_grad": 1})
+
   @parameterized.parameters(
       (256, 8),  # Aligned: M=256, K_log=8 (K=256)
       (64, 4),  # Unaligned M < 128
@@ -754,8 +1120,10 @@ class OpTestingTest(op_testing.OpInfoTestBase):
         )
         self.assertEmpty(empty_samples)
 
-  @torch._dynamo.config.patch(fail_on_recompile_limit_hit=True)  # pylint: disable=protected-access
   def test_dynamo_cache_limit_disabled_across_subtests(self):
+    self.assertTrue(
+        torch._dynamo.config.fail_on_recompile_limit_hit  # pylint: disable=protected-access
+    )
     cnt = torch._dynamo.testing.CompileCounter()  # pylint: disable=protected-access
     compiled_fn = torch.compile(lambda x: x + 1, backend=cnt, dynamic=False)
 
@@ -816,7 +1184,7 @@ class OpTestingTest(op_testing.OpInfoTestBase):
           op_testing.TestMode.GEN_GPU_GOLDEN,
           True,
           False,
-          False,
+          True,
       ),
       (
           "torch_tpu_vs_gpu_eager",
@@ -951,6 +1319,622 @@ class OpTestingTest(op_testing.OpInfoTestBase):
         self.assertEmpty(result.failures)
 
     self.assertEqual(ran, ["test_hopper_tagged"])
+
+  def test_min_torch_version_tags_function_in_place(self):
+    def sample(self):
+      del self
+
+    decorated = op_testing.min_torch_version(
+        (2, 16), require_attr="ops.aten.add.Tensor", reason="needs add"
+    )(sample)
+    self.assertIs(decorated, sample)
+    self.assertIsNotNone(
+        getattr(decorated, op_testing._MIN_TORCH_VERSION_ATTR, None)
+    )
+
+    with self.assertRaisesRegex(  # ASSERT_RAISES_OK=Testing framework decorator error.
+        ValueError, "must not be empty"
+    ):
+      op_testing.min_torch_version(())
+
+  @parameterized.named_parameters(
+      ("gen_gpu_golden", op_testing.TestMode.GEN_GPU_GOLDEN, False),
+      ("torch_tpu_vs_gpu", op_testing.TestMode.TORCH_TPU_VS_GPU, False),
+      ("torch_tpu_vs_gpu_compiled", op_testing.TestMode.TORCH_TPU_VS_GPU, True),
+      ("perf", op_testing.TestMode.PERF, False),
+      (
+          "dump_dtype_exclusions",
+          op_testing.TestMode.DUMP_DTYPE_EXCLUSIONS,
+          False,
+      ),
+  )
+  def test_min_torch_version_mode_gating(self, mode, use_compiled):
+    ran = []
+
+    class DummyVersionedTest(op_testing.OpInfoTestBase):
+
+      @op_testing.min_torch_version((2, 16))
+      def test_requires_2_16(self):
+        ran.append(self._testMethodName)
+
+      @op_testing.min_torch_version(
+          (2, 16), require_attr="ops.aten._missing_nightly_op"
+      )
+      def test_requires_missing_attr(self):
+        ran.append(self._testMethodName)
+
+      @op_testing.min_torch_version((2, 16), require_attr="nn.functional.relu")
+      def test_requires_present_attr(self):
+        ran.append(self._testMethodName)
+
+      @op_testing.min_torch_version(
+          (2, 16), require_opinfo=("cdist", "nonexistent_variant")
+      )
+      def test_requires_missing_opinfo_variant(self):
+        ran.append(self._testMethodName)
+
+      @op_testing.min_torch_version(
+          (2, 16), require_opinfo=("cdist", "zero_norm")
+      )
+      def test_requires_present_opinfo_variant(self):
+        ran.append(self._testMethodName)
+
+    all_methods = (
+        "test_requires_2_16",
+        "test_requires_missing_attr",
+        "test_requires_present_attr",
+        "test_requires_missing_opinfo_variant",
+        "test_requires_present_opinfo_variant",
+    )
+    with (
+        flagsaver.flagsaver(test_mode=mode, use_compiled=use_compiled),
+        mock.patch.object(
+            op_testing,
+            "golden_target_gpu_arch",
+            return_value=op_testing.GPU_SM100,
+            autospec=True,
+        ),
+    ):
+      for torch_version, expected_ran in (
+          ((2, 14), []),
+          (
+              (2, 16),
+              [
+                  "test_requires_2_16",
+                  "test_requires_present_attr",
+                  "test_requires_present_opinfo_variant",
+              ],
+          ),
+      ):
+        ran.clear()
+        with mock.patch.object(
+            test_utils,
+            "get_torch_version",
+            return_value=torch_version,
+            autospec=True,
+        ):
+          for method_name in all_methods:
+            result = unittest.TestResult()
+            DummyVersionedTest(method_name).run(result)
+            self.assertEmpty(result.errors)
+            self.assertEmpty(result.failures)
+            self.assertLen(result.skipped, int(method_name not in expected_ran))
+        self.assertEqual(ran, expected_ran)
+
+  def test_golden_partition_is_disjoint_complete_over_ops_test(self):
+    all_names = op_testing._sorted_test_case_names(ops_test.TestOps)
+    total_shards = 50
+    num_parts = 4
+    seen: list[str] = []
+    bucket_sizes: list[int] = []
+    for part in range(num_parts):
+      spec = f"{part}/{num_parts}"
+      for shard in range(total_shards):
+        bucket = [
+            name
+            for idx, name in enumerate(all_names)
+            if idx % total_shards == shard
+            and op_testing._in_golden_partition(
+                ops_test.TestOps, name, total_shards, spec
+            )
+        ]
+        bucket_sizes.append(len(bucket))
+        foreach_count = sum(n.startswith("test_foreach_") for n in bucket)
+        self.assertLessEqual(foreach_count, 1)
+        seen.extend(bucket)
+    self.assertEqual(len(seen), len(all_names))
+    self.assertEqual(set(seen), set(all_names))
+    self.assertLessEqual(max(bucket_sizes) - min(bucket_sizes), 1)
+
+  def test_golden_partition_invalid_spec_raises(self):
+    for bad in ("0", "0/0", "4/4", "-1/4", "a/b", "1/2/3"):
+      with self.assertRaises(ValueError):  # ASSERT_RAISES_OK=test harness check
+        op_testing._parse_golden_partition(bad)
+
+  def test_golden_partition_ignored_when_test_filter_set(self):
+    ran = []
+
+    class PartitionedTest(op_testing.OpInfoTestBase):
+
+      def test_a(self):
+        ran.append("test_a")
+
+      def test_b(self):
+        ran.append("test_b")
+
+    with (
+        flagsaver.flagsaver(
+            test_mode=op_testing.TestMode.GEN_GPU_GOLDEN,
+            golden_partition="0/2",
+        ),
+        mock.patch.dict(
+            os.environ, {"TEST_TOTAL_SHARDS": "1", "TESTBRIDGE_TEST_ONLY": "*"}
+        ),
+        mock.patch.object(
+            op_testing,
+            "golden_target_gpu_arch",
+            return_value=op_testing.GPU_SM100,
+        ),
+    ):
+      for method_name in ("test_a", "test_b"):
+        res = unittest.TestResult()
+        PartitionedTest(method_name).run(res)
+        self.assertEmpty(res.errors)
+        self.assertEmpty(res.skipped)
+    self.assertEqual(ran, ["test_a", "test_b"])
+
+  def test_is_golden_compiler_failure(self):
+    class InductorError(Exception):
+      pass
+
+    class BackendCompilerFailed(Exception):
+      pass
+
+    self.assertTrue(op_testing._is_golden_compiler_failure(InductorError("x")))
+    self.assertTrue(
+        op_testing._is_golden_compiler_failure(BackendCompilerFailed("x"))
+    )
+    self.assertTrue(
+        op_testing._is_golden_compiler_failure(
+            BackendCompilerFailed(
+                "backend='inductor' raised:\n"
+                "RuntimeError: expand: the requested shape has too few"
+                " dimensions!"
+            )
+        )
+    )
+    self.assertTrue(
+        op_testing._is_golden_compiler_failure(
+            BackendCompilerFailed(
+                "backend='inductor' raised:\n"
+                "NotImplementedError: Casting from torch.float64 to"
+                " torch.int4 is not supported"
+            )
+        )
+    )
+    self.assertTrue(
+        op_testing._is_golden_compiler_failure(
+            BackendCompilerFailed(
+                "backend='inductor' raised:\n"
+                'NotImplementedError: "fill_out" not implemented for'
+                " 'Float4_e2m1fn_x2'"
+            )
+        )
+    )
+    self.assertFalse(
+        op_testing._is_golden_compiler_failure(
+            BackendCompilerFailed(
+                "backend='inductor' raised:\n"
+                "NotImplementedError: Subtraction, the `-` operator, with two"
+                " bool tensors is not supported."
+            )
+        )
+    )
+    self.assertFalse(
+        op_testing._is_golden_compiler_failure(
+            BackendCompilerFailed(
+                "backend='inductor' raised:\n"
+                'NotImplementedError: "ufunc_add_CUDA" not implemented for'
+                " 'Float8_e4m3fn'"
+            )
+        )
+    )
+    self.assertFalse(op_testing._is_golden_compiler_failure(RuntimeError("x")))
+    self.assertFalse(op_testing._is_golden_compiler_failure(42))
+
+  def test_sample_inputs_scaled_grouped_mm_v2_valid(self):
+    samples = list(
+        op_testing._sample_inputs_scaled_grouped_mm_v2(
+            None,
+            torch.device("cpu"),
+            torch.float8_e4m3fn,
+        )
+    )
+    self.assertLen(samples, 5)
+    for sample in samples:
+      self.assertIsInstance(sample.input, torch.Tensor)
+      # (mat2, scale_a, recipe_a, swizzle_a, scale_b, recipe_b, swizzle_b)
+      self.assertLen(sample.args, 7)
+      self.assertIsInstance(sample.args[0], torch.Tensor)
+
+  def test_out_casting_tests_recording_unions_unexcluded_pairs(self):
+    op = op_testing._get_op("add")
+    dtypes = (
+        torch.bool,
+        torch.uint8,
+        torch.int32,
+        torch.float32,
+        torch.float64,
+    )
+    # Excluding uint8/bool shifts find_cast_pairs from bool->uint8 to int32->...
+    excluded = (torch.bool, torch.uint8)
+    replay_pairs = op_testing._out_casting_tests(
+        op,
+        dtypes,
+        exclude_dtypes=excluded,
+        check_op_failures=True,
+        compute_grad=False,
+        use_compiled=False,
+        recording=False,
+    )
+    recorded_pairs = op_testing._out_casting_tests(
+        op,
+        dtypes,
+        exclude_dtypes=excluded,
+        check_op_failures=True,
+        compute_grad=False,
+        use_compiled=False,
+        recording=True,
+    )
+    flat_replay = {
+        (src, dst)
+        for src, targets in replay_pairs.items()
+        for dst, _ in targets
+    }
+    flat_recorded = {
+        (src, dst)
+        for src, targets in recorded_pairs.items()
+        for dst, _ in targets
+    }
+    # Current replay pairs must be preserved inside recorded pairs.
+    self.assertTrue(flat_replay.issubset(flat_recorded))
+    # Unexcluded cast pairs are also present without needing regeneration.
+    unexcluded_cast = op_testing.find_cast_pairs(dtypes)
+    self.assertIn(unexcluded_cast.allowed_pair, flat_recorded)
+    self.assertIn(unexcluded_cast.illegal_pair, flat_recorded)
+    # No duplicate (src, dst) entries for the same source dtype.
+    for targets in recorded_pairs.values():
+      dsts = [dst for dst, _ in targets]
+      self.assertLen(dsts, len(set(dsts)))
+
+  def test_do_test_op_recording_ignores_check_grad_and_check_out_variant(self):
+    recorded_variants: set[op_testing.OpVariant] = set()
+
+    def fake_run(
+        op,
+        dtype,
+        variant,
+        *,
+        compute_grad,
+        use_compiled,
+        check_value,
+        check_dtype,
+        check_device,
+        check_op_failures,
+        skip_output_indices,
+        skip_if,
+        max_samples_per_op_dtype,
+        out_dtype_override=None,
+    ):
+      del (
+          op,
+          dtype,
+          compute_grad,
+          use_compiled,
+          check_value,
+          check_dtype,
+          check_device,
+          check_op_failures,
+          skip_output_indices,
+          skip_if,
+          max_samples_per_op_dtype,
+          out_dtype_override,
+      )
+      recorded_variants.add(variant)
+
+    with (
+        flagsaver.flagsaver(
+            test_mode=op_testing.TestMode.GEN_GPU_GOLDEN,
+            compute_grad=True,
+            dtypes=["float32"],
+        ),
+        mock.patch.object(
+            self,
+            "_test_torch_tpu_vs_golden",
+            autospec=True,
+            side_effect=fake_run,
+        ),
+    ):
+      self.do_test_op("add", check_grad=False, check_out_variant=False)
+    self.assertIn(op_testing.OpVariant.BASE, recorded_variants)
+    self.assertIn(op_testing.OpVariant.OUT, recorded_variants)
+
+    # Confirm non-recording replay mode still honors check_grad=False.
+    self._do_test_op_called = False
+    with flagsaver.flagsaver(
+        test_mode=op_testing.TestMode.TORCH_TPU_VS_GPU,
+        compute_grad=True,
+        dtypes=["float32"],
+    ):
+      with self.assertRaises(  # ASSERT_RAISES_OK=Testing framework skip path.
+          unittest.SkipTest
+      ):
+        self.do_test_op("add", check_grad=False, check_out_variant=False)
+
+  def test_compiled_supports_op_input_rejects_empty_tensor_in_kwargs(self):
+    sample_with_empty_kw = op_testing.OpInput(
+        FakeSample("empty_kw", torch.ones(2), (), {"bias": torch.ones(0)})
+    )
+    self.assertFalse(
+        op_testing._compiled_supports_op_input(
+            sample_with_empty_kw, op_testing.OpVariant.BASE
+        )
+    )
+    # Non-OUT variants must not exempt an `out` kwarg carrying an empty tensor.
+    sample_base_empty_out = op_testing.OpInput(
+        FakeSample("base_out", torch.ones(2), (), {"out": torch.empty((0,))})
+    )
+    self.assertFalse(
+        op_testing._compiled_supports_op_input(
+            sample_base_empty_out, op_testing.OpVariant.BASE
+        )
+    )
+
+  def test_compiled_supports_op_input_allows_zero_element_out_buffer(self):
+    sample_single_out = op_testing.OpInput(
+        FakeSample("single_out", torch.ones(2), (), {"out": torch.empty((0,))})
+    )
+    self.assertTrue(
+        op_testing._compiled_supports_op_input(
+            sample_single_out, op_testing.OpVariant.OUT
+        )
+    )
+    sample_tuple_out = op_testing.OpInput(
+        FakeSample(
+            "tuple_out",
+            torch.ones(2),
+            (),
+            {"out": (torch.empty((0,)), torch.empty((0,)))},
+        )
+    )
+    self.assertTrue(
+        op_testing._compiled_supports_op_input(
+            sample_tuple_out, op_testing.OpVariant.OUT
+        )
+    )
+    # Other empty kwargs alongside `out=` must still be rejected.
+    sample_other_empty_kw = op_testing.OpInput(
+        FakeSample(
+            "other_empty_kw",
+            torch.ones(2),
+            (),
+            {"out": torch.empty((0,)), "bias": torch.ones(0)},
+        )
+    )
+    self.assertFalse(
+        op_testing._compiled_supports_op_input(
+            sample_other_empty_kw, op_testing.OpVariant.OUT
+        )
+    )
+    # Sparse `out=` placeholders must still be rejected by `has_sparse`.
+    sparse_out = torch.sparse_coo_tensor(
+        indices=torch.empty((1, 0), dtype=torch.int64),
+        values=torch.empty((0,), dtype=torch.float32),
+        size=(0,),
+    )
+    sample_sparse_out = op_testing.OpInput(
+        FakeSample("sparse_out", torch.ones(2), (), {"out": sparse_out})
+    )
+    self.assertFalse(
+        op_testing._compiled_supports_op_input(
+            sample_sparse_out, op_testing.OpVariant.OUT
+        )
+    )
+
+  def test_compiled_deny_list_key(self):
+    add_op = op_testing._get_op("add")
+    with mock.patch.object(
+        op_testing, "_COMPILED_DENY_LIST", frozenset({"add"})
+    ):
+      self.assertEqual(
+          op_testing._compiled_deny_list_key(add_op, op_testing.OpVariant.BASE),
+          "add",
+      )
+      self.assertEqual(
+          op_testing._compiled_deny_list_key(
+              add_op, op_testing.OpVariant.INPLACE
+          ),
+          "add",
+      )
+      self.assertEqual(
+          op_testing._compiled_deny_list_key(add_op, op_testing.OpVariant.OUT),
+          "add",
+      )
+
+    with mock.patch.object(
+        op_testing, "_COMPILED_DENY_LIST", frozenset({"add.out"})
+    ):
+      self.assertIsNone(
+          op_testing._compiled_deny_list_key(add_op, op_testing.OpVariant.BASE)
+      )
+      self.assertIsNone(
+          op_testing._compiled_deny_list_key(
+              add_op, op_testing.OpVariant.INPLACE
+          )
+      )
+      self.assertEqual(
+          op_testing._compiled_deny_list_key(add_op, op_testing.OpVariant.OUT),
+          "add.out",
+      )
+
+    with mock.patch.object(
+        op_testing, "_COMPILED_DENY_LIST", frozenset({"add", "add.out"})
+    ):
+      self.assertEqual(
+          op_testing._compiled_deny_list_key(add_op, op_testing.OpVariant.BASE),
+          "add",
+      )
+      self.assertEqual(
+          op_testing._compiled_deny_list_key(add_op, op_testing.OpVariant.OUT),
+          "add.out",
+      )
+
+  def test_read_golden_pairs_filters_before_compiler_failures_and_cap(self):
+    class InductorError(Exception):
+      pass
+
+    op = op_testing._get_op("add")
+    variant = op_testing.OpVariant.BASE
+
+    def make_pair(name: str, out_val: Any):
+      inp = op_testing.OpInput(FakeSample(name, torch.ones(1), (), {}))
+      return (inp, op_testing.OpOutput(out_val))
+
+    # Case 1: skip_if-matched sample + InductorError must retain the
+    # InductorError so replay records a skipped subTest instead of 0 subtests.
+    golden_data = op_testing.GoldenGpuData()
+    for inp, out in (
+        make_pair("skip_me", torch.ones(1)),
+        make_pair("comp_err", InductorError("triton fail")),
+    ):
+      golden_data.add(self._testMethodName, variant, torch.float32, inp, out)
+    with mock.patch.object(op_testing, "_GOLDEN_GPU_DATA", golden_data):
+      selected = self._read_golden_pairs(
+          op,
+          torch.float32,
+          variant,
+          max_samples=5,
+          out_dtype_override=None,
+          use_compiled=True,
+          skip_if=lambda _v, s: s.name == "skip_me",
+      )
+    self.assertEqual([inp.name for inp, _ in selected], ["comp_err"])
+
+    # Case 2: check_op_failures=False with runtime exception + InductorError
+    # keeps the InductorError so a skipped subTest is recorded.
+    golden_err = op_testing.GoldenGpuData()
+    for inp, out in (
+        make_pair("runtime_err", RuntimeError("expected")),
+        make_pair("comp_err", InductorError("triton fail")),
+    ):
+      golden_err.add(self._testMethodName, variant, torch.float32, inp, out)
+    with mock.patch.object(op_testing, "_GOLDEN_GPU_DATA", golden_err):
+      selected = self._read_golden_pairs(
+          op,
+          torch.float32,
+          variant,
+          max_samples=5,
+          out_dtype_override=None,
+          use_compiled=True,
+          check_op_failures=False,
+      )
+    self.assertEqual([inp.name for inp, _ in selected], ["comp_err"])
+
+    # Case 3: skip_if prefix exceeds max_samples budget, followed by compiler
+    # error and usable sample; usable takes priority under cap=1 while both
+    # stay visible inside cap=5 (no silent dropping).
+    golden_cap = op_testing.GoldenGpuData()
+    for i in range(5):
+      inp, out = make_pair(f"skip_{i}", torch.ones(1))
+      golden_cap.add(self._testMethodName, variant, torch.float32, inp, out)
+    for inp, out in (
+        make_pair("comp_err", InductorError("triton fail")),
+        make_pair("valid_late", torch.ones(1)),
+    ):
+      golden_cap.add(self._testMethodName, variant, torch.float32, inp, out)
+    with mock.patch.object(op_testing, "_GOLDEN_GPU_DATA", golden_cap):
+      capped_one = self._read_golden_pairs(
+          op,
+          torch.float32,
+          variant,
+          max_samples=1,
+          out_dtype_override=None,
+          use_compiled=True,
+          skip_if=lambda _v, s: s.name.startswith("skip_"),
+      )
+      capped_five = self._read_golden_pairs(
+          op,
+          torch.float32,
+          variant,
+          max_samples=5,
+          out_dtype_override=None,
+          use_compiled=True,
+          skip_if=lambda _v, s: s.name.startswith("skip_"),
+      )
+    self.assertEqual([inp.name for inp, _ in capped_one], ["valid_late"])
+    self.assertEqual(
+        [inp.name for inp, _ in capped_five], ["valid_late", "comp_err"]
+    )
+
+    # Case 4: every sample filtered by skip_if falls back to samples[:1] so
+    # the skip reason is still printed once.
+    with mock.patch.object(op_testing, "_GOLDEN_GPU_DATA", golden_cap):
+      all_skipped = self._read_golden_pairs(
+          op,
+          torch.float32,
+          variant,
+          max_samples=5,
+          out_dtype_override=None,
+          use_compiled=True,
+          skip_if=lambda _v, _s: True,
+      )
+    self.assertEqual([inp.name for inp, _ in all_skipped], ["skip_0"])
+
+  def test_subtest_name_includes_out_dtype_override(self):
+    class InductorError(Exception):
+      pass
+
+    op = op_testing._get_op("abs")
+    inp = op_testing.OpInput(FakeSample("", torch.ones(1), (), {}))
+    golden_data = op_testing.GoldenGpuData()
+    golden_data.add(
+        self._testMethodName,
+        op_testing.OpVariant.OUT,
+        torch.complex64,
+        inp,
+        op_testing.OpOutput(InductorError("compile err")),
+        out_dtype_override=torch.float64,
+    )
+    recorded_names: list[str] = []
+    orig_subtest = self.subTest
+
+    def capture_subtest(**kwargs):
+      recorded_names.append(kwargs["subtest_name"])
+      return orig_subtest(**kwargs)
+
+    with (
+        flagsaver.flagsaver(test_mode=op_testing.TestMode.TORCH_TPU_VS_GPU),
+        mock.patch.object(op_testing, "_GOLDEN_GPU_DATA", golden_data),
+        mock.patch.object(self, "subTest", side_effect=capture_subtest),
+    ):
+      self._subtests_run = 0
+      self._test_torch_tpu_vs_golden(
+          op=op,
+          dtype=torch.complex64,
+          variant=op_testing.OpVariant.OUT,
+          check_op_failures=True,
+          check_value=None,
+          check_dtype=True,
+          check_device=True,
+          skip_output_indices=(),
+          skip_if=None,
+          compute_grad=False,
+          use_compiled=True,
+          max_samples_per_op_dtype=1,
+          out_dtype_override=torch.float64,
+      )
+    self.assertEqual(recorded_names, ["abs.out_complex64_subtest0_out_float64"])
+    self.assertEqual(self._subtests_run, 1)
 
   def test_get_op_variant_matching(self):
     # Omitting variant_test_name preserves first-match behavior (e.g.
@@ -1161,6 +2145,8 @@ class OpTestingTest(op_testing.OpInfoTestBase):
         if not callable(method):
           continue
         existing_method_names.add(attr_name)
+        if op_testing._check_min_torch_version(method):
+          continue
         has_foreach_category = "foreach" in getattr(method, "categories", set())
         is_unimplemented = bool(
             getattr(method, op_testing._UNIMPLEMENTED_ON_TPU_ATTR, None)
@@ -1252,6 +2238,293 @@ class OpTestingTest(op_testing.OpInfoTestBase):
           f" ops_test.py:\n\n{stubs_text[:4000]}"
       )
 
+  @parameterized.named_parameters(
+      ("denied_op", "randn", torch.ones(2)),
+      ("empty_input", "add", torch.ones(0)),
+  )
+  def test_compile_ignores_tpu_deny_list_on_golden_device(
+      self, op_name, input_value
+  ):
+    # Skipping during GPU golden generation drops remaining samples for the
+    # op/dtype, whereas TPU devices must still skip denied ops and empty inputs.
+    op = next(op for op in op_db if op.name == op_name)
+    op_input = op_testing.OpInput(FakeSample("s", input_value, (), {}))
+    compiled = self._compile(
+        op,
+        op,
+        op_testing.OpVariant.BASE,
+        torch.device("cpu"),
+        op_input,
+        is_dynamic_test=False,
+    )
+    self.assertTrue(callable(compiled))
+    # CPU-only unit tests do not register the `tpu` PyTorch device, so pass a
+    # lightweight device-like object with `type == "tpu"`.
+    tpu_device = types.SimpleNamespace(type="tpu")
+    with self.assertRaisesRegex(  # ASSERT_RAISES_OK=Testing TPU deny-list skip.
+        unittest.SkipTest, r"TpuBackend does not support"
+    ):
+      self._compile(
+          op,
+          op,
+          op_testing.OpVariant.BASE,
+          tpu_device,  # pytype: disable=wrong-arg-types
+          op_input,
+          is_dynamic_test=False,
+      )
+
+  def test_generate_compiled_golden_pairs_records_empty_and_compiler_errors(
+      self,
+  ):
+    class _FakeOp:
+      name = "randn"
+      variant_test_name = ""
+      ref = None
+      inplace_variant = None
+
+      def __call__(self, x):
+        return x + 1.0
+
+    def _failing_backend(gm, example_inputs):
+      if example_inputs and example_inputs[0].numel() == 0:
+        raise RuntimeError("inductor crash")
+      return gm.forward
+
+    real_compile = torch.compile
+    self.golden_device = torch.device("cpu")
+    samples = [
+        FakeSample("ok", torch.ones(2), (), {}),
+        FakeSample("empty_crash", torch.ones(0), (), {}),
+    ]
+    with (
+        mock.patch.object(
+            op_testing, "_sample_inputs", return_value=samples, autospec=True
+        ),
+        mock.patch.object(
+            torch,
+            "compile",
+            side_effect=lambda fn, **kw: real_compile(
+                fn, **{**kw, "backend": _failing_backend}
+            ),
+            autospec=True,
+        ),
+    ):
+      pairs = self._generate_golden_pairs(
+          _FakeOp(),  # pytype: disable=wrong-arg-types
+          torch.float32,
+          op_testing.OpVariant.BASE,
+          max_samples=-1,
+          use_compiled=True,
+      )
+    self.assertLen(pairs, 2)
+    test_utils.assert_close(pairs[0][1].output_value, torch.full((2,), 2.0))
+    self.assertEqual(
+        type(pairs[1][1].output_value).__name__, "BackendCompilerFailed"
+    )
+
+  def _seed_compiler_caches(self) -> tuple[types.ModuleType, str]:
+    """Seeds real Dynamo and Inductor caches and schedules restoration."""
+    sentinel_mod = types.ModuleType("_test_inductor_sentinel")
+    sentinel_warn = "_test_dynamo_sentinel_warning"
+    codecache.PyCodeCache.modules.append(sentinel_mod)
+    dynamo_utils.warn_once_cache.add(sentinel_warn)
+
+    def _cleanup() -> None:
+      if sentinel_mod in codecache.PyCodeCache.modules:
+        codecache.PyCodeCache.modules.remove(sentinel_mod)
+      dynamo_utils.warn_once_cache.discard(sentinel_warn)
+
+    self.addCleanup(_cleanup)
+    return sentinel_mod, sentinel_warn
+
+  def test_generate_golden_pairs_frees_compiled_caches_only_when_compiled(self):
+    op = next(op for op in op_db if op.name == "add")
+    samples = [FakeSample("s0", torch.ones(2), (torch.ones(2),), {})]
+    expected_out = torch.full((2,), 2.0)
+    self.golden_device = torch.device("cpu")
+    sentinel_mod, sentinel_warn = self._seed_compiler_caches()
+
+    with (
+        mock.patch.object(
+            op_testing, "_sample_inputs", return_value=samples, autospec=True
+        ),
+        mock.patch.object(
+            self, "_run_op", return_value=expected_out, autospec=True
+        ),
+        mock.patch.object(
+            torch.cuda, "is_available", return_value=True, autospec=True
+        ),
+        mock.patch.object(
+            torch.cuda, "empty_cache", autospec=True
+        ) as mock_empty_cache,
+    ):
+      eager_pairs = self._generate_golden_pairs(
+          op,
+          torch.float32,
+          op_testing.OpVariant.BASE,
+          max_samples=-1,
+          use_compiled=False,
+      )
+      self.assertLen(eager_pairs, 1)
+      test_utils.assert_close(eager_pairs[0][1].output_value, expected_out)
+      self.assertIn(sentinel_mod, codecache.PyCodeCache.modules)
+      self.assertIn(sentinel_warn, dynamo_utils.warn_once_cache)
+      mock_empty_cache.assert_not_called()
+
+      compiled_pairs = self._generate_golden_pairs(
+          op,
+          torch.float32,
+          op_testing.OpVariant.BASE,
+          max_samples=-1,
+          use_compiled=True,
+      )
+      self.assertLen(compiled_pairs, 1)
+      test_utils.assert_close(compiled_pairs[0][1].output_value, expected_out)
+      self.assertNotIn(sentinel_mod, codecache.PyCodeCache.modules)
+      self.assertNotIn(sentinel_warn, dynamo_utils.warn_once_cache)
+      mock_empty_cache.assert_called_once()
+
+  def test_generate_golden_pairs_frees_compiled_caches_on_error(self):
+    op = next(op for op in op_db if op.name == "add")
+    samples = [FakeSample("s0", torch.ones(2), (torch.ones(2),), {})]
+    self.golden_device = torch.device("cpu")
+    sentinel_mod, sentinel_warn = self._seed_compiler_caches()
+
+    with (
+        mock.patch.object(
+            op_testing, "_sample_inputs", return_value=samples, autospec=True
+        ),
+        mock.patch.object(
+            self, "_run_op", side_effect=RuntimeError("boom"), autospec=True
+        ),
+        mock.patch.object(
+            torch.cuda, "is_available", return_value=True, autospec=True
+        ),
+        mock.patch.object(
+            torch.cuda, "empty_cache", autospec=True
+        ) as mock_empty_cache,
+    ):
+      with self.assertRaisesRegex(  # ASSERT_RAISES_OK=Testing finally cleanup.
+          RuntimeError, "boom"
+      ):
+        self._generate_golden_pairs(
+            op,
+            torch.float32,
+            op_testing.OpVariant.BASE,
+            max_samples=-1,
+            use_compiled=True,
+        )
+    self.assertNotIn(sentinel_mod, codecache.PyCodeCache.modules)
+    self.assertNotIn(sentinel_warn, dynamo_utils.warn_once_cache)
+    mock_empty_cache.assert_called_once()
+
+  def test_compiled_mode_fails_on_missing_golden_samples(self):
+    op = next(op for op in op_db if op.name == "add")
+    empty_goldens = op_testing.GoldenGpuData()
+    with (
+        flagsaver.flagsaver(
+            test_mode=op_testing.TestMode.TORCH_TPU_VS_GPU,
+            use_compiled=True,
+        ),
+        mock.patch.object(op_testing, "_GOLDEN_GPU_DATA", empty_goldens),
+    ):
+      with self.assertRaisesRegex(  # ASSERT_RAISES_OK=Testing missing golden failure.
+          AssertionError, "No GPU golden samples found"
+      ):
+        self._get_golden_input_output_pairs(
+            op=op,
+            dtype=torch.float32,
+            variant=op_testing.OpVariant.BASE,
+            use_compiled=True,
+            max_samples=None,
+        )
+      with self.assertRaisesRegex(  # ASSERT_RAISES_OK=Testing missing out-cast golden failure.
+          AssertionError, r"out_dtype_override=torch\.float64"
+      ):
+        self._get_golden_input_output_pairs(
+            op=op,
+            dtype=torch.float32,
+            variant=op_testing.OpVariant.OUT,
+            use_compiled=True,
+            max_samples=None,
+            out_dtype_override=torch.float64,
+        )
+
+  def test_do_test_op_compiled_fails_when_zero_subtests_run(self):
+    class InductorError(Exception):
+      pass
+
+    sample_in = op_testing.OpInput(
+        FakeSample("s", torch.ones(2), (torch.ones(2),), {})
+    )
+    writer = op_testing.GoldenGpuData()
+    writer.add(
+        self._testMethodName,
+        op_testing.OpVariant.BASE,
+        torch.float32,
+        sample_in,
+        op_testing.OpOutput(InductorError("triton fail")),
+    )
+    golden_data = op_testing.GoldenGpuData()
+    golden_data.merge_plistlib_pytree(writer.to_plistlib_pytree())
+    exclude_non_f32 = tuple(
+        d for d in op_testing.UNQUANTIZED_NUMERIC_DTYPES if d != torch.float32
+    )
+    with (
+        flagsaver.flagsaver(
+            test_mode=op_testing.TestMode.TORCH_TPU_VS_GPU,
+            use_compiled=True,
+        ),
+        mock.patch.object(op_testing, "_GOLDEN_GPU_DATA", golden_data),
+    ):
+      # Even when recorded samples are compiler failures, filtering every sample
+      # via skip_if must fail the zero-subtest guard.
+      with self.assertRaisesRegex(  # ASSERT_RAISES_OK=Testing 0-subtest guard in compiled mode.
+          AssertionError, "executed 0 subtests"
+      ):
+        self.do_test_op(
+            "add",
+            check_out_variant=False,
+            exclude_dtypes=exclude_non_f32,
+            exclude_inplace_dtypes=op_testing.UNQUANTIZED_NUMERIC_DTYPES,
+            skip_if=lambda _variant, _op_input: True,
+        )
+
+  def test_do_test_op_compiled_counts_visible_compiler_failure_skip(self):
+    class InductorError(Exception):
+      pass
+
+    sample_in = op_testing.OpInput(
+        FakeSample("s", torch.ones(2), (torch.ones(2),), {})
+    )
+    writer = op_testing.GoldenGpuData()
+    writer.add(
+        self._testMethodName,
+        op_testing.OpVariant.BASE,
+        torch.float32,
+        sample_in,
+        op_testing.OpOutput(InductorError("triton fail")),
+    )
+    golden_data = op_testing.GoldenGpuData()
+    golden_data.merge_plistlib_pytree(writer.to_plistlib_pytree())
+    exclude_non_f32 = tuple(
+        d for d in op_testing.UNQUANTIZED_NUMERIC_DTYPES if d != torch.float32
+    )
+    with (
+        flagsaver.flagsaver(
+            test_mode=op_testing.TestMode.TORCH_TPU_VS_GPU,
+            use_compiled=True,
+        ),
+        mock.patch.object(op_testing, "_GOLDEN_GPU_DATA", golden_data),
+    ):
+      self.do_test_op(
+          "add",
+          check_out_variant=False,
+          exclude_dtypes=exclude_non_f32,
+          exclude_inplace_dtypes=op_testing.UNQUANTIZED_NUMERIC_DTYPES,
+      )
+    self.assertEqual(self._subtests_run, 1)
+
 
 @dataclasses.dataclass(frozen=True)
 class _RecordedDoTestOpCall:
@@ -1259,7 +2532,7 @@ class _RecordedDoTestOpCall:
 
   test_name: str
   op_name: str
-  variant_test_name: str | None
+  variant_test_name: str
   check_grad: bool
 
   @property
@@ -1267,6 +2540,10 @@ class _RecordedDoTestOpCall:
     if self.variant_test_name:
       return f"{self.op_name}.{self.variant_test_name}"
     return self.op_name
+
+  @property
+  def exact_key(self) -> str:
+    return f"{self.op_name}.{self.variant_test_name}"
 
 
 class DynamismDenyListsTest(seed_test_utils.RepeatableTest):
@@ -1292,11 +2569,14 @@ class DynamismDenyListsTest(seed_test_utils.RepeatableTest):
         **kwargs: Any,
     ) -> None:
       del test_self, kwargs
+      resolved = op_testing._get_op(
+          op_name, variant_test_name=variant_test_name
+      )
       calls.append(
           _RecordedDoTestOpCall(
               test_name=current_test_name,
               op_name=op_name,
-              variant_test_name=variant_test_name,
+              variant_test_name=resolved.variant_test_name,
               check_grad=check_grad,
           )
       )
@@ -1310,6 +2590,8 @@ class DynamismDenyListsTest(seed_test_utils.RepeatableTest):
         if not callable(method):
           continue
         if getattr(method, op_testing._UNIMPLEMENTED_ON_TPU_ATTR, None):
+          continue
+        if op_testing._check_min_torch_version(method):
           continue
         before = len(calls)
         current_test_name = attr_name
@@ -1326,20 +2608,17 @@ class DynamismDenyListsTest(seed_test_utils.RepeatableTest):
     base_names = {op.name for op in op_testing._KNOWN_OPS}
     mapping: dict[str, str] = {}
     for op in op_testing._KNOWN_OPS:
-      if op.variant_test_name:
-        variant_key = dynamism_test_utils.op_deny_list_key(op)
-        if variant_key not in base_names:
-          mapping[variant_key] = op.name
+      variant_key = f"{op.name}.{op.variant_test_name}"
+      if variant_key not in base_names:
+        mapping[variant_key] = op.name
     return mapping
 
   def test_entries_are_known_ops(self):
-    # verify_op_supports_dynamism() matches OpInfo.name or
-    # OpInfo.name.variant_test_name, so a misspelled or stale entry would
-    # silently stop skipping its op.
+    # verify_op_supports_dynamism() matches OpInfo.name,
+    # OpInfo.name.variant_test_name, or OpInfo.name. (base variant only), so a
+    # misspelled or stale entry would silently stop skipping its op.
     known_op_keys = {op.name for op in op_testing._KNOWN_OPS} | {
-        dynamism_test_utils.op_deny_list_key(op)
-        for op in op_testing._KNOWN_OPS
-        if op.variant_test_name
+        f"{op.name}.{op.variant_test_name}" for op in op_testing._KNOWN_OPS
     }
     for list_name, deny_lists in self._DENY_LISTS.items():
       for reason, ops in deny_lists.items():
@@ -1382,7 +2661,7 @@ class DynamismDenyListsTest(seed_test_utils.RepeatableTest):
   def test_entries_have_live_test_ops_coverage(self):
     calls = self._collect_test_ops_calls()
     tested_keys = {call.op_name for call in calls} | {
-        call.full_key for call in calls
+        call.exact_key for call in calls
     }
     tested_full_keys = {call.full_key for call in calls}
 
@@ -1405,7 +2684,7 @@ class DynamismDenyListsTest(seed_test_utils.RepeatableTest):
   def test_no_compile_grad_entries_on_check_grad_false_ops(self):
     calls = self._collect_test_ops_calls()
     grad_checked_keys = {call.op_name for call in calls if call.check_grad} | {
-        call.full_key for call in calls if call.check_grad
+        call.exact_key for call in calls if call.check_grad
     }
     dead_entries = [
         op_key
@@ -1440,6 +2719,30 @@ class DynamismDenyListsTest(seed_test_utils.RepeatableTest):
         " masked.",
     )
 
+  def test_partial_support_ops_are_known_and_enabled(self):
+    known_op_keys = {op.name for op in op_testing._KNOWN_OPS} | {
+        dynamism_test_utils.op_deny_list_key(op)
+        for op in op_testing._KNOWN_OPS
+        if op.variant_test_name
+    }
+    not_applicable_ops: set[str] = set()
+    for ops in dynamism_test_utils.DYNAMISM_NOT_APPLICABLE_OPS.values():
+      not_applicable_ops.update(ops)
+    fully_denied_ops: set[str] = set()
+    for ops in dynamism_test_utils.DYNAMISM_DENY_LISTS.values():
+      for op_key, modes in ops.items():
+        if modes == dynamism_test_utils.ALL_MODES:
+          fully_denied_ops.add(op_key)
+    for (
+        op_key,
+        reason,
+    ) in dynamism_test_utils.DYNAMISM_PARTIAL_SUPPORT_OPS.items():
+      with self.subTest(op=op_key):
+        self.assertIn(op_key, known_op_keys)
+        self.assertTrue(reason)
+        self.assertNotIn(op_key, not_applicable_ops)
+        self.assertNotIn(op_key, fully_denied_ops)
+
   def test_verify_op_supports_dynamism_variant_keys(self):
     pad_reflect = next(
         op
@@ -1471,8 +2774,8 @@ class DynamismDenyListsTest(seed_test_utils.RepeatableTest):
           pad_reflect, mode=dynamism_test_utils.EAGER
       )
       self.assertIsNotNone(reflect_eager)
-      self.assertIn("nn.functional.pad.reflect", reflect_eager)
-      self.assertIn("reflect only", reflect_eager)
+      self.assertIn("nn.functional.pad.reflect", reflect_eager.reason)
+      self.assertIn("reflect only", reflect_eager.reason)
       self.assertIsNone(
           dynamism_test_utils.verify_op_supports_dynamism(
               pad_replicate, mode=dynamism_test_utils.EAGER
@@ -1483,12 +2786,145 @@ class DynamismDenyListsTest(seed_test_utils.RepeatableTest):
           pad_reflect, mode=dynamism_test_utils.COMPILE
       )
       self.assertIsNotNone(reflect_compile)
-      self.assertIn("reflect only", reflect_compile)
+      self.assertIn("reflect only", reflect_compile.reason)
       replicate_compile = dynamism_test_utils.verify_op_supports_dynamism(
           pad_replicate, mode=dynamism_test_utils.COMPILE
       )
       self.assertIsNotNone(replicate_compile)
-      self.assertIn("all pad in compile", replicate_compile)
+      self.assertIn("all pad in compile", replicate_compile.reason)
+
+  def test_verify_op_supports_dynamism_base_only_key(self):
+    cdist_base = next(
+        op
+        for op in op_testing._KNOWN_OPS
+        if op.name == "cdist" and not op.variant_test_name
+    )
+    cdist_zero = next(
+        op
+        for op in op_testing._KNOWN_OPS
+        if op.name == "cdist" and op.variant_test_name == "zero_norm"
+    )
+    with mock.patch.dict(
+        dynamism_test_utils.DYNAMISM_DENY_LISTS,
+        {
+            "base cdist only": {
+                "cdist.": {dynamism_test_utils.EAGER},
+            },
+        },
+        clear=True,
+    ):
+      base_skip = dynamism_test_utils.verify_op_supports_dynamism(
+          cdist_base, mode=dynamism_test_utils.EAGER
+      )
+      self.assertIsNotNone(base_skip)
+      self.assertIn("base cdist only", base_skip.reason)
+      self.assertIsNone(
+          dynamism_test_utils.verify_op_supports_dynamism(
+              cdist_zero, mode=dynamism_test_utils.EAGER
+          )
+      )
+
+  def test_collect_test_ops_calls_resolves_default_variant(self):
+    calls = self._collect_test_ops_calls()
+    div_calls = [call for call in calls if call.test_name == "test_div"]
+    self.assertLen(div_calls, 1)
+    self.assertEqual(div_calls[0].variant_test_name, "no_rounding_mode")
+    self.assertEqual(div_calls[0].exact_key, "div.no_rounding_mode")
+    self.assertEqual(div_calls[0].full_key, "div.no_rounding_mode")
+    cdist_calls = [call for call in calls if call.test_name == "test_cdist"]
+    self.assertLen(cdist_calls, 1)
+    self.assertEqual(cdist_calls[0].variant_test_name, "")
+    self.assertEqual(cdist_calls[0].exact_key, "cdist.")
+    self.assertEqual(cdist_calls[0].full_key, "cdist")
+
+  def test_if_torch_ge(self):
+    entries = {"_scaled_addmm": {dynamism_test_utils.EAGER}}
+    with mock.patch.object(
+        test_utils, "get_torch_version", return_value=(2, 14), autospec=True
+    ):
+      self.assertEmpty(dynamism_test_utils.if_torch_ge((2, 16), entries))
+      self.assertEqual(
+          dynamism_test_utils.if_torch_ge((2, 14), entries), entries
+      )
+    with mock.patch.object(
+        test_utils, "get_torch_version", return_value=(2, 16), autospec=True
+    ):
+      self.assertEmpty(
+          dynamism_test_utils.if_torch_ge(
+              (2, 16),
+              entries,
+              require_attr="ops.aten._missing_nightly_op",
+          )
+      )
+      self.assertEqual(
+          dynamism_test_utils.if_torch_ge(
+              (2, 16), entries, require_attr="nn.functional.relu"
+          ),
+          entries,
+      )
+
+  @parameterized.named_parameters(
+      ("in_tree_google3", None, True),
+      ("oss_0_0_50", "0.0.50", False),
+      ("oss_0_0_53_1", "0.0.53.1", False),
+      ("oss_0_0_54", "0.0.54", True),
+      ("oss_0_0_55", "0.0.55", True),
+  )
+  def test_supports_1byte_multi_dim_layout_by_libtpu_version(
+      self,
+      version: str | None,
+      expected: bool,
+  ):
+    fake_libtpu = (
+        None if version is None else types.SimpleNamespace(__version__=version)
+    )
+    with mock.patch.dict(sys.modules, {"libtpu": fake_libtpu}):
+      self.assertEqual(
+          dynamism_test_utils.supports_1byte_multi_dim_layout(), expected
+      )
+
+  @parameterized.parameters(
+      ("abs", dynamism_test_utils.COMPILE),
+      ("isnan", dynamism_test_utils.COMPILE),
+      ("clamp", dynamism_test_utils.COMPILE_GRAD),
+  )
+  def test_verify_op_supports_dynamism_denies_1byte_ops_on_old_libtpu(
+      self,
+      op_name: str,
+      mode: dynamism_test_utils.DynamismMode,
+  ):
+    fake_libtpu = types.SimpleNamespace(__version__="0.0.53.1")
+    with mock.patch.dict(sys.modules, {"libtpu": fake_libtpu}):
+      skip = dynamism_test_utils.verify_op_supports_dynamism(
+          op_testing._get_op(op_name), mode=mode
+      )
+    self.assertIsNotNone(skip)
+    self.assertEqual(
+        skip.category, dynamism_test_utils.SkipCategory.DENY_LISTED
+    )
+
+  @parameterized.product(
+      version=(None, "0.0.54"),
+      op_and_mode=(
+          ("abs", dynamism_test_utils.COMPILE),
+          ("isnan", dynamism_test_utils.COMPILE),
+          ("clamp", dynamism_test_utils.COMPILE_GRAD),
+      ),
+  )
+  def test_verify_op_supports_dynamism_allows_1byte_ops_on_new_libtpu(
+      self,
+      version: str | None,
+      op_and_mode: tuple[str, dynamism_test_utils.DynamismMode],
+  ):
+    op_name, mode = op_and_mode
+    fake_libtpu = (
+        None if version is None else types.SimpleNamespace(__version__=version)
+    )
+    with mock.patch.dict(sys.modules, {"libtpu": fake_libtpu}):
+      skip = dynamism_test_utils.verify_op_supports_dynamism(
+          op_testing._get_op(op_name), mode=mode
+      )
+    self.assertIsNone(skip)
 
 
 class CoupledDimDiscoveryTest(seed_test_utils.RepeatableTest):
@@ -2077,6 +3513,22 @@ class CoupledDimDiscoveryTest(seed_test_utils.RepeatableTest):
             ),
         ),
     )
+
+  def test_generate_marking_plans_raises_untraceable_op_error(self):
+    def untraceable_op(*args, **kwargs):
+      del args, kwargs
+      raise fake_tensor.DataDependentOutputException("synthetic_op")
+
+    with self.assertRaises(  # ASSERT_RAISES_OK=Testing harness exception.
+        dynamism_test_utils.UntraceableOpError
+    ):
+      dynamism_test_utils.generate_exhaustive_input_marking_plans(
+          op_testing._get_op("abs"),
+          torch.ones(4, 4),
+          (),
+          mode=dynamism_test_utils.DynamismMode.EAGER,
+          op_func=untraceable_op,
+      )
 
 
 if __name__ == "__main__":

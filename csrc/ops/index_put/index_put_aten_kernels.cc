@@ -24,6 +24,7 @@
 #include "ATen/core/TensorBody.h"
 #include "ATen/ops/nonzero.h"
 #include "ATen/ops/permute.h"
+#include "absl/algorithm/container.h"
 #include "absl/container/inlined_vector.h"
 #include "absl/log/absl_check.h"
 #include "absl/log/absl_log.h"
@@ -41,6 +42,7 @@
 #include "csrc/common/to_string.h"
 #include "csrc/common/utils.h"
 #include "csrc/eager/op_dispatcher.h"
+#include "csrc/eager/tensor_to_buffer.h"
 #include "csrc/ops/index_utils.h"
 #include "csrc/ops/macros/kernel.h"
 #include "csrc/ops/nonzero/nonzero_aten_kernels.h"
@@ -449,10 +451,7 @@ absl::StatusOr<Dimensions> GetIndexBroadcastShape(
     } else {
       TT_ASSIGN_OR_RETURN(
           broadcast_shape, InferSize(broadcast_shape, index_tensor.sizes()),
-          _.SetPrepend() << "expected index tensors to be broadcastable, got "
-                         << "index tensor shape " << index_tensor.sizes()
-                         << " and broadcast shape ["
-                         << absl::StrJoin(broadcast_shape, ", ") << "]: ");
+          _.SetPrepend() << "failed to broadcast index tensors: ");
     }
   }
   return broadcast_shape;
@@ -552,7 +551,7 @@ bool CanUseSelectWithValues(const at::Tensor& self, const at::Tensor& values,
 absl::Status IndexPutWithBooleanMask(const at::Tensor& self,
                                      const IndexEntry& mask_entry,
                                      const at::Tensor& values,
-                                     const bool accumulate, at::Tensor& out) {
+                                     const bool accumulate) {
   const int64_t index_start_dim = mask_entry.indexed_dim;
   TT_ASSIGN_OR_RETURN(at::Tensor mask,
                       MoveIndexToDevice(mask_entry.tensor, self.device()));
@@ -570,15 +569,15 @@ absl::Status IndexPutWithBooleanMask(const at::Tensor& self,
   TT_ASSIGN_OR_RETURN(const auto elem_type,
                       ConvertTo<mlir::ElementType>(self.scalar_type()));
   return DispatchOpOut<3>(std::move(index_op_builder), {self, mask, values},
-                          out,
+                          self,
                           {.out_dtype = elem_type,
                            .out_dims = at::IntArrayRef(self.sizes()),
                            .op_param_cache_keys = std::move(param_keys)});
 }
 
-absl::Status IndexPut(at::Tensor& self, absl::Span<const IndexEntry> entries,
-                      const at::Tensor& values, const bool accumulate,
-                      at::Tensor& out) {
+absl::Status IndexPut(const at::Tensor& self,
+                      absl::Span<const IndexEntry> entries,
+                      const at::Tensor& values, const bool accumulate) {
   TT_ASSIGN_OR_RETURN(std::vector<IndexEntry> positional_entries,
                       ConvertBooleanIndicesToPositional(self, entries));
   ABSL_VLOG(1) << "[IndexPut] indexed_dims: "
@@ -593,11 +592,11 @@ absl::Status IndexPut(at::Tensor& self, absl::Span<const IndexEntry> entries,
   TT_RET_CHECK(!positional_entries.empty(), error::kInvalidArgument)
       << "indices must be specified";
 
+  at::Tensor permuted_self = self;
   if (!AreIndicesContiguous(positional_entries)) {
-    self = MoveIndicesToFront(self, positional_entries);
-    out = self;
+    permuted_self = MoveIndicesToFront(permuted_self, positional_entries);
     ABSL_VLOG(1) << "[IndexPut] self after moving indices to front: "
-                 << self.sizes();
+                 << permuted_self.sizes();
   }
   const int64_t index_start_dim = positional_entries.front().indexed_dim;
   const int64_t index_end_dim = positional_entries.back().indexed_dim;
@@ -609,16 +608,33 @@ absl::Status IndexPut(at::Tensor& self, absl::Span<const IndexEntry> entries,
                << "), index_start_dim: " << index_start_dim
                << ", index_end_dim: " << index_end_dim;
 
+  const bool has_zero_indexed_dim = absl::c_any_of(
+      positional_entries, [&permuted_self](const IndexEntry& entry) {
+        return permuted_self.size(entry.indexed_dim) == 0;
+      });
+  const bool has_empty_index_broadcast = absl::c_any_of(
+      index_broadcast_shape, [](const int64_t dim) { return dim == 0; });
+  TT_RET_CHECK(!has_zero_indexed_dim || has_empty_index_broadcast,
+               error::kIndexError)
+      << "index is out of bounds for dimension with size 0";
+
   TT_ASSIGN_OR_RETURN(
       Dimensions values_broadcast_shape,
-      GetValuesBroadcastShape(self, values, index_broadcast_shape,
+      GetValuesBroadcastShape(permuted_self, values, index_broadcast_shape,
                               index_start_dim, index_end_dim));
   ABSL_VLOG(1) << "[IndexPut] values broadcast shape: ("
                << absl::StrJoin(values_broadcast_shape, ", ") << ")";
 
+  if (permuted_self.numel() == 0 || has_empty_index_broadcast) {
+    // Validate `values` as `DispatchOpOut` would, since this path skips
+    // dispatch.
+    TT_RETURN_IF_ERROR(GetBaseBuffer(values).status());
+    return absl::OkStatus();
+  }
+
   std::vector<at::Tensor> all_tensors;
   all_tensors.reserve(positional_entries.size() + 2);
-  all_tensors.push_back(self);
+  all_tensors.push_back(permuted_self);
   for (IndexEntry& entry : positional_entries) {
     all_tensors.push_back(std::move(entry.tensor));
   }
@@ -646,19 +662,19 @@ absl::Status IndexPut(at::Tensor& self, absl::Span<const IndexEntry> entries,
                                  values_op, values_broadcast_shape, accumulate);
       };
 
-  TT_ASSIGN_OR_RETURN(const auto elem_type,
-                      ConvertTo<mlir::ElementType>(self.scalar_type()));
+  TT_ASSIGN_OR_RETURN(const auto elem_type, ConvertTo<mlir::ElementType>(
+                                                permuted_self.scalar_type()));
   return DispatchOpOut<kDynamicSize>(
-      std::move(index_op_builder), all_tensors, out,
+      std::move(index_op_builder), all_tensors, permuted_self,
       {.out_dtype = elem_type,
-       .out_dims = at::IntArrayRef(self.sizes()),
+       .out_dims = at::IntArrayRef(permuted_self.sizes()),
        .op_param_cache_keys = std::move(param_keys)});
 }
 
 absl::Status IndexPutHelper(
-    at::Tensor& self,
+    const at::Tensor& self,
     const c10::List<std::optional<at::Tensor>>& indices_list_opt,
-    const at::Tensor& values, const bool accumulate, at::Tensor& out) {
+    const at::Tensor& values, const bool accumulate) {
   ABSL_VLOG(1) << "[IndexPut] self: " << self.sizes();
   ABSL_VLOG(1) << "[IndexPut] values: " << values.sizes();
   ABSL_VLOG(1) << "[IndexPut] indices_list_opt: " << indices_list_opt.size();
@@ -688,9 +704,9 @@ absl::Status IndexPutHelper(
     //
     // self[mask] = broadcastable_value
     //
-    return IndexPutWithBooleanMask(self, entries[0], values, accumulate, out);
+    return IndexPutWithBooleanMask(self, entries[0], values, accumulate);
   }
-  return IndexPut(self, entries, values, accumulate, out);
+  return IndexPut(self, entries, values, accumulate);
 }
 
 }  // namespace
@@ -704,8 +720,7 @@ at::Tensor& TpuAtenIndexPutImpl_(
        IgnoreInCacheKey(accumulate, "Delegates to IndexPutHelper()"),
        IgnoreInCacheKey(unsafe, "Unused")),
       {
-        TT_THROW_IF_ERROR(
-            IndexPutHelper(self, indices, values, accumulate, self));
+        TT_THROW_IF_ERROR(IndexPutHelper(self, indices, values, accumulate));
         return self;
       });
 }

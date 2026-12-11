@@ -75,10 +75,18 @@ def _sym_reduce(op: Any, *args):
 
 
 def _sym_max(*args):
+  # Concrete ints are passed during runtime shape evaluation
+  # (`OutputSymShape.get_output_runtime_shape`).
+  if not any(isinstance(arg, torch.fx.Proxy) for arg in args):
+    return max(args)
   return _sym_reduce(torch.ops.aten.maximum.default, *args)
 
 
 def _sym_min(*args):
+  # Concrete ints are passed during runtime shape evaluation
+  # (`OutputSymShape.get_output_runtime_shape`).
+  if not any(isinstance(arg, torch.fx.Proxy) for arg in args):
+    return min(args)
   return _sym_reduce(torch.ops.aten.minimum.default, *args)
 
 

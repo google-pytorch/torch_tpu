@@ -24,11 +24,9 @@
 #include "absl/functional/bind_front.h"
 #include "absl/status/statusor.h"
 #include "csrc/common/aten_utils.h"
-#include "csrc/common/dimension_types.h"
 #include "csrc/common/dtype.h"
 #include "csrc/common/error_utils.h"
 #include "csrc/common/to_string.h"
-#include "csrc/common/utils.h"
 #include "csrc/ops/macros/kernel.h"
 #include "csrc/ops/op_builder_utils.h"
 #include "csrc/ops/op_names.h"
@@ -49,6 +47,7 @@
 #include "stablehlo/integrations/cpp/builder/AttrTypeBuilderUtil.h"
 #include "stablehlo/integrations/cpp/builder/MlirBuilder.h"
 #include "stablehlo/integrations/cpp/builder/StablehloBuilder.h"
+#include "stablehlo/transforms/StablehloBroadcastLowering.h"
 
 namespace torch_tpu {
 namespace {
@@ -124,8 +123,8 @@ absl::StatusOr<mlir::MlirOp> BuildLogcumsumexpShlo(
   const mlir::Type compute_element_type = compute_input_type.getElementType();
 
   // chlo.ScanOp carries are rank-reduced (the scan dimension is erased).
-  Dimensions carry_shape = CopyIntVector(compute_input_type.getShape());
-  carry_shape.erase(carry_shape.begin() + normalized_dim);
+  mlir::stablehlo::Dimensions carry_dims = GetDimensions(input);
+  carry_dims.erase(carry_dims.begin() + normalized_dim);
 
   // The identity of logaddexp is -inf.
   const llvm::APFloat neg_inf = llvm::APFloat::getInf(
@@ -133,12 +132,12 @@ absl::StatusOr<mlir::MlirOp> BuildLogcumsumexpShlo(
       /*Negative=*/true);
   const mlir::Attribute neg_inf_attr =
       mlir::FloatAttr::get(compute_element_type, neg_inf);
-  const mlir::MlirOp neg_inf_scalar = mlir::stablehlo::Constant(
+  mlir::MlirOp neg_inf_scalar = mlir::stablehlo::Constant(
       builder,
       mlir::DenseElementsAttr::get(
           mlir::RankedTensorType::get({}, compute_element_type), neg_inf_attr));
-  TT_ASSIGN_OR_RETURN(const mlir::MlirOp carry_init,
-                      BroadcastIfNeeded(neg_inf_scalar, carry_shape));
+  TT_ASSIGN_OR_RETURN(mlir::MlirOp carry_init,
+                      BroadcastIfNeeded(neg_inf_scalar, carry_dims));
 
   // Associative scan -> chlo.ScanOp (native scan emitter). Results are
   // [carries..., outputs...]; the prefix-scan output is the single output. The
@@ -179,15 +178,8 @@ at::Tensor AtenLogcumsumexp(const at::Tensor& self, const int64_t dim) {
 at::Tensor& AtenLogcumsumexpOut(const at::Tensor& self, const int64_t dim,
                                 at::Tensor& out) {
   TT_KERNEL(OpName::kLogcumsumexpOut, param_keys, (self, dim, out), {
-    // The out variant is unreachable in eager mode: functionalization rewrites
-    // _logcumsumexp.out into the functional _logcumsumexp plus a copy, so the
-    // identical check in AtenLogcumsumexp fires first. Kept as a defensive
-    // check for non-functionalized paths.
     if (self.dim() > 0 && self.numel() > 0) {
-      TT_CHECK_THROW(  // ERROR_COV_INFEASIBLE=functionalization rewrites .out
-                       // to the functional _logcumsumexp, whose identical check
-                       // fires first
-          self.is_floating_point(), error::kInvalidArgument)
+      TT_CHECK_THROW(self.is_floating_point(), error::kInvalidArgument)
           << "expected the input dtype to be floating point, got "
           << ToString(self.scalar_type());
     }

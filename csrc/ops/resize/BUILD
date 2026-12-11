@@ -34,6 +34,7 @@ torch_tpu_cc_library(
         "//csrc/common:error_utils",
         "//csrc/common:utils",
         "//csrc/eager:device_buffer",
+        "//csrc/eager:graph_capture_storage",
         "//csrc/eager:tensor_to_buffer",
         "//csrc/ops:op_names",
         "//csrc/ops/as_strided:as_strided_aten_kernels",

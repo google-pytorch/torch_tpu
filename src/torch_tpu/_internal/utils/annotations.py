@@ -367,8 +367,10 @@ def _annotate_target(
 
   # 1. Handle Class
   if isinstance(target, type):
-    # Attach warning wrapper to the `__init__` method
-    if stage.warning_category is not None:
+    # Attach warning wrapper to the `__init__` method. Enum classes are skipped:
+    # their members are created with the class, so the wrapper would never warn,
+    # and TorchDynamo cannot trace it when constructing members (`Enum(value)`).
+    if stage.warning_category is not None and not issubclass(target, enum.Enum):
       target.__init__ = _create_warning_wrapper(
           target.__init__, target, stage, reason, version, strict
       )

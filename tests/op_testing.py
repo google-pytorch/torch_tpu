@@ -24,9 +24,11 @@ import copy
 import dataclasses
 import enum
 import functools
+import gc
 import gzip
 import importlib
 import itertools
+import json
 import logging  # PYTHON_LOGGING_OK=Setting module log level for compile testing
 import os
 import plistlib
@@ -45,6 +47,7 @@ from etils import epath
 import safetensors.torch as st
 import sympy
 import torch
+from torch._inductor import utils as inductor_utils
 from torch._subclasses import fake_tensor
 from torch.fx.experimental import symbolic_shapes
 from torch.testing._internal import autograd_function_db
@@ -95,6 +98,8 @@ _DEFAULT_GPU_GOLDEN_ARCH: Final[str] = GPU_SM100
 _GPU_GOLDEN_ARCH_ATTR: Final[str] = "gpu_golden_arch"
 # Test method attribute set by @unimplemented_on_tpu.
 _UNIMPLEMENTED_ON_TPU_ATTR: Final[str] = "unimplemented_on_tpu"
+# Test method attribute set by @min_torch_version.
+_MIN_TORCH_VERSION_ATTR: Final[str] = "min_torch_version"
 
 _GPU_GOLDEN_HOPPER_SUFFIX: Final[str] = "_hopper"
 
@@ -173,6 +178,15 @@ _USE_COMPILED: Final[flags.FlagHolder[bool]] = flags.DEFINE_bool(
     "Use compiled torch_tpu backend.",
 )
 
+_GOLDEN_PARTITION: Final[flags.FlagHolder[str]] = flags.DEFINE_string(
+    "golden_partition",
+    "",
+    "Optional '<index>/<total>' partition selector (0-based index) used in"
+    " --test_mode=gen_gpu_golden to split golden generation across multiple"
+    " Blaze test targets (bypassing Blaze's 50-shard-per-target ceiling)."
+    " Ignored when a test filter (TESTBRIDGE_TEST_ONLY) is set.",
+)
+
 _IGNORE_ACCURACY_OVERRIDES: Final[flags.FlagHolder[bool]] = flags.DEFINE_bool(
     "ignore_accuracy_overrides",
     False,
@@ -202,6 +216,22 @@ _CHECK_SYMBOLIC_SHAPES: Final[flags.FlagHolder[bool]] = flags.DEFINE_bool(
     " fails if TorchTPU specializes (pins to a constant) or throws on a"
     " symbolic dim that CPU keeps symbolic. Such specializations make"
     " torch.compile recompile for every new input shape.",
+)
+
+_DUMP_DYNAMISM_COVERAGE: Final[flags.FlagHolder[bool]] = flags.DEFINE_bool(
+    "dump_dynamism_coverage",
+    False,
+    "If set with --check_dynamism, writes the bounded dynamism coverage of each"
+    " do_test_op() call to dynamism_coverage<shard>.jsonl in the undeclared"
+    " outputs directory.",
+)
+
+_DUMP_OP_COVERAGE: Final[flags.FlagHolder[bool]] = flags.DEFINE_bool(
+    "dump_op_coverage",
+    False,
+    "If set in torch_tpu_vs_gpu mode, writes the per-op support coverage of"
+    " each do_test_op() call to op_coverage<shard>.jsonl in the undeclared"
+    " outputs directory.",
 )
 
 _OPT_LEVEL: Final[flags.FlagHolder[str]] = flags.DEFINE_string(
@@ -370,14 +400,9 @@ _OUT_DTYPE_CAST_KNOWN_FAILURES: Final[set[str]] = {
     "baddbmm.dtype",
     "bitwise_not",
     "bmm.dtype",
-    "index_reduce",
-    "lerp",
     "mm.dtype",
     "sparse_coo_mul",
     "sparse_coo_neg",
-    # TODO: Remove "std" once find_cast_pairs avoids real->complex pairs.
-    "std",
-    "var",
     # go/keep-sorted end
 }
 
@@ -1412,8 +1437,8 @@ def _sample_inputs_scaled_grouped_mm_v2(
   # 1. 2D x 3D (ragged M) with RowWise scaling (recipe=1, swizzle=0)
   yield core.SampleInput(
       make_mat_row_major((48, 32)),
-      make_mat_col_major((2, 32, 64)),
       args=(
+          make_mat_col_major((2, 32, 64)),
           [make_scale((48,))],
           [1],
           [0],
@@ -1430,8 +1455,8 @@ def _sample_inputs_scaled_grouped_mm_v2(
   # 2. 2D x 3D (ragged M) with zero-sized group and default out_dtype (None)
   yield core.SampleInput(
       make_mat_row_major((48, 32)),
-      make_mat_col_major((3, 32, 64)),
       args=(
+          make_mat_col_major((3, 32, 64)),
           [make_scale((48,))],
           [1],
           [0],
@@ -1448,8 +1473,8 @@ def _sample_inputs_scaled_grouped_mm_v2(
   # 3. 3D x 3D (batched, offs=None) with RowWise scaling
   yield core.SampleInput(
       make_mat_row_major((2, 32, 32)),
-      make_mat_col_major((2, 32, 64)),
       args=(
+          make_mat_col_major((2, 32, 64)),
           [make_scale((2, 32))],
           [1],
           [0],
@@ -1466,8 +1491,8 @@ def _sample_inputs_scaled_grouped_mm_v2(
   # 4. 2D x 2D (ragged K) with RowWise scaling
   yield core.SampleInput(
       make_mat_row_major((32, 48)),
-      make_mat_col_major((48, 64)),
       args=(
+          make_mat_col_major((48, 64)),
           [make_scale((2, 32))],
           [1],
           [0],
@@ -1484,8 +1509,8 @@ def _sample_inputs_scaled_grouped_mm_v2(
   # 5. 3D x 2D (ragged N) with RowWise scaling
   yield core.SampleInput(
       make_mat_row_major((2, 32, 32)),
-      make_mat_col_major((32, 48)),
       args=(
+          make_mat_col_major((32, 48)),
           [make_scale((2, 32))],
           [1],
           [0],
@@ -4092,7 +4117,9 @@ _ADDITIONAL_TORCH_TPU_OPS: Final[Sequence[OpInfo]] = [
         # Input matrices for _scaled_grouped_mm_v2 are quantized FP8 tensors.
         dtypes=common_methods_invocations.float8_types(),
         sample_inputs_func=_sample_inputs_scaled_grouped_mm_v2,
-        supports_out=True,
+        supports_out=test_utils.has_torch_attr(
+            "ops.aten._scaled_grouped_mm_v2.out"
+        ),
         # Quantized primitive without autograd formula.
         supports_autograd=False,
     ),
@@ -4536,6 +4563,192 @@ _ADDITIONAL_TORCH_TPU_OPS: Final[Sequence[OpInfo]] = [
         supports_autograd=False,
     ),
 ]
+
+
+def _make_zero_norm_tensor(
+    values: Sequence[Any],
+    *,
+    device: torch.device | str,
+    dtype: torch.dtype,
+    requires_grad: bool,
+) -> torch.Tensor:
+  """Builds a floating-point sample tensor preserving float64 precision."""
+  src_dtype = torch.float64 if dtype == torch.float64 else torch.float32
+  return (
+      torch.tensor(values, dtype=src_dtype, device=device)
+      .to(dtype)
+      .requires_grad_(requires_grad)
+  )
+
+
+def _sample_inputs_cdist_zero_norm(
+    op_info: OpInfo,
+    device: torch.device | str,
+    dtype: torch.dtype,
+    requires_grad: bool = False,
+    **kwargs: Any,
+) -> Iterator[SampleInput]:
+  """Yields p=0.0 sample inputs for torch.cdist, including NaN and Inf cases."""
+  del op_info, kwargs
+  if not dtype.is_floating_point:
+    make_arg = functools.partial(
+        common_utils.make_tensor,
+        device=device,
+        dtype=dtype,
+        requires_grad=requires_grad,
+    )
+    yield SampleInput(make_arg((2, 3)), args=(make_arg((2, 3)), 0.0))
+    return
+
+  make_fp = functools.partial(
+      _make_zero_norm_tensor,
+      device=device,
+      dtype=dtype,
+      requires_grad=requires_grad,
+  )
+  nan = float("nan")
+  inf = float("inf")
+
+  # 1. NaN in x1, NaN in x2, exact matches, and signed-zero differences.
+  yield SampleInput(
+      make_fp([[nan, 1.0, 2.0], [0.0, 1.0, -0.0], [3.0, 4.0, 5.0]]),
+      args=(make_fp([[0.0, 1.0, 2.0], [0.0, 5.0, 0.0], [3.0, nan, 5.0]]), 0.0),
+      name="nan_and_signed_zero",
+  )
+
+  # 2. Same-sign infinities (inf - inf -> NaN) vs finite/opposite infinities.
+  yield SampleInput(
+      make_fp([[inf, 1.0, -inf], [0.0, inf, 2.0]]),
+      args=(make_fp([[inf, 1.0, 0.0], [-inf, 3.0, 2.0]]), 0.0),
+      name="inf_differences",
+  )
+
+  # 3. 4D broadcast batch dimensions with NaN and explicit compute_mode.
+  yield SampleInput(
+      make_fp([
+          [[[nan, 1.0, 2.0], [0.0, 1.0, 2.0]]],
+          [[[1.0, 2.0, 3.0], [1.0, 0.0, 3.0]]],
+      ]),
+      args=(
+          make_fp([[
+              [[0.0, 1.0, 2.0], [1.0, 2.0, 3.0]],
+              [[1.0, nan, 3.0], [1.0, 2.0, 3.0]],
+          ]]),
+          0.0,
+          "donot_use_mm_for_euclid_dist",
+      ),
+      name="batched_broadcast_nan",
+  )
+
+  # 4–5. Empty-tensor edge cases (omitted in compiled mode, where
+  # `_compiled_supports_op_input` skips the test method on 0-element inputs).
+  if not is_compiled_mode():
+    yield SampleInput(
+        torch.empty(
+            (2, 0), device=device, dtype=dtype, requires_grad=requires_grad
+        ),
+        args=(
+            torch.empty(
+                (3, 0), device=device, dtype=dtype, requires_grad=requires_grad
+            ),
+            0.0,
+        ),
+        name="zero_columns",
+    )
+    yield SampleInput(
+        torch.empty(
+            (0, 3), device=device, dtype=dtype, requires_grad=requires_grad
+        ),
+        args=(make_fp([[nan, 1.0, 2.0], [0.0, 1.0, 2.0]]), 0.0),
+        name="empty_rows_with_nan",
+    )
+
+
+def _sample_inputs_pdist_zero_norm(
+    op_info: OpInfo,
+    device: torch.device | str,
+    dtype: torch.dtype,
+    requires_grad: bool = False,
+    **kwargs: Any,
+) -> Iterator[SampleInput]:
+  """Yields p=0.0 sample inputs for torch.nn.functional.pdist."""
+  del op_info, kwargs
+  if not dtype.is_floating_point:
+    yield SampleInput(
+        common_utils.make_tensor(
+            (3, 3), device=device, dtype=dtype, requires_grad=requires_grad
+        ),
+        kwargs={"p": 0.0},
+    )
+    return
+
+  make_fp = functools.partial(
+      _make_zero_norm_tensor,
+      device=device,
+      dtype=dtype,
+      requires_grad=requires_grad,
+  )
+  nan = float("nan")
+  inf = float("inf")
+
+  # 1. NaN row, non-zero differences, and signed-zero exact match.
+  yield SampleInput(
+      make_fp([
+          [nan, 1.0, 2.0],
+          [0.0, 1.0, -0.0],
+          [0.0, 5.0, 0.0],
+          [0.0, 1.0, 0.0],
+      ]),
+      kwargs={"p": 0.0},
+      name="nan_and_signed_zero",
+  )
+
+  # 2. Same-sign infinities (inf - inf -> NaN) vs opposite-sign infinities.
+  yield SampleInput(
+      make_fp([[inf, 1.0, 2.0], [inf, 1.0, 5.0], [-inf, 1.0, 2.0]]),
+      kwargs={"p": 0.0},
+      name="inf_differences",
+  )
+
+  # 3. Single row (0 pairs) containing NaN.
+  yield SampleInput(
+      make_fp([[nan, 1.0, 2.0]]),
+      kwargs={"p": 0.0},
+      name="single_row_with_nan",
+  )
+
+  # 4. Zero-length feature dimension (m == 0; omitted in compiled mode, where
+  # `_compiled_supports_op_input` skips the test method on 0-element inputs).
+  if not is_compiled_mode():
+    yield SampleInput(
+        torch.empty(
+            (3, 0), device=device, dtype=dtype, requires_grad=requires_grad
+        ),
+        kwargs={"p": 0.0},
+        name="zero_columns",
+    )
+
+
+# Variant OpInfos for upstream PyTorch ops, appended after upstream op_db so
+# `_get_op(name)` with `variant_test_name=None` still resolves the base OpInfo.
+_ADDITIONAL_TORCH_TPU_OP_VARIANTS: tuple[OpInfo, ...] = (
+    OpInfo(
+        "cdist",
+        variant_test_name="zero_norm",
+        op=torch.cdist,
+        dtypes=common_dtype.floating_types(),
+        supports_out=False,
+        sample_inputs_func=_sample_inputs_cdist_zero_norm,
+    ),
+    OpInfo(
+        "nn.functional.pdist",
+        variant_test_name="zero_norm",
+        op=torch.nn.functional.pdist,
+        dtypes=common_dtype.floating_types(),
+        supports_out=False,
+        sample_inputs_func=_sample_inputs_pdist_zero_norm,
+    ),
+)
 for _op_info in _ADDITIONAL_TORCH_TPU_OPS:
   if _op_info.name in (
       "_thnn_fused_lstm_cell",
@@ -4785,6 +4998,7 @@ _KNOWN_OPS: Final[Sequence[OpInfo]] = (
     + fft.op_db
     + hop_db.hop_db
     + linalg.op_db
+    + list(_ADDITIONAL_TORCH_TPU_OP_VARIANTS)
 )
 
 
@@ -5004,6 +5218,178 @@ def _save_perf_data() -> None:
   output_file = output_dir / f"perf_data{test_shard:02d}.txt"
   output_file.write_text("\n".join(str(r) for r in _PERF_RESULTS))
   print(f"Saved perf data to {output_file}", flush=True)
+
+
+@dataclasses.dataclass
+class DynamismCoverage:
+  """Bounded dynamism coverage of a single `do_test_op()` call.
+
+  Attributes:
+    test_name: Name of the test method that called `do_test_op()`.
+    op_name: Name of the tested op.
+    mode: Value of the active `DynamismMode`.
+    subtests_run: Number of dynamism subtests run across variants and dtypes.
+    plans: Labels of the marking plans that ran.
+    skips: Number of skips per `dynamism_test_utils.SkipCategory` value.
+  """
+
+  test_name: str
+  op_name: str
+  mode: str
+  subtests_run: int = 0
+  plans: set[str] = dataclasses.field(default_factory=set)
+  skips: collections.Counter[str] = dataclasses.field(
+      default_factory=collections.Counter
+  )
+
+  def to_json(self) -> dict[str, Any]:
+    """Returns a JSON-serializable representation of the coverage."""
+    return {
+        "test_name": self.test_name,
+        "op_name": self.op_name,
+        "mode": self.mode,
+        "subtests_run": self.subtests_run,
+        "plans": sorted(self.plans),
+        "skips": dict(sorted(self.skips.items())),
+    }
+
+
+_DYNAMISM_COVERAGE: MutableSequence[DynamismCoverage] = []
+
+
+@dataclasses.dataclass
+class DtypeCoverage:
+  """Per-dtype execution counters of a single `do_test_op()` call.
+
+  Attributes:
+    excluded: Whether the dtype was excluded by `exclude_dtypes`.
+    excluded_inplace: Whether the dtype was excluded by
+      `exclude_inplace_dtypes`.
+    passed: Number of non-exception subtests that passed on TPU.
+    failure_parity: Number of subtests where both golden and TPU raised.
+    failed: Number of subtests that failed on TPU.
+    skipped: Number of subtests skipped for this dtype.
+    golden_failed: Number of samples skipped due to golden failures when
+      `check_op_failures=False`.
+  """
+
+  excluded: bool = False
+  excluded_inplace: bool = False
+  passed: int = 0
+  failure_parity: int = 0
+  failed: int = 0
+  skipped: int = 0
+  golden_failed: int = 0
+
+  def to_json(self) -> dict[str, Any]:
+    """Returns a JSON-serializable representation of the dtype coverage."""
+    return {
+        "excluded": self.excluded,
+        "excluded_inplace": self.excluded_inplace,
+        "passed": self.passed,
+        "failure_parity": self.failure_parity,
+        "failed": self.failed,
+        "skipped": self.skipped,
+        "golden_failed": self.golden_failed,
+    }
+
+
+@dataclasses.dataclass
+class OpCoverage:
+  """Support coverage of a single `do_test_op()` call.
+
+  Attributes:
+    test_name: Name of the test method that called `do_test_op()`.
+    op_name: Op key (`op.name` or `op.name.variant_test_name`).
+    aten_name: ATen operator name from `OpInfo.aten_name`.
+    mode: Execution mode string (e.g. `"eager"`, `"compiled"`,
+      `"dynamic_eager"`).
+    check_out_variant: Whether `out=` variant checks were enabled.
+    check_grad: Whether gradient checks were enabled.
+    supports_out: Whether the `OpInfo` supports `out=`.
+    supports_inplace: Whether the `OpInfo` has an inplace variant.
+    subtests_passed: Total passing non-exception subtests across variants.
+    subtests_failure_parity: Total subtests passing via failure parity.
+    subtests_failed: Total failed subtests across variants.
+    subtests_skipped: Total skipped subtests across variants.
+    op_skip_reason: Op-level skip reason, if `do_test_op()` skipped.
+    op_error: Op-level error string, if `do_test_op()` failed outside a subtest.
+    skip_categories: Counts per skip category encountered.
+    plans: Labels of dynamism marking plans that ran.
+    dtypes: Per-dtype execution counters keyed by dtype name.
+  """
+
+  test_name: str
+  op_name: str
+  aten_name: str
+  mode: str
+  check_out_variant: bool = True
+  check_grad: bool = True
+  supports_out: bool = False
+  supports_inplace: bool = False
+  subtests_passed: int = 0
+  subtests_failure_parity: int = 0
+  subtests_failed: int = 0
+  subtests_skipped: int = 0
+  op_skip_reason: str = ""
+  op_error: str = ""
+  skip_categories: collections.Counter[str] = dataclasses.field(
+      default_factory=collections.Counter
+  )
+  plans: set[str] = dataclasses.field(default_factory=set)
+  dtypes: dict[str, DtypeCoverage] = dataclasses.field(default_factory=dict)
+
+  def to_json(self) -> dict[str, Any]:
+    """Returns a JSON-serializable representation of the op coverage."""
+    return {
+        "test_name": self.test_name,
+        "op_name": self.op_name,
+        "aten_name": self.aten_name,
+        "mode": self.mode,
+        "check_out_variant": self.check_out_variant,
+        "check_grad": self.check_grad,
+        "supports_out": self.supports_out,
+        "supports_inplace": self.supports_inplace,
+        "subtests_passed": self.subtests_passed,
+        "subtests_failure_parity": self.subtests_failure_parity,
+        "subtests_failed": self.subtests_failed,
+        "subtests_skipped": self.subtests_skipped,
+        "op_skip_reason": self.op_skip_reason,
+        "op_error": self.op_error,
+        "skip_categories": dict(sorted(self.skip_categories.items())),
+        "plans": sorted(self.plans),
+        "dtypes": {k: v.to_json() for k, v in sorted(self.dtypes.items())},
+    }
+
+
+_OP_COVERAGE: MutableSequence[OpCoverage] = []
+
+
+def _save_jsonl_coverage(
+    prefix: str, records: Sequence[Any], label: str
+) -> None:
+  """Writes coverage `records` as JSONL in the undeclared outputs directory."""
+  output_dir = epath.Path(os.environ.get("TEST_UNDECLARED_OUTPUTS_DIR", "/tmp"))
+  output_file = output_dir / f"{prefix}{_get_test_shard():02d}.jsonl"
+  output_file.write_text(
+      "".join(
+          json.dumps(record.to_json(), sort_keys=True) + "\n"
+          for record in records
+      )
+  )
+  print(f"Saved {label} to {output_file}", flush=True)
+
+
+def _save_dynamism_coverage() -> None:
+  """Saves dynamism coverage to `dynamism_coverage<shard>.jsonl`."""
+  _save_jsonl_coverage(
+      "dynamism_coverage", _DYNAMISM_COVERAGE, "dynamism coverage"
+  )
+
+
+def _save_op_coverage() -> None:
+  """Saves op support coverage to `op_coverage<shard>.jsonl`."""
+  _save_jsonl_coverage("op_coverage", _OP_COVERAGE, "op coverage")
 
 
 def _print_perf_debug_guide() -> None:
@@ -5475,7 +5861,60 @@ def _gen_gpu_golden_mode() -> bool:
 
 def _records_unimplemented_ops() -> bool:
   """Returns True when @unimplemented_on_tpu tests should run to record goldens."""
-  return _gen_gpu_golden_mode() and not is_compiled_mode()
+  return _gen_gpu_golden_mode()
+
+
+def _parse_golden_partition(spec: str) -> tuple[int, int]:
+  """Parses a `<index>/<total>` golden partition spec into `(index, total)`."""
+  parts = spec.split("/")
+  if len(parts) != 2:
+    raise ValueError(
+        f"Invalid --golden_partition {spec!r}; expected '<index>/<total>'."
+    )
+  try:
+    index = int(parts[0])
+    total = int(parts[1])
+  except ValueError as e:
+    raise ValueError(
+        f"Invalid --golden_partition {spec!r}; index and total must be ints."
+    ) from e
+  if total < 1 or not (0 <= index < total):
+    raise ValueError(
+        f"Invalid --golden_partition {spec!r}; expected 0 <= index < total"
+        " with total >= 1."
+    )
+  return index, total
+
+
+@functools.lru_cache(maxsize=None)
+def _sorted_test_case_names(
+    test_case_cls: type[unittest.TestCase],  # UNITTEST_OK=type annotation
+) -> tuple[str, ...]:
+  """Returns lexicographically sorted test method names matching absltest."""
+  return tuple(unittest.TestLoader().getTestCaseNames(test_case_cls))
+
+
+def _in_golden_partition(
+    test_case_cls: type[unittest.TestCase],  # UNITTEST_OK=type annotation
+    method_name: str,
+    total_shards: int,
+    spec: str,
+) -> bool:
+  """Returns whether `method_name` belongs to the active `--golden_partition`.
+
+  absltest shards sorted method names round-robin via `idx % total_shards`.
+  Partitioning on `(idx // total_shards) % total_partitions` is orthogonal to
+  `idx % total_shards` for all `(total_shards, total_partitions)` pairs, so even
+  when `gcd(total_shards, total_partitions) > 1` (e.g. 50 shards x 4
+  partitions = 200 buckets), every bucket holds a nearly equal, disjoint subset.
+  """
+  part_idx, total_parts = _parse_golden_partition(spec)
+  names = _sorted_test_case_names(test_case_cls)
+  try:
+    idx = names.index(method_name)
+  except ValueError:
+    return True
+  return (idx // max(total_shards, 1)) % total_parts == part_idx
 
 
 def golden_target_gpu_arch() -> str:
@@ -5554,9 +5993,12 @@ def unimplemented_on_tpu(
   Tags the test method in-place without wrapping it so test-inspection tools
   (e.g. `DynamismDenyListsTest`) can check `_UNIMPLEMENTED_ON_TPU_ATTR` on the
   method directly. Skipping is enforced in `OpInfoTestBase.setUp()` before
-  `super().setUp()`: tagged tests run only during eager and backward GPU golden
-  generation (`GEN_GPU_GOLDEN` without `--use_compiled`), and are skipped in all
-  other modes including compiled golden generation and `DUMP_DTYPE_EXCLUSIONS`.
+  `super().setUp()`: tagged tests run during GPU golden generation
+  (`GEN_GPU_GOLDEN` across eager, backward, and compiled modes), and are
+  skipped in all other modes including `DUMP_DTYPE_EXCLUSIONS` and TPU replay.
+  With --dump_op_coverage in TPU replay, the test method runs, but its
+  `do_test_op()` records the op's coverage without running the op and then
+  skips the test.
   """
   if callable(arg):
     return unimplemented_on_tpu()(arg)
@@ -5569,6 +6011,77 @@ def unimplemented_on_tpu(
     return func
 
   return decorator
+
+
+def min_torch_version(
+    version: tuple[int, ...],
+    *,
+    require_attr: str | Sequence[str] | None = None,
+    require_opinfo: str | tuple[str, str | None] | None = None,
+    reason: str | None = None,
+) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
+  """Marks an op test as requiring at least PyTorch `version`.
+
+  Tags the test method in-place without wrapping it so test-inspection suites
+  (`op_testing_test` and `DynamismDenyListsTest`) can inspect the method
+  directly. Skipping is enforced in `OpInfoTestBase.setUp()` before
+  `super().setUp()`, across all modes including `GEN_GPU_GOLDEN` and
+  `DUMP_DTYPE_EXCLUSIONS`.
+
+  Args:
+    version: Non-empty minimum PyTorch version tuple, e.g. `(2, 16)`.
+    require_attr: Optional dotted attribute path (or sequence of paths) under
+      `torch` that must also exist (e.g. `"ops.aten._scaled_addmm.default"`).
+    require_opinfo: Optional OpInfo that must be registered, given either as
+      `"op_name"` or as `(op_name, variant_test_name)`.
+    reason: Optional custom skip message overriding the default reason.
+
+  Returns:
+    A decorator tagging the test method in-place with the version requirement.
+
+  Raises:
+    ValueError: If `version` is empty.
+  """
+  if not version:
+    raise ValueError("min_torch_version version must not be empty.")
+  min_version = tuple(version)
+  opinfo_req = (
+      (require_opinfo, None)
+      if isinstance(require_opinfo, str)
+      else require_opinfo
+  )
+
+  def _check() -> str | None:
+    if skip_reason := test_utils.torch_version_skip_reason(
+        min_version, require_attr=require_attr, reason=reason
+    ):
+      return skip_reason
+    if opinfo_req is not None:
+      op_name, variant = opinfo_req
+      try:
+        _get_op(op_name, variant_test_name=variant)
+      except ValueError:
+        op_desc = f"{op_name}.{variant}" if variant else op_name
+        return reason or (
+            f"Requires OpInfo {op_desc} (absent in PyTorch {torch.__version__})"
+        )
+    return None
+
+  def decorator(func: Callable[..., Any]) -> Callable[..., Any]:
+    setattr(func, _MIN_TORCH_VERSION_ATTR, _check)
+    return func
+
+  return decorator
+
+
+def _check_min_torch_version(method: Any) -> str | None:
+  """Returns a skip reason if `method`'s `@min_torch_version` is unmet.
+
+  Returns `None` when `method` is undecorated or all `@min_torch_version`
+  requirements are met.
+  """
+  check = getattr(method, _MIN_TORCH_VERSION_ATTR, None)
+  return check() if check is not None else None
 
 
 def _dump_dtype_exclusions_mode() -> bool:
@@ -5594,6 +6107,15 @@ def is_compiled_mode() -> bool:
 def is_check_symbolic_shapes_mode() -> bool:
   """Returns true if --check_symbolic_shapes is set."""
   return _CHECK_SYMBOLIC_SHAPES.value
+
+
+def _dumps_op_coverage() -> bool:
+  """Returns true if `do_test_op()` calls record their op support coverage."""
+  return (
+      _DUMP_OP_COVERAGE.value
+      and _torch_tpu_vs_gpu_mode()
+      and not _CHECK_SYMBOLIC_SHAPES.value
+  )
 
 
 @functools.lru_cache(maxsize=None)
@@ -6339,15 +6861,10 @@ def _dummy_grad(device: torch.device) -> torch.Tensor:
 _COMPILED_DENY_LIST: frozenset[str] = frozenset(
     [
         ####
-        # TODO: Materialize was called on a placeholder tensor.
-        #  Dynamo handing our compile backend a graph with data dependent ops.
-        "masked_scatter",
-        ####
         # TODO: failed to validate and reorder inputs.
         # This is mostly the same as the numel == 0 case, but for embedded
         # constants in the graph.
         "arange",
-        "tril_indices",
         ####
         # TODO: Precision mismatch, need to update tolerance.
         "nn.functional.gelu",
@@ -6373,10 +6890,6 @@ _COMPILED_DENY_LIST: frozenset[str] = frozenset(
         "randint.out",
         "randn",
         "uniform",
-        # Zero-element 1D (0,) out tensor passed by _prepare_out fails shape
-        # expansion in Inductor for 4D _masked_softmax inputs.
-        "_masked_softmax.out",
-        "_masked_softmax_backward.out",
     ]
     + (
         # Before PyTorch 2.15, Dynamo does not treat a torch.return_types
@@ -6384,7 +6897,24 @@ _COMPILED_DENY_LIST: frozenset[str] = frozenset(
         # it misses the graph break for resizing the zero-element out tensors.
         # Tracing then fails with "list index out of range" (or leaves the
         # wrong out shape for 0-D inputs).
-        ["cummax.out", "cummin.out", "max.out", "min.out", "topk.out"]
+        [
+            # go/keep-sorted start
+            "aminmax.out",
+            "cummax.out",
+            "cummin.out",
+            "linalg.cholesky_ex.out",
+            "linalg.eigh.out",
+            "linalg.lu.out",
+            "linalg.lu_factor_ex.out",
+            "linalg.qr.out",
+            "linalg.solve_ex.out",
+            "lu_unpack.out",
+            "max.out",
+            "min.out",
+            "sort.out",
+            "topk.out",
+            # go/keep-sorted end
+        ]
         if utils.get_torch_version() < (2, 15, 0)
         else []
     )
@@ -6399,19 +6929,12 @@ _COMPILED_DENY_LIST: frozenset[str] = frozenset(
 )
 
 
-def _compiled_supports_op(
-    op: OpInfo, device_op_input: OpInput, variant: OpVariant
+def _compiled_supports_op_input(
+    device_op_input: OpInput, variant: OpVariant
 ) -> bool:
-  """Returns true if torch.compile supports the given op.
-
-  All ops should be supported in compiled mode, as a user can write all of these
-  patterns. This includes data dependent ops since dynamo should graph break and
-  handle them. In that regard, consider this is a list of bugs to be fixed.
-
-  Note some of these bugs are only in grad mode.
+  """Returns true if torch.compile supports non-empty, non-sparse inputs.
 
   Args:
-    op: The op to check.
     device_op_input: The op input on the device.
     variant: The op variant to check.
   """
@@ -6423,6 +6946,8 @@ def _compiled_supports_op(
     """Returns true if `t` is (or contains) a size zero tensor."""
     if isinstance(t, (list, tuple)):
       return any(has_empty(i) for i in t)
+    if isinstance(t, dict):
+      return any(has_empty(v) for v in t.values())
     return isinstance(t, torch.Tensor) and t.numel() == 0
 
   def has_sparse(t: torch.Tensor | Sequence[Any] | Mapping[Any, Any]) -> bool:
@@ -6433,20 +6958,120 @@ def _compiled_supports_op(
       return any(has_sparse(v) for v in t.values())
     return isinstance(t, torch.Tensor) and t.layout != torch.strided
 
-  if (
+  # For OpVariant.OUT, `_run_op()` attaches a synthetic zero-element `out=`
+  # tensor via `_prepare_zero_element_out_tensors()` to test shape resizing.
+  # Exclude it from `has_empty()` so valid compiled `.out` subtests are not
+  # skipped while sparse `out=` tensors and empty non-`out` kwargs still skip.
+  kwargs_for_empty = (
+      {k: v for k, v in device_op_input.kwargs.items() if k != "out"}
+      if variant == OpVariant.OUT
+      else device_op_input.kwargs
+  )
+  return not (
       has_empty(device_op_input.input_value)
       or has_empty(device_op_input.args)
-      or has_empty(device_op_input.kwargs)
+      or has_empty(kwargs_for_empty)
       or has_sparse(device_op_input.input_value)
       or has_sparse(device_op_input.args)
       or has_sparse(device_op_input.kwargs)
-  ):
-    return False
+  )
 
-  key = op.name
+
+def _compiled_deny_list_key(op: OpInfo, variant: OpVariant) -> str | None:
+  """Returns the `_COMPILED_DENY_LIST` key covering `(op, variant)`, or None.
+
+  Checks `f"{op.name}.out"` first for `OpVariant.OUT` so an explicit `.out`
+  entry is tracked independently from the base entry. Falls back to `op.name`
+  so base entries also cover `OUT` (whose `_prepare_out()` runs `BASE`) and
+  `INPLACE`, while `.out`-only entries never cover `BASE` or `INPLACE`.
+  """
   if variant == OpVariant.OUT:
-    key += ".out"
-  return key not in _COMPILED_DENY_LIST
+    out_key = f"{op.name}.out"
+    if out_key in _COMPILED_DENY_LIST:
+      return out_key
+  if op.name in _COMPILED_DENY_LIST:
+    return op.name
+  return None
+
+
+def _is_compiled_deny_listed(op: OpInfo, variant: OpVariant) -> bool:
+  """Returns True if `variant` of `op` is in `_COMPILED_DENY_LIST`."""
+  return _compiled_deny_list_key(op, variant) is not None
+
+
+_GOLDEN_COMPILER_EXCEPTION_TYPES: Final[frozenset[str]] = frozenset({
+    "BackendCompilerFailed",
+    "InductorError",
+    "InternalTorchDynamoError",
+})
+
+# (op_name -> dtypes) whose PyTorch Inductor CUDA lowering triggers a sticky
+# device-side assertion (`cudaErrorAssert`), permanently poisoning the CUDA
+# context for every subsequent test in the same shard. During compiled golden
+# generation on CUDA, these pairs record a synthetic `InductorError` instead of
+# running the kernel so the shard completes cleanly and replay explicitly skips
+# them via `_is_golden_compiler_failure()`.
+_COMPILED_GOLDEN_DEVICE_ASSERT_SKIP_DTYPES: Final[
+    Mapping[str, frozenset[torch.dtype]]
+] = {
+    # Inductor lowers `max_pool2d_with_indices` via
+    # `_low_memory_max_pool_with_offsets`, filling padded window slots with
+    # `False` for `torch.bool`. When every in-bounds pixel in a padded window is
+    # `False`, argmax selects the out-of-bounds padded slot (negative flattened
+    # index), tripping `ScatterGatherKernel.cu`'s index-bounds assert inside
+    # `aten.scatter_add`. Eager CUDA rejects `bool` with `NotImplementedError`.
+    "max_pool2d_with_indices_backward": frozenset({torch.bool}),
+}
+
+
+def _is_wrapped_semantic_error(exc: Exception) -> bool:
+  """Returns whether `BackendCompilerFailed` wraps a semantic ATen rejection.
+
+  TorchDynamo/AOTAutograd wraps eager and decomposition exceptions inside
+  `BackendCompilerFailed: backend='inductor' raised:\n<ExcType>: <msg>`.
+  Non-sub-byte `NotImplementedError`s (e.g. `bool` subtraction/negation or
+  missing Float8 CUDA kernels) represent real ATen rejections and should be
+  checked for failure parity rather than masked as compiler bugs. Other inner
+  types (`RuntimeError` alias/expand errors, `KeyError`, `TypeError`,
+  `ValueError`) and sub-byte `int4`/`float4_e2m1fn_x2` Inductor gaps remain
+  classified as compiler failures.
+  """
+  if type(exc).__name__ != "BackendCompilerFailed":
+    return False
+  lines = str(exc).splitlines()
+  if len(lines) < 2 or not lines[0].strip().startswith("backend="):
+    return False
+  inner_line = lines[1].strip()
+  if not inner_line.startswith("NotImplementedError:"):
+    return False
+  lower_inner = inner_line.lower()
+  if "int4" in lower_inner or "float4_e2m1fn_x2" in lower_inner:
+    return False
+  return True
+
+
+def _is_golden_compiler_failure(golden_result: Any) -> bool:
+  """Returns whether `golden_result` is a golden-device compiler error."""
+  return (
+      isinstance(golden_result, Exception)
+      and type(golden_result).__name__ in _GOLDEN_COMPILER_EXCEPTION_TYPES
+      and not _is_wrapped_semantic_error(golden_result)
+  )
+
+
+def _free_compiled_caches() -> None:
+  """Clears Dynamo/Inductor in-memory caches between compiled golden calls.
+
+  Inductor retains loaded code artifacts and Triton kernels in memory across
+  `torch.compiler.reset()`. Flushing Inductor's registered caches, forcing GC,
+  and clearing the CUDA caching allocator keeps host RAM and GPU VRAM bounded
+  during large compiled golden generation runs while keeping disk caches intact.
+  """
+  torch.compiler.reset()
+  inductor_utils.clear_caches()
+  gc.collect()
+  if torch.cuda.is_available():
+    torch.cuda.empty_cache()
 
 
 def _target_device(dtype: torch.dtype, device: torch.device) -> torch.device:
@@ -6496,6 +7121,20 @@ def _dynamism_mode(*, use_compiled: bool, compute_grad: bool) -> DynamismMode:
   if use_compiled:
     return DynamismMode.COMPILE_GRAD if compute_grad else DynamismMode.COMPILE
   return DynamismMode.EAGER
+
+
+def _op_coverage_mode(
+    *, use_compiled: bool, compute_grad: bool, check_dynamism: bool
+) -> str:
+  """Returns the coverage mode string for the active test configuration."""
+  if check_dynamism:
+    return (
+        "dynamic_"
+        f"{_dynamism_mode(use_compiled=use_compiled, compute_grad=compute_grad).value}"
+    )
+  if use_compiled:
+    return "compiled_grad" if compute_grad else "compiled"
+  return "grad" if compute_grad else "eager"
 
 
 def _requires_grad_input(input_value: _pytree.PyTree) -> _pytree.PyTree:
@@ -6773,25 +7412,54 @@ def _out_casting_tests(
   # float32 -> int32) from the dtypes to be tested. These will be used
   # below to test out-variant dtype casting and exception parity between
   # TorchTPU and GPU.
-  cast_pairs = find_cast_pairs([
+  filtered_dtypes = [
       d
       for d in dtypes_to_test
       if not _should_skip_dtype(d, exclude_dtypes=exclude_dtypes)
-  ])
-  tests = collections.defaultdict(list)
-  # For the input dtype of the allowed cast pair, run an additional
-  # out-variant test with out_dtype_override set to the target upcast dtype to
-  # verify that TorchTPU correctly supports out-variant promotional upcasting.
-  if cast_pairs.allowed_pair is not None:
-    src, dst = cast_pairs.allowed_pair
-    tests[src].append((dst, check_op_failures))
-  # For the input dtype of the illegal cast pair, run an additional out-variant
-  # test with out_dtype_override set to the target downcast dtype to verify
-  # that TorchTPU raises the same RuntimeError (exception parity) as
-  # PyTorch/GPU.
-  if cast_pairs.illegal_pair is not None:
-    src, dst = cast_pairs.illegal_pair
-    tests[src].append((dst, True))
+  ]
+  candidate_lists: list[list[torch.dtype]] = [filtered_dtypes]
+  if recording:
+    # Also record cast pairs under replay's dtype set (both with and without
+    # `exclude_dtypes`) and the full unexcluded recording dtype set so removing
+    # `exclude_dtypes` entries later never shifts `find_cast_pairs()` onto an
+    # unrecorded `(src, dst)` pair.
+    replay_dtypes = list(_dtypes_to_test_for_op(op, recording=False))
+    replay_filtered = [
+        d
+        for d in replay_dtypes
+        if not _should_skip_dtype(d, exclude_dtypes=exclude_dtypes)
+    ]
+    for extra in (replay_filtered, replay_dtypes, list(dtypes_to_test)):
+      if extra not in candidate_lists:
+        candidate_lists.append(extra)
+
+  tests: dict[torch.dtype, list[tuple[torch.dtype, bool]]] = (
+      collections.defaultdict(list)
+  )
+  seen_pairs: set[tuple[torch.dtype, torch.dtype]] = set()
+  for candidates in candidate_lists:
+    cast_pairs = find_cast_pairs(candidates)
+    # For the input dtype of the allowed cast pair, run an additional
+    # out-variant test with out_dtype_override set to the target upcast dtype
+    # to verify TorchTPU supports out-variant promotional upcasting.
+    if (
+        cast_pairs.allowed_pair is not None
+        and cast_pairs.allowed_pair not in seen_pairs
+    ):
+      seen_pairs.add(cast_pairs.allowed_pair)
+      src, dst = cast_pairs.allowed_pair
+      tests[src].append((dst, check_op_failures))
+    # For the input dtype of the illegal cast pair, run an additional
+    # out-variant test with out_dtype_override set to the target downcast dtype
+    # to verify TorchTPU raises the same RuntimeError (exception parity) as
+    # PyTorch/GPU.
+    if (
+        cast_pairs.illegal_pair is not None
+        and cast_pairs.illegal_pair not in seen_pairs
+    ):
+      seen_pairs.add(cast_pairs.illegal_pair)
+      src, dst = cast_pairs.illegal_pair
+      tests[src].append((dst, True))
   return tests
 
 
@@ -6828,6 +7496,10 @@ class TorchTpuTestBase(seed_test_utils.RepeatableTest, common_utils.TestCase):
     self._do_test_op_called = False
     self._subtests_run = 0
     self._dynamism_subtests_run = 0
+    # Dynamism coverage of the current `do_test_op()` call, if any.
+    self._dynamism_coverage: DynamismCoverage | None = None
+    # Op support coverage of the current `do_test_op()` call, if any.
+    self._op_coverage: OpCoverage | None = None
     tt_testing.reset_eager_state()
     # Show long diffs in assertEqual.
     self.maxDiff = None  # pylint: disable=invalid-name
@@ -7077,14 +7749,41 @@ class OpInfoTestBase(TorchTpuTestBase):
   """
 
   def setUp(self) -> None:
+    if (
+        _gen_gpu_golden_mode()
+        and _GOLDEN_PARTITION.value
+        and not os.environ.get("TESTBRIDGE_TEST_ONLY")
+    ):
+      total_shards = int(os.environ.get("TEST_TOTAL_SHARDS", "1"))
+      if not _in_golden_partition(
+          type(self),
+          self._testMethodName,
+          total_shards,
+          _GOLDEN_PARTITION.value,
+      ):
+        raise unittest.SkipTest(
+            f"Outside golden partition {_GOLDEN_PARTITION.value}."
+        )
     method = getattr(self, self._testMethodName, None)
+    if skip_reason := _check_min_torch_version(method):
+      # Raise unittest.SkipTest directly rather than calling self.skipTest() so
+      # DUMP_DTYPE_EXCLUSIONS mode cannot bypass the skip on older PyTorch.
+      raise unittest.SkipTest(skip_reason)
+    unimplemented_reason = None
     if not _records_unimplemented_ops():
       if reason := getattr(method, _UNIMPLEMENTED_ON_TPU_ATTR, None):
-        # Raise unittest.SkipTest directly rather than calling self.skipTest()
-        # so DUMP_DTYPE_EXCLUSIONS mode cannot bypass the skip and corrupt
-        # op_dtype_exclusions.yaml across shared op_name variants.
-        raise unittest.SkipTest(f"Unimplemented on TPU: {reason}")
+        if not _dumps_op_coverage():
+          # Raise unittest.SkipTest directly rather than calling
+          # self.skipTest() so DUMP_DTYPE_EXCLUSIONS mode cannot bypass the skip
+          # and corrupt op_dtype_exclusions.yaml across shared op_name variants.
+          raise unittest.SkipTest(f"Unimplemented on TPU: {reason}")
+        # With --dump_op_coverage, run the test so that do_test_op() records
+        # the op's coverage without running it, and then skips the test.
+        unimplemented_reason = reason
     super().setUp()
+    # The @unimplemented_on_tpu reason of a test that do_test_op() records
+    # without running, or None.
+    self._unimplemented_on_tpu_reason: str | None = unimplemented_reason
     # Each test records its goldens on one GPU: the one set by
     # @record_gpu_goldens_on, or the default GPU if untagged.
     if _gen_gpu_golden_mode():
@@ -7162,6 +7861,7 @@ class OpInfoTestBase(TorchTpuTestBase):
         max_samples,
         out_dtype_override,
         compute_grad=compute_grad,
+        use_compiled=use_compiled,
         check_op_failures=check_op_failures,
         skip_if=skip_if,
     )
@@ -7175,6 +7875,7 @@ class OpInfoTestBase(TorchTpuTestBase):
       out_dtype_override: torch.dtype | None,
       *,
       compute_grad: bool = False,
+      use_compiled: bool = False,
       check_op_failures: bool = True,
       skip_if: Callable[[OpVariant, OpInput], bool] | None = None,
   ) -> Sequence[tuple[OpInput, OpOutput]]:
@@ -7185,14 +7886,47 @@ class OpInfoTestBase(TorchTpuTestBase):
         dtype,
         out_dtype_override=out_dtype_override,
     )
-    # TODO(b/540887166): Enable this check for compiled mode too when the bug
-    # is fixed.
-    if not samples and not is_compiled_mode():
+    if not samples:
+      out_dtype_msg = (
+          f" (out_dtype_override={out_dtype_override})"
+          if out_dtype_override is not None
+          else ""
+      )
       self.fail(
           "No GPU golden samples found for"
-          f" {_op_name_for_logging(op, variant)}() with dtype {dtype}. Please"
-          " re-generate the GPU golden files to cover the new (op, dtype)."
+          f" {_op_name_for_logging(op, variant)}() with dtype"
+          f" {dtype}{out_dtype_msg}. Please re-generate the GPU golden files"
+          " to cover the new (op, dtype)."
       )
+    if max_samples == 0:
+      return []
+    if not (_CHECK_DYNAMISM.value and not _CHECK_SYMBOLIC_SHAPES.value):
+      unskipped = self._filter_unskipped_golden_pairs(
+          samples,
+          variant=variant,
+          use_compiled=use_compiled,
+          check_op_failures=check_op_failures,
+          skip_if=skip_if,
+      )
+      if not unskipped:
+        return samples[:1]
+      if use_compiled:
+        usable = [
+            pair
+            for pair in unskipped
+            if not _is_golden_compiler_failure(pair[1].output_value)
+        ]
+        compiler_failures = [
+            pair
+            for pair in unskipped
+            if _is_golden_compiler_failure(pair[1].output_value)
+        ]
+        # Place usable samples first so small max_samples budgets (e.g. OSS's
+        # cap of 5) prioritize valid cases while keeping compiler failures as
+        # explicit skipped subTests inside any remaining budget.
+        samples = [*usable, *compiler_failures]
+      else:
+        samples = unskipped
     if max_samples >= 0 and len(samples) > max_samples:
       print(
           f">>> Taking {max_samples} samples from "
@@ -7207,12 +7941,34 @@ class OpInfoTestBase(TorchTpuTestBase):
             samples,
             max_samples=max_samples,
             compute_grad=compute_grad,
+            use_compiled=use_compiled,
             check_op_failures=check_op_failures,
             skip_if=skip_if,
         )
       else:
         samples = samples[:max_samples]
     return samples
+
+  def _filter_unskipped_golden_pairs(
+      self,
+      samples: Sequence[tuple[OpInput, OpOutput]],
+      *,
+      variant: OpVariant,
+      use_compiled: bool,
+      check_op_failures: bool,
+      skip_if: Callable[[OpVariant, OpInput], bool] | None,
+  ) -> list[tuple[OpInput, OpOutput]]:
+    """Returns pairs not skipped by `skip_if` or `check_op_failures`."""
+    return [
+        (inp, out)
+        for inp, out in samples
+        if (skip_if is None or not skip_if(variant, inp))
+        and (
+            check_op_failures
+            or not isinstance(out.output_value, Exception)
+            or (use_compiled and _is_golden_compiler_failure(out.output_value))
+        )
+    ]
 
   def _select_dynamism_samples(
       self,
@@ -7223,6 +7979,7 @@ class OpInfoTestBase(TorchTpuTestBase):
       *,
       max_samples: int,
       compute_grad: bool,
+      use_compiled: bool = False,
       check_op_failures: bool = True,
       skip_if: Callable[[OpVariant, OpInput], bool] | None = None,
   ) -> Sequence[tuple[OpInput, OpOutput]]:
@@ -7238,14 +7995,25 @@ class OpInfoTestBase(TorchTpuTestBase):
       return samples[:max_samples]
 
     # Keep only samples that _test_torch_tpu_vs_golden will not skip upfront.
-    unskipped = [
-        (inp, out)
-        for inp, out in samples
-        if (check_op_failures or not isinstance(out.output_value, Exception))
-        and (skip_if is None or not skip_if(variant, inp))
-    ]
+    unskipped = self._filter_unskipped_golden_pairs(
+        samples,
+        variant=variant,
+        use_compiled=use_compiled,
+        check_op_failures=check_op_failures,
+        skip_if=skip_if,
+    )
     if not unskipped:
       return samples[:1]
+
+    if use_compiled:
+      usable = [
+          (inp, out)
+          for inp, out in unskipped
+          if not _is_golden_compiler_failure(out.output_value)
+      ]
+      if not usable:
+        return unskipped[:1]
+      unskipped = usable
 
     # Skip sample scanning if the dtype itself is unsupported for dynamism.
     if (
@@ -7307,30 +8075,60 @@ class OpInfoTestBase(TorchTpuTestBase):
       # Take at most max_samples from the generated samples.
       golden_samples = random.sample(golden_samples, max_samples)
 
-    pairs = []
-    for golden_sample in golden_samples:
-      # sample_inputs for scaled_dot_product_attention sometimes includes a
-      # non-zero dropout parameter, but we don't guarantee randomness matches
-      # and would need to compare distributions.
-      if op.name == "nn.functional.scaled_dot_product_attention":
-        golden_sample.kwargs.update({"dropout_p": 0.0})
-
-      golden_input = OpInput(golden_sample)
-      golden_result = self._run_op(
-          op=op,
-          variant=variant,
-          dtype=dtype,
-          op_input=golden_input,
-          device=self.golden_device,
-          subtest_name="golden",
-          # When generating golden results, we should trust the op's output
-          # to be correct and not check the device. E.g. even in the
-          # gen_gpu_golden mode, torch.arange(5) should return a tensor on
-          # CPU instead of GPU.
-          check_device=False,
-          **run_op_kwargs,
+    use_compiled = bool(run_op_kwargs.get("use_compiled"))
+    if (
+        use_compiled
+        and self.golden_device is not None
+        and self.golden_device.type == "cuda"
+        and dtype in _COMPILED_GOLDEN_DEVICE_ASSERT_SKIP_DTYPES.get(op.name, ())
+    ):
+      err_msg = (
+          f"Skipped compiled CUDA golden generation for {op.name} ({dtype}): "
+          "upstream PyTorch Inductor lowering triggers a sticky CUDA "
+          "device-side assert."
       )
-      pairs.append((golden_input, OpOutput(golden_result)))
+      print(f">>> {err_msg}", flush=True)
+      return [
+          (
+              OpInput(sample),
+              OpOutput(
+                  _deserialize_exception({
+                      "type": "InductorError",
+                      "message": err_msg,
+                  })
+              ),
+          )
+          for sample in golden_samples
+      ]
+
+    pairs = []
+    try:
+      for golden_sample in golden_samples:
+        # sample_inputs for scaled_dot_product_attention sometimes includes a
+        # non-zero dropout parameter, but we don't guarantee randomness matches
+        # and would need to compare distributions.
+        if op.name == "nn.functional.scaled_dot_product_attention":
+          golden_sample.kwargs.update({"dropout_p": 0.0})
+
+        golden_input = OpInput(golden_sample)
+        golden_result = self._run_op(
+            op=op,
+            variant=variant,
+            dtype=dtype,
+            op_input=golden_input,
+            device=self.golden_device,
+            subtest_name="golden",
+            # When generating golden results, we should trust the op's output
+            # to be correct and not check the device. E.g. even in the
+            # gen_gpu_golden mode, torch.arange(5) should return a tensor on
+            # CPU instead of GPU.
+            check_device=False,
+            **run_op_kwargs,
+        )
+        pairs.append((golden_input, OpOutput(golden_result)))
+    finally:
+      if use_compiled:
+        _free_compiled_caches()
     return pairs
 
   def _run_op(
@@ -7558,6 +8356,15 @@ class OpInfoTestBase(TorchTpuTestBase):
         _target_device(dtype, device),
     )
 
+  def _record_dynamism_skip(
+      self, skip: dynamism_test_utils.DynamismSkip
+  ) -> None:
+    """Counts `skip` in the coverage of the current `do_test_op()`."""
+    if self._dynamism_coverage is not None:
+      self._dynamism_coverage.skips[skip.category.value] += 1
+    if self._op_coverage is not None:
+      self._op_coverage.skip_categories[skip.category.value] += 1
+
   def _mark_dynamic(
       self,
       op: OpInfo,
@@ -7590,7 +8397,8 @@ class OpInfoTestBase(TorchTpuTestBase):
         kwargs=device_op_input.kwargs,
     )
     if skip is not None:
-      self.skipTest(skip)
+      self._record_dynamism_skip(skip)
+      self.skipTest(skip.reason)
 
     print(
         ">>>> Reproduce using"
@@ -7617,10 +8425,24 @@ class OpInfoTestBase(TorchTpuTestBase):
   ) -> Callable[..., Any]:
     """Returns `op_func` compiled for `device`, or skips the test."""
     op_name = _op_name_for_logging(op, variant)
-    if not _compiled_supports_op(op, device_op_input, variant):
-      self.skipTest(f"TpuBackend does not support {op_name} currently.")
+    # Skipping during GPU golden generation drops all remaining samples for the
+    # op/dtype; record Inductor errors instead and apply TPU skips at test time.
+    if device.type == "tpu":
+      if not _compiled_supports_op_input(device_op_input, variant):
+        if self._op_coverage is not None:
+          self._op_coverage.skip_categories["empty_or_sparse"] += 1
+        self.skipTest(f"TpuBackend does not support {op_name} currently.")
+      if _is_compiled_deny_listed(op, variant):
+        if self._op_coverage is not None:
+          category = (
+              "compiled_deny_listed_out"
+              if variant == OpVariant.OUT
+              else "compiled_deny_listed"
+          )
+          self._op_coverage.skip_categories[category] += 1
+        self.skipTest(f"TpuBackend does not support {op_name} currently.")
     logging.getLogger(tt_compile.TpuBackend.__module__).setLevel(logging.DEBUG)
-    backend = "tpu" if str(device) == "tpu" else "inductor"
+    backend = "tpu" if device.type == "tpu" else "inductor"
     print(f"Compiling {op_name} for device {device} ...", flush=True)
     if is_dynamic_test:
       # Reset Dynamo state so dimensions marked dynamic in earlier subtests
@@ -7751,7 +8573,7 @@ class OpInfoTestBase(TorchTpuTestBase):
       golden_result: Any,
       torch_tpu_result: Any,
       torch_tpu_printable_input: OpInput,
-      check_value: CheckValueMode | Iterable[CheckValueMode] | None,
+      check_value: CheckValueMode | Iterable[CheckValueMode | None] | None,
       check_dtype: bool,
       skip_output_indices: Sequence[int],
       accuracy_override: Mapping[str, Tolerance],
@@ -7838,7 +8660,7 @@ class OpInfoTestBase(TorchTpuTestBase):
       *,
       golden_input: OpInput,
       golden_result: Any,
-      check_value: CheckValueMode | Iterable[CheckValueMode] | None,
+      check_value: CheckValueMode | Iterable[CheckValueMode | None] | None,
       check_dtype: bool,
       skip_output_indices: Sequence[int],
       compute_grad: bool,
@@ -7943,7 +8765,7 @@ class OpInfoTestBase(TorchTpuTestBase):
           flush=True,
       )
       return
-    # torch.compile doesn't support sparse tensors (see _compiled_supports_op).
+    # torch.compile rejects sparse tensors (see _compiled_supports_op_input).
     if any(
         isinstance(t, torch.Tensor) and t.layout != torch.strided
         for t in _pytree.tree_leaves(
@@ -8023,7 +8845,7 @@ class OpInfoTestBase(TorchTpuTestBase):
       *,
       compute_grad: bool,
       use_compiled: bool,
-      check_value: CheckValueMode | Iterable[CheckValueMode] | None,
+      check_value: CheckValueMode | Iterable[CheckValueMode | None] | None,
       check_dtype: bool,
       check_device: bool,
       check_op_failures: bool,
@@ -8103,8 +8925,66 @@ class OpInfoTestBase(TorchTpuTestBase):
         )
       return
 
+    dtype_cov = (
+        self._op_coverage.dtypes.setdefault(_dtype_str(dtype), DtypeCoverage())
+        if self._op_coverage is not None
+        else None
+    )
+    track_dtype = dtype_cov if out_dtype_override is None else None
+
     for i, [golden_input, golden_output] in enumerate(golden_pairs):
       golden_result = golden_output.output_value
+      if skip_if and skip_if(variant, golden_input):
+        print(
+            f"Skipping test sample for {op_name}() with dtype {dtype} on"
+            " TorchTPU as filtered by the skip_if function.\n"
+            f"{golden_input}",
+            flush=True,
+        )
+        self._record_dynamism_skip(
+            dynamism_test_utils.DynamismSkip(
+                f"{op_name}() sample filtered by skip_if.",
+                dynamism_test_utils.SkipCategory.FILTERED_BY_SKIP_IF,
+            )
+        )
+        if track_dtype is not None:
+          track_dtype.skipped += 1
+        continue
+
+      # Test each run of each sample in a subTest s.t. one sample's failure
+      # doesn't prevent other runs.
+      # Construct a meaningful and unique subtest name.
+      subtest_name = f"{op_name}_{_dtype_str(dtype)}_"
+      subtest_name += golden_input.name if golden_input.name else f"subtest{i}"
+      if out_dtype_override is not None:
+        subtest_name += f"_out_{_dtype_str(out_dtype_override)}"
+
+      if use_compiled and _is_golden_compiler_failure(golden_result):
+        skip_reason = (
+            f"{self.golden_device_name()} failed to compile {op_name}() with"
+            f" dtype {dtype}: {type(golden_result).__name__}: {golden_result}"
+        )
+        print(
+            f"Skipping test sample {subtest_name}: {skip_reason}\n",
+            flush=True,
+        )
+        self._record_dynamism_skip(
+            dynamism_test_utils.DynamismSkip(
+                skip_reason,
+                dynamism_test_utils.SkipCategory.GOLDEN_FAILED,
+            )
+        )
+        if self._op_coverage is not None:
+          self._op_coverage.subtests_skipped += 1
+        if track_dtype is not None:
+          track_dtype.skipped += 1
+        self._subtests_run += 1
+        with self.subTest(subtest_name=subtest_name, run_index=0):
+          _run_and_print_exception(
+              lambda reason=skip_reason: self.skipTest(reason)
+          )
+        continue
+
       golden_thrown = isinstance(golden_result, Exception)
       if golden_thrown and not check_op_failures:
         print(
@@ -8114,22 +8994,15 @@ class OpInfoTestBase(TorchTpuTestBase):
             f"Error: {golden_result}\n",
             flush=True,
         )
-        continue
-
-      if skip_if and skip_if(variant, golden_input):
-        print(
-            f"Skipping test sample for {op_name}() with dtype {dtype} on"
-            " TorchTPU as filtered by the skip_if function.\n"
-            f"{golden_input}",
-            flush=True,
+        self._record_dynamism_skip(
+            dynamism_test_utils.DynamismSkip(
+                f"{op_name}() failed on {self.golden_device_name()}.",
+                dynamism_test_utils.SkipCategory.GOLDEN_FAILED,
+            )
         )
+        if track_dtype is not None:
+          track_dtype.golden_failed += 1
         continue
-
-      # Test each run of each sample in a subTest s.t. one sample's failure
-      # doesn't prevent other runs.
-      # Construct a meaningful and unique subtest name.
-      subtest_name = f"{op_name}_{_dtype_str(dtype)}_"
-      subtest_name += golden_input.name if golden_input.name else f"subtest{i}"
 
       if _perf_mode():
         test = functools.partial(self._run_on_tpu, measure_perf=True)
@@ -8157,13 +9030,18 @@ class OpInfoTestBase(TorchTpuTestBase):
       if dynamism_skip is not None:
         print(
             f"Skipping dynamism test sample {subtest_name} for {op_name}()"
-            f" with dtype {dtype}: {dynamism_skip}",
+            f" with dtype {dtype}: {dynamism_skip.reason}",
             flush=True,
         )
+        self._record_dynamism_skip(dynamism_skip)
+        if self._op_coverage is not None:
+          self._op_coverage.subtests_skipped += 1
+        if track_dtype is not None:
+          track_dtype.skipped += 1
         self._subtests_run += 1
         with self.subTest(subtest_name=subtest_name, run_index=0):
           _run_and_print_exception(
-              lambda reason=dynamism_skip: self.skipTest(reason)
+              lambda reason=dynamism_skip.reason: self.skipTest(reason)
           )
         continue
 
@@ -8173,6 +9051,11 @@ class OpInfoTestBase(TorchTpuTestBase):
             if marking_plan is not None
             else subtest_name
         )
+        if marking_plan is not None:
+          if self._dynamism_coverage is not None:
+            self._dynamism_coverage.plans.add(marking_plan.label)
+          if self._op_coverage is not None:
+            self._op_coverage.plans.add(marking_plan.label)
         for perf_run_idx in range(_NUM_RUNS_PER_SUBTEST.value):
           self._subtests_run += 1
           if marking_plan is not None:
@@ -8180,21 +9063,44 @@ class OpInfoTestBase(TorchTpuTestBase):
           with self.subTest(
               subtest_name=plan_subtest_name, run_index=perf_run_idx
           ):
-            _run_and_print_exception(
-                functools.partial(
-                    test,
-                    plan_subtest_name,
-                    op,
-                    variant,
-                    dtype,
-                    golden_input=golden_input,
-                    check_device=check_device,
-                    compute_grad=compute_grad,
-                    use_compiled=use_compiled,
-                    out_dtype_override=out_dtype_override,
-                    marking_plan=marking_plan,
-                )
-            )
+            try:
+              _run_and_print_exception(
+                  functools.partial(
+                      test,
+                      plan_subtest_name,
+                      op,
+                      variant,
+                      dtype,
+                      golden_input=golden_input,
+                      check_device=check_device,
+                      compute_grad=compute_grad,
+                      use_compiled=use_compiled,
+                      out_dtype_override=out_dtype_override,
+                      marking_plan=marking_plan,
+                  )
+              )
+            except unittest.case.SkipTest:
+              if self._op_coverage is not None:
+                self._op_coverage.subtests_skipped += 1
+              if track_dtype is not None:
+                track_dtype.skipped += 1
+              raise
+            except Exception:
+              if self._op_coverage is not None:
+                self._op_coverage.subtests_failed += 1
+              if track_dtype is not None:
+                track_dtype.failed += 1
+              raise
+            else:
+              if self._op_coverage is not None:
+                if golden_thrown:
+                  self._op_coverage.subtests_failure_parity += 1
+                  if track_dtype is not None:
+                    track_dtype.failure_parity += 1
+                else:
+                  self._op_coverage.subtests_passed += 1
+                  if track_dtype is not None:
+                    track_dtype.passed += 1
 
   def _check_dynamism_sample_supported(
       self,
@@ -8203,7 +9109,7 @@ class OpInfoTestBase(TorchTpuTestBase):
       *,
       variant: OpVariant = OpVariant.BASE,
       compute_grad: bool = False,
-  ) -> tuple[str | None, Any]:
+  ) -> tuple[dynamism_test_utils.DynamismSkip | None, Any]:
     """Checks if `golden_input` is eligible for dynamism before plan generation.
 
     Args:
@@ -8222,9 +9128,10 @@ class OpInfoTestBase(TorchTpuTestBase):
       input_value = _requires_grad_input(_clone_pytree(input_value))
       if not _can_compute_grad(variant, input_value):
         return (
-            (
+            dynamism_test_utils.DynamismSkip(
                 f"Gradients cannot be computed for variant={variant.value} on"
-                " this sample."
+                " this sample.",
+                dynamism_test_utils.SkipCategory.NO_GRAD,
             ),
             input_value,
         )
@@ -8247,7 +9154,10 @@ class OpInfoTestBase(TorchTpuTestBase):
       use_compiled: bool,
       golden_result: Any = None,
       out_dtype_override: torch.dtype | None = None,
-  ) -> tuple[str | None, Sequence[DynamicMarkingPlan | None]]:
+  ) -> tuple[
+      dynamism_test_utils.DynamismSkip | None,
+      Sequence[DynamicMarkingPlan | None],
+  ]:
     """Resolves dynamism skip reason and marking plans for a sample.
 
     Args:
@@ -8280,6 +9190,16 @@ class OpInfoTestBase(TorchTpuTestBase):
     )
     if skip is not None:
       return skip, ()
+    # `_compile()` skips compiled deny-listed ops; skip them here instead so
+    # that no plan or dynamism subtest is counted for them.
+    if use_compiled and _is_compiled_deny_listed(op, variant):
+      return (
+          dynamism_test_utils.DynamismSkip(
+              f"{_op_name_for_logging(op, variant)} is in _COMPILED_DENY_LIST.",
+              dynamism_test_utils.SkipCategory.COMPILED_DENY_LISTED,
+          ),
+          (),
+      )
 
     skip, input_value = self._check_dynamism_sample_supported(
         op,
@@ -8303,18 +9223,32 @@ class OpInfoTestBase(TorchTpuTestBase):
               golden_result, out_dtype_override=out_dtype_override
           ),
       }
-    plans = list(
-        dynamism_test_utils.generate_exhaustive_input_marking_plans(
-            op,
-            input_value,
-            golden_input.args,
-            mode=dynamism_mode,
-            kwargs=plan_kwargs,
-            op_func=_op_func(op, variant, torch.device("tpu")),
-        )
-    )
+    try:
+      plans = list(
+          dynamism_test_utils.generate_exhaustive_input_marking_plans(
+              op,
+              input_value,
+              golden_input.args,
+              mode=dynamism_mode,
+              kwargs=plan_kwargs,
+              op_func=_op_func(op, variant, torch.device("tpu")),
+          )
+      )
+    except dynamism_test_utils.UntraceableOpError as e:
+      return (
+          dynamism_test_utils.DynamismSkip(
+              str(e), dynamism_test_utils.SkipCategory.UNTRACEABLE
+          ),
+          (),
+      )
     if not plans:
-      return "No valid input dimensions to mark dynamic.", ()
+      return (
+          dynamism_test_utils.DynamismSkip(
+              "No valid input dimensions to mark dynamic.",
+              dynamism_test_utils.SkipCategory.NO_CANDIDATES,
+          ),
+          (),
+      )
 
     plan_filter = _DYNAMISM_PLAN_FILTER.value
     if plan_filter:
@@ -8322,10 +9256,11 @@ class OpInfoTestBase(TorchTpuTestBase):
       plans = [p for p in plans if p.label == plan_filter]
       if not plans:
         return (
-            (
+            dynamism_test_utils.DynamismSkip(
                 "No dynamic marking plan matched"
                 f" --dynamism_plan_filter={plan_filter!r} (available:"
-                f" {available})."
+                f" {available}).",
+                dynamism_test_utils.SkipCategory.NO_PLAN_MATCHED,
             ),
             (),
         )
@@ -8349,6 +9284,50 @@ class OpInfoTestBase(TorchTpuTestBase):
         " from the known failures."
     )
 
+  def _record_op_coverage_metadata(self, op: OpInfo) -> None:
+    """Records the identity of `op` in the current op coverage, if any."""
+    if self._op_coverage is None:
+      return
+    self._op_coverage.op_name = dynamism_test_utils.op_deny_list_key(op)
+    self._op_coverage.aten_name = op.aten_name or op.name
+    self._op_coverage.supports_out = _supports_out(op)
+    self._op_coverage.supports_inplace = bool(op.inplace_variant)
+
+  def _skip_unimplemented_op(
+      self,
+      op_name: str,
+      *,
+      variant_test_name: str | None,
+      exclude_dtypes: Sequence[torch.dtype],
+  ) -> typing.Never:
+    """Records the coverage of an @unimplemented_on_tpu op and skips its test.
+
+    Only called with --dump_op_coverage. The op doesn't run: its coverage lists
+    the dtypes that the test would run and the excluded ones, and has the
+    `unimplemented_on_tpu` skip category.
+
+    Args:
+      op_name: The name of the op to record.
+      variant_test_name: The `variant_test_name` of the op, if any.
+      exclude_dtypes: The input dtypes excluded by the test.
+
+    Raises:
+      unittest.SkipTest: Always, like `setUp()` without --dump_op_coverage.
+    """
+    op = _get_op(op_name, variant_test_name=variant_test_name)
+    self._record_op_coverage_metadata(op)
+    if self._op_coverage is not None:
+      for dtype in _dtypes_to_test_for_op(op, recording=False):
+        dtype_cov = self._op_coverage.dtypes.setdefault(
+            _dtype_str(dtype), DtypeCoverage()
+        )
+        if _should_skip_dtype(dtype, exclude_dtypes=exclude_dtypes):
+          dtype_cov.excluded = True
+      self._op_coverage.skip_categories["unimplemented_on_tpu"] += 1
+    raise unittest.SkipTest(
+        f"Unimplemented on TPU: {self._unimplemented_on_tpu_reason}"
+    )
+
   def do_test_op(
       self,
       op_name: str,
@@ -8358,7 +9337,9 @@ class OpInfoTestBase(TorchTpuTestBase):
       check_out_variant: bool = True,
       check_grad: bool = True,
       check_device: bool = True,
-      check_value: CheckValueMode | Iterable[CheckValueMode] | None = None,
+      check_value: CheckValueMode | Iterable[CheckValueMode | None] | None = (
+          None
+      ),
       check_dtype: bool = True,
       check_op_failures: bool = True,
       check_inplace_op_failures: bool = True,
@@ -8383,7 +9364,8 @@ class OpInfoTestBase(TorchTpuTestBase):
         dtype and shape will be checked. If an iterable is provided, it must
         have the same length as the op's output list, and the i-th element will
         determine whether to check the i-th output's values (this is useful for
-        ops that return multiple outputs). None (default) means LOOSE.
+        ops that return multiple outputs). None means LOOSE for an individual
+        output or for all outputs when passed as the top-level value.
       check_dtype: Check if the dtypes are the same.
       check_op_failures: If True, check that the op fails on TorchTPU when it
         fails on the golden device. If False, the op will be skipped on TorchTPU
@@ -8448,17 +9430,30 @@ class OpInfoTestBase(TorchTpuTestBase):
     compute_grad = _COMPUTE_GRAD.value
     use_compiled = is_compiled_mode()
 
-    if compute_grad and not check_grad:
-      self.skipTest(
-          f"Skipping gradient tests for {op_name} as check_grad is False."
-      )
-
     def _test_op_variants() -> None:
       """Tests all enabled variants of the op.
 
       Currently only the out variant can be disabled (via check_out_variant).
       """
+      if self._unimplemented_on_tpu_reason is not None:
+        self._skip_unimplemented_op(
+            op_name,
+            variant_test_name=variant_test_name,
+            exclude_dtypes=exclude_dtypes,
+        )
       op = _get_op(op_name, variant_test_name=variant_test_name)
+      self._record_op_coverage_metadata(op)
+      if not recording and compute_grad and not check_grad:
+        message = (
+            f"Skipping gradient tests for {op_name} as check_grad is False."
+        )
+        self._record_dynamism_skip(
+            dynamism_test_utils.DynamismSkip(
+                message, dynamism_test_utils.SkipCategory.NO_GRAD
+            )
+        )
+        self.skipTest(message)
+
       dtypes_to_test = _dtypes_to_test_for_op(op, recording)
       # No applicable dtypes means exclude_dtypes intentionally excluded
       # everything, so skipping is expected.
@@ -8466,10 +9461,21 @@ class OpInfoTestBase(TorchTpuTestBase):
           _should_skip_dtype(d, exclude_dtypes=exclude_dtypes)
           for d in dtypes_to_test
       ):
-        self.skipTest(
+        if self._op_coverage is not None:
+          for d in dtypes_to_test:
+            self._op_coverage.dtypes.setdefault(
+                _dtype_str(d), DtypeCoverage()
+            ).excluded = True
+        message = (
             f"All dtypes excluded for {op_name} on"
             f" {self.golden_device_name()}: exclude_dtypes={exclude_dtypes}"
         )
+        self._record_dynamism_skip(
+            dynamism_test_utils.DynamismSkip(
+                message, dynamism_test_utils.SkipCategory.ALL_DTYPES_EXCLUDED
+            )
+        )
+        self.skipTest(message)
 
       if _CHECK_DYNAMISM.value and not _CHECK_SYMBOLIC_SHAPES.value:
         dynamism_mode = _dynamism_mode(
@@ -8479,14 +9485,15 @@ class OpInfoTestBase(TorchTpuTestBase):
             op, mode=dynamism_mode
         )
         if skip is not None:
-          self.skipTest(skip)
+          self._record_dynamism_skip(skip)
+          self.skipTest(skip.reason)
 
       # (variant, excluded dtypes, check_op_failures) for each variant to test.
       variants = [(OpVariant.BASE, exclude_dtypes, check_op_failures)]
       # --check_symbolic_shapes skips the out variant: it dispatches to the same
       # autograd and Meta kernels as the base variant on FakeTensors.
       if (
-          check_out_variant
+          (recording or check_out_variant)
           and _supports_out(op)
           and not _CHECK_SYMBOLIC_SHAPES.value
       ):
@@ -8518,6 +9525,14 @@ class OpInfoTestBase(TorchTpuTestBase):
         )
         for dtype in dtypes_to_test:
           if _should_skip_dtype(dtype, exclude_dtypes=variant_exclude_dtypes):
+            if self._op_coverage is not None:
+              dtype_cov = self._op_coverage.dtypes.setdefault(
+                  _dtype_str(dtype), DtypeCoverage()
+              )
+              if variant == OpVariant.INPLACE:
+                dtype_cov.excluded_inplace = True
+              else:
+                dtype_cov.excluded = True
             continue
           test = functools.partial(
               self._test_torch_tpu_vs_golden,
@@ -8547,32 +9562,77 @@ class OpInfoTestBase(TorchTpuTestBase):
                 out_dtype_override=out_dtype,
             )
 
-    _run_and_print_exception(_test_op_variants)
-
+    track_dynamism = _CHECK_DYNAMISM.value and not _CHECK_SYMBOLIC_SHAPES.value
     if (
-        _CHECK_DYNAMISM.value
-        and not _CHECK_SYMBOLIC_SHAPES.value
-        and self._dynamism_subtests_run == 0
+        track_dynamism
+        and _DUMP_DYNAMISM_COVERAGE.value
+        and self._unimplemented_on_tpu_reason is None
     ):
-      print(
-          f">>> No valid sample for dynamism found for op {op_name} across all"
-          " tested variants and dtypes.",
-          flush=True,
+      self._dynamism_coverage = DynamismCoverage(
+          test_name=self._testMethodName,
+          op_name=op_name,
+          mode=_dynamism_mode(
+              use_compiled=use_compiled, compute_grad=compute_grad
+          ).value,
       )
-
-    if _CHECK_SYMBOLIC_SHAPES.value:
-      self._assert_known_symbolic_shapes_failure_seen(
-          op_name, variant_test_name
+    if _dumps_op_coverage():
+      full_op_name = (
+          f"{op_name}.{variant_test_name}" if variant_test_name else op_name
       )
+      self._op_coverage = OpCoverage(
+          test_name=self._testMethodName,
+          op_name=full_op_name,
+          aten_name=op_name,
+          mode=_op_coverage_mode(
+              use_compiled=use_compiled,
+              compute_grad=compute_grad,
+              check_dynamism=track_dynamism,
+          ),
+          check_out_variant=check_out_variant,
+          check_grad=check_grad,
+      )
+    try:
+      try:
+        _run_and_print_exception(_test_op_variants)
+      finally:
+        # Record dynamism coverage even if the test is skipped or fails.
+        if self._dynamism_coverage is not None:
+          self._dynamism_coverage.subtests_run = self._dynamism_subtests_run
+          _DYNAMISM_COVERAGE.append(self._dynamism_coverage)
+          self._dynamism_coverage = None
 
-    # We have available dtypes to check and not intentionally excluded, but every sample disappeared, which is not expected.
-    if _torch_tpu_vs_gpu_mode() and not is_compiled_mode():
-      if self._subtests_run == 0:
-        self.fail(
-            f"do_test_op({op_name!r}) executed 0 subtests for "
-            f"golden_device={self.golden_device_name()}. "
-            f"Check exclude_dtypes ({exclude_dtypes}) vs candidate dtypes."
+      if track_dynamism and self._dynamism_subtests_run == 0:
+        print(
+            f">>> No valid sample for dynamism found for op {op_name} across"
+            " all tested variants and dtypes.",
+            flush=True,
         )
+
+      if _CHECK_SYMBOLIC_SHAPES.value:
+        self._assert_known_symbolic_shapes_failure_seen(
+            op_name, variant_test_name
+        )
+
+      # We have available dtypes to check and not intentionally excluded, but every sample disappeared, which is not expected.
+      if _torch_tpu_vs_gpu_mode():
+        if self._subtests_run == 0:
+          self.fail(
+              f"do_test_op({op_name!r}) executed 0 subtests for "
+              f"golden_device={self.golden_device_name()}. "
+              f"Check exclude_dtypes ({exclude_dtypes}) vs candidate dtypes."
+          )
+    except unittest.case.SkipTest as e:
+      if self._op_coverage is not None and not self._op_coverage.op_skip_reason:
+        self._op_coverage.op_skip_reason = str(e)
+      raise
+    except Exception as e:
+      if self._op_coverage is not None:
+        self._op_coverage.op_error = f"{type(e).__name__}: {e}"
+      raise
+    finally:
+      if self._op_coverage is not None:
+        _OP_COVERAGE.append(self._op_coverage)
+        self._op_coverage = None
 
 
 class TorchTpuVsCpuTestBase(TorchTpuTestBase):
@@ -8995,3 +10055,8 @@ def tear_down_test_module() -> None:
     _save_perf_data()
   elif _dump_dtype_exclusions_mode():
     _print_dtype_exclusions()
+
+  if _DYNAMISM_COVERAGE:
+    _save_dynamism_coverage()
+  if _OP_COVERAGE or _dumps_op_coverage():
+    _save_op_coverage()

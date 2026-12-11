@@ -47,6 +47,8 @@ package(
 
 exports_files([
     "cpp_style_test_data.cc",
+    "goldens.pin",
+    "ops_test.py",
 ])
 
 # ops_test records its GPU goldens on two architectures, because neither one
@@ -123,6 +125,9 @@ _GPU_GOLDENS_COMPILED_BASE = [
     "ops_test_gpu_golden_compiled0.gz",
     "ops_test_gpu_golden_compiled1.gz",
     "ops_test_gpu_golden_compiled2.gz",
+    "ops_test_gpu_golden_compiled3.gz",
+    "ops_test_gpu_golden_compiled4.gz",
+    "ops_test_gpu_golden_compiled5.gz",
 ]
 
 _GPU_GOLDENS_COMPILED_HOPPER = [
@@ -151,24 +156,41 @@ torch_tpu_py_test(
     ],
 )
 
+# Lives in tests/ rather than tests/torch/ so CI's
+# `bazel query 'kind("py_test", //tests/torch:all)'`
+# only selects PyTorch device-generic TPU tests.
+torch_tpu_py_test(
+    name = "torch_test_runner_test",
+    srcs = ["torch_test_runner_test.py"],
+    deps = [
+        "//shims/absl_py/testing:absltest",
+        "//src/torch_tpu",
+        "//tests/torch:torch_test_runner_lib",
+        "@pypi//pytest",
+    ],
+)
+
 # The target name must be `<golden file prefix>_per_test_case`, matching
 # op_testing._golden_file_prefix() and _GPU_GOLDEN_PER_TEST_CASE_SUFFIX.
 split_gpu_goldens(
     name = "ops_test_gpu_golden_per_test_case",
     base_srcs = _GPU_GOLDENS_BASE,
     hopper_srcs = _GPU_GOLDENS_HOPPER,
+    visibility = ["//:__subpackages__"],
 )
 
 split_gpu_goldens(
     name = "ops_test_gpu_golden_grad_per_test_case",
     base_srcs = _GPU_GOLDENS_GRAD_BASE,
     hopper_srcs = _GPU_GOLDENS_GRAD_HOPPER,
+    visibility = ["//:__subpackages__"],
 )
 
 split_gpu_goldens(
     name = "ops_test_gpu_golden_compiled_per_test_case",
     base_srcs = _GPU_GOLDENS_COMPILED_BASE,
     hopper_srcs = _GPU_GOLDENS_COMPILED_HOPPER,
+    visibility = ["//:__subpackages__"],
 )
 
 # TODO(b/576014545): Add per-test-case loading in OSS so OSS tests can also use
@@ -487,6 +509,7 @@ torch_tpu_py_library(
 torch_tpu_py_test(
     name = "accelerator_test_utils_test",
     srcs = ["accelerator_test_utils_test.py"],
+    env = {"TORCH_TPU_INTERNAL_BLOCK_ON_STREAM_EXIT": "0"},
     deps = [
         ":accelerator_test_utils",
         ":oss_utils",
@@ -609,6 +632,7 @@ torch_tpu_py_library(
         "//src/torch_tpu/_internal/compile/dynamic:symbol_bounds",
         "//src/torch_tpu/_internal/dynamism",
         "//src/torch_tpu/_internal/utils",
+        "//src/torch_tpu/_internal/utils:test_utils",
         "@pypi//sympy",
     ],
 )
@@ -617,6 +641,9 @@ torch_tpu_py_library(
 # * ops_test: TPU vs GPU (by default, we test against GPU).
 # * ops_test_gen_gpu_golden: generates the golden file for the GPU backend.
 # * ops_test_gen_gpu_golden_compiled: generates the golden file under torch.compile.
+# * ops_test_gen_gpu_golden_compiled_part{0..3}: 4×50 disjoint partitions of
+#   ops_test_gen_gpu_golden_compiled expanded by update_gpu_goldens.py on full runs.
+# * ops_test_gen_gpu_golden_compiled_smoke: 1 sample/op/dtype pre-flight check.
 # * ops_test_grad_tpu_vs_gpu: gradient on TPU vs GPU.
 # * ops_test_gen_gpu_golden_grad: generates the golden file for gradients.
 # * ops_test_gen_gpu_golden*_hopper: the same, on Hopper, for tests tagged
@@ -800,7 +827,7 @@ torch_tpu_py_test(
     timeout = "long",
     srcs = ["ops_test.py"],
     args = [
-        "--test_categories=-foreach,-nonzero,-searchsorted",
+        "--test_categories=-foreach,-nonzero,-searchsorted,-unique",
     ] + if_oss(
         # Reduce samples to avoid timeouts in OSS.
         [_OSS_SAMPLE_LIMIT],
@@ -938,6 +965,44 @@ torch_tpu_py_test(
         "noasan",  # This test times out in asan mode.
         "nomsan",  # This test times out in msan mode.
         "notsan",  # TODO: fix the test in tsan mode.  # This test times out in tsan mode.
+        "ops-test",  # Heavy ops test: see run_bazel_diff.py for details.
+    ] + _OSS_GOLDEN_TAGS,
+    deps = [
+        ":dynamism_test_utils",
+        ":op_testing",
+        ":oss_utils",
+        ":quantize_utils",
+        "//csrc/eager:tpu_aten_kernels",
+        "//shims/absl_py/flags",
+        "//shims/absl_py/testing:absltest",
+        "//shims/torch:pytorch",
+        "//src/torch_tpu",
+        "//src/torch_tpu/_internal/utils:test_utils",
+    ],
+)
+
+torch_tpu_py_test(
+    name = "unique_ops_test",
+    timeout = "long",
+    srcs = ["ops_test.py"],
+    args = [
+        "--test_categories=unique",
+        # No sample limit, so @also_run_static checks that a dynamic kernel
+        # served test_unique, which sets its own sample limit.
+    ],
+    data = _GPU_GOLDENS_DATA,
+    main = "ops_test.py",
+    # Skip this in OSS presubmit when it's overloaded.
+    nopresubmit_oss = _WHEN_OSS_PRESUBMIT_OVERLOADED,
+    run_on_accelerators = [
+        "requires-tpu-v6e",
+        "requires-tpu-v5lite",
+    ],
+    shard_count = 1,  # This test has only 1 test case.
+    tags = [
+        "noasan",  # This test times out in asan mode.
+        "nomsan",  # This test times out in msan mode.
+        "notsan",  # This test times out in tsan mode.
         "ops-test",  # Heavy ops test: see run_bazel_diff.py for details.
     ] + _OSS_GOLDEN_TAGS,
     deps = [
@@ -1259,12 +1324,24 @@ torch_tpu_py_test(
     ],
 )
 
+# Compiled golden generation compiles every sample via TorchInductor (~18-22
+# GPU-hours across all 795 Blackwell OpInfo tests capped at 20 samples/op/dtype).
+# Blaze hard-caps shard_count at 50 per test rule, so full generation splits
+# across _COMPILED_GOLDEN_PARTITIONS * 50 = 200 disjoint shards (3-4 ops/shard,
+# max 1 foreach op/shard), which update_gpu_goldens.py folds into the 6 pinned
+# _GPU_GOLDENS_COMPILED_BASE archives.
+_COMPILED_GOLDEN_PARTITIONS = 4
+
+_COMPILED_GOLDEN_SHARD_COUNT = 50
+
 torch_tpu_py_test(
     name = "ops_test_gen_gpu_golden_compiled",
+    timeout = "eternal",
     srcs = ["ops_test.py"],
     args = [
         "--test_mode=gen_gpu_golden",
         "--use_compiled=True",
+        "--max_samples_per_op_dtype=20",
     ],
     env = {
         "TORCHINDUCTOR_COMPILE_THREADS": "0",
@@ -1273,7 +1350,193 @@ torch_tpu_py_test(
     nolocal = "slow test",
     notap = "slow test - only need to run on demand for updating goldens",
     platform = _GPU_GOLDEN_PLATFORM,
-    shard_count = len(_GPU_GOLDENS_COMPILED_BASE),
+    shard_count = _COMPILED_GOLDEN_SHARD_COUNT,
+    tags = [
+        "cpu:4",
+        "requires-mem:28g",
+    ],
+    deps = [
+        ":dynamism_test_utils",
+        ":op_testing",
+        ":oss_utils",
+        ":quantize_utils",
+        "//csrc/eager:tpu_aten_kernels",
+        "//shims/absl_py/flags",
+        "//shims/absl_py/testing:absltest",
+        "//shims/torch:pytorch",
+        "//src/torch_tpu",
+        "//src/torch_tpu/_internal/utils:test_utils",
+    ],
+)
+
+torch_tpu_py_test(
+    name = "ops_test_gen_gpu_golden_compiled_part0",
+    timeout = "eternal",
+    srcs = ["ops_test.py"],
+    args = [
+        "--test_mode=gen_gpu_golden",
+        "--use_compiled=True",
+        "--max_samples_per_op_dtype=20",
+        "--golden_partition=0/{}".format(_COMPILED_GOLDEN_PARTITIONS),
+    ],
+    env = {
+        "TORCHINDUCTOR_COMPILE_THREADS": "0",
+    },
+    main = "ops_test.py",
+    nolocal = "slow test",
+    notap = "slow test - only need to run on demand for updating goldens",
+    platform = _GPU_GOLDEN_PLATFORM,
+    shard_count = _COMPILED_GOLDEN_SHARD_COUNT,
+    tags = [
+        "cpu:4",
+        "requires-mem:28g",
+    ],
+    deps = [
+        ":dynamism_test_utils",
+        ":op_testing",
+        ":oss_utils",
+        ":quantize_utils",
+        "//csrc/eager:tpu_aten_kernels",
+        "//shims/absl_py/flags",
+        "//shims/absl_py/testing:absltest",
+        "//shims/torch:pytorch",
+        "//src/torch_tpu",
+        "//src/torch_tpu/_internal/utils:test_utils",
+    ],
+)
+
+torch_tpu_py_test(
+    name = "ops_test_gen_gpu_golden_compiled_part1",
+    timeout = "eternal",
+    srcs = ["ops_test.py"],
+    args = [
+        "--test_mode=gen_gpu_golden",
+        "--use_compiled=True",
+        "--max_samples_per_op_dtype=20",
+        "--golden_partition=1/{}".format(_COMPILED_GOLDEN_PARTITIONS),
+    ],
+    env = {
+        "TORCHINDUCTOR_COMPILE_THREADS": "0",
+    },
+    main = "ops_test.py",
+    nolocal = "slow test",
+    notap = "slow test - only need to run on demand for updating goldens",
+    platform = _GPU_GOLDEN_PLATFORM,
+    shard_count = _COMPILED_GOLDEN_SHARD_COUNT,
+    tags = [
+        "cpu:4",
+        "requires-mem:28g",
+    ],
+    deps = [
+        ":dynamism_test_utils",
+        ":op_testing",
+        ":oss_utils",
+        ":quantize_utils",
+        "//csrc/eager:tpu_aten_kernels",
+        "//shims/absl_py/flags",
+        "//shims/absl_py/testing:absltest",
+        "//shims/torch:pytorch",
+        "//src/torch_tpu",
+        "//src/torch_tpu/_internal/utils:test_utils",
+    ],
+)
+
+torch_tpu_py_test(
+    name = "ops_test_gen_gpu_golden_compiled_part2",
+    timeout = "eternal",
+    srcs = ["ops_test.py"],
+    args = [
+        "--test_mode=gen_gpu_golden",
+        "--use_compiled=True",
+        "--max_samples_per_op_dtype=20",
+        "--golden_partition=2/{}".format(_COMPILED_GOLDEN_PARTITIONS),
+    ],
+    env = {
+        "TORCHINDUCTOR_COMPILE_THREADS": "0",
+    },
+    main = "ops_test.py",
+    nolocal = "slow test",
+    notap = "slow test - only need to run on demand for updating goldens",
+    platform = _GPU_GOLDEN_PLATFORM,
+    shard_count = _COMPILED_GOLDEN_SHARD_COUNT,
+    tags = [
+        "cpu:4",
+        "requires-mem:28g",
+    ],
+    deps = [
+        ":dynamism_test_utils",
+        ":op_testing",
+        ":oss_utils",
+        ":quantize_utils",
+        "//csrc/eager:tpu_aten_kernels",
+        "//shims/absl_py/flags",
+        "//shims/absl_py/testing:absltest",
+        "//shims/torch:pytorch",
+        "//src/torch_tpu",
+        "//src/torch_tpu/_internal/utils:test_utils",
+    ],
+)
+
+torch_tpu_py_test(
+    name = "ops_test_gen_gpu_golden_compiled_part3",
+    timeout = "eternal",
+    srcs = ["ops_test.py"],
+    args = [
+        "--test_mode=gen_gpu_golden",
+        "--use_compiled=True",
+        "--max_samples_per_op_dtype=20",
+        "--golden_partition=3/{}".format(_COMPILED_GOLDEN_PARTITIONS),
+    ],
+    env = {
+        "TORCHINDUCTOR_COMPILE_THREADS": "0",
+    },
+    main = "ops_test.py",
+    nolocal = "slow test",
+    notap = "slow test - only need to run on demand for updating goldens",
+    platform = _GPU_GOLDEN_PLATFORM,
+    shard_count = _COMPILED_GOLDEN_SHARD_COUNT,
+    tags = [
+        "cpu:4",
+        "requires-mem:28g",
+    ],
+    deps = [
+        ":dynamism_test_utils",
+        ":op_testing",
+        ":oss_utils",
+        ":quantize_utils",
+        "//csrc/eager:tpu_aten_kernels",
+        "//shims/absl_py/flags",
+        "//shims/absl_py/testing:absltest",
+        "//shims/torch:pytorch",
+        "//src/torch_tpu",
+        "//src/torch_tpu/_internal/utils:test_utils",
+    ],
+)
+
+# Like ops_test_gen_gpu_golden_compiled, capped at 1 sample per (op, dtype) to
+# quickly verify all ~795 Blackwell ATen OpInfos serialize cleanly under
+# torch.compile without running the full 200-shard generation.
+torch_tpu_py_test(
+    name = "ops_test_gen_gpu_golden_compiled_smoke",
+    timeout = "long",
+    srcs = ["ops_test.py"],
+    args = [
+        "--test_mode=gen_gpu_golden",
+        "--use_compiled=True",
+        "--max_samples_per_op_dtype=1",
+    ],
+    env = {
+        "TORCHINDUCTOR_COMPILE_THREADS": "0",
+    },
+    main = "ops_test.py",
+    nolocal = "slow test",
+    notap = "slow test - run on demand before full compiled golden refresh",
+    platform = _GPU_GOLDEN_PLATFORM,
+    shard_count = _COMPILED_GOLDEN_SHARD_COUNT,
+    tags = [
+        "cpu:4",
+        "requires-mem:28g",
+    ],
     deps = [
         ":dynamism_test_utils",
         ":op_testing",
@@ -1491,12 +1754,16 @@ torch_tpu_py_test(
     args = [
         "--test_mode=gen_gpu_golden",
         "--use_compiled=True",
+        "--max_samples_per_op_dtype=20",
     ],
     env = {"TORCHINDUCTOR_COMPILE_THREADS": "0"},
     main = "ops_test.py",
     nolocal = "slow test",
     shard_count = len(_GPU_GOLDENS_COMPILED_HOPPER),
-    tags = [_GPU_GOLDEN_TAG_SM90],
+    tags = [
+        _GPU_GOLDEN_TAG_SM90,
+        "requires-mem:16g",
+    ],
     deps = [
         ":op_testing",
         ":oss_utils",
@@ -1599,8 +1866,7 @@ torch_tpu_py_test(
     tags = [
         # Requires SparseCore accelerator, which is not available on TPU v5e and below.
         "fails-on-tpu-v5",
-        "ok-to-wait-for-v7x-in-presubmit",
-        "requires-tpu-v7x",
+        "requires-tpu-v5p",
     ],
     deps = [
         ":op_testing",
@@ -1619,8 +1885,7 @@ torch_tpu_py_test(
     tags = [
         # Requires SparseCore accelerator, which is not available on TPU v5e and below.
         "fails-on-tpu-v5",
-        "ok-to-wait-for-v7x-in-presubmit",
-        "requires-tpu-v7x",
+        "requires-tpu-v5p",
     ],
     deps = [
         ":op_testing",
@@ -1640,8 +1905,7 @@ torch_tpu_py_test(
     tags = [
         # Requires SparseCore accelerator, which is not available on TPU v5e and below.
         "fails-on-tpu-v5",
-        "ok-to-wait-for-v7x-in-presubmit",
-        "requires-tpu-v7x",
+        "requires-tpu-v5p",
     ],
     deps = [
         ":op_testing",
@@ -1727,6 +1991,7 @@ torch_tpu_py_test(
         "//shims/torch:pytorch",
         "//src/torch_tpu",
         "//src/torch_tpu/_internal/compiler_options",
+        "//src/torch_tpu/_internal/compiler_options:compiler_options_impl",  # buildcleaner: keep
     ],
 )
 
@@ -1837,6 +2102,7 @@ torch_tpu_py_test(
         ":seed_test_utils",
         "//csrc/eager:tpu_aten_kernels",
         "//shims/absl_py/testing:absltest",
+        "//shims/absl_py/testing:parameterized",
         "//shims/torch:pytorch",
         "//src/torch_tpu",
         "//src/torch_tpu/_internal/utils:annotations",
@@ -1867,6 +2133,7 @@ torch_tpu_py_library(
     srcs = ["error_testing.py"],
     visibility = ["//:__subpackages__"],
     deps = [
+        ":oss_utils",
         ":seed_test_utils",
         "//csrc/eager:tpu_aten_kernels",
         "//shims/absl_py/flags",
@@ -1891,10 +2158,13 @@ torch_tpu_py_test(
     ],
     deps = [
         ":error_testing",
+        ":oss_utils",
         ":seed_test_utils",
+        "//shims/absl_py/flags",
         "//shims/absl_py/testing:absltest",
         "//shims/absl_py/testing:flagsaver",
         "//shims/absl_py/testing:parameterized",
+        "//shims/torch:pytorch",
         "//src/torch_tpu",
     ],
 )
@@ -1940,6 +2210,7 @@ torch_tpu_py_test(
     env = {
         "TORCH_SHOW_CPP_STACKTRACES": "0",
         "TORCH_TPU_ENABLE_DEBUG_CHECKS": "1",
+        "TORCH_TPU_INTERNAL_BLOCK_ON_STREAM_EXIT": "0",
     },
     main = "tpu_errors_test.py",
     tags = [
@@ -1961,6 +2232,7 @@ torch_tpu_py_test(
         "//src/torch_tpu/_internal:env",
         "//src/torch_tpu/_internal:env_utils",
         "//src/torch_tpu/_internal:testing",
+        "//src/torch_tpu/_internal/batch_transfer",
         "//src/torch_tpu/_internal/compile:compiler",
         "//src/torch_tpu/_internal/compile:flex_attention",
         "//src/torch_tpu/_internal/compile:split_compiler",
@@ -2036,6 +2308,7 @@ torch_tpu_py_test(
         "//src/torch_tpu/_internal:env",
         "//src/torch_tpu/_internal:env_utils",
         "//src/torch_tpu/_internal:testing",
+        "//src/torch_tpu/_internal/batch_transfer",
         "//src/torch_tpu/_internal/compile:compiler",
         "//src/torch_tpu/_internal/compile:flex_attention",
         "//src/torch_tpu/_internal/compile:split_compiler",
@@ -2070,7 +2343,8 @@ torch_tpu_py_test(
     main = "errors_test.py",
     nolocal = "Skipping in local runs by default as it requires --config=cuda.",
     notest_oss = True,  # NOTEST_OSS_OK=Low value in maintaining for both internal and OSS and they run different versions of PyTorch.
-    shard_count = 8,
+    # 16 shards keep synchronous CUDA execution well under the 900s long timeout on slower GPU workers.
+    shard_count = 16,
     tags = [
         "nosan",  # *san builds are low-value for error tests.
         "nozapfhahn",  # Requires --config=cuda; excluded from Zapfhahn coverage.
@@ -2203,6 +2477,60 @@ torch_tpu_py_test(
 )
 
 torch_tpu_py_test(
+    name = "graph_test",
+    srcs = ["graph_test.py"],
+    main = "graph_test.py",
+    tags = ["requires-tpu-v5lite"],
+    deps = [
+        ":seed_test_utils",
+        "//shims/absl_py/testing:absltest",
+        "//shims/absl_py/testing:parameterized",
+        "//shims/torch:pytorch",
+        "//src/torch_tpu",
+        "//src/torch_tpu/_internal/device_utils:annotations",
+        "//src/torch_tpu/_internal/dynamism",
+        "//src/torch_tpu/_internal/execution_mode",
+        "//src/torch_tpu/_internal/utils:test_utils",
+    ],
+)
+
+torch_tpu_py_test(
+    name = "graph_cuda_ref_test",
+    srcs = ["graph_cuda_ref_test.py"],
+    args = ["--backend=tpu"],
+    main = "graph_cuda_ref_test.py",
+    tags = ["requires-tpu-v5lite"],
+    deps = [
+        "//shims/absl_py/flags",
+        "//shims/absl_py/testing:absltest",
+        "//shims/absl_py/testing:parameterized",
+        "//shims/torch:pytorch",
+        "//src/torch_tpu",
+    ],
+)
+
+torch_tpu_py_test(
+    name = "graph_cuda_ref_test_cuda",
+    srcs = ["graph_cuda_ref_test.py"],
+    args = ["--backend=gpu"],
+    # Loading TorchTPU would make TPU the accelerator instead of CUDA.
+    autoload = False,
+    main = "graph_cuda_ref_test.py",
+    nolocal = "Skipping in local runs by default as it requires --config=cuda.",
+    tags = [
+        "nozapfhahn",  # Requires --config=cuda; excluded from Zapfhahn coverage.
+        _REQUIRES_GPU_FOR_NON_OPS_TEST,
+    ],
+    deps = [
+        "//shims/absl_py/flags",
+        "//shims/absl_py/testing:absltest",
+        "//shims/absl_py/testing:parameterized",
+        "//shims/torch:pytorch",
+        "//src/torch_tpu",
+    ],
+)
+
+torch_tpu_py_test(
     name = "rng_test",
     srcs = ["rng_test.py"],
     main = "rng_test.py",
@@ -2215,6 +2543,7 @@ torch_tpu_py_test(
         "//src/torch_tpu",
         "//src/torch_tpu/_internal/device:_device_ops_backend",
         "//src/torch_tpu/_internal/utils:annotations",
+        "//src/torch_tpu/_internal/utils:test_utils",
     ],
 )
 
@@ -2231,9 +2560,11 @@ torch_tpu_py_test(
         "//shims/absl_py/flags",
         "//shims/absl_py/logging",
         "//shims/absl_py/testing:absltest",
+        "//shims/absl_py/testing:parameterized",
         "//shims/torch:pytorch",
         "//src/torch_tpu",
         "//src/torch_tpu/_internal/utils:annotations",
+        "//src/torch_tpu/_internal/utils:test_utils",
     ],
 )
 
@@ -2255,9 +2586,11 @@ torch_tpu_py_test(
         "//shims/absl_py/flags",
         "//shims/absl_py/logging",
         "//shims/absl_py/testing:absltest",
+        "//shims/absl_py/testing:parameterized",
         "//shims/torch:pytorch",
         "//src/torch_tpu",
         "//src/torch_tpu/_internal/utils:annotations",
+        "//src/torch_tpu/_internal/utils:test_utils",
     ],
 )
 
@@ -2504,6 +2837,7 @@ torch_tpu_py_test(
     name = "dynamism_test",
     srcs = ["dynamism_test.py"],
     main = "dynamism_test.py",
+    shard_count = 4,
     tags = [
         "requires-tpu-v5lite",
     ],
@@ -2531,13 +2865,16 @@ torch_tpu_py_test(
         "requires-tpu-v6e",
         "requires-tpu-v5lite",
     ],
-    shard_count = 8,
+    shard_count = 16,
     deps = [
         ":op_testing",
+        ":oss_utils",
         "//shims/absl_py/testing:absltest",
         "//shims/absl_py/testing:parameterized",
         "//shims/torch:pytorch",
         "//src/torch_tpu",
+        "//src/torch_tpu/_internal/compile:tpu_torch_compile",
+        "//src/torch_tpu/_internal/utils",
     ],
 )
 
@@ -2753,6 +3090,7 @@ torch_tpu_py_test(
     deps = [
         ":seed_test_utils",
         "//shims/absl_py/testing:absltest",
+        "//shims/absl_py/testing:parameterized",
         "//shims/torch:pytorch",
         "//src/torch_tpu",  # build_cleaner: keep
         "//src/torch_tpu/_internal/compile:tpu_torch_compile",
@@ -3162,6 +3500,20 @@ torch_tpu_py_test(
 )
 
 torch_tpu_py_test(
+    name = "py_style_test",
+    srcs = ["py_style_test.py"],
+    data = [
+        "//src/torch_tpu:all_py_files_recursive",
+    ],
+    deps = [
+        ":error_coverage_lib",
+        ":repo_paths",
+        "//shims/absl_py/testing:absltest",
+        "//src/torch_tpu",
+    ],
+)
+
+torch_tpu_py_test(
     name = "cpp_namespace_test",
     srcs = ["cpp_namespace_test.py"],
     data = [
@@ -3211,6 +3563,7 @@ torch_tpu_py_test(
         ":error_coverage_lib",
         ":repo_paths",
         "//shims/absl_py/testing:absltest",
+        "//shims/absl_py/testing:parameterized",
         "//src/torch_tpu",
     ],
 )
@@ -3227,8 +3580,12 @@ torch_tpu_py_test(
         ":errors_test_cov",
         ":tpu_errors_test_cov",
         "//csrc:all_cpp_files_recursive",
+        "//src/torch_tpu:all_py_files_recursive",
         "//tests/distributed:collective_errors_test_cov",
     ],
+    env = {
+        "TORCH_TPU_INTERNAL_BLOCK_ON_STREAM_EXIT": "0",
+    },
     tags = if_oss(
         [
             # collective_errors_test_cov needs all 8 chips.
@@ -3254,6 +3611,7 @@ torch_tpu_py_test(
         "//shims/absl_py/logging",
         "//shims/absl_py/testing:absltest",
         "//src/torch_tpu",
+        "//src/torch_tpu/_internal/utils:annotations",
     ],
 )
 
@@ -3274,6 +3632,24 @@ torch_tpu_py_test(
     deps = [
         ":repo_paths",
         "//shims/absl_py/testing:absltest",
+        "//src/torch_tpu",
+    ],
+)
+
+torch_tpu_py_test(
+    name = "flash_attention_vmem_test",
+    srcs = ["flash_attention_vmem_test.py"],
+    main = "flash_attention_vmem_test.py",
+    run_on_accelerators = [
+        "requires-tpu-v5lite",
+        "requires-tpu-v7x",
+    ],
+    shard_count = 25,
+    deps = [
+        ":seed_test_utils",
+        "//shims/absl_py/testing:absltest",
+        "//shims/absl_py/testing:parameterized",
+        "//shims/torch:pytorch",
         "//src/torch_tpu",
     ],
 )

@@ -101,6 +101,13 @@ class Compiler(abc.ABC, AOTDispatchCompiler):
     self._debug = debug
     self._use_stablehlo_bounds = use_stablehlo_bounds
 
+  def __getstate__(self) -> dict[str, Any]:
+    """Drops per-compile `TpuCompileDebug` state when pickling."""
+    state = self.__dict__.copy()
+    if isinstance(state.get("_debug"), TpuCompileDebug):
+      state["_debug"] = None
+    return state
+
   def execute_pre_grad_passes(
       self,
       graph_module: torch.fx.GraphModule,
@@ -609,8 +616,20 @@ class StaticCompiler(Compiler):
       )
 
     if self._async_compile:
+      # ThreadPoolExecutor worker threads do not inherit C++ thread-local
+      # TorchTPU context states (e.g. custom_compiler_options, precision,
+      # enable_tracebacks), so capture and re-install them on the worker.
+      context_state = tpu_torch_compile.capture_context_state()
+
+      def _run(*args: Any) -> CompiledArtifact:
+        tpu_torch_compile.push_context_state_snapshot(context_state)
+        try:
+          return self._compile(*args)
+        finally:
+          tpu_torch_compile.pop_context_state_snapshot()
+
       future = StaticCompiler._async_compile_executor.submit(
-          self._compile,
+          _run,
           graph_module,
           example_inputs,
           is_fwd,

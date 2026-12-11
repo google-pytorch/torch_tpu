@@ -25,6 +25,8 @@
 #include "ATen/SparseTensorImpl.h"
 #include "ATen/core/ATen_fwd.h"
 #include "ATen/core/TensorBody.h"
+#include "ATen/core/ivalue.h"
+#include "ATen/core/ivalue_inl.h"
 #include "ATen/ops/_nested_tensor_from_tensor_list.h"
 #include "ATen/ops/arange.h"
 #include "ATen/ops/empty.h"
@@ -39,6 +41,7 @@
 #include "csrc/common/macro_utils.h"
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
+#include "mlir/IR/BuiltinTypeInterfaces.h"
 #include "torch/headeronly/core/ScalarType.h"
 
 namespace torch_tpu {
@@ -166,13 +169,32 @@ TEST(ToStringScalarTest, FormatsSignedIntegralBooleanAndFloatingPointScalars) {
   EXPECT_EQ(ToString(at::Scalar(1.5)), "1.5");
 }
 
+TEST(ToStringIValueTest, AllBranches) {
+  const at::Tensor tensor = at::empty({2, 3});
+  EXPECT_EQ(ToString(c10::IValue("pg0")), "pg0");
+  EXPECT_EQ(ToString(c10::IValue(tensor)), ToString(tensor));
+  EXPECT_EQ(ToString(c10::IValue(int64_t{-42})), "-42");
+  EXPECT_EQ(ToString(c10::IValue(true)), "true");
+  EXPECT_EQ(ToString(c10::IValue(false)), "false");
+  EXPECT_EQ(ToString(c10::IValue(1.5)), "1.5");
+  EXPECT_EQ(ToString(c10::IValue()), "<IValue:NoneType>");
+}
+
 TEST(ToStringScalarTypeTest, ScalarTypes) {
   EXPECT_EQ(ToString(at::ScalarType::Float), "float32");
   EXPECT_EQ(ToString(at::ScalarType::BFloat16), "bfloat16");
   EXPECT_EQ(ToString(at::ScalarType::Float8_e8m0fnu), "float8_e8m0fnu");
-#if TT_HAS_FLOAT8_E5M3FNU
+#if TT_TORCH_VERSION_GE(2, 16)
   EXPECT_EQ(ToString(at::ScalarType::Float8_e5m3fnu), "float8_e5m3fnu");
 #endif
+}
+
+TEST(ToStringMlirShapeTest, FormatsStaticAndDynamicDimensions) {
+  EXPECT_EQ(MlirShapeToString({}), "[]");
+  EXPECT_EQ(MlirShapeToString({2, 3, 4}), "[2, 3, 4]");
+  EXPECT_EQ(MlirShapeToString(
+                {mlir::ShapedType::kDynamic, 3, mlir::ShapedType::kDynamic, 5}),
+            "[dyn, 3, dyn, 5]");
 }
 
 }  // namespace

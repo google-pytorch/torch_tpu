@@ -132,7 +132,7 @@ absl::StatusOr<c10d::ReduceOp::RedOpType> ParseReduceOp(
 // resolve_process_group() and getBackend() throw on an unknown or destroyed
 // group or a group without a TPU backend, so they never return null. The TPU
 // backend can still be a wrapper around ProcessGroupTpu, e.g. under
-// TORCH_DISTRIBUTED_DEBUG=DETAIL or TorchComms.
+// TORCH_DISTRIBUTED_DEBUG=DETAIL.
 absl::StatusOr<c10::intrusive_ptr<ProcessGroupTpu>> GetProcessGroupTpu(
     std::string_view group_name, int64_t group_size) {
   c10::intrusive_ptr<c10d::ProcessGroup> pg =

@@ -379,13 +379,12 @@ const TpuSpec& TpuSpec::V5p() {
       .devices_per_chip = 1,
       .hbm_bytes_per_chip = 95LL * 1024 * 1024 * 1024,
       .bf16_flops_per_chip = 459'000'000'000'000LL,
-      .topologies =
-          {
-              {1, {1, 1, 1}},
-              {2, {1, 2, 1}},
-              {4, {2, 2, 1}},
-              {8, {2, 2, 2}},
-          },
+      .topologies = {
+          {1, {1, 1, 1}},
+          {2, {1, 2, 1}},
+          {4, {2, 2, 1}},
+          {8, {2, 2, 2}},
+      },
       .sparse_core_spec =
           SparseCoreSpec{.sparse_cores_per_device = 4, .simd_width = 8},
   });
@@ -398,20 +397,18 @@ const TpuSpec& TpuSpec::V5e() {
       .devices_per_chip = 1,
       .hbm_bytes_per_chip = 16LL * 1024 * 1024 * 1024,
       .bf16_flops_per_chip = 197'000'000'000'000LL,
-      .topologies =
-          {
-              {1, {1, 1, 1}},
-              {4, {2, 2, 1}},
-              // TPU v5e (8-chip) topology differs between environments:
-              // - Cloud TPU VMs: The physical hardware interconnect is wired as
-              //   a 2D mesh (2x4):
-              //   https://docs.cloud.google.com/tpu/docs/v5e#tpu-v5e-config
-              // - Internal test environments: A virtual 3D cube mapping (2x2x2)
-              //   is used to prevent coordinate collisions during local
-              //   discovery in the absence of physical wrap cabling.
-              {8, TT_IS_INTERNAL_TORCH_TPU ? Topology{2, 2, 2}
-                                           : Topology{2, 4, 1}},
-          },
+      .topologies = {
+          {1, {1, 1, 1}},
+          {4, {2, 2, 1}},
+          // TPU v5e (8-chip) topology differs between environments:
+          // - Cloud TPU VMs: The physical hardware interconnect is wired as
+          //   a 2D mesh (2x4):
+          //   https://docs.cloud.google.com/tpu/docs/v5e#tpu-v5e-config
+          // - Internal test environments: A virtual 3D cube mapping (2x2x2)
+          //   is used to prevent coordinate collisions during local
+          //   discovery in the absence of physical wrap cabling.
+          {8, TT_IS_INTERNAL_TORCH_TPU ? Topology{2, 2, 2} : Topology{2, 4, 1}},
+      },
       .sparse_core_spec = std::nullopt,
   });
   return *kSpec;
@@ -423,12 +420,11 @@ const TpuSpec& TpuSpec::V6e() {
       .devices_per_chip = 1,
       .hbm_bytes_per_chip = 32LL * 1024 * 1024 * 1024,
       .bf16_flops_per_chip = 918'000'000'000'000LL,
-      .topologies =
-          {
-              {1, {1, 1, 1}},
-              {4, {2, 2, 1}},
-              {8, {2, 4, 1}},
-          },
+      .topologies = {
+          {1, {1, 1, 1}},
+          {4, {2, 2, 1}},
+          {8, {2, 4, 1}},
+      },
       .sparse_core_spec =
           SparseCoreSpec{.sparse_cores_per_device = 2, .simd_width = 8},
   });
@@ -441,12 +437,11 @@ const TpuSpec& TpuSpec::V7() {
       .devices_per_chip = 2,
       .hbm_bytes_per_chip = 192LL * 1024 * 1024 * 1024,
       .bf16_flops_per_chip = 2'307'000'000'000'000LL,
-      .topologies =
-          {
-              {2, {1, 1, 1, 2}},
-              {4, {1, 2, 1, 2}},
-              {8, {2, 2, 1, 2}},
-          },
+      .topologies = {
+          {2, {1, 1, 1, 2}},
+          {4, {1, 2, 1, 2}},
+          {8, {2, 2, 1, 2}},
+      },
       .sparse_core_spec =
           SparseCoreSpec{.sparse_cores_per_device = 2, .simd_width = 16},
   });
@@ -459,12 +454,11 @@ const TpuSpec& TpuSpec::V8i() {
       .devices_per_chip = 2,
       .hbm_bytes_per_chip = 309'000'000'000LL,
       .bf16_flops_per_chip = 1'101'000'000'000'000LL,
-      .topologies =
-          {
-              {2, {1, 1, 1, 2}},
-              {4, {2, 1, 1, 2}},
-              {8, {4, 1, 1, 2}},
-          },
+      .topologies = {
+          {2, {1, 1, 1, 2}},
+          {4, {2, 1, 1, 2}},
+          {8, {4, 1, 1, 2}},
+      },
       .sparse_core_spec =
           SparseCoreSpec{.sparse_cores_per_device = 1, .simd_width = 16},
   });
@@ -477,12 +471,11 @@ const TpuSpec& TpuSpec::V8t() {
       .devices_per_chip = 1,
       .hbm_bytes_per_chip = 231'000'000'000LL,
       .bf16_flops_per_chip = 996'100'000'000'000LL,
-      .topologies =
-          {
-              {1, {1, 1, 1}},
-              {2, {1, 2, 1}},
-              {4, {2, 2, 1}},
-          },
+      .topologies = {
+          {1, {1, 1, 1}},
+          {2, {1, 2, 1}},
+          {4, {2, 2, 1}},
+      },
       .sparse_core_spec =
           SparseCoreSpec{.sparse_cores_per_device = 2, .simd_width = 16},
   });
@@ -551,6 +544,11 @@ absl::StatusOr<std::optional<std::string>> GetTpuTopology(
 std::string GetSingleDeviceTpuBoundsString(std::string_view pci_devices_dir) {
   return absl::StrJoin(GetSingleDeviceTpuBounds(pci_devices_dir), ",");
 }
+
+const std::string_view kTpuDeviceNodePathsDescription =
+    "/dev/vfio/<group>, /dev/vfio/devices/*, /dev/accel*, /dev/accel/*, "
+    "/dev_borg/accel* and /dev_borg/accel/*, counting accel nodes only if "
+    "their major is registered in /proc/devices";
 
 bool HasTpuDeviceNodes(std::string_view dev_dir, std::string_view dev_borg_dir,
                        std::string_view proc_devices) {

@@ -29,11 +29,13 @@ and its removal go through the deprecation process.
 *   `torch.accelerator.device_count`
 *   `torch.accelerator.device_index`
 *   `torch.accelerator.empty_cache`
+*   `torch.accelerator.empty_host_cache`
 *   `torch.accelerator.get_memory_info`
 *   `torch.accelerator.is_available`
 *   `torch.accelerator.max_memory_allocated`
 *   `torch.accelerator.max_memory_reserved`
 *   `torch.accelerator.memory.empty_cache`
+*   `torch.accelerator.memory.empty_host_cache`
 *   `torch.accelerator.memory.get_memory_info`
 *   `torch.accelerator.memory.max_memory_allocated`
 *   `torch.accelerator.memory.max_memory_reserved`
@@ -84,6 +86,8 @@ process. Use it at your own risk. Using it triggers a one-time warning.
 
 ### Python APIs
 
+*   `torch.accelerator.Graph`
+*   `torch.accelerator.graphs.Graph`
 *   `torch.tpu.EagerMode`
 *   `torch.tpu.EagerMode.DEFER_AND_FUSE`
 *   `torch.tpu.EagerMode.DEFER_NEVER`
@@ -300,8 +304,6 @@ process. Use it at your own risk. Using it triggers a one-time warning.
 
 ### Environment Variables
 
-*   `TORCHCOMM_RANK`
-*   `TORCHCOMM_SIZE`
 *   `TORCH_SHOW_CPP_STACKTRACES`
 *   `TORCH_TPU_ALLOW_LEGACY_DEVICE_APIS`
 *   `TORCH_TPU_BASE_PORT`

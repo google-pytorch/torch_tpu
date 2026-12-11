@@ -43,20 +43,23 @@
 #include "csrc/common/cache_key.h"
 #include "csrc/common/device_type.h"
 #include "csrc/common/dtype.h"
-#include "csrc/common/environment.h"
+#include "csrc/common/env_vars.h"
 #include "csrc/common/error_utils.h"
 #include "csrc/common/macro_utils.h"
-#include "csrc/common/tpu_hardware.h"
 #include "csrc/common/warnings.h"
 #include "csrc/eager/current_stream.h"
 #include "csrc/eager/device_buffer.h"
 #include "csrc/eager/device_buffer_utils.h"
 #include "csrc/eager/device_gen_impl.h"
+#include "csrc/eager/eager_mode.h"
 #include "csrc/eager/events_queue.h"
+#include "csrc/eager/graph_capture_state.h"
+#include "csrc/eager/graph_capture_storage.h"
 #include "csrc/eager/host_allocator.h"
 #include "csrc/eager/materialize.h"
 #include "csrc/eager/structured_log_buffer.h"
 #include "csrc/eager/tensor_to_buffer.h"
+#include "csrc/eager/tpu_graph.h"
 #include "csrc/ops/macros/kernel.h"
 #include "csrc/ops/op_names.h"
 #include "csrc/pjrt/pjrt_state.h"
@@ -82,7 +85,8 @@ void ValidateDeviceIndex(c10::DeviceIndex device_index) {
   // This error message should not be hit; it should be impossible for users to
   // construct a torch.device with a negative device index, which will fail
   // before this point.
-  TT_CHECK_THROW(device_index >= 0, error::kInvalidArgument)
+  TT_CHECK_THROW(  // ERROR_COV_INFEASIBLE=see comment above
+      device_index >= 0, error::kInvalidArgument)
       << "expected device index to be >= 0, got "
       << static_cast<int>(device_index);
 
@@ -93,10 +97,14 @@ void ValidateDeviceIndex(c10::DeviceIndex device_index) {
   const absl::StatusOr<xla::PjRtClient* absl_nonnull> pjrt_client_or =
       PjrtBackend::GetInstance().GetClient();
   if (!pjrt_client_or.ok()) {
-    TT_WARN(WarningCategory::kTorchTpu,
-            "PJRT client not available, using TPU device index ",
-            static_cast<int>(device_index),
-            " unchecked: ", pjrt_client_or.status().ToString());
+    // Stay quiet on hosts without TPU device nodes, where this is expected,
+    // e.g. when tracing with fake TPU tensors.
+    if (PjrtBackend::GetInstance().IsTpuReachable()) {
+      TT_WARN(WarningCategory::kTorchTpu,
+              "PJRT client not available, using TPU device index ",
+              static_cast<int>(device_index),
+              " unchecked: ", pjrt_client_or.status().ToString());
+    }
     return;
   }
 
@@ -233,14 +241,6 @@ class TpuDeviceGuardImpl final : public c10::impl::DeviceGuardImplInterface {
   void ValidateDevice(c10::Device d) const;
 };
 
-// Returns whether this process may reach a TPU through a device node: TPU
-// device paths are configured explicitly, or a TPU device node exists at the
-// default paths (see HasTpuDeviceNodes()). If not, initializing the TPU runtime
-// is assumed to fail. Does not initialize the TPU runtime.
-[[nodiscard]] bool MayReachTpuDevice() {
-  return HasCustomTpuDevicePaths() || HasTpuDeviceNodes();
-}
-
 }  // namespace
 
 c10::DeviceType TpuDeviceGuardImpl::Type() const {
@@ -300,80 +300,66 @@ c10::Stream TpuDeviceGuardImpl::ExchangeStream(c10::Stream s) const {
     return s;
   }
 
-  // Explanation: CUDA users expect that work on a stream begins as soon as
-  // the op or transfer is called.
-  //
-  // Strictly speaking, anything which depends on the completion of another
-  // stream should use syncs or waits, to avoid reading uninitialized data
-  // (on CUDA) or crashing due to unresolved dependencies (on TPU).
-  //
-  // In practice though, users may not be this defensive and assume that work on
-  // stream that was started sufficiently long ago has completed. In TorchTPU's
-  // DeferAndFuse mode, work on a stream can remain deferred indefinitely until
-  // something forces it to materialize.
-  //
-  // Defensively materializing on exiting a stream means that any cross-stream
-  // dependencies after this point will have the ability to await the result,
-  // even without an explicit wait or sync.
-  //
-  // Additionally, we block until materialization starts to prevent a race:
-  //   - Op X is dispatched on stream 1, and a MaterializeStream is queued on 1
-  //   - Op Y is dispatched on stream 2, and a MaterializeStream is queued on 2
-  //   - Op Z, which depends on Y, is dispatched on stream 1, and another
-  //     MaterializeStream is queued on 1
-  //   - The MaterializationWorker wakes up, and sees that stream 1 needs to
-  //     be materialized. It attempts to materialize both X and Z, but fails,
-  //     because Z depends on Y, which has not yet been started.
-  // By blocking on the exit from stream 2 until Y's materialization is queued,
-  // Z's materialization cannot race its inputs, even if Y hasn't finished.
-  TT_ASSIGN_OR_THROW(EventSnapshot snapshot,
-                     MaterializeStream(s.device_index(), old_stream_id,
-                                       MaterializationReason::kExplicitSync));
-  TT_THROW_IF_ERROR(snapshot.BlockUntilStarted());
-  // Because we're dropping this snapshot without returning it to the user, any
-  // errors would be lost if we only chained the OkCallback. To ensure all
-  // errors are raised correctly we inject the full completion future into the
-  // stream so errors are picked up by the next snapshot.
-  internal::MarkStreamActive(s.device_index(), old_stream_id,
-                             snapshot.completion_future());
+  // While a graph capture is active, switch streams without materializing:
+  // deferred ops on capturing streams belong to the graph and must not execute.
+  if (IsGraphCaptureActive()) {
+    return c10::Stream(c10::Stream::UNSAFE, s.device(), old_stream_id);
+  }
+
+  if (GetBooleanEnvOnce<kTorchTpuInternalBlockOnStreamExitEnvVar>().value_or(
+          true)) {
+    // Defensively block the calling thread until all deferred ops on the old
+    // stream have started execution. This ensures that any distributed
+    // collectives issued by the calling thread will be executed in the exact
+    // order as they were issued, even if they are on different streams.
+    //
+    // Normally this is not necessary in eager mode; collectives have waits
+    // inserted automatically (see GlobalCollectivesOrder in events_queue.cc).
+    // But it can be enabled for safety at the cost of performance for users
+    // with both compiled collectives and multiple uncoordinated streams.
+    TT_ASSIGN_OR_THROW(EventSnapshot snapshot,
+                       MaterializeStream(s.device_index(), old_stream_id,
+                                         MaterializationReason::kExplicitSync));
+    TT_THROW_IF_ERROR(snapshot.BlockUntilStarted());
+    // Because we're dropping this snapshot without returning it to the user,
+    // any errors would be lost if we only chained the OkCallback. To ensure all
+    // errors are raised correctly we inject the full completion future into
+    // the stream so errors are picked up by the next snapshot.
+    internal::MarkStreamActive(s.device_index(), old_stream_id,
+                               snapshot.completion_future());
+  } else {
+    // Exiting a stream context acts as a natural graph break; this ensures that
+    // the work created on the old stream will eventually be executed.
+    TT_THROW_IF_ERROR(EagerlyExecuteStream(
+        s.device_index(), old_stream_id, MaterializationReason::kExplicitSync));
+  }
+
   return c10::Stream(c10::Stream::UNSAFE, s.device(), old_stream_id);
 }
 
 c10::DeviceIndex TpuDeviceGuardImpl::deviceCount() const noexcept {
   // The autograd engine calls this on the first backward() in every process,
   // even for CPU-only graphs, and sizes its device threads once from the
-  // result, so a wrong 0 breaks a later TPU backward(). Initializing the
-  // runtime on a host without TPUs can be very slow before it fails, though. A
-  // process without TPU device nodes cannot use a TPU, so initialization would
-  // fail and this would return 0 anyway; return 0 without trying. If device
-  // paths are configured explicitly, they may point elsewhere, so initialize as
-  // usual. CheckTpuDeviceNodesAfterInitialization() logs an error if the
-  // runtime initializes on a host where this would return 0.
+  // result, so a wrong 0 breaks a later TPU backward(). On a host without TPU
+  // device nodes, PjrtBackend fails to initialize right away (see
+  // MayReachTpuDevice() in environment.h), so this returns 0 without the slow
+  // runtime initialization.
   //
   // Future work:
-  // - Device nodes at non-default paths other than those configured explicitly
-  //   are not detected.
-  // - TPU device-plugin setups (VBAR_CONTROL_SERVICE_URL) are assumed to still
-  //   expose /dev/vfio; this is unverified.
-  // - CPU hosts with non-TPU VFIO or accel devices still pay the initialization
-  //   cost (slow but correct).
-  // - TpuHooksInterface::isAvailable() still initializes the runtime, and is
-  //   reached via torch._C._get_accelerator() when torch.distributed or FSDP
-  //   pick a default device. The same check could guard it.
   // - A CPU-only backward() on a TPU host still initializes the runtime and
   //   holds the TPUs, so forking afterwards is unsafe.
   // - Before initialization, Python's device_count() counts TPUs by PCI device
   //   ID, so it can disagree with this for TPUs whose IDs are not yet listed.
-  if (!PjrtBackend::GetInstance().IsInitialized() && !MayReachTpuDevice()) {
-    return 0;
-  }
   // This method is noexcept, so initialization errors cannot be thrown.
   const absl::StatusOr<xla::PjRtClient* absl_nonnull> pjrt_client_or =
       PjrtBackend::GetInstance().GetClient();
   if (!pjrt_client_or.ok()) {
-    ABSL_LOG_FIRST_N(WARNING, 1)
-        << "TpuDeviceGuardImpl::deviceCount: PjRt backend unavailable: "
-        << pjrt_client_or.status();
+    // Stay quiet on hosts without TPU device nodes, where this is expected.
+    if (PjrtBackend::GetInstance().IsTpuReachable()) {
+      ABSL_LOG_FIRST_N(WARNING, 1)
+          << "TpuDeviceGuardImpl::deviceCount: PjRt backend unavailable: "
+          << pjrt_client_or.status();
+    }
     return 0;
   }
   return static_cast<c10::DeviceIndex>(
@@ -388,16 +374,29 @@ c10::Stream TpuDeviceGuardImpl::GetDefaultStream(c10::Device d) const {
 void TpuDeviceGuardImpl::Record(void** event, const c10::Stream& stream,
                                 const c10::DeviceIndex device_index,
                                 const c10::EventFlag flag) const {
-  if (*event != nullptr) {
-    this->destroyEvent(*event, device_index);
-  }
+  // TODO(cbasile): Record events on streams captured into a graph, so that
+  // graphs can fork work onto other streams and join it back, like CUDA graphs.
+  TT_CHECK_THROW(!IsGraphCaptureActive(), error::kPythonNotImplementedError)
+      << "recording events while capturing a graph is not supported yet";
   TT_ASSIGN_OR_THROW(EventSnapshot snapshot,
                      MaterializeStream(stream.device_index(), stream.id(),
                                        MaterializationReason::kExplicitSync));
-  TT_THROW_IF_ERROR(snapshot.BlockUntilStarted());
-  *event = new EventSnapshot(std::move(snapshot));
+  // The previous snapshot is destroyed only once the new one exists, so that
+  // the event remains valid if recording fails.
+  auto* new_snapshot = new EventSnapshot(std::move(snapshot));
+  if (*event != nullptr) {
+    this->destroyEvent(*event, device_index);
+  }
+  *event = new_snapshot;
 }
 void TpuDeviceGuardImpl::Block(void* event, const c10::Stream& stream) const {
+  // TODO(cbasile): Support cross-stream waits on events recorded during graph
+  // capture, while still invalidating capture on external events like CUDA.
+  if (IsStreamCapturing(stream)) {
+    TT_THROW_IF_ERROR(InvalidateActiveGraphCapture(
+        TT_ERROR(error::kPythonNotImplementedError)
+        << "cross-stream waits in captured graphs are not supported yet"));
+  }
   EventSnapshot* snapshot = reinterpret_cast<EventSnapshot*>(event);
   c10::DeviceIndex device_index = stream.device_index();
   c10::StreamId stream_id = stream.id();
@@ -405,13 +404,44 @@ void TpuDeviceGuardImpl::Block(void* event, const c10::Stream& stream) const {
 }
 
 bool TpuDeviceGuardImpl::QueryEvent(void* event) const {
+  // Like CUDA, which does not permit potentially synchronizing calls during
+  // graph capture.
+  if (IsGraphCaptureActive()) {
+    TT_THROW_IF_ERROR(InvalidateActiveGraphCapture(
+        TT_ERROR(error::kFailedPrecondition)
+        << "cannot query events while capturing a graph"));
+  }
   EventSnapshot* snapshot = reinterpret_cast<EventSnapshot*>(event);
   TT_ASSIGN_OR_THROW(bool ready, snapshot->Query());
   return ready;
 }
 bool TpuDeviceGuardImpl::QueryStream(const c10::Stream& stream) const {
-  TT_WARN_ONCE(WarningCategory::kTorchTpu, "queryStream not yet implemented.");
-  return true;
+  // Like CUDA, which does not permit potentially synchronizing calls during
+  // graph capture.
+  if (IsGraphCaptureActive()) {
+    TT_THROW_IF_ERROR(InvalidateActiveGraphCapture(
+        TT_ERROR(error::kFailedPrecondition)
+        << "cannot query streams while capturing a graph"));
+  }
+  const QueryStreamResult query_result =
+      QueryStreamImpl(stream.device_index(), stream.id());
+  if (query_result == QueryStreamResult::kNeedsMaterialize) {
+    // If the user is busy-waiting on a stream by calling queryStream() in a
+    // loop, we need to ensure it completes eventually. If there are any
+    // residual DeferredOps in the stream, we need to kick off a background
+    // materialization to ensure they start executing.
+    const EagerMode eager_mode = GetEagerMode();
+    if (eager_mode != EagerMode::kInternalCompileFxGraph &&
+        eager_mode != EagerMode::kInternalDeferAll) {
+      TT_THROW_IF_ERROR(
+          EagerlyExecuteStream(stream.device_index(), stream.id(),
+                               MaterializationReason::kExplicitSync));
+    }
+  }
+  // Both successful and unsuccessful completion states are considered as
+  // "ready".
+  return (query_result == QueryStreamResult::kSuccess ||
+          query_result == QueryStreamResult::kError);
 }
 void TpuDeviceGuardImpl::SynchronizeStream(const c10::Stream& stream) const {
   TT_ASSIGN_OR_THROW(EventSnapshot snapshot,
@@ -435,6 +465,12 @@ void TpuDeviceGuardImpl::destroyEvent(
 }
 
 void TpuDeviceGuardImpl::SynchronizeEvent(void* event) const {
+  // Like CUDA, which does not permit synchronizing calls during graph capture.
+  if (IsGraphCaptureActive()) {
+    TT_THROW_IF_ERROR(InvalidateActiveGraphCapture(
+        TT_ERROR(error::kFailedPrecondition)
+        << "cannot synchronize events while capturing a graph"));
+  }
   EventSnapshot* snapshot = reinterpret_cast<EventSnapshot*>(event);
   TT_THROW_IF_ERROR(snapshot->Synchronize());
 }
@@ -445,7 +481,9 @@ double TpuDeviceGuardImpl::ElapsedTime(
   EventSnapshot* end = reinterpret_cast<EventSnapshot*>(event2);
   TT_ASSIGN_OR_THROW(bool start_ready, start->Query());
   TT_ASSIGN_OR_THROW(bool end_ready, end->Query());
-  TT_CHECK_THROW(start_ready && end_ready, error::kFailedPrecondition)
+  TT_CHECK_THROW(  // ERROR_COV_INFEASIBLE=InlineEvent::elapsedTime checks
+                   // query() first
+      start_ready && end_ready, error::kFailedPrecondition)
       << "both events must be completed before calculating elapsed time";
   TT_ASSIGN_OR_THROW(std::chrono::steady_clock::time_point start_time,
                      start->CompletionTime());
@@ -468,13 +506,20 @@ struct TORCH_API TpuHooksInterface : public at::PrivateUse1HooksInterface {
 
   const at::Generator& getDefaultGenerator(
       c10::DeviceIndex device_index) const override {
-    return GetDefaultDeviceGenerator(device_index);
+    return TranslateTtErrorToC10Error([device_index]() -> const at::Generator& {
+      TT_ASSIGN_OR_THROW(at::Generator * gen,
+                         GetDefaultDeviceGenerator(device_index));
+      return *gen;
+    });
   }
 
   void init() const override {}
 
   at::Generator getNewGenerator(c10::DeviceIndex device_index) const override {
-    return MakeDeviceGenerator(device_index);
+    return TranslateTtErrorToC10Error([device_index]() -> at::Generator {
+      TT_ASSIGN_OR_THROW(at::Generator gen, MakeDeviceGenerator(device_index));
+      return gen;
+    });
   }
 
   bool hasPrimaryContext(c10::DeviceIndex device_index) const override {
@@ -498,6 +543,8 @@ struct TORCH_API TpuHooksInterface : public at::PrivateUse1HooksInterface {
         (IgnoreInCacheKey(storage, "Doesn't affect SHLO"),
          IgnoreInCacheKey(new_bytes, "Doesn't affect SHLO")),
         {
+          TT_THROW_IF_ERROR(
+              ValidateStorageResizableDuringGraphCapture(storage));
           const size_t current_bytes = storage.nbytes();
           TT_ASSIGN_OR_THROW(const DeviceBufferRef old_buffer_ref,
                              GetBaseBuffer(storage));
@@ -518,7 +565,8 @@ struct TORCH_API TpuHooksInterface : public at::PrivateUse1HooksInterface {
                 CreateEmptyDeviceBufferRef({new_numel}, element_type));
             c10::DataPtr data_ptr =
                 MakeDataPtr(std::move(buffer_ref), storage.device().index());
-            storage.set_data_ptr(std::move(data_ptr));
+            TT_THROW_IF_ERROR(
+                ReplaceStorageDataPtr(storage, std::move(data_ptr)));
             storage.set_nbytes(new_bytes);
             return;
           }
@@ -551,14 +599,17 @@ struct TORCH_API TpuHooksInterface : public at::PrivateUse1HooksInterface {
           new_tensor.copy_(
               dummy_tensor.slice(/*dim=*/0, /*start=*/0, /*end=*/new_numel));
           // Transfers the new tensor's storage pointer to the original storage.
-          storage.set_data_ptr(new_tensor.storage().set_data_ptr({}));
+          TT_THROW_IF_ERROR(ReplaceStorageDataPtr(
+              storage, new_tensor.storage().set_data_ptr({})));
           storage.set_nbytes(new_bytes);
         });
   }
 
   bool isAvailable() const override {
-    TT_THROW_IF_ERROR(PjrtBackend::GetInstance().EnsureInitialized());
-    return true;
+    return TranslateTtErrorToC10Error([]() -> bool {
+      TT_THROW_IF_ERROR(PjrtBackend::GetInstance().EnsureInitialized());
+      return true;
+    });
   }
 };
 
@@ -574,29 +625,9 @@ at::PrivateUse1HooksInterface* GetTpuHooks() {
 
 }  // namespace
 
-void CheckTpuDeviceNodesAfterInitialization() {
-  // Without a reachable TPU device, TpuDeviceGuardImpl::deviceCount() returns 0
-  // without initializing the runtime, on the assumption that initialization
-  // would fail. The runtime just initialized successfully, so check that
-  // assumption.
-  if (MayReachTpuDevice()) {
-    return;
-  }
-  ABSL_LOG_FIRST_N(ERROR, 1)
-      << "The TPU runtime initialized successfully, but no TPU device node "
-         "was found (checked /dev/vfio/<group>, /dev/vfio/devices/*, "
-         "/dev/accel*, /dev/accel/*, /dev_borg/accel* and /dev_borg/accel/*, "
-         "counting accel nodes only if their major is registered in "
-         "/proc/devices) and no TPU device paths are configured explicitly. "
-         "On this host, torch_tpu reports 0 TPU devices to PyTorch's device "
-         "guard (deviceCount()) before the runtime is initialized, e.g. on "
-         "the first backward() of a process. Please file a bug at "
-         "https://github.com/google-pytorch/torch_tpu/issues with the TPU "
-         "device paths of this host.";
-}
-
 absl::Status AddTpuHooks() {
   at::RegisterPrivateUse1HooksInterface(GetTpuHooks());
+  RegisterTpuGraphImpl();
 
   return absl::OkStatus();
 }

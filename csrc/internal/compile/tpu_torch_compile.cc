@@ -38,7 +38,6 @@
 #include "absl/log/absl_check.h"
 #include "absl/log/absl_log.h"
 #include "absl/status/statusor.h"
-#include "absl/strings/escaping.h"
 #include "absl/strings/str_cat.h"
 #include "absl/types/span.h"
 #include "c10/core/Device.h"
@@ -66,6 +65,7 @@
 #include "csrc/eager/tensor_to_buffer.h"
 #include "csrc/internal/compile/compiled_mode.h"
 #include "csrc/internal/compile/dispatch_scan.h"
+#include "csrc/internal/compile/dispatch_while_loop.h"
 #include "csrc/internal/dynamism/dynamism_ops.h"
 #include "csrc/ops/op_builder_utils.h"
 #include "csrc/ops/op_names.h"
@@ -89,6 +89,7 @@
 #include "mlir/Parser/Parser.h"
 #include "mlir/Support/LLVM.h"
 #include "mlir/Support/WalkResult.h"
+#include "pybind11/native_enum.h"
 #include "pybind11/pybind11.h"
 #include "pybind11/stl.h"
 #include "stablehlo/integrations/cpp/builder/AttrTypeBuilderUtil.h"
@@ -335,7 +336,7 @@ std::vector<std::optional<PyLayout>> ToPyLayouts(
 
 std::optional<PyLayout> PyGetDeviceLayoutIfMaterialized(
     const at::Tensor& tensor) {
-  auto buffer_ref_or = GetBufferWithoutCreatingView(tensor);
+  auto buffer_ref_or = PeekBufferWithoutCreatingView(tensor);
   if (!buffer_ref_or.ok()) {
     TT_THROW_TT_ERROR_(buffer_ref_or.status(), TT_SOURCE_LOCATION);
   }
@@ -378,7 +379,8 @@ PyLayout PyGetDefaultLayout(at::ScalarType dtype,
   std::optional<SmallInt64Vector> unpacked_shape;
   if (dtype == at::kFloat4_e2m1fn_x2) {
     TT_CHECK_THROW(!shape.empty(), error::kInvalidArgument)
-        << "tensors of float4_e2m1fn_x2 dtype must be at least 1D";
+        << "expected tensors of float4_e2m1fn_x2 dtype to have at least 1 "
+           "dimension, got 0";
     unpacked_shape = CopyIntVector(shape);
     unpacked_shape->back() *= 2;
     xla_shape = *unpacked_shape;
@@ -399,7 +401,7 @@ std::optional<PyLayout> PyGetNonDefaultDeviceLayout(const at::Tensor& tensor) {
     return std::nullopt;
   }
   absl::StatusOr<std::optional<DeviceBufferRef>> existing_buffer =
-      GetBufferWithoutCreatingView(tensor);
+      PeekBufferWithoutCreatingView(tensor);
   if (!existing_buffer.ok() || !existing_buffer->has_value()) {
     return std::nullopt;
   }
@@ -439,7 +441,7 @@ std::optional<PyLayout> PyGetNonDefaultDeviceLayout(const at::Tensor& tensor) {
 
 bool PyIsDeviceShapeDynamic(const at::Tensor& tensor) {
   TT_ASSIGN_OR_THROW(std::optional<DeviceBufferRef> buffer_ref,
-                     GetBufferWithoutCreatingView(tensor));
+                     PeekBufferWithoutCreatingView(tensor));
   return buffer_ref.has_value() && buffer_ref->on_device_shape_is_dynamic();
 }
 
@@ -487,7 +489,9 @@ std::shared_ptr<ContextedModule> PyBuildMlir(
   mlir::BaseScopedDiagnosticHandler diag_handler(&module.context());
   if (failed(mlir::verify(module.get()))) {
     TT_THROW_IF_ERROR(
-        TT_ERROR(error::kInternal)
+        TT_ERROR(  // ERROR_COV_INFEASIBLE=BuildMlirModule produces valid MLIR
+                   // or returns an error earlier.
+            error::kInternal)
         << "MLIR module is invalid:\n"
         << diag_handler.ConsumeStatus().message() << "\n"
         << DebugString(module.get(), DebugStringOptions::kEnableDebugInfo));
@@ -514,7 +518,9 @@ std::shared_ptr<ContextedModule> PyParseMlirText(const std::string& mlir_text) {
 
   if (failed(mlir::verify(module.get()))) {
     TT_THROW_IF_ERROR(
-        TT_ERROR(error::kInternal)
+        TT_ERROR(  // ERROR_COV_INFEASIBLE=mlir::parseSourceString already
+                   // verifies the module during parsing.
+            error::kInternal)
         << "MLIR module is invalid.\n"
         << DebugString(module.get(), DebugStringOptions::kEnableDebugInfo));
   }
@@ -819,7 +825,7 @@ at::Generator PyMakeExportModeDeviceGenerator(const at::Generator& orig_gen) {
 // Registers an export-mode generator override for GetDefaultDeviceGenerator().
 void PySetExportModeDefaultDeviceGenerator(c10::optional<at::Generator> gen,
                                            const c10::DeviceIndex idx) {
-  SetExportModeDefaultDeviceGenerator(std::move(gen), idx);
+  TT_THROW_IF_ERROR(SetExportModeDefaultDeviceGenerator(std::move(gen), idx));
 }
 
 // Clears all registered export-mode default generator overrides.
@@ -978,7 +984,7 @@ absl::StatusOr<CompileResult> CompileModuleWithCache(
   // builder.
   if (build_mlir_module || is_caching_disabled) {
     TT_ASSIGN_OR_RETURN(contexted_module, ContextedModule::Make(builder),
-                        _ << "failed to build MLIR module");
+                        _.SetPrepend() << "failed to build MLIR module: ");
   }
 
   if (is_caching_disabled) {
@@ -998,8 +1004,8 @@ absl::StatusOr<CompileResult> CompileModuleWithCache(
       CompiledKernel compiled_kernel,
       CompilationCache::GetInstance().GetOrCompile(
           cache_key, input_shapes, output_shapes, std::move(builder),
-          std::move(compile_options), UnboundedKernelPolicy::kDisallow,
-          compile_dynamic_adapter));
+          std::move(compile_options),
+          /*unbounded_dynamic_op_info=*/std::nullopt, compile_dynamic_adapter));
 
   TT_ASSIGN_OR_RETURN(SharedLoadedExecutableWithMetadata executable,
                       compiled_kernel.fixed_shape_kernel.get(),
@@ -1053,7 +1059,7 @@ void PyPrecompilePadModule(const std::vector<TensorInfo>& tensor_info,
                          cache_key, runtime_input_shapes, padded_input_shapes,
                          std::move(pad_builder),
                          std::move(compilation_spec.xla_compile_options),
-                         UnboundedKernelPolicy::kDisallow));
+                         /*unbounded_dynamic_op_info=*/std::nullopt));
 }
 
 // Returns a CompileResult containing the executable and optionally the MLIR
@@ -1168,7 +1174,7 @@ CompileResult PyGetDynamicPadModule(
   std::optional<ContextedModule> contexted_module;
 
   TT_ASSIGN_OR_THROW(contexted_module, ContextedModule::Make(pad_builder),
-                     _ << "failed to build MLIR module");
+                     _.SetPrepend() << "failed to build MLIR module: ");
 
   TT_ASSIGN_OR_THROW(
       SharedLoadedExecutableWithMetadata executable,
@@ -1219,7 +1225,7 @@ void PyPrecompileSliceModule(
                          cache_key, inputs.input_shapes, inputs.output_shapes,
                          std::move(slice_builder),
                          std::move(compilation_spec.xla_compile_options),
-                         UnboundedKernelPolicy::kDisallow));
+                         /*unbounded_dynamic_op_info=*/std::nullopt));
 }
 
 // Returns a CompileResult containing the executable and optionally the MLIR
@@ -1353,7 +1359,7 @@ bool PyIsConstantTensor(const at::Tensor& tensor) {
       tensor.device().type() != GetPrivateUse1DeviceType()) {
     return false;
   }
-  auto buffer_ref_or = GetBufferWithoutCreatingView(tensor);
+  auto buffer_ref_or = PeekBufferWithoutCreatingView(tensor);
   if (!buffer_ref_or.ok() || !buffer_ref_or->has_value()) {
     return false;
   }
@@ -1388,9 +1394,9 @@ at::Tensor ForceStrides(const at::Tensor& tensor,
                         const Dimensions& target_strides,
                         int64_t target_storage_offset) {
   TT_CHECK_THROW(tensor.dim() == target_strides.size(), error::kInvalidArgument)
-      << "target strides must have the same number of dimensions "
-      << "as the tensor, got " << tensor.ndimension() << " and "
-      << target_strides.size();
+      << "expected target strides to have the same number of dimensions as "
+      << "the tensor, got " << target_strides.size() << " vs "
+      << tensor.ndimension();
   TT_CHECK_THROW(target_storage_offset >= 0, error::kInvalidArgument)
       << "expected target_storage_offset to be >= 0, got "
       << target_storage_offset;
@@ -2050,7 +2056,9 @@ class CompiledExecutableRunner {
     absl::InlinedVector<at::Generator, 2> generators;
     UnpackInputTensorPointers(args_ptr, &argument_tensor_ptrs, &generators);
     if (updates_default_generator_state_) {
-      generators.push_back(GetDefaultDeviceGenerator(-1));
+      TT_ASSIGN_OR_THROW(at::Generator * default_gen,
+                         GetDefaultDeviceGenerator(-1));
+      generators.push_back(*default_gen);
     }
 
     // Fast path for deterministic / RNG-free executables: dispatch directly to
@@ -2257,14 +2265,17 @@ TT_PYBIND11_MODULE(tpu_torch_compile, m) {
           "loaded at, or None if it was loaded for the full topology. Pass it "
           "to load_serialized_executable to load the executable again, e.g. "
           "after pickling.")
-      .def("fingerprint_executable",
-           [](const LoadedExecutableWithMetadata& executable) -> std::string {
-             TT_ASSIGN_OR_THROW(
-                 const std::string fingerprint,
-                 executable.GetExecutable()->FingerprintExecutable(),
-                 _.SetPrepend() << "failed to get executable fingerprint: ");
-             return absl::BytesToHexString(fingerprint);
-           });
+      .def(
+          "executable_unique_identifier",
+          [](const LoadedExecutableWithMetadata& executable) -> std::string {
+            TT_ASSIGN_OR_THROW(
+                const std::string unique_identifier,
+                executable.unique_identifier(),
+                _.SetPrepend()
+                    << "failed to get executable unique identifier: ");
+            return unique_identifier;
+          },
+          "The unique identifier of the executable.");
 
   PyBindClass<xla::PjRtLoadedExecutable,  // NOLINT(bugprone-unused-raii)
               std::shared_ptr<xla::PjRtLoadedExecutable>>(
@@ -2468,6 +2479,12 @@ TT_PYBIND11_MODULE(tpu_torch_compile, m) {
   m.def("pop_name_scopes", &PyPopNameScopes,
         "Pops the top name scope hierarchy from the name scope stack, "
         "restoring the previous hierarchy.");
+  PyBindClass<ContextManagerNode,  // NOLINT(bugprone-unused-raii)
+              std::shared_ptr<ContextManagerNode>>(m, "ContextStateSnapshot");
+  m.def("capture_context_state", &CaptureContextState);
+  m.def("push_context_state_snapshot", &PushContextStateSnapshot,
+        py::arg("snapshot"));
+  m.def("pop_context_state_snapshot", &PopContextStateSnapshot);
   m.def("serialize_executable", PySerializeExecutable, py::arg("executable"),
         "Serializes a PjRtLoadedExecutable to bytes for caching.");
   m.def("load_serialized_executable", PyLoadSerializedExecutable,
@@ -2508,11 +2525,15 @@ TT_PYBIND11_MODULE(tpu_torch_compile, m) {
         "but with the given strides and storage offset, copying "
         "data as necessary.");
 
-  py::enum_<HandshakeStage>(GetPyBindHandle(m), "HandshakeStage")
+  py::native_enum<HandshakeStage>(
+      // TODO(b/593055793): Pass GetPyBindHandle(m) directly.
+      py::reinterpret_borrow<py::object>(GetPyBindHandle(m)), "HandshakeStage",
+      "enum.Enum")
       .value("OFF", HandshakeStage::kOff)
       .value("COMPILE_STAGE", HandshakeStage::kCompileStage)
       .value("DISPATCH_STAGE", HandshakeStage::kDispatchStage)
-      .export_values();
+      .export_values()
+      .finalize();
 
   m.def("get_handshake_stage_env_var_once", &GetHandshakeStageEnvVarOnce,
         "Returns configured handshake stage.");
@@ -2523,10 +2544,14 @@ TT_PYBIND11_MODULE(tpu_torch_compile, m) {
       py::arg("input"),
       "Returns 64-bit unsigned integer fingerprint of input string.");
 
-  py::enum_<ScanDirection>(GetPyBindHandle(m), "ScanDirection")
+  py::native_enum<ScanDirection>(
+      // TODO(b/593055793): Pass GetPyBindHandle(m) directly.
+      py::reinterpret_borrow<py::object>(GetPyBindHandle(m)), "ScanDirection",
+      "enum.Enum")
       .value("kForward", ScanDirection::kForward)
       .value("kReverse", ScanDirection::kReverse)
-      .export_values();
+      .export_values()
+      .finalize();
   m.def("create_scan_op", &PyCreateScanOp, py::arg("inits"), py::arg("inputs"),
         py::arg("body_module"), py::arg("scan_direction"), py::arg("dummy_ys"),
         py::arg("num_scan_inputs"),
@@ -2535,6 +2560,11 @@ TT_PYBIND11_MODULE(tpu_torch_compile, m) {
         py::arg("inputs"), py::arg("body_module"), py::arg("scan_direction"),
         py::arg("dim"), py::arg("num_scan_inputs"),
         "Creates a deferred associative scan operation and returns the output "
+        "tensors.");
+  m.def("create_while_loop_op", &PyCreateWhileLoopOp, py::arg("carries"),
+        py::arg("additional_inputs"), py::arg("cond_module"),
+        py::arg("body_module"),
+        "Creates a deferred while_loop operation and returns the final carry "
         "tensors.");
 }
 

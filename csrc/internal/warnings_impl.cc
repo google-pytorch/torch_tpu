@@ -18,6 +18,7 @@
 
 #include "csrc/common/pybind_error_utils.h"
 #include "csrc/common/warnings.h"
+#include "pybind11/native_enum.h"
 #include "pybind11/pybind11.h"
 
 namespace torch_tpu {
@@ -25,7 +26,10 @@ namespace torch_tpu {
 // Exposes the TorchTPU warning categories of common/warnings.h to Python, so
 // that Python and C++ warnings share the same message prefixes.
 TT_PYBIND11_MODULE(warnings_impl, m) {
-  pybind11::enum_<WarningCategory>(GetPyBindHandle(m), "WarningCategory")
+  pybind11::native_enum<WarningCategory>(
+      // TODO(b/593055793): Pass GetPyBindHandle(m) directly.
+      pybind11::reinterpret_borrow<pybind11::object>(GetPyBindHandle(m)),
+      "WarningCategory", "enum.Enum")
       .value("TORCH_TPU", WarningCategory::kTorchTpu)
       .value("PERFORMANCE", WarningCategory::kPerformance)
       .value("UNOPTIMIZED_BUILD", WarningCategory::kUnoptimizedBuild)
@@ -34,7 +38,8 @@ TT_PYBIND11_MODULE(warnings_impl, m) {
       .value("API_STAGE", WarningCategory::kApiStage)
       .value("INTERNAL_API", WarningCategory::kInternalApi)
       .value("EXPERIMENTAL_API", WarningCategory::kExperimentalApi)
-      .value("DEPRECATED_API", WarningCategory::kDeprecatedApi);
+      .value("DEPRECATED_API", WarningCategory::kDeprecatedApi)
+      .finalize();
   m.def(
       "get_warning_prefix",
       [](WarningCategory category) {

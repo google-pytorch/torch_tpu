@@ -272,16 +272,36 @@ torch_tpu_cc_library(
 )
 
 torch_tpu_cc_library(
-    name = "pybind_error_utils",
-    hdrs = ["pybind_error_utils.h"],
+    name = "api_error_utils",
+    hdrs = ["api_error_utils.h"],
     deps = [
         ":error_utils",
         "//csrc/ops:python_context",
+    ],
+)
+
+torch_tpu_cc_library(
+    name = "pybind_error_utils",
+    hdrs = ["pybind_error_utils.h"],
+    deps = [
+        ":api_error_utils",
         "//shims/pybind11",
         "//shims/torch:torch_headers",
         "//shims/torch/torch/headeronly:torch_headeronly",
         "@com_google_absl//absl/log:absl_check",
         "@com_google_absl//absl/strings",
+    ],
+)
+
+torch_tpu_cc_library(
+    name = "mlir_error_utils",
+    srcs = ["mlir_error_utils.cc"],
+    hdrs = ["mlir_error_utils.h"],
+    deps = [
+        ":error_utils",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/strings",
+        "@xla//xla/mlir/utils:error_util",
     ],
 )
 
@@ -295,7 +315,6 @@ torch_tpu_cc_library(
         ":to_string",
         "//csrc/eager:device_buffer",
         "//shims/torch:aten_headers",
-        "@com_google_absl//absl/algorithm:container",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/types:span",
@@ -313,18 +332,21 @@ torch_tpu_cc_test(
     deps = [
         ":cache_key",
         ":env_vars",
+        ":error_test_utils",
         ":error_utils",
         ":status_builder",
         ":status_test_utils",
         "//csrc/common:oss_test_main",
         "//csrc/eager:eager_mode",
         "//csrc/ops:op_names",
+        "//csrc/ops:python_context",
         "//csrc/ops/macros:kernel",
         "//shims/torch/c10/util:base_headers",
         "@com_google_absl//absl/log:absl_check",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/strings:cord",
         "@com_google_absl//absl/types:span",
     ],
 )
@@ -347,6 +369,18 @@ torch_tpu_cc_test(
         ":pybind_error_utils",
         "//csrc/common:oss_test_main",
         "//shims/torch/c10/util:base_headers",
+    ],
+)
+
+torch_tpu_cc_test(
+    name = "mlir_error_utils_test",
+    srcs = ["mlir_error_utils_test.cc"],
+    deps = [
+        ":error_utils",
+        ":mlir_error_utils",
+        "//csrc/common:oss_test_main",
+        "@llvm-project//mlir:IR",
+        "@xla//xla/mlir/utils:error_util",
     ],
 )
 
@@ -433,16 +467,40 @@ torch_tpu_cc_library(
         "//csrc/pjrt:pjrt_state",
         "@com_google_absl//absl/base:no_destructor",
         "@com_google_absl//absl/cleanup",
-        "@com_google_absl//absl/log:absl_check",
         "@com_google_absl//absl/log:absl_log",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/strings:str_format",
+        "@xla//xla/pjrt:pjrt_abi_version",
         "@xla//xla/pjrt:pjrt_client",
         "@xla//xla/pjrt:pjrt_device_dimensions",
         "@xla//xla/pjrt:pjrt_executable",
+        "@xla//xla/pjrt/proto:pjrt_abi_version_proto_cc",
         "@xla//xla/tsl/platform:env",
+    ],
+)
+
+torch_tpu_cc_test(
+    name = "compilation_cache_utils_test",
+    srcs = ["compilation_cache_utils_test.cc"],
+    exec_properties = {
+        "cpp_link.mem": "16g",  # Needed for asan.
+    },
+    requires_libtpu = True,
+    deps = [
+        ":compilation_cache_utils",
+        ":error_utils",
+        ":status_test_utils",
+        "//csrc/common:oss_test_main",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_matchers",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/types:span",
+        "@xla//xla/pjrt:pjrt_abi_version",
+        "@xla//xla/pjrt:pjrt_client",
+        "@xla//xla/pjrt:pjrt_common",
+        "@xla//xla/pjrt/proto:pjrt_abi_version_proto_cc",
     ],
 )
 
@@ -528,6 +586,7 @@ torch_tpu_cc_test(
         ":dimension_types",
         ":env_vars",
         ":error_utils",
+        ":status_test_utils",
         ":tier2_compilation_cache",
         ":unique_file_descriptor",
         "//csrc/common:oss_test_main",
@@ -537,6 +596,7 @@ torch_tpu_cc_test(
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/time",
+        "@xla//xla/pjrt:pjrt_client",
     ],
 )
 
@@ -728,7 +788,6 @@ torch_tpu_cc_library(
     hdrs = ["tier3_compilation_cache.h"],
     deps = [
         ":cache_key",
-        ":compilation",
         ":compilation_cache_utils",
         ":env_vars",
         ":error_utils",
@@ -739,8 +798,6 @@ torch_tpu_cc_library(
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",
-        "@xla//xla/pjrt:pjrt_device_dimensions",
-        "@xla//xla/pjrt:pjrt_executable",
         "@xla//xla/tsl/platform:env",
         "@xla//xla/tsl/platform/cloud:gcs_file_system",  # buildcleaner: keep - for GCS support
     ] + add_internal_filesystem_dependencies(),
@@ -998,6 +1055,7 @@ torch_tpu_cc_test(
         "//shims/torch/c10/util:base_headers",
         "//shims/torch/torch/headeronly:torch_headeronly",
         "@com_google_absl//absl/strings",
+        "@llvm-project//mlir:IR",
     ],
 )
 
@@ -1140,15 +1198,18 @@ torch_tpu_cc_library(
         ":dimension_types",
         ":dtype",
         ":error_utils",
+        ":macro_utils",
         ":to_string",
         ":utils",
         "//shims/torch:aten_headers",
         "//shims/torch:torch_headers",
         "//shims/torch/c10/core:base_headers",
         "//shims/torch/torch/headeronly:torch_headeronly",
+        "@com_google_absl//absl/base",
         "@com_google_absl//absl/log:absl_check",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/types:span",
         "@stablehlo//stablehlo/integrations/cpp/builder:attr_type_builder_util",
     ],
 )
@@ -1159,11 +1220,17 @@ torch_tpu_cc_test(
     deps = [
         ":aten_utils",
         ":dimension_types",
+        ":error_utils",
         ":status_test_utils",
         "//csrc/common:oss_test_main",
+        "//shims/torch",
+        "//shims/torch:aten",
+        "//shims/torch:aten_headers",
         "//shims/torch/c10/core:base_headers",
         "//shims/torch/c10/util:base_headers",
         "//shims/torch/torch/headeronly:torch_headeronly",
+        "@com_google_absl//absl/hash:hash_testing",
+        "@com_google_absl//absl/status:status_matchers",
         "@stablehlo//stablehlo/integrations/cpp/builder:attr_type_builder_util",
     ],
 )
@@ -1572,9 +1639,11 @@ torch_tpu_cc_library(
         ":compilation_spec",
         ":error_utils",
         ":shape",
+        "//csrc/ops:op_names",
         "@com_google_absl//absl/base:no_destructor",
         "@com_google_absl//absl/base:nullability",
         "@com_google_absl//absl/container:flat_hash_map",
+        "@com_google_absl//absl/functional:any_invocable",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/types:span",
@@ -1586,6 +1655,8 @@ torch_tpu_cc_library(
 torch_tpu_cc_test(
     name = "unbounded_dynamic_kernel_registry_test",
     srcs = ["unbounded_dynamic_kernel_registry_test.cc"],
+    # go/cppdebugflags#increasing-your-size-limits
+    exec_properties = {"cpp_link.mem": "16g"},  # multiline select
     requires_libtpu = True,
     deps = [
         ":cache_key",
@@ -1598,6 +1669,8 @@ torch_tpu_cc_test(
         ":shape",
         ":unbounded_dynamic_kernel_registry",
         "//csrc/common:oss_test_main",
+        "//csrc/experimental/precompiled_kernels:kernel_utils",
+        "//csrc/ops:op_names",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:status_matchers",
         "@com_google_absl//absl/status:statusor",
@@ -1701,6 +1774,7 @@ torch_tpu_cc_test(
         ":compilation",
         ":compilation_spec",
         ":compilation_test_helper",
+        ":context_manager",
         ":error_utils",
         ":excess_precision",
         ":mlir_test_modules",
@@ -1714,6 +1788,7 @@ torch_tpu_cc_test(
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:status_matchers",
         "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
         "@com_google_absl//absl/types:span",
         "@xla//xla:shape_util",
         "@xla//xla:xla_data_proto_cc",
@@ -1779,6 +1854,7 @@ torch_tpu_cc_test(
         "//csrc/common:contain",
         "//csrc/common:oss_test_main",
         "//csrc/ops:op_builder_utils",
+        "//csrc/ops:op_names",
         "//csrc/pjrt:pjrt_state",
         "//shims/torch:torch_headers",
         "@com_google_absl//absl/base:log_severity",
@@ -1819,6 +1895,8 @@ torch_tpu_cc_test(
         ":compilation",
         ":compilation_cache",
         ":compilation_cache_test_utils",
+        ":compilation_cache_utils",
+        ":compilation_spec",
         ":compile_options_key",
         ":dimension_types",
         ":env_vars",
@@ -1826,15 +1904,20 @@ torch_tpu_cc_test(
         ":shape",
         ":tier2_compilation_cache",
         ":tier3_compilation_cache",
+        ":unbounded_dynamic_kernel_registry",
         "//csrc/common:oss_test_main",
+        "//csrc/ops:op_names",
         "//csrc/pjrt:pjrt_state",
+        "@com_google_absl//absl/cleanup",
         "@com_google_absl//absl/log:absl_check",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/synchronization",
         "@com_google_absl//absl/time",
         "@llvm-project//mlir:IR",
         "@stablehlo//stablehlo/integrations/cpp/builder:attr_type_builder_util",
+        "@xla//xla/pjrt:pjrt_client",
         "@xla//xla/pjrt:pjrt_executable",
         "@xla//xla/pjrt/plugin/xla_tpu:xla_tpu_pjrt_client",  # buildcleaner: keep
     ],
@@ -1910,6 +1993,7 @@ torch_tpu_cc_test(
         "//csrc/pjrt:pjrt_state",
         "@com_google_absl//absl/log:absl_check",
         "@xla//xla/pjrt:pjrt_executable",
+        "@xla//xla/service:device_assignment",
     ],
 )
 
@@ -1927,7 +2011,6 @@ torch_tpu_cc_test(
     ],
     deps = [
         ":cache_key",
-        ":compilation",
         ":compilation_cache_utils",
         ":compilation_spec",
         ":dimension_types",
@@ -1938,6 +2021,7 @@ torch_tpu_cc_test(
         "//csrc/pjrt:pjrt_state",
         "@com_google_absl//absl/log:absl_check",
         "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",
     ],
 )
@@ -1964,7 +2048,6 @@ torch_tpu_cc_test(
     ),
     deps = [
         ":cache_key",
-        ":compilation",
         ":compilation_cache_utils",
         ":compilation_spec",
         ":dimension_types",
@@ -1975,6 +2058,7 @@ torch_tpu_cc_test(
         "//csrc/pjrt:pjrt_state",
         "@com_google_absl//absl/log:absl_check",
         "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",
     ],
 )
@@ -1999,7 +2083,6 @@ torch_tpu_cc_test(
     ),
     deps = [
         ":cache_key",
-        ":compilation",
         ":compilation_cache_utils",
         ":compilation_spec",
         ":env_vars",
@@ -2010,6 +2093,7 @@ torch_tpu_cc_test(
         "@com_google_absl//absl/log:absl_check",
         "@com_google_absl//absl/log:absl_log",
         "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",
         "@tsl//tsl/platform:path",
         "@xla//xla/tsl/platform:env",
@@ -2089,6 +2173,7 @@ torch_tpu_cc_test(
         "//csrc/common:oss_test_main",
         "//csrc/eager:eager_mode",
         "//shims/torch",
+        "//shims/torch/c10/util:base_headers",
         "@com_google_absl//absl/cleanup",
     ],
 )
@@ -2098,6 +2183,7 @@ torch_tpu_cc_library(
     hdrs = ["device_type.h"],
     deps = [
         "//shims/torch:torch_headers",
+        "//shims/torch/c10/core:base_headers",
         "//shims/torch/torch/headeronly:torch_headeronly",
     ],
 )
@@ -2123,6 +2209,16 @@ torch_tpu_cc_library(
     testonly = True,
     hdrs = ["status_test_utils.h"],
     deps = ["@com_google_googletest//:gtest"],
+)
+
+torch_tpu_cc_library(
+    name = "error_test_utils",
+    testonly = True,
+    hdrs = ["error_test_utils.h"],
+    deps = [
+        ":error_utils",
+        "@com_google_googletest//:gtest",
+    ],
 )
 
 torch_tpu_cc_test(

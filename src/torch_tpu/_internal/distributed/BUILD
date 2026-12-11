@@ -18,7 +18,6 @@
 
 load(
     "//build_files:build_defs.bzl",
-    "if_oss",
     "oss_target",
     "torch_tpu_package_end",
     "torch_tpu_py_library",
@@ -108,6 +107,15 @@ torch_tpu_py_library(
 )
 
 torch_tpu_py_library(
+    name = "handshake_consensus",
+    srcs = ["handshake_consensus.py"],
+    deps = [
+        ":handshake_messages",
+        ":process_group_utils",
+    ],
+)
+
+torch_tpu_py_library(
     name = "handshake_messages",
     srcs = ["handshake_messages.py"],
     deps = [
@@ -166,20 +174,6 @@ torch_tpu_py_library(
     deps = [
         ":collective_ops",
         "//shims/torch:pytorch",
-    ],
-)
-
-torch_tpu_py_library(
-    name = "torchcomm_tpu",
-    srcs = ["torchcomm_tpu.py"],
-    deps = if_oss(
-        [],
-        ["@pypi//torchcomms"],
-    ) + [
-        ":tpu_distributed",  # buildcleaner: keep
-        "//shims/absl_py/logging",
-        "//shims/torch:pytorch",
-        "//src/torch_tpu/_internal:env",
     ],
 )
 

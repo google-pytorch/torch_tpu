@@ -17,11 +17,18 @@
 #include "csrc/common/aten_utils.h"
 
 #include <cmath>
+#include <cstdint>
 #include <exception>
+#include <limits>
+#include <type_traits>
 
+#include "ATen/MemoryOverlap.h"
 #include "ATen/OpMathType.h"
 #include "ATen/core/ATen_fwd.h"
+#include "absl/base/casts.h"
+#include "absl/status/status.h"
 #include "absl/status/statusor.h"
+#include "absl/types/span.h"
 #include "c10/core/DefaultDtype.h"
 #include "c10/core/ScalarType.h"
 #include "csrc/common/dtype.h"
@@ -29,8 +36,68 @@
 #include "csrc/common/to_string.h"
 #include "stablehlo/integrations/cpp/builder/AttrTypeBuilderUtil.h"
 #include "torch/headeronly/core/ScalarType.h"
+#include "torch/headeronly/util/complex.h"
 
 namespace torch_tpu {
+namespace {
+
+// Rounds a finite `value` beyond the `float` range the way IEEE 754
+// round-to-nearest-even does, as converting it with a cast is undefined:
+// magnitudes below `FLT_MAX` plus half a unit in the last place become
+// `FLT_MAX`, larger ones become infinity. Other values are returned unchanged.
+double SaturateToFloatRange(const double value) {
+  constexpr double kFloatMax = std::numeric_limits<float>::max();
+  constexpr double kRoundsToInfinity = 0x1.ffffffp+127;
+  if (!std::isfinite(value) || std::abs(value) <= kFloatMax) {
+    return value;
+  }
+  return std::copysign(std::abs(value) < kRoundsToInfinity
+                           ? kFloatMax
+                           : std::numeric_limits<double>::infinity(),
+                       value);
+}
+
+template <typename To>
+at::Scalar ConvertScalarTo(const at::Scalar& scalar) {
+  if (scalar.isFloatingPoint()) {
+    if constexpr (std::is_integral_v<To>) {
+      // Converting an out-of-range floating-point value to an integer is
+      // undefined, so leave the scalar to the checked conversions of its users.
+      return scalar;
+    } else {
+      // `c10::Half` and `c10::BFloat16` are converted through `float`.
+      const double value = scalar.toDouble();
+      return at::Scalar(c10::convert<To>(
+          std::is_same_v<To, double> ? value : SaturateToFloatRange(value)));
+    }
+  }
+  if (scalar.type() == at::ScalarType::UInt64) {
+    return at::Scalar(c10::convert<To>(scalar.toUInt64()));
+  }
+  if (scalar.isIntegral(/*includeBool=*/false)) {
+    return at::Scalar(c10::convert<To>(scalar.toLong()));
+  }
+  return scalar;
+}
+
+}  // namespace
+
+absl::Status ValidateNoOutOverlap(const at::Tensor& out,
+                                  const absl::Span<const at::Tensor> inputs) {
+  TT_RET_CHECK(at::has_internal_overlap(out) != at::MemOverlap::Yes,
+               error::kInvalidArgument)
+      << "unsupported operation: more than one element of the written-to "
+         "tensor refers to a single memory location";
+  for (const at::Tensor& input : inputs) {
+    const at::MemOverlapStatus overlap = at::get_overlap_status(out, input);
+    TT_RET_CHECK(overlap != at::MemOverlapStatus::Partial &&
+                     overlap != at::MemOverlapStatus::Full,
+                 error::kInvalidArgument)
+        << "unsupported operation: some elements of the input tensor and the "
+           "written-to tensor refer to a single memory location";
+  }
+  return absl::OkStatus();
+}
 
 bool operator==(const HashableScalar& lhs, const HashableScalar& rhs) {
   // If the target types are different, they are not equal.
@@ -42,27 +109,19 @@ bool operator==(const HashableScalar& lhs, const HashableScalar& rhs) {
   // If the target types are the same, then we check that the host types and
   // values are the same as well.
   switch (lhs.scalar.type()) {
+    // Compare raw IEEE-754 bits so identical NaNs match, ±0 and NaN signs stay
+    // distinct, and eager caching matches compiled EncodeParamCacheKey.
     case c10::ScalarType::ComplexDouble: {
-      auto l_val = lhs.scalar.toComplexDouble();
-      auto r_val = rhs.scalar.toComplexDouble();
-      bool l_real_nan = std::isnan(l_val.real());
-      bool r_real_nan = std::isnan(r_val.real());
-      bool l_imag_nan = std::isnan(l_val.imag());
-      bool r_imag_nan = std::isnan(r_val.imag());
-
-      bool real_equal =
-          (l_real_nan && r_real_nan) || (l_val.real() == r_val.real());
-      bool imag_equal =
-          (l_imag_nan && r_imag_nan) || (l_val.imag() == r_val.imag());
-      return real_equal && imag_equal;
+      const c10::complex<double> lhs_complex = lhs.scalar.toComplexDouble();
+      const c10::complex<double> rhs_complex = rhs.scalar.toComplexDouble();
+      return absl::bit_cast<uint64_t>(lhs_complex.real()) ==
+                 absl::bit_cast<uint64_t>(rhs_complex.real()) &&
+             absl::bit_cast<uint64_t>(lhs_complex.imag()) ==
+                 absl::bit_cast<uint64_t>(rhs_complex.imag());
     }
-    case c10::ScalarType::Double: {
-      double l_val = lhs.scalar.toDouble();
-      double r_val = rhs.scalar.toDouble();
-      bool l_nan = std::isnan(l_val);
-      bool r_nan = std::isnan(r_val);
-      return (l_nan && r_nan) || (l_val == r_val);
-    }
+    case c10::ScalarType::Double:
+      return absl::bit_cast<uint64_t>(lhs.scalar.toDouble()) ==
+             absl::bit_cast<uint64_t>(rhs.scalar.toDouble());
     case c10::ScalarType::UInt64:
       return lhs.scalar.toUInt64() == rhs.scalar.toUInt64();
     case c10::ScalarType::Long:
@@ -151,6 +210,48 @@ absl::StatusOr<bool> CanCastScalarWithoutOverflow(const at::Scalar& scalar,
   }
 
   return true;
+}
+
+absl::Status ValidateScalarCanCast(const at::Scalar& scalar,
+                                   const at::ScalarType scalar_type) {
+  TT_ASSIGN_OR_RETURN(const bool can_cast,
+                      CanCastScalarWithoutOverflow(scalar, scalar_type));
+  TT_RET_CHECK(can_cast, error::kInvalidArgument)
+      << "value cannot be converted to type " << ToString(scalar_type)
+      << " without overflow";
+  return absl::OkStatus();
+}
+
+at::Scalar CastScalarToDtype(const at::Scalar& scalar,
+                             const at::ScalarType target_dtype) {
+  if (scalar.isSymbolic() || scalar.isBoolean() ||
+      scalar.type() == target_dtype) {
+    return scalar;
+  }
+  if (target_dtype == at::ScalarType::ComplexFloat &&
+      (scalar.isComplex() || scalar.isFloatingPoint())) {
+    const c10::complex<double> val = scalar.toComplexDouble();
+    return at::Scalar(c10::complex<float>(
+        static_cast<float>(SaturateToFloatRange(val.real())),
+        static_cast<float>(SaturateToFloatRange(val.imag()))));
+  }
+  if (scalar.isComplex()) {
+    return scalar;
+  }
+  switch (target_dtype) {
+#define TT_CAST_SCALAR_CASE(ctype, name) \
+  case at::ScalarType::name:             \
+    return ConvertScalarTo<ctype>(scalar);
+
+    AT_FORALL_SCALAR_TYPES_AND2(Half, BFloat16, TT_CAST_SCALAR_CASE)
+    TT_CAST_SCALAR_CASE(uint16_t, UInt16)
+    TT_CAST_SCALAR_CASE(uint32_t, UInt32)
+    TT_CAST_SCALAR_CASE(uint64_t, UInt64)
+
+#undef TT_CAST_SCALAR_CASE
+    default:
+      return scalar;
+  }
 }
 
 }  // namespace torch_tpu

@@ -49,6 +49,7 @@
 #include "mlir/Support/LLVM.h"
 #include "mlir/Transforms/Passes.h"
 #include "stablehlo/dialect/StablehloOps.h"
+#include "stablehlo/transforms/PassUtils.h"
 #include "stablehlo/transforms/Passes.h"
 
 namespace torch_tpu::kiln {
@@ -110,6 +111,82 @@ void DemoteF64(mlir::Operation* op) {
   }
 }
 
+// The Taylor series x + x^2/2 + x^3/6 + x^4/24, as the product
+// x * (1 + x/2 * (1 + x/3 * (1 + x/4))). The product form keeps -0 as -0.
+mlir::Value Expm1TaylorSeries(mlir::ImplicitLocOpBuilder& b, mlir::Value x) {
+  const mlir::Value one =
+      mlir::stablehlo::getConstantLike(b, b.getLoc(), 1.0, x);
+  mlir::Value series = one;
+  for (const double n : {4.0, 3.0, 2.0}) {
+    // series = 1 + x/n * series
+    const mlir::Value x_over_n = mlir::stablehlo::MulOp::create(
+        b, x, mlir::stablehlo::getConstantLike(b, b.getLoc(), 1 / n, x));
+    series = mlir::stablehlo::AddOp::create(
+        b, one, mlir::stablehlo::MulOp::create(b, x_over_n, series));
+  }
+  return mlir::stablehlo::MulOp::create(b, x, series);
+}
+
+// Builds expm1(x) = exp(x) - 1 from ops that Mosaic supports, in f32.
+// Near 0, exp(x) - 1 subtracts two numbers that are almost equal. TPU exp has a
+// relative error of about 2e-6, so the result is off by about 2e-6 / |x|.
+// For |x| < 0.2, the Taylor series is more accurate: its relative error is
+// about x^4/120. At |x| = 0.2, both errors are about 1e-5.
+mlir::Value Expm1(mlir::ImplicitLocOpBuilder& b, mlir::Value x) {
+  const auto type = mlir::cast<mlir::RankedTensorType>(x.getType());
+  if (!type.getElementType().isF32()) {
+    const mlir::Value x_f32 = mlir::stablehlo::ConvertOp::create(
+        b, mlir::RankedTensorType::get(type.getShape(), b.getF32Type()), x);
+    return mlir::stablehlo::ConvertOp::create(b, type, Expm1(b, x_f32));
+  }
+
+  const mlir::Value series = Expm1TaylorSeries(b, x);
+
+  const mlir::Value exp_minus_one = mlir::stablehlo::SubtractOp::create(
+      b, mlir::stablehlo::ExpOp::create(b, x),
+      mlir::stablehlo::getConstantLike(b, b.getLoc(), 1.0, x));
+
+  const mlir::Value small = mlir::stablehlo::CompareOp::create(
+      b, mlir::stablehlo::AbsOp::create(b, x),
+      mlir::stablehlo::getConstantLike(b, b.getLoc(), 0.2, x),
+      mlir::stablehlo::ComparisonDirection::LT);
+  return mlir::stablehlo::SelectOp::create(b, small, series, exp_minus_one);
+}
+
+// Float sign(x) = x > 0 ? 1 : (x < 0 ? -1 : x); returning x keeps +-0 and NaN.
+mlir::Value Sign(mlir::ImplicitLocOpBuilder& b, mlir::Value x) {
+  const mlir::Value zero =
+      mlir::stablehlo::getConstantLike(b, b.getLoc(), 0.0, x);
+  const mlir::Value negative = mlir::stablehlo::CompareOp::create(
+      b, x, zero, mlir::stablehlo::ComparisonDirection::LT);
+  const mlir::Value positive = mlir::stablehlo::CompareOp::create(
+      b, x, zero, mlir::stablehlo::ComparisonDirection::GT);
+  const mlir::Value negative_or_x = mlir::stablehlo::SelectOp::create(
+      b, negative, mlir::stablehlo::getConstantLike(b, b.getLoc(), -1.0, x), x);
+  return mlir::stablehlo::SelectOp::create(
+      b, positive, mlir::stablehlo::getConstantLike(b, b.getLoc(), 1.0, x),
+      negative_or_x);
+}
+
+// Rebuilds ops Mosaic can't legalize from supported ones: expm1 (math.expm1)
+// and float sign (math.copysign), which TorchTPU's tanh lowering uses. Returns
+// false, emitting nothing, for any other op.
+bool RewriteUnsupportedOp(mlir::ImplicitLocOpBuilder& b, mlir::Operation& op,
+                          mlir::IRMapping& mapping) {
+  if (!mlir::isa<mlir::stablehlo::Expm1Op, mlir::stablehlo::SignOp>(op)) {
+    return false;
+  }
+  const mlir::Value x = mapping.lookup(op.getOperand(0));
+  if (!mlir::isa<mlir::FloatType>(
+          mlir::cast<mlir::RankedTensorType>(x.getType()).getElementType())) {
+    return false;
+  }
+  mapping.map(op.getResult(0), mlir::isa<mlir::stablehlo::Expm1Op>(op)
+                                   ? Expm1(b, x)
+                                   : Sign(b, x));
+  return true;
+}
+
 // Clones `op` at the insertion point. Converts that become identities after
 // f64 demotion are dropped.
 void CloneOp(mlir::ImplicitLocOpBuilder& b, mlir::Operation& op,
@@ -125,6 +202,7 @@ void CloneOp(mlir::ImplicitLocOpBuilder& b, mlir::Operation& op,
       return;
     }
   }
+  if (RewriteUnsupportedOp(b, op, mapping)) return;
   DemoteF64(b.clone(op, mapping));
 }
 
@@ -137,7 +215,9 @@ absl::StatusOr<DType> DTypeOf(mlir::Type element_type) {
   if (element_type.isInteger(8)) return i8;
   if (element_type.isInteger(16)) return i16;
   if (element_type.isInteger(32)) return i32;
-  return TT_ERROR(error::kInvalidArgument)
+  return TT_ERROR(  // ERROR_COV_INFEASIBLE=mod_to_mlir enforces float32 or bool
+                    // return dtype.
+             error::kInvalidArgument)
          << "unsupported StableHLO result element type";
 }
 
@@ -149,7 +229,8 @@ absl::StatusOr<Tile> SpliceStablehlo(std::string_view mlir_text,
   mlir::OwningOpRef<mlir::ModuleOp> module =
       mlir::parseSourceString<mlir::ModuleOp>(
           llvm::StringRef(mlir_text.data(), mlir_text.size()), b.getContext());
-  TT_RET_CHECK(module, error::kInvalidArgument)
+  TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=mod_to_mlir always produces valid MLIR.
+      module, error::kInvalidArgument)
       << "failed to parse the StableHLO module";
   // Add CHLO pass (needed for some ops like integer floor division)
   mlir::PassManager pm(b.getContext());
@@ -160,16 +241,26 @@ absl::StatusOr<Tile> SpliceStablehlo(std::string_view mlir_text,
   TT_RET_CHECK(legalized, error::kInternal)  // ERROR_COV_INFEASIBLE=not by mods
       << "failed to legalize the module to StableHLO";
   auto main = module->lookupSymbol<mlir::func::FuncOp>("main");
-  TT_RET_CHECK(main, error::kInvalidArgument) << "module has no @main";
-  TT_RET_CHECK(main.getNumArguments() == args.size(), error::kInvalidArgument)
+  TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=mod_to_mlir always emits @main.
+      main, error::kInvalidArgument)
+      << "module has no @main";
+  TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=mod_to_mlir matches ApplyMods argument
+                 // count.
+      main.getNumArguments() == args.size(), error::kInvalidArgument)
       << "@main takes " << main.getNumArguments() << " arguments, got "
       << args.size();
-  TT_RET_CHECK(main.getNumResults() == 1, error::kInvalidArgument)
+  TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=mod_to_mlir always returns a single
+                 // tensor.
+      main.getNumResults() == 1, error::kInvalidArgument)
       << "@main must return exactly one tensor";
-  TT_RET_CHECK(main.getBody().hasOneBlock(), error::kInvalidArgument)
+  TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=mod_to_mlir always emits a single-block
+                 // @main.
+      main.getBody().hasOneBlock(), error::kInvalidArgument)
       << "@main must have exactly one block";
   auto ret = mlir::dyn_cast<mlir::func::ReturnOp>(main.front().getTerminator());
-  TT_RET_CHECK(ret, error::kInvalidArgument) << "@main must end in func.return";
+  TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=mod_to_mlir always ends in func.return.
+      ret, error::kInvalidArgument)
+      << "@main must end in func.return";
   TT_RET_CHECK(!main.front().without_terminator().empty(),
                error::kInvalidArgument)
       << "@main computes nothing; skip the splice instead";
@@ -180,7 +271,8 @@ absl::StatusOr<Tile> SpliceStablehlo(std::string_view mlir_text,
   for (int64_t i = 0; i < args.size(); ++i) {
     vectors.push_back(mlir::cast<VectorValue>(internal::unwrap(args[i])));
     mlir::VectorType vty = vectors.back().getType();
-    TT_RET_CHECK(
+    TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=mod_to_mlir traces args at the exact
+                   // tile shape and dtypes.
         mlir::RankedTensorType::get(vty.getShape(), vty.getElementType()) ==
             main.getArgument(i).getType(),
         error::kInvalidArgument)
@@ -188,7 +280,9 @@ absl::StatusOr<Tile> SpliceStablehlo(std::string_view mlir_text,
   }
   auto result_type =
       mlir::dyn_cast<mlir::RankedTensorType>(main.getResultTypes().front());
-  TT_RET_CHECK(result_type, error::kInvalidArgument)
+  TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=mod_to_mlir always returns a ranked
+                 // tensor.
+      result_type, error::kInvalidArgument)
       << "@main must return a ranked tensor";
   TT_ASSIGN_OR_RETURN(const DType dtype, DTypeOf(result_type.getElementType()));
 

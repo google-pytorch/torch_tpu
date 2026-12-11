@@ -93,9 +93,21 @@ bool UpdateLayout(StridedLayout& layout, ViewSequenceSpan view_sequence);
 // sequentially-applied primitives, and by reordering slices and reshapes.
 // Reordering can be disabled by allow_reorder=false.
 // The sequence is modified in-place.
+enum class SliceBeforeReshapePolicy {
+  // Skip moving a slice before a reshape when the sliced pre-reshape
+  // intermediate would occupy more TPU tiles than the reshape it replaces.
+  kCheckTilePadding,
+  // Always allow valid slice-before-reshape rewrites (used for view inversion
+  // and bounded-dynamic lowering, where leaving a slice after a reshape
+  // duplicates work or can place a slice on a dynamic dimension).
+  kIgnoreTilePadding,
+};
+
 void Simplify(ViewSequence& view_sequence,
               absl::Span<const int64_t> contiguous_base_shape,
-              bool allow_reorder = true);
+              bool allow_reorder = true,
+              SliceBeforeReshapePolicy slice_before_reshape_policy =
+                  SliceBeforeReshapePolicy::kCheckTilePadding);
 
 // An MlirOpBuilder to apply the given view sequence to the input.
 absl::StatusOr<mlir::MlirOp> ViewSequenceShlo(mlir::MlirOp input,

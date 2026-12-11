@@ -184,7 +184,7 @@ class TpuStream(torch.Stream):
   )
   def query(self) -> bool:
     """Checks if all work submitted on this stream has been completed."""
-    raise NotImplementedError(_NOT_IMPLEMENTED_STREAMS_MSG)
+    return super().query()
 
   @experimental(
       'synchronize() is experimental and may change or be removed without'

@@ -127,6 +127,7 @@ enum class OpName {
   kCdistForward,
   kCeilOut,
   kChannelShuffle,
+  kChunkCatOut,
   kClampMaxOut,
   kClampMaxTensorOut,
   kClampMinOut,
@@ -142,6 +143,8 @@ enum class OpName {
   kComplexOut,
   kConjPhysicalOut,
   kConstantPadNd,
+  kConvertIndicesFromCooToCsrOut,
+  kConvertIndicesFromCsrToCooOut,
   kConvolution,
   kConvolutionBackward,
   kConvolutionOut,
@@ -204,7 +207,9 @@ enum class OpName {
   kEmbeddingBackward,
   kEmbeddingBag,
   kEmbeddingBagBackward,
+  kEmbeddingBagDenseBackward,
   kEmbeddingBagForwardOnly,
+  kEmbeddingBagPerSampleWeightsBackward,
   kEmbeddingDenseBackward,
   kEmbeddingOut,
   kEmbeddingRenorm_,
@@ -245,6 +250,7 @@ enum class OpName {
   kFill_Tensor,
   kFlatten,
   kFlexAttentionBwdDkv,
+  kFlexAttentionBwdDq,
   kFlexAttentionFwd,
   kFlip,
   kFloorDivide,
@@ -270,12 +276,14 @@ enum class OpName {
   kForeachAdd_Scalar,
   kForeachAdd_ScalarList,
   kForeachAdd_Tensor,
+  kForeachAddcdivCommon,
   kForeachAddcdivScalar,
   kForeachAddcdivScalarList,
   kForeachAddcdivTensor,
   kForeachAddcdiv_Scalar,
   kForeachAddcdiv_ScalarList,
   kForeachAddcdiv_Tensor,
+  kForeachAddcmulCommon,
   kForeachAddcmulScalar,
   kForeachAddcmulScalarList,
   kForeachAddcmulTensor,
@@ -430,6 +438,7 @@ enum class OpName {
   kFusedSgdTensorLr,
   kGather,
   kGatherOut,
+  kGcdOut,
   kGe,
   kGeOut,
   kGeScalarOut,
@@ -455,6 +464,8 @@ enum class OpName {
   kGtOut,
   kGtScalarOut,
   kGtTensorOut,
+  kHardshrinkBackwardGradInput,
+  kHardshrinkOut,
   kHardsigmoidBackwardGradInput,
   kHardsigmoidOut,
   kHardswish,
@@ -481,6 +492,7 @@ enum class OpName {
   kIndexPutImpl_,
   kIndexReduceOut,
   kIndexSelect,
+  kIndexSelectOut,
   kIndexTensorOut,
   kIndices,
   kIndicesInternal,
@@ -513,6 +525,7 @@ enum class OpName {
   kLiftFreshOut,
   kLinalgCholeskyExL,
   kLinalgCrossOut,
+  kLinalgEighEigenvalues,
   kLinalgInvExInverse,
   kLinalgLuFactorExOut,
   kLinalgLuOut,
@@ -521,6 +534,7 @@ enum class OpName {
   kLinalgSolveExOut,
   kLinalgSolveTriangular,
   kLinalgSolveTriangularOut,
+  kLinalgSvd,
   kLinalgSvdU,
   kLinalgVectorNormOut,
   kLinear,
@@ -548,6 +562,7 @@ enum class OpName {
   kLogitBackwardGradInput,
   kLogitOut,
   kLogit_,
+  kLogspaceOut,
   kLshiftScalar,
   kLshiftTensor,
   kLstmInput,
@@ -586,6 +601,10 @@ enum class OpName {
   kMaxPool3dWithIndicesBackwardGradInput,
   kMaxPool3dWithIndicesOut,
   kMaxUnaryOut,
+  kMaxUnpool2d,
+  kMaxUnpool2dOut,
+  kMaxUnpool3d,
+  kMaxUnpool3dOut,
   kMaximum,
   kMaximumOut,
   kMeanOut,
@@ -789,6 +808,8 @@ enum class OpName {
   kSoftmaxOut,
   kSoftplusBackwardGradInput,
   kSoftplusOut,
+  kSoftshrinkBackwardGradInput,
+  kSoftshrinkOut,
   kSortValuesStable,
   kSparseCooTensorWithDims,
   kSparseCooTensorWithDimsAndTensors,
@@ -837,6 +858,7 @@ enum class OpName {
   kTorchTpuInternalConstant,
   kTorchTpuInternalDataDependency,
   kTorchTpuInternalInvokeSubgraph,
+  kTorchTpuInternalWhileLoop,
   kTorchTpuInternalZeroSize,
   kTorchTpuOptimizationBarrier,
   kTorchTpuStorageAllocate,
@@ -1123,6 +1145,8 @@ ToString(  // NOLINT(google-readability-function-size)
       return "ceil.out";
     case OpName::kChannelShuffle:
       return "channel_shuffle";
+    case OpName::kChunkCatOut:
+      return "_chunk_cat.out";
     case OpName::kClampMaxOut:
       return "clamp_max.out";
     case OpName::kClampMaxTensorOut:
@@ -1153,6 +1177,10 @@ ToString(  // NOLINT(google-readability-function-size)
       return "conj_physical.out";
     case OpName::kConstantPadNd:
       return "constant_pad_nd";
+    case OpName::kConvertIndicesFromCooToCsrOut:
+      return "_convert_indices_from_coo_to_csr.out";
+    case OpName::kConvertIndicesFromCsrToCooOut:
+      return "_convert_indices_from_csr_to_coo.out";
     case OpName::kConvolution:
       return "convolution";
     case OpName::kConvolutionBackward:
@@ -1277,8 +1305,12 @@ ToString(  // NOLINT(google-readability-function-size)
       return "_embedding_bag";
     case OpName::kEmbeddingBagBackward:
       return "_embedding_bag_backward";
+    case OpName::kEmbeddingBagDenseBackward:
+      return "_embedding_bag_dense_backward";
     case OpName::kEmbeddingBagForwardOnly:
       return "_embedding_bag_forward_only";
+    case OpName::kEmbeddingBagPerSampleWeightsBackward:
+      return "_embedding_bag_per_sample_weights_backward";
     case OpName::kEmbeddingDenseBackward:
       return "embedding_dense_backward";
     case OpName::kEmbeddingOut:
@@ -1359,6 +1391,8 @@ ToString(  // NOLINT(google-readability-function-size)
       return "flatten";
     case OpName::kFlexAttentionBwdDkv:
       return "_flex_attention_bwd_dkv";
+    case OpName::kFlexAttentionBwdDq:
+      return "_flex_attention_bwd_dq";
     case OpName::kFlexAttentionFwd:
       return "_flex_attention_fwd";
     case OpName::kFlip:
@@ -1409,6 +1443,8 @@ ToString(  // NOLINT(google-readability-function-size)
       return "_foreach_add_.ScalarList";
     case OpName::kForeachAdd_Tensor:
       return "_foreach_add_.Tensor";
+    case OpName::kForeachAddcdivCommon:
+      return "_foreach_addcdiv.common";
     case OpName::kForeachAddcdivScalar:
       return "_foreach_addcdiv.Scalar";
     case OpName::kForeachAddcdivScalarList:
@@ -1421,6 +1457,8 @@ ToString(  // NOLINT(google-readability-function-size)
       return "_foreach_addcdiv_.ScalarList";
     case OpName::kForeachAddcdiv_Tensor:
       return "_foreach_addcdiv_.Tensor";
+    case OpName::kForeachAddcmulCommon:
+      return "_foreach_addcmul.common";
     case OpName::kForeachAddcmulScalar:
       return "_foreach_addcmul.Scalar";
     case OpName::kForeachAddcmulScalarList:
@@ -1729,6 +1767,8 @@ ToString(  // NOLINT(google-readability-function-size)
       return "gather";
     case OpName::kGatherOut:
       return "gather.out";
+    case OpName::kGcdOut:
+      return "gcd.out";
     case OpName::kGe:
       return "ge";
     case OpName::kGeOut:
@@ -1779,6 +1819,10 @@ ToString(  // NOLINT(google-readability-function-size)
       return "gt.Scalar_out";
     case OpName::kGtTensorOut:
       return "gt.Tensor_out";
+    case OpName::kHardshrinkBackwardGradInput:
+      return "hardshrink_backward.grad_input";
+    case OpName::kHardshrinkOut:
+      return "hardshrink.out";
     case OpName::kHardsigmoidBackwardGradInput:
       return "hardsigmoid_backward.grad_input";
     case OpName::kHardsigmoidOut:
@@ -1831,6 +1875,8 @@ ToString(  // NOLINT(google-readability-function-size)
       return "index_reduce.out";
     case OpName::kIndexSelect:
       return "index_select";
+    case OpName::kIndexSelectOut:
+      return "index_select.out";
     case OpName::kIndexTensorOut:
       return "index.Tensor_out";
     case OpName::kIndices:
@@ -1895,6 +1941,8 @@ ToString(  // NOLINT(google-readability-function-size)
       return "linalg_cholesky_ex.L";
     case OpName::kLinalgCrossOut:
       return "linalg_cross.out";
+    case OpName::kLinalgEighEigenvalues:
+      return "_linalg_eigh.eigenvalues";
     case OpName::kLinalgInvExInverse:
       return "linalg_inv_ex.inverse";
     case OpName::kLinalgLuFactorExOut:
@@ -1911,6 +1959,8 @@ ToString(  // NOLINT(google-readability-function-size)
       return "linalg_solve_triangular";
     case OpName::kLinalgSolveTriangularOut:
       return "linalg_solve_triangular.out";
+    case OpName::kLinalgSvd:
+      return "_linalg_svd";
     case OpName::kLinalgSvdU:
       return "_linalg_svd.U";
     case OpName::kLinalgVectorNormOut:
@@ -1965,6 +2015,8 @@ ToString(  // NOLINT(google-readability-function-size)
       return "logit.out";
     case OpName::kLogit_:
       return "logit_";
+    case OpName::kLogspaceOut:
+      return "logspace.out";
     case OpName::kLshiftScalar:
       return "__lshift__.Scalar";
     case OpName::kLshiftTensor:
@@ -2041,6 +2093,14 @@ ToString(  // NOLINT(google-readability-function-size)
       return "max_pool3d_with_indices.out";
     case OpName::kMaxUnaryOut:
       return "max.unary_out";
+    case OpName::kMaxUnpool2d:
+      return "max_unpool2d";
+    case OpName::kMaxUnpool2dOut:
+      return "max_unpool2d.out";
+    case OpName::kMaxUnpool3d:
+      return "max_unpool3d";
+    case OpName::kMaxUnpool3dOut:
+      return "max_unpool3d.out";
     case OpName::kMaximum:
       return "maximum";
     case OpName::kMaximumOut:
@@ -2451,6 +2511,10 @@ ToString(  // NOLINT(google-readability-function-size)
       return "softplus_backward.grad_input";
     case OpName::kSoftplusOut:
       return "softplus.out";
+    case OpName::kSoftshrinkBackwardGradInput:
+      return "softshrink_backward.grad_input";
+    case OpName::kSoftshrinkOut:
+      return "softshrink.out";
     case OpName::kSortValuesStable:
       return "sort.values_stable";
     case OpName::kSparseCooTensorWithDims:
@@ -2547,6 +2611,8 @@ ToString(  // NOLINT(google-readability-function-size)
       return "_torchtpu_internal_data_dependency";
     case OpName::kTorchTpuInternalInvokeSubgraph:
       return "_torchtpu_internal_invoke_subgraph";
+    case OpName::kTorchTpuInternalWhileLoop:
+      return "_torchtpu_internal_while_loop";
     case OpName::kTorchTpuInternalZeroSize:
       return "_torchtpu_internal_zero_size";
     case OpName::kTorchTpuOptimizationBarrier:

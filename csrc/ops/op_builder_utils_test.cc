@@ -19,6 +19,7 @@
 #include <array>
 #include <cstdint>
 #include <iostream>
+#include <limits>
 #include <optional>
 #include <string>
 #include <vector>
@@ -51,9 +52,7 @@
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/BuiltinTypeInterfaces.h"
 #include "mlir/IR/BuiltinTypes.h"
-#include "mlir/IR/Diagnostics.h"
 #include "mlir/IR/DialectRegistry.h"
-#include "mlir/IR/Location.h"
 #include "mlir/IR/MLIRContext.h"
 #include "mlir/IR/OwningOpRef.h"
 #include "mlir/IR/Value.h"
@@ -67,15 +66,17 @@
 #include "stablehlo/integrations/cpp/builder/StablehloBuilder.h"
 #include "stablehlo/transforms/StablehloBroadcastLowering.h"
 #include "torch/headeronly/core/ScalarType.h"
-#include "xla/mlir/utils/error_util.h"
 
 namespace torch_tpu {
 namespace {
 
+using absl_testing::IsOk;
 using absl_testing::StatusIs;
+using ::testing::AllOf;
 using testing::ElementsAre;
-using testing::EndsWith;
 using testing::HasSubstr;
+using ::testing::Not;
+using ::testing::StartsWith;
 
 class OpBuilderUtilsBuilder {
  public:
@@ -478,6 +479,8 @@ TEST(OpBuilderUtils, InferSize_Broadcastable_Check) {
   ASSERT_FALSE(result.ok());
   EXPECT_EQ(result.status().code(), error::kInvalidArgument);
   EXPECT_THAT(result.status().message(),
+              HasSubstr(internal::ErrorSentinel::kPyTorch.Marker()));
+  EXPECT_THAT(result.status().message(),
               testing::HasSubstr("must match the size of tensor"));
 }
 
@@ -597,26 +600,6 @@ void ExpectRaisedAsC10Error(const absl::Status& status) {
   EXPECT_THROW(TranslateToC10ErrorAndThrow(error), c10::Error);
 }
 
-TEST(ConsumeMlirDiagnostics, NoDiagnostic) {
-  mlir::MLIRContext context;
-  mlir::BaseScopedDiagnosticHandler diag_handler(&context);
-
-  EXPECT_EQ(ConsumeMlirDiagnostics(diag_handler),
-            "no MLIR diagnostic was reported");
-}
-
-TEST(ConsumeMlirDiagnostics, AdaptsDiagnostic) {
-  mlir::MLIRContext context;
-  mlir::BaseScopedDiagnosticHandler diag_handler(&context);
-  mlir::emitError(mlir::UnknownLoc::get(&context), "Something went wrong.");
-
-  const std::string message = ConsumeMlirDiagnostics(diag_handler);
-
-  // The trailing newline and period of the diagnostic are removed.
-  EXPECT_THAT(message, EndsWith("error: Something went wrong"));
-  EXPECT_TRUE(diag_handler.ok());  // The diagnostic was consumed.
-}
-
 TEST(BroadcastIfNeeded, Failure) {
   OpBuilderUtilsBuilder op_builder_utils_builder;
   mlir::MlirBuilder& builder = op_builder_utils_builder.get();
@@ -626,7 +609,9 @@ TEST(BroadcastIfNeeded, Failure) {
   auto result = BroadcastIfNeeded(op, target_shape);
   EXPECT_THAT(result.status(),
               StatusIs(error::kInvalidArgument,
-                       HasSubstr("failed to broadcast tensor: ")));
+                       HasSubstr(absl::StrCat(
+                           "failed to broadcast tensor",
+                           internal::ErrorSentinel::kXla.Marker()))));
   ExpectRaisedAsC10Error(result.status());
 }
 
@@ -778,6 +763,59 @@ TEST(CastIfNeeded, I32ToF32) {
   mlir::RankedTensorType float_type =
       mlir::RankedTensorType::get({}, op_builder.getF32Type());
   EXPECT_EQ(result.getType(), float_type);
+}
+
+TEST(CastIfNeeded, ComplexSafeConversions) {
+  OpBuilderUtilsBuilder op_builder_utils_builder;
+  mlir::ModuleBuilder& mb = op_builder_utils_builder.get();
+  mlir::func::FunctionBuilder fb(mb, "main");
+  mlir::OpBuilder& op_builder = fb.getOpBuilder();
+  mlir::MlirOp f64_op = mlir::func::Argument(
+      fb, mlir::RankedTensorType::get({2}, op_builder.getF64Type()));
+
+  TT_ASSERT_OK_AND_ASSIGN(mlir::MlirOp c128_op,
+                          CastIfNeeded(f64_op, mlir::ElementType::COMPLEXF64));
+  TT_ASSERT_OK_AND_ASSIGN(mlir::MlirOp c64_op,
+                          CastIfNeeded(c128_op, mlir::ElementType::COMPLEXF32));
+  mlir::func::Return(fb, c64_op);
+
+  mlir::OwningOpRef<mlir::ModuleOp> module = mb.build();
+  ASSERT_TRUE(mlir::succeeded(mlir::verify(*module)));
+
+  bool saw_real = false;
+  bool saw_imag = false;
+  bool saw_c128_complex = false;
+  bool saw_c64_complex = false;
+  const mlir::Type c128_type = mlir::ComplexType::get(op_builder.getF64Type());
+  const mlir::Type c64_type = mlir::ComplexType::get(op_builder.getF32Type());
+
+  module->walk([&](mlir::Operation* op) {
+    if (auto convert_op = mlir::dyn_cast<mlir::stablehlo::ConvertOp>(op)) {
+      const mlir::Type in_elem =
+          mlir::cast<mlir::ShapedType>(convert_op.getOperand().getType())
+              .getElementType();
+      const mlir::Type out_elem =
+          mlir::cast<mlir::ShapedType>(convert_op.getResult().getType())
+              .getElementType();
+      EXPECT_FALSE(mlir::isa<mlir::ComplexType>(in_elem));
+      EXPECT_FALSE(mlir::isa<mlir::ComplexType>(out_elem));
+    } else if (mlir::isa<mlir::stablehlo::RealOp>(op)) {
+      saw_real = true;
+    } else if (mlir::isa<mlir::stablehlo::ImagOp>(op)) {
+      saw_imag = true;
+    } else if (auto complex_op =
+                   mlir::dyn_cast<mlir::stablehlo::ComplexOp>(op)) {
+      const mlir::Type elem =
+          mlir::cast<mlir::ShapedType>(complex_op.getResult().getType())
+              .getElementType();
+      if (elem == c128_type) saw_c128_complex = true;
+      if (elem == c64_type) saw_c64_complex = true;
+    }
+  });
+  EXPECT_TRUE(saw_real);
+  EXPECT_TRUE(saw_imag);
+  EXPECT_TRUE(saw_c128_complex);
+  EXPECT_TRUE(saw_c64_complex);
 }
 
 TEST(InferSize, WorksWithDimsAndScalars) {
@@ -940,12 +978,13 @@ TEST(ApplyBroadcastIfNeeded, DynamicShape) {
   EXPECT_FALSE(bcast_op2_dims[1].boundOp.has_value());
 }
 
-// Returns a [?, 3] tensor with upper bound 10 on dimension 0.
-mlir::MlirOp MakeBoundedTensor(mlir::MlirBuilder& builder) {
+// Returns a [?, trailing_dim] tensor with upper bound 10 on dimension 0.
+mlir::MlirOp MakeBoundedTensor(mlir::MlirBuilder& builder,
+                               const int64_t trailing_dim = 3) {
   mlir::OpBuilder& op_builder = builder.getOpBuilder();
   mlir::MlirOp size = MakeConstant(builder, 5, op_builder.getI32Type(), {});
   mlir::MlirOp padded =
-      MakeConstant(builder, 1.0f, op_builder.getF32Type(), {10, 3});
+      MakeConstant(builder, 1.0f, op_builder.getF32Type(), {10, trailing_dim});
   return mlir::stablehlo::SetDimensionSize(padded, size, /*dim=*/0);
 }
 
@@ -972,10 +1011,228 @@ TEST(ApplyBroadcastIfNeeded, SpanBoundedAndStaticDimensionsFailure) {
 
   auto result = ApplyBroadcastIfNeeded(
       std::vector<mlir::MlirOp>{bounded, static_op});  // NOLINT
+  EXPECT_THAT(
+      result.status(),
+      StatusIs(error::kInvalidArgument,
+               AllOf(StartsWith("failed to broadcast tensors"),
+                     HasSubstr(internal::ErrorSentinel::kXla.Marker()),
+                     HasSubstr("cannot mix bounded and static dimensions"))));
+  ExpectRaisedAsC10Error(result.status());
+}
+
+TEST(ApplyBroadcastIfNeeded, FileLineColLocWrapsDiagnostic) {
+  OpBuilderUtilsBuilder op_builder_utils_builder;
+  mlir::MlirBuilder& builder = op_builder_utils_builder.get();
+  const mlir::Location loc = mlir::FileLineColLoc::get(
+      builder.getOpBuilder().getContext(), "MyModel.py", 12, 4);
+  mlir::MlirOp bounded = MakeBoundedTensor(builder);
+  bounded.getValue().getDefiningOp()->setLoc(loc);
+  mlir::MlirOp static_op =
+      MakeConstant(builder, 2.0f, builder.getOpBuilder().getF32Type(), {10, 3});
+  static_op.getValue().getDefiningOp()->setLoc(loc);
+
+  const absl::StatusOr<std::vector<mlir::MlirOp>> result =
+      ApplyBroadcastIfNeeded(std::vector<mlir::MlirOp>{
+          bounded, static_op});  // NOLINT: tests span overload
+  EXPECT_THAT(
+      result.status(),
+      StatusIs(error::kInvalidArgument,
+               AllOf(StartsWith("failed to broadcast tensors"),
+                     HasSubstr(internal::ErrorSentinel::kXla.Marker()),
+                     HasSubstr("MyModel.py:12:4: error:"),
+                     HasSubstr("cannot mix bounded and static dimensions"))));
+  ExpectRaisedAsC10Error(result.status());
+}
+
+TEST(ApplyBroadcastIfNeeded, MultiOperandFailureJoinsShapesWithCommas) {
+  OpBuilderUtilsBuilder op_builder_utils_builder;
+  mlir::MlirBuilder& builder = op_builder_utils_builder.get();
+  const mlir::Type f32 = builder.getOpBuilder().getF32Type();
+  mlir::MlirOp op1 = MakeConstant(builder, 1.0f, f32, {1, 2});
+  mlir::MlirOp op2 = MakeConstant(builder, 2.0f, f32, {2, 3});
+  mlir::MlirOp op3 = MakeConstant(builder, 3.0f, f32, {1, 2});
+
+  const absl::StatusOr<std::vector<mlir::MlirOp>> result =
+      ApplyBroadcastIfNeeded(std::vector<mlir::MlirOp>{op1, op2, op3});
+  EXPECT_THAT(
+      result.status(),
+      StatusIs(error::kInvalidArgument,
+               AllOf(StartsWith("failed to broadcast tensors "
+                                "with shapes [1, 2], [2, 3], and [1, 2]"),
+                     HasSubstr(internal::ErrorSentinel::kXla.Marker()),
+                     HasSubstr("incompatible shapes for broadcasting "
+                               "2 and 3"))));
+  ExpectRaisedAsC10Error(result.status());
+}
+
+TEST(ApplyBroadcastIfNeeded, DynamicDimensionWithStaticMismatchFormatsDyn) {
+  OpBuilderUtilsBuilder op_builder_utils_builder;
+  mlir::MlirBuilder& builder = op_builder_utils_builder.get();
+  mlir::MlirOp bounded_3 = MakeBoundedTensor(builder, /*trailing_dim=*/3);
+  mlir::MlirOp bounded_4 = MakeBoundedTensor(builder, /*trailing_dim=*/4);
+
+  const absl::StatusOr<std::vector<mlir::MlirOp>> result =
+      ApplyBroadcastIfNeeded(std::vector<mlir::MlirOp>{bounded_3, bounded_4});
+  EXPECT_THAT(
+      result.status(),
+      StatusIs(
+          error::kInvalidArgument,
+          AllOf(StartsWith("failed to broadcast tensors "
+                           "with shapes [dyn, 3] and [dyn, 4]"),
+                HasSubstr(internal::ErrorSentinel::kXla.Marker()),
+                HasSubstr("incompatible shapes for broadcasting 3 and 4"))));
+  ExpectRaisedAsC10Error(result.status());
+}
+
+TEST(ApplyBroadcastIfNeeded, UnrankedOperandFailureOmitsShapes) {
+  OpBuilderUtilsBuilder op_builder_utils_builder;
+  mlir::ModuleBuilder& mb = op_builder_utils_builder.get();
+  mlir::func::FunctionBuilder fb(mb, "main");
+  const mlir::Type f32 = fb.getOpBuilder().getF32Type();
+  mlir::MlirOp unranked =
+      mlir::func::Argument(fb, mlir::UnrankedTensorType::get(f32));
+  mlir::MlirOp ranked = MakeConstant(fb, 1.0f, f32, {2, 3});
+
+  const absl::StatusOr<std::vector<mlir::MlirOp>> result =
+      ApplyBroadcastIfNeeded(std::vector<mlir::MlirOp>{unranked, ranked});
+  EXPECT_THAT(
+      result.status(),
+      StatusIs(error::kInvalidArgument,
+               AllOf(StartsWith("failed to broadcast tensors"),
+                     Not(HasSubstr("with shapes")),
+                     HasSubstr(internal::ErrorSentinel::kXla.Marker()),
+                     HasSubstr("expected ranked tensor type for broadcast"))));
+  ExpectRaisedAsC10Error(result.status());
+}
+
+TEST(ApplyBroadcastIfNeeded, ScalarAndNonScalarFailureListsShapes) {
+  OpBuilderUtilsBuilder op_builder_utils_builder;
+  mlir::MlirBuilder& builder = op_builder_utils_builder.get();
+  const mlir::Type f32 = builder.getOpBuilder().getF32Type();
+  mlir::MlirOp scalar = MakeConstant(builder, 1.0f, f32, {});
+  mlir::MlirOp op1 = MakeConstant(builder, 2.0f, f32, {2, 3});
+  mlir::MlirOp op2 = MakeConstant(builder, 3.0f, f32, {4, 5});
+
+  const absl::StatusOr<std::vector<mlir::MlirOp>> result =
+      ApplyBroadcastIfNeeded(std::vector<mlir::MlirOp>{scalar, op1, op2});
   EXPECT_THAT(result.status(),
               StatusIs(error::kInvalidArgument,
-                       HasSubstr("cannot mix bounded and static dimensions")));
+                       AllOf(StartsWith("failed to broadcast tensors "
+                                        "with shapes [], [2, 3], and [4, 5]"),
+                             HasSubstr(internal::ErrorSentinel::kXla.Marker()),
+                             HasSubstr("incompatible shapes for broadcasting "
+                                       "3 and 5"))));
   ExpectRaisedAsC10Error(result.status());
+}
+
+TEST(MakeConstant, UnsupportedElementTypeWithoutScalarTypeDoesNotCrash) {
+  OpBuilderUtilsBuilder op_builder_utils_builder;
+  mlir::MlirBuilder& builder = op_builder_utils_builder.get();
+  const mlir::ElementType unmapped_types[] = {
+      mlir::ElementType::F6E2M3FN,  mlir::ElementType::F6E3M2FN,
+      mlir::ElementType::F8E3M4,    mlir::ElementType::F8E4M3B11FNUZ,
+      mlir::ElementType::F8E5M3FNU,
+  };
+  for (const mlir::ElementType elem_type : unmapped_types) {
+    SCOPED_TRACE(ToShortString(elem_type));
+    const absl::StatusOr<mlir::MlirOp> result =
+        MakeConstant(builder, at::Scalar(1.0), elem_type, {2, 2});
+    EXPECT_THAT(result.status(),
+                StatusIs(error::kInvalidArgument,
+                         absl::StrCat("unsupported scalar constant dtype ",
+                                      ToShortString(elem_type))));
+    ExpectRaisedAsC10Error(result.status());
+  }
+}
+
+TEST(GetVerifiedMinFiniteValue, RejectsNonFloatAndUnmappedElementTypes) {
+  OpBuilderUtilsBuilder op_builder_utils_builder;
+  mlir::MlirBuilder& builder = op_builder_utils_builder.get();
+  mlir::OpBuilder& op_builder = builder.getOpBuilder();
+
+  const mlir::RankedTensorType i32_tensor =
+      mlir::RankedTensorType::get({2, 2}, op_builder.getI32Type());
+  EXPECT_THAT(GetVerifiedMinFiniteValue(builder, i32_tensor).status(),
+              StatusIs(error::kInvalidArgument,
+                       HasSubstr("expected floating-point input dtype, got "
+                                 "int32")));
+
+  const mlir::RankedTensorType index_tensor =
+      mlir::RankedTensorType::get({2, 2}, op_builder.getIndexType());
+  EXPECT_THAT(GetVerifiedMinFiniteValue(builder, index_tensor).status(),
+              StatusIs(error::kInvalidArgument,
+                       HasSubstr("expected floating-point input dtype, got "
+                                 "index")));
+}
+
+TEST(BroadcastIfNeeded, MultipleBoundedDimsVerifiesModule) {
+  OpBuilderUtilsBuilder op_builder_utils_builder;
+  mlir::ModuleBuilder& mb = op_builder_utils_builder.get();
+  mlir::func::FunctionBuilder fb(mb, "main");
+
+  // Broadcast [<=20, <=15] into [<=15, <=20, <=15] via explicit dims {1, 2}.
+  mlir::MlirOp input = MakeBoundedArg(fb, {20, 15}, {0, 1});
+  mlir::MlirOp target = MakeBoundedArg(fb, {15, 20, 15}, {0, 1, 2});
+
+  TT_ASSERT_OK_AND_ASSIGN(mlir::MlirOp result,
+                          BroadcastIfNeeded(input, target, {1, 2}));
+  mlir::func::Return(fb, result);
+
+  auto result_type = mlir::cast<mlir::RankedTensorType>(result.getType());
+  ASSERT_EQ(result_type.getRank(), 3);
+  EXPECT_TRUE(result_type.isDynamicDim(0));
+  EXPECT_TRUE(result_type.isDynamicDim(1));
+  EXPECT_TRUE(result_type.isDynamicDim(2));
+
+  const mlir::stablehlo::Dimensions dims = GetDimensions(result);
+  ASSERT_EQ(dims.size(), 3);
+  EXPECT_EQ(dims[0].size, 15);
+  EXPECT_EQ(dims[1].size, 20);
+  EXPECT_EQ(dims[2].size, 15);
+  EXPECT_TRUE(dims[0].boundOp.has_value());
+  EXPECT_TRUE(dims[1].boundOp.has_value());
+  EXPECT_TRUE(dims[2].boundOp.has_value());
+
+  mlir::OwningOpRef<mlir::ModuleOp> module = mb.build();
+  EXPECT_TRUE(mlir::succeeded(mlir::verify(module.get())));
+}
+
+TEST(ApplyBroadcastIfNeeded, TernaryMultipleBoundedDimsVerifiesModule) {
+  OpBuilderUtilsBuilder op_builder_utils_builder;
+  mlir::ModuleBuilder& mb = op_builder_utils_builder.get();
+  mlir::func::FunctionBuilder fb(mb, "main");
+
+  // Matches clamp(self=[<=15, <=20, <=15], min=[<=20, <=15],
+  // max=[<=15, 1, <=15]).
+  mlir::MlirOp self = MakeBoundedArg(fb, {15, 20, 15}, {0, 1, 2});
+  mlir::MlirOp min_op = MakeBoundedArg(fb, {20, 15}, {0, 1});
+  mlir::MlirOp max_op = MakeBoundedArg(fb, {15, 1, 15}, {0, 2});
+
+  TT_ASSERT_OK_AND_ASSIGN(auto bcast,
+                          ApplyBroadcastIfNeeded(self, min_op, max_op));
+  auto [self_b, min_b, max_b] = bcast;
+  TT_ASSERT_OK_AND_ASSIGN(
+      std::vector<mlir::MlirOp> span_bcast,
+      ApplyBroadcastIfNeeded(std::vector<mlir::MlirOp>{self, min_op, max_op}));
+  ASSERT_EQ(span_bcast.size(), 3);
+
+  mlir::MlirOp clamped = mlir::stablehlo::Clamp(min_b, self_b, max_b);
+  mlir::MlirOp span_sum_01 = mlir::stablehlo::Add(span_bcast[0], span_bcast[1]);
+  mlir::MlirOp span_sum = mlir::stablehlo::Add(span_sum_01, span_bcast[2]);
+  mlir::MlirOp ret = mlir::stablehlo::Add(clamped, span_sum);
+  mlir::func::Return(fb, ret);
+
+  const auto expected_type = mlir::cast<mlir::RankedTensorType>(self.getType());
+  EXPECT_EQ(self_b.getType(), expected_type);
+  EXPECT_EQ(min_b.getType(), expected_type);
+  EXPECT_EQ(max_b.getType(), expected_type);
+  EXPECT_EQ(clamped.getType(), expected_type);
+  for (mlir::MlirOp op : span_bcast) {
+    EXPECT_EQ(op.getType(), expected_type);
+  }
+
+  mlir::OwningOpRef<mlir::ModuleOp> module = mb.build();
+  EXPECT_TRUE(mlir::succeeded(mlir::verify(module.get())));
 }
 
 TEST(GetNumElements, StaticShape) {
@@ -1165,7 +1422,21 @@ INSTANTIATE_TEST_SUITE_P(
           /*static_output_shape=*/{4, 6, 6, 5, 1, 1},
           /*expected_bounded_output_shape=*/{10, 10, 6, 5, 1, 1},
           /*expected_output_bounded=*/
-          {true, true, false, false, false, false}}}),
+          {true, true, false, false, false, false}},
+         {"TransposeLikeCrossRankExpand",
+          /*bounded_input_shape=*/{4, 128, 1, 32},
+          /*bound_dims=*/{1},
+          /*static_input_shape=*/{4, 128, 1, 32},
+          /*static_output_shape=*/{4, 1, 1, 128, 32},
+          /*expected_bounded_output_shape=*/{4, 1, 1, 128, 32},
+          /*expected_output_bounded=*/{false, false, false, true, false}},
+         {"TransposeLikeCrossRankShrinkMultipleBoundedDims",
+          /*bounded_input_shape=*/{10, 1, 1, 20, 32},
+          /*bound_dims=*/{0, 3},
+          /*static_input_shape=*/{6, 1, 1, 12, 32},
+          /*static_output_shape=*/{6, 12, 1, 32},
+          /*expected_bounded_output_shape=*/{10, 20, 1, 32},
+          /*expected_output_bounded=*/{true, true, false, false}}}),
     [](const testing::TestParamInfo<
         DynamicReshapeFromStaticDimensionsTest::ParamType>& info) {
       return info.param.test_name;
@@ -1197,8 +1468,9 @@ TEST(DynamicReshapeFromStaticDimensions, ErrorExpandDynamicToMultiple) {
                         static_output_shape, op_builder_utils_builder);
   ASSERT_FALSE(result.reshaped_op.ok());
   EXPECT_EQ(result.reshaped_op.status().code(), error::kInvalidArgument);
-  EXPECT_THAT(result.reshaped_op.status().message(),
-              testing::HasSubstr("expands to multiple non one output dims"));
+  EXPECT_THAT(
+      result.reshaped_op.status().message(),
+      testing::HasSubstr("splits into multiple non-unit output dimensions"));
 }
 
 TEST(DynamicReshapeFromStaticDimensions, ErrorNonTransposeLikeReshape) {
@@ -1216,6 +1488,42 @@ TEST(DynamicReshapeFromStaticDimensions, ErrorNonTransposeLikeReshape) {
       result.reshaped_op.status().message(),
       testing::HasSubstr(
           "reshape reassociation not supported for same sized reshapes"));
+}
+
+TEST(DynamicReshapeFromStaticDimensions, ErrorTransposeLikeBoundedUnitDim) {
+  Dimensions bounded_input_shape = {4, 1, 8};
+  int64_t bound_dim = 1;
+  Dimensions static_input_shape = {4, 1, 8};
+  Dimensions static_output_shape = {4, 8, 1};
+  OpBuilderUtilsBuilder op_builder_utils_builder;
+  ReshapeTestResult result =
+      BuildReshapeGraph(bounded_input_shape, {bound_dim}, static_input_shape,
+                        static_output_shape, op_builder_utils_builder);
+  ASSERT_FALSE(result.reshaped_op.ok());
+  EXPECT_EQ(result.reshaped_op.status().code(), error::kInternal);
+  EXPECT_THAT(
+      result.reshaped_op.status().message(),
+      testing::HasSubstr("bounded input dimension 1 has static size 1"));
+  ExpectRaisedAsC10Error(result.reshaped_op.status());
+}
+
+TEST(DynamicReshapeFromStaticDimensions,
+     ErrorTransposeLikeTrailingBoundedUnitDim) {
+  // The output runs out of non-1 dimensions before the input does, so the
+  // trailing bounded size-1 input dimension is only checked if the scan
+  // continues until both shapes are exhausted.
+  Dimensions bounded_input_shape = {4, 1, 32, 1};
+  int64_t bound_dim = 3;
+  Dimensions static_input_shape = {4, 1, 32, 1};
+  Dimensions static_output_shape = {1, 4, 32};
+  OpBuilderUtilsBuilder op_builder_utils_builder;
+  ReshapeTestResult result =
+      BuildReshapeGraph(bounded_input_shape, {bound_dim}, static_input_shape,
+                        static_output_shape, op_builder_utils_builder);
+  EXPECT_THAT(
+      result.reshaped_op,
+      StatusIs(error::kInternal,
+               HasSubstr("bounded input dimension 3 has static size 1")));
 }
 
 // Returns the indices of the bounded dims of `op`.
@@ -1322,7 +1630,7 @@ TEST(BroadcastIfNeeded, MultipleBoundedResultDimensionsBoundedToStaticFailure) {
 }
 
 // Moves a size-1 dim around two bounded dims: [1, 4, ?8, ?8] -> [4, ?8, ?8, 1].
-TEST(DynamicReshapeWithRuntimeSizes, StaticAndBoundedDimsWithExplicitSizes) {
+TEST(Reshape, StaticAndBoundedDimsWithExplicitSizes) {
   OpBuilderUtilsBuilder op_builder_utils_builder;
   mlir::ModuleBuilder& mb = op_builder_utils_builder.get();
   mlir::func::FunctionBuilder fb(mb, "main");
@@ -1341,8 +1649,7 @@ TEST(DynamicReshapeWithRuntimeSizes, StaticAndBoundedDimsWithExplicitSizes) {
       MakeScalarConstant(fb, 1, i32_type),
   };
 
-  mlir::MlirOp reshaped =
-      DynamicReshapeWithRuntimeSizes(input, output_dims, output_sizes);
+  mlir::MlirOp reshaped = Reshape(input, output_dims, output_sizes);
   mlir::func::Return(fb, reshaped);
   mlir::OwningOpRef<mlir::ModuleOp> module = mb.build();
 
@@ -1357,7 +1664,7 @@ TEST(DynamicReshapeWithRuntimeSizes, StaticAndBoundedDimsWithExplicitSizes) {
 
 // Merges a static dim into a bounded dim, with the runtime size of the merged
 // dim computed by the caller: [?8, ?8, 4] -> [?8, ?32].
-TEST(DynamicReshapeWithRuntimeSizes, MergedBoundedDimWithExplicitSizes) {
+TEST(Reshape, MergedBoundedDimWithExplicitSizes) {
   OpBuilderUtilsBuilder op_builder_utils_builder;
   mlir::ModuleBuilder& mb = op_builder_utils_builder.get();
   mlir::func::FunctionBuilder fb(mb, "main");
@@ -1374,8 +1681,7 @@ TEST(DynamicReshapeWithRuntimeSizes, MergedBoundedDimWithExplicitSizes) {
       mlir::stablehlo::Mul(dim1_size, four),
   };
 
-  mlir::MlirOp reshaped =
-      DynamicReshapeWithRuntimeSizes(input, output_dims, output_sizes);
+  mlir::MlirOp reshaped = Reshape(input, output_dims, output_sizes);
   mlir::func::Return(fb, reshaped);
   mlir::OwningOpRef<mlir::ModuleOp> module = mb.build();
 
@@ -1388,9 +1694,9 @@ TEST(DynamicReshapeWithRuntimeSizes, MergedBoundedDimWithExplicitSizes) {
   EXPECT_THAT(GetBoundedDims(reshaped), ElementsAre(0, 1));
 }
 
-// Same reshape as StaticAndBoundedDimsWithExplicitSizes, with the runtime sizes
-// from GetRuntimeSizes, i.e. each dim's boundOp and boundOpDim.
-TEST(DynamicReshapeWithRuntimeSizes, StaticAndBoundedDimsFromGetRuntimeSizes) {
+// Same reshape as StaticAndBoundedDimsWithExplicitSizes, with runtime sizes
+// inferred from each dim's boundOp and boundOpDim.
+TEST(Reshape, StaticAndBoundedDimsWithInferredRuntimeSizes) {
   OpBuilderUtilsBuilder op_builder_utils_builder;
   mlir::ModuleBuilder& mb = op_builder_utils_builder.get();
   mlir::func::FunctionBuilder fb(mb, "main");
@@ -1402,8 +1708,7 @@ TEST(DynamicReshapeWithRuntimeSizes, StaticAndBoundedDimsFromGetRuntimeSizes) {
       {.size = 1},
   };
 
-  mlir::MlirOp reshaped = DynamicReshapeWithRuntimeSizes(
-      input, output_dims, GetRuntimeSizes(fb, output_dims));
+  mlir::MlirOp reshaped = Reshape(input, output_dims);
   mlir::func::Return(fb, reshaped);
   mlir::OwningOpRef<mlir::ModuleOp> module = mb.build();
 
@@ -1421,21 +1726,36 @@ TEST(DynamicReshapeWithRuntimeSizes, StaticAndBoundedDimsFromGetRuntimeSizes) {
             llvm::ArrayRef<int64_t>({4}));
 }
 
-TEST(DynamicReshapeWithRuntimeSizesDeathTest, RankZeroResult) {
-  OpBuilderUtilsBuilder op_builder_utils_builder;
-  mlir::func::FunctionBuilder fb(op_builder_utils_builder.get(), "main");
-  mlir::MlirOp input = MakeBoundedArg(fb, {1}, /*bound_dims=*/{0});
-  EXPECT_DEATH(
-      DynamicReshapeWithRuntimeSizes(input, mlir::stablehlo::Dimensions{}, {}),
-      "rank at least 1");
-}
-
 TEST(GetStaticShape, ReturnsUpperBoundsForBoundedDims) {
   OpBuilderUtilsBuilder op_builder_utils_builder;
   mlir::func::FunctionBuilder fb(op_builder_utils_builder.get(), "main");
   mlir::MlirOp op = MakeBoundedArg(fb, {2, 13, 5}, /*bound_dims=*/{1});
   ASSERT_TRUE(GetTensorTypeOrDie(op).isDynamicDim(1));
   EXPECT_THAT(GetStaticShape(op), ElementsAre(2, 13, 5));
+}
+
+TEST(ValidateDynamicBoundsFitInt32,
+     AllowsStaticAboveInt32MaxAndBoundedWithinInt32Max) {
+  OpBuilderUtilsBuilder op_builder_utils_builder;
+  mlir::ModuleBuilder& mb = op_builder_utils_builder.get();
+  mlir::func::FunctionBuilder fb(mb, "main");
+  mlir::MlirOp input = MakeBoundedArg(
+      fb, {int64_t{1} << 31, std::numeric_limits<int32_t>::max()},
+      /*bound_dims=*/{1});
+  EXPECT_THAT(ValidateDynamicBoundsFitInt32(input), IsOk());
+}
+
+TEST(ValidateDynamicBoundsFitInt32, RejectsBoundedDimAboveInt32Max) {
+  OpBuilderUtilsBuilder op_builder_utils_builder;
+  mlir::ModuleBuilder& mb = op_builder_utils_builder.get();
+  mlir::func::FunctionBuilder fb(mb, "main");
+  mlir::MlirOp input =
+      MakeBoundedArg(fb, {4, int64_t{1} << 31}, /*bound_dims=*/{1});
+  EXPECT_THAT(
+      ValidateDynamicBoundsFitInt32(input),
+      StatusIs(error::kInvalidArgument,
+               HasSubstr("bounded dynamic dimension 1 upper bound 2147483648 "
+                         "exceeds int32 maximum")));
 }
 
 TEST(MakeStaticAtBounds, BoundedDimsLiftedToStaticUpperBounds) {
@@ -1486,6 +1806,56 @@ TEST(RestoreDynamicDimSizes, RestoresBoundedDynamicDims) {
   EXPECT_FALSE(dims[2].boundOp.has_value());
   auto set_size =
       restored.getValue().getDefiningOp<mlir::stablehlo::SetDimensionSizeOp>();
+  ASSERT_TRUE(set_size) << DebugString(module.get());
+  EXPECT_EQ(set_size.getDimension(), 1);
+}
+
+TEST(Slice, StaticInputCallsSliceDirectly) {
+  OpBuilderUtilsBuilder op_builder_utils_builder;
+  mlir::ModuleBuilder& mb = op_builder_utils_builder.get();
+  mlir::func::FunctionBuilder fb(mb, "main");
+  mlir::MlirOp input = MakeBoundedArg(fb, {4, 6}, /*bound_dims=*/{});
+  std::vector<std::optional<mlir::MlirOp>> out_runtime_sizes(2);
+  mlir::MlirOp sliced =
+      Slice(input, /*start_indices=*/{0, 0}, /*limit_indices=*/{4, 4},
+            /*strides=*/{1, 1}, out_runtime_sizes);
+  mlir::func::Return(fb, sliced);
+  mlir::OwningOpRef<mlir::ModuleOp> module = mb.build();
+  ASSERT_TRUE(mlir::succeeded(mlir::verify(module.get())))
+      << DebugString(module.get());
+
+  EXPECT_TRUE(GetTensorTypeOrDie(sliced).hasStaticShape());
+  EXPECT_THAT(GetStaticShape(sliced), ElementsAre(4, 4));
+  EXPECT_TRUE(sliced.getValue().getDefiningOp<mlir::stablehlo::SliceOp>())
+      << DebugString(module.get());
+}
+
+TEST(Slice, BoundedDynamicInputRestoresRuntimeSizes) {
+  OpBuilderUtilsBuilder op_builder_utils_builder;
+  mlir::ModuleBuilder& mb = op_builder_utils_builder.get();
+  mlir::func::FunctionBuilder fb(mb, "main");
+  mlir::MlirOp input = MakeBoundedArg(fb, {2, 6, 4}, /*bound_dims=*/{0, 1});
+  mlir::MlirOp batch_size = mlir::stablehlo::GetDimensionSize(input, 0);
+  mlir::MlirOp row_size = mlir::stablehlo::GetDimensionSize(input, 1);
+  mlir::MlirOp col_bound = MakeScalarConstant(fb, 4, mlir::ElementType::I32);
+  mlir::MlirOp min_dim = mlir::stablehlo::Min(row_size, col_bound);
+  std::vector<std::optional<mlir::MlirOp>> out_runtime_sizes = {
+      batch_size, min_dim, std::nullopt};
+  mlir::MlirOp sliced = Slice(input, /*start_indices=*/{0, 0, 0},
+                              /*limit_indices=*/{2, 4, 4},
+                              /*strides=*/{1, 1, 1}, out_runtime_sizes);
+  mlir::func::Return(fb, sliced);
+  mlir::OwningOpRef<mlir::ModuleOp> module = mb.build();
+  ASSERT_TRUE(mlir::succeeded(mlir::verify(module.get())))
+      << DebugString(module.get());
+
+  const mlir::RankedTensorType type = GetTensorTypeOrDie(sliced);
+  EXPECT_TRUE(type.isDynamicDim(0));
+  EXPECT_TRUE(type.isDynamicDim(1));
+  EXPECT_FALSE(type.isDynamicDim(2));
+  EXPECT_THAT(GetStaticShape(sliced), ElementsAre(2, 4, 4));
+  auto set_size =
+      sliced.getValue().getDefiningOp<mlir::stablehlo::SetDimensionSizeOp>();
   ASSERT_TRUE(set_size) << DebugString(module.get());
   EXPECT_EQ(set_size.getDimension(), 1);
 }
@@ -1618,6 +1988,21 @@ TEST(BuildMaybeSlice, OtherBoundedDimKept) {
   EXPECT_TRUE(dims[0].boundOp.has_value());
   EXPECT_EQ(dims[1].size, 4);
   EXPECT_FALSE(dims[1].boundOp.has_value());
+}
+
+TEST(BuildMaybeSlice, RejectsBoundedDimAboveInt32Max) {
+  OpBuilderUtilsBuilder op_builder_utils_builder;
+  mlir::ModuleBuilder& mb = op_builder_utils_builder.get();
+  mlir::func::FunctionBuilder fb(mb, "main");
+  mlir::MlirOp input =
+      MakeBoundedArg(fb, {4, int64_t{1} << 31}, /*bound_dims=*/{1});
+  EXPECT_THAT(
+      BuildMaybeSlice(input, /*dimension=*/1, /*left_pad=*/-1,
+                      /*right_pad=*/0)
+          .status(),
+      StatusIs(error::kInvalidArgument,
+               HasSubstr("bounded dynamic dimension 1 upper bound 2147483648 "
+                         "exceeds int32 maximum")));
 }
 
 TEST(ClampLike, StaticOperandEmitsClamp) {
@@ -1754,6 +2139,19 @@ TEST(ReshapeToStaticDimensions, ErrorExpandBoundedDimToMultiple) {
       ReshapeToStaticDimensions(op, {2, 5, 6});
   ASSERT_FALSE(reshaped.ok());
   EXPECT_EQ(reshaped.status().code(), error::kInvalidArgument);
+}
+
+TEST(ReshapeToStaticDimensions, ErrorExpandBoundedDimOnlyToUnitDims) {
+  OpBuilderUtilsBuilder op_builder_utils_builder;
+  mlir::func::FunctionBuilder fb(op_builder_utils_builder.get(), "main");
+  mlir::MlirOp op = MakeBoundedArg(fb, {4, 1}, /*bound_dims=*/{1});
+  const absl::StatusOr<mlir::MlirOp> reshaped =
+      ReshapeToStaticDimensions(op, {4, 1, 1});
+  EXPECT_THAT(
+      reshaped.status(),
+      StatusIs(error::kInvalidArgument,
+               HasSubstr("maps only to unit output dimensions [1, 2]")));
+  ExpectRaisedAsC10Error(reshaped.status());
 }
 
 // Returns the stablehlo.iota op that produces `op`, looking through any
@@ -2308,6 +2706,97 @@ TEST(OpBuilderUtils, Squeeze_PreservesBoundedDynamism) {
   EXPECT_TRUE(dims[1].boundOp.has_value());
 }
 
+TEST(Reshape, DispatchesStaticAndDynamicReshapeForMultiBoundedModule) {
+  OpBuilderUtilsBuilder op_builder_utils_builder;
+  mlir::ModuleBuilder& mb = op_builder_utils_builder.get();
+  mlir::func::FunctionBuilder fb(mb, "main");
+
+  // Simulate keepdim restoration: [<=20, <=10, <=15] reduced over dim 1 gives
+  // [<=20, <=15], reshaped back to [<=20, 1, <=15].
+  mlir::MlirOp full = MakeBoundedArg(fb, {20, 10, 15}, {0, 1, 2});
+  mlir::MlirOp reduced = MakeBoundedArg(fb, {20, 15}, {0, 1});
+  mlir::stablehlo::Dimensions keepdim_dims = GetDimensions(full);
+  keepdim_dims[1] = {1};
+  mlir::MlirOp kept = Reshape(reduced, keepdim_dims);
+  EXPECT_TRUE(
+      kept.getValue().getDefiningOp<mlir::stablehlo::DynamicReshapeOp>());
+
+  const mlir::stablehlo::Dimensions kept_dims = GetDimensions(kept);
+  ASSERT_EQ(kept_dims.size(), 3);
+  EXPECT_EQ(kept_dims[0].size, 20);
+  EXPECT_TRUE(kept_dims[0].boundOp.has_value());
+  EXPECT_EQ(kept_dims[1].size, 1);
+  EXPECT_FALSE(kept_dims[1].boundOp.has_value());
+  EXPECT_EQ(kept_dims[2].size, 15);
+  EXPECT_TRUE(kept_dims[2].boundOp.has_value());
+
+  // Non-unit-dim reshape: split trailing static dim 6 into [2, 3] alongside
+  // multiple bounded dims [<=20, <=15, 6] -> [<=20, <=15, 2, 3].
+  mlir::MlirOp with_static = MakeBoundedArg(fb, {20, 15, 6}, {0, 1});
+  mlir::stablehlo::Dimensions split_dims = GetDimensions(with_static);
+  split_dims.pop_back();
+  split_dims.push_back({2});
+  split_dims.push_back({3});
+  mlir::MlirOp split = Reshape(with_static, split_dims);
+  EXPECT_TRUE(
+      split.getValue().getDefiningOp<mlir::stablehlo::DynamicReshapeOp>());
+  const mlir::stablehlo::Dimensions split_out_dims = GetDimensions(split);
+  ASSERT_EQ(split_out_dims.size(), 4);
+  EXPECT_EQ(split_out_dims[0].size, 20);
+  EXPECT_TRUE(split_out_dims[0].boundOp.has_value());
+  EXPECT_EQ(split_out_dims[1].size, 15);
+  EXPECT_TRUE(split_out_dims[1].boundOp.has_value());
+  EXPECT_EQ(split_out_dims[2].size, 2);
+  EXPECT_FALSE(split_out_dims[2].boundOp.has_value());
+  EXPECT_EQ(split_out_dims[3].size, 3);
+  EXPECT_FALSE(split_out_dims[3].boundOp.has_value());
+
+  // Single non-degenerate bounded dim uses static stablehlo.reshape.
+  mlir::MlirOp single_bounded = MakeBoundedArg(fb, {20, 6}, {0});
+  mlir::stablehlo::Dimensions single_split = GetDimensions(single_bounded);
+  single_split.pop_back();
+  single_split.push_back({2});
+  single_split.push_back({3});
+  mlir::MlirOp single_reshaped = Reshape(single_bounded, single_split);
+  EXPECT_TRUE(
+      single_reshaped.getValue().getDefiningOp<mlir::stablehlo::ReshapeOp>());
+
+  // Squeeze and Unsqueeze with multiple bounded dimensions and a degenerate
+  // middle bounded dimension [<=20, <=1, <=15] also produce valid StableHLO.
+  TT_ASSERT_OK_AND_ASSIGN(mlir::MlirOp squeezed, Squeeze(kept, {1}));
+  TT_ASSERT_OK_AND_ASSIGN(mlir::MlirOp unsqueezed, Unsqueeze(squeezed, 1));
+  mlir::MlirOp degen = MakeBoundedArg(fb, {20, 1, 15}, {1});
+  TT_ASSERT_OK_AND_ASSIGN(mlir::MlirOp degen_unsq, Unsqueeze(degen, 1));
+  EXPECT_TRUE(
+      degen_unsq.getValue().getDefiningOp<mlir::stablehlo::DynamicReshapeOp>());
+
+  const mlir::stablehlo::Dimensions degen_dims = GetDimensions(degen_unsq);
+  ASSERT_EQ(degen_dims.size(), 4);
+  EXPECT_FALSE(degen_dims[1].boundOp.has_value());
+  EXPECT_TRUE(degen_dims[2].boundOp.has_value());
+  EXPECT_EQ(degen_dims[2].size, 1);
+
+  mlir::MlirOp unit_2d = MakeBoundedArg(fb, {1, 1}, {});
+  TT_ASSERT_OK_AND_ASSIGN(mlir::MlirOp scalar_squeezed,
+                          Squeeze(unit_2d, {0, 1}));
+  EXPECT_TRUE(
+      scalar_squeezed.getValue().getDefiningOp<mlir::stablehlo::ReshapeOp>());
+  EXPECT_EQ(
+      mlir::cast<mlir::RankedTensorType>(scalar_squeezed.getType()).getRank(),
+      0);
+
+  mlir::MlirOp bounded_scalar = Reshape(MakeBoundedArg(fb, {1}, {0}), {});
+  EXPECT_TRUE(
+      bounded_scalar.getValue().getDefiningOp<mlir::stablehlo::ReshapeOp>());
+  EXPECT_EQ(
+      mlir::cast<mlir::RankedTensorType>(bounded_scalar.getType()).getRank(),
+      0);
+
+  mlir::func::Return(fb, {unsqueezed, split, single_reshaped, degen_unsq,
+                          scalar_squeezed, bounded_scalar});
+  mlir::OwningOpRef<mlir::ModuleOp> module = mb.build();
+  EXPECT_TRUE(mlir::succeeded(mlir::verify(module.get())));
+}
 // A convolution of operands and result with configurable dimension numbers and
 // optional result_dims. Operand shapes are the bounds of their bounded
 // dimensions.
@@ -2681,11 +3170,11 @@ TEST(ConvolutionLike, MismatchedResultDimsReturnsNotImplementedError) {
       result.status().message(),
       testing::HasSubstr(
           "expected the convolution result shape inferred at the upper bounds "
-          "of the lhs operand of type tensor<1x4x?xf32, "
-          "#stablehlo.bounds<?, ?, 8>> and the rhs operand of type "
-          "tensor<4x1x3xf32> to be [1, 4, 9], got [1, 4, 10]; only the batch "
-          "and spatial dimensions of the input (and of grad_output in "
-          "convolution_backward) may be bounded dynamic"));
+          "of the lhs operand of a float32 tensor with shape [1, 4, 8] and the "
+          "rhs operand of a float32 tensor with shape [4, 1, 3] to be [1, 4, "
+          "9], got [1, 4, 10]; only the batch and spatial dimensions of the "
+          "input (and of grad_output in convolution_backward) may be bounded "
+          "dynamic"));
 }
 
 class ConvolutionLikeUnsupportedTest
@@ -2909,7 +3398,7 @@ TEST(InferBroadcastDimensions, RejectsMixedStaticAndBoundedDim) {
   OpBuilderUtilsBuilder op_builder_utils_builder;
   mlir::ModuleBuilder& mb = op_builder_utils_builder.get();
   mlir::func::FunctionBuilder fb(mb, "main");
-  mlir::MlirOp lhs = MakeBoundedArg(fb, {6}, {});
+  mlir::MlirOp lhs = MakeBoundedArg(fb, {2, 6}, {});
   mlir::MlirOp rhs = MakeBoundedArg(fb, {6}, {0});
   mlir::func::Return(fb, {lhs, rhs});
 
@@ -2917,9 +3406,735 @@ TEST(InferBroadcastDimensions, RejectsMixedStaticAndBoundedDim) {
   const mlir::stablehlo::Dimensions rhs_dims = GetDimensions(rhs);
   EXPECT_THAT(
       InferBroadcastDimensions(lhs_dims, rhs_dims),
-      StatusIs(
-          error::kInvalidArgument,
-          HasSubstr("cannot mix bounded and static dimensions in broadcast")));
+      StatusIs(error::kInvalidArgument,
+               "cannot mix bounded and static dimensions in broadcast at "
+               "output dimension 1: lhs dimension 1 is static (size 6) and "
+               "rhs dimension 0 is bounded (size 6)"));
+}
+
+TEST(InferBroadcastDimensions, RejectsMixedBoundedLhsAndStaticRhsAcrossRanks) {
+  OpBuilderUtilsBuilder op_builder_utils_builder;
+  mlir::ModuleBuilder& mb = op_builder_utils_builder.get();
+  mlir::func::FunctionBuilder fb(mb, "main");
+  mlir::MlirOp lhs = MakeBoundedArg(fb, {6}, {0});
+  mlir::MlirOp rhs = MakeBoundedArg(fb, {2, 6}, {});
+  mlir::func::Return(fb, {lhs, rhs});
+
+  const mlir::stablehlo::Dimensions lhs_dims = GetDimensions(lhs);
+  const mlir::stablehlo::Dimensions rhs_dims = GetDimensions(rhs);
+  EXPECT_THAT(
+      InferBroadcastDimensions(lhs_dims, rhs_dims),
+      StatusIs(error::kInvalidArgument,
+               "cannot mix bounded and static dimensions in broadcast at "
+               "output dimension 1: lhs dimension 0 is bounded (size 6) and "
+               "rhs dimension 1 is static (size 6)"));
+}
+
+TEST(GetNonzeroMask, ComplexStaticTypesProduceVerifiedPredMask) {
+  for (mlir::ElementType elem_type :
+       {mlir::ElementType::COMPLEXF32, mlir::ElementType::COMPLEXF64}) {
+    OpBuilderUtilsBuilder op_builder_utils_builder;
+    mlir::ModuleBuilder& mb = op_builder_utils_builder.get();
+    mlir::func::FunctionBuilder fb(mb, "main");
+    mlir::Type tensor_type =
+        mlir::makeTensorType(fb.getContext(), {2, 3}, elem_type);
+    mlir::MlirOp arg = mlir::func::Argument(fb, tensor_type);
+
+    mlir::MlirOp mask = GetNonzeroMask(arg);
+    mlir::func::Return(fb, mask);
+    mlir::OwningOpRef<mlir::ModuleOp> module = mb.build();
+
+    ASSERT_TRUE(mlir::succeeded(mlir::verify(module.get())))
+        << DebugString(module.get());
+    const mlir::RankedTensorType mask_type = GetTensorTypeOrDie(mask);
+    EXPECT_TRUE(IsBooleanType(mask_type));
+    EXPECT_THAT(mask_type.getShape(), ElementsAre(2, 3));
+    EXPECT_TRUE(mask.getValue().getDefiningOp<mlir::stablehlo::OrOp>())
+        << DebugString(module.get());
+  }
+}
+
+TEST(GetNonzeroMask, ComplexBoundedDynamicPreservesBounds) {
+  OpBuilderUtilsBuilder op_builder_utils_builder;
+  mlir::ModuleBuilder& mb = op_builder_utils_builder.get();
+  mlir::func::FunctionBuilder fb(mb, "main");
+  mlir::OpBuilder& op_builder = fb.getOpBuilder();
+  mlir::Type c64_type = mlir::ComplexType::get(op_builder.getF32Type());
+  mlir::MlirOp base =
+      mlir::func::Argument(fb, mlir::RankedTensorType::get({8, 3}, c64_type));
+  mlir::MlirOp size = mlir::func::Argument(
+      fb, mlir::RankedTensorType::get({}, op_builder.getI32Type()));
+  mlir::MlirOp bounded =
+      mlir::stablehlo::SetDimensionSize(base, size, /*dim=*/0);
+
+  mlir::MlirOp mask = GetNonzeroMask(bounded);
+  mlir::func::Return(fb, mask);
+  mlir::OwningOpRef<mlir::ModuleOp> module = mb.build();
+
+  ASSERT_TRUE(mlir::succeeded(mlir::verify(module.get())))
+      << DebugString(module.get());
+  const mlir::RankedTensorType mask_type = GetTensorTypeOrDie(mask);
+  EXPECT_TRUE(IsBooleanType(mask_type));
+  EXPECT_THAT(GetStaticShape(mask), ElementsAre(8, 3));
+  EXPECT_THAT(GetBoundedDims(mask), ElementsAre(0));
+}
+
+TEST(GetNonzeroMask, Bf16MasksExponentBits) {
+  OpBuilderUtilsBuilder op_builder_utils_builder;
+  mlir::ModuleBuilder& mb = op_builder_utils_builder.get();
+  mlir::func::FunctionBuilder fb(mb, "main");
+  mlir::Type tensor_type =
+      mlir::makeTensorType(fb.getContext(), {2, 3}, mlir::ElementType::BF16);
+  mlir::MlirOp arg = mlir::func::Argument(fb, tensor_type);
+
+  mlir::MlirOp mask = GetNonzeroMask(arg);
+  mlir::func::Return(fb, mask);
+  mlir::OwningOpRef<mlir::ModuleOp> module = mb.build();
+
+  ASSERT_TRUE(mlir::succeeded(mlir::verify(module.get())))
+      << DebugString(module.get());
+  const mlir::RankedTensorType mask_type = GetTensorTypeOrDie(mask);
+  EXPECT_TRUE(IsBooleanType(mask_type));
+  EXPECT_THAT(mask_type.getShape(), ElementsAre(2, 3));
+
+  auto compare_op = mask.getValue().getDefiningOp<mlir::stablehlo::CompareOp>();
+  ASSERT_TRUE(compare_op) << DebugString(module.get());
+  EXPECT_EQ(compare_op.getComparisonDirection(),
+            mlir::stablehlo::ComparisonDirection::NE);
+  auto and_op = compare_op.getLhs().getDefiningOp<mlir::stablehlo::AndOp>();
+  ASSERT_TRUE(and_op) << DebugString(module.get());
+  auto bitcast_op =
+      and_op.getLhs().getDefiningOp<mlir::stablehlo::BitcastConvertOp>();
+  ASSERT_TRUE(bitcast_op) << DebugString(module.get());
+  EXPECT_TRUE(mlir::cast<mlir::RankedTensorType>(bitcast_op.getType())
+                  .getElementType()
+                  .isInteger(16));
+  auto mask_const =
+      and_op.getRhs().getDefiningOp<mlir::stablehlo::ConstantOp>();
+  ASSERT_TRUE(mask_const) << DebugString(module.get());
+  auto mask_attr = mlir::cast<mlir::DenseElementsAttr>(mask_const.getValue());
+  EXPECT_EQ(mask_attr.getSplatValue<int16_t>(), 0x7F80);
+}
+
+TEST(GetNonzeroMask, Bf16BoundedDynamicPreservesBounds) {
+  OpBuilderUtilsBuilder op_builder_utils_builder;
+  mlir::ModuleBuilder& mb = op_builder_utils_builder.get();
+  mlir::func::FunctionBuilder fb(mb, "main");
+  mlir::OpBuilder& op_builder = fb.getOpBuilder();
+  mlir::MlirOp base = mlir::func::Argument(
+      fb, mlir::RankedTensorType::get({8, 3}, op_builder.getBF16Type()));
+  mlir::MlirOp size = mlir::func::Argument(
+      fb, mlir::RankedTensorType::get({}, op_builder.getI32Type()));
+  mlir::MlirOp bounded =
+      mlir::stablehlo::SetDimensionSize(base, size, /*dim=*/0);
+
+  mlir::MlirOp mask = GetNonzeroMask(bounded);
+  mlir::func::Return(fb, mask);
+  mlir::OwningOpRef<mlir::ModuleOp> module = mb.build();
+
+  ASSERT_TRUE(mlir::succeeded(mlir::verify(module.get())))
+      << DebugString(module.get());
+  const mlir::RankedTensorType mask_type = GetTensorTypeOrDie(mask);
+  EXPECT_TRUE(IsBooleanType(mask_type));
+  EXPECT_THAT(GetStaticShape(mask), ElementsAre(8, 3));
+  EXPECT_THAT(GetBoundedDims(mask), ElementsAre(0));
+}
+
+TEST(UnsqueezeTest, MultiBoundedDimsUsesDynamicReshape) {
+  OpBuilderUtilsBuilder op_builder_utils_builder;
+  mlir::ModuleBuilder& mb = op_builder_utils_builder.get();
+  mlir::func::FunctionBuilder fb(mb, "main");
+  mlir::MlirOp arg = MakeBoundedArg(fb, {8, 16}, {0, 1});
+  TT_ASSERT_OK_AND_ASSIGN(mlir::MlirOp unsqueezed, Unsqueeze(arg, 1));
+  mlir::func::Return(fb, unsqueezed);
+
+  mlir::RankedTensorType out_type = GetTensorTypeOrDie(unsqueezed);
+  EXPECT_EQ(out_type.getRank(), 3);
+  EXPECT_TRUE(out_type.isDynamicDim(0));
+  EXPECT_FALSE(out_type.isDynamicDim(1));
+  EXPECT_EQ(out_type.getDimSize(1), 1);
+  EXPECT_TRUE(out_type.isDynamicDim(2));
+  EXPECT_EQ(GetStaticShape(unsqueezed), (Dimensions{8, 1, 16}));
+  mlir::OwningOpRef<mlir::ModuleOp> module = mb.build();
+  ASSERT_TRUE(mlir::succeeded(mlir::verify(module.get())));
+}
+
+TEST(ComplexSafeConvertElementTypeTest, HandlesComplexConversions) {
+  OpBuilderUtilsBuilder op_builder_utils_builder;
+  mlir::ModuleBuilder& mb = op_builder_utils_builder.get();
+  mlir::func::FunctionBuilder fb(mb, "main");
+  mlir::RankedTensorType c64_type = mlir::RankedTensorType::get(
+      {4},
+      mlir::getElementType(mb.getContext(), mlir::ElementType::COMPLEXF32));
+  mlir::RankedTensorType c128_type = mlir::RankedTensorType::get(
+      {4},
+      mlir::getElementType(mb.getContext(), mlir::ElementType::COMPLEXF64));
+  mlir::RankedTensorType i32_type = mlir::RankedTensorType::get(
+      {4}, mlir::getElementType(mb.getContext(), mlir::ElementType::I32));
+  mlir::MlirOp c64_arg = mlir::func::Argument(fb, c64_type);
+  mlir::MlirOp c128_arg = mlir::func::Argument(fb, c128_type);
+  mlir::MlirOp i32_arg = mlir::func::Argument(fb, i32_type);
+  mlir::MlirOp bounded_f32 = MakeBoundedArg(fb, {8}, {0});
+
+  TT_ASSERT_OK_AND_ASSIGN(
+      mlir::MlirOp i32_to_f32,
+      ComplexSafeConvertElementType(i32_arg, mlir::ElementType::F32));
+  TT_ASSERT_OK_AND_ASSIGN(
+      mlir::MlirOp i32_to_c64,
+      ComplexSafeConvertElementType(i32_arg, mlir::ElementType::COMPLEXF32));
+  TT_ASSERT_OK_AND_ASSIGN(
+      mlir::MlirOp c64_to_f32,
+      ComplexSafeConvertElementType(c64_arg, mlir::ElementType::F32));
+  TT_ASSERT_OK_AND_ASSIGN(
+      mlir::MlirOp c64_to_i32,
+      ComplexSafeConvertElementType(c64_arg, mlir::ElementType::I32));
+  TT_ASSERT_OK_AND_ASSIGN(
+      mlir::MlirOp c64_to_pred,
+      ComplexSafeConvertElementType(c64_arg, mlir::ElementType::PRED));
+  TT_ASSERT_OK_AND_ASSIGN(
+      mlir::MlirOp c128_to_f64,
+      ComplexSafeConvertElementType(c128_arg, mlir::ElementType::F64));
+  TT_ASSERT_OK_AND_ASSIGN(
+      mlir::MlirOp c128_to_f32,
+      ComplexSafeConvertElementType(c128_arg, mlir::ElementType::F32));
+  TT_ASSERT_OK_AND_ASSIGN(
+      mlir::MlirOp c128_to_pred,
+      ComplexSafeConvertElementType(c128_arg, mlir::ElementType::PRED));
+  TT_ASSERT_OK_AND_ASSIGN(mlir::MlirOp bounded_c64,
+                          ComplexSafeConvertElementType(
+                              bounded_f32, mlir::ElementType::COMPLEXF32));
+  TT_ASSERT_OK_AND_ASSIGN(
+      mlir::MlirOp bounded_pred,
+      ComplexSafeConvertElementType(bounded_c64, mlir::ElementType::PRED));
+  mlir::func::Return(
+      fb, {i32_to_f32, i32_to_c64, c64_to_f32, c64_to_i32, c64_to_pred,
+           c128_to_f64, c128_to_f32, c128_to_pred, bounded_c64, bounded_pred});
+
+  EXPECT_EQ(GetElementTypeOrDie(i32_to_f32), mlir::ElementType::F32);
+  EXPECT_TRUE(mlir::isa<mlir::stablehlo::ConvertOp>(
+      i32_to_f32.getValue().getDefiningOp()));
+  EXPECT_EQ(GetElementTypeOrDie(i32_to_c64), mlir::ElementType::COMPLEXF32);
+  EXPECT_EQ(GetElementTypeOrDie(c64_to_f32), mlir::ElementType::F32);
+  EXPECT_TRUE(mlir::isa<mlir::stablehlo::RealOp>(
+      c64_to_f32.getValue().getDefiningOp()));
+  EXPECT_EQ(GetElementTypeOrDie(c64_to_i32), mlir::ElementType::I32);
+  auto c64_to_i32_op = mlir::dyn_cast<mlir::stablehlo::ConvertOp>(
+      c64_to_i32.getValue().getDefiningOp());
+  ASSERT_TRUE(c64_to_i32_op != nullptr);
+  EXPECT_TRUE(mlir::isa<mlir::stablehlo::RealOp>(
+      c64_to_i32_op.getOperand().getDefiningOp()));
+  EXPECT_EQ(GetElementTypeOrDie(c64_to_pred), mlir::ElementType::PRED);
+  EXPECT_TRUE(
+      mlir::isa<mlir::stablehlo::OrOp>(c64_to_pred.getValue().getDefiningOp()));
+  EXPECT_EQ(GetElementTypeOrDie(c128_to_f64), mlir::ElementType::F64);
+  EXPECT_TRUE(mlir::isa<mlir::stablehlo::RealOp>(
+      c128_to_f64.getValue().getDefiningOp()));
+  EXPECT_EQ(GetElementTypeOrDie(c128_to_f32), mlir::ElementType::F32);
+  EXPECT_EQ(GetElementTypeOrDie(c128_to_pred), mlir::ElementType::PRED);
+  EXPECT_TRUE(mlir::isa<mlir::stablehlo::OrOp>(
+      c128_to_pred.getValue().getDefiningOp()));
+  EXPECT_TRUE(GetTensorTypeOrDie(bounded_c64).isDynamicDim(0));
+  EXPECT_TRUE(GetTensorTypeOrDie(bounded_pred).isDynamicDim(0));
+  EXPECT_TRUE(mlir::isa<mlir::stablehlo::OrOp>(
+      bounded_pred.getValue().getDefiningOp()));
+  mlir::OwningOpRef<mlir::ModuleOp> module = mb.build();
+  ASSERT_TRUE(mlir::succeeded(mlir::verify(module.get())));
+}
+
+TEST(ResolveDynamicIndexTest, ResolvesNegativeDynamicAndStaticIndices) {
+  OpBuilderUtilsBuilder op_builder_utils_builder;
+  mlir::ModuleBuilder& mb = op_builder_utils_builder.get();
+  mlir::func::FunctionBuilder fb(mb, "main");
+  mlir::MlirOp arg = MakeBoundedArg(fb, {8, 5}, {0});
+
+  mlir::MlirOp dyn_neg = ResolveDynamicIndex(arg, /*dim=*/0, /*raw_index=*/-1,
+                                             /*wrapped_index=*/7);
+  mlir::MlirOp static_neg = ResolveDynamicIndex(
+      arg, /*dim=*/1, /*raw_index=*/-1, /*wrapped_index=*/4);
+  mlir::MlirOp dyn_pos = ResolveDynamicIndex(arg, /*dim=*/0, /*raw_index=*/2,
+                                             /*wrapped_index=*/2);
+  mlir::func::Return(fb, {dyn_neg, static_neg, dyn_pos});
+
+  EXPECT_EQ(GetElementTypeOrDie(dyn_neg), mlir::ElementType::I64);
+  EXPECT_TRUE(
+      mlir::isa<mlir::stablehlo::MaxOp>(dyn_neg.getValue().getDefiningOp()));
+
+  auto expect_i64_scalar_constant = [](mlir::MlirOp op, int64_t expected) {
+    EXPECT_EQ(GetElementTypeOrDie(op), mlir::ElementType::I64);
+    auto const_op = mlir::dyn_cast<mlir::stablehlo::ConstantOp>(
+        op.getValue().getDefiningOp());
+    ASSERT_TRUE(const_op != nullptr);
+    auto dense_attr =
+        mlir::dyn_cast<mlir::DenseElementsAttr>(const_op.getValue());
+    ASSERT_TRUE(dense_attr != nullptr);
+    ASSERT_TRUE(dense_attr.isSplat());
+    EXPECT_EQ(dense_attr.getSplatValue<int64_t>(), expected);
+  };
+  expect_i64_scalar_constant(static_neg, 4);
+  expect_i64_scalar_constant(dyn_pos, 2);
+
+  mlir::OwningOpRef<mlir::ModuleOp> module = mb.build();
+  ASSERT_TRUE(mlir::succeeded(mlir::verify(module.get())));
+}
+
+TEST(ClampToTargetBoundsTest, ClampsLargerBoundedOperandToStaticAndBounded) {
+  OpBuilderUtilsBuilder op_builder_utils_builder;
+  mlir::ModuleBuilder& mb = op_builder_utils_builder.get();
+  mlir::func::FunctionBuilder fb(mb, "main");
+  mlir::MlirOp src_bounded = MakeBoundedArg(fb, {10, 1}, {0});
+  mlir::MlirOp target_static = MakeBoundedArg(fb, {4, 5}, {});
+  mlir::MlirOp target_bounded = MakeBoundedArg(fb, {6, 5}, {0});
+
+  mlir::MlirOp clamped_static = ClampToTargetBounds(src_bounded, target_static);
+  mlir::MlirOp clamped_bounded =
+      ClampToTargetBounds(src_bounded, target_bounded);
+  mlir::func::Return(fb, {clamped_static, clamped_bounded});
+
+  EXPECT_TRUE(GetTensorTypeOrDie(clamped_static).hasStaticShape());
+  EXPECT_EQ(GetStaticShape(clamped_static), (Dimensions{4, 1}));
+  EXPECT_TRUE(GetTensorTypeOrDie(clamped_bounded).isDynamicDim(0));
+  EXPECT_EQ(GetStaticShape(clamped_bounded), (Dimensions{6, 1}));
+  mlir::OwningOpRef<mlir::ModuleOp> module = mb.build();
+  ASSERT_TRUE(mlir::succeeded(mlir::verify(module.get())));
+}
+
+TEST(ClampToTargetBoundsTest, ReturnsOperandUnchangedWhenWithinTargetBounds) {
+  OpBuilderUtilsBuilder op_builder_utils_builder;
+  mlir::ModuleBuilder& mb = op_builder_utils_builder.get();
+  mlir::func::FunctionBuilder fb(mb, "main");
+  mlir::MlirOp src_bounded = MakeBoundedArg(fb, {4, 1}, {0});
+  mlir::MlirOp target_bounded = MakeBoundedArg(fb, {6, 5}, {0});
+
+  mlir::MlirOp result = ClampToTargetBounds(src_bounded, target_bounded);
+  mlir::func::Return(fb, result);
+
+  EXPECT_EQ(result.getValue(), src_bounded.getValue());
+  mlir::OwningOpRef<mlir::ModuleOp> module = mb.build();
+  ASSERT_TRUE(mlir::succeeded(mlir::verify(module.get())));
+}
+
+TEST(RunBatchedMatrixOpAtStaticBounds, KeepsSingleColumnMinRowsColsStatic) {
+  OpBuilderUtilsBuilder op_builder_utils_builder;
+  mlir::ModuleBuilder& mb = op_builder_utils_builder.get();
+  mlir::func::FunctionBuilder fb(mb, "main");
+  // M is bounded (<= 8), N is static 1, so min(M, N) is statically 1.
+  mlir::MlirOp input = MakeBoundedArg(fb, {6, 8, 1}, {0, 1});
+
+  const std::array<MatrixOutputSpec, 2> specs = {
+      MatrixOutputSpec{
+          .trailing_dims = {MatrixDimKind::kRows, MatrixDimKind::kMinRowsCols}},
+      MatrixOutputSpec{.trailing_dims = {MatrixDimKind::kMinRowsCols}},
+  };
+  TT_ASSERT_OK_AND_ASSIGN(
+      auto qr_outs,
+      RunBatchedMatrixOpAtStaticBounds<2>(
+          input, specs,
+          [](mlir::MlirOp static_in) -> absl::StatusOr<MlirOpResults<2>> {
+            EXPECT_TRUE(GetTensorTypeOrDie(static_in).hasStaticShape());
+            mlir::MlirOp s = mlir::stablehlo::Reshape(
+                mlir::stablehlo::Slice(static_in, {0, 0, 0}, {6, 1, 1},
+                                       {1, 1, 1}),
+                {6, 1});
+            return MlirOpResults<2>{static_in, s};
+          }));
+  auto [q_out, s_out] = qr_outs;
+  mlir::func::Return(fb, {q_out, s_out});
+  mlir::OwningOpRef<mlir::ModuleOp> module = mb.build();
+  ASSERT_TRUE(mlir::succeeded(mlir::verify(module.get())))
+      << DebugString(module.get());
+
+  const mlir::stablehlo::Dimensions q_dims = GetDimensions(q_out);
+  ASSERT_EQ(q_dims.size(), 3);
+  EXPECT_TRUE(q_dims[0].boundOp.has_value());
+  EXPECT_TRUE(q_dims[1].boundOp.has_value());
+  EXPECT_EQ(q_dims[2].size, 1);
+  EXPECT_FALSE(q_dims[2].boundOp.has_value());
+
+  const mlir::stablehlo::Dimensions s_dims = GetDimensions(s_out);
+  ASSERT_EQ(s_dims.size(), 2);
+  EXPECT_TRUE(s_dims[0].boundOp.has_value());
+  EXPECT_EQ(s_dims[1].size, 1);
+  EXPECT_FALSE(s_dims[1].boundOp.has_value());
+}
+
+TEST(RunBatchedMatrixOpAtStaticBounds, RestoresBoundedMinRowsColsViaMin) {
+  OpBuilderUtilsBuilder op_builder_utils_builder;
+  mlir::ModuleBuilder& mb = op_builder_utils_builder.get();
+  mlir::func::FunctionBuilder fb(mb, "main");
+  mlir::MlirOp input = MakeBoundedArg(fb, {6, 8, 4}, {0, 1, 2});
+
+  const std::array<MatrixOutputSpec, 2> specs = {
+      MatrixOutputSpec{
+          .trailing_dims = {MatrixDimKind::kRows, MatrixDimKind::kMinRowsCols}},
+      MatrixOutputSpec{.trailing_dims = {MatrixDimKind::kMinRowsCols}},
+  };
+  TT_ASSERT_OK_AND_ASSIGN(
+      auto qr_outs,
+      RunBatchedMatrixOpAtStaticBounds<2>(
+          input, specs,
+          [](mlir::MlirOp static_in) -> absl::StatusOr<MlirOpResults<2>> {
+            EXPECT_TRUE(GetTensorTypeOrDie(static_in).hasStaticShape());
+            mlir::MlirOp q = mlir::stablehlo::Slice(static_in, {0, 0, 0},
+                                                    {6, 8, 4}, {1, 1, 1});
+            mlir::MlirOp s = mlir::stablehlo::Reshape(
+                mlir::stablehlo::Slice(static_in, {0, 0, 0}, {6, 4, 1},
+                                       {1, 1, 1}),
+                {6, 4});
+            return MlirOpResults<2>{q, s};
+          }));
+  auto [q_out, s_out] = qr_outs;
+  mlir::func::Return(fb, {q_out, s_out});
+  mlir::OwningOpRef<mlir::ModuleOp> module = mb.build();
+  ASSERT_TRUE(mlir::succeeded(mlir::verify(module.get())))
+      << DebugString(module.get());
+
+  int num_mins = 0;
+  module->walk([&](mlir::stablehlo::MinOp) { ++num_mins; });
+  EXPECT_GE(num_mins, 1);
+
+  const mlir::stablehlo::Dimensions q_dims = GetDimensions(q_out);
+  ASSERT_EQ(q_dims.size(), 3);
+  EXPECT_EQ(q_dims[0].size, 6);
+  EXPECT_TRUE(q_dims[0].boundOp.has_value());
+  EXPECT_EQ(q_dims[1].size, 8);
+  EXPECT_TRUE(q_dims[1].boundOp.has_value());
+  EXPECT_EQ(q_dims[2].size, 4);
+  EXPECT_TRUE(q_dims[2].boundOp.has_value());
+
+  const mlir::stablehlo::Dimensions s_dims = GetDimensions(s_out);
+  ASSERT_EQ(s_dims.size(), 2);
+  EXPECT_EQ(s_dims[0].size, 6);
+  EXPECT_TRUE(s_dims[0].boundOp.has_value());
+  EXPECT_EQ(s_dims[1].size, 4);
+  EXPECT_TRUE(s_dims[1].boundOp.has_value());
+}
+
+TEST(RunBatchedMatrixOpAtStaticBounds, SkipsMinWhenUnusedOrRedundant) {
+  // Case 1: No output spec uses kMinRowsCols -> no MinOp emitted.
+  {
+    OpBuilderUtilsBuilder op_builder_utils_builder;
+    mlir::ModuleBuilder& mb = op_builder_utils_builder.get();
+    mlir::func::FunctionBuilder fb(mb, "main");
+    mlir::MlirOp input = MakeBoundedArg(fb, {6, 8, 4}, {0, 1, 2});
+    const std::array<MatrixOutputSpec, 1> specs = {
+        MatrixOutputSpec{
+            .trailing_dims = {MatrixDimKind::kRows, MatrixDimKind::kCols}},
+    };
+    TT_ASSERT_OK_AND_ASSIGN(
+        mlir::MlirOp out,
+        RunBatchedMatrixOpAtStaticBounds<1>(
+            input, specs,
+            [](mlir::MlirOp static_in) -> absl::StatusOr<mlir::MlirOp> {
+              return static_in;
+            }));
+    mlir::func::Return(fb, {out});
+    mlir::OwningOpRef<mlir::ModuleOp> module = mb.build();
+    ASSERT_TRUE(mlir::succeeded(mlir::verify(module.get())))
+        << DebugString(module.get());
+
+    int num_mins = 0;
+    module->walk([&](mlir::stablehlo::MinOp) { ++num_mins; });
+    EXPECT_EQ(num_mins, 0);
+  }
+
+  // Case 2: M is bounded (<= 4) and N is static 8 (m_bound <= n_bound), so
+  // min(M, N) == M without emitting a MinOp.
+  {
+    OpBuilderUtilsBuilder op_builder_utils_builder;
+    mlir::ModuleBuilder& mb = op_builder_utils_builder.get();
+    mlir::func::FunctionBuilder fb(mb, "main");
+    mlir::MlirOp input = MakeBoundedArg(fb, {6, 4, 8}, {0, 1});
+    const std::array<MatrixOutputSpec, 1> specs = {
+        MatrixOutputSpec{.trailing_dims = {MatrixDimKind::kMinRowsCols}},
+    };
+    TT_ASSERT_OK_AND_ASSIGN(
+        mlir::MlirOp out,
+        RunBatchedMatrixOpAtStaticBounds<1>(
+            input, specs,
+            [](mlir::MlirOp static_in) -> absl::StatusOr<mlir::MlirOp> {
+              return mlir::stablehlo::Reshape(
+                  mlir::stablehlo::Slice(static_in, {0, 0, 0}, {6, 4, 1},
+                                         {1, 1, 1}),
+                  {6, 4});
+            }));
+    mlir::func::Return(fb, {out});
+    mlir::OwningOpRef<mlir::ModuleOp> module = mb.build();
+    ASSERT_TRUE(mlir::succeeded(mlir::verify(module.get())))
+        << DebugString(module.get());
+
+    int num_mins = 0;
+    module->walk([&](mlir::stablehlo::MinOp) { ++num_mins; });
+    EXPECT_EQ(num_mins, 0);
+
+    const mlir::stablehlo::Dimensions dims = GetDimensions(out);
+    ASSERT_EQ(dims.size(), 2);
+    EXPECT_EQ(dims[0].size, 6);
+    EXPECT_TRUE(dims[0].boundOp.has_value());
+    EXPECT_EQ(dims[1].size, 4);
+    EXPECT_TRUE(dims[1].boundOp.has_value());
+  }
+
+  // Case 3: M is static 8 and N is bounded (<= 4) (n_bound <= m_bound), so
+  // min(M, N) == N without emitting a MinOp.
+  {
+    OpBuilderUtilsBuilder op_builder_utils_builder;
+    mlir::ModuleBuilder& mb = op_builder_utils_builder.get();
+    mlir::func::FunctionBuilder fb(mb, "main");
+    mlir::MlirOp input = MakeBoundedArg(fb, {6, 8, 4}, {0, 2});
+    const std::array<MatrixOutputSpec, 1> specs = {
+        MatrixOutputSpec{.trailing_dims = {MatrixDimKind::kMinRowsCols}},
+    };
+    TT_ASSERT_OK_AND_ASSIGN(
+        mlir::MlirOp out,
+        RunBatchedMatrixOpAtStaticBounds<1>(
+            input, specs,
+            [](mlir::MlirOp static_in) -> absl::StatusOr<mlir::MlirOp> {
+              return mlir::stablehlo::Reshape(
+                  mlir::stablehlo::Slice(static_in, {0, 0, 0}, {6, 1, 4},
+                                         {1, 1, 1}),
+                  {6, 4});
+            }));
+    mlir::func::Return(fb, {out});
+    mlir::OwningOpRef<mlir::ModuleOp> module = mb.build();
+    ASSERT_TRUE(mlir::succeeded(mlir::verify(module.get())))
+        << DebugString(module.get());
+
+    int num_mins = 0;
+    module->walk([&](mlir::stablehlo::MinOp) { ++num_mins; });
+    EXPECT_EQ(num_mins, 0);
+
+    const mlir::stablehlo::Dimensions dims = GetDimensions(out);
+    ASSERT_EQ(dims.size(), 2);
+    EXPECT_EQ(dims[0].size, 6);
+    EXPECT_TRUE(dims[0].boundOp.has_value());
+    EXPECT_EQ(dims[1].size, 4);
+    EXPECT_TRUE(dims[1].boundOp.has_value());
+  }
+}
+
+TEST(RunBatchedMatrixOpAtStaticBounds,
+     RestoresBoundedMinRowsColsWhenOneMatrixDimIsStatic) {
+  // Case 1: M is bounded (<= 8) and N is static 4 -> emits MinOp with constant
+  // N bound and restores bound 4 on kMinRowsCols.
+  {
+    OpBuilderUtilsBuilder op_builder_utils_builder;
+    mlir::ModuleBuilder& mb = op_builder_utils_builder.get();
+    mlir::func::FunctionBuilder fb(mb, "main");
+    mlir::MlirOp input = MakeBoundedArg(fb, {6, 8, 4}, {0, 1});
+    const std::array<MatrixOutputSpec, 1> specs = {
+        MatrixOutputSpec{.trailing_dims = {MatrixDimKind::kMinRowsCols}},
+    };
+    TT_ASSERT_OK_AND_ASSIGN(
+        mlir::MlirOp out,
+        RunBatchedMatrixOpAtStaticBounds<1>(
+            input, specs,
+            [](mlir::MlirOp static_in) -> absl::StatusOr<mlir::MlirOp> {
+              return mlir::stablehlo::Reshape(
+                  mlir::stablehlo::Slice(static_in, {0, 0, 0}, {6, 4, 1},
+                                         {1, 1, 1}),
+                  {6, 4});
+            }));
+    mlir::func::Return(fb, {out});
+    mlir::OwningOpRef<mlir::ModuleOp> module = mb.build();
+    ASSERT_TRUE(mlir::succeeded(mlir::verify(module.get())))
+        << DebugString(module.get());
+
+    int num_mins = 0;
+    module->walk([&](mlir::stablehlo::MinOp) { ++num_mins; });
+    EXPECT_EQ(num_mins, 1);
+
+    const mlir::stablehlo::Dimensions dims = GetDimensions(out);
+    ASSERT_EQ(dims.size(), 2);
+    EXPECT_EQ(dims[0].size, 6);
+    EXPECT_TRUE(dims[0].boundOp.has_value());
+    EXPECT_EQ(dims[1].size, 4);
+    EXPECT_TRUE(dims[1].boundOp.has_value());
+  }
+
+  // Case 2: M is static 4 and N is bounded (<= 8) -> emits MinOp with constant
+  // M bound and restores bound 4 on kMinRowsCols.
+  {
+    OpBuilderUtilsBuilder op_builder_utils_builder;
+    mlir::ModuleBuilder& mb = op_builder_utils_builder.get();
+    mlir::func::FunctionBuilder fb(mb, "main");
+    mlir::MlirOp input = MakeBoundedArg(fb, {6, 4, 8}, {0, 2});
+    const std::array<MatrixOutputSpec, 1> specs = {
+        MatrixOutputSpec{.trailing_dims = {MatrixDimKind::kMinRowsCols}},
+    };
+    TT_ASSERT_OK_AND_ASSIGN(
+        mlir::MlirOp out,
+        RunBatchedMatrixOpAtStaticBounds<1>(
+            input, specs,
+            [](mlir::MlirOp static_in) -> absl::StatusOr<mlir::MlirOp> {
+              return mlir::stablehlo::Reshape(
+                  mlir::stablehlo::Slice(static_in, {0, 0, 0}, {6, 4, 1},
+                                         {1, 1, 1}),
+                  {6, 4});
+            }));
+    mlir::func::Return(fb, {out});
+    mlir::OwningOpRef<mlir::ModuleOp> module = mb.build();
+    ASSERT_TRUE(mlir::succeeded(mlir::verify(module.get())))
+        << DebugString(module.get());
+
+    int num_mins = 0;
+    module->walk([&](mlir::stablehlo::MinOp) { ++num_mins; });
+    EXPECT_EQ(num_mins, 1);
+
+    const mlir::stablehlo::Dimensions dims = GetDimensions(out);
+    ASSERT_EQ(dims.size(), 2);
+    EXPECT_EQ(dims[0].size, 6);
+    EXPECT_TRUE(dims[0].boundOp.has_value());
+    EXPECT_EQ(dims[1].size, 4);
+    EXPECT_TRUE(dims[1].boundOp.has_value());
+  }
+}
+
+TEST(RunBatchedMatrixOpAtStaticBounds, ZeroesInputPastRuntimeSizes) {
+  OpBuilderUtilsBuilder op_builder_utils_builder;
+  mlir::ModuleBuilder& mb = op_builder_utils_builder.get();
+  mlir::func::FunctionBuilder fb(mb, "main");
+  mlir::MlirOp input = MakeBoundedArg(fb, {6, 8, 4}, {1, 2});
+
+  const std::array<MatrixOutputSpec, 1> specs = {
+      MatrixOutputSpec{
+          .trailing_dims = {MatrixDimKind::kRows, MatrixDimKind::kCols}},
+  };
+  std::optional<mlir::MlirOp> builder_input;
+  TT_ASSERT_OK_AND_ASSIGN(mlir::MlirOp out,
+                          RunBatchedMatrixOpAtStaticBounds<1>(
+                              input, specs,
+                              [&builder_input](mlir::MlirOp static_in)
+                                  -> absl::StatusOr<mlir::MlirOp> {
+                                builder_input = static_in;
+                                return static_in;
+                              }));
+  mlir::func::Return(fb, {out});
+  mlir::OwningOpRef<mlir::ModuleOp> module = mb.build();
+  ASSERT_TRUE(mlir::succeeded(mlir::verify(module.get())))
+      << DebugString(module.get());
+
+  // `static_builder` must see the static input with elements past the runtime
+  // sizes replaced by zero, i.e. `select(in_bounds, static_input, zeros)`.
+  ASSERT_TRUE(builder_input.has_value());
+  EXPECT_TRUE(GetTensorTypeOrDie(*builder_input).hasStaticShape());
+  auto select =
+      builder_input->getValue().getDefiningOp<mlir::stablehlo::SelectOp>();
+  ASSERT_TRUE(select) << DebugString(module.get());
+  EXPECT_TRUE(
+      select.getOnTrue().getDefiningOp<mlir::stablehlo::SetDimensionSizeOp>())
+      << DebugString(module.get());
+  int num_compares = 0;
+  module->walk([&](mlir::stablehlo::CompareOp) { ++num_compares; });
+  EXPECT_EQ(num_compares, 2);
+}
+
+TEST(RunBatchedMatrixOpAtStaticBounds, RunsStaticInputDirectly) {
+  OpBuilderUtilsBuilder op_builder_utils_builder;
+  mlir::ModuleBuilder& mb = op_builder_utils_builder.get();
+  mlir::func::FunctionBuilder fb(mb, "main");
+  mlir::MlirOp input = MakeBoundedArg(fb, {3, 5, 4}, {});
+
+  const std::array<MatrixOutputSpec, 2> specs = {
+      MatrixOutputSpec{.trailing_dims = {MatrixDimKind::kStatic},
+                       .batch_mode = MatrixBatchMode::kNoBatchDims},
+      MatrixOutputSpec{
+          .trailing_dims = {MatrixDimKind::kMinRowsCols, MatrixDimKind::kCols}},
+  };
+  TT_ASSERT_OK_AND_ASSIGN(
+      auto outs,
+      RunBatchedMatrixOpAtStaticBounds<2>(
+          input, specs,
+          [](mlir::MlirOp static_in) -> absl::StatusOr<MlirOpResults<2>> {
+            EXPECT_TRUE(GetTensorTypeOrDie(static_in).hasStaticShape());
+            mlir::MlirOp empty_q = MakeConstant(
+                static_in.getBuilder(), 0.0f,
+                static_in.getBuilder().getOpBuilder().getF32Type(), {0});
+            mlir::MlirOp r = mlir::stablehlo::Slice(static_in, {0, 0, 0},
+                                                    {3, 4, 4}, {1, 1, 1});
+            return MlirOpResults<2>{empty_q, r};
+          }));
+  auto [q_out, r_out] = outs;
+  mlir::func::Return(fb, {q_out, r_out});
+  mlir::OwningOpRef<mlir::ModuleOp> module = mb.build();
+  ASSERT_TRUE(mlir::succeeded(mlir::verify(module.get())))
+      << DebugString(module.get());
+
+  int num_set_dim_sizes = 0;
+  module->walk(
+      [&](mlir::stablehlo::SetDimensionSizeOp) { ++num_set_dim_sizes; });
+  EXPECT_EQ(num_set_dim_sizes, 0);
+  EXPECT_TRUE(GetTensorTypeOrDie(q_out).hasStaticShape());
+  EXPECT_TRUE(GetTensorTypeOrDie(r_out).hasStaticShape());
+}
+
+TEST(RunBatchedMatrixOpAtStaticBounds, RestoresNoBatchStaticAndColsSpecs) {
+  OpBuilderUtilsBuilder op_builder_utils_builder;
+  mlir::ModuleBuilder& mb = op_builder_utils_builder.get();
+  mlir::func::FunctionBuilder fb(mb, "main");
+  mlir::MlirOp input = MakeBoundedArg(fb, {6, 8, 4}, {0, 1, 2});
+
+  const std::array<MatrixOutputSpec, 2> specs = {
+      MatrixOutputSpec{.trailing_dims = {MatrixDimKind::kStatic},
+                       .batch_mode = MatrixBatchMode::kNoBatchDims},
+      MatrixOutputSpec{
+          .trailing_dims = {MatrixDimKind::kMinRowsCols, MatrixDimKind::kCols}},
+  };
+  TT_ASSERT_OK_AND_ASSIGN(
+      auto outs,
+      RunBatchedMatrixOpAtStaticBounds<2>(
+          input, specs,
+          [](mlir::MlirOp static_in) -> absl::StatusOr<MlirOpResults<2>> {
+            mlir::MlirOp empty_q = MakeConstant(
+                static_in.getBuilder(), 0.0f,
+                static_in.getBuilder().getOpBuilder().getF32Type(), {0});
+            mlir::MlirOp r = mlir::stablehlo::Slice(static_in, {0, 0, 0},
+                                                    {6, 4, 4}, {1, 1, 1});
+            return MlirOpResults<2>{empty_q, r};
+          }));
+  auto [q_out, r_out] = outs;
+  mlir::func::Return(fb, {q_out, r_out});
+  mlir::OwningOpRef<mlir::ModuleOp> module = mb.build();
+  ASSERT_TRUE(mlir::succeeded(mlir::verify(module.get())))
+      << DebugString(module.get());
+
+  const mlir::stablehlo::Dimensions q_dims = GetDimensions(q_out);
+  ASSERT_EQ(q_dims.size(), 1);
+  EXPECT_EQ(q_dims[0].size, 0);
+  EXPECT_FALSE(q_dims[0].boundOp.has_value());
+
+  const mlir::stablehlo::Dimensions r_dims = GetDimensions(r_out);
+  ASSERT_EQ(r_dims.size(), 3);
+  EXPECT_EQ(r_dims[0].size, 6);
+  EXPECT_TRUE(r_dims[0].boundOp.has_value());
+  EXPECT_EQ(r_dims[1].size, 4);
+  EXPECT_TRUE(r_dims[1].boundOp.has_value());
+  EXPECT_EQ(r_dims[2].size, 4);
+  EXPECT_TRUE(r_dims[2].boundOp.has_value());
+}
+
+TEST(RunBatchedMatrixOpAtStaticBounds, RejectsBoundedDimAboveInt32Max) {
+  OpBuilderUtilsBuilder op_builder_utils_builder;
+  mlir::ModuleBuilder& mb = op_builder_utils_builder.get();
+  mlir::func::FunctionBuilder fb(mb, "main");
+  mlir::MlirOp input =
+      MakeBoundedArg(fb, {4, int64_t{1} << 31}, /*bound_dims=*/{1});
+
+  const std::array<MatrixOutputSpec, 1> specs = {
+      MatrixOutputSpec{
+          .trailing_dims = {MatrixDimKind::kRows, MatrixDimKind::kCols}},
+  };
+  bool builder_called = false;
+  EXPECT_THAT(
+      RunBatchedMatrixOpAtStaticBounds<1>(
+          input, specs,
+          [&](mlir::MlirOp static_in) -> absl::StatusOr<MlirOpResults<1>> {
+            builder_called = true;
+            return MlirOpResults<1>{static_in};
+          }),
+      StatusIs(error::kInvalidArgument,
+               HasSubstr("bounded dynamic dimension 1 upper bound 2147483648 "
+                         "exceeds int32 maximum")));
+  EXPECT_FALSE(builder_called);
 }
 
 }  // namespace

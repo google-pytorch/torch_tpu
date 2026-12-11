@@ -53,6 +53,7 @@
 #include "csrc/common/fingerprint_utils.h"
 #include "csrc/common/shape.h"
 #include "csrc/common/to_string.h"
+#include "csrc/common/unbounded_dynamic_kernel_registry.h"
 #include "csrc/common/utils.h"
 #include "csrc/eager/device_assignment.h"
 #include "csrc/eager/device_assignment_pipeline.h"
@@ -157,7 +158,9 @@ absl::StatusOr<absl_nonnull std::unique_ptr<Traversal>> Traversal::Create(
     }
 
     const auto deferred_op = node->deferred_op();
-    TT_RET_CHECK(deferred_op, error::kFailedPrecondition)
+    TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=internal invariant; nodes on
+                   // traversal stack always have deferred_op
+        deferred_op, error::kFailedPrecondition)
         << "Expected a deferred op";
 
     size_t prev_stack_size = stack.size();
@@ -437,7 +440,9 @@ absl::Status Traversal::ValidateAndReorderArguments(
   // Checks that all provided arguments are non-deferred, are non-duplicates,
   // and marks them as used.
   for (const DeviceBufferRef& input : arguments) {
-    TT_RET_CHECK(!input.is_deferred(), error::kInvalidArgument)
+    TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=compiled_mode never passes deferred
+                   // arguments to ValidateAndReorderArguments
+        !input.is_deferred(), error::kInvalidArgument)
         << "found a deferred argument, which is not allowed: "
         << ToString(input.shape());
     if (auto it = prev_arguments.find(input); it != prev_arguments.end()) {
@@ -475,7 +480,8 @@ absl::StatusOr<mlir::MlirOp> Traversal::GetMlirOpForProcessedBuffer(
     const absl::flat_hash_map<DeviceBufferRef, mlir::MlirOp>& ref_to_op_map,
     const DeviceBufferRef& buffer_ref) const {
   auto it = ref_to_op_map.find(buffer_ref);
-  TT_RET_CHECK(it != ref_to_op_map.end(), error::kInternal)
+  TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=internal invariant of BuildMlirModule
+      it != ref_to_op_map.end(), error::kInternal)
       << "DeviceBufferRef not found in ref_to_op_map: "
       << buffer_ref.DebugString();
   return it->second;
@@ -578,6 +584,69 @@ void AnnotateMlirPlacements(mlir::ModuleOp module,
   }
 }
 
+void AnnotateArgumentLayouts(
+    mlir::ModuleOp module, const absl::Span<const DeviceBufferRef> arguments,
+    const absl::Span<const CustomLayout> argument_layouts,
+    const bool use_stablehlo_bounds) {
+  if (argument_layouts.empty()) return;
+
+  mlir::func::FuncOp main = module.lookupSymbol<mlir::func::FuncOp>("main");
+  ABSL_CHECK(main)  // CRASH_OK: Should never call API on a malformed module.
+      << "MLIR module does not contain a main function for argument layouts. "
+         "This is a TorchTPU bug.";
+
+  ABSL_CHECK_EQ(argument_layouts.size(), arguments.size())  // CRASH_OK
+      << "Argument layouts size (" << argument_layouts.size()
+      << ") must match arguments size (" << arguments.size()
+      << "). This is a TorchTPU bug.";
+
+  mlir::Builder builder(main.getContext());
+  size_t mlir_arg_index = 0;
+  for (size_t i = 0; i < argument_layouts.size(); ++i) {
+    ABSL_CHECK_LT(mlir_arg_index, main.getNumArguments())  // CRASH_OK
+        << "Argument " << i << " MLIR index (" << mlir_arg_index
+        << ") must be less than MLIR main argument count ("
+        << main.getNumArguments() << "). This is a TorchTPU bug.";
+    const CustomLayout& layout = argument_layouts[i];
+    if (!layout.minor_to_major.empty()) {
+      const absl::Span<const int64_t> dims = arguments[i].dimensions();
+      ABSL_CHECK_GE(layout.minor_to_major.size(), dims.size())  // CRASH_OK
+          << "Layout minor_to_major size (" << layout.minor_to_major.size()
+          << ") is smaller than argument " << i << " rank (" << dims.size()
+          << "). This is a TorchTPU bug.";
+      main.setArgAttr(mlir_arg_index, "mhlo.layout_mode",
+                      builder.getStringAttr(ToXlaLayout(layout).ToString()));
+    }
+    mlir_arg_index +=
+        1 +
+        (use_stablehlo_bounds ? 0 : arguments[i].dynamic_dimensions().size());
+  }
+}
+
+void AnnotateOutputLayouts(mlir::ModuleOp module,
+                           const absl::Span<const DeviceBufferRef> outputs) {
+  mlir::func::FuncOp main = module.lookupSymbol<mlir::func::FuncOp>("main");
+  ABSL_CHECK(main)  // CRASH_OK: Should never call API on a malformed module.
+      << "MLIR module does not contain a main function for output layouts. "
+         "This is a TorchTPU bug.";
+  ABSL_CHECK_LE(outputs.size(), main.getNumResults())  // CRASH_OK
+      << "Outputs size (" << outputs.size()
+      << ") exceeds MLIR main result count (" << main.getNumResults()
+      << "). This is a TorchTPU bug.";
+
+  mlir::Builder builder(main.getContext());
+  for (size_t i = 0; i < outputs.size(); ++i) {
+    if (!outputs[i].shape().layout().has_value()) continue;
+    const CustomLayout& layout = *outputs[i].shape().layout();
+    if (!layout.minor_to_major.empty() &&
+        !IsDefaultDeviceLayout(layout, outputs[i].element_type(),
+                               outputs[i].dimensions())) {
+      main.setResultAttr(i, "mhlo.layout_mode",
+                         builder.getStringAttr(ToXlaLayout(layout).ToString()));
+    }
+  }
+}
+
 }  // namespace
 
 const PythonContext* absl_nullable Traversal::GetPythonContext() const {
@@ -593,12 +662,21 @@ const PythonContext* absl_nullable Traversal::GetPythonContext() const {
 absl::StatusOr<mlir::OwningOpRef<mlir::ModuleOp>> Traversal::BuildMlirModule(
     mlir::MLIRContext& mlir_context, bool use_stablehlo_bounds,
     absl::Span<const int64_t> donated_inputs,
-    std::optional<std::string_view> module_name) const {
+    std::optional<std::string_view> module_name,
+    const absl::Span<const CustomLayout> argument_layouts) const {
   TT_ASSIGN_OR_RETURN(const DeviceAssignment resolved_da,
                       ResolveDeviceAssignment());
 
   // Read the traversal's values.
   absl::Span<const DeviceBufferRef> arguments = this->arguments();
+  if (!argument_layouts.empty()) {
+    TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=covered in C++ traversal_test;
+                   // Python callers pass empty or arguments_.size()
+        arguments.size() == argument_layouts.size(), error::kInvalidArgument)
+        << "expected the size of argument layouts to be equal to "
+        << arguments.size() << " (number of arguments), got "
+        << argument_layouts.size();
+  }
   absl::Span<const SharedDeviceBufferList> execution_order =
       this->execution_order();
   absl::Span<const DeviceBufferRef> outputs = this->outputs();
@@ -635,7 +713,9 @@ absl::StatusOr<mlir::OwningOpRef<mlir::ModuleOp>> Traversal::BuildMlirModule(
   for (const SharedDeviceBufferList& node : execution_order) {
     // Get the deferred op we need to build.
     const auto maybe_deferred_op = node->deferred_op();
-    TT_RET_CHECK(maybe_deferred_op, error::kInternal)
+    TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=internal invariant; execution_order
+                   // nodes have deferred_op
+        maybe_deferred_op, error::kInternal)
         << "in execution_order, a DeviceBufferList has no deferred op";
     const DeferredOp& deferred_op = *maybe_deferred_op;
 
@@ -676,7 +756,9 @@ absl::StatusOr<mlir::OwningOpRef<mlir::ModuleOp>> Traversal::BuildMlirModule(
     TT_ASSIGN_OR_RETURN(
         DynamicMlirOpResults results,
         deferred_op.op_builder()(fb, absl::MakeSpan(deferred_inputs)));
-    TT_RET_CHECK(results.size() == node->size(), error::kInternal)
+    TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=internal invariant; op_builder
+                   // returns node->size() results
+        results.size() == node->size(), error::kInternal)
         << "deferred op " << deferred_op.op_name() << " returned "
         << results.size() << " results, expected " << node->size();
 
@@ -717,7 +799,9 @@ absl::StatusOr<mlir::OwningOpRef<mlir::ModuleOp>> Traversal::BuildMlirModule(
   DynamicMlirOpResults results;
   results.reserve(outputs.size());
   for (const DeviceBufferRef& output : outputs) {
-    TT_RET_CHECK(ref_to_op_map.contains(output), error::kInternal)
+    TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=internal invariant; outputs are built
+                   // in BuildMlirModule
+        ref_to_op_map.contains(output), error::kInternal)
         << "output DeviceBufferRef was not found in ref_to_op map: "
         << output.DebugString();
     results.push_back(ref_to_op_map.at(output));
@@ -777,6 +861,10 @@ absl::StatusOr<mlir::OwningOpRef<mlir::ModuleOp>> Traversal::BuildMlirModule(
       mlir::succeeded(pm.run(module.get())), error::kInternal)
       << "failed to inline functions in MLIR module";
 
+  AnnotateArgumentLayouts(*module, arguments, argument_layouts,
+                          use_stablehlo_bounds);
+  AnnotateOutputLayouts(*module, outputs);
+
   return module;
 }
 
@@ -788,60 +876,6 @@ std::vector<Shape> GetShapes(absl::Span<const DeviceBufferRef> buffers) {
     shapes.push_back(buffer.shape());
   }
   return shapes;
-}
-
-void AnnotateArgumentLayouts(mlir::ModuleOp module,
-                             absl::Span<const DeviceBufferRef> arguments,
-                             absl::Span<const CustomLayout> argument_layouts) {
-  if (argument_layouts.empty()) return;
-
-  mlir::func::FuncOp main = module.lookupSymbol<mlir::func::FuncOp>("main");
-  ABSL_CHECK(main)  // CRASH_OK: Should never call API on a malformed module.
-      << "MLIR module does not contain a main function for argument layouts.";
-
-  ABSL_CHECK_EQ(argument_layouts.size(), arguments.size())  // CRASH_OK
-      << "argument_layouts size (" << argument_layouts.size()
-      << ") must match arguments size (" << arguments.size() << ")";
-  ABSL_CHECK_LE(argument_layouts.size(), main.getNumArguments())  // CRASH_OK
-      << "argument_layouts size (" << argument_layouts.size()
-      << ") exceeds MLIR main argument count (" << main.getNumArguments()
-      << ")";
-
-  mlir::Builder builder(main.getContext());
-  for (size_t i = 0; i < argument_layouts.size(); ++i) {
-    const CustomLayout& layout = argument_layouts[i];
-    if (!layout.minor_to_major.empty()) {
-      absl::Span<const int64_t> dims = arguments[i].dimensions();
-      ABSL_CHECK_GE(layout.minor_to_major.size(), dims.size())  // CRASH_OK
-          << "minor_to_major size (" << layout.minor_to_major.size()
-          << ") is smaller than argument " << i << " rank (" << dims.size()
-          << ")";
-      main.setArgAttr(i, "mhlo.layout_mode",
-                      builder.getStringAttr(ToXlaLayout(layout).ToString()));
-    }
-  }
-}
-
-void AnnotateOutputLayouts(mlir::ModuleOp module,
-                           absl::Span<const DeviceBufferRef> outputs) {
-  mlir::func::FuncOp main = module.lookupSymbol<mlir::func::FuncOp>("main");
-  ABSL_CHECK(main)  // CRASH_OK: Should never call API on a malformed module.
-      << "MLIR module does not contain a main function for output layouts.";
-  ABSL_CHECK_LE(outputs.size(), main.getNumResults())  // CRASH_OK
-      << "outputs size (" << outputs.size()
-      << ") exceeds MLIR main result count (" << main.getNumResults() << ")";
-
-  mlir::Builder builder(main.getContext());
-  for (size_t i = 0; i < outputs.size(); ++i) {
-    if (!outputs[i].shape().layout().has_value()) continue;
-    const CustomLayout& layout = *outputs[i].shape().layout();
-    if (!layout.minor_to_major.empty() &&
-        !IsDefaultDeviceLayout(layout, outputs[i].element_type(),
-                               outputs[i].dimensions())) {
-      main.setResultAttr(i, "mhlo.layout_mode",
-                         builder.getStringAttr(ToXlaLayout(layout).ToString()));
-    }
-  }
 }
 
 std::string MlirModuleToString(mlir::ModuleOp module) {
@@ -961,6 +995,17 @@ std::optional<CompilationSpec> Traversal::MaybeUpdateSpecWithLayout(
   return mutable_compilation_spec;
 }
 
+absl::StatusOr<std::string> Traversal::BuildMlirText(
+    mlir::MLIRContext& mlir_context,
+    const absl::Span<const CustomLayout> argument_layouts) const {
+  TT_ASSIGN_OR_RETURN(
+      const mlir::OwningOpRef<mlir::ModuleOp> module,
+      BuildMlirModule(mlir_context, /*use_stablehlo_bounds=*/false,
+                      /*donated_inputs=*/{}, /*module_name=*/std::nullopt,
+                      argument_layouts));
+  return MlirModuleToString(*module);
+}
+
 absl::StatusOr<CompiledKernel> Traversal::Compile(
     const CompilationSpec& spec,
     const UnboundedKernelPolicy unbounded_kernel_policy,
@@ -976,8 +1021,9 @@ absl::StatusOr<CompiledKernel> Traversal::Compile(
   TT_ASSIGN_OR_RETURN(const DeviceAssignment resolved_da,
                       ResolveDeviceAssignment());
   if (!argument_layouts.empty()) {
-    TT_RET_CHECK(arguments_.size() == argument_layouts.size(),
-                 error::kInvalidArgument)
+    TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=internal invariant;
+                   // ExtractArgumentLayouts returns empty or arguments_.size()
+        arguments_.size() == argument_layouts.size(), error::kInvalidArgument)
         << "expected the size of argument layouts to be equal to "
         << arguments_.size() << " (number of arguments), got "
         << argument_layouts.size();
@@ -990,11 +1036,10 @@ absl::StatusOr<CompiledKernel> Traversal::Compile(
       [this, use_stablehlo_bounds, donated_inputs, argument_layouts,
        module_name, out_mlir_text](mlir::MLIRContext& mlir_context)
       -> absl::StatusOr<mlir::OwningOpRef<mlir::ModuleOp>> {
-    TT_ASSIGN_OR_RETURN(auto module,
-                        BuildMlirModule(mlir_context, use_stablehlo_bounds,
-                                        donated_inputs, module_name));
-    AnnotateArgumentLayouts(*module, arguments_, argument_layouts);
-    AnnotateOutputLayouts(*module, outputs_);
+    TT_ASSIGN_OR_RETURN(
+        auto module,
+        BuildMlirModule(mlir_context, use_stablehlo_bounds, donated_inputs,
+                        module_name, argument_layouts));
     if (out_mlir_text != nullptr) {
       *out_mlir_text = MlirModuleToString(*module);
     }
@@ -1017,17 +1062,50 @@ absl::StatusOr<CompiledKernel> Traversal::Compile(
   ABSL_VLOG(1) << "[Compile] compilation cache key: " << compilation_cache_key;
 
   if (mutable_compilation_spec.has_value()) {
+    // Non-empty device assignment or pinned-host buffers are ineligible for
+    // unbounded dynamic kernels.
     return CompilationCache::GetInstance().GetOrCompile(
         std::move(compilation_cache_key), argument_shapes, output_shapes,
         std::move(final_op_builder),
         std::move(mutable_compilation_spec->xla_compile_options),
-        unbounded_kernel_policy,
+        /*unbounded_dynamic_op_info=*/std::nullopt,
         /*use_dynamic_adapters=*/!use_stablehlo_bounds);
   }
+
+  // Keep the single DeferredOp alive across GetOrCompile() so the non-owning
+  // OpParamCacheKeys pointer inside `unbounded_dynamic_op_info` stays valid.
+  // Device assignments and pinned-host buffers were excluded above; top-level
+  // and op-level input donation are excluded because unbounded dynamic kernels
+  // do not alias inputs; custom layouts are checked by each kernel's
+  // `is_compatible`; bounded-dynamic and dynamic-on-device shapes are rejected
+  // by the registry.
+  std::shared_ptr<const DeferredOp> single_op;
+  std::optional<UnboundedDynamicOpInfo> unbounded_dynamic_op_info;
+  if (unbounded_kernel_policy == UnboundedKernelPolicy::kAllow &&
+      donated_inputs.empty() && execution_order_.size() == 1 &&
+      IsSimpleNodeTraversal(*this) &&
+      core_pinning_mode_ == CorePinningMode::kUnpinned) {
+    single_op = execution_order_[0]->deferred_op();
+    ABSL_CHECK_NE(  // CRASH_OK=execution_order_[0] is deferred per
+                    // IsSimpleNodeTraversal
+        single_op, nullptr);
+    // Traversals allow unused, duplicated, or reordered arguments, but
+    // unbounded dynamic kernels require a 1:1 positional match with the op's
+    // inputs.
+    if (single_op->donated_indices().empty() &&
+        absl::c_equal(single_op->inputs(), arguments_)) {
+      unbounded_dynamic_op_info = UnboundedDynamicOpInfo{
+          .op_name = single_op->op_name(),
+          .op_param_cache_keys = &single_op->op_param_cache_keys(),
+      };
+    }
+  }
+
   return CompilationCache::GetInstance().GetOrCompile(
       std::move(compilation_cache_key), argument_shapes, output_shapes,
       std::move(final_op_builder),
-      *effective_compilation_spec.xla_compile_options, unbounded_kernel_policy,
+      *effective_compilation_spec.xla_compile_options,
+      unbounded_dynamic_op_info,
       /*use_dynamic_adapters=*/!use_stablehlo_bounds);
 }
 
@@ -1412,13 +1490,17 @@ absl::Status Traversal::Validate() const {
     // using either buffer inputs or outputs from previously encountered
     // deferred ops.
     const auto deferred_op = node->deferred_op();
-    TT_RET_CHECK(deferred_op, error::kFailedPrecondition)
+    TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=Traversal::Validate is unused outside
+                   // C++ tests
+        deferred_op, error::kFailedPrecondition)
         << "Missing deferred op at line " << i;
     const auto num_inputs = deferred_op->inputs().size();
     for (auto input_idx = 0; input_idx < num_inputs; ++input_idx) {
       const DeviceBufferRef& input = deferred_op->inputs()[input_idx];
-      TT_RET_CHECK(buffer_to_index.find(input) != buffer_to_index.end(),
-                   error::kFailedPrecondition)
+      TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=Traversal::Validate is unused
+                     // outside C++ tests
+          buffer_to_index.find(input) != buffer_to_index.end(),
+          error::kFailedPrecondition)
           << "Unexpected buffer at execution order index " << i
           << ", input index " << input_idx;
     }
@@ -1433,8 +1515,10 @@ absl::Status Traversal::Validate() const {
   // Validate traversal outputs.
   for (auto i = 0; i < outputs_.size(); ++i) {
     const DeviceBufferRef& output = outputs_[i];
-    TT_RET_CHECK(buffer_to_index.find(output) != buffer_to_index.end(),
-                 error::kFailedPrecondition)
+    TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=Traversal::Validate is unused outside
+                   // C++ tests
+        buffer_to_index.find(output) != buffer_to_index.end(),
+        error::kFailedPrecondition)
         << "Unexpected buffer at line " << i;
   }
 

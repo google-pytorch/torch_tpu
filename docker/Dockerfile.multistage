@@ -39,8 +39,12 @@ RUN PY_VER=$(python3 -c "import sys; print(f'{sys.version_info.major}_{sys.versi
     uv pip install --system -r "requirements/requirements_${PY_VER}_latest.txt" \
         --extra-index-url https://download.pytorch.org/whl/cpu \
         --index-strategy unsafe-best-match
-# Enable tcmalloc by default for all derived images
-ENV LD_PRELOAD="/usr/lib/x86_64-linux-gnu/libtcmalloc.so.4"
+# Enable tcmalloc by default for all derived images using an architecture-
+# agnostic, root-owned absolute path (avoids bare-soname LD_PRELOAD hijacking).
+RUN LIB="/usr/lib/$(uname -m)-linux-gnu/libtcmalloc.so.4" && \
+    test -f "$LIB" && \
+    ln -sf "$LIB" /usr/local/lib/libtcmalloc.so.4
+ENV LD_PRELOAD="/usr/local/lib/libtcmalloc.so.4"
 
 # =====================================================================
 # Stage 1: Final Image (torchtpu)

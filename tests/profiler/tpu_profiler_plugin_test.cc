@@ -83,6 +83,25 @@ TEST(TpuProfilerPluginTest, UpdateProfileOptionsValid) {
   EXPECT_TRUE(run_dir.empty());
 }
 
+TEST(TpuProfilerPluginTest, UpdateProfileOptionsPythonTracerLevelSet) {
+  tensorflow::ProfileOptions opts;
+  std::string run_dir;
+  std::optional<std::string> worker_rank;
+  bool python_tracer_level_set = true;
+
+  EXPECT_TRUE(UpdateProfileOptions("host_tracer_level:3", opts, run_dir,
+                                   worker_rank, python_tracer_level_set)
+                  .ok());
+  EXPECT_FALSE(python_tracer_level_set);
+
+  // An explicit value is detected even if it equals the default.
+  EXPECT_TRUE(UpdateProfileOptions("python_tracer_level:0", opts, run_dir,
+                                   worker_rank, python_tracer_level_set)
+                  .ok());
+  EXPECT_TRUE(python_tracer_level_set);
+  EXPECT_EQ(opts.python_tracer_level(), 0);
+}
+
 TEST(TpuProfilerPluginTest, UpdateProfileOptionsRunDir) {
   tensorflow::ProfileOptions opts;
   std::string run_dir;
@@ -245,8 +264,9 @@ TEST(TpuProfilerPluginTest, UpdateProfileOptionsNonAsciiRejected) {
       UpdateProfileOptions("custom_opt:\"value_µ\"", opts, run_dir);
   EXPECT_FALSE(status.ok());
   EXPECT_EQ(status.code(), error::kInvalidArgument);
-  EXPECT_NE(status.message().find("contains non-ASCII characters"),
-            std::string::npos);
+  EXPECT_EQ(status.message(),
+            "expected custom_config to contain only ASCII characters, got "
+            "'custom_opt:\"value_µ\"' where 'µ' is not ASCII");
 }
 
 TEST(TpuProfilerPluginTest, UpdateProfileOptionsInvalidValue) {
@@ -272,7 +292,7 @@ TEST(TpuProfilerPluginTest, UpdateProfileOptionsMalformedAdvancedValue) {
   EXPECT_EQ(status.code(), error::kInvalidArgument);
   EXPECT_EQ(status.message(),
             "expected the advanced option 'unknown_option' to be a "
-            "quoted string, boolean (true/false), or integer, got 'abc'");
+            "quoted string, Boolean (true/false), or integer, got 'abc'");
 }
 
 TEST(TpuProfilerPluginTest, UpdateProfileOptionsUnmatchedQuote) {
@@ -285,7 +305,7 @@ TEST(TpuProfilerPluginTest, UpdateProfileOptionsUnmatchedQuote) {
   EXPECT_EQ(status.code(), error::kInvalidArgument);
   EXPECT_EQ(status.message(),
             "expected the advanced option 'unknown_option' to be a "
-            "quoted string, boolean (true/false), or integer, got '\"abc'");
+            "quoted string, Boolean (true/false), or integer, got '\"abc'");
 }
 
 TEST(TpuProfilerPluginTest, UpdateProfileOptionsUnmatchedClosingQuote) {
@@ -298,7 +318,7 @@ TEST(TpuProfilerPluginTest, UpdateProfileOptionsUnmatchedClosingQuote) {
   EXPECT_EQ(status.code(), error::kInvalidArgument);
   EXPECT_EQ(status.message(),
             "expected the advanced option 'unknown_option' to be a "
-            "quoted string, boolean (true/false), or integer, got 'abc\"'");
+            "quoted string, Boolean (true/false), or integer, got 'abc\"'");
 }
 
 TEST(TpuProfilerPluginTest, UpdateProfileOptionsInvalidEscapeSequence) {
@@ -310,7 +330,7 @@ TEST(TpuProfilerPluginTest, UpdateProfileOptionsInvalidEscapeSequence) {
   EXPECT_FALSE(status.ok());
   EXPECT_EQ(status.code(), error::kInvalidArgument);
   EXPECT_EQ(status.message(),
-            "Invalid escape sequence: \\x (only \\\\ and \\\" are supported)");
+            "invalid escape sequence: \\x (only \\\\ and \\\" are supported)");
 }
 
 TEST(TpuProfilerPluginTest, UpdateProfileOptionsTrailingBackslash) {
@@ -321,18 +341,20 @@ TEST(TpuProfilerPluginTest, UpdateProfileOptionsTrailingBackslash) {
       UpdateProfileOptions(R"(unknown_option:"value\")", opts, run_dir);
   EXPECT_FALSE(status.ok());
   EXPECT_EQ(status.code(), error::kInvalidArgument);
-  EXPECT_EQ(status.message(), "Trailing backslash in string");
+  EXPECT_EQ(status.message(), "trailing backslash in string");
 }
 
 TEST(TpuProfilerPluginTest, UpdateProfileOptionsWorkerRank) {
   tensorflow::ProfileOptions opts;
   std::string run_dir;
   std::optional<std::string> worker_rank;
+  bool python_tracer_level_set = false;
 
   // 1. worker_rank present as integer (unquoted)
   EXPECT_TRUE(UpdateProfileOptions("device_tracer_level:3,worker_rank:2,"
                                    "host_tracer_level:3",
-                                   opts, run_dir, worker_rank)
+                                   opts, run_dir, worker_rank,
+                                   python_tracer_level_set)
                   .ok());
   EXPECT_EQ(opts.device_tracer_level(), 3);
   EXPECT_EQ(opts.host_tracer_level(), 3);
@@ -343,7 +365,7 @@ TEST(TpuProfilerPluginTest, UpdateProfileOptionsWorkerRank) {
   EXPECT_TRUE(
       UpdateProfileOptions("device_tracer_level:3,worker_rank:\"worker_A\","
                            "host_tracer_level:3",
-                           opts, run_dir, worker_rank)
+                           opts, run_dir, worker_rank, python_tracer_level_set)
           .ok());
   EXPECT_EQ(opts.device_tracer_level(), 3);
   EXPECT_EQ(opts.host_tracer_level(), 3);
@@ -351,14 +373,15 @@ TEST(TpuProfilerPluginTest, UpdateProfileOptionsWorkerRank) {
   EXPECT_EQ(*worker_rank, "worker_A");
 
   // 3. worker_rank missing
-  EXPECT_TRUE(
-      UpdateProfileOptions("device_tracer_level:1", opts, run_dir, worker_rank)
-          .ok());
+  EXPECT_TRUE(UpdateProfileOptions("device_tracer_level:1", opts, run_dir,
+                                   worker_rank, python_tracer_level_set)
+                  .ok());
   EXPECT_FALSE(worker_rank.has_value());
 
   // 4. worker_rank as raw string (unquoted)
-  EXPECT_TRUE(
-      UpdateProfileOptions("worker_rank:abc", opts, run_dir, worker_rank).ok());
+  EXPECT_TRUE(UpdateProfileOptions("worker_rank:abc", opts, run_dir,
+                                   worker_rank, python_tracer_level_set)
+                  .ok());
   EXPECT_TRUE(worker_rank.has_value());
   EXPECT_EQ(*worker_rank, "abc");
 }

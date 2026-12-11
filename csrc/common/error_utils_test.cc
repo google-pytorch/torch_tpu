@@ -36,16 +36,20 @@
 #include "absl/log/absl_check.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
+#include "absl/strings/cord.h"
 #include "absl/strings/str_cat.h"
 #include "absl/types/span.h"
 #include "c10/util/Exception.h"
+#include "c10/util/StringUtil.h"
 #include "csrc/common/cache_key.h"
 #include "csrc/common/env_vars.h"
+#include "csrc/common/error_test_utils.h"
 #include "csrc/common/status_builder.h"
 #include "csrc/common/status_test_utils.h"
 #include "csrc/eager/eager_mode.h"
 #include "csrc/ops/macros/kernel.h"
 #include "csrc/ops/op_names.h"
+#include "csrc/ops/python_context.h"
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
 
@@ -53,15 +57,11 @@ namespace torch_tpu {
 namespace {
 
 using testing::AllOf;
-using testing::DescribeMatcher;
 using testing::ElementsAre;
 using testing::HasSubstr;
-using testing::Matcher;
 using testing::Not;
 using testing::Pair;
 using testing::Pointee;
-using testing::Property;
-using testing::Throws;
 
 // Per
 // https://docs.pytorch.org/docs/stable/debugging_environment_variables.html,
@@ -74,18 +74,6 @@ static const auto kInitShowCppContext = []() {
   static_cast<void>(TorchShowCppStacktraces());
   return 0;
 }();
-
-// Matches a callback that throws a TtError whose .what)
-// matches the given message string matcher.
-MATCHER_P(ThrowsTtError, msg_matcher,
-          "throws a TtError with a message that (ignoring backtrace) " +
-              DescribeMatcher<const std::string&>(msg_matcher)) {
-  const Matcher<const std::string&> msg_matcher_string = msg_matcher;
-  return ExplainMatchResult(
-      Throws<TtError>(Property("message (ignoring backtrace)", &TtError::what,
-                               msg_matcher_string)),
-      arg, result_listener);
-}
 
 // Tests for TT_ERROR.
 
@@ -1550,6 +1538,10 @@ TEST_F(ErrorMessageGuidelinesDeathTest,
                HasSubstr("start with a lowercase character"));
   EXPECT_DEATH(ThrowWithMessage("XLA_FLAGS is not set"),
                HasSubstr("start with a lowercase character"));
+  EXPECT_DEATH(ThrowWithMessage("PyTorchTensor is not supported"),
+               HasSubstr("start with a lowercase character"));
+  EXPECT_DEATH(ThrowWithMessage("JAXB is not supported"),
+               HasSubstr("start with a lowercase character"));
   // After context prefix.
   EXPECT_DEATH(ThrowWithMessage("failed to compile: XLAB is not supported"),
                HasSubstr("start with a lowercase character"));
@@ -1582,15 +1574,75 @@ TEST_F(ErrorMessageGuidelinesDeathTest, StartsWithOpName) {
       HasSubstr("not start with an op name"));
 }
 
-TEST_F(ErrorMessageGuidelinesDeathTest, NoSpaceSurroundingXlaErrorSentinel) {
-  // Missing space before.
-  EXPECT_DEATH(
-      ThrowWithMessage("context  -- the XLA compiler failed with: error"),
-      HasSubstr("spaces before the XLA compiler error sentinel"));
-  // More than 1 space before.
-  EXPECT_DEATH(
-      ThrowWithMessage("context -- the XLA compiler failed with:  error"),
-      HasSubstr("spaces after the XLA compiler error sentinel"));
+TEST_F(ErrorMessageGuidelinesDeathTest, NoSpaceSurroundingErrorSentinel) {
+  for (const internal::ErrorSentinel& sentinel :
+       internal::ErrorSentinel::kAll) {
+    // Extra space before.
+    EXPECT_DEATH(
+        ThrowWithMessage(absl::StrCat("context ", sentinel.Marker(), "error")),
+        HasSubstr(absl::StrCat("spaces before the error sentinel for ",
+                               sentinel.GetSourceAndQuotedMarker())));
+    // Extra space after.
+    EXPECT_DEATH(
+        ThrowWithMessage(absl::StrCat("context", sentinel.Marker(), " error")),
+        HasSubstr(absl::StrCat("spaces after the error sentinel for ",
+                               sentinel.GetSourceAndQuotedMarker())));
+    // Trailing spaces-only after the sentinel reports exact count instead of
+    // npos.
+    EXPECT_DEATH(
+        ThrowWithMessage(absl::StrCat("context", sentinel.Marker(), "  ")),
+        HasSubstr(
+            absl::StrCat("Expected no spaces after the error sentinel for ",
+                         sentinel.GetSourceAndQuotedMarker(),
+                         " (it already ends with one), got 2.")));
+  }
+}
+
+TEST_F(ErrorMessageGuidelinesDeathTest, EmptyContextBeforeErrorSentinel) {
+  for (const internal::ErrorSentinel& sentinel :
+       internal::ErrorSentinel::kAll) {
+    EXPECT_DEATH(ThrowWithMessage(absl::StrCat("", sentinel.Marker(), "error")),
+                 HasSubstr(absl::StrCat("TorchTPU context must not be empty ",
+                                        "when using the error sentinel for ",
+                                        sentinel.GetSourceAndQuotedMarker())));
+    EXPECT_DEATH(
+        ThrowWithMessage(absl::StrCat("  ", sentinel.Marker(), "error")),
+        HasSubstr(absl::StrCat("TorchTPU context must not be empty ",
+                               "when using the error sentinel for ",
+                               sentinel.GetSourceAndQuotedMarker())));
+  }
+}
+
+TEST_F(ErrorMessageGuidelinesDeathTest, EmptyExternalErrorAfterSentinel) {
+  for (const internal::ErrorSentinel& sentinel :
+       internal::ErrorSentinel::kAll) {
+    EXPECT_DEATH(
+        ThrowWithMessage(absl::StrCat("context", sentinel.Marker())),
+        AllOf(HasSubstr(absl::StrCat("The error message after the error "
+                                     "sentinel for ",
+                                     sentinel.GetSourceAndQuotedMarker())),
+              HasSubstr("must not be empty")));
+    EXPECT_DEATH(
+        ThrowWithMessage(absl::StrCat("context", sentinel.Marker(), "\n")),
+        AllOf(HasSubstr(absl::StrCat("The error message after the error "
+                                     "sentinel for ",
+                                     sentinel.GetSourceAndQuotedMarker())),
+              HasSubstr("must not be empty")));
+  }
+}
+
+TEST_F(ErrorMessageGuidelinesDeathTest,
+       ViolationBeforeEarliestOfMultipleSentinels) {
+  for (const internal::ErrorSentinel& first : internal::ErrorSentinel::kAll) {
+    for (const internal::ErrorSentinel& second :
+         internal::ErrorSentinel::kAll) {
+      EXPECT_DEATH(ThrowWithMessage(
+                       absl::StrCat("Invalid context", first.Marker(), "error",
+                                    second.Marker(), "nested error")),
+                   HasSubstr(absl::StrCat("After removing the error from ",
+                                          first.Source(), ":")));
+    }
+  }
 }
 
 TEST_F(ErrorMessageGuidelinesDeathTest, ContainsStableHloTypeName) {
@@ -1823,61 +1875,80 @@ TEST_F(ErrorMessageGuidelinesDeathTest, MultipleViolations) {
                      HasSubstr("StableHLO type names")));
 }
 
-void ThrowWithContextForXlaError(const std::string_view context,
-                                 const std::string_view xla_error_message) {
-  TT_KERNEL(OpName::kAdd, _,
-            (IgnoreInCacheKey(context, "test"),
-             IgnoreInCacheKey(xla_error_message, "test")),
-            {
-              const absl::StatusOr<int> status = TT_ERROR(error::kInternal)
-                                                 << xla_error_message;
-              TT_ASSIGN_OR_THROW(int y, std::move(status),
-                                 _.SetPrepend()
-                                     << context << kXlaCompilerFailedWith);
-              static_cast<void>(y);
-            });
+void ThrowWithContextForExternalError(
+    const std::string_view context, const std::string_view sentinel,
+    const std::string_view external_error_message) {
+  TT_KERNEL(
+      OpName::kAdd, _,
+      (IgnoreInCacheKey(context, "test"), IgnoreInCacheKey(sentinel, "test"),
+       IgnoreInCacheKey(external_error_message, "test")),
+      {
+        const absl::StatusOr<int> status = TT_ERROR(error::kInternal)
+                                           << external_error_message;
+        TT_ASSIGN_OR_THROW(int y, std::move(status),
+                           _.SetPrepend() << context << sentinel);
+        static_cast<void>(y);
+      });
 }
 
-TEST_F(ErrorMessageGuidelinesPassTest, StableHloTypeNameOnXlaError) {
-  EXPECT_THROW(ThrowWithContextForXlaError(
-                   /* context= */ "the task has failed",
-                   /* xla_error_message= */ "the dtype cannot be f32"),
-               c10::Error);
+TEST_F(ErrorMessageGuidelinesPassTest, StableHloTypeNameOnExternalError) {
+  for (const internal::ErrorSentinel& sentinel :
+       internal::ErrorSentinel::kAll) {
+    EXPECT_THROW(ThrowWithContextForExternalError(
+                     /* context= */ "the task has failed", sentinel.Marker(),
+                     /* external_error_message= */ "the dtype cannot be f32"),
+                 c10::Error);
+  }
 }
 
-TEST_F(ErrorMessageGuidelinesPassTest, LegacyScalarTypeNameOnXlaError) {
-  // The XLA compiler error is not under our control, so it may contain legacy
+TEST_F(ErrorMessageGuidelinesPassTest, LegacyScalarTypeNameOnExternalError) {
+  // External errors are not under our control, so they may contain legacy
   // c10::ScalarType names.
-  EXPECT_THROW(ThrowWithContextForXlaError(
-                   /* context= */ "the task has failed",
-                   /* xla_error_message= */ "the dtype cannot be Float"),
-               c10::Error);
-}
-
-TEST_F(ErrorMessageGuidelinesDeathTest, LegacyScalarTypeNameBeforeXlaError) {
-  EXPECT_DEATH(ThrowWithContextForXlaError(
-                   /* context= */ "failed to compile Float tensor",
-                   /* xla_error_message= */ "unknown error"),
-               HasSubstr("Replace 'Float' with 'float32'"));
-}
-
-TEST_F(ErrorMessageGuidelinesPassTest,
-       TorchPrefixedOrQuotedDtypeNameOnXlaError) {
-  // The XLA compiler error is not under our control, so it may contain
-  // decorated dtype names.
-  EXPECT_THROW(
-      ThrowWithContextForXlaError(
-          /* context= */ "the task has failed",
-          /* xla_error_message= */ "the dtype cannot be 'torch.int32'"),
-      c10::Error);
+  for (const internal::ErrorSentinel& sentinel :
+       internal::ErrorSentinel::kAll) {
+    EXPECT_THROW(ThrowWithContextForExternalError(
+                     /* context= */ "the task has failed", sentinel.Marker(),
+                     /* external_error_message= */ "the dtype cannot be Float"),
+                 c10::Error);
+  }
 }
 
 TEST_F(ErrorMessageGuidelinesDeathTest,
-       TorchPrefixedOrQuotedDtypeNameBeforeXlaError) {
-  EXPECT_DEATH(ThrowWithContextForXlaError(
-                   /* context= */ "failed to compile 'int32' tensor",
-                   /* xla_error_message= */ "unknown error"),
-               HasSubstr("Replace 'int32' with int32"));
+       LegacyScalarTypeNameBeforeExternalError) {
+  for (const internal::ErrorSentinel& sentinel :
+       internal::ErrorSentinel::kAll) {
+    EXPECT_DEATH(
+        ThrowWithContextForExternalError(
+            /* context= */ "failed to compile Float tensor", sentinel.Marker(),
+            /* external_error_message= */ "unknown error"),
+        HasSubstr("Replace 'Float' with 'float32'"));
+  }
+}
+
+TEST_F(ErrorMessageGuidelinesPassTest,
+       TorchPrefixedOrQuotedDtypeNameOnExternalError) {
+  // External errors are not under our control, so they may contain decorated
+  // dtype names.
+  for (const internal::ErrorSentinel& sentinel :
+       internal::ErrorSentinel::kAll) {
+    EXPECT_THROW(
+        ThrowWithContextForExternalError(
+            /* context= */ "the task has failed", sentinel.Marker(),
+            /* external_error_message= */ "the dtype cannot be 'torch.int32'"),
+        c10::Error);
+  }
+}
+
+TEST_F(ErrorMessageGuidelinesDeathTest,
+       TorchPrefixedOrQuotedDtypeNameBeforeExternalError) {
+  for (const internal::ErrorSentinel& sentinel :
+       internal::ErrorSentinel::kAll) {
+    EXPECT_DEATH(ThrowWithContextForExternalError(
+                     /* context= */ "failed to compile 'int32' tensor",
+                     sentinel.Marker(),
+                     /* external_error_message= */ "unknown error"),
+                 HasSubstr("Replace 'int32' with int32"));
+  }
 }
 
 TEST_F(ErrorMessageGuidelinesPassTest, TorchDtypeNames) {
@@ -1921,41 +1992,61 @@ TEST_F(ErrorMessageGuidelinesPassTest,
                c10::Error);
 }
 
-TEST_F(ErrorMessageGuidelinesPassTest, DimensionalityOnXlaError) {
-  // The XLA compiler error is not under our control, so its dimensionality
-  // format is not checked.
-  EXPECT_THROW(ThrowWithContextForXlaError(
-                   /* context= */ "failed to compile 2D convolution",
-                   /* xla_error_message= */ "expected 2-dimensional input"),
-               c10::Error);
+TEST_F(ErrorMessageGuidelinesPassTest, DimensionalityOnExternalError) {
+  // External errors are not under our control, so their dimensionality format
+  // is not checked.
+  for (const internal::ErrorSentinel& sentinel :
+       internal::ErrorSentinel::kAll) {
+    EXPECT_THROW(
+        ThrowWithContextForExternalError(
+            /* context= */ "failed to compile 2D convolution",
+            sentinel.Marker(),
+            /* external_error_message= */ "expected 2-dimensional input"),
+        c10::Error);
+  }
 }
 
 TEST_F(ErrorMessageGuidelinesDeathTest,
-       NumericDimensionalityNotWrittenAsNDBeforeXlaError) {
-  EXPECT_DEATH(ThrowWithContextForXlaError(
-                   /* context= */ "failed to compile 2-D convolution",
-                   /* xla_error_message= */ "error"),
-               HasSubstr("After removing the XLA compiler error: The error "
-                         "message must write the dimensionality"));
+       NumericDimensionalityNotWrittenAsNDBeforeExternalError) {
+  for (const internal::ErrorSentinel& sentinel :
+       internal::ErrorSentinel::kAll) {
+    EXPECT_DEATH(ThrowWithContextForExternalError(
+                     /* context= */ "failed to compile 2-D convolution",
+                     sentinel.Marker(),
+                     /* external_error_message= */ "error"),
+                 HasSubstr(absl::StrCat("After removing the error from ",
+                                        sentinel.Source(),
+                                        ": The error message must write the "
+                                        "dimensionality")));
+  }
 }
 
-TEST_F(ErrorMessageGuidelinesPassTest, NonAlphaNumTrailingCharOnXlaError) {
-  // The XLA compiler error is not under our control, so its last character is
-  // not checked.
-  EXPECT_THROW(ThrowWithContextForXlaError(
-                   /* context= */ "the task has failed",
-                   /* xla_error_message= */ "the dtype is invalid."),
-               c10::Error);
+TEST_F(ErrorMessageGuidelinesPassTest, NonAlphaNumTrailingCharOnExternalError) {
+  // External errors are not under our control, so their last character is not
+  // checked.
+  for (const internal::ErrorSentinel& sentinel :
+       internal::ErrorSentinel::kAll) {
+    EXPECT_THROW(ThrowWithContextForExternalError(
+                     /* context= */ "the task has failed", sentinel.Marker(),
+                     /* external_error_message= */ "the dtype is invalid."),
+                 c10::Error);
+  }
 }
 
-TEST_F(ErrorMessageGuidelinesDeathTest, NonAlphaNumTrailingCharBeforeXlaError) {
+TEST_F(ErrorMessageGuidelinesDeathTest,
+       NonAlphaNumTrailingCharBeforeExternalError) {
   // The last character of the TorchTPU part of the message is checked, even if
-  // an XLA compiler error follows.
-  EXPECT_DEATH(ThrowWithContextForXlaError(
-                   /* context= */ "the task has failed.",
-                   /* xla_error_message= */ "error"),
-               HasSubstr("After removing the XLA compiler error: The error "
-                         "message must end with either an alpha-numeric"));
+  // an external error follows.
+  for (const internal::ErrorSentinel& sentinel :
+       internal::ErrorSentinel::kAll) {
+    EXPECT_DEATH(ThrowWithContextForExternalError(
+                     /* context= */ "the task has failed.", sentinel.Marker(),
+                     /* external_error_message= */ "error"),
+                 HasSubstr(absl::StrCat(
+                     "After removing the error from ", sentinel.Source(),
+                     ": The error message must end with either "
+                     "an alpha-numeric")));
+  }
 }
 
 TEST_F(ErrorMessageGuidelinesDeathTest,
@@ -1968,27 +2059,54 @@ TEST_F(ErrorMessageGuidelinesDeathTest,
 }
 
 TEST_F(ErrorMessageGuidelinesDeathTest,
-       NonAlphaNumTrailingCharAfterContextPrefixAndBeforeXlaError) {
-  // Violations found after removing both the context prefixes and the XLA
-  // compiler error are labeled as such.
-  EXPECT_DEATH(
-      ThrowWithContextForXlaError(
-          /* context= */ "failed to compile: the task has failed.",
-          /* xla_error_message= */ "error"),
-      HasSubstr("After removing all context prefixes and the XLA compiler "
-                "error: The error message must end with either an "
-                "alpha-numeric"));
+       NonAlphaNumTrailingCharAfterContextPrefixAndBeforeExternalError) {
+  // Violations found after removing both the context prefixes and the external
+  // error are labeled as such.
+  for (const internal::ErrorSentinel& sentinel :
+       internal::ErrorSentinel::kAll) {
+    EXPECT_DEATH(
+        ThrowWithContextForExternalError(
+            /* context= */ "failed to compile: the task has failed.",
+            sentinel.Marker(),
+            /* external_error_message= */ "error"),
+        HasSubstr(absl::StrCat("After removing all context prefixes and the "
+                               "error from ",
+                               sentinel.Source(),
+                               ": The error message must end with either "
+                               "an alpha-numeric")));
+  }
 }
 
-TEST_F(ErrorMessageGuidelinesPassTest, UppercaseStartAndNewlineOnXlaError) {
-  // The XLA compiler error is passed through verbatim, so it may start with an
+TEST_F(ErrorMessageGuidelinesPassTest,
+       UppercaseStartAndNewlineOnExternalError) {
+  // External errors are passed through verbatim, so they may start with an
   // uppercase letter or end with a newline.
-  EXPECT_THROW(ThrowWithContextForXlaError(
-                   /* context= */ "failed to initialize the PjRt client",
-                   /* xla_error_message= */ "TPU initialization failed\n"),
-               c10::Error);
+  for (const internal::ErrorSentinel& sentinel :
+       internal::ErrorSentinel::kAll) {
+    EXPECT_THROW(ThrowWithContextForExternalError(
+                     /* context= */ "failed to initialize the PjRt client",
+                     sentinel.Marker(),
+                     /* external_error_message= */
+                     "TPU initialization failed\n"),
+                 c10::Error);
+  }
 }
 
+TEST_F(ErrorMessageGuidelinesPassTest, MultipleErrorSentinels) {
+  // Nested or repeated sentinels inside external error text are ignored after
+  // the earliest sentinel.
+  for (const internal::ErrorSentinel& first : internal::ErrorSentinel::kAll) {
+    for (const internal::ErrorSentinel& second :
+         internal::ErrorSentinel::kAll) {
+      EXPECT_THROW(ThrowWithContextForExternalError(
+                       /* context= */ "failed to run op", first.Marker(),
+                       /* external_error_message= */
+                       absl::StrCat("Non-negative Float error", second.Marker(),
+                                    "Nested f32 error.")),
+                   c10::Error);
+    }
+  }
+}
 TEST_F(ErrorMessageGuidelinesPassTest, ExpectedGotFormat) {
   EXPECT_THROW(ThrowWithMessage("expected 3D tensor, got 2D"), c10::Error);
   // Valid format after a single context prefix.
@@ -2012,23 +2130,33 @@ TEST_F(ErrorMessageGuidelinesPassTest, GreaterThanOrEqualToZero) {
                c10::Error);
 }
 
-TEST_F(ErrorMessageGuidelinesPassTest, NonNegativeOnXlaError) {
-  // The XLA compiler error is not under our control, so it may contain
+TEST_F(ErrorMessageGuidelinesPassTest, NonNegativeOnExternalError) {
+  // External errors are not under our control, so they may contain
   // "non-negative".
-  EXPECT_THROW(ThrowWithContextForXlaError(
-                   /* context= */ "the task has failed",
-                   /* xla_error_message= */ "the dim must be non-negative"),
-               c10::Error);
+  for (const internal::ErrorSentinel& sentinel :
+       internal::ErrorSentinel::kAll) {
+    EXPECT_THROW(
+        ThrowWithContextForExternalError(
+            /* context= */ "the task has failed", sentinel.Marker(),
+            /* external_error_message= */ "the dim must be non-negative"),
+        c10::Error);
+  }
 }
 
-TEST_F(ErrorMessageGuidelinesDeathTest, NonNegativeBeforeXlaError) {
-  // The TorchTPU part of the message is checked, even if an XLA compiler error
+TEST_F(ErrorMessageGuidelinesDeathTest, NonNegativeBeforeExternalError) {
+  // The TorchTPU part of the message is checked, even if an external error
   // follows.
-  EXPECT_DEATH(ThrowWithContextForXlaError(
-                   /* context= */ "the dim must be non-negative",
-                   /* xla_error_message= */ "error"),
-               HasSubstr("After removing the XLA compiler error: The error "
-                         "message must not contain \"non-negative\""));
+  for (const internal::ErrorSentinel& sentinel :
+       internal::ErrorSentinel::kAll) {
+    EXPECT_DEATH(
+        ThrowWithContextForExternalError(
+            /* context= */ "the dim must be non-negative", sentinel.Marker(),
+            /* external_error_message= */ "error"),
+        HasSubstr(absl::StrCat("After removing the error from ",
+                               sentinel.Source(),
+                               ": The error message must not contain "
+                               "\"non-negative\"")));
+  }
 }
 
 TEST_F(ErrorMessageGuidelinesPassTest, NonNegativeInsideIdentifier) {
@@ -2153,9 +2281,34 @@ TEST_F(ErrorMessageGuidelinesPassTest, StartsWithAllowedUppercaseWord) {
   EXPECT_THROW(ThrowWithMessage("XLA compilation is not supported"),
                c10::Error);
   EXPECT_THROW(ThrowWithMessage("XLA"), c10::Error);
+  EXPECT_THROW(ThrowWithMessage("PyTorch produced no error message"),
+               c10::Error);
+  EXPECT_THROW(ThrowWithMessage("JAX produced no error message"), c10::Error);
   // After context prefix.
   EXPECT_THROW(ThrowWithMessage("failed to compile: XLA is not supported"),
                c10::Error);
+  EXPECT_THROW(
+      ThrowWithMessage("failed to compile: PyTorch produced no error message"),
+      c10::Error);
+  EXPECT_THROW(
+      ThrowWithMessage("failed to compile: JAX produced no error message"),
+      c10::Error);
+}
+
+TEST_F(ErrorMessageGuidelinesPassTest, EmptyExternalErrorFallbackMessage) {
+  EXPECT_THROW(
+      ThrowStatus(WrapXlaError(absl::Status(error::kInternal, " \n "),
+                               /* context= */ "failed to compile MLIR module")),
+      c10::Error);
+  EXPECT_THROW(
+      ThrowStatus(WrapJaxError(absl::Status(error::kInternal, " \n "),
+                               /* context= */ "failed to preprocess inputs")),
+      c10::Error);
+  EXPECT_THROW(
+      ThrowStatus(WrapPyTorchError(
+          c10::Error({"fn", "file.cc", 1}, "  \n\t "), error::kInvalidArgument,
+          /* context= */ "failed to infer broadcast shape")),
+      c10::Error);
 }
 
 TEST_F(ErrorMessageGuidelinesPassTest, ArbitraryAllowedFormats) {
@@ -2194,42 +2347,185 @@ TEST_F(ErrorMessageGuidelinesPassTest, ParenthesesInMessage) {
                c10::Error);
   // Plain leading op word without parentheses.
   EXPECT_THROW(ThrowWithMessage("select dimension must be >= 0"), c10::Error);
+  // Trailing double quote (e.g. Python repr of a string containing `'`).
+  EXPECT_THROW(ThrowWithMessage("expected valid name, got \"a'b\""),
+               c10::Error);
 }
 
-TEST(AdaptExternalErrorMessage, KeepsAllowedUppercaseStartingWords) {
-  EXPECT_EQ(AdaptExternalErrorMessage("TorchTPU does not support this"),
-            "TorchTPU does not support this");
-  EXPECT_EQ(AdaptExternalErrorMessage("PjRt client is not initialized."),
-            "PjRt client is not initialized");
-  EXPECT_EQ(AdaptExternalErrorMessage("XLA: compilation failed"),
-            "XLA: compilation failed");
-  EXPECT_EQ(AdaptExternalErrorMessage("XLA"), "XLA");
+TEST_F(ErrorMessageGuidelinesPassTest,
+       MaybeCheckErrorMessageFormatOrDiePassesOnValidMessage) {
+  MaybeCheckErrorMessageFormatOrDie("expected a str, got int", "foo.py", 10,
+                                    "bar");
 }
 
-TEST(AdaptExternalErrorMessage,
-     LowercasesAllowedUppercaseWordPrefixOfLongerWord) {
-  EXPECT_EQ(AdaptExternalErrorMessage("XLAB is not supported"),
-            "xLAB is not supported");
-  EXPECT_EQ(AdaptExternalErrorMessage("PjRtClient is not initialized"),
-            "pjRtClient is not initialized");
-  EXPECT_EQ(AdaptExternalErrorMessage("TorchTPUs are not supported"),
-            "torchTPUs are not supported");
-  EXPECT_EQ(AdaptExternalErrorMessage("XLA_FLAGS is not set"),
-            "xLA_FLAGS is not set");
+TEST_F(ErrorMessageGuidelinesDeathTest,
+       MaybeCheckErrorMessageFormatOrDieAborts) {
+  EXPECT_DEATH(
+      MaybeCheckErrorMessageFormatOrDie("Bad message.", "foo.py", 42,
+                                        "my_func"),
+      AllOf(HasSubstr("foo.py:42: Bad error message format in function "
+                      "'my_func'"),
+            HasSubstr("lowercase character")));
 }
 
-TEST(WrapXlaErrorTest, PassesMessageThroughVerbatim) {
+TEST(WrapExternalErrorTest, PyTorchError) {
+  c10::Error c10_err({"fn", "file.cc", 1}, "Float dim must be non-negative.");
+  c10_err.add_context("while expanding tensors");
+  const absl::Status status =
+      WrapPyTorchError(c10_err, error::kInvalidArgument,
+                       /* context= */ "failed to infer broadcast shape");
+  EXPECT_EQ(status.code(), error::kInvalidArgument);
+  EXPECT_EQ(status.message(),
+            absl::StrCat("failed to infer broadcast shape",
+                         internal::ErrorSentinel::kPyTorch.Marker(),
+                         c10_err.what_without_backtrace()));
+}
+
+TEST(WrapExternalErrorTest, PyTorchErrorEmptyMessage) {
+  for (const std::string_view msg : {"", "  \n\t "}) {
+    const c10::Error c10_err({"fn", "file.cc", 1}, std::string(msg));
+    const absl::Status status =
+        WrapPyTorchError(c10_err, error::kInvalidArgument,
+                         /* context= */ "failed to infer broadcast shape");
+    EXPECT_EQ(status.code(), error::kInvalidArgument);
+    EXPECT_EQ(status.message(),
+              "failed to infer broadcast shape: PyTorch produced no error "
+              "message");
+  }
+}
+
+TEST(WrapExternalErrorDeathTest, PyTorchErrorRejectsOkStatusCode) {
+  const c10::Error c10_err({"fn", "file.cc", 1}, "invalid tensor");
+  EXPECT_DEATH(WrapPyTorchError(c10_err, error::kOk, /* context= */ "failed")
+                   .IgnoreError(),
+               HasSubstr("error::kOk"));
+}
+
+TEST(WrapExternalErrorTest, XlaError) {
   const absl::Status status = WrapXlaError(
       absl::Status(error::kInternal, "TPU initialization failed.\n"),
       /* context= */ "failed to initialize the PjRt client");
   EXPECT_EQ(status.code(), error::kInternal);
   EXPECT_EQ(status.message(),
-            "failed to initialize the PjRt client -- the XLA compiler failed "
-            "with: TPU initialization failed.\n");
+            absl::StrCat("failed to initialize the PjRt client",
+                         internal::ErrorSentinel::kXla.Marker(),
+                         "TPU initialization failed."));
+  EXPECT_TRUE(WrapXlaError(absl::OkStatus(), /* context= */ "context").ok());
 }
 
-TEST(WrapXlaErrorTest, ReturnsOkStatusUnchanged) {
-  EXPECT_TRUE(WrapXlaError(absl::OkStatus(), "context").ok());
+TEST(WrapExternalErrorTest, XlaErrorEmptyMessage) {
+  const absl::Status status =
+      WrapXlaError(absl::Status(error::kInternal, " \n "),
+                   /* context= */ "failed to initialize the PjRt client");
+  EXPECT_EQ(status.code(), error::kInternal);
+  EXPECT_EQ(status.message(),
+            "failed to initialize the PjRt client: the XLA compiler produced "
+            "no error message");
+}
+
+TEST(WrapExternalErrorTest, JaxError) {
+  absl::Status raw(error::kInvalidArgument, "  Capitalized JAX message.\n  ");
+  raw.SetPayload("test_key", absl::Cord("test_val"));
+
+  const absl::Status status = WrapJaxError(raw, "failed to preprocess inputs");
+  EXPECT_EQ(status.code(), error::kInvalidArgument);
+  EXPECT_EQ(status.message(),
+            "failed to preprocess inputs -- JAX failed with: Capitalized JAX "
+            "message.");
+  EXPECT_EQ(status.GetPayload("test_key"), absl::Cord("test_val"));
+}
+
+TEST(WrapExternalErrorTest, JaxErrorEmptyMessage) {
+  const absl::Status status =
+      WrapJaxError(absl::Status(error::kInternal, " \n "),
+                   /* context= */ "failed to preprocess inputs");
+  EXPECT_EQ(status.code(), error::kInternal);
+  EXPECT_EQ(status.message(),
+            "failed to preprocess inputs: JAX produced no error message");
+}
+
+TEST(WrapExternalErrorTest, JaxReturnsOkStatusAndStatusOrUnchanged) {
+  EXPECT_TRUE(WrapJaxError(absl::OkStatus(), "context").ok());
+
+  const absl::StatusOr<int> ok_result =
+      WrapJaxError(absl::StatusOr<int>(42), "ctx");
+  ASSERT_TRUE(ok_result.ok());
+  EXPECT_EQ(*ok_result, 42);
+
+  const absl::StatusOr<int> error_result = WrapJaxError(
+      absl::StatusOr<int>(absl::Status(error::kInternal, "Bad JAX.")),
+      "failed to run");
+  EXPECT_FALSE(error_result.ok());
+  EXPECT_EQ(error_result.status().code(), error::kInternal);
+  EXPECT_EQ(error_result.status().message(),
+            "failed to run -- JAX failed with: Bad JAX.");
+}
+
+TEST(ImportExternalErrorTest, SetsRootOpNameWhenMissing) {
+  const ScopedPythonContextCapturer capturer(OpName::kAdd);
+  absl::Status raw(error::kInternal, "external error");
+  raw.SetPayload("test_key", absl::Cord("test_val"));
+
+  const absl::Status status = internal::ImportExternalError(raw);
+  EXPECT_EQ(status.code(), error::kInternal);
+  EXPECT_EQ(status.message(), "external error");
+  EXPECT_EQ(internal::GetRootOpNamePayload(status), "add");
+  EXPECT_EQ(status.GetPayload("test_key"), absl::Cord("test_val"));
+}
+
+TEST(ImportExternalErrorTest, SetsRootOpNameWhenEmpty) {
+  const ScopedPythonContextCapturer capturer(OpName::kAdd);
+  const absl::Status empty_root_op = internal::SetRootOpNamePayload(
+      absl::Status(error::kInvalidArgument, "error"), "");
+
+  const absl::Status status = internal::ImportExternalError(empty_root_op);
+  EXPECT_EQ(status.code(), error::kInvalidArgument);
+  EXPECT_EQ(status.message(), "error");
+  EXPECT_EQ(internal::GetRootOpNamePayload(status), "add");
+}
+
+TEST(ImportExternalErrorTest, PreservesExistingNonEmptyRootOpName) {
+  const absl::Status existing = internal::SetRootOpNamePayload(
+      absl::Status(error::kInternal, "error"), "add");
+  const ScopedPythonContextCapturer capturer(OpName::kSub);
+
+  const absl::Status status = internal::ImportExternalError(existing);
+  EXPECT_EQ(internal::GetRootOpNamePayload(status), "add");
+}
+
+TEST(WrapExternalErrorTest, XlaAndJaxImportExternalError) {
+  const ScopedPythonContextCapturer capturer(OpName::kAdd);
+
+  const absl::Status xla_status =
+      WrapXlaError(absl::Status(error::kInternal, "XLA error"), "ctx");
+  EXPECT_EQ(internal::GetRootOpNamePayload(xla_status), "add");
+
+  const absl::Status jax_status =
+      WrapJaxError(absl::Status(error::kInternal, "JAX error"), "ctx");
+  EXPECT_EQ(internal::GetRootOpNamePayload(jax_status), "add");
+
+  const absl::Status existing = internal::SetRootOpNamePayload(
+      absl::Status(error::kInternal, "XLA error"), "mul");
+  const absl::Status preserved = WrapXlaError(existing, "ctx");
+  EXPECT_EQ(internal::GetRootOpNamePayload(preserved), "mul");
+}
+
+TEST(WrapExternalErrorTest, PyTorchSetsRootOpNamePayload) {
+  const ScopedPythonContextCapturer outer(OpName::kAdd);
+  const ScopedPythonContextCapturer inner(OpName::kSub);
+  const c10::Error c10_err({"fn", "file.cc", 1}, "PyTorch error");
+
+  const absl::Status status =
+      WrapPyTorchError(c10_err, error::kInvalidArgument, "ctx");
+  EXPECT_EQ(internal::GetRootOpNamePayload(status), "add");
+}
+
+TEST(ErrorSentinelTest, All) {
+  static_assert(internal::ErrorSentinel::kAll.size() == 3);
+  EXPECT_THAT(internal::ErrorSentinel::kAll,
+              ElementsAre(internal::ErrorSentinel::kXla,
+                          internal::ErrorSentinel::kPyTorch,
+                          internal::ErrorSentinel::kJax));
 }
 
 TEST(ErrorUtilsTest, GetRequiredEnvOnceReturnsValueWhenSet) {
@@ -2345,6 +2641,17 @@ TEST(TranslateTtErrorToC10Error, PropagatesNonTtErrorUnchanged) {
     throw std::logic_error("other");  // Tests non-TtError passthrough.
   };
   EXPECT_THROW(TranslateTtErrorToC10Error(throw_non_tt), std::logic_error);
+}
+
+TEST_F(ErrorMessageGuidelinesDeathTest,
+       CrashesWhenWhatCalledWithErrorFormatCheckingEnabled) {
+  EXPECT_DEATH(
+      {
+        TtError err(UserMessageError("some invalid value"),
+                    c10::SourceLocation{"file.cc", "Func", 1});
+        (void)err.what();
+      },
+      "TtError escaped without passing through TranslateToC10ErrorAndThrow");
 }
 
 }  // namespace

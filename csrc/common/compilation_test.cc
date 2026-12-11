@@ -16,10 +16,13 @@
 
 #include "csrc/common/compilation.h"
 
+#include <unistd.h>
+
 #include <cstdint>
 #include <memory>
 #include <optional>
 #include <string>
+#include <thread>  // NOLINT(build/c++11)
 #include <utility>
 #include <vector>
 
@@ -28,9 +31,12 @@
 #include "absl/status/status.h"
 #include "absl/status/status_matchers.h"
 #include "absl/status/statusor.h"
+#include "absl/strings/escaping.h"
+#include "absl/strings/str_cat.h"
 #include "absl/types/span.h"
 #include "csrc/common/compilation_spec.h"
 #include "csrc/common/compilation_test_helper.h"
+#include "csrc/common/context_manager.h"
 #include "csrc/common/error_utils.h"
 #include "csrc/common/excess_precision.h"
 #include "csrc/common/mlir_test_modules.h"
@@ -54,10 +60,30 @@
 namespace torch_tpu {
 namespace {
 
+using absl_testing::IsOkAndHolds;
 using absl_testing::StatusIs;
 using testing::Contains;
 using testing::ElementsAre;
+using testing::IsEmpty;
+using testing::MatchesRegex;
 using testing::Pair;
+
+TEST(ContextStateSnapshotDeathTest, CaptureDoesNotInitializeRuntime) {
+  GTEST_FLAG_SET(death_test_style, "threadsafe");
+  EXPECT_EXIT(
+      {
+        const auto& backend = PjrtBackend::GetInstance();
+        EXPECT_FALSE(backend.InitAttempted());
+        {
+          ContextStateSnapshot snapshot = CaptureContextState();
+          PushContextStateSnapshot(std::move(snapshot));
+          PopContextStateSnapshot();
+        }
+        EXPECT_FALSE(backend.InitAttempted());
+        _exit(testing::Test::HasFailure() ? 1 : 0);
+      },
+      testing::ExitedWithCode(0), "");
+}
 
 // Initializes the TPU PjRt client once per test suite.
 class TpuClientTest : public testing::Test {
@@ -153,6 +179,39 @@ TEST_F(MakeCompilerOptionsTest, CompilerOptionOverrides) {
   }
 }
 
+TEST_F(MakeCompilerOptionsTest, ContextStateSnapshotSharesCompilationContext) {
+  std::shared_ptr<const CompilationContext> expected_context;
+  ContextStateSnapshot snapshot;
+  {
+    ScopedCompilerOptionOverrides outer({{"xla_optimization_level", "O1"}});
+    ScopedCompilerOptionOverrides inner({
+        {"xla_optimization_level", "O2"},
+        {"xla_memory_fitting_level", "O0"},
+    });
+    expected_context = GetCompilationContext();
+    snapshot = CaptureContextState();
+  }
+
+  std::shared_ptr<const CompilationContext> worker_context;
+  std::shared_ptr<const CompilationContext> worker_context_after;
+  std::thread worker([&]() {
+    {
+      PushContextStateSnapshot(snapshot);
+      worker_context = GetCompilationContext();
+      PopContextStateSnapshot();
+    }
+    worker_context_after = GetCompilationContext();
+  });
+  worker.join();
+
+  EXPECT_EQ(worker_context.get(), expected_context.get());
+  EXPECT_THAT(worker_context->compiler_option_overrides(),
+              ElementsAre(Pair("xla_memory_fitting_level", "O0"),
+                          Pair("xla_optimization_level", "O2")));
+  EXPECT_NE(worker_context_after.get(), expected_context.get());
+  EXPECT_THAT(worker_context_after->compiler_option_overrides(), IsEmpty());
+}
+
 TEST_F(MakeCompilerOptionsTest, LocksExcessPrecision) {
   // Ensure the default compilation context is initialized hermetically.
   GetCompileOptions(CompilationMode::kFastCompile);
@@ -228,6 +287,35 @@ class DeviceShapesTest : public TpuClientTest {
 
   xla::PjRtClient* client_ = nullptr;
 };
+
+// The fixture is only used for its compiled executable.
+using ExecutableUniqueIdentifierTest = DeviceShapesTest;
+
+TEST_F(ExecutableUniqueIdentifierTest, HasFingerprintAndDeviceAssignment) {
+  TT_ASSERT_OK_AND_ASSIGN(const SharedLoadedExecutableWithMetadata executable,
+                          CompileTuplePassthrough());
+  TT_ASSERT_OK_AND_ASSIGN(const std::string fingerprint,
+                          executable->GetExecutable()->FingerprintExecutable());
+
+  TT_ASSERT_OK_AND_ASSIGN(const std::string unique_identifier,
+                          executable->unique_identifier());
+
+  EXPECT_THAT(unique_identifier,
+              MatchesRegex(absl::StrCat(absl::BytesToHexString(fingerprint),
+                                        ";device_assignment=[0-9a-f]{16}")));
+}
+
+TEST_F(ExecutableUniqueIdentifierTest, IsKeptByCopiesOfTheExecutable) {
+  TT_ASSERT_OK_AND_ASSIGN(const SharedLoadedExecutableWithMetadata executable,
+                          CompileTuplePassthrough());
+  TT_ASSERT_OK_AND_ASSIGN(const std::string unique_identifier,
+                          executable->unique_identifier());
+
+  const SharedLoadedExecutableWithMetadata copy =
+      LoadedExecutableWithMetadata::WithArgumentIndices(executable, {1, 0});
+
+  EXPECT_THAT(copy->unique_identifier(), IsOkAndHolds(unique_identifier));
+}
 
 TEST_F(DeviceShapesTest, FlattensTupleOutputDeviceShapes) {
   TT_ASSERT_OK_AND_ASSIGN(const SharedLoadedExecutableWithMetadata executable,

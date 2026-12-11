@@ -15,6 +15,7 @@
  * limitations under the License.
  */
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -129,10 +130,10 @@ absl::StatusOr<mlir::MlirOp> BuildIndexShlo(
   //   (the upper bound / physical dimension size) rather than
   //   `self_type.getShape()[i]` which evaluates to `kDynamic` (-1) for dynamic
   //   dimensions.
-  // - For indexed dimensions, the slice size is 1. If `index` has dynamic
-  //   dimensions, StableHLO Gather automatically preserves and propagates those
-  //   dynamic batch dimensions from `index` (via `start_indices`) into the
-  //   result type.
+  // - For indexed dimensions, the slice size is 1 (or 0 when the operand
+  //   dimension has size 0). If `index` has dynamic dimensions, StableHLO
+  //   Gather automatically preserves and propagates those dynamic batch
+  //   dimensions from `index` (via `start_indices`) into the result type.
   // - For unindexed dimensions, the slice size extracts the full upper-bound
   //   extent from `self`. If an unindexed dimension is dynamic, we re-attach
   //   its dynamic runtime bound onto the Gather output via `SetDimensionSize`.
@@ -147,7 +148,7 @@ absl::StatusOr<mlir::MlirOp> BuildIndexShlo(
 
   for (size_t i = 0, j = 0; i < self_dims.size(); ++i) {
     if (j < indexed_dims.size() && indexed_dims[j] == i) {
-      gather_slice_sizes.push_back(1);
+      gather_slice_sizes.push_back(std::min<int64_t>(self_dims[i].size, 1));
       ++j;
     } else {
       gather_slice_sizes.push_back(self_dims[i].size);
@@ -261,10 +262,10 @@ absl::StatusOr<mlir::MlirOp> BuildBooleanMaskIndexShlo(
     mask = Flatten(mask);
   }
 
-  // If the indexed dimension of `self` has size 0 (i.e. `mask` has 0 elements
+  // If the indexed dimension of `self` has size 0 (so `mask` has 0 elements
   // and `num_non_zero_elements == 0`), `self` after Step 1 already has the
-  // exact output shape, whereas `stablehlo.gather` requires `slice_sizes[d] ==
-  // 1 <= operand.dim(d)` on collapsed slice dimensions.
+  // exact output shape, so return it directly instead of running
+  // `BuildNonzeroShlo` on an empty mask.
   if (GetTensorTypeOrDie(self).getDimSize(dim_indexed) == 0) {
     return self;
   }
@@ -313,7 +314,9 @@ absl::StatusOr<int64_t> GetNumNonZeroElements(const at::Tensor& mask) {
                                .op_param_cache_keys = OpParamCacheKeys::Empty(),
                                .out_dtype = mlir::ElementType::I64,
                                .out_dims = Dimensions()}));
-  return num_non_zero_elements.cpu().item<int64_t>();
+  // item() reads the scalar directly without allocating a CPU tensor and
+  // invalidates any graph capture in progress, matching CUDA.
+  return num_non_zero_elements.item<int64_t>();
 }
 
 // Converts the parsed `entries` of `self` (see `ParseIndexEntries`) into
@@ -392,10 +395,12 @@ absl::StatusOr<Dimensions> GetOutputDims(const at::Tensor& self,
   Dimensions unindexed_dims_shape;
 
   bool indexed_dimensions_consecutive = true;
+  bool has_zero_indexed_dim = false;
 
   const std::vector<IndexEntry>& entries = info.entries;
   for (int i = 0, j = 0; i < self.dim(); ++i) {
     if (j < entries.size() && i == entries[j].indexed_dim) {
+      has_zero_indexed_dim |= (self.size(i) == 0);
       if (j > 0 && indexed_dimensions_consecutive &&
           entries[j - 1].indexed_dim != i - 1) {
         indexed_dimensions_consecutive = false;
@@ -410,6 +415,12 @@ absl::StatusOr<Dimensions> GetOutputDims(const at::Tensor& self,
       unindexed_dims_shape.push_back(self.size(i));
     }
   }
+
+  const bool has_empty_index_broadcast = absl::c_any_of(
+      broadcasted_index_shape, [](const int64_t dim) { return dim == 0; });
+  TT_RET_CHECK(!has_zero_indexed_dim || has_empty_index_broadcast,
+               error::kIndexError)
+      << "index is out of bounds for dimension with size 0";
 
   Dimensions output_dims;
   output_dims.reserve(broadcasted_index_shape.size() +

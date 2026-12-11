@@ -34,7 +34,6 @@
 #include "absl/log/log.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
-#include "absl/strings/escaping.h"
 #include "absl/strings/str_cat.h"
 #include "absl/types/span.h"
 #include "csrc/common/compilation.h"
@@ -83,7 +82,10 @@ CreateRuntimeShapeMetadataBuffer(
   s32_dims.reserve(dimensions.size());
   for (const int64_t d : dimensions) {
     if (static_cast<int32_t>(d) != d) {
-      return TT_ERROR(error::kInvalidArgument)
+      return TT_ERROR(  // ERROR_COV_INFEASIBLE=Requires an unbounded-dynamic
+                        // kernel with an on-device dimension > INT32_MAX,
+                        // exceeding TPU HBM or precompiled kernel limits.
+                 error::kInvalidArgument)
              << "Dimension " << d << " exceeds the maximum value for int32_t";
     }
     s32_dims.push_back(d);
@@ -105,7 +107,7 @@ CreateRuntimeShapeMetadataBuffer(
 // device execution.
 struct DynamicExecutionArguments {
   std::vector<xla::PjRtBuffer* absl_nullable> full_args;
-  std::vector<std::unique_ptr<xla::PjRtBuffer>> ephemeral_buffers;
+  std::vector<std::shared_ptr<xla::PjRtBuffer>> ephemeral_buffers;
 };
 
 // Routes logical argument buffers, pre-allocated donated dynamic output
@@ -255,6 +257,37 @@ absl::Status ValidateArgumentLayouts(
   return absl::OkStatus();
 }
 
+// Like `executable.Execute` with one argument list. A portable executable, e.g.
+// a precompiled unbounded dynamic kernel, has no device assignment and so no
+// addressable devices: it runs on the device of this process.
+absl::StatusOr<std::vector<std::vector<std::unique_ptr<xla::PjRtBuffer>>>>
+ExecuteOnLocalDevices(
+    const xla::PjRtLoadedExecutable& executable,
+    const std::vector<xla::PjRtBuffer* absl_nullable>& argument_buffers,
+    const xla::ExecuteOptions& options,
+    std::optional<std::vector<xla::Future<>>>& returned_futures) {
+  if (!executable.addressable_devices().empty()) {
+    return WrapXlaError(
+        executable.Execute(absl::MakeConstSpan(&argument_buffers, 1), options,
+                           returned_futures),
+        /* context= */ "failed to run executable");
+  }
+  TT_ASSIGN_OR_RETURN(xla::PjRtDevice* const device,
+                      PjrtBackend::GetInstance().GetDevice());
+  std::optional<xla::Future<>> returned_future;
+  std::vector<std::vector<std::unique_ptr<xla::PjRtBuffer>>> results(1);
+  TT_ASSIGN_OR_RETURN(
+      results[0],
+      WrapXlaError(executable.ExecutePortable(
+                       argument_buffers, device, options, returned_future,
+                       /*fill_future=*/returned_futures.has_value()),
+                   /* context= */ "failed to run portable executable"));
+  if (returned_future.has_value()) {
+    returned_futures->push_back(*std::move(returned_future));
+  }
+  return results;
+}
+
 }  // namespace
 
 absl::StatusOr<PjRtBufferPointers> Execute(
@@ -269,7 +302,7 @@ absl::StatusOr<PjRtBufferPointers> Execute(
   // Ephemeral buffers created for dynamic execution (pre-allocated donated
   // dynamic output buffers and disjoint S32[rank] runtime shape metadata
   // buffers) must outlive device execution.
-  std::vector<std::unique_ptr<xla::PjRtBuffer>> ephemeral_buffers;
+  std::vector<std::shared_ptr<xla::PjRtBuffer>> ephemeral_buffers;
 
   const std::optional<UnboundedDynamicExecutionMetadata>&
       unbounded_dynamic_meta =
@@ -295,16 +328,14 @@ absl::StatusOr<PjRtBufferPointers> Execute(
     const auto& hlo_module = hlo_modules[0];
 
     if (HloModuleContainsCollective(hlo_module.get())) {
-      TT_ASSIGN_OR_RETURN(
-          const std::string fingerprint,
-          executable->GetLoadedExecutable()->FingerprintExecutable());
+      TT_ASSIGN_OR_RETURN(const std::string unique_identifier,
+                          executable->unique_identifier());
       const std::optional<int> rank = GetIntegerEnvOnce<kRankEnvVar>();
       ABSL_VLOG(8) << "Executable with collectives on rank "
                    << (rank.has_value() ? absl::StrCat(*rank)
                                         : "<unknown_rank>")
-                   << " has PjRT executable fingerprint: "
-                   << absl::BytesToHexString(fingerprint)
-                   << " and HLO module fingerprint: "
+                   << " has PjRT executable unique identifier: "
+                   << unique_identifier << " and HLO module fingerprint: "
                    << hlo_module->GetFingerprint128();
     }
   }
@@ -314,13 +345,11 @@ absl::StatusOr<PjRtBufferPointers> Execute(
     returned_futures.emplace();
   }
 
-  TT_ASSIGN_OR_RETURN(
-      std::vector<std::vector<std::unique_ptr<xla::PjRtBuffer>>>
-          results_per_device,
-      WrapXlaError(executable->GetLoadedExecutable()->Execute(
-                       absl::MakeConstSpan(&argument_buffers, 1),
-                       execute_options, returned_futures),
-                   /* context= */ "failed to run executable"));
+  TT_ASSIGN_OR_RETURN(std::vector<std::vector<std::unique_ptr<xla::PjRtBuffer>>>
+                          results_per_device,
+                      ExecuteOnLocalDevices(*executable->GetLoadedExecutable(),
+                                            argument_buffers, execute_options,
+                                            returned_futures));
 
   if (!ephemeral_buffers.empty()) {
     TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=XLA execution contracts guarantee
@@ -328,8 +357,8 @@ absl::StatusOr<PjRtBufferPointers> Execute(
         returned_futures.has_value() && !returned_futures->empty(),
         error::kInternal)
         << "returned_futures is empty";
-    (*returned_futures)[0].OnReady(
-        [ephemeral_buffers = std::move(ephemeral_buffers)](absl::Status) {});
+    PjrtBackend::GetInstance().RetainUntilReady(
+        std::move((*returned_futures)[0]), std::move(ephemeral_buffers));
   }
 
   TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=XLA execution contracts guarantee

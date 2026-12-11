@@ -30,6 +30,8 @@ import datetime
 import os
 import re
 import time
+from typing import Final
+import unittest
 
 from absl.testing import absltest
 import jax
@@ -109,6 +111,12 @@ def run_all_reduce_error() -> None:
           NotImplementedError, tpu=expected_64bit_msg
       ):
         dist.all_reduce(t, op=reduce_op)
+
+  with et.assert_raises_message(
+      RuntimeError,
+      tpu="""distributed.all_reduce(): reduce option not supported: premul_sum""",
+  ):
+    dist.all_reduce(x, op=dist._make_nccl_premul_sum(2.0))
 
 
 def run_all_gather_tensor_wrong_number_output_dimensions() -> None:
@@ -604,7 +612,8 @@ def run_async_work_wait_timeout() -> None:
     work = dist.all_reduce(x, op=dist.ReduceOp.SUM, async_op=True)
     try:
       with et.assert_raises_message(
-          RuntimeError, tpu="""timed out waiting for collective after 10 ms"""
+          RuntimeError,
+          tpu="""wait(): timed out waiting for collective after 10 ms""",
       ):
         work.wait(datetime.timedelta(milliseconds=10))
     finally:
@@ -644,7 +653,8 @@ def run_async_work_tracks_collective_with_overwritten_result(
     if rank == 0:
       try:
         with et.assert_raises_message(
-            RuntimeError, tpu="""timed out waiting for collective after 10 ms"""
+            RuntimeError,
+            tpu="""wait(): timed out waiting for collective after 10 ms""",
         ):
           work.wait(datetime.timedelta(milliseconds=10))
         completed_before_peers = work.is_completed()
@@ -678,14 +688,22 @@ def run_async_work_reports_failure() -> None:
     assert work.is_completed(), "failed Work did not report is_completed()"
     assert not work.is_success(), "failed Work reported is_success()"
     if _WORK_EXCEPTION_IS_BOUND:
-      assert work.exception() is not None
+      exc = work.exception()
+      assert isinstance(exc, torch.OutOfMemoryError), type(exc)
+      assert (
+          "the TPU ran out of memory while allocating tensor float32[4]" in str(
+              exc
+          )
+      ), str(
+          exc
+      )
     with et.assert_raises_message(
-        RuntimeError,
+        torch.OutOfMemoryError,
         tpu="""the TPU ran out of memory while allocating tensor float32[4]""",
     ):
       work.wait()
   with et.assert_raises_message(
-      RuntimeError,
+      torch.OutOfMemoryError,
       tpu="""the TPU ran out of memory while allocating tensor float32[4]""",
   ):
     work.wait()
@@ -717,7 +735,7 @@ def run_async_work_queried_during_fx_trace() -> None:
       completed_in_trace = work.is_completed()
       with et.assert_raises_message(
           RuntimeError,
-          tpu="""cannot materialize tensors during an FX trace.
+          tpu="""wait(): cannot materialize tensors during an FX trace.
 Data-dependent ops must have graph breaks inserted in the FX graph before tracing""",
       ):
         work.wait(datetime.timedelta(seconds=1))
@@ -742,18 +760,24 @@ def run_async_work_reports_failure_of_its_stream() -> None:
       # No tensor holds the collective's result now: the Work tracks the stream.
       t.add_(1.0)
       with et.assert_raises_message(
-          RuntimeError,
+          torch.OutOfMemoryError,
           tpu="""the TPU ran out of memory while allocating tensor float32[1024, 1024, 1024, 1024, 1024]""",
       ):
         work.wait(datetime.timedelta(seconds=60))
       assert work.is_completed(), "failed Work did not report is_completed()"
       assert not work.is_success(), "failed Work reported is_success()"
       if _WORK_EXCEPTION_IS_BOUND:
-        assert work.exception() is not None
+        exc = work.exception()
+        assert isinstance(exc, torch.OutOfMemoryError), type(exc)
+        assert (
+            "the TPU ran out of memory while allocating tensor"
+            " float32[1024, 1024, 1024, 1024, 1024]"
+            in str(exc)
+        ), str(exc)
       barrier_work = dist.barrier(async_op=True)
       barrier_work.result()[0].zero_()
       with et.assert_raises_message(
-          RuntimeError,
+          torch.OutOfMemoryError,
           tpu="""the TPU ran out of memory while allocating tensor float32[1024, 1024, 1024, 1024, 1024]""",
       ):
         barrier_work.wait()
@@ -795,6 +819,101 @@ def run_collective_validation_errors() -> None:
   run_scatter_wrong_number_inputs()
   run_scatter_wrong_shape_output()
   run_scatter_mismatch_input_shapes()
+  run_process_group_validation_errors()
+
+
+def run_process_group_validation_errors() -> None:
+  """Tests ProcessGroupTpu input validation errors across collectives."""
+  rank = dist.get_rank()
+  world_size = dist.get_world_size()
+  pg = dist.group.WORLD
+  x = torch.ones(2, device="tpu", dtype=torch.float32)
+
+  with et.assert_raises_message(
+      NotImplementedError,
+      tpu="""distributed.all_reduce(): expected a single tensor, got 2""",
+  ):
+    pg.allreduce([x, x], dist.AllreduceOptions())
+
+  with et.assert_raises_message(
+      RuntimeError,
+      tpu="""distributed.broadcast(): expected a single tensor, got 2""",
+  ):
+    pg.broadcast([x, x], dist.BroadcastOptions())
+
+  with et.assert_raises_message(
+      RuntimeError,
+      tpu="""distributed.all_gather_into_tensor(): expected inputs and outputs to have the same size, got 2 vs 1""",
+  ):
+    pg.allgather_into_tensor_coalesced([x], [x, x])
+
+  scatter_opts = dist.ScatterOptions()
+  scatter_opts.rootRank = 0
+  with et.assert_raises_message(
+      RuntimeError,
+      tpu="""distributed.scatter(): expected a single output tensor, got 2""",
+  ):
+    pg.scatter([x, x], [[]], scatter_opts)
+
+  if rank == 0:
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""distributed.scatter(): expected a single list of input tensors on the root rank, got 0""",
+    ):
+      pg.scatter([x], [], scatter_opts)
+  else:
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu=f"""distributed.scatter(): on non-root rank {rank} the list of input tensors must be empty""",
+    ):
+      pg.scatter([x], [[x] * world_size], scatter_opts)
+
+  with et.assert_raises_message(
+      NotImplementedError,
+      tpu="""distributed.reduce_scatter(): expected a single input tensor list, got 0""",
+  ):
+    pg.reduce_scatter([x], [], dist.ReduceScatterOptions())
+
+  with et.assert_raises_message(
+      NotImplementedError,
+      tpu="""distributed.reduce_scatter(): expected a single output tensor list, got 2""",
+  ):
+    pg.reduce_scatter([x, x], [[x] * world_size], dist.ReduceScatterOptions())
+
+  with et.assert_raises_message(
+      RuntimeError,
+      tpu="""distributed.reduce_scatter_tensor_coalesced(): expected inputs and outputs to have the same size, got 2 vs 1""",
+  ):
+    pg.reduce_scatter_tensor_coalesced([x], [x, x], dist.ReduceScatterOptions())
+
+  barrier_device_ids_opts = dist.BarrierOptions()
+  barrier_device_ids_opts.device_ids = [1]
+  backend = (
+      dist.get_backend_impl(device=torch.device("tpu:0"))
+      if hasattr(dist, "get_backend_impl")
+      else pg._get_backend(torch.device("tpu:0"))  # pylint: disable=protected-access
+  )
+  with et.assert_raises_message(
+      NotImplementedError,
+      tpu="""distributed.barrier(): expected device_ids in barrier options to be empty or [0], got [1]""",
+  ):
+    backend.barrier(barrier_device_ids_opts)
+
+  barrier_timeout_opts = dist.BarrierOptions()
+  barrier_timeout_opts.timeout = datetime.timedelta(seconds=1)
+  with et.assert_raises_message(
+      NotImplementedError,
+      tpu="""distributed.barrier(): expected timeout in barrier options to be unset, got 1000 ms""",
+  ):
+    backend.barrier(barrier_timeout_opts)
+
+  barrier_device_opts = dist.BarrierOptions()
+  barrier_device_opts.device = torch.device("tpu:0")
+  with et.assert_raises_message(
+      NotImplementedError,
+      tpu="""distributed.barrier(): expected device in barrier options to be unset, got 'tpu:0'""",
+  ):
+    backend.barrier(barrier_device_opts)
 
 
 def run_conflicting_device_assignments_error() -> None:
@@ -1044,6 +1163,20 @@ def run_all_to_all_single_errors() -> None:
   run_all_to_all_single_invalid_split_sizes_sum_error()
   run_all_to_all_single_uneven_trailing_dims_mismatch_error()
   run_all_to_all_single_uneven_dim_count_mismatch_error()
+  run_all_to_all_single_equal_splits_shape_mismatch_error()
+
+
+def run_all_to_all_single_equal_splits_shape_mismatch_error() -> None:
+  world_size = dist.get_world_size()
+  input_tensor = torch.ones(world_size, dtype=torch.float32, device="tpu")
+  output_tensor = torch.empty(world_size * 2, dtype=torch.float32, device="tpu")
+  expected_msg = (
+      "distributed.all_to_all_single(): expected shape of input and output to"
+      f" be the same for equal splits, got [{world_size}] vs"
+      f" [{world_size * 2}]"
+  )
+  with et.assert_raises_message(RuntimeError, tpu=expected_msg):
+    torch.distributed.all_to_all_single(output_tensor, input_tensor)
 
 
 def run_all_to_all_unequal_tensor_list_size_error() -> None:
@@ -1137,7 +1270,7 @@ def run_all_to_all_dim_count_mismatch_error() -> None:
   ]
   expected_msg = (
       "distributed.all_to_all(): expected all input tensors to have the same"
-      " number of dimensions, got 2 and 1"
+      " number of dimensions, got 2 vs 1"
   )
   with et.assert_raises_message(RuntimeError, tpu=expected_msg):
     torch.distributed.all_to_all(output_tensors, input_tensors)
@@ -1165,6 +1298,49 @@ def run_all_to_all_errors() -> None:
   run_all_to_all_unequal_output_tensor_trailing_dims_error()
   run_all_to_all_dim_count_mismatch_error()
   run_all_to_all_dtype_mismatch_error()
+  run_all_to_all_pg_dtype_and_output_dim_errors()
+
+
+def run_all_to_all_pg_dtype_and_output_dim_errors() -> None:
+  world_size = dist.get_world_size()
+  pg = dist.group.WORLD
+  device = "tpu"
+
+  input_tensors = [
+      torch.ones(1, device=device, dtype=torch.int64) for _ in range(world_size)
+  ]
+  input_tensors[1] = torch.ones(1, device=device, dtype=torch.float32)
+  output_tensors = [
+      torch.ones(1, device=device, dtype=torch.int64) for _ in range(world_size)
+  ]
+  with et.assert_raises_message(
+      RuntimeError,
+      tpu="""distributed.all_to_all(): expected all input tensors to have the same dtype, got float32 vs int64""",
+  ):
+    pg.alltoall(output_tensors, input_tensors, dist.AllToAllOptions())
+
+  input_tensors = [
+      torch.ones(1, device=device, dtype=torch.int64) for _ in range(world_size)
+  ]
+  output_tensors = [
+      torch.ones(1, device=device, dtype=torch.float32)
+      for _ in range(world_size)
+  ]
+  with et.assert_raises_message(
+      RuntimeError,
+      tpu="""distributed.all_to_all(): expected all output tensors to have the same dtype, got float32 vs int64""",
+  ):
+    pg.alltoall(output_tensors, input_tensors, dist.AllToAllOptions())
+
+  output_tensors = [
+      torch.ones(1, device=device, dtype=torch.int64) for _ in range(world_size)
+  ]
+  output_tensors[0] = torch.ones((1, 2), device=device, dtype=torch.int64)
+  with et.assert_raises_message(
+      RuntimeError,
+      tpu="""distributed.all_to_all(): expected all output tensors to have the same number of dimensions, got 2 vs 1""",
+  ):
+    torch.distributed.all_to_all(output_tensors, input_tensors)
 
 
 def _make_ragged_all_to_all_metadata(
@@ -1287,7 +1463,7 @@ def run_all_to_all_collective_errors() -> None:
 
 
 # Constants and helpers for ProcessGroupTpuErrorsTest.
-_PG_WORLD_SIZE = 8
+_PG_WORLD_SIZE: Final[int] = distributed_utils.get_tpu_device_count()
 
 # In the missing-rank test, this rank never creates the process group.
 _ABSENT_RANK = _PG_WORLD_SIZE - 1
@@ -1305,10 +1481,13 @@ _LONG_TIMEOUT = datetime.timedelta(seconds=180)
 _API_PREFIX = r"(?:create_process_group\(\): )?"
 
 # Error that the collector (rank 0) reports when `_ABSENT_RANK` never joins.
-_COLLECTOR_ERROR = (
-    r"collector \(node holding world_topo:0\): failed after \d+ms with 7/8"
-    r" peer keys filled from 7 arrived nodes; missing keys \[world_topo:7\]:"
-    r" world_store wait nlag:world_topo:0:8:node:7: wait timeout after \d+ms,"
+_COLLECTOR_ERROR: Final[str] = (
+    r"collector \(node holding world_topo:0\): failed after \d+ms with"
+    rf" {_PG_WORLD_SIZE - 1}/{_PG_WORLD_SIZE} peer keys filled from"
+    rf" {_PG_WORLD_SIZE - 1} arrived nodes; missing keys"
+    rf" \[world_topo:{_ABSENT_RANK}\]: world_store wait"
+    rf" nlag:world_topo:0:{_PG_WORLD_SIZE}:node:{_ABSENT_RANK}: store call"
+    r" failed \(timeout\) -- PyTorch failed with: wait timeout after \d+ms,"
     r" keys: \S+"
 )
 
@@ -1326,7 +1505,7 @@ def _barrier(store: dist.Store, name: str) -> None:
 
 
 def run_missing_rank_and_local_rank_out_of_range() -> None:
-  """Tests missing-rank store timeouts on ranks 0..6 and out-of-range LOCAL_RANK on `_ABSENT_RANK`."""
+  """Tests missing-rank store timeouts and out-of-range LOCAL_RANK."""
   rank = int(os.environ["RANK"])
   store = dist.TCPStore(
       os.environ["MASTER_ADDR"],
@@ -1339,18 +1518,19 @@ def run_missing_rank_and_local_rank_out_of_range() -> None:
   _barrier(store, "ready")
 
   if rank == _ABSENT_RANK:
-    # TorchTPU caches LOCAL_RANK (0-7 here) before this function runs, but on a
-    # single host first reads TORCH_TPU_DEVICES_PER_HOST when the process group
-    # is created, so shrink the latter on `_ABSENT_RANK` to put it out of range.
-    # It fails before touching the store, leaving `world_topo:7` missing for the
-    # remaining ranks.
+    # TorchTPU caches LOCAL_RANK before this function runs, but on a single host
+    # first reads TORCH_TPU_DEVICES_PER_HOST when the process group is created,
+    # so shrink the latter on `_ABSENT_RANK` to put it out of range. It fails
+    # before touching the store, leaving `_ABSENT_RANK`'s `world_topo` key
+    # missing for the remaining ranks.
     local_world_size = _PG_WORLD_SIZE // 2
     os.environ["TORCH_TPU_DEVICES_PER_HOST"] = str(local_world_size)
     expected_msg = re.compile(
-        _API_PREFIX
-        + r"expected environment variable LOCAL_RANK to be in \[0, 4\)"
+        _API_PREFIX + r"expected environment variable LOCAL_RANK to be in"
+        rf" \[0, {local_world_size}\)"
         rf" \(TORCH_TPU_DEVICES_PER_HOST\), got {rank} \(local_rank={rank}"
-        r" devices_per_host=4 world_size=8\).*",
+        rf" devices_per_host={local_world_size}"
+        rf" world_size={_PG_WORLD_SIZE}\).*",
         re.DOTALL,
     )
     with et.assert_raises_message(RuntimeError, tpu=expected_msg):
@@ -1371,8 +1551,9 @@ def run_missing_rank_and_local_rank_out_of_range() -> None:
     elif rank == _EARLY_TIMEOUT_RANK:
       timeout = _EARLY_TIMEOUT
       expected_pattern = (
-          r"world_store get nlag:world_topo:0:8:table: wait timeout after"
-          r" \d+ms, keys: \S+"
+          rf"world_store get nlag:world_topo:0:{_PG_WORLD_SIZE}:table: store"
+          r" call failed \(timeout\) -- PyTorch failed with: wait timeout"
+          r" after \d+ms, keys: \S+"
       )
     else:
       timeout = _LONG_TIMEOUT
@@ -1409,7 +1590,6 @@ class CollectiveErrorsTest(
     continuous_test_utils.TpuMultiProcContinuousTest,
     et.TpuOnlyDistributedErrorTestBase,
 ):
-  world_size = distributed_utils.get_tpu_device_count()
 
   def test_collective_validation_errors(self):
     run_collective_validation_errors()
@@ -1440,6 +1620,297 @@ class CollectiveErrorsTest(
   def test_all_to_all_collective_errors(self):
     run_all_to_all_collective_errors()
 
+  @absltest.skipIf(
+      utils.get_torch_version() < (2, 12),
+      "torch.accelerator.Graph requires PyTorch >= 2.12.",
+  )
+  def test_async_work_wait_during_graph_capture(self):
+    stream_a = torch.tpu.Stream()
+    stream_b = torch.tpu.Stream()
+    with torch.tpu.stream(stream_a):
+      t = torch.ones((4,), dtype=torch.float32, device="tpu")
+      work = dist.all_reduce(t, op=dist.ReduceOp.SUM, async_op=True)
+
+    # Synchronizing the capturing stream with a collective issued on another
+    # stream invalidates the capture.
+    for call_name, work_call, expected_msg in (
+        (
+            "wait",
+            work.wait,
+            (
+                "wait(): cannot synchronize a stream with work from another"
+                " stream while capturing a graph on the stream"
+            ),
+        ),
+        (
+            "synchronize",
+            work.synchronize,
+            (
+                "synchronize(): cannot synchronize a stream with work from"
+                " another stream while capturing a graph on the stream"
+            ),
+        ),
+    ):
+      with self.subTest(call=call_name):
+        g = torch.accelerator.Graph()
+        with torch.tpu.stream(stream_b):
+          g.capture_begin()
+          try:
+            with et.assert_raises_message(RuntimeError, tpu=expected_msg):
+              work_call()
+            with et.assert_raises_message(
+                RuntimeError,
+                tpu="""graph capture failed because of an earlier error during capture: cannot synchronize a stream with work from another stream while capturing a graph on the stream""",
+            ):
+              g.capture_end()
+          finally:
+            g.reset()
+
+    # Host-blocking synchronizations (`work.wait(timeout=...)`,
+    # `barrier_work.wait()`, and P2P `isend`/`irecv` `work.wait()`) also
+    # invalidate capture.
+    rank = dist.get_rank()
+    world_size = dist.get_world_size()
+    p2p_send_buf = torch.ones((4,), dtype=torch.float32, device="tpu")
+    p2p_recv_buf = torch.zeros((4,), dtype=torch.float32, device="tpu")
+    if rank % 2 == 0:
+      p2p_work = dist.isend(p2p_send_buf, dst=(rank + 1) % world_size, tag=0)
+    else:
+      p2p_work = dist.irecv(p2p_recv_buf, src=(rank - 1) % world_size, tag=0)
+
+    with torch.tpu.stream(stream_a):
+      barrier_work = dist.barrier(async_op=True)
+      for call_name, blocking_call in (
+          (
+              "wait_timeout",
+              lambda: work.wait(timeout=datetime.timedelta(seconds=1)),
+          ),
+          ("barrier_wait", barrier_work.wait),
+          ("p2p_wait", p2p_work.wait),
+      ):
+        with self.subTest(call=call_name):
+          g_blocking = torch.accelerator.Graph()
+          g_blocking.capture_begin()
+          try:
+            with et.assert_raises_message(
+                RuntimeError,
+                tpu="""wait(): cannot materialize tensors or synchronize streams while capturing a graph""",
+            ):
+              blocking_call()
+            with et.assert_raises_message(
+                RuntimeError,
+                tpu="""graph capture failed because of an earlier error during capture: cannot materialize tensors or synchronize streams while capturing a graph""",
+            ):
+              g_blocking.capture_end()
+          finally:
+            g_blocking.reset()
+
+    p2p_work.wait()
+    stream_a.synchronize()
+
+  @unittest.skipIf(
+      not hasattr(dist, "_supports_window"),
+      "PyTorch distributed window API is not available.",
+  )
+  def test_window_errors(self):
+    rank = dist.get_rank()
+    world_size = dist.get_world_size()
+    peer_rank = (rank + 1) % world_size
+
+    non_contig_tpu = torch.ones((4, 4), dtype=torch.float32, device="tpu").t()
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""tensor_register(): expected window tensor to be contiguous, got non-contiguous tensor with shape [4, 4] and strides [1, 4]""",
+    ):
+      dist._new_window(non_contig_tpu)
+
+    host_pool = torch.zeros(
+        (16,), dtype=torch.float32, device="cpu"
+    ).pin_memory()
+    win_host = dist._new_window(host_pool)
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""put(): expected source TPU tensor to be contiguous for zero-copy DMA, got non-contiguous tensor with shape [4, 4] and strides [1, 4]""",
+    ):
+      win_host.put(
+          non_contig_tpu,
+          dst_rank=rank,
+          target_offset_nelems=0,
+          async_op=False,
+      )
+
+    tpu_src = torch.ones((8,), dtype=torch.float32, device="tpu")
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""put(): expected target offset (64 bytes) + size (32 bytes) to be <= registered window buffer size (64 bytes), got 96 bytes""",
+    ):
+      win_host.put(
+          tpu_src, dst_rank=rank, target_offset_nelems=16, async_op=False
+      )
+
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""put(): expected target offset to be >= 0, got -1""",
+    ):
+      win_host.put(
+          tpu_src, dst_rank=rank, target_offset_nelems=-1, async_op=False
+      )
+
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu=re.compile(
+            r"""put\(\): target byte offset overflowed for offset 4611686018427387904 elements and element size 4 bytes: .*"""
+        ),
+    ):
+      win_host.put(
+          tpu_src,
+          dst_rank=rank,
+          target_offset_nelems=(1 << 62),
+          async_op=False,
+      )
+
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu=re.compile(
+            r"""put\(\): target end byte offset overflowed for offset 9223372036854775804 bytes and size 32 bytes: .*"""
+        ),
+    ):
+      win_host.put(
+          tpu_src,
+          dst_rank=rank,
+          target_offset_nelems=(1 << 61) - 1,
+          async_op=False,
+      )
+
+    tpu_pool = torch.zeros((16,), dtype=torch.float32, device="tpu")
+    win_tpu = dist._new_window(tpu_pool)
+    non_contig_cpu = torch.ones((4, 4), dtype=torch.float32, device="cpu").t()
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""put(): expected source CPU tensor to be contiguous for zero-copy DMA, got non-contiguous tensor with shape [4, 4] and strides [1, 4]""",
+    ):
+      win_tpu.put(
+          non_contig_cpu,
+          dst_rank=rank,
+          target_offset_nelems=0,
+          async_op=False,
+      )
+
+    cpu_src = torch.ones((8,), dtype=torch.float32, device="cpu")
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""put(): expected target offset (64 bytes) + size (32 bytes) to be <= registered window buffer size (64 bytes), got 96 bytes""",
+    ):
+      win_tpu.put(
+          cpu_src, dst_rank=rank, target_offset_nelems=16, async_op=False
+      )
+
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""put(): expected target_offset_nelems to be 0 for remote peer P2P transfers, got 1""",
+    ):
+      win_tpu.put(
+          tpu_src, dst_rank=peer_rank, target_offset_nelems=1, async_op=False
+      )
+
+    win_tpu.tensor_deregister()
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""put(): expected a registered window tensor before calling put(), got unregistered window""",
+    ):
+      win_tpu.put(
+          tpu_src, dst_rank=peer_rank, target_offset_nelems=0, async_op=False
+      )
+
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""signal(): expected a registered window tensor before calling signal(), got unregistered window""",
+    ):
+      win_tpu.signal(peer_rank=peer_rank, async_op=False)
+
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""wait_signal(): expected a registered window tensor before calling wait_signal(), got unregistered window""",
+    ):
+      win_tpu.wait_signal(peer_rank=peer_rank, async_op=False)
+
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""map_remote_tensor(): expected a registered window tensor, got unregistered window""",
+    ):
+      win_tpu.map_remote_tensor(rank)
+
+
+def run_p2p_send_timeout() -> None:
+  """Tests that P2P send work raises when waiting on a timed-out store."""
+  rank = int(os.environ["RANK"])
+  store = dist.TCPStore(
+      os.environ["MASTER_ADDR"],
+      int(os.environ["MASTER_PORT"]),
+      _PG_WORLD_SIZE,
+      is_master=rank == 0,
+      timeout=_LONG_TIMEOUT,
+  )
+  _init_tpu()
+  dist.init_process_group(
+      backend="tpu_dist",
+      store=store,
+      rank=rank,
+      world_size=_PG_WORLD_SIZE,
+      timeout=_LONG_TIMEOUT,
+  )
+  if rank == 0:
+    store.set_timeout(datetime.timedelta(milliseconds=200))
+    t = torch.ones((4,), dtype=torch.float32, device="tpu")
+    work = dist.isend(t, dst=1, tag=0)
+    expected_msg = re.compile(
+        r"failed to get p2p send descriptors from store \(timeout\) --"
+        r" PyTorch failed with: .*",
+        re.DOTALL,
+    )
+    with et.assert_raises_message(RuntimeError, tpu=expected_msg):
+      work.wait()
+    store.set_timeout(_LONG_TIMEOUT)
+  _barrier(store, "p2p_timeout_done")
+  if rank < 3:
+    group_err = re.compile(
+        _API_PREFIX
+        + rf"expected TPU slice size \({ _PG_WORLD_SIZE }\) to be divisible by"
+        r" process group size, got 3.*",
+        re.DOTALL,
+    )
+    with et.assert_raises_message(RuntimeError, tpu=group_err):
+      dist.new_group(ranks=[0, 1, 2])
+  else:
+    dist.new_group(ranks=[0, 1, 2])
+  _barrier(store, "non_divisible_group_done")
+  dist.destroy_process_group()
+
+
+def run_initial_pg_size_mismatch() -> None:
+  """Tests that the first initialized TPU process group must match world size."""
+  rank = int(os.environ["RANK"])
+  store = dist.TCPStore(
+      os.environ["MASTER_ADDR"],
+      int(os.environ["MASTER_PORT"]),
+      _PG_WORLD_SIZE,
+      is_master=rank == 0,
+      timeout=_LONG_TIMEOUT,
+  )
+  _init_tpu()
+  if rank == 0:
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu=f"""create_process_group(): expected the first initialized TPU process group to have size {_PG_WORLD_SIZE} (world size), got 1""",
+    ):
+      dist.init_process_group(
+          backend="tpu_dist",
+          store=dist.HashStore(),
+          rank=0,
+          world_size=1,
+      )
+  _barrier(store, "initial_pg_size_mismatch_done")
+
 
 class ProcessGroupTpuErrorsTest(et.TpuOnlyDistributedErrorTestBase):
 
@@ -1457,6 +1928,18 @@ class ProcessGroupTpuErrorsTest(et.TpuOnlyDistributedErrorTestBase):
     distributed_utils.dist_run(
         nproc_per_node=_PG_WORLD_SIZE,
         fn=run_missing_rank_and_local_rank_out_of_range,
+    )
+
+  def test_initial_pg_size_mismatch(self):
+    distributed_utils.dist_run(
+        nproc_per_node=_PG_WORLD_SIZE,
+        fn=run_initial_pg_size_mismatch,
+    )
+
+  def test_p2p_send_timeout(self):
+    distributed_utils.dist_run(
+        nproc_per_node=_PG_WORLD_SIZE,
+        fn=run_p2p_send_timeout,
     )
 
 

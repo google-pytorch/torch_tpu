@@ -20,7 +20,8 @@ import gc
 import os
 import threading
 import time
-from typing import TypeAlias
+from typing import Any, TypeAlias
+import warnings
 
 from absl.testing import absltest
 from absl.testing import parameterized
@@ -425,11 +426,21 @@ class AcceleratorStreamAndSyncTest(seed_test_utils.RepeatableTest):
     self.assertEqual(torch.accelerator.current_stream(), default_stream)
 
     # Switching away from a stream via set_stream materializes pending lazy ops
-    # on that stream.
+    # on that stream in the background.
     x = torch.ones(4, device="tpu")
     self.assertFalse(sync.is_materializing(x))
     torch.accelerator.set_stream(new_tpu_stream)
-    self.assertTrue(sync.is_materializing(x))
+
+    time_slept = 0.0
+    while time_slept < 30.0 and not sync.is_materializing(x):
+      time.sleep(0.1)
+      time_slept += 0.1
+    self.assertLess(
+        time_slept,
+        30.0,
+        "tensor did not start materializing within 30.0 seconds",
+    )
+
     torch.accelerator.set_stream(default_stream)
 
   def test_synchronize_device_args_and_errors(self):
@@ -629,10 +640,25 @@ class AcceleratorMemoryTest(seed_test_utils.RepeatableTest):
     super().setUp()
     tt_testing.reset_eager_state()
 
+  def _settle_device_memory(self):
+    """Completes pending device work and frees before reading memory stats.
+
+    Buffers dropped earlier (e.g. by previous tests or by `setUp()`) are freed
+    asynchronously once the device work using them completes, so without this,
+    such frees could land between two reads of the memory stats.
+    """
+    gc.collect()
+    torch.accelerator.synchronize()
+
   def test_memory_module_aliases(self):
     self.assertIs(
         torch.accelerator.empty_cache, torch.accelerator.memory.empty_cache
     )
+    if hasattr(torch.accelerator, "empty_host_cache"):
+      self.assertIs(
+          torch.accelerator.empty_host_cache,
+          torch.accelerator.memory.empty_host_cache,
+      )
     self.assertIs(
         torch.accelerator.get_memory_info,
         torch.accelerator.memory.get_memory_info,
@@ -673,6 +699,65 @@ class AcceleratorMemoryTest(seed_test_utils.RepeatableTest):
     self.assertIsNone(torch.accelerator.empty_cache())
     self.assertIsNone(torch.accelerator.memory.empty_cache())
 
+  @absltest.skipIf(
+      not hasattr(torch.accelerator, "empty_host_cache"),
+      "torch.accelerator.empty_host_cache is not available in PyTorch "
+      f"{torch.__version__}.",
+  )
+  def test_empty_host_cache(self):
+    # Initialize the TPU backend so _accelerator_emptyHostCache() reaches
+    # TpuPinnedAllocator::empty_cache() instead of returning early.
+    _ = torch.accelerator.current_device_index()
+
+    class _CppWarningBridge:
+      """Runs a callback inside C++ HANDLE_TH_ERRORS (PyWarningHandler)."""
+
+      def __init__(self, fn):
+        self.fn = fn
+        self.result = None
+
+      @classmethod
+      def __torch_function__(cls, func, types, args=(), kwargs=None):
+        del func, types, kwargs
+        bridge = args[0]
+        bridge.result = bridge.fn()
+        return None
+
+    def call_with_cpp_warning_capture(fn):
+      bridge: Any = _CppWarningBridge(fn)
+      torch.abs(bridge)
+      return bridge.result
+
+    prev_warn_always = torch.is_warn_always_enabled()
+    torch.set_warn_always(True)
+    try:
+      with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        self.assertIsNone(
+            call_with_cpp_warning_capture(torch.accelerator.empty_host_cache)
+        )
+        self.assertIsNone(
+            call_with_cpp_warning_capture(
+                torch.accelerator.memory.empty_host_cache
+            )
+        )
+
+        t = torch.ones(1024, pin_memory=True)
+        del t
+        gc.collect()
+
+        self.assertIsNone(
+            call_with_cpp_warning_capture(torch.accelerator.empty_host_cache)
+        )
+        self.assertIsNone(
+            call_with_cpp_warning_capture(
+                torch.accelerator.memory.empty_host_cache
+            )
+        )
+    finally:
+      torch.set_warn_always(prev_warn_always)
+    self.assertEmpty(caught)
+
   @parameterized.named_parameters(
       ("defer_and_fuse", EagerMode.DEFER_AND_FUSE),
       ("defer_never", EagerMode.DEFER_NEVER),
@@ -711,18 +796,18 @@ class AcceleratorMemoryTest(seed_test_utils.RepeatableTest):
       time.sleep(0.001)
     actual, expected, growth = future.result()
     utils.assert_close(actual, expected)
-    # The cache keeps at most kMaxCachedScalarBuffers (1024, op_dispatcher.cc)
-    # buffers. Without a bound, it would keep all 4000.
-    self.assertLess(growth, 2048)
+    # The cache keeps two generations of at most kMaxCachedScalarBuffers (1024,
+    # op_dispatcher.cc) buffers each. Without a bound, it would keep all 4000.
+    self.assertLessEqual(growth, 2 * 1024 + 8)
 
-  def test_queued_op_keeps_scalar_buffer_after_cache_clear(self):
+  def test_queued_op_keeps_scalar_buffer_after_cache_eviction(self):
     with execution_mode.set_eager_mode(_EagerMode.INTERNAL_DEFER_ALL):
       x = torch.ones(8, device="tpu")
       y = x + 0.25
-      # Pass 2048 distinct scalars, twice kMaxCachedScalarBuffers (1024, in
-      # op_dispatcher.cc), so the cache is cleared at least once. Then only the
-      # queued add for y holds its 0.25 buffer.
-      for i in range(2048):
+      # Pass 3072 distinct scalars, three times kMaxCachedScalarBuffers (1024,
+      # in op_dispatcher.cc), so both generations turn over and 0.25 is
+      # evicted. Then only the queued add for y holds its 0.25 buffer.
+      for i in range(3072):
         _ = x + (2.0 + i / 4096)
       self.assertFalse(sync.is_materializing(y))
       # 0.25 now misses the cache, so the graph gets a second 0.25 buffer.
@@ -730,6 +815,39 @@ class AcceleratorMemoryTest(seed_test_utils.RepeatableTest):
       torch.accelerator.synchronize()
     utils.assert_close(y.cpu(), torch.full((8,), 1.25))
     utils.assert_close(z.cpu(), torch.full((8,), 1.5))
+
+  @parameterized.named_parameters(
+      ("defer_and_fuse", EagerMode.DEFER_AND_FUSE),
+      ("defer_never", EagerMode.DEFER_NEVER),
+  )
+  def test_scalar_cycle_longer_than_one_generation_stays_cached(self, mode):
+    # 1500 distinct scalars do not fit in one generation of the cache
+    # (kMaxCachedScalarBuffers = 1024, op_dispatcher.cc) but fit in two. A
+    # single map that is cleared when full would miss on at least 476 of them
+    # on every pass. Two warm-up passes make every value fresh whatever the
+    # cache held before; the third pass then creates no scalar buffers.
+    scalars = [7.0 + i / 8192 for i in range(1500)]
+    with execution_mode.set_eager_mode(mode):
+      t = torch.zeros(8, device="tpu")
+      t_cpu = torch.zeros(8)
+      for _ in range(2):
+        for scalar in scalars:
+          t = t + scalar
+          t_cpu = t_cpu + scalar
+      torch.accelerator.synchronize()
+      gc.collect()
+      before = torch.accelerator.memory_stats()["allocation.all.current"]
+      for scalar in scalars:
+        t = t + scalar
+        t_cpu = t_cpu + scalar
+      torch.accelerator.synchronize()
+      gc.collect()
+      growth = (
+          torch.accelerator.memory_stats()["allocation.all.current"] - before
+      )
+    utils.assert_close(t.cpu(), t_cpu)
+    # Only the result tensor is new; every scalar buffer was a cache hit.
+    self.assertLessEqual(growth, 8)
 
   @parameterized.named_parameters(
       ("top_level", torch.accelerator.get_memory_info),
@@ -859,6 +977,7 @@ class AcceleratorMemoryTest(seed_test_utils.RepeatableTest):
   ):
     """Tests that resetting memory stats works correctly."""
     # 1. Reset stats to establish a clean baseline where peak == current
+    self._settle_device_memory()
     reset_peak_fn()
 
     allocated_before = memory_allocated_fn()
@@ -878,7 +997,7 @@ class AcceleratorMemoryTest(seed_test_utils.RepeatableTest):
     self.assertGreaterEqual(max_allocated_after, allocated_after)
     # 4. Free the allocated tensor
     del t
-    gc.collect()
+    self._settle_device_memory()
     allocated_after_free = memory_allocated_fn()
     self.assertLess(allocated_after_free, allocated_after)
 
@@ -911,20 +1030,32 @@ class AcceleratorMemoryTest(seed_test_utils.RepeatableTest):
       self, reset_peak_fn, memory_allocated_fn, max_memory_allocated_fn
   ):
     """Tests that memory allocation works with the device."""
+    # Allocate a known amount of memory (4MB).
+    size_in_bytes = 4 * 1024 * 1024
+    num_elements = size_in_bytes // 4
+
+    def allocate():
+      t = torch.randn(
+          num_elements, device=torch.accelerator.current_accelerator()
+      )
+      t = t + 1
+      _ = t.cpu()
+      return t
+
+    # Warm up so that the scalars these ops use are already in the device
+    # scalar cache. Otherwise, caching them could evict other cached scalars
+    # and free their buffers between the measurements below.
+    allocate()
+    self._settle_device_memory()
+
     reset_peak_fn()
     allocated_before = memory_allocated_fn()
     max_allocated_before = max_memory_allocated_fn()
     self.assertGreaterEqual(allocated_before, 0)
     self.assertEqual(max_allocated_before, allocated_before)
 
-    # Allocate a known amount of memory (4MB).
-    size_in_bytes = 4 * 1024 * 1024
-    num_elements = size_in_bytes // 4
-    t = torch.randn(
-        num_elements, device=torch.accelerator.current_accelerator()
-    )
-    t = t + 1
-    _ = t.cpu()
+    t = allocate()
+    self._settle_device_memory()
 
     allocated_after = memory_allocated_fn()
     max_allocated_after = max_memory_allocated_fn()
@@ -942,6 +1073,8 @@ class AcceleratorMemoryTest(seed_test_utils.RepeatableTest):
         self.assertEqual(
             max_memory_allocated_fn(device_arg), max_allocated_after
         )
+    # Keep the tensor alive through the memory reads above.
+    del t
 
     with self.assertRaises(  # ASSERT_RAISES_OK=Positional-only API check
         TypeError

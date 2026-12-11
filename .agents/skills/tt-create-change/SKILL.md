@@ -2,7 +2,8 @@
 name: tt-create-change
 description: >-
   Prepares and describes a TorchTPU change as a GitHub pull request (PR).
-  Use when committing a TorchTPU change, recording moved or renamed files, opening or updating a pull request, writing or revising its description, or addressing reviewer comments on a pull request (keeping the change scoped to the comments).
+  MUST be read before committing, pushing, or opening a pull request for any TorchTPU change, including config-only and docs-only changes.
+  Also use when recording moved or renamed files, opening or updating a pull request, writing or revising its description, or addressing reviewer comments on a pull request (keeping the change scoped to the comments).
   Don't use for general git usage.
 ---
 
@@ -50,8 +51,14 @@ Follow these guidelines:
         implementation works, as this is redundant with the code itself.
     *   Keep the description concise, professional, and objective, per "Concise
         Writing for Humans" in `AGENTS.md`.
-*   **References**: link related GitHub issues (e.g. `Fixes #123`). Do not
-    reference links that external readers cannot open.
+*   **References**: when a pull request is associated with a GitHub issue, use
+    the full clickable issue URL (e.g.
+    `https://github.com/google-pytorch/torch_tpu/issues/<number>`) rather than a
+    bare `#<number>`, and use a GitHub-recognized linking verb:
+    `Fixes https://github.com/google-pytorch/torch_tpu/issues/<number>` (or
+    `Closes https://...`) on the final pull request that resolves the issue, and
+    `Part of https://...` on intermediate pull requests. Do not reference links
+    that external readers cannot open.
 *   **Commit messages**: give every commit a real message. CI rejects commits
     whose message contains `[NO DESCRIPTION SET]`.
 *   **Agent Attribution**: if an AI assistant made meaningful contributions, you
@@ -83,7 +90,9 @@ When amending the description of a pull request that already exists:
 2.  **After pushing**: build and test what you changed, e.g.
     `bazel test --config=ci_cpu //tests:<target>` (see `.bazelrc` for the CI
     configs), and check the GitHub Actions results on the pull request. Push
-    fixes as new commits, running `nox -s format` again first.
+    fixes as new commits, running `nox -s format` again first. For a new pull
+    request, shrink it with
+    [`tt-simplify-change`](../tt-simplify-change/SKILL.md) once its tests pass.
 3.  **Rebasing**: after rebasing onto `main`, run `nox -s format` again, since
     files changed by the rebase may need formatting too, then push with
     `git push --force-with-lease`.
@@ -135,7 +144,9 @@ Before requesting review, run the following self-validation steps:
     requesting review? If the pull request exceeds roughly 300 non-generated
     non-test lines or adds multiple new files, cut speculative, low-value,
     duplicated, or dead code, reuse existing code, and consider splitting any
-    remaining large change into a series of smaller pull requests.
+    remaining large change into a series of smaller pull requests. For a new
+    pull request, did you run
+    [`tt-simplify-change`](../tt-simplify-change/SKILL.md)?
 -   [ ] **Format Code**: Did you run `nox -s format` before every push,
     including after a rebase, and does `nox -s lint` pass?
 -   [ ] **Moved Files**: Is every relocated file recorded as a rename (check

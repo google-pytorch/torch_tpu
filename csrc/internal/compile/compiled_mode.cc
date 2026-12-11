@@ -46,6 +46,7 @@
 #include "c10/core/TensorImpl.h"
 #include "csrc/common/compilation.h"
 #include "csrc/common/compilation_spec.h"
+#include "csrc/common/device_type.h"
 #include "csrc/common/dimension_types.h"
 #include "csrc/common/dtype.h"
 #include "csrc/common/error_utils.h"
@@ -268,7 +269,8 @@ absl::StatusOr<at::Tensor> MakePlaceholder(absl::Span<const int64_t> sizes,
   Dimensions physical_sizes = CopyIntVector(sizes);
   if (dtype == at::kFloat4_e2m1fn_x2) {
     TT_RET_CHECK(!physical_sizes.empty(), error::kInvalidArgument)
-        << "tensors of float4_e2m1fn_x2 dtype must be at least 1D";
+        << "expected tensors of float4_e2m1fn_x2 dtype to have at least 1 "
+           "dimension, got 0";
     physical_sizes.back() *= 2;
   }
   TT_ASSIGN_OR_RETURN(
@@ -330,8 +332,8 @@ absl::StatusOr<mlir::OwningOpRef<mlir::ModuleOp>> ExtractMlirFromGraph(
   for (const at::Tensor& tensor : result_tensors) {
     TT_ASSIGN_OR_RETURN(DeviceBufferRef buffer_ref, GetBuffer(tensor),
                         _.SetPrepend()
-                            << "failed to get buffer from result tensor: "
-                            << ToString(tensor));
+                            << "failed to get buffer from result tensor ("
+                            << ToString(tensor) << "): ");
     TT_RET_CHECK(!buffer_ref.is_materializing(), error::kInternal)
         << "result tensor is already materializing: " << ToString(tensor);
     ABSL_VLOG(3) << "[ExtractMlirFromGraph] result_tensor: "
@@ -359,8 +361,7 @@ absl::StatusOr<AsyncCompileResult> TraverseAndCompile(
     const TraverseAndCompileOptions& options) {
   tsl::profiler::TraceMe trace_await("TraverseAndCompile");
 
-  ABSL_CHECK(  // CRASH_OK=implies a bug in compile backend if this happens
-      !result_tensors.empty())
+  TT_RET_CHECK(!result_tensors.empty(), error::kInvalidArgument)
       << "no result tensors provided";
 
   std::vector<DeviceBufferRef> argument_refs;
@@ -374,8 +375,7 @@ absl::StatusOr<AsyncCompileResult> TraverseAndCompile(
                         _.SetPrepend()
                             << "failed to get buffer from argument tensor ("
                             << ToString(tensor) << "): ");
-    ABSL_CHECK(  // CRASH_OK=implies a bug in compile backend if this happens
-        !buffer_ref.is_deferred())
+    TT_RET_CHECK(!buffer_ref.is_deferred(), error::kInternal)
         << "argument tensor has deferred ops: " << ToString(tensor);
 
     // Using a vector scan instead of a hashset for deduplication
@@ -395,21 +395,17 @@ absl::StatusOr<AsyncCompileResult> TraverseAndCompile(
   std::vector<DeviceBufferRef> result_refs;
   result_refs.reserve(result_tensors.size());
   for (const at::Tensor& tensor : result_tensors) {
-    TT_ASSIGN_OR_CRASH(  // CRASH_OK=implies a bug in compile backend if this
-                         // happens
-        auto buffer_ref, GetBuffer(tensor),
-        _ << "failed to get device buffer from result tensor: "
-          << ToString(tensor));
-    ABSL_CHECK(  // CRASH_OK=implies a bug in compile backend if this happens
-        !buffer_ref.is_materializing())
+    TT_ASSIGN_OR_RETURN(DeviceBufferRef buffer_ref, GetBuffer(tensor),
+                        _.SetPrepend()
+                            << "failed to get buffer from result tensor ("
+                            << ToString(tensor) << "): ");
+    TT_RET_CHECK(!buffer_ref.is_materializing(), error::kInternal)
         << "result tensor is already materializing: " << ToString(tensor);
     result_refs.push_back(std::move(buffer_ref));
   }
 
-  TT_ASSIGN_OR_CRASH(  // CRASH_OK=implies a bug in compile backend if this
-                       // happens
-      auto traversal, Traversal::Create(std::move(result_refs)),
-      _ << "failed to create traversal");
+  TT_ASSIGN_OR_RETURN(auto traversal, Traversal::Create(std::move(result_refs)),
+                      _.SetPrepend() << "failed to traverse graph: ");
   traversal->SortByCreationOrder();
 
   TT_RETURN_IF_ERROR(
@@ -487,8 +483,7 @@ absl::StatusOr<AsyncCompileResult> TraverseAndCompile(
   if (options.build_mlir_module) {
     ABSL_VLOG(1) << "Building MLIR module as requested.";
 
-    TT_ASSIGN_OR_CRASH(  // CRASH_OK=implies a bug in compile backend if this
-                         // happens
+    TT_ASSIGN_OR_RETURN(
         auto contexted_module,
         ContextedModule::Make(
             [&]  // REF_CAPTURE_OK=called synchronously
@@ -496,9 +491,10 @@ absl::StatusOr<AsyncCompileResult> TraverseAndCompile(
                 -> absl::StatusOr<mlir::OwningOpRef<mlir::ModuleOp>> {
               return traversal->BuildMlirModule(
                   mlir_context, options.use_stablehlo_bounds,
-                  unique_donated_inputs, options.module_name);
+                  unique_donated_inputs, options.module_name,
+                  base_argument_layouts);
             }),
-        _ << "failed to build MLIR module");
+        _.SetPrepend() << "failed to build MLIR module: ");
     // BuildMlirModule() already resolved (and cached) the device assignment.
     TT_ASSIGN_OR_RETURN(DeviceAssignment device_assignment,
                         traversal->ResolveDeviceAssignment());
@@ -708,7 +704,8 @@ std::vector<at::Tensor> ExecuteCompiledModel(
 
 absl::StatusOr<at::Tensor> MakeConstantTensor(const at::Tensor& cpu_tensor) {
   TT_RET_CHECK(cpu_tensor.is_cpu(), error::kInvalidArgument)
-      << "the input to MakeConstantTensor must be a CPU tensor";
+      << "expected CPU tensor, got "
+      << GetDeviceTypeName(cpu_tensor.device().type());
   // Ensure that the input tensor is contiguous with zero offset. This requires
   // a copy if the tensor has an offset or is not contiguous.
   at::Tensor contiguous_cpu_bytes_tensor = cpu_tensor;
@@ -753,14 +750,20 @@ absl::StatusOr<at::Tensor> MakeConstantTensor(const at::Tensor& cpu_tensor) {
 absl::Status AssignConstantTensor(const at::Tensor& cpu_src_tensor,
                                   const at::Tensor& tpu_dst_tensor) {
   TT_RET_CHECK(cpu_src_tensor.is_cpu(), error::kInvalidArgument)
-      << "cpu_src_tensor must be a CPU tensor";
+      << "expected cpu_src_tensor to be on CPU, got "
+      << GetDeviceTypeName(cpu_src_tensor.device().type());
   TT_RET_CHECK(cpu_src_tensor.sizes() == tpu_dst_tensor.sizes(),
                error::kInvalidArgument)
-      << "cpu_src_tensor and tpu_dst_tensor must have the same shape";
+      << "expected cpu_src_tensor and tpu_dst_tensor to have the same shape, "
+         "got "
+      << ToString(cpu_src_tensor.sizes()) << " vs "
+      << ToString(tpu_dst_tensor.sizes());
   TT_RET_CHECK(cpu_src_tensor.scalar_type() == tpu_dst_tensor.scalar_type(),
                error::kInvalidArgument)
-      << "cpu_src_tensor and tpu_dst_tensor must have the same scalar "
-         "type";
+      << "expected cpu_src_tensor and tpu_dst_tensor to have the same dtype, "
+         "got "
+      << ToString(cpu_src_tensor.scalar_type()) << " vs "
+      << ToString(tpu_dst_tensor.scalar_type());
 
   // Make a temporary constant tensor on the CPU.
   TT_ASSIGN_OR_RETURN(at::Tensor constant_tensor,

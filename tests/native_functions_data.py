@@ -38,8 +38,6 @@ UNREGISTERED_OPS = frozenset([
     '_compute_linear_combination.out',
     '_conv_depthwise2d',
     '_conv_depthwise2d.out',
-    '_convert_indices_from_coo_to_csr.out',
-    '_convert_indices_from_csr_to_coo.out',
     '_convert_weight_to_int4pack',
     '_convert_weight_to_int4pack_for_cpu',
     '_cslt_compress',
@@ -52,8 +50,6 @@ UNREGISTERED_OPS = frozenset([
     '_dyn_quant_pack_4bit_weight',
     '_efficient_attention_backward',
     '_efficient_attention_forward',
-    '_embedding_bag_dense_backward',
-    '_embedding_bag_per_sample_weights_backward',
     '_empty_affine_quantized',
     '_empty_per_channel_affine_quantized',
     '_fake_quantize_learnable_per_channel_affine',
@@ -72,7 +68,6 @@ UNREGISTERED_OPS = frozenset([
     '_histogramdd_from_bin_tensors',
     '_indices',
     '_linalg_det.result',
-    '_linalg_eigh.eigenvalues',
     '_linalg_eigvals',
     '_linalg_slogdet.sign',
     '_lstm_mps',
@@ -105,6 +100,7 @@ UNREGISTERED_OPS = frozenset([
     '_philox_key_fold_in.Tensor',
     '_philox_key_split',
     '_philox_normal_',
+    '_philox_normal_.Tensor',
     '_philox_randint_',
     '_philox_uniform_',
     '_philox_uniform_.Tensor',
@@ -164,6 +160,7 @@ UNREGISTERED_OPS = frozenset([
     '_unique',
     '_upsample_bicubic2d_aa_backward.grad_input',
     '_upsample_bilinear2d_aa_backward.grad_input',
+    '_upsample_inter_area2d.out',
     '_upsample_lanczos2d_aa.out',
     '_upsample_lanczos2d_aa_backward.grad_input',
     '_use_miopen_ctc_loss',
@@ -208,12 +205,9 @@ UNREGISTERED_OPS = frozenset([
     'fractional_max_pool3d_backward.grad_input',
     'frexp.Tensor_out',
     'from_file',
-    'gcd.out',
     'geometric_',
     'glu_backward_jvp',
     'glu_jvp',
-    'hardshrink.out',
-    'hardshrink_backward.grad_input',
     'hash_tensor.out',
     'heaviside.out',
     'histogram.bin_ct',
@@ -229,7 +223,6 @@ UNREGISTERED_OPS = frozenset([
     'i0.out',
     'igamma.out',
     'igammac.out',
-    'index_select.out',
     'int_repr',
     'is_set_to',
     'kthvalue.values',
@@ -247,14 +240,9 @@ UNREGISTERED_OPS = frozenset([
     'log_normal_',
     'logaddexp.out',
     'logaddexp2.out',
-    'logspace.out',
     'lstm_mps_backward',
     'matmul_backward',  # No need to register as matmul is an optional op
     'max_pool2d_backward',
-    'max_unpool2d',
-    'max_unpool2d.out',
-    'max_unpool3d',
-    'max_unpool3d.out',
     'median',
     'median.dim_values',
     'miopen_batch_norm',
@@ -336,8 +324,6 @@ UNREGISTERED_OPS = frozenset([
     'slow_conv_transpose3d.out',
     'smooth_l1_loss.out',
     'smooth_l1_loss_backward.grad_input',
-    'softshrink.out',
-    'softshrink_backward.grad_input',
     'sparse_mask',
     'sparse_resize_',
     'sparse_resize_and_clear_',
@@ -399,6 +385,9 @@ registration has filtered them out.
 """
 REGISTRATION_OVERRIDES = frozenset([
     # go/keep-sorted start
+    # _chunk_cat.out is used by PyTorch's FSDP2 wrapper. The default
+    # decomposition performs 2-d reshapes that are slow to compile on TPU.
+    '_chunk_cat.out',
     # _fused_rms_norm and _scaled_dot_product_fused_attention_overrideable are
     # registered for fused forward/backward lowerings.
     '_fused_rms_norm',
@@ -406,6 +395,10 @@ REGISTRATION_OVERRIDES = frozenset([
     # This is a PrivateUse1 specific op that communicates shallow-copyability.
     # If it is missing, parameter tieing falls back to untied copies.
     '_has_compatible_shallow_copy_type',
+    # _linalg_svd is registered directly on TPU so functional calls allocate
+    # C-contiguous outputs instead of going through TORCH_META_FUNC(_linalg_svd)
+    # which pre-allocates Fortran-strided complex128 outputs.
+    '_linalg_svd',
     '_masked_softmax.out',
     '_masked_softmax_backward.out',
     '_scaled_dot_product_cudnn_attention',

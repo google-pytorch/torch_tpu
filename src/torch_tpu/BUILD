@@ -75,7 +75,6 @@ torch_tpu_py_library(
         "//src/torch_tpu/_internal/compile:tpu_backend",
         "//src/torch_tpu/_internal/device:_device_module",
         "//src/torch_tpu/_internal/distributed:from_local",
-        "//src/torch_tpu/_internal/distributed:torchcomm_tpu",
         "//src/torch_tpu/_internal/distributed:tpu_distributed",
         "//src/torch_tpu/_internal/pooling:patch",
         "//src/torch_tpu/_internal/precision:precision_impl",
@@ -113,7 +112,6 @@ py_library_providing_imports_info(
     # used by the user. This tag prevents build_cleaner from removing the dependency.
     tags = ["keep_dep"],
     visibility = [
-        "@pypi//helion:__subpackages__",
         "@pypi//tokamax:__subpackages__",
         "//:__subpackages__",
         # copybara:uncomment "@pypi//torch_tpu_embedding:__subpackages__",

@@ -387,12 +387,7 @@ absl::Status ValidateAddAlphaInputs(at::ScalarType promoted_scalar_type,
 
   TT_RETURN_IF_ERROR(ValidateAlphaTypeSupported(alpha));
 
-  TT_ASSIGN_OR_RETURN(const bool can_cast_alpha,
-                      CanCastScalarWithoutOverflow(alpha, opmath_type));
-  TT_RET_CHECK(can_cast_alpha, error::kInvalidArgument)
-      << "value cannot be converted to type " << ToString(opmath_type)
-      << " without overflow";
-  return absl::OkStatus();
+  return ValidateScalarCanCast(alpha, opmath_type);
 }
 
 absl::StatusOr<mlir::MlirOp> BuildAlphaMulShlo(mlir::MlirOp other_op,
@@ -534,7 +529,7 @@ absl::StatusOr<DivOpOptions> GetDivOpBuilder(
     return GetDivOpOptionsFloorMode();
   }
   return TT_ERROR(error::kInvalidArgument)
-         << "Unsupported mode for div: " << mode.value();
+         << "unsupported mode for div: '" << mode.value() << "'";
 }
 
 absl::Status ValidateFloorDivideInputs(const at::Tensor& self,
@@ -777,6 +772,19 @@ absl::Status BitwiseShiftScalarHelper(const at::Tensor& self,
                      {.op_param_cache_keys = OpParamCacheKeys::Empty()});
 }
 
+// Returns an empty tensor of type `dtype` to hold the result of a binary op on
+// `self` and `other`. It is allocated on the device of the TPU operand, since
+// the other operand may be a 0-D CPU tensor (see `MoveCpuScalarsToTpu`).
+absl::StatusOr<at::Tensor> MakeEmptyBinaryOpOut(const at::Tensor& self,
+                                                const at::Tensor& other,
+                                                const at::ScalarType dtype) {
+  TT_ASSIGN_OR_RETURN(const Dimensions output_dims,
+                      InferSize(self.sizes(), other.sizes()));
+  return MakeEmptyTensor(
+      output_dims, dtype,
+      IsPrivateUse1Device(self) ? self.device() : other.device());
+}
+
 absl::Status SubHelperOut(const at::Tensor& a, const at::Tensor& b,
                           MaybePromotedScalar promoted_alpha,
                           at::ScalarType promoted_scalar_type, at::Tensor& out,
@@ -911,7 +919,9 @@ absl::StatusOr<LdexpFloatFormat> GetLdexpFloatFormat(
                             .mantissa_bits = 10,
                             .int_elem_type = mlir::ElementType::I16};
   }
-  return TT_ERROR(error::kInvalidArgument)
+  return TT_ERROR(  // ERROR_COV_INFEASIBLE=BinaryOp only dispatches F16, BF16,
+                    // F32, F64, C64, and C128 to BuildLdexpShlo.
+             error::kInvalidArgument)
          << "unsupported element type for ldexp: " << ToString(float_elem_type);
 }
 
@@ -1426,9 +1436,6 @@ at::Tensor& AtenEqScalarOut(const at::Tensor& self, const at::Scalar& other,
                             at::Tensor& out) {
   PromotedScalar promoted_other = PromoteScalar(other);
   TT_KERNEL(OpName::kEqScalarOut, _, (self, promoted_other, out), {
-    TT_CHECK_THROW(self.scalar_type() != at::kFloat4_e2m1fn_x2,
-                   error::kInvalidArgument)
-        << "scalar comparison is not supported for float4_e2m1fn_x2";
     TT_THROW_IF_ERROR(AtenComparisonScalarOutHelper(
         self, promoted_other, out, stablehlo::ComparisonDirection::EQ));
     return out;
@@ -1617,14 +1624,26 @@ at::Tensor& AtenLdexpOut(const at::Tensor& self, const at::Tensor& other,
 at::Tensor AtenLdexpTensor(const at::Tensor& self, const at::Tensor& other) {
   TT_KERNEL(OpName::kLdexpTensor, _, (self, other), {
     TT_THROW_IF_ERROR(ValidateLdexpInputs(self, other));
+    const at::ScalarType promoted_scalar_type = at::result_type(self, other);
+    const at::ScalarType expected_result_type =
+        c10::isIntegralType(promoted_scalar_type, /*includeBool=*/true)
+            ? c10::get_default_dtype_as_scalartype()
+            : promoted_scalar_type;
+    TT_ASSIGN_OR_THROW(const auto expected_element_type,
+                       ConvertTo<mlir::ElementType>(expected_result_type));
     const LdexpExponentKind exponent_kind = GetLdexpExponentKind(other);
     TT_ASSIGN_OR_THROW(OpParamCacheKeys param_keys,
                        MakeLdexpParamKeys(exponent_kind));
+    // Override op name to OpName::kLdexpOut so ldexp shares the compiled
+    // program cache with ldexp.out, avoiding duplicate compilations. Setting
+    // result_dtype also aligns the cache key for all-integral inputs.
     TT_ASSIGN_OR_THROW(
         at::Tensor out,
         BinaryOp(self, other, MakeLdexpShloBuilder(exponent_kind),
-                 {.force_float_inputs = true,
-                  .op_param_cache_keys = std::move(param_keys)}));
+                 {.op_name = OpName::kLdexpOut,
+                  .force_float_inputs = true,
+                  .op_param_cache_keys = std::move(param_keys),
+                  .result_dtype = expected_element_type}));
     return out;
   });
 }
@@ -1642,9 +1661,13 @@ at::Tensor& AtenLdexp_(at::Tensor& self, const at::Tensor& other) {
     const LdexpExponentKind exponent_kind = GetLdexpExponentKind(other);
     TT_ASSIGN_OR_THROW(OpParamCacheKeys param_keys,
                        MakeLdexpParamKeys(exponent_kind));
+    // Override op name to OpName::kLdexpOut so ldexp_ shares the compiled
+    // program cache with ldexp.out(..., out=self) when BinaryOpOut auto-donates
+    // `self`, and with ldexp/ldexp.out when donation does not apply.
     TT_THROW_IF_ERROR(BinaryOpOut(self, other, self,
                                   MakeLdexpShloBuilder(exponent_kind),
-                                  {.force_float_inputs = true,
+                                  {.op_name = OpName::kLdexpOut,
+                                   .force_float_inputs = true,
                                    .op_param_cache_keys = std::move(param_keys),
                                    .result_dtype = expected_element_type}));
     return self;
@@ -1689,10 +1712,11 @@ at::Tensor AtenLshiftScalar(const at::Tensor& self, const at::Scalar& other) {
 
 at::Tensor AtenLshiftTensor(const at::Tensor& self, const at::Tensor& other) {
   TT_KERNEL(OpName::kLshiftTensor, _, (self, other), {
-    at::ScalarType promoted_scalar_type = at::result_type(self, other);
+    // Validate the dtypes before allocating `out`, which checks the shapes.
+    TT_THROW_IF_ERROR(ValidateBitwiseShiftInputs(self, other));
     TT_ASSIGN_OR_THROW(
         at::Tensor out,
-        MakeEmptyTensor(self.sizes(), promoted_scalar_type, self.device()));
+        MakeEmptyBinaryOpOut(self, other, at::result_type(self, other)));
     TT_THROW_IF_ERROR(BitwiseLeftShiftTensor(self, other, out));
     return out;
   });
@@ -1756,9 +1780,6 @@ at::Tensor& AtenNeScalarOut(const at::Tensor& self, const at::Scalar& other,
                             at::Tensor& out) {
   PromotedScalar promoted_other = PromoteScalar(other);
   TT_KERNEL(OpName::kNeScalarOut, _, (self, promoted_other, out), {
-    TT_CHECK_THROW(self.scalar_type() != at::kFloat4_e2m1fn_x2,
-                   error::kInvalidArgument)
-        << "scalar comparison is not supported for float4_e2m1fn_x2";
     TT_THROW_IF_ERROR(AtenComparisonScalarOutHelper(
         self, promoted_other, out, stablehlo::ComparisonDirection::NE));
     return out;
@@ -1862,6 +1883,9 @@ at::Tensor& AtenPowTensorScalarOut(const at::Tensor& self,
           return out;
         }
 
+        // TODO(b/594728017): Specialize exponent == ±0.5 to Sqrt/Rsqrt once
+        // XLA:TPU float64 rsqrt(-0.0) and sqrt(-0.0) match IEEE sign/inf
+        // semantics.
         TT_THROW_IF_ERROR(ValidatePowInputs(self, exponent));
         const at::ScalarType result_type = at::result_type(self, exponent);
         TT_ASSIGN_OR_THROW(const at::Tensor exponent_tensor,
@@ -1933,10 +1957,11 @@ at::Tensor AtenRshiftScalar(const at::Tensor& self, const at::Scalar& other) {
 
 at::Tensor AtenRshiftTensor(const at::Tensor& self, const at::Tensor& other) {
   TT_KERNEL(OpName::kRshiftTensor, _, (self, other), {
-    at::ScalarType promoted_scalar_type = at::result_type(self, other);
+    // Validate the dtypes before allocating `out`, which checks the shapes.
+    TT_THROW_IF_ERROR(ValidateBitwiseShiftInputs(self, other));
     TT_ASSIGN_OR_THROW(
         at::Tensor out,
-        MakeEmptyTensor(self.sizes(), promoted_scalar_type, self.device()));
+        MakeEmptyBinaryOpOut(self, other, at::result_type(self, other)));
     TT_THROW_IF_ERROR(BitwiseRightShiftTensor(self, other, out));
     return out;
   });
@@ -1950,11 +1975,8 @@ at::Tensor AtenRsubTensor(const at::Tensor& self, const at::Tensor& other,
     TT_THROW_IF_ERROR(ValidateSubInputs(other, self));
 
     const at::ScalarType promoted_scalar_type = at::result_type(other, self);
-    TT_ASSIGN_OR_THROW(const Dimensions output_dims,
-                       InferSize(other.sizes(), self.sizes()));
-    TT_ASSIGN_OR_THROW(
-        at::Tensor out,
-        MakeEmptyTensor(output_dims, promoted_scalar_type, self.device()));
+    TT_ASSIGN_OR_THROW(at::Tensor out,
+                       MakeEmptyBinaryOpOut(other, self, promoted_scalar_type));
 
     TT_THROW_IF_ERROR(SubHelperOut(other, self, std::move(promoted_alpha),
                                    promoted_scalar_type, out, param_keys));

@@ -113,9 +113,7 @@ absl::StatusOr<mlir::MlirOp> BuildZeroNormShlo(
   }
   TT_ASSIGN_OR_RETURN(input_op, CastIfNeeded(input_op, compute_dtype));
 
-  mlir::MlirOp zero = MakeScalarConstant(builder, 0.0, compute_dtype);
-  mlir::MlirOp zero_bcast =
-      mlir::stablehlo::BroadcastInDim(GetTensorTypeOrDie(input_op), zero, {});
+  mlir::MlirOp zero_bcast = MakeConstantLike(input_op, 0.0);
   mlir::MlirOp ne_op = mlir::stablehlo::Compare(
       input_op, zero_bcast, mlir::stablehlo::ComparisonDirection::NE);
   TT_ASSIGN_OR_RETURN(mlir::MlirOp ne_cast, CastIfNeeded(ne_op, compute_dtype));
@@ -150,9 +148,8 @@ absl::Status PNormOut(const at::Tensor& self, PromotedScalar& promoted_ord,
   TT_ASSIGN_OR_RETURN(const mlir::ElementType element_type,
                       ConvertTo<mlir::ElementType>(out_dtype));
 
-  TT_ASSIGN_OR_RETURN(
-      const at::Tensor ord_tensor,
-      promoted_ord.GetTensor(c10::toRealValueType(self.scalar_type())));
+  TT_ASSIGN_OR_RETURN(const at::Tensor ord_tensor,
+                      promoted_ord.GetTensor(InferComputationDtype(out_dtype)));
 
   if (ord == 0.0) {
     const auto op_builder =

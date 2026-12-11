@@ -20,7 +20,6 @@
 #include <cstdint>
 #include <initializer_list>
 #include <optional>
-#include <utility>
 
 #include "absl/log/absl_log.h"
 #include "absl/status/statusor.h"
@@ -166,78 +165,15 @@ absl::StatusOr<MlirOpResults<3>> BuildBatchNormBackwardTraining(
            << "save_mean and save_invstd must be provided when training=True";
   }
 
-  mlir::MlirBuilder& builder = input.getBuilder();
-  const mlir::RankedTensorType input_type = GetTensorTypeOrDie(input);
-  const mlir::ElementType input_dtype = GetElementTypeOrDie(input);
-  const mlir::ElementType weight_dtype = GetParamElementType(
-      input_dtype, {weight_opt, running_mean_opt, running_variance_opt,
-                    save_mean_opt, save_invstd_opt});
-  const Dimensions reduce_dims =
-      GetBatchDimensions(input_type.getRank(), kTorchFeaturesDimensionIndex);
-
-  if (HasZeroReductionDim(input_type, reduce_dims)) {
-    return BuildZeroBatchTrainingGradOutputs(
-        input, *save_invstd_opt, input_dtype, weight_dtype, output_mask);
-  }
-
-  input = mlir::stablehlo::ConvertElementType(input, acc_dtype);
-  grad_out = mlir::stablehlo::ConvertElementType(grad_out, acc_dtype);
-  mlir::MlirOp mean =
-      mlir::stablehlo::ConvertElementType(*save_mean_opt, acc_dtype);
-  mlir::MlirOp invstd =
-      mlir::stablehlo::ConvertElementType(*save_invstd_opt, acc_dtype);
-  mlir::MlirOp weight =
-      weight_opt ? mlir::stablehlo::ConvertElementType(*weight_opt, acc_dtype)
-                 : MakeConstantLike(invstd, 1.0);
-
-  TT_ASSIGN_OR_RETURN(
-      mlir::MlirOp broadcasted_mean,
-      BroadcastIfNeeded(mean, input, {kTorchFeaturesDimensionIndex}));
-  mlir::MlirOp x_minus_mean =
-      mlir::stablehlo::Subtract(input, broadcasted_mean);
-
-  mlir::MlirOp grad_output_sum;
-  if (output_mask[0] || output_mask[2]) {
-    TT_ASSIGN_OR_RETURN(grad_output_sum, BuildSumShlo(grad_out, reduce_dims));
-  }
-
-  mlir::MlirOp dot_p;
-  if (output_mask[0] || output_mask[1]) {
-    mlir::MlirOp grad_out_times_x_minus_mean =
-        mlir::stablehlo::Mul(grad_out, x_minus_mean);
-    TT_ASSIGN_OR_RETURN(dot_p,
-                        BuildSumShlo(grad_out_times_x_minus_mean, reduce_dims));
-  }
-
-  mlir::MlirOp grad_input;
-  if (output_mask[0]) {
-    TT_ASSIGN_OR_RETURN(
-        grad_input, ComputeTrainingGradInput(grad_out, input, x_minus_mean,
-                                             weight, invstd, grad_output_sum,
-                                             dot_p, reduce_dims, input_dtype));
-  } else {
-    TT_ASSIGN_OR_RETURN(grad_input, MakeZeroSizedTensor(builder, input_dtype));
-  }
-
-  mlir::MlirOp grad_weight;
-  if (output_mask[1]) {
-    grad_weight = mlir::stablehlo::Mul(dot_p, invstd);
-    grad_weight =
-        mlir::stablehlo::ConvertElementType(grad_weight, weight_dtype);
-  } else {
-    TT_ASSIGN_OR_RETURN(grad_weight,
-                        MakeZeroSizedTensor(builder, weight_dtype));
-  }
-
-  mlir::MlirOp grad_bias;
-  if (output_mask[2]) {
-    grad_bias =
-        mlir::stablehlo::ConvertElementType(grad_output_sum, weight_dtype);
-  } else {
-    TT_ASSIGN_OR_RETURN(grad_bias, MakeZeroSizedTensor(builder, weight_dtype));
-  }
-
-  return {{grad_input, grad_weight, grad_bias}};
+  // With a zero-size batch, the reductions are zeros, which
+  // BuildBatchNormBackwardTrainingFromReductions ignores.
+  TT_ASSIGN_OR_RETURN((auto [grad_output_sum, dot_p]),
+                      BuildBatchNormBackwardTrainingReductions(
+                          grad_out, input, *save_mean_opt, acc_dtype));
+  return BuildBatchNormBackwardTrainingFromReductions(
+      grad_out, input, weight_opt, running_mean_opt, running_variance_opt,
+      *save_mean_opt, *save_invstd_opt, grad_output_sum, dot_p, output_mask,
+      acc_dtype);
 }
 
 // Inference backward assumes that mean and variance are fixed constants
@@ -391,6 +327,96 @@ absl::StatusOr<MlirOpResults<3>> BuildBatchNormBackward(
                                          eps, output_mask, acc_dtype);
 }
 
+absl::StatusOr<MlirOpResults<2>> BuildBatchNormBackwardTrainingReductions(
+    mlir::MlirOp grad_out, mlir::MlirOp input, mlir::MlirOp save_mean,
+    const mlir::ElementType acc_dtype) {
+  const Dimensions reduce_dims = GetBatchDimensions(
+      GetTensorTypeOrDie(input).getRank(), kTorchFeaturesDimensionIndex);
+  input = mlir::stablehlo::ConvertElementType(input, acc_dtype);
+  grad_out = mlir::stablehlo::ConvertElementType(grad_out, acc_dtype);
+  mlir::MlirOp mean = mlir::stablehlo::ConvertElementType(save_mean, acc_dtype);
+  TT_ASSIGN_OR_RETURN(
+      mlir::MlirOp broadcasted_mean,
+      BroadcastIfNeeded(mean, input, {kTorchFeaturesDimensionIndex}));
+  mlir::MlirOp x_minus_mean =
+      mlir::stablehlo::Subtract(input, broadcasted_mean);
+
+  TT_ASSIGN_OR_RETURN(mlir::MlirOp grad_output_sum,
+                      BuildSumShlo(grad_out, reduce_dims));
+  mlir::MlirOp grad_out_times_x_minus_mean =
+      mlir::stablehlo::Mul(grad_out, x_minus_mean);
+  TT_ASSIGN_OR_RETURN(mlir::MlirOp dot_p,
+                      BuildSumShlo(grad_out_times_x_minus_mean, reduce_dims));
+  return MlirOpResults<2>{grad_output_sum, dot_p};
+}
+
+absl::StatusOr<MlirOpResults<3>> BuildBatchNormBackwardTrainingFromReductions(
+    mlir::MlirOp grad_out, mlir::MlirOp input,
+    std::optional<mlir::MlirOp> weight_opt,
+    std::optional<mlir::MlirOp> running_mean_opt,
+    std::optional<mlir::MlirOp> running_variance_opt, mlir::MlirOp save_mean,
+    mlir::MlirOp save_invstd, mlir::MlirOp grad_output_sum, mlir::MlirOp dot_p,
+    const std::array<bool, 3> output_mask, const mlir::ElementType acc_dtype) {
+  mlir::MlirBuilder& builder = input.getBuilder();
+  const mlir::RankedTensorType input_type = GetTensorTypeOrDie(input);
+  const mlir::ElementType input_dtype = GetElementTypeOrDie(input);
+  const mlir::ElementType weight_dtype = GetParamElementType(
+      input_dtype, {weight_opt, running_mean_opt, running_variance_opt,
+                    save_mean, save_invstd});
+  const Dimensions reduce_dims =
+      GetBatchDimensions(input_type.getRank(), kTorchFeaturesDimensionIndex);
+
+  if (HasZeroReductionDim(input_type, reduce_dims)) {
+    return BuildZeroBatchTrainingGradOutputs(input, save_invstd, input_dtype,
+                                             weight_dtype, output_mask);
+  }
+
+  mlir::MlirOp invstd =
+      mlir::stablehlo::ConvertElementType(save_invstd, acc_dtype);
+
+  mlir::MlirOp grad_input;
+  if (output_mask[0]) {
+    input = mlir::stablehlo::ConvertElementType(input, acc_dtype);
+    grad_out = mlir::stablehlo::ConvertElementType(grad_out, acc_dtype);
+    mlir::MlirOp mean =
+        mlir::stablehlo::ConvertElementType(save_mean, acc_dtype);
+    mlir::MlirOp weight =
+        weight_opt ? mlir::stablehlo::ConvertElementType(*weight_opt, acc_dtype)
+                   : MakeConstantLike(invstd, 1.0);
+    TT_ASSIGN_OR_RETURN(
+        mlir::MlirOp broadcasted_mean,
+        BroadcastIfNeeded(mean, input, {kTorchFeaturesDimensionIndex}));
+    mlir::MlirOp x_minus_mean =
+        mlir::stablehlo::Subtract(input, broadcasted_mean);
+    TT_ASSIGN_OR_RETURN(
+        grad_input, ComputeTrainingGradInput(grad_out, input, x_minus_mean,
+                                             weight, invstd, grad_output_sum,
+                                             dot_p, reduce_dims, input_dtype));
+  } else {
+    TT_ASSIGN_OR_RETURN(grad_input, MakeZeroSizedTensor(builder, input_dtype));
+  }
+
+  mlir::MlirOp grad_weight;
+  if (output_mask[1]) {
+    grad_weight = mlir::stablehlo::Mul(dot_p, invstd);
+    grad_weight =
+        mlir::stablehlo::ConvertElementType(grad_weight, weight_dtype);
+  } else {
+    TT_ASSIGN_OR_RETURN(grad_weight,
+                        MakeZeroSizedTensor(builder, weight_dtype));
+  }
+
+  mlir::MlirOp grad_bias;
+  if (output_mask[2]) {
+    grad_bias =
+        mlir::stablehlo::ConvertElementType(grad_output_sum, weight_dtype);
+  } else {
+    TT_ASSIGN_OR_RETURN(grad_bias, MakeZeroSizedTensor(builder, weight_dtype));
+  }
+
+  return {{grad_input, grad_weight, grad_bias}};
+}
+
 absl::StatusOr<MlirOpResults<3>> BuildBatchNorm(
     mlir::MlirOp input, std::optional<mlir::MlirOp> weight_opt,
     std::optional<mlir::MlirOp> bias_opt,
@@ -423,15 +449,10 @@ absl::StatusOr<MlirOpResults<3>> BuildBatchNorm(
     return {{output_tensor, output_mean, output_inverted_variance}};
 
   } else {
-    // Inference mode.
-    mlir::MlirOp running_mean =
-        running_mean_opt
-            ? *running_mean_opt
-            : MakeConstant(builder, 0.0, input_dtype, {num_features});
-    mlir::MlirOp running_variance =
-        running_variance_opt
-            ? *running_variance_opt
-            : MakeConstant(builder, 1.0, input_dtype, {num_features});
+    // Inference mode. Running stats are validated to be present before calling
+    // BuildBatchNorm.
+    mlir::MlirOp running_mean = *running_mean_opt;
+    mlir::MlirOp running_variance = *running_variance_opt;
 
     // Promotion to accumulation precision.
     input = mlir::stablehlo::ConvertElementType(input, acc_dtype);

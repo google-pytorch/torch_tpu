@@ -24,6 +24,7 @@
 
 #include "ATen/core/ATen_fwd.h"
 #include "ATen/core/TensorBody.h"
+#include "ATen/ops/result_type.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/types/span.h"
@@ -90,15 +91,47 @@ absl::StatusOr<c10::optional<at::Tensor>> ResolveAuxiliaryTensorDevice(
   return c10::make_optional(std::move(resolved_tensor));
 }
 
-absl::Status ValidateSearchsortedInputs(
-    const at::Tensor& sorted, const at::Tensor& values,
-    const c10::optional<at::Tensor>& sorter) {
-  // Reject booleans for non-empty inputs to keep consistent with CUDA impl,
-  // which short-circuits and returns success for empty inputs before
-  // dispatching on the input dtype.
-  TT_RET_CHECK(values.numel() == 0 || !IsBool(values),
-               error::kPythonNotImplementedError)
-      << "not implemented for " << ToString(values.scalar_type());
+// Rejects complex tensors or scalars, which CUDA doesn't support either.
+template <typename T>
+absl::Status ValidateNonComplex(const T& input, std::string_view name) {
+  const at::ScalarType dtype = GetScalarType(input);
+  TT_RET_CHECK(!IsComplex(dtype), error::kInvalidArgument)
+      << "expected " << name << " to be non-complex, got " << ToString(dtype);
+  return absl::OkStatus();
+}
+
+// Rejects dtypes unsupported by searchsorted on non-empty queries, matching
+// CUDA's dispatch set.
+absl::Status ValidateSearchsortedCommonDtype(
+    const at::ScalarType common_dtype) {
+  TT_RET_CHECK(!IsBool(common_dtype), error::kPythonNotImplementedError)
+      << "not implemented for " << ToString(common_dtype);
+  return ValidateNotLowPrecisionFloat(common_dtype);
+}
+
+// Validates the output tensor's device and dtype before any buffer allocation
+// or dispatch.
+absl::Status ValidateSearchsortedOut(const at::Tensor& out, bool out_int32) {
+  TT_RET_CHECK(IsPrivateUse1Device(out), error::kInvalidArgument)
+      << "expected the output tensor to be on "
+      << GetPrivateUse1DeviceDebugName() << ", got " << out.device();
+  return ValidateOutDtype(
+      out, out_int32 ? at::ScalarType::Int : at::ScalarType::Long,
+      /*allow_out_dtype_cast=*/false);
+}
+
+// Validates the inputs, where `common_dtype` is the dtype that `sorted` and
+// `values` are compared in.
+absl::Status ValidateSearchsortedInputs(const at::Tensor& sorted,
+                                        const at::Tensor& values,
+                                        const c10::optional<at::Tensor>& sorter,
+                                        const at::ScalarType common_dtype) {
+  // Reject booleans and low-precision floats for non-empty inputs to keep
+  // consistent with CUDA impl, which short-circuits and returns success for
+  // empty inputs before dispatching on the common dtype.
+  if (values.numel() > 0) {
+    TT_RETURN_IF_ERROR(ValidateSearchsortedCommonDtype(common_dtype));
+  }
   TT_RET_CHECK(sorted.dim() != 0, error::kInvalidArgument)
       << "expected sorted_sequence to have >0 dimension, got 0";
 
@@ -277,6 +310,12 @@ ReturnType SearchsortedTensorCommon(const at::Tensor& sorted_sequence,
                                     const c10::optional<at::Tensor>& sorter,
                                     OpParamCacheKeys&& param_keys,
                                     DispatchFn&& dispatch_fn) {
+  TT_RETURN_IF_ERROR(ValidateNonComplex(sorted_sequence, "sorted_sequence"));
+  TT_RETURN_IF_ERROR(ValidateNonComplex(values, "values"));
+  // Promote the original tensors: copying a tensor to TPU below drops the
+  // wrapped-number flag that type promotion depends on.
+  const at::ScalarType common_aten_type =
+      at::result_type(sorted_sequence, values);
   TT_ASSIGN_OR_RETURN(at::Tensor resolved_sorted,
                       ResolveAuxiliaryTensorDevice(sorted_sequence));
   TT_ASSIGN_OR_RETURN(at::Tensor resolved_values,
@@ -285,7 +324,7 @@ ReturnType SearchsortedTensorCommon(const at::Tensor& sorted_sequence,
                       ResolveAuxiliaryTensorDevice(sorter));
 
   TT_RETURN_IF_ERROR(ValidateSearchsortedInputs(
-      resolved_sorted, resolved_values, resolved_sorter));
+      resolved_sorted, resolved_values, resolved_sorter, common_aten_type));
   TT_ASSIGN_OR_RETURN(bool is_right, ResolveSearchsortedIsRight(right, side));
 
   at::ScalarType out_dtype =
@@ -311,8 +350,6 @@ ReturnType SearchsortedTensorCommon(const at::Tensor& sorted_sequence,
     temp_seq_len /= 2;
   }
 
-  at::ScalarType common_aten_type = at::promoteTypes(
-      resolved_sorted.scalar_type(), resolved_values.scalar_type());
   TT_ASSIGN_OR_RETURN(auto common_elem_type,
                       internal::ToElementType(common_aten_type));
   const bool is_float = at::isFloatingType(common_aten_type);
@@ -380,9 +417,6 @@ absl::Status SearchsortedTensorOut(const at::Tensor& sorted_sequence,
                                    const c10::optional<at::Tensor>& sorter,
                                    at::Tensor& out,
                                    OpParamCacheKeys&& param_keys) {
-  TT_RETURN_IF_ERROR(ValidateOutDtype(
-      out, out_int32 ? at::ScalarType::Int : at::ScalarType::Long,
-      /*allow_out_dtype_cast=*/false));
   return SearchsortedTensorCommon<absl::Status>(
       sorted_sequence, values, out_int32, right, side, sorter,
       std::move(param_keys),
@@ -402,6 +436,19 @@ absl::Status SearchsortedTensorOut(const at::Tensor& sorted_sequence,
              .out_dims = out_dims,
              .op_param_cache_keys = std::move(param_keys)});
       });
+}
+
+// Promotes the scalar `value` to a tensor of the dtype that it is compared with
+// `sorted_sequence` in.
+absl::StatusOr<at::Tensor> PromoteValue(const at::Tensor& sorted_sequence,
+                                        PromotedScalar& value) {
+  // Validate inputs before promoting `value` against `sorted_sequence`'s dtype.
+  TT_RETURN_IF_ERROR(ValidateNonComplex(sorted_sequence, "sorted_sequence"));
+  TT_RETURN_IF_ERROR(ValidateNonComplex(value.scalar(), "values"));
+  const at::ScalarType common_dtype =
+      at::result_type(sorted_sequence, value.scalar());
+  TT_RETURN_IF_ERROR(ValidateSearchsortedCommonDtype(common_dtype));
+  return value.GetTensor(common_dtype);
 }
 
 }  // namespace
@@ -429,6 +476,7 @@ at::Tensor& AtenSearchsortedTensorOut(const at::Tensor& sorted_sequence,
                                       at::Tensor& out) {
   TT_KERNEL(OpName::kSearchsortedTensorOut, param_keys,
             (sorted_sequence, values, out_int32, right, side, sorter, out), {
+              TT_THROW_IF_ERROR(ValidateSearchsortedOut(out, out_int32));
               TT_THROW_IF_ERROR(SearchsortedTensorOut(
                   sorted_sequence, values, out_int32, right, side, sorter, out,
                   std::move(param_keys)));
@@ -444,7 +492,8 @@ at::Tensor AtenSearchsortedScalar(const at::Tensor& sorted_sequence,
   auto promoted_value = PromoteScalar(value);
   TT_KERNEL(OpName::kSearchsortedScalar, param_keys,
             (sorted_sequence, promoted_value, out_int32, right, side, sorter), {
-              TT_ASSIGN_OR_THROW(at::Tensor values, promoted_value.GetTensor());
+              TT_ASSIGN_OR_THROW(at::Tensor values,
+                                 PromoteValue(sorted_sequence, promoted_value));
               TT_ASSIGN_OR_THROW(auto result,
                                  SearchsortedTensorInternal(
                                      sorted_sequence, values, out_int32, right,
@@ -463,7 +512,9 @@ at::Tensor& AtenSearchsortedScalarOut(const at::Tensor& sorted_sequence,
   TT_KERNEL(
       OpName::kSearchsortedScalarOut, param_keys,
       (sorted_sequence, promoted_value, out_int32, right, side, sorter, out), {
-        TT_ASSIGN_OR_THROW(at::Tensor values, promoted_value.GetTensor());
+        TT_THROW_IF_ERROR(ValidateSearchsortedOut(out, out_int32));
+        TT_ASSIGN_OR_THROW(at::Tensor values,
+                           PromoteValue(sorted_sequence, promoted_value));
         TT_THROW_IF_ERROR(SearchsortedTensorOut(sorted_sequence, values,
                                                 out_int32, right, side, sorter,
                                                 out, std::move(param_keys)));

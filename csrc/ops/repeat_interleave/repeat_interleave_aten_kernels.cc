@@ -33,6 +33,7 @@
 #include "c10/core/SymIntArrayRef.h"
 #include "c10/core/WrapDimMinimal.h"
 #include "csrc/common/aten_utils.h"
+#include "csrc/common/cache_key.h"
 #include "csrc/common/const_tensor.h"
 #include "csrc/common/dimension_types.h"
 #include "csrc/common/dtype.h"
@@ -41,7 +42,10 @@
 #include "csrc/common/fixed_size_span.h"
 #include "csrc/common/to_string.h"
 #include "csrc/common/utils.h"
+#include "csrc/common/warnings.h"
+#include "csrc/eager/device_buffer.h"
 #include "csrc/eager/eager_mode.h"
+#include "csrc/eager/graph_capture_state.h"
 #include "csrc/eager/op_dispatcher.h"
 #include "csrc/eager/tensor_to_buffer.h"
 #include "csrc/ops/copy_from/copy_common.h"
@@ -525,13 +529,26 @@ void ValidateRepeatsLengthMatchesInputDim(const at::Tensor& repeats,
       << dim_size << "), got " << repeats_len;
 }
 
+// TODO(cbasile): Check captured `output_size` and non-negative `repeats` on
+// replay to match CUDA graph semantics.
+void WarnSkippedRepeatInterleaveCaptureValidation() {
+  TT_WARN_ONCE(
+      WarningCategory::kCorrectness,
+      "repeat_interleave() does not check output_size or repeats while a graph "
+      "capture is active, and TPU graph replays do not check them");
+}
+
 // Resolves and validates the total output size along the repeated dimension
 // from the host-synchronized sum of `repeats` (with all elements `>= 0`),
 // verifying that any explicit `output_size` is non-negative and matches the
-// sum of `repeats` (unless running under FX graph compilation or manual-sync
-// deferral where placeholder buffers cannot be materialized on host).
+// sum of `repeats`. With an explicit `output_size`, skips the host sync under
+// FX graph compilation or manual-sync deferral (placeholder buffers cannot be
+// materialized on host) and while a graph capture is active (reading `repeats`
+// would invalidate the capture; unlike CUDA's device-side asserts on replay,
+// TPU replays do not check `output_size` or non-negative `repeats`).
 int64_t ResolveAndValidateRepeatsTotal(
-    const at::Tensor& repeats, const std::optional<int64_t> output_size) {
+    const at::Tensor& repeats, const std::optional<int64_t> output_size,
+    const bool capturing = IsGraphCaptureActive()) {
   if (repeats.numel() == 0) {
     return 0;
   }
@@ -542,6 +559,13 @@ int64_t ResolveAndValidateRepeatsTotal(
         << total;
     if (GetEagerMode() == EagerMode::kInternalCompileFxGraph ||
         GetEagerMode() == EagerMode::kInternalDeferAll) {
+      return total;
+    }
+    if (capturing) {
+      // Reading `repeats` would invalidate the capture, so trust `output_size`.
+      // Unlike CUDA, which checks `output_size` and non-negative `repeats` with
+      // device-side asserts on every replay, TPU replays do not check them.
+      WarnSkippedRepeatInterleaveCaptureValidation();
       return total;
     }
   }
@@ -616,6 +640,88 @@ at::Tensor AtenRepeatInterleaveSelfInt(const at::Tensor& self,
       });
 }
 
+namespace {
+
+Dimensions BuildRepeatInterleaveOutDims(
+    const at::Tensor& self, const std::optional<int64_t> resolved_dim,
+    const int64_t resolved_output_size) {
+  if (!resolved_dim.has_value()) {
+    return Dimensions({resolved_output_size});
+  }
+  Dimensions out_dims = CopyIntVector(self.sizes());
+  out_dims[*resolved_dim] = resolved_output_size;
+  return out_dims;
+}
+
+// Handles the `repeats.numel() == 1` fast path for
+// `aten::repeat_interleave.self_Tensor`, routing to the uniform
+// `BroadcastInDim` + `Reshape` lowering.
+at::Tensor DispatchUniformTensorRepeatInterleave(
+    const at::Tensor& self, const at::Tensor& repeats,
+    const std::optional<int64_t> dim, const std::optional<int64_t> output_size,
+    const mlir::ElementType out_dtype, const bool capturing,
+    OpParamCacheKeys param_keys) {
+  std::optional<int64_t> scalar_repeats;
+  if (capturing) {
+    std::optional<int64_t> resolved_dim = std::nullopt;
+    int64_t dim_size = self.numel();
+    if (dim.has_value()) {
+      TT_ASSIGN_OR_THROW(const int64_t wrapped_dim,
+                         SafeWrapDim(*dim, self.dim()));
+      resolved_dim = wrapped_dim;
+      dim_size = self.size(wrapped_dim);
+    }
+    if (dim_size == 0) {
+      // When the repeated axis is empty, PyTorch/CUDA returns an empty
+      // tensor without reading `repeats` or checking `output_size`.
+      TT_ASSIGN_OR_THROW(
+          at::Tensor empty,
+          MakeEmptyTensor(BuildRepeatInterleaveOutDims(self, resolved_dim, 0),
+                          self.scalar_type(), self.device()));
+      return empty;
+    }
+    if (output_size.has_value()) {
+      // Reading `repeats` would invalidate capture. For valid inputs
+      // `output_size == repeats * dim_size` (CUDA asserts on replay
+      // otherwise), so derive the uniform count directly.
+      WarnSkippedRepeatInterleaveCaptureValidation();
+      // Clamp negative `output_size` to `0` so
+      // `ValidateRepeatInterleaveSelfInt` reports the invalid `output_size`
+      // rather than a fabricated negative `repeats`.
+      scalar_repeats = *output_size >= 0 ? (*output_size / dim_size) : 0;
+    }
+  }
+  if (!scalar_repeats.has_value()) {
+    // Outside capture, or during capture without `output_size` (where this
+    // host read invalidates the capture like CUDA's `.item()`).
+    TT_ASSIGN_OR_THROW(const RepeatsStats stats,
+                       ComputeRepeatsSumAndMinOnHost(repeats));
+    scalar_repeats = stats.sum;
+  }
+
+  const auto [repeats_val, resolved_dim, resolved_output_size] =
+      ValidateRepeatInterleaveSelfInt(
+          self, *scalar_repeats, dim,
+          output_size.has_value() ? std::optional<c10::SymInt>(*output_size)
+                                  : std::nullopt);
+  const Dimensions out_dims =
+      BuildRepeatInterleaveOutDims(self, resolved_dim, resolved_output_size);
+
+  auto shlo_builder = [resolved_dim, repeats_val](
+                          mlir::MlirOp input) -> absl::StatusOr<mlir::MlirOp> {
+    return BuildUniformRepeatInterleaveShlo(input, resolved_dim, repeats_val);
+  };
+  TT_ASSIGN_OR_THROW(
+      DeviceBufferRef result,
+      (DispatchOp<1>(std::move(shlo_builder), self,
+                     {.out_dtype = out_dtype,
+                      .out_dims = out_dims,
+                      .op_param_cache_keys = std::move(param_keys)})));
+  return MakeTensor(std::move(result));
+}
+
+}  // namespace
+
 // Eager `PrivateUse1` kernel for `aten::repeat_interleave.self_Tensor`.
 //
 // Optimization for 1-Element Tensor Repeats (`repeats.numel() == 1`):
@@ -624,10 +730,10 @@ at::Tensor AtenRepeatInterleaveSelfInt(const at::Tensor& self,
 //   general variable-length kernel (`BuildRepeatInterleaveShlo`) would perform
 //   an unnecessary `CumSum`, materialize an $O(M \times N)$ comparison matrix,
 //   and execute an indirect gather.
-//   Instead, we intercept `repeats.numel() == 1` inside `TT_KERNEL`, copy
-//   `repeats` directly to host memory via `ComputeRepeatsSumAndMinOnHost`
-//   (`CopyTpuToCpu`) without dispatching any intermediate ATen or TPU reduction
-//   ops, validate `scalar_repeats` and any explicit `output_size` via
+//   Instead, we intercept `repeats.numel() == 1` inside `TT_KERNEL`, extract
+//   the scalar repeat count (via `ComputeRepeatsSumAndMinOnHost` in eager mode,
+//   or `output_size / dim_size` when `output_size` is given during graph
+//   capture), validate `scalar_repeats` and any explicit `output_size` via
 //   `ValidateRepeatInterleaveSelfInt`, and lower directly via
 //   `BuildUniformRepeatInterleaveShlo` (`BroadcastInDim` + `Reshape`).
 at::Tensor AtenRepeatInterleave(const at::Tensor& self,
@@ -640,40 +746,14 @@ at::Tensor AtenRepeatInterleave(const at::Tensor& self,
         ValidateRepeatInterleaveSelfTensorRepeats(self, repeats);
         TT_ASSIGN_OR_THROW(const mlir::ElementType out_dtype,
                            ConvertTo<mlir::ElementType>(self.scalar_type()));
+        const bool capturing =
+            IsGraphCaptureActive() &&
+            GetEagerMode() != EagerMode::kInternalCompileFxGraph;
 
         if (repeats.numel() == 1) {
-          TT_ASSIGN_OR_THROW(const RepeatsStats stats,
-                             ComputeRepeatsSumAndMinOnHost(repeats));
-          const int64_t scalar_repeats = stats.sum;
-          const auto [repeats_val, resolved_dim, resolved_output_size] =
-              ValidateRepeatInterleaveSelfInt(
-                  self, scalar_repeats, dim,
-                  output_size.has_value()
-                      ? std::optional<c10::SymInt>(*output_size)
-                      : std::nullopt);
-
-          Dimensions out_dims;
-          if (resolved_dim.has_value()) {
-            out_dims = CopyIntVector(self.sizes());
-            out_dims[*resolved_dim] = resolved_output_size;
-          } else {
-            out_dims = Dimensions({resolved_output_size});
-          }
-
-          auto shlo_builder =
-              [resolved_dim, repeats_val](
-                  mlir::MlirOp input) -> absl::StatusOr<mlir::MlirOp> {
-            return BuildUniformRepeatInterleaveShlo(input, resolved_dim,
-                                                    repeats_val);
-          };
-
-          TT_ASSIGN_OR_THROW(
-              auto result,
-              (DispatchOp<1>(std::move(shlo_builder), self,
-                             {.out_dtype = out_dtype,
-                              .out_dims = out_dims,
-                              .op_param_cache_keys = std::move(param_keys)})));
-          return MakeTensor(result);
+          return DispatchUniformTensorRepeatInterleave(
+              self, repeats, dim, output_size, out_dtype, capturing,
+              std::move(param_keys));
         }
 
         std::optional<int64_t> resolved_dim = std::nullopt;
@@ -688,9 +768,12 @@ at::Tensor AtenRepeatInterleave(const at::Tensor& self,
 
         // Resolve the output size from explicit `output_size` or via host sync
         // (`CopyTpuToCpu`), verifying non-negativity of `output_size` or all
-        // elements of `repeats`.
+        // elements of `repeats`. When `dim_size == 0`, the output along the
+        // repeated axis is always empty (matching PyTorch/CUDA).
         const int64_t resolved_output_size =
-            ResolveAndValidateRepeatsTotal(repeats, output_size);
+            dim_size == 0 ? 0
+                          : ResolveAndValidateRepeatsTotal(repeats, output_size,
+                                                           capturing);
 
         Dimensions out_dims;
         if (resolved_dim.has_value()) {
@@ -1051,7 +1134,9 @@ namespace {
 
 // Attempts to extract a scalar repeat count when `repeats` is a 1-element
 // tensor. Returns `false` if `repeats` is multi-element or if its value cannot
-// be determined without device synchronization during symbolic tracing.
+// be determined without device synchronization during symbolic tracing or graph
+// capture (e.g., when `output_size` is omitted, or when `dim_size == 0` during
+// capture so the fallback returns an empty tensor matching CUDA).
 // Returns an error if `dim` is out of range for `self` (any `dim` is for a
 // 0-dim `self`).
 // Takes `ConstTensor`s so that symbolic shapes are read without being
@@ -1063,7 +1148,10 @@ absl::StatusOr<bool> TryExtractScalarRepeatCount(
   if (repeats.sym_numel() != 1) {
     return false;
   }
-  if (!IsFakeOrFunctorchTensor(repeats)) {
+  const bool is_fake = IsFakeOrFunctorchTensor(repeats);
+  const bool capturing = IsGraphCaptureActive() &&
+                         GetEagerMode() != EagerMode::kInternalCompileFxGraph;
+  if (!is_fake && !capturing) {
     // Reading the values of `repeats` needs the underlying tensor. This only
     // happens for real (non-fake) data, whose shapes are concrete.
     const auto stats = ComputeRepeatsSumAndMinOnHost(repeats.UnsafeToTensor());
@@ -1083,6 +1171,15 @@ absl::StatusOr<bool> TryExtractScalarRepeatCount(
     } else {
       dim_size = self.sym_numel();
     }
+    if (!is_fake) {
+      if (dim_size == 0) {
+        // When the repeated axis is empty, PyTorch/CUDA returns an empty tensor
+        // even if `output_size > 0`; returning false routes through `expand` ->
+        // empty `repeats` -> empty output without syncing.
+        return false;
+      }
+      WarnSkippedRepeatInterleaveCaptureValidation();
+    }
     repeats_val = dim_size > 0 ? (*output_size / dim_size) : c10::SymInt(0);
     return true;
   }
@@ -1098,10 +1195,10 @@ absl::StatusOr<bool> TryExtractScalarRepeatCount(
 //   1. 1-Element Tensor Repeats (`repeats.numel() == 1`):
 //      Extracts the scalar repeat count (reading the scalar item via
 //      `CopyTpuToCpu`, or using `output_size / dim_size` when symbolically
-//      tracing with `FakeTensor`) and delegates to
-//      `AtenRepeatInterleaveSelfIntAutograd`. This upgrades both forward and
-//      backward passes from gather/scatter-add to `BroadcastInDim` (forward)
-//      and `Reshape + ReduceSum` (backward).
+//      tracing with `FakeTensor` or capturing a graph with `output_size`) and
+//      delegates to `AtenRepeatInterleaveSelfIntAutograd`. This upgrades both
+//      forward and backward passes from gather/scatter-add to `BroadcastInDim`
+//      (forward) and `Reshape + ReduceSum` (backward).
 //   2. Variable Multi-Element Repeats with Autograd or Tracing:
 //      When `self.requires_grad()` is true in grad mode (or when tracing under
 //      `FakeTensor` / `functorch`), decomposes into:

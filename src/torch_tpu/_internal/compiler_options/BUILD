@@ -53,13 +53,16 @@ pybind_extension(
     wrap_py_init = True,
     deps = [
         "//csrc/common:compilation",
+        "//csrc/common:compilation_cache_utils",
         "//csrc/common:compilation_spec",
         "//csrc/common:error_utils",
         "//csrc/common:pybind_error_utils",
+        "//csrc/pjrt:pjrt_state",
         "//shims/torch",
         "//shims/torch:aten",
         "//shims/torch:torch_headers",
         "@com_google_absl//absl/status",
+        "@com_google_absl//absl/strings",
     ],
 )
 

@@ -72,13 +72,16 @@ using ContextManagerState = std::variant<
     >;
 
 // A persistent stack node for TorchTPU context managers. Each node contains a
-// specific feature override and a pointer to the previous node.
-class ContextManagerNode : public c10::DebugInfoBase {
+// specific feature override and a shared pointer to the previous node.
+class ContextManagerNode
+    : public c10::DebugInfoBase,
+      public std::enable_shared_from_this<ContextManagerNode> {
  public:
   // Creates a node from the given state (delta) and parent node.
-  ContextManagerNode(ContextManagerState state,
-                     const ContextManagerNode* absl_nullable parent)
-      : state_(std::move(state)), parent_(parent) {}
+  ContextManagerNode(
+      ContextManagerState state,
+      absl_nullable std::shared_ptr<const ContextManagerNode> parent)
+      : state_(std::move(state)), parent_(std::move(parent)) {}
 
   // This class is neither copyable nor movable.
   ContextManagerNode(const ContextManagerNode&) = delete;
@@ -88,11 +91,13 @@ class ContextManagerNode : public c10::DebugInfoBase {
 
   // Accessors.
   const ContextManagerState& state() const { return state_; }
-  const ContextManagerNode* absl_nullable parent() const { return parent_; }
+  const ContextManagerNode* absl_nullable parent() const {
+    return parent_.get();
+  }
 
  private:
   ContextManagerState state_;
-  const ContextManagerNode* absl_nullable parent_;  // Not owned.
+  absl_nullable std::shared_ptr<const ContextManagerNode> parent_;
 };
 
 // Returns the context state of the given type from the current python
@@ -175,6 +180,26 @@ void PopContextState() {
       << "The popped context state is not of the expected type "
       << typeid(T).name() << ".";
 }
+
+// Immutable snapshot of a thread's `kTpuContextSlot` chain (does not capture
+// other `c10::DebugInfoKind` slots or initialize the TPU runtime). Non-const
+// `ContextManagerNode` is required by `c10::ThreadLocalDebugInfo::_push`; the
+// node itself exposes only `const` accessors.
+using ContextStateSnapshot = absl_nullable std::shared_ptr<ContextManagerNode>;
+
+// Returns the calling thread's active TorchTPU context chain (or `nullptr` if
+// none is active). The returned snapshot is immutable and safe to share across
+// threads.
+[[nodiscard]] ContextStateSnapshot CaptureContextState();
+
+// Installs `snapshot` on the current thread without disturbing other
+// `c10::DebugInfoKind` slots; passing `nullptr` masks any pre-existing TorchTPU
+// context state. Must be paired LIFO with `PopContextStateSnapshot()`.
+void PushContextStateSnapshot(ContextStateSnapshot snapshot);
+
+// Pops the top snapshot installed by `PushContextStateSnapshot()`, restoring
+// the thread's previous TorchTPU context state.
+void PopContextStateSnapshot();
 
 }  // namespace torch_tpu
 

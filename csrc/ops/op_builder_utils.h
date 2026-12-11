@@ -30,11 +30,10 @@
 #include "absl/base/nullability.h"
 #include "absl/functional/any_invocable.h"
 #include "absl/log/absl_check.h"
-#include "absl/log/absl_log.h"
-#include "absl/log/absl_vlog_is_on.h"
 #include "absl/log/log.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
+#include "absl/strings/str_cat.h"
 #include "absl/types/span.h"
 #include "c10/util/ArrayRef.h"  // IWYU pragma: keep for at::IntArrayRef
 #include "c10/util/Exception.h"
@@ -42,7 +41,10 @@
 #include "csrc/common/dimension_types.h"  // IWYU pragma: export
 #include "csrc/common/error_utils.h"
 #include "csrc/common/fixed_size_span.h"
+#include "csrc/common/to_string.h"
+#include "csrc/common/utils.h"
 #include "csrc/ops/python_context.h"
+#include "llvm/ADT/SmallVector.h"
 #include "mlir/Dialect/Utils/ReshapeOpsUtils.h"
 #include "mlir/IR/Attributes.h"
 #include "mlir/IR/Builders.h"
@@ -53,7 +55,7 @@
 #include "mlir/IR/OperationSupport.h"
 #include "mlir/IR/OwningOpRef.h"
 #include "mlir/IR/Types.h"
-#include "mlir/Support/DebugStringHelper.h"
+#include "mlir/IR/Value.h"
 #include "mlir/Support/LLVM.h"
 #include "stablehlo/dialect/StablehloOps.h"
 #include "stablehlo/integrations/cpp/builder/AttrTypeBuilderUtil.h"
@@ -62,7 +64,6 @@
 #include "stablehlo/integrations/cpp/builder/StablehloBuilder.h"
 #include "stablehlo/transforms/StablehloBroadcastLowering.h"
 #include "torch/csrc/distributed/c10d/Types.hpp"
-#include "xla/mlir/utils/error_util.h"
 #include "xla/xla_data.pb.h"
 
 namespace torch_tpu {
@@ -84,15 +85,31 @@ namespace internal {
 
 // The base case:
 template <typename Dims1, typename Dims2>
-[[nodiscard]] auto InferSizeImpl(const Dims1& a, const Dims2& b) {
-  return at::infer_size(GetDims(a), GetDims(b));  // AT_INFER_SIZE_OK
+absl::StatusOr<Dimensions> InferSizeImpl(const Dims1& a, const Dims2& b) {
+  const at::IntArrayRef dims_a = GetDims(a);
+  const at::IntArrayRef dims_b = GetDims(b);
+  try {
+    return CopyIntVector(at::infer_size(dims_a, dims_b));  // AT_INFER_SIZE_OK
+  } catch (const ::c10::Error& e) {
+    // at::infer_size() just threw e, whose what() always includes a C++
+    // backtrace. We don't want that, as we are already adding the C++
+    // backtrace (if requested by the user) when we eventually turn this Status
+    // error into a Python exception. Therefore we use
+    // what_without_backtrace() via WrapPyTorchError().
+    return WrapPyTorchError(
+        e, error::kInvalidArgument,
+        /* context= */
+        absl::StrCat("could not infer broadcast shape for shapes ",
+                     ToString(dims_a), " and ", ToString(dims_b)));
+  }
 }
 
 // The recursive case:
 template <typename Dims1, typename Dims2, typename Dims3, typename... Dims>
-[[nodiscard]] auto InferSizeImpl(const Dims1& a, const Dims2& b, const Dims3& c,
-                                 const Dims&... rest) {
-  return InferSizeImpl(InferSizeImpl(a, b), GetDims(c), rest...);
+absl::StatusOr<Dimensions> InferSizeImpl(const Dims1& a, const Dims2& b,
+                                         const Dims3& c, const Dims&... rest) {
+  TT_ASSIGN_OR_RETURN(const Dimensions first_two, InferSizeImpl(a, b));
+  return InferSizeImpl(first_two, c, rest...);
 }
 
 }  // namespace internal
@@ -106,17 +123,7 @@ template <typename Dims1, typename Dims2, typename Dims3, typename... Dims>
 // absl::Span) or an at::Tensor.
 template <typename... Dims>
 absl::StatusOr<Dimensions> InferSize(const Dims&... dims) {
-  try {
-    return CopyIntVector(internal::InferSizeImpl(dims...));
-  } catch (const ::c10::Error& e) {
-    // at::infer_size() just threw e, whose what() always includes a C++
-    // backtrace. We don't want that, as we are already adding the C++ backtrace
-    // (if requested by the user) when we eventually turn this Status error into
-    // a Python exception. Therefore we just use what_without_backtrace() from
-    // e.
-    return TT_ERROR(error::kInvalidArgument)
-           << AdaptExternalErrorMessage(e.what_without_backtrace());
-  }
+  return internal::InferSizeImpl(dims...);
 }
 
 // Sentinel value for the number of inputs/outputs when it is not known at
@@ -201,6 +208,11 @@ struct StaticAtBounds {
   std::vector<std::optional<mlir::MlirOp>> runtime_sizes;
 };
 
+// Validates that every bounded dynamic dimension of `op` has an upper bound
+// that fits in `int32_t`. Helpers such as `MakeStaticAtBounds` and
+// `BuildMaybeSlice` encode upper bounds as `i32` constants.
+absl::Status ValidateDynamicBoundsFitInt32(mlir::MlirOp op);
+
 // Makes `input` static at its upper bounds, keeping the runtime sizes of its
 // bounded dimensions.
 StaticAtBounds MakeStaticAtBounds(mlir::MlirOp input);
@@ -211,12 +223,38 @@ mlir::MlirOp RestoreDynamicDimSizes(
     mlir::MlirOp operand,
     absl::Span<const std::optional<mlir::MlirOp>> runtime_sizes);
 
+// Slices `input` with static `start_indices`, `limit_indices`, and `strides`,
+// preserving bounded dynamism. When `input` has a static shape, calls
+// `mlir::stablehlo::Slice` directly; otherwise runs `Slice` at static upper
+// bounds and restores bounded dimension sizes from `out_runtime_sizes`.
+mlir::MlirOp Slice(
+    mlir::MlirOp input, absl::Span<const int64_t> start_indices,
+    absl::Span<const int64_t> limit_indices, absl::Span<const int64_t> strides,
+    absl::Span<const std::optional<mlir::MlirOp>> out_runtime_sizes);
+
 // Replaces elements of static `input` at indices >= `runtime_sizes[dim]`
 // with `fill_value` across every non-nullopt dimension in `runtime_sizes`.
 // `fill_value` may be a scalar tensor or match the shape of `input`.
 mlir::MlirOp FillPastRuntimeSizes(
     mlir::MlirOp input, mlir::MlirOp fill_value,
     absl::Span<const std::optional<mlir::MlirOp>> runtime_sizes);
+
+// Returns an I64 scalar start index along `dim` of `operand`.
+//
+// When `raw_index < 0` and `dim` of `operand` is bounded dynamic, computes
+// `max(get_dimension_size(operand, dim) + raw_index, 0)` so negative indices
+// resolve against the runtime dimension size rather than the upper bound.
+// Otherwise returns a scalar constant with `wrapped_index`.
+mlir::MlirOp ResolveDynamicIndex(mlir::MlirOp operand, int64_t dim,
+                                 int64_t raw_index, int64_t wrapped_index);
+
+// Slices `operand` along any dimension where its static upper bound exceeds
+// `target`'s static upper bound, preserving runtime sizes on dimensions where
+// `target` is bounded dynamic and dropping bounds where `target` is static.
+//
+// Returns `operand` unchanged when every dimension's upper bound is already
+// `<= target`'s upper bound.
+mlir::MlirOp ClampToTargetBounds(mlir::MlirOp operand, mlir::MlirOp target);
 
 // Returns the bytecode of the module.
 absl::StatusOr<std::string> SerializeBytecode(mlir::ModuleOp module);
@@ -449,14 +487,20 @@ absl::StatusOr<mlir::MlirOp> MakeConstantLike(mlir::MlirOp input,
 
 // Returns an i1 mask of the elements that are not zero.
 //
+// Complex inputs are nonzero iff either the real or imaginary part is nonzero
+// (delegated recursively so complex64 inherits the f32 subnormal handling).
+//
 // For f32 the test is done on the bit pattern (sign bit cleared, so -0.0 stays
 // zero) because TPU float comparators flush subnormals to zero, unlike CPU and
-// CUDA. Every other type uses a plain float compare, which is already correct:
-// TPU widens f16 to f32 on entry, and f16 subnormals are normal f32 values.
+// CUDA.
 //
-// bf16 stays divergent. Its subnormals are f32 subnormals too, so that same
-// widening flushes them before any op of the computation runs and no lowering
-// can see them. See b/562066667.
+// For bf16, TPU flushes subnormals to zero before any op runs (b/562066667),
+// while host constant folding does not. Testing only the exponent bits
+// (`0x7F80` on the i16 bitcast) keeps host constant folding, TPU execution,
+// and the precompiled nonzero kernel consistent on bf16 subnormals and -0.0.
+//
+// Every other type uses a plain compare, which is already correct: TPU widens
+// f16 to f32 on entry, and f16 subnormals are normal f32 values.
 mlir::MlirOp GetNonzeroMask(mlir::MlirOp input);
 
 struct RngBitGeneratorResults {
@@ -584,6 +628,18 @@ absl::StatusOr<mlir::MlirOp> Iota(mlir::MlirOp reference_op,
                                   int64_t iota_dimension,
                                   mlir::Type element_type = nullptr);
 
+// Reshapes `input` to `output_dims`, handling both static and bounded dynamic
+// shapes. Uses `stablehlo.dynamic_reshape` when `output_dims` has multiple
+// bounded dynamic dimensions (or `input` has a degenerate bounded dimension of
+// upper bound 1), and `stablehlo.reshape` otherwise. When `output_sizes` is
+// provided, it supplies the runtime size of each output dimension as an i32
+// scalar; otherwise runtime sizes are derived from `output_dims` (requiring
+// bounded entries to have a valid `boundOp` and `boundOpDim >= 0`, as returned
+// by `GetDimensions`).
+[[nodiscard]] mlir::MlirOp Reshape(
+    mlir::MlirOp input, const mlir::stablehlo::Dimensions& output_dims,
+    absl::Span<const mlir::MlirOp> output_sizes = {});
+
 // Unsqueezes the input tensor by inserting a dimension of size 1 at the
 // given dimension.
 absl::StatusOr<mlir::MlirOp> Unsqueeze(mlir::MlirOp input, int64_t dim);
@@ -591,31 +647,9 @@ absl::StatusOr<mlir::MlirOp> Unsqueeze(mlir::MlirOp input, int64_t dim);
 absl::StatusOr<mlir::MlirOp> Squeeze(mlir::MlirOp input,
                                      absl::Span<const int64_t> dims);
 
-// Reshapes `op` to the result dimensions `output_dims` with a
-// `stablehlo.dynamic_reshape`, whose result may have several bounded
-// dimensions (unlike `stablehlo.reshape`). `output_sizes` holds the runtime
-// size of each result dimension as an i32 scalar. XLA's dynamic padder
-// handles the padding of the bounded dimensions. `output_dims` must not be
-// empty (a rank-0 result has no bounded dimension).
-mlir::MlirOp DynamicReshapeWithRuntimeSizes(
-    mlir::MlirOp op, const mlir::stablehlo::Dimensions& output_dims,
-    absl::Span<const mlir::MlirOp> output_sizes);
-
-// Returns the runtime size of each dimension in `dims` as an i32 scalar: the
-// size of its `boundOp` at `boundOpDim` (which must be set) if bounded, or a
-// constant `size` if static. E.g. for the `output_sizes` of
-// `DynamicReshapeWithRuntimeSizes`.
-std::vector<mlir::MlirOp> GetRuntimeSizes(
-    mlir::MlirBuilder& builder, const mlir::stablehlo::Dimensions& dims);
-
 // Flattens the input tensor to a single dimension.
 // Supports bounded dynamic flatten.
 mlir::MlirOp Flatten(mlir::MlirOp input);
-
-// Consumes the diagnostics of `diag_handler` and returns them formatted for an
-// error message. Never returns an empty string.
-std::string ConsumeMlirDiagnostics(
-    mlir::BaseScopedDiagnosticHandler& diag_handler);
 
 // Applies Numpy's broadcasting rules, if needed. See
 // https://numpy.org/devdocs//user/basics.broadcasting.html#broadcastable-arrays
@@ -683,11 +717,16 @@ absl::StatusOr<mlir::MlirOp> ConvertIfInteger(mlir::MlirOp op,
                                               mlir::ElementType target_dtype);
 
 // Converts an operand to `target_type`. Unlike
-// `mlir::stablehlo::ConvertElementType`, when converting a non-complex operand
-// to a complex target type (`COMPLEXF32` or `COMPLEXF64`), this casts the input
-// to the real component type and constructs the complex value explicitly with a
-// zero imaginary component. This avoids emitting direct `Convert(f64 -> c128)`
-// instructions that fail in `XPrecisionRewriter`.
+// `mlir::stablehlo::ConvertElementType`:
+// - When converting a non-complex operand to a complex target type
+//   (`COMPLEXF32` or `COMPLEXF64`), casts the input to the real component type
+//   and constructs the complex value explicitly with a zero imaginary
+//   component, avoiding direct `Convert(f64 -> c128)` instructions that fail in
+//   `XPrecisionRewriter`.
+// - When converting a complex operand to `PRED`, returns `GetNonzeroMask(op)`
+//   so elements with non-zero imaginary part evaluate to true.
+// - When converting a complex operand to another non-complex target type,
+//   extracts `stablehlo::Real(op)` first before converting to `target_type`.
 absl::StatusOr<mlir::MlirOp> ComplexSafeConvertElementType(
     mlir::MlirOp op, mlir::ElementType target_type);
 
@@ -760,7 +799,9 @@ template <int kArity, int kNumOutputs>
     if constexpr (kArity == kDynamicSize) {
       TT_ASSIGN_OR_RETURN(outputs, op_builder(inputs, builder));
     } else {
-      TT_RET_CHECK(inputs.size() == kArity, error::kInternal)
+      TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=op_dispatcher.h guarantees
+                     // inputs.size() == kArity
+          inputs.size() == kArity, error::kInternal)
           << "expected " << kArity << " inputs, got " << inputs.size();
       if constexpr (kArity == 0) {
         TT_ASSIGN_OR_RETURN(outputs, op_builder(builder));
@@ -828,6 +869,84 @@ absl::StatusOr<DynamicMlirOpResults> ToResultVector(
 absl::StatusOr<mlir::stablehlo::Dimensions> InferBroadcastDimensions(
     absl::Span<const mlir::stablehlo::DimensionInfo> lhs_dims,
     absl::Span<const mlir::stablehlo::DimensionInfo> rhs_dims);
+
+// Describes how a trailing dimension of a batched matrix op's output relates to
+// the input matrix's row (`M`, dim `rank - 2`) and column (`N`, dim `rank - 1`)
+// dimensions.
+enum class MatrixDimKind {
+  // Static dimension unchanged from `static_builder`'s output.
+  kStatic,
+  // Matches the input's row dimension `M` (`rank - 2`).
+  kRows,
+  // Matches the input's column dimension `N` (`rank - 1`).
+  kCols,
+  // Matches `min(M, N)`.
+  kMinRowsCols,
+};
+
+// Controls whether a batched matrix op's output inherits the input's leading
+// batch dimensions.
+enum class MatrixBatchMode {
+  // Prepends the input's batch dimensions (`0..rank-3`) before `trailing_dims`.
+  kInheritInputBatch,
+  // Omits input batch dimensions, e.g. for fixed-shape outputs such as
+  // `mode == "r"`'s `{0}` `Q` tensor.
+  kNoBatchDims,
+};
+
+// Describes the output shape structure of a batched matrix op passed to
+// `RunBatchedMatrixOpAtStaticBounds`. The output rank is
+// `(batch_mode == kInheritInputBatch ? input_batch_rank : 0) +
+// trailing_dims.size()`, with each trailing dimension restored according to
+// its `MatrixDimKind`.
+struct MatrixOutputSpec {
+  llvm::SmallVector<MatrixDimKind, 2> trailing_dims;
+  MatrixBatchMode batch_mode = MatrixBatchMode::kInheritInputBatch;
+};
+
+// Runs `static_builder` on `input` (of shape `(B..., M, N)`) made static at its
+// upper bounds with out-of-bounds elements zeroed, then restores bounded
+// dynamic batch and matrix dimension sizes on each output according to
+// `output_specs`. If `input` already has a static shape, calls `static_builder`
+// directly.
+absl::StatusOr<DynamicMlirOpResults> RunBatchedMatrixOpAtStaticBounds(
+    mlir::MlirOp input, absl::Span<const MatrixOutputSpec> output_specs,
+    NAryMlirOpBuilder<1, kDynamicSize> static_builder);
+
+template <int kNumOutputs>
+absl::StatusOr<MlirOpResults<kNumOutputs>> RunBatchedMatrixOpAtStaticBounds(
+    mlir::MlirOp input,
+    const std::array<MatrixOutputSpec, kNumOutputs>& output_specs,
+    NAryMlirOpBuilder<1, kNumOutputs> static_builder) {
+  TT_ASSIGN_OR_RETURN(
+      DynamicMlirOpResults dyn_results,
+      RunBatchedMatrixOpAtStaticBounds(
+          input, output_specs,
+          [static_builder =
+               std::move(static_builder)](mlir::MlirOp static_input)
+              -> absl::StatusOr<DynamicMlirOpResults> {
+            TT_ASSIGN_OR_RETURN(MlirOpResults<kNumOutputs> results,
+                                static_builder(static_input));
+            if constexpr (kNumOutputs == 1) {
+              return DynamicMlirOpResults{results};
+            } else {
+              return DynamicMlirOpResults(results.begin(), results.end());
+            }
+          }));
+  ABSL_CHECK_EQ(  // CRASH_OK=internal invariant.
+      static_cast<int64_t>(dyn_results.size()), kNumOutputs)
+      << "Expected " << kNumOutputs << " outputs, got " << dyn_results.size()
+      << ". This is a TorchTPU bug.";
+  if constexpr (kNumOutputs == 1) {
+    return dyn_results[0];
+  } else {
+    std::array<mlir::MlirOp, kNumOutputs> out;
+    for (int i = 0; i < kNumOutputs; ++i) {
+      out[i] = dyn_results[i];
+    }
+    return out;
+  }
+}
 
 // Builds a module name from the current Python stack frame.
 // In most cases this frame is the one that triggered a materialization.
@@ -923,7 +1042,8 @@ absl::StatusOr<mlir::MlirOp> BuildRngStateUpdateShlo(mlir::MlirOp state,
 //  - Collapse: [AxBxC] -> [A*BxC]
 //  - Flatten: [AxBxC] -> [A*B*C] (special case of collapse, full collapse)
 //  - Expand:   [A*B] -> [AxB]
-//  - TransposeLike: [Ax1xBx1] -> [1xAx1xB] (only 1s can move around)
+//  - TransposeLike: [Ax1xBx1] -> [1xAx1xB] or [AxBx1xC] -> [Ax1x1xBxC]
+//                   (size-1 dims can be added, removed, or moved around)
 //
 // This list may expand as support is added for other reshape types, such as:
 //   - [AxB] -> [AxB] no-op
@@ -966,29 +1086,23 @@ absl::StatusOr<ReshapeReassociation> GetReshapeReassociation(
     const Dimensions& static_shape_before,
     const Dimensions& static_shape_after);
 
-// Reshapes the input op to the output shape.
+// Reshapes `op` according to the transition from `static_shape_before` to
+// `static_shape_after`.
 //
-// For static input op:
-//  - Reshape falls back to stablehlo::Reshape and `static_shape_before` is
-//    ignored.
+// For static `op`, reshapes directly to `static_shape_after` and ignores
+// `static_shape_before`.
 //
-// For dynamic input op:
-//  - Reshape first determines association between static input shape and output
-//    shape and based on that propagates the bounds of dynamic dimension to the
-//    output op using stablehlo::Reshape.
-// - A valid reshape is performed iff:
-//   - There must be an affine reassociation (contiguous collapse_shape or
-//     expand_shape) between the input and output static shapes. For example:
-//       - [a, b, c] -> [a*b, c] is valid (collapse_shape)
-//       - [a, b*c] -> [a, b, c] is valid (expand_shape)
-//       - [a, b, c] -> [c, a*b] is not.
-//   - The input tensor must have a single dynamic dimension.
-//   - The dynamic dimension must not expand to multiple dimensions after the
-//     reshape. For example, when dimension 0 is dynamic:
-//       - [a*b, c] -> [a, b, c] is invalid
-//   - Arbitrary squeezes and unsqueezes are allowed.
-//       - [1, a, b, 1] -> [a, 1, 1, b] is valid.
-//
+// For bounded dynamic `op` (one or more bounded dimensions), uses
+// `static_shape_before` (same rank as `op`) and `static_shape_after` to infer
+// the dimension mapping and propagate upper bounds from `op` to the output.
+// Supported transitions (others return `error::kInvalidArgument`):
+//   - Full flatten to rank 1 (e.g., `[a, b, c] -> [a*b*c]`).
+//   - Adding, removing, or moving size-1 dims while preserving non-1 dim order
+//     (e.g., `[1, a, b, 1] -> [a, 1, 1, b]`, `[a, b, 1, c] -> [a, 1, 1, b,
+//     c]`).
+//   - Contiguous collapse or expand (e.g., `[a, b, c] -> [a*b, c]`,
+//     `[a, b*c] -> [a, b, c]`), provided each expanded bounded dim maps to a
+//     single output dim or a group with exactly one non-unit (`!= 1`) dim.
 absl::StatusOr<mlir::MlirOp> ReshapeFromStaticDimensions(
     mlir::MlirOp op, const Dimensions& static_shape_before,
     const Dimensions& static_shape_after);

@@ -19,11 +19,12 @@ import os
 from unittest import mock
 
 from absl.testing import absltest
+from absl.testing import parameterized
 from tests import error_coverage_lib
 from tests import repo_paths
 
 
-class GetErrorMacroLocsTest(absltest.TestCase):  # ABSLTEST_OK=No RNG used.
+class GetErrorMacroLocsTest(parameterized.TestCase):  # ABSLTEST_OK=No RNG used.
 
   def test_skips_test_files(self):
     self.assertEqual(error_coverage_lib.get_error_macro_locs("foo_test.cc"), [])
@@ -60,6 +61,110 @@ absl::Status Foo(int x) {
             (13, False, "TT_RET_CHECK"),
         ],
     )
+
+  def test_ignores_multiline_block_comments_but_keeps_string_literals(self):
+    cpp_file = self.create_tempfile(
+        "comments.cc",
+        content="""\
+/*
+  return TT_ERROR(error::kInternal);
+  #if TT_TORCH_VERSION_GE(2, 16)
+*/
+absl::Status Foo() {
+  const char* s = "/* not a comment";
+  return TT_ERROR(error::kInvalidArgument) << s;
+}
+absl::Status Bar() {
+  /* inline comment */ return TT_RET_CHECK(false, error::kInternal);
+}
+""",
+    )
+    locs = error_coverage_lib.get_error_macro_locs(
+        cpp_file.full_path, torch_version=(2, 14)
+    )
+    self.assertEqual(
+        [(loc.line_num, loc.macro) for loc in locs],
+        [(7, "TT_ERROR"), (10, "TT_RET_CHECK")],
+    )
+
+  def test_multiline_define_with_block_comment_continuations(self):
+    cpp_file = self.create_tempfile(
+        "macro_comment.h",
+        content="""\
+#define MY_KERNEL(x) \\
+  /* Multi-line block comment inside a macro \\
+   * with trailing backslash continuations. \\
+   */ \\
+  do { \\
+    if (!(x)) { \\
+      return TT_ERROR(error::kInternal); \\
+    } \\
+  } while (0)
+
+absl::Status RealFunc() {
+  return TT_ERROR(error::kInvalidArgument);
+}
+""",
+    )
+    locs = error_coverage_lib.get_error_macro_locs(
+        cpp_file.full_path, torch_version=(2, 16)
+    )
+    self.assertEqual(
+        [(loc.line_num, loc.macro) for loc in locs],
+        [(12, "TT_ERROR")],
+    )
+
+  @parameterized.named_parameters(
+      ("older_2_14", (2, 14), [2, 11, 14, 23, 30, 32]),
+      ("middle_2_15", (2, 15), [2, 9, 18, 23, 27, 30, 32]),
+      ("newer_2_16", (2, 16), [2, 6, 21, 23, 27, 30, 32]),
+      ("unfiltered", None, [2, 6, 9, 11, 14, 18, 21, 23, 27, 30, 32]),
+  )
+  def test_filters_torch_version_preprocessor_branches(
+      self, torch_version, expected_lines
+  ):
+    cpp_file = self.create_tempfile(
+        "versioned.cc",
+        content="""\
+absl::Status Always() {
+  return TT_ERROR(error::kInternal);
+}
+#if TT_TORCH_VERSION_GE(2, 16)  // trailing comment
+absl::Status V16() {
+  return TT_ERROR(error::kInvalidArgument);
+}
+#elif TT_TORCH_VERSION_GE(2, 15)
+absl::Status V15() { return TT_RET_CHECK(false, error::kInternal); }
+#else
+absl::Status Old() { return TT_CHECK_THROW(false, error::kInternal); }
+#endif
+#if !TT_TORCH_VERSION_GE(2, 15)
+absl::Status Pre15() { return TT_ERROR(error::kInternal); }
+#endif
+#if TT_TORCH_VERSION_GE(2, 15) && \\
+    !TT_TORCH_VERSION_GE(2, 16)
+absl::Status Only15() { return TT_ERROR(error::kInternal); }
+#endif
+#if defined(FOO) && TT_TORCH_VERSION_GE(2, 16)
+absl::Status FooAnd16() { return TT_ERROR(error::kInternal); }
+#else
+absl::Status NotFooOrOld() { return TT_ERROR(error::kInternal); }
+#endif
+#if !(TT_TORCH_VERSION_GE(2, 15) && TT_TORCH_VERSION_GE(2, 14))
+#else
+absl::Status Inverted() { return TT_ERROR(error::kInternal); }
+#endif
+#ifdef UNKNOWN_FEATURE
+absl::Status UnknownA() { return TT_ERROR(error::kInternal); }
+#else
+absl::Status UnknownB() { return TT_ERROR(error::kInternal); }
+#endif
+""",
+    )
+    locs = error_coverage_lib.get_error_macro_locs(
+        cpp_file.full_path, torch_version=torch_version
+    )
+    self.assertEqual([loc.line_num for loc in locs], expected_lines)
 
 
 class CanonicalizePathTest(absltest.TestCase):  # ABSLTEST_OK=No RNG used.
@@ -190,6 +295,106 @@ class GetFileToLocsTest(absltest.TestCase):  # ABSLTEST_OK=No RNG used.
     ):
       error_coverage_lib.get_file_to_locs(repo_root)
 
+  def test_tracks_files_whose_coverable_macros_are_all_version_gated(self):
+    repo_root = self.create_tempdir().full_path
+    self._create_file(
+        repo_root,
+        "csrc/ops/gated.cc",
+        "#if TT_TORCH_VERSION_GE(2, 16)\n"
+        "absl::Status F() { return TT_ERROR(error::kInternal); }\n"
+        "#endif\n",
+    )
+    self._create_file(
+        repo_root,
+        "csrc/ops/mixed.cc",
+        "absl::Status G() { TT_RETURN_IF_ERROR(absl::OkStatus()); }\n"
+        "#if TT_TORCH_VERSION_GE(2, 16)\n"
+        "absl::Status H() { return TT_ERROR(error::kInternal); }\n"
+        "#endif\n",
+    )
+    self._create_file(
+        repo_root,
+        "csrc/ops/partial.cc",
+        "absl::Status A() { return TT_ERROR(error::kInternal); }\n"
+        "#if TT_TORCH_VERSION_GE(2, 16)\n"
+        "absl::Status B() { return TT_ERROR(error::kInternal); }\n"
+        "#endif\n",
+    )
+    self._create_file(
+        repo_root,
+        "csrc/ops/no_coverable.cc",
+        "absl::Status C() { TT_RETURN_IF_ERROR(absl::OkStatus()); }\n",
+    )
+    self._create_file(
+        repo_root,
+        "google/csrc/internal_gated.cc",
+        "#if TT_TORCH_VERSION_GE(2, 16)\n"
+        "absl::Status D() { return TT_ERROR(error::kInternal); }\n"
+        "#endif\n",
+    )
+
+    scan_old = error_coverage_lib.scan_repo_error_macros(
+        repo_root, torch_version=(2, 14)
+    )
+    self.assertCountEqual(
+        scan_old.file_to_locs.keys(),
+        [
+            "csrc/ops/mixed.cc",
+            "csrc/ops/partial.cc",
+            "csrc/ops/no_coverable.cc",
+        ],
+    )
+    self.assertCountEqual(
+        scan_old.version_gated_files,
+        ["csrc/ops/gated.cc", "csrc/ops/mixed.cc", "csrc/ops/partial.cc"],
+    )
+
+    scan_new = error_coverage_lib.scan_repo_error_macros(
+        repo_root, torch_version=(2, 16)
+    )
+    self.assertCountEqual(
+        scan_new.file_to_locs.keys(),
+        [
+            "csrc/ops/gated.cc",
+            "csrc/ops/mixed.cc",
+            "csrc/ops/partial.cc",
+            "csrc/ops/no_coverable.cc",
+        ],
+    )
+    self.assertEmpty(scan_new.version_gated_files)
+
+  def test_legacy_else_and_negated_branches_not_version_gated_on_latest(self):
+    repo_root = self.create_tempdir().full_path
+    self._create_file(
+        repo_root,
+        "csrc/ops/if_else.cc",
+        "#if TT_TORCH_VERSION_GE(2, 16)\n"
+        "absl::Status NewPath() { return TT_ERROR(error::kInternal); }\n"
+        "#else\n"
+        "absl::Status OldPath() { return TT_ERROR(error::kInternal); }\n"
+        "#endif\n",
+    )
+    self._create_file(
+        repo_root,
+        "csrc/ops/legacy_only.cc",
+        "#if !TT_TORCH_VERSION_GE(2, 15)\n"
+        "absl::Status Legacy() { return TT_ERROR(error::kInternal); }\n"
+        "#endif\n",
+    )
+
+    scan_old = error_coverage_lib.scan_repo_error_macros(
+        repo_root, torch_version=(2, 14)
+    )
+    self.assertEqual(scan_old.version_gated_files, {"csrc/ops/if_else.cc"})
+
+    scan_latest = error_coverage_lib.scan_repo_error_macros(
+        repo_root, torch_version=(2, 16)
+    )
+    self.assertEmpty(scan_latest.version_gated_files)
+    self.assertCountEqual(
+        scan_latest.file_to_locs.keys(), ["csrc/ops/if_else.cc"]
+    )
+
 
 class GetPerFileCoverageTest(absltest.TestCase):  # ABSLTEST_OK=No RNG used.
 
@@ -208,9 +413,7 @@ class GetPerFileCoverageTest(absltest.TestCase):  # ABSLTEST_OK=No RNG used.
     [coverage] = error_coverage_lib.get_per_file_coverage(file_to_locs, covered)
 
     self.assertEqual(coverage.cpp_file, "csrc/foo.cc")
-    self.assertEqual(
-        coverage.to_dict(), {"infeasible": 1, "remaining": 1, "total": 3}
-    )
+    self.assertEqual(coverage.to_dict(), {"infeasible": 1, "total": 3})
 
 
 class RunCovTestsTest(absltest.TestCase):  # ABSLTEST_OK=No RNG used.
@@ -306,15 +509,15 @@ class CoverageDataTest(absltest.TestCase):  # ABSLTEST_OK=No RNG used.
 
   def test_load_reads_the_stats_of_each_file(self):
     path = self._write(
-        "csrc/a.cc: {remaining: 1, total: 2, infeasible: 0}\n"
-        "csrc/b.cc: {remaining: 0, total: 1, infeasible: 1}\n"
+        "csrc/a.cc: {total: 2, infeasible: 0}\n"
+        "csrc/b.cc: {total: 1, infeasible: 1}\n"
     )
 
     self.assertEqual(
         error_coverage_lib.load_coverage_data(path),
         {
-            "csrc/a.cc": {"infeasible": 0, "remaining": 1, "total": 2},
-            "csrc/b.cc": {"infeasible": 1, "remaining": 0, "total": 1},
+            "csrc/a.cc": {"infeasible": 0, "total": 2},
+            "csrc/b.cc": {"infeasible": 1, "total": 1},
         },
     )
 
@@ -335,7 +538,7 @@ class CoverageDataTest(absltest.TestCase):  # ABSLTEST_OK=No RNG used.
       error_coverage_lib.load_coverage_data(path)
 
   def test_format_file_adds_the_license_header(self):
-    data = {"csrc/a.cc": {"infeasible": 0, "remaining": 3, "total": 4}}
+    data = {"csrc/a.cc": {"infeasible": 0, "total": 4}}
 
     content = error_coverage_lib.format_coverage_data_file(data)
 
@@ -346,7 +549,7 @@ class CoverageDataTest(absltest.TestCase):  # ABSLTEST_OK=No RNG used.
     )
 
   def test_formatted_file_round_trips_through_load(self):
-    data = {"csrc/a.cc": {"infeasible": 0, "remaining": 3, "total": 4}}
+    data = {"csrc/a.cc": {"infeasible": 0, "total": 4}}
     path = self._write(error_coverage_lib.format_coverage_data_file(data))
 
     self.assertEqual(error_coverage_lib.load_coverage_data(path), data)
@@ -354,11 +557,11 @@ class CoverageDataTest(absltest.TestCase):  # ABSLTEST_OK=No RNG used.
   def test_dump_writes_one_sorted_line_per_file(self):
     self.assertEqual(
         error_coverage_lib.dump_coverage_data({
-            "csrc/b.cc": {"total": 2, "remaining": 1, "infeasible": 0},
-            "csrc/a.cc": {"total": 1, "remaining": 0, "infeasible": 1},
+            "csrc/b.cc": {"total": 2, "infeasible": 0},
+            "csrc/a.cc": {"total": 1, "infeasible": 1},
         }),
-        "csrc/a.cc: {remaining: 0, total: 1, infeasible: 1}\n"
-        "csrc/b.cc: {remaining: 1, total: 2, infeasible: 0}\n",
+        "csrc/a.cc: {total: 1, infeasible: 1}\n"
+        "csrc/b.cc: {total: 2, infeasible: 0}\n",
     )
 
 
@@ -376,16 +579,16 @@ def _coverage(
   )
 
 
-def _stats(infeasible: int, remaining: int, total: int) -> Mapping[str, int]:
-  return {"infeasible": infeasible, "remaining": remaining, "total": total}
+def _stats(infeasible: int, total: int) -> Mapping[str, int]:
+  return {"infeasible": infeasible, "total": total}
 
 
 class CheckCoverageTest(absltest.TestCase):  # ABSLTEST_OK=No RNG used.
 
   def test_passes_when_the_baseline_matches(self):
     result = error_coverage_lib.check_coverage(
-        {"csrc/a.cc": _stats(infeasible=1, remaining=1, total=3)},
-        [_coverage("csrc/a.cc", [1, 2, 3], covered=[1], infeasible=[3])],
+        {"csrc/a.cc": _stats(infeasible=1, total=3)},
+        [_coverage("csrc/a.cc", [1, 2, 3], covered=[1, 2], infeasible=[3])],
     )
 
     self.assertEqual(result.regressions, [])
@@ -393,17 +596,18 @@ class CheckCoverageTest(absltest.TestCase):  # ABSLTEST_OK=No RNG used.
     self.assertEqual(result.infeasible_but_covered, [])
     self.assertEqual(result.warnings, [])
 
-  def test_reports_a_regression_with_the_before_and_after_counts(self):
+  def test_reports_a_regression_when_macros_are_uncovered(self):
     result = error_coverage_lib.check_coverage(
-        {"csrc/a.cc": _stats(infeasible=0, remaining=1, total=3)},
+        {"csrc/a.cc": _stats(infeasible=0, total=3)},
         [_coverage("csrc/a.cc", [1, 2, 3], covered=[1])],
     )
 
     [regression] = result.regressions
     self.assertIn("csrc/a.cc has an error coverage regression", regression)
-    self.assertIn("Before, 1 such macros", regression)
-    self.assertIn("2 such macros in the file are uncovered", regression)
+    self.assertIn("2 error macros in the file are uncovered", regression)
     self.assertIn("csrc/a.cc:2: TO BE COVERED", regression)
+    self.assertIn("csrc/a.cc:3: TO BE COVERED", regression)
+    self.assertIn("Make sure all 2 of them are covered", regression)
     self.assertEqual(result.outdated, [])
 
   def test_reports_uncovered_macros_in_a_file_missing_from_the_baseline(self):
@@ -417,26 +621,11 @@ class CheckCoverageTest(absltest.TestCase):  # ABSLTEST_OK=No RNG used.
     self.assertIn("csrc/new.cc:9: TO BE COVERED", regression)
     self.assertEqual(result.outdated, [])
 
-  def test_reports_an_outdated_baseline_when_coverage_improved(self):
-    result = error_coverage_lib.check_coverage(
-        {"csrc/a.cc": _stats(infeasible=0, remaining=3, total=3)},
-        [_coverage("csrc/a.cc", [1, 2, 3], covered=[1, 2])],
-    )
-
-    self.assertEqual(result.regressions, [])
-    [outdated] = result.outdated
-    self.assertIn("csrc/a.cc", outdated)
-    self.assertIn("expects 3 uncovered error macros", outdated)
-    self.assertIn("only 1", outdated)
-    self.assertIn("Lower its `remaining` from 3 to 1", outdated)
-
   def test_reports_an_outdated_entry_for_a_gone_file(self):
     result = error_coverage_lib.check_coverage(
         {
-            "csrc/gone.cc": _stats(infeasible=0, remaining=2, total=4),
-            "csrc/gone_and_covered.cc": _stats(
-                infeasible=1, remaining=0, total=4
-            ),
+            "csrc/gone.cc": _stats(infeasible=0, total=4),
+            "csrc/gone_and_covered.cc": _stats(infeasible=1, total=4),
         },
         [],
     )
@@ -458,7 +647,7 @@ class CheckCoverageTest(absltest.TestCase):  # ABSLTEST_OK=No RNG used.
     actual = error_coverage_lib.get_per_file_coverage(file_to_locs, set())
 
     result = error_coverage_lib.check_coverage(
-        {"csrc/a.cc": _stats(infeasible=0, remaining=0, total=1)}, actual
+        {"csrc/a.cc": _stats(infeasible=0, total=1)}, actual
     )
 
     [outdated] = result.outdated
@@ -467,7 +656,7 @@ class CheckCoverageTest(absltest.TestCase):  # ABSLTEST_OK=No RNG used.
 
   def test_reports_infeasible_macros_that_are_covered(self):
     result = error_coverage_lib.check_coverage(
-        {"csrc/a.cc": _stats(infeasible=2, remaining=0, total=3)},
+        {"csrc/a.cc": _stats(infeasible=2, total=3)},
         [_coverage("csrc/a.cc", [1, 2, 3], covered=[1, 2], infeasible=[2, 3])],
     )
 
@@ -489,8 +678,8 @@ class CheckCoverageTest(absltest.TestCase):  # ABSLTEST_OK=No RNG used.
 
   def test_only_warns_about_total_and_infeasible_drift(self):
     result = error_coverage_lib.check_coverage(
-        {"csrc/a.cc": _stats(infeasible=2, remaining=1, total=9)},
-        [_coverage("csrc/a.cc", [1, 2, 3], covered=[1], infeasible=[3])],
+        {"csrc/a.cc": _stats(infeasible=2, total=9)},
+        [_coverage("csrc/a.cc", [1, 2, 3], covered=[1, 2], infeasible=[3])],
     )
 
     self.assertEqual(result.regressions, [])
@@ -499,6 +688,23 @@ class CheckCoverageTest(absltest.TestCase):  # ABSLTEST_OK=No RNG used.
     self.assertIn("csrc/a.cc", warning)
     self.assertIn("total=9, infeasible=2", warning)
     self.assertIn("total=3, infeasible=1", warning)
+
+  def test_warns_instead_of_failing_outdated_for_version_gated_files(self):
+    result = error_coverage_lib.check_coverage(
+        {
+            "csrc/gated.cc": _stats(infeasible=0, total=2),
+            "csrc/deleted.cc": _stats(infeasible=0, total=1),
+        },
+        [],
+        ignored_outdated_files={"csrc/gated.cc"},
+    )
+
+    self.assertEqual(result.regressions, [])
+    [outdated] = result.outdated
+    self.assertIn("csrc/deleted.cc", outdated)
+    [warning] = result.warnings
+    self.assertIn("csrc/gated.cc", warning)
+    self.assertIn("skipping outdated check", warning)
 
 
 class FailureMessageTest(absltest.TestCase):  # ABSLTEST_OK=No RNG used.
@@ -535,6 +741,7 @@ class FailureMessageTest(absltest.TestCase):  # ABSLTEST_OK=No RNG used.
     self.assertIn("REGRESSION IN csrc/a.cc", message)
     self.assertIn("tests/errors_test.py", message)
     self.assertIn("ERROR_COV_INFEASIBLE", message)
+    self.assertNotIn(error_coverage_lib.COVERAGE_DATA_PATH, message)
 
   def test_explains_infeasible_macros_that_are_covered(self):
     result = self._result(infeasible_but_covered=["csrc/a.cc:2"])
@@ -591,6 +798,233 @@ class UpdateCommandTest(absltest.TestCase):  # ABSLTEST_OK=No RNG used.
     self.assertIn("bazel test ", command)
     self.assertIn("//tests:error_coverage_test", command)
     self.assertIn("--test_arg=--print_coverage_data", command)
+
+
+class PythonErrorCoverageTest(absltest.TestCase):  # ABSLTEST_OK=No RNG used.
+
+  def test_canonicalizes_oss_python_overlay_path(self):
+    self.assertEqual(
+        error_coverage_lib.canonicalize_path(
+            "oss/torch_tpu/_internal/distributed/multiprocessing.py"
+        ),
+        "_internal/distributed/multiprocessing.py",
+    )
+    self.assertEqual(
+        error_coverage_lib.canonicalize_path(
+            "src/torch_tpu/_internal/profiler/profiler_config.py"
+        ),
+        "_internal/profiler/profiler_config.py",
+    )
+
+  def test_get_py_error_locs_scans_raises_and_infeasible_comments(self):
+    py_path = self.create_tempfile(
+        "sample.py",
+        content=(
+            "def f(x):\n  if x < 0:\n    raise ValueError(\n        'bad'\n   "
+            " )\n  if x == 0:\n    raise RuntimeError('unreachable')  #"
+            " ERROR_COV_INFEASIBLE=defensive\n  try:\n    return 1 / x\n "
+            " except ZeroDivisionError as exc:\n    if x == 1:\n      raise\n  "
+            "  raise exc from None\n"
+        ),
+    ).full_path
+
+    locs = error_coverage_lib.get_py_error_locs(py_path)
+    self.assertEqual(
+        [
+            (loc.line_num, loc.end_line_num, loc.cov_feasible, loc.macro)
+            for loc in locs
+        ],
+        [
+            (3, 5, True, "PY_RAISE"),
+            (7, 7, False, "PY_RAISE"),
+        ],
+    )
+
+  def test_get_py_error_locs_skips_generated_pywrap_shim(self):
+    py_path = self.create_tempfile(
+        "shim.py",
+        content=(
+            "def __try_import():\n"
+            '  raise RuntimeError("Could not import original test/binary'
+            ' location")\n'
+        ),
+    ).full_path
+    self.assertEmpty(error_coverage_lib.get_py_error_locs(py_path))
+
+  def test_python_multiline_span_coverage_matching(self):
+    file_to_locs = {
+        "_internal/foo.py": [
+            error_coverage_lib.ErrorMacroLine(
+                3, True, "PY_RAISE", end_line_num=5
+            ),
+        ]
+    }
+    # Line 4 is inside the multiline raise [3, 5], so it covers line 3.
+    covered = {error_coverage_lib.SourceLoc("_internal/foo.py", 4)}
+    per_file = error_coverage_lib.get_per_file_coverage(file_to_locs, covered)
+    self.assertEqual(per_file[0].covered_locs, [3])
+    self.assertEmpty(per_file[0].to_cover_locs)
+
+    # Line 6 is outside [3, 5], so it must not falsely cover line 3.
+    not_covered = {error_coverage_lib.SourceLoc("_internal/foo.py", 6)}
+    per_file = error_coverage_lib.get_per_file_coverage(
+        file_to_locs, not_covered
+    )
+    self.assertEmpty(per_file[0].covered_locs)
+    self.assertEqual(per_file[0].to_cover_locs, [3])
+
+  def test_check_coverage_ratchets_python_not_covered(self):
+    expected = {
+        "_internal/foo.py": {"total": 3, "infeasible": 0, "not_covered": 2},
+    }
+    # Matches baseline cap (2 uncovered) -> passes.
+    actual_ok = [
+        error_coverage_lib.CoverageForFile(
+            "_internal/foo.py",
+            locs=[1, 2, 3],
+            covered_locs=[1],
+            infeasible_locs=[],
+        )
+    ]
+    res_ok = error_coverage_lib.check_coverage(expected, actual_ok)
+    self.assertEmpty(res_ok.regressions)
+
+    # Exceeds baseline cap (3 uncovered > 2) -> fails.
+    actual_regressed = [
+        error_coverage_lib.CoverageForFile(
+            "_internal/foo.py",
+            locs=[1, 2, 3],
+            covered_locs=[],
+            infeasible_locs=[],
+        )
+    ]
+    res_reg = error_coverage_lib.check_coverage(expected, actual_regressed)
+    self.assertLen(res_reg.regressions, 1)
+
+    # Brand-new .py file with uncovered raises -> fails.
+    actual_new = [
+        error_coverage_lib.CoverageForFile(
+            "_internal/new_mod.py",
+            locs=[10],
+            covered_locs=[],
+            infeasible_locs=[],
+        )
+    ]
+    res_new = error_coverage_lib.check_coverage({}, actual_new)
+    self.assertLen(res_new.regressions, 1)
+
+  def test_is_library_py_rel_path_and_iter_library_py_files_exclusions(self):
+    self.assertTrue(
+        error_coverage_lib.is_library_py_rel_path("_internal/foo.py")
+    )
+    self.assertTrue(
+        error_coverage_lib.is_library_py_rel_path("oss/torch_tpu/bar.py")
+    )
+    excluded = [
+        "csrc/foo.cc",
+        "oss/noxfile.py",
+        "docs/conf.py",
+        "examples/demo.py",
+        "google/tools/helper.py",
+        "oss/bazel/rules.py",
+        "oss/ci/run.py",
+        "oss/tools/check.py",
+        "perflab/run.py",
+        "prototypes/exp.py",
+        "tests/error_testing.py",
+        "_internal/benchmarks/bench.py",
+        "_internal/examples/sample.py",
+        "_internal/foo_test.py",
+        "_internal/foo_test_utils.py",
+        "_internal/test_utils.py",
+        "_internal/test_fixtures.py",
+        "_internal/test_helper.py",
+    ]
+    for path in excluded:
+      with self.subTest(path=path):
+        self.assertFalse(error_coverage_lib.is_library_py_rel_path(path))
+
+    repo_root = self.create_tempdir().full_path
+    for rel in [
+        "_internal/lib.py",
+        "oss/torch_tpu/overlay.py",
+        "tests/some_test.py",
+        "google/internal.py",
+        "oss/noxfile.py",
+        "_internal/benchmarks/b.py",
+        "blaze-out/gen.py",
+        "bazel-bin/gen.py",
+        ".git/hook.py",
+        "venv/pkg.py",
+    ]:
+      full_path = os.path.join(repo_root, rel)
+      os.makedirs(os.path.dirname(full_path), exist_ok=True)
+      with open(full_path, "w", encoding="utf-8") as f:
+        f.write("x = 1\n")
+
+    found = error_coverage_lib.iter_library_py_files(repo_root)
+    self.assertEqual(
+        [canonical for canonical, _ in found],
+        ["_internal/lib.py", "overlay.py"],
+    )
+
+  def test_coverage_for_file_to_dict_omits_zero_not_covered(self):
+    fully_covered_py = error_coverage_lib.CoverageForFile(
+        "_internal/foo.py",
+        locs=[1, 2],
+        covered_locs=[1],
+        infeasible_locs=[2],
+    )
+    self.assertEqual(fully_covered_py.to_dict(), {"infeasible": 1, "total": 2})
+
+    partial_py = error_coverage_lib.CoverageForFile(
+        "_internal/foo.py",
+        locs=[1, 2, 3],
+        covered_locs=[1],
+        infeasible_locs=[2],
+    )
+    self.assertEqual(
+        partial_py.to_dict(), {"infeasible": 1, "total": 3, "not_covered": 1}
+    )
+
+    uncovered_cpp = error_coverage_lib.CoverageForFile(
+        "csrc/foo.cc",
+        locs=[1, 2],
+        covered_locs=[1],
+        infeasible_locs=[],
+    )
+    self.assertEqual(uncovered_cpp.to_dict(), {"infeasible": 0, "total": 2})
+
+  def test_check_coverage_rejects_cpp_not_covered_and_warns_on_py_improvement(
+      self,
+  ):
+    expected_cpp = {
+        "csrc/foo.cc": {"total": 1, "infeasible": 0, "not_covered": 1},
+    }
+    actual_cpp = [
+        error_coverage_lib.CoverageForFile(
+            "csrc/foo.cc", locs=[1], covered_locs=[1], infeasible_locs=[]
+        )
+    ]
+    res_cpp = error_coverage_lib.check_coverage(expected_cpp, actual_cpp)
+    self.assertLen(res_cpp.regressions, 1)
+    self.assertIn("forbidden `not_covered`", res_cpp.regressions[0])
+
+    expected_py = {
+        "_internal/foo.py": {"total": 3, "infeasible": 0, "not_covered": 2},
+    }
+    actual_py = [
+        error_coverage_lib.CoverageForFile(
+            "_internal/foo.py",
+            locs=[1, 2, 3],
+            covered_locs=[1, 2],
+            infeasible_locs=[],
+        )
+    ]
+    res_py = error_coverage_lib.check_coverage(expected_py, actual_py)
+    self.assertEmpty(res_py.regressions)
+    self.assertLen(res_py.warnings, 1)
+    self.assertIn("not_covered improved from 2 to 1", res_py.warnings[0])
 
 
 if __name__ == "__main__":

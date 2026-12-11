@@ -77,6 +77,7 @@ from absl import flags
 from absl import logging
 import torch
 import torch_tpu
+from torch_tpu._internal import warnings as tt_warnings
 from torch_tpu._internal.utils import annotations
 from tests import repo_paths
 import yaml
@@ -828,7 +829,9 @@ def _invoke_with_cpp_warning_capture(callback: Any) -> Any:
 
 
 def _probe_accelerator_callable(
-    callable_obj: Any, probe_cache: MutableMapping[int, bool]
+    callable_obj: Any,
+    probe_cache: MutableMapping[int, bool],
+    experimental_apis: set[int] | None = None,
 ) -> bool:
   """Probes a `torch.accelerator` callable or class at runtime to check TPU support.
 
@@ -842,6 +845,8 @@ def _probe_accelerator_callable(
       callable_obj: The function or class to probe.
       probe_cache: Memoization map keyed by `id(callable_obj)` to avoid
         re-probing identical callables re-exported across submodules.
+      experimental_apis: Optional set collecting `id(callable_obj)` for APIs
+        whose probe emitted an `ExperimentalApi` warning.
 
   Returns:
       True if the API is implemented for TPU, False otherwise.
@@ -878,8 +883,15 @@ def _probe_accelerator_callable(
         and hasattr(res, "__enter__")
         and hasattr(res, "__exit__")
     ):
-      with res:
-        pass
+      # PyTorch 2.12 added torch._C._acceleratorGraph; graphs must be captured
+      # on a non-default stream.
+      accelerator_graph = getattr(torch._C, "_acceleratorGraph", None)
+      if accelerator_graph is not None and isinstance(res, accelerator_graph):
+        with torch.Stream(), res:
+          pass
+      else:
+        with res:
+          pass
     return res
 
   supported = True
@@ -899,10 +911,16 @@ def _probe_accelerator_callable(
         supported = False
 
   if supported:
+    experimental_prefix = tt_warnings.get_prefix(tt_warnings.EXPERIMENTAL_API)
     for warn_item in caught_warnings:
-      if _is_unsupported_message(str(warn_item.message)):
+      warn_msg = str(warn_item.message)
+      if _is_unsupported_message(warn_msg):
         supported = False
         break
+      if experimental_apis is not None and warn_msg.startswith(
+          experimental_prefix
+      ):
+        experimental_apis.add(obj_id)
 
   probe_cache[obj_id] = supported
   return supported
@@ -932,7 +950,8 @@ def discover_accelerator_apis(
 
   Returns:
       A sorted list of `ApiEntry` objects with category `Public Python API`
-      and stage `Stage.DEPRECATED` if PyTorch deprecated the API, or
+      and stage `Stage.DEPRECATED` if PyTorch deprecated the API,
+      `Stage.EXPERIMENTAL` if probing emitted an `ExperimentalApi` warning, or
       `Stage.STABLE` otherwise.
   """
   if accelerator_module is None:
@@ -945,6 +964,7 @@ def discover_accelerator_apis(
   discovered: dict[str, Any] = {}
   visited_modules: set[int] = set()
   probe_cache: dict[int, bool] = {}
+  experimental_apis: set[int] = set()
 
   # Force C++ TORCH_WARN_ONCE to emit warnings on every invocation during probing
   # and preserve device/stream state across probes.
@@ -1022,7 +1042,9 @@ def discover_accelerator_apis(
           continue
 
       if callable(attribute_value):
-        if _probe_accelerator_callable(attribute_value, probe_cache):
+        if _probe_accelerator_callable(
+            attribute_value, probe_cache, experimental_apis
+        ):
           discovered[full_name] = attribute_value
 
   try:
@@ -1049,9 +1071,9 @@ def discover_accelerator_apis(
       for api in discovered.values()
       if _is_deprecated_by_pytorch(api) and hasattr(api, "__wrapped__")
   }
-  # The APIs are controlled in upstream PyTorch and we don't have an easy way to
-  # annotate them. Mark them stable as we cannot generate an "experimental"
-  # warning for upstream APIs, unless PyTorch deprecated them.
+  # Upstream PyTorch APIs cannot carry our Python stage decorators, so default
+  # to stable unless PyTorch deprecated them or the TPU implementation emitted
+  # an `ExperimentalApi` warning during probing.
   return [
       ApiEntry(
           name=full_name,
@@ -1060,6 +1082,8 @@ def discover_accelerator_apis(
               Stage.DEPRECATED
               if _is_deprecated_by_pytorch(api)
               and id(api) not in deprecated_alias_targets
+              else Stage.EXPERIMENTAL
+              if id(api) in experimental_apis
               else Stage.STABLE
           ),
           defined_in="runtime",

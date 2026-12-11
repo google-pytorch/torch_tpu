@@ -47,6 +47,39 @@ When creating a pull request:
 *   [Developer documentation](docs/developers/README.md): API design guidelines
     and developer tooling.
 
+## Write the Least Code That Works
+
+Every added line costs review time and maintenance, and agents routinely write
+several times more code than a task needs. Treat size as a cost:
+
+*   **Solve only the stated problem**: Add no options, flags, config structs,
+    modes, or extension points for hypothetical callers. Hardcode a value until
+    a second real caller needs it to vary.
+*   **Reuse before writing**: Search for an existing helper or upstream API
+    (PyTorch, JAX, Abseil, MLIR) before writing one, and extend an existing
+    function rather than adding a near-copy.
+*   **Trust internal invariants**: Validate inputs where they enter the system
+    (e.g. public APIs and ATen kernels). Don't re-check, log, or wrap errors for
+    conditions that callers or types already guarantee.
+*   **No pass-through indirection**: Inline a helper, wrapper, or class that
+    only forwards to other code. Keep a single-use abstraction when it makes the
+    code easier to read or maintain (e.g. it names a concept or hides a messy
+    detail).
+*   **Delete, don't keep**: Remove code that your change makes dead, and add no
+    compatibility shims for code that never shipped.
+*   **Budget before coding**: For a non-trivial change, first write down the
+    smallest plan that solves it: the files and functions to touch, any new
+    file, flag, or type, and an estimate of the changed non-test lines. If the
+    finished diff exceeds about twice the estimate, cut it back to the plan, or
+    say in your summary what forced the extra size.
+*   **Simplify with fresh eyes**: Once a new change's tests pass, and before it
+    goes out for review, shrink it with
+    [`tt-simplify-change`](.agents/skills/tt-simplify-change/SKILL.md).
+*   **Smaller wins ties**: Rules that ask for tests, checks, or comments ask for
+    what the change needs, never more. When unsure whether a test or comment is
+    needed, leave it out and mention it in your summary. Keep validation where
+    input enters the system.
+
 ## Core Philosophy: High-Quality ML Framework
 
 *   **Performance + Clarity**: We are building a high-performance ML framework.
@@ -54,9 +87,12 @@ When creating a pull request:
     not sacrifice readability for micro-optimizations unless backed by
     benchmarks and documented clearly.
 *   **Rigorous Testing**: It is vital that **all ops are properly tested**.
-    Every new feature or optimization must include comprehensive tests (unit
-    tests and integration tests) to ensure correctness across edge cases. Use
-    test-driven development (TDD) for new features or behavior changes:
+    Every new feature or optimization must include tests (unit tests and
+    integration tests) for each behavior it adds, including the edge cases it
+    handles. Test each distinct behavior once: extend or parameterize an
+    existing test (e.g. over dtypes) instead of adding near-duplicates, and
+    don't test cases the code can't reach. Use test-driven development (TDD) for
+    new features or behavior changes:
     1.  Write a test that fails because the behavior doesn't exist yet.
     2.  Write the minimal code to make the test pass.
     3.  Refactor and optimize the code while keeping the test passing.
@@ -65,8 +101,8 @@ When creating a pull request:
 
 Changes are checked against the rules in `ci/custom_lint_rules.METADATA`
 (license headers, macro naming, kernel registration, and C++ best practices),
-and CI runs `nox -s lint` (clang-format, ruff, buildifier, and the directory
-layout check). In addition, follow these conventions:
+and CI runs `nox -s lint` (ruff, non-auto-fixable buildifier lints, and the
+directory layout check). In addition, follow these conventions:
 
 *   **Style Guides**: Ensure that the code conforms to the
     [Google C++ Style Guide](https://google.github.io/styleguide/cppguide.html)
@@ -79,8 +115,14 @@ layout check). In addition, follow these conventions:
     [Small CLs](https://google.github.io/eng-practices/review/developer/small-cls.html),
     prefer small and focused pull requests that each solve one problem. When
     possible, split a large change into a series of pull requests.
-*   **Minimalism (No Speculative Bloat)**: Solve only what was asked with the
-    smallest clear diff. Reuse and extend existing code when possible.
+*   **Make Intent Clear (Comments & TODOs)**: Make the intent of non-obvious
+    code clear. Whenever code or an omission might look suspicious or
+    inconsistent to a reader (e.g., skipping a check, omitting an option that
+    similar call sites pass, or guarding a condition with subtle invariants),
+    add a brief comment explaining why. If it is temporary and needs to change
+    later, add a `TODO` explaining what should change and what blocks it. Don't
+    add comments or docstrings that restate what the code or its names already
+    say.
 *   **Format Before Pushing**: Run `nox -s format` before every push, and make
     sure `nox -s lint` passes.
 *   **Error Messages**: When adding or modifying user-facing or internal
@@ -108,6 +150,10 @@ layout check). In addition, follow these conventions:
     dependencies, each python build rule should have only one `.py` source file,
     and each C++ build rule should have at most one `srcs` file and at most one
     `hdrs` file.
+*   **Tests & Test Targets**: When writing or modifying any test (Python or C++,
+    including test doubles) or test rules in `BUILD` / `BUILD.bazel` files, you
+    **MUST** read and follow
+    [`tt-write-tests`](.agents/skills/tt-write-tests/SKILL.md).
 *   **No `sys.path` Manipulation**: Avoid manipulating `sys.path` or adding
     `try ... except ImportError` fallback shims in Python scripts and tests.
 
@@ -250,6 +296,9 @@ its `SKILL.md` and follow it.
 *   [`tt-fix-op-lowering-tolerances`](.agents/skills/tt-fix-op-lowering-tolerances/SKILL.md):
     diagnosing and fixing numerical accuracy gaps and loose tolerances in
     operator lowerings.
+*   [`tt-fix-test-timeouts`](.agents/skills/tt-fix-test-timeouts/SKILL.md):
+    diagnosing and fixing repeatable Bazel test timeouts, including sanitizer
+    runs, without masking stalls or deadlocks.
 *   [`tt-implement-ops`](.agents/skills/tt-implement-ops/SKILL.md): implementing
     a new ATen operator or StableHLO lowering, including C++ registration and
     tests.
@@ -258,6 +307,11 @@ its `SKILL.md` and follow it.
     `tt_apis.yaml`.
 *   [`tt-review-code`](.agents/skills/tt-review-code/SKILL.md): reviewing a
     change for complexity, C++ pitfalls, readability, and style.
+*   [`tt-review-ops`](.agents/skills/tt-review-ops/SKILL.md): reviewing ATen
+    operator kernels and StableHLO lowerings under `csrc/ops/`.
+*   [`tt-simplify-change`](.agents/skills/tt-simplify-change/SKILL.md):
+    shrinking a finished change with a fresh-context subagent whose only goal is
+    the smallest diff.
 *   [`tt-support-dtypes`](.agents/skills/tt-support-dtypes/SKILL.md): fixing
     unsupported or excluded dtypes for an op.
 *   [`tt-support-dynamism`](.agents/skills/tt-support-dynamism/SKILL.md):

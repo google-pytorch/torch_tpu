@@ -1062,6 +1062,67 @@ class IndexPutTest(TorchTpuVsCpuTestBase):
         atol=1e-5,
     )
 
+  def test_index_put_zero_sized_dims(self):
+    def fn(device):
+      empty_self = torch.empty((0, 3), dtype=torch.float32, device=device)
+      empty_idx = torch.empty((0,), dtype=torch.long, device=device)
+      empty_vals = torch.empty((0, 3), dtype=torch.float32, device=device)
+      out_empty_no_acc = torch.index_put_(
+          empty_self, (empty_idx,), empty_vals, accumulate=False
+      )
+      out_empty_acc = torch.index_put_(
+          empty_self, (empty_idx,), empty_vals, accumulate=True
+      )
+
+      non_empty_self = torch.arange(
+          12, dtype=torch.float32, device=device
+      ).view(3, 4)
+      out_non_empty = torch.index_put_(
+          non_empty_self,
+          (empty_idx,),
+          torch.empty((0, 4), dtype=torch.float32, device=device),
+      )
+
+      # Non-contiguous integer indices must preserve original tensor shape on
+      # empty tensors.
+      noncontig_empty = torch.zeros(
+          2, 0, 3, 4, dtype=torch.float32, device=device
+      )
+      out_noncontig_empty = torch.ops.aten.index_put_(
+          noncontig_empty,
+          [empty_idx, None, empty_idx],
+          torch.empty((0, 0, 4), dtype=torch.float32, device=device),
+      )
+      self.assertEqual(noncontig_empty.shape, (2, 0, 3, 4))
+      self.assertEqual(out_noncontig_empty.shape, (2, 0, 3, 4))
+
+      return (
+          out_empty_no_acc,
+          out_empty_acc,
+          out_non_empty,
+          out_noncontig_empty,
+      )
+
+    self.assert_close_tpu_vs_cpu(fn)
+
+  def test_index_put_nonadjacent_indices_returns_self(self):
+    def fn(device):
+      noncontig_vals = torch.tensor(
+          [7.0, 9.0], dtype=torch.float32, device=device
+      ).view(2, 1, 1)
+      noncontig_self = torch.zeros(
+          2, 3, 4, 5, dtype=torch.float32, device=device
+      )
+      pos_idx = torch.tensor([0, 1], dtype=torch.long, device=device)
+      out_noncontig_self = torch.ops.aten.index_put_(
+          noncontig_self, [pos_idx, None, pos_idx], noncontig_vals
+      )
+      self.assertEqual(noncontig_self.shape, (2, 3, 4, 5))
+      self.assertEqual(out_noncontig_self.shape, (2, 3, 4, 5))
+      return out_noncontig_self
+
+    self.assert_close_tpu_vs_cpu(fn)
+
 
 if __name__ == "__main__":
   absltest.main()

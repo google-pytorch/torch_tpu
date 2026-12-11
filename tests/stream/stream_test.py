@@ -42,6 +42,24 @@ def _int64_boundary_tensor(shape):
   return _INT64_BOUNDARY_VALUES.repeat(repeats)[:numel].reshape(shape)
 
 
+def _wait_until_materializing(
+    test_class: seed_test_utils.RepeatableTest,
+    tensor: torch.Tensor,
+    timeout_sec: float = 30.0,
+    poll_interval_sec: float = 0.1,
+):
+  """Waits for a tensor to start materializing, with a polled timeout."""
+  time_slept = 0.0
+  while time_slept < timeout_sec and not sync.is_materializing(tensor):
+    time.sleep(poll_interval_sec)
+    time_slept += poll_interval_sec
+  test_class.assertLess(
+      time_slept,
+      timeout_sec,
+      f'tensor did not start materializing within {timeout_sec} seconds',
+  )
+
+
 class TpuStreamsTest(seed_test_utils.RepeatableTest):
   """Tests for torch.tpu.Stream and torch.tpu.Event.
 
@@ -145,16 +163,6 @@ class TpuStreamsTest(seed_test_utils.RepeatableTest):
         torch.accelerator.current_stream().stream_id, default_stream.stream_id
     )
 
-  def test_stream_unimplemented_method(self):
-
-    expected_msg = (
-        'Streams and Events are not fully implemented in TorchTPU. Please file'
-        ' a feature request describing your use case.'
-    )
-    with self.assertRaisesWithLiteralMatch(NotImplementedError, expected_msg):
-      default_stream = torch.tpu.default_stream()
-      default_stream.query()
-
   def test_stream_partially_implemented_method(self):
     """Tests that unimplemented stream methods raise NotImplementedError."""
 
@@ -163,8 +171,6 @@ class TpuStreamsTest(seed_test_utils.RepeatableTest):
         'Streams and Events are not fully implemented in TorchTPU. Please file'
         ' a feature request describing your use case.'
     )
-    with self.assertRaisesWithLiteralMatch(NotImplementedError, expected_msg):
-      s.query()
     with self.assertRaisesWithLiteralMatch(NotImplementedError, expected_msg):
       s.priority_range()
 
@@ -385,8 +391,8 @@ class TpuStreamsTest(seed_test_utils.RepeatableTest):
 
       # Switch to the new stream.
       with torch.tpu.stream(new_stream):
-        # Leaving the default stream should materialize x.
-        self.assertTrue(sync.is_materializing(x))
+        # Leaving the default stream should materialize x in the background.
+        _wait_until_materializing(self, x)
 
   def test_stream_materialize_on_event(self):
     """Tests that streams materialize on event recording."""
@@ -403,8 +409,8 @@ class TpuStreamsTest(seed_test_utils.RepeatableTest):
         event = torch.tpu.Event()
         event.record()
 
-        # Verify that the tensor is now materializing.
-        self.assertTrue(sync.is_materializing(x))
+        # Verify that the tensor will start materializing.
+        _wait_until_materializing(self, x)
 
     # Wait for the event to complete.
     event.synchronize()
@@ -672,8 +678,8 @@ class TorchStreamsTest(seed_test_utils.RepeatableTest):
 
       # Switch to the new stream.
       with new_stream:
-        # Leaving the default stream should materialize x.
-        self.assertTrue(sync.is_materializing(x))
+        # Leaving the default stream should materialize x in the background.
+        _wait_until_materializing(self, x)
 
   def test_stream_materialize_on_event(self):
     """Tests that streams materialize on event recording."""
@@ -691,11 +697,10 @@ class TorchStreamsTest(seed_test_utils.RepeatableTest):
         # Since we are in DEFER_AND_FUSE, it should not be materializing.
         self.assertFalse(sync.is_materializing(x))
 
-        # Record an event on the stream. This should trigger materialization.
+        # Record an event on the stream. This should trigger materialization
+        # in the background.
         event = new_stream.record_event()
-
-        # Verify that the tensor is now materializing.
-        self.assertTrue(sync.is_materializing(x))
+        _wait_until_materializing(self, x)
 
     # Wait for the event to complete.
     event.synchronize()
@@ -717,6 +722,110 @@ class TorchStreamsTest(seed_test_utils.RepeatableTest):
     self.assertFalse(torch.accelerator.current_stream().is_capturing())
     with new_stream:
       self.assertFalse(torch.accelerator.current_stream().is_capturing())
+
+  def test_elapsed_time_reflects_host_time(self):
+    # Record two events with host delay but no device-side work between them.
+    start = torch.tpu.Event(enable_timing=True)
+    end = torch.tpu.Event(enable_timing=True)
+    start.record()
+    time.sleep(1)
+    end.record()
+    end.synchronize()
+
+    # The elapsed time should reflect the delay inserted by the host.
+    device_time_ms = start.elapsed_time(end)
+    self.assertGreater(device_time_ms, 990)  # 1% tolerance
+
+  def test_errors_preserved_after_stream_exit(self):
+    new_stream = torch.tpu.Stream()
+    with torch.tpu.stream(new_stream):
+      # This will fail to compile due to a compile-time OOM (it would require
+      # 4 petabytes of HBM).
+      x = torch.ones((1024, 1024, 1024, 1024, 1024), device='tpu')
+
+    # Exit the stream, and wait on host. Errors will not be raised here.
+    time.sleep(1)
+
+    # The next sync will pick up the error.
+    with self.assertRaisesRegex(  # ASSERT_RAISES_OK=tests error timing
+        RuntimeError, 'out of memory'
+    ):
+      torch.accelerator.synchronize()
+
+    # Attempting to use the value will also propagate the error.
+    y = (x + 1)[0, 0, 0, 0, 0]
+    with self.assertRaisesRegex(  # ASSERT_RAISES_OK=tests error timing
+        RuntimeError, 'out of memory'
+    ):
+      y.item()
+
+  def test_query_stream(self):
+    current_stream = torch.accelerator.current_stream()
+    x = torch.zeros(1024, device='tpu')
+    current_stream.synchronize()
+    # Query() should return true after synchronization.
+    self.assertTrue(current_stream.query())
+
+    # Do some work to make the stream busy.
+    for _ in range(100):
+      x.add_(1)
+    # The stream is busy doing the work.
+    self.assertFalse(current_stream.query())
+
+    # Busy-wait will eventually complete and return true.
+    seconds_waited = 0.0
+    while not current_stream.query() and seconds_waited < 30.0:
+      time.sleep(0.1)
+      seconds_waited += 0.1
+    self.assertLess(seconds_waited, 30.0)
+
+  def test_query_stream_deferred_busy_wait(self):
+    current_stream = torch.accelerator.current_stream()
+    x = torch.zeros(1024, device='tpu')
+    current_stream.synchronize()
+    # Query() should return true after synchronization.
+    self.assertTrue(current_stream.query())
+
+    # Schedule some work and make sure it's left deferred.
+    with execution_mode.set_eager_mode(execution_mode.EagerMode.DEFER_AND_FUSE):
+      # Don't execute anything in a loop as this would trigger materialization.
+      x.add_(1)
+      x.mul_(2)
+      x.pow_(3)
+      # The stream is busy doing the work.
+      self.assertFalse(current_stream.query())
+
+      # Busy-wait will eventually complete and return true.
+      seconds_waited = 0.0
+      while not current_stream.query() and seconds_waited < 30.0:
+        time.sleep(0.1)
+        seconds_waited += 0.1
+      self.assertLess(seconds_waited, 30.0)
+
+  def test_query_stream_returns_true_after_error(self):
+    current_stream = torch.accelerator.current_stream()
+
+    # This will fail to compile due to a compile-time OOM (it would require
+    # 4 petabytes of HBM).
+    x = torch.ones((1024, 1024, 1024, 1024, 1024), device='tpu')
+
+    # query() may initially return a non-error `false` while trying to compile,
+    # but will eventually return `true` without raising an exception.
+    seconds_waited = 0.0
+    while not current_stream.query() and seconds_waited < 30.0:
+      time.sleep(0.1)
+      seconds_waited += 0.1
+    self.assertLess(seconds_waited, 30.0)
+
+    # The next sync point will raise the error.
+    with self.assertRaisesRegex(  # ASSERT_RAISES_OK=tests presence of error
+        RuntimeError, 'out of memory'
+    ):
+      x[0, 0, 0, 0, 0].item()
+
+    # Subsequent sync points will not re-raise the error.
+    current_stream.synchronize()
+    torch.accelerator.synchronize()
 
 
 # The two public constructors of a TPU event.
@@ -883,42 +992,6 @@ class EventElapsedTimeTest(seed_test_utils.RepeatableTest):
         elapsed_ms, 0.0, (time.perf_counter() - host_start) * 1000
     )
     utils.assert_close(y.to('cpu'), torch.full((8, 8), 2.0))
-
-  def test_elapsed_time_reflects_host_time(self):
-    # Record two events with host delay but no device-side work between them.
-    start = torch.tpu.Event(enable_timing=True)
-    end = torch.tpu.Event(enable_timing=True)
-    start.record()
-    time.sleep(1)
-    end.record()
-    end.synchronize()
-
-    # The elapsed time should reflect the delay inserted by the host.
-    device_time_ms = start.elapsed_time(end)
-    self.assertGreater(device_time_ms, 990)  # 1% tolerance
-
-  def test_errors_preserved_after_stream_exit(self):
-    new_stream = torch.tpu.Stream()
-    with torch.tpu.stream(new_stream):
-      # This will fail to compile due to a compile-time OOM (it would require
-      # 4 petabytes of HBM).
-      x = torch.ones((1024, 1024, 1024, 1024, 1024), device='tpu')
-
-    # Exit the stream, and wait on host. Errors will not be raised here.
-    time.sleep(1)
-
-    # The next sync will pick up the error.
-    with self.assertRaisesRegex(  # ASSERT_RAISES_OK=tests error timing
-        RuntimeError, 'out of memory'
-    ):
-      torch.accelerator.synchronize()
-
-    # Attempting to use the value will also propagate the error.
-    y = (x + 1)[0, 0, 0, 0, 0]
-    with self.assertRaisesRegex(  # ASSERT_RAISES_OK=tests error timing
-        RuntimeError, 'out of memory'
-    ):
-      y.item()
 
 
 if __name__ == '__main__':

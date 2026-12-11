@@ -14,12 +14,14 @@
 
 """Directly test the PyBind11 API for compiled mode, without using Dynamo."""
 
+from collections.abc import Callable
 import functools
 import itertools
+import pickle
 import re
 import textwrap
 import threading
-from typing import TypeAlias
+from typing import Any, TypeAlias
 
 from absl.testing import absltest
 from absl.testing import parameterized
@@ -32,9 +34,11 @@ from torch_tpu._internal import execution_mode
 from torch_tpu._internal import testing as tt_testing
 from torch_tpu._internal.compile import _backend
 from torch_tpu._internal.compile import compiler
+from torch_tpu._internal.compile import split_compiler
 from torch_tpu._internal.compile import tpu_torch_compile
 from torch_tpu._internal.compile.compiler import StaticCompiler
 from torch_tpu._internal.compile.debug import TpuCompileDebug
+from torch_tpu._internal.compile.dynamic import dynamic_compiler
 from torch_tpu._internal.device_utils import annotations
 from torch_tpu._internal.utils import test_utils as utils
 from tests import seed_test_utils
@@ -250,9 +254,13 @@ class CompileApiTest(seed_test_utils.RepeatableTest):
     # Both arguments share x's base buffer. The [0, 1] layout belongs to the
     # transposed view, so only x's [1, 0] layout may be applied to the base.
     compile_result = tpu_torch_compile.traverse_and_compile(
-        [z], [x_t, x], argument_layouts=[[0, 1], [1, 0]]
+        [z], [x_t, x], argument_layouts=[[0, 1], [1, 0]], build_mlir_module=True
     )
     self.assertIsNotNone(compile_result.executable)
+    self.assertIsNotNone(compile_result.module)
+    mlir_text = tpu_torch_compile.serialize_mlir_text(compile_result.module)
+    self.assertIn('mhlo.layout_mode = "{1,0}"', mlir_text)
+    self.assertNotIn('mhlo.layout_mode = "{0,1}"', mlir_text)
 
     results = tpu_torch_compile.execute(compile_result.executable, [x_t, x])
     self.assertLen(results, 1)
@@ -2814,6 +2822,119 @@ class CompileApiTest(seed_test_utils.RepeatableTest):
     results = tpu_torch_compile.execute(compile_result.executable, [x, x])
     self.assertLen(results, 1)
     utils.assert_close(results[0].cpu(), (x + x).cpu())
+
+  def test_traverse_and_compile_mlir_module_includes_layout_mode(self):
+    with eager_mode_compile_fx_graph():
+      x = torch.ones(2, 3, device='cpu').to(device=torch.device('tpu'))
+      z = x + x
+
+    compile_result = tpu_torch_compile.traverse_and_compile(
+        [z], [x], argument_layouts=[[0, 1]], build_mlir_module=True
+    )
+    self.assertIsNotNone(compile_result.module)
+    mlir_text = tpu_torch_compile.serialize_mlir_text(compile_result.module)
+    self.assertIn('mhlo.layout_mode = "{0,1}"', mlir_text)
+
+    recompiled = tpu_torch_compile.compile_mlir(compile_result.module)
+    recompiled_layouts = recompiled.get_parameter_layouts()
+    self.assertEqual(
+        recompiled_layouts,
+        compile_result.executable.get_parameter_layouts(),
+    )
+    self.assertLen(recompiled_layouts, 1)
+    self.assertIsNotNone(recompiled_layouts[0])
+    self.assertEqual(recompiled_layouts[0][0], [0, 1])
+
+    dedup_result = tpu_torch_compile.traverse_and_compile(
+        [z], [x, x], argument_layouts=[[0, 1], [0, 1]], build_mlir_module=True
+    )
+    self.assertIsNotNone(dedup_result.module)
+    dedup_mlir_text = tpu_torch_compile.serialize_mlir_text(dedup_result.module)
+    self.assertIn('mhlo.layout_mode = "{0,1}"', dedup_mlir_text)
+
+
+def _make_static(
+    dbg: bool | TpuCompileDebug | None,
+) -> StaticCompiler:
+  return StaticCompiler(async_compile=True, debug=dbg)
+
+
+def _make_dynamic(
+    dbg: bool | TpuCompileDebug | None,
+) -> dynamic_compiler.DynamicCompiler:
+  return dynamic_compiler.DynamicCompiler(debug=dbg, num_buckets=2)
+
+
+class _DummyExecutable:
+  """Minimal `__reduce__` wrapper modeling a cyclic executable reference."""
+
+  def __init__(self, recompile_fn: Callable[[], Any]):
+    self.recompile_fn = recompile_fn
+
+  def __reduce__(self):
+    return (_DummyExecutable, (self.recompile_fn,))
+
+
+class CompilerPickleTest(seed_test_utils.RepeatableTest):
+
+  @parameterized.named_parameters(
+      ('static', _make_static),
+      ('dynamic', _make_dynamic),
+  )
+  def test_pickle_drops_compile_debug_without_mutating_live_instances(
+      self,
+      make_base_compiler: Callable[
+          [bool | TpuCompileDebug | None], compiler.Compiler
+      ],
+  ):
+    dbg = TpuCompileDebug()
+    base = make_base_compiler(dbg)
+    split_comp = split_compiler.SplitCompiler(base)
+    exe = _DummyExecutable(functools.partial(split_comp._compile_graph))
+    dbg.compiled_executables.append(exe)
+
+    restored_exe = pickle.loads(pickle.dumps(exe))
+    restored_split = restored_exe.recompile_fn.func.__self__
+    self.assertIsNone(restored_split._debug)
+    self.assertIsNone(restored_split.base_compiler._debug)
+    self.assertIs(split_comp._debug, dbg)
+    self.assertIs(base._debug, dbg)
+    if isinstance(base, dynamic_compiler.DynamicCompiler):
+      self.assertIsInstance(
+          restored_split.base_compiler, dynamic_compiler.DynamicCompiler
+      )
+      self.assertIsNone(restored_split.base_compiler.static_compiler._debug)
+      self.assertIs(base.static_compiler._debug, dbg)
+
+    restored_base = pickle.loads(pickle.dumps(base))
+    self.assertIsNone(restored_base._debug)
+    self.assertIs(base._debug, dbg)
+    if isinstance(base, dynamic_compiler.DynamicCompiler):
+      self.assertIsInstance(restored_base, dynamic_compiler.DynamicCompiler)
+      self.assertIsNone(restored_base.static_compiler._debug)
+      self.assertIs(base.static_compiler._debug, dbg)
+
+  @parameterized.named_parameters(
+      ('static_none', _make_static, None),
+      ('static_false', _make_static, False),
+      ('static_true', _make_static, True),
+      ('dynamic_none', _make_dynamic, None),
+      ('dynamic_false', _make_dynamic, False),
+      ('dynamic_true', _make_dynamic, True),
+  )
+  def test_pickle_preserves_non_container_debug_values(
+      self,
+      make_base_compiler: Callable[
+          [bool | TpuCompileDebug | None], compiler.Compiler
+      ],
+      debug_val: bool | None,
+  ):
+    split_comp = split_compiler.SplitCompiler(make_base_compiler(debug_val))
+    restored = pickle.loads(pickle.dumps(split_comp))
+    self.assertIs(restored._debug, debug_val)
+    self.assertIs(restored.base_compiler._debug, debug_val)
+    if isinstance(restored.base_compiler, dynamic_compiler.DynamicCompiler):
+      self.assertIs(restored.base_compiler.static_compiler._debug, debug_val)
 
 
 if __name__ == '__main__':

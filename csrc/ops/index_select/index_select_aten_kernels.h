@@ -26,6 +26,9 @@ namespace torch_tpu {
 at::Tensor TpuAtenIndexSelect(const at::Tensor& self, int64_t dim,
                               const at::Tensor& index);
 
+at::Tensor& TpuAtenIndexSelectOut(const at::Tensor& self, int64_t dim,
+                                  const at::Tensor& index, at::Tensor& out);
+
 }  // namespace torch_tpu
 
 #endif  // TORCH_TPU_CSRC_OPS_INDEX_SELECT_INDEX_SELECT_ATEN_KERNELS_H_

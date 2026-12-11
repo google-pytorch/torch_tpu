@@ -17,6 +17,7 @@
 #include "csrc/eager/traversal_utils.h"
 
 #include <algorithm>
+#include <cstddef>
 #include <iterator>
 #include <memory>
 #include <utility>
@@ -122,12 +123,15 @@ enum class OpUsage {
 
 // Returns the OpUsage of the given device buffer list, switching between
 // kOutput (if it's a required output) or kUnused (if it's not).
-OpUsage GetOpUsage(const DeferredOp& deferred_op,
-                   const SharedDeviceBufferList& device_buffer_list,
-                   const NodeMatcher& nodes_to_materialize_set) {
+OpUsage GetOpUsage(
+    const DeferredOp& deferred_op,
+    const SharedDeviceBufferList& device_buffer_list,
+    const NodeMatcher& nodes_to_materialize_set,
+    const absl::flat_hash_set<const DeviceBufferList*>& cross_split_outputs) {
   // Explicitly materialized nodes are always outputs, even if they normally
   // wouldn't be (e.g. constants)
-  if (nodes_to_materialize_set.contains(device_buffer_list.get())) {
+  if (nodes_to_materialize_set.contains(device_buffer_list.get()) ||
+      cross_split_outputs.contains(device_buffer_list.get())) {
     ABSL_VLOG(3)
         << "[ProcessDeferredOpEvent] Adding live or explicitly materialized "
            "buffer "
@@ -216,6 +220,7 @@ void FinishTraversal(
 void ProcessDeferredOpEvent(
     SharedDeviceBufferList&& device_buffer_list, const DeferredOp& deferred_op,
     const NodeMatcher& nodes_to_materialize_set,
+    const absl::flat_hash_set<const DeviceBufferList*>& cross_split_outputs,
     std::vector<SharedDeviceBufferList>& execution_order,
     DefinedNodeMap& defined_node_map) {
   // Mark all inputs as used, and insert any newly-used empty tensors.
@@ -254,7 +259,8 @@ void ProcessDeferredOpEvent(
   }
 
   defined_node_map[device_buffer_list.get()] =
-      GetOpUsage(deferred_op, device_buffer_list, nodes_to_materialize_set);
+      GetOpUsage(deferred_op, device_buffer_list, nodes_to_materialize_set,
+                 cross_split_outputs);
 
   execution_order.push_back(std::move(device_buffer_list));
 }
@@ -282,6 +288,69 @@ void AppendMustMaterializeConstants(
   }
 }
 
+bool HasAnyOpSplit(
+    const absl::Span<const SharedDeviceBufferList> must_execute) {
+  for (const SharedDeviceBufferList& node : must_execute) {
+    const auto deferred_op = node->deferred_op();
+    if (deferred_op != nullptr && (IsSplitBefore(deferred_op->split_mode()) ||
+                                   IsSplitAfter(deferred_op->split_mode()))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+void RecordCrossSplitInputs(
+    const DeferredOp& deferred_op, const size_t node_segment,
+    const absl::flat_hash_map<const DeviceBufferList*, size_t>&
+        producer_segment,
+    absl::flat_hash_set<const DeviceBufferList*>& cross_split_outputs) {
+  for (const DeviceBufferRef& input : deferred_op.inputs()) {
+    if (!input.is_deferred()) {
+      continue;
+    }
+    const DeviceBufferList* const input_node = input.device_buffer_list().get();
+    if (const auto it = producer_segment.find(input_node);
+        it != producer_segment.end() && it->second != node_segment) {
+      cross_split_outputs.insert(input_node);
+    }
+  }
+}
+
+// Collects non-constant deferred ops in `must_execute` that are consumed by an
+// op in a later `OpSplitMode` segment so `PrepareInitialTraversals` emits them
+// as outputs of their producing traversal instead of dropping them as
+// intra-traversal intermediates.
+absl::flat_hash_set<const DeviceBufferList*> CollectCrossSplitIntermediates(
+    const absl::Span<const SharedDeviceBufferList> must_execute) {
+  if (!HasAnyOpSplit(must_execute)) {
+    return {};
+  }
+  absl::flat_hash_map<const DeviceBufferList*, size_t> producer_segment;
+  producer_segment.reserve(must_execute.size());
+  absl::flat_hash_set<const DeviceBufferList*> cross_split_outputs;
+  size_t segment_id = 0;
+  for (const SharedDeviceBufferList& node : must_execute) {
+    const auto deferred_op = node->deferred_op();
+    if (deferred_op == nullptr) {
+      continue;
+    }
+    const OpSplitMode split_mode = deferred_op->split_mode();
+    if (IsSplitBefore(split_mode)) {
+      ++segment_id;
+    }
+    if (!node->is_constant()) {
+      producer_segment.emplace(node.get(), segment_id);
+    }
+    RecordCrossSplitInputs(*deferred_op, segment_id, producer_segment,
+                           cross_split_outputs);
+    if (IsSplitAfter(split_mode)) {
+      ++segment_id;
+    }
+  }
+  return cross_split_outputs;
+}
+
 std::vector<absl_nonnull std::unique_ptr<Traversal>> PrepareInitialTraversals(
     std::vector<SharedDeviceBufferList> must_execute,
     absl::Span<const SharedDeviceBufferList> nodes_to_materialize) {
@@ -298,12 +367,17 @@ std::vector<absl_nonnull std::unique_ptr<Traversal>> PrepareInitialTraversals(
     return traversals;
   }
 
+  const absl::flat_hash_set<const DeviceBufferList*> cross_split_outputs =
+      CollectCrossSplitIntermediates(must_execute);
+
   // Partition the deferred ops queue into separate traversals with these rules:
   //   - If an op is SplitBefore, it must be first in its execution order.
   //   - If an op is SplitAfter, it must be last in its execution order, and
   //     must be an output.
   //   - If a node has live c10::DataPtrs, it must be an output.
   //   - If a node is in nodes_to_materialize, it must be an output.
+  //   - If a non-constant op is consumed in a later OpSplitMode segment, it
+  //     must be an output.
   //   - Every non-constant op in execution_order must be executed by at least
   //     one output.
   //   - Constant and empty ops are added immediately before the first read, or
@@ -326,8 +400,8 @@ std::vector<absl_nonnull std::unique_ptr<Traversal>> PrepareInitialTraversals(
     }
 
     ProcessDeferredOpEvent(std::move(device_buffer_list), *deferred_op,
-                           nodes_to_materialize_set, execution_order,
-                           defined_node_map);
+                           nodes_to_materialize_set, cross_split_outputs,
+                           execution_order, defined_node_map);
 
     if (IsSplitAfter(split_mode)) {
       FinishTraversal(execution_order, defined_node_map, output_nodes,

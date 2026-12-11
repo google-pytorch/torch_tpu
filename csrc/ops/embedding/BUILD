@@ -16,7 +16,7 @@
 # cbasile-g
 # ghpvnist
 
-load("//build_files:build_defs.bzl", "torch_tpu_cc_library", "torch_tpu_package_end")
+load("//build_files:build_defs.bzl", "torch_tpu_cc_library", "torch_tpu_cc_test", "torch_tpu_package_end")
 
 package(
     default_applicable_licenses = ["//:license"],
@@ -39,7 +39,6 @@ torch_tpu_cc_library(
         "//csrc/ops/reductions",
         "//csrc/ops/reductions:sum",
         "//shims/torch:aten_headers",
-        "//shims/torch/c10/core:base_headers",
         "@com_google_absl//absl/status:statusor",
         "@llvm-project//llvm:Support",
         "@llvm-project//mlir:IR",
@@ -58,6 +57,7 @@ torch_tpu_cc_library(
         ":embedding",
         "//csrc/common:aten_utils",
         "//csrc/common:cache_key",
+        "//csrc/common:device_type",
         "//csrc/common:dimension_types",
         "//csrc/common:dtype",
         "//csrc/common:error_utils",
@@ -73,7 +73,6 @@ torch_tpu_cc_library(
         "//csrc/ops/copy_from:copy_common",
         "//csrc/ops/copy_from:tpu_to_cpu",
         "//csrc/ops/macros:kernel",
-        "//csrc/ops/resize:resize_aten_kernels",
         "//csrc/ops/sparse_coo",
         "//csrc/ops/sparse_coo:sparse_coo_aten_kernels",
         "//shims/torch:aten_headers",
@@ -83,6 +82,25 @@ torch_tpu_cc_library(
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/types:span",
         "@stablehlo//stablehlo/integrations/cpp/builder:attr_type_builder_util",
+        "@stablehlo//stablehlo/integrations/cpp/builder:mlir_builder",
+    ],
+)
+
+torch_tpu_cc_test(
+    name = "embedding_test",
+    srcs = ["embedding_test.cc"],
+    deps = [
+        ":embedding",
+        "//csrc/common:error_utils",
+        "//csrc/common:oss_test_main",
+        "//csrc/common:status_test_utils",
+        "@com_google_absl//absl/status:statusor",
+        "@llvm-project//mlir:IR",
+        "@llvm-project//mlir:Support",
+        "@stablehlo//:register",
+        "@stablehlo//:stablehlo_ops",
+        "@stablehlo//stablehlo/integrations/cpp/builder:attr_type_builder_util",
+        "@stablehlo//stablehlo/integrations/cpp/builder:func_builder",
         "@stablehlo//stablehlo/integrations/cpp/builder:mlir_builder",
     ],
 )

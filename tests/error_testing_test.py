@@ -14,14 +14,21 @@
 
 """Tests for `error_testing.py` functions."""
 
+import contextlib
+import io
+import multiprocessing
+import os
 from typing import Any
 import unittest
 from unittest import mock
 
+from absl import flags
 from absl.testing import absltest
 from absl.testing import flagsaver
 from absl.testing import parameterized
+import torch
 from tests import error_testing as et
+from tests import oss_utils
 from tests import seed_test_utils
 
 
@@ -184,6 +191,114 @@ class ErrorTestingTest(seed_test_utils.RepeatableTest):
       ):
         test_instance.setUp()
 
+  def test_skip_if_oss_gpu_device_capability_below(self) -> None:
+    """Tests that skip_if_oss_gpu_device_capability_below skips only in OSS on GPUs below threshold."""
+    cases = [
+        (
+            "oss_gpu_below_major_default_minor",
+            True,
+            True,
+            (8, 9),
+            9,
+            None,
+            True,
+        ),
+        ("oss_gpu_below_minor", True, True, (8, 6), 8, 9, True),
+        ("oss_gpu_at_capability", True, True, (8, 9), 8, 9, False),
+        ("oss_gpu_above_capability", True, True, (10, 0), 9, 0, False),
+        ("oss_tpu_not_skipped", True, False, None, 9, 0, False),
+        ("internal_gpu_not_skipped", False, True, None, 9, 0, False),
+    ]
+    for (
+        name,
+        is_oss_val,
+        is_gpu,
+        capability,
+        min_major,
+        min_minor,
+        should_skip,
+    ) in cases:
+      with self.subTest(name):
+        decorator = (
+            et.skip_if_oss_gpu_device_capability_below(min_major)
+            if min_minor is None
+            else et.skip_if_oss_gpu_device_capability_below(
+                min_major, min_minor
+            )
+        )
+
+        @decorator
+        def dummy_test(_self: Any) -> str:
+          return "ran"
+
+        patch_kwargs = (
+            {
+                "side_effect": AssertionError(
+                    "should not query CUDA device capability"
+                )
+            }
+            if capability is None
+            else {"return_value": capability}
+        )
+        with (
+            mock.patch.object(
+                et, "is_on_gpu", autospec=True, return_value=is_gpu
+            ),
+            mock.patch.object(
+                oss_utils, "is_oss", autospec=True, return_value=is_oss_val
+            ),
+            mock.patch.object(
+                torch.cuda,
+                "get_device_capability",
+                autospec=True,
+                **patch_kwargs,
+            ),
+        ):
+          if should_skip:
+            with self.assertRaises(unittest.SkipTest):
+              dummy_test(self)
+          else:
+            self.assertEqual(dummy_test(self), "ran")
+
+  def test_subprocess_test_worker_flag_parsing(self) -> None:
+    """Tests that _subprocess_test_worker parses argv only when flags are unparsed."""
+    argv = ("errors_test.py", "--test_mode=gpu")
+    for pre_parse, expected_value in ((False, "gpu"), (True, "cpu")):
+      with self.subTest(pre_parse=pre_parse):
+        flag_values = flags.FlagValues()
+        flags.DEFINE_string("test_mode", "cpu", "mode", flag_values=flag_values)
+        if pre_parse:
+          flag_values(["errors_test.py", "--test_mode=cpu"])
+        receiver, sender = multiprocessing.Pipe(duplex=False)
+        output_file = self.create_tempfile().full_path
+
+        class _DummyTest(absltest.TestCase):  # ABSLTEST_OK=Dummy test case.
+
+          def test_ok(self) -> None:
+            pass
+
+        with (
+            mock.patch.object(flags, "FLAGS", flag_values),
+            mock.patch.object(os, "dup2", autospec=True),
+        ):
+          et._subprocess_test_worker(
+              _DummyTest, "test_ok", sender, output_file, argv
+          )
+
+        self.assertEqual(flag_values["test_mode"].value, expected_value)
+        self.assertTrue(receiver.poll())
+        self.assertEqual(receiver.recv(), (et._OUTCOME_SUCCESS, None))
+        receiver.close()
+
+  def test_subprocess_start_method(self) -> None:
+    """Tests that _subprocess_start_method uses spawn in OSS and forkserver internally."""
+    for is_oss_val, expected_method in ((True, "spawn"), (False, "forkserver")):
+      with self.subTest(is_oss=is_oss_val):
+        with mock.patch.object(
+            oss_utils, "is_oss", autospec=True, return_value=is_oss_val
+        ):
+          self.assertEqual(et._subprocess_start_method(), expected_method)
+
 
 class ErrorTestBaseTest(seed_test_utils.RepeatableTest):
   """Tests `ErrorTestBase` by mocking the `_run_in_subprocess()` function.
@@ -334,6 +449,100 @@ class ErrorTestBaseTest(seed_test_utils.RepeatableTest):
 
     self.assertFalse(res.wasSuccessful())
     self.assertLen(res.errors, 1)
+
+  def test_cov_mode_records_python_error_locs(self):
+    buf = io.StringIO()
+    with flagsaver.flagsaver(test_mode="cov"), contextlib.redirect_stdout(buf):
+      # 1. Stamped `__tt_error_locs__` plus chained `__cause__`.
+      with et.assert_raises_message(ValueError, tpu="""ignored in cov mode"""):
+        cause = RuntimeError("inner")
+        setattr(cause, "__tt_error_locs__", ("_internal/cause.py:12",))
+        outer = ValueError("outer")
+        setattr(outer, "__tt_error_locs__", ("_internal/outer.py:34",))
+        raise outer from cause
+
+      # 2. Traceback fallback for legacy Python `raise` without `__tt_error_locs__`.
+      ns: dict[str, Any] = {}
+      exec(  # pylint: disable=exec-used
+          compile(
+              "\n\n\ndef _raise_legacy():\n  raise ValueError('legacy')\n",
+              "third_party/py/torch_tpu/_internal/legacy.py",
+              "exec",
+          ),
+          ns,
+      )
+      with et.assert_raises_message(ValueError, tpu="""ignored in cov mode"""):
+        ns["_raise_legacy"]()
+
+    output = buf.getvalue()
+    self.assertIn("Covered _internal/outer.py:34", output)
+    self.assertIn("Covered _internal/cause.py:12", output)
+    self.assertIn("Covered _internal/legacy.py:5", output)
+
+  def test_cov_mode_subprocess_parses_python_error_origin_note(self):
+    buf = io.StringIO()
+    tb_msg = (
+        "-- Process 0 terminated with the following error:\n"
+        "Traceback (most recent call last):\n"
+        "  ...\n"
+        "RuntimeError: inner C++ failure\n"
+        "\n"
+        "C++ error trace (starting from the origin):\n"
+        "third_party/py/torch_tpu/csrc/foo.cc:10: Foo()\n"
+        "\n"
+        "Exception raised from Bar at third_party/py/torch_tpu/csrc/foo.cc:42"
+        " (most recent call first):\n"
+        "frame #0: some_frame\n"
+        "\n"
+        "The above exception was the direct cause of the following"
+        " exception:\n"
+        "\n"
+        "Traceback (most recent call last):\n"
+        "  ...\n"
+        "ValueError: foo(): expected x > 0, got -1\n"
+        "TorchTPU python error origin: _internal/subproc.py:99\n"
+    )
+    with flagsaver.flagsaver(test_mode="cov"), contextlib.redirect_stdout(buf):
+      with et.assert_subprocess_raises_message(
+          ValueError, "ignored in cov mode"
+      ):
+        raise et.mp.ProcessRaisedException(tb_msg, error_index=0, error_pid=123)
+
+    output = buf.getvalue()
+    self.assertIn("Covered third_party/py/torch_tpu/csrc/foo.cc:10", output)
+    self.assertIn("Covered third_party/py/torch_tpu/csrc/foo.cc:42", output)
+    self.assertIn("Covered _internal/subproc.py:99", output)
+
+  def test_gpu_mode_skips_decorated_tests_without_spawning_subprocess(self):
+    class SkippedMethodTest(et.ErrorTestBase):
+
+      @unittest.skipIf(True, "method skip reason")
+      def test_skipped(self):
+        self.fail("skipped test body must not run")
+
+    @unittest.skipIf(True, "class skip reason")
+    class SkippedClassTest(et.ErrorTestBase):
+
+      def test_skipped(self):
+        self.fail("skipped class test body must not run")
+
+    for test_cls, expected_reason in (
+        (SkippedMethodTest, "method skip reason"),
+        (SkippedClassTest, "class skip reason"),
+    ):
+      with self.subTest(test_cls=test_cls.__name__):
+        res = (
+            unittest.TestResult()
+        )  # UNITTEST_OK=TestResult object for mock run
+        with flagsaver.flagsaver(test_mode="gpu"):
+          with mock.patch.object(
+              et, "_run_in_subprocess", autospec=True
+          ) as mock_subproc:
+            test_cls("test_skipped").run(res)
+        mock_subproc.assert_not_called()
+        self.assertTrue(res.wasSuccessful())
+        self.assertLen(res.skipped, 1)
+        self.assertEqual(res.skipped[0][1], expected_reason)
 
 
 if __name__ == "__main__":

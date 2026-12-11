@@ -22,6 +22,7 @@ import abc
 import atexit
 from collections.abc import Mapping, Sequence
 import dataclasses
+import importlib.metadata
 import re
 import sys
 from typing import Any, Final
@@ -376,6 +377,19 @@ class _DeviceModuleMeta(abc.ABCMeta):
     """Sets the eager execution mode for TPU."""
     _execution_mode_module.eager_mode = value
 
+  @property
+  def _initialized(cls) -> bool:
+    """Whether the TPU runtime is initialized, as `torch.cuda._initialized`.
+
+    PyTorch reads this private attribute of the device module. For example,
+    `torch.utils.checkpoint` saves and restores the device RNG state only when
+    it is true.
+    """
+    return (
+        not cls._public_module()._is_in_bad_fork()  # pylint: disable=protected-access
+        and _device_ops_backend._is_initialized()  # pylint: disable=protected-access
+    )
+
   def __getattr__(cls, name: str) -> Any:
     stages_map = getattr(cls, "__tt_api_stages__", {})
     # Pass `cls` as `tt_api_globals` so `_resolve_module_attribute` only binds
@@ -613,10 +627,7 @@ class _DeviceModule(abc.ABC, metaclass=_DeviceModuleMeta):
     .. warning::
         This API is experimental and subject to change in future releases.
     """
-    return (
-        not cls._public_module()._is_in_bad_fork()  # pylint: disable=protected-access
-        and _device_ops_backend._is_initialized()  # pylint: disable=protected-access
-    )
+    return cls._initialized
 
   @classmethod
   def _lazy_init(cls) -> None:
@@ -1339,6 +1350,14 @@ def get_device_module(device_type: str) -> type[_DeviceModule]:
   return TpuDeviceModule
 
 
+def _get_torchtpu_version() -> str:
+  """Returns the installed torch_tpu package version, or 'dev' if absent."""
+  try:
+    return importlib.metadata.version("torch_tpu")
+  except importlib.metadata.PackageNotFoundError:
+    return "dev"
+
+
 class TpuDeviceInterface(TpuDeviceModule, DeviceInterface):
   """Device interface implementation for TPU devices in TorchDynamo."""
 
@@ -1348,6 +1367,20 @@ class TpuDeviceInterface(TpuDeviceModule, DeviceInterface):
   is_gpu = TpuDeviceModule._is_gpu
   is_triton_capable = TpuDeviceModule._is_triton_capable
   maybe_exchange_device = TpuDeviceModule._maybe_exchange_device
+
+  @classmethod
+  def get_cache_system_info(cls) -> dict[str, object]:
+    """Returns stable JSON-serializable TPU metadata without PJRT init."""
+    info: dict[str, object] = {
+        "torchtpu_version": _get_torchtpu_version(),
+    }
+    libtpu_version = env.get_libtpu_version()
+    if libtpu_version:
+      info["libtpu_version"] = libtpu_version
+    tpu_spec = hardware.get_tpu_spec()
+    if tpu_spec is not None:
+      info["tpu_version"] = tpu_spec.name
+    return info
 
 
 def get_device_interface(device_type: str) -> type[DeviceInterface]:

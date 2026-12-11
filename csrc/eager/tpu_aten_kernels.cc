@@ -43,7 +43,9 @@
 #include "absl/log/log.h"
 #include "c10/core/ScalarType.h"
 #include "c10/core/SymInt.h"
+#include "csrc/common/api_error_utils.h"
 #include "csrc/common/error_utils.h"
+#include "csrc/common/macro_utils.h"
 #include "csrc/common/to_string.h"
 #include "csrc/common/warnings.h"
 #include "csrc/ops/a_min_max/a_min_max_aten_kernels.h"
@@ -66,9 +68,11 @@
 #include "csrc/ops/bucketize/bucketize_aten_kernels.h"
 #include "csrc/ops/cat/cat_aten_kernels.h"
 #include "csrc/ops/channel_shuffle/channel_shuffle_aten_kernels.h"
+#include "csrc/ops/chunk_cat/chunk_cat_aten_kernels.h"
 #include "csrc/ops/clamp/clamp_aten_kernels.h"
 #include "csrc/ops/col2im/col2im_aten_kernels.h"
 #include "csrc/ops/constant_pad/constant_pad_aten_kernels.h"
+#include "csrc/ops/convert_indices/convert_indices_aten_kernels.h"
 #include "csrc/ops/convolution/convolution_aten_kernels.h"
 #include "csrc/ops/copy_from/copy_from_aten_kernels.h"
 #include "csrc/ops/count_nonzero/count_nonzero_aten_kernels.h"
@@ -122,6 +126,7 @@
 #include "csrc/ops/fused_adamw/fused_adamw_aten_kernels.h"
 #include "csrc/ops/fused_sgd/fused_sgd_aten_kernels.h"
 #include "csrc/ops/gather/gather_aten_kernels.h"
+#include "csrc/ops/gcd/gcd_aten_kernels.h"
 #include "csrc/ops/gelu/gelu_aten_kernels.h"
 #include "csrc/ops/glu/glu_aten_kernels.h"
 #include "csrc/ops/grid_sampler/grid_sampler_aten_kernels.h"
@@ -151,6 +156,7 @@
 #include "csrc/ops/lerp/lerp_aten_kernels.h"
 #include "csrc/ops/linalg/cholesky/linalg_cholesky_kernels.h"
 #include "csrc/ops/linalg/cross/linalg_cross_kernels.h"
+#include "csrc/ops/linalg/eigh/linalg_eigh_kernels.h"
 #include "csrc/ops/linalg/linalg_kernels.h"
 #include "csrc/ops/linalg/linalg_svd_kernels.h"
 #include "csrc/ops/linalg/lu/linalg_lu_kernels.h"
@@ -186,6 +192,7 @@
 #include "csrc/ops/pooling/adaptive_max_pool_aten_kernels.h"
 #include "csrc/ops/pooling/avg_pool_aten_kernels.h"
 #include "csrc/ops/pooling/max_pool_aten_kernels.h"
+#include "csrc/ops/pooling/max_unpool_aten_kernels.h"
 #include "csrc/ops/pooling/pooling.h"
 #include "csrc/ops/prelu/prelu_aten_kernels.h"
 #include "csrc/ops/prod/prod_aten_kernels.h"
@@ -211,6 +218,7 @@
 #include "csrc/ops/segment_reduce/segment_reduce_aten_kernels.h"
 #include "csrc/ops/select_scatter/select_scatter_aten_kernels.h"
 #include "csrc/ops/set/set_aten_kernels.h"
+#include "csrc/ops/shrink/shrink_aten_kernels.h"
 #include "csrc/ops/sigmoid/sigmoid_aten_kernels.h"
 #include "csrc/ops/silu/silu_aten_kernels.h"
 #include "csrc/ops/slice_backward/slice_backward_aten_kernels.h"
@@ -252,28 +260,6 @@ namespace torch_tpu {
 namespace {
 
 // Registers the kernel function for the given op name in the given library.
-// Use this on the following cases:
-// 1. an aten op,
-// 2. an op for the Meta backend, and
-// 3. a TPU-specific op that has graduated from "experimental" to "stable".
-template <OpName op_name, typename KernelFn>
-void ImplStable(torch::Library& m, KernelFn kernel_fn) {
-  m.impl(  // M_IMPL_OK=implementing ImplStable().
-      std::string(ToString(op_name)).c_str(), std::move(kernel_fn));
-}
-
-// Registers the kernel function for the given TPU-specific internal op name in
-// the given library. Internal ops are implementation details of TorchTPU (e.g.
-// ones inserted by TorchTPU's own passes) and are not part of the public API,
-// so no stage warning is emitted. Their names must start with `_`.
-template <OpName op_name, typename KernelFn>
-void ImplInternal(torch::Library& m, KernelFn kernel_fn) {
-  static_assert(ToString(op_name).starts_with('_'),
-                "The name of an internal op must start with `_`.");
-  m.impl(  // M_IMPL_OK=implementing ImplInternal().
-      std::string(ToString(op_name)).c_str(), std::move(kernel_fn));
-}
-
 // Helper to extract the concrete signature of the kernel function.
 // This is necessary because torch::Library::impl() needs to inspect the
 // signature of the registered callable at compile-time to verify it against
@@ -306,15 +292,45 @@ struct ImplWrapperHelper<Ret (*)(Args...)> {
   static void RegisterOp(torch::Library& m, Ret (*func)(Args...),
                          OnEntryFn on_entry_fn) {
     const std::string_view name = ToString(op_name);
+    // Call TranslateTtErrorToC10Error without ScopedPythonContextCapturer:
+    // TT_KERNEL already captures the op name, and ops like `std.correction`
+    // must not overwrite the user-facing `std()` context. As a consequence,
+    // ops on `meta` devices (which don't use TT_KERNEL) don't prepend an
+    // "op(): " prefix — this is OK as users typically don't use `meta` devices
+    // directly.
     m.impl(  // M_IMPL_OK=implementing Impl*().
         std::string(name).c_str(),
         [func = std::move(func),
          on_entry_fn = std::move(on_entry_fn)](Args... args) -> Ret {
           on_entry_fn();
-          return func(std::forward<Args>(args)...);
+          return TranslateTtErrorToC10Error(func, std::forward<Args>(args)...);
         });
   }
 };
+
+// Registers the kernel function for the given op name in the given library.
+//
+// Use this on the following cases:
+// 1. an aten op,
+// 2. an op for the Meta backend, and
+// 3. a TPU-specific op that has graduated from "experimental" to "stable".
+template <OpName op_name, typename KernelFn>
+void ImplStable(torch::Library& m, KernelFn kernel_fn) {
+  ImplWrapperHelper<KernelFn>::template RegisterOp<op_name>(
+      m, std::move(kernel_fn), []() {});
+}
+
+// Registers the kernel function for the given TPU-specific internal op name in
+// the given library. Internal ops are implementation details of TorchTPU (e.g.
+// ones inserted by TorchTPU's own passes) and are not part of the public API,
+// so no stage warning is emitted. Their names must start with `_`.
+template <OpName op_name, typename KernelFn>
+void ImplInternal(torch::Library& m, KernelFn kernel_fn) {
+  static_assert(ToString(op_name).starts_with('_'),
+                "The name of an internal op must start with `_`.");
+  ImplWrapperHelper<KernelFn>::template RegisterOp<op_name>(
+      m, std::move(kernel_fn), []() {});
+}
 
 // Registers the kernel function for the given op name in the given library,
 // and injects a user-visible warning that the operator is experimental.
@@ -465,6 +481,7 @@ TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
   ImplStable<OpName::kCdistForward>(m, AtenCdistForward);
   ImplStable<OpName::kCeilOut>(m, AtenCeilOut);
   ImplStable<OpName::kChannelShuffle>(m, AtenChannelShuffle);
+  ImplStable<OpName::kChunkCatOut>(m, AtenChunkCatOut);
   ImplStable<OpName::kClampMaxOut>(m, AtenClampMaxOut);
   ImplStable<OpName::kClampMaxTensorOut>(m, AtenClampMaxTensorOut);
   ImplStable<OpName::kClampMinOut>(m, AtenClampMinOut);
@@ -476,6 +493,10 @@ TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
   ImplStable<OpName::kComplexOut>(m, AtenComplexOut);
   ImplStable<OpName::kConjPhysicalOut>(m, AtenConjPhysicalOut);
   ImplStable<OpName::kConstantPadNd>(m, AtenConstantPadNd);
+  ImplStable<OpName::kConvertIndicesFromCooToCsrOut>(
+      m, AtenConvertIndicesFromCooToCsrOut);
+  ImplStable<OpName::kConvertIndicesFromCsrToCooOut>(
+      m, AtenConvertIndicesFromCsrToCooOut);
   ImplStable<OpName::kConvolution>(m, AtenConvolution);
   ImplStable<OpName::kConvolutionBackward>(m, AtenConvolutionBackward);
   ImplStable<OpName::kConvolutionOut>(m, AtenConvolutionOut);
@@ -520,7 +541,11 @@ TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
   ImplStable<OpName::kEmbeddingBackward>(m, AtenEmbeddingBackward);
   ImplStable<OpName::kEmbeddingBag>(m, AtenEmbeddingBag);
   ImplStable<OpName::kEmbeddingBagBackward>(m, AtenEmbeddingBagBackward);
+  ImplStable<OpName::kEmbeddingBagDenseBackward>(m,
+                                                 AtenEmbeddingBagDenseBackward);
   ImplStable<OpName::kEmbeddingBagForwardOnly>(m, AtenEmbeddingBagForwardOnly);
+  ImplStable<OpName::kEmbeddingBagPerSampleWeightsBackward>(
+      m, AtenEmbeddingBagPerSampleWeightsBackward);
   ImplStable<OpName::kEmbeddingDenseBackward>(m, AtenEmbeddingDenseBackward);
   ImplStable<OpName::kEmbeddingOut>(m, AtenEmbeddingOut);
   ImplStable<OpName::kEmbeddingRenorm_>(m, AtenEmbeddingRenorm_);
@@ -738,6 +763,7 @@ TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
   ImplStable<OpName::kFusedSgdTensorLr>(m, AtenFusedSgdTensorLr);
   ImplStable<OpName::kGather>(m, AtenGather);
   ImplStable<OpName::kGatherOut>(m, AtenGatherOut);
+  ImplStable<OpName::kGcdOut>(m, AtenGcdOut);
   ImplStable<OpName::kGeScalarOut>(m, AtenGeScalarOut);
   ImplStable<OpName::kGeTensorOut>(m, AtenGeTensorOut);
   ImplStable<OpName::kGelu>(m, AtenGelu);
@@ -756,6 +782,9 @@ TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
   ImplStable<OpName::kGruInput>(m, AtenGruInput);
   ImplStable<OpName::kGtScalarOut>(m, AtenGtScalarOut);
   ImplStable<OpName::kGtTensorOut>(m, AtenGtTensorOut);
+  ImplStable<OpName::kHardshrinkBackwardGradInput>(
+      m, AtenHardshrinkBackwardGradInput);
+  ImplStable<OpName::kHardshrinkOut>(m, AtenHardshrinkOut);
   ImplStable<OpName::kHardsigmoidBackwardGradInput>(
       m, AtenHardsigmoidBackwardGradInput);
   ImplStable<OpName::kHardsigmoidOut>(m, AtenHardsigmoidOut);
@@ -784,6 +813,7 @@ TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
   ImplStable<OpName::kIndexPutImpl_>(m, TpuAtenIndexPutImpl_);
   ImplStable<OpName::kIndexReduceOut>(m, TpuAtenIndexReduceOut);
   ImplStable<OpName::kIndexSelect>(m, TpuAtenIndexSelect);
+  ImplStable<OpName::kIndexSelectOut>(m, TpuAtenIndexSelectOut);
   ImplStable<OpName::kIndexTensorOut>(m, AtenIndexTensorOut);
   ImplStable<OpName::kIntMm>(m, AtenIntMm);
   ImplStable<OpName::kIntMmOut>(m, AtenIntMmOut);
@@ -810,6 +840,7 @@ TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
   ImplStable<OpName::kLgammaOut>(m, AtenLgammaOut);
   ImplStable<OpName::kLinalgCholeskyExL>(m, AtenLinalgCholeskyExL);
   ImplStable<OpName::kLinalgCrossOut>(m, AtenLinalgCrossOut);
+  ImplStable<OpName::kLinalgEighEigenvalues>(m, AtenLinalgEighEigenvalues);
   ImplStable<OpName::kLinalgInvExInverse>(m, AtenLinalgInvExInverse);
   ImplStable<OpName::kLinalgLuFactorExOut>(m, AtenLinalgLuFactorExOut);
   ImplStable<OpName::kLinalgLuOut>(m, AtenLinalgLuOut);
@@ -819,6 +850,7 @@ TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
   ImplStable<OpName::kLinalgSolveTriangular>(m, AtenLinalgSolveTriangular);
   ImplStable<OpName::kLinalgSolveTriangularOut>(m,
                                                 AtenLinalgSolveTriangularOut);
+  ImplStable<OpName::kLinalgSvd>(m, AtenLinalgSvd);
   ImplStable<OpName::kLinalgSvdU>(m, AtenLinalgSvdU);
   ImplStable<OpName::kLinalgVectorNormOut>(m, AtenLinalgVectorNormOut);
   ImplStable<OpName::kLinear>(m, AtenLinear);
@@ -848,6 +880,7 @@ TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
   ImplStable<OpName::kLogitBackwardGradInput>(m, AtenLogitBackwardGradInput);
   ImplStable<OpName::kLogitOut>(m, AtenLogitOut);
   ImplStable<OpName::kLogit_>(m, AtenLogit_);
+  ImplStable<OpName::kLogspaceOut>(m, AtenLogspaceOut);
   ImplStable<OpName::kLshiftScalar>(m, AtenLshiftScalar);
   ImplStable<OpName::kLshiftTensor>(m, AtenLshiftTensor);
   ImplStable<OpName::kLstmInput>(m, AtenLstmInput);
@@ -879,6 +912,10 @@ TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
       m, AtenMaxPool3dWithIndicesBackwardGradInput);
   ImplStable<OpName::kMaxPool3dWithIndicesOut>(m, AtenMaxPool3dWithIndicesOut);
   ImplStable<OpName::kMaxUnaryOut>(m, AtenMaxUnaryOut);
+  ImplStable<OpName::kMaxUnpool2d>(m, AtenMaxUnpool2d);
+  ImplStable<OpName::kMaxUnpool2dOut>(m, AtenMaxUnpool2dOut);
+  ImplStable<OpName::kMaxUnpool3d>(m, AtenMaxUnpool3d);
+  ImplStable<OpName::kMaxUnpool3dOut>(m, AtenMaxUnpool3dOut);
   ImplStable<OpName::kMaximumOut>(m, AtenMaximumOut);
   ImplStable<OpName::kMeanOut>(m, AtenMeanOut);
   ImplStable<OpName::kMin>(m, AtenMin);
@@ -1027,7 +1064,6 @@ TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
       m, AtenScaledDotProductFusedAttentionOverrideableBackward);
   ImplStable<OpName::kScaledGroupedMm>(m, AtenScaledGroupedMm);
   ImplStable<OpName::kScaledGroupedMmV2>(m, AtenScaledGroupedMmV2);
-  ImplStable<OpName::kScaledGroupedMmV2Out>(m, AtenScaledGroupedMmV2Out);
   ImplStable<OpName::kScaledMm>(m, AtenScaledMm);
   ImplStable<OpName::kScaledMmOut>(m, AtenScaledMmOut);
   ImplStable<OpName::kScaledMmV2>(m, AtenScaledMmV2);
@@ -1069,6 +1105,9 @@ TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
   ImplStable<OpName::kSoftplusBackwardGradInput>(m,
                                                  AtenSoftplusBackwardGradInput);
   ImplStable<OpName::kSoftplusOut>(m, AtenSoftplusOut);
+  ImplStable<OpName::kSoftshrinkBackwardGradInput>(
+      m, AtenSoftshrinkBackwardGradInput);
+  ImplStable<OpName::kSoftshrinkOut>(m, AtenSoftshrinkOut);
   ImplStable<OpName::kSortValuesStable>(m, AtenSortValuesStable);
   ImplStable<OpName::kSplitWithSizesCopyOut>(m, AtenSplitWithSizesCopyOut);
   ImplStable<OpName::kSqrtOut>(m, AtenSqrtOut);
@@ -1158,6 +1197,12 @@ TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
   ImplStable<OpName::kZeros>(m, AtenZeros);
   ImplStable<OpName::kZerosLike>(m, AtenZerosLike);
   // go/keep-sorted end
+
+  // Version-gated ATen ops (PyTorch 2.12+) live outside the keep-sorted block
+  // above so `#if TT_TORCH_VERSION_GE(...)` guards stay intact.
+#if TT_TORCH_VERSION_GE(2, 14)
+  ImplStable<OpName::kScaledGroupedMmV2Out>(m, AtenScaledGroupedMmV2Out);
+#endif  // TT_TORCH_VERSION_GE(2, 14)
 }
 
 // Register the cpu_fallback for missing operators. This is mostly for testing
@@ -1167,8 +1212,8 @@ TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
 // To change fallback mode the intended way, use python context manager:
 // `with fallback_mode(FallbackMode.ALLOW_FALLBACK):`
 //
-void TpuMissingOpFallback(const c10::OperatorHandle& op,
-                          torch::jit::Stack* const stack) {
+void TpuMissingOpFallbackImpl(const c10::OperatorHandle& op,
+                              torch::jit::Stack* const stack) {
   const auto& op_name = op.schema().operator_name();
   if (!IsCpuFallbackEnabled()) {
     TT_CHECK_THROW(false, error::kPythonNotImplementedError)
@@ -1181,17 +1226,25 @@ void TpuMissingOpFallback(const c10::OperatorHandle& op,
   }
 }
 
+void TpuMissingOpFallback(const c10::OperatorHandle& op,
+                          torch::jit::Stack* const stack) {
+  TranslateTtErrorToC10Error(TpuMissingOpFallbackImpl, op, stack);
+}
+
 // Registers a CPU-fallback for ops not supported on TPU.
 TORCH_LIBRARY_IMPL(_, PrivateUse1, m) {
   m.fallback(
       torch::CppFunction::makeFromBoxedFunction<&TpuMissingOpFallback>());
 }
 
+void TpuSparseOpFallbackImpl() {
+  TT_CHECK_THROW(false, error::kPythonNotImplementedError)
+      << "sparse operators are not supported on TPU yet";
+}
+
 void TpuSparseOpFallback(const c10::OperatorHandle& op,
                          torch::jit::Stack* const stack) {
-  const auto& op_name = op.schema().operator_name();
-  TT_CHECK_THROW(false, error::kPythonNotImplementedError)
-      << op_name << "(): sparse operators are not supported on TPU yet";
+  RunWithApiErrorHandling(op.schema().name(), TpuSparseOpFallbackImpl);
 }
 
 // Register a fallback for SparsePrivateUse1 operators. SparsePrivateUse1 is
@@ -1360,6 +1413,11 @@ TORCH_LIBRARY(tpu, m) {
       "Tensor lse, Tensor di, Tensor q_num_blocks, Tensor q_indices, "
       "int mask_batch, int mask_heads, int q_block, int kv_block, "
       "float scale, str mask_mod_mlir) -> (Tensor, Tensor)");
+  m.def(
+      "_flex_attention_bwd_dq(Tensor q, Tensor k, Tensor v, Tensor grad_out, "
+      "Tensor lse, Tensor di, Tensor kv_num_blocks, Tensor kv_indices, "
+      "int mask_batch, int mask_heads, int q_block, int kv_block, "
+      "float scale, str mask_mod_mlir) -> Tensor");
   m.def(
       "_flex_attention_fwd(Tensor q, Tensor k, Tensor v, "
       "Tensor kv_num_blocks, Tensor kv_indices, int mask_batch, "
@@ -1587,11 +1645,12 @@ TORCH_LIBRARY_IMPL(tpu, Meta, m) {
   // just meta implementations.
   // The actual stages of the ops are marked in TORCH_LIBRARY_IMPL(tpu,
   // PrivateUse1, m).
+  // Decay lambdas to function pointers for ImplWrapperHelper<Ret (*)(Args...)>.
   ImplInternal<OpName::kMaxPool1d>(
       m,
-      [](const at::Tensor& self, at::IntArrayRef kernel_size,
-         at::IntArrayRef stride, at::IntArrayRef padding,
-         at::IntArrayRef dilation, bool ceil_mode) -> at::Tensor {
+      +[](const at::Tensor& self, at::IntArrayRef kernel_size,
+          at::IntArrayRef stride, at::IntArrayRef padding,
+          at::IntArrayRef dilation, bool ceil_mode) -> at::Tensor {
         TT_ASSIGN_OR_THROW(
             auto output_size,
             GetPoolingOutputSize(self.sizes(), kernel_size, stride, padding,
@@ -1599,16 +1658,16 @@ TORCH_LIBRARY_IMPL(tpu, Meta, m) {
         return at::empty(output_size, self.options());
       });
   ImplInternal<OpName::kMaxPool1dBackward>(
-      m, [](const at::Tensor& grad_output, const at::Tensor& self,
-            at::IntArrayRef kernel_size, at::IntArrayRef stride,
-            at::IntArrayRef padding, at::IntArrayRef dilation, bool ceil_mode) {
-        return at::empty(self.sizes(), self.options());
-      });
+      m,
+      +[](const at::Tensor& grad_output, const at::Tensor& self,
+          at::IntArrayRef kernel_size, at::IntArrayRef stride,
+          at::IntArrayRef padding, at::IntArrayRef dilation,
+          bool ceil_mode) { return at::empty(self.sizes(), self.options()); });
   ImplInternal<OpName::kMaxPool2d>(
       m,
-      [](const at::Tensor& self, at::IntArrayRef kernel_size,
-         at::IntArrayRef stride, at::IntArrayRef padding,
-         at::IntArrayRef dilation, bool ceil_mode) -> at::Tensor {
+      +[](const at::Tensor& self, at::IntArrayRef kernel_size,
+          at::IntArrayRef stride, at::IntArrayRef padding,
+          at::IntArrayRef dilation, bool ceil_mode) -> at::Tensor {
         TT_ASSIGN_OR_THROW(
             auto output_size,
             GetPoolingOutputSize(self.sizes(), kernel_size, stride, padding,
@@ -1616,16 +1675,16 @@ TORCH_LIBRARY_IMPL(tpu, Meta, m) {
         return at::empty(output_size, self.options());
       });
   ImplInternal<OpName::kMaxPool2dBackward>(
-      m, [](const at::Tensor& grad_output, const at::Tensor& self,
-            at::IntArrayRef kernel_size, at::IntArrayRef stride,
-            at::IntArrayRef padding, at::IntArrayRef dilation, bool ceil_mode) {
-        return at::empty(self.sizes(), self.options());
-      });
+      m,
+      +[](const at::Tensor& grad_output, const at::Tensor& self,
+          at::IntArrayRef kernel_size, at::IntArrayRef stride,
+          at::IntArrayRef padding, at::IntArrayRef dilation,
+          bool ceil_mode) { return at::empty(self.sizes(), self.options()); });
   ImplInternal<OpName::kMaxPool3d>(
       m,
-      [](const at::Tensor& self, at::IntArrayRef kernel_size,
-         at::IntArrayRef stride, at::IntArrayRef padding,
-         at::IntArrayRef dilation, bool ceil_mode) -> at::Tensor {
+      +[](const at::Tensor& self, at::IntArrayRef kernel_size,
+          at::IntArrayRef stride, at::IntArrayRef padding,
+          at::IntArrayRef dilation, bool ceil_mode) -> at::Tensor {
         TT_ASSIGN_OR_THROW(
             auto output_size,
             GetPoolingOutputSize(self.sizes(), kernel_size, stride, padding,
@@ -1633,11 +1692,11 @@ TORCH_LIBRARY_IMPL(tpu, Meta, m) {
         return at::empty(output_size, self.options());
       });
   ImplInternal<OpName::kMaxPool3dBackward>(
-      m, [](const at::Tensor& grad_output, const at::Tensor& self,
-            at::IntArrayRef kernel_size, at::IntArrayRef stride,
-            at::IntArrayRef padding, at::IntArrayRef dilation, bool ceil_mode) {
-        return at::empty(self.sizes(), self.options());
-      });
+      m,
+      +[](const at::Tensor& grad_output, const at::Tensor& self,
+          at::IntArrayRef kernel_size, at::IntArrayRef stride,
+          at::IntArrayRef padding, at::IntArrayRef dilation,
+          bool ceil_mode) { return at::empty(self.sizes(), self.options()); });
   ImplInternal<OpName::kSparseDenseMatmul>(
       m,
       +[](const at::Tensor& row_pointers, const at::Tensor& embedding_ids,
@@ -1825,6 +1884,7 @@ TORCH_LIBRARY_IMPL(tpu, PrivateUse1, m) {
   ImplInternal<OpName::kDistributedSend>(m, TorchTpuSend);
   ImplInternal<OpName::kDistributedRecv>(m, TorchTpuRecv);
   ImplInternal<OpName::kFlexAttentionBwdDkv>(m, FlexAttentionBwdDkv);
+  ImplInternal<OpName::kFlexAttentionBwdDq>(m, FlexAttentionBwdDq);
   ImplInternal<OpName::kFlexAttentionFwd>(m, FlexAttentionFwd);
   ImplInternal<OpName::kMaxPool1d>(m, TpuMaxPool1d);
   ImplInternal<OpName::kMaxPool1dBackward>(m, TpuMaxPool1dBackward);

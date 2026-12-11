@@ -31,6 +31,7 @@
 #include "absl/base/const_init.h"
 #include "absl/base/no_destructor.h"
 #include "absl/base/nullability.h"
+#include "absl/base/thread_annotations.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
 #include "absl/flags/flag.h"
@@ -127,6 +128,18 @@ GetUnboundedDynamicKernelModeFromEnv() {
          << " to be \"none\", \"default\" or \"all\", got \"" << value << "\"";
 }
 
+// Returns true if any shape in `shapes` is bounded-dynamic.
+[[nodiscard]] bool HasBoundedDynamicShape(
+    const absl::Span<const Shape> shapes) {
+  for (const Shape& shape : shapes) {
+    if (shape.on_device_shape_is_dynamic() ||
+        !shape.dynamic_dimensions().empty()) {
+      return true;
+    }
+  }
+  return false;
+}
+
 }  // namespace
 
 // Returns the number of threads to use for compilation.
@@ -197,20 +210,15 @@ void CompilationCache::EnsureInitialized() {
   compilation_pool_ = std::make_unique<torch_tpu::ThreadPool>(
       // The actual thread name will be "tf_tt_compile" in logs.
       "tt_compile", GetNumCompilationThreads());
+  num_compilation_threads_ = compilation_pool_->NumThreads();
 
-  // When the tier-3 cache is enabled, a local backup compilation is scheduled
-  // in parallel with every tier-3 cache read.
+  // Spawn a dedicated pool for tier-3 reads so remote I/O can be bounded by a
+  // grace timeout without blocking coordinator threads; the backup compilation
+  // pool is created lazily on the first timeout.
   if (UsesTier3CompilationCache()) {
-    backup_compilation_pool_ = std::make_unique<torch_tpu::ThreadPool>(
-        // The actual thread name will be "tf_tt_compile2" in
-        // logs. Unfortunately, we cannot use a longer, more
-        // descriptive name, as that will cause the thread name to
-        // be truncated in logs.
-        "tt_compile2",
-        // Use fewer threads for backup compilations.
-        std::max(1, compilation_pool_->NumThreads() / 2),
-        // Don't optimize for low latency - we want to leave room
-        // for the main compilation pool.
+    tier3_read_pool_ = std::make_unique<torch_tpu::ThreadPool>(
+        // The actual thread name will be "tf_tt_tier3_rd" in logs.
+        "tt_tier3_rd", num_compilation_threads_,
         /*low_latency_hint=*/false);
   }
 
@@ -224,8 +232,16 @@ CompilationCache::CompilationCache() {
 
 CompilationCache::~CompilationCache() {
   ABSL_VLOG(1) << "CompilationCache shutting down.";
+  // Join coordinators first while backup and tier-3 read pools are still alive,
+  // then drain backup workers and tier-3 readers before evicting entries.
   compilation_pool_.reset();
-  backup_compilation_pool_.reset();
+  std::unique_ptr<ThreadPool> backup_pool;
+  {
+    absl::MutexLock lock(cache_mutex_);
+    backup_pool = std::move(backup_compilation_pool_);
+  }
+  backup_pool.reset();
+  tier3_read_pool_.reset();
   EvictAll();
   absl::MutexLock lock(cache_mutex_);
   ABSL_LOG(INFO) << "CompilationCache final stats: " << perf_stats_;
@@ -470,7 +486,7 @@ CompilationCache::GetCacheEntry(const CompilationCacheKey& key,
       .executable_future = cache_entry->executable_future(),
       .needs_compilation = false,
       .dump_on_cache_miss = false,
-      .unbounded_dynamic_kernel = cache_entry->unbounded_dynamic_kernel(),
+      .is_unbounded_dynamic = kind == CacheEntryKind::kUnboundedDynamic,
   };
 }
 
@@ -485,23 +501,29 @@ CompilationCache::GetBoundedDynamicCacheEntries(ExtentlessKey extentless_key) {
 
 CompilationCache::CacheLookupInternal CompilationCache::AddCacheEntry(
     const CompilationCacheKey& key,
-    const UnboundedDynamicKernel* absl_nullable unbounded_dynamic_kernel) {
+    std::optional<UnboundedDynamicExecutionMetadata>
+        unbounded_dynamic_execution_metadata) {
+  const bool is_unbounded = unbounded_dynamic_execution_metadata.has_value();
+  if (is_unbounded) {
+    ABSL_CHECK_GE(  // CRASH_OK=negative id_key is reserved for static keys
+        key.id_key(), 0)
+        << "Unbounded dynamic cache key must have non-negative id_key, got "
+        << key << ". This is a TorchTPU bug.";
+  }
   // Bind by reference: both operands are lvalues of the same type, so the
   // conditional is an lvalue and no map copy happens.
-  auto& cache = unbounded_dynamic_kernel == nullptr ? executable_cache_
-                                                    : unbounded_dynamic_cache_;
-  const auto [entry, inserted] =
-      cache.insert({key, CacheEntry(unbounded_dynamic_kernel)});
+  auto& cache = is_unbounded ? unbounded_dynamic_cache_ : executable_cache_;
+  const auto [entry, inserted] = cache.insert(
+      {key, CacheEntry(std::move(unbounded_dynamic_execution_metadata))});
   ABSL_CHECK(inserted)  // CRASH_OK
       << "Key already exists in "
-      << (unbounded_dynamic_kernel == nullptr ? "static" : "unbounded dynamic")
-      << " cache: " << key;
+      << (is_unbounded ? "unbounded dynamic" : "static") << " cache: " << key;
   return CacheLookupInternal{
       .executable_promise = entry->second.executable_promise(),
       .executable_future = entry->second.executable_future(),
       .needs_compilation = true,
       .dump_on_cache_miss = false,
-      .unbounded_dynamic_kernel = unbounded_dynamic_kernel,
+      .is_unbounded_dynamic = is_unbounded,
   };
 }
 
@@ -546,9 +568,19 @@ CompilationCache::GetOrCreateUnboundedDynamicCacheEntry(
   if (unbounded_dynamic_kernel_mode_ == UnboundedDynamicKernelMode::kNone) {
     return std::nullopt;
   }
-  const UnboundedDynamicKernel* dynamic_kernel =
-      UnboundedDynamicKernelRegistry::GetInstance().FindUnboundedDynamicKernel(
-          key.graph_key().extentless_key(), input_shapes, output_shapes);
+  // Unbounded dynamic kernels receive physical `on_device_shape().dimensions()`
+  // from `PrepareDynamicExecutionArguments` and static donated outputs, so
+  // bounded-dynamic shapes (which carry padded upper bounds and on-device size
+  // metadata) must bypass the registry and fall back to XLA.
+  const bool input_is_bounded_dynamic = HasBoundedDynamicShape(input_shapes);
+  const bool output_is_bounded_dynamic = HasBoundedDynamicShape(output_shapes);
+  if (input_is_bounded_dynamic || output_is_bounded_dynamic) {
+    return std::nullopt;
+  }
+  const LegacyUnboundedDynamicKernel* dynamic_kernel =
+      LegacyUnboundedDynamicKernelRegistry::GetInstance()
+          .FindUnboundedDynamicKernel(key.graph_key().extentless_key(),
+                                      input_shapes, output_shapes);
   if (dynamic_kernel == nullptr) {
     return std::nullopt;
   }
@@ -567,7 +599,9 @@ CompilationCache::GetOrCreateUnboundedDynamicCacheEntry(
     }
     ABSL_VLOG(2) << "Creating an unbounded dynamic cache entry for key: "
                  << dynamic_key;
-    cache_lookup = AddCacheEntry(dynamic_key, dynamic_kernel);
+    cache_lookup = AddCacheEntry(dynamic_key, dynamic_kernel->metadata);
+    cache_lookup->unbounded_dynamic_key = dynamic_key;
+    cache_lookup->unbounded_dynamic_builder = dynamic_kernel->build;
     perf_stats_.num_unbounded_dynamic_hits++;
     return cache_lookup;
   }
@@ -594,7 +628,7 @@ absl::StatusOr<CompilationCache::CacheLookupInternal>
 CompilationCache::GetOrCreateCacheEntry(
     const CompilationCacheKey& key, const std::vector<Shape>& input_shapes,
     const std::vector<Shape>& output_shapes,
-    const UnboundedKernelPolicy unbounded_kernel_policy,
+    const std::optional<UnboundedDynamicOpInfo> unbounded_dynamic_op_info,
     bool skip_dynamic_lookup_and_compilation) {
   if (!allow_cache_mode_) {
     ABSL_LOG(WARNING) << "CompilationCache is disabled. key: " << key;
@@ -624,7 +658,7 @@ CompilationCache::GetOrCreateCacheEntry(
   // Note that the static lookup above takes precedence: if a disallowing
   // request (e.g. torch.compile) already created a static entry for this exact
   // key, an allowing request is served the traced executable instead.
-  if (unbounded_kernel_policy == UnboundedKernelPolicy::kAllow) {
+  if (unbounded_dynamic_op_info.has_value()) {
     if (std::optional<CacheLookupInternal> cache_lookup =
             GetOrCreateUnboundedDynamicCacheEntry(key, input_shapes,
                                                   output_shapes);
@@ -649,11 +683,12 @@ CompilationCache::GetOrCreateCacheEntry(
 
         // The registry is only consulted for the original request (step 2),
         // so the middle executable is only looked up statically.
-        TT_ASSIGN_OR_RETURN(auto cache_lookup,
-                            GetOrCreateCacheEntry(
-                                entry.middle_executable_key, input_shapes,
-                                output_shapes, UnboundedKernelPolicy::kDisallow,
-                                /*skip_dynamic_lookup_and_compilation=*/true));
+        TT_ASSIGN_OR_RETURN(
+            auto cache_lookup,
+            GetOrCreateCacheEntry(
+                entry.middle_executable_key, input_shapes, output_shapes,
+                /*unbounded_dynamic_op_info=*/std::nullopt,
+                /*skip_dynamic_lookup_and_compilation=*/true));
         cache_lookup.shape_dynamism_metadata = entry.shape_dynamism_metadata;
         return cache_lookup;
       }
@@ -662,7 +697,9 @@ CompilationCache::GetOrCreateCacheEntry(
 
   ABSL_VLOG(2) << "Compilation cache DYNAMIC MISS for key: " << key;
 
-  TT_RET_CHECK(!cache_only_mode_, error::kFailedPrecondition)
+  TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=Only reachable via internal
+                 // _set_cache_only() API.
+      !cache_only_mode_, error::kFailedPrecondition)
       << "The user has asserted that no more compilation should happen; yet "
          "compilation is needed for key: "
       << key;
@@ -793,10 +830,11 @@ CompilationCache::CreatePaddingKernel(
 
   TT_ASSIGN_OR_RETURN(
       CompiledKernel padding_kernel,
-      GetOrCompile(
-          padding_cache_key, static_runtime_input_shapes,
-          static_padded_input_shapes, std::move(padding_module_builder),
-          std::move(compile_options), UnboundedKernelPolicy::kDisallow));
+      GetOrCompile(padding_cache_key, static_runtime_input_shapes,
+                   static_padded_input_shapes,
+                   std::move(padding_module_builder),
+                   std::move(compile_options),
+                   /*unbounded_dynamic_op_info=*/std::nullopt));
   return std::move(padding_kernel.fixed_shape_kernel);
 }
 
@@ -859,7 +897,7 @@ CompilationCache::CreateSlicingKernel(
       CompiledKernel slice_kernel,
       GetOrCompile(slicing_cache_key, padded_output_shapes, output_shapes,
                    std::move(slice_module_builder), std::move(compile_options),
-                   UnboundedKernelPolicy::kDisallow));
+                   /*unbounded_dynamic_op_info=*/std::nullopt));
   return std::move(slice_kernel.fixed_shape_kernel);
 }
 
@@ -923,7 +961,7 @@ absl::StatusOr<CompiledKernel> CompilationCache::GetOrCompileImpl(
     MlirComputationBuilder computation_builder,
     const xla::CompileOptions& compile_options,
     absl_nullable std::unique_ptr<xla::CompileOptions> owned_compile_options,
-    const UnboundedKernelPolicy unbounded_kernel_policy,
+    const std::optional<UnboundedDynamicOpInfo> unbounded_dynamic_op_info,
     bool use_dynamic_adapters) {
   // Critical section for cache lookups and insertion.
   TT_ASSIGN_OR_RETURN(
@@ -934,7 +972,7 @@ absl::StatusOr<CompiledKernel> CompilationCache::GetOrCompileImpl(
         perf_stats_.num_cache_reqs++;
         TT_ASSIGN_OR_RETURN(
             auto lookup, GetOrCreateCacheEntry(key, input_shapes, output_shapes,
-                                               unbounded_kernel_policy));
+                                               unbounded_dynamic_op_info));
         lookup.dump_on_cache_miss = dump_on_cache_miss_;
         return lookup;
       }());
@@ -950,13 +988,13 @@ absl::StatusOr<CompiledKernel> CompilationCache::GetOrCompileImpl(
     return CompiledKernel{
         .fixed_shape_kernel = cache_lookup.executable_future,
         .cache_hit = true,
-        .unbounded_dynamic_kernel = cache_lookup.unbounded_dynamic_kernel};
+        .is_unbounded_dynamic = cache_lookup.is_unbounded_dynamic};
   }
 
   CompiledKernel compiled_kernel{
       .fixed_shape_kernel = cache_lookup.executable_future,
       .cache_hit = !cache_lookup.needs_compilation,
-      .unbounded_dynamic_kernel = cache_lookup.unbounded_dynamic_kernel};
+      .is_unbounded_dynamic = cache_lookup.is_unbounded_dynamic};
   CompilationCacheKey storage_key = key;
   if (cache_lookup.shape_dynamism_metadata.has_value()) {
     // Create a key for the storage of the dynamic executable.
@@ -981,15 +1019,15 @@ absl::StatusOr<CompiledKernel> CompilationCache::GetOrCompileImpl(
   }
 
   if (cache_lookup.needs_compilation) {
-    if (const UnboundedDynamicKernel* kernel =
-            cache_lookup.unbounded_dynamic_kernel;
-        kernel != nullptr) {
-      EnqueueCompilation(kernel->key, CacheEntryKind::kUnboundedDynamic,
-                         kernel->build,
+    if (cache_lookup.unbounded_dynamic_key.has_value()) {
+      const CompilationCacheKey& dynamic_key =
+          *cache_lookup.unbounded_dynamic_key;
+      EnqueueCompilation(dynamic_key, CacheEntryKind::kUnboundedDynamic,
+                         cache_lookup.unbounded_dynamic_builder,
                          std::make_unique<xla::CompileOptions>());
       ABSL_VLOG(1) << "[TtPerf] Scheduled compilation of unbounded dynamic "
                       "kernel for key: "
-                   << kernel->key;
+                   << dynamic_key;
       return compiled_kernel;
     }
 
@@ -1027,12 +1065,12 @@ absl::StatusOr<CompiledKernel> CompilationCache::GetOrCompile(
     const std::vector<Shape>& output_shapes,
     MlirComputationBuilder computation_builder,
     const xla::CompileOptions& compile_options,
-    const UnboundedKernelPolicy unbounded_kernel_policy,
+    const std::optional<UnboundedDynamicOpInfo> unbounded_dynamic_op_info,
     bool use_dynamic_adapters) {
   return GetOrCompileImpl(key, input_shapes, output_shapes,
                           std::move(computation_builder), compile_options,
                           /*owned_compile_options=*/nullptr,
-                          unbounded_kernel_policy, use_dynamic_adapters);
+                          unbounded_dynamic_op_info, use_dynamic_adapters);
 }
 
 absl::StatusOr<CompiledKernel> CompilationCache::GetOrCompile(
@@ -1040,12 +1078,12 @@ absl::StatusOr<CompiledKernel> CompilationCache::GetOrCompile(
     const std::vector<Shape>& output_shapes,
     MlirComputationBuilder computation_builder,
     UniqueCompileOptions compile_options,
-    const UnboundedKernelPolicy unbounded_kernel_policy,
+    const std::optional<UnboundedDynamicOpInfo> unbounded_dynamic_op_info,
     bool use_dynamic_adapters) {
   const xla::CompileOptions& compile_options_ref = *compile_options;
   return GetOrCompileImpl(key, input_shapes, output_shapes,
                           std::move(computation_builder), compile_options_ref,
-                          std::move(compile_options), unbounded_kernel_policy,
+                          std::move(compile_options), unbounded_dynamic_op_info,
                           use_dynamic_adapters);
 }
 
@@ -1112,13 +1150,13 @@ void CompilationCache::SetExecutable(
                  << " ms";
   }
 
-  const UnboundedDynamicKernel* absl_nullable kernel =
-      cache_entry->unbounded_dynamic_kernel();
-  if (kernel != nullptr && executable.ok()) {
+  const std::optional<UnboundedDynamicExecutionMetadata>& metadata =
+      cache_entry->unbounded_dynamic_execution_metadata();
+  if (metadata.has_value() && executable.ok()) {
     // Executables loaded from the persistent tiers carry no metadata, so it is
     // attached here for every source alike.
     executable = LoadedExecutableWithMetadata::WithDynamicExecutionMetadata(
-        *executable, kernel->metadata);
+        *executable, *metadata);
   }
 
   TrySetExecutablePromise(key, *cache_entry->executable_promise(),
@@ -1222,156 +1260,377 @@ void CompilationCache::GetFromTier2OrCompile(
   }  // End of critical section.
 }
 
+// Shared synchronization state between a coordinator thread, a tier-3 read
+// task, and (if the read times out) a backup local compilation task.
+class CompilationCache::Tier3ReadState {
+ public:
+  Tier3ReadState() = default;
+  Tier3ReadState(const Tier3ReadState&) = delete;
+  Tier3ReadState& operator=(const Tier3ReadState&) = delete;
+
+  // Executes the tier-3 read and publishes either a fast read result (before
+  // `WaitForFastRead` times out) or a late-hit loaded executable (during the
+  // backup compile race).
+  void RunRead(const CompilationCacheKey& key,
+               const std::optional<xla::PjRtDeviceDimensions>& subslice_origin,
+               const Tier3Reader* absl_nullable reader)
+      ABSL_LOCKS_EXCLUDED(mu_) {
+    {
+      absl::MutexLock lock(mu_);
+      if (has_result_) {
+        read_finished_ = true;
+        return;
+      }
+    }
+
+    absl::StatusOr<std::string> bytes =
+        reader != nullptr ? (*reader)(key) : ReadFromTier3Cache(key);
+    {
+      absl::MutexLock lock(mu_);
+      if (!timed_out_) {
+        read_result_ = std::move(bytes);
+        read_finished_ = true;
+        return;
+      }
+      if (has_result_) {
+        read_finished_ = true;
+        return;
+      }
+      if (!bytes.ok()) {
+        ABSL_VLOG(1) << "Late tier-3 cache MISS for key " << key
+                     << " with status: " << bytes.status();
+        tier3_failed_ = true;
+        read_finished_ = true;
+        return;
+      }
+    }
+
+    absl::StatusOr<SharedLoadedExecutableWithMetadata> loaded =
+        LoadSerializedExecutable(CacheTier::kTier3, key, *bytes,
+                                 subslice_origin);
+    absl::MutexLock lock(mu_);
+    read_finished_ = true;
+    if (!loaded.ok()) {
+      ABSL_LOG(WARNING) << "Failed to load late tier-3 cache entry for key "
+                        << key << ": " << loaded.status();
+      tier3_failed_ = true;
+      return;
+    }
+    if (has_result_) {
+      return;
+    }
+    ABSL_VLOG(1) << "Late tier-3 cache HIT for key " << key;
+    has_result_ = true;
+    winner_is_tier3_ = true;
+    winning_tier3_bytes_ = std::move(*bytes);
+    final_executable_ = std::move(loaded);
+    final_stats_ = {};
+  }
+
+  // Waits up to `grace_timeout` for `RunRead` to finish. Returns the read
+  // result if it completed in time; otherwise marks the read as timed out and
+  // returns nullopt so the caller can start a backup compile race.
+  [[nodiscard]] std::optional<absl::StatusOr<std::string>> WaitForFastRead(
+      const absl::Duration grace_timeout) ABSL_LOCKS_EXCLUDED(mu_) {
+    absl::MutexLock lock(mu_);
+    if (mu_.AwaitWithTimeout(absl::Condition(&read_finished_), grace_timeout)) {
+      return std::move(read_result_);
+    }
+    timed_out_ = true;
+    return std::nullopt;
+  }
+
+  // Returns true if either the late tier-3 read or backup compilation has
+  // already published the winning result.
+  [[nodiscard]] bool HasResult() const ABSL_LOCKS_EXCLUDED(mu_) {
+    absl::MutexLock lock(mu_);
+    return has_result_;
+  }
+
+  // Publishes the backup local compilation result if the late tier-3 read has
+  // not already won the race.
+  void CompleteBackupCompile(LocalCompileResult local)
+      ABSL_LOCKS_EXCLUDED(mu_) {
+    absl::MutexLock lock(mu_);
+    if (has_result_) {
+      return;
+    }
+    has_result_ = true;
+    winner_is_tier3_ = false;
+    final_executable_ = std::move(local.executable);
+    final_stats_ = {.compilation_duration = local.duration};
+  }
+
+  // Blocks until either the late tier-3 read or backup compilation publishes a
+  // result, and returns the winning result.
+  [[nodiscard]] Tier3OrCompileResult WaitForRaceWinner()
+      ABSL_LOCKS_EXCLUDED(mu_) {
+    absl::MutexLock lock(mu_);
+    mu_.Await(absl::Condition(&has_result_));
+    return Tier3OrCompileResult{
+        .executable = std::move(final_executable_),
+        .stats = std::move(final_stats_),
+        .raw_tier3_bytes =
+            winner_is_tier3_
+                ? std::optional<std::string>(std::move(winning_tier3_bytes_))
+                : std::nullopt,
+        // Skip writing to tier-3 if tier-3 won or if the slow tier-3 read has
+        // not failed (avoiding blocking on a stalled remote filesystem).
+        .should_write_tier3 = !winner_is_tier3_ && tier3_failed_,
+    };
+  }
+
+ private:
+  mutable absl::Mutex mu_;
+  bool read_finished_ ABSL_GUARDED_BY(mu_) = false;
+  bool timed_out_ ABSL_GUARDED_BY(mu_) = false;
+  bool tier3_failed_ ABSL_GUARDED_BY(mu_) = false;
+  bool has_result_ ABSL_GUARDED_BY(mu_) = false;
+  bool winner_is_tier3_ ABSL_GUARDED_BY(mu_) = false;
+  absl::StatusOr<std::string> read_result_ ABSL_GUARDED_BY(mu_);
+  std::string winning_tier3_bytes_ ABSL_GUARDED_BY(mu_);
+  absl::StatusOr<SharedLoadedExecutableWithMetadata> final_executable_
+      ABSL_GUARDED_BY(mu_);
+  CacheEntryStats final_stats_ ABSL_GUARDED_BY(mu_);
+};
+
+namespace {
+
+void WriteTier3CacheBestEffort(
+    const CompilationCacheKey& key,
+    const SharedLoadedExecutableWithMetadata& executable) {
+  const std::string tier3_entry_path = GetTier3CacheEntryPath(key);
+  ABSL_VLOG(1) << "Writing to tier-3 cache for key " << key << " at path "
+               << tier3_entry_path;
+  const absl::Status status =
+      AtomicWriteToCacheFile(tier3_entry_path, executable);
+  if (!status.ok()) {
+    // Writing to the tier-3 cache is best-effort - we don't need to fail the
+    // user if it fails (the program will just run slower).
+    ABSL_LOG(ERROR) << status;
+  }
+}
+
+}  // namespace
+
+ThreadPool* absl_nonnull CompilationCache::GetOrCreateBackupCompilationPool() {
+  absl::MutexLock lock(cache_mutex_);
+  if (backup_compilation_pool_ == nullptr) {
+    ScopedMemMeasuringContainer container;
+    backup_compilation_pool_ = std::make_unique<torch_tpu::ThreadPool>(
+        // The actual thread name will be "tf_tt_compile2" in logs.
+        "tt_compile2", std::max(1, num_compilation_threads_ / 2),
+        /*low_latency_hint=*/false);
+  }
+  return backup_compilation_pool_.get();
+}
+
+CompilationCache::Tier3OrCompileResult
+CompilationCache::HandleFastTier3ReadResult(
+    const CompilationCacheKey& key, absl::StatusOr<std::string> read_result,
+    LoadedExecutableBuilder executable_builder,
+    UniqueCompileOptions compile_options,
+    const std::optional<xla::PjRtDeviceDimensions>& subslice_origin) {
+  if (read_result.ok()) {
+    absl::StatusOr<SharedLoadedExecutableWithMetadata> loaded =
+        LoadSerializedExecutable(CacheTier::kTier3, key, *read_result,
+                                 subslice_origin);
+    if (loaded.ok()) {
+      ABSL_VLOG(1) << "Tier-3 cache HIT for key " << key;
+      return Tier3OrCompileResult{
+          .executable = std::move(loaded),
+          .stats = {},
+          .raw_tier3_bytes = std::move(*read_result),
+          .should_write_tier3 = false,
+      };
+    }
+    ABSL_LOG(WARNING) << "Failed to load tier-3 cache entry for key " << key
+                      << ": " << loaded.status()
+                      << "; falling back to local compilation.";
+  } else {
+    ABSL_VLOG(1) << "Tier-3 cache MISS for key " << key
+                 << " with status: " << read_result.status();
+  }
+
+  LocalCompileResult local =
+      CompileLocal(std::move(executable_builder), std::move(compile_options));
+  return Tier3OrCompileResult{
+      .executable = std::move(local.executable),
+      .stats = {.compilation_duration = local.duration},
+      .raw_tier3_bytes = std::nullopt,
+      .should_write_tier3 = true,
+  };
+}
+
+CompilationCache::Tier3OrCompileResult CompilationCache::RunBackupCompileRace(
+    const CompilationCacheKey& key, const absl::Duration grace_timeout,
+    absl_nonnull std::shared_ptr<Tier3ReadState> state,
+    LoadedExecutableBuilder executable_builder,
+    UniqueCompileOptions compile_options) {
+  ABSL_LOG(WARNING) << "Tier-3 cache read timed out after " << grace_timeout
+                    << " for key " << key
+                    << "; starting backup local compilation.";
+  GetOrCreateBackupCompilationPool()->Schedule(
+      [this, state, builder = std::move(executable_builder),
+       options = std::move(compile_options)]() mutable {
+        // Prevent backup compilation threads from accessing thread-local
+        // context states to enforce they always rely on resolved compiler
+        // options passed down from the dispatch thread.
+        DisallowThisThreadToAccessContextState();
+        // Let dispatch threads surface this thread's warnings to Python.
+        RouteWarningsOnThisThreadToDispatchThread();
+        ScopedMemMeasuringContainer container;
+        if (state->HasResult()) {
+          return;
+        }
+        state->CompleteBackupCompile(
+            this->CompileLocal(std::move(builder), std::move(options)));
+      });
+
+  return state->WaitForRaceWinner();
+}
+
+CompilationCache::Tier3OrCompileResult
+CompilationCache::ResolveFromTier3OrCompile(
+    const CompilationCacheKey& key, LoadedExecutableBuilder executable_builder,
+    UniqueCompileOptions compile_options,
+    const std::optional<xla::PjRtDeviceDimensions>& subslice_origin) {
+  absl::Duration grace_timeout;
+  absl_nullable std::shared_ptr<const Tier3Reader> reader;
+  absl_nullable std::shared_ptr<const Tier3ReadDoneCallback> read_done;
+  {
+    absl::MutexLock cache_lock(cache_mutex_);
+    grace_timeout = tier3_read_grace_timeout_for_testing_;
+    reader = tier3_reader_for_testing_;
+    read_done = tier3_read_done_for_testing_;
+  }
+
+  ABSL_CHECK(tier3_read_pool_ != nullptr)  // CRASH_OK=initialized with tier-3
+      << "The tier-3 read pool must be initialized when tier-3 cache is "
+         "enabled. This is a TorchTPU bug.";
+  absl_nonnull std::shared_ptr<Tier3ReadState> state =
+      std::make_shared<Tier3ReadState>();
+  tier3_read_pool_->Schedule([key, subslice_origin, state,
+                              reader = std::move(reader),
+                              read_done = std::move(read_done)]() {
+    DisallowThisThreadToAccessContextState();
+    RouteWarningsOnThisThreadToDispatchThread();
+    state->RunRead(key, subslice_origin, reader.get());
+    if (read_done != nullptr) {
+      (*read_done)();
+    }
+  });
+
+  if (std::optional<absl::StatusOr<std::string>> fast_read_result =
+          state->WaitForFastRead(grace_timeout);
+      fast_read_result.has_value()) {
+    return HandleFastTier3ReadResult(
+        key, std::move(*fast_read_result), std::move(executable_builder),
+        std::move(compile_options), subslice_origin);
+  }
+  return RunBackupCompileRace(key, grace_timeout, std::move(state),
+                              std::move(executable_builder),
+                              std::move(compile_options));
+}
+
+void CompilationCache::WriteTier2CacheAndUpdateStats(
+    const CompilationCacheKey& key, const CacheEntryKind kind,
+    const std::optional<std::string_view> raw_bytes,
+    const SharedLoadedExecutableWithMetadata& executable,
+    Tier2CacheEntryLock& lock, const absl::Duration pre_compile_duration) {
+  const absl::Time write_start = absl::Now();
+  const std::string tier2_entry_path = GetTier2CacheEntryPath(key);
+  ABSL_VLOG(1) << "Writing to tier-2 cache for key " << key << " at path "
+               << tier2_entry_path;
+  const absl::Status status =
+      raw_bytes.has_value()
+          ? AtomicWriteToCacheFile(tier2_entry_path, *raw_bytes)
+          : AtomicWriteToCacheFile(tier2_entry_path, executable);
+  // Release the lock on the tier-2 cache entry now to unblock processes that
+  // are waiting for it sooner.
+  lock.Release();
+
+  const absl::Duration write_duration = absl::Now() - write_start;
+  if (!status.ok()) {
+    // Writing to the tier-2 cache is best-effort - we don't need to fail the
+    // user if it fails (the program will just run slower).
+    ABSL_LOG(ERROR) << status;
+    return;
+  }
+
+  ABSL_VLOG(2) << "Tier-2 cache WRITE for key: " << key
+               << "\n  Pre-compile wait: " << pre_compile_duration
+               << "\n  Write duration: " << write_duration;
+  absl::MutexLock cache_lock(cache_mutex_);
+  // Skip updating stats if the cache entry has been concurrently evicted.
+  const CacheEntry* const cache_entry = FindCacheEntryOrNull(key, kind);
+  if (cache_entry == nullptr) {
+    return;
+  }
+  auto& tier2_stats = cache_entry->stats().tier2;
+  if (!tier2_stats.has_value()) {
+    tier2_stats.emplace();
+  }
+  tier2_stats->pre_compile_duration = pre_compile_duration;
+  tier2_stats->write_duration = write_duration;
+}
+
 void CompilationCache::GetFromTier3OrCompile(
     const CompilationCacheKey& key, const CacheEntryKind kind,
     LoadedExecutableBuilder executable_builder,
     UniqueCompileOptions compile_options,
     const std::optional<xla::PjRtDeviceDimensions>& subslice_origin,
     Tier2CacheEntryLock& lock, const absl::Time request_start) {
-  const bool uses_tier3 = UsesTier3CompilationCache();
-  const auto pre_compile_duration = absl::Now() - request_start;
-  absl::StatusOr<SharedLoadedExecutableWithMetadata> executable_or;
-  CacheTier tier = CacheTier::kUnknown;
+  const absl::Duration pre_compile_duration = absl::Now() - request_start;
+  Tier3OrCompileResult result =
+      [this, &key, &subslice_origin, builder = std::move(executable_builder),
+       options = std::move(compile_options)]() mutable {
+        if (UsesTier3CompilationCache()) {
+          return ResolveFromTier3OrCompile(key, std::move(builder),
+                                           std::move(options), subslice_origin);
+        }
+        LocalCompileResult local =
+            CompileLocal(std::move(builder), std::move(options));
+        return Tier3OrCompileResult{
+            .executable = std::move(local.executable),
+            .stats = {.compilation_duration = local.duration},
+            .raw_tier3_bytes = std::nullopt,
+            .should_write_tier3 = false,
+        };
+      }();
 
-  // If tier-3 cache is enabled, schedule local compilation right away as a
-  // backup to the tier-3 cache read. Whichever succeeds first unblocks
-  // execution.
-  if (uses_tier3) {
-    backup_compilation_pool_->Schedule(
-        [this, key, kind, builder = std::move(executable_builder),
-         options = std::move(compile_options)]() mutable {
-          // Prevent backup compilation threads from accessing thread-local
-          // context states to enforce they always rely on resolved
-          // compiler options passed down from the dispatch thread.
-          DisallowThisThreadToAccessContextState();
-          // Let dispatch threads surface this thread's warnings to Python.
-          RouteWarningsOnThisThreadToDispatchThread();
-          // As an optimization, if the tier-3 cache read has already
-          // populated the executable, skip the backup compilation.
-          if (this->IsExecutableReady(key, kind)) {
-            ABSL_VLOG(1) << "Skipping backup compilation for key: " << key
-                         << " because it is already ready.";
-            return;
-          }
-          this->Compile(key, kind, std::move(builder), std::move(options));
-        });
-  }
-
-  // If tier-3 cache is enabled, try to get the executable from it first.
-  if (uses_tier3) {
-    executable_or = GetFromTier3Cache(key, subslice_origin);
-    if (executable_or.ok()) {
-      ABSL_VLOG(1) << "Tier-3 cache HIT for key " << key;
-      tier = CacheTier::kTier3;
-      SetExecutable(key, kind, executable_or, /*stats=*/{});
-    } else {
-      ABSL_VLOG(1) << "Tier-3 cache MISS for key " << key
-                   << " with status: " << executable_or.status();
-    }
-  }
-
-  if (!executable_or.ok()) {
-    // Either tier-3 cache is disabled, or the executable was not found in it.
-    // Compile the graph and save the result to the tier-1 cache.
-    tier = CacheTier::kTier1;
-    if (!uses_tier3) {
-      // Clang-tidy reports a false positive here that executable_builder and
-      // compile_options are used after being moved in the backup compilation
-      // above. It is wrong as that move only happens when uses_tier3 is true.
-      Compile(key, kind, std::move(executable_builder),  // NOLINT
-              std::move(compile_options));               // NOLINT
-    }
-    // When the above call finishes, the tier-1 cache will contain the compiled
-    // executable and its initial stats.
-  }
-
-  // Read the tier-1 cache.
-  SharedLoadedExecutableWithMetadataFuture f;
-  {
-    absl::MutexLock lock(cache_mutex_);
-    // Return early if the cache entry has been concurrently evicted.
-    const CacheEntry* cache_entry = FindCacheEntryOrNull(key, kind);
-    if (cache_entry == nullptr) {
-      ABSL_VLOG(1)
-          << "Cache entry already evicted before reading tier-1 cache for key: "
-          << key;
-      return;
-    }
-    f = cache_entry->executable_future();
-  }
-  // Important: the .get() must be called outside the lock region to avoid a
-  // deadlock. For example, if this function (GetFromTier3OrCompile) scheduled
-  // a backup compilation above, and the future is not ready yet, f.get() will
-  // block until the backup compilation finishes and sets the future. However,
-  // the backup compilation is running in a separate thread and won't be able
-  // to set the future as the lock is still held by this thread.
-  executable_or = f.get();
-
-  if (!executable_or.ok()) {
-    // The compilation failed.
+  if (!result.executable.ok()) {
+    SetExecutable(key, kind, std::move(result.executable),
+                  std::move(result.stats));
     return;
   }
 
-  // Write to tier-2 cache.
-  const absl::Time write_start = absl::Now();
-  const std::string tier2_entry_path = GetTier2CacheEntryPath(key);
-  ABSL_VLOG(1) << "Writing to tier-2 cache for key " << key << " at path "
-               << tier2_entry_path;
-  const absl::Status status =
-      AtomicWriteToCacheFile(tier2_entry_path, *executable_or);
-  // Release the lock on the tier-2 cache entry now to unblock
-  // processes that are waiting for it sooner.
-  lock.Release();
+  const SharedLoadedExecutableWithMetadata executable = *result.executable;
+  SetExecutable(key, kind, executable, std::move(result.stats));
 
-  const absl::Duration write_duration = absl::Now() - write_start;
-  if (!status.ok()) {
-    // Writing to the tier-2 cache is best-effort - we don't need to fail
-    // the user if it fails (the program will just run slower).
-    ABSL_LOG(ERROR) << status;
-  } else {
-    ABSL_VLOG(2) << "Tier-2 cache WRITE for key: " << key
-                 << "\n  Pre-compile wait: " << pre_compile_duration
-                 << "\n  Write duration: " << write_duration;
-    absl::MutexLock lock(cache_mutex_);
-    // Skip updating stats if the cache entry has been concurrently evicted.
-    const CacheEntry* cache_entry = FindCacheEntryOrNull(key, kind);
-    if (cache_entry != nullptr) {
-      auto& tier2_stats = cache_entry->stats().tier2;
-      if (!tier2_stats.has_value()) {
-        tier2_stats.emplace();
-      }
-      tier2_stats->pre_compile_duration = pre_compile_duration;
-      tier2_stats->write_duration = write_duration;
-    }
-  }
+  const std::optional<std::string_view> raw_bytes =
+      result.raw_tier3_bytes.has_value()
+          ? std::optional<std::string_view>(*result.raw_tier3_bytes)
+          : std::nullopt;
+  WriteTier2CacheAndUpdateStats(key, kind, raw_bytes, executable, lock,
+                                pre_compile_duration);
 
-  if (tier == CacheTier::kTier1 && uses_tier3) {
-    // Write to tier-3 cache.
-    const std::string tier3_entry_path = GetTier3CacheEntryPath(key);
-    ABSL_VLOG(1) << "Writing to tier-3 cache for key " << key << " at path "
-                 << tier3_entry_path;
-    const absl::Status status =
-        AtomicWriteToCacheFile(tier3_entry_path, *executable_or);
-    if (!status.ok()) {
-      // Writing to the tier-3 cache is best-effort - we don't need to fail
-      // the user if it fails (the program will just run slower).
-      ABSL_LOG(ERROR) << status;
-    }
+  if (result.should_write_tier3) {
+    WriteTier3CacheBestEffort(key, executable);
   }
 }
 
-void CompilationCache::Compile(const CompilationCacheKey& key,
-                               const CacheEntryKind kind,
-                               LoadedExecutableBuilder executable_builder,
-                               UniqueCompileOptions compile_options) {
+CompilationCache::LocalCompileResult CompilationCache::CompileLocal(
+    LoadedExecutableBuilder executable_builder,
+    UniqueCompileOptions compile_options) {
   absl::StatusOr<xla::PjRtClient* absl_nonnull> client_or =
       PjrtBackend::GetInstance().GetClient();
   if (!client_or.ok()) {
     ABSL_LOG(ERROR) << client_or.status().message();
-
-    // Fulfill the promise immediately with the error status.
-    SetExecutable(key, kind, std::move(client_or).status(), /*stats=*/{});
-    return;
+    return LocalCompileResult{
+        .executable = std::move(client_or).status(),
+        .duration = absl::ZeroDuration(),
+    };
   }
   xla::PjRtClient* const client = *client_or;
 
@@ -1383,11 +1642,20 @@ void CompilationCache::Compile(const CompilationCacheKey& key,
   absl::StatusOr<SharedLoadedExecutableWithMetadata> executable =
       torch_tpu::Compile(*client, std::move(executable_builder),
                          std::move(compile_options));
+  return LocalCompileResult{
+      .executable = std::move(executable),
+      .duration = absl::Now() - compile_start,
+  };
+}
 
-  SetExecutable(key, kind, std::move(executable),
-                {
-                    .compilation_duration = absl::Now() - compile_start,
-                });
+void CompilationCache::Compile(const CompilationCacheKey& key,
+                               const CacheEntryKind kind,
+                               LoadedExecutableBuilder executable_builder,
+                               UniqueCompileOptions compile_options) {
+  LocalCompileResult result =
+      CompileLocal(std::move(executable_builder), std::move(compile_options));
+  SetExecutable(key, kind, std::move(result.executable),
+                {.compilation_duration = result.duration});
 }
 
 std::string CompilationCache::HbmUsageSummary() const {

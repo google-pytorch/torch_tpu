@@ -211,7 +211,10 @@ py_wheel(
     entry_points = ENTRY_POINTS,
     homepage = "https://github.com/google-pytorch/torch_tpu",
     license = "Apache 2.0",
-    platform = "manylinux_2_31_x86_64",
+    platform = select({
+        "@platforms//cpu:aarch64": "manylinux_2_31_aarch64",
+        "//conditions:default": "manylinux_2_31_x86_64",
+    }),
     project_urls = {
         "Changelog": "https://github.com/google-pytorch/torch_tpu/releases",
         "Documentation": "https://torchtpu.readthedocs.io/",

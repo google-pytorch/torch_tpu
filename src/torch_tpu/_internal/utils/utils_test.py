@@ -15,6 +15,8 @@
 from collections.abc import Sequence
 import ctypes
 import math
+import sys
+import types
 from typing import Any
 import unittest
 
@@ -923,6 +925,97 @@ class AllTest(seed_test_utils.RepeatableTest):
         return "ran"
 
       self.assertEqual(unskipped_fn(), "ran")
+
+  def test_has_torch_attr(self):
+    self.assertTrue(test_utils.has_torch_attr("nn.functional.relu"))
+    self.assertTrue(test_utils.has_torch_attr("ops.aten.add"))
+    self.assertTrue(test_utils.has_torch_attr("ops.aten.add.Tensor"))
+    self.assertTrue(test_utils.has_torch_attr("ops.aten.abs.default"))
+    self.assertTrue(test_utils.has_torch_attr("ops.higher_order.cond"))
+    self.assertFalse(test_utils.has_torch_attr("ops.higher_order"))
+    self.assertFalse(test_utils.has_torch_attr("ops.higher_order.cond.default"))
+    self.assertFalse(
+        test_utils.has_torch_attr("ops.higher_order._nonexistent_torch_tpu_hop")
+    )
+    self.assertNotIn("_nonexistent_torch_tpu_hop", vars(torch.ops.higher_order))
+    # Lazily-loaded / unexported submodule under a package (`torch`).
+    lazy_submod = types.ModuleType("torch._torch_tpu_lazy_submod")
+    lazy_submod.sentinel = object()
+    self.assertNotIn("_torch_tpu_lazy_submod", vars(torch))
+    with absltest.mock.patch.dict(
+        sys.modules, {"torch._torch_tpu_lazy_submod": lazy_submod}
+    ):
+      self.assertTrue(
+          test_utils.has_torch_attr("_torch_tpu_lazy_submod.sentinel")
+      )
+      self.assertFalse(
+          test_utils.has_torch_attr("_torch_tpu_lazy_submod.missing")
+      )
+    self.assertFalse(test_utils.has_torch_attr(""))
+    self.assertFalse(test_utils.has_torch_attr("nn..relu"))
+    self.assertFalse(test_utils.has_torch_attr("ops.aten"))
+    self.assertFalse(test_utils.has_torch_attr("ops._nonexistent_torch_tpu_ns"))
+    self.assertNotIn("_nonexistent_torch_tpu_ns", vars(torch.ops))
+    self.assertFalse(test_utils.has_torch_attr("ops.aten.add.no_such_overload"))
+    self.assertFalse(test_utils.has_torch_attr("ops.aten.add.Tensor.extra"))
+    self.assertFalse(
+        test_utils.has_torch_attr("nn.functional._nonexistent_torch_tpu_op")
+    )
+    self.assertFalse(
+        test_utils.has_torch_attr("ops.aten._nonexistent_torch_tpu_op.default")
+    )
+
+  def test_skip_if_torch_lt(self):
+    with self.assertRaisesRegex(ValueError, "min_version must not be empty"):
+      test_utils.skip_if_torch_lt(())
+
+    with absltest.mock.patch.object(
+        test_utils, "get_torch_version", return_value=(2, 14), autospec=True
+    ):
+
+      @test_utils.skip_if_torch_lt((2, 16))
+      def skipped_version():
+        return "ran"
+
+      with self.assertRaisesRegex(
+          unittest.SkipTest, r"Requires PyTorch >= 2\.16"
+      ):
+        skipped_version()
+
+      @test_utils.skip_if_torch_lt((2, 16), reason="custom reason")
+      def skipped_custom():
+        return "ran"
+
+      with self.assertRaisesRegex(unittest.SkipTest, "custom reason"):
+        skipped_custom()
+
+      @test_utils.skip_if_torch_lt((2, 14))
+      def unskipped_equal():
+        return "ran"
+
+      self.assertEqual(unskipped_equal(), "ran")
+
+    with absltest.mock.patch.object(
+        test_utils, "get_torch_version", return_value=(2, 16), autospec=True
+    ):
+
+      @test_utils.skip_if_torch_lt(
+          (2, 16),
+          require_attr=["nn.functional.relu", "ops.aten._missing_nightly_op"],
+      )
+      def skipped_nightly_skew():
+        return "ran"
+
+      with self.assertRaisesRegex(
+          unittest.SkipTest, r"torch\.ops\.aten\._missing_nightly_op"
+      ):
+        skipped_nightly_skew()
+
+      @test_utils.skip_if_torch_lt((2, 16), require_attr="nn.functional.relu")
+      def unskipped_with_attr():
+        return "ran"
+
+      self.assertEqual(unskipped_with_attr(), "ran")
 
 
 if __name__ == "__main__":

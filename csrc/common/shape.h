@@ -106,6 +106,9 @@ static_assert(sizeof(Shape) == 232);
 // Converts an XLA shape to a torch_tpu shape.
 absl::StatusOr<Shape> MakeShape(const xla::Shape& xla_shape);
 
+// Converts an XLA layout to a torch_tpu layout.
+CustomLayout ToCustomLayout(const xla::Layout& xla_layout);
+
 // Converts a torch_tpu layout to an XLA layout.
 xla::Layout ToXlaLayout(const CustomLayout& layout);
 

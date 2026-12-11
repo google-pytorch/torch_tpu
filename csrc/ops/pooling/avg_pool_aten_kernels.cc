@@ -236,7 +236,8 @@ absl::StatusOr<mlir::MlirOp> ScaleAvgPoolOutput(
 absl::StatusOr<mlir::MlirOp> BuildAvgPoolShlo(
     mlir::MlirOp input, int64_t spatial_dim_count, Dimensions kernel_size,
     Dimensions stride, Dimensions padding, bool ceil_mode,
-    bool count_include_pad, std::optional<int64_t> divisor_override) {
+    bool count_include_pad, std::optional<int64_t> divisor_override,
+    SpatialDimMode spatial_dim_mode) {
   const mlir::ElementType orig_dtype = GetElementTypeOrDie(input);
   TT_ASSIGN_OR_RETURN(const mlir::ElementType compute_dtype,
                       InferComputationDtype(orig_dtype));
@@ -249,6 +250,10 @@ absl::StatusOr<mlir::MlirOp> BuildAvgPoolShlo(
   mlir::MlirOp batch_input = batch_input_info.batch_input;
   const int64_t original_dim_size = batch_input_info.original_dim_size;
   const mlir::RankedTensorType input_type = GetTensorTypeOrDie(batch_input);
+  if (spatial_dim_mode == SpatialDimMode::kRequireStatic) {
+    TT_RETURN_IF_ERROR(
+        ValidateStaticSpatialDims(input_type, spatial_dim_count));
+  }
   const mlir::Type element_type = input_type.getElementType();
   const int64_t num_dims = input_type.getRank();
 
@@ -359,12 +364,15 @@ absl::StatusOr<mlir::MlirOp> BuildAvgPoolShlo(
 //    The result of the full convolution corresponds to the gradient of the
 //    padded input. We must slice this result to remove the regions
 //    corresponding to the forward padding, returning a tensor matching
-//    the original input shape.
+//    the original input shape. Bounded dimensions of the input are cropped at
+//    their upper bounds, and the result gets the input's runtime sizes.
 mlir::MlirOp SliceBackwardResult(
     mlir::MlirOp full_conv_result, mlir::MlirOp init_value,
-    const mlir::RankedTensorType& input_type,
+    mlir::MlirOp batch_input,
     const std::vector<PaddingParams>& ceil_padding_pairs, int64_t num_dims,
     int64_t spatial_dim_count) {
+  const StaticAtBounds static_input = MakeStaticAtBounds(batch_input);
+  const Dimensions input_shape = GetStaticShape(static_input.op);
   Dimensions start_indices(num_dims, 0);
   Dimensions limit_indices(num_dims, 0);
   Dimensions slice_strides(num_dims, 1);
@@ -376,12 +384,12 @@ mlir::MlirOp SliceBackwardResult(
   for (int i = 0; i < num_dims; ++i) {
     if (i < num_dims - spatial_dim_count) {  // Batch/Channel dims
       start_indices[i] = 0;
-      limit_indices[i] = input_type.getShape()[i];
+      limit_indices[i] = input_shape[i];
     } else {  // Spatial dims
       const int spatial_idx = i - (num_dims - spatial_dim_count);
       const int64_t fwd_pad_low = ceil_padding_pairs[spatial_idx].left;
       start_indices[i] = fwd_pad_low;
-      limit_indices[i] = fwd_pad_low + input_type.getShape()[i];
+      limit_indices[i] = fwd_pad_low + input_shape[i];
 
       // If the limit is out of bounds, we need to pad the result.
       if (limit_indices[i] > conv_shape[i]) {
@@ -401,15 +409,16 @@ mlir::MlirOp SliceBackwardResult(
                              /*interior=*/Dimensions(num_dims, 0));
   }
 
-  return mlir::stablehlo::Slice(slicable_result, start_indices, limit_indices,
-                                slice_strides);
+  mlir::MlirOp sliced = mlir::stablehlo::Slice(slicable_result, start_indices,
+                                               limit_indices, slice_strides);
+  return RestoreDynamicDimSizes(sliced, static_input.runtime_sizes);
 }
 
 absl::StatusOr<mlir::MlirOp> BuildAvgPoolBackwardShlo(
     mlir::MlirOp grad_output, mlir::MlirOp input, int64_t spatial_dim_count,
     const Dimensions& kernel_size, const Dimensions& stride,
     const Dimensions& padding, bool ceil_mode, bool count_include_pad,
-    std::optional<int64_t> divisor_override) {
+    std::optional<int64_t> divisor_override, SpatialDimMode spatial_dim_mode) {
   const mlir::ElementType orig_dtype = GetElementTypeOrDie(grad_output);
   TT_ASSIGN_OR_RETURN(const mlir::ElementType compute_dtype,
                       InferComputationDtype(orig_dtype));
@@ -426,6 +435,13 @@ absl::StatusOr<mlir::MlirOp> BuildAvgPoolBackwardShlo(
   mlir::MlirOp batch_grad_output = batch_grad_output_info.batch_input;
 
   const mlir::RankedTensorType input_type = GetTensorTypeOrDie(batch_input);
+  if (spatial_dim_mode == SpatialDimMode::kRequireStatic) {
+    TT_RETURN_IF_ERROR(
+        ValidateStaticSpatialDims(input_type, spatial_dim_count));
+    TT_RETURN_IF_ERROR(
+        ValidateStaticSpatialDims(GetTensorTypeOrDie(batch_grad_output),
+                                  spatial_dim_count, "grad_output"));
+  }
   const mlir::Type element_type = input_type.getElementType();
   const int64_t num_dims = input_type.getRank();
 
@@ -491,6 +507,15 @@ absl::StatusOr<mlir::MlirOp> BuildAvgPoolBackwardShlo(
 
   mlir::MlirOp init_value = MakeScalarConstant(builder, 0, element_type);
 
+  // The ReduceWindow reads across the bounded dimensions of
+  // normalized_grad_output, so run it at their upper bounds with zeros past
+  // their runtime sizes. SliceBackwardResult restores the runtime sizes of the
+  // input.
+  const StaticAtBounds static_grad_output =
+      MakeStaticAtBounds(normalized_grad_output);
+  normalized_grad_output = FillPastRuntimeSizes(
+      static_grad_output.op, init_value, static_grad_output.runtime_sizes);
+
   auto add_reduce_builder = [element_type](mlir::RegionBuilder& rb) {
     mlir::stablehlo::buildReduceBody<mlir::stablehlo::AddOp>(
         element_type, rb.getRegion(), rb.getOpBuilder());
@@ -517,7 +542,7 @@ absl::StatusOr<mlir::MlirOp> BuildAvgPoolBackwardShlo(
 
   // 7. Slice out the region corresponding to the original input shape
   mlir::MlirOp sliced_grad =
-      SliceBackwardResult(full_conv_result, init_value, input_type,
+      SliceBackwardResult(full_conv_result, init_value, batch_input,
                           ceil_padding_pairs, num_dims, spatial_dim_count);
 
   mlir::MlirOp result = RemoveTrivialBatch(
@@ -529,16 +554,17 @@ auto GetAvgPoolOpBuilder(at::IntArrayRef kernel_size, at::IntArrayRef stride,
                          at::IntArrayRef padding, bool ceil_mode,
                          bool count_include_pad,
                          std::optional<int64_t> divisor_override,
-                         int64_t spatial_dim_count) {
-  return
-      [kernel_size_vec = CopyIntVector(kernel_size),
-       stride_vec = CopyIntVector(stride), padding_vec = CopyIntVector(padding),
-       ceil_mode, count_include_pad, divisor_override, spatial_dim_count](
-          mlir::MlirOp input_op) -> absl::StatusOr<mlir::MlirOp> {
-        return BuildAvgPoolShlo(input_op, spatial_dim_count, kernel_size_vec,
-                                stride_vec, padding_vec, ceil_mode,
-                                count_include_pad, divisor_override);
-      };
+                         int64_t spatial_dim_count,
+                         SpatialDimMode spatial_dim_mode) {
+  return [kernel_size_vec = CopyIntVector(kernel_size),
+          stride_vec = CopyIntVector(stride),
+          padding_vec = CopyIntVector(padding), ceil_mode, count_include_pad,
+          divisor_override, spatial_dim_count, spatial_dim_mode](
+             mlir::MlirOp input_op) -> absl::StatusOr<mlir::MlirOp> {
+    return BuildAvgPoolShlo(
+        input_op, spatial_dim_count, kernel_size_vec, stride_vec, padding_vec,
+        ceil_mode, count_include_pad, divisor_override, spatial_dim_mode);
+  };
 }
 
 absl::Status ValidateAvgPool1dDtype(const at::Tensor& self) {
@@ -567,10 +593,15 @@ absl::StatusOr<DeviceBufferRef> BuildAvgPoolNd(
     at::IntArrayRef padding, bool ceil_mode, bool count_include_pad,
     std::optional<int64_t> divisor_override, mlir::ElementType out_dtype,
     at::IntArrayRef out_sizes, int64_t spatial_dim_count,
-    OpParamCacheKeys param_keys, std::optional<OpName> override_op_name) {
+    OpParamCacheKeys param_keys, std::optional<OpName> override_op_name,
+    SpatialDimMode spatial_dim_mode) {
+  if (spatial_dim_mode == SpatialDimMode::kRequireStatic) {
+    TT_RETURN_IF_ERROR(
+        param_keys.SetParam("require_static_spatial_dims", true));
+  }
   auto op_builder = GetAvgPoolOpBuilder(kernel_size, stride, padding, ceil_mode,
                                         count_include_pad, divisor_override,
-                                        spatial_dim_count);
+                                        spatial_dim_count, spatial_dim_mode);
 
   return DispatchOp<1>(std::move(op_builder), self,
                        {.op_name = override_op_name,
@@ -583,18 +614,23 @@ absl::StatusOr<at::Tensor> BuildAvgPoolOutNd(
     const at::Tensor& self, at::IntArrayRef kernel_size, at::IntArrayRef stride,
     at::IntArrayRef padding, bool ceil_mode, bool count_include_pad,
     std::optional<int64_t> divisor_override, at::Tensor& out,
-    int64_t spatial_dim_count, OpParamCacheKeys param_keys) {
+    int64_t spatial_dim_count, OpParamCacheKeys param_keys,
+    SpatialDimMode spatial_dim_mode) {
   TT_ASSIGN_OR_RETURN(
       const Dimensions output_size,
       GetPoolingOutputSize(self.sizes(), kernel_size, stride, padding,
                            at::IntArrayRef({1}), ceil_mode, spatial_dim_count));
   TT_RETURN_IF_ERROR(ValidateOutDtype(out, self.scalar_type(),
                                       /*allow_out_dtype_cast=*/false));
+  if (spatial_dim_mode == SpatialDimMode::kRequireStatic) {
+    TT_RETURN_IF_ERROR(
+        param_keys.SetParam("require_static_spatial_dims", true));
+  }
   TT_ASSIGN_OR_RETURN(auto out_type,
                       ConvertTo<mlir::ElementType>(out.scalar_type()));
   auto op_builder = GetAvgPoolOpBuilder(kernel_size, stride, padding, ceil_mode,
                                         count_include_pad, divisor_override,
-                                        spatial_dim_count);
+                                        spatial_dim_count, spatial_dim_mode);
   TT_RETURN_IF_ERROR(
       DispatchOpOut<1>(std::move(op_builder), self, out,
                        {.out_dtype = out_type,
@@ -610,21 +646,27 @@ absl::StatusOr<at::Tensor> BuildAvgPoolBackwardGradInputNd(
     at::IntArrayRef kernel_size, at::IntArrayRef stride,
     at::IntArrayRef padding, bool ceil_mode, bool count_include_pad,
     std::optional<int64_t> divisor_override, at::Tensor& grad_input,
-    int64_t spatial_dim_count, OpParamCacheKeys param_keys) {
+    int64_t spatial_dim_count, OpParamCacheKeys param_keys,
+    SpatialDimMode spatial_dim_mode) {
   TT_RETURN_IF_ERROR(ValidateOutDtype(grad_input, self.scalar_type(),
                                       /*allow_out_dtype_cast=*/false));
+  if (spatial_dim_mode == SpatialDimMode::kRequireStatic) {
+    TT_RETURN_IF_ERROR(
+        param_keys.SetParam("require_static_spatial_dims", true));
+  }
   TT_ASSIGN_OR_RETURN(const auto output_dtype,
                       ConvertTo<mlir::ElementType>(grad_input.scalar_type()));
 
   auto op_builder = [kernel_size_vec = CopyIntVector(kernel_size),
                      stride_vec = CopyIntVector(stride),
                      padding_vec = CopyIntVector(padding), ceil_mode,
-                     count_include_pad, divisor_override,
-                     spatial_dim_count](FixedSizeSpan<mlir::MlirOp, 2> inputs)
+                     count_include_pad, divisor_override, spatial_dim_count,
+                     spatial_dim_mode](FixedSizeSpan<mlir::MlirOp, 2> inputs)
       -> absl::StatusOr<mlir::MlirOp> {
-    return BuildAvgPoolBackwardShlo(
-        inputs[0], inputs[1], spatial_dim_count, kernel_size_vec, stride_vec,
-        padding_vec, ceil_mode, count_include_pad, divisor_override);
+    return BuildAvgPoolBackwardShlo(inputs[0], inputs[1], spatial_dim_count,
+                                    kernel_size_vec, stride_vec, padding_vec,
+                                    ceil_mode, count_include_pad,
+                                    divisor_override, spatial_dim_mode);
   };
 
   DispatchOpOptions<1> options = {
@@ -757,8 +799,7 @@ at::Tensor& AtenAvgPool3dOut(const at::Tensor& self,
                            self.scalar_type() != at::ScalarType::Char &&
                            self.scalar_type() != at::ScalarType::Short &&
                            self.scalar_type() != at::ScalarType::Int &&
-                           self.scalar_type() != at::ScalarType::ComplexFloat &&
-                           self.scalar_type() != at::ScalarType::Half,
+                           self.scalar_type() != at::ScalarType::ComplexFloat,
                        error::kInvalidArgument)
             << "expected input dtype to be none of (bool, uint8, int8, "
                "int16, int32, complex64), got "

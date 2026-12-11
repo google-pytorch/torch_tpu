@@ -6387,7 +6387,7 @@ def static_model_findings(
 def _classify_trace_exception(
     exc: Exception,
 ) -> tuple[_Category, _Severity]:
-  """Maps trace-time bounds, device-id, and hardware errors to categories."""
+  """Maps trace-time bounds and device-id errors to finding categories."""
   lower = str(exc).lower()
   if (
       isinstance(exc, (IndexError, ValueError))
@@ -6416,12 +6416,6 @@ def _classify_trace_exception(
       )
   ):
     return _Category.INVALID_DEVICE_ID, _Severity.ERROR
-  if (
-      isinstance(exc, TypeError)
-      and "primitive semaphore_wait" in lower
-      and "parameter decrement" in lower
-  ):
-    return _Category.HARDWARE_CONSTRAINT_VIOLATION, _Severity.ERROR
   return _Category.VERIFICATION_INCOMPLETE, _Severity.WARNING
 
 

@@ -112,6 +112,8 @@ torch_tpu_py_test(
         "//shims/absl_py/testing:absltest",
         "//shims/torch:pytorch",
         "//src/torch_tpu",
+        "//src/torch_tpu/_internal/compile:compiler",
+        "//src/torch_tpu/_internal/compile:torch_tpu_compiled_executable",
         "//src/torch_tpu/_internal/compile:tpu_backend",
         "//src/torch_tpu/_internal/utils:test_utils",
         "//tests:seed_test_utils",
@@ -192,6 +194,7 @@ torch_tpu_py_test(
         "//src/torch_tpu",
         "//src/torch_tpu/_internal/compile:compiler",
         "//src/torch_tpu/_internal/compile:split_compiler",
+        "//src/torch_tpu/_internal/compile:tpu_torch_compile",  # buildcleaner: keep
         "//src/torch_tpu/_internal/distributed:collective_ops",
         "//src/torch_tpu/_internal/distributed:spmd_util",
         "//src/torch_tpu/_internal/utils:test_utils",
@@ -415,8 +418,10 @@ torch_tpu_py_test(
         "//src/torch_tpu:_loader",
         "//src/torch_tpu/_internal/compile:compiler",
         "//src/torch_tpu/_internal/compile:debug",
+        "//src/torch_tpu/_internal/compile:split_compiler",
         "//src/torch_tpu/_internal/compile:tpu_backend",
         "//src/torch_tpu/_internal/compile:tpu_torch_compile",
+        "//src/torch_tpu/_internal/compile/dynamic:dynamic_compiler",
         "//src/torch_tpu/_internal/device_utils:annotations",
         "//src/torch_tpu/_internal/execution_mode",
         "//src/torch_tpu/_internal/utils:test_utils",
@@ -577,6 +582,7 @@ torch_tpu_py_test(
 torch_tpu_py_test(
     name = "cache_test",
     srcs = ["cache_test.py"],
+    shard_count = 3,
     tags = [
         "requires-net:external",
         "requires-tpu-v5lite",
@@ -596,7 +602,10 @@ torch_tpu_py_test(
 
 torch_tpu_py_test(
     name = "aot_autograd_cache_test",
+    # Multi-subprocess warm-start tests approach moderate timeout under ASan.
+    timeout = "long",
     srcs = ["aot_autograd_cache_test.py"],
+    shard_count = 4,
     tags = [
         "requires-net:external",
         "requires-tpu-v5lite",
@@ -689,6 +698,9 @@ torch_tpu_py_test(
         "//src/torch_tpu/_internal:testing",
         "//src/torch_tpu/_internal/compile",
         "//src/torch_tpu/_internal/compile:compiler",
+        "//src/torch_tpu/_internal/export:export_lib",
+        "//src/torch_tpu/_internal/precision",
+        "//src/torch_tpu/_internal/precision:precision_impl",  # buildcleaner: keep
         "//src/torch_tpu/_internal/utils:test_utils",
         "//tests:seed_test_utils",
     ],
@@ -819,6 +831,51 @@ torch_tpu_py_test(
         "//src/torch_tpu/_internal/compile",
         "//src/torch_tpu/_internal/compile:nested_compile_region",
         "//src/torch_tpu/_internal/compile:tpu_backend",
+        "//src/torch_tpu/_internal/utils:test_utils",
+        "//tests:seed_test_utils",
+    ],
+)
+
+torch_tpu_py_test(
+    name = "control_flow_test",
+    srcs = ["control_flow_test.py"],
+    # Run on single-chip TPU v7 for faster TorchDynamo/Inductor compilation
+    # and to utilize idle single-chip v7 runner capacity in OSS presubmit.
+    oss_presubmit_tpu_generation = tpu_gen(
+        "v7",
+        reason = "Faster TorchDynamo/Inductor compilation on single-chip TPU v7",
+    ),
+    tags = [
+        "requires-tpu-v5lite",
+    ],
+    deps = [
+        "//shims/absl_py/testing:absltest",
+        "//shims/torch:pytorch",
+        "//src/torch_tpu",
+        "//src/torch_tpu/_internal:testing",
+        "//src/torch_tpu/_internal/utils:test_utils",
+        "//tests:seed_test_utils",
+    ],
+)
+
+torch_tpu_py_test(
+    name = "while_loop_dispatch_test",
+    srcs = ["while_loop_dispatch_test.py"],
+    oss_presubmit_tpu_generation = tpu_gen(
+        "v7",
+        reason = "Faster compilation on single-chip TPU v7",
+    ),
+    tags = [
+        "requires-tpu-v5lite",
+    ],
+    deps = [
+        "//shims/absl_py/testing:absltest",
+        "//shims/absl_py/testing:parameterized",
+        "//shims/torch:pytorch",
+        "//src/torch_tpu",
+        "//src/torch_tpu/_internal/compile:tpu_torch_compile",
+        "//src/torch_tpu/_internal/dynamism",
+        "//src/torch_tpu/_internal/execution_mode",
         "//src/torch_tpu/_internal/utils:test_utils",
         "//tests:seed_test_utils",
     ],

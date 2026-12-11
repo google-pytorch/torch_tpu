@@ -262,11 +262,6 @@ torch_tpu_py_test(
     name = "compile_cache_process_groups_test",
     timeout = "long",
     srcs = ["compile_cache_process_groups_test.py"],
-    nopresubmit_oss = "TODO(b/568095515): Flaking in GitHub TPU v7 presubmit with START_SESSION failed.",
-    oss_presubmit_tpu_generation = tpu_gen(
-        "v7",
-        reason = "Only multi-core-per-chip TPU v7x has a non-identity rank-to-device mapping",
-    ),
     tags = if_oss(
         ["exclusive"],
         [],
@@ -274,17 +269,18 @@ torch_tpu_py_test(
         "noasan",  # TODO(b/497035517): fix the test in asan mode.
         "nomsan",  # TODO(b/497035517): fix the test in msan mode.
         "notsan",  # TODO(b/497035517): fix the test in tsan mode.
-        "ok-to-wait-for-v7x-in-presubmit",
-        "requires-tpu-v7x:4",
+        "requires-tpu-v5lite:8",
     ],
     deps = [
         ":continuous_test_utils",
+        ":distributed_utils",
         "//shims/absl_py/testing:absltest",
         "//shims/torch:pytorch",
         "//src/torch_tpu",
         "//src/torch_tpu/_internal/distributed:multiprocessing",
         "//src/torch_tpu/_internal/distributed:spmd_util",
         "//src/torch_tpu/_internal/utils:test_utils",
+        "//tests:seed_test_utils",
     ],
 )
 
@@ -307,52 +303,6 @@ torch_tpu_py_test(
         "//src/torch_tpu/_internal/distributed:tpu_distributed",
         "//tests:seed_test_utils",
         "@pypi//portpicker",
-    ],
-)
-
-torch_tpu_py_test(
-    name = "torchcomm_tpu_test",
-    srcs = ["torchcomm_tpu_test.py"],
-    nobuild_oss = True,  # NOBUILD_OSS_OK=torchcomms is not yet available in OSS
-    deps = if_oss(
-        [],
-        ["@pypi//torchcomms"],
-    ) + [
-        ":continuous_test_utils",
-        "//shims/absl_py/testing:absltest",
-        "//shims/torch:pytorch",
-        "//src/torch_tpu",
-        "//src/torch_tpu/_internal/distributed:multiprocessing",
-        "//src/torch_tpu/_internal/distributed:torchcomm_tpu",
-        "//src/torch_tpu/_internal/utils:test_utils",
-        "//tests:seed_test_utils",
-    ],
-)
-
-torch_tpu_py_test(
-    name = "torchcomm_multi_tpu_test",
-    srcs = ["torchcomm_multi_tpu_test.py"],
-    nobuild_oss = True,  # NOBUILD_OSS_OK=torchcomms is not yet available in OSS
-    tags = if_oss(
-        ["exclusive"],
-        [],
-    ) + [
-        REQUIRES_V5_MULTI_DEVICE,
-        "noasan",  # TODO(b/497035517): fix the test in asan mode.
-        "nomsan",  # TODO(b/497035517): fix the test in msan mode.
-        "notsan",  # TODO(b/497035517): fix the test in tsan mode.
-    ],
-    deps = if_oss(
-        [],
-        ["@pypi//torchcomms"],
-    ) + [
-        ":continuous_test_utils",
-        "//shims/absl_py/logging",
-        "//shims/absl_py/testing:absltest",
-        "//shims/torch:pytorch",
-        "//src/torch_tpu",
-        "//src/torch_tpu/_internal/distributed:multiprocessing",
-        "//src/torch_tpu/_internal/distributed:torchcomm_tpu",
     ],
 )
 
@@ -719,6 +669,32 @@ torch_tpu_py_test(
 )
 
 torch_tpu_py_test(
+    name = "executable_unique_identifier_test",
+    timeout = "long",
+    srcs = ["executable_unique_identifier_test.py"],
+    tags = if_oss(
+        ["exclusive"],
+        [],
+    ) + [
+        REQUIRES_V5_MULTI_DEVICE,
+        "noasan",  # 8-rank tests exceed Forge memory under sanitizers (b/497035517).
+        "nomsan",  # 8-rank tests exceed Forge memory under sanitizers (b/497035517).
+        "notsan",  # 8-rank tests exceed Forge memory under sanitizers (b/497035517).
+    ],
+    deps = [
+        ":continuous_test_utils",
+        "//shims/absl_py/testing:absltest",
+        "//shims/absl_py/testing:parameterized",
+        "//shims/torch:pytorch",
+        "//src/torch_tpu",
+        "//src/torch_tpu/_internal/compile:torch_tpu_compiled_executable",
+        "//src/torch_tpu/_internal/distributed:multiprocessing",
+        "//src/torch_tpu/_internal/utils:test_utils",
+        "//tests:oss_utils",
+    ],
+)
+
+torch_tpu_py_test(
     name = "subgroup_launch_order_test",
     timeout = "long",
     srcs = ["subgroup_launch_order_test.py"],
@@ -1013,6 +989,7 @@ torch_tpu_py_test(
         # We explicitly disable the compilation cache because we rely on every rank compiling for itself so that we can definitively confirm that every rank produces the same MLIR.
         "TORCH_TPU_TIER2_COMPILATION_CACHE": "disabled",
         "TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT": "",
+        "TORCH_TPU_INTERNAL_BLOCK_ON_STREAM_EXIT": "0",
     },
     # In OSS, we have to run the test exclusively to avoid the
     # "TPU initialization failed ... Device or resource busy" error.
@@ -1134,6 +1111,8 @@ torch_tpu_py_test(
         "//shims/torch:pytorch",
         "//src/torch_tpu",
         "//src/torch_tpu/_internal/compile",
+        "//src/torch_tpu/_internal/compile:compiler",
+        "//src/torch_tpu/_internal/compile:split_compiler",
         "//src/torch_tpu/_internal/distributed:multiprocessing",
         "//src/torch_tpu/_internal/utils:test_utils",
         "@pypi//portpicker",
@@ -1153,10 +1132,24 @@ torch_tpu_py_test(
         "//src/torch_tpu",
         "//src/torch_tpu/_internal:env",
         "//src/torch_tpu/_internal/distributed:handshake",
+        "//src/torch_tpu/_internal/distributed:handshake_consensus",
         "//src/torch_tpu/_internal/distributed:handshake_messages",
         "//tests:seed_test_utils",
         "@pypi//portpicker",
         "@pypi//pyzmq",
+    ],
+)
+
+torch_tpu_py_test(
+    name = "handshake_consensus_test",
+    srcs = ["handshake_consensus_test.py"],
+    deps = [
+        "//shims/absl_py/testing:absltest",
+        "//src/torch_tpu",
+        "//src/torch_tpu/_internal/distributed:handshake_consensus",
+        "//src/torch_tpu/_internal/distributed:handshake_messages",
+        "//src/torch_tpu/_internal/distributed:process_group_utils",
+        "//tests:seed_test_utils",
     ],
 )
 

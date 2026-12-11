@@ -31,6 +31,7 @@ package(
 torch_tpu_py_test(
     name = "compile_test",
     srcs = ["compile_test.py"],
+    shard_count = 4,
     tags = [
         "requires-tpu-v5lite",
     ],
@@ -41,6 +42,25 @@ torch_tpu_py_test(
         "//src/torch_tpu",
         "//src/torch_tpu/_internal/compile:tpu_backend",
         "//src/torch_tpu/_internal/utils:test_utils",
+        "//tests:seed_test_utils",
+    ],
+)
+
+torch_tpu_py_test(
+    name = "pad_real_to_static_test",
+    srcs = ["pad_real_to_static_test.py"],
+    oss_presubmit_tpu_generation = tpu_gen(
+        "v7",
+        reason = "Faster dynamic shape compilation on single-chip TPU v7",
+    ),
+    tags = ["requires-tpu-v5lite"],
+    deps = [
+        "//shims/absl_py/testing:absltest",
+        "//shims/absl_py/testing:parameterized",
+        "//shims/torch:pytorch",
+        "//src/torch_tpu",
+        "//src/torch_tpu/_internal/utils:test_utils",
+        "//tests:oss_utils",
         "//tests:seed_test_utils",
     ],
 )
@@ -57,6 +77,7 @@ torch_tpu_py_test(
         "//shims/torch:pytorch",
         "//src/torch_tpu",
         "//src/torch_tpu/_internal/utils:test_utils",
+        "//tests:oss_utils",
         "//tests:seed_test_utils",
         "@pypi//transformers",
     ],
@@ -121,6 +142,7 @@ torch_tpu_py_test(
     tags = ["requires-tpu-v5lite"],
     deps = [
         "//shims/absl_py/testing:absltest",
+        "//shims/absl_py/testing:parameterized",
         "//shims/torch:pytorch",
         "//src/torch_tpu",
         "//src/torch_tpu/_internal/compile/dynamic:view_decomposition",
@@ -180,6 +202,25 @@ torch_tpu_py_test(
 )
 
 torch_tpu_py_test(
+    name = "dynamic_compiler_test",
+    srcs = ["dynamic_compiler_test.py"],
+    deps = [
+        "//shims/absl_py/testing:absltest",
+        "//shims/absl_py/testing:parameterized",
+        "//shims/torch:pytorch",
+        "//src/torch_tpu",
+        "//src/torch_tpu/_internal/compile:compiler",
+        "//src/torch_tpu/_internal/compile:meta_registration_overrides",
+        "//src/torch_tpu/_internal/compile/dynamic:dynamic_compiler",
+        "//src/torch_tpu/_internal/compile/dynamic:dynamic_executable",
+        "//src/torch_tpu/_internal/compile/dynamic:sym_bounds_manager",
+        "//src/torch_tpu/_internal/compile/dynamic:wide_plane_bounds",
+        "//src/torch_tpu/_internal/utils:test_utils",
+        "//tests:seed_test_utils",
+    ],
+)
+
+torch_tpu_py_test(
     name = "jagged_dynamism_test",
     srcs = ["jagged_dynamism_test.py"],
     tags = [
@@ -202,6 +243,7 @@ torch_tpu_py_test(
     env = {"HWASAN_OPTIONS": "tag_bits=5"},
     deps = [
         "//shims/absl_py/testing:absltest",
+        "//shims/absl_py/testing:parameterized",
         "//shims/torch:pytorch",
         "//src/torch_tpu",
         "//src/torch_tpu/_internal/compile/dynamic:view_decomposition",
@@ -221,6 +263,7 @@ torch_tpu_py_test(
     tags = ["requires-tpu-v5lite"],
     deps = [
         "//shims/absl_py/testing:absltest",
+        "//shims/absl_py/testing:parameterized",
         "//shims/torch:pytorch",
         "//src/torch_tpu",
         "//src/torch_tpu/_internal/compile/dynamic:graph_transform_context",

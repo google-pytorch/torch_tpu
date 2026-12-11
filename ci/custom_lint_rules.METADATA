@@ -141,6 +141,34 @@ presubmit {
       "`# RAW_WARNINGS_OK=<reason>` comment on the same line."
     check_delta_only: true  # Only check new/changed lines.
   }
+
+  check_contents {
+    base {
+      id: "CheckPythonRawRaise"
+      disable_tags: "ROLLBACK_OF"  # Don't require for rollback CLs.
+    }
+    # Matches non-bare `raise <expr>` statements in Python library code
+    # (while allowing bare `raise` even when followed by an inline comment).
+    prohibited_regexp: "^\\s*raise\\s+[^#\\s]"
+    suppression_regexp:
+      # Allow sanctioned TorchTPU error constructors.
+      "^\\s*raise\\s+(tt_)?errors\\.tt_error\\(|"
+      # Allow explicit suppression with a reason (e.g. pre-torch bootstrap,
+      # protocol AttributeError/ImportError, or internal control-flow).
+      "\\bRAW_RAISE_OK=.+|"
+      # Ignore occurrences in comments or inline backticked prose.
+      "#.*\\braise\\s+|`raise\\s+"
+    failure_message:
+      "Please do not raise raw Python exceptions directly from torch_tpu "
+      "library code. Use `raise tt_errors.tt_error(ExcType, msg)` from "
+      "`torch_tpu._internal.errors` so the message is validated by "
+      "ErrorFormatChecker, prefixed with the API name, and tracked for "
+      "error-test coverage. For legitimate exceptions (e.g. pre-torch "
+      "bootstrap, CPython protocol AttributeError/ImportError, or internal "
+      "control-flow exceptions), add a `# RAW_RAISE_OK=<reason>` comment on "
+      "the same line."
+    check_delta_only: true  # Only check new/changed lines.
+  }
 }
 
 # Checks for singular kernel file names.
@@ -1162,6 +1190,25 @@ presubmit {
     check_delta_only: true
   }
 
+  # Prevent pybind11 enum_, whose opaque classes TorchDynamo can't trace, in
+  # favor of native_enum, which binds C++ enums as standard Python enums.
+  check_contents {
+    base {
+      id: "CheckPyBindEnum"
+      disable_tags: "ROLLBACK_OF"
+    }
+    prohibited_regexp: "\\b(py|pybind11)::enum_\\b"
+    suppression_regexp: "\\bPYBIND_ENUM_OK=.+"
+    failure_message:
+      "Please do not bind C++ enums with pybind11::enum_, which creates opaque "
+      "pybind11 classes that TorchDynamo cannot trace. Use pybind11::native_enum "
+      "instead, which exposes a standard Python enum (e.g. `enum.Enum` or "
+      "`enum.IntEnum`) and remember to call `.finalize()`. If you have a "
+      "legitimate reason to use pybind11::enum_, add a comment "
+      "`// PYBIND_ENUM_OK=<reason>` on the same line."
+    check_delta_only: true
+  }
+
   # Avoid [&] and [&, ...] captures in lambdas in non-test C++ code.
   check_contents {
     base {
@@ -1465,6 +1512,28 @@ presubmit {
   }
 }
 
+# Check for assertRaises* in error_testing-based Python error tests.
+presubmit {
+  path_regexp: "torch_tpu/tests/(errors_test|tpu_errors_test|distributed/collective_errors_test)\\.py$"
+
+  check_contents {
+    base {
+      id: "CheckAssertRaisesInErrorTests"
+      disable_tags: "ROLLBACK_OF"
+    }
+    prohibited_regexp: "\\bassertRaises\\w*\\b"
+    suppression_regexp: "\\bASSERT_RAISES_OK=.+|#.*\\bassertRaises\\w*\\b"
+    failure_message:
+      "Please use `et.assert_raises_message(...)` (or "
+      "`et.assert_subprocess_raises_message(...)`) instead of `assertRaises` / "
+      "`assertRaisesRegex` in `*_errors_test.py` files so that exact error "
+      "messages are verified and error coverage is recorded. If you have a "
+      "legitimate reason to bypass this check, add `# ASSERT_RAISES_OK=<reason>` "
+      "on the same line."
+    check_delta_only: true
+  }
+}
+
 # Check for assert on exception in Python non-error tests.
 presubmit {
   # Include all Python tests under tests/.
@@ -1604,6 +1673,8 @@ presubmit {
   # Internal tooling tests don't use RNGs.
   path_expression_exclusion: "torch_tpu/google/tools/..."
   path_expression_exclusion: "torch_tpu/oss/ci/..."
+  # PyTorch test runner legitimately patches `unittest.TestCase`.
+  path_expression_exclusion: "torch_tpu/tests/torch/..."
   # go/keep-sorted end
   check_contents {
     base {
@@ -1611,7 +1682,10 @@ presubmit {
       disable_tags: "ROLLBACK_OF"
     }
     prohibited_regexp: "\\b(absltest|unittest|parameterized)\\.TestCase"
-    suppression_regexp: "\\b(ABSLTEST_OK|UNITTEST_OK)=.+"
+    suppression_regexp:
+      # Allow suppression with a marker, and ignore mentions in comments.
+      "\\b(ABSLTEST_OK|UNITTEST_OK)=.+|"
+      "#.*\\b(absltest|unittest|parameterized)\\.TestCase"
     failure_message:
       "Instead of absltest.TestCase, unittest.TestCase, or "
       "parameterized.TestCase, please use "

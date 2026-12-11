@@ -79,7 +79,6 @@ constexpr int64_t kBlock = 512;
 // HBM tiles are (8, 128) for both f32 and bf16. bf16 VMEM tiles have 16 rows,
 // but a copy rounded up to them would run past the end of the HBM buffer.
 constexpr int64_t kHbmRows = 8;
-constexpr int64_t kLanes = 128;
 // Mosaic splits a static parallel grid axis across the TensorCores of a
 // megacore chip, and runs its programs one after the other elsewhere.
 constexpr int64_t kNumPrograms = 2;
@@ -184,15 +183,13 @@ absl::StatusOr<kiln::Kernel> BuildMatmulKernel(const ElementType element_type,
         kiln::PipelineOperand out_blocks{
             .hbm = out,
             .block_shape = {kBlock, kBlock},
-            .block_index =
-                [steps_per_block](const kiln::Scalar step) {
-                  return step / steps_per_block;
-                },
-            .region =
-                [&row, &rows, &col, &cols](const kiln::Scalar block) {
-                  return kiln::BlockRegion{.offsets = {row(block), col(block)},
-                                           .sizes = {rows(block), cols(block)}};
-                }};
+            .block_index = [steps_per_block](const kiln::Scalar step) {
+              return step / steps_per_block;
+            },
+            .region = [&row, &rows, &col, &cols](const kiln::Scalar block) {
+              return kiln::BlockRegion{.offsets = {row(block), col(block)},
+                                       .sizes = {rows(block), cols(block)}};
+            }};
 
         // An f32 result accumulates in its output block. A bf16 one accumulates
         // in f32 scratch, converted into the output block after the last step.
@@ -255,18 +252,16 @@ std::vector<xla::Shape> MatmulParameters(const ElementType dtype) {
       dtype == ElementType::BF16 ? xla::BF16 : xla::F32,
       {xla::Shape::kUnboundedSize, xla::Shape::kUnboundedSize}, {true, true});
   *matrix.mutable_layout() = MatrixLayout(dtype);
-  xla::Shape dimensions = xla::ShapeUtil::MakeShape(xla::S32, {2});
-  *dimensions.mutable_layout() = xla::Layout({0}, {xla::Tile({128})});
+  const xla::Shape dimensions = MakeRuntimeDimsShape(2);
   return {matrix, matrix, matrix, dimensions, dimensions, dimensions};
 }
 
-template <ElementType kDtype, Precision kPrecision>
 absl::StatusOr<std::unique_ptr<xla::PjRtLoadedExecutable>>
-BuildMatmulExecutable(xla::PjRtClient& client,
+BuildMatmulExecutable(const ElementType dtype, const Precision precision,
+                      xla::PjRtClient& client,
                       UniqueCompileOptions compile_options) {
-  TT_ASSIGN_OR_RETURN(kiln::Kernel kernel,
-                      BuildMatmulKernel(kDtype, kPrecision));
-  const std::vector<xla::Shape> parameters = MatmulParameters(kDtype);
+  TT_ASSIGN_OR_RETURN(kiln::Kernel kernel, BuildMatmulKernel(dtype, precision));
+  const std::vector<xla::Shape> parameters = MatmulParameters(dtype);
   return CompileMosaicKernel(client, std::move(compile_options),
                              std::move(kernel), parameters,
                              /*output=*/parameters[2],
@@ -274,43 +269,52 @@ BuildMatmulExecutable(xla::PjRtClient& client,
                              /*aliased_parameter=*/2);
 }
 
+template <ElementType kDtype, Precision kPrecision>
+absl::StatusOr<std::unique_ptr<xla::PjRtLoadedExecutable>>
+BuildMatmulExecutableFn(xla::PjRtClient& client,
+                        UniqueCompileOptions compile_options) {
+  return BuildMatmulExecutable(kDtype, kPrecision, client,
+                               std::move(compile_options));
+}
+
 template <ElementType kDtype>
-UnboundedDynamicExecutionMetadata MakeMatmulMetadata() {
+bool IsMatmulCompatible(const absl::Span<const Shape> input_shapes,
+                        const absl::Span<const Shape> output_shapes) {
+  // The extentless key already fixes two rank-2 inputs and a rank-2 output of
+  // `kDtype`.
+  const xla::Layout layout = MatrixLayout(kDtype);
+  // Empty products (K = 0 wouldn't write zeros) and dimensions that overflow
+  // S32 runtime metadata or `CeilDiv(..., kBlock)` are left to XLA.
+  constexpr int64_t kMaxDim =
+      std::numeric_limits<int32_t>::max() - (kBlock - 1);
+  const auto valid_dim = [](const int64_t dim) {
+    return dim > 0 && dim <= kMaxDim;
+  };
+  return valid_dim(input_shapes[0].dimensions()[0]) &&
+         valid_dim(input_shapes[0].dimensions()[1]) &&
+         valid_dim(input_shapes[1].dimensions()[1]) &&
+         HasDeviceLayouts(input_shapes, {layout, layout}) &&
+         HasDeviceLayouts(output_shapes, {layout});
+}
+
+UnboundedDynamicExecutionMetadata MakeMatmulMetadata(
+    const ElementType dtype,
+    const UnboundedDynamicExecutionMetadata::CompatibilityFunc is_compatible) {
   using Metadata = UnboundedDynamicExecutionMetadata;
   return Metadata{
       .logical_input_to_pjrt_param = {0, 1},
       .donated_output_params = {Metadata::DonatedOutputParam{
           .logical_output_idx = 0, .pjrt_param_idx = 2}},
-      .metadata_params =
-          {
-              Metadata::MetadataParamBinding{.buffer_pjrt_idx = 0,
-                                             .shape_pjrt_idx = 3},
-              Metadata::MetadataParamBinding{.buffer_pjrt_idx = 1,
-                                             .shape_pjrt_idx = 4},
-              Metadata::MetadataParamBinding{.buffer_pjrt_idx = 2,
-                                             .shape_pjrt_idx = 5},
-          },
-      .pjrt_param_shapes = MatmulParameters(kDtype),
-      .is_compatible =
-          [](absl::Span<const Shape> input_shapes,
-             absl::Span<const Shape> output_shapes) {
-            // The extentless key already fixes two rank-2 inputs and a rank-2
-            // output of `kDtype`.
-            const xla::Layout layout = MatrixLayout(kDtype);
-            // Empty products (K = 0 wouldn't write zeros) and dimensions that
-            // overflow S32 runtime metadata or `CeilDiv(..., kBlock)` are left
-            // to XLA.
-            constexpr int64_t kMaxDim =
-                std::numeric_limits<int32_t>::max() - (kBlock - 1);
-            const auto valid_dim = [](const int64_t dim) {
-              return dim > 0 && dim <= kMaxDim;
-            };
-            return valid_dim(input_shapes[0].dimensions()[0]) &&
-                   valid_dim(input_shapes[0].dimensions()[1]) &&
-                   valid_dim(input_shapes[1].dimensions()[1]) &&
-                   HasDeviceLayouts(input_shapes, {layout, layout}) &&
-                   HasDeviceLayouts(output_shapes, {layout});
-          },
+      .metadata_params = {
+          Metadata::MetadataParamBinding{.buffer_pjrt_idx = 0,
+                                         .shape_pjrt_idx = 3},
+          Metadata::MetadataParamBinding{.buffer_pjrt_idx = 1,
+                                         .shape_pjrt_idx = 4},
+          Metadata::MetadataParamBinding{.buffer_pjrt_idx = 2,
+                                         .shape_pjrt_idx = 5},
+      },
+      .pjrt_param_shapes = MatmulParameters(dtype),
+      .is_compatible = is_compatible,
   };
 }
 
@@ -340,10 +344,10 @@ ExtentlessKey MmCacheKey(const ElementType dtype, const Precision precision) {
 }
 
 template <ElementType kDtype, Precision kPrecision>
-UnboundedDynamicKernel GetMatmulKernel() {
-  return UnboundedDynamicKernel{
-      .build = BuildMatmulExecutable<kDtype, kPrecision>,
-      .metadata = MakeMatmulMetadata<kDtype>(),
+LegacyUnboundedDynamicKernel GetMatmulKernel() {
+  return LegacyUnboundedDynamicKernel{
+      .build = BuildMatmulExecutableFn<kDtype, kPrecision>,
+      .metadata = MakeMatmulMetadata(kDtype, IsMatmulCompatible<kDtype>),
       .key = MakeUnboundedDynamicKernelCacheKey(
           MmCacheKey(kDtype, kPrecision),
           static_cast<int>(MatmulKernelId::kBlock512)),
@@ -353,7 +357,7 @@ UnboundedDynamicKernel GetMatmulKernel() {
 
 }  // namespace
 
-std::vector<UnboundedDynamicKernelRegistration>
+std::vector<LegacyUnboundedDynamicKernelRegistration>
 GetMatmulUnboundedDynamicKernels() {
   constexpr Precision kDefault =
       Precision::DEFAULT;                       // EXPLICIT_PRECISION_OK=key

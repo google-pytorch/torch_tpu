@@ -17,10 +17,12 @@
 import copy
 import gc
 import glob
+import importlib.metadata
 import os
 import pickle
 import random
 import tempfile
+from unittest import mock
 
 from absl.testing import absltest
 import torch
@@ -34,6 +36,8 @@ from torch._functorch._aot_autograd.aot_autograd_result import (
 from torch._inductor.runtime.cache_dir_utils import temporary_cache_dir
 from torch_tpu._internal import testing as tt_testing
 from torch_tpu._internal.compile import _backend
+from torch_tpu._internal.compile import compiler
+from torch_tpu._internal.compile import torch_tpu_compiled_executable as tce
 from torch_tpu._internal.utils import test_utils as utils
 from tests import seed_test_utils
 
@@ -415,6 +419,199 @@ class BackendSerializationTest(seed_test_utils.RepeatableTest):
       compiled_fn = backend(gm, [x])
     res = _backend.to_device(compiled_fn(x), "cpu")
     utils.assert_close(res[0], x.cpu() + 1)
+
+  # TODO(b/594846758): Remove once TpuBackend returns a SerializableCallable on
+  # cache hits as well as misses.
+  @absltest.expectedFailure
+  def test_cache_hit_callable_is_serializable(self):
+    def fn(x: torch.Tensor) -> torch.Tensor:
+      return torch.tanh(x * 2.0 + 5.0) + x
+
+    x = torch.ones(16, 16, device="tpu")
+    expected = fn(x.cpu())
+    seen_callables = []
+    orig_call = _backend.TpuBackend.__call__
+
+    def spy_call(self_backend, *args, **kwargs):
+      result = orig_call(self_backend, *args, **kwargs)
+      seen_callables.append(result)
+      return result
+
+    with (
+        tempfile.TemporaryDirectory() as cache_dir,
+        temporary_cache_dir(cache_dir),
+        mock.patch.object(
+            _backend.TpuBackend, "__call__", autospec=True, side_effect=spy_call
+        ),
+    ):
+      torch._dynamo.reset()
+      counters.clear()
+      out_miss = torch.compile(
+          fn, backend="tpu", fullgraph=True, dynamic=False
+      )(x)
+      utils.assert_close(out_miss.cpu(), expected)
+      self.assertEqual(counters["aot_autograd"]["autograd_cache_miss"], 1)
+      self.assertTrue(hasattr(seen_callables[-1], "serialize"))
+
+      torch._dynamo.reset()
+      counters.clear()
+      out_hit = torch.compile(fn, backend="tpu", fullgraph=True, dynamic=False)(
+          x
+      )
+      utils.assert_close(out_hit.cpu(), expected)
+      self.assertEqual(counters["aot_autograd"]["autograd_cache_hit"], 1)
+
+      hit_callable = seen_callables[-1]
+      self.assertTrue(hasattr(hit_callable, "serialize"))
+      entry = hit_callable.serialize()
+      self.assertIsNotNone(entry)
+      restored_fn = deserialize_bundled_cache_entry(
+          pickle.loads(pickle.dumps(entry))
+      )
+      restored_out = _backend.to_device(restored_fn(x), "cpu")
+      utils.assert_close(restored_out[0], expected)
+
+  # TODO(b/594846758): Remove once bundled autograd caching serializes
+  # forward-with-grad callables.
+  @absltest.skipIf(
+      not hasattr(torch._dynamo.config, "enable_aot_compile"),
+      "enable_aot_compile is not available in this PyTorch version.",
+  )
+  @absltest.expectedFailure
+  def test_aot_compile_forward_with_grad(self):
+    def fn(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+      return torch.tanh(x @ w).sum()
+
+    x_eager = torch.randn(8, 16, device="tpu", requires_grad=True)
+    w_eager = torch.randn(16, 8, device="tpu", requires_grad=True)
+    loss_eager = fn(x_eager, w_eager)
+    loss_eager.backward()
+
+    x_aot = x_eager.detach().clone().requires_grad_(True)
+    w_aot = w_eager.detach().clone().requires_grad_(True)
+    with torch._dynamo.config.patch(enable_aot_compile=True):
+      compiled = torch.compile(fn, backend="tpu", fullgraph=True, dynamic=False)
+      aot_fn = compiled.aot_compile(((x_aot, w_aot), {}))
+      loss_aot = aot_fn(x_aot, w_aot)
+      loss_aot.backward()
+
+    utils.assert_close(loss_aot.detach().cpu(), loss_eager.detach().cpu())
+    utils.assert_close(x_aot.grad.cpu(), x_eager.grad.cpu())
+    utils.assert_close(w_aot.grad.cpu(), w_eager.grad.cpu())
+
+  # TODO(b/594847450): Remove once TorchTpuCompiledExecutable.__deepcopy__
+  # reuses the loaded device executable without reloading.
+  @absltest.expectedFailure
+  def test_deepcopy_compiled_executable_does_not_reload(self):
+    def fn(x: torch.Tensor) -> tuple[torch.Tensor, ...]:
+      return (x * 2.0 + 1.0,)
+
+    x = torch.randn(8, 8, device="tpu")
+    gm = dynamo_graph_capture_for_export(fn)(x)
+    executable = compiler.StaticCompiler()(gm, [x])
+
+    with mock.patch.object(
+        tce.tpu_torch_compile,
+        "load_serialized_executable",
+        wraps=tce.tpu_torch_compile.load_serialized_executable,
+    ) as mock_load:
+      copied = copy.deepcopy(executable)
+      self.assertEqual(mock_load.call_count, 0)
+    utils.assert_close(copied([x])[0].cpu(), (x.cpu() * 2.0 + 1.0))
+
+    compiled_fn = _backend.TpuBackend()(gm, [x])
+    pickled = pickle.dumps(compiled_fn.serialize())
+    with mock.patch.object(
+        tce.tpu_torch_compile,
+        "load_serialized_executable",
+        wraps=tce.tpu_torch_compile.load_serialized_executable,
+    ) as mock_load:
+      restored = deserialize_bundled_cache_entry(pickle.loads(pickled))
+      self.assertEqual(mock_load.call_count, 1)
+    utils.assert_close(restored(x)[0].cpu(), (x.cpu() * 2.0 + 1.0))
+
+  # TODO(b/594847172): Remove once load_compiled_function validates recorded
+  # compiler options on load.
+  @absltest.skipIf(
+      not hasattr(torch.compiler, "load_compiled_function")
+      or not hasattr(torch._dynamo.config, "enable_aot_compile"),
+      "load_compiled_function or enable_aot_compile is not available in this"
+      " PyTorch version.",
+  )
+  @absltest.expectedFailure
+  def test_load_compiled_function_rejects_mismatched_compiler_options(self):
+    def fn(x: torch.Tensor) -> torch.Tensor:
+      return torch.tanh(x * 2.0 + 5.0) + x
+
+    x = torch.ones(16, 16, device="tpu")
+    expected = fn(x.cpu())
+    artifact_path = os.path.join(
+        self.create_tempdir().full_path, "compiled.pt2"
+    )
+    with torch._dynamo.config.patch(enable_aot_compile=True):
+      aot_fn = torch.compile(
+          fn, backend="tpu", fullgraph=True, dynamic=False
+      ).aot_compile(((x,), {}))
+      aot_fn.save_compiled_function(artifact_path)
+
+    # Positive control: loading under matching default options must succeed.
+    with open(artifact_path, "rb") as f:
+      loaded = torch.compiler.load_compiled_function(f)
+    utils.assert_close(loaded(x).cpu(), expected)
+
+    with (
+        torch.tpu.compiler.custom_compiler_options(
+            {"xla_optimization_level": "O1"}
+        ),
+        open(artifact_path, "rb") as f,
+    ):
+      with self.assertRaises(  # ASSERT_RAISES_OK=load rejects mismatch.
+          (RuntimeError, ValueError)
+      ):
+        torch.compiler.load_compiled_function(f)
+
+  def test_runtime_cache_key_tag_invalidates_aot_autograd_cache(self):
+    self.addCleanup(_backend._tpu_runtime_cache_key_tag.cache_clear)
+    _backend._tpu_runtime_cache_key_tag.cache_clear()
+    real_binary = _backend.compiler_options_impl.get_torch_tpu_binary_key()
+    orig_version = importlib.metadata.version
+
+    with (
+        tempfile.TemporaryDirectory() as cache_dir,
+        temporary_cache_dir(cache_dir),
+    ):
+      first = self._compile_simple_with_registered_backend()
+      self.assertEqual(first.get("autograd_cache_miss"), 1)
+      self.assertEqual(first.get("autograd_cache_saved"), 1)
+
+      second = self._compile_simple_with_registered_backend()
+      self.assertEqual(second.get("autograd_cache_hit"), 1)
+
+      _backend._tpu_runtime_cache_key_tag.cache_clear()
+      with mock.patch.object(
+          _backend.compiler_options_impl,
+          "get_torch_tpu_binary_key",
+          autospec=True,
+          return_value=f"{int(real_binary, 16) ^ 1:016x}",
+      ):
+        diff_binary = self._compile_simple_with_registered_backend()
+      self.assertEqual(diff_binary.get("autograd_cache_miss"), 1)
+
+      _backend._tpu_runtime_cache_key_tag.cache_clear()
+      with mock.patch.object(
+          importlib.metadata,
+          "version",
+          autospec=True,
+          side_effect=lambda name: (
+              "99.0.0-test" if name == "torch_tpu" else orig_version(name)
+          ),
+      ):
+        diff_version = self._compile_simple_with_registered_backend()
+      self.assertEqual(diff_version.get("autograd_cache_miss"), 1)
+
+      _backend._tpu_runtime_cache_key_tag.cache_clear()
+      restored = self._compile_simple_with_registered_backend()
+      self.assertEqual(restored.get("autograd_cache_hit"), 1)
 
 
 if __name__ == "__main__":

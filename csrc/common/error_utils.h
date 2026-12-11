@@ -19,6 +19,7 @@
 
 // Utilities for reporting errors in C++ code.
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -42,6 +43,7 @@
 #include "absl/strings/str_join.h"
 #include "absl/types/span.h"
 #include "c10/core/Device.h"
+#include "c10/util/Exception.h"
 #include "c10/util/Optional.h"
 #include "c10/util/StringUtil.h"
 #include "csrc/common/env_vars.h"
@@ -121,17 +123,13 @@ inline constexpr absl::StatusCode kPythonRuntimeError =
 // even in builds where it's disabled.
 [[nodiscard]] bool ShouldCheckErrorFormat();
 
-// Sentinel string for XLA compiler errors.
-//
-// Leading and trailing spaces are added to this sentinel, so that we don't need
-// to keep manually adding them.
-//
-// Usage:
-//   TT_RETURN_IF_ERROR(...).SetPrepend()
-//       << "context of the error"
-//       << kXlaCompilerFailedWith;
-inline constexpr std::string_view kXlaCompilerFailedWith =
-    " -- the XLA compiler failed with: ";
+// Validates `message` against the TorchTPU error message guidelines
+// (go/tt-error-guide) and aborts via ABSL_LOG(FATAL) if
+// `ShouldCheckErrorFormat()` is true and any violations are found. No-op when
+// `ShouldCheckErrorFormat()` is false.
+void MaybeCheckErrorMessageFormatOrDie(std::string_view message,
+                                       std::string_view file, int line,
+                                       std::string_view function);
 
 // Returns true if debug checks are enabled via the
 // TORCH_TPU_ENABLE_DEBUG_CHECKS environment variable. This function is
@@ -194,12 +192,18 @@ absl::Status TranslateXlaTensorOomError(absl::Status status,
 //
 // If `status` is OK, returns it unchanged.
 //
-// If `status` contains an error, returns a new status with the message
-// `context` + `kXlaCompilerFailedWith` + the original message, preserving the
-// original status code and any payloads (metadata). The original message is
-// passed through verbatim (not reformatted to TorchTPU guidelines): the
-// sentinel marks where it begins, and the error format checks skip everything
-// after it.
+// If `status` contains an error, returns a new status with the message:
+//
+//   1. `context` + `" -- the XLA compiler failed with: "` + the trimmed
+//   original message (if there's a status message). The original message is
+//   passed through verbatim (not reformatted to TorchTPU guidelines): the
+//   sentinel marks where it begins, and the error format checks skip everything
+//   after it.; or
+//
+//   2. `context` + `": the XLA compiler produced no error message"` (if the
+//   trimmed message is empty).
+//
+// Both preserve the original status code and any payloads (metadata).
 //
 // Example:
 //   TT_ASSIGN_OR_RETURN(
@@ -218,19 +222,62 @@ absl::StatusOr<T> WrapXlaError(absl::StatusOr<T> status_or,
   return WrapXlaError(std::move(status_or).status(), context);
 }
 
+// Attaches a TorchTPU context to an error from JAX.
+//
+// If `status` is OK, returns it unchanged.
+//
+// If `status` contains an error, returns a new status with the message:
+//
+//   1. `context` + `" -- JAX failed with: "` + the trimmed original message (if
+//   there's a status message). The original message is passed through verbatim
+//   (not reformatted to TorchTPU guidelines): the sentinel marks where it
+//   begins, and the error format checks skip everything after it.; or
+//
+//   2. `context` + `": JAX produced no error message"` (if the trimmed message
+//   is empty).
+//
+// Both preserve the original status code and any payloads (metadata).
+absl::Status WrapJaxError(const absl::Status& status, std::string_view context);
+
+template <typename T>
+absl::StatusOr<T> WrapJaxError(absl::StatusOr<T> status_or,
+                               const std::string_view context) {
+  if (status_or.ok()) {
+    return status_or;
+  }
+  return WrapJaxError(std::move(status_or).status(), context);
+}
+
+// Attaches a TorchTPU context to an error from PyTorch.
+//
+// `error_code` must not be `error::kOk`.
+//
+// Creates a new `absl::Status` using the given `error_code` and one of the
+// following error messages:
+//
+//   1. `context` + `" -- PyTorch failed with: "` +
+//   `c10::Error::what_without_backtrace()`. It is passed through verbatim (not
+//   reformatted to TorchTPU guidelines): the sentinel marks where it begins,
+//   and the error format checks skip everything after it.; or
+//
+//   2. `context` + `": PyTorch produced no error message"` (if the trimmed
+//   message is empty).
+//
+// Example:
+//   try {
+//     ...
+//   } catch (const c10::Error& e) {
+//     return WrapPyTorchError(e, error::kIndexError,
+//                             /* context= */ "failed to wrap dimension");
+//   }
+absl::Status WrapPyTorchError(const c10::Error& error,
+                              absl::StatusCode error_code,
+                              std::string_view context);
+
 // Rewrites a VFIO device-collision error into an actionable message instructing
 // the user to set TPU_VISIBLE_DEVICES. Preserves the original status code and
 // payloads. If `status` is OK, returns it unchanged.
 absl::Status AdaptVfioDeviceCollisionError(absl::Status status);
-
-// Adapts a PyTorch (c10/ATen/c10d) error message to conform to guidelines.
-//
-// Not used for OpenXLA errors: those are passed through verbatim after
-// `kXlaCompilerFailedWith` by `WrapXlaError`.
-//
-// TODO(b/578638481): pass PyTorch error messages through verbatim after a
-// sentinel too, and remove this function.
-[[nodiscard]] std::string AdaptExternalErrorMessage(std::string_view message);
 
 // Formats the given number of items. E.g.
 //   FormatCount(1, "tensor", "tensors") -> "1 tensor"
@@ -343,6 +390,8 @@ class TtError : public std::runtime_error {
   TtError& operator=(TtError&& other) = default;
   TtError(const TtError&) = default;
   TtError& operator=(const TtError&) = default;
+
+  const char* what() const noexcept override;
 
   // Getters.
   const absl::Status& status() const { return status_; }
@@ -780,10 +829,95 @@ decltype(auto) TranslateTtErrorToC10Error(Fn&& fn, Args&&... args) {
 
 namespace internal {
 
+// Metadata for an external error sentinel separating a TorchTPU context prefix
+// from an upstream external error message.
+//
+// Callers cannot construct `ErrorSentinel` directly and should instead use the
+// predefined constants (`ErrorSentinel::kXla`, `ErrorSentinel::kPyTorch`,
+// `ErrorSentinel::kJax`) or iterate over `ErrorSentinel::kAll`.
+//
+// Example:
+//   ErrorSentinel::kXla.Source()   // -> "the XLA compiler"
+//   ErrorSentinel::kXla.Marker()   // -> " -- the XLA compiler failed with: "
+//   ErrorSentinel::kXla.GetSourceAndQuotedMarker()
+//     // -> `the XLA compiler " -- the XLA compiler failed with: "`
+class ErrorSentinel {
+ public:
+  static const ErrorSentinel kXla;
+  static const ErrorSentinel kPyTorch;
+  static const ErrorSentinel kJax;
+  static const std::array<ErrorSentinel, 3> kAll;
+
+  ErrorSentinel(const ErrorSentinel&) = default;
+  ErrorSentinel& operator=(const ErrorSentinel&) = default;
+  ErrorSentinel(ErrorSentinel&&) = default;
+  ErrorSentinel& operator=(ErrorSentinel&&) = default;
+
+  // Two ErrorSentinels are equal iff they represent the same external error
+  // source.
+  friend constexpr bool operator==(const ErrorSentinel& lhs,
+                                   const ErrorSentinel& rhs) = default;
+
+  // Human-readable name of the external error source (e.g., "the XLA
+  // compiler", "PyTorch", or "JAX"), used in error and format validation
+  // messages.
+  [[nodiscard]] std::string_view Source() const;
+
+  // Sentinel substring separating the TorchTPU context from the external error
+  // message. Begins and ends with a single space so wrappers do not need to
+  // add separating spaces manually.
+  [[nodiscard]] std::string Marker() const;
+
+  // Returns a string to be used when referring to this sentinel.
+  //
+  // Example:
+  //   ErrorSentinel::kXla.GetSourceAndQuotedMarker()
+  //     -> `the XLA compiler " -- the XLA compiler failed with: "`
+  //   ErrorSentinel::kPyTorch.GetSourceAndQuotedMarker()
+  //     -> `PyTorch " -- PyTorch failed with: "`
+  //   ErrorSentinel::kJax.GetSourceAndQuotedMarker()
+  //     -> `JAX " -- JAX failed with: "`
+  [[nodiscard]] std::string GetSourceAndQuotedMarker() const;
+
+ private:
+  enum class ErrorSource {
+    kXla,
+    kPyTorch,
+    kJax,
+  };
+
+  explicit constexpr ErrorSentinel(ErrorSource source) : source_(source) {}
+
+  ErrorSource source_;
+};
+
+// Sentinel separating TorchTPU context from an OpenXLA (compiler, PjRt, or
+// libtpu) error message.
+inline constexpr ErrorSentinel ErrorSentinel::kXla(ErrorSource::kXla);
+
+// Sentinel separating TorchTPU context from a PyTorch (c10/ATen/c10d) error
+// message.
+inline constexpr ErrorSentinel ErrorSentinel::kPyTorch(ErrorSource::kPyTorch);
+
+// Sentinel separating TorchTPU context from a JAX error message.
+inline constexpr ErrorSentinel ErrorSentinel::kJax(ErrorSource::kJax);
+
+// All external error sentinels supported by TorchTPU.
+inline constexpr std::array<ErrorSentinel, 3> ErrorSentinel::kAll = {
+    kXla,
+    kPyTorch,
+    kJax,
+};
+
 // Like AdaptVfioDeviceCollisionError, but scans `proc_root` instead of
 // "/proc" for testing.
 absl::Status AdaptVfioDeviceCollisionError(absl::Status status,
                                            std::string_view proc_root);
+
+// Imports an external `absl::Status` into TorchTPU by setting the root op name
+// payload on `status` to the current root op name if `status` is non-OK and
+// does not already carry a non-empty root op name payload.
+absl::Status ImportExternalError(absl::Status status);
 
 // Special adaptor for use by TT_THROW_IF_ERROR for absl::Status
 // arguments. It converts a StatusBuilder to a std::runtime_error.
@@ -1205,7 +1339,7 @@ struct is_status_or_ref<absl::StatusOr<T&>> : std::true_type {};
 //   TT_IS_EMPTY_I_(foo), which in turn will expand to
 //   TT_IS_EMPTY_INNER_(_, foo), which will expand to 1.
 #define TT_IS_EMPTY_(...) TT_IS_EMPTY_I_(__VA_ARGS__)
-#define TT_IS_EMPTY_I_(...) TT_IS_EMPTY_INNER_(_ __VA_OPT__(, )##__VA_ARGS__)
+#define TT_IS_EMPTY_I_(...) TT_IS_EMPTY_INNER_(_ __VA_OPT__(, ) ##__VA_ARGS__)
 
 #define TT_EAT_(...)
 #define TT_REM_(...) __VA_ARGS__
@@ -1228,7 +1362,9 @@ template <const char* env_name>
   static const absl::NoDestructor<absl::StatusOr<std::string>> env_var(
       []() -> absl::StatusOr<std::string> {
         const auto& env_val = GetEnvOnce<env_name>();
-        TT_RET_CHECK(env_val.has_value(), error::kFailedPrecondition)
+        TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=Callers pre-validate via
+                       // ValidateRequiredDistributedEnvVars().
+            env_val.has_value(), error::kFailedPrecondition)
             << "the " << env_name << " environment variable is not set";
         return *env_val;
       }());
@@ -1246,7 +1382,10 @@ GetRequiredIntegerEnvOnce() {
   static const absl::NoDestructor<absl::StatusOr<EnvVarIntType<env_name>>>
       env_var([]() -> absl::StatusOr<EnvVarIntType<env_name>> {
         const auto int_val = GetIntegerEnvOnce<env_name>();
-        TT_RET_CHECK(int_val.has_value(), error::kFailedPrecondition)
+        TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=Callers pre-validate via
+                       // ValidateRequiredDistributedEnvVars() or swallow the
+                       // error.
+            int_val.has_value(), error::kFailedPrecondition)
             << "the " << env_name
             << " environment variable is not set or is not a valid integer";
         return *int_val;

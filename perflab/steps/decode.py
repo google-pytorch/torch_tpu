@@ -339,6 +339,13 @@ def _activate_past_recording(cache: Any) -> None:
   if isinstance(cache, cache_utils.DynamicCache) and hasattr(
       cache, "activate_past_recording"
   ):
+    # Re-calling `activate_past_recording()` resets `recurrent_states_history`
+    # on linear-attention layers, so skip if this cache is already armed.
+    if any(
+        getattr(layer, "record_past", False)
+        for layer in getattr(cache, "layers", [])
+    ):
+      return
     cache.activate_past_recording()
 
 
@@ -755,7 +762,9 @@ class DecodeStepper(common.BaseStepper):
 
     if spec is not None:
       params, has_var_kwargs = spec
-      if "past_key_values" in params:
+      if "cache" in params:
+        call_kwargs["cache"] = cache
+      elif "past_key_values" in params:
         call_kwargs["past_key_values"] = cache
       elif "cache_params" in params:
         # Some recurrent models (e.g. xLSTM, or Mamba in older transformers
@@ -784,8 +793,9 @@ class DecodeStepper(common.BaseStepper):
           and not has_var_kwargs
       ):
         del call_kwargs["cache_position"]
+      has_cache_param = "cache" in params or "past_key_values" in params
       for name in _OPTIONAL_DECODE_KWARGS:
-        if name not in params or "past_key_values" not in params:
+        if name not in params or not has_cache_param:
           call_kwargs.pop(name, None)
     else:
       call_kwargs["past_key_values"] = cache
@@ -865,7 +875,10 @@ class DecodeStepper(common.BaseStepper):
         if projected is not None:
           logits = projected
     else:
-      cache = _safe_get(output, "past_key_values", "cache_params", "state")
+      # Check "cache" first; transformers deprecated "past_key_values".
+      cache = _safe_get(
+          output, "cache", "past_key_values", "cache_params", "state"
+      )
       if cache is not None:
         self.cache = cache
 

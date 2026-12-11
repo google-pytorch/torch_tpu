@@ -32,6 +32,9 @@
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/types/span.h"
+#include "csrc/common/context_manager.h"
+#include "csrc/common/context_states.h"
+#include "csrc/common/dimension_types.h"
 #include "csrc/common/dtype.h"
 #include "csrc/common/error_utils.h"
 #include "csrc/common/shape.h"
@@ -129,26 +132,37 @@ std::vector<uint8_t> HostToDeviceTransfer::MakeUnpackedFp4(
   return UnpackFp4(static_cast<const uint8_t*>(host_data), num_elements);
 }
 
+HostToDeviceTransfer HostToDeviceTransfer::FromTensorWithLayout(
+    const void* absl_nonnull tensor_data_ptr,
+    const void* absl_nonnull tensor_storage_ptr, mlir::ElementType element_type,
+    absl::Span<const int64_t> dimensions,
+    std::optional<std::shared_ptr<const xla::Layout>> layout) {
+  if (element_type == mlir::ElementType::F4E2M1FN) {
+    std::vector<uint8_t> backing_data =
+        MakeUnpackedFp4(tensor_data_ptr, dimensions);
+    return HostToDeviceTransfer(nullptr, nullptr, element_type, dimensions,
+                                std::move(backing_data), std::move(layout));
+  }
+  return HostToDeviceTransfer(tensor_data_ptr, tensor_storage_ptr, element_type,
+                              dimensions,
+                              /*backing_data=*/{}, std::move(layout));
+}
+
 HostToDeviceTransfer HostToDeviceTransfer::FromTensor(
     const void* absl_nonnull tensor_data_ptr,
     const void* absl_nonnull tensor_storage_ptr, mlir::ElementType element_type,
     absl::Span<const int64_t> dimensions) {
-  if (element_type == mlir::ElementType::F4E2M1FN) {
-    std::vector<uint8_t> backing_data =
-        MakeUnpackedFp4(tensor_data_ptr, dimensions);
-    return HostToDeviceTransfer::FromBytesVector(std::move(backing_data),
-                                                 element_type, dimensions);
-  }
-  return HostToDeviceTransfer(tensor_data_ptr, tensor_storage_ptr, element_type,
+  return FromTensorWithLayout(tensor_data_ptr, tensor_storage_ptr, element_type,
                               dimensions,
-                              /*backing_data=*/{});
+                              GetContextState<LayoutContextState>());
 }
 
 HostToDeviceTransfer HostToDeviceTransfer::FromBytesVector(
     std::vector<uint8_t> backing_data, mlir::ElementType element_type,
     absl::Span<const int64_t> dimensions) {
   return HostToDeviceTransfer(nullptr, nullptr, element_type, dimensions,
-                              std::move(backing_data));
+                              std::move(backing_data),
+                              GetContextState<LayoutContextState>());
 }
 
 absl::StatusOr<DeviceBufferRef> HostToDeviceTransfer::Run() {
@@ -212,6 +226,33 @@ HostToDeviceTransfer::StartTransfer(
   return buffer;
 }
 
+namespace {
+
+xla::Future<void> JoinWaitFutures(
+    const absl::Span<const xla::Future<void>> wait_for) {
+  if (wait_for.size() > 1) {
+    return xla::JoinFutures(wait_for);
+  }
+  if (wait_for.size() == 1) {
+    return wait_for[0];
+  }
+  return absl::OkStatus();
+}
+
+xla::Promise<void> AcquirePreStartPinnedHold(
+    const void* absl_nullable host_pinned_ptr) {
+  if (host_pinned_ptr == nullptr) {
+    return {};
+  }
+  auto [promise, future] = xla::MakePromise<void>();
+  if (HoldPinnedPointerUntil(host_pinned_ptr, future)) {
+    return std::move(promise);
+  }
+  return {};
+}
+
+}  // namespace
+
 absl::StatusOr<DeviceBufferRef> HostToDeviceTransfer::RunAfter(
     absl::Span<const xla::Future<void>> wait_for) {
   if (device_buffer_ref_.has_value()) {
@@ -222,13 +263,7 @@ absl::StatusOr<DeviceBufferRef> HostToDeviceTransfer::RunAfter(
   }
   ABSL_CHECK(impl_ != nullptr);  // CRASH_OK=invariant
 
-  xla::Future<void> joined_wait_for = absl::OkStatus();
-  if (wait_for.size() > 1) {
-    joined_wait_for = xla::JoinFutures(wait_for);
-  } else if (wait_for.size() == 1) {
-    joined_wait_for = wait_for[0];
-  }
-
+  xla::Future<void> joined_wait_for = JoinWaitFutures(wait_for);
   if (joined_wait_for.IsReady()) {
     // Nothing to wait for, start the transfer immediately.
     TT_ASSIGN_OR_RETURN(std::unique_ptr<xla::PjRtBuffer> buffer,
@@ -237,43 +272,57 @@ absl::StatusOr<DeviceBufferRef> HostToDeviceTransfer::RunAfter(
         device_buffer_ref_,
         DeviceBufferList::CreateMaterialized(std::move(buffer)));
     return device_buffer_ref_.value();
-  } else {
-    // Create a pending DeviceBufferRef that will be updated when the transfer
-    // completes.
-    Shape expected_shape =
-        Shape(impl_->dimensions, impl_->element_type);  // copy dimensions
-    const auto [device_index, stream_id] = GetCurrentDeviceStreamId();
-    TT_ASSIGN_OR_RETURN(device_buffer_ref_,
-                        DeviceBufferList::CreatePendingTransfer(
-                            expected_shape, device_index, stream_id));
-
-    // Create a callback that will start the transfer and populate the
-    // DeviceBufferList when the wait condition is met.
-    joined_wait_for.OnReady(
-        [device_buffer_list = device_buffer_ref_->device_buffer_list(),
-         impl = std::move(impl_)](absl::Status status) mutable {
-          if (!status.ok()) {
-            ABSL_LOG(WARNING)
-                << "futures that a pending transfer was waiting on "
-                   "failed; continuing with transfer anyway";
-          }
-          auto buffer_or = StartTransfer(std::move(impl));
-          if (!buffer_or.ok()) {
-            device_buffer_list->SetAsError(buffer_or.status());
-            return;
-          }
-          std::vector<std::unique_ptr<xla::PjRtBuffer>> buffers;
-          buffers.push_back(std::move(buffer_or.value()));
-          absl::Status set_materialized_status =
-              device_buffer_list->SetAsMaterialized(std::move(buffers));
-          if (!set_materialized_status.ok()) {
-            ABSL_LOG(ERROR) << "host-to-device transfer failed to set "
-                               "DeviceBufferList as materialized: "
-                            << set_materialized_status;
-          }
-          device_buffer_list.reset();
-        });
   }
+
+  // Create a pending DeviceBufferRef that will be updated when the transfer
+  // completes.
+  Shape expected_shape =
+      Shape(impl_->dimensions, impl_->element_type);  // copy dimensions
+  if (impl_->layout.has_value() && *impl_->layout != nullptr) {
+    CustomLayout layout = ToCustomLayout(**impl_->layout);
+    layout.element_size_in_bits = XlaEquivalentBitwidth(impl_->element_type);
+    expected_shape.set_layout(std::move(layout));
+  }
+  const auto [device_index, stream_id] = GetCurrentDeviceStreamId();
+  TT_ASSIGN_OR_RETURN(device_buffer_ref_,
+                      DeviceBufferList::CreatePendingTransfer(
+                          expected_shape, device_index, stream_id));
+
+  // Retain any pinned host storage synchronously before returning so it
+  // cannot be freed while waiting on `wait_for`.
+  xla::Promise<void> pre_start_hold =
+      AcquirePreStartPinnedHold(impl_->host_pinned_ptr);
+
+  // Create a callback that will start the transfer and populate the
+  // DeviceBufferList when the wait condition is met.
+  joined_wait_for.OnReady(
+      [device_buffer_list = device_buffer_ref_->device_buffer_list(),
+       impl = std::move(impl_), pre_start_hold = std::move(pre_start_hold)](
+          absl::Status status) mutable {
+        if (!status.ok()) {
+          ABSL_LOG(WARNING) << "futures that a pending transfer was waiting on "
+                               "failed; continuing with transfer anyway";
+        }
+        auto buffer_or = StartTransfer(std::move(impl));
+        if (pre_start_hold) {
+          // StartTransfer either registered its own hold on
+          // buffer->GetReadyFuture() or failed; release the pre-start hold.
+          pre_start_hold.Set(absl::OkStatus());
+        }
+        if (!buffer_or.ok()) {
+          device_buffer_list->SetAsError(buffer_or.status());
+          return;
+        }
+        std::vector<std::unique_ptr<xla::PjRtBuffer>> buffers;
+        buffers.push_back(std::move(buffer_or.value()));
+        absl::Status set_materialized_status =
+            device_buffer_list->SetAsMaterialized(std::move(buffers));
+        if (!set_materialized_status.ok()) {
+          ABSL_LOG(ERROR) << "host-to-device transfer failed to set "
+                             "DeviceBufferList as materialized: "
+                          << set_materialized_status;
+        }
+      });
   return device_buffer_ref_.value();
 }
 

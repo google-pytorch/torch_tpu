@@ -28,6 +28,8 @@ torch_tpu_cc_library(
     srcs = ["select_scatter_aten_kernels.cc"],
     hdrs = ["select_scatter_aten_kernels.h"],
     deps = [
+        "//csrc/common:aten_utils",
+        "//csrc/common:device_type",
         "//csrc/common:dimension_types",
         "//csrc/common:dtype",
         "//csrc/common:error_utils",
@@ -42,6 +44,7 @@ torch_tpu_cc_library(
         "//csrc/ops:op_names",
         "//csrc/ops/macros:kernel",
         "//csrc/ops/resize:resize_aten_kernels",
+        "//csrc/ops/view_decomposition:contiguous_to_view",
         "//shims/torch:aten_headers",
         "//shims/torch:torch_headers",
         "@com_google_absl//absl/status:statusor",

@@ -97,7 +97,7 @@ jobs:
     runs-on: ${{ matrix.tpu.runner }}
     timeout-minutes: 45
     container:
-      image: us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build@sha256:dddf008479144c57182b56a6d00bfc1f38f8f2ef206e2bc26ff6c0a401ded47e  # Tag infrastructure-public-image-083516c6af6a (built 2026-10-13)
+      image: us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build@sha256:b2c17f237085d2c4da3934d5b1a3e0c776e032a1e6720050d4fd64b99384e449  # Tag infrastructure-public-image-ba4c011a794e (built 2026-11-30)
       options: --privileged
     env:
       GCS_WHEEL_DIR: ${{ inputs.gcs_wheel_dir }}
@@ -133,7 +133,7 @@ jobs:
     runs-on: linux-x86-n4-16
     timeout-minutes: 45
     container:
-      image: us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build@sha256:dddf008479144c57182b56a6d00bfc1f38f8f2ef206e2bc26ff6c0a401ded47e  # Tag infrastructure-public-image-083516c6af6a (built 2026-10-13)
+      image: us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build@sha256:b2c17f237085d2c4da3934d5b1a3e0c776e032a1e6720050d4fd64b99384e449  # Tag infrastructure-public-image-ba4c011a794e (built 2026-11-30)
     env:
       GCS_WHEEL_DIR: ${{ inputs.gcs_wheel_dir }}
       PYTHON_VERSION: ${{ matrix.python_version }}
@@ -175,7 +175,7 @@ jobs:
     runs-on: linux-x86-n4-16
     timeout-minutes: 60
     container:
-      image: us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build@sha256:dddf008479144c57182b56a6d00bfc1f38f8f2ef206e2bc26ff6c0a401ded47e  # Tag infrastructure-public-image-083516c6af6a (built 2026-10-13)
+      image: us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build@sha256:b2c17f237085d2c4da3934d5b1a3e0c776e032a1e6720050d4fd64b99384e449  # Tag infrastructure-public-image-ba4c011a794e (built 2026-11-30)
     env:
       GCS_WHEEL_DIR: ${{ inputs.gcs_wheel_dir }}
       PYTHON_VERSION: ${{ matrix.python_version }}
@@ -224,7 +224,7 @@ jobs:
     runs-on: ${{ matrix.job_info.runner }}
     timeout-minutes: 240
     container:
-      image: us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build@sha256:dddf008479144c57182b56a6d00bfc1f38f8f2ef206e2bc26ff6c0a401ded47e  # Tag infrastructure-public-image-083516c6af6a (built 2026-10-13)
+      image: us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build@sha256:b2c17f237085d2c4da3934d5b1a3e0c776e032a1e6720050d4fd64b99384e449  # Tag infrastructure-public-image-ba4c011a794e (built 2026-11-30)
       # Disable ipc isolation to prevent shm limit issues.
       options: --ipc=host
     env:
@@ -266,7 +266,7 @@ jobs:
     runs-on: linux-x86-n4-16
     timeout-minutes: 90
     container:
-      image: us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build@sha256:dddf008479144c57182b56a6d00bfc1f38f8f2ef206e2bc26ff6c0a401ded47e  # Tag infrastructure-public-image-083516c6af6a (built 2026-10-13)
+      image: us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build@sha256:b2c17f237085d2c4da3934d5b1a3e0c776e032a1e6720050d4fd64b99384e449  # Tag infrastructure-public-image-ba4c011a794e (built 2026-11-30)
     env:
       PYTHON_VERSION: "3.14"
     steps:
@@ -302,7 +302,7 @@ jobs:
     runs-on: linux-x86-n4-16
     timeout-minutes: 90
     container:
-      image: us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build@sha256:dddf008479144c57182b56a6d00bfc1f38f8f2ef206e2bc26ff6c0a401ded47e  # Tag infrastructure-public-image-083516c6af6a (built 2026-10-13)
+      image: us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build@sha256:b2c17f237085d2c4da3934d5b1a3e0c776e032a1e6720050d4fd64b99384e449  # Tag infrastructure-public-image-ba4c011a794e (built 2026-11-30)
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
@@ -345,7 +345,7 @@ jobs:
     runs-on: ${{ matrix.tpu.runner }}
     timeout-minutes: 90
     container:
-      image: us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build@sha256:dddf008479144c57182b56a6d00bfc1f38f8f2ef206e2bc26ff6c0a401ded47e  # Tag infrastructure-public-image-083516c6af6a (built 2026-10-13)
+      image: us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build@sha256:b2c17f237085d2c4da3934d5b1a3e0c776e032a1e6720050d4fd64b99384e449  # Tag infrastructure-public-image-ba4c011a794e (built 2026-11-30)
       # Disable ipc isolation to prevent shm limit issues.
       options: --ipc=host
     env:
@@ -384,21 +384,30 @@ jobs:
             --output-file "requirements/requirements_${PYTHON_VERSION_UND}.txt"
       - name: Run upstream PyTorch tests
         run: |
-          UPSTREAM_TARGETS=$(bazel query 'kind("py_test", //tests/torch:all)' | tr '\n' ' ')
-          # shellcheck disable=SC2086
+          # tests/torch/BUILD tracks PyTorch nightly on main; regenerate it for
+          # the pinned PyTorch release before querying targets.
+          bazel run \
+            --repo_env=HERMETIC_PYTHON_VERSION="${PYTHON_VERSION}" \
+            //ci/tools:gen_torch_tests -- \
+            --pytorch_test_dir="$GITHUB_WORKSPACE/pytorch/test"
+          UPSTREAM_TARGETS_RAW=$(
+            bazel query \
+              --repo_env=HERMETIC_PYTHON_VERSION="${PYTHON_VERSION}" \
+              'kind("py_test", //tests/torch:all)'
+          )
+          mapfile -t UPSTREAM_TARGETS <<< "${UPSTREAM_TARGETS_RAW}"
           bazel build \
             --config="${BAZEL_CONFIG}" \
             --repo_env=HERMETIC_PYTHON_VERSION="${PYTHON_VERSION}" \
+            --repo_env=TORCH_TPU_INTERNAL_PYTORCH_TEST_DIR="$GITHUB_WORKSPACE/pytorch/test" \
             --run_under="$(pwd)/ci/tools/parallel_accelerator_execute.sh" \
-            --test_env=TORCH_TPU_INTERNAL_PYTORCH_TEST_DIR="$GITHUB_WORKSPACE/pytorch/test" \
-            ${UPSTREAM_TARGETS}
-          # shellcheck disable=SC2086
+            "${UPSTREAM_TARGETS[@]}"
           bazel test \
             --config="${BAZEL_CONFIG}" \
             --repo_env=HERMETIC_PYTHON_VERSION="${PYTHON_VERSION}" \
+            --repo_env=TORCH_TPU_INTERNAL_PYTORCH_TEST_DIR="$GITHUB_WORKSPACE/pytorch/test" \
             --run_under="$(pwd)/ci/tools/parallel_accelerator_execute.sh" \
-            --test_env=TORCH_TPU_INTERNAL_PYTORCH_TEST_DIR="$GITHUB_WORKSPACE/pytorch/test" \
-            ${UPSTREAM_TARGETS}
+            "${UPSTREAM_TARGETS[@]}"
       - name: Upload test logs on failure
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         if: failure()
@@ -412,7 +421,7 @@ jobs:
     runs-on: linux-x86-tpu7x-224-4tpu
     timeout-minutes: 90
     container:
-      image: us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build@sha256:dddf008479144c57182b56a6d00bfc1f38f8f2ef206e2bc26ff6c0a401ded47e  # Tag infrastructure-public-image-083516c6af6a (built 2026-10-13)
+      image: us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build@sha256:b2c17f237085d2c4da3934d5b1a3e0c776e032a1e6720050d4fd64b99384e449  # Tag infrastructure-public-image-ba4c011a794e (built 2026-11-30)
       # Disable ipc isolation to prevent shm limit issues.
       options: --ipc=host
     env:

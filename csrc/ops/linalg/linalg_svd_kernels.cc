@@ -18,6 +18,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <optional>
@@ -27,12 +28,14 @@
 #include <vector>
 
 #include "ATen/core/ATen_fwd.h"
+#include "ATen/core/TensorBody.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/types/span.h"
 #include "c10/core/ScalarType.h"
 #include "csrc/common/aten_utils.h"
 #include "csrc/common/cache_key.h"
+#include "csrc/common/device_type.h"
 #include "csrc/common/dimension_types.h"
 #include "csrc/common/dtype.h"
 #include "csrc/common/error_utils.h"
@@ -45,6 +48,7 @@
 #include "csrc/ops/all_any/all_any.h"
 #include "csrc/ops/eye/eye_lib.h"
 #include "csrc/ops/gather/gather.h"
+#include "csrc/ops/linalg/eigh/eigh_builder_kernels.h"
 #include "csrc/ops/linalg/qr/qr_lib.h"
 #include "csrc/ops/linalg/vector_norm/pnorm.h"
 #include "csrc/ops/macros/kernel.h"
@@ -57,9 +61,7 @@
 #include "csrc/ops/sort/sort.h"
 #include "csrc/ops/unary.h"
 #include "llvm/ADT/ArrayRef.h"
-#include "llvm/ADT/StringRef.h"
 #include "llvm/Support/Casting.h"
-#include "mlir/IR/Attributes.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/Location.h"
@@ -125,63 +127,6 @@ absl::StatusOr<mlir::MlirOp> BuildMatMulShlo(mlir::MlirOp lhs,
       /*rhs_contracting_dimensions=*/{rhs_rank - 2});
 
   return mlir::stablehlo::DotGeneral(lhs, rhs, dot_dims);
-}
-
-mlir::stablehlo::CustomCallOp BuildCustomCallOp(
-    mlir::MlirBuilder& builder, llvm::StringRef call_target_name,
-    llvm::ArrayRef<mlir::Type> result_types,
-    llvm::ArrayRef<mlir::Value> operands, llvm::StringRef backend_config = "") {
-  mlir::OpBuilder& op_builder = builder.getOpBuilder();
-
-  std::vector<mlir::NamedAttribute> attributes;
-  attributes.reserve(3 + (backend_config.empty() ? 0 : 1));
-  attributes.push_back(op_builder.getNamedAttr(
-      "call_target_name", op_builder.getStringAttr(call_target_name)));
-  attributes.push_back(op_builder.getNamedAttr("has_side_effect",
-                                               op_builder.getBoolAttr(false)));
-  attributes.push_back(op_builder.getNamedAttr(
-      "api_version",
-      mlir::stablehlo::CustomCallApiVersionAttr::get(
-          &builder.getContext(),
-          mlir::stablehlo::CustomCallApiVersion::API_VERSION_ORIGINAL)));
-  if (!backend_config.empty()) {
-    attributes.push_back(op_builder.getNamedAttr(
-        "backend_config", op_builder.getStringAttr(backend_config)));
-  }
-
-  const mlir::Location loc = builder.getLoc();
-  return mlir::stablehlo::CustomCallOp::create(op_builder, loc, result_types,
-                                               operands, attributes);
-}
-
-absl::StatusOr<MlirOpResults<2>> BuildEighShlo(mlir::MlirOp input) {
-  const mlir::RankedTensorType a_type = GetTensorTypeOrDie(input);
-
-  TT_ASSIGN_OR_RETURN(const mlir::ElementType a_elem_type,
-                      ConvertTo<mlir::ElementType>(a_type.getElementType()));
-  const mlir::ElementType w_elem_type = RealComponentOf(a_elem_type);
-
-  mlir::MlirBuilder& builder = input.getBuilder();
-  const mlir::Type w_mlir_type =
-      mlir::getElementType(builder.getContext(), w_elem_type);
-
-  const llvm::ArrayRef<int64_t> a_shape = a_type.getShape();
-  const auto w_type =
-      mlir::RankedTensorType::get(a_shape.drop_back(1), w_mlir_type);
-
-  // We use similar values as `jax.lax.eigh`:
-  // lower=true(1), sort_eigenvalues=false(0), max_iter=100, tol=1e-6 for single
-  // precision, 1e-12 for double precision.
-  const char* kBackendConfig = (w_elem_type == mlir::ElementType::F64)
-                                   ? "1,0,100,1e-12"
-                                   : "1,0,100,1e-6";
-  mlir::stablehlo::CustomCallOp eigh_op =
-      BuildCustomCallOp(builder, "Eigh",
-                        /*result_types=*/{a_type, w_type},
-                        /*operands=*/{input.getValue()}, kBackendConfig);
-
-  return {{mlir::MlirOp(builder, eigh_op.getResult(0)),
-           mlir::MlirOp(builder, eigh_op.getResult(1))}};
 }
 
 absl::StatusOr<mlir::MlirOp> ConvertToComplexIfNeeded(mlir::MlirOp scalar,
@@ -903,35 +848,6 @@ absl::StatusOr<MlirOpResults<2>> BuildQdwhShlo(
   return {{u_refined, h}};
 }
 
-constexpr mlir::ElementType kCastDtypeForIntegerInput = mlir::ElementType::F64;
-
-absl::StatusOr<mlir::ElementType> GetOutDtype(const at::Tensor& self) {
-  return IsInteger(self) ? kCastDtypeForIntegerInput
-                         : ConvertTo<mlir::ElementType>(self.scalar_type());
-}
-
-mlir::MlirOp MaybeCastInput(mlir::MlirOp self_op, bool input_is_integer) {
-  if (!input_is_integer) {
-    return self_op;
-  }
-
-  return mlir::stablehlo::ConvertElementType(self_op,
-                                             kCastDtypeForIntegerInput);
-}
-
-// Returns a slice of the input tensor with size 0 along the specified
-// dimension.
-absl::StatusOr<mlir::MlirOp> MakeEmptySlice(mlir::MlirOp op,
-                                            int64_t dimension) {
-  const mlir::RankedTensorType input_tensor_type = GetTensorTypeOrDie(op);
-  const llvm::ArrayRef<int64_t> input_shape = input_tensor_type.getShape();
-  const Dimensions left_dim(input_tensor_type.getRank(), 0);
-  Dimensions right_dim = CopyIntVector(input_shape);
-  right_dim[dimension] = 0;
-  const Dimensions strides(input_tensor_type.getRank(), 1);
-  return mlir::stablehlo::Slice(op, left_dim, right_dim, strides);
-}
-
 absl::StatusOr<MlirOpResults<2>> BuildSortEigenPairs(
     mlir::MlirOp s, mlir::MlirOp v, mlir::ElementType element_type) {
   const int64_t s_rank = GetTensorTypeOrDie(s).getRank();
@@ -953,6 +869,9 @@ absl::StatusOr<MlirOpResults<2>> BuildSortEigenPairs(
 
   return MlirOpResults<2>{{s_sorted, v_sorted}};
 }
+
+constexpr double kTallMatrixQrThreshold = 1.15;
+constexpr int64_t kQdwhMaxIterations = 10;
 
 struct SvdPreprocessResult {
   mlir::MlirOp a_svd;
@@ -987,7 +906,7 @@ absl::StatusOr<SvdPreprocessResult> BuildSvdPreprocess(mlir::MlirOp a,
     TT_ASSIGN_OR_RETURN(u_out_null, BuildMaybeSlice(q_full, rank - 1, -n, 0));
     // Extract the top 'n' rows of R_full (shape n x n) to form R.
     TT_ASSIGN_OR_RETURN(a_svd, BuildMaybeSlice(r_full, rank - 2, 0, n - m));
-  } else if (m > 1.15 * n) {
+  } else if (m > kTallMatrixQrThreshold * n) {
     // The constant 1.15 is the same as in JAX's linalg.svd.
     TT_ASSIGN_OR_RETURN(const auto qr_results, BuildQrShlo(a, "reduced"));
     q_op = qr_results[0];
@@ -1302,7 +1221,9 @@ absl::StatusOr<MlirOpResults<2>> BuildEighWithDiagonalShift(mlir::MlirOp h) {
                       BuildDiagonalShiftMatrix(h_norm, element_type, h_shape));
   const mlir::MlirOp h_reg = mlir::stablehlo::Add(h, shift_result.shift_matrix);
 
-  TT_ASSIGN_OR_RETURN(const auto eigh_results, BuildEighShlo(h_reg));
+  TT_ASSIGN_OR_RETURN(
+      const auto eigh_results,
+      BuildEighShlo(h_reg, EighTriangle::kLower, EighOrder::kUnsorted));
   const mlir::MlirOp v = eigh_results[0];
   const mlir::MlirOp s_reg = eigh_results[1];
 
@@ -1311,47 +1232,44 @@ absl::StatusOr<MlirOpResults<2>> BuildEighWithDiagonalShift(mlir::MlirOp h) {
   return MlirOpResults<2>{{v, s}};
 }
 
-absl::StatusOr<MlirOpResults<3>> BuildSvdTallAndSquare(mlir::MlirOp input,
-                                                       bool compute_uv) {
-  TT_ASSIGN_OR_RETURN(const auto qdwh_results,
-                      // 10 iterations matches JAX's default.
-                      BuildQdwhShlo(input, /*max_iterations=*/10));
-  const mlir::MlirOp h = qdwh_results[1];
+// Stage 2: QDWH polar decomposition (A = U_polar @ H).
+absl::StatusOr<MlirOpResults<2>> BuildSvdStage2Qdwh(mlir::MlirOp a_svd) {
+  // 10 iterations matches JAX's default.
+  return BuildQdwhShlo(a_svd, kQdwhMaxIterations);
+}
 
+// Stage 3 (values only): Regularized Eigh on H + descending singular value
+// sort.
+absl::StatusOr<mlir::MlirOp> BuildSvdStage3EighVals(mlir::MlirOp h) {
   TT_ASSIGN_OR_RETURN(const auto eigh_results, BuildEighWithDiagonalShift(h));
-  const mlir::MlirOp v = eigh_results[0];
-  const mlir::MlirOp s = eigh_results[1];
+  mlir::MlirOp s = eigh_results[1];
+  const int64_t s_rank = GetTensorTypeOrDie(s).getRank();
+  return BuildSortShlo(s, /*stable=*/true, /*dim=*/s_rank - 1,
+                       /*descending=*/true)
+      .values;
+}
 
-  if (!compute_uv) {
-    const int64_t s_rank = GetTensorTypeOrDie(s).getRank();
-    const SortShloOutputs sorted_s_outputs = BuildSortShlo(
-        s, /*stable=*/true, /*dim=*/s_rank - 1, /*descending=*/true);
-    const mlir::MlirOp s_sorted = sorted_s_outputs.values;
-
-    const int64_t rank = GetTensorTypeOrDie(input).getRank();
-    TT_ASSIGN_OR_RETURN(const mlir::MlirOp u_dummy,
-                        MakeEmptySlice(input, rank - 1));
-    TT_ASSIGN_OR_RETURN(const mlir::MlirOp v_dummy,
-                        MakeEmptySlice(v, rank - 1));
-    return MlirOpResults<3>{{u_dummy, s_sorted, v_dummy}};
-  }
-
+// Stage 3 (UV): Regularized Eigh on H + eigenpair sort + U_svd = U_polar @ V.
+absl::StatusOr<MlirOpResults<3>> BuildSvdStage3EighUv(mlir::MlirOp u_polar,
+                                                      mlir::MlirOp h) {
+  TT_ASSIGN_OR_RETURN(const auto eigh_results, BuildEighWithDiagonalShift(h));
   TT_ASSIGN_OR_RETURN(const mlir::ElementType element_type,
-                      GetElementType(input));
-  TT_ASSIGN_OR_RETURN(const auto sort_results,
-                      BuildSortEigenPairs(s, v, element_type));
-  const mlir::MlirOp s_sorted = sort_results[0];
-  const mlir::MlirOp v_sorted = sort_results[1];
-
-  const mlir::MlirOp u_polar = qdwh_results[0];
-  TT_ASSIGN_OR_RETURN(const mlir::MlirOp u_svd,
-                      BuildMatMulShlo(u_polar, v_sorted));
-
+                      GetElementType(u_polar));
   TT_ASSIGN_OR_RETURN(
-      const mlir::MlirOp u_corrected,
-      BuildCorrectRankDeficiency(u_svd, s_sorted, element_type));
+      const auto sort_results,
+      BuildSortEigenPairs(eigh_results[1], eigh_results[0], element_type));
+  mlir::MlirOp s_sorted = sort_results[0];
+  mlir::MlirOp v_sorted = sort_results[1];
+  TT_ASSIGN_OR_RETURN(mlir::MlirOp u_svd, BuildMatMulShlo(u_polar, v_sorted));
+  return MlirOpResults<3>{{u_svd, s_sorted, v_sorted}};
+}
 
-  return MlirOpResults<3>{{u_corrected, s_sorted, v_sorted}};
+// Stage 4: Rank-deficiency QR orthogonalization on core U_svd.
+absl::StatusOr<mlir::MlirOp> BuildSvdStage4RankCorrection(
+    mlir::MlirOp u_svd, mlir::MlirOp s_sorted) {
+  TT_ASSIGN_OR_RETURN(const mlir::ElementType element_type,
+                      GetElementType(u_svd));
+  return BuildCorrectRankDeficiency(u_svd, s_sorted, element_type);
 }
 
 /// Returns an element-wise boolean mask indicating which elements of the input
@@ -1414,63 +1332,95 @@ absl::StatusOr<mlir::MlirOp> PropagateNanIfNeeded(mlir::MlirOp output,
       is_finite_bcast.getValue(), output.getValue(), nan_output.getValue());
 }
 
+// Stage 5 (values only): NaN propagation + 1D empty U/Vh placeholders.
+absl::StatusOr<MlirOpResults<3>> BuildSvdStage5FinalizeVals(
+    mlir::MlirOp s_sorted, mlir::MlirOp orig_input) {
+  TT_ASSIGN_OR_RETURN(mlir::MlirOp is_finite, BuildAllFinite(orig_input));
+  TT_ASSIGN_OR_RETURN(mlir::MlirOp s_final,
+                      PropagateNanIfNeeded(s_sorted, is_finite));
+  mlir::MlirBuilder& builder = orig_input.getBuilder();
+  const mlir::Type orig_elem_type = GetElementTypeOrSelf(orig_input);
+  TT_ASSIGN_OR_RETURN(mlir::MlirOp u_dummy,
+                      MakeZeroSizedTensor(builder, orig_elem_type));
+  TT_ASSIGN_OR_RETURN(mlir::MlirOp vh_dummy,
+                      MakeZeroSizedTensor(builder, orig_elem_type));
+  return MlirOpResults<3>{{u_dummy, s_final, vh_dummy}};
+}
+
+// Stage 5 (UV): Reconstruct outer U, swap U/Vh if transposed, and propagate
+// NaN when the input contains non-finite elements.
+absl::StatusOr<MlirOpResults<3>> BuildSvdStage5FinalizeUv(
+    mlir::MlirOp u_corrected, mlir::MlirOp s_sorted, mlir::MlirOp v_sorted,
+    std::optional<mlir::MlirOp> q_op, std::optional<mlir::MlirOp> u_null_op,
+    bool transpose_input, mlir::MlirOp orig_input) {
+  TT_ASSIGN_OR_RETURN(mlir::MlirOp u_reconstructed,
+                      BuildSvdUReconstruction(u_corrected, q_op, u_null_op));
+  TT_ASSIGN_OR_RETURN(
+      const SvdPostprocessResult post,
+      BuildSvdPostprocess(u_reconstructed, v_sorted, transpose_input));
+  // NaN propagation logic (matching JAX).
+  TT_ASSIGN_OR_RETURN(mlir::MlirOp is_finite, BuildAllFinite(orig_input));
+  TT_ASSIGN_OR_RETURN(mlir::MlirOp u_final,
+                      PropagateNanIfNeeded(post.u, is_finite));
+  TT_ASSIGN_OR_RETURN(mlir::MlirOp s_final,
+                      PropagateNanIfNeeded(s_sorted, is_finite));
+  TT_ASSIGN_OR_RETURN(mlir::MlirOp vh_final,
+                      PropagateNanIfNeeded(post.vh, is_finite));
+  return MlirOpResults<3>{{u_final, s_final, vh_final}};
+}
+
 absl::StatusOr<MlirOpResults<3>> BuildSvdShlo(mlir::MlirOp input,
                                               bool full_matrices,
                                               bool compute_uv) {
   const mlir::RankedTensorType input_type = GetTensorTypeOrDie(input);
   const int64_t rank = input_type.getRank();
   const llvm::ArrayRef<int64_t> input_shape = input_type.getShape();
+  const bool transpose_input = input_shape[rank - 2] < input_shape[rank - 1];
 
-  const int64_t m = input_shape[rank - 2];
-  const int64_t n = input_shape[rank - 1];
-
-  const bool transpose_input = m < n;
+  // Stage 1: Preprocess (conjugate-transpose wide inputs and optional QR).
   mlir::MlirOp a = input;
   if (transpose_input) {
     TT_ASSIGN_OR_RETURN(a, BuildConjugateTransposeShlo(input));
   }
-
   TT_ASSIGN_OR_RETURN(const SvdPreprocessResult preprocess_result,
                       BuildSvdPreprocess(a, full_matrices));
 
-  TT_ASSIGN_OR_RETURN(
-      const auto svd_results,
-      BuildSvdTallAndSquare(preprocess_result.a_svd, compute_uv));
-  const mlir::MlirOp u = svd_results[0];
-  const mlir::MlirOp s = svd_results[1];
-  const mlir::MlirOp v = svd_results[2];
+  // Stage 2: Core QDWH polar decomposition.
+  TT_ASSIGN_OR_RETURN(const MlirOpResults<2> qdwh_results,
+                      BuildSvdStage2Qdwh(preprocess_result.a_svd));
+  mlir::MlirOp u_polar = qdwh_results[0];
+  mlir::MlirOp h = qdwh_results[1];
 
   if (!compute_uv) {
-    TT_ASSIGN_OR_RETURN(const mlir::MlirOp is_finite, BuildAllFinite(input));
-    TT_ASSIGN_OR_RETURN(const mlir::MlirOp s_final,
-                        PropagateNanIfNeeded(s, is_finite));
-
-    TT_ASSIGN_OR_RETURN(const mlir::MlirOp u_dummy,
-                        MakeEmptySlice(input, rank - 1));
-    TT_ASSIGN_OR_RETURN(const mlir::MlirOp vh_dummy,
-                        MakeEmptySlice(input, rank - 2));
-    return MlirOpResults<3>{{u_dummy, s_final, vh_dummy}};
+    // Stage 3 (values only): Regularized Eigh + descending sort.
+    TT_ASSIGN_OR_RETURN(mlir::MlirOp s_sorted, BuildSvdStage3EighVals(h));
+    // Stage 4 (rank-deficiency QR) is skipped when U/Vh are not computed.
+    // Stage 5 (values only): NaN propagation + empty U/Vh placeholders.
+    return BuildSvdStage5FinalizeVals(s_sorted, input);
   }
 
-  TT_ASSIGN_OR_RETURN(const mlir::MlirOp u_reconstructed,
-                      BuildSvdUReconstruction(u, preprocess_result.q_op,
-                                              preprocess_result.u_out_null));
-
-  TT_ASSIGN_OR_RETURN(const auto postprocess_result,
-                      BuildSvdPostprocess(u_reconstructed, v, transpose_input));
-
-  // NaN propagation logic (matching JAX).
-  TT_ASSIGN_OR_RETURN(const mlir::MlirOp is_finite, BuildAllFinite(input));
-
-  TT_ASSIGN_OR_RETURN(const mlir::MlirOp u_final,
-                      PropagateNanIfNeeded(postprocess_result.u, is_finite));
-  TT_ASSIGN_OR_RETURN(const mlir::MlirOp s_final,
-                      PropagateNanIfNeeded(s, is_finite));
-  TT_ASSIGN_OR_RETURN(const mlir::MlirOp vh_final,
-                      PropagateNanIfNeeded(postprocess_result.vh, is_finite));
-
-  return MlirOpResults<3>{{u_final, s_final, vh_final}};
+  // Stage 3 (UV): Regularized Eigh + eigenpair sort + U_polar @ V_sorted.
+  TT_ASSIGN_OR_RETURN(const MlirOpResults<3> eigh_results,
+                      BuildSvdStage3EighUv(u_polar, h));
+  // Stage 4: Rank-deficiency QR orthogonalization on core U_svd.
+  TT_ASSIGN_OR_RETURN(
+      mlir::MlirOp u_corrected,
+      BuildSvdStage4RankCorrection(eigh_results[0], eigh_results[1]));
+  // Stage 5 (UV): Reconstruct outer U, swap U/Vh if transposed, propagate NaN.
+  return BuildSvdStage5FinalizeUv(
+      u_corrected, eigh_results[1], eigh_results[2], preprocess_result.q_op,
+      preprocess_result.u_out_null, transpose_input, input);
 }
+
+enum class SvdMatricesMode {
+  kReduced,
+  kFull,
+};
+
+enum class SvdUvMode {
+  kValuesOnly,
+  kComputeUv,
+};
 
 struct SvdOutDims {
   Dimensions u;
@@ -1478,28 +1428,33 @@ struct SvdOutDims {
   Dimensions vh;
 };
 
-SvdOutDims GetSvdOutDims(const at::Tensor& self, bool full_matrices,
-                         bool compute_uv) {
+[[nodiscard]] SvdOutDims GetSvdOutDims(const at::Tensor& self,
+                                       const SvdMatricesMode matrices_mode,
+                                       const SvdUvMode uv_mode) {
   const int64_t rank = self.dim();
   const int64_t m = self.size(rank - 2);
   const int64_t n = self.size(rank - 1);
   const int64_t k = std::min(m, n);
 
   const at::IntArrayRef batch_dims = self.sizes().slice(0, rank - 2);
+  Dimensions s_dims = ConcatBatchAndDims(batch_dims, k);
+  if (uv_mode == SvdUvMode::kValuesOnly) {
+    return {.u = {0}, .s = std::move(s_dims), .vh = {0}};
+  }
 
-  const int64_t u_cols = compute_uv ? (full_matrices ? m : k) : 0;
-  const int64_t vh_rows = compute_uv ? (full_matrices ? n : k) : 0;
-
-  return {ConcatBatchAndDims(batch_dims, m, u_cols),
-          ConcatBatchAndDims(batch_dims, k),
-          ConcatBatchAndDims(batch_dims, vh_rows, n)};
+  const bool full_matrices = matrices_mode == SvdMatricesMode::kFull;
+  const int64_t u_cols = full_matrices ? m : k;
+  const int64_t vh_rows = full_matrices ? n : k;
+  return {.u = ConcatBatchAndDims(batch_dims, m, u_cols),
+          .s = std::move(s_dims),
+          .vh = ConcatBatchAndDims(batch_dims, vh_rows, n)};
 }
 
 absl::StatusOr<at::Tensor> DowncastFromComplexDouble(const at::Tensor& self) {
   const auto to_c64_builder =
       [](mlir::MlirOp op) -> absl::StatusOr<mlir::MlirOp> {
-    const mlir::MlirOp real = mlir::stablehlo::Real(op);
-    const mlir::MlirOp imag = mlir::stablehlo::Imag(op);
+    mlir::MlirOp real = mlir::stablehlo::Real(op);
+    mlir::MlirOp imag = mlir::stablehlo::Imag(op);
 
     mlir::MlirOp real_f32 =
         mlir::stablehlo::ConvertElementType(real, mlir::ElementType::F32);
@@ -1510,21 +1465,22 @@ absl::StatusOr<at::Tensor> DowncastFromComplexDouble(const at::Tensor& self) {
   };
 
   TT_ASSIGN_OR_RETURN(
-      const DeviceBufferRef c64_buf,
+      DeviceBufferRef c64_buf,
       DispatchOp<1>(std::move(to_c64_builder), self,
                     {.op_name = OpName::kToCopy,
                      .out_dtype = mlir::ElementType::COMPLEXF32,
                      .out_dims = self.sizes(),
                      .op_param_cache_keys = OpParamCacheKeys::Empty()}));
 
-  return MakeTensor(c64_buf, self.device().index());
+  return MakeTensor(std::move(c64_buf), self.device().index());
 }
 
-absl::StatusOr<DeviceBufferRef> UpcastToComplexDouble(
-    const at::Tensor& tensor, const Dimensions& target_dims) {
+absl::Status UpcastToComplexDoubleOut(const at::Tensor& tensor,
+                                      const Dimensions& target_dims,
+                                      at::Tensor& out) {
   const auto upcast_c128 = [](mlir::MlirOp op) -> absl::StatusOr<mlir::MlirOp> {
-    const mlir::MlirOp real = mlir::stablehlo::Real(op);
-    const mlir::MlirOp imag = mlir::stablehlo::Imag(op);
+    mlir::MlirOp real = mlir::stablehlo::Real(op);
+    mlir::MlirOp imag = mlir::stablehlo::Imag(op);
 
     mlir::MlirOp real_f64 =
         mlir::stablehlo::ConvertElementType(real, mlir::ElementType::F64);
@@ -1534,88 +1490,527 @@ absl::StatusOr<DeviceBufferRef> UpcastToComplexDouble(
     return mlir::stablehlo::Complex(real_f64, imag_f64);
   };
 
-  return DispatchOp<1>(upcast_c128, tensor,
-                       {.op_name = OpName::kToCopy,
-                        .out_dtype = mlir::ElementType::COMPLEXF64,
-                        .out_dims = target_dims,
-                        .op_param_cache_keys = OpParamCacheKeys::Empty()});
+  return DispatchOpOut<1>(upcast_c128, tensor, out,
+                          {.op_name = OpName::kToCopy,
+                           .out_dtype = mlir::ElementType::COMPLEXF64,
+                           .out_dims = target_dims,
+                           .op_param_cache_keys = OpParamCacheKeys::Empty()});
 }
 
-absl::StatusOr<DeviceBufferRef> UpcastToDouble(const at::Tensor& tensor,
-                                               const Dimensions& target_dims) {
+absl::Status UpcastToDoubleOut(const at::Tensor& tensor,
+                               const Dimensions& target_dims, at::Tensor& out) {
   const auto upcast_f64 = [](mlir::MlirOp op) -> absl::StatusOr<mlir::MlirOp> {
     return mlir::stablehlo::ConvertElementType(op, mlir::ElementType::F64);
   };
 
-  return DispatchOp<1>(upcast_f64, tensor,
-                       {.op_name = OpName::kToCopy,
-                        .out_dtype = mlir::ElementType::F64,
-                        .out_dims = target_dims,
-                        .op_param_cache_keys = OpParamCacheKeys::Empty()});
+  return DispatchOpOut<1>(upcast_f64, tensor, out,
+                          {.op_name = OpName::kToCopy,
+                           .out_dtype = mlir::ElementType::F64,
+                           .out_dims = target_dims,
+                           .op_param_cache_keys = OpParamCacheKeys::Empty()});
 }
 
-absl::StatusOr<DeviceBufferRefArray<3>> UpcastComplexDoubleOutputs(
-    const DeviceBufferRefArray<3>& c64_results, const SvdOutDims& expected_dims,
-    int64_t device_index) {
-  const at::Tensor u_c64 = MakeTensor(c64_results[0], device_index);
-  const at::Tensor s_f32 = MakeTensor(c64_results[1], device_index);
-  const at::Tensor vh_c64 = MakeTensor(c64_results[2], device_index);
+struct SvdF64PreprocessTensors {
+  at::Tensor a_svd;  // UNINITIALIZED_TENSOR_OK
+  std::optional<at::Tensor> q;
+  std::optional<at::Tensor> u_out_null;
+};
 
-  TT_ASSIGN_OR_RETURN(const DeviceBufferRef u_buf,
-                      UpcastToComplexDouble(u_c64, expected_dims.u));
-  TT_ASSIGN_OR_RETURN(const DeviceBufferRef s_buf,
-                      UpcastToDouble(s_f32, expected_dims.s));
-  TT_ASSIGN_OR_RETURN(const DeviceBufferRef vh_buf,
-                      UpcastToComplexDouble(vh_c64, expected_dims.vh));
+struct SvdF64PrepInfo {
+  at::IntArrayRef batch_dims;
+  int64_t m_tall;
+  int64_t n_tall;
+  bool transpose_input;
+};
 
-  return DeviceBufferRefArray<3>{u_buf, s_buf, vh_buf};
+absl::StatusOr<OpParamCacheKeys> MakeStage1CacheKeys(
+    const std::string_view stage, const bool transpose_input) {
+  return TT_MAKE_OP_PARAM_CACHE_KEYS(stage, transpose_input);
 }
 
-absl::StatusOr<DeviceBufferRefArray<3>> Svd(const at::Tensor& self,
-                                            bool full_matrices, bool compute_uv,
-                                            OpParamCacheKeys param_keys) {
-  const SvdOutDims expected_dims =
-      GetSvdOutDims(self, full_matrices, compute_uv);
+// Helper for Stage 1 MLIR builders: transposes wide matrices so m >= n.
+absl::StatusOr<mlir::MlirOp> PrepareTallF64Input(mlir::MlirOp self_op,
+                                                 const bool transpose_input) {
+  if (transpose_input) {
+    return BuildTransposeShlo(self_op);
+  }
+  return self_op;
+}
 
+// F64-only Stage 1 QR (complete): used for rectangular inputs (m_tall > n_tall)
+// when full_matrices and compute_uv are true. Runs complete QR in a cached
+// DispatchOp and returns square core `a_svd`, `q`, and null-space `u_out_null`.
+absl::StatusOr<SvdF64PreprocessTensors> DispatchCompleteQrF64(
+    const at::Tensor& self, const SvdF64PrepInfo& info) {
+  const std::string_view stage = "svd_f64_prep_complete";
+  TT_ASSIGN_OR_RETURN(OpParamCacheKeys prep_keys,
+                      MakeStage1CacheKeys(stage, info.transpose_input));
+  const Dimensions a_svd_dims =
+      ConcatBatchAndDims(info.batch_dims, info.n_tall, info.n_tall);
+  const Dimensions q_dims =
+      ConcatBatchAndDims(info.batch_dims, info.m_tall, info.n_tall);
+  const Dimensions u_null_dims = ConcatBatchAndDims(
+      info.batch_dims, info.m_tall, info.m_tall - info.n_tall);
+  auto prep_builder =
+      [transpose_input = info.transpose_input](
+          mlir::MlirOp self_op) -> absl::StatusOr<MlirOpResults<3>> {
+    TT_ASSIGN_OR_RETURN(mlir::MlirOp a,
+                        PrepareTallF64Input(self_op, transpose_input));
+    TT_ASSIGN_OR_RETURN(const SvdPreprocessResult res,
+                        BuildSvdPreprocess(a, /*full_matrices=*/true));
+    TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=PreprocessSvdF64 enforces
+                   // m_tall > n_tall.
+        res.q_op.has_value() && res.u_out_null.has_value(), error::kInternal)
+        << "complete QR preprocess expected q_op and u_out_null";
+    return MlirOpResults<3>{{res.a_svd, *res.q_op, *res.u_out_null}};
+  };
+  TT_ASSIGN_OR_RETURN(
+      DeviceBufferRefArray<3> bufs,
+      (DispatchOp<1, 3>(
+          std::move(prep_builder), self,
+          {.out_dtypes = {mlir::ElementType::F64, mlir::ElementType::F64,
+                          mlir::ElementType::F64},
+           .out_dims_list = {a_svd_dims, q_dims, u_null_dims},
+           .op_param_cache_keys = std::move(prep_keys),
+           .split_mode = OpSplitMode::kSplitBoth})));
+  const int64_t device_index = self.device().index();
+  return SvdF64PreprocessTensors{
+      .a_svd = MakeTensor(std::move(bufs[0]), device_index),
+      .q = MakeTensor(std::move(bufs[1]), device_index),
+      .u_out_null = MakeTensor(std::move(bufs[2]), device_index),
+  };
+}
+
+// F64-only Stage 1 QR (reduced): used for tall inputs (m > 1.15 * n) when
+// complete QR is not needed. Runs reduced QR in a cached DispatchOp and
+// returns square core `a_svd` (plus `q` when compute_uv is true; `u_out_null`
+// is empty).
+absl::StatusOr<SvdF64PreprocessTensors> DispatchReducedQrF64(
+    const at::Tensor& self, const SvdF64PrepInfo& info,
+    const SvdUvMode uv_mode) {
+  const Dimensions a_svd_dims =
+      ConcatBatchAndDims(info.batch_dims, info.n_tall, info.n_tall);
+  const int64_t device_index = self.device().index();
+  if (uv_mode == SvdUvMode::kComputeUv) {
+    const std::string_view stage = "svd_f64_prep_reduced";
+    TT_ASSIGN_OR_RETURN(OpParamCacheKeys prep_keys,
+                        MakeStage1CacheKeys(stage, info.transpose_input));
+    const Dimensions q_dims =
+        ConcatBatchAndDims(info.batch_dims, info.m_tall, info.n_tall);
+    auto prep_builder =
+        [transpose_input = info.transpose_input](
+            mlir::MlirOp self_op) -> absl::StatusOr<MlirOpResults<2>> {
+      TT_ASSIGN_OR_RETURN(mlir::MlirOp a,
+                          PrepareTallF64Input(self_op, transpose_input));
+      TT_ASSIGN_OR_RETURN(const SvdPreprocessResult res,
+                          BuildSvdPreprocess(a, /*full_matrices=*/false));
+      TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=PreprocessSvdF64 enforces
+                     // m_tall > 1.15 * n_tall.
+          res.q_op.has_value(), error::kInternal)
+          << "reduced QR preprocess expected q_op";
+      return MlirOpResults<2>{{res.a_svd, *res.q_op}};
+    };
+    TT_ASSIGN_OR_RETURN(
+        DeviceBufferRefArray<2> bufs,
+        (DispatchOp<1, 2>(
+            std::move(prep_builder), self,
+            {.out_dtypes = {mlir::ElementType::F64, mlir::ElementType::F64},
+             .out_dims_list = {a_svd_dims, q_dims},
+             .op_param_cache_keys = std::move(prep_keys),
+             .split_mode = OpSplitMode::kSplitBoth})));
+    return SvdF64PreprocessTensors{
+        .a_svd = MakeTensor(std::move(bufs[0]), device_index),
+        .q = MakeTensor(std::move(bufs[1]), device_index),
+        .u_out_null = std::nullopt,
+    };
+  }
+
+  const std::string_view stage = "svd_f64_prep_r_only";
+  TT_ASSIGN_OR_RETURN(OpParamCacheKeys prep_keys,
+                      MakeStage1CacheKeys(stage, info.transpose_input));
+  auto prep_builder =
+      [transpose_input = info.transpose_input](
+          mlir::MlirOp self_op) -> absl::StatusOr<mlir::MlirOp> {
+    TT_ASSIGN_OR_RETURN(mlir::MlirOp a,
+                        PrepareTallF64Input(self_op, transpose_input));
+    TT_ASSIGN_OR_RETURN(const MlirOpResults<2> qr_results, BuildQrShlo(a, "r"));
+    return qr_results[1];
+  };
+  TT_ASSIGN_OR_RETURN(
+      DeviceBufferRef buf,
+      DispatchOp<1>(std::move(prep_builder), self,
+                    {.out_dtype = mlir::ElementType::F64,
+                     .out_dims = a_svd_dims,
+                     .op_param_cache_keys = std::move(prep_keys),
+                     .split_mode = OpSplitMode::kSplitBoth}));
+  return SvdF64PreprocessTensors{
+      .a_svd = MakeTensor(std::move(buf), device_index),
+      .q = std::nullopt,
+      .u_out_null = std::nullopt,
+  };
+}
+
+// F64-only Stage 1 router: transposes wide inputs so m >= n, and dispatches
+// complete QR, reduced QR, transpose, or a no-op depending on shape and SVD
+// mode.
+absl::StatusOr<SvdF64PreprocessTensors> PreprocessSvdF64(
+    const at::Tensor& self, const SvdMatricesMode matrices_mode,
+    const SvdUvMode uv_mode) {
+  const int64_t rank = self.dim();
+  const int64_t m = self.size(rank - 2);
+  const int64_t n = self.size(rank - 1);
+  const bool transpose_input = m < n;
+  const SvdF64PrepInfo info = {
+      .batch_dims = self.sizes().slice(0, rank - 2),
+      .m_tall = transpose_input ? n : m,
+      .n_tall = transpose_input ? m : n,
+      .transpose_input = transpose_input,
+  };
+  const bool need_complete_qr = (matrices_mode == SvdMatricesMode::kFull) &&
+                                (uv_mode == SvdUvMode::kComputeUv) &&
+                                (info.m_tall > info.n_tall);
+
+  if (need_complete_qr) {
+    return DispatchCompleteQrF64(self, info);
+  }
+  if (info.m_tall > kTallMatrixQrThreshold * info.n_tall) {
+    return DispatchReducedQrF64(self, info, uv_mode);
+  }
+  if (!info.transpose_input) {
+    return SvdF64PreprocessTensors{
+        .a_svd = self,
+        .q = std::nullopt,
+        .u_out_null = std::nullopt,
+    };
+  }
+
+  const std::string_view stage = "svd_f64_prep_t";
+  TT_ASSIGN_OR_RETURN(OpParamCacheKeys prep_keys,
+                      MakeStage1CacheKeys(stage, info.transpose_input));
+  const Dimensions a_svd_dims =
+      ConcatBatchAndDims(info.batch_dims, info.m_tall, info.n_tall);
+  auto prep_builder =
+      [transpose_input = info.transpose_input](
+          mlir::MlirOp self_op) -> absl::StatusOr<mlir::MlirOp> {
+    return PrepareTallF64Input(self_op, transpose_input);
+  };
+  TT_ASSIGN_OR_RETURN(
+      DeviceBufferRef buf,
+      DispatchOp<1>(std::move(prep_builder), self,
+                    {.out_dtype = mlir::ElementType::F64,
+                     .out_dims = a_svd_dims,
+                     .op_param_cache_keys = std::move(prep_keys),
+                     .split_mode = OpSplitMode::kSplitBoth}));
+  return SvdF64PreprocessTensors{
+      .a_svd = MakeTensor(std::move(buf), self.device().index()),
+      .q = std::nullopt,
+      .u_out_null = std::nullopt,
+  };
+}
+
+struct SvdF64QdwhTensors {
+  at::Tensor u_polar;  // UNINITIALIZED_TENSOR_OK
+  at::Tensor h;        // UNINITIALIZED_TENSOR_OK
+};
+
+// F64-only Stage 2: dispatches QDWH polar decomposition on core `a_svd`
+// (shared across all outer shapes with the same core dimensions).
+absl::StatusOr<SvdF64QdwhTensors> DispatchQdwhF64(const at::Tensor& a_svd,
+                                                  const Dimensions& h_dims) {
+  const std::string_view qdwh_stage = "svd_f64_qdwh";
+  TT_ASSIGN_OR_RETURN(OpParamCacheKeys qdwh_keys,
+                      TT_MAKE_OP_PARAM_CACHE_KEYS(qdwh_stage));
+  TT_ASSIGN_OR_RETURN(
+      DeviceBufferRefArray<2> qdwh_bufs,
+      (DispatchOp<1, 2>(
+          BuildSvdStage2Qdwh, a_svd,
+          {.out_dtypes = {mlir::ElementType::F64, mlir::ElementType::F64},
+           .out_dims_list = {a_svd.sizes(), h_dims},
+           .op_param_cache_keys = std::move(qdwh_keys),
+           .split_mode = OpSplitMode::kSplitBoth})));
+  const int64_t device_index = a_svd.device().index();
+  return SvdF64QdwhTensors{
+      .u_polar = MakeTensor(std::move(qdwh_bufs[0]), device_index),
+      .h = MakeTensor(std::move(qdwh_bufs[1]), device_index),
+  };
+}
+
+// F64-only Stage 3 (values only): dispatches regularized Eigh + descending sort
+// on core `h`.
+absl::StatusOr<at::Tensor> DispatchEighValsF64(const at::Tensor& h,
+                                               const Dimensions& s_dims) {
+  const std::string_view eigh_stage = "svd_f64_eigh_vals";
+  TT_ASSIGN_OR_RETURN(OpParamCacheKeys eigh_keys,
+                      TT_MAKE_OP_PARAM_CACHE_KEYS(eigh_stage));
+  TT_ASSIGN_OR_RETURN(
+      DeviceBufferRef s_sorted_buf,
+      DispatchOp<1>(BuildSvdStage3EighVals, h,
+                    {.out_dtype = mlir::ElementType::F64,
+                     .out_dims = s_dims,
+                     .op_param_cache_keys = std::move(eigh_keys),
+                     .split_mode = OpSplitMode::kSplitBoth}));
+  return MakeTensor(std::move(s_sorted_buf), h.device().index());
+}
+
+// F64-only Stage 5 (values only): dispatches NaN propagation and empty U/Vh
+// placeholders directly into output tensors.
+absl::Status DispatchFinalizeValsF64Out(const at::Tensor& s_sorted,
+                                        const at::Tensor& self,
+                                        const SvdOutDims& expected_dims,
+                                        at::Tensor& u, at::Tensor& s,
+                                        at::Tensor& vh) {
+  const std::string_view fin_stage = "svd_f64_finalize_vals";
+  TT_ASSIGN_OR_RETURN(OpParamCacheKeys fin_keys,
+                      TT_MAKE_OP_PARAM_CACHE_KEYS(fin_stage));
+  auto fin_vals_builder = [](FixedSizeSpan<mlir::MlirOp, 2> inputs)
+      -> absl::StatusOr<MlirOpResults<3>> {
+    return BuildSvdStage5FinalizeVals(inputs[0], inputs[1]);
+  };
+  return DispatchOpOut<2, 3>(
+      std::move(fin_vals_builder), {s_sorted, self}, {u, s, vh},
+      {.out_dtypes = {mlir::ElementType::F64, mlir::ElementType::F64,
+                      mlir::ElementType::F64},
+       .out_dims_list = {expected_dims.u, expected_dims.s, expected_dims.vh},
+       .op_param_cache_keys = std::move(fin_keys),
+       .split_mode = OpSplitMode::kSplitBoth});
+}
+
+struct SvdF64EighUvTensors {
+  at::Tensor u_svd;     // UNINITIALIZED_TENSOR_OK
+  at::Tensor s_sorted;  // UNINITIALIZED_TENSOR_OK
+  at::Tensor v_sorted;  // UNINITIALIZED_TENSOR_OK
+};
+
+// F64-only Stage 3 (UV): dispatches regularized Eigh, eigenpair sort, and
+// `u_polar @ v_sorted` on the core `(..., k, k)` tensors.
+absl::StatusOr<SvdF64EighUvTensors> DispatchEighUvF64(
+    const at::Tensor& u_polar, const at::Tensor& h, const Dimensions& s_dims,
+    const Dimensions& h_dims) {
+  const std::string_view eigh_stage = "svd_f64_eigh_uv";
+  TT_ASSIGN_OR_RETURN(OpParamCacheKeys eigh_keys,
+                      TT_MAKE_OP_PARAM_CACHE_KEYS(eigh_stage));
+  auto eigh_uv_builder = [](FixedSizeSpan<mlir::MlirOp, 2> inputs)
+      -> absl::StatusOr<MlirOpResults<3>> {
+    return BuildSvdStage3EighUv(inputs[0], inputs[1]);
+  };
+  TT_ASSIGN_OR_RETURN(
+      DeviceBufferRefArray<3> eigh_bufs,
+      (DispatchOp<2, 3>(
+          std::move(eigh_uv_builder), {u_polar, h},
+          {.out_dtypes = {mlir::ElementType::F64, mlir::ElementType::F64,
+                          mlir::ElementType::F64},
+           .out_dims_list = {u_polar.sizes(), s_dims, h_dims},
+           .op_param_cache_keys = std::move(eigh_keys),
+           .split_mode = OpSplitMode::kSplitBoth})));
+  const int64_t device_index = u_polar.device().index();
+  return SvdF64EighUvTensors{
+      .u_svd = MakeTensor(std::move(eigh_bufs[0]), device_index),
+      .s_sorted = MakeTensor(std::move(eigh_bufs[1]), device_index),
+      .v_sorted = MakeTensor(std::move(eigh_bufs[2]), device_index),
+  };
+}
+
+// F64-only Stage 4: dispatches rank-deficiency QR orthogonalization on core
+// `u_svd`.
+absl::StatusOr<at::Tensor> DispatchRankCorrectionF64(
+    const at::Tensor& u_svd, const at::Tensor& s_sorted) {
+  const std::string_view corr_stage = "svd_f64_rank_corr";
+  TT_ASSIGN_OR_RETURN(OpParamCacheKeys corr_keys,
+                      TT_MAKE_OP_PARAM_CACHE_KEYS(corr_stage));
+  auto corr_builder = [](FixedSizeSpan<mlir::MlirOp, 2> inputs)
+      -> absl::StatusOr<mlir::MlirOp> {
+    return BuildSvdStage4RankCorrection(inputs[0], inputs[1]);
+  };
+  TT_ASSIGN_OR_RETURN(
+      DeviceBufferRef u_corr_buf,
+      DispatchOp<2>(std::move(corr_builder), {u_svd, s_sorted},
+                    {.out_dtype = mlir::ElementType::F64,
+                     .out_dims = u_svd.sizes(),
+                     .op_param_cache_keys = std::move(corr_keys),
+                     .split_mode = OpSplitMode::kSplitBoth}));
+  return MakeTensor(std::move(u_corr_buf), u_svd.device().index());
+}
+
+// F64-only Stage 5 (UV): dispatches outer U reconstruction, transpose swap,
+// and NaN propagation directly into output tensors.
+absl::Status DispatchFinalizeUvF64Out(
+    const at::Tensor& u_corrected, const at::Tensor& s_sorted,
+    const at::Tensor& v_sorted, const SvdF64PreprocessTensors& prep,
+    const at::Tensor& self, const bool transpose_input,
+    const SvdOutDims& expected_dims, at::Tensor& u, at::Tensor& s,
+    at::Tensor& vh) {
+  const bool has_q = prep.q.has_value();
+  const bool has_u_null = prep.u_out_null.has_value();
+  std::vector<at::Tensor> finalize_inputs = {u_corrected, s_sorted, v_sorted};
+  if (has_q) {
+    finalize_inputs.push_back(*prep.q);
+  }
+  if (has_u_null) {
+    finalize_inputs.push_back(*prep.u_out_null);
+  }
+  finalize_inputs.push_back(self);
+
+  const std::string_view fin_stage = "svd_f64_finalize_uv";
+  TT_ASSIGN_OR_RETURN(OpParamCacheKeys fin_keys,
+                      TT_MAKE_OP_PARAM_CACHE_KEYS(fin_stage, transpose_input,
+                                                  has_q, has_u_null));
+  auto finalize_builder =
+      [transpose_input, has_q, has_u_null](
+          absl::Span<mlir::MlirOp> inputs,
+          mlir::MlirBuilder&) -> absl::StatusOr<MlirOpResults<3>> {
+    size_t idx = 0;
+    mlir::MlirOp u_corr_op = inputs[idx++];
+    mlir::MlirOp s_op = inputs[idx++];
+    mlir::MlirOp v_op = inputs[idx++];
+    std::optional<mlir::MlirOp> q_op;
+    if (has_q) {
+      q_op = inputs[idx++];
+    }
+    std::optional<mlir::MlirOp> u_null_op;
+    if (has_u_null) {
+      u_null_op = inputs[idx++];
+    }
+    mlir::MlirOp orig_self_op = inputs[idx++];
+    return BuildSvdStage5FinalizeUv(u_corr_op, s_op, v_op, q_op, u_null_op,
+                                    transpose_input, orig_self_op);
+  };
+  return DispatchOpOut<kDynamicSize, 3>(
+      std::move(finalize_builder), finalize_inputs, {u, s, vh},
+      {.out_dtypes = {mlir::ElementType::F64, mlir::ElementType::F64,
+                      mlir::ElementType::F64},
+       .out_dims_list = {expected_dims.u, expected_dims.s, expected_dims.vh},
+       .op_param_cache_keys = std::move(fin_keys),
+       .split_mode = OpSplitMode::kSplitBoth});
+}
+
+// F64-only SVD: decomposes SVD into 5 modular cached DispatchOp stages
+// (1. Preprocess QR -> 2. Core QDWH -> 3. Core Jacobi Eigh + Sort ->
+// 4. Rank-Deficiency QR -> 5. Finalize) so peak HLO module size drops ~2.7x
+// and shapes that QR-reduce to the same (..., k, k) core share compiled
+// executables.
+absl::Status SvdF64Out(const at::Tensor& self,
+                       const SvdMatricesMode matrices_mode,
+                       const SvdUvMode uv_mode, const SvdOutDims& expected_dims,
+                       at::Tensor& u, at::Tensor& s, at::Tensor& vh) {
+  const int64_t rank = self.dim();
+  const int64_t m = self.size(rank - 2);
+  const int64_t n = self.size(rank - 1);
+  const int64_t k = std::min(m, n);
+  const bool transpose_input = m < n;
+  const Dimensions h_dims =
+      ConcatBatchAndDims(self.sizes().slice(0, rank - 2), k, k);
+
+  // Stage 1: Preprocess (transpose and optional QR).
+  TT_ASSIGN_OR_RETURN(const SvdF64PreprocessTensors prep,
+                      PreprocessSvdF64(self, matrices_mode, uv_mode));
+
+  // Stage 2: Core QDWH polar decomposition.
+  TT_ASSIGN_OR_RETURN(const SvdF64QdwhTensors qdwh,
+                      DispatchQdwhF64(prep.a_svd, h_dims));
+
+  if (uv_mode == SvdUvMode::kValuesOnly) {
+    // Stage 3 (values only): Regularized Eigh + descending sort.
+    TT_ASSIGN_OR_RETURN(const at::Tensor s_sorted,
+                        DispatchEighValsF64(qdwh.h, expected_dims.s));
+    // Stage 4 (rank-deficiency QR) is skipped when U/Vh are not computed.
+    // Stage 5 (values only): NaN propagation + empty U/Vh placeholders.
+    return DispatchFinalizeValsF64Out(s_sorted, self, expected_dims, u, s, vh);
+  }
+
+  // Stage 3 (UV): Regularized Eigh + eigenpair sort + U_polar @ V_sorted.
+  TT_ASSIGN_OR_RETURN(
+      const SvdF64EighUvTensors eigh,
+      DispatchEighUvF64(qdwh.u_polar, qdwh.h, expected_dims.s, h_dims));
+
+  // Stage 4: Rank-deficiency QR orthogonalization on core U_svd.
+  TT_ASSIGN_OR_RETURN(const at::Tensor u_corrected,
+                      DispatchRankCorrectionF64(eigh.u_svd, eigh.s_sorted));
+
+  // Stage 5: Reconstruct outer U, swap U/Vh if transposed, and propagate NaN.
+  return DispatchFinalizeUvF64Out(u_corrected, eigh.s_sorted, eigh.v_sorted,
+                                  prep, self, transpose_input, expected_dims, u,
+                                  s, vh);
+}
+
+absl::Status DispatchSvdSingleModuleOut(
+    const at::Tensor& self, const SvdMatricesMode matrices_mode,
+    const SvdUvMode uv_mode, const SvdOutDims& expected_dims,
+    OpParamCacheKeys param_keys, at::Tensor& u, at::Tensor& s, at::Tensor& vh) {
+  TT_ASSIGN_OR_RETURN(const mlir::ElementType out_dtype,
+                      ConvertTo<mlir::ElementType>(self.scalar_type()));
+  const bool full_matrices = matrices_mode == SvdMatricesMode::kFull;
+  const bool compute_uv = uv_mode == SvdUvMode::kComputeUv;
+  const auto op_builder =
+      [full_matrices,
+       compute_uv](mlir::MlirOp self_op) -> absl::StatusOr<MlirOpResults<3>> {
+    return BuildSvdShlo(self_op, full_matrices, compute_uv);
+  };
+
+  return DispatchOpOut<1, 3>(
+      std::move(op_builder), self, {u, s, vh},
+      {.out_dtypes = {out_dtype, RealComponentOf(out_dtype), out_dtype},
+       .out_dims_list = {expected_dims.u, expected_dims.s, expected_dims.vh},
+       .op_param_cache_keys = std::move(param_keys)});
+}
+
+absl::Status SvdOut(const at::Tensor& self, const SvdMatricesMode matrices_mode,
+                    const SvdUvMode uv_mode, const SvdOutDims& expected_dims,
+                    OpParamCacheKeys param_keys, at::Tensor& u, at::Tensor& s,
+                    at::Tensor& vh) {
   // Due to lack of native complex128 support, compute SVD in complex64 and
   // upcast outputs back to preserve user dtype.
   if (self.scalar_type() == at::ScalarType::ComplexDouble) {
     TT_ASSIGN_OR_RETURN(const at::Tensor self_c64,
                         DowncastFromComplexDouble(self));
     TT_ASSIGN_OR_RETURN(
-        const DeviceBufferRefArray<3> c64_results,
-        Svd(self_c64, full_matrices, compute_uv, std::move(param_keys)));
-    return UpcastComplexDoubleOutputs(c64_results, expected_dims,
-                                      self.device().index());
+        at::Tensor u_c64,
+        MakeEmptyTensor(expected_dims.u, at::kComplexFloat, self.device()));
+    TT_ASSIGN_OR_RETURN(
+        at::Tensor s_f32,
+        MakeEmptyTensor(expected_dims.s, at::kFloat, self.device()));
+    TT_ASSIGN_OR_RETURN(
+        at::Tensor vh_c64,
+        MakeEmptyTensor(expected_dims.vh, at::kComplexFloat, self.device()));
+    TT_RETURN_IF_ERROR(DispatchSvdSingleModuleOut(
+        self_c64, matrices_mode, uv_mode, expected_dims, std::move(param_keys),
+        u_c64, s_f32, vh_c64));
+    if (uv_mode == SvdUvMode::kValuesOnly) {
+      TT_RETURN_IF_ERROR(ResizeTensorIfShapeDiffers(u, expected_dims.u));
+      TT_RETURN_IF_ERROR(UpcastToDoubleOut(s_f32, expected_dims.s, s));
+      return ResizeTensorIfShapeDiffers(vh, expected_dims.vh);
+    }
+    TT_RETURN_IF_ERROR(UpcastToComplexDoubleOut(u_c64, expected_dims.u, u));
+    TT_RETURN_IF_ERROR(UpcastToDoubleOut(s_f32, expected_dims.s, s));
+    return UpcastToComplexDoubleOut(vh_c64, expected_dims.vh, vh);
   }
 
-  const bool input_is_integer = IsInteger(self);
-  const auto op_builder =
-      [full_matrices, compute_uv, input_is_integer](
-          mlir::MlirOp self_op) -> absl::StatusOr<MlirOpResults<3>> {
-    const mlir::MlirOp cast_self_op = MaybeCastInput(self_op, input_is_integer);
-    return BuildSvdShlo(cast_self_op, full_matrices, compute_uv);
-  };
+  // For F64 only, split SVD into smaller cached executables. Without splitting,
+  // F64 compiles all stages into one large HLO module, making compile time the
+  // bottleneck. Splitting cuts peak HLO by ~2.7x and reuses cached core
+  // executables across shapes, while the extra launch overhead is negligible
+  // compared to software-emulated F64 compute.
+  if (self.scalar_type() == at::ScalarType::Double) {
+    return SvdF64Out(self, matrices_mode, uv_mode, expected_dims, u, s, vh);
+  }
 
-  TT_ASSIGN_OR_RETURN(const mlir::ElementType out_dtype, GetOutDtype(self));
-
-  return DispatchOp<1, 3>(
-      std::move(op_builder), {self},
-      {.out_dtypes = {out_dtype, RealComponentOf(out_dtype), out_dtype},
-       .out_dims_list = {expected_dims.u, expected_dims.s, expected_dims.vh},
-       .op_param_cache_keys = std::move(param_keys)});
+  // Faster dtypes (F32, COMPLEXF32) compile quickly in one module, so keep them
+  // in a single executable to avoid extra launch overhead.
+  return DispatchSvdSingleModuleOut(self, matrices_mode, uv_mode, expected_dims,
+                                    std::move(param_keys), u, s, vh);
 }
 
-absl::Status HandleEmptyInputSvd(const at::Tensor& self, bool full_matrices,
-                                 bool compute_uv, at::Tensor& u, at::Tensor& s,
-                                 at::Tensor& vh) {
-  if (!compute_uv || !full_matrices) {
-    return absl::OkStatus();
-  }
+absl::Status HandleEmptyInputSvd(const int64_t m, const int64_t n,
+                                 Dimensions batch,
+                                 const SvdMatricesMode matrices_mode,
+                                 const SvdUvMode uv_mode,
+                                 const SvdOutDims& expected_dims, at::Tensor& u,
+                                 at::Tensor& s, at::Tensor& vh) {
+  TT_RETURN_IF_ERROR(ResizeTensorIfShapeDiffers(u, expected_dims.u));
+  TT_RETURN_IF_ERROR(ResizeTensorIfShapeDiffers(s, expected_dims.s));
+  TT_RETURN_IF_ERROR(ResizeTensorIfShapeDiffers(vh, expected_dims.vh));
 
-  const int64_t m = self.size(-2);
-  const int64_t n = self.size(-1);
-  if ((m == 0) == (n == 0)) {
+  if (uv_mode == SvdUvMode::kValuesOnly ||
+      matrices_mode == SvdMatricesMode::kReduced || (m == 0) == (n == 0)) {
     return absl::OkStatus();
   }
 
@@ -1623,7 +2018,6 @@ absl::Status HandleEmptyInputSvd(const at::Tensor& self, bool full_matrices,
   const int64_t dim = (m == 0) ? n : m;
   TT_ASSIGN_OR_RETURN(const mlir::ElementType dtype,
                       ConvertTo<mlir::ElementType>(target.scalar_type()));
-  Dimensions batch = CopyIntVector(self.sizes().slice(0, self.dim() - 2));
   return ApplyNullaryOpOut(
       target,
       [dtype, dim, batch = std::move(batch)](mlir::MlirBuilder& builder) {
@@ -1632,68 +2026,137 @@ absl::Status HandleEmptyInputSvd(const at::Tensor& self, bool full_matrices,
       target.scalar_type(), target.sizes(), OpParamCacheKeys::Empty());
 }
 
+absl::Status ValidateSvdInputAndDriver(
+    const at::Tensor& self, const std::optional<std::string_view> driver) {
+  TT_RET_CHECK(self.dim() >= 2, error::kInvalidArgument)
+      << "expected input to have at least 2 dimensions, got " << self.dim();
+  TT_RET_CHECK(IsFloatingPoint(self) || IsComplex(self),
+               error::kPythonNotImplementedError)
+      << "expected input tensor to have floating point or complex dtype, got "
+      << ToString(self.scalar_type());
+  if (driver.has_value()) {
+    const bool is_known_driver =
+        *driver == "gesvd" || *driver == "gesvdj" || *driver == "gesvda";
+    TT_RET_CHECK(is_known_driver, error::kInvalidArgument)
+        << "expected driver to be one of 'gesvd', 'gesvdj', or 'gesvda', got '"
+        << *driver << "'";
+    TT_RET_CHECK(*driver == "gesvd", error::kPythonNotImplementedError)
+        << "expected default driver ('gesvd'), got '" << *driver << "'";
+  }
+  return absl::OkStatus();
+}
+
+absl::Status ValidateSvdOutInputs(const at::Tensor& self,
+                                  const std::optional<std::string_view> driver,
+                                  const at::Tensor& u, const at::Tensor& s,
+                                  const at::Tensor& vh) {
+  TT_RET_CHECK(IsPrivateUse1Device(self) && u.device() == self.device() &&
+                   s.device() == self.device() && vh.device() == self.device(),
+               error::kInvalidArgument)
+      << "expected input and output tensors to be on the same "
+      << GetPrivateUse1DeviceDebugName() << " device, got " << self.device()
+      << ", " << u.device() << ", " << s.device() << ", and " << vh.device();
+  TT_RETURN_IF_ERROR(ValidateSvdInputAndDriver(self, driver));
+
+  const at::ScalarType expected_u_vh_dtype = self.scalar_type();
+  const at::ScalarType expected_s_dtype =
+      c10::toRealValueType(expected_u_vh_dtype);
+  TT_RETURN_IF_ERROR(
+      ValidateOutDtype(u, expected_u_vh_dtype, /*allow_out_dtype_cast=*/false));
+  TT_RETURN_IF_ERROR(
+      ValidateOutDtype(s, expected_s_dtype, /*allow_out_dtype_cast=*/false));
+  return ValidateOutDtype(vh, expected_u_vh_dtype,
+                          /*allow_out_dtype_cast=*/false);
+}
+
+absl::Status ValidateSvdComputeDtype(const at::Tensor& self) {
+  const at::ScalarType dtype = self.scalar_type();
+  TT_RET_CHECK(IsFloatOrDouble(self) || dtype == at::kComplexFloat ||
+                   dtype == at::kComplexDouble,
+               error::kPythonNotImplementedError)
+      << "expected input dtype to be float32, float64, complex64, or "
+         "complex128, got "
+      << ToString(dtype);
+  return absl::OkStatus();
+}
+
+absl::Status RunSvdOut(const at::Tensor& self,
+                       const SvdMatricesMode matrices_mode,
+                       const SvdUvMode uv_mode, const SvdOutDims& expected_dims,
+                       OpParamCacheKeys param_keys, at::Tensor& u,
+                       at::Tensor& s, at::Tensor& vh) {
+  if (self.numel() == 0) {
+    // Capture input dimensions before resizing outputs in case any output
+    // aliases `self`.
+    const int64_t m = self.size(-2);
+    const int64_t n = self.size(-1);
+    Dimensions batch = CopyIntVector(self.sizes().slice(0, self.dim() - 2));
+    return HandleEmptyInputSvd(m, n, std::move(batch), matrices_mode, uv_mode,
+                               expected_dims, u, s, vh);
+  }
+  TT_RETURN_IF_ERROR(ValidateSvdComputeDtype(self));
+  return SvdOut(self, matrices_mode, uv_mode, expected_dims,
+                std::move(param_keys), u, s, vh);
+}
+
 }  // namespace
 
+std::tuple<at::Tensor, at::Tensor, at::Tensor> AtenLinalgSvd(
+    const at::Tensor& self, const bool full_matrices, const bool compute_uv,
+    const std::optional<std::string_view> driver) {
+  TT_KERNEL(
+      OpName::kLinalgSvd, param_keys,
+      (self, full_matrices, compute_uv,
+       IgnoreInCacheKey(driver, "Doesn't affect SHLO")),
+      {
+        TT_THROW_IF_ERROR(ValidateSvdInputAndDriver(self, driver));
+
+        const SvdMatricesMode matrices_mode =
+            full_matrices ? SvdMatricesMode::kFull : SvdMatricesMode::kReduced;
+        const SvdUvMode uv_mode =
+            compute_uv ? SvdUvMode::kComputeUv : SvdUvMode::kValuesOnly;
+        const SvdOutDims expected_dims =
+            GetSvdOutDims(self, matrices_mode, uv_mode);
+        if (self.numel() != 0) {
+          TT_THROW_IF_ERROR(ValidateSvdComputeDtype(self));
+        }
+
+        TT_ASSIGN_OR_THROW(at::Tensor u,
+                           MakeEmptyTensor(expected_dims.u, self.scalar_type(),
+                                           self.device()));
+        TT_ASSIGN_OR_THROW(
+            at::Tensor s,
+            MakeEmptyTensor(expected_dims.s,
+                            c10::toRealValueType(self.scalar_type()),
+                            self.device()));
+        TT_ASSIGN_OR_THROW(at::Tensor vh,
+                           MakeEmptyTensor(expected_dims.vh, self.scalar_type(),
+                                           self.device()));
+        TT_THROW_IF_ERROR(RunSvdOut(self, matrices_mode, uv_mode, expected_dims,
+                                    std::move(param_keys), u, s, vh));
+        return {std::move(u), std::move(s), std::move(vh)};
+      });
+}
+
 std::tuple<at::Tensor&, at::Tensor&, at::Tensor&> AtenLinalgSvdU(
-    const at::Tensor& self, bool full_matrices, bool compute_uv,
-    std::optional<std::string_view> driver, at::Tensor& u, at::Tensor& s,
+    const at::Tensor& self, const bool full_matrices, const bool compute_uv,
+    const std::optional<std::string_view> driver, at::Tensor& u, at::Tensor& s,
     at::Tensor& vh) {
   TT_KERNEL(
       OpName::kLinalgSvdU, param_keys,
-      (self, full_matrices, compute_uv, driver, u, s, vh), {
-        TT_CHECK_THROW(  // ERROR_COV_INFEASIBLE=PyTorch catches this error
-                         // first; this check is here as a safeguard.
-            self.dim() >= 2, error::kInvalidArgument)
-            << "expected input to have at least 2 dimensions, got "
-            << self.dim();
+      (self, full_matrices, compute_uv,
+       IgnoreInCacheKey(driver, "Doesn't affect SHLO"), u, s, vh),
+      {
+        TT_THROW_IF_ERROR(ValidateSvdOutInputs(self, driver, u, s, vh));
 
-        if (driver.has_value() && !driver->empty() && *driver != "gesvd") {
-          TT_CHECK_THROW(false, error::kPythonNotImplementedError)
-              << "expected default driver ('gesvd'), got '" << *driver << "'";
-        }
-
-        TT_ASSIGN_OR_THROW(const mlir::ElementType out_dtype,
-                           GetOutDtype(self));
-        const at::ScalarType expected_u_vh_dtype =
-            ConvertTo<at::ScalarType>(out_dtype);
-        const at::ScalarType expected_s_dtype =
-            c10::toRealValueType(expected_u_vh_dtype);
-
-        TT_CHECK_THROW(u.scalar_type() == expected_u_vh_dtype,
-                       error::kInvalidArgument)
-            << "expected out tensor to have dtype "
-            << ToString(expected_u_vh_dtype) << ", got "
-            << ToString(u.scalar_type());
-        TT_CHECK_THROW(s.scalar_type() == expected_s_dtype,
-                       error::kInvalidArgument)
-            << "expected out tensor to have dtype "
-            << ToString(expected_s_dtype) << ", got "
-            << ToString(s.scalar_type());
-        TT_CHECK_THROW(vh.scalar_type() == expected_u_vh_dtype,
-                       error::kInvalidArgument)
-            << "expected out tensor to have dtype "
-            << ToString(expected_u_vh_dtype) << ", got "
-            << ToString(vh.scalar_type());
-
+        const SvdMatricesMode matrices_mode =
+            full_matrices ? SvdMatricesMode::kFull : SvdMatricesMode::kReduced;
+        const SvdUvMode uv_mode =
+            compute_uv ? SvdUvMode::kComputeUv : SvdUvMode::kValuesOnly;
         const SvdOutDims expected_dims =
-            GetSvdOutDims(self, full_matrices, compute_uv);
-        TT_THROW_IF_ERROR(ResizeTensor(u, expected_dims.u));
-        TT_THROW_IF_ERROR(ResizeTensor(s, expected_dims.s));
-        TT_THROW_IF_ERROR(ResizeTensor(vh, expected_dims.vh));
-
-        if (self.numel() == 0) {
-          TT_THROW_IF_ERROR(
-              HandleEmptyInputSvd(self, full_matrices, compute_uv, u, s, vh));
-          return {u, s, vh};
-        }
-
-        TT_ASSIGN_OR_THROW(
-            const DeviceBufferRefArray<3> result_buffers,
-            Svd(self, full_matrices, compute_uv, std::move(param_keys)));
-        TT_THROW_IF_ERROR(AssignBufferToAtTensor(result_buffers[0], u));
-        TT_THROW_IF_ERROR(AssignBufferToAtTensor(result_buffers[1], s));
-        TT_THROW_IF_ERROR(AssignBufferToAtTensor(result_buffers[2], vh));
-
+            GetSvdOutDims(self, matrices_mode, uv_mode);
+        TT_THROW_IF_ERROR(RunSvdOut(self, matrices_mode, uv_mode, expected_dims,
+                                    std::move(param_keys), u, s, vh));
         return {u, s, vh};
       });
 }

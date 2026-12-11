@@ -49,7 +49,7 @@ import pathlib
 import sys
 import tempfile
 import types
-from typing import Any, overload
+from typing import Any
 import uuid
 
 from absl import flags
@@ -301,10 +301,10 @@ _VISION_MODEL_TYPES = (
     "owlv2",
     "pixio",
     "poolformer",
-    "pp_doclayout_v3",
+    "pp_doclayout",
     "pp_formulanet",
-    "pp_ocrv5_mobile_rec",
-    "pp_ocrv6_small_rec",
+    "pp_lcnet",
+    "pp_ocr",
     "pvt",
     "pvt_v2",
     "qianfan_ocr",
@@ -320,6 +320,7 @@ _VISION_MODEL_TYPES = (
     "sapiens2",
     "segformer",
     "slanet",
+    "slanext",
     "superglue",
     "superpoint",
     "swiftformer",
@@ -333,6 +334,7 @@ _VISION_MODEL_TYPES = (
     "timm_wrapper",
     "trocr",
     "upernet",
+    "uvdoc",
     "videomae",
     "videoprism",
     "vision",
@@ -726,179 +728,14 @@ _PROVIDER_ALIASES: dict[str, str] = {
 }
 
 
-class _ConfigWrapper:
-  """Wrapper around HF config objects for attribute and dict access."""
-
-  def __init__(self, data: Any):
-    if isinstance(data, _ConfigWrapper):
-      object.__setattr__(self, "_data", data._data)
-    else:
-      object.__setattr__(self, "_data", data)
-
-  def unwrap(self) -> Any:
-    """Returns the underlying wrapped config object or dictionary."""
-    return self._data
-
-  def __copy__(self) -> "_ConfigWrapper":
-    return _ConfigWrapper(copy.copy(self._data))
-
-  def __deepcopy__(self, memo: dict[int, Any]) -> "_ConfigWrapper":
-    return _ConfigWrapper(copy.deepcopy(self._data, memo))
-
-  def __getstate__(self) -> dict[str, Any]:
-    return {"_data": self._data}
-
-  def __setstate__(self, state: Mapping[str, Any]) -> None:
-    object.__setattr__(self, "_data", state["_data"])
-
-  def __getattr__(self, name: str) -> Any:
-    if name == "_data" or "_data" not in self.__dict__:
-      raise AttributeError(
-          f"'{type(self).__name__}' object has no attribute '{name}'"
-      )
-    data = self._data
-    if data is None:
-      raise AttributeError(
-          f"'{type(self).__name__}' object has no attribute '{name}'"
-      )
-    if getattr(data, "allow_global_per_layer_attribute_access", None) is False:
-      try:
-        data.allow_global_per_layer_attribute_access = True
-      except (AttributeError, TypeError):
-        pass
-    if isinstance(data, (dict, Mapping)):
-      if name in data:
-        return _wrap_config(data[name])
-      raise AttributeError(
-          f"'{type(self).__name__}' object has no attribute '{name}'"
-      )
-    if hasattr(data, "_mock_name") and name not in getattr(
-        data, "__dict__", {}
-    ):
-      raise AttributeError(
-          f"'{type(self).__name__}' mock has no attribute '{name}'"
-      )
-    val = getattr(data, name)
-    return _wrap_config(val)
-
-  def __setattr__(self, name: str, value: Any) -> None:
-    if name == "_data":
-      object.__setattr__(self, name, value)
-      return
-    if isinstance(self._data, MutableMapping):
-      self._data[name] = value
-    elif hasattr(self._data, "__dict__"):
-      self._data.__dict__[name] = value
-    else:
-      setattr(self._data, name, value)
-
-  def get(self, key: str, default: Any = None) -> Any:
-    data = self._data
-    if getattr(data, "allow_global_per_layer_attribute_access", None) is False:
-      try:
-        data.allow_global_per_layer_attribute_access = True
-      except (AttributeError, TypeError):
-        pass
-    if isinstance(data, (dict, Mapping)):
-      val = data.get(key, default)
-    elif hasattr(data, "_mock_name") and key not in getattr(
-        data, "__dict__", {}
-    ):
-      val = default
-    else:
-      try:
-        val = getattr(data, key, default)
-      except (AttributeError, TypeError):
-        val = default
-    if val is default:
-      return default
-    if (
-        val is not None
-        and default is not None
-        and not isinstance(val, type(default))
-    ):
-      try:
-        val = type(default)(val)
-      except (ValueError, TypeError):
-        pass
-    return _wrap_config(val)
-
-  def __getitem__(self, key: Any) -> Any:
-    data = self._data
-    if isinstance(data, (dict, Mapping)) or hasattr(data, "__getitem__"):
-      return _wrap_config(data[key])
-    if isinstance(key, str):
-      try:
-        return getattr(self, key)
-      except AttributeError as exc:
-        raise KeyError(key) from exc
-    raise KeyError(key)
-
-  def __contains__(self, key: str) -> bool:
-    if isinstance(self._data, (dict, Mapping)):
-      return key in self._data
-    if hasattr(self._data, "_mock_name") and key not in getattr(
-        self._data, "__dict__", {}
-    ):
-      return False
-    return hasattr(self._data, key)
-
-  def __bool__(self) -> bool:
-    return bool(self._data)
-
-  def __len__(self) -> int:
-    if isinstance(self._data, (dict, Mapping)) or hasattr(
-        self._data, "__len__"
-    ):
-      return len(self._data)
-    return len(dir(self._data))
-
-  def __iter__(self):
-    if isinstance(self._data, (dict, Mapping)) or hasattr(
-        self._data, "__iter__"
-    ):
-      return iter(self._data)
-    return iter(dir(self._data))
-
-  def __call__(self, *args: Any, **kwargs: Any) -> Any:
-    if callable(self._data):
-      return _wrap_config(self._data(*args, **kwargs))
-    raise TypeError(f"'{type(self).__name__}' object is not callable")
-
-  def __str__(self) -> str:
-    return str(self._data)
-
-  def __repr__(self) -> str:
-    return f"{type(self).__name__}({self._data!r})"
-
-
-def _wrap_config(config: Any) -> Any:
-  """Wraps a config in _ConfigWrapper if not already wrapped."""
-  if config is None or isinstance(config, _ConfigWrapper):
-    return config
-  if isinstance(
-      config,
-      (
-          int,
-          float,
-          str,
-          bool,
-          bytes,
-          list,
-          tuple,
-          set,
-          frozenset,
-          type,
-          types.FunctionType,
-          types.BuiltinFunctionType,
-          types.MethodType,
-          torch.dtype,
-          torch.device,
-          torch.Tensor,
-      ),
-  ):
-    return config
-  return _ConfigWrapper(config)
+# Config helpers shared with `transformers_inputs`, re-exported under the
+# legacy `_`-prefixed names for existing callers (e.g. hf_coverage_utils).
+_ConfigWrapper = transformers_inputs.ConfigWrapper
+_wrap_config = transformers_inputs.wrap_config
+_safe_int = transformers_inputs.safe_int
+_parse_image_size = transformers_inputs.parse_image_size
+_get_num_channels = transformers_inputs.get_num_channels
+_extract_target_dtype = transformers_inputs.extract_target_dtype
 
 
 def is_supported_transformers_model_type(
@@ -1187,21 +1024,25 @@ class TorchvisionProvider(BaseProvider):
           f"load_weights cannot be set to True for {name} when no cache"
           " directory is available."
       )
+    lower_name = name.lower()
     if any(
-        k in name.lower() for k in ("mvit", "r3d", "mc3", "r2plus1d", "s3d")
+        k in lower_name
+        for k in ("mvit", "r3d", "mc3", "r2plus1d", "s3d", "swin3d")
     ):
       default_shape = (1, 3, 16, 224, 224)
     else:
       default_shape = (1, 3, 224, 224)
+    is_optical_flow = lower_name.startswith("raft")
 
     def _torchvision_input_factory(shape=None, device="cpu"):
       g = torch.Generator(device="cpu").manual_seed(42)
+      input_shape = shape if shape is not None else default_shape
+      if is_optical_flow:
+        img1 = torch.randn(input_shape, generator=g).to(device)
+        img2 = torch.randn(input_shape, generator=g).to(device)
+        return ((img1, img2), {})
       return (
-          (
-              torch.randn(
-                  shape if shape is not None else default_shape, generator=g
-              ).to(device),
-          ),
+          (torch.randn(input_shape, generator=g).to(device),),
           {},
       )
 
@@ -1251,7 +1092,8 @@ class TimmProvider(BaseProvider):
   def list_modules(self) -> Sequence[str]:
     """Lists the names of all models available from this provider.
 
-    Structured as {base_path}/timm/{model_name}/weights.pth
+    Supports both flat `{base_path}/timm/{model_name}` directories and
+    two-level `{base_path}/timm/{org}/{repo}` Hugging Face TIMM directories.
 
     Returns:
       A list of model name strings.
@@ -1259,7 +1101,81 @@ class TimmProvider(BaseProvider):
     if not self.has_cache_dir:
       return []
     assert self._base_path is not None
-    return [path.name for path in self._base_path.iterdir() if path.is_dir()]
+    modules: list[str] = []
+    for path in self._base_path.iterdir():
+      if not path.is_dir() or path.name.startswith("."):
+        continue
+      entries = [e for e in path.iterdir() if not e.name.startswith(".")]
+      subdirs = [e for e in entries if e.is_dir()]
+      if subdirs and not any(e.is_file() for e in entries):
+        modules.extend(f"{path.name}/{sub.name}" for sub in subdirs)
+      elif entries or timm.models.is_model(path.name):
+        modules.append(path.name)
+    return modules
+
+  def _load_offline_hub_config(
+      self, model_dir: epath.Path
+  ) -> tuple[str, Any, dict[str, Any]] | None:
+    """Parses a cached Hugging Face TIMM config.json without network access.
+
+    Args:
+      model_dir: Cached model directory containing `config.json`.
+
+    Returns:
+      A `(arch, config, model_args)` tuple, or `None` if `config.json` is
+      missing or unreadable, contains invalid JSON, or does not specify a
+      recognized TIMM architecture.
+    """
+    config_file = model_dir / "config.json"
+    if not config_file.exists():
+      return None
+    try:
+      raw_cfg = json.loads(config_file.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+      logging.warning(
+          "Failed to parse TIMM config.json at %s.", config_file, exc_info=True
+      )
+      return None
+    if not isinstance(raw_cfg, dict):
+      return None
+
+    arch = raw_cfg.get("architecture") or raw_cfg.get("timm_id")
+    if not isinstance(arch, str) or not timm.models.is_model(arch):
+      return None
+    if "." in arch and arch not in timm.models.get_arch_pretrained_cfgs(arch):
+      arch = arch.split(".", 1)[0]
+
+    raw_model_args = raw_cfg.get("model_args")
+    model_args = (
+        dict(raw_model_args) if isinstance(raw_model_args, dict) else {}
+    )
+    for key in ("num_classes", "global_pool"):
+      if raw_cfg.get(key) is not None:
+        model_args.setdefault(key, raw_cfg[key])
+
+    overlay = dict(
+        raw_cfg["pretrained_cfg"]
+        if isinstance(raw_cfg.get("pretrained_cfg"), dict)
+        else raw_cfg
+    )
+    if "input_size" not in overlay and isinstance(
+        raw_cfg.get("image_size"), int
+    ):
+      size = raw_cfg["image_size"]
+      overlay["input_size"] = (3, size, size)
+    if "num_classes" in model_args:
+      overlay["num_classes"] = model_args["num_classes"]
+
+    valid_fields = {
+        f.name for f in dataclasses.fields(timm.models.PretrainedCfg)
+    }
+    config = timm.models.resolve_pretrained_cfg(
+        arch,
+        pretrained_cfg_overlay={
+            k: v for k, v in overlay.items() if k in valid_fields
+        },
+    )
+    return arch, config, model_args
 
   def get_module_spec(
       self,
@@ -1291,42 +1207,60 @@ class TimmProvider(BaseProvider):
           " directory is available."
       )
 
-    timm_name = (
-        f"hf-hub:{name}"
-        if ("/" in name and not name.startswith(("hf-hub:", "local-dir:")))
-        else name
-    )
-
-    if timm.models.is_model(timm_name) and (
-        "." not in timm_name
-        or timm_name in timm.models.get_arch_pretrained_cfgs(timm_name)
-    ):
-      config = timm.models.get_pretrained_cfg(timm_name)
-    else:
-      config = None
-      logging.warning(
-          "Couldn't find config for %s.",
-          timm_name,
+    create_kwargs: dict[str, Any] = {}
+    config = None
+    model_dir = self._base_path / name if self._base_path else None
+    if "/" in name and not name.startswith(("hf-hub:", "local-dir:")):
+      offline = (
+          self._load_offline_hub_config(model_dir)
+          if model_dir is not None
+          else None
       )
+      if offline is not None:
+        timm_name, config, create_kwargs = offline
+      else:
+        timm_name = f"hf-hub:{name}"
+    else:
+      timm_name = name
+
+    if config is None:
+      if timm.models.is_model(timm_name) and (
+          "." not in timm_name
+          or timm_name in timm.models.get_arch_pretrained_cfgs(timm_name)
+      ):
+        config = timm.models.get_pretrained_cfg(timm_name)
+      else:
+        logging.warning(
+            "Couldn't find config for %s.",
+            timm_name,
+        )
 
     if config and modify_config_hook is not None:
       config = modify_config_hook(config)
 
     def _create_module():
-      if load_weights and self._base_path:
-        local_checkpoint = self._base_path / name / f"{name}.pth"
-        safetensors_checkpoint = self._base_path / name / "model.safetensors"
-        bin_checkpoint = self._base_path / name / "pytorch_model.bin"
+      model_kwargs = dict(create_kwargs)
+      if config is not None and not timm_name.startswith(
+          ("hf-hub:", "local-dir:")
+      ):
+        model_kwargs["pretrained_cfg"] = config
 
-        if local_checkpoint.exists():
-          with local_checkpoint.open("rb") as f:
-            state_dict = torch.load(f, map_location="cpu")
-        elif safetensors_checkpoint.exists():
+      if load_weights and self._base_path:
+        ckpt_dir = self._base_path / name
+        ckpt_stem = name.split("/")[-1]
+        local_checkpoint = ckpt_dir / f"{ckpt_stem}.pth"
+        safetensors_checkpoint = ckpt_dir / "model.safetensors"
+        bin_checkpoint = ckpt_dir / "pytorch_model.bin"
+
+        if safetensors_checkpoint.exists():
           with safetensors_checkpoint.open("rb") as f:
             state_dict = safetensors_torch.load(f.read())
+        elif local_checkpoint.exists():
+          with local_checkpoint.open("rb") as f:
+            state_dict = torch.load(f, map_location="cpu", weights_only=True)
         elif bin_checkpoint.exists():
           with bin_checkpoint.open("rb") as f:
-            state_dict = torch.load(f, map_location="cpu")
+            state_dict = torch.load(f, map_location="cpu", weights_only=True)
         else:
           raise ValueError(
               f"Cannot load weights for {name} because checkpoint is missing"
@@ -1334,11 +1268,11 @@ class TimmProvider(BaseProvider):
               f" {bin_checkpoint}."
           )
 
-        model = timm.create_model(timm_name, pretrained=False)
+        model = timm.create_model(timm_name, pretrained=False, **model_kwargs)
         model.load_state_dict(state_dict)
         return model
 
-      return timm.create_model(timm_name, pretrained=False)
+      return timm.create_model(timm_name, pretrained=False, **model_kwargs)
 
     def _input_factory(shape=None, device="cpu"):
       g = torch.Generator(device="cpu").manual_seed(42)
@@ -1362,37 +1296,6 @@ class TimmProvider(BaseProvider):
         config,
         modality=Modality.VISION,
     )
-
-
-@overload
-def _safe_int(
-    val: Any, default: None = None, min_val: int | None = None
-) -> int | None:
-  ...
-
-
-@overload
-def _safe_int(val: Any, default: int = 0, min_val: int | None = None) -> int:
-  ...
-
-
-def _safe_int(
-    val: Any, default: int | None = 0, min_val: int | None = None
-) -> int | None:
-  """Safely converts a value to int, defaulting if invalid or a boolean."""
-  if (
-      val is None
-      or isinstance(val, bool)
-      or not isinstance(val, (int, float, str))
-  ):
-    return default
-  try:
-    res = int(val)
-    if min_val is not None and res < min_val:
-      return default
-    return res
-  except (ValueError, TypeError):
-    return default
 
 
 def _get_max_seq_len(config: Any, default: int = 512) -> int:
@@ -1705,103 +1608,6 @@ def _determine_modality(config: Any) -> Modality:
   return Modality.TEXT
 
 
-def _parse_image_size(config: Any, default_size: int = 224) -> int:
-  """Extracts image_size as an int from config, vision_config, or encoder."""
-  cfg = _wrap_config(config)
-  if "depth_pro" in str(cfg.get("model_type", "")):
-    patch_size = _safe_int(cfg.get("patch_size"), default=384, min_val=1)
-    ratios = cfg.get("scaled_images_ratios")
-    min_ratio = (
-        min(r for r in ratios if r > 0)
-        if isinstance(ratios, (list, tuple)) and any(r > 0 for r in ratios)
-        else 0.25
-    )
-    return max(int(patch_size / min_ratio), 1536)
-  if any(
-      k in str(cfg.get("model_type", "")).lower() for k in ["d_fine", "dfine"]
-  ):
-    return 640
-  if "rf_detr" in str(cfg.get("model_type", "")).lower():
-    return 560
-
-  detector_cfg = cfg.get("detector_config")
-  vlm_cfg = cfg.get("vlm_config")
-  vision_config = (
-      cfg.get("vision_config")
-      or (vlm_cfg.get("vision_config") if vlm_cfg else None)
-      or (detector_cfg.get("vision_config") if detector_cfg else None)
-      or cfg.get("encoder")
-      or cfg.get("backbone_config")
-  )
-  if vision_config and vision_config.get("model_type") == "pixtral":
-    return 128
-  backbone_cfg = vision_config.get("backbone_config") if vision_config else None
-  raw_val = (
-      (
-          vision_config.get("image_size")
-          or vision_config.get("resolution")
-          or (
-              backbone_cfg.get("image_size") or backbone_cfg.get("resolution")
-              if backbone_cfg is not None
-              and (
-                  isinstance(backbone_cfg, Mapping)
-                  or hasattr(backbone_cfg, "get")
-              )
-              else None
-          )
-      )
-      if vision_config
-      else None
-  )
-  if isinstance(raw_val, (list, tuple)) and raw_val:
-    raw_val = raw_val[0]
-  val = _safe_int(raw_val, default=None, min_val=1)
-  if val is None:
-    raw_val = cfg.get("image_size") or cfg.get("resolution")
-    if isinstance(raw_val, (list, tuple)) and raw_val:
-      raw_val = raw_val[0]
-    val = _safe_int(raw_val, default=None, min_val=1)
-  if val is None:
-    pretrained_cfg = cfg.get("pretrained_cfg") or (
-        vision_config.get("pretrained_cfg") if vision_config else None
-    )
-    raw_val = cfg.get("input_size") or (
-        pretrained_cfg.get("input_size") if pretrained_cfg else None
-    )
-    if isinstance(raw_val, (list, tuple)) and raw_val:
-      val = _safe_int(raw_val[-1], default=None, min_val=1)
-    else:
-      val = _safe_int(raw_val, default=None, min_val=1)
-  if val is None:
-    val = default_size
-
-  return val
-
-
-def _get_num_channels(config: Any, default_channels: int = 3) -> int:
-  """Extracts num_channels from config or vision_config or encoder."""
-  cfg = _wrap_config(config)
-  vlm_cfg = cfg.get("vlm_config")
-  vision_config = (
-      cfg.get("vision_config")
-      or (vlm_cfg.get("vision_config") if vlm_cfg else None)
-      or cfg.get("encoder")
-      or cfg.get("backbone_config")
-  )
-  val = _safe_int(
-      vision_config.get("num_channels") if vision_config else None,
-      default=None,
-      min_val=1,
-  )
-  if val is None:
-    val = _safe_int(
-        cfg.get("num_channels"),
-        default=default_channels,
-        min_val=1,
-    )
-  return val
-
-
 @contextlib.contextmanager
 def _default_dtype(dtype: torch.dtype | None) -> Iterator[None]:
   """Sets the default floating point dtype within the context.
@@ -1822,40 +1628,6 @@ def _default_dtype(dtype: torch.dtype | None) -> Iterator[None]:
     yield
   finally:
     torch.set_default_dtype(original_dtype)
-
-
-def _extract_target_dtype(config: Any) -> torch.dtype:
-  """Extracts target torch_dtype from root or nested transformer configs."""
-  cfg = _wrap_config(config)
-  if cfg.get("model_type", "") == "gemma2":
-    return torch.bfloat16
-
-  dtype = cfg.get("torch_dtype") or cfg.get("dtype")
-
-  if dtype is None:
-    text_config = cfg.get("text_config")
-    if text_config is not None:
-      dtype = text_config.get("torch_dtype") or text_config.get("dtype")
-
-  if dtype is None:
-    vision_config = cfg.get("vision_config")
-    if vision_config is not None:
-      dtype = vision_config.get("torch_dtype") or vision_config.get("dtype")
-
-  if dtype is None:
-    thinker_config = cfg.get("thinker_config")
-    if thinker_config is not None:
-      dtype = thinker_config.get("torch_dtype") or thinker_config.get("dtype")
-      if dtype is None:
-        thinker_text = thinker_config.get("text_config")
-        if thinker_text is not None:
-          dtype = thinker_text.get("torch_dtype") or thinker_text.get("dtype")
-
-  if isinstance(dtype, str):
-    return getattr(torch, dtype, torch.float32)
-  elif isinstance(dtype, torch.dtype):
-    return dtype
-  return torch.float32
 
 
 def _load_transformers_preprocessor(

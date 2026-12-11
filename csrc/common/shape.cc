@@ -32,18 +32,24 @@
 
 namespace torch_tpu {
 
+CustomLayout ToCustomLayout(const xla::Layout& xla_layout) {
+  CustomLayout layout;
+  layout.minor_to_major = CopyIntVector(xla_layout.minor_to_major());
+  // Preserve layout tiles so downstream consumers have complete on-device
+  // layout information.
+  for (const xla::Tile& tile : xla_layout.tiles()) {
+    layout.tiles.push_back(CopyIntVector(tile.dimensions()));
+  }
+  layout.element_size_in_bits = xla_layout.element_size_in_bits();
+  return layout;
+}
+
 absl::StatusOr<Shape> MakeShape(const xla::Shape& xla_shape) {
   TT_ASSIGN_OR_RETURN(mlir::ElementType result_dtype,
                       ConvertTo<mlir::ElementType>(xla_shape.element_type()));
   Shape shape(CopyIntVector(xla_shape.dimensions()), result_dtype);
   if (xla_shape.has_layout()) {
-    CustomLayout layout;
-    layout.minor_to_major = CopyIntVector(xla_shape.layout().minor_to_major());
-    // Preserve layout tiles so downstream consumers have complete on-device
-    // layout information.
-    for (const auto& tile : xla_shape.layout().tiles()) {
-      layout.tiles.push_back(CopyIntVector(tile.dimensions()));
-    }
+    CustomLayout layout = ToCustomLayout(xla_shape.layout());
     layout.element_size_in_bits = XlaEquivalentBitwidth(result_dtype);
     shape.set_layout(std::move(layout));
   }

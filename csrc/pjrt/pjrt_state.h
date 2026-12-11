@@ -36,6 +36,7 @@
 #include "absl/types/span.h"
 #include "csrc/common/device_type.h"
 #include "csrc/common/dimension_types.h"
+#include "xla/future.h"
 #include "xla/layout.h"
 #include "xla/pjrt/host_memory_allocator.h"
 #include "xla/pjrt/pjrt_client.h"
@@ -155,6 +156,12 @@ class PjrtBackend {
   // Returns whether the PjRt runtime is initialized.
   [[nodiscard]] bool IsInitialized() const ABSL_LOCKS_EXCLUDED(mutex_);
 
+  // Returns true if initialization did not fail because this process cannot
+  // reach a TPU (see MayReachTpuDevice() in environment.h), and false if it
+  // failed for that reason. Returns true before initialization is attempted.
+  // Does not initialize the runtime.
+  [[nodiscard]] bool IsTpuReachable() const ABSL_LOCKS_EXCLUDED(mutex_);
+
   // Returns whether initialization has been attempted since startup or the
   // last Shutdown(), whether or not it succeeded. For tests.
   [[nodiscard]] bool InitAttempted() const ABSL_LOCKS_EXCLUDED(mutex_);
@@ -215,8 +222,21 @@ class PjrtBackend {
                                                absl::Span<const int64_t> dims)
       ABSL_LOCKS_EXCLUDED(mutex_);
 
-  // Shuts down the PjRt runtime and resets the global state.
-  void Shutdown() ABSL_LOCKS_EXCLUDED(mutex_);
+  // Retains `ephemeral_buffers` until `future` becomes ready, and tracks the
+  // pending callback so `Shutdown()` waits for those buffers to be destroyed
+  // before destroying the PjRt client. Callers must stop calling
+  // `RetainUntilReady()` before `Shutdown()` (and must not call it
+  // concurrently with `Shutdown()`). Deleters of `ephemeral_buffers` must not
+  // call `Shutdown()`, which waits for them.
+  void RetainUntilReady(
+      xla::Future<> future,
+      std::vector<std::shared_ptr<xla::PjRtBuffer>> ephemeral_buffers)
+      ABSL_LOCKS_EXCLUDED(ephemeral_callbacks_mu_);
+
+  // Shuts down the PjRt runtime and resets the global state. Waits for pending
+  // `RetainUntilReady()` callbacks without holding `mutex_`, and then destroys
+  // the PjRt client.
+  void Shutdown() ABSL_LOCKS_EXCLUDED(mutex_, ephemeral_callbacks_mu_);
 
  private:
   friend class absl::NoDestructor<PjrtBackend>;
@@ -241,8 +261,16 @@ class PjrtBackend {
   PjRtInitializationOptions options_ ABSL_GUARDED_BY(mutex_) = {};
   bool init_attempted_ ABSL_GUARDED_BY(mutex_) = false;
   absl::Status init_status_ ABSL_GUARDED_BY(mutex_) = absl::OkStatus();
+  // True iff `init_status_` is not the error for a process that cannot reach
+  // a TPU.
+  bool tpu_reachable_ ABSL_GUARDED_BY(mutex_) = true;
   // Default layouts of `client_`, cleared on Shutdown.
   DefaultLayoutCache default_layout_cache_;
+  absl::Mutex ephemeral_callbacks_mu_;
+  // Number of `RetainUntilReady()` callbacks that still hold buffers.
+  // `Shutdown()` waits until it is zero.
+  int64_t pending_ephemeral_callbacks_
+      ABSL_GUARDED_BY(ephemeral_callbacks_mu_) = 0;
   std::atomic<BadForkChecker> bad_fork_checker_{nullptr};
   std::atomic<OnInitializedHook> on_initialized_hook_{nullptr};
 };

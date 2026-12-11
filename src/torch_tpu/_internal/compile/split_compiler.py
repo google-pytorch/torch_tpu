@@ -26,6 +26,7 @@ import dataclasses
 import enum
 import functools
 import operator
+import pickle
 import threading
 from typing import Any, ClassVar
 
@@ -34,8 +35,12 @@ import torch
 from torch._dynamo.utils import detect_fake_mode
 from torch._inductor.utils import InputType
 from torch._logging import LazyString
+from torch._subclasses.fake_tensor import FakeTensorMode
 from torch._subclasses.fake_tensor import unset_fake_temporarily
 import torch.distributed as dist
+from torch.export.unflatten import _assign_attr
+from torch.export.unflatten import _AttrKind
+from torch.fx import _graph_pickler
 from torch.fx.experimental import symbolic_shapes
 from torch.fx.passes import graph_transform_observer
 from torch.fx.passes.split_module import split_module
@@ -54,6 +59,7 @@ from torch_tpu._internal.distributed import collective_ops
 from torch_tpu._internal.distributed import handshake
 from torch_tpu._internal.distributed import process_group_utils
 from torch_tpu._internal.distributed import spmd_util
+from torch_tpu._internal.utils import fx_utils
 
 ProcessGroupId = handshake.ProcessGroupId
 RankCollectiveCounts = handshake.RankCollectiveCounts
@@ -73,14 +79,14 @@ _RANK_COLLECTIVE_COUNTS_LOCK = threading.Lock()
 
 
 def _submit_handshake(
-    executable_fingerprint: str,
+    executable_unique_identifier: str,
     pg_to_num_collectives: Mapping[ProcessGroupId, int],
     graph_module_str: str | None = None,
 ) -> bool:
   """Submits a handshake message across participating ranks.
 
   Args:
-    executable_fingerprint: The fingerprint of the executable.
+    executable_unique_identifier: The unique identifier of the executable.
     pg_to_num_collectives: The mapping of ProcessGroupId to collective counts.
     graph_module_str: The graph module string representation, for logging
       purposes.
@@ -96,31 +102,31 @@ def _submit_handshake(
       _RANK_COLLECTIVE_COUNTS.increment_pg_collective_counts(
           pg_to_num_collectives
       )
-      pg_collective_counts = copy.deepcopy(_RANK_COLLECTIVE_COUNTS)
+      pg_collective_counts = _RANK_COLLECTIVE_COUNTS.snapshot()
 
     rank = dist.get_rank()
 
     msg = CollectiveHandshakeRequest(
         pg_collective_counts=pg_collective_counts,
-        executable_fingerprint=executable_fingerprint,
+        executable_unique_identifier=executable_unique_identifier,
         rank=rank,
     )
     result = Handshake().submit(msg)
 
     if result:
       logging.info(
-          "Handshake succeeded for rank %d with executable fingerprint %s and"
-          " pg_to_num_collectives %s",
+          "Handshake succeeded for rank %d with executable unique identifier"
+          " %s and pg_to_num_collectives %s",
           rank,
-          executable_fingerprint,
+          executable_unique_identifier,
           pg_to_num_collectives,
       )
     else:
       logging.warning(
-          "Handshake failed for rank %d with executable fingerprint %s and"
-          " pg_to_num_collectives %s",
+          "Handshake failed for rank %d with executable unique identifier %s"
+          " and pg_to_num_collectives %s",
           rank,
-          executable_fingerprint,
+          executable_unique_identifier,
           pg_to_num_collectives,
       )
       if graph_module_str:
@@ -130,9 +136,9 @@ def _submit_handshake(
             "%s\n"
             "--- [END GRAPH MODULE: %s] ---",
             rank,
-            executable_fingerprint,
+            executable_unique_identifier,
             graph_module_str,
-            executable_fingerprint,
+            executable_unique_identifier,
         )
 
     return result
@@ -511,6 +517,9 @@ class _WrapperModule(torch.nn.Module):
   def forward(self, *args: Any) -> Any:
     if self.cpu_arg_indices:
       device = torch.accelerator.current_accelerator()
+      # `.to(device)` keeps the strides of dense tensors and makes the rest
+      # contiguous, always with storage offset 0. `_SubmodCompiler.compile_submod`
+      # compiles against the same layout.
       args = tuple(
           arg.to(device) if i in self.cpu_arg_indices else arg
           for i, arg in enumerate(args)
@@ -548,6 +557,44 @@ def _allow_non_fake_inputs(
     yield
   finally:
     fake_mode.allow_non_fake_inputs = previous
+
+
+def _clone_graph_module(gm: torch.fx.GraphModule) -> torch.fx.GraphModule:
+  """Clones `gm`'s graph, metadata dicts, and child GraphModules.
+
+  Only the graph structure and top-level `meta` dicts are copied; tensor
+  attributes are shared by reference so that large weights are not duplicated
+  and constant tensors keep their underlying device buffers.
+  """
+  with unset_fake_temporarily():
+    cloned = torch.fx.GraphModule(gm, copy.deepcopy(gm.graph))
+  cloned.meta = copy.copy(gm.meta)
+  for name, child in list(cloned.named_children()):
+    if isinstance(child, torch.fx.GraphModule):
+      setattr(cloned, name, _clone_graph_module(child))
+  return cloned
+
+
+def _move_constants_to_cpu(
+    gm_or_graph: torch.fx.GraphModule | torch.fx.Graph,
+) -> None:
+  """Moves device tensor `get_attr` attributes in `gm_or_graph` to CPU."""
+  # Disable FakeTensorMode so `.to("cpu")` copies real tensor data to host
+  # memory instead of running under AOTAutograd's active fake mode.
+  with unset_fake_temporarily():
+    for gm, attr_target, target in fx_utils.iter_tensor_get_attrs(gm_or_graph):
+      if target.device.type == "cpu":
+        continue
+      cpu_target = target.to("cpu")
+      if isinstance(target, torch.nn.Parameter):
+        _assign_attr(
+            torch.nn.Parameter(cpu_target, requires_grad=target.requires_grad),
+            gm,
+            attr_target,
+            _AttrKind.PARAMETER,
+        )
+      else:
+        _assign_attr(cpu_target, gm, attr_target, _AttrKind.CONSTANT)
 
 
 class _SubmodCompiler(torch.fx.interpreter.Interpreter):
@@ -638,8 +685,20 @@ class _SubmodCompiler(torch.fx.interpreter.Interpreter):
           " and `capture_scalar_outputs`."
       )
 
+    # `_WrapperModule.forward` copies CPU arguments to the device with
+    # `.to(device)`, which produces storage offset 0 and, for dense tensors,
+    # the same strides. `torch.empty_like` with the default preserve_format
+    # has the same layout rule. Compile against it: the CPU tensors here may be
+    # views, e.g. `t[1]` of a CPU partition's output, and the executable would
+    # otherwise be built for the view's base storage and read past the copied
+    # buffer. Forcing contiguous_format instead would change the strides of
+    # transposed or channels_last arguments that later views depend on.
+    compile_args = [
+        torch.empty_like(arg) if i in cpu_arg_indices else arg
+        for i, arg in enumerate(args)
+    ]
     compiled_submod_real = self.compiler_fn(
-        input_mod, args, module_name=full_submod_name
+        input_mod, compile_args, module_name=full_submod_name
     )
     wrapper = _WrapperModule(
         compiled_submod_real, unwrap_singleton_tuple, cpu_arg_indices
@@ -671,14 +730,8 @@ class _SubmodCompiler(torch.fx.interpreter.Interpreter):
       real_mod = self.fetch_attr(str(n.target))
 
       # Copy the submodule's graph before compiling to prevent compiler-time
-      # metadata mutation and structural corruption of nodes/inputs. Only the
-      # graph structure is copied; tensor attributes are shared by reference so
-      # that large weights are not duplicated and constant tensors keep their
-      # underlying device buffers.
-      with unset_fake_temporarily():
-        comp_mod = torch.fx.GraphModule(real_mod, copy.deepcopy(real_mod.graph))
-        # Preserve compiler annotations without deep-copying tensor attributes.
-        comp_mod.meta = copy.copy(real_mod.meta)
+      # metadata mutation and structural corruption of nodes/inputs.
+      comp_mod = _clone_graph_module(real_mod)
       compiled_submod_real = self.compile_submod(
           comp_mod, new_args, kwargs, submod_name=str(n.target)
       )
@@ -733,11 +786,13 @@ class _SplitCompiledExecutable(CompiledArtifact):
       return
 
     self.resolve()
-    executable_fingerprint = self.fingerprint()
-    assert executable_fingerprint, "Executable fingerprint is empty."
+    executable_unique_identifier = self.executable_unique_identifier()
+    assert (
+        executable_unique_identifier
+    ), "Executable unique identifier is empty."
 
     fingerprints_match = _submit_handshake(
-        executable_fingerprint,
+        executable_unique_identifier,
         self.pg_to_num_collectives,
         self._graph_module_str,
     )
@@ -825,11 +880,12 @@ class _SplitCompiledExecutable(CompiledArtifact):
     """Returns True if all submodule compilations are resolved."""
     return all(exe.is_resolved for exe in self.compiled_executables)
 
-  def fingerprint(self) -> str:
-    fps = [
-        e.fingerprint() for e in self.compiled_executables if e.fingerprint()
+  def executable_unique_identifier(self) -> str:
+    values = [
+        executable.executable_unique_identifier()
+        for executable in self.compiled_executables
     ]
-    return ":".join(fps)
+    return ":".join(value for value in values if value)
 
 
 def _unpickle_split_compiled_executable(
@@ -937,6 +993,91 @@ def _is_fully_spmd_safe(graph_module: torch.fx.GraphModule) -> bool:
         " or decorate the whole compiled function with `spmd_safe`."
     )
   return bool(safe_ops)
+
+
+def _is_picklable_node_meta(key: str) -> bool:
+  """Returns whether `node.meta[key]` is safe for `GraphPickler` to pickle."""
+  # `_node_metadata_key_filter_safe` drops `nn_module_stack`,
+  # `source_fn_stack`, and `fwd_source_fn_stack` (which can hold local
+  # classes or callables), but not `fwd_nn_module_stack`. AOTAutograd copies
+  # `nn_module_stack` to `fwd_nn_module_stack` on backward nodes, so local
+  # `nn.Module` classes fail to pickle unless we drop it too.
+  return (
+      _graph_pickler._node_metadata_key_filter_safe(key)  # pylint: disable=protected-access
+      and key != "fwd_nn_module_stack"
+  )
+
+
+@dataclasses.dataclass(frozen=True)
+class _SnapshotState:
+  """Inputs captured to recompile a graph split on collectives."""
+
+  graph_module: torch.fx.GraphModule
+  example_inputs: Sequence[InputType]
+  is_fwd: bool
+  module_name: str | None
+
+
+def _pickle_graph(state: _SnapshotState) -> bytes:
+  """Pickles `state` with `GraphPickler`."""
+  for example_input in state.example_inputs:
+    if isinstance(example_input, torch.Generator):
+      # Export-mode TPU generators raise a RuntimeError when `get_state()` is
+      # called.
+      raise pickle.PicklingError("Cannot pickle a graph with generator inputs.")
+    # TODO: b/590227168 - Support pinned-host and custom-layout inputs.
+    # `GraphPickler` does not preserve custom attributes on `FakeTensor`s.
+    if (
+        compiler.is_pinned_host_tensor(example_input)
+        or getattr(example_input, "_tpu_device_layout", None) is not None
+    ):
+      raise pickle.PicklingError(
+          "Cannot pickle a graph with pinned-host or custom-layout inputs."
+      )
+  # Default `_ops_filter_safe` only allows `aten`/`fbgemm` and rejects
+  # `_c10d_functional` and `tpu` collectives. `ops_filter=None` pickles any
+  # `torch.ops.*` op by dotted name (must be registered before `loads`).
+  options = _graph_pickler.Options(
+      ops_filter=None,
+      node_metadata_key_filter=_is_picklable_node_meta,
+  )
+  return _graph_pickler.GraphPickler.dumps(state, options)
+
+
+@dataclasses.dataclass(frozen=True)
+class _RecompileFn:
+  """Picklable callback that recompiles a graph split on collectives."""
+
+  _split_compiler: "SplitCompiler"
+  _state: _SnapshotState | bytes
+
+  def __call__(self) -> _SplitCompiledExecutable:
+    if isinstance(self._state, bytes):
+      fake_mode = FakeTensorMode(shape_env=symbolic_shapes.ShapeEnv())
+      state = _graph_pickler.GraphPickler.loads(self._state, fake_mode)
+      if not isinstance(state, _SnapshotState):
+        raise pickle.UnpicklingError(
+            f"Expected _SnapshotState, got {type(state).__name__}."
+        )
+      graph_module = state.graph_module
+    else:
+      state = self._state
+      graph_module = _clone_graph_module(state.graph_module)
+    return self._split_compiler._compile_graph(  # pylint: disable=protected-access
+        graph_module,
+        state.example_inputs,
+        state.is_fwd,
+        materialize_collectives=True,
+        module_name=state.module_name,
+    )
+
+  def __reduce__(self) -> tuple[Any, ...]:
+    payload = (
+        self._state
+        if isinstance(self._state, bytes)
+        else _pickle_graph(self._state)
+    )
+    return _RecompileFn, (self._split_compiler, payload)
 
 
 class SplitCompiler(compiler.Compiler):
@@ -1214,14 +1355,11 @@ class SplitCompiler(compiler.Compiler):
       materialize_collectives = (
           False  # We set this so the first compilation doesn't split the graph
       )
-      recompile_fn = functools.partial(
-          self._compile_graph,
-          graph_module,
-          example_inputs,
-          is_fwd,
-          # Split the graph if a recompilation occurs.
-          materialize_collectives=True,
-          module_name=module_name,
+      snapshot = _clone_graph_module(graph_module)
+      _move_constants_to_cpu(snapshot)
+      recompile_fn = _RecompileFn(
+          self,
+          _SnapshotState(snapshot, example_inputs, is_fwd, module_name),
       )
 
     executable = self._compile_graph(

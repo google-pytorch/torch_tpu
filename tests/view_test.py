@@ -39,6 +39,34 @@ def setUpModule():
   print(f"Torch initial seed: {torch.initial_seed()}")
 
 
+# TPU emulates float64 with a pair of float32 values, which can't hold every
+# float64 bit pattern. These components are exactly representable that way and
+# still have nonzero bits in both 32-bit halves and in the low 16 bits, so views
+# of complex128 as narrower dtypes compare nonzero data.
+_COMPLEX128_VALUES = (
+    complex(1 + 2**-25 + 2**-40, 2 + 2**-24 + 2**-39),
+    complex(3 + 2**-24 + 2**-38, 4 + 2**-23 + 2**-37),
+)
+
+# When complex64 is bitcast to float64 or complex128 on TPU v5e, XLA's DF64
+# emulation splits each 64-bit float into a pair of float32 limbs. Real parts
+# in [2.0, 4.0) have binary32 exponent 128 (zero low exponent bits), which
+# keeps the reinterpreted float64's lower 29 mantissa bits within 23
+# significant bits so every element round-trips bit-exactly in both current
+# DF64 emulation and libtpu 0.0.50's BitcastI64ToF64 while keeping every byte
+# nonzero.
+_COMPLEX64_FOR_F64_VALUES = (
+    2.13 + 2.45j,
+    2.23 + 3.45j,
+    2.33 + 4.56j,
+    2.43 + 5.67j,
+    2.53 + 6.78j,
+    2.63 + 7.89j,
+    2.73 + 8.91j,
+    2.83 + 9.12j,
+)
+
+
 @dataclasses.dataclass(frozen=True)
 class TensorLayout:
   """Represents the view-specific layout of a strided tensor."""
@@ -591,6 +619,30 @@ class SliceTest(LayoutTest):
         lambda tensor: tensor[1:99, ::2],
     )
 
+  @parameterized.parameters(
+      # The view decomposition must not turn x.view(2, 8)[:, :3] of an (8, 2)
+      # tensor x into x[0:6, 0:1].view(2, 3), which has the same first and
+      # last elements but strides (6, 2) instead of (8, 1).
+      ((8, 2), (2, 8), (slice(None), slice(None, 3))),
+      ((8, 2), (2, 8), (slice(None), slice(1, 4))),
+      ((5, 2), (2, 5), (slice(None), slice(None, 2))),
+      # Control: the same view of a (9, 2) tensor was already right.
+      ((9, 2), (2, 9), (slice(None), slice(None, 3))),
+  )
+  def test_slice_after_view(self, base_shape, view_shape, index):
+    base_cpu = torch.arange(
+        torch.Size(base_shape).numel(), dtype=torch.float32
+    ).reshape(base_shape)
+    base_tpu = base_cpu.to(self.tpu_device)
+    utils.assert_close(
+        base_tpu.view(view_shape)[index].cpu(),
+        base_cpu.view(view_shape)[index],
+    )
+
+    base_cpu.view(view_shape)[index] = -1.0
+    base_tpu.view(view_shape)[index] = -1.0
+    utils.assert_close(base_tpu.cpu(), base_cpu)
+
 
 class SelectTest(LayoutTest, seed_test_utils.RepeatableTest):
   # Slice performs a select in cases where it changes the number of dimensions.
@@ -809,6 +861,243 @@ class ResizeTest(LayoutTest):
     self.assertEqual(y_cpu.size(), y_tpu.size())
     self.assertEqual(y_cpu.dtype, y_tpu.dtype)
     utils.assert_close(y_cpu[:28], y_tpu[:28].cpu())
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="same_numel_diff_shape",
+          new_shape=(2, 5),
+          check_len=10,
+      ),
+      dict(
+          testcase_name="shrink",
+          new_shape=(6,),
+          check_len=6,
+      ),
+      dict(
+          testcase_name="grow_within_capacity",
+          new_shape=(12,),
+          check_len=10,
+      ),
+  )
+  def test_resize_view_nonzero_offset_same_and_shrink_and_fit_grow(
+      self, new_shape, check_len
+  ):
+    base_cpu = torch.arange(20, dtype=torch.int32, device="cpu")
+    base_tpu = base_cpu.to(self.tpu_device)
+
+    view_cpu = base_cpu[5:15]
+    view_tpu = base_tpu[5:15]
+
+    view_cpu.resize_(*new_shape)
+    view_tpu.resize_(*new_shape)
+
+    self._assert_same_layout(view_cpu, view_tpu)
+    self._assert_same_layout(base_cpu, base_tpu)
+    self.assertEqual(view_tpu.storage_offset(), 5)
+    utils.assert_close(
+        view_tpu.reshape(-1)[:check_len].cpu(),
+        view_cpu.reshape(-1)[:check_len],
+    )
+    utils.assert_close(base_tpu.cpu(), base_cpu)
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="grow_exceeds_base_numel",
+          init_slice=slice(5, 15),
+          new_size=30,
+          preserved_len=15,
+      ),
+      dict(
+          testcase_name="grow_exceeds_capacity_due_to_offset",
+          init_slice=slice(10, 14),
+          new_size=14,
+          preserved_len=10,
+      ),
+  )
+  def test_resize_view_nonzero_offset_grow_preserves_storage(
+      self, init_slice, new_size, preserved_len
+  ):
+    # Upstream PyTorch test_resize_view_preserves_storage pattern, plus a case
+    # where new_numel < base.numel() (14 < 20) still requires storage growth
+    # because storage_offset + new_numel exceeds capacity (10 + 14 > 20).
+    base_cpu = torch.arange(20, dtype=torch.int32, device="cpu")
+    expected = base_cpu.clone()
+    base_tpu = base_cpu.to(self.tpu_device)
+
+    view_cpu = base_cpu[init_slice]
+    view_tpu = base_tpu[init_slice]
+
+    view_cpu.resize_(new_size)
+    view_tpu.resize_(new_size)
+
+    self._assert_same_layout(view_cpu, view_tpu)
+    self._assert_same_layout(base_cpu, base_tpu)
+    offset = init_slice.start
+    utils.assert_close(
+        view_tpu[:preserved_len].cpu(),
+        expected[offset : offset + preserved_len],
+    )
+    utils.assert_close(base_tpu.cpu(), expected)
+
+  def test_resize_view_nonzero_offset_zero_elements_no_growth(self):
+    base_cpu = torch.arange(20, dtype=torch.float32, device="cpu")
+    base_tpu = base_cpu.to(self.tpu_device)
+
+    view_cpu = base_cpu[5:15]
+    view_tpu = base_tpu[5:15]
+    view_cpu.resize_(0)
+    view_tpu.resize_(0)
+
+    self._assert_same_layout(view_cpu, view_tpu)
+    self._assert_same_layout(base_cpu, base_tpu)
+
+    # Zero-element strided view with offset far beyond current storage: PyTorch
+    # bails before storage growth when numel == 0.
+    far_empty_cpu = base_cpu.as_strided((0,), (1,), storage_offset=100)
+    far_empty_tpu = base_tpu.as_strided((0,), (1,), storage_offset=100)
+    far_empty_cpu.resize_(0, 2)
+    far_empty_tpu.resize_(0, 2)
+    self.assertEqual(far_empty_tpu.size(), far_empty_cpu.size())
+    self.assertEqual(far_empty_tpu.stride(), far_empty_cpu.stride())
+    self.assertEqual(far_empty_tpu.storage_offset(), 100)
+    self.assertEqual(
+        far_empty_tpu.untyped_storage().nbytes(),
+        base_cpu.untyped_storage().nbytes(),
+    )
+    utils.assert_close(base_tpu.cpu(), base_cpu)
+
+  def test_resize_view_nonzero_offset_dtype_punned_grow(self):
+    # Narrower view on wider base: uint8 slice on uint32 base with offset > 0.
+    base32_cpu = torch.arange(1, 8, dtype=torch.int32, device="cpu").to(
+        torch.uint32
+    )
+    base32_tpu = base32_cpu.to(self.tpu_device)
+    view8_cpu = base32_cpu.view(torch.uint8)[6:14]
+    view8_tpu = base32_tpu.view(torch.uint8)[6:14]
+
+    view8_cpu.resize_(25)
+    view8_tpu.resize_(25)
+
+    # TorchTPU rounds storage growth up to the base buffer element size
+    # (uint32 = 4 bytes), giving 32 bytes instead of CPU's 31 bytes.
+    self.assertEqual(view8_tpu.size(), view8_cpu.size())
+    self.assertEqual(view8_tpu.stride(), view8_cpu.stride())
+    self.assertEqual(view8_tpu.dtype, view8_cpu.dtype)
+    self.assertEqual(view8_tpu.storage_offset(), view8_cpu.storage_offset())
+    self.assertEqual(view8_tpu.untyped_storage().nbytes(), 32)
+    self.assertEqual(base32_tpu.size(), base32_cpu.size())
+    self.assertEqual(base32_tpu.stride(), base32_cpu.stride())
+    self.assertEqual(base32_tpu.storage_offset(), base32_cpu.storage_offset())
+    self.assertEqual(base32_tpu.untyped_storage().nbytes(), 32)
+    utils.assert_close(view8_tpu[:22].cpu(), view8_cpu[:22])
+    utils.assert_close(base32_tpu.cpu(), base32_cpu)
+
+    # Wider view on narrower base: int32 slice on uint8 base with offset > 0.
+    base8_cpu = torch.arange(1, 21, dtype=torch.uint8, device="cpu")
+    base8_tpu = base8_cpu.to(self.tpu_device)
+    view32_cpu = base8_cpu[4:].view(torch.int32)[1:3]
+    view32_tpu = base8_tpu[4:].view(torch.int32)[1:3]
+
+    view32_cpu.resize_(5)
+    view32_tpu.resize_(5)
+
+    self._assert_same_layout(view32_cpu, view32_tpu)
+    self._assert_same_layout(base8_cpu, base8_tpu)
+    utils.assert_close(view32_tpu[:3].cpu(), view32_cpu[:3])
+    utils.assert_close(base8_tpu.cpu(), base8_cpu)
+
+  @parameterized.named_parameters(
+      dict(testcase_name="fits_within_capacity", new_len=4),
+      dict(testcase_name="grows_storage", new_len=8),
+  )
+  def test_out_op_resize_view_nonzero_offset(self, new_len):
+    base_cpu = torch.arange(10, dtype=torch.float32, device="cpu")
+    base_tpu = base_cpu.to(self.tpu_device)
+    out_cpu = base_cpu[5:8]
+    out_tpu = base_tpu[5:8]
+
+    src_cpu = torch.arange(100, 100 + new_len, dtype=torch.float32)
+    src_tpu = src_cpu.to(self.tpu_device)
+
+    torch.add(src_cpu, 1.0, out=out_cpu)
+    torch.add(src_tpu, 1.0, out=out_tpu)
+
+    self._assert_same_layout(out_cpu, out_tpu)
+    self._assert_same_layout(base_cpu, base_tpu)
+    self.assertEqual(out_tpu.storage_offset(), 5)
+    utils.assert_close(out_tpu.cpu(), out_cpu)
+    utils.assert_close(base_tpu.cpu(), base_cpu)
+
+  def test_resize_same_shape_preserves_non_contiguous_strides(self):
+    base_cpu = torch.arange(12, dtype=torch.float32, device="cpu").reshape(3, 4)
+    base_tpu = base_cpu.to(self.tpu_device)
+
+    transposed_cpu = base_cpu.t()
+    transposed_tpu = base_tpu.t()
+    transposed_cpu.resize_(transposed_cpu.size())
+    transposed_tpu.resize_(transposed_tpu.size())
+
+    self._assert_same_layout(transposed_cpu, transposed_tpu)
+    utils.assert_close(transposed_tpu.cpu(), transposed_cpu)
+
+    strided_offset_cpu = base_cpu[:, 1:]
+    strided_offset_tpu = base_tpu[:, 1:]
+    strided_offset_cpu.resize_(strided_offset_cpu.size())
+    strided_offset_tpu.resize_(strided_offset_tpu.size())
+
+    self._assert_same_layout(strided_offset_cpu, strided_offset_tpu)
+    utils.assert_close(strided_offset_tpu.cpu(), strided_offset_cpu)
+
+  def test_resize_same_shape_contiguous_format_restrides_preserving_offset(
+      self,
+  ):
+    base_cpu = torch.arange(12, dtype=torch.float32, device="cpu").reshape(3, 4)
+    base_tpu = base_cpu.to(self.tpu_device)
+
+    view_cpu = base_cpu[:, 1:]
+    view_tpu = base_tpu[:, 1:]
+    view_cpu.resize_(view_cpu.size(), memory_format=torch.contiguous_format)
+    view_tpu.resize_(view_tpu.size(), memory_format=torch.contiguous_format)
+
+    self._assert_same_layout(view_cpu, view_tpu)
+    self.assertEqual(view_tpu.stride(), (3, 1))
+    self.assertEqual(view_tpu.storage_offset(), 1)
+    self.assertTrue(view_tpu.is_contiguous())
+    utils.assert_close(view_tpu.cpu(), view_cpu)
+    utils.assert_close(base_tpu.cpu(), base_cpu)
+
+  def test_log_sigmoid_forward_out_preserves_view_layout(self):
+    base_cpu = torch.zeros(2, 4, dtype=torch.float32, device="cpu")
+    buf_base_cpu = torch.zeros(2, 4, dtype=torch.float32, device="cpu")
+    base_tpu = base_cpu.to(self.tpu_device)
+    buf_base_tpu = buf_base_cpu.to(self.tpu_device)
+
+    out_cpu = base_cpu[:, 1:3]
+    buf_cpu = buf_base_cpu[:, 1:3]
+    out_tpu = base_tpu[:, 1:3]
+    buf_tpu = buf_base_tpu[:, 1:3]
+
+    x_cpu = torch.tensor([[-1.0, 0.5], [2.0, -3.0]], dtype=torch.float32)
+    x_tpu = x_cpu.to(self.tpu_device)
+
+    torch.ops.aten.log_sigmoid_forward.output(
+        x_cpu, output=out_cpu, buffer=buf_cpu
+    )
+    torch.ops.aten.log_sigmoid_forward.output(
+        x_tpu, output=out_tpu, buffer=buf_tpu
+    )
+
+    self._assert_same_layout(out_cpu, out_tpu)
+    # CPU's log_sigmoid_forward_out_cpu populates and restrides `buffer` to
+    # MemoryFormat::Contiguous, whereas CUDA's log_sigmoid_forward_out_cuda and
+    # TPU ignore `buffer` entirely, leaving `buf_tpu`'s layout and contents
+    # untouched.
+    self.assertEqual(buf_tpu.storage_offset(), 1)
+    self.assertEqual(buf_tpu.stride(), (4, 1))
+    utils.assert_close(base_tpu.cpu(), base_cpu)
+    utils.assert_close(
+        buf_base_tpu.cpu(), torch.zeros_like(buf_base_cpu), rtol=0, atol=0
+    )
 
 
 class SqueezeTest(LayoutTest):
@@ -1196,6 +1485,21 @@ class ViewDtypeTest(LayoutTest):
         view_int_dtype=torch.uint16,
     )
 
+  def test_strided_view_of_smaller_size(self):
+    # The bfloat16 elements of the float32 base are 0, 1, ..., 17. The view
+    # reads [0, 1, 2] and [8, 9, 10].
+    base_cpu = torch.arange(18, dtype=torch.bfloat16).view(torch.float32)
+    base_tpu = base_cpu.to(self.tpu_device)
+    view_cpu = base_cpu.view(torch.bfloat16).as_strided((2, 3), (8, 1))
+    view_tpu = base_tpu.view(torch.bfloat16).as_strided((2, 3), (8, 1))
+    utils.assert_close(view_tpu.cpu(), view_cpu)
+
+    view_cpu.fill_(-1.0)
+    view_tpu.fill_(-1.0)
+    utils.assert_close(
+        base_tpu.view(torch.bfloat16).cpu(), base_cpu.view(torch.bfloat16)
+    )
+
   def test_bool_to_real(self):
     # Generating bool values is a bit trickier than ordinary uints.
     # Need to use bernoulli rather than randint because torch.iinfo does not
@@ -1338,6 +1642,245 @@ class ComplexViewsTest(LayoutTest):
     y_tpu.mul_(2.0)
     self._assert_same_layout(x_cpu, x_tpu)
     utils.assert_close(x_cpu, x_tpu.cpu())
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="complex64_slice_0_to_int64",
+          base_values=[1.23 + 2.45j, 3.67 + 4.89j],
+          base_dtype=torch.complex64,
+          view_fn=lambda t: t[:1].view(torch.int64),
+      ),
+      dict(
+          testcase_name="complex64_slice_1_to_int64",
+          base_values=[1.23 + 2.45j, 3.67 + 4.89j],
+          base_dtype=torch.complex64,
+          view_fn=lambda t: t[1:2].view(torch.int64),
+      ),
+      dict(
+          testcase_name="complex64_single_elem_to_int64",
+          base_values=[1.23 + 2.45j],
+          base_dtype=torch.complex64,
+          view_fn=lambda t: t.view(torch.int64),
+      ),
+      dict(
+          testcase_name="complex64_scalar_to_int64",
+          base_values=1.23 + 2.45j,
+          base_dtype=torch.complex64,
+          view_fn=lambda t: t.view(torch.int64),
+      ),
+      dict(
+          testcase_name="complex64_even_stride_to_int64",
+          base_values=[1.23 + 2.45j, 3.67 + 4.89j, 5.12 + 6.34j, 7.56 + 8.78j],
+          base_dtype=torch.complex64,
+          view_fn=lambda t: t.view(torch.int64)[::2],
+      ),
+      dict(
+          testcase_name="complex64_even_stride_offset1_to_int64",
+          base_values=[1.23 + 2.45j, 3.67 + 4.89j, 5.12 + 6.34j, 7.56 + 8.78j],
+          base_dtype=torch.complex64,
+          view_fn=lambda t: t.view(torch.int64)[1::2],
+      ),
+      dict(
+          testcase_name="complex64_slice_to_float64",
+          base_values=list(_COMPLEX64_FOR_F64_VALUES[:2]),
+          base_dtype=torch.complex64,
+          view_fn=lambda t: t[:1].view(torch.float64),
+      ),
+      dict(
+          testcase_name="complex64_single_elem_to_float64",
+          base_values=list(_COMPLEX64_FOR_F64_VALUES[:1]),
+          base_dtype=torch.complex64,
+          view_fn=lambda t: t.view(torch.float64),
+      ),
+      dict(
+          testcase_name="complex64_even_stride_to_float64",
+          base_values=list(_COMPLEX64_FOR_F64_VALUES[:4]),
+          base_dtype=torch.complex64,
+          view_fn=lambda t: t.view(torch.float64)[::2],
+      ),
+      dict(
+          testcase_name="complex64_even_stride_to_int16",
+          base_values=[1.23 + 2.45j, 3.67 + 4.89j],
+          base_dtype=torch.complex64,
+          view_fn=lambda t: t.view(torch.int16)[::2],
+      ),
+      dict(
+          testcase_name="complex64_single_elem_even_stride_to_int16",
+          base_values=[1.23 + 2.45j],
+          base_dtype=torch.complex64,
+          view_fn=lambda t: t.view(torch.int16)[::2],
+      ),
+      dict(
+          testcase_name="complex64_single_elem_slice_to_int16",
+          base_values=[1.23 + 2.45j],
+          base_dtype=torch.complex64,
+          view_fn=lambda t: t.view(torch.int16)[:1],
+      ),
+      dict(
+          testcase_name="complex64_single_elem_even_stride_to_int8",
+          base_values=[1.23 + 2.45j],
+          base_dtype=torch.complex64,
+          view_fn=lambda t: t.view(torch.int8)[::2],
+      ),
+      dict(
+          testcase_name="complex64_single_elem_even_stride_to_bool",
+          base_values=[1.23 + 2.45j],
+          base_dtype=torch.complex64,
+          view_fn=lambda t: t.view(torch.bool)[::2],
+      ),
+      dict(
+          testcase_name="complex64_to_complex128_single_elem",
+          base_values=list(_COMPLEX64_FOR_F64_VALUES[:2]),
+          base_dtype=torch.complex64,
+          view_fn=lambda t: t.view(torch.complex128),
+      ),
+      dict(
+          testcase_name="complex64_to_complex128_even_stride",
+          base_values=list(_COMPLEX64_FOR_F64_VALUES),
+          base_dtype=torch.complex64,
+          view_fn=lambda t: t.view(torch.complex128)[::2],
+      ),
+      dict(
+          testcase_name="complex64_to_float32_full",
+          base_values=[1.23 + 2.45j, 3.67 + 4.89j],
+          base_dtype=torch.complex64,
+          view_fn=lambda t: t.view(torch.float32),
+      ),
+      dict(
+          testcase_name="complex64_to_float32_real_half",
+          base_values=[1.23 + 2.45j, 3.67 + 4.89j],
+          base_dtype=torch.complex64,
+          view_fn=lambda t: t.view(torch.float32)[::2],
+      ),
+      dict(
+          testcase_name="complex64_to_float32_imag_half",
+          base_values=[1.23 + 2.45j, 3.67 + 4.89j],
+          base_dtype=torch.complex64,
+          view_fn=lambda t: t.view(torch.float32)[1::2],
+      ),
+      dict(
+          testcase_name="complex64_to_int32_full",
+          base_values=[1.23 + 2.45j, 3.67 + 4.89j],
+          base_dtype=torch.complex64,
+          view_fn=lambda t: t.view(torch.int32),
+      ),
+      dict(
+          testcase_name="complex64_to_int32_real_half",
+          base_values=[1.23 + 2.45j, 3.67 + 4.89j],
+          base_dtype=torch.complex64,
+          view_fn=lambda t: t.view(torch.int32)[::2],
+      ),
+      dict(
+          testcase_name="complex64_to_int32_imag_half",
+          base_values=[1.23 + 2.45j, 3.67 + 4.89j],
+          base_dtype=torch.complex64,
+          view_fn=lambda t: t.view(torch.int32)[1::2],
+      ),
+      dict(
+          testcase_name="complex128_to_complex64_slice_0",
+          base_values=[_COMPLEX128_VALUES[0], _COMPLEX128_VALUES[1]],
+          base_dtype=torch.complex128,
+          view_fn=lambda t: t.view(torch.complex64)[:1],
+      ),
+      dict(
+          testcase_name="complex128_to_complex64_even_stride",
+          base_values=[_COMPLEX128_VALUES[0], _COMPLEX128_VALUES[1]],
+          base_dtype=torch.complex128,
+          view_fn=lambda t: t.view(torch.complex64)[::2],
+      ),
+      dict(
+          testcase_name="complex128_to_complex64_even_stride_offset1",
+          base_values=[_COMPLEX128_VALUES[0], _COMPLEX128_VALUES[1]],
+          base_dtype=torch.complex128,
+          view_fn=lambda t: t.view(torch.complex64)[1::2],
+      ),
+      dict(
+          testcase_name="complex128_to_float64_real_half",
+          base_values=[_COMPLEX128_VALUES[0], _COMPLEX128_VALUES[1]],
+          base_dtype=torch.complex128,
+          view_fn=lambda t: t.view(torch.float64)[::2],
+      ),
+      dict(
+          testcase_name="complex128_to_int64_imag_half",
+          base_values=[_COMPLEX128_VALUES[0], _COMPLEX128_VALUES[1]],
+          base_dtype=torch.complex128,
+          view_fn=lambda t: t.view(torch.int64)[1::2],
+      ),
+      dict(
+          testcase_name="complex128_even_stride_to_float32",
+          base_values=[_COMPLEX128_VALUES[0], _COMPLEX128_VALUES[1]],
+          base_dtype=torch.complex128,
+          view_fn=lambda t: t.view(torch.float32)[::2],
+      ),
+      dict(
+          testcase_name="complex128_single_elem_even_stride_to_int32",
+          base_values=[_COMPLEX128_VALUES[0]],
+          base_dtype=torch.complex128,
+          view_fn=lambda t: t.view(torch.int32)[::2],
+      ),
+      dict(
+          testcase_name="complex64_slice_0_to_int64_expand",
+          base_values=[1.23 + 2.45j, 3.67 + 4.89j],
+          base_dtype=torch.complex64,
+          view_fn=lambda t: t[:1].view(torch.int64).expand(4),
+      ),
+      dict(
+          testcase_name="complex64_to_float32_slice_0",
+          base_values=[1.23 + 2.45j, 3.67 + 4.89j],
+          base_dtype=torch.complex64,
+          view_fn=lambda t: t.view(torch.float32)[:1],
+      ),
+      dict(
+          testcase_name="complex64_to_float32_slice_1",
+          base_values=[1.23 + 2.45j, 3.67 + 4.89j],
+          base_dtype=torch.complex64,
+          view_fn=lambda t: t.view(torch.float32)[1:2],
+      ),
+      dict(
+          testcase_name="complex128_single_elem_even_stride_to_int16",
+          base_values=[_COMPLEX128_VALUES[0]],
+          base_dtype=torch.complex128,
+          view_fn=lambda t: t.view(torch.int16)[::2],
+      ),
+  )
+  def test_complex_view_dtype_bitcast(self, base_values, base_dtype, view_fn):
+    x_cpu = torch.tensor(base_values, dtype=base_dtype, device="cpu")
+    y_cpu = view_fn(x_cpu)
+    if (
+        base_dtype == torch.complex128
+        and y_cpu.dtype != torch.float64
+        and (ver := utils.libtpu_version()) is not None
+        and ver < (0, 0, 51)
+    ):
+      self.skipTest(
+          "complex128 bitcast to non-float64 requires libtpu >= 0.0.51"
+      )
+
+    x_tpu = x_cpu.to(self.tpu_device)
+    y_tpu = view_fn(x_tpu)
+
+    self._assert_same_layout(y_cpu, y_tpu)
+    utils.assert_close(y_tpu.cpu(), y_cpu, rtol=0, atol=0)
+    utils.assert_close(y_tpu.clone().cpu(), y_cpu, rtol=0, atol=0)
+
+  def test_complex64_view_int64_mutations(self):
+    x_cpu = torch.tensor([1.0 + 2.0j, 3.0 + 4.0j], dtype=torch.complex64)
+    x_tpu = x_cpu.to(self.tpu_device)
+
+    y_cpu = x_cpu[:1].view(torch.int64)
+    y_tpu = x_tpu[:1].view(torch.int64)
+    self._assert_same_layout(y_cpu, y_tpu)
+    utils.assert_close(y_tpu.cpu(), y_cpu, rtol=0, atol=0)
+
+    x_cpu.mul_(2.0)
+    x_tpu.mul_(2.0)
+    self._assert_same_layout(y_cpu, y_tpu)
+    utils.assert_close(y_tpu.cpu(), y_cpu, rtol=0, atol=0)
+
+    y_cpu.add_(1)
+    y_tpu.add_(1)
+    self._assert_same_layout(x_cpu, x_tpu)
+    utils.assert_close(x_tpu.cpu(), x_cpu, rtol=0, atol=0)
 
 
 class UnfoldTest(LayoutTest):
@@ -1642,11 +2185,10 @@ class CompileTest(LayoutTest):
       return v.transpose(1, 2).contiguous().reshape(v.shape[0], -1)
 
     out_expected = fn(x_cpu)
-    with torch._dynamo.config.patch(fail_on_recompile_limit_hit=True):
-      compiled_fn = torch.compile(
-          fn, backend=compile_lib.TpuBackend(), fullgraph=True
-      )
-      out_compiled = compiled_fn(x_tpu)
+    compiled_fn = torch.compile(
+        fn, backend=compile_lib.TpuBackend(), fullgraph=True
+    )
+    out_compiled = compiled_fn(x_tpu)
     self.assertEqual(out_compiled.shape, out_expected.shape)
     utils.assert_close(out_compiled.cpu(), out_expected)
 

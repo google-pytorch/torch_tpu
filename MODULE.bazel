@@ -94,11 +94,11 @@ bazel_dep(name = "rules_ml_toolchain")
 
 archive_override(
     module_name = "xla",
-    integrity = "sha256-/dWaacSipJt/xMP/a7GFY2wuxD4CZLlTxY7/wxAEIlo=",
+    integrity = "sha256-f3MjnjksKd5jv8462Ds/qd1CNKSh6tUdPCLDRJUZ4u4=",
     patch_strip = 1,
     patches = ["//bazel/patches/xla:remove_stablehlo_source_location.patch"],
-    strip_prefix = "xla-84fcce4d1814ba30394ae3ffb74f31b399f31f9f",
-    urls = ["https://github.com/openxla/xla/archive/84fcce4d1814ba30394ae3ffb74f31b399f31f9f.tar.gz"],
+    strip_prefix = "xla-62a972914be620dfb298191f8b5e170bb7478bb9",
+    urls = ["https://github.com/openxla/xla/archive/62a972914be620dfb298191f8b5e170bb7478bb9.tar.gz"],
 )
 
 archive_override(
@@ -285,6 +285,12 @@ use_repo(pip, pypi_cuda = "torch_tpu_cuda_pypi")
 ) for tv in EXTRA_GLUE_TORCH_VERSIONS]
 
 # Custom repository rules
+pytorch_test_repo = use_repo_rule("//bazel:pytorch_test_repo.bzl", "pytorch_test_repo")
+
+pytorch_test_repo(
+    name = "pytorch_test",
+)
+
 torch_local_repo = use_repo_rule("//bazel:torch_local_repo.bzl", "torch_local_repo")
 
 torch_local_repo(

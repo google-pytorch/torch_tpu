@@ -175,12 +175,12 @@ struct TraverseAndCompileOptions {
 //
 // Pure C++: does not acquire or release the Python GIL.
 //
-// Preconditions (these indicate a bug in the compile backend, so violations
-// crash rather than return an error):
-//   * `result_tensors` is non-empty.
-//   * No argument tensor has pending deferred ops; arguments must be
-//     placeholders or already-materialized buffers.
-//   * No result tensor is already materializing.
+// Returns an error status if:
+//   * `result_tensors` is empty.
+//   * Any argument tensor has pending deferred ops (arguments must be
+//     placeholders or already-materialized buffers).
+//   * Any result tensor is already materializing or its buffer cannot be
+//     resolved.
 //
 // Callers are responsible for installing a `ScopedPythonContextProvider`
 // unless they want a specific module name scope in the generated MLIR (without

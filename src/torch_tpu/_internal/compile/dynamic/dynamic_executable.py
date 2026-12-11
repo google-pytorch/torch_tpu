@@ -29,6 +29,7 @@ from torch_tpu._internal.compile import compiler
 from torch_tpu._internal.compile import tpu_torch_compile
 from torch_tpu._internal.compile.dynamic import sym_utils
 from torch_tpu._internal.compile.dynamic import view_decomposition as decompose
+from torch_tpu._internal.compile.dynamic import wide_plane_bounds
 from torch_tpu._internal.compile.dynamic.output_sym_shape import OutputSymShape
 from torch_tpu._internal.compile.dynamic.symbol_bounds import SymbolBounds
 from torch_tpu._internal.benchmarks import xprof_adapter
@@ -54,6 +55,30 @@ class _TensorInfo(NamedTuple):
 
   shape: list[int]
   dtype: torch.dtype
+
+
+def _validate_nonzero_dynamic_tensor(idx: int, arg: torch.Tensor) -> None:
+  """Rejects zero-element dynamic inputs without adding ShapeEnv guards."""
+  if any(sym_utils.is_statically_equal(dim, 0) for dim in arg.shape):
+    raise NotImplementedError(
+        f"Zero-element dynamic input tensor at position {idx} (shape"
+        f" {list(arg.shape)}) is not supported in dynamic shapes compilation."
+        " Please set torch.compile(..., dynamic=False, ...) and try again."
+    )
+
+
+def validate_dynamic_example_inputs(example_inputs: Sequence[Any]) -> None:
+  """Validates dynamic tensor example inputs without adding ShapeEnv guards.
+
+  Args:
+    example_inputs: Traced example inputs passed to the dynamic compiler.
+
+  Raises:
+    NotImplementedError: If a dynamic tensor input has a static zero dimension.
+  """
+  for idx, arg in enumerate(example_inputs):
+    if isinstance(arg, torch.Tensor) and sym_utils.has_dynamic_shape(arg):
+      _validate_nonzero_dynamic_tensor(idx, arg)
 
 
 class DynamicTpuCompiledExecutable(compiler.CompiledArtifact):
@@ -130,13 +155,11 @@ class DynamicTpuCompiledExecutable(compiler.CompiledArtifact):
       self._backend_device = torch.accelerator.current_accelerator()
     return self._backend_device
 
-  def _get_dynamic_input_tensors(
+  def _validate_dynamic_input_tensors(
       self,
       args: Sequence[Any],
-  ) -> Sequence[torch.Tensor]:
-    """Returns dynamic input tensors and validates they are on device."""
-    tensor_args = []
-
+  ) -> None:
+    """Validates that dynamic input tensors are on TPU and non-empty."""
     for idx in self._dynamic_input_indices:
       arg = args[idx]
       if arg.device.type == "cpu":
@@ -144,9 +167,7 @@ class DynamicTpuCompiledExecutable(compiler.CompiledArtifact):
             "CPU tensors are not supported in dynamic shapes compilation,"
             " please move inputs to TPU."
         )
-      tensor_args.append(arg)
-
-    return tensor_args
+      _validate_nonzero_dynamic_tensor(idx, arg)
 
   def _compile_and_execute_pad_subgraph(
       self,
@@ -211,12 +232,13 @@ class DynamicTpuCompiledExecutable(compiler.CompiledArtifact):
     assert all(x is not None for x in outputs), "Not all outputs were filled"
     return outputs
 
-  def _prepare_input_packing_plan(self):
+  def _prepare_input_packing_plan(self) -> None:
     self._static_tensor_map = []
     self._dynamic_tensor_map = []
     self._dynamic_scalar_map = []
     self._static_scalar_map = []
     self._dynamic_input_indices = []
+    self._dynamic_target_indices: set[int] = set()
     self._bucket_dynamic_tensor_bounds = [
         [b for b in spec.model_input_bounds if b is not None]
         for spec in self._bucket_specs
@@ -240,9 +262,13 @@ class DynamicTpuCompiledExecutable(compiler.CompiledArtifact):
           self._symbol_to_input_loc[sym_expr] = idx
       elif isinstance(arg, torch.Tensor):
         if sym_utils.has_dynamic_shape(arg):
-          self._dynamic_tensor_map.append((pad_idx, target_idx))
           self._dynamic_input_indices.append(idx)
-          pad_idx += 1
+          self._dynamic_target_indices.add(target_idx)
+          if self._use_pad_subgraph:
+            self._dynamic_tensor_map.append((pad_idx, target_idx))
+            pad_idx += 1
+          else:
+            self._static_tensor_map.append((idx, target_idx))
         else:
           self._static_tensor_map.append((idx, target_idx))
       else:
@@ -251,9 +277,6 @@ class DynamicTpuCompiledExecutable(compiler.CompiledArtifact):
       target_idx += 1
 
     self._model_inputs_template_length = target_idx
-    self._dynamic_target_indices = {
-        target_idx for _, target_idx in self._dynamic_tensor_map
-    }
     self._symbol_bucket_uppers: list[tuple[int, tuple[int, ...]]] = [
         (
             arg_idx,
@@ -296,7 +319,7 @@ class DynamicTpuCompiledExecutable(compiler.CompiledArtifact):
   def _get_model_inputs(
       self,
       args: Sequence[Any],
-      pad_outputs: Sequence[torch.Tensor],
+      pad_outputs: Sequence[torch.Tensor] = (),
   ) -> Sequence[Any]:
     """Assembles the actual runtime inputs for the model executable.
 
@@ -414,12 +437,63 @@ class DynamicTpuCompiledExecutable(compiler.CompiledArtifact):
 
     return tuple(outputs_list) if isinstance(outputs, tuple) else outputs_list
 
+  def _find_wide_bucket_plane_overflow(
+      self,
+      bucket_idx: int,
+      argument_layouts: Sequence[Sequence[int]] | None,
+  ) -> str | None:
+    """Returns an error message if a wide dynamic bucket input hits 2 GiB.
+
+    Args:
+      bucket_idx: Index into `self._bucket_specs`.
+      argument_layouts: Resolved per-tensor minor-to-major layouts aligned with
+        tensor entries in `spec.bounded_model_inputs`, or `None`.
+
+    Returns:
+      The formatted error message for the first overflowing wide dynamic input,
+      or `None` if all wide dynamic inputs fit below 2 GiB.
+    """
+    spec = self._bucket_specs[bucket_idx]
+    tensor_idx = 0
+    for val, bounds in zip(
+        spec.bounded_model_inputs, spec.model_input_bounds, strict=True
+    ):
+      if not isinstance(val, torch.Tensor):
+        continue
+      arg_layout = None
+      if (
+          argument_layouts is not None
+          and tensor_idx < len(argument_layouts)
+          and argument_layouts[tensor_idx]
+      ):
+        arg_layout = list(argument_layouts[tensor_idx])
+      tensor_idx += 1
+      if bounds is None or val.dtype.itemsize not in (8, 16):
+        continue
+      bounded_shape = list(val.shape)
+      plane_bytes = wide_plane_bounds.max_padded_plane_bytes(
+          bounded_shape, val.dtype, arg_layout
+      )
+      if (
+          error := wide_plane_bounds.wide_plane_overflow_error(
+              "input", val.dtype, bounded_shape, plane_bytes
+          )
+      ) is not None:
+        return error
+    return None
+
   def _compile_bucket(
       self,
       bucket_idx: int,
       argument_layouts: Sequence[Sequence[int]] | None = None,
   ) -> compiler.CompiledArtifact:
     """Compiles the pre-transformed FX graph for `bucket_idx` and `argument_layouts`."""
+    if (
+        overflow_error := self._find_wide_bucket_plane_overflow(
+            bucket_idx, argument_layouts
+        )
+    ) is not None:
+      raise NotImplementedError(overflow_error)
     with xprof_adapter.TraceMe(
         "DynamicTpuCompiledExecutable._compile_bucket",
         bucket_idx=bucket_idx,
@@ -472,7 +546,13 @@ class DynamicTpuCompiledExecutable(compiler.CompiledArtifact):
         )
         for lookahead_idx in range(bucket_idx + 1, max_lookahead_idx):
           lookahead_cache_key = (lookahead_idx, layout_key)
-          if lookahead_cache_key not in self._model_executables:
+          if (
+              lookahead_cache_key not in self._model_executables
+              and self._find_wide_bucket_plane_overflow(
+                  lookahead_idx, argument_layouts
+              )
+              is None
+          ):
             logging.debug(
                 "[DynamicTpuBackend] Issuing async lookahead compilation for"
                 " bucket %d, layouts: %s.",
@@ -500,6 +580,11 @@ class DynamicTpuCompiledExecutable(compiler.CompiledArtifact):
         self._unique_output_indices = getattr(
             executable, "unique_output_indices", None
         )
+    except NotImplementedError:
+      self._model_executables.pop(cache_key, None)
+      for lookahead_key in submitted_lookahead_keys:
+        self._model_executables.pop(lookahead_key, None)
+      raise
     except (RuntimeError, ValueError) as e:
       self._model_executables.pop(cache_key, None)
       for lookahead_key in submitted_lookahead_keys:
@@ -537,15 +622,15 @@ class DynamicTpuCompiledExecutable(compiler.CompiledArtifact):
         self._bucket_specs[bucket_idx].symbol_bounds,
     )
 
-    tensor_args = self._get_dynamic_input_tensors(args)
+    self._validate_dynamic_input_tensors(args)
 
     # Run pad subgraph first if needed (for 64-bit/128-bit tensors)
     if self._use_pad_subgraph:
       pad_outputs = self._compile_and_execute_pad_subgraph(
-          tensor_args, bucket_idx
+          [args[idx] for idx in self._dynamic_input_indices], bucket_idx
       )
     else:
-      pad_outputs = tensor_args
+      pad_outputs = ()
 
     # Construct inputs for the model executable
     model_inputs = self._get_model_inputs(args, pad_outputs)

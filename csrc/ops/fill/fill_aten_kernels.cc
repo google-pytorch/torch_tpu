@@ -55,7 +55,7 @@ bool HasBoundedDynamicShape(const at::Tensor& tensor) {
     return false;
   }
   const absl::StatusOr<std::optional<DeviceBufferRef>> buf =
-      GetBufferWithoutCreatingView(tensor);
+      PeekBufferWithoutCreatingView(tensor);
   if (!buf.ok() || !buf->has_value()) {
     return false;
   }
@@ -65,10 +65,7 @@ bool HasBoundedDynamicShape(const at::Tensor& tensor) {
 
 absl::Status FillTensorHelper(at::Tensor& self, const at::Tensor& fill_value,
                               OpParamCacheKeys param_keys) {
-  auto out_aten_type = self.scalar_type();
-  TT_RET_CHECK(out_aten_type != at::ScalarType::ComplexDouble,
-               error::kPythonNotImplementedError)
-      << ToString(at::ScalarType::ComplexDouble) << " dtype is not supported";
+  const auto out_aten_type = self.scalar_type();
   TT_ASSIGN_OR_RETURN(mlir::ElementType out_mlir_element_type,
                       ConvertTo<mlir::ElementType>(out_aten_type));
 
@@ -141,6 +138,8 @@ at::Tensor& AtenFillScalar_(at::Tensor& self, const at::Scalar& fill_value) {
   auto promoted_fill_value = PromoteScalar(fill_value);
   TT_KERNEL(OpName::kFill_Scalar, param_keys, (self, promoted_fill_value), {
     auto out_aten_type = self.scalar_type();
+    // TODO(cbasile): Reject complex scalar fills into real dtypes in eager mode
+    // to match CUDA instead of letting MakeBuffer truncate the imaginary part.
     TT_ASSIGN_OR_THROW(at::Tensor fill_value_tensor,
                        promoted_fill_value.GetTensor(out_aten_type));
     TT_THROW_IF_ERROR(

@@ -20,10 +20,12 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <string_view>
 #include <vector>
 
 #include "ATen/core/ATen_fwd.h"
 #include "absl/log/absl_check.h"
+#include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "csrc/common/dimension_types.h"
 #include "csrc/common/error_utils.h"
@@ -54,12 +56,9 @@ absl::StatusOr<BatchInput> CreateBatchInput(mlir::MlirOp input,
       << spatial_dim_count + 2 << "D (batch mode) tensor for input, got "
       << num_dims << "D tensor";
 
-  // If the input doesn't have a batch dimension, add a size 1 batch dimension
+  // If the input doesn't have a batch dimension, add a size 1 batch dimension.
   if (num_dims == spatial_dim_count + 1) {
-    Dimensions new_shape = {1};
-    new_shape.insert(new_shape.end(), input_type.getShape().begin(),
-                     input_type.getShape().end());
-    auto batch_input = mlir::stablehlo::Reshape(input, new_shape);
+    TT_ASSIGN_OR_RETURN(mlir::MlirOp batch_input, Unsqueeze(input, 0));
     return BatchInput{batch_input, num_dims};
   }
   return BatchInput{input, num_dims};
@@ -88,11 +87,28 @@ mlir::MlirOp RemoveTrivialBatch(mlir::MlirOp batch_op,
     return batch_op;
   }
 
-  const mlir::RankedTensorType current_type = GetTensorTypeOrDie(batch_op);
-  llvm::SmallVector<int64_t> squeezed_shape;
-  squeezed_shape.append(current_type.getShape().begin() + 1,
-                        current_type.getShape().end());
-  return mlir::stablehlo::Reshape(batch_op, squeezed_shape);
+  absl::StatusOr<mlir::MlirOp> squeezed = Squeeze(batch_op, {0});
+  ABSL_CHECK_OK(squeezed.status());  // CRASH_OK=dim 0 is valid for batch_op.
+  return *squeezed;
+}
+
+// TODO: b/449736443 - Support bounded dynamic spatial dimensions in
+// adaptive_avg_pool*d (bypassing the divisible ReduceWindow fast path and
+// computing the 1D weight matrix from GetDimensionSize at runtime).
+absl::Status ValidateStaticSpatialDims(const mlir::RankedTensorType tensor_type,
+                                       const int64_t spatial_dim_count,
+                                       const std::string_view tensor_name) {
+  const int64_t rank = tensor_type.getRank();
+  ABSL_CHECK_GE(rank, spatial_dim_count)  // CRASH_OK
+      << "Expected tensor rank to be at least spatial_dim_count. This is a "
+         "TorchTPU bug.";
+  for (int64_t d = rank - spatial_dim_count; d < rank; ++d) {
+    TT_RET_CHECK(!tensor_type.isDynamicDim(d),
+                 error::kPythonNotImplementedError)
+        << "expected spatial dimensions of " << tensor_name
+        << " to have static sizes, got dynamic size";
+  }
+  return absl::OkStatus();
 }
 
 namespace {

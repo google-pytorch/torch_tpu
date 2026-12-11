@@ -68,11 +68,7 @@ jobs:
           fetch-depth: 2
       - name: Inspect PR diff for wheel-affecting changes
         id: check_diff
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-          HEAD_SHA: ${{ github.sha }}
-          FORCE_BUILD: ${{ contains(github.event.pull_request.labels.*.name, 'ci:force-wheel-build') || contains(github.event.pull_request.labels.*.name, 'ci:disable-bazel-diff') }}
-        run: ci/check_wheel_diff.sh
+        uses: ./.github/actions/docs-only-check
 
   # Presubmit coverage for the local-torch build: build the wheel against a
   # local PyTorch and run the wheel smoke tests on every PR that can affect
@@ -92,7 +88,7 @@ jobs:
     # local-torch build on real TPUs.
     runs-on: linux-x86-n4-16
     container:
-      image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build@sha256:dddf008479144c57182b56a6d00bfc1f38f8f2ef206e2bc26ff6c0a401ded47e"  # Tag infrastructure-public-image-083516c6af6a (built 2026-10-13)
+      image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build@sha256:b2c17f237085d2c4da3934d5b1a3e0c776e032a1e6720050d4fd64b99384e449"  # Tag infrastructure-public-image-ba4c011a794e (built 2026-11-30)
     steps:
       - name: Checkout TorchTPU
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -173,7 +169,7 @@ jobs:
     # See go/ml-github-actions/getting_started/using_runners.md#supported-runner-scale-set.
     runs-on: ${{ matrix.job_info.runner }}
     container:
-      image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build@sha256:dddf008479144c57182b56a6d00bfc1f38f8f2ef206e2bc26ff6c0a401ded47e"  # Tag infrastructure-public-image-083516c6af6a (built 2026-10-13)
+      image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build@sha256:b2c17f237085d2c4da3934d5b1a3e0c776e032a1e6720050d4fd64b99384e449"  # Tag infrastructure-public-image-ba4c011a794e (built 2026-11-30)
     steps:
       # Checkout torch_tpu into its own subdirectory: ${{ github.workspace }}/torch_tpu
       - name: Checkout TorchTPU
@@ -232,10 +228,9 @@ jobs:
             --with bazel-bin/ci/wheel/torch_tpu-*.whl \
             python -c "import torch_tpu; print('Successfully installed TorchTPU against local nightly PyTorch!')"
 
-      # Build on RBE, then run the tests locally, as postsubmit.yml does. A local
-      # unsandboxed build (--config=no_rbe) lets the protobuf headers bundled in
-      # torch/include shadow @com_google_protobuf and fails to compile.
-      # TODO(b/584611278): Fix the shadowing for unsandboxed local_torch builds.
+      # Split `bazel build` and `bazel test` into two invocations so `build`
+      # compiles on RBE (tensorflow-testing) and `test` reads/writes cached
+      # TestRunner results in ml-oss-rbe-testing, matching postsubmit.yml.
       - name: Build Test Targets
         working-directory: ${{ github.workspace }}/torch_tpu
         run: |

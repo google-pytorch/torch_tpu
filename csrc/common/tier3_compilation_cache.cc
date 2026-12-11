@@ -16,7 +16,6 @@
 
 #include "csrc/common/tier3_compilation_cache.h"
 
-#include <optional>
 #include <string>
 #include <string_view>
 
@@ -27,12 +26,10 @@
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
 #include "csrc/common/cache_key.h"
-#include "csrc/common/compilation.h"
 #include "csrc/common/compilation_cache_utils.h"
 #include "csrc/common/env_vars.h"
 #include "csrc/common/error_utils.h"
 #include "csrc/common/tier2_compilation_cache.h"
-#include "xla/pjrt/pjrt_device_dimensions.h"
 #include "xla/tsl/platform/env.h"
 
 namespace torch_tpu {
@@ -84,10 +81,7 @@ std::string GetTier3CacheEntryPath(const CompilationCacheKey& key) {
                       kTier3CacheFileExtension);
 }
 
-absl::StatusOr<SharedLoadedExecutableWithMetadata> GetFromTier3Cache(
-    const CompilationCacheKey& key,
-    const std::optional<xla::PjRtDeviceDimensions>& subslice_origin) {
-  // Read the cache file into a char buffer.
+absl::StatusOr<std::string> ReadFromTier3Cache(const CompilationCacheKey& key) {
   const std::string cache_entry_path = GetTier3CacheEntryPath(key);
   ABSL_VLOG(1) << "Reading tier-3 cache for key " << key << " at path "
                << cache_entry_path;
@@ -99,10 +93,7 @@ absl::StatusOr<SharedLoadedExecutableWithMetadata> GetFromTier3Cache(
 
   ABSL_VLOG(1) << "Read " << data.size() << " bytes from tier-3 cache for key "
                << key << " at path " << cache_entry_path;
-
-  // Load the executable from the char buffer.
-  return LoadSerializedExecutable(CacheTier::kTier3, key, data,
-                                  subslice_origin);
+  return data;
 }
 
 }  // namespace torch_tpu

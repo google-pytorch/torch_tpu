@@ -143,6 +143,10 @@ absl::Status EagerlyExecuteCurrentStream(
     GraphSplitMode mode = GraphSplitMode::kSplitGraph,
     absl::Span<const SharedDeviceBufferList> must_materialize = {});
 
+// Invalidates the active graph capture and returns the error for attempting to
+// materialize tensors or synchronize streams while a graph capture is active.
+absl::Status InvalidateGraphCaptureOnMaterialize();
+
 }  // namespace torch_tpu
 
 #endif  // TORCH_TPU_CSRC_EAGER_MATERIALIZE_H_

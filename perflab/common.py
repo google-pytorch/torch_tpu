@@ -37,10 +37,13 @@ def prepare_inputs(model: Any, inputs: Any) -> None:
     if isinstance(t, torch.Tensor) and not t.is_meta and id(t) not in seen:
       seen.add(id(t))
       with torch.no_grad():
-        # TODO(basioli) Remove +0 once we fix the full reinterpret view path.
-        t.data = (
-            torch.clone(t.data, memory_format=torch.contiguous_format) + 0
-        ).to(t.dtype)
+        cloned = torch.clone(t.data, memory_format=torch.contiguous_format)
+        if t.dtype.is_floating_point and t.dtype.itemsize < 2:
+          # Sub-16-bit float dtypes (FP8/E8M0/FP4) do not support `add`.
+          t.data = cloned
+        else:
+          # TODO(basioli) Remove +0 once we fix the full reinterpret view path.
+          t.data = (cloned + 0).to(t.dtype)
     return t
 
   if isinstance(model, torch.nn.Module):

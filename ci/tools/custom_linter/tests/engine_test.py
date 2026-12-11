@@ -632,6 +632,11 @@ _RULE_EXAMPLES: Final[Mapping[str, _RuleExample]] = {
         bad='warnings.warn("x")\n',
         good='warnings.warn("x")  # RAW_WARNINGS_OK=r\n',
     ),
+    "CheckPythonRawRaise": _RuleExample(
+        path="ops/a.py",
+        bad='raise ValueError("x")\n',
+        good='raise ValueError("x")  # RAW_RAISE_OK=r\n',
+    ),
     "CheckOpFileName": _RuleExample(
         path="csrc/ops/addkernel.cc",
         bad="x\n",
@@ -865,6 +870,11 @@ _RULE_EXAMPLES: Final[Mapping[str, _RuleExample]] = {
         bad="PYBIND11_MODULE(foo, m) {}\n",
         good="PYBIND11_MODULE(foo, m) {}  // RAW_PYBIND_OK=r\n",
     ),
+    "CheckPyBindEnum": _RuleExample(
+        path="csrc/a.cc",
+        bad='py::enum_<Foo>(m, "Foo");\n',
+        good='py::enum_<Foo>(m, "Foo");  // PYBIND_ENUM_OK=r\n',
+    ),
     "CheckDefaultRefLambdaCapture": _RuleExample(
         path="csrc/a.cc",
         bad="auto fn = [&]() {};\n",
@@ -931,6 +941,11 @@ _RULE_EXAMPLES: Final[Mapping[str, _RuleExample]] = {
         path="tests/errors_test.py",
         bad='self.assert_error(fn, tpu="a\\\\b")\n',
         good='self.assert_error(fn, tpu=r"a\\\\b")\n',
+    ),
+    "CheckAssertRaisesInErrorTests": _RuleExample(
+        path="tests/errors_test.py",
+        bad="self.assertRaises(ValueError)\n",
+        good="self.assertRaises(ValueError)  # ASSERT_RAISES_OK=r\n",
     ),
     "CheckAssertRaises": _RuleExample(
         path="tests/ops_test.py",

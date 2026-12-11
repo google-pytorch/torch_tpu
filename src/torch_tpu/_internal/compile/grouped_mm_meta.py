@@ -21,15 +21,12 @@ upstream's meta. Checks mirror `ValidateGroupedMmInputs`, `ScaledGroupedMm`, and
 eager and compile agree.
 """
 
-from collections.abc import Callable, Sequence
-from typing import Any
+from collections.abc import Sequence
 
 import torch
-from torch import _meta_registrations
-from torch_tpu._internal import warnings
-from torch_tpu._internal.utils import tt_warnings
+from torch_tpu._internal.compile import meta_registration_overrides
 
-_meta_lib: torch.library.Library | None = None
+_registered = False
 
 
 def _check(
@@ -253,52 +250,16 @@ def _tpu_scaled_grouped_mm_meta(
   return self.new_empty(out_size, dtype=target_dtype)
 
 
-def _install_meta_override(
-    op: torch._ops.OpOverload,  # pylint: disable=protected-access
-    tpu_fn: Callable[..., torch.Tensor],
-) -> None:
-  """Installs `tpu_fn` as the Meta override for `op` on TPU tensors."""
-  assert _meta_lib is not None
-  meta_key = torch._C.DispatchKey.Meta  # pylint: disable=protected-access
-  upstream_meta = op.py_kernels.pop(meta_key, None)
-  if upstream_meta is None:
-    # Don't break `import torch` on torch versions without this meta; the
-    # grouped_mm meta tests catch the drift.
-    tt_warnings.warn(
-        f"torch {torch.__version__} has no Python meta for {op}; TPU"
-        " grouped_mm meta override not installed.",
-        warnings.TORCH_TPU,
-    )
-    return
-
-  def _meta_wrapper(
-      self: torch.Tensor, *args: Any, **kwargs: Any
-  ) -> torch.Tensor:
-    # FakeTensors report `meta` as their device here; `device_hint` returns
-    # the fake device.
-    if _meta_registrations.device_hint(self) != "tpu":
-      return upstream_meta(self, *args, **kwargs)
-    return tpu_fn(self, *args, **kwargs)
-
-  # Upstream registers its meta both as a dispatcher Meta kernel and as a
-  # Python-dispatcher kernel (see `activate_meta()`); replace both. Older torch
-  # defaults `allow_override` to False.
-  _meta_lib.impl(op, _meta_wrapper, allow_override=True)
-  op.py_impl(meta_key)(_meta_wrapper)
-
-
 def register() -> None:
   """Replaces `_grouped_mm` and `_scaled_grouped_mm` Meta kernels for TPU."""
-  global _meta_lib
-  if _meta_lib is not None:
+  global _registered
+  if _registered:
     return
-  _meta_lib = torch.library.Library("aten", "IMPL", "Meta")
+  _registered = True
 
-  _install_meta_override(
-      torch.ops.aten._grouped_mm.default,  # pylint: disable=protected-access
-      _tpu_grouped_mm_meta,
+  meta_registration_overrides.register_meta_override(
+      "_grouped_mm", _tpu_grouped_mm_meta, tpu_only=True
   )
-  _install_meta_override(
-      torch.ops.aten._scaled_grouped_mm.default,  # pylint: disable=protected-access
-      _tpu_scaled_grouped_mm_meta,
+  meta_registration_overrides.register_meta_override(
+      "_scaled_grouped_mm", _tpu_scaled_grouped_mm_meta, tpu_only=True
   )

@@ -1,0 +1,920 @@
+/*
+ * Copyright 2026 Google LLC
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+#include "csrc/eager/tpu_graph.h"
+
+#include <cstddef>
+#include <cstdint>
+#include <iterator>
+#include <memory>
+#include <optional>
+#include <string>
+#include <thread>  // NOLINT(build/c++11)
+#include <utility>
+#include <variant>
+#include <vector>
+
+#include "absl/base/nullability.h"
+#include "absl/base/thread_annotations.h"
+#include "absl/cleanup/cleanup.h"
+#include "absl/container/flat_hash_map.h"
+#include "absl/container/flat_hash_set.h"
+#include "absl/log/absl_check.h"
+#include "absl/status/status.h"
+#include "absl/status/statusor.h"
+#include "absl/strings/str_cat.h"
+#include "absl/synchronization/mutex.h"
+#include "absl/types/span.h"
+#include "csrc/common/macro_utils.h"
+#include "mlir/IR/MLIRContext.h"
+#if TT_TORCH_VERSION_GE(2, 12)
+#include "ATen/core/GraphImplInterface.h"
+#endif
+#include "ATen/core/TensorBody.h"
+#include "c10/core/Allocator.h"
+#include "c10/core/Device.h"
+#include "c10/core/DeviceGuard.h"
+#include "c10/core/Storage.h"
+#include "c10/core/Stream.h"
+#include "c10/core/impl/COW.h"
+#include "csrc/common/cache_key.h"
+#include "csrc/common/compilation.h"
+#include "csrc/common/compilation_spec.h"
+#include "csrc/common/error_utils.h"
+#include "csrc/common/layout_utils.h"
+#include "csrc/common/shape.h"
+#include "csrc/common/utils.h"
+#include "csrc/common/warnings.h"
+#include "csrc/eager/current_stream.h"
+#include "csrc/eager/device_buffer.h"
+#include "csrc/eager/device_buffer_utils.h"
+#include "csrc/eager/eager_mode.h"
+#include "csrc/eager/events_queue.h"
+#include "csrc/eager/execution_task.h"
+#include "csrc/eager/graph_capture_state.h"
+#include "csrc/eager/graph_capture_storage.h"
+#include "csrc/eager/host_allocator.h"
+#include "csrc/eager/materialize.h"
+#include "csrc/eager/split_traversal.h"
+#include "csrc/eager/structured_log_buffer.h"
+#include "csrc/eager/tensor_to_buffer.h"
+#include "csrc/eager/traversal.h"
+#include "csrc/eager/traversal_utils.h"
+#include "csrc/ops/stride/stride_helper.h"
+#include "csrc/pjrt/pjrt_transfer.h"
+#include "torch/headeronly/core/DeviceType.h"
+#include "xla/layout.h"
+#include "xla/tsl/platform/env.h"
+
+namespace torch_tpu {
+
+#if TT_TORCH_VERSION_GE(2, 12)  // See tpu_graph.h.
+
+namespace {
+
+struct CapturedWriteNodes {
+  absl::flat_hash_set<const DeviceBufferList*> write_nodes;
+  std::vector<SharedDeviceBufferList> pending_constants;
+};
+
+// Collects the deferred DeviceBufferLists written to tensor storages during
+// capture, plus standalone deferred constants that must be materialized.
+CapturedWriteNodes CollectCapturedWriteNodes(
+    const CapturedGraphStorages& captured) {
+  CapturedWriteNodes result;
+  for (const CapturedStorageWrite& write : captured.writes) {
+    const DeviceBufferRef& buffer = write.final_buffer;
+    if (!buffer.is_deferred()) {
+      continue;
+    }
+    const SharedDeviceBufferList& node = buffer.device_buffer_list();
+    if (!result.write_nodes.insert(node.get()).second) {
+      continue;
+    }
+    if (node->is_constant()) {
+      result.pending_constants.push_back(node);
+    }
+  }
+  return result;
+}
+
+// Builds full-graph traversals for one drained `EagerExecution` block, ensuring
+// every captured storage write and (when `pending_constants` is non-null) any
+// standalone captured constants are marked must-materialize.
+std::vector<absl_nonnull std::unique_ptr<Traversal>> BuildEagerBlockTraversals(
+    EagerExecution eager,
+    const absl::flat_hash_set<const DeviceBufferList*>& write_nodes,
+    std::vector<SharedDeviceBufferList>* absl_nullable pending_constants,
+    const SkinnySparseCoreOffload skinny_offload) {
+  std::vector<SharedDeviceBufferList> block_must_materialize =
+      std::move(eager.must_materialize);
+  absl::flat_hash_set<const DeviceBufferList*> seen;
+  seen.reserve(block_must_materialize.size() + write_nodes.size());
+  for (const SharedDeviceBufferList& node : block_must_materialize) {
+    seen.insert(node.get());
+  }
+  for (const SharedDeviceBufferList& node : eager.must_execute) {
+    if (write_nodes.contains(node.get()) && seen.insert(node.get()).second) {
+      block_must_materialize.push_back(node);
+    }
+  }
+  if (pending_constants != nullptr) {
+    for (SharedDeviceBufferList& constant : *pending_constants) {
+      if (seen.insert(constant.get()).second) {
+        block_must_materialize.push_back(std::move(constant));
+      }
+    }
+    pending_constants->clear();
+  }
+  return PrepareTraversals(
+      std::move(eager.must_execute), block_must_materialize,
+      PrepareTraversalsOptions{
+          .graph_split_mode = GraphSplitMode::kFullGraph,
+          .core_pinning_mode = eager.core_pinning_mode,
+          .skinny_sparse_core_offload_mode = skinny_offload,
+      });
+}
+
+// Validates that every drained work item is an `EagerExecution`, collects them
+// in order, and returns the root stream's core pinning mode.
+std::pair<std::vector<EagerExecution>,  // STD_PAIR_OK=file-local helper.
+          CorePinningMode>
+ExtractEagerExecutions(std::vector<StreamWork> drained_streams,
+                       c10::StreamId root_stream_id) {
+  std::vector<EagerExecution> eager_items;
+  CorePinningMode root_core_pinning_mode = CorePinningMode::kUnpinned;
+  for (StreamWork& sw : drained_streams) {
+    if (sw.stream_id == root_stream_id) {
+      root_core_pinning_mode = sw.core_pinning_mode;
+    }
+    for (auto& item : sw.work_items) {
+      // TODO(cbasile): Support non-eager work items (compiled executions,
+      // cross-stream waits, and snapshots) in captured graphs.
+      auto* eager = std::get_if<EagerExecution>(&item);
+      TT_CHECK_THROW(  // ERROR_COV_INFEASIBLE=materialize.cc rejects non-eager
+                       // work items during capture.
+          eager != nullptr, error::kPythonNotImplementedError)
+          << "capturing non-eager work items in a graph is not implemented yet";
+      eager_items.push_back(std::move(*eager));
+    }
+  }
+  return {std::move(eager_items), root_core_pinning_mode};
+}
+
+// Converts drained `EagerExecution` work items (plus any standalone captured
+// constants written to storages) into full-graph traversals.
+std::vector<absl_nonnull std::unique_ptr<Traversal>> ExtractCapturedTraversals(
+    std::vector<StreamWork> drained_streams, c10::StreamId root_stream_id,
+    const CapturedGraphStorages& captured) {
+  auto [write_nodes, pending_constants] = CollectCapturedWriteNodes(captured);
+  auto [eager_items, root_core_pinning_mode] =
+      ExtractEagerExecutions(std::move(drained_streams), root_stream_id);
+
+  const SkinnySparseCoreOffload skinny_offload =
+      GetSkinnySparseCoreOffloadMode();
+  std::vector<absl_nonnull std::unique_ptr<Traversal>> traversals;
+  for (size_t i = 0; i < eager_items.size(); ++i) {
+    std::vector<absl_nonnull std::unique_ptr<Traversal>> block_traversals =
+        BuildEagerBlockTraversals(
+            std::move(eager_items[i]), write_nodes,
+            i + 1 == eager_items.size() ? &pending_constants : nullptr,
+            skinny_offload);
+    traversals.insert(traversals.end(),
+                      std::make_move_iterator(block_traversals.begin()),
+                      std::make_move_iterator(block_traversals.end()));
+  }
+
+  if (!pending_constants.empty()) {
+    std::vector<absl_nonnull std::unique_ptr<Traversal>> const_traversals =
+        PrepareTraversals(
+            /*must_execute=*/{}, pending_constants,
+            PrepareTraversalsOptions{
+                .graph_split_mode = GraphSplitMode::kFullGraph,
+                .core_pinning_mode = root_core_pinning_mode,
+                .skinny_sparse_core_offload_mode = skinny_offload,
+            });
+    traversals.insert(traversals.end(),
+                      std::make_move_iterator(const_traversals.begin()),
+                      std::make_move_iterator(const_traversals.end()));
+  }
+  return traversals;
+}
+
+// Returns the current buffer of `storage`, an input of the graph, interpreted
+// with the shape and element type of `placeholder`, which stood for the
+// contents of `storage` during capture.
+absl::StatusOr<DeviceBufferRef> ReadStorageInput(
+    const c10::Storage& storage, const DeviceBufferRef& placeholder) {
+  TT_ASSIGN_OR_RETURN(DeviceBufferRef buffer, GetBaseBuffer(storage));
+  const size_t buffer_bytes = PhysicalByteSize(buffer);
+  const size_t placeholder_bytes = PhysicalByteSize(placeholder);
+  TT_RET_CHECK(buffer_bytes == placeholder_bytes, error::kFailedPrecondition)
+      << "cannot replay a graph because an input tensor storage was resized "
+      << "from " << placeholder_bytes << " to " << buffer_bytes
+      << " bytes after capture";
+  TT_RET_CHECK(buffer.is_pinned_host() == placeholder.is_pinned_host(),
+               error::kFailedPrecondition)
+      << "cannot replay a graph because an input tensor's host-pinning "
+         "placement changed after capture";
+  // The stages were compiled for the placeholder's on-device layout; fail
+  // before any stage runs if the input's layout changed (normalizing default
+  // layouts and optional CustomLayout fields via XLA layout resolution). Each
+  // stage's `ExecutionTask` also validates argument layouts
+  // (`ArgumentLayoutValidation::kValidate`) as a backstop.
+  if (buffer.dimensions() == placeholder.dimensions() &&
+      buffer.element_type() == placeholder.element_type()) {
+    if (buffer.shape().layout() != placeholder.shape().layout()) {
+      TT_ASSIGN_OR_RETURN(
+          const std::vector<xla::Layout> resolved_layouts,
+          ResolveXlaLayouts({buffer.shape(), placeholder.shape()}));
+      TT_RET_CHECK(resolved_layouts[0] == resolved_layouts[1],
+                   error::kFailedPrecondition)
+          << "cannot replay a graph because an input tensor's on-device layout "
+             "changed after capture";
+    }
+    return buffer;
+  }
+  // Writing through a view of a different shape or element type can replace
+  // the base buffer of a storage with one of that shape or element type.
+  const absl::Span<const int64_t> sizes = placeholder.dimensions();
+  TT_ASSIGN_OR_RETURN(
+      DeviceBufferRef view_ref,
+      CreateViewDeviceBufferRef(
+          std::move(buffer),
+          TpuLayout{.sizes = CopyIntVector(sizes),
+                    .strides = CalculateStridesContiguous(sizes),
+                    .storage_offset = 0,
+                    .element_type = placeholder.element_type()},
+          /*view_is_conj=*/false, DonateBase::kDoNotDonate));
+  if (placeholder.shape().layout().has_value()) {
+    view_ref.set_layout(*placeholder.shape().layout());
+  }
+  return view_ref;
+}
+
+struct EndedCaptureSession {
+  CapturedGraphStorages captured;
+  std::vector<StreamWork> drained_streams;
+};
+
+// Ends storage tracking, drains captured stream work, and clears process-wide
+// capture state (if `capture_id` is still active).
+EndedCaptureSession EndCaptureSessionImpl(DeviceStreamId stream,
+                                          uint64_t capture_id) {
+  EndedCaptureSession ended;
+  ended.captured = EndGraphCaptureStorageTracking(capture_id);
+  // Drop captured operations and clear active capture state only if this
+  // session is still the active capture (e.g. not cleared by
+  // `ClearAllStreams()`).
+  if (GetActiveGraphCaptureId() == capture_id) {
+    ended.drained_streams = DrainCapturedDeviceWork(stream.device_index);
+    EndActiveGraphCapture();
+  }
+  return ended;
+}
+
+bool HasCapturedCowStorage(const CapturedGraphStorages& captured) {
+  for (const CapturedStorageWrite& write : captured.writes) {
+    if (c10::impl::cow::is_cow_data_ptr(write.storage.data_ptr())) {
+      return true;
+    }
+  }
+  for (const auto& [placeholder, storage] : captured.placeholder_to_storage) {
+    if (c10::impl::cow::is_cow_data_ptr(storage.data_ptr())) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// Checks that `host` can still be copied cleanly into its captured host input.
+absl::Status ValidateHostInput(const at::Tensor& host) {
+  // Resizing the storage of `host` after capture, e.g. through another tensor
+  // that shares it, can leave fewer bytes than the copy reads.
+  const size_t storage_bytes = host.storage().nbytes();
+  const size_t required_bytes =
+      host.storage_offset() * host.element_size() + host.nbytes();
+  TT_RET_CHECK(required_bytes <= storage_bytes, error::kFailedPrecondition)
+      << "cannot replay a graph because the storage of a pinned CPU tensor "
+         "that capture copied to the device was resized to "
+      << storage_bytes << " bytes after capture, but the copy reads "
+      << required_bytes << " bytes";
+  TT_RET_CHECK(IsTpuPinnedPtr(host.storage().data_ptr().get()),
+               error::kFailedPrecondition)
+      << "cannot replay a graph because a CPU tensor that capture copied to "
+         "the device is no longer pinned";
+  return absl::OkStatus();
+}
+
+// Schedules the device transfer of the validated pinned CPU tensor `host` using
+// the capture-time `layout` rather than any ambient replay-time
+// `LayoutContextState`.
+absl::StatusOr<DeviceBufferRef> ScheduleHostInput(
+    const at::Tensor& host, const DeviceBufferRef& placeholder,
+    const std::optional<std::shared_ptr<const xla::Layout>>& layout) {
+  const void* const pinned_ptr = host.storage().data_ptr().get();
+  // `HostToDeviceTransfer` retains `pinned_ptr` until transfer completion in
+  // both `RunAfter` and `StartTransfer` (and FP4 unpacks synchronously).
+  HostToDeviceTransfer transfer = HostToDeviceTransfer::FromTensorWithLayout(
+      host.const_data_ptr(), pinned_ptr, placeholder.element_type(),
+      placeholder.dimensions(), layout);
+  return ScheduleHostToDeviceTransfer(std::move(transfer));
+}
+
+}  // namespace
+
+void TpuGraphImpl::AbortGraphCapture(const GraphCaptureSession& session) {
+  const EndedCaptureSession ended =
+      EndCaptureSessionImpl(session.stream, session.capture_id);
+  // The callers either cannot raise or raise a more relevant error.
+  ClearCapturedDeferredStorages(ended.captured, StorageClearMode::kAborted)
+      .IgnoreError();  // IGNORE_ERROR_OK=see above
+}
+
+TpuGraphImpl::TpuGraphImpl(const at::GraphImplArgs& args)
+    : keep_graph_(args.keep_graph) {
+  TT_WARN_ONCE(
+      WarningCategory::kExperimentalApi,
+      "torch.accelerator.Graph on TPU is experimental and subject to change.");
+}
+
+TpuGraphImpl::~TpuGraphImpl() {
+  std::optional<GraphCaptureSession> capture;
+  {
+    absl::MutexLock lock(mu_);
+    capture = std::exchange(capture_, std::nullopt);
+  }
+  if (capture.has_value()) {
+    AbortGraphCapture(*capture);
+  }
+}
+
+void TpuGraphImpl::capture_begin(at::MempoolId_t pool,
+                                 at::GraphCaptureMode capture_mode) {
+  TranslateTtErrorToC10Error(&TpuGraphImpl::CaptureBeginImpl, this, pool,
+                             capture_mode);
+}
+
+void TpuGraphImpl::CaptureBeginImpl(at::MempoolId_t pool,
+                                    at::GraphCaptureMode capture_mode) {
+  absl::MutexLock lock(mu_);
+  if (capture_mode == at::GraphCaptureMode::ThreadLocal ||
+      capture_mode == at::GraphCaptureMode::Relaxed) {
+    TT_WARN(WarningCategory::kTorchTpu,
+            "TPU graph capture is process-wide; non-global capture_mode "
+            "behaves like global mode");
+  }
+  if (pool.first != 0 || pool.second != 0) {
+    TT_WARN_ONCE(WarningCategory::kTorchTpu,
+                 "custom graph memory pools are not supported on TPU; "
+                 "ignoring pool argument");
+  }
+  TT_CHECK_THROW(GetEagerMode() != EagerMode::kInternalCompileFxGraph,
+                 error::kFailedPrecondition)
+      << "cannot capture a graph while tracing an FX graph";
+  TT_CHECK_THROW(!capture_.has_value(), error::kFailedPrecondition)
+      << "graph capture is already in progress";
+  // Like CUDAGraph, once capture_begin() starts, reset() is required before
+  // capturing again, even if capture_end() failed.
+  TT_CHECK_THROW(!capture_ended_ && !has_attempted_capture_,
+                 error::kFailedPrecondition)
+      << "this Graph instance already owns a captured graph; call reset() or "
+         "create a new Graph instance before capturing again";
+  TT_CHECK_THROW(!IsGraphCaptureActive(), error::kFailedPrecondition)
+      << "cannot begin a graph capture while another graph capture is in "
+         "progress";
+
+  const DeviceStreamId stream = GetCurrentDeviceStreamId();
+  // Stream 0 is the default stream of every device.
+  TT_CHECK_THROW(stream.stream_id != 0, error::kFailedPrecondition)
+      << "graphs must be captured on a non-default stream (after capture, "
+         "they can be replayed on the default stream)";
+
+  // Flush and synchronize all streams on the active device before starting
+  // graph capture so pre-existing deferred ops do not leak into the captured
+  // graph.
+  TT_ASSIGN_OR_THROW(std::vector<EventSnapshot> snapshots,
+                     MaterializeDevice(stream.device_index,
+                                       MaterializationReason::kExplicitSync,
+                                       GraphSplitMode::kSplitGraph));
+  for (const EventSnapshot& snapshot : snapshots) {
+    TT_THROW_IF_ERROR(snapshot.Synchronize());
+  }
+
+  // Resolve compilation context before activating capture because
+  // `GetCompilationContext()` may throw during initialization.
+  std::shared_ptr<const CompilationContext> compilation_context =
+      GetCompilationContext();
+
+  const std::optional<uint64_t> capture_id = TryBeginActiveGraphCapture(stream);
+  TT_CHECK_THROW(  // ERROR_COV_INFEASIBLE=checked above; race only
+      capture_id.has_value(), error::kFailedPrecondition)
+      << "cannot begin a graph capture while another graph capture is in "
+         "progress";
+  // Nothing below can fail.
+  capture_device_index_ = stream.device_index;
+  BeginGraphCaptureStorageTracking(stream, *capture_id);
+  capture_.emplace(GraphCaptureSession{
+      .stream = stream,
+      .capture_id = *capture_id,
+      .capturing_thread_id = std::this_thread::get_id(),
+  });
+  has_attempted_capture_ = true;
+  compilation_context_ = std::move(compilation_context);
+}
+
+TpuGraphImpl::ArgSource TpuGraphImpl::ResolveCapturedBufferLocked(
+    const DeviceBufferRef& buffer, const CapturedGraphStorages& captured,
+    SourceMap& sources) {
+  if (const auto it = sources.find(buffer); it != sources.end()) {
+    return it->second;
+  }
+  const InputRef input_ref{.input_idx = inputs_.size()};
+  if (const auto storage_it = captured.placeholder_to_storage.find(buffer);
+      storage_it != captured.placeholder_to_storage.end()) {
+    inputs_.push_back(
+        StorageInput{.storage = storage_it->second, .placeholder = buffer});
+  } else if (const auto host_it =
+                 captured.placeholder_to_host_tensor.find(buffer);
+             host_it != captured.placeholder_to_host_tensor.end()) {
+    std::optional<std::shared_ptr<const xla::Layout>> host_layout;
+    if (buffer.shape().layout().has_value()) {
+      host_layout = std::make_shared<const xla::Layout>(
+          ToXlaLayout(*buffer.shape().layout()));
+    }
+    inputs_.push_back(HostInput{.host = host_it->second,
+                                .placeholder = buffer,
+                                .layout = std::move(host_layout)});
+  } else {
+    return PinnedDeviceBufferRef(buffer);
+  }
+  sources.emplace(buffer, input_ref);
+  return input_ref;
+}
+
+TpuGraphImpl::Stage TpuGraphImpl::BuildCapturedStageLocked(
+    size_t stage_idx, std::unique_ptr<Traversal> traversal,
+    const CapturedGraphStorages& captured, SourceMap& sources) {
+  Stage stage;
+  stage.arg_sources.reserve(traversal->arguments().size());
+  for (const DeviceBufferRef& arg : traversal->arguments()) {
+    stage.arg_sources.push_back(
+        ResolveCapturedBufferLocked(arg, captured, sources));
+  }
+
+  const auto& outputs = traversal->outputs();
+  for (size_t out_idx = 0; out_idx < outputs.size(); ++out_idx) {
+    sources.emplace(outputs[out_idx], StageOutputRef{.stage_idx = stage_idx,
+                                                     .output_idx = out_idx});
+  }
+
+  stage.traversal = std::move(traversal);
+  return stage;
+}
+
+void TpuGraphImpl::capture_end() {
+  TranslateTtErrorToC10Error(&TpuGraphImpl::CaptureEndImpl, this);
+}
+
+void TpuGraphImpl::CaptureEndImpl() {
+  absl::MutexLock lock(mu_);
+  TT_CHECK_THROW(capture_.has_value(), error::kFailedPrecondition)
+      << "cannot call capture_end() without a matching capture_begin()";
+  // Like CUDA graph capture, capture continues after a thread or stream
+  // mismatch so that it can still end on the capturing thread and stream.
+  TT_CHECK_THROW(std::this_thread::get_id() == capture_->capturing_thread_id,
+                 error::kFailedPrecondition)
+      << "capture must end on the same thread it began on";
+  const auto [end_device_index, end_stream_id] = GetCurrentDeviceStreamId();
+  TT_CHECK_THROW(end_device_index == capture_->stream.device_index &&
+                     end_stream_id == capture_->stream.stream_id,
+                 error::kFailedPrecondition)
+      << "capture must end on the same device and stream it began on";
+
+  if (GetActiveGraphCaptureId() != capture_->capture_id) {
+    AbortGraphCapture(*capture_);
+    capture_.reset();
+    TT_THROW_IF_ERROR(
+        TT_ERROR(  // ERROR_COV_INFEASIBLE=Internal test stream reset only.
+            error::kFailedPrecondition)
+        << "cannot end graph capture because the capture stream state was "
+           "cleared");
+  }
+
+  const absl::Status capture_error = GetActiveGraphCaptureError();
+  if (!capture_error.ok()) {
+    AbortGraphCapture(*capture_);
+    capture_.reset();
+    TT_THROW_IF_ERROR(
+        TT_ERROR(error::kFailedPrecondition)
+        << "graph capture failed because of an earlier error during capture: "
+        << capture_error.message());
+  }
+
+  const GraphCaptureSession session = *capture_;
+  capture_.reset();
+  EndedCaptureSession ended =
+      EndCaptureSessionImpl(session.stream, session.capture_id);
+
+  // If extracting traversals, clearing deferred storages, or compiling throws,
+  // poison created storages and clear partial graph state while keeping
+  // `has_attempted_capture_` set so `reset()` is still required before
+  // recapturing.
+  absl::Cleanup cleanup_on_failure =
+      [this, &ended]() ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_) {
+        ClearCapturedDeferredStorages(ended.captured,
+                                      StorageClearMode::kAborted)
+            .IgnoreError();  // IGNORE_ERROR_OK=re-throwing primary error.
+        ClearCapturedGraphDataLocked();
+      };
+
+  // Reject tensors that were lazily cloned (`torch._lazy_clone`) during
+  // capture: replay would materialize the original storage away from the clone.
+  TT_CHECK_THROW(!HasCapturedCowStorage(ended.captured),
+                 error::kPythonNotImplementedError)
+      << "cannot capture a graph that lazily clones a tensor";
+
+  // Build traversals before clearing deferred storages so deferred outputs
+  // still reflect their captured state.
+  std::vector<absl_nonnull std::unique_ptr<Traversal>> traversals =
+      ExtractCapturedTraversals(std::move(ended.drained_streams),
+                                session.stream.stream_id, ended.captured);
+  TT_THROW_IF_ERROR(
+      ClearCapturedDeferredStorages(ended.captured, StorageClearMode::kNormal));
+
+  SourceMap sources;
+  inputs_.clear();
+  stages_.clear();
+  stages_.reserve(traversals.size());
+  for (size_t stage_idx = 0; stage_idx < traversals.size(); ++stage_idx) {
+    stages_.push_back(BuildCapturedStageLocked(
+        stage_idx, std::move(traversals[stage_idx]), ended.captured, sources));
+  }
+
+  writes_.clear();
+  writes_.reserve(ended.captured.writes.size());
+  for (const CapturedStorageWrite& write : ended.captured.writes) {
+    writes_.push_back(
+        StorageWrite{.source = ResolveCapturedBufferLocked(
+                         write.final_buffer, ended.captured, sources),
+                     .target = write.storage,
+                     .size_bytes = PhysicalByteSize(write.final_buffer)});
+  }
+
+  has_captured_graph_ = true;
+  if (!keep_graph_) {
+    InstantiateLocked();
+  }
+  capture_ended_ = true;
+  std::move(cleanup_on_failure).Cancel();
+}
+
+void TpuGraphImpl::instantiate() {
+  TranslateTtErrorToC10Error(&TpuGraphImpl::InstantiateImpl, this);
+}
+
+void TpuGraphImpl::InstantiateImpl() {
+  absl::MutexLock lock(mu_);
+  TT_CHECK_THROW(capture_ended_, error::kFailedPrecondition)
+      << "cannot call instantiate() before capture_end()";
+  if (instantiated_) {
+    TT_CHECK_THROW(has_captured_graph_, error::kFailedPrecondition)
+        << "cannot call instantiate() explicitly because the captured graph "
+           "was already instantiated and discarded (pass keep_graph=True or "
+           "call enable_debug_mode() before capture_end())";
+  }
+  InstantiateLocked();
+}
+
+void TpuGraphImpl::InstantiateLocked() {
+  const CompilationSpec& compilation_spec =
+      compilation_context_->compilation_specs().at(
+          CompilationMode::kFastRuntime);
+  std::unique_ptr<mlir::MLIRContext> mlir_context = MakeMlirContext();
+
+  // Executables compile in the background, so starting all compilations before
+  // waiting for any compiles the stages concurrently.
+  std::vector<CompiledTraversal> compiled_traversals;
+  compiled_traversals.reserve(stages_.size());
+  for (const Stage& stage : stages_) {
+    ABSL_CHECK(stage.traversal != nullptr)  // CRASH_OK=traversal is retained
+                                            // until non-keep_graph instantiate
+        << "captured stage traversal is unexpectedly null";
+    TT_ASSIGN_OR_THROW(
+        CompiledTraversal compiled,
+        VerifyAndCompileTraversal(*stage.traversal, *mlir_context,
+                                  compilation_spec, /*out_mlir_text=*/nullptr,
+                                  UnboundedKernelPolicy::kDisallow));
+    compiled_traversals.push_back(std::move(compiled));
+  }
+
+  struct CompiledStageKernel {
+    SharedLoadedExecutableWithMetadata executable;
+    std::string task_name;
+  };
+  std::vector<CompiledStageKernel> compiled_kernels;
+  compiled_kernels.reserve(stages_.size());
+  for (CompiledTraversal& compiled : compiled_traversals) {
+    TT_CHECK_THROW(  // ERROR_COV_INFEASIBLE=Captured graph placeholders are
+                     // static and MarkDynamic fails during capture.
+        !compiled.compiled_kernel.dynamic_kernel_adapter.has_value() &&
+            !compiled.compiled_kernel.is_unbounded_dynamic,
+        error::kPythonNotImplementedError)
+        << "graphs with dynamically-shaped tensors are not supported yet";
+    TT_ASSIGN_OR_THROW(SharedLoadedExecutableWithMetadata executable,
+                       compiled.compiled_kernel.fixed_shape_kernel.get());
+    compiled_kernels.push_back(CompiledStageKernel{
+        .executable = std::move(executable),
+        .task_name = absl::StrCat("tpu_graph_", compiled.compilation_cache_key),
+    });
+  }
+
+  for (size_t stage_idx = 0; stage_idx < stages_.size(); ++stage_idx) {
+    stages_[stage_idx].executable =
+        std::move(compiled_kernels[stage_idx].executable);
+    stages_[stage_idx].task_name =
+        std::move(compiled_kernels[stage_idx].task_name);
+    if (!keep_graph_) {
+      stages_[stage_idx].traversal.reset();
+    }
+  }
+  if (!keep_graph_) {
+    has_captured_graph_ = false;
+  }
+  instantiated_ = true;
+}
+
+std::vector<DeviceBufferRef> TpuGraphImpl::ReadInputsAndValidateTargetsLocked()
+    const {
+  std::vector<std::optional<DeviceBufferRef>> staged(inputs_.size());
+  for (size_t i = 0; i < inputs_.size(); ++i) {
+    if (const auto* storage_input = std::get_if<StorageInput>(&inputs_[i])) {
+      TT_ASSIGN_OR_THROW(
+          staged[i],
+          ReadStorageInput(storage_input->storage, storage_input->placeholder));
+    } else {
+      TT_THROW_IF_ERROR(
+          ValidateHostInput(std::get<HostInput>(inputs_[i]).host));
+    }
+  }
+
+  for (const StorageWrite& write : writes_) {
+    TT_ASSIGN_OR_THROW(const DeviceBufferRef target_buffer,
+                       GetBaseBuffer(write.target));
+    const size_t target_bytes = PhysicalByteSize(target_buffer);
+    TT_CHECK_THROW(target_bytes == write.size_bytes, error::kFailedPrecondition)
+        << "cannot replay a graph because an output tensor storage was resized "
+        << "from " << write.size_bytes << " to " << target_bytes
+        << " bytes after capture";
+  }
+
+  std::vector<DeviceBufferRef> buffers;
+  buffers.reserve(inputs_.size());
+  for (size_t i = 0; i < inputs_.size(); ++i) {
+    if (staged[i].has_value()) {
+      buffers.push_back(std::move(*staged[i]));
+    } else {
+      const auto& host_input = std::get<HostInput>(inputs_[i]);
+      TT_ASSIGN_OR_THROW(
+          DeviceBufferRef buffer,
+          ScheduleHostInput(host_input.host, host_input.placeholder,
+                            host_input.layout));
+      buffers.push_back(std::move(buffer));
+    }
+  }
+  return buffers;
+}
+
+void TpuGraphImpl::CollectDeferredArgSource(
+    const ArgSource& source, absl::Span<const DeviceBufferRef> inputs,
+    std::vector<bool>& seen_input,
+    std::vector<DeviceBufferRef>& deferred_inputs) {
+  if (const auto* input_ref = std::get_if<InputRef>(&source)) {
+    if (seen_input[input_ref->input_idx]) {
+      return;
+    }
+    seen_input[input_ref->input_idx] = true;
+    if (inputs[input_ref->input_idx].is_deferred()) {
+      deferred_inputs.push_back(inputs[input_ref->input_idx]);
+    }
+    return;
+  }
+  if (const auto* pinned = std::get_if<PinnedDeviceBufferRef>(&source);
+      pinned != nullptr && pinned->get().is_deferred()) {
+    deferred_inputs.push_back(pinned->get());
+  }
+}
+
+void TpuGraphImpl::MaterializeStageInputsLocked(
+    absl::Span<const DeviceBufferRef> inputs) const {
+  std::vector<DeviceBufferRef> deferred_inputs;
+  std::vector<bool> seen_input(inputs.size(), false);
+  for (const Stage& stage : stages_) {
+    for (const ArgSource& source : stage.arg_sources) {
+      CollectDeferredArgSource(source, inputs, seen_input, deferred_inputs);
+    }
+  }
+  if (!deferred_inputs.empty()) {
+    TT_THROW_IF_ERROR(Materialize(
+        deferred_inputs, MaterializationReason::kCompileModeExecution));
+  }
+}
+
+DeviceBufferRef TpuGraphImpl::ResolveSingleArg(
+    const ArgSource& source, absl::Span<const DeviceBufferRef> inputs,
+    const std::vector<std::vector<DeviceBufferRef>>& stage_outputs) {
+  if (const auto* input_ref = std::get_if<InputRef>(&source)) {
+    return inputs[input_ref->input_idx];
+  }
+  if (const auto* stage_ref = std::get_if<StageOutputRef>(&source)) {
+    return stage_outputs[stage_ref->stage_idx][stage_ref->output_idx];
+  }
+  return std::get<PinnedDeviceBufferRef>(source).get();
+}
+
+std::vector<DeviceBufferRef> TpuGraphImpl::ResolveStageArgs(
+    const Stage& stage, absl::Span<const DeviceBufferRef> inputs,
+    const std::vector<std::vector<DeviceBufferRef>>& stage_outputs) {
+  std::vector<DeviceBufferRef> args;
+  args.reserve(stage.arg_sources.size());
+  for (const ArgSource& source : stage.arg_sources) {
+    args.push_back(ResolveSingleArg(source, inputs, stage_outputs));
+  }
+  return args;
+}
+
+void TpuGraphImpl::ApplyWritesLocked(
+    absl::Span<const DeviceBufferRef> inputs,
+    const std::vector<std::vector<DeviceBufferRef>>& stage_outputs) const {
+  for (const StorageWrite& write : writes_) {
+    AssignBufferToStorage(ResolveSingleArg(write.source, inputs, stage_outputs),
+                          write.target);
+  }
+}
+
+void TpuGraphImpl::replay() {
+  TranslateTtErrorToC10Error(&TpuGraphImpl::ReplayImpl, this);
+}
+
+void TpuGraphImpl::ReplayImpl() {
+  absl::MutexLock lock(mu_);
+  TT_CHECK_THROW(capture_ended_, error::kFailedPrecondition)
+      << "cannot replay a graph without a preceding successful capture";
+  TT_CHECK_THROW(GetEagerMode() != EagerMode::kInternalCompileFxGraph,
+                 error::kFailedPrecondition)
+      << "cannot replay a graph while tracing an FX graph";
+  if (IsGraphCaptureActive()) {
+    TT_THROW_IF_ERROR(InvalidateActiveGraphCapture(
+        TT_ERROR(error::kFailedPrecondition)
+        << "cannot replay a graph while capturing a graph"));
+  }
+  // Like a CUDA graph, the graph replays on the current stream of the device it
+  // was captured on, whatever the current device.
+  const c10::DeviceGuard device_guard(
+      c10::Device(c10::DeviceType::PrivateUse1, capture_device_index_));
+  if (!instantiated_) {
+    InstantiateLocked();
+  }
+
+  // Validates every input and write target before scheduling any host-to-device
+  // transfer, so a replay that fails validation leaves both streams and tensors
+  // unchanged.
+  const std::vector<DeviceBufferRef> inputs =
+      ReadInputsAndValidateTargetsLocked();
+  MaterializeStageInputsLocked(inputs);
+  std::vector<std::vector<DeviceBufferRef>> stage_outputs;
+  stage_outputs.reserve(stages_.size());
+  for (const Stage& stage : stages_) {
+    std::vector<DeviceBufferRef> args =
+        ResolveStageArgs(stage, inputs, stage_outputs);
+    TT_ASSIGN_OR_THROW(
+        std::vector<DeviceBufferRef> outputs,
+        EnqueueExecutable(*stage.executable, std::move(args), stage.task_name));
+    stage_outputs.push_back(std::move(outputs));
+  }
+  ApplyWritesLocked(inputs, stage_outputs);
+}
+
+void TpuGraphImpl::reset() {
+  TranslateTtErrorToC10Error(&TpuGraphImpl::ResetImpl, this);
+}
+
+void TpuGraphImpl::ResetImpl() {
+  absl::MutexLock lock(mu_);
+  if (capture_.has_value()) {
+    TT_CHECK_THROW(std::this_thread::get_id() == capture_->capturing_thread_id,
+                   error::kFailedPrecondition)
+        << "cannot reset a graph being captured on another thread";
+    AbortGraphCapture(*capture_);
+    capture_.reset();
+  }
+  ClearCapturedGraphLocked();
+}
+
+void TpuGraphImpl::ClearCapturedGraphDataLocked() {
+  capture_ended_ = false;
+  has_captured_graph_ = false;
+  instantiated_ = false;
+  compilation_context_.reset();
+  inputs_.clear();
+  writes_.clear();
+  stages_.clear();
+}
+
+void TpuGraphImpl::ClearCapturedGraphLocked() {
+  ClearCapturedGraphDataLocked();
+  has_attempted_capture_ = false;
+}
+
+at::MempoolId_t TpuGraphImpl::pool() const {
+  return TranslateTtErrorToC10Error(&TpuGraphImpl::PoolImpl, this);
+}
+
+at::MempoolId_t TpuGraphImpl::PoolImpl() const {
+  absl::MutexLock lock(mu_);
+  TT_CHECK_THROW(capture_ended_, error::kFailedPrecondition)
+      << "cannot call pool() without a preceding successful capture";
+  return {0, 0};
+}
+
+void TpuGraphImpl::enable_debug_mode() {
+  absl::MutexLock lock(mu_);
+  // Like a CUDA graph, debug mode keeps the captured graph after capture, as
+  // keep_graph=True does, so that it can be dumped.
+  keep_graph_ = true;
+}
+
+std::string TpuGraphImpl::BuildDebugDumpTextLocked() const {
+  if (stages_.empty()) {
+    return "";
+  }
+  const absl_nonnull std::unique_ptr<mlir::MLIRContext> mlir_context =
+      MakeMlirContext();
+  std::string dump;
+  for (size_t stage_idx = 0; stage_idx < stages_.size(); ++stage_idx) {
+    const Stage& stage = stages_[stage_idx];
+    ABSL_CHECK(stage.traversal != nullptr)  // CRASH_OK=kept while
+                                            // has_captured_graph_
+        << "Captured stage traversal is unexpectedly null. "
+           "This is a TorchTPU bug.";
+    TT_ASSIGN_OR_THROW(const std::string stage_text,
+                       BuildTraversalMlirText(*stage.traversal, *mlir_context));
+    if (stages_.size() > 1) {
+      absl::StrAppend(&dump, stage_idx == 0 ? "" : "\n// -----\n", "// Stage ",
+                      stage_idx, " of ", stages_.size(), "\n");
+    }
+    absl::StrAppend(&dump, stage_text);
+  }
+  return dump;
+}
+
+void TpuGraphImpl::debug_dump(const std::string& path) {
+  TranslateTtErrorToC10Error(&TpuGraphImpl::DebugDumpImpl, this, path);
+}
+
+void TpuGraphImpl::DebugDumpImpl(const std::string& path) {
+  std::string dump;
+  {
+    absl::MutexLock lock(mu_);
+    TT_CHECK_THROW(capture_ended_, error::kFailedPrecondition)
+        << "cannot call debug_dump() without a preceding successful capture";
+    if (!has_captured_graph_) {
+      TT_WARN(WarningCategory::kTorchTpu,
+              "debug_dump() requires keep_graph=True or enable_debug_mode() "
+              "before capture_end(); no graph dump produced");
+      return;
+    }
+    dump = BuildDebugDumpTextLocked();
+  }
+
+  const absl::Status write_status =
+      tsl::WriteStringToFile(tsl::Env::Default(), path, dump);
+  TT_CHECK_THROW(write_status.ok(), error::kInvalidArgument).SetIsUserMessage()
+      << "cannot write debug_dump() path '" << path
+      << "': " << write_status.message();
+}
+
+#endif  // TT_TORCH_VERSION_GE(2, 12)
+
+void RegisterTpuGraphImpl() {}
+
+}  // namespace torch_tpu
+
+#if TT_TORCH_VERSION_GE(2, 12)
+namespace at {  // NON_TORCH_TPU_OK=REGISTER_GRAPH_IMPL must be in namespace at.
+REGISTER_GRAPH_IMPL(TPU, torch_tpu::TpuGraphImpl)
+}  // namespace at
+#endif  // TT_TORCH_VERSION_GE(2, 12)
