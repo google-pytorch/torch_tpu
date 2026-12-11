@@ -210,6 +210,7 @@ torch_tpu_py_test(
         "//shims/torch:pytorch",
         "//src/torch_tpu",
         "//src/torch_tpu/_internal/pallas:mock_device",
+        "//src/torch_tpu/_internal/pallas/verify:fx_verifier",
         "//src/torch_tpu/_internal/pallas/verify:interpret_verifier",
         "//src/torch_tpu/_internal/pallas/verify:jaxpr_model",
         "//src/torch_tpu/_internal/pallas/verify:smt_checker",

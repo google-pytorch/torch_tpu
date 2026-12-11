@@ -38,6 +38,7 @@ import torch
 from torch.tpu import pallas
 from torch.tpu.pallas import verifier
 from torch_tpu._internal.pallas import _mock_device
+from torch_tpu._internal.pallas.verify import fx_verifier
 from torch_tpu._internal.pallas.verify import interpret_verifier
 from torch_tpu._internal.pallas.verify import jaxpr_model
 from torch_tpu._internal.pallas.verify import smt_checker
@@ -58,6 +59,31 @@ _SEMAPHORE_WAIT_DECREMENT_IS_STATIC = (
     ).parameters
 )
 HBM_SPEC = pl.BlockSpec(memory_space=pltpu.MemorySpace.HBM)
+
+
+@functools.cache
+def _interpret_mode_is_read_at_call_time() -> bool:
+  """Returns whether a kernel built earlier runs in CPU TPU interpret mode.
+
+  Newer JAX reads `pltpu.force_tpu_interpret_mode` when a kernel is called.
+  Older JAX reads it when `pl.pallas_call` is built, so a kernel built outside
+  that context cannot run on CPU.
+  """
+  x = jnp.zeros((8, 128), jnp.float32)
+  prebuilt = pl.pallas_call(
+      lambda x_ref, o_ref: o_ref.__setitem__(Ellipsis, x_ref[...]),
+      out_shape=jax.ShapeDtypeStruct(x.shape, x.dtype),
+  )
+  with pltpu.force_tpu_interpret_mode(pltpu.InterpretParams()):
+    try:
+      prebuilt(x)
+    # JAX does not document which exception type reports this, so match the
+    # message as the verifier does and re-raise anything else.
+    except Exception as e:  # pylint: disable=broad-exception-caught
+      if fx_verifier.is_prebuilt_kernel_error(str(e)):
+        return False
+      raise
+  return True
 
 
 def _make_mock_tpu_mesh(num_devices: int, axis_name: str = "rank"):
@@ -5840,28 +5866,43 @@ class KernelVerifierTest(seed_test_utils.RepeatableTest):
     )
     self.assertTrue(revisit_any_rep.passed, msg=revisit_any_rep.summary())
 
-  def test_preconstructed_pallas_call_is_reported_instead_of_interpreted(self):
+  def _build_uninit_vmem_read_call(self) -> Callable[..., jax.Array]:
+    """Builds a `pl.pallas_call` whose kernel reads uninitialized VMEM."""
     shape = (8, 128)
-    spec = jax.ShapeDtypeStruct(shape, jnp.float32)
 
     def kernel(x_ref, o_ref, uninit_ref):
       o_ref[...] = x_ref[...] + uninit_ref[...]
 
-    def build_call() -> Callable[..., jax.Array]:
-      return pl.pallas_call(
-          kernel,
-          out_shape=spec,
-          grid_spec=pltpu.PrefetchScalarGridSpec(
-              num_scalar_prefetch=0,
-              in_specs=[pl.BlockSpec(shape)],
-              out_specs=pl.BlockSpec(shape),
-              scratch_shapes=(pltpu.VMEM(shape, jnp.float32),),
-          ),
-      )
+    return pl.pallas_call(
+        kernel,
+        out_shape=jax.ShapeDtypeStruct(shape, jnp.float32),
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=0,
+            in_specs=[pl.BlockSpec(shape)],
+            out_specs=pl.BlockSpec(shape),
+            scratch_shapes=(pltpu.VMEM(shape, jnp.float32),),
+        ),
+    )
 
-    # `pl.pallas_call` reads `pltpu.force_tpu_interpret_mode` when it is built,
-    # so a kernel built before verification cannot run in CPU TPU interpret.
-    rep = verifier.verify(build_call(), (spec,))
+  def test_preconstructed_pallas_call_is_interpreted(self):
+    if not _interpret_mode_is_read_at_call_time():
+      self.skipTest("this JAX release reads interpret mode at build time")
+    spec = jax.ShapeDtypeStruct((8, 128), jnp.float32)
+    # A kernel built before verification runs and reads uninitialized VMEM.
+    rep = verifier.verify(self._build_uninit_vmem_read_call(), (spec,))
+    self.assertFalse(rep.passed, msg=rep.summary())
+    self.assertIn(verifier.Phase.INTERPRET, rep.checked_phases)
+    self.assertNotEmpty(
+        rep.findings_by_category(Category.NAN_OR_UNINIT_READ),
+        msg=rep.summary(),
+    )
+
+  def test_preconstructed_pallas_call_is_reported_instead_of_interpreted(self):
+    if _interpret_mode_is_read_at_call_time():
+      self.skipTest("this JAX release reads interpret mode at call time")
+    spec = jax.ShapeDtypeStruct((8, 128), jnp.float32)
+    # A kernel built before verification cannot run in CPU TPU interpret.
+    rep = verifier.verify(self._build_uninit_vmem_read_call(), (spec,))
     self.assertNotIn(verifier.Phase.INTERPRET, rep.checked_phases)
     skips = [
         f
@@ -5872,8 +5913,12 @@ class KernelVerifierTest(seed_test_utils.RepeatableTest):
     self.assertIs(skips[0].severity, verifier.Severity.INFO)
     self.assertIn("built outside the verified function", skips[0].message)
 
+  def test_pallas_call_built_inside_verified_function_is_interpreted(self):
+    spec = jax.ShapeDtypeStruct((8, 128), jnp.float32)
     # Built inside the verified function, it runs and reads uninitialized VMEM.
-    inside_rep = verifier.verify(lambda x: build_call()(x), (spec,))
+    inside_rep = verifier.verify(
+        lambda x: self._build_uninit_vmem_read_call()(x), (spec,)
+    )
     self.assertFalse(inside_rep.passed, msg=inside_rep.summary())
     self.assertIn(verifier.Phase.INTERPRET, inside_rep.checked_phases)
     self.assertNotEmpty(

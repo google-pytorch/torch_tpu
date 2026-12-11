@@ -124,6 +124,31 @@ def _exported_donor_indices(exported: jax.export.Exported) -> list[int]:
   return donated_inputs
 
 
+@functools.cache
+def _interpret_mode_is_read_at_call_time() -> bool:
+  """Returns whether a kernel built earlier runs in CPU TPU interpret mode.
+
+  Newer JAX reads `pltpu.force_tpu_interpret_mode` when a kernel is called.
+  Older JAX reads it when `pl.pallas_call` is built, so a kernel built outside
+  that context cannot run on CPU.
+  """
+  x = jnp.zeros((8, 128), jnp.float32)
+  prebuilt = pl.pallas_call(
+      lambda x_ref, o_ref: o_ref.__setitem__(Ellipsis, x_ref[...]),
+      out_shape=jax.ShapeDtypeStruct(x.shape, x.dtype),
+  )
+  with pltpu.force_tpu_interpret_mode(pltpu.InterpretParams()):
+    try:
+      prebuilt(x)
+    # JAX does not document which exception type reports this, so match the
+    # message as the verifier does and re-raise anything else.
+    except Exception as e:  # pylint: disable=broad-exception-caught
+      if fx_verifier.is_prebuilt_kernel_error(str(e)):
+        return False
+      raise
+  return True
+
+
 class FxVerifierTest(seed_test_utils.RepeatableTest):
 
   def _assert_autograd_ran(self, report: verifier.VerificationReport) -> None:
@@ -2540,7 +2565,10 @@ class FxVerifierTest(seed_test_utils.RepeatableTest):
         msg=kw_dedup_rep.summary(),
     )
 
-  def test_preconstructed_pallas_call_autograd_and_interior_tile_and_spmd(self):
+  def _verify_op_with_preconstructed_bwd(
+      self, op_suffix: str
+  ) -> verifier.VerificationReport:
+    """Verifies an op whose backward kernel is built before verification."""
     preconstructed_bwd = pl.pallas_call(
         lambda g_ref, o_ref: o_ref.__setitem__(Ellipsis, g_ref[...] * 2.0),
         out_shape=jax.ShapeDtypeStruct((8, 128), jnp.float32),
@@ -2555,15 +2583,41 @@ class FxVerifierTest(seed_test_utils.RepeatableTest):
           out_shape=jax.ShapeDtypeStruct(x.shape, x.dtype),
       )(x)
 
-    bwd_jax_op = jax_op("pallas_verify_fx::preconstructed_bwd", _bwd_wrapper)
+    bwd_jax_op = jax_op(
+        f"pallas_verify_fx::preconstructed_bwd_{op_suffix}", _bwd_wrapper
+    )
     fwd_scale2 = jax_op(
-        "pallas_verify_fx::fwd_scale2_preconstructed", _fwd_scale2_fn
+        f"pallas_verify_fx::fwd_scale2_preconstructed_{op_suffix}",
+        _fwd_scale2_fn,
     )
     fwd_scale2.register_autograd(lambda ctx, g: bwd_jax_op(g))
     x_small = torch.randn((8, 128), dtype=torch.float32, requires_grad=True)
-    pre_rep = verifier.verify(fwd_scale2, (x_small,))
+    return verifier.verify(fwd_scale2, (x_small,))
+
+  def test_preconstructed_pallas_call_autograd_is_checked(self):
+    if not _interpret_mode_is_read_at_call_time():
+      self.skipTest("this JAX release reads interpret mode at build time")
+    # The autograd check runs a backward kernel built before verification.
+    pre_rep = self._verify_op_with_preconstructed_bwd("checked")
+    self.assertTrue(pre_rep.passed, msg=pre_rep.summary())
+    self.assertIn(verifier.Phase.AUTOGRAD, pre_rep.checked_phases)
+    self.assertEmpty(
+        [
+            f
+            for f in pre_rep.findings_by_category(
+                Category.VERIFICATION_INCOMPLETE
+            )
+            if f.phase == verifier.Phase.AUTOGRAD
+        ],
+        msg=pre_rep.summary(),
+    )
+
+  def test_preconstructed_pallas_call_autograd_is_reported_as_skipped(self):
+    if _interpret_mode_is_read_at_call_time():
+      self.skipTest("this JAX release reads interpret mode at call time")
     # A backward kernel built before verification keeps interpret mode off, so
     # the autograd check reports that it could not run it.
+    pre_rep = self._verify_op_with_preconstructed_bwd("skipped")
     self.assertTrue(pre_rep.passed, msg=pre_rep.summary())
     self.assertNotIn(verifier.Phase.AUTOGRAD, pre_rep.checked_phases)
     pre_skips = [
@@ -2574,6 +2628,13 @@ class FxVerifierTest(seed_test_utils.RepeatableTest):
     self.assertLen(pre_skips, 1, msg=pre_rep.summary())
     self.assertIs(pre_skips[0].severity, verifier.Severity.INFO)
     self.assertIn("built outside the verified function", pre_skips[0].message)
+
+  def test_autograd_interior_tile_and_spmd(self):
+    def _fwd_scale2_fn(x: jax.Array) -> jax.Array:
+      return pl.pallas_call(
+          lambda x_ref, o_ref: o_ref.__setitem__(Ellipsis, x_ref[...] * 2.0),
+          out_shape=jax.ShapeDtypeStruct(x.shape, x.dtype),
+      )(x)
 
     # Interior-tile zero-gradient bug on (128, 128) bfloat16: rows 0:16 and
     # 112:128 are exact, while interior rows 16:112 are zeroed out.
