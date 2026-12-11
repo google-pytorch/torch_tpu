@@ -3885,6 +3885,52 @@ class ModuleRegistryTest(seed_test_utils.RepeatableTest):
             module_registry._is_vision(model_type, "", False, False)
         )
 
+  def test_apply_model_patches_preserves_weights_when_load_weights(self):
+    cfg = {"model_type": "tapas"}
+    x = torch.ones(1, 2)
+
+    m_loaded = torch.nn.Linear(2, 2, bias=False)
+    torch.nn.init.ones_(m_loaded.weight)
+    module_registry._apply_model_patches(m_loaded, cfg, load_weights=True)
+    m_loaded(x)
+    self.assertTrue(torch.all(m_loaded.weight == 1.0))
+
+    m_synthetic = torch.nn.Linear(2, 2, bias=False)
+    torch.nn.init.ones_(m_synthetic.weight)
+    module_registry._apply_model_patches(m_synthetic, cfg, load_weights=False)
+    m_synthetic(x)
+    self.assertTrue(torch.all(m_synthetic.weight == 0.0))
+
+  def test_delegate_missing_forward_deepcopy_and_instance_override(self):
+    class _Child(torch.nn.Module):
+
+      def __init__(self, scale: float):
+        super().__init__()
+        self.scale = scale
+
+      def forward(self, input_ids):
+        return input_ids * self.scale
+
+    class _Container(torch.nn.Module):
+
+      def __init__(self):
+        super().__init__()
+        self.sub = _Child(2.0)
+
+    # Instance-bound forward must not be overwritten.
+    patched = _Container()
+    patched.forward = types.MethodType(lambda self, x: x + 1, patched)
+    module_registry._delegate_missing_forward(patched)
+    self.assertEqual(patched(torch.tensor(3.0)).item(), 4.0)
+
+    # Delegated forward must resolve the cloned child after deepcopy.
+    orig = _Container()
+    module_registry._delegate_missing_forward(orig)
+    cloned = copy.deepcopy(orig)
+    cloned.sub.scale = 5.0
+    self.assertEqual(orig(torch.tensor(3.0)).item(), 6.0)
+    self.assertEqual(cloned(torch.tensor(3.0)).item(), 15.0)
+
 
 if __name__ == "__main__":
   absltest.main()

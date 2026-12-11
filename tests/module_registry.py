@@ -600,6 +600,7 @@ _VISION_LANGUAGE_MODEL_TYPES = (
     "owlv2",
     "owlvit",
     "paligemma",
+    "phi4_multimodal",
     "pix2struct",
     "pp_formulanet",
     "qformer",
@@ -2799,32 +2800,48 @@ def _resolve_transformers_model_class(
   )
 
 
+def _make_delegated_forward(name: str):
+  """Returns a forward method delegating to `getattr(self, name)`."""
+
+  def _delegated_forward(self, *args, **kwargs):
+    return getattr(self, name)(*args, **kwargs)
+
+  return _delegated_forward
+
+
 def _delegate_missing_forward(model: torch.nn.Module) -> None:
   """Binds forward to first child that accepts input_ids if needed."""
-  if model is None or type(model).forward is not torch.nn.Module.forward:
+  if (
+      model is None
+      or getattr(type(model), "forward", None) is not torch.nn.Module.forward
+      or "forward" in model.__dict__
+  ):
     return
-  for child in model.children():
+  for child_name, child in model.named_children():
     forward_fn = getattr(child, "forward", None)
     if forward_fn is not None:
       sig = inspect.signature(forward_fn)
       if "input_ids" in sig.parameters:
-
-        def _delegated_forward(self, *args, **kwargs):
-          return child(*args, **kwargs)
-
-        model.forward = types.MethodType(_delegated_forward, model)
+        model.forward = types.MethodType(
+            _make_delegated_forward(child_name), model
+        )
         return
 
 
 def _apply_model_patches(
-    model: torch.nn.Module | None, config: Any
+    model: torch.nn.Module | None,
+    config: Any,
+    *,
+    load_weights: bool = False,
 ) -> torch.nn.Module | None:
   """Applies post-instantiation patches to the model."""
   if model is None:
     return None
   cfg = _wrap_config(config)
 
-  if cfg.get("model_type", "") in _ZERO_INIT_WEIGHT_MODEL_TYPES:
+  if not load_weights and cfg.get("model_type", "") in (
+      _ZERO_INIT_WEIGHT_MODEL_TYPES
+  ):
 
     def _zero_weights_pre_hook(module, *_unused_args, **_unused_kwargs):
       for p in module.parameters():
@@ -3318,7 +3335,13 @@ class TransformersProvider(BaseProvider):
     config_dtype = None if target_dtype == torch.float32 else target_dtype
 
     if load_weights:
-      if modality == Modality.CAUSAL_LM:
+      raw_archs = config.get("architectures")
+      archs = (
+          [a.lower() for a in raw_archs if isinstance(a, str)]
+          if isinstance(raw_archs, (list, tuple))
+          else []
+      )
+      if modality == Modality.CAUSAL_LM or "phi4multimodalforcausallm" in archs:
         model_cls = transformers.AutoModelForCausalLM
       elif modality == Modality.SEQ2SEQ:
         if "whisper" in config.get("model_type", ""):
@@ -3327,6 +3350,10 @@ class TransformersProvider(BaseProvider):
           )
         else:
           model_cls = transformers.AutoModelForSeq2SeqLM
+      elif any("multiplechoice" in a for a in archs):
+        model_cls = transformers.AutoModelForMultipleChoice
+      elif "perceiverformaskedlm" in archs:
+        model_cls = transformers.AutoModelForMaskedLM
       else:
         model_cls = transformers.AutoModel
 
@@ -3346,7 +3373,10 @@ class TransformersProvider(BaseProvider):
         pretrained_kwargs = (
             kwargs if dtype is None else {**kwargs, "dtype": dtype}
         )
-        return from_pretrained(str(model_dir_or_repo_id), **pretrained_kwargs)
+        loaded = from_pretrained(str(model_dir_or_repo_id), **pretrained_kwargs)
+        patched = _apply_model_patches(loaded, config, load_weights=True)
+        assert patched is not None
+        return patched
 
     else:
       # Stage 3 & Stage 4: Resolve model class and instantiate model.
@@ -3920,16 +3950,16 @@ class DiffusersProvider(BaseProvider):
             0,
             cfg.get("vocab_size", 151936),
             (und_len,),
-            device=device,
+            generator=g,
             dtype=torch.long,
-        )
+        ).to(device)
         text_indexes = torch.arange(und_len, device=device, dtype=torch.long)
         position_ids = torch.zeros(
             (3, seq_len), device=device, dtype=torch.long
         )
         vision_tokens = [
-            torch.randn(
-                (1, c, t_frames, h, w), generator=g, dtype=d_type, device=device
+            torch.randn((1, c, t_frames, h, w), generator=g, dtype=d_type).to(
+                device
             )
         ]
         vision_token_shapes = [(t_patches, h_patches, w_patches)]
