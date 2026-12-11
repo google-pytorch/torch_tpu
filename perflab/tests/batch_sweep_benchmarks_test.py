@@ -19,6 +19,9 @@ a renamed or removed benchmark, or one that cannot be swept, would otherwise
 silently drop out of the batch sweep.
 """
 
+from collections.abc import Mapping
+import types
+
 from absl import logging
 from absl.testing import absltest
 from absl.testing import flagsaver
@@ -43,12 +46,33 @@ _IMPORT_FAILURES = discovery_lib.import_submodules(models)
 
 _NAMES = sorted(batch_sweep_benchmarks.BATCH_SWEEP_BENCHMARKS)
 
-# The platforms of the batch sweep runs.
-_PLATFORMS = (target_lib.Platform.V7_1X1X1, target_lib.Platform.B200_1)
+# The platforms of the batch sweep runs, and the run modes that each sweeps
+# (--batch_sweep_run_modes of the TPU sweep workflow and of the OSS B200 sweep
+# shards): every run mode that perflab runs on the platform.
+_SWEPT_RUN_MODES: Mapping[target_lib.Platform, tuple[common.RunMode, ...]] = (
+    types.MappingProxyType({
+        target_lib.Platform.V7_1X1X1: (
+            common.RunMode.COMPILED,
+            common.RunMode.EAGER_DEFAULT,
+            common.RunMode.EAGER_OPTIMIZED,
+        ),
+        target_lib.Platform.B200_1: (
+            common.RunMode.COMPILED,
+            common.RunMode.EAGER_DEFAULT,
+        ),
+    })
+)
+_PLATFORMS = tuple(_SWEPT_RUN_MODES)
 
-_COMPILED = common.RunMode.COMPILED
 _WAN = "wan_2_2_ti2v_5b_forward"
 _TORCH = mode_lib.Framework.TORCH
+
+
+def _swept_run_modes(
+    platform: target_lib.Platform,
+) -> tuple[common.RunMode, ...]:
+  """Returns the run modes that the batch sweep sweeps on `platform`."""
+  return _SWEPT_RUN_MODES[platform]
 
 
 class BatchSweepBenchmarksTest(seed_test_utils.RepeatableTest):
@@ -73,31 +97,35 @@ class BatchSweepBenchmarksTest(seed_test_utils.RepeatableTest):
     )
 
   @parameterized.parameters(*_NAMES)
-  def test_runs_compiled_on_tpus_and_gpus(self, name: str):
-    # The batch sweep runs in --batch_sweep_run_modes, compiled by default.
-    self.assertNotIn(
-        _COMPILED.value, registry_lib.REGISTRY[name].skipped_run_modes
-    )
+  def test_runs_in_every_swept_run_mode(self, name: str):
+    # The batch sweep runs in --batch_sweep_run_modes, which the sweep runs set
+    # to _SWEPT_RUN_MODES.
+    spec = registry_lib.REGISTRY[name]
     for platform in _PLATFORMS:
       device_kind = target_lib.make_target(platform).device_kind
-      with self.subTest(device_kind=device_kind):
-        self.assertIsNone(
-            known_failures.get_known_failure_reason(
-                name,
-                framework=_TORCH,
-                device_kind=device_kind,
-                run_mode=_COMPILED,
-            )
-        )
+      for run_mode in _swept_run_modes(platform):
+        with self.subTest(device_kind=device_kind, run_mode=run_mode):
+          self.assertIn(run_mode, mode_lib.modes_for(_TORCH, device_kind))
+          self.assertNotIn(run_mode.value, spec.skipped_run_modes)
+          self.assertIsNone(
+              known_failures.get_known_failure_reason(
+                  name,
+                  framework=_TORCH,
+                  device_kind=device_kind,
+                  run_mode=run_mode,
+              )
+          )
 
   @parameterized.parameters(*_PLATFORMS)
   def test_batch_sweep_only_collects_the_whole_sweep_of_each_benchmark(
       self, platform: target_lib.Platform
   ):
+    run_modes = _swept_run_modes(platform)
     with flagsaver.flagsaver(
         run_scope=context_lib.RunScope.FULL,
         batch_sweep=True,
         batch_sweep_only=True,
+        batch_sweep_run_modes=[mode.value for mode in run_modes],
     ):
       default_cases = list(cases.get_cases(platform, _TORCH))
       sweep_cases = list(cases.get_batch_sweep_cases(platform, _TORCH))
@@ -122,10 +150,11 @@ class BatchSweepBenchmarksTest(seed_test_utils.RepeatableTest):
           if max_batch_size is None or b <= max_batch_size
       }
       spec_batch_sizes.add(default_workload.batch_size)
-      expected += [
-          cases.batch_sweep_case_name(name, batch_size, _COMPILED)
-          for batch_size in sorted(spec_batch_sizes)
-      ]
+      for run_mode in run_modes:
+        for batch_size in sorted(spec_batch_sizes):
+          expected.append(
+              cases.batch_sweep_case_name(name, batch_size, run_mode)
+          )
     self.assertCountEqual([case[0] for case in sweep_cases], expected)
     self.assertLessEqual(
         max(b for _, spec, _, b in sweep_cases if spec.name == _WAN), 64

@@ -71,7 +71,9 @@ torch_tpu_py_test(
     deps = [
         "//perflab:batch_sweep_benchmarks",
         "//perflab:export",
+        "//perflab:flags",
         "//perflab:measure",
+        "//perflab:mode",
         "//perflab:target",
         "//perflab:workload",
         "//shims/absl_py/testing:absltest",

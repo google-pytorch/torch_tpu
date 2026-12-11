@@ -43,8 +43,9 @@ on:
     - cron: "0 0 * * *"           # Daily 00:00 UTC: full TPU + GPU baseline
     - cron: "0 4,8,12,16,20 * * *" # Every 4h (except 00:00 UTC): fast compiled TPU lane of the torch_* benchmarks
     # Daily 06:00 UTC: the B200 batch sweep (the batch_sweep_* benchmarks)
-    # only. It gets its own run so that its 9 long shards do not delay the
-    # 00:00 GPU baseline on the shared B200 runners, which finishes by ~05:00.
+    # only. It gets its own run so that its 18 long shards (one per swept
+    # benchmark and run mode) do not delay the 00:00 GPU baseline on the shared
+    # B200 runners, which finishes by ~05:00.
     - cron: "0 6 * * *"
 
 permissions:
