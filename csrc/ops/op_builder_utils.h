@@ -576,6 +576,30 @@ absl::StatusOr<mlir::MlirOp> ConvolutionLike(
 mlir::MlirOp ClampLike(mlir::MlirOp min, mlir::MlirOp operand,
                        mlir::MlirOp max);
 
+struct TopKLikeResults {
+  mlir::MlirOp values;
+  mlir::MlirOp indices;
+};
+
+enum class TopKStability {
+  kStable,
+  kUnstable,
+};
+
+// Builds a bounded-dynamism-aware `chlo.top_k` along the innermost dimension
+// (`rank - 1`), returning the `k` largest values and their `i32` indices.
+//
+// If `operand` has a static shape, emits `chlo.top_k` directly.
+// If only non-innermost dimensions are bounded dynamic, runs `chlo.top_k` at
+// the static upper bounds and restores the bounded dynamic batch dimensions.
+// If the innermost dimension is bounded dynamic, lowers via `stablehlo.sort`
+// with `stablehlo::IotaLike` followed by `Slice`, because `chlo.top_k`'s
+// legalization emits `stablehlo.dynamic_iota`, which lacks XLA DynamicPadder
+// support.
+absl::StatusOr<TopKLikeResults> TopKLike(
+    mlir::MlirOp operand, int64_t k,
+    TopKStability stability = TopKStability::kStable);
+
 // Returns an mlir::MlirOp representing the number of elements in the input
 // tensor with the given element type, only counting the dimensions specified.
 // If dims is empty, all dimensions are counted.

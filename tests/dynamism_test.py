@@ -2671,6 +2671,121 @@ class DynamismTest(seed_test_utils.RepeatableTest):
     utils.assert_close(a_dyn.cpu(), a_ref_cpu, rtol=1e-4, atol=1e-4)
     utils.assert_close(tau_dyn.cpu(), tau_ref_cpu, rtol=1e-4, atol=1e-4)
 
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="1d_replacement",
+          shape=(4,),
+          dynamic_dims=(0,),
+          num_samples=6,
+          replacement=True,
+          expect_dynamic_batch=False,
+      ),
+      dict(
+          testcase_name="1d_no_replacement",
+          shape=(4,),
+          dynamic_dims=(0,),
+          num_samples=4,
+          replacement=False,
+          expect_dynamic_batch=False,
+      ),
+      dict(
+          testcase_name="2d_dynamic_batch_replacement",
+          shape=(3, 4),
+          dynamic_dims=(0,),
+          num_samples=6,
+          replacement=True,
+          expect_dynamic_batch=True,
+      ),
+      dict(
+          testcase_name="2d_dynamic_batch_no_replacement",
+          shape=(3, 4),
+          dynamic_dims=(0,),
+          num_samples=4,
+          replacement=False,
+          expect_dynamic_batch=True,
+      ),
+      dict(
+          testcase_name="2d_dynamic_categories_replacement",
+          shape=(3, 4),
+          dynamic_dims=(1,),
+          num_samples=6,
+          replacement=True,
+          expect_dynamic_batch=False,
+      ),
+      dict(
+          testcase_name="2d_dynamic_categories_no_replacement",
+          shape=(3, 4),
+          dynamic_dims=(1,),
+          num_samples=4,
+          replacement=False,
+          expect_dynamic_batch=False,
+      ),
+      dict(
+          testcase_name="2d_both_dynamic_replacement",
+          shape=(3, 4),
+          dynamic_dims=(0, 1),
+          num_samples=6,
+          replacement=True,
+          expect_dynamic_batch=True,
+      ),
+      dict(
+          testcase_name="2d_both_dynamic_no_replacement",
+          shape=(3, 4),
+          dynamic_dims=(0, 1),
+          num_samples=4,
+          replacement=False,
+          expect_dynamic_batch=True,
+      ),
+  )
+  def test_multinomial_bounded_dynamic(
+      self,
+      shape: tuple[int, ...],
+      dynamic_dims: tuple[int, ...],
+      num_samples: int,
+      replacement: bool,
+      expect_dynamic_batch: bool,
+  ) -> None:
+    # Populate out-of-bounds buffer slots with positive weights after
+    # mark_dynamic so they must be excluded from sampling.
+    if len(dynamic_dims) == 1:
+      probs = torch.full(shape, 1.0, dtype=torch.float32, device=self.device)
+      dynamism.mark_dynamic(
+          probs, dynamic_dims[0], lower_bound=2, upper_bound=8
+      )
+      probs = probs + 1.0
+    else:
+      # Broadcast two single-dim marked tensors to produce a 2D tensor with
+      # both batch and category dimensions bounded dynamic.
+      row_probs = torch.full(
+          (shape[0], 1), 1.0, dtype=torch.float32, device=self.device
+      )
+      col_probs = torch.full(
+          (1, shape[1]), 1.0, dtype=torch.float32, device=self.device
+      )
+      dynamism.mark_dynamic(row_probs, 0, lower_bound=2, upper_bound=8)
+      dynamism.mark_dynamic(col_probs, 1, lower_bound=2, upper_bound=8)
+      probs = row_probs + col_probs
+
+    result = torch.multinomial(probs, num_samples, replacement=replacement)
+
+    dyn_info = dynamism.get_dynamism_info(result)
+    if expect_dynamic_batch:
+      self.assertLen(dyn_info, 1)
+      self.assertEqual(dyn_info[0].dimension, 0)
+      self.assertEqual(dyn_info[0].upper_bound, 8)
+    else:
+      self.assertEmpty(dyn_info)
+
+    result_cpu = result.cpu()
+    self.assertEqual(result_cpu.shape, (*shape[:-1], num_samples))
+    self.assertEqual(result_cpu.dtype, torch.int64)
+    self.assertTrue((result_cpu >= 0).all())
+    self.assertTrue((result_cpu < shape[-1]).all())
+    if not replacement:
+      rows = result_cpu.unsqueeze(0) if result_cpu.ndim == 1 else result_cpu
+      for row in rows:
+        self.assertLen(torch.unique(row), num_samples)
+
 
 if __name__ == "__main__":
   absltest.main()

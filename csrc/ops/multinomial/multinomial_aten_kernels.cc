@@ -30,7 +30,6 @@
 #include "csrc/common/error_utils.h"
 #include "csrc/common/fixed_size_span.h"
 #include "csrc/common/to_string.h"
-#include "csrc/common/utils.h"
 #include "csrc/eager/device_buffer.h"
 #include "csrc/eager/device_gen_impl.h"
 #include "csrc/eager/op_dispatcher.h"
@@ -44,7 +43,6 @@
 #include "csrc/ops/topk/topk.h"
 #include "csrc/ops/uniform/uniform.h"
 #include "llvm/ADT/APFloat.h"
-#include "llvm/ADT/ArrayRef.h"
 #include "mlir/IR/BuiltinTypeInterfaces.h"
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/Types.h"
@@ -52,6 +50,7 @@
 #include "stablehlo/integrations/cpp/builder/AttrTypeBuilderUtil.h"
 #include "stablehlo/integrations/cpp/builder/MlirBuilder.h"
 #include "stablehlo/integrations/cpp/builder/StablehloBuilder.h"
+#include "stablehlo/transforms/StablehloBroadcastLowering.h"
 #include "torch/headeronly/core/ScalarType.h"
 
 namespace torch_tpu {
@@ -101,7 +100,6 @@ absl::StatusOr<mlir::MlirOp> BuildMultinomialShlo(mlir::MlirOp input_op,
                         CastIfNeeded(input_op, mlir::ElementType::F32));
   }
   const mlir::RankedTensorType input_type = GetTensorTypeOrDie(input_op);
-  auto input_shape = input_type.getShape();
   const int64_t rank = input_type.getRank();
   const int64_t feature_dim = rank - 1;
 
@@ -109,14 +107,13 @@ absl::StatusOr<mlir::MlirOp> BuildMultinomialShlo(mlir::MlirOp input_op,
 
   if (replacement) {
     // Sample with replacement.
-    Dimensions expanded_shape = CopyIntVector(input_shape);
-    expanded_shape.insert(expanded_shape.begin() + feature_dim, 1);
-    mlir::MlirOp expanded_logits = stablehlo::Reshape(logits, expanded_shape);
-
-    Dimensions broadcast_shape = expanded_shape;
-    broadcast_shape[feature_dim] = num_samples;
-    TT_ASSIGN_OR_RETURN(mlir::MlirOp broadcasted_logits,
-                        BroadcastIfNeeded(expanded_logits, broadcast_shape));
+    stablehlo::Dimensions target_dims = GetDimensions(logits);
+    target_dims.insert(target_dims.begin() + feature_dim,
+                       {.size = num_samples});
+    TT_ASSIGN_OR_RETURN(
+        mlir::MlirOp broadcasted_logits,
+        BroadcastIfNeeded(logits, target_dims,
+                          GetBatchDimensions(rank + 1, feature_dim)));
 
     TT_ASSIGN_OR_RETURN(mlir::MlirOp gumbel_noise,
                         BuildGumbelNoise(rng_input_state, broadcasted_logits));

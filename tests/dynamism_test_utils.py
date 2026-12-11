@@ -606,7 +606,6 @@ DYNAMISM_DENY_LISTS: DenyList = {
         "linalg.svd": {EAGER, COMPILE},
         "linalg.svdvals": ALL_MODES,
         "masked_scatter": {EAGER},
-        "multinomial": {EAGER},
         "nn.functional.nll_loss": {COMPILE_GRAD},
     },
     # TODO: b/449736443 - Support bounded dimensions in these lowerings.
