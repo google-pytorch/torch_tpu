@@ -15,8 +15,10 @@
 """Tests for distributed handshake protocol error handling."""
 
 import asyncio
+from collections.abc import Mapping
 import json
 import socket
+from typing import Any
 from unittest import mock
 
 from absl.testing import absltest
@@ -67,6 +69,34 @@ def _make_request(
       executable_unique_identifier=fingerprint,
       rank=rank,
   )
+
+
+class ProcessGroupIdWireErrorsTest(seed_test_utils.RepeatableTest):
+  """Unit tests for ProcessGroupId.from_wire error handling."""
+
+  @parameterized.named_parameters(
+      dict(testcase_name="empty_dict", wire={}, exc=KeyError),
+      dict(
+          testcase_name="range_missing_step",
+          wire={"range": [0, 4]},
+          exc=TypeError,
+      ),
+      dict(
+          testcase_name="range_zero_step",
+          wire={"range": [0, 4, 0]},
+          exc=ValueError,
+      ),
+      dict(
+          testcase_name="range_negative_step",
+          wire={"range": [4, 0, -1]},
+          exc=ValueError,
+      ),
+  )
+  def test_from_wire_rejects_malformed_wire(
+      self, wire: Mapping[str, Any], exc: type[Exception]
+  ) -> None:
+    with self.assertRaises(exc):
+      ProcessGroupId.from_wire(wire)
 
 
 class ProcessGroupCollectiveCountTest(seed_test_utils.RepeatableTest):
@@ -457,7 +487,14 @@ class HandshakeServerTest(seed_test_utils.RepeatableTest):
           testcase_name="non_integer_rank",
           payload=(
               b'{"executable_unique_identifier": "fp", "rank": 1.5,'
-              b' "pg_collective_counts": [[{"start": 0, "stop": 2}, 0, 2]]}'
+              b' "pg_collective_counts": [[{"range": [0, 2, 1]}, 0, 2]]}'
+          ),
+      ),
+      dict(
+          testcase_name="malformed_pg_range",
+          payload=(
+              b'{"executable_unique_identifier": "fp", "rank": 0,'
+              b' "pg_collective_counts": [[{"range": [0, 2, 0]}, 0, 2]]}'
           ),
       ),
       dict(

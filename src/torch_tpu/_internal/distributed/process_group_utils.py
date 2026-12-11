@@ -116,21 +116,35 @@ class ProcessGroupId:
     # Ranks are sorted and unique, so this is an O(1) check.
     return self.ranks[-1] - self.ranks[0] + 1 == len(self.ranks)
 
-  def to_wire(self) -> dict[str, Any]:
+  def _as_range(self) -> range | None:
+    """Returns a `range` equal to `self.ranks`, or None if not evenly spaced."""
+    first, last = self.ranks[0], self.ranks[-1]
+    if self.is_contiguous():
+      return range(first, last + 1)
+    candidate = range(first, last + 1, self.ranks[1] - first)
+    if len(candidate) != len(self.ranks):
+      return None
+    if all(a == b for a, b in zip(self.ranks, candidate, strict=True)):
+      return candidate
+    return None
+
+  def to_wire(self) -> Mapping[str, Any]:
     """Returns a compact, JSON-serializable encoding of this process group.
 
-    Contiguous groups (e.g. the global group) are encoded as a half-open
-    `{"start": ..., "stop": ...}` range, so the encoding size does not grow with
-    the number of ranks. Other groups are encoded as `{"ranks": [...]}`.
+    Contiguous and evenly spaced (arithmetic-sequence) groups (e.g. the global
+    group or any 1D axis of a device mesh) are encoded as a half-open
+    `{"range": [start, stop, step]}` range, so the encoding size does not grow
+    with the number of ranks. Other groups are encoded as `{"ranks": [...]}`.
 
     Note: The encoding is not guaranteed to be stable across TorchTPU versions.
     """
-    if self.is_contiguous():
-      return {"start": self.ranks[0], "stop": self.ranks[-1] + 1}
+    as_range = self._as_range()
+    if as_range is not None:
+      return {"range": [as_range.start, as_range.stop, as_range.step]}
     return {"ranks": list(self.ranks)}
 
   @classmethod
-  def from_wire(cls, wire: dict[str, Any]) -> "ProcessGroupId":
+  def from_wire(cls, wire: Mapping[str, Any]) -> "ProcessGroupId":
     """Decodes a ProcessGroupId produced by `to_wire`.
 
     Decoded groups are cached and shared between calls, so the O(len(ranks))
@@ -145,7 +159,7 @@ class ProcessGroupId:
     """
     if "ranks" in wire:
       return _cached_process_group_from_ranks(tuple(wire["ranks"]))
-    return _cached_process_group_from_range(wire["start"], wire["stop"])
+    return _cached_process_group_from_range(*wire["range"])
 
 
 # Upper bound on the number of distinct decoded process groups kept alive by
@@ -158,8 +172,10 @@ _MAX_CACHED_WIRE_PROCESS_GROUPS = 1024
 
 
 @functools.lru_cache(maxsize=_MAX_CACHED_WIRE_PROCESS_GROUPS)
-def _cached_process_group_from_range(start: int, stop: int) -> ProcessGroupId:
-  return ProcessGroupId(range(start, stop))
+def _cached_process_group_from_range(
+    start: int, stop: int, step: int
+) -> ProcessGroupId:
+  return ProcessGroupId(range(start, stop, step))
 
 
 @functools.lru_cache(maxsize=_MAX_CACHED_WIRE_PROCESS_GROUPS)
