@@ -647,7 +647,6 @@ class DynamicViewTest(seed_test_utils.RepeatableTest):
         utils.assert_close(base_tpu.cpu(), base_cpu)
     self.assertEqual(compilations, [1, 1, 0, 0])
 
-  @absltest.skip("TODO(b/582377587): Enable with general view decomposition.")
   def test_static_view_varying_storage_offset_recompiles(self):
     # When every dim of the view is static (2, 4, 8), Dynamo forces a static
     # storage_offset; _guard_input_storage_offsets must recompile rather than
