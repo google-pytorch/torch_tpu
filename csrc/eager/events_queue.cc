@@ -112,43 +112,6 @@ void CollectCompiledExecutionCrossStreamDeps(
   }
 }
 
-// Creates a new deferred DeviceBufferList which represents a data dependency
-// but no actual computation.
-//
-// This is used to enforce device-side execution timing across event snapshots.
-//
-// The created op can take any number of inputs (which may be zero), ensuring
-// that any executable containing them will not begin executing until the prior
-// execution has completed. The returned value will be zero-sized; awaiting its
-// materialization will enforce timing without actual execution or memory use.
-//
-// Note however that any input will still be kept alive by this op, which may
-// delay memory freeing if the awaited input could otherwise have been freed.
-// NOLINTNEXTLINE:add usage in future CL
-SharedDeviceBufferList CreateNoOpDependency(
-    absl::Span<const DeviceBufferRef> wait_for = {}) {
-  std::vector<Shape> output_shapes = {Shape({0}, mlir::ElementType::UI8)};
-
-  auto op_name = OpName::kTorchTpuInternalDataDependency;
-  ScopedPythonContextCapturer capturer(op_name);
-  auto op_builder = [](mlir::MlirBuilder& builder,
-                       absl::Span<mlir::MlirOp> inputs)
-      -> absl::StatusOr<DynamicMlirOpResults> {
-    // Intentionally do not check the number of inputs and discard them.
-    auto ranked_tensor_type =
-        mlir::makeTensorType(builder.getContext(), {0}, mlir::ElementType::UI8);
-    auto dense_elements_attr =
-        mlir::DenseElementsAttr::getFromRawBuffer(ranked_tensor_type, {});
-    return DynamicMlirOpResults{
-        mlir::stablehlo::Constant(builder, dense_elements_attr)};
-  };
-  auto refs_or = DeviceBufferList::CreateDeferred(
-      op_name, std::move(op_builder), /*inputs=*/{}, OpParamCacheKeys::Empty(),
-      std::move(output_shapes));
-  ABSL_CHECK_OK(refs_or);  // CRASH_OK
-  return refs_or->at(0).device_buffer_list();
-}
-
 void PruneCompletedFutures(std::vector<xla::Future<void>>& futures) {
   futures.erase(
       std::remove_if(futures.begin(), futures.end(),
