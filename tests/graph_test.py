@@ -1818,6 +1818,82 @@ class GraphTest(seed_test_utils.RepeatableTest):
     sample2 = rng_sample.cpu().clone()
     self.assertFalse(torch.equal(sample1, sample2))
 
+  def test_views_during_capture_do_not_track_reads_or_reject_cow(self):
+    unread = torch.tensor([1.0, 2.0, 3.0, 4.0], device=self.device)
+    used = torch.tensor([5.0, 6.0, 7.0, 8.0], device=self.device)
+    cow_base = torch.tensor([9.0, 10.0, 11.0, 12.0], device=self.device)
+    cow_tensor = torch._lazy_clone(cow_base)
+    self.assertTrue(torch._C._is_cow_tensor(cow_tensor))
+
+    graph = torch.accelerator.Graph()
+    with self.stream, graph:
+      # Creating metadata-only views on a pre-existing COW tensor succeeds
+      # during capture without materializing or rejecting it, while reading or
+      # writing those views still fails.
+      cow_view = cow_tensor.view(2, 2)
+      cow_reshaped = cow_tensor.reshape(2, 2)
+      cow_strided = cow_tensor.as_strided((2,), (2,), 1)
+      cow_unfolded = cow_tensor.unfold(0, 2, 1)
+      self.assertTrue(torch._C._is_cow_tensor(cow_tensor))
+      with self.assertRaisesRegex(  # ASSERT_RAISES_OK=state check
+          NotImplementedError,
+          "cannot read a copy-on-write tensor storage while capturing a graph",
+      ):
+        _ = cow_view + 1.0
+      with self.assertRaisesRegex(  # ASSERT_RAISES_OK=state check
+          NotImplementedError,
+          "cannot write to a copy-on-write tensor storage while capturing a"
+          " graph",
+      ):
+        cow_view.fill_(1.0)
+      self.assertTrue(torch._C._is_cow_tensor(cow_tensor))
+
+      # Unread views on a pre-existing tensor must not install a capture
+      # placeholder, so subsequent `_lazy_clone` keeps working cleanly.
+      unread_view = unread.view(2, 2)
+      unread_strided = unread.as_strided((2,), (2,), 1)
+      unread_clone = torch._lazy_clone(unread)
+
+      # Consuming a view in a captured op still tracks the underlying storage.
+      used_view = used.view(2, 2)
+      out = used_view + 1.0
+
+      # Reading an unread view under _INTERNAL_COMPILE_FX_GRAPH inside capture
+      # directly verifies that no capture placeholder was installed, while
+      # reading a view of a consumed input fails.
+      with execution_mode.set_eager_mode(
+          execution_mode.EagerMode._INTERNAL_COMPILE_FX_GRAPH
+      ):
+        unread_view_cpu = unread_view.cpu()
+        with self.assertRaisesRegex(  # ASSERT_RAISES_OK=state check
+            RuntimeError,
+            "cannot use a tensor accessed by a graph capture in progress",
+        ):
+          _ = used_view.cpu()
+
+    utils.assert_close(unread_view_cpu, torch.tensor([[1.0, 2.0], [3.0, 4.0]]))
+    utils.assert_close(unread_strided.cpu(), torch.tensor([2.0, 4.0]))
+    utils.assert_close(unread_clone.cpu(), torch.tensor([1.0, 2.0, 3.0, 4.0]))
+
+    utils.assert_close(
+        cow_view.cpu(), torch.tensor([[9.0, 10.0], [11.0, 12.0]])
+    )
+    utils.assert_close(
+        cow_reshaped.cpu(), torch.tensor([[9.0, 10.0], [11.0, 12.0]])
+    )
+    utils.assert_close(cow_strided.cpu(), torch.tensor([10.0, 12.0]))
+    utils.assert_close(
+        cow_unfolded.cpu(),
+        torch.tensor([[9.0, 10.0], [10.0, 11.0], [11.0, 12.0]]),
+    )
+
+    graph.replay()
+    utils.assert_close(out.cpu(), torch.tensor([[6.0, 7.0], [8.0, 9.0]]))
+
+    used.copy_(torch.tensor([10.0, 20.0, 30.0, 40.0]))
+    graph.replay()
+    utils.assert_close(out.cpu(), torch.tensor([[11.0, 21.0], [31.0, 41.0]]))
+
 
 if __name__ == "__main__":
   absltest.main()
