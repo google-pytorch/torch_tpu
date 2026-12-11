@@ -698,6 +698,9 @@ torch_tpu_py_test(
         "//src/torch_tpu/_internal:testing",
         "//src/torch_tpu/_internal/compile",
         "//src/torch_tpu/_internal/compile:compiler",
+        "//src/torch_tpu/_internal/compile:torch_tpu_compiled_executable",
+        "//src/torch_tpu/_internal/compile:tpu_backend",
+        "//src/torch_tpu/_internal/device:_device_module",
         "//src/torch_tpu/_internal/export:export_lib",
         "//src/torch_tpu/_internal/precision",
         "//src/torch_tpu/_internal/precision:precision_impl",  # buildcleaner: keep

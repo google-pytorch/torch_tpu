@@ -384,6 +384,11 @@ class StaticCompiler(Compiler):
       max_workers=8, thread_name_prefix="tpu_async_compile"
   )
 
+  @classmethod
+  def shutdown_async_compile_executor(cls) -> None:
+    """Drains and shuts down `_async_compile_executor`."""
+    cls._async_compile_executor.shutdown(wait=True)
+
   def __init__(self, *args, async_compile: bool = False, **kwargs):
     """Initializes a StaticCompiler instance.
 
