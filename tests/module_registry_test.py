@@ -2365,6 +2365,13 @@ class ModuleRegistryTest(seed_test_utils.RepeatableTest):
         }),
         module_registry.Modality.AUDIO,
     )
+    # Standalone AudioFlamingo3 encoder is AUDIO, not MULTIMODAL.
+    self.assertEqual(
+        module_registry._determine_modality({
+            "model_type": "audioflamingo3_encoder",
+        }),
+        module_registry.Modality.AUDIO,
+    )
 
   def test_sanitize_transformers_config_dict(self):
     raw_config = {

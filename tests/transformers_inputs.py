@@ -2454,6 +2454,45 @@ def _build_qwen_omni_audio_encoder_inputs(
   )
 
 
+def _build_standalone_audio_encoder_inputs(
+    ctx: InputContext, input_kwargs: MutableMapping[str, Any]
+) -> None:
+  """Builds input_features (and optional mask) for standalone audio encoders."""
+  if "fun_asr_nano_encoder" in ctx.type_str:
+    input_dim = _cfg_int(
+        ctx.config,
+        "input_size",
+        default=_cfg_int(ctx.config, "num_mel_bins", default=80)
+        * _cfg_int(ctx.config, "num_stacked_frames", default=7),
+    )
+    seq_len = 16
+    input_kwargs["input_features"] = ctx.randn(
+        ctx.batch_size, seq_len, input_dim
+    )
+    input_kwargs["input_features_mask"] = ctx.ones(
+        (ctx.batch_size, seq_len), dtype=torch.long
+    )
+    return
+
+  num_mel = _cfg_int(ctx.config, "num_mel_bins", "feature_size", default=128)
+  if "qwen3_asr_encoder" in ctx.type_str:
+    n_window = _cfg_int(ctx.config, "n_window", default=50)
+    frames = n_window * 2
+    input_kwargs["input_features"] = ctx.randn(ctx.batch_size, num_mel, frames)
+    input_kwargs["input_features_mask"] = ctx.ones(
+        (ctx.batch_size, frames), dtype=torch.long
+    )
+    return
+
+  max_positions = _cfg_int(ctx.config, "max_source_positions", default=1500)
+  frames = max_positions * 2
+  input_kwargs["input_features"] = ctx.randn(ctx.batch_size, num_mel, frames)
+  if "audioflamingo3_encoder" in ctx.type_str:
+    input_kwargs["input_features_mask"] = ctx.ones(
+        (ctx.batch_size, frames), dtype=torch.long
+    )
+
+
 _AUDIO_EXTRA_BUILDERS: tuple[tuple[_Matcher, _Builder], ...] = (
     (_model_type_contains("whisper"), _build_whisper_audio_inputs),
     (_model_type_contains("clap"), _build_clap_audio_inputs),
@@ -2476,9 +2515,20 @@ _AUDIO_EXTRA_BUILDERS: tuple[tuple[_Matcher, _Builder], ...] = (
     ),
     (
         _type_contains(
+            "audioflamingo3_encoder",
+            "fun_asr_nano_encoder",
+            "glmasr_encoder",
+            "qwen3_asr_encoder",
+            "voxtral_encoder",
+        ),
+        _build_standalone_audio_encoder_inputs,
+    ),
+    (
+        _type_contains(
             "w2v-bert",
             "wav2vec2-bert",
             "lasr_ctc",
+            "lasr_encoder",
             "parakeet",
             "nemotron",
             "gemma4_audio",

@@ -170,6 +170,75 @@ class MultimodalInputsTest(seed_test_utils.RepeatableTest):
     self.assertEqual(vllama_inputs["pixel_values"].shape, (256, 3 * 14 * 14))
     self.assertEqual(vllama_inputs["merge_sizes"].tolist(), [2])
 
+  def test_standalone_audio_encoders(self):
+    fun_inputs = transformers_inputs.generate_transformers_inputs(
+        {
+            "model_type": "fun_asr_nano_encoder",
+            "input_size": 120,
+            "hidden_size": 32,
+        },
+        "audio",
+    )
+    self.assertEqual(fun_inputs["input_features"].shape, (1, 16, 120))
+    self.assertEqual(fun_inputs["input_features_mask"].shape, (1, 16))
+
+    fun_raw_inputs = transformers_inputs.generate_transformers_inputs(
+        {
+            "model_type": "fun_asr_nano_encoder",
+            "num_mel_bins": 40,
+            "num_stacked_frames": 5,
+            "hidden_size": 32,
+        },
+        "audio",
+    )
+    self.assertEqual(fun_raw_inputs["input_features"].shape, (1, 16, 200))
+    self.assertEqual(fun_raw_inputs["input_features_mask"].shape, (1, 16))
+
+    qwen_inputs = transformers_inputs.generate_transformers_inputs(
+        {"model_type": "qwen3_asr_encoder", "num_mel_bins": 128, "n_window": 4},
+        "audio",
+    )
+    self.assertEqual(qwen_inputs["input_features"].shape, (1, 128, 8))
+    self.assertEqual(qwen_inputs["input_features_mask"].shape, (1, 8))
+
+    vox_inputs = transformers_inputs.generate_transformers_inputs(
+        {
+            "model_type": "voxtral_encoder",
+            "num_mel_bins": 128,
+            "max_source_positions": 16,
+        },
+        "audio",
+    )
+    self.assertEqual(vox_inputs["input_features"].shape, (1, 128, 32))
+
+    af3_inputs = transformers_inputs.generate_transformers_inputs(
+        {
+            "model_type": "audioflamingo3_encoder",
+            "num_mel_bins": 128,
+            "max_source_positions": 16,
+        },
+        "audio",
+    )
+    self.assertEqual(af3_inputs["input_features"].shape, (1, 128, 32))
+    self.assertEqual(af3_inputs["input_features_mask"].shape, (1, 32))
+
+    glm_inputs = transformers_inputs.generate_transformers_inputs(
+        {
+            "model_type": "glmasr_encoder",
+            "num_mel_bins": 128,
+            "max_source_positions": 16,
+        },
+        "audio",
+    )
+    self.assertEqual(glm_inputs["input_features"].shape, (1, 128, 32))
+    self.assertNotIn("input_ids", glm_inputs)
+
+    lasr_inputs = transformers_inputs.generate_transformers_inputs(
+        {"model_type": "lasr_encoder", "num_mel_bins": 80},
+        "audio",
+    )
+    self.assertEqual(lasr_inputs["input_features"].shape[-1], 80)
+
 
 if __name__ == "__main__":
   absltest.main()
