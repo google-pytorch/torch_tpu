@@ -16,6 +16,7 @@
 
 from collections.abc import Callable, Mapping, MutableMapping
 import concurrent.futures
+import contextlib
 import threading
 from typing import Any
 from unittest import mock
@@ -35,7 +36,10 @@ from torch.compiler._cache import CacheArtifactManager
 from torch.fx.experimental.proxy_tensor import make_fx
 from torch_tpu._internal import compile as tpu_compile
 from torch_tpu._internal import testing as tt_testing
+from torch_tpu._internal.compile import _backend as tpu_backend_mod
 from torch_tpu._internal.compile import compiler as tpu_compiler_mod
+from torch_tpu._internal.compile import torch_tpu_compiled_executable
+from torch_tpu._internal.device import _device_module
 from torch_tpu._internal.export import export as torch_tpu_export
 from torch_tpu._internal.precision import precision_impl
 from torch_tpu._internal.utils import test_utils
@@ -957,6 +961,99 @@ class AsyncCompileTest(seed_test_utils.RepeatableTest):
         tpu_compile.resolve_compilations([retry_cm])
         out = compiled(x)
       test_utils.assert_close(out.cpu(), (x + 1.0).cpu())
+
+  def test_shutdown_runtime_drains_async_compile_executor_before_teardown(self):
+    _ = torch.zeros(1, device="tpu")
+    self.assertTrue(torch.tpu.is_initialized())
+    events: list[str] = []
+    tracked = []
+    with contextlib.ExitStack() as stack:
+      for owner, attr, label in (
+          (
+              tpu_compiler_mod.StaticCompiler,
+              "_async_compile_executor",
+              "compile",
+          ),
+          (
+              tpu_backend_mod._cache_saves_manager,
+              "_cache_save_executor",
+              "cache_save",
+          ),
+      ):
+        executor = stack.enter_context(
+            concurrent.futures.ThreadPoolExecutor(max_workers=1)
+        )
+        started = threading.Event()
+        release = threading.Event()
+        shutdown_called = threading.Event()
+
+        def _worker(started=started, release=release, label=label):
+          started.set()
+          self.assertTrue(release.wait(timeout=10.0))
+          events.append(f"{label}_done")
+
+        future = executor.submit(_worker)
+        self.assertTrue(started.wait(timeout=10.0))
+        orig_shutdown = executor.shutdown
+
+        def _shutdown(
+            *args, orig=orig_shutdown, called=shutdown_called, **kwargs
+        ):
+          called.set()
+          orig(*args, **kwargs)
+
+        stack.enter_context(mock.patch.object(owner, attr, executor))
+        stack.enter_context(
+            mock.patch.object(
+                executor, "shutdown", autospec=True, side_effect=_shutdown
+            )
+        )
+        tracked.append((executor, future, shutdown_called, release))
+
+      stack.enter_context(
+          mock.patch.object(
+              torch_tpu_compiled_executable,
+              "clear_compiled_executables",
+              autospec=True,
+              side_effect=lambda: events.append("clear_executables"),
+          )
+      )
+      stack.enter_context(
+          mock.patch.object(
+              _device_module._device_ops_backend,
+              "_shutdown_runtime",
+              autospec=True,
+              side_effect=lambda: events.append("backend_shutdown"),
+          )
+      )
+      shutdown_thread = threading.Thread(target=torch.tpu._shutdown_runtime)
+      shutdown_thread.start()
+      try:
+        for i, (_, _, shutdown_called, release) in enumerate(tracked):
+          self.assertTrue(shutdown_called.wait(timeout=10.0))
+          self.assertEqual(events, ["compile_done", "cache_save_done"][:i])
+          release.set()
+      finally:
+        for _, _, _, release in tracked:
+          release.set()
+        shutdown_thread.join(timeout=10.0)
+      self.assertFalse(shutdown_thread.is_alive())
+      for executor, future, _, _ in tracked:
+        future.result(timeout=10.0)
+        with self.assertRaisesRegex(  # ASSERT_RAISES_OK=validation
+            RuntimeError, "cannot schedule new futures after shutdown"
+        ):
+          executor.submit(lambda: None)
+
+    self.assertEqual(
+        events,
+        [
+            "compile_done",
+            "cache_save_done",
+            "clear_executables",
+            "backend_shutdown",
+        ],
+    )
 
 
 if __name__ == "__main__":

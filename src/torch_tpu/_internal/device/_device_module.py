@@ -987,6 +987,12 @@ class _DeviceModule(abc.ABC, metaclass=_DeviceModuleMeta):
   @classmethod
   def _shutdown_runtime(cls):
     if cls._public_module().is_initialized():
+      compiler_mod = sys.modules.get("torch_tpu._internal.compile.compiler")
+      if compiler_mod is not None:
+        compiler_mod.StaticCompiler.shutdown_async_compile_executor()
+      backend_mod = sys.modules.get("torch_tpu._internal.compile._backend")
+      if backend_mod is not None:
+        backend_mod.shutdown_cache_save_executor()
       # Ensure clear_compiled_executables() executes before
       # _shutdown_runtime().
       exec_mod = sys.modules.get(

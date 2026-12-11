@@ -703,6 +703,10 @@ class _CacheSavesManager:
       concurrent.futures.wait(futures)
       self._difference_update(futures)
 
+  def shutdown(self) -> None:
+    """Drains and shuts down the background cache-save executor."""
+    self._cache_save_executor.shutdown(wait=True)
+
   @contextlib.contextmanager
   def async_aot_cache_saves(self) -> Iterator[None]:
     """Offloads AOTAutogradCache.save to a background thread during async compile."""
@@ -1271,6 +1275,11 @@ def clear_cache() -> None:
     backend_fn = registry.lookup_backend("tpu")
     if isinstance(backend_fn, TpuBackend):
       backend_fn.clear_cache()
+
+
+def shutdown_cache_save_executor() -> None:
+  """Drains and shuts down the background AOTAutograd cache-save executor."""
+  _cache_saves_manager.shutdown()
 
 
 def resolve_compilations(artifacts: Sequence[Any]) -> int:
