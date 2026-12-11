@@ -432,9 +432,12 @@ def set_tpu_launch_env(
       devices_per_host = env.get_int_env_once(
           "TORCH_TPU_DEVICES_PER_HOST", default_value=default_devices
       )
+      formatted_hosts = [
+          f"[{host.strip('[]')}]" if ":" in host else host for host in hosts
+      ]
       return ",".join(
           f"{host}:{base_port + i}"
-          for host in hosts
+          for host in formatted_hosts
           for i in range(devices_per_host)
       )
 
@@ -463,7 +466,7 @@ def set_tpu_launch_env(
     env_utils.get_and_set_str_env_once("NODE_RANK", resolve_node_rank)
 
     env_utils.get_and_set_str_env_once(
-        "MASTER_ADDR", lambda: require_worker_hostnames()[0]
+        "MASTER_ADDR", lambda: require_worker_hostnames()[0].strip("[]")
     )
     env_utils.get_and_set_str_env_once("MASTER_PORT", lambda: "29500")
 

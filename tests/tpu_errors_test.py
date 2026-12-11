@@ -8340,7 +8340,7 @@ class SlicebuilderDiscoveryErrorsTest(et.TpuOnlyErrorTestBase):
       (
           "invalid_slicebuilder_address_format",
           {"TORCH_TPU_SLICEBUILDER_ADDRESSES": "invalid_address"},
-          """expected the TORCH_TPU_SLICEBUILDER_ADDRESSES environment variable to be in the '<host>:<port>' format for rank 0, got 'invalid_address'""",
+          """expected the TORCH_TPU_SLICEBUILDER_ADDRESSES environment variable to be in the '<host>:<port>' or '[<ipv6>]:<port>' format for rank 0, got 'invalid_address'""",
       ),
   )
   @et.why_tpu_only("Slicebuilder distributed worker discovery is TPU-specific.")

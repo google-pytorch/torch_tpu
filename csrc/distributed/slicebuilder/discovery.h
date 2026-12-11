@@ -17,8 +17,11 @@
 #ifndef TORCH_TPU_CSRC_DISTRIBUTED_SLICEBUILDER_DISCOVERY_H_
 #define TORCH_TPU_CSRC_DISTRIBUTED_SLICEBUILDER_DISCOVERY_H_
 
+#include <optional>
 #include <string>
+#include <string_view>
 
+#include "absl/base/attributes.h"
 #include "absl/status/statusor.h"
 
 namespace torch_tpu {
@@ -33,6 +36,12 @@ struct DistributedWorkerConfiguration {
   std::string sb_port;
   std::string topology;
 };
+
+// Extracts the port from `<host>:<port>` or `[<ipv6>]:<port>`, or returns
+// std::nullopt if `addr` does not match either format. The returned
+// `std::string_view` points into `addr`.
+[[nodiscard]] std::optional<std::string_view> ParseAddressPort(
+    std::string_view addr ABSL_ATTRIBUTE_LIFETIME_BOUND);
 
 absl::StatusOr<DistributedWorkerConfiguration>
 GetDistributedWorkerConfiguration();

@@ -18,6 +18,7 @@
 
 #include <cstddef>
 #include <cstdlib>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -45,26 +46,6 @@ namespace {
 constexpr int kMegascaleDefaultBasePort = 8080;
 constexpr int kMaxTcpPort = 65535;
 
-// Returns the `:port` suffix of `address` (after any IPv6 `]`), or
-// std::nullopt if `address` has no port suffix.
-[[nodiscard]] std::optional<std::string_view> CoordinatorAddressPort(
-    std::string_view address) {
-  if (absl::StartsWith(address, "[")) {
-    const size_t bracket_pos = address.find(']');
-    if (bracket_pos == std::string_view::npos ||
-        bracket_pos + 1 >= address.size() || address[bracket_pos + 1] != ':') {
-      return std::nullopt;
-    }
-    return address.substr(bracket_pos + 2);
-  }
-  const size_t colon_pos = address.find(':');
-  if (colon_pos == std::string_view::npos ||
-      address.find(':', colon_pos + 1) != std::string_view::npos) {
-    return std::nullopt;
-  }
-  return address.substr(colon_pos + 1);
-}
-
 // Resolves local rank 0's MegaScale port from `coordinator_address` first (so
 // hooks that pre-set MEGASCALE_PORT to `base_port + local_rank` still anchor on
 // rank 0's coordinator port), then from `MEGASCALE_PORT` (when pre-set at the
@@ -73,7 +54,7 @@ constexpr int kMaxTcpPort = 65535;
     std::string_view coordinator_address) {
   int port = 0;
   if (const std::optional<std::string_view> addr_port =
-          CoordinatorAddressPort(coordinator_address);
+          ParseAddressPort(coordinator_address);
       addr_port.has_value() && absl::SimpleAtoi(*addr_port, &port) &&
       port > 0 && port <= kMaxTcpPort) {
     return port;
