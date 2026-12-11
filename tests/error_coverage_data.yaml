@@ -33,6 +33,7 @@ _internal/compile/nested_compile_region.py: {not_covered: 2, total: 2, infeasibl
 _internal/compile/scan.py: {not_covered: 4, total: 4, infeasible: 0}
 _internal/compile/split_compiler.py: {not_covered: 13, total: 14, infeasible: 0}
 _internal/compile/torch_tpu_compiled_executable.py: {not_covered: 2, total: 2, infeasible: 0}
+_internal/compile/while_loop.py: {total: 21, infeasible: 1}
 _internal/device/_device_module.py: {not_covered: 21, total: 24, infeasible: 0}
 _internal/device_utils/annotations.py: {not_covered: 1, total: 1, infeasible: 0}
 _internal/distributed/_distributed_module.py: {not_covered: 1, total: 1, infeasible: 0}
@@ -108,7 +109,7 @@ csrc/distributed/window_tpu.cc: {total: 13, infeasible: 1}
 csrc/eager/device_assignment_pipeline.cc: {total: 5, infeasible: 4}
 csrc/eager/device_buffer.cc: {total: 16, infeasible: 11}
 csrc/eager/device_buffer_utils.cc: {total: 12, infeasible: 10}
-csrc/eager/device_gen_impl.cc: {total: 19, infeasible: 10}
+csrc/eager/device_gen_impl.cc: {total: 21, infeasible: 10}
 csrc/eager/events_queue.cc: {total: 9, infeasible: 7}
 csrc/eager/execution_task.cc: {total: 8, infeasible: 8}
 csrc/eager/graph_capture_state.cc: {total: 1, infeasible: 0}
@@ -128,6 +129,7 @@ csrc/experimental/precompiled_kernels/mosaic_custom_call.cc: {total: 1, infeasib
 csrc/internal/compile/compiled_mode.cc: {total: 16, infeasible: 1}
 csrc/internal/compile/dispatch_invoke_subgraph.cc: {total: 17, infeasible: 17}
 csrc/internal/compile/dispatch_scan.cc: {total: 19, infeasible: 19}
+csrc/internal/compile/dispatch_while_loop.cc: {total: 30, infeasible: 28}
 csrc/internal/compile/tpu_torch_compile.cc: {total: 22, infeasible: 3}
 csrc/internal/device/device_rt.cc: {total: 8, infeasible: 6}
 csrc/internal/dynamism/dynamism.cc: {total: 2, infeasible: 0}

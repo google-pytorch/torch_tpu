@@ -17,20 +17,25 @@
 #include "csrc/ops/op_builder_utils.h"
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <iostream>
 #include <limits>
 #include <optional>
 #include <string>
+#include <string_view>
+#include <utility>
 #include <vector>
 
 #include "ATen/core/ATen_fwd.h"
 #include "ATen/core/TensorBody.h"
 #include "ATen/ops/ones.h"
+#include "absl/cleanup/cleanup.h"
 #include "absl/status/status.h"
 #include "absl/status/status_matchers.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
+#include "absl/strings/str_replace.h"
 #include "absl/types/span.h"
 #include "c10/core/DefaultDtype.h"
 #include "c10/util/Exception.h"
@@ -38,14 +43,19 @@
 #include "csrc/common/dimension_types.h"
 #include "csrc/common/dtype.h"
 #include "csrc/common/error_utils.h"
+#include "csrc/common/fingerprint_utils.h"
 #include "csrc/common/status_test_utils.h"
 #include "csrc/eager/eager_mode.h"
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
 #include "llvm/ADT/APFloat.h"
 #include "llvm/ADT/SmallVector.h"
+#include "llvm/ADT/StringRef.h"
+#include "llvm/Support/CommandLine.h"
 #include "llvm/Support/raw_ostream.h"
+#include "mlir/Dialect/DLTI/DLTI.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
+#include "mlir/IR/AsmState.h"
 #include "mlir/IR/Attributes.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/BuiltinAttributes.h"
@@ -54,9 +64,12 @@
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/DialectRegistry.h"
 #include "mlir/IR/MLIRContext.h"
+#include "mlir/IR/Operation.h"
+#include "mlir/IR/OperationSupport.h"
 #include "mlir/IR/OwningOpRef.h"
 #include "mlir/IR/Value.h"
 #include "mlir/IR/Verifier.h"
+#include "mlir/Parser/Parser.h"
 #include "mlir/Support/LLVM.h"
 #include "stablehlo/dialect/Register.h"
 #include "stablehlo/dialect/StablehloOps.h"
@@ -77,6 +90,7 @@ using testing::ElementsAre;
 using testing::HasSubstr;
 using ::testing::Not;
 using ::testing::StartsWith;
+using ::testing::UnorderedElementsAre;
 
 class OpBuilderUtilsBuilder {
  public:
@@ -1162,7 +1176,7 @@ TEST(GetVerifiedMinFiniteValue, RejectsNonFloatAndUnmappedElementTypes) {
   EXPECT_THAT(GetVerifiedMinFiniteValue(builder, index_tensor).status(),
               StatusIs(error::kInvalidArgument,
                        HasSubstr("expected floating-point input dtype, got "
-                                 "index")));
+                                 "unsupported dtype")));
 }
 
 TEST(BroadcastIfNeeded, MultipleBoundedDimsVerifiesModule) {
@@ -4135,6 +4149,424 @@ TEST(RunBatchedMatrixOpAtStaticBounds, RejectsBoundedDimAboveInt32Max) {
                HasSubstr("bounded dynamic dimension 1 upper bound 2147483648 "
                          "exceeds int32 maximum")));
   EXPECT_FALSE(builder_called);
+}
+
+class FingerprintModuleForCacheKeyTest : public testing::Test {
+ protected:
+  FingerprintModuleForCacheKeyTest() {
+    mlir::DialectRegistry registry;
+    mlir::stablehlo::registerAllDialects(registry);
+    registry.insert<mlir::func::FuncDialect, mlir::DLTIDialect>();
+    ctx_.appendDialectRegistry(registry);
+    ctx_.loadAllAvailableDialects();
+  }
+
+  absl::StatusOr<mlir::OwningOpRef<mlir::ModuleOp>> ParseTestModule(
+      std::string_view mlir_text) {
+    mlir::OwningOpRef<mlir::ModuleOp> mod =
+        mlir::parseSourceString<mlir::ModuleOp>(
+            llvm::StringRef(mlir_text.data(), mlir_text.size()),
+            mlir::ParserConfig{&ctx_});
+    TT_RET_CHECK(mod.get() != nullptr, error::kInvalidArgument)
+        << "failed to parse test MLIR module:\n"
+        << mlir_text;
+    return mod;
+  }
+
+  mlir::MLIRContext ctx_;
+};
+
+TEST_F(FingerprintModuleForCacheKeyTest,
+       IgnoresLocationsAndModuleSymNameAndVisibility) {
+  // Guard that `ModuleOp`'s inherent attribute list only contains attributes
+  // explicitly handled or excluded by `FingerprintModuleForCacheKey`.
+  EXPECT_THAT(mlir::ModuleOp::getAttributeNames(),
+              UnorderedElementsAre("sym_name", "sym_visibility", "dlti"));
+
+  TT_ASSERT_OK_AND_ASSIGN(const mlir::OwningOpRef<mlir::ModuleOp> unnamed,
+                          ParseTestModule(R"mlir(
+    module {
+      func.func @main(%x: tensor<2x3xf32>) -> tensor<2x3xf32> {
+        %0 = stablehlo.add %x, %x : tensor<2x3xf32>
+        return %0 : tensor<2x3xf32>
+      }
+    }
+  )mlir"));
+  TT_ASSERT_OK_AND_ASSIGN(const mlir::OwningOpRef<mlir::ModuleOp> site_a,
+                          ParseTestModule(R"mlir(
+    module @tt_jit_site_a {
+      func.func @main(%x: tensor<2x3xf32>) -> tensor<2x3xf32> {
+        %0 = stablehlo.add %x, %x : tensor<2x3xf32> loc("site_a")
+        return %0 : tensor<2x3xf32>
+      }
+    }
+  )mlir"));
+  TT_ASSERT_OK_AND_ASSIGN(const mlir::OwningOpRef<mlir::ModuleOp> site_b,
+                          ParseTestModule(R"mlir(
+    module @tt_jit_site_b {
+      func.func @main(%x: tensor<2x3xf32>) -> tensor<2x3xf32> {
+        %0 = stablehlo.add %x, %x : tensor<2x3xf32> loc("site_b")
+        return %0 : tensor<2x3xf32>
+      }
+    }
+  )mlir"));
+  TT_ASSERT_OK_AND_ASSIGN(mlir::OwningOpRef<mlir::ModuleOp> private_mod,
+                          ParseTestModule(R"mlir(
+    module @tt_jit_site_c {
+      func.func @main(%x: tensor<2x3xf32>) -> tensor<2x3xf32> {
+        %0 = stablehlo.add %x, %x : tensor<2x3xf32>
+        return %0 : tensor<2x3xf32>
+      }
+    }
+  )mlir"));
+  private_mod->setSymVisibility("private");
+  TT_ASSERT_OK_AND_ASSIGN(const mlir::OwningOpRef<mlir::ModuleOp> different_op,
+                          ParseTestModule(R"mlir(
+    module {
+      func.func @main(%x: tensor<2x3xf32>) -> tensor<2x3xf32> {
+        %0 = stablehlo.multiply %x, %x : tensor<2x3xf32>
+        return %0 : tensor<2x3xf32>
+      }
+    }
+  )mlir"));
+
+  const FingerprintType fp_unnamed = FingerprintModuleForCacheKey(*unnamed);
+  EXPECT_EQ(FingerprintModuleForCacheKey(*site_a), fp_unnamed);
+  EXPECT_EQ(FingerprintModuleForCacheKey(*site_b), fp_unnamed);
+  EXPECT_EQ(FingerprintModuleForCacheKey(*private_mod), fp_unnamed);
+  EXPECT_NE(FingerprintModuleForCacheKey(*different_op), fp_unnamed);
+}
+
+TEST_F(FingerprintModuleForCacheKeyTest,
+       DistinguishesDltiAndDiscardableModuleAttrs) {
+  TT_ASSERT_OK_AND_ASSIGN(const mlir::OwningOpRef<mlir::ModuleOp> plain,
+                          ParseTestModule(R"mlir(
+    module {
+      func.func @main(%x: tensor<2xf32>) -> tensor<2xf32> {
+        return %x : tensor<2xf32>
+      }
+    }
+  )mlir"));
+  TT_ASSERT_OK_AND_ASSIGN(const mlir::OwningOpRef<mlir::ModuleOp> with_dlti_a,
+                          ParseTestModule(R"mlir(
+    module <{dlti = #dlti.map<"chip" = "v5">}> {
+      func.func @main(%x: tensor<2xf32>) -> tensor<2xf32> {
+        return %x : tensor<2xf32>
+      }
+    }
+  )mlir"));
+  TT_ASSERT_OK_AND_ASSIGN(const mlir::OwningOpRef<mlir::ModuleOp> with_dlti_b,
+                          ParseTestModule(R"mlir(
+    module <{dlti = #dlti.map<"chip" = "v6">}> {
+      func.func @main(%x: tensor<2xf32>) -> tensor<2xf32> {
+        return %x : tensor<2xf32>
+      }
+    }
+  )mlir"));
+  TT_ASSERT_OK_AND_ASSIGN(
+      const mlir::OwningOpRef<mlir::ModuleOp> with_discardable_a,
+      ParseTestModule(R"mlir(
+    module attributes {mhlo.frontend_attributes = {a = "1"}} {
+      func.func @main(%x: tensor<2xf32>) -> tensor<2xf32> {
+        return %x : tensor<2xf32>
+      }
+    }
+  )mlir"));
+  TT_ASSERT_OK_AND_ASSIGN(
+      const mlir::OwningOpRef<mlir::ModuleOp> with_discardable_b,
+      ParseTestModule(R"mlir(
+    module attributes {mhlo.frontend_attributes = {a = "2"}} {
+      func.func @main(%x: tensor<2xf32>) -> tensor<2xf32> {
+        return %x : tensor<2xf32>
+      }
+    }
+  )mlir"));
+
+  const FingerprintType fp_plain = FingerprintModuleForCacheKey(*plain);
+  const FingerprintType fp_dlti_a = FingerprintModuleForCacheKey(*with_dlti_a);
+  const FingerprintType fp_dlti_b = FingerprintModuleForCacheKey(*with_dlti_b);
+  const FingerprintType fp_attr_a =
+      FingerprintModuleForCacheKey(*with_discardable_a);
+  const FingerprintType fp_attr_b =
+      FingerprintModuleForCacheKey(*with_discardable_b);
+
+  EXPECT_NE(fp_dlti_a, fp_plain);
+  EXPECT_NE(fp_dlti_b, fp_plain);
+  EXPECT_NE(fp_dlti_a, fp_dlti_b);
+  EXPECT_NE(fp_attr_a, fp_plain);
+  EXPECT_NE(fp_attr_b, fp_plain);
+  EXPECT_NE(fp_attr_a, fp_attr_b);
+  EXPECT_NE(fp_dlti_a, fp_attr_a);
+}
+
+TEST_F(FingerprintModuleForCacheKeyTest,
+       DistinguishesDenseConstantsAndMultiBlockTailEdits) {
+  // Dense constant (64 elements > 16 default threshold) differing only at the
+  // last element, guarding against accidental small elision limits.
+  auto make_large_const_module = [](int last_val) {
+    std::string elems;
+    for (int i = 0; i < 64; ++i) {
+      if (i > 0) {
+        absl::StrAppend(&elems, ", ");
+      }
+      absl::StrAppend(&elems, i == 63 ? last_val : i);
+    }
+    return absl::StrCat(
+        "module { func.func @main() -> tensor<64xi32> { "
+        "%c = stablehlo.constant dense<[",
+        elems, "]> : tensor<64xi32> return %c : tensor<64xi32> } }");
+  };
+  TT_ASSERT_OK_AND_ASSIGN(const mlir::OwningOpRef<mlir::ModuleOp> large_a,
+                          ParseTestModule(make_large_const_module(63)));
+  TT_ASSERT_OK_AND_ASSIGN(const mlir::OwningOpRef<mlir::ModuleOp> large_b,
+                          ParseTestModule(make_large_const_module(999)));
+  EXPECT_NE(FingerprintModuleForCacheKey(*large_a),
+            FingerprintModuleForCacheKey(*large_b));
+
+  // Multi-block streaming (> 8192 location-free printed bytes) to exercise
+  // multiple 4096-byte FingerprintOstream chunk flushes and tail sensitivity.
+  auto make_long_module = [](int tail_const) {
+    std::string body =
+        "module { func.func @main(%x: tensor<2x3xf32>) -> tensor<2x3xf32> {\n";
+    std::string prev = "%x";
+    for (int i = 0; i < 200; ++i) {
+      const std::string cur = absl::StrCat("%v", i);
+      absl::StrAppend(&body, "  ", cur, " = stablehlo.add ", prev, ", ", prev,
+                      " : tensor<2x3xf32>\n");
+      prev = cur;
+    }
+    absl::StrAppend(&body, "  %tail = stablehlo.constant dense<", tail_const,
+                    ".0> : tensor<2x3xf32>\n");
+    absl::StrAppend(&body, "  %out = stablehlo.add ", prev,
+                    ", %tail : tensor<2x3xf32>\n");
+    absl::StrAppend(&body, "  return %out : tensor<2x3xf32>\n} }\n");
+    return body;
+  };
+  TT_ASSERT_OK_AND_ASSIGN(const mlir::OwningOpRef<mlir::ModuleOp> long_a1,
+                          ParseTestModule(make_long_module(1)));
+  ASSERT_GT(DebugString(*long_a1, DebugStringOptions::kDisableDebugInfo).size(),
+            8192);
+  TT_ASSERT_OK_AND_ASSIGN(const mlir::OwningOpRef<mlir::ModuleOp> long_a2,
+                          ParseTestModule(make_long_module(1)));
+  TT_ASSERT_OK_AND_ASSIGN(const mlir::OwningOpRef<mlir::ModuleOp> long_b,
+                          ParseTestModule(make_long_module(2)));
+  EXPECT_EQ(FingerprintModuleForCacheKey(*long_a1),
+            FingerprintModuleForCacheKey(*long_a2));
+  EXPECT_NE(FingerprintModuleForCacheKey(*long_a1),
+            FingerprintModuleForCacheKey(*long_b));
+}
+
+TEST_F(FingerprintModuleForCacheKeyTest, IgnoresAsmPrinterCommandLineOptions) {
+  // The module has a large dense constant, locations (including a `NameLoc`
+  // result), regions, two functions, value users, and an aliasable attribute,
+  // so each option below changes how it prints with default flags.
+  constexpr std::string_view kModuleTemplate = R"mlir(
+    module {
+      func.func @main(%x: tensor<4xf32>) -> tensor<4xf32> {
+        %c = stablehlo.constant dense<[1.0, 2.0, 3.0, 4.0]> : tensor<4xf32> loc("const")
+        %y = stablehlo.add %x, %c : tensor<4xf32>
+        %z = func.call @helper(%y) {test.map = affine_map<(d0) -> (d0 + OFFSET)>} : (tensor<4xf32>) -> tensor<4xf32>
+        return %z : tensor<4xf32>
+      }
+      func.func private @helper(%x: tensor<4xf32>) -> tensor<4xf32> {
+        %y = stablehlo.multiply %x, %x : tensor<4xf32>
+        return %y : tensor<4xf32>
+      }
+    }
+  )mlir";
+  TT_ASSERT_OK_AND_ASSIGN(
+      mlir::OwningOpRef<mlir::ModuleOp> mod,
+      ParseTestModule(absl::StrReplaceAll(kModuleTemplate, {{"OFFSET", "1"}})));
+  TT_ASSERT_OK_AND_ASSIGN(
+      mlir::OwningOpRef<mlir::ModuleOp> other_map_mod,
+      ParseTestModule(absl::StrReplaceAll(kModuleTemplate, {{"OFFSET", "2"}})));
+  const FingerprintType expected_fp = FingerprintModuleForCacheKey(*mod);
+  const FingerprintType other_map_fp =
+      FingerprintModuleForCacheKey(*other_map_mod);
+  ASSERT_NE(expected_fp, other_map_fp);
+  // Prints the body ops like `FingerprintModuleForCacheKey`, but with default
+  // `OpPrintingFlags`, which apply registered command-line options.
+  const auto print_with_default_flags = [&mod] {
+    std::string text;
+    llvm::raw_string_ostream os(text);
+    mlir::AsmState state(*mod, mlir::OpPrintingFlags());
+    for (mlir::Operation& op : mod->getBody()->getOperations()) {
+      op.print(os, state);
+    }
+    return text;
+  };
+  const std::string default_text = print_with_default_flags();
+
+  mlir::registerAsmPrinterCLOptions();
+  auto& options = llvm::cl::getRegisteredOptions();
+  constexpr std::array<std::pair<std::string_view, std::string_view>, 9>
+      kOptions = {{
+          {"mlir-elide-elementsattrs-if-larger",
+           "--mlir-elide-elementsattrs-if-larger=1"},
+          {"mlir-print-elementsattrs-with-hex-if-larger",
+           "--mlir-print-elementsattrs-with-hex-if-larger=1"},
+          {"mlir-print-debuginfo", "--mlir-print-debuginfo"},
+          {"mlir-print-op-generic", "--mlir-print-op-generic"},
+          {"mlir-print-skip-regions", "--mlir-print-skip-regions"},
+          {"mlir-print-value-users", "--mlir-print-value-users"},
+          {"mlir-print-unique-ssa-ids", "--mlir-print-unique-ssa-ids"},
+          {"mlir-use-nameloc-as-prefix", "--mlir-use-nameloc-as-prefix"},
+          {"mlir-print-always-use-aliases", "--mlir-print-always-use-aliases"},
+      }};
+  for (const auto& [name, flag] : kOptions) {
+    SCOPED_TRACE(flag);
+    const auto option = options.find(llvm::StringRef(name.data(), name.size()));
+    ASSERT_NE(option, options.end());
+    const std::string flag_str(flag);
+    const std::array<const char*, 2> argv = {"op_builder_utils_test",
+                                             flag_str.c_str()};
+    std::string errors;
+    llvm::raw_string_ostream errors_os(errors);
+    ASSERT_TRUE(llvm::cl::ParseCommandLineOptions(static_cast<int>(argv.size()),
+                                                  argv.data(), /*Overview=*/"",
+                                                  &errors_os))
+        << errors;
+    const absl::Cleanup reset_option = [&option] { option->second->reset(); };
+    EXPECT_NE(print_with_default_flags(), default_text);
+    EXPECT_EQ(FingerprintModuleForCacheKey(*mod), expected_fp);
+    EXPECT_EQ(FingerprintModuleForCacheKey(*other_map_mod), other_map_fp);
+  }
+}
+
+TEST_F(FingerprintModuleForCacheKeyTest,
+       IgnoresAssumeVerifiedCommandLineOption) {
+  // `func.return` without the result that `@main` declares fails verification,
+  // so default flags print this module in generic form unless
+  // `--mlir-print-assume-verified` skips the verifier.
+  constexpr std::string_view kInvalidModule = R"mlir(
+    module {
+      func.func @main(%x: tensor<4xf32>) -> tensor<4xf32> {
+        func.return
+      }
+    }
+  )mlir";
+  mlir::OwningOpRef<mlir::ModuleOp> mod =
+      mlir::parseSourceString<mlir::ModuleOp>(
+          llvm::StringRef(kInvalidModule.data(), kInvalidModule.size()),
+          mlir::ParserConfig(&ctx_, /*verifyAfterParse=*/false));
+  ASSERT_NE(mod.get(), nullptr);
+  const auto print_with_default_flags = [&mod] {
+    std::string text;
+    llvm::raw_string_ostream os(text);
+    mlir::AsmState state(*mod, mlir::OpPrintingFlags());
+    for (mlir::Operation& op : mod->getBody()->getOperations()) {
+      op.print(os, state);
+    }
+    return text;
+  };
+  const std::string default_text = print_with_default_flags();
+  ASSERT_THAT(default_text, HasSubstr("\"func.return\""));
+  const FingerprintType expected_fp = FingerprintModuleForCacheKey(*mod);
+
+  mlir::registerAsmPrinterCLOptions();
+  auto& options = llvm::cl::getRegisteredOptions();
+  const auto option = options.find("mlir-print-assume-verified");
+  ASSERT_NE(option, options.end());
+  const std::array<const char*, 2> argv = {"op_builder_utils_test",
+                                           "--mlir-print-assume-verified"};
+  std::string errors;
+  llvm::raw_string_ostream errors_os(errors);
+  ASSERT_TRUE(llvm::cl::ParseCommandLineOptions(
+      static_cast<int>(argv.size()), argv.data(), /*Overview=*/"", &errors_os))
+      << errors;
+  const absl::Cleanup reset_option = [&option] { option->second->reset(); };
+  EXPECT_NE(print_with_default_flags(), default_text);
+  EXPECT_EQ(FingerprintModuleForCacheKey(*mod), expected_fp);
+}
+
+TEST_F(FingerprintModuleForCacheKeyTest,
+       HandlesEmptyModuleAndExactBlockMultipleLength) {
+  // Empty module (0 top-level ops) produces a stable fingerprint distinct from
+  // one carrying discardable module attributes.
+  TT_ASSERT_OK_AND_ASSIGN(const mlir::OwningOpRef<mlir::ModuleOp> empty_a,
+                          ParseTestModule("module {}"));
+  TT_ASSERT_OK_AND_ASSIGN(const mlir::OwningOpRef<mlir::ModuleOp> empty_b,
+                          ParseTestModule("module {}"));
+  TT_ASSERT_OK_AND_ASSIGN(
+      const mlir::OwningOpRef<mlir::ModuleOp> empty_with_attr,
+      ParseTestModule(
+          R"mlir(module attributes {mhlo.frontend_attributes = {tag = "1"}} {})mlir"));
+  EXPECT_EQ(FingerprintModuleForCacheKey(*empty_a),
+            FingerprintModuleForCacheKey(*empty_b));
+  EXPECT_NE(FingerprintModuleForCacheKey(*empty_a),
+            FingerprintModuleForCacheKey(*empty_with_attr));
+
+  // Construct two modules whose printed representation in
+  // `FingerprintModuleForCacheKey` is an exact 4096-byte multiple (so
+  // `FingerprintOstream::Finish()` sees `buf_len_ == 0`), differing only in the
+  // final padding character.
+  auto make_exact_block_module = [&](char last_char, size_t pad_len) {
+    std::string pad(pad_len, 'a');
+    if (!pad.empty()) {
+      pad.back() = last_char;
+    }
+    return ParseTestModule(
+        absl::StrCat("module attributes {mhlo.frontend_attributes = {pad = \"",
+                     pad, "\"}} {}"));
+  };
+  auto printed_length = [](mlir::ModuleOp mod) -> size_t {
+    std::string printed;
+    llvm::raw_string_ostream os(printed);
+    mlir::OpPrintingFlags flags;
+    flags.enableDebugInfo(false).alwaysUseAliases(false);
+    mlir::AsmState state(mod, flags);
+    os << "module attributes ";
+    mod->getDiscardableAttrDictionary().print(os, state);
+    os << " {\n}\n";
+    return printed.size();
+  };
+  TT_ASSERT_OK_AND_ASSIGN(const mlir::OwningOpRef<mlir::ModuleOp> base_mod,
+                          make_exact_block_module('a', /*pad_len=*/0));
+  const size_t base_len = printed_length(*base_mod);
+  ASSERT_LT(base_len, 4096);
+  const size_t exact_block_pad_len = 4096 - base_len;
+  TT_ASSERT_OK_AND_ASSIGN(const mlir::OwningOpRef<mlir::ModuleOp> exact_a1,
+                          make_exact_block_module('a', exact_block_pad_len));
+  TT_ASSERT_OK_AND_ASSIGN(const mlir::OwningOpRef<mlir::ModuleOp> exact_a2,
+                          make_exact_block_module('a', exact_block_pad_len));
+  TT_ASSERT_OK_AND_ASSIGN(const mlir::OwningOpRef<mlir::ModuleOp> exact_b,
+                          make_exact_block_module('b', exact_block_pad_len));
+  ASSERT_EQ(printed_length(*exact_a1), 4096);
+
+  EXPECT_EQ(FingerprintModuleForCacheKey(*exact_a1),
+            FingerprintModuleForCacheKey(*exact_a2));
+  EXPECT_NE(FingerprintModuleForCacheKey(*exact_a1),
+            FingerprintModuleForCacheKey(*exact_b));
+
+  // Exercise a single write larger than the 4096-byte streaming block so
+  // `FingerprintOstream::write_impl` loops across multiple block flushes.
+  TT_ASSERT_OK_AND_ASSIGN(const mlir::OwningOpRef<mlir::ModuleOp> multi_a1,
+                          make_exact_block_module('a', /*pad_len=*/5000));
+  TT_ASSERT_OK_AND_ASSIGN(const mlir::OwningOpRef<mlir::ModuleOp> multi_a2,
+                          make_exact_block_module('a', /*pad_len=*/5000));
+  TT_ASSERT_OK_AND_ASSIGN(const mlir::OwningOpRef<mlir::ModuleOp> multi_b,
+                          make_exact_block_module('b', /*pad_len=*/5000));
+  EXPECT_EQ(FingerprintModuleForCacheKey(*multi_a1),
+            FingerprintModuleForCacheKey(*multi_a2));
+  EXPECT_NE(FingerprintModuleForCacheKey(*multi_a1),
+            FingerprintModuleForCacheKey(*multi_b));
+
+  // Unescaped identifier > 4096 bytes streams via a single contiguous
+  // `write_impl` call (unlike escaped StringAttr), exercising the exact
+  // `buf_.size() - buf_len_` chunk cap and post-block hashing past offset 4120.
+  auto make_long_symbol_module = [](char tail_char) {
+    std::string sym(4200, 'a');
+    sym.back() = tail_char;
+    return absl::StrCat(
+        "module { func.func private @", sym,
+        "() -> () { return } func.func @main() -> () { return } }");
+  };
+  TT_ASSERT_OK_AND_ASSIGN(const mlir::OwningOpRef<mlir::ModuleOp> sym_a,
+                          ParseTestModule(make_long_symbol_module('a')));
+  TT_ASSERT_OK_AND_ASSIGN(const mlir::OwningOpRef<mlir::ModuleOp> sym_b,
+                          ParseTestModule(make_long_symbol_module('b')));
+  EXPECT_NE(FingerprintModuleForCacheKey(*sym_a),
+            FingerprintModuleForCacheKey(*sym_b));
 }
 
 }  // namespace
