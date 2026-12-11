@@ -29,6 +29,7 @@
 
 #include "absl/base/no_destructor.h"
 #include "absl/base/nullability.h"
+#include "absl/base/thread_annotations.h"
 #include "absl/log/absl_check.h"
 #include "absl/log/absl_log.h"
 #include "absl/status/status.h"
@@ -36,6 +37,7 @@
 #include "absl/strings/escaping.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_split.h"
+#include "absl/synchronization/mutex.h"
 #include "absl/types/span.h"
 #include "csrc/common/compilation_spec.h"
 #include "csrc/common/compile_options_key.h"
@@ -210,9 +212,77 @@ absl_nonnull std::unique_ptr<mlir::MLIRContext> MakeMlirContext() {
   return context;
 }
 
+struct ContextedModule::CachedArtifacts {
+  absl::Mutex mu;
+  std::optional<FingerprintType> cache_key_fingerprint ABSL_GUARDED_BY(mu);
+  std::shared_ptr<const std::string> serialized_bytecode ABSL_GUARDED_BY(mu);
+};
+
 ContextedModule::ContextedModule(std::unique_ptr<mlir::MLIRContext> context,
                                  mlir::OwningOpRef<mlir::ModuleOp> module)
-    : context_(std::move(context)), module_(std::move(module)) {}
+    : context_(std::move(context)),
+      module_(std::move(module)),
+      cached_artifacts_(std::make_unique<CachedArtifacts>()) {}
+
+ContextedModule::~ContextedModule() = default;
+
+ContextedModule::ContextedModule(ContextedModule&&) noexcept = default;
+
+ContextedModule& ContextedModule::operator=(ContextedModule&& other) noexcept {
+  if (this == &other) {
+    return *this;
+  }
+  // Destroy the existing module before replacing its owning MLIRContext.
+  cached_artifacts_.reset();
+  module_ = nullptr;
+  context_ = std::move(other.context_);
+  module_ = std::move(other.module_);
+  device_assignment_ = std::move(other.device_assignment_);
+  cached_artifacts_ = std::move(other.cached_artifacts_);
+  return *this;
+}
+
+xla::MaybeOwningMlirModule ContextedModule::ToMaybeOwningMlirModule() && {
+  cached_artifacts_.reset();
+  return xla::MaybeOwningMlirModule(std::move(context_), std::move(module_));
+}
+
+void ContextedModule::InvalidateCache() {
+  if (cached_artifacts_ == nullptr) {
+    return;
+  }
+  absl::MutexLock lock(cached_artifacts_->mu);
+  cached_artifacts_->cache_key_fingerprint.reset();
+  cached_artifacts_->serialized_bytecode.reset();
+}
+
+FingerprintType ContextedModule::GetCacheKeyFingerprint() const {
+  ABSL_CHECK(cached_artifacts_ != nullptr &&  // CRASH_OK=Use after move.
+             module_.get() != nullptr)
+      << "ContextedModule::GetCacheKeyFingerprint() called on moved-from "
+         "module. This is a TorchTPU bug.";
+  absl::MutexLock lock(cached_artifacts_->mu);
+  if (!cached_artifacts_->cache_key_fingerprint.has_value()) {
+    cached_artifacts_->cache_key_fingerprint =
+        FingerprintModuleForCacheKey(*module_);
+  }
+  return *cached_artifacts_->cache_key_fingerprint;
+}
+
+absl::StatusOr<absl_nonnull std::shared_ptr<const std::string>>
+ContextedModule::GetSerializedBytecode() const {
+  ABSL_CHECK(cached_artifacts_ != nullptr &&  // CRASH_OK=Use after move.
+             module_.get() != nullptr)
+      << "ContextedModule::GetSerializedBytecode() called on moved-from "
+         "module. This is a TorchTPU bug.";
+  absl::MutexLock lock(cached_artifacts_->mu);
+  if (cached_artifacts_->serialized_bytecode == nullptr) {
+    TT_ASSIGN_OR_RETURN(std::string bytecode, SerializeBytecode(*module_));
+    cached_artifacts_->serialized_bytecode =
+        std::make_shared<const std::string>(std::move(bytecode));
+  }
+  return cached_artifacts_->serialized_bytecode;
+}
 
 absl::StatusOr<ContextedModule> ContextedModule::Make(
     const MlirComputationBuilder& computation_builder) {
@@ -332,6 +402,14 @@ CompileAndLoadMlirModule(xla::PjRtClient& client,
   return WrapXlaError(CompileAndLoadMaybeSubslice(client, std::move(module),
                                                   std::move(options)),
                       /* context= */ "failed to compile MLIR module");
+}
+
+absl::StatusOr<std::unique_ptr<xla::PjRtLoadedExecutable>>
+CompileAndLoadMlirModule(xla::PjRtClient& client, const ContextedModule& module,
+                         xla::CompileOptions options) {
+  mlir::OwningOpRef<mlir::ModuleOp> clone(module.get().clone());
+  return CompileAndLoadMlirModule(
+      client, xla::MaybeOwningMlirModule(std::move(clone)), std::move(options));
 }
 
 // Updates `map` with the contents of `updates`. If a key appears in both `map`

@@ -20,7 +20,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <map>
-#include <stdexcept>
 #include <string_view>
 #include <utility>
 #include <vector>
@@ -28,7 +27,6 @@
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/types/span.h"
-#include "c10/util/Exception.h"
 #include "csrc/common/cache_key.h"
 #include "csrc/common/dimension_types.h"
 #include "csrc/common/error_utils.h"
@@ -237,7 +235,7 @@ TEST(DeviceAssignmentPipelineTest,
 }
 
 TEST(DeviceAssignmentPipelineTest,
-     ResolveDeviceAssignmentThrowsOnDifferingPallasMeshes) {
+     ResolveDeviceAssignmentFailsOnDifferingPallasMeshes) {
   std::vector<int64_t> da1(128);  // INT_VEC_OK
   std::vector<int64_t> da2(128);  // INT_VEC_OK
   for (int i = 0; i < 128; ++i) {
@@ -247,21 +245,15 @@ TEST(DeviceAssignmentPipelineTest,
   constexpr std::string_view kExpectedMessage =
       "expected Pallas kernels and scans in the same program to have the same "
       "device assignment, got ";
-  bool caught = false;
-  try {
-    (void)ResolveDeviceAssignment({}, {
-                                          PallasDeviceAssignment{da1},
-                                          PallasDeviceAssignment{da2},
-                                      });
-  } catch (const c10::Error& e) {
-    caught = true;
-    EXPECT_THAT(e.what(), testing::HasSubstr(kExpectedMessage));
-  } catch (const torch_tpu::TtError& e) {
-    caught = true;
-    EXPECT_THAT(e.std::runtime_error::what(),
-                testing::HasSubstr(kExpectedMessage));
-  }
-  EXPECT_TRUE(caught);
+  const absl::StatusOr<std::vector<int64_t>> resolved =  // INT_VEC_OK
+      ResolveDeviceAssignment({}, {
+                                      PallasDeviceAssignment{da1},
+                                      PallasDeviceAssignment{da2},
+                                  });
+  EXPECT_FALSE(resolved.ok());
+  EXPECT_EQ(resolved.status().code(), error::kInvalidArgument);
+  EXPECT_THAT(resolved.status().message(),
+              testing::HasSubstr(kExpectedMessage));
 }
 
 TEST(DeviceAssignmentPipelineTest,
@@ -1175,7 +1167,7 @@ TEST(DeviceAssignmentPipelineTest,
 }
 
 TEST(DeviceAssignmentPipelineTest,
-     ScanContainingPallasKernelAnchorsDeviceAssignmentAndThrowsOnConflict) {
+     ScanContainingPallasKernelAnchorsDeviceAssignmentAndFailsOnConflict) {
   const std::vector<int64_t> subgroup_da = {5, 4, 7, 6};  // INT_VEC_OK
   const std::vector<int64_t>                              // INT_VEC_OK
       layout_da = {5, 4, 7, 6, 3, 2, 0, 1};
@@ -1200,19 +1192,13 @@ TEST(DeviceAssignmentPipelineTest,
   constexpr std::string_view kExpectedMessage =
       "expected Pallas kernels and scans in the same program to have the same "
       "device assignment, got ";
-  bool caught = false;
-  try {
-    (void)ResolveDeviceAssignmentForTraversal(
-        {scan_with_pallas_1, scan_with_pallas_2});
-  } catch (const c10::Error& e) {
-    caught = true;
-    EXPECT_THAT(e.what(), testing::HasSubstr(kExpectedMessage));
-  } catch (const torch_tpu::TtError& e) {
-    caught = true;
-    EXPECT_THAT(e.std::runtime_error::what(),
-                testing::HasSubstr(kExpectedMessage));
-  }
-  EXPECT_TRUE(caught);
+  const absl::StatusOr<DeviceAssignment> conflicting =
+      ResolveDeviceAssignmentForTraversal(
+          {scan_with_pallas_1, scan_with_pallas_2});
+  EXPECT_FALSE(conflicting.ok());
+  EXPECT_EQ(conflicting.status().code(), error::kInvalidArgument);
+  EXPECT_THAT(conflicting.status().message(),
+              testing::HasSubstr(kExpectedMessage));
 }
 
 TEST(DeviceAssignmentPipelineTest,
@@ -1523,6 +1509,90 @@ TEST(DeviceAssignmentPipelineTest,
   EXPECT_EQ(resolved_da4.local, expected_local);
   EXPECT_TRUE(resolved_da4.global.empty());
   EXPECT_FALSE(resolved_da4.contains_pallas_kernel);
+}
+
+TEST(DeviceAssignmentPipelineTest,
+     ResolveCombinedDeviceAssignmentTracksGlobalAndPallasFlag) {
+  const std::vector<int64_t> subgroup_da = {0, 1};      // INT_VEC_OK
+  const std::vector<int64_t> layout_da = {0, 1, 2, 3};  // INT_VEC_OK
+  const std::vector<int64_t> small_pallas = {1, 0};     // INT_VEC_OK
+
+  // Without Pallas entries, preserves global coset layout and leaves
+  // contains_pallas_kernel false.
+  TT_ASSERT_OK_AND_ASSIGN(
+      const DeviceAssignment subgroup_only,
+      ResolveCombinedDeviceAssignment(
+          {OpDeviceAssignment{OpName::kTorchTpuInternalWhileLoop, subgroup_da,
+                              layout_da}},
+          /*pallas_ops=*/{}));
+  EXPECT_EQ(subgroup_only.local, subgroup_da);
+  EXPECT_EQ(subgroup_only.global, layout_da);
+  EXPECT_FALSE(subgroup_only.contains_pallas_kernel);
+
+  // Non-empty Pallas entry matching `subgroup_da`'s exact order still clears
+  // `global` because of the `!contains_pallas_kernel` guard (without that
+  // guard, `ResolveGlobalDeviceAssignmentForTraversal` would return
+  // `layout_da`).
+  TT_ASSERT_OK_AND_ASSIGN(
+      const DeviceAssignment with_aligned_pallas,
+      ResolveCombinedDeviceAssignment(
+          {OpDeviceAssignment{OpName::kTorchTpuInternalWhileLoop, subgroup_da,
+                              layout_da}},
+          {PallasDeviceAssignment{subgroup_da}}));
+  EXPECT_EQ(with_aligned_pallas.local, subgroup_da);
+  EXPECT_TRUE(with_aligned_pallas.global.empty());
+  EXPECT_TRUE(with_aligned_pallas.contains_pallas_kernel);
+
+  // Permuted non-empty Pallas entry anchors local DA and clears global coset.
+  TT_ASSERT_OK_AND_ASSIGN(
+      const DeviceAssignment with_pallas,
+      ResolveCombinedDeviceAssignment(
+          {OpDeviceAssignment{OpName::kTorchTpuInternalWhileLoop, subgroup_da,
+                              layout_da}},
+          {PallasDeviceAssignment{small_pallas}}));
+  EXPECT_EQ(with_pallas.local, small_pallas);
+  EXPECT_TRUE(with_pallas.global.empty());
+  EXPECT_TRUE(with_pallas.contains_pallas_kernel);
+
+  // Mixed empty + non-empty Pallas entries still set contains_pallas_kernel.
+  TT_ASSERT_OK_AND_ASSIGN(
+      const DeviceAssignment mixed_pallas,
+      ResolveCombinedDeviceAssignment(
+          {OpDeviceAssignment{OpName::kTorchTpuInternalWhileLoop, subgroup_da,
+                              layout_da}},
+          {PallasDeviceAssignment{}, PallasDeviceAssignment{subgroup_da}}));
+  EXPECT_EQ(mixed_pallas.local, subgroup_da);
+  EXPECT_TRUE(mixed_pallas.global.empty());
+  EXPECT_TRUE(mixed_pallas.contains_pallas_kernel);
+
+  // Incompatible non-Pallas ops propagate ResolveDeviceAssignment failure.
+  const std::vector<int64_t> other_subgroup = {0, 2};  // INT_VEC_OK
+  const absl::StatusOr<DeviceAssignment> conflict =
+      ResolveCombinedDeviceAssignment(
+          {OpDeviceAssignment{OpName::kDistributedAllReduce, subgroup_da},
+           OpDeviceAssignment{OpName::kDistributedAllReduce, other_subgroup}},
+          /*pallas_ops=*/{});
+  EXPECT_FALSE(conflict.ok());
+  EXPECT_EQ(conflict.status().code(), error::kInvalidArgument);
+
+  // An empty PallasDeviceAssignment entry is skipped without setting
+  // contains_pallas_kernel or clearing non-Pallas global cosets.
+  TT_ASSERT_OK_AND_ASSIGN(
+      const DeviceAssignment empty_pallas_only,
+      ResolveCombinedDeviceAssignment(/*ops=*/{}, {PallasDeviceAssignment{}}));
+  EXPECT_TRUE(empty_pallas_only.local.empty());
+  EXPECT_TRUE(empty_pallas_only.global.empty());
+  EXPECT_FALSE(empty_pallas_only.contains_pallas_kernel);
+
+  TT_ASSERT_OK_AND_ASSIGN(
+      const DeviceAssignment empty_pallas_with_subgroup,
+      ResolveCombinedDeviceAssignment(
+          {OpDeviceAssignment{OpName::kTorchTpuInternalWhileLoop, subgroup_da,
+                              layout_da}},
+          {PallasDeviceAssignment{}}));
+  EXPECT_EQ(empty_pallas_with_subgroup.local, subgroup_da);
+  EXPECT_EQ(empty_pallas_with_subgroup.global, layout_da);
+  EXPECT_FALSE(empty_pallas_with_subgroup.contains_pallas_kernel);
 }
 
 }  // namespace

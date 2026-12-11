@@ -16,6 +16,7 @@ import collections
 from collections.abc import Callable, Iterator
 import contextlib
 import gc
+import operator
 import pickle
 import re
 from typing import Any
@@ -746,6 +747,177 @@ class SplitCompileHermeticTest(seed_test_utils.RepeatableTest):
         pickle.UnpicklingError, r"Expected _SnapshotState, got str\."
     ):
       recompile_fn()
+
+  def test_assign_devices_partitions_while_loop_stack_output_and_unbacked(self):
+    fake_mode = torch._subclasses.fake_tensor.FakeTensorMode(
+        shape_env=torch.fx.experimental.symbolic_shapes.ShapeEnv()
+    )
+    with fake_mode:
+      u0 = fake_mode.shape_env.create_unbacked_symint()
+      tpu_x = torch.empty((3, 3), device="tpu")
+      tpu_stacked = torch.empty((u0, 3, 3), device="tpu")
+      tpu_static = torch.empty((3, 3), device="tpu")
+      cpu_x = torch.empty((3, 3), device="cpu")
+      cpu_scalar = torch.empty((), dtype=torch.int64, device="cpu")
+      cpu_stacked = torch.empty((u0, 3, 3), device="cpu")
+
+    graph = torch.fx.Graph()
+    p_tpu = graph.placeholder("x")
+    p_tpu.meta["val"] = tpu_x
+    p_cpu = graph.placeholder("c")
+    p_cpu.meta["val"] = cpu_x
+    cond = graph.get_attr("cond")
+    body = graph.get_attr("body")
+
+    prefix = graph.call_function(torch.ops.aten.add.Tensor, (p_tpu, 1.0))
+    prefix.meta["val"] = tpu_x
+    tpu_loop = graph.call_function(
+        torch.ops.higher_order.while_loop_stack_output,
+        (cond, body, (prefix,), ()),
+    )
+    tpu_loop.meta["val"] = (tpu_stacked,)
+    tpu_item = graph.call_function(operator.getitem, (tpu_loop, 0))
+    tpu_item.meta["val"] = tpu_stacked
+    tpu_sel = graph.call_function(torch.ops.aten.select.int, (tpu_item, 0, -1))
+    tpu_sel.meta["val"] = tpu_static
+    tpu_sym = graph.call_function(torch.ops.aten.sym_size.int, (tpu_item, 0))
+    tpu_sym.meta["val"] = u0
+    tpu_to_cpu = graph.call_function(
+        torch.ops.aten._to_copy.default,
+        (tpu_item,),
+        {"device": torch.device("cpu")},
+    )
+    tpu_to_cpu.meta["val"] = cpu_stacked
+    suffix = graph.call_function(torch.ops.aten.mul.Tensor, (tpu_sel, 2.0))
+    suffix.meta["val"] = tpu_static
+    cpu_loop = graph.call_function(
+        torch.ops.higher_order.while_loop_stack_output,
+        (cond, body, (p_cpu,), ()),
+    )
+    cpu_loop.meta["val"] = (cpu_stacked,)
+    graph.output((suffix, tpu_sym, tpu_to_cpu, cpu_loop))
+
+    devices = split_compiler._assign_devices(graph)
+    self.assertEqual(devices[prefix], split_compiler._Device.TPU)
+    self.assertEqual(devices[tpu_loop], split_compiler._Device.EAGER_TPU)
+    self.assertEqual(devices[tpu_item], split_compiler._Device.EAGER_TPU)
+    self.assertEqual(devices[tpu_sel], split_compiler._Device.EAGER_TPU)
+    self.assertEqual(devices[tpu_sym], split_compiler._Device.EAGER_TPU)
+    self.assertEqual(devices[tpu_to_cpu], split_compiler._Device.CPU)
+    self.assertEqual(devices[suffix], split_compiler._Device.TPU)
+    self.assertEqual(devices[cpu_loop], split_compiler._Device.CPU)
+
+    # Backward graph: TPU placeholder with an unbacked symbol propagates
+    # EAGER_TPU to `while_loop` and its `getitem` unpacks, while static ops
+    # stay on TPU and CPU scalar creation stays on CPU.
+    bwd_graph = torch.fx.Graph()
+    p_ckpt = bwd_graph.placeholder("ckpt")
+    p_ckpt.meta["val"] = tpu_stacked
+    p_grad = bwd_graph.placeholder("grad")
+    p_grad.meta["val"] = tpu_static
+    b_cond = bwd_graph.get_attr("bwd_cond")
+    b_body = bwd_graph.get_attr("bwd_body")
+    cpu_lifted = bwd_graph.get_attr("_lifted_cpu_const")
+    cpu_lifted.meta["val"] = cpu_scalar
+    cpu_zero = bwd_graph.call_function(
+        torch.ops.aten.zeros.default,
+        ([],),
+        {"dtype": torch.int64, "device": torch.device("cpu")},
+    )
+    cpu_zero.meta["val"] = cpu_scalar
+    bwd_loop = bwd_graph.call_function(
+        torch.ops.higher_order.while_loop,
+        (b_cond, b_body, (cpu_zero, p_grad), (p_ckpt,)),
+    )
+    bwd_loop.meta["val"] = (cpu_scalar, tpu_static)
+    # Pure-TPU loop consuming the unbacked placeholder `p_ckpt` directly tests
+    # placeholder unbacked-symbol propagation independently of CPU carries.
+    pure_tpu_loop = bwd_graph.call_function(
+        torch.ops.higher_order.while_loop,
+        (b_cond, b_body, (p_grad,), (p_ckpt,)),
+    )
+    pure_tpu_loop.meta["val"] = (tpu_static,)
+    bwd_grad = bwd_graph.call_function(operator.getitem, (bwd_loop, 1))
+    bwd_grad.meta["val"] = tpu_static
+    bwd_post = bwd_graph.call_function(torch.ops.aten.mul.Tensor, (bwd_grad, 2))
+    bwd_post.meta["val"] = tpu_static
+    # Mixed CPU+TPU `while_loop` without unbacked symbols also stays EAGER_TPU,
+    # including when all outputs are CPU and a TPU tensor is in
+    # `additional_inputs`.
+    mixed_loop = bwd_graph.call_function(
+        torch.ops.higher_order.while_loop,
+        (b_cond, b_body, (cpu_lifted, bwd_post), ()),
+    )
+    mixed_loop.meta["val"] = (cpu_scalar, tpu_static)
+    cpu_out_loop = bwd_graph.call_function(
+        torch.ops.higher_order.while_loop,
+        (b_cond, b_body, (cpu_zero,), (bwd_post,)),
+    )
+    cpu_out_loop.meta["val"] = (cpu_scalar,)
+    cpu_out_stack_loop = bwd_graph.call_function(
+        torch.ops.higher_order.while_loop_stack_output,
+        (b_cond, b_body, (cpu_zero,), (bwd_post,)),
+    )
+    cpu_out_stack_loop.meta["val"] = (cpu_scalar,)
+    bwd_graph.output((
+        bwd_post,
+        pure_tpu_loop,
+        mixed_loop,
+        cpu_out_loop,
+        cpu_out_stack_loop,
+    ))
+
+    bwd_devices = split_compiler._assign_devices(bwd_graph)
+    self.assertIsNone(bwd_devices[b_cond])
+    self.assertEqual(bwd_devices[cpu_lifted], split_compiler._Device.CPU)
+    self.assertEqual(bwd_devices[cpu_zero], split_compiler._Device.CPU)
+    self.assertEqual(bwd_devices[bwd_loop], split_compiler._Device.EAGER_TPU)
+    self.assertEqual(
+        bwd_devices[pure_tpu_loop], split_compiler._Device.EAGER_TPU
+    )
+    self.assertEqual(bwd_devices[bwd_grad], split_compiler._Device.EAGER_TPU)
+    self.assertEqual(bwd_devices[bwd_post], split_compiler._Device.TPU)
+    self.assertEqual(bwd_devices[mixed_loop], split_compiler._Device.EAGER_TPU)
+    self.assertEqual(
+        bwd_devices[cpu_out_loop], split_compiler._Device.EAGER_TPU
+    )
+    self.assertEqual(
+        bwd_devices[cpu_out_stack_loop], split_compiler._Device.EAGER_TPU
+    )
+
+  def test_submod_compiler_reuses_fake_meta_for_eager_tpu_submod(self):
+    fake_mode = torch._subclasses.fake_tensor.FakeTensorMode()
+    with fake_mode:
+      expected_out = torch.empty((2, 3), device="tpu")
+
+    child_graph = torch.fx.Graph()
+    px = child_graph.placeholder("x")
+    # Raises if executed during shape propagation; reusing `meta["val"]` skips
+    # re-running the eager-TPU submodule under fake_mode.
+    bad = child_graph.call_function(
+        lambda t: (_ for _ in ()).throw(AssertionError("should not run")),
+        (px,),
+    )
+    bad.meta["val"] = expected_out
+    child_graph.output(bad)
+    child = torch.fx.GraphModule(torch.nn.Module(), child_graph)
+
+    parent_graph = torch.fx.Graph()
+    parent_x = parent_graph.placeholder("x")
+    parent_out = parent_graph.call_module("submod_0", (parent_x,))
+    parent_graph.output(parent_out)
+    parent = torch.fx.GraphModule({"submod_0": child}, parent_graph)
+
+    compiled_calls = []
+    submod_compiler = split_compiler._SubmodCompiler(
+        parent,
+        lambda gm, args, module_name=None: compiled_calls.append(gm) or gm,
+        fake_mode,
+        eager_tpu_submods={"submod_0"},
+    )
+    out = submod_compiler.run(torch.ones((2, 3)))
+    self.assertIs(out, expected_out)
+    self.assertEmpty(compiled_calls)
 
 
 if __name__ == "__main__":
