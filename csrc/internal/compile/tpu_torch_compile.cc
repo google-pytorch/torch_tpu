@@ -182,12 +182,20 @@ CustomLayout ParseCustomLayout(const py::object& obj, const at::Tensor& tensor,
   }
 
   if (!minor_to_major.empty()) {
-    int64_t rank = tensor.dim();
+    cl.minor_to_major = CopyIntVector(minor_to_major);
+  }
+  if (!cl.minor_to_major.empty() || !cl.tiles.empty() ||
+      cl.element_size_in_bits != 0) {
+    const absl::StatusOr<DeviceBufferRef> base = PeekBaseBuffer(tensor);
+    const absl::Span<const int64_t> shape =
+        base.ok() ? absl::Span<const int64_t>(base->shape().dimensions())
+                  : absl::Span<const int64_t>(tensor.sizes());
+    const int64_t rank = static_cast<int64_t>(shape.size());
     TT_CHECK_THROW(IsValidLayout(minor_to_major, rank), error::kInvalidArgument)
         << "expected valid layout for argument " << arg_index << ", got layout "
-        << ToString(minor_to_major) << " for shape "
-        << ToString(tensor.sizes());
-    cl.minor_to_major = CopyIntVector(minor_to_major);
+        << ToString(minor_to_major) << " for shape " << ToString(shape);
+    TT_THROW_IF_ERROR(
+        ValidateLayoutTilingAndElementSize(ToXlaLayout(cl), rank));
   }
 
   return cl;

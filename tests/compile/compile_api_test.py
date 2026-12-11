@@ -285,6 +285,25 @@ class CompileApiTest(seed_test_utils.RepeatableTest):
     self.assertLen(results, 1)
     utils.assert_close(results[0].cpu(), x.cpu() + x.cpu())
 
+  def test_traverse_and_compile_view_takes_base_rank_layout(self):
+    x = torch.randn(4, 8, device=self.device, dtype=torch.bfloat16)
+    torch.accelerator.synchronize(self.device)
+    x_row = x[0]
+
+    with eager_mode_compile_fx_graph():
+      z = x_row * 2
+
+    # `x_row` is 1D, but its layout applies to the 2D base buffer of `x`, so
+    # the layout must have the base buffer's rank.
+    compile_result = tpu_torch_compile.traverse_and_compile(
+        [z], [x_row], argument_layouts=[[0, 1]]
+    )
+
+    param_layouts = compile_result.executable.get_parameter_layouts()
+    self.assertLen(param_layouts, 1)
+    minor_to_major, _, _ = param_layouts[0]
+    self.assertEqual(minor_to_major, [0, 1])
+
   def test_layout_context_auto_extracted_in_static_compile(self):
     layout = annotations.TpuLayout(minor_to_major=[0, 1], tiles=[[8, 128]])
     with annotations.LayoutContext(layout):

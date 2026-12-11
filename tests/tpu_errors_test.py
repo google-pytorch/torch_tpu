@@ -3177,6 +3177,57 @@ Please use clone() or contiguous() to copy the tensor before writing""",
       )
 
   @et.why_tpu_only("For testing TPU compile API validation.")
+  def test_traverse_and_compile_view_layout_validated_against_base(self):
+    x = torch.ones(2, 3, device=et.device())
+    torch.accelerator.synchronize()
+    x_row = x[0]
+    with execution_mode.set_eager_mode(EagerMode._INTERNAL_COMPILE_FX_GRAPH):
+      z = x_row + x_row
+
+    # `x_row` is 1D, but its layout applies to the 2D base buffer of `x`.
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""traverse_and_compile(): expected valid layout for argument 0, got layout [0] for shape [2, 3]""",
+    ):
+      tpu_torch_compile.traverse_and_compile(
+          [z], [x_row], argument_layouts=[[0]]
+      )
+
+  @parameterized.named_parameters(
+      (
+          "empty_minor_to_major_with_tiles",
+          ([], [[8, 128]], 0),
+          """traverse_and_compile(): expected valid layout for argument 0, got layout [] for shape [4, 8]""",
+      ),
+      (
+          "tile_rank_too_large",
+          ([1, 0], [[8, 128, 2]], 0),
+          """traverse_and_compile(): expected tile of the TpuLayout to have between 1 and 2 dimensions, got tile [8, 128, 2]""",
+      ),
+      (
+          "tile_dimension_not_positive",
+          ([1, 0], [[0, 128]], 0),
+          """traverse_and_compile(): expected tile dimensions of the TpuLayout to be > 0, got tile [0, 128]""",
+      ),
+      (
+          "element_size_in_bits_negative",
+          ([1, 0], [], -1),
+          """traverse_and_compile(): expected element_size_in_bits of the TpuLayout to be >= 0, got -1""",
+      ),
+  )
+  @et.why_tpu_only("For testing TPU compile API validation.")
+  def test_traverse_and_compile_invalid_tiles_and_element_size(
+      self, layout, message
+  ):
+    x = torch.ones(4, 8, device=et.device())
+    with execution_mode.set_eager_mode(EagerMode._INTERNAL_COMPILE_FX_GRAPH):
+      z = x + 1.0
+    with et.assert_raises_message(RuntimeError, tpu=message):
+      tpu_torch_compile.traverse_and_compile(
+          [z], [x], argument_layouts=[layout]
+      )
+
+  @et.why_tpu_only("For testing TPU compile API validation.")
   def test_missing_input_to_traverse_and_compile(self):
     with execution_mode.set_eager_mode(_EagerMode.INTERNAL_DEFER_ALL):
       x = torch.ones(10, device="cpu").to(device=et.device())
