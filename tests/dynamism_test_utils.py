@@ -630,6 +630,9 @@ DYNAMISM_DENY_LISTS: DenyList = {
         "gather": ALL_MODES,
         # Compiled backward loses grad_fn when hidden size is dynamic.
         "gru.input": {COMPILE_GRAD},
+        # BuildNonzeroShlo (UnravelIndices) calls getNumElements() on bounded
+        # boolean masks, aborting in builds with MLIR assertions enabled.
+        "index.Tensor": {EAGER},
         # TensorType::clone() preserves rank-2 bounds on a rank-0 scalar
         # tensor, aborting in builds with MLIR assertions enabled (compile),
         # and fails to inline MLIR functions on bounded inputs (compile_grad).
