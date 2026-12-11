@@ -22,10 +22,10 @@
 namespace torch_tpu {
 
 // Returns a StableHLO module whose main function returns the sum of its
-// `num_arguments` f32[128,128] arguments and donates its first argument.
-// `num_arguments` must be at least 2.
+// `num_arguments` f32[128,128] arguments and donates its argument
+// `donated_argument`. `num_arguments` must be at least 2.
 [[nodiscard]] xla::MaybeOwningMlirModule MakeSumOfArgumentsModule(
-    int num_arguments);
+    int num_arguments, int donated_argument = 0);
 
 }  // namespace torch_tpu
 

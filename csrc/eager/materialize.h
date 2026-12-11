@@ -20,6 +20,7 @@
 #include <string_view>
 #include <vector>
 
+#include "absl/container/flat_hash_set.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/types/span.h"
@@ -97,15 +98,19 @@ inline absl::Status Materialize(
 // `kPythonNotImplementedError` without invalidating the capture.
 // `donation_policy` controls whether PJRT may donate logical arguments marked
 // `jax.buffer_donor`; graph replays pass `BufferDonationPolicy::kSuppress`.
+// When `donation_policy` is `kAllow`, the executable still doesn't donate its
+// parameters at `non_donatable_parameters`, even if it was compiled to.
 absl::StatusOr<std::vector<DeviceBufferRef>> EnqueueExecutable(
     SharedLoadedExecutableWithMetadata executable,
     std::vector<DeviceBufferRef> arguments, std::string_view task_name = "",
-    BufferDonationPolicy donation_policy = BufferDonationPolicy::kAllow);
+    BufferDonationPolicy donation_policy = BufferDonationPolicy::kAllow,
+    absl::flat_hash_set<int> non_donatable_parameters = {});
 absl::StatusOr<std::vector<DeviceBufferRef>> EnqueueExecutable(
     SharedLoadedExecutableWithMetadata executable,
     std::vector<DeviceBufferRef> arguments,
     absl::Span<const Shape> output_shapes, std::string_view task_name = "",
-    BufferDonationPolicy donation_policy = BufferDonationPolicy::kAllow);
+    BufferDonationPolicy donation_policy = BufferDonationPolicy::kAllow,
+    absl::flat_hash_set<int> non_donatable_parameters = {});
 
 // Shuts down the materialization worker and joins its threads.
 void ShutDownMaterializationState();

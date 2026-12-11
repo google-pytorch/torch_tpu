@@ -44,15 +44,6 @@ struct RngUsage {
   int64_t bit_width = -1;
 };
 
-inline absl::StatusOr<DeviceGeneratorImplBase*> GetDeviceGeneratorImpl(
-    const c10::optional<at::Generator>& generator) {
-  if (generator.has_value() && generator->defined()) {
-    return at::check_generator<DeviceGeneratorImplBase>(*generator);
-  }
-  TT_ASSIGN_OR_RETURN(at::Generator * default_gen, GetDefaultDeviceGenerator());
-  return at::check_generator<DeviceGeneratorImplBase>(*default_gen);
-}
-
 // Returns a tensor holding `rng_state`'s current contents for the backward
 // pass: eager generators update their state tensor in place, whereas FX
 // graph (export-mode) generators replace it and tracing must keep the original
@@ -65,7 +56,6 @@ inline absl::StatusOr<at::Tensor> SnapshotRngStateForBackward(
   TT_ASSIGN_OR_RETURN(DeviceBufferRef rng_state_buf, GetBuffer(rng_state));
   return MakeTensor(std::move(rng_state_buf), rng_state.device().index());
 }
-
 // Dispatches an RNG operation, handling locking, state retrieval, and
 // advancement. `dispatch_func` must use the provided state tensor and return
 // the output buffers. If `usage` is not provided, the RNG advancement
