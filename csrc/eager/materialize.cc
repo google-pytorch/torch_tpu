@@ -1001,4 +1001,14 @@ absl::Status InvalidateGraphCaptureOnMaterialize() {
          "graph");
 }
 
+void CheckStreamForReadyWork(c10::DeviceIndex device_index,
+                             c10::StreamId stream_id) {
+  GetMaterializationWorker().EnqueueStream(device_index, stream_id);
+}
+
+void CheckCurrentStreamForReadyWork() {
+  const auto [device_index, stream_id] = GetCurrentDeviceStreamId();
+  GetMaterializationWorker().EnqueueStream(device_index, stream_id);
+}
+
 }  // namespace torch_tpu

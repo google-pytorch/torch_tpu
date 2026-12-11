@@ -1498,7 +1498,7 @@ TEST_F(EventsQueueTest, StreamStateQueryWhileProcessing) {
 TEST_F(EventsQueueTest, NoOpEventsNotProcessed) {
   ClearAllStreams();
   const auto [device_index, stream_id] = GetCurrentDeviceStreamId();
-  // We need to do a full sync here (not just ClearAllStreams) in case
+  // We need to do a full sync here (not just ClearAllStreams) in case`
   // the materialization worker is doing work.
   TT_ASSERT_OK_AND_ASSIGN(auto sync_event,
                           EventSnapshot::Record(device_index, stream_id));
@@ -1611,7 +1611,7 @@ TEST(CompilationModeTest, GetCompilationMode) {
             CompilationMode::kFastCompile);
 }
 
-TEST(RepeatedOpsTest, DetectsRepeatdOps) {
+TEST(RepeatedOpsTest, DetectsRepeatedOps) {
   ClearAllStreams();
   ScopedPythonContextCapturer capturer(OpName::kEmpty);
   Shape shape(Dimensions{8}, mlir::ElementType::F32);
@@ -1634,19 +1634,58 @@ TEST(RepeatedOpsTest, DetectsRepeatdOps) {
 
   // Push these ops into the queue three times, (abcabcabc)
   // For the first 5 ops, no repetition is detected.
-  EXPECT_FALSE(RecordDeferredOpAndDetectRepetition(list_a));
-  EXPECT_FALSE(RecordDeferredOpAndDetectRepetition(list_b));
-  EXPECT_FALSE(RecordDeferredOpAndDetectRepetition(list_c));
-  EXPECT_FALSE(RecordDeferredOpAndDetectRepetition(list_a));
-  EXPECT_FALSE(RecordDeferredOpAndDetectRepetition(list_b));
+  EXPECT_FALSE(RecordDeferredOpAndDetectRepetition(
+      list_a, GraphSplitMode::kSplitGraph,
+      SuspendRepeatedOpGraphBreaks::kUnchanged));
+  EXPECT_FALSE(RecordDeferredOpAndDetectRepetition(
+      list_b, GraphSplitMode::kSplitGraph,
+      SuspendRepeatedOpGraphBreaks::kUnchanged));
+  EXPECT_FALSE(RecordDeferredOpAndDetectRepetition(
+      list_c, GraphSplitMode::kSplitGraph,
+      SuspendRepeatedOpGraphBreaks::kUnchanged));
+  EXPECT_FALSE(RecordDeferredOpAndDetectRepetition(
+      list_a, GraphSplitMode::kSplitGraph,
+      SuspendRepeatedOpGraphBreaks::kUnchanged));
+  EXPECT_FALSE(RecordDeferredOpAndDetectRepetition(
+      list_b, GraphSplitMode::kSplitGraph,
+      SuspendRepeatedOpGraphBreaks::kUnchanged));
 
   // When we push the second repetition, it is detected.
-  EXPECT_TRUE(RecordDeferredOpAndDetectRepetition(list_c));
+  EXPECT_TRUE(RecordDeferredOpAndDetectRepetition(
+      list_c, GraphSplitMode::kSplitGraph,
+      SuspendRepeatedOpGraphBreaks::kUnchanged));
 
   // The third repetition is only detected when it ends.
-  EXPECT_FALSE(RecordDeferredOpAndDetectRepetition(list_a));
-  EXPECT_FALSE(RecordDeferredOpAndDetectRepetition(list_b));
-  EXPECT_TRUE(RecordDeferredOpAndDetectRepetition(list_c));
+  EXPECT_FALSE(RecordDeferredOpAndDetectRepetition(
+      list_a, GraphSplitMode::kSplitGraph,
+      SuspendRepeatedOpGraphBreaks::kUnchanged));
+  EXPECT_FALSE(RecordDeferredOpAndDetectRepetition(
+      list_b, GraphSplitMode::kSplitGraph,
+      SuspendRepeatedOpGraphBreaks::kUnchanged));
+  EXPECT_TRUE(RecordDeferredOpAndDetectRepetition(
+      list_c, GraphSplitMode::kSplitGraph,
+      SuspendRepeatedOpGraphBreaks::kUnchanged));
+
+  // Take the work off the stream, as the ops cannot be executed.
+  const auto [device_index, stream_id] = GetCurrentDeviceStreamId();
+  ASSERT_TRUE(InsertGraphBreak(device_index, stream_id, {},
+                               MaterializationReason::kExplicitSync,
+                               GraphSplitMode::kSplitGraph)
+                  .ok());
+
+  // Each (a, b, c) is a separate EagerExecution.
+  const ReadyWork ready_work = GetReadyWork(device_index, stream_id);
+  ASSERT_EQ(ready_work.ready_work_items.size(), 3);
+  ASSERT_TRUE(
+      std::holds_alternative<EagerExecution>(ready_work.ready_work_items[0]));
+  EXPECT_TRUE(
+      std::holds_alternative<EagerExecution>(ready_work.ready_work_items[1]));
+  EXPECT_TRUE(
+      std::holds_alternative<EagerExecution>(ready_work.ready_work_items[2]));
+
+  WriteBackMaterializationFutures(device_index, stream_id, {});
+  EXPECT_EQ(QueryStreamImpl(device_index, stream_id),
+            QueryStreamResult::kSuccess);
 }
 
 TEST(RepeatedOpsTest, DoesNotDetectRepetitionsOverSnapshots) {
@@ -1672,11 +1711,21 @@ TEST(RepeatedOpsTest, DoesNotDetectRepetitionsOverSnapshots) {
 
   // Push these ops into the queue repeatedly, but interrupt with a snapshot.
   // For the first 5 ops, no repetition is detected.
-  EXPECT_FALSE(RecordDeferredOpAndDetectRepetition(list_a));
-  EXPECT_FALSE(RecordDeferredOpAndDetectRepetition(list_b));
-  EXPECT_FALSE(RecordDeferredOpAndDetectRepetition(list_c));
-  EXPECT_FALSE(RecordDeferredOpAndDetectRepetition(list_a));
-  EXPECT_FALSE(RecordDeferredOpAndDetectRepetition(list_b));
+  EXPECT_FALSE(RecordDeferredOpAndDetectRepetition(
+      list_a, GraphSplitMode::kSplitGraph,
+      SuspendRepeatedOpGraphBreaks::kUnchanged));
+  EXPECT_FALSE(RecordDeferredOpAndDetectRepetition(
+      list_b, GraphSplitMode::kSplitGraph,
+      SuspendRepeatedOpGraphBreaks::kUnchanged));
+  EXPECT_FALSE(RecordDeferredOpAndDetectRepetition(
+      list_c, GraphSplitMode::kSplitGraph,
+      SuspendRepeatedOpGraphBreaks::kUnchanged));
+  EXPECT_FALSE(RecordDeferredOpAndDetectRepetition(
+      list_a, GraphSplitMode::kSplitGraph,
+      SuspendRepeatedOpGraphBreaks::kUnchanged));
+  EXPECT_FALSE(RecordDeferredOpAndDetectRepetition(
+      list_b, GraphSplitMode::kSplitGraph,
+      SuspendRepeatedOpGraphBreaks::kUnchanged));
 
   // Request an event snapshot.
   auto [device_index, stream_id] = GetCurrentDeviceStreamId();
@@ -1684,21 +1733,66 @@ TEST(RepeatedOpsTest, DoesNotDetectRepetitionsOverSnapshots) {
 
   // When we push the second repetition, it is not detected, as the state was
   // reset after the snapshot.
-  EXPECT_FALSE(RecordDeferredOpAndDetectRepetition(list_c));
+  EXPECT_FALSE(RecordDeferredOpAndDetectRepetition(
+      list_c, GraphSplitMode::kSplitGraph,
+      SuspendRepeatedOpGraphBreaks::kUnchanged));
 
   // Pushing a third repetition also does not trigger detection yet.
-  EXPECT_FALSE(RecordDeferredOpAndDetectRepetition(list_a));
-  EXPECT_FALSE(RecordDeferredOpAndDetectRepetition(list_b));
-  EXPECT_FALSE(RecordDeferredOpAndDetectRepetition(list_c));
+  EXPECT_FALSE(RecordDeferredOpAndDetectRepetition(
+      list_a, GraphSplitMode::kSplitGraph,
+      SuspendRepeatedOpGraphBreaks::kUnchanged));
+  EXPECT_FALSE(RecordDeferredOpAndDetectRepetition(
+      list_b, GraphSplitMode::kSplitGraph,
+      SuspendRepeatedOpGraphBreaks::kUnchanged));
+  EXPECT_FALSE(RecordDeferredOpAndDetectRepetition(
+      list_c, GraphSplitMode::kSplitGraph,
+      SuspendRepeatedOpGraphBreaks::kUnchanged));
 
   // But if the loop continues further, we do detect it starting from the
   // beginning of the loop, as (cab)x2.
-  EXPECT_FALSE(RecordDeferredOpAndDetectRepetition(list_a));
-  EXPECT_TRUE(RecordDeferredOpAndDetectRepetition(list_b));
+  EXPECT_FALSE(RecordDeferredOpAndDetectRepetition(
+      list_a, GraphSplitMode::kSplitGraph,
+      SuspendRepeatedOpGraphBreaks::kUnchanged));
+  EXPECT_TRUE(RecordDeferredOpAndDetectRepetition(
+      list_b, GraphSplitMode::kSplitGraph,
+      SuspendRepeatedOpGraphBreaks::kUnchanged));
 
-  EXPECT_FALSE(RecordDeferredOpAndDetectRepetition(list_c));
-  EXPECT_FALSE(RecordDeferredOpAndDetectRepetition(list_a));
-  EXPECT_TRUE(RecordDeferredOpAndDetectRepetition(list_b));
+  EXPECT_FALSE(RecordDeferredOpAndDetectRepetition(
+      list_c, GraphSplitMode::kSplitGraph,
+      SuspendRepeatedOpGraphBreaks::kUnchanged));
+  EXPECT_FALSE(RecordDeferredOpAndDetectRepetition(
+      list_a, GraphSplitMode::kSplitGraph,
+      SuspendRepeatedOpGraphBreaks::kUnchanged));
+  EXPECT_TRUE(RecordDeferredOpAndDetectRepetition(
+      list_b, GraphSplitMode::kSplitGraph,
+      SuspendRepeatedOpGraphBreaks::kUnchanged));
+
+  // Take the work off the stream, as the ops cannot be executed.
+  // Work items should be:
+  // {a, b, c, a, b}, snapshot, {c, a, b}, {c, a, b}, {c, a, b}
+  ASSERT_TRUE(InsertGraphBreak(device_index, stream_id, {},
+                               MaterializationReason::kExplicitSync,
+                               GraphSplitMode::kSplitGraph)
+                  .ok());
+  ReadyWork ready_work = GetReadyWork(device_index, stream_id);
+  ASSERT_EQ(ready_work.ready_work_items.size(), 5);
+  EXPECT_TRUE(
+      std::holds_alternative<EagerExecution>(ready_work.ready_work_items[0]));
+  ASSERT_TRUE(
+      std::holds_alternative<SnapshotRequest>(ready_work.ready_work_items[1]));
+  auto& snapshot_request =
+      std::get<SnapshotRequest>(ready_work.ready_work_items[1]);
+  snapshot_request.snapshot_to_start.Start(absl::OkStatus());
+  EXPECT_TRUE(
+      std::holds_alternative<EagerExecution>(ready_work.ready_work_items[2]));
+  EXPECT_TRUE(
+      std::holds_alternative<EagerExecution>(ready_work.ready_work_items[3]));
+  EXPECT_TRUE(
+      std::holds_alternative<EagerExecution>(ready_work.ready_work_items[4]));
+
+  WriteBackMaterializationFutures(device_index, stream_id, {});
+  EXPECT_EQ(QueryStreamImpl(device_index, stream_id),
+            QueryStreamResult::kSuccess);
 }
 
 TEST(RepeatedOpsTest, ReportsSuspendedGraphBreakOnResume) {
@@ -1719,26 +1813,61 @@ TEST(RepeatedOpsTest, ReportsSuspendedGraphBreakOnResume) {
   auto list_b = refs_b[0].device_buffer_list();
 
   // There is nothing to report before graph breaks are ever suspended.
-  EXPECT_FALSE(ResumeRepeatedOpsGraphBreaks(device_index, stream_id));
+  EXPECT_FALSE(ResumeRepeatedOpsGraphBreaks(device_index, stream_id,
+                                            GraphSplitMode::kSplitGraph));
 
   // Push (abab), suspending graph breaks before the op that completes the
   // second repetition: the repetition is detected, but not reported.
-  EXPECT_FALSE(RecordDeferredOpAndDetectRepetition(list_a));
-  EXPECT_FALSE(RecordDeferredOpAndDetectRepetition(list_b));
-  EXPECT_FALSE(RecordDeferredOpAndDetectRepetition(list_a));
-  SuspendRepeatedOpsGraphBreaks(list_b);
-  EXPECT_FALSE(RecordDeferredOpAndDetectRepetition(list_b));
+  EXPECT_FALSE(RecordDeferredOpAndDetectRepetition(
+      list_a, GraphSplitMode::kSplitGraph,
+      SuspendRepeatedOpGraphBreaks::kUnchanged));
+  EXPECT_FALSE(RecordDeferredOpAndDetectRepetition(
+      list_b, GraphSplitMode::kSplitGraph,
+      SuspendRepeatedOpGraphBreaks::kUnchanged));
+  EXPECT_FALSE(RecordDeferredOpAndDetectRepetition(
+      list_a, GraphSplitMode::kSplitGraph,
+      SuspendRepeatedOpGraphBreaks::kUnchanged));
+  EXPECT_FALSE(RecordDeferredOpAndDetectRepetition(
+      list_b, GraphSplitMode::kSplitGraph,
+      SuspendRepeatedOpGraphBreaks::kSuspend));
 
   // The requested graph break is reported once, on resume.
-  EXPECT_TRUE(ResumeRepeatedOpsGraphBreaks(device_index, stream_id));
-  EXPECT_FALSE(ResumeRepeatedOpsGraphBreaks(device_index, stream_id));
+  EXPECT_TRUE(ResumeRepeatedOpsGraphBreaks(device_index, stream_id,
+                                           GraphSplitMode::kSplitGraph));
+  EXPECT_FALSE(ResumeRepeatedOpsGraphBreaks(device_index, stream_id,
+                                            GraphSplitMode::kSplitGraph));
 
   // Once resumed, the next repetition is reported right away.
-  EXPECT_FALSE(RecordDeferredOpAndDetectRepetition(list_a));
-  EXPECT_TRUE(RecordDeferredOpAndDetectRepetition(list_b));
+  EXPECT_FALSE(RecordDeferredOpAndDetectRepetition(
+      list_a, GraphSplitMode::kSplitGraph,
+      SuspendRepeatedOpGraphBreaks::kUnchanged));
+  EXPECT_TRUE(RecordDeferredOpAndDetectRepetition(
+      list_b, GraphSplitMode::kSplitGraph,
+      SuspendRepeatedOpGraphBreaks::kUnchanged));
+
+  // Take the graph break's work off the stream, as the ops cannot be executed.
+  ASSERT_TRUE(InsertGraphBreak(device_index, stream_id, {},
+                               MaterializationReason::kExplicitSync,
+                               GraphSplitMode::kSplitGraph)
+                  .ok());
+
+  // Work items should be:
+  // {a, b}, {a, b}, {a, b}
+  const ReadyWork ready_work = GetReadyWork(device_index, stream_id);
+  ASSERT_EQ(ready_work.ready_work_items.size(), 3);
+  EXPECT_TRUE(
+      std::holds_alternative<EagerExecution>(ready_work.ready_work_items[0]));
+  EXPECT_TRUE(
+      std::holds_alternative<EagerExecution>(ready_work.ready_work_items[1]));
+  EXPECT_TRUE(
+      std::holds_alternative<EagerExecution>(ready_work.ready_work_items[2]));
+
+  WriteBackMaterializationFutures(device_index, stream_id, {});
+  EXPECT_EQ(QueryStreamImpl(device_index, stream_id),
+            QueryStreamResult::kSuccess);
 }
 
-TEST(RepeatedOpsTest, GraphBreakEndsSuspension) {
+TEST(RepeatedOpsTest, GraphBreakResetsRepeatedOpsState) {
   ClearAllStreams();
   ScopedPythonContextCapturer capturer(OpName::kEmpty);
   Shape shape(Dimensions{8}, mlir::ElementType::F32);
@@ -1756,23 +1885,61 @@ TEST(RepeatedOpsTest, GraphBreakEndsSuspension) {
   auto list_b = refs_b[0].device_buffer_list();
 
   // The suspension also covers the ops recorded after the op that started it.
-  SuspendRepeatedOpsGraphBreaks(list_a);
-  EXPECT_FALSE(RecordDeferredOpAndDetectRepetition(list_a));
-  EXPECT_FALSE(RecordDeferredOpAndDetectRepetition(list_b));
-  EXPECT_FALSE(RecordDeferredOpAndDetectRepetition(list_a));
-  EXPECT_FALSE(RecordDeferredOpAndDetectRepetition(list_b));
+  EXPECT_FALSE(RecordDeferredOpAndDetectRepetition(
+      list_a, GraphSplitMode::kSplitGraph,
+      SuspendRepeatedOpGraphBreaks::kSuspend));
+  EXPECT_FALSE(RecordDeferredOpAndDetectRepetition(
+      list_b, GraphSplitMode::kSplitGraph,
+      SuspendRepeatedOpGraphBreaks::kUnchanged));
+  EXPECT_FALSE(RecordDeferredOpAndDetectRepetition(
+      list_a, GraphSplitMode::kSplitGraph,
+      SuspendRepeatedOpGraphBreaks::kUnchanged));
+  // Even though (abab) would normally be a detected repetition, it is ignored
+  // as we're still suspended.
+  EXPECT_FALSE(RecordDeferredOpAndDetectRepetition(
+      list_b, GraphSplitMode::kSplitGraph,
+      SuspendRepeatedOpGraphBreaks::kUnchanged));
 
-  // A graph break satisfies the requested graph break and ends the suspension,
-  // so the next repetition is reported right away.
+  // Inserting a graph break before calling Resume means the repetition is
+  // not detected.
   ASSERT_TRUE(InsertGraphBreak(device_index, stream_id, {},
                                MaterializationReason::kUnknown,
                                GraphSplitMode::kSplitGraph)
                   .ok());
+  // Even if the pattern continues, it is not detected until another 2 full
+  // repetitions are added.
+  EXPECT_FALSE(RecordDeferredOpAndDetectRepetition(
+      list_a, GraphSplitMode::kSplitGraph,
+      SuspendRepeatedOpGraphBreaks::kUnchanged));
+  EXPECT_FALSE(RecordDeferredOpAndDetectRepetition(
+      list_b, GraphSplitMode::kSplitGraph,
+      SuspendRepeatedOpGraphBreaks::kUnchanged));
+  EXPECT_FALSE(RecordDeferredOpAndDetectRepetition(
+      list_a, GraphSplitMode::kSplitGraph,
+      SuspendRepeatedOpGraphBreaks::kUnchanged));
+  EXPECT_TRUE(RecordDeferredOpAndDetectRepetition(
+      list_b, GraphSplitMode::kSplitGraph,
+      SuspendRepeatedOpGraphBreaks::kUnchanged));
+
   // Take the graph break's work off the stream, as the ops cannot be executed.
-  EXPECT_EQ(GetReadyWork(device_index, stream_id).ready_work_items.size(), 1);
-  EXPECT_FALSE(RecordDeferredOpAndDetectRepetition(list_a));
-  EXPECT_TRUE(RecordDeferredOpAndDetectRepetition(list_b));
-  EXPECT_FALSE(ResumeRepeatedOpsGraphBreaks(device_index, stream_id));
+  ASSERT_TRUE(InsertGraphBreak(device_index, stream_id, {},
+                               MaterializationReason::kExplicitSync,
+                               GraphSplitMode::kSplitGraph)
+                  .ok());
+  // Work items should be:
+  // {a, b, a, b}, {a, b}, {a, b}
+  const ReadyWork ready_work = GetReadyWork(device_index, stream_id);
+  ASSERT_EQ(ready_work.ready_work_items.size(), 3);
+  EXPECT_TRUE(
+      std::holds_alternative<EagerExecution>(ready_work.ready_work_items[0]));
+  EXPECT_TRUE(
+      std::holds_alternative<EagerExecution>(ready_work.ready_work_items[1]));
+  EXPECT_TRUE(
+      std::holds_alternative<EagerExecution>(ready_work.ready_work_items[2]));
+
+  WriteBackMaterializationFutures(device_index, stream_id, {});
+  EXPECT_EQ(QueryStreamImpl(device_index, stream_id),
+            QueryStreamResult::kSuccess);
 }
 
 TEST(RepeatedOpsTest, ResetDropsSuspendedGraphBreak) {
@@ -1788,28 +1955,287 @@ TEST(RepeatedOpsTest, ResetDropsSuspendedGraphBreak) {
 
   // Push (aaaa) while graph breaks are suspended, so that a graph break is
   // requested.
-  SuspendRepeatedOpsGraphBreaks(list);
   for (int i = 0; i < 4; ++i) {
-    EXPECT_FALSE(RecordDeferredOpAndDetectRepetition(list));
+    EXPECT_FALSE(RecordDeferredOpAndDetectRepetition(
+        list, GraphSplitMode::kSplitGraph,
+        SuspendRepeatedOpGraphBreaks::kSuspend));
   }
-  EXPECT_TRUE(ResumeRepeatedOpsGraphBreaks(device_index, stream_id));
+  EXPECT_TRUE(ResumeRepeatedOpsGraphBreaks(device_index, stream_id,
+                                           GraphSplitMode::kSplitGraph));
 
   // Push (aa) while graph breaks are suspended, completing another repetition.
   // Resetting the heuristic drops the requested graph break.
-  SuspendRepeatedOpsGraphBreaks(list);
   for (int i = 0; i < 2; ++i) {
-    EXPECT_FALSE(RecordDeferredOpAndDetectRepetition(list));
+    EXPECT_FALSE(RecordDeferredOpAndDetectRepetition(
+        list, GraphSplitMode::kSplitGraph,
+        SuspendRepeatedOpGraphBreaks::kSuspend));
   }
   ResetRepeatedOpsHeuristicState();
-  EXPECT_FALSE(ResumeRepeatedOpsGraphBreaks(device_index, stream_id));
+  EXPECT_FALSE(ResumeRepeatedOpsGraphBreaks(device_index, stream_id,
+                                            GraphSplitMode::kSplitGraph));
 
   // So does clearing the streams.
-  SuspendRepeatedOpsGraphBreaks(list);
   for (int i = 0; i < 4; ++i) {
-    EXPECT_FALSE(RecordDeferredOpAndDetectRepetition(list));
+    EXPECT_FALSE(RecordDeferredOpAndDetectRepetition(
+        list, GraphSplitMode::kSplitGraph,
+        SuspendRepeatedOpGraphBreaks::kSuspend));
   }
+  refs.clear();
+  list.reset();
   ClearAllStreams();
-  EXPECT_FALSE(ResumeRepeatedOpsGraphBreaks(device_index, stream_id));
+  EXPECT_FALSE(ResumeRepeatedOpsGraphBreaks(device_index, stream_id,
+                                            GraphSplitMode::kSplitGraph));
+
+  EXPECT_EQ(QueryStreamImpl(device_index, stream_id),
+            QueryStreamResult::kSuccess);
+}
+
+TEST(RepeatedOpsTest, PrefixAndRepeatedSequencesSeparated) {
+  ClearAllStreams();
+  ScopedPythonContextCapturer capturer(OpName::kEmpty);
+  Shape shape(Dimensions{8}, mlir::ElementType::F32);
+  const auto [device_index, stream_id] = GetCurrentDeviceStreamId();
+
+  // Create five ops: a, b, c, d, e.
+  TT_ASSERT_OK_AND_ASSIGN(auto refs_a, DeviceBufferList::CreateDeferred(
+                                           OpName::kAdd, DummyBuilder, {},
+                                           OpParamCacheKeys::Empty(), {shape}));
+  auto list_a = refs_a[0].device_buffer_list();
+  TT_ASSERT_OK_AND_ASSIGN(
+      auto refs_b,
+      DeviceBufferList::CreateDeferred(OpName::kBaddbmmDtype, DummyBuilder, {},
+                                       OpParamCacheKeys::Empty(), {shape}));
+  auto list_b = refs_b[0].device_buffer_list();
+  TT_ASSERT_OK_AND_ASSIGN(auto refs_c,
+                          DeviceBufferList::CreateDeferred(
+                              OpName::kCountNonzeroDimIntList, DummyBuilder, {},
+                              OpParamCacheKeys::Empty(), {shape}));
+  auto list_c = refs_c[0].device_buffer_list();
+  TT_ASSERT_OK_AND_ASSIGN(auto refs_d, DeviceBufferList::CreateDeferred(
+                                           OpName::kDiv, DummyBuilder, {},
+                                           OpParamCacheKeys::Empty(), {shape}));
+  auto list_d = refs_d[0].device_buffer_list();
+  TT_ASSERT_OK_AND_ASSIGN(auto refs_e, DeviceBufferList::CreateDeferred(
+                                           OpName::kEmbedding, DummyBuilder, {},
+                                           OpParamCacheKeys::Empty(), {shape}));
+  auto list_e = refs_e[0].device_buffer_list();
+
+  // Push (abcdecd). This has no repeated sequences yet.
+  EXPECT_FALSE(RecordDeferredOpAndDetectRepetition(
+      list_a, GraphSplitMode::kSplitGraph,
+      SuspendRepeatedOpGraphBreaks::kUnchanged));
+  EXPECT_FALSE(RecordDeferredOpAndDetectRepetition(
+      list_b, GraphSplitMode::kSplitGraph,
+      SuspendRepeatedOpGraphBreaks::kUnchanged));
+  EXPECT_FALSE(RecordDeferredOpAndDetectRepetition(
+      list_c, GraphSplitMode::kSplitGraph,
+      SuspendRepeatedOpGraphBreaks::kUnchanged));
+  EXPECT_FALSE(RecordDeferredOpAndDetectRepetition(
+      list_d, GraphSplitMode::kSplitGraph,
+      SuspendRepeatedOpGraphBreaks::kUnchanged));
+  EXPECT_FALSE(RecordDeferredOpAndDetectRepetition(
+      list_e, GraphSplitMode::kSplitGraph,
+      SuspendRepeatedOpGraphBreaks::kUnchanged));
+  EXPECT_FALSE(RecordDeferredOpAndDetectRepetition(
+      list_c, GraphSplitMode::kSplitGraph,
+      SuspendRepeatedOpGraphBreaks::kUnchanged));
+  EXPECT_FALSE(RecordDeferredOpAndDetectRepetition(
+      list_d, GraphSplitMode::kSplitGraph,
+      SuspendRepeatedOpGraphBreaks::kUnchanged));
+
+  // Push (e), so the deferred op queue is now (abcdecde).
+  // This should detect a prefix of (ab) and a repetition of (cde)x2.
+  EXPECT_TRUE(RecordDeferredOpAndDetectRepetition(
+      list_e, GraphSplitMode::kSplitGraph,
+      SuspendRepeatedOpGraphBreaks::kUnchanged));
+
+  // Pulling the ready work should give us two work items, one for (ab) and one
+  // for the first (cde). The second (cde) is left in the deferred ops queue.
+  auto ready_work = GetReadyWork(device_index, stream_id);
+  ASSERT_EQ(ready_work.ready_work_items.size(), 2);
+
+  ASSERT_TRUE(
+      std::holds_alternative<EagerExecution>(ready_work.ready_work_items[0]));
+  std::vector<SharedDeviceBufferList> must_execute = std::move(
+      std::get<EagerExecution>(ready_work.ready_work_items[0]).must_execute);
+  ASSERT_EQ(must_execute.size(), 2);
+  EXPECT_EQ(must_execute[0], list_a);
+  EXPECT_EQ(must_execute[1], list_b);
+
+  ASSERT_TRUE(
+      std::holds_alternative<EagerExecution>(ready_work.ready_work_items[1]));
+  must_execute = std::move(
+      std::get<EagerExecution>(ready_work.ready_work_items[1]).must_execute);
+  ASSERT_EQ(must_execute.size(), 3);
+  EXPECT_EQ(must_execute[0], list_c);
+  EXPECT_EQ(must_execute[1], list_d);
+  EXPECT_EQ(must_execute[2], list_e);
+
+  // Push another (cde). On the next e, the previous (cde) is pushed to the
+  // work queue.
+  EXPECT_FALSE(RecordDeferredOpAndDetectRepetition(
+      list_c, GraphSplitMode::kSplitGraph,
+      SuspendRepeatedOpGraphBreaks::kUnchanged));
+  EXPECT_FALSE(RecordDeferredOpAndDetectRepetition(
+      list_d, GraphSplitMode::kSplitGraph,
+      SuspendRepeatedOpGraphBreaks::kUnchanged));
+  EXPECT_TRUE(RecordDeferredOpAndDetectRepetition(
+      list_e, GraphSplitMode::kSplitGraph,
+      SuspendRepeatedOpGraphBreaks::kUnchanged));
+  ready_work = GetReadyWork(device_index, stream_id);
+  ASSERT_EQ(ready_work.ready_work_items.size(), 1);
+  ASSERT_TRUE(
+      std::holds_alternative<EagerExecution>(ready_work.ready_work_items[0]));
+  must_execute = std::move(
+      std::get<EagerExecution>(ready_work.ready_work_items[0]).must_execute);
+  ASSERT_EQ(must_execute.size(), 3);
+  EXPECT_EQ(must_execute[0], list_c);
+  EXPECT_EQ(must_execute[1], list_d);
+  EXPECT_EQ(must_execute[2], list_e);
+
+  // Break the pattern by pushing (a), which does not match (cde).
+  // This causes the last (cde) to be pushed to the work queue.
+  EXPECT_TRUE(RecordDeferredOpAndDetectRepetition(
+      list_a, GraphSplitMode::kSplitGraph,
+      SuspendRepeatedOpGraphBreaks::kUnchanged));
+  ready_work = GetReadyWork(device_index, stream_id);
+  ASSERT_EQ(ready_work.ready_work_items.size(), 1);
+  ASSERT_TRUE(
+      std::holds_alternative<EagerExecution>(ready_work.ready_work_items[0]));
+  must_execute = std::move(
+      std::get<EagerExecution>(ready_work.ready_work_items[0]).must_execute);
+  ASSERT_EQ(must_execute.size(), 3);
+  EXPECT_EQ(must_execute[0], list_c);
+  EXPECT_EQ(must_execute[1], list_d);
+  EXPECT_EQ(must_execute[2], list_e);
+
+  // (a) is left in the deferred ops queue and is picked up by the next
+  // graph break.
+  ASSERT_TRUE(InsertGraphBreak(device_index, stream_id, {},
+                               MaterializationReason::kUnknown,
+                               GraphSplitMode::kSplitGraph)
+                  .ok());
+  ready_work = GetReadyWork(device_index, stream_id);
+  ASSERT_EQ(ready_work.ready_work_items.size(), 1);
+  ASSERT_TRUE(
+      std::holds_alternative<EagerExecution>(ready_work.ready_work_items[0]));
+  must_execute = std::move(
+      std::get<EagerExecution>(ready_work.ready_work_items[0]).must_execute);
+  ASSERT_EQ(must_execute.size(), 1);
+  EXPECT_EQ(must_execute[0], list_a);
+
+  WriteBackMaterializationFutures(device_index, stream_id, {});
+  EXPECT_EQ(QueryStreamImpl(device_index, stream_id),
+            QueryStreamResult::kSuccess);
+}
+
+TEST(RepeatedOpsTest, CrossPartitionReferenceMustMaterialize) {
+  ClearAllStreams();
+  ScopedPythonContextCapturer capturer(OpName::kEmpty);
+  Shape shape(Dimensions{8}, mlir::ElementType::F32);
+  const auto [device_index, stream_id] = GetCurrentDeviceStreamId();
+
+  // Dispatch a, a, b, a, b, where each b depends on the two preceding a's.
+  TT_ASSERT_OK_AND_ASSIGN(
+      auto refs_a_0,
+      DeviceBufferList::CreateDeferred(OpName::kAdd, DummyBuilder, {},
+                                       OpParamCacheKeys::Empty(), {shape}));
+  auto list_a_0 = refs_a_0[0].device_buffer_list();
+  EXPECT_FALSE(RecordDeferredOpAndDetectRepetition(
+      list_a_0, GraphSplitMode::kSplitGraph,
+      SuspendRepeatedOpGraphBreaks::kUnchanged));
+  TT_ASSERT_OK_AND_ASSIGN(
+      auto refs_a_1,
+      DeviceBufferList::CreateDeferred(OpName::kAdd, DummyBuilder, {},
+                                       OpParamCacheKeys::Empty(), {shape}));
+  auto list_a_1 = refs_a_1[0].device_buffer_list();
+  EXPECT_FALSE(RecordDeferredOpAndDetectRepetition(
+      list_a_1, GraphSplitMode::kSplitGraph,
+      SuspendRepeatedOpGraphBreaks::kUnchanged));
+
+  TT_ASSERT_OK_AND_ASSIGN(
+      auto refs_b_0,
+      DeviceBufferList::CreateDeferred(OpName::kBaddbmmDtype, DummyBuilder,
+                                       {refs_a_0[0], refs_a_1[0]},
+                                       OpParamCacheKeys::Empty(), {shape}));
+  auto list_b_0 = refs_b_0[0].device_buffer_list();
+  EXPECT_FALSE(RecordDeferredOpAndDetectRepetition(
+      list_b_0, GraphSplitMode::kSplitGraph,
+      SuspendRepeatedOpGraphBreaks::kUnchanged));
+
+  TT_ASSERT_OK_AND_ASSIGN(
+      auto refs_a_2,
+      DeviceBufferList::CreateDeferred(OpName::kAdd, DummyBuilder, {},
+                                       OpParamCacheKeys::Empty(), {shape}));
+  auto list_a_2 = refs_a_2[0].device_buffer_list();
+  EXPECT_FALSE(RecordDeferredOpAndDetectRepetition(
+      list_a_2, GraphSplitMode::kSplitGraph,
+      SuspendRepeatedOpGraphBreaks::kUnchanged));
+
+  TT_ASSERT_OK_AND_ASSIGN(
+      auto refs_b_1,
+      DeviceBufferList::CreateDeferred(OpName::kBaddbmmDtype, DummyBuilder,
+                                       {refs_a_1[0], refs_a_2[0]},
+                                       OpParamCacheKeys::Empty(), {shape}));
+  auto list_b_1 = refs_b_1[0].device_buffer_list();
+
+  // The second b should identify a repeated sequence.
+  EXPECT_TRUE(RecordDeferredOpAndDetectRepetition(
+      list_b_1, GraphSplitMode::kSplitGraph,
+      SuspendRepeatedOpGraphBreaks::kUnchanged));
+
+  // The prefix (initial a) and first repetition (a, b) are ready.
+  // Both a's must be materialized because they are used by the b's in later
+  // partitions.
+  auto ready_work = GetReadyWork(device_index, stream_id);
+  ASSERT_EQ(ready_work.ready_work_items.size(), 2);
+  ASSERT_TRUE(
+      std::holds_alternative<EagerExecution>(ready_work.ready_work_items[0]));
+  std::vector<SharedDeviceBufferList> must_execute = std::move(
+      std::get<EagerExecution>(ready_work.ready_work_items[0]).must_execute);
+  ASSERT_EQ(must_execute.size(), 1);
+  EXPECT_EQ(must_execute[0], list_a_0);
+
+  std::vector<SharedDeviceBufferList> must_materialize =
+      std::move(std::get<EagerExecution>(ready_work.ready_work_items[0])
+                    .must_materialize);
+  ASSERT_EQ(must_materialize.size(), 1);
+  EXPECT_EQ(must_materialize[0], list_a_0);
+
+  ASSERT_TRUE(
+      std::holds_alternative<EagerExecution>(ready_work.ready_work_items[1]));
+  must_execute = std::move(
+      std::get<EagerExecution>(ready_work.ready_work_items[1]).must_execute);
+  ASSERT_EQ(must_execute.size(), 2);
+  EXPECT_EQ(must_execute[0], list_a_1);
+  EXPECT_EQ(must_execute[1], list_b_0);
+
+  must_materialize =
+      std::move(std::get<EagerExecution>(ready_work.ready_work_items[1])
+                    .must_materialize);
+  ASSERT_EQ(must_materialize.size(), 1);
+  EXPECT_EQ(must_materialize[0], list_a_1);
+
+  // Insert a graph break to flush the queue.
+  // This will contain the second (a, b).
+  ASSERT_TRUE(InsertGraphBreak(device_index, stream_id, {},
+                               MaterializationReason::kUnknown,
+                               GraphSplitMode::kSplitGraph)
+                  .ok());
+  ready_work = GetReadyWork(device_index, stream_id);
+  ASSERT_EQ(ready_work.ready_work_items.size(), 1);
+  ASSERT_TRUE(
+      std::holds_alternative<EagerExecution>(ready_work.ready_work_items[0]));
+  must_execute = std::move(
+      std::get<EagerExecution>(ready_work.ready_work_items[0]).must_execute);
+  ASSERT_EQ(must_execute.size(), 2);
+  EXPECT_EQ(must_execute[0], list_a_2);
+  EXPECT_EQ(must_execute[1], list_b_1);
+
+  // Because there are no later partitions, the third a is not required to be
+  // materialized.
+  EXPECT_TRUE(std::get<EagerExecution>(ready_work.ready_work_items[0])
+                  .must_materialize.empty());
 }
 
 TEST(StreamGraphCaptureTest, BeginsAndEnds) {
@@ -2194,8 +2620,9 @@ TEST_F(EventsQueueTest, CaptureSuppressesRepeatedOpsGraphBreaks) {
         DeviceBufferList::CreateDeferred(OpName::kAdd, DummyBuilder, {},
                                          OpParamCacheKeys::Empty(), {shape}));
     keep_alive.push_back(refs[0]);
-    EXPECT_FALSE(
-        RecordDeferredOpAndDetectRepetition(refs[0].device_buffer_list()));
+    EXPECT_FALSE(RecordDeferredOpAndDetectRepetition(
+        refs[0].device_buffer_list(), GraphSplitMode::kFullGraph,
+        SuspendRepeatedOpGraphBreaks::kUnchanged));
   }
 }
 

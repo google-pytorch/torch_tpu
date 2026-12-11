@@ -132,12 +132,16 @@ absl::StatusOr<std::vector<EventSnapshot>> MaterializeDevice(
     GraphSplitMode mode = GraphSplitMode::kSplitGraph,
     absl::Span<const SharedDeviceBufferList> must_materialize = {});
 
+// Forces a graph break on the given stream and schedules it with the
+// materialization worker to be executed in the background.
 absl::Status EagerlyExecuteStream(
     c10::DeviceIndex device_index, c10::StreamId stream_id,
     MaterializationReason reason,
     GraphSplitMode mode = GraphSplitMode::kSplitGraph,
     absl::Span<const SharedDeviceBufferList> must_materialize = {});
 
+// Forces a graph break on the current stream and schedules it with the
+// materialization worker to be executed in the background.
 absl::Status EagerlyExecuteCurrentStream(
     MaterializationReason reason,
     GraphSplitMode mode = GraphSplitMode::kSplitGraph,
@@ -146,6 +150,21 @@ absl::Status EagerlyExecuteCurrentStream(
 // Invalidates the active graph capture and returns the error for attempting to
 // materialize tensors or synchronize streams while a graph capture is active.
 absl::Status InvalidateGraphCaptureOnMaterialize();
+
+// Schedules a stream with the background materialization worker so that any
+// work on the stream will be executed in the background.
+// This does not force a graph break; the current block of deferred ops will be
+// allowed to continue accumulating work. Only existing graph-broken blocks of
+// work will be executed.
+void CheckStreamForReadyWork(c10::DeviceIndex device_index,
+                             c10::StreamId stream_id);
+
+// Schedules the current stream with the background materialization worker so
+// that any work on the stream will be executed in the background.
+// This does not force a graph break; the current block of deferred ops will be
+// allowed to continue accumulating work. Only existing graph-broken blocks of
+// work will be executed.
+void CheckCurrentStreamForReadyWork();
 
 }  // namespace torch_tpu
 

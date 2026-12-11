@@ -1362,6 +1362,7 @@ torch_tpu_cc_library(
         "@com_google_absl//absl/base:core_headers",
         "@com_google_absl//absl/base:no_destructor",
         "@com_google_absl//absl/base:nullability",
+        "@com_google_absl//absl/container:flat_hash_set",
         "@com_google_absl//absl/log:absl_check",
         "@com_google_absl//absl/log:absl_log",
         "@com_google_absl//absl/status",
@@ -1444,12 +1445,14 @@ torch_tpu_cc_test(
         "cpp_link.mem": "16g",  # Needed for asan.
     },
     requires_libtpu = True,
+    tags = ["requires-tpu-v5lite"],
     deps = [
         ":current_stream",
         ":device_buffer",
         ":device_buffer_utils",
         ":eager_mode",
         ":events_queue",
+        ":split_traversal",
         "//csrc/common:cache_key",
         "//csrc/common:dimension_types",
         "//csrc/common:error_utils",
