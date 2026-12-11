@@ -16451,6 +16451,73 @@ class OpsUnitTest(TorchTpuVsCpuTestBase):
 
     self.assert_close_tpu_vs_cpu(test_fn)
 
+  @parameterized.product(
+      dtype=[torch.complex64, torch.complex128],
+      include_self=[True, False],
+  )
+  def test_scatter_reduce_complex_mean(
+      self, dtype: torch.dtype, include_self: bool
+  ) -> None:
+    """Tests complex scatter_reduce(reduce='mean') with duplicates and unhit slots."""
+    # The complex mean lowering itself is version-independent (complex64 passes
+    # on libtpu 0.0.50), but executing complex128 scatter on TPU requires
+    # libtpu >= 0.0.51; earlier versions abort in XPrecisionRewriter
+    # (missing 64-bit component rewrite in HandleScatter).
+    if (
+        dtype == torch.complex128
+        and oss_utils.is_oss()
+        and (ver := utils.libtpu_version()) is not None
+        and ver < (0, 0, 51)
+    ):
+      self.skipTest("complex128 scatter_reduce requires libtpu >= 0.0.51")
+
+    def test_fn(device: torch.device):
+      # Row 0 gets 2 updates, row 2 gets 1 update, row 1 is unhit (must keep
+      # `self` without dividing by 0 into NaN).
+      self_t = torch.tensor(
+          [
+              [1.0 + 2.0j, -3.0 + 4.0j],
+              [5.0 - 6.0j, 7.0 + 8.0j],
+              [-1.0 + 0.5j, 2.0 - 1.5j],
+          ],
+          dtype=dtype,
+          device=device,
+      )
+      index = torch.tensor(
+          [[0, 0], [0, 2], [2, 0]], dtype=torch.int64, device=device
+      )
+      src = torch.tensor(
+          [
+              [2.0 - 4.0j, 6.0 + 2.0j],
+              [3.0 + 8.0j, -2.0 + 4.0j],
+              [4.0 - 1.0j, 0.5 + 3.5j],
+          ],
+          dtype=dtype,
+          device=device,
+      )
+      regular = torch.scatter_reduce(
+          self_t, 0, index, src, "mean", include_self=include_self
+      )
+      empty = torch.scatter_reduce(
+          torch.empty((0, 2), dtype=dtype, device=device),
+          0,
+          torch.empty((0, 2), dtype=torch.int64, device=device),
+          torch.empty((0, 2), dtype=dtype, device=device),
+          "mean",
+          include_self=include_self,
+      )
+      scalar = torch.scatter_reduce(
+          torch.tensor(1.0 + 2.0j, dtype=dtype, device=device),
+          0,
+          torch.tensor(0, dtype=torch.int64, device=device),
+          torch.tensor(3.0 - 6.0j, dtype=dtype, device=device),
+          "mean",
+          include_self=include_self,
+      )
+      return regular, empty, scalar
+
+    self.assert_close_tpu_vs_cpu(test_fn)
+
   def test_gather_and_scatter_add_multidim_broadcast_index_lowers_to_dot_general(
       self,
   ):

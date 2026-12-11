@@ -89,6 +89,7 @@ torch_tpu_cc_test(
         ":scatter",
         "//csrc/common:oss_test_main",
         "//csrc/common:status_test_utils",
+        "@com_google_absl//absl/status:statusor",
         "@llvm-project//llvm:Support",
         "@llvm-project//mlir:IR",
         "@llvm-project//mlir:Support",
