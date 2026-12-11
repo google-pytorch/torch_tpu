@@ -881,4 +881,17 @@ torch_tpu_py_test(
     ],
 )
 
+torch_tpu_py_test(
+    name = "meta_registration_overrides_test",
+    srcs = ["meta_registration_overrides_test.py"],
+    deps = [
+        "//shims/absl_py/testing:absltest",
+        "//shims/absl_py/testing:parameterized",
+        "//shims/torch:pytorch",
+        "//src/torch_tpu",
+        "//src/torch_tpu:_loader",
+        "//src/torch_tpu/_internal/compile:meta_registration_overrides",
+    ],
+)
+
 torch_tpu_package_end()
