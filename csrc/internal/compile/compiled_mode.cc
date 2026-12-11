@@ -35,6 +35,8 @@
 #include "absl/algorithm/container.h"
 #include "absl/base/call_once.h"
 #include "absl/base/nullability.h"
+#include "absl/container/flat_hash_map.h"
+#include "absl/container/flat_hash_set.h"
 #include "absl/log/absl_check.h"
 #include "absl/log/absl_log.h"
 #include "absl/log/check.h"
@@ -58,6 +60,7 @@
 #include "csrc/eager/device_buffer_utils.h"
 #include "csrc/eager/graph_capture_state.h"
 #include "csrc/eager/materialize.h"
+#include "csrc/eager/op_dispatcher.h"
 #include "csrc/eager/structured_log_buffer.h"
 #include "csrc/eager/tensor_to_buffer.h"
 #include "csrc/eager/traversal.h"
@@ -66,6 +69,7 @@
 #include "csrc/ops/python_context.h"
 #include "csrc/ops/view_decomposition/decomposition.h"
 #include "csrc/ops/view_decomposition/strided_layout.h"
+#include "csrc/pjrt/pjrt_execute.h"
 #include "csrc/pjrt/pjrt_state.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/MLIRContext.h"
@@ -594,6 +598,21 @@ absl::StatusOr<SharedLoadedExecutableWithMetadata> CompileMlirExecutable(
                  std::move(compile_options));
 }
 
+absl::StatusOr<SharedLoadedExecutableWithMetadata> CompileMlirExecutable(
+    const ContextedModule& module, UniqueCompileOptions compile_options) {
+  TT_ASSIGN_OR_RETURN(xla::PjRtClient* const client,
+                      PjrtBackend::GetInstance().GetClient());
+
+  LoadedExecutableBuilder executable_builder =
+      [&module](  // REF_CAPTURE_OK=Compile() invokes builder synchronously.
+          xla::PjRtClient& client, UniqueCompileOptions compile_options) {
+        return CompileAndLoadMlirModule(client, module,
+                                        std::move(*compile_options));
+      };
+  return Compile(*client, std::move(executable_builder),
+                 std::move(compile_options));
+}
+
 namespace {
 
 // Returns the output shapes for executing the given executable.
@@ -660,6 +679,83 @@ absl::StatusOr<std::vector<Shape>> GetOutputShapes(
   return result_shapes;
 }
 
+struct BufferKey {
+  const DeviceBufferList* list;
+  int64_t index;
+
+  bool operator==(const BufferKey&) const = default;
+  template <typename H>
+  friend H AbslHashValue(H h, const BufferKey& key) {
+    return H::combine(std::move(h), key.list, key.index);
+  }
+};
+
+// Returns the donated parameters of `executable` whose buffers another tensor
+// may still read, so a call must not donate them (as in eager mode): buffers
+// that another storage (e.g. a shallow `clone()`) or another parameter shares,
+// shared storages across aliased views or deduplicated runtime arguments, and
+// buffers of copy-on-write or borrowing storages (e.g. `torch._lazy_clone`).
+// Never returns pinned host parameters: PJRT can't deny their donation at
+// runtime.
+//
+// `argument_buffer_refs` holds the buffer of each parameter, read from
+// `argument_tensors` through `executable.argument_indices()`.
+template <typename TensorSpan>
+absl::flat_hash_set<int> GetNonDonatableParameters(
+    const LoadedExecutableWithMetadata& executable, TensorSpan argument_tensors,
+    absl::Span<const DeviceBufferRef> argument_buffer_refs) {
+  absl::flat_hash_set<int> non_donatable;
+  const absl::Span<const int> donated = executable.donated_parameters();
+  if (donated.empty()) {
+    return non_donatable;
+  }
+  absl::flat_hash_map<BufferKey, int> first_param;
+  first_param.reserve(argument_buffer_refs.size());
+  for (int param = 0; param < argument_buffer_refs.size(); ++param) {
+    const DeviceBufferRef& ref = argument_buffer_refs[param];
+    if (const auto [it, inserted] = first_param.try_emplace(
+            BufferKey{ref.device_buffer_list().get(), ref.index()}, param);
+        !inserted) {
+      non_donatable.insert({it->second, param});
+    } else if (ref.live_data_ptrs() > 1) {
+      non_donatable.insert(param);
+    }
+  }
+  const Indices& argument_indices = executable.argument_indices();
+  absl::flat_hash_map<const void*, int> first_storage_param;
+  first_storage_param.reserve(argument_tensors.size());
+  for (int i = 0; i < argument_tensors.size(); ++i) {
+    const at::Tensor& tensor = DerefTensor(argument_tensors[i]);
+    const int param =
+        argument_indices.empty() ? i : static_cast<int>(argument_indices[i]);
+    if (internal::HasCowOrBorrowedStorage(tensor)) {
+      non_donatable.insert(param);
+    }
+    if (!tensor.defined() || !tensor.has_storage()) {
+      continue;
+    }
+    if (const void* const data_ptr = tensor.storage().data_ptr().get();
+        data_ptr != nullptr) {
+      if (const auto [it, inserted] =
+              first_storage_param.try_emplace(data_ptr, param);
+          !inserted) {
+        if (argument_buffer_refs[it->second].live_data_ptrs() > 0) {
+          non_donatable.insert(it->second);
+        }
+        if (argument_buffer_refs[param].live_data_ptrs() > 0) {
+          non_donatable.insert(param);
+        }
+      }
+    }
+  }
+  absl::erase_if(non_donatable,
+                 [donated, argument_buffer_refs](const int param) {
+                   return !absl::c_binary_search(donated, param) ||
+                          argument_buffer_refs[param].is_pinned_host();
+                 });
+  return non_donatable;
+}
+
 template <typename TensorSpan>
 std::vector<at::Tensor> ExecuteCompiledModelImpl(
     const SharedLoadedExecutableWithMetadata& executable,
@@ -675,17 +771,23 @@ std::vector<at::Tensor> ExecuteCompiledModelImpl(
                          argument_tensors, executable->argument_indices()),
                      _.SetPrepend()
                          << "failed to prepare compiled mode arguments: ");
+  absl::flat_hash_set<int> non_donatable_parameters = GetNonDonatableParameters(
+      *executable, argument_tensors, argument_buffer_refs);
 
   std::vector<DeviceBufferRef> result_buffer_refs;
   if (output_shapes.empty()) {
     TT_ASSIGN_OR_THROW(
         result_buffer_refs,
-        EnqueueExecutable(executable, std::move(argument_buffer_refs)));
+        EnqueueExecutable(executable, std::move(argument_buffer_refs),
+                          /*task_name=*/"", BufferDonationPolicy::kAllow,
+                          std::move(non_donatable_parameters)));
   } else {
     TT_ASSIGN_OR_THROW(
         result_buffer_refs,
         EnqueueExecutable(executable, std::move(argument_buffer_refs),
-                          dynamic_result_shapes));
+                          dynamic_result_shapes, /*task_name=*/"",
+                          BufferDonationPolicy::kAllow,
+                          std::move(non_donatable_parameters)));
   }
 
   auto num_outputs = result_buffer_refs.size();
@@ -753,6 +855,20 @@ absl::StatusOr<at::Tensor> MakeConstantTensor(const at::Tensor& cpu_tensor) {
   Dimensions dimensions = CopyIntVector(cpu_tensor.sizes());
   TT_ASSIGN_OR_RETURN(mlir::ElementType element_type,
                       ConvertTo<mlir::ElementType>(cpu_tensor.scalar_type()));
+  if (cpu_tensor.scalar_type() == at::kFloat4_e2m1fn_x2) {
+    TT_RET_CHECK(!dimensions.empty(), error::kInvalidArgument)
+        << "expected tensors of float4_e2m1fn_x2 dtype to have at least 1 "
+           "dimension, got 0";
+    dimensions.back() *= 2;
+    std::vector<char> unpacked(num_bytes * 2);
+    const auto* const packed =
+        reinterpret_cast<const uint8_t*>(cpu_bytes_copy.data());
+    for (size_t i = 0; i < num_bytes; ++i) {
+      unpacked[2 * i] = static_cast<char>(packed[i] & 0x0F);
+      unpacked[2 * i + 1] = static_cast<char>((packed[i] >> 4) & 0x0F);
+    }
+    cpu_bytes_copy = std::move(unpacked);
+  }
   TT_ASSIGN_OR_RETURN(
       DeviceBufferRef buffer_ref,
       CreateConstantDeviceBufferRef(std::move(cpu_bytes_copy),

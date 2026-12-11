@@ -55,8 +55,6 @@ class ControlFlowTest(seed_test_utils.RepeatableTest):
         utils.assert_close(out_comp.detach().cpu(), out_ref.detach())
         utils.assert_close(x_comp.grad.cpu(), x_ref.grad)
 
-  # TODO(b/594847160): Remove once while_loop lowers to stablehlo.while on TPU.
-  @absltest.expectedFailure
   def test_while_loop_forward(self):
     def fn(
         i: torch.Tensor, x: torch.Tensor

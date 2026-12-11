@@ -183,6 +183,14 @@ GetExportModeDefaultGenerators() {
   return kInstance;
 }
 
+c10::optional<at::Generator>& GetIsolatedExportModeGenerator() {
+  thread_local  // CPP_THREAD_LOCAL_OK=Subgraph tracing isolation is
+                // per-thread.
+      c10::optional<at::Generator>
+          kIsolatedGenerator;
+  return kIsolatedGenerator;
+}
+
 }  // namespace
 
 // A singleton that holds one generator per device. The generators are lazily
@@ -1007,11 +1015,46 @@ void ClearExportModeDefaultDeviceGenerators() {
   DeviceGenerators::ClearExportModeDefaultGenerators();
 }
 
+c10::optional<at::Generator> SwapIsolatedExportModeGenerator(
+    c10::optional<at::Generator> gen) {
+  if (gen.has_value()) {
+    at::check_generator<ExportModeDeviceGeneratorImpl>(*gen);
+  }
+  return std::exchange(GetIsolatedExportModeGenerator(), std::move(gen));
+}
+
+bool HasIsolatedExportModeGenerator() {
+  return GetIsolatedExportModeGenerator().has_value();
+}
+
 absl::StatusOr<at::Generator* absl_nonnull> GetDefaultDeviceGenerator(
     c10::DeviceIndex idx) {
   TT_ASSIGN_OR_RETURN(DeviceGenerators* const instances,
                       DeviceGenerators::GetDefaultInstance());
   return instances->GetDefaultGenerator(idx);
+}
+
+absl::StatusOr<DeviceGeneratorImplBase*> GetDeviceGeneratorImpl(
+    const c10::optional<at::Generator>& generator) {
+  if (generator.has_value() && generator->defined()) {
+    DeviceGeneratorImplBase* const gen =
+        at::check_generator<DeviceGeneratorImplBase>(*generator);
+    const c10::optional<at::Generator>& isolated_gen =
+        GetIsolatedExportModeGenerator();
+    const bool allowed_in_compile =
+        gen->is_export_mode() &&
+        (!isolated_gen.has_value() ||
+         gen == isolated_gen->unsafeGetGeneratorImpl());
+    TT_RET_CHECK(GetEagerMode() != EagerMode::kInternalCompileFxGraph ||
+                     allowed_in_compile,
+                 error::kPythonNotImplementedError)
+        << "explicit TPU generator is not supported during graph tracing (e.g. "
+           "inside torch.while_loop or torch.compile)";
+    return gen;
+  }
+  TT_ASSIGN_OR_RETURN(at::Generator* const default_gen,
+                      GetDefaultDeviceGenerator());
+  return at::check_generator<DeviceGeneratorImplBase>(*default_gen);
 }
 
 absl::StatusOr<at::Generator> MakeExportModePlaceholderGenerator(

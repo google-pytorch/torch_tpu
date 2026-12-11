@@ -39,16 +39,25 @@
 #include "csrc/common/context_manager.h"
 #include "csrc/common/error_utils.h"
 #include "csrc/common/excess_precision.h"
+#include "csrc/common/fingerprint_utils.h"
 #include "csrc/common/mlir_test_modules.h"
 #include "csrc/common/shape.h"
 #include "csrc/common/status_test_utils.h"
+#include "csrc/eager/device_assignment.h"
+#include "csrc/ops/op_builder_utils.h"
 #include "csrc/pjrt/pjrt_state.h"
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
+#include "mlir/IR/BuiltinAttributes.h"
+#include "mlir/IR/BuiltinOps.h"
+#include "mlir/IR/MLIRContext.h"
+#include "mlir/IR/OwningOpRef.h"
+#include "mlir/Parser/Parser.h"
 #include "xla/hlo/builder/xla_builder.h"
 #include "xla/hlo/builder/xla_computation.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/layout_util.h"
+#include "xla/pjrt/maybe_owning_mlir_module.h"
 #include "xla/pjrt/pjrt_client.h"
 #include "xla/pjrt/pjrt_executable.h"
 #include "xla/service/computation_layout.h"
@@ -593,6 +602,30 @@ TEST_F(TupleArgumentsTest, KeepsArgumentsFlatAtThreshold) {
   }
 }
 
+TEST_F(TupleArgumentsTest, ReportsFlatIndicesOfDonatedParameters) {
+  for (const int num_arguments : {2, kTupledArguments}) {
+    SCOPED_TRACE(absl::StrCat("num_arguments=", num_arguments));
+    // The last argument, whose flat index isn't a parameter number of the
+    // tupled program.
+    const int donated_argument = num_arguments - 1;
+    TT_ASSERT_OK_AND_ASSIGN(
+        std::unique_ptr<xla::PjRtLoadedExecutable> loaded_executable,
+        CompileAndLoadMlirModule(
+            *client_, MakeSumOfArgumentsModule(num_arguments, donated_argument),
+            xla::CompileOptions()));
+    TT_ASSERT_OK_AND_ASSIGN(
+        const SharedLoadedExecutableWithMetadata executable,
+        LoadedExecutableWithMetadata::MakeShared(std::move(loaded_executable)));
+
+    EXPECT_THAT(executable->donated_parameters(),
+                ElementsAre(donated_argument));
+    EXPECT_THAT(
+        LoadedExecutableWithMetadata::WithArgumentIndices(executable, {})
+            ->donated_parameters(),
+        ElementsAre(donated_argument));
+  }
+}
+
 TEST_F(TupleArgumentsTest, TuplesExplicitArgumentLayouts) {
   xla::Shape shape = xla::ShapeUtil::MakeShape(xla::F32, {128, 128});
   *shape.mutable_layout() = xla::LayoutUtil::MakeLayout({1, 0});
@@ -633,6 +666,200 @@ TEST_F(TupleArgumentsTest, KeepsArgumentLayoutsOfAlreadyTupledArguments) {
   ASSERT_EQ(parameter_shapes.size(), 1);
   ASSERT_TRUE(parameter_shapes[0].IsTuple());
   EXPECT_EQ(parameter_shapes[0].tuple_shapes().size(), kTupledArguments);
+}
+
+TEST(ContextedModuleCacheTest, CachesFingerprintAndBytecodeThreadSafely) {
+  constexpr const char* kModuleA = R"mlir(
+    module @site_a {
+      func.func @main(%x: tensor<2xf32>) -> tensor<2xf32> {
+        %y = stablehlo.add %x, %x : tensor<2xf32> loc("a.py":10:1)
+        return %y : tensor<2xf32>
+      }
+    }
+  )mlir";
+  constexpr const char* kModuleB = R"mlir(
+    module @site_b {
+      func.func @main(%x: tensor<2xf32>) -> tensor<2xf32> {
+        %y = stablehlo.add %x, %x : tensor<2xf32> loc("b.py":99:2)
+        return %y : tensor<2xf32>
+      }
+    }
+  )mlir";
+  auto parse_module = [](const char* src) {
+    std::unique_ptr<mlir::MLIRContext> ctx = MakeMlirContext();
+    mlir::OwningOpRef<mlir::ModuleOp> mod =
+        mlir::parseSourceString<mlir::ModuleOp>(src, ctx.get());
+    ABSL_CHECK(mod);
+    return ContextedModule(std::move(ctx), std::move(mod));
+  };
+
+  ContextedModule mod_a = parse_module(kModuleA);
+  ContextedModule mod_b = parse_module(kModuleB);
+
+  // Fingerprints ignore module sym_name and locations; bytecode preserves
+  // locations and returns the exact same cached std::string pointer across
+  // repeated and concurrent calls.
+  const FingerprintType fp_a = mod_a.GetCacheKeyFingerprint();
+  EXPECT_EQ(fp_a, mod_b.GetCacheKeyFingerprint());
+  TT_ASSERT_OK_AND_ASSIGN(const std::shared_ptr<const std::string> bc_a1,
+                          mod_a.GetSerializedBytecode());
+  TT_ASSERT_OK_AND_ASSIGN(const std::shared_ptr<const std::string> bc_a2,
+                          mod_a.GetSerializedBytecode());
+  EXPECT_EQ(bc_a1.get(), bc_a2.get());
+
+  // Reparsed bytecode must preserve debug locations from kModuleA.
+  std::unique_ptr<mlir::MLIRContext> parse_ctx = MakeMlirContext();
+  mlir::OwningOpRef<mlir::ModuleOp> reparsed =
+      mlir::parseSourceString<mlir::ModuleOp>(*bc_a1, parse_ctx.get());
+  ASSERT_TRUE(reparsed);
+  EXPECT_THAT(DebugString(*reparsed, DebugStringOptions::kEnableDebugInfo),
+              testing::HasSubstr("a.py"));
+
+  // Move construction preserves cached artifacts without re-serializing.
+  ContextedModule moved_a = std::move(mod_a);
+  EXPECT_EQ(moved_a.GetCacheKeyFingerprint(), fp_a);
+  TT_ASSERT_OK_AND_ASSIGN(const std::shared_ptr<const std::string> bc_moved,
+                          moved_a.GetSerializedBytecode());
+  EXPECT_EQ(bc_moved.get(), bc_a1.get());
+
+  // Concurrent first-time reads across threads must remain race-free and share
+  // the exact same cached bytecode allocation.
+  const std::shared_ptr<ContextedModule> shared_mod =
+      std::make_shared<ContextedModule>(parse_module(kModuleA));
+  constexpr int kThreads = 8;
+  std::vector<FingerprintType> fps(kThreads);
+  std::vector<std::shared_ptr<const std::string>> bcs(kThreads);
+  std::vector<std::thread> threads;
+  threads.reserve(kThreads);
+  for (int t = 0; t < kThreads; ++t) {
+    threads.emplace_back([&, t]() {
+      fps[t] = shared_mod->GetCacheKeyFingerprint();
+      absl::StatusOr<std::shared_ptr<const std::string>> bc =
+          shared_mod->GetSerializedBytecode();
+      ABSL_CHECK_OK(bc);
+      bcs[t] = std::move(*bc);
+    });
+  }
+  for (std::thread& thread : threads) {
+    thread.join();
+  }
+  for (int t = 0; t < kThreads; ++t) {
+    EXPECT_EQ(fps[t], fp_a);
+    EXPECT_EQ(bcs[t].get(), bcs[0].get());
+  }
+
+  // Move assignment onto a live ContextedModule destroys the old module before
+  // its MLIRContext (note: only sanitizer builds such as ASAN catch a reversed
+  // destruction order) and preserves the moved module's cached artifacts and
+  // device_assignment.
+  ContextedModule target_live = parse_module(kModuleB);
+  moved_a.set_device_assignment(DeviceAssignment(/*local=*/{0, 1}));
+  target_live = std::move(moved_a);
+  EXPECT_EQ(target_live.GetCacheKeyFingerprint(), fp_a);
+  EXPECT_THAT(target_live.device_assignment().local,
+              testing::ElementsAre(0, 1));
+  TT_ASSERT_OK_AND_ASSIGN(
+      const std::shared_ptr<const std::string> bc_move_assigned,
+      target_live.GetSerializedBytecode());
+  EXPECT_EQ(bc_move_assigned.get(), bc_a1.get());
+
+  // Converting to MaybeOwningMlirModule leaves the module intact.
+  xla::MaybeOwningMlirModule maybe_owning =
+      std::move(target_live).ToMaybeOwningMlirModule();
+  EXPECT_TRUE(maybe_owning.mlir_module() != nullptr);
+}
+
+TEST(ContextedModuleCacheTest, MoveSelfAssignAndMovedFromEdgeCases) {
+  constexpr const char* kModuleA = R"mlir(
+    module {
+      func.func @main(%x: tensor<2xf32>) -> tensor<2xf32> {
+        return %x : tensor<2xf32>
+      }
+    }
+  )mlir";
+  std::unique_ptr<mlir::MLIRContext> ctx = MakeMlirContext();
+  mlir::OwningOpRef<mlir::ModuleOp> mlir_mod =
+      mlir::parseSourceString<mlir::ModuleOp>(kModuleA, ctx.get());
+  ABSL_CHECK(mlir_mod);
+  ContextedModule mod(std::move(ctx), std::move(mlir_mod));
+  const FingerprintType fp = mod.GetCacheKeyFingerprint();
+
+  // Self-move-assignment must leave the module and its cached fingerprint
+  // intact.
+  ContextedModule* alias_ptr = &mod;
+  mod = std::move(*alias_ptr);
+  EXPECT_EQ(mod.GetCacheKeyFingerprint(), fp);
+
+  ContextedModule destination = std::move(mod);
+  EXPECT_EQ(destination.GetCacheKeyFingerprint(), fp);
+}
+
+// `*DeathTest` suites run before the suites above that spawn threads, so the
+// `fork()` in `EXPECT_DEATH` stays safe.
+TEST(ContextedModuleCacheDeathTest, MovedFromCacheLookupCrashes) {
+  std::unique_ptr<mlir::MLIRContext> ctx = MakeMlirContext();
+  mlir::OwningOpRef<mlir::ModuleOp> mlir_mod =
+      mlir::parseSourceString<mlir::ModuleOp>("module {}", ctx.get());
+  ASSERT_TRUE(mlir_mod);
+  ContextedModule mod(std::move(ctx), std::move(mlir_mod));
+  const ContextedModule destination = std::move(mod);
+  EXPECT_DEATH(
+      (void)mod.GetCacheKeyFingerprint(),  // NOLINT(bugprone-use-after-move)
+      "moved-from");
+}
+
+TEST_F(DeviceShapesTest, CompileAndLoadContextedModuleKeepsModuleAndCache) {
+  constexpr const char* kModuleSrc = R"mlir(
+    module {
+      func.func @main(%x: tensor<2xf32>) -> tensor<2xf32> {
+        %y = stablehlo.add %x, %x : tensor<2xf32>
+        return %y : tensor<2xf32>
+      }
+    }
+  )mlir";
+  std::unique_ptr<mlir::MLIRContext> ctx = MakeMlirContext();
+  mlir::OwningOpRef<mlir::ModuleOp> mlir_mod =
+      mlir::parseSourceString<mlir::ModuleOp>(kModuleSrc, ctx.get());
+  ASSERT_TRUE(mlir_mod);
+  ContextedModule mod(std::move(ctx), std::move(mlir_mod));
+
+  const std::string text_before =
+      DebugString(mod.get(), DebugStringOptions::kEnableDebugInfo);
+  const FingerprintType fp_before = mod.GetCacheKeyFingerprint();
+  TT_ASSERT_OK_AND_ASSIGN(const std::shared_ptr<const std::string> bc_before,
+                          mod.GetSerializedBytecode());
+  // Lets PJRT lower the module it receives in place, so the checks below fail
+  // if the overload compiles `mod`'s module instead of a clone.
+  xla::CompileOptions in_place_options;
+  in_place_options.allow_in_place_mlir_modification = true;
+  TT_ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<xla::PjRtLoadedExecutable> executable,
+      CompileAndLoadMlirModule(*client_, mod, std::move(in_place_options)));
+  EXPECT_NE(executable, nullptr);
+
+  // PJRT compiles a clone, so the module and its cached artifacts are left
+  // unchanged for concurrent readers.
+  EXPECT_EQ(DebugString(mod.get(), DebugStringOptions::kEnableDebugInfo),
+            text_before);
+  EXPECT_EQ(mod.GetCacheKeyFingerprint(), fp_before);
+  TT_ASSERT_OK_AND_ASSIGN(const std::shared_ptr<const std::string> bc_after,
+                          mod.GetSerializedBytecode());
+  EXPECT_EQ(bc_after.get(), bc_before.get());
+
+  // Failed compilation also leaves the module's cached artifacts unchanged.
+  std::unique_ptr<mlir::MLIRContext> bad_ctx = MakeMlirContext();
+  mlir::OwningOpRef<mlir::ModuleOp> bad_mlir =
+      mlir::parseSourceString<mlir::ModuleOp>("module {}", bad_ctx.get());
+  ASSERT_TRUE(bad_mlir);
+  ContextedModule bad_mod(std::move(bad_ctx), std::move(bad_mlir));
+  TT_ASSERT_OK_AND_ASSIGN(
+      const std::shared_ptr<const std::string> bad_bc_before,
+      bad_mod.GetSerializedBytecode());
+  EXPECT_FALSE(
+      CompileAndLoadMlirModule(*client_, bad_mod, xla::CompileOptions()).ok());
+  TT_ASSERT_OK_AND_ASSIGN(const std::shared_ptr<const std::string> bad_bc_after,
+                          bad_mod.GetSerializedBytecode());
+  EXPECT_EQ(bad_bc_after.get(), bad_bc_before.get());
 }
 
 }  // namespace

@@ -21,6 +21,7 @@
 #include <vector>
 
 #include "absl/base/nullability.h"
+#include "absl/container/flat_hash_set.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/types/span.h"
@@ -74,7 +75,11 @@ enum class BufferDonationPolicy {
 // directly; `known_argument_shapes` is ignored when
 // `executable->unbounded_dynamic_execution_metadata()` is present.
 // `donation_policy` controls whether PJRT may donate logical inputs marked
-// `jax.buffer_donor` (for example, graph replays pass `kSuppress`).
+// `jax.buffer_donor` (for example, graph replays pass `kSuppress`). When
+// `donation_policy` is `kAllow`, the logical parameter indices in
+// `non_donatable_parameters` are still excluded from donation (mapped through
+// `logical_input_to_pjrt_param` when `unbounded_dynamic_execution_metadata()`
+// is present; see `xla::ExecuteOptions::non_donatable_input_indices`).
 absl::StatusOr<PjRtBufferPointers> Execute(
     const SharedLoadedExecutableWithMetadata& executable,
     std::vector<xla::PjRtBuffer* absl_nullable> argument_buffers,
@@ -83,7 +88,8 @@ absl::StatusOr<PjRtBufferPointers> Execute(
         ArgumentLayoutValidation::kValidate,
     absl::Span<const xla::Shape* absl_nullable const> known_argument_shapes =
         {},
-    BufferDonationPolicy donation_policy = BufferDonationPolicy::kAllow);
+    BufferDonationPolicy donation_policy = BufferDonationPolicy::kAllow,
+    absl::flat_hash_set<int> non_donatable_parameters = {});
 
 }  // namespace torch_tpu
 
