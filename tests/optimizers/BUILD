@@ -154,7 +154,7 @@ internal_target(
     deps = _DISTRIBUTED_SINGLE_TRACE_TRAINER_TEST_DEPS,
 )
 
-# The same tests on one TPU v7 chip (one rank per TensorCore), compiled with
+# The same tests on 8 TPU v5e chips (one rank per chip), compiled with
 # StaticCompiler.
 internal_target(
     torch_tpu_py_test,
@@ -164,10 +164,9 @@ internal_target(
     main = "distributed_single_trace_trainer_test.py",
     tags = [
         "nosan",  # Spawns TPU processes.
-        "ok-to-wait-for-v7x-in-presubmit",
         "requires-accel-hbm",
         "requires-net:external",
-        "requires-tpu-v7x",
+        "requires-tpu-v5lite:8",
     ],
     use_precompile = False,
     deps = _DISTRIBUTED_SINGLE_TRACE_TRAINER_TEST_DEPS,

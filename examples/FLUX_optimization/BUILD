@@ -47,7 +47,7 @@ torch_tpu_py_test(
     tags = [
         "requires-accel-hbm",
         "requires-net:external",
-        "requires-tpu-v6e",
+        "requires-tpu-v5lite",
     ],
     deps = [
         ":flux",
@@ -67,7 +67,7 @@ torch_tpu_py_test(
     tags = [
         "requires-accel-hbm",
         "requires-net:external",
-        "requires-tpu-v6e",
+        "requires-tpu-v5lite",
     ],
     deps = [
         ":flux",
@@ -96,7 +96,7 @@ torch_tpu_py_test(
     tags = [
         "requires-accel-hbm",
         "requires-net:external",
-        "requires-tpu-v6e",
+        "requires-tpu-v5lite",
     ],
     deps = [
         ":splash_attention",

@@ -162,8 +162,10 @@ torch_tpu_py_test(
         "cpu:8",
         "nofastbuild",  # Measures performance.
         "requires-accel-hbm",
+        # Manual TPU v7x benchmark: full 52-layer 30B model (~55.7 GiB weights)
+        # with --xla_tpu_dvfs_p_state=7.
+        "requires-tpu-v7x",
         "requires-net:external",
-        "requires-tpu-v7x",  # Ironwood
     ],
     deps = [
         ":runner_dynamic",
@@ -184,8 +186,10 @@ torch_tpu_py_test(
         "cpu:8",
         "nofastbuild",  # Measures performance.
         "requires-accel-hbm",
+        # Manual TPU v7x benchmark: full 52-layer 30B model (~55.7 GiB weights)
+        # with --xla_tpu_dvfs_p_state=7.
+        "requires-tpu-v7x",
         "requires-net:external",
-        "requires-tpu-v7x",  # Ironwood
     ],
     deps = [
         ":runner_static",

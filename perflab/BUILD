@@ -578,8 +578,10 @@ torch_tpu_py_test(
         "nofastbuild",
         "nosan",  # *san tests provide no benefit for benchmarks.
         "requires-accel-hbm",
-        "requires-net:external",
+        # Full-scope TPU v7x benchmarks (BENCHMARK_PLATFORM=v7_1x1x1, 96 GiB
+        # HBM/TC); TPU v5e smoke is in :torch_benchmark_test.
         "requires-tpu-v7x",
+        "requires-net:external",
     ],
     # The torchtitan dep (via models:qwen3_8) exceeds the Forge input file limit
     # with precompiled .pyc inputs.
@@ -676,8 +678,11 @@ torch_tpu_py_test(
     tags = [
         "nofastbuild",  # Benchmark.
         "requires-accel-hbm",
-        "requires-net:external",
+        # Full-scope TPU v7x nightly benchmark suite
+        # (BENCHMARK_PLATFORM=v7_1x1x1, 96 GiB HBM/TC), paired with
+        # :torch_benchmark_full_cuda.
         "requires-tpu-v7x",
+        "requires-net:external",
     ],
     # The torchtitan dep (via models:qwen3_8) exceeds the Forge input file limit
     # with precompiled .pyc inputs.
@@ -819,8 +824,11 @@ torch_tpu_py_test(
     tags = [
         "nofastbuild",  # Benchmark.
         "requires-accel-hbm",
-        "requires-net:external",
+        # Full-scope TPU v7x layer benchmark suite
+        # (BENCHMARK_PLATFORM=v7_1x1x1), paired with
+        # :torch_layer_benchmark_full_cuda.
         "requires-tpu-v7x",
+        "requires-net:external",
     ],
     use_tcmalloc = True,
     deps = _TORCH_LAYER_BENCHMARK_DEPS,
@@ -937,8 +945,10 @@ torch_tpu_py_test(
         "nofastbuild",
         "nosan",  # *san tests provide no benefit for benchmarks.
         "requires-accel-hbm",
-        "requires-net:external",
+        # TPU v7x distributed benchmark (BENCHMARK_PLATFORM=v7_1x1x1_2tc):
+        # dual-TensorCore single chip and >50 GiB HBM/rank.
         "requires-tpu-v7x",
+        "requires-net:external",
     ],
     # The torchtitan dep (via distributed_models:qwen3_8) exceeds the Forge input
     # file limit with precompiled .pyc inputs.
@@ -966,8 +976,11 @@ torch_tpu_py_test(
         "nofastbuild",
         "nosan",  # *san tests provide no benefit for benchmarks.
         "requires-accel-hbm",
-        "requires-net:external",
+        # TPU v7x distributed benchmark (BENCHMARK_PLATFORM=v7_1x2x1):
+        # 2 chips (allocated from a 4-chip host) x 2 TensorCores,
+        # >46 GiB HBM/rank.
         "requires-tpu-v7x:4",
+        "requires-net:external",
     ],
     # The torchtitan dep (via distributed_models:qwen3_8) exceeds the Forge input
     # file limit with precompiled .pyc inputs.
@@ -997,8 +1010,9 @@ torch_tpu_py_test(
         # plus the allocated chips' HBM (go/forge-requires-mem#accel-hbm).
         # Forge rejects `requires-mem` combined with `requires-accel-hbm`.
         "requires-accel-hbm",
-        # A bare "requires-tpu-v7x" allocates one chip; ":4" allocates the
-        # full 4-chip host (8 TensorCores).
+        # Full 4-chip TPU v7x host (8 TensorCores, >42 GiB HBM/rank) for
+        # BENCHMARK_PLATFORM=v7_2x2x1 distributed benchmarks (":4" allocates
+        # all 4 chips rather than a single 2-TensorCore chip).
         "requires-tpu-v7x:4",
         "requires-net:external",
     ],

@@ -185,6 +185,9 @@ torch_tpu_py_test(
         "nomsan",  # TODO(b/497035517): fix the test in msan mode.
         "notsan",  # TODO(b/497035517): fix the test in tsan mode.
         "ok-to-wait-for-v7x-in-presubmit",
+        # Needs TPU v7x's non-identity rank-to-device mapping
+        # ([0, 1, 4, 5, 6, 7, 2, 3]) so dropping a scan body's DeviceAssignment
+        # fails world and column all_gather order (single-core TPU v5e is identity).
         "requires-tpu-v7x:4",
     ],
     deps = [
@@ -216,6 +219,8 @@ torch_tpu_py_test(
         "nomsan",  # TODO(b/497035517): fix the test in msan mode.
         "notsan",  # TODO(b/497035517): fix the test in tsan mode.
         "ok-to-wait-for-v7x-in-presubmit",
+        # Needs TPU v7x SparseCore (simd_width=16, 2 SparseCores/device, 8 devices)
+        # and non-identity rank-to-device order to catch sharded lookup misordering.
         "requires-tpu-v7x:4",
     ],
     deps = [
@@ -268,14 +273,15 @@ torch_tpu_py_test(
         reason = "Only multi-core-per-chip TPU v7x has a non-identity rank-to-device mapping",
     ),
     tags = if_oss(
-        ["exclusive"],
-        [],
+        [
+            "exclusive",
+            "requires-tpu-v7x:4",
+        ],
+        ["requires-tpu-v5lite:8"],
     ) + [
         "noasan",  # TODO(b/497035517): fix the test in asan mode.
         "nomsan",  # TODO(b/497035517): fix the test in msan mode.
         "notsan",  # TODO(b/497035517): fix the test in tsan mode.
-        "ok-to-wait-for-v7x-in-presubmit",
-        "requires-tpu-v7x:4",
     ],
     deps = [
         ":continuous_test_utils",
@@ -630,6 +636,8 @@ torch_tpu_py_test(
         "nomsan",  # TODO(b/497035517): fix the test in msan mode.
         "notsan",  # TODO(b/497035517): fix the test in tsan mode.
         "ok-to-wait-for-v7x-in-presubmit",
+        # Needs TPU v7x's non-identity rank-to-device order to catch eager subgroup
+        # all_gather/reduce_scatter and unaligned-subgroup device-order bugs.
         "requires-tpu-v7x:4",
     ],
     deps = [
@@ -655,14 +663,15 @@ torch_tpu_py_test(
     ),
     shard_count = 2,
     tags = if_oss(
-        ["exclusive"],
-        [],
+        [
+            "exclusive",
+            "requires-tpu-v7x:4",
+        ],
+        ["requires-tpu-v5lite:8"],
     ) + [
         "noasan",  # TODO(b/497035517): fix the test in asan mode.
         "nomsan",  # TODO(b/497035517): fix the test in msan mode.
         "notsan",  # TODO(b/497035517): fix the test in tsan mode.
-        "ok-to-wait-for-v7x-in-presubmit",
-        "requires-tpu-v7x:4",
     ],
     deps = [
         ":continuous_test_utils",
@@ -718,6 +727,8 @@ torch_tpu_py_test(
         "nomsan",  # TODO(b/497035517): fix the test in msan mode.
         "notsan",  # TODO(b/497035517): fix the test in tsan mode.
         "ok-to-wait-for-v7x-in-presubmit",
+        # Needs 2-core-per-chip TPU v7x subslice vs non-subslice topology geometry
+        # and SparseCore (both absent on single-core TPU v5e).
         "requires-tpu-v7x:4",
     ],
     deps = [

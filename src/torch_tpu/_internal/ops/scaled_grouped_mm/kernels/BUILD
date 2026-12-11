@@ -96,7 +96,9 @@ torch_tpu_py_test(
     main = "rowwise_scaled_grouped_mm_kernel_test.py",
     run_on_accelerators = [
         "requires-tpu-v5lite",
+        # Postsubmit TPU v6e hardware coverage alongside TPU v5e.
         "requires-tpu-v6e",
+        # Exercises native FP8 MXU and 64 MiB VMEM buffer sizing on TPU v7x.
         "requires-tpu-v7x",
     ],
     tags = [
@@ -119,6 +121,7 @@ torch_tpu_py_test(
     srcs = ["rowwise_scaled_grouped_mm_benchmark_test.py"],
     main = "rowwise_scaled_grouped_mm_benchmark_test.py",
     notap = "Manual microbenchmark",
+    # Latency gates (470.0 us / 510.9 us for Qwen3-30B-A3B) target TPU v7x native FP8 MXU.
     run_on_accelerators = [
         "requires-tpu-v7x",
     ],
