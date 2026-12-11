@@ -68,11 +68,7 @@ jobs:
           fetch-depth: 2
       - name: Inspect PR diff for wheel-affecting changes
         id: check_diff
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-          HEAD_SHA: ${{ github.sha }}
-          FORCE_BUILD: ${{ contains(github.event.pull_request.labels.*.name, 'ci:force-wheel-build') || contains(github.event.pull_request.labels.*.name, 'ci:disable-bazel-diff') }}
-        run: ci/check_wheel_diff.sh
+        uses: ./.github/actions/docs-only-check
 
   # Presubmit coverage for the local-torch build: build the wheel against a
   # local PyTorch and run the wheel smoke tests on every PR that can affect

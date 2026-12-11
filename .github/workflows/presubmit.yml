@@ -88,12 +88,7 @@ jobs:
         run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
       - name: Inspect PR diff for build-affecting changes
         id: check_diff
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-          BASE_SHA: ${{ inputs.override_base_sha }}
-          HEAD_SHA: ${{ inputs.override_current_sha || github.sha }}
-          FORCE_BUILD: ${{ contains(github.event.pull_request.labels.*.name, 'ci:disable-bazel-diff') }}
-        run: ci/check_wheel_diff.sh
+        uses: ./.github/actions/docs-only-check
 
   run_tests:
     name: "Presubmit on ${{ matrix.job_info.name || matrix.job_info.runner }}"
