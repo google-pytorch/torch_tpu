@@ -2,7 +2,10 @@
 name: tt-update-error-coverage-data
 description: >-
   Updates the error coverage data file for TorchTPU.
-  Use when the user wishes to update the TorchTPU error coverage data.
+  Use when the user wishes to update the TorchTPU error coverage data, when
+  error_coverage_test fails, or when marking an error macro with
+  ERROR_COV_INFEASIBLE. Don't use for writing error tests (use
+  tt-write-error-tests) or implementing ATen operators (use tt-implement-ops).
 ---
 
 # Update TorchTPU Error Coverage Data
