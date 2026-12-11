@@ -2778,6 +2778,22 @@ Please use clone() or contiguous() to copy the tensor before writing""",
     ):
       runner(None)
 
+  @et.why_tpu_only("For testing compiled runner generator output validation.")
+  def test_compiled_runner_insufficient_generator_outputs(self):
+    with execution_mode.set_eager_mode(EagerMode._INTERNAL_COMPILE_FX_GRAPH):
+      g0 = tpu_torch_compile.placeholder([2], torch.uint64)
+      g1 = tpu_torch_compile.placeholder([2], torch.uint64)
+      out = g0 + g1
+
+    compile_result = tpu_torch_compile.traverse_and_compile([out], [g0, g1])
+    runner = tpu_torch_compile.make_compiled_runner(compile_result.executable)
+    gen = torch.Generator(device=et.device())
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""execute(): expected compiled executable to return at least 2 generator state outputs, got 1""",
+    ):
+      runner([gen, gen])
+
   def _make_fx_output_reconstructor(
       self, input_idx: int
   ) -> tpu_torch_compile.FxOutputReconstructor:
