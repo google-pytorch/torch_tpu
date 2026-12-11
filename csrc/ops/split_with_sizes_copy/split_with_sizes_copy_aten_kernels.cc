@@ -113,8 +113,8 @@ void AtenSplitWithSizesCopyOut(const at::Tensor& self,
                 ConvertTo<mlir::ElementType>(self.scalar_type()));
             const at::Tensor flat_self = self.view(-1);
             std::vector<at::Tensor> flat_outs;
-            std::vector<int64_t> starts;
-            std::vector<int64_t> sizes;
+            Indices starts;
+            Dimensions sizes;
             int64_t start = 0;
             for (size_t i = 0; i < out.size(); ++i) {
               const int64_t size = split_sizes[i];
@@ -152,7 +152,7 @@ void AtenSplitWithSizesCopyOut(const at::Tensor& self,
             TT_THROW_IF_ERROR(param_keys.SetParam("num_rows", num_rows));
             TT_THROW_IF_ERROR(param_keys.SetParam("starts", starts));
             TT_THROW_IF_ERROR(param_keys.SetParam("sizes", sizes));
-            std::vector<std::vector<int64_t>> out_dims(sizes.size());
+            std::vector<Dimensions> out_dims(sizes.size());
             std::vector<absl::Span<const int64_t>> out_dims_spans;
             out_dims_spans.reserve(sizes.size());
             for (size_t i = 0; i < sizes.size(); ++i) {

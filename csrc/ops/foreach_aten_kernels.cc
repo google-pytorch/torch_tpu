@@ -3417,7 +3417,8 @@ void AtenForeachCopy_(at::TensorList self, at::TensorList src,
                     {.out_dtype = out_dtype,
                      .out_dims = out_dims,
                      .op_param_cache_keys = std::move(param_keys)}));
-            TT_THROW_IF_ERROR(AssignBufferToAtTensor(std::move(result), *range));
+            TT_THROW_IF_ERROR(
+                AssignBufferToAtTensor(std::move(result), *range));
           } else {
             // Passing the range as an input makes this an in-place write of
             // it, so DispatchOpOut can donate the storage's buffer and update
