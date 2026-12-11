@@ -3327,6 +3327,29 @@ torch_tpu_py_test(
 )
 
 torch_tpu_py_test(
+    name = "while_loop_test",
+    srcs = ["while_loop_test.py"],
+    tags = ["requires-tpu-v5lite"],
+    deps = [
+        ":seed_test_utils",
+        "//shims/absl_py/testing:absltest",
+        "//shims/absl_py/testing:parameterized",
+        "//shims/torch:pytorch",
+        "//src/torch_tpu",
+        "//src/torch_tpu/_internal:testing",
+        "//src/torch_tpu/_internal/compile:compiler",
+        "//src/torch_tpu/_internal/compile:debug",
+        "//src/torch_tpu/_internal/compile:split_compiler",
+        "//src/torch_tpu/_internal/compile:tpu_torch_compile",
+        "//src/torch_tpu/_internal/device:_device_ops_backend",
+        "//src/torch_tpu/_internal/execution_mode",
+        "//src/torch_tpu/_internal/pallas",
+        "//src/torch_tpu/_internal/utils:test_utils",
+        "@pypi//jax",
+    ],
+)
+
+torch_tpu_py_test(
     name = "lstm_test",
     srcs = ["lstm_test.py"],
     shard_count = 4,

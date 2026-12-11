@@ -66,6 +66,7 @@
 #include "xla/pjrt/pjrt_device_dimensions.h"
 #include "xla/pjrt/pjrt_executable.h"
 #include "xla/pjrt/pjrt_layout.h"
+#include "xla/pjrt/utils.h"
 #include "xla/service/computation_layout.h"
 #include "xla/service/device_assignment.h"
 #include "xla/shape.h"
@@ -126,10 +127,11 @@ std::optional<std::vector<xla::Shape>> MakeDeviceShapesWithLayouts(
 struct CompiledDeviceShapes {
   std::vector<xla::Shape> parameters;
   std::optional<std::vector<xla::Shape>> outputs;
+  std::vector<int> donated_parameters;
 };
 
 // Extracts the on-device parameter and output shapes of `executable` from its
-// HLO entry computation and PJRT layouts.
+// HLO entry computation and PJRT layouts, and the parameters it donates.
 //
 // Both parameter and output shapes come from HLO rather than
 // `GetOutputShapes()`, because `PjRtCApiExecutable::GetOutputShapes()` rebuilds
@@ -157,6 +159,14 @@ CompiledDeviceShapes GetCompiledDeviceShapes(
   xla::ShapeUtil::FlattenTupleShape(entry.result_shape(), flat_output_shapes);
 
   CompiledDeviceShapes result;
+  // Like PJRT (see xla::GetParameterShapes), a single tuple parameter holds
+  // tupled arguments.
+  const bool tuple_inputs =
+      entry.parameter_count() == 1 && entry.parameter_shape(0).IsTuple();
+  result.donated_parameters = xla::ComputeParametersThatMayBeDonated(
+                                  (*modules)[0]->input_output_alias_config(),
+                                  flat_parameter_shapes.size(), tuple_inputs)
+                                  .value_or(std::vector<int>{});
   if (const absl::StatusOr<std::vector<std::shared_ptr<const xla::PjRtLayout>>>
           parameter_layouts = executable.GetParameterLayouts();
       parameter_layouts.ok()) {
@@ -258,6 +268,7 @@ LoadedExecutableWithMetadata::MakeShared(
   return std::shared_ptr<const LoadedExecutableWithMetadata>(
       new LoadedExecutableWithMetadata(
           std::move(executable), std::move(device_shapes.parameters),
+          std::move(device_shapes.donated_parameters),
           std::make_shared<const std::vector<xla::Shape>>(
               std::move(output_shapes)),
           output_shapes_kind, std::move(unique_identifier),
