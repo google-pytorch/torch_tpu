@@ -39,6 +39,8 @@ Tests that don't belong in this file:
 import collections
 from collections.abc import Callable, Mapping, Sequence
 import contextlib
+import importlib
+import importlib.util
 import os
 import re
 import tempfile
@@ -65,6 +67,7 @@ from torch_tpu._internal import env_utils
 from torch_tpu._internal import execution_mode
 from torch_tpu._internal import pallas
 from torch_tpu._internal import testing as tt_testing
+from torch_tpu._internal.compile import _backend
 from torch_tpu._internal.compile import flex_attention as tpu_flex_attention
 from torch_tpu._internal.compile import split_compiler
 from torch_tpu._internal.compile import tpu_torch_compile
@@ -176,6 +179,18 @@ def _call_fused_optimizer(
     )
 
 
+class _NestedRegionBlock(torch.nn.Module):
+  """Minimal block with @nested_compile_region for error-coverage testing."""
+
+  def __init__(self):
+    super().__init__()
+    self.lin = torch.nn.Linear(8, 8)
+
+  @torch.compiler.nested_compile_region
+  def forward(self, inp: torch.Tensor) -> torch.Tensor:
+    return inp + torch.tanh(self.lin(inp))
+
+
 class TpuOnlyErrorTest(et.TpuOnlyErrorTestBase):
   """Tests error messages on TPU."""
 
@@ -260,6 +275,75 @@ class TpuOnlyErrorTest(et.TpuOnlyErrorTestBase):
         tpu="""failed to enqueue execution for task_name=anonymous: expected argument 0 to have on-device layout {1,0:T(8,128)}, which the program was compiled for, got {0,1:T(8,128)} (a tensor's layout can change after compilation, e.g. through copy_())""",
     ):
       add_one(x).cpu()
+
+  @et.why_tpu_only(
+      "Guards against silent gradient drop in TorchTPU's TpuBackend."
+  )
+  def test_reused_nested_compile_region_with_traced_backward(self):
+    expected_msg = (
+        "torch.compile(): reused @torch.compiler.nested_compile_region"
+        " with traced backward (backward() or torch.autograd.grad() inside"
+        " torch.compile with torch._dynamo.config.trace_autograd_ops=True)"
+        " would silently drop gradients because Dynamo reused the subgraph"
+        " without autograd history; move backward() or torch.autograd.grad()"
+        " outside torch.compile, remove @torch.compiler.nested_compile_region,"
+        " or set torch._dynamo.config.trace_autograd_ops=False"
+    )
+    has_stamp_out = bool(
+        hasattr(torch._dynamo.config, "trace_autograd_ops")
+        and importlib.util.find_spec("torch._dynamo.variables.invoke_subgraph")
+        and hasattr(
+            importlib.import_module("torch._dynamo.variables.invoke_subgraph"),
+            "stamp_out_subgraph",
+        )
+    )
+    if has_stamp_out:
+      model = torch.nn.Sequential(
+          torch.nn.Linear(8, 8),
+          _NestedRegionBlock(),
+          _NestedRegionBlock(),
+          torch.nn.Linear(8, 1),
+      ).to(et.device())
+      x = torch.randn(4, 3, 8, device=et.device())
+
+      def train_step(inp: torch.Tensor) -> torch.Tensor:
+        loss = model(inp).sum()
+        loss.backward()
+        return loss.detach()
+
+      compiled_step = torch.compile(train_step, backend="tpu", fullgraph=True)
+      with torch._dynamo.config.patch(trace_autograd_ops=True):
+        with et.assert_raises_message(
+            torch._dynamo.exc.BackendCompilerFailed,
+            tpu=re.compile(
+                rf".*RuntimeError: {re.escape(expected_msg)}.*", re.DOTALL
+            ),
+        ):
+          compiled_step(x)
+      return
+
+    # PyTorch < 2.12 lacks stamp_out_subgraph; exercise the guard directly so
+    # error coverage stays verified across supported OSS PyTorch versions.
+    x_fake = torch.zeros(2, requires_grad=True)
+    graph = torch.fx.Graph()
+    inp = graph.placeholder("x")
+    inp.meta["example_value"] = x_fake
+    first = graph.call_function(
+        torch.ops.higher_order.invoke_subgraph, (None, "repeated_region", inp)
+    )
+    first.meta["example_value"] = x_fake + 1.0
+    second = graph.call_function(
+        torch.ops.higher_order.invoke_subgraph,
+        (None, "repeated_region", first),
+    )
+    second.meta["example_value"] = torch.zeros(2, requires_grad=True)
+    grad = graph.call_function(torch.autograd.grad, (second, (inp,)))
+    grad.meta["example_value"] = (None,)
+    graph.output(grad)
+    gm = torch.fx.GraphModule(torch.nn.Module(), graph)
+    sample_x = torch.zeros(2, device=et.device(), requires_grad=True)
+    with et.assert_raises_message(RuntimeError, tpu=expected_msg):
+      _backend.TpuBackend()(gm, [sample_x])
 
   @parameterized.named_parameters(
       (

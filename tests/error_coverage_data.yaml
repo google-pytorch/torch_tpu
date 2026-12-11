@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-_internal/compile/_backend.py: {not_covered: 6, total: 6, infeasible: 0}
+_internal/compile/_backend.py: {not_covered: 6, total: 7, infeasible: 0}
 _internal/compile/compiler.py: {not_covered: 1, total: 1, infeasible: 0}
 _internal/compile/dynamic/dynamic_executable.py: {not_covered: 6, total: 6, infeasible: 0}
 _internal/compile/dynamic/dynamic_view_pass.py: {not_covered: 1, total: 1, infeasible: 0}
