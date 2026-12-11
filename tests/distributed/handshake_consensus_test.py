@@ -671,6 +671,38 @@ class ProcessGroupStateTest(seed_test_utils.RepeatableTest):
     self.assertTrue(self.state.mismatch_rule_applies(_Claim(1, 3, "a")))
     self.assertFalse(self.state.mismatch_rule_applies(_Claim(2, 3, "a")))
 
+  def test_has_rank_without_response_before_tracks_minimum_across_levels(
+      self,
+  ) -> None:
+    self.assertTrue(self.state.has_rank_without_response_before(1))
+    self.assertFalse(self.state.has_rank_without_response_before(0))
+
+    # Advance ranks to three distinct levels so the minimum steps through each.
+    self.state.advance_rank(0, 3)
+    self.state.advance_rank(1, 2)
+    self.assertTrue(self.state.has_rank_without_response_before(1))
+
+    self.state.advance_rank(2, 1)
+    self.assertFalse(self.state.has_rank_without_response_before(1))
+    self.assertEmpty(self.state.ranks_without_response_before(1))
+    self.assertTrue(self.state.has_rank_without_response_before(2))
+
+    # Equal or backward advances are no-ops and must not alter the minimum.
+    self.state.advance_rank(2, 1)
+    self.state.advance_rank(2, 0)
+    self.assertFalse(self.state.has_rank_without_response_before(1))
+    self.assertTrue(self.state.has_rank_without_response_before(2))
+
+    # Advancing rank 2 past rank 1 makes rank 1 the new minimum (2).
+    self.state.advance_rank(2, 4)
+    self.assertFalse(self.state.has_rank_without_response_before(2))
+    self.assertTrue(self.state.has_rank_without_response_before(3))
+
+    # Advancing rank 1 past rank 0 makes rank 0 the new minimum (3).
+    self.state.advance_rank(1, 5)
+    self.assertFalse(self.state.has_rank_without_response_before(3))
+    self.assertTrue(self.state.has_rank_without_response_before(4))
+
 
 class PendingRequestsTest(seed_test_utils.RepeatableTest):
   """Tests for the pending cluster parts that the pending requests form."""
@@ -1104,6 +1136,215 @@ class RejectionHistoryTest(seed_test_utils.RepeatableTest):
     # in the rejected cluster part of rank 1 as well.
     self.assertCountEqual(history.lagging_ranks(0), [2])
     self.assertCountEqual(history.lagging_ranks(1), [2])
+
+  def test_disjoint_intervals_in_same_part_do_not_overlap_gap(self) -> None:
+    history = _RejectionHistory()
+    state_a = _ProcessGroupState(ProcessGroupId([0, 1, 2]))
+    state_b = _ProcessGroupState(ProcessGroupId([0, 1]))
+
+    # Ranks 0 and 1 merge via `state_b`, leaving disjoint `state_a` intervals
+    # `[0, 1)` and `[2, 3)` with an unclaimed gap `[1, 2)`.
+    history.record_rejection(
+        self.request(
+            0, {state_a: _Claim(0, 1, "a"), state_b: _Claim(0, 1, "a")}
+        )
+    )
+    state_a.advance_rank(0, 1)
+    state_b.advance_rank(0, 1)
+    history.record_rejection(
+        self.request(
+            1, {state_a: _Claim(2, 3, "b"), state_b: _Claim(0, 1, "b")}
+        )
+    )
+    state_a.advance_rank(1, 3)
+    state_b.advance_rank(1, 1)
+
+    # Rank 2's claim `[1, 2)` falls in the gap and stays in its own part.
+    self.reject(history, state_a, rank=2, start=1, end=2)
+    self.assertCountEqual(history.lagging_ranks(2), [0])
+    self.assertCountEqual(history.lagging_ranks(0), [0, 2])
+
+    state_a.advance_rank(0, 2)
+    self.assertTrue(history.is_settled(2))
+    self.assertCountEqual(history.lagging_ranks(0), [0, 2])
+
+  # pylint: disable=protected-access
+  def test_overlapping_and_adjacent_claims_merge_into_one_interval(
+      self,
+  ) -> None:
+    history = _RejectionHistory()
+    state_a = _ProcessGroupState(ProcessGroupId([0, 1, 2]))
+    state_b = _ProcessGroupState(ProcessGroupId([0, 1]))
+
+    # Merge `[0, 1)` and `[2, 3)` into the same part via `state_b`.
+    history.record_rejection(
+        self.request(
+            0, {state_a: _Claim(0, 1, "a"), state_b: _Claim(0, 1, "a")}
+        )
+    )
+    state_a.advance_rank(0, 1)
+    state_b.advance_rank(0, 1)
+    history.record_rejection(
+        self.request(
+            1, {state_a: _Claim(2, 3, "b"), state_b: _Claim(0, 1, "b")}
+        )
+    )
+    state_a.advance_rank(1, 3)
+    state_b.advance_rank(1, 1)
+    part = history._maybe_stale_last_rejected_part_per_rank[0]
+    self.assertCountEqual(
+        part._process_group_claim_intervals[state_a], [(0, 1), (2, 3)]
+    )
+
+    # A duplicate `[0, 1)` does not add a second entry, and `[0, 2)` overlaps
+    # `[0, 1)` and touches `[2, 3)`, collapsing both into `[(0, 3)]`.
+    self.reject(history, state_a, rank=2, start=0, end=1)
+    self.reject(history, state_a, rank=2, start=0, end=2)
+    part = history._maybe_stale_last_rejected_part_per_rank[0]
+    self.assertEqual(part._process_group_claim_intervals[state_a], [(0, 3)])
+
+  def test_forgetting_clears_rank_entries_only_when_all_parts_close(
+      self,
+  ) -> None:
+    history = _RejectionHistory()
+    first = _ProcessGroupState(ProcessGroupId([0, 1]))
+    second = _ProcessGroupState(ProcessGroupId([0, 2]))
+    self.reject(history, first, rank=0, start=0, end=1)
+    self.reject(history, second, rank=0, start=0, end=1)
+
+    # Closing `first` lets `forget` drop it while `second` stays open; rank 0's
+    # lagging ranks shrink to `[2]` and the stale link to `first` is pruned.
+    first.advance_rank(1, 1)
+    history.forget_rejected_parts_without_lagging_ranks()
+    self.assertLen(history._rejected_parts, 1)
+    self.assertCountEqual(history.lagging_ranks(0), [2])
+    self.assertNotIn(
+        history._maybe_stale_last_rejected_part_per_rank[0],
+        history._maybe_stale_previous_parts,
+    )
+    self.assertIn(0, history.maybe_unsettled_ranks())
+
+    # Closing `second` empties `_rejected_parts` and clears rank entries.
+    second.advance_rank(2, 1)
+    history.forget_rejected_parts_without_lagging_ranks()
+    self.assertTrue(history.all_ranks_are_settled())
+    self.assertEmpty(history.maybe_unsettled_ranks())
+    self.assertEmpty(history._absorbed_into)
+    self.assertEmpty(history._maybe_stale_previous_parts)
+
+  # pylint: enable=protected-access
+
+  def test_previous_part_is_followed_through_two_absorptions(self) -> None:
+    history = _RejectionHistory()
+    g01 = _ProcessGroupState(ProcessGroupId([0, 1]))
+    g04 = _ProcessGroupState(ProcessGroupId([0, 4]))
+    g125 = _ProcessGroupState(ProcessGroupId([1, 2, 5]))
+    g56 = _ProcessGroupState(ProcessGroupId([5, 6]))
+    g23 = _ProcessGroupState(ProcessGroupId([2, 3]))
+    aux_g23 = [
+        _ProcessGroupState(ProcessGroupId([3, peer])) for peer in (7, 8, 9)
+    ]
+
+    # Give the `g125` part 2 groups and the `g23` part 4 groups so absorptions
+    # deterministically form a 2-hop chain: `g01` -> `g125` (3) -> `g23`.
+    self.reject(history, g01, rank=0, start=0, end=1)
+    # Rank 0 gets a second rejected part whose previous part is the `g01` part.
+    self.reject(history, g04, rank=0, start=0, end=1)
+
+    claim = _Claim(0, 1, "m")
+    history.record_rejection(self.request(5, {g125: claim, g56: claim}))
+    g125.advance_rank(5, 1)
+    g56.advance_rank(5, 1)
+    g56.advance_rank(6, 1)
+
+    g23_claims = {g23: _Claim(0, 2, "m"), **{group: claim for group in aux_g23}}
+    history.record_rejection(self.request(3, g23_claims))
+    g23.advance_rank(3, 2)
+    for peer, group in zip((7, 8, 9), aux_g23):
+      group.advance_rank(3, 1)
+      group.advance_rank(peer, 1)
+
+    # Absorb the `g01` part into the `g125` part, then into the `g23` part.
+    history.record_rejection(self.request(1, {g01: claim, g125: claim}))
+    g01.advance_rank(1, 1)
+    g125.advance_rank(1, 1)
+    history.record_rejection(self.request(2, {g125: claim, g23: claim}))
+    g125.advance_rank(2, 1)
+    g23.advance_rank(2, 1)
+
+    # Closing `g04` first leaves rank 0 unsettled because its previous part was
+    # absorbed into the still-open `g23` part (rank 2 lacks collective 1).
+    g04.advance_rank(4, 1)
+    history.forget_rejected_parts_without_lagging_ranks()
+    self.assertCountEqual(history.lagging_ranks(0), [2])
+    self.assertCountEqual(history.lagging_ranks(1), [2])
+
+    g23.advance_rank(2, 2)
+    history.forget_rejected_parts_without_lagging_ranks()
+    self.assertTrue(history.all_ranks_are_settled())
+    for rank in range(10):
+      self.assertTrue(history.is_settled(rank))
+
+  def test_rank_pointing_to_absorbed_and_forgotten_part_is_settled(
+      self,
+  ) -> None:
+    history = _RejectionHistory()
+    g01 = _ProcessGroupState(ProcessGroupId([0, 1]))
+    g12 = _ProcessGroupState(ProcessGroupId([1, 2]))
+    g23 = _ProcessGroupState(ProcessGroupId([2, 3]))
+    unrelated = _ProcessGroupState(ProcessGroupId([4, 5]))
+
+    self.reject(history, g01, rank=0, start=0, end=1)
+    claim = _Claim(0, 1, "m")
+    history.record_rejection(self.request(2, {g12: claim, g23: claim}))
+    g12.advance_rank(2, 1)
+    g23.advance_rank(2, 1)
+    g23.advance_rank(3, 1)
+    # Absorb rank 0's 1-group part into rank 2's 2-group part.
+    history.record_rejection(self.request(1, {g01: claim, g12: claim}))
+    g01.advance_rank(1, 1)
+    g12.advance_rank(1, 1)
+    # Keep an unrelated part open so `forget` does not clear rank entries.
+    self.reject(history, unrelated, rank=4, start=0, end=1)
+
+    history.forget_rejected_parts_without_lagging_ranks()
+
+    self.assertTrue(history.is_settled(0))
+    self.assertEmpty(history.lagging_ranks(0))
+    self.assertCountEqual(history.lagging_ranks(4), [5])
+
+  def test_absorbing_two_parts_preserves_absorbed_previous_parts(self) -> None:
+    history = _RejectionHistory()
+    prereq = _ProcessGroupState(ProcessGroupId([0, 3]))
+    g01 = _ProcessGroupState(ProcessGroupId([0, 1]))
+    g12 = _ProcessGroupState(ProcessGroupId([1, 2]))
+    g24 = _ProcessGroupState(ProcessGroupId([2, 4]))
+
+    # Rank 0's `g01` part (1 group) has `prereq` (rank 3 lagging) as a previous
+    # part.
+    self.reject(history, prereq, rank=0, start=0, end=1)
+    self.reject(history, g01, rank=0, start=0, end=1)
+    # Rank 2's part has 2 groups (`g12`, `g24`), so it absorbs `g01`'s part.
+    claim_r2 = _Claim(0, 1, "m2")
+    history.record_rejection(self.request(2, {g12: claim_r2, g24: claim_r2}))
+    g12.advance_rank(2, 1)
+    g24.advance_rank(2, 1)
+    g24.advance_rank(4, 1)
+
+    # Rank 1 overlaps both parts: the 2-group part absorbs `g01`'s part and
+    # must inherit `prereq` as a previous part so rank 2 sees rank 3 lagging.
+    claim_r1 = _Claim(0, 1, "m1")
+    history.record_rejection(self.request(1, {g01: claim_r1, g12: claim_r1}))
+    g01.advance_rank(1, 1)
+    g12.advance_rank(1, 1)
+
+    self.assertCountEqual(history.lagging_ranks(2), [3])
+    self.assertCountEqual(history.lagging_ranks(1), [3])
+    self.assertCountEqual(history.lagging_ranks(0), [3])
+
+    prereq.advance_rank(3, 1)
+    history.forget_rejected_parts_without_lagging_ranks()
+    self.assertTrue(history.all_ranks_are_settled())
 
 
 class NodesOnCyclesTest(seed_test_utils.RepeatableTest):
