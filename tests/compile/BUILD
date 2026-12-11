@@ -457,7 +457,7 @@ torch_tpu_py_test(
     tags = [
         "cpu:1",  # Ensure reproducible performance on Forge.
         "nofastbuild",  # Measures performance.
-        "requires-tpu-v6e",
+        "requires-tpu-v5lite",
     ],
     deps = [
         ":stablehlo_compile_testing",
@@ -716,7 +716,7 @@ torch_tpu_py_test(
         "nofastbuild",  # Measures performance.
         "requires-accel-hbm",
         "requires-net:external",
-        "requires-tpu-v7x",
+        "requires-tpu-v5lite",
     ],
     deps = [
         "//shims/absl_py/flags",

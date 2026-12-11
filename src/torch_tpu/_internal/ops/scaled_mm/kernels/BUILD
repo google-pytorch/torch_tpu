@@ -93,7 +93,9 @@ torch_tpu_py_test(
     main = "blockwise_scaled_mm_kernel_test.py",
     run_on_accelerators = [
         "requires-tpu-v5lite",
+        # Postsubmit TPU v6e hardware coverage alongside TPU v5e.
         "requires-tpu-v6e",
+        # Exercises native FP8 MXU (E8M8 accumulation) and 64 MiB VMEM on TPU v7x.
         "requires-tpu-v7x",
     ],
     deps = [
@@ -148,7 +150,9 @@ torch_tpu_py_test(
     main = "blockwise128_scaled_mm_kernel_test.py",
     run_on_accelerators = [
         "requires-tpu-v5lite",
+        # Postsubmit TPU v6e hardware coverage alongside TPU v5e.
         "requires-tpu-v6e",
+        # Exercises native FP8 MXU (E8M8 accumulation) and 64 MiB VMEM on TPU v7x.
         "requires-tpu-v7x",
     ],
     tags = [

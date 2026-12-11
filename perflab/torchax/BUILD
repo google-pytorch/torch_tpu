@@ -152,8 +152,11 @@ torch_tpu_py_test(
         "nofastbuild",
         "nosan",  # *san tests provide no benefit for benchmarks.
         "requires-accel-hbm",
-        "requires-net:external",
+        # Manual full-scope TorchAX benchmarks on TPU v7x
+        # (BENCHMARK_PLATFORM=v7_1x1x1, 96 GiB HBM/TC); TPU v5e smoke is in
+        # :torchax_benchmark_test.
         "requires-tpu-v7x",
+        "requires-net:external",
     ],
     deps = [
         ":torchax_device_ops",

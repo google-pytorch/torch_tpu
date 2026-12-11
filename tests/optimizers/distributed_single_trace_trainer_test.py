@@ -12,14 +12,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Tests SingleTraceTrainer on SimpleFSDP (DTensor) models with 2 ranks.
+"""Tests SingleTraceTrainer on SimpleFSDP (DTensor) models.
 
-With `--device=cpu` (the default) the ranks use gloo and the traced step runs
-uncompiled (`compile_fn` returns the FX graph). With `--device=tpu` they use
-`tpu_dist` and StaticCompiler, with every forward wrapped in
-`spmd_safe`. Either way the trained losses and parameter shards are compared
-against eager SimpleFSDP plus the same functional optimizer applied to the
-local gradient shards.
+With `--device=cpu` (the default) 2 ranks use gloo and the traced step runs
+uncompiled (`compile_fn` returns the FX graph). With `--device=tpu` all
+available TPU ranks use `tpu_dist` and StaticCompiler, with every forward
+wrapped in `spmd_safe`. Either way the trained losses and parameter shards are
+compared against eager SimpleFSDP plus the same functional optimizer applied to
+the local gradient shards.
 """
 
 from collections.abc import Mapping, Sequence
@@ -48,6 +48,7 @@ _DEVICE = flags.DEFINE_enum(
     "device", "cpu", ["cpu", "tpu"], "Device the ranks train on."
 )
 
+# World size for CPU gloo; TPU tests use all devices on the host.
 _WORLD_SIZE = 2
 _BATCH = 4
 _IN_DIM = 16
@@ -60,7 +61,7 @@ _TOLERANCES = {"cpu": {}, "tpu": {"atol": 2e-3, "rtol": 2e-3}}
 class _Mlp(nn.Module):
   """Two linear layers and a buffer, with the first block checkpointed.
 
-  Under fully sharded SimpleFSDP with 2 ranks, `fc1` (dim 0 = 32) is sharded
+  Under fully sharded SimpleFSDP, `fc1` (dim 0 = 32) is sharded
   and `fc2` (dim 0 = 1 < world size) is replicated. Activation checkpointing
   recomputes `fc1` (and its all-gather) in backward, as in the torchtitan
   benchmarks. `unused` never contributes to the loss.
@@ -114,7 +115,7 @@ class _BufferOnly(nn.Module):
 
 def _mesh(device: str) -> torch.distributed.device_mesh.DeviceMesh:
   return torch.distributed.device_mesh.init_device_mesh(
-      device, (_WORLD_SIZE,), mesh_dim_names=("fsdp",)
+      device, (torch.distributed.get_world_size(),), mesh_dim_names=("fsdp",)
   )
 
 
