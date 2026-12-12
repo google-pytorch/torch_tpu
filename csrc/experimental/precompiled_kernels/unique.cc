@@ -17,25 +17,24 @@
 #include "csrc/experimental/precompiled_kernels/unique.h"
 
 #include <cstdint>
-#include <iterator>
 #include <limits>
 #include <memory>
 #include <optional>
 #include <utility>
 #include <vector>
 
-#include "absl/algorithm/container.h"
 #include "absl/functional/function_ref.h"
+#include "absl/log/absl_check.h"
 #include "absl/status/statusor.h"
-#include "absl/types/span.h"
+#include "csrc/common/cache_key.h"
 #include "csrc/common/compilation.h"
 #include "csrc/common/compilation_spec.h"
 #include "csrc/common/dtype.h"
 #include "csrc/common/error_utils.h"
-#include "csrc/common/libtpu_version.h"
+#include "csrc/common/fingerprint_utils.h"
+#include "csrc/common/layout_utils.h"
 #include "csrc/common/shape.h"
 #include "csrc/common/unbounded_dynamic_kernel_registry.h"
-#include "csrc/common/version.h"
 #include "csrc/experimental/precompiled_kernels/kernel_utils.h"
 #include "csrc/experimental/precompiled_kernels/stream_compaction.h"
 #include "csrc/internal/mosaic/kiln/kiln.h"
@@ -71,10 +70,6 @@ enum class UniqueOutput {
   kValues,  // `kUniqueValuesFromSorted`: the run's value, of the input dtype.
   kCounts,  // `kUniqueCountsFromSorted`: the run's length, as S64[U].
 };
-
-// Keeps `base + n_pad` and the tile-padded physical element count
-// `ceil(N / 1024) * 1024` within int32 arithmetic.
-constexpr int64_t kMaxSupportedN = std::numeric_limits<int32_t>::max() - 1024;
 
 // The bit layout of a float type, which `RunStarts::FloatDiffers` compares.
 struct FloatBits {
@@ -365,11 +360,13 @@ absl::StatusOr<xla::Shape> CountsPhysicalShape(const Shape& logical,
   return shape;
 }
 
+// Builds and compiles the `output_type` kernel for inputs of the dtype of
+// `input` with tile `input_tile_minor`.
 absl::StatusOr<std::unique_ptr<xla::PjRtLoadedExecutable>>
-BuildUniqueExecutable(const mlir::ElementType dtype,
-                      const UniqueOutput output_type,
+BuildUniqueExecutable(const Shape& input, const UniqueOutput output_type,
                       const int64_t input_tile_minor, xla::PjRtClient& client,
                       UniqueCompileOptions compile_options) {
+  const mlir::ElementType dtype = input.dtype();
   TT_ASSIGN_OR_RETURN(kiln::Kernel kernel,
                       BuildUniqueKernel(dtype, output_type));
   return CompileMosaicKernel(
@@ -380,133 +377,174 @@ BuildUniqueExecutable(const mlir::ElementType dtype,
       MakeKernelInputTypeTransform(ConvertTo<xla::PrimitiveType>(dtype)));
 }
 
-template <mlir::ElementType kDtype, UniqueOutput kOutputType,
-          int64_t kInputTileMinor>
-absl::StatusOr<std::unique_ptr<xla::PjRtLoadedExecutable>>
-BuildUniqueExecutableFn(xla::PjRtClient& client,
-                        UniqueCompileOptions compile_options) {
-  return BuildUniqueExecutable(kDtype, kOutputType, kInputTileMinor, client,
-                               std::move(compile_options));
-}
-
-// Whether the kernel for `input_type` inputs with tile `input_tile_minor`
-// serves these shapes.
-bool IsCompatible(const xla::PrimitiveType input_type,
-                  const int64_t input_tile_minor,
-                  const absl::Span<const Shape> input_shapes,
-                  const absl::Span<const Shape> output_shapes) {
-  // The extentless key already fixes one rank-1 input of the kernel's dtype and
-  // one rank-1 output of the graph's dtype.
-  // `Unique2` returns early for empty inputs, so N >= 1 and hence U >= 1.
-  const int64_t n = input_shapes[0].dimensions()[0];
-  const int64_t u = output_shapes[0].dimensions()[0];
-  if (KernelInputType(input_type) != input_type) {
-    // Unbounded dynamic HLO bitcasts require XLA:TPU support added in libtpu
-    // 0.0.54.dev20261125.
-    constexpr Version kMinLibtpuForUnboundedDynamicBitcast(
-        0, 0, 54, Version::Dev(20261125));
-    if (GetLibtpuVersion() < kMinLibtpuForUnboundedDynamicBitcast) {
-      return false;
-    }
-  }
-  const xla::PrimitiveType output_type =
-      output_shapes[0].dtype() == mlir::ElementType::I64 ? xla::S64
-                                                         : input_type;
-  return n <= kMaxSupportedN &&
-         HasDeviceLayouts(input_shapes,
-                          {Default1DLayout(input_type, input_tile_minor)}) &&
-         HasDeviceLayouts(output_shapes,
-                          {Default1DLayout(output_type, Default1DTileMinor(
-                                                            output_type, u))});
-}
-
 UnboundedDynamicExecutionMetadata MakeUniqueMetadata(
-    const mlir::ElementType dtype, const UniqueOutput output_type,
+    const Shape& input, const UniqueOutput output_type,
     const int64_t input_tile_minor,
     const UnboundedDynamicExecutionMetadata::CompatibilityFunc is_compatible) {
-  // One logical input, the sorted input of `dtype`. The output is a donated
-  // output: `Execute` allocates it directly in the S32[R,128] view the kernel
-  // was compiled against.
+  // One logical input, the sorted input. The output is a donated output:
+  // `Execute` allocates it directly in the S32[R,128] view the kernel was
+  // compiled against.
   return MakeUnaryDonatedOutputMetadata(
-      UniqueParameters(dtype, input_tile_minor),
+      UniqueParameters(input.dtype(), input_tile_minor),
       output_type == UniqueOutput::kCounts ? CountsPhysicalShape
                                            : Vector32RowViewShape,
       BitcastToLogical1D, is_compatible);
 }
 
-template <mlir::ElementType kDtype, UniqueOutput kOutputType,
-          int64_t kInputTileMinor>
-LegacyUnboundedDynamicKernelRegistration GetUniqueKernel(
-    const UniqueKernelId id) {
-  const bool counts = kOutputType == UniqueOutput::kCounts;
-  return {
-      .kernel = LegacyUnboundedDynamicKernel{
-          .build =
-              BuildUniqueExecutableFn<kDtype, kOutputType, kInputTileMinor>,
-          .metadata = MakeUniqueMetadata(
-              kDtype, kOutputType, kInputTileMinor,
-              [](absl::Span<const Shape> input_shapes,
-                 absl::Span<const Shape> output_shapes) {
-                return IsCompatible(ConvertTo<xla::PrimitiveType>(kDtype),
-                                    kInputTileMinor, input_shapes,
-                                    output_shapes);
-              }),
-          .key = MakeUnboundedDynamicKernelCacheKey(
-              UnaryOpExtentlessKey(counts ? OpName::kUniqueCountsFromSorted
-                                          : OpName::kUniqueValuesFromSorted,
-                                   /*in_rank=*/1, kDtype, /*out_rank=*/1,
-                                   counts ? mlir::ElementType::I64 : kDtype),
-              static_cast<int>(id)),
-          .enabled_by_default = true,
+// Returns the op name of the graphs that the `output_type` kernels serve.
+OpName UniqueOpName(const UniqueOutput output_type) {
+  return output_type == UniqueOutput::kCounts ? OpName::kUniqueCountsFromSorted
+                                              : OpName::kUniqueValuesFromSorted;
+}
+
+// Returns the output dtype of the `output_type` kernels for `dtype` inputs.
+mlir::ElementType UniqueOutputDtype(const UniqueOutput output_type,
+                                    const mlir::ElementType dtype) {
+  return output_type == UniqueOutput::kCounts ? mlir::ElementType::I64 : dtype;
+}
+
+// Whether there are kernels for `dtype` inputs.
+bool IsDtypeSupported(const mlir::ElementType dtype) {
+  switch (dtype) {
+    case mlir::ElementType::I32:
+    case mlir::ElementType::F32:
+    case mlir::ElementType::BF16:
+    case mlir::ElementType::F16:
+    case mlir::ElementType::I16:
+    case mlir::ElementType::I8:
+    case mlir::ElementType::UI8:
+    case mlir::ElementType::PRED:
+      return true;
+    default:
+      return false;
+  }
+}
+
+// The minor input tile dimension and ID of a kernel.
+struct UniqueInputTile {
+  int64_t input_tile_minor;
+  UniqueKernelId id;
+};
+
+// Returns the input tile and ID of the kernel for `input`, or std::nullopt if
+// no kernel accepts its layout. There is one kernel per default input tile,
+// T(1024) to T(128 * packing).
+std::optional<UniqueInputTile> GetInputTile(const Shape& input) {
+  const absl::StatusOr<std::vector<xla::Layout>> layouts =
+      ResolveXlaLayouts({input});
+  if (!layouts.ok()) {
+    return std::nullopt;
+  }
+  const xla::PrimitiveType type = ConvertTo<xla::PrimitiveType>(input.dtype());
+  const int64_t packing = ElementsPerWord(type);
+  for (const auto& [input_tile_minor, id] :
+       {UniqueInputTile{1024, UniqueKernelId::kInputMinorTile1024},
+        UniqueInputTile{512, UniqueKernelId::kInputMinorTile512},
+        UniqueInputTile{256, UniqueKernelId::kInputMinorTile256},
+        UniqueInputTile{128, UniqueKernelId::kInputMinorTile128}}) {
+    if (input_tile_minor >= kLanes * packing &&
+        (*layouts)[0] == Default1DLayout(type, input_tile_minor)) {
+      return UniqueInputTile{input_tile_minor, id};
+    }
+  }
+  return std::nullopt;
+}
+
+// Whether the input and output of `request` have the layouts of the buffer
+// contract of a kernel.
+bool IsLayoutSupported(const UnboundedDynamicKernelRequest& request) {
+  if (!GetInputTile(request.input_shapes[0]).has_value()) {
+    return false;
+  }
+  const Shape& output = request.output_shapes[0];
+  const xla::PrimitiveType output_type =
+      ConvertTo<xla::PrimitiveType>(output.dtype());
+  const int64_t u = output.dimensions()[0];
+  const xla::Layout output_layout =
+      Default1DLayout(output_type, Default1DTileMinor(output_type, u));
+  return HasDeviceLayouts(request.output_shapes, {output_layout});
+}
+
+// Whether the `kOutputType` kernels serve `request`: a graph with no op params,
+// one rank-1 input of a supported dtype, and one rank-1 output of the input's
+// dtype for values or S64 for counts, whose sizes fit in int32 arithmetic and
+// whose layouts match the buffer contract.
+template <UniqueOutput kOutputType>
+bool IsCompatible(const UnboundedDynamicKernelRequest& request) {
+  if (!IsUnaryRequestWithoutOpParams(request)) {
+    return false;
+  }
+  const Shape& input = request.input_shapes[0];
+  const Shape& output = request.output_shapes[0];
+  if (!IsDtypeSupported(input.dtype()) || input.dimensions().size() != 1 ||
+      output.dtype() != UniqueOutputDtype(kOutputType, input.dtype()) ||
+      output.dimensions().size() != 1) {
+    return false;
+  }
+  // Other input types need an HLO bitcast to `KernelInputType(input_type)`.
+  const xla::PrimitiveType input_type =
+      ConvertTo<xla::PrimitiveType>(input.dtype());
+  if (KernelInputType(input_type) != input_type &&
+      !IsUnboundedDynamicBitcastSupported()) {
+    return false;
+  }
+  // Keeps `base + n_pad` and the tile-padded physical element count
+  // `ceil(N / 1024) * 1024` within int32 arithmetic. `Unique2` returns early
+  // for empty inputs, so N >= 1 and hence U >= 1.
+  constexpr int64_t kMaxSupportedN = std::numeric_limits<int32_t>::max() - 1024;
+  return input.dimensions()[0] <= kMaxSupportedN && IsLayoutSupported(request);
+}
+
+// Returns the `kOutputType` kernel that serves `request`.
+template <UniqueOutput kOutputType>
+std::optional<UnboundedDynamicKernel> BuildUniqueUnboundedDynamicKernel(
+    const UnboundedDynamicKernelRequest& request) {
+  // `is_compatible` already checked `request`, so only find the kernel.
+  const Shape& input = request.input_shapes[0];
+  const std::optional<UniqueInputTile> kernel = GetInputTile(input);
+  ABSL_CHECK(  // CRASH_OK=IsCompatible checks the layout
+      kernel.has_value())
+      << "No unique kernel serves an input that IsCompatible accepted. This "
+         "is a TorchTPU bug.";
+  const mlir::ElementType dtype = input.dtype();
+  const int64_t input_tile_minor = kernel->input_tile_minor;
+  return UnboundedDynamicKernel{
+      .key = MakeUnboundedDynamicKernelCacheKey(
+          ExtentlessKey(FingerprintCat(UniqueOpName(kOutputType), dtype,
+                                       UniqueOutputDtype(kOutputType, dtype))),
+          static_cast<int>(kernel->id)),
+      // The callbacks copy `input`, because the cache may call them after this
+      // returns.
+      .build = [input, input_tile_minor](xla::PjRtClient& client,
+                                         UniqueCompileOptions compile_options) {
+        return BuildUniqueExecutable(input, kOutputType, input_tile_minor,
+                                     client, std::move(compile_options));
       },
+      .make_metadata = [input, input_tile_minor]() {
+        return MakeUniqueMetadata(input, kOutputType, input_tile_minor,
+                                  /*is_compatible=*/nullptr);
+      },
+      .enabled_by_default = true,
   };
 }
 
-// Returns one kernel per default input tile of `kDtype`: T(1024) to
-// T(128 * packing).
-template <mlir::ElementType kDtype, UniqueOutput kOutputType>
-std::vector<LegacyUnboundedDynamicKernelRegistration> GetUniqueKernels() {
-  const int64_t packing =
-      ElementsPerWord(ConvertTo<xla::PrimitiveType>(kDtype));
-  std::vector<LegacyUnboundedDynamicKernelRegistration> kernels = {
-      GetUniqueKernel<kDtype, kOutputType, 1024>(
-          UniqueKernelId::kInputMinorTile1024),
-      GetUniqueKernel<kDtype, kOutputType, 512>(
-          UniqueKernelId::kInputMinorTile512)};
-  if (packing <= 2) {
-    kernels.push_back(GetUniqueKernel<kDtype, kOutputType, 256>(
-        UniqueKernelId::kInputMinorTile256));
-  }
-  if (packing == 1) {
-    kernels.push_back(GetUniqueKernel<kDtype, kOutputType, 128>(
-        UniqueKernelId::kInputMinorTile128));
-  }
-  return kernels;
-}
-
-template <mlir::ElementType kDtype>
-void AppendUniqueKernels(
-    std::vector<LegacyUnboundedDynamicKernelRegistration>& kernels) {
-  absl::c_move(GetUniqueKernels<kDtype, UniqueOutput::kValues>(),
-               std::back_inserter(kernels));
-  absl::c_move(GetUniqueKernels<kDtype, UniqueOutput::kCounts>(),
-               std::back_inserter(kernels));
+// Returns the registration of the `kOutputType` kernels.
+template <UniqueOutput kOutputType>
+KernelBuilderRegistration GetUniqueRegistration() {
+  return {
+      .op_name = UniqueOpName(kOutputType),
+      .is_compatible = IsCompatible<kOutputType>,
+      .builder = BuildUniqueUnboundedDynamicKernel<kOutputType>,
+  };
 }
 
 }  // namespace
 
-std::vector<LegacyUnboundedDynamicKernelRegistration>
-GetUniqueUnboundedDynamicKernels() {
-  std::vector<LegacyUnboundedDynamicKernelRegistration> kernels;
-  AppendUniqueKernels<mlir::ElementType::I32>(kernels);
-  AppendUniqueKernels<mlir::ElementType::F32>(kernels);
-  AppendUniqueKernels<mlir::ElementType::BF16>(kernels);
-  AppendUniqueKernels<mlir::ElementType::F16>(kernels);
-  AppendUniqueKernels<mlir::ElementType::I16>(kernels);
-  AppendUniqueKernels<mlir::ElementType::I8>(kernels);
-  AppendUniqueKernels<mlir::ElementType::UI8>(kernels);
-  AppendUniqueKernels<mlir::ElementType::PRED>(kernels);
-  return kernels;
+std::vector<KernelBuilderRegistration> GetUniqueUnboundedDynamicKernels() {
+  std::vector<KernelBuilderRegistration> registrations;
+  registrations.push_back(GetUniqueRegistration<UniqueOutput::kValues>());
+  registrations.push_back(GetUniqueRegistration<UniqueOutput::kCounts>());
+  return registrations;
 }
 
 }  // namespace torch_tpu
