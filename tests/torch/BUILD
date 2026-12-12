@@ -894,8 +894,7 @@ torch_tpu_torch_test(
 
 torch_tpu_torch_test(
     name = "modules_test",
-    notap = "b/563402379",
-    shard_count = 2,
+    shard_count = 48,
     torch_test_module = "test_modules",
 )
 
