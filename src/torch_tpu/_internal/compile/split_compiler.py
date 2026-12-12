@@ -33,8 +33,10 @@ from typing import Any, ClassVar
 from absl import logging
 import torch
 from torch._dynamo.utils import detect_fake_mode
+from torch._functorch import config as functorch_config
 from torch._inductor.utils import InputType
 from torch._logging import LazyString
+from torch._subclasses.fake_tensor import FakeTensor
 from torch._subclasses.fake_tensor import FakeTensorMode
 from torch._subclasses.fake_tensor import unset_fake_temporarily
 import torch.distributed as dist
@@ -43,6 +45,7 @@ from torch.export.unflatten import _AttrKind
 from torch.fx import _graph_pickler
 from torch.fx.experimental import symbolic_shapes
 from torch.fx.passes import graph_transform_observer
+from torch.fx.passes import shape_prop
 from torch.fx.passes.split_module import split_module
 from torch.utils import _pytree as pytree
 from torch_tpu._internal import env
@@ -54,6 +57,7 @@ from torch_tpu._internal.compile.fx_passes import force_collectives_output
 from torch_tpu._internal.compile.fx_passes import mark_embedded_constants
 from torch_tpu._internal.compile.fx_passes import propagate_symints
 from torch_tpu._internal.compile.fx_passes import reorder_symints
+from torch_tpu._internal.compile.fx_passes import rewrite_views_to_reshape
 from torch_tpu._internal.compile.fx_passes import sink_get_attr_constants
 from torch_tpu._internal.distributed import collective_ops
 from torch_tpu._internal.distributed import handshake
@@ -559,6 +563,527 @@ def _allow_non_fake_inputs(
     fake_mode.allow_non_fake_inputs = previous
 
 
+def _is_statically_contiguous(tensor: torch.Tensor) -> bool:
+  """Returns True if `tensor` is statically known row-major contiguous.
+
+  Intentionally omits `storage_offset == 0` to match
+  `shape_prop.TensorMetadata.memory_format` (`torch.contiguous_format` checks
+  strides only, independent of `storage_offset`).
+  """
+  shape = tensor.shape
+  strides = tensor.stride()
+  if any(symbolic_shapes.statically_known_true(d == 0) for d in shape):
+    return True
+  expected_st = 1
+  expected_clamped_st = 1
+  for dim, st in zip(reversed(shape), reversed(strides), strict=True):
+    if symbolic_shapes.statically_known_true(dim == 1):
+      continue
+    if not (
+        symbolic_shapes.statically_known_true(st == expected_clamped_st)
+        or symbolic_shapes.statically_known_true(st == expected_st)
+    ):
+      return False
+    expected_st = expected_st * dim
+    clamped_dim = (
+        torch.sym_max(1, dim) if isinstance(dim, torch.SymInt) else max(1, dim)
+    )
+    expected_clamped_st = expected_clamped_st * clamped_dim
+  return True
+
+
+def _has_same_static_strides_and_offset(
+    first: torch.Tensor, second: torch.Tensor
+) -> bool:
+  """Returns True if `first` and `second` statically share offset and strides."""
+  return symbolic_shapes.statically_known_true(
+      first.storage_offset() == second.storage_offset()
+  ) and all(
+      symbolic_shapes.statically_known_true(s1 == s2)
+      for s1, s2 in zip(first.stride(), second.stride(), strict=True)
+  )
+
+
+def _update_placeholder_tensor_meta(
+    placeholder: torch.fx.Node, tensor: torch.Tensor
+) -> None:
+  """Updates a placeholder's `val` and optional `tensor_meta` to `tensor`."""
+  placeholder.meta["val"] = tensor
+  existing_meta = placeholder.meta.get("tensor_meta")
+  if isinstance(existing_meta, shape_prop.TensorMetadata):
+    placeholder.meta["tensor_meta"] = shape_prop.TensorMetadata(
+        shape=tensor.shape,
+        dtype=tensor.dtype,
+        requires_grad=tensor.requires_grad,
+        stride=tensor.stride(),
+        memory_format=(
+            torch.contiguous_format
+            if _is_statically_contiguous(tensor)
+            else None
+        ),
+        is_quantized=existing_meta.is_quantized,
+        qparams=existing_meta.qparams,
+    )
+
+
+@dataclasses.dataclass(frozen=True)
+class _MaterializedOutputLayout:
+  """Runtime stride/offset of a compiled TPU output needing metadata alignment.
+
+  When `stride` is `None`, the output has a dynamic shape and PJRT materializes
+  it as a fresh contiguous offset-0 buffer (`FxOutputReconstructor` skips
+  `ForceStrides`). When `stride` is a concrete tuple of ints, the output has a
+  static shape and `(stride, storage_offset)` records the concrete runtime
+  layout produced by the lowered bucket graph (`ForceStrides`) or propagated
+  from stride-changed inputs.
+
+  Attributes:
+    stride: Concrete runtime strides for static-shaped outputs, or `None` for
+      dynamic-shaped outputs materialized as contiguous offset-0 buffers.
+    storage_offset: Concrete element storage offset for static-shaped outputs.
+  """
+
+  stride: tuple[int, ...] | None = None
+  storage_offset: int = 0
+
+
+_UNANNOTATED_VIEW_OPS = frozenset({
+    torch.ops.aten._unsafe_view.default,  # pylint: disable=protected-access
+    torch.ops.aten.unsafe_chunk.default,
+    torch.ops.aten.unsafe_split.Tensor,
+    torch.ops.aten.unsafe_split_with_sizes.default,
+})
+_STRIDE_PRESERVING_OPS = frozenset({
+    torch.ops.aten.clone.default,
+    torch.ops.aten._to_copy.default,  # pylint: disable=protected-access
+})
+_METADATA_MUTATING_INPLACE_SCHEMAS = frozenset({
+    "aten::resize_",
+    "aten::resize_as_",
+    "aten::set_",
+})
+
+
+def _get_bucket_specs(compiled_submod: CompiledArtifact) -> Sequence[Any]:
+  """Returns dynamic bucket specs without resolving `AsyncCompiledArtifact`."""
+  if isinstance(compiled_submod, AsyncCompiledArtifact):
+    return ()
+  return getattr(compiled_submod, "_bucket_specs", ())
+
+
+def _make_strided_tensor(
+    shape: tuple[int, ...],
+    stride: tuple[int, ...],
+    storage_offset: int,
+    dtype: torch.dtype,
+    template: torch.Tensor | None = None,
+) -> torch.Tensor:
+  """Creates a tensor with exact concrete `(shape, stride, storage_offset)`.
+
+  Args:
+    shape: Concrete output dimensions.
+    stride: Concrete output strides.
+    storage_offset: Concrete element offset into the backing buffer.
+    dtype: Element dtype when allocating without `template`.
+    template: Optional tensor whose `new_empty` allocates the backing buffer on
+      the same device/dtype/FakeTensorMode. When `None`, allocates a CPU tensor
+      via `torch.empty(..., dtype=dtype, device="cpu")`.
+
+  Returns:
+    A tensor view with exact `(shape, stride, storage_offset)`.
+  """
+  if any(dim == 0 for dim in shape):
+    base_numel = storage_offset
+  else:
+    base_numel = (
+        storage_offset
+        + sum((dim - 1) * st for dim, st in zip(shape, stride, strict=True))
+        + 1
+    )
+  base_size = (max(base_numel, 0),)
+  if template is not None:
+    base = template.new_empty(base_size)
+  else:
+    base = torch.empty(base_size, dtype=dtype, device="cpu")
+  return base.as_strided(shape, stride, storage_offset)
+
+
+def _is_replayable_layout_op(target: Any) -> bool:
+  """Returns True if `target` can be replayed to derive output stride/offset."""
+  if target is operator.getitem or target in _STRIDE_PRESERVING_OPS:
+    return True
+  if not isinstance(
+      target, torch._ops.OpOverload  # pylint: disable=protected-access
+  ):
+    return False
+  return target in _UNANNOTATED_VIEW_OPS or any(
+      ret.alias_info is not None
+      for ret in target._schema.returns  # pylint: disable=protected-access
+  )
+
+
+def _is_metadata_mutating_inplace_op(target: Any) -> bool:
+  """Returns True if an in-place op may change arg 0's strides or offset."""
+  if not isinstance(
+      target, torch._ops.OpOverload  # pylint: disable=protected-access
+  ):
+    return False
+  tags = getattr(target, "tags", ())
+  if torch.Tag.inplace_view in tags:
+    return True
+  return (
+      target._schema.name  # pylint: disable=protected-access
+      in _METADATA_MUTATING_INPLACE_SCHEMAS
+  )
+
+
+def _tpu_op_targets(op_name: str) -> tuple[Any, ...]:
+  """Returns `(op_packet, op_packet.default)` for a custom TPU op if present."""
+  op = getattr(torch.ops.tpu, op_name, None)
+  return (op, op.default) if op is not None else ()
+
+
+def _eval_bucket_placeholder(
+    node: torch.fx.Node,
+    placeholder_to_idx: Mapping[torch.fx.Node, int],
+    bounded_inputs: Sequence[Any],
+) -> Any:
+  """Materializes a bucket placeholder mirroring `placeholder_like` + `clone`."""
+  idx = placeholder_to_idx.get(node)
+  if idx is None or idx >= len(bounded_inputs):
+    return None
+  inp = bounded_inputs[idx]
+  if isinstance(inp, torch.Tensor) and inp.layout == torch.strided:
+    if not symbolic_shapes.has_free_symbols(
+        (inp.shape, inp.stride(), inp.storage_offset())
+    ):
+      # Match `PyMakePlaceholderLike` (`storage_offset=0`) + `fx_to_mlir`'s
+      # `x.clone()` (`preserve_format`, densifying non-dense strides).
+      return _make_strided_tensor(
+          tuple(int(dim) for dim in inp.shape),
+          tuple(int(st) for st in inp.stride()),
+          0,
+          inp.dtype,
+      ).clone()
+    if (
+        not symbolic_shapes.has_free_symbols(inp.shape)
+        and _is_statically_contiguous(inp)
+        and symbolic_shapes.statically_known_true(inp.storage_offset() == 0)
+    ):
+      return torch.empty(
+          tuple(int(dim) for dim in inp.shape), dtype=inp.dtype, device="cpu"
+      )
+  elif isinstance(inp, (int, float, bool)):
+    return inp
+  return None
+
+
+def _eval_contiguous_tpu_shape_op(
+    node: torch.fx.Node,
+    shape_arg_idx: int,
+    kwarg_name: str,
+    fallback_dtype: torch.dtype,
+) -> torch.Tensor | None:
+  """Synthesizes a contiguous offset-0 FakeTensor for a shape-arg TPU op."""
+  raw_sizes = (
+      node.args[shape_arg_idx]
+      if len(node.args) > shape_arg_idx
+      else node.kwargs.get(kwarg_name)
+  )
+  if not isinstance(raw_sizes, (list, tuple)):
+    return None
+  concrete_sizes = tuple(
+      dim
+      for dim in raw_sizes
+      if isinstance(dim, int) and not isinstance(dim, bool)
+  )
+  if len(concrete_sizes) != len(raw_sizes):
+    return None
+  meta_val = node.meta.get("val")
+  inp_meta = (
+      node.args[0].meta.get("val")
+      if node.args and isinstance(node.args[0], torch.fx.Node)
+      else None
+  )
+  if isinstance(meta_val, torch.Tensor):
+    dtype = meta_val.dtype
+  elif isinstance(inp_meta, torch.Tensor):
+    dtype = inp_meta.dtype
+  else:
+    dtype = fallback_dtype
+  return torch.empty(concrete_sizes, dtype=dtype, device="cpu")
+
+
+def _infer_bucket_static_output_layout(
+    bucket_spec: Any,
+    flat_idx: int,
+    expected_num_outputs: int,
+    expected_shape: tuple[int, ...],
+    fallback_dtype: torch.dtype,
+) -> _MaterializedOutputLayout | None:
+  """Replays a single bucket graph output to recover its concrete layout."""
+  bucket_gm = bucket_spec.graph_module
+  output_node = next(
+      (n for n in reversed(bucket_gm.graph.nodes) if n.op == "output"), None
+  )
+  if output_node is None:
+    return None
+  out_leaves = pytree.tree_leaves(output_node.args[0])
+  if (
+      len(out_leaves) != expected_num_outputs
+      or flat_idx >= len(out_leaves)
+      or not isinstance(out_leaves[flat_idx], torch.fx.Node)
+  ):
+    return None
+
+  placeholders = bucket_gm.graph.find_nodes(op="placeholder", sort=True)
+  placeholder_to_idx = {ph: i for i, ph in enumerate(placeholders)}
+  bounded_inputs = bucket_spec.bounded_model_inputs
+  contiguous_shape_ops = (
+      (_tpu_op_targets("_dynamic_slice"), 2, "slice_sizes"),
+      (_tpu_op_targets("_pad_real_to_static"), 2, "static_shape"),
+      (_tpu_op_targets("_dynamic_reshape"), 2, "static_shape"),
+      (_tpu_op_targets("_dynamic_broadcast"), 3, "static_shape"),
+  )
+  set_logical_targets = _tpu_op_targets("_set_dimension_logical_size")
+
+  with unset_fake_temporarily(), FakeTensorMode():
+    memo: dict[torch.fx.Node, Any] = {}
+
+    def _eval(node: torch.fx.Node) -> Any:
+      if node in memo:
+        return memo[node]
+      result: Any = None
+      if node.op == "placeholder":
+        result = _eval_bucket_placeholder(
+            node, placeholder_to_idx, bounded_inputs
+        )
+      elif node.op == "call_function":
+        for targets, shape_arg_idx, kwarg_name in contiguous_shape_ops:
+          if node.target in targets:
+            result = _eval_contiguous_tpu_shape_op(
+                node, shape_arg_idx, kwarg_name, fallback_dtype
+            )
+            memo[node] = result
+            return result
+        if node.target in set_logical_targets:
+          # `SetDimensionLogicalSize` returns a fresh contiguous offset-0 buffer.
+          arg0 = (
+              _eval(node.args[0])
+              if node.args and isinstance(node.args[0], torch.fx.Node)
+              else None
+          )
+          if isinstance(arg0, torch.Tensor):
+            result = torch.empty(
+                tuple(int(dim) for dim in arg0.shape),
+                dtype=arg0.dtype,
+                device="cpu",
+            )
+          else:
+            meta_val = node.meta.get("val")
+            if isinstance(
+                meta_val, torch.Tensor
+            ) and not symbolic_shapes.has_free_symbols(meta_val.shape):
+              result = torch.empty(
+                  tuple(int(dim) for dim in meta_val.shape),
+                  dtype=meta_val.dtype,
+                  device="cpu",
+              )
+        elif _is_replayable_layout_op(node.target):
+          target_args = (
+              node.target._schema.arguments  # pylint: disable=protected-access
+              if isinstance(
+                  node.target,
+                  torch._ops.OpOverload,  # pylint: disable=protected-access
+              )
+              else ()
+          )
+          is_inplace_self = bool(
+              target_args
+              and target_args[0].alias_info is not None
+              and target_args[0].alias_info.is_write
+          )
+          has_other_write = any(
+              arg.alias_info is not None and arg.alias_info.is_write
+              for arg in target_args[1:]
+          )
+          if is_inplace_self and not has_other_write:
+            # Data-only in-place ops preserve arg 0's strides and offset;
+            # metadata-mutating in-place ops (e.g. `transpose_`) do not.
+            if (
+                not _is_metadata_mutating_inplace_op(node.target)
+                and node.args
+                and isinstance(node.args[0], torch.fx.Node)
+            ):
+              result = _eval(node.args[0])
+          elif not has_other_write:
+            missing = False
+
+            def _resolve(item: Any) -> Any:
+              nonlocal missing
+              if isinstance(item, torch.fx.Node):
+                val = _eval(item)
+                if val is None:
+                  missing = True
+                return val
+              return item
+
+            eval_args = pytree.tree_map(_resolve, node.args)
+            eval_kwargs = pytree.tree_map(_resolve, node.kwargs)
+            if (
+                node.target
+                is torch.ops.aten._to_copy.default  # pylint: disable=protected-access
+            ):
+              eval_kwargs = {
+                  key: value
+                  for key, value in eval_kwargs.items()
+                  if key not in ("device", "pin_memory")
+              }
+            if not missing and callable(node.target):
+              try:
+                result = node.target(*eval_args, **eval_kwargs)
+              except (RuntimeError, TypeError, ValueError, IndexError):
+                result = None
+        else:
+          # Only synthesize a contiguous tensor for non-view ops whose static
+          # metadata is already contiguous at offset 0 (preserving concrete
+          # non-contiguous layouts from factories like `aten.empty_strided`).
+          meta_val = node.meta.get("val")
+          if (
+              isinstance(meta_val, torch.Tensor)
+              and meta_val.layout == torch.strided
+              and not symbolic_shapes.has_free_symbols(meta_val.shape)
+              and _is_statically_contiguous(meta_val)
+              and symbolic_shapes.statically_known_true(
+                  meta_val.storage_offset() == 0
+              )
+          ):
+            result = torch.empty(
+                tuple(int(dim) for dim in meta_val.shape),
+                dtype=meta_val.dtype,
+                device="cpu",
+            )
+      memo[node] = result
+      return result
+
+    eval_out = _eval(out_leaves[flat_idx])
+    if (
+        isinstance(eval_out, torch.Tensor)
+        and eval_out.layout == torch.strided
+        and not symbolic_shapes.has_free_symbols(
+            (eval_out.shape, eval_out.stride(), eval_out.storage_offset())
+        )
+        and tuple(int(dim) for dim in eval_out.shape) == expected_shape
+    ):
+      return _MaterializedOutputLayout(
+          stride=tuple(int(st) for st in eval_out.stride()),
+          storage_offset=int(eval_out.storage_offset()),
+      )
+  return None
+
+
+def _infer_lowered_static_output_layout(
+    compiled_submod: CompiledArtifact,
+    flat_idx: int,
+    expected_num_outputs: int,
+    template: FakeTensor,
+) -> _MaterializedOutputLayout | None:
+  """Infers the lowered concrete `(stride, storage_offset)` for a static output.
+
+  When a dynamic TPU submodule returns a static-shaped view/slice of a dynamic
+  tensor (e.g. `act[-2:, 1:4]`, `act[-2:].split(2, dim=1)[1]`, `act[-2:].T`,
+  `act[1:3]`, or `aten.select(y, 1, 0)`), dynamic lowering replaces dynamic
+  slice/reshape ops with fresh contiguous offset-0 buffers while keeping any
+  trailing static view ops untouched, and `FxOutputReconstructor` enforces that
+  lowered static layout via `ForceStrides`. Replaying every bucket graph in an
+  isolated `FakeTensorMode` recovers the exact concrete `(stride,
+  storage_offset)` when all buckets agree.
+
+  Args:
+    compiled_submod: Compiled TPU submodule artifact.
+    flat_idx: Flat output index into the submodule's return pytree.
+    expected_num_outputs: Total number of flat outputs returned by the
+      submodule.
+    template: Static-shaped FakeTensor output providing expected shape/dtype.
+
+  Returns:
+    The common `_MaterializedOutputLayout` across all dynamic buckets, or `None`
+    if `_bucket_specs` is absent, replay fails, or buckets disagree on layout.
+  """
+  bucket_specs = _get_bucket_specs(compiled_submod)
+  if not bucket_specs:
+    return None
+  expected_shape = tuple(int(dim) for dim in template.shape)
+  common_layout: _MaterializedOutputLayout | None = None
+  for bucket_spec in bucket_specs:
+    bucket_layout = _infer_bucket_static_output_layout(
+        bucket_spec,
+        flat_idx,
+        expected_num_outputs,
+        expected_shape,
+        template.dtype,
+    )
+    if bucket_layout is None:
+      return None
+    if common_layout is None:
+      common_layout = bucket_layout
+    elif bucket_layout != common_layout:
+      return None
+  return common_layout
+
+
+def _normalize_materialized_dynamic_tpu_tensor(
+    tensor: Any,
+    layout: _MaterializedOutputLayout | None = None,
+    metadata_source: object = None,
+) -> tuple[Any, bool, bool]:
+  """Normalizes a dynamic TPU FakeTensor to match its runtime layout.
+
+  Dynamic-shaped TPU outputs (`layout.stride is None`) are materialized by PJRT
+  as fresh contiguous offset-0 buffers (`FxOutputReconstructor` skips
+  `ForceStrides`). Static-shaped outputs with a concrete `layout.stride` are
+  rebuilt with the `(stride, storage_offset)` produced by the lowered bucket
+  graph (`ForceStrides`) or propagated from stride-changed inputs.
+
+  Args:
+    tensor: Candidate output or saved-activation value.
+    layout: Target `_MaterializedOutputLayout`. When `None`, defaults to
+      contiguous offset-0 for dynamic-shaped FakeTensors and skips static-shaped
+      FakeTensors.
+    metadata_source: Optional source object to copy TorchTPU attributes from;
+      when `None`, only attributes present on `tensor` are copied.
+
+  Returns:
+    `(normalized_tensor, is_normalized, stride_changed)` where `is_normalized`
+    is True when `tensor` was rebuilt, and `stride_changed` is True when
+    `tensor`'s strides or `storage_offset` are not statically known equal to
+    `normalized_tensor`.
+  """
+  if not isinstance(tensor, FakeTensor) or tensor.layout != torch.strided:
+    return tensor, False, False
+  if layout is None:
+    if not symbolic_shapes.has_free_symbols(tensor.shape):
+      return tensor, False, False
+    layout = _MaterializedOutputLayout()
+  if layout.stride is None or symbolic_shapes.has_free_symbols(tensor.shape):
+    normalized = tensor.new_empty(tuple(tensor.shape))
+  else:
+    normalized = _make_strided_tensor(
+        tuple(int(d) for d in tensor.shape),
+        layout.stride,
+        layout.storage_offset,
+        tensor.dtype,
+        template=tensor,
+    )
+  if tensor.requires_grad:
+    normalized.requires_grad_(True)
+  for src in (tensor, metadata_source):
+    if src is not None:
+      compiler.copy_tpu_tensor_metadata(src, normalized)
+  stride_changed = not _has_same_static_strides_and_offset(tensor, normalized)
+  return normalized, True, stride_changed
+
+
 def _clone_graph_module(gm: torch.fx.GraphModule) -> torch.fx.GraphModule:
   """Clones `gm`'s graph, metadata dicts, and child GraphModules.
 
@@ -612,6 +1137,7 @@ class _SubmodCompiler(torch.fx.interpreter.Interpreter):
       fake_mode: torch._subclasses.fake_tensor.FakeTensorMode,
       base_module_name: str | None = None,
       cpu_submods: Collection[str] = frozenset(),
+      stride_changed_tensors: Sequence[torch.Tensor] = (),
   ):
     super().__init__(module)
     self.compiler_fn = compiler_fn
@@ -621,6 +1147,20 @@ class _SubmodCompiler(torch.fx.interpreter.Interpreter):
     self.has_multiple_submods = (
         sum(1 for n in module.graph.nodes if n.op == "call_module") > 1
     )
+    # Tracks compiled TPU outputs whose runtime layout needs alignment (either
+    # dynamic-shaped outputs materialized as contiguous offset-0 buffers, or
+    # static-shaped outputs with lowered concrete `(stride, storage_offset)`).
+    # Keeping strong refs by `id()` prevents Python from recycling temp ids.
+    self.dynamic_tpu_outputs: dict[
+        int, tuple[torch.Tensor, _MaterializedOutputLayout]
+    ] = {}
+    # Tracks all FakeTensors whose runtime strides or `storage_offset` may
+    # differ from trace time (normalized saved backward inputs, dynamic TPU
+    # outputs whose strides changed, and downstream submodule outputs consuming
+    # them) for view rewriting and placeholder metadata updates.
+    self.stride_changed_tensors: dict[int, torch.Tensor] = {
+        id(t): t for t in stride_changed_tensors
+    }
 
   # This logic is copied from torch/_functorch/_aot_autograd/frontend_utils.py
   def _convert_to_fake_tensor(self, tensor: torch.Tensor) -> torch.Tensor:
@@ -642,6 +1182,34 @@ class _SubmodCompiler(torch.fx.interpreter.Interpreter):
         symbolic_context=symbolic_context,
         source=source,
     )
+
+  def _update_stride_changed_placeholder_meta(
+      self,
+      input_mod: torch.fx.GraphModule,
+      args: Sequence[InputType],
+      compile_args: Sequence[InputType],
+  ) -> None:
+    """Refreshes placeholder metadata for inputs whose strides changed.
+
+    `split_module` copies pre-normalization `val`/`tensor_meta` (stale strides
+    or non-zero `storage_offset`) onto submodule placeholders. Updating those
+    placeholders to match `compile_args` keeps downstream passes (e.g.
+    `InputDynamicViewPass`) and lowering consistent with the actual runtime
+    buffer strides.
+    """
+    if not self.stride_changed_tensors:
+      return
+    for placeholder, raw_arg, arg in zip(
+        input_mod.graph.find_nodes(op="placeholder", sort=True),
+        args,
+        compile_args,
+        strict=True,
+    ):
+      if isinstance(arg, torch.Tensor) and any(
+          id(leaf) in self.stride_changed_tensors
+          for leaf in pytree.tree_leaves(raw_arg)
+      ):
+        _update_placeholder_tensor_meta(placeholder, arg)
 
   def compile_submod(
       self,
@@ -697,6 +1265,7 @@ class _SubmodCompiler(torch.fx.interpreter.Interpreter):
         torch.empty_like(arg) if i in cpu_arg_indices else arg
         for i, arg in enumerate(args)
     ]
+    self._update_stride_changed_placeholder_meta(input_mod, args, compile_args)
     compiled_submod_real = self.compiler_fn(
         input_mod, compile_args, module_name=full_submod_name
     )
@@ -704,6 +1273,78 @@ class _SubmodCompiler(torch.fx.interpreter.Interpreter):
         compiled_submod_real, unwrap_singleton_tuple, cpu_arg_indices
     )
     return wrapper
+
+  def _normalize_compiled_tpu_outputs(
+      self,
+      compiled_submod: CompiledArtifact,
+      fake_out: Any,
+      has_stride_changed_inputs: bool,
+  ) -> Any:
+    """Normalizes compiled TPU submodule FakeTensor outputs to runtime layouts."""
+    flat_out, out_spec = pytree.tree_flatten(fake_out)
+    has_buckets = bool(_get_bucket_specs(compiled_submod))
+    recorded_out = []
+    for flat_idx, val in enumerate(flat_out):
+      target_layout: _MaterializedOutputLayout | None = None
+      has_dynamic_shape = False
+      if isinstance(val, FakeTensor) and val.layout == torch.strided:
+        has_dynamic_shape = symbolic_shapes.has_free_symbols(val.shape)
+        if has_dynamic_shape:
+          target_layout = _MaterializedOutputLayout()
+        else:
+          has_symbolic_stride_or_offset = symbolic_shapes.has_free_symbols(
+              val.stride()
+          ) or symbolic_shapes.has_free_symbols(val.storage_offset())
+          is_bucketed_non_contiguous = has_buckets and (
+              not _is_statically_contiguous(val)
+              or not symbolic_shapes.statically_known_true(
+                  val.storage_offset() == 0
+              )
+          )
+          if has_symbolic_stride_or_offset or is_bucketed_non_contiguous:
+            target_layout = _infer_lowered_static_output_layout(
+                compiled_submod, flat_idx, len(flat_out), val
+            )
+      if target_layout is not None:
+        norm_val, is_normalized, stride_changed = (
+            _normalize_materialized_dynamic_tpu_tensor(
+                val, layout=target_layout
+            )
+        )
+        if not has_dynamic_shape and not stride_changed:
+          norm_val = val
+          if has_stride_changed_inputs:
+            self.dynamic_tpu_outputs[id(norm_val)] = (norm_val, target_layout)
+        elif is_normalized:
+          self.dynamic_tpu_outputs[id(norm_val)] = (norm_val, target_layout)
+      else:
+        norm_val, stride_changed = val, False
+        # Downstream static submodules consuming stride-changed inputs may
+        # propagate updated concrete strides to outputs saved for backward.
+        if (
+            has_stride_changed_inputs
+            and isinstance(val, FakeTensor)
+            and val.layout == torch.strided
+            and not symbolic_shapes.has_free_symbols(
+                (val.shape, val.stride(), val.storage_offset())
+            )
+        ):
+          self.dynamic_tpu_outputs[id(val)] = (
+              val,
+              _MaterializedOutputLayout(
+                  stride=tuple(int(s) for s in val.stride()),
+                  storage_offset=int(val.storage_offset()),
+              ),
+          )
+      # Mark the output as stride-changed if normalization altered its
+      # strides/offset, or conservatively if this submodule consumed any
+      # stride-changed input (propagating through view/transpose ops).
+      if isinstance(norm_val, torch.Tensor) and (
+          stride_changed or has_stride_changed_inputs
+      ):
+        self.stride_changed_tensors[id(norm_val)] = norm_val
+      recorded_out.append(norm_val)
+    return pytree.tree_unflatten(recorded_out, out_spec)
 
   def run_node(self, n: torch.fx.Node) -> Any:
     """Intercepts submodule calls to compile them and propagate shapes."""
@@ -721,10 +1362,31 @@ class _SubmodCompiler(torch.fx.interpreter.Interpreter):
       else:
         new_args.append(arg)
 
+    has_stride_changed_inputs = False
+    if n.op == "call_module":
+      submod = self.fetch_attr(str(n.target))
+      if isinstance(submod, torch.fx.GraphModule):
+        # Extract stride-changed placeholders and rewrite any reachable view
+        # ops to `aten.reshape.default` before running or compiling `submod`.
+        has_stride_changed_inputs = rewrite_views_to_reshape.apply_for_args(
+            submod, new_args, self.stride_changed_tensors
+        )
+
     if n.op == "call_module" and n.target in self.cpu_submods:
       # CPU submodules run eagerly, so only their output shapes are propagated.
       with self.fake_mode, _allow_non_fake_inputs(self.fake_mode):
-        return self.fetch_attr(str(n.target))(*new_args, **kwargs)
+        cpu_out = self.fetch_attr(str(n.target))(*new_args, **kwargs)
+      if has_stride_changed_inputs:
+        # Conservatively mark every CPU submodule output tensor as
+        # stride-changed rather than doing fine-grained per-op taint analysis
+        # over eager CPU ops. Downstream this only refreshes placeholder
+        # metadata to the propagated FakeTensor and rewrites reachable views to
+        # `aten.reshape.default`, both of which are safe no-ops when strides did
+        # not actually change.
+        for leaf in pytree.tree_leaves(cpu_out):
+          if isinstance(leaf, torch.Tensor):
+            self.stride_changed_tensors[id(leaf)] = leaf
+      return cpu_out
 
     if n.op == "call_module":
       real_mod = self.fetch_attr(str(n.target))
@@ -741,6 +1403,26 @@ class _SubmodCompiler(torch.fx.interpreter.Interpreter):
       # relaxed to accept them.
       with self.fake_mode, _allow_non_fake_inputs(self.fake_mode):
         fake_out = real_mod(*new_args, **kwargs)
+        if isinstance(compiled_submod_real, _WrapperModule) and isinstance(
+            compiled_submod_real.submod, CompiledArtifact
+        ):
+          # Compiled TPU submodules return PJRT buffers: dynamic-shaped outputs
+          # are always materialized as fresh contiguous offset-0 tensors, while
+          # static-shaped slices/views of dynamic tensors receive the lowered
+          # bucket graph's concrete `(stride, offset)` via `ForceStrides`.
+          # Normalize each such output here so downstream submodules see the
+          # true runtime layout, and record it for backward alignment.
+          fake_out = self._normalize_compiled_tpu_outputs(
+              compiled_submod_real.submod,
+              fake_out,
+              has_stride_changed_inputs,
+          )
+        elif has_stride_changed_inputs:
+          # Non-compiled submodules consuming stride-changed inputs may return
+          # tensors with updated strides; conservatively mark all outputs.
+          for leaf in pytree.tree_leaves(fake_out):
+            if isinstance(leaf, torch.Tensor):
+              self.stride_changed_tensors[id(leaf)] = leaf
 
       # Stitch the compiled submodule back into the parent GraphModule
       self.module.delete_submodule(n.target)
@@ -1016,6 +1698,7 @@ class _SnapshotState:
   example_inputs: Sequence[InputType]
   is_fwd: bool
   module_name: str | None
+  stride_changed_input_indices: tuple[int, ...] = ()
 
 
 def _pickle_graph(state: _SnapshotState) -> bytes:
@@ -1069,6 +1752,7 @@ class _RecompileFn:
         state.is_fwd,
         materialize_collectives=True,
         module_name=state.module_name,
+        stride_changed_input_indices=state.stride_changed_input_indices,
     )
 
   def __reduce__(self) -> tuple[Any, ...]:
@@ -1095,6 +1779,104 @@ class SplitCompiler(compiler.Compiler):
     self.base_compiler = base_compiler
     # Set by `execute_pre_grad_passes`, which sees the graph before AOTAutograd.
     self._fully_spmd_safe = False
+    # Tracks the runtime layout of forward TPU outputs that require backward
+    # saved-activation alignment (contiguous offset-0 for dynamic-shaped
+    # outputs, or the concrete `(stride, storage_offset)` for static-shaped
+    # outputs from lowered bucket graphs or stride-changed inputs).
+    self._fw_output_layouts: list[_MaterializedOutputLayout | None] | None = (
+        None
+    )
+
+  def _normalize_saved_tpu_bw_inputs(
+      self,
+      graph_module: torch.fx.GraphModule,
+      example_inputs: Sequence[InputType],
+      tracing_ctx: torch._guards.TracingContext | None,
+  ) -> tuple[Sequence[InputType], tuple[int, ...]]:
+    """Normalizes dynamic TPU saved activations in backward graphs.
+
+    Mutates matching placeholder metadata in `graph_module` in place. Returns
+    `(normalized_example_inputs, stride_changed_input_indices)`, or
+    `(example_inputs, ())` when `tracing_ctx` or forward metadata is absent.
+    """
+    fw_metadata = tracing_ctx.fw_metadata if tracing_ctx is not None else None
+    if (
+        self._fw_output_layouts is None
+        or fw_metadata is None
+        or fw_metadata.num_symints_saved_for_bw is None
+        # `tensors_saved_for_backwards_slice` asserts this field is not None.
+        or getattr(fw_metadata, "num_tensors_saved_with_no_vc_check", 0) is None
+        # Multi-inner-tensor subclasses expand forward outputs relative to
+        # outer `fw_metadata` indices; skip alignment if any are present.
+        or any(
+            getattr(meta, "arg_count", 1) != 1
+            for meta in (
+                getattr(fw_metadata, "subclass_fw_graph_out_meta", None) or ()
+            )
+        )
+    ):
+      return example_inputs, ()
+    saved_slice = fw_metadata.tensors_saved_for_backwards_slice
+    if saved_slice is None:
+      return example_inputs, ()
+
+    # Forward graph outputs start with any lifted effect tokens before
+    # AOTAutograd's standard output layout, so skip them before applying
+    # `tensors_saved_for_backwards_slice` to locate saved activation layouts.
+    num_tokens = (
+        0 if functorch_config.unlift_effect_tokens else len(fw_metadata.tokens)
+    )
+    saved_layouts = self._fw_output_layouts[num_tokens:][saved_slice]
+    if not any(saved_layouts):
+      return example_inputs, ()
+
+    normalized_example_inputs = list(example_inputs)
+    bw_placeholders = list(
+        graph_module.graph.find_nodes(op="placeholder", sort=True)
+    )
+    # AOTAutograd places saved SymInt inputs before saved activation tensors at
+    # the start of the backward graph's placeholder list.
+    bw_offset = fw_metadata.num_symints_saved_for_bw
+    restrided_placeholders: list[torch.fx.Node] = []
+    stride_changed_indices: list[int] = []
+    for saved_idx, output_layout in enumerate(saved_layouts):
+      if output_layout is None:
+        continue
+      input_idx = bw_offset + saved_idx
+      if input_idx >= len(bw_placeholders) or input_idx >= len(
+          normalized_example_inputs
+      ):
+        continue
+      placeholder = bw_placeholders[input_idx]
+      val = placeholder.meta.get("val")
+      if not isinstance(val, FakeTensor) or (
+          output_layout.stride is not None
+          and len(output_layout.stride) != val.ndim
+      ):
+        continue
+      # Rebuild the saved activation with the exact runtime layout returned by
+      # forward (contiguous offset-0 for dynamic-shaped outputs, or the lowered
+      # concrete `(stride, storage_offset)` for static-shaped views), then
+      # refresh both the placeholder metadata and `example_inputs`.
+      with val.fake_mode:
+        new_val, is_normalized, stride_changed = (
+            _normalize_materialized_dynamic_tpu_tensor(
+                val,
+                layout=output_layout,
+                metadata_source=normalized_example_inputs[input_idx],
+            )
+        )
+        if not is_normalized:
+          continue
+        _update_placeholder_tensor_meta(placeholder, new_val)
+        normalized_example_inputs[input_idx] = new_val
+        if stride_changed:
+          restrided_placeholders.append(placeholder)
+          stride_changed_indices.append(input_idx)
+    # Rewrite view ops reachable from restrided saved activations so backward
+    # tracing/lowering does not fail on stale trace-time strides.
+    rewrite_views_to_reshape.apply(graph_module, restrided_placeholders)
+    return normalized_example_inputs, tuple(stride_changed_indices)
 
   def execute_pre_grad_passes(
       self,
@@ -1112,9 +1894,27 @@ class SplitCompiler(compiler.Compiler):
       is_fwd: bool = True,
       materialize_collectives: bool = True,
       module_name: str | None = None,
+      stride_changed_input_indices: Sequence[int] = (),
       **kwargs,
   ) -> _SplitCompiledExecutable:
-    """Splits the graph on collectives and devices and compiles the submodules."""
+    """Splits the graph on collectives and devices and compiles the submodules.
+
+    Args:
+      graph_module: The FX GraphModule to partition and compile.
+      example_inputs: Example inputs for tracing and compiling submodules.
+      is_fwd: Whether this graph is a forward pass.
+      materialize_collectives: Whether to split the graph at collective ops.
+      module_name: Optional debug/profiling name prefix for submodules.
+      stride_changed_input_indices: Indices into `example_inputs` whose runtime
+        strides or `storage_offset` differ from the original trace after
+        normalizing saved dynamic TPU activations. Empty for forward graphs and
+        for backward graphs whose saved dynamic TPU outputs were already
+        contiguous at offset 0.
+      **kwargs: Additional keyword arguments forwarded to `base_compiler`.
+
+    Returns:
+      The compiled `_SplitCompiledExecutable`.
+    """
     graph_transform_observer.GraphTransformObserver(
         graph_module, "clone_mutated_returned_placeholders"
     ).apply_graph_pass(clone_mutated_returned_placeholders.apply)
@@ -1290,17 +2090,32 @@ class SplitCompiler(compiler.Compiler):
     compiler_fn = functools.partial(
         self.base_compiler.__call__, is_fwd=is_fwd, **kwargs
     )
+    stride_changed_tensors = [
+        example_inputs[idx]
+        for idx in stride_changed_input_indices
+        if 0 <= idx < len(example_inputs)
+        and isinstance(example_inputs[idx], torch.Tensor)
+    ]
     submod_compiler = _SubmodCompiler(
         split_gm,
         compiler_fn,
         fake_mode,
         base_module_name=module_name,
         cpu_submods=cpu_submods,
+        stride_changed_tensors=stride_changed_tensors,
     )
 
     # See NOTE: [Deferring tensor pack/unpack hooks until runtime]
     with torch._dynamo.utils._disable_saved_tensors_hooks_during_tracing():  # pylint: disable=protected-access
-      submod_compiler.run(*example_inputs)
+      fw_or_bw_outputs = submod_compiler.run(*example_inputs)
+    if is_fwd:
+      flat_fw_outputs, _ = pytree.tree_flatten(fw_or_bw_outputs)
+      self._fw_output_layouts = [
+          submod_compiler.dynamic_tpu_outputs.get(id(out), (None, None))[1]
+          if isinstance(out, torch.Tensor)
+          else None
+          for out in flat_fw_outputs
+      ]
     split_gm.recompile()
     return _SplitCompiledExecutable(
         target=split_gm,
@@ -1315,6 +2130,17 @@ class SplitCompiler(compiler.Compiler):
       module_name: str | None = None,
   ) -> _SplitCompiledExecutable:
     """Splits the graph on collectives and compiles the submodules."""
+    # Normalize saved dynamic TPU backward activations before snapshotting for
+    # DISPATCH_STAGE recompilation so `_RecompileFn` (which runs outside
+    # TracingContext) inherits the normalized graph and example inputs.
+    stride_changed_input_indices: tuple[int, ...] = ()
+    if not is_fwd and self._fw_output_layouts is not None:
+      tracing_ctx = torch._guards.TracingContext.try_get()
+      example_inputs, stride_changed_input_indices = (
+          self._normalize_saved_tpu_bw_inputs(
+              graph_module, example_inputs, tracing_ctx
+          )
+      )
 
     handshake_stage = tpu_torch_compile.get_handshake_stage_env_var_once()
     materialize_collectives = env.get_bool_env_once(
@@ -1359,7 +2185,13 @@ class SplitCompiler(compiler.Compiler):
       _move_constants_to_cpu(snapshot)
       recompile_fn = _RecompileFn(
           self,
-          _SnapshotState(snapshot, example_inputs, is_fwd, module_name),
+          _SnapshotState(
+              snapshot,
+              example_inputs,
+              is_fwd,
+              module_name,
+              stride_changed_input_indices=stride_changed_input_indices,
+          ),
       )
 
     executable = self._compile_graph(
@@ -1368,6 +2200,7 @@ class SplitCompiler(compiler.Compiler):
         is_fwd,
         materialize_collectives=materialize_collectives,
         module_name=module_name,
+        stride_changed_input_indices=stride_changed_input_indices,
     )
 
     executable.recompile_fn = recompile_fn
