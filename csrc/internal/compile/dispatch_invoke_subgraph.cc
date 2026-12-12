@@ -616,8 +616,7 @@ std::vector<at::Tensor> PyCreateInvokeSubgraphOp(
 
   // TODO: b/556849778 - Cache the MLIR fingerprint and serialized bytecode on
   // ContextedModule so repeated calls do not re-serialize the module.
-  const FingerprintType cache_key_fp = Fingerprint(
-      DebugString(src_module, DebugStringOptions::kDisableDebugInfo));
+  const FingerprintType cache_key_fp = FingerprintModuleForCacheKey(src_module);
   TT_ASSIGN_OR_THROW(std::string serialized_mlir,
                      SerializeBytecode(src_module));
 

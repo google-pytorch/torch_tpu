@@ -78,7 +78,9 @@ namespace {
 
 using absl_testing::StatusIs;
 using testing::ElementsAre;
+using ::testing::ElementsAreArray;
 using testing::HasSubstr;
+using ::testing::Not;
 
 // Basic MLIR step-function: next_carry = carry + x, output = carry + x.
 //
@@ -594,6 +596,129 @@ TEST_F(DispatchScanTest, BodyLocationsDoNotAffectCacheKeys) {
 
   ExpectSameCacheKeys(unnamed_results, named_results,
                       /*output_buffer_index=*/1);
+}
+
+TEST_F(DispatchScanTest, BodyModuleSymNameDoesNotAffectCacheKeys) {
+  constexpr std::string_view kSiteAStepMlir = R"mlir(
+    module @tt_jit_site_a {
+      func.func @main(%carry: tensor<1xi32>, %x: tensor<1xi32>) -> (tensor<1xi32>, tensor<1xi32>) {
+        %0 = stablehlo.add %x, %carry : tensor<1xi32>
+        return %0, %0 : tensor<1xi32>, tensor<1xi32>
+      }
+    }
+  )mlir";
+  constexpr std::string_view kSiteBStepMlir = R"mlir(
+    module @tt_jit_site_b {
+      func.func @main(%carry: tensor<1xi32>, %x: tensor<1xi32>) -> (tensor<1xi32>, tensor<1xi32>) {
+        %0 = stablehlo.add %x, %carry : tensor<1xi32>
+        return %0, %0 : tensor<1xi32>, tensor<1xi32>
+      }
+    }
+  )mlir";
+  const auto [input, carry_init, dummy_output, site_a_body] =
+      GetStandard1DInputs(kSiteAStepMlir);
+  const std::shared_ptr<ContextedModule> site_b_body =
+      CreateBodyModule(kSiteBStepMlir);
+
+  const std::vector<at::Tensor> site_a_results = PyCreateScanOp(
+      {carry_init}, {input}, site_a_body, ScanDirection::kForward,
+      {dummy_output}, /*num_scan_inputs=*/1);
+  const std::vector<at::Tensor> site_b_results = PyCreateScanOp(
+      {carry_init}, {input}, site_b_body, ScanDirection::kForward,
+      {dummy_output}, /*num_scan_inputs=*/1);
+  ExpectSameCacheKeys(site_a_results, site_b_results,
+                      /*output_buffer_index=*/1);
+
+  constexpr std::string_view kSiteAAssocMlir = R"mlir(
+    module @tt_jit_site_a {
+      func.func @main(%lhs: tensor<3xi32>, %rhs: tensor<3xi32>) -> tensor<3xi32> {
+        %0 = stablehlo.add %lhs, %rhs : tensor<3xi32>
+        return %0 : tensor<3xi32>
+      }
+    }
+  )mlir";
+  constexpr std::string_view kSiteBAssocMlir = R"mlir(
+    module @tt_jit_site_b {
+      func.func @main(%lhs: tensor<3xi32>, %rhs: tensor<3xi32>) -> tensor<3xi32> {
+        %0 = stablehlo.add %lhs, %rhs : tensor<3xi32>
+        return %0 : tensor<3xi32>
+      }
+    }
+  )mlir";
+  const at::Tensor assoc_input = MakePlaceholderI32({4, 3});
+  const std::vector<at::Tensor> assoc_a = PyCreateAssociativeScanOp(
+      {assoc_input}, CreateBodyModule(kSiteAAssocMlir), ScanDirection::kForward,
+      /*dim=*/0, /*num_scan_inputs=*/1);
+  const std::vector<at::Tensor> assoc_b = PyCreateAssociativeScanOp(
+      {assoc_input}, CreateBodyModule(kSiteBAssocMlir), ScanDirection::kForward,
+      /*dim=*/0, /*num_scan_inputs=*/1);
+  ExpectSameCacheKeys(assoc_a, assoc_b, /*output_buffer_index=*/0);
+}
+
+TEST_F(DispatchScanTest, BodyContentChangesCacheKeys) {
+  constexpr std::string_view kMulStepMlir = R"mlir(
+    module {
+      func.func @main(%carry: tensor<1xi32>, %x: tensor<1xi32>) -> (tensor<1xi32>, tensor<1xi32>) {
+        %0 = stablehlo.multiply %x, %carry : tensor<1xi32>
+        return %0, %0 : tensor<1xi32>, tensor<1xi32>
+      }
+    }
+  )mlir";
+  const auto [input, carry_init, dummy_output, add_body] =
+      GetStandard1DInputs(kAddStepMlir);
+  const std::vector<at::Tensor> add_results =
+      PyCreateScanOp({carry_init}, {input}, add_body, ScanDirection::kForward,
+                     {dummy_output}, /*num_scan_inputs=*/1);
+  const std::vector<at::Tensor> mul_results = PyCreateScanOp(
+      {carry_init}, {input}, CreateBodyModule(kMulStepMlir),
+      ScanDirection::kForward, {dummy_output}, /*num_scan_inputs=*/1);
+  TT_ASSERT_OK_AND_ASSIGN(const DeviceBufferRef add_buf,
+                          GetBuffer(add_results[1]));
+  TT_ASSERT_OK_AND_ASSIGN(const DeviceBufferRef mul_buf,
+                          GetBuffer(mul_results[1]));
+  const std::shared_ptr<DeferredOp> add_op = add_buf.deferred_op();
+  ASSERT_TRUE(add_op != nullptr);
+  const std::shared_ptr<DeferredOp> mul_op = mul_buf.deferred_op();
+  ASSERT_TRUE(mul_op != nullptr);
+  const OpParamCacheKeys& add_keys = add_op->op_param_cache_keys();
+  EXPECT_THAT(mul_op->op_param_cache_keys(),
+              Not(ElementsAreArray(add_keys.begin(), add_keys.end())));
+
+  constexpr std::string_view kAddCombineMlir = R"mlir(
+    module {
+      func.func @main(%lhs: tensor<3xi32>, %rhs: tensor<3xi32>) -> tensor<3xi32> {
+        %0 = stablehlo.add %lhs, %rhs : tensor<3xi32>
+        return %0 : tensor<3xi32>
+      }
+    }
+  )mlir";
+  constexpr std::string_view kMulCombineMlir = R"mlir(
+    module {
+      func.func @main(%lhs: tensor<3xi32>, %rhs: tensor<3xi32>) -> tensor<3xi32> {
+        %0 = stablehlo.multiply %lhs, %rhs : tensor<3xi32>
+        return %0 : tensor<3xi32>
+      }
+    }
+  )mlir";
+  const at::Tensor assoc_input = MakePlaceholderI32({4, 3});
+  const std::vector<at::Tensor> assoc_add = PyCreateAssociativeScanOp(
+      {assoc_input}, CreateBodyModule(kAddCombineMlir), ScanDirection::kForward,
+      /*dim=*/0, /*num_scan_inputs=*/1);
+  const std::vector<at::Tensor> assoc_mul = PyCreateAssociativeScanOp(
+      {assoc_input}, CreateBodyModule(kMulCombineMlir), ScanDirection::kForward,
+      /*dim=*/0, /*num_scan_inputs=*/1);
+  TT_ASSERT_OK_AND_ASSIGN(const DeviceBufferRef assoc_add_buf,
+                          GetBuffer(assoc_add[0]));
+  TT_ASSERT_OK_AND_ASSIGN(const DeviceBufferRef assoc_mul_buf,
+                          GetBuffer(assoc_mul[0]));
+  const std::shared_ptr<DeferredOp> assoc_add_op = assoc_add_buf.deferred_op();
+  ASSERT_TRUE(assoc_add_op != nullptr);
+  const std::shared_ptr<DeferredOp> assoc_mul_op = assoc_mul_buf.deferred_op();
+  ASSERT_TRUE(assoc_mul_op != nullptr);
+  const OpParamCacheKeys& assoc_add_keys = assoc_add_op->op_param_cache_keys();
+  EXPECT_THAT(
+      assoc_mul_op->op_param_cache_keys(),
+      Not(ElementsAreArray(assoc_add_keys.begin(), assoc_add_keys.end())));
 }
 
 TEST_F(DispatchScanTest, CpuTensorInputsError) {

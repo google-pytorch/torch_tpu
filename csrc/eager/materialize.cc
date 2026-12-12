@@ -818,7 +818,8 @@ absl::StatusOr<std::vector<DeviceBufferRef>> EnqueueExecutableWithOutputs(
     std::vector<DeviceBufferRef> outputs, const c10::DeviceIndex device_index,
     const c10::StreamId stream_id, const EagerMode eager_mode,
     const std::string_view task_name,
-    const BufferDonationPolicy donation_policy) {
+    const BufferDonationPolicy donation_policy,
+    absl::flat_hash_set<int> non_donatable_parameters) {
   TT_RETURN_IF_ERROR(MarkPinnedHostOutputs(outputs, executable));
 
   const std::optional<DeviceStreamId> capture_stream =
@@ -841,7 +842,8 @@ absl::StatusOr<std::vector<DeviceBufferRef>> EnqueueExecutableWithOutputs(
   TT_ASSIGN_OR_RETURN(
       ExecutionTask task,
       ExecutionTask::FromExecutable(std::move(executable), std::move(arguments),
-                                    outputs, task_name, donation_policy));
+                                    outputs, task_name, donation_policy,
+                                    std::move(non_donatable_parameters)));
 
   // Insert the task into the stream's event queue with a snapshot. This ensures
   // that anything which refers to the output of this task will be enqueued
@@ -865,7 +867,8 @@ absl::StatusOr<std::vector<DeviceBufferRef>> EnqueueExecutableWithOutputs(
 absl::StatusOr<std::vector<DeviceBufferRef>> EnqueueExecutable(
     SharedLoadedExecutableWithMetadata executable,
     std::vector<DeviceBufferRef> arguments, const std::string_view task_name,
-    const BufferDonationPolicy donation_policy) {
+    const BufferDonationPolicy donation_policy,
+    absl::flat_hash_set<int> non_donatable_parameters) {
   // Get the stream from the calling thread, not from the execution worker
   // thread.
   const auto [device_index, stream_id] = GetCurrentDeviceStreamId();
@@ -883,14 +886,16 @@ absl::StatusOr<std::vector<DeviceBufferRef>> EnqueueExecutable(
   }
   return EnqueueExecutableWithOutputs(
       std::move(executable), std::move(arguments), std::move(outputs),
-      device_index, stream_id, eager_mode, task_name, donation_policy);
+      device_index, stream_id, eager_mode, task_name, donation_policy,
+      std::move(non_donatable_parameters));
 }
 
 absl::StatusOr<std::vector<DeviceBufferRef>> EnqueueExecutable(
     SharedLoadedExecutableWithMetadata executable,
     std::vector<DeviceBufferRef> arguments,
     absl::Span<const Shape> output_shapes, std::string_view task_name,
-    const BufferDonationPolicy donation_policy) {
+    const BufferDonationPolicy donation_policy,
+    absl::flat_hash_set<int> non_donatable_parameters) {
   // Get the stream from the calling thread, not from the execution worker
   // thread.
   const auto [device_index, stream_id] = GetCurrentDeviceStreamId();
@@ -907,7 +912,8 @@ absl::StatusOr<std::vector<DeviceBufferRef>> EnqueueExecutable(
   }
   return EnqueueExecutableWithOutputs(
       std::move(executable), std::move(arguments), std::move(outputs),
-      device_index, stream_id, eager_mode, task_name, donation_policy);
+      device_index, stream_id, eager_mode, task_name, donation_policy,
+      std::move(non_donatable_parameters));
 }
 
 absl::StatusOr<EventSnapshot> MaterializeStream(

@@ -88,6 +88,14 @@ def _register_nested_compile_region_operator() -> None:
 _register_nested_compile_region_operator()
 
 
+def _register_while_loop_operator() -> None:
+  """Registers the custom while_loop operator implementation for TPU."""
+  from torch_tpu._internal.compile import while_loop as _  # pylint: disable=g-import-not-at-top  # noqa: F401
+
+
+_register_while_loop_operator()
+
+
 # PEP 8 requires this to be a list of strings, not a tuple or a list of objects.
 __all__ = [
     # go/keep-sorted start

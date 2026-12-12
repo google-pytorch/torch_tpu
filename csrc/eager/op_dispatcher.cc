@@ -458,20 +458,21 @@ std::string EncodeParamCacheKey(const std::optional<PromotedScalar>& value) {
   return value.has_value() ? "s" : "";
 }
 
+bool HasCowOrBorrowedStorage(const at::Tensor& tensor) {
+  if (!tensor.defined() || !tensor.has_storage()) {
+    return false;
+  }
+  if (tensor.device().type() == GetPrivateUse1DeviceType()) {
+    return !internal::IsOwningTpuDataPtr(tensor.storage().data_ptr());
+  }
+  return c10::impl::cow::is_cow_data_ptr(tensor.storage().data_ptr());
+}
+
 void FilterCowDonatedIndices(const absl::Span<const at::Tensor> inputs,
                              Indices& donated_indices) {
   absl::erase_if(donated_indices, [inputs](const int64_t idx) {
-    if (idx < 0 || static_cast<size_t>(idx) >= inputs.size()) {
-      return false;
-    }
-    const at::Tensor& input = inputs[idx];
-    if (!input.defined() || !input.has_storage()) {
-      return false;
-    }
-    if (input.device().type() == GetPrivateUse1DeviceType()) {
-      return !internal::IsOwningTpuDataPtr(input.storage().data_ptr());
-    }
-    return c10::impl::cow::is_cow_data_ptr(input.storage().data_ptr());
+    return idx >= 0 && static_cast<size_t>(idx) < inputs.size() &&
+           HasCowOrBorrowedStorage(inputs[idx]);
   });
 }
 
