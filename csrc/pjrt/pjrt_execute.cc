@@ -16,6 +16,7 @@
 
 #include "csrc/pjrt/pjrt_execute.h"
 
+#include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -204,59 +205,6 @@ bool HloModuleContainsCollective(const xla::HloModule* hlo_module) {
   return false;
 }
 
-// Returns an error if an argument's on-device layout isn't the one the
-// executable was compiled for. For static parameters and arguments, PJRT only
-// checks an argument's size, so it would silently misread a same-size argument
-// with another layout. Each non-null `known_argument_shapes[i]` supplies
-// `argument_buffers[i]->on_device_shape()` without querying PJRT.
-absl::Status ValidateArgumentLayouts(
-    const LoadedExecutableWithMetadata& executable,
-    absl::Span<xla::PjRtBuffer* const> argument_buffers,
-    const absl::Span<const xla::Shape* absl_nullable const>
-        known_argument_shapes) {
-  const absl::Span<const xla::Shape> parameter_shapes =
-      executable.parameter_device_shapes();
-  for (size_t i = 0; i < argument_buffers.size() && i < parameter_shapes.size();
-       ++i) {
-    const xla::Shape& expected = parameter_shapes[i];
-    // PJRT checks dynamic and non-array parameters itself.
-    if (argument_buffers[i] == nullptr || !expected.IsArray() ||
-        !expected.is_static() || !expected.has_layout()) {
-      continue;
-    }
-    const xla::Shape* const known_actual =
-        i < known_argument_shapes.size() ? known_argument_shapes[i] : nullptr;
-    if (known_actual == &expected) {
-      continue;
-    }
-    const xla::Shape& actual = known_actual != nullptr
-                                   ? *known_actual
-                                   : argument_buffers[i]->on_device_shape();
-    // PJRT checks dynamic and non-array arguments itself.
-    if (!actual.IsArray() || !actual.is_static() || !actual.has_layout()) {
-      continue;
-    }
-    // An argument with other dimensions, e.g. a one-element array passed to a
-    // scalar parameter, is reinterpreted on purpose. PJRT checks its size.
-    if (actual.dimensions() != expected.dimensions()) {
-      continue;
-    }
-    // The dimension order and tiles determine where each element is stored.
-    if (actual.layout().minor_to_major() !=
-            expected.layout().minor_to_major() ||
-        actual.layout().tiles() != expected.layout().tiles()) {
-      return TT_ERROR(error::kInvalidArgument)
-             << "expected argument " << i << " to have on-device layout "
-             << expected.layout().ToString()
-             << ", which the program was compiled for, got "
-             << actual.layout().ToString()
-             << " (a tensor's layout can change after compilation, e.g. "
-                "through copy_())";
-    }
-  }
-  return absl::OkStatus();
-}
-
 // Like `executable.Execute` with one argument list. A portable executable, e.g.
 // a precompiled unbounded dynamic kernel, has no device assignment and so no
 // addressable devices: it runs on the device of this process.
@@ -311,7 +259,65 @@ void SuppressDonation(const std::optional<UnboundedDynamicExecutionMetadata>&
   }
 }
 
+absl::Status ValidateSingleArgumentLayout(const size_t index,
+                                          const xla::Shape& expected,
+                                          const xla::PjRtBuffer* const
+                                          absl_nonnull buffer,
+                                          const xla::Shape* const
+                                          absl_nullable known_actual) {
+  if (known_actual == &expected) {
+    return absl::OkStatus();
+  }
+  const xla::Shape& actual =
+      known_actual != nullptr ? *known_actual : buffer->on_device_shape();
+  // PJRT checks dynamic and non-array arguments itself.
+  if (!actual.IsArray() || !actual.is_static() || !actual.has_layout()) {
+    return absl::OkStatus();
+  }
+  // An argument with other dimensions, e.g. a one-element array passed to a
+  // scalar parameter, is reinterpreted on purpose. PJRT checks its size.
+  if (actual.dimensions() != expected.dimensions()) {
+    return absl::OkStatus();
+  }
+  // The dimension order and tiles determine where each element is stored.
+  if (actual.layout().minor_to_major() != expected.layout().minor_to_major() ||
+      actual.layout().tiles() != expected.layout().tiles()) {
+    return TT_ERROR(error::kInvalidArgument)
+           << "expected argument " << index << " to have on-device layout "
+           << expected.layout().ToString()
+           << ", which the program was compiled for, got "
+           << actual.layout().ToString()
+           << " (a tensor's layout can change after compilation, e.g. "
+              "through copy_())";
+  }
+  return absl::OkStatus();
+}
+
 }  // namespace
+
+absl::Status ValidateArgumentLayouts(
+    const LoadedExecutableWithMetadata& executable,
+    const absl::Span<xla::PjRtBuffer* absl_nullable const> argument_buffers,
+    const absl::Span<const xla::Shape* absl_nullable const>
+        known_argument_shapes) {
+  const absl::Span<const xla::Shape> parameter_shapes =
+      executable.parameter_device_shapes();
+  for (size_t i = 0; i < argument_buffers.size() && i < parameter_shapes.size();
+       ++i) {
+    const xla::Shape& expected = parameter_shapes[i];
+    xla::PjRtBuffer* const buffer = argument_buffers[i];
+    // PJRT checks dynamic and non-array parameters itself.
+    if (buffer == nullptr || !expected.IsArray() || !expected.is_static() ||
+        !expected.has_layout()) {
+      continue;
+    }
+    const xla::Shape* const known_actual =
+        i < known_argument_shapes.size() ? known_argument_shapes[i] : nullptr;
+    TT_RETURN_IF_ERROR(
+        ValidateSingleArgumentLayout(i, expected, buffer, known_actual));
+  }
+  return absl::OkStatus();
+}
 
 absl::StatusOr<PjRtBufferPointers> Execute(
     const SharedLoadedExecutableWithMetadata& executable,

@@ -26,6 +26,7 @@
 #include <vector>
 
 #include "absl/base/nullability.h"
+#include "absl/container/inlined_vector.h"
 #include "absl/log/absl_check.h"
 #include "absl/log/absl_log.h"
 #include "absl/log/absl_vlog_is_on.h"
@@ -340,10 +341,13 @@ DeviceToHostTransfer::DeviceToHostTransfer(
   // Create a promise and future to track the transfer's completion.
   auto [promise, future] = xla::MakePromise<void>();
   future_ = std::move(future);
+  auto [submission_promise, submission_future] = xla::MakePromise<void>();
+  submission_future_ = std::move(submission_future);
 
   if (buffer_ref.size_bytes() == 0) {
     // Transferring nothing is a no-op and is effectively already complete.
     promise.Set(absl::OkStatus());
+    submission_promise.Set(absl::OkStatus());
     return;
   }
 
@@ -358,7 +362,7 @@ DeviceToHostTransfer::DeviceToHostTransfer(
   }
   impl_ = std::make_unique<DeviceToHostTransferImpl>(
       std::move(buffer_ref), std::move(fp4_receiver), dst_ptr, dst_pinned_ptr,
-      std::move(promise));
+      std::move(promise), std::move(submission_promise));
 }
 
 DeviceToHostTransfer DeviceToHostTransfer::IntoTensor(
@@ -410,7 +414,9 @@ void DeviceToHostTransfer::OnTransferReady(
   absl::StatusOr<xla::PjRtBuffer*> buffer_or =
       VerifyMaterialization(ready_status, *impl);
   if (!buffer_or.ok()) {
+    xla::Promise<void> submission_promise = std::move(impl->submission_promise);
     impl->promise.Set(buffer_or.status());
+    submission_promise.Set(absl::OkStatus());
     return;  // impl is destructed here
   }
 
@@ -427,10 +433,12 @@ void DeviceToHostTransfer::OnTransferReady(
 
   // Start the transfer and queue the callback for when it completes.
   xla::Future<> to_literal_future = (*buffer_or)->ToLiteral(literal.get());
+  xla::Promise<void> submission_promise = std::move(impl->submission_promise);
   to_literal_future.OnReady([literal = std::move(literal),
                              impl = std::move(impl)](absl::Status s) mutable {
     OnToLiteralReady(s, std::move(impl));
   });
+  submission_promise.Set(absl::OkStatus());
   // impl is destructed here
 }
 
@@ -462,29 +470,46 @@ xla::Future<> DeviceToHostTransfer::RunAfter(
     }
   }
 
+  absl::InlinedVector<xla::Future<void>, 4> pending_futures;
+  if (wait_for.size() > 2) {
+    pending_futures.reserve(wait_for.size() + 2);
+  }
+  for (const auto& future : wait_for) {
+    pending_futures.push_back(future);
+  }
+
   xla::Future<> materialization_future =
       impl_->buffer_ref.GetMaterializationFuture();
-  bool materialization_is_ready = materialization_future.IsReady();
-  size_t num_futures = wait_for.size() + (materialization_is_ready ? 0 : 1);
-
-  if (num_futures == 0) {
-    // Nothing to wait for, start the transfer immediately.
-    OnTransferReady(materialization_future.Await(), std::move(impl_));
+  absl::Status immediate_status = absl::OkStatus();
+  if (materialization_future.IsReady()) {
+    immediate_status = materialization_future.Await();
   } else {
-    // Create a joined future that will be ready when all of the wait_for
-    // futures and the materialization future are ready.
-    xla::Future<> joined_wait_for;
-    if (materialization_future.IsReady()) {
-      joined_wait_for = xla::JoinFutures(wait_for);
-    } else {
-      std::vector<xla::Future<void>> futures;
-      futures.reserve(num_futures);
-      for (const auto& future : wait_for) {
-        futures.push_back(future);
+    pending_futures.push_back(std::move(materialization_future));
+  }
+
+  if (const std::optional<xla::Future<void>> in_place_ready =
+          impl_->buffer_ref.device_buffer_list()->GetInPlaceReadyFuture();
+      in_place_ready.has_value()) {
+    xla::Future<void> wrapped = WrapXlaErrorFuture(
+        *in_place_ready,
+        /*context=*/"failed to synchronize in-place write before transfer");
+    if (wrapped.IsReady()) {
+      if (immediate_status.ok()) {
+        immediate_status = wrapped.Await();
       }
-      futures.push_back(std::move(materialization_future));
-      joined_wait_for = xla::JoinFutures(futures);
+    } else {
+      pending_futures.push_back(std::move(wrapped));
     }
+  }
+
+  if (pending_futures.empty() || !immediate_status.ok()) {
+    // Nothing pending (or an already-ready prerequisite failed), start/fail
+    // now.
+    OnTransferReady(std::move(immediate_status), std::move(impl_));
+  } else {
+    xla::Future<> joined_wait_for = pending_futures.size() == 1
+                                        ? std::move(pending_futures[0])
+                                        : xla::JoinFutures(pending_futures);
     joined_wait_for.OnReady([impl = std::move(impl_)](absl::Status s) mutable {
       OnTransferReady(s, std::move(impl));
     });
@@ -543,9 +568,16 @@ absl::StatusOr<PreparedRawDmaBuffer> PreparedRawDmaBuffer::Prepare(
     DeviceBufferRef buffer_ref) {
   // Await the PjRtBuffer from the reference and verify computation readiness.
   TT_ASSIGN_OR_RETURN(xla::PjRtBuffer * buffer, buffer_ref.AwaitBuffer());
-  TT_RETURN_IF_ERROR(
-      WrapXlaError(buffer->GetReadyFuture().Await(),
-                   "TPU buffer computation failed or not ready"));
+  if (const std::optional<xla::Future<void>> in_place_ready =
+          buffer_ref.device_buffer_list()->GetInPlaceReadyFuture();
+      in_place_ready.has_value()) {
+    TT_RETURN_IF_ERROR(WrapXlaError(
+        in_place_ready->Await(), "TPU buffer computation failed or not ready"));
+  } else {
+    TT_RETURN_IF_ERROR(
+        WrapXlaError(buffer->GetReadyFuture().Await(),
+                     "TPU buffer computation failed or not ready"));
+  }
 
   // Ensure the buffer is backed by the PjRt C API client.
   auto* capi_buffer = dynamic_cast<xla::PjRtCApiBuffer*>(buffer);
@@ -582,10 +614,8 @@ absl::StatusOr<PreparedRawDmaBuffer> PreparedRawDmaBuffer::Prepare(
   PJRT_Error* create_error =
       extension->PJRT_RawBuffer_CreateRawAliasOfBuffer(&create_args);
   if (create_error != nullptr) {
-    std::unique_ptr<PJRT_Error, pjrt::PJRT_ErrorDeleter> error_cleanup(
-        create_error, pjrt::MakeErrorDeleter(c_api));
-    return WrapXlaError(pjrt::PjrtErrorToStatus(create_error, c_api),
-                        "Failed to create raw alias of buffer");
+    return PjRtErrorToStatusWithContext(create_error, c_api,
+                                        "Failed to create raw alias of buffer");
   }
 
   return PreparedRawDmaBuffer(std::make_shared<Holder>(
@@ -612,10 +642,8 @@ absl::StatusOr<xla::Future<>> PreparedRawDmaBuffer::CopyDtoH(
   PJRT_Error* error =
       holder_->extension->PJRT_RawBuffer_CopyRawDeviceToHost(&args);
   if (error != nullptr) {
-    std::unique_ptr<PJRT_Error, pjrt::PJRT_ErrorDeleter> error_cleanup(
-        error, pjrt::MakeErrorDeleter(holder_->c_api));
-    return WrapXlaError(pjrt::PjrtErrorToStatus(error, holder_->c_api),
-                        "PJRT CopyRawDeviceToHost invocation failed");
+    return PjRtErrorToStatusWithContext(
+        error, holder_->c_api, "PJRT CopyRawDeviceToHost invocation failed");
   }
 
   auto [promise, future] = xla::MakePromise<void>();
@@ -648,10 +676,8 @@ absl::StatusOr<xla::Future<>> PreparedRawDmaBuffer::CopyHtoD(
   PJRT_Error* error =
       holder_->extension->PJRT_RawBuffer_CopyRawHostToDevice(&args);
   if (error != nullptr) {
-    std::unique_ptr<PJRT_Error, pjrt::PJRT_ErrorDeleter> error_cleanup(
-        error, pjrt::MakeErrorDeleter(holder_->c_api));
-    return WrapXlaError(pjrt::PjrtErrorToStatus(error, holder_->c_api),
-                        "PJRT CopyRawHostToDevice invocation failed");
+    return PjRtErrorToStatusWithContext(
+        error, holder_->c_api, "PJRT CopyRawHostToDevice invocation failed");
   }
 
   auto [promise, future] = xla::MakePromise<void>();

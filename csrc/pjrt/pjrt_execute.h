@@ -59,6 +59,16 @@ enum class BufferDonationPolicy {
   kSuppress,
 };
 
+// Returns an error if any static argument's on-device layout differs from the
+// layout `executable` was compiled for. Each non-null `known_argument_shapes`
+// element supplies `argument_buffers[i]->on_device_shape()` without querying
+// PJRT.
+absl::Status ValidateArgumentLayouts(
+    const LoadedExecutableWithMetadata& executable,
+    absl::Span<xla::PjRtBuffer* absl_nullable const> argument_buffers,
+    absl::Span<const xla::Shape* absl_nullable const> known_argument_shapes =
+        {});
+
 // Launches the executable. This is a synchronous call, and will block
 // until the execution is fully enqueued (but not completed). Calls for D2H
 // on the returned buffers will block until the execution and transfer from

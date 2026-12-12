@@ -1022,6 +1022,16 @@ mlir::MlirOp SliceBatchDimensions(mlir::MlirOp self, int64_t dim,
 absl::StatusOr<mlir::MlirOp> PromoteFloatDtype(
     mlir::MlirOp op, mlir::ElementType min_precision = mlir::ElementType::F32);
 
+// Computes the number of 128-bit Philox steps consumed by generating
+// `num_elements` values of width `bit_width` bits.
+absl::StatusOr<uint64_t> ComputePhiloxStepCount(int64_t num_elements,
+                                                int64_t bit_width);
+
+// Builds an MLIR op that increments the Philox RNG state offset (element 1 of
+// the `UI64[2]` state tensor) by `step_offset`.
+[[nodiscard]] mlir::MlirOp BuildRngStepOffsetShlo(mlir::MlirOp state,
+                                                  uint64_t step_offset);
+
 // Builds an MLIR op that updates the RNG state (Philox offset) based on the
 // number of elements generated and their bit width.
 // This is used for decoupling the state update from the actual random number

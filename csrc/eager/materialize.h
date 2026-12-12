@@ -107,6 +107,13 @@ absl::StatusOr<std::vector<DeviceBufferRef>> EnqueueExecutable(
     absl::Span<const Shape> output_shapes, std::string_view task_name = "",
     BufferDonationPolicy donation_policy = BufferDonationPolicy::kAllow);
 
+// Ensures all deferred ops, background materialization/execution tasks, and
+// stream event waits queued on `(device_index, stream_id)` have been host-side
+// enqueued onto PJRT before `TpuGraphImpl` directly enqueues a resident
+// execution graph replay. Fast no-op when the stream and worker are idle.
+absl::Status FlushStreamForGraphReplay(c10::DeviceIndex device_index,
+                                       c10::StreamId stream_id);
+
 // Shuts down the materialization worker and joins its threads.
 void ShutDownMaterializationState();
 
@@ -120,6 +127,12 @@ absl::StatusOr<EventSnapshot> MaterializeStream(
     MaterializationReason reason,
     GraphSplitMode mode = GraphSplitMode::kSplitGraph,
     absl::Span<const SharedDeviceBufferList> must_materialize = {});
+
+// Flushes and synchronizes any pre-capture deferred ops, queued work, and
+// cross-stream waits on an uncaptured stream before enrolling it into an active
+// graph capture.
+absl::Status FlushStreamBeforeGraphCapture(c10::DeviceIndex device_index,
+                                           c10::StreamId stream_id);
 
 // Materializes all live tensors on the current stream.
 // This is an async operation; after the live tensor state has been evaluated,
