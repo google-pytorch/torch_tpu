@@ -1554,13 +1554,13 @@ TEST_F(DispatchScanTest,
   ASSERT_EQ(conflict_outs.size(), 1);
   const at::Tensor conflict_out = MakeTensor(std::move(conflict_outs[0]));
   EXPECT_THAT(
-      ([&] {
-        (void)ExtractMlirFromGraph(/*arg_tensors=*/{input, ortho_rhs},
-                                   /*result_tensors=*/{conflict_out},
-                                   /*use_stablehlo_bounds=*/false);
-      }),
-      ThrowsTtError(HasSubstr("expected Pallas kernels and scans in the same "
-                              "program to have the same device assignment")));
+      ExtractMlirFromGraph(/*arg_tensors=*/{input, ortho_rhs},
+                           /*result_tensors=*/{conflict_out},
+                           /*use_stablehlo_bounds=*/false)
+          .status(),
+      StatusIs(error::kInvalidArgument,
+               HasSubstr("expected Pallas kernels and scans in the same "
+                         "program to have the same device assignment")));
 }
 
 TEST_F(DispatchScanTest, ExtractMlirFromGraphHandlesPlainAndErrorStatuses) {

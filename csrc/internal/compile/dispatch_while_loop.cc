@@ -50,6 +50,7 @@
 #include "csrc/common/utils.h"
 #include "csrc/eager/current_stream.h"
 #include "csrc/eager/device_assignment.h"
+#include "csrc/eager/device_assignment_pipeline.h"
 #include "csrc/eager/device_buffer.h"
 #include "csrc/eager/device_buffer_utils.h"
 #include "csrc/eager/op_dispatcher.h"
@@ -173,12 +174,14 @@ absl::StatusOr<mlir::func::FuncOp> LookupAndValidateModuleStructure(
       module != nullptr && module->get() != nullptr, error::kInvalidArgument)
       << label << " must not be null";
   const DeviceAssignment& da = module->device_assignment();
-  // TODO: b/586640131 - Resolve and forward device_assignment across
-  // cond_module and body_module for multi-device / Pallas support.
-  TT_RET_CHECK(
-      da.local.empty() && da.global.empty() && !da.contains_pallas_kernel,
-      error::kPythonNotImplementedError)
-      << label << " with non-empty device_assignment is not yet supported";
+  TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=Extracted modules only populate global
+                 // or contains_pallas_kernel with a non-empty local
+                 // device_assignment.
+      !da.local.empty() || (da.global.empty() && !da.contains_pallas_kernel),
+      error::kInternal)
+      << label
+      << " cannot set global device_assignment or Pallas kernel flag when "
+         "local device_assignment is empty";
 
   mlir::ModuleOp src_mod = module->get();
   TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=build_mlir emits modules without
@@ -452,15 +455,53 @@ absl::StatusOr<Indices> ExtractDonatedCarryIndices(
   return donated_indices;
 }
 
+absl::StatusOr<DeviceAssignment> ResolveWhileLoopDeviceAssignment(
+    const DeviceAssignment& cond_da, const DeviceAssignment& body_da) {
+  llvm::SmallVector<OpDeviceAssignment, 2> ops;
+  llvm::SmallVector<PallasDeviceAssignment, 2> pallas_ops;
+  const auto add_da = [&ops, &pallas_ops](const DeviceAssignment& da) {
+    if (da.local.empty()) {
+      return;
+    }
+    if (da.contains_pallas_kernel) {
+      pallas_ops.push_back(PallasDeviceAssignment{da.local});
+    } else {
+      ops.push_back(OpDeviceAssignment{
+          .op_name = OpName::kTorchTpuInternalWhileLoop,
+          .device_assignment = da.local,
+          .global_device_assignment = da.global,
+      });
+    }
+  };
+  add_da(cond_da);
+  add_da(body_da);
+  TT_ASSIGN_OR_RETURN(DeviceAssignment resolved,
+                      ResolveCombinedDeviceAssignment(ops, pallas_ops),
+                      _.SetPrepend()
+                          << "failed to reconcile cond_fn device assignment "
+                          << ToString(cond_da.local)
+                          << " with body_fn device assignment "
+                          << ToString(body_da.local) << ": ");
+  return resolved;
+}
+
+struct WhileLoopBuildParams {
+  std::string cond_bytecode;
+  std::string body_bytecode;
+  DeviceAssignment cond_da;
+  DeviceAssignment body_da;
+  std::vector<int64_t> resolved_da_local;  // INT_VEC_OK
+  size_t num_carries = 0;
+};
+
 absl::StatusOr<DynamicMlirOpResults> BuildWhileLoop(
-    mlir::MlirBuilder& builder, const std::string_view cond_bytecode,
-    const std::string_view body_bytecode, const size_t num_carries,
+    mlir::MlirBuilder& builder, const WhileLoopBuildParams& params,
     const absl::Span<const mlir::MlirOp> op_inputs) {
   mlir::MLIRContext& context = builder.getContext();
   mlir::OwningOpRef<mlir::ModuleOp> cond_mod =
-      ParseSerializedWhileModule(context, cond_bytecode);
+      ParseSerializedWhileModule(context, params.cond_bytecode);
   mlir::OwningOpRef<mlir::ModuleOp> body_mod =
-      ParseSerializedWhileModule(context, body_bytecode);
+      ParseSerializedWhileModule(context, params.body_bytecode);
   mlir::func::FuncOp cond_main = LookupSerializedMain(*cond_mod);
   mlir::func::FuncOp body_main = LookupSerializedMain(*body_mod);
   ABSL_CHECK(  // CRASH_OK=Both validated against identical inputs at dispatch.
@@ -470,9 +511,20 @@ absl::StatusOr<DynamicMlirOpResults> BuildWhileLoop(
   TT_RETURN_IF_ERROR(
       ValidateLoweredInputsMatch(cond_main, "cond_module", op_inputs));
 
+  // Reconcile each region module's collectives (including any private helper
+  // functions) into `resolved_da_local` before cloning into the `WhileOp` and
+  // parent module. Any further outer-program permutation or tiling is applied
+  // by `Traversal::BuildMlirModule`.
+  TT_RETURN_IF_ERROR(RewriteAndTileOperationForSubgroup(
+      cond_mod->getOperation(), params.cond_da.local, params.resolved_da_local,
+      params.cond_da.global));
+  TT_RETURN_IF_ERROR(RewriteAndTileOperationForSubgroup(
+      body_mod->getOperation(), params.body_da.local, params.resolved_da_local,
+      params.body_da.global));
+
   llvm::SmallVector<mlir::Value> carry_operands;
-  carry_operands.reserve(num_carries);
-  for (size_t i = 0; i < num_carries; ++i) {
+  carry_operands.reserve(params.num_carries);
+  for (size_t i = 0; i < params.num_carries; ++i) {
     carry_operands.push_back(op_inputs[i].getValue());
   }
   auto while_op = mlir::stablehlo::WhileOp::create(
@@ -480,20 +532,134 @@ absl::StatusOr<DynamicMlirOpResults> BuildWhileLoop(
 
   mlir::SymbolTable dst_st(GetModuleOp(builder));
   const absl::Span<const mlir::MlirOp> additional_ops =
-      op_inputs.subspan(num_carries);
+      op_inputs.subspan(params.num_carries);
   TT_RETURN_IF_ERROR(PopulateWhileRegion(builder, dst_st, while_op.getCond(),
                                          *cond_mod, cond_main, additional_ops));
   TT_RETURN_IF_ERROR(PopulateWhileRegion(builder, dst_st, while_op.getBody(),
                                          *body_mod, body_main, additional_ops));
 
   DynamicMlirOpResults results;
-  results.reserve(num_carries);
-  for (size_t i = 0; i < num_carries; ++i) {
+  results.reserve(params.num_carries);
+  for (size_t i = 0; i < params.num_carries; ++i) {
     results.push_back(mlir::MlirOp(builder, while_op.getResult(i)));
   }
   return results;
 }
 
+absl::Status ValidateWhileLoopModuleSignatures(mlir::func::FuncOp cond_main,
+                                               mlir::func::FuncOp body_main,
+                                               const size_t num_carries) {
+  TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=while_loop.py passes 1 cond result
+                 // to build_mlir.
+      cond_main.getNumResults() == 1, error::kInvalidArgument)
+      << "expected cond_module @main to return 1 result, got "
+      << cond_main.getNumResults();
+  const mlir::Type cond_result_type = cond_main.getResultTypes()[0];
+  const auto cond_ranked =
+      mlir::dyn_cast<mlir::RankedTensorType>(cond_result_type);
+  TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=Validated earlier by while_loop.py.
+      cond_ranked != nullptr && cond_ranked.getRank() == 0 &&
+          cond_ranked.getElementType().isSignlessInteger(1) &&
+          cond_ranked.getEncoding() == nullptr,
+      error::kInvalidArgument)
+      << "expected cond_module @main result to be 0D bool tensor, got "
+      << FormatTensorType(cond_result_type);
+
+  TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=Validated earlier by while_loop.py.
+      body_main.getNumResults() == num_carries, error::kInvalidArgument)
+      << "expected body_module @main to return "
+      << FormatCount(static_cast<int64_t>(num_carries), "result", "results")
+      << ", got " << body_main.getNumResults();
+  const mlir::ArrayRef<mlir::Type> body_args = body_main.getArgumentTypes();
+  const mlir::ArrayRef<mlir::Type> body_results = body_main.getResultTypes();
+  for (size_t i = 0; i < num_carries; ++i) {
+    TT_RET_CHECK(body_results[i] == body_args[i], error::kInvalidArgument)
+        << "expected body_module @main result " << i << " to be "
+        << FormatTensorType(body_args[i]) << ", got "
+        << FormatTensorType(body_results[i]);
+  }
+  return absl::OkStatus();
+}
+
+absl::StatusOr<c10::DeviceIndex> ValidateTensorDevice(
+    const at::Tensor& tensor,
+    const std::optional<c10::DeviceIndex> expected_device_index) {
+  constexpr c10::DeviceType kExpectedDeviceType = GetPrivateUse1DeviceType();
+  TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=Validated earlier by while_loop.py.
+      tensor.defined(), error::kInvalidArgument)
+      << "tensor is undefined";
+  TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=Validated earlier by while_loop.py.
+      tensor.device().type() == kExpectedDeviceType, error::kInvalidArgument)
+      << "expected tensor to be on " << GetPrivateUse1DeviceDebugName()
+      << ", got " << tensor.device().str();
+  const c10::DeviceIndex idx = tensor.device().index();
+  TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=PyTorch TPU tensors have valid
+                 // device indices in [0, kMaxDevices).
+      idx >= 0 && idx < kMaxDevices, error::kInvalidArgument)
+      << "expected tensor device index in [0, " << kMaxDevices << "), got "
+      << static_cast<int>(idx);
+  if (expected_device_index.has_value()) {
+    TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=Validated earlier by
+                   // while_loop.py.
+        idx == *expected_device_index, error::kInvalidArgument)
+        << "expected all inputs to be on the same device, got "
+        << GetPrivateUse1DeviceDebugName() << ":"
+        << static_cast<int>(*expected_device_index) << " and "
+        << GetPrivateUse1DeviceDebugName() << ":" << static_cast<int>(idx);
+  }
+  return idx;
+}
+
+absl::StatusOr<c10::DeviceIndex> ValidateAndResolveCommonDeviceIndex(
+    const absl::Span<const at::Tensor> carries,
+    const absl::Span<const at::Tensor> additional_inputs) {
+  std::optional<c10::DeviceIndex> device_index;
+  for (const at::Tensor& carry : carries) {
+    TT_ASSIGN_OR_RETURN(device_index,
+                        ValidateTensorDevice(carry, device_index));
+  }
+  for (const at::Tensor& additional : additional_inputs) {
+    TT_ASSIGN_OR_RETURN(device_index,
+                        ValidateTensorDevice(additional, device_index));
+  }
+  ABSL_CHECK(device_index.has_value())  // CRASH_OK=carries is non-empty.
+      << "Expected at least 1 carry tensor. This is a TorchTPU bug.";
+  return *device_index;
+}
+
+absl::StatusOr<OpParamCacheKeys> BuildWhileLoopCacheKeys(
+    const ContextedModule& cond_module, const ContextedModule& body_module,
+    const DeviceAssignment& resolved_da, const bool rewrite_cond,
+    const bool rewrite_body) {
+  const DeviceAssignment& cond_da = cond_module.device_assignment();
+  const DeviceAssignment& body_da = body_module.device_assignment();
+  // `Traversal::BuildGraphKey` hashes `resolved_da.local` and
+  // `resolved_da.global` from `DeferredOp::device_assignment`, so record
+  // `contains_pallas_kernel` plus any pre-rewrite region device assignments
+  // that alter the collectives emitted by `BuildWhileLoop`.
+  OpParamCacheKeysBuilder cache_keys_builder;
+  cache_keys_builder
+      .SetParam("cond_mlir", FingerprintModuleForCacheKey(cond_module.get()))
+      .SetParam("body_mlir", FingerprintModuleForCacheKey(body_module.get()))
+      .SetParam("contains_pallas_kernel", resolved_da.contains_pallas_kernel);
+  if (rewrite_cond) {
+    cache_keys_builder.SetParam("cond_device_assignment", cond_da.local);
+    // `SetParam` drops empty vectors, so only skip `global == local` to
+    // canonicalize explicit global layouts equal to local.
+    if (cond_da.global != cond_da.local) {
+      cache_keys_builder.SetParam("cond_global_device_assignment",
+                                  cond_da.global);
+    }
+  }
+  if (rewrite_body) {
+    cache_keys_builder.SetParam("body_device_assignment", body_da.local);
+    if (body_da.global != body_da.local) {
+      cache_keys_builder.SetParam("body_global_device_assignment",
+                                  body_da.global);
+    }
+  }
+  return *std::move(cache_keys_builder);
+}
 }  // namespace
 
 absl::StatusOr<bool> HasDynamicShapeWithoutMaterializing(
@@ -544,80 +710,20 @@ std::vector<at::Tensor> PyCreateWhileLoopOp(
                      LookupAndValidateModuleStructure(
                          body_module, "body_module", total_inputs));
 
-  TT_CHECK_THROW(  // ERROR_COV_INFEASIBLE=while_loop.py passes 1 cond result
-                   // to build_mlir.
-      cond_main.getNumResults() == 1, error::kInvalidArgument)
-      << "expected cond_module @main to return 1 result, got "
-      << cond_main.getNumResults();
-  const mlir::Type cond_result_type = cond_main.getResultTypes()[0];
-  const auto cond_ranked =
-      mlir::dyn_cast<mlir::RankedTensorType>(cond_result_type);
-  TT_CHECK_THROW(  // ERROR_COV_INFEASIBLE=Validated earlier by while_loop.py.
-      cond_ranked != nullptr && cond_ranked.getRank() == 0 &&
-          cond_ranked.getElementType().isSignlessInteger(1) &&
-          cond_ranked.getEncoding() == nullptr,
-      error::kInvalidArgument)
-      << "expected cond_module @main result to be 0D bool tensor, got "
-      << FormatTensorType(cond_result_type);
-
-  TT_CHECK_THROW(  // ERROR_COV_INFEASIBLE=Validated earlier by while_loop.py.
-      body_main.getNumResults() == num_carries, error::kInvalidArgument)
-      << "expected body_module @main to return "
-      << FormatCount(static_cast<int64_t>(num_carries), "result", "results")
-      << ", got " << body_main.getNumResults();
-  const mlir::ArrayRef<mlir::Type> body_args = body_main.getArgumentTypes();
-  const mlir::ArrayRef<mlir::Type> body_results = body_main.getResultTypes();
-  for (size_t i = 0; i < num_carries; ++i) {
-    TT_CHECK_THROW(body_results[i] == body_args[i], error::kInvalidArgument)
-        << "expected body_module @main result " << i << " to be "
-        << FormatTensorType(body_args[i]) << ", got "
-        << FormatTensorType(body_results[i]);
-  }
+  TT_THROW_IF_ERROR(
+      ValidateWhileLoopModuleSignatures(cond_main, body_main, num_carries));
 
   // Validate TPU device membership and determine the common `device_index`
   // before `GetBuffers(...)`, so view materialization runs with the target
   // device active.
-  constexpr c10::DeviceType kExpectedDeviceType = GetPrivateUse1DeviceType();
-  std::optional<c10::DeviceIndex> device_index;
-  auto validate_tensor_device =
-      [&device_index](const at::Tensor& tensor) -> absl::Status {
-    TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=Validated earlier by while_loop.py.
-        tensor.defined(), error::kInvalidArgument)
-        << "tensor is undefined";
-    TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=Validated earlier by while_loop.py.
-        tensor.device().type() == kExpectedDeviceType, error::kInvalidArgument)
-        << "expected tensor to be on " << GetPrivateUse1DeviceDebugName()
-        << ", got " << tensor.device().str();
-    const c10::DeviceIndex idx = tensor.device().index();
-    TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=PyTorch TPU tensors have valid
-                   // device indices in [0, kMaxDevices).
-        idx >= 0 && idx < kMaxDevices, error::kInvalidArgument)
-        << "expected tensor device index in [0, " << kMaxDevices << "), got "
-        << static_cast<int>(idx);
-    if (!device_index.has_value()) {
-      device_index = idx;
-    } else {
-      TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=Validated earlier by
-                     // while_loop.py.
-          idx == *device_index, error::kInvalidArgument)
-          << "expected all inputs to be on the same device, got "
-          << GetPrivateUse1DeviceDebugName() << ":"
-          << static_cast<int>(*device_index) << " and "
-          << GetPrivateUse1DeviceDebugName() << ":" << static_cast<int>(idx);
-    }
-    return absl::OkStatus();
-  };
-  for (const at::Tensor& carry : carries) {
-    TT_THROW_IF_ERROR(validate_tensor_device(carry));
-  }
-  for (const at::Tensor& additional : additional_inputs) {
-    TT_THROW_IF_ERROR(validate_tensor_device(additional));
-  }
+  TT_ASSIGN_OR_THROW(
+      const c10::DeviceIndex device_index,
+      ValidateAndResolveCommonDeviceIndex(carries, additional_inputs));
 
   // Ensure both view materialization in `GetBuffers` and the deferred
   // `DeviceBufferList` inherit the inputs' device index and active stream.
   const c10::DeviceIndex prev_device_index =
-      ExchangeCurrentDeviceIndex(*device_index);
+      ExchangeCurrentDeviceIndex(device_index);
   const absl::Cleanup restore_device_index = [prev_device_index] {
     ExchangeCurrentDeviceIndex(prev_device_index);
   };
@@ -633,10 +739,10 @@ std::vector<at::Tensor> PyCreateWhileLoopOp(
   for (size_t i = 0; i < input_refs.size(); ++i) {
     TT_CHECK_THROW(  // ERROR_COV_INFEASIBLE=Requires cross-device storage slot
                      // mismatch without a DeviceGuard.
-        input_refs[i].device_index() == *device_index, error::kInvalidArgument)
+        input_refs[i].device_index() == device_index, error::kInvalidArgument)
         << "expected input " << i << " buffer device to match tensor device "
         << GetPrivateUse1DeviceDebugName() << ":"
-        << static_cast<int>(*device_index) << ", got "
+        << static_cast<int>(device_index) << ", got "
         << GetPrivateUse1DeviceDebugName() << ":"
         << static_cast<int>(input_refs[i].device_index());
     TT_CHECK_THROW(  // ERROR_COV_INFEASIBLE=Validated earlier by while_loop.py.
@@ -660,13 +766,18 @@ std::vector<at::Tensor> PyCreateWhileLoopOp(
                                input_refs[i].shape().dtype());
   }
 
+  const DeviceAssignment& cond_da = cond_module->device_assignment();
+  const DeviceAssignment& body_da = body_module->device_assignment();
+  TT_ASSIGN_OR_THROW(DeviceAssignment resolved_da,
+                     ResolveWhileLoopDeviceAssignment(cond_da, body_da));
+
+  const bool rewrite_cond = cond_da.local != resolved_da.local;
+  const bool rewrite_body = body_da.local != resolved_da.local;
+
   TT_ASSIGN_OR_THROW(
       OpParamCacheKeys op_param_cache_keys,
-      *(OpParamCacheKeysBuilder()
-            .SetParam("cond_mlir",
-                      FingerprintModuleForCacheKey(cond_module->get()))
-            .SetParam("body_mlir",
-                      FingerprintModuleForCacheKey(body_module->get()))));
+      BuildWhileLoopCacheKeys(*cond_module, *body_module, resolved_da,
+                              rewrite_cond, rewrite_body));
   // Snapshot bytecode eagerly to isolate deferred lowering on background
   // compilation threads from any later mutations to the caller's
   // `ContextedModule` (e.g. `compile_mlir`).
@@ -681,13 +792,22 @@ std::vector<at::Tensor> PyCreateWhileLoopOp(
                      ExtractDonatedCarryIndices(body_main, carries,
                                                 additional_inputs, input_refs));
 
-  auto op_builder = [cond_bytecode = std::move(cond_bytecode),
-                     body_bytecode = std::move(body_bytecode),
-                     num_carries](mlir::MlirBuilder& builder,
-                                  const absl::Span<mlir::MlirOp> op_inputs)
+  WhileLoopBuildParams build_params{
+      .cond_bytecode = std::move(cond_bytecode),
+      .body_bytecode = std::move(body_bytecode),
+      .cond_da = rewrite_cond ? cond_da : DeviceAssignment{},
+      .body_da = rewrite_body ? body_da : DeviceAssignment{},
+      .resolved_da_local = (rewrite_cond || rewrite_body)
+                               ? resolved_da.local
+                               : std::vector<int64_t>{},  // INT_VEC_OK
+      .num_carries = num_carries,
+  };
+
+  auto op_builder = [build_params = std::move(build_params)](
+                        mlir::MlirBuilder& builder,
+                        const absl::Span<mlir::MlirOp> op_inputs)
       -> absl::StatusOr<DynamicMlirOpResults> {
-    return BuildWhileLoop(builder, cond_bytecode, body_bytecode, num_carries,
-                          op_inputs);
+    return BuildWhileLoop(builder, build_params, op_inputs);
   };
 
   TT_ASSIGN_OR_THROW(
@@ -699,6 +819,7 @@ std::vector<at::Tensor> PyCreateWhileLoopOp(
           .inputs = std::move(input_refs),
           .output_shapes = std::move(output_shapes),
           .donated_indices = std::move(donated_indices),
+          .device_assignment = std::move(resolved_da),
       }));
 
   std::vector<at::Tensor> result_tensors;

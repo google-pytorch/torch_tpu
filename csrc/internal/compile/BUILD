@@ -276,6 +276,7 @@ torch_tpu_cc_library(
         "//csrc/common:utils",
         "//csrc/eager:current_stream",
         "//csrc/eager:device_assignment",
+        "//csrc/eager:device_assignment_pipeline",
         "//csrc/eager:device_buffer",
         "//csrc/eager:device_buffer_utils",
         "//csrc/eager:op_dispatcher",

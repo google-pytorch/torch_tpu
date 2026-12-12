@@ -974,23 +974,46 @@ def run_conflicting_device_assignments_error() -> None:
   with et.assert_raises_message(RuntimeError, tpu=expected_msg):
     _ = conflicting_fn(x).cpu()
 
-  @torch.tpu.distributed.spmd_safe
-  def while_loop_collective_fn(step0: torch.Tensor, v: torch.Tensor):
-    def body_fn(s, acc):
-      dist.all_reduce(acc)
-      return s + 1, acc
+  # Mirror conflicting Pallas meshes across while_loop cond_fn and body_fn.
+  while_k1 = pallas.jax_op(
+      "custom::while_k1",
+      add_one,
+      mesh=mesh1,
+      input_partition_specs=[P()],
+      output_partition_specs=[P()],
+  )
+  while_k2 = pallas.jax_op(
+      "custom::while_k2",
+      add_one,
+      mesh=mesh2,
+      input_partition_specs=[P()],
+      output_partition_specs=[P()],
+  )
 
-    return torch.ops.higher_order.while_loop(
-        lambda s, acc: s < 1, body_fn, (step0, v), ()
+  @torch.tpu.distributed.spmd_safe
+  def while_loop_conflict_fn(step0: torch.Tensor, a: torch.Tensor):
+    return torch.while_loop(
+        lambda s, v: torch.all(while_k1(v) > 0.0) & (s < 1),
+        lambda s, v: (s + 1, while_k2(v)),
+        (step0, a),
     )
 
+  while_conflict_msg = re.compile(
+      r".*failed to reconcile cond_fn device assignment \[.*\] with"
+      r" body_fn device assignment \[.*\]: .*expected Pallas kernels and"
+      r" scans in the same program to have the same device assignment.*",
+      re.DOTALL,
+  )
   step0 = torch.tensor(0, dtype=torch.int32, device="tpu")
-  with et.assert_raises_message(
-      NotImplementedError,
-      tpu="""create_while_loop_op(): body_module with non-empty device_assignment is not yet supported""",
-  ):
-    _ = while_loop_collective_fn(step0, x)
+  with execution_mode.set_eager_mode(execution_mode.EagerMode.DEFER_NEVER):
+    with et.assert_raises_message(RuntimeError, tpu=while_conflict_msg):
+      _ = while_loop_conflict_fn(step0, x)
 
+  compiled_while_conflict = torch.compile(
+      while_loop_conflict_fn, backend="tpu", fullgraph=True, dynamic=False
+  )
+  with et.assert_raises_message(RuntimeError, tpu=while_conflict_msg):
+    _ = compiled_while_conflict(step0, x)
 
 def run_all_to_all_single_dtype_error() -> None:
   input_tensor = torch.ones((1, 2), dtype=torch.float64, device="tpu")

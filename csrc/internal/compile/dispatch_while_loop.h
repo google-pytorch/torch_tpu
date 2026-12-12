@@ -40,10 +40,10 @@ absl::StatusOr<bool> HasDynamicShapeWithoutMaterializing(
 // `additional_inputs` to an inline `stablehlo.while` with regions cloned from
 // `cond_module`'s and `body_module`'s `@main` functions.
 //
-// Preconditions (v1):
+// Preconditions:
 // - `carries` is non-empty, and all inputs (`carries` and `additional_inputs`)
 //   live on the same TPU device without `is_pinned_host()`.
-// - Both `cond_module` and `body_module` have an empty `DeviceAssignment`, no
+// - `cond_module` and `body_module` have compatible `DeviceAssignment`s, no
 //   module or `@main` attributes, no `@main` result attributes, only optional
 //   `jax.buffer_donor` on `@main` arguments, no references to `@main`, and only
 //   defined `func.func` helpers alongside `@main`.
@@ -52,6 +52,13 @@ absl::StatusOr<bool> HasDynamicShapeWithoutMaterializing(
 //   `@main` must return a single 0D `i1` tensor (`tensor<i1>`), and
 //   `body_module`'s `@main` must return `carries.size()` tensors matching the
 //   carry argument types.
+//
+// Device assignment: resolves `cond_module` and `body_module`
+// `DeviceAssignment`s via `ResolveCombinedDeviceAssignment` (with any Pallas
+// `DeviceAssignment` acting as the authoritative anchor), rewrites or tiles
+// subgroup collectives in each region to match before lowering, and forwards
+// the resolved assignment onto the returned deferred op so enclosing programs
+// incorporate it. Incompatible assignments throw naming both regions.
 //
 // Loop-invariant `additional_inputs` are captured from the enclosing scope
 // rather than threaded through `stablehlo.while` operands, and are never

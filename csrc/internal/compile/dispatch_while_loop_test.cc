@@ -65,6 +65,7 @@
 #include "gtest/gtest.h"
 #include "llvm/ADT/SmallVector.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
+#include "mlir/IR/Block.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/BuiltinOps.h"
@@ -72,6 +73,8 @@
 #include "mlir/IR/MLIRContext.h"
 #include "mlir/IR/OwningOpRef.h"
 #include "mlir/IR/SymbolTable.h"
+#include "mlir/IR/Types.h"
+#include "mlir/IR/Value.h"
 #include "mlir/IR/Verifier.h"
 #include "mlir/Parser/Parser.h"
 #include "mlir/Support/LLVM.h"
@@ -86,6 +89,7 @@ namespace {
 using ::absl_testing::IsOk;
 using ::absl_testing::IsOkAndHolds;
 using ::absl_testing::StatusIs;
+using ::testing::AllOf;
 using ::testing::ElementsAre;
 using ::testing::ElementsAreArray;
 using ::testing::HasSubstr;
@@ -207,6 +211,15 @@ class DispatchWhileLoopTest : public testing::Test {
     ABSL_CHECK_OK(buf);
     ABSL_CHECK(buf->deferred_op() != nullptr);
     return buf->deferred_op()->op_param_cache_keys().Clone();
+  }
+
+  // Materializes `ElementsAttrRange` into a `std::vector<int64_t>` so older
+  // OSS gmock `ElementsAre` matchers (which require `Container::value_type`)
+  // compile cleanly. Replica groups hold device IDs, not tensor dimensions.
+  [[nodiscard]] static std::vector<int64_t>  // INT_VEC_OK
+  ReplicaGroupValues(mlir::DenseIntElementsAttr rg) {
+    const auto vals = rg.getValues<int64_t>();
+    return std::vector<int64_t>(vals.begin(), vals.end());  // INT_VEC_OK
   }
 
  private:
@@ -1342,8 +1355,7 @@ TEST_F(DispatchWhileLoopTest,
               ElementsAre(1));
 }
 
-TEST_F(DispatchWhileLoopTest,
-       ExtractMlirFromGraphPropagatesDeviceAssignmentToWhileLoopGuard) {
+TEST_F(DispatchWhileLoopTest, ForwardsExtractedDeviceAssignmentAndGlobalCoset) {
   const at::Tensor i = MakePlaceholder({}, mlir::ElementType::I32);
   const at::Tensor x = MakePlaceholder({2, 3}, mlir::ElementType::F32);
   TT_ASSERT_OK_AND_ASSIGN(const DeviceBufferRef i_buf, GetBuffer(i));
@@ -1378,7 +1390,8 @@ TEST_F(DispatchWhileLoopTest,
   };
 
   // Collective DeviceAssignment (with wider global layout) propagated by
-  // ExtractMlirFromGraph.
+  // ExtractMlirFromGraph is forwarded onto the while_loop deferred op and
+  // preserved through outer ExtractMlirFromGraph.
   TT_ASSERT_OK_AND_ASSIGN(
       const std::shared_ptr<ContextedModule> collective_body,
       build_extracted_body(
@@ -1389,31 +1402,758 @@ TEST_F(DispatchWhileLoopTest,
   EXPECT_FALSE(collective_body->device_assignment().contains_pallas_kernel);
 
   const std::shared_ptr<ContextedModule> cond = CreateModule(kBasicCondMlir);
-  EXPECT_THAT(
-      [&] {
-        RunWithApiErrorHandling("create_while_loop_op", &PyCreateWhileLoopOp,
-                                std::vector<at::Tensor>{i, x},
-                                std::vector<at::Tensor>{}, cond,
-                                collective_body);
-      },
-      ThrowsMessage<c10::NotImplementedError>(
-          HasSubstr("body_module with non-empty device_assignment")));
+  const std::vector<at::Tensor> collective_results =
+      PyCreateWhileLoopOp({i, x}, {}, cond, collective_body);
+  ASSERT_EQ(collective_results.size(), 2);
+  TT_ASSERT_OK_AND_ASSIGN(const DeviceBufferRef col_buf,
+                          GetBuffer(collective_results[0]));
+  EXPECT_THAT(col_buf.deferred_op()->device_assignment(), ElementsAre(0, 1));
+  EXPECT_THAT(col_buf.deferred_op()->global_device_assignment(),
+              ElementsAre(0, 1, 2, 3));
+  EXPECT_FALSE(col_buf.deferred_op()->contains_pallas_kernel());
 
-  // Pallas DeviceAssignment propagated by ExtractMlirFromGraph.
+  TT_ASSERT_OK_AND_ASSIGN(const ContextedModule outer_col_mod,
+                          ExtractMlirFromGraph({i, x}, collective_results,
+                                               /*use_stablehlo_bounds=*/false));
+  EXPECT_THAT(outer_col_mod.device_assignment().local, ElementsAre(0, 1));
+  EXPECT_THAT(outer_col_mod.device_assignment().global,
+              ElementsAre(0, 1, 2, 3));
+  EXPECT_FALSE(outer_col_mod.device_assignment().contains_pallas_kernel);
+
+  // Cond-only DeviceAssignment is also forwarded when body has empty DA.
+  const std::shared_ptr<ContextedModule> cond_with_da =
+      CreateModule(kBasicCondMlir);
+  cond_with_da->set_device_assignment(
+      DeviceAssignment(/*local=*/{2, 3}, /*global=*/{0, 1, 2, 3}));
+  const std::vector<at::Tensor> cond_da_results = PyCreateWhileLoopOp(
+      {i, x}, {}, cond_with_da, CreateModule(kBasicBodyMlir));
+  TT_ASSERT_OK_AND_ASSIGN(const DeviceBufferRef cond_da_buf,
+                          GetBuffer(cond_da_results[0]));
+  EXPECT_THAT(cond_da_buf.deferred_op()->device_assignment(),
+              ElementsAre(2, 3));
+  EXPECT_THAT(cond_da_buf.deferred_op()->global_device_assignment(),
+              ElementsAre(0, 1, 2, 3));
+  EXPECT_FALSE(cond_da_buf.deferred_op()->contains_pallas_kernel());
+
+  // Pallas DeviceAssignment propagated by ExtractMlirFromGraph is forwarded
+  // with contains_pallas_kernel=true and empty global layout.
   TT_ASSERT_OK_AND_ASSIGN(
       const std::shared_ptr<ContextedModule> pallas_body,
-      build_extracted_body(DeviceAssignment(/*local=*/{0, 1}, /*global=*/{},
+      build_extracted_body(DeviceAssignment(/*local=*/{0, 2, 1, 3},
+                                            /*global=*/{},
                                             /*contains_pallas_kernel=*/true)));
-  EXPECT_THAT(pallas_body->device_assignment().local, ElementsAre(0, 1));
-  EXPECT_TRUE(pallas_body->device_assignment().contains_pallas_kernel);
+  const std::vector<at::Tensor> pallas_results =
+      PyCreateWhileLoopOp({i, x}, {}, cond, pallas_body);
+  TT_ASSERT_OK_AND_ASSIGN(const DeviceBufferRef pal_buf,
+                          GetBuffer(pallas_results[0]));
+  EXPECT_THAT(pal_buf.deferred_op()->device_assignment(),
+              ElementsAre(0, 2, 1, 3));
+  EXPECT_TRUE(pal_buf.deferred_op()->global_device_assignment().empty());
+  EXPECT_TRUE(pal_buf.deferred_op()->contains_pallas_kernel());
+}
+
+TEST_F(DispatchWhileLoopTest,
+       RewritesCollectivesInCondAndBodyWhenPallasAnchorsPermutedAssignment) {
+  constexpr std::string_view kCondWithCollectivesMlir = R"mlir(
+    module {
+      func.func private @helper(%x: tensor<2x3xf32>) -> tensor<2x3xf32> {
+        %p = "stablehlo.collective_permute"(%x) {
+          source_target_pairs = dense<[[0, 1], [1, 2], [2, 3], [3, 0]]> : tensor<4x2xi64>
+        } : (tensor<2x3xf32>) -> tensor<2x3xf32>
+        %c = stablehlo.custom_call @collective_helper(%p) {
+          api_version = 4 : i32,
+          backend_config = {replica_groups = dense<[[0, 1], [2, 3]]> : tensor<2x2xi64>}
+        } : (tensor<2x3xf32>) -> tensor<2x3xf32>
+        return %c : tensor<2x3xf32>
+      }
+      func.func @main(%i: tensor<i32>, %x: tensor<2x3xf32>) -> tensor<i1> {
+        %h = func.call @helper(%x) : (tensor<2x3xf32>) -> tensor<2x3xf32>
+        %g = "stablehlo.all_gather"(%h) {
+          all_gather_dim = 0 : i64,
+          replica_groups = dense<[[0, 1, 2, 3]]> : tensor<1x4xi64>
+        } : (tensor<2x3xf32>) -> tensor<8x3xf32>
+        %limit = stablehlo.constant dense<3> : tensor<i32>
+        %pred = stablehlo.compare LT, %i, %limit : (tensor<i32>, tensor<i32>) -> tensor<i1>
+        return %pred : tensor<i1>
+      }
+    }
+  )mlir";
+  constexpr std::string_view kBodyWithCollectiveMlir = R"mlir(
+    module {
+      func.func @main(%i: tensor<i32>, %x: tensor<2x3xf32>) -> (tensor<i32>, tensor<2x3xf32>) {
+        %p = "stablehlo.collective_permute"(%x) {
+          source_target_pairs = dense<[[0, 1], [1, 2], [2, 3], [3, 0]]> : tensor<4x2xi64>
+        } : (tensor<2x3xf32>) -> tensor<2x3xf32>
+        return %i, %p : tensor<i32>, tensor<2x3xf32>
+      }
+    }
+  )mlir";
+
+  const at::Tensor i = MakePlaceholder({}, mlir::ElementType::I32);
+  const at::Tensor x = MakePlaceholder({2, 3}, mlir::ElementType::F32);
+
+  // Case 1: Pallas anchor in body ({0, 2, 1, 3}) rewrites cond collectives
+  // (rank 0->0, 1->2, 2->1, 3->3) in both @main and private helper.
+  const std::shared_ptr<ContextedModule> cond_mod =
+      CreateModule(kCondWithCollectivesMlir);
+  cond_mod->set_device_assignment(
+      DeviceAssignment(/*local=*/{0, 1, 2, 3}, /*global=*/{0, 1, 2, 3}));
+  const std::shared_ptr<ContextedModule> pallas_body =
+      CreateModule(kBasicBodyMlir);
+  pallas_body->set_device_assignment(DeviceAssignment(
+      /*local=*/{0, 2, 1, 3}, /*global=*/{}, /*contains_pallas_kernel=*/true));
+
+  const std::vector<at::Tensor> res1 =
+      PyCreateWhileLoopOp({i, x}, {}, cond_mod, pallas_body);
+  TT_ASSERT_OK_AND_ASSIGN(const DeviceBufferRef buf1, GetBuffer(res1[0]));
+  EXPECT_THAT(buf1.deferred_op()->device_assignment(), ElementsAre(0, 2, 1, 3));
+  EXPECT_TRUE(buf1.deferred_op()->contains_pallas_kernel());
+
+  const LoweringResults lowered1 =
+      LowerToModule({i, x}, buf1.deferred_op().get());
+  ASSERT_THAT(lowered1.results, IsOk());
+  EXPECT_TRUE(mlir::succeeded(mlir::verify(*lowered1.module)));
+  const std::string ir1 = DebugString(*lowered1.module);
+  EXPECT_THAT(ir1, HasSubstr("replica_groups = dense<[[0, 2, 1, 3]]>"));
+  EXPECT_THAT(
+      ir1,
+      HasSubstr(
+          "source_target_pairs = dense<[[0, 2], [2, 1], [1, 3], [3, 0]]>"));
+  EXPECT_THAT(ir1, HasSubstr("replica_groups = dense<[[0, 2], [1, 3]]>"));
+
+  // Case 2: Pallas anchor in cond ({0, 2, 1, 3}) rewrites body collectives.
+  const std::shared_ptr<ContextedModule> pallas_cond =
+      CreateModule(kBasicCondMlir);
+  pallas_cond->set_device_assignment(DeviceAssignment(
+      /*local=*/{0, 2, 1, 3}, /*global=*/{}, /*contains_pallas_kernel=*/true));
+  const std::shared_ptr<ContextedModule> body_mod =
+      CreateModule(kBodyWithCollectiveMlir);
+  body_mod->set_device_assignment(
+      DeviceAssignment(/*local=*/{0, 1, 2, 3}, /*global=*/{0, 1, 2, 3}));
+
+  const std::vector<at::Tensor> res2 =
+      PyCreateWhileLoopOp({i, x}, {}, pallas_cond, body_mod);
+  TT_ASSERT_OK_AND_ASSIGN(const DeviceBufferRef buf2, GetBuffer(res2[0]));
+  EXPECT_THAT(buf2.deferred_op()->device_assignment(), ElementsAre(0, 2, 1, 3));
+  EXPECT_TRUE(buf2.deferred_op()->contains_pallas_kernel());
+
+  const LoweringResults lowered2 =
+      LowerToModule({i, x}, buf2.deferred_op().get());
+  ASSERT_THAT(lowered2.results, IsOk());
+  EXPECT_TRUE(mlir::succeeded(mlir::verify(*lowered2.module)));
+  EXPECT_THAT(
+      DebugString(*lowered2.module),
+      HasSubstr(
+          "source_target_pairs = dense<[[0, 2], [2, 1], [1, 3], [3, 0]]>"));
+
+  // Case 3: Matching Pallas anchors on BOTH cond and body preserve the shared
+  // anchor and Pallas flag without rewriting either region.
+  const std::vector<at::Tensor> res3 =
+      PyCreateWhileLoopOp({i, x}, {}, pallas_cond, pallas_body);
+  TT_ASSERT_OK_AND_ASSIGN(const DeviceBufferRef buf3, GetBuffer(res3[0]));
+  EXPECT_THAT(buf3.deferred_op()->device_assignment(), ElementsAre(0, 2, 1, 3));
+  EXPECT_TRUE(buf3.deferred_op()->global_device_assignment().empty());
+  EXPECT_TRUE(buf3.deferred_op()->contains_pallas_kernel());
+  const LoweringResults lowered3 =
+      LowerToModule({i, x}, buf3.deferred_op().get());
+  ASSERT_THAT(lowered3.results, IsOk());
+  EXPECT_TRUE(mlir::succeeded(mlir::verify(*lowered3.module)));
+}
+
+TEST_F(DispatchWhileLoopTest, TilesSubgroupsAcrossCondBodyAndOuterTraversal) {
+  constexpr std::string_view kSubgroupCondMlir = R"mlir(
+    module {
+      func.func @main(%i: tensor<i32>, %x: tensor<2x3xf32>) -> tensor<i1> {
+        %g = "stablehlo.all_gather"(%x) {
+          all_gather_dim = 0 : i64,
+          replica_groups = dense<[[0, 1]]> : tensor<1x2xi64>
+        } : (tensor<2x3xf32>) -> tensor<4x3xf32>
+        %limit = stablehlo.constant dense<3> : tensor<i32>
+        %pred = stablehlo.compare LT, %i, %limit : (tensor<i32>, tensor<i32>) -> tensor<i1>
+        return %pred : tensor<i1>
+      }
+    }
+  )mlir";
+  constexpr std::string_view kSubgroupBodyMlir = R"mlir(
+    module {
+      func.func private @sub_helper(%x: tensor<2x3xf32>) -> tensor<4x3xf32> {
+        %g = "stablehlo.all_gather"(%x) {
+          all_gather_dim = 0 : i64,
+          replica_groups = dense<[[0, 1]]> : tensor<1x2xi64>
+        } : (tensor<2x3xf32>) -> tensor<4x3xf32>
+        return %g : tensor<4x3xf32>
+      }
+      func.func @main(%i: tensor<i32>, %x: tensor<2x3xf32>) -> (tensor<i32>, tensor<2x3xf32>) {
+        %h = func.call @sub_helper(%x) : (tensor<2x3xf32>) -> tensor<4x3xf32>
+        %g = "stablehlo.all_gather"(%x) {
+          all_gather_dim = 0 : i64,
+          replica_groups = dense<[[0, 1]]> : tensor<1x2xi64>
+        } : (tensor<2x3xf32>) -> tensor<4x3xf32>
+        return %i, %x : tensor<i32>, tensor<2x3xf32>
+      }
+    }
+  )mlir";
+
+  const at::Tensor i = MakePlaceholder({}, mlir::ElementType::I32);
+  const at::Tensor x = MakePlaceholder({2, 3}, mlir::ElementType::F32);
+
+  // Case 1: Orthogonal subgroups in cond ({0, 1}) and body ({0, 2}) resolve to
+  // {0, 1, 2, 3} and tile both regions.
+  const std::shared_ptr<ContextedModule> cond_sub =
+      CreateModule(kSubgroupCondMlir);
+  cond_sub->set_device_assignment(
+      DeviceAssignment(/*local=*/{0, 1}, /*global=*/{0, 1, 2, 3}));
+  const std::shared_ptr<ContextedModule> body_sub =
+      CreateModule(kSubgroupBodyMlir);
+  body_sub->set_device_assignment(
+      DeviceAssignment(/*local=*/{0, 2}, /*global=*/{0, 2, 1, 3}));
+
+  const std::vector<at::Tensor> intra_results =
+      PyCreateWhileLoopOp({i, x}, {}, cond_sub, body_sub);
+  TT_ASSERT_OK_AND_ASSIGN(const DeviceBufferRef intra_buf,
+                          GetBuffer(intra_results[0]));
+  EXPECT_THAT(intra_buf.deferred_op()->device_assignment(),
+              ElementsAre(0, 1, 2, 3));
+  EXPECT_TRUE(intra_buf.deferred_op()->global_device_assignment().empty());
+  EXPECT_FALSE(intra_buf.deferred_op()->contains_pallas_kernel());
+
+  const LoweringResults lowered_intra =
+      LowerToModule({i, x}, intra_buf.deferred_op().get());
+  ASSERT_THAT(lowered_intra.results, IsOk());
+  EXPECT_TRUE(mlir::succeeded(mlir::verify(*lowered_intra.module)));
+  int intra_cond_ag = 0;
+  int intra_body_ag = 0;
+  mlir::ModuleOp intra_mod = *lowered_intra.module;
+  intra_mod.walk([&](mlir::stablehlo::AllGatherOp ag) {
+    const auto rg =
+        mlir::cast<mlir::DenseIntElementsAttr>(ag.getReplicaGroups());
+    EXPECT_THAT(rg.getType().getShape(), ElementsAre(2, 2));
+    const auto vals = rg.getValues<int64_t>();
+    const llvm::SmallVector<int64_t> rg_vals(vals.begin(), vals.end());
+    if (rg_vals == llvm::SmallVector<int64_t>{0, 1, 2, 3}) {
+      ++intra_cond_ag;
+    } else if (rg_vals == llvm::SmallVector<int64_t>{0, 2, 1, 3}) {
+      ++intra_body_ag;
+    } else {
+      ADD_FAILURE() << "Unexpected tiled replica_groups on AllGatherOp";
+    }
+  });
+  EXPECT_EQ(intra_cond_ag, 1);
+  EXPECT_EQ(intra_body_ag, 2);
+
+  // Also test composing a region rewrite with an outer Traversal rewrite:
+  // feed the intra-loop-tiled output into an outer op carrying Pallas
+  // permutation {0, 3, 2, 1} so the outer traversal also rewrites the loop.
+  ScopedPythonContextCapturer pallas_outer_capturer(OpName::kCustomKernel);
+  auto passthrough_builder = [](mlir::MlirBuilder&,
+                                absl::Span<mlir::MlirOp> op_inputs)
+      -> absl::StatusOr<DynamicMlirOpResults> {
+    return DynamicMlirOpResults{op_inputs[0]};
+  };
+  TT_ASSERT_OK_AND_ASSIGN(const DeviceBufferRef intra_x_buf,
+                          GetBuffer(intra_results[1]));
+  TT_ASSERT_OK_AND_ASSIGN(
+      const std::vector<DeviceBufferRef> composed_refs,
+      internal::CreateDeferredDeviceBufferList(internal::DeferredOpParams{
+          .op_name = OpName::kCustomKernel,
+          .op_builder = std::move(passthrough_builder),
+          .op_param_cache_keys = OpParamCacheKeys::Empty(),
+          .inputs = {intra_x_buf},
+          .output_shapes = {Shape({2, 3}, mlir::ElementType::F32)},
+          .device_assignment =
+              DeviceAssignment(/*local=*/{0, 3, 2, 1}, /*global=*/{},
+                               /*contains_pallas_kernel=*/true),
+      }));
+  TT_ASSERT_OK_AND_ASSIGN(
+      const ContextedModule composed_mod,
+      ExtractMlirFromGraph(/*arg_tensors=*/{i, x},
+                           /*result_tensors=*/{MakeTensor(composed_refs[0])},
+                           /*use_stablehlo_bounds=*/false));
+  EXPECT_THAT(composed_mod.device_assignment().local, ElementsAre(0, 3, 2, 1));
+  EXPECT_TRUE(composed_mod.device_assignment().contains_pallas_kernel);
+  int outer_cond_ag = 0;
+  int outer_body_ag = 0;
+  composed_mod.get().walk([&](mlir::stablehlo::AllGatherOp ag) {
+    const auto rg =
+        mlir::cast<mlir::DenseIntElementsAttr>(ag.getReplicaGroups());
+    EXPECT_THAT(rg.getType().getShape(), ElementsAre(2, 2));
+    const auto vals = rg.getValues<int64_t>();
+    const llvm::SmallVector<int64_t> rg_vals(vals.begin(), vals.end());
+    if (rg_vals == llvm::SmallVector<int64_t>{0, 3, 2, 1}) {
+      ++outer_cond_ag;
+    } else if (rg_vals == llvm::SmallVector<int64_t>{0, 2, 3, 1}) {
+      ++outer_body_ag;
+    } else {
+      ADD_FAILURE() << "Unexpected rewritten replica_groups on AllGatherOp";
+    }
+  });
+  EXPECT_EQ(outer_cond_ag, 1);
+  EXPECT_EQ(outer_body_ag, 2);
+
+  // Case 2: Subgroup-only while_loop ({0, 1}, global={0, 1, 2, 3}) tiled by an
+  // outer traversal that also contains an orthogonal subgroup op ({0, 2},
+  // global={0, 2, 1, 3}). Both the while body and its cloned helper are tiled.
+  const std::shared_ptr<ContextedModule> body_row =
+      CreateModule(kSubgroupBodyMlir);
+  body_row->set_device_assignment(
+      DeviceAssignment(/*local=*/{0, 1}, /*global=*/{0, 1, 2, 3}));
+  const std::vector<at::Tensor> loop_out =
+      PyCreateWhileLoopOp({i, x}, {}, CreateModule(kBasicCondMlir), body_row);
+  TT_ASSERT_OK_AND_ASSIGN(const DeviceBufferRef loop_x_buf,
+                          GetBuffer(loop_out[1]));
+
+  ScopedPythonContextCapturer capturer(OpName::kDistributedAllGather);
+  auto outer_col_builder = [](mlir::MlirBuilder& builder,
+                              absl::Span<mlir::MlirOp> op_inputs)
+      -> absl::StatusOr<DynamicMlirOpResults> {
+    return DynamicMlirOpResults{op_inputs[0]};
+  };
+  TT_ASSERT_OK_AND_ASSIGN(
+      const std::vector<DeviceBufferRef> outer_out_refs,
+      internal::CreateDeferredDeviceBufferList(internal::DeferredOpParams{
+          .op_name = OpName::kDistributedAllGather,
+          .op_builder = std::move(outer_col_builder),
+          .op_param_cache_keys = OpParamCacheKeys::Empty(),
+          .inputs = {loop_x_buf},
+          .output_shapes = {Shape({2, 3}, mlir::ElementType::F32)},
+          .device_assignment =
+              DeviceAssignment(/*local=*/{0, 2}, /*global=*/{0, 2, 1, 3}),
+      }));
+  TT_ASSERT_OK_AND_ASSIGN(
+      const ContextedModule outer_mod,
+      ExtractMlirFromGraph({i, x}, {MakeTensor(outer_out_refs[0])},
+                           /*use_stablehlo_bounds=*/false));
+  EXPECT_THAT(outer_mod.device_assignment().local, ElementsAre(0, 1, 2, 3));
+  EXPECT_TRUE(outer_mod.device_assignment().global.empty());
+  const std::string outer_ir = DebugString(outer_mod.get());
+  EXPECT_THAT(outer_ir, Not(HasSubstr("replica_groups = dense<[[0, 1]]>")));
+  // Expect both the inline all_gather in the while body and the cloned helper
+  // to have been tiled to [[0, 1], [2, 3]].
+  int tiled_count = 0;
+  outer_mod.get().walk([&tiled_count](mlir::stablehlo::AllGatherOp ag) {
+    const auto rg =
+        mlir::cast<mlir::DenseIntElementsAttr>(ag.getReplicaGroups());
+    EXPECT_THAT(rg.getType().getShape(), ElementsAre(2, 2));
+    EXPECT_THAT(ReplicaGroupValues(rg), ElementsAre(0, 1, 2, 3));
+    ++tiled_count;
+  });
+  EXPECT_EQ(tiled_count, 2);
+}
+
+TEST_F(DispatchWhileLoopTest, TilesSubgroupCollectivesToPermutedPallasAnchor) {
+  constexpr std::string_view kSubgroupCondMlir = R"mlir(
+    module {
+      func.func @main(%i: tensor<i32>, %x: tensor<2x3xf32>) -> tensor<i1> {
+        %reduced = "stablehlo.all_reduce"(%i) <{
+          channel_handle = #stablehlo.channel_handle<handle = 1, type = 1>,
+          replica_groups = dense<[[0, 1]]> : tensor<1x2xi64>,
+          use_global_device_ids
+        }> ({
+        ^bb0(%lhs: tensor<i32>, %rhs: tensor<i32>):
+          %m = stablehlo.maximum %lhs, %rhs : tensor<i32>
+          stablehlo.return %m : tensor<i32>
+        }) : (tensor<i32>) -> tensor<i32>
+        %limit = stablehlo.constant dense<3> : tensor<i32>
+        %pred = stablehlo.compare LT, %reduced, %limit : (tensor<i32>, tensor<i32>) -> tensor<i1>
+        return %pred : tensor<i1>
+      }
+    }
+  )mlir";
+
+  const at::Tensor i = MakePlaceholder({}, mlir::ElementType::I32);
+  const at::Tensor x = MakePlaceholder({2, 3}, mlir::ElementType::F32);
+  const std::shared_ptr<ContextedModule> cond = CreateModule(kSubgroupCondMlir);
+  cond->set_device_assignment(
+      DeviceAssignment(/*local=*/{0, 1}, /*global=*/{0, 1, 2, 3, 4, 5, 6, 7}));
+  const std::shared_ptr<ContextedModule> body = CreateModule(kBasicBodyMlir);
+  body->set_device_assignment(DeviceAssignment(
+      /*local=*/{0, 1, 2, 3, 7, 6, 5, 4}, /*global=*/{},
+      /*contains_pallas_kernel=*/true));
+
+  const std::vector<at::Tensor> results =
+      PyCreateWhileLoopOp({i, x}, {}, cond, body);
+  ASSERT_EQ(results.size(), 2);
+  TT_ASSERT_OK_AND_ASSIGN(const DeviceBufferRef b0, GetBuffer(results[0]));
+  EXPECT_THAT(b0.deferred_op()->device_assignment(),
+              ElementsAre(0, 1, 2, 3, 7, 6, 5, 4));
+  EXPECT_TRUE(b0.deferred_op()->global_device_assignment().empty());
+  EXPECT_TRUE(b0.deferred_op()->contains_pallas_kernel());
+
+  const LoweringResults lowered = LowerToModule({i, x}, b0.deferred_op().get());
+  ASSERT_THAT(lowered.results, IsOk());
+  EXPECT_TRUE(mlir::succeeded(mlir::verify(*lowered.module)));
+
+  // Subgroup cosets {0,1}, {2,3}, {4,5}, {6,7} mapped to partition indices in
+  // [0, 1, 2, 3, 7, 6, 5, 4] and sorted by row yield
+  // [[0, 1], [2, 3], [5, 4], [7, 6]].
+  int ar_count = 0;
+  mlir::ModuleOp lowered_mod = *lowered.module;
+  lowered_mod.walk([&ar_count](mlir::stablehlo::AllReduceOp ar) {
+    const auto rg =
+        mlir::cast<mlir::DenseIntElementsAttr>(ar.getReplicaGroups());
+    EXPECT_THAT(rg.getType().getShape(), ElementsAre(4, 2));
+    EXPECT_THAT(ReplicaGroupValues(rg), ElementsAre(0, 1, 2, 3, 5, 4, 7, 6));
+    ++ar_count;
+  });
+  EXPECT_EQ(ar_count, 1);
+}
+
+TEST_F(DispatchWhileLoopTest,
+       DeviceAssignmentCacheKeyDistinguishesPallasFlagAndPreRewriteRegions) {
+  const at::Tensor i = MakePlaceholder({}, mlir::ElementType::I32);
+  const at::Tensor x = MakePlaceholder({2, 3}, mlir::ElementType::F32);
+
+  auto graph_key_for =
+      [&](DeviceAssignment cond_da,
+          DeviceAssignment body_da) -> absl::StatusOr<GraphKey> {
+    const std::shared_ptr<ContextedModule> cond = CreateModule(kBasicCondMlir);
+    cond->set_device_assignment(std::move(cond_da));
+    const std::shared_ptr<ContextedModule> body = CreateModule(kBasicBodyMlir);
+    body->set_device_assignment(std::move(body_da));
+    const std::vector<at::Tensor> out =
+        PyCreateWhileLoopOp({i, x}, {}, cond, body);
+    TT_ASSIGN_OR_RETURN(const DeviceBufferRef b0, GetBuffer(out[0]));
+    TT_ASSIGN_OR_RETURN(const DeviceBufferRef b1, GetBuffer(out[1]));
+    TT_ASSIGN_OR_RETURN(const std::unique_ptr<Traversal> t,
+                        Traversal::Create({b0, b1}));
+    return t->GetCacheKey(CompileOptionsKey(0), {}, {}).graph_key();
+  };
+
+  // Same resolved local DA ({0, 1, 2, 3}) with different contains_pallas_kernel
+  // flags must produce distinct graph keys; identical assignments must match.
+  TT_ASSERT_OK_AND_ASSIGN(
+      const GraphKey key_non_pallas,
+      graph_key_for(DeviceAssignment(),
+                    DeviceAssignment(/*local=*/{0, 1, 2, 3}, /*global=*/{},
+                                     /*contains_pallas_kernel=*/false)));
+  TT_ASSERT_OK_AND_ASSIGN(
+      const GraphKey key_pallas,
+      graph_key_for(DeviceAssignment(),
+                    DeviceAssignment(/*local=*/{0, 1, 2, 3}, /*global=*/{},
+                                     /*contains_pallas_kernel=*/true)));
+  TT_ASSERT_OK_AND_ASSIGN(
+      const GraphKey key_pallas_repeat,
+      graph_key_for(DeviceAssignment(),
+                    DeviceAssignment(/*local=*/{0, 1, 2, 3}, /*global=*/{},
+                                     /*contains_pallas_kernel=*/true)));
+  EXPECT_EQ(key_pallas, key_pallas_repeat);
+  EXPECT_NE(key_non_pallas, key_pallas);
+
+  // Same resolved Pallas anchor in body ({0, 2, 1, 3}): empty cond_da and
+  // already-aligned cond_da.local == resolved produce identical keys (neither
+  // triggers a cond rewrite), while different pre-rewrite cond_das differ.
+  const DeviceAssignment pallas_anchor(/*local=*/{0, 2, 1, 3}, /*global=*/{},
+                                       /*contains_pallas_kernel=*/true);
+  TT_ASSERT_OK_AND_ASSIGN(const GraphKey key_cond_empty,
+                          graph_key_for(DeviceAssignment(), pallas_anchor));
+  TT_ASSERT_OK_AND_ASSIGN(
+      const GraphKey key_cond_already_aligned,
+      graph_key_for(
+          DeviceAssignment(/*local=*/{0, 2, 1, 3}, /*global=*/{0, 1, 2, 3}),
+          pallas_anchor));
+  EXPECT_EQ(key_cond_empty, key_cond_already_aligned);
+
+  TT_ASSERT_OK_AND_ASSIGN(
+      const GraphKey key_cond_perm1,
+      graph_key_for(
+          DeviceAssignment(/*local=*/{0, 1, 2, 3}, /*global=*/{0, 1, 2, 3}),
+          pallas_anchor));
+  TT_ASSERT_OK_AND_ASSIGN(
+      const GraphKey key_cond_perm2,
+      graph_key_for(
+          DeviceAssignment(/*local=*/{3, 2, 1, 0}, /*global=*/{3, 2, 1, 0}),
+          pallas_anchor));
+  EXPECT_NE(key_cond_empty, key_cond_perm1);
+  EXPECT_NE(key_cond_empty, key_cond_perm2);
+  EXPECT_NE(key_cond_perm1, key_cond_perm2);
+
+  // When a rewrite applies, omitting global when global == local matches empty
+  // global, while distinct wider globals produce distinct graph keys.
+  TT_ASSERT_OK_AND_ASSIGN(
+      const GraphKey key_cond_no_global,
+      graph_key_for(DeviceAssignment(/*local=*/{0, 1, 2, 3}, /*global=*/{}),
+                    pallas_anchor));
+  TT_ASSERT_OK_AND_ASSIGN(
+      const GraphKey key_cond_eq_global,
+      graph_key_for(
+          DeviceAssignment(/*local=*/{0, 1, 2, 3}, /*global=*/{0, 1, 2, 3}),
+          pallas_anchor));
+  EXPECT_EQ(key_cond_no_global, key_cond_eq_global);
+
+  TT_ASSERT_OK_AND_ASSIGN(
+      const GraphKey key_cond_global1,
+      graph_key_for(DeviceAssignment(/*local=*/{0, 1}, /*global=*/{0, 1, 2, 3}),
+                    pallas_anchor));
+  TT_ASSERT_OK_AND_ASSIGN(
+      const GraphKey key_cond_global2,
+      graph_key_for(DeviceAssignment(/*local=*/{0, 1}, /*global=*/{0, 1, 3, 2}),
+                    pallas_anchor));
+  EXPECT_NE(key_cond_global1, key_cond_global2);
+
+  // Mirror: Pallas anchor in cond with different pre-rewrite body_da and
+  // body_da.global must produce distinct graph keys, while already-aligned or
+  // global == local body_da matches the canonical form.
+  TT_ASSERT_OK_AND_ASSIGN(const GraphKey key_body_empty,
+                          graph_key_for(pallas_anchor, DeviceAssignment()));
+  TT_ASSERT_OK_AND_ASSIGN(
+      const GraphKey key_body_already_aligned,
+      graph_key_for(pallas_anchor, DeviceAssignment(/*local=*/{0, 2, 1, 3},
+                                                    /*global=*/{0, 1, 2, 3})));
+  EXPECT_EQ(key_body_empty, key_body_already_aligned);
+  TT_ASSERT_OK_AND_ASSIGN(
+      const GraphKey key_body_perm,
+      graph_key_for(pallas_anchor, DeviceAssignment(/*local=*/{0, 1, 2, 3},
+                                                    /*global=*/{0, 1, 2, 3})));
+  TT_ASSERT_OK_AND_ASSIGN(
+      const GraphKey key_body_no_global,
+      graph_key_for(pallas_anchor,
+                    DeviceAssignment(/*local=*/{0, 1, 2, 3}, /*global=*/{})));
+  TT_ASSERT_OK_AND_ASSIGN(
+      const GraphKey key_body_perm2,
+      graph_key_for(pallas_anchor, DeviceAssignment(/*local=*/{3, 2, 1, 0},
+                                                    /*global=*/{3, 2, 1, 0})));
+  TT_ASSERT_OK_AND_ASSIGN(
+      const GraphKey key_body_global1,
+      graph_key_for(pallas_anchor, DeviceAssignment(/*local=*/{0, 1},
+                                                    /*global=*/{0, 1, 2, 3})));
+  TT_ASSERT_OK_AND_ASSIGN(
+      const GraphKey key_body_global2,
+      graph_key_for(pallas_anchor, DeviceAssignment(/*local=*/{0, 1},
+                                                    /*global=*/{0, 1, 3, 2})));
+  EXPECT_EQ(key_body_no_global, key_body_perm);
+  EXPECT_NE(key_body_empty, key_body_perm);
+  EXPECT_NE(key_body_empty, key_body_perm2);
+  EXPECT_NE(key_body_perm, key_body_perm2);
+  EXPECT_NE(key_body_global1, key_body_global2);
+}
+
+TEST_F(DispatchWhileLoopTest,
+       PropagatesRewriteFailureAndAnchorsEarlierOuterOp) {
+  const at::Tensor i = MakePlaceholder({}, mlir::ElementType::I32);
+  const at::Tensor x = MakePlaceholder({2, 3}, mlir::ElementType::F32);
+
+  // A 3-replica group cannot be tiled over a 2->4 subgroup resolution; the
+  // rewrite failure must propagate cleanly from BuildWhileLoop.
+  const std::shared_ptr<ContextedModule> bad_rg_cond = CreateModule(R"mlir(
+    module {
+      func.func @main(%i: tensor<i32>, %x: tensor<2x3xf32>) -> tensor<i1> {
+        %g = "stablehlo.all_gather"(%x) {
+          all_gather_dim = 0 : i64,
+          replica_groups = dense<[[0, 1, 2]]> : tensor<1x3xi64>
+        } : (tensor<2x3xf32>) -> tensor<6x3xf32>
+        %limit = stablehlo.constant dense<3> : tensor<i32>
+        %pred = stablehlo.compare LT, %i, %limit : (tensor<i32>, tensor<i32>) -> tensor<i1>
+        return %pred : tensor<i1>
+      }
+    }
+  )mlir");
+  bad_rg_cond->set_device_assignment(
+      DeviceAssignment(/*local=*/{0, 1}, /*global=*/{0, 1, 2, 3}));
+  const std::shared_ptr<ContextedModule> ortho_body =
+      CreateModule(kBasicBodyMlir);
+  ortho_body->set_device_assignment(
+      DeviceAssignment(/*local=*/{0, 2}, /*global=*/{0, 2, 1, 3}));
+  const std::vector<at::Tensor> fail_out =
+      PyCreateWhileLoopOp({i, x}, {}, bad_rg_cond, ortho_body);
+  TT_ASSERT_OK_AND_ASSIGN(const DeviceBufferRef fail_buf,
+                          GetBuffer(fail_out[0]));
+  const LoweringResults failed_lower =
+      LowerToModule({i, x}, fail_buf.deferred_op().get());
+  EXPECT_THAT(
+      failed_lower.results,
+      StatusIs(error::kInternal, HasSubstr("cannot tile replica_groups")));
+
+  // Mirror: tiling failure inside body_module also propagates cleanly.
+  const std::shared_ptr<ContextedModule> ortho_cond =
+      CreateModule(kBasicCondMlir);
+  ortho_cond->set_device_assignment(
+      DeviceAssignment(/*local=*/{0, 2}, /*global=*/{0, 2, 1, 3}));
+  const std::shared_ptr<ContextedModule> bad_rg_body = CreateModule(R"mlir(
+    module {
+      func.func @main(%i: tensor<i32>, %x: tensor<2x3xf32>)
+          -> (tensor<i32>, tensor<2x3xf32>) {
+        %g = "stablehlo.all_gather"(%x) {
+          all_gather_dim = 0 : i64,
+          replica_groups = dense<[[0, 1, 2]]> : tensor<1x3xi64>
+        } : (tensor<2x3xf32>) -> tensor<6x3xf32>
+        return %i, %x : tensor<i32>, tensor<2x3xf32>
+      }
+    }
+  )mlir");
+  bad_rg_body->set_device_assignment(
+      DeviceAssignment(/*local=*/{0, 1}, /*global=*/{0, 1, 2, 3}));
+  const std::vector<at::Tensor> fail_body_out =
+      PyCreateWhileLoopOp({i, x}, {}, ortho_cond, bad_rg_body);
+  TT_ASSERT_OK_AND_ASSIGN(const DeviceBufferRef fail_body_buf,
+                          GetBuffer(fail_body_out[0]));
+  const LoweringResults failed_body_lower =
+      LowerToModule({i, x}, fail_body_buf.deferred_op().get());
+  EXPECT_THAT(
+      failed_body_lower.results,
+      StatusIs(error::kInternal, HasSubstr("cannot tile replica_groups")));
+
+  // Earlier outer collective with canonical world order {0, 1, 2, 3} followed
+  // by a Pallas-anchored while_loop {0, 2, 1, 3} that itself contains an
+  // already-anchored collective: the enclosing traversal adopts {0, 2, 1, 3} as
+  // anchor and rewrites the earlier outer collective while leaving the while
+  // body's collective untouched.
+  ScopedPythonContextCapturer capturer(OpName::kDistributedAllReduce);
+  auto earlier_ar_builder = [](mlir::MlirBuilder& builder,
+                               absl::Span<mlir::MlirOp> op_inputs)
+      -> absl::StatusOr<DynamicMlirOpResults> {
+    mlir::OpBuilder& ob = builder.getOpBuilder();
+    const mlir::Value val = op_inputs[0].getValue();
+    const mlir::Location loc = val.getLoc();
+    auto rg_type = mlir::RankedTensorType::get({1, 4}, ob.getI64Type());
+    auto rg_attr = mlir::DenseIntElementsAttr::get(
+        rg_type, llvm::ArrayRef<int64_t>{0, 1, 2, 3});
+    auto channel = mlir::stablehlo::ChannelHandleAttr::get(
+        ob.getContext(), /*handle=*/1, /*type=*/1);
+    auto ar = mlir::stablehlo::AllReduceOp::create(
+        ob, loc, val.getType(), val, rg_attr, channel,
+        /*use_global_device_ids=*/true);
+    mlir::Block* const reducer = &ar.getComputation().emplaceBlock();
+    const mlir::Type elem_type = mlir::RankedTensorType::get(
+        {}, mlir::cast<mlir::RankedTensorType>(val.getType()).getElementType());
+    const mlir::Value lhs = reducer->addArgument(elem_type, loc);
+    const mlir::Value rhs = reducer->addArgument(elem_type, loc);
+    mlir::OpBuilder::InsertionGuard guard(ob);
+    ob.setInsertionPointToEnd(reducer);
+    auto sum = mlir::stablehlo::AddOp::create(ob, loc, lhs, rhs);
+    mlir::stablehlo::ReturnOp::create(ob, loc, sum.getResult());
+    return DynamicMlirOpResults{mlir::MlirOp(builder, ar.getResult(0))};
+  };
+  TT_ASSERT_OK_AND_ASSIGN(const DeviceBufferRef x_buf, GetBuffer(x));
+  TT_ASSERT_OK_AND_ASSIGN(
+      const std::vector<DeviceBufferRef> ar_outs,
+      internal::CreateDeferredDeviceBufferList(internal::DeferredOpParams{
+          .op_name = OpName::kDistributedAllReduce,
+          .op_builder = std::move(earlier_ar_builder),
+          .op_param_cache_keys = OpParamCacheKeys::Empty(),
+          .inputs = {x_buf},
+          .output_shapes = {Shape({2, 3}, mlir::ElementType::F32)},
+          .device_assignment =
+              DeviceAssignment(/*local=*/{0, 1, 2, 3}, /*global=*/{}),
+      }));
+  const std::shared_ptr<ContextedModule> pallas_body = CreateModule(R"mlir(
+    module {
+      func.func @main(%i: tensor<i32>, %x: tensor<2x3xf32>)
+          -> (tensor<i32>, tensor<2x3xf32>) {
+        %r = "stablehlo.all_reduce"(%x) <{
+          channel_handle = #stablehlo.channel_handle<handle = 2, type = 1>,
+          replica_groups = dense<[[0, 1, 2, 3]]> : tensor<1x4xi64>,
+          use_global_device_ids
+        }> ({
+        ^bb0(%lhs: tensor<f32>, %rhs: tensor<f32>):
+          %sum = stablehlo.add %lhs, %rhs : tensor<f32>
+          stablehlo.return %sum : tensor<f32>
+        }) : (tensor<2x3xf32>) -> tensor<2x3xf32>
+        %one = stablehlo.constant dense<1> : tensor<i32>
+        %next_i = stablehlo.add %i, %one : tensor<i32>
+        return %next_i, %r : tensor<i32>, tensor<2x3xf32>
+      }
+    }
+  )mlir");
+  pallas_body->set_device_assignment(DeviceAssignment(
+      /*local=*/{0, 2, 1, 3}, /*global=*/{}, /*contains_pallas_kernel=*/true));
+  const std::vector<at::Tensor> anchored_out =
+      PyCreateWhileLoopOp({i, MakeTensor(ar_outs[0])}, {},
+                          CreateModule(kBasicCondMlir), pallas_body);
+  TT_ASSERT_OK_AND_ASSIGN(
+      const ContextedModule outer_mod,
+      ExtractMlirFromGraph(/*arg_tensors=*/{i, x},
+                           /*result_tensors=*/{anchored_out[1]},
+                           /*use_stablehlo_bounds=*/false));
+  EXPECT_THAT(outer_mod.device_assignment().local, ElementsAre(0, 2, 1, 3));
+  EXPECT_TRUE(outer_mod.device_assignment().contains_pallas_kernel);
+  int outer_rewritten_ar = 0;
+  int body_untouched_ar = 0;
+  outer_mod.get().walk([&](mlir::stablehlo::AllReduceOp ar) {
+    const auto rg =
+        mlir::cast<mlir::DenseIntElementsAttr>(ar.getReplicaGroups());
+    const bool inside_while = ar->getParentOfType<mlir::stablehlo::WhileOp>();
+    if (inside_while) {
+      EXPECT_THAT(ReplicaGroupValues(rg), ElementsAre(0, 1, 2, 3));
+      ++body_untouched_ar;
+    } else {
+      EXPECT_THAT(ReplicaGroupValues(rg), ElementsAre(0, 2, 1, 3));
+      ++outer_rewritten_ar;
+    }
+  });
+  EXPECT_EQ(outer_rewritten_ar, 1);
+  EXPECT_EQ(body_untouched_ar, 1);
+}
+
+TEST_F(DispatchWhileLoopTest, RejectsMalformedOrIncompatibleDeviceAssignments) {
+  const at::Tensor i = MakePlaceholder({}, mlir::ElementType::I32);
+  const at::Tensor x = MakePlaceholder({2, 3}, mlir::ElementType::F32);
+  const std::shared_ptr<ContextedModule> cond = CreateModule(kBasicCondMlir);
+  const std::shared_ptr<ContextedModule> body = CreateModule(kBasicBodyMlir);
+
+  // Malformed DeviceAssignment (empty local with non-empty global or Pallas
+  // flag).
+  const std::shared_ptr<ContextedModule> bad_global_body =
+      CreateModule(kBasicBodyMlir);
+  bad_global_body->set_device_assignment(
+      DeviceAssignment(/*local=*/{}, /*global=*/{0, 1}));
   EXPECT_THAT(
       [&] {
-        RunWithApiErrorHandling("create_while_loop_op", &PyCreateWhileLoopOp,
-                                std::vector<at::Tensor>{i, x},
-                                std::vector<at::Tensor>{}, cond, pallas_body);
+        CallWhileLoopWithErrorHandling({i, x}, {}, cond, bad_global_body);
       },
-      ThrowsMessage<c10::NotImplementedError>(
-          HasSubstr("body_module with non-empty device_assignment")));
+      ThrowsMessage<c10::Error>(HasSubstr(
+          "body_module cannot set global device_assignment or Pallas kernel "
+          "flag when local device_assignment is empty")));
+
+  const std::shared_ptr<ContextedModule> bad_pallas_cond =
+      CreateModule(kBasicCondMlir);
+  bad_pallas_cond->set_device_assignment(DeviceAssignment(
+      /*local=*/{}, /*global=*/{}, /*contains_pallas_kernel=*/true));
+  EXPECT_THAT(
+      [&] {
+        CallWhileLoopWithErrorHandling({i, x}, {}, bad_pallas_cond, body);
+      },
+      ThrowsMessage<c10::Error>(HasSubstr(
+          "cond_module cannot set global device_assignment or Pallas kernel "
+          "flag when local device_assignment is empty")));
+
+  // Conflicting Pallas assignments name both regions and assignments.
+  const std::shared_ptr<ContextedModule> pallas_cond_01 =
+      CreateModule(kBasicCondMlir);
+  pallas_cond_01->set_device_assignment(DeviceAssignment(
+      /*local=*/{0, 1}, /*global=*/{}, /*contains_pallas_kernel=*/true));
+  const std::shared_ptr<ContextedModule> pallas_body_10 =
+      CreateModule(kBasicBodyMlir);
+  pallas_body_10->set_device_assignment(DeviceAssignment(
+      /*local=*/{1, 0}, /*global=*/{}, /*contains_pallas_kernel=*/true));
+  EXPECT_THAT(
+      [&] {
+        CallWhileLoopWithErrorHandling({i, x}, {}, pallas_cond_01,
+                                       pallas_body_10);
+      },
+      ThrowsMessage<c10::Error>(AllOf(
+          HasSubstr("failed to reconcile cond_fn device assignment [0, 1] "
+                    "with body_fn device assignment [1, 0]"),
+          HasSubstr("expected Pallas kernels and scans in the same program to "
+                    "have the same device assignment"),
+          HasSubstr("got [0, 1] and [1, 0]"))));
+
+  // Incompatible subgroup assignments name both regions and assignments.
+  const std::shared_ptr<ContextedModule> mismatch_cond =
+      CreateModule(kBasicCondMlir);
+  mismatch_cond->set_device_assignment(DeviceAssignment(/*local=*/{0, 1}));
+  const std::shared_ptr<ContextedModule> mismatch_body =
+      CreateModule(kBasicBodyMlir);
+  mismatch_body->set_device_assignment(
+      DeviceAssignment(/*local=*/{0, 1, 2, 3}));
+  EXPECT_THAT(
+      [&] {
+        CallWhileLoopWithErrorHandling({i, x}, {}, mismatch_cond,
+                                       mismatch_body);
+      },
+      ThrowsMessage<c10::Error>(AllOf(
+          HasSubstr("failed to reconcile cond_fn device assignment [0, 1] "
+                    "with body_fn device assignment [0, 1, 2, 3]"),
+          HasSubstr("device assignment mismatch across operations"))));
 }
 
 TEST_F(DispatchWhileLoopTest, NestedWhileLoopRegion) {
@@ -1486,30 +2226,6 @@ TEST_F(DispatchWhileLoopTest, RejectsInvalidModuleStructure) {
   EXPECT_THAT(
       [&] { CallWhileLoopWithErrorHandling({i, x}, {}, empty_op_mod, body); },
       ThrowsMessage<c10::Error>(HasSubstr("cond_module must not be null")));
-
-  // Non-empty device_assignment (local, global, or Pallas flag) rejected until
-  // multi-device follow-up CL.
-  const std::shared_ptr<ContextedModule> da_body = CreateModule(kBasicBodyMlir);
-  da_body->set_device_assignment(DeviceAssignment({0, 1}));
-  EXPECT_THAT(
-      [&] { CallWhileLoopWithErrorHandling({i, x}, {}, cond, da_body); },
-      ThrowsMessage<c10::NotImplementedError>(
-          HasSubstr("body_module with non-empty device_assignment")));
-  const std::shared_ptr<ContextedModule> global_da_body =
-      CreateModule(kBasicBodyMlir);
-  global_da_body->set_device_assignment(DeviceAssignment({}, {0, 1}));
-  EXPECT_THAT(
-      [&] { CallWhileLoopWithErrorHandling({i, x}, {}, cond, global_da_body); },
-      ThrowsMessage<c10::NotImplementedError>(
-          HasSubstr("body_module with non-empty device_assignment")));
-  const std::shared_ptr<ContextedModule> pallas_da_body =
-      CreateModule(kBasicBodyMlir);
-  pallas_da_body->set_device_assignment(
-      DeviceAssignment({}, {}, /*contains_pallas_kernel=*/true));
-  EXPECT_THAT(
-      [&] { CallWhileLoopWithErrorHandling({i, x}, {}, cond, pallas_da_body); },
-      ThrowsMessage<c10::NotImplementedError>(
-          HasSubstr("body_module with non-empty device_assignment")));
 
   // Unsupported module attributes (discardable and inherent DLTI), non-func
   // top-level ops, bodiless helper declarations, and self-reference to @main.
