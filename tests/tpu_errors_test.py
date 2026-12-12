@@ -75,6 +75,7 @@ from torch_tpu._internal.distributed import distributed as internal_distributed
 from torch_tpu._internal.distributed import spmd_util
 from torch_tpu._internal.export import export as torch_tpu_export
 from torch_tpu._internal.pallas import tpu_torch_pallas
+from torch_tpu._internal.profiler import profiler_config
 from torch_tpu._internal.sync import sync
 from torch_tpu._internal.utils import hardware
 from torch_tpu._internal.utils import test_utils as utils
@@ -7939,6 +7940,82 @@ class ProfilerErrorsTest(et.TpuOnlyErrorTestBase):
         )
         sync.synchronize(c)
 
+  @et.why_tpu_only("TpuProfilerConfig is a TPU-specific profiler config.")
+  def test_session_id_non_string(self):
+    with et.assert_raises_message(
+        TypeError,
+        tpu="""session_id must be a string, got <class 'int'>""",
+    ):
+      profiler_config.TpuProfilerConfig(session_id=123)
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="empty",
+          session_id="",
+          expected_msg="session_id must be a non-empty directory name: ''",
+      ),
+      dict(
+          testcase_name="dot",
+          session_id=".",
+          expected_msg="session_id must be a non-empty directory name: '.'",
+      ),
+      dict(
+          testcase_name="dot_dot",
+          session_id="..",
+          expected_msg="session_id must be a non-empty directory name: '..'",
+      ),
+      dict(
+          testcase_name="slash",
+          session_id="a/b",
+          expected_msg=r"session_id cannot contain '/', '\', ':' or ',': 'a/b'",
+      ),
+      dict(
+          testcase_name="backslash",
+          session_id="a\\b",
+          expected_msg=(
+              r"session_id cannot contain '/', '\', ':' or ',': 'a\\b'"
+          ),
+      ),
+      dict(
+          testcase_name="colon",
+          session_id="a:b",
+          expected_msg=r"session_id cannot contain '/', '\', ':' or ',': 'a:b'",
+      ),
+      dict(
+          testcase_name="comma",
+          session_id="a,b",
+          expected_msg=r"session_id cannot contain '/', '\', ':' or ',': 'a,b'",
+      ),
+      dict(
+          testcase_name="control_character",
+          session_id="a\tb",
+          expected_msg=(
+              r"session_id must contain only printable ASCII characters: 'a\tb'"
+          ),
+      ),
+      dict(
+          testcase_name="non_ascii",
+          session_id="run_ü",
+          expected_msg=(
+              "session_id must contain only printable ASCII characters: 'run_ü'"
+          ),
+      ),
+  )
+  @et.why_tpu_only("TpuProfilerConfig is a TPU-specific profiler config.")
+  def test_session_id_invalid_value(self, session_id, expected_msg):
+    with et.assert_raises_message(ValueError, tpu=expected_msg):
+      profiler_config.TpuProfilerConfig(session_id=session_id)
+
+  @et.why_tpu_only("TpuProfilerConfig is a TPU-specific profiler config.")
+  def test_session_id_in_experimental_options(self):
+    with et.assert_raises_message(
+        ValueError,
+        tpu="""Experimental option key cannot clash with stable option: 'session_id'""",
+    ):
+      profiler_config.TpuProfilerConfig(
+          experimental_options={"session_id": "x"}
+      )
+
 
 class InternalApiTpuErrorsTest(et.TpuOnlyErrorTestBase):
   """Tests TPU-only error handling for internal compile, dynamism, and profiler APIs."""
@@ -8178,6 +8255,23 @@ class InternalApiTpuErrorsTest(et.TpuOnlyErrorTestBase):
           expected_msg=(
               "configure(): expected custom_config to contain only ASCII"
               " characters, got 'foo:ü' where 'ü' is not ASCII"
+          ),
+      ),
+      dict(
+          testcase_name="unmatched_quote_in_string_option",
+          custom_config='session_id:"abc',
+          expected_msg=(
+              "configure(): expected the value of parameter session_id to"
+              " have no unescaped '\"' other than enclosing quotes, got"
+              " '\"abc'"
+          ),
+      ),
+      dict(
+          testcase_name="session_id_not_single_path_component",
+          custom_config="session_id:a/b",
+          expected_msg=(
+              "configure(): expected session_id to be a non-empty single path"
+              " component without control characters, got 'a/b'"
           ),
       ),
   )
