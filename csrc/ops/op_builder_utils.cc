@@ -2230,6 +2230,96 @@ absl::StatusOr<mlir::MlirOp> BuildMaybeSlice(mlir::MlirOp op, int64_t dimension,
   return RestoreDynamicDimSizes(sliced, static_op.runtime_sizes);
 }
 
+namespace {
+
+// Rolls `input` by `shift` along `dim`, a bounded dynamic dimension made static
+// at its upper bound, within its runtime size `runtime_size`. Elements past
+// the runtime size are unspecified.
+[[nodiscard]] mlir::MlirOp RollBoundedDimension(mlir::MlirOp input,
+                                                const int64_t dim,
+                                                const int64_t shift,
+                                                mlir::MlirOp runtime_size) {
+  mlir::MlirBuilder& builder = input.getBuilder();
+  // (shift % size + size) % size in 64 bits, as `shift` may not fit in 32. A
+  // runtime size of 0 counts as 1 to avoid a remainder by 0, since there is
+  // nothing to roll.
+  mlir::MlirOp size_i64 =
+      stablehlo::ConvertElementType(runtime_size, mlir::ElementType::I64);
+  mlir::MlirOp one = MakeScalarConstant(builder, 1, mlir::ElementType::I64);
+  mlir::MlirOp size = stablehlo::Max(size_i64, one);
+  mlir::MlirOp shift_op =
+      MakeScalarConstant(builder, shift, mlir::ElementType::I64);
+  mlir::MlirOp normalized_shift = stablehlo::Rem(shift_op, size);
+  normalized_shift = stablehlo::Add(normalized_shift, size);
+  normalized_shift = stablehlo::Rem(normalized_shift, size);
+  mlir::MlirOp normalized_shift_i32 =
+      stablehlo::ConvertElementType(normalized_shift, mlir::ElementType::I32);
+  mlir::MlirOp split_point =
+      stablehlo::Subtract(runtime_size, normalized_shift_i32);
+
+  // Write a second copy of `input` right after its first `runtime_size`
+  // elements, then take the window that starts at the split point:
+  //   [ a_0 ... a_m | b_0 ... b_k | a_0 ... a_m | b_0 ... b_k | ... ]
+  //                 ^             ^
+  //           split_point    runtime_size
+  mlir::MlirOp doubled = stablehlo::Concatenate(builder, {input, input}, dim);
+  llvm::SmallVector<mlir::MlirOp> start_indices(
+      GetTensorTypeOrDie(input).getRank(),
+      MakeScalarConstant(builder, 0, mlir::ElementType::I32));
+  start_indices[dim] = runtime_size;
+  doubled = stablehlo::DynamicUpdateSlice(doubled, input, start_indices);
+  start_indices[dim] = split_point;
+  return stablehlo::DynamicSlice(doubled, start_indices, GetStaticShape(input));
+}
+
+}  // namespace
+
+absl::StatusOr<mlir::MlirOp> Roll(mlir::MlirOp input,
+                                  const absl::Span<const int64_t> shifts,
+                                  const absl::Span<const int64_t> dims) {
+  TT_RETURN_IF_ERROR(ValidateDynamicBoundsFitInt32(input));
+
+  // Roll at the upper bounds: slices give static results, and the split point
+  // of a bounded dimension depends on its runtime size.
+  const StaticAtBounds static_input = MakeStaticAtBounds(input);
+  const Dimensions shape = GetStaticShape(static_input.op);
+  const Strides strides(shape.size(), 1);
+  mlir::MlirBuilder& builder = input.getBuilder();
+  mlir::MlirOp result = static_input.op;
+
+  // Apply a 1-D roll to each dimension.
+  for (size_t i = 0; i < dims.size(); ++i) {
+    const int64_t dim = dims[i];
+    if (const std::optional<mlir::MlirOp>& runtime_size =
+            static_input.runtime_sizes[dim];
+        runtime_size.has_value()) {
+      result = RollBoundedDimension(result, dim, shifts[i], *runtime_size);
+      continue;
+    }
+    const int64_t dim_size = shape[dim];
+    if (dim_size == 0) continue;
+    const int64_t normalized_shift =
+        (shifts[i] % dim_size + dim_size) % dim_size;
+    if (normalized_shift == 0) continue;
+
+    // For this particular dimension, we want:
+    //   [ a_0 ... a_n | b_0 ... b_n ] -> [ b_0 ... b_n | a_0 ... a_n ]
+    //                 ^
+    //             split_point
+    const int64_t split_point = dim_size - normalized_shift;
+    const Indices a_start(shape.size(), 0);
+    Indices a_end = shape;
+    a_end[dim] = split_point;
+    Indices b_start(shape.size(), 0);
+    b_start[dim] = split_point;
+
+    mlir::MlirOp a = stablehlo::Slice(result, a_start, a_end, strides);
+    mlir::MlirOp b = stablehlo::Slice(result, b_start, shape, strides);
+    result = stablehlo::Concatenate(builder, {b, a}, dim);
+  }
+  return RestoreDynamicDimSizes(result, static_input.runtime_sizes);
+}
+
 Dimensions GetAllDimensions(mlir::MlirOp op) {
   Dimensions dims(GetTensorTypeOrDie(op).getRank());
   absl::c_iota(dims, 0);

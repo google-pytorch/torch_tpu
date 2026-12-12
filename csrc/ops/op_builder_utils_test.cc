@@ -2019,6 +2019,53 @@ TEST(BuildMaybeSlice, RejectsBoundedDimAboveInt32Max) {
                          "exceeds int32 maximum")));
 }
 
+TEST(Roll, BoundedDimRollsWithinRuntimeSize) {
+  OpBuilderUtilsBuilder op_builder_utils_builder;
+  mlir::ModuleBuilder& mb = op_builder_utils_builder.get();
+  mlir::func::FunctionBuilder fb(mb, "main");
+  mlir::MlirOp input = MakeBoundedArg(fb, {6, 5}, /*bound_dims=*/{0});
+  TT_ASSERT_OK_AND_ASSIGN(mlir::MlirOp rolled,
+                          Roll(input, /*shifts=*/{2, -1}, /*dims=*/{1, 0}));
+  mlir::func::Return(fb, rolled);
+  mlir::OwningOpRef<mlir::ModuleOp> module = mb.build();
+  ASSERT_TRUE(mlir::succeeded(mlir::verify(module.get())))
+      << DebugString(module.get());
+
+  EXPECT_EQ(GetTensorTypeOrDie(rolled), GetTensorTypeOrDie(input));
+  auto set_size =
+      rolled.getValue().getDefiningOp<mlir::stablehlo::SetDimensionSizeOp>();
+  ASSERT_TRUE(set_size) << DebugString(module.get());
+  EXPECT_EQ(set_size.getDimension(), 0);
+  // The result is a window into the input followed by a second copy that
+  // starts at the runtime size.
+  auto window =
+      set_size.getOperand().getDefiningOp<mlir::stablehlo::DynamicSliceOp>();
+  ASSERT_TRUE(window) << DebugString(module.get());
+  auto doubled = window.getOperand()
+                     .getDefiningOp<mlir::stablehlo::DynamicUpdateSliceOp>();
+  ASSERT_TRUE(doubled) << DebugString(module.get());
+  EXPECT_TRUE(doubled.getStartIndices()[0]
+                  .getDefiningOp<mlir::stablehlo::GetDimensionSizeOp>())
+      << DebugString(module.get());
+  // The static dimension 1 rolls first, with slices and a concatenate.
+  EXPECT_TRUE(
+      doubled.getUpdate().getDefiningOp<mlir::stablehlo::ConcatenateOp>())
+      << DebugString(module.get());
+}
+
+TEST(Roll, RejectsBoundedDimAboveInt32Max) {
+  OpBuilderUtilsBuilder op_builder_utils_builder;
+  mlir::ModuleBuilder& mb = op_builder_utils_builder.get();
+  mlir::func::FunctionBuilder fb(mb, "main");
+  mlir::MlirOp input =
+      MakeBoundedArg(fb, {4, int64_t{1} << 31}, /*bound_dims=*/{1});
+  EXPECT_THAT(
+      Roll(input, /*shifts=*/{1}, /*dims=*/{1}).status(),
+      StatusIs(error::kInvalidArgument,
+               HasSubstr("bounded dynamic dimension 1 upper bound 2147483648 "
+                         "exceeds int32 maximum")));
+}
+
 TEST(ClampLike, StaticOperandEmitsClamp) {
   OpBuilderUtilsBuilder op_builder_utils_builder;
   mlir::ModuleBuilder& mb = op_builder_utils_builder.get();
