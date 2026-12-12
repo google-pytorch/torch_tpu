@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Checks that a side-stream 1 GiB copy overlaps compute on the device.
+"""Checks 1 GiB copy-compute overlap and logs the cost of a cross-stream wait.
 
 Saving = (copy + compute - both) / min(copy, compute): 1 full overlap, 0 none.
 """
@@ -24,6 +24,7 @@ import time
 from absl import logging
 from absl.testing import absltest
 import torch
+from torch_tpu._internal.utils import test_utils as utils
 from tests import seed_test_utils
 
 _DEVICE = torch.accelerator.current_accelerator()
@@ -33,6 +34,8 @@ _ITERATIONS = 7
 _MIN_MEDIAN_SAVING = 0.4
 _COPY_SIDE = 16384  # 1 GiB of float32.
 _MATMUL_SIDE = 8192
+# Waits between the two streams of the handoff measurement.
+_HANDOFFS = 20
 
 
 def _timed(fn: Callable[[], object]) -> float:
@@ -114,6 +117,61 @@ class StreamOverlapBenchmark(seed_test_utils.RepeatableTest):
       return pinned
 
     self._check_overlap('D2H offload', offload_act)
+
+  @absltest.expectedFailureIf(
+      _DEVICE.type == 'tpu',
+      'leaving a stream that waits holds Python until the wait is over; passes'
+      ' once leaving a stream never blocks',
+  )
+  def test_compute_overlaps_a_stream_that_waits_on_a_copy(self):
+    """Compute on one stream overlaps a copy that another stream waits for."""
+    copy_stream, consumer = _BACKEND.Stream(), _BACKEND.Stream()
+    pinned = torch.ones((_COPY_SIDE,) * 2, device='cpu', pin_memory=True)
+
+    def prefetch_and_consume() -> torch.Tensor:
+      with _BACKEND.stream(copy_stream):
+        batch = pinned.to(_DEVICE, non_blocking=True)
+        copied = copy_stream.record_event()
+      consumer.wait_event(copied)
+      batch.record_stream(consumer)
+      with _BACKEND.stream(consumer):
+        return batch[0, :1024] + 1
+
+    self._check_overlap('Copy with a waiting consumer', prefetch_and_consume)
+
+  def test_cross_stream_handoff_cost(self):
+    """Logs what a wait between two streams adds to each step of a chain."""
+    streams = (_BACKEND.Stream(), _BACKEND.Stream())
+
+    def ping_pong() -> torch.Tensor:
+      y = self.x
+      for i in range(_HANDOFFS):
+        streams[i % 2].wait_stream(streams[(i + 1) % 2])
+        if i > 0:
+          y.record_stream(streams[i % 2])
+        with _BACKEND.stream(streams[i % 2]):
+          y = y @ self.x
+      return y
+
+    _timed(ping_pong)
+    one_stream = [
+        _timed(lambda: self._chain(_HANDOFFS)) for _ in range(_ITERATIONS)
+    ]
+    two_streams = [_timed(ping_pong) for _ in range(_ITERATIONS)]
+    one_stream_s = statistics.median(one_stream)
+    two_streams_s = statistics.median(two_streams)
+    per_wait_us = (two_streams_s - one_stream_s) / _HANDOFFS * 1e6
+    logging.info(
+        'Chain of %d matmuls: one stream %.2f ms, two streams %.2f ms,'
+        ' %.1f us per wait',
+        _HANDOFFS,
+        one_stream_s * 1e3,
+        two_streams_s * 1e3,
+        per_wait_us,
+    )
+    out = ping_pong()
+    torch.accelerator.current_stream().wait_stream(streams[(_HANDOFFS - 1) % 2])
+    utils.assert_close(out[0, :2].to('cpu'), torch.full((2,), 1 / _MATMUL_SIDE))
 
 
 if __name__ == '__main__':
