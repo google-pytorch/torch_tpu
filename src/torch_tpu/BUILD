@@ -46,6 +46,8 @@ license(
 
 exports_files(["LICENSE"])
 
+# copybara:uncomment exports_files(["AGENTIC_REVIEW"])
+
 exports_files(
     ["custom_lint_rules.METADATA"],
     visibility = ["//ci/tools:__pkg__"],
