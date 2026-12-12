@@ -200,6 +200,27 @@ def _patch_max_pool() -> None:
   pooling_patch.patch_max_pool()
 
 
+def _patch_linear_cross_entropy_options() -> None:
+  """Patches LinearCrossEntropyOptions auto acc_dtype resolution for TPU."""
+  if not hasattr(torch.nn, "LinearCrossEntropyOptions"):
+    return
+  options_cls = torch.nn.LinearCrossEntropyOptions
+  orig_resolve = options_cls._resolve_auto_acc_dtype  # pylint: disable=protected-access
+
+  def _patched_resolve_auto_acc_dtype(
+      dtype: torch.dtype, device: torch.device | None
+  ) -> torch.dtype | None:
+    if device is not None and device.type == "tpu":
+      return torch.float32 if dtype in (torch.float16, torch.bfloat16) else None
+    return orig_resolve(dtype, device)
+
+  setattr(
+      options_cls,
+      "_resolve_auto_acc_dtype",
+      staticmethod(_patched_resolve_auto_acc_dtype),
+  )
+
+
 def _init_device_impl(device: str) -> torch.device:
   """Initializes a lazy pytorch device.
 
@@ -321,6 +342,9 @@ def _init_device_impl(device: str) -> torch.device:
 
   # Patch max pooling operations with TPU-optimized variants.
   _patch_max_pool()
+
+  # Patch LinearCrossEntropyOptions auto acc_dtype resolution for TPU.
+  _patch_linear_cross_entropy_options()
 
   # Monkey patch torch.set_float32_matmul_precision and
   # torch.get_float32_matmul_precision to maintain global precision state.

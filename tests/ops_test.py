@@ -615,6 +615,10 @@ ACCURACY_OVERRIDES_VS_GPU = {
         torch.float16: {"rtol": 1.9e-2, "atol": 1.5e-2},
         torch.float32: {"rtol": 2.0e-2, "atol": 1.7e-2},
     },
+    "nn.functional.linear_cross_entropy": {
+        torch.float16: {"rtol": 9.1e-3, "atol": 1e-2},
+        torch.float32: {"rtol": 9.6e-3, "atol": 1.2e-2},
+    },
     "nn.functional.scaled_dot_product_attention": {
         torch.bfloat16: {"rtol": 3.3e-1, "atol": 4e-1},
         torch.float16: {"rtol": 5e-1, "atol": 5.4e-1},
@@ -1112,6 +1116,11 @@ ACCURACY_OVERRIDES_VS_GPU_COMPILED = {
         torch.float16: {"rtol": 1.9e-2, "atol": 1.5e-2},
         torch.float32: {"rtol": 2e-2, "atol": 1.7e-2},
     },
+    "nn.functional.linear_cross_entropy": {
+        torch.bfloat16: {"atol": 9.4e-3},
+        torch.float16: {"rtol": 1.4e-2, "atol": 3.1e-3},
+        torch.float32: {"rtol": 1.2e-2, "atol": 5.4e-3},
+    },
     "norm": {
         torch.complex64: {"rtol": 5.7e-6},
         torch.float32: {"rtol": 4.9e-6},
@@ -1372,6 +1381,11 @@ ACCURACY_OVERRIDES_GRAD_VS_GPU: dict[
         "nn.functional.linear": {
             torch.float16: {"rtol": 3.6e-3, "atol": 5.9e-3},
             torch.float32: {"rtol": 4.1e-3, "atol": 2.5e-3},
+        },
+        "nn.functional.linear_cross_entropy": {
+            torch.bfloat16: {"atol": 1.1e-2},
+            torch.float16: {"rtol": 1.4e-2, "atol": 1.7e-2},
+            torch.float32: {"rtol": 1.9e-2, "atol": 1.9e-2},
         },
         "nn.functional.pdist": {
             torch.float32: {"rtol": 1.5e-5, "atol": 2.6e-5},
@@ -5885,20 +5899,41 @@ class TestOps(op_testing.OpInfoTestBase):
   def test_nn_functional_layer_norm(self):
     self.do_test_op("nn.functional.layer_norm")
 
-  @op_testing.unimplemented_on_tpu
+  # Upstream sample_inputs_linear_cross_entropy only generates floating-point
+  # samples.
+  @op_testing.min_torch_version(
+      (2, 12),
+      require_attr="nn.functional.linear_cross_entropy",
+      require_opinfo="nn.functional.linear_cross_entropy",
+  )
   def test_nn_functional_linear_cross_entropy(self):
-    self.do_test_op("nn.functional.linear_cross_entropy")
-
-  @op_testing.unimplemented_on_tpu
-  def test_nn_functional_linear_cross_entropy_chunked(self):
     self.do_test_op(
-        "nn.functional.linear_cross_entropy", variant_test_name="chunked"
+        "nn.functional.linear_cross_entropy",
+        exclude_dtypes=COMPLEX_DTYPES + INTEGRAL_DTYPES,
     )
 
-  @op_testing.unimplemented_on_tpu
+  @op_testing.min_torch_version(
+      (2, 12),
+      require_attr="nn.functional.linear_cross_entropy",
+      require_opinfo=("nn.functional.linear_cross_entropy", "chunked"),
+  )
+  def test_nn_functional_linear_cross_entropy_chunked(self):
+    self.do_test_op(
+        "nn.functional.linear_cross_entropy",
+        variant_test_name="chunked",
+        exclude_dtypes=COMPLEX_DTYPES + INTEGRAL_DTYPES,
+    )
+
+  @op_testing.min_torch_version(
+      (2, 12),
+      require_attr="nn.functional.linear_cross_entropy",
+      require_opinfo=("nn.functional.linear_cross_entropy", "chunked_none"),
+  )
   def test_nn_functional_linear_cross_entropy_chunked_none(self):
     self.do_test_op(
-        "nn.functional.linear_cross_entropy", variant_test_name="chunked_none"
+        "nn.functional.linear_cross_entropy",
+        variant_test_name="chunked_none",
+        exclude_dtypes=COMPLEX_DTYPES + INTEGRAL_DTYPES,
     )
 
   @op_testing.unimplemented_on_tpu
