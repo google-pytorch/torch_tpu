@@ -1180,6 +1180,9 @@ TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
       m, AtenUpsampleNearestExact3dBackwardGradInput);
   ImplStable<OpName::kUpsampleNearestExact3dOut>(m,
                                                  AtenUpsampleNearestExact3dOut);
+  ImplStable<OpName::kUpsampleTrilinear3dBackwardGradInput>(
+      m, AtenUpsampleTrilinear3dBackwardGradInput);
+  ImplStable<OpName::kUpsampleTrilinear3dOut>(m, AtenUpsampleTrilinear3dOut);
   ImplStable<OpName::kVarCorrection>(m, AtenVar);
   ImplStable<OpName::kVarCorrectionOut>(m, AtenVarOut);
   ImplStable<OpName::kVarMeanCorrection>(m, AtenVarMeanCorrection);

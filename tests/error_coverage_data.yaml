@@ -349,7 +349,7 @@ csrc/ops/uniform/uniform.cc: {total: 1, infeasible: 1}
 csrc/ops/uniform/uniform_aten_kernels.cc: {total: 6, infeasible: 1}
 csrc/ops/unique/unique_aten_kernels.cc: {total: 6, infeasible: 0}
 csrc/ops/unique_consecutive/unique_consecutive_aten_kernels.cc: {total: 4, infeasible: 0}
-csrc/ops/upsample/upsample_aten_kernels.cc: {total: 3, infeasible: 0}
+csrc/ops/upsample/upsample_aten_kernels.cc: {total: 10, infeasible: 0}
 csrc/ops/upsample/upsample_bicubic2d_aa_aten_kernels.cc: {total: 6, infeasible: 0}
 csrc/ops/upsample/upsample_bicubic2d_aten_kernels.cc: {total: 3, infeasible: 0}
 csrc/ops/upsample/upsample_bilinear2d_aa_aten_kernels.cc: {total: 6, infeasible: 0}

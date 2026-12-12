@@ -7049,6 +7049,42 @@ class OpsUnitTest(TorchTpuVsCpuTestBase):
     )
     self.assert_close(golden_result=grad_cpu, torch_tpu_result=grad_tpu.cpu())
 
+  @parameterized.product(
+      channels=(3, 15, 16),
+      align_corners=(False, True),
+      channels_last=(False, True),
+  )
+  def test_upsample_trilinear3d_forward_backward(
+      self, channels, align_corners, channels_last
+  ):
+    tpu_device = torch.device("tpu")
+    torch.manual_seed(0)
+    x_cpu = torch.randn(2, channels, 3, 4, 5)
+    if channels_last:
+      x_cpu = x_cpu.to(memory_format=torch.channels_last_3d)
+    x_cpu.requires_grad_(True)
+    x_tpu = x_cpu.detach().to(tpu_device).requires_grad_(True)
+    kwargs = {"size": (5, 3, 7), "mode": "trilinear"}
+    kwargs["align_corners"] = align_corners
+    out_cpu = torch.nn.functional.interpolate(x_cpu, **kwargs)
+    out_tpu = torch.nn.functional.interpolate(x_tpu, **kwargs)
+    self.assert_close(golden_result=out_cpu, torch_tpu_result=out_tpu.cpu())
+    grad_out = torch.randn_like(out_cpu)
+    out_cpu.backward(grad_out)
+    out_tpu.backward(grad_out.to(tpu_device))
+    self.assert_close(
+        golden_result=x_cpu.grad, torch_tpu_result=x_tpu.grad.cpu()
+    )
+
+    out = torch.empty(2, channels, 6, 8, 10, device=tpu_device)
+    torch.ops.aten.upsample_trilinear3d.out(
+        x_tpu.detach(), [6, 8, 10], align_corners, 2.0, 2.0, 2.0, out=out
+    )
+    expected = torch.ops.aten.upsample_trilinear3d(
+        x_cpu.detach(), [6, 8, 10], align_corners, 2.0, 2.0, 2.0
+    )
+    self.assert_close(golden_result=expected, torch_tpu_result=out.cpu())
+
   def test_upsample_linear1d_edge_cases(self):
     tpu_device = torch.device("tpu")
     # Output size 1

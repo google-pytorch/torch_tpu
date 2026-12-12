@@ -28,6 +28,9 @@
 #include "absl/log/absl_check.h"
 #include "absl/status/statusor.h"
 #include "c10/core/ScalarType.h"
+#include "csrc/common/aten_utils.h"
+#include "csrc/common/cache_key.h"
+#include "csrc/common/dimension_types.h"
 #include "csrc/common/dtype.h"
 #include "csrc/common/error_utils.h"
 #include "csrc/common/to_string.h"
@@ -162,16 +165,13 @@ mlir::MlirOp BuildInterpolationMatrix(mlir::MlirBuilder& builder,
   return mlir::stablehlo::Add(term0, term1);
 }
 
-// Interpolates `operand` along `spatial_dim` (H=2 or W=3) by contracting it
-// with the [out_size, in_size] 1D weight matrix (or its transpose when
-// `is_backward` is true).
+// Interpolates `operand` along `spatial_dim` by contracting it with the
+// [out_size, in_size] 1D weight matrix (or its transpose when `is_backward` is
+// true).
 absl::StatusOr<mlir::MlirOp> InterpolateSpatialDim(
     mlir::MlirOp operand, int64_t in_size, int64_t out_size, bool align_corners,
     std::optional<double> scale, int64_t spatial_dim,
     mlir::stablehlo::Precision precision, bool is_backward) {
-  ABSL_DCHECK(spatial_dim == kBilinearHeightDim ||
-              spatial_dim == kBilinearWidthDim);
-  ABSL_DCHECK_EQ(GetTensorTypeOrDie(operand).getRank(), 4);
   if (in_size == out_size) {
     return operand;
   }
@@ -179,20 +179,23 @@ absl::StatusOr<mlir::MlirOp> InterpolateSpatialDim(
   const mlir::Type calc_type = GetTensorTypeOrDie(operand).getElementType();
   mlir::MlirOp matrix = BuildInterpolationMatrix(
       builder, in_size, out_size, align_corners, scale, calc_type);
-  const std::string_view equation =
-      GetSpatialEinsumEquation(/*rank=*/4, spatial_dim, is_backward);
+  const std::string_view equation = GetSpatialEinsumEquation(
+      GetTensorTypeOrDie(operand).getRank(), spatial_dim, is_backward);
   return BuildEinsumShlo({operand, matrix}, equation, precision);
 }
 
-// Builds the 2D bilinear interpolation (or its adjoint when `is_backward` is
-// true) of 4D NCHW `operand`. `in_h`/`in_w` and `out_h`/`out_w` are always the
-// forward input and output spatial sizes.
-absl::StatusOr<mlir::MlirOp> BuildBilinear2d(
-    mlir::MlirOp operand, int64_t in_h, int64_t in_w, int64_t out_h,
-    int64_t out_w, bool align_corners, std::optional<double> scale_h,
-    std::optional<double> scale_w, mlir::stablehlo::Precision precision,
-    bool is_backward) {
-  if (in_h == out_h && in_w == out_w) {
+// Builds the 2D bilinear or 3D trilinear interpolation (or its adjoint when
+// `is_backward` is true) of NC[D]HW `operand` via separable 1D contractions.
+// `in_spatial` and `out_spatial` are always the forward input and output
+// spatial sizes.
+absl::StatusOr<mlir::MlirOp> BuildLinear(
+    mlir::MlirOp operand, const llvm::ArrayRef<int64_t> in_spatial,
+    const llvm::ArrayRef<int64_t> out_spatial, const bool align_corners,
+    const llvm::ArrayRef<std::optional<double>> scales,
+    const mlir::stablehlo::Precision precision, const bool is_backward) {
+  ABSL_DCHECK_EQ(in_spatial.size(), out_spatial.size());
+  ABSL_DCHECK_EQ(in_spatial.size(), scales.size());
+  if (in_spatial == out_spatial) {
     return operand;
   }
 
@@ -210,12 +213,13 @@ absl::StatusOr<mlir::MlirOp> BuildBilinear2d(
           ? operand
           : mlir::stablehlo::ConvertElementType(operand, calc_type);
 
-  TT_ASSIGN_OR_RETURN(result, InterpolateSpatialDim(
-                                  result, in_h, out_h, align_corners, scale_h,
-                                  kBilinearHeightDim, precision, is_backward));
-  TT_ASSIGN_OR_RETURN(
-      result, InterpolateSpatialDim(result, in_w, out_w, align_corners, scale_w,
-                                    kBilinearWidthDim, precision, is_backward));
+  for (size_t i = 0; i < in_spatial.size(); ++i) {
+    TT_ASSIGN_OR_RETURN(
+        result, InterpolateSpatialDim(
+                    result, in_spatial[i], out_spatial[i], align_corners,
+                    scales[i], /*spatial_dim=*/static_cast<int64_t>(i + 2),
+                    precision, is_backward));
+  }
 
   return elem_type == calc_type
              ? result
@@ -339,6 +343,42 @@ void CheckUpsampleDtypes(const at::Tensor& tensor) {
                      tensor.scalar_type() != at::kLong,
                  error::kPythonNotImplementedError)
       << "not implemented for " << ToString(tensor.scalar_type());
+}
+
+// Matches `upsample_3d_common_check` in ATen's `native/UpSample.h`.
+void ValidateUpsample3dSizes(const at::IntArrayRef input_size,
+                             const at::IntArrayRef output_size) {
+  TT_CHECK_THROW(output_size.size() == 3, error::kInvalidArgument)
+      << "expected output_size to have 3 elements, got "
+      << ToString(output_size.size());
+  TT_CHECK_THROW(input_size.size() == 5, error::kInvalidArgument)
+      << "expected input_size to have 5 elements, got "
+      << ToString(input_size.size());
+  TT_CHECK_THROW(input_size[2] > 0 && input_size[3] > 0 && input_size[4] > 0 &&
+                     output_size[0] > 0 && output_size[1] > 0 &&
+                     output_size[2] > 0,
+                 error::kInvalidArgument)
+      << "expected input and output sizes to be greater than 0, got input (D: "
+      << ToString(input_size[2]) << ", H: " << ToString(input_size[3])
+      << ", W: " << ToString(input_size[4])
+      << ") and output (D: " << ToString(output_size[0])
+      << ", H: " << ToString(output_size[1])
+      << ", W: " << ToString(output_size[2]) << ")";
+}
+
+// Matches CUDA, which requires the output to have the input dtype and only
+// dispatches linear upsampling for float16, bfloat16, float32, and float64.
+void ValidateUpsampleLinearDtypes(const at::Tensor& input,
+                                  const at::Tensor& out,
+                                  const std::string_view out_name) {
+  TT_CHECK_THROW(input.scalar_type() == out.scalar_type(),
+                 error::kInvalidArgument)
+      << "expected " << out_name << " dtype " << ToString(input.scalar_type())
+      << ", got " << ToString(out.scalar_type());
+  TT_CHECK_THROW(at::isFloatingType(input.scalar_type()) &&
+                     !IsLowPrecisionFloat(input.scalar_type()),
+                 error::kPythonNotImplementedError)
+      << "not implemented for " << ToString(input.scalar_type());
 }
 
 }  // namespace
@@ -611,9 +651,9 @@ at::Tensor& AtenUpsampleBilinear2dOut(const at::Tensor& self,
              out_w = out.size(kBilinearWidthDim), align_corners, scale_h,
              scale_w,
              precision](mlir::MlirOp input) -> absl::StatusOr<mlir::MlirOp> {
-          return BuildBilinear2d(input, in_h, in_w, out_h, out_w, align_corners,
-                                 scale_h, scale_w, precision,
-                                 /*is_backward=*/false);
+          return BuildLinear(input, {in_h, in_w}, {out_h, out_w}, align_corners,
+                             {scale_h, scale_w}, precision,
+                             /*is_backward=*/false);
         };
 
         TT_ASSIGN_OR_THROW(
@@ -660,9 +700,9 @@ at::Tensor& AtenUpsampleBilinear2dBackwardGradInput(
              out_w = grad_output.size(kBilinearWidthDim), align_corners,
              scales_h, scales_w,
              precision](mlir::MlirOp grad_out) -> absl::StatusOr<mlir::MlirOp> {
-          return BuildBilinear2d(grad_out, in_h, in_w, out_h, out_w,
-                                 align_corners, scales_h, scales_w, precision,
-                                 /*is_backward=*/true);
+          return BuildLinear(grad_out, {in_h, in_w}, {out_h, out_w},
+                             align_corners, {scales_h, scales_w}, precision,
+                             /*is_backward=*/true);
         };
 
         TT_ASSIGN_OR_THROW(
@@ -674,6 +714,104 @@ at::Tensor& AtenUpsampleBilinear2dBackwardGradInput(
 
         TT_THROW_IF_ERROR(
             AssignBufferToAtTensor(std::move(grad_input_buf), grad_input));
+        return grad_input;
+      });
+}
+
+// Lowers 3D trilinear interpolation as separable contractions along D, H and W.
+at::Tensor& AtenUpsampleTrilinear3dOut(const at::Tensor& self,
+                                       const at::IntArrayRef output_size,
+                                       const bool align_corners,
+                                       const std::optional<double> scales_d,
+                                       const std::optional<double> scales_h,
+                                       const std::optional<double> scales_w,
+                                       at::Tensor& out) {
+  TT_KERNEL(
+      OpName::kUpsampleTrilinear3dOut, param_keys,
+      (self, output_size, align_corners, scales_d, scales_h, scales_w, out), {
+        ValidateUpsample3dSizes(self.sizes(), output_size);
+        TT_CHECK_THROW(self.size(1) > 0, error::kInvalidArgument)
+            << "expected non-empty 5D input tensor, got tensor with sizes "
+            << ToString(self.sizes());
+        ValidateUpsampleLinearDtypes(self, out, "out");
+        TT_ASSIGN_OR_THROW(const auto element_type,
+                           ConvertTo<mlir::ElementType>(self.scalar_type()));
+        const mlir::stablehlo::Precision precision =
+            GetAndAddPrecisionWithDefaultTo(
+                param_keys,
+                mlir::stablehlo::Precision::
+                    HIGHEST);  // EXPLICIT_PRECISION_OK=trilinear
+
+        auto op_builder =
+            [in_d = self.size(2), in_h = self.size(3), in_w = self.size(4),
+             out_d = output_size[0], out_h = output_size[1],
+             out_w = output_size[2], align_corners, scales_d, scales_h,
+             scales_w,
+             precision](mlir::MlirOp input) -> absl::StatusOr<mlir::MlirOp> {
+          return BuildLinear(input, {in_d, in_h, in_w}, {out_d, out_h, out_w},
+                             align_corners, {scales_d, scales_h, scales_w},
+                             precision, /*is_backward=*/false);
+        };
+
+        TT_THROW_IF_ERROR((DispatchOpOut<1>(
+            std::move(op_builder), {self}, out,
+            {.out_dtype = element_type,
+             .out_dims = {self.size(0), self.size(1), output_size[0],
+                          output_size[1], output_size[2]},
+             .op_param_cache_keys = std::move(param_keys)})));
+        return out;
+      });
+}
+
+// Lowers 3D trilinear interpolation backward as the adjoint separable
+// contractions along D, H and W.
+at::Tensor& AtenUpsampleTrilinear3dBackwardGradInput(
+    const at::Tensor& grad_output, const at::IntArrayRef output_size,
+    const at::IntArrayRef input_size, const bool align_corners,
+    const std::optional<double> scales_d, const std::optional<double> scales_h,
+    const std::optional<double> scales_w, at::Tensor& grad_input) {
+  TT_KERNEL(
+      OpName::kUpsampleTrilinear3dBackwardGradInput, param_keys,
+      (grad_output, IgnoreInCacheKey(output_size, "Doesn't affect SHLO"),
+       input_size, align_corners, scales_d, scales_h, scales_w, grad_input),
+      {
+        ValidateUpsample3dSizes(input_size, output_size);
+        const Dimensions expected_grad_output_shape = {
+            input_size[0], input_size[1], output_size[0], output_size[1],
+            output_size[2]};
+        TT_CHECK_THROW(grad_output.sizes() ==
+                           AsArrayRef<int64_t>(expected_grad_output_shape),
+                       error::kInvalidArgument)
+            << "expected grad_output to have size "
+            << ToString(expected_grad_output_shape) << ", got "
+            << ToString(grad_output.sizes());
+        ValidateUpsampleLinearDtypes(grad_output, grad_input, "grad_input");
+        TT_ASSIGN_OR_THROW(
+            const auto element_type,
+            ConvertTo<mlir::ElementType>(grad_output.scalar_type()));
+        const mlir::stablehlo::Precision precision =
+            GetAndAddPrecisionWithDefaultTo(
+                param_keys,
+                mlir::stablehlo::Precision::
+                    HIGHEST);  // EXPLICIT_PRECISION_OK=trilinear
+
+        auto op_builder =
+            [in_d = input_size[2], in_h = input_size[3], in_w = input_size[4],
+             out_d = grad_output.size(2), out_h = grad_output.size(3),
+             out_w = grad_output.size(4), align_corners, scales_d, scales_h,
+             scales_w,
+             precision](mlir::MlirOp grad_out) -> absl::StatusOr<mlir::MlirOp> {
+          return BuildLinear(grad_out, {in_d, in_h, in_w},
+                             {out_d, out_h, out_w}, align_corners,
+                             {scales_d, scales_h, scales_w}, precision,
+                             /*is_backward=*/true);
+        };
+
+        TT_THROW_IF_ERROR(
+            (DispatchOpOut<1>(std::move(op_builder), {grad_output}, grad_input,
+                              {.out_dtype = element_type,
+                               .out_dims = CopyIntVector(input_size),
+                               .op_param_cache_keys = std::move(param_keys)})));
         return grad_input;
       });
 }
