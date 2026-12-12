@@ -26,7 +26,6 @@
 #include <vector>
 
 #include "ATen/core/ATen_fwd.h"
-#include "absl/base/optimization.h"
 #include "absl/log/absl_check.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
@@ -336,10 +335,10 @@ void FilterCowDonatedIndices(absl::Span<const at::Tensor> inputs,
 // `float4_e2m1fn_x2`) is `TorchPackingFactor` times its PyTorch size.
 //
 // Returns true if any buffer was donated. Callers must then create their ops
-// with `autodonated` set and run RunPostponedMaterialization() once all
-// outputs have been assigned. Note that an output's base buffer may be donated
-// to its view-inversion write-back (`output_donated` is set) without any input
-// being donated (`donated_indices` stays empty).
+// with `autodonated` set inside a PostponedMaterializationScope and call
+// Finish() once all outputs have been assigned. Note that an output's base
+// buffer may be donated to its view-inversion write-back (`output_donated` is
+// set) without any input being donated (`donated_indices` stays empty).
 //
 // IMPORTANT: A device buffer CANNOT be donated multiple times. In XLA, each
 // input buffer can be donated to at most ONE output buffer.
@@ -351,9 +350,9 @@ bool AutoDonateInPlaceBuffers(
     Indices& donated_indices, std::vector<uint8_t>& output_donated);
 
 // Returns true if writing a result of `out_dtype` and `out`'s shape into `out`
-// via DispatchOpOut would donate the base buffer of `out` to its view-inversion
-// write-back (see AutoDonateInPlaceBuffers): donation is enabled, and `out` is
-// an exclusively owned, partial, non-overlapping view of its base.
+// can donate the base buffer of `out` to its view-inversion write-back (see
+// AutoDonateInPlaceBuffers): donation is enabled, and `out` is an exclusively
+// owned, partial, non-overlapping view of its base.
 bool CanDonateBaseToWriteBack(const at::Tensor& out,
                               mlir::ElementType out_dtype);
 
@@ -530,6 +529,11 @@ absl::Status DispatchOpOut(NAryMlirOpBuilder<kArity, kNumOutputs> op_builder,
   }
   options.autodonated = autodonated;
 
+  // Guard the autodonating sequence so repeated-ops graph-break suspension is
+  // cleared on early error returns and postponed materialization runs once all
+  // outputs have been assigned.
+  internal::PostponedMaterializationScope postponed_materialization(
+      autodonated);
   TT_ASSIGN_OR_RETURN(auto result_bufs,
                       (DispatchOp<kArity, kNumOutputs>(
                           std::move(op_builder), inputs, std::move(options))));
@@ -541,11 +545,28 @@ absl::Status DispatchOpOut(NAryMlirOpBuilder<kArity, kNumOutputs> op_builder,
     TT_RETURN_IF_ERROR(internal::AssignBuffersToOutputs(
         outputs_span, absl::MakeSpan(result_bufs), output_donated));
   }
-  if (autodonated) {
-    TT_RETURN_IF_ERROR(internal::RunPostponedMaterialization());
-  }
-  return absl::OkStatus();
+  return postponed_materialization.Finish();
 }
+
+// Copies `src` into `dest` without dispatching a compute op, reusing `src`'s
+// buffer directly and donating `dest`'s base buffer to its view-inversion
+// write-back when eligible in eager mode (see AutoDonateInPlaceBuffers).
+//
+// `src` and `dest` must already have matching shapes and dtypes (e.g. after
+// BroadcastAndTranspose in CopyTpuToTpu).
+//
+// This exists as a sibling to DispatchOpOut because same-dtype copies have no
+// compute to perform: routing them through DispatchOpOut would insert a dummy
+// non-metadata `kCopy_` op and flush `kDeferNever` via
+// RunPostponedMaterialization(), forcing a standalone compilation and launch on
+// every partial-view copy instead of letting the metadata-only
+// `kAsStridedInverse` stay deferred and fuse into surrounding compute ops
+// (`OpName::kCopy_` itself cannot be marked IsMetadataOnly because cross-dtype
+// copies perform real conversion compute). Using PostponedOpKind::kMetadataOnly
+// keeps view/write-back ops deferred in kDeferNever modes while still
+// suspending and resuming repeated-ops graph breaks in kDeferAndFuse until
+// `dest`'s c10::DataPtr is updated.
+absl::Status DispatchCopyOut(const at::Tensor& src, const at::Tensor& dest);
 
 // Creates an at::Tensor from an at::Scalar.
 //

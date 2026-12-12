@@ -321,7 +321,7 @@ absl::StatusOr<std::vector<DeviceBufferRef>> CreateDeferredDeviceBufferList(
   return results;
 }
 
-absl::Status RunPostponedMaterialization() {
+absl::Status RunPostponedMaterialization(const PostponedOpKind kind) {
   // The ops recorded while capturing a graph run only when the graph replays.
   if (IsGraphCaptureActive()) {
     return absl::OkStatus();
@@ -330,6 +330,13 @@ absl::Status RunPostponedMaterialization() {
   switch (eager_mode) {
     case EagerMode::kDeferNever:
     case EagerMode::kDeferNeverAndLaunchBlocking:
+      if (kind == PostponedOpKind::kMetadataOnly) {
+        // DeferNeverDispatch never materializes IsMetadataOnly() ops, so a
+        // metadata-only autodonating sequence (such as DispatchCopyOut) has no
+        // postponed compute op to flush and stays deferred to fuse with
+        // subsequent ops.
+        return absl::OkStatus();
+      }
       // The outputs of the postponed ops are referenced by their destination
       // tensors by now, so they are materialized without being listed
       // explicitly.
@@ -351,6 +358,29 @@ absl::Status RunPostponedMaterialization() {
     case EagerMode::kInternalCompileFxGraph:
       // These modes never materialize eagerly.
       return absl::OkStatus();
+  }
+}
+
+absl::Status PostponedMaterializationScope::Finish() {
+  if (!active_ || finished_) {
+    return absl::OkStatus();
+  }
+  finished_ = true;
+  return RunPostponedMaterialization(kind_);
+}
+
+PostponedMaterializationScope::~PostponedMaterializationScope() {
+  if (!active_ || finished_ || IsGraphCaptureActive()) {
+    return;
+  }
+  if (GetEagerMode() == EagerMode::kDeferAndFuse) {
+    // Exiting before Finish() (e.g. on an error path) may leave repeated-ops
+    // graph breaks suspended by an earlier op in the sequence. Resume to clear
+    // the suspension without launching execution for the failed dispatch.
+    const auto [device_index, stream_id] = GetCurrentDeviceStreamId();
+    if (ResumeRepeatedOpsGraphBreaks(device_index, stream_id)) {
+      ABSL_VLOG(2) << "Discarded postponed repeated-ops graph break.";
+    }
   }
 }
 

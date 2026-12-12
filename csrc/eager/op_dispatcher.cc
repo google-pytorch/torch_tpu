@@ -51,6 +51,7 @@
 #include "csrc/common/to_string.h"
 #include "csrc/common/utils.h"
 #include "csrc/eager/device_buffer.h"
+#include "csrc/eager/device_buffer_utils.h"
 #include "csrc/eager/eager_mode.h"
 #include "csrc/eager/events_queue.h"
 #include "csrc/eager/graph_capture_state.h"
@@ -621,6 +622,44 @@ absl::Status AssignBuffersToOutputs(
 }
 
 }  // namespace internal
+
+absl::Status DispatchCopyOut(const at::Tensor& src, const at::Tensor& dest) {
+  ABSL_CHECK(src.dtype() == dest.dtype())  // CRASH_OK
+      << "DispatchCopyOut requires matching dtypes, got "
+      << ToString(src.scalar_type()) << " vs " << ToString(dest.scalar_type())
+      << ". This is a TorchTPU bug.";
+  ABSL_CHECK(src.sizes() == dest.sizes())  // CRASH_OK
+      << "DispatchCopyOut requires matching shapes. This is a TorchTPU bug.";
+
+  TT_ASSIGN_OR_RETURN(const mlir::ElementType dest_dtype,
+                      ConvertTo<mlir::ElementType>(dest.scalar_type()));
+  // Donate `dest`'s base buffer only when the write-back actually reads and
+  // updates a partial, non-overlapping, exclusively owned view of a writable
+  // non-constant base (full overwrites simply replace `dest`'s buffer without
+  // reading the old base).
+  const bool donate_dest_base =
+      internal::CanDonateBaseToWriteBack(dest, dest_dtype);
+  // For self-aliased partial copies (e.g. `x[4:12].copy_(x[0:8])`), `src`'s
+  // view read (`kAsStrided`) and `dest`'s write-back (`kAsStridedInverse`) both
+  // read the same donated base. Marking `src` as donating the base keeps both
+  // ops fused into a single traversal in SplitTraversal and prevents a graph
+  // break between them from prematurely consuming the donated buffer.
+  const DonateBase donate_src_base = (donate_dest_base && src.is_alias_of(dest))
+                                         ? DonateBase::kDonate
+                                         : DonateBase::kDoNotDonate;
+  // When donating, GetBuffer and AssignBufferToAtTensor create only
+  // IsMetadataOnly() ops (`kAsStrided` / `kAsStridedInverse`) with
+  // `allow_materialization = false`. PostponedOpKind::kMetadataOnly keeps those
+  // ops deferred in kDeferNever modes (avoiding standalone copy launches) while
+  // still suspending repeated-ops graph breaks in kDeferAndFuse until `dest`'s
+  // c10::DataPtr is updated, and clearing suspension if either step fails.
+  internal::PostponedMaterializationScope postponed_materialization(
+      donate_dest_base, internal::PostponedOpKind::kMetadataOnly);
+  TT_ASSIGN_OR_RETURN(DeviceBufferRef src_buf, GetBuffer(src, donate_src_base));
+  TT_RETURN_IF_ERROR(AssignBufferToAtTensor(
+      std::move(src_buf), dest, /*enable_autodonation=*/donate_dest_base));
+  return postponed_materialization.Finish();
+}
 
 absl::StatusOr<at::Tensor> MakeTensor(
     const at::Scalar& scalar, c10::optional<at::ScalarType> scalar_type_opt) {

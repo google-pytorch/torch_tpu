@@ -82,18 +82,17 @@ absl::StatusOr<mlir::MlirOp> PadFP4(mlir::MlirOp input) {
                               interior_padding);
 }
 
-// Returns the op builder of a TPU-to-TPU copy into `out_dtype`: an identity
-// when the dtypes match, or a dtype conversion (with FP4 packing adjustments).
+// Returns the op builder of a cross-dtype TPU-to-TPU copy into `out_dtype`
+// (including FP4 packing adjustments and complex -> bool conversion).
 auto MakeCopyOpBuilder(mlir::ElementType out_dtype, bool is_src_fp4,
                        bool is_dest_fp4) {
   return [out_dtype, is_src_fp4,
           is_dest_fp4](mlir::MlirOp input) -> absl::StatusOr<mlir::MlirOp> {
     auto formatted = input;
 
-    // 1. If only the source is FP4, it is physically 2N. Slice it to logical
-    //    shape N before any broadcasting. (An FP4 -> FP4 copy is an identity
-    //    on the packed representation.)
-    if (is_src_fp4 && !is_dest_fp4) {
+    // 1. If the source is FP4, it is physically 2N. Slice it to logical
+    //    shape N before conversion.
+    if (is_src_fp4) {
       TT_ASSIGN_OR_RETURN(formatted, SliceFP4(formatted));
     }
 
@@ -107,9 +106,9 @@ auto MakeCopyOpBuilder(mlir::ElementType out_dtype, bool is_src_fp4,
       formatted = GetNonzeroMask(formatted);
     }
 
-    // 3. If only the destination is FP4, it must be physically 2M. Pad it from
+    // 3. If the destination is FP4, it must be physically 2M. Pad it from
     //    logical shape M to physical shape 2M.
-    if (is_dest_fp4 && !is_src_fp4) {
+    if (is_dest_fp4) {
       TT_ASSIGN_OR_RETURN(formatted, PadFP4(formatted));
     }
 
@@ -149,19 +148,16 @@ absl::Status CopyTpuToTpu(const at::Tensor& src, const at::Tensor& dest) {
       return AssignBufferAsStorageBase(std::move(src_base_buf), viewed_dest);
     }
 
-    // Otherwise, dest can reuse src's buffer without dispatching an op, unless
-    // DispatchOpOut can donate dest's base buffer to its view write-back
-    // (avoiding a new base buffer).
-    TT_ASSIGN_OR_RETURN(const auto dest_dtype,
-                        ConvertTo<mlir::ElementType>(dest.scalar_type()));
-    if (!internal::CanDonateBaseToWriteBack(viewed_dest, dest_dtype)) {
-      TT_ASSIGN_OR_RETURN(const DeviceBufferRef src_buf, GetBuffer(viewed_src));
-      return AssignBufferToAtTensor(src_buf, viewed_dest);
-    }
+    // Otherwise, reuse `viewed_src`'s buffer directly via DispatchCopyOut
+    // instead of DispatchOpOut. Partial-view write-backs still donate
+    // `viewed_dest`'s base buffer, while avoiding both a dummy copy op (which
+    // would flush kDeferNever on every slice write) and standalone copy
+    // compilations for non-donated views (e.g. complex128 transposes).
+    return DispatchCopyOut(viewed_src, viewed_dest);
   }
 
-  // Otherwise, dispatch a StableHLO copy (a dtype conversion, or an identity
-  // that donates dest's base) and write the result into dest via DispatchOpOut.
+  // Cross-dtype copy: dispatch a StableHLO conversion and write the result into
+  // dest via DispatchOpOut.
   const bool is_dest_fp4 = dest.scalar_type() == at::kFloat4_e2m1fn_x2;
   const bool is_src_fp4 = src.scalar_type() == at::kFloat4_e2m1fn_x2;
 
