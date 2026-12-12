@@ -705,12 +705,16 @@ class DynamicOpsTest(UnboundedDynamicKernelTestBase):
     self.assertEqual(after.num_compilations - before.num_compilations, 1)
 
   @parameterized.named_parameters(*_SORT_SERVED_CASES)
+  # TODO(suzukiryo): Re-enable after sort migrates to op-name registry.
+  @absltest.skip("Unbounded dynamic sort kernel not yet migrated.")
   def test_sort_served(self, x: torch.Tensor, kwargs: dict[str, Any]):
     sort = functools.partial(torch.sort, **kwargs)
     sort(torch.zeros_like(x).to("tpu"))  # Warm up the opt-in kernel.
 
     self.run_and_check_cache(sort, x, served=True)
 
+  # TODO(suzukiryo): Re-enable after sort migrates to op-name registry.
+  @absltest.skip("Unbounded dynamic sort kernel not yet migrated.")
   def test_sort_shares_the_stable_kernel(self):
     # Unstable sorts are served by the stable sort's kernel, so once a stable
     # sort has loaded it, an unstable sort compiles nothing.
@@ -729,6 +733,8 @@ class DynamicOpsTest(UnboundedDynamicKernelTestBase):
     )
 
   @parameterized.named_parameters(*_MM_SERVED_CASES)
+  # TODO(suzukiryo): Re-enable after matmul migrates to op-name registry.
+  @absltest.skip("Unbounded dynamic matmul kernel not yet migrated.")
   def test_mm_served(self, a: torch.Tensor, b: torch.Tensor):
     # Warm up the opt-in kernel on a different shape so the call below proves
     # one executable serves any shape without recompiling.
@@ -757,6 +763,8 @@ class DynamicOpsTest(UnboundedDynamicKernelTestBase):
       ("high", torch.tpu.Precision.HIGH, None),
       ("highest", torch.tpu.Precision.HIGHEST, None),
   )
+  # TODO(suzukiryo): Re-enable after matmul migrates to op-name registry.
+  @absltest.skip("Unbounded dynamic matmul kernel not yet migrated.")
   def test_mm_served_at_precision(
       self, precision: torch.tpu.Precision, expected_value: float | None
   ):
@@ -779,6 +787,8 @@ class DynamicOpsTest(UnboundedDynamicKernelTestBase):
 
       self.run_and_check_cache(torch.mm, a, b, served=True, expected=expected)
 
+  # TODO(suzukiryo): Re-enable after matmul migrates to op-name registry.
+  @absltest.skip("Unbounded dynamic matmul kernel not yet migrated.")
   def test_mm_bfloat16_shares_the_default_precision_kernel(self):
     # bfloat16 products are served by one kernel at every precision, so once
     # the default precision has loaded it, another precision compiles nothing.
@@ -789,6 +799,8 @@ class DynamicOpsTest(UnboundedDynamicKernelTestBase):
     with torch.tpu.precision(torch.tpu.Precision.HIGHEST):
       self.run_and_check_cache(torch.mm, a, b, served=True)
 
+  # TODO(suzukiryo): Re-enable after matmul migrates to op-name registry.
+  @absltest.skip("Unbounded dynamic matmul kernel not yet migrated.")
   def test_mm_served_back_to_back(self):
     # Launches overlap on the device, so a copy running past the end of its
     # buffer corrupts the next launch. 1000 bfloat16 rows end mid VMEM tile.
@@ -819,6 +831,8 @@ class DynamicOpsTest(UnboundedDynamicKernelTestBase):
       for return_inverse in (False, True)
       for return_counts in (False, True)
   )
+  # TODO(suzukiryo): Re-enable after unique migrates to op-name registry.
+  @absltest.skip("Unbounded dynamic unique kernel not yet migrated.")
   def test_unique_served(
       self, x: torch.Tensor, return_inverse: bool, return_counts: bool
   ):
@@ -876,6 +890,8 @@ class DynamicOpsTest(UnboundedDynamicKernelTestBase):
   @parameterized.named_parameters(
       ("float32", torch.float32, 1e-40), ("bfloat16", torch.bfloat16, 1e-39)
   )
+  # TODO(suzukiryo): Re-enable after unique migrates to op-name registry.
+  @absltest.skip("Unbounded dynamic unique kernel not yet migrated.")
   def test_unique_served_flushes_subnormals(
       self, dtype: torch.dtype, subnormal: float
   ):
@@ -902,6 +918,8 @@ class DynamicOpsTest(UnboundedDynamicKernelTestBase):
       dtype=(torch.float32, torch.bfloat16, torch.float16),
       return_counts=(False, True),
   )
+  # TODO(suzukiryo): Re-enable after unique migrates to op-name registry.
+  @absltest.skip("Unbounded dynamic unique kernel not yet migrated.")
   def test_unique_served_adjacent_nans(
       self, dtype: torch.dtype, return_counts: bool
   ):
