@@ -319,7 +319,14 @@ class GlobalCollectivesOrder {
 using CrossStreamDataDependency = xla::Future<void>;
 using WorkQueueItem =
     std::variant<EagerExecution, CompiledExecution, SnapshotRequest,
-                 CrossStreamWait, CrossStreamDataDependency>;
+                 CrossStreamWait, CrossStreamDataDependency, CapturedHostCopy,
+                 StorageWriteMarker, StorageReadMarker>;
+
+bool IsCaptureOnlyWorkItem(const WorkQueueItem& item) {
+  return std::holds_alternative<CapturedHostCopy>(item) ||
+         std::holds_alternative<StorageWriteMarker>(item) ||
+         std::holds_alternative<StorageReadMarker>(item);
+}
 
 class StreamState {
  public:
@@ -407,11 +414,12 @@ class StreamState {
         return std::nullopt;
       }
       DeferredOpEvent event;
-      if (IsSideEffectingOp(deferred_op->op_name())) {
+      if (IsSideEffectingOp(*deferred_op)) {
         ABSL_VLOG(3) << "[DeferredOpEvent] Created side-effecting event for "
                      << device_buffer_list.get() << "("
                      << ToString(deferred_op->op_name()) << ")";
         event.side_effects = device_buffer_list;
+        event.orders_collectives = OrdersGlobalCollectives(*deferred_op);
         event.is_split_before = IsSplitBefore(deferred_op->split_mode());
       } else {
         ABSL_VLOG(3)
@@ -434,6 +442,7 @@ class StreamState {
     // If neither is valid, that indicates the DeviceBufferList has been freed.
     std::weak_ptr<DeviceBufferList> no_side_effects;
     absl_nullable std::shared_ptr<DeviceBufferList> side_effects;
+    bool orders_collectives = false;
     bool is_split_before = false;
 
     // If compute_hash is true, this will contain a minimal hash of the
@@ -608,6 +617,12 @@ class StreamState {
         // Found a blocking data dependency; record it and stop.
         blocked_after = *data_dependency;
         break;
+      }
+      if (IsCaptureOnlyWorkItem(work_queue_.front())) {
+        // Capture-only items should be drained by `DrainCapturedWork`; discard
+        // defensively if capture ended without draining.
+        work_queue_.pop_front();
+        continue;
       }
       ready_work_items.push_back(
           ExtractReadyWorkItem(std::move(work_queue_.front())));
@@ -797,6 +812,19 @@ class StreamState {
             .task = std::move(execution_task),
             .stream = {.device_index = device_index, .stream_id = stream_id},
         });
+  }
+
+  void RecordCapturedWorkItem(CaptureOnlyWorkItem item)
+      ABSL_LOCKS_EXCLUDED(mu_) {
+    WorkQueueItem queue_item = std::visit(
+        [](auto&& value) -> WorkQueueItem {
+          return std::forward<decltype(value)>(value);
+        },
+        std::move(item));
+    absl::MutexLock lock(mu_);
+    if (is_capturing_graph_) {
+      work_queue_.push_back(std::move(queue_item));
+    }
   }
 
   void WriteBackMaterializationFutures(
@@ -1252,11 +1280,23 @@ class StreamState {
     if (auto* snapshot_request = std::get_if<SnapshotRequest>(&work_item)) {
       return std::move(*snapshot_request);
     }
+    if (auto* captured_host_copy = std::get_if<CapturedHostCopy>(&work_item)) {
+      return std::move(*captured_host_copy);
+    }
+    if (auto* storage_write_marker =
+            std::get_if<StorageWriteMarker>(&work_item)) {
+      return std::move(*storage_write_marker);
+    }
+    if (auto* storage_read_marker =
+            std::get_if<StorageReadMarker>(&work_item)) {
+      return std::move(*storage_read_marker);
+    }
     auto* cross_stream_wait = std::get_if<CrossStreamWait>(&work_item);
     ABSL_CHECK(cross_stream_wait != nullptr)  // CRASH_OK=graph capture never
                                               // enqueues
                                               // CrossStreamDataDependency
-        << "unexpected CrossStreamDataDependency in captured work queue";
+        << "Unexpected CrossStreamDataDependency in captured work queue. "
+           "This is a TorchTPU bug.";
     return std::move(*cross_stream_wait);
   }
 
@@ -1266,7 +1306,7 @@ class StreamState {
     // Captured ops do not materialize or execute during capture, so registering
     // them in GlobalCollectivesOrder would leave an unresolved dependency
     // future and could trigger InsertGraphBreakLocked on captured ops.
-    if (event.side_effects == nullptr || is_capturing_graph_) {
+    if (!event.orders_collectives || is_capturing_graph_) {
       return;
     }
     CollectiveDataDependency dependency =
@@ -1682,7 +1722,7 @@ absl::StatusOr<EventSnapshot> EventSnapshot::Record(
   auto eager_mode = GetEagerMode();
   TT_RET_CHECK(eager_mode != EagerMode::kInternalCompileFxGraph,
                error::kInvalidArgument)
-      << "cannot record EventSnapshot during an FX trace";
+      << "cannot record event during an FX trace";
   return GetOrCreateStreamState(device_index, stream_id)
       ->RequestEventSnapshot(device_index, stream_id,
                              std::move(must_materialize), reason, mode,
@@ -1693,19 +1733,16 @@ absl::StatusOr<EventSnapshot> EventSnapshot::RecordForGraphCapture(
     const c10::DeviceIndex device_index, const c10::StreamId stream_id,
     const uint64_t graph_capture_id) {
   const EagerMode eager_mode = GetEagerMode();
-  TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=RecordForGraphCapture is not yet wired
-                 // to Python
-      eager_mode != EagerMode::kInternalCompileFxGraph, error::kInvalidArgument)
-      << "cannot record EventSnapshot during an FX trace";
+  TT_RET_CHECK(eager_mode != EagerMode::kInternalCompileFxGraph,
+               error::kInvalidArgument)
+      << "cannot record event during an FX trace";
   StreamState* const stream_state = FindStreamState(device_index, stream_id);
   std::optional<EventSnapshot> snapshot =
       stream_state != nullptr
           ? stream_state->RequestGraphCaptureEventSnapshot(
                 device_index, stream_id, graph_capture_id, eager_mode)
           : std::nullopt;
-  TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=RecordForGraphCapture is not yet wired
-                 // to Python
-      snapshot.has_value(), error::kFailedPrecondition)
+  TT_RET_CHECK(snapshot.has_value(), error::kFailedPrecondition)
       << "cannot record an event on an uncaptured stream while capturing a "
          "graph";
   return *std::move(snapshot);
@@ -1766,9 +1803,7 @@ void EventSnapshot::State::Start(xla::Future<void> future) {
 
 absl::Status EventSnapshot::Synchronize() const {
   if (is_graph_captured()) {
-    return TT_ERROR(  // ERROR_COV_INFEASIBLE=RecordForGraphCapture is not yet
-                      // wired to Python
-               error::kFailedPrecondition)
+    return TT_ERROR(error::kFailedPrecondition)
            << "cannot synchronize an event recorded during graph capture";
   }
   TT_RETURN_IF_ERROR(state_->ok_callback_future().Await());
@@ -1779,9 +1814,7 @@ absl::Status EventSnapshot::Synchronize() const {
 
 absl::StatusOr<bool> EventSnapshot::Query() const {
   if (is_graph_captured()) {
-    return TT_ERROR(  // ERROR_COV_INFEASIBLE=RecordForGraphCapture is not yet
-                      // wired to Python
-               error::kFailedPrecondition)
+    return TT_ERROR(error::kFailedPrecondition)
            << "cannot query an event recorded during graph capture";
   }
   if (!state_->ok_callback_future().IsReady()) {
@@ -1814,6 +1847,28 @@ void ClearAllStreams() {
     ResetStreamIdCounters();
     GlobalCollectivesOrder::Get().Reset();
   });
+}
+
+void RecordCapturedHostCopy(const c10::DeviceIndex device_index,
+                            const c10::StreamId stream_id,
+                            DeviceBufferRef placeholder) {
+  RecordCapturedWorkItem(
+      device_index, stream_id,
+      CapturedHostCopy{.placeholder = std::move(placeholder)});
+}
+
+void RecordCapturedWorkItem(const c10::DeviceIndex device_index,
+                            const c10::StreamId stream_id,
+                            CaptureOnlyWorkItem item) {
+  ABSL_CHECK_NE(  // CRASH_OK=Must exit trace before recording capture-only work
+      GetEagerMode(), EagerMode::kInternalCompileFxGraph)
+      << "Must exit FX trace mode before recording a capture-only work item. "
+         "This is a TorchTPU bug.";
+  if (StreamState* const stream_state =
+          FindStreamState(device_index, stream_id);
+      stream_state != nullptr) {
+    stream_state->RecordCapturedWorkItem(std::move(item));
+  }
 }
 
 void SetCorePinningMode(c10::DeviceIndex device_index, c10::StreamId stream_id,
@@ -1921,6 +1976,23 @@ bool IsStreamCapturing(const c10::DeviceIndex device_index,
   return stream_state != nullptr && stream_state->IsCapturingGraph();
 }
 
+absl::Status ValidateGraphCaptureStream(const DeviceStreamId capture_stream,
+                                        const DeviceStreamId stream) {
+  if (stream.device_index == capture_stream.device_index &&
+      (stream.stream_id == capture_stream.stream_id ||
+       IsStreamCapturing(stream.device_index, stream.stream_id))) {
+    return absl::OkStatus();
+  }
+  // DeviceIndex is a char type, so it is cast to int to print as a number.
+  return TT_ERROR(error::kFailedPrecondition)
+         << "operations captured into a graph must run on the stream the "
+            "capture began on (device "
+         << static_cast<int>(capture_stream.device_index) << ", stream "
+         << capture_stream.stream_id
+         << ") or a stream forked from it, but an operation ran on device "
+         << static_cast<int>(stream.device_index) << ", stream "
+         << stream.stream_id;
+}
 void WriteBackMaterializationFutures(
     c10::DeviceIndex device_index, c10::StreamId stream_id,
     std::vector<xla::Future<void>>&& futures,

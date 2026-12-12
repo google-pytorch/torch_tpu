@@ -60,6 +60,23 @@ enum class BufferDonationPolicy {
   kSuppress,
 };
 
+// Returns an error if any static argument's on-device layout differs from the
+// layout `executable` was compiled for. For static parameters and arguments,
+// PJRT only checks an argument's byte size, so it would silently misread a
+// same-size argument with another layout; dynamic parameters, non-array
+// parameters, and size-reinterpreted shape mismatches are left to PJRT runtime
+// validation.
+//
+// `argument_buffers` are indexed per physical PJRT parameter (after any
+// unbounded-dynamic parameter remapping), and null entries are skipped.
+// `known_argument_shapes` may be empty or shorter than `argument_buffers`; any
+// non-null `known_argument_shapes[i]` supplies `argument_buffers[i]`'s shape
+// without querying PJRT.
+absl::Status ValidateArgumentLayouts(
+    const LoadedExecutableWithMetadata& executable,
+    absl::Span<xla::PjRtBuffer* absl_nullable const> argument_buffers,
+    absl::Span<const xla::Shape* absl_nullable const> known_argument_shapes);
+
 // Launches the executable. This is a synchronous call, and will block
 // until the execution is fully enqueued (but not completed). Calls for D2H
 // on the returned buffers will block until the execution and transfer from
