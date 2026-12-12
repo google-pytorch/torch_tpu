@@ -30,17 +30,22 @@ def mod_to_mlir(
     q_block: int,
     kv_block: int,
     has_score: bool,
+    has_grad: bool = False,
 ) -> str:
   """Lowers a `score_mod` / `mask_mod` to the StableHLO the kernel splices.
 
-  `mod` runs once on TPU placeholders shaped as one full [q_block, kv_block]
-  tile (score f32, then b / h / q_idx / kv_idx int32) with every op deferred,
-  and the deferred graph is emitted as `@main(score?, b, h, q_idx, kv_idx)`.
-  Tracing at the full tile shape keeps broadcasts out of the module, which
-  SpliceStablehlo requires.
+  The function records `mod` once, without running it, on TPU placeholders.
+  Each placeholder has the shape of one [q_block, kv_block] tile. The inputs
+  are the score (f32, if `has_score`), then b, h, q_idx and kv_idx (int32),
+  then a gradient (f32, if `has_grad`, as `score_mod_vjp` takes). The result is
+  the module `@main(score?, b, h, q_idx, kv_idx, grad?)`.
   """
   shape = [q_block, kv_block]
-  dtypes = ([torch.float32] if has_score else []) + [torch.int32] * 4
+  dtypes = (
+      ([torch.float32] if has_score else [])
+      + [torch.int32] * 4
+      + ([torch.float32] if has_grad else [])
+  )
   args = [tpu_torch_compile.placeholder(shape, dt, False) for dt in dtypes]
   with execution_mode.set_eager_mode(
       execution_mode.EagerMode._INTERNAL_COMPILE_FX_GRAPH  # pylint: disable=protected-access
@@ -59,6 +64,30 @@ def mod_to_mlir(
         result_tensors=[out], argument_tensors=args, use_stablehlo_bounds=False
     )
   return tpu_torch_compile.serialize_mlir_text(module)
+
+
+def score_mod_vjp(
+    score_mod: Callable[..., torch.Tensor],
+) -> Callable[..., torch.Tensor]:
+  """Returns `(score, b, h, q_idx, kv_idx, grad) -> grad * d score_mod / d score`.
+
+  This is the vector-Jacobian product (VJP) of the score_mod: the gradient of
+  the modded scores, multiplied by the derivative of the score_mod. Each modded
+  score depends only on its own raw score, so the product is elementwise. The
+  function does not compute gradients for tensors that the score_mod captures.
+  """
+
+  def vjp(score, b, h, q_idx, kv_idx, grad):
+    score = score.detach().requires_grad_(True)
+    with torch.enable_grad():
+      # Clone so an in-place op in score_mod does not modify the leaf.
+      out = score_mod(score.clone(), b, h, q_idx, kv_idx)
+    if not out.requires_grad:  # The score_mod ignores the score.
+      return torch.zeros_like(grad)
+    # If `out` depends only on a captured tensor that requires grad, use zeros.
+    return torch.autograd.grad(out, score, grad, materialize_grads=True)[0]
+
+  return vjp
 
 
 def _round_up(n: int, multiple: int) -> int:
@@ -298,12 +327,13 @@ def _bwd_kernel_args(
     block_mask: fa.BlockMask,
     *,
     scale: float | None = None,
+    score_mod: Callable[..., torch.Tensor] | None = None,
 ) -> tuple[tuple[object, ...], tuple[object, ...]]:
   """Returns the arguments after di of `_flex_attention_bwd_dq` and `_dkv`.
 
-  Both kernels share the tile and the mask MLIR. dQ walks the KV blocks of each
-  query block (the forward's tables); dK / dV walk the query blocks of each KV
-  block (the transposed tables).
+  Both kernels use the same tile and the same MLIR for the mods. dQ walks the
+  KV blocks of each query block, which are the tables of the forward. dK / dV
+  walk the query blocks of each KV block, which are the transposed tables.
   """
   if scale is None:
     scale = 1.0 / math.sqrt(query.shape[-1])
@@ -312,10 +342,21 @@ def _bwd_kernel_args(
   )
   has_mask_mod = mask_mod is not None
   merged, (q_block, kv_block) = _merge_blocks(block_mask, has_mask_mod, tile)
-  mask_mlir = ""
+  mask_mlir = score_mlir = score_vjp_mlir = ""
   if has_mask_mod:
     mask_mlir = mod_to_mlir(
         mask_mod, q_block=q_block, kv_block=kv_block, has_score=False
+    )
+  if score_mod is not None:
+    score_mlir = mod_to_mlir(
+        score_mod, q_block=q_block, kv_block=kv_block, has_score=True
+    )
+    score_vjp_mlir = mod_to_mlir(
+        score_mod_vjp(score_mod),
+        q_block=q_block,
+        kv_block=kv_block,
+        has_score=True,
+        has_grad=True,
     )
 
   def args(num_blocks, indices):
@@ -327,7 +368,9 @@ def _bwd_kernel_args(
         q_block,
         kv_block,
         float(scale),
+        score_mlir,
         mask_mlir,
+        score_vjp_mlir,
     )
 
   return args(*_block_tables(merged)), args(*_block_tables(merged, by_kv=True))
@@ -343,17 +386,19 @@ def flex_attention_bwd(
     block_mask: fa.BlockMask,
     *,
     scale: float | None = None,
+    score_mod: Callable[..., torch.Tensor] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
   """Returns (dq, dk, dv) of `flex_attention_fwd` for the gradient `grad_out`.
 
-  Args: query, key, value, block_mask, scale: As in `flex_attention_fwd`.
+  Args: query, key, value, block_mask, scale, score_mod: As in
+    `flex_attention_fwd`.
     out: The forward's output, [B, Hq, T, Dv].
     lse: The forward's lse, f32 [B, Hq, T] in log2 units.
     grad_out: Gradient of the loss with respect to `out`, like `out`.
 
   Returns:
     `(dq, dk, dv)`: [B, Hq, T, D], [B, Hkv, S, D] and [B, Hkv, S, Dv] in
-    query's dtype. score_mod is not supported yet.
+    query's dtype.
   """
   rows = (*query.shape[:2], 1, query.shape[2])
   lse = lse.reshape(rows)
@@ -361,7 +406,7 @@ def flex_attention_bwd(
   di = (grad_out.float() * out.float()).sum(-1).reshape(rows)
   inputs = (query, key, value, grad_out, lse, di)
   dq_args, dkv_args = _bwd_kernel_args(
-      query, key, value, block_mask, scale=scale
+      query, key, value, block_mask, scale=scale, score_mod=score_mod
   )
   dq = torch.ops.tpu._flex_attention_bwd_dq(*inputs, *dq_args)
   dk, dv = torch.ops.tpu._flex_attention_bwd_dkv(*inputs, *dkv_args)
