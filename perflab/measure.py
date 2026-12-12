@@ -1187,7 +1187,11 @@ def _post_warmup_run(
   else:
     throughput_step_time = None
 
-  if device_ops.supports_event_device_time():
+  use_xprof_device_time = (
+      enable_xprof
+      and getattr(device_ops, "prefers_xprof_device_time", lambda: False)()
+  )
+  if device_ops.supports_event_device_time() and not use_xprof_device_time:
     avg_device_time = _measure_event_device_time(
         step_fn,
         stepper,
