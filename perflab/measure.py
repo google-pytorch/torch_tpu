@@ -981,9 +981,11 @@ def _measure_event_device_time(
     return -1.0
   profiling_start_time = clock()
   event_device_timings = np.zeros(num_steps, dtype=np.float64)
-  with gc_disabled():
+  with gc_disabled(), device_ops.event_device_time_session():
     for event_step in range(num_steps):
-      device_elapsed = device_ops.measure_step_device_time(step_fn)
+      device_elapsed = device_ops.measure_step_device_time(
+          step_fn, final_step=(event_step == num_steps - 1)
+      )
       stepper.post_warmup_hook()
       _check_no_recompile(device_ops, expected_compile_count)
       event_device_timings[event_step] = device_elapsed

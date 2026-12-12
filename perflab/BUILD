@@ -265,6 +265,7 @@ torch_tpu_py_library(
     deps = [
         ":device_utils",
         ":target",
+        "//shims/absl_py/logging",
         "//shims/torch:pytorch",
         "//src/torch_tpu",
         "//src/torch_tpu/_internal/benchmarks:xprof_adapter",

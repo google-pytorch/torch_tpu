@@ -15,12 +15,15 @@
 """Tests for torch_device_ops."""
 
 import datetime
+import os
 import sys
 import threading
 import time
+import types
 from unittest import mock
 
 from absl.testing import absltest
+from absl.testing import parameterized
 import torch
 from torch.distributed import distributed_c10d as c10d
 from torch.testing._internal.distributed import fake_pg
@@ -44,6 +47,25 @@ def _tpu_ops() -> torch_device_ops.TorchDeviceOps:
   return torch_device_ops.TorchDeviceOps(
       target_lib.make_target(platform=target_lib.Platform.V5E_1X1)
   )
+
+
+class _FakeCudaProfiler:
+  """Minimal profiler context manager recording TEARDOWN_CUPTI on enter/exit."""
+
+  def __init__(self, observed_env: list[tuple[str, str | None]]):
+    self._observed_env = observed_env
+    self.profiler = types.SimpleNamespace(
+        kineto_results=types.SimpleNamespace(events=list)
+    )
+
+  def __enter__(self):
+    self._observed_env.append(("enter", os.environ.get("TEARDOWN_CUPTI")))
+    return self
+
+  def __exit__(self, exc_type, exc, tb):
+    del exc_type, exc, tb
+    self._observed_env.append(("exit", os.environ.get("TEARDOWN_CUPTI")))
+    return False
 
 
 class TorchDeviceOpsTest(seed_test_utils.RepeatableTest):
@@ -624,6 +646,162 @@ class TorchDeviceOpsTest(seed_test_utils.RepeatableTest):
       elapsed_s = ops.measure_step_device_time(lambda: "out")
     self.assertEqual(elapsed_s, -1.0)
     mock_check.assert_called_once_with("out")
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="defers_teardown_to_final_step",
+          initial_cupti_env="1",
+          expected_observed_env=[
+              ("enter", "1"),
+              ("exit", "0"),
+              ("enter", "1"),
+              ("exit", "1"),
+          ],
+      ),
+      dict(
+          testcase_name="respects_explicit_zero",
+          initial_cupti_env="0",
+          expected_observed_env=[
+              ("enter", "0"),
+              ("exit", "0"),
+              ("enter", "0"),
+              ("exit", "0"),
+          ],
+      ),
+  )
+  def test_measure_step_device_time_cupti_teardown_env(
+      self,
+      initial_cupti_env: str,
+      expected_observed_env: list[tuple[str, str | None]],
+  ):
+    mock_accelerator = self.enter_context(
+        mock.patch.object(torch, "accelerator", autospec=True)
+    )
+    mock_accelerator.device_count.return_value = 1
+    ops = torch_device_ops.TorchDeviceOps(
+        target_lib.make_target(platform=target_lib.Platform.B200_1)
+    )
+    observed_env: list[tuple[str, str | None]] = []
+    fake_prof = _FakeCudaProfiler(observed_env)
+
+    with (
+        mock.patch.dict(
+            os.environ, {"TEARDOWN_CUPTI": initial_cupti_env}, clear=False
+        ),
+        mock.patch.object(
+            torch.profiler, "profile", autospec=True, return_value=fake_prof
+        ),
+    ):
+      ops.measure_step_device_time(lambda: "out", final_step=False)
+      self.assertEqual(os.environ.get("TEARDOWN_CUPTI"), initial_cupti_env)
+      ops.measure_step_device_time(lambda: "out", final_step=True)
+      self.assertEqual(os.environ.get("TEARDOWN_CUPTI"), initial_cupti_env)
+
+    self.assertEqual(observed_env, expected_observed_env)
+
+  def test_measure_step_device_time_preserves_cupti_teardown_on_step_error(
+      self,
+  ):
+    mock_accelerator = self.enter_context(
+        mock.patch.object(torch, "accelerator", autospec=True)
+    )
+    mock_accelerator.device_count.return_value = 1
+    ops = torch_device_ops.TorchDeviceOps(
+        target_lib.make_target(platform=target_lib.Platform.B200_1)
+    )
+    observed_env: list[tuple[str, str | None]] = []
+    fake_prof = _FakeCudaProfiler(observed_env)
+
+    def _failing_step():
+      raise RuntimeError("step boom")
+
+    with (
+        mock.patch.dict(os.environ, {"TEARDOWN_CUPTI": "1"}, clear=False),
+        mock.patch.object(
+            torch.profiler, "profile", autospec=True, return_value=fake_prof
+        ),
+    ):
+      with self.assertRaisesRegex(  # ASSERT_RAISES_OK=benchmark
+          RuntimeError, "step boom"
+      ):
+        with ops.event_device_time_session():
+          ops.measure_step_device_time(_failing_step, final_step=False)
+      self.assertEqual(os.environ.get("TEARDOWN_CUPTI"), "1")
+
+    self.assertEqual(observed_env, [("enter", "1"), ("exit", "1")])
+
+  def test_event_device_time_session_tears_down_cupti_on_early_abort(self):
+    mock_accelerator = self.enter_context(
+        mock.patch.object(torch, "accelerator", autospec=True)
+    )
+    mock_accelerator.device_count.return_value = 1
+    ops = torch_device_ops.TorchDeviceOps(
+        target_lib.make_target(platform=target_lib.Platform.B200_1)
+    )
+    observed_env: list[tuple[str, str | None]] = []
+    fake_prof = _FakeCudaProfiler(observed_env)
+
+    with (
+        mock.patch.dict(os.environ, {"TEARDOWN_CUPTI": "1"}, clear=False),
+        mock.patch.object(
+            torch.profiler, "profile", autospec=True, return_value=fake_prof
+        ),
+    ):
+      # Normal completion through final_step=True runs no extra cleanup session.
+      with ops.event_device_time_session():
+        ops.measure_step_device_time(lambda: "out", final_step=False)
+        ops.measure_step_device_time(lambda: "out", final_step=True)
+      self.assertEqual(
+          observed_env,
+          [("enter", "1"), ("exit", "0"), ("enter", "1"), ("exit", "1")],
+      )
+
+      observed_env.clear()
+
+      # Early abort after a suppressed intermediate step triggers cleanup once.
+      with self.assertRaisesRegex(  # ASSERT_RAISES_OK=benchmark
+          RuntimeError, "hook boom"
+      ):
+        with ops.event_device_time_session():
+          ops.measure_step_device_time(lambda: "out", final_step=False)
+          raise RuntimeError("hook boom")
+      self.assertEqual(
+          observed_env,
+          [("enter", "1"), ("exit", "0"), ("enter", "1"), ("exit", "1")],
+      )
+      self.assertEqual(os.environ.get("TEARDOWN_CUPTI"), "1")
+
+  def test_event_device_time_session_cleanup_error_does_not_mask_original(self):
+    mock_accelerator = self.enter_context(
+        mock.patch.object(torch, "accelerator", autospec=True)
+    )
+    mock_accelerator.device_count.return_value = 1
+    ops = torch_device_ops.TorchDeviceOps(
+        target_lib.make_target(platform=target_lib.Platform.B200_1)
+    )
+    observed_env: list[tuple[str, str | None]] = []
+    fake_prof = _FakeCudaProfiler(observed_env)
+
+    with (
+        mock.patch.dict(os.environ, {"TEARDOWN_CUPTI": "1"}, clear=False),
+        mock.patch.object(
+            torch.profiler,
+            "profile",
+            autospec=True,
+            side_effect=[fake_prof, RuntimeError("sticky CUDA error")],
+        ),
+        self.assertLogs(level="WARNING") as logs,
+        self.assertRaisesRegex(  # ASSERT_RAISES_OK=benchmark
+            RuntimeError, "original failure"
+        ),
+    ):
+      with ops.event_device_time_session():
+        ops.measure_step_device_time(lambda: "out", final_step=False)
+        raise RuntimeError("original failure")
+
+    self.assertTrue(
+        any("Best-effort CUPTI teardown failed" in msg for msg in logs.output)
+    )
 
 
 if __name__ == "__main__":

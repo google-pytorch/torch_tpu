@@ -20,6 +20,7 @@ metric that no pattern matches never reaches the benchmark dashboards.
 """
 
 from collections.abc import Set
+import contextlib
 import dataclasses
 import os
 import re
@@ -236,7 +237,11 @@ class _DeviceOps:
   def supports_event_device_time(self) -> bool:
     return True
 
-  def measure_step_device_time(self, step_fn):
+  def event_device_time_session(self):
+    return contextlib.nullcontext()
+
+  def measure_step_device_time(self, step_fn, *, final_step: bool = True):
+    del final_step
     out = step_fn()
     self.await_result(out)
     self.check_result(out)
