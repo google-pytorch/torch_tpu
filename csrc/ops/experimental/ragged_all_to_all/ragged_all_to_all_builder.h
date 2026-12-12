@@ -47,6 +47,11 @@ namespace torch_tpu {
 //   replica_groups_attr: DenseIntElementsAttr defining the process group mesh /
 //     replica subgroups participating in the collective communication.
 //   channel_id: Communication channel ID for the collective custom call.
+//   virtual_fold: Virtual multi-host fold factor
+//   (`DeviceGroupList::virtual_fold`).
+//     When greater than 1, slices metadata tensors down to the physical local
+//     replica group size and zeroes send/recv sizes so the collective executes
+//     as a shape-preserving local placeholder.
 //
 // Returns:
 //   An `mlir::MlirOp` representing the result of the ragged_all_to_all custom
@@ -56,7 +61,7 @@ absl::StatusOr<mlir::MlirOp> BuildRaggedAllToAllShlo(
     mlir::MlirOp send_sizes, mlir::MlirOp output_offsets,
     mlir::MlirOp recv_sizes, mlir::DenseIntElementsAttr replica_groups_attr,
     // Currently, this is always set to 1.
-    int64_t channel_id = 1);
+    int64_t channel_id = 1, int64_t virtual_fold = 1);
 
 }  // namespace torch_tpu
 

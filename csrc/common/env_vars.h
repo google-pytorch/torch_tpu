@@ -244,6 +244,13 @@ inline constexpr char kTorchTpuInternalTopmostPidEnvVar[] =
 // compilation cache is created. torch.compile always compiles the traced graph.
 inline constexpr char kTorchTpuInternalUseUnboundedDynamicKernelsEnvVar[] =
     "TORCH_TPU_INTERNAL_USE_UNBOUNDED_DYNAMIC_KERNELS";
+// Opts into virtual multi-host mode: WORLD_SIZE may be a multiple of the
+// PJRT slice's device count (several per-host slices form one torch world),
+// and collectives of process groups spanning slices run on the local slice
+// only, with outputs padded to the logical group shapes. Compile / profile
+// only: cross-slice results are NOT numerically meaningful.
+inline constexpr char kTorchTpuInternalVirtualMultiHostEnvVar[] =
+    "TORCH_TPU_INTERNAL_VIRTUAL_MULTIHOST";
 // TorchTPU-internal XLA compiler option overrides, in the format of
 // "key1=value1 key2=value2 ...". It is used to update `xla::CompileOptions`
 // through `env_option_overrides`, and takes precedence over `debug_options` set
@@ -442,6 +449,8 @@ inline constexpr auto kEnvVarInfo = MakeConstexprMap<std::string_view,
      {SymbolStage::InternalImplementation(), EnvVarType::kInt}},
     {kTorchTpuInternalUseUnboundedDynamicKernelsEnvVar,
      {SymbolStage::InternalApi(), EnvVarType::kString}},
+    {kTorchTpuInternalVirtualMultiHostEnvVar,
+     {SymbolStage::InternalApi(), EnvVarType::kBoolean}},
     {kTorchTpuInternalXlaOptionsEnvVar,
      {SymbolStage::InternalApi(), EnvVarType::kString}},
     {kTorchTpuLaunchBlockingEnvVar,
