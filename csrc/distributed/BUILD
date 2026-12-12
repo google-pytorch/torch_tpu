@@ -19,6 +19,7 @@
 # zhanyong-wan
 # salkan0
 # benawilson
+# vladbelous
 
 load("//build_files:build_defs.bzl", "torch_tpu_cc_library", "torch_tpu_cc_test", "torch_tpu_package_end")
 
@@ -57,6 +58,7 @@ torch_tpu_cc_library(
         ":allgather",
         ":allreduce",
         ":alltoall",
+        ":alltoall_helpers",
         ":reduce_scatter",
         ":types",
         ":utils",
@@ -285,6 +287,32 @@ torch_tpu_cc_library(
 )
 
 torch_tpu_cc_library(
+    name = "alltoall_helpers",
+    srcs = [
+        "alltoall_helpers.cc",
+    ],
+    hdrs = [
+        "alltoall_helpers.h",
+    ],
+    deps = [
+        ":alltoall",
+        "//csrc/common:error_utils",
+        "//csrc/common:fingerprint_utils",
+        "//csrc/common:to_string",
+        "//shims/torch:torch_headers",
+        "//shims/torch/c10/util:base_headers",
+        "//shims/torch/torch/headeronly:torch_headeronly",
+        "@com_google_absl//absl/algorithm:container",
+        "@com_google_absl//absl/base:nullability",
+        "@com_google_absl//absl/log:absl_check",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/types:span",
+    ],
+)
+
+torch_tpu_cc_library(
     name = "alltoall",
     srcs = [
         "alltoall.cc",
@@ -295,7 +323,9 @@ torch_tpu_cc_library(
     deps = [
         ":types",
         ":utils",
+        "//csrc/common:cache_key",
         "//csrc/common:dimension_types",
+        "//csrc/common:dtype",
         "//csrc/common:error_utils",
         "//csrc/common:utils",
         "//csrc/ops:op_builder_utils",
@@ -305,6 +335,7 @@ torch_tpu_cc_library(
         "//shims/torch:torch_headers",
         "@com_google_absl//absl/log:absl_check",
         "@com_google_absl//absl/log:absl_log",
+        "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/types:span",
         "@llvm-project//mlir:IR",
