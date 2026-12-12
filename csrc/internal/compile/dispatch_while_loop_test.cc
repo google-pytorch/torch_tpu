@@ -82,6 +82,7 @@ namespace torch_tpu {
 namespace {
 
 using ::absl_testing::IsOk;
+using ::absl_testing::IsOkAndHolds;
 using ::absl_testing::StatusIs;
 using ::testing::ElementsAre;
 using ::testing::ElementsAreArray;
@@ -1745,6 +1746,142 @@ TEST_F(DispatchWhileLoopTest, RejectsInputTypeAndDynamicShapeMismatches) {
             {i, MakeTensor(std::move(on_device_dyn_buf))}, {}, cond, body);
       },
       ThrowsMessage<c10::Error>(HasSubstr("got dynamic shape")));
+}
+
+TEST_F(DispatchWhileLoopTest,
+       HasDynamicShapeWithoutMaterializingChecksBaseAndDeferredGraph) {
+  const at::Tensor static_x = MakePlaceholder({4}, mlir::ElementType::F32);
+  EXPECT_THAT(HasDynamicShapeWithoutMaterializing(static_x),
+              IsOkAndHolds(false));
+
+  // Dynamic dimensions on the base buffer are found through a strided view,
+  // and a dynamic on-device shape is found directly.
+  TT_ASSERT_OK_AND_ASSIGN(
+      DeviceBufferRef dyn_buf,
+      DeviceBufferList::CreatePendingExecution(
+          Shape({2, 3}, mlir::ElementType::F32,
+                {BoundedDynamicDimension{
+                    .dimension = 0, .lower_bound = 2, .upper_bound = 4}}),
+          /*device_index=*/0, /*stream_id=*/0));
+  const at::Tensor dyn_base = MakeTensor(std::move(dyn_buf));
+  at::Tensor dyn_view(c10::make_intrusive<c10::TensorImpl>(
+      c10::Storage(dyn_base.storage()),
+      c10::DispatchKeySet(c10::DispatchKey::PrivateUse1), dyn_base.dtype()));
+  dyn_view.unsafeGetTensorImpl()->set_sizes_and_strides(
+      c10::IntArrayRef({3, 2}), c10::IntArrayRef({1, 3}));
+  EXPECT_THAT(HasDynamicShapeWithoutMaterializing(dyn_view),
+              IsOkAndHolds(true));
+  Shape on_device_dyn_shape({4}, mlir::ElementType::F32);
+  on_device_dyn_shape.set_on_device_shape_is_dynamic(true);
+  TT_ASSERT_OK_AND_ASSIGN(
+      DeviceBufferRef on_device_dyn_buf,
+      DeviceBufferList::CreatePendingExecution(
+          std::move(on_device_dyn_shape), /*device_index=*/0, /*stream_id=*/0));
+  EXPECT_THAT(HasDynamicShapeWithoutMaterializing(
+                  MakeTensor(std::move(on_device_dyn_buf))),
+              IsOkAndHolds(true));
+
+  // Deferred ops that lower to bounded dynamic tensors are found through
+  // downstream deferred ops, while static deferred graphs stay static,
+  // including `kDynamicSlice`, which lowers to a static
+  // `stablehlo.dynamic_slice`.
+  const auto make_deferred =
+      [](const OpName op_name,
+         const at::Tensor& input) -> absl::StatusOr<at::Tensor> {
+    ScopedPythonContextCapturer capturer(op_name);
+    auto op_builder = [](mlir::MlirBuilder&, absl::Span<mlir::MlirOp> inputs)
+        -> absl::StatusOr<DynamicMlirOpResults> {
+      return DynamicMlirOpResults{inputs[0]};
+    };
+    TT_ASSIGN_OR_RETURN(DeviceBufferRef input_buf, GetBuffer(input));
+    TT_ASSIGN_OR_RETURN(
+        const std::vector<DeviceBufferRef> outputs,
+        internal::CreateDeferredDeviceBufferList(internal::DeferredOpParams{
+            .op_name = op_name,
+            .op_builder = std::move(op_builder),
+            .op_param_cache_keys = OpParamCacheKeys::Empty(),
+            .inputs = {std::move(input_buf)},
+            .output_shapes = {Shape({4}, mlir::ElementType::F32)},
+        }));
+    return MakeTensor(outputs[0]);
+  };
+  for (const OpName static_op :
+       {OpName::kCustomKernel, OpName::kDynamicSlice}) {
+    SCOPED_TRACE(static_op);
+    TT_ASSERT_OK_AND_ASSIGN(const at::Tensor static_out,
+                            make_deferred(static_op, static_x));
+    TT_ASSERT_OK_AND_ASSIGN(const at::Tensor static_chain,
+                            make_deferred(OpName::kCustomKernel, static_out));
+    EXPECT_THAT(HasDynamicShapeWithoutMaterializing(static_chain),
+                IsOkAndHolds(false));
+  }
+  for (const OpName dynamic_op :
+       {OpName::kDynamicArange, OpName::kDynamicBroadcast,
+        OpName::kDynamicReshape, OpName::kPadRealToStatic,
+        OpName::kSetDimensionLogicalSize}) {
+    SCOPED_TRACE(dynamic_op);
+    TT_ASSERT_OK_AND_ASSIGN(const at::Tensor dynamic_out,
+                            make_deferred(dynamic_op, static_x));
+    TT_ASSERT_OK_AND_ASSIGN(const at::Tensor consumer,
+                            make_deferred(OpName::kCustomKernel, dynamic_out));
+    EXPECT_THAT(HasDynamicShapeWithoutMaterializing(consumer),
+                IsOkAndHolds(true));
+  }
+}
+
+TEST_F(DispatchWhileLoopTest,
+       RejectsPendingMaterializationBoundedDynamicProducer) {
+  const at::Tensor i = MakePlaceholder({}, mlir::ElementType::I32);
+  const at::Tensor static_x = MakePlaceholder({2, 3}, mlir::ElementType::F32);
+  const std::shared_ptr<ContextedModule> cond = CreateModule(kBasicCondMlir);
+  const std::shared_ptr<ContextedModule> body = CreateModule(kBasicBodyMlir);
+
+  auto make_deferred_2x3 =
+      [](const OpName op_name,
+         const at::Tensor& input) -> absl::StatusOr<at::Tensor> {
+    ScopedPythonContextCapturer capturer(op_name);
+    auto op_builder = [](mlir::MlirBuilder&, absl::Span<mlir::MlirOp> inputs)
+        -> absl::StatusOr<DynamicMlirOpResults> {
+      return DynamicMlirOpResults{inputs[0]};
+    };
+    TT_ASSIGN_OR_RETURN(DeviceBufferRef input_buf, GetBuffer(input));
+    TT_ASSIGN_OR_RETURN(
+        const std::vector<DeviceBufferRef> outputs,
+        internal::CreateDeferredDeviceBufferList(internal::DeferredOpParams{
+            .op_name = op_name,
+            .op_builder = std::move(op_builder),
+            .op_param_cache_keys = OpParamCacheKeys::Empty(),
+            .inputs = {std::move(input_buf)},
+            .output_shapes = {Shape({2, 3}, mlir::ElementType::F32)},
+        }));
+    return MakeTensor(outputs[0]);
+  };
+
+  for (const OpName dynamic_op :
+       {OpName::kSetDimensionLogicalSize, OpName::kPadRealToStatic}) {
+    SCOPED_TRACE(dynamic_op);
+    TT_ASSERT_OK_AND_ASSIGN(const at::Tensor dyn_out,
+                            make_deferred_2x3(dynamic_op, static_x));
+    TT_ASSERT_OK_AND_ASSIGN(const DeviceBufferRef dyn_buf, GetBuffer(dyn_out));
+    ASSERT_EQ(dyn_buf.device_buffer_list()->SetAsPendingMaterialization(),
+              absl::OkStatus());
+    ASSERT_TRUE(dyn_buf.deferred_op() == nullptr);
+    ASSERT_EQ(dyn_buf.known_device_shape(), nullptr);
+
+    EXPECT_THAT(HasDynamicShapeWithoutMaterializing(dyn_out),
+                IsOkAndHolds(true));
+    EXPECT_THAT(
+        [&] { CallWhileLoopWithErrorHandling({i, dyn_out}, {}, cond, body); },
+        ThrowsMessage<c10::Error>(HasSubstr("got dynamic shape")));
+
+    TT_ASSERT_OK_AND_ASSIGN(const at::Tensor consumer,
+                            make_deferred_2x3(OpName::kCustomKernel, dyn_out));
+    EXPECT_THAT(HasDynamicShapeWithoutMaterializing(consumer),
+                IsOkAndHolds(true));
+    EXPECT_THAT(
+        [&] { CallWhileLoopWithErrorHandling({i, consumer}, {}, cond, body); },
+        ThrowsMessage<c10::Error>(HasSubstr("got dynamic shape")));
+  }
 }
 
 TEST_F(DispatchWhileLoopTest, RejectsMismatchedLoweredOperandTypeInOpBuilder) {

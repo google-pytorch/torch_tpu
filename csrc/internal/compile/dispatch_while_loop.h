@@ -21,9 +21,20 @@
 #include <vector>
 
 #include "ATen/core/TensorBody.h"
+#include "absl/status/statusor.h"
 #include "csrc/common/compilation.h"
 
 namespace torch_tpu {
+
+// Returns whether `tensor` has a dynamic shape, without materializing it,
+// creating view ops, or recording graph-capture reads. Checks `tensor`'s base
+// buffer and every buffer in its deferred graph for dynamic dimensions or a
+// dynamic on-device or known device shape, and for deferred
+// `_dynamic_arange`, `_dynamic_broadcast`, `_dynamic_reshape`,
+// `_pad_real_to_static`, and `_set_dimension_logical_size` ops, whose static
+// `Shape` lowers to a bounded dynamic tensor.
+absl::StatusOr<bool> HasDynamicShapeWithoutMaterializing(
+    const at::Tensor& tensor);
 
 // Creates a deferred while_loop operation on TPU that lowers `carries` and
 // `additional_inputs` to an inline `stablehlo.while` with regions cloned from

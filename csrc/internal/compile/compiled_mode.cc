@@ -753,6 +753,20 @@ absl::StatusOr<at::Tensor> MakeConstantTensor(const at::Tensor& cpu_tensor) {
   Dimensions dimensions = CopyIntVector(cpu_tensor.sizes());
   TT_ASSIGN_OR_RETURN(mlir::ElementType element_type,
                       ConvertTo<mlir::ElementType>(cpu_tensor.scalar_type()));
+  if (cpu_tensor.scalar_type() == at::kFloat4_e2m1fn_x2) {
+    TT_RET_CHECK(!dimensions.empty(), error::kInvalidArgument)
+        << "expected tensors of float4_e2m1fn_x2 dtype to have at least 1 "
+           "dimension, got 0";
+    dimensions.back() *= 2;
+    std::vector<char> unpacked(num_bytes * 2);
+    const auto* const packed =
+        reinterpret_cast<const uint8_t*>(cpu_bytes_copy.data());
+    for (size_t i = 0; i < num_bytes; ++i) {
+      unpacked[2 * i] = static_cast<char>(packed[i] & 0x0F);
+      unpacked[2 * i + 1] = static_cast<char>((packed[i] >> 4) & 0x0F);
+    }
+    cpu_bytes_copy = std::move(unpacked);
+  }
   TT_ASSIGN_OR_RETURN(
       DeviceBufferRef buffer_ref,
       CreateConstantDeviceBufferRef(std::move(cpu_bytes_copy),
