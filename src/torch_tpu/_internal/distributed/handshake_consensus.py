@@ -32,7 +32,7 @@ collectives into graphs differently.
 import collections
 from collections.abc import Collection, Hashable, Mapping, Sequence
 import dataclasses
-from typing import TypeVar
+from typing import NamedTuple, TypeVar
 
 from torch_tpu._internal.distributed import handshake_messages
 from torch_tpu._internal.distributed import process_group_utils
@@ -41,11 +41,13 @@ CollectiveHandshakeRequest = handshake_messages.CollectiveHandshakeRequest
 CollectiveHandshakeResponse = handshake_messages.CollectiveHandshakeResponse
 ProcessGroupId = process_group_utils.ProcessGroupId
 
+_ACCEPTED_RESPONSE = CollectiveHandshakeResponse(success=True)
+_REJECTED_RESPONSE = CollectiveHandshakeResponse(success=False)
+
 _NodeT = TypeVar("_NodeT", bound=Hashable)
 
 
-@dataclasses.dataclass(frozen=True)
-class _ExpectedHandshakeClaim:
+class _ExpectedHandshakeClaim(NamedTuple):
   """The claim of a request on one process group.
 
   A request *claims* the collectives `[start, end)` of every process group
@@ -70,23 +72,6 @@ class _ExpectedHandshakeClaim:
     return self.start < other.end and other.start < self.end
 
 
-def _claims(
-    request: CollectiveHandshakeRequest,
-) -> Mapping[ProcessGroupId, _ExpectedHandshakeClaim]:
-  """Returns the claim of `request` on every process group it claims."""
-  # A request also lists the process groups that its rank used in earlier
-  # graphs but not in this one, with zero collectives.
-  return {
-      process_group: _ExpectedHandshakeClaim(
-          start=count.collective_count_before,
-          end=count.collective_count_after,
-          fingerprint=request.executable_unique_identifier,
-      )
-      for process_group, count in request.pg_collective_counts.items()
-      if count.num_collectives_in_graph
-  }
-
-
 class _ProcessGroupState:
   """Per-rank progress of the handshake on one process group.
 
@@ -98,18 +83,24 @@ class _ProcessGroupState:
 
   Attributes:
     process_group: The process group.
+    _pending_part: Pending cluster part currently claiming this process group,
+      or None if no pending request claims it.
     _num_decided: Number of decided collectives of each rank, by rank.
     _max_num_decided: Largest value in `_num_decided`.
-    _claimants: The claimants.
     _expected_claim: The claim that all claimants make. None without claimants.
   """
 
   def __init__(self, process_group: ProcessGroupId) -> None:
     self.process_group = process_group
+    self._pending_part: "_PendingClusterPart | None" = None
     self._num_decided = dict.fromkeys(process_group.ranks, 0)
     self._max_num_decided = 0
-    self._claimants: set[int] = set()
     self._expected_claim: _ExpectedHandshakeClaim | None = None
+
+  @property
+  def pending_part(self) -> "_PendingClusterPart | None":
+    """Pending cluster part currently claiming this group, or None."""
+    return self._pending_part
 
   def num_decided(self, rank: int) -> int:
     """Returns the number of collectives `rank` has a response for."""
@@ -132,11 +123,6 @@ class _ProcessGroupState:
         rank for rank, decided in self._num_decided.items() if decided < end
     ]
 
-  @property
-  def claimants(self) -> Collection[int]:
-    """The claimants."""
-    return self._claimants
-
   def mismatch_rule_applies(self, claim: _ExpectedHandshakeClaim) -> bool:
     """Returns whether a condition of R1 Mismatch holds for `claim`.
 
@@ -151,38 +137,50 @@ class _ProcessGroupState:
       return True
     # The pending request of another rank claims collectives of the process
     # group, but not exactly the same ones or not with the same fingerprint.
-    return self._expected_claim not in (None, claim)
+    expected = self._expected_claim
+    return expected is not None and expected != claim
 
-  def add_claimant(self, rank: int, claim: _ExpectedHandshakeClaim) -> None:
-    """Records that the pending request of `rank` claims `claim`.
+  def set_claim(
+      self,
+      claim: _ExpectedHandshakeClaim,
+      pending_part: "_PendingClusterPart",
+  ) -> None:
+    """Records the active claim on this process group and its owning part.
 
     Args:
-      rank: A rank of the process group that is not a claimant.
-      claim: The claim of its pending request on the process group.
+      claim: The claim of the first pending request on the process group.
+      pending_part: The pending cluster part taking ownership of this group.
 
     Raises:
-      ValueError: If R1 Mismatch applies to a request that makes `claim`. Such
-        a request must not become pending.
+      ValueError: If R1 Mismatch applies to `claim`. Such a request must not
+        become pending.
     """
     if self.mismatch_rule_applies(claim):
       raise ValueError(
-          f"rank {rank} cannot claim {claim} of {self.process_group!r}"
+          f"cannot claim {claim} of {self.process_group!r}"
           " because R1 Mismatch applies."
       )
-    self._claimants.add(rank)
-    if self._expected_claim is None:
-      # The first claimant sets the claim that the later claimants make.
-      self._expected_claim = claim
+    self._expected_claim = claim
+    self._pending_part = pending_part
 
-  def remove_claimant(self, rank: int) -> None:
-    """Records that the request of the claimant `rank` is no longer pending."""
-    self._claimants.remove(rank)
-    if not self._claimants:
-      self._expected_claim = None
+  def reassign_pending_part(self, pending_part: "_PendingClusterPart") -> None:
+    """Updates the owning part when the previous owner is absorbed.
+
+    Called only by `_PendingClusterPart.absorb` to preserve the two-way
+    contract `state in part.claimed_states <=> state.pending_part is part`.
+
+    Args:
+      pending_part: The absorbing pending cluster part.
+    """
+    self._pending_part = pending_part
+
+  def clear_claim(self) -> None:
+    """Records that no request claiming this process group is pending."""
+    self._expected_claim = None
+    self._pending_part = None
 
 
-@dataclasses.dataclass(frozen=True)
-class _ProcessGroupClaim:
+class _ProcessGroupClaim(NamedTuple):
   """The claim of a request on one process group, with the state of the group.
 
   Attributes:
@@ -202,7 +200,7 @@ class _ProcessGroupClaim:
     return self.state.ranks_without_response_before(self.claim.end)
 
 
-@dataclasses.dataclass(frozen=True, eq=False)
+@dataclasses.dataclass(eq=False, slots=True)
 class _RequestWithProcessGroupClaims:
   """A request together with its claims.
 
@@ -233,7 +231,7 @@ class _RequestWithProcessGroupClaims:
 
 # `eq=False` makes pending cluster parts compare and hash by identity. R3 uses
 # them as dictionary keys and as set members.
-@dataclasses.dataclass(eq=False)
+@dataclasses.dataclass(eq=False, slots=True)
 class _PendingClusterPart:
   """A part of a cluster whose requests are pending.
 
@@ -244,6 +242,7 @@ class _PendingClusterPart:
 
   Attributes:
     requests: The requests of the pending cluster part.
+    claimed_states: The distinct process group states claimed by `requests`.
     num_missing_claims: How many claims the pending cluster part still needs
       before it is complete.
     waiting_states: Process groups waiting for a rank of this part (stale
@@ -251,6 +250,9 @@ class _PendingClusterPart:
   """
 
   requests: list[_RequestWithProcessGroupClaims]
+  claimed_states: list[_ProcessGroupState] = dataclasses.field(
+      default_factory=list
+  )
   num_missing_claims: int = 0
   waiting_states: set[_ProcessGroupState] = dataclasses.field(
       default_factory=set
@@ -265,9 +267,21 @@ class _PendingClusterPart:
     """Returns whether no rank still has to claim one of its process groups."""
     return not self.num_missing_claims
 
+  def add_claimed_state(
+      self, state: _ProcessGroupState, claim: _ExpectedHandshakeClaim
+  ) -> None:
+    """Links `state` to this part as its first pending claim."""
+    state.set_claim(claim, self)
+    self.claimed_states.append(state)
+
   def absorb(self, other: "_PendingClusterPart") -> None:
     """Adds the requests and tracking state of `other` to this part."""
     self.requests.extend(other.requests)
+    # Keep the two-way link consistent: every state in `claimed_states` must
+    # point back to the absorbing part.
+    for state in other.claimed_states:
+      state.reassign_pending_part(self)
+    self.claimed_states.extend(other.claimed_states)
     self.num_missing_claims += other.num_missing_claims
     self.waiting_states |= other.waiting_states
 
@@ -319,41 +333,76 @@ class _PendingRequests:
     Args:
       request: A request that R1 Mismatch does not apply to.
     """
-    pending_part = _PendingClusterPart([request])
-    self._pending_part_of_rank[request.rank] = pending_part
+    pending_part = self._find_or_create_pending_part(request)
     states_waiting_for_request_rank = self._states_waiting_for_rank[
         request.rank
     ]
     for process_group_claim in request.process_group_claims:
       state = process_group_claim.state
-      # `request` overlaps the requests of the claimants. They are all in the
-      # same pending cluster part, so any claimant returns the correct cluster
-      # part.
-      claimant = next(iter(state.claimants), None)
-      if claimant is not None:
-        pending_part = self._join(
-            pending_part, self._pending_part_of_rank[claimant]
-        )
-      else:
-        # The process group gets its first claimant. The pending cluster part
-        # now needs a claim from every rank of the process group.
-        pending_part.num_missing_claims += len(state.process_group)
-        # Because this group just got its first claimant, every other member now
-        # waits to claim it.
-        for rank in state.process_group.ranks:
-          if rank == request.rank:
-            continue
-          self._states_waiting_for_rank[rank].add(state)
-          awaited_part = self._pending_part_of_rank.get(rank)
-          if awaited_part is not None:
-            # `state` now waits for `rank`, which is pending in `awaited_part`.
-            awaited_part.waiting_states.add(state)
-      state.add_claimant(request.rank, process_group_claim.claim)
+      # `request` overlaps any pending claims on `state`, which all belong to
+      # `state.pending_part`.
+      existing_part = state.pending_part
+      if existing_part is None:
+        self._claim_new_group(pending_part, process_group_claim, request.rank)
+      elif existing_part is not pending_part:
+        pending_part = self._join(pending_part, existing_part)
+      # Otherwise `state` already belongs to `pending_part`, so `request` is
+      # already in its part and no merge is needed.
       states_waiting_for_request_rank.discard(state)
       # The rank of `request` made its claim.
       pending_part.num_missing_claims -= 1
     pending_part.waiting_states |= states_waiting_for_request_rank
     self._latest_pending_part = pending_part
+
+  def _find_or_create_pending_part(
+      self, request: _RequestWithProcessGroupClaims
+  ) -> _PendingClusterPart:
+    """Attaches `request` to an existing part it overlaps, or creates one.
+
+    Args:
+      request: A pending request being added.
+
+    Returns:
+      The pending cluster part that now contains `request`.
+    """
+    for process_group_claim in request.process_group_claims:
+      existing_part = process_group_claim.state.pending_part
+      if existing_part is not None:
+        existing_part.requests.append(request)
+        self._pending_part_of_rank[request.rank] = existing_part
+        return existing_part
+    pending_part = _PendingClusterPart([request])
+    self._pending_part_of_rank[request.rank] = pending_part
+    return pending_part
+
+  def _claim_new_group(
+      self,
+      pending_part: _PendingClusterPart,
+      process_group_claim: _ProcessGroupClaim,
+      claiming_rank: int,
+  ) -> None:
+    """Records the first pending claim on a group and registers member waits.
+
+    Args:
+      pending_part: The pending cluster part taking ownership of the group.
+      process_group_claim: The unclaimed process group and its expected claim.
+      claiming_rank: The rank making this first claim.
+    """
+    state = process_group_claim.state
+    pending_part.add_claimed_state(state, process_group_claim.claim)
+    # The process group gets its first claimant. The pending cluster part now
+    # needs a claim from every rank of the process group.
+    pending_part.num_missing_claims += len(state.process_group)
+    # Because this group just got its first claimant, every other member now
+    # waits to claim it.
+    for rank in state.process_group.ranks:
+      if rank == claiming_rank:
+        continue
+      self._states_waiting_for_rank[rank].add(state)
+      awaited_part = self._pending_part_of_rank.get(rank)
+      if awaited_part is not None:
+        # `state` now waits for `rank`, which is pending in `awaited_part`.
+        awaited_part.waiting_states.add(state)
 
   def _join(
       self, first: _PendingClusterPart, second: _PendingClusterPart
@@ -378,14 +427,13 @@ class _PendingRequests:
     is_pending_part_incomplete = not pending_part.is_complete()
     for request in pending_part.requests:
       del self._pending_part_of_rank[request.rank]
-      for process_group_claim in request.process_group_claims:
-        state = process_group_claim.state
-        state.remove_claimant(request.rank)
-        # Complete parts have no entries left in `_states_waiting_for_rank`
-        # because every member already discarded them when claiming.
-        if is_pending_part_incomplete and not state.claimants:
-          for rank in state.process_group.ranks:
-            self._states_waiting_for_rank[rank].discard(state)
+    for state in pending_part.claimed_states:
+      state.clear_claim()
+      # Complete parts have no entries left in `_states_waiting_for_rank`
+      # because every member already discarded them when claiming.
+      if is_pending_part_incomplete:
+        for rank in state.process_group.ranks:
+          self._states_waiting_for_rank[rank].discard(state)
 
   def pending_parts(self) -> Sequence[_PendingClusterPart]:
     """Returns the pending cluster parts."""
@@ -404,11 +452,11 @@ class _PendingRequests:
     waiting: set[_PendingClusterPart] = set()
     stale: list[_ProcessGroupState] = []
     for state in pending_part.waiting_states:
-      claimant = next(iter(state.claimants), None)
-      if claimant is None:
+      part = state.pending_part
+      if part is None:
         stale.append(state)
         continue
-      waiting.add(self._pending_part_of_rank[claimant])
+      waiting.add(part)
     if stale:
       pending_part.waiting_states.difference_update(stale)
     return waiting
@@ -417,10 +465,8 @@ class _PendingRequests:
     """Returns pending parts whose claimed group waits for `rank`."""
     waiting_parts: set[_PendingClusterPart] = set()
     for state in self._states_waiting_for_rank.get(rank, ()):
-      # Every claimant of `state` belongs to the same pending cluster part, so
-      # any single claimant identifies it.
-      claimant = next(iter(state.claimants))
-      waiting_parts.add(self._pending_part_of_rank[claimant])
+      if state.pending_part is not None:
+        waiting_parts.add(state.pending_part)
     return waiting_parts
 
 
@@ -591,6 +637,8 @@ class _RejectionHistory:
     closed as well. A closed rejected cluster part stays closed for requests
     that keep the contract of `CollectiveHandshakeConsensus.submit`.
     """
+    if not self._rejected_parts:
+      return
     # TODO: b/553328238 - This is suboptimal. The cost is quadratic in the
     # number of rejected cluster parts that are kept. Follow-up changes will
     # look into reducing it.
@@ -684,10 +732,12 @@ def _mismatch_rule_applies(request: _RequestWithProcessGroupClaims) -> bool:
   Args:
     request: A request, pending or not.
   """
-  return any(
-      process_group_claim.state.mismatch_rule_applies(process_group_claim.claim)
-      for process_group_claim in request.process_group_claims
-  )
+  for process_group_claim in request.process_group_claims:
+    if process_group_claim.state.mismatch_rule_applies(
+        process_group_claim.claim
+    ):
+      return True
+  return False
 
 
 def _agreement_rule_applies(
@@ -891,18 +941,18 @@ class CollectiveHandshakeConsensus:
     """
     self._validate(request)
     request_with_claims = self._with_process_group_claims(request)
-    responses: dict[int, CollectiveHandshakeResponse] = {}
     # R1 is checked before the request becomes pending. A pending request that
     # R1 applies to would break R2. This is because R2 assumes that the pending
     # requests on a process group all make the same claim.
     if _mismatch_rule_applies(request_with_claims):
-      responses[request.rank] = self._reject(request_with_claims)
+      responses = {request.rank: self._reject(request_with_claims)}
       # The arriving request got a rejection. R1 may now apply to the pending
       # cluster parts that claim the same collectives as the arriving request.
       responses.update(self._apply_mismatch_rule())
+      responses.update(self._apply_rules())
     else:
       self._pending.add_request_and_claimant(request_with_claims)
-    responses.update(self._apply_rules())
+      responses = self._apply_rules()
     # Keeps the history from growing with every rejected request.
     self._rejections.forget_rejected_parts_without_lagging_ranks()
     return responses
@@ -914,7 +964,9 @@ class CollectiveHandshakeConsensus:
       raise ValueError(f"rank {rank} already has a pending request.")
     if not handshake_messages.is_torch_tpu_debug_mode():
       return
-    for process_group, claim in _claims(request).items():
+    for process_group, count in request.pg_collective_counts.items():
+      if not count.num_collectives_in_graph:
+        continue
       if rank not in process_group:
         raise ValueError(
             f"rank {rank} claims collectives of {process_group!r}, which it is"
@@ -922,10 +974,11 @@ class CollectiveHandshakeConsensus:
         )
       state = self._states.get(process_group)
       decided = 0 if state is None else state.num_decided(rank)
-      if claim.start != decided:
+      start = count.collective_count_before
+      if start != decided:
         raise ValueError(
             f"rank {rank} claims collectives of {process_group!r} from"
-            f" {claim.start}, but its earlier requests end at {decided}."
+            f" {start}, but its earlier requests end at {decided}."
         )
 
   def _with_process_group_claims(
@@ -936,12 +989,25 @@ class CollectiveHandshakeConsensus:
     The state of a process group is created when the group is first claimed.
     """
     process_group_claims = []
-    for process_group, claim in _claims(request).items():
-      state = self._states.get(process_group)
+    executable_unique_identifier = request.executable_unique_identifier
+    states = self._states
+    for process_group, count in request.pg_collective_counts.items():
+      if not count.num_collectives_in_graph:
+        continue
+      state = states.get(process_group)
       if state is None:
-        state = self._states[process_group] = _ProcessGroupState(process_group)
-      process_group_claims.append(_ProcessGroupClaim(state, claim))
-    return _RequestWithProcessGroupClaims(request, tuple(process_group_claims))
+        state = states[process_group] = _ProcessGroupState(process_group)
+      process_group_claims.append(
+          _ProcessGroupClaim(
+              state,
+              _ExpectedHandshakeClaim(
+                  count.collective_count_before,
+                  count.collective_count_after,
+                  executable_unique_identifier,
+              ),
+          )
+      )
+    return _RequestWithProcessGroupClaims(request, process_group_claims)
 
   def _apply_rules(self) -> dict[int, CollectiveHandshakeResponse]:
     """Applies R2 and R3 to the pending requests until neither applies.
@@ -1035,7 +1101,7 @@ class CollectiveHandshakeConsensus:
   ) -> CollectiveHandshakeResponse:
     """Accepts `request` and returns its response."""
     request.advance_rank()
-    return CollectiveHandshakeResponse(success=True)
+    return _ACCEPTED_RESPONSE
 
   def _reject(
       self, request: _RequestWithProcessGroupClaims
@@ -1043,4 +1109,4 @@ class CollectiveHandshakeConsensus:
     """Rejects `request` and returns its response."""
     self._rejections.record_rejection(request)
     request.advance_rank()
-    return CollectiveHandshakeResponse(success=False)
+    return _REJECTED_RESPONSE

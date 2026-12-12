@@ -15,6 +15,7 @@
 """Tests for distributed handshake protocol error handling."""
 
 import asyncio
+import dataclasses
 import json
 import socket
 from unittest import mock
@@ -31,6 +32,7 @@ from tests import seed_test_utils
 import zmq
 
 _ExpectedHandshakeClaim = handshake_consensus._ExpectedHandshakeClaim
+_PendingClusterPart = handshake_consensus._PendingClusterPart
 _ProcessGroupState = handshake_consensus._ProcessGroupState
 _CollectiveHandshakeConsensus = handshake._CollectiveHandshakeConsensus
 _CollectiveHandshakeRequestZMQEnvelope = (
@@ -182,6 +184,11 @@ class CollectiveHandshakeResponseTest(seed_test_utils.RepeatableTest):
   def test_from_bytes_invalid_payloads(self) -> None:
     with self.assertRaises(ValueError):
       CollectiveHandshakeResponse.from_bytes(b"invalid")
+
+  def test_response_is_immutable(self) -> None:
+    resp = CollectiveHandshakeResponse(success=True)
+    with self.assertRaises(dataclasses.FrozenInstanceError):
+      setattr(resp, "success", False)
 
 
 class GetHandshakeTimeoutMsTest(seed_test_utils.RepeatableTest):
@@ -336,13 +343,16 @@ class HandshakeConsensusProcessGroupStateTest(seed_test_utils.RepeatableTest):
 
   def test_claimants_have_to_make_the_same_claim(self) -> None:
     state = _ProcessGroupState(ProcessGroupId([0, 1, 2]))
-    state.add_claimant(0, _ExpectedHandshakeClaim(0, 2, "a"))
+    part = _PendingClusterPart([])
+    state.set_claim(_ExpectedHandshakeClaim(0, 2, "a"), part)
 
-    with self.assertRaisesRegex(ValueError, "rank 1 cannot claim"):
-      state.add_claimant(1, _ExpectedHandshakeClaim(0, 2, "b"))
-    with self.assertRaisesRegex(ValueError, "rank 1 cannot claim"):
-      state.add_claimant(1, _ExpectedHandshakeClaim(0, 1, "a"))
-    self.assertCountEqual(state.claimants, [0])
+    with self.assertRaisesRegex(ValueError, "cannot claim"):
+      state.set_claim(_ExpectedHandshakeClaim(0, 2, "b"), part)
+    with self.assertRaisesRegex(ValueError, "cannot claim"):
+      state.set_claim(_ExpectedHandshakeClaim(0, 1, "a"), part)
+    self.assertFalse(
+        state.mismatch_rule_applies(_ExpectedHandshakeClaim(0, 2, "a"))
+    )
 
 
 class GetValidatedHandshakePortTest(seed_test_utils.RepeatableTest):

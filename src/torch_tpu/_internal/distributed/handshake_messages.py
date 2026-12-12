@@ -19,9 +19,10 @@ and receive a `CollectiveHandshakeResponse`.
 """
 
 from collections.abc import ItemsView, Iterator, KeysView, Mapping, Sequence, ValuesView
+import dataclasses
 import functools
 import json
-from typing import Any
+from typing import Any, ClassVar
 
 from torch_tpu._internal import env
 from torch_tpu._internal.distributed import process_group_utils
@@ -474,6 +475,7 @@ class CollectiveHandshakeRequest:
     )
 
 
+@dataclasses.dataclass(frozen=True, slots=True)
 class CollectiveHandshakeResponse:
   """Response payload for collective handshake consensus.
 
@@ -481,19 +483,10 @@ class CollectiveHandshakeResponse:
     success: Whether the collective handshake succeeded (consensus achieved).
   """
 
-  _TRUE_BYTES = b"\x01"
-  _FALSE_BYTES = b"\x00"
+  success: bool
 
-  def __init__(self, success: bool) -> None:
-    """Initializes CollectiveHandshakeResponse.
-
-    Args:
-      success: Whether the collective handshake succeeded.
-    """
-    self.success = success
-
-  def __repr__(self) -> str:
-    return f"CollectiveHandshakeResponse(success={self.success!r})"
+  _TRUE_BYTES: ClassVar[bytes] = b"\x01"
+  _FALSE_BYTES: ClassVar[bytes] = b"\x00"
 
   def to_bytes(self) -> bytes:
     """Serializes CollectiveHandshakeResponse to bytes.
