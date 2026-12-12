@@ -480,6 +480,8 @@ enum class OpName {
   kHasCompatibleShallowCopyType,
   kHistc,
   kHistcOut,
+  kHuberLoss,
+  kHuberLossOut,
   kIlshiftScalar,
   kIlshiftTensor,
   kIm2Col,
@@ -1853,6 +1855,10 @@ ToString(  // NOLINT(google-readability-function-size)
       return "histc";
     case OpName::kHistcOut:
       return "histc.out";
+    case OpName::kHuberLoss:
+      return "huber_loss";
+    case OpName::kHuberLossOut:
+      return "huber_loss.out";
     case OpName::kIlshiftScalar:
       return "__ilshift__.Scalar";
     case OpName::kIlshiftTensor:
