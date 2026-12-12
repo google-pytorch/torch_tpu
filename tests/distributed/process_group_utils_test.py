@@ -404,18 +404,37 @@ class ProcessGroupIdTest(seed_test_utils.RepeatableTest):
     self.assertTrue(ProcessGroupId(range(3, 9)).is_contiguous())
     self.assertFalse(ProcessGroupId([0, 2]).is_contiguous())
 
-  @parameterized.parameters(([3, 4, 5, 6],), ([0, 2, 5],), ([7],))
+  @parameterized.named_parameters(
+      dict(testcase_name="contiguous", ranks=[3, 4, 5, 6]),
+      dict(testcase_name="single_rank", ranks=[7]),
+      dict(testcase_name="pair_strided", ranks=[1, 3]),
+      dict(testcase_name="arithmetic", ranks=range(1, 32, 4)),
+      dict(testcase_name="first_step_one_irregular", ranks=[0, 1, 5]),
+      dict(testcase_name="same_span_irregular", ranks=[0, 2, 3, 6]),
+      dict(testcase_name="irregular", ranks=[0, 2, 5]),
+  )
   def test_to_wire_and_from_wire(self, ranks: Sequence[int]) -> None:
     pg = ProcessGroupId(ranks)
     self.assertEqual(ProcessGroupId.from_wire(pg.to_wire()), pg)
 
-  def test_to_wire_contiguous_is_constant_size(self) -> None:
+  def test_to_wire_range_is_constant_size(self) -> None:
     self.assertEqual(
-        ProcessGroupId(range(4096)).to_wire(), {"start": 0, "stop": 4096}
+        ProcessGroupId(range(4096)).to_wire(), {"range": [0, 4096, 1]}
+    )
+    self.assertEqual(
+        ProcessGroupId(range(2, 4096, 8)).to_wire(), {"range": [2, 4091, 8]}
     )
 
-  def test_from_wire_shares_instances(self) -> None:
-    wire = ProcessGroupId(range(16)).to_wire()
+  def test_to_wire_irregular_uses_ranks(self) -> None:
+    self.assertEqual(ProcessGroupId([0, 2, 5]).to_wire(), {"ranks": [0, 2, 5]})
+
+  @parameterized.named_parameters(
+      dict(testcase_name="contiguous", ranks=range(16)),
+      dict(testcase_name="arithmetic", ranks=range(1, 64, 4)),
+      dict(testcase_name="irregular", ranks=[0, 2, 5]),
+  )
+  def test_from_wire_shares_instances(self, ranks: Sequence[int]) -> None:
+    wire = ProcessGroupId(ranks).to_wire()
     self.assertIs(
         ProcessGroupId.from_wire(wire), ProcessGroupId.from_wire(wire)
     )

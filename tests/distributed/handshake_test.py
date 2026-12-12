@@ -440,6 +440,23 @@ class CollectiveHandshakeRequestTest(seed_test_utils.RepeatableTest):
     # Only the number of digits in the range bound may differ.
     self.assertLess(serialized_len(10000) - serialized_len(10), 4)
 
+  def test_to_bytes_strided_size_does_not_grow_with_world_size(self) -> None:
+    def serialized_len(world_size: int) -> int:
+      pg_counts = RankCollectiveCounts()
+      pg_counts.increment_pg_collective_counts(
+          {ProcessGroupId(range(0, world_size, 8)): 1}
+      )
+      return len(
+          CollectiveHandshakeRequest(
+              pg_collective_counts=pg_counts,
+              executable_unique_identifier="fp",
+              rank=0,
+          ).to_bytes()
+      )
+
+    # Only the number of digits in the range bound may differ.
+    self.assertLess(serialized_len(8192) - serialized_len(64), 4)
+
   def test_to_bytes_and_from_bytes_non_contiguous_process_group(self) -> None:
     pg = ProcessGroupId([0, 2, 5])
     pg_counts = RankCollectiveCounts()
