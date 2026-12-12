@@ -438,6 +438,7 @@ torch_tpu_cc_library(
         "@xla//xla/pjrt:pjrt_device_dimensions",
         "@xla//xla/pjrt:pjrt_executable",
         "@xla//xla/pjrt:pjrt_layout",
+        "@xla//xla/pjrt:utils",
         "@xla//xla/service:computation_layout",
         "@xla//xla/service:device_assignment",
     ],

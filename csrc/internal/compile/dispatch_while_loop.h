@@ -72,8 +72,9 @@ absl::StatusOr<bool> HasDynamicShapeWithoutMaterializing(
 // shallow `clone()`) or a copy-on-write clone shares, a carry that is still
 // deferred (it is fused into the loop's program instead), or any carry during
 // graph capture. Under `torch.compile`, `jax.buffer_donor = true` is emitted on
-// the outer program input and consumes the passed buffer unconditionally
-// (including buffers shared with `clone()`).
+// the outer program input, and each execution skips donating the passed buffer
+// if another live storage, a copy-on-write clone, or another program input
+// shares it.
 //
 // Returns the final carry tensors matching the count, shapes, and dtypes of
 // `carries`.

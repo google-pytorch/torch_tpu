@@ -1563,11 +1563,8 @@ class WhileLoopTest(seed_test_utils.RepeatableTest):
     ):
       v_zero.cpu()
 
-    # 3. Compiled donating loops consume the passed buffer unconditionally,
-    # including when a shallow clone shares the underlying device buffer.
-    # TODO: b/595969415 - Known limitation matching compiled Pallas donation:
-    # torch.compile emits jax.buffer_donor unconditionally without a runtime
-    # storage-exclusivity check.
+    # 3. Compiled donating loops consume an exclusively owned carry, but keep a
+    # carry whose device buffer a shallow clone shares.
     compiled = torch.compile(
         lambda s0, x, d: run_loop(s0, x, d, limit=2),
         backend="tpu",
@@ -1575,17 +1572,19 @@ class WhileLoopTest(seed_test_utils.RepeatableTest):
         dynamic=False,
     )
     x_comp = torch.zeros((4,), dtype=torch.float32, device=self.device)
-    x_comp_clone = x_comp.clone()
     _, out_comp = compiled(step0, x_comp, delta)
     utils.assert_close(out_comp.cpu(), torch.full((4,), 2.0))
     with self.assertRaisesRegex(  # ASSERT_RAISES_OK=verifies donated buffer consumption
         RuntimeError, donated_re
     ):
       x_comp.cpu()
-    with self.assertRaisesRegex(  # ASSERT_RAISES_OK=verifies donated buffer consumption
-        RuntimeError, donated_re
-    ):
-      x_comp_clone.cpu()
+
+    x_shared = torch.zeros((4,), dtype=torch.float32, device=self.device)
+    x_shared_clone = x_shared.clone()
+    _, out_shared = compiled(step0, x_shared, delta)
+    utils.assert_close(out_shared.cpu(), torch.full((4,), 2.0))
+    utils.assert_close(x_shared.cpu(), torch.zeros((4,)))
+    utils.assert_close(x_shared_clone.cpu(), torch.zeros((4,)))
 
   def test_eager_donation_elides_for_clone_and_cow(self):
     """Eager donation elides when another live storage or COW clone shares it."""

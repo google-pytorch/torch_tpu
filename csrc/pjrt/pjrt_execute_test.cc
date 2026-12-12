@@ -253,6 +253,48 @@ TEST_F(PjrtExecuteTest, Execute_WithTupledArguments_DonatesFirstArgument) {
   EXPECT_EQ(output_address, donated_address);
 }
 
+TEST_F(PjrtExecuteTest, Execute_WithTupledArguments_KeepsNonDonatableArgument) {
+  // More than 2000 arguments, so the program takes them as a single tuple.
+  constexpr int kNumArguments = 2001;
+  // The last argument, whose flat index isn't the tuple's parameter number.
+  constexpr int kDonatedArgument = kNumArguments - 1;
+  TT_ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<xla::PjRtLoadedExecutable> loaded_executable,
+      CompileAndLoadMlirModule(
+          *client_, MakeSumOfArgumentsModule(kNumArguments, kDonatedArgument),
+          xla::CompileOptions()));
+  TT_ASSERT_OK_AND_ASSIGN(
+      SharedLoadedExecutableWithMetadata executable,
+      LoadedExecutableWithMetadata::MakeShared(std::move(loaded_executable)));
+  ASSERT_THAT(executable->donated_parameters(), ElementsAre(kDonatedArgument));
+
+  std::vector<std::unique_ptr<xla::PjRtBuffer>> inputs;
+  std::vector<xla::PjRtBuffer*> arguments;
+  for (int i = 0; i < kNumArguments; ++i) {
+    TT_ASSERT_OK_AND_ASSIGN(
+        std::unique_ptr<xla::PjRtBuffer> input,
+        MakeFilledBuffer(*client_, memory_space_, /*value=*/1.0f));
+    arguments.push_back(input.get());
+    inputs.push_back(std::move(input));
+  }
+
+  TT_ASSERT_OK_AND_ASSIGN(
+      PjRtBufferPointers outputs,
+      Execute(executable, arguments, /*logical_output_shapes=*/{},
+              ArgumentLayoutValidation::kValidate,
+              /*known_argument_shapes=*/{}, BufferDonationPolicy::kAllow,
+              /*non_donatable_parameters=*/{kDonatedArgument}));
+
+  ASSERT_EQ(outputs.size(), 1);
+  TT_ASSERT_OK_AND_ASSIGN(std::shared_ptr<xla::Literal> out_literal,
+                          outputs[0]->ToLiteral().Await());
+  EXPECT_THAT(out_literal->data<float>(),
+              Each(static_cast<float>(kNumArguments)));
+  TT_ASSERT_OK_AND_ASSIGN(std::shared_ptr<xla::Literal> kept_literal,
+                          inputs[kDonatedArgument]->ToLiteral().Await());
+  EXPECT_THAT(kept_literal->data<float>(), Each(1.0f));
+}
+
 TEST_F(PjrtExecuteTest,
        Execute_WithTupledArguments_RejectsArgumentInAnotherLayout) {
   // More than 2000 arguments, so the program takes them as a single tuple.

@@ -1934,6 +1934,140 @@ class CompileApiTest(seed_test_utils.RepeatableTest):
     # y should still be accessible
     y.cpu()
 
+  @parameterized.named_parameters(
+      dict(testcase_name='clone', share=lambda x, y: ((x, y), x.clone())),
+      dict(
+          testcase_name='lazy_clone',
+          share=lambda x, y: ((x, y), torch._lazy_clone(x)),
+      ),
+      dict(testcase_name='duplicate_argument', share=lambda x, y: ((x, x), x)),
+  )
+  def test_static_compiler_buffer_donation_skips_shared_buffer(
+      self,
+      share: Callable[
+          [torch.Tensor, torch.Tensor],
+          tuple[tuple[torch.Tensor, torch.Tensor], torch.Tensor],
+      ],
+  ):
+    """A donated input buffer that another tensor shares isn't consumed."""
+
+    def simple_fn(x, y):
+      return x + y, x * 2
+
+    x = torch.randn(2, 3, device=self.device)
+    y = torch.randn(2, 3, device=self.device)
+    compiled_executable = StaticCompiler()(
+        make_fx(simple_fn)(x, y), [x, y], donated_inputs=[0]
+    )
+    args, sharer = share(x, y)
+    x_cpu, second_cpu = (arg.cpu() for arg in args)
+
+    res = compiled_executable(*args)
+
+    utils.assert_close(res[0].cpu(), x_cpu + second_cpu)
+    utils.assert_close(res[1].cpu(), x_cpu * 2)
+    utils.assert_close(x.cpu(), x_cpu)
+    utils.assert_close(sharer.cpu(), x_cpu)
+
+  @absltest.skipIf(
+      not _HAS_AO_OPS,
+      '`torch._functorch._activation_offloading.offload_ops` is not available'
+      ' in this PyTorch version',
+  )
+  def test_static_compiler_buffer_donation_consumes_shared_pinned_host_buffer(
+      self,
+  ):
+    """Shared pinned host buffers are donated since PJRT cannot deny them."""
+
+    def add_one_on_host(h):
+      return torch.ops.ao.offload(torch.ops.ao.reload(h, self.device) + 1.0)
+
+    h = torch.ops.ao.offload(torch.zeros(16, 128, device=self.device))
+    compiled_executable = StaticCompiler()(
+        make_fx(add_one_on_host)(h), [h], donated_inputs=[0]
+    )
+    h_clone = h.clone()
+
+    res = compiled_executable(h)
+
+    utils.assert_close(res.cpu(), torch.ones(16, 128))
+    with self.assertRaisesRegex(  # ASSERT_RAISES_OK=verify buffer donation
+        RuntimeError, r'donated or deleted buffer'
+    ):
+      h_clone.cpu()
+
+  def test_static_compiler_buffer_donation_skips_aliased_view_and_dedup_args(
+      self,
+  ):
+    def add_slice_fn(a, b):
+      return a + b.unsqueeze(0)
+
+    x_slice = torch.randn(4, 3, device=self.device)
+    x_row = x_slice[0]
+    x_slice_cpu = x_slice.cpu()
+    slice_gm = make_fx(add_slice_fn)(x_slice, x_row)
+    slice_exec = StaticCompiler()(
+        slice_gm, [x_slice, x_row], donated_inputs=[0]
+    )
+    expected_slice = x_slice_cpu + x_slice_cpu[0].unsqueeze(0)
+    res_slice = slice_exec(x_slice, x_row)
+    utils.assert_close(res_slice.cpu(), expected_slice)
+    utils.assert_close(x_slice.cpu(), x_slice_cpu)
+    utils.assert_close(x_row.cpu(), x_slice_cpu[0])
+
+    # Positive check: when distinct tensors are passed, slice_exec donates arg 0.
+    x_fresh = torch.randn(4, 3, device=self.device)
+    other_row = torch.randn(3, device=self.device)
+    expected_fresh = x_fresh.cpu() + other_row.cpu().unsqueeze(0)
+    res_fresh = slice_exec(x_fresh, other_row)
+    utils.assert_close(res_fresh.cpu(), expected_fresh)
+    with self.assertRaisesRegex(  # ASSERT_RAISES_OK=verify buffer donation
+        RuntimeError, r'donated or deleted buffer'
+    ):
+      x_fresh.cpu()
+
+    def add_flat_fn(a, b):
+      return a + b.view(a.shape)
+
+    x_mat = torch.randn(2, 3, device=self.device)
+    x_flat = x_mat.view(-1)
+    x_mat_cpu = x_mat.cpu()
+    flat_gm = make_fx(add_flat_fn)(x_mat, x_flat)
+    flat_exec = StaticCompiler()(flat_gm, [x_mat, x_flat], donated_inputs=[0])
+    expected_flat = x_mat_cpu * 2
+    res_flat = flat_exec(x_mat, x_flat)
+    utils.assert_close(res_flat.cpu(), expected_flat)
+    utils.assert_close(x_mat.cpu(), x_mat_cpu)
+    utils.assert_close(x_flat.cpu(), x_mat_cpu.reshape(-1))
+
+    # Deduplicated identical arguments ([px, px] -> argument_indices [0, 0])
+    # still skip donation because two runtime arguments alias parameter 0.
+    px = torch.randn(2, 3, device=self.device)
+    px_cpu = px.cpu()
+    with eager_mode_compile_fx_graph():
+      pz = px + px
+    dedup_result = tpu_torch_compile.traverse_and_compile(
+        [pz], [px, px], donated_inputs=[0]
+    )
+    res_dedup = tpu_torch_compile.execute(dedup_result.executable, [px, px])
+    utils.assert_close(res_dedup[0].cpu(), px_cpu * 2)
+    utils.assert_close(px.cpu(), px_cpu)
+
+    # Aliased view arguments ([pa, pa.t()]) share storage across runtime
+    # arguments, so donation must be skipped.
+    pa = torch.randn(2, 3, device=self.device)
+    pa_t = pa.t()
+    pa_cpu = pa.cpu()
+    with eager_mode_compile_fx_graph():
+      pz_alias = pa + pa_t.t()
+    alias_result = tpu_torch_compile.traverse_and_compile(
+        [pz_alias], [pa, pa_t], donated_inputs=[0]
+    )
+    res_alias = tpu_torch_compile.execute(alias_result.executable, [pa, pa_t])
+    utils.assert_close(res_alias[0].cpu(), pa_cpu * 2)
+    utils.assert_close(pa.cpu(), pa_cpu)
+    utils.assert_close(pa_t.cpu(), pa_cpu.t())
+
   def test_static_compiler_buffer_donation_changes_cache_key(self):
     def simple_fn(x, y):
       return x - y, x * 3
