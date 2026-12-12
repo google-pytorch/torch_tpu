@@ -137,3 +137,25 @@ py_test(
         "//ci/tools/testing:fakes",
     ],
 )
+
+py_binary(
+    name = "vllm_benchmark_runner",
+    srcs = ["vllm_benchmark_runner.py"],
+)
+
+py_test(
+    name = "vllm_benchmark_runner_test",
+    size = "small",
+    srcs = ["vllm_benchmark_runner_test.py"],
+    data = [
+        "//:.github/actionlint.yaml",
+        "//:github_workflows",
+        "//ci:vllm_benchmarks.json",
+    ],
+    deps = [
+        ":vllm_benchmark_runner",
+        "//ci/tools/testing:fakes",
+        "@pypi//pytest",
+        "@pypi//pyyaml",
+    ],
+)
