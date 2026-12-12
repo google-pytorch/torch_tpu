@@ -21,10 +21,10 @@ messages only for errors raised by PyTorch.
 
 graph_test.py and tpu_errors_test.py cover TPU-specific features and intentional
 divergences from CUDA:
-* Rejecting event recording, operations on other streams, copying TPU tensors
-  to pinned CPU tensors without blocking, reading or setting generator states
-  during capture, untyped storage allocation, pre-existing storage growth, and
-  copy-on-write storages during capture.
+* Rejecting operations on uncaptured streams during capture, copying TPU
+  tensors to pinned CPU tensors without blocking, reading or setting generator
+  states during capture, untyped storage allocation, pre-existing storage
+  growth, and copy-on-write storages during capture.
 * Skipping `_assert_async` during capture and `repeat_interleave`
   `output_size` / non-negative `repeats` checks on replay.
 * Rejecting `uint8` `bincount` without invalidating capture (CUDA invalidates
@@ -1075,6 +1075,272 @@ class GraphCudaRefTest(
     x.copy_(torch.tensor([2.0, -1.0, 0.0, 3.0], device=self.device))
     graph.replay()
     self._assert_values(out, [16.5, 11.5, 14.5, 21.5])
+
+  def test_diamond_fork_join_with_events_and_wait_stream(self):
+    x = torch.tensor([1.0, 2.0], device=self.device)
+    branch_acc = torch.zeros(2, device=self.device)
+    branch_stream = torch.Stream(device=self.device)
+    fork_event = torch.Event(device=self.device)
+    dangling_event = torch.Event(device=self.device)
+
+    graph = self._new_graph()
+    with self._capture(graph):
+      self.assertFalse(branch_stream.is_capturing())
+      stem = x + 1.0
+      fork_event.record()
+      dangling_event.record()
+      branch_stream.wait_event(fork_event)
+      self.assertTrue(branch_stream.is_capturing())
+
+      left = stem * 2.0
+      with branch_stream:
+        self.assertTrue(torch.accelerator.current_stream().is_capturing())
+        right = stem * 3.0
+        branch_acc.add_(right)
+
+      self.stream.wait_stream(branch_stream)
+      self.assertTrue(branch_stream.is_capturing())
+      out = left + right
+
+    self.assertFalse(self.stream.is_capturing())
+    self.assertFalse(branch_stream.is_capturing())
+    self._assert_values(branch_acc, [0.0, 0.0])
+
+    graph.replay()
+    self._assert_values(out, [10.0, 15.0])
+    self._assert_values(branch_acc, [6.0, 9.0])
+
+    x.copy_(torch.tensor([3.0, -1.0]))
+    graph.replay()
+    self._assert_values(out, [20.0, 0.0])
+    self._assert_values(branch_acc, [18.0, 9.0])
+
+  def test_three_stream_fanout_fanin_and_transitive_chain(self):
+    s1 = torch.Stream(device=self.device)
+    s2 = torch.Stream(device=self.device)
+
+    with self.subTest("fanout_fanin"):
+      x = torch.tensor([2.0, 3.0], device=self.device)
+      graph = self._new_graph()
+      with self._capture(graph):
+        base = x + 1.0
+        s1.wait_stream(self.stream)
+        s2.wait_stream(self.stream)
+        b0 = base * 2.0
+        with s1:
+          b1 = base * 3.0
+        with s2:
+          b2 = base * 5.0
+        self.stream.wait_stream(s1)
+        self.stream.wait_stream(s2)
+        total = b0 + b1 + b2
+
+      graph.replay()
+      self._assert_values(total, [30.0, 40.0])
+      x.fill_(4.0)
+      graph.replay()
+      self._assert_values(total, [50.0, 50.0])
+
+    with self.subTest("transitive_chain"):
+      x = torch.tensor([1.0, 4.0], device=self.device)
+      g_chain = self._new_graph()
+      with self._capture(g_chain):
+        step0 = x + 2.0
+        s1.wait_stream(self.stream)
+        with s1:
+          step1 = step0 * 2.0
+        # s2 enrolls transitively through s1 without waiting directly on
+        # self.stream.
+        s2.wait_stream(s1)
+        self.assertTrue(s2.is_capturing())
+        with s2:
+          step2 = step1 - 1.0
+        self.stream.wait_stream(s2)
+        result = step2 * 3.0
+
+      g_chain.replay()
+      self._assert_values(result, [15.0, 33.0])
+      x.copy_(torch.tensor([0.0, 2.0]))
+      g_chain.replay()
+      self._assert_values(result, [9.0, 21.0])
+
+  def test_multi_stream_pinned_copy_and_rng_fork_join(self):
+    host = torch.tensor([5.0, 6.0, 7.0, 8.0]).pin_memory()
+    x = torch.tensor([1.0, 2.0, 3.0, 4.0], device=self.device)
+    staged = torch.zeros(4, device=self.device)
+    rand_main = torch.empty(8, device=self.device)
+    rand_side = torch.empty(8, device=self.device)
+    prefetch_stream = torch.Stream(device=self.device)
+
+    graph = self._new_graph()
+    with self._capture(graph):
+      prefetch_stream.wait_stream(self.stream)
+      main_val = x * 2.0
+      rand_main.uniform_()
+      with prefetch_stream:
+        staged.copy_(host, non_blocking=True)
+        scaled_host = staged + 1.0
+        rand_side.uniform_()
+      self.stream.wait_stream(prefetch_stream)
+      combined = main_val + scaled_host
+
+    graph.replay()
+    self._assert_values(combined, [8.0, 11.0, 14.0, 17.0])
+    main_sample1 = rand_main.cpu().clone()
+    side_sample1 = rand_side.cpu().clone()
+    self.assertFalse(torch.equal(main_sample1, side_sample1))
+
+    host.copy_(torch.tensor([10.0, 20.0, 30.0, 40.0]))
+    x.fill_(3.0)
+    graph.replay()
+    self._assert_values(combined, [17.0, 27.0, 37.0, 47.0])
+    self.assertFalse(torch.equal(rand_main.cpu(), rand_side.cpu()))
+    self.assertFalse(torch.equal(rand_main.cpu(), main_sample1))
+    self.assertFalse(torch.equal(rand_side.cpu(), side_sample1))
+
+  def test_unjoined_forked_stream_fails_capture_end(self):
+    x = torch.tensor([1.0, 2.0], device=self.device)
+    dest = torch.zeros_like(x)
+    forked_stream = torch.Stream(device=self.device)
+
+    def unjoined_with_op():
+      forked_stream.wait_stream(self.stream)
+      with forked_stream:
+        _ = x + 1.0
+
+    def trailing_op_after_join():
+      forked_stream.wait_stream(self.stream)
+      with forked_stream:
+        _ = x + 1.0
+      self.stream.wait_stream(forked_stream)
+      with forked_stream:
+        _ = x * 2.0
+
+    def unjoined_with_copy():
+      forked_stream.wait_stream(self.stream)
+      with forked_stream:
+        dest.copy_(x)
+
+    def unjoined_with_discarded_non_out_op():
+      def run_cat():
+        forked_stream.wait_stream(self.stream)
+        with forked_stream:
+          _ = torch.cat([x, x])
+
+      run_cat()
+
+    for name, body in (
+        ("unjoined_with_op", unjoined_with_op),
+        ("trailing_op_after_join", trailing_op_after_join),
+        ("unjoined_with_copy", unjoined_with_copy),
+        (
+            "unjoined_with_discarded_non_out_op",
+            unjoined_with_discarded_non_out_op,
+        ),
+    ):
+      with self.subTest(name):
+        graph = self._new_graph()
+        with self.stream:
+          graph.capture_begin()
+          _ = x * 3.0
+          body()
+          with self.assertRaises(RuntimeError):  # ASSERT_RAISES_OK=CUDA parity
+            graph.capture_end()
+        self.assertFalse(self.stream.is_capturing())
+        self.assertFalse(forked_stream.is_capturing())
+        graph.reset()
+        with self._capture(graph):
+          y = x + 4.0
+        graph.replay()
+        self._assert_values(y, [5.0, 6.0])
+
+  def test_empty_forked_stream_succeeds_and_replays(self):
+    x = torch.tensor([1.0, 2.0], device=self.device)
+    s1 = torch.Stream(device=self.device)
+    s2 = torch.Stream(device=self.device)
+
+    with self.subTest("single_and_transitive_empty_fork"):
+      graph = self._new_graph()
+      with self._capture(graph):
+        y = x * 3.0
+        s1.wait_stream(self.stream)
+        s2.wait_stream(s1)
+        out = y + 1.0
+      self.assertFalse(s1.is_capturing())
+      self.assertFalse(s2.is_capturing())
+      graph.replay()
+      self._assert_values(out, [4.0, 7.0])
+      x.fill_(2.0)
+      graph.replay()
+      self._assert_values(out, [7.0, 7.0])
+
+    with self.subTest("trailing_empty_wait_after_join"):
+      x.copy_(torch.tensor([3.0, 5.0]))
+      g_trail = self._new_graph()
+      with self._capture(g_trail):
+        s1.wait_stream(self.stream)
+        with s1:
+          branched = x + 2.0
+        self.stream.wait_stream(s1)
+        out_trail = branched * 2.0
+        s1.wait_stream(self.stream)
+      self.assertFalse(s1.is_capturing())
+      g_trail.replay()
+      self._assert_values(out_trail, [10.0, 14.0])
+
+  def test_forking_onto_default_stream_invalidates_capture(self):
+    x = torch.tensor([1.0, 2.0], device=self.device)
+    default_stream = torch.accelerator.current_stream()
+    fork_event = torch.Event(device=self.device)
+    graph = self._new_graph()
+    with self.stream:
+      graph.capture_begin()
+      _ = x + 1.0
+      fork_event.record()
+      with self.assertRaises(RuntimeError):  # ASSERT_RAISES_OK=CUDA parity
+        default_stream.wait_event(fork_event)
+      with self.assertRaises(RuntimeError):  # ASSERT_RAISES_OK=CUDA parity
+        graph.capture_end()
+    self.assertFalse(self.stream.is_capturing())
+
+  def test_captured_event_query_sync_and_external_wait_raise(self):
+    x = torch.tensor([1.0, 2.0], device=self.device)
+    branch_stream = torch.Stream(device=self.device)
+    captured_event = torch.Event(device=self.device)
+    eager_event = torch.Event(enable_timing=True, device=self.device)
+    timed_captured = torch.Event(enable_timing=True, device=self.device)
+    eager_event.record()
+    torch.accelerator.synchronize()
+
+    graph = self._new_graph()
+    with self._capture(graph):
+      y = x + 1.0
+      captured_event.record()
+      timed_captured.record()
+      branch_stream.wait_event(captured_event)
+      with branch_stream:
+        z = y * 2.0
+      self.stream.wait_stream(branch_stream)
+
+    with self.assertRaises(RuntimeError):  # ASSERT_RAISES_OK=CUDA parity
+      captured_event.query()
+    with self.assertRaises(RuntimeError):  # ASSERT_RAISES_OK=CUDA parity
+      captured_event.synchronize()
+    with self.assertRaises(RuntimeError):  # ASSERT_RAISES_OK=CUDA parity
+      self.stream.wait_event(captured_event)
+    with self.assertRaises(RuntimeError):  # ASSERT_RAISES_OK=CUDA parity
+      eager_event.elapsed_time(timed_captured)
+    with self.assertRaises(RuntimeError):  # ASSERT_RAISES_OK=CUDA parity
+      timed_captured.elapsed_time(eager_event)
+
+    graph.replay()
+    self._assert_values(z, [4.0, 6.0])
+
+    # Re-recording outside capture turns the event back into a normal eager
+    # event.
+    captured_event.record(self.stream)
+    captured_event.synchronize()
+    self.assertTrue(captured_event.query())
 
 
 if __name__ == "__main__":

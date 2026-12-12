@@ -121,6 +121,12 @@ absl::StatusOr<EventSnapshot> MaterializeStream(
     GraphSplitMode mode = GraphSplitMode::kSplitGraph,
     absl::Span<const SharedDeviceBufferList> must_materialize = {});
 
+// Flushes and synchronizes any pre-capture deferred ops, queued work, and
+// cross-stream waits on an uncaptured stream before enrolling it into an active
+// graph capture.
+absl::Status FlushStreamBeforeGraphCapture(c10::DeviceIndex device_index,
+                                           c10::StreamId stream_id);
+
 // Materializes all live tensors on the current stream.
 // This is an async operation; after the live tensor state has been evaluated,
 // and all work on the stream has been enqueued for materialization, the
