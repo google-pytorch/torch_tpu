@@ -29,15 +29,16 @@
 #include "absl/log/absl_check.h"
 #include "absl/status/statusor.h"
 #include "absl/types/span.h"
+#include "csrc/common/cache_key.h"
 #include "csrc/common/compilation.h"
 #include "csrc/common/compilation_spec.h"
 #include "csrc/common/dimension_types.h"
 #include "csrc/common/dtype.h"
 #include "csrc/common/error_utils.h"
-#include "csrc/common/libtpu_version.h"
+#include "csrc/common/fingerprint_utils.h"
+#include "csrc/common/layout_utils.h"
 #include "csrc/common/shape.h"
 #include "csrc/common/unbounded_dynamic_kernel_registry.h"
-#include "csrc/common/version.h"
 #include "csrc/experimental/precompiled_kernels/kernel_utils.h"
 #include "csrc/experimental/precompiled_kernels/mosaic_custom_call.h"
 #include "csrc/experimental/precompiled_kernels/stream_compaction.h"
@@ -521,54 +522,12 @@ std::vector<xla::Shape> NonzeroParameters(const mlir::ElementType dtype,
           MakeRuntimeDimsShape(2)};
 }
 
-// Whether the kernel serves these shapes: they fit in its signed 32-bit math
-// (with room to round any input dimension up to a whole 1024-element tile) and
-// have the layouts of its buffer contract.
-template <mlir::ElementType kDtype, int kRank, int64_t kTileMinorDim>
-bool IsCompatible(const absl::Span<const Shape> input_shapes,
-                  const absl::Span<const Shape> output_shapes) {
-  // Unbounded dynamic HLO bitcasts, e.g. PRED->U8, require XLA:TPU support
-  // added in libtpu 0.0.54.dev20261125.
-  // TODO(suzukiryo): Remove when libtpu version updated in OSS
-  constexpr NonzeroElement kElement = *FindNonzeroElement(kDtype);
-  if constexpr (kElement.kernel_dtype != kDtype) {
-    constexpr Version kMinLibtpuForUnboundedDynamicBitcast(
-        0, 0, 54, Version::Dev(20261125));
-    if (GetLibtpuVersion() < kMinLibtpuForUnboundedDynamicBitcast) {
-      return false;
-    }
-  }
-  // The extentless key already fixes the number, ranks and dtypes of the
-  // operands: one rank-kRank kDtype input and one rank-2 S64 output.
-  // `CompilationCache` does not query unbounded dynamic kernels with
-  // bounded-dynamic tensors.
-  constexpr int64_t kMaxInt32 = std::numeric_limits<int32_t>::max();
-  constexpr int64_t kMaxDim = kMaxInt32 - (kTile - 1);
-  const Dimensions& in_dims = input_shapes[0].dimensions();
-  const Dimensions& out_dims = output_shapes[0].dimensions();
-  if (out_dims[1] != kRank || out_dims[0] < 1 || out_dims[0] > kMaxInt32) {
-    return false;
-  }
-  for (const int64_t d : in_dims) {
-    if (d < 1 || d > kMaxDim) return false;
-  }
-  int64_t slices = 1;
-  for (int64_t axis = 0; axis + 2 < kRank; ++axis) {
-    slices *= in_dims[axis];  // Both < 2^31, so int64_t cannot overflow.
-    if (slices > kMaxInt32) return false;
-  }
-  return HasDeviceLayouts(input_shapes, {NonzeroInputLayout(kElement, kRank,
-                                                            kTileMinorDim)}) &&
-         HasDeviceLayouts(output_shapes,
-                          {NonzeroOutputLayout(out_dims[0], kRank)});
-}
-
 // Returns the UnboundedDynamicExecutionMetadata for the nonzero indices
-// kernel.
+// kernel for inputs of the dtype and rank of `input`.
 UnboundedDynamicExecutionMetadata MakeNonzeroDynamicMetadata(
-    const mlir::ElementType dtype, const int64_t rank,
-    const int64_t tile_minor_dim,
-    const UnboundedDynamicExecutionMetadata::CompatibilityFunc is_compatible) {
+    const Shape& input, const int64_t tile_minor_dim) {
+  const mlir::ElementType dtype = input.dtype();
+  const int64_t rank = input.dimensions().size();
   const std::optional<NonzeroElement> element = FindNonzeroElement(dtype);
   ABSL_CHECK(  // CRASH_OK=caller validates supported nonzero dtype
       element.has_value());
@@ -578,7 +537,8 @@ UnboundedDynamicExecutionMetadata MakeNonzeroDynamicMetadata(
   // never see the physical view.
   return MakeUnaryDonatedOutputMetadata(
       NonzeroParameters(dtype, *element, rank, tile_minor_dim),
-      DestinationPhysicalShape, BitcastToLogicalIndices, is_compatible);
+      DestinationPhysicalShape, BitcastToLogicalIndices,
+      /*is_compatible=*/nullptr);
 }
 
 // Returns an HLO operands transform for `dtype`, or null if the kernel reads
@@ -602,13 +562,15 @@ OperandsTransform MakeNonzeroOperandsTransform(const mlir::ElementType dtype,
   };
 }
 
-// Builds and compiles the Mosaic nonzero kernel for rank-`rank` inputs. See
-// `GetNonzeroUnboundedDynamicKernels` in the header for their contracts.
+// Builds and compiles the Mosaic nonzero kernel for inputs of the dtype and
+// rank of `input`, whose first tile has minor dimension `tile_minor_dim`. See
+// `GetNonzeroUnboundedDynamicKernel` in the header for its contracts.
 absl::StatusOr<std::unique_ptr<xla::PjRtLoadedExecutable>>
-BuildNonzeroIndicesExecutable(const mlir::ElementType dtype, const int64_t rank,
-                              const int64_t tile_minor_dim,
+BuildNonzeroIndicesExecutable(const Shape& input, const int64_t tile_minor_dim,
                               xla::PjRtClient& client,
                               UniqueCompileOptions compile_options) {
+  const mlir::ElementType dtype = input.dtype();
+  const int64_t rank = input.dimensions().size();
   const std::optional<NonzeroElement> element = FindNonzeroElement(dtype);
   ABSL_CHECK(  // CRASH_OK=caller validates supported nonzero dtype
       element.has_value());
@@ -621,14 +583,6 @@ BuildNonzeroIndicesExecutable(const mlir::ElementType dtype, const int64_t rank,
       NonzeroParameters(dtype, *element, rank, tile_minor_dim),
       MakeS32RowViewShape(), {2, 3, -1, -1},
       /*aliased_parameter=*/1, MakeNonzeroOperandsTransform(dtype, *element));
-}
-
-template <mlir::ElementType kDtype, int kRank, int64_t kTileMinorDim>
-absl::StatusOr<std::unique_ptr<xla::PjRtLoadedExecutable>>
-BuildNonzeroIndicesExecutableFn(xla::PjRtClient& client,
-                                UniqueCompileOptions compile_options) {
-  return BuildNonzeroIndicesExecutable(kDtype, kRank, kTileMinorDim, client,
-                                       std::move(compile_options));
 }
 
 // Returns the id of the kernel for inputs whose first tile has minor dimension
@@ -646,66 +600,148 @@ constexpr NonzeroKernelId GetNonzeroKernelId(const int64_t tile_minor_dim) {
   }
 }
 
-template <mlir::ElementType kDtype, int kRank, int64_t kTileMinorDim = 128>
-LegacyUnboundedDynamicKernelRegistration GetNonzeroUnboundedDynamicKernel() {
-  return {
-      .kernel = LegacyUnboundedDynamicKernel{
-          .build =
-              BuildNonzeroIndicesExecutableFn<kDtype, kRank, kTileMinorDim>,
-          .metadata = MakeNonzeroDynamicMetadata(
-              kDtype, kRank, kTileMinorDim,
-              IsCompatible<kDtype, kRank, kTileMinorDim>),
-          .key = MakeUnboundedDynamicKernelCacheKey(
-              UnaryOpExtentlessKey(OpName::kNonzero, kRank, kDtype,
-                                   /*out_rank=*/2, mlir::ElementType::I64),
-              static_cast<int>(GetNonzeroKernelId(kTileMinorDim))),
-          .enabled_by_default = true,
-      },
-  };
+// Whether a kernel serves rank-`rank` inputs of `element` with `layout`, whose
+// first tile has minor dimension `tile_minor_dim`. 1-D: one kernel for each of
+// XLA's default 1-D tiles for the dtype, T(B), that holds at least one 128-word
+// storage row. NonzeroInputLayout adds the rest of the layout, e.g. the
+// (128)(4,1) of U8[N]{0:T(1024)(128)(4,1)}. 2-D to 8-D: T(8,128).
+bool MatchesAcceptedLayout(const NonzeroElement& element, const int64_t rank,
+                           const int64_t tile_minor_dim,
+                           const xla::Layout& layout) {
+  if (rank == 1 && tile_minor_dim < kLanes * element.per_word) {
+    return false;
+  }
+  if (rank > 1 && tile_minor_dim != 128) {
+    return false;
+  }
+  return layout == NonzeroInputLayout(element, rank, tile_minor_dim);
 }
 
-// Appends the `kDtype` kernels to `kernels`.
-template <mlir::ElementType kDtype>
-void AppendNonzeroKernels(
-    std::vector<LegacyUnboundedDynamicKernelRegistration>& kernels) {
-  // 1-D: one kernel for each of XLA's default 1-D tiles for `kDtype`, T(B),
-  // that holds at least one 128-word storage row. NonzeroInputLayout adds the
-  // rest of the layout, e.g. the (128)(4,1) of U8[N]{0:T(1024)(128)(4,1)}.
-  constexpr int64_t kPerWord = FindNonzeroElement(kDtype)->per_word;
-  kernels.push_back(GetNonzeroUnboundedDynamicKernel<kDtype, 1, 1024>());
-  kernels.push_back(GetNonzeroUnboundedDynamicKernel<kDtype, 1, 512>());
-  if constexpr (kPerWord <= 2) {  // 32-bit and 16-bit
-    kernels.push_back(GetNonzeroUnboundedDynamicKernel<kDtype, 1, 256>());
+// Returns the first-tile minor dimension of the kernel for `input`, or
+// std::nullopt if no kernel accepts its dtype and layout. Only call it after
+// `FitsInt32Math`, because layout resolution needs those bounds.
+std::optional<int64_t> GetInputTileMinorDim(const Shape& input) {
+  const std::optional<NonzeroElement> element =
+      FindNonzeroElement(input.dtype());
+  if (!element.has_value()) {
+    return std::nullopt;
   }
-  if constexpr (kPerWord == 1) {  // 32-bit
-    kernels.push_back(GetNonzeroUnboundedDynamicKernel<kDtype, 1, 128>());
+  const absl::StatusOr<std::vector<xla::Layout>> layouts =
+      ResolveXlaLayouts({input});
+  if (!layouts.ok()) {
+    return std::nullopt;
   }
-  // 2-D to 8-D: T(8,128).
-  kernels.push_back(GetNonzeroUnboundedDynamicKernel<kDtype, 2>());
-  kernels.push_back(GetNonzeroUnboundedDynamicKernel<kDtype, 3>());
-  kernels.push_back(GetNonzeroUnboundedDynamicKernel<kDtype, 4>());
-  kernels.push_back(GetNonzeroUnboundedDynamicKernel<kDtype, 5>());
-  kernels.push_back(GetNonzeroUnboundedDynamicKernel<kDtype, 6>());
-  kernels.push_back(GetNonzeroUnboundedDynamicKernel<kDtype, 7>());
-  kernels.push_back(GetNonzeroUnboundedDynamicKernel<kDtype, 8>());
+  const int64_t rank = input.dimensions().size();
+  // The first-tile minor dimensions of the kernels' input layouts, largest
+  // first.
+  constexpr int64_t kNonzeroTileMinorDims[] = {1024, 512, 256, 128};
+  for (const int64_t tile_minor_dim : kNonzeroTileMinorDims) {
+    if (MatchesAcceptedLayout(*element, rank, tile_minor_dim, (*layouts)[0])) {
+      return tile_minor_dim;
+    }
+  }
+  return std::nullopt;
+}
+
+// Whether an input of `in_dims` and an output of `out_dims` fit in the kernel's
+// signed 32-bit math, with room to round any input dimension up to a whole
+// 1024-element tile. `CompilationCache` does not query unbounded dynamic
+// kernels with bounded-dynamic tensors.
+bool FitsInt32Math(const Dimensions& in_dims, const Dimensions& out_dims) {
+  constexpr int64_t kMaxInt32 = std::numeric_limits<int32_t>::max();
+  constexpr int64_t kMaxDim = kMaxInt32 - (kTile - 1);
+  if (out_dims[0] < 1 || out_dims[0] > kMaxInt32) {
+    return false;
+  }
+  for (const int64_t d : in_dims) {
+    if (d < 1 || d > kMaxDim) return false;
+  }
+  const int64_t rank = in_dims.size();
+  int64_t slices = 1;
+  for (int64_t axis = 0; axis + 2 < rank; ++axis) {
+    slices *= in_dims[axis];  // Both < 2^31, so int64_t cannot overflow.
+    if (slices > kMaxInt32) return false;
+  }
+  return true;
+}
+
+// Whether the input and output of `request` have the layouts of the buffer
+// contract of a kernel. Only call it after `FitsInt32Math`, because layout
+// resolution needs those bounds.
+bool IsLayoutSupported(const UnboundedDynamicKernelRequest& request) {
+  if (!GetInputTileMinorDim(request.input_shapes[0]).has_value()) {
+    return false;
+  }
+  const int64_t rank = request.input_shapes[0].dimensions().size();
+  const int64_t k = request.output_shapes[0].dimensions()[0];
+  const xla::Layout output_layout = NonzeroOutputLayout(k, rank);
+  return HasDeviceLayouts(request.output_shapes, {output_layout});
+}
+
+// Whether a kernel serves `request`: a nonzero graph with no op params, one
+// input of rank 1 to 8 and of a `FindNonzeroElement` dtype, and one S64[K,rank]
+// output, whose shapes fit in the kernel's signed 32-bit math and have the
+// layouts of its buffer contract.
+bool IsCompatible(const UnboundedDynamicKernelRequest& request) {
+  if (!IsUnaryRequestWithoutOpParams(request)) {
+    return false;
+  }
+  const Shape& input = request.input_shapes[0];
+  const Shape& output = request.output_shapes[0];
+  const int64_t rank = input.dimensions().size();
+  const std::optional<NonzeroElement> element =
+      FindNonzeroElement(input.dtype());
+  // `IsLayoutSupported` comes last: layout resolution needs the bounds that
+  // `FitsInt32Math` checks.
+  return element.has_value() && rank >= 1 && rank <= 8 &&
+         output.dtype() == mlir::ElementType::I64 &&
+         output.dimensions().size() == 2 && output.dimensions()[1] == rank &&
+         // Other dtypes need an HLO bitcast to `kernel_dtype`.
+         (element->kernel_dtype == input.dtype() ||
+          IsUnboundedDynamicBitcastSupported()) &&
+         FitsInt32Math(input.dimensions(), output.dimensions()) &&
+         IsLayoutSupported(request);
+}
+
+std::optional<UnboundedDynamicKernel> BuildNonzeroUnboundedDynamicKernel(
+    const UnboundedDynamicKernelRequest& request) {
+  // `is_compatible` already checked `request`, so only find the kernel's tile.
+  const Shape& input = request.input_shapes[0];
+  const mlir::ElementType dtype = input.dtype();
+  const int64_t rank = input.dimensions().size();
+  const std::optional<int64_t> found_tile_minor_dim =
+      GetInputTileMinorDim(input);
+  ABSL_CHECK(  // CRASH_OK=IsCompatible checks the dtype and layout
+      found_tile_minor_dim.has_value())
+      << "No nonzero kernel serves an input that IsCompatible accepted. This "
+         "is a TorchTPU bug.";
+  const int64_t tile_minor_dim = *found_tile_minor_dim;
+  return UnboundedDynamicKernel{
+      .key = MakeUnboundedDynamicKernelCacheKey(
+          ExtentlessKey(FingerprintCat(OpName::kNonzero, dtype, rank)),
+          static_cast<int>(GetNonzeroKernelId(tile_minor_dim))),
+      // The callbacks copy `input`, because the cache may call them after this
+      // returns.
+      .build = [input, tile_minor_dim](xla::PjRtClient& client,
+                                       UniqueCompileOptions compile_options) {
+        return BuildNonzeroIndicesExecutable(input, tile_minor_dim, client,
+                                             std::move(compile_options));
+      },
+      .make_metadata = [input, tile_minor_dim]() {
+        return MakeNonzeroDynamicMetadata(input, tile_minor_dim);
+      },
+      .enabled_by_default = true,
+  };
 }
 
 }  // namespace
 
-std::vector<LegacyUnboundedDynamicKernelRegistration>
-GetNonzeroUnboundedDynamicKernels() {
-  std::vector<LegacyUnboundedDynamicKernelRegistration> kernels;
-  AppendNonzeroKernels<mlir::ElementType::F32>(kernels);
-  AppendNonzeroKernels<mlir::ElementType::UI8>(kernels);
-  AppendNonzeroKernels<mlir::ElementType::PRED>(kernels);
-  AppendNonzeroKernels<mlir::ElementType::I32>(kernels);
-  AppendNonzeroKernels<mlir::ElementType::UI32>(kernels);
-  AppendNonzeroKernels<mlir::ElementType::BF16>(kernels);
-  AppendNonzeroKernels<mlir::ElementType::F16>(kernels);
-  AppendNonzeroKernels<mlir::ElementType::I16>(kernels);
-  AppendNonzeroKernels<mlir::ElementType::UI16>(kernels);
-  AppendNonzeroKernels<mlir::ElementType::I8>(kernels);
-  return kernels;
+KernelBuilderRegistration GetNonzeroUnboundedDynamicKernel() {
+  return {
+      .op_name = OpName::kNonzero,
+      .is_compatible = IsCompatible,
+      .builder = BuildNonzeroUnboundedDynamicKernel,
+  };
 }
 
 }  // namespace torch_tpu

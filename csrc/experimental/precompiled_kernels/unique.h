@@ -23,7 +23,7 @@
 
 namespace torch_tpu {
 
-// Returns the unbounded dynamic Kiln kernels for the
+// Returns the registrations of the unbounded dynamic Kiln kernels for the
 // `OpName::kUniqueValuesFromSorted` and `OpName::kUniqueCountsFromSorted`
 // graphs with int32, float32, bfloat16, float16, int16, int8, uint8 and bool
 // inputs, which compute the value and the length of each run of equal values
@@ -47,7 +47,7 @@ namespace torch_tpu {
 //   packs P 128-element rows of values. For counts, R is twice
 //   ceil(U/B_out) * (B_out/128): the low words fill rows [0, R/2) and the high
 //   words rows [R/2, R).
-[[nodiscard]] std::vector<LegacyUnboundedDynamicKernelRegistration>
+[[nodiscard]] std::vector<KernelBuilderRegistration>
 GetUniqueUnboundedDynamicKernels();
 
 }  // namespace torch_tpu
