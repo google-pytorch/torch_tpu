@@ -30690,6 +30690,11 @@ class OpsGradUnitTest(TorchTpuVsCpuTestBase):
       self.assert_close_tpu_vs_cpu(test_zero_feat_fn)
 
   def test_conv2d_backward_frees_grad_input(self):
+    if oss_utils.is_internal():
+      self.skipTest(
+          "Temporarily skipped due to an XLA:TPU compile-time host OOM"
+          " regression in conv2d backward."
+      )
     # `x` and its gradient are 32 MiB each, the gradients of the weight and the
     # bias are 36 KiB and 64 bytes.
     _assert_backward_frees_grad_input(
