@@ -662,7 +662,9 @@ def make_backend_compiler(
     )
   else:
     base_compiler = compiler.StaticCompiler(
-        async_compile=async_compile, debug=debug
+        async_compile=async_compile,
+        debug=debug,
+        write_back_mutated_inputs=False,
     )
 
   return split_compiler.SplitCompiler(base_compiler)
