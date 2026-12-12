@@ -943,8 +943,16 @@ TEST_EXCLUSIONS: Final[_TestExclusions] = {
             },
             "test_deterministic_resize": "*",
             "test_device_guard": "*",
-            "test_diff": {"dtypes": [torch.complex128]},
-            "test_diff_noncontig": {"dtypes": [torch.complex128]},
+            # On libtpu < 0.0.54, complex128 diff fails accuracy checks
+            # (test_diff: max abs diff ~4.9e-7 > 1e-7; test_diff_noncontig:
+            # NaNs) due to XPrecisionRewriter complex128 copy/concat bugs.
+            **_only_before_libtpu(
+                (0, 0, 54),
+                {
+                    "test_diff": {"dtypes": [torch.complex128]},
+                    "test_diff_noncontig": {"dtypes": [torch.complex128]},
+                },
+            ),
             "test_dim_function_empty": "*",
             "test_exponential_no_zero": "*",
             "test_fill_barebones_unsigned": {"dtypes": [torch.uint64]},
@@ -999,21 +1007,45 @@ TEST_EXCLUSIONS: Final[_TestExclusions] = {
             "test_params_invalidated_with_grads_invalidated_between_unscale_and_step": (
                 "*"
             ),
-            "test_put": {
-                "dtypes": [torch.complex128, torch.float64, torch.int64]
-            },
-            "test_put_accumulate": {"dtypes": [torch.complex128]},
+            "test_put": {"dtypes": [torch.float64, torch.int64]},
+            # On libtpu < 0.0.51, complex128 scatter in put_ aborts in
+            # XPrecisionRewriter (TupleToXPrecisionArray check failure).
+            # Repeats test_put's float64/int64 exclusions so the override
+            # preserves them.
+            **_only_before_libtpu(
+                (0, 0, 51),
+                {
+                    "test_put": {
+                        "dtypes": [
+                            torch.complex128,
+                            torch.float64,
+                            torch.int64,
+                        ]
+                    },
+                    "test_put_accumulate": {"dtypes": [torch.complex128]},
+                },
+            ),
             "test_put_mem_overlap": "*",
             "test_scalar_check": "*",
             "test_scatter_add_one_dim_deterministic": "*",
             "test_scatter_reduce_multiply_unsupported_dtypes": "*",
-            "test_scatter_reduce_non_unique_index": {
-                "dtypes": [torch.complex128]
-            },
-            "test_scatter_reduce_operations_to_large_input": {
-                "dtypes": [torch.complex128]
-            },
-            "test_scatter_reduce_scalar": {"dtypes": [torch.complex128]},
+            # On libtpu < 0.0.51, complex128 scatter_(..., reduce=...) fails or
+            # aborts in XPrecisionRewriter (missing 64-bit component rewrite in
+            # HandleScatter).
+            **_only_before_libtpu(
+                (0, 0, 51),
+                {
+                    "test_scatter_reduce_non_unique_index": {
+                        "dtypes": [torch.complex128]
+                    },
+                    "test_scatter_reduce_operations_to_large_input": {
+                        "dtypes": [torch.complex128]
+                    },
+                    "test_scatter_reduce_scalar": {
+                        "dtypes": [torch.complex128]
+                    },
+                },
+            ),
             "test_shift_mem_overlap": "*",
             "test_storage": "*",
             "test_strides_propagation": "*",
