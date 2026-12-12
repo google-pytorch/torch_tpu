@@ -300,6 +300,7 @@ torch_tpu_cc_library(
         "@com_google_absl//absl/algorithm:container",
         "@com_google_absl//absl/base:core_headers",
         "@com_google_absl//absl/base:nullability",
+        "@com_google_absl//absl/container:flat_hash_set",
         "@com_google_absl//absl/log:absl_check",
         "@com_google_absl//absl/log:absl_log",
         "@com_google_absl//absl/log:absl_vlog_is_on",
@@ -324,6 +325,7 @@ torch_tpu_cc_test(
         ":device_buffer",
         "//csrc/common:dimension_types",
         "//csrc/common:oss_test_main",
+        "//csrc/common:shape",
         "//csrc/common:status_test_utils",
         "@stablehlo//stablehlo/integrations/cpp/builder:attr_type_builder_util",
     ],
@@ -1610,7 +1612,6 @@ torch_tpu_cc_library(
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/synchronization",
-        "@xla//xla:shape_util",
     ],
 )
 

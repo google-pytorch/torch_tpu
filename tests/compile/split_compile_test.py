@@ -16,6 +16,7 @@ import collections
 from collections.abc import Callable, Iterator
 import contextlib
 import gc
+import operator
 import pickle
 import re
 from typing import Any
@@ -746,6 +747,180 @@ class SplitCompileHermeticTest(seed_test_utils.RepeatableTest):
         pickle.UnpicklingError, r"Expected _SnapshotState, got str\."
     ):
       recompile_fn()
+
+  def test_assign_devices_collects_subgraph_op_tags_recursively(self):
+    fake_mode = torch._subclasses.fake_tensor.FakeTensorMode()
+    with fake_mode:
+      tpu_step = torch.empty((), dtype=torch.int32, device="tpu")
+      tpu_acc = torch.empty((4,), dtype=torch.float32, device="tpu")
+      tpu_pred = torch.empty((), dtype=torch.bool, device="tpu")
+      cpu_acc = torch.empty((4,), dtype=torch.float32, device="cpu")
+
+    def make_cond_gm():
+      cg = torch.fx.Graph()
+      cs = cg.placeholder("s")
+      ca = cg.placeholder("a")
+      del ca
+      p = cg.call_function(torch.ops.aten.lt.Scalar, (cs, 2))
+      p.meta["val"] = tpu_pred
+      cg.output(p)
+      return torch.fx.GraphModule(torch.nn.Module(), cg)
+
+    def make_rng_body_gm():
+      bg = torch.fx.Graph()
+      bs = bg.placeholder("s")
+      ba = bg.placeholder("a")
+      ns = bg.call_function(torch.ops.aten.add.Scalar, (bs, 1))
+      ns.meta["val"] = tpu_step
+      rnd = bg.call_function(
+          torch.ops.aten.rand.default, ((4,),), {"device": tpu_acc.device}
+      )
+      rnd.meta["val"] = tpu_acc
+      na = bg.call_function(torch.ops.aten.add.Tensor, (ba, rnd))
+      na.meta["val"] = tpu_acc
+      bg.output((ns, na))
+      return torch.fx.GraphModule(torch.nn.Module(), bg)
+
+    def make_const_body_gm():
+      bg = torch.fx.Graph()
+      bs = bg.placeholder("s")
+      ba = bg.placeholder("a")
+      ns = bg.call_function(torch.ops.aten.add.Scalar, (bs, 1))
+      ns.meta["val"] = tpu_step
+      na = bg.call_function(torch.ops.aten.add.Scalar, (ba, 1.0))
+      na.meta["val"] = tpu_acc
+      bg.output((ns, na))
+      return torch.fx.GraphModule(torch.nn.Module(), bg)
+
+    # Direct RNG while_loop with all-constant get_attr inputs flowing to CPU
+    # must stay on TPU rather than being treated as an unconstrained constant.
+    root_mod = torch.nn.Module()
+    root_mod.register_buffer("c_step", torch.zeros((), dtype=torch.int32))
+    root_mod.register_buffer("c_acc", torch.zeros((4,), dtype=torch.float32))
+    root_mod.add_module("cond_rng", make_cond_gm())
+    root_mod.add_module("body_rng", make_rng_body_gm())
+    root_mod.add_module("cond_const", make_cond_gm())
+    root_mod.add_module("body_const", make_const_body_gm())
+
+    inner_cond = make_cond_gm()
+    inner_body = make_rng_body_gm()
+    nested_body_mod = torch.nn.Module()
+    nested_body_mod.add_module("inner_cond", inner_cond)
+    nested_body_mod.add_module("inner_body", inner_body)
+    nbg = torch.fx.Graph()
+    nbs = nbg.placeholder("s")
+    nba = nbg.placeholder("a")
+    ic = nbg.get_attr("inner_cond")
+    ib = nbg.get_attr("inner_body")
+    inner_loop = nbg.call_function(
+        torch.ops.higher_order.while_loop, (ic, ib, (nbs, nba), ())
+    )
+    inner_loop.meta["val"] = (tpu_step, tpu_acc)
+    inner_s = nbg.call_function(operator.getitem, (inner_loop, 0))
+    inner_s.meta["val"] = tpu_step
+    inner_a = nbg.call_function(operator.getitem, (inner_loop, 1))
+    inner_a.meta["val"] = tpu_acc
+    nbg.output((inner_s, inner_a))
+    root_mod.add_module("nested_cond", make_cond_gm())
+    root_mod.add_module(
+        "nested_body", torch.fx.GraphModule(nested_body_mod, nbg)
+    )
+
+    g = torch.fx.Graph()
+    c_step = g.get_attr("c_step")
+    c_step.meta["val"] = tpu_step
+    c_acc = g.get_attr("c_acc")
+    c_acc.meta["val"] = tpu_acc
+
+    rng_loop = g.call_function(
+        torch.ops.higher_order.while_loop,
+        (g.get_attr("cond_rng"), g.get_attr("body_rng"), (c_step, c_acc), ()),
+    )
+    rng_loop.meta["val"] = (tpu_step, tpu_acc)
+    rng_item = g.call_function(operator.getitem, (rng_loop, 1))
+    rng_item.meta["val"] = tpu_acc
+    rng_cpu = g.call_function(
+        torch.ops.aten._to_copy.default,
+        (rng_item,),
+        {"device": torch.device("cpu")},
+    )
+    rng_cpu.meta["val"] = cpu_acc
+
+    nested_loop = g.call_function(
+        torch.ops.higher_order.while_loop,
+        (
+            g.get_attr("nested_cond"),
+            g.get_attr("nested_body"),
+            (c_step, c_acc),
+            (),
+        ),
+    )
+    nested_loop.meta["val"] = (tpu_step, tpu_acc)
+    nested_item = g.call_function(operator.getitem, (nested_loop, 1))
+    nested_item.meta["val"] = tpu_acc
+    nested_cpu = g.call_function(
+        torch.ops.aten._to_copy.default,
+        (nested_item,),
+        {"device": torch.device("cpu")},
+    )
+    nested_cpu.meta["val"] = cpu_acc
+
+    const_loop = g.call_function(
+        torch.ops.higher_order.while_loop,
+        (
+            g.get_attr("cond_const"),
+            g.get_attr("body_const"),
+            (c_step, c_acc),
+            (),
+        ),
+    )
+    const_loop.meta["val"] = (tpu_step, tpu_acc)
+    const_item = g.call_function(operator.getitem, (const_loop, 1))
+    const_item.meta["val"] = tpu_acc
+    const_cpu = g.call_function(
+        torch.ops.aten._to_copy.default,
+        (const_item,),
+        {"device": torch.device("cpu")},
+    )
+    const_cpu.meta["val"] = cpu_acc
+
+    const_tpu_loop = g.call_function(
+        torch.ops.higher_order.while_loop,
+        (
+            g.get_attr("cond_const"),
+            g.get_attr("body_const"),
+            (c_step, c_acc),
+            (),
+        ),
+    )
+    const_tpu_loop.meta["val"] = (tpu_step, tpu_acc)
+    g.output((rng_cpu, nested_cpu, const_cpu, const_tpu_loop))
+
+    gm = torch.fx.GraphModule(root_mod, g)
+    devices = split_compiler._assign_devices(gm.graph)
+
+    self.assertEqual(devices[rng_loop], split_compiler._Device.TPU)
+    self.assertEqual(devices[rng_item], split_compiler._Device.TPU)
+    self.assertEqual(devices[rng_cpu], split_compiler._Device.CPU)
+    self.assertEqual(devices[nested_loop], split_compiler._Device.TPU)
+    self.assertEqual(devices[nested_item], split_compiler._Device.TPU)
+    self.assertEqual(devices[nested_cpu], split_compiler._Device.CPU)
+    self.assertEqual(devices[const_loop], split_compiler._Device.CPU)
+    self.assertIsNone(devices[const_tpu_loop])
+
+    tags_cache: dict[torch.fx.GraphModule, frozenset[Any]] = {}
+    self.assertIn(
+        torch.Tag.nondeterministic_seeded,
+        split_compiler._node_op_tags(gm, rng_loop, tags_cache),
+    )
+    self.assertIn(
+        torch.Tag.nondeterministic_seeded,
+        split_compiler._node_op_tags(gm, nested_loop, tags_cache),
+    )
+    self.assertNotIn(
+        torch.Tag.nondeterministic_seeded,
+        split_compiler._node_op_tags(gm, const_loop, tags_cache),
+    )
 
 
 if __name__ == "__main__":
