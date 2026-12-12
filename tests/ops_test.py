@@ -1403,6 +1403,9 @@ ACCURACY_OVERRIDES_GRAD_VS_GPU: dict[
         # go/keep-sorted end
     },
 )
+# Forward float16 tolerances for nn.functional.embedding are only needed for
+# forward gather; embedding_dense_backward passes strict default tolerances.
+del ACCURACY_OVERRIDES_GRAD_VS_GPU["nn.functional.embedding"]
 if test_utils.parse_version(torch.__version__) < (2, 14, 0):
   # PyTorch 2.14+ changed clamp_min/clamp_max derivative tie-breaking at
   # self == bound from 1.0 to 0.0/0.5 ( matching the PyTorch 2.15 GPU goldens).
