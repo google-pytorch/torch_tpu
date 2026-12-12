@@ -3322,6 +3322,276 @@ class OpsUnitTest(TorchTpuVsCpuTestBase):
     self.assertEqual(out_buf_tpu.shape, out_buf_cpu.shape)
     utils.assert_close(out_buf_tpu.cpu(), out_buf_cpu)
 
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="sparse_grad_non_empty",
+          err_type=NotImplementedError,
+          err_regex=r"sparse_grad is not yet supported",
+          dim=1,
+          idx_shape=(1, 2),
+          idx_dtype=torch.int64,
+          sparse_grad=True,
+      ),
+      dict(
+          testcase_name="sparse_grad_empty",
+          err_type=NotImplementedError,
+          err_regex=r"sparse_grad is not yet supported",
+          dim=1,
+          idx_shape=(0, 2),
+          idx_dtype=torch.int64,
+          sparse_grad=True,
+      ),
+      dict(
+          testcase_name="invalid_index_dtype",
+          err_type=RuntimeError,
+          err_regex=r"expected the index dtype to be int32 or int64",
+          dim=1,
+          idx_shape=(1, 2),
+          idx_dtype=torch.float32,
+          sparse_grad=False,
+      ),
+      dict(
+          testcase_name="rank_mismatch",
+          err_type=RuntimeError,
+          err_regex=r"same number of dimensions",
+          dim=1,
+          idx_shape=(3, 3, 3),
+          idx_dtype=torch.int64,
+          sparse_grad=False,
+      ),
+      dict(
+          testcase_name="oob_dim_non_empty",
+          err_type=IndexError,
+          err_regex=r"expected dimension to be in range",
+          dim=5,
+          idx_shape=(1, 2),
+          idx_dtype=torch.int64,
+          sparse_grad=False,
+      ),
+      dict(
+          testcase_name="oob_dim_empty",
+          err_type=IndexError,
+          err_regex=r"expected dimension to be in range",
+          dim=5,
+          idx_shape=(0, 2),
+          idx_dtype=torch.int64,
+          sparse_grad=False,
+      ),
+      dict(
+          testcase_name="size_mismatch",
+          err_type=RuntimeError,
+          err_regex=r"size less than or equal to the input tensor",
+          dim=0,
+          idx_shape=(1, 4),
+          idx_dtype=torch.int64,
+          sparse_grad=False,
+      ),
+  )
+  def test_gather_out_preserves_out_on_validation_error(
+      self, err_type, err_regex, dim, idx_shape, idx_dtype, sparse_grad
+  ):
+    device = torch.device("tpu")
+    inp = torch.tensor([[1.0, 2.0], [3.0, 4.0]], device=device)
+    idx = torch.zeros(idx_shape, dtype=idx_dtype, device=device)
+    out = torch.full((4, 4), 7.0, dtype=torch.float32, device=device)
+
+    with self.assertRaisesRegex(  # ASSERT_RAISES_OK=Out invariance check.
+        err_type, err_regex
+    ):
+      torch.gather(inp, dim, idx, sparse_grad=sparse_grad, out=out)
+    self.assertEqual(out.shape, (4, 4))
+    self.assertEqual(out.stride(), (4, 1))
+    utils.assert_close(out.cpu(), torch.full((4, 4), 7.0))
+
+  def test_gather_out_preserves_out_on_overlap_error(self):
+    device = torch.device("tpu")
+
+    with self.subTest(case="out_equals_self_mismatched_shape"):
+      aliased_inp = torch.tensor([[1.0, 2.0], [3.0, 4.0]], device=device)
+      smaller_idx = torch.tensor([[1], [0]], dtype=torch.int64, device=device)
+      with self.assertRaisesRegex(  # ASSERT_RAISES_OK=Out invariance check.
+          RuntimeError, r"single memory location"
+      ):
+        torch.gather(aliased_inp, 1, smaller_idx, out=aliased_inp)
+      self.assertEqual(aliased_inp.shape, (2, 2))
+      utils.assert_close(
+          aliased_inp.cpu(), torch.tensor([[1.0, 2.0], [3.0, 4.0]])
+      )
+
+    with self.subTest(case="post_resize_self_slice_overlap"):
+      base = torch.arange(6, dtype=torch.float32, device=device)
+      out_empty_slice = base[:0]
+      idx_1d = torch.tensor([0, 1, 2, 3], dtype=torch.int64, device=device)
+      with self.assertRaisesRegex(  # ASSERT_RAISES_OK=Out invariance check.
+          RuntimeError, r"single memory location"
+      ):
+        torch.gather(base[2:6], 0, idx_1d, out=out_empty_slice)
+      self.assertEqual(out_empty_slice.shape, (0,))
+      utils.assert_close(base.cpu(), torch.arange(6, dtype=torch.float32))
+
+    with self.subTest(case="post_resize_index_slice_overlap"):
+      inp_int = torch.tensor([10, 20, 30, 40], dtype=torch.int64, device=device)
+      idx_base = torch.tensor(
+          [0, 1, 2, 3, 0, 1], dtype=torch.int64, device=device
+      )
+      out_empty_idx = idx_base[:0]
+      with self.assertRaisesRegex(  # ASSERT_RAISES_OK=Out invariance check.
+          RuntimeError, r"single memory location"
+      ):
+        torch.gather(inp_int, 0, idx_base[2:6], out=out_empty_idx)
+      self.assertEqual(out_empty_idx.shape, (0,))
+      utils.assert_close(
+          idx_base.cpu(), torch.tensor([0, 1, 2, 3, 0, 1], dtype=torch.int64)
+      )
+
+    with self.subTest(case="post_resize_nonzero_offset_self_overlap"):
+      base_offset = torch.arange(8, dtype=torch.float32, device=device)
+      out_offset = base_offset[2:3]
+      idx_1d = torch.tensor([0, 1, 2, 3], dtype=torch.int64, device=device)
+      with self.assertRaisesRegex(  # ASSERT_RAISES_OK=Out invariance check.
+          RuntimeError, r"single memory location"
+      ):
+        torch.gather(base_offset[4:8], 0, idx_1d, out=out_offset)
+      self.assertEqual(out_offset.shape, (1,))
+      self.assertEqual(out_offset.storage_offset(), 2)
+      utils.assert_close(
+          base_offset.cpu(), torch.arange(8, dtype=torch.float32)
+      )
+
+    with self.subTest(case="post_resize_nonzero_offset_index_overlap"):
+      inp_int = torch.tensor([10, 20, 30, 40], dtype=torch.int64, device=device)
+      idx_base_offset = torch.tensor(
+          [0, 1, 2, 3, 0, 1, 2, 3], dtype=torch.int64, device=device
+      )
+      out_offset_idx = idx_base_offset[2:3]
+      with self.assertRaisesRegex(  # ASSERT_RAISES_OK=Out invariance check.
+          RuntimeError, r"single memory location"
+      ):
+        torch.gather(inp_int, 0, idx_base_offset[4:8], out=out_offset_idx)
+      self.assertEqual(out_offset_idx.shape, (1,))
+      self.assertEqual(out_offset_idx.storage_offset(), 2)
+      utils.assert_close(
+          idx_base_offset.cpu(),
+          torch.tensor([0, 1, 2, 3, 0, 1, 2, 3], dtype=torch.int64),
+      )
+
+  def test_gather_out_resize_and_empty_index(self):
+    device = torch.device("tpu")
+    inp_cpu = torch.tensor([[10.0, 20.0, 30.0], [40.0, 50.0, 60.0]])
+    idx_cpu = torch.tensor([[2, 0], [1, 2]], dtype=torch.int64)
+    expected = torch.gather(inp_cpu, 1, idx_cpu)
+    inp_tpu = inp_cpu.to(device)
+    idx_tpu = idx_cpu.to(device)
+
+    for init_shape in ((4, 5), (0,), (1,)):
+      with self.subTest(init_shape=init_shape):
+        out_tpu = torch.zeros(init_shape, dtype=torch.float32, device=device)
+        ret = torch.gather(inp_tpu, 1, idx_tpu, out=out_tpu)
+        self.assertIs(ret, out_tpu)
+        self.assertEqual(out_tpu.shape, (2, 2))
+        utils.assert_close(out_tpu.cpu(), expected)
+
+    with self.subTest(case="empty_index_2d"):
+      out_empty_res = torch.ones((3, 3), dtype=torch.float32, device=device)
+      empty_idx = torch.empty((0, 2), dtype=torch.int64, device=device)
+      ret = torch.gather(inp_tpu, 0, empty_idx, out=out_empty_res)
+      self.assertIs(ret, out_empty_res)
+      self.assertEqual(out_empty_res.shape, (0, 2))
+
+    with self.subTest(case="empty_index_0d_input"):
+      scalar_inp = torch.tensor(5.0, device=device)
+      out_scalar_empty = torch.ones((2, 2), dtype=torch.float32, device=device)
+      ret = torch.gather(
+          scalar_inp,
+          0,
+          torch.empty((0,), dtype=torch.int64, device=device),
+          out=out_scalar_empty,
+      )
+      self.assertIs(ret, out_scalar_empty)
+      self.assertEqual(out_scalar_empty.shape, (0,))
+
+    with self.subTest(case="nonzero_offset_disjoint_slice"):
+      base_cpu = torch.arange(8, dtype=torch.float32)
+      idx_1d_cpu = torch.tensor([3, 2, 1, 0], dtype=torch.int64)
+      out_cpu = base_cpu[4:5]
+      torch.gather(base_cpu[:4], 0, idx_1d_cpu, out=out_cpu)
+
+      base_tpu = torch.arange(8, dtype=torch.float32, device=device)
+      out_tpu = base_tpu[4:5]
+      ret = torch.gather(base_tpu[:4], 0, idx_1d_cpu.to(device), out=out_tpu)
+      self.assertIs(ret, out_tpu)
+      self.assertEqual(out_tpu.shape, out_cpu.shape)
+      self.assertEqual(out_tpu.storage_offset(), out_cpu.storage_offset())
+      utils.assert_close(out_tpu.cpu(), out_cpu)
+      utils.assert_close(base_tpu.cpu(), base_cpu)
+
+    with self.subTest(case="nonzero_offset_full_index_overlap"):
+      inp_int_cpu = torch.tensor([10, 20, 30, 40], dtype=torch.int64)
+      idx_base_cpu = torch.tensor([0, 0, 3, 2, 1, 0], dtype=torch.int64)
+      out_idx_cpu = idx_base_cpu[2:2]
+      torch.gather(inp_int_cpu, 0, idx_base_cpu[2:6], out=out_idx_cpu)
+
+      idx_base_tpu = torch.tensor(
+          [0, 0, 3, 2, 1, 0], dtype=torch.int64, device=device
+      )
+      out_idx_tpu = idx_base_tpu[2:2]
+      ret = torch.gather(
+          inp_int_cpu.to(device), 0, idx_base_tpu[2:6], out=out_idx_tpu
+      )
+      self.assertIs(ret, out_idx_tpu)
+      self.assertEqual(out_idx_tpu.shape, out_idx_cpu.shape)
+      self.assertEqual(
+          out_idx_tpu.storage_offset(), out_idx_cpu.storage_offset()
+      )
+      utils.assert_close(out_idx_tpu.cpu(), out_idx_cpu)
+      utils.assert_close(idx_base_tpu.cpu(), idx_base_cpu)
+
+  def test_gather_out_slice_donation_and_full_index_overlap(self):
+    device = torch.device("tpu")
+    inp_cpu = torch.tensor([[10.0, 20.0, 30.0], [40.0, 50.0, 60.0]])
+    idx_cpu = torch.tensor([[2, 0], [1, 2]], dtype=torch.int64)
+    expected = torch.gather(inp_cpu, 1, idx_cpu)
+    inp_tpu = inp_cpu.to(device)
+    idx_tpu = idx_cpu.to(device)
+
+    with execution_mode.set_eager_mode(execution_mode.EagerMode.DEFER_NEVER):
+      base_tpu = torch.zeros((4, 2), dtype=torch.float32, device=device)
+      torch.gather(inp_tpu, 1, idx_tpu, out=base_tpu[1:3])
+      expected_base = torch.zeros((4, 2), dtype=torch.float32)
+      expected_base[1:3] = expected
+      utils.assert_close(base_tpu.cpu(), expected_base)
+
+      # Shallow clone before write-back must remain unmutated while base updates.
+      cloned_base = base_tpu.clone()
+      torch.gather(inp_tpu * 2.0, 1, idx_tpu, out=base_tpu[1:3])
+      utils.assert_close(cloned_base.cpu(), expected_base)
+      expected_updated = expected_base.clone()
+      expected_updated[1:3] = expected * 2.0
+      utils.assert_close(base_tpu.cpu(), expected_updated)
+
+      # Exact full overlap between out and index (allowed by
+      # assert_no_partial_overlap) donates index's buffer in-place.
+      for idx_dtype in (torch.int64, torch.int32):
+        with self.subTest(idx_dtype=idx_dtype):
+          inp_int_cpu = torch.tensor(
+              [[100, 200, 300], [400, 500, 600]], dtype=idx_dtype
+          )
+          idx_inplace_cpu = torch.tensor([[2, 0], [1, 2]], dtype=idx_dtype)
+          expected_int = torch.gather(
+              inp_int_cpu, 1, idx_inplace_cpu, out=idx_inplace_cpu
+          )
+          inp_int_tpu = inp_int_cpu.to(device)
+          idx_inplace_tpu = torch.tensor(
+              [[2, 0], [1, 2]], dtype=idx_dtype, device=device
+          )
+          idx_view = idx_inplace_tpu.view_as(idx_inplace_tpu)
+          ret_int = torch.gather(
+              inp_int_tpu, 1, idx_inplace_tpu, out=idx_inplace_tpu
+          )
+          self.assertIs(ret_int, idx_inplace_tpu)
+          utils.assert_close(idx_inplace_tpu.cpu(), expected_int)
+          utils.assert_close(idx_view.cpu(), expected_int)
+
   def test_gather_scatter_zero_stride_and_size1_broadcast(self):
     """Tests eager and compiled gather/scatter_add on expanded broadcast indices."""
     for dtype in (torch.float32, torch.bfloat16):

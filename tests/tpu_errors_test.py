@@ -1269,12 +1269,29 @@ Please use clone() or contiguous() to copy the tensor before writing""",
     inp = torch.ones(2, 3, 4, device=et.device())
     dim = 0
     index = torch.ones(2, 3, 4, device=et.device(), dtype=torch.int64)
+    empty_index = torch.empty(0, 3, 4, device=et.device(), dtype=torch.int64)
+    out = torch.empty(1, 1, 1, device=et.device())
 
     with et.assert_raises_message(
         NotImplementedError,
         tpu="""gather(): sparse_grad is not yet supported""",
     ):
       torch.gather(inp, dim, index, sparse_grad=True)
+
+    with et.assert_raises_message(
+        NotImplementedError,
+        tpu="""gather(): sparse_grad is not yet supported""",
+    ):
+      torch.gather(inp, dim, empty_index, sparse_grad=True)
+
+    for case_name, idx in (("non_empty", index), ("empty", empty_index)):
+      with self.subTest(index=case_name):
+        with et.assert_raises_message(
+            NotImplementedError,
+            tpu="""gather(): sparse_grad is not yet supported""",
+        ):
+          torch.gather(inp, dim, idx, sparse_grad=True, out=out)
+        self.assertEqual(out.shape, (1, 1, 1))
 
   @et.why_tpu_only("Can only test device mismatch on TPU.")
   def test_copy_from_other_device_inputs(self):
