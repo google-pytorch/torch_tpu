@@ -6857,6 +6857,27 @@ def _dummy_grad(device: torch.device) -> torch.Tensor:
   return torch.tensor([], dtype=torch.float32, device=device)
 
 
+# On PyTorch >= 2.14, compiling these ops fails in FakeTensor/Dynamo
+# (`no_dispatch()` assertion in meta_utils.py after a graph break in
+# `_GeneratorContextManager`), whereas on PyTorch 2.11 they pass all compiled
+# subtests.
+_COMPILED_DENY_LIST_PT_2_14_PLUS: tuple[str, ...] = (
+    # go/keep-sorted start
+    "bernoulli",
+    "bernoulli.out",
+    "empty_strided",
+    "empty_strided.out",
+    "exponential",  # exponential_complex64_sample0
+    "multinomial",
+    "normal",
+    "normal.out",
+    "randint",
+    "randint.out",
+    "randn",
+    "uniform",
+    # go/keep-sorted end
+)
+
 _COMPILED_DENY_LIST: frozenset[str] = frozenset(
     [
         ####
@@ -6876,20 +6897,13 @@ _COMPILED_DENY_LIST: frozenset[str] = frozenset(
         # TODO: dynamo assert _PyEval_EvalFrameDefault is EMPTY
         #  Unclear if these are dynamo bugs or due to the special dynamo flags
         #  we set in our backend.
-        "bernoulli",
-        "bernoulli.out",
-        "exponential",  # exponential_complex64_sample0
-        "empty_strided",
-        "empty_strided.out",
-        "multinomial",
         "nn.functional.scaled_dot_product_attention",
-        "normal",
-        "normal.out",
-        "randint",
-        "randint.out",
-        "randn",
-        "uniform",
     ]
+    + (
+        list(_COMPILED_DENY_LIST_PT_2_14_PLUS)
+        if utils.get_torch_version() >= (2, 14, 0)
+        else []
+    )
     + (
         # Before PyTorch 2.15, Dynamo does not treat a torch.return_types
         # `out=` (e.g. cummax/max/min/topk's (values, indices)) as a tuple, so
