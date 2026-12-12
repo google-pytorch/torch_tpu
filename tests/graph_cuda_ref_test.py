@@ -1059,10 +1059,15 @@ class GraphCudaRefTest(
       pre = x + 1.0
       mid = compiled_affine(pre, bias)
       out = mid + 10.0
-      with self.assertRaisesRegex(  # ASSERT_RAISES_OK=raised by PyTorch
-          RuntimeError, "cannot JIT compile during"
-      ):
-        _ = compiled_unwarmed(x)
+      # TODO: b/595239307 - Remove version guard once minimum OSS PyTorch is
+      # >= 2.16.0.
+      if self.device.type != "tpu" or _torch_major_minor() >= (2, 16):
+        # PyTorch 2.16 generalized Dynamo's graph-capture JIT guard from CUDA
+        # to all accelerators.
+        with self.assertRaisesRegex(  # ASSERT_RAISES_OK=raised by PyTorch
+            RuntimeError, "cannot JIT compile during"
+        ):
+          _ = compiled_unwarmed(x)
 
     graph.replay()
     self._assert_values(out, [14.5, 17.5, 20.5, 23.5])
