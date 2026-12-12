@@ -101,7 +101,7 @@ class _DefaultGeneratorsProperty:
       return ()
     _device_ops_backend._get_current_device_id()  # pylint: disable=protected-access
     # Generators exist only for addressable devices.
-    device_count = _device_ops_backend._get_addressable_device_count()  # pylint: disable=protected-access
+    device_count = _device_ops_backend.get_addressable_device_count()
     if (
         execution_mode.eager_mode
         == execution_mode.EagerMode._INTERNAL_COMPILE_FX_GRAPH

@@ -20,6 +20,7 @@
 #include <optional>
 
 #include "csrc/common/dimension_types.h"
+#include "csrc/common/shape.h"
 #include "csrc/common/status_test_utils.h"
 #include "gtest/gtest.h"
 #include "stablehlo/integrations/cpp/builder/AttrTypeBuilderUtil.h"
@@ -58,6 +59,30 @@ TEST(DeviceBufferRefTest, WeakTest) {
   EXPECT_TRUE(weak.expired());
   std::optional<DeviceBufferRef> recovered = weak.lock();
   EXPECT_FALSE(recovered.has_value());
+}
+
+TEST(DeviceBufferRefTest, CreatePendingExecutionBoundedDynamicProducer) {
+  const Shape shape(Dimensions{4}, mlir::ElementType::F32);
+  TT_ASSERT_OK_AND_ASSIGN(
+      const DeviceBufferRef static_pending,
+      DeviceBufferList::CreatePendingExecution(shape, 0, 0));
+  EXPECT_EQ(static_pending.known_device_shape(), nullptr);
+  EXPECT_FALSE(
+      static_pending.device_buffer_list()->has_bounded_dynamic_producer());
+  EXPECT_FALSE(static_pending.may_have_dynamic_on_device_shape());
+  EXPECT_FALSE(static_pending.on_device_shape_is_dynamic());
+  EXPECT_FALSE(HasDynamicShapeWithoutMaterializing(static_pending));
+
+  TT_ASSERT_OK_AND_ASSIGN(
+      const DeviceBufferRef dynamic_pending,
+      DeviceBufferList::CreatePendingExecution(
+          shape, 0, 0, PendingExecutionShapeKind::kBoundedDynamic));
+  EXPECT_EQ(dynamic_pending.known_device_shape(), nullptr);
+  EXPECT_TRUE(
+      dynamic_pending.device_buffer_list()->has_bounded_dynamic_producer());
+  EXPECT_TRUE(dynamic_pending.may_have_dynamic_on_device_shape());
+  EXPECT_FALSE(dynamic_pending.on_device_shape_is_dynamic());
+  EXPECT_TRUE(HasDynamicShapeWithoutMaterializing(dynamic_pending));
 }
 
 }  // namespace

@@ -1148,5 +1148,117 @@ TEST_F(PinnedHostPropagationTest, ComputeOpIsolation) {
   EXPECT_FALSE(new_multi_input_compute_op.is_pinned_host());
 }
 
+TEST_F(MaterializeTest, EnqueueExecutableLatchesBoundedDynamicProducerFlag) {
+  const auto on_device_shape_calls = std::make_shared<std::atomic<int>>(0);
+  const auto [device_index, stream_id] = GetCurrentDeviceStreamId();
+
+  // Materialize a scalar size buffer for SetDimensionSize.
+  const ScopedPythonContextCapturer capturer(OpName::kAdd);
+  TT_ASSERT_OK_AND_ASSIGN(
+      const std::vector<DeviceBufferRef> size_ops,
+      DeviceBufferList::CreateDeferred(
+          OpName::kAdd,
+          [](mlir::MlirBuilder& builder,
+             absl::Span<mlir::MlirOp>) -> absl::StatusOr<DynamicMlirOpResults> {
+            const auto scalar_i32 = mlir::makeTensorType(
+                builder.getContext(), {}, mlir::ElementType::I32);
+            return DynamicMlirOpResults{mlir::stablehlo::Constant(
+                builder, mlir::DenseElementsAttr::get(scalar_i32, int32_t{4}))};
+          },
+          /*inputs=*/{}, OpParamCacheKeys::Empty(),
+          {Shape(Dimensions{}, mlir::ElementType::I32)}));
+  TT_ASSERT_OK_AND_ASSIGN(
+      const std::unique_ptr<Traversal> size_traversal,
+      Traversal::Create(std::vector<DeviceBufferRef>{size_ops[0]}));
+  TT_ASSERT_OK_AND_ASSIGN(
+      const SharedLoadedExecutableWithMetadata size_executable,
+      CompileCounting(*size_traversal, on_device_shape_calls));
+  TT_ASSERT_OK_AND_ASSIGN(DeviceBufferRef size_buf,
+                          DeviceBufferList::CreatePendingExecution(
+                              Shape(Dimensions{}, mlir::ElementType::I32),
+                              device_index, stream_id));
+  TT_ASSERT_OK_AND_ASSIGN(
+      ExecutionTask size_task,
+      ExecutionTask::FromExecutable(size_executable, /*arguments=*/{},
+                                    {size_buf}, "test_size"));
+  ASSERT_EQ(size_task.Run(), absl::OkStatus());
+
+  // Build a 2-output executable: static output 0, bounded-dynamic output 1.
+  TT_ASSERT_OK_AND_ASSIGN(
+      const DeviceBufferRef size_placeholder,
+      DeviceBufferList::CreatePlaceholder({}, mlir::ElementType::I32));
+  TT_ASSERT_OK_AND_ASSIGN(
+      const std::vector<DeviceBufferRef> static_ops,
+      DeviceBufferList::CreateDeferred(
+          OpName::kAdd,
+          [](mlir::MlirBuilder& builder,
+             absl::Span<mlir::MlirOp>) -> absl::StatusOr<DynamicMlirOpResults> {
+            const auto iota_type = mlir::makeTensorType(
+                builder.getContext(), {8, 8}, mlir::ElementType::F32);
+            return DynamicMlirOpResults{mlir::stablehlo::Iota(
+                builder, iota_type, /*iota_dimension=*/0)};
+          },
+          /*inputs=*/{}, OpParamCacheKeys::Empty(), {out_shape0_}));
+  TT_ASSERT_OK_AND_ASSIGN(
+      const std::vector<DeviceBufferRef> bounded_dyn_ops,
+      DeviceBufferList::CreateDeferred(
+          OpName::kSetDimensionLogicalSize,
+          [](mlir::MlirBuilder& builder, absl::Span<mlir::MlirOp> operands)
+              -> absl::StatusOr<DynamicMlirOpResults> {
+            const auto iota_type = mlir::makeTensorType(
+                builder.getContext(), {8, 8}, mlir::ElementType::F32);
+            mlir::MlirOp iota = mlir::stablehlo::Iota(builder, iota_type,
+                                                      /*iota_dimension=*/0);
+            return DynamicMlirOpResults{mlir::stablehlo::SetDimensionSize(
+                iota, operands[0], /*dimension=*/0)};
+          },
+          {size_placeholder}, OpParamCacheKeys::Empty(), {out_shape0_}));
+  TT_ASSERT_OK_AND_ASSIGN(const std::unique_ptr<Traversal> mixed_traversal,
+                          Traversal::Create(std::vector<DeviceBufferRef>{
+                              static_ops[0], bounded_dyn_ops[0]}));
+  TT_ASSERT_OK_AND_ASSIGN(
+      const SharedLoadedExecutableWithMetadata mixed_executable,
+      CompileCounting(*mixed_traversal, on_device_shape_calls));
+  ASSERT_EQ(mixed_executable->output_shapes().size(), 2);
+  EXPECT_FALSE(mixed_executable->output_shapes()[0].is_dynamic());
+  EXPECT_TRUE(mixed_executable->output_shapes()[1].is_dynamic());
+
+  // Overload 1 (inferred output shapes).
+  TT_ASSERT_OK_AND_ASSIGN(const std::vector<DeviceBufferRef> inferred_outputs,
+                          EnqueueExecutable(mixed_executable, {size_buf},
+                                            "test_enqueue_dyn_inferred"));
+  ASSERT_EQ(inferred_outputs.size(), 2);
+  EXPECT_FALSE(
+      inferred_outputs[0].device_buffer_list()->has_bounded_dynamic_producer());
+  EXPECT_FALSE(inferred_outputs[0].on_device_shape_is_dynamic());
+  EXPECT_FALSE(HasDynamicShapeWithoutMaterializing(inferred_outputs[0]));
+  EXPECT_TRUE(
+      inferred_outputs[1].device_buffer_list()->has_bounded_dynamic_producer());
+  EXPECT_TRUE(inferred_outputs[1].may_have_dynamic_on_device_shape());
+  EXPECT_FALSE(inferred_outputs[1].on_device_shape_is_dynamic());
+  EXPECT_TRUE(HasDynamicShapeWithoutMaterializing(inferred_outputs[1]));
+
+  // Overload 2 (explicit static output shapes, matching compiled Export path).
+  TT_ASSERT_OK_AND_ASSIGN(const std::vector<DeviceBufferRef> explicit_outputs,
+                          EnqueueExecutable(mixed_executable, {size_buf},
+                                            {out_shape0_, out_shape0_},
+                                            "test_enqueue_dyn_explicit"));
+  ASSERT_EQ(explicit_outputs.size(), 2);
+  EXPECT_FALSE(
+      explicit_outputs[0].device_buffer_list()->has_bounded_dynamic_producer());
+  EXPECT_FALSE(explicit_outputs[0].on_device_shape_is_dynamic());
+  EXPECT_FALSE(HasDynamicShapeWithoutMaterializing(explicit_outputs[0]));
+  EXPECT_TRUE(
+      explicit_outputs[1].device_buffer_list()->has_bounded_dynamic_producer());
+  EXPECT_TRUE(explicit_outputs[1].may_have_dynamic_on_device_shape());
+  EXPECT_FALSE(explicit_outputs[1].on_device_shape_is_dynamic());
+  EXPECT_TRUE(HasDynamicShapeWithoutMaterializing(explicit_outputs[1]));
+
+  ASSERT_EQ(inferred_outputs[0].Synchronize(), absl::OkStatus());
+  ASSERT_EQ(inferred_outputs[1].Synchronize(), absl::OkStatus());
+  ASSERT_EQ(explicit_outputs[0].Synchronize(), absl::OkStatus());
+  ASSERT_EQ(explicit_outputs[1].Synchronize(), absl::OkStatus());
+}
+
 }  // namespace
 }  // namespace torch_tpu

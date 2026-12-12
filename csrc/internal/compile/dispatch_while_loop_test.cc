@@ -25,6 +25,7 @@
 #include "ATen/core/TensorBody.h"
 #include "ATen/ops/zeros.h"
 #include "absl/log/absl_check.h"
+#include "absl/status/status.h"
 #include "absl/status/status_matchers.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
@@ -87,6 +88,7 @@ using ::absl_testing::StatusIs;
 using ::testing::ElementsAre;
 using ::testing::ElementsAreArray;
 using ::testing::HasSubstr;
+using ::testing::IsEmpty;
 using ::testing::Not;
 using ::testing::ThrowsMessage;
 
@@ -223,7 +225,7 @@ TEST_F(DispatchWhileLoopTest, BasicScalarAndTensorCarry) {
 
   TT_ASSERT_OK_AND_ASSIGN(const DeviceBufferRef b0, GetBuffer(results[0]));
   TT_ASSERT_OK_AND_ASSIGN(const DeviceBufferRef b1, GetBuffer(results[1]));
-  EXPECT_TRUE(b0.shape().dimensions().empty());
+  EXPECT_THAT(b0.shape().dimensions(), IsEmpty());
   EXPECT_EQ(b0.shape().dtype(), mlir::ElementType::I32);
   EXPECT_THAT(b1.shape().dimensions(), ElementsAre(2, 3));
   EXPECT_EQ(b1.shape().dtype(), mlir::ElementType::F32);
@@ -1005,16 +1007,12 @@ TEST_F(DispatchWhileLoopTest, RejectsInvalidModuleStructure) {
 
   // Module structure is validated before extracting input buffers (so a null
   // module fails before GetBuffers rejects a non-TPU tensor).
+  // Null modules are rejected before checking input device placement.
   const at::Tensor cpu_t = at::zeros({2, 3});
   EXPECT_THAT(
       [&] { CallWhileLoopWithErrorHandling({cpu_t}, {}, nullptr, body); },
       ThrowsMessage<c10::Error>(HasSubstr("cond_module must not be null")));
 
-  // Null modules (both null shared_ptr and non-null ContextedModule holding an
-  // empty OwningOpRef<ModuleOp>).
-  EXPECT_THAT(
-      [&] { CallWhileLoopWithErrorHandling({i, x}, {}, nullptr, body); },
-      ThrowsMessage<c10::Error>(HasSubstr("cond_module must not be null")));
   EXPECT_THAT(
       [&] { CallWhileLoopWithErrorHandling({i, x}, {}, cond, nullptr); },
       ThrowsMessage<c10::Error>(HasSubstr("body_module must not be null")));

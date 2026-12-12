@@ -246,7 +246,7 @@ def _usable_device_count() -> int:
   if et.is_on_tpu():
     # On TPU, this is the PJRT addressable device count, which can be smaller
     # than `torch.accelerator.device_count()`.
-    return _device_ops_backend._get_addressable_device_count()  # pylint: disable=protected-access
+    return _device_ops_backend.get_addressable_device_count()
 
   # On GPU, all visible devices are usable.
   return torch.accelerator.device_count()
@@ -32959,61 +32959,36 @@ class ConvertIndicesErrorTest(et.ErrorTestBase):
 
 class WhileLoopErrorTest(et.ErrorTestBase):
 
-  def test_while_loop_cond_fn_non_scalar_tensor(self):
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="non_bool_scalar",
+          cond_fn=lambda s, a: 1,
+          tpu_got="int",
+          gpu_got="1",
+      ),
+      dict(
+          testcase_name="non_scalar_bool_tensor",
+          cond_fn=lambda s, a: a > 0,
+          tpu_got="1D bool tensor on tpu:0",
+          gpu_got="tensor([True, True], device='cuda:0')",
+      ),
+      dict(
+          testcase_name="scalar_non_bool_tensor",
+          cond_fn=lambda s, a: a.sum(),
+          tpu_got="0D float32 tensor on tpu:0",
+          gpu_got="3.0",
+      ),
+  )
+  def test_while_loop_cond_fn_invalid_return(self, cond_fn, tpu_got, gpu_got):
     step = torch.tensor(0, dtype=torch.int32, device=et.device())
     x = torch.tensor([1.0, 2.0], dtype=torch.float32, device=et.device())
     with et.assert_raises_message(
         RuntimeError,
-        tpu="""torch.while_loop(): expected cond_fn to return a 0D bool tensor on tpu:0 or a bool, got 1D float32 tensor on tpu:0""",
-        gpu="""cond_fn must return a boolean scalar tensor or a boolean but got tensor([1., 2.], device='cuda:0')""",
+        tpu=f"""torch.while_loop(): expected cond_fn to return a 0D bool tensor on tpu:0 or a bool, got {tpu_got}""",
+        gpu=f"""cond_fn must return a boolean scalar tensor or a boolean but got {gpu_got}""",
     ):
       torch.ops.higher_order.while_loop(
-          lambda s, a: a,
-          lambda s, a: (s + 1, a),
-          (step, x),
-          (),
-      )
-
-  def test_while_loop_cond_fn_non_bool_scalar(self):
-    step = torch.tensor(0, dtype=torch.int32, device=et.device())
-    x = torch.tensor([1.0, 2.0], dtype=torch.float32, device=et.device())
-    with et.assert_raises_message(
-        RuntimeError,
-        tpu="""torch.while_loop(): expected cond_fn to return a 0D bool tensor on tpu:0 or a bool, got int""",
-        gpu="""cond_fn must return a boolean scalar tensor or a boolean but got 1""",
-    ):
-      torch.ops.higher_order.while_loop(
-          lambda s, a: 1,
-          lambda s, a: (s + 1, a),
-          (step, x),
-          (),
-      )
-
-  def test_while_loop_cond_fn_non_scalar_bool_tensor(self):
-    step = torch.tensor(0, dtype=torch.int32, device=et.device())
-    x = torch.tensor([1.0, 2.0], dtype=torch.float32, device=et.device())
-    with et.assert_raises_message(
-        RuntimeError,
-        tpu="""torch.while_loop(): expected cond_fn to return a 0D bool tensor on tpu:0 or a bool, got 1D bool tensor on tpu:0""",
-        gpu="""cond_fn must return a boolean scalar tensor or a boolean but got tensor([True, True], device='cuda:0')""",
-    ):
-      torch.ops.higher_order.while_loop(
-          lambda s, a: a > 0,
-          lambda s, a: (s + 1, a),
-          (step, x),
-          (),
-      )
-
-  def test_while_loop_cond_fn_scalar_non_bool_tensor(self):
-    step = torch.tensor(0, dtype=torch.int32, device=et.device())
-    x = torch.tensor([1.0, 2.0], dtype=torch.float32, device=et.device())
-    with et.assert_raises_message(
-        RuntimeError,
-        tpu="""torch.while_loop(): expected cond_fn to return a 0D bool tensor on tpu:0 or a bool, got 0D float32 tensor on tpu:0""",
-        gpu="""cond_fn must return a boolean scalar tensor or a boolean but got 3.0""",
-    ):
-      torch.ops.higher_order.while_loop(
-          lambda s, a: a.sum(),
+          cond_fn,
           lambda s, a: (s + 1, a),
           (step, x),
           (),

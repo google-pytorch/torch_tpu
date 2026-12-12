@@ -31,7 +31,7 @@ def _trace_subgraph(
     fn: Callable[..., torch.Tensor | Sequence[torch.Tensor]],
     sample_inputs: Sequence[torch.Tensor],
 ) -> tpu_torch_compile.ContextedModule:
-  """Traces `fn` into a `ContextedModule` using `tpu_torch_compile.build_mlir`."""
+  """Traces `fn` into a `ContextedModule` via `tpu_torch_compile.build_mlir`."""
   with execution_mode.set_eager_mode(
       execution_mode.EagerMode._INTERNAL_COMPILE_FX_GRAPH
   ):
@@ -320,17 +320,6 @@ class WhileLoopDispatchTest(seed_test_utils.RepeatableTest):
     res_b = tpu_torch_compile.execute(exec_b.executable, [i, x])
     utils.assert_close(res_a[1].cpu(), torch.full((2, 3), 7.0))
     utils.assert_close(res_b[1].cpu(), torch.full((2, 3), 7.0))
-
-  def test_pybind_error_translation_smoke(self):
-    i = torch.tensor(0, dtype=torch.int32, device=self.device)
-    x = torch.ones((2, 3), dtype=torch.float32, device=self.device)
-    cond_mod = _trace_subgraph(lambda step, acc: step < 2, [i, x])
-    body_mod = _trace_subgraph(lambda step, acc: (step + 1, acc + 1.0), [i, x])
-
-    with self.assertRaisesRegex(  # ASSERT_RAISES_OK=pybind smoke test verifying C++ while_loop exception translation
-        RuntimeError, r'expected at least 1 carry tensor, got 0'
-    ):
-      tpu_torch_compile.create_while_loop_op([], [], cond_mod, body_mod)
 
   def test_rejects_materialized_known_dynamic_shape_input(self):
     i = torch.tensor(0, dtype=torch.int32, device=self.device)

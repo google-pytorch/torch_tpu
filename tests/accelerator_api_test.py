@@ -46,7 +46,7 @@ def setUpModule():
 
 def _usable_device_count() -> int:
   """Returns the number of devices this process uses (PJRT addressable)."""
-  return _device_ops_backend._get_addressable_device_count()  # pylint: disable=protected-access
+  return _device_ops_backend.get_addressable_device_count()
 
 
 class AcceleratorDeviceTest(seed_test_utils.RepeatableTest):
