@@ -30,9 +30,13 @@
 #include "absl/base/nullability.h"
 #include "absl/base/thread_annotations.h"
 #include "absl/container/flat_hash_map.h"
+#include "absl/status/status.h"
+#include "absl/status/statusor.h"
 #include "absl/synchronization/mutex.h"
 #include "absl/types/span.h"
+#include "csrc/common/dimension_types.h"
 #include "csrc/common/macro_utils.h"
+#include "stablehlo/integrations/cpp/builder/AttrTypeBuilderUtil.h"
 #if TT_TORCH_VERSION_GE(2, 12)
 #include "ATen/core/GraphImplInterface.h"
 #endif
@@ -40,15 +44,19 @@
 #include "c10/core/Allocator.h"
 #include "c10/core/Device.h"
 #include "c10/core/Storage.h"
+#include "c10/core/Stream.h"
 #include "csrc/common/cache_key.h"
 #include "csrc/common/compilation.h"
+#include "csrc/common/compilation_spec.h"
 #include "csrc/common/shape.h"
 #include "csrc/eager/current_stream.h"
 #include "csrc/eager/device_buffer.h"
-#include "csrc/eager/events_queue.h"
 #include "csrc/eager/graph_capture_storage.h"
 #include "csrc/eager/traversal.h"
+#include "csrc/pjrt/pjrt_execution_graph.h"
+#include "xla/future.h"
 #include "xla/layout.h"
+#include "xla/pjrt/pjrt_client.h"
 
 namespace torch_tpu {
 
@@ -57,19 +65,23 @@ namespace torch_tpu {
 // Implements `torch.accelerator.Graph` on TPU.
 //
 // Capture and compilation:
-// - Records deferred ops and precompiled `torch.compile` executables issued
-//   during graph capture on a non-default capture stream in any eager mode and
+// - Records deferred ops, precompiled `torch.compile` executables, and
+//   multi-stream fork-join DAGs issued during graph capture on a non-default
+//   root capture stream (plus secondary streams enrolled via `Event.record()`
+//   / `Stream.wait_event()` / `Stream.wait_stream()`) in any eager mode and
 //   compiles eager segments as full graphs (`GraphSplitMode::kFullGraph`,
-//   splitting only at hard `OpSplitMode` or precompiled executable boundaries).
-//   The capture stream reports `is_capturing() == True` until capture ends.
+//   splitting only at hard `OpSplitMode`, precompiled executable, or
+//   cross-stream synchronization boundaries). Enrolled streams report
+//   `is_capturing() == True` until capture ends.
 // - Capture is process-wide: at most one graph capture may be active per
 //   process, and no other thread may concurrently execute TPU ops while
 //   capture is active (PyTorch's autograd device worker thread runs backward
 //   ops serially on the capture stream while the capturing thread waits).
 //   Non-global capture modes (`ThreadLocal`, `Relaxed`) warn and behave like
-//   global mode. Issuing ops on another stream fails without invalidating
-//   capture; capture must begin and end on the same thread, device, and
-//   stream.
+//   global mode. Issuing ops on an uncaptured stream fails without invalidating
+//   capture; all forked streams must causally join back into the root capture
+//   stream before `capture_end()`, and capture must begin and end on the same
+//   thread, device, and root stream.
 // - Operations incompatible with capture (e.g. materialization, stream/device
 //   synchronization, or replaying another graph) invalidate the capture so
 //   `capture_end()` fails; `reset()` is required before capturing again.
@@ -128,6 +140,10 @@ class TpuGraphImpl final : public at::GraphImplInterface {
   void enable_debug_mode() override;
   void debug_dump(const std::string& path) override;
 
+  // Returns whether a resident PJRT execution graph is currently built and
+  // ready for replay. Exposed for C++ tests verifying the fast path.
+  [[nodiscard]] bool HasBuiltExecutionGraphForTesting() const;
+
  private:
   struct GraphCaptureSession {
     // The root stream that the capture records operations from.
@@ -174,11 +190,22 @@ class TpuGraphImpl final : public at::GraphImplInterface {
 
   using Input = std::variant<StorageInput, HostInput>;
 
+  struct HostCopyTimelineItem {
+    size_t input_idx = 0;
+  };
+
+  struct StageTimelineItem {
+    size_t stage_idx = 0;
+  };
+
+  using TimelineItem = std::variant<HostCopyTimelineItem, StageTimelineItem>;
+
   // A tensor storage that every replay overwrites with the buffer from
   // `source`.
   struct StorageWrite {
     ArgSource source;
     c10::Storage target;
+    Shape shape{Dimensions{}, mlir::ElementType::F32};
     // The size of the buffer from `source`.
     size_t size_bytes = 0;
   };
@@ -200,10 +227,62 @@ class TpuGraphImpl final : public at::GraphImplInterface {
     std::string task_name;
   };
 
+  struct CaptureFinalizeContext;
+
+  struct CapturePlan;
+
+  enum class ExecutionGraphState {
+    kNotBuilt,
+    kReady,
+    kUnsupported,
+  };
+
+  enum class GraphBuildResult {
+    kBuilt,
+    kFallbackOnce,
+    kUnsupported,
+  };
+
+  enum class GraphReplayResult {
+    kReplayed,
+    kNeedsRebuild,
+    kFallbackOnce,
+  };
+
+  enum class TargetBufferMatch {
+    kCurrent,
+    kReplaced,
+  };
+
+  struct InternalOutputRefCounts {
+    int64_t list_refs = 0;
+    int64_t live_ptrs = 0;
+  };
+
+  struct GraphSlotRef {
+    uint32_t node_id = 0;
+    GraphBufferSlotKind slot_kind = GraphBufferSlotKind::kInput;
+    size_t slot_index = 0;
+  };
+
+  struct RetiredBufferEntry {
+    xla::Future<void> release_future;
+    std::vector<PinnedDeviceBufferRef> buffers;
+  };
+
+  struct GraphBufferBinding;
+  struct PendingSlotBinding;
+  struct StageBuildArgs;
+  struct TailWriteSource;
+  struct ExecutionGraphBuildState;
+  struct ExecutionGraphReplayState;
   // Maps the buffers used during capture to their sources at replay time.
   using SourceMap = absl::flat_hash_map<DeviceBufferRef, ArgSource>;
 
   static void AbortGraphCapture(const GraphCaptureSession& session);
+  // Destroys `exec_graph_` and awaits any pending replay or buffer retirements
+  // before releasing bound external, host, or scratch state.
+  void ResetExecutionGraphStateLocked() ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);
   void ClearCapturedGraphDataLocked() ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);
   void ClearCapturedGraphLocked() ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);
   void CaptureBeginImpl(at::MempoolId_t pool,
@@ -233,36 +312,160 @@ class TpuGraphImpl final : public at::GraphImplInterface {
       absl::Span<const DeviceBufferRef> outputs, std::string_view task_name,
       const CapturedGraphStorages& captured, SourceMap& sources)
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);
-  // Builds `stages_` from the work drained from the capture stream, compiling
-  // eager segments for `core_pinning_mode`, and adds the inputs that the stages
-  // read to `inputs_`.
-  void BuildCapturedStagesLocked(std::vector<StreamWork> drained_streams,
-                                 CorePinningMode core_pinning_mode,
-                                 const CapturedGraphStorages& captured,
-                                 SourceMap& sources)
+  void AppendEagerSegmentLocked(size_t seg_idx, CaptureFinalizeContext& ctx)
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);
+  void AppendCapturedSegmentLocked(size_t seg_idx, CaptureFinalizeContext& ctx)
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);
   void FinishCaptureEndLocked() ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);
-  // Reads storage inputs and validates host inputs and write targets before
-  // scheduling any host-to-device transfers, then returns the replay input
-  // buffers.
-  std::vector<DeviceBufferRef> ReadInputsAndValidateTargetsLocked() const
+  // Validates all input and output storages before any host-to-device transfer
+  // or stream flush, returning staged `DeviceBufferRef`s for `StorageInput`s
+  // and `std::nullopt` for `HostInput`s.
+  std::vector<std::optional<DeviceBufferRef>>
+  ValidateAndStageStorageInputsLocked() const ABSL_SHARED_LOCKS_REQUIRED(mu_);
+  // Returns whether the instantiated stages and inputs satisfy static
+  // `PjRtExecutionGraph` requirements.
+  [[nodiscard]] static bool IsInputSupportedInExecutionGraph(
+      const Input& input);
+  [[nodiscard]] static bool IsStageSupportedInExecutionGraph(
+      const Stage& stage);
+  [[nodiscard]] bool CanLowerToExecutionGraphLocked() const
+      ABSL_SHARED_LOCKS_REQUIRED(mu_);
+  absl::StatusOr<GraphBuildResult> StageGraphInputBuffersLocked(
+      absl::Span<const std::optional<DeviceBufferRef>> staged_inputs,
+      ExecutionGraphBuildState& state) const ABSL_SHARED_LOCKS_REQUIRED(mu_);
+  void AnalyzeGraphStorageSlotsLocked(ExecutionGraphBuildState& state) const
+      ABSL_SHARED_LOCKS_REQUIRED(mu_);
+  [[nodiscard]] bool IsInputReferencedByWriteLocked(size_t inp_idx) const
+      ABSL_SHARED_LOCKS_REQUIRED(mu_);
+  absl::StatusOr<bool> BindGraphHostInputLocked(
+      size_t inp_idx, const HostInput& host_input,
+      ExecutionGraphBuildState& state) const ABSL_SHARED_LOCKS_REQUIRED(mu_);
+  absl::StatusOr<bool> BindGraphStorageInputLocked(
+      size_t inp_idx, const StorageInput& storage_input,
+      const DeviceBufferRef& staged_ref, ExecutionGraphBuildState& state) const
+      ABSL_SHARED_LOCKS_REQUIRED(mu_);
+  absl::StatusOr<bool> BindAllGraphInputsLocked(
+      absl::Span<const std::optional<DeviceBufferRef>> staged_inputs,
+      ExecutionGraphBuildState& state) const ABSL_SHARED_LOCKS_REQUIRED(mu_);
+  [[nodiscard]] bool CanWriteDirectlyFromStageLocked(
+      size_t write_idx, const ExecutionGraphBuildState& state) const
+      ABSL_SHARED_LOCKS_REQUIRED(mu_);
+  absl::Status AllocateDirectStageOutputsLocked(
+      ExecutionGraphBuildState& state) const ABSL_SHARED_LOCKS_REQUIRED(mu_);
+  absl::StatusOr<bool> AppendSingleStageArgLocked(
+      size_t stage_idx, size_t arg_idx, const ArgSource& source,
+      absl::Span<const std::optional<DeviceBufferRef>> staged_inputs,
+      StageBuildArgs& stage_args, ExecutionGraphBuildState& state) const
+      ABSL_SHARED_LOCKS_REQUIRED(mu_);
+  absl::Status AllocateStageOutputBindingsLocked(
+      size_t stage_idx, absl::Span<const xla::Shape> out_device_shapes,
+      std::vector<xla::PjRtBuffer*>& stage_outputs,
+      std::vector<GraphBufferOwnership>& stage_output_ownerships,
+      ExecutionGraphBuildState& state) const ABSL_SHARED_LOCKS_REQUIRED(mu_);
+  static void RecordStageSlotBindings(uint32_t exec_node_id, size_t stage_idx,
+                                      size_t num_outputs,
+                                      const StageBuildArgs& stage_args,
+                                      ExecutionGraphBuildState& state);
+  absl::StatusOr<bool> AddSingleStageToGraphLocked(
+      size_t stage_idx,
+      absl::Span<const std::optional<DeviceBufferRef>> staged_inputs,
+      ExecutionGraphBuildState& state) const ABSL_SHARED_LOCKS_REQUIRED(mu_);
+  absl::StatusOr<std::optional<TailWriteSource>> ResolveTailWriteSourceLocked(
+      size_t write_idx,
+      absl::Span<const std::optional<DeviceBufferRef>> staged_inputs,
+      ExecutionGraphBuildState& state) const ABSL_SHARED_LOCKS_REQUIRED(mu_);
+  absl::StatusOr<bool> BindSingleTailWriteLocked(
+      size_t write_idx,
+      absl::Span<const std::optional<DeviceBufferRef>> staged_inputs,
+      ExecutionGraphBuildState& state) const ABSL_SHARED_LOCKS_REQUIRED(mu_);
+  void CommitBuiltExecutionGraphLocked(BuiltExecutionGraph built,
+                                       ExecutionGraphBuildState state)
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);
+  // Builds `exec_graph_` using materialized `staged_inputs`. Returns non-OK
+  // status on runtime input validation or allocation errors, `kFallbackOnce`
+  // for transient input states (such as pinned-host buffers), or `kUnsupported`
+  // when a graph builder precondition triggers permanent fallback.
+  absl::StatusOr<GraphBuildResult> TryBuildExecutionGraphLocked(
+      absl::Span<const std::optional<DeviceBufferRef>> staged_inputs)
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);
+  void AppendInputBufferPatchesLocked(size_t inp_idx,
+                                      xla::PjRtBuffer* absl_nonnull new_ptr,
+                                      const DeviceBufferRef& old_ref,
+                                      ExecutionGraphReplayState& state) const
+      ABSL_SHARED_LOCKS_REQUIRED(mu_);
+  absl::StatusOr<bool> PatchChangedStorageInputLocked(
+      size_t inp_idx, const DeviceBufferRef& new_ref,
+      ExecutionGraphReplayState& state) const ABSL_SHARED_LOCKS_REQUIRED(mu_);
+  absl::StatusOr<bool> CollectInputReplayPatchesLocked(
+      absl::Span<const std::optional<DeviceBufferRef>> staged_inputs,
+      ExecutionGraphReplayState& state) const ABSL_SHARED_LOCKS_REQUIRED(mu_);
+  absl::Status ResolveReplayStageArgForLayoutLocked(
+      const ArgSource& source, const LoadedExecutableWithMetadata& executable,
+      absl::Span<const std::optional<DeviceBufferRef>> staged_inputs,
+      std::vector<xla::PjRtBuffer*>& stage_inputs,
+      std::vector<const xla::Shape*>& known_shapes) const
+      ABSL_SHARED_LOCKS_REQUIRED(mu_);
+  absl::Status ValidateSingleStageLayoutForReplayLocked(
+      size_t stage_idx,
+      absl::Span<const std::optional<DeviceBufferRef>> staged_inputs) const
+      ABSL_SHARED_LOCKS_REQUIRED(mu_);
+  [[nodiscard]] bool MatchesWriteSlotLocked(size_t inp_idx,
+                                            const void* write_slot) const
+      ABSL_SHARED_LOCKS_REQUIRED(mu_);
+  [[nodiscard]] InternalOutputRefCounts CountInternalOutputRefsLocked(
+      size_t write_idx, TargetBufferMatch target_match,
+      absl::Span<const std::optional<DeviceBufferRef>> staged_inputs,
+      const ExecutionGraphReplayState& state) const
+      ABSL_SHARED_LOCKS_REQUIRED(mu_);
+  [[nodiscard]] bool HasExternalOutputAliasesLocked(
+      size_t write_idx,
+      absl::Span<const std::optional<DeviceBufferRef>> staged_inputs,
+      const ExecutionGraphReplayState& state) const
+      ABSL_SHARED_LOCKS_REQUIRED(mu_);
+  absl::Status AllocateFreshOutputPatchLocked(
+      size_t write_idx, ExecutionGraphReplayState& state) const
+      ABSL_SHARED_LOCKS_REQUIRED(mu_);
+  [[nodiscard]] bool ApplyReplayPatchesLocked(ExecutionGraphReplayState& state)
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);
+  absl::Status CommitExecutionGraphOutputsLocked(
+      c10::StreamId replay_stream_id, const xla::Future<void>& done_future)
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);
+  // Executes one replay through `exec_graph_`, returning `kFallbackOnce` for
+  // transient pinned-host/dynamic inputs or `kNeedsRebuild` if an incompatible
+  // buffer layout change requires rebuilding. Caller must already have flushed
+  // `replay_stream_id`.
+  absl::StatusOr<GraphReplayResult> ExecuteGraphReplayLocked(
+      absl::Span<const std::optional<DeviceBufferRef>> staged_inputs,
+      c10::StreamId replay_stream_id) ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);
+  [[nodiscard]] GraphBuildResult TryEnsureExecutionGraphBuiltLocked(
+      absl::Span<const std::optional<DeviceBufferRef>> staged_inputs)
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);
+  [[nodiscard]] bool TryReplayViaExecutionGraphLocked(
+      absl::Span<const std::optional<DeviceBufferRef>> staged_inputs)
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);
+  void ReplayViaEnqueueExecutableLocked(
+      std::vector<std::optional<DeviceBufferRef>> staged_inputs) const
       ABSL_SHARED_LOCKS_REQUIRED(mu_);
   // Enqueues materialization once for all deferred buffers consumed by stages
   // so multi-stage replays do not insert redundant graph breaks.
-  void MaterializeStageInputsLocked(absl::Span<const DeviceBufferRef> inputs)
-      const ABSL_SHARED_LOCKS_REQUIRED(mu_);
+  void MaterializeStageInputsLocked(
+      absl::Span<const std::optional<DeviceBufferRef>> staged_inputs) const
+      ABSL_SHARED_LOCKS_REQUIRED(mu_);
   static void CollectDeferredArgSource(
-      const ArgSource& source, absl::Span<const DeviceBufferRef> inputs,
+      const ArgSource& source,
+      absl::Span<const std::optional<DeviceBufferRef>> staged_inputs,
       std::vector<bool>& seen_input,
       std::vector<DeviceBufferRef>& deferred_inputs);
   static DeviceBufferRef ResolveSingleArg(
-      const ArgSource& source, absl::Span<const DeviceBufferRef> inputs,
+      const ArgSource& source,
+      absl::Span<const std::optional<DeviceBufferRef>> resolved_inputs,
       const std::vector<std::vector<DeviceBufferRef>>& stage_outputs);
   static std::vector<DeviceBufferRef> ResolveStageArgs(
-      const Stage& stage, absl::Span<const DeviceBufferRef> inputs,
+      const Stage& stage,
+      absl::Span<const std::optional<DeviceBufferRef>> resolved_inputs,
       const std::vector<std::vector<DeviceBufferRef>>& stage_outputs);
   void ApplyWritesLocked(
-      absl::Span<const DeviceBufferRef> inputs,
+      absl::Span<const std::optional<DeviceBufferRef>> resolved_inputs,
       const std::vector<std::vector<DeviceBufferRef>>& stage_outputs) const
       ABSL_SHARED_LOCKS_REQUIRED(mu_);
   void DebugDumpImpl(const std::string& path);
@@ -274,6 +477,7 @@ class TpuGraphImpl final : public at::GraphImplInterface {
   mutable absl::Mutex mu_;
   bool keep_graph_ ABSL_GUARDED_BY(mu_) = false;
   bool capture_ended_ ABSL_GUARDED_BY(mu_) = false;
+  bool has_multi_queue_or_pinned_stream_ ABSL_GUARDED_BY(mu_) = false;
   // Whether the captured stages are kept after capture, for `debug_dump()` or
   // a later `instantiate()`.
   bool has_captured_graph_ ABSL_GUARDED_BY(mu_) = false;
@@ -286,9 +490,40 @@ class TpuGraphImpl final : public at::GraphImplInterface {
   bool has_attempted_capture_ ABSL_GUARDED_BY(mu_) = false;
   std::shared_ptr<const CompilationContext> compilation_context_
       ABSL_GUARDED_BY(mu_);
+  std::vector<TimelineItem> timeline_ ABSL_GUARDED_BY(mu_);
   std::vector<Input> inputs_ ABSL_GUARDED_BY(mu_);
   std::vector<StorageWrite> writes_ ABSL_GUARDED_BY(mu_);
   std::vector<Stage> stages_ ABSL_GUARDED_BY(mu_);
+
+  // Resident PJRT execution graph state. `pjrt_client_` MUST be declared before
+  // `scratch_buffers_` and all bound buffers so the `xla::PjRtClient` stays
+  // alive until every owned `xla::PjRtBuffer` is destroyed (even after
+  // `PjrtBackend::Shutdown()`). Bound external and scratch buffers MUST be
+  // declared before `exec_graph_` so `~TpuGraphImpl()` destroys `exec_graph_`
+  // before freeing any bound `xla::PjRtBuffer`s. All external buffers bound
+  // into `exec_graph_` are held via `PinnedDeviceBufferRef` so eager
+  // auto-donation (`live_data_ptrs == 1`) cannot donate them out from under the
+  // resident graph.
+  ExecutionGraphState exec_graph_state_ ABSL_GUARDED_BY(mu_) =
+      ExecutionGraphState::kNotBuilt;
+  std::shared_ptr<xla::PjRtClient> pjrt_client_ ABSL_GUARDED_BY(mu_);
+  std::vector<std::optional<PinnedDeviceBufferRef>> bound_storage_inputs_
+      ABSL_GUARDED_BY(mu_);
+  std::vector<std::vector<GraphSlotRef>> input_bound_slots_
+      ABSL_GUARDED_BY(mu_);
+  std::vector<std::vector<size_t>> input_consumer_stages_ ABSL_GUARDED_BY(mu_);
+  std::vector<const void*> bound_host_ptrs_ ABSL_GUARDED_BY(mu_);
+  std::vector<uint32_t> host_copy_node_ids_ ABSL_GUARDED_BY(mu_);
+  std::vector<PinnedDeviceBufferRef> bound_constant_refs_ ABSL_GUARDED_BY(mu_);
+  std::vector<PinnedDeviceBufferRef> persistent_outputs_ ABSL_GUARDED_BY(mu_);
+  std::vector<std::vector<GraphSlotRef>> write_bound_slots_
+      ABSL_GUARDED_BY(mu_);
+  std::vector<absl_nonnull std::unique_ptr<xla::PjRtBuffer>> scratch_buffers_
+      ABSL_GUARDED_BY(mu_);
+  std::vector<RetiredBufferEntry> retired_buffers_ ABSL_GUARDED_BY(mu_);
+  std::optional<xla::Future<void>> last_execute_done_future_
+      ABSL_GUARDED_BY(mu_);
+  std::unique_ptr<PjRtExecutionGraph> exec_graph_ ABSL_GUARDED_BY(mu_);
 };
 
 #endif  // TT_TORCH_VERSION_GE(2, 12)

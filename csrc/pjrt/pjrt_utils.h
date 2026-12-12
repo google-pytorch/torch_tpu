@@ -19,14 +19,17 @@
 
 #include <cstdint>
 #include <string>
+#include <string_view>
 
 // clang-format off
+#include "absl/base/nullability.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/types/span.h"
 #include "csrc/common/dimension_types.h"
 #include "stablehlo/integrations/cpp/builder/AttrTypeBuilderUtil.h"
 #include "xla/layout.h"
+#include "xla/pjrt/c/pjrt_c_api.h"
 #include "xla/pjrt/pjrt_client.h"
 #include "xla/xla_data.pb.h"
 // clang-format on
@@ -54,6 +57,12 @@ bool IsDefaultDeviceLayout(const CustomLayout& layout,
 // `dimensions` by default.
 absl::StatusOr<xla::Layout> GetDefaultDeviceLayout(
     mlir::ElementType element_type, absl::Span<const int64_t> dimensions);
+
+// Converts `error` (taking ownership if non-null) to an `absl::Status` wrapped
+// with `context`.
+absl::Status PjRtErrorToStatusWithContext(PJRT_Error* absl_nullable error,
+                                          const PJRT_Api* absl_nonnull c_api,
+                                          std::string_view context);
 
 }  // namespace torch_tpu
 
