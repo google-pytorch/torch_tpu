@@ -337,6 +337,8 @@ common:ci_base --config=resultstore_base
 common:ci_base --remote_download_minimal
 common:ci_base --keep_going
 test:ci_base --test_output=errors
+# Print failed test logs in full instead of skipping logs over 1 MiB.
+common:ci_base --experimental_ui_max_stdouterr_bytes=-1
 
 # Enable ANSI color in CI logs.
 #
