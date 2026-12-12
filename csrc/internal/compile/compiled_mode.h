@@ -242,6 +242,12 @@ absl::StatusOr<SharedLoadedExecutableWithMetadata> CompileMlirExecutable(
 absl::StatusOr<SharedLoadedExecutableWithMetadata> CompileMlirExecutable(
     xla::MaybeOwningMlirModule module, UniqueCompileOptions compile_options);
 
+// Overload for `ContextedModule` that compiles a clone of its module (see
+// `CompileAndLoadMlirModule`), leaving `module` and its cached fingerprint and
+// bytecode unchanged.
+absl::StatusOr<SharedLoadedExecutableWithMetadata> CompileMlirExecutable(
+    const ContextedModule& module, UniqueCompileOptions compile_options);
+
 struct OutputShape {
   std::vector<int64_t> dimensions;  // INT_VEC_OK
   bool is_dynamic = false;

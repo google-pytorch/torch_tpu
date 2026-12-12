@@ -66,6 +66,7 @@
 #include "csrc/eager/device_gen_impl.h"
 #include "csrc/eager/graph_capture_storage.h"
 #include "csrc/eager/tensor_to_buffer.h"
+#include "csrc/eager/traversal.h"
 #include "csrc/internal/compile/compiled_mode.h"
 #include "csrc/internal/compile/dispatch_scan.h"
 #include "csrc/internal/compile/dispatch_while_loop.h"
@@ -213,7 +214,9 @@ bool PyIsPinnedHost(const at::Tensor& tensor) {
   if (!tensor.has_storage()) {
     return false;
   }
-  const auto buffer_ref = GetBuffer(tensor);
+  // Views inherit `is_pinned_host()` from their base buffer, so peeking at the
+  // base avoids creating view ops or recording graph-capture reads.
+  const absl::StatusOr<DeviceBufferRef> buffer_ref = PeekBaseBuffer(tensor);
   return buffer_ref.ok() && buffer_ref->is_pinned_host();
 }
 
@@ -507,6 +510,12 @@ bool PyIsDeviceShapeDynamic(const at::Tensor& tensor) {
   return buffer_ref.has_value() && buffer_ref->on_device_shape_is_dynamic();
 }
 
+bool PyHasDynamicShape(const at::Tensor& tensor) {
+  TT_ASSIGN_OR_THROW(const bool has_dynamic_shape,
+                     HasDynamicShapeWithoutMaterializing(tensor));
+  return has_dynamic_shape;
+}
+
 std::vector<std::optional<PyLayout>> PyGetParameterLayouts(
     const xla::PjRtLoadedExecutable& executable) {
   TT_ASSIGN_OR_THROW(const auto& layouts, executable.GetParameterLayouts());
@@ -734,13 +743,16 @@ SharedLoadedExecutableWithMetadata PyCompileMlir(
 
   // PJRT compilation can take minutes. Release the GIL after all Python
   // context capture and MLIR inspection so independent modules can compile
-  // concurrently from Python worker threads.
-  py::gil_scoped_release release;
-  TT_ASSIGN_OR_THROW(
-      auto executable,
-      CompileMlirExecutable(xla::MaybeOwningMlirModule(module->get()),
-                            std::move(compilation_spec.xla_compile_options)));
-  return executable;
+  // concurrently from Python worker threads. `CompileMlirExecutable` compiles a
+  // clone, so `module` and its cached fingerprint/bytecode stay unchanged.
+  absl::StatusOr<SharedLoadedExecutableWithMetadata> executable;
+  {
+    py::gil_scoped_release release;
+    executable = CompileMlirExecutable(
+        *module, std::move(compilation_spec.xla_compile_options));
+  }
+  TT_THROW_IF_ERROR(executable);
+  return *std::move(executable);
 }
 
 std::vector<CustomLayout> ConvertArgumentLayouts(
@@ -890,6 +902,29 @@ void PySetExportModeDefaultDeviceGenerator(c10::optional<at::Generator> gen,
 // Clears all registered export-mode default generator overrides.
 void PyClearExportModeDefaultDeviceGenerators() {
   ClearExportModeDefaultDeviceGenerators();
+}
+
+// Swaps the active isolated export-mode generator guard and returns the
+// previous generator (or std::nullopt).
+c10::optional<at::Generator> PySwapIsolatedExportModeGenerator(
+    c10::optional<at::Generator> gen) {
+  return SwapIsolatedExportModeGenerator(std::move(gen));
+}
+
+// Returns whether `placeholder` is an input argument in the deferred graph
+// computing `result_tensors`.
+bool PyUsesPlaceholder(const std::vector<at::Tensor>& result_tensors,
+                       const at::Tensor& placeholder) {
+  TT_ASSIGN_OR_THROW(const DeviceBufferRef target_buf, GetBuffer(placeholder));
+  std::vector<DeviceBufferRef> result_bufs;
+  result_bufs.reserve(result_tensors.size());
+  for (const at::Tensor& t : result_tensors) {
+    TT_ASSIGN_OR_THROW(DeviceBufferRef buf, GetBuffer(t));
+    result_bufs.push_back(std::move(buf));
+  }
+  TT_ASSIGN_OR_THROW(std::unique_ptr<Traversal> traversal,
+                     Traversal::Create(std::move(result_bufs)));
+  return absl::c_linear_search(traversal->arguments(), target_buf);
 }
 
 namespace {
@@ -2404,6 +2439,9 @@ TT_PYBIND11_MODULE(tpu_torch_compile, m) {
   m.def("get_default_layout", &PyGetDefaultLayout, py::arg("dtype"),
         py::arg("shape"));
   m.def("is_device_shape_dynamic", &PyIsDeviceShapeDynamic, py::arg("tensor"));
+  m.def("has_dynamic_shape", &PyHasDynamicShape, py::arg("tensor"),
+        "Returns whether `tensor` has a dynamic shape, including through its "
+        "deferred graph, without materializing it.");
   m.def("traverse_and_compile", PyTraverseAndCompile, py::arg("result_tensors"),
         py::arg("argument_tensors"), py::arg("fast_compile") = false,
         py::arg("build_mlir_module") = false,
@@ -2578,6 +2616,14 @@ TT_PYBIND11_MODULE(tpu_torch_compile, m) {
   m.def("clear_export_mode_default_device_generators",
         &PyClearExportModeDefaultDeviceGenerators,
         "Clears all export-mode default generator overrides.");
+  m.def("swap_isolated_export_mode_generator",
+        &PySwapIsolatedExportModeGenerator, py::arg("generator") = std::nullopt,
+        "Swaps the active isolated export-mode generator guard and returns the"
+        " previous guard.");
+  m.def("uses_placeholder", &PyUsesPlaceholder, py::arg("result_tensors"),
+        py::arg("placeholder"),
+        "Returns whether `placeholder` is referenced in the deferred graph "
+        "computing `result_tensors`.");
   m.def("force_strides", PyForceStrides, py::arg("tensor"),
         py::arg("target_strides"), py::arg("target_storage_offset"),
         "Returns a tensor with equivalent logical values to the input tensor, "

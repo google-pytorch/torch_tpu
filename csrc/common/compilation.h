@@ -35,6 +35,7 @@
 #include "csrc/common/compilation_spec.h"
 #include "csrc/common/compile_options_key.h"
 #include "csrc/common/dimension_types.h"
+#include "csrc/common/fingerprint_utils.h"
 #include "csrc/common/shape.h"
 #include "csrc/eager/device_assignment.h"
 #include "csrc/ops/op_builder_utils.h"
@@ -152,8 +153,9 @@ class LoadedExecutableWithMetadata {
     return std::shared_ptr<const LoadedExecutableWithMetadata>(
         new LoadedExecutableWithMetadata(
             existing->executable_, existing->parameter_device_shapes_,
-            existing->output_shapes_, existing->output_shapes_kind_,
-            existing->unique_identifier_, std::move(argument_indices),
+            existing->donated_parameters_, existing->output_shapes_,
+            existing->output_shapes_kind_, existing->unique_identifier_,
+            std::move(argument_indices),
             existing->unbounded_dynamic_execution_metadata_,
             existing->subslice_origin_));
   }
@@ -164,8 +166,9 @@ class LoadedExecutableWithMetadata {
     return std::shared_ptr<const LoadedExecutableWithMetadata>(
         new LoadedExecutableWithMetadata(
             existing->executable_, existing->parameter_device_shapes_,
-            existing->output_shapes_, existing->output_shapes_kind_,
-            existing->unique_identifier_, existing->argument_indices_,
+            existing->donated_parameters_, existing->output_shapes_,
+            existing->output_shapes_kind_, existing->unique_identifier_,
+            existing->argument_indices_,
             std::move(unbounded_dynamic_execution_metadata),
             existing->subslice_origin_));
   }
@@ -186,6 +189,12 @@ class LoadedExecutableWithMetadata {
   // the executable doesn't report them.
   absl::Span<const xla::Shape> parameter_device_shapes() const {
     return parameter_device_shapes_;
+  }
+  // The sorted indices of the flat argument buffers that the executable
+  // donates to its outputs, unless `xla::ExecuteOptions` denies it. Empty if
+  // the executable doesn't report them.
+  absl::Span<const int> donated_parameters() const {
+    return donated_parameters_;
   }
   // Shared immutable list of on-device shapes (including layout and
   // bounded-dynamic dimension flags) for each flat output buffer the executable
@@ -234,6 +243,7 @@ class LoadedExecutableWithMetadata {
   LoadedExecutableWithMetadata(
       absl_nonnull std::shared_ptr<const xla::PjRtLoadedExecutable> executable,
       std::vector<xla::Shape> parameter_device_shapes,
+      std::vector<int> donated_parameters,
       absl_nonnull std::shared_ptr<const std::vector<xla::Shape>> output_shapes,
       const OutputShapesKind output_shapes_kind,
       absl::StatusOr<std::string> unique_identifier,
@@ -243,6 +253,7 @@ class LoadedExecutableWithMetadata {
       std::optional<xla::PjRtDeviceDimensions> subslice_origin = std::nullopt)
       : executable_(std::move(executable)),
         parameter_device_shapes_(std::move(parameter_device_shapes)),
+        donated_parameters_(std::move(donated_parameters)),
         output_shapes_(std::move(output_shapes)),
         output_shapes_kind_(
             unbounded_dynamic_execution_metadata.has_value() &&
@@ -259,6 +270,7 @@ class LoadedExecutableWithMetadata {
   absl_nonnull std::shared_ptr<const xla::PjRtLoadedExecutable> executable_;
   // Cached on-device parameter shapes (with layout) for the executable.
   std::vector<xla::Shape> parameter_device_shapes_;
+  std::vector<int> donated_parameters_;
   // Cached output shapes, shared with materialized output DeviceBufferLists
   // when `output_shapes_kind_ == OutputShapesKind::kOnDevice` so cache eviction
   // can still free `executable_`.
@@ -319,23 +331,37 @@ class ContextedModule {
   // This class is move-only.
   ContextedModule(const ContextedModule&) = delete;
   ContextedModule& operator=(const ContextedModule&) = delete;
-  ContextedModule(ContextedModule&&) = default;
-  ContextedModule& operator=(ContextedModule&&) = default;
+  ContextedModule(ContextedModule&&) noexcept;
+  ContextedModule& operator=(ContextedModule&&) noexcept;
+  ~ContextedModule();
 
   // Makes a ContextedSharedModule for the given computation builder.
   static absl::StatusOr<ContextedModule> Make(
       const MlirComputationBuilder& computation_builder);
 
-  // Returns the underlying MLIR module.
+  // Returns the underlying MLIR module for read-only inspection; callers that
+  // run mutating passes must clone first rather than modifying it in place.
   [[nodiscard]] mlir::ModuleOp get() const { return *module_; }
 
   // Returns the underlying MLIR context.
   [[nodiscard]] mlir::MLIRContext& context() { return *context_; }
 
   // Destructively converts this ContextedModule into a MaybeOwningMlirModule.
-  [[nodiscard]] xla::MaybeOwningMlirModule ToMaybeOwningMlirModule() && {
-    return xla::MaybeOwningMlirModule(std::move(context_), std::move(module_));
-  }
+  [[nodiscard]] xla::MaybeOwningMlirModule ToMaybeOwningMlirModule() &&;
+
+  // Returns the cached module fingerprint for compilation cache keys
+  // (location- and top-level `sym_name`-invariant; see
+  // `FingerprintModuleForCacheKey`). Safe for concurrent calls to
+  // `GetCacheKeyFingerprint()` and `GetSerializedBytecode()` while the
+  // underlying MLIR module is not mutated.
+  [[nodiscard]] FingerprintType GetCacheKeyFingerprint() const;
+
+  // Returns the cached MLIR bytecode (preserving debug locations; see
+  // `SerializeBytecode`). Safe for concurrent calls to
+  // `GetCacheKeyFingerprint()` and `GetSerializedBytecode()` while the
+  // underlying MLIR module is not mutated.
+  absl::StatusOr<absl_nonnull std::shared_ptr<const std::string>>
+  GetSerializedBytecode() const;
 
   // The resolved device assignment of the traced graph (empty if no op carries
   // one), which ops that embed this module (e.g. scans) must carry.
@@ -348,6 +374,8 @@ class ContextedModule {
   }
 
  private:
+  struct CachedArtifacts;
+
   ContextedModule() = delete;
 
   // The MLIR context for the module. This must outlive the module.
@@ -358,6 +386,7 @@ class ContextedModule {
   mlir::OwningOpRef<mlir::ModuleOp> module_;
   // See device_assignment().
   DeviceAssignment device_assignment_;
+  std::unique_ptr<CachedArtifacts> cached_artifacts_;
 };
 
 // Lifts a MlirComputationBuilder into an ExecutableBuilder.
@@ -373,6 +402,14 @@ MlirComputationBuilderToExecutableBuilder(
 absl::StatusOr<std::unique_ptr<xla::PjRtLoadedExecutable>>
 CompileAndLoadMlirModule(xla::PjRtClient& client,
                          xla::MaybeOwningMlirModule module,
+                         xla::CompileOptions options);
+
+// Overload for `ContextedModule` that compiles a clone of its module, because
+// PJRT may lower the module in place. `module` and its cached fingerprint and
+// bytecode stay unchanged, so other threads may keep reading `module` during
+// compilation.
+absl::StatusOr<std::unique_ptr<xla::PjRtLoadedExecutable>>
+CompileAndLoadMlirModule(xla::PjRtClient& client, const ContextedModule& module,
                          xla::CompileOptions options);
 
 // Creates an MLIR context and registers all required TPU dialects.

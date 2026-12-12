@@ -316,6 +316,12 @@ class DeviceBufferRef {
   [[nodiscard]] absl::Span<const BoundedDynamicDimension> dynamic_dimensions()
       const;
 
+  // Returns whether this buffer has bounded-dynamic shape metadata, a dynamic
+  // compiled on-device shape, or an unmaterialized producer chain rooted in
+  // an op that lowers to a bounded-dynamic StableHLO tensor (closing the async
+  // window after `SetAsPendingMaterialization()` clears `deferred_op()`).
+  [[nodiscard]] bool may_have_dynamic_on_device_shape() const;
+
   [[nodiscard]] bool operator==(const DeviceBufferRef& other) const {
     // std::shared_ptr equality is a pointer equality check, not a value
     // equality check, which is what we want here.
@@ -662,6 +668,12 @@ class DeviceBufferList {
   [[nodiscard]] absl::Span<const BoundedDynamicDimension> dynamic_dimensions(
       int64_t index) const;
 
+  // Returns whether this DeviceBufferList was produced by a deferred op that
+  // lowers to (or transitively consumes) a bounded-dynamic StableHLO tensor.
+  [[nodiscard]] bool has_bounded_dynamic_producer() const {
+    return has_bounded_dynamic_producer_;
+  }
+
   // DeviceBufferList is copyable and movable. Per "rule of five"
   // (https://en.cppreference.com/w/cpp/language/rule_of_three.html), we should
   // declare the copy and move constructors and assignment operators explicitly,
@@ -892,8 +904,10 @@ class DeviceBufferList {
   // DeferredOp's op_builder; if they do not, then there may be compilation
   // failures.
   DeviceBufferList(std::unique_ptr<DeferredOp> absl_nonnull deferred_op,
-                   std::vector<Shape> shapes)
-      : shapes_(std::move(shapes)),
+                   std::vector<Shape> shapes,
+                   bool has_bounded_dynamic_producer = false)
+      : has_bounded_dynamic_producer_(has_bounded_dynamic_producer),
+        shapes_(std::move(shapes)),
         live_data_ptrs_per_buffer_(
             shapes_.size() > 1
                 ? std::make_unique<std::atomic_int64_t[]>(shapes_.size())
@@ -1008,6 +1022,11 @@ class DeviceBufferList {
   // Whether this buffer is host offloaded (e.g. from activation offloading).
   std::shared_ptr<std::atomic<bool>> is_pinned_host_ =
       std::make_shared<std::atomic<bool>>(false);
+
+  // Latched at deferred creation if `deferred_op` (or an ancestor input)
+  // may materialize to a bounded-dynamic on-device shape. Preserved across
+  // `SetAsPendingMaterialization()`, which clears `deferred_op_`.
+  bool has_bounded_dynamic_producer_ = false;
 
   // The shapes of all the buffers in the DeviceBufferList.
   std::vector<Shape> shapes_;

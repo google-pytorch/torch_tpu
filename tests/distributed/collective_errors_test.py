@@ -974,6 +974,23 @@ def run_conflicting_device_assignments_error() -> None:
   with et.assert_raises_message(RuntimeError, tpu=expected_msg):
     _ = conflicting_fn(x).cpu()
 
+  @torch.tpu.distributed.spmd_safe
+  def while_loop_collective_fn(step0: torch.Tensor, v: torch.Tensor):
+    def body_fn(s, acc):
+      dist.all_reduce(acc)
+      return s + 1, acc
+
+    return torch.ops.higher_order.while_loop(
+        lambda s, acc: s < 1, body_fn, (step0, v), ()
+    )
+
+  step0 = torch.tensor(0, dtype=torch.int32, device="tpu")
+  with et.assert_raises_message(
+      NotImplementedError,
+      tpu="""create_while_loop_op(): body_module with non-empty device_assignment is not yet supported""",
+  ):
+    _ = while_loop_collective_fn(step0, x)
+
 
 def run_all_to_all_single_dtype_error() -> None:
   input_tensor = torch.ones((1, 2), dtype=torch.float64, device="tpu")
