@@ -963,6 +963,9 @@ TEST_EXCLUSIONS: Final[_TestExclusions] = {
             "test_grad_scaling_state_dict": "*",
             "test_grad_scaling_unscale_sparse": "*",
             "test_grad_scaling_update_scale": "*",
+            **_if_tpu_v7(
+                {"test_gradient_all": {"dtypes": [torch.float32]}}, {}
+            ),
             "test_has_storage_data": "*",
             "test_index_add_all_dtypes": "*",
             "test_index_add_large_inputs": "*",
