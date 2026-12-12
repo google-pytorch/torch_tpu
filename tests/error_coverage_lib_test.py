@@ -16,6 +16,7 @@
 
 from collections.abc import Mapping, Sequence
 import os
+import time
 from unittest import mock
 
 from absl.testing import absltest
@@ -416,7 +417,7 @@ class GetPerFileCoverageTest(absltest.TestCase):  # ABSLTEST_OK=No RNG used.
     self.assertEqual(coverage.to_dict(), {"infeasible": 1, "total": 3})
 
 
-class RunCovTestsTest(absltest.TestCase):  # ABSLTEST_OK=No RNG used.
+class RunCovTestsTest(parameterized.TestCase):  # ABSLTEST_OK=No RNG used.
 
   def test_runs_each_binary_with_cov_env_and_concatenates_stdout(self):
     repo_root = self.create_tempdir().full_path
@@ -500,6 +501,202 @@ echo "filter=${TESTBRIDGE_TEST_ONLY-unset}" \\
         FileNotFoundError, "errors_test_cov"
     ):
       error_coverage_lib.run_cov_tests(repo_root)
+
+  def _write_cov_binaries(
+      self, repo_root: str, scripts: Mapping[str, str]
+  ) -> None:
+    for binary, script in scripts.items():
+      path = os.path.join(repo_root, binary)
+      os.makedirs(os.path.dirname(path), exist_ok=True)
+      with open(path, "w") as f:
+        f.write(script)
+      os.chmod(path, 0o755)
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="dedup_and_strip",
+          device_count=8,
+          env={"TPU_VISIBLE_DEVICES": " 2, 5 , 2, "},
+          expected=("2", "5"),
+      ),
+      dict(
+          testcase_name="devices_precedence_over_chips",
+          device_count=8,
+          env={"TPU_VISIBLE_DEVICES": "4,5", "TPU_VISIBLE_CHIPS": "1,3"},
+          expected=("4", "5"),
+      ),
+      dict(
+          testcase_name="whitespace_devices_falls_back_to_chips",
+          device_count=8,
+          env={"TPU_VISIBLE_DEVICES": " , ", "TPU_VISIBLE_CHIPS": "1,3"},
+          expected=("1", "3"),
+      ),
+      dict(
+          testcase_name="malformed_devices_falls_back_to_chips",
+          device_count=8,
+          env={"TPU_VISIBLE_DEVICES": "foo,bar", "TPU_VISIBLE_CHIPS": "1,3"},
+          expected=("1", "3"),
+      ),
+      dict(
+          testcase_name="malformed_devices_falls_back_to_device_count",
+          device_count=3,
+          env={"TPU_VISIBLE_DEVICES": "foo,bar"},
+          expected=("0", "1", "2"),
+      ),
+      dict(
+          testcase_name="capped_by_device_count",
+          device_count=2,
+          env={"TPU_VISIBLE_DEVICES": "0,1,2,3"},
+          expected=("0", "1"),
+      ),
+      dict(
+          testcase_name="from_device_count",
+          device_count=4,
+          env={},
+          expected=("0", "1", "2", "3"),
+      ),
+      dict(
+          testcase_name="empty_when_no_env_or_devices",
+          device_count=0,
+          env={},
+          expected=(),
+      ),
+  )
+  def test_get_visible_tpu_chips(self, device_count, env, expected):
+    self.assertEqual(
+        error_coverage_lib.get_visible_tpu_chips(
+            device_count=device_count, env=env
+        ),
+        expected,
+    )
+
+  def test_shards_single_chip_binaries_in_parallel_across_visible_chips(self):
+    repo_root = self.create_tempdir().full_path
+    parent_tmpdir = self.create_tempdir().full_path
+    self._write_cov_binaries(
+        repo_root,
+        {
+            binary: (
+                f'#!/bin/sh\necho "{binary}:dev=${{TPU_VISIBLE_DEVICES-unset}}:'
+                "chips=${TPU_VISIBLE_CHIPS-unset}:"
+                "shards=${TEST_TOTAL_SHARDS-unset}:"
+                "idx=${TEST_SHARD_INDEX-unset}:"
+                "tmp=${TEST_TMPDIR-unset}:tmpdir=${TMPDIR-unset}:"
+                'inductor=${TORCHINDUCTOR_CACHE_DIR-unset}"\n'
+            )
+            for binary in error_coverage_lib.COV_TEST_BINARIES
+        },
+    )
+
+    with mock.patch.dict(
+        os.environ,
+        {
+            "PATH": os.environ.get("PATH", ""),
+            "TPU_VISIBLE_DEVICES": "0,1,2,3,4,5,6,7",
+            "TEST_TMPDIR": parent_tmpdir,
+        },
+        clear=True,
+    ):
+      output = error_coverage_lib.run_cov_tests(
+          repo_root,
+          visible_tpu_chips=("0", "1", "2", "3", "4", "5", "6", "7"),
+      )
+
+    lines = output.splitlines()
+    self.assertLen(lines, 5)
+    self.assertEqual(
+        lines[0],
+        "tests/distributed/collective_errors_test_cov:dev=0,1,2,3,4,5,6,7:"
+        f"chips=unset:shards=unset:idx=unset:tmp={parent_tmpdir}:"
+        "tmpdir=unset:inductor=unset",
+    )
+    single_records = [
+        dict(kv.split("=", 1) for kv in line.split(":")[1:])
+        for line in lines[1:]
+    ]
+    self.assertStartsWith(lines[1], "tests/errors_test_cov:")
+    self.assertStartsWith(lines[2], "tests/errors_test_cov:")
+    self.assertStartsWith(lines[3], "tests/tpu_errors_test_cov:")
+    self.assertStartsWith(lines[4], "tests/tpu_errors_test_cov:")
+    self.assertEqual(
+        [record["dev"] for record in single_records], ["0", "1", "2", "3"]
+    )
+    self.assertEqual(
+        [record["chips"] for record in single_records], ["0", "1", "2", "3"]
+    )
+    self.assertEqual(
+        [record["shards"] for record in single_records], ["2", "2", "2", "2"]
+    )
+    self.assertEqual(
+        [record["idx"] for record in single_records], ["0", "1", "0", "1"]
+    )
+    for record in single_records:
+      self.assertEqual(
+          os.path.commonpath([parent_tmpdir, record["tmp"]]), parent_tmpdir
+      )
+      self.assertEqual(os.path.basename(record["tmp"]), f"chip_{record['dev']}")
+      self.assertEqual(record["tmpdir"], record["tmp"])
+      self.assertEqual(
+          record["inductor"], os.path.join(record["tmp"], "torchinductor")
+      )
+    self.assertEqual(os.listdir(parent_tmpdir), [])
+
+  def test_runs_single_chip_binaries_unsharded_in_parallel_with_two_chips(self):
+    repo_root = self.create_tempdir().full_path
+    parent_tmpdir = self.create_tempdir().full_path
+    self._write_cov_binaries(
+        repo_root,
+        {
+            binary: (
+                f'#!/bin/sh\necho "{binary}:dev=${{TPU_VISIBLE_DEVICES-unset}}:'
+                'shards=${TEST_TOTAL_SHARDS-unset}"\n'
+            )
+            for binary in error_coverage_lib.COV_TEST_BINARIES
+        },
+    )
+
+    with mock.patch.dict(
+        os.environ,
+        {"PATH": os.environ.get("PATH", ""), "TEST_TMPDIR": parent_tmpdir},
+        clear=True,
+    ):
+      output = error_coverage_lib.run_cov_tests(
+          repo_root, visible_tpu_chips=("2", "5")
+      )
+
+    self.assertEqual(
+        output.splitlines(),
+        [
+            "tests/distributed/collective_errors_test_cov:dev=unset:shards=unset",
+            "tests/errors_test_cov:dev=2:shards=unset",
+            "tests/tpu_errors_test_cov:dev=5:shards=unset",
+        ],
+    )
+    self.assertEqual(os.listdir(parent_tmpdir), [])
+
+  def test_raises_if_sharded_single_chip_binary_fails(self):
+    repo_root = self.create_tempdir().full_path
+    self._write_cov_binaries(
+        repo_root,
+        {
+            "tests/distributed/collective_errors_test_cov": (
+                "#!/bin/sh\necho ok\n"
+            ),
+            "tests/errors_test_cov": "#!/bin/sh\nsleep 30\n",
+            "tests/tpu_errors_test_cov": (
+                "#!/bin/sh\necho shard_boom >&2\nexit 2\n"
+            ),
+        },
+    )
+
+    start = time.monotonic()
+    with self.assertRaisesRegex(  # ASSERT_RAISES_OK=Tests the tool's own errors.
+        RuntimeError, "shard_boom"
+    ):
+      error_coverage_lib.run_cov_tests(
+          repo_root, visible_tpu_chips=("0", "1", "2", "3")
+      )
+    self.assertLess(time.monotonic() - start, 10.0)
 
 
 class CoverageDataTest(absltest.TestCase):  # ABSLTEST_OK=No RNG used.

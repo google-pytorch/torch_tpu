@@ -3586,10 +3586,22 @@ torch_tpu_py_test(
         "error_coverage_data.yaml",
         ":errors_test_cov",
         ":tpu_errors_test_cov",
-        "//csrc:all_cpp_files_recursive",
-        "//src/torch_tpu:all_py_files_recursive",
+        "//csrc:non_test_cpp_files_recursive",
+        "//src/torch_tpu:all_py_files",
+        "//src/torch_tpu/_internal:wheel_test_site_packages_recursive",
         "//tests/distributed:collective_errors_test_cov",
-    ],
+    ] + if_oss(
+        [],
+        [
+            # In OSS, Copybara moves these overlay files into csrc/common/ and
+            # src/torch_tpu/_internal/distributed/, where the recursive
+            # filegroups above already include them.
+            # LINT.IfChange(oss_error_coverage_overlays)
+            "//src/torch_tpu/oss/torch_tpu/_internal/distributed:wheel_test_site_packages",
+            "//src/torch_tpu/oss/torch_tpu/csrc/common:non_test_cpp_files",
+            # LINT.ThenChange(../copy.bara.sky:oss_root_moves)
+        ],
+    ),
     env = {
         "TORCH_TPU_INTERNAL_BLOCK_ON_STREAM_EXIT": "0",
     },
@@ -3617,6 +3629,7 @@ torch_tpu_py_test(
         "//shims/absl_py/flags",
         "//shims/absl_py/logging",
         "//shims/absl_py/testing:absltest",
+        "//shims/torch:pytorch",
         "//src/torch_tpu",
         "//src/torch_tpu/_internal/utils:annotations",
     ],

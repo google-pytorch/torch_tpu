@@ -1855,6 +1855,32 @@ def _define_test_suite(name):
         visibility = ["//:__subpackages__"],
     )
 
+def _define_cpp_filegroup_impl(filegroup_name, recursive_name, exclude = []):
+    """Defines flat and recursive C++ filegroups with optional exclusions."""
+    native.filegroup(
+        name = filegroup_name,
+        srcs = native.glob(
+            [
+                "**/*.cc",
+                "**/*.h",
+            ],
+            exclude = exclude,
+        ),
+        visibility = ["//:__subpackages__"],
+        # The no-ide tag prevents IDEs from associating source files with this
+        # helper filegroup instead of their actual test/library targets.
+        tags = ["no-ide"],
+    )
+    native.filegroup(
+        name = recursive_name,
+        srcs = [":" + filegroup_name] + _get_subpackage_targets_named(
+            name = recursive_name,
+        ),
+        visibility = ["//:__subpackages__"],
+        # See the comment on no-ide above.
+        tags = ["no-ide"],
+    )
+
 def _define_cpp_filegroup(name):
     """Defines filegroups for all C++ files in the current package and subpackages.
 
@@ -1869,25 +1895,31 @@ def _define_cpp_filegroup(name):
     """
     if name != "all_cpp_files_recursive":
         fail("The name must be 'all_cpp_files_recursive' to collect files recursively.")
-    native.filegroup(
-        name = "all_cpp_files",
-        srcs = native.glob([
-            "**/*.cc",
-            "**/*.h",
-        ]),
-        visibility = ["//:__subpackages__"],
-        # The no-ide tag prevents IDEs from associating source files with this
-        # helper filegroup instead of their actual test/library targets.
-        tags = ["no-ide"],
-    )
-    native.filegroup(
-        name = name,
-        srcs = [":all_cpp_files"] + _get_subpackage_targets_named(
-            name = name,
-        ),
-        visibility = ["//:__subpackages__"],
-        # See the comment on no-ide above.
-        tags = ["no-ide"],
+    _define_cpp_filegroup_impl("all_cpp_files", name)
+
+def _define_non_test_cpp_filegroup(name):
+    """Defines filegroups for non-test C++ files in the current package and subpackages.
+
+    The filegroups created are:
+    - "non_test_cpp_files": Non-test C++ files in the current package.
+    - "non_test_cpp_files_recursive": Non-test C++ files in the current package
+      and subpackages recursively.
+
+    Args:
+        name: The name of the filegroup. It has to be
+            "non_test_cpp_files_recursive" to collect files recursively.
+    """
+    if name != "non_test_cpp_files_recursive":
+        fail("The name must be 'non_test_cpp_files_recursive' to collect files recursively.")
+    _define_cpp_filegroup_impl(
+        "non_test_cpp_files",
+        name,
+        exclude = [
+            # LINT.IfChange(non_test_cpp_excludes)
+            "**/*_test.cc",
+            "**/*_test_helper.h",
+            # LINT.ThenChange(../tests/error_coverage_lib.py:non_test_cpp_excludes)
+        ],
     )
 
 def _define_py_filegroup(name):
@@ -2026,14 +2058,16 @@ def torch_tpu_package_end():
     This macro defines a recursive test suite named "all_tests",
     a recursive Python filegroup named "all_py_files_recursive",
     a recursive Python filegroup of non-test files named
-    "wheel_test_site_packages_recursive", and a recursive C++ filegroup
-    named "all_cpp_files_recursive" for the current package and all
+    "wheel_test_site_packages_recursive", a recursive C++ filegroup
+    named "all_cpp_files_recursive", and a recursive non-test C++ filegroup
+    named "non_test_cpp_files_recursive" for the current package and all
     subpackages. It MUST be used at the END of every BUILD file in
     torch_tpu (or the "all_tests" group may not collect all tests in the
     package).
     """
 
     _define_cpp_filegroup(name = "all_cpp_files_recursive")
+    _define_non_test_cpp_filegroup(name = "non_test_cpp_files_recursive")
     _define_py_filegroup(name = "all_py_files_recursive")
     _define_ipynb_filegroup(name = "all_ipynb_files_recursive")
     _define_doc_filegroup(name = "all_doc_files_recursive")
