@@ -106,6 +106,9 @@ class _DefaultGeneratorsProperty:
         execution_mode.eager_mode
         == execution_mode.EagerMode._INTERNAL_COMPILE_FX_GRAPH
     ):
+      isolated = (
+          _device_ops_backend._has_isolated_export_mode_generator()  # pylint: disable=protected-access
+      )
       generators = []
       for i in range(device_count):
         try:
@@ -114,9 +117,10 @@ class _DefaultGeneratorsProperty:
           export_gen = (
               _device_ops_backend.make_export_mode_placeholder_generator(i)
           )
-          _device_ops_backend.set_export_mode_default_device_generator(
-              export_gen, i
-          )
+          if not isolated:
+            _device_ops_backend.set_export_mode_default_device_generator(
+                export_gen, i
+            )
           generators.append(export_gen)
       return tuple(generators)
 

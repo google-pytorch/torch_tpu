@@ -152,8 +152,9 @@ class LoadedExecutableWithMetadata {
     return std::shared_ptr<const LoadedExecutableWithMetadata>(
         new LoadedExecutableWithMetadata(
             existing->executable_, existing->parameter_device_shapes_,
-            existing->output_shapes_, existing->output_shapes_kind_,
-            existing->unique_identifier_, std::move(argument_indices),
+            existing->donated_parameters_, existing->output_shapes_,
+            existing->output_shapes_kind_, existing->unique_identifier_,
+            std::move(argument_indices),
             existing->unbounded_dynamic_execution_metadata_,
             existing->subslice_origin_));
   }
@@ -164,8 +165,9 @@ class LoadedExecutableWithMetadata {
     return std::shared_ptr<const LoadedExecutableWithMetadata>(
         new LoadedExecutableWithMetadata(
             existing->executable_, existing->parameter_device_shapes_,
-            existing->output_shapes_, existing->output_shapes_kind_,
-            existing->unique_identifier_, existing->argument_indices_,
+            existing->donated_parameters_, existing->output_shapes_,
+            existing->output_shapes_kind_, existing->unique_identifier_,
+            existing->argument_indices_,
             std::move(unbounded_dynamic_execution_metadata),
             existing->subslice_origin_));
   }
@@ -186,6 +188,12 @@ class LoadedExecutableWithMetadata {
   // the executable doesn't report them.
   absl::Span<const xla::Shape> parameter_device_shapes() const {
     return parameter_device_shapes_;
+  }
+  // The sorted indices of the flat argument buffers that the executable
+  // donates to its outputs, unless `xla::ExecuteOptions` denies it. Empty if
+  // the executable doesn't report them.
+  absl::Span<const int> donated_parameters() const {
+    return donated_parameters_;
   }
   // Shared immutable list of on-device shapes (including layout and
   // bounded-dynamic dimension flags) for each flat output buffer the executable
@@ -234,6 +242,7 @@ class LoadedExecutableWithMetadata {
   LoadedExecutableWithMetadata(
       absl_nonnull std::shared_ptr<const xla::PjRtLoadedExecutable> executable,
       std::vector<xla::Shape> parameter_device_shapes,
+      std::vector<int> donated_parameters,
       absl_nonnull std::shared_ptr<const std::vector<xla::Shape>> output_shapes,
       const OutputShapesKind output_shapes_kind,
       absl::StatusOr<std::string> unique_identifier,
@@ -243,6 +252,7 @@ class LoadedExecutableWithMetadata {
       std::optional<xla::PjRtDeviceDimensions> subslice_origin = std::nullopt)
       : executable_(std::move(executable)),
         parameter_device_shapes_(std::move(parameter_device_shapes)),
+        donated_parameters_(std::move(donated_parameters)),
         output_shapes_(std::move(output_shapes)),
         output_shapes_kind_(
             unbounded_dynamic_execution_metadata.has_value() &&
@@ -259,6 +269,7 @@ class LoadedExecutableWithMetadata {
   absl_nonnull std::shared_ptr<const xla::PjRtLoadedExecutable> executable_;
   // Cached on-device parameter shapes (with layout) for the executable.
   std::vector<xla::Shape> parameter_device_shapes_;
+  std::vector<int> donated_parameters_;
   // Cached output shapes, shared with materialized output DeviceBufferLists
   // when `output_shapes_kind_ == OutputShapesKind::kOnDevice` so cache eviction
   // can still free `executable_`.

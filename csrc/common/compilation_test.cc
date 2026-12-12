@@ -593,6 +593,30 @@ TEST_F(TupleArgumentsTest, KeepsArgumentsFlatAtThreshold) {
   }
 }
 
+TEST_F(TupleArgumentsTest, ReportsFlatIndicesOfDonatedParameters) {
+  for (const int num_arguments : {2, kTupledArguments}) {
+    SCOPED_TRACE(absl::StrCat("num_arguments=", num_arguments));
+    // The last argument, whose flat index isn't a parameter number of the
+    // tupled program.
+    const int donated_argument = num_arguments - 1;
+    TT_ASSERT_OK_AND_ASSIGN(
+        std::unique_ptr<xla::PjRtLoadedExecutable> loaded_executable,
+        CompileAndLoadMlirModule(
+            *client_, MakeSumOfArgumentsModule(num_arguments, donated_argument),
+            xla::CompileOptions()));
+    TT_ASSERT_OK_AND_ASSIGN(
+        const SharedLoadedExecutableWithMetadata executable,
+        LoadedExecutableWithMetadata::MakeShared(std::move(loaded_executable)));
+
+    EXPECT_THAT(executable->donated_parameters(),
+                ElementsAre(donated_argument));
+    EXPECT_THAT(
+        LoadedExecutableWithMetadata::WithArgumentIndices(executable, {})
+            ->donated_parameters(),
+        ElementsAre(donated_argument));
+  }
+}
+
 TEST_F(TupleArgumentsTest, TuplesExplicitArgumentLayouts) {
   xla::Shape shape = xla::ShapeUtil::MakeShape(xla::F32, {128, 128});
   *shape.mutable_layout() = xla::LayoutUtil::MakeLayout({1, 0});

@@ -27,6 +27,7 @@
 #include <vector>
 
 #include "absl/base/nullability.h"
+#include "absl/container/flat_hash_set.h"
 #include "absl/container/inlined_vector.h"
 #include "absl/log/absl_check.h"
 #include "absl/log/absl_log.h"
@@ -319,7 +320,8 @@ absl::StatusOr<PjRtBufferPointers> Execute(
     absl::Span<const Shape> logical_output_shapes,
     const ArgumentLayoutValidation layout_validation,
     absl::Span<const xla::Shape* absl_nullable const> known_argument_shapes,
-    const BufferDonationPolicy donation_policy) {
+    const BufferDonationPolicy donation_policy,
+    absl::flat_hash_set<int> non_donatable_parameters) {
   tsl::profiler::TraceMe trace("Execute");
   xla::ExecuteOptions execute_options{.strict_shape_checking = true};
 
@@ -334,6 +336,23 @@ absl::StatusOr<PjRtBufferPointers> Execute(
   if (donation_policy == BufferDonationPolicy::kSuppress) {
     SuppressDonation(unbounded_dynamic_meta, argument_buffers.size(),
                      execute_options);
+  } else if (!non_donatable_parameters.empty()) {
+    if (unbounded_dynamic_meta.has_value()) {
+      execute_options.non_donatable_input_indices.reserve(
+          non_donatable_parameters.size());
+      for (const int logical_idx : non_donatable_parameters) {
+        if (logical_idx >= 0 &&
+            static_cast<size_t>(logical_idx) <
+                unbounded_dynamic_meta->logical_input_to_pjrt_param.size()) {
+          execute_options.non_donatable_input_indices.insert(
+              static_cast<int>(unbounded_dynamic_meta
+                                   ->logical_input_to_pjrt_param[logical_idx]));
+        }
+      }
+    } else {
+      execute_options.non_donatable_input_indices =
+          std::move(non_donatable_parameters);
+    }
   }
   if (unbounded_dynamic_meta) {
     TT_ASSIGN_OR_RETURN(

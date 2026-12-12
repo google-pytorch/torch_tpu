@@ -132,6 +132,43 @@ def _track_op_overload(
       aliases[n] = aliases.get(n, set()) | source
 
 
+def _track_while_loop(
+    node: torch.fx.Node,
+    aliases: dict[torch.fx.Node, set[torch.fx.Node]],
+    mutated: set[torch.fx.Node],
+) -> None:
+  """Records aliasing and mutations for `torch.ops.higher_order.while_loop`.
+
+  `while_loop` produces fresh carry outputs (never aliasing its inputs). When
+  `mutated_arg_indices` is empty, loop-invariant `additional_inputs` are never
+  mutated or donated, whereas `carried_inputs` remain conservatively marked
+  mutated because TPU lowering may donate a carry when `body_fn` marks it
+  `jax.buffer_donor = true`. Falls back conservatively if the call shape is
+  unexpected or `mutated_arg_indices` is non-empty.
+  """
+  if (
+      len(node.args) != 4
+      or any(k != "mutated_arg_indices" for k in node.kwargs)
+      or node.kwargs.get("mutated_arg_indices", "") != ""
+  ):
+    aliases[node] = _aliased(aliases, node.all_input_nodes)
+    mutated |= aliases[node]
+    return
+
+  carried = node.args[2]
+  additional = node.args[3]
+  if not isinstance(carried, (tuple, list)) or not isinstance(
+      additional, (tuple, list)
+  ):
+    aliases[node] = _aliased(aliases, node.all_input_nodes)
+    mutated |= aliases[node]
+    return
+
+  aliases[node] = set()
+  for carry in carried:
+    mutated.update(_aliased(aliases, carry))
+
+
 def _find_mutated_placeholders(
     graph: torch.fx.Graph, output_node: torch.fx.Node
 ) -> Set[torch.fx.Node]:
@@ -175,6 +212,11 @@ def _find_mutated_placeholders(
       # `getitem` picks an element of a list or tuple, such as one result of
       # `split`. It shares that element's storage but writes nothing.
       aliases[node] = _aliased(aliases, node.all_input_nodes)
+    elif (
+        node.op == "call_function"
+        and node.target is torch.ops.higher_order.while_loop
+    ):
+      _track_while_loop(node, aliases, mutated)
     else:
       # Other targets have no schema to read: higher-order ops such as
       # `auto_functionalized`, Python callables, `call_module` and `call_method`

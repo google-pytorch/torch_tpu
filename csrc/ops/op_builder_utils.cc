@@ -101,17 +101,6 @@ std::complex<T> ToStdComplex(const c10::complex<T>& complex_value) {
   return std::complex<T>(complex_value.real(), complex_value.imag());
 }
 
-[[nodiscard]] std::string FormatElementTypeForError(
-    const mlir::Type element_type) {
-  if (const absl::StatusOr<mlir::ElementType> converted_element_type =
-          ConvertTo<mlir::ElementType>(element_type);
-      converted_element_type.ok()) {
-    return std::string(
-        torch_tpu::FormatElementTypeForError(*converted_element_type));
-  }
-  return ToString(element_type);
-}
-
 [[nodiscard]] std::string FormatTensorForError(
     const mlir::RankedTensorType type, const stablehlo::Dimensions& dims) {
   return absl::StrCat("a ", FormatElementTypeForError(type.getElementType()),
@@ -927,7 +916,7 @@ absl::StatusOr<mlir::DenseElementsAttr> MakeConstantAttr(
   }
   return TT_ERROR(error::kInvalidArgument)
          << "unsupported scalar constant dtype "
-         << torch_tpu::FormatElementTypeForError(element_type);
+         << FormatElementTypeForError(element_type);
 }
 
 }  // namespace
