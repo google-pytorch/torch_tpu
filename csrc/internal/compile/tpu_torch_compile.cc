@@ -273,7 +273,7 @@ at::Tensor MakePlaceholderLikeImpl(const at::Tensor& arg_tensor,
     // If given, traced ops see the on-device layout of the argument.
     if (layout.has_value()) {
       TT_ASSIGN_OR_THROW(const DeviceBufferRef buffer_ref,
-                         GetBuffer(placeholder));
+                         PeekBaseBuffer(placeholder));
       ValidateCustomLayout(*layout, placeholder, /*arg_index=*/0);
       buffer_ref.set_layout(std::move(*layout));
     }
@@ -312,7 +312,7 @@ at::Tensor MakePlaceholderLikeImpl(const at::Tensor& arg_tensor,
   // If given, traced ops see the on-device layout of the argument.
   if (layout.has_value()) {
     TT_ASSIGN_OR_THROW(const DeviceBufferRef buffer_ref,
-                       GetBuffer(base_tensor));
+                       PeekBaseBuffer(base_tensor));
     ValidateCustomLayout(*layout, base_tensor, /*arg_index=*/0);
     buffer_ref.set_layout(std::move(*layout));
   }
