@@ -16,6 +16,7 @@
 
 #include "csrc/ops/experimental/ragged_all_to_all/ragged_all_to_all_aten_kernels.h"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -48,7 +49,11 @@
 #include "csrc/distributed/process_group_tpu.h"
 #include "csrc/distributed/utils.h"
 #include "csrc/eager/device_buffer.h"
+#include "csrc/eager/eager_mode.h"
+#include "csrc/eager/graph_capture_state.h"
+#include "csrc/eager/materialize.h"
 #include "csrc/eager/op_dispatcher.h"
+#include "csrc/eager/structured_log_buffer.h"
 #include "csrc/eager/tensor_to_buffer.h"
 #include "csrc/ops/experimental/ragged_all_to_all/ragged_all_to_all_builder.h"
 #include "csrc/ops/macros/kernel.h"
@@ -115,6 +120,29 @@ static absl::StatusOr<DeviceBufferRef> RaggedAllToAllCommon(
   TT_ASSIGN_OR_RETURN(ProcessGroupTpu * pg,
                       GetProcessGroupTpu(process_group_name));
 
+  // Materialize `operand` and `output` before dispatching, as
+  // `ProcessGroupTpu::AllToAllBaseUnevenSplits` does. Otherwise a pending
+  // constant `output` (e.g. `torch.zeros(..., device="tpu")`) is inlined into
+  // the collective's program rather than split out by
+  // `OpSplitMode::kSplitBoth`. On TPUs with SparseCore, XLA can then start the
+  // collective while TensorCore is still running the fill, which overwrites
+  // slices already written by peers. Materializing a buffer that is already
+  // materialized is a no-op.
+  //
+  // Skipped during FX tracing, where nothing runs on the device and
+  // placeholders cannot be materialized, and during graph capture, where
+  // materializing invalidates the capture.
+  // TODO(pianpwk): Both of those paths still build the fill and the collective
+  // into one program, so they may hit the same race.
+  if (GetEagerMode() != EagerMode::kInternalCompileFxGraph &&
+      !IsGraphCaptureActive()) {
+    TT_ASSIGN_OR_RETURN(
+        const std::vector<DeviceBufferRef> operand_output_buffers,
+        GetBuffers(std::array<at::Tensor, 2>{operand, output}));
+    TT_RETURN_IF_ERROR(Materialize(operand_output_buffers,
+                                   MaterializationReason::kDistributedOp));
+  }
+
   auto op_builder = [device_groups = pg->GetReplicaGroups()](
                         FixedSizeSpan<mlir::MlirOp, 6> inputs)
       -> absl::StatusOr<mlir::MlirOp> {
@@ -135,6 +163,7 @@ static absl::StatusOr<DeviceBufferRef> RaggedAllToAllCommon(
       {.out_dtype = out_dtype,
        .out_dims = CopyIntVector(output.sizes()),
        .op_param_cache_keys = std::move(param_keys),
+       .split_mode = GetCollectiveSplitMode(),
        .device_assignment = pg->device_assignment()});
 }
 
