@@ -46,6 +46,7 @@ torch_tpu_cc_library(
         "//csrc/common:layout_utils",
         "//csrc/common:shape",
         "//csrc/common:utils",
+        "//csrc/common:warnings",
         "//csrc/eager:device_buffer",
         "//csrc/eager:device_buffer_utils",
         "//csrc/eager:eager_mode",

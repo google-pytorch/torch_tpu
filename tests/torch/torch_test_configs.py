@@ -927,7 +927,6 @@ TEST_EXCLUSIONS: Final[_TestExclusions] = {
             "test_copy_all_dtypes_and_devices": "*",
             "test_copy_math_view": "*",
             "test_copy_mem_overlap": "*",
-            "test_copy_out_validation_order": "*",
             "test_copy_transpose_math_view": "*",
             "test_corrcoef": "*",
             "test_cov": "*",
