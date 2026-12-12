@@ -2192,6 +2192,9 @@ class CompiledExecutableRunner {
                                      exec_output_shapes);
 
       const size_t num_gens = generators.size();
+      TT_CHECK_THROW(outputs.size() >= num_gens, error::kInvalidArgument)
+          << "expected compiled executable to return at least " << num_gens
+          << " generator state outputs, got " << outputs.size();
       user_outputs_count = outputs.size() - num_gens;
       for (size_t i = 0; i < num_gens; ++i) {
         PySetDeviceStateTensor(generators[i],
