@@ -39,6 +39,7 @@
 #include "absl/strings/str_cat.h"
 #include "absl/types/span.h"
 #include "c10/core/Device.h"
+#include "c10/core/StorageImpl.h"
 #include "c10/util/ArrayRef.h"
 #include "csrc/common/cache_key.h"
 #include "csrc/common/compilation.h"
@@ -50,10 +51,12 @@
 #include "csrc/common/mlir_error_utils.h"
 #include "csrc/common/shape.h"
 #include "csrc/common/to_string.h"
+#include "csrc/common/utils.h"
 #include "csrc/eager/current_stream.h"
 #include "csrc/eager/device_assignment.h"
 #include "csrc/eager/device_buffer.h"
 #include "csrc/eager/device_buffer_utils.h"
+#include "csrc/eager/op_dispatcher.h"
 #include "csrc/eager/tensor_to_buffer.h"
 #include "csrc/ops/op_builder_utils.h"
 #include "csrc/ops/op_names.h"
@@ -86,7 +89,6 @@
 #include "torch/headeronly/core/DeviceType.h"
 #include "tsl/platform/fingerprint.h"
 #include "xla/mlir/utils/error_util.h"
-#include "xla/shape.h"
 
 namespace torch_tpu {
 namespace {
@@ -312,8 +314,8 @@ absl::StatusOr<mlir::func::FuncOp> LookupAndValidateModuleStructure(
       << label << " @main attributes are not yet supported";
   for (unsigned i = 0; i < main_func.getNumArguments(); ++i) {
     const mlir::DictionaryAttr arg_attrs = main_func.getArgAttrDict(i);
-    // TODO: b/586640131 - Forward `jax.buffer_donor` for carry donation in
-    // follow-up CL; ignore it here so traced donating bodies are not rejected.
+    // Allow `jax.buffer_donor` on `@main` arguments so carry donation can be
+    // forwarded from `body_module` in `ExtractDonatedCarryIndices`.
     const bool has_unsupported_arg_attr =
         arg_attrs != nullptr &&
         llvm::any_of(arg_attrs, [](const mlir::NamedAttribute attr) {
@@ -467,6 +469,73 @@ absl::Status PopulateWhileRegion(
   mlir::stablehlo::ReturnOp::create(op_builder, terminator->getLoc(),
                                     return_values);
   return absl::OkStatus();
+}
+
+// Extracts carry input indices eligible for buffer donation to the outer
+// compilation. Only carry indices `0 <= i < carries.size()` marked with
+// `jax.buffer_donor = true` on `body_main` are considered; loop-invariant
+// `additional_inputs` are read across iterations and never donated.
+//
+// Donation requires carry `i` to be non-empty, non-negated, and backed
+// directly by its full base buffer (slices, offsets, reshapes, and conjugate or
+// dtype-reinterpreting views reach the loop through a deferred view op), and to
+// not alias any other carry or additional input via either `DeviceBufferRef` or
+// `c10::StorageImpl*` (protecting disjoint views over a shared storage such as
+// `pool[:N]` and `pool[N:]`).
+[[nodiscard]] bool AliasesOtherLoopInput(
+    const size_t index, const c10::StorageImpl* const storage_impl,
+    const absl::Span<const at::Tensor> carries,
+    const absl::Span<const at::Tensor> additional_inputs,
+    const absl::Span<const DeviceBufferRef> input_refs) {
+  const size_t num_carries = carries.size();
+  for (size_t j = 0; j < input_refs.size(); ++j) {
+    if (j == index) {
+      continue;
+    }
+    if (input_refs[j] == input_refs[index]) {
+      return true;
+    }
+    const at::Tensor& other =
+        (j < num_carries) ? carries[j] : additional_inputs[j - num_carries];
+    if (other.has_storage() &&
+        other.storage().unsafeGetStorageImpl() == storage_impl) {
+      return true;
+    }
+  }
+  return false;
+}
+
+absl::StatusOr<Indices> ExtractDonatedCarryIndices(
+    mlir::func::FuncOp body_main, const absl::Span<const at::Tensor> carries,
+    const absl::Span<const at::Tensor> additional_inputs,
+    const absl::Span<const DeviceBufferRef> input_refs) {
+  Indices donated_indices;
+  const size_t num_carries = carries.size();
+  for (size_t i = 0; i < num_carries; ++i) {
+    const mlir::BoolAttr donor =
+        body_main.getArgAttrOfType<mlir::BoolAttr>(i, "jax.buffer_donor");
+    if (!donor || !donor.getValue()) {
+      continue;
+    }
+    const at::Tensor& carry = carries[i];
+    if (carry.is_neg() || !TensorHasTrivialLayout(carry)) {
+      continue;
+    }
+    // Compare buffers rather than `storage().nbytes()` with `nbytes()`: the
+    // storage of a packed sub-byte carry (e.g. `float4_e2m1fn_x2`) spans its
+    // unpacked device buffer, and a full-storage view still needs a view op.
+    TT_ASSIGN_OR_RETURN(const std::optional<DeviceBufferRef> base,
+                        PeekBufferWithoutCreatingView(carry));
+    if (!base.has_value()) {
+      continue;
+    }
+    if (!AliasesOtherLoopInput(i, carry.storage().unsafeGetStorageImpl(),
+                               carries, additional_inputs, input_refs)) {
+      donated_indices.push_back(static_cast<int64_t>(i));
+    }
+  }
+  internal::FilterCowDonatedIndices(carries, donated_indices);
+  return donated_indices;
 }
 
 absl::StatusOr<DynamicMlirOpResults> BuildWhileLoop(
@@ -694,6 +763,10 @@ std::vector<at::Tensor> PyCreateWhileLoopOp(
   TT_ASSIGN_OR_THROW(std::string body_bytecode,
                      SerializeBytecode(body_module->get()));
 
+  TT_ASSIGN_OR_THROW(Indices donated_indices,
+                     ExtractDonatedCarryIndices(body_main, carries,
+                                                additional_inputs, input_refs));
+
   auto op_builder = [cond_bytecode = std::move(cond_bytecode),
                      body_bytecode = std::move(body_bytecode),
                      num_carries](mlir::MlirBuilder& builder,
@@ -711,6 +784,7 @@ std::vector<at::Tensor> PyCreateWhileLoopOp(
           .op_param_cache_keys = std::move(op_param_cache_keys),
           .inputs = std::move(input_refs),
           .output_shapes = std::move(output_shapes),
+          .donated_indices = std::move(donated_indices),
       }));
 
   std::vector<at::Tensor> result_tensors;

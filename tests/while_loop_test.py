@@ -14,16 +14,23 @@
 
 """Single-chip TPU tests for `torch._higher_order_ops.while_loop`."""
 
+import gc
+import operator
 from unittest import mock
-
 from absl.testing import absltest
 from absl.testing import parameterized
+import jax
 import torch
 from torch._higher_order_ops import while_loop
+from torch._subclasses import fake_tensor
 import torch.export
+from torch.fx.experimental import symbolic_shapes
 from torch_tpu._internal import execution_mode
+from torch_tpu._internal import pallas
 from torch_tpu._internal import testing as tt_testing
+from torch_tpu._internal.compile import compiler
 from torch_tpu._internal.compile import debug as tpu_debug
+from torch_tpu._internal.compile import split_compiler
 from torch_tpu._internal.compile import tpu_torch_compile
 from torch_tpu._internal.device import _device_ops_backend
 from torch_tpu._internal.utils import test_utils as utils
@@ -1294,6 +1301,664 @@ class WhileLoopTest(seed_test_utils.RepeatableTest):
                 out_fp4.view(torch.uint8).cpu(), raw_cpu.view(torch.uint8)
             )
         )
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="fp32_384mib",
+          dtype=torch.float32,
+          kv_shape=(32, 32, 128, 768),
+          op_name="while_loop_test::kv_update_fp32",
+      ),
+      dict(
+          testcase_name="fp8_384mib",
+          dtype=torch.float8_e4m3fn,
+          kv_shape=(32, 32, 128, 3072),
+          op_name="while_loop_test::kv_update_fp8",
+      ),
+  )
+  def test_pallas_donated_carry_emits_buffer_donor_and_avoids_hbm_copy(
+      self, dtype: torch.dtype, kv_shape: tuple[int, ...], op_name: str
+  ):
+    """Carry buffer donation keeps 384 MiB paged KV-cache updates in-place."""
+
+    def _kv_update_jax(
+        kv: jax.Array, update: jax.Array, slot: jax.Array
+    ) -> jax.Array:
+      return jax.lax.dynamic_update_slice(kv, update, (slot, 0, 0, 0))
+
+    kv_update = pallas.jax_op(op_name, _kv_update_jax, donate_argnums=(0,))
+    steps = 4
+
+    def decode_loop(step0, kv, update_slice):
+      def cond_fn(s, k):
+        del k
+        return s < steps
+
+      def body_fn(s, k):
+        next_k = kv_update(k, update_slice, s)
+        return s + 1, next_k
+
+      return while_loop(cond_fn, body_fn, (step0, kv))
+
+    debugs: list[tpu_debug.TpuCompileDebug] = []
+    compiled = torch.compile(
+        decode_loop,
+        backend="tpu",
+        fullgraph=True,
+        dynamic=False,
+        options={"serializable": False, "debug_callback": debugs.append},
+    )
+
+    # Allocate a 384 MiB KV cache directly in `dtype` on TPU HBM (never
+    # allocate a larger fp32 temporary or transfer the full buffer to CPU).
+    kv = torch.zeros(kv_shape, dtype=dtype, device=self.device)
+    self.assertEqual(kv.nbytes, 384 * 1024 * 1024)
+    update_slice = torch.full(
+        (1, *kv_shape[1:]), 2.0, dtype=dtype, device=self.device
+    )
+    step0 = torch.tensor(0, dtype=torch.int32, device=self.device)
+
+    # Warmup compile + first run.
+    out_step, kv = compiled(step0, kv, update_slice)
+    torch.accelerator.synchronize()
+    gc.collect()
+
+    self.assertLen(debugs, 1)
+    mlir_text = debugs[0].stablehlo_forward_text[0]
+    self.assertIn("stablehlo.while", mlir_text)
+    self.assertIn("jax.buffer_donor = true", mlir_text)
+
+    # Steady-state measurement: reusing the 384 MiB KV buffer in-place must
+    # stay well below +48 MiB (< 12.5% of buffer size).
+    torch.accelerator.reset_peak_memory_stats()
+    base_mem = torch.accelerator.memory_allocated()
+    out_step, kv = compiled(step0, kv, update_slice)
+    torch.accelerator.synchronize()
+    peak_mem = torch.accelerator.max_memory_allocated()
+    extra_mem = peak_mem - base_mem
+    self.assertLess(
+        extra_mem,
+        kv.nbytes // 8,
+        f"Expected donated carry peak HBM overhead < {kv.nbytes // 8} bytes, "
+        f"got {extra_mem} bytes (base={base_mem}, peak={peak_mem})",
+    )
+
+    utils.assert_close(out_step.cpu(), torch.tensor(steps, dtype=torch.int32))
+    # Verify updated pages [0..steps-1] hold 2.0 and untouched page `steps` is 0.
+    for slot in range(steps):
+      utils.assert_close(
+          kv[slot, 0, 0, :8].to(torch.float32).cpu(),
+          torch.full((8,), 2.0),
+      )
+    utils.assert_close(
+        kv[steps, 0, 0, :8].to(torch.float32).cpu(),
+        torch.zeros((8,)),
+    )
+
+  def test_pallas_donated_carry_eager_and_zero_trip(self):
+    """Eager carry donation avoids HBM copies and handles zero-trip loops."""
+
+    def _kv_update_jax(
+        kv: jax.Array, update: jax.Array, slot: jax.Array
+    ) -> jax.Array:
+      return jax.lax.dynamic_update_slice(kv, update, (slot, 0, 0, 0))
+
+    kv_update = pallas.jax_op(
+        "while_loop_test::kv_update_eager", _kv_update_jax, donate_argnums=(0,)
+    )
+    kv_shape = (16, 16, 128, 1024)  # 128 MiB fp32
+    steps = 3
+
+    def run_eager(step_init, kv_buf, update_slice):
+      return torch.ops.higher_order.while_loop(
+          lambda s, k, upd: s < steps,
+          lambda s, k, upd: (s + 1, kv_update(k, upd, s)),
+          (step_init, kv_buf),
+          (update_slice,),
+      )
+
+    kv = torch.zeros(kv_shape, dtype=torch.float32, device=self.device)
+    self.assertEqual(kv.nbytes, 128 * 1024 * 1024)
+    update_slice = torch.full(
+        (1, *kv_shape[1:]), 3.0, dtype=torch.float32, device=self.device
+    )
+    step0 = torch.tensor(0, dtype=torch.int32, device=self.device)
+
+    # Warmup compile + first strict eager run.
+    with execution_mode.set_eager_mode(execution_mode.EagerMode.DEFER_NEVER):
+      out_step, kv = run_eager(step0, kv, update_slice)
+    torch.accelerator.synchronize()
+    gc.collect()
+
+    # Steady-state eager donation stays well below +16 MiB (< 12.5% of buffer).
+    torch.accelerator.reset_peak_memory_stats()
+    base_mem = torch.accelerator.memory_allocated()
+    with execution_mode.set_eager_mode(execution_mode.EagerMode.DEFER_NEVER):
+      out_step, kv = run_eager(step0, kv, update_slice)
+    torch.accelerator.synchronize()
+    peak_mem = torch.accelerator.max_memory_allocated()
+    extra_mem = peak_mem - base_mem
+    self.assertLess(
+        extra_mem,
+        kv.nbytes // 8,
+        f"Expected eager donated carry peak HBM overhead < {kv.nbytes // 8}"
+        f" bytes, got {extra_mem} bytes (base={base_mem}, peak={peak_mem})",
+    )
+    utils.assert_close(out_step.cpu(), torch.tensor(steps, dtype=torch.int32))
+    utils.assert_close(kv[0, 0, 0, :8].cpu(), torch.full((8,), 3.0))
+    utils.assert_close(kv[steps, 0, 0, :8].cpu(), torch.zeros((8,)))
+
+    def _add_jax(a: jax.Array, b: jax.Array) -> jax.Array:
+      return a + b
+
+    donating_add = pallas.jax_op(
+        "while_loop_test::donating_add_zero_trip",
+        _add_jax,
+        donate_argnums=(0,),
+    )
+    # Zero-trip donating loop returns the initial carry values intact.
+    for compiled in (False, True):
+      with self.subTest(case="zero_trip", compiled=compiled):
+        init_x = torch.full(
+            (4, 4), 5.0, dtype=torch.float32, device=self.device
+        )
+        init_s = torch.tensor(steps, dtype=torch.int32, device=self.device)
+        delta = torch.ones((4, 4), dtype=torch.float32, device=self.device)
+
+        def zero_trip_fn(s0, x0, d):
+          return torch.ops.higher_order.while_loop(
+              lambda s, x, inc: s < steps,
+              lambda s, x, inc: (s + 1, donating_add(x, inc)),
+              (s0, x0),
+              (d,),
+          )
+
+        z_step, z_out = self._run(
+            zero_trip_fn, init_s, init_x, delta, compiled=compiled
+        )
+        utils.assert_close(z_step.cpu(), torch.tensor(steps, dtype=torch.int32))
+        utils.assert_close(z_out.cpu(), torch.full((4, 4), 5.0))
+
+    # Non-donating loop leaves the caller's original carry intact in both modes.
+    for compiled in (False, True):
+      with self.subTest(case="non_donating", compiled=compiled):
+        orig_x = torch.full(
+            (4, 4), 7.0, dtype=torch.float32, device=self.device
+        )
+        out_s, out_x = self._run(
+            lambda s, x: torch.ops.higher_order.while_loop(
+                lambda si, xi: si < 2,
+                lambda si, xi: (si + 1, xi + 1.0),
+                (s, x),
+                (),
+            ),
+            step0,
+            orig_x,
+            compiled=compiled,
+        )
+        utils.assert_close(out_s.cpu(), torch.tensor(2, dtype=torch.int32))
+        utils.assert_close(out_x.cpu(), torch.full((4, 4), 9.0))
+        utils.assert_close(orig_x.cpu(), torch.full((4, 4), 7.0))
+
+  def test_donated_carry_consumes_input_buffer(self):
+    """Donated carries consume the caller's buffer in eager and compiled modes."""
+
+    def _add_jax(a: jax.Array, b: jax.Array) -> jax.Array:
+      return a + b
+
+    donating_add = pallas.jax_op(
+        "while_loop_test::donating_add_consumes_input",
+        _add_jax,
+        donate_argnums=(0,),
+    )
+    donated_re = (
+        r"Buffer has been deleted or donated|cannot start a device to host copy"
+        r" from a donated or deleted buffer"
+    )
+    step0 = torch.tensor(0, dtype=torch.int32, device=self.device)
+    delta = torch.ones((4,), dtype=torch.float32, device=self.device)
+
+    def run_loop(s0, x, d, limit):
+      return torch.ops.higher_order.while_loop(
+          lambda s, a, inc: s < limit,
+          lambda s, a, inc: (s + 1, donating_add(a, inc)),
+          (s0, x),
+          (d,),
+      )
+
+    # 1. Eager donating loops consume a materialized caller carry in every
+    # eager mode.
+    for mode in (
+        execution_mode.EagerMode.DEFER_NEVER,
+        execution_mode.EagerMode.DEFER_AND_FUSE,
+        execution_mode._EagerMode.INTERNAL_DEFER_ALL,
+    ):
+      with self.subTest(mode=mode.name):
+        with execution_mode.set_eager_mode(mode):
+          x_eager = torch.zeros((4,), dtype=torch.float32, device=self.device)
+          # Materialize the carry: deferred modes fuse a still-deferred carry
+          # into the loop's program instead of donating it.
+          x_eager.cpu()
+          _, out_eager = run_loop(step0, x_eager, delta, limit=2)
+        utils.assert_close(out_eager.cpu(), torch.full((4,), 2.0))
+        with self.assertRaisesRegex(  # ASSERT_RAISES_OK=verifies donated buffer consumption
+            RuntimeError, donated_re
+        ):
+          x_eager.cpu()
+
+    # 2. Eager zero-trip donating loops still consume the caller's carry, and
+    # caller-held views sharing the carry's StorageImpl are consumed with it
+    # (eager exclusivity checks storages, not views).
+    with execution_mode.set_eager_mode(execution_mode.EagerMode.DEFER_NEVER):
+      x_zero = torch.full((2, 4), 5.0, dtype=torch.float32, device=self.device)
+      v_zero = x_zero[0]
+      _, out_zero = run_loop(step0, x_zero, delta, limit=0)
+    utils.assert_close(out_zero.cpu(), torch.full((2, 4), 5.0))
+    with self.assertRaisesRegex(  # ASSERT_RAISES_OK=verifies donated buffer consumption
+        RuntimeError, donated_re
+    ):
+      x_zero.cpu()
+    with self.assertRaisesRegex(  # ASSERT_RAISES_OK=verifies donated buffer consumption
+        RuntimeError, donated_re
+    ):
+      v_zero.cpu()
+
+    # 3. Compiled donating loops consume the passed buffer unconditionally,
+    # including when a shallow clone shares the underlying device buffer.
+    # TODO: b/595969415 - Known limitation matching compiled Pallas donation:
+    # torch.compile emits jax.buffer_donor unconditionally without a runtime
+    # storage-exclusivity check.
+    compiled = torch.compile(
+        lambda s0, x, d: run_loop(s0, x, d, limit=2),
+        backend="tpu",
+        fullgraph=True,
+        dynamic=False,
+    )
+    x_comp = torch.zeros((4,), dtype=torch.float32, device=self.device)
+    x_comp_clone = x_comp.clone()
+    _, out_comp = compiled(step0, x_comp, delta)
+    utils.assert_close(out_comp.cpu(), torch.full((4,), 2.0))
+    with self.assertRaisesRegex(  # ASSERT_RAISES_OK=verifies donated buffer consumption
+        RuntimeError, donated_re
+    ):
+      x_comp.cpu()
+    with self.assertRaisesRegex(  # ASSERT_RAISES_OK=verifies donated buffer consumption
+        RuntimeError, donated_re
+    ):
+      x_comp_clone.cpu()
+
+  def test_eager_donation_elides_for_clone_and_cow(self):
+    """Eager donation elides when another live storage or COW clone shares it."""
+
+    def _add_jax(a: jax.Array, b: jax.Array) -> jax.Array:
+      return a + b
+
+    donating_add = pallas.jax_op(
+        "while_loop_test::donating_add_clone_elision",
+        _add_jax,
+        donate_argnums=(0,),
+    )
+    step0 = torch.tensor(0, dtype=torch.int32, device=self.device)
+    delta = torch.ones((4,), dtype=torch.float32, device=self.device)
+
+    for mode in (
+        execution_mode.EagerMode.DEFER_NEVER,
+        execution_mode.EagerMode.DEFER_AND_FUSE,
+        execution_mode._EagerMode.INTERNAL_DEFER_ALL,
+    ):
+      with self.subTest(mode=mode.name):
+        with execution_mode.set_eager_mode(mode):
+          x_shared = torch.full(
+              (4,), 3.0, dtype=torch.float32, device=self.device
+          )
+          # Materialize the carry so deferred modes check it for donation
+          # rather than fusing it into the loop's program.
+          x_shared.cpu()
+          x_clone = x_shared.clone()
+          _, out_shared = torch.ops.higher_order.while_loop(
+              lambda s, a, d: s < 2,
+              lambda s, a, d: (s + 1, donating_add(a, d)),
+              (step0, x_shared),
+              (delta,),
+          )
+        utils.assert_close(out_shared.cpu(), torch.full((4,), 5.0))
+        utils.assert_close(x_shared.cpu(), torch.full((4,), 3.0))
+        utils.assert_close(x_clone.cpu(), torch.full((4,), 3.0))
+
+    # Copy-on-write lazy clone keeps live_data_ptrs == 1, so FilterCowDonated
+    # must elide donation to protect both handles.
+    with execution_mode.set_eager_mode(execution_mode.EagerMode.DEFER_NEVER):
+      x_cow = torch.full((4,), 4.0, dtype=torch.float32, device=self.device)
+      y_cow = torch._lazy_clone(x_cow)
+      _, out_cow = torch.ops.higher_order.while_loop(
+          lambda s, a, d: s < 2,
+          lambda s, a, d: (s + 1, donating_add(a, d)),
+          (step0, x_cow),
+          (delta,),
+      )
+    utils.assert_close(out_cow.cpu(), torch.full((4,), 6.0))
+    utils.assert_close(x_cow.cpu(), torch.full((4,), 4.0))
+    utils.assert_close(y_cow.cpu(), torch.full((4,), 4.0))
+
+  def test_compiled_donating_while_loop_returning_carry_placeholder(self):
+    """SplitCompiler keeps returned carry placeholders valid under donation."""
+
+    def _add_jax(a: jax.Array, b: jax.Array) -> jax.Array:
+      return a + b
+
+    donating_add = pallas.jax_op(
+        "while_loop_test::donating_add_returned_carry",
+        _add_jax,
+        donate_argnums=(0,),
+    )
+
+    class _CondMod(torch.nn.Module):
+
+      def forward(self, s, k, d):
+        del k, d
+        return s < 2
+
+    class _BodyMod(torch.nn.Module):
+
+      def forward(self, s, k, d):
+        return (
+            s + 1,
+            torch.ops.while_loop_test.donating_add_returned_carry.default(k, d),
+        )
+
+    del donating_add
+    cond_gm = torch.fx.symbolic_trace(_CondMod())
+    body_gm = torch.fx.symbolic_trace(_BodyMod())
+    root = torch.nn.Module()
+    root.add_module("cond_fn", cond_gm)
+    root.add_module("body_fn", body_gm)
+    graph = torch.fx.Graph()
+    p_step = graph.placeholder("step")
+    p_kv = graph.placeholder("kv")
+    p_delta = graph.placeholder("delta")
+    g_cond = graph.get_attr("cond_fn")
+    g_body = graph.get_attr("body_fn")
+    loop_out = graph.call_function(
+        torch.ops.higher_order.while_loop,
+        (g_cond, g_body, (p_step, p_kv), (p_delta,)),
+    )
+    out_step_node = graph.call_function(operator.getitem, (loop_out, 0))
+    out_kv_node = graph.call_function(operator.getitem, (loop_out, 1))
+    graph.output((out_step_node, out_kv_node, p_kv, p_delta))
+    gm = torch.fx.GraphModule(root, graph)
+
+    step0 = torch.tensor(0, dtype=torch.int32, device=self.device)
+    kv = torch.full((2, 4), 1.0, dtype=torch.float32, device=self.device)
+    delta = torch.full((2, 4), 2.0, dtype=torch.float32, device=self.device)
+
+    with fake_tensor.FakeTensorMode(
+        shape_env=symbolic_shapes.ShapeEnv()
+    ) as fake_mode:
+      fake_inputs = tuple(
+          fake_mode.from_tensor(t, static_shapes=True)
+          for t in (step0, kv, delta)
+      )
+      executable = split_compiler.SplitCompiler(compiler.StaticCompiler())(
+          gm, fake_inputs
+      )
+    out_step, out_kv, returned_kv, returned_delta = executable(step0, kv, delta)
+    utils.assert_close(out_step.cpu(), torch.tensor(2, dtype=torch.int32))
+    utils.assert_close(out_kv.cpu(), torch.full((2, 4), 5.0))
+    utils.assert_close(returned_kv.cpu(), torch.full((2, 4), 1.0))
+    self.assertIs(returned_delta, delta)
+    utils.assert_close(returned_delta.cpu(), torch.full((2, 4), 2.0))
+
+    # Positive control: compiling an identical graph without returning `p_kv`
+    # does not clone it, so compiled donation consumes `kv_ctrl`.
+    ctrl_graph = torch.fx.Graph()
+    cp_step = ctrl_graph.placeholder("step")
+    cp_kv = ctrl_graph.placeholder("kv")
+    cp_delta = ctrl_graph.placeholder("delta")
+    cg_cond = ctrl_graph.get_attr("cond_fn")
+    cg_body = ctrl_graph.get_attr("body_fn")
+    c_loop_out = ctrl_graph.call_function(
+        torch.ops.higher_order.while_loop,
+        (cg_cond, cg_body, (cp_step, cp_kv), (cp_delta,)),
+    )
+    c_out_step = ctrl_graph.call_function(operator.getitem, (c_loop_out, 0))
+    c_out_kv = ctrl_graph.call_function(operator.getitem, (c_loop_out, 1))
+    ctrl_graph.output((c_out_step, c_out_kv, cp_delta))
+    ctrl_gm = torch.fx.GraphModule(root, ctrl_graph)
+    kv_ctrl = torch.full((2, 4), 1.0, dtype=torch.float32, device=self.device)
+    with fake_tensor.FakeTensorMode(
+        shape_env=symbolic_shapes.ShapeEnv()
+    ) as fake_mode:
+      fake_inputs = tuple(
+          fake_mode.from_tensor(t, static_shapes=True)
+          for t in (step0, kv_ctrl, delta)
+      )
+      ctrl_exec = split_compiler.SplitCompiler(compiler.StaticCompiler())(
+          ctrl_gm, fake_inputs
+      )
+    c_s, c_kv, _ = ctrl_exec(step0, kv_ctrl, delta)
+    utils.assert_close(c_s.cpu(), torch.tensor(2, dtype=torch.int32))
+    utils.assert_close(c_kv.cpu(), torch.full((2, 4), 5.0))
+    with self.assertRaisesRegex(  # ASSERT_RAISES_OK=verifies donated buffer consumption
+        RuntimeError, r"donated or deleted buffer"
+    ):
+      kv_ctrl.cpu()
+
+  def test_donated_carry_elides_donation_on_aliased_views(self):
+    """Eager donation elides when a carry aliases another carry or input view."""
+
+    def _add_jax(a: jax.Array, b: jax.Array) -> jax.Array:
+      return a + b
+
+    donating_add = pallas.jax_op(
+        "while_loop_test::donating_add_slices", _add_jax, donate_argnums=(0,)
+    )
+    step0 = torch.tensor(0, dtype=torch.int32, device=self.device)
+
+    # Full-storage carry paired with a transposed view of the same storage
+    # (`x` and `x.t()`) must elide donation via the StorageImpl check in
+    # ExtractDonatedCarryIndices (live_data_ptrs() alone would be 1). Construct
+    # via `.to(device)` from a 3x3 CPU tensor so `x` owns a `{3, 3}` base buffer
+    # (not a `{9}` base buffer via `arange(9).reshape(3, 3)`).
+    orig_x = torch.arange(9, dtype=torch.float32).reshape(3, 3)
+    orig_xt = orig_x.t()
+    x = orig_x.to(self.device)
+    x_t = x.t()
+    with execution_mode.set_eager_mode(execution_mode.EagerMode.DEFER_NEVER):
+      out_s2, out_x, out_xt = torch.ops.higher_order.while_loop(
+          lambda s, a, b: s < 2,
+          lambda s, a, b: (s + 1, donating_add(a, b), b + 1.0),
+          (step0, x, x_t),
+          (),
+      )
+    utils.assert_close(x.cpu(), orig_x)
+    utils.assert_close(x_t.cpu(), orig_xt)
+    utils.assert_close(out_s2.cpu(), torch.tensor(2, dtype=torch.int32))
+    utils.assert_close(out_x.cpu(), orig_x + 2 * orig_xt + 1.0)
+    utils.assert_close(out_xt.cpu(), orig_xt + 2.0)
+
+    # Full-storage carry paired with a view passed in `additional_inputs` must
+    # also elide donation via the j >= num_carries StorageImpl check.
+    x2 = orig_x.to(self.device)
+    x2_t = x2.t()
+    with execution_mode.set_eager_mode(execution_mode.EagerMode.DEFER_NEVER):
+      out_s3, out_x2 = torch.ops.higher_order.while_loop(
+          lambda s, a, b: s < 2,
+          lambda s, a, b: (s + 1, donating_add(a, b)),
+          (step0, x2),
+          (x2_t,),
+      )
+    utils.assert_close(x2.cpu(), orig_x)
+    utils.assert_close(out_s3.cpu(), torch.tensor(2, dtype=torch.int32))
+    utils.assert_close(out_x2.cpu(), orig_x + 2 * orig_xt)
+
+  @parameterized.named_parameters(
+      dict(testcase_name="eager_strict", compiled=False),
+      dict(testcase_name="compiled", compiled=True),
+  )
+  def test_nested_donating_while_loop(self, compiled: bool):
+    """Donation propagates through nested while_loops in eager and compiled."""
+
+    def _add_jax(a: jax.Array, b: jax.Array) -> jax.Array:
+      return a + b
+
+    donating_add = pallas.jax_op(
+        "while_loop_test::nested_donating_add",
+        _add_jax,
+        donate_argnums=(0,),
+    )
+
+    def nested_fn(outer_step, buf, inc):
+      def inner_loop(s, b, d):
+        return torch.ops.higher_order.while_loop(
+            lambda is_, ib, id_: is_ < 2,
+            lambda is_, ib, id_: (is_ + 1, donating_add(ib, id_)),
+            (torch.zeros_like(s), b),
+            (d,),
+        )[1]
+
+      return torch.ops.higher_order.while_loop(
+          lambda os, ob, od: os < 2,
+          lambda os, ob, od: (os + 1, inner_loop(os, ob, od)),
+          (outer_step, buf),
+          (inc,),
+      )
+
+    step0 = torch.tensor(0, dtype=torch.int32, device=self.device)
+    buf = torch.full((4,), 1.0, dtype=torch.float32, device=self.device)
+    inc = torch.ones((4,), dtype=torch.float32, device=self.device)
+
+    if compiled:
+      debugs: list[tpu_debug.TpuCompileDebug] = []
+      compiled_fn = torch.compile(
+          nested_fn,
+          backend="tpu",
+          fullgraph=True,
+          dynamic=False,
+          options={"serializable": False, "debug_callback": debugs.append},
+      )
+      out_s, out_buf = compiled_fn(step0, buf, inc)
+      self.assertLen(debugs, 1)
+      self.assertIn(
+          "jax.buffer_donor = true", debugs[0].stablehlo_forward_text[0]
+      )
+      utils.assert_close(out_s.cpu(), torch.tensor(2, dtype=torch.int32))
+      utils.assert_close(out_buf.cpu(), torch.full((4,), 5.0))
+    else:
+      out_s, out_buf = self._run(nested_fn, step0, buf, inc, compiled=False)
+      utils.assert_close(out_s.cpu(), torch.tensor(2, dtype=torch.int32))
+      utils.assert_close(out_buf.cpu(), torch.full((4,), 5.0))
+      with self.assertRaisesRegex(  # ASSERT_RAISES_OK=verifies donated buffer consumption
+          RuntimeError, r"donated or deleted buffer"
+      ):
+        buf.cpu()
+
+  @parameterized.named_parameters(
+      dict(testcase_name="eager_strict", compiled=False),
+      dict(testcase_name="compiled", compiled=True),
+  )
+  def test_rng_with_donating_while_loop(self, compiled: bool):
+    """Carry donation preserves RNG carry determinism without donating RNG."""
+
+    def _add_jax(a: jax.Array, b: jax.Array) -> jax.Array:
+      return a + b
+
+    donating_add = pallas.jax_op(
+        "while_loop_test::rng_donating_add",
+        _add_jax,
+        donate_argnums=(0,),
+    )
+
+    def rng_donating_fn(step0, acc):
+      def cond_fn(s, a):
+        del a
+        return s < 3
+
+      def body_fn(s, a):
+        noise = torch.rand((4,), dtype=torch.float32, device=a.device)
+        return s + 1, donating_add(a, noise)
+
+      return torch.ops.higher_order.while_loop(
+          cond_fn, body_fn, (step0, acc), ()
+      )
+
+    torch.manual_seed(123)
+    ref_s = torch.zeros((), dtype=torch.int32, device=self.device)
+    ref_acc = torch.zeros((4,), dtype=torch.float32, device=self.device)
+    for _ in range(3):
+      ref_acc = ref_acc + torch.rand(
+          (4,), dtype=torch.float32, device=self.device
+      )
+    ref_after = torch.rand((4,), dtype=torch.float32, device=self.device)
+
+    torch.manual_seed(123)
+    acc = torch.zeros((4,), dtype=torch.float32, device=self.device)
+    if compiled:
+      debugs: list[tpu_debug.TpuCompileDebug] = []
+      compiled_fn = torch.compile(
+          rng_donating_fn,
+          backend="tpu",
+          fullgraph=True,
+          dynamic=False,
+          options={"serializable": False, "debug_callback": debugs.append},
+      )
+      out_s, out_acc = compiled_fn(ref_s, acc)
+      self.assertLen(debugs, 1)
+      mlir_text = debugs[0].stablehlo_forward_text[0]
+      self.assertEqual(mlir_text.count("jax.buffer_donor = true"), 1)
+      after = torch.rand((4,), dtype=torch.float32, device=self.device)
+      utils.assert_close(out_s.cpu(), torch.tensor(3, dtype=torch.int32))
+      utils.assert_close(out_acc.cpu(), ref_acc.cpu())
+      utils.assert_close(after.cpu(), ref_after.cpu())
+    else:
+      out_s, out_acc = self._run(rng_donating_fn, ref_s, acc, compiled=False)
+      after = torch.rand((4,), dtype=torch.float32, device=self.device)
+      utils.assert_close(out_s.cpu(), torch.tensor(3, dtype=torch.int32))
+      utils.assert_close(out_acc.cpu(), ref_acc.cpu())
+      utils.assert_close(after.cpu(), ref_after.cpu())
+      with self.assertRaisesRegex(  # ASSERT_RAISES_OK=verifies donated buffer consumption
+          RuntimeError, r"donated or deleted buffer"
+      ):
+        acc.cpu()
+
+  def test_compiled_nn_module_kv_buffer_decode_pattern(self):
+    """Compiled nn.Module KV-buffer decode loop returns updated KV cleanly."""
+
+    def _add_jax(a: jax.Array, b: jax.Array) -> jax.Array:
+      return a + b
+
+    donating_add = pallas.jax_op(
+        "while_loop_test::module_kv_decode_add",
+        _add_jax,
+        donate_argnums=(0,),
+    )
+
+    class _DecodeModule(torch.nn.Module):
+
+      def __init__(self, device: torch.device):
+        super().__init__()
+        self.register_buffer(
+            "kv", torch.ones((4,), dtype=torch.float32, device=device)
+        )
+
+      def forward(self, step0: torch.Tensor, inc: torch.Tensor):
+        out_s, new_kv = while_loop(
+            lambda s, k: s < 3,
+            lambda s, k: (s + 1, donating_add(k, inc)),
+            (step0, self.kv),
+        )
+        self.kv.copy_(new_kv)
+        return out_s, self.kv
+
+    mod = _DecodeModule(self.device)
+    compiled_mod = torch.compile(
+        mod, backend="tpu", fullgraph=True, dynamic=False
+    )
+    step0 = torch.tensor(0, dtype=torch.int32, device=self.device)
+    inc = torch.full((4,), 2.0, dtype=torch.float32, device=self.device)
+    out_s, out_kv = compiled_mod(step0, inc)
+    utils.assert_close(out_s.cpu(), torch.tensor(3, dtype=torch.int32))
+    utils.assert_close(out_kv.cpu(), torch.full((4,), 7.0))
+    utils.assert_close(mod.kv.cpu(), torch.full((4,), 7.0))
 
 
 if __name__ == "__main__":

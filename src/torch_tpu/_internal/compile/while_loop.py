@@ -151,11 +151,12 @@ def _make_traced_placeholders(
     if orig.is_contiguous() or not _has_dense_non_overlapping_strides(
         orig.shape, orig.stride()
     ):
-      # Clone shares the placeholder's DeviceBufferRef while isolating it from
-      # in-place ops inside the traced subgraph. Broadcast, overlapping, and
-      # gapped views also fall back to clone because `force_strides`
-      # (`ContiguousToView`) collapses stride-0 axes, overwrites overlapping
-      # windows, and allocates the full strided span of gapped views.
+      # Clone shares the placeholder's DeviceBufferRef (preserving
+      # jax.buffer_donor) while isolating it from in-place ops inside the traced
+      # subgraph. Broadcast, overlapping, and gapped views also fall back to
+      # clone because `force_strides` (`ContiguousToView`) collapses stride-0
+      # axes, overwrites overlapping windows, and allocates the full strided
+      # span of gapped views.
       traced_inputs.append(placeholder.clone())
     else:
       traced_inputs.append(
@@ -383,7 +384,15 @@ def _handle_while_loop_impl(
     additional_inputs: Sequence[Any],
     mutated_arg_indices: Any = "",
 ) -> tuple[torch.Tensor, ...]:
-  """TPU implementation for `torch.ops.higher_order.while_loop`."""
+  """TPU implementation for `torch.ops.higher_order.while_loop`.
+
+  Note on buffer donation: if `body_fn` donates a carry (for example via
+  `pallas.jax_op(..., donate_argnums=...)`), treat the tensor passed as that
+  carry, and any views of it, as consumed -- even when the loop runs zero
+  iterations -- and use the returned carry instead. `PyCreateWhileLoopOp` in
+  `csrc/internal/compile/dispatch_while_loop.h` documents exactly when
+  donation applies.
+  """
   carried_list, additional_list, device, device_index = _validate_inputs(
       carried_inputs, additional_inputs, mutated_arg_indices
   )

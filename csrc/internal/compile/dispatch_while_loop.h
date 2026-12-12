@@ -42,7 +42,7 @@ absl::StatusOr<bool> HasDynamicShapeWithoutMaterializing(
 //
 // Preconditions (v1):
 // - `carries` is non-empty, and all inputs (`carries` and `additional_inputs`)
-//   live on the same TPU device (`device_index`) without `is_pinned_host()`.
+//   live on the same TPU device without `is_pinned_host()`.
 // - Both `cond_module` and `body_module` have an empty `DeviceAssignment`, no
 //   module or `@main` attributes, no `@main` result attributes, only optional
 //   `jax.buffer_donor` on `@main` arguments, no references to `@main`, and only
@@ -52,8 +52,28 @@ absl::StatusOr<bool> HasDynamicShapeWithoutMaterializing(
 //   `@main` must return a single 0D `i1` tensor (`tensor<i1>`), and
 //   `body_module`'s `@main` must return `carries.size()` tensors matching the
 //   carry argument types.
-// - Loop-invariant `additional_inputs` are captured from the enclosing scope
-//   rather than threaded through the `stablehlo.while` operands.
+//
+// Loop-invariant `additional_inputs` are captured from the enclosing scope
+// rather than threaded through `stablehlo.while` operands, and are never
+// donated.
+//
+// Buffer donation (the canonical contract; `while_loop.py` only summarizes it):
+// a carry whose argument on `body_module`'s `@main` is marked
+// `{jax.buffer_donor = true}` is donated when the carry maps directly onto its
+// whole device buffer and does not alias any other input (by `DeviceBufferRef`
+// or `StorageImpl`). Contiguous packed sub-byte carries (e.g.
+// `float4_e2m1fn_x2`) qualify; negated carries and views that need a view op
+// (slices, offsets, reshapes, full-storage `view()`s, and conjugate or
+// dtype-reinterpreting views) do not.
+// A donated carry's buffer is consumed, together with caller-held views sharing
+// its `StorageImpl`, even if the loop executes zero iterations.
+//
+// Eager modes do not donate a carry that another live storage (such as a
+// shallow `clone()`) or a copy-on-write clone shares, a carry that is still
+// deferred (it is fused into the loop's program instead), or any carry during
+// graph capture. Under `torch.compile`, `jax.buffer_donor = true` is emitted on
+// the outer program input and consumes the passed buffer unconditionally
+// (including buffers shared with `clone()`).
 //
 // Returns the final carry tensors matching the count, shapes, and dtypes of
 // `carries`.
