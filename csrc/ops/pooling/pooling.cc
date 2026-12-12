@@ -19,6 +19,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <string_view>
 #include <vector>
@@ -362,10 +363,51 @@ int64_t GetSingleDim(const int64_t in, const int64_t i,
 
 }  // namespace
 
+absl::Status ValidatePoolingParams(at::IntArrayRef kernel_size,
+                                   at::IntArrayRef stride,
+                                   at::IntArrayRef padding,
+                                   at::IntArrayRef dilation) {
+  struct NamedParam {
+    const char* name;
+    at::IntArrayRef values;
+  };
+  const NamedParam params[] = {
+      {"kernel_size", kernel_size},
+      {"stride", stride},
+      {"padding", padding},
+      {"dilation", dilation},
+  };
+  for (const NamedParam& param : params) {
+    for (const int64_t value : param.values) {
+      // TODO(b/594321756): Remove the parenthesized suffix once
+      // https://github.com/pytorch/pytorch/issues/209222 relaxes the
+      // assertRaisesRegex check in test/nn/test_pooling.py for PrivateUse1.
+      TT_RET_CHECK(value >= std::numeric_limits<int>::min() &&
+                       value <= std::numeric_limits<int>::max(),
+                   error::kInvalidArgument)
+          << "expected " << param.name << " element to fit in the int32 range ["
+          << std::numeric_limits<int>::min() << ", "
+          << std::numeric_limits<int>::max() << "], got " << value
+          << " (value cannot be converted to type int without overflow)";
+    }
+  }
+  for (const int64_t k : kernel_size) {
+    // TODO(b/594321756): Remove the parenthesized suffix once
+    // https://github.com/pytorch/pytorch/issues/209222 relaxes the
+    // assertRaisesRegex check in test/nn/test_pooling.py for PrivateUse1.
+    TT_RET_CHECK(k > 0, error::kInvalidArgument)
+        << "expected kernel_size element to be > 0, got " << k
+        << " (kernel size should be greater than zero)";
+  }
+  return absl::OkStatus();
+}
+
 absl::StatusOr<Dimensions> GetPoolingOutputSize(
     at::IntArrayRef input_size, at::IntArrayRef kernel_size,
     at::IntArrayRef stride, at::IntArrayRef padding, at::IntArrayRef dilation,
     const bool ceil_mode, const int64_t spatial_dim_count) {
+  TT_RETURN_IF_ERROR(
+      ValidatePoolingParams(kernel_size, stride, padding, dilation));
   const int64_t dims_num = input_size.size();
   TT_RET_CHECK(
       dims_num == spatial_dim_count + 1 || dims_num == spatial_dim_count + 2,

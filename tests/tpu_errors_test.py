@@ -8714,6 +8714,20 @@ class MaxPoolErrorsTest(et.TpuOnlyErrorTestBase):
           grad_output, x, [2, 2], [1, 1], [0, 0], [2, 2], False
       ).cpu()
 
+  @et.why_tpu_only("torch.tpu.ops.max_pool2d_backward is a TPU-specific API.")
+  def test_max_pool2d_backward_param_overflow(self):
+    grad_output = torch.ones(
+        (1, 1, 2, 2), dtype=torch.float32, device=et.device()
+    )
+    x = torch.ones((1, 1, 4, 4), dtype=torch.float32, device=et.device())
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""max_pool2d_backward(): expected padding element to fit in the int32 range [-2147483648, 2147483647], got 9223372036854775807 (value cannot be converted to type int without overflow)""",
+    ):
+      torch.tpu.ops.max_pool2d_backward(
+          grad_output, x, [2, 2], [1, 1], [0, 2**63 - 1], [1, 1], False
+      ).cpu()
+
 
 class ProfilerErrorsTest(et.TpuOnlyErrorTestBase):
 

@@ -291,7 +291,7 @@ csrc/ops/pooling/adaptive_avg_pool_aten_kernels.cc: {total: 14, infeasible: 0}
 csrc/ops/pooling/adaptive_max_pool_aten_kernels.cc: {total: 9, infeasible: 0}
 csrc/ops/pooling/avg_pool_aten_kernels.cc: {total: 7, infeasible: 1}
 csrc/ops/pooling/max_pool_aten_kernels.cc: {total: 6, infeasible: 2}
-csrc/ops/pooling/pooling.cc: {total: 3, infeasible: 1}
+csrc/ops/pooling/pooling.cc: {total: 5, infeasible: 1}
 csrc/ops/prelu/prelu_aten_kernels.cc: {total: 6, infeasible: 0}
 csrc/ops/prod/prod_aten_kernels.cc: {total: 1, infeasible: 0}
 csrc/ops/put/put_aten_kernels.cc: {total: 4, infeasible: 0}

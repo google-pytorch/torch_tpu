@@ -117,6 +117,13 @@ mlir::MlirOp PadDynamicCeilModeSpatialDims(mlir::MlirOp operand,
                                            mlir::MlirOp batch_input,
                                            const PoolingWindowParams& params);
 
+// Validates that pooling window parameters fit in `int` (matching PyTorch's
+// `c10::safe_conv<int>` checks) and that `kernel_size` values are positive.
+absl::Status ValidatePoolingParams(at::IntArrayRef kernel_size,
+                                   at::IntArrayRef stride,
+                                   at::IntArrayRef padding,
+                                   at::IntArrayRef dilation = {});
+
 // Calculates the output dimensions for N-dimensional pooling operations (max
 // pool, avg pool, etc.).
 //

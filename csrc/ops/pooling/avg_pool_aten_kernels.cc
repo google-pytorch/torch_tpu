@@ -648,6 +648,7 @@ absl::StatusOr<at::Tensor> BuildAvgPoolBackwardGradInputNd(
     std::optional<int64_t> divisor_override, at::Tensor& grad_input,
     int64_t spatial_dim_count, OpParamCacheKeys param_keys,
     SpatialDimMode spatial_dim_mode) {
+  TT_RETURN_IF_ERROR(ValidatePoolingParams(kernel_size, stride, padding));
   TT_RETURN_IF_ERROR(ValidateOutDtype(grad_input, self.scalar_type(),
                                       /*allow_out_dtype_cast=*/false));
   if (spatial_dim_mode == SpatialDimMode::kRequireStatic) {
