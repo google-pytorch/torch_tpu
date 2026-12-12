@@ -55,6 +55,7 @@
 namespace torch_tpu {
 namespace {
 
+using absl_testing::IsOk;
 using absl_testing::StatusIs;
 using testing::Each;
 using testing::ElementsAre;
@@ -961,6 +962,74 @@ TEST_F(
                           allowed_outputs[0]->ToLiteral().Await());
   EXPECT_THAT(allowed_literal->data<float>(),
               ElementsAre(15.0f, 15.0f, 15.0f, 15.0f, 15.0f, 15.0f));
+}
+
+TEST_F(PjrtExecuteTest,
+       ValidateArgumentLayouts_SkipsNullBuffersAndValidatesRemainingArguments) {
+  xla::XlaBuilder builder("validate_argument_layouts_null_test");
+  const xla::Shape default_layout_shape =
+      xla::ShapeUtil::MakeShapeWithDenseLayout(xla::F32, /*dimensions=*/{8, 8},
+                                               /*minor_to_major=*/{1, 0});
+  const xla::XlaOp p0 = xla::Parameter(&builder, 0, default_layout_shape, "p0");
+  const xla::XlaOp p1 = xla::Parameter(&builder, 1, default_layout_shape, "p1");
+  TT_ASSERT_OK_AND_ASSIGN(const xla::XlaComputation computation,
+                          builder.Build(xla::Add(p0, p1)));
+
+  xla::CompileOptions compile_options;
+  compile_options.argument_layouts = {default_layout_shape,
+                                      default_layout_shape};
+  TT_ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<xla::PjRtLoadedExecutable> loaded_exec,
+      client_->CompileAndLoad(computation, compile_options));
+  TT_ASSERT_OK_AND_ASSIGN(
+      const SharedLoadedExecutableWithMetadata executable,
+      LoadedExecutableWithMetadata::MakeShared(std::move(loaded_exec),
+                                               /*argument_indices=*/{}));
+
+  const xla::Shape transposed_layout_shape =
+      xla::ShapeUtil::MakeShapeWithDenseLayout(xla::F32, /*dimensions=*/{8, 8},
+                                               /*minor_to_major=*/{0, 1});
+  const std::vector<float> host_input(64, 1.0f);
+  TT_ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<xla::PjRtBuffer> raw_default_buf,
+      client_->BufferFromHostBuffer(
+          host_input.data(), xla::F32, /*dims=*/{8, 8},
+          /*byte_strides=*/std::nullopt,
+          xla::PjRtClient::HostBufferSemantics::kImmutableOnlyDuringCall,
+          /*on_done_with_host_buffer=*/nullptr, memory_space_,
+          &executable->parameter_device_shapes()[1].layout()));
+  TT_ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<xla::PjRtBuffer> mismatched_buf,
+      client_->BufferFromHostBuffer(
+          host_input.data(), xla::F32, /*dims=*/{8, 8},
+          /*byte_strides=*/std::nullopt,
+          xla::PjRtClient::HostBufferSemantics::kImmutableOnlyDuringCall,
+          /*on_done_with_host_buffer=*/nullptr, memory_space_,
+          &transposed_layout_shape.layout()));
+
+  const auto calls = std::make_shared<std::atomic<int>>(0);
+  CountingPjRtBuffer counting_default_buf(std::move(raw_default_buf), calls);
+
+  // A null entry at index 0 is skipped even when `known_argument_shapes[0]`
+  // carries a mismatched layout, while index 1 still validates cleanly.
+  EXPECT_THAT(
+      ValidateArgumentLayouts(*executable, {nullptr, &counting_default_buf},
+                              {&transposed_layout_shape}),
+      IsOk());
+  EXPECT_EQ(calls->load(std::memory_order_relaxed), 1);
+
+  // A layout mismatch after a null slot preserves its parameter index in the
+  // error message instead of short-circuiting the loop.
+  EXPECT_THAT(
+      ValidateArgumentLayouts(*executable, {nullptr, mismatched_buf.get()},
+                              /*known_argument_shapes=*/{}),
+      StatusIs(error::kInvalidArgument,
+               HasSubstr("expected argument 1 to have on-device layout")));
+
+  EXPECT_THAT(ValidateArgumentLayouts(
+                  *executable, {nullptr, nullptr},
+                  {&transposed_layout_shape, &transposed_layout_shape}),
+              IsOk());
 }
 
 }  // namespace
