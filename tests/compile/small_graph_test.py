@@ -627,9 +627,6 @@ class FunctionTest(seed_test_utils.RepeatableTest):
     expected = (x_cpu.sin() * 2.0).sum() + (y_cpu.sin() * 2.0).sum()
     utils.assert_close(res, expected)
 
-  # TODO(b/594846398): Remove once handle_invoke_subgraph preserves operand
-  # strides across nested_compile_region boundaries.
-  @absltest.expectedFailure
   def test_nested_compile_region_transposed_view_backward(self):
     class AttentionBlock(torch.nn.Module):
 
@@ -674,6 +671,42 @@ class FunctionTest(seed_test_utils.RepeatableTest):
     ):
       self.assertIsNotNone(p_comp.grad, f"Missing gradient for {name}")
       utils.assert_close(p_comp.grad.cpu(), p_eager.grad.cpu())
+
+  def test_nested_compile_region_nonzero_offset_sliced_input(self):
+    @torch.compiler.nested_compile_region
+    def region_view(x: torch.Tensor) -> torch.Tensor:
+      return x.transpose(0, 1).view(-1) * 2.0 + 1.0
+
+    def fn(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+      # Inputs are transposed views of slices at distinct non-zero offsets.
+      return region_view(a[2:6].transpose(0, 1)) + region_view(
+          b[5:9].transpose(0, 1)
+      )
+
+    a = torch.randn(10, 8, device="tpu")
+    b = torch.randn(10, 8, device="tpu")
+    expected = fn(a, b)
+    compiled = torch.compile(fn, backend="tpu", fullgraph=True)
+    actual = compiled(a, b)
+    utils.assert_close(actual.cpu(), expected.cpu())
+
+  def test_nested_compile_region_broadcast_and_strided_slice_inputs(self):
+    @torch.compiler.nested_compile_region
+    def region(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+      return (x * 2.0 + y).transpose(0, 1).contiguous().view(-1)
+
+    def fn(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+      # Exercise stride-0 broadcast (expand) and strided slice ([::2]) operands.
+      return region(a.expand(4, 8), b[::2]) + region(
+          (a + 1.0).expand(4, 8), b[1::2]
+      )
+
+    a = torch.randn(1, 8, device="tpu")
+    b = torch.randn(8, 8, device="tpu")
+    expected = fn(a, b)
+    compiled = torch.compile(fn, backend="tpu", fullgraph=True)
+    actual = compiled(a, b)
+    utils.assert_close(actual.cpu(), expected.cpu())
 
   # TODO(b/594847825): Remove once nested_compile_region runs per-partition FX
   # passes such as activation checkpointing barriers.
