@@ -33,14 +33,23 @@
 #include "c10/util/ArrayRef.h"
 #include "csrc/common/cache_key.h"
 #include "csrc/common/compilation.h"
+#include "csrc/common/compile_options_key.h"
 #include "csrc/common/dimension_types.h"
 #include "csrc/common/error_test_utils.h"
 #include "csrc/common/error_utils.h"
 #include "csrc/common/fingerprint_utils.h"
+#include "csrc/common/shape.h"
 #include "csrc/common/status_test_utils.h"
+#include "csrc/eager/device_assignment.h"
 #include "csrc/eager/device_buffer.h"
+#include "csrc/eager/device_buffer_utils.h"
 #include "csrc/eager/eager_mode.h"
 #include "csrc/eager/tensor_to_buffer.h"
+#include "csrc/eager/traversal.h"
+#include "csrc/internal/compile/compiled_mode.h"
+#include "csrc/ops/op_builder_utils.h"
+#include "csrc/ops/op_names.h"
+#include "csrc/ops/python_context.h"
 #include "csrc/ops/scan_builder.h"
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
@@ -61,6 +70,7 @@
 #include "stablehlo/dialect/StablehloOps.h"
 #include "stablehlo/integrations/cpp/builder/AttrTypeBuilderUtil.h"
 #include "stablehlo/integrations/cpp/builder/MlirBuilder.h"
+#include "stablehlo/integrations/cpp/builder/StablehloBuilder.h"
 #include "xla/mlir/utils/error_util.h"
 
 namespace torch_tpu {
@@ -1212,6 +1222,285 @@ TEST_F(DispatchScanTest, AssociativeScanErrorValidation) {
       }),
       ThrowsTtError(HasSubstr("expected associative combine function to have 3 "
                               "arguments, but it has 2")));
+}
+
+TEST_F(DispatchScanTest, AssociativeScanPropagatesExtractedDeviceAssignment) {
+  const at::Tensor lhs = MakePlaceholderI32({3});
+  const at::Tensor rhs = MakePlaceholderI32({3});
+  TT_ASSERT_OK_AND_ASSIGN(const DeviceBufferRef lhs_buf, GetBuffer(lhs));
+  TT_ASSERT_OK_AND_ASSIGN(const DeviceBufferRef rhs_buf, GetBuffer(rhs));
+
+  ScopedPythonContextCapturer capturer(OpName::kDistributedAllReduce);
+  auto combine_builder = [](mlir::MlirBuilder& /*builder*/,
+                            const absl::Span<mlir::MlirOp> inputs)
+      -> absl::StatusOr<DynamicMlirOpResults> {
+    return DynamicMlirOpResults{mlir::stablehlo::Add(inputs[0], inputs[1])};
+  };
+  TT_ASSERT_OK_AND_ASSIGN(
+      std::vector<DeviceBufferRef> body_outputs,
+      internal::CreateDeferredDeviceBufferList(internal::DeferredOpParams{
+          .op_name = OpName::kDistributedAllReduce,
+          .op_builder = std::move(combine_builder),
+          .op_param_cache_keys = OpParamCacheKeys::Empty(),
+          .inputs = {lhs_buf, rhs_buf},
+          .output_shapes = {Shape({3}, mlir::ElementType::I32)},
+          .device_assignment = DeviceAssignment(/*local=*/{0, 1},
+                                                /*global=*/{0, 1, 2, 3}),
+      }));
+  ASSERT_EQ(body_outputs.size(), 1);
+  const at::Tensor body_out = MakeTensor(std::move(body_outputs[0]));
+
+  TT_ASSERT_OK_AND_ASSIGN(ContextedModule extracted_body,
+                          ExtractMlirFromGraph(/*arg_tensors=*/{lhs, rhs},
+                                               /*result_tensors=*/{body_out},
+                                               /*use_stablehlo_bounds=*/false));
+  EXPECT_THAT(extracted_body.device_assignment().local, ElementsAre(0, 1));
+  EXPECT_THAT(extracted_body.device_assignment().global,
+              ElementsAre(0, 1, 2, 3));
+  EXPECT_FALSE(extracted_body.device_assignment().contains_pallas_kernel);
+
+  const at::Tensor input = MakePlaceholderI32({4, 3});
+  const std::vector<at::Tensor> results = PyCreateAssociativeScanOp(
+      {input}, std::make_shared<ContextedModule>(std::move(extracted_body)),
+      ScanDirection::kForward, /*dim=*/0, /*num_scan_inputs=*/1);
+  ASSERT_EQ(results.size(), 1);
+  TT_ASSERT_OK_AND_ASSIGN(const DeviceBufferRef scan_buf,
+                          GetBuffer(results[0]));
+  ASSERT_TRUE(scan_buf.deferred_op() != nullptr);
+  EXPECT_THAT(scan_buf.deferred_op()->device_assignment(), ElementsAre(0, 1));
+  EXPECT_THAT(scan_buf.deferred_op()->global_device_assignment(),
+              ElementsAre(0, 1, 2, 3));
+  EXPECT_FALSE(scan_buf.deferred_op()->contains_pallas_kernel());
+
+  // Pallas flag propagation via extracted combine body.
+  TT_ASSERT_OK_AND_ASSIGN(
+      std::vector<DeviceBufferRef> pallas_outputs,
+      internal::CreateDeferredDeviceBufferList(internal::DeferredOpParams{
+          .op_name = OpName::kCustomKernel,
+          .op_builder = [](mlir::MlirBuilder& /*builder*/,
+                           const absl::Span<mlir::MlirOp> inputs)
+              -> absl::StatusOr<DynamicMlirOpResults> {
+            return DynamicMlirOpResults{
+                mlir::stablehlo::Add(inputs[0], inputs[1])};
+          },
+          .op_param_cache_keys = OpParamCacheKeys::Empty(),
+          .inputs = {lhs_buf, rhs_buf},
+          .output_shapes = {Shape({3}, mlir::ElementType::I32)},
+          .device_assignment =
+              DeviceAssignment(/*local=*/{0, 2, 1, 3},
+                               /*global=*/{},
+                               /*contains_pallas_kernel=*/true),
+      }));
+  ASSERT_EQ(pallas_outputs.size(), 1);
+  const at::Tensor pallas_body_out = MakeTensor(std::move(pallas_outputs[0]));
+  TT_ASSERT_OK_AND_ASSIGN(
+      ContextedModule extracted_pallas_body,
+      ExtractMlirFromGraph(/*arg_tensors=*/{lhs, rhs},
+                           /*result_tensors=*/{pallas_body_out},
+                           /*use_stablehlo_bounds=*/false));
+  EXPECT_THAT(extracted_pallas_body.device_assignment().local,
+              ElementsAre(0, 2, 1, 3));
+  EXPECT_TRUE(extracted_pallas_body.device_assignment().contains_pallas_kernel);
+
+  const std::vector<at::Tensor> pallas_results = PyCreateAssociativeScanOp(
+      {input},
+      std::make_shared<ContextedModule>(std::move(extracted_pallas_body)),
+      ScanDirection::kForward, /*dim=*/0, /*num_scan_inputs=*/1);
+  ASSERT_EQ(pallas_results.size(), 1);
+  TT_ASSERT_OK_AND_ASSIGN(const DeviceBufferRef pallas_scan_buf,
+                          GetBuffer(pallas_results[0]));
+  ASSERT_TRUE(pallas_scan_buf.deferred_op() != nullptr);
+  EXPECT_THAT(pallas_scan_buf.deferred_op()->device_assignment(),
+              ElementsAre(0, 2, 1, 3));
+  EXPECT_TRUE(pallas_scan_buf.deferred_op()->contains_pallas_kernel());
+}
+
+TEST_F(DispatchScanTest,
+       AssociativeScanOuterTraversalTilesKeysAndDetectsConflicts) {
+  const at::Tensor input = MakePlaceholderI32({4, 3});
+  // Subgroup collective inside the combine body + orthogonal outer subgroup op
+  // tiles collectives and resolves the outer program's device assignment.
+  const std::shared_ptr<ContextedModule> ag_combine = CreateBodyModule(R"mlir(
+    module {
+      func.func @main(%lhs: tensor<3xi32>, %rhs: tensor<3xi32>) -> tensor<3xi32> {
+        %sum = stablehlo.add %lhs, %rhs : tensor<3xi32>
+        %ag = "stablehlo.all_reduce"(%sum) <{
+            channel_handle = #stablehlo.channel_handle<handle = 1, type = 0>,
+            replica_groups = dense<[[0, 1]]> : tensor<1x2xi64>,
+            use_global_device_ids}> ({
+          ^bb0(%a: tensor<i32>, %b: tensor<i32>):
+            %r = stablehlo.add %a, %b : tensor<i32>
+            stablehlo.return %r : tensor<i32>
+        }) : (tensor<3xi32>) -> tensor<3xi32>
+        return %ag : tensor<3xi32>
+      }
+    }
+  )mlir");
+  ag_combine->set_device_assignment(
+      DeviceAssignment(/*local=*/{0, 1}, /*global=*/{0, 1, 2, 3}));
+
+  const std::vector<at::Tensor> scan_01 = PyCreateAssociativeScanOp(
+      {input}, ag_combine, ScanDirection::kForward, /*dim=*/0,
+      /*num_scan_inputs=*/1);
+  ASSERT_EQ(scan_01.size(), 1);
+  TT_ASSERT_OK_AND_ASSIGN(const DeviceBufferRef scan_01_buf,
+                          GetBuffer(scan_01[0]));
+
+  // Distinct DeviceAssignments produce distinct outer Traversal graph keys.
+  const std::shared_ptr<ContextedModule> ag_combine_10 =
+      CreateBodyModule(DebugString(ag_combine->get()));
+  ag_combine_10->set_device_assignment(
+      DeviceAssignment(/*local=*/{1, 0}, /*global=*/{0, 1, 2, 3}));
+  const std::vector<at::Tensor> scan_10 = PyCreateAssociativeScanOp(
+      {input}, ag_combine_10, ScanDirection::kForward, /*dim=*/0,
+      /*num_scan_inputs=*/1);
+  ASSERT_EQ(scan_10.size(), 1);
+  TT_ASSERT_OK_AND_ASSIGN(const DeviceBufferRef scan_10_buf,
+                          GetBuffer(scan_10[0]));
+  TT_ASSERT_OK_AND_ASSIGN(const std::unique_ptr<Traversal> traversal_01,
+                          Traversal::Create({scan_01_buf}));
+  TT_ASSERT_OK_AND_ASSIGN(const std::unique_ptr<Traversal> traversal_10,
+                          Traversal::Create({scan_10_buf}));
+  EXPECT_NE(
+      traversal_01->GetCacheKey(CompileOptionsKey(FingerprintType{0}), {}, {}),
+      traversal_10->GetCacheKey(CompileOptionsKey(FingerprintType{0}), {}, {}));
+
+  // Combining scan_01 ({0, 1} in {0, 1, 2, 3}) with an orthogonal op ({0, 2}
+  // in {0, 2, 1, 3}) resolves the outer DA to {0, 1, 2, 3} and tiles groups.
+  ScopedPythonContextCapturer capturer(OpName::kDistributedAllReduce);
+  const at::Tensor ortho_rhs = MakePlaceholderI32({4, 3});
+  TT_ASSERT_OK_AND_ASSIGN(const DeviceBufferRef ortho_rhs_buf,
+                          GetBuffer(ortho_rhs));
+  TT_ASSERT_OK_AND_ASSIGN(
+      std::vector<DeviceBufferRef> combined_outs,
+      internal::CreateDeferredDeviceBufferList(internal::DeferredOpParams{
+          .op_name = OpName::kDistributedAllReduce,
+          .op_builder = [](mlir::MlirBuilder& /*builder*/,
+                           const absl::Span<mlir::MlirOp> inputs)
+              -> absl::StatusOr<DynamicMlirOpResults> {
+            return DynamicMlirOpResults{
+                mlir::stablehlo::Add(inputs[0], inputs[1])};
+          },
+          .op_param_cache_keys = OpParamCacheKeys::Empty(),
+          .inputs = {scan_01_buf, ortho_rhs_buf},
+          .output_shapes = {Shape({4, 3}, mlir::ElementType::I32)},
+          .device_assignment = DeviceAssignment(/*local=*/{0, 2},
+                                                /*global=*/{0, 2, 1, 3}),
+      }));
+  ASSERT_EQ(combined_outs.size(), 1);
+  const at::Tensor combined_out = MakeTensor(std::move(combined_outs[0]));
+  TT_ASSERT_OK_AND_ASSIGN(
+      ContextedModule outer_mod,
+      ExtractMlirFromGraph(/*arg_tensors=*/{input, ortho_rhs},
+                           /*result_tensors=*/{combined_out},
+                           /*use_stablehlo_bounds=*/false));
+  EXPECT_THAT(outer_mod.device_assignment().local, ElementsAre(0, 1, 2, 3));
+  EXPECT_THAT(DebugString(outer_mod.get()), HasSubstr("[[0, 1], [2, 3]]"));
+
+  // Conflicting Pallas scan + orthogonal/permuted Pallas anchor is rejected.
+  const std::shared_ptr<ContextedModule> pallas_combine =
+      CreateBodyModule(kAssociativeAddCombineMlir);
+  pallas_combine->set_device_assignment(DeviceAssignment(
+      /*local=*/{0, 1, 2, 3}, /*global=*/{}, /*contains_pallas_kernel=*/true));
+  const std::vector<at::Tensor> pallas_scan = PyCreateAssociativeScanOp(
+      {input}, pallas_combine, ScanDirection::kForward, /*dim=*/0,
+      /*num_scan_inputs=*/1);
+  ASSERT_EQ(pallas_scan.size(), 1);
+  TT_ASSERT_OK_AND_ASSIGN(const DeviceBufferRef pallas_scan_buf,
+                          GetBuffer(pallas_scan[0]));
+  TT_ASSERT_OK_AND_ASSIGN(
+      std::vector<DeviceBufferRef> conflict_outs,
+      internal::CreateDeferredDeviceBufferList(internal::DeferredOpParams{
+          .op_name = OpName::kCustomKernel,
+          .op_builder = [](mlir::MlirBuilder& /*builder*/,
+                           const absl::Span<mlir::MlirOp> inputs)
+              -> absl::StatusOr<DynamicMlirOpResults> {
+            return DynamicMlirOpResults{
+                mlir::stablehlo::Add(inputs[0], inputs[1])};
+          },
+          .op_param_cache_keys = OpParamCacheKeys::Empty(),
+          .inputs = {pallas_scan_buf, ortho_rhs_buf},
+          .output_shapes = {Shape({4, 3}, mlir::ElementType::I32)},
+          .device_assignment =
+              DeviceAssignment(/*local=*/{0, 2, 1, 3},
+                               /*global=*/{},
+                               /*contains_pallas_kernel=*/true),
+      }));
+  ASSERT_EQ(conflict_outs.size(), 1);
+  const at::Tensor conflict_out = MakeTensor(std::move(conflict_outs[0]));
+  EXPECT_THAT(
+      ([&] {
+        (void)ExtractMlirFromGraph(/*arg_tensors=*/{input, ortho_rhs},
+                                   /*result_tensors=*/{conflict_out},
+                                   /*use_stablehlo_bounds=*/false);
+      }),
+      ThrowsTtError(HasSubstr("expected Pallas kernels and scans in the same "
+                              "program to have the same device assignment")));
+}
+
+TEST_F(DispatchScanTest, ExtractMlirFromGraphHandlesPlainAndErrorStatuses) {
+  const at::Tensor lhs = MakePlaceholderI32({3});
+  const at::Tensor rhs = MakePlaceholderI32({3});
+  TT_ASSERT_OK_AND_ASSIGN(const DeviceBufferRef lhs_buf, GetBuffer(lhs));
+  TT_ASSERT_OK_AND_ASSIGN(const DeviceBufferRef rhs_buf, GetBuffer(rhs));
+
+  // 1. Plain graph without collectives or Pallas propagates an empty
+  // DeviceAssignment.
+  ScopedPythonContextCapturer capturer(OpName::kAdd);
+  TT_ASSERT_OK_AND_ASSIGN(
+      std::vector<DeviceBufferRef> plain_outs,
+      internal::CreateDeferredDeviceBufferList(internal::DeferredOpParams{
+          .op_name = OpName::kAdd,
+          .op_builder = [](mlir::MlirBuilder& /*builder*/,
+                           const absl::Span<mlir::MlirOp> inputs)
+              -> absl::StatusOr<DynamicMlirOpResults> {
+            return DynamicMlirOpResults{
+                mlir::stablehlo::Add(inputs[0], inputs[1])};
+          },
+          .op_param_cache_keys = OpParamCacheKeys::Empty(),
+          .inputs = {lhs_buf, rhs_buf},
+          .output_shapes = {Shape({3}, mlir::ElementType::I32)},
+      }));
+  ASSERT_EQ(plain_outs.size(), 1);
+  const at::Tensor plain_out = MakeTensor(std::move(plain_outs[0]));
+  TT_ASSERT_OK_AND_ASSIGN(ContextedModule plain_mod,
+                          ExtractMlirFromGraph(/*arg_tensors=*/{lhs, rhs},
+                                               /*result_tensors=*/{plain_out},
+                                               /*use_stablehlo_bounds=*/false));
+  EXPECT_TRUE(plain_mod.device_assignment().local.empty());
+  EXPECT_TRUE(plain_mod.device_assignment().global.empty());
+  EXPECT_FALSE(plain_mod.device_assignment().contains_pallas_kernel);
+
+  // 2. Empty results and failing op_builders return non-OK absl::Status.
+  EXPECT_THAT(ExtractMlirFromGraph(/*arg_tensors=*/{lhs},
+                                   /*result_tensors=*/{},
+                                   /*use_stablehlo_bounds=*/false)
+                  .status(),
+              StatusIs(error::kInvalidArgument,
+                       HasSubstr("no result tensors provided")));
+
+  TT_ASSERT_OK_AND_ASSIGN(
+      std::vector<DeviceBufferRef> failing_outs,
+      internal::CreateDeferredDeviceBufferList(internal::DeferredOpParams{
+          .op_name = OpName::kAdd,
+          .op_builder = [](mlir::MlirBuilder& /*builder*/,
+                           const absl::Span<mlir::MlirOp> /*inputs*/)
+              -> absl::StatusOr<DynamicMlirOpResults> {
+            return TT_ERROR(error::kInvalidArgument)
+                   << "simulated op_builder failure";
+          },
+          .op_param_cache_keys = OpParamCacheKeys::Empty(),
+          .inputs = {lhs_buf, rhs_buf},
+          .output_shapes = {Shape({3}, mlir::ElementType::I32)},
+      }));
+  ASSERT_EQ(failing_outs.size(), 1);
+  const at::Tensor failing_out = MakeTensor(std::move(failing_outs[0]));
+  EXPECT_THAT(ExtractMlirFromGraph(/*arg_tensors=*/{lhs, rhs},
+                                   /*result_tensors=*/{failing_out},
+                                   /*use_stablehlo_bounds=*/false)
+                  .status(),
+              StatusIs(error::kInvalidArgument,
+                       HasSubstr("simulated op_builder failure")));
 }
 
 }  // namespace

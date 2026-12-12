@@ -252,10 +252,8 @@ absl::StatusOr<mlir::func::FuncOp> LookupAndValidateModuleStructure(
       module != nullptr && module->get() != nullptr, error::kInvalidArgument)
       << label << " must not be null";
   const DeviceAssignment& da = module->device_assignment();
-  // TODO: b/586640131 - Resolve and forward device_assignment in follow-up CL;
-  // note `PyBuildMlir` does not currently propagate traversal
-  // `device_assignment`, so collectives and Pallas kernels in `build_mlir`
-  // modules are not caught here until `PyBuildMlir` attaches it.
+  // TODO: b/586640131 - Resolve and forward device_assignment across
+  // cond_module and body_module for multi-device / Pallas support.
   TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=Not yet reachable from public APIs.
       da.local.empty() && da.global.empty() && !da.contains_pallas_kernel,
       error::kPythonNotImplementedError)

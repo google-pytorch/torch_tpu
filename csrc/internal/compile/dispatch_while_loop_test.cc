@@ -51,10 +51,14 @@
 #include "csrc/eager/current_stream.h"
 #include "csrc/eager/device_assignment.h"
 #include "csrc/eager/device_buffer.h"
+#include "csrc/eager/device_buffer_utils.h"
 #include "csrc/eager/eager_mode.h"
 #include "csrc/eager/tensor_to_buffer.h"
 #include "csrc/eager/traversal.h"
+#include "csrc/internal/compile/compiled_mode.h"
 #include "csrc/ops/op_builder_utils.h"
+#include "csrc/ops/op_names.h"
+#include "csrc/ops/python_context.h"
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
 #include "llvm/ADT/SmallVector.h"
@@ -872,6 +876,80 @@ TEST_F(DispatchWhileLoopTest, FormatElementTypeForError) {
   EXPECT_EQ(FormatElementTypeForError(mlir::ElementType::F8E3M4), "f8E3M4");
   EXPECT_EQ(FormatElementTypeForError(mlir::ElementType::F8E5M3FNU),
             "f8E5M3FNU");
+}
+
+TEST_F(DispatchWhileLoopTest,
+       ExtractMlirFromGraphPropagatesDeviceAssignmentToWhileLoopGuard) {
+  const at::Tensor i = MakePlaceholder({}, mlir::ElementType::I32);
+  const at::Tensor x = MakePlaceholder({2, 3}, mlir::ElementType::F32);
+  TT_ASSERT_OK_AND_ASSIGN(const DeviceBufferRef i_buf, GetBuffer(i));
+  TT_ASSERT_OK_AND_ASSIGN(const DeviceBufferRef x_buf, GetBuffer(x));
+
+  auto build_extracted_body = [&](DeviceAssignment da)
+      -> absl::StatusOr<std::shared_ptr<ContextedModule>> {
+    ScopedPythonContextCapturer capturer(OpName::kCustomKernel);
+    auto op_builder = [](mlir::MlirBuilder& builder,
+                         absl::Span<mlir::MlirOp> op_inputs)
+        -> absl::StatusOr<DynamicMlirOpResults> {
+      return DynamicMlirOpResults{op_inputs[0], op_inputs[1]};
+    };
+    TT_ASSIGN_OR_RETURN(
+        const std::vector<DeviceBufferRef> out_refs,
+        internal::CreateDeferredDeviceBufferList(internal::DeferredOpParams{
+            .op_name = OpName::kCustomKernel,
+            .op_builder = std::move(op_builder),
+            .op_param_cache_keys = OpParamCacheKeys::Empty(),
+            .inputs = {i_buf, x_buf},
+            .output_shapes = {Shape({}, mlir::ElementType::I32),
+                              Shape({2, 3}, mlir::ElementType::F32)},
+            .device_assignment = std::move(da),
+        }));
+    const std::vector<at::Tensor> result_tensors = {MakeTensor(out_refs[0]),
+                                                    MakeTensor(out_refs[1])};
+    TT_ASSIGN_OR_RETURN(
+        ContextedModule extracted,
+        ExtractMlirFromGraph(/*arg_tensors=*/{i, x}, result_tensors,
+                             /*use_stablehlo_bounds=*/false));
+    return std::make_shared<ContextedModule>(std::move(extracted));
+  };
+
+  // Collective DeviceAssignment (with wider global layout) propagated by
+  // ExtractMlirFromGraph.
+  TT_ASSERT_OK_AND_ASSIGN(
+      const std::shared_ptr<ContextedModule> collective_body,
+      build_extracted_body(
+          DeviceAssignment(/*local=*/{0, 1}, /*global=*/{0, 1, 2, 3})));
+  EXPECT_THAT(collective_body->device_assignment().local, ElementsAre(0, 1));
+  EXPECT_THAT(collective_body->device_assignment().global,
+              ElementsAre(0, 1, 2, 3));
+  EXPECT_FALSE(collective_body->device_assignment().contains_pallas_kernel);
+
+  const std::shared_ptr<ContextedModule> cond = CreateModule(kBasicCondMlir);
+  EXPECT_THAT(
+      [&] {
+        RunWithApiErrorHandling("create_while_loop_op", &PyCreateWhileLoopOp,
+                                std::vector<at::Tensor>{i, x},
+                                std::vector<at::Tensor>{}, cond,
+                                collective_body);
+      },
+      ThrowsMessage<c10::NotImplementedError>(
+          HasSubstr("body_module with non-empty device_assignment")));
+
+  // Pallas DeviceAssignment propagated by ExtractMlirFromGraph.
+  TT_ASSERT_OK_AND_ASSIGN(
+      const std::shared_ptr<ContextedModule> pallas_body,
+      build_extracted_body(DeviceAssignment(/*local=*/{0, 1}, /*global=*/{},
+                                            /*contains_pallas_kernel=*/true)));
+  EXPECT_THAT(pallas_body->device_assignment().local, ElementsAre(0, 1));
+  EXPECT_TRUE(pallas_body->device_assignment().contains_pallas_kernel);
+  EXPECT_THAT(
+      [&] {
+        RunWithApiErrorHandling("create_while_loop_op", &PyCreateWhileLoopOp,
+                                std::vector<at::Tensor>{i, x},
+                                std::vector<at::Tensor>{}, cond, pallas_body);
+      },
+      ThrowsMessage<c10::NotImplementedError>(
+          HasSubstr("body_module with non-empty device_assignment")));
 }
 
 TEST_F(DispatchWhileLoopTest, NestedWhileLoopRegion) {
