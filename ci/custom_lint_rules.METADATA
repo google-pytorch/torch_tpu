@@ -754,6 +754,33 @@ presubmit {
       "absl::string_view."
     check_delta_only: true  # Only check new/changed lines.
   }
+
+  # Prevent registering kernels into the global `aten` (or catch-all `_`)
+  # `Meta` or `AutogradMeta` dispatch keys, which mutates process-wide PyTorch
+  # dispatch across all backends. Catches clang-format-normalized single-line
+  # headers:
+  #   TORCH_LIBRARY_IMPL(aten, Meta, ...)
+  #   TORCH_LIBRARY_IMPL(aten, AutogradMeta, ...)
+  #   TORCH_LIBRARY_IMPL(_, Meta, ...)
+  #   TORCH_LIBRARY_IMPL(_, AutogradMeta, ...)
+  check_contents {
+    base {
+      id: "CheckNoGlobalAtenMeta"
+      disable_tags: "ROLLBACK_OF"  # Don't require for rollback CLs.
+    }
+    prohibited_regexp:
+      "^\\s*TORCH_LIBRARY_IMPL"
+      "\\((aten|_), (Meta|AutogradMeta),"
+    suppression_regexp: "//.*\\bGLOBAL_ATEN_META_OK=\\S"
+    failure_message:
+      "Do not register kernels into the global `aten` (or catch-all `_`) "
+      "`Meta` or `AutogradMeta` dispatch keys; doing so affects all PyTorch "
+      "backends in the process. Use `TORCH_LIBRARY_IMPL(tpu, Meta, m)` for "
+      "custom `tpu::` ops instead. If you are filling a verified missing "
+      "upstream Meta kernel, add a `// GLOBAL_ATEN_META_OK=<reason>` comment "
+      "on the `TORCH_LIBRARY_IMPL(...)` line."
+    check_delta_only: true  # Only check new/changed lines.
+  }
 }
 
 # Checks for non-test C++ source files.
