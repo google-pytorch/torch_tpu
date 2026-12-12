@@ -1105,6 +1105,100 @@ class RejectionHistoryTest(seed_test_utils.RepeatableTest):
     self.assertCountEqual(history.lagging_ranks(0), [2])
     self.assertCountEqual(history.lagging_ranks(1), [2])
 
+  def test_disjoint_intervals_in_same_part_do_not_overlap_gap(self) -> None:
+    history = _RejectionHistory()
+    state_a = _ProcessGroupState(ProcessGroupId([0, 1, 2]))
+    state_b = _ProcessGroupState(ProcessGroupId([0, 1]))
+
+    # Ranks 0 and 1 merge via `state_b`, leaving disjoint `state_a` intervals
+    # `[0, 1)` and `[2, 3)` with an unclaimed gap `[1, 2)`.
+    history.record_rejection(
+        self.request(
+            0, {state_a: _Claim(0, 1, "a"), state_b: _Claim(0, 1, "a")}
+        )
+    )
+    state_a.advance_rank(0, 1)
+    state_b.advance_rank(0, 1)
+    history.record_rejection(
+        self.request(
+            1, {state_a: _Claim(2, 3, "b"), state_b: _Claim(0, 1, "b")}
+        )
+    )
+    state_a.advance_rank(1, 3)
+    state_b.advance_rank(1, 1)
+
+    # Rank 2's claim `[1, 2)` falls in the gap and stays in its own part.
+    self.reject(history, state_a, rank=2, start=1, end=2)
+    self.assertCountEqual(history.lagging_ranks(2), [0])
+    self.assertCountEqual(history.lagging_ranks(0), [0, 2])
+
+    state_a.advance_rank(0, 2)
+    self.assertTrue(history.is_settled(2))
+    self.assertCountEqual(history.lagging_ranks(0), [0, 2])
+
+  # pylint: disable=protected-access
+  def test_overlapping_and_adjacent_claims_merge_into_one_interval(
+      self,
+  ) -> None:
+    history = _RejectionHistory()
+    state_a = _ProcessGroupState(ProcessGroupId([0, 1, 2]))
+    state_b = _ProcessGroupState(ProcessGroupId([0, 1]))
+
+    # Merge `[0, 1)` and `[2, 3)` into the same part via `state_b`.
+    history.record_rejection(
+        self.request(
+            0, {state_a: _Claim(0, 1, "a"), state_b: _Claim(0, 1, "a")}
+        )
+    )
+    state_a.advance_rank(0, 1)
+    state_b.advance_rank(0, 1)
+    history.record_rejection(
+        self.request(
+            1, {state_a: _Claim(2, 3, "b"), state_b: _Claim(0, 1, "b")}
+        )
+    )
+    state_a.advance_rank(1, 3)
+    state_b.advance_rank(1, 1)
+    part = history._maybe_stale_last_rejected_part_per_rank[0]
+    self.assertCountEqual(
+        part._process_group_claim_intervals[state_a], [(0, 1), (2, 3)]
+    )
+
+    # A duplicate `[0, 1)` does not add a second entry, and `[0, 2)` overlaps
+    # `[0, 1)` and touches `[2, 3)`, collapsing both into `[(0, 3)]`.
+    self.reject(history, state_a, rank=2, start=0, end=1)
+    self.reject(history, state_a, rank=2, start=0, end=2)
+    part = history._maybe_stale_last_rejected_part_per_rank[0]
+    self.assertEqual(part._process_group_claim_intervals[state_a], [(0, 3)])
+
+  def test_forgetting_clears_rank_entries_only_when_all_parts_close(
+      self,
+  ) -> None:
+    history = _RejectionHistory()
+    first = _ProcessGroupState(ProcessGroupId([0, 1]))
+    second = _ProcessGroupState(ProcessGroupId([0, 2]))
+    self.reject(history, first, rank=0, start=0, end=1)
+    self.reject(history, second, rank=0, start=0, end=1)
+
+    # Closing `first` lets `forget` drop it while `second` stays open; rank 0's
+    # lagging ranks shrink to `[2]` and the stale link to `first` is pruned.
+    first.advance_rank(1, 1)
+    history.forget_rejected_parts_without_lagging_ranks()
+    self.assertLen(history._rejected_parts, 1)
+    self.assertCountEqual(history.lagging_ranks(0), [2])
+    self.assertEmpty(
+        history._maybe_stale_last_rejected_part_per_rank[0]._previous_parts
+    )
+    self.assertIn(0, history.maybe_unsettled_ranks())
+
+    # Closing `second` empties `_rejected_parts` and clears rank entries.
+    second.advance_rank(2, 1)
+    history.forget_rejected_parts_without_lagging_ranks()
+    self.assertTrue(history.all_ranks_are_settled())
+    self.assertEmpty(history.maybe_unsettled_ranks())
+
+  # pylint: enable=protected-access
+
 
 class NodesOnCyclesTest(seed_test_utils.RepeatableTest):
   """Tests for the cycle detection used by the consensus."""
