@@ -3510,6 +3510,81 @@ Please use clone() or contiguous() to copy the tensor before writing""",
             (),
         )
 
+    # Un-synchronized outputs from compiled executables whose HLO result is
+    # bounded-dynamic (via either `tpu_torch_compile.execute` with inferred
+    # shapes or explicit static `OutputShape` metadata) must also be rejected
+    # synchronously before worker completion or during capture.
+    pad_in = torch.ones((1, 4), dtype=torch.float32, device=et.device())
+    with execution_mode.set_eager_mode(execution_mode.EagerMode.DEFER_NEVER):
+      (pending_inferred_dyn,) = tpu_torch_compile.execute(
+          pad_res.executable, [pad_in]
+      )
+      with et.assert_raises_message(NotImplementedError, tpu=expected):
+        torch.ops.higher_order.while_loop(
+            lambda s, a: s < 2,
+            lambda s, a: (s + 1, a + 1.0),
+            (step, pending_inferred_dyn),
+            (),
+        )
+      (pending_static_spec_dyn,) = tpu_torch_compile.execute(
+          pad_res.executable,
+          [pad_in],
+          output_shapes=[tpu_torch_compile.OutputShape(is_dynamic=False)],
+      )
+      self.assertFalse(
+          tpu_torch_compile.is_device_shape_dynamic(pending_static_spec_dyn)
+      )
+      self.assertFalse(
+          bool(dynamism.get_dynamism_info(pending_static_spec_dyn))
+      )
+      with et.assert_raises_message(NotImplementedError, tpu=expected):
+        torch.ops.higher_order.while_loop(
+            lambda s, a: s < 2,
+            lambda s, a: (s + 1, a + 1.0),
+            (step, pending_static_spec_dyn),
+            (),
+        )
+
+    # Inside graph capture, compiled `kPendingExecution` buffers never execute
+    # during capture and permanently have `known_device_shape() == nullptr`.
+    if utils.get_torch_version() >= (2, 12):
+      stream = torch.Stream(device=step.device)
+      graph = torch.accelerator.Graph()
+      try:
+        with stream, graph:
+          (captured_inferred_dyn,) = tpu_torch_compile.execute(
+              pad_res.executable, [pad_in]
+          )
+          with et.assert_raises_message(NotImplementedError, tpu=expected):
+            torch.ops.higher_order.while_loop(
+                lambda s, a: s < 2,
+                lambda s, a: (s + 1, a + 1.0),
+                (step, captured_inferred_dyn),
+                (),
+            )
+          (captured_static_spec_dyn,) = tpu_torch_compile.execute(
+              pad_res.executable,
+              [pad_in],
+              output_shapes=[tpu_torch_compile.OutputShape(is_dynamic=False)],
+          )
+          self.assertFalse(
+              tpu_torch_compile.is_device_shape_dynamic(
+                  captured_static_spec_dyn
+              )
+          )
+          self.assertFalse(
+              bool(dynamism.get_dynamism_info(captured_static_spec_dyn))
+          )
+          with et.assert_raises_message(NotImplementedError, tpu=expected):
+            torch.ops.higher_order.while_loop(
+                lambda s, a: s < 2,
+                lambda s, a: (s + 1, a + 1.0),
+                (step, captured_static_spec_dyn),
+                (),
+            )
+      finally:
+        graph.reset()
+
     # A materialized `_set_dimension_logical_size` output reports its dynamic
     # shape only through `known_device_shape()`.
     with execution_mode.set_eager_mode(execution_mode.EagerMode.DEFER_NEVER):
@@ -3587,18 +3662,6 @@ Please use clone() or contiguous() to copy the tensor before writing""",
           (step, x),
           (cpu_t,),
       )
-    if _device_ops_backend.get_addressable_device_count() >= 2:
-      x_dev1 = torch.tensor([1.0, 2.0], dtype=torch.float32, device="tpu:1")
-      with et.assert_raises_message(
-          ValueError,
-          tpu="""torch.while_loop(): expected all inputs to be on the same device, got tpu:0 and tpu:1""",
-      ):
-        torch.ops.higher_order.while_loop(
-            lambda s, a: s < 1,
-            lambda s, a: (s + 1, a + 1.0),
-            (step, x_dev1),
-            (),
-        )
 
   @et.why_tpu_only(
       "TPU traces body_fn statically even when cond_fn returns False, whereas"

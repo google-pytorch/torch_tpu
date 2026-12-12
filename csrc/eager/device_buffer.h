@@ -129,6 +129,12 @@ inline bool IsSplitAfter(OpSplitMode split_mode) {
          split_mode == OpSplitMode::kSplitBoth;
 }
 
+// Whether a pending compiled execution output shape may be bounded-dynamic.
+enum class PendingExecutionShapeKind {
+  kStatic,
+  kBoundedDynamic,
+};
+
 // Returns true if the PjRtBuffer is host offloaded.
 bool IsPinnedHostBuffer(const xla::PjRtBuffer* absl_nullable buffer);
 
@@ -318,8 +324,10 @@ class DeviceBufferRef {
 
   // Returns whether this buffer has bounded-dynamic shape metadata, a dynamic
   // compiled on-device shape, or an unmaterialized producer chain rooted in
-  // an op that lowers to a bounded-dynamic StableHLO tensor (closing the async
-  // window after `SetAsPendingMaterialization()` clears `deferred_op()`).
+  // an op or compiled executable output that lowers to a bounded-dynamic
+  // StableHLO tensor (closing the async window after
+  // `SetAsPendingMaterialization()` clears `deferred_op()`, as well as
+  // un-executed/captured `kPendingExecution` buffers).
   [[nodiscard]] bool may_have_dynamic_on_device_shape() const;
 
   [[nodiscard]] bool operator==(const DeviceBufferRef& other) const {
@@ -623,7 +631,9 @@ class DeviceBufferList {
   // as for torch.compile mode.
   static absl::StatusOr<DeviceBufferRef> CreatePendingExecution(
       const Shape& shape, c10::DeviceIndex device_index,
-      c10::StreamId stream_id);
+      c10::StreamId stream_id,
+      PendingExecutionShapeKind shape_kind =
+          PendingExecutionShapeKind::kStatic);
 
   // Creates a DeviceBufferList that represents a pending transfer.
   // This is used to hold the output of a host-to-device transfer operation that
@@ -668,8 +678,9 @@ class DeviceBufferList {
   [[nodiscard]] absl::Span<const BoundedDynamicDimension> dynamic_dimensions(
       int64_t index) const;
 
-  // Returns whether this DeviceBufferList was produced by a deferred op that
-  // lowers to (or transitively consumes) a bounded-dynamic StableHLO tensor.
+  // Returns whether this DeviceBufferList was produced by a deferred op or
+  // pending compiled executable output that lowers to (or transitively
+  // consumes) a bounded-dynamic StableHLO tensor.
   [[nodiscard]] bool has_bounded_dynamic_producer() const {
     return has_bounded_dynamic_producer_;
   }
@@ -983,8 +994,10 @@ class DeviceBufferList {
   DeviceBufferList(
       const Shape& shape, NoDataType no_data_type,
       std::optional<c10::DeviceIndex> device_index_override = std::nullopt,
-      std::optional<c10::StreamId> stream_id_override = std::nullopt)
-      : data_(no_data_type) {
+      std::optional<c10::StreamId> stream_id_override = std::nullopt,
+      bool has_bounded_dynamic_producer = false)
+      : has_bounded_dynamic_producer_(has_bounded_dynamic_producer),
+        data_(no_data_type) {
     const auto [current_device_index, current_stream_id] =
         GetCurrentDeviceStreamId();
     device_index_ = device_index_override.value_or(current_device_index);
@@ -1023,9 +1036,11 @@ class DeviceBufferList {
   std::shared_ptr<std::atomic<bool>> is_pinned_host_ =
       std::make_shared<std::atomic<bool>>(false);
 
-  // Latched at deferred creation if `deferred_op` (or an ancestor input)
-  // may materialize to a bounded-dynamic on-device shape. Preserved across
-  // `SetAsPendingMaterialization()`, which clears `deferred_op_`.
+  // Latched at creation if a deferred op (or an ancestor input) or pending
+  // compiled execution output may materialize to a bounded-dynamic on-device
+  // shape. Preserved across `SetAsPendingMaterialization()`, which clears
+  // `deferred_op_`, and while a `kPendingExecution` buffer lacks
+  // `known_device_shape()`.
   bool has_bounded_dynamic_producer_ = false;
 
   // The shapes of all the buffers in the DeviceBufferList.
@@ -1395,6 +1410,12 @@ class PinnedDeviceBufferRef {
 
   std::optional<DeviceBufferRef> ref_;
 };
+
+// Returns whether `buffer` or any buffer in its deferred input graph may have
+// a bounded-dynamic on-device shape, without materializing or triggering host
+// synchronization.
+[[nodiscard]] bool HasDynamicShapeWithoutMaterializing(
+    const DeviceBufferRef& buffer);
 
 }  // namespace torch_tpu
 

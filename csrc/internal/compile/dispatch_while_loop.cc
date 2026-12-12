@@ -32,7 +32,6 @@
 
 #include "ATen/core/TensorBody.h"
 #include "absl/cleanup/cleanup.h"
-#include "absl/container/flat_hash_set.h"
 #include "absl/log/absl_check.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
@@ -86,7 +85,6 @@
 #include "torch/headeronly/core/DeviceType.h"
 #include "tsl/platform/fingerprint.h"
 #include "xla/mlir/utils/error_util.h"
-#include "xla/shape.h"
 
 namespace torch_tpu {
 namespace {
@@ -518,24 +516,8 @@ absl::StatusOr<bool> HasDynamicShapeWithoutMaterializing(
   if (!tensor.has_storage()) {
     return false;
   }
-  TT_ASSIGN_OR_RETURN(DeviceBufferRef base, PeekBaseBuffer(tensor));
-  std::vector<DeviceBufferRef> stack = {std::move(base)};
-  absl::flat_hash_set<const DeviceBufferList*> visited;
-  while (!stack.empty()) {
-    const DeviceBufferRef ref = std::move(stack.back());
-    stack.pop_back();
-    if (ref.may_have_dynamic_on_device_shape()) {
-      return true;
-    }
-    const std::shared_ptr<DeferredOp> deferred = ref.deferred_op();
-    if (deferred == nullptr ||
-        !visited.insert(ref.device_buffer_list().get()).second) {
-      continue;
-    }
-    stack.insert(stack.end(), deferred->inputs().begin(),
-                 deferred->inputs().end());
-  }
-  return false;
+  TT_ASSIGN_OR_RETURN(const DeviceBufferRef base, PeekBaseBuffer(tensor));
+  return HasDynamicShapeWithoutMaterializing(base);
 }
 
 std::vector<at::Tensor> PyCreateWhileLoopOp(

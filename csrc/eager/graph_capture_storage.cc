@@ -55,7 +55,6 @@
 #include "csrc/eager/storage_slot.h"
 #include "csrc/ops/op_names.h"
 #include "csrc/ops/python_context.h"
-#include "xla/shape.h"
 
 namespace torch_tpu {
 namespace internal {
@@ -73,43 +72,6 @@ absl::Status ValidateOwningStorageForCapture(const c10::Storage& storage) {
       error::kPythonNotImplementedError)
       << "cannot capture a graph over a tensor with non-owning storage";
   return absl::OkStatus();
-}
-
-bool HasDynamicShape(const DeviceBufferRef& buffer) {
-  auto is_dynamic_direct = [](const DeviceBufferRef& ref) {
-    if (ref.on_device_shape_is_dynamic() || !ref.dynamic_dimensions().empty()) {
-      return true;
-    }
-    const xla::Shape* const known_shape = ref.known_device_shape();
-    return known_shape != nullptr && known_shape->is_dynamic();
-  };
-  if (is_dynamic_direct(buffer)) {
-    return true;
-  }
-  const std::shared_ptr<DeferredOp> root_deferred = buffer.deferred_op();
-  if (root_deferred == nullptr) {
-    return false;
-  }
-  std::vector<DeviceBufferRef> stack(root_deferred->inputs().begin(),
-                                     root_deferred->inputs().end());
-  absl::flat_hash_set<const DeviceBufferList*> visited{
-      buffer.device_buffer_list().get()};
-  while (!stack.empty()) {
-    DeviceBufferRef cur = std::move(stack.back());
-    stack.pop_back();
-    if (is_dynamic_direct(cur)) {
-      return true;
-    }
-    if (!visited.insert(cur.device_buffer_list().get()).second) {
-      continue;
-    }
-    if (const std::shared_ptr<DeferredOp> deferred = cur.deferred_op();
-        deferred != nullptr) {
-      stack.insert(stack.end(), deferred->inputs().begin(),
-                   deferred->inputs().end());
-    }
-  }
-  return false;
 }
 
 bool ShouldClearCapturedCreatedBuffer(const DeviceBufferRef& final_buffer,
@@ -480,7 +442,8 @@ class ActiveCaptureStorage {
 
   absl::StatusOr<DeviceBufferRef> CreateCaptureInputPlaceholderLocked(
       const DeviceBufferRef& slot) const ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_) {
-    TT_RET_CHECK(!HasDynamicShape(slot), error::kPythonNotImplementedError)
+    TT_RET_CHECK(!HasDynamicShapeWithoutMaterializing(slot),
+                 error::kPythonNotImplementedError)
         << "cannot capture a graph over a tensor with a dynamic shape";
     // Placeholders represent fixed-shape storage slots at replay time.
     Shape placeholder_shape(CopyIntVector(slot.dimensions()),

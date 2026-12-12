@@ -30,6 +30,7 @@
 
 #include "absl/algorithm/container.h"
 #include "absl/base/nullability.h"
+#include "absl/container/flat_hash_set.h"
 #include "absl/log/absl_check.h"
 #include "absl/log/absl_log.h"
 #include "absl/status/status.h"
@@ -74,8 +75,6 @@ namespace {
 // Returns whether a deferred `op_name` output records a static `Shape` but
 // lowers to a bounded-dynamic tensor via `stablehlo.set_dimension_size` or a
 // bounded `stablehlo.dynamic_reshape`.
-// TODO: b/586640131 - Share this detection with graph capture's
-// `HasDynamicShape` in `eager/graph_capture_storage.cc`.
 [[nodiscard]] bool LowersToBoundedDynamicTensor(const OpName op_name) {
   switch (op_name) {
     case OpName::kDynamicArange:
@@ -534,14 +533,15 @@ absl::StatusOr<DeviceBufferRef> DeviceBufferList::CreatePlaceholder(
 }
 
 absl::StatusOr<DeviceBufferRef> DeviceBufferList::CreatePendingExecution(
-    const Shape& shape, c10::DeviceIndex device_index,
-    c10::StreamId stream_id) {
+    const Shape& shape, c10::DeviceIndex device_index, c10::StreamId stream_id,
+    const PendingExecutionShapeKind shape_kind) {
   TT_RETURN_IF_ERROR(ValidateTensorByteSize(shape.dimensions(), shape.dtype()));
   // Can't use make_shared because the constructor is private.
-  auto device_buffer = std::shared_ptr<DeviceBufferList>(
-      new DeviceBufferList(shape, NoDataType::kPendingExecution,
-                           /*device_index_override=*/device_index,
-                           /*stream_id_override=*/stream_id));
+  auto device_buffer = std::shared_ptr<DeviceBufferList>(new DeviceBufferList(
+      shape, NoDataType::kPendingExecution,
+      /*device_index_override=*/device_index,
+      /*stream_id_override=*/stream_id,
+      shape_kind == PendingExecutionShapeKind::kBoundedDynamic));
   return DeviceBufferRef(std::move(device_buffer), 0);
 }
 
@@ -974,6 +974,35 @@ size_t DeferredOp::Hash() const {
   }
 
   return static_cast<size_t>(h);
+}
+
+bool HasDynamicShapeWithoutMaterializing(const DeviceBufferRef& buffer) {
+  if (buffer.may_have_dynamic_on_device_shape()) {
+    return true;
+  }
+  const std::shared_ptr<DeferredOp> root_deferred = buffer.deferred_op();
+  if (root_deferred == nullptr) {
+    return false;
+  }
+  std::vector<DeviceBufferRef> stack(root_deferred->inputs().begin(),
+                                     root_deferred->inputs().end());
+  absl::flat_hash_set<const DeviceBufferList*> visited{
+      buffer.device_buffer_list().get()};
+  while (!stack.empty()) {
+    const DeviceBufferRef cur = std::move(stack.back());
+    stack.pop_back();
+    if (cur.may_have_dynamic_on_device_shape()) {
+      return true;
+    }
+    const std::shared_ptr<DeferredOp> deferred = cur.deferred_op();
+    if (deferred == nullptr ||
+        !visited.insert(cur.device_buffer_list().get()).second) {
+      continue;
+    }
+    stack.insert(stack.end(), deferred->inputs().begin(),
+                 deferred->inputs().end());
+  }
+  return false;
 }
 
 }  // namespace torch_tpu
