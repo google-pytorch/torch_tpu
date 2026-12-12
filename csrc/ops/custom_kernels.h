@@ -22,6 +22,7 @@
 #include "absl/status/statusor.h"
 #include "absl/types/span.h"
 #include "csrc/ops/op_builder_utils.h"
+#include "csrc/ops/op_names.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "stablehlo/integrations/cpp/builder/MlirBuilder.h"
 
@@ -44,15 +45,28 @@ namespace torch_tpu {
 //    function, which may have dynamic shapes (e.g. tensor<?xf32>).
 //
 // Returns true if the kernel was newly inserted, or false if it already
-// existed.
-bool RegisterCustomKernel(std::string_view name, std::string_view kwargs,
-                          std::string_view mlir_module_string);
+// existed. Optional `explicit_effects` carries out-of-band effect metadata
+// not represented in the serialized MLIR text (e.g. multi-device SparseCore
+// ops) and is merged monotonically with MLIR inspection.
+bool RegisterCustomKernel(
+    std::string_view name, std::string_view kwargs,
+    std::string_view mlir_module_string,
+    OpSideEffects explicit_effects = OpSideEffects::kNone);
 
 // Looks up a registered custom kernel with the given name and kwargs.
 // Returns true if a kernel was found, false otherwise.
 // This can be used to avoid re-tracing kernels if the argument shapes and
 // keyword arguments are the same.
 bool LookupCustomKernel(std::string_view name, std::string_view kwargs);
+
+// Returns the side-effect classification of the registered custom kernel's MLIR
+// module, merged monotonically with any explicit registration metadata and
+// upgraded to `OpSideEffects::kCollective` when SPMD sharding annotations are
+// present (since partitioning may introduce cross-partition collectives). Fails
+// closed (`OpSideEffects::kLocal`) if the kernel is not registered or could not
+// be parsed, so real lowering still runs and surfaces diagnostics.
+[[nodiscard]] OpSideEffects CustomKernelSideEffects(std::string_view name,
+                                                    std::string_view kwargs);
 
 // Calls a registered custom kernel with the given inputs.
 // If this is the first call to this kernel in this builder, it will be loaded
@@ -64,6 +78,14 @@ absl::StatusOr<DynamicMlirOpResults> CallCustomKernel(
     std::string_view name, std::string_view kwargs);
 
 namespace internal {
+
+// Returns true if `module` carries any Shardy (`sdy` dialect / `sdy.sharding`
+// / `sdy.sharding_rule`) or MHLO (`mhlo.spmd_*`, `mhlo.sharding`, `@Sharding`)
+// sharding annotations on the module, functions, or operations.
+//
+// Exposed for testing and side-effect classification; not part of the public
+// API.
+bool HasShardingAnnotations(mlir::ModuleOp module);
 
 // Strips residual sharding attributes from `module`: the module-level
 // `mhlo.spmd_parameters_shardings` and `mhlo.spmd_output_sharding` attributes,

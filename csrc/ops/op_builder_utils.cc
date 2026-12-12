@@ -53,12 +53,16 @@
 #include "csrc/common/mlir_error_utils.h"
 #include "csrc/common/to_string.h"
 #include "csrc/common/utils.h"
+#include "csrc/ops/op_names.h"
 #include "csrc/ops/python_context.h"
 #include "llvm/ADT/APFloat.h"
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/SmallVectorExtras.h"
+#include "llvm/ADT/StringRef.h"
+#include "llvm/Support/Error.h"
+#include "llvm/Support/JSON.h"
 #include "llvm/Support/raw_ostream.h"
 #include "mlir/Bytecode/BytecodeWriter.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
@@ -80,6 +84,7 @@
 #include "mlir/Support/DebugStringHelper.h"
 #include "mlir/Support/LLVM.h"
 #include "mlir/Support/WalkResult.h"
+#include "shardy/dialect/sdy/ir/dialect.h"
 #include "stablehlo/dialect/StablehloOps.h"
 #include "stablehlo/dialect/Version.h"
 #include "stablehlo/integrations/cpp/builder/AttrTypeBuilderUtil.h"
@@ -2783,6 +2788,120 @@ absl::StatusOr<mlir::MlirOp> ReshapeToStaticDimensions(
   }
   return ReshapeFromStaticDimensions(op, static_shape_before,
                                      static_shape_after);
+}
+
+namespace {
+
+bool HasTpuCustomCallCommunication(stablehlo::CustomCallOp custom_call) {
+  const std::optional<mlir::Attribute> backend_config =
+      custom_call.getBackendConfig();
+  if (!backend_config.has_value()) {
+    return false;
+  }
+  const auto config_str = mlir::dyn_cast<mlir::StringAttr>(*backend_config);
+  if (!config_str) {
+    // Unknown non-string backend_config encoding: fail closed so we neither
+    // drop nor reorder potential communications.
+    return true;
+  }
+  return IsCommunicatingTpuCustomCallConfig(config_str.getValue());
+}
+
+bool IsCommunicatingCustomCallConfigObject(const llvm::json::Object& root,
+                                           llvm::StringRef field_name) {
+  const llvm::json::Value* config_val = root.get(field_name);
+  if (config_val == nullptr) {
+    return false;
+  }
+  const llvm::json::Object* config_obj = config_val->getAsObject();
+  if (config_obj == nullptr) {
+    return true;
+  }
+  if (config_obj->get("has_communication") != nullptr &&
+      config_obj->getBoolean("has_communication").value_or(true)) {
+    return true;
+  }
+  return config_obj->get("collective_id") != nullptr &&
+         !config_obj->getNull("collective_id").has_value();
+}
+
+}  // namespace
+
+bool IsCommunicatingTpuCustomCallConfig(std::string_view backend_config_json) {
+  llvm::Expected<llvm::json::Value> parsed =
+      llvm::json::parse(backend_config_json);
+  if (!parsed) {
+    llvm::consumeError(parsed.takeError());
+    return true;
+  }
+  const llvm::json::Object* root = parsed->getAsObject();
+  if (root == nullptr) {
+    return true;
+  }
+  return IsCommunicatingCustomCallConfigObject(*root, "custom_call_config") ||
+         IsCommunicatingCustomCallConfigObject(*root,
+                                               "relocatable_call_config");
+}
+
+namespace {
+
+OpSideEffects ClassifyCustomCallSideEffects(
+    stablehlo::CustomCallOp custom_call) {
+  const llvm::StringRef target = custom_call.getCallTargetName();
+  if (target == "shape_assertion" || target == "annotate_device_placement") {
+    return OpSideEffects::kNone;
+  }
+  if (target == "ragged_all_to_all" ||
+      (target == "tpu_custom_call" &&
+       HasTpuCustomCallCommunication(custom_call))) {
+    return OpSideEffects::kCollective;
+  }
+  return custom_call.getHasSideEffect() ? OpSideEffects::kLocal
+                                        : OpSideEffects::kNone;
+}
+
+OpSideEffects ClassifyMlirOpSideEffects(mlir::Operation* const op) {
+  if (mlir::isa<stablehlo::AllGatherOp, stablehlo::AllReduceOp,
+                stablehlo::AllToAllOp, stablehlo::CollectiveBroadcastOp,
+                stablehlo::CollectivePermuteOp, stablehlo::ReduceScatterOp,
+                mlir::sdy::AllGatherOp, mlir::sdy::AllReduceOp,
+                mlir::sdy::AllToAllOp, mlir::sdy::CollectivePermuteOp,
+                mlir::sdy::ReduceScatterOp>(op)) {
+    return OpSideEffects::kCollective;
+  }
+  if (auto send_op = mlir::dyn_cast<stablehlo::SendOp>(op)) {
+    return send_op.getIsHostTransfer() ? OpSideEffects::kLocal
+                                       : OpSideEffects::kCollective;
+  }
+  if (auto recv_op = mlir::dyn_cast<stablehlo::RecvOp>(op)) {
+    return recv_op.getIsHostTransfer() ? OpSideEffects::kLocal
+                                       : OpSideEffects::kCollective;
+  }
+  if (mlir::isa<stablehlo::InfeedOp, stablehlo::OutfeedOp>(op)) {
+    return OpSideEffects::kLocal;
+  }
+  if (auto custom_call = mlir::dyn_cast<stablehlo::CustomCallOp>(op)) {
+    return ClassifyCustomCallSideEffects(custom_call);
+  }
+  return OpSideEffects::kNone;
+}
+
+}  // namespace
+
+OpSideEffects AnalyzeMlirModuleSideEffects(mlir::ModuleOp module) {
+  if (!module) {
+    return OpSideEffects::kNone;
+  }
+  OpSideEffects side_effects = OpSideEffects::kNone;
+  module.walk([&side_effects](mlir::Operation* const op) -> mlir::WalkResult {
+    side_effects =
+        MergeOpSideEffects(side_effects, ClassifyMlirOpSideEffects(op));
+    if (side_effects == OpSideEffects::kCollective) {
+      return mlir::WalkResult::interrupt();
+    }
+    return mlir::WalkResult::advance();
+  });
+  return side_effects;
 }
 
 }  // namespace torch_tpu

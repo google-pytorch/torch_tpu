@@ -28,6 +28,7 @@ from absl.testing import absltest
 from absl.testing import parameterized
 import jax
 from jax.experimental import pallas as pl
+from jax.experimental.pallas import tpu as pltpu
 from jax.interpreters.mlir import ir
 import jax.numpy as jnp
 import numpy as np
@@ -39,6 +40,7 @@ from torch_tpu._internal import compile as tpu_compile
 from torch_tpu._internal import execution_mode
 from torch_tpu._internal import pallas
 from torch_tpu._internal import testing as tt_testing
+from torch_tpu._internal.compile import nested_compile_region
 from torch_tpu._internal.export import export as tpu_export
 from torch_tpu._internal.ops import splash_attention
 from torch_tpu._internal.pallas import _compat
@@ -1431,6 +1433,199 @@ class TestPallasKernels(seed_test_utils.RepeatableTest):
             ),
         ],
     )
+
+  @absltest.skipIf(
+      utils.get_torch_version() < (2, 12),
+      "torch.accelerator.Graph requires PyTorch >= 2.12.",
+  )
+  def test_side_effecting_pallas_kernel_retained_while_pure_pruned_in_graph(
+      self,
+  ):
+    @pallas.jax_op("pallas::effectful_add_vectors")
+    def effectful_add_vectors(x: jax.Array, y: jax.Array) -> jax.Array:
+      dt = jax.ShapeDtypeStruct(x.shape, x.dtype)
+      return pl.pallas_call(
+          add_vectors_kernel_body,
+          out_shape=dt,
+          compiler_params=pltpu.CompilerParams(has_side_effects=True),
+      )(x, y)
+
+    pure_x = torch.ones((16, 128), dtype=torch.float32, device=self.device)
+    pure_y = torch.ones((16, 128), dtype=torch.float32, device=self.device)
+    eff_x = torch.ones((8, 128), dtype=torch.float32, device=self.device)
+    eff_y = torch.ones((8, 128), dtype=torch.float32, device=self.device)
+    live_x = torch.full((4, 128), 2.0, dtype=torch.float32, device=self.device)
+    live_y = torch.full((4, 128), 3.0, dtype=torch.float32, device=self.device)
+    live_out = torch.empty((4, 128), dtype=torch.float32, device=self.device)
+
+    # Warm up custom kernel lowering/output-shape caches before graph capture
+    # so cached placeholder allocations happen outside the captured pool.
+    _ = add_vectors(pure_x, pure_y)
+    _ = effectful_add_vectors(eff_x, eff_y)
+    torch.accelerator.synchronize()
+
+    device = torch.device("tpu", torch.accelerator.current_device_index())
+    stream = torch.Stream(device=device)
+    graph = torch.accelerator.Graph(keep_graph=True)
+    with stream, graph:
+      pure_unused = add_vectors(pure_x, pure_y)
+      eff_unused = effectful_add_vectors(eff_x, eff_y)
+      del pure_unused, eff_unused
+      live_out.copy_(live_x + live_y)
+
+    graph.instantiate()
+    dump_path = os.path.join(self.create_tempdir().full_path, "pallas.mlir")
+    graph.debug_dump(dump_path)
+    dump_text = pathlib.Path(dump_path).read_text(encoding="utf-8")
+    self.assertNotIn("16x128xf32", dump_text)
+    self.assertIn("8x128xf32", dump_text)
+    self.assertEqual(dump_text.count("@tpu_custom_call"), 1)
+
+    graph.replay()
+    test_utils.assert_close(live_out.cpu(), torch.full((4, 128), 5.0))
+
+  @absltest.skipIf(
+      utils.get_torch_version() < (2, 12),
+      "torch.accelerator.Graph requires PyTorch >= 2.12.",
+  )
+  def test_nested_compile_region_retains_side_effecting_subgraph(self):
+    @pallas.jax_op("pallas::nested_effectful_add_vectors")
+    def effectful_add_vectors(x: jax.Array, y: jax.Array) -> jax.Array:
+      dt = jax.ShapeDtypeStruct(x.shape, x.dtype)
+      return pl.pallas_call(
+          add_vectors_kernel_body,
+          out_shape=dt,
+          compiler_params=pltpu.CompilerParams(has_side_effects=True),
+      )(x, y)
+
+    def make_subgraph(fn, node_name):
+      def _call(x, y):
+        return fn(x, y)
+
+      _call.__name__ = node_name
+      g = torch.fx.Graph()
+      gx = g.placeholder("x")
+      gy = g.placeholder("y")
+      g.output(g.call_function(_call, (gx, gy)))
+      return torch.fx.GraphModule({}, g)
+
+    pure_gm = make_subgraph(add_vectors, "pure_call")
+    eff_gm = make_subgraph(effectful_add_vectors, "eff_call")
+
+    pure_x = torch.ones((16, 128), dtype=torch.float32, device=self.device)
+    pure_y = torch.ones((16, 128), dtype=torch.float32, device=self.device)
+    eff_x = torch.ones((8, 128), dtype=torch.float32, device=self.device)
+    eff_y = torch.ones((8, 128), dtype=torch.float32, device=self.device)
+    live_x = torch.full((4, 128), 2.0, dtype=torch.float32, device=self.device)
+    live_y = torch.full((4, 128), 3.0, dtype=torch.float32, device=self.device)
+    live_out = torch.empty((4, 128), dtype=torch.float32, device=self.device)
+
+    nested_compile_region.clear_cache()
+    # Populate _NESTED_REGION_COMPILE_CACHE before graph capture so the
+    # capture exercises the cached custom-kernel path.
+    _ = nested_compile_region.handle_invoke_subgraph(
+        pure_gm, "pure_nested_side_effect_test", pure_x, pure_y
+    )
+    _ = nested_compile_region.handle_invoke_subgraph(
+        eff_gm, "eff_nested_side_effect_test", eff_x, eff_y
+    )
+    torch.accelerator.synchronize()
+    self.assertLen(nested_compile_region._NESTED_REGION_COMPILE_CACHE, 2)
+
+    # Cache hit during graph capture still detects side effects from the
+    # registered MLIR so the effectful nested region is retained while the
+    # pure nested region is pruned.
+    device = torch.device("tpu", torch.accelerator.current_device_index())
+    stream = torch.Stream(device=device)
+    graph = torch.accelerator.Graph(keep_graph=True)
+    with stream, graph:
+      pure_unused = nested_compile_region.handle_invoke_subgraph(
+          pure_gm, "pure_nested_side_effect_test", pure_x, pure_y
+      )
+      eff_unused = nested_compile_region.handle_invoke_subgraph(
+          eff_gm, "eff_nested_side_effect_test", eff_x, eff_y
+      )
+      del pure_unused, eff_unused
+      live_out.copy_(live_x + live_y)
+
+    graph.instantiate()
+    dump_path = os.path.join(self.create_tempdir().full_path, "nested.mlir")
+    graph.debug_dump(dump_path)
+    dump_text = pathlib.Path(dump_path).read_text(encoding="utf-8")
+    self.assertNotIn("16x128xf32", dump_text)
+    self.assertIn("8x128xf32", dump_text)
+    self.assertEqual(dump_text.count("@tpu_custom_call"), 1)
+
+    graph.replay()
+    test_utils.assert_close(live_out.cpu(), torch.full((4, 128), 5.0))
+
+  @absltest.skipIf(
+      utils.get_torch_version() < (2, 12),
+      "torch.accelerator.Graph requires PyTorch >= 2.12.",
+  )
+  def test_register_custom_kernel_explicit_side_effects_retained(self):
+    pure_mlir = """
+module @explicit_effect_pure_ir {
+  func.func public @main(%arg0: tensor<8xf32>, %arg1: tensor<8xf32>) -> (tensor<8xf32>) {
+    %0 = stablehlo.add %arg0, %arg1 : tensor<8xf32>
+    return %0 : tensor<8xf32>
+  }
+}
+"""
+    effectful_mlir = """
+module @explicit_effect_pure_ir_effectful {
+  func.func public @main(%arg0: tensor<6xf32>, %arg1: tensor<6xf32>) -> (tensor<6xf32>) {
+    %0 = stablehlo.add %arg0, %arg1 : tensor<6xf32>
+    return %0 : tensor<6xf32>
+  }
+}
+"""
+    pallas.tpu_torch_pallas.register_custom_kernel(
+        "explicit_pure_sibling", "k1", serialized_mlir_module=pure_mlir
+    )
+    pallas.tpu_torch_pallas.register_custom_kernel(
+        "explicit_eff_kernel",
+        "k1",
+        serialized_mlir_module=effectful_mlir,
+        has_side_effects=True,
+    )
+
+    pure_x = torch.ones(8, dtype=torch.float32, device=self.device)
+    eff_x = torch.ones(6, dtype=torch.float32, device=self.device)
+    live_x = torch.full((4,), 2.0, dtype=torch.float32, device=self.device)
+    live_y = torch.full((4,), 3.0, dtype=torch.float32, device=self.device)
+    live_out = torch.empty(4, dtype=torch.float32, device=self.device)
+
+    device = torch.device("tpu", torch.accelerator.current_device_index())
+    stream = torch.Stream(device=device)
+    graph = torch.accelerator.Graph(keep_graph=True)
+    with stream, graph:
+      pure_unused = pallas.tpu_torch_pallas.call_custom_kernel(
+          "explicit_pure_sibling",
+          "k1",
+          inputs=[pure_x, pure_x],
+          output_shapes=[pure_x],
+      )[0]
+      eff_unused = pallas.tpu_torch_pallas.call_custom_kernel(
+          "explicit_eff_kernel",
+          "k1",
+          inputs=[eff_x, eff_x],
+          output_shapes=[eff_x],
+      )[0]
+      del pure_unused, eff_unused
+      live_out.copy_(live_x + live_y)
+
+    graph.instantiate()
+    dump_path = os.path.join(
+        self.create_tempdir().full_path, "explicit_effect.mlir"
+    )
+    graph.debug_dump(dump_path)
+    dump_text = pathlib.Path(dump_path).read_text(encoding="utf-8")
+    self.assertNotIn("tensor<8xf32>", dump_text)
+    self.assertIn("tensor<6xf32>", dump_text)
+
+    graph.replay()
+    test_utils.assert_close(live_out.cpu(), torch.full((4,), 5.0))
 
 
 class TestPallasCompat(seed_test_utils.RepeatableTest):

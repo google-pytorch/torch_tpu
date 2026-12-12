@@ -21,6 +21,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstddef>
+#include <cstdint>
 #include <iterator>
 #include <memory>
 #include <optional>
@@ -36,6 +37,7 @@
 #include "absl/base/nullability.h"
 #include "absl/base/optimization.h"
 #include "absl/base/thread_annotations.h"
+#include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
 #include "absl/container/inlined_vector.h"
 #include "absl/log/absl_check.h"
@@ -87,9 +89,74 @@ struct MaterializationTask {
 // Signals that a shutdown has been initiated.
 enum class ShutdownSentinel {};
 
+struct StreamExecutionTask {
+  c10::DeviceIndex device_index = 0;
+  c10::StreamId stream_id = 0;
+  ExecutionTask task;
+};
+
 using MaterializationOrShutdown =
     std::variant<ShutdownSentinel, MaterializationTask>;
-using ExecutionOrShutdown = std::variant<ShutdownSentinel, ExecutionTask>;
+using ExecutionOrShutdown = std::variant<ShutdownSentinel, StreamExecutionTask>;
+
+absl::Status MaterializationWorkerShutdownError() {
+  return TT_ERROR(error::kCancelled)  // ERROR_COV_INFEASIBLE=unreachable
+                                      // from Python
+         << "materialization worker is shutting down";
+}
+
+// Tracks in-flight MaterializationTask and ExecutionTask counts per
+// `(device_index, stream_id)` so a replay flush on an idle stream returns
+// immediately without waiting behind unrelated active or blocked streams.
+class StreamInflightTracker {
+ public:
+  void Add(const c10::DeviceIndex device_index, const c10::StreamId stream_id,
+           const int64_t delta) ABSL_LOCKS_EXCLUDED(mu_) {
+    ABSL_DCHECK_GT(delta, 0);
+    absl::MutexLock lock(mu_);
+    counts_[DeviceStreamId{device_index, stream_id}] += delta;
+  }
+
+  void Done(const c10::DeviceIndex device_index, const c10::StreamId stream_id,
+            const int64_t delta = 1) ABSL_LOCKS_EXCLUDED(mu_) {
+    ABSL_DCHECK_GT(delta, 0);
+    absl::MutexLock lock(mu_);
+    const auto it = counts_.find(DeviceStreamId{device_index, stream_id});
+    ABSL_DCHECK(it != counts_.end() && it->second >= delta);
+    if (it != counts_.end()) {
+      it->second -= delta;
+      if (it->second <= 0) {
+        counts_.erase(it);
+      }
+    }
+  }
+
+  void Shutdown() ABSL_LOCKS_EXCLUDED(mu_) {
+    absl::MutexLock lock(mu_);
+    shutdown_ = true;
+  }
+
+  absl::Status WaitUntilIdle(const c10::DeviceIndex device_index,
+                             const c10::StreamId stream_id)
+      ABSL_LOCKS_EXCLUDED(mu_) {
+    const DeviceStreamId key{device_index, stream_id};
+    absl::MutexLock lock(mu_);
+    auto is_idle_or_shutdown = [this, key]()
+                                   ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_) {
+                                     return shutdown_ || !counts_.contains(key);
+                                   };
+    mu_.Await(absl::Condition(&is_idle_or_shutdown));
+    if (shutdown_) {
+      return MaterializationWorkerShutdownError();
+    }
+    return absl::OkStatus();
+  }
+
+ private:
+  absl::Mutex mu_;
+  absl::flat_hash_map<DeviceStreamId, int64_t> counts_ ABSL_GUARDED_BY(mu_);
+  bool shutdown_ ABSL_GUARDED_BY(mu_) = false;
+};
 
 // A waker for materialization tasks.
 // Streams can become blocked while waiting for executions on other streams.
@@ -101,6 +168,9 @@ using ExecutionOrShutdown = std::variant<ShutdownSentinel, ExecutionTask>;
 // that a previously blocked stream has been unblocked.
 class MaterializationWaker {
  public:
+  explicit MaterializationWaker(StreamInflightTracker& inflight)
+      : inflight_(inflight) {}
+
   // Initiates a shutdown. After this is called, no new tasks will be accepted;
   // existing tasks will be executed if they are unblocked, but as soon as they
   // are all blocked we will stop executing immediately.
@@ -120,6 +190,7 @@ class MaterializationWaker {
     if (FindBlockedMaterializationTask(device_index, stream_id) != nullptr) {
       return;
     }
+    inflight_.Add(device_index, stream_id, 1);
     tasks_.emplace_back(device_index, stream_id);
     sleeping_ = false;
   }
@@ -159,6 +230,7 @@ class MaterializationWaker {
       existing_task->blocked_until = std::move(blocked_until);
       return;
     }
+    inflight_.Add(device_index, stream_id, 1);
     tasks_.emplace_back(device_index, stream_id, std::move(blocked_until));
   }
 
@@ -184,6 +256,9 @@ class MaterializationWaker {
       // No unblocked task. If we're shutting down, do not wait for any to
       // become unblocked, just exit now.
       if (shutdown_) {
+        for (const BlockedMaterializationTask& task : tasks_) {
+          inflight_.Done(task.device_index, task.stream_id);
+        }
         tasks_.clear();
         return ShutdownSentinel{};
       }
@@ -215,6 +290,7 @@ class MaterializationWaker {
     return nullptr;
   }
 
+  StreamInflightTracker& inflight_;
   absl::Mutex mu_;
   std::vector<BlockedMaterializationTask> tasks_ ABSL_GUARDED_BY(mu_);
   bool shutdown_ ABSL_GUARDED_BY(mu_) = false;
@@ -487,11 +563,10 @@ absl::Status MarkPinnedHostOutputs(
 
 class MaterializationWorker {
  public:
-  // This class is move-only.
-  MaterializationWorker(MaterializationWorker&& other) = default;
-  MaterializationWorker& operator=(MaterializationWorker&& other) = default;
   MaterializationWorker(const MaterializationWorker&) = delete;
   MaterializationWorker& operator=(const MaterializationWorker&) = delete;
+  MaterializationWorker(MaterializationWorker&&) = delete;
+  MaterializationWorker& operator=(MaterializationWorker&&) = delete;
 
   MaterializationWorker() { StartThreads(); }
 
@@ -504,6 +579,7 @@ class MaterializationWorker {
     bool expected_shutdown = false;
     // The shutdown_ flag prevents duplicate shutdown runs.
     if (shutdown_.compare_exchange_strong(expected_shutdown, true)) {
+      inflight_.Shutdown();
       materialization_waker_.Shutdown();
       // Release the lock so that the thread can dequeue until the sentinel.
       if (materialize_thread_.joinable()) {
@@ -525,6 +601,11 @@ class MaterializationWorker {
     ABSL_VLOG(1) << "[MaterializationWorker] Enqueuing stream " << stream_id
                  << " on device " << device_index << " for materialization";
     materialization_waker_.Push(device_index, stream_id);
+  }
+
+  absl::Status FlushEnqueuedTasks(const c10::DeviceIndex device_index,
+                                  const c10::StreamId stream_id) {
+    return inflight_.WaitUntilIdle(device_index, stream_id);
   }
 
   // Dequeues an execution task or a shutdown signal.
@@ -557,13 +638,26 @@ class MaterializationWorker {
     auto execution_tasks =
         ProcessMaterializationTask(task, mlir_context, materialization_waker_);
 
-    // Enqueue as many execution tasks as were successfully created.
+    // Enqueue as many execution tasks as were successfully created,
+    // incrementing the stream's in-flight count before retiring the
+    // MaterializationTask so a flush waiter never sees 0 between stages.
     ABSL_VLOG(1) << "[MaterializationWorker] Enqueuing "
                  << execution_tasks.size() << " ExecutionTasks";
-    absl::MutexLock lock(execute_mu_);
-    for (auto& execution_task : execution_tasks) {
-      execute_tasks_.push(std::move(execution_task));
+    {
+      absl::MutexLock lock(execute_mu_);
+      if (!execution_tasks.empty()) {
+        inflight_.Add(task.device_index, task.stream_id,
+                      static_cast<int64_t>(execution_tasks.size()));
+      }
+      for (auto& execution_task : execution_tasks) {
+        execute_tasks_.push(StreamExecutionTask{
+            .device_index = task.device_index,
+            .stream_id = task.stream_id,
+            .task = std::move(execution_task),
+        });
+      }
     }
+    inflight_.Done(task.device_index, task.stream_id);
     return true;
   }
 
@@ -598,13 +692,25 @@ class MaterializationWorker {
       if (std::holds_alternative<ShutdownSentinel>(task_or_shutdown)) {
         break;
       }
-      auto& task = std::get<ExecutionTask>(task_or_shutdown);
-      ABSL_VLOG(1) << "[MaterializationWorker] Processing ExecutionTask";
-      auto status = task.Run();
-      if (!status.ok()) {
-        ABSL_LOG(ERROR) << "[MaterializationWorker] ExecutionTask failed: "
-                        << status;
+      c10::DeviceIndex device_index = 0;
+      c10::StreamId stream_id = 0;
+      {
+        StreamExecutionTask stream_task =
+            std::move(std::get<StreamExecutionTask>(task_or_shutdown));
+        task_or_shutdown.emplace<ShutdownSentinel>();
+        device_index = stream_task.device_index;
+        stream_id = stream_task.stream_id;
+        ABSL_VLOG(1) << "[MaterializationWorker] Processing ExecutionTask";
+        auto status = stream_task.task.Run();
+        if (!status.ok()) {
+          ABSL_LOG(ERROR) << "[MaterializationWorker] ExecutionTask failed: "
+                          << status;
+        }
       }
+      // Mark done only after `stream_task` (including its buffer refs and
+      // closures) has been destroyed so a flush waiter cannot proceed while
+      // references are still held.
+      inflight_.Done(device_index, stream_id);
     }
   }
 
@@ -617,15 +723,13 @@ class MaterializationWorker {
                       << "execute_tasks_ is not empty after shutdown "
                          "sentinel. Discarding "
                       << execute_tasks_.size() << " tasks";
-    auto shutdown_status =
-        TT_ERROR(error::kCancelled)  // ERROR_COV_INFEASIBLE=unreachable
-                                     // from Python
-        << "MaterializationWorker is shutting down";
+    const absl::Status shutdown_status = MaterializationWorkerShutdownError();
     while (!execute_tasks_.empty()) {
       auto& task_or_shutdown = execute_tasks_.front();
-      if (auto* execution_task =
-              std::get_if<ExecutionTask>(&task_or_shutdown)) {
-        execution_task->SetOutputNodesAsError(shutdown_status);
+      if (auto* stream_task =
+              std::get_if<StreamExecutionTask>(&task_or_shutdown)) {
+        stream_task->task.SetOutputNodesAsError(shutdown_status);
+        inflight_.Done(stream_task->device_index, stream_task->stream_id);
       }
       execute_tasks_.pop();
     }
@@ -636,8 +740,9 @@ class MaterializationWorker {
   // Set to true when the MaterializationWorker is undergoing shutdown,
   // preventing concurrent or duplicate shutdown sequences from executing.
   std::atomic<bool> shutdown_{false};
+  StreamInflightTracker inflight_;
 
-  MaterializationWaker materialization_waker_;
+  MaterializationWaker materialization_waker_{inflight_};
 
   absl::Mutex execute_mu_;
   // Queue of execution tasks. Storing std::variant allows enqueuing
@@ -884,6 +989,25 @@ absl::StatusOr<std::vector<DeviceBufferRef>> EnqueueExecutableWithOutputs(
 }
 
 }  // namespace
+
+absl::Status FlushStreamForGraphReplay(const c10::DeviceIndex device_index,
+                                       const c10::StreamId stream_id) {
+  TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=C++ internal helper not directly
+                 // reachable from Python during FX trace or active graph
+                 // capture.
+      GetEagerMode() != EagerMode::kInternalCompileFxGraph,
+      error::kFailedPrecondition)
+      << "cannot flush stream for graph replay during an FX trace";
+  TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=C++ internal helper not directly
+                 // reachable from Python during FX trace or active graph
+                 // capture.
+      !IsGraphCaptureActive(), error::kFailedPrecondition)
+      << "cannot flush stream for graph replay while capturing a graph";
+  if (PrepareStreamForDirectExecution(device_index, stream_id)) {
+    GetMaterializationWorker().EnqueueStream(device_index, stream_id);
+  }
+  return GetMaterializationWorker().FlushEnqueuedTasks(device_index, stream_id);
+}
 
 absl::StatusOr<std::vector<DeviceBufferRef>> EnqueueExecutable(
     SharedLoadedExecutableWithMetadata executable,

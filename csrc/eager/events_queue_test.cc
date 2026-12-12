@@ -41,6 +41,7 @@
 #include "csrc/common/shape.h"
 #include "csrc/common/status_test_utils.h"
 #include "csrc/eager/current_stream.h"
+#include "csrc/eager/device_assignment.h"
 #include "csrc/eager/device_buffer.h"
 #include "csrc/eager/device_buffer_utils.h"
 #include "csrc/eager/eager_mode.h"
@@ -2397,6 +2398,56 @@ TEST_F(EventsQueueTest, RecordForGraphCaptureRejectsFxTraceMode) {
             error::kInvalidArgument);
 }
 
+TEST_F(EventsQueueTest,
+       EndStreamGraphCaptureDropsCapturedSnapshotsAndWaitsWithoutDraining) {
+  ClearAllStreams();
+  ScopedPythonContextCapturer capturer(OpName::kEmpty);
+  constexpr c10::DeviceIndex kDeviceIndex = 0;
+  const c10::StreamId stream_a = NextStreamId(kDeviceIndex);
+  const c10::StreamId stream_b = NextStreamId(kDeviceIndex);
+  const StreamId prev_stream_id =
+      ExchangeCurrentStreamId(kDeviceIndex, stream_a);
+  const absl::Cleanup restore_stream = [prev_stream_id] {
+    ExchangeCurrentStreamId(kDeviceIndex, prev_stream_id);
+  };
+  const Shape shape(Dimensions{4}, mlir::ElementType::F32);
+
+  ASSERT_TRUE(TryBeginStreamGraphCapture(kDeviceIndex, stream_a));
+  ASSERT_TRUE(TryBeginStreamGraphCapture(kDeviceIndex, stream_b));
+  {
+    const absl::Cleanup cleanup_end = [&] {
+      EndStreamGraphCapture(kDeviceIndex, stream_a);
+      EndStreamGraphCapture(kDeviceIndex, stream_b);
+    };
+    TT_ASSERT_OK_AND_ASSIGN(
+        std::vector<DeviceBufferRef> refs_a,
+        DeviceBufferList::CreateDeferred(OpName::kAdd, DummyBuilder, {},
+                                         OpParamCacheKeys::Empty(), {shape}));
+    RecordDeferredOpCreated(refs_a[0].device_buffer_list());
+    TT_ASSERT_OK_AND_ASSIGN(
+        const EventSnapshot captured_snap,
+        EventSnapshot::RecordForGraphCapture(kDeviceIndex, stream_a,
+                                             /*graph_capture_id=*/1));
+    InsertStreamWait(kDeviceIndex, stream_b, captured_snap);
+    EXPECT_TRUE(RecordCapturedHostCopy(kDeviceIndex, stream_a, refs_a[0]));
+  }
+
+  EXPECT_FALSE(IsStreamCapturing(kDeviceIndex, stream_a));
+  EXPECT_FALSE(IsStreamCapturing(kDeviceIndex, stream_b));
+  EXPECT_EQ(QueryStreamImpl(kDeviceIndex, stream_a),
+            QueryStreamResult::kSuccess);
+  EXPECT_EQ(QueryStreamImpl(kDeviceIndex, stream_b),
+            QueryStreamResult::kSuccess);
+  EXPECT_TRUE(GetReadyWork(kDeviceIndex, stream_a).ready_work_items.empty());
+  EXPECT_TRUE(GetReadyWork(kDeviceIndex, stream_b).ready_work_items.empty());
+
+  // Both streams can immediately start a new capture cleanly.
+  ASSERT_TRUE(TryBeginStreamGraphCapture(kDeviceIndex, stream_a));
+  ASSERT_TRUE(TryBeginStreamGraphCapture(kDeviceIndex, stream_b));
+  EndStreamGraphCapture(kDeviceIndex, stream_a);
+  EndStreamGraphCapture(kDeviceIndex, stream_b);
+}
+
 TEST_F(EventsQueueTest, CaptureSkipsGlobalCollectivesOrder) {
   ClearAllStreams();
   ScopedPythonContextCapturer capturer(OpName::kEmpty);
@@ -2462,6 +2513,326 @@ TEST_F(EventsQueueTest, CaptureSkipsGlobalCollectivesOrder) {
   EXPECT_TRUE(
       std::holds_alternative<EagerExecution>(ready_c.ready_work_items[0]));
   EXPECT_FALSE(ready_c.blocked_after.has_value());
+}
+
+TEST_F(EventsQueueTest,
+       RecordCapturedHostCopyQueuesDuringCaptureAndIgnoresWhenIdle) {
+  ClearAllStreams();
+  constexpr c10::DeviceIndex kDeviceIndex = 0;
+  const c10::StreamId stream_id = NextStreamId(kDeviceIndex);
+  const Shape shape(Dimensions{4}, mlir::ElementType::F32);
+  TT_ASSERT_OK_AND_ASSIGN(
+      DeviceBufferRef placeholder,
+      DeviceBufferList::CreatePendingExecution(shape, kDeviceIndex, stream_id));
+
+  // Recording outside active stream capture is a no-op both before stream state
+  // exists and after capture has ended on an existing stream.
+  EXPECT_FALSE(RecordCapturedHostCopy(kDeviceIndex, stream_id, placeholder));
+  const ReadyWork uninitialized_ready = GetReadyWork(kDeviceIndex, stream_id);
+  EXPECT_TRUE(uninitialized_ready.ready_work_items.empty());
+  EXPECT_FALSE(uninitialized_ready.blocked_after.has_value());
+
+  // Recording during stream capture enqueues a CapturedHostCopy in order.
+  ASSERT_TRUE(TryBeginStreamGraphCapture(kDeviceIndex, stream_id));
+  EXPECT_TRUE(RecordCapturedHostCopy(kDeviceIndex, stream_id, placeholder));
+  const std::vector<StreamWork> drained = DrainCapturedDeviceWork(kDeviceIndex);
+  ASSERT_EQ(drained.size(), 1);
+  EXPECT_EQ(drained[0].stream_id, stream_id);
+  ASSERT_EQ(drained[0].work_items.size(), 1);
+  const auto* host_copy =
+      std::get_if<CapturedHostCopy>(&drained[0].work_items[0]);
+  ASSERT_NE(host_copy, nullptr);
+  EXPECT_EQ(host_copy->placeholder, placeholder);
+
+  EXPECT_FALSE(RecordCapturedHostCopy(kDeviceIndex, stream_id, placeholder));
+  // Recording while idle is ignored so QueryStreamImpl reports idle
+  // immediately.
+  EXPECT_EQ(QueryStreamImpl(kDeviceIndex, stream_id),
+            QueryStreamResult::kSuccess);
+  EXPECT_TRUE(TryBeginStreamGraphCapture(kDeviceIndex, stream_id));
+
+  // Recording a host copy after an un-flushed deferred op must enqueue
+  // CapturedHostCopy without inserting a graph break, leaving deferred ops to
+  // flush behind it at DrainCapturedDeviceWork.
+  {
+    ScopedPythonContextCapturer capturer(OpName::kEmpty);
+    const StreamId prev_stream_id =
+        ExchangeCurrentStreamId(kDeviceIndex, stream_id);
+    const absl::Cleanup restore_stream = [prev_stream_id] {
+      ExchangeCurrentStreamId(kDeviceIndex, prev_stream_id);
+    };
+    TT_ASSERT_OK_AND_ASSIGN(
+        std::vector<DeviceBufferRef> deferred_refs,
+        DeviceBufferList::CreateDeferred(OpName::kAdd, DummyBuilder, {},
+                                         OpParamCacheKeys::Empty(), {shape}));
+    RecordDeferredOpCreated(deferred_refs[0].device_buffer_list());
+    EXPECT_TRUE(RecordCapturedHostCopy(kDeviceIndex, stream_id, placeholder));
+    const std::vector<StreamWork> mixed_drained =
+        DrainCapturedDeviceWork(kDeviceIndex);
+    ASSERT_EQ(mixed_drained.size(), 1);
+    EXPECT_EQ(mixed_drained[0].stream_id, stream_id);
+    ASSERT_EQ(mixed_drained[0].work_items.size(), 2);
+    const auto* queued_host_copy =
+        std::get_if<CapturedHostCopy>(&mixed_drained[0].work_items[0]);
+    ASSERT_NE(queued_host_copy, nullptr);
+    EXPECT_EQ(queued_host_copy->placeholder, placeholder);
+    const auto* flushed_eager =
+        std::get_if<EagerExecution>(&mixed_drained[0].work_items[1]);
+    ASSERT_NE(flushed_eager, nullptr);
+    EXPECT_THAT(flushed_eager->must_execute,
+                testing::ElementsAre(deferred_refs[0].device_buffer_list()));
+    EXPECT_TRUE(flushed_eager->must_materialize.empty());
+  }
+
+  // If stream capture ends directly without draining, leftover capture-only
+  // items are dropped immediately so queries report idle and recapture works
+  // without first calling GetReadyWork().
+  ASSERT_TRUE(TryBeginStreamGraphCapture(kDeviceIndex, stream_id));
+  EXPECT_TRUE(RecordCapturedHostCopy(kDeviceIndex, stream_id, placeholder));
+  EXPECT_TRUE(RecordCapturedWorkItem(
+      kDeviceIndex, stream_id,
+      StorageWriteMarker{.write_id = 1, .buffers = {placeholder}}));
+  EXPECT_TRUE(RecordCapturedWorkItem(kDeviceIndex, stream_id,
+                                     StorageReadMarker{.write_id = 1}));
+  EndStreamGraphCapture(kDeviceIndex, stream_id);
+  EXPECT_EQ(QueryStreamImpl(kDeviceIndex, stream_id),
+            QueryStreamResult::kSuccess);
+  EXPECT_TRUE(TryBeginStreamGraphCapture(kDeviceIndex, stream_id));
+  EndStreamGraphCapture(kDeviceIndex, stream_id);
+  const ReadyWork after_undrained_end = GetReadyWork(kDeviceIndex, stream_id);
+  EXPECT_TRUE(after_undrained_end.ready_work_items.empty());
+  EXPECT_FALSE(after_undrained_end.blocked_after.has_value());
+}
+
+TEST_F(EventsQueueTest, EagerSideEffectRetentionAndGlobalCollectivesOrder) {
+  ClearAllStreams();
+  ScopedPythonContextCapturer capturer(OpName::kEmpty);
+  constexpr c10::DeviceIndex kDeviceIndex = 0;
+  const c10::StreamId stream_a = NextStreamId(kDeviceIndex);
+  const c10::StreamId stream_b = NextStreamId(kDeviceIndex);
+  const c10::StreamId stream_c = NextStreamId(kDeviceIndex);
+  const StreamId prev_stream_id =
+      ExchangeCurrentStreamId(kDeviceIndex, stream_a);
+  const absl::Cleanup restore_stream = [prev_stream_id] {
+    ExchangeCurrentStreamId(kDeviceIndex, prev_stream_id);
+  };
+  const Shape shape(Dimensions{8}, mlir::ElementType::F32);
+
+  // 1) Non-side-effecting ops—including custom kernels without a device
+  // assignment, single-device fixed-DA Pallas kernels, and multi-device
+  // pure ops with `OpSideEffects::kNone`—are pruned when their output refs
+  // drop and do not enter `GlobalCollectivesOrder`.
+  {
+    TT_ASSERT_OK_AND_ASSIGN(std::vector<DeviceBufferRef> custom_refs,
+                            DeviceBufferList::CreateDeferred(
+                                OpName::kCustomKernel, DummyBuilder, {},
+                                OpParamCacheKeys::Empty(), {shape}));
+    RecordDeferredOpCreated(custom_refs[0].device_buffer_list());
+    TT_ASSERT_OK_AND_ASSIGN(
+        std::vector<DeviceBufferRef> pallas_refs,
+        DeviceBufferList::CreateDeferred(
+            OpName::kCustomKernel, DummyBuilder, {}, OpParamCacheKeys::Empty(),
+            {shape}, OpSplitMode::kNone, /*donated_indices=*/{},
+            DeviceAssignment(/*local=*/{0}, /*global=*/{},
+                             /*contains_pallas_kernel=*/true)));
+    RecordDeferredOpCreated(pallas_refs[0].device_buffer_list());
+    TT_ASSERT_OK_AND_ASSIGN(
+        std::vector<DeviceBufferRef> pure_multi_local_refs,
+        DeviceBufferList::CreateDeferred(
+            OpName::kCustomKernel, DummyBuilder, {}, OpParamCacheKeys::Empty(),
+            {shape}, OpSplitMode::kNone, /*donated_indices=*/{},
+            DeviceAssignment(/*local=*/{0, 1}), OpSideEffects::kNone));
+    RecordDeferredOpCreated(pure_multi_local_refs[0].device_buffer_list());
+    TT_ASSERT_OK_AND_ASSIGN(
+        std::vector<DeviceBufferRef> pure_multi_global_refs,
+        DeviceBufferList::CreateDeferred(
+            OpName::kTorchTpuInternalWhileLoop, DummyBuilder, {},
+            OpParamCacheKeys::Empty(), {shape}, OpSplitMode::kNone,
+            /*donated_indices=*/{},
+            DeviceAssignment(/*local=*/{0}, /*global=*/{0, 1}),
+            OpSideEffects::kNone));
+    RecordDeferredOpCreated(pure_multi_global_refs[0].device_buffer_list());
+  }
+  ASSERT_EQ(InsertGraphBreak(kDeviceIndex, stream_a, {},
+                             MaterializationReason::kUnknown,
+                             GraphSplitMode::kFullGraph),
+            absl::OkStatus());
+  const ReadyWork ready_a = GetReadyWork(kDeviceIndex, stream_a);
+  EXPECT_TRUE(ready_a.ready_work_items.empty());
+  EXPECT_FALSE(ready_a.blocked_after.has_value());
+
+  // 2) An unreferenced `kRaggedAllToAll` on `stream_b` is retained after its
+  // ref drops and enters `GlobalCollectivesOrder`.
+  ExchangeCurrentStreamId(kDeviceIndex, stream_b);
+  const DeviceBufferList* ragged_list_ptr = nullptr;
+  {
+    TT_ASSERT_OK_AND_ASSIGN(std::vector<DeviceBufferRef> ragged_refs,
+                            DeviceBufferList::CreateDeferred(
+                                OpName::kRaggedAllToAll, DummyBuilder, {},
+                                OpParamCacheKeys::Empty(), {shape}));
+    ragged_list_ptr = ragged_refs[0].device_buffer_list().get();
+    RecordDeferredOpCreated(ragged_refs[0].device_buffer_list());
+  }
+  ASSERT_EQ(InsertGraphBreak(kDeviceIndex, stream_b, {},
+                             MaterializationReason::kUnknown,
+                             GraphSplitMode::kFullGraph),
+            absl::OkStatus());
+  const ReadyWork ready_b = GetReadyWork(kDeviceIndex, stream_b);
+  ASSERT_EQ(ready_b.ready_work_items.size(), 1);
+  EXPECT_FALSE(ready_b.blocked_after.has_value());
+  const auto* eager_b =
+      std::get_if<EagerExecution>(&ready_b.ready_work_items[0]);
+  ASSERT_NE(eager_b, nullptr);
+  ASSERT_EQ(eager_b->must_execute.size(), 1);
+  EXPECT_EQ(eager_b->must_execute[0].get(), ragged_list_ptr);
+
+  // 3) Another distributed op on `stream_c` waits on `stream_b`'s collective
+  // via `GlobalCollectivesOrder` until `stream_b` resolves.
+  ExchangeCurrentStreamId(kDeviceIndex, stream_c);
+  const DeviceBufferList* all_reduce_ptr = nullptr;
+  {
+    TT_ASSERT_OK_AND_ASSIGN(std::vector<DeviceBufferRef> all_reduce_refs,
+                            DeviceBufferList::CreateDeferred(
+                                OpName::kDistributedAllReduce, DummyBuilder, {},
+                                OpParamCacheKeys::Empty(), {shape}));
+    all_reduce_ptr = all_reduce_refs[0].device_buffer_list().get();
+    RecordDeferredOpCreated(all_reduce_refs[0].device_buffer_list());
+  }
+  ASSERT_EQ(InsertGraphBreak(kDeviceIndex, stream_c, {},
+                             MaterializationReason::kUnknown,
+                             GraphSplitMode::kFullGraph),
+            absl::OkStatus());
+  EXPECT_EQ(QueryStreamImpl(kDeviceIndex, stream_c),
+            QueryStreamResult::kWaitingOnOtherStream);
+
+  eager_b->must_execute[0]->SetAsError(TT_ERROR(error::kAborted) << "done");
+  const ReadyWork ready_c = GetReadyWork(kDeviceIndex, stream_c);
+  ASSERT_EQ(ready_c.ready_work_items.size(), 1);
+  EXPECT_FALSE(ready_c.blocked_after.has_value());
+  const auto* eager_c =
+      std::get_if<EagerExecution>(&ready_c.ready_work_items[0]);
+  ASSERT_NE(eager_c, nullptr);
+  ASSERT_EQ(eager_c->must_execute.size(), 1);
+  EXPECT_EQ(eager_c->must_execute[0].get(), all_reduce_ptr);
+  eager_c->must_execute[0]->SetAsError(TT_ERROR(error::kAborted) << "done");
+
+  // 4) Non-collective ops marked `OpSideEffects::kLocal` stay retained when
+  // their output refs drop, but do not enter `GlobalCollectivesOrder` — so
+  // leaving one deferred on `stream_a` does not stall a second one on
+  // `stream_b` in defer-and-fuse mode.
+  ExchangeCurrentStreamId(kDeviceIndex, stream_a);
+  const DeviceBufferList* effectful_a_ptr = nullptr;
+  {
+    TT_ASSERT_OK_AND_ASSIGN(
+        std::vector<DeviceBufferRef> effectful_a_refs,
+        DeviceBufferList::CreateDeferred(
+            OpName::kCustomKernel, DummyBuilder, {}, OpParamCacheKeys::Empty(),
+            {shape}, OpSplitMode::kNone,
+            /*donated_indices=*/{}, DeviceAssignment{}, OpSideEffects::kLocal));
+    effectful_a_ptr = effectful_a_refs[0].device_buffer_list().get();
+    RecordDeferredOpCreated(effectful_a_refs[0].device_buffer_list());
+  }
+  ExchangeCurrentStreamId(kDeviceIndex, stream_b);
+  const DeviceBufferList* effectful_b_ptr = nullptr;
+  {
+    TT_ASSERT_OK_AND_ASSIGN(
+        std::vector<DeviceBufferRef> effectful_b_refs,
+        DeviceBufferList::CreateDeferred(
+            OpName::kTorchTpuInternalWhileLoop, DummyBuilder, {},
+            OpParamCacheKeys::Empty(), {shape}, OpSplitMode::kNone,
+            /*donated_indices=*/{}, DeviceAssignment{}, OpSideEffects::kLocal));
+    effectful_b_ptr = effectful_b_refs[0].device_buffer_list().get();
+    RecordDeferredOpCreated(effectful_b_refs[0].device_buffer_list());
+  }
+  // Flush only `stream_b` while `stream_a` remains deferred.
+  ASSERT_EQ(InsertGraphBreak(kDeviceIndex, stream_b, {},
+                             MaterializationReason::kUnknown,
+                             GraphSplitMode::kFullGraph),
+            absl::OkStatus());
+  EXPECT_EQ(QueryStreamImpl(kDeviceIndex, stream_b),
+            QueryStreamResult::kNeedsMaterialize);
+  const ReadyWork ready_b_effectful = GetReadyWork(kDeviceIndex, stream_b);
+  ASSERT_EQ(ready_b_effectful.ready_work_items.size(), 1);
+  EXPECT_FALSE(ready_b_effectful.blocked_after.has_value());
+  const auto* eager_b_effectful =
+      std::get_if<EagerExecution>(&ready_b_effectful.ready_work_items[0]);
+  ASSERT_NE(eager_b_effectful, nullptr);
+  ASSERT_EQ(eager_b_effectful->must_execute.size(), 1);
+  EXPECT_EQ(eager_b_effectful->must_execute[0].get(), effectful_b_ptr);
+
+  ASSERT_EQ(InsertGraphBreak(kDeviceIndex, stream_a, {},
+                             MaterializationReason::kUnknown,
+                             GraphSplitMode::kFullGraph),
+            absl::OkStatus());
+  const ReadyWork ready_a_effectful = GetReadyWork(kDeviceIndex, stream_a);
+  ASSERT_EQ(ready_a_effectful.ready_work_items.size(), 1);
+  EXPECT_FALSE(ready_a_effectful.blocked_after.has_value());
+  const auto* eager_a_effectful =
+      std::get_if<EagerExecution>(&ready_a_effectful.ready_work_items[0]);
+  ASSERT_NE(eager_a_effectful, nullptr);
+  ASSERT_EQ(eager_a_effectful->must_execute.size(), 1);
+  EXPECT_EQ(eager_a_effectful->must_execute[0].get(), effectful_a_ptr);
+  eager_a_effectful->must_execute[0]->SetAsError(TT_ERROR(error::kAborted)
+                                                 << "done");
+  eager_b_effectful->must_execute[0]->SetAsError(TT_ERROR(error::kAborted)
+                                                 << "done");
+
+  // 5) A wrapper op (such as `invoke_subgraph`) marked
+  //    `OpSideEffects::kCollective` enters `GlobalCollectivesOrder` so a later
+  //    collective on another stream waits for it, unlike the non-collective
+  //    effectful op above.
+  ExchangeCurrentStreamId(kDeviceIndex, stream_a);
+  const DeviceBufferList* wrapped_collective_ptr = nullptr;
+  {
+    TT_ASSERT_OK_AND_ASSIGN(
+        std::vector<DeviceBufferRef> wrapped_refs,
+        DeviceBufferList::CreateDeferred(
+            OpName::kTorchTpuInternalInvokeSubgraph, DummyBuilder, {},
+            OpParamCacheKeys::Empty(), {shape}, OpSplitMode::kNone,
+            /*donated_indices=*/{}, DeviceAssignment{},
+            OpSideEffects::kCollective));
+    wrapped_collective_ptr = wrapped_refs[0].device_buffer_list().get();
+    RecordDeferredOpCreated(wrapped_refs[0].device_buffer_list());
+  }
+  ExchangeCurrentStreamId(kDeviceIndex, stream_c);
+  const DeviceBufferList* later_collective_ptr = nullptr;
+  {
+    TT_ASSERT_OK_AND_ASSIGN(std::vector<DeviceBufferRef> collective_refs,
+                            DeviceBufferList::CreateDeferred(
+                                OpName::kDistributedAllReduce, DummyBuilder, {},
+                                OpParamCacheKeys::Empty(), {shape}));
+    later_collective_ptr = collective_refs[0].device_buffer_list().get();
+    RecordDeferredOpCreated(collective_refs[0].device_buffer_list());
+  }
+  ASSERT_EQ(InsertGraphBreak(kDeviceIndex, stream_a, {},
+                             MaterializationReason::kUnknown,
+                             GraphSplitMode::kFullGraph),
+            absl::OkStatus());
+  ASSERT_EQ(InsertGraphBreak(kDeviceIndex, stream_c, {},
+                             MaterializationReason::kUnknown,
+                             GraphSplitMode::kFullGraph),
+            absl::OkStatus());
+  EXPECT_EQ(QueryStreamImpl(kDeviceIndex, stream_c),
+            QueryStreamResult::kWaitingOnOtherStream);
+  const ReadyWork ready_wrapped = GetReadyWork(kDeviceIndex, stream_a);
+  ASSERT_EQ(ready_wrapped.ready_work_items.size(), 1);
+  const auto* eager_wrapped =
+      std::get_if<EagerExecution>(&ready_wrapped.ready_work_items[0]);
+  ASSERT_NE(eager_wrapped, nullptr);
+  ASSERT_EQ(eager_wrapped->must_execute.size(), 1);
+  EXPECT_EQ(eager_wrapped->must_execute[0].get(), wrapped_collective_ptr);
+  eager_wrapped->must_execute[0]->SetAsError(TT_ERROR(error::kAborted)
+                                             << "done");
+
+  const ReadyWork ready_after_wrapped = GetReadyWork(kDeviceIndex, stream_c);
+  ASSERT_EQ(ready_after_wrapped.ready_work_items.size(), 1);
+  const auto* eager_after_wrapped =
+      std::get_if<EagerExecution>(&ready_after_wrapped.ready_work_items[0]);
+  ASSERT_NE(eager_after_wrapped, nullptr);
+  ASSERT_EQ(eager_after_wrapped->must_execute.size(), 1);
+  EXPECT_EQ(eager_after_wrapped->must_execute[0].get(), later_collective_ptr);
+  eager_after_wrapped->must_execute[0]->SetAsError(TT_ERROR(error::kAborted)
+                                                   << "done");
 }
 
 }  // namespace

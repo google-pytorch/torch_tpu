@@ -60,6 +60,28 @@ enum class BufferDonationPolicy {
   kSuppress,
 };
 
+// Returns an error if any static argument's on-device `minor_to_major` or
+// `tiles` layout differs from the layout `executable` was compiled for.
+//
+// Scope and caller obligations (this helper is not a substitute for full
+// PJRT runtime validation):
+// - Checks only the common prefix of `executable.parameter_device_shapes()`
+//   and `argument_buffers`; callers own arity validation (for example, PJRT or
+//   `Execute`'s dynamic parameter routing).
+// - Checks only `minor_to_major` and `tiles` for static equal-dimension array
+//   parameters and arguments; skips null buffers, missing layouts, dynamic or
+//   non-array shapes, differing dimensions (size reinterpretation), and
+//   identical shape pointers (`known_argument_shapes[i] == &expected`).
+// - Trusts any non-null `known_argument_shapes[i]` without querying
+//   `argument_buffers[i]`; callers that remap arguments must clear or remap
+//   `known_argument_shapes` (as `Execute` does for unbounded-dynamic inputs).
+// - `argument_buffers` are indexed per physical PJRT parameter;
+//   `known_argument_shapes` may be empty or shorter than `argument_buffers`.
+absl::Status ValidateArgumentLayouts(
+    const LoadedExecutableWithMetadata& executable,
+    absl::Span<xla::PjRtBuffer* absl_nullable const> argument_buffers,
+    absl::Span<const xla::Shape* absl_nullable const> known_argument_shapes);
+
 // Launches the executable. This is a synchronous call, and will block
 // until the execution is fully enqueued (but not completed). Calls for D2H
 // on the returned buffers will block until the execution and transfer from

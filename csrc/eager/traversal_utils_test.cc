@@ -400,5 +400,36 @@ TEST(PrepareTraversalsTest,
   EXPECT_EQ(actual[1]->core_pinning_mode(), CorePinningMode::kTensorCore);
 }
 
+TEST(PrepareTraversalsTest,
+     AutoSkinnySparseCoreOffloadPinsSkinnyRaggedAllToAll) {
+  ScopedPythonContextCapturer capturer(OpName::kEmpty);
+  Shape shape(Dimensions{8}, mlir::ElementType::F32);
+  TT_ASSERT_OK_AND_ASSIGN(
+      auto refs_a,
+      DeviceBufferList::CreateDeferred(OpName::kRaggedAllToAll, DummyBuilder,
+                                       {}, OpParamCacheKeys::Empty(), {shape},
+                                       OpSplitMode::kSplitBoth));
+  auto ref_a = refs_a[0];
+  auto list_a = refs_a[0].device_buffer_list();
+
+  TT_ASSERT_OK_AND_ASSIGN(auto refs_b, DeviceBufferList::CreateDeferred(
+                                           OpName::kAdd, DummyBuilder, {},
+                                           OpParamCacheKeys::Empty(), {shape}));
+  auto ref_b = refs_b[0];
+  auto list_b = refs_b[0].device_buffer_list();
+
+  auto actual = PrepareTraversals(
+      {list_a, list_b}, {},
+      PrepareTraversalsOptions{.skinny_sparse_core_offload_mode =
+                                   SkinnySparseCoreOffload::kEnabled});
+  ASSERT_EQ(actual.size(), 2);
+  EXPECT_THAT(actual[0]->execution_order(), testing::ElementsAre(list_a));
+  EXPECT_THAT(actual[0]->outputs(), testing::ElementsAre(ref_a));
+  EXPECT_EQ(actual[0]->core_pinning_mode(), CorePinningMode::kSparseCore);
+  EXPECT_THAT(actual[1]->execution_order(), testing::ElementsAre(list_b));
+  EXPECT_THAT(actual[1]->outputs(), testing::ElementsAre(ref_b));
+  EXPECT_EQ(actual[1]->core_pinning_mode(), CorePinningMode::kUnpinned);
+}
+
 }  // namespace
 }  // namespace torch_tpu
