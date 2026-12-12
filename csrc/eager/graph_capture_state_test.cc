@@ -240,5 +240,56 @@ TEST(GraphCaptureStateTest, AllowsHostSyncValidationAndDebugChecks) {
   EXPECT_FALSE(other_thread_debug);
 }
 
+struct ClearHookRecord {
+  int calls = 0;
+  std::optional<uint64_t> last_capture_id;
+};
+
+ClearHookRecord& FirstClearHookRecord() {
+  static ClearHookRecord record;
+  return record;
+}
+
+ClearHookRecord& SecondClearHookRecord() {
+  static ClearHookRecord record;
+  return record;
+}
+
+void RecordFirstClearHook(const std::optional<uint64_t> capture_id) {
+  ++FirstClearHookRecord().calls;
+  FirstClearHookRecord().last_capture_id = capture_id;
+}
+
+void RecordSecondClearHook(const std::optional<uint64_t> capture_id) {
+  ++SecondClearHookRecord().calls;
+  SecondClearHookRecord().last_capture_id = capture_id;
+}
+
+TEST(GraphCaptureStateTest, ClearHooksDeduplicateAndReceiveClearedCaptureId) {
+  FirstClearHookRecord() = {};
+  SecondClearHookRecord() = {};
+
+  internal::RegisterGraphCaptureClearHook(nullptr);
+  internal::RegisterGraphCaptureClearHook(&RecordFirstClearHook);
+  internal::RegisterGraphCaptureClearHook(&RecordFirstClearHook);
+  internal::RegisterGraphCaptureClearHook(&RecordSecondClearHook);
+
+  ClearAllStreams();
+  EXPECT_EQ(FirstClearHookRecord().calls, 1);
+  EXPECT_EQ(FirstClearHookRecord().last_capture_id, std::nullopt);
+  EXPECT_EQ(SecondClearHookRecord().calls, 1);
+  EXPECT_EQ(SecondClearHookRecord().last_capture_id, std::nullopt);
+
+  const DeviceStreamId stream = NewNonDefaultStream();
+  const std::optional<uint64_t> capture_id = TryBeginActiveGraphCapture(stream);
+  ASSERT_TRUE(capture_id.has_value());
+
+  ClearAllStreams();
+  EXPECT_EQ(FirstClearHookRecord().calls, 2);
+  EXPECT_EQ(FirstClearHookRecord().last_capture_id, capture_id);
+  EXPECT_EQ(SecondClearHookRecord().calls, 2);
+  EXPECT_EQ(SecondClearHookRecord().last_capture_id, capture_id);
+}
+
 }  // namespace
 }  // namespace torch_tpu

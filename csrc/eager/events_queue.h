@@ -341,11 +341,17 @@ struct SnapshotRequest {
 // `Event.wait(stream)`).
 using CrossStreamWait = EventSnapshot;
 
+// A pinned CPU host-to-device copy recorded on a stream during graph capture.
+struct CapturedHostCopy {
+  DeviceBufferRef placeholder;
+};
+
 using ReadyWorkItem =
     std::variant<EagerExecution, CompiledExecution, SnapshotRequest>;
 
-using CapturedWorkItem = std::variant<EagerExecution, CompiledExecution,
-                                      SnapshotRequest, CrossStreamWait>;
+using CapturedWorkItem =
+    std::variant<EagerExecution, CompiledExecution, SnapshotRequest,
+                 CrossStreamWait, CapturedHostCopy>;
 
 struct ReadyWork {
   std::vector<ReadyWorkItem> ready_work_items;
@@ -370,6 +376,13 @@ ReadyWork GetReadyWork(c10::DeviceIndex device_index, c10::StreamId stream_id);
 // stream-ID order while preserving any pre-capture in-flight device completion
 // tracking on those streams. Returns empty for an invalid device index.
 std::vector<StreamWork> DrainCapturedDeviceWork(c10::DeviceIndex device_index);
+
+// Records a pinned host-to-device copy placeholder onto the capturing stream's
+// work queue without flushing deferred ops (preserving single-stream XLA
+// fusion across host copies).
+void RecordCapturedHostCopy(c10::DeviceIndex device_index,
+                            c10::StreamId stream_id,
+                            DeviceBufferRef placeholder);
 
 // Sets the core pinning mode for the given stream.
 void SetCorePinningMode(c10::DeviceIndex device_index, c10::StreamId stream_id,
