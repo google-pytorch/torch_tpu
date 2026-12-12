@@ -133,9 +133,8 @@ using PyLayout =
                std::vector<std::vector<int64_t>>,  // tiles, INT_VEC_OK
                int64_t>;                           // element_size_in_bits
 
-bool IsValidLayout(const std::vector<int64_t>& layout,  // INT_VEC_OK
-                   int64_t rank) {
-  if (layout.size() != rank) {
+bool IsValidLayout(absl::Span<const int64_t> layout, const int64_t rank) {
+  if (static_cast<int64_t>(layout.size()) != rank) {
     return false;
   }
   std::vector<bool> seen(rank, false);
@@ -167,38 +166,47 @@ void ParseTupleLayout(const py::tuple& t, CustomLayout& cl,
   }
 }
 
-CustomLayout ParseCustomLayout(const py::object& obj, const at::Tensor& tensor,
-                               size_t arg_index) {
-  CustomLayout cl;
+void ValidateCustomLayout(const CustomLayout& custom_layout,
+                          const at::Tensor& tensor, const int64_t arg_index) {
+  if (custom_layout.minor_to_major.empty() && custom_layout.tiles.empty() &&
+      custom_layout.element_size_in_bits == 0) {
+    return;
+  }
+
+  const absl::StatusOr<DeviceBufferRef> base = PeekBaseBuffer(tensor);
+  const absl::Span<const int64_t> shape =
+      base.ok() ? absl::Span<const int64_t>(base->shape().dimensions())
+                : absl::Span<const int64_t>(tensor.sizes());
+  const int64_t rank = static_cast<int64_t>(shape.size());
+  TT_CHECK_THROW(IsValidLayout(custom_layout.minor_to_major, rank),
+                 error::kInvalidArgument)
+      << "expected valid layout for argument " << arg_index << ", got layout "
+      << ToString(custom_layout.minor_to_major) << " for shape "
+      << ToString(shape);
+  TT_THROW_IF_ERROR(
+      ValidateLayoutTilingAndElementSize(ToXlaLayout(custom_layout), rank));
+}
+
+// Parses a layout from Python. Callers validate it with `ValidateCustomLayout`
+// against the tensor that it applies to.
+CustomLayout ParseCustomLayout(const py::object& obj) {
+  CustomLayout custom_layout;
   std::vector<int64_t> minor_to_major;  // INT_VEC_OK
 
   // Layouts from Python can be specified as:
   // 1. A tuple: (minor_to_major, tiles, [element_size_in_bits])
   // 2. A legacy list: [minor_to_major]
   if (py::isinstance<py::tuple>(obj)) {
-    ParseTupleLayout(obj.cast<py::tuple>(), cl, minor_to_major);
+    ParseTupleLayout(obj.cast<py::tuple>(), custom_layout, minor_to_major);
   } else if (py::isinstance<py::list>(obj)) {
     minor_to_major = obj.cast<std::vector<int64_t>>();  // INT_VEC_OK
   }
 
   if (!minor_to_major.empty()) {
-    cl.minor_to_major = CopyIntVector(minor_to_major);
-  }
-  if (!cl.minor_to_major.empty() || !cl.tiles.empty() ||
-      cl.element_size_in_bits != 0) {
-    const absl::StatusOr<DeviceBufferRef> base = PeekBaseBuffer(tensor);
-    const absl::Span<const int64_t> shape =
-        base.ok() ? absl::Span<const int64_t>(base->shape().dimensions())
-                  : absl::Span<const int64_t>(tensor.sizes());
-    const int64_t rank = static_cast<int64_t>(shape.size());
-    TT_CHECK_THROW(IsValidLayout(minor_to_major, rank), error::kInvalidArgument)
-        << "expected valid layout for argument " << arg_index << ", got layout "
-        << ToString(minor_to_major) << " for shape " << ToString(shape);
-    TT_THROW_IF_ERROR(
-        ValidateLayoutTilingAndElementSize(ToXlaLayout(cl), rank));
+    custom_layout.minor_to_major = CopyIntVector(minor_to_major);
   }
 
-  return cl;
+  return custom_layout;
 }
 
 bool PyIsPinnedHost(const at::Tensor& tensor) {
@@ -240,9 +248,9 @@ at::Tensor PyMakeDynamicPlaceholder(
   return prepared_tensor;
 }
 
-at::Tensor PyMakePlaceholderLike(const at::Tensor& arg_tensor,
-                                 bool is_pinned_host,
-                                 const py::object& layout) {
+at::Tensor MakePlaceholderLikeImpl(const at::Tensor& arg_tensor,
+                                   bool is_pinned_host,
+                                   std::optional<CustomLayout> layout) {
   if (!is_pinned_host) {
     is_pinned_host = PyIsPinnedHost(arg_tensor);
   }
@@ -260,11 +268,11 @@ at::Tensor PyMakePlaceholderLike(const at::Tensor& arg_tensor,
                         arg_tensor.requires_grad(), is_pinned_host),
         _.SetPrepend() << "failed to create placeholder tensor: ");
     // If given, traced ops see the on-device layout of the argument.
-    if (!layout.is_none()) {
+    if (layout.has_value()) {
       TT_ASSIGN_OR_THROW(const DeviceBufferRef buffer_ref,
                          GetBuffer(placeholder));
-      buffer_ref.set_layout(
-          ParseCustomLayout(layout, placeholder, /*arg_index=*/0));
+      ValidateCustomLayout(*layout, placeholder, /*arg_index=*/0);
+      buffer_ref.set_layout(std::move(*layout));
     }
     return placeholder;
   }
@@ -299,11 +307,11 @@ at::Tensor PyMakePlaceholderLike(const at::Tensor& arg_tensor,
       _.SetPrepend() << "failed to create placeholder tensor: ");
 
   // If given, traced ops see the on-device layout of the argument.
-  if (!layout.is_none()) {
+  if (layout.has_value()) {
     TT_ASSIGN_OR_THROW(const DeviceBufferRef buffer_ref,
                        GetBuffer(base_tensor));
-    buffer_ref.set_layout(
-        ParseCustomLayout(layout, base_tensor, /*arg_index=*/0));
+    ValidateCustomLayout(*layout, base_tensor, /*arg_index=*/0);
+    buffer_ref.set_layout(std::move(*layout));
   }
 
   // Finally, we create a view of the base tensor with the same striding as
@@ -316,6 +324,19 @@ at::Tensor PyMakePlaceholderLike(const at::Tensor& arg_tensor,
   }
 
   return view_tensor;
+}
+
+at::Tensor PyMakePlaceholderLike(const at::Tensor& arg_tensor,
+                                 const bool is_pinned_host,
+                                 const py::object& layout) {
+  std::optional<CustomLayout> custom_layout;
+  if (!layout.is_none()) {
+    // `MakePlaceholderLikeImpl` validates the layout against the placeholder
+    // that owns the buffer, which is the base tensor for views.
+    custom_layout = ParseCustomLayout(layout);
+  }
+  return MakePlaceholderLikeImpl(arg_tensor, is_pinned_host,
+                                 std::move(custom_layout));
 }
 
 PyLayout ToPyLayout(const xla::Layout& layout) {
@@ -743,9 +764,11 @@ std::vector<CustomLayout> ConvertArgumentLayouts(
 
   std::vector<CustomLayout> converted_layouts;
   converted_layouts.reserve(argument_layouts.size());
-  for (size_t i = 0; i < argument_layouts.size(); ++i) {
-    converted_layouts.push_back(
-        ParseCustomLayout(argument_layouts[i], argument_tensors[i], i));
+  const int64_t num_layouts = static_cast<int64_t>(argument_layouts.size());
+  for (int64_t i = 0; i < num_layouts; ++i) {
+    CustomLayout layout = ParseCustomLayout(argument_layouts[i]);
+    ValidateCustomLayout(layout, argument_tensors[i], i);
+    converted_layouts.push_back(std::move(layout));
   }
   return converted_layouts;
 }
@@ -856,8 +879,8 @@ at::Generator PyMakeExportModeDeviceGenerator(const at::Generator& orig_gen) {
 
   // Set placeholder tensor for export mode generator.
   const at::Tensor device_state_tensor = PyGetDeviceStateTensor(gen);
-  at::Tensor placeholder_tensor = PyMakePlaceholderLike(
-      device_state_tensor, /*is_pinned_host=*/false, /*layout=*/py::none());
+  at::Tensor placeholder_tensor = MakePlaceholderLikeImpl(
+      device_state_tensor, /*is_pinned_host=*/false, /*layout=*/std::nullopt);
   PySetDeviceStateTensor(gen, std::move(placeholder_tensor));
 
   return gen;
