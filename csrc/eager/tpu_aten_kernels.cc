@@ -1203,6 +1203,13 @@ TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
 #if TT_TORCH_VERSION_GE(2, 14)
   ImplStable<OpName::kScaledGroupedMmV2Out>(m, AtenScaledGroupedMmV2Out);
 #endif  // TT_TORCH_VERSION_GE(2, 14)
+#if TT_TORCH_VERSION_GE(2, 16)
+  // go/keep-sorted start
+  ImplStable<OpName::kScaledAddmm>(m, AtenScaledAddmm);
+  ImplStable<OpName::kScaledAddmmOut>(m, AtenScaledAddmmOut);
+  ImplStable<OpName::kScaledAddmm_>(m, AtenScaledAddmm_);
+  // go/keep-sorted end
+#endif  // TT_TORCH_VERSION_GE(2, 16)
 }
 
 // Register the cpu_fallback for missing operators. This is mostly for testing

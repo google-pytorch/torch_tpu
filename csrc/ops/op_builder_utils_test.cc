@@ -1810,6 +1810,37 @@ TEST(RestoreDynamicDimSizes, RestoresBoundedDynamicDims) {
   EXPECT_EQ(set_size.getDimension(), 1);
 }
 
+TEST(SetDividedDynamicDimSize, DividesBoundedDimAndLeavesStaticUnchanged) {
+  OpBuilderUtilsBuilder op_builder_utils_builder;
+  mlir::ModuleBuilder& mb = op_builder_utils_builder.get();
+  mlir::func::FunctionBuilder fb(mb, "main");
+  mlir::MlirOp source = MakeBoundedArg(fb, {8, 32}, /*bound_dims=*/{1});
+  mlir::MlirOp target = MakeBoundedArg(fb, {4, 16}, /*bound_dims=*/{});
+  const mlir::stablehlo::Dimensions source_dims = GetDimensions(source);
+
+  mlir::MlirOp unchanged = SetDividedDynamicDimSize(
+      target, /*dim=*/0, source_dims[0], /*divisor=*/2);
+  EXPECT_EQ(unchanged.getValue(), target.getValue());
+
+  mlir::MlirOp divided = SetDividedDynamicDimSize(
+      target, /*dim=*/1, source_dims[1], /*divisor=*/2);
+  mlir::func::Return(fb, divided);
+  mlir::OwningOpRef<mlir::ModuleOp> module = mb.build();
+  ASSERT_TRUE(mlir::succeeded(mlir::verify(module.get())))
+      << DebugString(module.get());
+
+  const mlir::RankedTensorType type = GetTensorTypeOrDie(divided);
+  EXPECT_FALSE(type.isDynamicDim(0));
+  EXPECT_TRUE(type.isDynamicDim(1));
+  EXPECT_THAT(GetStaticShape(divided), ElementsAre(4, 16));
+  auto set_size =
+      divided.getValue().getDefiningOp<mlir::stablehlo::SetDimensionSizeOp>();
+  ASSERT_TRUE(set_size) << DebugString(module.get());
+  EXPECT_EQ(set_size.getDimension(), 1);
+  EXPECT_TRUE(set_size.getSize().getDefiningOp<mlir::stablehlo::DivOp>())
+      << DebugString(module.get());
+}
+
 TEST(Slice, StaticInputCallsSliceDirectly) {
   OpBuilderUtilsBuilder op_builder_utils_builder;
   mlir::ModuleBuilder& mb = op_builder_utils_builder.get();

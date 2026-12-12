@@ -655,6 +655,10 @@ ACCURACY_OVERRIDES_VS_GPU = {
         torch.int8: {"atol": 3.6e-5},
         torch.uint8: {"atol": 3.6e-5},
     },
+    "torch._scaled_addmm": {
+        torch.bfloat16: {"atol": 9.4e-3},
+        torch.float16: {"rtol": 1.2e-3, "atol": 1.2e-3},
+    },
     "torch._scaled_grouped_mm": {
         torch.float8_e4m3fn: {"rtol": 9.4e-3, "atol": 4.7e-3},
     },
@@ -1128,6 +1132,10 @@ ACCURACY_OVERRIDES_VS_GPU_COMPILED = {
     },
     "sinh": {
         torch.complex64: {"rtol": 4.6e-6},
+    },
+    "torch._scaled_addmm": {
+        torch.bfloat16: {"atol": 9.4e-3},
+        torch.float16: {"rtol": 1.2e-3, "atol": 1.2e-3},
     },
     "torch._scaled_mm": {
         torch.float8_e4m3fn: {"rtol": 9.4e-3, "atol": 4.7e-3},
@@ -4214,6 +4222,24 @@ class TestOps(op_testing.OpInfoTestBase):
         check_out_variant=False,
         check_grad=False,
         max_samples_per_op_dtype=5,
+    )
+
+  @op_testing.min_torch_version(
+      (2, 16),
+      require_attr="_scaled_addmm",
+      require_opinfo="torch._scaled_addmm",
+  )
+  def test_scaled_addmm(self):
+    self.do_test_op(
+        "torch._scaled_addmm",
+        exclude_dtypes=(
+            *INTEGRAL_DTYPES,
+            *COMPLEX_DTYPES,
+            torch.float64,
+        ),
+        check_grad=False,
+        # Override _OSS_SAMPLE_LIMIT to cover all 8 scaled_addmm test samples.
+        max_samples_per_op_dtype=8,
     )
 
   def test_scaled_mm_v2(self):

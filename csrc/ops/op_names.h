@@ -760,6 +760,9 @@ enum class OpName {
   kRsub,
   kRsubTensor,
   kScalarTensor,
+  kScaledAddmm,
+  kScaledAddmmOut,
+  kScaledAddmm_,
   kScaledDotProductFlashAttention,
   kScaledDotProductFlashAttentionBackward,
   kScaledDotProductFusedAttentionOverrideable,
@@ -2411,6 +2414,12 @@ ToString(  // NOLINT(google-readability-function-size)
       return "rsub.Tensor";
     case OpName::kScalarTensor:
       return "scalar_tensor";
+    case OpName::kScaledAddmm:
+      return "_scaled_addmm";
+    case OpName::kScaledAddmmOut:
+      return "_scaled_addmm.out";
+    case OpName::kScaledAddmm_:
+      return "_scaled_addmm_";
     case OpName::kScaledDotProductFlashAttention:
       // We use the cudnn name as the pytorch logic calls the CPU version for
       // flash_attention rather than our implementation on non-CUDA devices, see

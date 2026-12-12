@@ -691,7 +691,14 @@ DYNAMISM_DENY_LISTS: DenyList = {
         # Lowers via sort with %iota, which lacks XLA dynamic_padder support.
         "topk": ALL_MODES,
         # Calls getNumElements() and static scale checks on bounded operands.
-        # torch._scaled_mm_v2 aborts the test process.
+        # torch._scaled_mm_v2 aborts the test process; torch._scaled_addmm
+        # SWIZZLE_32_4_4 samples require static swizzled scale shapes (dynamic
+        # M/N/K coverage lives in tests/dynamism/compile_test.py).
+        **if_torch_ge(
+            (2, 16),
+            {"torch._scaled_addmm": {EAGER, COMPILE}},
+            require_attr="_scaled_addmm",
+        ),
         "torch._scaled_mm.rowwise": {EAGER, COMPILE},
         "torch._scaled_mm_v2": {EAGER, COMPILE},
         # View decomposition reshape reassociation fails on bounded dimensions.

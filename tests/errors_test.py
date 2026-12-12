@@ -44,6 +44,7 @@ from absl.testing import absltest
 from absl.testing import parameterized
 import torch
 from torch_tpu._internal.device import _device_ops_backend
+from torch_tpu._internal.utils import test_utils
 from torch_tpu._internal.utils import utils
 from torch_tpu._internal.distributed import multiprocessing
 from tests import error_testing as et
@@ -19591,7 +19592,7 @@ Note: this function is intended to be used with the output produced by torch.lin
     err_type = RuntimeError if et.is_on_tpu() else Exception
     with et.assert_raises_message(
         err_type,
-        tpu="""scaled_mm_v2(): expected scale_a list to contain exactly 1 tensor, got 2""",
+        tpu="""scaled_mm_v2(): expected scale_a list to have length 1, got 2""",
         gpu=re.compile(
             r".*(scale_a must have 1 Float element|torch\._scaled_mm is only"
             r" supported on CUDA devices|torch\._scaled_mm_v2 is only"
@@ -19626,7 +19627,7 @@ Note: this function is intended to be used with the output produced by torch.lin
     err_type = RuntimeError if et.is_on_tpu() else Exception
     with et.assert_raises_message(
         err_type,
-        tpu="""scaled_mm_v2(): expected recipe_a list to contain exactly 1 recipe, got 2""",
+        tpu="""scaled_mm_v2(): expected recipe_a list to have length 1 or 2, got 3""",
         gpu=re.compile(
             r".*(Invalid scaling configuration for _scaled_mm_v2: unsupported"
             r" recipe|torch\._scaled_mm is only supported on CUDA"
@@ -19639,7 +19640,7 @@ Note: this function is intended to be used with the output produced by torch.lin
           self_tpu,
           mat2_tpu,
           scale_a_tpu,
-          recipe_a + recipe_a,
+          recipe_a * 3,
           swizzle_a,
           scale_b_tpu,
           recipe_b,
@@ -19663,7 +19664,7 @@ Note: this function is intended to be used with the output produced by torch.lin
     err_type = RuntimeError if et.is_on_tpu() else Exception
     with et.assert_raises_message(
         err_type,
-        tpu="""scaled_mm_v2(): expected swizzle_a list to contain exactly 1 swizzle mode, got 2""",
+        tpu="""scaled_mm_v2(): expected swizzle_a list to be empty or have length 1, got 2""",
         gpu=re.compile(
             r".*(Only multiplication of row-major|swizzle_a must have 1"
             r" value|torch\._scaled_mm.*is only"
@@ -19698,7 +19699,7 @@ Note: this function is intended to be used with the output produced by torch.lin
     err_type = RuntimeError if et.is_on_tpu() else Exception
     with et.assert_raises_message(
         err_type,
-        tpu="""scaled_mm_v2(): expected scaling recipe for scale_a to be TensorWise, RowWise, or BlockWise1x32, got 2""",
+        tpu="""scaled_mm_v2(): expected scaling recipe for scale_a to be TensorWise, RowWise, BlockWise1x32, or BlockWise1x16, got 4""",
         gpu=re.compile(
             r".*(Invalid scaling configuration for _scaled_mm_v2: unsupported"
             r" recipe|torch\._scaled_mm is only supported on CUDA"
@@ -19711,7 +19712,7 @@ Note: this function is intended to be used with the output produced by torch.lin
           self_tpu,
           mat2_tpu,
           scale_a_tpu,
-          [2],
+          [4],
           swizzle_a,
           scale_b_tpu,
           recipe_b,
@@ -19770,7 +19771,7 @@ Note: this function is intended to be used with the output produced by torch.lin
     err_type = RuntimeError if et.is_on_tpu() else Exception
     with et.assert_raises_message(
         err_type,
-        tpu="""scaled_mm_v2(): expected scale buffer to have 512 elements for outer=128 and k_logical=4, got 1 ([1])""",
+        tpu="""scaled_mm_v2(): expected swizzled scale_a to have 512 elements, got 1""",
         gpu=re.compile(
             r".*For Blockwise scaling with SWIZZLE_32_4_4 scale_a should have"
             r" 512 elements, got: 1.*",
@@ -19804,7 +19805,7 @@ Note: this function is intended to be used with the output produced by torch.lin
     err_type = RuntimeError if et.is_on_tpu() else Exception
     with et.assert_raises_message(
         err_type,
-        tpu="""scaled_mm_v2(): expected scale_b list to contain exactly 1 tensor, got 2""",
+        tpu="""scaled_mm_v2(): expected scale_b list to have length 1, got 2""",
         gpu=re.compile(
             r".*(scale_b must have 1 Float element|torch\._scaled_mm is only"
             r" supported on CUDA devices|torch\._scaled_mm_v2 is only"
@@ -19839,7 +19840,7 @@ Note: this function is intended to be used with the output produced by torch.lin
     err_type = RuntimeError if et.is_on_tpu() else Exception
     with et.assert_raises_message(
         err_type,
-        tpu="""scaled_mm_v2(): expected recipe_b list to contain exactly 1 recipe, got 2""",
+        tpu="""scaled_mm_v2(): expected recipe_b list to have length 1 or 2, got 3""",
         gpu=re.compile(
             r".*(Invalid scaling configuration for _scaled_mm_v2: unsupported"
             r" recipe|torch\._scaled_mm is only supported on CUDA"
@@ -19855,7 +19856,7 @@ Note: this function is intended to be used with the output produced by torch.lin
           recipe_a,
           swizzle_a,
           scale_b_tpu,
-          recipe_b + recipe_b,
+          recipe_b * 3,
           swizzle_b,
           None,
           None,
@@ -19876,7 +19877,7 @@ Note: this function is intended to be used with the output produced by torch.lin
     err_type = RuntimeError if et.is_on_tpu() else Exception
     with et.assert_raises_message(
         err_type,
-        tpu="""scaled_mm_v2(): expected swizzle_b list to contain exactly 1 swizzle mode, got 2""",
+        tpu="""scaled_mm_v2(): expected swizzle_b list to be empty or have length 1, got 2""",
         gpu=re.compile(
             r".*(Only multiplication of row-major|swizzle_b must have 1"
             r" value|torch\._scaled_mm.*is only"
@@ -19911,7 +19912,7 @@ Note: this function is intended to be used with the output produced by torch.lin
     err_type = RuntimeError if et.is_on_tpu() else Exception
     with et.assert_raises_message(
         err_type,
-        tpu="""scaled_mm_v2(): expected scaling recipe for scale_b to be TensorWise, RowWise, or BlockWise1x32, got 2""",
+        tpu="""scaled_mm_v2(): expected scaling recipe for scale_b to be TensorWise, RowWise, BlockWise1x32, or BlockWise1x16, got 4""",
         gpu=re.compile(
             r".*(Invalid scaling configuration for _scaled_mm_v2: unsupported"
             r" recipe|torch\._scaled_mm is only supported on CUDA"
@@ -19927,7 +19928,7 @@ Note: this function is intended to be used with the output produced by torch.lin
           recipe_a,
           swizzle_a,
           scale_b_tpu,
-          [2],
+          [4],
           swizzle_b,
           None,
           None,
@@ -20115,6 +20116,157 @@ Note: this function is intended to be used with the output produced by torch.lin
           None,
           torch.float32,
           out=out,
+      )
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="unsupported_mat_dtype",
+          size=16,
+          mat1_dtype=torch.bfloat16,
+          sa_spec=(1, torch.float32),
+          sb_spec=(1, torch.float32),
+          recipe=[0],
+          swizzle=[0],
+          out_dtype=None,
+          tpu_err=RuntimeError,
+          expected_tpu="""scaled_mm_v2(): expected self dtype to be float8_e4m3fn, float8_e5m2, or float4_e2m1fn_x2, got bfloat16""",
+          expected_gpu=(
+              r".*(Expected both inputs to be fp8 or fp4 types|Expected mat_a"
+              r" to be Float8 or Float4_x2|Invalid scaling configuration).*"
+          ),
+      ),
+      dict(
+          testcase_name="invalid_tensorwise_scale_dtype",
+          size=16,
+          mat1_dtype=torch.float8_e4m3fn,
+          sa_spec=(1, torch.bfloat16),
+          sb_spec=(1, torch.float32),
+          recipe=[0],
+          swizzle=[0],
+          out_dtype=None,
+          tpu_err=RuntimeError,
+          expected_tpu="""scaled_mm_v2(): expected scale_a dtype to be float32, got bfloat16""",
+          expected_gpu=(
+              r".*(Invalid scaling configuration|scale_a must have 1 Float"
+              r" element).*"
+          ),
+      ),
+      dict(
+          testcase_name="invalid_tensorwise_scale_numel",
+          size=16,
+          mat1_dtype=torch.float8_e4m3fn,
+          sa_spec=(2, torch.float32),
+          sb_spec=(1, torch.float32),
+          recipe=[0],
+          swizzle=[0],
+          out_dtype=None,
+          tpu_err=RuntimeError,
+          expected_tpu="""scaled_mm_v2(): expected scale_a to have 1 element, got 2""",
+          expected_gpu=(
+              r".*(Invalid scaling configuration|scale_a must have 1 Float"
+              r" element).*"
+          ),
+      ),
+      dict(
+          testcase_name="invalid_rowwise_scale_dtype",
+          size=16,
+          mat1_dtype=torch.float8_e4m3fn,
+          sa_spec=((16, 1), torch.bfloat16),
+          sb_spec=((1, 16), torch.float32),
+          recipe=[1],
+          swizzle=[0],
+          out_dtype=torch.bfloat16,
+          tpu_err=RuntimeError,
+          expected_tpu="""scaled_mm_v2(): expected scale_a dtype to be float32, got bfloat16""",
+          expected_gpu=r".*(Invalid scaling configuration|scale_a must have).*",
+      ),
+      dict(
+          testcase_name="invalid_rowwise_scale_shape",
+          size=16,
+          mat1_dtype=torch.float8_e4m3fn,
+          sa_spec=((8, 1), torch.float32),
+          sb_spec=((1, 16), torch.float32),
+          recipe=[1],
+          swizzle=[0],
+          out_dtype=torch.bfloat16,
+          tpu_err=RuntimeError,
+          expected_tpu="""scaled_mm_v2(): expected scale_a to have shape [16] or [16, 1], got [8, 1]""",
+          expected_gpu=r".*(Invalid scaling configuration|scale_a must have).*",
+      ),
+      dict(
+          testcase_name="invalid_blockwise_scale_dtype",
+          size=128,
+          mat1_dtype=torch.float8_e4m3fn,
+          sa_spec=(512, torch.int32),
+          sb_spec=(512, torch.float8_e8m0fnu),
+          recipe=[3],
+          swizzle=[1],
+          out_dtype=torch.bfloat16,
+          tpu_err=RuntimeError,
+          expected_tpu="""scaled_mm_v2(): expected scale_a dtype to be float8_e8m0fnu or float32, got int32""",
+          expected_gpu=(
+              r".*(Invalid scaling configuration|For Blockwise scaling with"
+              r" SWIZZLE_32_4_4|float8_e8m0fnu).*"
+          ),
+      ),
+      dict(
+          testcase_name="invalid_two_level_recipe",
+          size=128,
+          mat1_dtype=torch.float8_e4m3fn,
+          sa_spec=[(512, torch.float8_e8m0fnu), (1, torch.float32)],
+          sb_spec=[(512, torch.float8_e8m0fnu), (1, torch.float32)],
+          recipe=[3, 0],
+          swizzle=[1, 0],
+          out_dtype=torch.bfloat16,
+          tpu_err=NotImplementedError,
+          expected_tpu="""scaled_mm_v2(): expected two-level scaling recipe for scale_a to be [BlockWise1x16, TensorWise], got [3, 0]""",
+          expected_gpu=(
+              r".*(Invalid scaling configuration|unsupported recipe|must have 1"
+              r" value).*"
+          ),
+      ),
+  )
+  def test_scaled_mm_v2_invalid_operand_and_scale_args(
+      self,
+      size: int,
+      mat1_dtype: torch.dtype,
+      sa_spec: Any,
+      sb_spec: Any,
+      recipe: list[int],
+      swizzle: list[int],
+      out_dtype: torch.dtype | None,
+      tpu_err: type[Exception],
+      expected_tpu: str,
+      expected_gpu: str,
+  ):
+    dev = et.device()
+    mat1 = torch.randn(size, size, dtype=torch.float32, device=dev).to(
+        mat1_dtype
+    )
+    mat2 = (
+        torch.randn(size, size, dtype=torch.float32, device=dev)
+        .to(torch.float8_e4m3fn)
+        .t()
+    )
+
+    def _make_scales(spec):
+      items = spec if isinstance(spec, list) else [spec]
+      return [torch.ones(shape, dtype=dt, device=dev) for shape, dt in items]
+
+    err_type = tpu_err if et.is_on_tpu() else ValueError
+    gpu_re = re.compile(expected_gpu, re.DOTALL)
+    with et.assert_raises_message(err_type, tpu=expected_tpu, gpu=gpu_re):
+      torch._scaled_mm_v2(
+          mat1,
+          mat2,
+          _make_scales(sa_spec),
+          recipe,
+          swizzle,
+          _make_scales(sb_spec),
+          recipe,
+          swizzle,
+          None,
+          out_dtype,
       )
 
   def test_fft_c2c_non_complex_input(self):
@@ -24855,7 +25007,7 @@ Note: this function is intended to be used with the output produced by torch.lin
 
     with et.assert_raises_message(
         err_type,
-        tpu="""scaled_mm_v2(): expected contraction_dim list to contain exactly 2 elements, got 1""",
+        tpu="""scaled_mm_v2(): expected contraction_dim to be empty or have length 2 (only supports contraction_dim [1, 0] and negative equivalents), got [1]""",
         gpu=re.compile(
             r"(contraction_dim must have exactly 2 elements|"
             r"torch\._scaled_mm_v2 only supports contraction_dim=\(1, 0\))"
@@ -27992,7 +28144,7 @@ Got a.dtype()=Float8_e4m3fn, scale_a.dtype()=Float, scale_a.size()=[1], scale_a.
     err_type = NotImplementedError if et.is_on_tpu() else ValueError
     with et.assert_raises_message(
         err_type,
-        tpu="""scaled_mm_v2(): expected contraction_dim to be [1, 0], got [0, 1]""",
+        tpu="""scaled_mm_v2(): expected contraction_dim to be [1, 0] (only supports contraction_dim [1, 0] and negative equivalents), got [0, 1]""",
         gpu="""torch._scaled_mm_v2 only supports contraction_dim=(1, 0)""",
     ):
       torch._scaled_mm_v2(
@@ -32955,6 +33107,112 @@ class ConvertIndicesErrorTest(et.ErrorTestBase):
         gpu="""Casting from Float4_e2m1fn_x2 to Long is not supported. torch.float4_e2m1fn_x2 packs two fp4 values per byte, so there is no elementwise conversion. To decode, use .view(torch.uint8) and unpack the nibbles (low 4 bits are the first element, high 4 bits the second); to encode, pack fp4 codes into torch.uint8 and .view(torch.float4_e2m1fn_x2).""",
     ):
       torch._convert_indices_from_csr_to_coo(crow, col)
+
+
+@test_utils.skip_if_torch_lt((2, 16), require_attr="_scaled_addmm")
+class ScaledAddmmErrorTest(et.ErrorTestBase):
+
+  @staticmethod
+  def _make_inputs(m=16, k=16, n=16, out_dtype=torch.bfloat16):
+    dev = et.device()
+    inp = torch.randn(m, n, dtype=out_dtype, device=dev)
+    mat1 = torch.randn(m, k, dtype=torch.float32, device=dev).to(
+        torch.float8_e4m3fn
+    )
+    # Column-major TN layout so CUDA cuBLASLt checks pass through to the
+    # targeted validation error.
+    mat2 = (
+        torch.randn(n, k, dtype=torch.float32, device=dev)
+        .to(torch.float8_e4m3fn)
+        .t()
+    )
+    scale_a = [torch.tensor([1.0], dtype=torch.float32, device=dev)]
+    scale_b = [torch.tensor([1.0], dtype=torch.float32, device=dev)]
+    return inp, mat1, mat2, scale_a, [0], [0], scale_b, [0], [0]
+
+  def test_scaled_addmm_device_mismatch(self):
+    inp, mat1, mat2, sa, ra, swa, sb, rb, swb = self._make_inputs()
+    with self.subTest("mat1_on_cpu_with_alpha_zero"):
+      with et.assert_raises_message(
+          RuntimeError,
+          tpu="""scaled_addmm(): expected mat1 to be on device tpu:0, got cpu""",
+          gpu="""Expected all tensors to be on the same device, but got mat1 is on cpu, different from other tensors on cuda:0 (when checking argument in method wrapper_CUDA__scaled_addmm)""",
+      ):
+        torch._scaled_addmm(
+            inp, mat1.cpu(), mat2, sa, ra, swa, sb, rb, swb, alpha=0
+        )
+
+    with self.subTest("out_on_cpu"):
+      out_cpu = torch.empty_like(inp, device="cpu")
+      with et.assert_raises_message(
+          RuntimeError,
+          tpu="""scaled_addmm(): expected out to be on device tpu:0, got cpu""",
+          gpu="""Expected all tensors to be on the same device, but got self is on cuda:0, different from other tensors on cpu (when checking argument in method wrapper_CUDA__scaled_addmm_out_out)""",
+      ):
+        torch.ops.aten._scaled_addmm.out(
+            inp, mat1, mat2, sa, ra, swa, sb, rb, swb, out=out_cpu
+        )
+
+  def test_scaled_addmm_complex_alpha_beta(self):
+    inp, mat1, mat2, sa, ra, swa, sb, rb, swb = self._make_inputs()
+    err_type = RuntimeError if et.is_on_tpu() else ValueError
+    with et.assert_raises_message(
+        err_type,
+        tpu="""scaled_addmm(): expected real alpha and beta, got complex128""",
+        gpu="""torch._scaled_addmm only supports real alpha and beta values""",
+    ):
+      torch._scaled_addmm(inp, mat1, mat2, sa, ra, swa, sb, rb, swb, alpha=1j)
+
+  def test_scaled_addmm_unsupported_self_dtype(self):
+    _, mat1, mat2, sa, ra, swa, sb, rb, swb = self._make_inputs()
+    inp_i32 = torch.ones((16, 16), dtype=torch.int32, device=et.device())
+    err_type = RuntimeError if et.is_on_tpu() else ValueError
+    with et.assert_raises_message(
+        err_type,
+        tpu="""scaled_addmm(): expected self dtype to be bfloat16, float16, or float32, got int32""",
+        gpu="""input must have dtype BFloat16, Half, or Float, but got Int""",
+    ):
+      torch._scaled_addmm(inp_i32, mat1, mat2, sa, ra, swa, sb, rb, swb)
+
+  def test_scaled_addmm_non_canonical_self_strides(self):
+    inp, mat1, mat2, sa, ra, swa, sb, rb, swb = self._make_inputs()
+    err_type = RuntimeError if et.is_on_tpu() else ValueError
+    with self.subTest("transposed_self"):
+      with et.assert_raises_message(
+          err_type,
+          tpu="""scaled_addmm(): expected self to have canonical contiguous row-major strides [16, 1], got [1, 16]""",
+          gpu="""input must have canonical contiguous row-major strides""",
+      ):
+        torch._scaled_addmm(inp.t(), mat1, mat2, sa, ra, swa, sb, rb, swb)
+
+    with self.subTest("single_row_non_canonical_stride"):
+      inp_1x32 = torch.empty_strided(
+          (1, 32), (1, 1), dtype=torch.bfloat16, device=et.device()
+      )
+      mat2_16x32 = (
+          torch.randn(32, 16, dtype=torch.float32, device=et.device())
+          .to(torch.float8_e4m3fn)
+          .t()
+      )
+      with et.assert_raises_message(
+          err_type,
+          tpu="""scaled_addmm_(): expected self to have canonical contiguous row-major strides [32, 1], got [1, 1]""",
+          gpu="""input must have canonical contiguous row-major strides""",
+      ):
+        torch._scaled_addmm_(
+            inp_1x32, mat1[:1], mat2_16x32, sa, ra, swa, sb, rb, swb
+        )
+
+  def test_scaled_addmm_self_shape_mismatch(self):
+    _, mat1, mat2, sa, ra, swa, sb, rb, swb = self._make_inputs()
+    inp_1_n = torch.randn(1, 16, dtype=torch.bfloat16, device=et.device())
+    err_type = RuntimeError if et.is_on_tpu() else ValueError
+    with et.assert_raises_message(
+        err_type,
+        tpu="""scaled_addmm(): expected self to have shape [16, 16], got [1, 16]""",
+        gpu="""input must have shape (16, 16), but got [1, 16]""",
+    ):
+      torch._scaled_addmm(inp_1_n, mat1, mat2, sa, ra, swa, sb, rb, swb)
 
 
 if __name__ == "__main__":

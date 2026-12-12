@@ -223,6 +223,15 @@ mlir::MlirOp RestoreDynamicDimSizes(
     mlir::MlirOp operand,
     absl::Span<const std::optional<mlir::MlirOp>> runtime_sizes);
 
+// Sets `dim` of `operand` to `get_dimension_size(source_dim) / divisor` when
+// `source_dim` is bounded dynamic; returns `operand` unchanged when
+// `source_dim` is static. `divisor` must be positive, `source_dim.size` must
+// be divisible by `divisor`, and `operand`'s static upper bound along `dim`
+// must equal `source_dim.size / divisor`.
+mlir::MlirOp SetDividedDynamicDimSize(
+    mlir::MlirOp operand, int64_t dim,
+    const mlir::stablehlo::DimensionInfo& source_dim, int32_t divisor);
+
 // Slices `input` with static `start_indices`, `limit_indices`, and `strides`,
 // preserving bounded dynamism. When `input` has a static shape, calls
 // `mlir::stablehlo::Slice` directly; otherwise runs `Slice` at static upper

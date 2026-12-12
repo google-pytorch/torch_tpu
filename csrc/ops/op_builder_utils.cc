@@ -505,6 +505,41 @@ mlir::MlirOp RestoreDynamicDimSizes(
   return operand;
 }
 
+mlir::MlirOp SetDividedDynamicDimSize(
+    mlir::MlirOp operand, const int64_t dim,
+    const mlir::stablehlo::DimensionInfo& source_dim, const int32_t divisor) {
+  ABSL_CHECK_GT(divisor, 0)  // CRASH_OK=internal invariant.
+      << "Expected positive divisor, got " << divisor
+      << ". This is a TorchTPU bug.";
+  const Dimensions operand_shape = GetStaticShape(operand);
+  ABSL_CHECK_GE(dim, 0)  // CRASH_OK=internal invariant.
+      << "Expected non-negative dim, got " << dim
+      << ". This is a TorchTPU bug.";
+  ABSL_CHECK_LT(  // CRASH_OK=internal invariant.
+      dim, static_cast<int64_t>(operand_shape.size()))
+      << "Expected dim < operand rank " << operand_shape.size() << ", got "
+      << dim << ". This is a TorchTPU bug.";
+  ABSL_CHECK_EQ(source_dim.size % divisor, 0)  // CRASH_OK=internal invariant.
+      << "Expected source_dim size " << source_dim.size
+      << " to be divisible by " << divisor << ". This is a TorchTPU bug.";
+  ABSL_CHECK_EQ(  // CRASH_OK=internal invariant.
+      operand_shape[dim], source_dim.size / divisor)
+      << "Expected operand dim " << dim << " bound " << operand_shape[dim]
+      << " to equal " << (source_dim.size / divisor)
+      << ". This is a TorchTPU bug.";
+  if (!source_dim.boundOp.has_value()) {
+    return operand;
+  }
+  mlir::MlirBuilder& builder = operand.getBuilder();
+  mlir::MlirOp bound_op(builder, *source_dim.boundOp);
+  mlir::MlirOp source_size =
+      mlir::stablehlo::GetDimensionSize(bound_op, source_dim.boundOpDim);
+  mlir::MlirOp divisor_op =
+      MakeScalarConstant(builder, divisor, mlir::ElementType::I32);
+  mlir::MlirOp divided_size = mlir::stablehlo::Div(source_size, divisor_op);
+  return mlir::stablehlo::SetDimensionSize(operand, divided_size, dim);
+}
+
 mlir::MlirOp Slice(
     mlir::MlirOp input, absl::Span<const int64_t> start_indices,
     absl::Span<const int64_t> limit_indices, absl::Span<const int64_t> strides,
