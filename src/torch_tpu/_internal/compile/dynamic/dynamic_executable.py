@@ -17,7 +17,7 @@
 from __future__ import annotations
 
 import bisect
-from collections.abc import Callable, Sequence, Set
+from collections.abc import Callable, Mapping, Sequence, Set
 import dataclasses
 from typing import Any, NamedTuple
 
@@ -55,6 +55,27 @@ class _TensorInfo(NamedTuple):
 
   shape: list[int]
   dtype: torch.dtype
+
+
+def _make_symint_dim_fn(
+    compiled_fn: Callable[..., Any],
+    sym_locs: Sequence[int],
+) -> Callable[[Sequence[Any]], int]:
+  """Builds a runtime evaluator for a symbolic tensor dimension."""
+
+  def _eval(args: Sequence[Any]) -> int:
+    return int(compiled_fn(*(int(args[loc]) for loc in sym_locs)))
+
+  return _eval
+
+
+def _make_const_dim_fn(val: int) -> Callable[[Sequence[Any]], int]:
+  """Builds a constant runtime evaluator for a static tensor dimension."""
+
+  def _eval(_args: Sequence[Any]) -> int:
+    return val
+
+  return _eval
 
 
 def _validate_nonzero_dynamic_tensor(idx: int, arg: torch.Tensor) -> None:
@@ -291,6 +312,72 @@ class DynamicTpuCompiledExecutable(compiler.CompiledArtifact):
             for spec in self._bucket_specs
         )
     ]
+
+    self._view_arg_base_shape_fns = self._build_view_arg_base_shape_fns()
+
+  def _build_view_arg_dim_fn(
+      self, dim: int | torch.SymInt
+  ) -> Callable[[Sequence[Any]], int]:
+    """Builds a scalar int evaluator for one base-shape dimension.
+
+    Args:
+      dim: Static integer or `torch.SymInt` dimension from `base_shape`.
+
+    Returns:
+      A callable evaluating the dimension from runtime `args`.
+
+    Raises:
+      ValueError: If `dim` contains non-`sympy.Symbol` free symbols or a symbol
+        absent from `self._symbol_to_input_loc`.
+    """
+    if not (isinstance(dim, torch.SymInt) and dim.node.expr.free_symbols):
+      return _make_const_dim_fn(int(dim))
+    expr = dim.node.expr
+    symbols = [
+        sym
+        for sym in sorted(expr.free_symbols, key=str)
+        if isinstance(sym, sympy.Symbol)
+    ]
+    if len(symbols) != len(expr.free_symbols):
+      raise ValueError(  # RAW_RAISE_OK=internal invariant. ERROR_COV_INFEASIBLE=Dynamo SymInt free_symbols are always sympy.Symbol.
+          "Unsupported non-Symbol free symbols in decomposed view base_shape"
+          f" dimension: {expr}"
+      )
+    locs: list[int] = []
+    for sym in symbols:
+      loc = self._symbol_to_input_loc.get(sym)
+      if loc is None:
+        raise ValueError(  # RAW_RAISE_OK=internal invariant. ERROR_COV_INFEASIBLE=Dynamo passes all graph SymInts in example_inputs.
+            f"Decomposed view base_shape symbol {sym!r} (from {expr}) is"
+            " missing from runtime input symbol map"
+        )
+      locs.append(loc)
+    compiled_fn = sympy.lambdify(
+        symbols, expr, modules=[sym_utils.CUSTOM_SYMPY_FUNCS, "math"]
+    )
+    return _make_symint_dim_fn(compiled_fn, locs)
+
+  def _build_view_arg_base_shape_fns(
+      self,
+  ) -> Mapping[int, Sequence[Callable[[Sequence[Any]], int]]]:
+    """Builds scalar int evaluators for decomposed view arg base shapes."""
+    shape_fns: dict[int, Sequence[Callable[[Sequence[Any]], int]]] = {}
+    for idx in self._view_arg_indices:
+      if not 0 <= idx < len(self._example_inputs):
+        raise ValueError(  # RAW_RAISE_OK=internal invariant. ERROR_COV_INFEASIBLE=view_arg_indices comes from InputDynamicViewPass.
+            f"Decomposed view arg index {idx} out of range for"
+            f" {len(self._example_inputs)} example inputs"
+        )
+      arg = self._example_inputs[idx]
+      if not isinstance(arg, torch.Tensor):
+        raise ValueError(  # RAW_RAISE_OK=internal invariant. ERROR_COV_INFEASIBLE=InputDynamicViewPass only records tensor placeholders.
+            f"Expected torch.Tensor at decomposed view arg index {idx}, got"
+            f" {type(arg)}"
+        )
+      # `InputDynamicViewPass` already replaced `self._example_inputs[idx]`
+      # with the decomposed contiguous `base_shape` FakeTensor.
+      shape_fns[idx] = [self._build_view_arg_dim_fn(dim) for dim in arg.shape]
+    return shape_fns
 
   def _get_bucket_index(self, args: Sequence[Any]) -> int:
     """Returns the index of the first SymbolBounds bucket that fits `args`."""
@@ -612,7 +699,10 @@ class DynamicTpuCompiledExecutable(compiler.CompiledArtifact):
       args_list = list(args)
       for idx in self._view_arg_indices:
         if idx < len(args_list) and isinstance(args_list[idx], torch.Tensor):
-          args_list[idx] = decompose.get_base_tensor(args_list[idx])
+          base_shape = [fn(args) for fn in self._view_arg_base_shape_fns[idx]]
+          args_list[idx] = decompose.materialize_base_tensor(
+              args_list[idx], base_shape
+          )
       args = tuple(args_list)
 
     bucket_idx = self._get_bucket_index(args)

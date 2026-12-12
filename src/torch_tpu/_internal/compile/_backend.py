@@ -760,14 +760,14 @@ class AsyncCompilationSubmitted(Exception):
 
 
 def _guard_input_storage_offsets(graph_module: torch.fx.GraphModule) -> None:
-  """Installs Dynamo guards on storage_offset for all tensor placeholder inputs.
+  """Installs Dynamo guards on concrete storage_offset placeholder inputs.
 
   Dynamo's default TENSOR_MATCH guard does not guard against tensor
-  storage_offset. For static shape compilations, tensor views with different
-  storage offsets bake static slice indices into the compiled executable.
-  Installing an EQUALS_MATCH guard on TensorProperty.STORAGE_OFFSET ensures
-  Dynamo recompiles when an input tensor is passed with a different storage
-  offset.
+  storage_offset. For concrete offsets, views with different storage offsets
+  bake static slice indices into the compiled executable, so installing an
+  EQUALS_MATCH guard on TensorProperty.STORAGE_OFFSET forces recompilation.
+  Non-constant symbolic offsets are skipped because dynamic view decomposition
+  lowers them symbolically.
 
   Args:
     graph_module: The FX graph module whose placeholder inputs to guard.
@@ -778,7 +778,21 @@ def _guard_input_storage_offsets(graph_module: torch.fx.GraphModule) -> None:
     return
 
   for node in graph_module.graph.find_nodes(op="placeholder"):
-    if not isinstance(node.meta.get("example_value"), torch.Tensor):
+    example_val = node.meta.get("example_value")
+    if (
+        not isinstance(example_val, torch.Tensor)
+        or example_val.layout != torch.strided
+    ):
+      continue
+    # Dynamic views can have a symbolic storage_offset (e.g. from `split` or
+    # negative slicing along a dynamic dim), which dynamic view decomposition
+    # lowers symbolically without baking the trace-time offset into the
+    # executable.
+    storage_offset = example_val.storage_offset()
+    if (
+        isinstance(storage_offset, torch.SymInt)
+        and storage_offset.node.expr.free_symbols
+    ):
       continue
 
     source = getattr(node, "_dynamo_source", None)
