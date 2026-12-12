@@ -315,6 +315,18 @@ jobs:
             echo "all_jobs=${TPU_JOBS_JSON}"
           } >> "$GITHUB_OUTPUT"
 
+      # The relay rejects `completed` for a job name without a prior
+      # `in_progress` (invalid state transition), so every `completed` callback
+      # in this workflow is preceded by an `in_progress` one.
+      - name: Report resolve in_progress to CRCR
+        if: failure() && github.event_name == 'repository_dispatch' && github.event.client_payload.delivery_id != ''
+        continue-on-error: true
+        timeout-minutes: 5
+        uses: pytorch/test-infra/.github/actions/cross-repo-ci-relay-callback@28dee7456d0348d74a5faa85098bb028b263ee2b  # main
+        with:
+          status: in_progress
+          job-name: "Resolve upstream PyTorch nightly wheel and SHA"
+
       - name: Report resolve failure to CRCR
         if: failure() && github.event_name == 'repository_dispatch' && github.event.client_payload.delivery_id != ''
         continue-on-error: true
@@ -455,6 +467,16 @@ jobs:
       matrix:
         job_info: ${{ fromJSON(needs.compute_impacted.outputs.skipped_jobs) }}
     steps:
+      - name: Report 0-impacted build in_progress to CRCR
+        continue-on-error: true
+        timeout-minutes: 5
+        uses: pytorch/test-infra/.github/actions/cross-repo-ci-relay-callback@28dee7456d0348d74a5faa85098bb028b263ee2b  # main
+        with:
+          status: in_progress
+          job-name: "Build PyTorch tests on ${{ matrix.job_info.name || matrix.job_info.runner }}"
+          delivery-id: ${{ needs.resolve_sha.outputs.delivery_id }}
+          event-type: ${{ needs.resolve_sha.outputs.crcr_event_type }}
+
       - name: Report 0-impacted build as success to CRCR
         continue-on-error: true
         timeout-minutes: 5
@@ -463,6 +485,16 @@ jobs:
           status: completed
           conclusion: success
           job-name: "Build PyTorch tests on ${{ matrix.job_info.name || matrix.job_info.runner }}"
+          delivery-id: ${{ needs.resolve_sha.outputs.delivery_id }}
+          event-type: ${{ needs.resolve_sha.outputs.crcr_event_type }}
+
+      - name: Report 0-impacted tests in_progress to CRCR
+        continue-on-error: true
+        timeout-minutes: 5
+        uses: pytorch/test-infra/.github/actions/cross-repo-ci-relay-callback@28dee7456d0348d74a5faa85098bb028b263ee2b  # main
+        with:
+          status: in_progress
+          job-name: "PyTorch tests on ${{ matrix.job_info.name || matrix.job_info.runner }}"
           delivery-id: ${{ needs.resolve_sha.outputs.delivery_id }}
           event-type: ${{ needs.resolve_sha.outputs.crcr_event_type }}
 
@@ -586,6 +618,19 @@ jobs:
         with:
           name: impacted-targets
           path: .
+
+      # Report right before the build so that a setup failure (which skips the
+      # build and its `completed` callback) cannot leave this row in_progress.
+      - name: Report build in_progress to CRCR
+        if: github.event_name == 'repository_dispatch'
+        continue-on-error: true
+        timeout-minutes: 5
+        uses: ./.crcr-relay/.github/actions/cross-repo-ci-relay-callback
+        with:
+          status: in_progress
+          job-name: "Build PyTorch tests on ${{ matrix.job_info.name || matrix.job_info.runner }}"
+          delivery-id: ${{ needs.resolve_sha.outputs.delivery_id }}
+          event-type: ${{ needs.resolve_sha.outputs.crcr_event_type }}
 
       - name: Build PyTorch Device-Generic Tests
         id: build
