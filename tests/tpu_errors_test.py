@@ -43,6 +43,7 @@ import os
 import re
 import tempfile
 import threading
+import time
 import types
 from typing import Any, Final, TypeAlias
 from unittest import mock
@@ -7248,6 +7249,40 @@ def _init_process_group_in_fresh_process(local_rank: int) -> None:
   )
 
 
+_SPAWN_CLEANUP_TIMEOUT_S = 10.0
+
+
+@contextlib.contextmanager
+def _spawn_contexts():
+  """Tracks `mp.ProcessContext`s and guarantees bounded cleanup on exit."""
+  contexts: list[mp.ProcessContext] = []
+
+  def spawn(
+      fn: Callable[..., None],
+      *,
+      args: tuple[Any, ...] = (),
+  ) -> mp.ProcessContext:
+    ctx = mp.spawn(fn, args=args, nprocs=1, join=False)
+    contexts.append(ctx)
+    return ctx
+
+  try:
+    yield spawn
+  finally:
+    for ctx in contexts:
+      for process in ctx.processes:
+        if process.is_alive():
+          process.terminate()
+    deadline = time.monotonic() + _SPAWN_CLEANUP_TIMEOUT_S
+    for ctx in contexts:
+      for process in ctx.processes:
+        remaining = max(0.0, deadline - time.monotonic())
+        process.join(timeout=remaining)
+        if process.is_alive():
+          process.kill()
+          process.join()
+
+
 class InitializationErrorsTest(et.TpuOnlyErrorTestBase):
   """Tests that a failed TPU initialization is surfaced rather than swallowed.
 
@@ -7263,38 +7298,48 @@ class InitializationErrorsTest(et.TpuOnlyErrorTestBase):
     # Initialize the TPU in this process, so that it holds the devices.
     torch.ones(1, device="tpu").cpu()
 
-  def assert_worker_raises_tpu_init_failure(self, fn, *args: Any) -> None:
-    """Asserts that `fn(0, *args)` in a fresh worker raises the init failure."""
-    # The rest of the message names the device node and the colliding process,
-    # both of which vary from host to host and run to run.
-    with et.assert_subprocess_raises_message(
-        RuntimeError, """[TorchTPU] Failed to acquire a TPU device node"""
-    ):
-      mp.spawn(fn, args=args, nprocs=1, join=True)
-
   @et.why_tpu_only("TPU initialization can only fail on a TPU host.")
-  def test_tpu_use_after_manual_seed_raises_tpu_init_failure(self):
-    for seed_fn_name in _SEED_FNS:
-      with self.subTest(seed_fn=seed_fn_name):
-        self.assert_worker_raises_tpu_init_failure(
-            _seed_then_use_tpu_in_fresh_process, seed_fn_name
-        )
+  def test_tpu_use_after_manual_seed_and_process_group_raise_tpu_init_failure(
+      self,
+  ):
+    with _spawn_contexts() as spawn:
+      spawns: list[tuple[str, mp.ProcessContext]] = [
+          (
+              seed_fn_name,
+              spawn(_seed_then_use_tpu_in_fresh_process, args=(seed_fn_name,)),
+          )
+          for seed_fn_name in _SEED_FNS
+      ]
+      spawns.append((
+          "process_group",
+          spawn(_init_process_group_in_fresh_process),
+      ))
+      for case_name, ctx in spawns:
+        with self.subTest(case=case_name):
+          # The rest of the message names the device node and the colliding
+          # process, both of which vary from host to host and run to run.
+          with et.assert_subprocess_raises_message(
+              RuntimeError, """[TorchTPU] Failed to acquire a TPU device node"""
+          ):
+            while not ctx.join():
+              pass
 
   @et.why_tpu_only("TPU initialization can only fail on a TPU host.")
   def test_manual_seed_succeeds_while_tpu_is_held(self):
     # Seeding must not fail in a process that never uses the TPU, even if
     # another process holds the TPU devices.
-    for seed_fn_name in _SEED_FNS:
-      with self.subTest(seed_fn=seed_fn_name):
-        mp.spawn(
-            _seed_in_fresh_process, args=(seed_fn_name,), nprocs=1, join=True
-        )
-
-  @et.why_tpu_only("TPU initialization can only fail on a TPU host.")
-  def test_process_group_raises_tpu_init_failure(self):
-    self.assert_worker_raises_tpu_init_failure(
-        _init_process_group_in_fresh_process
-    )
+    with _spawn_contexts() as spawn:
+      spawns = [
+          (
+              seed_fn_name,
+              spawn(_seed_in_fresh_process, args=(seed_fn_name,)),
+          )
+          for seed_fn_name in _SEED_FNS
+      ]
+      for seed_fn_name, ctx in spawns:
+        with self.subTest(seed_fn=seed_fn_name):
+          while not ctx.join():
+            pass
 
 
 def _create_compilation_cache_in_fresh_process(local_rank: int) -> None:
@@ -8299,55 +8344,59 @@ class SlicebuilderDiscoveryErrorsTest(et.TpuOnlyErrorTestBase):
       "TORCH_TPU_TOPOLOGY": "1x1x1",
   })
 
-  def _assert_discovery_error(
-      self, overrides: Mapping[str, str | None], expected_msg: str
-  ) -> None:
-    env_overrides = dict(self._BASE_ENV)
-    env_overrides.update(overrides)
-    with et.assert_raises_message(
-        RuntimeError,
-        tpu=re.compile(r".*" + re.escape(expected_msg) + r".*", re.DOTALL),
-    ):
-      try:
-        mp.spawn(
-            _trigger_discovery_in_fresh_process,
-            args=(env_overrides,),
-            nprocs=1,
-            join=True,
-        )
-      except mp.ProcessRaisedException as e:
-        raise RuntimeError(str(e)) from e
-
-  @parameterized.named_parameters(
+  _DISCOVERY_ERROR_CASES: tuple[
+      tuple[str, Mapping[str, str | None], str], ...
+  ] = (
       (
           "missing_required_distributed_env_vars",
-          {
+          types.MappingProxyType({
               "TORCH_TPU_SLICEBUILDER_ADDRESSES": None,
               "TORCH_TPU_TOPOLOGY": None,
-          },
+          }),
           """missing or invalid required environment variables for distributed training: TORCH_TPU_SLICEBUILDER_ADDRESSES, TORCH_TPU_TOPOLOGY; please call torch.tpu.distributed.set_tpu_launch_env() before spawning workers or export eval "$(python3 -m torch.tpu.distributed)" before launching""",
       ),
       (
           "empty_slicebuilder_addresses",
-          {"TORCH_TPU_SLICEBUILDER_ADDRESSES": ""},
+          types.MappingProxyType({"TORCH_TPU_SLICEBUILDER_ADDRESSES": ""}),
           """the TORCH_TPU_SLICEBUILDER_ADDRESSES environment variable must not be empty""",
       ),
       (
           "negative_rank",
-          {"RANK": "-1"},
+          types.MappingProxyType({"RANK": "-1"}),
           """expected environment variable RANK to be >= 0, got -1""",
       ),
       (
           "invalid_slicebuilder_address_format",
-          {"TORCH_TPU_SLICEBUILDER_ADDRESSES": "invalid_address"},
+          types.MappingProxyType(
+              {"TORCH_TPU_SLICEBUILDER_ADDRESSES": "invalid_address"}
+          ),
           """expected the TORCH_TPU_SLICEBUILDER_ADDRESSES environment variable to be in the '<host>:<port>' or '[<ipv6>]:<port>' format for rank 0, got 'invalid_address'""",
       ),
   )
+
   @et.why_tpu_only("Slicebuilder distributed worker discovery is TPU-specific.")
-  def test_discovery_error(
-      self, overrides: Mapping[str, str | None], expected_msg: str
-  ):
-    self._assert_discovery_error(overrides, expected_msg)
+  def test_discovery_errors(self):
+    with _spawn_contexts() as spawn:
+      spawns: list[tuple[str, mp.ProcessContext, str]] = []
+      for case_name, overrides, expected_msg in self._DISCOVERY_ERROR_CASES:
+        env_overrides = dict(self._BASE_ENV)
+        env_overrides.update(overrides)
+        ctx = spawn(_trigger_discovery_in_fresh_process, args=(env_overrides,))
+        spawns.append((case_name, ctx, expected_msg))
+
+      for case_name, ctx, expected_msg in spawns:
+        with self.subTest(case=case_name):
+          with et.assert_raises_message(
+              RuntimeError,
+              tpu=re.compile(
+                  r".*" + re.escape(expected_msg) + r".*", re.DOTALL
+              ),
+          ):
+            try:
+              while not ctx.join():
+                pass
+            except mp.ProcessRaisedException as e:
+              raise RuntimeError(str(e)) from e
 
 
 class NativeBatchNormErrorsTest(et.TpuOnlyErrorTestBase):

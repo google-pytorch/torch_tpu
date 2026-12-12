@@ -2213,6 +2213,7 @@ torch_tpu_py_test(
         "TORCH_TPU_INTERNAL_BLOCK_ON_STREAM_EXIT": "0",
     },
     main = "tpu_errors_test.py",
+    shard_count = 2,
     tags = [
         "nosan",  # *san builds are low-value for error tests.
         "requires-tpu-v5lite",

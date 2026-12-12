@@ -1476,8 +1476,12 @@ _EARLY_TIMEOUT_RANK = _PG_WORLD_SIZE - 2
 _EARLY_TIMEOUT = datetime.timedelta(seconds=1)
 _COLLECTOR_TIMEOUT = datetime.timedelta(seconds=3)
 _LONG_TIMEOUT = datetime.timedelta(seconds=180)
+# Arbitrary short timeout used by CollectiveErrorsTest.test_p2p_send_timeout
+# to trigger a store timeout quickly.
+_P2P_SEND_TIMEOUT = datetime.timedelta(milliseconds=200)
 
-# Root op name that may prefix errors raised from the backend factory.
+# Root op name that may prefix errors raised from the backend factory (also
+# used by CollectiveErrorsTest).
 _API_PREFIX = r"(?:create_process_group\(\): )?"
 
 # Error that the collector (rank 0) reports when `_ABSENT_RANK` never joins.
@@ -1504,8 +1508,8 @@ def _barrier(store: dist.Store, name: str) -> None:
   store.wait([f"{name}:done"])
 
 
-def run_missing_rank_and_local_rank_out_of_range() -> None:
-  """Tests missing-rank store timeouts and out-of-range LOCAL_RANK."""
+def run_initial_pg_size_mismatch_and_missing_rank_errors() -> None:
+  """Tests initial PG size mismatch, missing-rank timeouts, and LOCAL_RANK."""
   rank = int(os.environ["RANK"])
   store = dist.TCPStore(
       os.environ["MASTER_ADDR"],
@@ -1572,6 +1576,23 @@ def run_missing_rank_and_local_rank_out_of_range() -> None:
           timeout=timeout,
       )
     store.set_timeout(_LONG_TIMEOUT)
+
+  _barrier(store, "missing_rank_done")
+
+  # Run after the missing-rank check so rank 0's failed init_process_group()
+  # does not advance PyTorch's per-process PrefixStore group counter ahead of the
+  # other ranks while they still share `store`.
+  if rank == 0:
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu=f"""create_process_group(): expected the first initialized TPU process group to have size {_PG_WORLD_SIZE} (world size), got 1""",
+    ):
+      dist.init_process_group(
+          backend="tpu_dist",
+          store=dist.HashStore(),
+          rank=0,
+          world_size=1,
+      )
 
   # Keep every rank (and rank 0's store server) alive until all are done.
   _barrier(store, "finished")
@@ -1708,6 +1729,45 @@ class CollectiveErrorsTest(
     p2p_work.wait()
     stream_a.synchronize()
 
+  def test_p2p_send_timeout(self):
+    # Create a fresh process group so its P2pSendQueue lazily clones the store
+    # with `_P2P_SEND_TIMEOUT` regardless of test execution order, without
+    # inheriting or modifying the default group's cached peer channels.
+    pg = dist.new_group()
+    try:
+      if dist.get_rank() == 0:
+        store = dist.distributed_c10d._get_default_store()
+        store.set_timeout(_P2P_SEND_TIMEOUT)
+        try:
+          t = torch.ones((4,), dtype=torch.float32, device="tpu")
+          work = dist.isend(t, dst=1, group=pg, tag=0)
+          expected_msg = re.compile(
+              r"failed to get p2p send descriptors from store \(timeout\) --"
+              r" PyTorch failed with: .*",
+              re.DOTALL,
+          )
+          with et.assert_raises_message(RuntimeError, tpu=expected_msg):
+            work.wait()
+        finally:
+          store.set_timeout(self.timeout)
+    finally:
+      dist.destroy_process_group(pg)
+
+  def test_non_divisible_group_error(self):
+    rank = dist.get_rank()
+    world_size = dist.get_world_size()
+    if rank < 3:
+      group_err = re.compile(
+          _API_PREFIX
+          + rf"expected TPU slice size \({world_size}\) to be divisible by"
+          r" process group size, got 3.*",
+          re.DOTALL,
+      )
+      with et.assert_raises_message(RuntimeError, tpu=group_err):
+        dist.new_group(ranks=[0, 1, 2])
+    else:
+      dist.new_group(ranks=[0, 1, 2])
+
   @unittest.skipIf(
       not hasattr(dist, "_supports_window"),
       "PyTorch distributed window API is not available.",
@@ -1841,77 +1901,6 @@ class CollectiveErrorsTest(
       win_tpu.map_remote_tensor(rank)
 
 
-def run_p2p_send_timeout() -> None:
-  """Tests that P2P send work raises when waiting on a timed-out store."""
-  rank = int(os.environ["RANK"])
-  store = dist.TCPStore(
-      os.environ["MASTER_ADDR"],
-      int(os.environ["MASTER_PORT"]),
-      _PG_WORLD_SIZE,
-      is_master=rank == 0,
-      timeout=_LONG_TIMEOUT,
-  )
-  _init_tpu()
-  dist.init_process_group(
-      backend="tpu_dist",
-      store=store,
-      rank=rank,
-      world_size=_PG_WORLD_SIZE,
-      timeout=_LONG_TIMEOUT,
-  )
-  if rank == 0:
-    store.set_timeout(datetime.timedelta(milliseconds=200))
-    t = torch.ones((4,), dtype=torch.float32, device="tpu")
-    work = dist.isend(t, dst=1, tag=0)
-    expected_msg = re.compile(
-        r"failed to get p2p send descriptors from store \(timeout\) --"
-        r" PyTorch failed with: .*",
-        re.DOTALL,
-    )
-    with et.assert_raises_message(RuntimeError, tpu=expected_msg):
-      work.wait()
-    store.set_timeout(_LONG_TIMEOUT)
-  _barrier(store, "p2p_timeout_done")
-  if rank < 3:
-    group_err = re.compile(
-        _API_PREFIX
-        + rf"expected TPU slice size \({ _PG_WORLD_SIZE }\) to be divisible by"
-        r" process group size, got 3.*",
-        re.DOTALL,
-    )
-    with et.assert_raises_message(RuntimeError, tpu=group_err):
-      dist.new_group(ranks=[0, 1, 2])
-  else:
-    dist.new_group(ranks=[0, 1, 2])
-  _barrier(store, "non_divisible_group_done")
-  dist.destroy_process_group()
-
-
-def run_initial_pg_size_mismatch() -> None:
-  """Tests that the first initialized TPU process group must match world size."""
-  rank = int(os.environ["RANK"])
-  store = dist.TCPStore(
-      os.environ["MASTER_ADDR"],
-      int(os.environ["MASTER_PORT"]),
-      _PG_WORLD_SIZE,
-      is_master=rank == 0,
-      timeout=_LONG_TIMEOUT,
-  )
-  _init_tpu()
-  if rank == 0:
-    with et.assert_raises_message(
-        RuntimeError,
-        tpu=f"""create_process_group(): expected the first initialized TPU process group to have size {_PG_WORLD_SIZE} (world size), got 1""",
-    ):
-      dist.init_process_group(
-          backend="tpu_dist",
-          store=dist.HashStore(),
-          rank=0,
-          world_size=1,
-      )
-  _barrier(store, "initial_pg_size_mismatch_done")
-
-
 class ProcessGroupTpuErrorsTest(et.TpuOnlyDistributedErrorTestBase):
 
   def setUp(self):
@@ -1924,22 +1913,10 @@ class ProcessGroupTpuErrorsTest(et.TpuOnlyDistributedErrorTestBase):
     _remove_node_local_store_file()
     super().tearDown()
 
-  def test_missing_rank_and_local_rank_out_of_range(self):
+  def test_initial_pg_size_mismatch_and_missing_rank_errors(self):
     distributed_utils.dist_run(
         nproc_per_node=_PG_WORLD_SIZE,
-        fn=run_missing_rank_and_local_rank_out_of_range,
-    )
-
-  def test_initial_pg_size_mismatch(self):
-    distributed_utils.dist_run(
-        nproc_per_node=_PG_WORLD_SIZE,
-        fn=run_initial_pg_size_mismatch,
-    )
-
-  def test_p2p_send_timeout(self):
-    distributed_utils.dist_run(
-        nproc_per_node=_PG_WORLD_SIZE,
-        fn=run_p2p_send_timeout,
+        fn=run_initial_pg_size_mismatch_and_missing_rank_errors,
     )
 
 
