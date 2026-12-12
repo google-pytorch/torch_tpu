@@ -22,6 +22,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <thread>  // NOLINT(build/c++11)
 #include <utility>
 #include <vector>
@@ -45,6 +46,7 @@
 #include "csrc/common/status_test_utils.h"
 #include "csrc/eager/device_assignment.h"
 #include "csrc/ops/op_builder_utils.h"
+#include "csrc/ops/op_names.h"
 #include "csrc/pjrt/pjrt_state.h"
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
@@ -52,14 +54,19 @@
 #include "mlir/IR/MLIRContext.h"
 #include "mlir/IR/OwningOpRef.h"
 #include "mlir/Parser/Parser.h"
+#include "xla/future.h"
 #include "xla/hlo/builder/xla_builder.h"
 #include "xla/hlo/builder/xla_computation.h"
+#include "xla/hlo/ir/hlo_computation.h"
+#include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/layout_util.h"
 #include "xla/pjrt/maybe_owning_mlir_module.h"
 #include "xla/pjrt/pjrt_client.h"
 #include "xla/pjrt/pjrt_executable.h"
 #include "xla/service/computation_layout.h"
+#include "xla/service/device_assignment.h"
+#include "xla/service/hlo_module_config.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
 #include "xla/xla.pb.h"
@@ -749,14 +756,18 @@ TEST(ContextedModuleCacheTest, CachesFingerprintAndBytecodeThreadSafely) {
 
   // Move assignment onto a live ContextedModule destroys the old module before
   // its MLIRContext (note: only sanitizer builds such as ASAN catch a reversed
-  // destruction order) and preserves the moved module's cached artifacts and
-  // device_assignment.
+  // destruction order) and preserves the moved module's cached artifacts,
+  // device_assignment, and side_effects.
   ContextedModule target_live = parse_module(kModuleB);
   moved_a.set_device_assignment(DeviceAssignment(/*local=*/{0, 1}));
+  moved_a.MarkSideEffects(OpSideEffects::kLocal);
   target_live = std::move(moved_a);
   EXPECT_EQ(target_live.GetCacheKeyFingerprint(), fp_a);
   EXPECT_THAT(target_live.device_assignment().local,
               testing::ElementsAre(0, 1));
+  EXPECT_EQ(target_live.side_effects(), OpSideEffects::kLocal);
+  EXPECT_EQ(moved_a.side_effects(),  // NOLINT(bugprone-use-after-move)
+            OpSideEffects::kNone);
   TT_ASSERT_OK_AND_ASSIGN(
       const std::shared_ptr<const std::string> bc_move_assigned,
       target_live.GetSerializedBytecode());
@@ -922,6 +933,275 @@ TEST_F(DeviceShapesTest, CompileAndLoadContextedModuleConcurrent) {
     EXPECT_EQ(fps[t], fp_before);
     EXPECT_EQ(bcs[t].get(), bc_before.get());
   }
+}
+
+TEST(ContextedModuleSideEffectsTest, MakeDetectsMlirModuleSideEffects) {
+  auto make_from_mlir = [](const std::string_view mlir) {
+    return ContextedModule::Make(
+        [mlir](mlir::MLIRContext& context)
+            -> absl::StatusOr<mlir::OwningOpRef<mlir::ModuleOp>> {
+          mlir::OwningOpRef<mlir::ModuleOp> mod =
+              mlir::parseSourceString<mlir::ModuleOp>(mlir, &context);
+          if (!mod) {
+            return TT_ERROR(error::kInvalidArgument)
+                   << "failed to parse test module";
+          }
+          return mod;
+        });
+  };
+  constexpr std::string_view kPureMlir = R"mlir(
+    module {
+      func.func @main(%x: tensor<2xf32>) -> tensor<2xf32> {
+        %y = stablehlo.add %x, %x : tensor<2xf32>
+        return %y : tensor<2xf32>
+      }
+    }
+  )mlir";
+  TT_ASSERT_OK_AND_ASSIGN(const ContextedModule pure_mod,
+                          make_from_mlir(kPureMlir));
+  EXPECT_EQ(pure_mod.side_effects(), OpSideEffects::kNone);
+
+  constexpr std::string_view kCollectiveMlir = R"mlir(
+    module {
+      func.func @main(%x: tensor<2xf32>) -> tensor<2xf32> {
+        %y = "stablehlo.all_reduce"(%x) <{
+          replica_groups = dense<[[0, 1]]> : tensor<1x2xi64>
+        }> ({
+        ^bb0(%a: tensor<f32>, %b: tensor<f32>):
+          %s = stablehlo.add %a, %b : tensor<f32>
+          stablehlo.return %s : tensor<f32>
+        }) : (tensor<2xf32>) -> tensor<2xf32>
+        return %y : tensor<2xf32>
+      }
+    }
+  )mlir";
+  TT_ASSERT_OK_AND_ASSIGN(const ContextedModule collective_mod,
+                          make_from_mlir(kCollectiveMlir));
+  EXPECT_EQ(collective_mod.side_effects(), OpSideEffects::kCollective);
+
+  // Monotonic `MarkSideEffects()` merges with lazy MLIR inspection and survives
+  // move construction/assignment without downgrading collectives.
+  TT_ASSERT_OK_AND_ASSIGN(ContextedModule overridden_mod,
+                          make_from_mlir(kPureMlir));
+  overridden_mod.MarkSideEffects(OpSideEffects::kLocal);
+  ContextedModule moved_mod = std::move(overridden_mod);
+  EXPECT_EQ(moved_mod.side_effects(), OpSideEffects::kLocal);
+  moved_mod.MarkSideEffects(OpSideEffects::kCollective);
+  TT_ASSERT_OK_AND_ASSIGN(ContextedModule reassigned_mod,
+                          make_from_mlir(kPureMlir));
+  reassigned_mod = std::move(moved_mod);
+  EXPECT_EQ(reassigned_mod.side_effects(), OpSideEffects::kCollective);
+
+  TT_ASSERT_OK_AND_ASSIGN(ContextedModule non_downgraded_collective,
+                          make_from_mlir(kCollectiveMlir));
+  non_downgraded_collective.MarkSideEffects(OpSideEffects::kLocal);
+  EXPECT_EQ(non_downgraded_collective.side_effects(),
+            OpSideEffects::kCollective);
+}
+
+absl::StatusOr<std::unique_ptr<xla::HloModule>> BuildHloModuleFromComputation(
+    const xla::XlaComputation& computation, const int num_partitions = 1) {
+  TT_ASSIGN_OR_RETURN(const xla::ProgramShape program_shape,
+                      computation.GetProgramShape());
+  xla::HloModuleConfig config(program_shape);
+  config.set_num_partitions(num_partitions);
+  config.set_replica_count(1);
+  return xla::HloModule::CreateFromProto(computation.proto(), config);
+}
+
+absl::StatusOr<std::unique_ptr<xla::HloModule>> BuildCustomCallHloModule(
+    const std::string_view target, const std::string_view opaque,
+    const int num_partitions = 1) {
+  xla::XlaBuilder builder("custom_call_module");
+  const xla::Shape vec_shape = xla::ShapeUtil::MakeShape(xla::F32, {4});
+  const xla::XlaOp p0 = xla::Parameter(&builder, 0, vec_shape, "p0");
+  xla::CustomCall(&builder, std::string(target), {p0}, vec_shape,
+                  std::string(opaque));
+  TT_ASSIGN_OR_RETURN(const xla::XlaComputation computation, builder.Build());
+  return BuildHloModuleFromComputation(computation, num_partitions);
+}
+
+absl::StatusOr<std::unique_ptr<xla::HloModule>> BuildAllReduceHloModule() {
+  xla::XlaBuilder add_builder("add");
+  const xla::Shape scalar_shape = xla::ShapeUtil::MakeShape(xla::F32, {});
+  const xla::XlaOp a = xla::Parameter(&add_builder, 0, scalar_shape, "a");
+  const xla::XlaOp b = xla::Parameter(&add_builder, 1, scalar_shape, "b");
+  TT_ASSIGN_OR_RETURN(const xla::XlaComputation add_comp,
+                      add_builder.Build(xla::Add(a, b)));
+
+  xla::XlaBuilder builder("all_reduce_module");
+  const xla::Shape vec_shape = xla::ShapeUtil::MakeShape(xla::F32, {4});
+  const xla::XlaOp p0 = xla::Parameter(&builder, 0, vec_shape, "p0");
+  xla::ReplicaGroup group;
+  group.add_replica_ids(0);
+  xla::AllReduce(p0, add_comp, {group});
+  TT_ASSIGN_OR_RETURN(const xla::XlaComputation computation, builder.Build());
+  return BuildHloModuleFromComputation(computation);
+}
+
+TEST(HloModuleHasCollectivesTest, ClassifiesCollectivesAndCustomCalls) {
+  xla::XlaBuilder pure_builder("pure");
+  const xla::XlaOp p0 = xla::Parameter(
+      &pure_builder, 0, xla::ShapeUtil::MakeShape(xla::F32, {4}), "p0");
+  TT_ASSERT_OK_AND_ASSIGN(const xla::XlaComputation pure_comp,
+                          pure_builder.Build(xla::Add(p0, p0)));
+  TT_ASSERT_OK_AND_ASSIGN(const std::unique_ptr<xla::HloModule> pure_module,
+                          BuildHloModuleFromComputation(pure_comp));
+  EXPECT_FALSE(HloModuleHasCollectives(*pure_module));
+
+  TT_ASSERT_OK_AND_ASSIGN(const std::unique_ptr<xla::HloModule> ar_module,
+                          BuildAllReduceHloModule());
+  EXPECT_TRUE(HloModuleHasCollectives(*ar_module));
+
+  TT_ASSERT_OK_AND_ASSIGN(
+      const std::unique_ptr<xla::HloModule> ragged_module,
+      BuildCustomCallHloModule("ragged_all_to_all", /*opaque=*/""));
+  EXPECT_TRUE(HloModuleHasCollectives(*ragged_module));
+
+  TT_ASSERT_OK_AND_ASSIGN(
+      const std::unique_ptr<xla::HloModule> non_comm_tpu_call,
+      BuildCustomCallHloModule(
+          "tpu_custom_call",
+          R"({"custom_call_config":{"body":"","has_communication":false}})"));
+  EXPECT_FALSE(HloModuleHasCollectives(*non_comm_tpu_call));
+
+  TT_ASSERT_OK_AND_ASSIGN(
+      const std::unique_ptr<xla::HloModule> comm_tpu_call,
+      BuildCustomCallHloModule(
+          "tpu_custom_call",
+          R"({"custom_call_config":{"body":"","has_communication":true}})"));
+  EXPECT_TRUE(HloModuleHasCollectives(*comm_tpu_call));
+
+  TT_ASSERT_OK_AND_ASSIGN(
+      const std::unique_ptr<xla::HloModule> bad_tpu_call,
+      BuildCustomCallHloModule("tpu_custom_call", "{malformed"));
+  EXPECT_TRUE(HloModuleHasCollectives(*bad_tpu_call));
+
+  TT_ASSERT_OK_AND_ASSIGN(
+      const std::unique_ptr<xla::HloModule> single_partition_sc,
+      BuildCustomCallHloModule("SparseDenseMatmul", /*opaque=*/"",
+                               /*num_partitions=*/1));
+  EXPECT_FALSE(HloModuleHasCollectives(*single_partition_sc));
+
+  TT_ASSERT_OK_AND_ASSIGN(
+      const std::unique_ptr<xla::HloModule> multi_partition_sc,
+      BuildCustomCallHloModule("SparseDenseMatmul", /*opaque=*/"",
+                               /*num_partitions=*/2));
+  EXPECT_TRUE(HloModuleHasCollectives(*multi_partition_sc));
+}
+
+class FakeHloModulesLoadedExecutable final : public xla::PjRtLoadedExecutable {
+ public:
+  FakeHloModulesLoadedExecutable(
+      absl_nonnull std::unique_ptr<xla::PjRtLoadedExecutable> wrapped,
+      absl::StatusOr<std::vector<std::shared_ptr<xla::HloModule>>> hlo_modules)
+      : wrapped_(std::move(wrapped)), hlo_modules_(std::move(hlo_modules)) {}
+
+  xla::PjRtExecutable* GetExecutable() const override {
+    return wrapped_->GetExecutable();
+  }
+  xla::PjRtClient* client() const override { return wrapped_->client(); }
+  const xla::DeviceAssignment& device_assignment() const override {
+    return wrapped_->device_assignment();
+  }
+  absl::Span<xla::PjRtDevice* const> addressable_devices() const override {
+    return wrapped_->addressable_devices();
+  }
+  absl::StatusOr<std::vector<std::shared_ptr<xla::HloModule>>> GetHloModules()
+      const override {
+    return hlo_modules_;
+  }
+  void Delete() override { wrapped_->Delete(); }
+  bool IsDeleted() const override { return wrapped_->IsDeleted(); }
+  absl::StatusOr<std::vector<std::vector<std::unique_ptr<xla::PjRtBuffer>>>>
+  Execute(absl::Span<const std::vector<xla::PjRtBuffer*>> argument_handles,
+          const xla::ExecuteOptions& options,
+          std::optional<std::vector<xla::Future<>>>& returned_futures)
+      const override {
+    return wrapped_->Execute(argument_handles, options, returned_futures);
+  }
+  absl::StatusOr<std::vector<std::unique_ptr<xla::PjRtBuffer>>> ExecuteSharded(
+      absl::Span<xla::PjRtBuffer* const> argument_handles,
+      xla::PjRtDevice* device, const xla::ExecuteOptions& options,
+      std::optional<xla::Future<>>& returned_future,
+      bool fill_future) const override {
+    return wrapped_->ExecuteSharded(argument_handles, device, options,
+                                    returned_future, fill_future);
+  }
+  absl::StatusOr<std::vector<std::unique_ptr<xla::PjRtBuffer>>> ExecutePortable(
+      absl::Span<xla::PjRtBuffer* const> argument_handles,
+      xla::PjRtDevice* device, const xla::ExecuteOptions& options,
+      std::optional<xla::Future<>>& returned_future,
+      bool fill_future) const override {
+    return wrapped_->ExecutePortable(argument_handles, device, options,
+                                     returned_future, fill_future);
+  }
+
+ private:
+  absl_nonnull std::unique_ptr<xla::PjRtLoadedExecutable> wrapped_;
+  absl::StatusOr<std::vector<std::shared_ptr<xla::HloModule>>> hlo_modules_;
+};
+
+using LoadedExecutableCollectivesTest = DeviceShapesTest;
+
+TEST_F(LoadedExecutableCollectivesTest,
+       TracksCollectivesAndFailsClosedOnMissingOrMultiModuleHlo) {
+  TT_ASSERT_OK_AND_ASSIGN(const SharedLoadedExecutableWithMetadata pure_exec,
+                          CompileTuplePassthrough());
+  EXPECT_FALSE(pure_exec->has_collectives());
+
+  // Wrap a compiled executable to exercise `LoadedExecutableWithMetadata`
+  // scanning `GetHloModules()` directly (single-device XLA optimization elides
+  // trivial `replica_groups=[[0]]` AllReduce before `GetHloModules()`).
+  auto make_wrapped =
+      [this](absl::StatusOr<std::vector<std::shared_ptr<xla::HloModule>>> mods)
+      -> absl::StatusOr<SharedLoadedExecutableWithMetadata> {
+    xla::XlaBuilder b("wrap");
+    const xla::XlaOp p =
+        xla::Parameter(&b, 0, xla::ShapeUtil::MakeShape(xla::F32, {2}), "p");
+    TT_ASSIGN_OR_RETURN(const xla::XlaComputation comp, b.Build(p));
+    TT_ASSIGN_OR_RETURN(std::unique_ptr<xla::PjRtLoadedExecutable> raw,
+                        client_->CompileAndLoad(comp, xla::CompileOptions()));
+    auto fake = std::make_unique<FakeHloModulesLoadedExecutable>(
+        std::move(raw), std::move(mods));
+    return LoadedExecutableWithMetadata::MakeShared(std::move(fake));
+  };
+
+  TT_ASSERT_OK_AND_ASSIGN(std::shared_ptr<xla::HloModule> ar_hlo,
+                          BuildAllReduceHloModule());
+  TT_ASSERT_OK_AND_ASSIGN(
+      const SharedLoadedExecutableWithMetadata ar_exec,
+      make_wrapped(
+          std::vector<std::shared_ptr<xla::HloModule>>{std::move(ar_hlo)}));
+  EXPECT_TRUE(ar_exec->has_collectives());
+  EXPECT_TRUE(LoadedExecutableWithMetadata::WithArgumentIndices(ar_exec, {0})
+                  ->has_collectives());
+
+  TT_ASSERT_OK_AND_ASSIGN(
+      const SharedLoadedExecutableWithMetadata err_exec,
+      make_wrapped(absl::Status(TT_ERROR(error::kPythonNotImplementedError)
+                                << "no HLO modules")));
+  EXPECT_TRUE(err_exec->has_collectives());
+
+  TT_ASSERT_OK_AND_ASSIGN(
+      const SharedLoadedExecutableWithMetadata empty_exec,
+      make_wrapped(std::vector<std::shared_ptr<xla::HloModule>>{}));
+  EXPECT_TRUE(empty_exec->has_collectives());
+
+  // Multi-module case: first module pure, second module collective -> true.
+  xla::XlaBuilder pb("pure");
+  const xla::XlaOp pp =
+      xla::Parameter(&pb, 0, xla::ShapeUtil::MakeShape(xla::F32, {4}), "pp");
+  TT_ASSERT_OK_AND_ASSIGN(const xla::XlaComputation pc, pb.Build(pp));
+  TT_ASSERT_OK_AND_ASSIGN(std::shared_ptr<xla::HloModule> pure_hlo,
+                          BuildHloModuleFromComputation(pc));
+  TT_ASSERT_OK_AND_ASSIGN(std::shared_ptr<xla::HloModule> col_hlo,
+                          BuildAllReduceHloModule());
+  TT_ASSERT_OK_AND_ASSIGN(
+      const SharedLoadedExecutableWithMetadata multi_exec,
+      make_wrapped(std::vector<std::shared_ptr<xla::HloModule>>{
+          std::move(pure_hlo), std::move(col_hlo)}));
+  EXPECT_TRUE(multi_exec->has_collectives());
 }
 
 }  // namespace

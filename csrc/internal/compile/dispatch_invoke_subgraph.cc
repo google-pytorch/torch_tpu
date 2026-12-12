@@ -655,6 +655,7 @@ std::vector<at::Tensor> PyCreateInvokeSubgraphOp(
           .inputs = std::move(input_refs),
           .output_shapes = std::move(output_shapes),
           .device_assignment = da,
+          .side_effects = subgraph_module->side_effects(),
       }));
 
   std::vector<at::Tensor> result_tensors;

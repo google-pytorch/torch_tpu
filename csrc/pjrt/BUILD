@@ -203,7 +203,21 @@ torch_tpu_cc_library(
         "@xla//xla:shape_util",
         "@xla//xla:xla_data_proto_cc",
         "@xla//xla/pjrt:pjrt_client",
-        "@xla//xla/pjrt:pjrt_executable",
+        "@xla//xla/pjrt/c:pjrt_c_api_hdrs",
+        "@xla//xla/pjrt/c:pjrt_c_api_status_utils",
+    ],
+)
+
+torch_tpu_cc_test(
+    name = "pjrt_utils_test",
+    srcs = ["pjrt_utils_test.cc"],
+    deps = [
+        ":pjrt_utils",
+        "//csrc/common:error_utils",
+        "//csrc/common:oss_test_main",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_matchers",
+        "@xla//xla/pjrt/c:pjrt_c_api_hdrs",
     ],
 )
 

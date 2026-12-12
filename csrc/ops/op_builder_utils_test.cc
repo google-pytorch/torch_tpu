@@ -46,6 +46,7 @@
 #include "csrc/common/fingerprint_utils.h"
 #include "csrc/common/status_test_utils.h"
 #include "csrc/eager/eager_mode.h"
+#include "csrc/ops/op_names.h"
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
 #include "llvm/ADT/APFloat.h"
@@ -71,6 +72,7 @@
 #include "mlir/IR/Verifier.h"
 #include "mlir/Parser/Parser.h"
 #include "mlir/Support/LLVM.h"
+#include "shardy/dialect/sdy/ir/register.h"
 #include "stablehlo/dialect/Register.h"
 #include "stablehlo/dialect/StablehloOps.h"
 #include "stablehlo/integrations/cpp/builder/AttrTypeBuilderUtil.h"
@@ -4242,6 +4244,7 @@ class FingerprintModuleForCacheKeyTest : public testing::Test {
   FingerprintModuleForCacheKeyTest() {
     mlir::DialectRegistry registry;
     mlir::stablehlo::registerAllDialects(registry);
+    mlir::sdy::registerAllDialects(registry);
     registry.insert<mlir::func::FuncDialect, mlir::DLTIDialect>();
     ctx_.appendDialectRegistry(registry);
     ctx_.loadAllAvailableDialects();
@@ -4702,6 +4705,535 @@ TEST(BuildRngStepOffsetShloTest, EmitsUi64StepIncrement) {
   mlir::func::Return(fb, direct_offset);
   const mlir::OwningOpRef<mlir::ModuleOp> module = mb.build();
   EXPECT_TRUE(mlir::succeeded(mlir::verify(module.get())));
+}
+
+using AnalyzeMlirModuleSideEffectsTest = FingerprintModuleForCacheKeyTest;
+
+TEST_F(AnalyzeMlirModuleSideEffectsTest, HandlesNullAndPureModules) {
+  EXPECT_EQ(AnalyzeMlirModuleSideEffects(mlir::ModuleOp{}),
+            OpSideEffects::kNone);
+
+  constexpr std::string_view kPureMlir = R"mlir(
+    module {
+      func.func @main(%x: tensor<4xf32>, %y: tensor<4xf32>) -> tensor<4xf32> {
+        %z = stablehlo.add %x, %y : tensor<4xf32>
+        return %z : tensor<4xf32>
+      }
+    }
+  )mlir";
+  TT_ASSERT_OK_AND_ASSIGN(const mlir::OwningOpRef<mlir::ModuleOp> module,
+                          ParseTestModule(kPureMlir));
+  EXPECT_EQ(AnalyzeMlirModuleSideEffects(*module), OpSideEffects::kNone);
+}
+
+TEST_F(AnalyzeMlirModuleSideEffectsTest, IgnoresAnnotationsAndPureCustomCalls) {
+  struct TestCase {
+    std::string_view name;
+    std::string_view mlir;
+  };
+  const std::vector<TestCase> cases = {
+      {
+          "shape_assertion",
+          R"mlir(
+            module {
+              func.func @main(%p: tensor<i1>) {
+                stablehlo.custom_call @shape_assertion(%p) {
+                  error_message = "bad shape",
+                  has_side_effect = true
+                } : (tensor<i1>) -> ()
+                return
+              }
+            }
+          )mlir",
+      },
+      {
+          "annotate_device_placement",
+          R"mlir(
+            module {
+              func.func @main(%x: tensor<4xf32>) -> tensor<4xf32> {
+                %0 = stablehlo.custom_call @annotate_device_placement(%x) {
+                  has_side_effect = true
+                } : (tensor<4xf32>) -> tensor<4xf32>
+                return %0 : tensor<4xf32>
+              }
+            }
+          )mlir",
+      },
+      {
+          "tpu_custom_call_no_comm",
+          R"mlir(
+            module {
+              func.func @main(%x: tensor<4xf32>) -> tensor<4xf32> {
+                %0 = stablehlo.custom_call @tpu_custom_call(%x) {
+                  backend_config = "{\"custom_call_config\": {\"body\": \"\", \"has_communication\": false, \"collective_id\": null}}"
+                } : (tensor<4xf32>) -> tensor<4xf32>
+                return %0 : tensor<4xf32>
+              }
+            }
+          )mlir",
+      },
+      {
+          "tpu_custom_call_no_backend_config",
+          R"mlir(
+            module {
+              func.func @main(%x: tensor<4xf32>) -> tensor<4xf32> {
+                %0 = stablehlo.custom_call @tpu_custom_call(%x) : (tensor<4xf32>) -> tensor<4xf32>
+                return %0 : tensor<4xf32>
+              }
+            }
+          )mlir",
+      },
+      {
+          "tpu_custom_call_missing_custom_call_config",
+          R"mlir(
+            module {
+              func.func @main(%x: tensor<4xf32>) -> tensor<4xf32> {
+                %0 = stablehlo.custom_call @tpu_custom_call(%x) {
+                  backend_config = "{}"
+                } : (tensor<4xf32>) -> tensor<4xf32>
+                return %0 : tensor<4xf32>
+              }
+            }
+          )mlir",
+      },
+  };
+  for (const TestCase& tc : cases) {
+    SCOPED_TRACE(tc.name);
+    TT_ASSERT_OK_AND_ASSIGN(const mlir::OwningOpRef<mlir::ModuleOp> module,
+                            ParseTestModule(tc.mlir));
+    EXPECT_EQ(AnalyzeMlirModuleSideEffects(*module), OpSideEffects::kNone);
+  }
+}
+
+TEST_F(AnalyzeMlirModuleSideEffectsTest,
+       FailsClosedOnUnknownTpuCustomCallConfigs) {
+  struct TestCase {
+    std::string_view name;
+    std::string_view mlir;
+  };
+  const std::vector<TestCase> cases = {
+      {
+          "tpu_custom_call_dict_backend_config",
+          R"mlir(
+            module {
+              func.func @main(%x: tensor<4xf32>) -> tensor<4xf32> {
+                %0 = stablehlo.custom_call @tpu_custom_call(%x) {
+                  api_version = 4 : i32,
+                  backend_config = {foo = 1 : i64}
+                } : (tensor<4xf32>) -> tensor<4xf32>
+                return %0 : tensor<4xf32>
+              }
+            }
+          )mlir",
+      },
+      {
+          "tpu_custom_call_malformed_json",
+          R"mlir(
+            module {
+              func.func @main(%x: tensor<4xf32>) -> tensor<4xf32> {
+                %0 = stablehlo.custom_call @tpu_custom_call(%x) {
+                  backend_config = "not-json"
+                } : (tensor<4xf32>) -> tensor<4xf32>
+                return %0 : tensor<4xf32>
+              }
+            }
+          )mlir",
+      },
+      {
+          "tpu_custom_call_non_object_json",
+          R"mlir(
+            module {
+              func.func @main(%x: tensor<4xf32>) -> tensor<4xf32> {
+                %0 = stablehlo.custom_call @tpu_custom_call(%x) {
+                  backend_config = "[]"
+                } : (tensor<4xf32>) -> tensor<4xf32>
+                return %0 : tensor<4xf32>
+              }
+            }
+          )mlir",
+      },
+      {
+          "tpu_custom_call_non_object_custom_call_config",
+          R"mlir(
+            module {
+              func.func @main(%x: tensor<4xf32>) -> tensor<4xf32> {
+                %0 = stablehlo.custom_call @tpu_custom_call(%x) {
+                  backend_config = "{\"custom_call_config\": []}"
+                } : (tensor<4xf32>) -> tensor<4xf32>
+                return %0 : tensor<4xf32>
+              }
+            }
+          )mlir",
+      },
+      {
+          "tpu_custom_call_non_bool_has_communication_string",
+          R"mlir(
+            module {
+              func.func @main(%x: tensor<4xf32>) -> tensor<4xf32> {
+                %0 = stablehlo.custom_call @tpu_custom_call(%x) {
+                  backend_config = "{\"custom_call_config\": {\"has_communication\": \"true\"}}"
+                } : (tensor<4xf32>) -> tensor<4xf32>
+                return %0 : tensor<4xf32>
+              }
+            }
+          )mlir",
+      },
+      {
+          "tpu_custom_call_non_bool_has_communication_int",
+          R"mlir(
+            module {
+              func.func @main(%x: tensor<4xf32>) -> tensor<4xf32> {
+                %0 = stablehlo.custom_call @tpu_custom_call(%x) {
+                  backend_config = "{\"custom_call_config\": {\"has_communication\": 1}}"
+                } : (tensor<4xf32>) -> tensor<4xf32>
+                return %0 : tensor<4xf32>
+              }
+            }
+          )mlir",
+      },
+  };
+  for (const TestCase& tc : cases) {
+    SCOPED_TRACE(tc.name);
+    TT_ASSERT_OK_AND_ASSIGN(const mlir::OwningOpRef<mlir::ModuleOp> module,
+                            ParseTestModule(tc.mlir));
+    EXPECT_EQ(AnalyzeMlirModuleSideEffects(*module),
+              OpSideEffects::kCollective);
+  }
+}
+
+TEST_F(AnalyzeMlirModuleSideEffectsTest,
+       DetectsCollectivesIoAndEffectfulCalls) {
+  struct TestCase {
+    std::string_view name;
+    OpSideEffects expected;
+    std::string_view mlir;
+  };
+  const std::vector<TestCase> cases = {
+      {
+          "all_gather",
+          OpSideEffects::kCollective,
+          R"mlir(
+            module {
+              func.func @main(%x: tensor<2x4xf32>) -> tensor<4x4xf32> {
+                %0 = "stablehlo.all_gather"(%x) <{
+                  all_gather_dim = 0 : i64,
+                  replica_groups = dense<[[0, 1]]> : tensor<1x2xi64>
+                }> : (tensor<2x4xf32>) -> tensor<4x4xf32>
+                return %0 : tensor<4x4xf32>
+              }
+            }
+          )mlir",
+      },
+      {
+          "all_reduce_in_private_helper",
+          OpSideEffects::kCollective,
+          R"mlir(
+            module {
+              func.func private @helper(%x: tensor<4xf32>) -> tensor<4xf32> {
+                %0 = "stablehlo.all_reduce"(%x) <{
+                  replica_groups = dense<[[0, 1]]> : tensor<1x2xi64>
+                }> ({
+                ^bb0(%a: tensor<f32>, %b: tensor<f32>):
+                  %s = stablehlo.add %a, %b : tensor<f32>
+                  stablehlo.return %s : tensor<f32>
+                }) : (tensor<4xf32>) -> tensor<4xf32>
+                return %0 : tensor<4xf32>
+              }
+              func.func @main(%x: tensor<4xf32>) -> tensor<4xf32> {
+                %0 = func.call @helper(%x) : (tensor<4xf32>) -> tensor<4xf32>
+                return %0 : tensor<4xf32>
+              }
+            }
+          )mlir",
+      },
+      {
+          "all_to_all",
+          OpSideEffects::kCollective,
+          R"mlir(
+            module {
+              func.func @main(%x: tensor<4x16xf32>) -> tensor<16x4xf32> {
+                %0 = "stablehlo.all_to_all"(%x) <{
+                  split_dimension = 1 : i64,
+                  concat_dimension = 0 : i64,
+                  split_count = 4 : i64,
+                  replica_groups = dense<[[0, 1, 2, 3]]> : tensor<1x4xi64>
+                }> : (tensor<4x16xf32>) -> tensor<16x4xf32>
+                return %0 : tensor<16x4xf32>
+              }
+            }
+          )mlir",
+      },
+      {
+          "collective_broadcast",
+          OpSideEffects::kCollective,
+          R"mlir(
+            module {
+              func.func @main(%x: tensor<4xf32>) -> tensor<4xf32> {
+                %0 = "stablehlo.collective_broadcast"(%x) <{
+                  replica_groups = dense<[[0, 1]]> : tensor<1x2xi64>
+                }> : (tensor<4xf32>) -> tensor<4xf32>
+                return %0 : tensor<4xf32>
+              }
+            }
+          )mlir",
+      },
+      {
+          "collective_permute",
+          OpSideEffects::kCollective,
+          R"mlir(
+            module {
+              func.func @main(%x: tensor<4xf32>) -> tensor<4xf32> {
+                %0 = "stablehlo.collective_permute"(%x) <{
+                  source_target_pairs = dense<[[0, 1], [1, 0]]> : tensor<2x2xi64>
+                }> : (tensor<4xf32>) -> tensor<4xf32>
+                return %0 : tensor<4xf32>
+              }
+            }
+          )mlir",
+      },
+      {
+          "reduce_scatter",
+          OpSideEffects::kCollective,
+          R"mlir(
+            module {
+              func.func @main(%x: tensor<4x4xf32>) -> tensor<4x2xf32> {
+                %0 = "stablehlo.reduce_scatter"(%x) <{
+                  replica_groups = dense<[[0, 1]]> : tensor<1x2xi64>,
+                  scatter_dimension = 1 : i64
+                }> ({
+                ^bb0(%a: tensor<f32>, %b: tensor<f32>):
+                  %s = stablehlo.add %a, %b : tensor<f32>
+                  stablehlo.return %s : tensor<f32>
+                }) : (tensor<4x4xf32>) -> tensor<4x2xf32>
+                return %0 : tensor<4x2xf32>
+              }
+            }
+          )mlir",
+      },
+      {
+          "sdy_all_gather",
+          OpSideEffects::kCollective,
+          R"mlir(
+            module {
+              sdy.mesh @mesh = <["x"=2, "y"=2]>
+              func.func @main(%arg0: tensor<16x8xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"y"}, {"x"}]>}) -> tensor<16x8xf32> {
+                %0 = sdy.all_gather [{}, {"x"}] %arg0 out_sharding=<@mesh, [{"y"}, {}]> : tensor<16x8xf32>
+                return %0 : tensor<16x8xf32>
+              }
+            }
+          )mlir",
+      },
+      {
+          "sdy_all_reduce",
+          OpSideEffects::kCollective,
+          R"mlir(
+            module {
+              sdy.mesh @mesh = <["x"=2, "y"=2]>
+              func.func @main(%arg0: tensor<16x2xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}, {"x"}]>}) -> tensor<16x2xf32> {
+                %0 = sdy.all_reduce {"y"} %arg0 out_sharding=<@mesh, [{}, {"x"}]> : tensor<16x2xf32>
+                return %0 : tensor<16x2xf32>
+              }
+            }
+          )mlir",
+      },
+      {
+          "sdy_all_to_all",
+          OpSideEffects::kCollective,
+          R"mlir(
+            module {
+              sdy.mesh @mesh = <["x"=2, "y"=2]>
+              func.func @main(%arg0: tensor<16x8xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}, {}]>}) -> tensor<16x8xf32> {
+                %0 = sdy.all_to_all [{"x"}: 0->1] %arg0 out_sharding=<@mesh, [{}, {"x"}]> : tensor<16x8xf32>
+                return %0 : tensor<16x8xf32>
+              }
+            }
+          )mlir",
+      },
+      {
+          "sdy_collective_permute",
+          OpSideEffects::kCollective,
+          R"mlir(
+            module {
+              sdy.mesh @mesh = <["x"=2, "y"=2]>
+              func.func @main(%arg0: tensor<16x8xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}, {"y"}]>}) -> tensor<16x8xf32> {
+                %0 = sdy.collective_permute %arg0 out_sharding=<@mesh, [{"y"}, {"x"}]> : tensor<16x8xf32>
+                return %0 : tensor<16x8xf32>
+              }
+            }
+          )mlir",
+      },
+      {
+          "sdy_reduce_scatter",
+          OpSideEffects::kCollective,
+          R"mlir(
+            module {
+              sdy.mesh @mesh = <["x"=2, "y"=2]>
+              func.func @main(%arg0: tensor<16xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}]>}) -> tensor<16xf32> {
+                %0 = sdy.reduce_scatter [{"y"}] %arg0 out_sharding=<@mesh, [{"x", "y"}]> : tensor<16xf32>
+                return %0 : tensor<16xf32>
+              }
+            }
+          )mlir",
+      },
+      {
+          "send",
+          OpSideEffects::kCollective,
+          R"mlir(
+            module {
+              func.func @main(%x: tensor<2x2xi64>, %tok: !stablehlo.token) -> !stablehlo.token {
+                %0 = "stablehlo.send"(%x, %tok) <{
+                  channel_handle = #stablehlo.channel_handle<handle = 1, type = 1>,
+                  source_target_pairs = dense<[[0, 1]]> : tensor<1x2xi64>
+                }> : (tensor<2x2xi64>, !stablehlo.token) -> !stablehlo.token
+                return %0 : !stablehlo.token
+              }
+            }
+          )mlir",
+      },
+      {
+          "send_host_transfer",
+          OpSideEffects::kLocal,
+          R"mlir(
+            module {
+              func.func @main(%x: tensor<2x2xi64>, %tok: !stablehlo.token) -> !stablehlo.token {
+                %0 = "stablehlo.send"(%x, %tok) <{
+                  channel_handle = #stablehlo.channel_handle<handle = 1, type = 2>,
+                  is_host_transfer = true
+                }> : (tensor<2x2xi64>, !stablehlo.token) -> !stablehlo.token
+                return %0 : !stablehlo.token
+              }
+            }
+          )mlir",
+      },
+      {
+          "recv",
+          OpSideEffects::kCollective,
+          R"mlir(
+            module {
+              func.func @main(%tok: !stablehlo.token) -> (tensor<2x2xi64>, !stablehlo.token) {
+                %0:2 = "stablehlo.recv"(%tok) <{
+                  channel_handle = #stablehlo.channel_handle<handle = 1, type = 1>,
+                  source_target_pairs = dense<[[0, 1]]> : tensor<1x2xi64>
+                }> : (!stablehlo.token) -> (tensor<2x2xi64>, !stablehlo.token)
+                return %0#0, %0#1 : tensor<2x2xi64>, !stablehlo.token
+              }
+            }
+          )mlir",
+      },
+      {
+          "recv_host_transfer",
+          OpSideEffects::kLocal,
+          R"mlir(
+            module {
+              func.func @main(%tok: !stablehlo.token) -> (tensor<2x2xi64>, !stablehlo.token) {
+                %0:2 = "stablehlo.recv"(%tok) <{
+                  channel_handle = #stablehlo.channel_handle<handle = 1, type = 3>,
+                  is_host_transfer = true
+                }> : (!stablehlo.token) -> (tensor<2x2xi64>, !stablehlo.token)
+                return %0#0, %0#1 : tensor<2x2xi64>, !stablehlo.token
+              }
+            }
+          )mlir",
+      },
+      {
+          "infeed",
+          OpSideEffects::kLocal,
+          R"mlir(
+            module {
+              func.func @main(%tok: !stablehlo.token) -> (tensor<2x2xi64>, !stablehlo.token) {
+                %0:2 = "stablehlo.infeed"(%tok) : (!stablehlo.token) -> (tensor<2x2xi64>, !stablehlo.token)
+                return %0#0, %0#1 : tensor<2x2xi64>, !stablehlo.token
+              }
+            }
+          )mlir",
+      },
+      {
+          "outfeed",
+          OpSideEffects::kLocal,
+          R"mlir(
+            module {
+              func.func @main(%x: tensor<2x2xi64>, %tok: !stablehlo.token) -> !stablehlo.token {
+                %0 = "stablehlo.outfeed"(%x, %tok) : (tensor<2x2xi64>, !stablehlo.token) -> !stablehlo.token
+                return %0 : !stablehlo.token
+              }
+            }
+          )mlir",
+      },
+      {
+          "ragged_all_to_all",
+          OpSideEffects::kCollective,
+          R"mlir(
+            module {
+              func.func @main(%x: tensor<4xf32>) -> tensor<4xf32> {
+                %0 = stablehlo.custom_call @ragged_all_to_all(%x) : (tensor<4xf32>) -> tensor<4xf32>
+                return %0 : tensor<4xf32>
+              }
+            }
+          )mlir",
+      },
+      {
+          "generic_effectful_custom_call",
+          OpSideEffects::kLocal,
+          R"mlir(
+            module {
+              func.func @main(%x: tensor<4xf32>) -> tensor<4xf32> {
+                %0 = stablehlo.custom_call @my_effectful_call(%x) {
+                  has_side_effect = true
+                } : (tensor<4xf32>) -> tensor<4xf32>
+                return %0 : tensor<4xf32>
+              }
+            }
+          )mlir",
+      },
+      {
+          "tpu_custom_call_has_communication",
+          OpSideEffects::kCollective,
+          R"mlir(
+            module {
+              func.func @main(%x: tensor<4xf32>) -> tensor<4xf32> {
+                %0 = stablehlo.custom_call @tpu_custom_call(%x) {
+                  backend_config = "{\"custom_call_config\": {\"body\": \"\", \"has_communication\": true}}"
+                } : (tensor<4xf32>) -> tensor<4xf32>
+                return %0 : tensor<4xf32>
+              }
+            }
+          )mlir",
+      },
+      {
+          "tpu_custom_call_collective_id",
+          OpSideEffects::kCollective,
+          R"mlir(
+            module {
+              func.func @main(%x: tensor<4xf32>) -> tensor<4xf32> {
+                %0 = stablehlo.custom_call @tpu_custom_call(%x) {
+                  backend_config = "{\"custom_call_config\": {\"body\": \"\", \"collective_id\": 0}}"
+                } : (tensor<4xf32>) -> tensor<4xf32>
+                return %0 : tensor<4xf32>
+              }
+            }
+          )mlir",
+      },
+      {
+          "tpu_custom_call_has_side_effect",
+          OpSideEffects::kLocal,
+          R"mlir(
+            module {
+              func.func @main(%x: tensor<4xf32>) -> tensor<4xf32> {
+                %0 = stablehlo.custom_call @tpu_custom_call(%x) {
+                  has_side_effect = true
+                } : (tensor<4xf32>) -> tensor<4xf32>
+                return %0 : tensor<4xf32>
+              }
+            }
+          )mlir",
+      },
+  };
+  for (const TestCase& tc : cases) {
+    SCOPED_TRACE(tc.name);
+    TT_ASSERT_OK_AND_ASSIGN(const mlir::OwningOpRef<mlir::ModuleOp> module,
+                            ParseTestModule(tc.mlir));
+    EXPECT_EQ(AnalyzeMlirModuleSideEffects(*module), tc.expected);
+  }
 }
 
 }  // namespace
