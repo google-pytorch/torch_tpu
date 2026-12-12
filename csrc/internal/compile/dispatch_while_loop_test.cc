@@ -47,7 +47,6 @@
 #include "csrc/common/compile_options_key.h"
 #include "csrc/common/device_type.h"
 #include "csrc/common/dimension_types.h"
-#include "csrc/common/dtype.h"
 #include "csrc/common/error_utils.h"
 #include "csrc/common/shape.h"
 #include "csrc/common/status_test_utils.h"
@@ -1343,15 +1342,6 @@ TEST_F(DispatchWhileLoopTest,
               ElementsAre(1));
 }
 
-TEST_F(DispatchWhileLoopTest, FormatElementTypeForError) {
-  EXPECT_EQ(FormatElementTypeForError(mlir::ElementType::F32), "float32");
-  EXPECT_EQ(FormatElementTypeForError(mlir::ElementType::PRED), "bool");
-  EXPECT_EQ(FormatElementTypeForError(mlir::ElementType::F6E2M3FN), "f6E2M3FN");
-  EXPECT_EQ(FormatElementTypeForError(mlir::ElementType::F8E3M4), "f8E3M4");
-  EXPECT_EQ(FormatElementTypeForError(mlir::ElementType::F8E5M3FNU),
-            "f8E5M3FNU");
-}
-
 TEST_F(DispatchWhileLoopTest,
        ExtractMlirFromGraphPropagatesDeviceAssignmentToWhileLoopGuard) {
   const at::Tensor i = MakePlaceholder({}, mlir::ElementType::I32);
@@ -2165,7 +2155,7 @@ TEST_F(DispatchWhileLoopTest, RejectsInputTypeAndDynamicShapeMismatches) {
       },
       ThrowsMessage<c10::Error>(HasSubstr(
           "failed to validate cond_module input 0: expected 0D non-canonical "
-          "uint32 tensor with shape [], got 0D uint32 tensor with shape []")));
+          "int32 tensor with shape [], got 0D uint32 tensor with shape []")));
 
   // Bounded-dynamic MLIR signature and runtime dynamic tensor rejected in v1.
   const std::shared_ptr<ContextedModule> dyn_cond = CreateModule(R"mlir(

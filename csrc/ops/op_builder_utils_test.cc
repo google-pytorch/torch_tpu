@@ -1162,7 +1162,7 @@ TEST(GetVerifiedMinFiniteValue, RejectsNonFloatAndUnmappedElementTypes) {
   EXPECT_THAT(GetVerifiedMinFiniteValue(builder, index_tensor).status(),
               StatusIs(error::kInvalidArgument,
                        HasSubstr("expected floating-point input dtype, got "
-                                 "index")));
+                                 "unsupported dtype")));
 }
 
 TEST(BroadcastIfNeeded, MultipleBoundedDimsVerifiesModule) {

@@ -36,6 +36,7 @@
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/Types.h"
 #include "mlir/Support/DebugStringHelper.h"
+#include "mlir/Support/LLVM.h"
 #include "stablehlo/integrations/cpp/builder/AttrTypeBuilderUtil.h"
 #include "torch/headeronly/core/ScalarType.h"
 #include "xla/shape_util.h"
@@ -644,6 +645,35 @@ std::string_view FormatElementTypeForError(
     case mlir::ElementType::F8E5M3FNU:
       return ToShortString(element_type);
   }
+}
+
+std::string FormatElementTypeForError(const mlir::Type element_type) {
+  if (!element_type) {
+    return "unsupported dtype";
+  }
+  if (const auto int_type = mlir::dyn_cast<mlir::IntegerType>(element_type);
+      int_type != nullptr &&
+      int_type.isSigned()) {  // MLIR_SIGNED_INT_OK=format non-canonical siN
+    const absl::StatusOr<mlir::ElementType> signless_dtype =
+        ConvertTo<mlir::ElementType>(mlir::IntegerType::get(
+            element_type.getContext(), int_type.getWidth()));
+    if (!signless_dtype.ok()) {
+      return "unsupported dtype";
+    }
+    return absl::StrCat("non-canonical ",
+                        FormatElementTypeForError(*signless_dtype));
+  }
+  const absl::StatusOr<mlir::ElementType> dtype =
+      ConvertTo<mlir::ElementType>(element_type);
+  if (!dtype.ok()) {
+    return "unsupported dtype";
+  }
+  const std::string_view dtype_str = FormatElementTypeForError(*dtype);
+  if (element_type !=
+      mlir::getElementType(*element_type.getContext(), *dtype)) {
+    return absl::StrCat("non-canonical ", dtype_str);
+  }
+  return std::string(dtype_str);
 }
 
 namespace {

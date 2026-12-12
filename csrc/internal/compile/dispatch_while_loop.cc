@@ -161,32 +161,20 @@ class FingerprintOstream final : public llvm::raw_ostream {
   return os.Finish();
 }
 
-[[nodiscard]] std::string FormatElementType(const mlir::Type element_type) {
-  const absl::StatusOr<mlir::ElementType> dtype =
-      ConvertTo<mlir::ElementType>(element_type);
-  if (!dtype.ok()) {
-    return "unsupported dtype";
-  }
-  const std::string_view dtype_str = FormatElementTypeForError(*dtype);
-  if (element_type !=
-      mlir::getElementType(*element_type.getContext(), *dtype)) {
-    return absl::StrCat("non-canonical ", dtype_str);
-  }
-  return std::string(dtype_str);
-}
-
 [[nodiscard]] std::string FormatTensorType(const mlir::Type type) {
   if (const auto unranked = mlir::dyn_cast<mlir::UnrankedTensorType>(type)) {
-    return absl::StrCat(
-        "unranked ", FormatElementType(unranked.getElementType()), " tensor");
+    return absl::StrCat("unranked ",
+                        FormatElementTypeForError(unranked.getElementType()),
+                        " tensor");
   }
   const auto ranked = mlir::dyn_cast<mlir::RankedTensorType>(type);
   if (ranked == nullptr) {
     return "non-tensor type";
   }
-  std::string result = absl::StrCat(
-      ranked.getRank(), "D ", FormatElementType(ranked.getElementType()),
-      " tensor with shape ", MlirShapeToString(ranked.getShape()));
+  std::string result =
+      absl::StrCat(ranked.getRank(), "D ",
+                   FormatElementTypeForError(ranked.getElementType()),
+                   " tensor with shape ", MlirShapeToString(ranked.getShape()));
   if (ranked.getEncoding() != nullptr) {
     absl::StrAppend(&result, " and encoding");
   }

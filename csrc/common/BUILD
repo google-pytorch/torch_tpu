@@ -152,6 +152,17 @@ torch_tpu_cc_library(
     ],
 )
 
+torch_tpu_cc_test(
+    name = "dtype_test",
+    srcs = ["dtype_test.cc"],
+    deps = [
+        ":dtype",
+        "//csrc/common:oss_test_main",
+        "@llvm-project//mlir:IR",
+        "@stablehlo//stablehlo/integrations/cpp/builder:attr_type_builder_util",
+    ],
+)
+
 torch_tpu_cc_library(
     name = "dimension_types",
     hdrs = ["dimension_types.h"],
