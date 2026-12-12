@@ -17,9 +17,11 @@
 #include "csrc/ops/op_builder_utils.h"
 
 #include <algorithm>
+#include <array>
 #include <complex>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <initializer_list>
 #include <iterator>
 #include <limits>
@@ -47,6 +49,7 @@
 #include "csrc/common/dimension_types.h"
 #include "csrc/common/dtype.h"
 #include "csrc/common/error_utils.h"
+#include "csrc/common/fingerprint_utils.h"
 #include "csrc/common/mlir_error_utils.h"
 #include "csrc/common/to_string.h"
 #include "csrc/common/utils.h"
@@ -60,6 +63,7 @@
 #include "mlir/Bytecode/BytecodeWriter.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/Utils/ReshapeOpsUtils.h"
+#include "mlir/IR/AsmState.h"
 #include "mlir/IR/Attributes.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/BuiltinAttributes.h"
@@ -86,6 +90,7 @@
 #include "torch/csrc/distributed/c10d/Types.hpp"
 #include "torch/headeronly/core/ScalarType.h"
 #include "torch/headeronly/util/complex.h"
+#include "tsl/platform/fingerprint.h"
 #include "tsl/platform/path.h"
 #include "xla/mlir/utils/error_util.h"
 #include "xla/pjrt/mlir_to_hlo.h"
@@ -95,6 +100,49 @@ namespace torch_tpu {
 namespace stablehlo = mlir::stablehlo;
 
 namespace {
+
+// Streaming raw_ostream that computes a deterministic 64-bit fingerprint over
+// fixed-size blocks so the result is independent of write chunking and avoids
+// materializing a full MLIR string on the heap.
+class FingerprintOstream final : public llvm::raw_ostream {
+ public:
+  FingerprintOstream() { SetUnbuffered(); }
+
+  [[nodiscard]] FingerprintType Finish() const {
+    FingerprintType fp = fp_;
+    if (buf_len_ > 0) {
+      fp = FingerprintCat(
+          fp,
+          tsl::Fingerprint64(
+              std::string_view(buf_.data(), buf_.size()).substr(0, buf_len_)));
+    }
+    return FingerprintCat(fp, total_bytes_);
+  }
+
+ private:
+  void write_impl(const char* ptr, size_t size) override {
+    total_bytes_ += size;
+    while (size > 0) {
+      const size_t copy_len = std::min(size, buf_.size() - buf_len_);
+      std::memcpy(buf_.data() + buf_len_, ptr, copy_len);
+      buf_len_ += copy_len;
+      ptr += copy_len;
+      size -= copy_len;
+      if (buf_len_ == buf_.size()) {
+        fp_ = FingerprintCat(fp_, tsl::Fingerprint64(std::string_view(
+                                      buf_.data(), buf_.size())));
+        buf_len_ = 0;
+      }
+    }
+  }
+
+  uint64_t current_pos() const override { return total_bytes_; }
+
+  std::array<char, 4096> buf_;
+  size_t buf_len_ = 0;
+  uint64_t total_bytes_ = 0;
+  FingerprintType fp_ = 0;
+};
 
 template <typename T>
 std::complex<T> ToStdComplex(const c10::complex<T>& complex_value) {
@@ -617,6 +665,48 @@ std::string DebugString(mlir::Operation* absl_nonnull op,
       opts == DebugStringOptions::kEnableDebugInfo ? true : false;
   op->print(stream, mlir::OpPrintingFlags().enableDebugInfo(enable_debug_info));
   return result;
+}
+
+FingerprintType FingerprintModuleForCacheKey(mlir::ModuleOp module) {
+  FingerprintOstream os;
+  // `OpPrintingFlags()` applies MLIR's `llvm::cl` printer options once
+  // `mlir::registerAsmPrinterCLOptions()` has run, so pin every flag that
+  // changes the printed text: eliding constants or skipping regions would make
+  // distinct modules collide, and the others would make keys depend on
+  // locations or process-wide flags. `printLargeElementsAttrWithHex()` keeps
+  // MLIR's default hex threshold, and `assumeVerified(false)` keeps printing
+  // modules that fail verification in generic form.
+  mlir::OpPrintingFlags flags;
+  flags.elideLargeElementsAttrs(std::numeric_limits<int64_t>::max())
+      .printLargeElementsAttrWithHex()
+      .enableDebugInfo(false)
+      .printGenericOpForm(false)
+      .skipRegions(false)
+      .assumeVerified(false)
+      .printValueUsers(false)
+      .printUniqueSSAIDs(false)
+      .printNameLocAsPrefix(false)
+      .alwaysUseAliases(false);
+  mlir::AsmState state(module, flags);
+  os << "module";
+  if (const mlir::Attribute dlti = module.getDltiAttr()) {
+    os << " <{dlti = ";
+    dlti.print(os, state);
+    os << "}>";
+  }
+  const mlir::DictionaryAttr discardable_attrs =
+      module->getDiscardableAttrDictionary();
+  if (!discardable_attrs.empty()) {
+    os << " attributes ";
+    discardable_attrs.print(os, state);
+  }
+  os << " {\n";
+  for (mlir::Operation& op : module.getBody()->getOperations()) {
+    op.print(os, state);
+    os << '\n';
+  }
+  os << "}\n";
+  return os.Finish();
 }
 
 absl::StatusOr<std::string> SerializeBytecode(mlir::ModuleOp module) {

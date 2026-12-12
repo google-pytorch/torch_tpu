@@ -228,6 +228,7 @@ torch_tpu_cc_library(
         "//csrc/common:dimension_types",
         "//csrc/common:dtype",
         "//csrc/common:error_utils",
+        "//csrc/common:fingerprint_utils",
         "//csrc/common:shape",
         "//csrc/common:utils",
         "//csrc/eager:device_buffer",
@@ -269,7 +270,6 @@ torch_tpu_cc_library(
         "//csrc/common:dimension_types",
         "//csrc/common:dtype",
         "//csrc/common:error_utils",
-        "//csrc/common:fingerprint_utils",
         "//csrc/common:mlir_error_utils",
         "//csrc/common:shape",
         "//csrc/common:to_string",
@@ -302,7 +302,6 @@ torch_tpu_cc_library(
         "@stablehlo//:stablehlo_ops",
         "@stablehlo//stablehlo/integrations/cpp/builder:attr_type_builder_util",
         "@stablehlo//stablehlo/integrations/cpp/builder:mlir_builder",
-        "@tsl//tsl/platform:fingerprint",
         "@xla//xla/mlir/utils:error_util",
     ],
 )

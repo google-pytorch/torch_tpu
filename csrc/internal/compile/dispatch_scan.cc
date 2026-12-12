@@ -38,6 +38,7 @@
 #include "csrc/common/dimension_types.h"
 #include "csrc/common/dtype.h"
 #include "csrc/common/error_utils.h"
+#include "csrc/common/fingerprint_utils.h"
 #include "csrc/common/shape.h"
 #include "csrc/common/utils.h"
 #include "csrc/eager/device_buffer.h"
@@ -60,7 +61,6 @@
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/BuiltinOps.h"
-#include "mlir/IR/BuiltinTypeInterfaces.h"
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/IRMapping.h"
 #include "mlir/IR/OpDefinition.h"
@@ -88,16 +88,6 @@ std::string PrintModuleWithLocations(mlir::ModuleOp module) {
   std::string printed;
   llvm::raw_string_ostream os(printed);
   module.print(os, mlir::OpPrintingFlags().enableDebugInfo());
-  return printed;
-}
-
-// Prints `module` as MLIR text without locations, for use as a cache key.
-// Bodies that differ only in their source locations thus share a cache entry
-// (and the op names of whichever body was compiled first).
-std::string PrintModuleForCacheKey(mlir::ModuleOp module) {
-  std::string printed;
-  llvm::raw_string_ostream os(printed);
-  module.print(os);
   return printed;
 }
 
@@ -1067,10 +1057,11 @@ std::vector<at::Tensor> PyCreateScanOp(
       << "expected " << num_outputs << " dummy outputs, got "
       << dummy_outputs.size();
 
-  // Serialize the body MLIR module to strings: one without locations to act as
-  // a cache key, and one with locations to pass across different
+  // Fingerprint the body MLIR without locations or module symbol name for the
+  // cache key, and serialize with locations to pass across different
   // `MLIRContext`s.
-  const std::string cache_key_mlir = PrintModuleForCacheKey(body_module->get());
+  const FingerprintType cache_key_fp =
+      FingerprintModuleForCacheKey(body_module->get());
   const std::string serialized_mlir =
       PrintModuleWithLocations(body_module->get());
 
@@ -1136,7 +1127,7 @@ std::vector<at::Tensor> PyCreateScanOp(
 
   TT_ASSIGN_OR_THROW(auto cache_keys,
                      *(OpParamCacheKeysBuilder()
-                           .SetParam("body_mlir", cache_key_mlir)
+                           .SetParam("body_mlir", cache_key_fp)
                            .SetParam("scan_direction", scan_direction)
                            .SetParam("num_scan_inputs", num_scan_inputs)
                            .SetParam("num_carries", num_carries)));
@@ -1218,7 +1209,8 @@ std::vector<at::Tensor> PyCreateAssociativeScanOp(
       const int64_t effective_dim,
       SafeWrapDim(unwrap_movedim ? *unwrapped_base_dim : dim, first_rank));
 
-  const std::string cache_key_mlir = PrintModuleForCacheKey(body_module->get());
+  const FingerprintType cache_key_fp =
+      FingerprintModuleForCacheKey(body_module->get());
   const std::string serialized_mlir =
       PrintModuleWithLocations(body_module->get());
 
@@ -1235,7 +1227,7 @@ std::vector<at::Tensor> PyCreateAssociativeScanOp(
   TT_ASSIGN_OR_THROW(auto cache_keys,
                      *(OpParamCacheKeysBuilder()
                            .SetParam("op_kind", "associative_scan")
-                           .SetParam("body_mlir", cache_key_mlir)
+                           .SetParam("body_mlir", cache_key_fp)
                            .SetParam("scan_direction", scan_direction)
                            .SetParam("dim", effective_dim)
                            .SetParam("num_scan_inputs", num_scan_inputs)));

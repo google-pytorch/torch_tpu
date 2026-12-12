@@ -17,12 +17,9 @@
 #include "csrc/internal/compile/dispatch_while_loop.h"
 
 #include <algorithm>
-#include <array>
 #include <cstddef>
 #include <cstdint>
-#include <cstring>
 #include <iterator>
-#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
@@ -47,7 +44,6 @@
 #include "csrc/common/dimension_types.h"
 #include "csrc/common/dtype.h"
 #include "csrc/common/error_utils.h"
-#include "csrc/common/fingerprint_utils.h"
 #include "csrc/common/mlir_error_utils.h"
 #include "csrc/common/shape.h"
 #include "csrc/common/to_string.h"
@@ -63,7 +59,6 @@
 #include "csrc/ops/python_context.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
-#include "llvm/Support/raw_ostream.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/IR/AsmState.h"
 #include "mlir/IR/Attributes.h"
@@ -87,79 +82,10 @@
 #include "stablehlo/integrations/cpp/builder/AttrTypeBuilderUtil.h"
 #include "stablehlo/integrations/cpp/builder/MlirBuilder.h"
 #include "torch/headeronly/core/DeviceType.h"
-#include "tsl/platform/fingerprint.h"
 #include "xla/mlir/utils/error_util.h"
 
 namespace torch_tpu {
 namespace {
-
-// Streaming raw_ostream that computes a deterministic 64-bit fingerprint over
-// fixed-size blocks so the result is independent of write chunking and avoids
-// materializing a full MLIR string on the heap.
-class FingerprintOstream final : public llvm::raw_ostream {
- public:
-  FingerprintOstream() { SetUnbuffered(); }
-
-  [[nodiscard]] FingerprintType Finish() {
-    if (buf_len_ > 0) {
-      fp_ = FingerprintCat(
-          fp_,
-          tsl::Fingerprint64(
-              std::string_view(buf_.data(), buf_.size()).substr(0, buf_len_)));
-      buf_len_ = 0;
-    }
-    return FingerprintCat(fp_, total_bytes_);
-  }
-
- private:
-  void write_impl(const char* ptr, size_t size) override {
-    total_bytes_ += size;
-    while (size > 0) {
-      const size_t copy_len = std::min(size, buf_.size() - buf_len_);
-      std::memcpy(buf_.data() + buf_len_, ptr, copy_len);
-      buf_len_ += copy_len;
-      ptr += copy_len;
-      size -= copy_len;
-      if (buf_len_ == buf_.size()) {
-        fp_ = FingerprintCat(fp_, tsl::Fingerprint64(std::string_view(
-                                      buf_.data(), buf_.size())));
-        buf_len_ = 0;
-      }
-    }
-  }
-
-  uint64_t current_pos() const override { return total_bytes_; }
-
-  std::array<char, 4096> buf_;
-  size_t buf_len_ = 0;
-  uint64_t total_bytes_ = 0;
-  FingerprintType fp_ = 0;
-};
-
-// Computes a deterministic fingerprint of `module` ignoring `loc(...)` debug
-// info and `ModuleOp`'s `sym_name` (which `Traversal::BuildMlirModule` sets
-// from the Python call site), without allocating a full MLIR string.
-//
-// Preconditions and caveats:
-// - `LookupAndValidateModuleStructure` rejects module `dlti` and discardable
-//   attributes, so only body ops affect semantics.
-// - Explicit `elideLargeElementsAttrs(max)` ensures debug flags cannot cause
-//   large constant differences to alias.
-// - Top-level printing does not serialize external `dialect_resources` blobs;
-//   TorchTPU currently emits no `dense_resource` attributes.
-[[nodiscard]] FingerprintType FingerprintModuleForCacheKey(
-    mlir::ModuleOp module) {
-  FingerprintOstream os;
-  mlir::OpPrintingFlags flags;
-  flags.enableDebugInfo(false);
-  flags.elideLargeElementsAttrs(std::numeric_limits<int64_t>::max());
-  mlir::AsmState state(module, flags);
-  for (mlir::Operation& op : module.getBody()->getOperations()) {
-    op.print(os, state);
-    os << '\n';
-  }
-  return os.Finish();
-}
 
 [[nodiscard]] std::string FormatTensorType(const mlir::Type type) {
   if (const auto unranked = mlir::dyn_cast<mlir::UnrankedTensorType>(type)) {
