@@ -197,6 +197,7 @@
 #include "csrc/ops/prelu/prelu_aten_kernels.h"
 #include "csrc/ops/prod/prod_aten_kernels.h"
 #include "csrc/ops/put/put_aten_kernels.h"
+#include "csrc/ops/quantize/quantize_aten_kernels.h"
 #include "csrc/ops/random/random_aten_kernels.h"
 #include "csrc/ops/randperm/randperm_aten_kernels.h"
 #include "csrc/ops/record_stream/record_stream_aten_kernels.h"
@@ -1203,6 +1204,10 @@ TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
 #if TT_TORCH_VERSION_GE(2, 14)
   ImplStable<OpName::kScaledGroupedMmV2Out>(m, AtenScaledGroupedMmV2Out);
 #endif  // TT_TORCH_VERSION_GE(2, 14)
+#if TT_TORCH_VERSION_GE(2, 16)
+  ImplStable<OpName::kQuantizeTensor>(m, AtenQuantizeTensor);
+  ImplStable<OpName::kQuantizeTensorDual>(m, AtenQuantizeTensorDual);
+#endif  // TT_TORCH_VERSION_GE(2, 16)
 }
 
 // Register the cpu_fallback for missing operators. This is mostly for testing

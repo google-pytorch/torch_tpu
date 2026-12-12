@@ -44,6 +44,7 @@ from absl.testing import absltest
 from absl.testing import parameterized
 import torch
 from torch_tpu._internal.device import _device_ops_backend
+from torch_tpu._internal.utils import test_utils
 from torch_tpu._internal.utils import utils
 from torch_tpu._internal.distributed import multiprocessing
 from tests import error_testing as et
@@ -33018,6 +33019,166 @@ class WhileLoopErrorTest(et.ErrorTestBase):
           (step, x),
           (),
       )
+
+
+@test_utils.skip_if_torch_lt(
+    (2, 16), require_attr="nn.functional.quantize_tensor"
+)
+class QuantizeTensorErrorTest(et.ErrorTestBase):
+  """TPU vs GPU error tests for aten::_quantize_tensor[_dual]."""
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="unsupported_input_dtype",
+          shape=(64, 64),
+          dtype=torch.float64,
+          dual=False,
+          overrides={},
+          expected_tpu="""quantize_tensor(): expected input dtype to be float32, float16, or bfloat16, got float64""",
+          expected_gpu=r"""quantize_tensor supports only fp16, bf16, and fp32 input""",
+      ),
+      dict(
+          testcase_name="unsupported_format_triplet",
+          shape=(64, 64),
+          dtype=torch.bfloat16,
+          dual=False,
+          overrides={"qdata_dtype": torch.float8_e5m2},
+          expected_tpu="""quantize_tensor(): expected MXFP8 format (qdata_dtype=float8_e4m3fn, scaling_type=3, scaling_algorithm=0), got qdata_dtype=float8_e5m2, scaling_type=3, scaling_algorithm=0""",
+          expected_gpu=r"""unsupported quantization format for qdata_dtype=torch\.float8_e5m2, scaling_algorithm=0, scaling_type=3""",
+      ),
+      dict(
+          testcase_name="input_rank_too_small",
+          shape=(64,),
+          dtype=torch.bfloat16,
+          dual=False,
+          overrides={},
+          expected_tpu="""quantize_tensor(): expected input to be at least 2D, got 1D""",
+          expected_gpu=r"""unsupported quantization dim: .* for 1D input""",
+      ),
+      dict(
+          testcase_name="dim_wrong_length",
+          shape=(64, 64),
+          dtype=torch.bfloat16,
+          dual=False,
+          overrides={"dim": (0,)},
+          expected_tpu="""quantize_tensor(): expected dim to have 2 elements, got 1""",
+          expected_gpu=r"""unsupported quantization dim: .* for 2D input""",
+      ),
+      dict(
+          testcase_name="dim_out_of_range",
+          shape=(64, 64),
+          dtype=torch.bfloat16,
+          dual=False,
+          overrides={"dim": (0, 2)},
+          expected_tpu="""quantize_tensor(): expected dim elements to be in [-2, 1], got [0, 2]""",
+          expected_gpu=r"""unsupported quantization dim: .* for 2D input""",
+      ),
+      dict(
+          testcase_name="duplicate_dim",
+          shape=(64, 64),
+          dtype=torch.bfloat16,
+          dual=False,
+          overrides={"dim": (1, -1)},
+          expected_tpu="""quantize_tensor(): expected distinct dim axes, got [1, 1]""",
+          expected_gpu=r"""expected two distinct quantization axes, got .*""",
+      ),
+      dict(
+          testcase_name="unsupported_swizzle_type",
+          shape=(64, 64),
+          dtype=torch.bfloat16,
+          dual=False,
+          overrides={"swizzle_type": "SWIZZLE_32_8"},
+          expected_tpu="""quantize_tensor(): expected swizzle_type to be NO_SWIZZLE (0) or SWIZZLE_32_4_4 (1), got 2""",
+          expected_gpu=r"""unsupported swizzle type""",
+      ),
+      dict(
+          testcase_name="compact_square_unsupported",
+          shape=(64, 64),
+          dtype=torch.bfloat16,
+          dual=False,
+          overrides={
+              "swizzle_type": "NO_SWIZZLE",
+              "scaling_type_use_square_block_size": True,
+          },
+          expected_tpu="""quantize_tensor(): expected scaling_type_use_square_block_size to be false unless swizzle_type is SWIZZLE_32_4_4, got true with swizzle_type=0""",
+          expected_gpu=r"""compact scales do not support square scaling|quantize_tensor requires CUDA capability 10\.0 or newer""",
+      ),
+      dict(
+          testcase_name="dual_requires_swizzle",
+          shape=(64, 64),
+          dtype=torch.bfloat16,
+          dual=True,
+          overrides={"swizzle_type": "NO_SWIZZLE"},
+          expected_tpu="""quantize_tensor_dual(): expected swizzle_type to be SWIZZLE_32_4_4 (1), got 0""",
+          expected_gpu=r"""dual mxfp8 quantization currently requires SWIZZLE_32_4_4""",
+      ),
+      dict(
+          testcase_name="dual_rejects_square",
+          shape=(64, 64),
+          dtype=torch.bfloat16,
+          dual=True,
+          overrides={"scaling_type_use_square_block_size": True},
+          expected_tpu="""quantize_tensor_dual(): expected scaling_type_use_square_block_size to be false, got true with swizzle_type=1""",
+          expected_gpu=r"""dual mxfp8 quantization does not yet support 32x32 MXFP8 scaling""",
+      ),
+      dict(
+          testcase_name="quant_dim_not_divisible_by_32",
+          shape=(0, 31),
+          dtype=torch.bfloat16,
+          dual=False,
+          overrides={},
+          expected_tpu="""quantize_tensor(): expected size of quantized dimension 1 to be divisible by 32, got 31""",
+          expected_gpu=r"""quantized axis 1 must be divisible by 32; got size 31|quantize_tensor requires CUDA capability 10\.0 or newer""",
+      ),
+      dict(
+          testcase_name="row_dim_not_divisible_by_32",
+          shape=(31, 64),
+          dtype=torch.bfloat16,
+          dual=True,
+          overrides={},
+          expected_tpu="""quantize_tensor_dual(): expected size of matrix dimension 0 to be divisible by 32, got 31""",
+          expected_gpu=r"""quantized axis 0 must be divisible by 32; got size 31|dual quantization requires CUDA capability 10\.0 or newer""",
+      ),
+  )
+  def test_quantize_tensor_invalid_args(
+      self,
+      shape: tuple[int, ...],
+      dtype: torch.dtype,
+      dual: bool,
+      overrides: Mapping[str, Any],
+      expected_tpu: str,
+      expected_gpu: str,
+  ):
+    nn_functional = torch.nn.functional
+    kwargs: dict[str, Any] = dict(
+        dim=(-2, -1),
+        scaling_type=nn_functional.ScalingType.BlockWise1x32,
+        qdata_dtype=torch.float8_e4m3fn,
+        scaling_algorithm=nn_functional.ScalingAlgorithm.MXFP_E8M0_RU,
+        swizzle_type=nn_functional.SwizzleType.SWIZZLE_32_4_4,
+        scaling_type_use_square_block_size=False,
+    )
+    for key, val in overrides.items():
+      if key == "swizzle_type" and isinstance(val, str):
+        val = getattr(nn_functional.SwizzleType, val)
+      kwargs[key] = val
+    x = torch.empty(shape, dtype=dtype, device=et.device())
+    op = (
+        nn_functional.quantize_tensor_dual
+        if dual
+        else nn_functional.quantize_tensor
+    )
+    op_stub = "_quantize_tensor_dual" if dual else "_quantize_tensor"
+    # GPU raises ValueError on SM100+ with nvidia-cutlass-dsl, or RuntimeError
+    # on pre-SM100 GPUs / without optional CuTeDSL packages.
+    err_type = RuntimeError if et.is_on_tpu() else Exception
+    gpu_re = re.compile(
+        rf"^(?:{expected_gpu}|torch\.{op_stub} requires an NVIDIA GPU with"
+        r" CUDA compute capability 10\.0 or higher and the optional"
+        r" nvidia-cutlass-dsl and apache-tvm-ffi packages)$"
+    )
+    with et.assert_raises_message(err_type, tpu=expected_tpu, gpu=gpu_re):
+      op(x, **kwargs)
 
 
 if __name__ == "__main__":

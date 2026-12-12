@@ -10565,5 +10565,62 @@ class TpuProfilerConfigErrorsTest(et.TpuOnlyErrorTestBase):
       torch.tpu.profiler.TpuProfilerConfig(experimental_options={key: "value"})
 
 
+@utils.skip_if_torch_lt((2, 16), require_attr="nn.functional.quantize_tensor")
+class QuantizeTensorTpuErrorsTest(et.TpuOnlyErrorTestBase):
+  """TPU-only bounded-dynamism error tests for aten::_quantize_tensor."""
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="dynamic_quantized_dim",
+          shape=(64, 2, 32),
+          mark_dim=1,
+          min_val=2,
+          max_val=4,
+          reshape_2d=True,
+          swizzle_name="NO_SWIZZLE",
+          expected_tpu="""quantize_tensor(): failed to compile traversal: expected quantized dimension 1 to be static, got dynamic""",
+      ),
+      dict(
+          testcase_name="dynamic_swizzled_matrix_dim",
+          shape=(64, 64),
+          mark_dim=0,
+          min_val=32,
+          max_val=128,
+          reshape_2d=False,
+          swizzle_name="SWIZZLE_32_4_4",
+          expected_tpu="""quantize_tensor(): failed to compile traversal: expected swizzled scale tensor to have static matrix dimensions, got dynamic""",
+      ),
+  )
+  @et.why_tpu_only("Bounded dynamism is a TorchTPU feature.")
+  def test_quantize_tensor_dynamic_unsupported(
+      self,
+      shape: tuple[int, ...],
+      mark_dim: int,
+      min_val: int,
+      max_val: int,
+      reshape_2d: bool,
+      swizzle_name: str,
+      expected_tpu: str,
+  ):
+    nn_functional = torch.nn.functional
+    x = torch.randn(shape, dtype=torch.bfloat16, device=et.device())
+    torch._dynamo.mark_dynamic(x, mark_dim, min=min_val, max=max_val)
+
+    def fn(tensor):
+      t = tensor.reshape(64, -1) if reshape_2d else tensor
+      return nn_functional.quantize_tensor(
+          t,
+          dim=(-2, -1),
+          scaling_type=nn_functional.ScalingType.BlockWise1x32,
+          qdata_dtype=torch.float8_e4m3fn,
+          scaling_algorithm=nn_functional.ScalingAlgorithm.MXFP_E8M0_RU,
+          swizzle_type=getattr(nn_functional.SwizzleType, swizzle_name),
+      )
+
+    compiled = torch.compile(fn, backend="tpu", dynamic=None)
+    with et.assert_raises_message(NotImplementedError, tpu=expected_tpu):
+      compiled(x)
+
+
 if __name__ == "__main__":
   multiprocessing.handle_test_main(absltest.main)

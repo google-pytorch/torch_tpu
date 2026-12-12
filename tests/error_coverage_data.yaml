@@ -295,6 +295,7 @@ csrc/ops/pooling/pooling.cc: {total: 3, infeasible: 1}
 csrc/ops/prelu/prelu_aten_kernels.cc: {total: 6, infeasible: 0}
 csrc/ops/prod/prod_aten_kernels.cc: {total: 1, infeasible: 0}
 csrc/ops/put/put_aten_kernels.cc: {total: 4, infeasible: 0}
+csrc/ops/quantize/quantize_aten_kernels.cc: {total: 12, infeasible: 0}
 csrc/ops/random/random_aten_kernels.cc: {total: 10, infeasible: 5}
 csrc/ops/randperm/randperm_aten_kernels.cc: {total: 1, infeasible: 0}
 csrc/ops/reductions/reduction_utils.cc: {total: 5, infeasible: 0}

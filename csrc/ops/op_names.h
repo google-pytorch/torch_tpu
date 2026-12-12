@@ -702,6 +702,8 @@ enum class OpName {
   kProd,
   kProdDimOut,
   kPut_,
+  kQuantizeTensor,
+  kQuantizeTensorDual,
   kRaggedAllToAll,
   kRaggedAllToAllOut,
   kRaggedDot,
@@ -2295,6 +2297,10 @@ ToString(  // NOLINT(google-readability-function-size)
       return "prod.int_out";
     case OpName::kPut_:
       return "put_";
+    case OpName::kQuantizeTensor:
+      return "_quantize_tensor";
+    case OpName::kQuantizeTensorDual:
+      return "_quantize_tensor_dual";
     case OpName::kRaggedAllToAll:
       return "_ragged_all_to_all";
     case OpName::kRaggedAllToAllOut:

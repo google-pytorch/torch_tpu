@@ -694,6 +694,130 @@ class CompileTest(seed_test_utils.RepeatableTest):
     expected = torch.full((2, 3), 4.0, device="cpu")
     utils.assert_close(out.cpu(), expected)
 
+  def _quantize_mxfp8(
+      self,
+      tensor: torch.Tensor,
+      *,
+      swizzled: bool,
+      square: bool = False,
+      dual: bool = False,
+  ):
+    nn_functional = torch.nn.functional
+    op = (
+        nn_functional.quantize_tensor_dual
+        if dual
+        else nn_functional.quantize_tensor
+    )
+    return op(
+        tensor,
+        dim=(-2, -1),
+        scaling_type=nn_functional.ScalingType.BlockWise1x32,
+        qdata_dtype=torch.float8_e4m3fn,
+        scaling_algorithm=nn_functional.ScalingAlgorithm.MXFP_E8M0_RU,
+        swizzle_type=(
+            nn_functional.SwizzleType.SWIZZLE_32_4_4
+            if swizzled
+            else nn_functional.SwizzleType.NO_SWIZZLE
+        ),
+        scaling_type_use_square_block_size=square,
+    )
+
+  def _assert_quantize_outputs_equal(
+      self,
+      actual: Sequence[torch.Tensor],
+      expected: Sequence[torch.Tensor],
+      *,
+      check_strides: bool,
+  ) -> None:
+    for act, exp in zip(actual, expected, strict=True):
+      self.assertEqual(act.shape, exp.shape)
+      self.assertEqual(act.dtype, exp.dtype)
+      if check_strides:
+        self.assertEqual(act.stride(), exp.stride())
+      utils.assert_close(
+          actual=act.cpu().contiguous().view(torch.uint8),
+          expected=exp.cpu().contiguous().view(torch.uint8),
+          rtol=0,
+          atol=0,
+      )
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="no_swizzle", swizzled=False, square=False, dual=False
+      ),
+      dict(
+          testcase_name="swizzle_row", swizzled=True, square=False, dual=False
+      ),
+      dict(
+          testcase_name="swizzle_square", swizzled=True, square=True, dual=False
+      ),
+      dict(testcase_name="dual", swizzled=True, square=False, dual=True),
+  )
+  @utils.skip_if_torch_lt((2, 16), require_attr="nn.functional.quantize_tensor")
+  def test_quantize_tensor_dynamic_batch(
+      self, *, swizzled: bool, square: bool, dual: bool
+  ) -> None:
+    """Tests bounded dynamic batch dim across compact, swizzled, square, and dual."""
+
+    def fn(t):
+      return self._quantize_mxfp8(
+          t, swizzled=swizzled, square=square, dual=dual
+      )
+
+    compile_counter = dynamo_testing.CompileCounterWithBackend("tpu")
+    compiled = torch.compile(fn, backend=compile_counter, dynamic=None)
+    for batch in (2, 3, 4):
+      torch.manual_seed(batch)
+      x = torch.randn((batch, 64, 96), dtype=torch.bfloat16, device=self.device)
+      expected = fn(x)
+      torch._dynamo.mark_dynamic(x, 0, min=2, max=4)
+      # DynamicExecutable materializes bounded-dynamic outputs contiguously;
+      # exact transposed dual strides under static compile are verified in
+      # ops_unit_test.py.
+      self._assert_quantize_outputs_equal(
+          compiled(x), expected, check_strides=not dual
+      )
+    self.assertEqual(compile_counter.frame_count, 1)
+
+  @utils.skip_if_torch_lt((2, 16), require_attr="nn.functional.quantize_tensor")
+  def test_quantize_tensor_dynamic_m_no_swizzle_and_scaled_mm(self) -> None:
+    """Tests dynamic M crossing 128-multiples without SymInt+SymBool guards."""
+    nn_functional = torch.nn.functional
+    rhs = torch.randn((128, 128), dtype=torch.bfloat16, device=self.device)
+    qb, sb = self._quantize_mxfp8(rhs.t(), swizzled=False)
+
+    def fn(x: torch.Tensor):
+      qa, sa = self._quantize_mxfp8(x, swizzled=False)
+      mm = nn_functional.scaled_mm(
+          qa,
+          qb.t(),
+          sa,
+          nn_functional.ScalingType.BlockWise1x32,
+          sb.t(),
+          nn_functional.ScalingType.BlockWise1x32,
+          swizzle_a=nn_functional.SwizzleType.NO_SWIZZLE,
+          swizzle_b=nn_functional.SwizzleType.NO_SWIZZLE,
+          output_dtype=torch.float32,
+      )
+      return qa, sa, mm
+
+    compile_counter = dynamo_testing.CompileCounterWithBackend("tpu")
+    compiled = torch.compile(fn, backend=compile_counter, dynamic=None)
+    # Cross 128-multiple and non-multiple M values; must compile exactly once.
+    for num_rows in (64, 128, 192, 256):
+      torch.manual_seed(num_rows)
+      x = torch.randn((num_rows, 128), dtype=torch.bfloat16, device=self.device)
+      exp_qa, exp_sa, exp_mm = fn(x)
+      torch._dynamo.mark_dynamic(x, 0, min=32, max=256)
+      act_qa, act_sa, act_mm = compiled(x)
+      self._assert_quantize_outputs_equal(
+          (act_qa, act_sa), (exp_qa, exp_sa), check_strides=True
+      )
+      utils.assert_close(
+          actual=act_mm.cpu(), expected=exp_mm.cpu(), rtol=1e-3, atol=1e-3
+      )
+    self.assertEqual(compile_counter.frame_count, 1)
+
 
 class SymIntArithmeticTest(seed_test_utils.RepeatableTest):
 

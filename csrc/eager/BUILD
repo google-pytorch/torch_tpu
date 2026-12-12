@@ -948,6 +948,7 @@ torch_tpu_cc_library(
         "//csrc/ops/prelu:prelu_aten_kernels",
         "//csrc/ops/prod:prod_aten_kernels",
         "//csrc/ops/put:put_aten_kernels",
+        "//csrc/ops/quantize:quantize_aten_kernels",
         "//csrc/ops/random:random_aten_kernels",
         "//csrc/ops/randperm:randperm_aten_kernels",
         "//csrc/ops/record_stream:record_stream_aten_kernels",

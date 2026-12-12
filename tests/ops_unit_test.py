@@ -40923,5 +40923,486 @@ class OpTestingFrameworkTest(op_testing.OpInfoTestBase):
     self.assert_close_tpu_vs_cpu(test_fn)
 
 
+@utils.skip_if_torch_lt((2, 16), require_attr="nn.functional.quantize_tensor")
+class QuantizeTensorTest(TorchTpuVsCpuTestBase):
+  """Tests for torch.nn.functional.quantize_tensor and quantize_tensor_dual."""
+
+  def _quantize(
+      self,
+      tensor: torch.Tensor,
+      *,
+      dim: tuple[int, int] = (-2, -1),
+      swizzled: bool = True,
+      square: bool = False,
+      dual: bool = False,
+  ):
+    nn_functional = torch.nn.functional
+    op = (
+        nn_functional.quantize_tensor_dual
+        if dual
+        else nn_functional.quantize_tensor
+    )
+    return op(
+        tensor,
+        dim=dim,
+        scaling_type=nn_functional.ScalingType.BlockWise1x32,
+        qdata_dtype=torch.float8_e4m3fn,
+        scaling_algorithm=nn_functional.ScalingAlgorithm.MXFP_E8M0_RU,
+        swizzle_type=(
+            nn_functional.SwizzleType.SWIZZLE_32_4_4
+            if swizzled
+            else nn_functional.SwizzleType.NO_SWIZZLE
+        ),
+        scaling_type_use_square_block_size=square,
+    )
+
+  def _scaled_mm(
+      self,
+      qa: torch.Tensor,
+      qb_t: torch.Tensor,
+      sa: torch.Tensor,
+      sb: torch.Tensor,
+      *,
+      swizzled: bool,
+  ) -> torch.Tensor:
+    nn_functional = torch.nn.functional
+    swizzle = (
+        nn_functional.SwizzleType.SWIZZLE_32_4_4
+        if swizzled
+        else nn_functional.SwizzleType.NO_SWIZZLE
+    )
+    return nn_functional.scaled_mm(
+        qa,
+        qb_t,
+        sa,
+        nn_functional.ScalingType.BlockWise1x32,
+        sb if swizzled else sb.t(),
+        nn_functional.ScalingType.BlockWise1x32,
+        swizzle_a=swizzle,
+        swizzle_b=swizzle,
+        output_dtype=torch.float32,
+    )
+
+  def _assert_mxfp8_bit_exact(
+      self,
+      actual_qdata: torch.Tensor,
+      actual_scale: torch.Tensor,
+      expected_qdata: torch.Tensor,
+      expected_scale: torch.Tensor,
+  ) -> None:
+    self.assertEqual(actual_qdata.dtype, torch.float8_e4m3fn)
+    self.assertEqual(actual_scale.dtype, torch.float8_e8m0fnu)
+    self.assertEqual(actual_qdata.shape, expected_qdata.shape)
+    self.assertEqual(actual_scale.shape, expected_scale.shape)
+    # Canonicalize E4M3FN NaN encodings (0x7F and 0xFF) before bitwise check.
+    aq = actual_qdata.cpu().contiguous().view(torch.uint8)
+    eq = expected_qdata.cpu().contiguous().view(torch.uint8)
+    nan_u8 = torch.tensor(0x7F, dtype=torch.uint8)
+    utils.assert_close(
+        actual=torch.where((aq & 0x7F) == 0x7F, nan_u8, aq),
+        expected=torch.where((eq & 0x7F) == 0x7F, nan_u8, eq),
+        rtol=0,
+        atol=0,
+    )
+    utils.assert_close(
+        actual=actual_scale.cpu().contiguous().view(torch.uint8),
+        expected=expected_scale.cpu().contiguous().view(torch.uint8),
+        rtol=0,
+        atol=0,
+    )
+
+  def _assert_meta_layout_parity(
+      self,
+      actual_outputs: Sequence[torch.Tensor],
+      meta_outputs: Sequence[torch.Tensor],
+      *,
+      check_strides: bool = True,
+  ) -> None:
+    self.assertLen(actual_outputs, len(meta_outputs))
+    for actual, meta in zip(actual_outputs, meta_outputs, strict=True):
+      self.assertEqual(actual.dtype, meta.dtype)
+      self.assertEqual(actual.shape, meta.shape)
+      if check_strides:
+        self.assertEqual(actual.stride(), meta.stride())
+
+  def test_quantize_tensor_mxfp8_semantic_cases(self):
+    # pylint: disable=g-import-not-at-top
+    from torch.testing._internal import common_quantized
+    from torch.testing._internal import mxfp8_test_utils
+    # pylint: enable=g-import-not-at-top
+
+    no_swizzle = torch.nn.functional.SwizzleType.NO_SWIZZLE
+
+    with self.subTest("float32_semantic_and_rceil_boundaries"):
+      cases = mxfp8_test_utils.make_mxfp8_semantic_cases(
+          torch.float32, device="cpu"
+      )
+      qdata, scale = self._quantize(cases.inputs.to("tpu"), swizzled=False)
+      self._assert_mxfp8_bit_exact(
+          qdata,
+          scale,
+          cases.expected_data.view(torch.float8_e4m3fn),
+          cases.expected_scales.view(torch.float8_e8m0fnu),
+      )
+      boundary_hex = [
+          0x80000000,  # -0.0 -> scale 0, qdata 0x80
+          0xFFC00000,  # -NaN -> scale 255
+          0xFF800000,  # -Inf -> scale 255
+          0x04600000,  # 448 * 2^-127
+          0x04600001,  # +1 ULP -> scale 0
+          0x04600002,  # +2 ULPs -> scale 1
+          0x04DFFFFF,  # 448 * 2^-126 - 1 ULP
+          0x04E00000,  # 448 * 2^-126
+          0x04E00001,  # +1 ULP -> scale 2
+      ]
+      rows = (
+          torch.tensor(boundary_hex, dtype=torch.uint32)
+          .unsqueeze(1)
+          .expand(-1, 32)
+          .contiguous()
+          .view(torch.float32)
+      )
+      exp_scale, exp_qdata = common_quantized.to_mxfp(
+          rows, block_size=32, format="mxfp8", swizzle_type=no_swizzle
+      )
+      self._assert_mxfp8_bit_exact(
+          *self._quantize(rows.to("tpu"), swizzled=False), exp_qdata, exp_scale
+      )
+
+    # bfloat16: 17/20 normal cases bit-exact; 3 pure-BF16-subnormal magnitude
+    # cases flush to +-0.0 on TPU HW (b/562066667).
+    with self.subTest("bfloat16_semantic_cases"):
+      cases = mxfp8_test_utils.make_mxfp8_semantic_cases(
+          torch.bfloat16, device="cpu"
+      )
+      qdata, scale = self._quantize(cases.inputs.to("tpu"), swizzled=False)
+      ftz_cases = {
+          "positive_smallest_subnormal",
+          "negative_smallest_subnormal",
+          "bf16_subnormals",
+      }
+      normal_idx = [i for i, n in enumerate(cases.names) if n not in ftz_cases]
+      self._assert_mxfp8_bit_exact(
+          qdata.cpu()[normal_idx],
+          scale.cpu()[normal_idx],
+          cases.expected_data[normal_idx].view(torch.float8_e4m3fn),
+          cases.expected_scales[normal_idx].view(torch.float8_e8m0fnu),
+      )
+      sub_idx = [i for i, n in enumerate(cases.names) if n in ftz_cases]
+      self.assertTrue(
+          torch.all(scale.cpu()[sub_idx].view(torch.uint8) == 0).item()
+      )
+      sub_q = qdata.cpu()[sub_idx].view(torch.uint8)
+      self.assertTrue(torch.all((sub_q == 0x00) | (sub_q == 0x80)).item())
+
+    with self.subTest("float16_edge_cases"):
+      tiny = torch.tensor([1], dtype=torch.uint16).view(torch.float16).item()
+      torch.manual_seed(0)
+      fp16_rows = torch.stack(
+          [
+              torch.full((32,), v, dtype=torch.float16)
+              for v in (0.0, -0.0, 448.0, -65504.0, tiny)
+          ]
+          + [
+              torch.tensor([float("inf")] + [1.0] * 31, dtype=torch.float16),
+              torch.tensor([float("nan")] + [1.0] * 31, dtype=torch.float16),
+              torch.tensor([-tiny] + [1.0] * 31, dtype=torch.float16),
+              torch.randn(32, dtype=torch.float16) * 10.0,
+          ]
+      )
+      exp_scale, exp_qdata = common_quantized.to_mxfp(
+          fp16_rows, block_size=32, format="mxfp8", swizzle_type=no_swizzle
+      )
+      self._assert_mxfp8_bit_exact(
+          *self._quantize(fp16_rows.to("tpu"), swizzled=False),
+          exp_qdata,
+          exp_scale,
+      )
+
+  @parameterized.named_parameters(
+      ("no_swizzle_row", False, False),
+      ("swizzle_row", True, False),
+      ("swizzle_square", True, True),
+  )
+  def test_quantize_tensor_modes_and_shapes(self, swizzled: bool, square: bool):
+    # pylint: disable=g-import-not-at-top
+    from torch.testing._internal import common_quantized
+    # pylint: enable=g-import-not-at-top
+
+    swizzle_type = (
+        torch.nn.functional.SwizzleType.SWIZZLE_32_4_4
+        if swizzled
+        else torch.nn.functional.SwizzleType.NO_SWIZZLE
+    )
+    shapes = (
+        [(32, 32), (64, 128), (160, 192)]
+        if square
+        else [(1, 32), (64, 96), (129, 160), (256, 256)]
+    )
+    for dtype in (torch.float32, torch.bfloat16, torch.float16):
+      for shape in shapes:
+        with self.subTest(dtype=dtype, shape=shape):
+          torch.manual_seed(42)
+          x_cpu = torch.randn(shape, dtype=dtype) * 5.0
+          if square and shape == (64, 128) and dtype == torch.float32:
+            # Verify single NaN propagates to the entire 32x32 tile.
+            x_cpu[17, 19] = float("nan")
+          if square:
+            exp_qdata, exp_scale = common_quantized.mxfp8_32x32_swizzle_f(x_cpu)
+          else:
+            exp_scale, exp_qdata = common_quantized.to_mxfp(
+                x_cpu, block_size=32, format="mxfp8", swizzle_type=swizzle_type
+            )
+          qdata, scale = self._quantize(
+              x_cpu.to("tpu"), swizzled=swizzled, square=square
+          )
+          self._assert_mxfp8_bit_exact(qdata, scale, exp_qdata, exp_scale)
+          meta_in = torch.empty_strided(
+              x_cpu.shape, x_cpu.stride(), dtype=dtype, device="meta"
+          )
+          self._assert_meta_layout_parity(
+              (qdata, scale),
+              self._quantize(meta_in, swizzled=swizzled, square=square),
+          )
+
+  def test_quantize_tensor_nd_strides_and_reversed_axes(self):
+    # pylint: disable=g-import-not-at-top
+    from torch.testing._internal import common_quantized
+    # pylint: enable=g-import-not-at-top
+
+    torch.manual_seed(7)
+    cases = [
+        ("2d_rev", torch.randn(64, 96, dtype=torch.bfloat16), None, (-1, -2)),
+        (
+            "2d_transposed",
+            torch.randn(96, 64, dtype=torch.bfloat16),
+            lambda t: t.t(),
+            (-2, -1),
+        ),
+        (
+            "2d_strided_offset",
+            torch.randn(129, 193, dtype=torch.float32),
+            lambda t: t[1::2, 1::2],
+            (-2, -1),
+        ),
+        (
+            "3d_stride0_expand",
+            torch.randn(1, 64, 96, dtype=torch.bfloat16),
+            lambda t: t.expand(3, 64, 96),
+            (-2, -1),
+        ),
+        (
+            "3d_d0_d2",
+            torch.randn(64, 3, 96, dtype=torch.bfloat16),
+            None,
+            (0, 2),
+        ),
+        (
+            "3d_d2_d0",
+            torch.randn(64, 3, 96, dtype=torch.bfloat16),
+            None,
+            (2, 0),
+        ),
+        (
+            "3d_d1_d0",
+            torch.randn(64, 96, 3, dtype=torch.bfloat16),
+            None,
+            (1, 0),
+        ),
+        (
+            "4d_tied_batch_transposed",
+            torch.randn(4, 4, 64, 128, dtype=torch.bfloat16),
+            lambda t: t.transpose(0, 1),
+            (-2, -1),
+        ),
+        (
+            "5d_size1_axes",
+            torch.randn(2, 1, 64, 128, 1, dtype=torch.bfloat16),
+            None,
+            (2, 3),
+        ),
+    ]
+    for swizzled in (False, True):
+      swizzle_type = (
+          torch.nn.functional.SwizzleType.SWIZZLE_32_4_4
+          if swizzled
+          else torch.nn.functional.SwizzleType.NO_SWIZZLE
+      )
+      for name, base_cpu, view_fn, dim in cases:
+        with self.subTest(name=name, swizzled=swizzled):
+          x_cpu = view_fn(base_cpu) if view_fn is not None else base_cpu
+          base_tpu = base_cpu.to("tpu")
+          x_tpu = view_fn(base_tpu) if view_fn is not None else base_tpu
+          qdata, scale = self._quantize(x_tpu, dim=dim, swizzled=swizzled)
+          meta_in = torch.empty_strided(
+              x_cpu.shape, x_cpu.stride(), dtype=x_cpu.dtype, device="meta"
+          )
+          self._assert_meta_layout_parity(
+              (qdata, scale),
+              self._quantize(meta_in, dim=dim, swizzled=swizzled),
+          )
+          ndim = x_cpu.ndim
+          d0, d1 = (a if a >= 0 else a + ndim for a in dim)
+          perm = (*[a for a in range(ndim) if a not in (d0, d1)], d0, d1)
+          x_2d = (
+              x_cpu.permute(perm)
+              .contiguous()
+              .reshape(-1, x_cpu.size(d0), x_cpu.size(d1))
+          )
+          q_2d = (
+              qdata.cpu()
+              .permute(perm)
+              .contiguous()
+              .reshape(-1, *qdata.permute(perm).shape[-2:])
+          )
+          s_2d = (
+              scale.cpu()
+              .permute(perm)
+              .contiguous()
+              .reshape(-1, *scale.permute(perm).shape[-2:])
+          )
+          for batch_idx in range(x_2d.shape[0]):
+            exp_s, exp_q = common_quantized.to_mxfp(
+                x_2d[batch_idx],
+                block_size=32,
+                format="mxfp8",
+                swizzle_type=swizzle_type,
+            )
+            self._assert_mxfp8_bit_exact(
+                q_2d[batch_idx], s_2d[batch_idx], exp_q, exp_s
+            )
+
+  def test_quantize_tensor_dual(self):
+    torch.manual_seed(11)
+    cases = [
+        ("2d_bf16", torch.randn(64, 96, dtype=torch.bfloat16), (-2, -1)),
+        ("2d_fp32_rev", torch.randn(128, 160, dtype=torch.float32), (-1, -2)),
+        ("2d_fp16_t", torch.randn(96, 64, dtype=torch.float16).t(), (-2, -1)),
+        ("3d_bf16_rev", torch.randn(2, 64, 96, dtype=torch.bfloat16), (2, 1)),
+    ]
+    for name, x_cpu, dim in cases:
+      with self.subTest(name=name):
+        x_tpu = x_cpu.to("tpu")
+        q0, s0, q1, s1 = self._quantize(x_tpu, dim=dim, dual=True)
+        self._assert_mxfp8_bit_exact(q0, s0, *self._quantize(x_tpu, dim=dim))
+        self._assert_mxfp8_bit_exact(
+            q1, s1, *self._quantize(x_tpu, dim=(dim[1], dim[0]))
+        )
+        meta_in = torch.empty_strided(
+            x_cpu.shape, x_cpu.stride(), dtype=x_cpu.dtype, device="meta"
+        )
+        self._assert_meta_layout_parity(
+            (q0, s0, q1, s1), self._quantize(meta_in, dim=dim, dual=True)
+        )
+
+  def test_quantize_tensor_empty_tensors(self):
+    shapes = [(0, 32), (64, 0), (0, 0), (0, 64, 128), (2, 0, 0, 128)]
+    modes = [
+        (False, False, False),
+        (True, False, False),
+        (True, True, False),
+        (True, False, True),
+    ]
+    for shape in shapes:
+      for swizzled, square, dual in modes:
+        with self.subTest(
+            shape=shape, swizzled=swizzled, square=square, dual=dual
+        ):
+          tpu_out = self._quantize(
+              torch.empty(shape, dtype=torch.bfloat16, device="tpu"),
+              swizzled=swizzled,
+              square=square,
+              dual=dual,
+          )
+          meta_out = self._quantize(
+              torch.empty(shape, dtype=torch.bfloat16, device="meta"),
+              swizzled=swizzled,
+              square=square,
+              dual=dual,
+          )
+          # Empty-tensor strides are arbitrary in PyTorch (TensorUtils.cpp);
+          # check shape+dtype vs upstream meta and exact strides vs TPU FakeTensor.
+          self._assert_meta_layout_parity(
+              tpu_out, meta_out, check_strides=False
+          )
+          with fake_tensor.FakeTensorMode():
+            fake_out = self._quantize(
+                torch.empty(shape, dtype=torch.bfloat16, device="tpu"),
+                swizzled=swizzled,
+                square=square,
+                dual=dual,
+            )
+          self._assert_meta_layout_parity(tpu_out, fake_out, check_strides=True)
+
+  def test_quantize_tensor_compile_and_scaled_mm_e2e(self):
+    torch.manual_seed(13)
+
+    with self.subTest("compiled_single_and_dual"):
+      for swizzled, square, dim, transpose_in, dual in [
+          (False, False, (-2, -1), False, False),
+          (True, False, (-2, -1), False, False),
+          (True, True, (-2, -1), False, False),
+          (True, False, (-1, -2), False, False),
+          (True, False, (-2, -1), True, False),
+          (True, False, (-2, -1), False, True),
+      ]:
+        x = torch.randn(64, 96, dtype=torch.bfloat16, device="tpu")
+        if transpose_in:
+          x = x.t()
+
+        def fn(t, sw=swizzled, sq=square, d=dim, du=dual):
+          return self._quantize(t, dim=d, swizzled=sw, square=sq, dual=du)
+
+        eager_out = fn(x)
+        comp_out = torch.compile(fn, backend="tpu", fullgraph=True)(x)
+        for i in range(0, len(eager_out), 2):
+          self._assert_mxfp8_bit_exact(
+              comp_out[i], comp_out[i + 1], eager_out[i], eager_out[i + 1]
+          )
+        self._assert_meta_layout_parity(comp_out, eager_out)
+
+    with self.subTest("e2e_scaled_mm"):
+      lhs_in = torch.randn(128, 128, dtype=torch.bfloat16, device="tpu")
+      rhs_in = torch.randn(128, 128, dtype=torch.bfloat16, device="tpu")
+      ref_mm = (lhs_in.float() @ rhs_in.float()).cpu()
+
+      for swizzled, square in [(False, False), (True, False), (True, True)]:
+
+        def mxfp8_mm(lhs, rhs, sw=swizzled, sq=square):
+          qa, sa = self._quantize(lhs, swizzled=sw, square=sq)
+          qb, sb = self._quantize(rhs.t(), swizzled=sw, square=sq)
+          return self._scaled_mm(qa, qb.t(), sa, sb, swizzled=sw)
+
+        out_eager = mxfp8_mm(lhs_in, rhs_in).cpu()
+        out_comp = torch.compile(mxfp8_mm, backend="tpu", fullgraph=True)(
+            lhs_in, rhs_in
+        ).cpu()
+        utils.assert_close(
+            actual=out_comp, expected=out_eager, rtol=1e-3, atol=1e-3
+        )
+        sqnr_db = 10.0 * torch.log10(
+            ref_mm.pow(2).sum()
+            / (ref_mm - out_eager).pow(2).sum().clamp_min(1e-12)
+        )
+        self.assertGreater(sqnr_db.item(), 15.0)
+
+      def dual_mm(lhs, rhs):
+        qa0, sa0, qa1, sa1 = self._quantize(lhs, dual=True)
+        qb0, sb0, _, _ = self._quantize(rhs.t(), dual=True)
+        return (
+            self._scaled_mm(qa0, qb0.t(), sa0, sb0, swizzled=True),
+            self._scaled_mm(qa1.t(), qb0.t(), sa1, sb0, swizzled=True),
+        )
+
+      d_eager = dual_mm(lhs_in, rhs_in)
+      d_comp = torch.compile(dual_mm, backend="tpu", fullgraph=True)(
+          lhs_in, rhs_in
+      )
+      for act, exp in zip(d_comp, d_eager, strict=True):
+        utils.assert_close(
+            actual=act.cpu(), expected=exp.cpu(), rtol=1e-3, atol=1e-3
+        )
+
+
 if __name__ == "__main__":
   absltest.main()

@@ -15,6 +15,8 @@
 """Overrides for upstream PyTorch Meta kernel registrations on TPU."""
 
 from collections.abc import Callable, Sequence
+import functools
+import importlib
 import inspect
 import math
 from typing import Any
@@ -792,6 +794,131 @@ def _patch_fft_meta(meta_lib: torch.library.Library) -> None:
   # pylint: enable=protected-access
 
 
+def _tpu_quantize_meta(
+    input_tensor: torch.Tensor,
+    dim: list[int],
+    scaling_type: int,
+    qdata_dtype: torch.dtype,
+    scaling_algorithm: int,
+    swizzle_type: int,
+    scaling_type_use_square_block_size: bool = False,
+    *,
+    qval: Any,
+    dual: bool,
+) -> list[torch.Tensor]:
+  """Meta implementation for TPU `_quantize_tensor` / `_quantize_tensor_dual`."""
+  # pylint: disable=protected-access
+  is_swizzled = (
+      swizzle_type == torch.nn.functional.SwizzleType.SWIZZLE_32_4_4.value
+  )
+  op_label = "quantize_tensor_dual" if dual else "quantize_tensor"
+  torch._check_value(
+      input_tensor.dtype in (torch.float16, torch.bfloat16, torch.float32),
+      lambda: f"{op_label} supports only fp16, bf16, and fp32 input",
+  )
+  quant_format = qval._get_quant_format(
+      qdata_dtype, scaling_algorithm, scaling_type
+  )
+  validate_fn = (
+      qval._quantize_tensor_dual_validate_inputs
+      if dual
+      else qval._quantize_tensor_validate_inputs
+  )
+  d0, d1 = validate_fn(
+      quant_format,
+      input_tensor,
+      dim,
+      swizzle_type,
+      scaling_type_use_square_block_size,
+  )
+  if not dual:
+    torch._check_value(
+        not scaling_type_use_square_block_size or is_swizzled,
+        lambda: "compact scales do not support square scaling",
+    )
+
+  m_dim = input_tensor.shape[d0]
+  k_dim = input_tensor.shape[d1]
+  torch._check_value(
+      k_dim % 32 == 0,
+      lambda: f"expected quantized dim size divisible by 32, got {k_dim}",
+  )
+  if scaling_type_use_square_block_size or dual:
+    torch._check_value(
+        m_dim % 32 == 0,
+        lambda: f"expected matrix dim size divisible by 32, got {m_dim}",
+    )
+  # pylint: enable=protected-access
+
+  ndim = input_tensor.ndim
+  raw_batch_axes = tuple(axis for axis in range(ndim) if axis not in (d0, d1))
+  batch_axes = (
+      raw_batch_axes
+      if len(raw_batch_axes) <= 1
+      else tuple(
+          sorted(raw_batch_axes, key=lambda axis: -input_tensor.stride(axis))
+      )
+  )
+  batch_shape = tuple(input_tensor.shape[axis] for axis in batch_axes)
+
+  def _make_pair(
+      row_ax: int, quant_ax: int
+  ) -> tuple[torch.Tensor, torch.Tensor]:
+    outer = input_tensor.shape[row_ax]
+    inner = input_tensor.shape[quant_ax]
+    perm = (*batch_axes, row_ax, quant_ax)
+    inv_perm = tuple(perm.index(i) for i in range(ndim))
+    if is_swizzled:
+      # Pure-SymInt ceil_div avoids SymInt + SymBool Dynamo guards.
+      s_outer, s_inner = (
+          1,
+          ((outer + 127) // 128) * ((inner // 32 + 3) // 4) * 512,
+      )
+    else:
+      s_outer, s_inner = outer, inner // 32
+    q = torch.empty(
+        (*batch_shape, outer, inner),
+        dtype=qdata_dtype,
+        device=input_tensor.device,
+    ).permute(inv_perm)
+    s = torch.empty(
+        (*batch_shape, s_outer, s_inner),
+        dtype=torch.float8_e8m0fnu,
+        device=input_tensor.device,
+    ).permute(inv_perm)
+    return q, s
+
+  out = list(_make_pair(d0, d1))
+  if dual:
+    out.extend(_make_pair(d1, d0))
+  return out
+
+
+def _patch_quantize_tensor_meta() -> None:
+  """Registers TPU Meta overrides for `_quantize_tensor` and `_quantize_tensor_dual`.
+
+  Upstream `meta_quantize_tensor[_dual]` rejects non-CUDA devices and calls
+  `infer_blockscaled_tma_outputs`, which evaluates `M // 128 + (M % 128 != 0)`
+  (emitting a `SymInt + SymBool` guard even for `NO_SWIZZLE`) and `fast % 16`.
+  This override delegates non-TPU devices unchanged and allocates exact-stride
+  fake outputs for TPU using pure-`SymInt` arithmetic.
+  """
+  if not hasattr(torch.nn.functional, "quantize_tensor"):
+    return
+  # Fail loudly on PyTorch 2.16+ if upstream moves or renames this module.
+  qval = importlib.import_module("torch.utils._quantize_tensor_validation")
+  register_meta_override(
+      "_quantize_tensor",
+      functools.partial(_tpu_quantize_meta, qval=qval, dual=False),
+      tpu_only=True,
+  )
+  register_meta_override(
+      "_quantize_tensor_dual",
+      functools.partial(_tpu_quantize_meta, qval=qval, dual=True),
+      tpu_only=True,
+  )
+
+
 def register() -> None:
   """Registers TPU Meta kernel overrides."""
   global _registered
@@ -806,3 +933,4 @@ def register() -> None:
   _patch_lu_unpack_meta()
   _patch_linalg_qr_meta()
   _patch_fft_meta(meta_lib)
+  _patch_quantize_tensor_meta()

@@ -104,8 +104,6 @@ UNREGISTERED_OPS = frozenset([
     '_philox_randint_',
     '_philox_uniform_',
     '_philox_uniform_.Tensor',
-    '_quantize_tensor',
-    '_quantize_tensor_dual',
     '_resize_output_',
     '_sample_dirichlet',
     '_scaled_addmm.out',
