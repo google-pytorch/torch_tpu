@@ -122,6 +122,55 @@ void ValidateDeviceIndex(c10::DeviceIndex device_index) {
               : "");
 }
 
+void BlockOnCapturedEvent(const EventSnapshot& snapshot,
+                          const c10::Stream& stream) {
+  const std::optional<uint64_t> active_id = GetActiveGraphCaptureId();
+  const std::optional<DeviceStreamId> capture_stream =
+      GetActiveGraphCaptureStream();
+  if (!active_id.has_value() || !capture_stream.has_value()) {
+    TT_CHECK_THROW(false, error::kFailedPrecondition)
+        << "cannot wait on an event recorded during graph capture outside "
+           "that capture";
+  }
+  if (*active_id != *snapshot.graph_capture_id()) {
+    if (IsStreamCapturing(stream.device_index(), stream.id())) {
+      TT_THROW_IF_ERROR(InvalidateActiveGraphCapture(
+          TT_ERROR(error::kFailedPrecondition)
+          << "cannot make a stream wait on an event while capturing a graph "
+             "on the stream"));
+    }
+    TT_CHECK_THROW(false, error::kFailedPrecondition)
+        << "cannot wait on an event recorded during graph capture outside "
+           "that capture";
+  }
+  if (stream.device_index() != capture_stream->device_index) {
+    TT_THROW_IF_ERROR(InvalidateActiveGraphCapture(
+        TT_ERROR(  // ERROR_COV_INFEASIBLE=Requires >= 2 TPU devices.
+            error::kFailedPrecondition)
+        << "cannot fork graph capture onto a stream on device "
+        << static_cast<int>(stream.device_index())
+        << " when capture began on device "
+        << static_cast<int>(capture_stream->device_index)));
+  }
+  if (stream.id() <= 0) {
+    TT_THROW_IF_ERROR(InvalidateActiveGraphCapture(
+        TT_ERROR(error::kFailedPrecondition)
+        << "cannot fork graph capture onto the default stream"));
+  }
+  if (GetEagerMode() == EagerMode::kInternalCompileFxGraph) {
+    return;
+  }
+  if (!IsStreamCapturing(stream.device_index(), stream.id())) {
+    TT_THROW_IF_ERROR(
+        FlushStreamBeforeGraphCapture(stream.device_index(), stream.id()));
+    TT_CHECK_THROW(  // ERROR_COV_INFEASIBLE=Validated stream/device above.
+        TryBeginStreamGraphCapture(stream.device_index(), stream.id()),
+        error::kInternal)
+        << "failed to enroll forked stream into graph capture";
+  }
+  InsertStreamWait(stream.device_index(), stream.id(), snapshot);
+}
+
 // Translates TtError into c10::Error across every non-noexcept guard hook.
 class TpuDeviceGuardImpl final : public c10::impl::DeviceGuardImplInterface {
  public:
@@ -374,10 +423,20 @@ c10::Stream TpuDeviceGuardImpl::GetDefaultStream(c10::Device d) const {
 void TpuDeviceGuardImpl::Record(void** event, const c10::Stream& stream,
                                 const c10::DeviceIndex device_index,
                                 const c10::EventFlag flag) const {
-  // TODO(cbasile): Record events on streams captured into a graph, so that
-  // graphs can fork work onto other streams and join it back, like CUDA graphs.
-  TT_CHECK_THROW(!IsGraphCaptureActive(), error::kPythonNotImplementedError)
-      << "recording events while capturing a graph is not supported yet";
+  if (const std::optional<uint64_t> capture_id = GetActiveGraphCaptureId();
+      capture_id.has_value()) {
+    TT_ASSIGN_OR_THROW(EventSnapshot snapshot,
+                       EventSnapshot::RecordForGraphCapture(
+                           stream.device_index(), stream.id(), *capture_id));
+    // Allocate the replacement snapshot before destroying the old one so
+    // `*event` stays valid on allocation failure.
+    auto* new_snapshot = new EventSnapshot(std::move(snapshot));
+    if (*event != nullptr) {
+      this->destroyEvent(*event, device_index);
+    }
+    *event = new_snapshot;
+    return;
+  }
   TT_ASSIGN_OR_THROW(EventSnapshot snapshot,
                      MaterializeStream(stream.device_index(), stream.id(),
                                        MaterializationReason::kExplicitSync));
@@ -390,17 +449,20 @@ void TpuDeviceGuardImpl::Record(void** event, const c10::Stream& stream,
   *event = new_snapshot;
 }
 void TpuDeviceGuardImpl::Block(void* event, const c10::Stream& stream) const {
-  // TODO(cbasile): Support cross-stream waits on events recorded during graph
-  // capture, while still invalidating capture on external events like CUDA.
+  EventSnapshot* const snapshot = reinterpret_cast<EventSnapshot*>(event);
+  if (snapshot->is_graph_captured()) {
+    BlockOnCapturedEvent(*snapshot, stream);
+    return;
+  }
+  // An eager EventSnapshot marks work outside any graph capture. Like on CUDA,
+  // a stream being captured cannot depend on such external work.
   if (IsStreamCapturing(stream)) {
     TT_THROW_IF_ERROR(InvalidateActiveGraphCapture(
-        TT_ERROR(error::kPythonNotImplementedError)
-        << "cross-stream waits in captured graphs are not supported yet"));
+        TT_ERROR(error::kFailedPrecondition)
+        << "cannot make a stream wait on an event while capturing a graph on "
+           "the stream"));
   }
-  EventSnapshot* snapshot = reinterpret_cast<EventSnapshot*>(event);
-  c10::DeviceIndex device_index = stream.device_index();
-  c10::StreamId stream_id = stream.id();
-  InsertStreamWait(device_index, stream_id, *snapshot);
+  InsertStreamWait(stream.device_index(), stream.id(), *snapshot);
 }
 
 bool TpuDeviceGuardImpl::QueryEvent(void* event) const {
@@ -479,6 +541,14 @@ double TpuDeviceGuardImpl::ElapsedTime(
     void* event1, void* event2, const c10::DeviceIndex device_index) const {
   EventSnapshot* start = reinterpret_cast<EventSnapshot*>(event1);
   EventSnapshot* end = reinterpret_cast<EventSnapshot*>(event2);
+  // c10::impl::InlineEvent::elapsedTime queries both events before delegating
+  // here, so Python Event.elapsed_time() hits QueryEvent first. Keep this
+  // guard for direct DeviceGuardImpl callers (covered in tpu_graph_test).
+  TT_CHECK_THROW(  // ERROR_COV_INFEASIBLE=see comment above
+      !start->is_graph_captured() && !end->is_graph_captured(),
+      error::kFailedPrecondition)
+      << "cannot compute elapsed time for an event recorded during graph "
+         "capture";
   TT_ASSIGN_OR_THROW(bool start_ready, start->Query());
   TT_ASSIGN_OR_THROW(bool end_ready, end->Query());
   TT_CHECK_THROW(  // ERROR_COV_INFEASIBLE=InlineEvent::elapsedTime checks

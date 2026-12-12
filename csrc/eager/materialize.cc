@@ -910,6 +910,26 @@ absl::StatusOr<std::vector<DeviceBufferRef>> EnqueueExecutable(
       device_index, stream_id, eager_mode, task_name, donation_policy);
 }
 
+namespace {
+
+absl::StatusOr<EventSnapshot> RecordAndEnqueueStream(
+    const c10::DeviceIndex device_index, const c10::StreamId stream_id,
+    std::vector<SharedDeviceBufferList> must_materialize,
+    const MaterializationReason reason, const GraphSplitMode mode) {
+  TT_ASSIGN_OR_RETURN(
+      EventSnapshot snapshot,
+      EventSnapshot::Record(device_index, stream_id,
+                            std::move(must_materialize), reason, mode));
+  if (absl::StatusOr<bool> done = snapshot.Query(); done.ok() && *done) {
+    // Don't need to wake up the materialization thread for no-op events.
+    return snapshot;
+  }
+  GetMaterializationWorker().EnqueueStream(device_index, stream_id);
+  return snapshot;
+}
+
+}  // namespace
+
 absl::StatusOr<EventSnapshot> MaterializeStream(
     c10::DeviceIndex device_index, c10::StreamId stream_id,
     MaterializationReason reason, GraphSplitMode mode,
@@ -928,16 +948,19 @@ absl::StatusOr<EventSnapshot> MaterializeStream(
   TT_ASSIGN_OR_RETURN(
       std::vector<SharedDeviceBufferList> must_materialize_vec,
       GetUniqueDeferredNodes(must_materialize, device_index, stream_id));
-  TT_ASSIGN_OR_RETURN(
-      EventSnapshot snapshot,
-      EventSnapshot::Record(device_index, stream_id,
-                            std::move(must_materialize_vec), reason, mode));
-  if (absl::StatusOr<bool> done = snapshot.Query(); done.ok() && *done) {
-    // Don't need to wake up the materialization thread for no-op events.
-    return snapshot;
+  return RecordAndEnqueueStream(device_index, stream_id,
+                                std::move(must_materialize_vec), reason, mode);
+}
+
+absl::Status FlushStreamBeforeGraphCapture(const c10::DeviceIndex device_index,
+                                           const c10::StreamId stream_id) {
+  absl::StatusOr<EventSnapshot> snapshot = RecordAndEnqueueStream(
+      device_index, stream_id, /*must_materialize=*/{},
+      MaterializationReason::kExplicitSync, GraphSplitMode::kSplitGraph);
+  if (!snapshot.ok()) {
+    return std::move(snapshot).status();
   }
-  GetMaterializationWorker().EnqueueStream(device_index, stream_id);
-  return snapshot;
+  return snapshot->Synchronize();
 }
 
 absl::StatusOr<std::vector<EventSnapshot>> MaterializeDevice(
