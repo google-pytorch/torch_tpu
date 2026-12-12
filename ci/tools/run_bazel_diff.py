@@ -155,6 +155,7 @@ OPS_TEST_PATHS: Final[Sequence[str]] = (
     r"tests/op_testing\.py",
     r"tests/ops_test\.py",
     r"tests/ops_test_data\.py",
+    r"tests/unbounded_dynamic_test_launcher\.py",
     # go/keep-sorted end
 )
 _OPS_TEST_PATHS_REGEX: Final[re.Pattern[str]] = re.compile(
