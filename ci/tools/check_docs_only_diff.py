@@ -16,7 +16,8 @@
 """Decides whether a CI run can skip its builds and tests.
 
 Workflows call this through the `.github/actions/docs-only-check` composite
-action rather than directly.
+action rather than directly, and ci/tools/check_docs_only_gating.py checks that
+every expensive pull-request job is gated on its result.
 
 Non-PR events (push to main, schedule, workflow_dispatch) and PRs with a
 force-build label always build. A PR whose changed files are all documentation
