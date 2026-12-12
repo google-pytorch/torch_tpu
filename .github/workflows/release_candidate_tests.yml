@@ -282,6 +282,7 @@ jobs:
             --python-version "${PYTHON_VERSION}" \
             --python-platform x86_64-manylinux_2_31 \
             --resolution highest \
+            --upgrade \
             --generate-hashes \
             --output-file "requirements/requirements_${PYTHON_VERSION//./_}.txt"
       - name: Run CPU Bazel test suite
