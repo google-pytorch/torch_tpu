@@ -181,6 +181,53 @@ TEST(MaybePromotedScalar, IsZeroAndIsOneAndIsTwo) {
   }
 }
 
+TEST(MaybePromotedScalar, HandlesUInt64ScalarsWithoutOverflow) {
+  auto dummy_promoter =
+      [](const at::Scalar&,
+         std::optional<at::ScalarType>) -> absl::StatusOr<at::Tensor> {
+    return TT_ERROR(error::kPythonNotImplementedError)
+           << "Not implemented in test";
+  };
+
+  {
+    PromotedScalar ps(dummy_promoter, at::Scalar(uint64_t{1} << 63));
+    MaybePromotedScalar mps(std::move(ps), ScalarValue::kZero,
+                            ScalarValue::kOne);
+    EXPECT_FALSE(mps.ValueMatchesExclude());
+    EXPECT_FALSE(mps.IsZero());
+    EXPECT_FALSE(mps.IsOne());
+    EXPECT_FALSE(mps.IsMinusOne());
+    EXPECT_FALSE(mps.IsTwo());
+  }
+
+  {
+    PromotedScalar ps(dummy_promoter,
+                      at::Scalar(std::numeric_limits<uint64_t>::max()));
+    MaybePromotedScalar mps(std::move(ps), ScalarValue::kZero,
+                            ScalarValue::kOne);
+    EXPECT_FALSE(mps.ValueMatchesExclude());
+    EXPECT_FALSE(mps.IsZero());
+    EXPECT_FALSE(mps.IsOne());
+    EXPECT_FALSE(mps.IsMinusOne());
+    EXPECT_FALSE(mps.IsTwo());
+  }
+
+  {
+    PromotedScalar ps(dummy_promoter, at::Scalar(uint64_t{1}));
+    MaybePromotedScalar mps(std::move(ps), ScalarValue::kOne);
+    EXPECT_TRUE(mps.ValueMatchesExclude());
+    EXPECT_TRUE(mps.IsOne());
+    EXPECT_FALSE(mps.IsMinusOne());
+  }
+
+  {
+    PromotedScalar ps(dummy_promoter, at::Scalar(uint64_t{0}));
+    MaybePromotedScalar mps(std::move(ps), ScalarValue::kZero);
+    EXPECT_TRUE(mps.ValueMatchesExclude());
+    EXPECT_TRUE(mps.IsZero());
+  }
+}
+
 TEST(OpParamCacheKeys, SetParamScalarType) {
   TT_ASSERT_OK_AND_ASSIGN(auto params, *OpParamCacheKeysBuilder().SetParam(
                                            "foo", at::ScalarType::Float));

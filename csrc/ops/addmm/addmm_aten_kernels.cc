@@ -16,11 +16,15 @@
 
 #include "csrc/ops/addmm/addmm_aten_kernels.h"
 
+#include <cmath>
+#include <cstddef>
 #include <optional>
 #include <utility>
+#include <vector>
 
 #include "ATen/core/ATen_fwd.h"
 #include "ATen/core/TensorBody.h"
+#include "absl/log/absl_check.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/str_join.h"
@@ -31,7 +35,6 @@
 #include "csrc/common/dimension_types.h"
 #include "csrc/common/dtype.h"
 #include "csrc/common/error_utils.h"
-#include "csrc/common/fixed_size_span.h"
 #include "csrc/common/to_string.h"
 #include "csrc/eager/device_buffer.h"
 #include "csrc/eager/op_dispatcher.h"
@@ -56,10 +59,43 @@ namespace {
 
 namespace stablehlo = mlir::stablehlo;
 
+// Minimum `std::frexp` exponent allowed when pre-folding a power-of-two `alpha`
+// into bfloat16 `mat1` under DEFAULT precision (bfloat16 min normal is 2^-126;
+// stopping at 2^-63 leaves >= 63 bits of headroom against flushing normal
+// inputs to zero before `dot`).
+constexpr int kMinExactBfloat16AlphaFoldExp = -62;
+
+[[nodiscard]] bool IsExactBfloat16AlphaFold(const at::Scalar& alpha) {
+  if (!alpha.isFloatingPoint()) {
+    return false;
+  }
+  const double value = alpha.toDouble();
+  if (!(value > 0.0 && value < 1.0)) {
+    return false;
+  }
+  int exponent = 0;
+  const double mantissa = std::frexp(value, &exponent);
+  return mantissa == 0.5 && exponent >= kMinExactBfloat16AlphaFoldExp;
+}
+
+enum class BetaMode {
+  kZero,
+  kOne,
+  kScale,
+};
+
+enum class AlphaMode {
+  kOne,
+  kFoldIntoMat1,
+  kScaleDot,
+};
+
 absl::StatusOr<mlir::MlirOp> BuildAddmmShlo(
     mlir::MlirOp self_op, mlir::MlirOp mat1_op, mlir::MlirOp mat2_op,
-    std::optional<mlir::MlirOp> beta_op, mlir::MlirOp alpha_op,
-    mlir::ElementType out_dtype, mlir::stablehlo::Precision precision) {
+    const BetaMode beta_mode, const std::optional<mlir::MlirOp> beta_op,
+    const AlphaMode alpha_mode, const std::optional<mlir::MlirOp> alpha_op,
+    const mlir::ElementType out_dtype,
+    const mlir::stablehlo::Precision precision) {
   const mlir::RankedTensorType mat1_type = GetTensorTypeOrDie(mat1_op);
   const mlir::RankedTensorType mat2_type = GetTensorTypeOrDie(mat2_op);
 
@@ -69,6 +105,19 @@ absl::StatusOr<mlir::MlirOp> BuildAddmmShlo(
   if (is_any_i64) {
     mat1_op = stablehlo::ConvertElementType(mat1_op, mlir::ElementType::F64);
     mat2_op = stablehlo::ConvertElementType(mat2_op, mlir::ElementType::F64);
+  }
+
+  // Fold an exact power-of-two bfloat16 `alpha` into `mat1` before `Dot` (under
+  // DEFAULT precision) so the float32 dot output has no trailing elementwise
+  // multiply blocking XLA:TPU from fusing the `Add` into the producing matmul's
+  // epilogue (e.g. LoRA `base + alpha * (x A) B`).
+  if (alpha_mode == AlphaMode::kFoldIntoMat1) {
+    ABSL_CHECK(alpha_op.has_value())  // CRASH_OK=DispatchAddmm invariant
+        << "alpha_op must be present when folding alpha into mat1. "
+           "This is a TorchTPU bug.";
+    TT_ASSIGN_OR_RETURN(mlir::MlirOp alpha_tensor,
+                        BroadcastIfNeeded(*alpha_op, mat1_op));
+    mat1_op = stablehlo::Mul(mat1_op, alpha_tensor);
   }
 
   const auto precision_config = mlir::stablehlo::PrecisionConfigAttr::get(
@@ -85,29 +134,42 @@ absl::StatusOr<mlir::MlirOp> BuildAddmmShlo(
     dot_result = stablehlo::ConvertElementType(dot_result, compute_dtype);
   }
 
-  alpha_op = stablehlo::ConvertElementType(alpha_op, compute_dtype);
-  TT_ASSIGN_OR_RETURN(mlir::MlirOp alpha_tensor,
-                      BroadcastIfNeeded(alpha_op, dot_result));
-  mlir::MlirOp scaled_dot_result = stablehlo::Mul(dot_result, alpha_tensor);
-
-  if (!beta_op.has_value()) {
-    return stablehlo::ConvertElementType(scaled_dot_result, out_dtype);
+  mlir::MlirOp scaled_dot_result = dot_result;
+  if (alpha_mode == AlphaMode::kScaleDot) {
+    ABSL_CHECK(alpha_op.has_value())  // CRASH_OK=DispatchAddmm invariant
+        << "alpha_op must be present when scaling dot result. "
+           "This is a TorchTPU bug.";
+    TT_ASSIGN_OR_RETURN(mlir::MlirOp alpha_converted,
+                        CastIfNeeded(*alpha_op, compute_dtype));
+    TT_ASSIGN_OR_RETURN(mlir::MlirOp alpha_tensor,
+                        BroadcastIfNeeded(alpha_converted, dot_result));
+    scaled_dot_result = stablehlo::Mul(dot_result, alpha_tensor);
   }
 
-  self_op = stablehlo::ConvertElementType(self_op, compute_dtype);
-  mlir::MlirOp beta_op_converted =
-      stablehlo::ConvertElementType(*beta_op, compute_dtype);
-  TT_ASSIGN_OR_RETURN(mlir::MlirOp beta_tensor,
-                      BroadcastIfNeeded(beta_op_converted, self_op));
-  mlir::MlirOp scaled_input_result = stablehlo::Mul(self_op, beta_tensor);
+  if (beta_mode == BetaMode::kZero) {
+    return CastIfNeeded(scaled_dot_result, out_dtype);
+  }
+
+  TT_ASSIGN_OR_RETURN(mlir::MlirOp scaled_input_result,
+                      CastIfNeeded(self_op, compute_dtype));
+  if (beta_mode == BetaMode::kScale) {
+    ABSL_CHECK(beta_op.has_value())  // CRASH_OK=DispatchAddmm invariant
+        << "beta_op must be present when scaling self. "
+           "This is a TorchTPU bug.";
+    TT_ASSIGN_OR_RETURN(mlir::MlirOp beta_converted,
+                        CastIfNeeded(*beta_op, compute_dtype));
+    TT_ASSIGN_OR_RETURN(mlir::MlirOp beta_tensor,
+                        BroadcastIfNeeded(beta_converted, scaled_input_result));
+    scaled_input_result = stablehlo::Mul(scaled_input_result, beta_tensor);
+  }
 
   TT_ASSIGN_OR_RETURN(
-      (auto [bcast_scaled_input_result, bcast_scaled_dot_result]),
-      ApplyBroadcastIfNeeded(scaled_input_result, scaled_dot_result));
+      (auto [bcast_scaled_dot_result, bcast_scaled_input_result]),
+      ApplyBroadcastIfNeeded(scaled_dot_result, scaled_input_result));
 
   mlir::MlirOp add_result =
-      stablehlo::Add(bcast_scaled_input_result, bcast_scaled_dot_result);
-  return stablehlo::ConvertElementType(add_result, out_dtype);
+      stablehlo::Add(bcast_scaled_dot_result, bcast_scaled_input_result);
+  return CastIfNeeded(add_result, out_dtype);
 }
 
 absl::Status ValidateInputBroadcast(const at::Tensor& self,
@@ -133,7 +195,7 @@ absl::Status ValidateInputBroadcast(const at::Tensor& self,
 // variants, returning the corresponding MLIR element type for the output.
 absl::StatusOr<mlir::ElementType> ValidateAddmmInputsAndGetOutputDtype(
     const at::Tensor& self, const at::Tensor& mat1, const at::Tensor& mat2,
-    const MaybePromotedScalar& beta, const PromotedScalar& alpha,
+    const MaybePromotedScalar& beta, const MaybePromotedScalar& alpha,
     std::optional<at::ScalarType> out_dtype) {
   const at::ScalarType out_scalar_type = out_dtype.value_or(self.scalar_type());
   TT_RET_CHECK(self.scalar_type() != at::kBool &&
@@ -201,21 +263,66 @@ absl::StatusOr<mlir::ElementType> ValidateAddmmInputsAndGetOutputDtype(
   return output_dtype_mlir;
 }
 
-template <typename ReturnType, typename Dispatch4, typename Dispatch5>
+template <typename ReturnType, typename DispatchFn>
 ReturnType DispatchAddmm(const at::Tensor& self, const at::Tensor& mat1,
                          const at::Tensor& mat2, MaybePromotedScalar beta,
-                         PromotedScalar alpha,
+                         MaybePromotedScalar alpha,
                          std::optional<at::ScalarType> out_dtype,
                          OpParamCacheKeys& param_keys,
-                         std::optional<bool> use_gelu, Dispatch4&& dispatch4,
-                         Dispatch5&& dispatch5) {
+                         std::optional<bool> use_gelu,
+                         DispatchFn&& dispatch_fn) {
   TT_ASSIGN_OR_RETURN(mlir::ElementType output_dtype_mlir,
                       ValidateAddmmInputsAndGetOutputDtype(
                           self, mat1, mat2, beta, alpha, out_dtype));
   const at::ScalarType out_scalar_type = out_dtype.value_or(self.scalar_type());
-  const at::ScalarType compute_scalar_type = ToAccumulateType(out_scalar_type);
+  const at::ScalarType compute_scalar_type =
+      InferComputationDtype(out_scalar_type);
   Dimensions output_dims_vec = {mat1.size(0), mat2.size(1)};
-  const auto current_precision = GetAndAddPrecisionTo(param_keys);
+  const mlir::stablehlo::Precision current_precision =
+      GetAndAddPrecisionTo(param_keys);
+
+  const bool beta_is_zero = beta.IsZero();
+  const bool has_beta_tensor = !beta.ValueMatchesExclude();
+  const BetaMode beta_mode =
+      beta_is_zero ? BetaMode::kZero
+                   : (has_beta_tensor ? BetaMode::kScale : BetaMode::kOne);
+  const bool has_alpha_tensor = !alpha.ValueMatchesExclude();
+  // Restrict the bfloat16 pre-fold to DEFAULT precision so HIGH/HIGHEST
+  // preserve post-dot float32 scaling for extreme-exponent inputs.
+  const bool is_default_precision =
+      current_precision ==
+      stablehlo::Precision::DEFAULT;  // EXPLICIT_PRECISION_OK=fast-path only
+  const bool fold_alpha_into_mat1 = is_default_precision && has_alpha_tensor &&
+                                    out_scalar_type == at::kBFloat16 &&
+                                    mat1.scalar_type() == at::kBFloat16 &&
+                                    mat2.scalar_type() == at::kBFloat16 &&
+                                    IsExactBfloat16AlphaFold(alpha.scalar());
+  const AlphaMode alpha_mode =
+      !has_alpha_tensor ? AlphaMode::kOne
+                        : (fold_alpha_into_mat1 ? AlphaMode::kFoldIntoMat1
+                                                : AlphaMode::kScaleDot);
+  TT_RETURN_IF_ERROR(
+      param_keys.SetParam("fold_alpha_into_mat1", fold_alpha_into_mat1));
+
+  // Keep `self` in `inputs` even when `beta == 0` to preserve buffer donation
+  // semantics for in-place/out variants.
+  std::vector<at::Tensor> inputs;
+  inputs.reserve(3 + (has_beta_tensor ? 1 : 0) + (has_alpha_tensor ? 1 : 0));
+  inputs.push_back(self);
+  inputs.push_back(mat1);
+  inputs.push_back(mat2);
+  if (has_beta_tensor) {
+    TT_ASSIGN_OR_RETURN(at::Tensor beta_tensor,
+                        beta.GetTensor(compute_scalar_type));
+    inputs.push_back(std::move(beta_tensor));
+  }
+  if (has_alpha_tensor) {
+    const at::ScalarType alpha_scalar_type =
+        fold_alpha_into_mat1 ? at::kBFloat16 : compute_scalar_type;
+    TT_ASSIGN_OR_RETURN(at::Tensor alpha_tensor,
+                        alpha.GetTensor(alpha_scalar_type));
+    inputs.push_back(std::move(alpha_tensor));
+  }
 
   auto apply_activation =
       [use_gelu,
@@ -229,42 +336,31 @@ ReturnType DispatchAddmm(const at::Tensor& self, const at::Tensor& mat1,
     return BuildReluShlo(res);
   };
 
-  if (beta.ValueMatchesExclude()) {
-    TT_ASSIGN_OR_RETURN(const at::Tensor alpha_tensor,
-                        alpha.GetTensor(compute_scalar_type));
-    auto op_builder = [output_dtype_mlir, current_precision, apply_activation](
-                          FixedSizeSpan<mlir::MlirOp, 4> inputs_op)
-        -> absl::StatusOr<mlir::MlirOp> {
-      auto& [self_op, mat1_op, mat2_op, alpha_op] = inputs_op;
-      TT_ASSIGN_OR_RETURN(
-          mlir::MlirOp res,
-          BuildAddmmShlo(self_op, mat1_op, mat2_op, std::nullopt, alpha_op,
-                         output_dtype_mlir, current_precision));
-      return apply_activation(res);
-    };
-    return dispatch4(
-        std::move(op_builder), alpha_tensor,
-        DispatchOpOptions<1>{.out_dtype = output_dtype_mlir,
-                             .out_dims = output_dims_vec,
-                             .op_param_cache_keys = std::move(param_keys)});
-  }
-
-  TT_ASSIGN_OR_RETURN(const at::Tensor beta_tensor,
-                      beta.GetTensor(compute_scalar_type));
-  TT_ASSIGN_OR_RETURN(const at::Tensor alpha_tensor,
-                      alpha.GetTensor(compute_scalar_type));
-  auto op_builder = [output_dtype_mlir, current_precision,
-                     apply_activation](FixedSizeSpan<mlir::MlirOp, 5> inputs_op)
-      -> absl::StatusOr<mlir::MlirOp> {
-    auto& [self_op, mat1_op, mat2_op, beta_op, alpha_op] = inputs_op;
-    TT_ASSIGN_OR_RETURN(
-        mlir::MlirOp res,
-        BuildAddmmShlo(self_op, mat1_op, mat2_op, beta_op, alpha_op,
-                       output_dtype_mlir, current_precision));
+  auto op_builder = [beta_mode, has_beta_tensor, alpha_mode, has_alpha_tensor,
+                     output_dtype_mlir, current_precision, apply_activation](
+                        absl::Span<mlir::MlirOp> inputs_op,
+                        mlir::MlirBuilder&) -> absl::StatusOr<mlir::MlirOp> {
+    size_t idx = 0;
+    mlir::MlirOp self_op = inputs_op[idx++];
+    mlir::MlirOp mat1_op = inputs_op[idx++];
+    mlir::MlirOp mat2_op = inputs_op[idx++];
+    std::optional<mlir::MlirOp> beta_op;
+    if (has_beta_tensor) {
+      beta_op = inputs_op[idx++];
+    }
+    std::optional<mlir::MlirOp> alpha_op;
+    if (has_alpha_tensor) {
+      alpha_op = inputs_op[idx++];
+    }
+    TT_ASSIGN_OR_RETURN(mlir::MlirOp res,
+                        BuildAddmmShlo(self_op, mat1_op, mat2_op, beta_mode,
+                                       beta_op, alpha_mode, alpha_op,
+                                       output_dtype_mlir, current_precision));
     return apply_activation(res);
   };
-  return dispatch5(
-      std::move(op_builder), beta_tensor, alpha_tensor,
+
+  return dispatch_fn(
+      std::move(op_builder), std::move(inputs),
       DispatchOpOptions<1>{.out_dtype = output_dtype_mlir,
                            .out_dims = output_dims_vec,
                            .op_param_cache_keys = std::move(param_keys)});
@@ -272,69 +368,44 @@ ReturnType DispatchAddmm(const at::Tensor& self, const at::Tensor& mat1,
 
 absl::StatusOr<DeviceBufferRef> AddMm(
     const at::Tensor& self, const at::Tensor& mat1, const at::Tensor& mat2,
-    MaybePromotedScalar beta, PromotedScalar alpha,
+    MaybePromotedScalar beta, MaybePromotedScalar alpha,
     at::ScalarType out_scalar_type, OpParamCacheKeys& param_keys) {
   return DispatchAddmm<absl::StatusOr<DeviceBufferRef>>(
       self, mat1, mat2, std::move(beta), std::move(alpha), out_scalar_type,
       param_keys, /*use_gelu=*/std::nullopt,
-      [&]  // REF_CAPTURE_OK=called synchronously
-      (auto op_builder, const at::Tensor& alpha_tensor, auto options) {
-        return DispatchOp<4>(std::move(op_builder),
-                             {self, mat1, mat2, alpha_tensor},
-                             std::move(options));
-      },
-      [&]  // REF_CAPTURE_OK=called synchronously
-      (auto op_builder, const at::Tensor& beta_tensor,
-       const at::Tensor& alpha_tensor, auto options) {
-        return DispatchOp<5>(std::move(op_builder),
-                             {self, mat1, mat2, beta_tensor, alpha_tensor},
-                             std::move(options));
+      [](auto op_builder, auto inputs, auto options) {
+        return DispatchOp<kDynamicSize>(std::move(op_builder), inputs,
+                                        std::move(options));
       });
 }
 
 absl::Status AddMmOut(const at::Tensor& self, const at::Tensor& mat1,
                       const at::Tensor& mat2, MaybePromotedScalar beta,
-                      PromotedScalar alpha,
+                      MaybePromotedScalar alpha,
                       std::optional<at::ScalarType> out_dtype,
                       OpParamCacheKeys& param_keys, at::Tensor& out) {
   return DispatchAddmm<absl::Status>(
       self, mat1, mat2, std::move(beta), std::move(alpha), out_dtype,
       param_keys, /*use_gelu=*/std::nullopt,
       [&]  // REF_CAPTURE_OK=called synchronously
-      (auto op_builder, const at::Tensor& alpha_tensor, auto options) {
-        return DispatchOpOut<4>(std::move(op_builder),
-                                {self, mat1, mat2, alpha_tensor}, out,
-                                std::move(options));
-      },
-      [&]  // REF_CAPTURE_OK=called synchronously
-      (auto op_builder, const at::Tensor& beta_tensor,
-       const at::Tensor& alpha_tensor, auto options) {
-        return DispatchOpOut<5>(std::move(op_builder),
-                                {self, mat1, mat2, beta_tensor, alpha_tensor},
-                                out, std::move(options));
+      (auto op_builder, auto inputs, auto options) {
+        return DispatchOpOut<kDynamicSize>(std::move(op_builder), inputs, out,
+                                           std::move(options));
       });
 }
 
 absl::Status AddMmActivationOut(const at::Tensor& self, const at::Tensor& mat1,
                                 const at::Tensor& mat2,
-                                MaybePromotedScalar beta, PromotedScalar alpha,
-                                bool use_gelu, OpParamCacheKeys& param_keys,
-                                at::Tensor& out) {
+                                MaybePromotedScalar beta,
+                                MaybePromotedScalar alpha, bool use_gelu,
+                                OpParamCacheKeys& param_keys, at::Tensor& out) {
   return DispatchAddmm<absl::Status>(
       self, mat1, mat2, std::move(beta), std::move(alpha),
       /*out_dtype=*/std::nullopt, param_keys, use_gelu,
       [&]  // REF_CAPTURE_OK=called synchronously
-      (auto op_builder, const at::Tensor& alpha_tensor, auto options) {
-        return DispatchOpOut<4>(std::move(op_builder),
-                                {self, mat1, mat2, alpha_tensor}, out,
-                                std::move(options));
-      },
-      [&]  // REF_CAPTURE_OK=called synchronously
-      (auto op_builder, const at::Tensor& beta_tensor,
-       const at::Tensor& alpha_tensor, auto options) {
-        return DispatchOpOut<5>(std::move(op_builder),
-                                {self, mat1, mat2, beta_tensor, alpha_tensor},
-                                out, std::move(options));
+      (auto op_builder, auto inputs, auto options) {
+        return DispatchOpOut<kDynamicSize>(std::move(op_builder), inputs, out,
+                                           std::move(options));
       });
 }
 
@@ -344,8 +415,9 @@ at::Tensor& AtenAddmmOut(const at::Tensor& self, const at::Tensor& mat1,
                          const at::Tensor& mat2, const at::Scalar& beta,
                          const at::Scalar& alpha, at::Tensor& out) {
   MaybePromotedScalar promoted_beta =
-      PromoteScalar(beta).AvoidPromoting(ScalarValue::kZero);
-  PromotedScalar promoted_alpha = PromoteScalar(alpha);
+      PromoteScalar(beta).AvoidPromoting(ScalarValue::kZero, ScalarValue::kOne);
+  MaybePromotedScalar promoted_alpha =
+      PromoteScalar(alpha).AvoidPromoting(ScalarValue::kOne);
   TT_KERNEL(
       OpName::kAddmmOut, param_keys,
       (self, mat1, mat2, promoted_beta, promoted_alpha, out), {
@@ -369,8 +441,9 @@ at::Tensor& AtenAddmmActivationOut(const at::Tensor& self,
                                    const at::Scalar& alpha, bool use_gelu,
                                    at::Tensor& out) {
   MaybePromotedScalar promoted_beta =
-      PromoteScalar(beta).AvoidPromoting(ScalarValue::kZero);
-  PromotedScalar promoted_alpha = PromoteScalar(alpha);
+      PromoteScalar(beta).AvoidPromoting(ScalarValue::kZero, ScalarValue::kOne);
+  MaybePromotedScalar promoted_alpha =
+      PromoteScalar(alpha).AvoidPromoting(ScalarValue::kOne);
   TT_KERNEL(
       OpName::kAddmmActivationOut, param_keys,
       (self, mat1, mat2, promoted_beta, promoted_alpha, use_gelu, out), {
@@ -390,8 +463,9 @@ at::Tensor AtenAddmmDtype(const at::Tensor& self, const at::Tensor& mat1,
                           const at::Tensor& mat2, at::ScalarType out_dtype,
                           const at::Scalar& beta, const at::Scalar& alpha) {
   MaybePromotedScalar promoted_beta =
-      PromoteScalar(beta).AvoidPromoting(ScalarValue::kZero);
-  PromotedScalar promoted_alpha = PromoteScalar(alpha);
+      PromoteScalar(beta).AvoidPromoting(ScalarValue::kZero, ScalarValue::kOne);
+  MaybePromotedScalar promoted_alpha =
+      PromoteScalar(alpha).AvoidPromoting(ScalarValue::kOne);
   TT_KERNEL(OpName::kAddmmDtype, param_keys,
             (self, mat1, mat2, out_dtype, promoted_beta, promoted_alpha), {
               TT_ASSIGN_OR_THROW(
@@ -407,8 +481,9 @@ at::Tensor& AtenAddmmDtypeOut(const at::Tensor& self, const at::Tensor& mat1,
                               const at::Scalar& beta, const at::Scalar& alpha,
                               at::Tensor& out) {
   MaybePromotedScalar promoted_beta =
-      PromoteScalar(beta).AvoidPromoting(ScalarValue::kZero);
-  PromotedScalar promoted_alpha = PromoteScalar(alpha);
+      PromoteScalar(beta).AvoidPromoting(ScalarValue::kZero, ScalarValue::kOne);
+  MaybePromotedScalar promoted_alpha =
+      PromoteScalar(alpha).AvoidPromoting(ScalarValue::kOne);
   TT_KERNEL(
       OpName::kAddmmDtypeOut, param_keys,
       (self, mat1, mat2, out_dtype, promoted_beta, promoted_alpha, out), {
