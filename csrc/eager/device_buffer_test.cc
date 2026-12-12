@@ -17,6 +17,7 @@
 #include "csrc/eager/device_buffer.h"
 
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <vector>
 
@@ -49,12 +50,12 @@ TEST(DeviceBufferRefTest, WeakTest) {
   const int64_t index = keepalive->index();
 
   // Make a weak reference to it.
-  DeviceBufferRef::Weak weak = keepalive->weak();
+  const DeviceBufferRef::Weak weak = keepalive->weak();
 
   {
     // Check that we can recover the original DeviceBufferRef while it exists.
     EXPECT_FALSE(weak.expired());
-    std::optional<DeviceBufferRef> recovered = weak.lock();
+    const std::optional<DeviceBufferRef> recovered = weak.lock();
     ASSERT_TRUE(recovered.has_value());
     EXPECT_EQ(recovered->device_buffer_list().get(), list_addr);
     EXPECT_EQ(recovered->index(), index);
@@ -65,7 +66,7 @@ TEST(DeviceBufferRefTest, WeakTest) {
 
   // Check that the weak reference is now empty.
   EXPECT_TRUE(weak.expired());
-  std::optional<DeviceBufferRef> recovered = weak.lock();
+  const std::optional<DeviceBufferRef> recovered = weak.lock();
   EXPECT_FALSE(recovered.has_value());
 }
 
@@ -142,6 +143,46 @@ TEST(DeviceBufferRefTest,
   EXPECT_FALSE(MayHaveDynamicShapeInDeferredGraph(mid_left_refs[0]));
   EXPECT_TRUE(MayHaveDynamicShapeInDeferredGraph(mid_right_refs[0]));
   EXPECT_TRUE(MayHaveDynamicShapeInDeferredGraph(root_refs[0]));
+}
+
+TEST(DeferredOpTest, IsSideEffectingOpTracksDistributedAndExplicitSideEffects) {
+  ScopedPythonContextCapturer capturer(OpName::kEmpty);
+  const Shape shape(Dimensions{4}, mlir::ElementType::F32);
+
+  TT_ASSERT_OK_AND_ASSIGN(
+      std::vector<DeviceBufferRef> multi_device_pure_refs,
+      DeviceBufferList::CreateDeferred(
+          OpName::kCustomKernel, DummyMlirBuilder, {},
+          OpParamCacheKeys::Empty(), {shape}, OpSplitMode::kNone,
+          /*donated_indices=*/{},
+          DeviceAssignment(/*local=*/{0, 1}, /*global=*/{0, 1, 2, 3},
+                           /*contains_pallas_kernel=*/true),
+          OpSideEffects::kNone));
+  EXPECT_EQ(multi_device_pure_refs[0].deferred_op()->side_effects(),
+            OpSideEffects::kNone);
+  EXPECT_FALSE(IsSideEffectingOp(*multi_device_pure_refs[0].deferred_op()));
+
+  TT_ASSERT_OK_AND_ASSIGN(
+      std::vector<DeviceBufferRef> explicit_effect_refs,
+      DeviceBufferList::CreateDeferred(
+          OpName::kCustomKernel, DummyMlirBuilder, {},
+          OpParamCacheKeys::Empty(), {shape}, OpSplitMode::kNone,
+          /*donated_indices=*/{}, DeviceAssignment{}, OpSideEffects::kLocal));
+  EXPECT_EQ(explicit_effect_refs[0].deferred_op()->side_effects(),
+            OpSideEffects::kLocal);
+  EXPECT_TRUE(IsSideEffectingOp(*explicit_effect_refs[0].deferred_op()));
+
+  for (const OpName op_name :
+       {OpName::kDistributedAllReduce, OpName::kRaggedAllToAll,
+        OpName::kRaggedAllToAllOut}) {
+    TT_ASSERT_OK_AND_ASSIGN(
+        std::vector<DeviceBufferRef> distributed_refs,
+        DeviceBufferList::CreateDeferred(op_name, DummyMlirBuilder, {},
+                                         OpParamCacheKeys::Empty(), {shape}));
+    EXPECT_EQ(distributed_refs[0].deferred_op()->side_effects(),
+              OpSideEffects::kCollective);
+    EXPECT_TRUE(IsSideEffectingOp(*distributed_refs[0].deferred_op()));
+  }
 }
 
 }  // namespace

@@ -1769,6 +1769,41 @@ class CollectiveErrorsTest(
     p2p_work.wait()
     stream_a.synchronize()
 
+  @absltest.skipIf(
+      utils.get_torch_version() < (2, 12),
+      "torch.accelerator.Graph requires PyTorch >= 2.12.",
+  )
+  def test_cross_stream_unordered_collectives_during_graph_capture(self):
+    device_index = torch.accelerator.current_device_index()
+    device = torch.device("tpu", device_index)
+    a = torch.ones((4,), dtype=torch.float32, device=device)
+    b = torch.ones((4,), dtype=torch.float32, device=device)
+    torch.accelerator.synchronize()
+
+    capture_stream = torch.Stream(device=device)
+    fork_stream = torch.Stream(device=device)
+    fork_ev = torch.Event()
+    join_ev = torch.Event()
+
+    g = torch.accelerator.Graph()
+    with capture_stream:
+      g.capture_begin()
+      try:
+        fork_ev.record(capture_stream)
+        fork_stream.wait_event(fork_ev)
+        dist.all_reduce(a, op=dist.ReduceOp.SUM)
+        with fork_stream:
+          dist.all_reduce(b, op=dist.ReduceOp.SUM)
+          join_ev.record(fork_stream)
+        capture_stream.wait_event(join_ev)
+        with et.assert_raises_message(
+            RuntimeError,
+            tpu=f"""cross-stream collective operations during graph capture between stream {capture_stream.stream_id} and stream {fork_stream.stream_id} on device {device_index} must be causally ordered via Event.record() and Stream.wait_event()""",
+        ):
+          g.capture_end()
+      finally:
+        g.reset()
+
   def test_p2p_send_timeout(self):
     # Create a fresh process group so its P2pSendQueue lazily clones the store
     # with `_P2P_SEND_TIMEOUT` regardless of test execution order, without

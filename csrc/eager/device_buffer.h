@@ -296,6 +296,28 @@ class DeviceBufferRef {
   // execution, or has finished a host-to-device transfer.
   [[nodiscard]] xla::Future<void> GetReadyFuture() const;
 
+  // Returns the epoch number incremented on every `RecordInPlaceWrite()`.
+  [[nodiscard]] uint64_t in_place_write_epoch() const;
+
+  // Records an in-place device write (e.g., from a resident execution graph
+  // replay) that overwrites this materialized buffer's contents, superseding
+  // `PjRtBuffer::GetReadyFuture()` (which `PjRtCApiBuffer` memoizes on first
+  // call) for subsequent `Synchronize()`, `GetReadyFuture()`, and raw-DMA
+  // readiness checks.
+  //
+  // Preconditions (not checked in opt builds):
+  // - This is a single-output, successfully materialized, non-donated buffer,
+  //   and the caller keeps the buffer alive and prevents it from being
+  //   donated or deleted while in-place writes are recorded (e.g. via
+  //   `PinnedDeviceBufferRef`).
+  // - `ready_future` must complete (with error propagation) only once this
+  //   exact in-place write and all preceding uses have finished on device (not
+  //   merely when host submission finishes, ideally backed by the replacement
+  //   definition event). Callers must serialize definition-event replacement,
+  //   `RecordInPlaceWrite()`, and `internal::MarkStreamActive()` in submission
+  //   order for a given buffer.
+  void RecordInPlaceWrite(xla::Future<void> ready_future) const;
+
   // The DeviceBufferList that holds the referenced buffer.
   [[nodiscard]] const SharedDeviceBufferList& device_buffer_list() const {
     return device_buffer_list_;
@@ -448,7 +470,8 @@ class DeferredOp {
              std::vector<Shape> output_shapes,
              OpSplitMode split_mode = OpSplitMode::kNone,
              Indices donated_indices = {},
-             DeviceAssignment device_assignment = {})
+             DeviceAssignment device_assignment = {},
+             OpSideEffects side_effects = OpSideEffects::kNone)
       : op_name_(op_name),
         op_builder_(std::move(op_builder)),
         inputs_(std::move(inputs)),
@@ -457,7 +480,11 @@ class DeferredOp {
         output_shapes_(std::move(output_shapes)),
         op_param_cache_keys_(std::move(op_param_cache_keys)),
         op_context_(ScopedPythonContextCapturer::GetContext()),
-        split_mode_(split_mode) {}
+        split_mode_(split_mode),
+        side_effects_(MergeOpSideEffects(IsDistributedOp(op_name_)
+                                             ? OpSideEffects::kCollective
+                                             : OpSideEffects::kNone,
+                                         side_effects)) {}
 
   // DeferredOps are copyable and movable. Per "rule of five"
   // (https://en.cppreference.com/w/cpp/language/rule_of_three.html), we should
@@ -516,6 +543,11 @@ class DeferredOp {
     return device_assignment_.contains_pallas_kernel;
   }
 
+  // Side-effect and collective classification of executing this op (direct
+  // distributed ops, wrapped subgraphs/scans/loops/custom kernels containing
+  // collectives or local effects, or multi-device SparseCore ops).
+  [[nodiscard]] OpSideEffects side_effects() const { return side_effects_; }
+
  private:
   // The name of the deferred op.
   OpName op_name_;
@@ -554,9 +586,22 @@ class DeferredOp {
   // subgraphs for compilation.
   const OpSplitMode split_mode_ = OpSplitMode::kNone;
 
+  // Side-effect and collective classification of this op.
+  const OpSideEffects side_effects_ = OpSideEffects::kNone;
+
   friend std::ostream& operator<<(std::ostream& os,
                                   const DeferredOp& deferred_op);
 };
+
+// Returns true if executing `op` can observe or produce effects beyond its
+// returned `DeviceBufferList` or must stay globally ordered across ranks and
+// streams (distributed collectives, custom calls with communication/side
+// effects, effectful subgraphs/Pallas kernels, or multi-device SparseCore ops).
+// These ops are retained across both eager DCE and captured liveness pruning
+// even when their returned tensor references are dropped.
+[[nodiscard]] inline bool IsSideEffectingOp(const DeferredOp& op) {
+  return HasSideEffects(op.side_effects());
+}
 
 // A DeviceBufferList contains the data backing one or more tensors.
 //
@@ -617,7 +662,8 @@ class DeviceBufferList {
       std::vector<DeviceBufferRef> inputs, OpParamCacheKeys op_param_cache_keys,
       std::vector<Shape> output_shapes,
       OpSplitMode split_mode = OpSplitMode::kNone, Indices donated_indices = {},
-      DeviceAssignment device_assignment = {});
+      DeviceAssignment device_assignment = {},
+      OpSideEffects side_effects = OpSideEffects::kNone);
 
   // Creates a DeviceBufferList that represents a compiled-mode placeholder.
   // This is a buffer that is not backed by any data, but is used to represent
@@ -776,14 +822,43 @@ class DeviceBufferList {
   }
 
   // Returns true if Synchronize() has already completed successfully on this
-  // DeviceBufferList.
+  // DeviceBufferList for the latest recorded in-place write epoch.
   [[nodiscard]] bool is_synchronized() const {
-    return is_synchronized_.load(std::memory_order_acquire);
+    // Load `synced_epoch_` before `in_place_write_epoch_` so a concurrent
+    // `RecordInPlaceWrite()` + completing earlier `Synchronize()` cannot make
+    // a lagging `in_place_write_epoch_` read match a newly-written epoch.
+    const uint64_t synced_epoch = synced_epoch_.load(std::memory_order_acquire);
+    return synced_epoch ==
+           in_place_write_epoch_.load(std::memory_order_acquire) + 1;
   }
 
   // Awaits for the device buffer to be ready to read. If the buffer is the
   // output of computation, then also waits for the computation to be done.
   absl::Status Synchronize() const;
+
+  // See `DeviceBufferRef::in_place_write_epoch()`.
+  [[nodiscard]] uint64_t in_place_write_epoch() const {
+    return in_place_write_epoch_.load(std::memory_order_acquire);
+  }
+
+  // Records an in-place device write onto this materialized `DeviceBufferList`
+  // and resets `is_synchronized()`.
+  //
+  // Preconditions (not checked in opt builds):
+  // - Single-output, successfully materialized, non-donated list; the caller
+  //   keeps the buffer from being donated or deleted while in-place writes are
+  //   recorded (e.g. via `PinnedDeviceBufferRef`).
+  // - `ready_future` must cover completion and errors of the exact in-place
+  //   write and all preceding uses, and callers must serialize definition-event
+  //   replacement, `RecordInPlaceWrite()`, and `internal::MarkStreamActive()`
+  //   in submission order.
+  void RecordInPlaceWrite(xla::Future<void> ready_future);
+
+  // Returns the execution readiness future for `buffer` (element of this
+  // materialized `DeviceBufferList`), preferring any future recorded by
+  // `RecordInPlaceWrite()` over `buffer->GetReadyFuture()`.
+  [[nodiscard]] xla::Future<void> GetBufferReadyFuture(
+      xla::PjRtBuffer* absl_nonnull buffer) const;
 
   // Awaits the PjRtBuffer to be materialized, and then returns either the
   // error encountered during materialization, or a pointer to the
@@ -863,6 +938,9 @@ class DeviceBufferList {
   [[nodiscard]] c10::StreamId stream_id() const { return stream_id_; }
 
  private:
+  // Returns the latest ready future recorded by `RecordInPlaceWrite()`, or
+  // `std::nullopt` if no in-place write has occurred.
+  [[nodiscard]] std::optional<xla::Future<void>> GetInPlaceReadyFuture() const;
   // Private constructor for a DeviceBufferList wrapping a single materialized
   // PjRtBuffer.
   // DeviceBufferListss should only ever be accessed via DeviceBufferRef, which
@@ -1068,12 +1146,18 @@ class DeviceBufferList {
   // `live_data_ptrs_` is exact for slot 0.
   std::unique_ptr<std::atomic_int64_t[]> live_data_ptrs_per_buffer_;
 
-  // Tracks whether all buffers in this DeviceBufferList have already been
-  // awaited to completion via Synchronize(). Once set to true (with release
-  // semantics), subsequent synchronization checks can short-circuit (with
-  // acquire semantics) without releasing the Python GIL or re-awaiting PJRT
-  // ready futures.
-  mutable std::atomic<bool> is_synchronized_{false};
+  // Tracks `Synchronize()` epochs against `in_place_write_epoch_`.
+  // `in_place_write_epoch_` starts at 0 and increments under
+  // `in_place_ready_future_mu_` on every `RecordInPlaceWrite()`.
+  // `Synchronize()` reads `sync_epoch = in_place_write_epoch_` before
+  // awaiting readiness and advances `synced_epoch_` to `sync_epoch + 1`; thus
+  // `synced_epoch_ == in_place_write_epoch_ + 1` holds only once the latest
+  // epoch has been synchronized.
+  std::atomic<uint64_t> in_place_write_epoch_{0};
+  mutable std::atomic<uint64_t> synced_epoch_{0};
+  mutable absl::Mutex in_place_ready_future_mu_;
+  xla::Future<void> in_place_ready_future_
+      ABSL_GUARDED_BY(in_place_ready_future_mu_);
 
   // A DeviceBufferList::Data is the data backing a DeviceBufferList. It is a
   // thread-safe class that allows for deferred ops (or placeholders) to later

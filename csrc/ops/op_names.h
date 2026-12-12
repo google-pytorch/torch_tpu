@@ -17,6 +17,8 @@
 #ifndef TORCH_TPU_CSRC_OPS_OP_NAMES_H_
 #define TORCH_TPU_CSRC_OPS_OP_NAMES_H_
 
+#include <algorithm>
+#include <cstdint>
 #include <ostream>
 #include <string_view>
 
@@ -2801,6 +2803,45 @@ inline std::ostream& operator<<(std::ostream& os, const OpName op_name) {
 // "add.out(...)" in their code. This should be used for error reporting.
 [[nodiscard]] std::string_view ToBaseName(OpName op_name);
 
+// Side-effect and collective classification of an operation or MLIR module:
+//   - kNone: pure computation with no observable effects beyond returned
+//   buffers.
+//   - kLocal: local side effects (e.g., I/O, unparsed/effectful custom calls)
+//     that must be retained against dead-code elimination without cross-rank
+//     collective ordering.
+//   - kCollective: collective or cross-rank communication (also implies local
+//     side effects) that must stay globally ordered across ranks and streams.
+enum class OpSideEffects : uint8_t {
+  kNone = 0,
+  kLocal = 1,
+  kCollective = 2,
+};
+
+[[nodiscard]] constexpr OpSideEffects MergeOpSideEffects(
+    const OpSideEffects a, const OpSideEffects b) {
+  return std::max(a, b);
+}
+
+[[nodiscard]] constexpr bool HasSideEffects(const OpSideEffects side_effects) {
+  return side_effects != OpSideEffects::kNone;
+}
+
+[[nodiscard]] constexpr bool HasCollectives(const OpSideEffects side_effects) {
+  return side_effects == OpSideEffects::kCollective;
+}
+
+inline std::ostream& operator<<(std::ostream& os,
+                                const OpSideEffects side_effects) {
+  switch (side_effects) {
+    case OpSideEffects::kNone:
+      return os << "kNone";
+    case OpSideEffects::kLocal:
+      return os << "kLocal";
+    case OpSideEffects::kCollective:
+      return os << "kCollective";
+  }
+}
+
 // Returns true if the op is a distributed op.
 [[nodiscard]] inline bool IsDistributedOp(OpName op_name) {
   switch (op_name) {
@@ -2820,15 +2861,12 @@ inline std::ostream& operator<<(std::ostream& os, const OpName op_name) {
     case OpName::kDistributedReduceScatterTensor:
     case OpName::kDistributedReduceScatterTensorCoalesced:
     case OpName::kDistributedScatter:
+    case OpName::kRaggedAllToAll:
+    case OpName::kRaggedAllToAllOut:
       return true;
     default:
       return false;
   }
-}
-
-// Returns true if the op is a side-effecting op.
-[[nodiscard]] inline bool IsSideEffectingOp(OpName op_name) {
-  return IsDistributedOp(op_name);
 }
 
 // Returns true if the op is a constant op, i.e. one that creates a tensor

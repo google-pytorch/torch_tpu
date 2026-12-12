@@ -27,6 +27,7 @@
 #include <utility>
 #include <vector>
 
+#include "absl/algorithm/container.h"
 #include "absl/base/no_destructor.h"
 #include "absl/base/nullability.h"
 #include "absl/base/thread_annotations.h"
@@ -35,6 +36,7 @@
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/escaping.h"
+#include "absl/strings/match.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_split.h"
 #include "absl/synchronization/mutex.h"
@@ -51,6 +53,7 @@
 #include "csrc/common/tpu_subslice_utils.h"
 #include "csrc/mlir/pipeline.h"
 #include "csrc/ops/op_builder_utils.h"
+#include "csrc/ops/op_names.h"
 #include "csrc/pjrt/pjrt_state.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/IR/BuiltinOps.h"
@@ -59,7 +62,10 @@
 #include "mlir/IR/OwningOpRef.h"
 #include "mlir/Parser/Parser.h"
 #include "xla/client/executable_build_options.h"
+#include "xla/hlo/ir/hlo_computation.h"
+#include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_module.h"
+#include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/translate/register.h"
 #include "xla/layout.h"
 #include "xla/layout_util.h"
@@ -70,6 +76,7 @@
 #include "xla/pjrt/pjrt_executable.h"
 #include "xla/pjrt/pjrt_layout.h"
 #include "xla/pjrt/utils.h"
+#include "xla/service/collective_ops_utils.h"
 #include "xla/service/computation_layout.h"
 #include "xla/service/device_assignment.h"
 #include "xla/shape.h"
@@ -131,6 +138,7 @@ struct CompiledDeviceShapes {
   std::vector<xla::Shape> parameters;
   std::optional<std::vector<xla::Shape>> outputs;
   std::vector<int> donated_parameters;
+  bool has_collectives = false;
 };
 
 // Extracts the on-device parameter and output shapes of `executable` from its
@@ -141,10 +149,21 @@ struct CompiledDeviceShapes {
 // shapes from dimension bounds and loses bounded-dynamic dimension flags.
 CompiledDeviceShapes GetCompiledDeviceShapes(
     const xla::PjRtLoadedExecutable& executable) {
+  CompiledDeviceShapes result;
   const absl::StatusOr<std::vector<std::shared_ptr<xla::HloModule>>> modules =
       executable.GetHloModules();
-  if (!modules.ok() || modules->size() != 1) {
-    return {};
+  if (!modules.ok() || modules->empty()) {
+    // Fail closed when HLO modules are unavailable or empty so collective
+    // ordering across streams cannot be bypassed silently.
+    result.has_collectives = true;
+    return result;
+  }
+  result.has_collectives = absl::c_any_of(
+      *modules, [](const std::shared_ptr<xla::HloModule>& module) {
+        return module == nullptr || HloModuleHasCollectives(*module);
+      });
+  if (modules->size() != 1) {
+    return result;
   }
   const xla::ComputationLayout& entry =
       (*modules)[0]->entry_computation_layout();
@@ -161,7 +180,6 @@ CompiledDeviceShapes GetCompiledDeviceShapes(
   std::vector<const xla::Shape*> flat_output_shapes;
   xla::ShapeUtil::FlattenTupleShape(entry.result_shape(), flat_output_shapes);
 
-  CompiledDeviceShapes result;
   // Like PJRT (see xla::GetParameterShapes), a single tuple parameter holds
   // tupled arguments.
   const bool tuple_inputs =
@@ -227,6 +245,9 @@ struct ContextedModule::CachedArtifacts {
   absl::Mutex mu;
   std::optional<FingerprintType> cache_key_fingerprint ABSL_GUARDED_BY(mu);
   std::shared_ptr<const std::string> serialized_bytecode ABSL_GUARDED_BY(mu);
+  std::optional<OpSideEffects> side_effects ABSL_GUARDED_BY(mu);
+  OpSideEffects explicit_side_effects ABSL_GUARDED_BY(mu) =
+      OpSideEffects::kNone;
 };
 
 ContextedModule::ContextedModule(std::unique_ptr<mlir::MLIRContext> context,
@@ -286,12 +307,75 @@ ContextedModule::GetSerializedBytecode() const {
   return cached_artifacts_->serialized_bytecode;
 }
 
+OpSideEffects ContextedModule::side_effects() const {
+  if (cached_artifacts_ == nullptr || module_.get() == nullptr) {
+    return OpSideEffects::kNone;
+  }
+  absl::MutexLock lock(cached_artifacts_->mu);
+  if (!cached_artifacts_->side_effects.has_value()) {
+    cached_artifacts_->side_effects =
+        MergeOpSideEffects(AnalyzeMlirModuleSideEffects(*module_),
+                           cached_artifacts_->explicit_side_effects);
+  }
+  return *cached_artifacts_->side_effects;
+}
+
+void ContextedModule::MarkSideEffects(const OpSideEffects side_effects) {
+  if (cached_artifacts_ == nullptr) {
+    return;
+  }
+  absl::MutexLock lock(cached_artifacts_->mu);
+  cached_artifacts_->explicit_side_effects = MergeOpSideEffects(
+      cached_artifacts_->explicit_side_effects, side_effects);
+  if (cached_artifacts_->side_effects.has_value()) {
+    cached_artifacts_->side_effects =
+        MergeOpSideEffects(*cached_artifacts_->side_effects, side_effects);
+  }
+}
+
 absl::StatusOr<ContextedModule> ContextedModule::Make(
     const MlirComputationBuilder& computation_builder) {
   auto context = MakeMlirContext();
   TT_ASSIGN_OR_RETURN(auto module, computation_builder(*context));
   TT_RETURN_IF_ERROR(RunTorchTpuOptimizationPasses(*module, context.get()));
   return ContextedModule(std::move(context), std::move(module));
+}
+
+namespace {
+
+bool IsCollectiveHloInstruction(const xla::HloInstruction& inst,
+                                const bool multi_partition) {
+  if (xla::IsCollective(&inst)) {
+    return true;
+  }
+  if (inst.opcode() != xla::HloOpcode::kCustomCall) {
+    return false;
+  }
+  if (inst.custom_call_target() == "ragged_all_to_all") {
+    return true;
+  }
+  if (inst.custom_call_target() == "tpu_custom_call" &&
+      inst.has_backend_config() &&
+      IsCommunicatingTpuCustomCallConfig(inst.raw_backend_config_string())) {
+    return true;
+  }
+  return multi_partition &&
+         absl::StartsWith(inst.custom_call_target(), "SparseDenseMatmul");
+}
+
+}  // namespace
+
+bool HloModuleHasCollectives(const xla::HloModule& hlo_module) {
+  const bool multi_partition = hlo_module.config().num_partitions() > 1 ||
+                               hlo_module.config().replica_count() > 1;
+  for (const xla::HloComputation* computation : hlo_module.computations()) {
+    for (const xla::HloInstruction* inst : computation->instructions()) {
+      if (IsCollectiveHloInstruction(*inst, multi_partition)) {
+        return true;
+      }
+    }
+  }
+  return false;
 }
 
 absl::StatusOr<SharedLoadedExecutableWithMetadata>
@@ -333,9 +417,9 @@ LoadedExecutableWithMetadata::MakeShared(
           std::move(device_shapes.donated_parameters),
           std::make_shared<const std::vector<xla::Shape>>(
               std::move(output_shapes)),
-          output_shapes_kind, std::move(unique_identifier),
-          std::move(argument_indices), std::move(dynamic_execution_metadata),
-          std::move(subslice_origin)));
+          output_shapes_kind, device_shapes.has_collectives,
+          std::move(unique_identifier), std::move(argument_indices),
+          std::move(dynamic_execution_metadata), std::move(subslice_origin)));
 }
 
 absl::StatusOr<SharedLoadedExecutableWithMetadata> Compile(

@@ -39,6 +39,7 @@
 #include "csrc/common/shape.h"
 #include "csrc/eager/device_assignment.h"
 #include "csrc/ops/op_builder_utils.h"
+#include "csrc/ops/op_names.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/MLIRContext.h"
 #include "mlir/IR/OwningOpRef.h"
@@ -154,8 +155,8 @@ class LoadedExecutableWithMetadata {
         new LoadedExecutableWithMetadata(
             existing->executable_, existing->parameter_device_shapes_,
             existing->donated_parameters_, existing->output_shapes_,
-            existing->output_shapes_kind_, existing->unique_identifier_,
-            std::move(argument_indices),
+            existing->output_shapes_kind_, existing->has_collectives_,
+            existing->unique_identifier_, std::move(argument_indices),
             existing->unbounded_dynamic_execution_metadata_,
             existing->subslice_origin_));
   }
@@ -167,8 +168,8 @@ class LoadedExecutableWithMetadata {
         new LoadedExecutableWithMetadata(
             existing->executable_, existing->parameter_device_shapes_,
             existing->donated_parameters_, existing->output_shapes_,
-            existing->output_shapes_kind_, existing->unique_identifier_,
-            existing->argument_indices_,
+            existing->output_shapes_kind_, existing->has_collectives_,
+            existing->unique_identifier_, existing->argument_indices_,
             std::move(unbounded_dynamic_execution_metadata),
             existing->subslice_origin_));
   }
@@ -224,6 +225,10 @@ class LoadedExecutableWithMetadata {
     return subslice_origin_;
   }
 
+  // Whether this executable contains HLO collectives or cross-rank
+  // communications that require a consistent execution order across ranks.
+  [[nodiscard]] bool has_collectives() const { return has_collectives_; }
+
   // The unique identifier of the executable.
   [[nodiscard]] const absl::StatusOr<std::string>& unique_identifier() const {
     return unique_identifier_;
@@ -245,7 +250,7 @@ class LoadedExecutableWithMetadata {
       std::vector<xla::Shape> parameter_device_shapes,
       std::vector<int> donated_parameters,
       absl_nonnull std::shared_ptr<const std::vector<xla::Shape>> output_shapes,
-      const OutputShapesKind output_shapes_kind,
+      const OutputShapesKind output_shapes_kind, const bool has_collectives,
       absl::StatusOr<std::string> unique_identifier,
       Indices argument_indices = {},
       std::optional<UnboundedDynamicExecutionMetadata>
@@ -261,6 +266,7 @@ class LoadedExecutableWithMetadata {
                         nullptr
                 ? OutputShapesKind::kLogicalOnly
                 : output_shapes_kind),
+        has_collectives_(has_collectives),
         argument_indices_(std::move(argument_indices)),
         unbounded_dynamic_execution_metadata_(
             std::move(unbounded_dynamic_execution_metadata)),
@@ -276,6 +282,7 @@ class LoadedExecutableWithMetadata {
   // can still free `executable_`.
   absl_nonnull std::shared_ptr<const std::vector<xla::Shape>> output_shapes_;
   OutputShapesKind output_shapes_kind_;
+  bool has_collectives_ = false;
   Indices argument_indices_;
   std::optional<UnboundedDynamicExecutionMetadata>
       unbounded_dynamic_execution_metadata_;
@@ -373,6 +380,16 @@ class ContextedModule {
     device_assignment_ = std::move(device_assignment);
   }
 
+  // Side-effect and collective classification of this module (e.g.,
+  // collectives, I/O ops, or multi-device SparseCore ops). Lazily inspected
+  // from the MLIR module on first query and merged monotonically with
+  // `MarkSideEffects()`. Safe for concurrent calls to `side_effects()`,
+  // `GetCacheKeyFingerprint()`, and `GetSerializedBytecode()` while the
+  // underlying MLIR module is not mutated.
+  [[nodiscard]] OpSideEffects side_effects() const;
+
+  void MarkSideEffects(OpSideEffects side_effects);
+
  private:
   struct CachedArtifacts;
 
@@ -448,6 +465,11 @@ absl::Status PushCompilerOptionOverrides(CompilerOptionOverrides overrides);
 // custom compiler option stack. Thread-safe. Requires that the stack is
 // non-empty.
 void PopCompilerOptionOverrides();
+
+// Returns true if `hlo_module` contains HLO collectives, `ragged_all_to_all`,
+// communicating or unparseable `tpu_custom_call` configs, or multi-partition
+// `SparseDenseMatmul*` custom calls.
+[[nodiscard]] bool HloModuleHasCollectives(const xla::HloModule& hlo_module);
 
 // Returns the compile options key for the given compile options.
 [[nodiscard]] CompileOptionsKey MakeCompileOptionsKey(

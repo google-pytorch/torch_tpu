@@ -2456,7 +2456,15 @@ TT_PYBIND11_MODULE(tpu_torch_compile, m) {
           "executable. Raises if compilation failed.");
 
   PyBindClass<ContextedModule,  // NOLINT(bugprone-unused-raii)
-              std::shared_ptr<ContextedModule>>(m, "ContextedModule");
+              std::shared_ptr<ContextedModule>>(m, "ContextedModule")
+      .def_property_readonly("has_side_effects",
+                             [](const ContextedModule& self) {
+                               return HasSideEffects(self.side_effects());
+                             })
+      .def_property_readonly("has_collectives",
+                             [](const ContextedModule& self) {
+                               return HasCollectives(self.side_effects());
+                             });
 
   PyBindClass<  // NOLINT(bugprone-unused-raii)
       LoadedExecutableWithMetadata,

@@ -18,6 +18,7 @@
 #define TORCH_TPU_CSRC_EAGER_CURRENT_STREAM_H_
 
 #include <cstdint>
+#include <utility>
 
 // Utility functions for retrieving and updating the current device and stream
 // for the calling thread. Factored out to avoid circular build dependencies.
@@ -55,6 +56,13 @@ StreamId ExchangeCurrentStreamId(DeviceIndex device_index,
 struct DeviceStreamId {
   DeviceIndex device_index;
   StreamId stream_id;
+
+  bool operator==(const DeviceStreamId& other) const = default;
+
+  template <typename H>
+  friend H AbslHashValue(H h, const DeviceStreamId& id) {
+    return H::combine(std::move(h), id.device_index, id.stream_id);
+  }
 };
 
 // Returns the current device and stream IDs for the calling thread.

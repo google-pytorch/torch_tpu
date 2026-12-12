@@ -167,8 +167,8 @@ bool TrySyncSingleTensorFast(PyObject* ptr, bool wait) {
   if (wait) {
     // If the underlying DeviceBufferList is already synchronized, return
     // immediately while holding the GIL to avoid py::gil_scoped_release and
-    // future-await overhead. Note that `is_synchronized() == true` implies
-    // `is_materialized() == true` because `is_synchronized_` is only set after
+    // future-await overhead. Note that `is_materialized() == true` whenever
+    // `is_synchronized()` is true, because `synced_epoch_` only advances after
     // `Synchronize()` (which awaits materialization) succeeds.
     if (node->is_synchronized()) {
       return true;
