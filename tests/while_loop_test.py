@@ -14,13 +14,17 @@
 
 """Single-chip TPU tests for `torch._higher_order_ops.while_loop`."""
 
+import itertools
+import re
 from unittest import mock
 
+from absl import logging
 from absl.testing import absltest
 from absl.testing import parameterized
 import torch
 from torch._higher_order_ops import while_loop
 import torch.export
+from torch.fx.experimental import proxy_tensor
 from torch_tpu._internal import execution_mode
 from torch_tpu._internal import testing as tt_testing
 from torch_tpu._internal.compile import debug as tpu_debug
@@ -668,12 +672,13 @@ class WhileLoopTest(seed_test_utils.RepeatableTest):
     all_draws = [pre1_cpu, post_in1_cpu, after_loop1] + [
         hist1_cpu[i] / 2.0 for i in range(steps)
     ]
-    for i in range(len(all_draws)):
-      for j in range(i + 1, len(all_draws)):
-        self.assertFalse(
-            torch.equal(all_draws[i], all_draws[j]),
-            f"Draws {i} and {j} produced identical RNG outputs",
-        )
+    for (i, draw_i), (j, draw_j) in itertools.combinations(
+        enumerate(all_draws), 2
+    ):
+      self.assertFalse(
+          torch.equal(draw_i, draw_j),
+          f"Draws {i} and {j} produced identical RNG outputs",
+      )
     # Post-loop draw inside the trace must reflect the loop's RNG advancement.
     self.assertFalse(torch.equal(post_in1_cpu, baseline_after_pre))
 
@@ -893,44 +898,138 @@ class WhileLoopTest(seed_test_utils.RepeatableTest):
               tpu_torch_compile.get_device_state_tensor(restored).data_ptr(),
               outer_state_ptr,
           )
-        # 3. On multi-device hosts, export generators installed on other TPU
-        # devices must be cleared during subgraph tracing so RNG ops targeting
-        # another device cannot mutate the outer trace's generator state.
-        if _device_ops_backend.get_addressable_device_count() >= 2:
-          other_gen = (
-              _device_ops_backend.make_export_mode_placeholder_generator(1)
-          )
-          other_state_ptr = tpu_torch_compile.get_device_state_tensor(
-              other_gen
-          ).data_ptr()
-          tpu_torch_compile.set_export_mode_default_device_generator(
-              other_gen, 1
-          )
+        # 3. On multi-device hosts, export generators installed on all TPU
+        # devices must be cleared during subgraph tracing and restored on both
+        # normal completion and exception exit.
+        outer_gen1 = _device_ops_backend.make_export_mode_placeholder_generator(
+            0
+        )
+        other_state_ptr = tpu_torch_compile.get_device_state_tensor(
+            outer_gen1
+        ).data_ptr()
+        orig_get_default = _device_ops_backend.get_default_generator
+        orig_clear = (
+            tpu_torch_compile.clear_export_mode_default_device_generators
+        )
+        orig_set = tpu_torch_compile.set_export_mode_default_device_generator
+        installed_export_gens: dict[int, torch.Generator] = {}
 
-          def other_device_rng_body(s, a):
-            _ = torch.rand((2,), device="tpu:1")
-            return s + 1, a + 1.0
-
-          def other_device_rng_cond(s, a):
-            del a
-            _ = torch.rand((2,), device="tpu:1")
-            return s < 2
-
-          for cond_fn, body_fn in (
-              (lambda s, a: s < 2, other_device_rng_body),
-              (other_device_rng_cond, lambda s, a: (s + 1, a + 1.0)),
+        def fake_get_default(dev_idx: int) -> torch.Generator:
+          if (
+              execution_mode.eager_mode
+              == execution_mode.EagerMode._INTERNAL_COMPILE_FX_GRAPH
+              and dev_idx == 1
           ):
-            with self.assertRaisesRegex(  # ASSERT_RAISES_OK=verifying cross-device export generator isolation
+            if 1 not in installed_export_gens:
+              raise RuntimeError(
+                  "expected export mode default generator to be set for device"
+                  " 1"
+              )
+            return installed_export_gens[1]
+          return orig_get_default(dev_idx)
+
+        def fake_clear() -> None:
+          installed_export_gens.clear()
+          orig_clear()
+
+        def fake_set(gen: torch.Generator | None, dev_idx: int) -> None:
+          if gen is None:
+            installed_export_gens.pop(dev_idx, None)
+          else:
+            installed_export_gens[dev_idx] = gen
+          if dev_idx == 0:
+            orig_set(gen, 0)
+
+        with (
+            mock.patch.object(
+                _device_ops_backend,
+                "get_addressable_device_count",
+                return_value=2,
+            ),
+            mock.patch.object(
+                _device_ops_backend,
+                "get_default_generator",
+                side_effect=fake_get_default,
+            ),
+            mock.patch.object(
+                tpu_torch_compile,
+                "clear_export_mode_default_device_generators",
+                side_effect=fake_clear,
+            ),
+            mock.patch.object(
+                tpu_torch_compile,
+                "set_export_mode_default_device_generator",
+                side_effect=fake_set,
+            ),
+        ):
+          fake_set(outer_gen, 0)
+          fake_set(outer_gen1, 1)
+
+          seen_callbacks: list[str] = []
+
+          def body_checking_cleared(s, a):
+            seen_callbacks.append("body")
+            self.assertNotIn(1, installed_export_gens)
+            with self.assertRaisesRegex(  # ASSERT_RAISES_OK=verifying device 1 generator cleared during body tracing
                 RuntimeError,
                 "expected export mode default generator to be set for device 1",
+            ):
+              _ = _device_ops_backend.get_default_generator(1)
+            return s + 1, a + 1.0
+
+          def cond_checking_cleared(s, a):
+            del a
+            seen_callbacks.append("cond")
+            self.assertNotIn(1, installed_export_gens)
+            with self.assertRaisesRegex(  # ASSERT_RAISES_OK=verifying device 1 generator cleared during cond tracing
+                RuntimeError,
+                "expected export mode default generator to be set for device 1",
+            ):
+              _ = _device_ops_backend.get_default_generator(1)
+            return s < 2
+
+          torch.ops.higher_order.while_loop(
+              cond_checking_cleared, body_checking_cleared, (ph_step, ph_x), ()
+          )
+          self.assertEqual(seen_callbacks, ["body", "cond"])
+          self.assertIs(installed_export_gens.get(0), outer_gen)
+          self.assertIs(installed_export_gens.get(1), outer_gen1)
+          self.assertEqual(
+              tpu_torch_compile.get_device_state_tensor(
+                  _device_ops_backend.get_default_generator(1)
+              ).data_ptr(),
+              other_state_ptr,
+          )
+
+          def body_raising_after_check(s, a):
+            self.assertNotIn(1, installed_export_gens)
+            return failing_body(s, a)
+
+          def cond_raising_after_check(s, a):
+            self.assertNotIn(1, installed_export_gens)
+            return failing_cond(s, a)
+
+          for cond_fn, body_fn, expected_err in (
+              (lambda s, a: s < 2, body_raising_after_check, "body"),
+              (cond_raising_after_check, lambda s, a: (s + 1, a + 1.0), "cond"),
+          ):
+            with self.assertRaisesRegex(  # ASSERT_RAISES_OK=verifying multi-device restore after exception
+                ValueError, f"simulated {expected_err} failure"
             ):
               torch.ops.higher_order.while_loop(
                   cond_fn, body_fn, (ph_step, ph_x), ()
               )
-            restored_other = _device_ops_backend.get_default_generator(1)
+            self.assertIs(installed_export_gens.get(0), outer_gen)
+            self.assertIs(installed_export_gens.get(1), outer_gen1)
             self.assertEqual(
                 tpu_torch_compile.get_device_state_tensor(
-                    restored_other
+                    _device_ops_backend.get_default_generator(0)
+                ).data_ptr(),
+                outer_state_ptr,
+            )
+            self.assertEqual(
+                tpu_torch_compile.get_device_state_tensor(
+                    _device_ops_backend.get_default_generator(1)
                 ).data_ptr(),
                 other_state_ptr,
             )
@@ -1103,10 +1202,13 @@ class WhileLoopTest(seed_test_utils.RepeatableTest):
     orig_make_placeholder = (
         _device_ops_backend.make_export_mode_placeholder_generator
     )
+    orig_set_export_gen = (
+        tpu_torch_compile.set_export_mode_default_device_generator
+    )
     with (
         mock.patch.object(
             _device_ops_backend,
-            "_get_addressable_device_count",
+            "get_addressable_device_count",
             return_value=2,
         ),
         mock.patch.object(
@@ -1114,6 +1216,13 @@ class WhileLoopTest(seed_test_utils.RepeatableTest):
             "make_export_mode_placeholder_generator",
             side_effect=lambda dev: orig_make_placeholder(
                 0 if dev == 1 else dev
+            ),
+        ),
+        mock.patch.object(
+            tpu_torch_compile,
+            "set_export_mode_default_device_generator",
+            side_effect=lambda gen, dev: (
+                orig_set_export_gen(gen, 0) if dev == 0 else None
             ),
         ),
     ):
@@ -1294,6 +1403,116 @@ class WhileLoopTest(seed_test_utils.RepeatableTest):
                 out_fp4.view(torch.uint8).cpu(), raw_cpu.view(torch.uint8)
             )
         )
+
+  def test_compiled_split_graph_rng_parity(self):
+    step0 = torch.tensor(0, dtype=torch.int32, device=self.device)
+    acc0 = torch.zeros((4,), dtype=torch.float32, device=self.device)
+    x0 = torch.ones((4,), dtype=torch.float32, device=self.device)
+
+    const_step0 = torch.tensor(0, dtype=torch.int32, device=self.device)
+    const_acc0 = torch.zeros((4,), dtype=torch.float32, device=self.device)
+    torch.accelerator.synchronize()
+
+    def rand_then_loop(x, s0, a0):
+      mid = (x + 1.0).cpu().to(x.device)
+      r1 = torch.rand_like(mid)
+      _, loop_out = while_loop(
+          lambda s, a: s < 2,
+          lambda s, a: (s + 1, a + torch.rand((4,), device=a.device)),
+          (s0, a0),
+      )
+      return r1, loop_out
+
+    def loop_then_rand(x, s0):
+      mid = (x + 1.0).cpu().to(x.device)
+      _, loop_out = while_loop(
+          lambda s, a: s < 2,
+          lambda s, a: (s + 1, a + torch.rand((4,), device=a.device)),
+          (s0, mid),
+      )
+      r2 = torch.rand((4,), device=x.device)
+      return loop_out, r2
+
+    def const_loop_to_cpu(x):
+      r0 = torch.rand_like(x)
+      _, loop_out = while_loop(
+          lambda s, a: s < 2,
+          lambda s, a: (s + 1, a + torch.rand((4,), device=a.device)),
+          (const_step0, const_acc0),
+      )
+      return r0, loop_out.cpu()
+
+    # Confirm Dynamo lifts closed-over `const_step0`/`const_acc0` as `get_attr`.
+    traced_const = proxy_tensor.make_fx(const_loop_to_cpu)(x0)
+    const_loop_nodes = [
+        n
+        for n in traced_const.graph.nodes
+        if n.target is torch.ops.higher_order.while_loop
+    ]
+    self.assertLen(const_loop_nodes, 1)
+    self.assertTrue(
+        all(n.op == "get_attr" for n in const_loop_nodes[0].all_input_nodes)
+    )
+
+    def rand_then_nested_loop(x, s0, a0):
+      mid = (x + 1.0).cpu().to(x.device)
+      r1 = torch.rand_like(mid)
+
+      def outer_body(s, a):
+        zero = torch.zeros_like(s)
+        _, inner_a = while_loop(
+            lambda is_, ia: is_ < 2,
+            lambda is_, ia: (is_ + 1, ia + torch.rand((4,), device=ia.device)),
+            (zero, a),
+        )
+        return s + 1, inner_a
+
+      _, loop_out = while_loop(
+          lambda s, a: s < 2,
+          outer_body,
+          (s0, a0),
+      )
+      return r1, loop_out
+
+    cases = (
+        ("rand_then_loop", rand_then_loop, (x0, step0, acc0)),
+        ("loop_then_rand", loop_then_rand, (x0, step0)),
+        ("const_loop_to_cpu", const_loop_to_cpu, (x0,)),
+        ("rand_then_nested_loop", rand_then_nested_loop, (x0, step0, acc0)),
+    )
+    for name, fn, args in cases:
+      with self.subTest(case=name):
+        compiled_fn = torch.compile(
+            fn, backend="tpu", fullgraph=True, dynamic=False
+        )
+        for idx, seed in enumerate((11, 23)):
+          torch.tpu.manual_seed(seed)
+          eager_outs = [t.cpu() for t in fn(*args)]
+          after_eager = torch.rand((4,), device=self.device).cpu()
+
+          torch.tpu.manual_seed(seed)
+          if idx == 0:
+            with self.assertLogs(
+                logging.get_absl_logger(), level="INFO"
+            ) as logs:
+              compiled_outs = [t.cpu() for t in compiled_fn(*args)]
+            partitions = [
+                int(n)
+                for n in re.findall(
+                    r"Split graph into (\d+) partitions", "\n".join(logs.output)
+                )
+            ]
+            self.assertNotEmpty(partitions)
+            self.assertGreater(max(partitions), 1)
+          else:
+            compiled_outs = [t.cpu() for t in compiled_fn(*args)]
+          after_compiled = torch.rand((4,), device=self.device).cpu()
+
+          for compiled_t, eager_t in zip(
+              compiled_outs, eager_outs, strict=True
+          ):
+            utils.assert_close(compiled_t, eager_t)
+          utils.assert_close(after_compiled, after_eager)
 
 
 if __name__ == "__main__":

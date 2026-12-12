@@ -55,9 +55,9 @@ def _has_dense_non_overlapping_strides(
 def _validate_inputs(
     carried_inputs: Sequence[Any],
     additional_inputs: Sequence[Any],
-    mutated_arg_indices: Any,
+    mutated_arg_indices: str,
 ) -> tuple[list[torch.Tensor], list[torch.Tensor], torch.device, int]:
-  """Validates v1 `while_loop` inputs and returns flat tensor lists and device."""
+  """Validates `while_loop` inputs and returns tensors, device, and index."""
   if mutated_arg_indices:
     raise tt_errors.tt_error(
         NotImplementedError,
@@ -168,7 +168,7 @@ def _run_subgraph(
     fn: Callable[..., Any],
     args: Sequence[torch.Tensor],
 ) -> Any:
-  """Executes a `while_loop` subgraph callable, FX `GraphModule`, or `ExportedProgram`."""
+  """Executes a `while_loop` subgraph (`Callable` or `ExportedProgram`)."""
   if isinstance(fn, torch.export.ExportedProgram):
     sig = fn.graph_signature
     if (
@@ -193,7 +193,7 @@ def _build_subgraph_mlir(
     result_tensors: Sequence[torch.Tensor],
     argument_tensors: Sequence[torch.Tensor],
 ) -> tpu_torch_compile.ContextedModule:
-  """Builds MLIR for a `while_loop` subgraph with clear implicit-input errors."""
+  """Builds MLIR for a `while_loop` subgraph, mapping capture errors."""
   try:
     return tpu_torch_compile.build_mlir(
         result_tensors=list(result_tensors),
@@ -313,7 +313,11 @@ def _normalize_cond_output(cond_out: Any, device: torch.device) -> torch.Tensor:
 
 
 def _get_active_export_generator(device_index: int) -> torch.Generator | None:
-  """Returns the active export-mode default generator override, if any."""
+  """Returns the active export-mode generator override on `device_index`.
+
+  Returns `None` when no export-mode generator override is installed for
+  `device_index`.
+  """
   try:
     return _device_ops_backend.get_default_generator(device_index)
   except RuntimeError:
@@ -321,7 +325,7 @@ def _get_active_export_generator(device_index: int) -> torch.Generator | None:
 
 
 class _LiftFreshConstantMode(_python_dispatch.TorchDispatchMode):
-  """Lifts inline `torch.tensor(..., device=...)` literals into deferred constants."""
+  """Lifts inline `torch.tensor(..., device=...)` literals into constants."""
 
   # PyTorch pops this mode around `__torch_dispatch__`, so returning
   # `func(*args, **kwargs)` forwards nested higher-order ops cleanly.
@@ -351,7 +355,7 @@ def _trace_subgraph(
     all_inputs: Sequence[torch.Tensor],
     device_index: int,
 ) -> tuple[list[torch.Tensor], Any, torch.Tensor, torch.Tensor]:
-  """Traces a `while_loop` subgraph under an isolated placeholder RNG generator."""
+  """Traces a `while_loop` subgraph with an isolated RNG generator."""
   # Clear overrides on all other devices so RNG ops targeting another TPU
   # cannot mutate an outer trace's export generator in place.
   tpu_torch_compile.clear_export_mode_default_device_generators()
@@ -375,19 +379,91 @@ def _trace_subgraph(
   return placeholders, raw_out, rng_begin, rng_end
 
 
+def _build_while_loop_modules_with_rng(
+    cond_fn: Callable[..., Any],
+    body_fn: Callable[..., Any],
+    carried_list: Sequence[torch.Tensor],
+    all_inputs: Sequence[torch.Tensor],
+    device: torch.device,
+    device_index: int,
+    prev_export_gens: Sequence[torch.Generator | None],
+) -> tuple[
+    tpu_torch_compile.ContextedModule,
+    tpu_torch_compile.ContextedModule,
+    bool,
+]:
+  """Builds `cond_fn` and `body_fn` MLIR modules with isolated RNG tracing."""
+  num_carries = len(carried_list)
+  try:
+    # 1. Trace `body_fn` under an isolated placeholder RNG generator to detect
+    # whether the loop body consumes randomness.
+    body_placeholders, raw_body_out, body_rng_begin, body_rng_end = (
+        _trace_subgraph(body_fn, all_inputs, device_index)
+    )
+    body_results = _dedupe_result_tensors(raw_body_out, carried_list, device)
+    body_updates_rng = (
+        body_rng_end.data_ptr() != body_rng_begin.data_ptr()
+        or tpu_torch_compile.uses_placeholder(body_results, body_rng_begin)
+    )
+    if body_updates_rng:
+      body_placeholders = (
+          body_placeholders[:num_carries]
+          + [body_rng_begin]
+          + body_placeholders[num_carries:]
+      )
+      body_results.append(body_rng_end)
+
+    body_module = _build_subgraph_mlir(
+        "body_fn", body_results, body_placeholders
+    )
+
+    # 2. Trace `cond_fn` under a second isolated generator; reject RNG inside
+    # `cond_fn`. If `body_fn` updates RNG, insert a matching unused RNG state
+    # placeholder at carry index `num_carries` so both modules share identical
+    # signatures.
+    cond_placeholders, raw_cond_out, cond_rng_begin, cond_rng_end = (
+        _trace_subgraph(cond_fn, all_inputs, device_index)
+    )
+    cond_rng_error = (
+        "random number generation inside cond_fn is not supported on TPU"
+    )
+    if cond_rng_end.data_ptr() != cond_rng_begin.data_ptr():
+      raise tt_errors.tt_error(RuntimeError, cond_rng_error, api_name=_API_NAME)
+    cond_tensor = _normalize_cond_output(raw_cond_out, device)
+    if tpu_torch_compile.uses_placeholder([cond_tensor], cond_rng_begin):
+      raise tt_errors.tt_error(RuntimeError, cond_rng_error, api_name=_API_NAME)
+
+    if body_updates_rng:
+      cond_rng_placeholder = tpu_torch_compile.placeholder(
+          list(body_rng_begin.shape), body_rng_begin.dtype
+      )
+      cond_placeholders = (
+          cond_placeholders[:num_carries]
+          + [cond_rng_placeholder]
+          + cond_placeholders[num_carries:]
+      )
+
+    cond_module = _build_subgraph_mlir(
+        "cond_fn", [cond_tensor], cond_placeholders
+    )
+    return cond_module, body_module, body_updates_rng
+  finally:
+    for idx, prev_gen in enumerate(prev_export_gens):
+      tpu_torch_compile.set_export_mode_default_device_generator(prev_gen, idx)
+
+
 @tt_errors.api_name(_API_NAME)
 def _handle_while_loop_impl(
     cond_fn: Callable[..., Any],
     body_fn: Callable[..., Any],
     carried_inputs: Sequence[Any],
     additional_inputs: Sequence[Any],
-    mutated_arg_indices: Any = "",
+    mutated_arg_indices: str = "",
 ) -> tuple[torch.Tensor, ...]:
   """TPU implementation for `torch.ops.higher_order.while_loop`."""
   carried_list, additional_list, device, device_index = _validate_inputs(
       carried_inputs, additional_inputs, mutated_arg_indices
   )
-  num_carries = len(carried_list)
   all_inputs = carried_list + additional_list
   orig_strides = [t.stride() for t in carried_list]
   orig_is_contiguous = [t.is_contiguous() for t in carried_list]
@@ -408,69 +484,17 @@ def _handle_while_loop_impl(
     with execution_mode.set_eager_mode(
         execution_mode.EagerMode._INTERNAL_COMPILE_FX_GRAPH
     ):
-      try:
-        # 1. Trace `body_fn` under an isolated placeholder RNG generator to
-        # detect whether the loop body consumes randomness.
-        body_placeholders, raw_body_out, body_rng_begin, body_rng_end = (
-            _trace_subgraph(body_fn, all_inputs, device_index)
-        )
-        body_results = _dedupe_result_tensors(
-            raw_body_out, carried_list, device
-        )
-        body_updates_rng = (
-            body_rng_end.data_ptr() != body_rng_begin.data_ptr()
-            or tpu_torch_compile.uses_placeholder(body_results, body_rng_begin)
-        )
-        if body_updates_rng:
-          body_placeholders = (
-              body_placeholders[:num_carries]
-              + [body_rng_begin]
-              + body_placeholders[num_carries:]
+      cond_module, body_module, body_updates_rng = (
+          _build_while_loop_modules_with_rng(
+              cond_fn,
+              body_fn,
+              carried_list,
+              all_inputs,
+              device,
+              device_index,
+              prev_export_gens,
           )
-          body_results.append(body_rng_end)
-
-        body_module = _build_subgraph_mlir(
-            "body_fn", body_results, body_placeholders
-        )
-
-        # 2. Trace `cond_fn` under a second isolated generator; reject RNG
-        # inside `cond_fn`. If `body_fn` updates RNG, insert a matching unused
-        # RNG state placeholder at carry index `num_carries` so both modules
-        # share identical signatures.
-        cond_placeholders, raw_cond_out, cond_rng_begin, cond_rng_end = (
-            _trace_subgraph(cond_fn, all_inputs, device_index)
-        )
-        cond_rng_error = (
-            "random number generation inside cond_fn is not supported on TPU"
-        )
-        if cond_rng_end.data_ptr() != cond_rng_begin.data_ptr():
-          raise tt_errors.tt_error(
-              RuntimeError, cond_rng_error, api_name=_API_NAME
-          )
-        cond_tensor = _normalize_cond_output(raw_cond_out, device)
-        if tpu_torch_compile.uses_placeholder([cond_tensor], cond_rng_begin):
-          raise tt_errors.tt_error(
-              RuntimeError, cond_rng_error, api_name=_API_NAME
-          )
-
-        if body_updates_rng:
-          cond_rng_placeholder = tpu_torch_compile.placeholder(
-              list(body_rng_begin.shape), body_rng_begin.dtype
-          )
-          cond_placeholders = (
-              cond_placeholders[:num_carries]
-              + [cond_rng_placeholder]
-              + cond_placeholders[num_carries:]
-          )
-
-        cond_module = _build_subgraph_mlir(
-            "cond_fn", [cond_tensor], cond_placeholders
-        )
-      finally:
-        for idx, prev_gen in enumerate(prev_export_gens):
-          tpu_torch_compile.set_export_mode_default_device_generator(
-              prev_gen, idx
-          )
+      )
 
     if body_updates_rng:
       if in_compile_fx_graph and prev_export_gen is None:
@@ -532,11 +556,7 @@ def _handle_while_loop_stack_output_impl(
 
 
 def _register_while_loop_impls() -> None:
-  """Registers TPU dispatch keys for `while_loop` and `while_loop_stack_output`."""
-  # pylint: disable=g-import-not-at-top
-  # pylint: disable=protected-access
-  import torch._C
-
+  """Registers TPU dispatch keys for `while_loop` higher-order ops."""
   ops_to_register: list[tuple[Any, Callable[..., Any]]] = [
       (
           getattr(torch.ops.higher_order, "while_loop", None),
@@ -548,7 +568,7 @@ def _register_while_loop_impls() -> None:
       ),
   ]
   for key_name in ("PrivateUse1", "XLA"):
-    key = getattr(torch._C.DispatchKey, key_name, None)
+    key = getattr(torch._C.DispatchKey, key_name, None)  # pylint: disable=protected-access
     if key is None:
       continue
     for op, impl in ops_to_register:

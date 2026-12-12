@@ -263,6 +263,17 @@ absl::StatusOr<std::vector<DeviceBufferRef>> PrepareCompiledModeArgumentsImpl(
   return argument_buffer_refs;
 }
 
+absl::StatusOr<ContextedModule> MakeContextedModuleWithDeviceAssignment(
+    const Traversal& traversal, const MlirComputationBuilder& build_mlir) {
+  TT_ASSIGN_OR_RETURN(ContextedModule module,
+                      ContextedModule::Make(build_mlir));
+  // BuildMlirModule() already resolved (and cached) the device assignment.
+  TT_ASSIGN_OR_RETURN(DeviceAssignment device_assignment,
+                      traversal.ResolveDeviceAssignment());
+  module.set_device_assignment(std::move(device_assignment));
+  return module;
+}
+
 }  // namespace
 
 absl::StatusOr<at::Tensor> MakePlaceholder(absl::Span<const int64_t> sizes,
@@ -353,20 +364,13 @@ absl::StatusOr<ContextedModule> ExtractMlirFromGraph(
       traversal->ValidateAndReorderArguments(std::move(argument_refs)))
           .SetPrepend()
       << "failed to validate and reorder inputs: ";
-  TT_ASSIGN_OR_RETURN(
-      ContextedModule module,
-      ContextedModule::Make(
-          [&]  // REF_CAPTURE_OK=called synchronously
-          (mlir::MLIRContext& mlir_context)
-              -> absl::StatusOr<mlir::OwningOpRef<mlir::ModuleOp>> {
-            return traversal->BuildMlirModule(mlir_context,
-                                              use_stablehlo_bounds);
-          }));
-  // BuildMlirModule() already resolved (and cached) the device assignment.
-  TT_ASSIGN_OR_RETURN(DeviceAssignment device_assignment,
-                      traversal->ResolveDeviceAssignment());
-  module.set_device_assignment(std::move(device_assignment));
-  return module;
+  return MakeContextedModuleWithDeviceAssignment(
+      *traversal,
+      [&]  // REF_CAPTURE_OK=called synchronously
+      (mlir::MLIRContext& mlir_context)
+          -> absl::StatusOr<mlir::OwningOpRef<mlir::ModuleOp>> {
+        return traversal->BuildMlirModule(mlir_context, use_stablehlo_bounds);
+      });
 }
 
 absl::StatusOr<AsyncCompileResult> TraverseAndCompile(
@@ -499,7 +503,8 @@ absl::StatusOr<AsyncCompileResult> TraverseAndCompile(
 
     TT_ASSIGN_OR_RETURN(
         auto contexted_module,
-        ContextedModule::Make(
+        MakeContextedModuleWithDeviceAssignment(
+            *traversal,
             [&]  // REF_CAPTURE_OK=called synchronously
             (mlir::MLIRContext& mlir_context)
                 -> absl::StatusOr<mlir::OwningOpRef<mlir::ModuleOp>> {
@@ -509,10 +514,6 @@ absl::StatusOr<AsyncCompileResult> TraverseAndCompile(
                   base_argument_layouts);
             }),
         _.SetPrepend() << "failed to build MLIR module: ");
-    // BuildMlirModule() already resolved (and cached) the device assignment.
-    TT_ASSIGN_OR_RETURN(DeviceAssignment device_assignment,
-                        traversal->ResolveDeviceAssignment());
-    contexted_module.set_device_assignment(std::move(device_assignment));
     module = std::make_shared<ContextedModule>(std::move(contexted_module));
   }
 

@@ -389,6 +389,59 @@ _NON_CONSTANT_OP_TAGS = frozenset({
 })
 
 
+def _get_subgraph_modules(
+    module: torch.fx.GraphModule | None, node: torch.fx.Node
+) -> Iterator[torch.fx.GraphModule]:
+  """Yields `GraphModule` subgraphs referenced by a higher-order op `node`."""
+  if module is None or not isinstance(
+      node.target, torch._ops.HigherOrderOperator  # pylint: disable=protected-access
+  ):
+    return
+  for arg in node.all_input_nodes:
+    if arg.op != "get_attr" or not arg.target:
+      continue
+    target = str(arg.target)
+    if "." not in target:
+      submod = getattr(module, target, None)
+    else:
+      try:
+        submod = module.get_submodule(target)
+      except AttributeError:
+        continue
+    if isinstance(submod, torch.fx.GraphModule):
+      yield submod
+
+
+def _node_op_tags(
+    module: torch.fx.GraphModule | None,
+    node: torch.fx.Node,
+    subgraph_tags_cache: (
+        dict[torch.fx.GraphModule, frozenset[Any]] | None
+    ) = None,
+) -> Collection[Any]:
+  """Returns op tags on `node` and recursively on any `GraphModule` subgraphs."""
+  direct_tags = getattr(node.target, "tags", ())
+  submods = tuple(_get_subgraph_modules(module, node))
+  if not submods:
+    return direct_tags
+  if subgraph_tags_cache is None:
+    subgraph_tags_cache = {}
+  tags: set[Any] = set(direct_tags)
+  for submod in submods:
+    cached = subgraph_tags_cache.get(submod)
+    if cached is None:
+      # Guard against cyclic module references before recursing.
+      subgraph_tags_cache[submod] = frozenset()
+      sub_tags: set[Any] = set()
+      for sub_node in submod.graph.nodes:
+        if sub_node.op not in ("placeholder", "get_attr", "output"):
+          sub_tags.update(_node_op_tags(submod, sub_node, subgraph_tags_cache))
+      cached = frozenset(sub_tags)
+      subgraph_tags_cache[submod] = cached
+    tags.update(cached)
+  return frozenset(tags)
+
+
 def _tensor_device_types(node: torch.fx.Node) -> Set[str]:
   """Returns the device types of the tensors in the value of `node`."""
   return {
@@ -427,6 +480,7 @@ def _assign_devices(
   constants = set()
   pinned_host = set()
   devices: dict[torch.fx.Node, _Device | None] = {}
+  subgraph_tags_cache: dict[torch.fx.GraphModule, frozenset[Any]] = {}
   for node in graph.nodes:
     if node.op in ("placeholder", "output"):
       continue
@@ -449,7 +503,7 @@ def _assign_devices(
         and constants.issuperset(node.all_input_nodes)
         and len(inputs | outputs) <= 1
         and not _NON_CONSTANT_OP_TAGS.intersection(
-            getattr(node.target, "tags", ())
+            _node_op_tags(graph.owning_module, node, subgraph_tags_cache)
         )
     ):
       constants.add(node)
@@ -928,15 +982,7 @@ def _format_node(node: torch.fx.Node) -> str:
 
 def _calls_subgraph(module: torch.fx.GraphModule, node: torch.fx.Node) -> bool:
   """Returns whether `node` of `module` is a higher-order op with a subgraph."""
-  if not isinstance(node.target, torch._ops.HigherOrderOperator):  # pylint: disable=protected-access
-    return False
-  return any(
-      arg.op == "get_attr"
-      and isinstance(
-          getattr(module, str(arg.target), None), torch.fx.GraphModule
-      )
-      for arg in node.all_input_nodes
-  )
+  return any(_get_subgraph_modules(module, node))
 
 
 def _unpacks_container(node: torch.fx.Node) -> bool:
@@ -1147,6 +1193,7 @@ class SplitCompiler(compiler.Compiler):
     # after its DAG inputs.
     stages: dict[torch.fx.Node, _ScheduledStage] = {}
     last_random_ops = {}
+    subgraph_tags_cache: dict[torch.fx.GraphModule, frozenset[Any]] = {}
     # Maps device-agnostic nodes to the partition id at their position.
     deferred = {}
     for node in graph_module.graph.nodes:
@@ -1156,7 +1203,9 @@ class SplitCompiler(compiler.Compiler):
 
       device = devices[node]
       inputs = list(node.all_input_nodes)
-      if torch.Tag.nondeterministic_seeded in getattr(node.target, "tags", ()):
+      if torch.Tag.nondeterministic_seeded in _node_op_tags(
+          graph_module, node, subgraph_tags_cache
+      ):
         # Random ops on each device keep their order to draw the same values.
         inputs.append(last_random_ops.get(device))
         last_random_ops[device] = node

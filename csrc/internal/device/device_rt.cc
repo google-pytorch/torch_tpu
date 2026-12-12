@@ -399,9 +399,6 @@ TT_PYBIND11_MODULE(_device_ops_backend, m) {
   m.def("get_addressable_device_count", &PyGetAddressableDeviceCount,
         "Returns the PJRT addressable device count, i.e. the devices this "
         "process uses.");
-  m.def("_get_addressable_device_count", &PyGetAddressableDeviceCount,
-        "Returns the PJRT addressable device count, i.e. the devices this "
-        "process uses.");
 
   m.def(
       "_get_local_device_attributes", &PyGetLocalDeviceAttributes,
