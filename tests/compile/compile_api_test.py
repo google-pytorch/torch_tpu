@@ -428,7 +428,119 @@ class CompileApiTest(seed_test_utils.RepeatableTest):
     offloaded = torch.ops.ao.offload(default_x)
     torch.accelerator.synchronize()
     self.assertTrue(tpu_torch_compile.is_pinned_host(offloaded))
+    self.assertTrue(tpu_torch_compile.is_pinned_host(offloaded.view(-1)))
+    self.assertTrue(tpu_torch_compile.is_pinned_host(offloaded.t()))
     self.assertIsNone(compiler.get_non_default_device_layout(offloaded))
+
+  def test_is_pinned_host_on_views(self):
+    pinned = tpu_torch_compile.placeholder(
+        [4, 8], torch.float32, is_pinned_host=True
+    )
+    self.assertTrue(tpu_torch_compile.is_pinned_host(pinned))
+    self.assertTrue(tpu_torch_compile.is_pinned_host(pinned.view(-1)))
+    self.assertTrue(tpu_torch_compile.is_pinned_host(pinned.t()))
+    self.assertTrue(tpu_torch_compile.is_pinned_host(pinned[1:]))
+    self.assertTrue(
+        tpu_torch_compile.is_pinned_host(
+            tpu_torch_compile.placeholder_like(pinned.t())
+        )
+    )
+
+    device_tensor = torch.ones(4, 8, device=self.device)
+    self.assertFalse(tpu_torch_compile.is_pinned_host(device_tensor))
+    self.assertFalse(tpu_torch_compile.is_pinned_host(device_tensor.view(-1)))
+    self.assertFalse(tpu_torch_compile.is_pinned_host(device_tensor.t()))
+
+  def _assert_placeholder_like_attaches_base_layout(
+      self, tensor: torch.Tensor, transposed: torch.Tensor | None = None
+  ) -> None:
+    rows, cols = tensor.shape
+    placeholder = tpu_torch_compile.placeholder_like(
+        tensor, layout=([0, 1], [], 0)
+    )
+    transposed_placeholder = tpu_torch_compile.placeholder_like(
+        tensor.t() if transposed is None else transposed, layout=([0, 1], [], 0)
+    )
+    self.assertEqual(tuple(placeholder.shape), (rows, cols))
+    self.assertEqual(tuple(transposed_placeholder.shape), (cols, rows))
+    transposed_base = transposed_placeholder._base
+    self.assertIsNotNone(transposed_base)
+    self.assertEqual(tuple(transposed_base.shape), (rows, cols))
+    # Enter FX compile mode so `build_mlir` can inspect placeholders even while
+    # a graph capture is active.
+    with eager_mode_compile_fx_graph():
+      mlir_text = tpu_torch_compile.serialize_mlir_text(
+          tpu_torch_compile.build_mlir([placeholder], [placeholder])
+      )
+      base_mlir_text = tpu_torch_compile.serialize_mlir_text(
+          tpu_torch_compile.build_mlir([transposed_base], [transposed_base])
+      )
+    expected_layout = (
+        f'tensor<{rows}x{cols}xf32> {{mhlo.layout_mode = "{{0,1}}"}}'
+    )
+    self.assertIn(expected_layout, mlir_text)
+    self.assertIn(expected_layout, base_mlir_text)
+
+  def test_placeholder_like_attaches_layout_to_base_buffer(self):
+    tensor = torch.ones(4, 8, device=self.device)
+    self._assert_placeholder_like_attaches_base_layout(tensor)
+
+  @absltest.skipIf(
+      utils.get_torch_version() < (2, 12),
+      'torch.accelerator.Graph requires PyTorch >= 2.12.',
+  )
+  def test_is_pinned_host_and_placeholder_like_during_graph_capture(self):
+    capture_stream = torch.Stream()
+    other_stream = torch.Stream()
+    x = torch.ones(4, 8, device=self.device)
+    dst = torch.ones(4, 8, device=self.device)
+    untouched = torch.full((4, 8), 3.0, device=self.device)
+    untouched_t = untouched.t()
+    pinned = tpu_torch_compile.placeholder(
+        [4, 8], torch.float32, is_pinned_host=True
+    )
+    pinned_flat = pinned.view(-1)
+    pinned_t = pinned.t()
+    pinned_slice = pinned[1:]
+    torch.accelerator.synchronize(self.device)
+
+    graph = torch.accelerator.Graph()
+    with capture_stream, graph:
+      self.assertFalse(tpu_torch_compile.is_pinned_host(untouched))
+      # `is_pinned_host` must not mark `untouched` as capture-tracked (FX
+      # sub-traces reject reads of capture-tracked tensors).
+      with eager_mode_compile_fx_graph():
+        _ = untouched + 1
+      # Reading `is_pinned_host` (including on pre-existing views) on a
+      # non-capture stream during capture must still read the base buffer
+      # without hitting capture-stream validation.
+      with other_stream:
+        self.assertTrue(tpu_torch_compile.is_pinned_host(pinned))
+        self.assertTrue(tpu_torch_compile.is_pinned_host(pinned_flat))
+        self.assertTrue(tpu_torch_compile.is_pinned_host(pinned_t))
+        self.assertTrue(tpu_torch_compile.is_pinned_host(pinned_slice))
+      self._assert_placeholder_like_attaches_base_layout(untouched, untouched_t)
+      with eager_mode_compile_fx_graph():
+        _ = untouched + 1
+
+      # Metadata reads on tensors written inside the capture must neither read
+      # stale state nor break capture/replay.
+      written = x + 1.0
+      dst.add_(1.0)
+      self.assertFalse(tpu_torch_compile.is_pinned_host(written))
+      self.assertFalse(tpu_torch_compile.is_pinned_host(dst))
+      self._assert_placeholder_like_attaches_base_layout(dst)
+
+    graph.replay()
+    utils.assert_close(written.cpu(), torch.full((4, 8), 2.0))
+    utils.assert_close(dst.cpu(), torch.full((4, 8), 2.0))
+    utils.assert_close(untouched.cpu(), torch.full((4, 8), 3.0))
+
+    x.fill_(5.0)
+    dst.fill_(10.0)
+    graph.replay()
+    utils.assert_close(written.cpu(), torch.full((4, 8), 6.0))
+    utils.assert_close(dst.cpu(), torch.full((4, 8), 11.0))
 
   def test_build_mlir(self):
     with eager_mode_compile_fx_graph():
