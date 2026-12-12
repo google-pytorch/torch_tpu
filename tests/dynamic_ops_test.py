@@ -347,6 +347,7 @@ _SORT_SERVED_CASES = (
 _SORT_NOT_SERVED_CASES = (
     ("descending", _sort_case(1024, repeated=False), {"descending": True}),
     ("dim_0", _sort_case(1024, repeated=False), {"dim": 0}),
+    ("stable_none", _sort_case(1024, repeated=False), {"stable": None}),
     ("n_1023", _sort_case(1023, repeated=False), {}),
     ("n_2048", _sort_case(2048, repeated=False), {}),
     ("rank_2", _sort_case(1024, repeated=False).reshape(8, 128), {}),
