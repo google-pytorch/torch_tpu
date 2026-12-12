@@ -31,7 +31,7 @@ def _layer_norm_args(config: configs.LayerNormConfig) -> builders.LayerArgs:
   )
 
 
-registration.add_layer_sweep(
+SPECS = registration.layer_sweep_specs(
     "layernorm",
     configs.LAYER_NORM_CONFIGS,
     _layer_norm_args,

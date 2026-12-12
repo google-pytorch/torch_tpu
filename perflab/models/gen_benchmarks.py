@@ -17,14 +17,12 @@
 from collections.abc import Mapping
 import functools
 import itertools
+from typing import Any
 
-import torch
-from perflab import context as context_lib
-from perflab import flags as flags_lib
-from perflab import mode as mode_lib
-from perflab import registry as registry_lib
-from perflab import step_lib
-from perflab import workload as workload_lib
+from perflab.core import context as context_lib
+from perflab.core import descriptors
+from perflab.core import registry as registry_lib
+from perflab.core import workload as workload_lib
 from perflab.gen_utils import gen_utils
 
 # Generated benchmarks that the FakeTensorMode CPU smoke test
@@ -101,83 +99,89 @@ def _make_factory(
     model_id: str,
     is_training: bool,
     model_load_fn: gen_utils.ModelLoadFn,
-    allow_data_dependent_outputs: bool = False,
 ):
   """Creates a benchmark factory for a given model."""
 
-  def factory(ctx: context_lib.Context):
-    if allow_data_dependent_outputs:
-      mode_lib.allow_data_dependent_fake_outputs()
+  def factory(ctx: context_lib.Context) -> descriptors.ModelInputs:
     model, inputs = model_load_fn(ctx, model_id, is_training)
-    if is_training:
-      opt = torch.optim.AdamW(
-          model.parameters(),
-          lr=1e-4,
-          capturable=True,
-          fused=True,
-      )
-      return model, (), inputs, opt
-    return model, (), inputs
+    return descriptors.ModelInputs(model=model, kwargs=inputs)
 
   return factory
 
 
-def _iter_gen_benchmark_specs():
-  """Yields all combinations of models and execution steps for benchmarking."""
-  for model_gen_spec, (is_training, step) in itertools.product(
-      gen_utils.iter_models_csv(),
-      [
-          (False, step_lib.StepperType.FORWARD),
-          (True, step_lib.StepperType.TRAINING),
-      ],
-  ):
-    yield model_gen_spec, is_training, step
-
-
-def _register_gen_benchmarks():
-  """Registers generated benchmarks in the global registry.
-
-  Every generated benchmark is registered regardless of the run scope, with
-  `PresubmitPolicy.CPU_SMOKE_ONLY`. Under `--fake_tensor_mode`, in any run
-  scope, only the benchmarks that the FakeTensorMode CPU smoke can build are
-  registered (see `fake_tensor_smoke_skip_reason`).
-  """
-  _, fake_tensor_mode = flags_lib.collection_flag_values()
-  for model_gen_spec, is_training, step in _iter_gen_benchmark_specs():
-    name = model_gen_spec.benchmark_name(is_training=is_training, suffix="gen")
-    if fake_tensor_mode and fake_tensor_smoke_skip_reason(
-        model_gen_spec.model_id, name
-    ):
-      continue
-    extra_config = model_gen_spec.get_extra_config(is_training, suffix="gen")
-    skipped_run_modes = mode_lib.smoke_skipped_run_modes(
-        extra_config.skipped_run_modes, fake_tensor_mode=fake_tensor_mode
+def _step_from_extra_config(
+    is_training: bool, step_kwargs: Mapping[str, Any]
+) -> descriptors.StepKind:
+  """Translates `gen_utils` step_kwargs into a typed step descriptor."""
+  if not is_training:
+    if step_kwargs:
+      raise ValueError(  # RAW_RAISE_OK=benchmark
+          "Forward generated benchmark does not accept step_kwargs:"
+          f" {step_kwargs!r}"
+      )
+    return descriptors.Forward()
+  allowed = {"compute_loss", "accum_steps", "use_single_trace"}
+  unknown = set(step_kwargs) - allowed
+  if unknown:
+    raise ValueError(  # RAW_RAISE_OK=benchmark
+        f"Unsupported generated benchmark step_kwargs: {sorted(unknown)!r}"
     )
-    step_kwargs = extra_config.step_kwargs
+  return descriptors.Training(
+      loss=step_kwargs.get("compute_loss"),
+      accum_steps=step_kwargs.get(
+          "accum_steps", descriptors.DEFAULT_ACCUM_STEPS
+      ),
+      single_trace=step_kwargs.get("use_single_trace", True),
+  )
+
+
+def _iter_gen_benchmark_specs():
+  """Yields all combinations of models and training flags for benchmarking."""
+  return itertools.product(gen_utils.iter_models_csv(), (False, True))
+
+
+def build_specs() -> tuple[registry_lib.BenchmarkSpec, ...]:
+  """Builds pure `BenchmarkSpec` descriptors for all generated benchmarks.
+
+  Every generated benchmark is emitted with `PresubmitPolicy.CPU_SMOKE_ONLY`
+  and its raw, unadjusted `skipped_run_modes`. Under `--fake_tensor_mode`,
+  case planning evaluates `fake_tensor_smoke_skip_reason` lazily and
+  applies `smoke_skipped_run_modes`.
+  """
+  specs: list[registry_lib.BenchmarkSpec] = []
+  for model_gen_spec, is_training in _iter_gen_benchmark_specs():
+    name = model_gen_spec.benchmark_name(is_training=is_training, suffix="gen")
+    extra_config = model_gen_spec.get_extra_config(is_training, suffix="gen")
+    step = _step_from_extra_config(is_training, extra_config.step_kwargs)
     model_load_fn = extra_config.model_load_fn
 
-    registry_lib.add_benchmark(
-        factory=_make_factory(
-            model_gen_spec.model_id,
-            is_training,
-            model_load_fn,
-            allow_data_dependent_outputs=(
+    specs.append(
+        registry_lib.make_spec(
+            factory=_make_factory(
+                model_gen_spec.model_id,
+                is_training,
+                model_load_fn,
+            ),
+            step=step,
+            name=name,
+            skipped_run_modes=extra_config.skipped_run_modes,
+            presubmit=registry_lib.PresubmitPolicy.CPU_SMOKE_ONLY,
+            presubmit_reason=_PRESUBMIT_REASON,
+            # Batch only: the input generator decides the sequence length of
+            # each model (see `load_model.default_load_model`).
+            workload=registry_lib.scoped_workload(
+                full=workload_lib.Workload(extra_config.full_scope_batch_size),
+                presubmit=workload_lib.Workload(1),
+            ),
+            fake_tensor_smoke_skip_reason=functools.partial(
+                fake_tensor_smoke_skip_reason, model_gen_spec.model_id, name
+            ),
+            allow_data_dependent_fake_outputs=(
                 name in _FAKE_TENSOR_MODE_DATA_DEPENDENT
             ),
-        ),
-        stepper=step,
-        stepper_kwargs=step_kwargs,
-        name=name,
-        skipped_run_modes=skipped_run_modes,
-        presubmit=registry_lib.PresubmitPolicy.CPU_SMOKE_ONLY,
-        presubmit_reason=_PRESUBMIT_REASON,
-        # Batch only: the input generator decides the sequence length of each
-        # model (see `load_model.default_load_model`).
-        workload=registry_lib.scoped_workload(
-            full=workload_lib.Workload(extra_config.full_scope_batch_size),
-            presubmit=workload_lib.Workload(1),
-        ),
+        )
     )
+  return tuple(specs)
 
 
-_register_gen_benchmarks()
+SPECS: tuple[registry_lib.BenchmarkSpec, ...] = build_specs()

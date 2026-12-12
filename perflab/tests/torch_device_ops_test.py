@@ -27,9 +27,12 @@ from torch.testing._internal.distributed import fake_pg
 from torch_tpu._internal import sync as tpu_sync
 from torch_tpu._internal.utils import test_utils
 from perflab import device_utils
-from perflab import mode as mode_lib
-from perflab import target as target_lib
-from perflab import torch_device_ops
+from perflab.core import device_ops as device_ops_lib
+from perflab.core import target as target_lib
+from perflab.frameworks import probes as probes_lib
+from perflab.frameworks.torch import torch_device_ops
+from perflab.frameworks.torch import torch_framework
+from perflab.symbolic import fake_mode
 from tests import seed_test_utils
 
 _MB = 2**20
@@ -94,35 +97,35 @@ class TorchDeviceOpsTest(seed_test_utils.RepeatableTest):
 
   def test_peak_memory_tracks_allocations(self):
     ops = _tpu_ops()
-    ops.reset_peak_memory()
-    peak_before = ops.peak_memory_mb()
+    ops.reset_peak()
+    peak_before = ops.peak_mb()
     self.assertGreaterEqual(peak_before, 0.0)
 
-    # Allocate 32 MB on top of the baseline so peak_memory_mb() must advance.
+    # Allocate 32 MB on top of the baseline so peak_mb() must advance.
     alloc_mb = int(peak_before) + 32
     t = torch.randn(alloc_mb * _MB // 4, device=ops.device)
     ops.await_result(t)
-    peak_after_alloc = ops.peak_memory_mb()
+    peak_after_alloc = ops.peak_mb()
     self.assertGreaterEqual(peak_after_alloc, float(alloc_mb))
 
     del t
     ops.await_result(None)
-    self.assertEqual(ops.peak_memory_mb(), peak_after_alloc)
+    self.assertEqual(ops.peak_mb(), peak_after_alloc)
 
   def test_allocated_memory_tracks_live_allocations(self):
     ops = _tpu_ops()
     ops.await_result(None)
-    alloc_before = ops.allocated_memory_mb()
+    alloc_before = ops.allocated_mb()
     self.assertGreaterEqual(alloc_before, 0.0)
 
     t = torch.randn(32 * _MB // 4, device=ops.device)  # 32 MB of float32.
     ops.await_result(t)
-    alloc_with_tensor = ops.allocated_memory_mb()
+    alloc_with_tensor = ops.allocated_mb()
     self.assertGreaterEqual(alloc_with_tensor - alloc_before, 31.0)
 
     del t
     ops.await_result(None)
-    self.assertLess(ops.allocated_memory_mb(), alloc_with_tensor)
+    self.assertLess(ops.allocated_mb(), alloc_with_tensor)
 
   @mock.patch.object(device_utils, "synchronize", autospec=True)
   def test_check_result_raises_if_output_execution_failed(
@@ -163,7 +166,7 @@ class TorchDeviceOpsTest(seed_test_utils.RepeatableTest):
 
     ops.check_result({"logits": torch.ones(4, device=ops.device)})
     # As in the FakeTensorMode CPU smoke test.
-    with mode_lib.fake_tensor_context():
+    with fake_mode.fake_tensor_context():
       ops.check_result({"logits": torch.ones(4, device=ops.device)})
 
     for bad_out in (None, {"n": 3}):
@@ -194,7 +197,7 @@ class TorchDeviceOpsTest(seed_test_utils.RepeatableTest):
   def test_launch_result_starts_deferred_tpu_work(self):
     ops = _tpu_ops()
     # eager_optimized defers ops until their result is needed.
-    with mode_lib.run_mode_context("eager_optimized", ops.target):
+    with torch_framework.run_mode_context("eager_optimized", ops.target):
       x = torch.ones(4, device=ops.device)
       out = {"y": x * 2 + 1, "n": 3}
       # Live, but not reachable from the output, like a training step's
@@ -254,7 +257,7 @@ class TorchDeviceOpsTest(seed_test_utils.RepeatableTest):
     target = target_lib.make_target(platform=target_lib.Platform.V5E_1X1)
     ops = torch_device_ops.TorchDeviceOps(target)
 
-    ops.reset_peak_memory()
+    ops.reset_peak()
 
     mock_accelerator.synchronize.assert_called_once()
     mock_accelerator.reset_peak_memory_stats.assert_called_once_with(ops.device)
@@ -262,17 +265,17 @@ class TorchDeviceOpsTest(seed_test_utils.RepeatableTest):
 
   def test_reset_peak_memory_clears_peak(self):
     ops = _tpu_ops()
-    ops.reset_peak_memory()
+    ops.reset_peak()
 
     t = torch.randn(32 * _MB // 4, device=ops.device)  # 32 MB of float32.
     ops.await_result(t)
-    peak_after_alloc = ops.peak_memory_mb()
+    peak_after_alloc = ops.peak_mb()
     self.assertGreaterEqual(peak_after_alloc, 32.0)
 
     del t
     ops.await_result(None)
-    ops.reset_peak_memory()
-    self.assertLess(ops.peak_memory_mb(), peak_after_alloc)
+    ops.reset_peak()
+    self.assertLess(ops.peak_mb(), peak_after_alloc)
 
   @mock.patch.object(torch, "accelerator", autospec=True)
   def test_allocated_memory_synchronizes_before_reading(self, mock_accelerator):
@@ -285,7 +288,7 @@ class TorchDeviceOpsTest(seed_test_utils.RepeatableTest):
     target = target_lib.make_target(platform=target_lib.Platform.V5E_1X1)
     ops = torch_device_ops.TorchDeviceOps(target)
 
-    self.assertEqual(ops.allocated_memory_mb(), 64.0)
+    self.assertEqual(ops.allocated_mb(), 64.0)
 
     mock_accelerator.synchronize.assert_called_once()
     mock_accelerator.memory_allocated.assert_called_once_with(ops.device)
@@ -296,22 +299,22 @@ class TorchDeviceOpsTest(seed_test_utils.RepeatableTest):
         target_lib.make_target(platform=target_lib.Platform.CPU)
     )
 
-    ops.reset_peak_memory()
+    ops.reset_peak()
     ops.await_result(None)
 
-    self.assertEqual(ops.peak_memory_mb(), 0.0)
-    self.assertIsNone(ops.allocated_memory_mb())
+    self.assertEqual(ops.peak_mb(), 0.0)
+    self.assertIsNone(ops.allocated_mb())
 
   def test_compile_count_dynamo_real_compile(self):
     target = target_lib.make_target(platform=target_lib.Platform.CPU)
 
     ops = torch_device_ops.TorchDeviceOps(target)
-    count_before = ops.compile_count()
+    count_before = ops.count()
     model = torch.nn.Linear(2, 2)
     compiled_model = torch.compile(model, backend="eager")
     _ = compiled_model(torch.randn(2, 2))
 
-    self.assertGreater(ops.compile_count(), count_before)
+    self.assertGreater(ops.count(), count_before)
 
   def test_compile_count_dynamo_unavailable(self):
     target = target_lib.make_target(platform=target_lib.Platform.CPU)
@@ -320,7 +323,7 @@ class TorchDeviceOpsTest(seed_test_utils.RepeatableTest):
     # A None entry in sys.modules makes `from torch._dynamo import ...` raise
     # ImportError, as on a build without Dynamo.
     with mock.patch.dict(sys.modules, {"torch._dynamo": None}):
-      count = ops.compile_count()
+      count = ops.count()
 
     self.assertEqual(count, 0)
 
@@ -330,20 +333,17 @@ class TorchDeviceOpsTest(seed_test_utils.RepeatableTest):
     target = target_lib.make_target(platform=target_lib.Platform.V5E_1X1)
     ops = torch_device_ops.TorchDeviceOps(target)
 
-    ops.release_cached_memory()
+    ops.release_cached()
 
     mock_accelerator.synchronize.assert_called_once()
     mock_accelerator.empty_cache.assert_called_once()
 
   def test_agree_on_step_count_without_distributed(self):
-    target = target_lib.make_target(platform=target_lib.Platform.CPU)
-    ops = torch_device_ops.TorchDeviceOps(target)
-
-    self.assertEqual(ops.agree_on_step_count(17), 17)
+    coordinator = device_ops_lib.SingleProcessCoordinator()
+    self.assertEqual(coordinator.all_max(17), 17)
 
   def test_agree_on_step_count_takes_max_across_processes(self):
-    target = target_lib.make_target(platform=target_lib.Platform.CPU)
-    ops = torch_device_ops.TorchDeviceOps(target)
+    coordinator = torch_device_ops.DistributedCoordinator(torch.device("cpu"))
 
     def all_reduce_with_larger_proposal(tensor, op):
       self.assertEqual(op, torch.distributed.ReduceOp.MAX)
@@ -359,13 +359,11 @@ class TorchDeviceOpsTest(seed_test_utils.RepeatableTest):
             side_effect=all_reduce_with_larger_proposal,
         ),
     ):
-      self.assertEqual(ops.agree_on_step_count(17), 30)
+      self.assertEqual(coordinator.all_max(17), 30)
 
   def test_host_barrier_noop_without_distributed(self):
-    target = target_lib.make_target(platform=target_lib.Platform.CPU)
-    ops = torch_device_ops.TorchDeviceOps(target)
-
-    ops.host_barrier()
+    coordinator = device_ops_lib.SingleProcessCoordinator()
+    coordinator.host_barrier()
 
   def test_host_barrier_noop_for_world_size_one(self):
     store = torch.distributed.HashStore()
@@ -376,10 +374,8 @@ class TorchDeviceOpsTest(seed_test_utils.RepeatableTest):
     )
     self.addCleanup(_cleanup_process_group)
 
-    ops = torch_device_ops.TorchDeviceOps(
-        target_lib.make_target(platform=target_lib.Platform.CPU)
-    )
-    ops.host_barrier()
+    coordinator = torch_device_ops.DistributedCoordinator(torch.device("cpu"))
+    coordinator.host_barrier()
 
     self.assertEmpty(
         [k for k in store.list_keys() if "perflab_host_barrier" in k]
@@ -463,9 +459,8 @@ class TorchDeviceOpsTest(seed_test_utils.RepeatableTest):
         )
 
         default_store = c10d._get_default_store()
-        target = target_lib.make_target(platform=target_lib.Platform.CPU)
-        ops_a = torch_device_ops.TorchDeviceOps(target)
-        ops_b = torch_device_ops.TorchDeviceOps(target)
+        coord_a = torch_device_ops.DistributedCoordinator(torch.device("cpu"))
+        coord_b = torch_device_ops.DistributedCoordinator(torch.device("cpu"))
 
         peer_arrived = [False, False]
 
@@ -482,9 +477,9 @@ class TorchDeviceOpsTest(seed_test_utils.RepeatableTest):
 
         peer_thread = threading.Thread(target=_peer, daemon=True)
         peer_thread.start()
-        ops_a.host_barrier()
+        coord_a.host_barrier()
         self.assertTrue(peer_arrived[0])
-        ops_b.host_barrier()
+        coord_b.host_barrier()
         self.assertTrue(peer_arrived[1])
         peer_thread.join(timeout=5.0)
         self.assertFalse(peer_thread.is_alive())
@@ -498,9 +493,7 @@ class TorchDeviceOpsTest(seed_test_utils.RepeatableTest):
     torch.distributed.init_process_group(
         backend="fake", store=store, rank=0, world_size=2, pg_options=opts
     )
-    ops = torch_device_ops.TorchDeviceOps(
-        target_lib.make_target(platform=target_lib.Platform.CPU)
-    )
+    coordinator = torch_device_ops.DistributedCoordinator(torch.device("cpu"))
     with (
         mock.patch.object(
             torch_device_ops,
@@ -513,24 +506,24 @@ class TorchDeviceOpsTest(seed_test_utils.RepeatableTest):
             r" 0\.05 s; a peer rank likely failed or diverged",
         ) as ctx,
     ):
-      ops.host_barrier()
+      coordinator.host_barrier()
     self.assertIsInstance(
         ctx.exception.__cause__, torch.distributed.DistStoreError
     )
 
   def test_compile_count_tpu_counts_new_executables(self):
     ops = _tpu_ops()
-    count_before = ops.compile_count()
+    count_before = ops.count()
 
     # Eager TPU ops on a shape not used elsewhere compile a new executable
     # without going through Dynamo.
     x = torch.randn(5, 11, device=ops.device)
     _ = (x * 3.0).sin().cpu()
 
-    self.assertGreater(ops.compile_count(), count_before)
+    self.assertGreater(ops.count(), count_before)
 
   @mock.patch("torch.accelerator")
-  def test_measure_step_device_time_cuda_merges_intervals_and_excludes_gaps(
+  def test_cuda_kineto_probe_merges_intervals_and_excludes_gaps(
       self, mock_accelerator
   ):
     mock_accelerator.device_count.return_value = 1
@@ -538,6 +531,8 @@ class TorchDeviceOpsTest(seed_test_utils.RepeatableTest):
     ops = torch_device_ops.TorchDeviceOps(target)
 
     self.assertTrue(ops.supports_event_device_time())
+    backend = ops.to_backend()
+    self.assertIsInstance(backend.device_time, probes_lib.CudaKinetoProbe)
     call_order = []
     mock_accelerator.synchronize.side_effect = lambda: call_order.append("sync")
 
@@ -582,16 +577,17 @@ class TorchDeviceOpsTest(seed_test_utils.RepeatableTest):
     fake_prof.__exit__.side_effect = lambda *_: call_order.append("prof_exit")
     fake_prof.profiler.kineto_results.events.return_value = events
 
-    def step_fn():
-      call_order.append("step")
-      return "step_out"
-
     with mock.patch(
         "torch.profiler.profile", return_value=fake_prof
     ) as mock_profile:
-      elapsed_s = ops.measure_step_device_time(step_fn)
+      assert backend.device_time is not None
+      with backend.device_time.session(1, clock=time.perf_counter) as session:
+        with session.step(0):
+          call_order.append("step")
+          ops.await_result("step_out")
+      result = session.result()
 
-    self.assertAlmostEqual(elapsed_s, 0.010)
+    self.assertAlmostEqual(result.average_seconds, 0.010)
     mock_profile.assert_called_once_with(
         activities=[torch.profiler.ProfilerActivity.CUDA],
         record_shapes=False,
@@ -601,29 +597,29 @@ class TorchDeviceOpsTest(seed_test_utils.RepeatableTest):
     )
 
   @mock.patch("torch.accelerator")
-  def test_measure_step_device_time_cuda_empty_events_returns_negative_one(
-      self, mock_accelerator
-  ):
+  def test_cuda_kineto_probe_empty_events_returns_none(self, mock_accelerator):
     mock_accelerator.device_count.return_value = 1
     target = target_lib.make_target(platform=target_lib.Platform.B200_1)
     ops = torch_device_ops.TorchDeviceOps(target)
+    backend = ops.to_backend()
+    assert backend.device_time is not None
 
     fake_prof = mock.MagicMock()
     fake_prof.__enter__.return_value = fake_prof
     fake_prof.profiler.kineto_results.events.return_value = []
 
     with mock.patch("torch.profiler.profile", return_value=fake_prof):
-      self.assertEqual(ops.measure_step_device_time(lambda: "out"), -1.0)
+      with backend.device_time.session(1, clock=time.perf_counter) as session:
+        with session.step(0):
+          pass
+      self.assertIsNone(session.result().average_seconds)
 
-  def test_measure_step_device_time_non_cuda(self):
+  def test_non_cuda_has_no_event_device_time_probe(self):
     target = target_lib.make_target(platform=target_lib.Platform.CPU)
     ops = torch_device_ops.TorchDeviceOps(target)
 
     self.assertFalse(ops.supports_event_device_time())
-    with mock.patch.object(ops, "check_result") as mock_check:
-      elapsed_s = ops.measure_step_device_time(lambda: "out")
-    self.assertEqual(elapsed_s, -1.0)
-    mock_check.assert_called_once_with("out")
+    self.assertIsNone(ops.to_backend(enable_xprof=False).device_time)
 
 
 if __name__ == "__main__":

@@ -23,7 +23,7 @@ presubmit scope, as the FakeTensorMode CPU smoke test cannot build them.
 """
 
 from torch.nn import attention
-from perflab import target as target_lib
+from perflab.core import target as target_lib
 from perflab.layer_utils import builders
 from perflab.layer_utils import configs
 from perflab.layer_utils import registration
@@ -56,31 +56,32 @@ def _backend_supports_config(config: configs.SdpaConfig) -> bool:
   )
 
 
-registration.add_layer_sweep(
-    "sdpa",
-    tuple(
-        configs.SdpaConfig.configs_with_backends(
-            attention.SDPBackend.FLASH_ATTENTION
-        )
+SPECS = (
+    *registration.layer_sweep_specs(
+        "sdpa",
+        tuple(
+            configs.SdpaConfig.configs_with_backends(
+                attention.SDPBackend.FLASH_ATTENTION
+            )
+        ),
+        _sdpa_args,
+        device_kinds=frozenset({target_lib.DeviceKind.TPU}),
     ),
-    _sdpa_args,
-    device_kinds=frozenset({target_lib.DeviceKind.TPU}),
-)
-
-registration.add_layer_sweep(
-    "sdpa",
-    tuple(
-        config
-        for config in configs.SdpaConfig.configs_with_backends(
-            attention.SDPBackend.CUDNN_ATTENTION,
-            attention.SDPBackend.EFFICIENT_ATTENTION,
-        )
-        if _backend_supports_config(config)
-    ),
-    _sdpa_args,
-    device_kinds=frozenset({target_lib.DeviceKind.CUDA}),
-    presubmit_skip_reason=(
-        "The CPU has no cuDNN or memory-efficient attention kernel, so the"
-        " FakeTensorMode CPU smoke test cannot build these layers."
+    *registration.layer_sweep_specs(
+        "sdpa",
+        tuple(
+            config
+            for config in configs.SdpaConfig.configs_with_backends(
+                attention.SDPBackend.CUDNN_ATTENTION,
+                attention.SDPBackend.EFFICIENT_ATTENTION,
+            )
+            if _backend_supports_config(config)
+        ),
+        _sdpa_args,
+        device_kinds=frozenset({target_lib.DeviceKind.CUDA}),
+        presubmit_skip_reason=(
+            "The CPU has no cuDNN or memory-efficient attention kernel, so the"
+            " FakeTensorMode CPU smoke test cannot build these layers."
+        ),
     ),
 )

@@ -40,7 +40,7 @@ torch_tpu_py_library(
     ],
     allow_multiple_srcs = True,
     deps = [
-        "//perflab:target",
+        "//perflab/core:target",
         "//perflab/layer_utils:builders",
         "//perflab/layer_utils:configs",
         "//perflab/layer_utils:registration",

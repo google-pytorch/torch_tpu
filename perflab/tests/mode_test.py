@@ -12,43 +12,48 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Tests for harness/mode.py."""
+"""Tests for run_mode, run_mode_context, and symbolic FakeTensorMode helpers."""
 
+import inspect
 from unittest import mock
+import weakref
 
 from absl.testing import absltest
 import torch
 from torch._subclasses import fake_tensor
-from perflab import common
-from perflab import mode as mode_lib
-from perflab import target as target_lib
+from torch.jit import _builtins as jit_builtins
+from perflab.core import mode as mode_lib
+from perflab.core import target as target_lib
+from perflab.frameworks.torch import torch_framework
+from perflab.symbolic import fake_mode
+from perflab.symbolic import patches
 from tests import seed_test_utils
 
-_MAX_CONSTANT_NUMEL = mode_lib._MAX_CONSTANT_NUMEL  # pylint: disable=protected-access
+_MAX_CONSTANT_NUMEL = fake_mode._MAX_CONSTANT_NUMEL  # pylint: disable=protected-access
 
 
 class ModeEnumTest(seed_test_utils.RepeatableTest):
 
   def test_run_mode_values(self):
-    self.assertEqual(common.RunMode.EAGER_DEFAULT.value, "eager_default")
-    self.assertEqual(common.RunMode.EAGER_OPTIMIZED.value, "eager_optimized")
+    self.assertEqual(mode_lib.RunMode.EAGER_DEFAULT.value, "eager_default")
+    self.assertEqual(mode_lib.RunMode.EAGER_OPTIMIZED.value, "eager_optimized")
     self.assertEqual(
-        common.RunMode.EAGER_DEFER_NEVER_AND_LAUNCH_BLOCKING.value,
+        mode_lib.RunMode.EAGER_DEFER_NEVER_AND_LAUNCH_BLOCKING.value,
         "eager_defer_never_and_launch_blocking",
     )
-    self.assertEqual(common.RunMode.COMPILED.value, "compiled")
+    self.assertEqual(mode_lib.RunMode.COMPILED.value, "compiled")
 
   def test_bad_mode_string_raises(self):
     with self.assertRaises(ValueError):  # ASSERT_RAISES_OK=benchmark
-      common.RunMode("compiled_max_autotune")
+      mode_lib.RunMode("compiled_max_autotune")
 
   def test_torch_tpu_modes(self):
     self.assertEqual(
         mode_lib.modes_for(mode_lib.Framework.TORCH, target_lib.DeviceKind.TPU),
         [
-            common.RunMode.EAGER_DEFAULT,
-            common.RunMode.EAGER_OPTIMIZED,
-            common.RunMode.COMPILED,
+            mode_lib.RunMode.EAGER_DEFAULT,
+            mode_lib.RunMode.EAGER_OPTIMIZED,
+            mode_lib.RunMode.COMPILED,
         ],
     )
 
@@ -57,13 +62,13 @@ class ModeEnumTest(seed_test_utils.RepeatableTest):
         mode_lib.modes_for(
             mode_lib.Framework.TORCH, target_lib.DeviceKind.CUDA
         ),
-        [common.RunMode.EAGER_DEFAULT, common.RunMode.COMPILED],
+        [mode_lib.RunMode.EAGER_DEFAULT, mode_lib.RunMode.COMPILED],
     )
 
   def test_torch_cpu_modes(self):
     self.assertEqual(
         mode_lib.modes_for(mode_lib.Framework.TORCH, target_lib.DeviceKind.CPU),
-        [common.RunMode.EAGER_DEFAULT],
+        [mode_lib.RunMode.EAGER_DEFAULT],
     )
 
   def test_torchax_tpu_modes(self):
@@ -71,7 +76,7 @@ class ModeEnumTest(seed_test_utils.RepeatableTest):
         mode_lib.modes_for(
             mode_lib.Framework.TORCHAX, target_lib.DeviceKind.TPU
         ),
-        [common.RunMode.COMPILED],
+        [mode_lib.RunMode.COMPILED],
     )
 
   def test_torchax_non_tpu_raises(self):
@@ -89,7 +94,9 @@ class ModeEnumTest(seed_test_utils.RepeatableTest):
             and kind is not target_lib.DeviceKind.TPU
         ):
           continue
-        has_eo = common.RunMode.EAGER_OPTIMIZED in mode_lib.modes_for(fw, kind)
+        has_eo = mode_lib.RunMode.EAGER_OPTIMIZED in mode_lib.modes_for(
+            fw, kind
+        )
         expected = (
             fw is mode_lib.Framework.TORCH and kind is target_lib.DeviceKind.TPU
         )
@@ -98,10 +105,10 @@ class ModeEnumTest(seed_test_utils.RepeatableTest):
   def test_modes_for_accepts_strings(self):
     self.assertEqual(
         mode_lib.modes_for("torch", "cpu"),
-        [common.RunMode.EAGER_DEFAULT],
+        [mode_lib.RunMode.EAGER_DEFAULT],
     )
     self.assertEqual(
-        mode_lib.modes_for("torchax", "tpu"), [common.RunMode.COMPILED]
+        mode_lib.modes_for("torchax", "tpu"), [mode_lib.RunMode.COMPILED]
     )
 
   def test_smoke_skipped_run_modes(self):
@@ -144,23 +151,29 @@ class RunModeContextTest(seed_test_utils.RepeatableTest):
 
   def test_non_tpu_target_is_noop(self):
     target = target_lib.make_target(target_lib.Platform.CPU)
-    with mode_lib.run_mode_context(common.RunMode.EAGER_DEFAULT, target):
+    with torch_framework.run_mode_context(
+        mode_lib.RunMode.EAGER_DEFAULT, target
+    ):
       pass
 
   def test_tpu_target_sets_eager_mode(self):
     from torch_tpu._internal import execution_mode  # pylint: disable=g-import-not-at-top
 
     target = target_lib.make_target(target_lib.Platform.V5E_1X1)
-    with mode_lib.run_mode_context(common.RunMode.EAGER_DEFAULT, target):
+    with torch_framework.run_mode_context(
+        mode_lib.RunMode.EAGER_DEFAULT, target
+    ):
       self.assertEqual(
           execution_mode.eager_mode, execution_mode.EagerMode.DEFER_NEVER
       )
-    with mode_lib.run_mode_context(common.RunMode.EAGER_OPTIMIZED, target):
+    with torch_framework.run_mode_context(
+        mode_lib.RunMode.EAGER_OPTIMIZED, target
+    ):
       self.assertEqual(
           execution_mode.eager_mode, execution_mode.EagerMode.DEFER_AND_FUSE
       )
-    with mode_lib.run_mode_context(
-        common.RunMode.EAGER_DEFER_NEVER_AND_LAUNCH_BLOCKING, target
+    with torch_framework.run_mode_context(
+        mode_lib.RunMode.EAGER_DEFER_NEVER_AND_LAUNCH_BLOCKING, target
     ):
       self.assertEqual(
           execution_mode.eager_mode,
@@ -170,7 +183,7 @@ class RunModeContextTest(seed_test_utils.RepeatableTest):
   def test_invalid_run_mode_raises(self):
     target = target_lib.make_target(target_lib.Platform.V5E_1X1)
     with self.assertRaises(ValueError):  # ASSERT_RAISES_OK=benchmark
-      with mode_lib.run_mode_context("invalid_mode", target):
+      with torch_framework.run_mode_context("invalid_mode", target):
         pass
 
   def test_cuda_target_sets_float32_matmul_precision(self):
@@ -178,7 +191,7 @@ class RunModeContextTest(seed_test_utils.RepeatableTest):
 
     target = target_lib.make_target(target_lib.Platform.B200_1)
     with mock.patch("torch.set_float32_matmul_precision") as mock_prec:
-      with mode_lib.run_mode_context(common.RunMode.COMPILED, target):
+      with torch_framework.run_mode_context(mode_lib.RunMode.COMPILED, target):
         pass
     mock_prec.assert_called_once_with("high")
 
@@ -186,7 +199,7 @@ class RunModeContextTest(seed_test_utils.RepeatableTest):
 class FakeTensorContextTest(seed_test_utils.RepeatableTest):
 
   def test_enters_fake_tensor_mode(self):
-    with mode_lib.fake_tensor_context():
+    with fake_mode.fake_tensor_context():
       layer = torch.nn.Linear(8, 4)
       layer = layer.to(dtype=torch.bfloat16)
       x = torch.randn(4, 8, dtype=torch.bfloat16, requires_grad=True)
@@ -198,7 +211,7 @@ class FakeTensorContextTest(seed_test_utils.RepeatableTest):
       self.assertEqual(layer.weight.dtype, torch.bfloat16)
 
   def test_converts_constant_parameters(self):
-    with mode_lib.fake_tensor_context():
+    with fake_mode.fake_tensor_context():
       layer = torch.nn.Linear(8, 4)
       # A constant like CLIP's logit scale, converted with its own storage.
       layer.logit_scale = torch.nn.Parameter(torch.tensor(2.6592))
@@ -207,12 +220,12 @@ class FakeTensorContextTest(seed_test_utils.RepeatableTest):
       self.assertEqual(layer.logit_scale.dtype, torch.bfloat16)
 
   def test_restores_real_tensors_on_exit(self):
-    with mode_lib.fake_tensor_context():
+    with fake_mode.fake_tensor_context():
       pass
     self.assertNotIsInstance(torch.zeros(4, 4), fake_tensor.FakeTensor)
 
   def test_trunc_normal_is_a_no_op_inside(self):
-    with mode_lib.fake_tensor_context():
+    with fake_mode.fake_tensor_context():
       layer = torch.nn.Linear(8, 4).to(dtype=torch.bfloat16)
       # As in HuggingFace ViT's position embedding init. Without the patch, this
       # would raise DataDependentOutputException.
@@ -220,14 +233,14 @@ class FakeTensorContextTest(seed_test_utils.RepeatableTest):
       self.assertIsInstance(layer.weight, fake_tensor.FakeTensor)
 
   def test_restores_trunc_normal_on_exit(self):
-    with mode_lib.fake_tensor_context():
+    with fake_mode.fake_tensor_context():
       pass
     x = torch.zeros(4, 4)
     torch.nn.init.trunc_normal_(x, a=1.0, b=2.0)
     self.assertTrue(bool((x >= 1.0).all()))
 
   def test_drop_path_rates_are_readable_inside(self):
-    with mode_lib.fake_tensor_context():
+    with fake_mode.fake_tensor_context():
       rates = torch.linspace(0, 0.3, 4)
       self.assertIsInstance(rates, fake_tensor.FakeTensor)
       # As in HuggingFace Swin2SR and timm. Without the constants, `.item()`
@@ -247,19 +260,19 @@ class FakeTensorContextTest(seed_test_utils.RepeatableTest):
     )
 
   def test_large_linspace_stays_fake(self):
-    with mode_lib.fake_tensor_context():
+    with fake_mode.fake_tensor_context():
       x = torch.linspace(0, 1, 4096)
       with self.assertRaises(fake_tensor.DataDependentOutputException):
         x[0].item()
 
   def test_restores_constant_numel_limit_on_exit(self):
     limit = fake_tensor.CONSTANT_NUMEL_LIMIT
-    with mode_lib.fake_tensor_context():
+    with fake_mode.fake_tensor_context():
       pass
     self.assertEqual(fake_tensor.CONSTANT_NUMEL_LIMIT, limit)
 
   def test_layer_drop_draw_is_readable_inside(self):
-    with mode_lib.fake_tensor_context():
+    with fake_mode.fake_tensor_context():
       draw = torch.rand([])
       self.assertIsInstance(draw, fake_tensor.FakeTensor)
       # As in the LayerDrop of HuggingFace BART in training. Without the
@@ -268,13 +281,13 @@ class FakeTensorContextTest(seed_test_utils.RepeatableTest):
       self.assertFalse(bool(draw < 0.0))
 
   def test_large_rand_stays_fake(self):
-    with mode_lib.fake_tensor_context():
+    with fake_mode.fake_tensor_context():
       x = torch.rand(4096)
       with self.assertRaises(fake_tensor.DataDependentOutputException):
         x[0].item()
 
   def test_input_values_are_readable_inside(self):
-    with mode_lib.fake_tensor_context():
+    with fake_mode.fake_tensor_context():
       input_ids = torch.randint(3, 100, (2, 128))
       input_ids[:, -1] = 2
       hidden_states = torch.randn(2, 128, 16)
@@ -288,7 +301,7 @@ class FakeTensorContextTest(seed_test_utils.RepeatableTest):
     self.assertEqual(eos_states.shape, (2, 16))
 
   def test_integer_tensor_factory_outputs_are_readable_inside(self):
-    with mode_lib.fake_tensor_context():
+    with fake_mode.fake_tensor_context():
       input_ids = torch.randint(0, 10, (2, 8))
       hidden_states = torch.randn(2, 4096)
       # As VITS's `torch.ones_like(input_ids)` padding mask. These read only
@@ -306,20 +319,20 @@ class FakeTensorContextTest(seed_test_utils.RepeatableTest):
     self.assertEqual(sums, [16, 0, 48, 2, 6])
 
   def test_large_integer_tensor_stays_fake(self):
-    with mode_lib.fake_tensor_context():
+    with fake_mode.fake_tensor_context():
       x = torch.zeros(_MAX_CONSTANT_NUMEL + 1, dtype=torch.long)
       with self.assertRaises(fake_tensor.DataDependentOutputException):
         x[0].item()
 
   def test_floating_point_ones_stay_fake(self):
-    with mode_lib.fake_tensor_context():
+    with fake_mode.fake_tensor_context():
       # E.g. LayerNorm weights, whose values models do not read.
       x = torch.ones(4)
       with self.assertRaises(fake_tensor.DataDependentOutputException):
         x[0].item()
 
   def test_factory_outputs_of_floating_point_dtypes_stay_fake(self):
-    with mode_lib.fake_tensor_context():
+    with fake_mode.fake_tensor_context():
       ints = torch.full((4,), 3)
       outputs = [
           torch.zeros(4, dtype=torch.bfloat16),
@@ -332,7 +345,7 @@ class FakeTensorContextTest(seed_test_utils.RepeatableTest):
       self.assertEqual(ints.sum().item(), 12)
 
   def test_factory_outputs_off_the_cpu_stay_fake(self):
-    with mode_lib.fake_tensor_context():
+    with fake_mode.fake_tensor_context():
       x = torch.zeros(4, dtype=torch.long, device="meta")
       with self.assertRaises(fake_tensor.DataDependentOutputException):
         x[0].item()
@@ -340,7 +353,7 @@ class FakeTensorContextTest(seed_test_utils.RepeatableTest):
   def test_real_tensors_are_converted_inside(self):
     # E.g. a tensor that a module makes when it is imported.
     real = torch.ones(4)
-    with mode_lib.fake_tensor_context():
+    with fake_mode.fake_tensor_context():
       self.assertIsInstance(real + torch.randn(4), fake_tensor.FakeTensor)
 
   def test_large_outputs_of_constants_are_not_computed(self):
@@ -354,7 +367,7 @@ class FakeTensorContextTest(seed_test_utils.RepeatableTest):
     with mock.patch.object(
         fake_tensor.FakeTensorMode, "may_turn_const", spy_may_turn_const
     ):
-      with mode_lib.fake_tensor_context():
+      with fake_mode.fake_tensor_context():
         positions = torch.arange(1024)
         # As in the expansion of an attention mask to `[batch, 1, seq_len,
         # seq_len]`, which FakeTensorMode would compute before it checks the
@@ -368,7 +381,7 @@ class FakeTensorContextTest(seed_test_utils.RepeatableTest):
     self.assertLessEqual(max(numels), _MAX_CONSTANT_NUMEL)
 
   def test_writing_fake_values_clears_the_constant(self):
-    with mode_lib.fake_tensor_context():
+    with fake_mode.fake_tensor_context():
       mask = torch.zeros(4, dtype=torch.long)
       mask.copy_(torch.randn(4096)[:4])
       # With its stale constant, this would return 0.
@@ -376,7 +389,7 @@ class FakeTensorContextTest(seed_test_utils.RepeatableTest):
         mask.sum().item()
 
   def test_indexing_a_constant_with_fake_indices_stays_fake(self):
-    with mode_lib.fake_tensor_context():
+    with fake_mode.fake_tensor_context():
       patch_index = torch.arange(8).view(4, 2)
       choice = torch.multinomial(torch.ones(4), 4)
       # As in ViLT's patch selection. The meta function of `index.Tensor` makes
@@ -387,7 +400,7 @@ class FakeTensorContextTest(seed_test_utils.RepeatableTest):
         selected[0, 0].item()
 
   def test_tensor_reads_constants_in_its_data_inside(self):
-    with mode_lib.fake_tensor_context():
+    with fake_mode.fake_tensor_context():
       positions = torch.arange(4)
       # As in Qwen2.5-VL's `torch.tensor(mrope_position_deltas)` of 0-d tensors.
       deltas = torch.tensor([positions.max() + 1, positions.min()]).tolist()
@@ -400,7 +413,7 @@ class FakeTensorContextTest(seed_test_utils.RepeatableTest):
     self.assertEqual(copied, [0, 1, 2, 3])
 
   def test_scripts_functions_that_call_tensor_inside(self):
-    with mode_lib.fake_tensor_context():
+    with fake_mode.fake_tensor_context():
       # As the `@torch.jit.script` helpers of DeBERTa v2, which transformers
       # imports, and so scripts, while it builds the model.
       @torch.jit.script
@@ -411,14 +424,14 @@ class FakeTensorContextTest(seed_test_utils.RepeatableTest):
 
   def test_restores_tensor_on_exit(self):
     tensor, as_tensor = torch.tensor, torch.as_tensor
-    with mode_lib.fake_tensor_context():
+    with fake_mode.fake_tensor_context():
       self.assertIsNot(torch.tensor, tensor)
     self.assertIs(torch.tensor, tensor)
     self.assertIs(torch.as_tensor, as_tensor)
 
   def test_distribution_arguments_are_not_validated_inside(self):
     validate_args = torch.distributions.Distribution._validate_args  # pylint: disable=protected-access
-    with mode_lib.fake_tensor_context():
+    with fake_mode.fake_tensor_context():
       # Too large for a constant, as the logits of the TAPAS cell selection.
       logits = torch.randn(2, 2048)
       distribution = torch.distributions.Categorical(logits=logits)
@@ -429,7 +442,7 @@ class FakeTensorContextTest(seed_test_utils.RepeatableTest):
     )
 
   def test_data_dependent_ops_fail_by_default(self):
-    with mode_lib.fake_tensor_context():
+    with fake_mode.fake_tensor_context():
       scores = torch.randn(2, 4096)
       with self.assertRaises(fake_tensor.DataDependentOutputException):
         bool(torch.any(scores > 0))
@@ -445,10 +458,8 @@ class FakeTensorContextTest(seed_test_utils.RepeatableTest):
   def test_allow_data_dependent_fake_outputs_handles_scalars_nonzero_and_masks(
       self,
   ):
-    # Outside `fake_tensor_context`, enabling placeholders is a no-op.
-    mode_lib.allow_data_dependent_fake_outputs()
-    with mode_lib.fake_tensor_context():
-      mode_lib.allow_data_dependent_fake_outputs()
+    self.assertFalse(hasattr(fake_mode, "allow_data_dependent_fake_outputs"))
+    with fake_mode.fake_tensor_context(allow_data_dependent_outputs=True):
       scores = torch.randn(2, 4096)
       complex_scores = torch.zeros(2, dtype=torch.complex64)
 
@@ -486,6 +497,36 @@ class FakeTensorContextTest(seed_test_utils.RepeatableTest):
           .view(4, 2)[scores.argmax(dim=-1), scores[:2, 0] > 0]
           .constant
       )
+
+
+class SymbolicPatchesTest(seed_test_utils.RepeatableTest):
+
+  def test_converter_private_patch_targets_and_restoration(self):
+    mode = fake_tensor.FakeTensorMode()
+    converter = mode.fake_tensor_converter
+    inspect.signature(converter.set_tensor_memo).bind(None, None)
+    inspect.signature(converter.add_constant_storage_mapping).bind(None)
+    orig_memo = converter.meta_converter.tensor_memo
+    self.assertIsInstance(orig_memo, weakref.WeakValueDictionary)
+    with patches.disable_fake_tensor_memoization(mode):
+      self.assertIsInstance(converter.meta_converter.tensor_memo, dict)
+    self.assertNotIn("set_tensor_memo", converter.__dict__)
+    self.assertNotIn("add_constant_storage_mapping", converter.__dict__)
+    self.assertIs(converter.meta_converter.tensor_memo, orig_memo)
+
+  def test_jit_builtin_table_entries_removed_on_exit(self):
+    inspect.signature(jit_builtins._get_builtin_table).bind()  # pylint: disable=protected-access
+    builtin_table = jit_builtins._get_builtin_table()  # pylint: disable=protected-access
+    orig_ids = (id(torch.tensor), id(torch.as_tensor))
+    for orig_id in orig_ids:
+      self.assertIn(orig_id, builtin_table)
+    with patches.patch_tensor_factories_for_constants():
+      wrapper_ids = (id(torch.tensor), id(torch.as_tensor))
+      for orig_id, wrapper_id in zip(orig_ids, wrapper_ids):
+        self.assertNotEqual(wrapper_id, orig_id)
+        self.assertEqual(builtin_table[wrapper_id], builtin_table[orig_id])
+    for wrapper_id in wrapper_ids:
+      self.assertNotIn(wrapper_id, builtin_table)
 
 
 if __name__ == "__main__":

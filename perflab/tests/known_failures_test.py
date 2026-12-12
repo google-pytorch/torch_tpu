@@ -18,17 +18,16 @@ from unittest import mock
 
 from absl.testing import absltest
 from absl.testing import parameterized
-from perflab import common
 from perflab import known_failures
-from perflab import mode as mode_lib
-from perflab import target as target_lib
+from perflab.core import mode as mode_lib
+from perflab.core import target as target_lib
 from tests import seed_test_utils
 
 _TPU_COMPILED_FAILURE = known_failures.KnownFailure(
     benchmark="bench",
     framework=mode_lib.Framework.TORCH,
     device_kind=target_lib.DeviceKind.TPU,
-    run_modes=frozenset({common.RunMode.COMPILED}),
+    run_modes=frozenset({mode_lib.RunMode.COMPILED}),
     reason="tpu compiled failure",
 )
 
@@ -48,7 +47,7 @@ class KnownFailureTest(seed_test_utils.RepeatableTest):
             "bench",
             framework=mode_lib.Framework.TORCH,
             device_kind=target_lib.DeviceKind.TPU,
-            run_mode=common.RunMode.COMPILED,
+            run_mode=mode_lib.RunMode.COMPILED,
         )
     )
 
@@ -64,7 +63,7 @@ class KnownFailureTest(seed_test_utils.RepeatableTest):
       ),
       dict(
           testcase_name="other_run_mode",
-          run_mode=common.RunMode.EAGER_DEFAULT,
+          run_mode=mode_lib.RunMode.EAGER_DEFAULT,
       ),
   )
   def test_does_not_match_other_coordinates(
@@ -72,7 +71,7 @@ class KnownFailureTest(seed_test_utils.RepeatableTest):
       benchmark="bench",
       framework=mode_lib.Framework.TORCH,
       device_kind=target_lib.DeviceKind.TPU,
-      run_mode=common.RunMode.COMPILED,
+      run_mode=mode_lib.RunMode.COMPILED,
   ):
     self.assertFalse(
         _TPU_COMPILED_FAILURE.matches(
@@ -90,7 +89,7 @@ class KnownFailureTest(seed_test_utils.RepeatableTest):
         reason="failure",
     )
     for device_kind in target_lib.DeviceKind:
-      for run_mode in common.RunMode:
+      for run_mode in mode_lib.RunMode:
         with self.subTest(device_kind=device_kind, run_mode=run_mode):
           self.assertTrue(
               failure.matches(
@@ -111,7 +110,7 @@ class KnownFailureTest(seed_test_utils.RepeatableTest):
             benchmark,
             framework=mode_lib.Framework.TORCH,
             device_kind=target_lib.DeviceKind.TPU,
-            run_mode=common.RunMode.COMPILED,
+            run_mode=mode_lib.RunMode.COMPILED,
         )
     )
 
@@ -129,7 +128,7 @@ class KnownFailureTest(seed_test_utils.RepeatableTest):
             benchmark,
             framework=mode_lib.Framework.TORCH,
             device_kind=target_lib.DeviceKind.TPU,
-            run_mode=common.RunMode.COMPILED,
+            run_mode=mode_lib.RunMode.COMPILED,
         )
     )
 
@@ -139,7 +138,7 @@ class KnownFailureTest(seed_test_utils.RepeatableTest):
             "layer_tanh_train_b8",
             framework=mode_lib.Framework.TORCH,
             device_kind=target_lib.DeviceKind.CUDA,
-            run_mode=common.RunMode.COMPILED,
+            run_mode=mode_lib.RunMode.COMPILED,
         )
     )
 
@@ -149,7 +148,7 @@ class KnownFailureTest(seed_test_utils.RepeatableTest):
             "bench_suffix",
             framework=mode_lib.Framework.TORCH,
             device_kind=target_lib.DeviceKind.TPU,
-            run_mode=common.RunMode.COMPILED,
+            run_mode=mode_lib.RunMode.COMPILED,
         )
     )
 
@@ -196,7 +195,7 @@ class GetKnownFailureReasonTest(seed_test_utils.RepeatableTest):
             "bench",
             framework=mode_lib.Framework.TORCH,
             device_kind=target_lib.DeviceKind.TPU,
-            run_mode=common.RunMode.COMPILED,
+            run_mode=mode_lib.RunMode.COMPILED,
         ),
         "tpu compiled failure",
     )
@@ -207,7 +206,7 @@ class GetKnownFailureReasonTest(seed_test_utils.RepeatableTest):
             "bench",
             framework=mode_lib.Framework.TORCH,
             device_kind=target_lib.DeviceKind.CUDA,
-            run_mode=common.RunMode.COMPILED,
+            run_mode=mode_lib.RunMode.COMPILED,
         )
     )
 
@@ -217,7 +216,7 @@ class GetKnownFailureReasonTest(seed_test_utils.RepeatableTest):
             "layer_tanh_train_b8_s1024",
             framework=mode_lib.Framework.TORCH,
             device_kind=target_lib.DeviceKind.TPU,
-            run_mode=common.RunMode.EAGER_DEFAULT,
+            run_mode=mode_lib.RunMode.EAGER_DEFAULT,
         ),
         "layer tanh train failure",
     )
@@ -228,7 +227,7 @@ class GetKnownFailureReasonTest(seed_test_utils.RepeatableTest):
             "bench",
             framework=mode_lib.Framework.TORCH,
             device_kind=target_lib.DeviceKind.TPU,
-            run_mode=common.RunMode.EAGER_DEFAULT,
+            run_mode=mode_lib.RunMode.EAGER_DEFAULT,
         )
     )
 

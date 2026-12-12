@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Tests for harness/export.py.
+"""Tests for perflab/export.py.
 
 The MLCompass upload (`export_lib_borg.export_results_to_mlcompass`) is the
 only external boundary; it is replaced with a fake that records the uploaded
@@ -28,17 +28,16 @@ from unittest import mock
 from absl.testing import absltest
 from absl.testing import flagsaver
 from torch_tpu._internal.benchmarks import export_adapter
-from perflab import common
-from perflab import export as export_lib
-from perflab import known_failures
-from perflab import metrics as metrics_lib
-from perflab import mode as mode_lib
-from perflab import target as target_lib
+from perflab.core import metrics as metrics_lib
+from perflab.core import mode as run_mode_lib
+from perflab.core import result as result_lib
+from perflab.core import target as target_lib
+from perflab.runner import export as export_lib
 from tests import seed_test_utils
 
 
 class _FakeMlCompass:
-  """Records the BenchmarkData records uploaded to MLCompass."""
+  """Records the MLCompass records uploaded via `export_lib_borg`."""
 
   def __init__(self):
     self.uploaded = []
@@ -80,15 +79,12 @@ class ExportTest(seed_test_utils.RepeatableTest):
         peak_device_memory_mb=1024.0,
     )
 
-    export_lib.export(
-        export_lib.BenchmarkData(
-            spec_name="test_model",
-            platform=target_lib.Platform.CPU,
-            framework=mode_lib.Framework.TORCH,
-            run_mode=common.RunMode.EAGER_DEFAULT,
-            succeeded=True,
-            metrics=perf_metrics,
-        )
+    export_lib.export_result(
+        result_lib.Measured(perf_metrics),
+        spec_name="test_model",
+        platform=target_lib.Platform.CPU,
+        framework=run_mode_lib.Framework.TORCH,
+        run_mode=run_mode_lib.RunMode.EAGER_DEFAULT,
     )
 
     self.assertLen(self.mlcompass.uploaded, 1)
@@ -110,35 +106,42 @@ class ExportTest(seed_test_utils.RepeatableTest):
         post_warmup_step_time_seconds=0.25,
     )
 
-    export_lib.export(
-        export_lib.BenchmarkData(
-            spec_name="llama3_8b_forward",
-            platform=target_lib.Platform.V6E_1X1,
-            framework=mode_lib.Framework.TORCHAX,
-            run_mode=common.RunMode.COMPILED,
-            succeeded=False,
-            metrics=perf_metrics,
-            microbenchmark_name="prefill",
-        )
+    export_lib.export_result(
+        result_lib.Measured(perf_metrics),
+        spec_name="llama3_8b_forward",
+        platform=target_lib.Platform.V6E_1X1,
+        framework=run_mode_lib.Framework.TORCHAX,
+        run_mode=run_mode_lib.RunMode.COMPILED,
+        microbenchmark_name="prefill",
+    )
+    export_lib.export_result(
+        result_lib.Failed(reason="RuntimeError: boom"),
+        spec_name="llama3_8b_forward",
+        platform=target_lib.Platform.V6E_1X1,
+        framework=run_mode_lib.Framework.TORCHAX,
+        run_mode=run_mode_lib.RunMode.COMPILED,
+        microbenchmark_name="decode",
     )
 
-    self.assertLen(self.mlcompass.uploaded, 1)
-    record = self.mlcompass.uploaded[0]
+    self.assertLen(self.mlcompass.uploaded, 2)
+    measured, failed = self.mlcompass.uploaded
     self.assertEqual(
-        record.test_name,
+        measured.test_name,
         "torch_tpu/v6e_1x1/llama3_8b_forward/compiled/torchax",
     )
-    self.assertEqual(record.micro_result_key, "prefill")
-    self.assertEqual(record.wall_time, 12.5)
-    self.assertFalse(record.succeeded)
+    self.assertEqual(measured.micro_result_key, "prefill")
+    self.assertEqual(measured.wall_time, 12.5)
+    self.assertTrue(measured.succeeded)
+    self.assertEqual(failed.micro_result_key, "decode")
+    self.assertFalse(failed.succeeded)
 
   @mock.patch.object(export_adapter, "export_benchmark_skip")
   def test_export_skip(self, mock_export_benchmark_skip):
     export_lib.export_skip(
         spec_name="test_model",
         platform=target_lib.Platform.V7_1X1X1,
-        framework=mode_lib.Framework.TORCH,
-        run_mode=common.RunMode.EAGER_OPTIMIZED,
+        framework=run_mode_lib.Framework.TORCH,
+        run_mode=run_mode_lib.RunMode.EAGER_OPTIMIZED,
     )
     mock_export_benchmark_skip.assert_called_once_with(
         spec_name="test_model",
@@ -147,142 +150,48 @@ class ExportTest(seed_test_utils.RepeatableTest):
         run_mode="eager_optimized",
     )
 
-  @mock.patch.object(export_adapter, "export_benchmark_skip")
-  def test_export_known_failure_skip(self, mock_export_benchmark_skip):
-    failures = (
-        known_failures.KnownFailure(
-            benchmark="known_bad",
-            framework=mode_lib.Framework.TORCH,
-            device_kind=target_lib.DeviceKind.TPU,
-            run_modes=frozenset({common.RunMode.COMPILED}),
-            reason="simulated TPU compiled failure",
-        ),
-    )
-    with mock.patch.object(known_failures, "KNOWN_FAILURES", failures):
-      export_lib.export_known_failure_skip(
-          spec_name="known_bad",
-          platform=target_lib.Platform.V7_1X1X1,
-          framework=mode_lib.Framework.TORCH,
-          run_mode=common.RunMode.COMPILED,
-      )
-    mock_export_benchmark_skip.assert_called_once_with(
-        spec_name="known_bad",
-        platform="v7_1x1x1",
-        framework="torch",
-        run_mode="compiled",
-    )
-
-  @mock.patch.object(export_adapter, "export_benchmark_skip")
-  def test_export_known_failure_skip_ignores_other_skips(
-      self, mock_export_benchmark_skip
-  ):
-    failures = (
-        known_failures.KnownFailure(
-            benchmark="known_bad",
-            framework=mode_lib.Framework.TORCH,
-            device_kind=target_lib.DeviceKind.TPU,
-            run_modes=frozenset({common.RunMode.COMPILED}),
-            reason="simulated TPU compiled failure",
-        ),
-    )
-    with mock.patch.object(known_failures, "KNOWN_FAILURES", failures):
-      for platform, run_mode in (
-          # Another run mode, and another device kind.
-          (target_lib.Platform.V7_1X1X1, common.RunMode.EAGER_DEFAULT),
-          (target_lib.Platform.B200_1, common.RunMode.COMPILED),
-      ):
-        export_lib.export_known_failure_skip(
-            spec_name="known_bad",
-            platform=platform,
-            framework=mode_lib.Framework.TORCH,
-            run_mode=run_mode,
+  def test_microbenchmark_name(self):
+    self.assertIsNone(
+        export_lib.microbenchmark_name(
+            types.SimpleNamespace(name="model", microbenchmark_name=None),
+            None,
         )
-    mock_export_benchmark_skip.assert_not_called()
-
-  def test_make_benchmark_data(self):
-    spec = types.SimpleNamespace(name="layer", microbenchmark_name="shape_1")
-    perf_metrics = metrics_lib.PerformanceMetrics(e2e_wall_time_seconds=3.0)
-
-    data = export_lib.make_benchmark_data(
-        spec,
-        platform=target_lib.Platform.V7_1X1X1,
-        framework=mode_lib.Framework.TORCH,
-        run_mode=common.RunMode.COMPILED,
-        succeeded=True,
-        metrics=perf_metrics,
     )
-
     self.assertEqual(
-        data,
-        export_lib.BenchmarkData(
-            spec_name="layer",
-            platform=target_lib.Platform.V7_1X1X1,
-            framework=mode_lib.Framework.TORCH,
-            run_mode=common.RunMode.COMPILED,
-            succeeded=True,
-            metrics=perf_metrics,
-            microbenchmark_name="shape_1",
+        export_lib.microbenchmark_name(
+            types.SimpleNamespace(name="layer", microbenchmark_name="shape_1"),
+            None,
         ),
+        "shape_1",
     )
-
-  def test_make_benchmark_data_defaults_to_no_metrics(self):
-    spec = types.SimpleNamespace(name="model", microbenchmark_name=None)
-
-    data = export_lib.make_benchmark_data(
-        spec,
-        platform=target_lib.Platform.B200_8,
-        framework=mode_lib.Framework.TORCH,
-        run_mode=common.RunMode.COMPILED,
-        succeeded=False,
-    )
-
-    self.assertFalse(data.succeeded)
-    self.assertIsNone(data.metrics)
-    self.assertIsNone(data.microbenchmark_name)
-    self.assertIsNone(data.batch_size)
-
-  def test_make_benchmark_data_batch_sweep_case(self):
-    data = [
-        export_lib.make_benchmark_data(
-            types.SimpleNamespace(name="layer", microbenchmark_name=name),
-            platform=target_lib.Platform.V7_1X1X1,
-            framework=mode_lib.Framework.TORCH,
-            run_mode=common.RunMode.COMPILED,
-            succeeded=True,
-            batch_size=16,
-            out_of_memory=out_of_memory,
-            skipped=skipped,
-        )
-        for name, out_of_memory, skipped in (
-            ("shape_1", False, False),
-            (None, True, False),
-            (None, False, True),
-        )
-    ]
-
     self.assertEqual(
-        [d.microbenchmark_name for d in data], ["shape_1_bs16", "bs16", "bs16"]
+        export_lib.microbenchmark_name(
+            types.SimpleNamespace(name="layer", microbenchmark_name="shape_1"),
+            16,
+        ),
+        "shape_1_bs16",
     )
-    self.assertEqual([d.batch_size for d in data], [16, 16, 16])
-    self.assertEqual([d.out_of_memory for d in data], [False, True, False])
-    self.assertEqual([d.skipped for d in data], [False, False, True])
+    self.assertEqual(
+        export_lib.microbenchmark_name(
+            types.SimpleNamespace(name="model", microbenchmark_name=None),
+            16,
+        ),
+        "bs16",
+    )
 
   @mock.patch.object(export_adapter, "export_benchmark_results")
   def test_export_batch_sweep_case(self, mock_export_benchmark_results):
     perf_metrics = metrics_lib.PerformanceMetrics(
         e2e_wall_time_seconds=3.0, post_warmup_step_time_seconds=0.5
     )
-    export_lib.export(
-        export_lib.BenchmarkData(
-            spec_name="test_model",
-            platform=target_lib.Platform.V7_1X1X1,
-            framework=mode_lib.Framework.TORCH,
-            run_mode=common.RunMode.COMPILED,
-            succeeded=True,
-            metrics=perf_metrics,
-            microbenchmark_name=export_lib.batch_size_key(16),
-            batch_size=16,
-        )
+    export_lib.export_result(
+        result_lib.Measured(perf_metrics),
+        spec_name="test_model",
+        platform=target_lib.Platform.V7_1X1X1,
+        framework=run_mode_lib.Framework.TORCH,
+        run_mode=run_mode_lib.RunMode.COMPILED,
+        microbenchmark_name=export_lib.batch_size_key(16),
+        batch_size=16,
     )
     mock_export_benchmark_results.assert_called_once_with(
         spec_name="test_model",
@@ -300,18 +209,14 @@ class ExportTest(seed_test_utils.RepeatableTest):
 
   @mock.patch.object(export_adapter, "export_benchmark_results")
   def test_export_out_of_memory(self, mock_export_benchmark_results):
-    export_lib.export(
-        export_lib.BenchmarkData(
-            spec_name="test_model",
-            platform=target_lib.Platform.B200_1,
-            framework=mode_lib.Framework.TORCH,
-            run_mode=common.RunMode.COMPILED,
-            succeeded=True,
-            metrics=metrics_lib.PerformanceMetrics(),
-            microbenchmark_name=export_lib.batch_size_key(64),
-            batch_size=64,
-            out_of_memory=True,
-        )
+    export_lib.export_result(
+        result_lib.OutOfMemory(),
+        spec_name="test_model",
+        platform=target_lib.Platform.B200_1,
+        framework=run_mode_lib.Framework.TORCH,
+        run_mode=run_mode_lib.RunMode.COMPILED,
+        microbenchmark_name=export_lib.batch_size_key(64),
+        batch_size=64,
     )
     mock_export_benchmark_results.assert_called_once_with(
         spec_name="test_model",
@@ -331,18 +236,14 @@ class ExportTest(seed_test_utils.RepeatableTest):
   def test_export_skipped_after_out_of_memory(
       self, mock_export_benchmark_results
   ):
-    export_lib.export(
-        export_lib.BenchmarkData(
-            spec_name="test_model",
-            platform=target_lib.Platform.B200_1,
-            framework=mode_lib.Framework.TORCH,
-            run_mode=common.RunMode.COMPILED,
-            succeeded=True,
-            metrics=metrics_lib.PerformanceMetrics(),
-            microbenchmark_name=export_lib.batch_size_key(128),
-            batch_size=128,
-            skipped=True,
-        )
+    export_lib.export_result(
+        result_lib.Skipped(reason="prior oom", export_mode="batch_sweep"),
+        spec_name="test_model",
+        platform=target_lib.Platform.B200_1,
+        framework=run_mode_lib.Framework.TORCH,
+        run_mode=run_mode_lib.RunMode.COMPILED,
+        microbenchmark_name=export_lib.batch_size_key(128),
+        batch_size=128,
     )
     mock_export_benchmark_results.assert_called_once_with(
         spec_name="test_model",
@@ -366,15 +267,12 @@ class ExportTest(seed_test_utils.RepeatableTest):
         post_warmup_run_session_xprof_url="http://xprof/?session_id=post",
     )
 
-    export_lib.export(
-        export_lib.BenchmarkData(
-            spec_name="test_model",
-            platform=target_lib.Platform.V7_1X1X1,
-            framework=mode_lib.Framework.TORCH,
-            run_mode=common.RunMode.COMPILED,
-            succeeded=True,
-            metrics=perf_metrics,
-        )
+    export_lib.export_result(
+        result_lib.Measured(perf_metrics),
+        spec_name="test_model",
+        platform=target_lib.Platform.V7_1X1X1,
+        framework=run_mode_lib.Framework.TORCH,
+        run_mode=run_mode_lib.RunMode.COMPILED,
     )
 
     self.assertLen(self.mlcompass.uploaded, 1)
@@ -402,15 +300,12 @@ class ExportTest(seed_test_utils.RepeatableTest):
     )
 
     with self.assertLogs(level="INFO") as logs:
-      export_lib.export(
-          export_lib.BenchmarkData(
-              spec_name="test_model",
-              platform=target_lib.Platform.V7_1X1X1,
-              framework=mode_lib.Framework.TORCH,
-              run_mode=common.RunMode.COMPILED,
-              succeeded=True,
-              metrics=perf_metrics,
-          )
+      export_lib.export_result(
+          result_lib.Measured(perf_metrics),
+          spec_name="test_model",
+          platform=target_lib.Platform.V7_1X1X1,
+          framework=run_mode_lib.Framework.TORCH,
+          run_mode=run_mode_lib.RunMode.COMPILED,
       )
 
     self.assertLen(self.mlcompass.uploaded, 1)
@@ -443,15 +338,12 @@ class ExportTest(seed_test_utils.RepeatableTest):
     )
 
     with self.assertLogs(level="INFO") as logs:
-      export_lib.export(
-          export_lib.BenchmarkData(
-              spec_name="test_model",
-              platform=target_lib.Platform.V7_1X1X1,
-              framework=mode_lib.Framework.TORCH,
-              run_mode=common.RunMode.COMPILED,
-              succeeded=True,
-              metrics=perf_metrics,
-          )
+      export_lib.export_result(
+          result_lib.Measured(perf_metrics),
+          spec_name="test_model",
+          platform=target_lib.Platform.V7_1X1X1,
+          framework=run_mode_lib.Framework.TORCH,
+          run_mode=run_mode_lib.RunMode.COMPILED,
       )
 
     (line,) = _result_lines(logs.output)
@@ -503,28 +395,23 @@ class ResultLogTest(seed_test_utils.RepeatableTest):
 
   @mock.patch.object(export_adapter, "export_benchmark_results", autospec=True)
   def test_failure_exports_its_reason(self, mock_export_benchmark_results):
-    spec = types.SimpleNamespace(name="model", microbenchmark_name=None)
     with self.assertLogs(level="INFO") as logs:
-      export_lib.export(
-          export_lib.make_benchmark_data(
-              spec,
-              platform=target_lib.Platform.V7_1X1X1,
-              framework=mode_lib.Framework.TORCH,
-              run_mode=common.RunMode.COMPILED,
-              succeeded=False,
-              failure_reason="RuntimeError: out of memory",
-          )
+      export_lib.export_result(
+          result_lib.Failed(reason="RuntimeError: out of memory"),
+          spec_name="model",
+          platform=target_lib.Platform.V7_1X1X1,
+          framework=run_mode_lib.Framework.TORCH,
+          run_mode=run_mode_lib.RunMode.COMPILED,
       )
-      export_lib.export(
-          export_lib.make_benchmark_data(
-              spec,
-              platform=target_lib.Platform.V7_1X1X1,
-              framework=mode_lib.Framework.TORCH,
-              run_mode=common.RunMode.COMPILED,
-              succeeded=True,
+      export_lib.export_result(
+          result_lib.Measured(
               metrics=metrics_lib.PerformanceMetrics(),
-              failure_reason="ignored on success",
-          )
+              teardown_error="ignored on success",
+          ),
+          spec_name="model",
+          platform=target_lib.Platform.V7_1X1X1,
+          framework=run_mode_lib.Framework.TORCH,
+          run_mode=run_mode_lib.RunMode.COMPILED,
       )
 
     self.assertEqual(
@@ -550,14 +437,12 @@ class ResultLogTest(seed_test_utils.RepeatableTest):
       self, mock_export_benchmark_results
   ):
     with self.assertLogs(level="INFO") as logs:
-      export_lib.export(
-          export_lib.make_benchmark_data(
-              types.SimpleNamespace(name="model", microbenchmark_name=None),
-              platform=target_lib.Platform.V7_1X1X1,
-              framework=mode_lib.Framework.TORCH,
-              run_mode=common.RunMode.COMPILED,
-              succeeded=False,
-          )
+      export_lib.export_result(
+          result_lib.Failed(reason="RuntimeError: boom"),
+          spec_name="model",
+          platform=target_lib.Platform.V7_1X1X1,
+          framework=run_mode_lib.Framework.TORCH,
+          run_mode=run_mode_lib.RunMode.COMPILED,
       )
 
     kwargs = mock_export_benchmark_results.call_args.kwargs
@@ -568,28 +453,6 @@ class ResultLogTest(seed_test_utils.RepeatableTest):
     self.assertEqual((record["status"], record["metrics"]), ("failed", {}))
 
   @mock.patch.object(export_adapter, "export_benchmark_results")
-  def test_measured_failure_still_exports_its_metrics(
-      self, mock_export_benchmark_results
-  ):
-    perf_metrics = metrics_lib.PerformanceMetrics(
-        e2e_wall_time_seconds=2.0, post_warmup_step_time_seconds=0.5
-    )
-    export_lib.export(
-        export_lib.BenchmarkData(
-            spec_name="model",
-            platform=target_lib.Platform.V7_1X1X1,
-            framework=mode_lib.Framework.TORCH,
-            run_mode=common.RunMode.COMPILED,
-            succeeded=False,
-            metrics=perf_metrics,
-        )
-    )
-
-    kwargs = mock_export_benchmark_results.call_args.kwargs
-    self.assertEqual(kwargs["metrics"], perf_metrics.metric_map())
-    self.assertEqual(kwargs["wall_time"], 2.0)
-
-  @mock.patch.object(export_adapter, "export_benchmark_results")
   def test_export_logs_structured_json_records(self, unused_mock_export):
     perf_metrics = metrics_lib.PerformanceMetrics(
         e2e_wall_time_seconds=10.0,
@@ -598,39 +461,29 @@ class ResultLogTest(seed_test_utils.RepeatableTest):
         post_warmup_run_session_xprof_url="http://xprof/post_warmup",
     )
     with self.assertLogs(level="INFO") as logs:
-      export_lib.export(
-          export_lib.BenchmarkData(
-              spec_name="model",
-              platform=target_lib.Platform.V7_2X2X1,
-              framework=mode_lib.Framework.TORCH,
-              run_mode=common.RunMode.COMPILED,
-              succeeded=True,
-              metrics=perf_metrics,
-              microbenchmark_name="prefill",
-          )
+      export_lib.export_result(
+          result_lib.Measured(perf_metrics),
+          spec_name="model",
+          platform=target_lib.Platform.V7_2X2X1,
+          framework=run_mode_lib.Framework.TORCH,
+          run_mode=run_mode_lib.RunMode.COMPILED,
+          microbenchmark_name="prefill",
       )
-      export_lib.export(
-          export_lib.BenchmarkData(
-              spec_name="model",
-              platform=target_lib.Platform.B200_1,
-              framework=mode_lib.Framework.TORCH,
-              run_mode=common.RunMode.EAGER_DEFAULT,
-              succeeded=False,
-              metrics=metrics_lib.PerformanceMetrics(),
-          )
+      export_lib.export_result(
+          result_lib.Failed(reason="RuntimeError: boom"),
+          spec_name="model",
+          platform=target_lib.Platform.B200_1,
+          framework=run_mode_lib.Framework.TORCH,
+          run_mode=run_mode_lib.RunMode.EAGER_DEFAULT,
       )
-      export_lib.export(
-          export_lib.BenchmarkData(
-              spec_name="model",
-              platform=target_lib.Platform.B200_1,
-              framework=mode_lib.Framework.TORCH,
-              run_mode=common.RunMode.COMPILED,
-              succeeded=True,
-              metrics=metrics_lib.PerformanceMetrics(),
-              microbenchmark_name="bs64",
-              batch_size=64,
-              out_of_memory=True,
-          )
+      export_lib.export_result(
+          result_lib.OutOfMemory(),
+          spec_name="model",
+          platform=target_lib.Platform.B200_1,
+          framework=run_mode_lib.Framework.TORCH,
+          run_mode=run_mode_lib.RunMode.COMPILED,
+          microbenchmark_name="bs64",
+          batch_size=64,
       )
 
     ok, failed, oom = self._read_results(logs.output)
@@ -654,7 +507,7 @@ class ResultLogTest(seed_test_utils.RepeatableTest):
     self.assertIsNone(failed["warmup_xprof_url"])
     self.assertEqual(
         failed["test_name"],
-        f"torch_tpu/b200_1/model/{common.RunMode.EAGER_DEFAULT.value}/torch",
+        f"torch_tpu/b200_1/model/{run_mode_lib.RunMode.EAGER_DEFAULT.value}/torch",
     )
     self.assertEqual((oom["status"], oom["succeeded"]), ("oom", True))
     self.assertEqual(oom["metrics"], {"out_of_memory": 1.0, "batch_size": 64.0})
@@ -666,8 +519,8 @@ class ResultLogTest(seed_test_utils.RepeatableTest):
       export_lib.export_skip(
           spec_name="model",
           platform=target_lib.Platform.V7_1X1X1,
-          framework=mode_lib.Framework.TORCH,
-          run_mode=common.RunMode.COMPILED,
+          framework=run_mode_lib.Framework.TORCH,
+          run_mode=run_mode_lib.RunMode.COMPILED,
       )
 
     (skipped,) = self._read_results(logs.output)
@@ -679,39 +532,42 @@ class ResultLogTest(seed_test_utils.RepeatableTest):
         skipped["test_name"], "torch_tpu/v7_1x1x1/model/compiled/torch"
     )
 
-  @mock.patch.object(export_adapter, "export_benchmark_skip")
-  def test_export_known_failure_skip_logs_nothing_for_other_skips(
-      self, mock_export_benchmark_skip
+  @mock.patch.object(export_adapter, "export_benchmark_skip", autospec=True)
+  @mock.patch.object(export_adapter, "export_benchmark_results", autospec=True)
+  def test_unexported_outcomes_log_nothing(
+      self, mock_export_benchmark_results, mock_export_benchmark_skip
   ):
-    with (
-        mock.patch.object(known_failures, "KNOWN_FAILURES", ()),
-        self.assertNoLogs(level="INFO"),
-    ):
-      export_lib.export_known_failure_skip(
-          spec_name="model",
-          platform=target_lib.Platform.V7_1X1X1,
-          framework=mode_lib.Framework.TORCH,
-          run_mode=common.RunMode.COMPILED,
-      )
+    with self.assertNoLogs(level="INFO"):
+      for outcome in (
+          result_lib.Skipped(reason="filtered", export_mode="none"),
+          result_lib.CompletedRemotely(),
+      ):
+        export_lib.export_result(
+            outcome,
+            spec_name="model",
+            platform=target_lib.Platform.V7_1X1X1,
+            framework=run_mode_lib.Framework.TORCH,
+            run_mode=run_mode_lib.RunMode.COMPILED,
+        )
+    mock_export_benchmark_results.assert_not_called()
     mock_export_benchmark_skip.assert_not_called()
 
   @mock.patch.object(export_adapter, "export_benchmark_results")
   def test_export_logs_non_finite_metrics_as_null(self, unused_mock_export):
     with self.assertLogs(level="INFO") as logs:
-      export_lib.export(
-          export_lib.BenchmarkData(
-              spec_name="model",
-              platform=target_lib.Platform.CPU,
-              framework=mode_lib.Framework.TORCH,
-              run_mode=common.RunMode.COMPILED,
-              succeeded=True,
+      export_lib.export_result(
+          result_lib.Measured(
               metrics=metrics_lib.PerformanceMetrics(
                   post_warmup_step_time_seconds=float("nan"),
                   first_step_time_seconds=float("inf"),
                   warmup_overhead_seconds=float("-inf"),
                   peak_device_memory_mb=12.0,
-              ),
-          )
+              )
+          ),
+          spec_name="model",
+          platform=target_lib.Platform.CPU,
+          framework=run_mode_lib.Framework.TORCH,
+          run_mode=run_mode_lib.RunMode.COMPILED,
       )
 
     (line,) = _result_lines(logs.output)
@@ -733,15 +589,12 @@ class ResultLogTest(seed_test_utils.RepeatableTest):
         ),
         self.assertLogs(level="INFO") as logs,
     ):
-      export_lib.export(
-          export_lib.BenchmarkData(
-              spec_name="model",
-              platform=target_lib.Platform.CPU,
-              framework=mode_lib.Framework.TORCH,
-              run_mode=common.RunMode.COMPILED,
-              succeeded=True,
-              metrics=metrics_lib.PerformanceMetrics(),
-          )
+      export_lib.export_result(
+          result_lib.Measured(metrics_lib.PerformanceMetrics()),
+          spec_name="model",
+          platform=target_lib.Platform.CPU,
+          framework=run_mode_lib.Framework.TORCH,
+          run_mode=run_mode_lib.RunMode.COMPILED,
       )
     # The results still reach the export adapter.
     mock_export.assert_called_once()
@@ -759,15 +612,12 @@ class ResultLogTest(seed_test_utils.RepeatableTest):
             RuntimeError, "adapter failed"
         ),
     ):
-      export_lib.export(
-          export_lib.BenchmarkData(
-              spec_name="model",
-              platform=target_lib.Platform.CPU,
-              framework=mode_lib.Framework.TORCH,
-              run_mode=common.RunMode.COMPILED,
-              succeeded=True,
-              metrics=metrics_lib.PerformanceMetrics(),
-          )
+      export_lib.export_result(
+          result_lib.Measured(metrics_lib.PerformanceMetrics()),
+          spec_name="model",
+          platform=target_lib.Platform.CPU,
+          framework=run_mode_lib.Framework.TORCH,
+          run_mode=run_mode_lib.RunMode.COMPILED,
       )
     (record,) = self._read_results(logs.output)
     self.assertEqual(record["spec_name"], "model")

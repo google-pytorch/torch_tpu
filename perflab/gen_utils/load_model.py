@@ -17,9 +17,9 @@ import functools
 from typing import Any
 
 import torch
-from perflab import context as context_lib
 from perflab import model_helpers
-from perflab import torch_device_ops
+from perflab.core import context as context_lib
+from perflab.frameworks.torch import torch_device_ops
 
 
 def _set_config_dtype(config: Any, dtype: torch.dtype) -> None:
@@ -105,7 +105,9 @@ def default_load_model(
   # models, so the workloads of generated benchmarks declare no `seq_len`.
   seq_len = 128 if ctx.run_scope == context_lib.RunScope.PRESUBMIT else 2048
 
-  registry = model_helpers.get_module_registry()
+  registry = model_helpers.get_module_registry(
+      use_weights_cache=not ctx.fake_tensor_smoke
+  )
   dtype = torch_device_ops.get_torch_dtype(ctx.dtype)
 
   def modify_config_hook(config: Any) -> Any:

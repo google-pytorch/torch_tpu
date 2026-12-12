@@ -17,12 +17,12 @@
 from typing import Any
 
 import torch
-from perflab import context as context_lib
 from perflab import model_helpers
-from perflab import registry as registry_lib
-from perflab import step_lib
-from perflab import torch_device_ops
-from perflab import workload as workload_lib
+from perflab.core import context as context_lib
+from perflab.core import descriptors
+from perflab.core import registry as registry_lib
+from perflab.core import workload as workload_lib
+from perflab.frameworks.torch import torch_device_ops
 
 
 def _load_hf_whisper(
@@ -44,7 +44,9 @@ def _load_hf_whisper(
         config.decoder_layers = num_layers
     return config
 
-  registry = model_helpers.get_module_registry()
+  registry = model_helpers.get_module_registry(
+      use_weights_cache=not ctx.fake_tensor_smoke
+  )
   module_spec = registry.get_module_spec(
       "transformers",
       model_name,
@@ -88,8 +90,8 @@ def _load_hf_whisper(
   return model, inputs
 
 
-@registry_lib.register_benchmark(
-    stepper=step_lib.StepperType.FORWARD,
+@registry_lib.benchmark(
+    step=descriptors.Forward(),
     presubmit=registry_lib.PresubmitPolicy.RUN,
     workload=registry_lib.scoped_workload(
         full=workload_lib.Workload(16, 448),
@@ -114,11 +116,11 @@ def whisper_large_v3_forward(ctx: context_lib.Context):
       seq_len=seq_len,
       num_layers=num_layers,
   )
-  return model, (), inputs
+  return descriptors.ModelInputs(model=model, kwargs=inputs)
 
 
-@registry_lib.register_benchmark(
-    stepper=step_lib.StepperType.FORWARD,
+@registry_lib.benchmark(
+    step=descriptors.Forward(),
     presubmit=registry_lib.PresubmitPolicy.RUN,
     workload=registry_lib.scoped_workload(
         full=workload_lib.Workload(16, 448),
@@ -138,4 +140,4 @@ def whisper_base_forward(ctx: context_lib.Context):
       batch_size=batch_size,
       seq_len=seq_len,
   )
-  return model, (), inputs
+  return descriptors.ModelInputs(model=model, kwargs=inputs)

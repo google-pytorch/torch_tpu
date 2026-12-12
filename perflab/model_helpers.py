@@ -20,8 +20,7 @@ import typing
 from typing import Any
 
 import torch
-from perflab import context as context_lib
-from perflab import mode as mode_lib
+from perflab.core import context as context_lib
 
 if typing.TYPE_CHECKING:
   from tests import module_registry
@@ -44,8 +43,7 @@ def is_presubmit_smoke(ctx: context_lib.Context) -> bool:
     ctx: The benchmark context.
   """
   return (
-      ctx.run_scope is context_lib.RunScope.PRESUBMIT
-      and mode_lib.fake_tensor_smoke_enabled()
+      ctx.run_scope is context_lib.RunScope.PRESUBMIT and ctx.fake_tensor_smoke
   )
 
 
@@ -81,19 +79,21 @@ def get_vocab_size(config: Any, default: int = 128256) -> int:
 
 
 @functools.cache
-def get_module_registry() -> "module_registry.ModuleRegistry":
-  """Returns a cached ModuleRegistry instance.
+def get_module_registry(
+    use_weights_cache: bool = True,
+) -> "module_registry.ModuleRegistry":
+  """Returns a cached ModuleRegistry instance keyed on `use_weights_cache`.
 
-  Under `--fake_tensor_mode`, the registry has no weights cache directory: it
-  reads model configs from the in-tree resources and otherwise falls back to
-  GCS as usual.
+  When `use_weights_cache` is False (e.g. under `--fake_tensor_mode`), the
+  registry has no weights cache directory: it reads model configs from the
+  in-tree resources and otherwise falls back to GCS as usual.
   """
   # Imported lazily rather than at module scope. Importing module_registry
   # is likely to probe the CUDA driver at import time and thereby
   # poisons fork() for CUDA.
   from tests import module_registry  # pylint: disable=g-import-not-at-top
 
-  if mode_lib.fake_tensor_smoke_enabled():
+  if not use_weights_cache:
     # FakeTensorMode never loads weights, and reading the weights cache
     # directory made the CPU smoke shards time out: the registry falls back only
     # on a clean miss, not on a timeout, and raises if the directory is missing.
@@ -110,6 +110,8 @@ def load_hf_llm(
     batch_size: int = 1,
     modify_config_hook: Callable[[Any], Any] | None = None,
     keep_vision_inputs: bool = False,
+    *,
+    use_weights_cache: bool = True,
 ) -> tuple[torch.nn.Module, dict[str, Any]]:
   """Loads a HuggingFace LLM and prepares inputs for benchmarking.
 
@@ -124,11 +126,13 @@ def load_hf_llm(
     keep_vision_inputs: Whether to keep the `pixel_values` and
       `image_position_ids` sample inputs. Vision and vision-language models need
       them; they are dropped by default.
+    use_weights_cache: Whether `ModuleRegistry` should read the shared weights
+      cache directory (set to `not ctx.fake_tensor_smoke`).
 
   Returns:
     A tuple of (model, inputs dictionary).
   """
-  registry = get_module_registry()
+  registry = get_module_registry(use_weights_cache=use_weights_cache)
 
   module_spec = registry.get_module_spec(
       "transformers",

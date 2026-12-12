@@ -47,7 +47,7 @@ internal_target(
     name = "torchtitan_batching",
     srcs = ["torchtitan_batching.py"],
     deps = [
-        "//perflab:target",
+        "//perflab/core:target",
         "//shims/torch:pytorch",
         "//shims/torchtitan/experiments/tpu:utils",  # buildcleaner: keep
         "//shims/torchtitan/models",

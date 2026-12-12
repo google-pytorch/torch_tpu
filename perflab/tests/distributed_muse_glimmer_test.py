@@ -21,8 +21,8 @@ from torch import nn
 import torch.multiprocessing as mp
 from torch_tpu._internal.utils import test_utils
 from torch_tpu._internal.distributed import multiprocessing
-from perflab import context as context_lib
-from perflab import target as target_lib
+from perflab.core import context as context_lib
+from perflab.core import target as target_lib
 from perflab.distributed_models import muse_glimmer
 from perflab.model_utils import torchtitan_batching
 from perflab.model_utils import torchtitan_muse_glimmer
@@ -114,7 +114,7 @@ class DistributedMuseGlimmerBenchmarkTest(
       with self.assertRaisesRegex(
           target_lib.UnsupportedBenchmark, "not supported on platform"
       ):
-        muse_glimmer.muse_glimmer_30b_4_layers_simple_fsdp_training(ctx)
+        muse_glimmer.muse_glimmer_30b_4_layers_simple_fsdp_training.factory(ctx)
 
   def test_requires_initialized_process_group(self):
     ctx = context_lib.Context(
@@ -124,7 +124,7 @@ class DistributedMuseGlimmerBenchmarkTest(
     with self.assertRaisesRegex(
         target_lib.UnsupportedBenchmark, "initialized torch.distributed"
     ):
-      muse_glimmer.muse_glimmer_30b_4_layers_simple_fsdp_training(ctx)
+      muse_glimmer.muse_glimmer_30b_4_layers_simple_fsdp_training.factory(ctx)
 
   def test_cross_entropy_loss(self):
     logits = torch.randn(5, 7, dtype=torch.bfloat16)

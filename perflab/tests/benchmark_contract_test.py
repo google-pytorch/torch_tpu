@@ -22,9 +22,8 @@ that otherwise only show up in the nightly benchmark runs.
 
 from collections.abc import Set
 from absl.testing import absltest
-from perflab import common
-from perflab import mode as mode_lib
-from perflab import target as target_lib
+from perflab.core import mode as mode_lib
+from perflab.core import target as target_lib
 from perflab.gen_utils import gen_utils
 from perflab.models import gen_benchmarks
 from tests import seed_test_utils
@@ -126,7 +125,7 @@ class BenchmarkContractTest(seed_test_utils.RepeatableTest):
     )
 
   def test_skipped_run_modes_are_run_modes(self):
-    run_modes = {run_mode.value for run_mode in common.RunMode}
+    run_modes = {run_mode.value for run_mode in mode_lib.RunMode}
     for name, config in gen_utils._GEN_MODEL_CONFIGS.items():  # pylint: disable=protected-access
       with self.subTest(name):
         self.assertContainsSubset(config.skipped_run_modes, run_modes)

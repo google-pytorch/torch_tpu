@@ -19,7 +19,7 @@ from typing import Any
 
 import torch
 from torch import nn
-from perflab import target as target_lib
+from perflab.core import target as target_lib
 from torchtitan.models.common import attention as common_attention
 
 

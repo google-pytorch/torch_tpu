@@ -26,17 +26,18 @@ The CPU tests run a real torch.compile (Inductor). The TPU backend cannot run
 on CPU, so for TPU targets only the selected backend object is checked.
 """
 
+import ast
+import inspect
 from unittest import mock
 from absl.testing import absltest
-from absl.testing import flagsaver
 import torch
 from torch import nn
 from torch_tpu._internal import compile as torch_tpu_compile
 from torch_tpu._internal.utils import test_utils
-from perflab import compile as compile_lib
-from perflab import context as context_lib
-from perflab import flags as flags_lib
-from perflab import target as target_lib
+from perflab.core import compile as compile_lib
+from perflab.core import descriptors
+from perflab.core import target as target_lib
+from perflab.frameworks.torch import torch_compile
 from tests import seed_test_utils
 
 
@@ -98,8 +99,10 @@ class CompileConfigTest(seed_test_utils.RepeatableTest):
     model = nn.Linear(4, 3)
     x = torch.randn(2, 4)
 
-    compiled = compile_lib.CompileConfig(scope=compile_lib.Scope.MODEL).apply(
-        model, self.cpu
+    compiled = torch_compile.apply(
+        compile_lib.CompileConfig(scope=compile_lib.Scope.MODEL),
+        model,
+        self.cpu,
     )
 
     test_utils.assert_close(compiled(x), model(x))
@@ -108,23 +111,27 @@ class CompileConfigTest(seed_test_utils.RepeatableTest):
   def test_apply_compiles_step_callable_matching_eager(self):
     x = torch.randn(3, 5)
 
-    compiled = compile_lib.CompileConfig(scope=compile_lib.Scope.STEP).apply(
-        _project, self.cpu
+    compiled = torch_compile.apply(
+        compile_lib.CompileConfig(scope=compile_lib.Scope.STEP),
+        _project,
+        self.cpu,
     )
 
     test_utils.assert_close(compiled(x), _project(x))
     self.assertEqual(_unique_graphs(), 1)
 
   def test_fullgraph_rejects_graph_break(self):
-    compiled = compile_lib.CompileConfig(fullgraph=True).apply(
-        _with_graph_break, self.cpu
+    compiled = torch_compile.apply(
+        compile_lib.CompileConfig(fullgraph=True), _with_graph_break, self.cpu
     )
 
     with self.assertRaises(torch._dynamo.exc.Unsupported):  # pylint: disable=protected-access  # ASSERT_RAISES_OK=benchmark
       compiled(torch.ones(2, 5))
 
   def test_default_allows_graph_break(self):
-    compiled = compile_lib.CompileConfig().apply(_with_graph_break, self.cpu)
+    compiled = torch_compile.apply(
+        compile_lib.CompileConfig(), _with_graph_break, self.cpu
+    )
 
     x = torch.ones(2, 5)
     test_utils.assert_close(compiled(x), _with_graph_break(x))
@@ -137,8 +144,8 @@ class CompileConfigTest(seed_test_utils.RepeatableTest):
       with self.subTest(dynamic=dynamic):
         torch._dynamo.reset()  # pylint: disable=protected-access
         torch._dynamo.utils.counters.clear()  # pylint: disable=protected-access
-        compiled = compile_lib.CompileConfig(dynamic=dynamic).apply(
-            _project, self.cpu
+        compiled = torch_compile.apply(
+            compile_lib.CompileConfig(dynamic=dynamic), _project, self.cpu
         )
         for rows in (2, 3, 4):
           x = torch.randn(rows, 5)
@@ -147,46 +154,46 @@ class CompileConfigTest(seed_test_utils.RepeatableTest):
 
   def test_cpu_selects_inductor_and_configures_it(self):
     with torch._inductor.config.patch(compile_threads=8):  # pylint: disable=protected-access
-      backend = compile_lib.CompileConfig().select_backend(self.cpu)
+      backend = torch_compile.select_backend(
+          compile_lib.CompileConfig(), self.cpu
+      )
       self.assertEqual(torch._inductor.config.compile_threads, 1)  # pylint: disable=protected-access
     self.assertEqual(backend, "inductor")
 
   def test_cuda_selects_inductor(self):
     target = target_lib.make_target(target_lib.Platform.B200_1)
     self.assertEqual(
-        compile_lib.CompileConfig().select_backend(target), "inductor"
+        torch_compile.select_backend(compile_lib.CompileConfig(), target),
+        "inductor",
     )
 
-  def test_cuda_batch_sweep_turns_on_max_autotune_only(self):
+  def test_cuda_max_autotune_turns_on_max_autotune_only(self):
     target = target_lib.make_target(target_lib.Platform.B200_1)
-    for batch_sweep in (False, True):
+    for max_autotune in (False, True):
       with (
-          self.subTest(batch_sweep=batch_sweep),
+          self.subTest(max_autotune=max_autotune),
           _inductor_autotune_and_cudagraphs_off(),
-          flagsaver.flagsaver(
-              (context_lib.RUN_SCOPE, context_lib.RunScope.FULL),
-              (flags_lib.BATCH_SWEEP, batch_sweep),
-          ),
       ):
         self.assertEqual(
-            compile_lib.CompileConfig().select_backend(target), "inductor"
+            torch_compile.select_backend(
+                compile_lib.CompileConfig(), target, max_autotune=max_autotune
+            ),
+            "inductor",
         )
-        self.assertIs(torch._inductor.config.max_autotune, batch_sweep)  # pylint: disable=protected-access
+        self.assertIs(torch._inductor.config.max_autotune, max_autotune)  # pylint: disable=protected-access
         # CUDA graphs stay off: they make the peak device memory unreliable.
         self.assertFalse(torch._inductor.config.triton.cudagraphs)  # pylint: disable=protected-access
 
-  def test_batch_sweep_leaves_non_cuda_compiles_alone(self):
+  def test_max_autotune_leaves_non_cuda_compiles_alone(self):
     for platform in (target_lib.Platform.CPU, target_lib.Platform.V5E_1X1):
       with (
           self.subTest(platform=platform),
           _inductor_autotune_and_cudagraphs_off(),
-          flagsaver.flagsaver(
-              (context_lib.RUN_SCOPE, context_lib.RunScope.FULL),
-              (flags_lib.BATCH_SWEEP, True),
-          ),
       ):
-        compile_lib.CompileConfig().select_backend(
-            target_lib.make_target(platform)
+        torch_compile.select_backend(
+            compile_lib.CompileConfig(),
+            target_lib.make_target(platform),
+            max_autotune=True,
         )
         self.assertFalse(torch._inductor.config.max_autotune)  # pylint: disable=protected-access
         self.assertFalse(torch._inductor.config.triton.cudagraphs)  # pylint: disable=protected-access
@@ -202,8 +209,8 @@ class CompileConfigTest(seed_test_utils.RepeatableTest):
         (False, False),
     ):
       with self.subTest(dynamic=dynamic):
-        backend = compile_lib.CompileConfig(dynamic=dynamic).select_backend(
-            target
+        backend = torch_compile.select_backend(
+            compile_lib.CompileConfig(dynamic=dynamic), target
         )
         self.assertIsInstance(backend, torch_tpu_compile.TpuBackend)
         self.assertIs(backend._dynamism, expected_dynamism)  # pylint: disable=protected-access
@@ -219,10 +226,10 @@ class CompileConfigTest(seed_test_utils.RepeatableTest):
         mock.patch("torch.compile") as tc,
         mock.patch("torch_tpu._internal.compile.TpuBackend"),
     ):
-      cfg.apply(step, cpu)
+      torch_compile.apply(cfg, step, cpu)
       self.assertIs(tc.call_args.args[0], step)
 
-      cfg.apply(step, tpu)
+      torch_compile.apply(cfg, step, tpu)
       self.assertIs(tc.call_args.args[0].__wrapped__, step)
 
   def test_spmd_safe_wraps_module_forward_on_tpu(self):
@@ -236,7 +243,7 @@ class CompileConfigTest(seed_test_utils.RepeatableTest):
         mock.patch("torch.compile") as tc,
         mock.patch("torch_tpu._internal.compile.TpuBackend"),
     ):
-      cfg.apply(model, tpu)
+      torch_compile.apply(cfg, model, tpu)
     self.assertEqual(model.forward.__wrapped__, orig_forward)
     self.assertIs(tc.call_args.args[0], model)
 
@@ -250,12 +257,41 @@ class CompileConfigTest(seed_test_utils.RepeatableTest):
         mock.patch("torch.compile") as tc,
         mock.patch("torch_tpu._internal.compile.TpuBackend"),
     ):
-      compile_lib.CompileConfig().apply(step, tpu)
+      torch_compile.apply(compile_lib.CompileConfig(), step, tpu)
       self.assertIs(tc.call_args.args[0], step)
 
-      compile_lib.CompileConfig(scope=compile_lib.Scope.MODEL).apply(model, tpu)
+      torch_compile.apply(
+          compile_lib.CompileConfig(scope=compile_lib.Scope.MODEL), model, tpu
+      )
       self.assertIs(tc.call_args.args[0], model)
     self.assertNotIn("forward", vars(model))
+
+  def test_compile_and_descriptors_have_no_framework_imports(self):
+    forbidden_roots = {"torch", "jax"}
+    forbidden_names = {"xprof_adapter"}
+    for module in (compile_lib, descriptors):
+      tree = ast.parse(inspect.getsource(module))
+      imported = set()
+      for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+          for alias in node.names:
+            parts = alias.name.split(".")
+            if parts[0] in forbidden_roots:
+              imported.add(parts[0])
+            imported.update(forbidden_names.intersection(parts))
+        elif isinstance(node, ast.ImportFrom):
+          if node.module:
+            parts = node.module.split(".")
+            if parts[0] in forbidden_roots:
+              imported.add(parts[0])
+            imported.update(forbidden_names.intersection(parts))
+          for alias in node.names:
+            if alias.name in forbidden_names:
+              imported.add(alias.name)
+      self.assertEmpty(
+          imported,
+          f"{module.__name__} imported forbidden module(s): {sorted(imported)}",
+      )
 
 
 if __name__ == "__main__":

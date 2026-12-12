@@ -15,9 +15,9 @@
 """Unit tests for the distributed Qwen3.5-397B-A17B benchmark."""
 
 from absl.testing import absltest
-from perflab import context as context_lib
-from perflab import registry as registry_lib
-from perflab import target as target_lib
+from perflab.core import context as context_lib
+from perflab.core import registry as registry_lib
+from perflab.core import target as target_lib
 from perflab.distributed_models import qwen
 from tests import seed_test_utils
 
@@ -25,11 +25,13 @@ from tests import seed_test_utils
 class DistributedQwenBenchmarkTest(seed_test_utils.RepeatableTest):
 
   def test_qwen3_5_397b_registered(self):
-    self.assertIn("qwen3_5_397b_a17b_forward", registry_lib.REGISTRY)
+    spec = qwen.qwen3_5_397b_a17b_forward
+    self.assertIsInstance(spec, registry_lib.BenchmarkSpec)
+    self.assertEqual(spec.name, "qwen3_5_397b_a17b_forward")
 
   def test_qwen3_5_397b_replica_spans_all_devices(self):
     # The model is split across all devices, so there is one replica.
-    spec = registry_lib.REGISTRY["qwen3_5_397b_a17b_forward"]
+    spec = qwen.qwen3_5_397b_a17b_forward
     for world_size in (8, 16, 32):
       with self.subTest(world_size=world_size):
         self.assertEqual(spec.devices_per_replica(world_size), world_size)
@@ -44,7 +46,7 @@ class DistributedQwenBenchmarkTest(seed_test_utils.RepeatableTest):
         with self.assertRaises(  # ASSERT_RAISES_OK=Unsupported platform check.
             target_lib.UnsupportedBenchmark
         ):
-          qwen.qwen3_5_397b_a17b_forward(ctx)
+          qwen.qwen3_5_397b_a17b_forward.factory(ctx)
 
   def test_qwen3_5_397b_requires_initialized_process_group(self):
     ctx = context_lib.Context(
@@ -54,7 +56,7 @@ class DistributedQwenBenchmarkTest(seed_test_utils.RepeatableTest):
     with self.assertRaisesRegex(  # ASSERT_RAISES_OK=Process group check.
         target_lib.UnsupportedBenchmark, "initialized torch.distributed"
     ):
-      qwen.qwen3_5_397b_a17b_forward(ctx)
+      qwen.qwen3_5_397b_a17b_forward.factory(ctx)
 
 
 if __name__ == "__main__":
