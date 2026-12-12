@@ -51,6 +51,7 @@
 #include "csrc/eager/device_buffer.h"
 #include "csrc/eager/device_buffer_utils.h"
 #include "csrc/eager/eager_mode.h"
+#include "csrc/eager/events_queue.h"
 #include "csrc/eager/graph_capture_state.h"
 #include "csrc/eager/storage_slot.h"
 #include "csrc/ops/op_names.h"
@@ -101,6 +102,45 @@ struct PreexistingCapturedStorage {
   std::optional<DeviceBufferRef> placeholder;
 };
 
+struct StorageWriteOrigin {
+  uint64_t write_id = 0;
+  StreamId stream_id = 0;
+};
+
+struct CrossStreamReadKey {
+  uint64_t write_id = 0;
+  StreamId reader_stream_id = 0;
+
+  bool operator==(const CrossStreamReadKey& other) const {
+    return write_id == other.write_id &&
+           reader_stream_id == other.reader_stream_id;
+  }
+
+  template <typename H>
+  friend H AbslHashValue(H h, const CrossStreamReadKey& key) {
+    return H::combine(std::move(h), key.write_id, key.reader_stream_id);
+  }
+};
+
+struct CapturedStorageWriteTracking {
+  c10::DeviceIndex device_index = 0;
+  StreamId stream_id = 0;
+  std::optional<uint64_t> prior_cross_stream_write_id;
+  StorageWriteMarker write_marker;
+};
+
+void EmitCapturedStorageEvents(CapturedStorageWriteTracking events) {
+  if (events.prior_cross_stream_write_id.has_value()) {
+    RecordCapturedWorkItem(
+        events.device_index, events.stream_id,
+        StorageReadMarker{.write_id = *events.prior_cross_stream_write_id});
+  }
+  if (events.write_marker.write_id != 0) {
+    RecordCapturedWorkItem(events.device_index, events.stream_id,
+                           std::move(events.write_marker));
+  }
+}
+
 // Tracks the tensor storages accessed during the process-wide active graph
 // capture. Every tracked c10::StorageImpl is held by a strong reference until
 // tracking ends, so that its address cannot be reused by a different storage.
@@ -123,6 +163,22 @@ struct GraphCaptureStorageState {
   // Maps the placeholders standing for the contents of the pinned CPU tensors
   // that capture copied to the device to these tensors.
   absl::flat_hash_map<DeviceBufferRef, at::Tensor> host_inputs;
+  // Monotonic ID and latest capturing stream for each tracked storage write
+  // during capture (covering direct overwrites, `resize_()`, and `DataPtr`
+  // replacements), used to catch unsynchronized cross-stream RAW and WAW
+  // storage accesses without splitting surrounding deferred ops.
+  // Write-after-read (WAR) is not tracked because writing a storage swaps its
+  // `DeviceBufferRef` slot rather than mutating an earlier read's immutable
+  // `DeviceBufferList` in place, so earlier reads keep their captured buffer
+  // intact.
+  uint64_t next_storage_write_id = 0;
+  absl::flat_hash_map<const c10::StorageImpl*, StorageWriteOrigin>
+      storage_last_write;
+  // Deduplicates `StorageReadMarker` emissions per `(write_id, reader_stream)`
+  // pair: queue vector clocks advance monotonically on a stream, so once one
+  // marker checks visibility of `write_id` on that stream, repeated reads of
+  // the same `write_id` on the same stream cannot be weaker.
+  absl::flat_hash_set<CrossStreamReadKey> recorded_cross_stream_reads;
 };
 
 // Validates that both the thread's current stream and the active stream on
@@ -213,38 +269,53 @@ class ActiveCaptureStorage {
   absl::StatusOr<DeviceBufferRef> ReadStorageSlot(
       const c10::Storage& storage, const internal::CaptureReadMode read_mode)
       ABSL_LOCKS_EXCLUDED(mu_) {
-    absl::MutexLock lock(mu_);
-    if (read_mode != internal::CaptureReadMode::kTrackCapture ||
-        !HasActiveCaptureLocked()) {
-      return internal::GetStorageSlot(storage);
-    }
-    if (GetEagerMode() == EagerMode::kInternalCompileFxGraph) {
-      DeviceBufferRef& slot = internal::GetStorageSlot(storage);
-      // Reject reads of capture-tracked tensors during FX sub-traces, while
-      // still allowing compile-mode placeholders (e.g. scan body operands)
-      // created before entering `kInternalCompileFxGraph`.
-      if (IsStorageTrackedLocked(storage) && !slot.is_placeholder()) {
-        return TensorAccessedByGraphCaptureError();
+    c10::DeviceIndex device_index = 0;
+    StreamId read_stream_id = 0;
+    std::optional<uint64_t> cross_stream_read_id;
+    std::optional<DeviceBufferRef> result;
+    {
+      absl::MutexLock lock(mu_);
+      if (read_mode != internal::CaptureReadMode::kTrackCapture ||
+          !HasActiveCaptureLocked()) {
+        return internal::GetStorageSlot(storage);
       }
-      return slot;
+      if (GetEagerMode() == EagerMode::kInternalCompileFxGraph) {
+        DeviceBufferRef& slot = internal::GetStorageSlot(storage);
+        // Reject reads of capture-tracked tensors during FX sub-traces, while
+        // still allowing compile-mode placeholders (e.g. scan body operands)
+        // created before entering `kInternalCompileFxGraph`.
+        if (IsStorageTrackedLocked(storage) && !slot.is_placeholder()) {
+          return TensorAccessedByGraphCaptureError();
+        }
+        return slot;
+      }
+      device_index = storage.device().index();
+      TT_RETURN_IF_ERROR(ValidateCaptureStreamForDevice(*state_, device_index));
+      TT_RET_CHECK(!c10::impl::cow::is_cow_data_ptr(storage.data_ptr()),
+                   error::kPythonNotImplementedError)
+          << "cannot read a copy-on-write tensor storage while capturing a "
+             "graph";
+      TT_RETURN_IF_ERROR(ValidateOwningStorageForCapture(storage));
+      DeviceBufferRef& slot = internal::GetStorageSlot(storage);
+      if (!IsTrackedLocked(storage, slot)) {
+        TT_ASSIGN_OR_RETURN(DeviceBufferRef placeholder,
+                            CreateCaptureInputPlaceholderLocked(slot));
+        TrackPreexistingLocked(storage, slot, placeholder);
+        // `state_->preexisting.back().initial_buffer` still retains `slot`, so
+        // `ReplaceSlotBuffer` does not destroy a buffer while holding `mu_`.
+        internal::ReplaceSlotBuffer(slot, std::move(placeholder));
+      }
+      read_stream_id = GetCurrentStreamId(device_index);
+      cross_stream_read_id = RecordCrossStreamStorageReadLocked(
+          storage.unsafeGetStorageImpl(), read_stream_id);
+      result.emplace(slot);
     }
-    TT_RETURN_IF_ERROR(
-        ValidateCaptureStreamForDevice(*state_, storage.device().index()));
-    TT_RET_CHECK(!c10::impl::cow::is_cow_data_ptr(storage.data_ptr()),
-                 error::kPythonNotImplementedError)
-        << "cannot read a copy-on-write tensor storage while capturing a "
-           "graph";
-    TT_RETURN_IF_ERROR(ValidateOwningStorageForCapture(storage));
-    DeviceBufferRef& slot = internal::GetStorageSlot(storage);
-    if (!IsTrackedLocked(storage, slot)) {
-      TT_ASSIGN_OR_RETURN(DeviceBufferRef placeholder,
-                          CreateCaptureInputPlaceholderLocked(slot));
-      TrackPreexistingLocked(storage, slot, placeholder);
-      // `state_->preexisting.back().initial_buffer` still retains `slot`, so
-      // `ReplaceSlotBuffer` does not destroy a buffer while holding `mu_`.
-      internal::ReplaceSlotBuffer(slot, std::move(placeholder));
+    if (cross_stream_read_id.has_value()) {
+      RecordCapturedWorkItem(
+          device_index, read_stream_id,
+          StorageReadMarker{.write_id = *cross_stream_read_id});
     }
-    return slot;
+    return std::move(*result);
   }
 
   // If capture is active, validates and writes `buffer_ref` into `storage`'s
@@ -254,29 +325,35 @@ class ActiveCaptureStorage {
       const c10::Storage& storage, DeviceBufferRef buffer_ref)
       ABSL_LOCKS_EXCLUDED(mu_) {
     std::optional<DeviceBufferRef> dropped_buffer;  // Drops after unlocking.
-    absl::MutexLock lock(mu_);
-    if (!HasActiveCaptureLocked()) {
-      return std::move(buffer_ref);
-    }
-    if (GetEagerMode() == EagerMode::kInternalCompileFxGraph) {
-      if (IsStorageTrackedLocked(storage)) {
-        return TensorAccessedByGraphCaptureError();
+    CapturedStorageWriteTracking write_events;
+    {
+      absl::MutexLock lock(mu_);
+      if (!HasActiveCaptureLocked()) {
+        return std::move(buffer_ref);
       }
-      return std::move(buffer_ref);
+      if (GetEagerMode() == EagerMode::kInternalCompileFxGraph) {
+        if (IsStorageTrackedLocked(storage)) {
+          return TensorAccessedByGraphCaptureError();
+        }
+        return std::move(buffer_ref);
+      }
+      const c10::DeviceIndex device_index = storage.device().index();
+      TT_RETURN_IF_ERROR(ValidateCaptureStreamForDevice(*state_, device_index));
+      TT_RET_CHECK(!c10::impl::cow::is_cow_data_ptr(storage.data_ptr()),
+                   error::kPythonNotImplementedError)
+          << "cannot write to a copy-on-write tensor storage while capturing a "
+             "graph";
+      TT_RETURN_IF_ERROR(ValidateOwningStorageForCapture(storage));
+      DeviceBufferRef& slot = internal::GetStorageSlot(storage);
+      if (!IsTrackedLocked(storage, slot)) {
+        TrackPreexistingLocked(storage, slot, /*placeholder=*/std::nullopt);
+      }
+      write_events =
+          TrackStorageWriteLocked(storage, device_index, &slot, buffer_ref);
+      dropped_buffer.emplace(
+          internal::ReplaceSlotBuffer(slot, std::move(buffer_ref)));
     }
-    TT_RETURN_IF_ERROR(
-        ValidateCaptureStreamForDevice(*state_, storage.device().index()));
-    TT_RET_CHECK(!c10::impl::cow::is_cow_data_ptr(storage.data_ptr()),
-                 error::kPythonNotImplementedError)
-        << "cannot write to a copy-on-write tensor storage while capturing a "
-           "graph";
-    TT_RETURN_IF_ERROR(ValidateOwningStorageForCapture(storage));
-    DeviceBufferRef& slot = internal::GetStorageSlot(storage);
-    if (!IsTrackedLocked(storage, slot)) {
-      TrackPreexistingLocked(storage, slot, /*placeholder=*/std::nullopt);
-    }
-    dropped_buffer.emplace(
-        internal::ReplaceSlotBuffer(slot, std::move(buffer_ref)));
+    EmitCapturedStorageEvents(std::move(write_events));
     return std::nullopt;
   }
 
@@ -344,9 +421,10 @@ class ActiveCaptureStorage {
   absl::Status ReplaceCreatedStorageDataPtr(const c10::Storage& storage,
                                             c10::DataPtr new_data_ptr)
       ABSL_LOCKS_EXCLUDED(mu_) {
-    // Declared before `lock` so the replaced `c10::DataPtr` (and any
+    // Declared before locking so the replaced `c10::DataPtr` (and any
     // underlying `DeviceBufferRef`/`PjRtBuffer`) drops after unlocking `mu_`.
     c10::DataPtr dropped_data_ptr;
+    CapturedStorageWriteTracking write_events;
     {
       absl::MutexLock lock(mu_);
       if (HasActiveCaptureLocked()) {
@@ -355,39 +433,57 @@ class ActiveCaptureStorage {
             return TensorAccessedByGraphCaptureError();
           }
         } else {
-          return ReplaceCreatedStorageDataPtrCapturedLocked(
-              storage, std::move(new_data_ptr), dropped_data_ptr);
+          TT_ASSIGN_OR_RETURN(write_events,
+                              TrackCreatedStorageDataPtrReplacementLocked(
+                                  storage, new_data_ptr));
         }
       }
+      // Move out the existing `DataPtr` before `set_data_ptr_noswap` so its
+      // deleter runs after `mu_` is released; `set_data_ptr_noswap` never
+      // invokes `maybe_materialize()` (avoiding re-entering `mu_` via COW
+      // materialization) and clears any stale materializer while keeping
+      // `storage.data_ptr()` synchronized with `End()`.
+      dropped_data_ptr = std::move(
+          storage.unsafeGetStorageImpl()->_mutable_data_ptr_no_checks());
+      internal::SetDataPtrNoSwapClearingMaterializer(storage,
+                                                     std::move(new_data_ptr));
     }
-    internal::SetDataPtrNoSwapClearingMaterializer(storage,
-                                                   std::move(new_data_ptr));
+    EmitCapturedStorageEvents(std::move(write_events));
     return absl::OkStatus();
   }
 
   absl::StatusOr<DeviceBufferRef> CreateHostInput(
       const at::Tensor& host, const c10::DeviceIndex device_index,
       std::optional<CustomLayout> custom_layout) ABSL_LOCKS_EXCLUDED(mu_) {
-    absl::MutexLock lock(mu_);
-    TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=Checked by caller.
-        IsActiveCaptureLocked(), error::kInternal)
-        << "no graph capture is in progress";
-    TT_RETURN_IF_ERROR(ValidateCaptureStreamForDevice(*state_, device_index));
-    const DeviceStreamId stream = state_->capture_stream;
-    TT_ASSIGN_OR_RETURN(TpuLayout layout, ResolveTpuLayout(host));
-    Shape placeholder_shape(std::move(layout.sizes), layout.element_type);
-    if (custom_layout.has_value()) {
-      placeholder_shape.set_layout(std::move(*custom_layout));
+    DeviceStreamId stream{};
+    std::optional<DeviceBufferRef> placeholder;
+    {
+      absl::MutexLock lock(mu_);
+      TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=Checked by caller.
+          IsActiveCaptureLocked(), error::kInternal)
+          << "no graph capture is in progress";
+      TT_RETURN_IF_ERROR(ValidateCaptureStreamForDevice(*state_, device_index));
+      stream = DeviceStreamId{
+          .device_index = device_index,
+          .stream_id = GetCurrentStreamId(device_index),
+      };
+      TT_ASSIGN_OR_RETURN(TpuLayout layout, ResolveTpuLayout(host));
+      Shape placeholder_shape(std::move(layout.sizes), layout.element_type);
+      if (custom_layout.has_value()) {
+        placeholder_shape.set_layout(std::move(*custom_layout));
+      }
+      TT_ASSIGN_OR_RETURN(DeviceBufferRef created,
+                          DeviceBufferList::CreatePendingExecution(
+                              std::move(placeholder_shape), stream.device_index,
+                              stream.stream_id));
+      // Only the replays of the graph provide the contents of the placeholder.
+      created.device_buffer_list()->SetAsError(
+          TensorAccessedByGraphCaptureError());
+      state_->host_inputs.emplace(created, host);
+      placeholder.emplace(std::move(created));
     }
-    TT_ASSIGN_OR_RETURN(DeviceBufferRef placeholder,
-                        DeviceBufferList::CreatePendingExecution(
-                            std::move(placeholder_shape), stream.device_index,
-                            stream.stream_id));
-    // Only the replays of the graph provide the contents of the placeholder.
-    placeholder.device_buffer_list()->SetAsError(
-        TensorAccessedByGraphCaptureError());
-    state_->host_inputs.emplace(placeholder, host);
-    return placeholder;
+    RecordCapturedHostCopy(stream.device_index, stream.stream_id, *placeholder);
+    return std::move(*placeholder);
   }
 
   void RecordCreatedStorage(const c10::Storage& storage)
@@ -476,12 +572,74 @@ class ActiveCaptureStorage {
     return placeholder;
   }
 
-  absl::Status ReplaceCreatedStorageDataPtrCapturedLocked(
-      const c10::Storage& storage, c10::DataPtr new_data_ptr,
-      c10::DataPtr& dropped_data_ptr) ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_) {
+  [[nodiscard]] std::optional<uint64_t> PriorCrossStreamWriteIdLocked(
+      const c10::StorageImpl* const storage_impl,
+      const StreamId stream_id) const ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_) {
+    const auto it = state_->storage_last_write.find(storage_impl);
+    if (it == state_->storage_last_write.end() ||
+        it->second.stream_id == stream_id) {
+      return std::nullopt;
+    }
+    return it->second.write_id;
+  }
+
+  [[nodiscard]] std::optional<uint64_t> RecordCrossStreamStorageReadLocked(
+      const c10::StorageImpl* const storage_impl,
+      const StreamId reader_stream_id) ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_) {
+    const std::optional<uint64_t> write_id =
+        PriorCrossStreamWriteIdLocked(storage_impl, reader_stream_id);
+    if (!write_id.has_value() ||
+        !state_->recorded_cross_stream_reads
+             .insert(CrossStreamReadKey{.write_id = *write_id,
+                                        .reader_stream_id = reader_stream_id})
+             .second) {
+      return std::nullopt;
+    }
+    return write_id;
+  }
+
+  [[nodiscard]] CapturedStorageWriteTracking TrackStorageWriteLocked(
+      const c10::Storage& storage, const c10::DeviceIndex device_index,
+      const DeviceBufferRef* const old_slot,
+      std::optional<DeviceBufferRef> written_buffer)
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_) {
+    const c10::StorageImpl* const storage_impl = storage.unsafeGetStorageImpl();
+    const StreamId write_stream_id = GetCurrentStreamId(device_index);
+    CapturedStorageWriteTracking tracking{
+        .device_index = device_index,
+        .stream_id = write_stream_id,
+        // Order cross-stream writes after the prior writer to preserve WAW
+        // causal ordering (deduplicated against any prior read marker for that
+        // `write_id` on `write_stream_id`).
+        .prior_cross_stream_write_id =
+            RecordCrossStreamStorageReadLocked(storage_impl, write_stream_id),
+    };
+    if (!state_->storage_last_write.contains(storage_impl) &&
+        old_slot != nullptr &&
+        (!written_buffer.has_value() || *old_slot != *written_buffer) &&
+        state_->created_impls.contains(storage_impl) &&
+        !old_slot->is_constant()) {
+      // Retain the overwritten created buffer (whose initial write had no
+      // `storage_last_write` entry) until replay checks visibility.
+      tracking.write_marker.buffers.push_back(*old_slot);
+    }
+    const uint64_t write_id = ++state_->next_storage_write_id;
+    state_->storage_last_write[storage_impl] =
+        StorageWriteOrigin{.write_id = write_id, .stream_id = write_stream_id};
+    tracking.write_marker.write_id = write_id;
+    if (written_buffer.has_value()) {
+      tracking.write_marker.buffers.push_back(*std::move(written_buffer));
+    }
+    return tracking;
+  }
+
+  absl::StatusOr<CapturedStorageWriteTracking>
+  TrackCreatedStorageDataPtrReplacementLocked(const c10::Storage& storage,
+                                              const c10::DataPtr& new_data_ptr)
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_) {
     TT_RETURN_IF_ERROR(ValidateStorageResizableLocked(storage));
-    TT_RETURN_IF_ERROR(
-        ValidateCaptureStreamForDevice(*state_, storage.device().index()));
+    const c10::DeviceIndex device_index = storage.device().index();
+    TT_RETURN_IF_ERROR(ValidateCaptureStreamForDevice(*state_, device_index));
     TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=Python resize callers call
                    // GetBaseBuffer first, which rejects COW storage
                    // during capture.
@@ -506,24 +664,23 @@ class ActiveCaptureStorage {
     }
     const auto* const old_slot =
         static_cast<const DeviceBufferRef*>(storage.data_ptr().get());
-    if (internal::IsOwningTpuDataPtr(storage.data_ptr())) {
+    const bool old_slot_is_owning =
+        internal::IsOwningTpuDataPtr(storage.data_ptr());
+    const auto* const new_slot =
+        static_cast<const DeviceBufferRef*>(new_data_ptr.get());
+    if (old_slot_is_owning && old_slot != nullptr) {
       state_->tracked_slots.erase(old_slot);
     }
-    if (const auto* const new_slot =
-            static_cast<const DeviceBufferRef*>(new_data_ptr.get());
-        new_slot != nullptr) {
+    if (new_slot != nullptr) {
       state_->tracked_slots.insert(new_slot);
     }
-    // Move out the existing `DataPtr` before `set_data_ptr_noswap` so its
-    // deleter runs after `mu_` is released; `set_data_ptr_noswap` never
-    // invokes `maybe_materialize()` (avoiding re-entering `mu_` via COW
-    // materialization) and clears any stale materializer while keeping
-    // `storage.data_ptr()` synchronized with `End()`.
-    dropped_data_ptr = std::move(
-        storage.unsafeGetStorageImpl()->_mutable_data_ptr_no_checks());
-    internal::SetDataPtrNoSwapClearingMaterializer(storage,
-                                                   std::move(new_data_ptr));
-    return absl::OkStatus();
+    std::optional<DeviceBufferRef> written_buffer;
+    if (new_slot != nullptr) {
+      written_buffer = *new_slot;
+    }
+    return TrackStorageWriteLocked(storage, device_index,
+                                   old_slot_is_owning ? old_slot : nullptr,
+                                   std::move(written_buffer));
   }
 
   void TrackPreexistingLocked(const c10::Storage& storage,
@@ -585,9 +742,12 @@ class ActiveCaptureStorage {
   }
 
   // Lock ordering:
-  // - `mu_` -> `ActiveGraphCapture::mu_` (via `GetActiveGraphCaptureId()`); the
-  //   latter only runs stream-state callbacks and never enters storage
-  //   tracking.
+  // - `mu_` -> `ActiveGraphCapture::mu_` (via `GetActiveGraphCaptureId()` and
+  //   `ValidateGraphCaptureStream()`).
+  // - `mu_` -> `StreamState::mu_` (via `ValidateGraphCaptureStream()` ->
+  //   `IsStreamCapturing()`); `events_queue` never enters storage tracking, and
+  //   `RecordCapturedWorkItem()` and `RecordCapturedHostCopy()` run only after
+  //   releasing `mu_`.
   // - No concurrent TPU tensor access is permitted while capture is active, and
   //   all storage and buffer drops happen after releasing `mu_`.
   absl::Mutex mu_;

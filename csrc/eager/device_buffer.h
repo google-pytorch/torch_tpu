@@ -558,6 +558,23 @@ class DeferredOp {
                                   const DeferredOp& deferred_op);
 };
 
+// Returns true if `op` synchronizes across devices and must be ordered in
+// eager `GlobalCollectivesOrder` (collectives, `ragged_all_to_all`, or
+// multi-device ops).
+[[nodiscard]] inline bool OrdersGlobalCollectives(const DeferredOp& op) {
+  return IsSideEffectingOp(op.op_name()) || op.device_assignment().size() > 1 ||
+         op.global_device_assignment().size() > 1;
+}
+
+// Returns true if executing `op` can observe or produce effects beyond its
+// returned `DeviceBufferList` (collectives, `ragged_all_to_all`, multi-device
+// ops, or Pallas kernels with a fixed device assignment). These ops are
+// retained across both eager DCE and captured liveness pruning even when
+// their returned tensor references are dropped.
+[[nodiscard]] inline bool IsSideEffectingOp(const DeferredOp& op) {
+  return OrdersGlobalCollectives(op) || op.contains_pallas_kernel();
+}
+
 // A DeviceBufferList contains the data backing one or more tensors.
 //
 // Unlike CUDA, where one c10::DataPtr is always a physical data buffer

@@ -24,6 +24,7 @@
 #include "absl/cleanup/cleanup.h"
 #include "absl/status/status.h"
 #include "absl/status/status_matchers.h"
+#include "absl/strings/str_cat.h"
 #include "csrc/common/error_utils.h"
 #include "csrc/eager/current_stream.h"
 #include "csrc/eager/eager_mode.h"
@@ -178,27 +179,44 @@ TEST(GraphCaptureStateTest,
 TEST(GraphCaptureStateTest, ValidatesTheCaptureStream) {
   using absl_testing::IsOk;
   using absl_testing::StatusIs;
+  using testing::AllOf;
   using testing::HasSubstr;
 
-  const DeviceStreamId capture_stream{.device_index = 0, .stream_id = 3};
+  const DeviceStreamId capture_stream = NewNonDefaultStream();
+  ASSERT_TRUE(TryBeginActiveGraphCapture(capture_stream).has_value());
+  const absl::Cleanup end_capture = [capture_stream] {
+    EndCapture(capture_stream);
+  };
   EXPECT_THAT(ValidateGraphCaptureStream(capture_stream, capture_stream),
               IsOk());
 
-  const absl::Status other_stream_status = ValidateGraphCaptureStream(
-      capture_stream, DeviceStreamId{.device_index = 0, .stream_id = 4});
-  EXPECT_THAT(other_stream_status,
-              StatusIs(error::kPythonNotImplementedError,
-                       HasSubstr("multi-stream graph capture is not yet "
-                                 "implemented; capture began on (device 0, "
-                                 "stream 3), but an operation ran on device "
-                                 "0, stream 4")));
+  const StreamId forked_stream_id = NextStreamId(/*device_index=*/0);
+  const DeviceStreamId secondary_stream{.device_index = 0,
+                                        .stream_id = forked_stream_id};
+  const absl::Status other_stream_status =
+      ValidateGraphCaptureStream(capture_stream, secondary_stream);
+  EXPECT_THAT(
+      other_stream_status,
+      StatusIs(error::kFailedPrecondition,
+               AllOf(HasSubstr("operations captured into a graph must run on "
+                               "the stream the capture began on"),
+                     HasSubstr("or a stream forked from it"))));
+
+  ASSERT_TRUE(TryBeginStreamGraphCapture(/*device_index=*/0, forked_stream_id));
+  const absl::Cleanup end_forked = [forked_stream_id] {
+    EndStreamGraphCapture(/*device_index=*/0, forked_stream_id);
+  };
+  EXPECT_THAT(ValidateGraphCaptureStream(capture_stream, secondary_stream),
+              IsOk());
 
   const absl::Status other_device_status = ValidateGraphCaptureStream(
-      capture_stream, DeviceStreamId{.device_index = 1, .stream_id = 3});
-  EXPECT_THAT(
-      other_device_status,
-      StatusIs(error::kPythonNotImplementedError,
-               HasSubstr("but an operation ran on device 1, stream 3")));
+      capture_stream,
+      DeviceStreamId{.device_index = 1, .stream_id = capture_stream.stream_id});
+  EXPECT_THAT(other_device_status,
+              StatusIs(error::kFailedPrecondition,
+                       HasSubstr(absl::StrCat(
+                           "but an operation ran on device 1, stream ",
+                           capture_stream.stream_id))));
 }
 
 TEST(GraphCaptureStateTest, AllowsHostSyncValidationAndDebugChecks) {
@@ -238,6 +256,57 @@ TEST(GraphCaptureStateTest, AllowsHostSyncValidationAndDebugChecks) {
   other.join();
   EXPECT_FALSE(other_thread_allows);
   EXPECT_FALSE(other_thread_debug);
+}
+
+struct ClearHookRecord {
+  int calls = 0;
+  std::optional<uint64_t> last_capture_id;
+};
+
+ClearHookRecord& FirstClearHookRecord() {
+  static ClearHookRecord record;
+  return record;
+}
+
+ClearHookRecord& SecondClearHookRecord() {
+  static ClearHookRecord record;
+  return record;
+}
+
+void RecordFirstClearHook(const std::optional<uint64_t> capture_id) {
+  ++FirstClearHookRecord().calls;
+  FirstClearHookRecord().last_capture_id = capture_id;
+}
+
+void RecordSecondClearHook(const std::optional<uint64_t> capture_id) {
+  ++SecondClearHookRecord().calls;
+  SecondClearHookRecord().last_capture_id = capture_id;
+}
+
+TEST(GraphCaptureStateTest, ClearHooksDeduplicateAndReceiveClearedCaptureId) {
+  FirstClearHookRecord() = {};
+  SecondClearHookRecord() = {};
+
+  internal::RegisterGraphCaptureClearHook(nullptr);
+  internal::RegisterGraphCaptureClearHook(&RecordFirstClearHook);
+  internal::RegisterGraphCaptureClearHook(&RecordFirstClearHook);
+  internal::RegisterGraphCaptureClearHook(&RecordSecondClearHook);
+
+  ClearAllStreams();
+  EXPECT_EQ(FirstClearHookRecord().calls, 1);
+  EXPECT_EQ(FirstClearHookRecord().last_capture_id, std::nullopt);
+  EXPECT_EQ(SecondClearHookRecord().calls, 1);
+  EXPECT_EQ(SecondClearHookRecord().last_capture_id, std::nullopt);
+
+  const DeviceStreamId stream = NewNonDefaultStream();
+  const std::optional<uint64_t> capture_id = TryBeginActiveGraphCapture(stream);
+  ASSERT_TRUE(capture_id.has_value());
+
+  ClearAllStreams();
+  EXPECT_EQ(FirstClearHookRecord().calls, 2);
+  EXPECT_EQ(FirstClearHookRecord().last_capture_id, capture_id);
+  EXPECT_EQ(SecondClearHookRecord().calls, 2);
+  EXPECT_EQ(SecondClearHookRecord().last_capture_id, capture_id);
 }
 
 }  // namespace
