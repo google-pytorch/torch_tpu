@@ -50,7 +50,6 @@
 #include "c10/core/Device.h"
 #include "c10/core/DeviceGuard.h"
 #include "c10/core/Storage.h"
-#include "c10/core/Stream.h"
 #include "c10/core/impl/COW.h"
 #include "csrc/common/cache_key.h"
 #include "csrc/common/compilation.h"
@@ -338,33 +337,49 @@ void TpuGraphImpl::CaptureBeginImpl(at::MempoolId_t pool,
   compilation_context_ = std::move(compilation_context);
 }
 
+TpuGraphImpl::InputRef TpuGraphImpl::RegisterHostInputLocked(
+    const DeviceBufferRef& placeholder, const CapturedGraphStorages& captured,
+    SourceMap& sources) {
+  const auto host_it = captured.placeholder_to_host_tensor.find(placeholder);
+  ABSL_CHECK(  // CRASH_OK=HostCopyCaptureSegment comes from CreateHostInput.
+      host_it != captured.placeholder_to_host_tensor.end())
+      << "Captured host copy placeholder is missing its pinned host tensor. "
+         "This is a TorchTPU bug.";
+  std::optional<std::shared_ptr<const xla::Layout>> host_layout;
+  if (placeholder.shape().layout().has_value()) {
+    host_layout = std::make_shared<const xla::Layout>(
+        ToXlaLayout(*placeholder.shape().layout()));
+  }
+  const InputRef input_ref{.input_idx = inputs_.size()};
+  inputs_.push_back(HostInput{.host = host_it->second,
+                              .placeholder = placeholder,
+                              .layout = std::move(host_layout)});
+  const auto [_, inserted] = sources.emplace(placeholder, input_ref);
+  ABSL_DCHECK(inserted)
+      << "Duplicate HostCopyCaptureSegment for the same placeholder. This is a "
+         "TorchTPU bug.";
+  return input_ref;
+}
+
 TpuGraphImpl::ArgSource TpuGraphImpl::ResolveCapturedBufferLocked(
     const DeviceBufferRef& buffer, const CapturedGraphStorages& captured,
     SourceMap& sources) {
   if (const auto it = sources.find(buffer); it != sources.end()) {
     return it->second;
   }
-  const InputRef input_ref{.input_idx = inputs_.size()};
   if (const auto storage_it = captured.placeholder_to_storage.find(buffer);
       storage_it != captured.placeholder_to_storage.end()) {
+    const InputRef input_ref{.input_idx = inputs_.size()};
     inputs_.push_back(
         StorageInput{.storage = storage_it->second, .placeholder = buffer});
-  } else if (const auto host_it =
-                 captured.placeholder_to_host_tensor.find(buffer);
-             host_it != captured.placeholder_to_host_tensor.end()) {
-    std::optional<std::shared_ptr<const xla::Layout>> host_layout;
-    if (buffer.shape().layout().has_value()) {
-      host_layout = std::make_shared<const xla::Layout>(
-          ToXlaLayout(*buffer.shape().layout()));
-    }
-    inputs_.push_back(HostInput{.host = host_it->second,
-                                .placeholder = buffer,
-                                .layout = std::move(host_layout)});
-  } else {
-    return PinnedDeviceBufferRef(buffer);
+    sources.emplace(buffer, input_ref);
+    return input_ref;
   }
-  sources.emplace(buffer, input_ref);
-  return input_ref;
+  ABSL_CHECK(  // CRASH_OK=HostCopyCaptureSegment precedes consumers.
+      !captured.placeholder_to_host_tensor.contains(buffer))
+      << "Captured host copy placeholder was resolved before its "
+         "HostCopyCaptureSegment was processed. This is a TorchTPU bug.";
+  return PinnedDeviceBufferRef(buffer);
 }
 
 TpuGraphImpl::Stage TpuGraphImpl::BuildCapturedStageLocked(
@@ -428,12 +443,20 @@ struct PrecompiledCaptureSegment {
   std::string task_name;
 };
 
-using CaptureSegment =
-    std::variant<EagerCaptureSegment, PrecompiledCaptureSegment>;
+// A pinned host-to-device copy that capture recorded.
+struct HostCopyCaptureSegment {
+  DeviceBufferRef placeholder;
+};
 
-// Returns the eager blocks and precompiled executables that capture recorded,
-// in order. The first segment is always eager, so that it can also materialize
-// the deferred constants that precompiled executables or storage writes read.
+using CaptureSegment =
+    std::variant<EagerCaptureSegment, PrecompiledCaptureSegment,
+                 HostCopyCaptureSegment>;
+
+// Returns the eager blocks, precompiled executables, and host copies that
+// capture recorded, in order. Ensures an eager segment appears before any
+// precompiled executable (or when no eager segment exists) so it can also
+// materialize deferred constants that precompiled executables or storage writes
+// read, without splitting retained constants across a leading host copy.
 [[nodiscard]] std::vector<CaptureSegment> CollectCaptureSegments(
     std::vector<StreamWork> drained_streams) {
   std::vector<CaptureSegment> segments;
@@ -456,6 +479,9 @@ using CaptureSegment =
                                                     compiled->outputs().end()),
             .task_name = compiled->name(),
         });
+      } else if (auto* host_copy = std::get_if<CapturedHostCopy>(&item)) {
+        segments.push_back(HostCopyCaptureSegment{
+            .placeholder = std::move(host_copy->placeholder)});
       } else {
         // TODO(cbasile): Support captured events and cross-stream waits.
         ABSL_DCHECK(false)
@@ -464,9 +490,13 @@ using CaptureSegment =
       }
     }
   }
-  if (segments.empty() ||
-      !std::holds_alternative<EagerCaptureSegment>(segments.front())) {
-    segments.insert(segments.begin(), EagerCaptureSegment{});
+  const auto first_non_host =
+      absl::c_find_if(segments, [](const CaptureSegment& segment) {
+        return !std::holds_alternative<HostCopyCaptureSegment>(segment);
+      });
+  if (first_non_host == segments.end() ||
+      !std::holds_alternative<EagerCaptureSegment>(*first_non_host)) {
+    segments.insert(first_non_host, EagerCaptureSegment{});
   }
   return segments;
 }
@@ -479,17 +509,29 @@ enum class ConstantRead {
   kBuffer,
 };
 
-// The deferred buffers that later segments or storage writes read, which the
-// eager segments producing them must output.
+// Backward-liveness outputs specifying which eager intermediates must be
+// materialized per segment and which captured host-copy placeholders are live.
+struct SegmentLivenessResult {
+  std::vector<std::vector<SharedDeviceBufferList>> eager_must_materialize;
+  absl::flat_hash_set<DeviceBufferRef> needed_host_placeholders;
+};
+
+// The deferred buffers and host-copy placeholders that later segments or
+// storage writes read, which the segments producing them must emit.
 struct SegmentLivenessTracker {
+  const CapturedGraphStorages* absl_nonnull captured;
   absl::flat_hash_map<const DeviceBufferList*, SharedDeviceBufferList>
       needed_ops;
   absl::flat_hash_map<const DeviceBufferList*, SharedDeviceBufferList>
       needed_constants;
+  absl::flat_hash_set<DeviceBufferRef> needed_host_placeholders;
 
   void MarkNeeded(const DeviceBufferRef& ref,
                   const ConstantRead constant_read) {
     if (!ref.is_deferred()) {
+      if (captured->placeholder_to_host_tensor.contains(ref)) {
+        needed_host_placeholders.insert(ref);
+      }
       return;
     }
     const SharedDeviceBufferList& list = ref.device_buffer_list();
@@ -550,13 +592,13 @@ void AppendSortedConstantsToMaterialize(
 // output because a later segment or a storage write reads them. The first
 // segment also outputs the deferred constants that precompiled executables or
 // storage writes read.
-[[nodiscard]] std::vector<std::vector<SharedDeviceBufferList>>
-ComputeEagerMustMaterialize(absl::Span<const CaptureSegment> segments,
-                            const CapturedGraphStorages& captured) {
+[[nodiscard]] SegmentLivenessResult ComputeSegmentLiveness(
+    absl::Span<const CaptureSegment> segments,
+    const CapturedGraphStorages& captured) {
   // Propagate liveness backward from final storage writes across precompiled
   // and eager segment boundaries so every cross-segment intermediate is
   // materialized while intra-segment intermediates remain fused.
-  SegmentLivenessTracker tracker;
+  SegmentLivenessTracker tracker{.captured = &captured};
   for (const CapturedStorageWrite& write : captured.writes) {
     tracker.MarkNeeded(write.final_buffer, ConstantRead::kBuffer);
   }
@@ -570,19 +612,33 @@ ComputeEagerMustMaterialize(absl::Span<const CaptureSegment> segments,
       for (const DeviceBufferRef& arg : precompiled->arguments) {
         tracker.MarkNeeded(arg, ConstantRead::kBuffer);
       }
-      continue;
+    } else if (const auto* eager =
+                   std::get_if<EagerCaptureSegment>(&segments[seg_idx])) {
+      PropagateEagerSegmentLiveness(*eager, tracker,
+                                    eager_must_materialize[seg_idx]);
     }
-    PropagateEagerSegmentLiveness(
-        std::get<EagerCaptureSegment>(segments[seg_idx]), tracker,
-        eager_must_materialize[seg_idx]);
   }
 
   ABSL_DCHECK(tracker.needed_ops.empty())
       << "A deferred op required by the captured graph was not produced by "
          "any captured eager segment. This is a TorchTPU bug.";
+  const auto first_eager_it =
+      absl::c_find_if(segments, [](const CaptureSegment& segment) {
+        return std::holds_alternative<EagerCaptureSegment>(segment);
+      });
+  ABSL_CHECK(  // CRASH_OK=CollectCaptureSegments ensures an eager segment
+               // exists.
+      first_eager_it != segments.end())
+      << "captured graph has no eager segment for constants. This is a "
+         "TorchTPU bug.";
+  const size_t first_eager_idx =
+      static_cast<size_t>(first_eager_it - segments.begin());
   AppendSortedConstantsToMaterialize(std::move(tracker.needed_constants),
-                                     eager_must_materialize[0]);
-  return eager_must_materialize;
+                                     eager_must_materialize[first_eager_idx]);
+  return SegmentLivenessResult{
+      .eager_must_materialize = std::move(eager_must_materialize),
+      .needed_host_placeholders = std::move(tracker.needed_host_placeholders),
+  };
 }
 
 }  // namespace
@@ -593,13 +649,14 @@ void TpuGraphImpl::BuildCapturedStagesLocked(
     const CapturedGraphStorages& captured, SourceMap& sources) {
   std::vector<CaptureSegment> segments =
       CollectCaptureSegments(std::move(drained_streams));
-  const std::vector<std::vector<SharedDeviceBufferList>> must_materialize =
-      ComputeEagerMustMaterialize(segments, captured);
+  const SegmentLivenessResult liveness =
+      ComputeSegmentLiveness(segments, captured);
   const PrepareTraversalsOptions traversal_options{
       .graph_split_mode = GraphSplitMode::kFullGraph,
       .core_pinning_mode = core_pinning_mode,
       .skinny_sparse_core_offload_mode = GetSkinnySparseCoreOffloadMode(),
   };
+  timeline_.clear();
   stages_.clear();
   for (size_t seg_idx = 0; seg_idx < segments.size(); ++seg_idx) {
     if (auto* precompiled =
@@ -608,6 +665,18 @@ void TpuGraphImpl::BuildCapturedStagesLocked(
       stages_.push_back(BuildPrecompiledCapturedStageLocked(
           stage_idx, std::move(precompiled->executable), precompiled->arguments,
           precompiled->outputs, precompiled->task_name, captured, sources));
+      timeline_.push_back(StageTimelineItem{.stage_idx = stage_idx});
+      continue;
+    }
+    if (const auto* host_seg =
+            std::get_if<HostCopyCaptureSegment>(&segments[seg_idx])) {
+      if (!liveness.needed_host_placeholders.contains(host_seg->placeholder)) {
+        continue;
+      }
+      const InputRef input_ref =
+          RegisterHostInputLocked(host_seg->placeholder, captured, sources);
+      timeline_.push_back(
+          HostCopyTimelineItem{.input_idx = input_ref.input_idx});
       continue;
     }
     // Like eager execution, this splits the segment only at hard `OpSplitMode`
@@ -616,11 +685,12 @@ void TpuGraphImpl::BuildCapturedStagesLocked(
         PrepareTraversals(
             std::move(
                 std::get<EagerCaptureSegment>(segments[seg_idx]).deferred_ops),
-            must_materialize[seg_idx], traversal_options);
+            liveness.eager_must_materialize[seg_idx], traversal_options);
     for (std::unique_ptr<Traversal>& traversal : traversals) {
       const size_t stage_idx = stages_.size();
       stages_.push_back(BuildCapturedStageLocked(
           stage_idx, std::move(traversal), captured, sources));
+      timeline_.push_back(StageTimelineItem{.stage_idx = stage_idx});
     }
   }
 }
@@ -820,8 +890,8 @@ void TpuGraphImpl::InstantiateLocked() {
   instantiated_ = true;
 }
 
-std::vector<DeviceBufferRef> TpuGraphImpl::ReadInputsAndValidateTargetsLocked()
-    const {
+std::vector<std::optional<DeviceBufferRef>>
+TpuGraphImpl::ValidateAndStageStorageInputsLocked() const {
   std::vector<std::optional<DeviceBufferRef>> staged(inputs_.size());
   for (size_t i = 0; i < inputs_.size(); ++i) {
     if (const auto* storage_input = std::get_if<StorageInput>(&inputs_[i])) {
@@ -844,25 +914,12 @@ std::vector<DeviceBufferRef> TpuGraphImpl::ReadInputsAndValidateTargetsLocked()
         << " bytes after capture";
   }
 
-  std::vector<DeviceBufferRef> buffers;
-  buffers.reserve(inputs_.size());
-  for (size_t i = 0; i < inputs_.size(); ++i) {
-    if (staged[i].has_value()) {
-      buffers.push_back(std::move(*staged[i]));
-    } else {
-      const auto& host_input = std::get<HostInput>(inputs_[i]);
-      TT_ASSIGN_OR_THROW(
-          DeviceBufferRef buffer,
-          ScheduleHostInput(host_input.host, host_input.placeholder,
-                            host_input.layout));
-      buffers.push_back(std::move(buffer));
-    }
-  }
-  return buffers;
+  return staged;
 }
 
 void TpuGraphImpl::CollectDeferredArgSource(
-    const ArgSource& source, absl::Span<const DeviceBufferRef> inputs,
+    const ArgSource& source,
+    const absl::Span<const std::optional<DeviceBufferRef>> staged_inputs,
     std::vector<bool>& seen_input,
     std::vector<DeviceBufferRef>& deferred_inputs) {
   if (const auto* input_ref = std::get_if<InputRef>(&source)) {
@@ -870,8 +927,9 @@ void TpuGraphImpl::CollectDeferredArgSource(
       return;
     }
     seen_input[input_ref->input_idx] = true;
-    if (inputs[input_ref->input_idx].is_deferred()) {
-      deferred_inputs.push_back(inputs[input_ref->input_idx]);
+    if (staged_inputs[input_ref->input_idx].has_value() &&
+        staged_inputs[input_ref->input_idx]->is_deferred()) {
+      deferred_inputs.push_back(*staged_inputs[input_ref->input_idx]);
     }
     return;
   }
@@ -882,12 +940,14 @@ void TpuGraphImpl::CollectDeferredArgSource(
 }
 
 void TpuGraphImpl::MaterializeStageInputsLocked(
-    absl::Span<const DeviceBufferRef> inputs) const {
+    const absl::Span<const std::optional<DeviceBufferRef>> staged_inputs)
+    const {
   std::vector<DeviceBufferRef> deferred_inputs;
-  std::vector<bool> seen_input(inputs.size(), false);
+  std::vector<bool> seen_input(staged_inputs.size(), false);
   for (const Stage& stage : stages_) {
     for (const ArgSource& source : stage.arg_sources) {
-      CollectDeferredArgSource(source, inputs, seen_input, deferred_inputs);
+      CollectDeferredArgSource(source, staged_inputs, seen_input,
+                               deferred_inputs);
     }
   }
   if (!deferred_inputs.empty()) {
@@ -897,10 +957,17 @@ void TpuGraphImpl::MaterializeStageInputsLocked(
 }
 
 DeviceBufferRef TpuGraphImpl::ResolveSingleArg(
-    const ArgSource& source, absl::Span<const DeviceBufferRef> inputs,
+    const ArgSource& source,
+    const absl::Span<const std::optional<DeviceBufferRef>> resolved_inputs,
     const std::vector<std::vector<DeviceBufferRef>>& stage_outputs) {
   if (const auto* input_ref = std::get_if<InputRef>(&source)) {
-    return inputs[input_ref->input_idx];
+    ABSL_CHECK(  // CRASH_OK=HostCopyTimelineItem populates HostInput before
+                 // use.
+        resolved_inputs[input_ref->input_idx].has_value())
+        << "Expected resolved input " << input_ref->input_idx
+        << " to be populated before resolving graph arguments. This is a "
+           "TorchTPU bug.";
+    return *resolved_inputs[input_ref->input_idx];
   }
   if (const auto* stage_ref = std::get_if<StageOutputRef>(&source)) {
     return stage_outputs[stage_ref->stage_idx][stage_ref->output_idx];
@@ -909,22 +976,24 @@ DeviceBufferRef TpuGraphImpl::ResolveSingleArg(
 }
 
 std::vector<DeviceBufferRef> TpuGraphImpl::ResolveStageArgs(
-    const Stage& stage, absl::Span<const DeviceBufferRef> inputs,
+    const Stage& stage,
+    const absl::Span<const std::optional<DeviceBufferRef>> resolved_inputs,
     const std::vector<std::vector<DeviceBufferRef>>& stage_outputs) {
   std::vector<DeviceBufferRef> args;
   args.reserve(stage.arg_sources.size());
   for (const ArgSource& source : stage.arg_sources) {
-    args.push_back(ResolveSingleArg(source, inputs, stage_outputs));
+    args.push_back(ResolveSingleArg(source, resolved_inputs, stage_outputs));
   }
   return args;
 }
 
 void TpuGraphImpl::ApplyWritesLocked(
-    absl::Span<const DeviceBufferRef> inputs,
+    const absl::Span<const std::optional<DeviceBufferRef>> resolved_inputs,
     const std::vector<std::vector<DeviceBufferRef>>& stage_outputs) const {
   for (const StorageWrite& write : writes_) {
-    AssignBufferToStorage(ResolveSingleArg(write.source, inputs, stage_outputs),
-                          write.target);
+    AssignBufferToStorage(
+        ResolveSingleArg(write.source, resolved_inputs, stage_outputs),
+        write.target);
   }
 }
 
@@ -952,17 +1021,32 @@ void TpuGraphImpl::ReplayImpl() {
     InstantiateLocked();
   }
 
-  // Validates every input and write target before scheduling any host-to-device
-  // transfer, so a replay that fails validation leaves both streams and tensors
-  // unchanged.
-  const std::vector<DeviceBufferRef> inputs =
-      ReadInputsAndValidateTargetsLocked();
-  MaterializeStageInputsLocked(inputs);
-  std::vector<std::vector<DeviceBufferRef>> stage_outputs;
-  stage_outputs.reserve(stages_.size());
-  for (const Stage& stage : stages_) {
+  // Validates every storage input, host input, and write target upfront before
+  // materializing deferred inputs or executing any timeline item, so a replay
+  // that fails upfront validation leaves streams and tensors unchanged. Once
+  // validation passes, timeline host transfers and stages are enqueued in
+  // timeline order; a synchronous error on a later item leaves earlier
+  // timeline items enqueued without applying `ApplyWritesLocked()`.
+  std::vector<std::optional<DeviceBufferRef>> resolved_inputs =
+      ValidateAndStageStorageInputsLocked();
+  MaterializeStageInputsLocked(resolved_inputs);
+  std::vector<std::vector<DeviceBufferRef>> stage_outputs(stages_.size());
+  for (const TimelineItem& item : timeline_) {
+    if (const auto* host_item = std::get_if<HostCopyTimelineItem>(&item)) {
+      const size_t input_idx = host_item->input_idx;
+      const auto& host_input = std::get<HostInput>(inputs_[input_idx]);
+      TT_ASSIGN_OR_THROW(
+          DeviceBufferRef buffer,
+          ScheduleHostInput(host_input.host, host_input.placeholder,
+                            host_input.layout));
+      resolved_inputs[input_idx] = std::move(buffer);
+      continue;
+    }
+    const auto& stage_item = std::get<StageTimelineItem>(item);
+    const size_t stage_idx = stage_item.stage_idx;
+    const Stage& stage = stages_[stage_idx];
     std::vector<DeviceBufferRef> args =
-        ResolveStageArgs(stage, inputs, stage_outputs);
+        ResolveStageArgs(stage, resolved_inputs, stage_outputs);
     TT_ASSIGN_OR_THROW(
         std::vector<DeviceBufferRef> outputs,
         stage.output_shapes.empty()
@@ -972,9 +1056,9 @@ void TpuGraphImpl::ReplayImpl() {
             : EnqueueExecutable(*stage.executable, std::move(args),
                                 stage.output_shapes, stage.task_name,
                                 BufferDonationPolicy::kSuppress));
-    stage_outputs.push_back(std::move(outputs));
+    stage_outputs[stage_idx] = std::move(outputs);
   }
-  ApplyWritesLocked(inputs, stage_outputs);
+  ApplyWritesLocked(resolved_inputs, stage_outputs);
 }
 
 void TpuGraphImpl::reset() {
@@ -998,6 +1082,7 @@ void TpuGraphImpl::ClearCapturedGraphDataLocked() {
   has_captured_graph_ = false;
   instantiated_ = false;
   compilation_context_.reset();
+  timeline_.clear();
   inputs_.clear();
   writes_.clear();
   stages_.clear();
@@ -1045,30 +1130,47 @@ namespace {
 
 }  // namespace
 
+void TpuGraphImpl::AppendHostCopyDebugMarker(
+    const HostCopyTimelineItem& host_item, std::string& dump) {
+  if (!dump.empty() && dump.back() != '\n') {
+    absl::StrAppend(&dump, "\n");
+  }
+  absl::StrAppend(&dump, "// Host copy: input ", host_item.input_idx, "\n");
+}
+
+std::string TpuGraphImpl::StageDebugText(
+    const Stage& stage, std::unique_ptr<mlir::MLIRContext>& mlir_context) {
+  if (stage.traversal != nullptr) {
+    if (mlir_context == nullptr) {
+      mlir_context = MakeMlirContext();
+    }
+    TT_ASSIGN_OR_THROW(std::string text,
+                       BuildTraversalMlirText(*stage.traversal, *mlir_context));
+    return text;
+  }
+  if (stage.executable.has_value()) {
+    return PrecompiledStageDebugText(*stage.executable, stage.task_name);
+  }
+  return "";
+}
+
 std::string TpuGraphImpl::BuildDebugDumpTextLocked() const {
-  if (stages_.empty()) {
+  if (timeline_.empty()) {
     return "";
   }
   std::unique_ptr<mlir::MLIRContext> mlir_context;
   std::string dump;
-  for (size_t stage_idx = 0; stage_idx < stages_.size(); ++stage_idx) {
-    const Stage& stage = stages_[stage_idx];
-    std::string stage_text;
-    if (stage.traversal != nullptr) {
-      if (mlir_context == nullptr) {
-        mlir_context = MakeMlirContext();
-      }
-      TT_ASSIGN_OR_THROW(
-          stage_text, BuildTraversalMlirText(*stage.traversal, *mlir_context));
-    } else if (stage.executable.has_value()) {
-      stage_text =
-          PrecompiledStageDebugText(*stage.executable, stage.task_name);
+  for (const TimelineItem& item : timeline_) {
+    if (const auto* host_item = std::get_if<HostCopyTimelineItem>(&item)) {
+      AppendHostCopyDebugMarker(*host_item, dump);
+      continue;
     }
+    const size_t stage_idx = std::get<StageTimelineItem>(item).stage_idx;
     if (stages_.size() > 1) {
       absl::StrAppend(&dump, stage_idx == 0 ? "" : "\n// -----\n", "// Stage ",
                       stage_idx, " of ", stages_.size(), "\n");
     }
-    absl::StrAppend(&dump, stage_text);
+    absl::StrAppend(&dump, StageDebugText(stages_[stage_idx], mlir_context));
   }
   return dump;
 }
