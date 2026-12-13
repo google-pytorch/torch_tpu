@@ -723,6 +723,12 @@ def _assign_devices(
   for node in graph.nodes:
     if node.op in ("placeholder", "output"):
       continue
+    if collective_ops.is_p2p_host_node(node):
+      # P2P ops and their waits/unpackers run eagerly on the host, so classify
+      # them as CPU up front and propagate `_Device.CPU` to any `get_attr`
+      # inputs so `mark_embedded_constants` does not move them to CPU.
+      devices[node] = _Device.CPU
+      continue
     outputs = _tensor_device_types(node)
     op_tags = _node_op_tags(graph.owning_module, node, subgraph_op_info_cache)
     op = getattr(node.target, "overloadpacket", node.target)
@@ -1052,17 +1058,90 @@ def _assign_transferred_tensor_attr(
     _assign_attr(moved, gm, attr_target, _AttrKind.CONSTANT)
 
 
+def _resolve_module_attr(module: torch.nn.Module, target: str) -> Any:
+  curr: Any = module
+  for part in target.split("."):
+    curr = getattr(curr, part)
+  return curr
+
+
+def _iter_qualified_tensor_get_attrs(
+    gm_or_graph: torch.fx.GraphModule | torch.fx.Graph,
+) -> Iterator[tuple[str, torch.fx.GraphModule, str, str, torch.Tensor]]:
+  """Yields `(mod_path, gm, attr_target, qualified_target, tensor)` pairs."""
+  root_gm = (
+      gm_or_graph.owning_module
+      if isinstance(gm_or_graph, torch.fx.Graph)
+      else gm_or_graph
+  )
+  root_graph = (
+      gm_or_graph
+      if isinstance(gm_or_graph, torch.fx.Graph)
+      else gm_or_graph.graph
+  )
+  if root_gm is None:
+    return
+
+  visited_graphs: set[tuple[str, int]] = set()
+  seen_attrs: set[tuple[int, str]] = set()
+
+  def _walk(
+      mod_path: str,
+      gm: torch.fx.GraphModule,
+      graph: torch.fx.Graph,
+  ) -> Iterator[tuple[str, torch.fx.GraphModule, str, str, torch.Tensor]]:
+    graph_key = (mod_path, id(graph))
+    if graph_key in visited_graphs:
+      return
+    visited_graphs.add(graph_key)
+    for node in graph.nodes:
+      if node.op not in ("get_attr", "call_module") or not node.target:
+        continue
+      attr_target = str(node.target)
+      qualified_target = (
+          f"{mod_path}.{attr_target}" if mod_path else attr_target
+      )
+      try:
+        target = _resolve_module_attr(gm, attr_target)
+      except AttributeError:
+        continue
+      if node.op == "get_attr" and isinstance(target, torch.Tensor):
+        attr_key = (id(gm), attr_target)
+        if attr_key not in seen_attrs:
+          seen_attrs.add(attr_key)
+          yield mod_path, gm, attr_target, qualified_target, target
+      elif isinstance(target, torch.fx.GraphModule):
+        yield from _walk(qualified_target, target, target.graph)
+
+  yield from _walk("", root_gm, root_graph)
+
+
 def _move_constants_to_cpu(
     gm_or_graph: torch.fx.GraphModule | torch.fx.Graph,
-) -> None:
-  """Moves device tensor `get_attr` attributes in `gm_or_graph` to CPU."""
+) -> tuple[tuple[str, str], ...]:
+  """Moves device tensor `get_attr` attributes in `gm_or_graph` to CPU.
+
+  Returns:
+    Sorted `(attr_target, original_device_str)` pairs for every non-CPU tensor
+    attribute moved to CPU, so `_RecompileFn` can restore non-embedded P2P
+    constants back to TPU during handshake recompilation.
+  """
+  moved_devices: dict[str, str] = {}
   # Disable FakeTensorMode so `.to("cpu")` copies real tensor data to host
   # memory instead of running under AOTAutograd's active fake mode.
   with unset_fake_temporarily():
-    for gm, attr_target, target in fx_utils.iter_tensor_get_attrs(gm_or_graph):
+    for (
+        _,
+        gm,
+        attr_target,
+        qualified_target,
+        target,
+    ) in _iter_qualified_tensor_get_attrs(gm_or_graph):
       if target.device.type == "cpu":
         continue
+      moved_devices[qualified_target] = str(target.device)
       _assign_transferred_tensor_attr(gm, attr_target, target, "cpu")
+  return tuple(sorted(moved_devices.items()))
 
 
 def _infer_tpu_device(
@@ -1117,6 +1196,35 @@ def _restore_eager_tpu_constants(
             and target.device.type == _Device.CPU
         ):
           _assign_transferred_tensor_attr(mod, attr_target, target, tpu_device)
+
+
+def _restore_non_embedded_constants_to_device(
+    gm_or_graph: torch.fx.GraphModule | torch.fx.Graph,
+    skip_targets: Set[str],
+    restore_attr_devices: Mapping[str, str],
+) -> None:
+  """Restores non-embedded `get_attr` constants moved to CPU back to device."""
+  if not skip_targets or not restore_attr_devices:
+    return
+  with unset_fake_temporarily():
+    for (
+        mod_path,
+        gm,
+        attr_target,
+        qualified_target,
+        target,
+    ) in _iter_qualified_tensor_get_attrs(gm_or_graph):
+      orig_device = restore_attr_devices.get(qualified_target)
+      if (
+          mod_path
+          or orig_device is None
+          or attr_target not in skip_targets
+          or target.device.type != "cpu"
+      ):
+        continue
+      _assign_transferred_tensor_attr(
+          gm, attr_target, target, torch.device(orig_device)
+      )
 
 
 def _matches_fake_mode(val: Any, fake_mode: FakeTensorMode) -> bool:
@@ -1708,22 +1816,6 @@ def _format_node(node: torch.fx.Node) -> str:
   return f"{node.name}: {target}"
 
 
-def _calls_subgraph(module: torch.fx.GraphModule, node: torch.fx.Node) -> bool:
-  """Returns whether `node` of `module` is a higher-order op with a subgraph."""
-  return any(fx_utils.get_subgraph_modules(module, node))
-
-
-def _unpacks_container(node: torch.fx.Node) -> bool:
-  """Returns whether `node` unpacks a non-tensor container."""
-  if node.target is not operator.getitem or not node.args:
-    return False
-  source = node.args[0]
-  if not isinstance(source, torch.fx.Node):
-    return False
-  val = source.meta.get("example_value", source.meta.get("val"))
-  return isinstance(val, (tuple, list, dict))
-
-
 def _is_fully_spmd_safe(graph_module: torch.fx.GraphModule) -> bool:
   """Returns whether all ops that Dynamo traced are annotated `spmd_safe`.
 
@@ -1738,25 +1830,7 @@ def _is_fully_spmd_safe(graph_module: torch.fx.GraphModule) -> bool:
   Raises:
     ValueError: If only some of the ops are `spmd_safe`.
   """
-  safe_ops = []
-  unsafe_ops = []
-  for module in graph_module.modules():
-    if not isinstance(module, torch.fx.GraphModule):
-      continue
-    for node in module.graph.nodes:
-      if node.op in ("placeholder", "get_attr", "output"):
-        continue
-      # A higher-order op that calls a subgraph, and container `getitem`
-      # unpackers, only pass values through. The subgraph's ops are checked
-      # instead.
-      if _calls_subgraph(module, node) or _unpacks_container(node):
-        continue
-      if (node.meta.get("custom") or {}).get(
-          spmd_util.SPMD_SAFE_METADATA_KEY, False
-      ):
-        safe_ops.append(node)
-      else:
-        unsafe_ops.append(node)
+  safe_ops, unsafe_ops = spmd_util.collect_spmd_safe_ops(graph_module)
   if safe_ops and unsafe_ops:
     examples = [_format_node(n) for n in unsafe_ops[:3]]
     raise ValueError(
@@ -1790,6 +1864,7 @@ class _SnapshotState:
   example_inputs: Sequence[InputType]
   is_fwd: bool
   module_name: str | None
+  original_attr_devices: tuple[tuple[str, str], ...] = ()
 
 
 def _pickle_graph(state: _SnapshotState) -> bytes:
@@ -1843,6 +1918,7 @@ class _RecompileFn:
         state.is_fwd,
         materialize_collectives=True,
         module_name=state.module_name,
+        restore_attr_devices=dict(state.original_attr_devices),
     )
 
   def __reduce__(self) -> tuple[Any, ...]:
@@ -2063,6 +2139,7 @@ class SplitCompiler(compiler.Compiler):
       is_fwd: bool = True,
       materialize_collectives: bool = True,
       module_name: str | None = None,
+      restore_attr_devices: Mapping[str, str] | None = None,
       **kwargs,
   ) -> _SplitCompiledExecutable:
     """Splits the graph on collectives and devices and compiles the submodules."""
@@ -2070,6 +2147,11 @@ class SplitCompiler(compiler.Compiler):
         graph_module, "clone_mutated_returned_placeholders"
     ).apply_graph_pass(clone_mutated_returned_placeholders.apply)
     devices = _assign_devices(graph_module.graph)
+    skip_targets = {
+        str(node.target)
+        for node, device in devices.items()
+        if node.op == "get_attr" and device == _Device.CPU
+    }
     # Constants used on CPU stay CPU tensors. Compiled TPU partitions still
     # embed them when the base compiler marks its own copy of the graph, while
     # eager-TPU partitions restore skipped TPU-typed constants and transfer
@@ -2079,13 +2161,13 @@ class SplitCompiler(compiler.Compiler):
     ).apply_graph_pass(
         functools.partial(
             mark_embedded_constants.apply,
-            skip_targets={
-                str(node.target)
-                for node, device in devices.items()
-                if node.op == "get_attr" and device == _Device.CPU
-            },
+            skip_targets=skip_targets,
         )
     )
+    if restore_attr_devices:
+      _restore_non_embedded_constants_to_device(
+          graph_module, skip_targets, restore_attr_devices
+      )
     graph_module.graph.lint()
     _register_output_namedtuple_globals(graph_module)
     graph_module.recompile()
@@ -2147,7 +2229,24 @@ class SplitCompiler(compiler.Compiler):
       # Tracing wait_tensor separately means that it would receive a different
       # Storage ptr than the one used by the original collective so we would
       # never pop the TpuWork object from the global registry.
-      if maybe_collective == torch.ops._c10d_functional.wait_tensor:  # pylint: disable=protected-access
+      if collective_ops.is_p2p_getitem_node(node):
+        if node.args[0] not in partition_map:
+          raise tt_errors.tt_error(  # ERROR_COV_INFEASIBLE=topological order
+              ValueError,
+              "getitem of a P2P producer not found in partition map",
+          )
+        partition_map[node] = partition_map[node.args[0]]
+        stages[node] = stages[node.args[0]]
+      elif collective_ops.is_p2p_op(
+          node.target
+      ) or collective_ops.is_p2p_wait_node(node):
+        # Isolate each P2P launch and wait in its own partition to preserve FX
+        # program order against prior P2P ops, waits, and surrounding
+        # collectives (including `@spmd_safe` collectives).
+        partition_id += 1
+        partition_map[node] = partition_id
+        partition_id += 1
+      elif maybe_collective == torch.ops._c10d_functional.wait_tensor:  # pylint: disable=protected-access
         producer = _get_unique_wait_tensor_producer(node)
         if producer not in partition_map:
           raise ValueError("wait_tensor producer not found in partition map.")
@@ -2346,10 +2445,16 @@ class SplitCompiler(compiler.Compiler):
           False  # We set this so the first compilation doesn't split the graph
       )
       snapshot = _clone_graph_module(graph_module)
-      _move_constants_to_cpu(snapshot)
+      original_attr_devices = _move_constants_to_cpu(snapshot)
       recompile_fn = _RecompileFn(
           self,
-          _SnapshotState(snapshot, example_inputs, is_fwd, module_name),
+          _SnapshotState(
+              snapshot,
+              example_inputs,
+              is_fwd,
+              module_name,
+              original_attr_devices=original_attr_devices,
+          ),
       )
 
     executable = self._compile_graph(

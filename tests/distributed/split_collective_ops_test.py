@@ -14,19 +14,25 @@
 from collections.abc import Callable, Iterator
 import contextlib
 import dataclasses
+import importlib
+import operator
 import pickle
+import types
 from typing import Any
+import unittest
 from unittest import mock
 
 from absl.testing import absltest
 import torch
 from torch import distributed as dist
 from torch.distributed import _functional_collectives as funcol
+from torch.fx.experimental import proxy_tensor
 from torch_tpu._internal.compile import compiler
 from torch_tpu._internal.compile import split_compiler
 from torch_tpu._internal.compile import torch_tpu_compiled_executable
 from torch_tpu._internal.compile.debug import TpuCompileDebug
 from torch_tpu._internal.distributed import collective_ops
+from torch_tpu._internal.distributed import spmd_util
 from torch_tpu._internal.utils import test_utils as utils
 from torch_tpu._internal.distributed import multiprocessing
 from tests.distributed import continuous_test_utils
@@ -42,6 +48,29 @@ TorchTpuCompiledExecutable = (
 
 
 # pylint: disable=protected-access
+def _has_dynamo_p2p_config() -> bool:
+  try:
+    return hasattr(torch._dynamo.config, "enable_p2p_compilation")
+  except KeyError:
+    return False
+
+
+_HAS_P2P_COMPILE = _has_dynamo_p2p_config() and all(
+    hasattr(torch.ops._c10d_functional, name) for name in ("isend", "irecv")
+)
+_HAS_P2P_EXPORT = (
+    hasattr(funcol, "isend_inplace")
+    and hasattr(funcol, "irecv_inplace")
+    and all(
+        hasattr(torch.ops._c10d_functional, name) for name in ("isend", "irecv")
+    )
+)
+_HAS_LIST_P2P_OPS = all(
+    hasattr(torch.ops._c10d_functional, name)
+    for name in ("irecv", "batch_p2p_ops", "wait_tensors")
+)
+
+
 @dataclasses.dataclass(frozen=True)
 class CollectiveOpSpec:
   op: torch._ops.OpOverloadPacket
@@ -814,6 +843,369 @@ class DummyBaseCompiler(compiler.Compiler):
     return _DummyCompiledExecutable(gm)
 
 
+@contextlib.contextmanager
+def _p2p_compile_setup() -> Iterator[tuple[int, int, int, torch.Tensor] | None]:
+  """Yields (rank, world_size, peer, x) with enable_p2p_compilation=True."""
+  rank = dist.get_rank()
+  world_size = dist.get_world_size()
+  if world_size < 2 or world_size % 2 != 0:
+    yield None
+    return
+  x = torch.full((2, 4), float(rank + 1), dtype=torch.float32, device="tpu")
+  with torch._dynamo.config.patch(enable_p2p_compilation=True):  # pylint: disable=protected-access
+    yield (rank, world_size, rank ^ 1, x)
+
+
+def run_compile_p2p_pairwise_test() -> None:
+  """Tests basic pairwise isend/irecv splitting under torch.compile."""
+  with _p2p_compile_setup() as setup:
+    if setup is None:
+      return
+    rank, _, peer, x = setup
+
+    def pairwise_fn(inp: torch.Tensor) -> torch.Tensor:
+      h = inp * 2.0 + float(rank + 1)
+      if rank % 2 == 0:
+        req = dist.isend(h, dst=peer, tag=2)
+        aux = inp + 3.0
+        req.wait()
+        return aux
+      buf = torch.zeros_like(inp)
+      req = dist.irecv(buf, src=peer, tag=2)
+      local = inp * 0.5
+      recvd = req.wait()
+      return recvd + local
+
+    debugs: list[TpuCompileDebug] = []
+    compiled_pairwise = torch.compile(
+        pairwise_fn,
+        backend="tpu",
+        fullgraph=True,
+        options={"serializable": False, "debug_callback": debugs.append},
+    )
+    out = compiled_pairwise(x)
+    if rank % 2 == 0:
+      expected = torch.full(
+          (2, 4), float(rank + 1) + 3.0, dtype=torch.float32, device="cpu"
+      )
+    else:
+      sender_h = float(peer + 1) * 2.0 + float(peer + 1)
+      expected = torch.full(
+          (2, 4),
+          sender_h + float(rank + 1) * 0.5,
+          dtype=torch.float32,
+          device="cpu",
+      )
+    utils.assert_close(out.cpu(), expected)
+    wrapper = debugs[0].compiled_executables[0]
+    assert isinstance(wrapper, _SplitCompiledExecutable)
+    assert any(
+        isinstance(mod, torch.fx.GraphModule)
+        for mod in wrapper._split_gm.children()  # pylint: disable=protected-access
+    )
+
+
+def run_compile_p2p_batch_ring_test() -> None:
+  """Tests @spmd_safe batch_isend_irecv ring shift through torch.compile."""
+  with _p2p_compile_setup() as setup:
+    if setup is None:
+      return
+    rank, world_size, _, x = setup
+    next_rank = (rank + 1) % world_size
+    prev_rank = (rank - 1) % world_size
+
+    @torch.tpu.distributed.spmd_safe
+    def batch_ring_fn(inp: torch.Tensor) -> torch.Tensor:
+      send_t = inp + float(rank + 1)
+      recv_t = torch.empty_like(inp)
+      works = dist.batch_isend_irecv([
+          dist.P2POp(dist.isend, send_t, next_rank),
+          dist.P2POp(dist.irecv, recv_t, prev_rank),
+      ])
+      for w in works:
+        w.wait()
+      return recv_t * 2.0 + 1.0
+
+    compiled_ring = torch.compile(
+        batch_ring_fn,
+        backend="tpu",
+        fullgraph=True,
+        options={"serializable": False},
+    )
+    ring_out = compiled_ring(x)
+    expected_ring = torch.full(
+        (2, 4),
+        (float(prev_rank + 1) * 2.0) * 2.0 + 1.0,
+        dtype=torch.float32,
+        device="cpu",
+    )
+    utils.assert_close(ring_out.cpu(), expected_ring)
+
+
+def run_compile_p2p_const_buffer_module_test() -> None:
+  """Tests P2P ops consuming a registered TPU constant buffer."""
+  with _p2p_compile_setup() as setup:
+    if setup is None:
+      return
+    rank, _, peer, x = setup
+
+    class _ConstBufP2pMod(torch.nn.Module):
+
+      def __init__(self):
+        super().__init__()
+        self.register_buffer(
+            "const_buf",
+            torch.full((2, 4), 7.5, dtype=torch.float32, device="tpu"),
+        )
+
+      def forward(self, inp: torch.Tensor) -> torch.Tensor:
+        if rank % 2 == 0:
+          req = dist.isend(self.const_buf, dst=peer, tag=3)
+          req.wait()
+          return inp + self.const_buf
+        buf = torch.zeros_like(inp)
+        req = dist.irecv(buf, src=peer, tag=3)
+        return req.wait() + inp
+
+    const_out = torch.compile(
+        _ConstBufP2pMod().eval(),
+        backend="tpu",
+        fullgraph=True,
+        options={"serializable": False},
+    )(x)
+    utils.assert_close(
+        const_out.cpu(),
+        torch.full((2, 4), float(rank + 1) + 7.5, dtype=torch.float32),
+    )
+
+
+def _collect_submod_get_attr_tensors(
+    root_gm: torch.fx.GraphModule,
+) -> list[torch.Tensor]:
+  attrs: list[torch.Tensor] = []
+  for sub in root_gm.modules():
+    if sub is root_gm or not isinstance(sub, torch.fx.GraphModule):
+      continue
+    for node in sub.graph.nodes:
+      if node.op == "get_attr":
+        val = torch.fx.graph_module._get_attr(sub, str(node.target))
+        if isinstance(val, torch.Tensor):
+          attrs.append(val)
+  return attrs
+
+
+def run_compile_p2p_fx_get_attr_preserved_test() -> None:
+  """Tests FX get_attr TPU constant preservation across snapshot offload."""
+  with _p2p_compile_setup() as setup:
+    if setup is None:
+      return
+    rank, _, peer, x = setup
+    default_pg_name = dist.distributed_c10d._get_default_group().group_name  # pylint: disable=protected-access
+    closed_tpu_const = torch.full(
+        (2, 4), 7.5, dtype=torch.float32, device="tpu"
+    )
+
+    def _p2p_with_get_attr(inp: torch.Tensor) -> torch.Tensor:
+      if rank % 2 == 0:
+        w = torch.ops._c10d_functional.isend(
+            closed_tpu_const, peer, 4, default_pg_name
+        )
+        torch.ops._c10d_functional.wait_tensor(w)
+        return inp + closed_tpu_const
+      buf = torch.zeros_like(inp)
+      r = torch.ops._c10d_functional.irecv(buf, peer, 4, default_pg_name)
+      return torch.ops._c10d_functional.wait_tensor(r) + inp
+
+    traced_gm = proxy_tensor.make_fx(
+        _p2p_with_get_attr,
+        tracing_mode="fake",
+        _allow_non_fake_inputs=True,
+    )(x)
+    if rank % 2 == 0:
+      assert any(
+          n.op == "get_attr" for n in traced_gm.graph.nodes
+      ), f"Expected get_attr node in make_fx graph: {traced_gm.graph}"
+    sc = SplitCompiler(compiler.StaticCompiler())
+    split_exec = sc._compile_graph(
+        split_compiler._clone_graph_module(traced_gm),
+        [x],
+        is_fwd=True,
+        materialize_collectives=True,
+    )
+
+    if rank % 2 == 0:
+      submod_tpu_attrs = _collect_submod_get_attr_tensors(split_exec._split_gm)  # pylint: disable=protected-access
+      assert submod_tpu_attrs and all(
+          t.device.type == "tpu" for t in submod_tpu_attrs
+      ), (
+          "Expected P2P submodule get_attr constant on TPU, got"
+          f" {submod_tpu_attrs}"
+      )
+    direct_out = split_exec(x)
+    utils.assert_close(
+        direct_out.cpu(),
+        torch.full((2, 4), float(rank + 1) + 7.5, dtype=torch.float32),
+    )
+
+    # Simulate DISPATCH_STAGE snapshot offload to CPU followed by `_RecompileFn`
+    # restoring non-embedded P2P `get_attr` constants back to TPU.
+    snapshot_gm = split_compiler._clone_graph_module(traced_gm)
+    orig_attr_devices = split_compiler._move_constants_to_cpu(snapshot_gm)
+    if rank % 2 == 0:
+      assert orig_attr_devices, "Expected TPU get_attr constant to be offloaded"
+    recompile_fn = split_compiler._RecompileFn(
+        sc,
+        split_compiler._SnapshotState(
+            snapshot_gm,
+            [x],
+            is_fwd=True,
+            module_name=None,
+            original_attr_devices=orig_attr_devices,
+        ),
+    )
+    recompiled_exec = recompile_fn()
+    if rank % 2 == 0:
+      recompiled_tpu_attrs = _collect_submod_get_attr_tensors(
+          recompiled_exec._split_gm  # pylint: disable=protected-access
+      )
+      assert recompiled_tpu_attrs and all(
+          t.device.type == "tpu" for t in recompiled_tpu_attrs
+      ), (
+          "Expected recompiled P2P submodule get_attr constant on TPU, got"
+          f" {recompiled_tpu_attrs}"
+      )
+    recompiled_out = recompiled_exec(x)
+    utils.assert_close(
+        recompiled_out.cpu(),
+        torch.full((2, 4), float(rank + 1) + 7.5, dtype=torch.float32),
+    )
+
+
+def run_compile_p2p_ordered_sends_test() -> None:
+  """Tests consecutive P2P launches with the same (peer, tag) preserve order."""
+  with _p2p_compile_setup() as setup:
+    if setup is None:
+      return
+    rank, _, peer, x = setup
+    y = torch.full((2, 4), float(rank + 101), dtype=torch.float32, device="tpu")
+
+    def ordered_sends_fn(
+        a_in: torch.Tensor, b_in: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+      if rank % 2 == 0:
+        h = a_in * 2.0
+        r1 = dist.isend(h, dst=peer, tag=10)
+        r2 = dist.isend(b_in, dst=peer, tag=10)
+        r1.wait()
+        r2.wait()
+        return h, b_in
+      buf1 = torch.zeros_like(a_in)
+      buf2 = torch.zeros_like(b_in)
+      r1 = dist.irecv(buf1, src=peer, tag=10)
+      r2 = dist.irecv(buf2, src=peer, tag=10)
+      return r1.wait(), r2.wait()
+
+    o1, o2 = torch.compile(
+        ordered_sends_fn,
+        backend="tpu",
+        fullgraph=True,
+        options={"serializable": False},
+    )(x, y)
+    if rank % 2 == 1:
+      utils.assert_close(
+          o1.cpu(),
+          torch.full((2, 4), float(peer + 1) * 2.0, dtype=torch.float32),
+      )
+      utils.assert_close(
+          o2.cpu(),
+          torch.full((2, 4), float(peer + 101), dtype=torch.float32),
+      )
+
+
+def run_compile_p2p_after_spmd_safe_collective_test() -> None:
+  """Tests placeholder-fed P2P does not hoist ahead of @spmd_safe collective."""
+  with _p2p_compile_setup() as setup:
+    if setup is None:
+      return
+    rank, world_size, peer, x = setup
+
+    @torch.tpu.distributed.spmd_safe
+    def spmd_then_p2p_fn(inp: torch.Tensor) -> torch.Tensor:
+      c = inp + 1.0
+      dist.all_reduce(c)
+      if rank % 2 == 0:
+        req = dist.isend(inp, dst=peer, tag=11)
+        req.wait()
+        return c
+      buf = torch.zeros_like(inp)
+      req = dist.irecv(buf, src=peer, tag=11)
+      return c + req.wait()
+
+    spmd_p2p_out = torch.compile(
+        spmd_then_p2p_fn,
+        backend="tpu",
+        fullgraph=True,
+        options={"serializable": False},
+    )(x)
+    reduced_val = sum(float(r + 2) for r in range(world_size))
+    expected_spmd_p2p = (
+        reduced_val if rank % 2 == 0 else reduced_val + float(peer + 1)
+    )
+    utils.assert_close(
+        spmd_p2p_out.cpu(),
+        torch.full((2, 4), expected_spmd_p2p, dtype=torch.float32),
+    )
+
+
+def run_compile_p2p_preposted_overlap_test() -> None:
+  """Tests pre-posted irecv overlap does not hoist r1 wait ahead of s0."""
+  with _p2p_compile_setup() as setup:
+    if setup is None:
+      return
+    rank, _, peer, x = setup
+    default_pg_name = dist.distributed_c10d._get_default_group().group_name  # pylint: disable=protected-access
+
+    # Use functional irecv/wait_tensor directly so AOTAutograd does not eagerly
+    # insert a wait right after irecv via AsyncCollectiveTensor.
+    def preposted_overlap_fn(inp: torch.Tensor) -> torch.Tensor:
+      if rank % 2 == 1:
+        buf0 = torch.zeros_like(inp)
+        buf1 = torch.zeros_like(inp)
+        r0 = torch.ops._c10d_functional.irecv(buf0, peer, 20, default_pg_name)
+        r1 = torch.ops._c10d_functional.irecv(buf1, peer, 21, default_pg_name)
+        a = torch.ops._c10d_functional.wait_tensor(r0)
+        s0 = dist.isend(a + 1.0, dst=peer, tag=22)
+        s0.wait()
+        b = torch.ops._c10d_functional.wait_tensor(r1)
+        return a + b
+      s_first = dist.isend(inp, dst=peer, tag=20)
+      s_first.wait()
+      ack_buf = torch.zeros_like(inp)
+      r_ack = dist.irecv(ack_buf, src=peer, tag=22)
+      ack = r_ack.wait()
+      s_second = dist.isend(ack * 3.0, dst=peer, tag=21)
+      s_second.wait()
+      return ack
+
+    overlap_out = torch.compile(
+        preposted_overlap_fn,
+        backend="tpu",
+        fullgraph=True,
+        options={"serializable": False},
+    )(x)
+    if rank % 2 == 1:
+      p_val = float(peer + 1)
+      utils.assert_close(
+          overlap_out.cpu(),
+          torch.full((2, 4), p_val + (p_val + 1.0) * 3.0, dtype=torch.float32),
+      )
+    else:
+      utils.assert_close(
+          overlap_out.cpu(),
+          torch.full((2, 4), float(rank + 1) + 1.0, dtype=torch.float32),
+      )
+
+
 class SplitCollectiveOpsTest(continuous_test_utils.TpuMultiProcContinuousTest):
   world_size = distributed_utils.get_tpu_device_count()
 
@@ -868,6 +1260,194 @@ class SplitCollectiveOpsTest(continuous_test_utils.TpuMultiProcContinuousTest):
 
   def test_rank_variable_dead_collective(self):
     run_rank_variable_dead_collective_test()
+
+  @unittest.skipUnless(
+      _HAS_P2P_COMPILE, "PyTorch P2P compilation support is unavailable"
+  )
+  def test_compile_p2p_pairwise(self):
+    run_compile_p2p_pairwise_test()
+
+  @unittest.skipUnless(
+      _HAS_P2P_COMPILE, "PyTorch P2P compilation support is unavailable"
+  )
+  def test_compile_p2p_batch_ring(self):
+    run_compile_p2p_batch_ring_test()
+
+  @unittest.skipUnless(
+      _HAS_P2P_COMPILE, "PyTorch P2P compilation support is unavailable"
+  )
+  def test_compile_p2p_const_buffer_module(self):
+    run_compile_p2p_const_buffer_module_test()
+
+  @unittest.skipUnless(
+      _HAS_P2P_COMPILE, "PyTorch P2P compilation support is unavailable"
+  )
+  def test_compile_p2p_fx_get_attr_preserved(self):
+    run_compile_p2p_fx_get_attr_preserved_test()
+
+  @unittest.skipUnless(
+      _HAS_P2P_COMPILE, "PyTorch P2P compilation support is unavailable"
+  )
+  def test_compile_p2p_ordered_sends(self):
+    run_compile_p2p_ordered_sends_test()
+
+  @unittest.skipUnless(
+      _HAS_P2P_COMPILE, "PyTorch P2P compilation support is unavailable"
+  )
+  def test_compile_p2p_after_spmd_safe_collective(self):
+    run_compile_p2p_after_spmd_safe_collective_test()
+
+  @unittest.skipUnless(
+      _HAS_P2P_COMPILE, "PyTorch P2P compilation support is unavailable"
+  )
+  def test_compile_p2p_preposted_overlap(self):
+    run_compile_p2p_preposted_overlap_test()
+
+  @unittest.skipUnless(
+      _HAS_P2P_EXPORT, "PyTorch P2P functional export ops are unavailable"
+  )
+  def test_p2p_export_shim_idempotent_and_normalizes_none(self):
+    # Calling install_p2p_export_shim() repeatedly must be idempotent.
+    collective_ops.install_p2p_export_shim()
+    isend_before = funcol.isend_inplace
+    irecv_before = funcol.irecv_inplace
+    collective_ops.install_p2p_export_shim()
+    self.assertIs(funcol.isend_inplace, isend_before)
+    self.assertIs(funcol.irecv_inplace, irecv_before)
+    self.assertTrue(getattr(funcol.isend_inplace, "_tt_p2p_shim", False))
+    self.assertTrue(getattr(funcol.irecv_inplace, "_tt_p2p_shim", False))
+
+    # Non-strict torch.export.export of dist.isend / dist.irecv passes
+    # group_dst=None / group_src=None; verify the shim normalizes them to -1.
+    class _SendMod(torch.nn.Module):
+
+      def forward(self, t: torch.Tensor) -> torch.Tensor:
+        dist.isend(t, dst=1, tag=7)
+        return t + 1.0
+
+    class _RecvMod(torch.nn.Module):
+
+      def forward(self, t: torch.Tensor) -> torch.Tensor:
+        buf = torch.zeros_like(t)
+        recvd = dist.irecv(buf, src=0, tag=7)
+        return recvd + t
+
+    sample = torch.ones((2, 4), dtype=torch.float32)
+    ep_send = torch.export.export(_SendMod(), (sample,), strict=False)
+    ep_recv = torch.export.export(_RecvMod(), (sample,), strict=False)
+    send_nodes = [
+        n
+        for n in ep_send.graph.nodes
+        if n.op == "call_function" and collective_ops.is_p2p_op(n.target)
+    ]
+    recv_nodes = [
+        n
+        for n in ep_recv.graph.nodes
+        if n.op == "call_function" and collective_ops.is_p2p_op(n.target)
+    ]
+    self.assertLen(send_nodes, 1)
+    self.assertLen(recv_nodes, 1)
+    self.assertEqual(send_nodes[0].args[1], 1)
+    self.assertEqual(send_nodes[0].args[2], 7)
+    self.assertEqual(recv_nodes[0].args[1], 0)
+    self.assertEqual(recv_nodes[0].args[2], 7)
+
+  @unittest.skipUnless(
+      _HAS_LIST_P2P_OPS, "PyTorch list P2P functional ops are unavailable"
+  )
+  def test_p2p_getitem_and_spmd_safe_narrowing(self):
+    # Only list-returning P2P ops (`batch_p2p_ops` and P2P `wait_tensors`) with
+    # an integer index count as P2P unpack getitems; tensor indexing on
+    # single-tensor `isend`/`irecv`/`wait_tensor` must stay a compute op.
+    graph = torch.fx.Graph()
+    x = graph.placeholder("x")
+    idx = graph.placeholder("idx")
+    safe_meta = {"custom": {spmd_util.SPMD_SAFE_METADATA_KEY: True}}
+
+    irecv = graph.call_function(
+        torch.ops._c10d_functional.irecv.default, (x, 0, 1, "pg")
+    )
+    irecv.meta = dict(safe_meta)
+    wait_single = graph.call_function(
+        torch.ops._c10d_functional.wait_tensor.default, (irecv,)
+    )
+    # Explicit `wait_tensor` outside `@spmd_safe` must not be auto-marked safe.
+    gi_irecv = graph.call_function(operator.getitem, (irecv, 0))
+    gi_wait_single = graph.call_function(operator.getitem, (wait_single, 0))
+
+    batch_safe = graph.call_function(
+        torch.ops._c10d_functional.batch_p2p_ops.default,
+        (["irecv"], [0], [1], [x], "pg"),
+    )
+    batch_safe.meta = dict(safe_meta)
+    batch_unsafe = graph.call_function(
+        torch.ops._c10d_functional.batch_p2p_ops.default,
+        (["irecv"], [0], [2], [x], "pg"),
+    )
+    gi_batch_int = graph.call_function(operator.getitem, (batch_safe, 0))
+    gi_batch_bool = graph.call_function(operator.getitem, (batch_safe, True))
+    gi_batch_node = graph.call_function(operator.getitem, (batch_safe, idx))
+    gi_batch_unsafe = graph.call_function(operator.getitem, (batch_unsafe, 0))
+
+    wait_safe = graph.call_function(
+        torch.ops._c10d_functional.wait_tensors.default, ([gi_batch_int],)
+    )
+    gi_wait_safe = graph.call_function(operator.getitem, (wait_safe, 0))
+    wait_mixed_safe = graph.call_function(
+        torch.ops._c10d_functional.wait_tensors.default,
+        ([gi_batch_int, gi_batch_unsafe],),
+    )
+    graph.output((gi_wait_safe, gi_wait_single, gi_irecv, wait_mixed_safe))
+    gm = torch.fx.GraphModule(torch.nn.Module(), graph)
+
+    self.assertFalse(collective_ops.is_p2p_getitem_node(gi_irecv))
+    self.assertFalse(collective_ops.is_p2p_getitem_node(gi_wait_single))
+    self.assertFalse(collective_ops.is_p2p_getitem_node(gi_batch_bool))
+    self.assertFalse(collective_ops.is_p2p_getitem_node(gi_batch_node))
+    self.assertTrue(collective_ops.is_p2p_getitem_node(gi_batch_int))
+    self.assertTrue(collective_ops.is_p2p_getitem_node(gi_wait_safe))
+
+    safe_ops, unsafe_ops = spmd_util.collect_spmd_safe_ops(gm)
+    self.assertIn(wait_safe, safe_ops)
+    self.assertIn(gi_wait_safe, safe_ops)
+    self.assertIn(wait_single, unsafe_ops)
+    self.assertIn(gi_wait_single, unsafe_ops)
+    self.assertIn(wait_mixed_safe, unsafe_ops)
+
+  def test_collective_ops_import_without_optional_p2p_or_wait_tensors(self):
+    minimal_c10d = types.SimpleNamespace(**{
+        name: getattr(torch.ops._c10d_functional, name)
+        for name in (
+            "all_reduce",
+            "all_reduce_",
+            "all_reduce_coalesced",
+            "all_reduce_coalesced_",
+            "all_gather_into_tensor",
+            "all_gather_into_tensor_out",
+            "all_gather_into_tensor_coalesced",
+            "reduce_scatter_tensor",
+            "reduce_scatter_tensor_out",
+            "reduce_scatter_tensor_coalesced",
+            "all_to_all_single",
+            "broadcast",
+            "broadcast_",
+            "wait_tensor",
+        )
+    })
+    try:
+      with mock.patch.object(torch.ops, "_c10d_functional", minimal_c10d):
+        reloaded = importlib.reload(collective_ops)
+        self.assertIsNone(reloaded._WAIT_TENSORS_OP)
+        self.assertEqual(reloaded._P2P_OPS, ())
+        self.assertEqual(reloaded._LIST_P2P_OPS, ())
+        self.assertFalse(reloaded.is_wait_tensors_op(None))
+        self.assertFalse(reloaded.is_wait_tensors_op(minimal_c10d.wait_tensor))
+        self.assertTrue(reloaded.is_wait_tensor_op(minimal_c10d.wait_tensor))
+        self.assertFalse(reloaded.is_p2p_op(minimal_c10d.wait_tensor))
+        with mock.patch.object(reloaded, "fc", types.SimpleNamespace()):
+          reloaded.install_p2p_export_shim()
+    finally:
+      importlib.reload(collective_ops)
 
 
 if __name__ == "__main__":

@@ -73,6 +73,7 @@ from torch_tpu._internal.compile import split_compiler
 from torch_tpu._internal.compile import tpu_torch_compile
 from torch_tpu._internal.compile.compiler import StaticCompiler
 from torch_tpu._internal.device import _device_ops_backend
+from torch_tpu._internal.distributed import collective_ops
 from torch_tpu._internal.distributed import distributed as internal_distributed
 from torch_tpu._internal.distributed import spmd_util
 from torch_tpu._internal.export import export as torch_tpu_export
@@ -8895,6 +8896,36 @@ class DimensionalCollectivesErrorTest(et.TpuOnlyErrorTestBase):
         tpu="""reduce_scatter_dim(): expected the TPU backend of process group 0 to be an unwrapped ProcessGroupTpu, got a wrapped or non-TPU backend""",
     ):
       torch.ops.tpu._reduce_scatter_dim(x, "sum", 0, 2, "0")
+
+  @et.why_tpu_only("collective_ops P2P FX classifier is TPU-specific.")
+  def test_mixed_p2p_and_collective_wait_tensors_error(self):
+    # pylint: disable=protected-access
+    isend_op = getattr(torch.ops._c10d_functional, "isend", None)
+    if isend_op is None:
+      self.skipTest(
+          "torch.ops._c10d_functional.isend is unavailable in this PyTorch"
+          " build"
+      )
+    # Fall back to `wait_tensor` when `wait_tensors` is unavailable in OSS
+    # PyTorch so `is_p2p_wait_node()` error coverage still runs.
+    wait_op = getattr(
+        torch.ops._c10d_functional,
+        "wait_tensors",
+        torch.ops._c10d_functional.wait_tensor,
+    )
+    graph = torch.fx.Graph()
+    x = graph.placeholder("x")
+    send_node = graph.call_function(isend_op, (x, 1, "0", 0))
+    ar_node = graph.call_function(
+        torch.ops._c10d_functional.all_reduce, (x, "sum", "0")
+    )
+    mixed_wait = graph.call_function(wait_op, ([send_node, ar_node],))
+    # pylint: enable=protected-access
+    with et.assert_raises_message(
+        ValueError,
+        tpu="""is_p2p_wait_node(): mixed P2P and non-P2P wait_tensors is not supported""",
+    ):
+      collective_ops.is_p2p_wait_node(mixed_wait)
 
 
 class MaxPoolErrorsTest(et.TpuOnlyErrorTestBase):

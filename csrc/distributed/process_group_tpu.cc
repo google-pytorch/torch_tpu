@@ -92,6 +92,7 @@
 #include "csrc/common/error_utils.h"
 #include "csrc/common/fingerprint_utils.h"
 #include "csrc/common/fixed_size_span.h"
+#include "csrc/common/layout_utils.h"
 #include "csrc/common/to_string.h"
 #include "csrc/common/utils.h"
 #include "csrc/distributed/allgather.h"
@@ -113,6 +114,7 @@
 #include "csrc/ops/macros/kernel.h"
 #include "csrc/ops/op_builder_utils.h"
 #include "csrc/ops/op_names.h"
+#include "csrc/ops/stride/stride_helper.h"
 #include "csrc/pjrt/pjrt_state.h"
 #include "stablehlo/integrations/cpp/builder/AttrTypeBuilderUtil.h"
 #include "stablehlo/integrations/cpp/builder/MlirBuilder.h"
@@ -170,6 +172,17 @@ bool AwaitFutureWithTimeout(const xla::Future<void>& future,
   }
   auto done = std::make_shared<absl::Notification>();
   future.OnReady([done](const absl::Status&) { done->Notify(); });
+  return done->WaitForNotificationWithTimeout(absl::FromChrono(timeout));
+}
+
+bool AwaitFutureWithTimeout(c10::ivalue::Future& future,
+                            std::chrono::milliseconds timeout) {
+  if (future.completed()) {
+    return true;
+  }
+  auto done = std::make_shared<absl::Notification>();
+  future.addCallback(
+      [done](c10::ivalue::Future& /*future*/) { done->Notify(); });
   return done->WaitForNotificationWithTimeout(absl::FromChrono(timeout));
 }
 
@@ -360,6 +373,12 @@ class TpuWork : public c10d::Work {
     if (!issuing_stream_.has_value()) {
       if (has_external_future_ && IsGraphCaptureActive()) {
         TT_THROW_IF_ERROR(InvalidateGraphCaptureOnMaterialize());
+      }
+      if (has_external_future_ && timeout > kNoTimeout) {
+        TT_CHECK_THROW(AwaitFutureWithTimeout(*results_future_, timeout),
+                       error::kDeadlineExceeded)
+            << "timed out waiting for p2p operation after " << timeout.count()
+            << " ms";
       }
       results_future_->waitAndThrow();
       return true;
@@ -2474,6 +2493,8 @@ c10::intrusive_ptr<c10d::Work> ProcessGroupTpu::experimental_send(
 
 c10::intrusive_ptr<c10d::Work> ProcessGroupTpu::ExperimentalSendImpl(
     std::vector<at::Tensor>& tensors, int dst_rank, int tag) {
+  TT_CHECK_THROW(dst_rank >= 0 && dst_rank < size_, error::kInvalidArgument)
+      << "expected dst rank in [0, " << size_ << "), got " << dst_rank;
   auto held_buffers = std::make_shared<std::vector<DeviceBufferRef>>();
   held_buffers->reserve(tensors.size());
   std::vector<xla::PjRtBuffer*> pjrt_buffers;
@@ -2522,29 +2543,47 @@ c10::intrusive_ptr<c10d::Work> ProcessGroupTpu::experimental_recv(
 
 c10::intrusive_ptr<c10d::Work> ProcessGroupTpu::ExperimentalRecvImpl(
     std::vector<at::Tensor>& tensors, int src_rank, int tag) {
+  TT_CHECK_THROW(src_rank >= 0 && src_rank < size_, error::kInvalidArgument)
+      << "expected src rank in [0, " << size_ << "), got " << src_rank;
   if (tensors.empty()) {
     return c10::make_intrusive<TpuWork>(tensors, getRank(), c10d::OpType::RECV);
   }
 
   std::vector<xla::Shape> recv_shapes;
   std::vector<xla::CrossHostTransferKey> transfer_keys;
-  transfer_keys.reserve(tensors.size());
   recv_shapes.reserve(tensors.size());
+  transfer_keys.reserve(tensors.size());
 
-  int64_t src_device_id = member_device_ids_[src_rank];
-  int64_t dst_device_id = addressable_device_id_;
+  // Validate all receive targets (storage/device, TPU layout, and
+  // non-overlapping view) before consuming `recv_seq_` entries so an invalid
+  // tensor cannot advance sequence numbers or allocate buffers for subsequent
+  // transfers.
   for (const auto& tensor : tensors) {
-    TT_ASSIGN_OR_THROW(auto xla_dtype,
-                       ConvertTo<xla::PrimitiveType>(tensor.scalar_type()));
-    xla::Shape xla_shape = xla::ShapeUtil::MakeShape(xla_dtype, tensor.sizes());
-    recv_shapes.push_back(std::move(xla_shape));
-    int64_t seq;
-    {
-      absl::MutexLock lock(p2p_seq_mu_);
-      seq = recv_seq_[{src_rank, tag}]++;
+    TT_THROW_IF_ERROR(PeekBaseBuffer(tensor).status());
+    TT_ASSIGN_OR_THROW(const TpuLayout tpu_layout, ResolveTpuLayout(tensor));
+    TT_CHECK_THROW(!IsOverlapping(tpu_layout.sizes, tpu_layout.strides),
+                   error::kFailedPrecondition)
+        << "inplace writes to overlapping views are undefined behavior and are "
+           "not supported";
+    xla::Shape recv_shape = xla::ShapeUtil::MakeShape(
+        ConvertTo<xla::PrimitiveType>(tpu_layout.element_type),
+        tpu_layout.sizes);
+    // Clear the default host layout so PJRT (including older libtpu plugins)
+    // populates the canonical device sub-byte E(4) layout instead of
+    // rejecting element_size_in_bits() == 0.
+    recv_shape.clear_layout();
+    recv_shapes.push_back(std::move(recv_shape));
+  }
+
+  const int64_t src_device_id = member_device_ids_[src_rank];
+  const int64_t dst_device_id = addressable_device_id_;
+  {
+    absl::MutexLock lock(p2p_seq_mu_);
+    int64_t& next_seq = recv_seq_[{src_rank, tag}];
+    for (size_t i = 0; i < tensors.size(); ++i) {
+      transfer_keys.push_back(GetCrossHostTransferKey(
+          src_device_id, dst_device_id, tag, next_seq++));
     }
-    transfer_keys.push_back(
-        GetCrossHostTransferKey(src_device_id, dst_device_id, tag, seq));
   }
 
   TT_ASSIGN_OR_THROW(auto recv_buffers,
