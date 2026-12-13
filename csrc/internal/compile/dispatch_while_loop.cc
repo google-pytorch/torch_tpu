@@ -20,6 +20,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <iterator>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
@@ -69,6 +70,7 @@
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/IRMapping.h"
+#include "mlir/IR/Location.h"
 #include "mlir/IR/MLIRContext.h"
 #include "mlir/IR/Operation.h"
 #include "mlir/IR/OperationSupport.h"
@@ -77,6 +79,7 @@
 #include "mlir/IR/SymbolTable.h"
 #include "mlir/IR/Types.h"
 #include "mlir/IR/Value.h"
+#include "mlir/IR/ValueRange.h"
 #include "mlir/Parser/Parser.h"
 #include "mlir/Support/LLVM.h"
 #include "stablehlo/dialect/StablehloOps.h"
@@ -318,14 +321,11 @@ absl::Status ValidateLoweredInputsMatch(
   return absl::OkStatus();
 }
 
-// Imports `src_mod`'s helper functions (renaming all colliding symbols before
-// cloning so nested `@outer -> @inner` chains stay valid) and clones `src_main`
-// into `dst_region` with `additional_ops` captured from above.
-absl::Status PopulateWhileRegion(
-    mlir::MlirBuilder& builder, mlir::SymbolTable& dst_st,
-    mlir::Region& dst_region, mlir::ModuleOp src_mod,
-    mlir::func::FuncOp src_main,
-    const absl::Span<const mlir::MlirOp> additional_ops) {
+// Imports `src_mod`'s helper functions into `dst_st`, renaming all colliding
+// symbols before cloning so nested `@outer -> @inner` chains stay valid.
+absl::Status ImportWhileHelpers(mlir::SymbolTable& dst_st,
+                                mlir::ModuleOp src_mod,
+                                mlir::func::FuncOp src_main) {
   llvm::SmallVector<mlir::func::FuncOp> helpers;
   for (mlir::func::FuncOp func : src_mod.getOps<mlir::func::FuncOp>()) {
     if (func != src_main) {
@@ -334,38 +334,40 @@ absl::Status PopulateWhileRegion(
   }
   // TODO: b/556849778 - Consolidate symbol-table cloning and renaming with
   // ImportSubgraphSymbols and ImportStepFunctionCallees.
-  if (!helpers.empty()) {
-    mlir::SymbolTable src_st(src_mod);
-    for (mlir::func::FuncOp helper : helpers) {
-      if (dst_st.lookup(helper.getName()) != nullptr) {
-        TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=Helper symbol references stay
-                       // local to src_mod and are always rewritable.
-            mlir::succeeded(
-                src_st.renameToUnique(helper.getOperation(), &dst_st)),
-            error::kInternal)
-            << "failed to rename colliding while_loop helper symbol '"
-            << helper.getName().str() << "'";
-      }
-    }
-    for (mlir::func::FuncOp helper : helpers) {
-      auto cloned = mlir::cast<mlir::func::FuncOp>(helper->clone());
-      cloned.setVisibility(mlir::SymbolTable::Visibility::Private);
-      dst_st.insert(cloned);
+  if (helpers.empty()) {
+    return absl::OkStatus();
+  }
+  mlir::SymbolTable src_st(src_mod);
+  for (mlir::func::FuncOp helper : helpers) {
+    if (dst_st.lookup(helper.getName()) != nullptr) {
+      TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=Helper symbol references stay
+                     // local to src_mod and are always rewritable.
+          mlir::succeeded(
+              src_st.renameToUnique(helper.getOperation(), &dst_st)),
+          error::kInternal)
+          << "failed to rename colliding while_loop helper symbol '"
+          << helper.getName().str() << "'";
     }
   }
+  for (mlir::func::FuncOp helper : helpers) {
+    auto cloned = mlir::cast<mlir::func::FuncOp>(helper->clone());
+    cloned.setVisibility(mlir::SymbolTable::Visibility::Private);
+    dst_st.insert(cloned);
+  }
+  return absl::OkStatus();
+}
 
-  mlir::OpBuilder& op_builder = builder.getOpBuilder();
-  mlir::OpBuilder::InsertionGuard guard(op_builder);
-  mlir::Block* const dst_block = op_builder.createBlock(&dst_region);
-  const mlir::TypeRange carry_types =
-      dst_region.getParentOp()->getResultTypes();
-  const size_t num_carries = carry_types.size();
-
+// Clones `src_main`'s operations into the current insertion block with
+// `carry_values` and `additional_ops` bound to `src_main`'s arguments, and
+// returns the mapped `func.return` operands.
+[[nodiscard]] llvm::SmallVector<mlir::Value> CloneMainOps(
+    mlir::OpBuilder& op_builder, mlir::func::FuncOp src_main,
+    const mlir::ValueRange carry_values,
+    const absl::Span<const mlir::MlirOp> additional_ops) {
   mlir::IRMapping mapper;
+  const size_t num_carries = carry_values.size();
   for (size_t i = 0; i < num_carries; ++i) {
-    const mlir::BlockArgument src_arg = src_main.getArgument(i);
-    mapper.map(src_arg,
-               dst_block->addArgument(carry_types[i], src_arg.getLoc()));
+    mapper.map(src_main.getArgument(i), carry_values[i]);
   }
   for (size_t j = 0; j < additional_ops.size(); ++j) {
     mapper.map(src_main.getArgument(num_carries + j),
@@ -383,9 +385,27 @@ absl::Status PopulateWhileRegion(
   for (const mlir::Value operand : terminator->getOperands()) {
     return_values.push_back(mapper.lookup(operand));
   }
-  mlir::stablehlo::ReturnOp::create(op_builder, terminator->getLoc(),
-                                    return_values);
-  return absl::OkStatus();
+  return return_values;
+}
+
+// Clones `src_main` into `dst_region` with `additional_ops` captured from
+// above.
+void PopulateWhileRegion(mlir::MlirBuilder& builder, mlir::Region& dst_region,
+                         mlir::func::FuncOp src_main,
+                         const absl::Span<const mlir::MlirOp> additional_ops) {
+  mlir::OpBuilder& op_builder = builder.getOpBuilder();
+  mlir::OpBuilder::InsertionGuard guard(op_builder);
+  mlir::Block* const dst_block = op_builder.createBlock(&dst_region);
+  const mlir::TypeRange carry_types =
+      dst_region.getParentOp()->getResultTypes();
+  for (size_t i = 0; i < carry_types.size(); ++i) {
+    dst_block->addArgument(carry_types[i], src_main.getArgument(i).getLoc());
+  }
+
+  const llvm::SmallVector<mlir::Value> return_values = CloneMainOps(
+      op_builder, src_main, dst_block->getArguments(), additional_ops);
+  mlir::stablehlo::ReturnOp::create(
+      op_builder, src_main.front().getTerminator()->getLoc(), return_values);
 }
 
 // Extracts carry input indices eligible for buffer donation to the outer
@@ -485,6 +505,11 @@ absl::StatusOr<DeviceAssignment> ResolveWhileLoopDeviceAssignment(
   return resolved;
 }
 
+struct StackChunkConfig {
+  int64_t max_steps = 0;
+  int64_t num_stacked_carries = 0;
+};
+
 struct WhileLoopBuildParams {
   std::string cond_bytecode;
   std::string body_bytecode;
@@ -492,7 +517,148 @@ struct WhileLoopBuildParams {
   DeviceAssignment body_da;
   std::vector<int64_t> resolved_da_local;  // INT_VEC_OK
   size_t num_carries = 0;
+  std::optional<StackChunkConfig> stack_chunk;
 };
+
+[[nodiscard]] mlir::Value EmitGuardedCondCall(
+    mlir::MlirBuilder& builder, const mlir::Location loc,
+    const mlir::Value step, const mlir::Value limit,
+    const mlir::stablehlo::ComparisonDirection dir,
+    mlir::func::FuncOp cond_main, const mlir::ValueRange carries,
+    const absl::Span<const mlir::MlirOp> additional_ops) {
+  mlir::OpBuilder& op_builder = builder.getOpBuilder();
+  const mlir::Value pred =
+      mlir::stablehlo::CompareOp::create(op_builder, loc, step, limit, dir)
+          .getResult();
+  auto if_op = mlir::stablehlo::IfOp::create(op_builder, loc,
+                                             cond_main.getResultTypes(), pred);
+  {
+    mlir::OpBuilder::InsertionGuard guard(op_builder);
+    op_builder.createBlock(&if_op.getTrueBranch());
+    const llvm::SmallVector<mlir::Value> cond_res =
+        CloneMainOps(op_builder, cond_main, carries, additional_ops);
+    mlir::stablehlo::ReturnOp::create(
+        op_builder, cond_main.front().getTerminator()->getLoc(), cond_res);
+  }
+  {
+    mlir::OpBuilder::InsertionGuard guard(op_builder);
+    op_builder.createBlock(&if_op.getFalseBranch());
+    mlir::stablehlo::ReturnOp::create(
+        op_builder, loc,
+        MakeScalarConstant(builder, false, op_builder.getI1Type()).getValue());
+  }
+  return if_op.getResult(0);
+}
+
+[[nodiscard]] DynamicMlirOpResults BuildWhileLoopStackChunk(
+    mlir::MlirBuilder& builder, mlir::func::FuncOp cond_main,
+    mlir::func::FuncOp body_main, const absl::Span<const mlir::MlirOp> carries,
+    const absl::Span<const mlir::MlirOp> additional_ops,
+    const StackChunkConfig& stack_chunk) {
+  const size_t num_carries = carries.size();
+  const int64_t max_steps = stack_chunk.max_steps;
+  const size_t num_stacked =
+      static_cast<size_t>(stack_chunk.num_stacked_carries);
+
+  mlir::OpBuilder& op_builder = builder.getOpBuilder();
+  const mlir::Location loc = builder.getLoc();
+  const mlir::IntegerType i32 = op_builder.getI32Type();
+  const mlir::Value zero =
+      MakeScalarConstant(builder, int32_t{0}, i32).getValue();
+  const mlir::Value limit =
+      MakeScalarConstant(builder, static_cast<int32_t>(max_steps), i32)
+          .getValue();
+
+  llvm::SmallVector<mlir::Value> loop_operands;
+  loop_operands.reserve(1 + num_carries + num_stacked);
+  loop_operands.push_back(zero);
+  for (const mlir::MlirOp& carry : carries) {
+    loop_operands.push_back(carry.getValue());
+  }
+  for (size_t k = 0; k < num_stacked; ++k) {
+    const auto carry_type =
+        mlir::cast<mlir::RankedTensorType>(carries[k].getValue().getType());
+    llvm::SmallVector<int64_t> stack_shape = {max_steps};
+    llvm::append_range(stack_shape, carry_type.getShape());
+    loop_operands.push_back(
+        MakeConstant(builder, 0, carry_type.getElementType(), stack_shape)
+            .getValue());
+  }
+
+  auto while_op =
+      mlir::stablehlo::WhileOp::create(op_builder, loc, loop_operands);
+  const llvm::SmallVector<mlir::Location> arg_locs(while_op.getNumResults(),
+                                                   loc);
+  {
+    mlir::OpBuilder::InsertionGuard guard(op_builder);
+    mlir::Block* const cond_block = op_builder.createBlock(
+        &while_op.getCond(), {}, while_op.getResultTypes(), arg_locs);
+    const mlir::Value pred = EmitGuardedCondCall(
+        builder, loc, cond_block->getArgument(0), limit,
+        mlir::stablehlo::ComparisonDirection::LT, cond_main,
+        cond_block->getArguments().slice(1, num_carries), additional_ops);
+    mlir::stablehlo::ReturnOp::create(op_builder, loc, pred);
+  }
+  {
+    mlir::OpBuilder::InsertionGuard guard(op_builder);
+    mlir::Block* const body_block = op_builder.createBlock(
+        &while_op.getBody(), {}, while_op.getResultTypes(), arg_locs);
+    const mlir::Value step = body_block->getArgument(0);
+    const llvm::SmallVector<mlir::Value> next_carries = CloneMainOps(
+        op_builder, body_main, body_block->getArguments().slice(1, num_carries),
+        additional_ops);
+    const mlir::Value one =
+        MakeScalarConstant(builder, int32_t{1}, i32).getValue();
+
+    llvm::SmallVector<mlir::Value> return_values;
+    return_values.reserve(1 + num_carries + num_stacked);
+    return_values.push_back(
+        mlir::stablehlo::AddOp::create(op_builder, loc, step, one).getResult());
+    return_values.append(next_carries.begin(), next_carries.end());
+    for (size_t k = 0; k < num_stacked; ++k) {
+      const mlir::Value stack_buf =
+          body_block->getArgument(1 + num_carries + k);
+      const auto carry_type =
+          mlir::cast<mlir::RankedTensorType>(next_carries[k].getType());
+      if (carry_type.getNumElements() == 0) {
+        return_values.push_back(stack_buf);
+        continue;
+      }
+      llvm::SmallVector<int64_t> slice_shape = {1};
+      llvm::append_range(slice_shape, carry_type.getShape());
+      const mlir::Value slice =
+          mlir::stablehlo::ReshapeOp::create(
+              op_builder, loc,
+              mlir::RankedTensorType::get(slice_shape,
+                                          carry_type.getElementType()),
+              next_carries[k])
+              .getResult();
+      llvm::SmallVector<mlir::Value, 4> start_indices(slice_shape.size(), zero);
+      start_indices[0] = step;
+      return_values.push_back(mlir::stablehlo::DynamicUpdateSliceOp::create(
+                                  op_builder, loc, stack_buf.getType(),
+                                  stack_buf, slice, start_indices)
+                                  .getResult());
+    }
+    mlir::stablehlo::ReturnOp::create(
+        op_builder, body_main.front().getTerminator()->getLoc(), return_values);
+  }
+
+  const mlir::Value executed_steps = while_op.getResult(0);
+  const mlir::Value has_more = EmitGuardedCondCall(
+      builder, loc, executed_steps, limit,
+      mlir::stablehlo::ComparisonDirection::EQ, cond_main,
+      while_op.getResults().slice(1, num_carries), additional_ops);
+
+  DynamicMlirOpResults results;
+  results.reserve(2 + num_carries + num_stacked);
+  results.push_back(mlir::MlirOp(builder, executed_steps));
+  results.push_back(mlir::MlirOp(builder, has_more));
+  for (size_t i = 1; i < while_op.getNumResults(); ++i) {
+    results.push_back(mlir::MlirOp(builder, while_op.getResult(i)));
+  }
+  return results;
+}
 
 absl::StatusOr<DynamicMlirOpResults> BuildWhileLoop(
     mlir::MlirBuilder& builder, const WhileLoopBuildParams& params,
@@ -522,21 +688,29 @@ absl::StatusOr<DynamicMlirOpResults> BuildWhileLoop(
       body_mod->getOperation(), params.body_da.local, params.resolved_da_local,
       params.body_da.global));
 
+  mlir::SymbolTable dst_st(GetModuleOp(builder));
+  TT_RETURN_IF_ERROR(ImportWhileHelpers(dst_st, *cond_mod, cond_main));
+  TT_RETURN_IF_ERROR(ImportWhileHelpers(dst_st, *body_mod, body_main));
+
+  const absl::Span<const mlir::MlirOp> carries =
+      op_inputs.first(params.num_carries);
+  const absl::Span<const mlir::MlirOp> additional_ops =
+      op_inputs.subspan(params.num_carries);
+  if (params.stack_chunk.has_value()) {
+    return BuildWhileLoopStackChunk(builder, cond_main, body_main, carries,
+                                    additional_ops, *params.stack_chunk);
+  }
+
   llvm::SmallVector<mlir::Value> carry_operands;
   carry_operands.reserve(params.num_carries);
-  for (size_t i = 0; i < params.num_carries; ++i) {
-    carry_operands.push_back(op_inputs[i].getValue());
+  for (const mlir::MlirOp& carry : carries) {
+    carry_operands.push_back(carry.getValue());
   }
   auto while_op = mlir::stablehlo::WhileOp::create(
       builder.getOpBuilder(), builder.getLoc(), carry_operands);
 
-  mlir::SymbolTable dst_st(GetModuleOp(builder));
-  const absl::Span<const mlir::MlirOp> additional_ops =
-      op_inputs.subspan(params.num_carries);
-  TT_RETURN_IF_ERROR(PopulateWhileRegion(builder, dst_st, while_op.getCond(),
-                                         *cond_mod, cond_main, additional_ops));
-  TT_RETURN_IF_ERROR(PopulateWhileRegion(builder, dst_st, while_op.getBody(),
-                                         *body_mod, body_main, additional_ops));
+  PopulateWhileRegion(builder, while_op.getCond(), cond_main, additional_ops);
+  PopulateWhileRegion(builder, while_op.getBody(), body_main, additional_ops);
 
   DynamicMlirOpResults results;
   results.reserve(params.num_carries);
@@ -630,7 +804,8 @@ absl::StatusOr<c10::DeviceIndex> ValidateAndResolveCommonDeviceIndex(
 absl::StatusOr<OpParamCacheKeys> BuildWhileLoopCacheKeys(
     const ContextedModule& cond_module, const ContextedModule& body_module,
     const DeviceAssignment& resolved_da, const bool rewrite_cond,
-    const bool rewrite_body) {
+    const bool rewrite_body,
+    const std::optional<StackChunkConfig>& stack_chunk) {
   const DeviceAssignment& cond_da = cond_module.device_assignment();
   const DeviceAssignment& body_da = body_module.device_assignment();
   // `Traversal::BuildGraphKey` hashes `resolved_da.local` and
@@ -642,6 +817,10 @@ absl::StatusOr<OpParamCacheKeys> BuildWhileLoopCacheKeys(
       .SetParam("cond_mlir", FingerprintModuleForCacheKey(cond_module.get()))
       .SetParam("body_mlir", FingerprintModuleForCacheKey(body_module.get()))
       .SetParam("contains_pallas_kernel", resolved_da.contains_pallas_kernel);
+  if (stack_chunk.has_value()) {
+    cache_keys_builder.SetParam("max_steps", stack_chunk->max_steps)
+        .SetParam("num_stacked_carries", stack_chunk->num_stacked_carries);
+  }
   if (rewrite_cond) {
     cache_keys_builder.SetParam("cond_device_assignment", cond_da.local);
     // `SetParam` drops empty vectors, so only skip `global == local` to
@@ -660,38 +839,44 @@ absl::StatusOr<OpParamCacheKeys> BuildWhileLoopCacheKeys(
   }
   return *std::move(cache_keys_builder);
 }
-}  // namespace
 
-absl::StatusOr<bool> HasDynamicShapeWithoutMaterializing(
-    const at::Tensor& tensor) {
-  if (!tensor.has_storage()) {
-    return false;
+[[nodiscard]] std::vector<Shape> BuildWhileLoopOutputShapes(
+    const absl::Span<const DeviceBufferRef> input_refs,
+    const size_t num_carries,
+    const std::optional<StackChunkConfig>& stack_chunk) {
+  std::vector<Shape> output_shapes;
+  // Construct logical output shapes without copying physical `CustomLayout`
+  // from materialized inputs; while_loop outputs do not preserve input layouts.
+  const size_t num_stacked =
+      stack_chunk.has_value()
+          ? static_cast<size_t>(stack_chunk->num_stacked_carries)
+          : 0;
+  output_shapes.reserve(num_carries +
+                        (stack_chunk.has_value() ? 2 + num_stacked : 0));
+  if (stack_chunk.has_value()) {
+    output_shapes.emplace_back(Dimensions{}, mlir::ElementType::I32);
+    output_shapes.emplace_back(Dimensions{}, mlir::ElementType::PRED);
   }
-  TT_ASSIGN_OR_RETURN(DeviceBufferRef base, PeekBaseBuffer(tensor));
-  std::vector<DeviceBufferRef> stack = {std::move(base)};
-  absl::flat_hash_set<const DeviceBufferList*> visited;
-  while (!stack.empty()) {
-    const DeviceBufferRef ref = std::move(stack.back());
-    stack.pop_back();
-    if (ref.may_have_dynamic_on_device_shape()) {
-      return true;
-    }
-    const std::shared_ptr<DeferredOp> deferred = ref.deferred_op();
-    if (deferred == nullptr ||
-        !visited.insert(ref.device_buffer_list().get()).second) {
-      continue;
-    }
-    stack.insert(stack.end(), deferred->inputs().begin(),
-                 deferred->inputs().end());
+  for (size_t i = 0; i < num_carries; ++i) {
+    output_shapes.emplace_back(input_refs[i].shape().dimensions(),
+                               input_refs[i].shape().dtype());
   }
-  return false;
+  for (size_t k = 0; k < num_stacked; ++k) {
+    const Shape& carry_shape = input_refs[k].shape();
+    Dimensions stack_dims = {stack_chunk->max_steps};
+    stack_dims.insert(stack_dims.end(), carry_shape.dimensions().begin(),
+                      carry_shape.dimensions().end());
+    output_shapes.emplace_back(std::move(stack_dims), carry_shape.dtype());
+  }
+  return output_shapes;
 }
 
-std::vector<at::Tensor> PyCreateWhileLoopOp(
+[[nodiscard]] std::vector<at::Tensor> DispatchWhileLoop(
     const std::vector<at::Tensor>& carries,
     const std::vector<at::Tensor>& additional_inputs,
     const std::shared_ptr<ContextedModule>& cond_module,
-    const std::shared_ptr<ContextedModule>& body_module) {
+    const std::shared_ptr<ContextedModule>& body_module,
+    const std::optional<StackChunkConfig> stack_chunk) {
   ScopedPythonContextCapturer capturer(OpName::kTorchTpuInternalWhileLoop);
 
   TT_CHECK_THROW(  // ERROR_COV_INFEASIBLE=Validated earlier by while_loop.py.
@@ -699,6 +884,22 @@ std::vector<at::Tensor> PyCreateWhileLoopOp(
       << "expected at least 1 carry tensor, got 0";
 
   const size_t num_carries = carries.size();
+  if (stack_chunk.has_value()) {
+    TT_CHECK_THROW(  // ERROR_COV_INFEASIBLE=Validated earlier by while_loop.py.
+        stack_chunk->max_steps >= 1 &&
+            stack_chunk->max_steps <= std::numeric_limits<int32_t>::max(),
+        error::kInvalidArgument)
+        << "expected max_steps in [1, " << std::numeric_limits<int32_t>::max()
+        << "], got " << stack_chunk->max_steps;
+    TT_CHECK_THROW(  // ERROR_COV_INFEASIBLE=Validated earlier by while_loop.py.
+        stack_chunk->num_stacked_carries >= 1 &&
+            stack_chunk->num_stacked_carries <=
+                static_cast<int64_t>(num_carries),
+        error::kInvalidArgument)
+        << "expected num_stacked_carries in [1, " << num_carries << "], got "
+        << stack_chunk->num_stacked_carries;
+  }
+
   const size_t total_inputs = num_carries + additional_inputs.size();
 
   // Validate module structure before inspecting/materializing input buffers
@@ -755,16 +956,8 @@ std::vector<at::Tensor> PyCreateWhileLoopOp(
   TT_THROW_IF_ERROR(ValidateInputsMatch(cond_main, "cond_module", input_refs));
   TT_THROW_IF_ERROR(ValidateInputsMatch(body_main, "body_module", input_refs));
 
-  // Construct logical output shapes without copying physical `CustomLayout`
-  // from materialized inputs; while_loop outputs do not preserve input layouts.
-  // `ValidatePackedSubByteInputs` guarantees `MakeTensor` recovers
-  // `carries[i].sizes()` from `output_shapes[i]` for packed sub-byte carries.
-  std::vector<Shape> output_shapes;
-  output_shapes.reserve(num_carries);
-  for (size_t i = 0; i < num_carries; ++i) {
-    output_shapes.emplace_back(input_refs[i].shape().dimensions(),
-                               input_refs[i].shape().dtype());
-  }
+  std::vector<Shape> output_shapes =
+      BuildWhileLoopOutputShapes(input_refs, num_carries, stack_chunk);
 
   const DeviceAssignment& cond_da = cond_module->device_assignment();
   const DeviceAssignment& body_da = body_module->device_assignment();
@@ -777,7 +970,7 @@ std::vector<at::Tensor> PyCreateWhileLoopOp(
   TT_ASSIGN_OR_THROW(
       OpParamCacheKeys op_param_cache_keys,
       BuildWhileLoopCacheKeys(*cond_module, *body_module, resolved_da,
-                              rewrite_cond, rewrite_body));
+                              rewrite_cond, rewrite_body, stack_chunk));
   // Snapshot bytecode eagerly to isolate deferred lowering on background
   // compilation threads from any later mutations to the caller's
   // `ContextedModule` (e.g. `compile_mlir`).
@@ -788,9 +981,14 @@ std::vector<at::Tensor> PyCreateWhileLoopOp(
   TT_ASSIGN_OR_THROW(std::string body_bytecode,
                      SerializeBytecode(body_module->get()));
 
-  TT_ASSIGN_OR_THROW(Indices donated_indices,
-                     ExtractDonatedCarryIndices(body_main, carries,
-                                                additional_inputs, input_refs));
+  // Stack-chunk callers retain initial carries (for zero-trip handling or
+  // autograd checkpoints), so carry buffers are never donated in that mode.
+  Indices donated_indices;
+  if (!stack_chunk.has_value()) {
+    TT_ASSIGN_OR_THROW(donated_indices,
+                       ExtractDonatedCarryIndices(
+                           body_main, carries, additional_inputs, input_refs));
+  }
 
   WhileLoopBuildParams build_params{
       .cond_bytecode = std::move(cond_bytecode),
@@ -801,6 +999,7 @@ std::vector<at::Tensor> PyCreateWhileLoopOp(
                                ? resolved_da.local
                                : std::vector<int64_t>{},  // INT_VEC_OK
       .num_carries = num_carries,
+      .stack_chunk = stack_chunk,
   };
 
   auto op_builder = [build_params = std::move(build_params)](
@@ -828,6 +1027,54 @@ std::vector<at::Tensor> PyCreateWhileLoopOp(
     result_tensors.push_back(MakeTensor(std::move(output)));
   }
   return result_tensors;
+}
+}  // namespace
+
+absl::StatusOr<bool> HasDynamicShapeWithoutMaterializing(
+    const at::Tensor& tensor) {
+  if (!tensor.has_storage()) {
+    return false;
+  }
+  TT_ASSIGN_OR_RETURN(DeviceBufferRef base, PeekBaseBuffer(tensor));
+  std::vector<DeviceBufferRef> stack = {std::move(base)};
+  absl::flat_hash_set<const DeviceBufferList*> visited;
+  while (!stack.empty()) {
+    const DeviceBufferRef ref = std::move(stack.back());
+    stack.pop_back();
+    if (ref.may_have_dynamic_on_device_shape()) {
+      return true;
+    }
+    const std::shared_ptr<DeferredOp> deferred = ref.deferred_op();
+    if (deferred == nullptr ||
+        !visited.insert(ref.device_buffer_list().get()).second) {
+      continue;
+    }
+    stack.insert(stack.end(), deferred->inputs().begin(),
+                 deferred->inputs().end());
+  }
+  return false;
+}
+
+std::vector<at::Tensor> PyCreateWhileLoopOp(
+    const std::vector<at::Tensor>& carries,
+    const std::vector<at::Tensor>& additional_inputs,
+    const std::shared_ptr<ContextedModule>& cond_module,
+    const std::shared_ptr<ContextedModule>& body_module) {
+  return DispatchWhileLoop(carries, additional_inputs, cond_module, body_module,
+                           /*stack_chunk=*/std::nullopt);
+}
+
+std::vector<at::Tensor> PyCreateWhileLoopStackChunkOp(
+    const std::vector<at::Tensor>& carries,
+    const std::vector<at::Tensor>& additional_inputs,
+    const std::shared_ptr<ContextedModule>& cond_module,
+    const std::shared_ptr<ContextedModule>& body_module,
+    const int64_t max_steps, const int64_t num_stacked_carries) {
+  return DispatchWhileLoop(carries, additional_inputs, cond_module, body_module,
+                           StackChunkConfig{
+                               .max_steps = max_steps,
+                               .num_stacked_carries = num_stacked_carries,
+                           });
 }
 
 }  // namespace torch_tpu

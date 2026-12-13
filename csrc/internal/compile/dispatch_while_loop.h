@@ -17,6 +17,7 @@
 #ifndef TORCH_TPU_CSRC_INTERNAL_COMPILE_DISPATCH_WHILE_LOOP_H_
 #define TORCH_TPU_CSRC_INTERNAL_COMPILE_DISPATCH_WHILE_LOOP_H_
 
+#include <cstdint>
 #include <memory>
 #include <vector>
 
@@ -90,6 +91,23 @@ absl::StatusOr<bool> HasDynamicShapeWithoutMaterializing(
     const std::vector<at::Tensor>& additional_inputs,
     const std::shared_ptr<ContextedModule>& cond_module,
     const std::shared_ptr<ContextedModule>& body_module);
+
+// Like `PyCreateWhileLoopOp`, but executes at most `max_steps` iterations
+// (`1 <= max_steps <= INT32_MAX`), never donates carry buffers, and records
+// each step's body output for the first `num_stacked_carries` carries
+// (`1 <= num_stacked_carries <= carries.size()`).
+//
+// Returns `[executed_steps, has_more, *final_carries, *stacked_chunks]` where
+// `executed_steps` is 0D `int32`, `has_more` is 0D `bool` (`cond_module` on
+// `final_carries` iff `executed_steps == max_steps`), and each stacked chunk
+// has shape `(max_steps, *carries[k].shape)` with valid entries
+// `[0, executed_steps)`.
+[[nodiscard]] std::vector<at::Tensor> PyCreateWhileLoopStackChunkOp(
+    const std::vector<at::Tensor>& carries,
+    const std::vector<at::Tensor>& additional_inputs,
+    const std::shared_ptr<ContextedModule>& cond_module,
+    const std::shared_ptr<ContextedModule>& body_module, int64_t max_steps,
+    int64_t num_stacked_carries);
 
 }  // namespace torch_tpu
 

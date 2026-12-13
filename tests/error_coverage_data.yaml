@@ -129,7 +129,7 @@ csrc/experimental/precompiled_kernels/mosaic_custom_call.cc: {total: 1, infeasib
 csrc/internal/compile/compiled_mode.cc: {total: 17, infeasible: 1}
 csrc/internal/compile/dispatch_invoke_subgraph.cc: {total: 17, infeasible: 17}
 csrc/internal/compile/dispatch_scan.cc: {total: 19, infeasible: 19}
-csrc/internal/compile/dispatch_while_loop.cc: {total: 28, infeasible: 26}
+csrc/internal/compile/dispatch_while_loop.cc: {total: 30, infeasible: 28}
 csrc/internal/compile/tpu_torch_compile.cc: {total: 22, infeasible: 3}
 csrc/internal/device/device_rt.cc: {total: 8, infeasible: 6}
 csrc/internal/dynamism/dynamism.cc: {total: 2, infeasible: 0}

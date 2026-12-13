@@ -331,6 +331,12 @@ class WhileLoopDispatchTest(seed_test_utils.RepeatableTest):
         RuntimeError, r'expected at least 1 carry tensor, got 0'
     ):
       tpu_torch_compile.create_while_loop_op([], [], cond_mod, body_mod)
+    with self.assertRaisesRegex(  # ASSERT_RAISES_OK=pybind smoke test verifying C++ stack-chunk exception translation
+        RuntimeError, r'expected max_steps in \[1,'
+    ):
+      tpu_torch_compile.create_while_loop_stack_chunk_op(
+          [i, x], [], cond_mod, body_mod, 0, 2
+      )
 
   def test_rejects_materialized_known_dynamic_shape_input(self):
     i = torch.tensor(0, dtype=torch.int32, device=self.device)
@@ -354,6 +360,134 @@ class WhileLoopDispatchTest(seed_test_utils.RepeatableTest):
         r' dynamic shape \[4\]',
     ):
       tpu_torch_compile.create_while_loop_op([i, dyn_x], [], cond_mod, body_mod)
+
+  @parameterized.named_parameters(
+      dict(testcase_name='zero_trips', init_i=5, limit=5, max_steps=4),
+      dict(testcase_name='partial_chunk', init_i=0, limit=3, max_steps=8),
+      dict(
+          testcase_name='exact_chunk_boundary', init_i=0, limit=4, max_steps=4
+      ),
+      dict(
+          testcase_name='exceeds_chunk_boundary', init_i=0, limit=7, max_steps=4
+      ),
+  )
+  def test_stack_chunk_execution_boundaries(
+      self, init_i: int, limit: int, max_steps: int
+  ):
+    i = torch.tensor(init_i, dtype=torch.int32, device=self.device)
+    x = torch.tensor([[1.0, 2.0], [3.0, 4.0]], device=self.device)
+    lim = torch.tensor(limit, dtype=torch.int32, device=self.device)
+    delta = torch.tensor([[0.5, 1.0], [1.5, 2.0]], device=self.device)
+
+    cond_mod = _trace_subgraph(
+        lambda step, acc, max_s, inc: step < max_s,
+        [i, x, lim, delta],
+    )
+    body_mod = _trace_subgraph(
+        lambda step, acc, max_s, inc: (step + 1, acc + inc),
+        [i, x, lim, delta],
+    )
+
+    orig_i = i.cpu().clone()
+    orig_x = x.cpu().clone()
+    out = tpu_torch_compile.create_while_loop_stack_chunk_op(
+        [i, x], [lim, delta], cond_mod, body_mod, max_steps, 2
+    )
+    self.assertLen(out, 6)
+    executed_steps, has_more, final_i, final_x, stack_i, stack_x = out
+
+    total_trips = max(0, limit - init_i)
+    expected_steps = min(total_trips, max_steps)
+    self.assertEqual(int(executed_steps.cpu().item()), expected_steps)
+    self.assertEqual(bool(has_more.cpu().item()), total_trips > max_steps)
+    utils.assert_close(
+        final_i.cpu(), torch.tensor(init_i + expected_steps, dtype=torch.int32)
+    )
+    utils.assert_close(final_x.cpu(), orig_x + delta.cpu() * expected_steps)
+    self.assertEqual(tuple(stack_i.shape), (max_steps,))
+    self.assertEqual(tuple(stack_x.shape), (max_steps, 2, 2))
+    if expected_steps > 0:
+      expected_stack_i = torch.arange(
+          init_i + 1, init_i + expected_steps + 1, dtype=torch.int32
+      )
+      expected_stack_x = torch.stack(
+          [orig_x + delta.cpu() * s for s in range(1, expected_steps + 1)],
+          dim=0,
+      )
+      utils.assert_close(stack_i[:expected_steps].cpu(), expected_stack_i)
+      utils.assert_close(stack_x[:expected_steps].cpu(), expected_stack_x)
+    # Initial carries must remain unmutated (no buffer donation).
+    utils.assert_close(i.cpu(), orig_i)
+    utils.assert_close(x.cpu(), orig_x)
+
+    if total_trips > max_steps:
+      # Second chunk resumes from `final_i, final_x` and finishes the loop.
+      out2 = tpu_torch_compile.create_while_loop_stack_chunk_op(
+          [final_i, final_x], [lim, delta], cond_mod, body_mod, max_steps * 2, 2
+      )
+      steps2, more2, final_i2, final_x2, stack_i2, stack_x2 = out2
+      rem = total_trips - max_steps
+      self.assertEqual(int(steps2.cpu().item()), rem)
+      self.assertFalse(bool(more2.cpu().item()))
+      utils.assert_close(final_i2.cpu(), torch.tensor(limit, dtype=torch.int32))
+      utils.assert_close(final_x2.cpu(), orig_x + delta.cpu() * total_trips)
+      full_i = torch.cat([stack_i[:expected_steps], stack_i2[:rem]], dim=0)
+      full_x = torch.cat([stack_x[:expected_steps], stack_x2[:rem]], dim=0)
+      utils.assert_close(
+          full_i.cpu(),
+          torch.arange(init_i + 1, limit + 1, dtype=torch.int32),
+      )
+      utils.assert_close(
+          full_x.cpu(),
+          torch.stack(
+              [orig_x + delta.cpu() * s for s in range(1, total_trips + 1)],
+              dim=0,
+          ),
+      )
+
+  def test_stack_chunk_subset_stacked_dtypes_and_zero_size(self):
+    step = torch.tensor(0, dtype=torch.int32, device=self.device)
+    bf16_acc = torch.zeros((2,), dtype=torch.bfloat16, device=self.device)
+    flag = torch.tensor(True, dtype=torch.bool, device=self.device)
+    empty = torch.empty((0, 3), dtype=torch.float32, device=self.device)
+    tail_state = torch.tensor([10, 20], dtype=torch.int32, device=self.device)
+
+    cond_mod = _trace_subgraph(
+        lambda s, a, f, z, tail: s < 3,
+        [step, bf16_acc, flag, empty, tail_state],
+    )
+    body_mod = _trace_subgraph(
+        lambda s, a, f, z, tail: (s + 1, a + 0.5, ~f, z + 1.0, tail + 1),
+        [step, bf16_acc, flag, empty, tail_state],
+    )
+
+    # Stack only the first 4 carries, leaving `tail_state` unstacked.
+    out = tpu_torch_compile.create_while_loop_stack_chunk_op(
+        [step, bf16_acc, flag, empty, tail_state], [], cond_mod, body_mod, 4, 4
+    )
+    self.assertLen(out, 2 + 5 + 4)
+    steps, has_more = out[0], out[1]
+    final_carries = out[2:7]
+    stacks = out[7:11]
+    self.assertEqual(int(steps.cpu().item()), 3)
+    self.assertFalse(bool(has_more.cpu().item()))
+    utils.assert_close(
+        final_carries[4].cpu(), torch.tensor([13, 23], dtype=torch.int32)
+    )
+    utils.assert_close(
+        stacks[0][:3].cpu(), torch.tensor([1, 2, 3], dtype=torch.int32)
+    )
+    utils.assert_close(
+        stacks[1][:3].cpu(),
+        torch.tensor(
+            [[0.5, 0.5], [1.0, 1.0], [1.5, 1.5]], dtype=torch.bfloat16
+        ),
+    )
+    utils.assert_close(
+        stacks[2][:3].cpu(),
+        torch.tensor([False, True, False], dtype=torch.bool),
+    )
+    self.assertEqual(tuple(stacks[3].shape), (4, 0, 3))
 
 
 if __name__ == '__main__':

@@ -16,7 +16,9 @@
 
 #include "csrc/internal/compile/dispatch_while_loop.h"
 
+#include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -71,6 +73,7 @@
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/Location.h"
 #include "mlir/IR/MLIRContext.h"
+#include "mlir/IR/Operation.h"
 #include "mlir/IR/OwningOpRef.h"
 #include "mlir/IR/SymbolTable.h"
 #include "mlir/IR/Types.h"
@@ -664,36 +667,49 @@ TEST_F(DispatchWhileLoopTest, TraversalBuildMlirModuleAndGraphKey) {
 TEST_F(DispatchWhileLoopTest, RestoresInsertionPointAfterWhileOp) {
   const at::Tensor i = MakePlaceholder({}, mlir::ElementType::I32);
   const at::Tensor x = MakePlaceholder({2, 3}, mlir::ElementType::F32);
-  const std::vector<at::Tensor> results = PyCreateWhileLoopOp(
-      {i, x}, {}, CreateModule(kBasicCondMlir), CreateModule(kBasicBodyMlir));
-  ASSERT_EQ(results.size(), 2);
-  TT_ASSERT_OK_AND_ASSIGN(const DeviceBufferRef b0, GetBuffer(results[0]));
+  for (const bool stack_chunk : {false, true}) {
+    SCOPED_TRACE(stack_chunk ? "stack_chunk" : "plain");
+    const std::vector<at::Tensor> results =
+        stack_chunk
+            ? PyCreateWhileLoopStackChunkOp({i, x}, {},
+                                            CreateModule(kBasicCondMlir),
+                                            CreateModule(kBasicBodyMlir),
+                                            /*max_steps=*/4,
+                                            /*num_stacked_carries=*/2)
+            : PyCreateWhileLoopOp({i, x}, {}, CreateModule(kBasicCondMlir),
+                                  CreateModule(kBasicBodyMlir));
+    const size_t expected_size = stack_chunk ? 6 : 2;
+    ASSERT_EQ(results.size(), expected_size);
+    TT_ASSERT_OK_AND_ASSIGN(const DeviceBufferRef b0, GetBuffer(results[0]));
 
-  std::unique_ptr<mlir::MLIRContext> context = MakeMlirContext();
-  mlir::ModuleBuilder builder(*context);
-  mlir::MlirOp i_op = MakeConstant(
-      builder, 0, mlir::getElementType(*context, mlir::ElementType::I32), {});
-  mlir::MlirOp x_op = MakeConstant(
-      builder, 0, mlir::getElementType(*context, mlir::ElementType::F32),
-      {2, 3});
-  llvm::SmallVector<mlir::MlirOp> mlir_inputs{i_op, x_op};
-  TT_ASSERT_OK_AND_ASSIGN(
-      mlir::SmallVector<mlir::MlirOp> while_results,
-      b0.deferred_op()->op_builder()(builder, absl::MakeSpan(mlir_inputs)));
-  ASSERT_EQ(while_results.size(), 2);
+    std::unique_ptr<mlir::MLIRContext> context = MakeMlirContext();
+    mlir::ModuleBuilder builder(*context);
+    mlir::MlirOp i_op = MakeConstant(
+        builder, 0, mlir::getElementType(*context, mlir::ElementType::I32), {});
+    mlir::MlirOp x_op = MakeConstant(
+        builder, 0, mlir::getElementType(*context, mlir::ElementType::F32),
+        {2, 3});
+    llvm::SmallVector<mlir::MlirOp> mlir_inputs{i_op, x_op};
+    TT_ASSERT_OK_AND_ASSIGN(
+        mlir::SmallVector<mlir::MlirOp> op_results,
+        b0.deferred_op()->op_builder()(builder, absl::MakeSpan(mlir_inputs)));
+    ASSERT_EQ(op_results.size(), expected_size);
 
-  // Emitting a trailing op must place it in the enclosing block after WhileOp,
-  // not inside while_op.getBody().
-  mlir::MlirOp trailing =
-      mlir::stablehlo::Add(while_results[1], while_results[1]);
-  mlir::Operation* const while_op = while_results[1].getValue().getDefiningOp();
-  ASSERT_NE(while_op, nullptr);
-  EXPECT_EQ(trailing.getValue().getDefiningOp()->getBlock(),
-            while_op->getBlock());
-  EXPECT_EQ(builder.getOpBuilder().getInsertionBlock(), while_op->getBlock());
+    // Emitting a trailing op must place it in the enclosing block after the
+    // emitted while/if op, not inside a nested region.
+    const size_t carry_idx = stack_chunk ? 3 : 1;
+    mlir::MlirOp trailing =
+        mlir::stablehlo::Add(op_results[carry_idx], op_results[carry_idx]);
+    mlir::Operation* const anchor_op = op_results[1].getValue().getDefiningOp();
+    ASSERT_NE(anchor_op, nullptr);
+    EXPECT_EQ(trailing.getValue().getDefiningOp()->getBlock(),
+              anchor_op->getBlock());
+    EXPECT_EQ(builder.getOpBuilder().getInsertionBlock(),
+              anchor_op->getBlock());
 
-  mlir::OwningOpRef<mlir::ModuleOp> built = builder.build();
-  EXPECT_TRUE(mlir::succeeded(mlir::verify(*built)));
+    mlir::OwningOpRef<mlir::ModuleOp> built = builder.build();
+    EXPECT_TRUE(mlir::succeeded(mlir::verify(*built)));
+  }
 }
 
 TEST_F(DispatchWhileLoopTest, EdgeCaseCarriesPassthroughDuplicateAliasedZero) {
@@ -3255,6 +3271,252 @@ TEST_F(DispatchWhileLoopTest,
             CreateModule(make_fp4_body("tensor<8x2xf4E2M1FN>")));
       },
       ThrowsMessage<c10::Error>(HasSubstr("packed along the last dimension")));
+}
+
+TEST_F(DispatchWhileLoopTest, StackChunkBasicLoweringAndOutputShapes) {
+  const at::Tensor i = MakePlaceholder({}, mlir::ElementType::I32);
+  Shape x_shape({2, 3}, mlir::ElementType::F32);
+  x_shape.set_layout(CustomLayout{.minor_to_major = {0, 1}});
+  TT_ASSERT_OK_AND_ASSIGN(
+      DeviceBufferRef x_buf,
+      DeviceBufferList::CreatePendingExecution(std::move(x_shape),
+                                               /*device_index=*/0,
+                                               /*stream_id=*/0));
+  const at::Tensor x = MakeTensor(std::move(x_buf));
+  const at::Tensor limit = MakePlaceholder({}, mlir::ElementType::I32);
+
+  constexpr std::string_view kPreExistingHelper = R"mlir(
+    module {
+      func.func private @helper(%a: tensor<4xf32>) -> tensor<4xf32> {
+        return %a : tensor<4xf32>
+      }
+    }
+  )mlir";
+  constexpr std::string_view kCondLoc = R"mlir(
+    module {
+      func.func private @helper(%a: tensor<i32>, %b: tensor<i32>) -> tensor<i1> {
+        %p = stablehlo.compare LT, %a, %b : (tensor<i32>, tensor<i32>) -> tensor<i1> loc("stack_cond.py":12:1)
+        return %p : tensor<i1>
+      }
+      func.func @main(%i: tensor<i32> {jax.buffer_donor = true},
+                      %x: tensor<2x3xf32> {jax.buffer_donor = true},
+                      %lim: tensor<i32>) -> tensor<i1> {
+        %pred = func.call @helper(%i, %lim) : (tensor<i32>, tensor<i32>) -> tensor<i1>
+        return %pred : tensor<i1>
+      }
+    }
+  )mlir";
+  constexpr std::string_view kBodyLoc = R"mlir(
+    module {
+      func.func @main(%i: tensor<i32> {jax.buffer_donor = true},
+                      %x: tensor<2x3xf32> {jax.buffer_donor = true},
+                      %lim: tensor<i32>) -> (tensor<i32>, tensor<2x3xf32>) {
+        %one_i = stablehlo.constant dense<1> : tensor<i32>
+        %one_f = stablehlo.constant dense<1.0> : tensor<2x3xf32>
+        %next_i = stablehlo.add %i, %one_i : tensor<i32>
+        %next_x = stablehlo.add %x, %one_f : tensor<2x3xf32> loc("stack_body.py":24:1)
+        return %next_i, %next_x : tensor<i32>, tensor<2x3xf32>
+      }
+    }
+  )mlir";
+
+  const std::vector<at::Tensor> results = PyCreateWhileLoopStackChunkOp(
+      {i, x}, /*additional_inputs=*/{limit}, CreateModule(kCondLoc),
+      CreateModule(kBodyLoc), /*max_steps=*/8, /*num_stacked_carries=*/2);
+  // [executed_steps, has_more, final_i, final_x, stack_i, stack_x].
+  ASSERT_EQ(results.size(), 6);
+
+  TT_ASSERT_OK_AND_ASSIGN(const DeviceBufferRef steps_buf,
+                          GetBuffer(results[0]));
+  TT_ASSERT_OK_AND_ASSIGN(const DeviceBufferRef has_more_buf,
+                          GetBuffer(results[1]));
+  TT_ASSERT_OK_AND_ASSIGN(const DeviceBufferRef out_i_buf,
+                          GetBuffer(results[2]));
+  TT_ASSERT_OK_AND_ASSIGN(const DeviceBufferRef out_x_buf,
+                          GetBuffer(results[3]));
+  TT_ASSERT_OK_AND_ASSIGN(const DeviceBufferRef stack_i_buf,
+                          GetBuffer(results[4]));
+  TT_ASSERT_OK_AND_ASSIGN(const DeviceBufferRef stack_x_buf,
+                          GetBuffer(results[5]));
+
+  // Stack-chunk mode never donates carry buffers.
+  EXPECT_TRUE(steps_buf.deferred_op()->donated_indices().empty());
+  EXPECT_TRUE(steps_buf.shape().dimensions().empty());
+  EXPECT_EQ(steps_buf.shape().dtype(), mlir::ElementType::I32);
+  EXPECT_TRUE(has_more_buf.shape().dimensions().empty());
+  EXPECT_EQ(has_more_buf.shape().dtype(), mlir::ElementType::PRED);
+  EXPECT_TRUE(out_i_buf.shape().dimensions().empty());
+  EXPECT_EQ(out_i_buf.shape().dtype(), mlir::ElementType::I32);
+  EXPECT_THAT(out_x_buf.shape().dimensions(), ElementsAre(2, 3));
+  EXPECT_EQ(out_x_buf.shape().dtype(), mlir::ElementType::F32);
+  EXPECT_FALSE(out_x_buf.shape().layout().has_value());
+  EXPECT_THAT(stack_i_buf.shape().dimensions(), ElementsAre(8));
+  EXPECT_EQ(stack_i_buf.shape().dtype(), mlir::ElementType::I32);
+  EXPECT_THAT(stack_x_buf.shape().dimensions(), ElementsAre(8, 2, 3));
+  EXPECT_EQ(stack_x_buf.shape().dtype(), mlir::ElementType::F32);
+  EXPECT_FALSE(stack_x_buf.shape().layout().has_value());
+
+  const LoweringResults lowered = LowerToModule(
+      {i, x, limit}, steps_buf.deferred_op().get(), kPreExistingHelper);
+  ASSERT_THAT(lowered.results, IsOk());
+  ASSERT_EQ(lowered.results->size(), 6);
+  EXPECT_TRUE(mlir::succeeded(mlir::verify(*lowered.module)));
+
+  int while_count = 0;
+  int if_count = 0;
+  int dus_count = 0;
+  int call_count = 0;
+  mlir::ModuleOp mod = *lowered.module;
+  mod.walk([&](mlir::Operation* op) {
+    if (auto w = mlir::dyn_cast<mlir::stablehlo::WhileOp>(op)) {
+      ++while_count;
+      // State tuple: (step, i, x, stack_i, stack_x).
+      EXPECT_EQ(w.getNumOperands(), 5);
+      EXPECT_EQ(w.getNumResults(), 5);
+    } else if (mlir::isa<mlir::stablehlo::IfOp>(op)) {
+      ++if_count;
+    } else if (mlir::isa<mlir::stablehlo::DynamicUpdateSliceOp>(op)) {
+      ++dus_count;
+    } else if (mlir::isa<mlir::func::CallOp>(op)) {
+      ++call_count;
+    }
+  });
+  EXPECT_EQ(while_count, 1);
+  // One `stablehlo.if(step < max_steps)` in while.cond + one trailing
+  // `stablehlo.if(executed_steps == max_steps)` for `has_more`.
+  EXPECT_EQ(if_count, 2);
+  EXPECT_EQ(dus_count, 2);
+  EXPECT_EQ(call_count, 2);
+
+  // Full Traversal::BuildMlirModule exercises InlinerPass and preserves
+  // cond/body locations.
+  TT_ASSERT_OK_AND_ASSIGN(
+      const std::unique_ptr<Traversal> traversal,
+      Traversal::Create({steps_buf, has_more_buf, out_i_buf, out_x_buf,
+                         stack_i_buf, stack_x_buf}));
+  std::unique_ptr<mlir::MLIRContext> ctx = MakeMlirContext();
+  TT_ASSERT_OK_AND_ASSIGN(mlir::OwningOpRef<mlir::ModuleOp> built_mod,
+                          traversal->BuildMlirModule(*ctx));
+  EXPECT_TRUE(mlir::succeeded(mlir::verify(*built_mod)));
+  const std::string mlir_with_locs =
+      DebugString(*built_mod, DebugStringOptions::kEnableDebugInfo);
+  EXPECT_THAT(mlir_with_locs, HasSubstr("stablehlo.while"));
+  EXPECT_THAT(mlir_with_locs, HasSubstr("stablehlo.if"));
+  EXPECT_THAT(mlir_with_locs, HasSubstr("stack_cond.py"));
+  EXPECT_THAT(mlir_with_locs, HasSubstr("stack_body.py"));
+}
+
+TEST_F(DispatchWhileLoopTest, StackChunkSubsetCarriesAndZeroElementCarry) {
+  const at::Tensor i = MakePlaceholder({}, mlir::ElementType::I32);
+  const at::Tensor empty = MakePlaceholder({0, 3}, mlir::ElementType::F32);
+  const at::Tensor rng = MakePlaceholder({2}, mlir::ElementType::UI32);
+
+  constexpr std::string_view kCond3 = R"mlir(
+    module {
+      func.func @main(%i: tensor<i32>, %z: tensor<0x3xf32>, %rng: tensor<2xui32>) -> tensor<i1> {
+        %limit = stablehlo.constant dense<4> : tensor<i32>
+        %pred = stablehlo.compare LT, %i, %limit : (tensor<i32>, tensor<i32>) -> tensor<i1>
+        return %pred : tensor<i1>
+      }
+    }
+  )mlir";
+  constexpr std::string_view kBody3 = R"mlir(
+    module {
+      func.func @main(%i: tensor<i32>, %z: tensor<0x3xf32>, %rng: tensor<2xui32>)
+          -> (tensor<i32>, tensor<0x3xf32>, tensor<2xui32>) {
+        %one = stablehlo.constant dense<1> : tensor<i32>
+        %ni = stablehlo.add %i, %one : tensor<i32>
+        return %ni, %z, %rng : tensor<i32>, tensor<0x3xf32>, tensor<2xui32>
+      }
+    }
+  )mlir";
+
+  // Only the first 2 carries (i, empty) are stacked; tail `rng` carry is not.
+  const std::vector<at::Tensor> results = PyCreateWhileLoopStackChunkOp(
+      {i, empty, rng}, /*additional_inputs=*/{}, CreateModule(kCond3),
+      CreateModule(kBody3), /*max_steps=*/4, /*num_stacked_carries=*/2);
+  // [executed_steps, has_more, out_i, out_empty, out_rng, stack_i, stack_empty]
+  ASSERT_EQ(results.size(), 7);
+  TT_ASSERT_OK_AND_ASSIGN(const DeviceBufferRef b0, GetBuffer(results[0]));
+  TT_ASSERT_OK_AND_ASSIGN(const DeviceBufferRef out_rng, GetBuffer(results[4]));
+  TT_ASSERT_OK_AND_ASSIGN(const DeviceBufferRef stack_empty,
+                          GetBuffer(results[6]));
+  EXPECT_THAT(out_rng.shape().dimensions(), ElementsAre(2));
+  EXPECT_EQ(out_rng.shape().dtype(), mlir::ElementType::UI32);
+  EXPECT_THAT(stack_empty.shape().dimensions(), ElementsAre(4, 0, 3));
+
+  const LoweringResults lowered =
+      LowerToModule({i, empty, rng}, b0.deferred_op().get());
+  ASSERT_THAT(lowered.results, IsOk());
+  ASSERT_EQ(lowered.results->size(), 7);
+  EXPECT_TRUE(mlir::succeeded(mlir::verify(*lowered.module)));
+
+  int dus_count = 0;
+  mlir::ModuleOp mod = *lowered.module;
+  mod.walk(
+      [&dus_count](mlir::stablehlo::DynamicUpdateSliceOp) { ++dus_count; });
+  // Only carry 0 (`i`) gets a `dynamic_update_slice`; zero-element carry 1
+  // skips it and unstacked tail carry 2 has no stack buffer.
+  EXPECT_EQ(dus_count, 1);
+}
+
+TEST_F(DispatchWhileLoopTest,
+       StackChunkCacheKeysDifferentiateMaxStepsAndNumStackedCarries) {
+  const at::Tensor i = MakePlaceholder({}, mlir::ElementType::I32);
+  const at::Tensor x = MakePlaceholder({2, 3}, mlir::ElementType::F32);
+
+  const std::vector<at::Tensor> r_4_2 = PyCreateWhileLoopStackChunkOp(
+      {i, x}, {}, CreateModule(kBasicCondMlir), CreateModule(kBasicBodyMlir),
+      /*max_steps=*/4, /*num_stacked_carries=*/2);
+  const std::vector<at::Tensor> r_8_2 = PyCreateWhileLoopStackChunkOp(
+      {i, x}, {}, CreateModule(kBasicCondMlir), CreateModule(kBasicBodyMlir),
+      /*max_steps=*/8, /*num_stacked_carries=*/2);
+  const std::vector<at::Tensor> r_4_1 = PyCreateWhileLoopStackChunkOp(
+      {i, x}, {}, CreateModule(kBasicCondMlir), CreateModule(kBasicBodyMlir),
+      /*max_steps=*/4, /*num_stacked_carries=*/1);
+  const std::vector<at::Tensor> r_4_2_repeat = PyCreateWhileLoopStackChunkOp(
+      {i, x}, {}, CreateModule(kBasicCondMlir), CreateModule(kBasicBodyMlir),
+      /*max_steps=*/4, /*num_stacked_carries=*/2);
+
+  const OpParamCacheKeys k_4_2 = GetCacheKeys(r_4_2[0]);
+  const OpParamCacheKeys k_8_2 = GetCacheKeys(r_8_2[0]);
+  const OpParamCacheKeys k_4_1 = GetCacheKeys(r_4_1[0]);
+  const OpParamCacheKeys k_4_2_repeat = GetCacheKeys(r_4_2_repeat[0]);
+
+  EXPECT_THAT(k_4_2_repeat, ElementsAreArray(k_4_2.begin(), k_4_2.end()));
+  EXPECT_THAT(k_8_2, Not(ElementsAreArray(k_4_2.begin(), k_4_2.end())));
+  EXPECT_THAT(k_4_1, Not(ElementsAreArray(k_4_2.begin(), k_4_2.end())));
+}
+
+TEST_F(DispatchWhileLoopTest, StackChunkRejectsInvalidParameters) {
+  const at::Tensor i = MakePlaceholder({}, mlir::ElementType::I32);
+  const at::Tensor x = MakePlaceholder({2, 3}, mlir::ElementType::F32);
+  const std::shared_ptr<ContextedModule> cond = CreateModule(kBasicCondMlir);
+  const std::shared_ptr<ContextedModule> body = CreateModule(kBasicBodyMlir);
+  constexpr int64_t kMaxStepsOverflow =
+      static_cast<int64_t>(std::numeric_limits<int32_t>::max()) + 1;
+
+  struct Case {
+    int64_t max_steps;
+    int64_t num_stacked_carries;
+    std::string_view expected_substr;
+  };
+  for (const Case& c : {
+           Case{0, 2, "expected max_steps in [1,"},
+           Case{kMaxStepsOverflow, 2, "expected max_steps in [1,"},
+           Case{4, 0, "expected num_stacked_carries in [1, 2], got 0"},
+           Case{4, 3, "expected num_stacked_carries in [1, 2], got 3"},
+       }) {
+    EXPECT_THAT(
+        [&] {
+          RunWithApiErrorHandling("create_while_loop_stack_chunk_op",
+                                  &PyCreateWhileLoopStackChunkOp,
+                                  std::vector<at::Tensor>{i, x},
+                                  std::vector<at::Tensor>{}, cond, body,
+                                  c.max_steps, c.num_stacked_carries);
+        },
+        ThrowsMessage<c10::Error>(HasSubstr(c.expected_substr)));
+  }
 }
 
 }  // namespace

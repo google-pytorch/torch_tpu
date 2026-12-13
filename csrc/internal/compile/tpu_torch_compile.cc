@@ -2668,6 +2668,13 @@ TT_PYBIND11_MODULE(tpu_torch_compile, m) {
         py::arg("body_module"),
         "Creates a deferred while_loop operation and returns the final carry "
         "tensors.");
+  m.def("create_while_loop_stack_chunk_op", &PyCreateWhileLoopStackChunkOp,
+        py::arg("carries"), py::arg("additional_inputs"),
+        py::arg("cond_module"), py::arg("body_module"), py::arg("max_steps"),
+        py::arg("num_stacked_carries"),
+        "Creates a deferred bounded-chunk while_loop operation that executes "
+        "up to max_steps iterations and returns [executed_steps, has_more, "
+        "*final_carries, *stacked_chunks].");
 }
 
 }  // namespace torch_tpu
