@@ -1076,5 +1076,327 @@ TEST(DeviceAssignmentPipelineTest,
                                                 resolved_da_bad));
 }
 
+TEST(DeviceAssignmentPipelineTest,
+     MixedSubgroupsResolveToLeastCommonDenominatorSubgroup) {
+  const std::vector<int64_t>  // INT_VEC_OK
+      tp_layout = {0, 1, 2, 3, 4, 5, 6, 7};
+  const std::vector<int64_t>  // INT_VEC_OK
+      cp_layout = {0, 2, 1, 3, 4, 6, 5, 7};
+  const std::vector<int64_t>  // INT_VEC_OK
+      dp_layout = {0, 4, 1, 5, 2, 6, 3, 7};
+
+  const std::vector<int64_t> stage_0_lcd = {0, 1, 2, 3};  // INT_VEC_OK
+  for (const std::vector<int64_t>& tp_da :                // INT_VEC_OK
+       {std::vector<int64_t>{0, 1},                       // INT_VEC_OK
+        std::vector<int64_t>{2, 3}}) {                    // INT_VEC_OK
+    for (const std::vector<int64_t>& cp_da :              // INT_VEC_OK
+         {std::vector<int64_t>{0, 2},                     // INT_VEC_OK
+          std::vector<int64_t>{1, 3}}) {                  // INT_VEC_OK
+      TT_ASSERT_OK_AND_ASSIGN(
+          const std::vector<int64_t> resolved_da,  // INT_VEC_OK
+          ResolveDeviceAssignment({
+              OpDeviceAssignment{OpName::kDistributedAllReduce, tp_da,
+                                 tp_layout},
+              OpDeviceAssignment{OpName::kDistributedAllGather, cp_da,
+                                 cp_layout},
+          }));
+      EXPECT_EQ(resolved_da, stage_0_lcd);
+    }
+  }
+
+  const std::vector<int64_t> tp_stage_1 = {4, 5};         // INT_VEC_OK
+  const std::vector<int64_t> cp_stage_1 = {4, 6};         // INT_VEC_OK
+  const std::vector<int64_t> stage_1_lcd = {4, 5, 6, 7};  // INT_VEC_OK
+  TT_ASSERT_OK_AND_ASSIGN(
+      const std::vector<int64_t> resolved_stage_1,  // INT_VEC_OK
+      ResolveDeviceAssignment({
+          OpDeviceAssignment{OpName::kDistributedAllReduce, tp_stage_1,
+                             tp_layout},
+          OpDeviceAssignment{OpName::kDistributedAllGather, cp_stage_1,
+                             cp_layout},
+      }));
+  EXPECT_EQ(resolved_stage_1, stage_1_lcd);
+
+  const std::vector<int64_t> dp_da = {0, 4};  // INT_VEC_OK
+  TT_ASSERT_OK_AND_ASSIGN(
+      const std::vector<int64_t> resolved_world,  // INT_VEC_OK
+      ResolveDeviceAssignment({
+          OpDeviceAssignment{OpName::kDistributedAllReduce, tp_stage_1,
+                             tp_layout},
+          OpDeviceAssignment{OpName::kDistributedAllGather, cp_stage_1,
+                             cp_layout},
+          OpDeviceAssignment{OpName::kDistributedAllReduce, dp_da, dp_layout},
+      }));
+  EXPECT_EQ(resolved_world, tp_layout);
+}
+
+TEST(DeviceAssignmentPipelineTest,
+     RewriteAndTileOperationForSubgroupTilesOverClosedSubgroupSubset) {
+  const std::vector<int64_t>  // INT_VEC_OK
+      tp_layout = {0, 1, 2, 3, 4, 5, 6, 7};
+  const std::vector<int64_t>  // INT_VEC_OK
+      cp_layout = {0, 2, 1, 3, 4, 6, 5, 7};
+
+  mlir::MLIRContext mlir_context;
+  mlir_context.loadDialect<mlir::stablehlo::StablehloDialect>();
+  mlir_context.loadDialect<mlir::func::FuncDialect>();
+
+  mlir::ModuleBuilder mb(mlir_context, "test_closed_subgroup_tiling");
+  mlir::func::FunctionBuilder fb(mb, "main");
+  auto tensor_type =
+      mlir::makeTensorType(mlir_context, {8}, mlir::ElementType::F32);
+  mlir::MlirOp arg = mlir::func::Argument(fb, tensor_type);
+  auto i64_type = mlir::IntegerType::get(&mlir_context, 64);
+
+  auto rg_attr = mlir::DenseIntElementsAttr::get(
+      mlir::RankedTensorType::get({1, 2}, i64_type),
+      llvm::ArrayRef<int64_t>({0, 1}));
+  auto st_attr = mlir::DenseIntElementsAttr::get(
+      mlir::RankedTensorType::get({2, 2}, i64_type),
+      llvm::ArrayRef<int64_t>({0, 1, 1, 0}));
+
+  mlir::MlirOp tp_op_s0 = mlir::stablehlo::Neg(arg);
+  mlir::Operation* raw_tp_s0 = tp_op_s0.getValue().getDefiningOp();
+  raw_tp_s0->setAttr("replica_groups", rg_attr);
+
+  mlir::MlirOp cp_op_s0 = mlir::stablehlo::Abs(tp_op_s0);
+  mlir::Operation* raw_cp_s0 = cp_op_s0.getValue().getDefiningOp();
+  raw_cp_s0->setAttr("replica_groups", rg_attr);
+  raw_cp_s0->setAttr("source_target_pairs", st_attr);
+
+  mlir::MlirOp tp_op_s1 = mlir::stablehlo::Neg(cp_op_s0);
+  mlir::Operation* raw_tp_s1 = tp_op_s1.getValue().getDefiningOp();
+  raw_tp_s1->setAttr("replica_groups", rg_attr);
+
+  mlir::MlirOp cp_op_s1 = mlir::stablehlo::Abs(tp_op_s1);
+  mlir::Operation* raw_cp_s1 = cp_op_s1.getValue().getDefiningOp();
+  raw_cp_s1->setAttr("replica_groups", rg_attr);
+
+  mlir::MlirOp bad_op = mlir::stablehlo::Neg(cp_op_s1);
+  mlir::Operation* raw_bad = bad_op.getValue().getDefiningOp();
+  raw_bad->setAttr("replica_groups", rg_attr);
+
+  mlir::func::Return(fb, {bad_op});
+  auto module = mb.build();
+
+  const std::vector<int64_t> op_tp_s0 = {0, 1};           // INT_VEC_OK
+  const std::vector<int64_t> op_cp_s0 = {0, 2};           // INT_VEC_OK
+  const std::vector<int64_t> resolved_s0 = {0, 1, 2, 3};  // INT_VEC_OK
+  ASSERT_TRUE(RewriteAndTileOperationForSubgroup(raw_tp_s0, op_tp_s0,
+                                                 resolved_s0, tp_layout)
+                  .ok());
+  ASSERT_TRUE(RewriteAndTileOperationForSubgroup(raw_cp_s0, op_cp_s0,
+                                                 resolved_s0, cp_layout)
+                  .ok());
+  EXPECT_THAT(ExtractDenseIntAttrValues(raw_tp_s0, "replica_groups"),
+              testing::ElementsAre(0, 1, 2, 3));
+  EXPECT_THAT(ExtractDenseIntAttrValues(raw_cp_s0, "replica_groups"),
+              testing::ElementsAre(0, 2, 1, 3));
+  EXPECT_THAT(ExtractDenseIntAttrValues(raw_cp_s0, "source_target_pairs"),
+              testing::ElementsAre(0, 2, 2, 0, 1, 3, 3, 1));
+
+  const std::vector<int64_t> op_tp_s1 = {4, 5};           // INT_VEC_OK
+  const std::vector<int64_t> op_cp_s1 = {4, 6};           // INT_VEC_OK
+  const std::vector<int64_t> resolved_s1 = {4, 5, 6, 7};  // INT_VEC_OK
+  ASSERT_TRUE(RewriteAndTileOperationForSubgroup(raw_tp_s1, op_tp_s1,
+                                                 resolved_s1, tp_layout)
+                  .ok());
+  ASSERT_TRUE(RewriteAndTileOperationForSubgroup(raw_cp_s1, op_cp_s1,
+                                                 resolved_s1, cp_layout)
+                  .ok());
+  EXPECT_THAT(ExtractDenseIntAttrValues(raw_tp_s1, "replica_groups"),
+              testing::ElementsAre(0, 1, 2, 3));
+  EXPECT_THAT(ExtractDenseIntAttrValues(raw_cp_s1, "replica_groups"),
+              testing::ElementsAre(0, 2, 1, 3));
+
+  const std::vector<int64_t> bad_resolved = {0, 1, 2, 4};  // INT_VEC_OK
+  const absl::Status status = RewriteAndTileOperationForSubgroup(
+      raw_bad, op_tp_s0, bad_resolved, tp_layout);
+  EXPECT_EQ(status.code(), error::kInvalidArgument);
+}
+
+TEST(DeviceAssignmentPipelineTest,
+     MixedSubgroupsRejectMismatchedWorldsAndInvalidTiles) {
+  const std::vector<int64_t> dev_0_1 = {0, 1};  // INT_VEC_OK
+  const std::vector<int64_t>                    // INT_VEC_OK
+      tp_layout = {0, 1, 2, 3, 4, 5, 6, 7};
+  const std::vector<int64_t> dev_0_2 = {0, 2};  // INT_VEC_OK
+  const std::vector<int64_t>                    // INT_VEC_OK
+      world_8b = {0, 2, 1, 3, 8, 10, 9, 11};
+
+  // Case 1: Conflicting global_device_assignment worlds.
+  const absl::StatusOr<std::vector<int64_t>> resolved_case1 =  // INT_VEC_OK
+      ResolveDeviceAssignment({
+          OpDeviceAssignment{OpName::kDistributedAllReduce, dev_0_1, tp_layout},
+          OpDeviceAssignment{OpName::kDistributedAllReduce, dev_0_2, world_8b},
+      });
+  EXPECT_FALSE(resolved_case1.ok());
+  EXPECT_EQ(resolved_case1.status().code(), error::kInvalidArgument);
+
+  // Case 2: Pallas anchor smaller than closed subgroup union.
+  const std::vector<int64_t>  // INT_VEC_OK
+      cp_layout = {0, 2, 1, 3, 4, 6, 5, 7};
+  const absl::StatusOr<std::vector<int64_t>> resolved_case2 =  // INT_VEC_OK
+      ResolveDeviceAssignment(
+          {
+              OpDeviceAssignment{OpName::kDistributedAllReduce, dev_0_1,
+                                 tp_layout},
+              OpDeviceAssignment{OpName::kDistributedAllGather, dev_0_2,
+                                 cp_layout},
+          },
+          {
+              PallasDeviceAssignment{dev_0_1},
+          });
+  EXPECT_FALSE(resolved_case2.ok());
+  EXPECT_EQ(resolved_case2.status().code(), error::kInvalidArgument);
+
+  // Case 3: op_da straddling tiles of global_da.
+  mlir::MLIRContext mlir_context;
+  mlir_context.loadDialect<mlir::stablehlo::StablehloDialect>();
+  mlir_context.loadDialect<mlir::func::FuncDialect>();
+  mlir::ModuleBuilder mb(mlir_context, "test_straddle_module");
+  mlir::func::FunctionBuilder fb(mb, "main");
+  auto tensor_type =
+      mlir::makeTensorType(mlir_context, {8}, mlir::ElementType::F32);
+  mlir::MlirOp arg = mlir::func::Argument(fb, tensor_type);
+  auto i64_type = mlir::IntegerType::get(&mlir_context, 64);
+  auto rg_attr = mlir::DenseIntElementsAttr::get(
+      mlir::RankedTensorType::get({1, 2}, i64_type),
+      llvm::ArrayRef<int64_t>({0, 1}));
+  mlir::MlirOp op = mlir::stablehlo::Neg(arg);
+  mlir::Operation* raw_op = op.getValue().getDefiningOp();
+  raw_op->setAttr("replica_groups", rg_attr);
+  mlir::func::Return(fb, {op});
+  auto module = mb.build();
+
+  const std::vector<int64_t> other_da = {2, 3};                // INT_VEC_OK
+  const std::vector<int64_t> half_world = {0, 1, 2, 3};        // INT_VEC_OK
+  const absl::StatusOr<std::vector<int64_t>> resolved_case3 =  // INT_VEC_OK
+      ResolveDeviceAssignment({
+          OpDeviceAssignment{OpName::kDistributedAllReduce, dev_0_2, tp_layout},
+          OpDeviceAssignment{OpName::kDistributedAllReduce, other_da,
+                             tp_layout},
+      });
+  EXPECT_FALSE(resolved_case3.ok());
+  EXPECT_EQ(resolved_case3.status().code(), error::kInvalidArgument);
+
+  const absl::Status tile_status = RewriteAndTileOperationForSubgroup(
+      raw_op, dev_0_2, half_world, tp_layout);
+  EXPECT_FALSE(tile_status.ok());
+  EXPECT_EQ(tile_status.code(), error::kInvalidArgument);
+}
+
+// A pipeline stage of 8 devices in a world of 32 (vLLM rank layout
+// pp=4 x pcp=2 x tp=4): the stage's TP groups of 4 and PCP groups of 2 tile the
+// stage, and its Pallas kernels run on the whole stage. Stage 2 holds ranks
+// 16..23 on two hosts whose devices come in rank order 20..23 then 16..19.
+TEST(DeviceAssignmentPipelineTest,
+     PipelineStageCollectivesResolveToStageAndTileOverStageGroups) {
+  std::vector<int64_t> rank_to_device(32);  // INT_VEC_OK
+  for (int64_t r = 0; r < 32; ++r) {
+    rank_to_device[r] = r;
+  }
+  for (int64_t r = 16; r < 20; ++r) {
+    rank_to_device[r] = r + 4;
+    rank_to_device[r + 4] = r;
+  }
+  std::vector<int64_t> tp_layout;   // INT_VEC_OK
+  std::vector<int64_t> pcp_layout;  // INT_VEC_OK
+  for (int64_t stage = 0; stage < 4; ++stage) {
+    for (int64_t r = 8 * stage; r < 8 * stage + 8; ++r) {
+      tp_layout.push_back(rank_to_device[r]);
+    }
+    for (int64_t t = 0; t < 4; ++t) {
+      pcp_layout.push_back(rank_to_device[8 * stage + t]);
+      pcp_layout.push_back(rank_to_device[8 * stage + 4 + t]);
+    }
+  }
+  const std::vector<int64_t> stage_da = {20, 21, 22, 23,  // INT_VEC_OK
+                                         16, 17, 18, 19};
+  const std::vector<int64_t> tp_da = {20, 21, 22, 23};  // INT_VEC_OK
+  const std::vector<int64_t> pcp_da = {20, 16};         // INT_VEC_OK
+
+  TT_ASSERT_OK_AND_ASSIGN(
+      const std::vector<int64_t> with_pallas,  // INT_VEC_OK
+      ResolveDeviceAssignment(
+          {
+              OpDeviceAssignment{OpName::kDistributedAllReduce, tp_da,
+                                 tp_layout},
+              OpDeviceAssignment{OpName::kDistributedAllGather, pcp_da,
+                                 pcp_layout},
+          },
+          {PallasDeviceAssignment{stage_da}}));
+  EXPECT_EQ(with_pallas, stage_da);
+
+  TT_ASSERT_OK_AND_ASSIGN(
+      const std::vector<int64_t> tp_only,  // INT_VEC_OK
+      ResolveDeviceAssignment(
+          {OpDeviceAssignment{OpName::kDistributedAllReduce, tp_da, tp_layout}},
+          {PallasDeviceAssignment{stage_da}}));
+  EXPECT_EQ(tp_only, stage_da);
+
+  TT_ASSERT_OK_AND_ASSIGN(
+      const std::vector<int64_t> without_pallas,  // INT_VEC_OK
+      ResolveDeviceAssignment({
+          OpDeviceAssignment{OpName::kDistributedAllReduce, tp_da, tp_layout},
+          OpDeviceAssignment{OpName::kDistributedAllGather, pcp_da,
+                             pcp_layout},
+      }));
+  EXPECT_EQ(without_pallas, stage_da);
+
+  // A TP group of another stage does not fit the stage's Pallas kernels.
+  const std::vector<int64_t> stage_0_tp_da = {0, 1, 2, 3};  // INT_VEC_OK
+  EXPECT_EQ(ResolveDeviceAssignment(
+                {OpDeviceAssignment{OpName::kDistributedAllReduce,
+                                    stage_0_tp_da, tp_layout}},
+                {PallasDeviceAssignment{stage_da}})
+                .status()
+                .code(),
+            error::kInvalidArgument);
+
+  mlir::MLIRContext mlir_context;
+  mlir_context.loadDialect<mlir::stablehlo::StablehloDialect>();
+  mlir_context.loadDialect<mlir::func::FuncDialect>();
+  mlir::ModuleBuilder mb(mlir_context, "test_pipeline_stage_tiling");
+  mlir::func::FunctionBuilder fb(mb, "main");
+  auto tensor_type =
+      mlir::makeTensorType(mlir_context, {8}, mlir::ElementType::F32);
+  mlir::MlirOp arg = mlir::func::Argument(fb, tensor_type);
+  auto i64_type = mlir::IntegerType::get(&mlir_context, 64);
+
+  mlir::MlirOp tp_op = mlir::stablehlo::Neg(arg);
+  mlir::Operation* raw_tp = tp_op.getValue().getDefiningOp();
+  raw_tp->setAttr("replica_groups",
+                  mlir::DenseIntElementsAttr::get(
+                      mlir::RankedTensorType::get({1, 4}, i64_type),
+                      llvm::ArrayRef<int64_t>({0, 1, 2, 3})));
+  mlir::MlirOp pcp_op = mlir::stablehlo::Abs(tp_op);
+  mlir::Operation* raw_pcp = pcp_op.getValue().getDefiningOp();
+  raw_pcp->setAttr("replica_groups",
+                   mlir::DenseIntElementsAttr::get(
+                       mlir::RankedTensorType::get({1, 2}, i64_type),
+                       llvm::ArrayRef<int64_t>({0, 1})));
+  raw_pcp->setAttr("source_target_pairs",
+                   mlir::DenseIntElementsAttr::get(
+                       mlir::RankedTensorType::get({2, 2}, i64_type),
+                       llvm::ArrayRef<int64_t>({0, 1, 1, 0})));
+  mlir::func::Return(fb, {pcp_op});
+  auto module = mb.build();
+
+  ASSERT_TRUE(
+      RewriteAndTileOperationForSubgroup(raw_tp, tp_da, stage_da, tp_layout)
+          .ok());
+  ASSERT_TRUE(
+      RewriteAndTileOperationForSubgroup(raw_pcp, pcp_da, stage_da, pcp_layout)
+          .ok());
+  EXPECT_THAT(ExtractDenseIntAttrValues(raw_tp, "replica_groups"),
+              testing::ElementsAre(0, 1, 2, 3, 4, 5, 6, 7));
+  EXPECT_THAT(ExtractDenseIntAttrValues(raw_pcp, "replica_groups"),
+              testing::ElementsAre(0, 4, 1, 5, 2, 6, 3, 7));
+  EXPECT_THAT(ExtractDenseIntAttrValues(raw_pcp, "source_target_pairs"),
+              testing::ElementsAre(0, 4, 4, 0, 1, 5, 5, 1, 2, 6, 6, 2, 3, 7, 7,
+                                   3));
+}
+
 }  // namespace
 }  // namespace torch_tpu
