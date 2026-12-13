@@ -15,6 +15,7 @@
 """Single-chip TPU tests for `torch._higher_order_ops.while_loop`."""
 
 import gc
+import itertools
 import operator
 from unittest import mock
 from absl.testing import absltest
@@ -675,12 +676,13 @@ class WhileLoopTest(seed_test_utils.RepeatableTest):
     all_draws = [pre1_cpu, post_in1_cpu, after_loop1] + [
         hist1_cpu[i] / 2.0 for i in range(steps)
     ]
-    for i in range(len(all_draws)):
-      for j in range(i + 1, len(all_draws)):
-        self.assertFalse(
-            torch.equal(all_draws[i], all_draws[j]),
-            f"Draws {i} and {j} produced identical RNG outputs",
-        )
+    for (i, draw_i), (j, draw_j) in itertools.combinations(
+        enumerate(all_draws), 2
+    ):
+      self.assertFalse(
+          torch.equal(draw_i, draw_j),
+          f"Draws {i} and {j} produced identical RNG outputs",
+      )
     # Post-loop draw inside the trace must reflect the loop's RNG advancement.
     self.assertFalse(torch.equal(post_in1_cpu, baseline_after_pre))
 
@@ -1110,17 +1112,30 @@ class WhileLoopTest(seed_test_utils.RepeatableTest):
     orig_make_placeholder = (
         _device_ops_backend.make_export_mode_placeholder_generator
     )
+    orig_set_export_gen = (
+        tpu_torch_compile.set_export_mode_default_device_generator
+    )
     with (
         mock.patch.object(
             _device_ops_backend,
-            "_get_addressable_device_count",
+            "get_addressable_device_count",
+            autospec=True,
             return_value=2,
         ),
         mock.patch.object(
             _device_ops_backend,
             "make_export_mode_placeholder_generator",
+            autospec=True,
             side_effect=lambda dev: orig_make_placeholder(
                 0 if dev == 1 else dev
+            ),
+        ),
+        mock.patch.object(
+            tpu_torch_compile,
+            "set_export_mode_default_device_generator",
+            autospec=True,
+            side_effect=lambda gen, dev: (
+                orig_set_export_gen(gen, 0) if dev == 0 else None
             ),
         ),
     ):

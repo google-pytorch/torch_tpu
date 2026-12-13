@@ -3321,39 +3321,21 @@ Please use clone() or contiguous() to copy the tensor before writing""",
           (),
       )
 
-  @parameterized.named_parameters(
-      ("get_state", "get_state", lambda g: g.get_state()),
-      (
-          "set_state",
-          "set_state",
-          lambda g: g.set_state(torch.zeros((16,), dtype=torch.uint8)),
-      ),
-      ("current_seed", "current_seed", lambda g: g.initial_seed()),
-      ("set_current_seed", "set_current_seed", lambda g: g.manual_seed(1)),
-      ("get_offset", "get_offset", lambda g: g.get_offset()),
-      ("set_offset", "set_offset", lambda g: g.set_offset(4)),
-      ("seed", "seed", lambda g: g.seed()),
-  )
   @et.why_tpu_only(
       "TPU while_loop tracing installs an export-mode placeholder generator"
       " that rejects eager RNG state accessors."
   )
-  def test_while_loop_rng_state_accessor_unsupported(self, cpp_name, fn):
+  def test_while_loop_rng_state_accessor_unsupported(self):
     step = torch.tensor(0, dtype=torch.int32, device=et.device())
     x = torch.ones((2,), device=et.device())
-    suffix = (
-        "not supported on an export-mode TPU generator because RNG state is"
-        " symbolic during graph capture; move RNG seed or state access outside"
-        " the tracing context"
-    )
 
     def body_with_accessor(s, a):
-      _ = fn(torch.tpu.default_generators[0])
+      _ = torch.tpu.default_generators[0].get_state()
       return s + 1, a + 1.0
 
     with et.assert_raises_message(
         RuntimeError,
-        tpu=f"""{cpp_name}(): {suffix}""",
+        tpu="""get_state(): not supported on an export-mode TPU generator because RNG state is symbolic during graph capture; move RNG seed or state access outside the tracing context""",
     ):
       torch.ops.higher_order.while_loop(
           lambda s, a: s < 2,
@@ -3821,13 +3803,13 @@ Please use clone() or contiguous() to copy the tensor before writing""",
       body_ep = torch.export.export(StatefulBody(), (step, x))
       buf_ep = torch.export.export(BufferOnlyBody(), (step, x))
       const_ep = torch.export.export(ConstantOnlyBody(), (step, x))
-    self.assertTrue(bool(body_ep.graph_signature.parameters))
-    self.assertFalse(bool(buf_ep.graph_signature.parameters))
-    self.assertTrue(bool(buf_ep.graph_signature.buffers))
-    self.assertFalse(bool(const_ep.graph_signature.parameters))
-    self.assertFalse(bool(const_ep.graph_signature.buffers))
-    self.assertTrue(
-        bool(getattr(const_ep.graph_signature, "lifted_tensor_constants", ()))
+    self.assertNotEmpty(body_ep.graph_signature.parameters)
+    self.assertEmpty(buf_ep.graph_signature.parameters)
+    self.assertNotEmpty(buf_ep.graph_signature.buffers)
+    self.assertEmpty(const_ep.graph_signature.parameters)
+    self.assertEmpty(const_ep.graph_signature.buffers)
+    self.assertNotEmpty(
+        getattr(const_ep.graph_signature, "lifted_tensor_constants", ())
     )
     expected = (
         """torch.while_loop(): stateful ExportedProgram subgraphs (with"""

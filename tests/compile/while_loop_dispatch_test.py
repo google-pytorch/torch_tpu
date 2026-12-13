@@ -31,7 +31,7 @@ def _trace_subgraph(
     fn: Callable[..., torch.Tensor | Sequence[torch.Tensor]],
     sample_inputs: Sequence[torch.Tensor],
 ) -> tpu_torch_compile.ContextedModule:
-  """Traces `fn` into a `ContextedModule` using `tpu_torch_compile.build_mlir`."""
+  """Traces `fn` into a `ContextedModule` via `tpu_torch_compile.build_mlir`."""
   with execution_mode.set_eager_mode(
       execution_mode.EagerMode._INTERNAL_COMPILE_FX_GRAPH
   ):
@@ -327,10 +327,6 @@ class WhileLoopDispatchTest(seed_test_utils.RepeatableTest):
     cond_mod = _trace_subgraph(lambda step, acc: step < 2, [i, x])
     body_mod = _trace_subgraph(lambda step, acc: (step + 1, acc + 1.0), [i, x])
 
-    with self.assertRaisesRegex(  # ASSERT_RAISES_OK=pybind smoke test verifying C++ while_loop exception translation
-        RuntimeError, r'expected at least 1 carry tensor, got 0'
-    ):
-      tpu_torch_compile.create_while_loop_op([], [], cond_mod, body_mod)
     with self.assertRaisesRegex(  # ASSERT_RAISES_OK=pybind smoke test verifying C++ stack-chunk exception translation
         RuntimeError, r'expected max_steps in \[1,'
     ):

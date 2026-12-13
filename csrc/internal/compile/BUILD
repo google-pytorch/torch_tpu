@@ -376,7 +376,6 @@ torch_tpu_cc_test(
         "//csrc/eager:device_buffer",
         "//csrc/eager:device_buffer_utils",
         "//csrc/eager:eager_mode",
-        "//csrc/eager:op_dispatcher",
         "//csrc/eager:tensor_to_buffer",
         "//csrc/eager:traversal",
         "//csrc/ops:op_builder_utils",

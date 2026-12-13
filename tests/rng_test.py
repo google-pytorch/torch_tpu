@@ -285,7 +285,7 @@ class RngTest(seed_test_utils.RepeatableTest):
     # the visible ones.
     self.assertLen(
         torch.tpu.default_generators,
-        _device_ops_backend._get_addressable_device_count(),  # pylint: disable=protected-access
+        _device_ops_backend.get_addressable_device_count(),
     )
     self.assertIsInstance(torch.tpu.default_generators[0], torch.Generator)
 

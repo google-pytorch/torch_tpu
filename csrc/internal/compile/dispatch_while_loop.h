@@ -43,7 +43,9 @@ absl::StatusOr<bool> HasDynamicShapeWithoutMaterializing(
 //
 // Preconditions:
 // - `carries` is non-empty, and all inputs (`carries` and `additional_inputs`)
-//   live on the same TPU device without `is_pinned_host()`.
+//   live on the same TPU device (`device_index`) without `is_pinned_host()`.
+// - Packed sub-byte inputs (e.g., `float4_e2m1fn_x2`) have their underlying
+//   buffer packed along the last dimension matching `TorchPackingFactor`.
 // - `cond_module` and `body_module` have compatible `DeviceAssignment`s, no
 //   module or `@main` attributes, no `@main` result attributes, only optional
 //   `jax.buffer_donor` on `@main` arguments, no references to `@main`, and only
