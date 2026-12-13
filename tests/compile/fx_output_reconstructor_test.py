@@ -355,6 +355,43 @@ module {
     out1.add_(10.0)
     self.assertTrue(torch.equal(out0.cpu(), expected))
 
+  def test_write_back_inputs_validation_errors(self):
+    t0 = torch.randn(2, 3, device="tpu")
+    _, spec = pytree.tree_flatten((t0,))
+    output_map = [torch_tpu_export._DedupedTensorOutput(tensor_idx=0)]  # pylint: disable=protected-access
+    layouts = [self._make_layout()]
+
+    with self.assertRaisesRegex(  # ASSERT_RAISES_OK=verify negative output_idx
+        IndexError, r"expected write-back output index >= 0, got -1"
+    ):
+      tpu_torch_compile.FxOutputReconstructor(
+          output_map, layouts, spec, write_back_inputs=[(0, -1)]
+      )
+
+    reconstructor = tpu_torch_compile.FxOutputReconstructor(
+        output_map, layouts, spec, write_back_inputs=[(0, 1)]
+    )
+    with self.assertRaisesRegex(  # ASSERT_RAISES_OK=verify too few outputs
+        IndexError,
+        r"expected the number of output tensors to be at least 2, got 1",
+    ):
+      reconstructor(inputs=[t0], deduped_outputs=[t0])
+
+    with self.assertRaisesRegex(  # ASSERT_RAISES_OK=verify non-tensor input
+        RuntimeError, r"expected tensor at mutated input index 0, got str"
+    ):
+      reconstructor(inputs=["not_a_tensor"], deduped_outputs=[t0, t0])
+
+    for bad_input_idx in (-1, 1):
+      bad_reconstructor = tpu_torch_compile.FxOutputReconstructor(
+          output_map, layouts, spec, write_back_inputs=[(bad_input_idx, 1)]
+      )
+      with self.assertRaisesRegex(  # ASSERT_RAISES_OK=verify input_idx bounds
+          IndexError,
+          rf"expected input index to be in \[0, 1\), got {bad_input_idx}",
+      ):
+        bad_reconstructor(inputs=[t0], deduped_outputs=[t0, t0])
+
 
 if __name__ == "__main__":
   absltest.main()

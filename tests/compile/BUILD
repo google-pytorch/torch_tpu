@@ -449,6 +449,7 @@ torch_tpu_py_test(
         "//src/torch_tpu/_internal/compile/dynamic:dynamic_compiler",
         "//src/torch_tpu/_internal/device_utils:annotations",
         "//src/torch_tpu/_internal/execution_mode",
+        "//src/torch_tpu/_internal/export",
         "//src/torch_tpu/_internal/utils:test_utils",
         "//tests:seed_test_utils",
     ],

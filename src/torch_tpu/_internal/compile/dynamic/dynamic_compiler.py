@@ -237,6 +237,7 @@ class DynamicCompiler(compiler.Compiler):
         async_compile=True,
         debug=debug,
         use_stablehlo_bounds=True,
+        write_back_mutated_inputs=False,
     )
 
   def execute_pre_grad_passes(
