@@ -17,6 +17,7 @@
 #include "csrc/internal/compile/dispatch_invoke_subgraph.h"
 
 #include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -1244,6 +1245,31 @@ TEST_F(DispatchInvokeSubgraphTest, PublicOrDeclarationEntrySymbolIsNotReused) {
   EXPECT_TRUE(mlir::succeeded(mlir::verify(*lowered_decl.module)));
   EXPECT_THAT(DebugString(*lowered_decl.module),
               HasSubstr(absl::StrCat("func.call @", entry_sym, "_0(")));
+}
+
+TEST_F(DispatchInvokeSubgraphTest, RepeatedDispatchReusesCachedModuleBytecode) {
+  const at::Tensor x = MakePlaceholder({2, 3}, mlir::ElementType::F32);
+  const at::Tensor y = MakePlaceholder({2, 3}, mlir::ElementType::F32);
+  const std::shared_ptr<ContextedModule> subgraph =
+      CreateSubgraphModule(kAddSubgraphMlir);
+
+  TT_ASSERT_OK_AND_ASSIGN(const std::shared_ptr<const std::string> bc_before,
+                          subgraph->GetSerializedBytecode());
+  const int64_t uses_before = bc_before.use_count();
+
+  const std::vector<at::Tensor> first_out =
+      PyCreateInvokeSubgraphOp({x, y}, subgraph);
+  ASSERT_EQ(first_out.size(), 1);
+  EXPECT_GT(bc_before.use_count(), uses_before);
+
+  const std::vector<at::Tensor> repeat_out =
+      PyCreateInvokeSubgraphOp({x, y}, subgraph);
+  ASSERT_EQ(repeat_out.size(), 1);
+  EXPECT_GT(bc_before.use_count(), uses_before + 1);
+
+  TT_ASSERT_OK_AND_ASSIGN(const std::shared_ptr<const std::string> bc_after,
+                          subgraph->GetSerializedBytecode());
+  EXPECT_EQ(bc_before.get(), bc_after.get());
 }
 
 }  // namespace

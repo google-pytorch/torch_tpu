@@ -743,13 +743,18 @@ SharedLoadedExecutableWithMetadata PyCompileMlir(
 
   // PJRT compilation can take minutes. Release the GIL after all Python
   // context capture and MLIR inspection so independent modules can compile
-  // concurrently from Python worker threads.
-  py::gil_scoped_release release;
-  TT_ASSIGN_OR_THROW(
-      auto executable,
-      CompileMlirExecutable(xla::MaybeOwningMlirModule(module->get()),
-                            std::move(compilation_spec.xla_compile_options)));
-  return executable;
+  // concurrently from Python worker threads. `CompileMlirExecutable`
+  // deserializes `module`'s bytecode into an isolated `MLIRContext`, so
+  // `module` and its cached fingerprint/bytecode stay unchanged.
+  absl::StatusOr<SharedLoadedExecutableWithMetadata> executable;
+  {
+    py::gil_scoped_release release;
+    executable = CompileMlirExecutable(
+        *module, std::move(compilation_spec.xla_compile_options));
+  }
+  TT_ASSIGN_OR_THROW(SharedLoadedExecutableWithMetadata result,
+                     std::move(executable));
+  return result;
 }
 
 std::vector<CustomLayout> ConvertArgumentLayouts(

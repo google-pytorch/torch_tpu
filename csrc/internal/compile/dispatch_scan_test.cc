@@ -1628,5 +1628,58 @@ TEST_F(DispatchScanTest, ExtractMlirFromGraphHandlesPlainAndErrorStatuses) {
                        HasSubstr("simulated op_builder failure")));
 }
 
+TEST_F(DispatchScanTest, RepeatedDispatchReusesCachedModuleBytecode) {
+  // 1. PyCreateScanOp reuses cached serialized bytecode across dispatches.
+  const auto [input, carry_init, dummy_output, body_module] =
+      GetStandard1DInputs();
+  TT_ASSERT_OK_AND_ASSIGN(
+      const std::shared_ptr<const std::string> scan_bc_before,
+      body_module->GetSerializedBytecode());
+  const int64_t scan_uses_before = scan_bc_before.use_count();
+
+  const std::vector<at::Tensor> scan_first = PyCreateScanOp(
+      {carry_init}, {input}, body_module, ScanDirection::kForward,
+      {dummy_output}, /*num_scan_inputs=*/1);
+  ASSERT_EQ(scan_first.size(), 2);
+  EXPECT_GT(scan_bc_before.use_count(), scan_uses_before);
+
+  const std::vector<at::Tensor> scan_repeat = PyCreateScanOp(
+      {carry_init}, {input}, body_module, ScanDirection::kForward,
+      {dummy_output}, /*num_scan_inputs=*/1);
+  ASSERT_EQ(scan_repeat.size(), 2);
+  EXPECT_GT(scan_bc_before.use_count(), scan_uses_before + 1);
+
+  TT_ASSERT_OK_AND_ASSIGN(
+      const std::shared_ptr<const std::string> scan_bc_after,
+      body_module->GetSerializedBytecode());
+  EXPECT_EQ(scan_bc_before.get(), scan_bc_after.get());
+
+  // 2. PyCreateAssociativeScanOp reuses cached serialized bytecode too.
+  const at::Tensor assoc_in = MakePlaceholderI32({4, 3});
+  const std::shared_ptr<ContextedModule> combine_module =
+      CreateBodyModule(kAssociativeAddCombineMlir);
+  TT_ASSERT_OK_AND_ASSIGN(
+      const std::shared_ptr<const std::string> assoc_bc_before,
+      combine_module->GetSerializedBytecode());
+  const int64_t assoc_uses_before = assoc_bc_before.use_count();
+
+  const std::vector<at::Tensor> assoc_first = PyCreateAssociativeScanOp(
+      {assoc_in}, combine_module, ScanDirection::kForward, /*dim=*/0,
+      /*num_scan_inputs=*/1);
+  ASSERT_EQ(assoc_first.size(), 1);
+  EXPECT_GT(assoc_bc_before.use_count(), assoc_uses_before);
+
+  const std::vector<at::Tensor> assoc_repeat = PyCreateAssociativeScanOp(
+      {assoc_in}, combine_module, ScanDirection::kForward, /*dim=*/0,
+      /*num_scan_inputs=*/1);
+  ASSERT_EQ(assoc_repeat.size(), 1);
+  EXPECT_GT(assoc_bc_before.use_count(), assoc_uses_before + 1);
+
+  TT_ASSERT_OK_AND_ASSIGN(
+      const std::shared_ptr<const std::string> assoc_bc_after,
+      combine_module->GetSerializedBytecode());
+  EXPECT_EQ(assoc_bc_before.get(), assoc_bc_after.get());
+}
+
 }  // namespace
 }  // namespace torch_tpu

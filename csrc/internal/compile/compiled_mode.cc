@@ -598,6 +598,21 @@ absl::StatusOr<SharedLoadedExecutableWithMetadata> CompileMlirExecutable(
                  std::move(compile_options));
 }
 
+absl::StatusOr<SharedLoadedExecutableWithMetadata> CompileMlirExecutable(
+    const ContextedModule& module, UniqueCompileOptions compile_options) {
+  TT_ASSIGN_OR_RETURN(xla::PjRtClient* const client,
+                      PjrtBackend::GetInstance().GetClient());
+
+  LoadedExecutableBuilder executable_builder =
+      [&module](  // REF_CAPTURE_OK=Compile() invokes builder synchronously.
+          xla::PjRtClient& client, UniqueCompileOptions compile_options) {
+        return CompileAndLoadMlirModule(client, module,
+                                        std::move(*compile_options));
+      };
+  return Compile(*client, std::move(executable_builder),
+                 std::move(compile_options));
+}
+
 namespace {
 
 // Returns the output shapes for executing the given executable.

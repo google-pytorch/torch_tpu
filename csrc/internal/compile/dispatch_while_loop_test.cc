@@ -1371,6 +1371,43 @@ TEST_F(DispatchWhileLoopTest,
               ElementsAre(1));
 }
 
+TEST_F(DispatchWhileLoopTest, RepeatedDispatchReusesCachedModuleBytecode) {
+  const at::Tensor i = MakePlaceholder({}, mlir::ElementType::I32);
+  const at::Tensor x = MakePlaceholder({2, 3}, mlir::ElementType::F32);
+  const std::shared_ptr<ContextedModule> cond = CreateModule(kBasicCondMlir);
+  const std::shared_ptr<ContextedModule> body = CreateModule(kBasicBodyMlir);
+
+  TT_ASSERT_OK_AND_ASSIGN(
+      const std::shared_ptr<const std::string> cond_bc_before,
+      cond->GetSerializedBytecode());
+  TT_ASSERT_OK_AND_ASSIGN(
+      const std::shared_ptr<const std::string> body_bc_before,
+      body->GetSerializedBytecode());
+  const int64_t cond_use_count_before = cond_bc_before.use_count();
+  const int64_t body_use_count_before = body_bc_before.use_count();
+
+  const std::vector<at::Tensor> first_out =
+      PyCreateWhileLoopOp({i, x}, {}, cond, body);
+  ASSERT_EQ(first_out.size(), 2);
+  EXPECT_GT(cond_bc_before.use_count(), cond_use_count_before);
+  EXPECT_GT(body_bc_before.use_count(), body_use_count_before);
+
+  const std::vector<at::Tensor> repeat_out =
+      PyCreateWhileLoopOp({i, x}, {}, cond, body);
+  ASSERT_EQ(repeat_out.size(), 2);
+  EXPECT_GT(cond_bc_before.use_count(), cond_use_count_before + 1);
+  EXPECT_GT(body_bc_before.use_count(), body_use_count_before + 1);
+
+  TT_ASSERT_OK_AND_ASSIGN(
+      const std::shared_ptr<const std::string> cond_bc_after,
+      cond->GetSerializedBytecode());
+  TT_ASSERT_OK_AND_ASSIGN(
+      const std::shared_ptr<const std::string> body_bc_after,
+      body->GetSerializedBytecode());
+  EXPECT_EQ(cond_bc_before.get(), cond_bc_after.get());
+  EXPECT_EQ(body_bc_before.get(), body_bc_after.get());
+}
+
 TEST_F(DispatchWhileLoopTest, ForwardsExtractedDeviceAssignmentAndGlobalCoset) {
   const at::Tensor i = MakePlaceholder({}, mlir::ElementType::I32);
   const at::Tensor x = MakePlaceholder({2, 3}, mlir::ElementType::F32);

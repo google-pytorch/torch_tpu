@@ -54,7 +54,6 @@
 #include "llvm/ADT/TypeSwitch.h"
 #include "llvm/ADT/iterator_range.h"
 #include "llvm/Support/Casting.h"
-#include "llvm/Support/raw_ostream.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/IR/AsmState.h"
 #include "mlir/IR/Attributes.h"
@@ -79,17 +78,6 @@
 namespace torch_tpu {
 
 namespace {
-
-// Prints `module` as MLIR text, keeping op locations so that re-parsing the
-// text doesn't lose them. XLA derives HLO instruction names, and thus the op
-// names shown in XProf, from those locations. Without them, e.g. every Pallas
-// kernel in a scan body would show up under XLA's fallback name `name.N`.
-std::string PrintModuleWithLocations(mlir::ModuleOp module) {
-  std::string printed;
-  llvm::raw_string_ostream os(printed);
-  module.print(os, mlir::OpPrintingFlags().enableDebugInfo());
-  return printed;
-}
 
 std::vector<DeviceBufferRef> GetInputBuffers(
     const std::vector<at::Tensor>& inits,
@@ -1057,20 +1045,20 @@ std::vector<at::Tensor> PyCreateScanOp(
       << "expected " << num_outputs << " dummy outputs, got "
       << dummy_outputs.size();
 
-  // Fingerprint the body MLIR without locations or module symbol name for the
-  // cache key, and serialize with locations to pass across different
-  // `MLIRContext`s.
-  const FingerprintType cache_key_fp =
-      FingerprintModuleForCacheKey(body_module->get());
-  const std::string serialized_mlir =
-      PrintModuleWithLocations(body_module->get());
+  // Cache the location-invariant fingerprint for cache keys and bytecode for
+  // cross-MLIRContext parsing on `body_module`. Bytecode preserves debug
+  // locations so operations inside the scan body keep readable names in XProf
+  // traces.
+  const FingerprintType cache_key_fp = body_module->GetCacheKeyFingerprint();
+  TT_ASSIGN_OR_THROW(std::shared_ptr<const std::string> serialized_mlir,
+                     body_module->GetSerializedBytecode());
 
   const int64_t total_inputs = inputs.size();
 
-  MlirOpBuilder op_builder = [serialized_mlir, num_carries, total_inputs,
-                              scan_direction, num_scan_inputs](
-                                 mlir::MlirBuilder& builder,
-                                 absl::Span<mlir::MlirOp> op_inputs)
+  MlirOpBuilder op_builder =
+      [serialized_mlir = std::move(serialized_mlir), num_carries, total_inputs,
+       scan_direction, num_scan_inputs](mlir::MlirBuilder& builder,
+                                        absl::Span<mlir::MlirOp> op_inputs)
       -> absl::StatusOr<DynamicMlirOpResults> {
     TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=Internal TorchTPU error.
         op_inputs.size() == num_carries + total_inputs, error::kInvalidArgument)
@@ -1079,7 +1067,7 @@ std::vector<at::Tensor> PyCreateScanOp(
 
     // Parse the captured serialized MLIR module into the lowerer's context.
     auto body_module_op = mlir::parseSourceString<mlir::ModuleOp>(
-        serialized_mlir, mlir::ParserConfig{&builder.getContext()});
+        *serialized_mlir, mlir::ParserConfig{&builder.getContext()});
     TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=Internal TorchTPU error.
         body_module_op.get() != nullptr, error::kInternal)
         << "failed to parse body MLIR module";
@@ -1209,17 +1197,16 @@ std::vector<at::Tensor> PyCreateAssociativeScanOp(
       const int64_t effective_dim,
       SafeWrapDim(unwrap_movedim ? *unwrapped_base_dim : dim, first_rank));
 
-  const FingerprintType cache_key_fp =
-      FingerprintModuleForCacheKey(body_module->get());
-  const std::string serialized_mlir =
-      PrintModuleWithLocations(body_module->get());
+  const FingerprintType cache_key_fp = body_module->GetCacheKeyFingerprint();
+  TT_ASSIGN_OR_THROW(std::shared_ptr<const std::string> serialized_mlir,
+                     body_module->GetSerializedBytecode());
 
-  MlirOpBuilder op_builder = [serialized_mlir, total_inputs, scan_direction,
-                              effective_dim, num_scan_inputs](
-                                 mlir::MlirBuilder& builder,
-                                 absl::Span<mlir::MlirOp> op_inputs)
+  MlirOpBuilder op_builder =
+      [serialized_mlir = std::move(serialized_mlir), total_inputs,
+       scan_direction, effective_dim, num_scan_inputs](
+          mlir::MlirBuilder& builder, absl::Span<mlir::MlirOp> op_inputs)
       -> absl::StatusOr<DynamicMlirOpResults> {
-    return BuildAssociativeScan(builder, op_inputs, serialized_mlir,
+    return BuildAssociativeScan(builder, op_inputs, *serialized_mlir,
                                 total_inputs, scan_direction, effective_dim,
                                 num_scan_inputs);
   };

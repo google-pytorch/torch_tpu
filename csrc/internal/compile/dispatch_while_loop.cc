@@ -511,8 +511,8 @@ struct StackChunkConfig {
 };
 
 struct WhileLoopBuildParams {
-  std::string cond_bytecode;
-  std::string body_bytecode;
+  std::shared_ptr<const std::string> cond_bytecode;
+  std::shared_ptr<const std::string> body_bytecode;
   DeviceAssignment cond_da;
   DeviceAssignment body_da;
   std::vector<int64_t> resolved_da_local;  // INT_VEC_OK
@@ -665,9 +665,9 @@ absl::StatusOr<DynamicMlirOpResults> BuildWhileLoop(
     const absl::Span<const mlir::MlirOp> op_inputs) {
   mlir::MLIRContext& context = builder.getContext();
   mlir::OwningOpRef<mlir::ModuleOp> cond_mod =
-      ParseSerializedWhileModule(context, params.cond_bytecode);
+      ParseSerializedWhileModule(context, *params.cond_bytecode);
   mlir::OwningOpRef<mlir::ModuleOp> body_mod =
-      ParseSerializedWhileModule(context, params.body_bytecode);
+      ParseSerializedWhileModule(context, *params.body_bytecode);
   mlir::func::FuncOp cond_main = LookupSerializedMain(*cond_mod);
   mlir::func::FuncOp body_main = LookupSerializedMain(*body_mod);
   ABSL_CHECK(  // CRASH_OK=Both validated against identical inputs at dispatch.
@@ -813,9 +813,8 @@ absl::StatusOr<OpParamCacheKeys> BuildWhileLoopCacheKeys(
   // `contains_pallas_kernel` plus any pre-rewrite region device assignments
   // that alter the collectives emitted by `BuildWhileLoop`.
   OpParamCacheKeysBuilder cache_keys_builder;
-  cache_keys_builder
-      .SetParam("cond_mlir", FingerprintModuleForCacheKey(cond_module.get()))
-      .SetParam("body_mlir", FingerprintModuleForCacheKey(body_module.get()))
+  cache_keys_builder.SetParam("cond_mlir", cond_module.GetCacheKeyFingerprint())
+      .SetParam("body_mlir", body_module.GetCacheKeyFingerprint())
       .SetParam("contains_pallas_kernel", resolved_da.contains_pallas_kernel);
   if (stack_chunk.has_value()) {
     cache_keys_builder.SetParam("max_steps", stack_chunk->max_steps)
@@ -971,15 +970,10 @@ absl::StatusOr<OpParamCacheKeys> BuildWhileLoopCacheKeys(
       OpParamCacheKeys op_param_cache_keys,
       BuildWhileLoopCacheKeys(*cond_module, *body_module, resolved_da,
                               rewrite_cond, rewrite_body, stack_chunk));
-  // Snapshot bytecode eagerly to isolate deferred lowering on background
-  // compilation threads from any later mutations to the caller's
-  // `ContextedModule` (e.g. `compile_mlir`).
-  // TODO: b/586640131 - Cache fingerprint and bytecode on immutable
-  // ContextedModule instances so repeated calls avoid re-serialization.
-  TT_ASSIGN_OR_THROW(std::string cond_bytecode,
-                     SerializeBytecode(cond_module->get()));
-  TT_ASSIGN_OR_THROW(std::string body_bytecode,
-                     SerializeBytecode(body_module->get()));
+  TT_ASSIGN_OR_THROW(std::shared_ptr<const std::string> cond_bytecode,
+                     cond_module->GetSerializedBytecode());
+  TT_ASSIGN_OR_THROW(std::shared_ptr<const std::string> body_bytecode,
+                     body_module->GetSerializedBytecode());
 
   // Stack-chunk callers retain initial carries (for zero-trip handling or
   // autograd checkpoints), so carry buffers are never donated in that mode.
