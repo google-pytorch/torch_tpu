@@ -23,7 +23,6 @@
 #include <cstring>
 #include <future>  // NOLINT(build/c++11): the executable future type is a
                    // `std::shared_future`.
-#include <iterator>
 #include <memory>
 #include <optional>
 #include <string_view>
@@ -61,6 +60,7 @@
 #include "csrc/eager/graph_capture_state.h"
 #include "csrc/eager/materialize.h"
 #include "csrc/eager/op_dispatcher.h"
+#include "csrc/eager/prepare_traversal.h"
 #include "csrc/eager/structured_log_buffer.h"
 #include "csrc/eager/tensor_to_buffer.h"
 #include "csrc/eager/traversal.h"
@@ -383,71 +383,14 @@ absl::StatusOr<AsyncCompileResult> TraverseAndCompile(
     const TraverseAndCompileOptions& options) {
   tsl::profiler::TraceMe trace_await("TraverseAndCompile");
 
-  TT_RET_CHECK(!result_tensors.empty(), error::kInvalidArgument)
-      << "no result tensors provided";
-
-  std::vector<DeviceBufferRef> argument_refs;
-  Indices argument_indices;
-  argument_refs.reserve(argument_tensors.size());
-  argument_indices.reserve(argument_tensors.size());
-  for (const at::Tensor& tensor : argument_tensors) {
-    // Get the base buffer, not the view; view tensors will always have
-    // deferred ops.
-    TT_ASSIGN_OR_RETURN(DeviceBufferRef buffer_ref, GetBaseBuffer(tensor),
-                        _.SetPrepend()
-                            << "failed to get buffer from argument tensor ("
-                            << ToString(tensor) << "): ");
-    TT_RET_CHECK(!buffer_ref.is_deferred(), error::kInternal)
-        << "argument tensor has deferred ops: " << ToString(tensor);
-
-    // Using a vector scan instead of a hashset for deduplication
-    // as `argument_tensors` is expected to have few elements (<100)
-    std::vector<DeviceBufferRef>::const_iterator it =
-        absl::c_find(argument_refs, buffer_ref);
-    if (it == argument_refs.cend()) {
-      argument_indices.push_back(argument_refs.size());
-      argument_refs.push_back(std::move(buffer_ref));
-    } else {
-      argument_indices.push_back(std::distance(argument_refs.cbegin(), it));
-    }
-  }
-
-  bool has_duplicates = argument_refs.size() < argument_tensors.size();
-
-  std::vector<DeviceBufferRef> result_refs;
-  result_refs.reserve(result_tensors.size());
-  for (const at::Tensor& tensor : result_tensors) {
-    TT_ASSIGN_OR_RETURN(DeviceBufferRef buffer_ref, GetBuffer(tensor),
-                        _.SetPrepend()
-                            << "failed to get buffer from result tensor ("
-                            << ToString(tensor) << "): ");
-    TT_RET_CHECK(!buffer_ref.is_materializing(), error::kInternal)
-        << "result tensor is already materializing: " << ToString(tensor);
-    result_refs.push_back(std::move(buffer_ref));
-  }
-
-  TT_ASSIGN_OR_RETURN(auto traversal, Traversal::Create(std::move(result_refs)),
-                      _.SetPrepend() << "failed to traverse graph: ");
-  traversal->SortByCreationOrder();
-
-  TT_RETURN_IF_ERROR(
-      traversal->ValidateAndReorderArguments(std::move(argument_refs)))
-          .SetPrepend()
-      << "failed to validate and reorder traversal inputs: ";
-
-  // Re-map donated inputs to deduplicated unique base arguments.
-  Indices unique_donated_inputs = options.donated_inputs;
-  if (has_duplicates && !options.donated_inputs.empty()) {
-    for (int64_t& donated_idx : unique_donated_inputs) {
-      if (donated_idx >= 0 && donated_idx < argument_indices.size()) {
-        donated_idx = argument_indices[donated_idx];
-      }
-    }
-    std::sort(unique_donated_inputs.begin(), unique_donated_inputs.end());
-    unique_donated_inputs.erase(
-        std::unique(unique_donated_inputs.begin(), unique_donated_inputs.end()),
-        unique_donated_inputs.end());
-  }
+  TT_ASSIGN_OR_RETURN(
+      PreparedTraversal prepared,
+      PrepareTraversalFromTensors(result_tensors, argument_tensors,
+                                  options.donated_inputs));
+  std::unique_ptr<Traversal> traversal = std::move(prepared.traversal);
+  Indices& argument_indices = prepared.argument_indices;
+  const bool has_duplicates = prepared.has_duplicates;
+  const Indices& unique_donated_inputs = prepared.unique_donated_inputs;
 
   // Map argument layouts onto the deduplicated base buffers. A base buffer
   // takes its layout from an argument that covers the whole buffer unchanged:

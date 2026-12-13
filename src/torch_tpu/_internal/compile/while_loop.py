@@ -89,6 +89,14 @@ def _check_no_dynamic_shape(
     )
 
 
+def _is_tpu_device(device: torch.device) -> bool:
+  """Returns whether `device` refers to the TorchTPU device backend."""
+  return device.type in (
+      "tpu",
+      torch._C._get_privateuse1_backend_name(),  # pylint: disable=protected-access
+  )
+
+
 def _validate_inputs(
     carried_inputs: Sequence[Any],
     additional_inputs: Sequence[Any],
@@ -133,7 +141,7 @@ def _validate_inputs(
       (
           tensor.device
           for tensor in (*carried_list, *additional_list)
-          if isinstance(tensor, torch.Tensor) and tensor.device.type == "tpu"
+          if isinstance(tensor, torch.Tensor) and _is_tpu_device(tensor.device)
       ),
       None,
   )
@@ -160,7 +168,7 @@ def _validate_inputs(
             f"{tt_errors.to_string(type(item))}",
             api_name=_API_NAME,
         )
-      if item.device.type != "tpu":
+      if not _is_tpu_device(item.device):
         if (
             allow_cpu_promotion
             and first_device is not None
@@ -280,7 +288,7 @@ class _WhileLoopFxInterpreter(export.EagerLikeFxInterpreter):
       if (
           len(args) == 1
           and isinstance(args[0], torch.Tensor)
-          and args[0].device.type == "tpu"
+          and _is_tpu_device(args[0].device)
       ):
         return args[0]
     return super().run_node(node)
@@ -293,10 +301,10 @@ class _WhileLoopFxInterpreter(export.EagerLikeFxInterpreter):
         and len(args) == 3
         and not kwargs
         and isinstance(args[0], torch.Tensor)
-        and args[0].device.type == "tpu"
+        and _is_tpu_device(args[0].device)
         and isinstance(args[1], int)
         and isinstance(args[2], torch.Tensor)
-        and args[2].device.type == "tpu"
+        and _is_tpu_device(args[2].device)
     ):
       src, dim, idx = args
       dim = dim + src.ndim if dim < 0 else dim
@@ -312,7 +320,7 @@ class _WhileLoopFxInterpreter(export.EagerLikeFxInterpreter):
       # Lower via `tpu._dynamic_slice` (emits `stablehlo.dynamic_slice`, whose
       # start indices clamp deterministically to `[0, size - 1]`). Keep zero
       # scalars in `wrapped.dtype` per `DynamicSlice`'s uniform start-index rule.
-      zero = torch.zeros((), dtype=wrapped.dtype, device=src.device)
+      zero = src.new_zeros((), dtype=wrapped.dtype)
       start_indices = [wrapped if d == dim else zero for d in range(src.ndim)]
       slice_sizes = [1 if d == dim else src.size(d) for d in range(src.ndim)]
       return torch.ops.tpu._dynamic_slice(  # pylint: disable=protected-access
@@ -324,6 +332,7 @@ class _WhileLoopFxInterpreter(export.EagerLikeFxInterpreter):
 def _run_subgraph(
     fn: Callable[..., Any],
     args: Sequence[torch.Tensor | int],
+    device: torch.device,
 ) -> Any:
   """Executes a `while_loop` subgraph (`Callable` or `ExportedProgram`)."""
   if isinstance(fn, torch.export.ExportedProgram):
@@ -341,7 +350,12 @@ def _run_subgraph(
       )
     fn = fn.module()
   if isinstance(fn, torch.fx.GraphModule):
-    return _WhileLoopFxInterpreter(fn).run(*args)
+    # During deviceless offline compilation, exported subgraphs may still embed
+    # `"cpu"` or `"meta"` device kwargs on factory ops.
+    return _WhileLoopFxInterpreter(
+        fn,
+        remap_device=device if export.is_deviceless_tracing() else None,
+    ).run(*args)
   return fn(*args)
 
 
@@ -484,22 +498,30 @@ def _get_active_export_generator(device_index: int) -> torch.Generator | None:
 @contextlib.contextmanager
 def _isolated_export_generators(
     device_index: int,
+    deviceless: bool = False,
 ) -> Iterator[torch.Generator | None]:
   """Saves and restores active export-mode RNG generators around tracing."""
   in_compile_fx_graph = (
       execution_mode.eager_mode
       == execution_mode.EagerMode._INTERNAL_COMPILE_FX_GRAPH
   )
-  device_count = _device_ops_backend.get_addressable_device_count()
-  prev_export_gens = (
-      [_get_active_export_generator(i) for i in range(device_count)]
-      if in_compile_fx_graph
-      else [None] * device_count
-  )
+  # Skip querying PJRT device count during deviceless offline tracing, which
+  # traces a single virtual device without acquiring TPU hardware.
+  if deviceless:
+    prev_export_gens = {
+        device_index: _get_active_export_generator(device_index)
+    }
+  else:
+    device_count = _device_ops_backend.get_addressable_device_count()
+    prev_export_gens = (
+        {i: _get_active_export_generator(i) for i in range(device_count)}
+        if in_compile_fx_graph
+        else {i: None for i in range(device_count)}
+    )
   try:
-    yield prev_export_gens[device_index]
+    yield prev_export_gens.get(device_index)
   finally:
-    for idx, prev_gen in enumerate(prev_export_gens):
+    for idx, prev_gen in prev_export_gens.items():
       tpu_torch_compile.set_export_mode_default_device_generator(prev_gen, idx)
 
 
@@ -532,6 +554,7 @@ class _LiftFreshConstantMode(_python_dispatch.TorchDispatchMode):
 def _trace_subgraph(
     fn: Callable[..., Any],
     all_inputs: Sequence[torch.Tensor | int],
+    device: torch.device,
     device_index: int,
 ) -> tuple[list[torch.Tensor], Any, torch.Tensor, torch.Tensor]:
   """Traces a `while_loop` subgraph with an isolated RNG generator."""
@@ -550,8 +573,8 @@ def _trace_subgraph(
       rng_gen
   )
   try:
-    with _LiftFreshConstantMode(torch.device("tpu", device_index)):
-      raw_out = _run_subgraph(fn, traced_args)
+    with _LiftFreshConstantMode(device):
+      raw_out = _run_subgraph(fn, traced_args, device)
   finally:
     tpu_torch_compile.swap_isolated_export_mode_generator(prev_isolated_gen)
   rng_end = tpu_torch_compile.get_device_state_tensor(rng_gen)
@@ -627,7 +650,7 @@ def _trace_while_loop_subgraphs(
     # 1. Trace `body_fn` under an isolated placeholder RNG generator to
     # detect whether the loop body consumes randomness.
     body_placeholders, raw_body_out, body_rng_begin, body_rng_end = (
-        _trace_subgraph(body_fn, all_inputs, device_index)
+        _trace_subgraph(body_fn, all_inputs, device, device_index)
     )
     body_results = _dedupe_result_tensors(raw_body_out, carried_list, device)
     body_updates_rng = (
@@ -651,7 +674,7 @@ def _trace_while_loop_subgraphs(
     # placeholder at carry index `num_carries` so both modules share identical
     # signatures.
     cond_placeholders, raw_cond_out, cond_rng_begin, cond_rng_end = (
-        _trace_subgraph(cond_fn, all_inputs, device_index)
+        _trace_subgraph(cond_fn, all_inputs, device, device_index)
     )
     cond_rng_error = (
         "random number generation inside cond_fn is not supported on TPU"
@@ -675,7 +698,6 @@ def _trace_while_loop_subgraphs(
     cond_module = _build_subgraph_mlir(
         "cond_fn", [cond_tensor], cond_placeholders
     )
-
   return cond_module, body_module, body_updates_rng
 
 
@@ -706,11 +728,18 @@ def _handle_while_loop_impl(
       execution_mode.eager_mode
       == execution_mode.EagerMode._INTERNAL_COMPILE_FX_GRAPH
   )
-
+  deviceless = in_compile_fx_graph and export.is_deviceless_tracing()
+  device_guard_cm = (
+      contextlib.nullcontext()
+      if deviceless
+      else torch.accelerator.device_index(device_index)
+  )
   # Subgraphs are re-traced on each call so captured constants and outer
   # generator bindings match the active invocation context.
-  with torch.accelerator.device_index(device_index):
-    with _isolated_export_generators(device_index) as prev_export_gen:
+  with device_guard_cm:
+    with _isolated_export_generators(
+        device_index, deviceless=deviceless
+    ) as prev_export_gen:
       cond_module, body_module, body_updates_rng = _trace_while_loop_subgraphs(
           cond_fn,
           body_fn,

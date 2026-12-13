@@ -8762,6 +8762,37 @@ class SpmdSafeCompileErrorsTest(et.TpuOnlyErrorTestBase):
       compiled_fn(x)
 
 
+class DevicelessTracingErrorsTest(et.TpuOnlyErrorTestBase):
+  """Tests deviceless FX tracing placeholder error messages on TPU."""
+
+  @et.why_tpu_only("Tests TPU deviceless placeholder generator bounds check.")
+  def test_deviceless_placeholder_generator_negative_device_index(self):
+    with (
+        execution_mode.set_eager_mode(EagerMode._INTERNAL_COMPILE_FX_GRAPH),
+        torch_tpu_export.deviceless_tracing(),
+    ):
+      with et.assert_raises_message(
+          RuntimeError,
+          tpu="""make_export_mode_placeholder_generator(): expected device_index >= 0, got -2""",
+      ):
+        tpu_torch_compile.make_export_mode_placeholder_generator(-2)
+
+  @et.why_tpu_only(
+      "Tests TPU deviceless placeholder generator device index mismatch."
+  )
+  def test_deviceless_placeholder_generator_device_index_mismatch(self):
+    with (
+        execution_mode.set_eager_mode(EagerMode._INTERNAL_COMPILE_FX_GRAPH),
+        torch_tpu_export.deviceless_tracing(),
+    ):
+      gen = tpu_torch_compile.make_export_mode_placeholder_generator(0)
+      with et.assert_raises_message(
+          RuntimeError,
+          tpu="""set_export_mode_default_device_generator(): generator device index (0) does not match target device index (1)""",
+      ):
+        tpu_torch_compile.set_export_mode_default_device_generator(gen, 1)
+
+
 class DimensionalCollectivesErrorTest(et.TpuOnlyErrorTestBase):
   """Tests dimensional collective error handling on TPU."""
 
