@@ -1324,6 +1324,61 @@ Please use clone() or contiguous() to copy the tensor before writing""",
       # cpu() is needed because the error is triggered inside the op builder.
       outputs[0].cpu()
 
+  @et.why_tpu_only("Custom kernel is a TPU-specific feature.")
+  def test_custom_kernel_malformed_sdy_meshes(self):
+    name = "malformed_sdy_meshes_kernel"
+    kernel_key = "malformed_sdy_meshes_key"
+    mlir_str = """
+module @malformed_sdy_meshes attributes {
+  mhlo.frontend_attributes = {xla.sdy.meshes = "42 : i32"}
+} {
+  func.func public @main(%arg0: tensor<2xf32>) -> tensor<2xf32> {
+    return %arg0 : tensor<2xf32>
+  }
+}
+"""
+    tpu_torch_pallas.register_custom_kernel(
+        name, kernel_key, serialized_mlir_module=mlir_str
+    )
+
+    inputs = [torch.ones(2, device=et.device())]
+    output_shapes = [torch.ones(2, device=et.device())]
+
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""call_custom_kernel(): invalid xla.sdy.meshes frontend attribute: must parse as a dictionary attribute""",
+    ):
+      outputs = tpu_torch_pallas.call_custom_kernel(
+          name, kernel_key, inputs=inputs, output_shapes=output_shapes
+      )
+      outputs[0].cpu()
+
+    trailing_backslash_mlir = """
+module @malformed_sdy_meshes_escape attributes {
+  mhlo.frontend_attributes = {xla.sdy.meshes = "\\\\"}
+} {
+  func.func public @main(%arg0: tensor<2xf32>) -> tensor<2xf32> {
+    return %arg0 : tensor<2xf32>
+  }
+}
+"""
+    tpu_torch_pallas.register_custom_kernel(
+        name,
+        "malformed_sdy_meshes_escape_key",
+        serialized_mlir_module=trailing_backslash_mlir,
+    )
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu=r"""call_custom_kernel(): invalid xla.sdy.meshes frontend attribute: failed to unescape attribute (String cannot end with \)""",
+    ):
+      outputs = tpu_torch_pallas.call_custom_kernel(
+          name,
+          "malformed_sdy_meshes_escape_key",
+          inputs=inputs,
+          output_shapes=output_shapes,
+      )
+      outputs[0].cpu()
+
   @et.why_tpu_only("Bounded dynamism is a TPU-specific feature.")
   def test_bernoulli_bounded_p_not_broadcastable_to_static_self(self):
     with execution_mode.set_eager_mode(EagerMode.DEFER_AND_FUSE):
@@ -10084,8 +10139,8 @@ class TpuGraphErrorsTest(et.TpuOnlyErrorTestBase):
           ):
             g.capture_end()
           with et.assert_raises_message(
-              NotImplementedError,
-              tpu=f"""add(): multi-stream graph capture is not yet implemented; capture began on (device {device.index}, stream {stream.stream_id}), but an operation ran on device {device.index}, stream {other_stream.stream_id}""",
+              RuntimeError,
+              tpu=f"""add(): operations captured into a graph must run on the stream the capture began on (device {device.index}, stream {stream.stream_id}) or a stream forked from it, but an operation ran on device {device.index}, stream {other_stream.stream_id}""",
           ):
             x.add_(1.0)
 
@@ -10428,13 +10483,13 @@ class TpuGraphErrorsTest(et.TpuOnlyErrorTestBase):
       g_wait.capture_begin()
       try:
         with et.assert_raises_message(
-            NotImplementedError,
-            tpu="""cross-stream waits in captured graphs are not supported yet""",
+            RuntimeError,
+            tpu="""cannot make a stream wait on an event recorded outside the active graph capture""",
         ):
           stream.wait_event(event)
         with et.assert_raises_message(
             RuntimeError,
-            tpu="""graph capture failed because of an earlier error during capture: cross-stream waits in captured graphs are not supported yet""",
+            tpu="""graph capture failed because of an earlier error during capture: cannot make a stream wait on an event recorded outside the active graph capture""",
         ):
           g_wait.capture_end()
       finally:
@@ -10457,6 +10512,10 @@ class TpuGraphErrorsTest(et.TpuOnlyErrorTestBase):
 
     cow_base = torch.tensor([1.0, 2.0], device=device)
     lazy = torch._lazy_clone(cow_base)
+    empty_cow_base = torch.empty(0, device=device)
+    empty_lazy = torch._lazy_clone(empty_cow_base)
+    empty_src = torch.empty(0, device=device)
+    empty_dst = torch.empty(0, device=device)
     recorded_event = torch.Event(device=device)
     recorded_event.record(stream)
 
@@ -10490,21 +10549,28 @@ class TpuGraphErrorsTest(et.TpuOnlyErrorTestBase):
 
       with et.assert_raises_message(
           NotImplementedError,
-          tpu="""recording events while capturing a graph is not supported yet""",
+          tpu="""copy_(): cannot read a copy-on-write tensor storage while capturing a graph""",
       ):
-        recorded_event.record(stream)
+        empty_dst.copy_(empty_lazy)
 
       with et.assert_raises_message(
           NotImplementedError,
-          tpu="""recording events while capturing a graph is not supported yet""",
+          tpu="""copy_(): cannot write to a copy-on-write tensor storage while capturing a graph""",
+      ):
+        empty_lazy.copy_(empty_src)
+
+      with other_stream:
+        with et.assert_raises_message(
+            RuntimeError,
+            tpu="""cannot record an event on an uncaptured stream while capturing a graph""",
+        ):
+          recorded_event.record(other_stream)
+
+      with et.assert_raises_message(
+          RuntimeError,
+          tpu="""cannot record an event on an uncaptured stream while capturing a graph""",
       ):
         stream.wait_stream(other_stream)
-
-      with et.assert_raises_message(
-          NotImplementedError,
-          tpu="""recording events while capturing a graph is not supported yet""",
-      ):
-        other_stream.wait_stream(stream)
 
       with et.assert_raises_message(
           RuntimeError,
@@ -10539,28 +10605,33 @@ class TpuGraphErrorsTest(et.TpuOnlyErrorTestBase):
       y = x + 1.0
       with other_stream:
         with et.assert_raises_message(
-            NotImplementedError,
-            tpu=f"""empty(): multi-stream graph capture is not yet implemented; capture began on (device {stream.device_index}, stream {stream.stream_id}), but an operation ran on device {other_stream.device_index}, stream {other_stream.stream_id}""",
+            RuntimeError,
+            tpu=f"""empty(): operations captured into a graph must run on the stream the capture began on (device {stream.device_index}, stream {stream.stream_id}) or a stream forked from it, but an operation ran on device {other_stream.device_index}, stream {other_stream.stream_id}""",
         ):
           _ = x.neg()
         with et.assert_raises_message(
-            NotImplementedError,
-            tpu=f"""copy_(): multi-stream graph capture is not yet implemented; capture began on (device {stream.device_index}, stream {stream.stream_id}), but an operation ran on device {other_stream.device_index}, stream {other_stream.stream_id}""",
+            RuntimeError,
+            tpu=f"""copy_(): operations captured into a graph must run on the stream the capture began on (device {stream.device_index}, stream {stream.stream_id}) or a stream forked from it, but an operation ran on device {other_stream.device_index}, stream {other_stream.stream_id}""",
         ):
           x.copy_(y)
         with et.assert_raises_message(
-            NotImplementedError,
-            tpu=f"""copy_(): multi-stream graph capture is not yet implemented; capture began on (device {stream.device_index}, stream {stream.stream_id}), but an operation ran on device {other_stream.device_index}, stream {other_stream.stream_id}""",
+            RuntimeError,
+            tpu=f"""copy_(): operations captured into a graph must run on the stream the capture began on (device {stream.device_index}, stream {stream.stream_id}) or a stream forked from it, but an operation ran on device {other_stream.device_index}, stream {other_stream.stream_id}""",
+        ):
+          empty_dst.copy_(empty_src)
+        with et.assert_raises_message(
+            RuntimeError,
+            tpu=f"""copy_(): operations captured into a graph must run on the stream the capture began on (device {stream.device_index}, stream {stream.stream_id}) or a stream forked from it, but an operation ran on device {other_stream.device_index}, stream {other_stream.stream_id}""",
         ):
           x.copy_(pinned, non_blocking=True)
         with et.assert_raises_message(
-            NotImplementedError,
-            tpu=f"""execute(): failed to prepare compiled mode arguments: failed to get buffer from argument tensor (shape=[2], strides=[1], numel=2, dtype=float32, device={device}, is_contiguous=1, is_cpu=0, is_cuda=0, is_meta=0, has_storage=1, storage_offset=0): multi-stream graph capture is not yet implemented; capture began on (device {stream.device_index}, stream {stream.stream_id}), but an operation ran on device {other_stream.device_index}, stream {other_stream.stream_id}""",
+            RuntimeError,
+            tpu=f"""execute(): failed to prepare compiled mode arguments: failed to get buffer from argument tensor (shape=[2], strides=[1], numel=2, dtype=float32, device={device}, is_contiguous=1, is_cpu=0, is_cuda=0, is_meta=0, has_storage=1, storage_offset=0): operations captured into a graph must run on the stream the capture began on (device {stream.device_index}, stream {stream.stream_id}) or a stream forked from it, but an operation ran on device {other_stream.device_index}, stream {other_stream.stream_id}""",
         ):
           _ = compiled_fn(x)
         with et.assert_raises_message(
-            NotImplementedError,
-            tpu=f"""execute(): multi-stream graph capture is not yet implemented; capture began on (device {stream.device_index}, stream {stream.stream_id}), but an operation ran on device {other_stream.device_index}, stream {other_stream.stream_id}""",
+            RuntimeError,
+            tpu=f"""execute(): operations captured into a graph must run on the stream the capture began on (device {stream.device_index}, stream {stream.stream_id}) or a stream forked from it, but an operation ran on device {other_stream.device_index}, stream {other_stream.stream_id}""",
         ):
           _ = compiled_const()
 
@@ -10747,6 +10818,358 @@ class TpuGraphErrorsTest(et.TpuOnlyErrorTestBase):
       finally:
         if not ended:
           g.reset()
+
+  @et.why_tpu_only("CUDA does not implement torch.accelerator.Graph.")
+  def test_captured_event_errors(self):
+    device = self._device()
+    stream = torch.Stream(device=device)
+    uncaptured_stream = torch.Stream(device=device)
+    x = torch.tensor([1.0, 2.0], device=device)
+
+    eager_event = torch.Event(enable_timing=True, device=device)
+    eager_event.record()
+    torch.accelerator.synchronize()
+
+    captured_event = torch.Event(enable_timing=True, device=device)
+    g1 = torch.accelerator.Graph()
+    with stream, g1:
+      captured_event.record()
+      with execution_mode.set_eager_mode(EagerMode._INTERNAL_COMPILE_FX_GRAPH):
+        with et.assert_raises_message(
+            RuntimeError,
+            tpu="""cannot record EventSnapshot during an FX trace""",
+        ):
+          torch.Event(device=device).record()
+      _ = x + 1.0
+
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""cannot query an event recorded during graph capture""",
+    ):
+      captured_event.query()
+
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""cannot synchronize an event recorded during graph capture""",
+    ):
+      captured_event.synchronize()
+
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""cannot query an event recorded during graph capture""",
+    ):
+      captured_event.elapsed_time(eager_event)
+
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""cannot query an event recorded during graph capture""",
+    ):
+      eager_event.elapsed_time(captured_event)
+
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""cannot wait on an event recorded during graph capture outside that capture""",
+    ):
+      stream.wait_event(captured_event)
+
+    # Waiting on a foreign capture's event on an uncaptured stream fails
+    # without invalidating the current capture, whereas waiting on the captured
+    # stream invalidates it.
+    g2 = torch.accelerator.Graph()
+    with stream:
+      g2.capture_begin()
+      ended = False
+      try:
+        with et.assert_raises_message(
+            RuntimeError,
+            tpu="""cannot wait on an event recorded during graph capture outside that capture""",
+        ):
+          uncaptured_stream.wait_event(captured_event)
+        with et.assert_raises_message(
+            RuntimeError,
+            tpu="""cannot make a stream wait on an event recorded outside the active graph capture""",
+        ):
+          stream.wait_event(captured_event)
+        ended = True
+        with et.assert_raises_message(
+            RuntimeError,
+            tpu="""graph capture failed because of an earlier error during capture: cannot make a stream wait on an event recorded outside the active graph capture""",
+        ):
+          g2.capture_end()
+      finally:
+        if not ended:
+          g2.reset()
+
+  @et.why_tpu_only("CUDA does not implement torch.accelerator.Graph.")
+  def test_fork_onto_default_stream_raises(self):
+    device = self._device()
+    default_stream = torch.accelerator.current_stream()
+    stream = torch.Stream(device=device)
+
+    g_default = torch.accelerator.Graph()
+    with stream:
+      g_default.capture_begin()
+      ended = False
+      try:
+        ev_fork = torch.Event(device=device)
+        ev_fork.record()
+        with et.assert_raises_message(
+            RuntimeError,
+            tpu="""cannot fork graph capture onto the default stream""",
+        ):
+          default_stream.wait_event(ev_fork)
+        ended = True
+        with et.assert_raises_message(
+            RuntimeError,
+            tpu="""graph capture failed because of an earlier error during capture: cannot fork graph capture onto the default stream""",
+        ):
+          g_default.capture_end()
+      finally:
+        if not ended:
+          g_default.reset()
+
+  @et.why_tpu_only("CUDA does not implement torch.accelerator.Graph.")
+  def test_unjoined_forked_stream_raises(self):
+    device = self._device()
+    stream = torch.Stream(device=device)
+    branch_stream = torch.Stream(device=device)
+    x = torch.tensor([1.0, 2.0], device=device)
+
+    g_unjoined = torch.accelerator.Graph()
+    with stream:
+      g_unjoined.capture_begin()
+      ended = False
+      try:
+        branch_stream.wait_stream(stream)
+        with branch_stream:
+          # Discard temporary immediately before capture_end() so drain-before-
+          # EndGraphCaptureStorageTracking() must keep the unjoined op visible.
+          torch.relu(x)
+        ended = True
+        with et.assert_raises_message(
+            RuntimeError,
+            tpu=f"""all forked streams must join back to the capture stream (device {device.index}, stream {stream.stream_id}) before capture_end(); unjoined stream(s): {branch_stream.stream_id}""",
+        ):
+          g_unjoined.capture_end()
+      finally:
+        if not ended:
+          g_unjoined.reset()
+
+  @et.why_tpu_only("CUDA does not implement torch.accelerator.Graph.")
+  def test_transitive_unjoined_fork_raises(self):
+    device = self._device()
+    stream = torch.Stream(device=device)
+    branch_stream = torch.Stream(device=device)
+    fork2_stream = torch.Stream(device=device)
+    x = torch.tensor([1.0, 2.0], device=device)
+
+    g_transitive_unjoined = torch.accelerator.Graph()
+    with stream:
+      g_transitive_unjoined.capture_begin()
+      ended = False
+      try:
+        branch_stream.wait_stream(stream)
+        with branch_stream:
+          a = x + 1.0
+          fork2_stream.wait_stream(branch_stream)
+          with fork2_stream:
+            torch.relu(a)
+        stream.wait_stream(branch_stream)
+        ended = True
+        with et.assert_raises_message(
+            RuntimeError,
+            tpu=f"""all forked streams must join back to the capture stream (device {device.index}, stream {stream.stream_id}) before capture_end(); unjoined stream(s): {fork2_stream.stream_id}""",
+        ):
+          g_transitive_unjoined.capture_end()
+      finally:
+        if not ended:
+          g_transitive_unjoined.reset()
+
+  @et.why_tpu_only("CUDA does not implement torch.accelerator.Graph.")
+  def test_unsynchronized_cross_stream_compiled_and_eager_rng_raises(self):
+    device = self._device()
+    stream = torch.Stream(device=device)
+    branch_stream = torch.Stream(device=device)
+    x = torch.tensor([1.0, 2.0], device=device)
+
+    @torch.compile(backend="tpu", fullgraph=True)
+    def compiled_rand_add(t):
+      return t + torch.rand_like(t)
+
+    _ = compiled_rand_add(x)
+    torch.accelerator.synchronize()
+    g_unsync_rng = torch.accelerator.Graph()
+    with stream:
+      g_unsync_rng.capture_begin()
+      ended = False
+      try:
+        branch_stream.wait_stream(stream)
+        with branch_stream:
+          _ = compiled_rand_add(x)
+        _ = torch.rand_like(x)
+        stream.wait_stream(branch_stream)
+        ended = True
+        with et.assert_raises_message(
+            RuntimeError,
+            tpu=f"""cross-stream tensor or generator state dependency during graph capture between stream {branch_stream.stream_id} (producer) and stream {stream.stream_id} (consumer) on device {device.index} requires synchronizing streams via Event.record() and Stream.wait_event()""",
+        ):
+          g_unsync_rng.capture_end()
+      finally:
+        if not ended:
+          g_unsync_rng.reset()
+
+  @parameterized.named_parameters(
+      ("eager", False),
+      ("compiled", True),
+  )
+  @et.why_tpu_only("CUDA does not implement torch.accelerator.Graph.")
+  def test_unsynchronized_cross_stream_tensor_read_raises(self, use_compiled):
+    device = self._device()
+    stream = torch.Stream(device=device)
+    branch_stream = torch.Stream(device=device)
+    x = torch.tensor([1.0, 2.0], device=device)
+
+    @torch.compile(backend="tpu", fullgraph=True)
+    def compiled_add_one(t):
+      return t + 1.0
+
+    if use_compiled:
+      _ = compiled_add_one(x)
+      torch.accelerator.synchronize()
+
+    g_unsync = torch.accelerator.Graph()
+    with stream:
+      g_unsync.capture_begin()
+      ended = False
+      try:
+        branch_stream.wait_stream(stream)
+        produced_on_main = x * 3.0
+        with branch_stream:
+          # Discard the consumer temporary immediately so cross-stream
+          # validation must run before ComputeSegmentLiveness() prunes dead ops.
+          if use_compiled:
+            compiled_add_one(produced_on_main)
+          else:
+            torch.relu(produced_on_main)
+        stream.wait_stream(branch_stream)
+        ended = True
+        with et.assert_raises_message(
+            RuntimeError,
+            tpu=f"""cross-stream tensor or generator state dependency during graph capture between stream {stream.stream_id} (producer) and stream {branch_stream.stream_id} (consumer) on device {device.index} requires synchronizing streams via Event.record() and Stream.wait_event()""",
+        ):
+          g_unsync.capture_end()
+      finally:
+        if not ended:
+          g_unsync.reset()
+
+  @parameterized.named_parameters(
+      ("copy_", "copy_"),
+      ("resize_", "resize_"),
+  )
+  @et.why_tpu_only("CUDA does not implement torch.accelerator.Graph.")
+  def test_unjoined_fork_storage_write_raises(self, op_kind):
+    device = self._device()
+    stream = torch.Stream(device=device)
+    branch_stream = torch.Stream(device=device)
+    src = torch.ones(4, device=device)
+    dst = torch.zeros(4, device=device)
+
+    graph = torch.accelerator.Graph()
+    with stream:
+      graph.capture_begin()
+      ended = False
+      try:
+        branch_stream.wait_stream(stream)
+        with branch_stream:
+          if op_kind == "copy_":
+            dst.copy_(src)
+          else:
+            resized = torch.empty(0, device=device)
+            resized.resize_(4)
+        ended = True
+        with et.assert_raises_message(
+            RuntimeError,
+            tpu=f"""all forked streams must join back to the capture stream (device {device.index}, stream {stream.stream_id}) before capture_end(); unjoined stream(s): {branch_stream.stream_id}""",
+        ):
+          graph.capture_end()
+      finally:
+        if not ended:
+          graph.reset()
+
+  @parameterized.named_parameters(
+      ("raw_copy", "raw_copy", True),
+      ("raw_resize", "raw_resize", True),
+      ("waw_copy", "waw_copy", False),
+      ("alias_copy_written_buffer", "alias_copy_written_buffer", True),
+      ("overwrite_created_copy", "overwrite_created_copy", True),
+      ("truncate_created_resize", "truncate_created_resize", True),
+  )
+  @et.why_tpu_only(
+      "TPU torch.accelerator.Graph enforces vector-clock causality for "
+      "cross-stream storage reads and writes via Event.record() and "
+      "Stream.wait_event()."
+  )
+  def test_unsynchronized_cross_stream_storage_access_raises(
+      self, variant, branch_produces
+  ):
+    device = self._device()
+    stream = torch.Stream(device=device)
+    branch_stream = torch.Stream(device=device)
+    src = torch.ones(4, device=device)
+    overwrite_src = torch.full((4,), 2.0, device=device)
+    producer, consumer = (
+        (branch_stream, stream) if branch_produces else (stream, branch_stream)
+    )
+
+    graph = torch.accelerator.Graph()
+    with stream:
+      graph.capture_begin()
+      ended = False
+      try:
+        if variant == "raw_copy":
+          copied = torch.zeros(4, device=device)
+          branch_stream.wait_stream(stream)
+          with branch_stream:
+            copied.copy_(src)
+          _ = copied + 1.0
+        elif variant == "raw_resize":
+          branch_stream.wait_stream(stream)
+          with branch_stream:
+            resized = torch.empty(0, device=device)
+            resized.resize_(4)
+          _ = resized + 1.0
+        elif variant == "waw_copy":
+          dst = torch.zeros(4, device=device)
+          branch_stream.wait_stream(stream)
+          dst.copy_(src)
+          with branch_stream:
+            dst.copy_(overwrite_src)
+        elif variant == "alias_copy_written_buffer":
+          dst = torch.zeros(4, device=device)
+          branch_stream.wait_stream(stream)
+          with branch_stream:
+            produced = src * 3.0
+          dst.copy_(produced)
+        elif variant == "overwrite_created_copy":
+          branch_stream.wait_stream(stream)
+          with branch_stream:
+            fork_tensor = src + 1.0
+          fork_tensor.copy_(overwrite_src)
+        else:
+          branch_stream.wait_stream(stream)
+          with branch_stream:
+            fork_tensor = src + 1.0
+          fork_tensor.untyped_storage().resize_(0)
+        stream.wait_stream(branch_stream)
+        ended = True
+        with et.assert_raises_message(
+            RuntimeError,
+            tpu=f"""cross-stream tensor or generator state dependency during graph capture between stream {producer.stream_id} (producer) and stream {consumer.stream_id} (consumer) on device {device.index} requires synchronizing streams via Event.record() and Stream.wait_event()""",
+        ):
+          graph.capture_end()
+      finally:
+        if not ended:
+          graph.reset()
 
 
 class TpuProfilerConfigErrorsTest(et.TpuOnlyErrorTestBase):

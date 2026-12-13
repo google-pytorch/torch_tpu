@@ -962,20 +962,27 @@ class GraphTest(seed_test_utils.RepeatableTest):
     graph.replay()
     self.assertEqual(tuple(out_sized.shape), (3,))
 
-  def test_recording_event_during_capture_raises(self):
-    x = torch.tensor([1.0, 2.0], device="tpu")
-    other_stream = torch.Stream(device=self.device)
-    pre_event = torch.Event(device="tpu")
-    pre_event.record(other_stream)
+  def test_recording_event_during_capture(self):
+    x = torch.tensor([1.0, 2.0], device=self.device)
+    uncaptured_stream = torch.Stream(device=self.device)
+    pre_event = torch.Event(device=self.device)
+    pre_event.record(uncaptured_stream)
     g = torch.accelerator.Graph()
     with self.stream, g:
-      # Recording events during capture is not supported yet and raises
-      # without invalidating the capture.
-      with self.assertRaises(NotImplementedError):  # ASSERT_RAISES_OK=state
-        torch.Event(device="tpu").record()
+      # Recording an event on the capture stream succeeds, whereas recording on
+      # an uncaptured stream raises without invalidating the capture.
+      captured_event = torch.Event(device=self.device)
+      captured_event.record()
+      with uncaptured_stream:
+        with self.assertRaisesRegex(  # ASSERT_RAISES_OK=capture continues
+            RuntimeError,
+            "cannot record an event on an uncaptured stream while capturing a"
+            " graph",
+        ):
+          torch.Event(device=self.device).record()
       # Making a non-capturing stream wait on an event must not invalidate
       # capture (the wait check is per stream).
-      other_stream.wait_event(pre_event)
+      uncaptured_stream.wait_event(pre_event)
       y = x + 1.0
     g.replay()
     utils.assert_close(y.cpu(), torch.tensor([2.0, 3.0]))
@@ -1896,22 +1903,41 @@ class GraphTest(seed_test_utils.RepeatableTest):
       for second in tensors[first_idx + 1 :]:
         self.assertFalse(torch.equal(first, second), msg=label)
 
-  def test_captured_eager_rng_accumulates_and_finalizes(self):
+  @parameterized.named_parameters(
+      ("single_stream", False),
+      ("forked", True),
+  )
+  def test_captured_eager_rng_accumulates_and_finalizes(self, forked: bool):
     x = torch.zeros(16, device=self.device)
+    branch_stream = torch.Stream(device=self.device) if forked else None
     generator = torch.tpu.default_generators[
         torch.accelerator.current_device_index()
     ]
     saved_state = generator.get_state().clone()
     offset_before = generator.get_offset()
 
+    def run_draws(capture_outputs: bool):
+      first = torch.rand_like(x)
+      if forked:
+        branch_stream.wait_stream(self.stream)
+        with branch_stream:
+          second = torch.rand_like(x)
+        self.stream.wait_stream(branch_stream)
+      else:
+        second = torch.rand_like(x)
+      third = torch.rand_like(x)
+      if capture_outputs:
+        return first, second, third
+      return [first.cpu().clone(), second.cpu().clone(), third.cpu().clone()]
+
     # Record uncaptured reference draws from the same RNG state: 3 graph
     # draws (replay1), 1 interleaved eager draw, and 3 graph draws (replay2).
     with self.stream:
-      ref_replay1 = [torch.rand_like(x).cpu().clone() for _ in range(3)]
+      ref_replay1 = run_draws(capture_outputs=False)
     offset_after_ref_replay1 = generator.get_offset()
     with self.stream:
       ref_post = torch.rand_like(x).cpu().clone()
-      ref_replay2 = [torch.rand_like(x).cpu().clone() for _ in range(3)]
+      ref_replay2 = run_draws(capture_outputs=False)
     offset_after_ref_replay2 = generator.get_offset()
     torch.accelerator.synchronize()
 
@@ -1924,16 +1950,15 @@ class GraphTest(seed_test_utils.RepeatableTest):
     aborted_graph = torch.accelerator.Graph()
     with self.stream:
       aborted_graph.capture_begin()
-      _ = torch.rand_like(x)
-      _ = torch.rand_like(x)
+      _ = run_draws(capture_outputs=True)
       aborted_graph.reset()
     self.assertEqual(generator.get_offset(), offset_before)
+    if forked:
+      self.assertFalse(branch_stream.is_capturing())
 
     graph = torch.accelerator.Graph(keep_graph=True)
     with self.stream, graph:
-      first = torch.rand_like(x)
-      second = torch.rand_like(x)
-      third = torch.rand_like(x)
+      first, second, third = run_draws(capture_outputs=True)
       combined = first + second + third
 
     # Capture must pass per-op step deltas as runtime tensor inputs (without
@@ -1979,7 +2004,11 @@ class GraphTest(seed_test_utils.RepeatableTest):
     for idx, tensor in enumerate(replay2):
       self.assertFalse(torch.equal(tensor, replay1[idx]))
 
-  def test_captured_eager_and_compiled_rng_mixed(self):
+  @parameterized.named_parameters(
+      ("single_stream", False),
+      ("forked", True),
+  )
+  def test_captured_eager_and_compiled_rng_mixed(self, forked: bool):
     @torch.compile(backend="tpu", fullgraph=True)
     def compiled_rand_add(tensor):
       return tensor + torch.rand_like(tensor)
@@ -1988,6 +2017,7 @@ class GraphTest(seed_test_utils.RepeatableTest):
     _ = compiled_rand_add(x)
     torch.accelerator.synchronize()
 
+    side_stream = torch.Stream(device=self.device) if forked else None
     default_gen = torch.tpu.default_generators[
         torch.accelerator.current_device_index()
     ]
@@ -2003,7 +2033,13 @@ class GraphTest(seed_test_utils.RepeatableTest):
       custom_before = torch.empty_like(x).uniform_(generator=custom_gen)
       eager_before_1 = torch.rand_like(x)
       eager_before_2 = torch.rand_like(x)
-      compiled_out = compiled_rand_add(x)
+      if forked:
+        side_stream.wait_stream(self.stream)
+        with side_stream:
+          compiled_out = compiled_rand_add(x)
+        self.stream.wait_stream(side_stream)
+      else:
+        compiled_out = compiled_rand_add(x)
       custom_after = torch.empty_like(x).uniform_(generator=custom_gen)
       eager_after = torch.rand_like(x)
       return (
@@ -2187,6 +2223,272 @@ class GraphTest(seed_test_utils.RepeatableTest):
     self.assertEqual(custom_gen.get_offset(), custom_offset_after_ref2)
     for idx, tensor in enumerate(replay2):
       self.assertFalse(torch.equal(tensor, replay1[idx]))
+
+  def test_single_stream_pinned_host_copy_after_compiled_stage(self):
+    @torch.compile(backend="tpu", fullgraph=True)
+    def stage_fn(tensor, scale):
+      return tensor * scale
+
+    x = torch.tensor([1.0, 2.0], device=self.device)
+    pinned = torch.tensor([3.0, 4.0]).pin_memory()
+    staged = torch.zeros(2, device=self.device)
+    overwrite_src = torch.full((2,), 9.0, device=self.device)
+    scale_a = torch.tensor([2.0, 2.0], device=self.device)
+    scale_b = torch.tensor([10.0, 10.0], device=self.device)
+
+    # Warm up compiled stages prior to capture.
+    _ = stage_fn(x, scale_a)
+    torch.accelerator.synchronize()
+
+    graph = torch.accelerator.Graph(keep_graph=True)
+    with self.stream, graph:
+      stage0_out = stage_fn(x, scale_a)
+      staged.copy_(pinned, non_blocking=True)
+      # Read the host copy directly inside a precompiled stage, and reuse the
+      # same host copy in a second stage without emitting a duplicate copy.
+      stage1_out = stage_fn(staged, scale_b)
+      stage2_out = stage_fn(stage0_out, staged)
+      # Overwrite `staged` so compiled-stage arguments are the only liveness
+      # root retaining the host copy.
+      staged.copy_(overwrite_src)
+
+    dump_text = self._debug_dump(graph)
+    self.assertIn("// Precompiled executable:", dump_text)
+    self.assertIn("\n// -----\n// Stage 1 of 3\n", dump_text)
+    self.assertIn("\n// -----\n// Stage 2 of 3\n", dump_text)
+    self.assertEqual(dump_text.count("// Host copy: input "), 1)
+    self.assertLess(
+        dump_text.index("// Stage 0 of 3\n"),
+        dump_text.index("// Host copy: input "),
+    )
+    self.assertLess(
+        dump_text.index("// Host copy: input "),
+        dump_text.index("\n// -----\n// Stage 1 of 3\n"),
+    )
+
+    graph.replay()
+    utils.assert_close(stage1_out.cpu(), torch.tensor([30.0, 40.0]))
+    utils.assert_close(stage2_out.cpu(), torch.tensor([6.0, 16.0]))
+    utils.assert_close(staged.cpu(), torch.tensor([9.0, 9.0]))
+    pinned.copy_(torch.tensor([5.0, 6.0]))
+    x.copy_(torch.tensor([4.0, 5.0]))
+    overwrite_src.fill_(11.0)
+    graph.replay()
+    utils.assert_close(stage1_out.cpu(), torch.tensor([50.0, 60.0]))
+    utils.assert_close(stage2_out.cpu(), torch.tensor([40.0, 60.0]))
+    utils.assert_close(staged.cpu(), torch.tensor([11.0, 11.0]))
+
+  def test_single_stream_pinned_host_copy_preserves_eager_fusion(self):
+    # A pinned host copy between eager ops on a single stream must not insert a
+    # graph break, keeping surrounding eager ops fused in a single stage. Also
+    # verify a dead host copy overwritten inside the same capture is skipped on
+    # replay.
+    x = torch.tensor([1.0, 2.0], device=self.device)
+    pinned = torch.tensor([3.0, 4.0]).pin_memory()
+    dst = torch.zeros(2, device=self.device)
+    dead_pinned = torch.tensor([99.0, 100.0]).pin_memory()
+    overwritten = torch.zeros(2, device=self.device)
+
+    graph = torch.accelerator.Graph(keep_graph=True)
+    with self.stream, graph:
+      a = x + 1.0
+      dst.copy_(pinned, non_blocking=True)
+      overwritten.copy_(dead_pinned, non_blocking=True)
+      overwritten.fill_(7.0)
+      out = a + dst
+
+    dump_text = self._debug_dump(graph)
+    self.assertNotIn("// -----", dump_text)
+    self.assertNotIn("// Stage ", dump_text)
+    self.assertEqual(dump_text.count("// Host copy: input "), 1)
+
+    # Unpinning `dead_pinned` would fail `ValidateHostInput` on replay if the
+    # skipped dead host copy were still emitted in `inputs_`.
+    dead_pinned.share_memory_()
+
+    graph.replay()
+    utils.assert_close(out.cpu(), torch.tensor([5.0, 7.0]))
+    utils.assert_close(overwritten.cpu(), torch.tensor([7.0, 7.0]))
+    pinned.copy_(torch.tensor([10.0, 20.0]))
+    graph.replay()
+    utils.assert_close(out.cpu(), torch.tensor([12.0, 23.0]))
+
+  def test_copy_only_graph_debug_dump_and_replay(self):
+    pinned = torch.tensor([3.0, 4.0]).pin_memory()
+    dst = torch.zeros(2, device=self.device)
+
+    graph = torch.accelerator.Graph(keep_graph=True)
+    with self.stream, graph:
+      dst.copy_(pinned, non_blocking=True)
+
+    self.assertEqual(self._debug_dump(graph), "// Host copy: input 0\n")
+
+    graph.replay()
+    utils.assert_close(dst.cpu(), torch.tensor([3.0, 4.0]))
+    pinned.copy_(torch.tensor([7.0, 8.0]))
+    graph.replay()
+    utils.assert_close(dst.cpu(), torch.tensor([7.0, 8.0]))
+
+  def test_leading_host_copy_with_retained_constant_stays_single_stage(self):
+    pinned = torch.tensor([3.0, 4.0]).pin_memory()
+    dst = torch.zeros(2, device=self.device)
+    zero_out = torch.ones(2, device=self.device)
+
+    graph = torch.accelerator.Graph(keep_graph=True)
+    with self.stream, graph:
+      dst.copy_(pinned, non_blocking=True)
+      retained = torch.zeros(2, device=self.device)
+      zero_out.zero_()
+      y = dst + 1.0
+
+    dump_text = self._debug_dump(graph)
+    self.assertNotIn("// -----", dump_text)
+    self.assertNotIn("// Stage ", dump_text)
+    self.assertEqual(dump_text.count("// Host copy: input "), 1)
+
+    graph.replay()
+    utils.assert_close(retained.cpu(), torch.tensor([0.0, 0.0]))
+    utils.assert_close(zero_out.cpu(), torch.tensor([0.0, 0.0]))
+    utils.assert_close(y.cpu(), torch.tensor([4.0, 5.0]))
+    retained.fill_(9.0)
+    pinned.copy_(torch.tensor([10.0, 20.0]))
+    zero_out.fill_(5.0)
+    graph.replay()
+    utils.assert_close(retained.cpu(), torch.tensor([0.0, 0.0]))
+    utils.assert_close(zero_out.cpu(), torch.tensor([0.0, 0.0]))
+    utils.assert_close(y.cpu(), torch.tensor([11.0, 21.0]))
+
+  def test_capture_prunes_dead_temporaries_and_pinned_copies(self):
+    @torch.compile(backend="tpu", fullgraph=True)
+    def compiled_double(t):
+      return t + t
+
+    live_in = torch.tensor([1.0, 2.0, 3.0, 4.0], device=self.device)
+    _ = compiled_double(live_in)
+    torch.accelerator.synchronize()
+
+    dead_input = torch.ones(4, device=self.device)
+    dead_pinned = torch.ones(4, pin_memory=True)
+    overwritten_direct = torch.empty(4, device=self.device)
+    overwritten_deferred = torch.empty(4, device=self.device)
+    live_out = torch.empty(4, device=self.device)
+
+    graph = torch.accelerator.Graph(keep_graph=True)
+    with self.stream, graph:
+      # Flush Segment 0 via compiled_double while dead temporaries are still
+      # referenced so they stay in Segment 0 across the graph break, exercising
+      # backward pruning across segments.
+      tmp = dead_input * 2.0
+      tmp2 = dead_pinned.to(self.device, non_blocking=True) * 3.0
+      dead_empty_op = torch.empty((2, 3), device=self.device) * 2.0
+      dead_const_op = torch.full((4,), 1234.5, device=self.device) * 5.0
+      cross_seg = dead_input * 4.0
+      overwritten_direct.copy_(dead_pinned, non_blocking=True)
+      overwritten_deferred.copy_(
+          dead_pinned.to(self.device, non_blocking=True).neg()
+      )
+
+      mid = compiled_double(live_in)
+
+      cross_seg_dead = cross_seg.neg()
+      del tmp, tmp2, dead_empty_op, dead_const_op, cross_seg
+      overwritten_direct.fill_(3.0)
+      overwritten_deferred.fill_(4.0)
+      live_mid = compiled_double(mid)
+      del cross_seg_dead
+      live_out.copy_(
+          live_mid + live_in + overwritten_direct + overwritten_deferred
+      )
+
+    graph.instantiate()
+    dump_text = self._debug_dump(graph)
+    self.assertIn("// Precompiled executable:", dump_text)
+    self.assertNotIn("stablehlo.multiply", dump_text)
+    self.assertNotIn("stablehlo.negate", dump_text)
+    self.assertNotIn("2x3xf32", dump_text)
+    self.assertNotIn("Host copy:", dump_text)
+
+    dead_input.resize_(8)
+    dead_pinned.untyped_storage().resize_(0)
+    live_in.copy_(torch.tensor([2.0, 4.0, 6.0, 8.0]))
+
+    graph.replay()
+    utils.assert_close(live_out.cpu(), torch.tensor([17.0, 27.0, 37.0, 47.0]))
+
+    live_in.copy_(torch.tensor([3.0, 5.0, 7.0, 9.0]))
+    graph.replay()
+    utils.assert_close(live_out.cpu(), torch.tensor([22.0, 32.0, 42.0, 52.0]))
+
+  @parameterized.named_parameters(
+      ("copy_", "copy_"),
+      ("clone", "clone"),
+      ("resize_", "resize_"),
+  )
+  def test_synchronized_cross_stream_storage_replay(self, op_kind: str):
+    branch_stream = torch.Stream(device=self.device)
+    src = torch.tensor([1.0, 2.0, 3.0, 4.0], device=self.device)
+    copied = torch.zeros_like(src)
+    fork_event = torch.Event()
+    join_event = torch.Event()
+
+    graph = torch.accelerator.Graph()
+    with self.stream:
+      graph.capture_begin()
+      main_val = src * 2.0
+      fork_event.record(self.stream)
+      branch_stream.wait_event(fork_event)
+      with branch_stream:
+        if op_kind == "copy_":
+          copied.copy_(main_val)
+          branch_out = copied
+        elif op_kind == "clone":
+          branch_out = main_val.clone()
+        else:
+          resized = torch.empty(0, device=self.device)
+          resized.resize_(src.numel())
+          resized.copy_(main_val)
+          branch_out = resized
+        join_event.record(branch_stream)
+      self.stream.wait_event(join_event)
+      out = branch_out + 1.0
+      graph.capture_end()
+
+    graph.replay()
+    utils.assert_close(out.cpu(), torch.tensor([3.0, 5.0, 7.0, 9.0]))
+    utils.assert_close(branch_out.cpu(), torch.tensor([2.0, 4.0, 6.0, 8.0]))
+    if op_kind == "copy_":
+      utils.assert_close(copied.cpu(), torch.tensor([2.0, 4.0, 6.0, 8.0]))
+
+    with torch.no_grad():
+      src.copy_(torch.tensor([5.0, 6.0, 7.0, 8.0], device=self.device))
+    graph.replay()
+    utils.assert_close(out.cpu(), torch.tensor([11.0, 13.0, 15.0, 17.0]))
+    utils.assert_close(branch_out.cpu(), torch.tensor([10.0, 12.0, 14.0, 16.0]))
+    if op_kind == "copy_":
+      utils.assert_close(copied.cpu(), torch.tensor([10.0, 12.0, 14.0, 16.0]))
+
+  def test_empty_d2d_copy_on_unjoined_fork_succeeds(self):
+    branch_stream = torch.Stream(device=self.device)
+    src = torch.empty(0, dtype=torch.float32, device=self.device)
+    dst = torch.empty(0, dtype=torch.float32, device=self.device)
+    # Non-capture zero-element D2D copies also return cleanly as a no-op.
+    dst.copy_(src)
+    live_in = torch.tensor([1.0, 2.0], dtype=torch.float32, device=self.device)
+
+    graph = torch.accelerator.Graph()
+    with self.stream:
+      graph.capture_begin()
+      live_out = live_in + 3.0
+      branch_stream.wait_stream(self.stream)
+      with branch_stream:
+        dst.copy_(src)
+      graph.capture_end()
+
+    graph.replay()
+    utils.assert_close(live_out.cpu(), torch.tensor([4.0, 5.0]))
+    live_in.copy_(torch.tensor([5.0, 7.0]))
+    graph.replay()
+    utils.assert_close(live_out.cpu(), torch.tensor([8.0, 10.0]))
 
 
 if __name__ == "__main__":

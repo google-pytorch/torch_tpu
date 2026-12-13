@@ -63,6 +63,8 @@ struct DeferredOpParams {
   Indices donated_indices = {};
   // Device assignment for the operation (e.g. rank-to-device mapping).
   DeviceAssignment device_assignment = {};
+  // Side-effect and collective classification of executing the operation.
+  OpSideEffects side_effects = OpSideEffects::kNone;
   // Whether creating the op may immediately trigger the eager materialization
   // that the current eager mode performs after creating an op: executing the
   // current stream in the kDeferNever modes, or inserting a graph break when

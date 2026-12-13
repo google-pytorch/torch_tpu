@@ -39,6 +39,7 @@
 #include "csrc/eager/device_assignment.h"
 #include "csrc/eager/device_buffer.h"
 #include "csrc/eager/structured_log_buffer.h"
+#include "csrc/ops/op_names.h"
 #include "csrc/ops/python_context.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/MLIRContext.h"
@@ -237,6 +238,10 @@ class Traversal {
   // Resolves the target device assignment across all deferred operations in
   // `execution_order_`.
   absl::StatusOr<DeviceAssignment> ResolveDeviceAssignment() const;
+
+  // Returns the merged side-effect and collective classification across all ops
+  // in `execution_order_`.
+  [[nodiscard]] OpSideEffects DetectSideEffects() const;
 
   // Resolves device assignment from ops in this traversal and applies it to
   // the given CompilationSpec, updating spec.xla_compile_options and
