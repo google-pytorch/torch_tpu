@@ -131,6 +131,16 @@ class ExportedMlir:
   dynamic_outputs: Sequence[bool] | None = None
   unique_output_indices: Sequence[int] | None = None
 
+  @property
+  def has_side_effects(self) -> bool:
+    """Returns whether the exported MLIR module has side effects."""
+    return self.module is not None and self.module.has_side_effects
+
+  @property
+  def has_collectives(self) -> bool:
+    """Returns whether the exported MLIR module contains collectives."""
+    return self.module is not None and self.module.has_collectives
+
   def serialize_text(self, enable_debug_info: bool = False) -> str:
     """Returns the MLIR representation of the graph as text."""
     return tpu_torch_compile.serialize_mlir_text(

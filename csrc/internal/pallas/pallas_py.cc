@@ -48,8 +48,15 @@ namespace py = pybind11;
 namespace {
 
 void PyRegisterCustomKernel(std::string_view name, std::string_view kernel_key,
-                            std::string_view mlir_module_string) {
-  if (RegisterCustomKernel(name, kernel_key, mlir_module_string)) {
+                            std::string_view mlir_module_string,
+                            const bool has_side_effects,
+                            const bool has_collectives) {
+  const OpSideEffects explicit_effects =
+      has_collectives
+          ? OpSideEffects::kCollective
+          : (has_side_effects ? OpSideEffects::kLocal : OpSideEffects::kNone);
+  if (RegisterCustomKernel(name, kernel_key, mlir_module_string,
+                           explicit_effects)) {
     ABSL_VLOG(1) << "Registered new custom kernel: name=" << name
                  << ", kernel_key=" << kernel_key;
   } else {
@@ -180,7 +187,8 @@ std::vector<at::Tensor> PyCallCustomKernel(
             .op_param_cache_keys = std::move(op_param_cache_keys),
             .device_assignment =
                 DeviceAssignment(std::move(device_assignment), /*global=*/{},
-                                 /*contains_pallas_kernel=*/has_pallas_da)};
+                                 /*contains_pallas_kernel=*/has_pallas_da),
+            .side_effects = CustomKernelSideEffects(name, kernel_key)};
 
         // Note that this DeferredOp needs its inputs to be marked with
         // jax.buffer_donor if they are leaf inputs to the MLIR module.
@@ -207,7 +215,8 @@ TT_PYBIND11_MODULE(tpu_torch_pallas, m) {
   m.def("register_custom_kernel", PyRegisterCustomKernel,  //
         py::arg("name"), py::arg("kernel_key"),
         py::kw_only(),  // Everything after this is keyword-only
-        py::arg("serialized_mlir_module"));
+        py::arg("serialized_mlir_module"), py::arg("has_side_effects") = false,
+        py::arg("has_collectives") = false);
   m.def("lookup_custom_kernel", PyLookupCustomKernel,  //
         py::arg("name"), py::arg("kernel_key"));
   m.def("call_custom_kernel", PyCallCustomKernel,  //

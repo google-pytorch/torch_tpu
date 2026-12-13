@@ -22,6 +22,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <thread>  // NOLINT(build/c++11)
 #include <utility>
 #include <vector>
@@ -45,6 +46,7 @@
 #include "csrc/common/status_test_utils.h"
 #include "csrc/eager/device_assignment.h"
 #include "csrc/ops/op_builder_utils.h"
+#include "csrc/ops/op_names.h"
 #include "csrc/pjrt/pjrt_state.h"
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
@@ -749,14 +751,18 @@ TEST(ContextedModuleCacheTest, CachesFingerprintAndBytecodeThreadSafely) {
 
   // Move assignment onto a live ContextedModule destroys the old module before
   // its MLIRContext (note: only sanitizer builds such as ASAN catch a reversed
-  // destruction order) and preserves the moved module's cached artifacts and
-  // device_assignment.
+  // destruction order) and preserves the moved module's cached artifacts,
+  // device_assignment, and side_effects.
   ContextedModule target_live = parse_module(kModuleB);
   moved_a.set_device_assignment(DeviceAssignment(/*local=*/{0, 1}));
+  moved_a.MarkSideEffects(OpSideEffects::kLocal);
   target_live = std::move(moved_a);
   EXPECT_EQ(target_live.GetCacheKeyFingerprint(), fp_a);
   EXPECT_THAT(target_live.device_assignment().local,
               testing::ElementsAre(0, 1));
+  EXPECT_EQ(target_live.side_effects(), OpSideEffects::kLocal);
+  EXPECT_EQ(moved_a.side_effects(),  // NOLINT(bugprone-use-after-move)
+            OpSideEffects::kNone);
   TT_ASSERT_OK_AND_ASSIGN(
       const std::shared_ptr<const std::string> bc_move_assigned,
       target_live.GetSerializedBytecode());
@@ -922,6 +928,70 @@ TEST_F(DeviceShapesTest, CompileAndLoadContextedModuleConcurrent) {
     EXPECT_EQ(fps[t], fp_before);
     EXPECT_EQ(bcs[t].get(), bc_before.get());
   }
+}
+
+TEST(ContextedModuleSideEffectsTest, MakeDetectsMlirModuleSideEffects) {
+  auto make_from_mlir = [](const std::string_view mlir) {
+    return ContextedModule::Make(
+        [mlir](mlir::MLIRContext& context)
+            -> absl::StatusOr<mlir::OwningOpRef<mlir::ModuleOp>> {
+          mlir::OwningOpRef<mlir::ModuleOp> mod =
+              mlir::parseSourceString<mlir::ModuleOp>(mlir, &context);
+          if (!mod) {
+            return TT_ERROR(error::kInvalidArgument)
+                   << "failed to parse test module";
+          }
+          return mod;
+        });
+  };
+  constexpr std::string_view kPureMlir = R"mlir(
+    module {
+      func.func @main(%x: tensor<2xf32>) -> tensor<2xf32> {
+        %y = stablehlo.add %x, %x : tensor<2xf32>
+        return %y : tensor<2xf32>
+      }
+    }
+  )mlir";
+  TT_ASSERT_OK_AND_ASSIGN(const ContextedModule pure_mod,
+                          make_from_mlir(kPureMlir));
+  EXPECT_EQ(pure_mod.side_effects(), OpSideEffects::kNone);
+
+  constexpr std::string_view kCollectiveMlir = R"mlir(
+    module {
+      func.func @main(%x: tensor<2xf32>) -> tensor<2xf32> {
+        %y = "stablehlo.all_reduce"(%x) <{
+          replica_groups = dense<[[0, 1]]> : tensor<1x2xi64>
+        }> ({
+        ^bb0(%a: tensor<f32>, %b: tensor<f32>):
+          %s = stablehlo.add %a, %b : tensor<f32>
+          stablehlo.return %s : tensor<f32>
+        }) : (tensor<2xf32>) -> tensor<2xf32>
+        return %y : tensor<2xf32>
+      }
+    }
+  )mlir";
+  TT_ASSERT_OK_AND_ASSIGN(const ContextedModule collective_mod,
+                          make_from_mlir(kCollectiveMlir));
+  EXPECT_EQ(collective_mod.side_effects(), OpSideEffects::kCollective);
+
+  // Monotonic `MarkSideEffects()` merges with lazy MLIR inspection and survives
+  // move construction/assignment without downgrading collectives.
+  TT_ASSERT_OK_AND_ASSIGN(ContextedModule overridden_mod,
+                          make_from_mlir(kPureMlir));
+  overridden_mod.MarkSideEffects(OpSideEffects::kLocal);
+  ContextedModule moved_mod = std::move(overridden_mod);
+  EXPECT_EQ(moved_mod.side_effects(), OpSideEffects::kLocal);
+  moved_mod.MarkSideEffects(OpSideEffects::kCollective);
+  TT_ASSERT_OK_AND_ASSIGN(ContextedModule reassigned_mod,
+                          make_from_mlir(kPureMlir));
+  reassigned_mod = std::move(moved_mod);
+  EXPECT_EQ(reassigned_mod.side_effects(), OpSideEffects::kCollective);
+
+  TT_ASSERT_OK_AND_ASSIGN(ContextedModule non_downgraded_collective,
+                          make_from_mlir(kCollectiveMlir));
+  non_downgraded_collective.MarkSideEffects(OpSideEffects::kLocal);
+  EXPECT_EQ(non_downgraded_collective.side_effects(),
+            OpSideEffects::kCollective);
 }
 
 }  // namespace

@@ -51,6 +51,7 @@
 #include "csrc/common/tpu_subslice_utils.h"
 #include "csrc/mlir/pipeline.h"
 #include "csrc/ops/op_builder_utils.h"
+#include "csrc/ops/op_names.h"
 #include "csrc/pjrt/pjrt_state.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/IR/BuiltinOps.h"
@@ -227,6 +228,9 @@ struct ContextedModule::CachedArtifacts {
   absl::Mutex mu;
   std::optional<FingerprintType> cache_key_fingerprint ABSL_GUARDED_BY(mu);
   std::shared_ptr<const std::string> serialized_bytecode ABSL_GUARDED_BY(mu);
+  std::optional<OpSideEffects> side_effects ABSL_GUARDED_BY(mu);
+  OpSideEffects explicit_side_effects ABSL_GUARDED_BY(mu) =
+      OpSideEffects::kNone;
 };
 
 ContextedModule::ContextedModule(std::unique_ptr<mlir::MLIRContext> context,
@@ -284,6 +288,32 @@ ContextedModule::GetSerializedBytecode() const {
         std::make_shared<const std::string>(std::move(bytecode));
   }
   return cached_artifacts_->serialized_bytecode;
+}
+
+OpSideEffects ContextedModule::side_effects() const {
+  if (cached_artifacts_ == nullptr || module_.get() == nullptr) {
+    return OpSideEffects::kNone;
+  }
+  absl::MutexLock lock(cached_artifacts_->mu);
+  if (!cached_artifacts_->side_effects.has_value()) {
+    cached_artifacts_->side_effects =
+        MergeOpSideEffects(AnalyzeMlirModuleSideEffects(*module_),
+                           cached_artifacts_->explicit_side_effects);
+  }
+  return *cached_artifacts_->side_effects;
+}
+
+void ContextedModule::MarkSideEffects(const OpSideEffects side_effects) {
+  if (cached_artifacts_ == nullptr) {
+    return;
+  }
+  absl::MutexLock lock(cached_artifacts_->mu);
+  cached_artifacts_->explicit_side_effects = MergeOpSideEffects(
+      cached_artifacts_->explicit_side_effects, side_effects);
+  if (cached_artifacts_->side_effects.has_value()) {
+    cached_artifacts_->side_effects =
+        MergeOpSideEffects(*cached_artifacts_->side_effects, side_effects);
+  }
 }
 
 absl::StatusOr<ContextedModule> ContextedModule::Make(
