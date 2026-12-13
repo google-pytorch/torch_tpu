@@ -104,11 +104,20 @@ absl::StatusOr<std::optional<Subslice>> MaybeMakeSubslice(
     return std::nullopt;
   }
 
-  // torch_tpu runs one process per core with chips-per-host bounds 1,1,1 (see
-  // environment.cc), so the box is given as host bounds.
+  // torch_tpu runs one process per core with single-device chips-per-host
+  // bounds (see environment.cc), so the box of chips is given as host bounds.
+  // A chip with several cores adds the core count as a fourth dimension, as
+  // the slice's own bounds have it.
+  const xla::PjRtDeviceDimensions chips_per_host_bounds =
+      cores_per_chip > 1 ? xla::PjRtDeviceDimensions{1, 1, 1, 1}
+                         : xla::PjRtDeviceDimensions{1, 1, 1};
+  const xla::PjRtDeviceDimensions host_bounds =
+      cores_per_chip > 1
+          ? xla::PjRtDeviceDimensions{box[0], box[1], box[2], cores_per_chip}
+          : box;
   absl::StatusOr<std::unique_ptr<xla::PjRtTopologyDescription>>
-      subslice_topology = topology->Subslice(
-          /*chips_per_host_bounds=*/{1, 1, 1}, /*host_bounds=*/box);
+      subslice_topology =
+          topology->Subslice(chips_per_host_bounds, host_bounds);
   if (!subslice_topology.ok()) {
     ABSL_VLOG(1) << "Compiling for the full slice: no subslice of chips "
                  << box.ToString() << ": " << subslice_topology.status();
