@@ -18,9 +18,11 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 
 #include "absl/base/nullability.h"
+#include "absl/container/flat_hash_map.h"
 #include "absl/status/statusor.h"
 #include "csrc/common/error_utils.h"
 #include "xla/pjrt/c_api_client/pjrt_c_api_client.h"
@@ -29,12 +31,17 @@
 namespace torch_tpu {
 
 absl::StatusOr<absl_nonnull std::unique_ptr<xla::PjRtClient>> GetPjRtClient(
-    const std::string& device_type, int64_t tpu_premapped_buffer_size) {
+    const std::string& device_type, int64_t tpu_premapped_buffer_size,
+    std::optional<int64_t> tpu_max_inflight_computations) {
   if (device_type == "tpu") {
-    return AdaptXlaError(
-        xla::GetCApiClient(
-            "tpu", {{"premapped_buffer_size", tpu_premapped_buffer_size}}),
-        /*context=*/"failed to retrieve the PjRt client");
+    absl::flat_hash_map<std::string, xla::PjRtValueType> create_options = {
+        {"premapped_buffer_size", tpu_premapped_buffer_size}};
+    if (tpu_max_inflight_computations.has_value()) {
+      create_options["max_inflight_computations"] =
+          *tpu_max_inflight_computations;
+    }
+    return AdaptXlaError(xla::GetCApiClient("tpu", create_options),
+                         /*context=*/"failed to retrieve the PjRt client");
   }
   return TT_ERROR(error::kInvalidArgument)
          << "unable to get PJRT client for unsupported device type: "

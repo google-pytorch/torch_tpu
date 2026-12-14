@@ -268,6 +268,13 @@ absl::Status PjrtBackend::InitializeInternal() {
   // default during InitializePjrtPlugin.
   const int64_t premapped_buffer_size_bytes =
       GetPremappedBufferSizeFromEnvOnce().value_or(0);
+  TT_ASSIGN_OR_RETURN(const std::optional<int64_t> max_inflight_computations,
+                      GetMaxInflightComputationsFromEnvOnce());
+  if (max_inflight_computations.has_value()) {
+    ABSL_LOG(INFO) << "Creating the PjRt client with max_inflight_computations="
+                   << *max_inflight_computations << " from "
+                   << kTorchTpuInternalMaxInflightComputationsEnvVar;
+  }
 
   TT_ASSIGN_OR_RETURN(bool is_initialized,
                       pjrt::IsPjrtPluginInitialized(plugin_name));
@@ -279,7 +286,8 @@ absl::Status PjrtBackend::InitializeInternal() {
   // Mem tracking note: Background threads in XLA spun up during GetPjRtClient.
   TT_ASSIGN_OR_RETURN(client_,
                       torch_tpu::GetPjRtClient(options_.device_type,
-                                               premapped_buffer_size_bytes),
+                                               premapped_buffer_size_bytes,
+                                               max_inflight_computations),
                       _.SetPrepend() << "failed to retrieve the PjRt client: ");
 
   ABSL_CHECK_NE(client_, nullptr)  // CRASH_OK

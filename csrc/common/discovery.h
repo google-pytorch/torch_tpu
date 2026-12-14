@@ -17,6 +17,7 @@
 #define TORCH_TPU_CSRC_COMMON_DISCOVERY_H_
 
 #include <cstdint>
+#include <optional>
 
 #include "absl/status/statusor.h"
 
@@ -28,6 +29,15 @@ namespace torch_tpu {
 //
 // This function is memoized, so the environment variable is only read once.
 const absl::StatusOr<int64_t>& GetPremappedBufferSizeFromEnvOnce();
+
+// Returns the PJRT client's in-flight computation limit from the
+// TORCH_TPU_INTERNAL_MAX_INFLIGHT_COMPUTATIONS environment variable, or
+// std::nullopt if it is not set. Returns an error if it is set to anything but
+// a positive integer.
+//
+// This function is memoized, so the environment variable is only read once.
+const absl::StatusOr<std::optional<int64_t>>&
+GetMaxInflightComputationsFromEnvOnce();
 
 }  // namespace torch_tpu
 

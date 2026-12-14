@@ -16,6 +16,7 @@
 #include "csrc/common/discovery.h"
 
 #include <cstdint>
+#include <optional>
 
 #include "absl/base/no_destructor.h"
 #include "absl/status/statusor.h"
@@ -40,6 +41,27 @@ const absl::StatusOr<int64_t>& GetPremappedBufferSizeFromEnvOnce() {
         return *env_val;
       }());
   return *premapped_buffer_size;
+}
+
+const absl::StatusOr<std::optional<int64_t>>&
+GetMaxInflightComputationsFromEnvOnce() {
+  static const absl::NoDestructor<absl::StatusOr<std::optional<int64_t>>>
+      max_inflight_computations([]() -> absl::StatusOr<std::optional<int64_t>> {
+        const auto& raw_val =
+            GetEnvOnce<kTorchTpuInternalMaxInflightComputationsEnvVar>();
+        if (!raw_val.has_value()) {
+          return std::optional<int64_t>();
+        }
+        const auto env_val =
+            GetIntegerEnvOnce<int64_t,
+                              kTorchTpuInternalMaxInflightComputationsEnvVar>();
+        TT_RET_CHECK(env_val.has_value() && *env_val > 0,
+                     error::kFailedPrecondition)
+            << "the " << kTorchTpuInternalMaxInflightComputationsEnvVar
+            << " environment variable is not a positive integer: " << *raw_val;
+        return std::optional<int64_t>(*env_val);
+      }());
+  return *max_inflight_computations;
 }
 
 }  // namespace torch_tpu

@@ -143,6 +143,12 @@ inline constexpr char kTorchTpuInternalHandshakeTimeoutSEnvVar[] =
 // not expected. Default is "true".
 inline constexpr char kTorchTpuInternalMaterializeCollectiveTensorsEnvVar[] =
     "TORCH_TPU_INTERNAL_MATERIALIZE_COLLECTIVE_TENSORS";
+// The most computations the PJRT client lets the host enqueue on a device
+// ahead of the device, passed to libtpu as the `max_inflight_computations`
+// client create option. Must be a positive integer. If not set, the option is
+// not passed and libtpu's default applies.
+inline constexpr char kTorchTpuInternalMaxInflightComputationsEnvVar[] =
+    "TORCH_TPU_INTERNAL_MAX_INFLIGHT_COMPUTATIONS";
 // If set to "1", all traversals which contain exactly one distributed operation
 // (a "skinny collective") will be automatically pinned to the SparseCore.
 // This will not override manually specified stream pinning.
@@ -306,6 +312,8 @@ inline constexpr auto kEnvVarToStage =
          SymbolStage::InternalApi()},
         {kTorchTpuInternalHandshakeTimeoutSEnvVar, SymbolStage::InternalApi()},
         {kTorchTpuInternalMaterializeCollectiveTensorsEnvVar,
+         SymbolStage::InternalApi()},
+        {kTorchTpuInternalMaxInflightComputationsEnvVar,
          SymbolStage::InternalApi()},
         {kTorchTpuInternalSkinnyScOffloadEnvVar, SymbolStage::InternalApi()},
         {kTorchTpuInternalSplitRngStateUpdate, SymbolStage::InternalApi()},

@@ -74,5 +74,57 @@ TEST(GetPremappedBufferSizeFromEnvOnceDeathTest, ReturnsEnvVarValueIfSet) {
       ExitedWithCode(123), "");
 }
 
+TEST(GetMaxInflightComputationsFromEnvOnceDeathTest, ReturnsNulloptByDefault) {
+  EXPECT_EXIT(
+      {
+        unsetenv(kTorchTpuInternalMaxInflightComputationsEnvVar);
+        const auto& status_or_value = GetMaxInflightComputationsFromEnvOnce();
+        ABSL_CHECK_OK(status_or_value.status());
+        // Unlike TPU_PREMAPPED_BUFFER_SIZE, the env var stays unset.
+        const char* raw_val =
+            getenv(kTorchTpuInternalMaxInflightComputationsEnvVar);
+        exit(!status_or_value->has_value() && raw_val == nullptr ? 0 : 1);
+      },
+      ExitedWithCode(0), "");
+}
+
+TEST(GetMaxInflightComputationsFromEnvOnceDeathTest, ReturnsEnvVarValueIfSet) {
+  EXPECT_EXIT(
+      {
+        setenv(kTorchTpuInternalMaxInflightComputationsEnvVar, "128", 1);
+        const auto& status_or_value = GetMaxInflightComputationsFromEnvOnce();
+        ABSL_CHECK_OK(status_or_value.status());
+        exit(status_or_value->value_or(0) == 128 ? 0 : 1);
+      },
+      ExitedWithCode(0), "");
+}
+
+TEST(GetMaxInflightComputationsFromEnvOnceDeathTest, RejectsZero) {
+  EXPECT_EXIT(
+      {
+        setenv(kTorchTpuInternalMaxInflightComputationsEnvVar, "0", 1);
+        exit(GetMaxInflightComputationsFromEnvOnce().ok() ? 1 : 0);
+      },
+      ExitedWithCode(0), "");
+}
+
+TEST(GetMaxInflightComputationsFromEnvOnceDeathTest, RejectsNegative) {
+  EXPECT_EXIT(
+      {
+        setenv(kTorchTpuInternalMaxInflightComputationsEnvVar, "-4", 1);
+        exit(GetMaxInflightComputationsFromEnvOnce().ok() ? 1 : 0);
+      },
+      ExitedWithCode(0), "");
+}
+
+TEST(GetMaxInflightComputationsFromEnvOnceDeathTest, RejectsNonInteger) {
+  EXPECT_EXIT(
+      {
+        setenv(kTorchTpuInternalMaxInflightComputationsEnvVar, "many", 1);
+        exit(GetMaxInflightComputationsFromEnvOnce().ok() ? 1 : 0);
+      },
+      ExitedWithCode(0), "");
+}
+
 }  // namespace
 }  // namespace torch_tpu
