@@ -1089,16 +1089,127 @@ void P2pSendQueue::PeerWorkerLoop(PeerChannel* channel) {
   }
 }
 
+namespace internal {
+
+namespace {
+
+void HandleCrossHostCopyDone(
+    const c10::intrusive_ptr<c10::ivalue::Future>& all_sent_future,
+    const std::shared_ptr<std::atomic<size_t>>& remaining_sends,
+    const absl::Status& status, const bool sends_were_enqueued) {
+  if (all_sent_future->completed()) {
+    return;
+  }
+  if (!status.ok()) {
+    all_sent_future->setErrorIfNeeded(TtErrorToC10ExceptionPtr(
+        TtError(TT_ERROR(  // ERROR_COV_INFEASIBLE=internal PJRT
+                           // CopyToRemoteDevice failure
+                    error::kInternal)
+                    << "PjRtBuffer::CopyToRemoteDevice: " << status,
+                TT_SOURCE_LOCATION)));
+    return;
+  }
+  if (!sends_were_enqueued) {
+    all_sent_future->setErrorIfNeeded(TtErrorToC10ExceptionPtr(TtError(
+        TT_ERROR(  // ERROR_COV_INFEASIBLE=internal PJRT CopyToRemoteDevice
+                   // failure
+            error::kInternal)
+            << "PjRtBuffer::CopyToRemoteDevice: sends were not enqueued",
+        TT_SOURCE_LOCATION)));
+    return;
+  }
+  if (remaining_sends->fetch_sub(1, std::memory_order_acq_rel) == 1) {
+    all_sent_future->markCompleted(c10::IValue());
+  }
+}
+
+void ScheduleSingleCrossHostSendCopy(
+    std::string descriptor,
+    std::shared_ptr<std::vector<DeviceBufferRef>> held_buffers,
+    xla::PjRtBuffer* const buffer,
+    const std::optional<xla::Future<void>>& in_place_ready,
+    const std::shared_ptr<std::atomic<size_t>>& remaining_sends,
+    const c10::intrusive_ptr<c10::ivalue::Future>& all_sent_future) {
+  auto start_copy = [all_sent_future, remaining_sends, held_buffers, buffer,
+                     descriptor = std::move(descriptor)]() mutable {
+    if (all_sent_future->completed()) {
+      return;
+    }
+    buffer->CopyToRemoteDevice(
+        std::move(descriptor),
+        [all_sent_future, remaining_sends, held_buffers](
+            const absl::Status status, const bool sends_were_enqueued) {
+          HandleCrossHostCopyDone(all_sent_future, remaining_sends, status,
+                                  sends_were_enqueued);
+        });
+  };
+
+  if (!in_place_ready.has_value()) {
+    start_copy();
+    return;
+  }
+  in_place_ready->OnReady(
+      [all_sent_future, held_buffers, start_copy = std::move(start_copy)](
+          const absl::Status& in_place_status) mutable {
+        if (all_sent_future->completed()) {
+          return;
+        }
+        if (!in_place_status.ok()) {
+          all_sent_future->setErrorIfNeeded(TtErrorToC10ExceptionPtr(TtError(
+              WrapXlaError(in_place_status,
+                           /*context=*/"failed while waiting for in-place "
+                                       "write before cross-host send"),
+              TT_SOURCE_LOCATION)));
+          return;
+        }
+        start_copy();
+      });
+}
+
+}  // namespace
+
+void StartCrossHostSendCopies(
+    const absl::Span<const std::vector<uint8_t>> descriptors,
+    std::shared_ptr<std::vector<DeviceBufferRef>> held_buffers,
+    const absl::Span<xla::PjRtBuffer* const> buffers,
+    const absl::Span<const std::optional<xla::Future<void>>>
+        in_place_ready_futures,
+    c10::intrusive_ptr<c10::ivalue::Future> all_sent_future) {
+  ABSL_CHECK_EQ(  // CRASH_OK=P2pSendQueue fetches one descriptor per key
+      descriptors.size(), buffers.size())
+      << "Mismatched P2P descriptor and buffer counts. This is a TorchTPU bug.";
+  ABSL_CHECK_EQ(  // CRASH_OK=CrossHostSendBuffers validates matching sizes
+      in_place_ready_futures.size(), buffers.size())
+      << "Mismatched in-place ready future and buffer counts. This is a "
+         "TorchTPU bug.";
+  auto remaining_sends = std::make_shared<std::atomic<size_t>>(buffers.size());
+  for (size_t i = 0; i < descriptors.size(); ++i) {
+    ScheduleSingleCrossHostSendCopy(
+        std::string(descriptors[i].begin(), descriptors[i].end()), held_buffers,
+        buffers[i], in_place_ready_futures[i], remaining_sends,
+        all_sent_future);
+  }
+}
+
+}  // namespace internal
+
 absl::StatusOr<c10::intrusive_ptr<c10::ivalue::Future>>
 ProcessGroupTpu::CrossHostSendBuffers(
     int dst_rank, std::shared_ptr<std::vector<DeviceBufferRef>> held_buffers,
     std::vector<xla::PjRtBuffer*> buffers,
-    absl::Span<const xla::CrossHostTransferKey> transfer_keys) {
+    absl::Span<const xla::CrossHostTransferKey> transfer_keys,
+    std::vector<std::optional<xla::Future<void>>> in_place_ready_futures) {
   TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=experimental_send builds matching-size
                  // buffers and transfer_keys
       transfer_keys.size() == buffers.size(), error::kInvalidArgument)
       << "expected transfer keys to be the same size as buffers, got "
       << transfer_keys.size() << " transfer keys and " << buffers.size()
+      << " buffers";
+  TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=experimental_send builds matching-size
+                 // buffers and in_place_ready_futures
+      in_place_ready_futures.size() == buffers.size(), error::kInvalidArgument)
+      << "expected in-place ready futures to be the same size as buffers, got "
+      << in_place_ready_futures.size() << " futures and " << buffers.size()
       << " buffers";
 
   auto all_sent_future =
@@ -1118,44 +1229,15 @@ ProcessGroupTpu::CrossHostSendBuffers(
         GetCrossHostTransferDescriptorStoreKey(transfer_key));
   }
 
-  auto ready_callback = [all_sent_future,
-                         held_buffers = std::move(held_buffers),
-                         buffers = std::move(buffers)](
-                            std::vector<std::vector<uint8_t>> descriptors) {
-    auto remaining_sends =
-        std::make_shared<std::atomic<size_t>>(buffers.size());
-    for (size_t i = 0; i < descriptors.size(); ++i) {
-      const std::string descriptor(descriptors[i].begin(),
-                                   descriptors[i].end());
-      buffers[i]->CopyToRemoteDevice(
-          std::move(descriptor),
-          [all_sent_future, remaining_sends, held_buffers](
-              absl::Status status, bool sends_were_enqueued) {
-            if (all_sent_future->completed()) {
-              return;
-            }
-            if (!status.ok()) {
-              all_sent_future->setErrorIfNeeded(TtErrorToC10ExceptionPtr(
-                  TtError(TT_ERROR(  // ERROR_COV_INFEASIBLE=internal PJRT
-                                     // CopyToRemoteDevice failure
-                              error::kInternal)
-                              << "PjRtBuffer::CopyToRemoteDevice: " << status,
-                          TT_SOURCE_LOCATION)));
-            } else if (!sends_were_enqueued) {
-              all_sent_future->setErrorIfNeeded(TtErrorToC10ExceptionPtr(
-                  TtError(TT_ERROR(  // ERROR_COV_INFEASIBLE=internal PJRT
-                                     // CopyToRemoteDevice failure
-                              error::kInternal)
-                              << "PjRtBuffer::CopyToRemoteDevice: "
-                                 "sends were not enqueued",
-                          TT_SOURCE_LOCATION)));
-            } else if (remaining_sends->fetch_sub(
-                           1, std::memory_order_acq_rel) == 1) {
-              all_sent_future->markCompleted(c10::IValue());
-            }
-          });
-    }
-  };
+  auto ready_callback =
+      [all_sent_future, held_buffers = std::move(held_buffers),
+       buffers = std::move(buffers),
+       in_place_ready_futures = std::move(in_place_ready_futures)](
+          std::vector<std::vector<uint8_t>> descriptors) {
+        internal::StartCrossHostSendCopies(descriptors, std::move(held_buffers),
+                                           buffers, in_place_ready_futures,
+                                           all_sent_future);
+      };
 
   TT_RETURN_IF_ERROR(  // ERROR_COV_INFEASIBLE=shutdown race during teardown
       p2p_send_queue_.Enqueue(
@@ -2478,6 +2560,8 @@ c10::intrusive_ptr<c10d::Work> ProcessGroupTpu::ExperimentalSendImpl(
   held_buffers->reserve(tensors.size());
   std::vector<xla::PjRtBuffer*> pjrt_buffers;
   pjrt_buffers.reserve(tensors.size());
+  std::vector<std::optional<xla::Future<void>>> in_place_ready_futures;
+  in_place_ready_futures.reserve(tensors.size());
   std::vector<xla::CrossHostTransferKey> transfer_keys;
   transfer_keys.reserve(tensors.size());
 
@@ -2490,6 +2574,8 @@ c10::intrusive_ptr<c10d::Work> ProcessGroupTpu::ExperimentalSendImpl(
         MaterializeAndReturn(tensor, MaterializationReason::kDistributedOp));
     TT_ASSIGN_OR_THROW(xla::PjRtBuffer * pjrt_buffer,
                        device_buffer.AwaitBuffer());
+    in_place_ready_futures.push_back(
+        device_buffer.device_buffer_list()->GetInPlaceReadyFuture());
 
     held_buffers->push_back(std::move(device_buffer));
     pjrt_buffers.push_back(pjrt_buffer);
@@ -2507,7 +2593,8 @@ c10::intrusive_ptr<c10d::Work> ProcessGroupTpu::ExperimentalSendImpl(
   TT_ASSIGN_OR_THROW(
       auto send_future,
       CrossHostSendBuffers(dst_rank, std::move(held_buffers),
-                           std::move(pjrt_buffers), transfer_keys));
+                           std::move(pjrt_buffers), transfer_keys,
+                           std::move(in_place_ready_futures)));
 
   return c10::make_intrusive<TpuWork>(tensors, getRank(), c10d::OpType::SEND,
                                       std::move(send_future));

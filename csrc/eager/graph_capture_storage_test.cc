@@ -191,7 +191,7 @@ TEST(GraphCaptureStorageTest,
   // Reading on a stream other than `capture_stream` fails without installing
   // a placeholder.
   EXPECT_THAT(GetBuffer(read_only).status(),
-              absl_testing::StatusIs(error::kPythonNotImplementedError));
+              absl_testing::StatusIs(error::kFailedPrecondition));
 
   const StreamId prev_stream = ExchangeCurrentStreamId(
       capture_stream.device_index, capture_stream.stream_id);
@@ -851,7 +851,7 @@ TEST(GraphCaptureStorageTest,
              << static_cast<int>(bad_device);
     } catch (const TtError& e) {
       EXPECT_THAT(e.status(),
-                  absl_testing::StatusIs(error::kPythonNotImplementedError));
+                  absl_testing::StatusIs(error::kFailedPrecondition));
     }
   }
 }
@@ -959,7 +959,7 @@ TEST(GraphCaptureStorageTest,
     c10::DataPtr wrong_stream_ptr(nullptr, created.device());
     EXPECT_THAT(
         ReplaceStorageDataPtr(created.storage(), std::move(wrong_stream_ptr)),
-        StatusIs(error::kPythonNotImplementedError));
+        StatusIs(error::kFailedPrecondition));
     EXPECT_THAT(PeekBaseBuffer(created.storage()),
                 IsOkAndHolds(replacement_buf));
   }
