@@ -18,3 +18,8 @@
 # jparkerh
 # rickeylev
 # pganssle-google
+
+exports_files(
+    ["vllm_benchmarks.json"],
+    visibility = ["//ci:__subpackages__"],
+)

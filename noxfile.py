@@ -174,6 +174,7 @@ def test_ci_tools(session: nox.Session) -> None:
       "-m",
       "pytest",
       "ci/tools/bazelrc_test.py",
+      "ci/tools/vllm_benchmark_runner_test.py",
       "ci/tools/custom_linter/tests",
   )
 

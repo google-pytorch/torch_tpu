@@ -37,6 +37,7 @@ package(
 
 exports_files([
     ".bazelrc",
+    ".github/actionlint.yaml",
     "README.md",
 ])
 
