@@ -30,7 +30,10 @@
 #include "absl/algorithm/container.h"
 #include "absl/cleanup/cleanup.h"
 #include "absl/status/status.h"
+#include "absl/status/status_matchers.h"
 #include "absl/status/statusor.h"
+#include "absl/time/clock.h"
+#include "absl/time/time.h"
 #include "absl/types/span.h"
 #include "c10/core/Allocator.h"
 #include "c10/core/ScalarType.h"
@@ -53,6 +56,7 @@
 #include "csrc/eager/device_buffer.h"
 #include "csrc/eager/device_buffer_utils.h"
 #include "csrc/eager/eager_mode.h"
+#include "csrc/eager/events_queue.h"
 #include "csrc/eager/tensor_to_buffer.h"
 #include "csrc/ops/op_builder_utils.h"
 #include "csrc/ops/op_names.h"
@@ -62,6 +66,7 @@
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/BuiltinOps.h"
+#include "mlir/IR/BuiltinTypeInterfaces.h"
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/MLIRContext.h"
 #include "mlir/IR/OwningOpRef.h"
@@ -81,9 +86,11 @@ namespace {
 
 using ::testing::ElementsAre;
 using ::testing::Eq;
+using ::testing::HasSubstr;
 using ::testing::IsEmpty;
 using ::testing::Optional;
 using ::testing::Property;
+using ::testing::SizeIs;
 
 TEST(PromoteScalar, Single) {
   at::Scalar s(1.0);
@@ -1347,6 +1354,308 @@ TEST(AutoDonateInPlaceBuffers, BaseDonationDecisions) {
     EXPECT_THAT(donated, ElementsAre(0));
     EXPECT_THAT(output_donated, ElementsAre(1));
   }
+}
+
+// Probes whether repeated-ops graph breaks are currently unsuspended on the
+// current stream by recording 4 identical deferred ops and returning whether
+// RecordDeferredOpAndDetectRepetition() returns true.
+absl::StatusOr<bool> IsRepeatedOpsDetectionUnsuspended() {
+  const Shape probe_shape(Dimensions{8}, mlir::ElementType::F32);
+  auto dummy_builder =
+      [](mlir::MlirBuilder&,
+         absl::Span<mlir::MlirOp>) -> absl::StatusOr<DynamicMlirOpResults> {
+    return TT_ERROR(error::kInternal) << "unused";
+  };
+  bool repetition_detected = false;
+  std::vector<DeviceBufferRef> probe_refs;
+  probe_refs.reserve(4);
+  for (int i = 0; i < 4; ++i) {
+    TT_ASSIGN_OR_RETURN(
+        std::vector<DeviceBufferRef> refs,
+        DeviceBufferList::CreateDeferred(
+            OpName::kAdd, dummy_builder,
+            /*inputs=*/{}, OpParamCacheKeys::Empty(), {probe_shape}));
+    TT_RET_CHECK(refs.size() == 1, error::kInternal)
+        << "expected 1 output, got " << refs.size();
+    if (RecordDeferredOpAndDetectRepetition(refs[0].device_buffer_list())) {
+      repetition_detected = true;
+    }
+    probe_refs.push_back(std::move(refs[0]));
+  }
+  return repetition_detected;
+}
+
+TEST(OpDispatcher, DispatchOpOutErrorClearsSuspensionInDeferAndFuse) {
+  ClearAllStreams();
+  ResetRepeatedOpsHeuristicState();
+  auto cleanup_streams = absl::MakeCleanup([]() {
+    ResetRepeatedOpsHeuristicState();
+    ClearAllStreams();
+  });
+  const EagerMode prev_mode = GetEagerMode();
+  SetEagerMode(EagerMode::kDeferAndFuse);
+  auto cleanup_mode =
+      absl::MakeCleanup([prev_mode]() { SetEagerMode(prev_mode); });
+  ScopedPythonContextCapturer capturer(OpName::kAdd);
+  const internal::ScopedOpName scoped_op_name(OpName::kAdd);
+
+  auto identity_builder =
+      [](mlir::MlirOp input) -> absl::StatusOr<mlir::MlirOp> { return input; };
+
+  TT_ASSERT_OK_AND_ASSIGN(
+      const DeviceBufferRef base_buf,
+      DeviceBufferList::CreatePlaceholder({4, 8}, mlir::ElementType::F32));
+  const at::Tensor base = MakeTensor(base_buf);
+  const at::Tensor slice =
+      MakeStorageAlias(base, at::kFloat, /*sizes=*/{1, 8}, /*strides=*/{8, 1},
+                       /*storage_offset=*/8);
+
+  internal::SetOpDispatchFailure("add", "injected failure");
+  auto clear_failure =
+      absl::MakeCleanup([]() { internal::SetOpDispatchFailure("", ""); });
+
+  const absl::Status status =
+      DispatchOpOut<1>(identity_builder, slice, slice,
+                       {.out_dtype = mlir::ElementType::F32,
+                        .out_dims = {1, 8},
+                        .op_param_cache_keys = OpParamCacheKeys::Empty()});
+  EXPECT_THAT(status, absl_testing::StatusIs(error::kInternal,
+                                             HasSubstr("injected failure")));
+
+  // GetBuffers suspended repeated-ops graph breaks for the donated partial
+  // view input; PostponedMaterializationScope must have cleared that
+  // suspension when DispatchOp failed.
+  EXPECT_THAT(IsRepeatedOpsDetectionUnsuspended(),
+              absl_testing::IsOkAndHolds(true));
+}
+
+TEST(OpDispatcher,
+     DispatchCopyOutPartialViewStaysDeferredAndDonatesBaseInDeferNever) {
+  for (const EagerMode mode :
+       {EagerMode::kDeferNever, EagerMode::kDeferNeverAndLaunchBlocking}) {
+    SCOPED_TRACE(mode == EagerMode::kDeferNever
+                     ? "kDeferNever"
+                     : "kDeferNeverAndLaunchBlocking");
+    ClearAllStreams();
+    auto cleanup_streams = absl::MakeCleanup([]() { ClearAllStreams(); });
+    const EagerMode prev_mode = GetEagerMode();
+    SetEagerMode(mode);
+    auto cleanup_mode =
+        absl::MakeCleanup([prev_mode]() { SetEagerMode(prev_mode); });
+    ScopedPythonContextCapturer capturer(OpName::kCopy_);
+
+    // Queue a metadata-only canary op that fails if DispatchCopyOut flushes.
+    internal::DeferredOpParams canary_params{
+        .op_name = OpName::kAsStrided,
+        .op_builder = [](mlir::MlirBuilder&, absl::Span<mlir::MlirOp>)
+            -> absl::StatusOr<DynamicMlirOpResults> {
+          return TT_ERROR(error::kInternal) << "unexpected eager flush";
+        },
+        .op_param_cache_keys = OpParamCacheKeys::Empty(),
+        .output_shapes = {Shape(Dimensions{8}, mlir::ElementType::F32)},
+    };
+    TT_ASSERT_OK_AND_ASSIGN(
+        std::vector<DeviceBufferRef> canary_refs,
+        internal::CreateDeferredDeviceBufferList(std::move(canary_params)));
+    ASSERT_THAT(canary_refs, SizeIs(1));
+    const DeviceBufferRef canary = std::move(canary_refs[0]);
+
+    TT_ASSERT_OK_AND_ASSIGN(
+        const DeviceBufferRef old_base_buf,
+        DeviceBufferList::CreatePlaceholder({4, 8}, mlir::ElementType::F32));
+    const at::Tensor base = MakeTensor(old_base_buf);
+    TT_ASSERT_OK_AND_ASSIGN(
+        const DeviceBufferRef src_buf,
+        DeviceBufferList::CreatePlaceholder({1, 8}, mlir::ElementType::F32));
+    const at::Tensor src = MakeTensor(src_buf);
+    const at::Tensor slice =
+        MakeStorageAlias(base, at::kFloat, /*sizes=*/{1, 8}, /*strides=*/{8, 1},
+                         /*storage_offset=*/8);
+
+    ASSERT_EQ(DispatchCopyOut(src, slice), absl::OkStatus());
+
+    if (mode == EagerMode::kDeferNever) {
+      absl::SleepFor(absl::Milliseconds(100));
+    }
+    EXPECT_TRUE(canary.is_deferred());
+
+    TT_ASSERT_OK_AND_ASSIGN(const DeviceBufferRef new_base_buf,
+                            GetBaseBuffer(base));
+    EXPECT_TRUE(new_base_buf.is_deferred());
+    ASSERT_NE(new_base_buf.deferred_op().get(), nullptr);
+    EXPECT_EQ(new_base_buf.deferred_op()->op_name(), OpName::kAsStridedInverse);
+    EXPECT_THAT(new_base_buf.deferred_op()->donated_indices(), ElementsAre(0));
+    EXPECT_EQ(old_base_buf.live_data_ptrs(), 0);
+    EXPECT_EQ(new_base_buf.live_data_ptrs(), 1);
+  }
+}
+
+TEST(OpDispatcher, DispatchCopyOutSelfAliasedPartialViewDonation) {
+  for (const EagerMode mode :
+       {EagerMode::kDeferNever, EagerMode::kDeferAndFuse}) {
+    SCOPED_TRACE(mode == EagerMode::kDeferNever ? "kDeferNever"
+                                                : "kDeferAndFuse");
+    ClearAllStreams();
+    auto cleanup_streams = absl::MakeCleanup([]() { ClearAllStreams(); });
+    const EagerMode prev_mode = GetEagerMode();
+    SetEagerMode(mode);
+    auto cleanup_mode =
+        absl::MakeCleanup([prev_mode]() { SetEagerMode(prev_mode); });
+    ScopedPythonContextCapturer capturer(OpName::kCopy_);
+
+    {
+      SCOPED_TRACE("Exclusively owned base donates both src view and dest");
+      TT_ASSERT_OK_AND_ASSIGN(
+          const DeviceBufferRef base_buf,
+          DeviceBufferList::CreatePlaceholder({16}, mlir::ElementType::F32));
+      const at::Tensor base = MakeTensor(base_buf);
+      const at::Tensor src_slice =
+          MakeStorageAlias(base, at::kFloat, /*sizes=*/{8}, /*strides=*/{1},
+                           /*storage_offset=*/0);
+      const at::Tensor dst_slice =
+          MakeStorageAlias(base, at::kFloat, /*sizes=*/{8}, /*strides=*/{1},
+                           /*storage_offset=*/4);
+
+      ASSERT_EQ(DispatchCopyOut(src_slice, dst_slice), absl::OkStatus());
+
+      TT_ASSERT_OK_AND_ASSIGN(const DeviceBufferRef new_base,
+                              GetBaseBuffer(base));
+      ASSERT_NE(new_base.deferred_op().get(), nullptr);
+      EXPECT_EQ(new_base.deferred_op()->op_name(), OpName::kAsStridedInverse);
+      EXPECT_THAT(new_base.deferred_op()->donated_indices(), ElementsAre(0));
+      ASSERT_THAT(new_base.deferred_op()->inputs(), SizeIs(2));
+      const DeviceBufferRef& src_view = new_base.deferred_op()->inputs()[1];
+      ASSERT_NE(src_view.deferred_op().get(), nullptr);
+      EXPECT_EQ(src_view.deferred_op()->op_name(), OpName::kAsStrided);
+      EXPECT_THAT(src_view.deferred_op()->donated_indices(), ElementsAre(0));
+    }
+
+    {
+      SCOPED_TRACE("Shared base (live_data_ptrs == 2) donates neither");
+      TT_ASSERT_OK_AND_ASSIGN(
+          const DeviceBufferRef base_buf,
+          DeviceBufferList::CreatePlaceholder({16}, mlir::ElementType::F32));
+      const at::Tensor base = MakeTensor(base_buf);
+      const at::Tensor shallow_clone = MakeTensor(base_buf);
+      const at::Tensor src_slice =
+          MakeStorageAlias(base, at::kFloat, /*sizes=*/{8}, /*strides=*/{1},
+                           /*storage_offset=*/0);
+      const at::Tensor dst_slice =
+          MakeStorageAlias(base, at::kFloat, /*sizes=*/{8}, /*strides=*/{1},
+                           /*storage_offset=*/4);
+
+      ASSERT_EQ(DispatchCopyOut(src_slice, dst_slice), absl::OkStatus());
+
+      TT_ASSERT_OK_AND_ASSIGN(const DeviceBufferRef new_base,
+                              GetBaseBuffer(base));
+      ASSERT_NE(new_base.deferred_op().get(), nullptr);
+      EXPECT_EQ(new_base.deferred_op()->op_name(), OpName::kAsStridedInverse);
+      EXPECT_THAT(new_base.deferred_op()->donated_indices(), IsEmpty());
+      ASSERT_THAT(new_base.deferred_op()->inputs(), SizeIs(2));
+      const DeviceBufferRef& src_view = new_base.deferred_op()->inputs()[1];
+      ASSERT_NE(src_view.deferred_op().get(), nullptr);
+      EXPECT_EQ(src_view.deferred_op()->op_name(), OpName::kAsStrided);
+      EXPECT_THAT(src_view.deferred_op()->donated_indices(), IsEmpty());
+      TT_ASSERT_OK_AND_ASSIGN(const DeviceBufferRef clone_buf,
+                              GetBaseBuffer(shallow_clone));
+      EXPECT_EQ(clone_buf, base_buf);
+    }
+  }
+}
+
+TEST(OpDispatcher, DispatchCopyOutDeferAndFuseResumesAndClearsOnError) {
+  ClearAllStreams();
+  ResetRepeatedOpsHeuristicState();
+  auto cleanup_streams = absl::MakeCleanup([]() {
+    ResetRepeatedOpsHeuristicState();
+    ClearAllStreams();
+  });
+  const EagerMode prev_mode = GetEagerMode();
+  SetEagerMode(EagerMode::kDeferAndFuse);
+  auto cleanup_mode =
+      absl::MakeCleanup([prev_mode]() { SetEagerMode(prev_mode); });
+  ScopedPythonContextCapturer capturer(OpName::kCopy_);
+
+  TT_ASSERT_OK_AND_ASSIGN(
+      const DeviceBufferRef base_buf,
+      DeviceBufferList::CreatePlaceholder({4, 8}, mlir::ElementType::F32));
+  const at::Tensor base = MakeTensor(base_buf);
+  TT_ASSERT_OK_AND_ASSIGN(
+      const DeviceBufferRef src_buf,
+      DeviceBufferList::CreatePlaceholder({1, 8}, mlir::ElementType::F32));
+  const at::Tensor src = MakeTensor(src_buf);
+  const at::Tensor slice =
+      MakeStorageAlias(base, at::kFloat, /*sizes=*/{1, 8}, /*strides=*/{8, 1},
+                       /*storage_offset=*/8);
+
+  // Happy path: donated copy must resume repeated-ops graph breaks on finish.
+  ASSERT_EQ(DispatchCopyOut(src, slice), absl::OkStatus());
+  EXPECT_THAT(IsRepeatedOpsDetectionUnsuspended(),
+              absl_testing::IsOkAndHolds(true));
+
+  ClearAllStreams();
+  ResetRepeatedOpsHeuristicState();
+
+  // Error path: out-of-bounds src fails in GetBuffer while pre-suspended;
+  // PostponedMaterializationScope must clear suspension on error exit.
+  TT_ASSERT_OK_AND_ASSIGN(
+      const DeviceBufferRef err_base_buf,
+      DeviceBufferList::CreatePlaceholder({4, 8}, mlir::ElementType::F32));
+  const at::Tensor err_base = MakeTensor(err_base_buf);
+  const at::Tensor err_dst = MakeStorageAlias(
+      err_base, at::kFloat, /*sizes=*/{1, 8}, /*strides=*/{8, 1},
+      /*storage_offset=*/8);
+  at::Tensor oob_src(c10::make_intrusive<c10::TensorImpl>(
+      c10::TensorImpl::VIEW, c10::Storage(err_base.storage()),
+      err_base.key_set(), c10::scalarTypeToTypeMeta(at::kFloat)));
+  oob_src.unsafeGetTensorImpl()->set_sizes_and_strides(
+      at::IntArrayRef{1, 8}, at::IntArrayRef{8, 1}, /*storage_offset=*/100);
+
+  SuspendRepeatedOpsGraphBreaks(err_base_buf.device_buffer_list());
+  EXPECT_THAT(DispatchCopyOut(oob_src, err_dst),
+              absl_testing::StatusIs(error::kPythonIndexError,
+                                     HasSubstr("cannot read")));
+  TT_ASSERT_OK_AND_ASSIGN(const DeviceBufferRef cur_base,
+                          GetBaseBuffer(err_base));
+  EXPECT_EQ(cur_base, err_base_buf);
+  EXPECT_THAT(IsRepeatedOpsDetectionUnsuspended(),
+              absl_testing::IsOkAndHolds(true));
+}
+
+TEST(OpDispatcher, DispatchCopyOutDonatesUint8FlatBucketThroughFloat32View) {
+  ClearAllStreams();
+  auto cleanup_streams = absl::MakeCleanup([]() { ClearAllStreams(); });
+  const EagerMode prev_mode = GetEagerMode();
+  SetEagerMode(EagerMode::kDeferNever);
+  auto cleanup_mode =
+      absl::MakeCleanup([prev_mode]() { SetEagerMode(prev_mode); });
+  ScopedPythonContextCapturer capturer(OpName::kCopy_);
+
+  // FlexShard/FSDPv2 pattern: UI8 flat bucket written via an F32 partial view.
+  TT_ASSERT_OK_AND_ASSIGN(
+      const DeviceBufferRef bucket_buf,
+      DeviceBufferList::CreatePlaceholder({128}, mlir::ElementType::UI8));
+  const at::Tensor bucket = MakeTensor(bucket_buf);
+  TT_ASSERT_OK_AND_ASSIGN(
+      const DeviceBufferRef param_buf,
+      DeviceBufferList::CreatePlaceholder({1, 8}, mlir::ElementType::F32));
+  const at::Tensor param = MakeTensor(param_buf);
+  const at::Tensor param_slice =
+      MakeStorageAlias(bucket, at::kFloat, /*sizes=*/{1, 8}, /*strides=*/{8, 1},
+                       /*storage_offset=*/8);
+
+  ASSERT_EQ(DispatchCopyOut(param, param_slice), absl::OkStatus());
+
+  TT_ASSERT_OK_AND_ASSIGN(const DeviceBufferRef updated_bucket,
+                          GetBaseBuffer(bucket));
+  EXPECT_TRUE(updated_bucket.is_deferred());
+  ASSERT_NE(updated_bucket.deferred_op().get(), nullptr);
+  EXPECT_EQ(updated_bucket.deferred_op()->op_name(), OpName::kAsStridedInverse);
+  EXPECT_THAT(updated_bucket.deferred_op()->donated_indices(), ElementsAre(0));
+  EXPECT_EQ(updated_bucket.element_type(), mlir::ElementType::UI8);
+  EXPECT_THAT(updated_bucket.dimensions(), ElementsAre(128));
+  EXPECT_EQ(bucket_buf.live_data_ptrs(), 0);
+  EXPECT_EQ(updated_bucket.live_data_ptrs(), 1);
 }
 
 }  // namespace

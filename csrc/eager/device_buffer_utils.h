@@ -86,20 +86,67 @@ struct DeferredOpParams {
 absl::StatusOr<std::vector<DeviceBufferRef>> CreateDeferredDeviceBufferList(
     DeferredOpParams&& params);
 
+// Whether a postponed autodonating sequence created a compute op or only
+// IsMetadataOnly() view/write-back ops.
+enum class PostponedOpKind {
+  // Sequence includes at least one non-metadata op that kDeferNever postponed.
+  kCompute,
+  // Sequence created only IsMetadataOnly() ops (e.g. same-dtype copy
+  // view/write-back), which kDeferNever keeps deferred while kDeferAndFuse
+  // still suspends repeated-ops graph breaks until assignment completes.
+  kMetadataOnly,
+};
+
 // Runs the eager materialization that the current eager mode postponed for the
 // deferred ops created with `allow_materialization = false` (see
 // DeferredOpParams):
-//  - kDeferNever: starts executing the current stream in the background.
-//  - kDeferNeverAndLaunchBlocking: executes the current stream and waits for
-//    the execution to complete.
+//  - kDeferNever: if `kind == kCompute`, starts executing the current stream in
+//    the background; does nothing for `kMetadataOnly`.
+//  - kDeferNeverAndLaunchBlocking: if `kind == kCompute`, executes the current
+//    stream and waits for the execution to complete; does nothing for
+//    `kMetadataOnly`.
 //  - kDeferAndFuse: resumes the repeated ops heuristic's graph breaks on the
 //    current stream, and inserts a graph break if the heuristic requested one
 //    while they were suspended.
-//  - Other modes: does nothing.
+//  - Other modes (or while capturing a graph): does nothing.
 //
 // Must be called once all the ops of the sequence have been created and their
-// results have been assigned to their destination tensors.
-absl::Status RunPostponedMaterialization();
+// results have been assigned to their destination tensors. Prefer
+// PostponedMaterializationScope over calling this directly so that repeated-ops
+// suspension in kDeferAndFuse is also cleared on early error returns.
+absl::Status RunPostponedMaterialization(
+    PostponedOpKind kind = PostponedOpKind::kCompute);
+
+// RAII guard for an autodonating op sequence that creates deferred ops with
+// `allow_materialization = false` (see DeferredOpParams).
+//
+// When `active` is true:
+//  - Calling Finish() runs RunPostponedMaterialization(kind) once all ops have
+//    been created and their outputs have been assigned to their destination
+//    tensors.
+//  - If the scope exits without Finish() (e.g. on an error path), the
+//    destructor clears any repeated-ops graph-break suspension in kDeferAndFuse
+//    on the current stream without launching execution.
+//
+// When `active` is false, the scope is a no-op.
+class PostponedMaterializationScope {
+ public:
+  explicit PostponedMaterializationScope(
+      bool active, PostponedOpKind kind = PostponedOpKind::kCompute)
+      : active_(active), kind_(kind) {}
+  ~PostponedMaterializationScope();
+
+  PostponedMaterializationScope(const PostponedMaterializationScope&) = delete;
+  PostponedMaterializationScope& operator=(
+      const PostponedMaterializationScope&) = delete;
+
+  absl::Status Finish();
+
+ private:
+  bool active_;
+  PostponedOpKind kind_;
+  bool finished_ = false;
+};
 
 // Computes the OpParamCacheKeys for CreateConstantDeviceBufferRefImpl.
 absl::StatusOr<OpParamCacheKeys> ComputeConstantDeviceBufferRefOpParamCacheKeys(
