@@ -95,14 +95,14 @@ csrc/common/environment.cc: {total: 2, infeasible: 2}
 csrc/common/error_utils.cc: {total: 9, infeasible: 4}
 csrc/common/error_utils.h: {total: 2, infeasible: 2}
 csrc/common/excess_precision.cc: {total: 1, infeasible: 0}
-csrc/common/layout_utils.cc: {total: 5, infeasible: 1}
+csrc/common/layout_utils.cc: {total: 5, infeasible: 0}
 csrc/common/libtpu_version.cc: {total: 1, infeasible: 0}
 csrc/common/static_shape_check.cc: {total: 1, infeasible: 0}
 csrc/common/tier2_compilation_cache.cc: {total: 3, infeasible: 3}
 csrc/common/tpu_hardware.cc: {total: 1, infeasible: 1}
 csrc/common/unbounded_dynamic_kernel_registry.cc: {total: 3, infeasible: 3}
 csrc/common/version.cc: {total: 2, infeasible: 0}
-csrc/distributed/process_group_tpu.cc: {total: 102, infeasible: 46}
+csrc/distributed/process_group_tpu.cc: {total: 106, infeasible: 46}
 csrc/distributed/slicebuilder/discovery.cc: {total: 4, infeasible: 0}
 csrc/distributed/utils.cc: {total: 3, infeasible: 0}
 csrc/distributed/window_tpu.cc: {total: 13, infeasible: 1}
