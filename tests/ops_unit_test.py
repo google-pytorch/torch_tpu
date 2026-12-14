@@ -28197,6 +28197,308 @@ module {{
     expected = self._rowwise_reference(a, b_t, sa, sb, offs)
     self._assert_rowwise_close(out, expected)
 
+  @parameterized.named_parameters(
+      dict(testcase_name="2d_3d", layout="2d_3d"),
+      dict(testcase_name="2d_3d_transposed", layout="2d_3d_transposed"),
+      dict(testcase_name="3d_2d", layout="3d_2d"),
+      dict(testcase_name="2d_2d", layout="2d_2d"),
+  )
+  def test_grouped_mm_empty_offs(self, layout: str):
+    """Tests _grouped_mm with empty offs (G = 0) in eager and compiled modes."""
+    device = torch.device("tpu")
+    offs = torch.zeros(0, dtype=torch.int32, device=device)
+    if layout == "2d_3d":
+      a = torch.ones(16, 8, dtype=torch.bfloat16, device=device)
+      b = torch.ones(0, 8, 12, dtype=torch.bfloat16, device=device)
+      expected_shape = (16, 12)
+    elif layout == "2d_3d_transposed":
+      a = torch.ones(16, 8, dtype=torch.bfloat16, device=device)
+      b = torch.ones(0, 12, 8, dtype=torch.bfloat16, device=device).transpose(
+          -2, -1
+      )
+      expected_shape = (16, 12)
+    elif layout == "3d_2d":
+      a = torch.ones(0, 12, 8, dtype=torch.bfloat16, device=device)
+      b = torch.ones(8, 16, dtype=torch.bfloat16, device=device)
+      expected_shape = (12, 16)
+    else:  # 2d_2d
+      a = torch.ones(12, 8, dtype=torch.bfloat16, device=device)
+      b = torch.ones(8, 16, dtype=torch.bfloat16, device=device)
+      expected_shape = (0, 12, 16)
+
+    eager_out = torch._grouped_mm(a, b, offs=offs).cpu()
+    self.assertEqual(eager_out.shape, expected_shape)
+    self.assertEqual(eager_out.dtype, torch.bfloat16)
+    self.assertTrue(torch.equal(eager_out, torch.zeros_like(eager_out)))
+
+    compiled_fn = torch.compile(
+        lambda x, y, o: torch._grouped_mm(x, y, offs=o),
+        backend="tpu",
+        fullgraph=True,
+    )
+    compiled_out = compiled_fn(a, b, offs).cpu()
+    self.assertEqual(compiled_out.shape, expected_shape)
+    self.assertEqual(compiled_out.dtype, torch.bfloat16)
+    self.assertTrue(torch.equal(compiled_out, torch.zeros_like(compiled_out)))
+
+  @parameterized.product(
+      layout=["2d_3d", "3d_2d", "2d_2d"],
+      scaling=["tensorwise", "rowwise"],
+  )
+  def test_scaled_grouped_mm_empty_offs(self, layout: str, scaling: str):
+    """Tests _scaled_grouped_mm and v2 with empty offs (G = 0)."""
+    device = torch.device("tpu")
+    offs = torch.zeros(0, dtype=torch.int32, device=device)
+    if layout == "2d_3d":
+      a = torch.ones(16, 8, device=device).to(torch.float8_e4m3fn)
+      b = torch.ones(0, 8, 12, device=device).to(torch.float8_e4m3fn)
+      sa = (
+          torch.tensor(1.5, device=device)
+          if scaling == "tensorwise"
+          else torch.ones(16, device=device)
+      )
+      sb = (
+          torch.tensor(0.5, device=device)
+          if scaling == "tensorwise"
+          else torch.ones(0, 12, device=device)
+      )
+      expected_shape = (16, 12)
+    elif layout == "3d_2d":
+      a = torch.ones(0, 12, 8, device=device).to(torch.float8_e4m3fn)
+      b = torch.ones(8, 16, device=device).to(torch.float8_e4m3fn)
+      sa = (
+          torch.tensor(1.5, device=device)
+          if scaling == "tensorwise"
+          else torch.ones(0, 12, device=device)
+      )
+      sb = (
+          torch.tensor(0.5, device=device)
+          if scaling == "tensorwise"
+          else torch.ones(16, device=device)
+      )
+      expected_shape = (12, 16)
+    else:  # 2d_2d
+      a = torch.ones(12, 8, device=device).to(torch.float8_e4m3fn)
+      b = torch.ones(8, 16, device=device).to(torch.float8_e4m3fn)
+      sa = (
+          torch.tensor(1.5, device=device)
+          if scaling == "tensorwise"
+          else torch.ones(0, device=device)
+      )
+      sb = (
+          torch.tensor(0.5, device=device)
+          if scaling == "tensorwise"
+          else torch.ones(0, device=device)
+      )
+      expected_shape = (0, 12, 16)
+
+    v1_out = torch._scaled_grouped_mm(
+        a, b, sa, sb, offs=offs, out_dtype=torch.bfloat16
+    ).cpu()
+    self.assertEqual(v1_out.shape, expected_shape)
+    self.assertEqual(v1_out.dtype, torch.bfloat16)
+    self.assertTrue(torch.equal(v1_out, torch.zeros_like(v1_out)))
+
+    recipe = 0 if scaling == "tensorwise" else 1
+    v2_out = torch.ops.aten._scaled_grouped_mm_v2(
+        a,
+        b,
+        [sa],
+        [recipe],
+        [],
+        [sb],
+        [recipe],
+        [],
+        offs=offs,
+        out_dtype=torch.bfloat16,
+    ).cpu()
+    self.assertEqual(v2_out.shape, expected_shape)
+    self.assertEqual(v2_out.dtype, torch.bfloat16)
+    self.assertTrue(torch.equal(v2_out, torch.zeros_like(v2_out)))
+
+    compiled_fn = torch.compile(
+        lambda x, y, s_a, s_b, o: torch._scaled_grouped_mm(
+            x, y, s_a, s_b, offs=o, out_dtype=torch.bfloat16
+        ),
+        backend="tpu",
+        fullgraph=True,
+    )
+    compiled_out = compiled_fn(a, b, sa, sb, offs).cpu()
+    self.assertEqual(compiled_out.shape, expected_shape)
+    self.assertEqual(compiled_out.dtype, torch.bfloat16)
+    self.assertTrue(torch.equal(compiled_out, torch.zeros_like(compiled_out)))
+
+  @parameterized.product(
+      layout=["2d_3d", "3d_2d"],
+      offs_dtype=[torch.int32, torch.int64],
+      offs_vals=[[4, 10], [0, 0]],
+  )
+  def test_grouped_mm_tail_tokens_masked(self, layout, offs_dtype, offs_vals):
+    """Tests _grouped_mm masks ragged tail tokens past offs[-1] to zero."""
+    device = torch.device("tpu")
+    offs_cpu = torch.tensor(offs_vals, dtype=offs_dtype)
+    if layout == "2d_3d":
+      a_cpu = torch.randn(16, 8, dtype=torch.bfloat16)
+      b_cpu = torch.randn(2, 8, 12, dtype=torch.bfloat16)
+      expected = torch.zeros(16, 12, dtype=torch.float32)
+      start = 0
+      for g, end in enumerate(offs_vals):
+        expected[start:end] = a_cpu[start:end].float() @ b_cpu[g].float()
+        start = end
+    else:  # 3d_2d
+      a_cpu = torch.randn(2, 12, 8, dtype=torch.bfloat16)
+      b_cpu = torch.randn(8, 16, dtype=torch.bfloat16)
+      expected = torch.zeros(12, 16, dtype=torch.float32)
+      start = 0
+      for g, end in enumerate(offs_vals):
+        expected[:, start:end] = a_cpu[g].float() @ b_cpu[:, start:end].float()
+        start = end
+
+    out = torch._grouped_mm(
+        a_cpu.to(device), b_cpu.to(device), offs=offs_cpu.to(device)
+    ).cpu()
+    self._assert_rowwise_close(out, expected)
+    last_off = offs_vals[-1]
+    tail = out[last_off:] if layout == "2d_3d" else out[:, last_off:]
+    self.assertTrue(torch.equal(tail, torch.zeros_like(tail)))
+
+    debugs = []
+    compiled_fn = torch.compile(
+        lambda x, y, o: torch._grouped_mm(x, y, offs=o),
+        backend="tpu",
+        fullgraph=True,
+        options={"serializable": False, "debug_callback": debugs.append},
+    )
+    compiled_out = compiled_fn(
+        a_cpu.to(device), b_cpu.to(device), offs_cpu.to(device)
+    ).cpu()
+    self.assertTrue(torch.equal(compiled_out, out))
+    shlo = "\n".join(t for d in debugs for t in d.stablehlo_forward_text)
+    self.assertIn("stablehlo.select", shlo)
+
+  @parameterized.parameters("2d_3d", "3d_2d")
+  def test_scaled_grouped_mm_tensorwise_tail_tokens_masked(self, layout: str):
+    """Tests tensorwise _scaled_grouped_mm masks tail tokens to +0.0."""
+    device = torch.device("tpu")
+    offs_vals = [4, 10]
+    offs_cpu = torch.tensor(offs_vals, dtype=torch.int32)
+    scale_a_cpu = torch.tensor(-1.5, dtype=torch.float32)
+    scale_b_cpu = torch.tensor(0.5, dtype=torch.float32)
+    if layout == "2d_3d":
+      a_cpu = torch.randn(16, 8).to(torch.float8_e4m3fn)
+      b_cpu = torch.randn(2, 8, 12).to(torch.float8_e4m3fn)
+      expected = torch.zeros(16, 12, dtype=torch.float32)
+      start = 0
+      for g, end in enumerate(offs_vals):
+        expected[start:end] = (a_cpu[start:end].float() @ b_cpu[g].float()) * (
+            scale_a_cpu * scale_b_cpu
+        )
+        start = end
+    else:  # 3d_2d
+      a_cpu = torch.randn(2, 12, 8).to(torch.float8_e4m3fn)
+      b_cpu = torch.randn(8, 16).to(torch.float8_e4m3fn)
+      expected = torch.zeros(12, 16, dtype=torch.float32)
+      start = 0
+      for g, end in enumerate(offs_vals):
+        expected[:, start:end] = (
+            a_cpu[g].float() @ b_cpu[:, start:end].float()
+        ) * (scale_a_cpu * scale_b_cpu)
+        start = end
+
+    a_tpu, b_tpu = a_cpu.to(device), b_cpu.to(device)
+    sa_tpu, sb_tpu = scale_a_cpu.to(device), scale_b_cpu.to(device)
+    offs_tpu = offs_cpu.to(device)
+    v1_out = torch._scaled_grouped_mm(
+        a_tpu, b_tpu, sa_tpu, sb_tpu, offs=offs_tpu, out_dtype=torch.bfloat16
+    ).cpu()
+    self._assert_rowwise_close(v1_out, expected)
+    tail = v1_out[10:] if layout == "2d_3d" else v1_out[:, 10:]
+    self.assertTrue(torch.equal(tail, torch.zeros_like(tail)))
+    self.assertFalse(torch.signbit(tail).any().item())
+
+    v2_out = torch.ops.aten._scaled_grouped_mm_v2(
+        a_tpu,
+        b_tpu,
+        [sa_tpu],
+        [0],
+        [],
+        [sb_tpu],
+        [0],
+        [],
+        offs=offs_tpu,
+        out_dtype=torch.bfloat16,
+    ).cpu()
+    self.assertTrue(torch.equal(v2_out, v1_out))
+
+  def test_aten_scaled_grouped_mm_compiled_rejects_invalid_inputs(self):
+    """Tests compile meta for _scaled_grouped_mm matches eager validation."""
+    with fake_tensor.FakeTensorMode():
+      a = torch.empty((16, 16), dtype=torch.float8_e4m3fn, device="tpu")
+      b = torch.empty((2, 16, 16), dtype=torch.float8_e4m3fn, device="tpu")
+      sa = torch.empty((16,), dtype=torch.float32, device="tpu")
+      sb = torch.empty((2, 16), dtype=torch.float32, device="tpu")
+      valid_offs = torch.empty((2,), dtype=torch.int32, device="tpu")
+      with self.assertRaisesRegex(  # ASSERT_RAISES_OK=Testing compile parity.
+          RuntimeError,
+          "expected offs to be 1D, got 2D",
+      ):
+        torch._scaled_grouped_mm(
+            a,
+            b,
+            sa,
+            sb,
+            offs=torch.empty((1, 2), dtype=torch.int32, device="tpu"),
+            out_dtype=torch.bfloat16,
+        )
+      with self.assertRaisesRegex(  # ASSERT_RAISES_OK=Testing compile parity.
+          RuntimeError,
+          "expected offs to be int32 or int64, got int16",
+      ):
+        torch._scaled_grouped_mm(
+            a,
+            b,
+            sa,
+            sb,
+            offs=torch.empty((2,), dtype=torch.int16, device="tpu"),
+            out_dtype=torch.bfloat16,
+        )
+      with self.assertRaisesRegex(  # ASSERT_RAISES_OK=Testing compile parity.
+          RuntimeError,
+          "expected offs to have stride 1 along dim 0, got 2",
+      ):
+        torch._scaled_grouped_mm(
+            a,
+            b,
+            sa,
+            sb,
+            offs=torch.empty((4,), dtype=torch.int32, device="tpu")[::2],
+            out_dtype=torch.bfloat16,
+        )
+      with self.assertRaisesRegex(  # ASSERT_RAISES_OK=Testing compile parity.
+          RuntimeError,
+          "expected self to have a floating-point dtype, got int32",
+      ):
+        torch._scaled_grouped_mm(
+            torch.empty((16, 16), dtype=torch.int32, device="tpu"),
+            b,
+            sa,
+            sb,
+            offs=valid_offs,
+            out_dtype=torch.bfloat16,
+        )
+      with self.assertRaisesRegex(  # ASSERT_RAISES_OK=Testing compile parity.
+          RuntimeError,
+          "expected mat2 to have a floating-point dtype, got int32",
+      ):
+        torch._scaled_grouped_mm(
+            a,
+            torch.empty((2, 16, 16), dtype=torch.int32, device="tpu"),
+            sa,
+            sb,
+            offs=valid_offs,
+            out_dtype=torch.bfloat16,
+        )
+
   def test_optimization_barrier_meta_non_contiguous_eager(self):
     x = torch.empty((16, 2, 256, 256), device="meta")
     x1 = x[:, 0, :, :]
