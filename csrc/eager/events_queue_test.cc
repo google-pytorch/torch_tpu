@@ -2464,6 +2464,60 @@ TEST_F(EventsQueueTest, CaptureSkipsGlobalCollectivesOrder) {
   EXPECT_FALSE(ready_c.blocked_after.has_value());
 }
 
+TEST_F(EventsQueueTest, QueryStreamWithDeletedInPlaceWriteBuffer) {
+  ClearAllStreams();
+  ScopedPythonContextCapturer capturer(OpName::kEmpty);
+  const c10::DeviceIndex device_index = GetCurrentDeviceStreamId().device_index;
+  const StreamId target_stream = NextStreamId(device_index);
+  const StreamId prev_stream_id =
+      ExchangeCurrentStreamId(device_index, target_stream);
+  const absl::Cleanup restore_stream = [device_index, prev_stream_id] {
+    ExchangeCurrentStreamId(device_index, prev_stream_id);
+  };
+
+  TT_ASSERT_OK_AND_ASSIGN(
+      DeviceBufferRef ref,
+      HostToDeviceTransfer::FromZeroes(mlir::ElementType::F32, Dimensions{1})
+          .Run());
+
+  // Pop a synthetic work block with `GetReadyWork` so the stream enters
+  // `materializing_` state and accepts `WriteBackMaterializationFutures`.
+  TT_ASSERT_OK_AND_ASSIGN(
+      std::vector<DeviceBufferRef> dummy_refs,
+      DeviceBufferList::CreateDeferred(
+          OpName::kAdd, DummyBuilder, {}, OpParamCacheKeys::Empty(),
+          {Shape(Dimensions{1}, mlir::ElementType::F32)}));
+  RecordDeferredOpCreated(dummy_refs[0].device_buffer_list());
+  ASSERT_TRUE(InsertGraphBreak(device_index, target_stream, {},
+                               MaterializationReason::kUnknown,
+                               GraphSplitMode::kFullGraph)
+                  .ok());
+  ASSERT_FALSE(
+      GetReadyWork(device_index, target_stream).ready_work_items.empty());
+  WriteBackMaterializationFutures(device_index, target_stream, {}, ref);
+
+  auto [pending_promise, pending_future] = xla::MakePromise<void>();
+  ref.RecordInPlaceWrite(std::move(pending_future), target_stream);
+
+  TT_ASSERT_OK_AND_ASSIGN(xla::PjRtBuffer* const pjrt_buf, ref.AwaitBuffer());
+  pjrt_buf->Delete();
+  ASSERT_TRUE(pjrt_buf->IsDeleted());
+
+  // Even after the underlying PjRtBuffer is deleted, a pending or failed
+  // in-place write must keep the stream in waiting/error state rather than
+  // reporting kSuccess.
+  EXPECT_EQ(QueryStreamImpl(device_index, target_stream),
+            QueryStreamResult::kWaitingForCompletion);
+
+  pending_promise.Set(TT_ERROR(error::kAborted) << "in-place write failed");
+  EXPECT_EQ(QueryStreamImpl(device_index, target_stream),
+            QueryStreamResult::kError);
+
+  ref.RecordInPlaceWrite(xla::Future<void>(absl::OkStatus()), target_stream);
+  EXPECT_EQ(QueryStreamImpl(device_index, target_stream),
+            QueryStreamResult::kSuccess);
+}
+
 }  // namespace
 
 }  // namespace torch_tpu

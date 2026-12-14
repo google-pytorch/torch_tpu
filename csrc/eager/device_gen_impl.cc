@@ -16,6 +16,7 @@
 
 #include "csrc/eager/device_gen_impl.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <cstring>
 #include <deque>
@@ -31,11 +32,13 @@
 #include "absl/base/no_destructor.h"
 #include "absl/base/nullability.h"
 #include "absl/base/optimization.h"
+#include "absl/base/thread_annotations.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/log/absl_check.h"
 #include "absl/log/absl_log.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
+#include "absl/synchronization/mutex.h"
 #include "c10/core/Device.h"
 #include "c10/core/DeviceGuard.h"
 #include "c10/core/DispatchKey.h"
@@ -55,6 +58,7 @@
 #include "csrc/common/device_type.h"
 #include "csrc/common/env_vars.h"
 #include "csrc/common/error_utils.h"
+#include "csrc/common/op_name_stack.h"
 #include "csrc/common/to_string.h"
 #include "csrc/eager/device_buffer.h"
 #include "csrc/eager/eager_mode.h"
@@ -191,6 +195,167 @@ c10::optional<at::Generator>& GetIsolatedExportModeGenerator() {
   return kIsolatedGenerator;
 }
 
+struct CapturedGeneratorEntry {
+  c10::intrusive_ptr<DeviceGeneratorState> state;
+  uint64_t accumulated_steps = 0;
+};
+
+void OnGraphCaptureGeneratorsCleared(
+    const std::optional<uint64_t> cleared_capture_id) {
+  if (cleared_capture_id.has_value()) {
+    DiscardActiveGraphCaptureGenerators(*cleared_capture_id);
+  }
+}
+
+class ActiveCaptureGeneratorTable {
+ public:
+  ActiveCaptureGeneratorTable() {
+    internal::RegisterGraphCaptureClearHook(&OnGraphCaptureGeneratorsCleared);
+  }
+
+  void ResetAccumulatedSteps(const uint64_t capture_id,
+                             const DeviceGeneratorState* state)
+      ABSL_LOCKS_EXCLUDED(mu_) {
+    absl::MutexLock lock(mu_);
+    if (active_capture_id_ != capture_id) {
+      return;
+    }
+    for (CapturedGeneratorEntry& entry : entries_) {
+      if (entry.state.get() == state) {
+        entry.accumulated_steps = 0;
+        break;
+      }
+    }
+  }
+
+  [[nodiscard]] uint64_t GetAccumulatedSteps(
+      const uint64_t capture_id, const DeviceGeneratorState* state) const
+      ABSL_LOCKS_EXCLUDED(mu_) {
+    absl::MutexLock lock(mu_);
+    if (active_capture_id_ != capture_id) {
+      return 0;
+    }
+    for (const CapturedGeneratorEntry& entry : entries_) {
+      if (entry.state.get() == state) {
+        return entry.accumulated_steps;
+      }
+    }
+    return 0;
+  }
+
+  void AccumulateSteps(const uint64_t capture_id,
+                       const c10::intrusive_ptr<DeviceGeneratorState>& state,
+                       const uint64_t step_delta) ABSL_LOCKS_EXCLUDED(mu_) {
+    std::vector<CapturedGeneratorEntry> dropped;
+    {
+      absl::MutexLock lock(mu_);
+      if (active_capture_id_ != capture_id) {
+        if (capture_id <= max_capture_id_) {
+          return;
+        }
+        dropped = std::move(entries_);
+        entries_.clear();
+        max_capture_id_ = capture_id;
+        active_capture_id_ = capture_id;
+      }
+      for (CapturedGeneratorEntry& entry : entries_) {
+        if (entry.state.get() == state.get()) {
+          entry.accumulated_steps += step_delta;
+          return;
+        }
+      }
+      entries_.push_back(CapturedGeneratorEntry{
+          .state = state,
+          .accumulated_steps = step_delta,
+      });
+    }
+  }
+
+  std::vector<CapturedGeneratorEntry> TakeEntries(const uint64_t capture_id)
+      ABSL_LOCKS_EXCLUDED(mu_) {
+    absl::MutexLock lock(mu_);
+    max_capture_id_ = std::max(max_capture_id_, capture_id);
+    if (active_capture_id_ != capture_id) {
+      return {};
+    }
+    active_capture_id_.reset();
+    std::vector<CapturedGeneratorEntry> entries = std::move(entries_);
+    entries_.clear();
+    return entries;
+  }
+
+  void Discard(const std::optional<uint64_t> capture_id = std::nullopt)
+      ABSL_LOCKS_EXCLUDED(mu_) {
+    std::vector<CapturedGeneratorEntry> dropped;
+    {
+      absl::MutexLock lock(mu_);
+      if (capture_id.has_value()) {
+        max_capture_id_ = std::max(max_capture_id_, *capture_id);
+        if (active_capture_id_ != *capture_id) {
+          return;
+        }
+      }
+      active_capture_id_.reset();
+      dropped = std::move(entries_);
+      entries_.clear();
+    }
+  }
+
+ private:
+  mutable absl::Mutex mu_;
+  std::optional<uint64_t> active_capture_id_ ABSL_GUARDED_BY(mu_);
+  uint64_t max_capture_id_ ABSL_GUARDED_BY(mu_) = 0;
+  std::vector<CapturedGeneratorEntry> entries_ ABSL_GUARDED_BY(mu_);
+};
+
+ActiveCaptureGeneratorTable& GetActiveCaptureGeneratorTable() {
+  static absl::NoDestructor<ActiveCaptureGeneratorTable> table;
+  return *table;
+}
+
+std::optional<uint64_t> ActiveEagerGraphCaptureId() {
+  if (GetEagerMode() == EagerMode::kInternalCompileFxGraph) {
+    return std::nullopt;
+  }
+  return GetActiveGraphCaptureId();
+}
+
+absl::StatusOr<DeviceBufferRef> DispatchRngStepOffset(
+    const at::Tensor& rng_input_state, const uint64_t step_offset) {
+  std::optional<ScopedPythonContextCapturer> capturer;
+  if (!ScopedPythonContextCapturer::MaybeGetContext().has_value()) {
+    capturer.emplace(OpName::kRngStateUpdate);
+  }
+  std::optional<internal::ScopedOpName> op_name_scope;
+  const std::optional<OpName> current_op_name =
+      internal::OpNameStack::MaybeTop();
+  if (!current_op_name.has_value()) {
+    op_name_scope.emplace(OpName::kRngStateUpdate);
+  }
+  const std::optional<OpName> override_op_name =
+      (!current_op_name.has_value() ||
+       *current_op_name == OpName::kRngStateUpdate)
+          ? std::nullopt
+          : std::make_optional(OpName::kRngStateUpdate);
+  auto state_op_builder =
+      [step_offset](mlir::MlirOp state) -> absl::StatusOr<mlir::MlirOp> {
+    return {{BuildRngStepOffsetShlo(state, step_offset)}};
+  };
+  const bool is_step_offset = true;
+  TT_ASSIGN_OR_RETURN(auto state_param_keys,
+                      TT_MAKE_OP_PARAM_CACHE_KEYS(step_offset, is_step_offset));
+  const OpSplitMode split_mode =
+      GetBooleanEnvOnce<kTorchTpuInternalSplitRngStateUpdate>().value_or(false)
+          ? OpSplitMode::kSplitBoth
+          : OpSplitMode::kNone;
+  return DispatchOp<1>(std::move(state_op_builder), {rng_input_state},
+                       {.op_name = override_op_name,
+                        .out_dtype = mlir::ElementType::UI64,
+                        .out_dims = {2},
+                        .op_param_cache_keys = std::move(state_param_keys),
+                        .split_mode = split_mode});
+}
+
 }  // namespace
 
 // A singleton that holds one generator per device. The generators are lazily
@@ -320,6 +485,15 @@ absl::Status DeviceGeneratorState::SetDeviceStateTensor(
       /*bump_version=*/false));
   if (new_seed.has_value()) {
     seed_ = *new_seed;
+  }
+  // During graph capture, precompiled `@torch.compile` RNG executables write
+  // their updated device RNG state tensor here directly (since the host does
+  // not know the compiled step count). Reset accumulated eager steps so later
+  // RNG ops build on the new state; reading that state on another stream
+  // without synchronizing is caught by the graph capture DAG check.
+  if (const std::optional<uint64_t> capture_id = ActiveEagerGraphCaptureId();
+      ABSL_PREDICT_FALSE(capture_id.has_value())) {
+    GetActiveCaptureGeneratorTable().ResetAccumulatedSteps(*capture_id, this);
   }
   TT_RETURN_IF_ERROR(MaybeMaterializeDeviceStateTensor());
   return absl::OkStatus();
@@ -482,8 +656,9 @@ absl::Status DeviceGeneratorImplBase::ValidateDeviceStateTensor(
 absl::Status DeviceGeneratorImplBase::AdvanceDeviceStateTensor(
     int64_t num_elements, int64_t bit_width) {
   ABSL_CHECK_GE(num_elements, 0)  // CRASH_OK
-      << "num_elements must be non-negative.";
-  ABSL_CHECK_GE(bit_width, 0) << "bit_width must be non-negative.";  // CRASH_OK
+      << "Expected num_elements >= 0. This is a TorchTPU bug.";
+  ABSL_CHECK_GE(bit_width, 0)  // CRASH_OK
+      << "Expected bit_width >= 0. This is a TorchTPU bug.";
 
   auto rng_input_state = DeviceStateTensor();
   if (num_elements == 0 || bit_width == 0) {
@@ -566,7 +741,71 @@ EagerModeDeviceGeneratorImpl::EagerModeDeviceGeneratorImpl(
     : DeviceGeneratorImplBase(device_index), state_(std::move(state)) {}
 
 at::Tensor EagerModeDeviceGeneratorImpl::DeviceStateTensor() const {
-  return state_->DeviceStateTensor();
+  const at::Tensor base_tensor = state_->DeviceStateTensor();
+  const std::optional<uint64_t> capture_id = ActiveEagerGraphCaptureId();
+  if (ABSL_PREDICT_TRUE(!capture_id.has_value())) {
+    return base_tensor;
+  }
+  const uint64_t accumulated_steps =
+      GetActiveCaptureGeneratorTable().GetAccumulatedSteps(*capture_id,
+                                                           state_.get());
+  if (accumulated_steps == 0) {
+    return base_tensor;
+  }
+  const c10::DeviceGuard guard(this->device());
+  TT_ASSIGN_OR_THROW(DeviceBufferRef shifted_buf,
+                     DispatchRngStepOffset(base_tensor, accumulated_steps));
+  return MakeTensor(std::move(shifted_buf), this->device().index());
+}
+
+absl::Status EagerModeDeviceGeneratorImpl::AdvanceDeviceStateTensor(
+    const int64_t num_elements, const int64_t bit_width) {
+  const std::optional<uint64_t> capture_id = ActiveEagerGraphCaptureId();
+  if (ABSL_PREDICT_TRUE(!capture_id.has_value())) {
+    return DeviceGeneratorImplBase::AdvanceDeviceStateTensor(num_elements,
+                                                             bit_width);
+  }
+  if (num_elements == 0 || bit_width == 0) {
+    return absl::OkStatus();
+  }
+  const at::Tensor base_tensor = state_->DeviceStateTensor();
+  // Ensure the preexisting state storage has its capture placeholder installed
+  // even when a shifted state tensor was passed to DispatchOp.
+  TT_RETURN_IF_ERROR(GetBuffer(base_tensor).status());
+  TT_ASSIGN_OR_RETURN(const uint64_t step_delta,
+                      ComputePhiloxStepCount(num_elements, bit_width));
+  GetActiveCaptureGeneratorTable().AccumulateSteps(*capture_id, state_,
+                                                   step_delta);
+  return absl::OkStatus();
+}
+
+absl::Status FinalizeActiveGraphCaptureGenerators() {
+  const std::optional<uint64_t> capture_id = GetActiveGraphCaptureId();
+  if (!capture_id.has_value()) {
+    GetActiveCaptureGeneratorTable().Discard();
+    return absl::OkStatus();
+  }
+  std::vector<CapturedGeneratorEntry> entries =
+      GetActiveCaptureGeneratorTable().TakeEntries(*capture_id);
+  for (CapturedGeneratorEntry& entry : entries) {
+    if (entry.accumulated_steps == 0) {
+      continue;
+    }
+    const at::Tensor base_tensor = entry.state->DeviceStateTensor();
+    const c10::DeviceGuard guard(base_tensor.device());
+    TT_ASSIGN_OR_RETURN(
+        DeviceBufferRef final_buf,
+        DispatchRngStepOffset(base_tensor, entry.accumulated_steps));
+    at::Tensor final_tensor =
+        MakeTensor(std::move(final_buf), base_tensor.device().index());
+    TT_RETURN_IF_ERROR(
+        entry.state->SetDeviceStateTensor(std::move(final_tensor)));
+  }
+  return absl::OkStatus();
+}
+
+void DiscardActiveGraphCaptureGenerators(const uint64_t capture_id) {
+  GetActiveCaptureGeneratorTable().Discard(capture_id);
 }
 
 absl::Status EagerModeDeviceGeneratorImpl::SetDeviceStateTensor(

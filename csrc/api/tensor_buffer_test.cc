@@ -269,11 +269,10 @@ TEST_F(TensorBufferTest, ToTensorRejectsActiveGraphCaptureOnAnotherStream) {
     EndActiveGraphCapture();
   };
 
-  EXPECT_THAT(handle.ToTensor(),
-              absl_testing::StatusIs(
-                  error::kPythonNotImplementedError,
-                  testing::HasSubstr(
-                      "multi-stream graph capture is not yet implemented")));
+  EXPECT_THAT(
+      handle.ToTensor(),
+      absl_testing::StatusIs(error::kFailedPrecondition,
+                             testing::HasSubstr("or a stream forked from it")));
 }
 
 }  // namespace
