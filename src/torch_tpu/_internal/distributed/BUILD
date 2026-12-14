@@ -112,6 +112,7 @@ torch_tpu_py_library(
     deps = [
         ":handshake_messages",
         ":process_group_utils",
+        "//src/torch_tpu/_internal:errors",
     ],
 )
 
