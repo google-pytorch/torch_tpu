@@ -1,0 +1,44 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# TorchTPU semantic domain experts.
+#
+# Placeholder example illustrating the schema; a follow-up change replaces
+# these dummy entries with the populated TorchTPU domain taxonomy and experts.
+#
+# Domain IDs, descriptions, related_domains, and growing_experts are
+# curated by humans. The experts lists (GitHub handles, most expert
+# first) are regenerated periodically from commit history.
+
+domains:
+  - id: example/ops
+    description: >-
+      Placeholder domain illustrating an operator lowering area in the
+      semantic domain map.
+    related_domains:
+      - example/runtime
+    experts:
+      - example-expert-1
+      - example-expert-2
+    growing_experts:
+      - example-learner-1
+
+  - id: example/runtime
+    description: >-
+      Placeholder domain illustrating a runtime execution area in the
+      semantic domain map.
+    related_domains:
+      - example/ops
+    experts:
+      - example-expert-2
