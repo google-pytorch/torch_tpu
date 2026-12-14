@@ -1062,9 +1062,6 @@ TEST_EXCLUSIONS: Final[_TestExclusions] = {
         ],
     },
     "test_utils": {
-        "TestCheckpointDeviceType": [
-            "test_checkpoint_rng_accelerator",
-        ],
         "TestDeviceLazyInit": [
             "test_fork_poison_on_lazy_init",
         ],
