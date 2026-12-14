@@ -113,20 +113,21 @@ class ViewDecompositionTest(seed_test_utils.RepeatableTest):
         shape_env = None
         val = captured_node.meta.get("val")
         if val is not None:
-          for dim in list(val.shape) + list(val.stride()):
+          for dim in (*val.shape, *val.stride(), val.storage_offset()):
             if isinstance(dim, torch.SymInt) and hasattr(dim.node, "shape_env"):
               shape_env = dim.node.shape_env
               break
 
-        if shape_env is not None:
-          self.guards_before = list(shape_env.guards)
+        self.assertIsNotNone(
+            shape_env, "Expected a ShapeEnv on dynamic view node"
+        )
+        self.guards_before = list(shape_env.guards)
 
         captured_decomp = view_decomposition.decompose_into_view_sequence(
             captured_node
         )
 
-        if shape_env is not None:
-          self.guards_after = list(shape_env.guards)
+        self.guards_after = list(shape_env.guards)
       return graph_module
 
     @torch.compile(backend=aot_autograd(fw_compiler=fw_compiler))
@@ -637,13 +638,6 @@ class ViewDecompositionTest(seed_test_utils.RepeatableTest):
         )
     )
 
-  # TODO(b/582377587): Remove when enabling test_decompose_broadcast_views.
-  def test_decompose_unsupported_stride_zero(self):
-    """Tests that decompose_into_view_sequence raises NotImplementedError for stride == 0."""
-    t = torch.randn(1, 10).expand(4, 10)
-    with self.assertRaises(NotImplementedError):  # ASSERT_RAISES_OK=Unit test.
-      view_decomposition.decompose_into_view_sequence(t)
-
   # TODO(b/582377587): Remove when enabling
   # test_decompose_strided_slices_static_replay.
   def test_decompose_unsupported_non_unit_step_slice(self):
@@ -745,7 +739,6 @@ class ViewDecompositionTest(seed_test_utils.RepeatableTest):
         expected_view_ops=expected_view_ops,
     )
 
-  @absltest.skip("TODO(b/582377587): Enable with general view decomposition.")
   def test_decompose_stray_unit_dim_stride_fallback(self):
     """Tests fallback to unit-free tail when size-1 stride fails bounds."""
     # After transpose(1, 2), shape is (1, 8, 4) with strides (3, 1, 8): size-1
@@ -1035,7 +1028,6 @@ class ViewDecompositionTest(seed_test_utils.RepeatableTest):
         expected_view_ops=[("slice", (0, 2, 3, 1)), ("slice", (1, 1, 5, 1))],
     )
 
-  @absltest.skip("TODO(b/582377587): Enable with general view decomposition.")
   def test_unit_dim_from_unsqueeze_after_transpose(self):
     """Tests a transposed view unsqueezed at dim 0, as in vision attention."""
     query = torch.randn(256, 16 * 80).view(256, 16, 80)
@@ -1048,7 +1040,6 @@ class ViewDecompositionTest(seed_test_utils.RepeatableTest):
         expected_view_ops=[("permute", ([3, 1, 0, 2],))],
     )
 
-  @absltest.skip("TODO(b/582377587): Enable with general view decomposition.")
   def test_decompose_dynamic_unit_dim_from_unsqueeze_after_transpose(self):
     """Tests the dynamic variant of an unsqueezed transposed view."""
     base_dyn = torch.randn(256, 16, 80)
@@ -1120,21 +1111,6 @@ class ViewDecompositionTest(seed_test_utils.RepeatableTest):
         self.assertEqual(node_view_ops[0][1][0], slice_op[0])
         self.assertEqual(self.guards_after, self.guards_before)
 
-  # TODO(b/582377587): Remove when enabling
-  # test_zero_dim_view_with_storage_offset_decomposes.
-  def test_zero_dim_view_with_storage_offset_is_not_decomposed(self):
-    """Tests that 0-d views with a storage offset are passed through as is."""
-    cases = [
-        torch.tensor([0, 1]).select(0, 1),
-        torch.arange(6.0).view(2, 3)[1, 2],
-    ]
-    for view in cases:
-      with self.subTest(view=view):
-        self.assertEqual(view.shape, ())
-        self.assertNotEqual(view.storage_offset(), 0)
-        self.assertIsNone(view_decomposition.decompose_into_view_sequence(view))
-        self.assertIs(view_decomposition.get_base_tensor(view), view)
-
   @parameterized.named_parameters(
       (
           "1d_select",
@@ -1149,7 +1125,6 @@ class ViewDecompositionTest(seed_test_utils.RepeatableTest):
           [("select", (0, 5))],
       ),
   )
-  @absltest.skip("TODO(b/582377587): Enable with general view decomposition.")
   def test_zero_dim_view_with_storage_offset_decomposes(
       self,
       make_view: Callable[[], torch.Tensor],
@@ -1165,6 +1140,66 @@ class ViewDecompositionTest(seed_test_utils.RepeatableTest):
         expected_base_shape=expected_base_shape,
         expected_view_ops=expected_ops,
     )
+
+  @parameterized.named_parameters(
+      (
+          "const_stride_neg_rem",
+          (20, 8),
+          (0,),
+          lambda x: x[-1:, 5:],
+          2,
+      ),
+      (
+          "sym_stride_neg_rem_const_quotient",
+          (3, 20, 8),
+          (1,),
+          lambda x: x[2:, -1:, :],
+          2,
+      ),
+      (
+          "sym_stride_neg_rem_sym_quotient",
+          (4, 20, 8),
+          (0, 1),
+          lambda x: x[-1:, -1:, :],
+          2,
+      ),
+  )
+  def test_delinearize_symbolic_negative_remainder_normalization(
+      self,
+      base_shape: Sequence[int],
+      dyn_dims: Sequence[int],
+      view_fn: Callable[[torch.Tensor], torch.Tensor],
+      expected_num_slices: int,
+  ):
+    """Tests negative-remainder offset normalization for const/sym strides."""
+    base_dyn = torch.randn(base_shape)
+    for dyn_dim in dyn_dims:
+      torch._dynamo.mark_dynamic(base_dyn, dyn_dim, min=4, max=100)
+    _, node_decomp = self._capture_view_node(base_dyn, view_fn)
+    self.assertIsNotNone(node_decomp)
+    self.assertEqual(self.guards_after, self.guards_before)
+    inferred_base, view_ops = node_decomp
+    self._assert_base_shapes_match(inferred_base, list(base_shape))
+    for dyn_dim in dyn_dims:
+      self.assertIsInstance(inferred_base[dyn_dim], torch.SymInt)
+    self.assertLen(
+        [op for op, _ in view_ops if op == "slice"], expected_num_slices
+    )
+
+  def test_decompose_symbolic_offset_pure_unaligned_1d_no_mod_guard(self):
+    """Tests symbolic offset falls back to pure 1-D slice+view without Mod."""
+    flat = torch.randn(100)
+    torch._dynamo.mark_dynamic(flat, 0, min=40, max=200)
+    _, node_decomp = self._capture_view_node(
+        flat, lambda x: x[x.shape[0] - 25 : x.shape[0] - 1].view(4, 6)
+    )
+    self.assertIsNotNone(node_decomp)
+    self.assertEqual(self.guards_after, self.guards_before)
+    inferred_base, view_ops = node_decomp
+    self.assertLen(inferred_base, 1)
+    self.assertIsInstance(inferred_base[0], torch.SymInt)
+    self.assertEqual([op for op, _ in view_ops], ["slice", "view"])
+    self.assertEqual(view_ops[1], ("view", ([4, 6],)))
 
   @parameterized.named_parameters(
       (
@@ -1202,7 +1237,6 @@ class ViewDecompositionTest(seed_test_utils.RepeatableTest):
           ],
       ),
   )
-  @absltest.skip("TODO(b/582377587): Enable with general view decomposition.")
   def test_decompose_broadcast_views(
       self,
       make_view: Callable[[], torch.Tensor],
@@ -1216,7 +1250,6 @@ class ViewDecompositionTest(seed_test_utils.RepeatableTest):
         expected_view_ops=expected_view_ops,
     )
 
-  @absltest.skip("TODO(b/582377587): Enable with general view decomposition.")
   def test_decompose_dynamic_broadcast_view_no_guards(self):
     """Tests dynamic broadcast view (`expand`) decomposition adds no guards."""
     base_dyn = torch.randn(10, 1, 8)
@@ -1268,7 +1301,6 @@ class ViewDecompositionTest(seed_test_utils.RepeatableTest):
           ],
       ),
   )
-  @absltest.skip("TODO(b/582377587): Enable with general view decomposition.")
   def test_decompose_unaligned_flat_buffer_views(
       self,
       view_fn: Callable[[torch.Tensor], torch.Tensor],
@@ -1287,7 +1319,6 @@ class ViewDecompositionTest(seed_test_utils.RepeatableTest):
       ("offset_4103_varying_rows", 4103, ((8, 64), (12, 64), (16, 64))),
       ("offset_5_varying_cols", 5, ((16, 4), (16, 8), (16, 12))),
   )
-  @absltest.skip("TODO(b/582377587): Enable with general view decomposition.")
   def test_decompose_dynamic_unaligned_flat_buffer_views(
       self,
       offset: int,
