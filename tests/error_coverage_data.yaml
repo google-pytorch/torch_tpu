@@ -164,7 +164,7 @@ csrc/ops/bincount/bincount_aten_kernels.cc: {total: 7, infeasible: 0}
 csrc/ops/bmm/bmm_aten_kernels.cc: {total: 8, infeasible: 0}
 csrc/ops/bucketize/bucketize_aten_kernels.cc: {total: 5, infeasible: 1}
 csrc/ops/cat/cat.cc: {total: 2, infeasible: 2}
-csrc/ops/cat/cat_aten_kernels.cc: {total: 7, infeasible: 4}
+csrc/ops/cat/cat_aten_kernels.cc: {total: 9, infeasible: 4}
 csrc/ops/channel_shuffle/channel_shuffle_aten_kernels.cc: {total: 3, infeasible: 0}
 csrc/ops/chunk_cat/chunk_cat_aten_kernels.cc: {total: 4, infeasible: 0}
 csrc/ops/clamp/clamp_aten_kernels.cc: {total: 1, infeasible: 0}
