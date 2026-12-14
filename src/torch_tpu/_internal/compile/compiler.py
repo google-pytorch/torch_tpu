@@ -165,7 +165,8 @@ def has_dynamic_symints(args: Any) -> bool:
     args: example program inputs provided for compilation.
 
   Returns:
-    True if any args or tensor dimensions have unresolved symbolic variables.
+    True if any args or tensor shapes, strides, or storage offsets have
+    unresolved symbolic variables.
   """
   flat_args, _ = _pytree.tree_flatten(args)
 
@@ -178,6 +179,10 @@ def has_dynamic_symints(args: Any) -> bool:
 
     if isinstance(arg, torch.Tensor):
       if any(_is_dynamic_symint(s) for s in arg.shape):
+        return True
+      if arg.layout == torch.strided and any(
+          _is_dynamic_symint(s) for s in (*arg.stride(), arg.storage_offset())
+      ):
         return True
 
   return False
@@ -237,6 +242,22 @@ def get_non_default_device_layout(t: Any) -> Any | None:
     return tpu_torch_compile.get_non_default_device_layout(t)
   except (RuntimeError, TypeError):
     return None
+
+
+def copy_tpu_tensor_metadata(src: Any, dst: torch.Tensor) -> None:
+  """Copies TorchTPU layout and pinned-host markers from `src` onto `dst`."""
+  if getattr(dst, "_tpu_device_layout", None) is None:
+    device_layout = getattr(src, "_tpu_device_layout", None)
+    if device_layout is not None:
+      setattr(dst, "_tpu_device_layout", device_layout)
+  # Check `_has_is_pinned_host_attr` alongside `is_pinned_host_tensor` because
+  # `is_pinned_host_tensor` returns False for CPU-device FakeTensors (e.g. from
+  # `torch.ops.ao.offload`).
+  if not getattr(dst, "_is_pinned_host", False) and (
+      is_pinned_host_tensor(src)
+      or (isinstance(src, torch.Tensor) and _has_is_pinned_host_attr(src))
+  ):
+    setattr(dst, "_is_pinned_host", True)
 
 
 # TODO: b/576283069 - Remove once minimum OSS PyTorch is >= 2.12.0 (pytorch/pytorch#182421).
