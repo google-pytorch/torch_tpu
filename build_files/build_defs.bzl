@@ -1550,6 +1550,8 @@ def torch_tpu_py_test(
     if platform:
         rule = py_platform_test
         kwargs["platform"] = platform
+        if not strict and not is_oss():
+            kwargs.setdefault("type_checking", False)
     elif strict:
         rule = py_test
         if "pytype_srcs" in kwargs:
@@ -1559,6 +1561,8 @@ def torch_tpu_py_test(
         kwargs.setdefault("type_checking", True)
     else:
         rule = py_test
+        if not is_oss():
+            kwargs.setdefault("type_checking", False)
 
     # Each target spec is (name, additional tags, OSS presubmit TPU generation, nopresubmit,
     # target placement).
