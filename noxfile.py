@@ -90,11 +90,12 @@ def _pinned_nightly_torch() -> str:
 @nox.session
 def lint(session: nox.Session) -> None:
   """Run linting checks (excluding formatting auto-fixed by Copybara)."""
-  session.install("google-re2", "ruff")
+  session.install("google-re2", "pyyaml", "ruff")
   session.run("ci/tools/ruff_lint.sh", "lint", external=True)
   session.run("ci/tools/buildifier_lint.sh", "lint", external=True)
   session.run("python3", "ci/tools/check_directory_layout.py", external=True)
   session.run("python3", "-m", "ci.tools.check_agent_skills", external=True)
+  session.run("python", "-m", "ci.tools.check_docs_only_gating")
   # Repository-specific rules from ci/custom_lint_rules.METADATA (e.g. use
   # torch_tpu_cc_library instead of cc_library); only changed lines are checked.
   session.run(
@@ -133,6 +134,14 @@ def check_agent_skills(session: nox.Session) -> None:
   session.run("python3", "-m", "ci.tools.check_agent_skills", external=True)
 
 
+# Needs PyYAML, which the system Python may lack (see test_ci_tools below).
+@nox.session
+def check_docs_only_gating(session: nox.Session) -> None:
+  """Check that PR-triggered CI jobs skip expensive work on docs-only PRs."""
+  session.install("pyyaml")
+  session.run("python", "-m", "ci.tools.check_docs_only_gating")
+
+
 @nox.session(venv_backend="none")
 def check_directory_layout(session: nox.Session) -> None:
   """Validate repository directory layout against expected manifests."""
@@ -162,6 +171,7 @@ def test_ci_tools(session: nox.Session) -> None:
       "ci/tools/oot_impacted_targets_test.py",
       "ci/tools/check_directory_layout_test.py",
       "ci/tools/check_agent_skills_test.py",
+      "ci/tools/check_docs_only_gating_test.py",
       "ci/tools/list_ci_tests_test.py",
       "ci/tools/run_bazel_diff_test.py",
       "ci/tools/gen_torch_tests_test.py",
