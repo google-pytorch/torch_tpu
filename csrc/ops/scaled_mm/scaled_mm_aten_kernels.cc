@@ -36,6 +36,7 @@
 #include "csrc/common/dimension_types.h"
 #include "csrc/common/dtype.h"
 #include "csrc/common/error_utils.h"
+#include "csrc/common/layout_utils.h"
 #include "csrc/common/macro_utils.h"
 #include "csrc/common/to_string.h"
 #include "csrc/common/utils.h"
@@ -89,11 +90,16 @@ absl::StatusOr<mlir::MlirOp> BuildStablehloDotGeneral(
 absl::StatusOr<mlir::MlirOp> ReshapeScaleIfNeeded(mlir::MlirOp scale,
                                                   const Dimensions& target) {
   auto type = GetTensorTypeOrDie(scale);
+  const Dimensions before = CopyIntVector(type.getShape());
   if (type.getNumElements() == 1) {
-    // Scalar (tensorwise) scale: broadcasts as-is, no reshape needed.
-    return scale;
+    // Normalize unit-numel (tensorwise) scales (including 3D+ shapes like
+    // [1, 1, 1]) to a 0D scalar so broadcasting with the 2D matmul result
+    // preserves rank 2.
+    if (before.empty()) {
+      return scale;
+    }
+    return ReshapeFromStaticDimensions(scale, before, Dimensions{});
   }
-  Dimensions before = CopyIntVector(type.getShape());
   if (before == target) {
     return scale;
   }
@@ -118,13 +124,15 @@ absl::StatusOr<mlir::MlirOp> BuildScaledMmShlo(
   TT_ASSIGN_OR_RETURN(mlir::MlirOp mm_result,
                       BuildStablehloDotGeneral(lhs, rhs, precision));
 
-  // Cast mm_result to F32 to avoid type mismatch with scales (which are F32).
+  // Cast mm_result and scales to F32 to avoid element type mismatches.
   TT_ASSIGN_OR_RETURN(mm_result,
                       CastIfNeeded(mm_result, mlir::ElementType::F32));
+  TT_ASSIGN_OR_RETURN(scale_a, CastIfNeeded(scale_a, mlir::ElementType::F32));
+  TT_ASSIGN_OR_RETURN(scale_b, CastIfNeeded(scale_b, mlir::ElementType::F32));
 
   // Normalize row-wise / per-channel scales to [M, 1] / [1, N] so they
-  // broadcast along the correct axis of the [M, N] result. Scalar (tensorwise)
-  // scales are left unchanged. See
+  // broadcast along the correct axis of the [M, N] result. Unit-numel
+  // (tensorwise) scales are normalized to 0D scalars. See
   // https://github.com/google-pytorch/torch_tpu/issues/1820.
   auto mm_type = GetTensorTypeOrDie(mm_result);
   const int64_t m_dim = mm_type.getShape()[0];
@@ -133,6 +141,12 @@ absl::StatusOr<mlir::MlirOp> BuildScaledMmShlo(
                       ReshapeScaleIfNeeded(scale_a, Dimensions{m_dim, 1}));
   TT_ASSIGN_OR_RETURN(scale_b,
                       ReshapeScaleIfNeeded(scale_b, Dimensions{1, n_dim}));
+  if (scale_result.has_value()) {
+    TT_ASSIGN_OR_RETURN(*scale_result,
+                        CastIfNeeded(*scale_result, mlir::ElementType::F32));
+    TT_ASSIGN_OR_RETURN(*scale_result,
+                        ReshapeScaleIfNeeded(*scale_result, Dimensions{}));
+  }
 
   // Combine scale_a and scale_b into a single scale tensor to reduce
   // multiplications.
@@ -173,11 +187,9 @@ absl::StatusOr<mlir::MlirOp> BuildScaledMmShlo(
   }
 
   if (scale_result.has_value() && !folded_scale_result) {
-    TT_ASSIGN_OR_RETURN(mlir::MlirOp scale_result_f32,
-                        CastIfNeeded(*scale_result, mlir::ElementType::F32));
     TT_ASSIGN_OR_RETURN(
         auto broadcasted_scale_result,
-        ApplyBroadcastIfNeeded<2>({scaled_result, scale_result_f32}));
+        ApplyBroadcastIfNeeded<2>({scaled_result, *scale_result}));
 
     scaled_result = mlir::stablehlo::Mul(broadcasted_scale_result[0],
                                          broadcasted_scale_result[1]);
@@ -192,11 +204,179 @@ absl::StatusOr<mlir::MlirOp> BuildScaledMmShlo(
   return scaled_result;
 }
 
+[[nodiscard]] bool IsSupportedScaledMmOperandDtype(at::ScalarType dtype) {
+  return dtype == at::kFloat8_e4m3fn || dtype == at::kFloat8_e5m2 ||
+         dtype == at::kFloat4_e2m1fn_x2;
+}
+
+absl::Status ValidateFloat32ScaleDtype(const at::Tensor& scale,
+                                       std::string_view name) {
+  TT_RET_CHECK(scale.scalar_type() == at::kFloat, error::kInvalidArgument)
+      << "expected " << name << " dtype to be " << ToString(at::kFloat)
+      << ", got " << ToString(scale.scalar_type());
+  return absl::OkStatus();
+}
+
+absl::Status ValidateScaledMmOperandDtypes(const at::Tensor& self,
+                                           const at::Tensor& mat2) {
+  TT_RET_CHECK(IsSupportedScaledMmOperandDtype(self.scalar_type()),
+               error::kInvalidArgument)
+      << "expected self to have dtype float8_e4m3fn, float8_e5m2, or "
+         "float4_e2m1fn_x2, got "
+      << ToString(self.scalar_type());
+  TT_RET_CHECK(IsSupportedScaledMmOperandDtype(mat2.scalar_type()),
+               error::kInvalidArgument)
+      << "expected mat2 to have dtype float8_e4m3fn, float8_e5m2, or "
+         "float4_e2m1fn_x2, got "
+      << ToString(mat2.scalar_type());
+  TT_RET_CHECK((self.scalar_type() == at::kFloat4_e2m1fn_x2) ==
+                   (mat2.scalar_type() == at::kFloat4_e2m1fn_x2),
+               error::kInvalidArgument)
+      << "expected self and mat2 to be both float8 or both float4_e2m1fn_x2, "
+         "got "
+      << ToString(self.scalar_type()) << " and "
+      << ToString(mat2.scalar_type());
+  return absl::OkStatus();
+}
+
+absl::Status ValidateBias(const at::Tensor& bias, int64_t m_dim,
+                          int64_t n_dim) {
+  TT_RET_CHECK(bias.dim() == 1 || bias.dim() == 2, error::kInvalidArgument)
+      << "expected bias to be 1D or 2D tensor, got " << bias.dim() << "D";
+  const bool valid_shape =
+      (bias.dim() == 1 && bias.size(0) == n_dim) ||
+      (bias.dim() == 2 && (bias.size(0) == m_dim || bias.size(0) == 1) &&
+       bias.size(1) == n_dim);
+  TT_RET_CHECK(valid_shape, error::kInvalidArgument)
+      << "expected bias to have shape [" << n_dim << "], [1, " << n_dim
+      << "], or [" << m_dim << ", " << n_dim << "], got "
+      << ToString(bias.sizes());
+  TT_RET_CHECK(bias.scalar_type() == at::kFloat ||
+                   bias.scalar_type() == at::kBFloat16 ||
+                   bias.scalar_type() == at::kHalf,
+               error::kInvalidArgument)
+      << "expected bias dtype to be " << ToString(at::kFloat) << ", "
+      << ToString(at::kBFloat16) << ", or " << ToString(at::kHalf) << ", got "
+      << ToString(bias.scalar_type());
+  return absl::OkStatus();
+}
+
 // SWIZZLE_32_4_4 requires fixed 128x4 hardware tiles (interleaving
 // 4 groups of 32 rows). Get the expected element count for the scaler.
-int64_t SwizzledScaleNumel(int64_t outer, int64_t k_logical) {
-  return at::ceil_div(outer, int64_t{128}) * 128 *
-         at::ceil_div(k_logical, int64_t{4}) * 4;
+absl::StatusOr<int64_t> SwizzledScaleNumel(int64_t outer, int64_t k_logical) {
+  TT_ASSIGN_OR_RETURN(const int64_t outer_plus_pad,
+                      SafeAdd(outer, int64_t{127}));
+  TT_ASSIGN_OR_RETURN(const int64_t padded_outer,
+                      SafeMultiply(outer_plus_pad / 128, int64_t{128}));
+  TT_ASSIGN_OR_RETURN(const int64_t k_plus_pad, SafeAdd(k_logical, int64_t{3}));
+  TT_ASSIGN_OR_RETURN(const int64_t padded_k,
+                      SafeMultiply(k_plus_pad / 4, int64_t{4}));
+  return SafeMultiply(padded_outer, padded_k);
+}
+
+absl::Status ValidateFp4OperandLayouts(const at::Tensor& self,
+                                       const at::Tensor& mat2,
+                                       int64_t k_unpacked) {
+  TT_ASSIGN_OR_RETURN(const TpuLayout lhs_layout, ResolveTpuLayout(self));
+  const Dimensions expected_lhs = {self.size(0), k_unpacked};
+  TT_RET_CHECK(lhs_layout.sizes == expected_lhs, error::kInvalidArgument)
+      << "expected float4_e2m1fn_x2 self to be packed along dim 1 with "
+         "unpacked shape "
+      << ToString(expected_lhs) << ", got " << ToString(lhs_layout.sizes);
+  TT_ASSIGN_OR_RETURN(const TpuLayout rhs_layout, ResolveTpuLayout(mat2));
+  const Dimensions expected_rhs = {k_unpacked, mat2.size(1)};
+  TT_RET_CHECK(rhs_layout.sizes == expected_rhs, error::kInvalidArgument)
+      << "expected float4_e2m1fn_x2 mat2 to be packed along dim 0 with "
+         "unpacked shape "
+      << ToString(expected_rhs) << ", got " << ToString(rhs_layout.sizes);
+  return absl::OkStatus();
+}
+
+absl::Status ValidateRowWiseScaleShape(const at::Tensor& scale,
+                                       int64_t outer_dim, Operand operand,
+                                       std::string_view label,
+                                       std::string_view name) {
+  if (outer_dim == 1) {
+    return absl::OkStatus();
+  }
+  const bool is_lhs = (operand == Operand::kLhs);
+  const int64_t expected_d0 = is_lhs ? outer_dim : 1;
+  const int64_t expected_d1 = is_lhs ? 1 : outer_dim;
+  const bool valid_rowwise =
+      scale.dim() == 1 || (scale.dim() == 2 && scale.size(0) == expected_d0 &&
+                           scale.size(1) == expected_d1);
+  TT_RET_CHECK(valid_rowwise, error::kInvalidArgument)
+      << "expected " << label << " " << name << " to have shape ["
+      << expected_d0 << ", " << expected_d1 << "], got "
+      << ToString(scale.sizes());
+  return absl::OkStatus();
+}
+
+absl::Status ValidateScaledMmV2RowWiseScale(const at::Tensor& scale,
+                                            int64_t outer_dim, Operand operand,
+                                            std::string_view name) {
+  TT_RETURN_IF_ERROR(ValidateFloat32ScaleDtype(scale, name));
+  TT_RET_CHECK(scale.numel() == outer_dim, error::kInvalidArgument)
+      << "expected " << name << " to have " << outer_dim
+      << " elements for RowWise scaling, got " << scale.numel();
+  return ValidateRowWiseScaleShape(scale, outer_dim, operand, "row-wise", name);
+}
+
+absl::Status ValidateScaledMmV2BlockWiseScale(
+    const at::Tensor& scale, at::blas::SwizzleType swizzle, int64_t outer_dim,
+    int64_t k_unpacked, Operand operand, std::string_view name) {
+  TT_RET_CHECK(scale.scalar_type() == at::kFloat ||
+                   scale.scalar_type() == at::kFloat8_e8m0fnu,
+               error::kInvalidArgument)
+      << "expected " << name << " dtype to be " << ToString(at::kFloat)
+      << " or " << ToString(at::kFloat8_e8m0fnu)
+      << " for BlockWise1x32 scaling, got " << ToString(scale.scalar_type());
+  TT_RET_CHECK(k_unpacked % 32 == 0, error::kInvalidArgument)
+      << "expected contracting dimension to be divisible by 32 for "
+         "BlockWise1x32 scaling, got "
+      << k_unpacked;
+  const int64_t k_logical = k_unpacked / 32;
+  if (swizzle == at::blas::SwizzleType::SWIZZLE_32_4_4) {
+    TT_ASSIGN_OR_RETURN(const int64_t expected_numel,
+                        SwizzledScaleNumel(outer_dim, k_logical));
+    TT_RET_CHECK(scale.numel() == expected_numel, error::kInvalidArgument)
+        << "expected scale buffer to have " << expected_numel
+        << " elements for outer=" << outer_dim << " and k_logical=" << k_logical
+        << ", got " << scale.numel() << " (" << ToString(scale.sizes()) << ")";
+    return absl::OkStatus();
+  }
+  const bool is_lhs = (operand == Operand::kLhs);
+  const int64_t expected_d0 = is_lhs ? outer_dim : k_logical;
+  const int64_t expected_d1 = is_lhs ? k_logical : outer_dim;
+  TT_RET_CHECK(scale.dim() == 2 && scale.size(0) == expected_d0 &&
+                   scale.size(1) == expected_d1,
+               error::kInvalidArgument)
+      << "expected " << name << " to have shape [" << expected_d0 << ", "
+      << expected_d1 << "] for BlockWise1x32 scaling, got "
+      << ToString(scale.sizes());
+  return absl::OkStatus();
+}
+
+absl::Status ValidateScaledMmV2Scale(const at::Tensor& scale,
+                                     at::blas::ScalingType scaling,
+                                     at::blas::SwizzleType swizzle,
+                                     int64_t outer_dim, int64_t k_unpacked,
+                                     Operand operand, std::string_view name) {
+  switch (scaling) {
+    case at::blas::ScalingType::TensorWise:
+      TT_RETURN_IF_ERROR(ValidateFloat32ScaleDtype(scale, name));
+      TT_RET_CHECK(scale.numel() == 1, error::kInvalidArgument)
+          << "expected " << name
+          << " to have 1 element for TensorWise scaling, got " << scale.numel();
+      return absl::OkStatus();
+    case at::blas::ScalingType::RowWise:
+      return ValidateScaledMmV2RowWiseScale(scale, outer_dim, operand, name);
+    case at::blas::ScalingType::BlockWise1x32:
+      return ValidateScaledMmV2BlockWiseScale(scale, swizzle, outer_dim,
+                                              k_unpacked, operand, name);
+    default:
+      return absl::OkStatus();
+  }
 }
 
 #if TT_TORCH_VERSION_GE(2, 14)  // See scaled_mm_aten_kernels.h.
@@ -229,6 +409,7 @@ absl::Status ValidateScaledMmV2Inputs(
 
   TT_RETURN_IF_ERROR(ValidateIsMatrix(self, "self"));
   TT_RETURN_IF_ERROR(ValidateIsMatrix(mat2, "mat2"));
+  TT_RETURN_IF_ERROR(ValidateScaledMmOperandDtypes(self, mat2));
   TT_RET_CHECK(self.size(1) == mat2.size(0), error::kInvalidArgument)
       << "expected column size of first matrix to match row size of second "
          "matrix, got shapes "
@@ -294,43 +475,32 @@ absl::Status ValidateScaledMmV2Inputs(
   TT_RETURN_IF_ERROR(check_swizzle(swiz_a, "scale_a"));
   TT_RETURN_IF_ERROR(check_swizzle(swiz_b, "scale_b"));
 
-  // A swizzled scale buffer is flat. Checking the element count of the scale
-  // satisfy the need for swizzle and corresponding mat.
-  const auto check_swizzled_scale = [](const at::Tensor& scale, int64_t outer,
-                                       int64_t k_logical) -> absl::Status {
-    const int64_t expected_numel = SwizzledScaleNumel(outer, k_logical);
-    TT_RET_CHECK(scale.numel() == expected_numel, error::kInvalidArgument)
-        << "expected scale buffer to have " << expected_numel
-        << " elements for outer=" << outer << " and k_logical=" << k_logical
-        << ", got " << scale.numel() << " (" << ToString(scale.sizes()) << ")";
-    return absl::OkStatus();
-  };
-  if (swiz_a == at::blas::SwizzleType::SWIZZLE_32_4_4) {
-    TT_RETURN_IF_ERROR(
-        check_swizzled_scale(scale_a.front(), self.size(0), self.size(1) / 32));
+  int64_t k_unpacked = self.size(1);
+  if (self.scalar_type() == at::kFloat4_e2m1fn_x2) {
+    TT_ASSIGN_OR_RETURN(k_unpacked, SafeMultiply(self.size(1), int64_t{2}));
+    TT_RETURN_IF_ERROR(ValidateFp4OperandLayouts(self, mat2, k_unpacked));
   }
-  if (swiz_b == at::blas::SwizzleType::SWIZZLE_32_4_4) {
-    TT_RETURN_IF_ERROR(
-        check_swizzled_scale(scale_b.front(), mat2.size(1), mat2.size(0) / 32));
+  TT_RETURN_IF_ERROR(ValidateScaledMmV2Scale(scale_a.front(), scaling_a, swiz_a,
+                                             self.size(0), k_unpacked,
+                                             Operand::kLhs, "scale_a"));
+  TT_RETURN_IF_ERROR(ValidateScaledMmV2Scale(scale_b.front(), scaling_b, swiz_b,
+                                             mat2.size(1), k_unpacked,
+                                             Operand::kRhs, "scale_b"));
+
+  if (bias.has_value() && bias->defined()) {
+    TT_RETURN_IF_ERROR(ValidateBias(*bias, self.size(0), mat2.size(1)));
   }
 
-  if (bias.has_value()) {
-    TT_RET_CHECK(bias->dim() == 1 || bias->dim() == 2, error::kInvalidArgument)
-        << "expected bias to be 1D or 2D tensor, got " << bias->dim() << "D";
-    TT_RET_CHECK(bias->scalar_type() == at::kFloat ||
-                     bias->scalar_type() == at::kBFloat16,
-                 error::kInvalidArgument)
-        << "expected bias dtype to be " << ToString(at::kFloat) << " or "
-        << ToString(at::kBFloat16) << ", got " << ToString(bias->scalar_type());
-  }
-
-  if (out_dtype.has_value()) {
-    TT_RET_CHECK(*out_dtype == at::kFloat || *out_dtype == at::kBFloat16 ||
-                     *out_dtype == at::kHalf,
+  if (out_dtype.has_value() || self.scalar_type() == at::kFloat4_e2m1fn_x2) {
+    const at::ScalarType effective_out_dtype =
+        out_dtype.value_or(self.scalar_type());
+    TT_RET_CHECK(effective_out_dtype == at::kFloat ||
+                     effective_out_dtype == at::kBFloat16 ||
+                     effective_out_dtype == at::kHalf,
                  error::kInvalidArgument)
         << "expected out dtype to be " << ToString(at::kFloat) << ", "
         << ToString(at::kBFloat16) << ", or " << ToString(at::kHalf) << ", got "
-        << ToString(*out_dtype);
+        << ToString(effective_out_dtype);
   }
 
   return absl::OkStatus();
@@ -530,12 +700,14 @@ absl::StatusOr<mlir::MlirOp> BuildScaledMmV2Shlo(
   // extents come from the operand it scales: [M, K / 32] and [K / 32, N].
   const auto lhs_shape = GetTensorTypeOrDie(lhs).getShape();
   const auto rhs_shape = GetTensorTypeOrDie(rhs).getShape();
-  if (swiz_a == at::blas::SwizzleType::SWIZZLE_32_4_4) {
+  const bool is_lhs_block = (scaling_a == at::blas::ScalingType::BlockWise1x32);
+  const bool is_rhs_block = (scaling_b == at::blas::ScalingType::BlockWise1x32);
+  if (is_lhs_block && swiz_a == at::blas::SwizzleType::SWIZZLE_32_4_4) {
     TT_ASSIGN_OR_RETURN(scale_a,
                         BuildUnswizzle(scale_a, Operand::kLhs, lhs_shape[0],
                                        lhs_shape[1] / 32));
   }
-  if (swiz_b == at::blas::SwizzleType::SWIZZLE_32_4_4) {
+  if (is_rhs_block && swiz_b == at::blas::SwizzleType::SWIZZLE_32_4_4) {
     TT_ASSIGN_OR_RETURN(scale_b,
                         BuildUnswizzle(scale_b, Operand::kRhs, rhs_shape[1],
                                        rhs_shape[0] / 32));
@@ -543,8 +715,6 @@ absl::StatusOr<mlir::MlirOp> BuildScaledMmV2Shlo(
 
   mlir::MlirOp lhs_deq = lhs;
   mlir::MlirOp rhs_deq = rhs;
-  const bool is_lhs_block = (scaling_a == at::blas::ScalingType::BlockWise1x32);
-  const bool is_rhs_block = (scaling_b == at::blas::ScalingType::BlockWise1x32);
 
   if (is_lhs_block) {
     TT_ASSIGN_OR_RETURN(
@@ -577,9 +747,11 @@ absl::StatusOr<mlir::MlirOp> BuildScaledMmV2Shlo(
 absl::Status ValidateScaledMmInputs(
     const at::Tensor& self, const at::Tensor& mat2, const at::Tensor& scale_a,
     const at::Tensor& scale_b, const std::optional<at::Tensor>& bias,
-    const std::optional<at::Tensor>& scale_result) {
+    const std::optional<at::Tensor>& scale_result,
+    std::optional<at::ScalarType> out_dtype) {
   TT_RETURN_IF_ERROR(ValidateIsMatrix(self, "self"));
   TT_RETURN_IF_ERROR(ValidateIsMatrix(mat2, "mat2"));
+  TT_RETURN_IF_ERROR(ValidateScaledMmOperandDtypes(self, mat2));
 
   const int64_t k_a = self.size(1);
   const int64_t k_b = mat2.size(0);
@@ -587,6 +759,15 @@ absl::Status ValidateScaledMmInputs(
       << "expected column size of first matrix to match row size of second "
          "matrix, got shapes "
       << ToString(self.sizes()) << " and " << ToString(mat2.sizes());
+
+  if (self.scalar_type() == at::kFloat4_e2m1fn_x2) {
+    TT_ASSIGN_OR_RETURN(const int64_t k_unpacked,
+                        SafeMultiply(k_a, int64_t{2}));
+    TT_RETURN_IF_ERROR(ValidateFp4OperandLayouts(self, mat2, k_unpacked));
+  }
+
+  TT_RETURN_IF_ERROR(ValidateFloat32ScaleDtype(scale_a, "scale_a"));
+  TT_RETURN_IF_ERROR(ValidateFloat32ScaleDtype(scale_b, "scale_b"));
 
   const int64_t m_dim = self.size(0);
   const int64_t n_dim = mat2.size(1);
@@ -600,26 +781,46 @@ absl::Status ValidateScaledMmInputs(
       << " (per-channel), got numel " << scale_b.numel();
 
   // A 2-D row-wise scale_a must be [M, 1] and a 2-D per-channel scale_b must be
-  // [1, N]. Reject other orientations (e.g. [1, M]) so a transposed scale is a
-  // clean error rather than a silent wrong-axis broadcast. 1-D scales ([M]/[N])
-  // are unambiguous and allowed.
-  if (scale_a.numel() == m_dim && m_dim != 1 && scale_a.dim() == 2) {
-    TT_RET_CHECK(scale_a.size(0) == m_dim && scale_a.size(1) == 1,
-                 error::kInvalidArgument)
-        << "expected row-wise scale_a to have shape [" << m_dim << ", 1], got "
-        << ToString(scale_a.sizes());
+  // [1, N]. Reject other orientations (e.g. [1, M]) and higher-rank non-unit
+  // scales (e.g. [M, 1, 1]) so a mismatched scale is a clean error rather than
+  // a silent wrong-axis broadcast. 1-D scales ([M]/[N]) are unambiguous and
+  // allowed.
+  if (scale_a.numel() == m_dim) {
+    TT_RETURN_IF_ERROR(ValidateRowWiseScaleShape(scale_a, m_dim, Operand::kLhs,
+                                                 "row-wise", "scale_a"));
   }
-  if (scale_b.numel() == n_dim && n_dim != 1 && scale_b.dim() == 2) {
-    TT_RET_CHECK(scale_b.size(0) == 1 && scale_b.size(1) == n_dim,
-                 error::kInvalidArgument)
-        << "expected per-channel scale_b to have shape [1, " << n_dim
-        << "], got " << ToString(scale_b.sizes());
+  if (scale_b.numel() == n_dim) {
+    TT_RETURN_IF_ERROR(ValidateRowWiseScaleShape(scale_b, n_dim, Operand::kRhs,
+                                                 "per-channel", "scale_b"));
+  }
+
+  if (bias.has_value() && bias->defined()) {
+    TT_RETURN_IF_ERROR(ValidateBias(*bias, m_dim, n_dim));
   }
 
   if (scale_result.has_value() && scale_result->defined()) {
+    TT_RETURN_IF_ERROR(
+        ValidateFloat32ScaleDtype(*scale_result, "scale_result"));
     TT_RET_CHECK(scale_result->numel() == 1, error::kPythonNotImplementedError)
         << "expected scale_result to have numel 1, got numel "
         << scale_result->numel();
+  }
+
+  if (out_dtype.has_value()) {
+    TT_RET_CHECK(*out_dtype == at::kFloat || *out_dtype == at::kBFloat16 ||
+                     *out_dtype == at::kHalf ||
+                     IsSupportedScaledMmOperandDtype(*out_dtype),
+                 error::kInvalidArgument)
+        << "expected out dtype to be float32, bfloat16, float16, "
+           "float8_e4m3fn, float8_e5m2, or float4_e2m1fn_x2, got "
+        << ToString(*out_dtype);
+  }
+
+  if (out_dtype.value_or(self.scalar_type()) == at::kFloat4_e2m1fn_x2) {
+    TT_RET_CHECK(n_dim % 2 == 0, error::kInvalidArgument)
+        << "expected mat2 column size to be divisible by 2 for "
+           "float4_e2m1fn_x2 output, got "
+        << n_dim;
   }
 
   return absl::OkStatus();
@@ -670,15 +871,13 @@ std::vector<at::Tensor> BuildScaledMmInputs(
   return inputs;
 }
 
+// Assumes ValidateScaledMmInputs has already succeeded.
 absl::Status ScaledMmOut(const at::Tensor& self, const at::Tensor& mat2,
                          const at::Tensor& scale_a, const at::Tensor& scale_b,
                          std::optional<at::Tensor> bias,
                          std::optional<at::Tensor> scale_result,
                          std::optional<at::ScalarType> out_dtype,
                          OpParamCacheKeys param_keys, at::Tensor& out) {
-  TT_RETURN_IF_ERROR(
-      ValidateScaledMmInputs(self, mat2, scale_a, scale_b, bias, scale_result));
-
   Dimensions output_dims = {self.size(0), mat2.size(1)};
   at::ScalarType target_scalar_type =
       out_dtype.has_value() ? *out_dtype : self.scalar_type();
@@ -713,54 +912,7 @@ absl::Status ScaledMmOut(const at::Tensor& self, const at::Tensor& mat2,
        .op_param_cache_keys = std::move(param_keys)});
 }
 
-}  // namespace
-
-at::Tensor AtenScaledMm(const at::Tensor& self, const at::Tensor& mat2,
-                        const at::Tensor& scale_a, const at::Tensor& scale_b,
-                        const std::optional<at::Tensor>& bias,
-                        const std::optional<at::Tensor>& scale_result,
-                        std::optional<at::ScalarType> out_dtype,
-                        bool use_fast_accum) {
-  TT_KERNEL(OpName::kScaledMm, param_keys,
-            (self, mat2, scale_a, scale_b, bias, scale_result, out_dtype,
-             IgnoreInCacheKey(use_fast_accum, "Doesn't affect SHLO")),
-            {
-              at::ScalarType target_scalar_type =
-                  out_dtype.has_value() ? *out_dtype : self.scalar_type();
-              const int64_t n = mat2.size(1);
-              TT_ASSIGN_OR_THROW(
-                  at::Tensor out,
-                  MakeEmptyTensor({self.size(0), n}, target_scalar_type,
-                                  self.device()));
-              // use_fast_accum is accepted and ignored: the MXU always
-              // accumulates in F32.
-              TT_THROW_IF_ERROR(ScaledMmOut(self, mat2, scale_a, scale_b, bias,
-                                            scale_result, out_dtype,
-                                            std::move(param_keys), out));
-              return out;
-            });
-}
-
-at::Tensor& AtenScaledMmOut(const at::Tensor& self, const at::Tensor& mat2,
-                            const at::Tensor& scale_a,
-                            const at::Tensor& scale_b,
-                            const std::optional<at::Tensor>& bias,
-                            const std::optional<at::Tensor>& scale_result,
-                            std::optional<at::ScalarType> out_dtype,
-                            bool use_fast_accum, at::Tensor& out) {
-  TT_KERNEL(OpName::kScaledMmOut, param_keys,
-            (self, mat2, scale_a, scale_b, bias, scale_result, out_dtype,
-             IgnoreInCacheKey(use_fast_accum, "Doesn't affect SHLO"), out),
-            {
-              // use_fast_accum is accepted and ignored: the MXU always
-              // accumulates in F32.
-              TT_THROW_IF_ERROR(ScaledMmOut(self, mat2, scale_a, scale_b, bias,
-                                            scale_result, out_dtype,
-                                            std::move(param_keys), out));
-              return out;
-            });
-}
-
+// Assumes ValidateScaledMmV2Inputs has already succeeded.
 #if TT_TORCH_VERSION_GE(2, 14)  // See scaled_mm_aten_kernels.h.
 absl::Status ScaledMmV2Out(const at::Tensor& self, const at::Tensor& mat2,
                            const at::ITensorListRef& scale_a,
@@ -781,10 +933,6 @@ absl::Status ScaledMmV2Out(const at::Tensor& self, const at::Tensor& mat2,
                            at::IntArrayRef contraction_dim, bool use_fast_accum,
                            OpParamCacheKeys param_keys, at::Tensor& out) {
 #endif
-  TT_RETURN_IF_ERROR(ValidateScaledMmV2Inputs(
-      self, mat2, scale_a, recipe_a, swizzle_a, scale_b, recipe_b, swizzle_b,
-      bias, out_dtype, contraction_dim, use_fast_accum));
-
   const auto scaling_a = static_cast<at::blas::ScalingType>(recipe_a[0]);
   const auto scaling_b = static_cast<at::blas::ScalingType>(recipe_b[0]);
   const auto swiz_a = static_cast<at::blas::SwizzleType>(swizzle_a[0]);
@@ -852,6 +1000,60 @@ absl::Status ScaledMmV2Out(const at::Tensor& self, const at::Tensor& mat2,
        .op_param_cache_keys = std::move(param_keys)});
 }
 
+}  // namespace
+
+at::Tensor AtenScaledMm(const at::Tensor& self, const at::Tensor& mat2,
+                        const at::Tensor& scale_a, const at::Tensor& scale_b,
+                        const std::optional<at::Tensor>& bias,
+                        const std::optional<at::Tensor>& scale_result,
+                        std::optional<at::ScalarType> out_dtype,
+                        bool use_fast_accum) {
+  TT_KERNEL(OpName::kScaledMm, param_keys,
+            (self, mat2, scale_a, scale_b, bias, scale_result, out_dtype,
+             IgnoreInCacheKey(use_fast_accum, "Doesn't affect SHLO")),
+            {
+              TT_THROW_IF_ERROR(ValidateScaledMmInputs(
+                  self, mat2, scale_a, scale_b, bias, scale_result, out_dtype));
+              const at::ScalarType target_scalar_type =
+                  out_dtype.value_or(self.scalar_type());
+              const int64_t n = target_scalar_type == at::kFloat4_e2m1fn_x2
+                                    ? mat2.size(1) / 2
+                                    : mat2.size(1);
+              TT_ASSIGN_OR_THROW(
+                  at::Tensor out,
+                  MakeEmptyTensor({self.size(0), n}, target_scalar_type,
+                                  self.device()));
+              // use_fast_accum is accepted and ignored: the MXU always
+              // accumulates in F32.
+              TT_THROW_IF_ERROR(ScaledMmOut(self, mat2, scale_a, scale_b, bias,
+                                            scale_result, out_dtype,
+                                            std::move(param_keys), out));
+              return out;
+            });
+}
+
+at::Tensor& AtenScaledMmOut(const at::Tensor& self, const at::Tensor& mat2,
+                            const at::Tensor& scale_a,
+                            const at::Tensor& scale_b,
+                            const std::optional<at::Tensor>& bias,
+                            const std::optional<at::Tensor>& scale_result,
+                            std::optional<at::ScalarType> out_dtype,
+                            bool use_fast_accum, at::Tensor& out) {
+  TT_KERNEL(OpName::kScaledMmOut, param_keys,
+            (self, mat2, scale_a, scale_b, bias, scale_result, out_dtype,
+             IgnoreInCacheKey(use_fast_accum, "Doesn't affect SHLO"), out),
+            {
+              TT_THROW_IF_ERROR(ValidateScaledMmInputs(
+                  self, mat2, scale_a, scale_b, bias, scale_result, out_dtype));
+              // use_fast_accum is accepted and ignored: the MXU always
+              // accumulates in F32.
+              TT_THROW_IF_ERROR(ScaledMmOut(self, mat2, scale_a, scale_b, bias,
+                                            scale_result, out_dtype,
+                                            std::move(param_keys), out));
+              return out;
+            });
+}
+
 #if TT_TORCH_VERSION_GE(2, 14)  // See scaled_mm_aten_kernels.h.
 at::Tensor AtenScaledMmV2(const at::Tensor& self, const at::Tensor& mat2,
                           const at::ITensorListRef& scale_a,
@@ -877,6 +1079,9 @@ at::Tensor AtenScaledMmV2(const at::Tensor& self, const at::Tensor& mat2,
       (self, mat2, scale_a, recipe_a, swizzle_a, scale_b, recipe_b, swizzle_b,
        bias, out_dtype, contraction_dim, use_fast_accum),
       {
+        TT_THROW_IF_ERROR(ValidateScaledMmV2Inputs(
+            self, mat2, scale_a, recipe_a, swizzle_a, scale_b, recipe_b,
+            swizzle_b, bias, out_dtype, contraction_dim, use_fast_accum));
         at::ScalarType target_scalar_type =
             out_dtype.has_value() ? *out_dtype : self.scalar_type();
         TT_ASSIGN_OR_THROW(at::Tensor out,
@@ -914,6 +1119,9 @@ at::Tensor& AtenScaledMmV2Out(const at::Tensor& self, const at::Tensor& mat2,
             (self, mat2, scale_a, recipe_a, swizzle_a, scale_b, recipe_b,
              swizzle_b, bias, out_dtype, contraction_dim, use_fast_accum, out),
             {
+              TT_THROW_IF_ERROR(ValidateScaledMmV2Inputs(
+                  self, mat2, scale_a, recipe_a, swizzle_a, scale_b, recipe_b,
+                  swizzle_b, bias, out_dtype, contraction_dim, use_fast_accum));
               TT_THROW_IF_ERROR(ScaledMmV2Out(
                   self, mat2, scale_a, recipe_a, swizzle_a, scale_b, recipe_b,
                   swizzle_b, bias, out_dtype, contraction_dim, use_fast_accum,
