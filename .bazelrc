@@ -33,7 +33,8 @@ common --enable_bzlmod=true --enable_workspace=false
 # - +@rules_shell: @rules_ml_toolchain (cc/sanitizers/sanitizer_wrapper.bzl,
 #   fixed on upstream main once the MODULE.bazel pin is bumped past 236a498)
 # - +@com_google_protobuf: @cel-spec (proto/cel/expr/BUILD.bazel)
-common --incompatible_autoload_externally=+@rules_cc,+@rules_java,+@rules_shell,+@com_google_protobuf
+# - +@rules_python: @ml_dtypes_py (ml_dtypes/BUILD.bazel in release/0.2.x XLA pin)
+common --incompatible_autoload_externally=+@rules_cc,+@rules_java,+@rules_shell,+@com_google_protobuf,+@rules_python
 
 # Config to enable legacy WORKSPACE. Use with --config=workspace.
 common:workspace --enable_bzlmod=false
