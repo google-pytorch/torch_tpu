@@ -27,18 +27,21 @@
 #include <vector>
 
 #include "ATen/core/TensorBody.h"
+#include "c10/core/Storage.h"
 #include "c10/util/intrusive_ptr.h"
 #include "csrc/common/api_error_utils.h"
 #include "csrc/common/macro_utils.h"
 #include "csrc/pjrt/pjrt_transfer.h"
 #include "torch/csrc/distributed/c10d/Backend.hpp"
 #include "torch/csrc/distributed/c10d/Types.hpp"
+#include "xla/future.h"
 #if TT_TORCH_VERSION_GE(2, 14)
 #include "torch/csrc/distributed/c10d/Window.hpp"
 #endif
 #include "csrc/common/device_type.h"
 #include "csrc/common/error_utils.h"
 #include "csrc/eager/device_buffer.h"
+#include "csrc/eager/host_allocator.h"
 #include "csrc/eager/structured_log_buffer.h"
 #include "csrc/eager/tensor_to_buffer.h"
 #include "torch/csrc/distributed/c10d/Work.hpp"
@@ -51,18 +54,22 @@ static std::atomic<int64_t> g_window_stripe_chunk_mb{8};
 void PySetWindowNumStripes(int num_stripes) {
   TT_CHECK_THROW(num_stripes > 0, error::kInvalidArgument)
       << "expected window_num_stripes to be > 0, got " << num_stripes;
-  g_window_num_stripes.store(num_stripes);
+  g_window_num_stripes.store(num_stripes, std::memory_order_relaxed);
 }
 
-int PyGetWindowNumStripes() { return g_window_num_stripes.load(); }
+int PyGetWindowNumStripes() {
+  return g_window_num_stripes.load(std::memory_order_relaxed);
+}
 
 void PySetWindowStripeChunkMb(int64_t chunk_mb) {
   TT_CHECK_THROW(chunk_mb > 0, error::kInvalidArgument)
       << "expected window_stripe_chunk_mb to be > 0, got " << chunk_mb;
-  g_window_stripe_chunk_mb.store(chunk_mb);
+  g_window_stripe_chunk_mb.store(chunk_mb, std::memory_order_relaxed);
 }
 
-int64_t PyGetWindowStripeChunkMb() { return g_window_stripe_chunk_mb.load(); }
+int64_t PyGetWindowStripeChunkMb() {
+  return g_window_stripe_chunk_mb.load(std::memory_order_relaxed);
+}
 
 namespace {
 
@@ -161,9 +168,17 @@ c10::intrusive_ptr<c10d::Work> WindowTpu::PutDeviceToHostDma(
 
   TT_ASSIGN_OR_THROW(xla::Future<> dma_future,
                      TpuAsyncDmaCopyDtoH(buffer_ref, dst_ptr, copy_bytes));
+  // Hold pinned host memory in TpuPinnedAllocator until DMA completes (GIL-free
+  // and safe against untyped_storage().resize_(0)). Pageable host memory cannot
+  // be held, so complete synchronously, matching CopyTpuToCpu and
+  // cudaMemcpyAsync.
+  const bool wait_sync =
+      !asyncOp ||
+      !HoldPinnedPointerUntil(registered_tensor_->storage().data_ptr().get(),
+                              dma_future);
 
   auto work = c10::make_intrusive<WorkTpu>(std::move(dma_future));
-  if (!asyncOp) {
+  if (wait_sync) {
     work->wait(kNoTimeout);
   }
   return work;
@@ -179,7 +194,16 @@ c10::intrusive_ptr<c10d::Work> WindowTpu::PutHostToDeviceDma(
       tensor, targetOffsetNelems, registered_tensor_->nbytes());
   const int64_t copy_bytes = tensor.nbytes();
 
-  const uint8_t* src_ptr = reinterpret_cast<const uint8_t*>(tensor.data_ptr());
+  // Stage unpinned async H2D sources into TpuPinnedAllocator memory (matching
+  // CopyCpuToTpu) so HoldPinnedPointerUntil can retain the buffer GIL-free
+  // until DMA finishes.
+  at::Tensor effective_src = tensor;
+  if (asyncOp && copy_bytes > 0 &&
+      !IsTpuPinnedPtr(effective_src.storage().data_ptr().get())) {
+    effective_src = effective_src.pin_memory(registered_tensor_->device());
+  }
+  const uint8_t* src_ptr =
+      reinterpret_cast<const uint8_t*>(effective_src.data_ptr());
 
   TT_ASSIGN_OR_THROW(const DeviceBufferRef buffer_ref,
                      MaterializeAndReturn(*registered_tensor_,
@@ -188,9 +212,12 @@ c10::intrusive_ptr<c10d::Work> WindowTpu::PutHostToDeviceDma(
   TT_ASSIGN_OR_THROW(
       xla::Future<> dma_future,
       TpuAsyncDmaCopyHtoD(src_ptr, buffer_ref, dst_byte_offset, copy_bytes));
+  const bool wait_sync =
+      !asyncOp || !HoldPinnedPointerUntil(
+                      effective_src.storage().data_ptr().get(), dma_future);
 
   auto work = c10::make_intrusive<WorkTpu>(std::move(dma_future));
-  if (!asyncOp) {
+  if (wait_sync) {
     work->wait(kNoTimeout);
   }
   return work;
