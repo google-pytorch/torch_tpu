@@ -34,8 +34,8 @@
       "sha256": "c3fa8d2802f4e69241b61692f1264d75b1645e60a1b9281aa0a83f923c866b04"
     },
     "ops_test_gpu_golden_compiled2.gz": {
-      "gcs_path": "ops_test/20261204_193109/ops_test_gpu_golden_compiled2.gz",
-      "sha256": "e2490069b0beed87075f8180a84671069ce1bccf6f6d8630589a5997d0a803b7"
+      "gcs_path": "ops_test/20261211_231634/ops_test_gpu_golden_compiled2.gz",
+      "sha256": "4f7e4ace449c4a7eadf5d7c9d5ba1b9bf74c30ba886f572d31fcfbc81b9893a8"
     },
     "ops_test_gpu_golden_compiled3.gz": {
       "gcs_path": "ops_test/20261210_004236/ops_test_gpu_golden_compiled3.gz",

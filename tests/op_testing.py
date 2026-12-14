@@ -6886,9 +6886,6 @@ _COMPILED_DENY_LIST: frozenset[str] = frozenset(
         # constants in the graph.
         "arange",
         ####
-        # TODO: Precision mismatch, need to update tolerance.
-        "nn.functional.gelu",
-        ####
         # TODO: Unsupported CVT X64 expansion from c64[] to c128[]
         #  Likely only shows in compiled mode due to optimization level
         #  difference
