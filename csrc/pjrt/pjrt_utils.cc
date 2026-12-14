@@ -18,6 +18,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -34,8 +35,9 @@
 #include "csrc/pjrt/pjrt_state.h"
 #include "stablehlo/integrations/cpp/builder/AttrTypeBuilderUtil.h"
 #include "xla/layout.h"
+#include "xla/pjrt/c/pjrt_c_api.h"
+#include "xla/pjrt/c/pjrt_c_api_status_utils.h"
 #include "xla/pjrt/pjrt_client.h"
-#include "xla/pjrt/pjrt_executable.h"
 #include "xla/shape.h"
 #include "xla/xla_data.pb.h"
 
@@ -106,6 +108,17 @@ absl::StatusOr<xla::Layout> GetDefaultDeviceLayout(
     const absl::Span<const int64_t> dimensions) {
   return PjrtBackend::GetInstance().GetDefaultLayout(
       ConvertTo<xla::PrimitiveType>(element_type), dimensions);
+}
+
+absl::Status PjRtErrorToStatusWithContext(PJRT_Error* absl_nullable error,
+                                          const PJRT_Api* absl_nonnull c_api,
+                                          const std::string_view context) {
+  if (error == nullptr) {
+    return absl::OkStatus();
+  }
+  std::unique_ptr<PJRT_Error, pjrt::PJRT_ErrorDeleter> cleanup(
+      error, pjrt::MakeErrorDeleter(c_api));
+  return WrapXlaError(pjrt::PjrtErrorToStatus(error, c_api), context);
 }
 
 }  // namespace torch_tpu

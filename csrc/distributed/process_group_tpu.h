@@ -64,6 +64,7 @@
 #include "csrc/ops/op_names.h"
 #include "csrc/pjrt/pjrt_state.h"
 #include "torch/csrc/distributed/c10d/Work.hpp"
+#include "xla/future.h"
 #include "xla/pjrt/pjrt_client.h"
 #include "xla/shape.h"
 
@@ -464,11 +465,12 @@ class ProcessGroupTpu : public c10d::Backend {
       c10::IntArrayRef output_split_sizes, c10::IntArrayRef input_split_sizes);
 
   // Extracts receive descriptors from store_ and sends buffers to a
-  // remote device.
+  // remote device after their snapshotted in-place write futures complete.
   absl::StatusOr<c10::intrusive_ptr<c10::ivalue::Future>> CrossHostSendBuffers(
       int dst_rank, std::shared_ptr<std::vector<DeviceBufferRef>> held_buffers,
       std::vector<xla::PjRtBuffer*> buffers,
-      absl::Span<const xla::CrossHostTransferKey> transfer_keys);
+      absl::Span<const xla::CrossHostTransferKey> transfer_keys,
+      std::vector<std::optional<xla::Future<void>>> in_place_ready_futures);
 
   // Populates store_ with receive descriptors and places buffers
   // from a cross-host send onto device.
@@ -540,6 +542,20 @@ class ProcessGroupTpu : public c10d::Backend {
 
   P2pSendQueue p2p_send_queue_;
 };
+
+namespace internal {
+
+// Awaits each buffer's snapshotted in-place write future (if any) before
+// invoking `CopyToRemoteDevice`, failing `all_sent_future` without starting the
+// transfer if an in-place write fails.
+void StartCrossHostSendCopies(
+    absl::Span<const std::vector<uint8_t>> descriptors,
+    std::shared_ptr<std::vector<DeviceBufferRef>> held_buffers,
+    absl::Span<xla::PjRtBuffer* const> buffers,
+    absl::Span<const std::optional<xla::Future<void>>> in_place_ready_futures,
+    c10::intrusive_ptr<c10::ivalue::Future> all_sent_future);
+
+}  // namespace internal
 
 }  // namespace torch_tpu
 
