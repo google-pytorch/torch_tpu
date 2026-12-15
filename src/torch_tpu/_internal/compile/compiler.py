@@ -239,6 +239,22 @@ def get_non_default_device_layout(t: Any) -> Any | None:
     return None
 
 
+def copy_tpu_tensor_metadata(src: Any, dst: torch.Tensor) -> None:
+  """Copies TorchTPU layout and pinned-host markers from `src` onto `dst`."""
+  if getattr(dst, "_tpu_device_layout", None) is None:
+    device_layout = getattr(src, "_tpu_device_layout", None)
+    if device_layout is not None:
+      setattr(dst, "_tpu_device_layout", device_layout)
+  # Check `_has_is_pinned_host_attr` alongside `is_pinned_host_tensor` because
+  # `is_pinned_host_tensor` returns False for CPU-device FakeTensors (e.g. from
+  # `torch.ops.ao.offload`).
+  if not getattr(dst, "_is_pinned_host", False) and (
+      is_pinned_host_tensor(src)
+      or (isinstance(src, torch.Tensor) and _has_is_pinned_host_attr(src))
+  ):
+    setattr(dst, "_is_pinned_host", True)
+
+
 # TODO: b/576283069 - Remove once minimum OSS PyTorch is >= 2.12.0 (pytorch/pytorch#182421).
 def _backfill_backward_graph_tags(
     gm_or_graph: torch.fx.GraphModule | torch.fx.Graph,
