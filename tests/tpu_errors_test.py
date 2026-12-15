@@ -7493,6 +7493,36 @@ module {
       else:
         torch.linspace(0, 1, steps=0, out=out)
 
+  @et.why_tpu_only(
+      "TorchTPU expands packed float4_e2m1fn_x2 dimensions by 2 on device and"
+      " rejects int64 overflow in SafeMultiply, whereas CUDA does not pack"
+      " device dimensions by 2x."
+  )
+  def test_cat_float4_zero_sized_packed_dim_overflow(self):
+    half_plus_one = (1 << 61) + 1
+    z = (
+        torch.empty((0,), dtype=torch.uint8, device=et.device())
+        .view(torch.float4_e2m1fn_x2)
+        .as_strided((0, half_plus_one), (1, 1))
+    )
+    out = torch.empty((0,), dtype=torch.float4_e2m1fn_x2, device=et.device())
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu=f"""cat(): product of {2 * half_plus_one} and 2 overflows as int64""",
+    ):
+      torch.cat([z, z], dim=1, out=out)
+
+  @et.why_tpu_only("Bounded dynamism is a TPU-specific feature.")
+  def test_cat_float4_packed_byte_fallback_dynamic_shape(self):
+    base_u8 = torch.zeros(4, 3, dtype=torch.uint8, device=et.device())
+    dynamism.mark_dynamic(base_u8, 0, 2, 6)
+    transposed_fp4 = base_u8.view(torch.float4_e2m1fn_x2).t()
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""cat(): expected all dimensions of the cat output tensor to be static, got 1 dynamic dimension within shape [3, dyn]""",
+    ):
+      torch.cat([transposed_fp4], dim=0).cpu()
+
 
 class PyBindErrorUtilsErrorsTest(et.TpuOnlyErrorTestBase):
 

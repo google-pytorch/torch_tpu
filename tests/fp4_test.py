@@ -456,6 +456,283 @@ class FP4Test(seed_test_utils.RepeatableTest):
     self.assertEqual(unit_t.shape, torch.Size([1, 4]))
     self.assertTrue(torch.equal(unit_t, unit_t))
 
+  def test_fp4_cat(self):
+    device = torch.device("tpu")
+
+    # 1D concatenation (packed dim is also dim 0).
+    a_1d = torch.tensor([0x12, 0x34, 0x56], dtype=torch.uint8).view(
+        torch.float4_e2m1fn_x2
+    )
+    b_1d = torch.tensor([0x78, 0x9A], dtype=torch.uint8).view(
+        torch.float4_e2m1fn_x2
+    )
+    res_1d = torch.cat([a_1d.to(device), b_1d.to(device)], dim=0)
+    self.assertEqual(res_1d.dtype, torch.float4_e2m1fn_x2)
+    self.assertEqual(res_1d.shape, torch.Size([5]))
+    self.assertEqual(
+        res_1d.cpu().view(torch.uint8).tolist(),
+        torch.cat(
+            [a_1d.view(torch.uint8), b_1d.view(torch.uint8)], dim=0
+        ).tolist(),
+    )
+
+    # 3D concatenation along outer, middle, and trailing (packed) dimensions.
+    a_3d = (
+        torch.arange(2 * 3 * 4, dtype=torch.uint8)
+        .reshape(2, 3, 4)
+        .view(torch.float4_e2m1fn_x2)
+    )
+    b_3d = (
+        (torch.arange(2 * 3 * 4, dtype=torch.uint8) + 64)
+        .reshape(2, 3, 4)
+        .view(torch.float4_e2m1fn_x2)
+    )
+    a_3d_tpu = a_3d.to(device)
+    b_3d_tpu = b_3d.to(device)
+    for dim in (0, 1, 2, -1):
+      with self.subTest(dim=dim):
+        res = torch.cat([a_3d_tpu, b_3d_tpu], dim=dim)
+        expected_u8 = torch.cat(
+            [a_3d.view(torch.uint8), b_3d.view(torch.uint8)], dim=dim
+        )
+        self.assertEqual(res.dtype, torch.float4_e2m1fn_x2)
+        self.assertEqual(res.shape, expected_u8.shape)
+        self.assertEqual(
+            res.cpu().view(torch.uint8).tolist(), expected_u8.tolist()
+        )
+
+  def test_fp4_cat_out(self):
+    device = torch.device("tpu")
+    a = torch.tensor([[0x11, 0x22], [0x33, 0x44]], dtype=torch.uint8).view(
+        torch.float4_e2m1fn_x2
+    )
+    b = torch.tensor([[0x55, 0x66]], dtype=torch.uint8).view(
+        torch.float4_e2m1fn_x2
+    )
+    expected_u8 = torch.cat(
+        [a.view(torch.uint8), b.view(torch.uint8)], dim=0
+    ).tolist()
+
+    # Pre-allocated matching shape.
+    out_match = torch.empty((3, 2), dtype=torch.float4_e2m1fn_x2, device=device)
+    out_match_version_before = out_match._version
+    torch.cat([a.to(device), b.to(device)], dim=0, out=out_match)
+    expected_version_delta = out_match._version - out_match_version_before
+    self.assertEqual(out_match.shape, torch.Size([3, 2]))
+    self.assertEqual(out_match.cpu().view(torch.uint8).tolist(), expected_u8)
+
+    # Pre-allocated smaller shape (triggers resize).
+    out_small = torch.empty((1, 1), dtype=torch.float4_e2m1fn_x2, device=device)
+    torch.cat([a.to(device), b.to(device)], dim=0, out=out_small)
+    self.assertEqual(out_small.shape, torch.Size([3, 2]))
+    self.assertEqual(out_small.cpu().view(torch.uint8).tolist(), expected_u8)
+
+    # Pre-allocated larger shape (shrinks view within existing storage).
+    out_large = torch.empty(
+        (10, 2), dtype=torch.float4_e2m1fn_x2, device=device
+    )
+    torch.cat([a.to(device), b.to(device)], dim=0, out=out_large)
+    self.assertEqual(out_large.shape, torch.Size([3, 2]))
+    self.assertEqual(out_large.cpu().view(torch.uint8).tolist(), expected_u8)
+
+    # Partial view output (inverse-view write-back).
+    dest = (
+        torch.full((4, 2), 0x77, dtype=torch.uint8)
+        .view(torch.float4_e2m1fn_x2)
+        .to(device)
+    )
+    torch.cat([a.to(device), b.to(device)], dim=0, out=dest[:3])
+    self.assertEqual(
+        dest.cpu().view(torch.uint8).tolist(),
+        expected_u8 + [[0x77, 0x77]],
+    )
+
+    # Transposed non-contiguous out= view whose packed dim is dim 0, not last.
+    a_asym = torch.tensor([[0x12, 0x34], [0x56, 0x78]], dtype=torch.uint8).view(
+        torch.float4_e2m1fn_x2
+    )
+    b_asym = torch.tensor([[0x9A, 0xBC]], dtype=torch.uint8).view(
+        torch.float4_e2m1fn_x2
+    )
+    expected_asym_u8 = torch.cat(
+        [a_asym.view(torch.uint8), b_asym.view(torch.uint8)], dim=0
+    ).tolist()
+    dest_t_base = (
+        torch.full((2, 3), 0x77, dtype=torch.uint8)
+        .view(torch.float4_e2m1fn_x2)
+        .to(device)
+    )
+    out_t = dest_t_base.t()
+    version_before = out_t._version
+    torch.cat([a_asym.to(device), b_asym.to(device)], dim=0, out=out_t)
+    self.assertEqual(out_t._version - version_before, expected_version_delta)
+    self.assertEqual(out_t.cpu().view(torch.uint8).tolist(), expected_asym_u8)
+    self.assertEqual(
+        dest_t_base.cpu().view(torch.uint8).tolist(),
+        torch.tensor(expected_asym_u8, dtype=torch.uint8).t().tolist(),
+    )
+
+    # Strided out= view along the packed trailing dimension.
+    dest_strided = (
+        torch.full((3, 4), 0x77, dtype=torch.uint8)
+        .view(torch.float4_e2m1fn_x2)
+        .to(device)
+    )
+    out_strided = dest_strided[:, ::2]
+    torch.cat([a_asym.to(device), b_asym.to(device)], dim=0, out=out_strided)
+    self.assertEqual(
+        out_strided.view(torch.uint8).cpu().tolist(), expected_asym_u8
+    )
+    expected_full_u8 = torch.full((3, 4), 0x77, dtype=torch.uint8)
+    expected_full_u8[:, ::2] = torch.tensor(expected_asym_u8, dtype=torch.uint8)
+    self.assertEqual(
+        dest_strided.cpu().view(torch.uint8).tolist(),
+        expected_full_u8.tolist(),
+    )
+
+    # Transposed (N, 1) -> (1, N) out= view (full and partial) where packed dim
+    # is dim 0.
+    col_base = (
+        torch.full((4, 1), 0x77, dtype=torch.uint8)
+        .view(torch.float4_e2m1fn_x2)
+        .to(device)
+    )
+    out_col_t = col_base.t()
+    row_a = torch.tensor([[0x12, 0x34]], dtype=torch.uint8).view(
+        torch.float4_e2m1fn_x2
+    )
+    row_b = torch.tensor([[0x56, 0x78]], dtype=torch.uint8).view(
+        torch.float4_e2m1fn_x2
+    )
+    torch.cat([row_a.to(device), row_b.to(device)], dim=1, out=out_col_t)
+    self.assertEqual(
+        out_col_t.view(torch.uint8).cpu().tolist(),
+        [[0x12, 0x34, 0x56, 0x78]],
+    )
+    self.assertEqual(
+        col_base.cpu().view(torch.uint8).tolist(),
+        [[0x12], [0x34], [0x56], [0x78]],
+    )
+
+    col_partial = (
+        torch.full((6, 1), 0x77, dtype=torch.uint8)
+        .view(torch.float4_e2m1fn_x2)
+        .to(device)
+    )
+    torch.cat(
+        [row_a.to(device), row_b.to(device)], dim=1, out=col_partial[:4].t()
+    )
+    self.assertEqual(
+        col_partial.cpu().view(torch.uint8).tolist(),
+        [[0x12], [0x34], [0x56], [0x78], [0x77], [0x77]],
+    )
+
+    # Zero-element strided out= view whose packed dim has stride > 1.
+    empty_dest = torch.empty(
+        (0, 4), dtype=torch.float4_e2m1fn_x2, device=device
+    )
+    empty_in = torch.empty((0, 2), dtype=torch.float4_e2m1fn_x2, device=device)
+    torch.cat([empty_in], dim=0, out=empty_dest[:, ::2])
+    self.assertEqual(empty_dest[:, ::2].shape, torch.Size([0, 2]))
+
+  def test_fp4_cat_empty(self):
+    device = torch.device("tpu")
+    empty_1d = torch.empty((0,), dtype=torch.float4_e2m1fn_x2, device=device)
+    a = torch.tensor([[0x12, 0x34, 0x56]], dtype=torch.uint8).view(
+        torch.float4_e2m1fn_x2
+    )
+    a_tpu = a.to(device)
+
+    # Skipping 1D (0,) tensors when concatenating with higher-rank tensors.
+    res_skip = torch.cat([empty_1d, a_tpu, empty_1d], dim=0)
+    self.assertEqual(res_skip.shape, torch.Size([1, 3]))
+    self.assertEqual(
+        res_skip.cpu().view(torch.uint8).tolist(),
+        a.view(torch.uint8).tolist(),
+    )
+
+    # Zero-element output preserves packed FP4 shape invariant (odd last dim).
+    z_rows = torch.empty((0, 3), dtype=torch.float4_e2m1fn_x2, device=device)
+    res_z_rows = torch.cat([z_rows, z_rows], dim=0)
+    self.assertEqual(res_z_rows.shape, torch.Size([0, 3]))
+    self.assertEqual(res_z_rows.cpu().shape, torch.Size([0, 3]))
+    res_z_rows.resize_((2, 3))
+    self.assertEqual(res_z_rows.shape, torch.Size([2, 3]))
+
+    # Zero-sized trailing dim concatenated with non-empty tensor along dim -1.
+    z_cols = torch.empty((1, 0), dtype=torch.float4_e2m1fn_x2, device=device)
+    res_z_cols = torch.cat([z_cols, a_tpu], dim=1)
+    self.assertEqual(res_z_cols.shape, torch.Size([1, 3]))
+    self.assertEqual(
+        res_z_cols.cpu().view(torch.uint8).tolist(),
+        a.view(torch.uint8).tolist(),
+    )
+
+  def test_fp4_cat_non_contiguous(self):
+    device = torch.device("tpu")
+    base_a_u8 = torch.arange(1, 13, dtype=torch.uint8).reshape(4, 3)
+    base_b_u8 = torch.arange(21, 33, dtype=torch.uint8).reshape(3, 4)
+    base_a = base_a_u8.view(torch.float4_e2m1fn_x2).to(device)
+    base_b = base_b_u8.view(torch.float4_e2m1fn_x2).to(device)
+
+    # Outer and inner contiguous slices (packed dim stays last).
+    res_slice = torch.cat([base_a[::2, 1:], base_a[1::2, 1:]], dim=0)
+    expected_slice = torch.cat([base_a_u8[::2, 1:], base_a_u8[1::2, 1:]], dim=0)
+    self.assertEqual(
+        res_slice.cpu().view(torch.uint8).tolist(), expected_slice.tolist()
+    )
+
+    # Transposed FP4 input (packed dim is dim 0, not last dim) with contiguous
+    # FP4 input along both dim=0 and dim=1.
+    for dim in (0, 1):
+      with self.subTest(case="transposed_and_contiguous", dim=dim):
+        res_t = torch.cat([base_a.t(), base_b], dim=dim)
+        expected_t = torch.cat([base_a_u8.t(), base_b_u8], dim=dim)
+        self.assertEqual(res_t.shape, expected_t.shape)
+        self.assertEqual(
+            res_t.cpu().view(torch.uint8).tolist(), expected_t.tolist()
+        )
+
+    # Strided along the packed last dimension.
+    res_strided = torch.cat([base_b[:, ::2], base_b[:, 1::2]], dim=1)
+    expected_strided = torch.cat([base_b_u8[:, ::2], base_b_u8[:, 1::2]], dim=1)
+    self.assertEqual(
+        res_strided.cpu().view(torch.uint8).tolist(), expected_strided.tolist()
+    )
+
+    # Transposed (N, 1) view (shape (1, N), strides (1, 1), packed_dim = 0).
+    col_u8 = torch.tensor([[0x12], [0x34], [0x56], [0x78]], dtype=torch.uint8)
+    row_u8 = torch.tensor([[0x9A, 0xBC, 0xDE, 0xF0]], dtype=torch.uint8)
+    col_t = col_u8.view(torch.float4_e2m1fn_x2).to(device).t()
+    row = row_u8.view(torch.float4_e2m1fn_x2).to(device)
+    res_unit = torch.cat([col_t, row], dim=0)
+    self.assertEqual(
+        res_unit.cpu().view(torch.uint8).tolist(),
+        torch.cat([col_u8.t(), row_u8], dim=0).tolist(),
+    )
+
+  def test_fp4_cat_compile(self):
+    device = torch.device("tpu")
+    a_u8 = torch.arange(1, 13, dtype=torch.uint8).reshape(3, 4)
+    b_u8 = torch.arange(21, 33, dtype=torch.uint8).reshape(3, 4)
+    a_tpu = a_u8.view(torch.float4_e2m1fn_x2).to(device)
+    b_tpu = b_u8.view(torch.float4_e2m1fn_x2).to(device)
+
+    for dim in (0, 1):
+      with self.subTest(dim=dim):
+
+        @torch.compile(backend="tpu", fullgraph=True)
+        def fn(x, y):
+          return torch.cat([x, y], dim=dim)
+
+        res = fn(a_tpu, b_tpu)
+        expected = torch.cat([a_u8, b_u8], dim=dim)
+        self.assertEqual(res.dtype, torch.float4_e2m1fn_x2)
+        self.assertEqual(res.shape, expected.shape)
+        self.assertEqual(
+            res.cpu().view(torch.uint8).tolist(), expected.tolist()
+        )
+
 
 if __name__ == "__main__":
   absltest.main()

@@ -19,14 +19,12 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
-#include <optional>
 #include <utility>
 #include <vector>
 
 #include "ATen/core/ATen_fwd.h"
 #include "ATen/core/IListRef.h"
 #include "ATen/core/TensorBody.h"
-#include "ATen/native/Resize.h"
 #include "absl/log/absl_check.h"
 #include "absl/log/absl_log.h"
 #include "absl/status/statusor.h"
@@ -38,6 +36,8 @@
 #include "csrc/common/dimension_types.h"
 #include "csrc/common/dtype.h"
 #include "csrc/common/error_utils.h"
+#include "csrc/common/layout_utils.h"
+#include "csrc/common/static_shape_check.h"
 #include "csrc/common/to_string.h"
 #include "csrc/common/utils.h"
 #include "csrc/eager/device_buffer.h"
@@ -48,8 +48,12 @@
 #include "csrc/ops/macros/kernel.h"
 #include "csrc/ops/op_builder_utils.h"
 #include "csrc/ops/op_names.h"
+#include "csrc/ops/resize/resize_aten_kernels.h"
+#include "mlir/IR/BuiltinTypes.h"
+#include "mlir/IR/Types.h"
 #include "stablehlo/integrations/cpp/builder/AttrTypeBuilderUtil.h"
 #include "stablehlo/integrations/cpp/builder/MlirBuilder.h"
+#include "stablehlo/integrations/cpp/builder/StablehloBuilder.h"
 #include "torch/headeronly/core/ScalarType.h"
 
 namespace torch_tpu {
@@ -61,6 +65,7 @@ struct CatComputationResult {
   at::ScalarType promoted_dtype;
   int64_t num_dims;
   Dimensions output_dims;
+  bool result_is_packed_bytes = false;
 };
 
 struct CatShapeInfo {
@@ -175,10 +180,32 @@ auto MakeStackOpBuilder(const int64_t wrapped_dim) {
   };
 }
 
+// Returns true if `tensor`'s resolved TPU layout unpacks its trailing
+// dimension by `packing_factor` (the canonical layout for contiguous packed
+// sub-byte tensors, where inputs can be concatenated directly without
+// bitcasting).
+bool HasTrailingPackedDim(const at::Tensor& tensor,
+                          const int64_t packing_factor) {
+  const absl::StatusOr<TpuLayout> layout = ResolveTpuLayout(tensor);
+  if (!layout.ok() ||
+      layout->sizes.size() != static_cast<size_t>(tensor.dim())) {
+    return false;
+  }
+  const int64_t last_dim = tensor.dim() - 1;
+  for (int64_t d = 0; d < last_dim; ++d) {
+    if (layout->sizes[d] != tensor.size(d)) {
+      return false;
+    }
+  }
+  const absl::StatusOr<int64_t> expected_last_dim =
+      SafeMultiply(tensor.size(last_dim), packing_factor);
+  return expected_last_dim.ok() &&
+         layout->sizes[last_dim] == *expected_last_dim;
+}
+
 absl::StatusOr<CatComputationResult> CatHelper(
     const at::ITensorListRef& tensors, const int64_t dim,
-    OpParamCacheKeys param_keys,
-    std::optional<at::ScalarType> output_dtype_override = std::nullopt) {
+    OpParamCacheKeys param_keys, const at::Tensor& out) {
   ABSL_VLOG(1) << "====== [C++ KERNEL AtenCat] ======";
   TT_ASSIGN_OR_RETURN(CatShapeInfo shape_info,
                       ValidateCatTensors(tensors, dim));
@@ -192,32 +219,79 @@ absl::StatusOr<CatComputationResult> CatHelper(
   // Iterative type promotion using a range-based for loop.
   at::ScalarType target_dtype = first_tensor.scalar_type();
   for (const at::Tensor& tensor : tensors) {
+    if (tensor.scalar_type() != target_dtype &&
+        (IsShellDtype(target_dtype) || IsShellDtype(tensor.scalar_type()))) {
+      return TT_ERROR(error::kPythonNotImplementedError)
+             << "promoting " << ToString(target_dtype) << " and "
+             << ToString(tensor.scalar_type()) << " is not supported";
+    }
     target_dtype = c10::promoteTypes(target_dtype, tensor.scalar_type());
   }
-  if (output_dtype_override.has_value()) {
-    TT_RET_CHECK(at::canCast(target_dtype, *output_dtype_override),
-                 error::kInvalidArgument)
-        << "expected the input to be castable to the desired dtype "
-        << ToString(*output_dtype_override) << ", got "
-        << ToString(target_dtype);
-    target_dtype = *output_dtype_override;
-  }
+  const at::ScalarType out_scalar_type = out.scalar_type();
+  TT_RET_CHECK(at::canCast(target_dtype, out_scalar_type),
+               error::kInvalidArgument)
+      << "expected the input to be castable to the desired dtype "
+      << ToString(out_scalar_type) << ", got " << ToString(target_dtype);
+  TT_RET_CHECK(
+      out_scalar_type == target_dtype ||
+          (!IsShellDtype(target_dtype) && !IsShellDtype(out_scalar_type)),
+      error::kPythonNotImplementedError)
+      << "casting from " << ToString(target_dtype) << " to "
+      << ToString(out_scalar_type) << " is not supported";
+  target_dtype = out_scalar_type;
   TT_ASSIGN_OR_RETURN(const auto output_dtype,
                       ConvertTo<mlir::ElementType>(target_dtype));
+
+  Dimensions device_output_dims = output_dims;
+  const int64_t packing_factor = TorchPackingFactor(output_dtype);
+  if (packing_factor > 1) {
+    TT_ASSIGN_OR_RETURN(
+        device_output_dims.back(),
+        SafeMultiply(device_output_dims.back(), packing_factor));
+  }
+
+  // If `out` already matches `output_dims`, `ResizeTensorIfShapeDiffers` leaves
+  // its strides intact. When its packed dimension is not trailing (e.g. a
+  // transposed or strided view), keep the result as packed uint8 bytes and
+  // assign via `out.view(at::kByte)`.
+  const bool use_packed_byte_output =
+      packing_factor > 1 && out.sizes() == output_dims &&
+      !HasTrailingPackedDim(out, packing_factor);
 
   if (std::any_of(output_dims.begin(), output_dims.end(),
                   [](int64_t size) { return size == 0; })) {
     // If the concatenation is exclusively 0-element tensors, then the result is
     // also a 0-element tensor, and we can skip stablehlo::ConcatenateOp().
+    const Dimensions& zero_buf_dims =
+        use_packed_byte_output ? output_dims : device_output_dims;
+    const mlir::ElementType zero_buf_dtype =
+        use_packed_byte_output ? mlir::ElementType::UI8 : output_dtype;
     TT_ASSIGN_OR_RETURN(
         DeviceBufferRef result_buf,
-        CreateZeroSizeDeviceBufferRef(output_dims, output_dtype));
+        CreateZeroSizeDeviceBufferRef(zero_buf_dims, zero_buf_dtype));
     return CatComputationResult{
         .result_buf = std::move(result_buf),
         .promoted_dtype = target_dtype,
         .num_dims = num_dims,
         .output_dims = std::move(output_dims),
+        .result_is_packed_bytes = use_packed_byte_output,
     };
+  }
+
+  // Packed sub-byte inputs whose trailing dimension is unpacked can be
+  // concatenated directly in the unpacked element type. Views that unpack a
+  // different dimension (e.g. transposes) or stride the packed dimension are
+  // concatenated as packed uint8 bytes and bitcast back unless `out` itself
+  // requires packed uint8 write-back.
+  bool use_packed_byte_cat = use_packed_byte_output;
+  if (packing_factor > 1 && !use_packed_byte_cat) {
+    for (const at::Tensor& tensor : tensors) {
+      if (tensor.dim() == 1 && tensor.size(0) == 0) continue;
+      if (!HasTrailingPackedDim(tensor, packing_factor)) {
+        use_packed_byte_cat = true;
+        break;
+      }
+    }
   }
 
   std::vector<at::Tensor> promoted_tensors;
@@ -226,28 +300,56 @@ absl::StatusOr<CatComputationResult> CatHelper(
     // Skip 1D tensors with size (0,). They don't contribute to the output.
     // They will cause mlir::stablehlo::ConcatenateOp() to crash.
     if (tensor.dim() == 1 && tensor.size(0) == 0) continue;
-    promoted_tensors.push_back(tensor.toType(target_dtype));
+    promoted_tensors.push_back(use_packed_byte_cat
+                                   ? tensor.view(at::kByte)
+                                   : tensor.toType(target_dtype));
   }
 
   ABSL_VLOG(1) << "[AtenCat] Inferred output shape: ["
                << absl::StrJoin(output_dims, ",") << "]";
 
-  auto cat_op_builder = [wrapped_dim](absl::Span<mlir::MlirOp> inputs,
-                                      mlir::MlirBuilder& builder) {
-    return BuildCatShlo(inputs, wrapped_dim);
+  const bool unpack_packed_byte_result =
+      use_packed_byte_cat && !use_packed_byte_output;
+  if (unpack_packed_byte_result) {
+    TT_RETURN_IF_ERROR(param_keys.SetParam("unpack_packed_byte_result", true));
+  }
+
+  auto cat_op_builder =
+      [wrapped_dim, unpack_packed_byte_result, output_dtype, packing_factor,
+       device_output_dims](
+          absl::Span<mlir::MlirOp> inputs,
+          mlir::MlirBuilder& builder) -> absl::StatusOr<mlir::MlirOp> {
+    TT_ASSIGN_OR_RETURN(mlir::MlirOp result, BuildCatShlo(inputs, wrapped_dim));
+    if (unpack_packed_byte_result) {
+      const mlir::RankedTensorType result_type = GetTensorTypeOrDie(result);
+      TT_RETURN_IF_ERROR(ValidateStaticShape(result_type, "cat output"));
+      Dimensions unpacked_shape = CopyIntVector(result_type.getShape());
+      unpacked_shape.push_back(packing_factor);
+      const mlir::Type element_type =
+          mlir::getElementType(result.getContext(), output_dtype);
+      result = mlir::stablehlo::BitcastConvert(
+          mlir::RankedTensorType::get(unpacked_shape, element_type), result);
+      result = mlir::stablehlo::Reshape(result, device_output_dims);
+    }
+    return result;
   };
 
+  const mlir::ElementType dispatch_out_dtype =
+      use_packed_byte_output ? mlir::ElementType::UI8 : output_dtype;
+  const Dimensions& dispatch_out_dims =
+      use_packed_byte_output ? output_dims : device_output_dims;
   TT_ASSIGN_OR_RETURN(
       auto result_buf,
       DispatchOp<kDynamicSize>(std::move(cat_op_builder), promoted_tensors,
-                               {.out_dtype = output_dtype,
-                                .out_dims = output_dims,
+                               {.out_dtype = dispatch_out_dtype,
+                                .out_dims = dispatch_out_dims,
                                 .op_param_cache_keys = std::move(param_keys)}));
   return CatComputationResult{
       .result_buf = std::move(result_buf),
       .promoted_dtype = target_dtype,
       .num_dims = num_dims,
       .output_dims = std::move(output_dims),
+      .result_is_packed_bytes = use_packed_byte_output,
   };
 }
 
@@ -256,12 +358,21 @@ absl::StatusOr<CatComputationResult> CatHelper(
 at::Tensor& AtenCatOut(const at::ITensorListRef& tensors, int64_t dim,
                        at::Tensor& out) {
   TT_KERNEL(OpName::kCatOut, param_keys, (tensors, dim, out), {
-    TT_ASSIGN_OR_THROW(
-        CatComputationResult cat_result,
-        CatHelper(tensors, dim, std::move(param_keys), out.scalar_type()));
-    at::native::resize_output(out, cat_result.result_buf.dimensions());
-    TT_THROW_IF_ERROR(
-        AssignBufferToAtTensor(std::move(cat_result.result_buf), out));
+    TT_ASSIGN_OR_THROW(CatComputationResult cat_result,
+                       CatHelper(tensors, dim, std::move(param_keys), out));
+    TT_THROW_IF_ERROR(ResizeTensorIfShapeDiffers(out, cat_result.output_dims));
+    if (cat_result.result_is_packed_bytes) {
+      const int64_t num_elements = cat_result.result_buf.num_elements();
+      TT_THROW_IF_ERROR(AssignBufferToAtTensor(
+          std::move(cat_result.result_buf), out.view(at::kByte),
+          /*enable_autodonation=*/false, /*bump_version=*/false));
+      if (num_elements > 0) {
+        out.unsafeGetTensorImpl()->bump_version();
+      }
+    } else {
+      TT_THROW_IF_ERROR(
+          AssignBufferToAtTensor(std::move(cat_result.result_buf), out));
+    }
     ABSL_VLOG(1) << "[C++ KERNEL tpu_aten_cat_out] out(final): "
                  << ToString(out, "out");
     return out;
