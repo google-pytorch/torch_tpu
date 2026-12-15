@@ -15,7 +15,7 @@
 # PyTorch Out-of-Tree (OOT) / Cross-Repo CI Relay (CRCR) Integration (L2 & L3)
 #
 # Runs on:
-#   1. Daily schedule (`10:30 UTC`, `effective_scope=all`): skips the CPU diff
+#   1. Daily schedule (`02:30 AM`, `effective_scope=all`): skips the CPU diff
 #      job and builds/runs all enabled upstream PyTorch device-generic tests
 #      (`//tests/torch:all`) against the latest PyTorch nightly CPU wheel
 #      (`--config=local_torch` + `@pytorch_test`), warming the RBE build
@@ -82,7 +82,8 @@ on:
       - main
     types: [opened, synchronize, reopened, labeled]
   schedule:
-    - cron: "30 10 * * *"  # Run once daily at 10:30 UTC.
+    - cron: "30 2 * * *"  # Run once daily at 02:30 AM.
+      timezone: "America/Los_Angeles"
 
 env:
   # Single source of truth for TPU test targets, runners, and Bazel configs.

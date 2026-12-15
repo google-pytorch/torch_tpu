@@ -16,8 +16,9 @@ name: Daily Project Management Automation
 
 on:
   schedule:
-    # Run every day at 16:00 UTC (9:00 AM PDT, 8:00 AM PST).
-    - cron: "0 16 * * *"
+    # Run every day at 9:00 AM.
+    - cron: "0 9 * * *"
+      timezone: "America/Los_Angeles"
   # Manual runs default to a dry run so a human operator can inspect what
   # the workflow would do before letting it take actual actions.
   workflow_dispatch:

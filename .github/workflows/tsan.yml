@@ -31,7 +31,8 @@ on:
       - main
     types: [opened, synchronize, reopened, labeled]
   schedule:
-    - cron: '0 8 * * *'  # Run automatically every day at 1:00 AM PDT (8:00 AM UTC)
+    - cron: '0 1 * * *'  # Run automatically every day at 1:00 AM.
+      timezone: 'America/Los_Angeles'
 
 permissions:
   contents: read
