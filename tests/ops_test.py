@@ -1749,12 +1749,23 @@ class TestOps(op_testing.OpInfoTestBase):
     self.do_test_op("add")
 
   def test_addcdiv(self):
+    exclude_inplace_dtypes = _if_tpu_vs_gpu_compiled((torch.bool,), ())
+    if (
+        op_testing.is_tpu_vs_gpu_compiled()
+        and test_utils.get_torch_version() < (2, 12, 0)
+    ):
+      # TODO(b/576283069): Remove once minimum OSS PyTorch version is >= 2.12.0.
+      # Before PyTorch 2.12, Dynamo's TensorVariable.method_addcdiv_ decomposes
+      # addcdiv_ into self.add_(value * (tensor1 / tensor2)), whose FakeTensor
+      # meta check rejects float-to-int in-place promotion (2.12+ uses
+      # inductor_prims.fma + copy_).
+      exclude_inplace_dtypes += _INTEGER_DTYPES
     self.do_test_op(
         "addcdiv",
         # Eager CUDA rejects bool (TorchTPU matches eager); compiled
         # CUDA/Inductor widens via decomposition (see b/589910660).
         exclude_dtypes=_if_tpu_vs_gpu_compiled((torch.bool,), ()),
-        exclude_inplace_dtypes=_if_tpu_vs_gpu_compiled((torch.bool,), ()),
+        exclude_inplace_dtypes=exclude_inplace_dtypes,
         # Under torch.compile, integer addcdiv_ decomposes to float division
         # and casts inf/nan from division by zero back to int (undefined
         # overflow where CUDA and XLA diverge; see b/589923495).
