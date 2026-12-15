@@ -32,7 +32,7 @@ collectives into graphs differently.
 import collections
 from collections.abc import Collection, Hashable, Mapping, Sequence
 import dataclasses
-from typing import TypeVar
+from typing import NamedTuple, TypeVar
 
 from torch_tpu._internal.distributed import handshake_messages
 from torch_tpu._internal.distributed import process_group_utils
@@ -44,8 +44,7 @@ ProcessGroupId = process_group_utils.ProcessGroupId
 _NodeT = TypeVar("_NodeT", bound=Hashable)
 
 
-@dataclasses.dataclass(frozen=True)
-class _ExpectedHandshakeClaim:
+class _ExpectedHandshakeClaim(NamedTuple):
   """The claim of a request on one process group.
 
   A request *claims* the collectives `[start, end)` of every process group
@@ -60,23 +59,6 @@ class _ExpectedHandshakeClaim:
   start: int
   end: int
   fingerprint: str
-
-
-def _claims(
-    request: CollectiveHandshakeRequest,
-) -> Mapping[ProcessGroupId, _ExpectedHandshakeClaim]:
-  """Returns the claim of `request` on every process group it claims."""
-  # A request also lists the process groups that its rank used in earlier
-  # graphs but not in this one, with zero collectives.
-  return {
-      process_group: _ExpectedHandshakeClaim(
-          start=count.collective_count_before,
-          end=count.collective_count_after,
-          fingerprint=request.executable_unique_identifier,
-      )
-      for process_group, count in request.pg_collective_counts.items()
-      if count.num_collectives_in_graph
-  }
 
 
 class _ProcessGroupState:
@@ -186,8 +168,7 @@ class _ProcessGroupState:
     self._pending_part = None
 
 
-@dataclasses.dataclass(frozen=True)
-class _ProcessGroupClaim:
+class _ProcessGroupClaim(NamedTuple):
   """The claim of a request on one process group, with the state of the group.
 
   Attributes:
@@ -199,7 +180,7 @@ class _ProcessGroupClaim:
   claim: _ExpectedHandshakeClaim
 
 
-@dataclasses.dataclass(frozen=True, eq=False)
+@dataclasses.dataclass(eq=False, slots=True)
 class _RequestWithProcessGroupClaims:
   """A request together with its claims.
 
@@ -230,7 +211,7 @@ class _RequestWithProcessGroupClaims:
 
 # `eq=False` makes pending cluster parts compare and hash by identity. R3 uses
 # them as dictionary keys and as set members.
-@dataclasses.dataclass(eq=False)
+@dataclasses.dataclass(eq=False, slots=True)
 class _PendingClusterPart:
   """A part of a cluster whose requests are pending.
 
@@ -984,7 +965,9 @@ class CollectiveHandshakeConsensus:
       raise ValueError(f"rank {rank} already has a pending request.")
     if not handshake_messages.is_torch_tpu_debug_mode():
       return
-    for process_group, claim in _claims(request).items():
+    for process_group, count in request.pg_collective_counts.items():
+      if not count.num_collectives_in_graph:
+        continue
       if rank not in process_group:
         raise ValueError(
             f"rank {rank} claims collectives of {process_group!r}, which it is"
@@ -992,10 +975,11 @@ class CollectiveHandshakeConsensus:
         )
       state = self._states.get(process_group)
       decided = 0 if state is None else state.num_decided(rank)
-      if claim.start != decided:
+      start = count.collective_count_before
+      if start != decided:
         raise ValueError(
             f"rank {rank} claims collectives of {process_group!r} from"
-            f" {claim.start}, but its earlier requests end at {decided}."
+            f" {start}, but its earlier requests end at {decided}."
         )
 
   def _with_process_group_claims(
@@ -1006,12 +990,25 @@ class CollectiveHandshakeConsensus:
     The state of a process group is created when the group is first claimed.
     """
     process_group_claims = []
-    for process_group, claim in _claims(request).items():
-      state = self._states.get(process_group)
+    executable_unique_identifier = request.executable_unique_identifier
+    states = self._states
+    for process_group, count in request.pg_collective_counts.items():
+      if not count.num_collectives_in_graph:
+        continue
+      state = states.get(process_group)
       if state is None:
-        state = self._states[process_group] = _ProcessGroupState(process_group)
-      process_group_claims.append(_ProcessGroupClaim(state, claim))
-    return _RequestWithProcessGroupClaims(request, tuple(process_group_claims))
+        state = states[process_group] = _ProcessGroupState(process_group)
+      process_group_claims.append(
+          _ProcessGroupClaim(
+              state,
+              _ExpectedHandshakeClaim(
+                  count.collective_count_before,
+                  count.collective_count_after,
+                  executable_unique_identifier,
+              ),
+          )
+      )
+    return _RequestWithProcessGroupClaims(request, process_group_claims)
 
   def _apply_rules(self) -> dict[int, CollectiveHandshakeResponse]:
     """Applies R2 and R3 to the pending requests until neither applies.
