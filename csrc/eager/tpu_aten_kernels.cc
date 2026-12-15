@@ -1205,8 +1205,13 @@ TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
   ImplStable<OpName::kScaledGroupedMmV2Out>(m, AtenScaledGroupedMmV2Out);
 #endif  // TT_TORCH_VERSION_GE(2, 14)
 #if TT_TORCH_VERSION_GE(2, 16)
+  // go/keep-sorted start
   ImplStable<OpName::kQuantizeTensor>(m, AtenQuantizeTensor);
   ImplStable<OpName::kQuantizeTensorDual>(m, AtenQuantizeTensorDual);
+  ImplStable<OpName::kScaledAddmm>(m, AtenScaledAddmm);
+  ImplStable<OpName::kScaledAddmmOut>(m, AtenScaledAddmmOut);
+  ImplStable<OpName::kScaledAddmm_>(m, AtenScaledAddmm_);
+  // go/keep-sorted end
 #endif  // TT_TORCH_VERSION_GE(2, 16)
 }
 

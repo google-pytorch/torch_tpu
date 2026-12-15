@@ -5201,6 +5201,117 @@ class OpsUnitTest(TorchTpuVsCpuTestBase):
     )
     self.assertEqual(out.shape, (16, 16))
 
+    out_buf = torch.empty((16, 16), dtype=out.dtype, device="tpu")
+    old_ver = out_buf._version
+    ret = torch._scaled_mm_v2(
+        self_tpu,
+        mat2_tpu,
+        scale_a_tpu,
+        recipe_a,
+        swizzle_a,
+        scale_b_tpu,
+        recipe_b,
+        swizzle_b,
+        None,
+        None,
+        contraction_dim=[1, 0],
+        out=out_buf,
+    )
+    self.assertIs(ret, out_buf)
+    self.assertEqual(out_buf._version, old_ver + 1)
+
+  def test_scaled_mm_v2_empty_defer_and_fuse_dynamic_m_n_bias(self):
+    """Tests empty _scaled_mm_v2 preserves dynamic bounds in DEFER_AND_FUSE."""
+    with execution_mode.set_eager_mode(execution_mode.EagerMode.DEFER_AND_FUSE):
+      device = "tpu"
+      sa = torch.ones((1,), dtype=torch.float32, device=device)
+      sb = torch.ones((1,), dtype=torch.float32, device=device)
+
+      # M == 0 with non-zero dynamic N (runtime 8 < upper_bound 32) and
+      # dynamic bias: exercises mat2_dims[1].boundOp propagation.
+      with self.subTest(case="m0_dynamic_n_and_bias"):
+        mat1 = torch.empty((0, 16), dtype=torch.float8_e4m3fn, device=device)
+        mat2 = (
+            torch.ones((16, 8), dtype=torch.float32)
+            .to(torch.float8_e4m3fn)
+            .to(device)
+        )
+        bias = torch.randn(8, dtype=torch.bfloat16).to(device)
+        dynamism.mark_dynamic(mat2, dimension=1, lower_bound=2, upper_bound=32)
+        dynamism.mark_dynamic(bias, dimension=0, lower_bound=2, upper_bound=32)
+        out = torch._scaled_mm_v2(
+            mat1, mat2, [sa], [0], [0], [sb], [0], [0], bias, torch.bfloat16
+        )
+        self.assertEqual(out.shape, torch.Size([0, 8]))
+        utils.assert_close(
+            out.cpu(), torch.empty((0, 8), dtype=torch.bfloat16), rtol=0, atol=0
+        )
+
+      # N == 0 with non-zero dynamic M (runtime 6 < upper_bound 32):
+      # exercises self_dims[0].boundOp propagation.
+      with self.subTest(case="n0_dynamic_m"):
+        mat1 = (
+            torch.ones((6, 16), dtype=torch.float32)
+            .to(torch.float8_e4m3fn)
+            .to(device)
+        )
+        mat2 = torch.empty((16, 0), dtype=torch.float8_e4m3fn, device=device)
+        dynamism.mark_dynamic(mat1, dimension=0, lower_bound=2, upper_bound=32)
+        out = torch._scaled_mm_v2(
+            mat1, mat2, [sa], [0], [0], [sb], [0], [0], None, torch.bfloat16
+        )
+        self.assertEqual(out.shape, torch.Size([6, 0]))
+        utils.assert_close(
+            out.cpu(), torch.empty((6, 0), dtype=torch.bfloat16), rtol=0, atol=0
+        )
+
+    # K == 0 with row-major FP4 mat2 unpacked along dynamic N: physical upper
+    # bound 2*N_max=32 must be halved back to logical N_max=16 so bias
+    # broadcasts and output carries #stablehlo.bounds<16, 16>.
+    with self.subTest(case="k0_fp4_row_major_dynamic_n_mlir"):
+      mat1_ph = tpu_torch_compile.dynamic_placeholder(
+          [6, 0],
+          torch.float4_e2m1fn_x2,
+          tpu_torch_compile.TensorBounds(([0], [16])),
+      )
+      mat2_ph = tpu_torch_compile.dynamic_placeholder(
+          [0, 16],
+          torch.float4_e2m1fn_x2,
+          tpu_torch_compile.TensorBounds(([1], [32])),
+      )
+      bias_ph = tpu_torch_compile.dynamic_placeholder(
+          [8],
+          torch.bfloat16,
+          tpu_torch_compile.TensorBounds(([0], [16])),
+      )
+      sa_ph = tpu_torch_compile.placeholder([1], torch.float32, False)
+      sb_ph = tpu_torch_compile.placeholder([1], torch.float32, False)
+      with execution_mode.set_eager_mode(
+          execution_mode.EagerMode._INTERNAL_COMPILE_FX_GRAPH
+      ):
+        out_ph = torch._scaled_mm_v2(
+            mat1_ph,
+            mat2_ph,
+            [sa_ph],
+            [0],
+            [0],
+            [sb_ph],
+            [0],
+            [0],
+            bias_ph,
+            torch.bfloat16,
+        )
+      mlir_text = tpu_torch_compile.serialize_mlir_text(
+          tpu_torch_compile.build_mlir(
+              [out_ph],
+              [mat1_ph, mat2_ph, sa_ph, sb_ph, bias_ph],
+              use_stablehlo_bounds=True,
+          )
+      )
+      self.assertIn("-> tensor<?x?xbf16, #stablehlo.bounds<16, 16>>", mlir_text)
+      self.assertIn("stablehlo.divide", mlir_text)
+      self.assertIn("stablehlo.set_dimension_size", mlir_text)
+
   def test_scaled_mm_v2_use_fast_accum(self):
     """Tests torch._scaled_mm_v2 with use_fast_accum=True."""
     (
@@ -5809,6 +5920,605 @@ class OpsUnitTest(TorchTpuVsCpuTestBase):
         atol=1e-2,
         rtol=1e-2,
     )
+
+  @parameterized.named_parameters(
+      (
+          "tw_bf16_e4m3_m1",
+          "tensorwise",
+          torch.bfloat16,
+          torch.float8_e4m3fn,
+          torch.float8_e4m3fn,
+          1,
+      ),
+      (
+          "tw_fp16_mixed_m16",
+          "tensorwise",
+          torch.float16,
+          torch.float8_e4m3fn,
+          torch.float8_e5m2,
+          16,
+      ),
+      (
+          "rw_fp32_mixed_m16",
+          "rowwise",
+          torch.float32,
+          torch.float8_e5m2,
+          torch.float8_e4m3fn,
+          16,
+      ),
+      (
+          "rw_bf16_e5m2_m64",
+          "rowwise",
+          torch.bfloat16,
+          torch.float8_e5m2,
+          torch.float8_e5m2,
+          64,
+      ),
+  )
+  @utils.skip_if_torch_lt((2, 16), require_attr="nn.functional.scaled_addmm")
+  def test_scaled_addmm_tensorwise_and_rowwise(
+      self, recipe_kind, output_dtype, dtype_a, dtype_b, m
+  ):
+    """Tests scaled_addmm/scaled_addmm_/.out for TensorWise and RowWise."""
+    scaling_type = torch.nn.functional.ScalingType
+    device = "tpu"
+    k, n = 48, 32
+    alpha, beta = 1.25, -0.5
+
+    inp_cpu = torch.randn(m, n, dtype=output_dtype)
+    mat1_cpu = torch.randn(m, k, dtype=torch.float32).to(dtype_a)
+    mat2_cpu = torch.randn(k, n, dtype=torch.float32).to(dtype_b)
+    if recipe_kind == "tensorwise":
+      sa_cpu = torch.tensor([1.25], dtype=torch.float32)
+      sb_cpu = torch.tensor(0.75, dtype=torch.float32)
+      recipe = scaling_type.TensorWise
+      sa_ref, sb_ref = sa_cpu, sb_cpu
+    else:
+      sa_cpu = torch.rand(m, 1, dtype=torch.float32) + 0.5
+      sb_cpu = torch.rand(n, dtype=torch.float32) + 0.5
+      recipe = scaling_type.RowWise
+      sa_ref, sb_ref = sa_cpu.reshape(m, 1), sb_cpu.reshape(1, n)
+
+    expected = (
+        beta * inp_cpu.float()
+        + alpha * ((mat1_cpu.float() * sa_ref) @ (mat2_cpu.float() * sb_ref))
+    ).to(output_dtype)
+    inp, mat1, mat2, sa, sb = (
+        t.to(device) for t in (inp_cpu, mat1_cpu, mat2_cpu, sa_cpu, sb_cpu)
+    )
+    inp_before = inp.clone()
+
+    actual = torch.nn.functional.scaled_addmm(
+        inp, mat1, mat2, sa, recipe, sb, recipe, beta=beta, alpha=alpha
+    )
+    utils.assert_close(inp.cpu(), inp_before.cpu(), rtol=0, atol=0)
+    utils.assert_close(
+        actual.cpu().float(), expected.float(), rtol=2e-2, atol=5e-2
+    )
+
+    inp_mut = inp.clone()
+    ret_mut = torch.nn.functional.scaled_addmm_(
+        inp_mut, mat1, mat2, sa, recipe, sb, recipe, beta=beta, alpha=alpha
+    )
+    self.assertIs(ret_mut, inp_mut)
+    utils.assert_close(
+        inp_mut.cpu().float(), expected.float(), rtol=2e-2, atol=5e-2
+    )
+
+    out_buf = torch.empty(m, n, dtype=output_dtype, device=device)
+    ret_out = torch.ops.aten._scaled_addmm.out(
+        inp,
+        mat1,
+        mat2,
+        [sa],
+        [recipe.value],
+        [],
+        [sb],
+        [recipe.value],
+        [],
+        beta=beta,
+        alpha=alpha,
+        out=out_buf,
+    )
+    self.assertIs(ret_out, out_buf)
+    utils.assert_close(
+        out_buf.cpu().float(), expected.float(), rtol=2e-2, atol=5e-2
+    )
+
+  @parameterized.named_parameters(
+      ("e8m0_bf16", "float8_e8m0fnu", torch.bfloat16),
+      ("f32_fp32", "float32", torch.float32),
+  )
+  @utils.skip_if_torch_lt((2, 16), require_attr="nn.functional.scaled_addmm")
+  def test_scaled_addmm_blockwise_1x32(self, scale_dtype_name, output_dtype):
+    """Tests scaled_addmm with unswizzled BlockWise1x32 scales."""
+    scaling_type = torch.nn.functional.ScalingType
+    swizzle_type = torch.nn.functional.SwizzleType
+    device = "tpu"
+    m, k, n = 48, 96, 64
+    k_blocks = k // 32
+    alpha, beta = 1.5, -0.25
+    scale_dtype = getattr(torch, scale_dtype_name)
+
+    inp_cpu = torch.randn(m, n, dtype=output_dtype)
+    mat1_cpu = torch.randn(m, k, dtype=torch.float32).to(torch.float8_e4m3fn)
+    mat2_cpu = torch.randn(k, n, dtype=torch.float32).to(torch.float8_e4m3fn)
+    if scale_dtype_name == "float8_e8m0fnu":
+      sa_cpu = (
+          2.0 ** torch.randint(-1, 2, (m, k_blocks), dtype=torch.float32)
+      ).to(scale_dtype)
+      sb_cpu = (
+          2.0 ** torch.randint(-1, 2, (k_blocks, n), dtype=torch.float32)
+      ).to(scale_dtype)
+    else:
+      sa_cpu = torch.rand(m, k_blocks, dtype=torch.float32) + 0.5
+      sb_cpu = torch.rand(k_blocks, n, dtype=torch.float32) + 0.5
+
+    expected = (
+        beta * inp_cpu.float()
+        + alpha
+        * (
+            (mat1_cpu.float() * sa_cpu.float().repeat_interleave(32, dim=1))
+            @ (mat2_cpu.float() * sb_cpu.float().repeat_interleave(32, dim=0))
+        )
+    ).to(output_dtype)
+
+    old_precision = torch.get_float32_matmul_precision()
+    torch.set_float32_matmul_precision("highest")
+    try:
+      inp, mat1, mat2, sa, sb = (
+          t.to(device) for t in (inp_cpu, mat1_cpu, mat2_cpu, sa_cpu, sb_cpu)
+      )
+      actual = torch.nn.functional.scaled_addmm(
+          inp,
+          mat1,
+          mat2,
+          sa,
+          scaling_type.BlockWise1x32,
+          sb,
+          scaling_type.BlockWise1x32,
+          swizzle_a=swizzle_type.NO_SWIZZLE,
+          swizzle_b=swizzle_type.NO_SWIZZLE,
+          beta=beta,
+          alpha=alpha,
+      )
+      utils.assert_close(
+          actual.cpu().float(), expected.float(), rtol=2e-2, atol=5e-2
+      )
+      inp_mut = inp.clone()
+      ret_mut = torch.nn.functional.scaled_addmm_(
+          inp_mut,
+          mat1,
+          mat2,
+          sa,
+          scaling_type.BlockWise1x32,
+          sb,
+          scaling_type.BlockWise1x32,
+          swizzle_a=swizzle_type.NO_SWIZZLE,
+          swizzle_b=swizzle_type.NO_SWIZZLE,
+          beta=beta,
+          alpha=alpha,
+      )
+      self.assertIs(ret_mut, inp_mut)
+      utils.assert_close(
+          inp_mut.cpu().float(), expected.float(), rtol=2e-2, atol=5e-2
+      )
+    finally:
+      torch.set_float32_matmul_precision(old_precision)
+
+  @utils.skip_if_torch_lt((2, 16), require_attr="nn.functional.scaled_addmm")
+  def test_scaled_addmm_single_fp32_accumulation(self):
+    """Verifies single FP32 accumulation without intermediate bf16 rounding."""
+    scaling_type = torch.nn.functional.ScalingType
+    device = "tpu"
+    m, k, n = 16, 32, 16
+    # Exact FP32 product 16 * 16.0 + 0.75 = 256.75; unfused bf16(-256) + bf16(256.75)
+    # rounds to 0.0, while fused FP32 accumulation yields 0.75 exactly.
+    mat1_cpu = torch.zeros(m, k, dtype=torch.float32)
+    mat1_cpu[:, :16] = 16.0
+    mat1_cpu[:, 16] = 0.75
+    mat2_cpu = torch.zeros(k, n, dtype=torch.float32)
+    mat2_cpu[:17, :] = 1.0
+    mat1 = mat1_cpu.to(torch.float8_e4m3fn).to(device)
+    mat2 = mat2_cpu.to(torch.float8_e4m3fn).to(device)
+    inp = torch.full((m, n), -256.0, dtype=torch.bfloat16, device=device)
+    s = torch.ones((1,), dtype=torch.float32, device=device)
+    expected = torch.full((m, n), 0.75, dtype=torch.bfloat16)
+
+    actual = torch.nn.functional.scaled_addmm(
+        inp, mat1, mat2, s, scaling_type.TensorWise, s, scaling_type.TensorWise
+    )
+    utils.assert_close(actual.cpu(), expected, rtol=0, atol=0)
+    inp_mut = inp.clone()
+    torch.nn.functional.scaled_addmm_(
+        inp_mut,
+        mat1,
+        mat2,
+        s,
+        scaling_type.TensorWise,
+        s,
+        scaling_type.TensorWise,
+    )
+    utils.assert_close(inp_mut.cpu(), expected, rtol=0, atol=0)
+
+  @utils.skip_if_torch_lt((2, 16), require_attr="nn.functional.scaled_addmm")
+  def test_scaled_addmm_alpha_beta_sweep_and_promotion(self):
+    """Tests (alpha, beta) combinations, uint64 scalars, and scalar promotion cache reuse."""
+    scaling_type = torch.nn.functional.ScalingType
+    device = "tpu"
+    m, k, n = 32, 32, 32
+    inp_cpu = torch.randn(m, n, dtype=torch.bfloat16)
+    mat1_cpu = torch.randn(m, k, dtype=torch.float32).to(torch.float8_e4m3fn)
+    mat2_cpu = torch.randn(k, n, dtype=torch.float32).to(torch.float8_e4m3fn)
+    sa_cpu = torch.tensor([1.5], dtype=torch.float32)
+    sb_cpu = torch.tensor([0.5], dtype=torch.float32)
+    inp, mat1, mat2, sa, sb = (
+        t.to(device) for t in (inp_cpu, mat1_cpu, mat2_cpu, sa_cpu, sb_cpu)
+    )
+    mm_ref = (mat1_cpu.float() * sa_cpu) @ (mat2_cpu.float() * sb_cpu)
+
+    for alpha, beta in (
+        (0.0, 0.0),
+        (0.0, 1.0),
+        (0.0, 0.5),
+        (1.0, 0.0),
+        (1.0, 1.0),
+        (1.25, -0.5),
+    ):
+      with self.subTest(alpha=alpha, beta=beta):
+        expected = (
+            torch.zeros_like(inp_cpu)
+            if alpha == 0.0 and beta == 0.0
+            else (
+                (beta * inp_cpu.float()).to(torch.bfloat16)
+                if alpha == 0.0
+                else (
+                    (alpha * mm_ref).to(torch.bfloat16)
+                    if beta == 0.0
+                    else (beta * inp_cpu.float() + alpha * mm_ref).to(
+                        torch.bfloat16
+                    )
+                )
+            )
+        )
+        actual = torch.nn.functional.scaled_addmm(
+            inp,
+            mat1,
+            mat2,
+            sa,
+            scaling_type.TensorWise,
+            sb,
+            scaling_type.TensorWise,
+            beta=beta,
+            alpha=alpha,
+        )
+        utils.assert_close(
+            actual.cpu().float(), expected.float(), rtol=2e-2, atol=5e-2
+        )
+
+    # Large uint64 scalar (> INT64_MAX) must not overflow IsZero/IsOne.
+    u64_out = torch.nn.functional.scaled_addmm(
+        inp,
+        torch.zeros_like(mat1),
+        torch.zeros_like(mat2),
+        sa,
+        scaling_type.TensorWise,
+        sb,
+        scaling_type.TensorWise,
+        beta=1.0,
+        alpha=2**63,
+    )
+    utils.assert_close(u64_out.cpu(), inp_cpu, rtol=0, atol=0)
+
+    # Repeated general (alpha, beta) calls reuse the compiled executable.
+    _ = torch.nn.functional.scaled_addmm(
+        inp,
+        mat1,
+        mat2,
+        sa,
+        scaling_type.TensorWise,
+        sb,
+        scaling_type.TensorWise,
+        beta=0.75,
+        alpha=0.25,
+    )
+    misses_before = torch.tpu._get_cache_misses()
+    for alpha, beta in ((-1.5, 2.25), (3.0, -0.125), (0.5, 1.5)):
+      actual = torch.nn.functional.scaled_addmm(
+          inp,
+          mat1,
+          mat2,
+          sa,
+          scaling_type.TensorWise,
+          sb,
+          scaling_type.TensorWise,
+          beta=beta,
+          alpha=alpha,
+      )
+      expected = (beta * inp_cpu.float() + alpha * mm_ref).to(torch.bfloat16)
+      utils.assert_close(
+          actual.cpu().float(), expected.float(), rtol=2e-2, atol=5e-2
+      )
+    self.assertEqual(torch.tpu._get_cache_misses() - misses_before, 0)
+
+  @parameterized.named_parameters(
+      ("functional", False),
+      ("inplace", True),
+  )
+  @utils.skip_if_torch_lt((2, 16), require_attr="nn.functional.scaled_addmm")
+  def test_scaled_addmm_nan_isolation(self, inplace: bool):
+    """Tests strict NaN isolation for alpha=0, beta=0, (0, 0), and K=0."""
+    scaling_type = torch.nn.functional.ScalingType
+    device = "tpu"
+    m, k, n = 32, 32, 32
+    inp_cpu = torch.randn(m, n, dtype=torch.bfloat16)
+    inp = inp_cpu.to(device)
+    nan_inp = torch.full(
+        (m, n), float("nan"), dtype=torch.bfloat16, device=device
+    )
+    mat1_ok = torch.ones((m, k), dtype=torch.float8_e4m3fn, device=device)
+    mat2_ok = torch.ones((k, n), dtype=torch.float8_e4m3fn, device=device)
+    mat1_nan = torch.full(
+        (m, k), float("nan"), dtype=torch.float8_e4m3fn, device=device
+    )
+    mat2_nan = torch.full(
+        (k, n), float("nan"), dtype=torch.float8_e4m3fn, device=device
+    )
+    s_ok = torch.ones((1,), dtype=torch.float32, device=device)
+    s_nan = torch.full((1,), float("nan"), dtype=torch.float32, device=device)
+
+    def _call(x, a, b, sa, sb, *, alpha, beta):
+      op = (
+          torch.nn.functional.scaled_addmm_
+          if inplace
+          else torch.nn.functional.scaled_addmm
+      )
+      return op(
+          x.clone() if inplace else x,
+          a,
+          b,
+          sa,
+          scaling_type.TensorWise,
+          sb,
+          scaling_type.TensorWise,
+          beta=beta,
+          alpha=alpha,
+      )
+
+    res = _call(inp, mat1_nan, mat2_nan, s_nan, s_nan, alpha=0.0, beta=0.5)
+    utils.assert_close(
+        res.cpu(), (0.5 * inp_cpu.float()).to(torch.bfloat16), rtol=0, atol=0
+    )
+    res = _call(nan_inp, mat1_ok, mat2_ok, s_ok, s_ok, alpha=1.5, beta=0.0)
+    utils.assert_close(
+        res.cpu(),
+        torch.full((m, n), 1.5 * k, dtype=torch.bfloat16),
+        rtol=1e-2,
+        atol=1e-2,
+    )
+    res = _call(nan_inp, mat1_nan, mat2_nan, s_nan, s_nan, alpha=0.0, beta=0.0)
+    utils.assert_close(res.cpu(), torch.zeros_like(inp_cpu), rtol=0, atol=0)
+    # K=0 with non-unit promoted alpha=2.5 must still pass CheckTensorsUsed.
+    mat1_k0 = torch.empty((m, 0), dtype=torch.float8_e4m3fn, device=device)
+    mat2_k0 = torch.empty((0, n), dtype=torch.float8_e4m3fn, device=device)
+    res = _call(inp, mat1_k0, mat2_k0, s_nan, s_nan, alpha=2.5, beta=2.0)
+    utils.assert_close(
+        res.cpu(), (2.0 * inp_cpu.float()).to(torch.bfloat16), rtol=0, atol=0
+    )
+
+  @utils.skip_if_torch_lt((2, 16), require_attr="nn.functional.scaled_addmm")
+  def test_scaled_addmm_inplace_and_out_contracts(self):
+    """Tests storage-offset slice in-place, out aliasing self, and FakeTensor meta."""
+    scaling_type = torch.nn.functional.ScalingType
+    device = "tpu"
+    m, k, n = 32, 32, 32
+    alpha, beta = 1.25, -0.5
+
+    inp = torch.randn(m, n, dtype=torch.bfloat16, device=device)
+    mat1 = torch.randn(m, k, dtype=torch.float32, device=device).to(
+        torch.float8_e4m3fn
+    )
+    mat2 = torch.randn(k, n, dtype=torch.float32, device=device).to(
+        torch.float8_e4m3fn
+    )
+    sa = torch.tensor([1.5], dtype=torch.float32, device=device)
+    sb = torch.tensor([0.5], dtype=torch.float32, device=device)
+    expected = torch.nn.functional.scaled_addmm(
+        inp,
+        mat1,
+        mat2,
+        sa,
+        scaling_type.TensorWise,
+        sb,
+        scaling_type.TensorWise,
+        beta=beta,
+        alpha=alpha,
+    )
+
+    with self.subTest("storage_offset_slice_inplace_and_beta0_nan"):
+      offset = 16 // inp.element_size()
+      base = torch.full(
+          (inp.numel() + offset,), 7.0, dtype=torch.bfloat16, device=device
+      )
+      sliced = base[offset:].view_as(inp)
+      sliced.copy_(inp)
+      old_ptr, old_ver = sliced.data_ptr(), sliced._version
+      ret = torch.nn.functional.scaled_addmm_(
+          sliced,
+          mat1,
+          mat2,
+          sa,
+          scaling_type.TensorWise,
+          sb,
+          scaling_type.TensorWise,
+          beta=beta,
+          alpha=alpha,
+      )
+      self.assertIs(ret, sliced)
+      self.assertEqual(sliced.data_ptr(), old_ptr)
+      self.assertEqual(sliced._version, old_ver + 1)
+      utils.assert_close(sliced.cpu(), expected.cpu(), rtol=0, atol=0)
+      utils.assert_close(
+          base[:offset].cpu(),
+          torch.full((offset,), 7.0, dtype=torch.bfloat16),
+          rtol=0,
+          atol=0,
+      )
+      sliced.fill_(float("nan"))
+      torch.nn.functional.scaled_addmm_(
+          sliced,
+          mat1,
+          mat2,
+          sa,
+          scaling_type.TensorWise,
+          sb,
+          scaling_type.TensorWise,
+          beta=0.0,
+          alpha=alpha,
+      )
+      expected_b0 = torch.nn.functional.scaled_addmm(
+          inp,
+          mat1,
+          mat2,
+          sa,
+          scaling_type.TensorWise,
+          sb,
+          scaling_type.TensorWise,
+          beta=0.0,
+          alpha=alpha,
+      )
+      utils.assert_close(sliced.cpu(), expected_b0.cpu(), rtol=0, atol=0)
+
+    with self.subTest("out_aliases_self"):
+      aliased = inp.clone()
+      old_ptr, old_ver = aliased.data_ptr(), aliased._version
+      ret = torch.ops.aten._scaled_addmm.out(
+          aliased,
+          mat1,
+          mat2,
+          [sa],
+          [scaling_type.TensorWise.value],
+          [],
+          [sb],
+          [scaling_type.TensorWise.value],
+          [],
+          beta=beta,
+          alpha=alpha,
+          out=aliased,
+      )
+      self.assertIs(ret, aliased)
+      self.assertEqual(aliased.data_ptr(), old_ptr)
+      self.assertEqual(aliased._version, old_ver + 1)
+      utils.assert_close(aliased.cpu(), expected.cpu(), rtol=0, atol=0)
+
+    with self.subTest("fake_tensor_out_meta"):
+      with torch._subclasses.fake_tensor.FakeTensorMode():
+        f_inp = torch.empty((m, n), dtype=torch.bfloat16, device=device)
+        f_m1 = torch.empty((m, 64), dtype=torch.float8_e4m3fn, device=device)
+        f_m2 = torch.empty((64, n), dtype=torch.float8_e4m3fn, device=device)
+        f_sa = torch.empty((m, 2), dtype=torch.float8_e8m0fnu, device=device)
+        f_sb = torch.empty((2, n), dtype=torch.float8_e8m0fnu, device=device)
+        f_out = torch.empty(0, dtype=torch.bfloat16, device=device)
+        ret_fake = torch.ops.aten._scaled_addmm.out(
+            f_inp,
+            f_m1,
+            f_m2,
+            [f_sa],
+            [scaling_type.BlockWise1x32.value],
+            [],
+            [f_sb],
+            [scaling_type.BlockWise1x32.value],
+            [],
+            beta=beta,
+            alpha=alpha,
+            out=f_out,
+        )
+        self.assertIs(ret_fake, f_out)
+        self.assertEqual(f_out.shape, torch.Size([m, n]))
+        self.assertEqual(f_out.dtype, torch.bfloat16)
+
+        f_bad_out = torch.empty((m, n), dtype=torch.float32, device=device)
+        with self.assertRaisesRegex(  # ASSERT_RAISES_OK=Tests Python Meta kernel FakeTensorMode validation, not C++ kernel errors.
+            RuntimeError, "Expected out tensor to have dtype"
+        ):
+          torch.ops.aten._scaled_addmm.out(
+              f_inp,
+              f_m1,
+              f_m2,
+              [f_sa],
+              [scaling_type.BlockWise1x32.value],
+              [],
+              [f_sb],
+              [scaling_type.BlockWise1x32.value],
+              [],
+              out=f_bad_out,
+          )
+
+  @utils.skip_if_torch_lt((2, 16), require_attr="nn.functional.scaled_addmm")
+  def test_scaled_addmm_compile_and_functionalize(self):
+    """Tests torch.compile(fullgraph=True) and torch.func.functionalize."""
+    torch._dynamo.reset()
+    scaling_type = torch.nn.functional.ScalingType
+    device = "tpu"
+    m, k, n = 32, 32, 32
+    alpha, beta = 1.25, -0.5
+
+    inp = torch.randn(m, n, dtype=torch.bfloat16, device=device)
+    mat1 = torch.randn(m, k, dtype=torch.float32, device=device).to(
+        torch.float8_e4m3fn
+    )
+    mat2 = torch.randn(k, n, dtype=torch.float32, device=device).to(
+        torch.float8_e4m3fn
+    )
+    sa = torch.tensor([1.5], dtype=torch.float32, device=device)
+    sb = torch.tensor([0.5], dtype=torch.float32, device=device)
+
+    def fn(x, a, b, s_a, s_b):
+      return torch.nn.functional.scaled_addmm(
+          x,
+          a,
+          b,
+          s_a,
+          scaling_type.TensorWise,
+          s_b,
+          scaling_type.TensorWise,
+          beta=beta,
+          alpha=alpha,
+      )
+
+    def fn_(x, a, b, s_a, s_b):
+      return torch.nn.functional.scaled_addmm_(
+          x,
+          a,
+          b,
+          s_a,
+          scaling_type.TensorWise,
+          s_b,
+          scaling_type.TensorWise,
+          beta=beta,
+          alpha=alpha,
+      )
+
+    expected = fn(inp, mat1, mat2, sa, sb)
+    utils.assert_close(
+        torch.compile(fn, backend="tpu", fullgraph=True)(
+            inp, mat1, mat2, sa, sb
+        ).cpu(),
+        expected.cpu(),
+        rtol=0,
+        atol=0,
+    )
+    inp_mut = inp.clone()
+    actual_mut = torch.compile(fn_, backend="tpu", fullgraph=True)(
+        inp_mut, mat1, mat2, sa, sb
+    )
+    self.assertIs(actual_mut, inp_mut)
+    utils.assert_close(inp_mut.cpu(), expected.cpu(), rtol=0, atol=0)
+
+    inp_func = inp.clone()
+    func_out = torch.func.functionalize(fn_)(inp_func, mat1, mat2, sa, sb)
+    utils.assert_close(func_out.cpu(), expected.cpu(), rtol=0, atol=0)
+    utils.assert_close(inp_func.cpu(), expected.cpu(), rtol=0, atol=0)
 
   @parameterized.parameters(
       (2, 32, 64, 32, torch.bfloat16),
