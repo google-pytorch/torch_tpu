@@ -15,6 +15,7 @@
 """Tests for distributed handshake protocol error handling."""
 
 import asyncio
+import dataclasses
 import json
 import socket
 from unittest import mock
@@ -183,6 +184,11 @@ class CollectiveHandshakeResponseTest(seed_test_utils.RepeatableTest):
   def test_from_bytes_invalid_payloads(self) -> None:
     with self.assertRaises(ValueError):
       CollectiveHandshakeResponse.from_bytes(b"invalid")
+
+  def test_response_is_immutable(self) -> None:
+    resp = CollectiveHandshakeResponse(success=True)
+    with self.assertRaises(dataclasses.FrozenInstanceError):
+      setattr(resp, "success", False)
 
 
 class GetHandshakeTimeoutMsTest(seed_test_utils.RepeatableTest):

@@ -41,6 +41,9 @@ CollectiveHandshakeRequest = handshake_messages.CollectiveHandshakeRequest
 CollectiveHandshakeResponse = handshake_messages.CollectiveHandshakeResponse
 ProcessGroupId = process_group_utils.ProcessGroupId
 
+_ACCEPTED_RESPONSE = CollectiveHandshakeResponse(success=True)
+_REJECTED_RESPONSE = CollectiveHandshakeResponse(success=False)
+
 _NodeT = TypeVar("_NodeT", bound=Hashable)
 
 
@@ -1107,7 +1110,7 @@ class CollectiveHandshakeConsensus:
   ) -> CollectiveHandshakeResponse:
     """Accepts `request` and returns its response."""
     request.advance_rank()
-    return CollectiveHandshakeResponse(success=True)
+    return _ACCEPTED_RESPONSE
 
   def _reject(
       self, request: _RequestWithProcessGroupClaims
@@ -1115,4 +1118,4 @@ class CollectiveHandshakeConsensus:
     """Rejects `request` and returns its response."""
     self._rejections.record_rejection(request)
     request.advance_rank()
-    return CollectiveHandshakeResponse(success=False)
+    return _REJECTED_RESPONSE
