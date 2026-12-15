@@ -63,6 +63,23 @@ OP_OVERRIDES: Final[
                 "test_hops_in_bwd",
             ),
         ],
+        # Upstream sample passes a CPU loop counter, which TPU while_loop
+        # rejects.
+        "while_loop.simple": [
+            opinfo_core.DecorateInfo(
+                unittest.expectedFailure,
+                "TestCompiledAutogradOpInfo",
+                "test_hops_in_bwd",
+            ),
+        ],
+        # while_loop_stack_output is not supported on TPU.
+        "while_loop_stack_output.simple": [
+            opinfo_core.DecorateInfo(
+                unittest.expectedFailure,
+                "TestCompiledAutogradOpInfo",
+                "test_hops_in_bwd",
+            ),
+        ],
     },
     # go/keep-sorted end
 }
