@@ -90,18 +90,24 @@ class _ProcessGroupState:
 
   Attributes:
     process_group: The process group.
+    _pending_part: Pending cluster part currently claiming this process group,
+      or None if no pending request claims it.
     _num_decided: Number of decided collectives of each rank, by rank.
     _max_num_decided: Largest value in `_num_decided`.
-    _claimants: The claimants.
     _expected_claim: The claim that all claimants make. None without claimants.
   """
 
   def __init__(self, process_group: ProcessGroupId) -> None:
     self.process_group = process_group
+    self._pending_part: "_PendingClusterPart | None" = None
     self._num_decided = dict.fromkeys(process_group.ranks, 0)
     self._max_num_decided = 0
-    self._claimants: set[int] = set()
     self._expected_claim: _ExpectedHandshakeClaim | None = None
+
+  @property
+  def pending_part(self) -> "_PendingClusterPart | None":
+    """Pending cluster part currently claiming this group, or None."""
+    return self._pending_part
 
   def num_decided(self, rank: int) -> int:
     """Returns the number of collectives `rank` has a response for."""
@@ -124,11 +130,6 @@ class _ProcessGroupState:
         rank for rank, decided in self._num_decided.items() if decided < end
     ]
 
-  @property
-  def claimants(self) -> Collection[int]:
-    """The claimants."""
-    return self._claimants
-
   def mismatch_rule_applies(self, claim: _ExpectedHandshakeClaim) -> bool:
     """Returns whether a condition of R1 Mismatch holds for `claim`.
 
@@ -145,32 +146,44 @@ class _ProcessGroupState:
     # group, but not exactly the same ones or not with the same fingerprint.
     return self._expected_claim not in (None, claim)
 
-  def add_claimant(self, rank: int, claim: _ExpectedHandshakeClaim) -> None:
-    """Records that the pending request of `rank` claims `claim`.
+  def set_claim(
+      self,
+      claim: _ExpectedHandshakeClaim,
+      pending_part: "_PendingClusterPart",
+  ) -> None:
+    """Records the active claim on this process group and its owning part.
 
     Args:
-      rank: A rank of the process group that is not a claimant.
-      claim: The claim of its pending request on the process group.
+      claim: The claim of the first pending request on the process group.
+      pending_part: The pending cluster part taking ownership of this group.
 
     Raises:
-      ValueError: If R1 Mismatch applies to a request that makes `claim`. Such
-        a request must not become pending.
+      ValueError: If R1 Mismatch applies to `claim`. Such a request must not
+        become pending.
     """
     if self.mismatch_rule_applies(claim):
       raise ValueError(
-          f"rank {rank} cannot claim {claim} of {self.process_group!r}"
+          f"cannot claim {claim} of {self.process_group!r}"
           " because R1 Mismatch applies."
       )
-    self._claimants.add(rank)
-    if self._expected_claim is None:
-      # The first claimant sets the claim that the later claimants make.
-      self._expected_claim = claim
+    self._expected_claim = claim
+    self._pending_part = pending_part
 
-  def remove_claimant(self, rank: int) -> None:
-    """Records that the request of the claimant `rank` is no longer pending."""
-    self._claimants.remove(rank)
-    if not self._claimants:
-      self._expected_claim = None
+  def reassign_pending_part(self, pending_part: "_PendingClusterPart") -> None:
+    """Updates the owning part when the previous owner is absorbed.
+
+    Called only by `_PendingClusterPart.absorb` to preserve the two-way
+    contract `state in part.claimed_states <=> state.pending_part is part`.
+
+    Args:
+      pending_part: The absorbing pending cluster part.
+    """
+    self._pending_part = pending_part
+
+  def clear_claim(self) -> None:
+    """Records that no request claiming this process group is pending."""
+    self._expected_claim = None
+    self._pending_part = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -228,6 +241,7 @@ class _PendingClusterPart:
 
   Attributes:
     requests: The requests of the pending cluster part.
+    claimed_states: The distinct process group states claimed by `requests`.
     num_missing_claims: How many claims the pending cluster part still needs
       before it is complete.
     waiting_states: Process groups waiting for a rank of this part (stale
@@ -235,6 +249,9 @@ class _PendingClusterPart:
   """
 
   requests: list[_RequestWithProcessGroupClaims]
+  claimed_states: list[_ProcessGroupState] = dataclasses.field(
+      default_factory=list
+  )
   num_missing_claims: int = 0
   waiting_states: set[_ProcessGroupState] = dataclasses.field(
       default_factory=set
@@ -249,9 +266,21 @@ class _PendingClusterPart:
     """Returns whether no rank still has to claim one of its process groups."""
     return not self.num_missing_claims
 
+  def add_claimed_state(
+      self, state: _ProcessGroupState, claim: _ExpectedHandshakeClaim
+  ) -> None:
+    """Links `state` to this part as its first pending claim."""
+    state.set_claim(claim, self)
+    self.claimed_states.append(state)
+
   def absorb(self, other: "_PendingClusterPart") -> None:
     """Adds the requests and tracking state of `other` to this part."""
     self.requests.extend(other.requests)
+    # Keep the two-way link consistent: every state in `claimed_states` must
+    # point back to the absorbing part.
+    for state in other.claimed_states:
+      state.reassign_pending_part(self)
+    self.claimed_states.extend(other.claimed_states)
     self.num_missing_claims += other.num_missing_claims
     self.waiting_states |= other.waiting_states
 
@@ -303,41 +332,76 @@ class _PendingRequests:
     Args:
       request: A request that R1 Mismatch does not apply to.
     """
-    pending_part = _PendingClusterPart([request])
-    self._pending_part_of_rank[request.rank] = pending_part
+    pending_part = self._find_or_create_pending_part(request)
     states_waiting_for_request_rank = self._states_waiting_for_rank[
         request.rank
     ]
     for process_group_claim in request.process_group_claims:
       state = process_group_claim.state
-      # `request` overlaps the requests of the claimants. They are all in the
-      # same pending cluster part, so any claimant returns the correct cluster
-      # part.
-      claimant = next(iter(state.claimants), None)
-      if claimant is not None:
-        pending_part = self._join(
-            pending_part, self._pending_part_of_rank[claimant]
-        )
-      else:
-        # The process group gets its first claimant. The pending cluster part
-        # now needs a claim from every rank of the process group.
-        pending_part.num_missing_claims += len(state.process_group)
-        # Because this group just got its first claimant, every other member now
-        # waits to claim it.
-        for rank in state.process_group.ranks:
-          if rank == request.rank:
-            continue
-          self._states_waiting_for_rank[rank].add(state)
-          awaited_part = self._pending_part_of_rank.get(rank)
-          if awaited_part is not None:
-            # `state` now waits for `rank`, which is pending in `awaited_part`.
-            awaited_part.waiting_states.add(state)
-      state.add_claimant(request.rank, process_group_claim.claim)
+      # `request` overlaps any pending claims on `state`, which all belong to
+      # `state.pending_part`.
+      existing_part = state.pending_part
+      if existing_part is None:
+        self._claim_new_group(pending_part, process_group_claim, request.rank)
+      elif existing_part is not pending_part:
+        pending_part = self._join(pending_part, existing_part)
+      # Otherwise `state` already belongs to `pending_part`, so `request` is
+      # already in its part and no merge is needed.
       states_waiting_for_request_rank.discard(state)
       # The rank of `request` made its claim.
       pending_part.num_missing_claims -= 1
     pending_part.waiting_states |= states_waiting_for_request_rank
     self._latest_pending_part = pending_part
+
+  def _find_or_create_pending_part(
+      self, request: _RequestWithProcessGroupClaims
+  ) -> _PendingClusterPart:
+    """Attaches `request` to an existing part it overlaps, or creates one.
+
+    Args:
+      request: A pending request being added.
+
+    Returns:
+      The pending cluster part that now contains `request`.
+    """
+    for process_group_claim in request.process_group_claims:
+      existing_part = process_group_claim.state.pending_part
+      if existing_part is not None:
+        existing_part.requests.append(request)
+        self._pending_part_of_rank[request.rank] = existing_part
+        return existing_part
+    pending_part = _PendingClusterPart([request])
+    self._pending_part_of_rank[request.rank] = pending_part
+    return pending_part
+
+  def _claim_new_group(
+      self,
+      pending_part: _PendingClusterPart,
+      process_group_claim: _ProcessGroupClaim,
+      claiming_rank: int,
+  ) -> None:
+    """Records the first pending claim on a group and registers member waits.
+
+    Args:
+      pending_part: The pending cluster part taking ownership of the group.
+      process_group_claim: The unclaimed process group and its expected claim.
+      claiming_rank: The rank making this first claim.
+    """
+    state = process_group_claim.state
+    pending_part.add_claimed_state(state, process_group_claim.claim)
+    # The process group gets its first claimant. The pending cluster part now
+    # needs a claim from every rank of the process group.
+    pending_part.num_missing_claims += len(state.process_group)
+    # Because this group just got its first claimant, every other member now
+    # waits to claim it.
+    for rank in state.process_group.ranks:
+      if rank == claiming_rank:
+        continue
+      self._states_waiting_for_rank[rank].add(state)
+      awaited_part = self._pending_part_of_rank.get(rank)
+      if awaited_part is not None:
+        # `state` now waits for `rank`, which is pending in `awaited_part`.
+        awaited_part.waiting_states.add(state)
 
   def _join(
       self, first: _PendingClusterPart, second: _PendingClusterPart
@@ -362,14 +426,13 @@ class _PendingRequests:
     is_pending_part_incomplete = not pending_part.is_complete()
     for request in pending_part.requests:
       del self._pending_part_of_rank[request.rank]
-      for process_group_claim in request.process_group_claims:
-        state = process_group_claim.state
-        state.remove_claimant(request.rank)
-        # Complete parts have no entries left in `_states_waiting_for_rank`
-        # because every member already discarded them when claiming.
-        if is_pending_part_incomplete and not state.claimants:
-          for rank in state.process_group.ranks:
-            self._states_waiting_for_rank[rank].discard(state)
+    for state in pending_part.claimed_states:
+      state.clear_claim()
+      # Complete parts have no entries left in `_states_waiting_for_rank`
+      # because every member already discarded them when claiming.
+      if is_pending_part_incomplete:
+        for rank in state.process_group.ranks:
+          self._states_waiting_for_rank[rank].discard(state)
 
   def pending_parts(self) -> Sequence[_PendingClusterPart]:
     """Returns the pending cluster parts."""
@@ -388,11 +451,11 @@ class _PendingRequests:
     waiting: set[_PendingClusterPart] = set()
     stale: list[_ProcessGroupState] = []
     for state in pending_part.waiting_states:
-      claimant = next(iter(state.claimants), None)
-      if claimant is None:
+      part = state.pending_part
+      if part is None:
         stale.append(state)
         continue
-      waiting.add(self._pending_part_of_rank[claimant])
+      waiting.add(part)
     if stale:
       pending_part.waiting_states.difference_update(stale)
     return waiting
@@ -401,10 +464,8 @@ class _PendingRequests:
     """Returns pending parts whose claimed group waits for `rank`."""
     waiting_parts: set[_PendingClusterPart] = set()
     for state in self._states_waiting_for_rank.get(rank, ()):
-      # Every claimant of `state` belongs to the same pending cluster part, so
-      # any single claimant identifies it.
-      claimant = next(iter(state.claimants))
-      waiting_parts.add(self._pending_part_of_rank[claimant])
+      if state.pending_part is not None:
+        waiting_parts.add(state.pending_part)
     return waiting_parts
 
 
