@@ -799,6 +799,8 @@ DYNAMISM_DENY_LISTS: DenyList = {
     # compute in float32 opmath.
     "compiled backward differs from eager GPU grad goldens in low precision": {
         "atanh": {COMPILE_GRAD},
+        # bfloat16 compiled backward tolerance
+        "nn.functional.scaled_dot_product_attention": {COMPILE_GRAD},
     },
     "untriaged: numerical mismatch": {
         "_foreach_acos": {COMPILE_GRAD},  # float16 compiled backward tolerance

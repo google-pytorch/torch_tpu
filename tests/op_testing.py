@@ -6858,10 +6858,7 @@ def _dummy_grad(device: torch.device) -> torch.Tensor:
 
 
 _COMPILED_DENY_LIST: frozenset[str] = frozenset(
-    [
-        "nn.functional.scaled_dot_product_attention",
-    ]
-    + (
+    (
         # Before PyTorch 2.15, Dynamo does not treat a torch.return_types
         # `out=` (e.g. cummax/max/min/topk's (values, indices)) as a tuple, so
         # it misses the graph break for resizing the zero-element out tensors.

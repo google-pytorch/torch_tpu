@@ -1118,6 +1118,13 @@ ACCURACY_OVERRIDES_VS_GPU_COMPILED = {
         torch.float16: {"rtol": 1.9e-2, "atol": 1.5e-2},
         torch.float32: {"rtol": 2e-2, "atol": 1.7e-2},
     },
+    # Mirrors eager ACCURACY_OVERRIDES_VS_GPU; op-wide key also applies to
+    # _math.
+    "nn.functional.scaled_dot_product_attention": {
+        torch.bfloat16: {"rtol": 5.8e-1, "atol": 6.7e-1},
+        torch.float16: {"rtol": 3.6e-1, "atol": 8.3e-1},
+        torch.float32: {"rtol": 4.9e-1, "atol": 6.5e-1},
+    },
     "norm": {
         torch.complex64: {"rtol": 5.7e-6},
         torch.float32: {"rtol": 4.9e-6},
