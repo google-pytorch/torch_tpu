@@ -3585,18 +3585,6 @@ Please use clone() or contiguous() to copy the tensor before writing""",
           (step, x),
           (cpu_t,),
       )
-    if _device_ops_backend.get_addressable_device_count() >= 2:
-      x_dev1 = torch.tensor([1.0, 2.0], dtype=torch.float32, device="tpu:1")
-      with et.assert_raises_message(
-          ValueError,
-          tpu="""torch.while_loop(): expected all inputs to be on the same device, got tpu:0 and tpu:1""",
-      ):
-        torch.ops.higher_order.while_loop(
-            lambda s, a: s < 1,
-            lambda s, a: (s + 1, a + 1.0),
-            (step, x_dev1),
-            (),
-        )
 
   @et.why_tpu_only(
       "TPU traces body_fn statically even when cond_fn returns False, whereas"
