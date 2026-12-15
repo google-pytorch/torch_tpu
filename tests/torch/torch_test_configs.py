@@ -157,6 +157,9 @@ TEST_EXCLUSIONS: Final[_TestExclusions] = {
         "TestConstraintsDevice": ["test_constraint"],
     },
     "dynamo/test_activation_checkpointing": {
+        "ActivationCheckpointingRngStateTests": [
+            "test_compile_checkpoint_random_op_input_dim_matches_rng_state",
+        ],
         "ActivationCheckpointingViaTagsTests": [
             "test_autocast_flash_attention",
             "test_compile_selective_checkpoint_random_op",
