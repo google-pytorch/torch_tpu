@@ -6881,11 +6881,6 @@ _COMPILED_DENY_LIST_PT_2_14_PLUS: tuple[str, ...] = (
 _COMPILED_DENY_LIST: frozenset[str] = frozenset(
     [
         ####
-        # TODO: Unsupported CVT X64 expansion from c64[] to c128[]
-        #  Likely only shows in compiled mode due to optimization level
-        #  difference
-        "addcdiv",
-        ####
         # TODO: dynamo assert _PyEval_EvalFrameDefault is EMPTY
         #  Unclear if these are dynamo bugs or due to the special dynamo flags
         #  we set in our backend.

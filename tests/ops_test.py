@@ -835,6 +835,12 @@ ACCURACY_OVERRIDES_VS_GPU_COMPILED = {
         torch.int8: {"rtol": 2.8e-5},
         torch.uint8: {"rtol": 2.8e-5},
     },
+    # TODO(b/584809741): Investigate compiled addcdiv low-precision drift vs.
+    # Inductor decomposition (eager has no override).
+    "addcdiv": {
+        torch.bfloat16: {"rtol": 2e-2, "atol": 2.9e-2},
+        torch.float16: {"rtol": 4.9e-3, "atol": 6.5e-3},
+    },
     "addcmul": {
         torch.float16: {"rtol": 1.4e-3, "atol": 1.2e-3},
     },
@@ -1736,7 +1742,25 @@ class TestOps(op_testing.OpInfoTestBase):
     self.do_test_op("add")
 
   def test_addcdiv(self):
-    self.do_test_op("addcdiv")
+    self.do_test_op(
+        "addcdiv",
+        # Eager CUDA rejects bool (TorchTPU matches eager); compiled
+        # CUDA/Inductor widens via decomposition (see b/589910660).
+        exclude_dtypes=_if_tpu_vs_gpu_compiled((torch.bool,), ()),
+        exclude_inplace_dtypes=_if_tpu_vs_gpu_compiled((torch.bool,), ()),
+        # Under torch.compile, integer addcdiv_ decomposes to float division
+        # and casts inf/nan from division by zero back to int (undefined
+        # overflow where CUDA and XLA diverge; see b/589923495).
+        skip_if=lambda variant, op_input: (
+            op_testing.is_tpu_vs_gpu_compiled()
+            and variant == OpVariant.INPLACE
+            and isinstance(op_input.input_value, torch.Tensor)
+            and op_input.input_value.dtype in _INTEGER_DTYPES
+            and len(op_input.args) >= 2
+            and isinstance(op_input.args[1], torch.Tensor)
+            and bool(torch.any(torch.eq(op_input.args[1], 0)))
+        ),
+    )
 
   def test_addcmul(self):
     self.do_test_op(
