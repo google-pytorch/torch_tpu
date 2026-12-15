@@ -126,7 +126,8 @@ class _ProcessGroupState:
       return True
     # The pending request of another rank claims collectives of the process
     # group, but not exactly the same ones or not with the same fingerprint.
-    return self._expected_claim not in (None, claim)
+    expected = self._expected_claim
+    return expected is not None and expected != claim
 
   def set_claim(
       self,
@@ -642,6 +643,8 @@ class _RejectionHistory:
     closed as well. A closed rejected cluster part stays closed for requests
     that keep the contract of `CollectiveHandshakeConsensus.submit`.
     """
+    if not self._rejected_parts:
+      return
     # TODO: b/553328238 - This is suboptimal. The cost is quadratic in the
     # number of rejected cluster parts that are kept. Follow-up changes will
     # look into reducing it.
@@ -735,10 +738,12 @@ def _mismatch_rule_applies(request: _RequestWithProcessGroupClaims) -> bool:
   Args:
     request: A request, pending or not.
   """
-  return any(
-      process_group_claim.state.mismatch_rule_applies(process_group_claim.claim)
-      for process_group_claim in request.process_group_claims
-  )
+  for process_group_claim in request.process_group_claims:
+    if process_group_claim.state.mismatch_rule_applies(
+        process_group_claim.claim
+    ):
+      return True
+  return False
 
 
 def _agreement_rule_applies(
@@ -942,18 +947,18 @@ class CollectiveHandshakeConsensus:
     """
     self._validate(request)
     request_with_claims = self._with_process_group_claims(request)
-    responses: dict[int, CollectiveHandshakeResponse] = {}
     # R1 is checked before the request becomes pending. A pending request that
     # R1 applies to would break R2. This is because R2 assumes that the pending
     # requests on a process group all make the same claim.
     if _mismatch_rule_applies(request_with_claims):
-      responses[request.rank] = self._reject(request_with_claims)
+      responses = {request.rank: self._reject(request_with_claims)}
       # The arriving request got a rejection. R1 may now apply to the pending
       # cluster parts that claim the same collectives as the arriving request.
       responses.update(self._apply_mismatch_rule())
+      responses.update(self._apply_rules())
     else:
       self._pending.add_request_and_claimant(request_with_claims)
-    responses.update(self._apply_rules())
+      responses = self._apply_rules()
     # Keeps the history from growing with every rejected request.
     self._rejections.forget_rejected_parts_without_lagging_ranks()
     return responses
