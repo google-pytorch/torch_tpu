@@ -2257,6 +2257,12 @@ class CompiledExecutableRunner {
     // current state tensors to the executable's input arguments, run PJRT
     // execution, and atomically update each generator's state tensor with the
     // trailing state outputs produced by the compiled graph.
+    const size_t num_gens = generators.size();
+    const size_t num_outputs = executable_->output_shapes().size();
+    TT_CHECK_THROW(num_outputs >= num_gens, error::kInvalidArgument)
+        << "expected compiled executable to return at least " << num_gens
+        << " generator state outputs, got " << num_outputs;
+
     std::vector<at::Tensor> outputs;
     size_t user_outputs_count = 0;
     {
@@ -2289,7 +2295,9 @@ class CompiledExecutableRunner {
       outputs = ExecuteCompiledModel(executable_, argument_tensor_ptrs,
                                      exec_output_shapes);
 
-      const size_t num_gens = generators.size();
+      ABSL_DCHECK_GE(outputs.size(), num_gens)
+          << "ExecuteCompiledModel returned fewer outputs than "
+             "executable_->output_shapes(). This is a TorchTPU bug.";
       user_outputs_count = outputs.size() - num_gens;
       for (size_t i = 0; i < num_gens; ++i) {
         PySetDeviceStateTensor(generators[i],
