@@ -120,6 +120,9 @@ absl::Status TransposeToRowMajorDest(at::Tensor& src, at::Tensor& dest) {
 #if TT_TORCH_VERSION_GE(2, 16)
     case at::ScalarType::Float8_e5m3fnu:
 #endif
+#if TT_HAS_FLOAT6_E2M3FN_X4
+    case at::ScalarType::Float6_e2m3fn_x4:
+#endif
     // go/keep-sorted start
     case at::ScalarType::Bits16:
     case at::ScalarType::Bits1x8:

@@ -157,7 +157,10 @@ torch_tpu_cc_test(
     srcs = ["dtype_test.cc"],
     deps = [
         ":dtype",
+        ":error_utils",
+        ":macro_utils",
         "//csrc/common:oss_test_main",
+        "//shims/torch/c10/core:base_headers",
         "@llvm-project//mlir:IR",
         "@stablehlo//stablehlo/integrations/cpp/builder:attr_type_builder_util",
     ],
@@ -898,6 +901,7 @@ torch_tpu_cc_library(
     hdrs = ["macro_utils.h"],
     deps = [
         "//shims/torch:torch_headers",
+        "//shims/torch/torch/headeronly:torch_headeronly",
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/strings:string_view",
     ],

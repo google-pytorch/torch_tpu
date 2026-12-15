@@ -81,18 +81,30 @@ TEST(ValidateShellDtypeCastTest, SameDtypeAllowed) {
 
 TEST(ValidateShellDtypeCastTest, CastToOrFromShellDtypeRejected) {
   const std::vector<at::ScalarType> uncastable_shell_types = {
-      at::ScalarType::Bits1x8,        at::ScalarType::Bits2x4,
-      at::ScalarType::Bits4x2,        at::ScalarType::Bits8,
-      at::ScalarType::Bits16,         at::ScalarType::UInt1,
-      at::ScalarType::UInt2,          at::ScalarType::UInt3,
-      at::ScalarType::UInt4,          at::ScalarType::UInt5,
-      at::ScalarType::UInt6,          at::ScalarType::UInt7,
-      at::ScalarType::Int1,           at::ScalarType::Int2,
-      at::ScalarType::Int3,           at::ScalarType::Int4,
-      at::ScalarType::Int5,           at::ScalarType::Int6,
+      at::ScalarType::Bits1x8,
+      at::ScalarType::Bits2x4,
+      at::ScalarType::Bits4x2,
+      at::ScalarType::Bits8,
+      at::ScalarType::Bits16,
+      at::ScalarType::UInt1,
+      at::ScalarType::UInt2,
+      at::ScalarType::UInt3,
+      at::ScalarType::UInt4,
+      at::ScalarType::UInt5,
+      at::ScalarType::UInt6,
+      at::ScalarType::UInt7,
+      at::ScalarType::Int1,
+      at::ScalarType::Int2,
+      at::ScalarType::Int3,
+      at::ScalarType::Int4,
+      at::ScalarType::Int5,
+      at::ScalarType::Int6,
       at::ScalarType::Int7,
 #if TT_TORCH_VERSION_GE(2, 16)
       at::ScalarType::Float8_e5m3fnu,
+#endif
+#if TT_HAS_FLOAT6_E2M3FN_X4
+      at::ScalarType::Float6_e2m3fn_x4,
 #endif
   };
   for (at::ScalarType shell_type : uncastable_shell_types) {

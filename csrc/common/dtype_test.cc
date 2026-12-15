@@ -16,6 +16,9 @@
 
 #include "csrc/common/dtype.h"
 
+#include "c10/core/ScalarType.h"      // IWYU pragma: keep
+#include "csrc/common/error_utils.h"  // IWYU pragma: keep
+#include "csrc/common/macro_utils.h"
 #include "gtest/gtest.h"
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/MLIRContext.h"
@@ -97,6 +100,16 @@ TEST(DtypeTest, FormatElementTypeForErrorMlirType) {
   EXPECT_EQ(FormatElementTypeForError(mlir::NoneType::get(&ctx)),
             "unsupported dtype");
 }
+
+#if TT_HAS_FLOAT6_E2M3FN_X4
+TEST(DtypeTest, Float6E2m3fnX4) {
+  auto elem_type =
+      ConvertTo<mlir::ElementType>(at::ScalarType::Float6_e2m3fn_x4);
+  EXPECT_EQ(elem_type.status().code(), error::kPythonNotImplementedError);
+  EXPECT_EQ(ToAccumulateType(at::ScalarType::Float6_e2m3fn_x4),
+            at::ScalarType::Float);
+}
+#endif
 
 }  // namespace
 }  // namespace torch_tpu
