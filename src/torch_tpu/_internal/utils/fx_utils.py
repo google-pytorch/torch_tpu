@@ -19,6 +19,34 @@ from collections.abc import Collection, Iterator
 import torch
 
 
+def get_subgraph_modules(
+    module: torch.fx.GraphModule | None, node: torch.fx.Node
+) -> Iterator[torch.fx.GraphModule]:
+  """Yields `GraphModule` subgraphs referenced by a higher-order op `node`.
+
+  Args:
+    module: Owning `GraphModule` used to resolve `get_attr` subgraph targets, or
+      `None`, in which case no subgraphs are yielded.
+    node: FX `Node` whose higher-order op inputs are inspected.
+
+  Yields:
+    Each resolved `GraphModule` referenced by `node`.
+  """
+  if module is None or not isinstance(
+      node.target, torch._ops.HigherOrderOperator  # pylint: disable=protected-access
+  ):
+    return
+  for arg in node.all_input_nodes:
+    if arg.op != "get_attr" or not arg.target:
+      continue
+    try:
+      submod = module.get_submodule(str(arg.target))
+    except AttributeError:
+      continue
+    if isinstance(submod, torch.fx.GraphModule):
+      yield submod
+
+
 def iter_tensor_get_attrs(
     gm_or_graph: torch.fx.GraphModule | torch.fx.Graph,
     skip_targets: Collection[str] = (),

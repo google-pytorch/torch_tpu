@@ -46,6 +46,7 @@ from torch.fx.passes import graph_transform_observer
 from torch.fx.passes.split_module import split_module
 from torch.utils import _pytree as pytree
 from torch_tpu._internal import env
+from torch_tpu._internal import errors as tt_errors
 from torch_tpu._internal.compile import compiler
 from torch_tpu._internal.compile import torch_tpu_compiled_executable
 from torch_tpu._internal.compile import tpu_torch_compile
@@ -250,6 +251,22 @@ def _collect_namedtuple_types(
       _collect_namedtuple_types(elem, seen)
 
 
+class _NamedtupleAdditionalGlobals:
+  """Picklable `CodeGen.additional_globals` callable for namedtuple outputs."""
+
+  def __init__(
+      self,
+      orig_fn: Callable[[], list[tuple[str, Any]]] | None,
+      extra_globals: list[tuple[str, Any]],
+  ):
+    self.orig_fn = orig_fn
+    self.extra_globals = extra_globals
+
+  def __call__(self) -> list[tuple[str, Any]]:
+    base = list(self.orig_fn()) if self.orig_fn is not None else []
+    return base + self.extra_globals
+
+
 # TODO: b/576283069 - Remove once minimum OSS PyTorch is >= 2.12.0.
 def _register_output_namedtuple_globals(gm: torch.fx.GraphModule) -> None:
   """Registers namedtuple output types in the FX graph's codegen globals.
@@ -267,10 +284,20 @@ def _register_output_namedtuple_globals(gm: torch.fx.GraphModule) -> None:
     return
 
   codegen = gm.graph._codegen  # pylint: disable=protected-access
-  orig_additional_globals = codegen.additional_globals
+  orig_additional_globals = codegen.__dict__.get("additional_globals")
+  if isinstance(orig_additional_globals, _NamedtupleAdditionalGlobals):
+    orig_additional_globals = orig_additional_globals.orig_fn
+  elif (
+      orig_additional_globals is None
+      and type(codegen).additional_globals
+      is not torch.fx.graph.CodeGen.additional_globals
+  ):
+    orig_additional_globals = functools.partial(
+        type(codegen).additional_globals, codegen
+    )
   extra_globals = [(cls.__name__, cls) for cls in namedtuple_types]
-  codegen.additional_globals = (
-      lambda: list(orig_additional_globals()) + extra_globals
+  codegen.additional_globals = _NamedtupleAdditionalGlobals(
+      orig_additional_globals, extra_globals
   )
 
 
@@ -389,6 +416,99 @@ _NON_CONSTANT_OP_TAGS = frozenset({
 })
 
 
+@dataclasses.dataclass(frozen=True)
+class _SubgraphOpInfo:
+  """Aggregated operator tags and internal RNG devices for a subgraph."""
+
+  tags: frozenset[Any]
+  rng_devices: frozenset[str | None]
+
+
+def _node_subgraph_op_info(
+    module: torch.fx.GraphModule | None,
+    node: torch.fx.Node,
+    cache: MutableMapping[torch.fx.GraphModule, _SubgraphOpInfo],
+) -> _SubgraphOpInfo:
+  """Returns op tags and RNG devices across `node` and its nested subgraphs.
+
+  Args:
+    module: Owning `GraphModule` for resolving nested subgraphs, or `None` to
+      inspect only `node` directly without descending into subgraphs.
+    node: FX `Node` to inspect.
+    cache: Per-traversal memoization map from `GraphModule` to subgraph info.
+
+  Returns:
+    Aggregated `_SubgraphOpInfo` covering `node` and any resolved subgraphs.
+  """
+  direct_tags = getattr(node.target, "tags", ())
+  tags: set[Any] = set(direct_tags)
+  rng_devices: set[str | None] = set()
+  if torch.Tag.nondeterministic_seeded in direct_tags:
+    rng_devices.update(_tensor_device_types(node) or (None,))
+  for submod in fx_utils.get_subgraph_modules(module, node):
+    cached = cache.get(submod)
+    if cached is None:
+      sub_tags: set[Any] = set()
+      sub_rng_devices: set[str | None] = set()
+      for sub_node in submod.graph.nodes:
+        if sub_node.op in ("placeholder", "get_attr", "output"):
+          continue
+        info = _node_subgraph_op_info(submod, sub_node, cache)
+        sub_tags.update(info.tags)
+        sub_rng_devices.update(info.rng_devices)
+      cached = _SubgraphOpInfo(frozenset(sub_tags), frozenset(sub_rng_devices))
+      cache[submod] = cached
+    tags.update(cached.tags)
+    rng_devices.update(cached.rng_devices)
+  return _SubgraphOpInfo(frozenset(tags), frozenset(rng_devices))
+
+
+def _node_op_tags(
+    module: torch.fx.GraphModule | None,
+    node: torch.fx.Node,
+    subgraph_cache: MutableMapping[torch.fx.GraphModule, _SubgraphOpInfo],
+) -> Collection[Any]:
+  """Returns op tags on `node` and recursively on any `GraphModule` subgraphs.
+
+  Args:
+    module: Owning `GraphModule` for resolving nested subgraphs, or `None` to
+      inspect only `node` directly.
+    node: FX `Node` to inspect.
+    subgraph_cache: Memoization map reused across sibling nodes.
+
+  Returns:
+    Collection of operator tags found on `node` and its nested subgraphs.
+  """
+  return _node_subgraph_op_info(module, node, subgraph_cache).tags
+
+
+def _node_rng_devices(
+    module: torch.fx.GraphModule | None,
+    node: torch.fx.Node,
+    node_device: _Device | None,
+    subgraph_cache: MutableMapping[torch.fx.GraphModule, _SubgraphOpInfo],
+) -> tuple[str | None, ...]:
+  """Returns RNG stream device(s) ordered by `node` and its nested subgraphs.
+
+  Args:
+    module: Owning `GraphModule` for resolving nested subgraphs, or `None` to
+      inspect only `node` directly.
+    node: FX `Node` to inspect.
+    node_device: Fallback partition device assigned to `node`, or `None` to
+      preserve `None` for internal seeded ops without inferred tensor devices.
+    subgraph_cache: Memoization map reused across sibling nodes.
+
+  Returns:
+    Sorted tuple of normalized device strings (or `None`) whose RNG streams are
+    affected by `node`.
+  """
+  info = _node_subgraph_op_info(module, node, subgraph_cache)
+  if torch.Tag.nondeterministic_seeded not in info.tags:
+    return ()
+  resolved = {node_device if dev is None else dev for dev in info.rng_devices}
+  return tuple(sorted(resolved, key=lambda d: "" if d is None else str(d)))
+
+
 def _tensor_device_types(node: torch.fx.Node) -> Set[str]:
   """Returns the device types of the tensors in the value of `node`."""
   return {
@@ -405,11 +525,12 @@ def _assign_devices(
 
   Nodes that produce CPU tensors run eagerly on CPU, as do nodes that produce no
   tensors from CPU tensors or values computed on CPU, e.g. `.item()` and
-  arithmetic on its result. Other nodes that produce tensors, or that have no
-  value metadata, run on TPU. Expressions computed only from `get_attr`
-  constants are unconstrained since TPU programs embed constants, as are other
-  nodes that touch no tensors, such as SymInt arithmetic. An unconstrained node
-  runs on CPU if any of its users does.
+  arithmetic on its result, and non-constant ops that produce no tensors (such
+  as scalar-only random or data-dependent higher-order ops). Other nodes that
+  produce tensors, or that have no value metadata, run on TPU. Expressions
+  computed only from `get_attr` constants are unconstrained since TPU programs
+  embed constants, as are other nodes that touch no tensors, such as SymInt
+  arithmetic. An unconstrained node runs on CPU if any of its users does.
 
   Tensors offloaded by `torch.ops.ao.offload`, and tensors computed from them,
   also run on TPU: fake tensors report them as CPU tensors, but TPU programs
@@ -427,10 +548,12 @@ def _assign_devices(
   constants = set()
   pinned_host = set()
   devices: dict[torch.fx.Node, _Device | None] = {}
+  subgraph_op_info_cache: dict[torch.fx.GraphModule, _SubgraphOpInfo] = {}
   for node in graph.nodes:
     if node.op in ("placeholder", "output"):
       continue
     outputs = _tensor_device_types(node)
+    op_tags = _node_op_tags(graph.owning_module, node, subgraph_op_info_cache)
     op = getattr(node.target, "overloadpacket", node.target)
     if (offload is not None and op is offload) or (
         _Device.CPU in outputs
@@ -448,9 +571,7 @@ def _assign_devices(
         node.all_input_nodes
         and constants.issuperset(node.all_input_nodes)
         and len(inputs | outputs) <= 1
-        and not _NON_CONSTANT_OP_TAGS.intersection(
-            getattr(node.target, "tags", ())
-        )
+        and not _NON_CONSTANT_OP_TAGS.intersection(op_tags)
     ):
       constants.add(node)
       devices[node] = None
@@ -459,6 +580,7 @@ def _assign_devices(
         and (
             _Device.CPU in inputs
             or _Device.CPU in map(devices.get, node.all_input_nodes)
+            or bool(_NON_CONSTANT_OP_TAGS.intersection(op_tags))
         )
     ):
       devices[node] = _Device.CPU
@@ -760,6 +882,7 @@ class _SplitCompiledExecutable(CompiledArtifact):
       recompile_fn: Callable[[], "_SplitCompiledExecutable"] | None = None,
       pg_to_num_collectives: Mapping[ProcessGroupId, int] | None = None,
       graph_module_str: str | None = None,
+      has_tpu_subgraph_rng: bool = False,
   ):
     """Initializes a _SplitCompiledExecutable.
 
@@ -770,6 +893,8 @@ class _SplitCompiledExecutable(CompiledArtifact):
         this executable.
       graph_module_str: The optional unpartitioned graph module string for
         logging.
+      has_tpu_subgraph_rng: Whether any non-compiled partition contains a HOP
+        subgraph drawing TPU RNG.
     """
     super().__init__()
     self.recompile_fn = recompile_fn
@@ -777,6 +902,7 @@ class _SplitCompiledExecutable(CompiledArtifact):
         pg_to_num_collectives if pg_to_num_collectives else {}
     )
     self._graph_module_str = graph_module_str
+    self._has_tpu_subgraph_rng = has_tpu_subgraph_rng
 
     self._split_gm = target
 
@@ -817,21 +943,28 @@ class _SplitCompiledExecutable(CompiledArtifact):
     containing:
       1. A callable (_unpickle_split_compiled_executable) that can be called to
          recreate the object.
-      2. A tuple of arguments containing target, recompile_fn,
-         pg_to_num_collectives, and graph_module_str.
+      2. A tuple of arguments containing target (a split `GraphModule` or
+         `GraphPickler`-serialized `bytes`), recompile_fn,
+         pg_to_num_collectives, graph_module_str, and has_tpu_subgraph_rng.
 
     Returns:
       A tuple (callable, args_tuple) used by the pickle module to
       serialize the object.
     """
     self.resolve()
+    serialized_target: torch.fx.GraphModule | bytes = (
+        _pickle_split_gm(self._split_gm)
+        if _has_higher_order_op(self._split_gm)
+        else self._split_gm
+    )
     return (
         _unpickle_split_compiled_executable,
         (
-            self._split_gm,
+            serialized_target,
             self.recompile_fn,
             self.pg_to_num_collectives,
             self._graph_module_str,
+            self._has_tpu_subgraph_rng,
         ),
     )
 
@@ -862,7 +995,7 @@ class _SplitCompiledExecutable(CompiledArtifact):
     ]
 
   def updates_default_generator_state(self) -> bool:
-    return any(
+    return self._has_tpu_subgraph_rng or any(
         exe.updates_default_generator_state()
         for exe in self.compiled_executables
     )
@@ -888,11 +1021,56 @@ class _SplitCompiledExecutable(CompiledArtifact):
     return ":".join(value for value in values if value)
 
 
+def _has_higher_order_op(module: torch.nn.Module) -> bool:
+  """Returns whether `module` or any nested `GraphModule` invokes a HOP."""
+  for mod in module.modules():
+    if isinstance(mod, torch.fx.GraphModule):
+      if any(
+          isinstance(node.target, torch._ops.HigherOrderOperator)  # pylint: disable=protected-access
+          for node in mod.graph.nodes
+      ):
+        return True
+  return False
+
+
+def _pickle_split_gm(split_gm: torch.fx.GraphModule) -> bytes:
+  """Pickles `split_gm` structurally via `GraphPickler` (no re-tracing)."""
+  # TODO: b/576283069 - Remove GraphPickler serialization once minimum OSS
+  # PyTorch handles `Proxy` inputs to HOPs in `GraphModule.__reduce__`.
+  # Standard `GraphModule.__reduce__` reconstructs graphs by symbolically
+  # re-tracing generated Python source with `torch.fx.Proxy` arguments, which
+  # fails on PyTorch builds whose `validate_subgraph_args_types` rejects
+  # `Proxy` inputs to higher-order ops (such as `torch.cond`).
+  # Retain only `stack_trace` metadata (matching `GraphModule.__reduce__`).
+  options = _graph_pickler.Options(
+      ops_filter=None,
+      node_metadata_key_filter=lambda k: k == "stack_trace",
+  )
+  return _graph_pickler.GraphPickler.dumps(split_gm, options)
+
+
+def _unpickle_split_gm(data: bytes) -> torch.fx.GraphModule:
+  """Restores a `GraphPickler`-serialized `split_gm` and recompiles it."""
+  fake_mode = FakeTensorMode(shape_env=symbolic_shapes.ShapeEnv())
+  split_gm = _graph_pickler.GraphPickler.loads(data, fake_mode)
+  tt_errors.internal_check(
+      isinstance(split_gm, torch.fx.GraphModule),
+      f"expected GraphModule, got {type(split_gm).__name__}",
+  )
+  assert isinstance(split_gm, torch.fx.GraphModule)
+  for mod in split_gm.modules():
+    if isinstance(mod, torch.fx.GraphModule):
+      _register_output_namedtuple_globals(mod)
+      mod.recompile()
+  return split_gm
+
+
 def _unpickle_split_compiled_executable(
-    target: torch.fx.GraphModule,
+    target: torch.fx.GraphModule | bytes,
     recompile_fn: Callable[[], "_SplitCompiledExecutable"] | None = None,
     pg_to_num_collectives: Mapping[ProcessGroupId, int] | None = None,
     graph_module_str: str | None = None,
+    has_tpu_subgraph_rng: bool = False,
 ) -> _SplitCompiledExecutable:
   """Reconstructs a _SplitCompiledExecutable from target.
 
@@ -900,19 +1078,24 @@ def _unpickle_split_compiled_executable(
   _SplitCompiledExecutable.__reduce__, enabling the object to be unpickled.
 
   Args:
-    target: The split GraphModule.
+    target: The split GraphModule, or `GraphPickler`-serialized bytes.
     recompile_fn: Callable for recompiling the graph.
     pg_to_num_collectives: The mapping of process groups to collective counts.
     graph_module_str: The optional unpartitioned graph module string.
+    has_tpu_subgraph_rng: Whether any non-compiled partition contains a HOP
+      subgraph drawing TPU RNG.
 
   Returns:
     A deserialized _SplitCompiledExecutable instance.
   """
+  if isinstance(target, bytes):
+    target = _unpickle_split_gm(target)
   return _SplitCompiledExecutable(
       target=target,
       recompile_fn=recompile_fn,
       pg_to_num_collectives=pg_to_num_collectives,
       graph_module_str=graph_module_str,
+      has_tpu_subgraph_rng=has_tpu_subgraph_rng,
   )
 
 
@@ -928,15 +1111,7 @@ def _format_node(node: torch.fx.Node) -> str:
 
 def _calls_subgraph(module: torch.fx.GraphModule, node: torch.fx.Node) -> bool:
   """Returns whether `node` of `module` is a higher-order op with a subgraph."""
-  if not isinstance(node.target, torch._ops.HigherOrderOperator):  # pylint: disable=protected-access
-    return False
-  return any(
-      arg.op == "get_attr"
-      and isinstance(
-          getattr(module, str(arg.target), None), torch.fx.GraphModule
-      )
-      for arg in node.all_input_nodes
-  )
+  return any(fx_utils.get_subgraph_modules(module, node))
 
 
 def _unpacks_container(node: torch.fx.Node) -> bool:
@@ -1147,6 +1322,8 @@ class SplitCompiler(compiler.Compiler):
     # after its DAG inputs.
     stages: dict[torch.fx.Node, _ScheduledStage] = {}
     last_random_ops = {}
+    subgraph_op_info_cache: dict[torch.fx.GraphModule, _SubgraphOpInfo] = {}
+    has_tpu_subgraph_rng = False
     # Maps device-agnostic nodes to the partition id at their position.
     deferred = {}
     for node in graph_module.graph.nodes:
@@ -1156,10 +1333,15 @@ class SplitCompiler(compiler.Compiler):
 
       device = devices[node]
       inputs = list(node.all_input_nodes)
-      if torch.Tag.nondeterministic_seeded in getattr(node.target, "tags", ()):
+      rng_devs = _node_rng_devices(
+          graph_module, node, device, subgraph_op_info_cache
+      )
+      if device == _Device.CPU and _Device.TPU in rng_devs:
+        has_tpu_subgraph_rng = True
+      for rng_dev in rng_devs:
         # Random ops on each device keep their order to draw the same values.
-        inputs.append(last_random_ops.get(device))
-        last_random_ops[device] = node
+        inputs.append(last_random_ops.get(rng_dev))
+        last_random_ops[rng_dev] = node
       stage = _ScheduledStage.after(stages[n] for n in inputs if n in stages)
       # `device` is None for unconstrained constants / SymInt ops (`deferred`).
       if device is not None:
@@ -1305,6 +1487,7 @@ class SplitCompiler(compiler.Compiler):
     return _SplitCompiledExecutable(
         target=split_gm,
         graph_module_str=graph_module.print_readable(print_output=False),
+        has_tpu_subgraph_rng=has_tpu_subgraph_rng,
     )
 
   def __call__(

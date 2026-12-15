@@ -16,15 +16,18 @@ import collections
 from collections.abc import Callable, Iterator
 import contextlib
 import gc
+import operator
 import pickle
 import re
-from typing import Any
+from typing import Any, NamedTuple
 import unittest.mock
 from absl import logging
 from absl.testing import absltest
 from absl.testing import parameterized
 import torch
+from torch._subclasses import fake_tensor as fake_tensor_mod
 from torch.fx.experimental import proxy_tensor
+from torch.fx.experimental import symbolic_shapes
 from torch.utils import checkpoint
 from torch_tpu._internal.compile import compiler
 from torch_tpu._internal.compile import split_compiler
@@ -33,6 +36,11 @@ from torch_tpu._internal.distributed import collective_ops
 from torch_tpu._internal.distributed import spmd_util
 from torch_tpu._internal.utils import test_utils as utils
 from tests import seed_test_utils
+
+
+class _PicklablePairOutput(NamedTuple):
+  sum: torch.Tensor
+  diff: torch.Tensor
 
 
 class SplitCompileTest(seed_test_utils.RepeatableTest):
@@ -565,6 +573,153 @@ class SplitCompileTest(seed_test_utils.RepeatableTest):
         res = torch.compile(f, backend="tpu", fullgraph=True)(x.to("tpu"), arg)
         utils.assert_close(res.cpu(), f(x, arg))
 
+  def test_split_graph_cross_device_subgraph_rng_ordering(self):
+    # A higher-order op returning CPU tensors whose subgraph calls TPU RNG
+    # must still chain onto the TPU RNG stream so earlier TPU RNG runs before it
+    # and later TPU RNG runs after it.
+    def fn(pred, x):
+      r1 = torch.rand((4,), device=x.device)
+      cond_out = torch.cond(
+          pred,
+          lambda t: (torch.rand((4,), device=t.device) + t).cpu(),
+          lambda t: torch.zeros((4,), dtype=t.dtype, device="cpu") + t.cpu(),
+          (x,),
+      )
+      r2 = torch.rand((4,), device=x.device)
+      return r1, cond_out, r2
+
+    pred_cpu = torch.tensor(True, dtype=torch.bool, device="cpu")
+    x_tpu = torch.ones((4,), dtype=torch.float32, device="tpu")
+
+    with torch._subclasses.fake_tensor.FakeTensorMode() as fake_mode:
+      fake_pred = fake_mode.from_tensor(pred_cpu, static_shapes=True)
+      fake_x = fake_mode.from_tensor(x_tpu, static_shapes=True)
+      traced = proxy_tensor.make_fx(fn, tracing_mode="fake")(fake_pred, fake_x)
+      devices = split_compiler._assign_devices(traced.graph)
+      cond_nodes = [
+          n
+          for n in traced.graph.nodes
+          if n.target is torch.ops.higher_order.cond
+      ]
+      self.assertLen(cond_nodes, 1)
+      self.assertEqual(devices[cond_nodes[0]], split_compiler._Device.CPU)
+      self.assertEqual(
+          split_compiler._node_rng_devices(
+              traced, cond_nodes[0], devices[cond_nodes[0]], {}
+          ),
+          (split_compiler._Device.TPU,),
+      )
+
+      compiled_exe = split_compiler.SplitCompiler(compiler.StaticCompiler())(
+          traced, (fake_pred, fake_x)
+      )
+      self.assertGreaterEqual(len(list(compiled_exe._split_gm.children())), 3)  # pylint: disable=protected-access
+      self.assertTrue(compiled_exe.updates_default_generator_state())
+      self.assertTrue(
+          pickle.loads(
+              pickle.dumps(compiled_exe)
+          ).updates_default_generator_state()
+      )
+
+    for pred_val in (True, False):
+      pred = torch.tensor(pred_val, dtype=torch.bool, device="cpu")
+      for seed in (17, 29):
+        with self.subTest(pred_val=pred_val, seed=seed):
+          torch.tpu.manual_seed(seed)
+          eager_r1, eager_cond, eager_r2 = fn(pred, x_tpu)
+          after_eager = torch.rand((4,), device="tpu").cpu()
+
+          torch.tpu.manual_seed(seed)
+          compiled_r1, compiled_cond, compiled_r2 = compiled_exe(pred, x_tpu)
+          after_compiled = torch.rand((4,), device="tpu").cpu()
+
+          utils.assert_close(compiled_r1.cpu(), eager_r1.cpu())
+          utils.assert_close(compiled_cond, eager_cond)
+          utils.assert_close(compiled_r2.cpu(), eager_r2.cpu())
+          utils.assert_close(after_compiled, after_eager)
+
+    # E2E torch.compile parity as well.
+    compiled_fn = torch.compile(
+        fn, backend="tpu", fullgraph=True, dynamic=False
+    )
+    for pred_val in (True, False):
+      pred = torch.tensor(pred_val, dtype=torch.bool, device="cpu")
+      with self.subTest(pred_val=pred_val, e2e=True):
+        torch.tpu.manual_seed(31)
+        eager_r1, eager_cond, eager_r2 = fn(pred, x_tpu)
+        after_eager = torch.rand((4,), device="tpu").cpu()
+
+        torch.tpu.manual_seed(31)
+        compiled_r1, compiled_cond, compiled_r2 = compiled_fn(pred, x_tpu)
+        after_compiled = torch.rand((4,), device="tpu").cpu()
+
+        utils.assert_close(compiled_r1.cpu(), eager_r1.cpu())
+        utils.assert_close(compiled_cond, eager_cond)
+        utils.assert_close(compiled_r2.cpu(), eager_r2.cpu())
+        utils.assert_close(after_compiled, after_eager)
+
+  def test_split_graph_subgraph_only_rng_reports_stateful(self):
+    # Verify `_has_tpu_subgraph_rng` alone makes `updates_default_generator_state()`
+    # True (including across pickle) when no compiled TPU partition uses RNG.
+    def cond_only_fn(pred, x):
+      shifted = x + 1.0
+      return torch.cond(
+          pred,
+          lambda t: (torch.rand((4,), device=t.device) + t).cpu(),
+          lambda t: torch.zeros((4,), dtype=t.dtype, device="cpu") + t.cpu(),
+          (shifted,),
+      )
+
+    pred_cpu = torch.tensor(True, dtype=torch.bool, device="cpu")
+    x_tpu = torch.ones((4,), dtype=torch.float32, device="tpu")
+
+    with torch._subclasses.fake_tensor.FakeTensorMode() as fake_mode:
+      fake_pred = fake_mode.from_tensor(pred_cpu, static_shapes=True)
+      fake_x = fake_mode.from_tensor(x_tpu, static_shapes=True)
+      traced_cond_only = proxy_tensor.make_fx(
+          cond_only_fn, tracing_mode="fake"
+      )(fake_pred, fake_x)
+      cond_only_exe = split_compiler.SplitCompiler(compiler.StaticCompiler())(
+          traced_cond_only, (fake_pred, fake_x)
+      )
+      self.assertNotEmpty(cond_only_exe.compiled_executables)
+      self.assertTrue(
+          all(
+              not exe.updates_default_generator_state()
+              for exe in cond_only_exe.compiled_executables
+          )
+      )
+      self.assertTrue(cond_only_exe.updates_default_generator_state())
+      self.assertTrue(
+          pickle.loads(
+              pickle.dumps(cond_only_exe)
+          ).updates_default_generator_state()
+      )
+
+    compiled_cond_only = torch.compile(
+        cond_only_fn, backend="tpu", fullgraph=True, dynamic=False
+    )
+    for pred_val in (True, False):
+      pred = torch.tensor(pred_val, dtype=torch.bool, device="cpu")
+      for seed in (41, 53):
+        with self.subTest(pred_val=pred_val, seed=seed):
+          torch.tpu.manual_seed(seed)
+          eager_cond = cond_only_fn(pred, x_tpu)
+          after_eager = torch.rand((4,), device="tpu").cpu()
+
+          torch.tpu.manual_seed(seed)
+          direct_cond = cond_only_exe(pred, x_tpu)
+          after_direct = torch.rand((4,), device="tpu").cpu()
+
+          torch.tpu.manual_seed(seed)
+          compiled_cond = compiled_cond_only(pred, x_tpu)
+          after_compiled = torch.rand((4,), device="tpu").cpu()
+
+          utils.assert_close(direct_cond, eager_cond)
+          utils.assert_close(after_direct, after_eager)
+          utils.assert_close(compiled_cond, eager_cond)
+          utils.assert_close(after_compiled, after_eager)
+
 
 class SplitCompileHermeticTest(seed_test_utils.RepeatableTest):
 
@@ -746,6 +901,343 @@ class SplitCompileHermeticTest(seed_test_utils.RepeatableTest):
         pickle.UnpicklingError, r"Expected _SnapshotState, got str\."
     ):
       recompile_fn()
+
+  def test_assign_devices_collects_subgraph_op_tags_recursively(self):
+    fake_mode = torch._subclasses.fake_tensor.FakeTensorMode()
+    with fake_mode:
+      tpu_step = torch.empty((), dtype=torch.int32, device="tpu")
+      tpu_acc = torch.empty((4,), dtype=torch.float32, device="tpu")
+      tpu_pred = torch.empty((), dtype=torch.bool, device="tpu")
+      cpu_acc = torch.empty((4,), dtype=torch.float32, device="cpu")
+
+    def make_cond_gm():
+      cg = torch.fx.Graph()
+      cs = cg.placeholder("s")
+      ca = cg.placeholder("a")
+      del ca
+      p = cg.call_function(torch.ops.aten.lt.Scalar, (cs, 2))
+      p.meta["val"] = tpu_pred
+      cg.output(p)
+      return torch.fx.GraphModule(torch.nn.Module(), cg)
+
+    def make_rng_body_gm():
+      bg = torch.fx.Graph()
+      bs = bg.placeholder("s")
+      ba = bg.placeholder("a")
+      ns = bg.call_function(torch.ops.aten.add.Scalar, (bs, 1))
+      ns.meta["val"] = tpu_step
+      rnd = bg.call_function(
+          torch.ops.aten.rand.default, ((4,),), {"device": tpu_acc.device}
+      )
+      rnd.meta["val"] = tpu_acc
+      na = bg.call_function(torch.ops.aten.add.Tensor, (ba, rnd))
+      na.meta["val"] = tpu_acc
+      bg.output((ns, na))
+      return torch.fx.GraphModule(torch.nn.Module(), bg)
+
+    def make_const_body_gm():
+      bg = torch.fx.Graph()
+      bs = bg.placeholder("s")
+      ba = bg.placeholder("a")
+      ns = bg.call_function(torch.ops.aten.add.Scalar, (bs, 1))
+      ns.meta["val"] = tpu_step
+      na = bg.call_function(torch.ops.aten.add.Scalar, (ba, 1.0))
+      na.meta["val"] = tpu_acc
+      bg.output((ns, na))
+      return torch.fx.GraphModule(torch.nn.Module(), bg)
+
+    # Direct RNG while_loop with all-constant get_attr inputs flowing to CPU
+    # must stay on TPU rather than being treated as an unconstrained constant.
+    root_mod = torch.nn.Module()
+    root_mod.register_buffer("c_step", torch.zeros((), dtype=torch.int32))
+    root_mod.register_buffer("c_acc", torch.zeros((4,), dtype=torch.float32))
+    root_mod.add_module("cond_rng", make_cond_gm())
+    root_mod.add_module("body_rng", make_rng_body_gm())
+    root_mod.add_module("cond_const", make_cond_gm())
+    root_mod.add_module("body_const", make_const_body_gm())
+
+    inner_cond = make_cond_gm()
+    inner_body = make_rng_body_gm()
+    nested_body_mod = torch.nn.Module()
+    nested_body_mod.add_module("inner_cond", inner_cond)
+    nested_body_mod.add_module("inner_body", inner_body)
+    nbg = torch.fx.Graph()
+    nbs = nbg.placeholder("s")
+    nba = nbg.placeholder("a")
+    ic = nbg.get_attr("inner_cond")
+    ib = nbg.get_attr("inner_body")
+    inner_loop = nbg.call_function(
+        torch.ops.higher_order.while_loop, (ic, ib, (nbs, nba), ())
+    )
+    inner_loop.meta["val"] = (tpu_step, tpu_acc)
+    inner_s = nbg.call_function(operator.getitem, (inner_loop, 0))
+    inner_s.meta["val"] = tpu_step
+    inner_a = nbg.call_function(operator.getitem, (inner_loop, 1))
+    inner_a.meta["val"] = tpu_acc
+    nbg.output((inner_s, inner_a))
+    root_mod.add_module("nested_cond", make_cond_gm())
+    root_mod.add_module(
+        "nested_body", torch.fx.GraphModule(nested_body_mod, nbg)
+    )
+
+    g = torch.fx.Graph()
+    c_step = g.get_attr("c_step")
+    c_step.meta["val"] = tpu_step
+    c_acc = g.get_attr("c_acc")
+    c_acc.meta["val"] = tpu_acc
+
+    rng_loop = g.call_function(
+        torch.ops.higher_order.while_loop,
+        (g.get_attr("cond_rng"), g.get_attr("body_rng"), (c_step, c_acc), ()),
+    )
+    rng_loop.meta["val"] = (tpu_step, tpu_acc)
+    rng_item = g.call_function(operator.getitem, (rng_loop, 1))
+    rng_item.meta["val"] = tpu_acc
+    rng_cpu = g.call_function(
+        torch.ops.aten._to_copy.default,
+        (rng_item,),
+        {"device": torch.device("cpu")},
+    )
+    rng_cpu.meta["val"] = cpu_acc
+
+    nested_loop = g.call_function(
+        torch.ops.higher_order.while_loop,
+        (
+            g.get_attr("nested_cond"),
+            g.get_attr("nested_body"),
+            (c_step, c_acc),
+            (),
+        ),
+    )
+    nested_loop.meta["val"] = (tpu_step, tpu_acc)
+    nested_item = g.call_function(operator.getitem, (nested_loop, 1))
+    nested_item.meta["val"] = tpu_acc
+    nested_cpu = g.call_function(
+        torch.ops.aten._to_copy.default,
+        (nested_item,),
+        {"device": torch.device("cpu")},
+    )
+    nested_cpu.meta["val"] = cpu_acc
+
+    const_loop = g.call_function(
+        torch.ops.higher_order.while_loop,
+        (
+            g.get_attr("cond_const"),
+            g.get_attr("body_const"),
+            (c_step, c_acc),
+            (),
+        ),
+    )
+    const_loop.meta["val"] = (tpu_step, tpu_acc)
+    const_item = g.call_function(operator.getitem, (const_loop, 1))
+    const_item.meta["val"] = tpu_acc
+    const_cpu = g.call_function(
+        torch.ops.aten._to_copy.default,
+        (const_item,),
+        {"device": torch.device("cpu")},
+    )
+    const_cpu.meta["val"] = cpu_acc
+
+    const_tpu_loop = g.call_function(
+        torch.ops.higher_order.while_loop,
+        (
+            g.get_attr("cond_const"),
+            g.get_attr("body_const"),
+            (c_step, c_acc),
+            (),
+        ),
+    )
+    const_tpu_loop.meta["val"] = (tpu_step, tpu_acc)
+    g.output((rng_cpu, nested_cpu, const_cpu, const_tpu_loop))
+
+    gm = torch.fx.GraphModule(root_mod, g)
+    devices = split_compiler._assign_devices(gm.graph)
+
+    self.assertEqual(devices[rng_loop], split_compiler._Device.TPU)
+    self.assertEqual(devices[rng_item], split_compiler._Device.TPU)
+    self.assertEqual(devices[rng_cpu], split_compiler._Device.CPU)
+    self.assertEqual(devices[nested_loop], split_compiler._Device.TPU)
+    self.assertEqual(devices[nested_item], split_compiler._Device.TPU)
+    self.assertEqual(devices[nested_cpu], split_compiler._Device.CPU)
+    self.assertEqual(devices[const_loop], split_compiler._Device.CPU)
+    self.assertIsNone(devices[const_tpu_loop])
+
+    op_info_cache: dict[
+        torch.fx.GraphModule, split_compiler._SubgraphOpInfo
+    ] = {}
+    self.assertIn(
+        torch.Tag.nondeterministic_seeded,
+        split_compiler._node_op_tags(gm, rng_loop, op_info_cache),
+    )
+    self.assertIn(
+        torch.Tag.nondeterministic_seeded,
+        split_compiler._node_op_tags(gm, nested_loop, op_info_cache),
+    )
+    self.assertNotIn(
+        torch.Tag.nondeterministic_seeded,
+        split_compiler._node_op_tags(gm, const_loop, op_info_cache),
+    )
+    self.assertEqual(
+        split_compiler._node_rng_devices(
+            gm, rng_loop, devices[rng_loop], op_info_cache
+        ),
+        (split_compiler._Device.TPU,),
+    )
+    self.assertEqual(
+        split_compiler._node_rng_devices(
+            gm, nested_loop, devices[nested_loop], op_info_cache
+        ),
+        (split_compiler._Device.TPU,),
+    )
+    self.assertEqual(
+        split_compiler._node_rng_devices(
+            gm, const_loop, devices[const_loop], op_info_cache
+        ),
+        (),
+    )
+
+  def test_assign_devices_routes_tensorless_rng_hop_to_cpu_without_duplication(
+      self,
+  ):
+    fake_mode = fake_tensor_mod.FakeTensorMode(
+        shape_env=symbolic_shapes.ShapeEnv()
+    )
+    sym_n = fake_mode.shape_env.create_unbacked_symint()
+    with fake_mode:
+      cpu_r = torch.empty((2,), dtype=torch.float32, device="cpu")
+      tpu_x = torch.empty((2,), dtype=torch.float32, device="tpu")
+
+    # Tensorless RNG loop: int carry in, SymInt out, CPU rand inside body.
+    cg = torch.fx.Graph()
+    cs = cg.placeholder("s")
+    cp = cg.call_function(operator.lt, (cs, 2))
+    cp.meta["val"] = True
+    cg.output(cp)
+    cond_gm = torch.fx.GraphModule(torch.nn.Module(), cg)
+
+    bg = torch.fx.Graph()
+    bs = bg.placeholder("s")
+    b_rnd = bg.call_function(
+        torch.ops.aten.rand.default, ((2,),), {"device": cpu_r.device}
+    )
+    b_rnd.meta["val"] = cpu_r
+    b_next = bg.call_function(operator.add, (bs, 1))
+    b_next.meta["val"] = sym_n
+    bg.output((b_next,))
+    body_gm = torch.fx.GraphModule(torch.nn.Module(), bg)
+
+    root_mod = torch.nn.Module()
+    root_mod.add_module("cond_fn", cond_gm)
+    root_mod.add_module("body_fn", body_gm)
+
+    g = torch.fx.Graph()
+    px = g.placeholder("x")
+    px.meta["val"] = tpu_x
+    r1 = g.call_function(
+        torch.ops.aten.rand.default, ((2,),), {"device": cpu_r.device}
+    )
+    r1.meta["val"] = cpu_r
+    loop = g.call_function(
+        torch.ops.higher_order.while_loop,
+        (g.get_attr("cond_fn"), g.get_attr("body_fn"), (0,), ()),
+    )
+    loop.meta["val"] = (sym_n,)
+    n_val = g.call_function(operator.getitem, (loop, 0))
+    n_val.meta["val"] = sym_n
+    r2 = g.call_function(
+        torch.ops.aten.rand.default, ((2,),), {"device": cpu_r.device}
+    )
+    r2.meta["val"] = cpu_r
+    # Two downstream TPU users that would duplicate a `None`-assigned HOP.
+    tpu_mid = g.call_function(torch.ops.aten.add.Scalar, (px, n_val))
+    tpu_mid.meta["val"] = tpu_x
+    tpu_other = g.call_function(torch.ops.aten.mul.Scalar, (tpu_mid, n_val))
+    tpu_other.meta["val"] = tpu_x
+    g.output((r1, r2, tpu_other))
+
+    gm = torch.fx.GraphModule(root_mod, g)
+    devices = split_compiler._assign_devices(gm.graph)
+    self.assertEqual(devices[loop], split_compiler._Device.CPU)
+
+    class _PassthroughCompiler(compiler.Compiler):
+
+      def __call__(self, submod, example_inputs, **kwargs):
+        del example_inputs, kwargs
+        return submod
+
+    exe = split_compiler.SplitCompiler(_PassthroughCompiler())._compile_graph(
+        gm, (tpu_x,), materialize_collectives=False
+    )
+    call_order = [
+        str(n.target)
+        for n in exe._split_gm.graph.nodes  # pylint: disable=protected-access
+        if n.op == "call_module"
+    ]
+    events_in_order = []
+    loop_submod_count = 0
+    for name in call_order:
+      submod = exe._split_gm.get_submodule(name)  # pylint: disable=protected-access
+      is_tpu_wrapper = isinstance(submod, split_compiler._WrapperModule)  # pylint: disable=protected-access
+      if is_tpu_wrapper:
+        submod = submod.submod
+      has_loop = False
+      for node in submod.graph.nodes:
+        if node.target is torch.ops.higher_order.while_loop:
+          self.assertFalse(is_tpu_wrapper)
+          events_in_order.append("while_loop")
+          has_loop = True
+        elif node.target is torch.ops.aten.rand.default:
+          events_in_order.append("rand")
+      if has_loop:
+        loop_submod_count += 1
+    self.assertEqual(loop_submod_count, 1)
+    self.assertEqual(events_in_order, ["rand", "while_loop", "rand"])
+
+  def test_pickle_split_executable_with_hop_and_namedtuple_output(self):
+    def fn(pred, x):
+      cond_out = torch.cond(
+          pred,
+          lambda t: t + 1.0,
+          lambda t: t - 1.0,
+          (x,),
+      )
+      return cond_out, x
+
+    pred_cpu = torch.tensor(True, dtype=torch.bool, device="cpu")
+    x_cpu = torch.tensor([1.0, 2.0], dtype=torch.float32, device="cpu")
+
+    class _PassthroughCompiler(compiler.Compiler):
+
+      def __call__(self, submod, example_inputs, **kwargs):
+        del example_inputs, kwargs
+        return submod
+
+    with fake_tensor_mod.FakeTensorMode() as fake_mode:
+      fake_pred = fake_mode.from_tensor(pred_cpu, static_shapes=True)
+      fake_x = fake_mode.from_tensor(x_cpu, static_shapes=True)
+      traced = proxy_tensor.make_fx(fn, tracing_mode="fake")(fake_pred, fake_x)
+      out_node = traced.graph.output_node()
+      out_node.args = (_PicklablePairOutput(*out_node.args[0]),)
+      traced.recompile()
+      exe = split_compiler.SplitCompiler(_PassthroughCompiler())._compile_graph(  # pylint: disable=protected-access
+          traced, (fake_pred, fake_x), materialize_collectives=False
+      )
+
+    add_globals = exe._split_gm.graph._codegen.additional_globals  # pylint: disable=protected-access
+    self.assertIsInstance(
+        add_globals,
+        split_compiler._NamedtupleAdditionalGlobals,  # pylint: disable=protected-access
+    )
+    pickle.loads(pickle.dumps(add_globals))
+    reloaded = pickle.loads(pickle.dumps(exe))
+    for pred_val in (True, False):
+      with self.subTest(pred_val=pred_val):
+        pred = torch.tensor(pred_val, dtype=torch.bool, device="cpu")
+        exp_sum, exp_diff = fn(pred, x_cpu)
+        got = reloaded(pred, x_cpu)
+        self.assertIs(type(got), _PicklablePairOutput)
+        utils.assert_close(got.sum, exp_sum)
+        utils.assert_close(got.diff, exp_diff)
 
 
 if __name__ == "__main__":

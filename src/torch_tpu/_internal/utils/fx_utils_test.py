@@ -166,6 +166,45 @@ class FxUtilsTest(seed_test_utils.RepeatableTest):
     self.assertEqual(results[1][1], "child_tensor")
     self.assertIs(results[1][2], child_tensor)
 
+  def test_get_subgraph_modules(self):
+    def _make_identity_gm() -> torch.fx.GraphModule:
+      g = torch.fx.Graph()
+      x = g.placeholder("x")
+      g.output(x)
+      return torch.fx.GraphModule(torch.nn.Module(), g)
+
+    true_gm = _make_identity_gm()
+    false_gm = _make_identity_gm()
+
+    root = torch.nn.Module()
+    root.add_module("true_fn", true_gm)
+    root.add_module("false_fn", false_gm)
+    root.register_buffer("non_gm", torch.tensor(1.0))
+    root.register_buffer("missing_submod", torch.tensor(0.0))
+
+    graph = torch.fx.Graph()
+    pred = graph.placeholder("pred")
+    x = graph.placeholder("x")
+    true_attr = graph.get_attr("true_fn")
+    false_attr = graph.get_attr("false_fn")
+    non_gm_attr = graph.get_attr("non_gm")
+    missing_attr = graph.get_attr("missing_submod")
+    add_node = graph.call_function(torch.ops.aten.add.Tensor, (x, non_gm_attr))
+    cond_node = graph.call_function(
+        torch.ops.higher_order.cond,
+        (pred, true_attr, false_attr, (x, non_gm_attr, missing_attr)),
+    )
+    graph.output(cond_node)
+    gm = torch.fx.GraphModule(root, graph)
+    del gm.missing_submod
+
+    self.assertEmpty(list(fx_utils.get_subgraph_modules(None, cond_node)))
+    self.assertEmpty(list(fx_utils.get_subgraph_modules(gm, add_node)))
+    self.assertEqual(
+        list(fx_utils.get_subgraph_modules(gm, cond_node)),
+        [true_gm, false_gm],
+    )
+
 
 if __name__ == "__main__":
   absltest.main()

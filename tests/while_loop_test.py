@@ -17,7 +17,9 @@
 import gc
 import itertools
 import operator
+import re
 from unittest import mock
+from absl import logging
 from absl.testing import absltest
 from absl.testing import parameterized
 import jax
@@ -25,6 +27,7 @@ import torch
 from torch._higher_order_ops import while_loop
 from torch._subclasses import fake_tensor
 import torch.export
+from torch.fx.experimental import proxy_tensor
 from torch.fx.experimental import symbolic_shapes
 from torch_tpu._internal import execution_mode
 from torch_tpu._internal import pallas
@@ -2047,6 +2050,136 @@ class WhileLoopTest(seed_test_utils.RepeatableTest):
     utils.assert_close(out_s.cpu(), torch.tensor(3, dtype=torch.int32))
     utils.assert_close(out_kv.cpu(), torch.full((4,), 7.0))
     utils.assert_close(mod.kv.cpu(), torch.full((4,), 7.0))
+
+  def test_compiled_split_graph_rng_parity(self):
+    step0 = torch.tensor(0, dtype=torch.int32, device=self.device)
+    acc0 = torch.zeros((4,), dtype=torch.float32, device=self.device)
+    x0 = torch.ones((4,), dtype=torch.float32, device=self.device)
+
+    const_step0 = torch.tensor(0, dtype=torch.int32, device=self.device)
+    const_acc0 = torch.zeros((4,), dtype=torch.float32, device=self.device)
+    torch.accelerator.synchronize()
+
+    def rand_then_loop(x, s0, a0):
+      mid = (x + 1.0).cpu().to(x.device)
+      r1 = torch.rand_like(mid)
+      _, loop_out = while_loop(
+          lambda s, a: s < 2,
+          lambda s, a: (s + 1, a + torch.rand((4,), device=a.device)),
+          (s0, a0),
+      )
+      return r1, loop_out
+
+    def loop_then_rand(x, s0):
+      mid = (x + 1.0).cpu().to(x.device)
+      _, loop_out = while_loop(
+          lambda s, a: s < 2,
+          lambda s, a: (s + 1, a + torch.rand((4,), device=a.device)),
+          (s0, mid),
+      )
+      r2 = torch.rand((4,), device=x.device)
+      return loop_out, r2
+
+    def const_loop_to_cpu(x):
+      mid = (x + 1.0).cpu().to(x.device)
+      r0 = torch.rand_like(mid)
+      _, loop_out = while_loop(
+          lambda s, a: s < 2,
+          lambda s, a: (s + 1, a + torch.rand((4,), device=a.device)),
+          (const_step0, const_acc0),
+      )
+      return r0, loop_out.cpu()
+
+    def rand_then_nested_loop(x, s0, a0):
+      mid = (x + 1.0).cpu().to(x.device)
+      r1 = torch.rand_like(mid)
+
+      def outer_body(s, a):
+        zero = torch.zeros_like(s)
+        _, inner_a = while_loop(
+            lambda is_, ia: is_ < 2,
+            lambda is_, ia: (is_ + 1, ia + torch.rand((4,), device=ia.device)),
+            (zero, a),
+        )
+        return s + 1, inner_a
+
+      _, loop_out = while_loop(
+          lambda s, a: s < 2,
+          outer_body,
+          (s0, a0),
+      )
+      return r1, loop_out
+
+    def assert_multi_partition(log_outputs):
+      partitions = [
+          int(n)
+          for n in re.findall(
+              r"Split graph into (\d+) partitions", "\n".join(log_outputs)
+          )
+      ]
+      self.assertNotEmpty(partitions)
+      self.assertGreater(max(partitions), 1)
+
+    def assert_seed_parity(fn, args, compiled_fn, *, check_logs: bool):
+      for idx, seed in enumerate((11, 23)):
+        torch.tpu.manual_seed(seed)
+        eager_outs = [t.cpu() for t in fn(*args)]
+        after_eager = torch.rand((4,), device=self.device).cpu()
+
+        torch.tpu.manual_seed(seed)
+        if idx == 0 and check_logs:
+          with self.assertLogs(logging.get_absl_logger(), level="INFO") as logs:
+            compiled_outs = [t.cpu() for t in compiled_fn(*args)]
+          assert_multi_partition(logs.output)
+        else:
+          compiled_outs = [t.cpu() for t in compiled_fn(*args)]
+        after_compiled = torch.rand((4,), device=self.device).cpu()
+
+        for compiled_t, eager_t in zip(compiled_outs, eager_outs, strict=True):
+          utils.assert_close(compiled_t, eager_t)
+        utils.assert_close(after_compiled, after_eager)
+
+    cases = (
+        ("rand_then_loop", rand_then_loop, (x0, step0, acc0)),
+        ("loop_then_rand", loop_then_rand, (x0, step0)),
+        ("rand_then_nested_loop", rand_then_nested_loop, (x0, step0, acc0)),
+    )
+    for name, fn, args in cases:
+      with self.subTest(case=name):
+        compiled_fn = torch.compile(
+            fn, backend="tpu", fullgraph=True, dynamic=False
+        )
+        assert_seed_parity(fn, args, compiled_fn, check_logs=True)
+
+    with self.subTest(case="const_loop_to_cpu"):
+      traced_const = proxy_tensor.make_fx(
+          const_loop_to_cpu,
+          tracing_mode="fake",
+          _allow_non_fake_inputs=True,
+      )(x0)
+      const_loop_nodes = [
+          n
+          for n in traced_const.graph.nodes
+          if n.target is torch.ops.higher_order.while_loop
+      ]
+      self.assertLen(const_loop_nodes, 1)
+      self.assertTrue(
+          all(n.op == "get_attr" for n in const_loop_nodes[0].all_input_nodes)
+      )
+      with (
+          fake_tensor.FakeTensorMode(
+              shape_env=symbolic_shapes.ShapeEnv()
+          ) as fake_mode,
+          self.assertLogs(logging.get_absl_logger(), level="INFO") as logs,
+      ):
+        fake_inputs = (fake_mode.from_tensor(x0, static_shapes=True),)
+        compiled_const = split_compiler.SplitCompiler(
+            compiler.StaticCompiler()
+        )(traced_const, fake_inputs)
+      assert_multi_partition(logs.output)
+      assert_seed_parity(
+          const_loop_to_cpu, (x0,), compiled_const, check_logs=False
+      )
 
 
 if __name__ == "__main__":
