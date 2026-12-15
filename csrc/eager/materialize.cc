@@ -812,6 +812,12 @@ absl::Status Materialize(absl::Span<const DeviceBufferRef> buffer_refs,
 
 namespace {
 
+PendingExecutionShapeKind GetPendingExecutionShapeKind(
+    const xla::Shape& xla_shape) {
+  return xla_shape.is_dynamic() ? PendingExecutionShapeKind::kBoundedDynamic
+                                : PendingExecutionShapeKind::kStatic;
+}
+
 absl::StatusOr<std::vector<DeviceBufferRef>> EnqueueExecutableWithOutputs(
     SharedLoadedExecutableWithMetadata executable,
     std::vector<DeviceBufferRef> arguments,
@@ -881,7 +887,8 @@ absl::StatusOr<std::vector<DeviceBufferRef>> EnqueueExecutable(
     TT_ASSIGN_OR_RETURN(const Shape shape, MakeShape(xla_shape));
     TT_ASSIGN_OR_RETURN(DeviceBufferRef output_ref,
                         DeviceBufferList::CreatePendingExecution(
-                            shape, device_index, stream_id));
+                            shape, device_index, stream_id,
+                            GetPendingExecutionShapeKind(xla_shape)));
     outputs.push_back(std::move(output_ref));
   }
   return EnqueueExecutableWithOutputs(
@@ -900,14 +907,22 @@ absl::StatusOr<std::vector<DeviceBufferRef>> EnqueueExecutable(
   // thread.
   const auto [device_index, stream_id] = GetCurrentDeviceStreamId();
   const auto eager_mode = GetEagerMode();
+  const absl::Span<const xla::Shape> executable_output_shapes =
+      executable->output_shapes();
+  ABSL_CHECK_EQ(  // CRASH_OK=Callers match executable output count.
+      output_shapes.size(), executable_output_shapes.size())
+      << "Expected output_shapes size to match executable output count. This "
+         "is a TorchTPU bug.";
   // Create a set of output DeviceBufferRefs to hold the materialized results.
   std::vector<DeviceBufferRef> outputs;
   outputs.reserve(output_shapes.size());
-  for (const auto& shape : output_shapes) {
+  for (size_t i = 0; i < output_shapes.size(); ++i) {
     // Create pending buffer lists to hold the results.
-    TT_ASSIGN_OR_RETURN(DeviceBufferRef output_ref,
-                        DeviceBufferList::CreatePendingExecution(
-                            shape, device_index, stream_id));
+    TT_ASSIGN_OR_RETURN(
+        DeviceBufferRef output_ref,
+        DeviceBufferList::CreatePendingExecution(
+            output_shapes[i], device_index, stream_id,
+            GetPendingExecutionShapeKind(executable_output_shapes[i])));
     outputs.push_back(std::move(output_ref));
   }
   return EnqueueExecutableWithOutputs(

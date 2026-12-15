@@ -358,6 +358,47 @@ TEST(GraphCaptureStorageTest, RejectsDynamicShapesDuringCapture) {
   ASSERT_TRUE(init_known_dynamic.known_device_shape()->is_dynamic());
   at::Tensor known_dynamic = MakeTensor(init_known_dynamic);
 
+  // 5. Unmaterialized pending execution buffer whose shape kind is
+  // bounded-dynamic (`known_device_shape() == nullptr`).
+  TT_ASSERT_OK_AND_ASSIGN(
+      const DeviceBufferRef init_pending_bounded_dynamic,
+      DeviceBufferList::CreatePendingExecution(
+          Shape({4}, f32_type), /*device_index=*/0, /*stream_id=*/0,
+          PendingExecutionShapeKind::kBoundedDynamic));
+  ASSERT_FALSE(init_pending_bounded_dynamic.on_device_shape_is_dynamic());
+  ASSERT_TRUE(init_pending_bounded_dynamic.dynamic_dimensions().empty());
+  ASSERT_EQ(init_pending_bounded_dynamic.known_device_shape(), nullptr);
+  at::Tensor pending_bounded_dynamic = MakeTensor(init_pending_bounded_dynamic);
+
+  // 6. Unmaterialized deferred op (`OpName::kSetDimensionLogicalSize`) with
+  // static inputs (`known_device_shape() == nullptr`).
+  TT_ASSERT_OK_AND_ASSIGN(const DeviceBufferRef init_static_base,
+                          CreateEmptyDeviceBufferRef({4}, f32_type));
+  TT_ASSERT_OK_AND_ASSIGN(
+      const DeviceBufferRef init_static_size,
+      CreateEmptyDeviceBufferRef(/*dimensions=*/{}, mlir::ElementType::I32));
+  ASSERT_FALSE(init_static_base.may_have_dynamic_on_device_shape());
+  ASSERT_FALSE(init_static_size.may_have_dynamic_on_device_shape());
+  TT_ASSERT_OK_AND_ASSIGN(
+      const std::vector<DeviceBufferRef> init_deferred_logical_size_outputs,
+      DeviceBufferList::CreateDeferred(
+          OpName::kSetDimensionLogicalSize,
+          [](mlir::MlirBuilder&,
+             absl::Span<mlir::MlirOp>) -> absl::StatusOr<DynamicMlirOpResults> {
+            return DynamicMlirOpResults{};
+          },
+          {init_static_base, init_static_size}, OpParamCacheKeys::Empty(),
+          {Shape({4}, f32_type)}));
+  ASSERT_EQ(init_deferred_logical_size_outputs.size(), 1);
+  ASSERT_FALSE(
+      init_deferred_logical_size_outputs[0].on_device_shape_is_dynamic());
+  ASSERT_TRUE(
+      init_deferred_logical_size_outputs[0].dynamic_dimensions().empty());
+  ASSERT_EQ(init_deferred_logical_size_outputs[0].known_device_shape(),
+            nullptr);
+  at::Tensor deferred_logical_size =
+      MakeTensor(init_deferred_logical_size_outputs[0]);
+
   const uint64_t capture_id = BeginTestGraphCapture(GetCurrentDeviceStreamId());
   absl::Cleanup end_tracking = [capture_id] {
     EndGraphCaptureStorageTracking(capture_id);
@@ -365,7 +406,8 @@ TEST(GraphCaptureStorageTest, RejectsDynamicShapesDuringCapture) {
   };
 
   for (const at::Tensor& tensor :
-       {dynamic_on_device, marked_dynamic, upstream_dynamic, known_dynamic}) {
+       {dynamic_on_device, marked_dynamic, upstream_dynamic, known_dynamic,
+        pending_bounded_dynamic, deferred_logical_size}) {
     const absl::Status status = GetBuffer(tensor).status();
     EXPECT_EQ(status.code(), error::kPythonNotImplementedError);
     EXPECT_THAT(status.message(), testing::HasSubstr("dynamic shape"));
