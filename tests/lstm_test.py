@@ -1885,6 +1885,460 @@ class LstmOpTest(seed_test_utils.RepeatableTest):
     for tpu_grad, cpu_grad in zip(tpu_param_grads, param_grads):
       assert_close(tpu_grad.cpu(), cpu_grad, atol=5e-2, rtol=5e-2)
 
+  @parameterized.named_parameters(
+      (
+          "deeplob_full_vmem",
+          32,
+          100,
+          96,
+          64,
+          1,
+          True,
+          False,
+          True,
+          0.0,
+          torch.float32,
+          "medium",
+      ),
+      (
+          "long_seq_streaming_divisible",
+          32,
+          512,
+          32,
+          64,
+          1,
+          True,
+          False,
+          True,
+          0.0,
+          torch.float32,
+          "medium",
+      ),
+      (
+          "long_seq_streaming_prime_tail",
+          32,
+          517,
+          32,
+          64,
+          1,
+          True,
+          False,
+          False,
+          0.0,
+          torch.float32,
+          "medium",
+      ),
+      (
+          "large_hidden_streaming_tail",
+          64,
+          101,
+          32,
+          256,
+          1,
+          True,
+          False,
+          True,
+          0.0,
+          torch.float32,
+          "medium",
+      ),
+      (
+          "unaligned_batch_and_hidden",
+          13,
+          19,
+          20,
+          130,
+          1,
+          True,
+          False,
+          True,
+          0.0,
+          torch.float32,
+          "medium",
+      ),
+      (
+          "highest_precision_f32",
+          16,
+          24,
+          16,
+          64,
+          1,
+          True,
+          False,
+          True,
+          0.0,
+          torch.float32,
+          "highest",
+      ),
+      (
+          "multilayer_bidir_nobias_streaming",
+          16,
+          512,
+          32,
+          64,
+          2,
+          False,
+          True,
+          True,
+          0.0,
+          torch.float32,
+          "medium",
+      ),
+      (
+          "bf16_long_seq_streaming",
+          32,
+          512,
+          32,
+          64,
+          1,
+          True,
+          False,
+          True,
+          0.0,
+          torch.bfloat16,
+          "medium",
+      ),
+  )
+  def test_mosaic_streaming_and_padding_parity(
+      self,
+      batch: int,
+      seq_len: int,
+      input_size: int,
+      hidden_size: int,
+      num_layers: int,
+      bias: bool,
+      bidirectional: bool,
+      batch_first: bool,
+      dropout: float,
+      dtype: torch.dtype,
+      matmul_precision: str,
+  ):
+    """Verifies Mosaic direct and pipelined streaming parity across shapes."""
+    prev_precision = torch.get_float32_matmul_precision()
+    torch.set_float32_matmul_precision(matmul_precision)
+    try:
+      cpu_lstm, tpu_lstm = self._create_models(
+          input_size=input_size,
+          hidden_size=hidden_size,
+          num_layers=num_layers,
+          bias=bias,
+          batch_first=batch_first,
+          dropout=dropout,
+          bidirectional=bidirectional,
+          dtype=dtype,
+      )
+      num_dirs = 2 if bidirectional else 1
+      x_shape = (
+          (batch, seq_len, input_size)
+          if batch_first
+          else (seq_len, batch, input_size)
+      )
+      x_cpu = torch.randn(x_shape, dtype=dtype)
+      h0_cpu = torch.randn(
+          num_layers * num_dirs, batch, hidden_size, dtype=dtype
+      )
+      c0_cpu = torch.randn(
+          num_layers * num_dirs, batch, hidden_size, dtype=dtype
+      )
+      x_tpu = x_cpu.detach().clone().to("tpu").requires_grad_(True)
+      h0_tpu = h0_cpu.detach().clone().to("tpu").requires_grad_(True)
+      c0_tpu = c0_cpu.detach().clone().to("tpu").requires_grad_(True)
+
+      # For bfloat16 over long sequences (e.g. T=512, B=32 -> 16,384 bias terms),
+      # PyTorch CPU accumulates gradients in bfloat16 and swamps to 0.25/0.5,
+      # whereas TPU accumulates in float32. Evaluate CPU reference in float32 on
+      # the exact bfloat16-rounded inputs and weights.
+      if dtype == torch.bfloat16:
+        cpu_lstm = cpu_lstm.float()
+        x_cpu = x_cpu.float()
+        h0_cpu = h0_cpu.float()
+        c0_cpu = c0_cpu.float()
+      x_cpu.requires_grad_(True)
+      h0_cpu.requires_grad_(True)
+      c0_cpu.requires_grad_(True)
+
+      out_cpu, (hy_cpu, cy_cpu) = cpu_lstm(x_cpu, (h0_cpu, c0_cpu))
+      out_tpu, (hy_tpu, cy_tpu) = tpu_lstm(x_tpu, (h0_tpu, c0_tpu))
+
+      if dtype == torch.bfloat16:
+        tol, param_tol = 3e-2, 5e-2
+      elif matmul_precision == "highest":
+        tol, param_tol = 1e-3, 2e-3
+      else:
+        tol, param_tol = 5e-3, 2e-2
+      assert_close(out_tpu.cpu().float(), out_cpu.float(), atol=tol, rtol=tol)
+      assert_close(hy_tpu.cpu().float(), hy_cpu.float(), atol=tol, rtol=tol)
+      assert_close(cy_tpu.cpu().float(), cy_cpu.float(), atol=tol, rtol=tol)
+
+      # Normalize the loss by sequence and batch so gradient magnitudes stay
+      # O(1) across T=517 and B=64.
+      scale = 1.0 / (batch * seq_len)
+      loss_cpu = (out_cpu.sum() + hy_cpu.sum() + cy_cpu.sum()) * scale
+      loss_tpu = (out_tpu.sum() + hy_tpu.sum() + cy_tpu.sum()) * scale
+      loss_cpu.backward()
+      loss_tpu.backward()
+
+      assert_close(
+          x_tpu.grad.cpu().float(), x_cpu.grad.float(), atol=tol, rtol=tol
+      )
+      assert_close(
+          h0_tpu.grad.cpu().float(), h0_cpu.grad.float(), atol=tol, rtol=tol
+      )
+      assert_close(
+          c0_tpu.grad.cpu().float(), c0_cpu.grad.float(), atol=tol, rtol=tol
+      )
+      for (name, cpu_p), (_, tpu_p) in zip(
+          cpu_lstm.named_parameters(), tpu_lstm.named_parameters(), strict=True
+      ):
+        self.assertIsNotNone(tpu_p.grad, msg=f"Missing grad for {name}")
+        assert_close(
+            tpu_p.grad.cpu().float(),
+            cpu_p.grad.float(),
+            atol=param_tol,
+            rtol=param_tol,
+        )
+
+      with torch.no_grad():
+        out_ng, (hy_ng, cy_ng) = tpu_lstm(x_tpu, (h0_tpu, c0_tpu))
+      assert_close(out_ng.cpu().float(), out_cpu.float(), atol=tol, rtol=tol)
+      assert_close(hy_ng.cpu().float(), hy_cpu.float(), atol=tol, rtol=tol)
+      assert_close(cy_ng.cpu().float(), cy_cpu.float(), atol=tol, rtol=tol)
+    finally:
+      torch.set_float32_matmul_precision(prev_precision)
+
+  def test_mosaic_unaligned_hidden_inf_no_nan_leak(self):
+    """Verifies padded hidden lanes do not leak NaN under +/-Inf inputs."""
+    cpu_lstm, tpu_lstm = self._create_models(
+        input_size=16,
+        hidden_size=130,
+        num_layers=1,
+        bias=True,
+        batch_first=True,
+        dtype=torch.float32,
+    )
+    # Use strictly positive weights so (+inf) @ W_ih^T produces +inf rather than
+    # (+inf - inf = NaN) in valid lanes [0, 130), while padded lanes [130, 256)
+    # still encounter (+inf * 0 = NaN) in W_ih_pad.
+    with torch.no_grad():
+      for cpu_p, tpu_p in zip(
+          cpu_lstm.parameters(), tpu_lstm.parameters(), strict=True
+      ):
+        cpu_p.abs_().mul_(0.02).add_(0.01)
+        tpu_p.copy_(cpu_p.to("tpu"))
+    x_cpu = torch.randn(10, 4, 16)
+    x_cpu[0, 0, :] = float("inf")
+    x_cpu[1, 1, :] = float("-inf")
+    h0_cpu = torch.randn(1, 10, 130)
+    h0_cpu[0, 2, :] = float("inf")
+    c0_cpu = torch.randn(1, 10, 130)
+    x_cpu.requires_grad_(True)
+    h0_cpu.requires_grad_(True)
+    c0_cpu.requires_grad_(True)
+
+    x_tpu = x_cpu.detach().clone().to("tpu").requires_grad_(True)
+    h0_tpu = h0_cpu.detach().clone().to("tpu").requires_grad_(True)
+    c0_tpu = c0_cpu.detach().clone().to("tpu").requires_grad_(True)
+
+    out_cpu, (hy_cpu, cy_cpu) = cpu_lstm(x_cpu, (h0_cpu, c0_cpu))
+    out_tpu, (hy_tpu, cy_tpu) = tpu_lstm(x_tpu, (h0_tpu, c0_tpu))
+
+    self.assertFalse(torch.isnan(out_cpu).any())
+    self.assertFalse(torch.isnan(out_tpu.cpu()).any())
+    assert_close(out_tpu.cpu(), out_cpu, atol=5e-3, rtol=5e-3)
+    assert_close(hy_tpu.cpu(), hy_cpu, atol=5e-3, rtol=5e-3)
+    assert_close(cy_tpu.cpu(), cy_cpu, atol=5e-3, rtol=5e-3)
+
+    (out_cpu.sum() + hy_cpu.sum() + cy_cpu.sum()).backward()
+    (out_tpu.sum() + hy_tpu.sum() + cy_tpu.sum()).backward()
+    self.assertFalse(torch.isnan(x_cpu.grad).any())
+    self.assertFalse(torch.isnan(x_tpu.grad.cpu()).any())
+    assert_close(x_tpu.grad.cpu(), x_cpu.grad, atol=2e-2, rtol=2e-2)
+    assert_close(h0_tpu.grad.cpu(), h0_cpu.grad, atol=2e-2, rtol=2e-2)
+    assert_close(c0_tpu.grad.cpu(), c0_cpu.grad, atol=2e-2, rtol=2e-2)
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="f16_bidir_multilayer",
+          seq_len=12,
+          batch=16,
+          input_size=24,
+          hidden_size=48,
+          proj_size=0,
+          num_layers=2,
+          bidirectional=True,
+          dtype=torch.float16,
+          matmul_precision="medium",
+      ),
+      dict(
+          testcase_name="bgrid_large_batch_unaligned",
+          seq_len=6,
+          batch=300,
+          input_size=16,
+          hidden_size=256,
+          proj_size=0,
+          num_layers=1,
+          bidirectional=False,
+          dtype=torch.float32,
+          matmul_precision="highest",
+      ),
+      dict(
+          testcase_name="htiled_large_hidden_2048",
+          seq_len=4,
+          batch=16,
+          input_size=32,
+          hidden_size=2048,
+          proj_size=0,
+          num_layers=1,
+          bidirectional=False,
+          dtype=torch.float32,
+          matmul_precision="highest",
+      ),
+      dict(
+          testcase_name="htiled_unaligned_hidden_2100",
+          seq_len=3,
+          batch=12,
+          input_size=16,
+          hidden_size=2100,
+          proj_size=0,
+          num_layers=1,
+          bidirectional=False,
+          dtype=torch.float32,
+          matmul_precision="highest",
+      ),
+      dict(
+          testcase_name="htiled_projected_2048_to_512",
+          seq_len=4,
+          batch=16,
+          input_size=32,
+          hidden_size=2048,
+          proj_size=512,
+          num_layers=1,
+          bidirectional=False,
+          dtype=torch.float32,
+          matmul_precision="highest",
+      ),
+      dict(
+          testcase_name="f64_projected_bidir",
+          seq_len=5,
+          batch=4,
+          input_size=8,
+          hidden_size=12,
+          proj_size=6,
+          num_layers=2,
+          bidirectional=True,
+          dtype=torch.float64,
+          matmul_precision="highest",
+      ),
+  )
+  def test_unified_mosaic_regimes_and_fallback_parity(
+      self,
+      seq_len,
+      batch,
+      input_size,
+      hidden_size,
+      proj_size,
+      num_layers,
+      bidirectional,
+      dtype,
+      matmul_precision,
+  ):
+    """Verifies forward and backward parity across f16, B-grid, H-tiled, proj_size, and f64."""
+    prev_precision = torch.get_float32_matmul_precision()
+    torch.set_float32_matmul_precision(matmul_precision)
+    try:
+      ref_dtype = torch.float32 if dtype == torch.float16 else dtype
+      cpu_lstm = torch.nn.LSTM(
+          input_size=input_size,
+          hidden_size=hidden_size,
+          num_layers=num_layers,
+          bias=True,
+          batch_first=True,
+          bidirectional=bidirectional,
+          proj_size=proj_size,
+          dtype=ref_dtype,
+      )
+      tpu_lstm = torch.nn.LSTM(
+          input_size=input_size,
+          hidden_size=hidden_size,
+          num_layers=num_layers,
+          bias=True,
+          batch_first=True,
+          bidirectional=bidirectional,
+          proj_size=proj_size,
+          dtype=dtype,
+      ).to("tpu")
+      with torch.no_grad():
+        for cpu_p, tpu_p in zip(
+            cpu_lstm.parameters(), tpu_lstm.parameters(), strict=True
+        ):
+          tpu_p.copy_(cpu_p.to(dtype).to("tpu"))
+          if dtype == torch.float16:
+            cpu_p.copy_(cpu_p.to(dtype).to(ref_dtype))
+
+      num_dirs = 2 if bidirectional else 1
+      out_h = proj_size if proj_size > 0 else hidden_size
+      x_cpu = torch.randn(batch, seq_len, input_size, dtype=ref_dtype)
+      h0_cpu = torch.randn(num_layers * num_dirs, batch, out_h, dtype=ref_dtype)
+      c0_cpu = torch.randn(
+          num_layers * num_dirs, batch, hidden_size, dtype=ref_dtype
+      )
+      if dtype == torch.float16:
+        x_cpu = x_cpu.to(dtype).to(ref_dtype)
+        h0_cpu = h0_cpu.to(dtype).to(ref_dtype)
+        c0_cpu = c0_cpu.to(dtype).to(ref_dtype)
+      x_cpu.requires_grad_(True)
+      h0_cpu.requires_grad_(True)
+      c0_cpu.requires_grad_(True)
+
+      x_tpu = x_cpu.detach().to(dtype).to("tpu").requires_grad_(True)
+      h0_tpu = h0_cpu.detach().to(dtype).to("tpu").requires_grad_(True)
+      c0_tpu = c0_cpu.detach().to(dtype).to("tpu").requires_grad_(True)
+
+      out_cpu, (hy_cpu, cy_cpu) = cpu_lstm(x_cpu, (h0_cpu, c0_cpu))
+      out_tpu, (hy_tpu, cy_tpu) = tpu_lstm(x_tpu, (h0_tpu, c0_tpu))
+
+      if dtype == torch.float16:
+        tol, param_tol = 2e-2, 5e-2
+      elif dtype == torch.float64:
+        tol, param_tol = 1e-6, 1e-6
+      else:
+        tol, param_tol = 2e-3, 5e-3
+      assert_close(out_tpu.cpu().to(ref_dtype), out_cpu, atol=tol, rtol=tol)
+      assert_close(hy_tpu.cpu().to(ref_dtype), hy_cpu, atol=tol, rtol=tol)
+      assert_close(cy_tpu.cpu().to(ref_dtype), cy_cpu, atol=tol, rtol=tol)
+
+      scale = 1.0 / (batch * seq_len)
+      ((out_cpu.sum() + hy_cpu.sum() + cy_cpu.sum()) * scale).backward()
+      ((out_tpu.sum() + hy_tpu.sum() + cy_tpu.sum()) * scale).backward()
+
+      assert_close(
+          x_tpu.grad.cpu().to(ref_dtype), x_cpu.grad, atol=tol, rtol=tol
+      )
+      assert_close(
+          h0_tpu.grad.cpu().to(ref_dtype), h0_cpu.grad, atol=tol, rtol=tol
+      )
+      assert_close(
+          c0_tpu.grad.cpu().to(ref_dtype), c0_cpu.grad, atol=tol, rtol=tol
+      )
+      for (name, cpu_p), (_, tpu_p) in zip(
+          cpu_lstm.named_parameters(), tpu_lstm.named_parameters(), strict=True
+      ):
+        self.assertIsNotNone(tpu_p.grad, msg=f"Missing grad for {name}")
+        assert_close(
+            tpu_p.grad.cpu().to(ref_dtype),
+            cpu_p.grad,
+            atol=param_tol,
+            rtol=param_tol,
+        )
+
+      with torch.no_grad():
+        out_ng, (hy_ng, cy_ng) = tpu_lstm(x_tpu, (h0_tpu, c0_tpu))
+      assert_close(out_ng.cpu().to(ref_dtype), out_cpu, atol=tol, rtol=tol)
+      assert_close(hy_ng.cpu().to(ref_dtype), hy_cpu, atol=tol, rtol=tol)
+      assert_close(cy_ng.cpu().to(ref_dtype), cy_cpu, atol=tol, rtol=tol)
+    finally:
+      torch.set_float32_matmul_precision(prev_precision)
+
 
 if __name__ == "__main__":
   absltest.main()
