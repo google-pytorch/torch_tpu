@@ -31,6 +31,12 @@ at::Tensor& AtenUpsampleBilinear2dAaOut(const at::Tensor& self,
                                         std::optional<double> scales_w,
                                         at::Tensor& out);
 
+at::Tensor& AtenUpsampleBilinear2dAaBackwardGradInput(
+    const at::Tensor& grad_output, at::IntArrayRef output_size,
+    at::IntArrayRef input_size, bool align_corners,
+    std::optional<double> scales_h, std::optional<double> scales_w,
+    at::Tensor& grad_input);
+
 }  // namespace torch_tpu
 
 #endif  // TORCH_TPU_CSRC_OPS_UPSAMPLE_UPSAMPLE_BILINEAR2D_AA_ATEN_KERNELS_H_

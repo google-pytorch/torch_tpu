@@ -29,6 +29,7 @@
 #include "ATen/core/TensorBody.h"
 #include "absl/status/statusor.h"
 #include "c10/core/ScalarType.h"
+#include "csrc/common/aten_utils.h"
 #include "csrc/common/cache_key.h"
 #include "csrc/common/dimension_types.h"
 #include "csrc/common/dtype.h"
@@ -38,6 +39,7 @@
 #include "csrc/eager/op_dispatcher.h"
 #include "csrc/ops/binary.h"
 #include "csrc/ops/einsum/einsum_aten_kernels.h"
+#include "csrc/ops/index_add/index_add.h"
 #include "csrc/ops/macros/kernel.h"
 #include "csrc/ops/op_builder_utils.h"
 #include "csrc/ops/op_names.h"
@@ -52,6 +54,7 @@
 #include "stablehlo/integrations/cpp/builder/AttrTypeBuilderUtil.h"
 #include "stablehlo/integrations/cpp/builder/MlirBuilder.h"
 #include "stablehlo/integrations/cpp/builder/StablehloBuilder.h"
+#include "stablehlo/transforms/StablehloBroadcastLowering.h"
 #include "torch/headeronly/core/ScalarType.h"
 
 namespace torch_tpu {
@@ -62,6 +65,11 @@ constexpr int64_t kMaxMatrixSpatialDim = 4096;
 enum class AlignCorners : bool {
   kNo = false,
   kYes = true,
+};
+
+enum class UpsampleDirection : bool {
+  kForward,
+  kBackward,
 };
 
 enum class SpatialAxis : int64_t {
@@ -78,12 +86,23 @@ int64_t SpatialAxisDim(const SpatialAxis axis) {
   }
 }
 
-std::string_view SpatialAxisEinsumEquation(const SpatialAxis axis) {
+std::string_view SpatialAxisEinsumEquation(const SpatialAxis axis,
+                                           const UpsampleDirection direction) {
   switch (axis) {
     case SpatialAxis::kHeight:
-      return "nchw,oh->ncow";
+      switch (direction) {
+        case UpsampleDirection::kForward:
+          return "nchw,oh->ncow";
+        case UpsampleDirection::kBackward:
+          return "ncow,oh->nchw";
+      }
     case SpatialAxis::kWidth:
-      return "nchw,ow->ncho";
+      switch (direction) {
+        case UpsampleDirection::kForward:
+          return "nchw,ow->ncho";
+        case UpsampleDirection::kBackward:
+          return "ncho,ow->nchw";
+      }
   }
 }
 
@@ -185,8 +204,16 @@ BilinearAaFilterParams ComputeBilinearAaFilterParams(
                : static_cast<double>(static_cast<float>(kHalfWidth) *
                                      static_cast<float>(scale));
     const double invscale = DivideInCalcPrecision(1.0, scale, is_f64);
-    const int64_t interp_size = std::min<int64_t>(
-        static_cast<int64_t>(std::ceil(support)) * 2 + 1, in_size);
+    // Compare in floating point before casting so very small scale_opt values
+    // (which produce large or infinite support) cannot overflow int64_t.
+    const double ceil_support = std::ceil(support);
+    const double max_ceil_support =
+        static_cast<double>(std::max<int64_t>(0, in_size - 1)) / 2.0;
+    const int64_t interp_size =
+        (!std::isfinite(ceil_support) || ceil_support >= max_ceil_support)
+            ? in_size
+            : std::min<int64_t>(static_cast<int64_t>(ceil_support) * 2 + 1,
+                                in_size);
     return {scale, support, invscale, interp_size};
   }
   const int64_t interp_size = std::min<int64_t>(
@@ -363,7 +390,8 @@ absl::StatusOr<mlir::MlirOp> InterpolateBilinearAa1dMatrix(
     mlir::MlirBuilder& builder, mlir::MlirOp input, const SpatialAxis axis,
     const int64_t in_size, const int64_t out_size,
     const BilinearAaFilterParams& params, const mlir::Type calc_type,
-    const mlir::stablehlo::Precision precision) {
+    const mlir::stablehlo::Precision precision,
+    const UpsampleDirection direction) {
   const mlir::Type element_type = GetTensorTypeOrDie(input).getElementType();
   TT_ASSIGN_OR_RETURN(mlir::MlirOp weight_mat,
                       BuildBilinearAa1dWeightMatrix(builder, in_size, out_size,
@@ -375,7 +403,7 @@ absl::StatusOr<mlir::MlirOp> InterpolateBilinearAa1dMatrix(
   const mlir::MlirOp contract_ops[] = {input_calc, weight_mat};
   TT_ASSIGN_OR_RETURN(
       mlir::MlirOp contracted,
-      BuildEinsumShlo(contract_ops, SpatialAxisEinsumEquation(axis),
+      BuildEinsumShlo(contract_ops, SpatialAxisEinsumEquation(axis, direction),
                       precision));
   if (element_type == calc_type) {
     return contracted;
@@ -439,15 +467,56 @@ absl::StatusOr<mlir::MlirOp> InterpolateBilinearAa1dGather(
   return mlir::stablehlo::ConvertElementType(accumulated, element_type);
 }
 
+absl::StatusOr<mlir::MlirOp> InterpolateBilinearAa1dScatter(
+    mlir::MlirBuilder& builder, mlir::MlirOp grad_output,
+    const int64_t spatial_dim, const int64_t in_size, const int64_t out_size,
+    const BilinearAaFilterParams& params, const mlir::Type calc_type) {
+  TT_ASSIGN_OR_RETURN(
+      BilinearAa1dTaps taps,
+      ComputeBilinearAa1dTaps(builder, in_size, out_size, params, calc_type));
+
+  const mlir::Type i32_type = builder.getOpBuilder().getI32Type();
+  const mlir::RankedTensorType vec_calc_type =
+      mlir::RankedTensorType::get(Dimensions{out_size}, calc_type);
+  const mlir::ElementType calc_xla_type =
+      calc_type.isF64() ? mlir::ElementType::F64 : mlir::ElementType::F32;
+  const Dimensions spatial_bcast_dims = {spatial_dim};
+
+  mlir::stablehlo::Dimensions input_dims = GetDimensions(grad_output);
+  input_dims[spatial_dim] = mlir::stablehlo::DimensionInfo{.size = in_size};
+  mlir::MlirOp zero = MakeScalarConstant(builder, 0.0, calc_type);
+  TT_ASSIGN_OR_RETURN(mlir::MlirOp accumulated,
+                      BroadcastIfNeeded(zero, input_dims));
+
+  for (size_t j = 0; j < taps.norm_weights.size(); ++j) {
+    mlir::MlirOp clamped_idx_1d = mlir::stablehlo::ConvertElementType(
+        mlir::stablehlo::Reshape(vec_calc_type, taps.clamped_indices_1d[j]),
+        i32_type);
+    mlir::MlirOp weight_1d =
+        mlir::stablehlo::Reshape(vec_calc_type, taps.norm_weights[j]);
+    TT_ASSIGN_OR_RETURN(
+        mlir::MlirOp weight_bcast,
+        BroadcastIfNeeded(weight_1d, grad_output, spatial_bcast_dims));
+
+    TT_ASSIGN_OR_RETURN(mlir::MlirOp weighted_tap,
+                        BuildMulShlo(grad_output, weight_bcast));
+
+    TT_ASSIGN_OR_RETURN(
+        accumulated,
+        BuildIndexAddShlo(accumulated, spatial_dim, clamped_idx_1d,
+                          weighted_tap, /*alpha=*/std::nullopt, calc_xla_type));
+  }
+
+  return accumulated;
+}
+
 absl::StatusOr<mlir::MlirOp> InterpolateBilinearAa1d(
     mlir::MlirBuilder& builder, mlir::MlirOp input, const SpatialAxis axis,
-    const int64_t out_size, const AlignCorners align_corners,
-    const std::optional<double> scale_opt, const mlir::Type calc_type,
-    const mlir::stablehlo::Precision precision) {
+    const int64_t in_size, const int64_t out_size,
+    const AlignCorners align_corners, const std::optional<double> scale_opt,
+    const mlir::Type calc_type, const mlir::stablehlo::Precision precision,
+    const UpsampleDirection direction) {
   const int64_t spatial_dim = SpatialAxisDim(axis);
-  const Dimensions input_shape =
-      CopyIntVector(GetTensorTypeOrDie(input).getShape());
-  const int64_t in_size = input_shape[spatial_dim];
   if (in_size == out_size && (align_corners == AlignCorners::kYes ||
                               !scale_opt.has_value() || *scale_opt == 1.0)) {
     return input;
@@ -456,11 +525,16 @@ absl::StatusOr<mlir::MlirOp> InterpolateBilinearAa1d(
   const BilinearAaFilterParams params = ComputeBilinearAaFilterParams(
       in_size, out_size, align_corners, scale_opt, calc_type.isF64());
   if (in_size <= kMaxMatrixSpatialDim && out_size <= kMaxMatrixSpatialDim) {
-    return InterpolateBilinearAa1dMatrix(
-        builder, input, axis, in_size, out_size, params, calc_type, precision);
+    return InterpolateBilinearAa1dMatrix(builder, input, axis, in_size,
+                                         out_size, params, calc_type, precision,
+                                         direction);
   }
-  return InterpolateBilinearAa1dGather(builder, input, spatial_dim, in_size,
-                                       out_size, params, calc_type);
+  if (direction == UpsampleDirection::kForward) {
+    return InterpolateBilinearAa1dGather(builder, input, spatial_dim, in_size,
+                                         out_size, params, calc_type);
+  }
+  return InterpolateBilinearAa1dScatter(builder, input, spatial_dim, in_size,
+                                        out_size, params, calc_type);
 }
 
 absl::StatusOr<mlir::MlirOp> BuildUpsampleBilinear2dAaShlo(
@@ -468,19 +542,72 @@ absl::StatusOr<mlir::MlirOp> BuildUpsampleBilinear2dAaShlo(
     const AlignCorners align_corners, const std::optional<double> scales_h,
     const std::optional<double> scales_w, const mlir::Type calc_type,
     const mlir::stablehlo::Precision precision) {
+  const mlir::RankedTensorType input_type = GetTensorTypeOrDie(input);
   mlir::MlirBuilder& builder = input.getBuilder();
   // Separable 2D anti-aliased bilinear interpolation:
   // 1. Horizontal pass along W (dim 3):
   //    [N, C, H_in, W_in] -> [N, C, H_in, W_out]
-  TT_ASSIGN_OR_RETURN(mlir::MlirOp horiz,
-                      InterpolateBilinearAa1d(
-                          builder, input, SpatialAxis::kWidth, output_shape[3],
-                          align_corners, scales_w, calc_type, precision));
+  TT_ASSIGN_OR_RETURN(
+      mlir::MlirOp horiz,
+      InterpolateBilinearAa1d(builder, input, SpatialAxis::kWidth,
+                              input_type.getDimSize(3), output_shape[3],
+                              align_corners, scales_w, calc_type, precision,
+                              UpsampleDirection::kForward));
   // 2. Vertical pass along H (dim 2):
   //    [N, C, H_in, W_out] -> [N, C, H_out, W_out]
   return InterpolateBilinearAa1d(builder, horiz, SpatialAxis::kHeight,
-                                 output_shape[2], align_corners, scales_h,
-                                 calc_type, precision);
+                                 input_type.getDimSize(2), output_shape[2],
+                                 align_corners, scales_h, calc_type, precision,
+                                 UpsampleDirection::kForward);
+}
+
+absl::StatusOr<mlir::MlirOp> BuildUpsampleBilinear2dAaBackwardShlo(
+    mlir::MlirOp grad_output, const Dimensions& input_shape,
+    const AlignCorners align_corners, const std::optional<double> scales_h,
+    const std::optional<double> scales_w, const mlir::Type calc_type,
+    const mlir::stablehlo::Precision precision) {
+  const mlir::RankedTensorType grad_output_type =
+      GetTensorTypeOrDie(grad_output);
+  TT_RET_CHECK(
+      !grad_output_type.isDynamicDim(2) && !grad_output_type.isDynamicDim(3),
+      error::kPythonNotImplementedError)
+      << "expected spatial dimensions 2 and 3 of grad_output to have static "
+         "sizes, got dynamic size";
+
+  const int64_t in_h = input_shape[2];
+  const int64_t in_w = input_shape[3];
+  const int64_t out_h = grad_output_type.getDimSize(2);
+  const int64_t out_w = grad_output_type.getDimSize(3);
+
+  mlir::MlirBuilder& builder = grad_output.getBuilder();
+  const mlir::Type element_type = grad_output_type.getElementType();
+  // Promote once to calc_type so the intermediate tensor between the vertical
+  // and horizontal passes stays in full accumulation precision.
+  mlir::MlirOp grad_calc =
+      (element_type == calc_type)
+          ? grad_output
+          : mlir::stablehlo::ConvertElementType(grad_output, calc_type);
+
+  // Adjoint of the separable forward pass (H then W, reversing W then H):
+  // 1. Vertical pass along H (dim 2):
+  //    [N, C, H_out, W_out] -> [N, C, H_in, W_out]
+  TT_ASSIGN_OR_RETURN(
+      mlir::MlirOp vert,
+      InterpolateBilinearAa1d(builder, grad_calc, SpatialAxis::kHeight, in_h,
+                              out_h, align_corners, scales_h, calc_type,
+                              precision, UpsampleDirection::kBackward));
+  // 2. Horizontal pass along W (dim 3):
+  //    [N, C, H_in, W_out] -> [N, C, H_in, W_in]
+  TT_ASSIGN_OR_RETURN(
+      mlir::MlirOp grad_input_calc,
+      InterpolateBilinearAa1d(builder, vert, SpatialAxis::kWidth, in_w, out_w,
+                              align_corners, scales_w, calc_type, precision,
+                              UpsampleDirection::kBackward));
+
+  if (element_type == calc_type) {
+    return grad_input_calc;
+  }
+  return mlir::stablehlo::ConvertElementType(grad_input_calc, element_type);
 }
 
 void CheckUpsampleBilinear2dAaDtypes(const at::Tensor& tensor) {
@@ -516,6 +643,52 @@ void ValidateUpsampleBilinear2dAaInputs(const at::Tensor& self,
                  error::kInvalidArgument)
       << "expected out dtype " << ToString(self.scalar_type()) << ", got "
       << ToString(out.scalar_type());
+}
+
+void ValidateUpsampleBilinear2dAaBackwardInputs(
+    const at::Tensor& grad_output, const at::IntArrayRef output_size,
+    const at::IntArrayRef input_size, const at::Tensor& grad_input) {
+  TT_CHECK_THROW(output_size.size() == 2, error::kInvalidArgument)
+      << "expected output_size to have 2 elements, got "
+      << ToString(output_size.size());
+
+  TT_CHECK_THROW(input_size.size() == 4, error::kInvalidArgument)
+      << "expected input_size to have 4 elements, got "
+      << ToString(input_size.size());
+
+  TT_CHECK_THROW(grad_output.dim() == 4, error::kInvalidArgument)
+      << "expected 4D grad_output tensor, got " << ToString(grad_output.dim())
+      << "D tensor";
+
+  TT_CHECK_THROW(input_size[2] > 0 && input_size[3] > 0 && output_size[0] > 0 &&
+                     output_size[1] > 0,
+                 error::kInvalidArgument)
+      << "expected input and output spatial sizes to be greater than 0, got "
+         "input_size: "
+      << ToString(input_size) << ", output_size: " << ToString(output_size);
+
+  const Dimensions expected_grad_output_shape = {
+      input_size[0], input_size[1], output_size[0], output_size[1]};
+  TT_CHECK_THROW(
+      grad_output.sizes() == AsArrayRef<int64_t>(expected_grad_output_shape),
+      error::kInvalidArgument)
+      << "expected grad_output to have shape "
+      << ToString(expected_grad_output_shape) << ", got "
+      << ToString(grad_output.sizes());
+
+  CheckUpsampleBilinear2dAaDtypes(grad_output);
+
+  TT_THROW_IF_ERROR(ValidateNotLowPrecisionFloat(grad_output));
+
+  TT_CHECK_THROW(grad_input.scalar_type() == grad_output.scalar_type(),
+                 error::kInvalidArgument)
+      << "expected grad_input dtype " << ToString(grad_output.scalar_type())
+      << ", got " << ToString(grad_input.scalar_type());
+
+  TT_CHECK_THROW(grad_input.device() == grad_output.device(),
+                 error::kInvalidArgument)
+      << "expected grad_input device " << ToString(grad_output.device())
+      << ", got " << ToString(grad_input.device());
 }
 
 mlir::stablehlo::Precision GetBilinearAaPrecision(
@@ -576,6 +749,59 @@ at::Tensor& AtenUpsampleBilinear2dAaOut(const at::Tensor& self,
                                .op_param_cache_keys = std::move(param_keys)})));
         return out;
       });
+}
+
+at::Tensor& AtenUpsampleBilinear2dAaBackwardGradInput(
+    const at::Tensor& grad_output, const at::IntArrayRef output_size,
+    const at::IntArrayRef input_size, const bool align_corners,
+    const std::optional<double> scales_h, const std::optional<double> scales_w,
+    at::Tensor& grad_input) {
+  TT_KERNEL(OpName::kUpsampleBilinear2dAaBackwardGradInput, param_keys,
+            (grad_output, output_size, input_size, align_corners, scales_h,
+             scales_w, grad_input),
+            {
+              ValidateUpsampleBilinear2dAaBackwardInputs(
+                  grad_output, output_size, input_size, grad_input);
+
+              const Dimensions expected_input_shape = CopyIntVector(input_size);
+              TT_THROW_IF_ERROR(
+                  ResizeTensorIfShapeDiffers(grad_input, expected_input_shape));
+
+              if (grad_input.numel() == 0) {
+                return grad_input;
+              }
+
+              TT_ASSIGN_OR_THROW(
+                  const mlir::ElementType element_type,
+                  ConvertTo<mlir::ElementType>(grad_output.scalar_type()));
+              const at::ScalarType real_dtype =
+                  c10::toRealValueType(grad_output.scalar_type());
+              const mlir::stablehlo::Precision precision =
+                  GetBilinearAaPrecision(param_keys);
+
+              const auto op_builder =
+                  [input_shape = CopyIntVector(grad_input.sizes()),
+                   align_corners =
+                       align_corners ? AlignCorners::kYes : AlignCorners::kNo,
+                   scales_h, scales_w, real_dtype, precision](
+                      mlir::MlirOp input) -> absl::StatusOr<mlir::MlirOp> {
+                const mlir::Type calc_type =
+                    (real_dtype == at::kDouble)
+                        ? input.getBuilder().getOpBuilder().getF64Type()
+                        : input.getBuilder().getOpBuilder().getF32Type();
+                return BuildUpsampleBilinear2dAaBackwardShlo(
+                    input, input_shape, align_corners, scales_h, scales_w,
+                    calc_type, precision);
+              };
+
+              TT_THROW_IF_ERROR((DispatchOpOut<1>(
+                  std::move(op_builder), {grad_output}, grad_input,
+                  {.out_dtype = element_type,
+                   .out_dims = CopyIntVector(grad_input.sizes()),
+                   .op_param_cache_keys = std::move(param_keys),
+                   .version_bump = VersionBump::kSkip})));
+              return grad_input;
+            });
 }
 
 }  // namespace torch_tpu

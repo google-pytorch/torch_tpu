@@ -9007,6 +9007,233 @@ class OpsUnitTest(TorchTpuVsCpuTestBase):
           rtol=tol,
       )
 
+  def test_upsample_bilinear2d_aa_backward_edge_cases(self):
+    tpu_device = torch.device("tpu")
+
+    # Spatial dimension > 4096 exercises the 1D Scatter fallback path on both
+    # axes for downsampling and upsampling (repeated target indices).
+    for in_shape, out_size in (
+        ((1, 1, 2, 4097), [4, 2048]),
+        ((1, 1, 4097, 2), [2048, 4]),
+        ((1, 1, 2, 2049), [4, 4098]),
+    ):
+      with self.subTest(in_shape=in_shape, out_size=out_size):
+        grad_out_cpu = torch.randn(
+            in_shape[0],
+            in_shape[1],
+            out_size[0],
+            out_size[1],
+            dtype=torch.float32,
+        )
+        expected = torch.ops.aten._upsample_bilinear2d_aa_backward(
+            grad_out_cpu, out_size, list(in_shape), False, None, None
+        )
+        actual = torch.ops.aten._upsample_bilinear2d_aa_backward(
+            grad_out_cpu.to(tpu_device),
+            out_size,
+            list(in_shape),
+            False,
+            None,
+            None,
+        )
+        self.assert_close(golden_result=expected, torch_tpu_result=actual.cpu())
+
+    # Multi-tile shape exercises multi-window scatter updates without dual
+    # >4096 axes.
+    with self.subTest("scatter_multi_tile"):
+      in_shape = (2, 8, 16, 4097)
+      out_size = [16, 2048]
+      grad_out_cpu = torch.randn(
+          in_shape[0],
+          in_shape[1],
+          out_size[0],
+          out_size[1],
+          dtype=torch.float32,
+      )
+      expected = torch.ops.aten._upsample_bilinear2d_aa_backward(
+          grad_out_cpu, out_size, list(in_shape), False, None, None
+      )
+      actual = torch.ops.aten._upsample_bilinear2d_aa_backward(
+          grad_out_cpu.to(tpu_device),
+          out_size,
+          list(in_shape),
+          False,
+          None,
+          None,
+      )
+      self.assert_close(golden_result=expected, torch_tpu_result=actual.cpu())
+
+    # Non-float32 dtypes with align_corners=True and explicit scale exercise
+    # F32 and F64 accumulation routing in the >4096 scatter path.
+    for dtype, align_corners, scales_w, tol in (
+        (torch.bfloat16, True, None, 2e-2),
+        (torch.float64, False, 0.5, 1e-5),
+    ):
+      with self.subTest(
+          case="scatter_dtype_and_scale",
+          dtype=dtype,
+          align_corners=align_corners,
+          scales_w=scales_w,
+      ):
+        in_shape = (1, 2, 4, 4097)
+        out_size = [4, 2048]
+        grad_out_cpu = torch.randn(
+            in_shape[0],
+            in_shape[1],
+            out_size[0],
+            out_size[1],
+            dtype=dtype,
+        )
+        cpu_in = (
+            grad_out_cpu.float() if dtype == torch.bfloat16 else grad_out_cpu
+        )
+        expected = torch.ops.aten._upsample_bilinear2d_aa_backward(
+            cpu_in, out_size, list(in_shape), align_corners, None, scales_w
+        ).to(dtype)
+        actual = torch.ops.aten._upsample_bilinear2d_aa_backward(
+            grad_out_cpu.to(tpu_device),
+            out_size,
+            list(in_shape),
+            align_corners,
+            None,
+            scales_w,
+        )
+        self.assertEqual(actual.dtype, dtype)
+        self.assert_close(
+            golden_result=expected,
+            torch_tpu_result=actual.cpu(),
+            atol=tol,
+            rtol=tol,
+        )
+
+    # Bounded dynamic batch dimension on a >4096 spatial axis exercises
+    # dynamic shape propagation through the scatter fallback path.
+    with self.subTest("scatter_dynamic_batch"):
+      in_shape = (3, 2, 4, 4097)
+      out_size = [4, 2048]
+      grad_out_cpu = torch.randn(
+          in_shape[0],
+          in_shape[1],
+          out_size[0],
+          out_size[1],
+          dtype=torch.float32,
+      )
+      expected = torch.ops.aten._upsample_bilinear2d_aa_backward(
+          grad_out_cpu, out_size, list(in_shape), False, None, None
+      )
+      with execution_mode.set_eager_mode(
+          execution_mode.EagerMode.DEFER_AND_FUSE
+      ):
+        grad_out_tpu = grad_out_cpu.to(tpu_device)
+        dynamism.mark_dynamic(
+            grad_out_tpu, dimension=0, lower_bound=2, upper_bound=4
+        )
+        actual = torch.ops.aten._upsample_bilinear2d_aa_backward(
+            grad_out_tpu, out_size, list(in_shape), False, None, None
+        )
+        actual_cpu = actual.cpu()
+      self.assertEqual(actual_cpu.shape, expected.shape)
+      self.assert_close(golden_result=expected, torch_tpu_result=actual_cpu)
+
+    # Same-size axes still filter when align_corners=False and explicit
+    # scale != 1 (both axes unchanged or a single axis unchanged).
+    with self.subTest("same_size_explicit_scales"):
+      grad_out_cpu = torch.randn(2, 3, 6, 8, dtype=torch.float32)
+      expected = torch.ops.aten._upsample_bilinear2d_aa_backward(
+          grad_out_cpu, [6, 8], [2, 3, 6, 8], False, 0.5, 0.5
+      )
+      actual = torch.ops.aten._upsample_bilinear2d_aa_backward(
+          grad_out_cpu.to(tpu_device), [6, 8], [2, 3, 6, 8], False, 0.5, 0.5
+      )
+      self.assert_close(golden_result=expected, torch_tpu_result=actual.cpu())
+
+    with self.subTest("single_axis_same_size_explicit_scale"):
+      grad_out_cpu = torch.randn(1, 2, 6, 4, dtype=torch.float32)
+      expected = torch.ops.aten._upsample_bilinear2d_aa_backward(
+          grad_out_cpu, [6, 4], [1, 2, 6, 8], False, 0.5, None
+      )
+      actual = torch.ops.aten._upsample_bilinear2d_aa_backward(
+          grad_out_cpu.to(tpu_device), [6, 4], [1, 2, 6, 8], False, 0.5, None
+      )
+      self.assert_close(golden_result=expected, torch_tpu_result=actual.cpu())
+
+    # 1x1 output with align_corners=True exercises the scale=0 branch.
+    with self.subTest("output_1x1_align_corners"):
+      grad_out_cpu = torch.randn(1, 2, 1, 1, dtype=torch.float32)
+      expected = torch.ops.aten._upsample_bilinear2d_aa_backward(
+          grad_out_cpu, [1, 1], [1, 2, 4, 4], True, None, None
+      )
+      actual = torch.ops.aten._upsample_bilinear2d_aa_backward(
+          grad_out_cpu.to(tpu_device), [1, 1], [1, 2, 4, 4], True, None, None
+      )
+      self.assert_close(golden_result=expected, torch_tpu_result=actual.cpu())
+
+    # Zero-element tensors: backward allows both N == 0 and C == 0 and resizes
+    # grad_input before returning early.
+    for in_shape, out_size in (
+        ((0, 3, 8, 8), [4, 4]),
+        ((2, 0, 8, 8), [4, 4]),
+    ):
+      with self.subTest(empty_in_shape=in_shape):
+        grad_out_tpu = torch.empty(
+            in_shape[0],
+            in_shape[1],
+            out_size[0],
+            out_size[1],
+            device=tpu_device,
+            dtype=torch.float32,
+        )
+        grad_in_tpu = torch.empty(0, device=tpu_device, dtype=torch.float32)
+        torch.ops.aten._upsample_bilinear2d_aa_backward.grad_input(
+            grad_out_tpu,
+            out_size,
+            list(in_shape),
+            False,
+            None,
+            None,
+            grad_input=grad_in_tpu,
+        )
+        self.assertEqual(tuple(grad_in_tpu.shape), in_shape)
+
+    # Out-variant resizes mismatched grad_input and overwrites pre-filled data.
+    grad_out_cpu = torch.randn(2, 3, 4, 5, dtype=torch.float32)
+    grad_out_tpu = grad_out_cpu.to(tpu_device)
+    expected = torch.ops.aten._upsample_bilinear2d_aa_backward(
+        grad_out_cpu, [4, 5], [2, 3, 8, 10], False, None, None
+    )
+    with self.subTest("grad_input_resize_and_overwrite"):
+      resized_tpu = torch.empty(0, device=tpu_device, dtype=torch.float32)
+      torch.ops.aten._upsample_bilinear2d_aa_backward.grad_input(
+          grad_out_tpu,
+          [4, 5],
+          [2, 3, 8, 10],
+          False,
+          None,
+          None,
+          grad_input=resized_tpu,
+      )
+      self.assert_close(
+          golden_result=expected, torch_tpu_result=resized_tpu.cpu()
+      )
+
+      prefilled_tpu = torch.full(
+          (2, 3, 8, 10), 999.0, device=tpu_device, dtype=torch.float32
+      )
+      old_ver = prefilled_tpu._version
+      torch.ops.aten._upsample_bilinear2d_aa_backward.grad_input(
+          grad_out_tpu,
+          [4, 5],
+          [2, 3, 8, 10],
+          False,
+          None,
+          None,
+          grad_input=prefilled_tpu,
+      )
+      self.assertEqual(prefilled_tpu._version, old_ver + 1)
+      self.assert_close(
+          golden_result=expected, torch_tpu_result=prefilled_tpu.cpu()
+      )
+
   def test_bitwise_right_shift(self):
     tpu_device = torch.device("tpu")
     shift_by_int32 = torch.tensor([1, 2, 4, 5], dtype=torch.int32)

@@ -31959,6 +31959,200 @@ class UpsampleBilinear2dAaErrorTest(et.ErrorTestBase):
           t, [10, 10], False, None, None, out=out
       )
 
+  def test_upsample_bilinear2d_aa_backward_invalid_output_size(self):
+    grad_output = torch.ones(
+        1, 2, 8, 8, device=et.device(), dtype=torch.float32
+    )
+    grad_input = torch.empty(
+        1, 2, 4, 4, device=et.device(), dtype=torch.float32
+    )
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""upsample_bilinear2d_aa_backward(): expected output_size to have 2 elements, got 1""",
+        gpu="""It is expected output_size equals to 2, but got size 1""",
+    ):
+      torch.ops.aten._upsample_bilinear2d_aa_backward.grad_input(
+          grad_output,
+          [8],
+          [1, 2, 4, 4],
+          False,
+          None,
+          None,
+          grad_input=grad_input,
+      )
+
+  def test_upsample_bilinear2d_aa_backward_invalid_input_size(self):
+    grad_output = torch.ones(
+        1, 2, 8, 8, device=et.device(), dtype=torch.float32
+    )
+    grad_input = torch.empty(
+        1, 2, 4, 4, device=et.device(), dtype=torch.float32
+    )
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""upsample_bilinear2d_aa_backward(): expected input_size to have 4 elements, got 3""",
+        gpu="""It is expected input_size equals to 4, but got size 3""",
+    ):
+      torch.ops.aten._upsample_bilinear2d_aa_backward.grad_input(
+          grad_output,
+          [8, 8],
+          [1, 2, 4],
+          False,
+          None,
+          None,
+          grad_input=grad_input,
+      )
+
+  def test_upsample_bilinear2d_aa_backward_invalid_rank(self):
+    grad_output = torch.ones(1, 2, 8, device=et.device(), dtype=torch.float32)
+    grad_input = torch.empty(
+        1, 2, 4, 4, device=et.device(), dtype=torch.float32
+    )
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""upsample_bilinear2d_aa_backward(): expected 4D grad_output tensor, got 3D tensor""",
+        gpu="""Expected grad_output to be a tensor of dimension 4 but got: dimension 3""",
+    ):
+      torch.ops.aten._upsample_bilinear2d_aa_backward.grad_input(
+          grad_output,
+          [8, 8],
+          [1, 2, 4, 4],
+          False,
+          None,
+          None,
+          grad_input=grad_input,
+      )
+
+  def test_upsample_bilinear2d_aa_backward_invalid_spatial_sizes(self):
+    with self.subTest("zero_output_height"):
+      grad_output = torch.empty(
+          1, 2, 0, 8, device=et.device(), dtype=torch.float32
+      )
+      grad_input = torch.empty(
+          1, 2, 4, 4, device=et.device(), dtype=torch.float32
+      )
+      with et.assert_raises_message(
+          RuntimeError,
+          tpu="""upsample_bilinear2d_aa_backward(): expected input and output spatial sizes to be greater than 0, got input_size: [1, 2, 4, 4], output_size: [0, 8]""",
+          gpu="""Input and output sizes should be greater than 0, but got input (H: 4, W: 4) output (H: 0, W: 8)""",
+      ):
+        torch.ops.aten._upsample_bilinear2d_aa_backward.grad_input(
+            grad_output,
+            [0, 8],
+            [1, 2, 4, 4],
+            False,
+            None,
+            None,
+            grad_input=grad_input,
+        )
+
+    with self.subTest("zero_input_height"):
+      grad_output = torch.ones(
+          1, 2, 8, 8, device=et.device(), dtype=torch.float32
+      )
+      grad_input = torch.empty(
+          1, 2, 0, 4, device=et.device(), dtype=torch.float32
+      )
+      with et.assert_raises_message(
+          RuntimeError,
+          tpu="""upsample_bilinear2d_aa_backward(): expected input and output spatial sizes to be greater than 0, got input_size: [1, 2, 0, 4], output_size: [8, 8]""",
+          gpu="""Input and output sizes should be greater than 0, but got input (H: 0, W: 4) output (H: 8, W: 8)""",
+      ):
+        torch.ops.aten._upsample_bilinear2d_aa_backward.grad_input(
+            grad_output,
+            [8, 8],
+            [1, 2, 0, 4],
+            False,
+            None,
+            None,
+            grad_input=grad_input,
+        )
+
+  def test_upsample_bilinear2d_aa_backward_shape_mismatch(self):
+    grad_output = torch.ones(
+        1, 2, 6, 8, device=et.device(), dtype=torch.float32
+    )
+    grad_input = torch.empty(
+        1, 2, 4, 4, device=et.device(), dtype=torch.float32
+    )
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""upsample_bilinear2d_aa_backward(): expected grad_output to have shape [1, 2, 8, 8], got [1, 2, 6, 8]""",
+        gpu="""Expected grad_output to have the same shape as output; output.size(2) = 8 but got grad_output.size(2) = 6""",
+    ):
+      torch.ops.aten._upsample_bilinear2d_aa_backward.grad_input(
+          grad_output,
+          [8, 8],
+          [1, 2, 4, 4],
+          False,
+          None,
+          None,
+          grad_input=grad_input,
+      )
+
+  def test_upsample_bilinear2d_aa_backward_unsupported_dtypes(self):
+    for dtype, tpu_dtype, gpu_dtype in (
+        (torch.int32, "int32", "Int"),
+        (torch.float8_e4m3fn, "float8_e4m3fn", "Float8_e4m3fn"),
+    ):
+      with self.subTest(dtype=tpu_dtype):
+        grad_output = torch.empty(1, 1, 4, 4, device=et.device(), dtype=dtype)
+        grad_input = torch.empty(1, 1, 2, 2, device=et.device(), dtype=dtype)
+        with et.assert_raises_message(
+            NotImplementedError,
+            tpu=f"""upsample_bilinear2d_aa_backward(): not implemented for {tpu_dtype}""",
+            gpu=f""""upsample_gen2d_backward_out_frame" not implemented for '{gpu_dtype}'""",
+        ):
+          torch.ops.aten._upsample_bilinear2d_aa_backward.grad_input(
+              grad_output,
+              [4, 4],
+              [1, 1, 2, 2],
+              False,
+              None,
+              None,
+              grad_input=grad_input,
+          )
+
+  def test_upsample_bilinear2d_aa_backward_dtype_mismatch(self):
+    grad_output = torch.ones(
+        1, 1, 8, 8, device=et.device(), dtype=torch.float32
+    )
+    grad_input = torch.empty(1, 1, 4, 4, device=et.device(), dtype=torch.int32)
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""upsample_bilinear2d_aa_backward(): expected grad_input dtype float32, got int32""",
+        gpu="""Expected out tensor to have dtype float, but got int instead""",
+    ):
+      torch.ops.aten._upsample_bilinear2d_aa_backward.grad_input(
+          grad_output,
+          [8, 8],
+          [1, 1, 4, 4],
+          False,
+          None,
+          None,
+          grad_input=grad_input,
+      )
+
+  def test_upsample_bilinear2d_aa_backward_device_mismatch(self):
+    grad_output = torch.empty(
+        0, 2, 8, 8, device=et.device(), dtype=torch.float32
+    )
+    grad_input = torch.empty(0, 2, 4, 4, device="cpu", dtype=torch.float32)
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""upsample_bilinear2d_aa_backward(): expected grad_input device tpu:0, got cpu""",
+        gpu="""Expected all tensors to be on the same device, but got grad_output is on cuda:0, different from other tensors on cpu (when checking argument in method wrapper_CUDA__upsample_bilinear2d_aa_backward_out_grad_input)""",
+    ):
+      torch.ops.aten._upsample_bilinear2d_aa_backward.grad_input(
+          grad_output,
+          [8, 8],
+          [0, 2, 4, 4],
+          False,
+          None,
+          None,
+          grad_input=grad_input,
+      )
+
   def test_addcdiv_errors(self):
     with self.subTest("out_on_cpu"):
       s = torch.ones(2, 2, device=et.device(), dtype=torch.float32)

@@ -4821,10 +4821,7 @@ class TestOps(op_testing.OpInfoTestBase):
     )
 
   def test_upsample_bilinear2d_aa(self):
-    self.do_test_op(
-        "_upsample_bilinear2d_aa",
-        check_grad=False,
-    )
+    self.do_test_op("_upsample_bilinear2d_aa")
 
   def test_upsample_linear1d(self):
     self.do_test_op(
