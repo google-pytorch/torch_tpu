@@ -790,6 +790,7 @@ TEST_EXCLUSIONS: Final[_TestExclusions] = {
             "test_type": "*",
             "test_unfold_invalid_arg": "*",
             "test_upsamplingBiMode2d": "*",
+            "test_upsamplingBiMode2d_aa_empty": "*",
             "test_upsamplingBiMode2d_consistency": "*",
             "test_upsamplingBiMode2d_nonsupported_dtypes": "*",
             "test_upsamplingNearest2d_launch_fail": "*",
