@@ -16,6 +16,8 @@
 
 import dataclasses
 import enum
+import functools
+import inspect
 import sys
 import types
 from typing import Any
@@ -1121,6 +1123,124 @@ class AnnotationsTest(seed_test_utils.RepeatableTest):
     self.assertEqual(framework_fn(torch.ones(3)).tolist(), [3.0, 3.0, 3.0])
     with self.assertRaisesRegex(RuntimeError, "is internal to TorchTPU"):
       sample_func(torch.ones(3))
+
+  def test_dynamo_disable_warning_and_strict_attribution(self):
+    """Verifies caller attribution, reason, and strict checks on disabled APIs."""
+
+    @experimental("Testing dynamo disable preservation.")
+    @torch._dynamo.disable(reason="custom disable reason")
+    def exp_disabled(x: torch.Tensor) -> torch.Tensor:
+      return x + 1
+
+    @internal_or_experimental(
+        internal_when=True,
+        experimental_msg="exp",
+        prefer="torch.accelerator.foo",
+        strict=True,
+    )
+    @torch._dynamo.disable
+    def internal_disabled(x: torch.Tensor) -> torch.Tensor:
+      return x + 2
+
+    self.assertEqual(
+        getattr(exp_disabled, annotations.TT_API_STAGE), "Experimental"
+    )
+    self.assertEqual(
+        getattr(exp_disabled, "_torchdynamo_disable_msg", None),
+        "custom disable reason",
+    )
+    self.assertEqual(
+        getattr(internal_disabled, annotations.TT_API_STAGE), "Internal"
+    )
+
+    # External caller still triggers the warning attributed to this call site
+    # rather than torch._dynamo.eval_frame.
+    with warnings.catch_warnings(record=True) as caught:
+      warnings.simplefilter("always")
+      frame = inspect.currentframe()
+      self.assertIsNotNone(frame)
+      expected_lineno = frame.f_lineno + 1
+      res = exp_disabled(torch.ones(2))
+    self.assertEqual(res.tolist(), [2.0, 2.0])
+    self.assertLen(caught, 1)
+    self.assertIn("exp_disabled", str(caught[0].message))
+    self.assertEqual(caught[0].filename, __file__)
+    self.assertEqual(caught[0].lineno, expected_lineno)
+
+    # Strict internal check raises for external callers in both eager and
+    # compiled regions (since @torch._dynamo.disable graph-breaks to eager).
+    with self.assertRaisesRegex(RuntimeError, "is internal to TorchTPU"):
+      internal_disabled(torch.ones(2))
+
+    torch._dynamo.reset()
+    compiled_internal = torch.compile(
+        lambda x: internal_disabled(x) + 1, backend="eager"
+    )
+    with self.assertRaisesRegex(RuntimeError, "is internal to TorchTPU"):
+      compiled_internal(torch.ones(2))
+
+    # Framework callers succeed.
+    self.assertEqual(
+        self._call_from_module(
+            "torch.testing._utils", internal_disabled, torch.ones(2)
+        ).tolist(),
+        [3.0, 3.0],
+    )
+
+  def test_dynamo_disable_stale_wrapper_id_not_rewrapped(self):
+    """Verifies stale _torchdynamo_wrapper_id from wraps() is not re-wrapped."""
+
+    def passthrough(fn):
+      @functools.wraps(fn)
+      def inner(*args, **kwargs):
+        return fn(*args, **kwargs)
+
+      return inner
+
+    @experimental("Testing stale wrapper id guard.")
+    @passthrough
+    @torch._dynamo.disable
+    def wrapped_disabled(x: torch.Tensor) -> torch.Tensor:
+      return x + 1
+
+    # An intermediate functools.wraps copies a stale _torchdynamo_wrapper_id, so
+    # annotations must not mistake it for a direct @torch._dynamo.disable.
+    self.assertNotEqual(
+        getattr(wrapped_disabled, "_torchdynamo_wrapper_id", None),
+        id(wrapped_disabled),
+    )
+    with warnings.catch_warnings(record=True) as caught:
+      warnings.simplefilter("always")
+      self.assertEqual(wrapped_disabled(torch.ones(2)).tolist(), [2.0, 2.0])
+    self.assertLen(caught, 1)
+    self.assertEqual(caught[0].filename, __file__)
+
+  def test_dynamo_disable_no_dispatch_under_compile(self):
+    """Verifies annotated @torch._dynamo.disable works under no_dispatch()."""
+
+    @experimental("Testing no_dispatch compile.")
+    @torch._dynamo.disable
+    def exp_disabled(x: torch.Tensor) -> torch.Tensor:
+      return x + 1
+
+    def call_in_no_dispatch(x: torch.Tensor) -> torch.Tensor:
+      with torch.utils._mode_utils.no_dispatch():
+        y = exp_disabled(x)
+      return y + 1
+
+    torch._dynamo.reset()
+    compiled = torch.compile(call_in_no_dispatch, backend="eager")
+    self.assertEqual(compiled(torch.ones(2)).tolist(), [3.0, 3.0])
+
+  def test_dynamo_disable_freeze_rng_state_under_tpu_compile(self):
+    """Verifies torch.tpu.{get,set}_rng_state work in freeze_rng_state()."""
+    torch._dynamo.reset()
+    compiled_seeded = torch.compile(
+        lambda x: torch.testing._utils.wrapper_set_seed(lambda t: t + 1, x),
+        backend="tpu",
+    )
+    out = compiled_seeded(torch.ones(2, device="tpu"))
+    utils.assert_close(out.cpu(), torch.full((2,), 2.0))
 
   def test_parse_version(self):
     """Verifies parse_version and get_torch_version parse version tuples."""

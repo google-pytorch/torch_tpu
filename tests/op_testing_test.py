@@ -2567,6 +2567,9 @@ class OpTestingTest(op_testing.OpInfoTestBase):
     ]
     with (
         mock.patch.object(
+            op_testing, "_COMPILED_DENY_LIST", frozenset({"randn"})
+        ),
+        mock.patch.object(
             op_testing, "_sample_inputs", return_value=samples, autospec=True
         ),
         mock.patch.object(

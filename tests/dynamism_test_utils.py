@@ -842,6 +842,7 @@ DYNAMISM_DENY_LISTS: DenyList = {
     # These abort the test process.
     "untriaged: crash": {
         "_transformer_encoder_layer_fwd": {EAGER, COMPILE},
+        "exponential": {COMPILE},  # CHECK in device_buffer.cc (b/449736443)
         "fft.irfft": {COMPILE_GRAD},  # buffer != nullptr CHECK in shape.h
         "index_reduce.amax": {COMPILE_GRAD},
         "index_reduce.amin": {COMPILE_GRAD},
@@ -849,8 +850,10 @@ DYNAMISM_DENY_LISTS: DenyList = {
         "nn.functional.embedding": {COMPILE_GRAD},
         "nn.functional.embedding_bag": {COMPILE, COMPILE_GRAD},
         "nn.functional.grid_sample": ALL_MODES,
+        "normal.in_place": {COMPILE},  # CHECK in device_buffer.cc (b/449736443)
         "searchsorted": ALL_MODES,  # buffer != nullptr CHECK in shape.h
         "slice_scatter": {COMPILE},  # buffer != nullptr CHECK in shape.h
+        "uniform": {COMPILE},  # CHECK in device_buffer.cc (b/449736443)
         "unique": {EAGER, COMPILE},
         "unique_consecutive": {EAGER},
         "view_as_complex": {COMPILE, COMPILE_GRAD},
