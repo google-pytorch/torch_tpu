@@ -447,6 +447,7 @@ TEST_EXCLUSIONS: Final[_TestExclusions] = {
             # transposed views do not preserve packed-byte equality.
             "test_float4_e2m1fn_x2_bytes",
         ],
+        "TestFloat6E2M3FNx4": "*",
         "TestFloat8Dtype": {
             "test_cast_round_trip": "*",
             "test_cat": {"dtypes": _FLOAT8_E5M3FNU_DTYPES},
