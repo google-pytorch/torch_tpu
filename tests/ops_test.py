@@ -1861,7 +1861,10 @@ class TestOps(op_testing.OpInfoTestBase):
         # TODO: fix arange() succeeding for complex types (it should
         # fail).
         # TODO: fix arange() returning wrong results for uint8.
-        exclude_dtypes=(torch.uint8,) + COMPLEX_DTYPES,
+        exclude_dtypes=(torch.uint8,) + COMPLEX_DTYPES
+        # Eager CUDA rejects bool (TorchTPU matches eager); compiled
+        # CUDA/Inductor widens via decomposition (see b/589910660).
+        + _if_tpu_vs_gpu_compiled((torch.bool,), ()),
         # NOTE: the test sample contains torch.arange(5), which *should*
         # return a tensor on CPU. Therefore we don't check that the result
         # is on TPU.
