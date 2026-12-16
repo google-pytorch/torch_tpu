@@ -9181,6 +9181,44 @@ class InternalApiTpuErrorsTest(et.TpuOnlyErrorTestBase):
     ):
       tpu_torch_compile.force_strides(x, [3, 1], -1)
 
+  @et.why_tpu_only("tpu_torch_compile.force_strides is a TPU-only API.")
+  def test_force_strides_negative_stride(self):
+    x = torch.empty((1, 2), device=et.device())
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""force_strides(): expected target_strides to be >= 0, got [-1, 1]""",
+    ):
+      tpu_torch_compile.force_strides(x, [-1, 1], 0)
+
+  @et.why_tpu_only("tpu_torch_compile.force_strides is a TPU-only API.")
+  def test_force_strides_float4_non_contiguous(self):
+    fp4_tpu = torch.empty(
+        (4, 2), dtype=torch.float4_e2m1fn_x2, device=et.device()
+    )
+    with et.assert_raises_message(
+        NotImplementedError,
+        tpu="""force_strides(): non-contiguous or offset strided view reconstruction is not supported for float4_e2m1fn_x2""",
+    ):
+      tpu_torch_compile.force_strides(fp4_tpu, [2, 1], 1)
+
+  @parameterized.named_parameters(
+      ("no_stride_1_dim", (1, 1), [2, 2]),
+      ("empty_no_stride_1_dim", (0, 4), [4, 2]),
+      ("changes_packed_dim", (1, 4), [1, 1]),
+  )
+  @et.why_tpu_only("tpu_torch_compile.force_strides is a TPU-only API.")
+  def test_force_strides_float4_invalid_alias_packed_dim(
+      self, shape: tuple[int, ...], target_strides: list[int]
+  ):
+    fp4_tpu = torch.empty(
+        shape, dtype=torch.float4_e2m1fn_x2, device=et.device()
+    )
+    with et.assert_raises_message(
+        NotImplementedError,
+        tpu="""force_strides(): non-contiguous or offset strided view reconstruction is not supported for float4_e2m1fn_x2""",
+    ):
+      tpu_torch_compile.force_strides(fp4_tpu, target_strides, 0)
+
   @parameterized.named_parameters(
       dict(
           testcase_name="non_int_tracer_level",
