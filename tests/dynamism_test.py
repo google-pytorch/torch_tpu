@@ -2671,6 +2671,52 @@ class DynamismTest(seed_test_utils.RepeatableTest):
     utils.assert_close(a_dyn.cpu(), a_ref_cpu, rtol=1e-4, atol=1e-4)
     utils.assert_close(tau_dyn.cpu(), tau_ref_cpu, rtol=1e-4, atol=1e-4)
 
+  @parameterized.named_parameters(
+      dict(testcase_name="int8_max", dtype=torch.int8, max_val=127),
+      dict(testcase_name="uint8_max", dtype=torch.uint8, max_val=255),
+  )
+  def test_bincount_bounded_narrow_max_value(
+      self, dtype: torch.dtype, max_val: int
+  ) -> None:
+    self._run_bounded_dynamism_test(
+        torch.bincount,
+        lambda x: dynamism.mark_dynamic(x, 0, 2, 8),
+        torch.tensor([0, max_val, 1], dtype=dtype),
+    )
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="input_bounded_weights_static",
+          input_bound=8,
+          weights_bound=None,
+      ),
+      dict(
+          testcase_name="input_static_weights_bounded",
+          input_bound=None,
+          weights_bound=8,
+      ),
+      dict(
+          testcase_name="different_bounds",
+          input_bound=8,
+          weights_bound=6,
+      ),
+  )
+  def test_bincount_bounded_weights_mismatched_bounds(
+      self, input_bound: int | None, weights_bound: int | None
+  ) -> None:
+    def mark_dynamic(x: torch.Tensor, weights: torch.Tensor) -> None:
+      if input_bound is not None:
+        dynamism.mark_dynamic(x, 0, 2, input_bound)
+      if weights_bound is not None:
+        dynamism.mark_dynamic(weights, 0, 2, weights_bound)
+
+    self._run_bounded_dynamism_test(
+        torch.bincount,
+        mark_dynamic,
+        torch.tensor([0, 2, 1, 2], dtype=torch.int64),
+        torch.tensor([0.5, 1.5, 2.0, 0.25], dtype=torch.float32),
+    )
+
 
 if __name__ == "__main__":
   absltest.main()

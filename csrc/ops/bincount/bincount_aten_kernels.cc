@@ -19,6 +19,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <utility>
 
@@ -69,42 +70,52 @@ absl::StatusOr<mlir::MlirOp> BuildBinCount(
   auto& ctx = builder.getContext();
 
   const mlir::RankedTensorType input_type = GetTensorTypeOrDie(input);
-  auto input_shape = input_type.getShape();
-  ABSL_CHECK_EQ(input_shape.size(), 1)  // CRASH_OK=checked in AtenBinCount
-      << "unexpected dimension of input tensor: " << ToString(input_shape);
-  int64_t num_inputs = input_shape[0];
+  ABSL_CHECK_EQ(input_type.getRank(), 1)  // CRASH_OK=checked in AtenBinCount
+      << "Expected rank-1 input tensor, got " << input_type.getRank()
+      << ". This is a TorchTPU bug.";
 
-  mlir::Type input_dtype = input_type.getElementType();
+  // Promote narrow integer inputs so clamping to num_of_bins - 1 cannot
+  // overflow and XLA DynamicPadder's MaxValue sentinel for out-of-bounds
+  // scatter indices stays >= num_of_bins.
+  const unsigned input_bit_width =
+      input_type.getElementType().getIntOrFloatBitWidth();
+  const bool needs_i64 = num_of_bins > std::numeric_limits<int32_t>::max();
+  if (input_bit_width < 32 || (input_bit_width == 32 && needs_i64)) {
+    input = mlir::stablehlo::ConvertElementType(
+        input, needs_i64 ? mlir::ElementType::I64 : mlir::ElementType::I32);
+  }
 
   // We first clamp the input in [0, num_of_bins - 1].
   auto min = MakeConstantLike(input, 0);
   auto max = MakeConstantLike(input, num_of_bins - 1);
-  auto clamped_inputs = mlir::stablehlo::Clamp(min, input, max);
+  mlir::MlirOp clamped_inputs = ClampLike(min, input, max);
 
-  // Then we use the clamped input as indices for scattering an summable value
+  // Then we use the clamped input as indices for scattering a summable value
   // (1 or weights[i], if weights is defined) to an initially 0 output tensor.
+  const mlir::Type output_element_type =
+      mlir::getElementType(ctx, computation_dtype);
   Dimensions output_dims = {num_of_bins};
-  auto empty_output = MakeConstant(builder, 0, computation_dtype, output_dims);
-  auto scatter_indices = mlir::stablehlo::BroadcastInDim(
-      mlir::RankedTensorType::get({num_inputs, 1}, input_dtype), clamped_inputs,
-      {0});
+  mlir::MlirOp empty_output =
+      MakeConstant(builder, 0, output_element_type, output_dims);
   mlir::MlirOp scatter_update =
       weights ? mlir::stablehlo::ConvertElementType(*weights, computation_dtype)
-              : MakeConstantLike(input, 1, computation_dtype);
+              : MakeConstantLike(clamped_inputs, 1, computation_dtype);
+  if (weights) {
+    clamped_inputs = ClampToTargetBounds(clamped_inputs, scatter_update);
+    scatter_update = ClampToTargetBounds(scatter_update, clamped_inputs);
+  }
+  // Scatter indices can be 1D when index_vector_dim = 1.
+  mlir::MlirOp scatter_indices = clamped_inputs;
 
   // Create a region builder callback for the scatter operation below.
-  auto block_type =
-      input_type.clone({}, mlir::getElementType(ctx, computation_dtype));
-  auto scatter_builder = [block_type](mlir::RegionBuilder& builder) {
-    auto arg0 = mlir::Argument(builder, block_type);
-    auto arg1 = mlir::Argument(builder, block_type);
-    mlir::MlirOp result = mlir::stablehlo::Add(arg0, arg1);
-    mlir::stablehlo::Return(builder, {result});
+  auto scatter_builder = [output_element_type](mlir::RegionBuilder& builder) {
+    mlir::stablehlo::buildReduceBody<mlir::stablehlo::AddOp>(
+        output_element_type, builder.getRegion(), builder.getOpBuilder());
   };
 
   auto scatter_dimension_numbers =
       mlir::stablehlo::ScatterDimensionNumbersAttr::get(
-          &builder.getContext(),
+          &ctx,
           /*updateWindowDims=*/{},
           /*inserted_window_dims=*/{0},
           /*input_batching_dims=*/{},
@@ -115,7 +126,7 @@ absl::StatusOr<mlir::MlirOp> BuildBinCount(
   return mlir::stablehlo::Scatter(empty_output, scatter_indices, scatter_update,
                                   scatter_builder,
                                   scatter_dimension_numbers)[0];
-};
+}
 
 }  // namespace
 
