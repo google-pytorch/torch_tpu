@@ -128,19 +128,40 @@ torch_tpu_cc_test(
         ":process_group_tpu",
         ":types",
         "//csrc/common:error_utils",
+        "//csrc/common:macro_utils",
         "//csrc/common:oss_test_main",
+        "//csrc/common:status_test_utils",
         "//csrc/pjrt:pjrt_state",
         "//shims/torch",
+        "//shims/torch:aten_headers",
         "//shims/torch:torch_headers",
         "//shims/torch/c10/util:base_headers",
         "@com_google_absl//absl/base:core_headers",
         "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_matchers",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/strings:str_format",
         "@com_google_absl//absl/synchronization",
         "@com_google_absl//absl/time",
         "@xla//xla/pjrt:pjrt_client",
+    ],
+)
+
+torch_tpu_cc_test(
+    name = "process_group_tpu_tpu_test",
+    srcs = ["process_group_tpu_tpu_test.cc"],
+    exec_properties = {
+        "cpp_link.mem": "16g",
+    },
+    tags = ["requires-tpu-v5lite"],
+    deps = [
+        ":process_group_tpu",
+        "//csrc/common:oss_test_main",
+        "//csrc/pjrt:pjrt_state",
+        "//shims/torch",
+        "//shims/torch:torch_headers",
+        "//shims/torch/c10/util:base_headers",
     ],
 )
 
