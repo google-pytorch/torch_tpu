@@ -22,9 +22,13 @@
 #include <vector>
 
 #include "absl/log/absl_check.h"
+#include "absl/synchronization/notification.h"
 #include "c10/util/Exception.h"
+#include "csrc/common/thread_pool.h"
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
+#include "xla/debug_options_flags.h"
+#include "xla/xla.pb.h"
 
 namespace torch_tpu {
 namespace {
@@ -177,6 +181,9 @@ void CheckRankIsExpandedOnFirstRead(ReadFirst read_first) {
   const char* const libtpu_init_args = std::getenv(kLibtpuInitArgsEnvVar);
   ABSL_CHECK_NE(libtpu_init_args, nullptr);
   ABSL_CHECK_EQ(std::string(libtpu_init_args), "some_args_1234");
+  const xla::DebugOptions debug_opts = xla::GetDebugOptionsFromFlags();
+  ABSL_CHECK_EQ(debug_opts.xla_disable_hlo_passes_size(), 1);
+  ABSL_CHECK_EQ(debug_opts.xla_disable_hlo_passes(0), "some_pass_1234");
 }
 
 // The rank is expanded and memoized at most once per process, and other tests
@@ -212,6 +219,111 @@ TEST(EnvVarsDeathTest, EnsureRankIsExpandedInEnvVarsExpandsRank) {
   EXPECT_EXIT(
       {
         CheckRankIsExpandedOnFirstRead([] { EnsureRankIsExpandedInEnvVars(); });
+        std::exit(0);
+      },
+      testing::ExitedWithCode(0), "");
+}
+
+TEST(EnvVarsDeathTest, EnsureRankIsExpandedResetsAfterDevicelessXlaFlagsInit) {
+  GTEST_FLAG_SET(death_test_style, "threadsafe");
+  EXPECT_EXIT(
+      {
+        SafeSetEnv<kXlaFlagsEnvVar>(
+            "--xla_disable_hlo_passes=some_pass_${RANK}");
+        SafeSetEnv<kRankEnvVar>("1234");
+        // Simulate deviceless compilation triggering XLA's one-time flags parse
+        // before `${RANK}` was expanded.
+        RunWithSanitizedDevicelessXlaFlags(
+            [] { static_cast<void>(xla::GetDebugOptionsFromFlags()); });
+
+        EnsureRankIsExpandedInEnvVars();
+
+        const xla::DebugOptions debug_opts = xla::GetDebugOptionsFromFlags();
+        ABSL_CHECK_EQ(debug_opts.xla_disable_hlo_passes_size(), 1);
+        ABSL_CHECK_EQ(debug_opts.xla_disable_hlo_passes(0), "some_pass_1234");
+        std::exit(0);
+      },
+      testing::ExitedWithCode(0), "");
+}
+
+TEST(EnvVarsTest, StripRankPlaceholderTokensPreservesOtherFlags) {
+  EXPECT_EQ(StripRankPlaceholderTokens(
+                "--xla_dump_to=/tmp/aot_${RANK} --xla_disable_hlo_passes=foo"),
+            "--xla_disable_hlo_passes=foo");
+  EXPECT_EQ(StripRankPlaceholderTokens(
+                "--xla_dump_to /tmp/aot_${RANK} --xla_disable_hlo_passes=foo"),
+            "--xla_disable_hlo_passes=foo");
+  EXPECT_EQ(StripRankPlaceholderTokens("--xla_dump_to=/tmp/aot_${RANK}"), "");
+  EXPECT_EQ(StripRankPlaceholderTokens("--xla_disable_hlo_passes=foo"),
+            "--xla_disable_hlo_passes=foo");
+  EXPECT_EQ(StripRankPlaceholderTokens("--xla_dump_to=\"/tmp/my dir_${RANK}\" "
+                                       "--xla_disable_hlo_passes=foo"),
+            "--xla_disable_hlo_passes=foo");
+  EXPECT_EQ(StripRankPlaceholderTokens("--xla_dump_to=\"/tmp/${RANK} dir\" "
+                                       "--xla_disable_hlo_passes=foo"),
+            "--xla_disable_hlo_passes=foo");
+  EXPECT_EQ(StripRankPlaceholderTokens("--xla_dump_to '/tmp/my dir_${RANK}' "
+                                       "--xla_disable_hlo_passes=\"foo bar\""),
+            "--xla_disable_hlo_passes=\"foo bar\"");
+  EXPECT_EQ(StripRankPlaceholderTokens(
+                "--xla_dump_to=\"/tmp/a \\\"${RANK}\\\" dir\" "
+                "--xla_disable_hlo_passes=\"keep \\\"it\\\"\""),
+            "--xla_disable_hlo_passes=\"keep \\\"it\\\"\"");
+}
+
+TEST(EnvVarsDeathTest,
+     RunWithSanitizedDevicelessXlaFlagsSynchronizesWithRankExpansion) {
+  GTEST_FLAG_SET(death_test_style, "threadsafe");
+  EXPECT_EXIT(
+      {
+        SafeSetEnv<kXlaFlagsEnvVar>(
+            "--xla_dump_to=/tmp/aot_${RANK} --xla_disable_hlo_passes=foo");
+        SafeSetEnv<kRankEnvVar>("7");
+
+        absl::Notification inside_deviceless;
+        absl::Notification allow_finish;
+        absl::Notification expand_done;
+        {
+          ThreadPool pool("env_vars", /*num_threads=*/2);
+          pool.Schedule([&] {
+            RunWithSanitizedDevicelessXlaFlags([&] {
+              // Re-entrant unmemoized reads and nested sanitization must not
+              // self-deadlock while XLA_FLAGS is temporarily sanitized.
+              const std::optional<std::string> inner_flags =
+                  ReadXlaFlagsWithoutMemoizing();
+              ABSL_CHECK(inner_flags.has_value());
+              ABSL_CHECK_EQ(*inner_flags, "--xla_disable_hlo_passes=foo");
+              RunWithSanitizedDevicelessXlaFlags([&] {
+                ABSL_CHECK_EQ(ReadXlaFlagsWithoutMemoizing().value_or(""),
+                              "--xla_disable_hlo_passes=foo");
+              });
+              static_cast<void>(xla::GetDebugOptionsFromFlags());
+              inside_deviceless.Notify();
+              allow_finish.WaitForNotification();
+            });
+          });
+
+          inside_deviceless.WaitForNotification();
+          pool.Schedule([&] {
+            const std::optional<std::string>& expanded =
+                ExpandAndGetXlaFlagsEnvVarOnce();
+            ABSL_CHECK(expanded.has_value());
+            ABSL_CHECK_EQ(*expanded,
+                          "--xla_dump_to=/tmp/aot_7 "
+                          "--xla_disable_hlo_passes=foo");
+            expand_done.Notify();
+          });
+          // Verify an external reader still blocks cleanly until
+          // RunWithSanitizedDevicelessXlaFlags() finishes and restores.
+          ABSL_CHECK(!expand_done.HasBeenNotified());
+          allow_finish.Notify();
+          expand_done.WaitForNotification();
+        }
+
+        const xla::DebugOptions debug_opts = xla::GetDebugOptionsFromFlags();
+        ABSL_CHECK_EQ(debug_opts.xla_dump_to(), "/tmp/aot_7");
+        ABSL_CHECK_EQ(debug_opts.xla_disable_hlo_passes_size(), 1);
+        ABSL_CHECK_EQ(debug_opts.xla_disable_hlo_passes(0), "foo");
         std::exit(0);
       },
       testing::ExitedWithCode(0), "");
