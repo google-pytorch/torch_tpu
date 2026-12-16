@@ -362,6 +362,32 @@ class ProfilerApiTest(seed_test_utils.RepeatableTest):
     )
     self.assertEqual(res, ('OK', 1), f'Unexpected worker result:\n{res}')
 
+  def test_tpu_profiler_config_session_id(self):
+    config = TpuProfilerConfig(session_id='diagon_run_01')
+    self.assertIn('session_id:"diagon_run_01"', _custom_profiler_config(config))
+
+  def test_tpu_profiler_config_defaults_worker_rank_from_distributed(self):
+    with (
+        mock.patch.object(
+            torch.distributed, 'is_available', autospec=True, return_value=True
+        ),
+        mock.patch.object(
+            torch.distributed,
+            'is_initialized',
+            autospec=True,
+            return_value=True,
+        ),
+        mock.patch.object(
+            torch.distributed, 'get_rank', autospec=True, return_value=3
+        ),
+    ):
+      config = TpuProfilerConfig(session_id='sess_dist')
+      self.assertIn('worker_rank:"3"', _custom_profiler_config(config))
+
+      # Explicit worker_rank takes precedence over torch.distributed rank.
+      explicit = TpuProfilerConfig(session_id='sess_dist', worker_rank='custom')
+      self.assertIn('worker_rank:"custom"', _custom_profiler_config(explicit))
+
 
 if __name__ == '__main__':
   multiprocessing.handle_test_main(absltest.main)
