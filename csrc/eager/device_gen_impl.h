@@ -88,7 +88,9 @@ class DeviceGeneratorState : public c10::intrusive_ptr_target {
 
   c10::intrusive_ptr<DeviceGeneratorState> clone() const;
 
-  at::Tensor DeviceStateTensor() const { return device_state_tensor_; }
+  [[nodiscard]] at::Tensor DeviceStateTensor() const {
+    return device_state_tensor_;
+  }
 
   // Returns the seed in the device state tensor.
   [[nodiscard]] uint64_t seed() const { return seed_; }
@@ -143,7 +145,9 @@ class ExportModeDeviceGeneratorState : public c10::intrusive_ptr_target {
                                        : device_state_tensor_);
   }
 
-  at::Tensor DeviceStateTensor() const { return device_state_tensor_; }
+  [[nodiscard]] at::Tensor DeviceStateTensor() const {
+    return device_state_tensor_;
+  }
   absl::Status SetDeviceStateTensor(at::Tensor t) {
     device_state_tensor_ = std::move(t);
     return absl::OkStatus();
@@ -171,11 +175,13 @@ class DeviceGeneratorImplBase : public c10::GeneratorImpl {
 
   // Advances the underlying RNG state tensor by the specified number of random
   // bits consumed by a kernel execution.
-  absl::Status AdvanceDeviceStateTensor(int64_t num_elements,
-                                        int64_t bit_width);
+  virtual absl::Status AdvanceDeviceStateTensor(int64_t num_elements,
+                                                int64_t bit_width);
 
-  // Returns the active TPU RNG state tensor {seed, offset}.
-  virtual at::Tensor DeviceStateTensor() const = 0;
+  // Returns the active TPU RNG state tensor {seed, offset}. During eager graph
+  // capture, eager generators may return a deferred tensor shifted by any
+  // uncommitted captured step offsets without mutating persistent state.
+  [[nodiscard]] virtual at::Tensor DeviceStateTensor() const = 0;
 
   // Returns true if this generator is an export-mode generator used during
   // graph tracing.
@@ -232,6 +238,8 @@ class EagerModeDeviceGeneratorImpl : public DeviceGeneratorImplBase {
                                c10::intrusive_ptr<DeviceGeneratorState> state);
 
   [[nodiscard]] at::Tensor DeviceStateTensor() const override;
+  absl::Status AdvanceDeviceStateTensor(int64_t num_elements,
+                                        int64_t bit_width) override;
 
   // Implement eager RNG read accessors.
   [[nodiscard]] uint64_t get_offset() const override;
@@ -394,6 +402,14 @@ absl::Status SetManualSeed(uint64_t seed, c10::DeviceIndex idx = -1);
 // This initializes the TPU. If that fails, seeding is skipped with a warning;
 // the initialization error is raised when the TPU is used.
 absl::Status SetManualSeedAll(uint64_t seed);
+
+// Emits the final RNG state tensor advancement on the current capture stream
+// for all generators whose offsets were accumulated during `capture_id`.
+absl::Status FinalizeActiveGraphCaptureGenerators(uint64_t capture_id);
+
+// Drops any accumulated RNG state offsets for `capture_id` without modifying
+// generator state tensors.
+void DiscardActiveGraphCaptureGenerators(uint64_t capture_id);
 
 }  // namespace torch_tpu
 
