@@ -29,14 +29,16 @@
 #   - 'format' : Used locally by developers. Automatically applies buildifier fixes
 #                and formatting in-place without failing.
 
-set -e
+set -euo pipefail
 
 # Pin specific release version of buildifier for reproducible CI behavior
 BUILDIFIER_VERSION="8.5.1"
 
 # Fall back to origin/main if BASE_SHA isn't passed by CI.
 BASE_SHA="${BASE_SHA:-origin/main}"
-MODE="${1}"
+# Default to empty so an omitted mode reaches the usage help message
+# instead of aborting with an "unbound variable" error.
+MODE="${1:-}"
 
 # Ensure buildifier binary is available or install/download dynamically
 if ! command -v buildifier &> /dev/null; then
@@ -70,7 +72,13 @@ BUILDIFIER_PATTERNS=(
 
 GREP_PATTERN='(BUILD|BUILD\.bazel|\.bzl|\.star)$'
 
-BAZEL_FILES=$(git diff --name-only --diff-filter=ACMRT "$BASE_SHA" -- "${BUILDIFIER_PATTERNS[@]}" 2>/dev/null | grep -E "$GREP_PATTERN" || true)
+if ! git rev-parse --verify "${BASE_SHA}^{commit}" >/dev/null 2>&1; then
+    echo "ERROR: Base commit '${BASE_SHA}' could not be resolved. Set BASE_SHA=<ref> (e.g. BASE_SHA=upstream/main) or fetch the base branch." >&2
+    exit 2
+fi
+
+DIFF_FILES=$(git diff --name-only --diff-filter=ACMRT "$BASE_SHA" -- "${BUILDIFIER_PATTERNS[@]}")
+BAZEL_FILES=$(grep -E "$GREP_PATTERN" <<< "$DIFF_FILES" || [ $? -eq 1 ])
 
 run_non_autofixable_lint() {
   (
