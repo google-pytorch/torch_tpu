@@ -49,6 +49,7 @@ torch_tpu_cc_library(
         ":allgather",
         ":allreduce",
         ":alltoall",
+        ":broadcast",
         ":reduce_scatter",
         ":types",
         ":utils",
@@ -64,6 +65,7 @@ torch_tpu_cc_library(
         "//csrc/common:fingerprint_utils",
         "//csrc/common:fixed_size_span",
         "//csrc/common:flags",
+        "//csrc/common:layout_utils",
         "//csrc/common:macro_utils",
         "//csrc/common:shape",
         "//csrc/common:to_string",
@@ -82,6 +84,7 @@ torch_tpu_cc_library(
         "//csrc/ops:op_builder_utils",
         "//csrc/ops:op_names",
         "//csrc/ops/macros:kernel",
+        "//csrc/ops/stride:stride_helper",
         "//csrc/pjrt:pjrt_state",
         "//shims/torch",
         "//shims/torch:aten_headers",
@@ -241,6 +244,27 @@ torch_tpu_cc_library(
         "//shims/torch:torch_headers",
         "@com_google_absl//absl/log:absl_check",
         "@com_google_absl//absl/log:absl_log",
+        "@com_google_absl//absl/status:statusor",
+        "@llvm-project//mlir:IR",
+        "@llvm-project//mlir:Support",
+        "@stablehlo//stablehlo/integrations/cpp/builder:mlir_builder",
+        "@stablehlo//stablehlo/integrations/cpp/builder:stablehlo_builder",
+    ],
+)
+
+torch_tpu_cc_library(
+    name = "broadcast",
+    srcs = [
+        "broadcast.cc",
+    ],
+    hdrs = [
+        "broadcast.h",
+    ],
+    deps = [
+        ":allgather",
+        ":types",
+        "//csrc/common:error_utils",
+        "//csrc/ops:op_builder_utils",
         "@com_google_absl//absl/status:statusor",
         "@llvm-project//mlir:IR",
         "@llvm-project//mlir:Support",

@@ -418,6 +418,11 @@ def load() -> None:
   global _LOADED
   if _LOADED:
     return
+
+  from torch_tpu._internal.distributed import collective_ops  # pylint: disable=g-import-not-at-top
+
+  collective_ops.install_p2p_export_shim()
+
   if hardware.get_tpu_device_count():
     _init_device("tpu")  # INIT_DEVICE_OK=root usage
     _LOADED = True

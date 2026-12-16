@@ -92,11 +92,13 @@
 #include "csrc/common/error_utils.h"
 #include "csrc/common/fingerprint_utils.h"
 #include "csrc/common/fixed_size_span.h"
+#include "csrc/common/layout_utils.h"
 #include "csrc/common/to_string.h"
 #include "csrc/common/utils.h"
 #include "csrc/distributed/allgather.h"
 #include "csrc/distributed/allreduce.h"
 #include "csrc/distributed/alltoall.h"
+#include "csrc/distributed/broadcast.h"
 #include "csrc/distributed/reduce_scatter.h"
 #include "csrc/distributed/types.h"
 #include "csrc/distributed/utils.h"
@@ -113,6 +115,7 @@
 #include "csrc/ops/macros/kernel.h"
 #include "csrc/ops/op_builder_utils.h"
 #include "csrc/ops/op_names.h"
+#include "csrc/ops/stride/stride_helper.h"
 #include "csrc/pjrt/pjrt_state.h"
 #include "stablehlo/integrations/cpp/builder/AttrTypeBuilderUtil.h"
 #include "stablehlo/integrations/cpp/builder/MlirBuilder.h"
@@ -170,6 +173,17 @@ bool AwaitFutureWithTimeout(const xla::Future<void>& future,
   }
   auto done = std::make_shared<absl::Notification>();
   future.OnReady([done](const absl::Status&) { done->Notify(); });
+  return done->WaitForNotificationWithTimeout(absl::FromChrono(timeout));
+}
+
+bool AwaitFutureWithTimeout(c10::ivalue::Future& future,
+                            std::chrono::milliseconds timeout) {
+  if (future.completed()) {
+    return true;
+  }
+  auto done = std::make_shared<absl::Notification>();
+  future.addCallback(
+      [done](c10::ivalue::Future& /*future*/) { done->Notify(); });
   return done->WaitForNotificationWithTimeout(absl::FromChrono(timeout));
 }
 
@@ -360,6 +374,12 @@ class TpuWork : public c10d::Work {
     if (!issuing_stream_.has_value()) {
       if (has_external_future_ && IsGraphCaptureActive()) {
         TT_THROW_IF_ERROR(InvalidateGraphCaptureOnMaterialize());
+      }
+      if (has_external_future_ && timeout > kNoTimeout) {
+        TT_CHECK_THROW(AwaitFutureWithTimeout(*results_future_, timeout),
+                       error::kDeadlineExceeded)
+            << "timed out waiting for p2p operation after " << timeout.count()
+            << " ms";
       }
       results_future_->waitAndThrow();
       return true;
@@ -2403,54 +2423,84 @@ c10::intrusive_ptr<c10d::Work> ProcessGroupTpu::allreduce(
 
 c10::intrusive_ptr<c10d::Work> ProcessGroupTpu::broadcast(
     std::vector<at::Tensor>& tensors, const c10d::BroadcastOptions& opts) {
-  TT_KERNEL(OpName::kDistributedBroadcast, _,
-            (tensors, IgnoreInCacheKey(opts, "Doesn't affect SHLO")), {
-              auto src_rank = opts.rootRank;
-              auto src_dev_id = member_device_ids_[src_rank];
-              auto cur_dev_id = addressable_device_id_;
+  TT_KERNEL(
+      OpName::kDistributedBroadcast, param_keys,
+      (tensors, IgnoreInCacheKey(opts, "Only rootRank affects SHLO")), {
+        // NOTE: NCCL implementation does the same check. Gloo implementation
+        // does something different. In either case, the python-side of the API
+        // doesn't actually directly expose multi-tensor variant.
+        TT_CHECK_THROW(tensors.size() == 1, error::kInvalidArgument)
+            << "expected a single tensor, got " << tensors.size();
+        TT_CHECK_THROW(opts.rootRank >= 0 && opts.rootRank < getSize(),
+                       error::kInvalidArgument)
+            << "expected root rank in [0, " << getSize() << "), got "
+            << opts.rootRank;
+        at::Tensor& tensor = tensors[0];
 
-              // NOTE: NCCL implementation does the same check. Gloo
-              // implementation does something different. In either case, the
-              // python-side of the API doesn't actually directly expose
-              // multi-tensor variant. Revisit this later.
-              TT_CHECK_THROW(tensors.size() == 1, error::kInvalidArgument)
-                  << "expected a single tensor, got " << tensors.size();
-              auto& tensor = tensors[0];
+        // Use the SPMD-symmetric `all_gather + slice` lowering only when every
+        // rank must emit identical StableHLO (`@spmd_safe` regions). Keep the
+        // O(1)-memory `zeros + allreduce(SUM)` lowering for live eager and
+        // non-`@spmd_safe` `torch.compile` workloads (e.g., DDP/FSDP large
+        // parameter broadcasts) so live broadcasts do not allocate
+        // O(group_size) HBM per chip.
+        const bool use_spmd_symmetric = IsSpmdSafe();
+        if (use_spmd_symmetric) {
+          TT_SET_SUBGROUPS_FINGERPRINT(param_keys);
+          TT_THROW_IF_ERROR(param_keys.SetParam(
+              "root_rank", static_cast<int64_t>(opts.rootRank)));
+          ABSL_VLOG(1) << OpDebugString("broadcast") << "DeviceBufferRef: "
+                       << DeviceBufferRefDebugString(tensor);
+          auto op_builder = [root_rank = static_cast<int64_t>(opts.rootRank),
+                             subgroups = replica_groups_](mlir::MlirOp input) {
+            return BuildDistributedBroadcastShlo(input, root_rank, subgroups);
+          };
+          TT_ASSIGN_OR_THROW(TpuLayout tpu_layout, ResolveTpuLayout(tensor));
+          TT_ASSIGN_OR_THROW(
+              DeviceBufferRef result_buffer,
+              DispatchOp<1>(std::move(op_builder), tensor,
+                            {.out_dtype = tpu_layout.element_type,
+                             .out_dims = std::move(tpu_layout.sizes),
+                             .op_param_cache_keys = std::move(param_keys),
+                             .split_mode = GetCollectiveSplitMode(),
+                             .device_assignment = device_assignment()}));
+          TT_THROW_IF_ERROR(
+              AssignBufferToAtTensor(std::move(result_buffer), tensor));
+          if (opts.asyncOp) {
+            return MakeCollectiveWork(tensors, getRank(),
+                                      c10d::OpType::BROADCAST);
+          }
+          return nullptr;
+        }
 
-              if (src_dev_id != cur_dev_id) {
-                // NOTE: At the pybind layer (distributed/c10d/init.cpp), torch
-                // effectively holds on to the TensorImpl of the original
-                // input/output. See
-                // https://github.com/pytorch/pytorch/issues/159686 for details.
-                // This is why we need to copy_ here, and cannot simply
-                // re-assign.
-                tensor.copy_(at::zeros(tensor.sizes(), tensor.options()));
-              } else {
-                // Rank 0 (root rank): We must push the exact same sequence of
-                // operations to the dispatcher to keep the thread-local
-                // `detect_repeated_ops` heuristic synchronized across all
-                // ranks. We execute the same ops on a discarded dummy tensor so
-                // we don't corrupt the actual broadcast data.
-                auto dummy = at::empty(tensor.sizes(), tensor.options());
-                dummy.copy_(at::zeros(tensor.sizes(), tensor.options()));
-              }
-              ABSL_VLOG(1) << OpDebugString("broadcast") << "DeviceBufferRef: "
-                           << DeviceBufferRefDebugString(tensor);
+        const int64_t src_dev_id = member_device_ids_[opts.rootRank];
+        const int64_t cur_dev_id = addressable_device_id_;
+        if (src_dev_id != cur_dev_id) {
+          // NOTE: At the pybind layer (distributed/c10d/init.cpp), torch
+          // effectively holds on to the TensorImpl of the original
+          // input/output. See
+          // https://github.com/pytorch/pytorch/issues/159686 for details.
+          // This is why we need to copy_ here, and cannot simply re-assign.
+          tensor.copy_(at::zeros(tensor.sizes(), tensor.options()));
+        } else {
+          // Root rank: push the exact same sequence of operations to the
+          // dispatcher to keep the thread-local `detect_repeated_ops` heuristic
+          // synchronized across all ranks without corrupting broadcast data.
+          auto dummy = at::empty(tensor.sizes(), tensor.options());
+          dummy.copy_(at::zeros(tensor.sizes(), tensor.options()));
+        }
+        ABSL_VLOG(1) << OpDebugString("broadcast") << "DeviceBufferRef: "
+                     << DeviceBufferRefDebugString(tensor);
 
-              // In the short-term, we implement broadcast in terms of
-              // all-reduce, which is suboptimal. This is because
-              // stablehlo.collective_broadcast is not implemented for TPUs. We
-              // can re-visit this later and implement a more efficient version.
-              c10d::AllreduceOptions allreduce_opts{c10d::ReduceOp::SUM,
-                                                    opts.timeout, opts.asyncOp};
-              auto work_ptr = allreduce(tensors, allreduce_opts);
+        c10d::AllreduceOptions allreduce_opts{c10d::ReduceOp::SUM, opts.timeout,
+                                              opts.asyncOp};
+        auto work_ptr = allreduce(tensors, allreduce_opts);
 
-              if (work_ptr != nullptr) {
-                dynamic_cast<TpuWork* absl_nonnull>(work_ptr.get())->opType_ =
-                    c10d::OpType::BROADCAST;
-              }
-              return work_ptr;
-            });
+        if (work_ptr != nullptr) {
+          dynamic_cast<TpuWork* absl_nonnull>(work_ptr.get())->opType_ =
+              c10d::OpType::BROADCAST;
+        }
+        return work_ptr;
+      });
 }
 
 c10::intrusive_ptr<c10d::Work> ProcessGroupTpu::send(
@@ -2474,6 +2524,8 @@ c10::intrusive_ptr<c10d::Work> ProcessGroupTpu::experimental_send(
 
 c10::intrusive_ptr<c10d::Work> ProcessGroupTpu::ExperimentalSendImpl(
     std::vector<at::Tensor>& tensors, int dst_rank, int tag) {
+  TT_CHECK_THROW(dst_rank >= 0 && dst_rank < size_, error::kInvalidArgument)
+      << "expected dst rank in [0, " << size_ << "), got " << dst_rank;
   auto held_buffers = std::make_shared<std::vector<DeviceBufferRef>>();
   held_buffers->reserve(tensors.size());
   std::vector<xla::PjRtBuffer*> pjrt_buffers;
@@ -2522,29 +2574,47 @@ c10::intrusive_ptr<c10d::Work> ProcessGroupTpu::experimental_recv(
 
 c10::intrusive_ptr<c10d::Work> ProcessGroupTpu::ExperimentalRecvImpl(
     std::vector<at::Tensor>& tensors, int src_rank, int tag) {
+  TT_CHECK_THROW(src_rank >= 0 && src_rank < size_, error::kInvalidArgument)
+      << "expected src rank in [0, " << size_ << "), got " << src_rank;
   if (tensors.empty()) {
     return c10::make_intrusive<TpuWork>(tensors, getRank(), c10d::OpType::RECV);
   }
 
   std::vector<xla::Shape> recv_shapes;
   std::vector<xla::CrossHostTransferKey> transfer_keys;
-  transfer_keys.reserve(tensors.size());
   recv_shapes.reserve(tensors.size());
+  transfer_keys.reserve(tensors.size());
 
-  int64_t src_device_id = member_device_ids_[src_rank];
-  int64_t dst_device_id = addressable_device_id_;
+  // Validate all receive targets (storage/device, TPU layout, and
+  // non-overlapping view) before consuming `recv_seq_` entries so an invalid
+  // tensor cannot advance sequence numbers or allocate buffers for subsequent
+  // transfers.
   for (const auto& tensor : tensors) {
-    TT_ASSIGN_OR_THROW(auto xla_dtype,
-                       ConvertTo<xla::PrimitiveType>(tensor.scalar_type()));
-    xla::Shape xla_shape = xla::ShapeUtil::MakeShape(xla_dtype, tensor.sizes());
-    recv_shapes.push_back(std::move(xla_shape));
-    int64_t seq;
-    {
-      absl::MutexLock lock(p2p_seq_mu_);
-      seq = recv_seq_[{src_rank, tag}]++;
+    TT_THROW_IF_ERROR(PeekBaseBuffer(tensor).status());
+    TT_ASSIGN_OR_THROW(const TpuLayout tpu_layout, ResolveTpuLayout(tensor));
+    TT_CHECK_THROW(!IsOverlapping(tpu_layout.sizes, tpu_layout.strides),
+                   error::kFailedPrecondition)
+        << "inplace writes to overlapping views are undefined behavior and are "
+           "not supported";
+    xla::Shape recv_shape = xla::ShapeUtil::MakeShape(
+        ConvertTo<xla::PrimitiveType>(tpu_layout.element_type),
+        tpu_layout.sizes);
+    // Clear the default host layout so PJRT (including older libtpu plugins)
+    // populates the canonical device sub-byte E(4) layout instead of
+    // rejecting element_size_in_bits() == 0.
+    recv_shape.clear_layout();
+    recv_shapes.push_back(std::move(recv_shape));
+  }
+
+  const int64_t src_device_id = member_device_ids_[src_rank];
+  const int64_t dst_device_id = addressable_device_id_;
+  {
+    absl::MutexLock lock(p2p_seq_mu_);
+    int64_t& next_seq = recv_seq_[{src_rank, tag}];
+    for (size_t i = 0; i < tensors.size(); ++i) {
+      transfer_keys.push_back(GetCrossHostTransferKey(
+          src_device_id, dst_device_id, tag, next_seq++));
     }
-    transfer_keys.push_back(
-        GetCrossHostTransferKey(src_device_id, dst_device_id, tag, seq));
   }
 
   TT_ASSIGN_OR_THROW(auto recv_buffers,
