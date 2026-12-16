@@ -319,7 +319,7 @@ class GlobalCollectivesOrder {
 using CrossStreamDataDependency = xla::Future<void>;
 using WorkQueueItem =
     std::variant<EagerExecution, CompiledExecution, SnapshotRequest,
-                 CrossStreamWait, CrossStreamDataDependency>;
+                 CrossStreamWait, CrossStreamDataDependency, CapturedHostCopy>;
 
 class StreamState {
  public:
@@ -609,6 +609,12 @@ class StreamState {
         blocked_after = *data_dependency;
         break;
       }
+      if (std::holds_alternative<CapturedHostCopy>(work_queue_.front())) {
+        // Capture-only items should be drained by `DrainCapturedWork`; discard
+        // defensively if capture ended without draining.
+        work_queue_.pop_front();
+        continue;
+      }
       ready_work_items.push_back(
           ExtractReadyWorkItem(std::move(work_queue_.front())));
       work_queue_.pop_front();
@@ -797,6 +803,16 @@ class StreamState {
             .task = std::move(execution_task),
             .stream = {.device_index = device_index, .stream_id = stream_id},
         });
+  }
+
+  void RecordCapturedHostCopy(DeviceBufferRef placeholder)
+      ABSL_LOCKS_EXCLUDED(mu_) {
+    absl::MutexLock lock(mu_);
+    if (!is_capturing_graph_) {
+      return;
+    }
+    work_queue_.push_back(
+        CapturedHostCopy{.placeholder = std::move(placeholder)});
   }
 
   void WriteBackMaterializationFutures(
@@ -1251,6 +1267,9 @@ class StreamState {
     }
     if (auto* snapshot_request = std::get_if<SnapshotRequest>(&work_item)) {
       return std::move(*snapshot_request);
+    }
+    if (auto* captured_host_copy = std::get_if<CapturedHostCopy>(&work_item)) {
+      return std::move(*captured_host_copy);
     }
     auto* cross_stream_wait = std::get_if<CrossStreamWait>(&work_item);
     ABSL_CHECK(cross_stream_wait != nullptr)  // CRASH_OK=graph capture never
@@ -1814,6 +1833,20 @@ void ClearAllStreams() {
     ResetStreamIdCounters();
     GlobalCollectivesOrder::Get().Reset();
   });
+}
+
+void RecordCapturedHostCopy(const c10::DeviceIndex device_index,
+                            const c10::StreamId stream_id,
+                            DeviceBufferRef placeholder) {
+  ABSL_CHECK_NE(  // CRASH_OK=Must exit trace before capturing host copy
+      GetEagerMode(), EagerMode::kInternalCompileFxGraph)
+      << "Must exit FX trace mode before capturing a host copy. This is a "
+         "TorchTPU bug.";
+  if (StreamState* const stream_state =
+          FindStreamState(device_index, stream_id);
+      stream_state != nullptr) {
+    stream_state->RecordCapturedHostCopy(std::move(placeholder));
+  }
 }
 
 void SetCorePinningMode(c10::DeviceIndex device_index, c10::StreamId stream_id,
