@@ -25,6 +25,7 @@
 #include <vector>
 
 #include "absl/base/log_severity.h"
+#include "absl/cleanup/cleanup.h"
 #include "absl/container/inlined_vector.h"
 #include "absl/flags/declare.h"
 #include "absl/flags/flag.h"
@@ -32,10 +33,10 @@
 #include "absl/log/absl_log.h"
 #include "absl/log/scoped_mock_log.h"
 #include "absl/status/status.h"
+#include "absl/status/status_matchers.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
-#include "absl/synchronization/mutex.h"
 #include "absl/time/clock.h"
 #include "absl/time/time.h"
 #include "absl/types/span.h"
@@ -54,6 +55,7 @@
 #include "csrc/common/status_test_utils.h"
 #include "csrc/common/unbounded_dynamic_kernel_registry.h"
 #include "csrc/common/utils.h"
+#include "csrc/experimental/precompiled_kernels/kernel_utils.h"
 #include "csrc/ops/op_builder_utils.h"
 #include "csrc/ops/op_names.h"
 #include "csrc/pjrt/pjrt_state.h"
@@ -68,37 +70,10 @@
 #include "stablehlo/integrations/cpp/builder/AttrTypeBuilderUtil.h"
 #include "xla/pjrt/pjrt_client.h"
 #include "xla/pjrt/pjrt_executable.h"
-#include "xla/xla_data.pb.h"
 
 ABSL_DECLARE_FLAG(bool, torch_tpu_internal_enable_compilation_container);
 
 namespace torch_tpu {
-
-// Friend class for CompilationCache, to allow using private members.
-class CompilationCacheTestHelper {
- public:
-  static void RestartCompilationCache() { CompilationCache::Restart(); }
-
-  static std::optional<CacheEntryStats> GetUnboundedDynamicCacheEntryStats(
-      CompilationCache& cache, const CompilationCacheKey& key) {
-    absl::MutexLock lock(cache.cache_mutex_);
-    auto it = cache.unbounded_dynamic_cache_.find(key);
-    if (it == cache.unbounded_dynamic_cache_.end()) {
-      return std::nullopt;
-    }
-    return it->second.stats();
-  }
-
-  // Overrides the value read from
-  // TORCH_TPU_INTERNAL_USE_UNBOUNDED_DYNAMIC_KERNELS, which is memoized and
-  // thus cannot be toggled per test.
-  static void SetUnboundedDynamicKernelMode(
-      CompilationCache& cache, const UnboundedDynamicKernelMode mode) {
-    absl::MutexLock lock(cache.cache_mutex_);
-    cache.unbounded_dynamic_kernel_mode_ = mode;
-  }
-};
-
 namespace {
 
 using testing::MatchesRegex;
@@ -165,12 +140,19 @@ TEST(CacheEntryStatsPrinterTest, Works) {
 
 class CompilationCacheTest : public testing::Test {
  protected:
-  CompilationCacheTest() {
+  void SetUp() override {
     PjrtBackend::GetInstance().SetPjRtInitializationOptions(
         {.device_type = "tpu"});
     ABSL_CHECK_OK(PjrtBackend::GetInstance().EnsureInitialized());
-    CompilationCacheTestHelper::RestartCompilationCache();
+    CompilationCacheTestHelper::RestartWithRegistry(&registry_);
   }
+
+  void TearDown() override { CompilationCache::Restart(); }
+
+  // Declared before `registry_` so captured counter pointers outlive the
+  // registered lambdas.
+  int make_metadata_count_ = 0;
+  UnboundedDynamicKernelRegistry registry_;
 };
 
 TEST_F(CompilationCacheTest, DumpOnMissMode) {
@@ -467,36 +449,11 @@ TEST_F(CompilationCacheTest, DynamicCacheLayoutMismatch) {
   CompilationCache::ShutDown();
 }
 
-// A registered dummy kernel and a key that resolves to it through the registry
-// (same extentless key, concrete dimensions).
-struct DummyKernelKeys {
-  CompilationCacheKey kernel_key;
-  CompilationCacheKey lookup_key;
-};
-
-// Returns a key that resolves through the registry to the kernels found by
-// graphs with `extentless_key` (same extentless key, concrete dimensions).
-CompilationCacheKey LookupKey(const ExtentlessKey& extentless_key) {
-  return CompilationCacheKey(GraphKey(extentless_key, DimensionsKey({1, 2, 3})),
-                             CompileOptionsKey({}));
-}
-
-// Registers a dummy kernel built by `build` under a key derived from `name`,
-// found by graphs with that key's extentless key or `additional_search_keys`.
-// The registry is process-wide and append-only, so each test uses its own name.
-DummyKernelKeys RegisterDummyKernelFor(
-    std::string_view name,
-    LegacyUnboundedDynamicKernel::BuildFn build = CreateDummyExecutable,
-    const DummyKernelLoading loading = DummyKernelLoading::kEnabledByDefault,
-    const absl::Span<const ExtentlessKey> additional_search_keys = {}) {
-  CompilationCacheKey kernel_key(
-      GraphKey(ExtentlessKey(Fingerprint(name)), DimensionsKey({})),
-      CompileOptionsKey({}), /*id_key=*/0);
-  RegisterDummyKernel(kernel_key, build, loading, additional_search_keys);
-  CompilationCacheKey lookup_key =
-      LookupKey(kernel_key.graph_key().extentless_key());
-  return {.kernel_key = std::move(kernel_key),
-          .lookup_key = std::move(lookup_key)};
+// Returns a static lookup key derived from `name` (concrete dimensions).
+CompilationCacheKey LookupKey(std::string_view name) {
+  return CompilationCacheKey(
+      GraphKey(ExtentlessKey(Fingerprint(name)), DimensionsKey({1, 2, 3})),
+      CompileOptionsKey({}));
 }
 
 // Builder for the traced computation when the lookup is expected to be served
@@ -539,47 +496,56 @@ TEST_F(CompilationCacheTest, ReportsStaticCacheHit) {
 
 TEST_F(CompilationCacheTest, UnboundedDynamicCache) {
   CompilationCache& cache = CompilationCache::GetInstance();
-  const auto [key, test_key] = RegisterDummyKernelFor("dummykey");
+  const CompilationCacheKey storage_key = MakeUnboundedDynamicKernelCacheKey(
+      ExtentlessKey(FingerprintCat(OpName::kNonzero, 1)), /*id_key=*/1);
+  RegisterDummyKernel(
+      registry_, OpName::kNonzero, storage_key, CreateDummyExecutable,
+      DummyKernelLoading::kEnabledByDefault, &make_metadata_count_);
 
-  // The first compatible lookup misses tier-1, finds the kernel in the registry
-  // and builds it instead of the traced computation.
+  // The first compatible lookup misses tier-1, resolves the storage key,
+  // materializes metadata once, and compiles the kernel instead of the traced
+  // computation.
   TT_ASSERT_OK_AND_ASSIGN(
       CompiledKernel first,
       cache.GetOrCompile(
-          test_key, {Shape(Dimensions({128, 128}), mlir::ElementType::F32)},
+          LookupKey("first_shape"),
+          {Shape(Dimensions({128, 128}), mlir::ElementType::F32)},
           {Shape(Dimensions({128, 128}), mlir::ElementType::F32)},
           MustNotBeCalled, std::make_unique<xla::CompileOptions>(),
           UnboundedDynamicOpInfo{.op_name = OpName::kNonzero}));
   TT_ASSERT_OK_AND_ASSIGN(auto first_exec, first.fixed_shape_kernel.get());
   EXPECT_FALSE(first.cache_hit);
   EXPECT_TRUE(first.is_unbounded_dynamic);
+  EXPECT_EQ(make_metadata_count_, 1);
   EXPECT_EQ(cache.GetCacheHits(), 0);
   EXPECT_EQ(cache.GetCacheMisses(), 1);
   EXPECT_EQ(cache.GetCacheStats().num_compilations, 1);
   EXPECT_EQ(cache.GetCacheStats().num_unbounded_dynamic_hits, 1);
   EXPECT_TRUE(cache.IsExecutableReady(
-      key, CompilationCache::CacheEntryKind::kUnboundedDynamic));
+      storage_key, CompilationCache::CacheEntryKind::kUnboundedDynamic));
   EXPECT_TRUE(first_exec->unbounded_dynamic_execution_metadata().has_value());
 
   auto initial_stats =
-      CompilationCacheTestHelper::GetUnboundedDynamicCacheEntryStats(cache,
-                                                                     key);
+      CompilationCacheTestHelper::GetUnboundedDynamicCacheEntryStats(
+          cache, storage_key);
   ASSERT_TRUE(initial_stats.has_value());
   EXPECT_EQ(initial_stats->read_count, 1);
   const absl::Time before_hit = absl::Now();
 
   // A second compatible lookup with different shapes hits the entry created
-  // above.
+  // above without re-running `make_metadata` or recompiling the kernel.
   TT_ASSERT_OK_AND_ASSIGN(
       CompiledKernel second,
       cache.GetOrCompile(
-          test_key, {Shape(Dimensions({256, 256}), mlir::ElementType::F32)},
+          LookupKey("second_shape"),
+          {Shape(Dimensions({256, 256}), mlir::ElementType::F32)},
           {Shape(Dimensions({256, 256}), mlir::ElementType::F32)},
           MustNotBeCalled, std::make_unique<xla::CompileOptions>(),
           UnboundedDynamicOpInfo{.op_name = OpName::kNonzero}));
   TT_ASSERT_OK_AND_ASSIGN(auto second_exec, second.fixed_shape_kernel.get());
   EXPECT_TRUE(second.cache_hit);
   EXPECT_TRUE(second.is_unbounded_dynamic);
+  EXPECT_EQ(make_metadata_count_, 1);
   EXPECT_EQ(second_exec->GetLoadedExecutable(),
             first_exec->GetLoadedExecutable());
   EXPECT_EQ(cache.GetCacheHits(), 1);
@@ -588,8 +554,8 @@ TEST_F(CompilationCacheTest, UnboundedDynamicCache) {
   EXPECT_EQ(cache.GetCacheStats().num_unbounded_dynamic_hits, 2);
 
   auto updated_stats =
-      CompilationCacheTestHelper::GetUnboundedDynamicCacheEntryStats(cache,
-                                                                     key);
+      CompilationCacheTestHelper::GetUnboundedDynamicCacheEntryStats(
+          cache, storage_key);
   ASSERT_TRUE(updated_stats.has_value());
   EXPECT_EQ(updated_stats->read_count, 2);
   EXPECT_GE(updated_stats->last_read, before_hit);
@@ -597,38 +563,53 @@ TEST_F(CompilationCacheTest, UnboundedDynamicCache) {
   CompilationCache::ShutDown();
 }
 
-TEST_F(CompilationCacheTest, UnboundedDynamicKernelServesAllItsExtentlessKeys) {
+TEST_F(CompilationCacheTest,
+       UnboundedDynamicKernelSharesExecutableAcrossCanonicalizedParams) {
   CompilationCache& cache = CompilationCache::GetInstance();
-  // One kernel, found through two extentless keys.
-  const ExtentlessKey other_extentless_key(Fingerprint("otherextentlesskey"));
-  const auto [key, test_key] = RegisterDummyKernelFor(
-      "twoextentlesskeys", CreateDummyExecutable,
-      DummyKernelLoading::kEnabledByDefault, {other_extentless_key});
+  const CompilationCacheKey storage_key = MakeUnboundedDynamicKernelCacheKey(
+      ExtentlessKey(FingerprintCat(OpName::kSortValuesStable, 0)),
+      /*id_key=*/1);
+  RegisterDummyKernel(
+      registry_, OpName::kSortValuesStable, storage_key, CreateDummyExecutable,
+      DummyKernelLoading::kEnabledByDefault, &make_metadata_count_);
+
+  TT_ASSERT_OK_AND_ASSIGN(
+      OpParamCacheKeys params_a,
+      *OpParamCacheKeysBuilder().SetParam("stable_opt", true));
+  TT_ASSERT_OK_AND_ASSIGN(
+      OpParamCacheKeys params_b,
+      *OpParamCacheKeysBuilder().SetParam("stable_opt", false));
 
   // The first lookup builds the kernel's executable.
   TT_ASSERT_OK_AND_ASSIGN(
       CompiledKernel first,
       cache.GetOrCompile(
-          test_key, {Shape(Dimensions({128, 128}), mlir::ElementType::F32)},
+          LookupKey("sort_stable"),
+          {Shape(Dimensions({128, 128}), mlir::ElementType::F32)},
           {Shape(Dimensions({128, 128}), mlir::ElementType::F32)},
           MustNotBeCalled, std::make_unique<xla::CompileOptions>(),
-          UnboundedDynamicOpInfo{.op_name = OpName::kNonzero}));
+          UnboundedDynamicOpInfo{.op_name = OpName::kSortValuesStable,
+                                 .op_param_cache_keys = &params_a}));
   TT_ASSERT_OK_AND_ASSIGN(auto first_exec, first.fixed_shape_kernel.get());
+  EXPECT_EQ(make_metadata_count_, 1);
   EXPECT_TRUE(cache.IsExecutableReady(
-      key, CompilationCache::CacheEntryKind::kUnboundedDynamic));
+      storage_key, CompilationCache::CacheEntryKind::kUnboundedDynamic));
 
-  // A lookup through the other extentless key is served the same executable.
+  // A lookup with different op params that resolves to the same canonical
+  // storage key shares the executable without re-running `make_metadata`.
   TT_ASSERT_OK_AND_ASSIGN(
       CompiledKernel second,
       cache.GetOrCompile(
-          LookupKey(other_extentless_key),
+          LookupKey("sort_unstable"),
           {Shape(Dimensions({128, 128}), mlir::ElementType::F32)},
           {Shape(Dimensions({128, 128}), mlir::ElementType::F32)},
           MustNotBeCalled, std::make_unique<xla::CompileOptions>(),
-          UnboundedDynamicOpInfo{.op_name = OpName::kNonzero}));
+          UnboundedDynamicOpInfo{.op_name = OpName::kSortValuesStable,
+                                 .op_param_cache_keys = &params_b}));
   TT_ASSERT_OK_AND_ASSIGN(auto second_exec, second.fixed_shape_kernel.get());
   EXPECT_TRUE(second.cache_hit);
   EXPECT_TRUE(second.is_unbounded_dynamic);
+  EXPECT_EQ(make_metadata_count_, 1);
   EXPECT_EQ(second_exec->GetLoadedExecutable(),
             first_exec->GetLoadedExecutable());
   EXPECT_EQ(cache.GetCacheStats().num_compilations, 1);
@@ -638,9 +619,8 @@ TEST_F(CompilationCacheTest, UnboundedDynamicKernelServesAllItsExtentlessKeys) {
 
 struct UnboundedDynamicCacheMissTestCase {
   std::string test_name;
-  bool use_registered_key = true;
-  std::optional<UnboundedDynamicOpInfo> unbounded_dynamic_op =
-      UnboundedDynamicOpInfo{.op_name = OpName::kNonzero};
+  bool pass_op_info = true;
+  OpName lookup_op = OpName::kNonzero;
   Dimensions input_dims = Dimensions({128, 128});
   Dimensions output_dims = Dimensions({128, 128});
 };
@@ -652,26 +632,34 @@ class UnboundedDynamicCacheMissTest
 TEST_P(UnboundedDynamicCacheMissTest, FallsBackToStaticPath) {
   const UnboundedDynamicCacheMissTestCase& param = GetParam();
   CompilationCache& cache = CompilationCache::GetInstance();
-  const auto [key, registered_lookup_key] =
-      RegisterDummyKernelFor(param.test_name);
-  const CompilationCacheKey lookup_key =
-      param.use_registered_key ? registered_lookup_key : DummyKey(999);
+  const CompilationCacheKey storage_key = MakeUnboundedDynamicKernelCacheKey(
+      ExtentlessKey(FingerprintCat(OpName::kNonzero, 1)), /*id_key=*/1);
+  RegisterDummyKernel(
+      registry_, OpName::kNonzero, storage_key, CreateDummyExecutable,
+      DummyKernelLoading::kEnabledByDefault, &make_metadata_count_);
+  const std::optional<UnboundedDynamicOpInfo> op_info =
+      param.pass_op_info
+          ? std::optional<UnboundedDynamicOpInfo>(
+                UnboundedDynamicOpInfo{.op_name = param.lookup_op})
+          : std::nullopt;
 
   TT_ASSERT_OK_AND_ASSIGN(
       CompiledKernel result,
-      cache.GetOrCompile(
-          lookup_key, {Shape(param.input_dims, mlir::ElementType::F32)},
-          {Shape(param.output_dims, mlir::ElementType::F32)}, EmptyModule,
-          std::make_unique<xla::CompileOptions>(), param.unbounded_dynamic_op));
+      cache.GetOrCompile(LookupKey(param.test_name),
+                         {Shape(param.input_dims, mlir::ElementType::F32)},
+                         {Shape(param.output_dims, mlir::ElementType::F32)},
+                         EmptyModule, std::make_unique<xla::CompileOptions>(),
+                         op_info));
 
   EXPECT_FALSE(result.fixed_shape_kernel.get().ok());
   EXPECT_FALSE(result.is_unbounded_dynamic);
+  EXPECT_EQ(make_metadata_count_, 0);
   EXPECT_EQ(cache.GetCacheHits(), 0);
   EXPECT_EQ(cache.GetCacheMisses(), 1);
   EXPECT_EQ(cache.GetCacheStats().num_unbounded_dynamic_hits, 0);
-  EXPECT_FALSE(
-      CompilationCacheTestHelper::GetUnboundedDynamicCacheEntryStats(cache, key)
-          .has_value());
+  EXPECT_FALSE(CompilationCacheTestHelper::GetUnboundedDynamicCacheEntryStats(
+                   cache, storage_key)
+                   .has_value());
   CompilationCache::ShutDown();
 }
 
@@ -680,11 +668,11 @@ INSTANTIATE_TEST_SUITE_P(
     testing::ValuesIn<UnboundedDynamicCacheMissTestCase>({
         {
             .test_name = "DisallowedByPolicy",
-            .unbounded_dynamic_op = std::nullopt,
+            .pass_op_info = false,
         },
         {
-            .test_name = "UnregisteredKey",
-            .use_registered_key = false,
+            .test_name = "UnregisteredOp",
+            .lookup_op = OpName::kMmOut,
         },
         {
             .test_name = "InputShapeMismatch",
@@ -698,6 +686,42 @@ INSTANTIATE_TEST_SUITE_P(
     [](const testing::TestParamInfo<UnboundedDynamicCacheMissTest::ParamType>&
            info) { return info.param.test_name; });
 
+TEST_F(CompilationCacheTest,
+       UnboundedDynamicBuilderNulloptFallsBackToStaticPath) {
+  CompilationCache& cache = CompilationCache::GetInstance();
+  int builder_calls = 0;
+  ASSERT_THAT(
+      registry_.RegisterKernel(KernelBuilderRegistration{
+          .op_name = OpName::kNonzero,
+          .is_compatible = [](const UnboundedDynamicKernelRequest&) {
+            return true;
+          },
+          .builder = [&builder_calls](const UnboundedDynamicKernelRequest&)
+              -> std::optional<UnboundedDynamicKernel> {
+            builder_calls++;
+            return std::nullopt;
+          },
+      }),
+      absl_testing::IsOk());
+
+  TT_ASSERT_OK_AND_ASSIGN(
+      CompiledKernel result,
+      cache.GetOrCompile(
+          LookupKey("builder_nullopt"),
+          {Shape(Dimensions({128, 128}), mlir::ElementType::F32)},
+          {Shape(Dimensions({128, 128}), mlir::ElementType::F32)}, EmptyModule,
+          std::make_unique<xla::CompileOptions>(),
+          UnboundedDynamicOpInfo{.op_name = OpName::kNonzero}));
+
+  EXPECT_EQ(builder_calls, 1);
+  EXPECT_FALSE(result.fixed_shape_kernel.get().ok());
+  EXPECT_FALSE(result.is_unbounded_dynamic);
+  EXPECT_EQ(cache.GetCacheHits(), 0);
+  EXPECT_EQ(cache.GetCacheMisses(), 1);
+  EXPECT_EQ(cache.GetCacheStats().num_unbounded_dynamic_hits, 0);
+  CompilationCache::ShutDown();
+}
+
 struct UnboundedDynamicKernelModeTestCase {
   std::string test_name;
   UnboundedDynamicKernelMode mode;
@@ -710,10 +734,14 @@ class UnboundedDynamicKernelModeTest
     : public CompilationCacheTest,
       public testing::WithParamInterface<UnboundedDynamicKernelModeTestCase> {
  protected:
-  CompilationCacheKey RegisterKernel() {
-    return RegisterDummyKernelFor(GetParam().test_name, CreateDummyExecutable,
-                                  GetParam().loading)
-        .lookup_key;
+  void RegisterKernel(int* make_metadata_count = nullptr) {
+    const CompilationCacheKey storage_key = MakeUnboundedDynamicKernelCacheKey(
+        ExtentlessKey(FingerprintCat(OpName::kNonzero,
+                                     Fingerprint(GetParam().test_name))),
+        /*id_key=*/1);
+    RegisterDummyKernel(registry_, OpName::kNonzero, storage_key,
+                        CreateDummyExecutable, GetParam().loading,
+                        make_metadata_count);
   }
 
   static absl::StatusOr<CompiledKernel> GetOrCompile(
@@ -736,22 +764,30 @@ class UnboundedDynamicKernelModeTest
 
 TEST_P(UnboundedDynamicKernelModeTest, CreatesEntry) {
   const bool expected = GetParam().creates_entry;
-  TT_ASSERT_OK_AND_ASSIGN(CompiledKernel kernel,
-                          GetOrCompile(RegisterKernel(), GetParam().mode));
+  RegisterKernel(&make_metadata_count_);
+  TT_ASSERT_OK_AND_ASSIGN(
+      CompiledKernel kernel,
+      GetOrCompile(LookupKey(GetParam().test_name), GetParam().mode));
   EXPECT_EQ(kernel.is_unbounded_dynamic, expected);
   EXPECT_EQ(kernel.fixed_shape_kernel.get().ok(), expected);
+  EXPECT_EQ(make_metadata_count_, expected ? 1 : 0);
   EXPECT_EQ(UnboundedDynamicHits(), expected ? 1 : 0);
   CompilationCache::ShutDown();
 }
 
 TEST_P(UnboundedDynamicKernelModeTest, ServesExistingEntry) {
   const bool expected = GetParam().serves_existing_entry;
-  const CompilationCacheKey key = RegisterKernel();
-  ASSERT_TRUE(GetOrCompile(key, UnboundedDynamicKernelMode::kAll).ok());
+  RegisterKernel(&make_metadata_count_);
+  const CompilationCacheKey lookup_key = LookupKey(GetParam().test_name);
+  ASSERT_THAT(
+      GetOrCompile(lookup_key, UnboundedDynamicKernelMode::kAll).status(),
+      absl_testing::IsOk());
+  EXPECT_EQ(make_metadata_count_, 1);
   TT_ASSERT_OK_AND_ASSIGN(CompiledKernel kernel,
-                          GetOrCompile(key, GetParam().mode));
+                          GetOrCompile(lookup_key, GetParam().mode));
   EXPECT_EQ(kernel.is_unbounded_dynamic, expected);
   EXPECT_EQ(kernel.fixed_shape_kernel.get().ok(), expected);
+  EXPECT_EQ(make_metadata_count_, 1);
   EXPECT_EQ(UnboundedDynamicHits(), expected ? 2 : 1);
   CompilationCache::ShutDown();
 }
@@ -802,15 +838,19 @@ INSTANTIATE_TEST_SUITE_P(
 
 TEST_F(CompilationCacheTest, UnboundedDynamicKernelDisallowedByDefault) {
   CompilationCache& cache = CompilationCache::GetInstance();
-  const auto [key, test_key] = RegisterDummyKernelFor("defaultpolicykey");
+  const CompilationCacheKey storage_key = MakeUnboundedDynamicKernelCacheKey(
+      ExtentlessKey(FingerprintCat(OpName::kNonzero, 1)), /*id_key=*/1);
+  RegisterDummyKernel(registry_, OpName::kNonzero, storage_key);
 
-  // Callers that don't opt in (e.g. torch.compile) compile the traced
-  // computation even if a compatible kernel is registered.
+  // Callers that don't pass an UnboundedDynamicOpInfo (e.g. torch.compile)
+  // compile the traced computation even if a compatible kernel builder is
+  // registered.
   bool builder_called = false;
   TT_ASSERT_OK_AND_ASSIGN(
       CompiledKernel result,
       cache.GetOrCompile(
-          test_key, {Shape(Dimensions({128, 128}), mlir::ElementType::F32)},
+          LookupKey("defaultpolicykey"),
+          {Shape(Dimensions({128, 128}), mlir::ElementType::F32)},
           {Shape(Dimensions({128, 128}), mlir::ElementType::F32)},
           [&builder_called](mlir::MLIRContext& context) {
             builder_called = true;
@@ -821,44 +861,51 @@ TEST_F(CompilationCacheTest, UnboundedDynamicKernelDisallowedByDefault) {
   EXPECT_TRUE(builder_called);
   EXPECT_FALSE(result.fixed_shape_kernel.get().ok());
   EXPECT_EQ(cache.GetCacheStats().num_unbounded_dynamic_hits, 0);
-  EXPECT_FALSE(
-      CompilationCacheTestHelper::GetUnboundedDynamicCacheEntryStats(cache, key)
-          .has_value());
+  EXPECT_FALSE(CompilationCacheTestHelper::GetUnboundedDynamicCacheEntryStats(
+                   cache, storage_key)
+                   .has_value());
   CompilationCache::ShutDown();
 }
 
 TEST_F(CompilationCacheTest, UnboundedDynamicCacheEvictAll) {
   CompilationCache& cache = CompilationCache::GetInstance();
-  const auto [key, test_key] = RegisterDummyKernelFor("dummykey");
+  const CompilationCacheKey storage_key = MakeUnboundedDynamicKernelCacheKey(
+      ExtentlessKey(FingerprintCat(OpName::kNonzero, 1)), /*id_key=*/1);
+  RegisterDummyKernel(
+      registry_, OpName::kNonzero, storage_key, CreateDummyExecutable,
+      DummyKernelLoading::kEnabledByDefault, &make_metadata_count_);
+  const CompilationCacheKey lookup_key = LookupKey("evictall");
 
   // First lookup creates the unbounded dynamic entry and builds the kernel.
   TT_ASSERT_OK_AND_ASSIGN(
       CompiledKernel result_first,
       cache.GetOrCompile(
-          test_key, {Shape(Dimensions({128, 128}), mlir::ElementType::F32)},
+          lookup_key, {Shape(Dimensions({128, 128}), mlir::ElementType::F32)},
           {Shape(Dimensions({128, 128}), mlir::ElementType::F32)},
           MustNotBeCalled, std::make_unique<xla::CompileOptions>(),
           UnboundedDynamicOpInfo{.op_name = OpName::kNonzero}));
   TT_ASSERT_OK_AND_ASSIGN(auto first_exec,
                           result_first.fixed_shape_kernel.get());
+  EXPECT_EQ(make_metadata_count_, 1);
   EXPECT_EQ(cache.GetCacheMisses(), 1);
   EXPECT_EQ(cache.GetCacheStats().num_compilations, 1);
-  EXPECT_TRUE(
-      CompilationCacheTestHelper::GetUnboundedDynamicCacheEntryStats(cache, key)
-          .has_value());
+  EXPECT_TRUE(CompilationCacheTestHelper::GetUnboundedDynamicCacheEntryStats(
+                  cache, storage_key)
+                  .has_value());
 
   // Evict all cache entries (including the unbounded dynamic cache).
   cache.EvictAll();
-  EXPECT_FALSE(
-      CompilationCacheTestHelper::GetUnboundedDynamicCacheEntryStats(cache, key)
-          .has_value());
+  EXPECT_FALSE(CompilationCacheTestHelper::GetUnboundedDynamicCacheEntryStats(
+                   cache, storage_key)
+                   .has_value());
 
-  // The kernel is still registered, so a subsequent lookup misses the cache
-  // and rebuilds it rather than hitting the evicted entry.
+  // The kernel builder is still registered, so a subsequent lookup misses the
+  // cache, re-runs `make_metadata`, and rebuilds rather than hitting the
+  // evicted entry.
   TT_ASSERT_OK_AND_ASSIGN(
       CompiledKernel result_rebuilt,
       cache.GetOrCompile(
-          test_key, {Shape(Dimensions({128, 128}), mlir::ElementType::F32)},
+          lookup_key, {Shape(Dimensions({128, 128}), mlir::ElementType::F32)},
           {Shape(Dimensions({128, 128}), mlir::ElementType::F32)},
           MustNotBeCalled, std::make_unique<xla::CompileOptions>(),
           UnboundedDynamicOpInfo{.op_name = OpName::kNonzero}));
@@ -866,11 +913,12 @@ TEST_F(CompilationCacheTest, UnboundedDynamicCacheEvictAll) {
                           result_rebuilt.fixed_shape_kernel.get());
   EXPECT_NE(rebuilt_exec->GetLoadedExecutable(),
             first_exec->GetLoadedExecutable());
+  EXPECT_EQ(make_metadata_count_, 2);
   EXPECT_EQ(cache.GetCacheHits(), 0);
   EXPECT_EQ(cache.GetCacheMisses(), 2);
   EXPECT_EQ(cache.GetCacheStats().num_compilations, 2);
   auto stats = CompilationCacheTestHelper::GetUnboundedDynamicCacheEntryStats(
-      cache, key);
+      cache, storage_key);
   ASSERT_TRUE(stats.has_value());
   EXPECT_EQ(stats->read_count, 1);
   CompilationCache::ShutDown();
@@ -879,54 +927,58 @@ TEST_F(CompilationCacheTest, UnboundedDynamicCacheEvictAll) {
 TEST_F(CompilationCacheTest,
        UnboundedDynamicKernelFailedEntryFallsBackToStaticPath) {
   CompilationCache& cache = CompilationCache::GetInstance();
-  const auto [key, test_key] =
-      RegisterDummyKernelFor("failingkey", CreateFailingExecutable);
+  const CompilationCacheKey storage_key = MakeUnboundedDynamicKernelCacheKey(
+      ExtentlessKey(FingerprintCat(OpName::kNonzero, 1)), /*id_key=*/1);
+  RegisterDummyKernel(
+      registry_, OpName::kNonzero, storage_key, CreateFailingExecutable,
+      DummyKernelLoading::kEnabledByDefault, &make_metadata_count_);
+  const CompilationCacheKey lookup_key = LookupKey("failingkey");
 
   // The first compatible lookup creates the kernel's entry; its build fails and
   // the failed entry stays in the cache.
   TT_ASSERT_OK_AND_ASSIGN(
       CompiledKernel failed,
       cache.GetOrCompile(
-          test_key, {Shape(Dimensions({128, 128}), mlir::ElementType::F32)},
+          lookup_key, {Shape(Dimensions({128, 128}), mlir::ElementType::F32)},
           {Shape(Dimensions({128, 128}), mlir::ElementType::F32)},
           MustNotBeCalled, std::make_unique<xla::CompileOptions>(),
           UnboundedDynamicOpInfo{.op_name = OpName::kNonzero}));
   EXPECT_FALSE(failed.fixed_shape_kernel.get().ok());
+  EXPECT_EQ(make_metadata_count_, 1);
   EXPECT_EQ(cache.GetCacheHits(), 0);
   EXPECT_EQ(cache.GetCacheMisses(), 1);
   auto failed_stats =
-      CompilationCacheTestHelper::GetUnboundedDynamicCacheEntryStats(cache,
-                                                                     key);
+      CompilationCacheTestHelper::GetUnboundedDynamicCacheEntryStats(
+          cache, storage_key);
   ASSERT_TRUE(failed_stats.has_value());
 
   // A second compatible lookup must neither serve the failed entry nor
-  // re-create it; it falls through to the static path.
+  // re-run `make_metadata`; it falls through to the static path.
   TT_ASSERT_OK_AND_ASSIGN(
       CompiledKernel result,
       cache.GetOrCompile(
-          test_key, {Shape(Dimensions({128, 128}), mlir::ElementType::F32)},
+          lookup_key, {Shape(Dimensions({128, 128}), mlir::ElementType::F32)},
           {Shape(Dimensions({128, 128}), mlir::ElementType::F32)}, EmptyModule,
           std::make_unique<xla::CompileOptions>(),
           UnboundedDynamicOpInfo{.op_name = OpName::kNonzero}));
 
   EXPECT_FALSE(result.fixed_shape_kernel.get().ok());
   EXPECT_FALSE(result.is_unbounded_dynamic);
+  EXPECT_EQ(make_metadata_count_, 1);
   EXPECT_EQ(cache.GetCacheHits(), 0);
   EXPECT_EQ(cache.GetCacheMisses(), 2);
   auto stats_after =
-      CompilationCacheTestHelper::GetUnboundedDynamicCacheEntryStats(cache,
-                                                                     key);
+      CompilationCacheTestHelper::GetUnboundedDynamicCacheEntryStats(
+          cache, storage_key);
   ASSERT_TRUE(stats_after.has_value());
   EXPECT_EQ(stats_after->read_count, failed_stats->read_count);
 
   CompilationCache::ShutDown();
 }
 
-bool IsCompatibleMustNotBeCalled(absl::Span<const Shape>,
-                                 absl::Span<const Shape>) {
+bool IsCompatibleMustNotBeCalled(const UnboundedDynamicKernelRequest&) {
   ADD_FAILURE() << "CompilationCache must not query "
-                   "LegacyUnboundedDynamicKernelRegistry with bounded-dynamic "
-                   "shapes";
+                   "UnboundedDynamicKernelRegistry with bounded-dynamic shapes";
   return true;
 }
 
@@ -945,24 +997,26 @@ class UnboundedDynamicBoundedDynamicSkipTest
 TEST_P(UnboundedDynamicBoundedDynamicSkipTest, SkipsRegistryQuery) {
   const BoundedDynamicSkipTestCase& param = GetParam();
   CompilationCache& cache = CompilationCache::GetInstance();
-  const CompilationCacheKey kernel_key(
-      GraphKey(ExtentlessKey(Fingerprint(absl::StrCat(
-                   "bounded_dynamic_skips_registry_", param.test_name))),
-               DimensionsKey({})),
-      CompileOptionsKey({}), /*id_key=*/0);
-  UnboundedDynamicExecutionMetadata dynamic_meta;
-  dynamic_meta.is_compatible = IsCompatibleMustNotBeCalled;
-  const absl::Status status =
-      LegacyUnboundedDynamicKernelRegistry::GetInstance().RegisterKernel(
-          LegacyUnboundedDynamicKernelRegistration{
-              .kernel = LegacyUnboundedDynamicKernel{
-                  .build = CreateDummyExecutable,
-                  .metadata = std::move(dynamic_meta),
-                  .key = kernel_key,
-                  .enabled_by_default = true}});
-  ASSERT_TRUE(status.ok() || absl::IsAlreadyExists(status)) << status;
-  const CompilationCacheKey lookup_key =
-      LookupKey(kernel_key.graph_key().extentless_key());
+  const CompilationCacheKey storage_key = MakeUnboundedDynamicKernelCacheKey(
+      ExtentlessKey(FingerprintCat(
+          OpName::kNonzero,
+          Fingerprint(absl::StrCat("bounded_dynamic_skips_registry_",
+                                   param.test_name)))),
+      /*id_key=*/1);
+  ASSERT_THAT(registry_.RegisterKernel(KernelBuilderRegistration{
+                  .op_name = OpName::kNonzero,
+                  .is_compatible = IsCompatibleMustNotBeCalled,
+                  .builder = [](const UnboundedDynamicKernelRequest&)
+                      -> std::optional<UnboundedDynamicKernel> {
+                    ADD_FAILURE()
+                        << "CompilationCache must not build unbounded "
+                           "dynamic kernels with bounded-dynamic shapes";
+                    return std::nullopt;
+                  },
+              }),
+              absl_testing::IsOk());
+  const CompilationCacheKey lookup_key = LookupKey(
+      absl::StrCat("bounded_dynamic_skips_registry_", param.test_name));
 
   Shape input_shape(Dimensions({128, 128}), mlir::ElementType::F32);
   if (param.input_on_device_dynamic) {
@@ -994,7 +1048,7 @@ TEST_P(UnboundedDynamicBoundedDynamicSkipTest, SkipsRegistryQuery) {
   EXPECT_EQ(cache.GetCacheMisses(), 1);
   EXPECT_EQ(cache.GetCacheStats().num_unbounded_dynamic_hits, 0);
   EXPECT_FALSE(CompilationCacheTestHelper::GetUnboundedDynamicCacheEntryStats(
-                   cache, kernel_key)
+                   cache, storage_key)
                    .has_value());
   CompilationCache::ShutDown();
 }
@@ -1016,16 +1070,69 @@ INSTANTIATE_TEST_SUITE_P(
       return info.param.test_name;
     });
 
+TEST(CompilationCacheDeathTest, UnboundedDynamicKernelNullCallbacksCrash) {
+  auto expect_null_callback_death = [](const std::string_view tag,
+                                       const bool null_build) -> absl::Status {
+    UnboundedDynamicKernelRegistry registry;
+    CompilationCacheTestHelper::RestartWithRegistry(&registry);
+    const absl::Cleanup reset_cache = [] { CompilationCache::Restart(); };
+    CompilationCache& cache = CompilationCache::GetInstance();
+    const CompilationCacheKey storage_key = MakeUnboundedDynamicKernelCacheKey(
+        ExtentlessKey(FingerprintCat(OpName::kNonzero, Fingerprint(tag))),
+        /*id_key=*/1);
+    TT_RETURN_IF_ERROR(registry.RegisterKernel(KernelBuilderRegistration{
+        .op_name = OpName::kNonzero,
+        .is_compatible = [](const UnboundedDynamicKernelRequest&) {
+          return true;
+        },
+        .builder = [storage_key,
+                    null_build](const UnboundedDynamicKernelRequest&)
+            -> std::optional<UnboundedDynamicKernel> {
+          UnboundedDynamicKernel kernel{
+              .key = storage_key,
+              .build = CreateDummyExecutable,
+              .make_metadata = [] { return MakeDummyDynamicMetadata(); },
+              .enabled_by_default = true,
+          };
+          if (null_build) {
+            kernel.build = nullptr;
+          } else {
+            kernel.make_metadata = nullptr;
+          }
+          return kernel;
+        },
+    }));
+    const CompilationCacheKey lookup_key = LookupKey(tag);
+
+    EXPECT_DEATH(
+        static_cast<void>(cache.GetOrCompile(
+            lookup_key, {Shape(Dimensions({128, 128}), mlir::ElementType::F32)},
+            {Shape(Dimensions({128, 128}), mlir::ElementType::F32)},
+            MustNotBeCalled, std::make_unique<xla::CompileOptions>(),
+            UnboundedDynamicOpInfo{.op_name = OpName::kNonzero})),
+        "must provide non-null build and make_metadata callbacks");
+    return absl::OkStatus();
+  };
+
+  ASSERT_THAT(
+      expect_null_callback_death("null_build_test", /*null_build=*/true),
+      absl_testing::IsOk());
+  ASSERT_THAT(expect_null_callback_death("null_make_metadata_test",
+                                         /*null_build=*/false),
+              absl_testing::IsOk());
+}
+
 TEST(CompilationCacheDeathTest, UnboundedDynamicKernelNegativeIdKeyCrashes) {
-  CompilationCacheTestHelper::RestartCompilationCache();
+  UnboundedDynamicKernelRegistry registry;
+  CompilationCacheTestHelper::RestartWithRegistry(&registry);
+  const absl::Cleanup reset_cache = [] { CompilationCache::Restart(); };
   CompilationCache& cache = CompilationCache::GetInstance();
   const CompilationCacheKey negative_id_key(
       GraphKey(ExtentlessKey(Fingerprint("negative_id_key_test")),
                DimensionsKey({})),
       CompileOptionsKey({}));  // Default id_key is -1.
-  RegisterDummyKernel(negative_id_key);
-  const CompilationCacheKey lookup_key =
-      LookupKey(negative_id_key.graph_key().extentless_key());
+  RegisterDummyKernel(registry, OpName::kNonzero, negative_id_key);
+  const CompilationCacheKey lookup_key = LookupKey("negative_id_key_test");
 
   EXPECT_DEATH(
       static_cast<void>(cache.GetOrCompile(
@@ -1034,7 +1141,6 @@ TEST(CompilationCacheDeathTest, UnboundedDynamicKernelNegativeIdKeyCrashes) {
           MustNotBeCalled, std::make_unique<xla::CompileOptions>(),
           UnboundedDynamicOpInfo{.op_name = OpName::kNonzero})),
       "Unbounded dynamic cache key must have non-negative id_key");
-  CompilationCache::ShutDown();
 }
 
 }  // namespace
