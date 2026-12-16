@@ -627,9 +627,6 @@ class FunctionTest(seed_test_utils.RepeatableTest):
     expected = (x_cpu.sin() * 2.0).sum() + (y_cpu.sin() * 2.0).sum()
     utils.assert_close(res, expected)
 
-  # TODO(b/594846398): Remove once handle_invoke_subgraph preserves operand
-  # strides across nested_compile_region boundaries.
-  @absltest.expectedFailure
   def test_nested_compile_region_transposed_view_backward(self):
     class AttentionBlock(torch.nn.Module):
 
@@ -674,6 +671,274 @@ class FunctionTest(seed_test_utils.RepeatableTest):
     ):
       self.assertIsNotNone(p_comp.grad, f"Missing gradient for {name}")
       utils.assert_close(p_comp.grad.cpu(), p_eager.grad.cpu())
+
+  def test_nested_compile_region_nonzero_offset_sliced_input(self):
+    @torch.compiler.nested_compile_region
+    def region_view(x: torch.Tensor) -> torch.Tensor:
+      return x.transpose(0, 1).view(-1) * 2.0 + 1.0
+
+    def fn(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+      # Inputs are transposed views of slices at distinct non-zero offsets.
+      return region_view(a[2:6].transpose(0, 1)) + region_view(
+          b[5:9].transpose(0, 1)
+      )
+
+    a = torch.randn(10, 8, device="tpu")
+    b = torch.randn(10, 8, device="tpu")
+    expected = fn(a, b)
+    compiled = torch.compile(fn, backend="tpu", fullgraph=True)
+    actual = compiled(a, b)
+    utils.assert_close(actual.cpu(), expected.cpu())
+
+  def test_nested_compile_region_broadcast_and_strided_slice_inputs(self):
+    @torch.compiler.nested_compile_region
+    def region(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+      return (x * 2.0 + y).transpose(0, 1).contiguous().view(-1)
+
+    def fn(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+      # Exercise stride-0 broadcast (expand) and strided slice ([::2]) operands.
+      return region(a.expand(4, 8), b[::2]) + region(
+          (a + 1.0).expand(4, 8), b[1::2]
+      )
+
+    a = torch.randn(1, 8, device="tpu")
+    b = torch.randn(8, 8, device="tpu")
+    expected = fn(a, b)
+    compiled = torch.compile(fn, backend="tpu", fullgraph=True)
+    actual = compiled(a, b)
+    utils.assert_close(actual.cpu(), expected.cpu())
+
+  def test_nested_compile_region_sparse_and_overlapping_no_mlir_expansion(self):
+    @torch.compiler.nested_compile_region
+    def region(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+      return (x.sum(dim=1) + y.sum(dim=1)) * 2.0
+
+    def fn(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+      # Sparse slice (stride 8192) and overlapping view (stride (1, 1)).
+      sparse = a[::1024]
+      overlap = b.as_strided((4, 4), (1, 1))
+      return region(sparse, overlap) + region(a[1::1024], overlap)
+
+    a = torch.randn(4096, 8, device="tpu")
+    b = torch.randn(16, device="tpu")
+    expected = fn(a, b)
+
+    nested_compile_region.clear_cache()
+    debugs: list[compile_lib.TpuCompileDebug] = []
+    compiled = torch.compile(
+        fn,
+        backend="tpu",
+        fullgraph=True,
+        options={"serializable": False, "debug_callback": debugs.append},
+    )
+    actual = compiled(a, b)
+    utils.assert_close(actual.cpu(), expected.cpu())
+
+    self.assertNotEmpty(nested_compile_region._NESTED_REGION_COMPILE_CACHE)
+    self.assertLen(
+        {
+            entry.mlir_fingerprint
+            for entry in (
+                nested_compile_region._NESTED_REGION_COMPILE_CACHE.values()
+            )
+        },
+        1,
+    )
+    self.assertLen(debugs, 1)
+    mlir_text = debugs[0].stablehlo_forward_text[0]
+    # `a[::1024]` has shape (4, 8) and stride (8192, 1); an unguarded
+    # ContiguousToView span allocates 3 * 8192 + 8 = 24584 (= 3073 * 8)
+    # elements, and `a` itself has 4096 * 8 = 32768 elements.
+    self.assertNotIn("24584", mlir_text)
+    self.assertNotIn("3073", mlir_text)
+    self.assertNotIn("32768", mlir_text)
+    self.assertNotIn("stablehlo.scatter", mlir_text)
+    self.assertNotIn("stablehlo.dynamic_update_slice", mlir_text)
+    self.assertNotIn("stablehlo.pad", mlir_text)
+
+  def test_nested_compile_region_transposed_fp4_no_crash(self):
+    graph = torch.fx.Graph()
+    arg = graph.placeholder("x")
+    out = graph.call_method("clone", (arg,))
+    graph.output(out)
+    gm = torch.fx.GraphModule({}, graph)
+
+    # Non-contiguous FP4 keeping packed dim stride 1 executes cleanly without
+    # hitting ContiguousToView.
+    raw_3d = torch.arange(24, dtype=torch.uint8).reshape(2, 3, 4)
+    x_3d = raw_3d.view(torch.float4_e2m1fn_x2).to("tpu").transpose(0, 1)
+    nested_compile_region.clear_cache()
+    res_3d = nested_compile_region.handle_invoke_subgraph(
+        gm, "transposed_fp4_3d", x_3d
+    )
+    torch.accelerator.synchronize()
+    self.assertEqual(res_3d.shape, x_3d.shape)
+    self.assertEqual(res_3d.dtype, torch.float4_e2m1fn_x2)
+    self.assertTrue(
+        torch.equal(
+            res_3d.view(torch.uint8).cpu(), raw_3d.transpose(0, 1).contiguous()
+        )
+    )
+
+    # 2D transposed FP4 skips force_strides (avoiding AssignBufferToAtTensor
+    # abort) and fails cleanly with a refinement error instead of crashing.
+    x_2d = torch.empty((2, 4), dtype=torch.float4_e2m1fn_x2, device="tpu").t()
+    nested_compile_region.clear_cache()
+    with self.assertRaisesRegex(  # ASSERT_RAISES_OK=no FP4 abort
+        RuntimeError, "invalid refinement"
+    ):
+      nested_compile_region.handle_invoke_subgraph(
+          gm, "transposed_fp4_2d", x_2d
+      )
+      torch.accelerator.synchronize()
+
+  def test_nested_compile_region_grad_enabled_inplace_dense_strided(self):
+    observed: list[tuple[tuple[int, ...], bool, bool]] = []
+
+    def mutate_and_view(t: torch.Tensor) -> torch.Tensor:
+      observed.append((t.stride(), t.is_leaf, t.requires_grad))
+      t.add_(1.0)
+      return t.transpose(0, 1).view(-1)
+
+    graph = torch.fx.Graph()
+    arg = graph.placeholder("x")
+    out = graph.call_function(mutate_and_view, (arg,))
+    graph.output(out)
+    gm = torch.fx.GraphModule({}, graph)
+
+    base = torch.randn(8, 4, device="tpu", requires_grad=True)
+    x = base.t()
+    nested_compile_region.clear_cache()
+    with torch.enable_grad():
+      res = nested_compile_region.handle_invoke_subgraph(
+          gm, "grad_inplace_dense_strided", x
+      )
+
+    self.assertEqual(observed, [((1, 4), False, True)])
+    expected = (x.detach() + 1.0).transpose(0, 1).view(-1)
+    utils.assert_close(res.detach().cpu(), expected.cpu())
+
+  def test_nested_compile_region_stride_cache_key_consistency(self):
+    def region_fn(x: torch.Tensor) -> torch.Tensor:
+      return x * 2.0 + 1.0
+
+    gm = torch.fx.symbolic_trace(region_fn)
+    sparse_step2_base = torch.randn(8, 8, device="tpu")
+    sparse_step4_base = torch.randn(16, 8, device="tpu")
+    transposed_base = torch.randn(8, 4, device="tpu")
+    contiguous_input = torch.randn(4, 8, device="tpu")
+
+    nested_compile_region.clear_cache()
+    # Distinct sparse slices and contiguous input all share one cache entry.
+    out_step2 = nested_compile_region.handle_invoke_subgraph(
+        gm, "stride_cache_region", sparse_step2_base[::2]
+    )
+    self.assertLen(nested_compile_region._NESTED_REGION_COMPILE_CACHE, 1)
+    out_step4 = nested_compile_region.handle_invoke_subgraph(
+        gm, "stride_cache_region", sparse_step4_base[::4]
+    )
+    self.assertLen(nested_compile_region._NESTED_REGION_COMPILE_CACHE, 1)
+    out_contiguous = nested_compile_region.handle_invoke_subgraph(
+        gm, "stride_cache_region", contiguous_input
+    )
+    self.assertLen(nested_compile_region._NESTED_REGION_COMPILE_CACHE, 1)
+    # Dense transposed input stays isolated in its own cache entry.
+    out_transposed = nested_compile_region.handle_invoke_subgraph(
+        gm, "stride_cache_region", transposed_base.t()
+    )
+    self.assertLen(nested_compile_region._NESTED_REGION_COMPILE_CACHE, 2)
+
+    utils.assert_close(out_step2.cpu(), region_fn(sparse_step2_base[::2]).cpu())
+    utils.assert_close(out_step4.cpu(), region_fn(sparse_step4_base[::4]).cpu())
+    utils.assert_close(out_contiguous.cpu(), region_fn(contiguous_input).cpu())
+    utils.assert_close(
+        out_transposed.cpu(), region_fn(transposed_base.t()).cpu()
+    )
+
+  def test_nested_compile_region_cache_key_layout_edge_cases(self):
+    gm = torch.fx.symbolic_trace(lambda x: x)
+
+    def key_for(tensor: torch.Tensor) -> str | None:
+      return nested_compile_region._compute_cache_key(
+          gm, "layout_edge_region", [tensor]
+      )
+
+    # Dense non-overlapping permutations get distinct keys from contiguous.
+    self.assertNotEqual(
+        key_for(torch.empty((8, 4), device="meta").t()),
+        key_for(torch.empty((4, 8), device="meta")),
+    )
+    self.assertNotEqual(
+        key_for(
+            torch.empty((2, 3, 4, 5), device="meta").to(
+                memory_format=torch.channels_last
+            )
+        ),
+        key_for(torch.empty((2, 3, 4, 5), device="meta")),
+    )
+    self.assertNotEqual(
+        key_for(
+            torch.empty((2, 4), device="meta").as_strided(
+                (4, 1, 2), (1, 1000, 4)
+            )
+        ),
+        key_for(torch.empty((4, 1, 2), device="meta")),
+    )
+
+    # Non-dense, empty, contiguous size-1, and FP4 views normalize to
+    # contiguous keys.
+    self.assertEqual(
+        key_for(torch.empty((4, 1000), device="meta")[0:1, :4]),
+        key_for(torch.empty((1, 4), device="meta")),
+    )
+    self.assertEqual(
+        key_for(torch.empty((0, 4), device="meta").t()),
+        key_for(torch.empty((4, 0), device="meta")),
+    )
+    self.assertEqual(
+        key_for(torch.empty((1, 8), device="meta").expand(4, 8)),
+        key_for(torch.empty((4, 8), device="meta")),
+    )
+    self.assertEqual(
+        key_for(torch.empty((16,), device="meta").as_strided((4, 4), (1, 1))),
+        key_for(torch.empty((4, 4), device="meta")),
+    )
+    self.assertEqual(
+        key_for(
+            torch.empty((2, 4), dtype=torch.float4_e2m1fn_x2, device="meta").t()
+        ),
+        key_for(
+            torch.empty((4, 2), dtype=torch.float4_e2m1fn_x2, device="meta")
+        ),
+    )
+
+  def test_nested_compile_region_autocast_cache_key_isolation(self):
+    def matmul_region(x: torch.Tensor) -> torch.Tensor:
+      return x @ x.t()
+
+    gm = torch.fx.symbolic_trace(matmul_region)
+    x = torch.randn(4, 8, device="tpu", dtype=torch.float32)
+
+    nested_compile_region.clear_cache()
+    with torch.autocast("tpu", dtype=torch.bfloat16):
+      out_bf16 = nested_compile_region.handle_invoke_subgraph(
+          gm, "autocast_cache_region", x
+      )
+      expected_bf16 = matmul_region(x)
+    self.assertLen(nested_compile_region._NESTED_REGION_COMPILE_CACHE, 1)
+
+    out_fp32 = nested_compile_region.handle_invoke_subgraph(
+        gm, "autocast_cache_region", x
+    )
+    expected_fp32 = matmul_region(x)
+    self.assertLen(nested_compile_region._NESTED_REGION_COMPILE_CACHE, 2)
+
+    self.assertEqual(out_bf16.dtype, torch.bfloat16)
+    self.assertEqual(out_fp32.dtype, torch.float32)
+    utils.assert_close(
+        out_bf16.cpu(), expected_bf16.cpu(), rtol=2e-2, atol=2e-2
+    )
+    utils.assert_close(out_fp32.cpu(), expected_fp32.cpu())
 
   # TODO(b/594847825): Remove once nested_compile_region runs per-partition FX
   # passes such as activation checkpointing barriers.

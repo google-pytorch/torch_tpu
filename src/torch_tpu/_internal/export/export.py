@@ -37,8 +37,10 @@ _fx_to_mlir_lock = threading.RLock()
 
 __all__ = [
     "ExportedMlir",
+    "effective_traced_strides",
     "exported_to_mlir",
     "fx_to_mlir",
+    "has_dense_non_overlapping_strides",
 ]
 
 
@@ -609,6 +611,83 @@ def _append_mutated_input_write_backs(
   return reconstruct_fx_outputs_fn.with_write_back_inputs(write_back_pairs)
 
 
+def has_dense_non_overlapping_strides(
+    sizes: Sequence[int], strides: Sequence[int]
+) -> bool:
+  """Returns whether `strides` permute a contiguous layout for `sizes`.
+
+  Returns `False` when `sizes` and `strides` differ in length, any dimension
+  has `size <= 0`, or any stride is negative. Size-1 dimensions with
+  non-negative strides are ignored.
+  """
+  if len(sizes) != len(strides):
+    return False
+  active = []
+  for size, stride in zip(sizes, strides, strict=True):
+    if size <= 0 or stride < 0:
+      return False
+    if size > 1:
+      active.append((stride, size))
+  active.sort()
+  span = 1
+  for stride, size in active:
+    if stride != span:
+      return False
+    span *= size
+  return True
+
+
+def _can_restore_strides(tensor: torch.Tensor, strides: Sequence[int]) -> bool:
+  """Returns whether `force_strides` can safely restore `strides`."""
+  return (
+      tensor.numel() > 0
+      and tensor.dtype != torch.float4_e2m1fn_x2
+      and has_dense_non_overlapping_strides(tensor.shape, strides)
+  )
+
+
+def effective_traced_strides(tensor: torch.Tensor) -> tuple[int, ...] | None:
+  """Returns dense non-overlapping strides to restore during tracing.
+
+  Args:
+    tensor: Operand tensor whose strides are inspected.
+
+  Returns:
+    The tensor's strides when it is non-empty, non-contiguous, not packed
+    `torch.float4_e2m1fn_x2`, and has dense non-overlapping strides; otherwise
+    `None` so the traced placeholder stays contiguous.
+  """
+  strides = tensor.stride()
+  if tensor.is_contiguous() or not _can_restore_strides(tensor, strides):
+    return None
+  return strides
+
+
+def _apply_arg_strides(
+    mapped_args: Sequence[Any],
+    arg_strides: Sequence[Sequence[int] | None],
+) -> Sequence[Any]:
+  """Restores dense non-overlapping strides on cloned tracing tensor inputs."""
+  strided_args = []
+  for arg, strides in zip(mapped_args, arg_strides, strict=True):
+    if (
+        isinstance(arg, torch.Tensor)
+        and strides is not None
+        and tuple(strides) != arg.stride()
+        and _can_restore_strides(arg, strides)
+    ):
+      strided = tpu_torch_compile.force_strides(arg, list(strides), 0)
+      if arg.requires_grad and not strided.requires_grad:
+        strided.requires_grad_(True)
+        if torch.is_grad_enabled():
+          # Preserve dense strides while restoring a non-leaf grad_fn so
+          # in-place ops during FX tracing do not reject leaf writes.
+          strided = strided.clone()
+      arg = strided
+    strided_args.append(arg)
+  return strided_args
+
+
 # TODO(cnchan): change build_mlir_module default to False after migrating all
 # test usages with the new traverse_and_compile API.
 def fx_to_mlir(
@@ -626,6 +705,7 @@ def fx_to_mlir(
     donated_inputs: Sequence[int] | None = None,
     module_name: str | None = None,
     write_back_mutated_inputs: bool = False,
+    arg_strides: Sequence[Sequence[int] | None] | None = None,
 ) -> ExportedMlir:
   """Converts an FX graph module to MLIR using TorchTPU's FX-tracing mode.
 
@@ -649,6 +729,11 @@ def fx_to_mlir(
     write_back_mutated_inputs: Whether in-place writes to `args` become extra
       outputs that the returned reconstruct function copies back into the
       inputs. Otherwise, a write that no output reads is dropped.
+    arg_strides: Optional per-arg strides applied to cloned tensor inputs
+      (offset 0) while keeping MLIR `@main` args contiguous; `None` entries,
+      empty tensors, packed `float4_e2m1fn_x2` tensors, and non-dense or
+      overlapping strides leave the corresponding argument unchanged (contiguous
+      for placeholder inputs).
 
   Returns:
     An `ExportedMlir` object containing the MLIR representation of the graph and
@@ -716,12 +801,14 @@ def fx_to_mlir(
         # placeholder args. These copies will be removed in the compiled code so
         # there is no performance impact.
         # Remove once b/491716758 is implemented.
-        mapped_args = [
+        mapped_args: Sequence[Any] = [
             export_mode_generators[x]
             if isinstance(x, torch.Generator)
             else (x.clone() if isinstance(x, torch.Tensor) else x)
             for x in args
         ]
+        if arg_strides is not None:
+          mapped_args = _apply_arg_strides(mapped_args, arg_strides)
         inputs_before = (
             [_snapshot_tensor_input(x) for x in mapped_args]
             if write_back_mutated_inputs
