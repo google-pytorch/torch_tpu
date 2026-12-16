@@ -526,6 +526,10 @@ ACCURACY_OVERRIDES_VS_GPU = {
     "log_softmax": {
         torch.float32: {"rtol": 5.7e-5, "atol": 8.3e-5},
     },
+    "logaddexp": {
+        torch.complex64: {"rtol": 1.5e-5, "atol": 3.3e-5},
+        torch.float32: {"rtol": 9.8e-5, "atol": 8.1e-5},
+    },
     "logcumsumexp": {
         torch.bfloat16: {"atol": 3.7e-5},
         torch.float16: {"rtol": 1.2e-3, "atol": 5.9e-4},
@@ -1039,6 +1043,10 @@ ACCURACY_OVERRIDES_VS_GPU_COMPILED = {
     },
     "log_softmax": {
         torch.float32: {"rtol": 5.7e-5, "atol": 8.3e-5},
+    },
+    "logaddexp": {
+        torch.complex64: {"rtol": 1.5e-5, "atol": 3.3e-5},
+        torch.float32: {"rtol": 9.8e-5, "atol": 8.1e-5},
     },
     "logcumsumexp": {
         torch.bfloat16: {"atol": 3.7e-5},
@@ -5634,9 +5642,13 @@ class TestOps(op_testing.OpInfoTestBase):
   def test_log_softmax_with_dtype(self):
     self.do_test_op("log_softmax", variant_test_name="with_dtype")
 
-  @op_testing.unimplemented_on_tpu
   def test_logaddexp(self):
-    self.do_test_op("logaddexp")
+    self.do_test_op(
+        "logaddexp",
+        # TODO(b/589910660): Eager CUDA rejects _INTEGER_DTYPES (TorchTPU
+        # matches eager); compiled CUDA/Inductor widens via decomposition.
+        exclude_dtypes=_if_tpu_vs_gpu_compiled(_INTEGER_DTYPES, ()),
+    )
 
   @op_testing.unimplemented_on_tpu
   def test_logaddexp2(self):

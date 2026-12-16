@@ -21194,6 +21194,65 @@ class OpsUnitTest(TorchTpuVsCpuTestBase):
 
     self.assert_close_tpu_vs_cpu(run, rtol=4e-6, atol=1e-6)
 
+  def test_logaddexp(self):
+    inf = float("inf")
+    a_data = [0.0, 1.0, -1.0, 100.0, -100.0, inf, -inf, inf, float("nan")]
+    b_data = [0.0, -1.0, 1.0, -100.0, 100.0, inf, -inf, -inf, 1.0]
+
+    def compute(device):
+      a = torch.tensor(a_data, device=device)
+      b = torch.tensor(b_data, device=device)
+      out = torch.empty_like(a)
+      torch.logaddexp(a, b, out=out)
+      return torch.logaddexp(a, b), out
+
+    self.assert_close_tpu_vs_cpu(compute)
+
+  @parameterized.named_parameters(
+      ("complex64", torch.complex64, 1.1e-4, 1.2e-4),
+      ("complex128", torch.complex128, None, None),
+  )
+  def test_logaddexp_complex(self, dtype, rtol, atol):
+    inf = float("inf")
+    nan = float("nan")
+    a_data = [
+        0.0 + 0.0j,
+        1.0 + 2.0j,
+        -1.0 - 0.5j,
+        complex(inf, 0.5),
+        complex(inf, 0.5),
+        complex(inf, 0.5),
+        complex(inf, 0.5),
+        complex(inf, inf),
+        complex(inf, -inf),
+        complex(-inf, 1.0),
+        complex(inf, 0.25),
+        complex(nan, 1.0),
+    ]
+    b_data = [
+        0.0 + 0.0j,
+        1.0 - 1.5j,
+        2.0 + 0.5j,
+        complex(inf, 0.5),
+        complex(inf, -0.5),
+        complex(inf, 2.5),
+        complex(inf, 0.5 + math.pi),
+        complex(inf, 0.0),
+        complex(inf, 0.0),
+        complex(-inf, -2.0),
+        complex(-inf, 0.0),
+        1.0 + 1.0j,
+    ]
+
+    def compute(device):
+      a = torch.tensor(a_data, device=device, dtype=dtype)
+      b = torch.tensor(b_data, device=device, dtype=dtype)
+      res = torch.logaddexp(a, b)
+      # Compare real and imag separately so (inf, nan) vs (nan, nan) is caught.
+      return res.real, res.imag
+
+    self.assert_close_tpu_vs_cpu(compute, rtol=rtol, atol=atol)
+
   def test_xlogy(self):
     x_data = [0.0, 0.0, 1.0, 0.0, 2.0, -1.0]
     y_data = [0.0, -1.0, float("nan"), float("nan"), 2.0, 3.0]
