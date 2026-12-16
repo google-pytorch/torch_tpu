@@ -189,7 +189,7 @@ std::complex<T> ToStdComplex(const c10::complex<T>& complex_value) {
 // will skip: i.e. `file.py -> file` and /path/file -> file`.
 std::string GetBasename(std::string_view filename) {
   // Parse fullpath
-  filename = tsl::io::Basename({filename.data(), filename.size()});
+  filename = tsl::io::Basename(filename);
 
   // Parse extension - TSL tools don't support optional extension parsing.
   const auto ext_dot = filename.rfind('.');
@@ -2072,8 +2072,64 @@ mlir::ModuleOp GetModuleOp(mlir::MlirBuilder& builder) {
 
 namespace {
 
-bool NeedsDynamicReshape(mlir::MlirOp input,
-                         const mlir::stablehlo::Dimensions& output_dims) {
+[[nodiscard]] std::optional<int64_t> PrefixProduct(
+    const mlir::stablehlo::Dimensions& dims,
+    const mlir::stablehlo::Dimensions::const_iterator end) {
+  int64_t prod = 1;
+  for (auto it = dims.begin(); it != end; ++it) {
+    const absl::StatusOr<int64_t> next = SafeMultiply(prod, it->size);
+    if (!next.ok()) {
+      return std::nullopt;
+    }
+    prod = *next;
+  }
+  return prod;
+}
+
+// Returns whether a reshape with a single bounded dimension in `output_dims`
+// requires `stablehlo.dynamic_reshape`. `out_it` must point to that bounded
+// dimension in `output_dims`.
+[[nodiscard]] bool SingleBoundedOutputNeedsDynamicReshape(
+    const mlir::stablehlo::Dimensions& input_dims,
+    const mlir::stablehlo::Dimensions& output_dims,
+    const mlir::stablehlo::Dimensions::const_iterator out_it,
+    const bool has_output_sizes) {
+  ABSL_CHECK(  // CRASH_OK=caller checked num_bounded_dims == 1.
+      out_it != output_dims.end())
+      << "Expected a bounded output dimension. This is a TorchTPU bug.";
+  if (!has_output_sizes && out_it->boundOpDim < 0) {
+    return false;
+  }
+  const int64_t input_bounded_count =
+      absl::c_count_if(input_dims, [](const stablehlo::DimensionInfo& dim) {
+        return dim.boundOp.has_value();
+      });
+  if (input_bounded_count != 1) {
+    return true;
+  }
+  const auto has_zero = [](const stablehlo::DimensionInfo& dim) {
+    return dim.size == 0;
+  };
+  if (absl::c_any_of(input_dims, has_zero) ||
+      absl::c_any_of(output_dims, has_zero)) {
+    return true;
+  }
+  const auto in_it =
+      absl::c_find_if(input_dims, [](const stablehlo::DimensionInfo& dim) {
+        return dim.boundOp.has_value();
+      });
+  if (in_it->size != out_it->size) {
+    return true;
+  }
+  const std::optional<int64_t> in_prefix = PrefixProduct(input_dims, in_it);
+  const std::optional<int64_t> out_prefix = PrefixProduct(output_dims, out_it);
+  return !in_prefix.has_value() || !out_prefix.has_value() ||
+         *in_prefix != *out_prefix;
+}
+
+[[nodiscard]] bool NeedsDynamicReshape(
+    mlir::MlirOp input, const mlir::stablehlo::Dimensions& output_dims,
+    const bool has_output_sizes = false) {
   const mlir::RankedTensorType input_type = GetTensorTypeOrDie(input);
   if (input_type.hasStaticShape() || output_dims.empty()) {
     return false;
@@ -2081,18 +2137,29 @@ bool NeedsDynamicReshape(mlir::MlirOp input,
 
   // stablehlo.reshape restricts its result to at most one bounded dimension,
   // and XLA's HLO reshape shape inference rejects non-outer degenerate bounded
-  // dimensions.
-  const int64_t num_bounded_dims =
-      absl::c_count_if(output_dims, [](const stablehlo::DimensionInfo& dim) {
-        return dim.boundOp.has_value();
-      });
+  // dimensions and cannot reliably infer splits/merges (or shapes with size-0
+  // dims, which CommonFactors merges across). Keep stablehlo.reshape for a
+  // single bounded dim only when it keeps its upper bound and prefix product
+  // with no size-0 dims.
+  const auto is_bounded = [](const stablehlo::DimensionInfo& dim) {
+    return dim.boundOp.has_value();
+  };
+  const int64_t num_bounded_dims = absl::c_count_if(output_dims, is_bounded);
   if (num_bounded_dims > 1) {
     return true;
   }
-  return absl::c_any_of(GetDimensions(input),
-                        [](const stablehlo::DimensionInfo& dim) {
-                          return dim.boundOp.has_value() && dim.size == 1;
-                        });
+  if (num_bounded_dims == 0) {
+    return false;
+  }
+  const mlir::stablehlo::Dimensions input_dims = GetDimensions(input);
+  if (absl::c_any_of(input_dims, [](const stablehlo::DimensionInfo& dim) {
+        return dim.boundOp.has_value() && dim.size == 1;
+      })) {
+    return true;
+  }
+  return SingleBoundedOutputNeedsDynamicReshape(
+      input_dims, output_dims, absl::c_find_if(output_dims, is_bounded),
+      has_output_sizes);
 }
 
 // Returns the runtime size of each dimension in `dims` as an i32 scalar: the
@@ -2150,7 +2217,7 @@ mlir::MlirOp Reshape(mlir::MlirOp input,
     ABSL_CHECK_EQ(  // CRASH_OK=internal invariant.
         output_dims.size(), output_sizes.size());
   }
-  if (NeedsDynamicReshape(input, output_dims)) {
+  if (NeedsDynamicReshape(input, output_dims, !output_sizes.empty())) {
     if (output_sizes.empty()) {
       return DynamicReshapeWithRuntimeSizes(
           input, output_dims, GetRuntimeSizes(input.getBuilder(), output_dims));
@@ -2219,7 +2286,7 @@ mlir::MlirOp Flatten(mlir::MlirOp input) {
   // i.e. [1,2,<=10] -> [<=20]
   mlir::stablehlo::Dimensions dims = GetDimensions(input);
   int64_t new_bound = llvm::accumulate(
-      dims, 1, [](int64_t a, const mlir::stablehlo::DimensionInfo& b) {
+      dims, int64_t{1}, [](int64_t a, const mlir::stablehlo::DimensionInfo& b) {
         return a * b.size;
       });
   mlir::stablehlo::DimensionInfo new_dim{.size = new_bound,
@@ -2471,6 +2538,40 @@ absl::Status HandleCollapseReshape(
   return absl::OkStatus();
 }
 
+// Infers the single output dimension in `output_group` that receives the
+// bounded dynamic size for `input_idx` during an expand reshape, or returns
+// an invalid-argument error if the mapping is ambiguous.
+absl::StatusOr<int64_t> InferExpandedOutputBoundDim(
+    const int64_t input_idx, const absl::Span<const int64_t> output_group,
+    const Dimensions& static_shape_before,
+    const Dimensions& static_shape_after) {
+  if (output_group.size() == 1) {
+    return output_group[0];
+  }
+  Dimensions non_one_output_dims;
+  absl::c_copy_if(
+      output_group, std::back_inserter(non_one_output_dims),
+      [&](const int64_t dim) {  // REF_CAPTURE_OK=called synchronously
+        return static_shape_after[dim] != 1;
+      });
+  if (non_one_output_dims.size() == 1) {
+    return non_one_output_dims[0];
+  }
+  const std::string_view reason =
+      non_one_output_dims.empty()
+          ? " maps only to unit output dimensions "
+          : " splits into multiple non-unit output dimensions ";
+  const absl::Span<const int64_t> ambiguous_dims =
+      non_one_output_dims.empty() ? output_group
+                                  : absl::MakeConstSpan(non_one_output_dims);
+  return TT_ERROR(error::kInvalidArgument)
+         << "cannot infer which output dimension should be bounded "
+            "dynamic when reshaping from "
+         << ToString(static_shape_before) << " to "
+         << ToString(static_shape_after) << ": bounded input dimension "
+         << input_idx << reason << ToString(ambiguous_dims);
+}
+
 absl::Status HandleExpandReshape(
     mlir::MlirOp op, const ReshapeReassociation& reassociation,
     const mlir::stablehlo::Dimensions& op_dims,
@@ -2491,40 +2592,11 @@ absl::Status HandleExpandReshape(
         << " is out of bounds for reassociation "
         << ShapeTransitionToString(static_shape_before, static_shape_after);
     const auto& outputGroup = (reassociation.reassociation)[inputIdx];
-    int64_t output_bound_dim = -1;
-    int64_t output_dyn_bound = -1;
-
-    if (outputGroup.size() == 1) {
-      output_bound_dim = outputGroup[0];
-      output_dyn_bound =
-          op_dims[inputIdx].size;  // Bound is directly transferred
-    } else {
-      Dimensions non_one_output_dims;
-      absl::c_copy_if(outputGroup, std::back_inserter(non_one_output_dims),
-                      [&](int64_t dim) {  // REF_CAPTURE_OK=called synchronously
-                        return static_shape_after[dim] != 1;
-                      });
-      if (non_one_output_dims.size() == 1) {
-        output_bound_dim = non_one_output_dims[0];
-        output_dyn_bound =
-            op_dims[inputIdx].size;  // Bound is directly transferred
-      } else {
-        const std::string_view reason =
-            non_one_output_dims.empty()
-                ? " maps only to unit output dimensions "
-                : " splits into multiple non-unit output dimensions ";
-        const absl::Span<const int64_t> ambiguous_dims =
-            non_one_output_dims.empty()
-                ? absl::MakeConstSpan(outputGroup)
-                : absl::MakeConstSpan(non_one_output_dims);
-        return TT_ERROR(error::kInvalidArgument)
-               << "cannot infer which output dimension should be bounded "
-                  "dynamic when reshaping from "
-               << ToString(static_shape_before) << " to "
-               << ToString(static_shape_after) << ": bounded input dimension "
-               << inputIdx << reason << ToString(ambiguous_dims);
-      }
-    }
+    TT_ASSIGN_OR_RETURN(
+        const int64_t output_bound_dim,
+        InferExpandedOutputBoundDim(inputIdx, outputGroup, static_shape_before,
+                                    static_shape_after));
+    const int64_t output_dyn_bound = op_dims[inputIdx].size;
     ABSL_CHECK(  // CRASH_OK=should not happen, would imply a bug in the code
         static_shape_after[output_bound_dim] <= output_dyn_bound)
         << "output static shape at bound dim " << output_bound_dim
@@ -2767,7 +2839,7 @@ absl::StatusOr<mlir::MlirOp> ReshapeFromStaticDimensions(
 
   // Compute explicit runtime sizes only when dynamic_reshape is required, to
   // avoid emitting unused size ops for static or single-bounded reshapes.
-  if (NeedsDynamicReshape(op, output_dims)) {
+  if (NeedsDynamicReshape(op, output_dims, /*has_output_sizes=*/true)) {
     return Reshape(
         op, output_dims,
         GetReshapeOutputRuntimeSizes(op, reassociation, output_dims));
