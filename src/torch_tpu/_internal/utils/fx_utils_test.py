@@ -205,6 +205,109 @@ class FxUtilsTest(seed_test_utils.RepeatableTest):
         [true_gm, false_gm],
     )
 
+  def test_iter_tensor_get_attrs_qualified_skip_targets(self):
+    child_graph = torch.fx.Graph()
+    child_x = child_graph.placeholder("x")
+    child_const = child_graph.get_attr("_tensor_constant0")
+    child_graph.output(
+        child_graph.call_function(
+            torch.ops.aten.add.Tensor, (child_x, child_const)
+        )
+    )
+    child_tensor = torch.tensor([1.0, 2.0])
+    child_root = torch.nn.Module()
+    child_root.register_buffer("_tensor_constant0", child_tensor)
+    child_gm = torch.fx.GraphModule(child_root, child_graph)
+
+    parent_graph = torch.fx.Graph()
+    parent_x = parent_graph.placeholder("x")
+    parent_const = parent_graph.get_attr("_tensor_constant0")
+    child_out = parent_graph.call_module("child", (parent_x,))
+    parent_graph.output(
+        parent_graph.call_function(
+            torch.ops.aten.add.Tensor, (child_out, parent_const)
+        )
+    )
+    parent_tensor = torch.tensor([3.0, 4.0])
+    parent_root = torch.nn.Module()
+    parent_root.register_buffer("_tensor_constant0", parent_tensor)
+    parent_root.add_module("child", child_gm)
+    parent_gm = torch.fx.GraphModule(parent_root, parent_graph)
+
+    skip_root = list(
+        fx_utils.iter_tensor_get_attrs(
+            parent_gm, skip_targets={"_tensor_constant0"}
+        )
+    )
+    self.assertLen(skip_root, 1)
+    self.assertIs(skip_root[0][0], child_gm)
+    self.assertEqual(skip_root[0][1], "_tensor_constant0")
+    self.assertIs(skip_root[0][2], child_tensor)
+
+    skip_child = list(
+        fx_utils.iter_tensor_get_attrs(
+            parent_gm, skip_targets={"child._tensor_constant0"}
+        )
+    )
+    self.assertLen(skip_child, 1)
+    self.assertIs(skip_child[0][0], parent_gm)
+    self.assertEqual(skip_child[0][1], "_tensor_constant0")
+    self.assertIs(skip_child[0][2], parent_tensor)
+
+  def test_iter_tensor_get_attrs_skip_nested_module_prefix(self):
+    def _make_const_submod(tensor: torch.Tensor) -> torch.fx.GraphModule:
+      g = torch.fx.Graph()
+      px = g.placeholder("x")
+      c = g.get_attr("_tensor_constant0")
+      g.output(g.call_function(torch.ops.aten.add.Tensor, (px, c)))
+      mod = torch.nn.Module()
+      mod.register_buffer("_tensor_constant0", tensor)
+      return torch.fx.GraphModule(mod, g)
+
+    grandchild_tensor = torch.tensor([1.0, 2.0])
+    grandchild_gm = _make_const_submod(grandchild_tensor)
+
+    child_graph = torch.fx.Graph()
+    cx = child_graph.placeholder("x")
+    cc = child_graph.get_attr("_tensor_constant0")
+    gc_out = child_graph.call_module("grandchild", (cx,))
+    child_graph.output(
+        child_graph.call_function(torch.ops.aten.add.Tensor, (gc_out, cc))
+    )
+    child_tensor = torch.tensor([3.0, 4.0])
+    child_root = torch.nn.Module()
+    child_root.register_buffer("_tensor_constant0", child_tensor)
+    child_root.add_module("grandchild", grandchild_gm)
+    child_gm = torch.fx.GraphModule(child_root, child_graph)
+
+    sibling_tensor = torch.tensor([5.0, 6.0])
+    sibling_gm = _make_const_submod(sibling_tensor)
+
+    parent_graph = torch.fx.Graph()
+    px = parent_graph.placeholder("x")
+    pc = parent_graph.get_attr("_tensor_constant0")
+    c_out = parent_graph.call_module("child", (px,))
+    s_out = parent_graph.call_module("child_other", (c_out,))
+    parent_graph.output(
+        parent_graph.call_function(torch.ops.aten.add.Tensor, (s_out, pc))
+    )
+    parent_tensor = torch.tensor([7.0, 8.0])
+    parent_root = torch.nn.Module()
+    parent_root.register_buffer("_tensor_constant0", parent_tensor)
+    parent_root.add_module("child", child_gm)
+    parent_root.add_module("child_other", sibling_gm)
+    parent_gm = torch.fx.GraphModule(parent_root, parent_graph)
+
+    kept = list(
+        fx_utils.iter_tensor_get_attrs(parent_gm, skip_targets={"child"})
+    )
+    self.assertEqual(
+        [(gm, attr) for gm, attr, _ in kept],
+        [(parent_gm, "_tensor_constant0"), (sibling_gm, "_tensor_constant0")],
+    )
+    self.assertIs(kept[0][2], parent_tensor)
+    self.assertIs(kept[1][2], sibling_tensor)
+
 
 if __name__ == "__main__":
   absltest.main()

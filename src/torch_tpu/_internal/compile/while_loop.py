@@ -14,7 +14,8 @@
 
 """TPU implementation for torch.ops.higher_order.while_loop."""
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
+import contextlib
 from typing import Any
 
 import torch
@@ -24,11 +25,22 @@ import torch.utils._pytree as pytree
 from torch_tpu._internal import errors as tt_errors
 from torch_tpu._internal import execution_mode
 from torch_tpu._internal.compile import tpu_torch_compile
+from torch_tpu._internal.compile.fx_passes import mark_embedded_constants
 from torch_tpu._internal.device import _device_ops_backend
 from torch_tpu._internal.export import export
 from torch_tpu._internal.sync import sync
+from torch_tpu._internal.utils import fx_utils
 
 _API_NAME = "torch.while_loop"
+
+# Adaptive chunking defaults for `while_loop_stack_output`. Each chunk executes
+# a bounded `stablehlo.while` of at most `chunk_steps` iterations and doubles on
+# continuation, capped by `_MAX_STACK_CHUNK_BYTES` per chunk and
+# `_MAX_STACK_CHUNK_STEPS` to keep per-chunk HBM bounded while maximizing XLA
+# cache hits across variable trip counts.
+_INITIAL_STACK_CHUNK_STEPS = 16
+_MAX_STACK_CHUNK_BYTES = 256 * 1024 * 1024
+_MAX_STACK_CHUNK_STEPS = 1 << 20
 
 
 def _has_dense_non_overlapping_strides(
@@ -56,7 +68,7 @@ def _validate_inputs(
     carried_inputs: Sequence[Any],
     additional_inputs: Sequence[Any],
     mutated_arg_indices: str,
-) -> tuple[list[torch.Tensor], list[torch.Tensor], torch.device, int]:
+) -> tuple[list[torch.Tensor], list[torch.Tensor | int], torch.device, int]:
   """Validates `while_loop` inputs and returns tensors, device, and index."""
   if mutated_arg_indices:
     raise tt_errors.tt_error(
@@ -76,17 +88,25 @@ def _validate_inputs(
     )
 
   carried_tensors: list[torch.Tensor] = []
-  additional_tensors: list[torch.Tensor] = []
+  additional_args: list[torch.Tensor | int] = []
   first_device: torch.device | None = None
-  for group_name, items, out_tensors in (
-      ("carried_inputs", carried_list, carried_tensors),
-      ("additional_inputs", additional_list, additional_tensors),
+  for group_name, items in (
+      ("carried_inputs", carried_list),
+      ("additional_inputs", additional_list),
   ):
     for i, item in enumerate(items):
       if not isinstance(item, torch.Tensor):
+        if group_name == "additional_inputs" and isinstance(item, int):
+          additional_args.append(item)
+          continue
+        expected_type = (
+            "a tensor, int, or bool"
+            if group_name == "additional_inputs"
+            else "a tensor"
+        )
         raise tt_errors.tt_error(
             NotImplementedError,
-            f"expected {group_name} leaf {i} to be a tensor, got "
+            f"expected {group_name} leaf {i} to be {expected_type}, got "
             f"{tt_errors.to_string(type(item))}",
             api_name=_API_NAME,
         )
@@ -127,7 +147,10 @@ def _validate_inputs(
             f" supported for {group_name} leaf {i}",
             api_name=_API_NAME,
         )
-      out_tensors.append(item)
+      if group_name == "carried_inputs":
+        carried_tensors.append(item)
+      else:
+        additional_args.append(item)
 
   device = carried_tensors[0].device
   tt_errors.internal_check(
@@ -135,19 +158,23 @@ def _validate_inputs(
       "Expected validated TPU while_loop inputs to have a concrete device"
       " index.",
   )
-  return carried_tensors, additional_tensors, device, device.index
+  return carried_tensors, additional_args, device, device.index
 
 
 def _make_traced_placeholders(
-    tensors: Sequence[torch.Tensor],
-) -> tuple[list[torch.Tensor], list[torch.Tensor]]:
+    inputs: Sequence[torch.Tensor | int],
+) -> tuple[list[torch.Tensor], list[torch.Tensor | int]]:
   """Creates base placeholders and stride-matched tracing inputs."""
-  base_placeholders = [
-      tpu_torch_compile.placeholder(list(t.shape), t.dtype, t.requires_grad)
-      for t in tensors
-  ]
-  traced_inputs: list[torch.Tensor] = []
-  for orig, placeholder in zip(tensors, base_placeholders, strict=True):
+  base_placeholders: list[torch.Tensor] = []
+  traced_inputs: list[torch.Tensor | int] = []
+  for orig in inputs:
+    if not isinstance(orig, torch.Tensor):
+      traced_inputs.append(orig)
+      continue
+    placeholder = tpu_torch_compile.placeholder(
+        list(orig.shape), orig.dtype, orig.requires_grad
+    )
+    base_placeholders.append(placeholder)
     if orig.is_contiguous() or not _has_dense_non_overlapping_strides(
         orig.shape, orig.stride()
     ):
@@ -167,7 +194,7 @@ def _make_traced_placeholders(
 
 def _run_subgraph(
     fn: Callable[..., Any],
-    args: Sequence[torch.Tensor],
+    args: Sequence[torch.Tensor | int],
 ) -> Any:
   """Executes a `while_loop` subgraph (`Callable` or `ExportedProgram`)."""
   if isinstance(fn, torch.export.ExportedProgram):
@@ -325,6 +352,28 @@ def _get_active_export_generator(device_index: int) -> torch.Generator | None:
     return None
 
 
+@contextlib.contextmanager
+def _isolated_export_generators(
+    device_index: int,
+) -> Iterator[torch.Generator | None]:
+  """Saves and restores active export-mode RNG generators around tracing."""
+  in_compile_fx_graph = (
+      execution_mode.eager_mode
+      == execution_mode.EagerMode._INTERNAL_COMPILE_FX_GRAPH
+  )
+  device_count = _device_ops_backend.get_addressable_device_count()
+  prev_export_gens = (
+      [_get_active_export_generator(i) for i in range(device_count)]
+      if in_compile_fx_graph
+      else [None] * device_count
+  )
+  try:
+    yield prev_export_gens[device_index]
+  finally:
+    for idx, prev_gen in enumerate(prev_export_gens):
+      tpu_torch_compile.set_export_mode_default_device_generator(prev_gen, idx)
+
+
 class _LiftFreshConstantMode(_python_dispatch.TorchDispatchMode):
   """Lifts inline `torch.tensor(..., device=...)` literals into constants."""
 
@@ -353,7 +402,7 @@ class _LiftFreshConstantMode(_python_dispatch.TorchDispatchMode):
 
 def _trace_subgraph(
     fn: Callable[..., Any],
-    all_inputs: Sequence[torch.Tensor],
+    all_inputs: Sequence[torch.Tensor | int],
     device_index: int,
 ) -> tuple[list[torch.Tensor], Any, torch.Tensor, torch.Tensor]:
   """Traces a `while_loop` subgraph with an isolated RNG generator."""
@@ -380,24 +429,74 @@ def _trace_subgraph(
   return placeholders, raw_out, rng_begin, rng_end
 
 
-def _build_while_loop_modules_with_rng(
+_FX_LIFTED_CONSTANT_PREFIXES = (
+    "_tensor_constant",
+    "_lifted_tensor_constant",
+    "lifted_tensor_",
+)
+
+
+def _skip_non_constant_attrs(root: torch.fx.GraphModule) -> set[str]:
+  """Returns qualified tensor `get_attr` targets that are not FX constants."""
+  mod_to_path: dict[torch.nn.Module, str] = {}
+  processed: set[str] = set()
+  for mod_path, mod in root.named_modules():
+    mod_to_path[mod] = mod_path
+    for attr in getattr(mod, "_processed_constant_attrs", ()):
+      processed.add(f"{mod_path}.{attr}" if mod_path else attr)
+
+  non_constants: set[str] = set()
+  for gm, attr_target, _ in fx_utils.iter_tensor_get_attrs(root):
+    mod_path = mod_to_path.get(gm, "")
+    qualified = f"{mod_path}.{attr_target}" if mod_path else attr_target
+    leaf = attr_target.rsplit(".", 1)[-1]
+    if qualified not in processed and not leaf.startswith(
+        _FX_LIFTED_CONSTANT_PREFIXES
+    ):
+      non_constants.add(qualified)
+  return non_constants
+
+
+def _trace_while_loop_subgraphs(
     cond_fn: Callable[..., Any],
     body_fn: Callable[..., Any],
     carried_list: Sequence[torch.Tensor],
-    all_inputs: Sequence[torch.Tensor],
+    additional_list: Sequence[torch.Tensor | int],
     device: torch.device,
     device_index: int,
-    prev_export_gens: Sequence[torch.Generator | None],
 ) -> tuple[
     tpu_torch_compile.ContextedModule,
     tpu_torch_compile.ContextedModule,
     bool,
 ]:
-  """Builds `cond_fn` and `body_fn` MLIR modules with isolated RNG tracing."""
+  """Traces `body_fn` and `cond_fn` into MLIR modules and detects body RNG.
+
+  Mutates `GraphModule` `get_attr` targets in place when marking embedded
+  constants to avoid cloning subgraphs and re-copying constants D2H per call;
+  `_skip_non_constant_attrs` tracks processed attrs so re-calls stay idempotent.
+  """
+
+  def mark_subgraph_constants() -> None:
+    for subgraph in (body_fn, cond_fn):
+      if isinstance(subgraph, torch.fx.GraphModule):
+        mark_embedded_constants.apply(
+            subgraph, skip_targets=_skip_non_constant_attrs(subgraph)
+        )
+
+  capturing = tpu_torch_compile.is_graph_capture_active()
+  if not capturing:
+    mark_subgraph_constants()
   num_carries = len(carried_list)
-  try:
-    # 1. Trace `body_fn` under an isolated placeholder RNG generator to detect
-    # whether the loop body consumes randomness.
+  all_inputs: list[torch.Tensor | int] = [*carried_list, *additional_list]
+  with execution_mode.set_eager_mode(
+      execution_mode.EagerMode._INTERNAL_COMPILE_FX_GRAPH
+  ):
+    # Defer marking during graph capture so constant creation and isolated
+    # copies do not record capture storages or hit capture copy restrictions.
+    if capturing:
+      mark_subgraph_constants()
+    # 1. Trace `body_fn` under an isolated placeholder RNG generator to
+    # detect whether the loop body consumes randomness.
     body_placeholders, raw_body_out, body_rng_begin, body_rng_end = (
         _trace_subgraph(body_fn, all_inputs, device_index)
     )
@@ -447,10 +546,8 @@ def _build_while_loop_modules_with_rng(
     cond_module = _build_subgraph_mlir(
         "cond_fn", [cond_tensor], cond_placeholders
     )
-    return cond_module, body_module, body_updates_rng
-  finally:
-    for idx, prev_gen in enumerate(prev_export_gens):
-      tpu_torch_compile.set_export_mode_default_device_generator(prev_gen, idx)
+
+  return cond_module, body_module, body_updates_rng
 
 
 @tt_errors.api_name(_API_NAME)
@@ -473,7 +570,6 @@ def _handle_while_loop_impl(
   carried_list, additional_list, device, device_index = _validate_inputs(
       carried_inputs, additional_inputs, mutated_arg_indices
   )
-  all_inputs = carried_list + additional_list
   orig_strides = [t.stride() for t in carried_list]
   orig_is_contiguous = [t.is_contiguous() for t in carried_list]
 
@@ -481,30 +577,23 @@ def _handle_while_loop_impl(
       execution_mode.eager_mode
       == execution_mode.EagerMode._INTERNAL_COMPILE_FX_GRAPH
   )
-  device_count = _device_ops_backend.get_addressable_device_count()
-  prev_export_gens = (
-      [_get_active_export_generator(i) for i in range(device_count)]
-      if in_compile_fx_graph
-      else [None] * device_count
-  )
-  prev_export_gen = prev_export_gens[device_index]
 
+  # Subgraphs are re-traced on each call so captured constants and outer
+  # generator bindings match the active invocation context.
   with torch.accelerator.device_index(device_index):
-    with execution_mode.set_eager_mode(
-        execution_mode.EagerMode._INTERNAL_COMPILE_FX_GRAPH
-    ):
-      cond_module, body_module, body_updates_rng = (
-          _build_while_loop_modules_with_rng(
-              cond_fn,
-              body_fn,
-              carried_list,
-              all_inputs,
-              device,
-              device_index,
-              prev_export_gens,
-          )
+    with _isolated_export_generators(device_index) as prev_export_gen:
+      cond_module, body_module, body_updates_rng = _trace_while_loop_subgraphs(
+          cond_fn,
+          body_fn,
+          carried_list,
+          additional_list,
+          device,
+          device_index,
       )
 
+    additional_tensors = [
+        x for x in additional_list if isinstance(x, torch.Tensor)
+    ]
     if body_updates_rng:
       if in_compile_fx_graph and prev_export_gen is None:
         raise tt_errors.tt_error(
@@ -522,7 +611,7 @@ def _handle_while_loop_impl(
         outer_rng_state = tpu_torch_compile.get_device_state_tensor(outer_gen)
         raw_results = tpu_torch_compile.create_while_loop_op(
             carried_list + [outer_rng_state],
-            additional_list,
+            additional_tensors,
             cond_module,
             body_module,
         )
@@ -530,7 +619,7 @@ def _handle_while_loop_impl(
       user_results = raw_results[:-1]
     else:
       user_results = tpu_torch_compile.create_while_loop_op(
-          carried_list, additional_list, cond_module, body_module
+          carried_list, additional_tensors, cond_module, body_module
       )
 
     restored_results: list[torch.Tensor] = []
@@ -547,6 +636,22 @@ def _handle_while_loop_impl(
     return tuple(restored_results)
 
 
+def _cat_stack_chunks(parts: list[torch.Tensor]) -> torch.Tensor:
+  """Concatenates stacked chunk buffers along the leading step dimension.
+
+  Note: allocating the concatenated output temporarily requires ~2x stacked HBM
+  until `parts` is released by callers.
+  """
+  if parts[0].dtype == torch.float4_e2m1fn_x2:
+    # TODO(b/595652716): Remove the uint8 view workaround once `AtenCatOut`
+    # supports packed `float4_e2m1fn_x2` directly; dim 0 is always the
+    # prepended step axis (never the packed last dim).
+    return torch.cat([p.view(torch.uint8) for p in parts], dim=0).view(
+        torch.float4_e2m1fn_x2
+    )
+  return torch.cat(parts, dim=0)
+
+
 @tt_errors.api_name(_API_NAME)
 def _handle_while_loop_stack_output_impl(
     cond_fn: Callable[..., Any],
@@ -554,14 +659,110 @@ def _handle_while_loop_stack_output_impl(
     carried_inputs: Sequence[Any],
     additional_inputs: Sequence[Any],
 ) -> tuple[torch.Tensor, ...]:
-  """Rejects `while_loop_stack_output` (used by autograd) on TPU."""
-  del cond_fn, body_fn, carried_inputs, additional_inputs
-  raise tt_errors.tt_error(
-      NotImplementedError,
-      "autograd (inputs with requires_grad=True) and stack_output=True are not"
-      " supported on TPU",
-      api_name=_API_NAME,
+  """TPU implementation for `torch.ops.higher_order.while_loop_stack_output`.
+
+  Runs bounded `stablehlo.while` chunks on TPU with power-of-2 doubling
+  chunk sizes until `cond_fn` terminates, then concatenates the per-chunk
+  stacked carry outputs along dim 0. Matches PyTorch's semantics: returns
+  `tuple(c.unsqueeze(0).clone() ...)` for 0 trips and `(N, *carry.shape)` for
+  `N >= 1` trips. Each chunk incurs one host sync (`executed_steps`, `has_more`)
+  to bound total step allocation without knowing trip count statically, and
+  multi-chunk concatenation holds up to ~2x stacked HBM transiently.
+  """
+  if (
+      execution_mode.eager_mode
+      == execution_mode.EagerMode._INTERNAL_COMPILE_FX_GRAPH
+  ):
+    raise tt_errors.tt_error(
+        NotImplementedError,
+        "while_loop_stack_output cannot be traced inside a compiled TPU region",
+        api_name=_API_NAME,
+    )
+
+  carried_list, additional_list, device, device_index = _validate_inputs(
+      carried_inputs, additional_inputs, mutated_arg_indices=""
   )
+  num_carries = len(carried_list)
+  step_bytes = max(1, sum(t.nbytes for t in carried_list))
+  max_chunk_steps = max(
+      1, min(_MAX_STACK_CHUNK_STEPS, _MAX_STACK_CHUNK_BYTES // step_bytes)
+  )
+
+  # Subgraphs are re-traced per call so captured constants stay current.
+  with torch.accelerator.device_index(device_index):
+    with _isolated_export_generators(device_index):
+      cond_module, body_module, body_updates_rng = _trace_while_loop_subgraphs(
+          cond_fn,
+          body_fn,
+          carried_list,
+          additional_list,
+          device,
+          device_index,
+      )
+
+    outer_gen = (
+        _device_ops_backend.get_default_generator(device_index)
+        if body_updates_rng
+        else None
+    )
+
+    chunk_stacks: list[list[torch.Tensor]] = [[] for _ in range(num_carries)]
+    chunk_steps = min(_INITIAL_STACK_CHUNK_STEPS, max_chunk_steps)
+
+    with tpu_torch_compile.MultiGeneratorLocker(
+        [outer_gen] if outer_gen is not None else []
+    ):
+      current_carries = list(carried_list)
+      if outer_gen is not None:
+        current_carries.append(
+            tpu_torch_compile.get_device_state_tensor(outer_gen)
+        )
+
+      additional_tensors = [
+          x for x in additional_list if isinstance(x, torch.Tensor)
+      ]
+      while True:
+        raw_out = tpu_torch_compile.create_while_loop_stack_chunk_op(
+            current_carries,
+            additional_tensors,
+            cond_module,
+            body_module,
+            chunk_steps,
+            num_carries,
+        )
+        executed_steps = int(raw_out[0].item())
+        current_carries = list(raw_out[2:-num_carries])
+        stacked = raw_out[-num_carries:]
+        if executed_steps > 0:
+          for k, buf in enumerate(stacked):
+            chunk_stacks[k].append(
+                buf if executed_steps == chunk_steps else buf[:executed_steps]
+            )
+        # `executed_steps < chunk_steps` means `cond_fn` became False before
+        # hitting the chunk limit, so `has_more` is guaranteed False without a
+        # second host sync.
+        if executed_steps < chunk_steps or not bool(raw_out[1].item()):
+          break
+        chunk_steps = min(chunk_steps * 2, max_chunk_steps)
+
+      if outer_gen is not None:
+        tpu_torch_compile.set_device_state_tensor(
+            outer_gen, current_carries[-1]
+        )
+
+    if not chunk_stacks[0]:
+      return tuple(
+          c.unsqueeze(0).clone(memory_format=torch.contiguous_format)
+          for c in carried_list
+      )
+    if len(chunk_stacks[0]) == 1:
+      # Detach from the larger chunk buffer when only a prefix was filled so
+      # the unused tail HBM can be released immediately.
+      return tuple(
+          parts[0] if executed_steps == chunk_steps else parts[0].clone()
+          for parts in chunk_stacks
+      )
+    return tuple(_cat_stack_chunks(parts) for parts in chunk_stacks)
 
 
 def _register_while_loop_impls() -> None:

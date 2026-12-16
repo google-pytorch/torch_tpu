@@ -65,6 +65,7 @@
 #include "csrc/distributed/handshake.h"
 #include "csrc/eager/device_buffer.h"
 #include "csrc/eager/device_gen_impl.h"
+#include "csrc/eager/graph_capture_state.h"
 #include "csrc/eager/graph_capture_storage.h"
 #include "csrc/eager/tensor_to_buffer.h"
 #include "csrc/eager/traversal.h"
@@ -2722,6 +2723,9 @@ TT_PYBIND11_MODULE(tpu_torch_compile, m) {
         "Returns a tensor with equivalent logical values to the input tensor, "
         "but with the given strides and storage offset, copying "
         "data as necessary.");
+  m.def("is_graph_capture_active", &IsGraphCaptureActive,
+        "Returns whether a TPU graph capture is currently active in this "
+        "process.");
 
   py::native_enum<HandshakeStage>(
       // TODO(b/593055793): Pass GetPyBindHandle(m) directly.

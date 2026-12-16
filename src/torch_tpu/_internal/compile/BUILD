@@ -219,10 +219,12 @@ torch_tpu_py_library(
         ":tpu_torch_compile",
         "//shims/torch:pytorch",
         "//src/torch_tpu/_internal:errors",
+        "//src/torch_tpu/_internal/compile/fx_passes:mark_embedded_constants",
         "//src/torch_tpu/_internal/device:_device_ops_backend",
         "//src/torch_tpu/_internal/execution_mode",
         "//src/torch_tpu/_internal/export",
         "//src/torch_tpu/_internal/sync:sync_lib",
+        "//src/torch_tpu/_internal/utils:fx_utils",
     ],
 )
 
@@ -258,6 +260,7 @@ pybind_extension(
         "//csrc/distributed:handshake",
         "//csrc/eager:device_buffer",
         "//csrc/eager:device_gen_impl",
+        "//csrc/eager:graph_capture_state",
         "//csrc/eager:graph_capture_storage",
         "//csrc/eager:tensor_to_buffer",
         "//csrc/eager:traversal",

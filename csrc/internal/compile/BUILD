@@ -123,6 +123,7 @@ torch_tpu_cc_library(
         "//csrc/distributed:handshake",
         "//csrc/eager:device_buffer",
         "//csrc/eager:device_gen_impl",
+        "//csrc/eager:graph_capture_state",
         "//csrc/eager:graph_capture_storage",
         "//csrc/eager:tensor_to_buffer",
         "//csrc/eager:traversal",

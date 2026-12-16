@@ -28,11 +28,14 @@ import torch
 from torch._subclasses import fake_tensor as fake_tensor_mod
 from torch.fx.experimental import proxy_tensor
 from torch.fx.experimental import symbolic_shapes
+from torch.fx.passes import fake_tensor_prop
 from torch.utils import checkpoint
 from torch_tpu._internal.compile import compiler
+from torch_tpu._internal.compile import debug as tpu_debug
 from torch_tpu._internal.compile import split_compiler
 from torch_tpu._internal.compile import tpu_torch_compile
 from torch_tpu._internal.distributed import collective_ops
+from torch_tpu._internal.distributed import handshake
 from torch_tpu._internal.distributed import spmd_util
 from torch_tpu._internal.utils import test_utils as utils
 from tests import seed_test_utils
@@ -659,7 +662,7 @@ class SplitCompileTest(seed_test_utils.RepeatableTest):
         utils.assert_close(after_compiled, after_eager)
 
   def test_split_graph_subgraph_only_rng_reports_stateful(self):
-    # Verify `_has_tpu_subgraph_rng` alone makes `updates_default_generator_state()`
+    # Verify `has_tpu_subgraph_rng` alone makes `updates_default_generator_state()`
     # True (including across pickle) when no compiled TPU partition uses RNG.
     def cond_only_fn(pred, x):
       shifted = x + 1.0
@@ -719,6 +722,626 @@ class SplitCompileTest(seed_test_utils.RepeatableTest):
           utils.assert_close(after_direct, after_eager)
           utils.assert_close(compiled_cond, eager_cond)
           utils.assert_close(after_compiled, after_eager)
+
+  def test_split_compiler_real_tensors_with_while_loop_stack_output(self):
+    cond_graph = torch.fx.Graph()
+    cs = cond_graph.placeholder("s")
+    ca = cond_graph.placeholder("a")
+    cl = cond_graph.placeholder("lim")
+    del ca
+    cond_graph.output(
+        cond_graph.call_function(torch.ops.aten.lt.Tensor, (cs, cl))
+    )
+    cond_gm = torch.fx.GraphModule(torch.nn.Module(), cond_graph)
+
+    body_graph = torch.fx.Graph()
+    bs = body_graph.placeholder("s")
+    ba = body_graph.placeholder("a")
+    bl = body_graph.placeholder("lim")
+    del bl
+    body_graph.output((
+        body_graph.call_function(torch.ops.aten.add.Scalar, (bs, 1)),
+        body_graph.call_function(torch.ops.aten.add.Scalar, (ba, 1.0)),
+    ))
+    body_gm = torch.fx.GraphModule(torch.nn.Module(), body_graph)
+
+    root_graph = torch.fx.Graph()
+    rs = root_graph.placeholder("s0")
+    rx = root_graph.placeholder("x0")
+    rl = root_graph.placeholder("lim")
+    x_pre = root_graph.call_function(torch.ops.aten.mul.Scalar, (rx, 2.0))
+    cg = root_graph.get_attr("cond")
+    bg = root_graph.get_attr("body")
+    loop = root_graph.call_function(
+        torch.ops.higher_order.while_loop_stack_output,
+        (cg, bg, (rs, x_pre), (rl,)),
+    )
+    stacked = root_graph.call_function(operator.getitem, (loop, 1))
+    total = root_graph.call_function(torch.ops.aten.sum.default, (stacked,))
+    root_graph.output(total)
+
+    root_mod = torch.nn.Module()
+    root_mod.add_module("cond", cond_gm)
+    root_mod.add_module("body", body_gm)
+    root_gm = torch.fx.GraphModule(root_mod, root_graph)
+
+    step_cpu = torch.tensor(0, dtype=torch.int32)
+    x_cpu = torch.tensor([1.0, 2.0], dtype=torch.float32)
+    lim_cpu = torch.tensor(3, dtype=torch.int32)
+    expected = root_gm(step_cpu, x_cpu, lim_cpu)
+
+    executable = split_compiler.SplitCompiler(compiler.StaticCompiler())(
+        root_gm, [step_cpu.to("tpu"), x_cpu.to("tpu"), lim_cpu.to("tpu")]
+    )
+    self.assertNotEmpty(executable.compiled_executables)
+    out = executable(step_cpu.to("tpu"), x_cpu.to("tpu"), lim_cpu.to("tpu"))
+    utils.assert_close(out.cpu(), expected)
+
+  def test_dispatch_stage_handshake_eager_tpu_unique_identifier(self):
+    def eager_only_fn(s0, x0):
+      return torch.ops.higher_order.while_loop_stack_output(
+          lambda s, a: s < 2,
+          lambda s, a: (s + 1, a + 1.0),
+          (s0, x0),
+          (),
+      )
+
+    def mixed_fn(offset: float):
+      def fn(s0, x0):
+        x_pre = x0 * 2.0
+        _, stacked = torch.ops.higher_order.while_loop_stack_output(
+            lambda s, a: s < 2,
+            lambda s, a: (s + 1, a + offset),
+            (s0, x_pre),
+            (),
+        )
+        return stacked[0].sum()
+
+      return fn
+
+    step0 = torch.tensor(0, dtype=torch.int32, device="tpu")
+    x0 = torch.ones((2, 3), dtype=torch.float32, device="tpu")
+
+    seen_ids: list[str] = []
+    with (
+        unittest.mock.patch.object(
+            tpu_torch_compile,
+            "get_handshake_stage_env_var_once",
+            autospec=True,
+            return_value=tpu_torch_compile.HandshakeStage.DISPATCH_STAGE,
+        ),
+        unittest.mock.patch.object(
+            handshake, "should_handshake", autospec=True, return_value=True
+        ),
+        unittest.mock.patch.object(
+            split_compiler,
+            "_submit_handshake",
+            autospec=True,
+            side_effect=lambda uid, *_args: seen_ids.append(uid) or True,
+        ),
+    ):
+      debugs_eager: list[tpu_debug.TpuCompileDebug] = []
+      compiled_eager = torch.compile(
+          eager_only_fn,
+          backend="tpu",
+          fullgraph=True,
+          dynamic=False,
+          options={
+              "serializable": False,
+              "debug_callback": debugs_eager.append,
+          },
+      )
+      out_s, out_stacked = compiled_eager(step0, x0)
+      utils.assert_close(out_s.cpu(), torch.tensor([1, 2], dtype=torch.int32))
+      self.assertEqual(out_stacked.shape, (2, 2, 3))
+      self.assertLen(debugs_eager, 1)
+      (eager_exe,) = debugs_eager[0].compiled_executables
+      self.assertEmpty(eager_exe.compiled_executables)
+      eager_uid = eager_exe.executable_unique_identifier()
+      self.assertStartsWith(eager_uid, "eager_tpu:")
+      self.assertEqual(seen_ids, [eager_uid])
+
+      debugs_a: list[tpu_debug.TpuCompileDebug] = []
+      compiled_a = torch.compile(
+          mixed_fn(1.0),
+          backend="tpu",
+          fullgraph=True,
+          dynamic=False,
+          options={"serializable": False, "debug_callback": debugs_a.append},
+      )
+      out_a = compiled_a(step0, x0)
+      utils.assert_close(out_a.cpu(), torch.tensor(18.0))
+
+      debugs_b: list[tpu_debug.TpuCompileDebug] = []
+      compiled_b = torch.compile(
+          mixed_fn(3.0),
+          backend="tpu",
+          fullgraph=True,
+          dynamic=False,
+          options={"serializable": False, "debug_callback": debugs_b.append},
+      )
+      out_b = compiled_b(step0, x0)
+      utils.assert_close(out_b.cpu(), torch.tensor(30.0))
+
+      (exe_a,) = debugs_a[0].compiled_executables
+      (exe_b,) = debugs_b[0].compiled_executables
+      self.assertNotEmpty(exe_a.compiled_executables)
+      self.assertNotEmpty(exe_b.compiled_executables)
+      uid_a = exe_a.executable_unique_identifier()
+      uid_b = exe_b.executable_unique_identifier()
+      self.assertNotEqual(uid_a, uid_b)
+      self.assertIn("eager_tpu:", uid_a)
+      self.assertIn("eager_tpu:", uid_b)
+      # `mixed_fn` compiles a prefix before and suffix after the EAGER_TPU op,
+      # so the eager UID must sit between the two compiled submodule UIDs.
+      pre_uid, post_uid = (
+          exe.executable_unique_identifier()
+          for exe in exe_a.compiled_executables
+      )
+      self.assertLess(uid_a.index(pre_uid), uid_a.index("eager_tpu:"))
+      self.assertLess(uid_a.index("eager_tpu:"), uid_a.index(post_uid))
+
+      restored_a = pickle.loads(pickle.dumps(exe_a))
+      self.assertEqual(restored_a.executable_unique_identifier(), uid_a)
+
+  def test_dispatch_stage_recompile_eager_tpu_shared_constants(self):
+    step0 = torch.tensor(0, dtype=torch.int32, device="tpu")
+    x0 = torch.tensor([1.0, 2.0], dtype=torch.float32, device="tpu")
+    lim = torch.tensor(3, dtype=torch.int32, device="tpu")
+
+    # (a) Dynamo lifts `torch.tensor(..., device="tpu")` into `get_attr` +
+    # `lift_fresh_copy`; sharing it between CPU and EAGER_TPU passes a
+    # CPU-moved tensor into EAGER_TPU on DISPATCH_STAGE recompile.
+    def dynamo_shared_fn(s0, a0, m):
+      c = torch.tensor([1.0, 2.0], dtype=torch.float32, device=a0.device)
+      _, stacked = torch.ops.higher_order.while_loop_stack_output(
+          lambda s, a, lim_inner, bias: s < lim_inner,
+          lambda s, a, lim_inner, bias: (s + 1, a + bias),
+          (s0, a0),
+          (m, c),
+      )
+      return c.cpu(), stacked + c
+
+    exp_c_cpu, exp_stacked = dynamo_shared_fn(step0.cpu(), x0.cpu(), lim.cpu())
+    handshake_return = [True]
+    debugs: list[tpu_debug.TpuCompileDebug] = []
+    recorded_exe_args: list[tuple[Any, ...]] = []
+    orig_split_call = split_compiler._SplitCompiledExecutable.__call__
+
+    def spy_split_call(exe_self, *call_args, **call_kwargs):
+      recorded_exe_args.append(call_args)
+      return orig_split_call(exe_self, *call_args, **call_kwargs)
+
+    with (
+        unittest.mock.patch.object(
+            tpu_torch_compile,
+            "get_handshake_stage_env_var_once",
+            autospec=True,
+            return_value=tpu_torch_compile.HandshakeStage.DISPATCH_STAGE,
+        ),
+        unittest.mock.patch.object(
+            handshake, "should_handshake", autospec=True, return_value=True
+        ),
+        unittest.mock.patch.object(
+            split_compiler,
+            "_submit_handshake",
+            autospec=True,
+            side_effect=lambda *_args: handshake_return[0],
+        ),
+        unittest.mock.patch.object(
+            split_compiler._SplitCompiledExecutable,
+            "__call__",
+            autospec=True,
+            side_effect=spy_split_call,
+        ),
+    ):
+      compiled_fn = torch.compile(
+          dynamo_shared_fn,
+          backend="tpu",
+          fullgraph=True,
+          dynamic=False,
+          options={
+              "serializable": False,
+              "debug_callback": debugs.append,
+          },
+      )
+      out_c_cpu, out_stacked = compiled_fn(step0, x0, lim)
+      utils.assert_close(out_c_cpu, exp_c_cpu)
+      utils.assert_close(out_stacked.cpu(), exp_stacked)
+
+      (orig_exe,) = debugs[0].compiled_executables
+      self.assertIn("eager_tpu:", orig_exe.executable_unique_identifier())
+      pickled_bytes = pickle.dumps(orig_exe)
+
+      handshake_return[0] = False
+      recompiled_c_cpu, recompiled_stacked = compiled_fn(step0, x0, lim)
+      utils.assert_close(recompiled_c_cpu, exp_c_cpu)
+      utils.assert_close(recompiled_stacked.cpu(), exp_stacked)
+      self.assertIn("eager_tpu:", orig_exe.executable_unique_identifier())
+
+      restored_exe = pickle.loads(pickled_bytes)
+      pickled_c_cpu, pickled_stacked = restored_exe(*recorded_exe_args[0])
+      utils.assert_close(pickled_c_cpu, exp_c_cpu)
+      utils.assert_close(pickled_stacked.cpu(), exp_stacked)
+      self.assertIn("eager_tpu:", restored_exe.executable_unique_identifier())
+
+      # (b) Direct `get_attr` shared between a CPU copy and an EAGER_TPU
+      # addition without `lift_fresh_copy`.
+      bias_tpu = torch.tensor([1.0, 2.0], dtype=torch.float32, device="tpu")
+      torch.accelerator.synchronize()
+
+      def make_direct_cond():
+        cg = torch.fx.Graph()
+        cs, ca, cm, cb = (
+            cg.placeholder("s"),
+            cg.placeholder("a"),
+            cg.placeholder("m"),
+            cg.placeholder("b"),
+        )
+        del ca, cb
+        cg.output(cg.call_function(torch.ops.aten.lt.Tensor, (cs, cm)))
+        return torch.fx.GraphModule(torch.nn.Module(), cg)
+
+      def make_direct_body():
+        bg = torch.fx.Graph()
+        bs, ba, bm, bb = (
+            bg.placeholder("s"),
+            bg.placeholder("a"),
+            bg.placeholder("m"),
+            bg.placeholder("b"),
+        )
+        del bm
+        bg.output((
+            bg.call_function(torch.ops.aten.add.Scalar, (bs, 1)),
+            bg.call_function(torch.ops.aten.add.Tensor, (ba, bb)),
+        ))
+        return torch.fx.GraphModule(torch.nn.Module(), bg)
+
+      root_mod = torch.nn.Module()
+      root_mod.register_buffer("bias_const", bias_tpu)
+      root_mod.add_module("cond_fn", make_direct_cond())
+      root_mod.add_module("body_fn", make_direct_body())
+      dg = torch.fx.Graph()
+      ds0 = dg.placeholder("s0")
+      dx0 = dg.placeholder("x0")
+      dm = dg.placeholder("m")
+      dbias = dg.get_attr("bias_const")
+      dloop = dg.call_function(
+          torch.ops.higher_order.while_loop_stack_output,
+          (
+              dg.get_attr("cond_fn"),
+              dg.get_attr("body_fn"),
+              (ds0, dx0),
+              (dm, dbias),
+          ),
+      )
+      dstacked = dg.call_function(operator.getitem, (dloop, 1))
+      d_cpu = dg.call_function(
+          torch.ops.aten._to_copy.default,
+          (dbias,),
+          {"device": torch.device("cpu")},
+      )
+      d_out = dg.call_function(torch.ops.aten.add.Tensor, (dstacked, dbias))
+      dg.output((d_cpu, d_out))
+      direct_gm = torch.fx.GraphModule(root_mod, dg)
+
+      with torch._subclasses.fake_tensor.FakeTensorMode(
+          shape_env=symbolic_shapes.ShapeEnv()
+      ) as fake_mode:
+        fake_step0 = fake_mode.from_tensor(step0, static_shapes=True)
+        fake_x0 = fake_mode.from_tensor(x0, static_shapes=True)
+        fake_lim = fake_mode.from_tensor(lim, static_shapes=True)
+        fake_bias = fake_mode.from_tensor(bias_tpu, static_shapes=True)
+        direct_gm.register_buffer("bias_const", fake_bias)
+        fake_tensor_prop.FakeTensorProp(direct_gm, mode=fake_mode).propagate(
+            fake_step0, fake_x0, fake_lim
+        )
+        direct_gm.register_buffer("bias_const", bias_tpu)
+        direct_devices = split_compiler._assign_devices(direct_gm.graph)
+        self.assertEqual(direct_devices[dbias], split_compiler._Device.CPU)
+        self.assertEqual(
+            direct_devices[d_out], split_compiler._Device.EAGER_TPU
+        )
+        handshake_return[0] = True
+        direct_exe = split_compiler.SplitCompiler(compiler.StaticCompiler())(
+            direct_gm, (fake_step0, fake_x0, fake_lim)
+        )
+      pickled_direct = pickle.dumps(direct_exe)
+      handshake_return[0] = False
+      direct_c_cpu, direct_stacked = direct_exe(step0, x0, lim)
+      utils.assert_close(direct_c_cpu, exp_c_cpu)
+      utils.assert_close(direct_stacked.cpu(), exp_stacked)
+
+      restored_direct = pickle.loads(pickled_direct)
+      restored_c_cpu, restored_stacked = restored_direct(step0, x0, lim)
+      utils.assert_close(restored_c_cpu, exp_c_cpu)
+      utils.assert_close(restored_stacked.cpu(), exp_stacked)
+
+  def test_dispatch_stage_recompile_zero_tensor_inputs_eager_tpu(self):
+    def fn():
+      s0 = torch.tensor(0, dtype=torch.int32, device="tpu")
+      x0 = torch.tensor([1.0, 2.0], dtype=torch.float32, device="tpu")
+      _, stacked = torch.ops.higher_order.while_loop_stack_output(
+          lambda s, a: s < 3,
+          lambda s, a: (s + 1, a + 1.0),
+          (s0, x0),
+          (),
+      )
+      return stacked[0] + stacked[-1] + 1.0
+
+    # Expected: iter 0 = [2, 3], iter 2 = [4, 5], + 1 = [7, 9].
+    exp_out = torch.tensor([7.0, 9.0], dtype=torch.float32)
+    handshake_return = [True]
+    debugs: list[tpu_debug.TpuCompileDebug] = []
+    with (
+        unittest.mock.patch.object(
+            tpu_torch_compile,
+            "get_handshake_stage_env_var_once",
+            autospec=True,
+            return_value=tpu_torch_compile.HandshakeStage.DISPATCH_STAGE,
+        ),
+        unittest.mock.patch.object(
+            handshake, "should_handshake", autospec=True, return_value=True
+        ),
+        unittest.mock.patch.object(
+            split_compiler,
+            "_submit_handshake",
+            autospec=True,
+            side_effect=lambda *_args: handshake_return[0],
+        ),
+    ):
+      compiled_fn = torch.compile(
+          fn,
+          backend="tpu",
+          fullgraph=True,
+          dynamic=False,
+          options={
+              "serializable": False,
+              "debug_callback": debugs.append,
+          },
+      )
+      out = compiled_fn()
+      utils.assert_close(out.cpu(), exp_out)
+
+      (orig_exe,) = debugs[0].compiled_executables
+      self.assertNotEmpty(orig_exe.compiled_executables)
+      pickled_bytes = pickle.dumps(orig_exe)
+
+      orig_fake_mode_init = fake_tensor_mod.FakeTensorMode.__init__
+      orig_matches_fake_mode = split_compiler._matches_fake_mode  # pylint: disable=protected-access
+      match_results: list[bool] = []
+
+      def spy_matches_fake_mode(val, fake_mode):
+        matched = orig_matches_fake_mode(val, fake_mode)
+        match_results.append(matched)
+        return matched
+
+      handshake_return[0] = False
+      with (
+          unittest.mock.patch.object(
+              fake_tensor_mod.FakeTensorMode,
+              "__init__",
+              autospec=True,
+              side_effect=orig_fake_mode_init,
+          ) as fake_mode_init_spy,
+          unittest.mock.patch.object(
+              split_compiler,
+              "_matches_fake_mode",
+              autospec=True,
+              side_effect=spy_matches_fake_mode,
+          ),
+      ):
+        (recompiled_out,) = orig_exe()
+        utils.assert_close(recompiled_out.cpu(), exp_out)
+        self.assertEqual(fake_mode_init_spy.call_count, 0)
+        self.assertNotEmpty(match_results)
+        self.assertTrue(all(match_results))
+
+        match_results.clear()
+        restored_exe = pickle.loads(pickled_bytes)
+        fake_mode_init_spy.reset_mock()
+        (pickled_out,) = restored_exe()
+        utils.assert_close(pickled_out.cpu(), exp_out)
+        # `_RecompileFn.__call__` allocates 1 `FakeTensorMode` for unpickling,
+        # and `_compile_graph` reuses it without allocating a fallback mode.
+        self.assertEqual(fake_mode_init_spy.call_count, 1)
+        self.assertNotEmpty(match_results)
+        self.assertTrue(all(match_results))
+
+  def test_updates_default_generator_state_tracks_eager_tpu_rng(self):
+    step0 = torch.tensor(0, dtype=torch.int32, device="tpu")
+    x0 = torch.ones((2, 3), dtype=torch.float32, device="tpu")
+
+    def rng_fn(s0, a0):
+      return torch.ops.higher_order.while_loop_stack_output(
+          lambda s, a: s < 2,
+          lambda s, a: (s + 1, a + torch.rand_like(a)),
+          (s0, a0),
+          (),
+      )
+
+    def det_fn(s0, a0):
+      return torch.ops.higher_order.while_loop_stack_output(
+          lambda s, a: s < 2,
+          lambda s, a: (s + 1, a + 1.0),
+          (s0, a0),
+          (),
+      )
+
+    rng_debugs: list[tpu_debug.TpuCompileDebug] = []
+    det_debugs: list[tpu_debug.TpuCompileDebug] = []
+    torch.compile(
+        rng_fn,
+        backend="tpu",
+        fullgraph=True,
+        dynamic=False,
+        options={"serializable": False, "debug_callback": rng_debugs.append},
+    )(step0, x0)
+    torch.compile(
+        det_fn,
+        backend="tpu",
+        fullgraph=True,
+        dynamic=False,
+        options={"serializable": False, "debug_callback": det_debugs.append},
+    )(step0, x0)
+
+    (rng_exe,) = rng_debugs[0].compiled_executables
+    (det_exe,) = det_debugs[0].compiled_executables
+    self.assertEmpty(rng_exe.compiled_executables)
+    self.assertTrue(rng_exe.updates_default_generator_state())
+    orig_pickle_split_gm = split_compiler._pickle_split_gm  # pylint: disable=protected-access
+    with unittest.mock.patch.object(
+        split_compiler,
+        "_pickle_split_gm",
+        autospec=True,
+        side_effect=orig_pickle_split_gm,
+    ) as pickle_spy:
+      pickled_rng_bytes = pickle.dumps(rng_exe)
+    pickle_spy.assert_called_once_with(rng_exe._split_gm)  # pylint: disable=protected-access
+    restored_rng_exe = pickle.loads(pickled_rng_bytes)
+    self.assertTrue(restored_rng_exe.updates_default_generator_state())
+    self.assertFalse(det_exe.updates_default_generator_state())
+
+  @utils.skip_if_torch_lt(
+      (2, 11),
+      require_attr="_functorch._activation_offloading.offload_ops",
+  )
+  def test_split_compiler_executes_offloaded_unbacked_placeholder_reload(self):
+    shape_env = symbolic_shapes.ShapeEnv()
+    with torch._subclasses.fake_tensor.FakeTensorMode(
+        shape_env=shape_env
+    ) as fake_mode:
+      u0 = shape_env.create_unbacked_symint()
+      cpu_offloaded = torch.empty((u0, 4), dtype=torch.float32, device="cpu")
+      cpu_head = torch.empty((1, 4), dtype=torch.float32, device="cpu")
+      cpu_view = torch.empty((4,), dtype=torch.float32, device="cpu")
+      tpu_head = torch.empty((4,), dtype=torch.float32, device="tpu")
+      tpu_full = torch.empty((u0, 4), dtype=torch.float32, device="tpu")
+
+    g = torch.fx.Graph()
+    p_offloaded = g.placeholder("offloaded")
+    p_offloaded.meta["val"] = cpu_offloaded
+    head = g.call_function(torch.ops.aten.slice.Tensor, (p_offloaded, 0, 0, 1))
+    head.meta["val"] = cpu_head
+    head_view = g.call_function(torch.ops.aten.view.default, (head, [4]))
+    head_view.meta["val"] = cpu_view
+    waited_head = g.call_function(
+        torch.ops.ao.wait_tensor.default, (head_view,)
+    )
+    waited_head.meta["val"] = cpu_view
+    reloaded_head = g.call_function(
+        torch.ops.ao.reload.default, (waited_head, torch.device("tpu"))
+    )
+    reloaded_head.meta["val"] = tpu_head
+    head_suffix = g.call_function(
+        torch.ops.aten.add.Scalar, (reloaded_head, 1.0)
+    )
+    head_suffix.meta["val"] = tpu_head
+
+    reloaded_full = g.call_function(
+        torch.ops.ao.reload.default, (p_offloaded, torch.device("tpu"))
+    )
+    reloaded_full.meta["val"] = tpu_full
+    full_plus = g.call_function(torch.ops.aten.add.Scalar, (reloaded_full, 2.0))
+    full_plus.meta["val"] = tpu_full
+    g.output((head_suffix, full_plus))
+    gm = torch.fx.GraphModule(torch.nn.Module(), g)
+    del fake_mode
+
+    src = torch.arange(12, dtype=torch.float32).reshape(3, 4).to("tpu")
+    offloaded = torch.ops.ao.offload(src)
+    exe = split_compiler.SplitCompiler(compiler.StaticCompiler())(
+        gm, (offloaded,)
+    )
+    self.assertLen(exe.compiled_executables, 1)
+    out_head, out_full = exe(offloaded)
+    utils.assert_close(out_head.cpu(), src[0].cpu() + 1.0)
+    utils.assert_close(out_full.cpu(), src.cpu() + 2.0)
+
+  def test_eager_tpu_fp4_views_into_compiled_partition(self):
+    def fn_views(s0, x_small, x_3d):
+      def cond_small(s, a):
+        del a
+        return s < 3
+
+      def body_small(s, a):
+        return s + 1, a.clone()
+
+      _, stacked_small = torch.ops.higher_order.while_loop_stack_output(
+          cond_small, body_small, (s0, x_small), ()
+      )
+      torch._check(stacked_small.shape[0] >= 2)
+      # Shape (1, 4) with non-canonical size-1 stride (8, 1) and offset 8.
+      sliced = stacked_small[:, 0, :][1:2]
+      # 0-element (0, 4) with non-canonical stride (8, 1) and offset 8.
+      empty_sliced = stacked_small[:, 0, :][1:1]
+
+      def cond_3d(s, a):
+        del a
+        return s < 3
+
+      def body_3d(s, a):
+        return s + 1, a.clone()
+
+      _, stacked_3d = torch.ops.higher_order.while_loop_stack_output(
+          cond_3d, body_3d, (s0, x_3d), ()
+      )
+      torch._check(stacked_3d.shape[0] >= 2)
+      # Shape (3, 2, 4) with transposed strides (4, 12, 1) and offset 24.
+      transposed = stacked_3d.transpose(1, 2)[1]
+
+      return (
+          sliced.view(torch.uint8) + 1,
+          empty_sliced.view(torch.uint8) + 1,
+          transposed.view(torch.uint8) + 1,
+      )
+
+    raw_small = torch.arange(8, dtype=torch.uint8).reshape(2, 4)
+    raw_3d = torch.arange(24, dtype=torch.uint8).reshape(2, 3, 4)
+    x_small = raw_small.view(torch.float4_e2m1fn_x2).to("tpu")
+    x_3d = raw_3d.view(torch.float4_e2m1fn_x2).to("tpu")
+    s0 = torch.tensor(0, dtype=torch.int32, device="tpu")
+
+    exp_sliced, exp_empty, exp_transposed = fn_views(s0, x_small, x_3d)
+    debugs: list[tpu_debug.TpuCompileDebug] = []
+    compiled_fn = torch.compile(
+        fn_views,
+        backend="tpu",
+        fullgraph=True,
+        dynamic=False,
+        options={"serializable": False, "debug_callback": debugs.append},
+    )
+    out_sliced, out_empty, out_transposed = compiled_fn(s0, x_small, x_3d)
+    self.assertEqual(out_sliced.shape, (1, 4))
+    self.assertEqual(out_empty.shape, (0, 4))
+    self.assertEqual(out_transposed.shape, (3, 2, 4))
+    self.assertTrue(torch.equal(out_sliced.cpu(), exp_sliced.cpu()))
+    self.assertTrue(torch.equal(out_empty.cpu(), exp_empty.cpu()))
+    self.assertTrue(torch.equal(out_transposed.cpu(), exp_transposed.cpu()))
+    (split_exe,) = debugs[0].compiled_executables
+    self.assertNotEmpty(split_exe.compiled_executables)
+
+    # Zero-offset size-1 stride mismatch keeps using `force_strides` alias path.
+    base_u8 = torch.arange(4, dtype=torch.uint8).reshape(1, 4)
+    fp4_tpu = base_u8.view(torch.float4_e2m1fn_x2).to("tpu")
+    wrapper = split_compiler._WrapperModule(  # pylint: disable=protected-access
+        lambda t: (t,),
+        unwrap_singleton_tuple=True,
+        eager_tpu_arg_layouts=[(0, (16, 1), None)],
+    )
+    orig_force_strides = tpu_torch_compile.force_strides
+    with unittest.mock.patch.object(
+        tpu_torch_compile,
+        "force_strides",
+        autospec=True,
+        side_effect=orig_force_strides,
+    ) as force_spy:
+      out_alias = wrapper(fp4_tpu)
+    force_spy.assert_called_once()
+    self.assertEqual(out_alias.shape, (1, 4))
+    self.assertEqual(out_alias.stride(), (16, 1))
+    self.assertEqual(out_alias.storage_offset(), 0)
+    self.assertTrue(torch.equal(out_alias.view(torch.uint8).cpu(), base_u8))
 
 
 class SplitCompileHermeticTest(seed_test_utils.RepeatableTest):
@@ -1238,6 +1861,584 @@ class SplitCompileHermeticTest(seed_test_utils.RepeatableTest):
         self.assertIs(type(got), _PicklablePairOutput)
         utils.assert_close(got.sum, exp_sum)
         utils.assert_close(got.diff, exp_diff)
+
+  def test_assign_devices_partitions_while_loop_stack_output_and_unbacked(self):
+    fake_mode = torch._subclasses.fake_tensor.FakeTensorMode(
+        shape_env=torch.fx.experimental.symbolic_shapes.ShapeEnv()
+    )
+    with fake_mode:
+      u0 = fake_mode.shape_env.create_unbacked_symint()
+      tpu_x = torch.empty((3, 3), device="tpu")
+      tpu_stacked = torch.empty((u0, 3, 3), device="tpu")
+      tpu_static = torch.empty((3, 3), device="tpu")
+      cpu_x = torch.empty((3, 3), device="cpu")
+      cpu_stacked = torch.empty((u0, 3, 3), device="cpu")
+
+    graph = torch.fx.Graph()
+    p_tpu = graph.placeholder("x")
+    p_tpu.meta["val"] = tpu_x
+    p_cpu = graph.placeholder("c")
+    p_cpu.meta["val"] = cpu_x
+    cond = graph.get_attr("cond")
+    body = graph.get_attr("body")
+
+    prefix = graph.call_function(torch.ops.aten.add.Tensor, (p_tpu, 1.0))
+    prefix.meta["val"] = tpu_x
+    tpu_loop = graph.call_function(
+        torch.ops.higher_order.while_loop_stack_output,
+        (cond, body, (prefix,), ()),
+    )
+    tpu_loop.meta["val"] = (tpu_stacked,)
+    tpu_item = graph.call_function(operator.getitem, (tpu_loop, 0))
+    tpu_item.meta["val"] = tpu_stacked
+    tpu_sel = graph.call_function(torch.ops.aten.select.int, (tpu_item, 0, -1))
+    tpu_sel.meta["val"] = tpu_static
+    tpu_sym = graph.call_function(torch.ops.aten.sym_size.int, (tpu_item, 0))
+    tpu_sym.meta["val"] = u0
+    tpu_to_cpu = graph.call_function(
+        torch.ops.aten._to_copy.default,
+        (tpu_item,),
+        {"device": torch.device("cpu")},
+    )
+    tpu_to_cpu.meta["val"] = cpu_stacked
+    suffix = graph.call_function(torch.ops.aten.mul.Tensor, (tpu_sel, 2.0))
+    suffix.meta["val"] = tpu_static
+    cpu_loop = graph.call_function(
+        torch.ops.higher_order.while_loop_stack_output,
+        (cond, body, (p_cpu,), ()),
+    )
+    cpu_loop.meta["val"] = (cpu_stacked,)
+    outputs = [suffix, tpu_sym, tpu_to_cpu, cpu_loop]
+    graph.output(tuple(outputs))
+
+    devices = split_compiler._assign_devices(graph)
+    self.assertEqual(devices[prefix], split_compiler._Device.TPU)
+    self.assertEqual(devices[tpu_loop], split_compiler._Device.EAGER_TPU)
+    self.assertEqual(devices[tpu_item], split_compiler._Device.EAGER_TPU)
+    self.assertEqual(devices[tpu_sel], split_compiler._Device.EAGER_TPU)
+    self.assertEqual(devices[tpu_sym], split_compiler._Device.EAGER_TPU)
+    self.assertEqual(devices[tpu_to_cpu], split_compiler._Device.CPU)
+    self.assertEqual(devices[suffix], split_compiler._Device.TPU)
+    self.assertEqual(devices[cpu_loop], split_compiler._Device.CPU)
+
+    # Placeholders seed `tpu_unbacked_symbols` for TPU tensors (even when the
+    # same symbol also appears on a CPU tensor placeholder) and bare SymInts,
+    # while excluding unbacked symbols originating solely from CPU placeholders.
+    with fake_mode:
+      u_tpu = fake_mode.shape_env.create_unbacked_symint()
+      u_bare_tpu = fake_mode.shape_env.create_unbacked_symint()
+      u_cpu = fake_mode.shape_env.create_unbacked_symint()
+      u_shared = fake_mode.shape_env.create_unbacked_symint()
+      tpu_unbacked_in = torch.empty((u_tpu, 3), device="tpu")
+      tpu_unbacked_out = torch.empty((u_tpu, 3), device="tpu")
+      cpu_unbacked_in = torch.empty((u_cpu, 3), device="cpu")
+      tpu_shared_in = torch.empty((u_shared, 3), device="tpu")
+      tpu_shared_out = torch.empty((u_shared, 3), device="tpu")
+      cpu_shared_in = torch.empty((u_shared, 3), device="cpu")
+      tpu_vec = torch.empty((2, 3), device="tpu")
+
+    ph_graph = torch.fx.Graph()
+    ph_tpu = ph_graph.placeholder("tpu_unbacked")
+    ph_tpu.meta["val"] = tpu_unbacked_in
+    ph_u_tpu = ph_graph.placeholder("u_tpu")
+    ph_u_tpu.meta["val"] = u_bare_tpu
+    ph_cpu = ph_graph.placeholder("cpu_unbacked")
+    ph_cpu.meta["val"] = cpu_unbacked_in
+    ph_u_cpu = ph_graph.placeholder("u_cpu")
+    ph_u_cpu.meta["val"] = u_cpu
+    ph_tpu_shared = ph_graph.placeholder("tpu_shared")
+    ph_tpu_shared.meta["val"] = tpu_shared_in
+    ph_cpu_shared = ph_graph.placeholder("cpu_shared")
+    ph_cpu_shared.meta["val"] = cpu_shared_in
+    ph_tpu_vec = ph_graph.placeholder("tpu_vec")
+    ph_tpu_vec.meta["val"] = tpu_vec
+
+    tpu_unbacked_op = ph_graph.call_function(
+        torch.ops.aten.add.Tensor, (ph_tpu, 1.0)
+    )
+    tpu_unbacked_op.meta["val"] = tpu_unbacked_out
+    shared_tpu_op = ph_graph.call_function(
+        torch.ops.aten.add.Tensor, (ph_tpu_shared, 1.0)
+    )
+    shared_tpu_op.meta["val"] = tpu_shared_out
+    bare_tpu_sym_op = ph_graph.call_function(
+        torch.ops.aten.mul.Tensor, (ph_tpu_vec, ph_u_tpu)
+    )
+    bare_tpu_sym_op.meta["val"] = tpu_vec
+    bare_cpu_sym_op = ph_graph.call_function(
+        torch.ops.aten.mul.Tensor, (ph_tpu_vec, ph_u_cpu)
+    )
+    bare_cpu_sym_op.meta["val"] = tpu_vec
+    pure_tpu_sym = ph_graph.call_function(operator.add, (ph_u_tpu, 1))
+    pure_tpu_sym.meta["val"] = u_bare_tpu
+    pure_cpu_sym = ph_graph.call_function(operator.add, (ph_u_cpu, 1))
+    pure_cpu_sym.meta["val"] = u_cpu
+    ph_graph.output((
+        tpu_unbacked_op,
+        shared_tpu_op,
+        bare_tpu_sym_op,
+        bare_cpu_sym_op,
+        pure_tpu_sym,
+        pure_cpu_sym,
+    ))
+
+    ph_devices = split_compiler._assign_devices(ph_graph)
+    self.assertEqual(
+        ph_devices[tpu_unbacked_op], split_compiler._Device.EAGER_TPU
+    )
+    self.assertEqual(
+        ph_devices[shared_tpu_op], split_compiler._Device.EAGER_TPU
+    )
+    self.assertEqual(
+        ph_devices[bare_tpu_sym_op], split_compiler._Device.EAGER_TPU
+    )
+    self.assertEqual(ph_devices[pure_tpu_sym], split_compiler._Device.EAGER_TPU)
+    self.assertEqual(ph_devices[bare_cpu_sym_op], split_compiler._Device.TPU)
+    self.assertIsNone(ph_devices[pure_cpu_sym])
+
+  def test_submod_compiler_reuses_fake_meta_for_eager_tpu_submod(self):
+    fake_mode = torch._subclasses.fake_tensor.FakeTensorMode()
+    with fake_mode:
+      expected_out = torch.empty((2, 3), device="tpu")
+
+    child_graph = torch.fx.Graph()
+    px = child_graph.placeholder("x")
+    executed: list[bool] = []
+    # Reusing `meta["val"]` skips re-running the eager-TPU submodule.
+    bad = child_graph.call_function(
+        lambda t: executed.append(True) or t,
+        (px,),
+    )
+    bad.meta["val"] = expected_out
+    child_graph.output(bad)
+    child = torch.fx.GraphModule(torch.nn.Module(), child_graph)
+
+    parent_graph = torch.fx.Graph()
+    parent_x = parent_graph.placeholder("x")
+    parent_out = parent_graph.call_module("submod_0", (parent_x,))
+    parent_graph.output(parent_out)
+    parent = torch.fx.GraphModule({"submod_0": child}, parent_graph)
+
+    compiled_calls = []
+    submod_compiler = split_compiler._SubmodCompiler(
+        parent,
+        lambda gm, args, module_name=None: compiled_calls.append(gm) or gm,
+        fake_mode,
+        eager_tpu_submods={"submod_0"},
+    )
+    out = submod_compiler.run(torch.ones((2, 3)))
+    self.assertIs(out, expected_out)
+    self.assertEmpty(executed)
+    self.assertEmpty(compiled_calls)
+
+  @utils.skip_if_torch_lt(
+      (2, 11),
+      require_attr="_functorch._activation_offloading.offload_ops",
+  )
+  def test_assign_devices_keeps_eager_tpu_pinned_host_and_reload_in_eager_tpu(
+      self,
+  ):
+    shape_env = symbolic_shapes.ShapeEnv()
+    with torch._subclasses.fake_tensor.FakeTensorMode(
+        shape_env=shape_env
+    ) as fake_mode:
+      u0 = shape_env.create_unbacked_symint()
+      tpu_step = torch.empty((), dtype=torch.int32, device="tpu")
+      tpu_x = torch.empty((4,), dtype=torch.float32, device="tpu")
+      tpu_stacked = torch.empty((u0, 4), dtype=torch.float32, device="tpu")
+      cpu_offloaded = torch.empty((u0, 4), dtype=torch.float32, device="cpu")
+      cpu_head = torch.empty((1, 4), dtype=torch.float32, device="cpu")
+      cpu_view = torch.empty((4,), dtype=torch.float32, device="cpu")
+      tpu_reloaded = torch.empty((4,), dtype=torch.float32, device="tpu")
+
+    root = torch.nn.Module()
+    cg = torch.fx.Graph()
+    cs, ca = cg.placeholder("s"), cg.placeholder("a")
+    del ca
+    cp = cg.call_function(torch.ops.aten.lt.Scalar, (cs, 2))
+    cg.output(cp)
+    root.add_module("cond", torch.fx.GraphModule(torch.nn.Module(), cg))
+    bg = torch.fx.Graph()
+    bs, ba = bg.placeholder("s"), bg.placeholder("a")
+    bg.output((
+        bg.call_function(torch.ops.aten.add.Scalar, (bs, 1)),
+        bg.call_function(torch.ops.aten.add.Scalar, (ba, 1.0)),
+    ))
+    root.add_module("body", torch.fx.GraphModule(torch.nn.Module(), bg))
+
+    g = torch.fx.Graph()
+    p_s = g.placeholder("s0")
+    p_s.meta["val"] = tpu_step
+    p_x = g.placeholder("x0")
+    p_x.meta["val"] = tpu_x
+    loop = g.call_function(
+        torch.ops.higher_order.while_loop_stack_output,
+        (g.get_attr("cond"), g.get_attr("body"), (p_s, p_x), ()),
+    )
+    loop.meta["val"] = (tpu_step, tpu_stacked)
+    stacked = g.call_function(operator.getitem, (loop, 1))
+    stacked.meta["val"] = tpu_stacked
+    offloaded = g.call_function(torch.ops.ao.offload.default, (stacked,))
+    offloaded.meta["val"] = cpu_offloaded
+    # Static-shaped view drops `u0`; `eager_tpu_pinned_host` must still keep the
+    # view, `wait_tensor`, and `reload` in `_Device.EAGER_TPU`.
+    head = g.call_function(torch.ops.aten.slice.Tensor, (offloaded, 0, 0, 1))
+    head.meta["val"] = cpu_head
+    head_view = g.call_function(torch.ops.aten.view.default, (head, [4]))
+    head_view.meta["val"] = cpu_view
+    waited = g.call_function(
+        torch.ops.ao.wait_tensor.default, (head_view, head_view, head_view)
+    )
+    waited.meta["val"] = cpu_view
+    reloaded = g.call_function(
+        torch.ops.ao.reload.default, (waited, torch.device("tpu"))
+    )
+    reloaded.meta["val"] = tpu_reloaded
+    suffix = g.call_function(torch.ops.aten.add.Scalar, (reloaded, 1.0))
+    suffix.meta["val"] = tpu_reloaded
+    static_offload = g.call_function(torch.ops.ao.offload.default, (p_x,))
+    static_offload.meta["val"] = cpu_view
+    g.output((suffix, static_offload))
+    gm = torch.fx.GraphModule(root, g)
+    del fake_mode
+
+    devices = split_compiler._assign_devices(gm.graph)
+    self.assertEqual(devices[static_offload], split_compiler._Device.TPU)
+    self.assertEqual(devices[offloaded], split_compiler._Device.EAGER_TPU)
+    self.assertEqual(devices[head], split_compiler._Device.EAGER_TPU)
+    self.assertEqual(devices[head_view], split_compiler._Device.EAGER_TPU)
+    self.assertEqual(devices[waited], split_compiler._Device.EAGER_TPU)
+    self.assertEqual(devices[reloaded], split_compiler._Device.EAGER_TPU)
+    self.assertEqual(devices[suffix], split_compiler._Device.TPU)
+
+  @utils.skip_if_torch_lt(
+      (2, 11),
+      require_attr="_functorch._activation_offloading.offload_ops",
+  )
+  def test_assign_devices_seeds_offloaded_unbacked_placeholder_for_reload(
+      self,
+  ):
+    shape_env = symbolic_shapes.ShapeEnv()
+    with torch._subclasses.fake_tensor.FakeTensorMode(
+        shape_env=shape_env
+    ) as fake_mode:
+      u0 = shape_env.create_unbacked_symint()
+      cpu_offloaded = torch.empty((u0, 4), dtype=torch.float32, device="cpu")
+      cpu_head = torch.empty((1, 4), dtype=torch.float32, device="cpu")
+      cpu_view = torch.empty((4,), dtype=torch.float32, device="cpu")
+      tpu_head = torch.empty((4,), dtype=torch.float32, device="tpu")
+      tpu_full = torch.empty((u0, 4), dtype=torch.float32, device="tpu")
+
+    g = torch.fx.Graph()
+    p_u0 = g.placeholder("u0")
+    p_u0.meta["val"] = u0
+    p_offloaded = g.placeholder("offloaded")
+    p_offloaded.meta["val"] = cpu_offloaded
+
+    head = g.call_function(torch.ops.aten.slice.Tensor, (p_offloaded, 0, 0, 1))
+    head.meta["val"] = cpu_head
+    head_view = g.call_function(torch.ops.aten.view.default, (head, [4]))
+    head_view.meta["val"] = cpu_view
+    waited_head = g.call_function(
+        torch.ops.ao.wait_tensor.default, (head_view, head_view, head_view)
+    )
+    waited_head.meta["val"] = cpu_view
+    reloaded_head = g.call_function(
+        torch.ops.ao.reload.default, (waited_head, torch.device("tpu"))
+    )
+    reloaded_head.meta["val"] = tpu_head
+    head_suffix = g.call_function(
+        torch.ops.aten.add.Scalar, (reloaded_head, 1.0)
+    )
+    head_suffix.meta["val"] = tpu_head
+
+    waited_full = g.call_function(
+        torch.ops.ao.wait_tensor.default, (p_offloaded,)
+    )
+    waited_full.meta["val"] = cpu_offloaded
+    reloaded_full = g.call_function(
+        torch.ops.ao.reload.default, (waited_full, torch.device("tpu"))
+    )
+    reloaded_full.meta["val"] = tpu_full
+    full_plus = g.call_function(torch.ops.aten.add.Scalar, (reloaded_full, 1.0))
+    full_plus.meta["val"] = tpu_full
+
+    g.output((head_suffix, full_plus))
+    gm = torch.fx.GraphModule(torch.nn.Module(), g)
+    del fake_mode
+
+    devices = split_compiler._assign_devices(gm.graph)
+    self.assertEqual(devices[head], split_compiler._Device.EAGER_TPU)
+    self.assertEqual(devices[head_view], split_compiler._Device.EAGER_TPU)
+    self.assertEqual(devices[waited_head], split_compiler._Device.EAGER_TPU)
+    self.assertEqual(devices[reloaded_head], split_compiler._Device.EAGER_TPU)
+    self.assertEqual(devices[head_suffix], split_compiler._Device.TPU)
+    self.assertEqual(devices[waited_full], split_compiler._Device.EAGER_TPU)
+    self.assertEqual(devices[reloaded_full], split_compiler._Device.EAGER_TPU)
+    self.assertEqual(devices[full_plus], split_compiler._Device.EAGER_TPU)
+
+    class _FakeBaseCompiler(compiler.Compiler):
+
+      def __init__(self):
+        super().__init__(compiler.CompilationContext())
+        self.calls = []
+
+      def __call__(
+          self,
+          graph_module,
+          example_inputs,
+          is_fwd=True,
+          module_name=None,
+      ):
+        del is_fwd, module_name
+        self.calls.append((graph_module, example_inputs))
+        return graph_module
+
+    fake_base = _FakeBaseCompiler()
+    exe = split_compiler.SplitCompiler(fake_base)(gm, (u0, cpu_offloaded))
+    self.assertLen(fake_base.calls, 1)
+    self.assertIsInstance(exe, split_compiler._SplitCompiledExecutable)
+
+    # Static offloaded placeholders stay in compiled TPU rather than EAGER_TPU.
+    with torch._subclasses.fake_tensor.FakeTensorMode() as static_fake_mode:
+      cpu_static = torch.empty((2, 4), dtype=torch.float32, device="cpu")
+      tpu_static = torch.empty((2, 4), dtype=torch.float32, device="tpu")
+    static_g = torch.fx.Graph()
+    p_static = static_g.placeholder("offloaded_static")
+    p_static.meta["val"] = cpu_static
+    static_wait = static_g.call_function(
+        torch.ops.ao.wait_tensor.default, (p_static,)
+    )
+    static_wait.meta["val"] = cpu_static
+    static_reload = static_g.call_function(
+        torch.ops.ao.reload.default, (static_wait, torch.device("tpu"))
+    )
+    static_reload.meta["val"] = tpu_static
+    static_g.output(static_reload)
+    del static_fake_mode
+    static_devices = split_compiler._assign_devices(static_g)
+    self.assertEqual(static_devices[static_wait], split_compiler._Device.TPU)
+    self.assertEqual(static_devices[static_reload], split_compiler._Device.TPU)
+
+  @utils.skip_if_torch_lt(
+      (2, 11),
+      require_attr="_functorch._activation_offloading.offload_ops",
+  )
+  def test_assign_devices_keeps_tpu_typed_pinned_host_and_reload_in_eager_tpu(
+      self,
+  ):
+    shape_env = symbolic_shapes.ShapeEnv()
+    with torch._subclasses.fake_tensor.FakeTensorMode(
+        shape_env=shape_env
+    ) as fake_mode:
+      u0 = shape_env.create_unbacked_symint()
+      tpu_offloaded = torch.empty((u0, 4), dtype=torch.float32, device="tpu")
+      tpu_head = torch.empty((1, 4), dtype=torch.float32, device="tpu")
+      tpu_view = torch.empty((4,), dtype=torch.float32, device="tpu")
+
+    g = torch.fx.Graph()
+    p_offloaded = g.placeholder("offloaded")
+    p_offloaded.meta["val"] = tpu_offloaded
+    head = g.call_function(torch.ops.aten.slice.Tensor, (p_offloaded, 0, 0, 1))
+    head.meta["val"] = tpu_head
+    head_view = g.call_function(torch.ops.aten.view.default, (head, [4]))
+    head_view.meta["val"] = tpu_view
+    waited = g.call_function(
+        torch.ops.ao.wait_tensor.default, (head_view, head_view)
+    )
+    waited.meta["val"] = tpu_view
+    reloaded = g.call_function(
+        torch.ops.ao.reload.default, (waited, torch.device("tpu"))
+    )
+    reloaded.meta["val"] = tpu_view
+    suffix = g.call_function(torch.ops.aten.add.Scalar, (reloaded, 1.0))
+    suffix.meta["val"] = tpu_view
+    g.output(suffix)
+    del fake_mode
+
+    devices = split_compiler._assign_devices(g)
+    self.assertEqual(devices[head], split_compiler._Device.EAGER_TPU)
+    self.assertEqual(devices[head_view], split_compiler._Device.EAGER_TPU)
+    self.assertEqual(devices[waited], split_compiler._Device.EAGER_TPU)
+    self.assertEqual(devices[reloaded], split_compiler._Device.EAGER_TPU)
+    self.assertEqual(devices[suffix], split_compiler._Device.TPU)
+
+  def test_submod_compiler_reuses_matching_or_reruns_mismatched_symint_shape_env(
+      self,
+  ):
+    active_fake_mode = torch._subclasses.fake_tensor.FakeTensorMode(
+        shape_env=symbolic_shapes.ShapeEnv()
+    )
+    stale_fake_mode = torch._subclasses.fake_tensor.FakeTensorMode(
+        shape_env=symbolic_shapes.ShapeEnv()
+    )
+    stale_sym = stale_fake_mode.shape_env.create_unbacked_symint()
+    fresh_sym = active_fake_mode.shape_env.create_unbacked_symint()
+    executed: list[bool] = []
+
+    def make_parent(meta_sym, fn):
+      child_graph = torch.fx.Graph()
+      px = child_graph.placeholder("x")
+      call_node = child_graph.call_function(fn, (px,))
+      call_node.meta["val"] = meta_sym
+      child_graph.output(call_node)
+      child = torch.fx.GraphModule(torch.nn.Module(), child_graph)
+
+      parent_graph = torch.fx.Graph()
+      parent_x = parent_graph.placeholder("x")
+      parent_out = parent_graph.call_module("submod_0", (parent_x,))
+      parent_graph.output(parent_out)
+      return torch.fx.GraphModule({"submod_0": child}, parent_graph)
+
+    stale_parent = make_parent(
+        stale_sym, lambda _t: executed.append(True) or fresh_sym
+    )
+    submod_compiler = split_compiler._SubmodCompiler(
+        stale_parent,
+        lambda gm, args, module_name=None: gm,
+        active_fake_mode,
+        eager_tpu_submods={"submod_0"},
+    )
+    out = submod_compiler.run(torch.ones((2, 3)))
+    self.assertEqual(executed, [True])
+    self.assertIs(out, fresh_sym)
+
+    matching_executed: list[bool] = []
+    matching_parent = make_parent(
+        fresh_sym,
+        lambda _t: matching_executed.append(True) or fresh_sym,
+    )
+    submod_compiler_match = split_compiler._SubmodCompiler(
+        matching_parent,
+        lambda gm, args, module_name=None: gm,
+        active_fake_mode,
+        eager_tpu_submods={"submod_0"},
+    )
+    reused_out = submod_compiler_match.run(torch.ones((2, 3)))
+    self.assertEmpty(matching_executed)
+    self.assertIs(reused_out, fresh_sym)
+
+  def test_pickle_split_gm_namedtuple_output(self):
+    sub_graph = torch.fx.Graph()
+    sx = sub_graph.placeholder("x")
+    sy = sub_graph.placeholder("y")
+    s_add = sub_graph.call_function(torch.ops.aten.add.Tensor, (sx, sy))
+    s_sub = sub_graph.call_function(torch.ops.aten.sub.Tensor, (sx, sy))
+    sub_graph.output((s_add, s_sub))
+    submod = torch.fx.GraphModule(torch.nn.Module(), sub_graph)
+
+    parent_graph = torch.fx.Graph()
+    px = parent_graph.placeholder("x")
+    py = parent_graph.placeholder("y")
+    call = parent_graph.call_module("submod_0", (px, py))
+    out_sum = parent_graph.call_function(operator.getitem, (call, 0))
+    out_diff = parent_graph.call_function(operator.getitem, (call, 1))
+    parent_graph.output(_PicklablePairOutput(out_sum, out_diff))
+    gm = torch.fx.GraphModule({"submod_0": submod}, parent_graph)
+
+    def fake_generate_output(_cg, output_args, *, descs=None):
+      del _cg, descs
+      return f"return {repr(output_args)}"
+
+    x = torch.tensor([3.0, 5.0])
+    y = torch.tensor([1.0, 2.0])
+    # Simulate PyTorch 2.11's CodeGen.generate_output (b/576283069) so
+    # `_pickle_split_gm` must serialize without mutating live modules or
+    # recompiling while concurrent `forward` calls run (`async_compile=True`).
+    with unittest.mock.patch.object(
+        torch.fx.graph.CodeGen, "generate_output", new=fake_generate_output
+    ):
+      split_compiler._register_output_namedtuple_globals(gm)
+      gm.recompile()
+      # `_register_output_namedtuple_globals` must stay picklable by stdlib
+      # `pickle` even outside `_pickle_split_gm`.
+      pickle.loads(pickle.dumps(gm.graph._codegen))
+
+      orig_additional_globals = gm.graph._codegen.__dict__["additional_globals"]
+      orig_dumps = torch.fx._graph_pickler.GraphPickler.dumps
+      orig_recompile = torch.fx.GraphModule.recompile
+      mid_dump_outputs = []
+      recompile_in_dumps: list[bool] = []
+      seen_gm_globals: list[Any] = []
+      inside_dumps = False
+
+      def _tracked_recompile(mod):
+        result = orig_recompile(mod)
+        recompile_in_dumps.append(inside_dumps)
+        if mod is gm:
+          seen_gm_globals.append(
+              mod.graph._codegen.__dict__.get("additional_globals")
+          )
+          # Run live `gm` right after `GraphPickler`'s internal `recompile()`
+          # (under `fake_generate_output`) to verify `_pickle_split_gm` did not
+          # strip `_NamedtupleAdditionalGlobals` across that window.
+          mid_dump_outputs.append(mod(x, y))
+        return result
+
+      def _dumps_with_concurrent_forward(obj, options):
+        nonlocal inside_dumps
+        mid_dump_outputs.append(gm(x, y))
+        inside_dumps = True
+        try:
+          return orig_dumps(obj, options)
+        finally:
+          inside_dumps = False
+
+      with (
+          unittest.mock.patch.object(
+              torch.fx.GraphModule,
+              "recompile",
+              new=_tracked_recompile,
+          ),
+          unittest.mock.patch.object(
+              torch.fx._graph_pickler.GraphPickler,
+              "dumps",
+              side_effect=_dumps_with_concurrent_forward,
+          ),
+      ):
+        payload = split_compiler._pickle_split_gm(gm)
+
+      self.assertTrue(all(recompile_in_dumps), recompile_in_dumps)
+      self.assertNotEmpty(seen_gm_globals)
+      for seen in seen_gm_globals:
+        self.assertIs(seen, orig_additional_globals)
+      self.assertIs(
+          gm.graph._codegen.__dict__["additional_globals"],
+          orig_additional_globals,
+      )
+      self.assertGreaterEqual(len(mid_dump_outputs), 2)
+      for mid_out in mid_dump_outputs:
+        self.assertIs(type(mid_out), _PicklablePairOutput)
+        utils.assert_close(mid_out.sum, x + y)
+        utils.assert_close(mid_out.diff, x - y)
+
+      live_out = gm(x, y)
+      self.assertIs(type(live_out), _PicklablePairOutput)
+      utils.assert_close(live_out.sum, x + y)
+      utils.assert_close(live_out.diff, x - y)
+
+      restored = split_compiler._unpickle_split_gm(payload)
+      out = restored(x, y)
+      self.assertIs(type(out), _PicklablePairOutput)
+      utils.assert_close(out.sum, x + y)
+      utils.assert_close(out.diff, x - y)
+
+      # Round-tripping again must not stack duplicate additional_globals
+      # entries and must keep `restored` directly callable.
+      restored_twice = split_compiler._unpickle_split_gm(
+          split_compiler._pickle_split_gm(restored)
+      )
+      after_pickle_out = restored(x, y)
+      self.assertIs(type(after_pickle_out), _PicklablePairOutput)
+      extra_globals = restored_twice.graph._codegen.additional_globals()
+      self.assertEqual(
+          extra_globals.count(("_PicklablePairOutput", _PicklablePairOutput)),
+          1,
+      )
+      out2 = restored_twice(x, y)
+      self.assertIs(type(out2), _PicklablePairOutput)
+      utils.assert_close(out2.sum, x + y)
+      utils.assert_close(out2.diff, x - y)
 
 
 if __name__ == "__main__":

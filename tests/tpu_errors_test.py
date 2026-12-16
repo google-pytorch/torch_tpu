@@ -3418,38 +3418,44 @@ Please use clone() or contiguous() to copy the tensor before writing""",
         loop_mutating_captured(step, x)
 
   @et.why_tpu_only(
-      "TPU while_loop v1 does not support stack_output or autograd backward."
+      "TPU while_loop_stack_output uses a host-driven chunk loop that cannot be"
+      " traced inside a compiled TPU region."
   )
-  def test_while_loop_stack_output_unsupported(self):
+  def test_while_loop_stack_output_nested_tracing_unsupported(self):
     step = torch.tensor(0, dtype=torch.int32, device=et.device())
     x = torch.ones((2,), device=et.device())
     with et.assert_raises_message(
         NotImplementedError,
-        tpu="""torch.while_loop(): autograd (inputs with requires_grad=True) and stack_output=True are not supported on TPU""",
+        tpu="""torch.while_loop(): while_loop_stack_output cannot be traced inside a compiled TPU region""",
     ):
-      torch.ops.higher_order.while_loop_stack_output(
-          lambda s, a: s < 2,
-          lambda s, a: (s + 1, a + 1.0),
-          (step, x),
-          (),
-      )
+      with execution_mode.set_eager_mode(
+          execution_mode.EagerMode._INTERNAL_COMPILE_FX_GRAPH
+      ):
+        torch.ops.higher_order.while_loop_stack_output(
+            lambda s, a: s < 2,
+            lambda s, a: (s + 1, a + 1.0),
+            (step, x),
+            (),
+        )
 
   @et.why_tpu_only(
-      "TPU while_loop v1 does not support autograd (requires_grad=True)."
+      "TPU while_loop autograd backward passes a CPU scalar counter carry that"
+      " is not yet supported."
   )
   def test_while_loop_requires_grad_unsupported(self):
     step = torch.tensor(0, dtype=torch.int32, device=et.device())
     x = torch.ones((2,), device=et.device(), requires_grad=True)
+    _, out_x = torch.ops.higher_order.while_loop(
+        lambda s, a: s < 2,
+        lambda s, a: (s + 1, a + 1.0),
+        (step, x),
+        (),
+    )
     with et.assert_raises_message(
-        NotImplementedError,
-        tpu="""torch.while_loop(): autograd (inputs with requires_grad=True) and stack_output=True are not supported on TPU""",
+        ValueError,
+        tpu="""torch.while_loop(): expected carried_inputs leaf 0 to be on tpu, got cpu""",
     ):
-      torch.ops.higher_order.while_loop(
-          lambda s, a: s < 2,
-          lambda s, a: (s + 1, a + 1.0),
-          (step, x),
-          (),
-      )
+      out_x.sum().backward()
 
   @et.why_tpu_only(
       "TPU while_loop v1 requires tensor carries (Python int carries are not"
@@ -3477,13 +3483,17 @@ Please use clone() or contiguous() to copy the tensor before writing""",
         """torch.while_loop(): dynamic shapes are not supported for"""
         """ carried_inputs leaf 1"""
     )
-    with et.assert_raises_message(NotImplementedError, tpu=expected):
-      torch.ops.higher_order.while_loop(
-          lambda s, a: s < 2,
-          lambda s, a: (s + 1, a + 1.0),
-          (step, x),
-          (),
-      )
+    for op in (
+        torch.ops.higher_order.while_loop,
+        torch.ops.higher_order.while_loop_stack_output,
+    ):
+      with et.assert_raises_message(NotImplementedError, tpu=expected):
+        op(
+            lambda s, a: s < 2,
+            lambda s, a: (s + 1, a + 1.0),
+            (step, x),
+            (),
+        )
 
     # Also cover a tensor whose device buffer carries dynamic shape metadata
     # without Python `dynamism.mark_dynamic` annotations.
@@ -3622,6 +3632,16 @@ Please use clone() or contiguous() to copy the tensor before writing""",
               (step, deferred_dyn_x),
               (),
           )
+      stack_dyn_x = (
+          torch.ops.tpu._set_dimension_logical_size(static_x, 0, size) * 2.0
+      )
+      with et.assert_raises_message(NotImplementedError, tpu=expected):
+        torch.ops.higher_order.while_loop_stack_output(
+            lambda s, a: s < 2,
+            lambda s, a: (s + 1, a + 1.0),
+            (step, stack_dyn_x),
+            (),
+        )
 
     # The TPU backend rejects bounded dynamic `torch.compile` inputs before
     # they reach `while_loop`, which receives their symbolic sizes as inputs.
@@ -3642,6 +3662,27 @@ Please use clone() or contiguous() to copy the tensor before writing""",
         ),
     ):
       compiled(step, dyn_compile_x)
+
+    # A compiled dynamic prefix before `while_loop_stack_output` produces a
+    # bounded-dynamic carry tensor at runtime, which `_validate_inputs` rejects.
+    def compiled_stack_prefix_loop(s0, a0):
+      return torch.ops.higher_order.while_loop_stack_output(
+          lambda s, a: s < 2,
+          lambda s, a: (s + 1, a + 1.0),
+          (s0, a0 * 2.0),
+          (),
+      )
+
+    dyn_stack_x = torch.ones((4, 8), device=et.device())
+    torch._dynamo.mark_dynamic(dyn_stack_x, 0, min=2, max=16)
+    compiled_stack = torch.compile(
+        compiled_stack_prefix_loop,
+        backend="tpu",
+        fullgraph=True,
+        dynamic=None,
+    )
+    with et.assert_raises_message(NotImplementedError, tpu=expected):
+      compiled_stack(step, dyn_stack_x)
 
   @et.why_tpu_only(
       "GPU eager while_loop does not require unused additional_inputs to live"
@@ -3908,30 +3949,45 @@ Please use clone() or contiguous() to copy the tensor before writing""",
             lambda s, a: s < 2, body_ep, (ph_step, ph_x), ()
         )
 
+  @parameterized.product(
+      use_buffer=[True, False],
+      stack_output=[False, True],
+  )
   @et.why_tpu_only(
       "TPU while_loop traces a user GraphModule without mutating its tensor"
-      " attributes into constants, so captured module buffers surface as"
-      " external tensors."
+      " attributes into constants, so captured module buffers and plain"
+      " attributes surface as external tensors."
   )
-  def test_while_loop_user_graph_module_not_mutated(self):
-    class BodyWithBuffer(torch.nn.Module):
+  def test_while_loop_user_graph_module_not_mutated(
+      self, use_buffer: bool, stack_output: bool
+  ):
+    class BodyWithAttr(torch.nn.Module):
 
       def __init__(self):
         super().__init__()
-        self.register_buffer("bias", torch.full((2,), 2.0, device=et.device()))
+        bias = torch.full((2,), 2.0, device=et.device())
+        if use_buffer:
+          self.register_buffer("bias", bias)
+        else:
+          self.bias = bias
 
       def forward(self, s, a):
         return s + 1, a + self.bias
 
     step = torch.tensor(0, dtype=torch.int32, device=et.device())
     x = torch.ones((2,), device=et.device())
-    body_gm = torch.fx.symbolic_trace(BodyWithBuffer())
+    body_gm = torch.fx.symbolic_trace(BodyWithAttr())
     orig_bias = body_gm.bias
+    loop_op = (
+        torch.ops.higher_order.while_loop_stack_output
+        if stack_output
+        else torch.ops.higher_order.while_loop
+    )
     with et.assert_raises_message(
         RuntimeError,
         tpu="""torch.while_loop(): body_fn captured an external tensor; pass captured tensors via additional_inputs""",
     ):
-      torch.ops.higher_order.while_loop(
+      loop_op(
           lambda s, a: s < 2,
           body_gm,
           (step, x),

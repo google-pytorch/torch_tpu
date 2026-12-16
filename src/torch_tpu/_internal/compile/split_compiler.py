@@ -43,6 +43,7 @@ from torch.export.unflatten import _AttrKind
 from torch.fx import _graph_pickler
 from torch.fx.experimental import symbolic_shapes
 from torch.fx.passes import graph_transform_observer
+from torch.fx.passes import shape_prop
 from torch.fx.passes.split_module import split_module
 from torch.utils import _pytree as pytree
 from torch_tpu._internal import env
@@ -302,10 +303,11 @@ def _register_output_namedtuple_globals(gm: torch.fx.GraphModule) -> None:
 
 
 class _Device(enum.StrEnum):
-  """Execution device for a partitioned FX node."""
+  """Execution domain for a partitioned FX node."""
 
   CPU = "cpu"
   TPU = "tpu"
+  EAGER_TPU = "eager_tpu"
 
 
 @functools.total_ordering
@@ -315,10 +317,15 @@ class _Stage:
 
   Attributes:
     ORDER: The order in which stages repeat.
-    device: Device on which the submodule runs (`_Device.CPU` or `_Device.TPU`).
+    device: Execution domain of the submodule (`CPU`, compiled `TPU`, or
+      `EAGER_TPU`).
   """
 
-  ORDER: ClassVar[tuple[_Device, ...]] = (_Device.CPU, _Device.TPU)
+  ORDER: ClassVar[tuple[_Device, ...]] = (
+      _Device.CPU,
+      _Device.TPU,
+      _Device.EAGER_TPU,
+  )
 
   device: _Device = _Device.CPU
 
@@ -340,7 +347,7 @@ class _Stage:
 
 @dataclasses.dataclass(frozen=True, order=True)
 class _ScheduledStage:
-  """A slot in the repeating sequence `CPU, TPU, CPU, TPU, ...`.
+  """A slot in the repeating sequence `CPU, TPU, EAGER_TPU, ...`.
 
   This is a helper class for deciding on the partitioning of nodes based on
   their device placement.
@@ -404,6 +411,17 @@ class _ScheduledStage:
   def is_tpu(self) -> bool:
     """Returns whether this scheduled stage is compiled for TPU."""
     return self.stage.is_tpu
+
+
+def _free_unbacked_symbols(val: Any) -> Set[Any]:
+  """Returns the unbacked sympy symbols in `val`."""
+  return symbolic_shapes.free_unbacked_symbols([
+      x
+      for x in pytree.tree_leaves(val)
+      if isinstance(
+          x, (torch.Tensor, torch.SymInt, torch.SymFloat, torch.SymBool)
+      )
+  ])
 
 
 # Ops with these tags are never constant expressions, even if all their inputs
@@ -505,7 +523,17 @@ def _node_rng_devices(
   info = _node_subgraph_op_info(module, node, subgraph_cache)
   if torch.Tag.nondeterministic_seeded not in info.tags:
     return ()
-  resolved = {node_device if dev is None else dev for dev in info.rng_devices}
+  # Compiled TPU (`TPU`) and eager TPU (`EAGER_TPU`) share the same physical
+  # TPU RNG generator stream, so normalize `EAGER_TPU` onto `TPU`.
+  normalized_node_device = (
+      _Device.TPU if node_device == _Device.EAGER_TPU else node_device
+  )
+  resolved = {
+      normalized_node_device
+      if dev is None
+      else (_Device.TPU if dev == _Device.EAGER_TPU else dev)
+      for dev in info.rng_devices
+  }
   return tuple(sorted(resolved, key=lambda d: "" if d is None else str(d)))
 
 
@@ -516,6 +544,111 @@ def _tensor_device_types(node: torch.fx.Node) -> Set[str]:
       for leaf in pytree.tree_leaves(node.meta.get("val"))
       if isinstance(leaf, torch.Tensor)
   }
+
+
+def _extract_tensor_node(node: torch.fx.Node) -> torch.fx.Node | None:
+  """Returns the primary tensor input node of `node`, if any."""
+  if node.args:
+    return node.args[0] if isinstance(node.args[0], torch.fx.Node) else None
+  for key in ("tensor", "self", "input"):
+    val = node.kwargs.get(key)
+    if isinstance(val, torch.fx.Node):
+      return val
+  return None
+
+
+def _is_pinned_host_passthrough_op(node: torch.fx.Node) -> bool:
+  """Returns whether `node` keeps pinned-host storage without reloading."""
+  if node.op != "call_function":
+    return False
+  op = getattr(node.target, "overloadpacket", node.target)
+  reload_op = getattr(torch.ops.ao, "reload", None)
+  if reload_op is not None and op == reload_op:
+    return False
+  wait_tensor_op = getattr(torch.ops.ao, "wait_tensor", None)
+  unsafe_view_op = getattr(torch.ops.aten, "_unsafe_view", None)
+  index_select_op = getattr(torch.ops.aten, "index_select", None)
+  return (
+      node.target is operator.getitem
+      or getattr(node.target, "is_view", False)
+      or (wait_tensor_op is not None and op == wait_tensor_op)
+      or op == unsafe_view_op
+      # `index_select` on an offloaded stack/buffer keeps storage on pinned
+      # host until `reload` transfers the selected chunk to TPU.
+      or op == index_select_op
+  )
+
+
+def _pinned_host_reload_placeholders(
+    graph: torch.fx.Graph,
+) -> set[torch.fx.Node]:
+  """Finds placeholders feeding `torch.ops.ao.reload` across views/waits."""
+  reload_op = getattr(torch.ops.ao, "reload", None)
+  if reload_op is None:
+    return set()
+
+  placeholders: set[torch.fx.Node] = set()
+  for node in graph.nodes:
+    if node.op != "call_function":
+      continue
+    op = getattr(node.target, "overloadpacket", node.target)
+    if op != reload_op:
+      continue
+    visited: set[torch.fx.Node] = set()
+    cur = _extract_tensor_node(node)
+    while cur is not None and cur not in visited:
+      visited.add(cur)
+      if cur.op == "placeholder":
+        placeholders.add(cur)
+        break
+      if not _is_pinned_host_passthrough_op(cur):
+        break
+      cur = _extract_tensor_node(cur)
+  return placeholders
+
+
+def _is_eager_tpu_node(
+    node: torch.fx.Node,
+    inputs: Set[str],
+    outputs: Set[str],
+    devices: Mapping[torch.fx.Node, _Device | None],
+    uses_tpu_unbacked: bool,
+    uses_eager_tpu_pinned_host: bool,
+) -> bool:
+  """Returns whether `node` must run eagerly on TPU outside compiled regions.
+
+  Routing invariant: `while_loop_stack_output` on TPU, its tuple unpacks,
+  non-CPU nodes consuming TPU-originated unbacked symbols or eager-TPU
+  pinned-host buffers, and untyped nodes consuming eager-TPU outputs run in
+  `_Device.EAGER_TPU` so static-shape compiled TPU partitions never see
+  unbacked dynamism or host-driven chunk loops, while pure CPU nodes
+  (`outputs == {_Device.CPU}`) stay on CPU.
+  """
+  is_tpu_stack = (
+      node.target is torch.ops.higher_order.while_loop_stack_output
+      and (_Device.TPU in (outputs | inputs) or "val" not in node.meta)
+  )
+  is_eager_tpu_unpack = (
+      node.target is operator.getitem
+      and bool(node.args)
+      and isinstance(node.args[0], torch.fx.Node)
+      and devices.get(node.args[0]) == _Device.EAGER_TPU
+  )
+  consumes_eager_tpu_without_val = (
+      "val" not in node.meta
+      and outputs != {_Device.CPU}
+      and any(
+          devices.get(inp) == _Device.EAGER_TPU for inp in node.all_input_nodes
+      )
+  )
+  return (
+      is_eager_tpu_unpack
+      or (
+          outputs != {_Device.CPU}
+          and (is_tpu_stack or uses_tpu_unbacked or uses_eager_tpu_pinned_host)
+      )
+      or consumes_eager_tpu_without_val
+  )
 
 
 def _assign_devices(
@@ -532,21 +665,46 @@ def _assign_devices(
   embed constants, as are other nodes that touch no tensors, such as SymInt
   arithmetic. An unconstrained node runs on CPU if any of its users does.
 
-  Tensors offloaded by `torch.ops.ao.offload`, and tensors computed from them,
+  Tensors offloaded by `torch.ops.ao.offload` (or already-offloaded
+  placeholders feeding `torch.ops.ao.reload`), and tensors computed from them,
   also run on TPU: fake tensors report them as CPU tensors, but TPU programs
   keep them in pinned host memory.
+
+  TPU `while_loop_stack_output` nodes, their tuple `getitem` unpacks, and
+  non-CPU nodes consuming TPU-originated unbacked symbols run eagerly on TPU
+  (`_Device.EAGER_TPU`) because compiled TPU programs require static shapes.
 
   Args:
     graph: The graph to assign devices to.
 
   Returns:
     A mapping from each node other than placeholders and outputs to
-    `_Device.CPU`, `_Device.TPU`, or `None`.
+    `_Device.CPU`, `_Device.TPU`, `_Device.EAGER_TPU`, or `None`.
   """
   # Registered when torch._functorch._activation_offloading is imported.
   offload = getattr(torch.ops.ao, "offload", None)
   constants = set()
-  pinned_host = set()
+  pinned_host = _pinned_host_reload_placeholders(graph)
+  eager_tpu_pinned_host: set[torch.fx.Node] = set()
+  tpu_tensor_unbacked_symbols: set[Any] = set()
+  bare_placeholder_unbacked_symbols: set[Any] = set()
+  cpu_placeholder_unbacked_symbols: set[Any] = set()
+  for node in graph.nodes:
+    if node.op != "placeholder":
+      continue
+    node_devices = _tensor_device_types(node)
+    syms = _free_unbacked_symbols(node.meta.get("val"))
+    if _Device.TPU in node_devices or node in pinned_host:
+      tpu_tensor_unbacked_symbols.update(syms)
+      if node in pinned_host and syms:
+        eager_tpu_pinned_host.add(node)
+    elif _Device.CPU in node_devices:
+      cpu_placeholder_unbacked_symbols.update(syms)
+    elif not node_devices:
+      bare_placeholder_unbacked_symbols.update(syms)
+  tpu_unbacked_symbols: set[Any] = tpu_tensor_unbacked_symbols | (
+      bare_placeholder_unbacked_symbols - cpu_placeholder_unbacked_symbols
+  )
   devices: dict[torch.fx.Node, _Device | None] = {}
   subgraph_op_info_cache: dict[torch.fx.GraphModule, _SubgraphOpInfo] = {}
   for node in graph.nodes:
@@ -555,18 +713,53 @@ def _assign_devices(
     outputs = _tensor_device_types(node)
     op_tags = _node_op_tags(graph.owning_module, node, subgraph_op_info_cache)
     op = getattr(node.target, "overloadpacket", node.target)
+    uses_tpu_unbacked = bool(tpu_unbacked_symbols) and not (
+        tpu_unbacked_symbols.isdisjoint(
+            _free_unbacked_symbols([
+                node.meta.get("val"),
+                *(n.meta.get("val") for n in node.all_input_nodes),
+            ])
+        )
+    )
+    uses_eager_tpu_pinned_host = not eager_tpu_pinned_host.isdisjoint(
+        node.all_input_nodes
+    )
     if (offload is not None and op is offload) or (
-        _Device.CPU in outputs
-        and not pinned_host.isdisjoint(node.all_input_nodes)
+        (
+            _Device.CPU in outputs
+            and not pinned_host.isdisjoint(node.all_input_nodes)
+        )
+        or (
+            _is_pinned_host_passthrough_op(node)
+            and _extract_tensor_node(node) in pinned_host
+        )
     ):
       pinned_host.add(node)
-      devices[node] = _Device.TPU
+      if uses_tpu_unbacked or uses_eager_tpu_pinned_host:
+        devices[node] = _Device.EAGER_TPU
+        eager_tpu_pinned_host.add(node)
+        tpu_unbacked_symbols.update(
+            _free_unbacked_symbols(node.meta.get("val"))
+        )
+      else:
+        devices[node] = _Device.TPU
       continue
     inputs = set().union(*(
         _tensor_device_types(n)
         for n in node.all_input_nodes
         if n not in pinned_host
     ))
+    if _is_eager_tpu_node(
+        node,
+        inputs,
+        outputs,
+        devices,
+        uses_tpu_unbacked,
+        uses_eager_tpu_pinned_host,
+    ):
+      devices[node] = _Device.EAGER_TPU
+      tpu_unbacked_symbols.update(_free_unbacked_symbols(node.meta.get("val")))
+      continue
     if node.op == "get_attr" or (
         node.all_input_nodes
         and constants.issuperset(node.all_input_nodes)
@@ -618,34 +811,123 @@ def _call_partitions_in_order(split_gm: torch.fx.GraphModule) -> None:
       anchor = node
 
 
+def _strides_from_dim_order(
+    shape: Sequence[int], dim_order: Sequence[int]
+) -> tuple[int, ...]:
+  """Computes dense strides for `shape` ordered outermost-to-innermost."""
+  strides = [0] * len(shape)
+  running = 1
+  for dim in reversed(dim_order):
+    strides[dim] = running
+    running *= max(shape[dim], 1)
+  return tuple(strides)
+
+
+def _is_physically_contiguous_layout(
+    shape: Sequence[int], stride: Sequence[int]
+) -> bool:
+  """Returns whether `stride` is contiguous up to size-1 dimensions."""
+  expected = 1
+  for size, s in zip(reversed(shape), reversed(stride)):
+    if size > 1 and s != expected:
+      return False
+    expected *= max(size, 1)
+  return True
+
+
 class _WrapperModule(torch.nn.Module):
   """Wrapper module for compiled submodules."""
 
-  # Positions of arguments that are CPU tensors, e.g. outputs of CPU partitions.
-  # TPU executables only accept TPU tensors, so these are transferred first.
-  cpu_arg_indices: tuple[int, ...] = ()
+  # `(index, device)` pairs for arguments arriving on CPU that must be
+  # transferred to `device` before running the wrapped submodule.
+  cpu_arg_devices: tuple[tuple[int, torch.device], ...] = ()
+  # (index, concrete_stride_or_none, dim_order_or_none) entries for TPU tensors
+  # produced by eager TPU submodules. Compiled executables compile against
+  # zero-offset views whose layout matches `torch.empty_like(arg)` under
+  # FakeTensorMode.
+  eager_tpu_arg_layouts: tuple[
+      tuple[int, tuple[int, ...] | None, tuple[int, ...] | None], ...
+  ] = ()
 
   def __init__(
       self,
       submod: Callable[..., Any],
       unwrap_singleton_tuple: bool,
-      cpu_arg_indices: Sequence[int] = (),
+      cpu_arg_devices: (
+          Mapping[int, torch.device] | Sequence[tuple[int, torch.device]]
+      ) = (),
+      eager_tpu_arg_layouts: Sequence[
+          tuple[int, Sequence[int] | None, Sequence[int] | None]
+      ] = (),
   ):
     super().__init__()
     self.submod = submod
     self.unwrap_singleton_tuple = unwrap_singleton_tuple
-    self.cpu_arg_indices = tuple(cpu_arg_indices)
+    self.cpu_arg_devices = (
+        tuple(sorted(cpu_arg_devices.items()))
+        if isinstance(cpu_arg_devices, Mapping)
+        else tuple(cpu_arg_devices)
+    )
+    self.eager_tpu_arg_layouts = tuple(
+        (
+            i,
+            tuple(stride) if stride is not None else None,
+            tuple(dim_order) if dim_order is not None else None,
+        )
+        for i, stride, dim_order in eager_tpu_arg_layouts
+    )
 
   def forward(self, *args: Any) -> Any:
-    if self.cpu_arg_indices:
-      device = torch.accelerator.current_accelerator()
+    if self.cpu_arg_devices or self.eager_tpu_arg_layouts:
+      cpu_device_by_index = dict(self.cpu_arg_devices)
+      layout_by_index = {
+          i: (stride, dim_order)
+          for i, stride, dim_order in self.eager_tpu_arg_layouts
+      }
       # `.to(device)` keeps the strides of dense tensors and makes the rest
-      # contiguous, always with storage offset 0. `_SubmodCompiler.compile_submod`
-      # compiles against the same layout.
-      args = tuple(
-          arg.to(device) if i in self.cpu_arg_indices else arg
-          for i, arg in enumerate(args)
-      )
+      # contiguous, always with storage offset 0; zero-offset physically
+      # contiguous layouts use `force_strides`'s shallow alias fast path,
+      # canonical contiguous layouts clone cleanly, and remaining dense
+      # non-overlapping layouts copy into `torch.empty_strided(...)` (avoiding
+      # `force_strides` `ContiguousToView` bugs on packed `float4_e2m1fn_x2`).
+      # `_SubmodCompiler.compile_submod` compiles against the same layout.
+      normalized_args = []
+      for i, arg in enumerate(args):
+        target_device = cpu_device_by_index.get(i)
+        if target_device is not None:
+          arg = arg.to(target_device)
+        layout = layout_by_index.get(i)
+        if layout is not None and isinstance(arg, torch.Tensor):
+          expected_stride, dim_order = layout
+          if expected_stride is None:
+            tt_errors.internal_check(
+                dim_order is not None,
+                "Expected dim_order to be set when stride is None",
+            )
+            assert dim_order is not None
+            expected_stride = _strides_from_dim_order(arg.shape, dim_order)
+          if arg.stride() != expected_stride or arg.storage_offset() != 0:
+            if (
+                arg.storage_offset() == 0
+                and arg.is_contiguous()
+                and _is_physically_contiguous_layout(arg.shape, expected_stride)
+            ):
+              arg = tpu_torch_compile.force_strides(
+                  arg, list(expected_stride), 0
+              )
+            elif expected_stride == _strides_from_dim_order(
+                arg.shape, range(arg.ndim)
+            ):
+              arg = arg.clone(memory_format=torch.contiguous_format)
+            else:
+              arg = torch.empty_strided(
+                  arg.shape,
+                  expected_stride,
+                  dtype=arg.dtype,
+                  device=arg.device,
+              ).copy_(arg)
+        normalized_args.append(arg)
+      args = tuple(normalized_args)
     x = self.submod(*args)
     # AOT Autograd compiled submodules always wrap their output in a tuple.
     # If the original subgraph did not return a tuple, we unwrap the singleton
@@ -697,6 +979,25 @@ def _clone_graph_module(gm: torch.fx.GraphModule) -> torch.fx.GraphModule:
   return cloned
 
 
+def _assign_transferred_tensor_attr(
+    gm: torch.fx.GraphModule,
+    attr_target: str,
+    target: torch.Tensor,
+    target_device: torch.device | str,
+) -> None:
+  """Transfers `target` to `target_device` and rebinds `attr_target` on `gm`."""
+  moved = target.to(target_device)
+  if isinstance(target, torch.nn.Parameter):
+    _assign_attr(
+        torch.nn.Parameter(moved, requires_grad=target.requires_grad),
+        gm,
+        attr_target,
+        _AttrKind.PARAMETER,
+    )
+  else:
+    _assign_attr(moved, gm, attr_target, _AttrKind.CONSTANT)
+
+
 def _move_constants_to_cpu(
     gm_or_graph: torch.fx.GraphModule | torch.fx.Graph,
 ) -> None:
@@ -707,16 +1008,42 @@ def _move_constants_to_cpu(
     for gm, attr_target, target in fx_utils.iter_tensor_get_attrs(gm_or_graph):
       if target.device.type == "cpu":
         continue
-      cpu_target = target.to("cpu")
-      if isinstance(target, torch.nn.Parameter):
-        _assign_attr(
-            torch.nn.Parameter(cpu_target, requires_grad=target.requires_grad),
-            gm,
-            attr_target,
-            _AttrKind.PARAMETER,
-        )
-      else:
-        _assign_attr(cpu_target, gm, attr_target, _AttrKind.CONSTANT)
+      _assign_transferred_tensor_attr(gm, attr_target, target, "cpu")
+
+
+def _restore_eager_tpu_constants(submod: torch.fx.GraphModule) -> None:
+  """Restores CPU-moved TPU-typed `get_attr` attributes on an eager submod."""
+  with unset_fake_temporarily():
+    for mod in submod.modules():
+      if not isinstance(mod, torch.fx.GraphModule):
+        continue
+      tpu_attr_devices: dict[str, torch.device] = {}
+      for node in mod.graph.find_nodes(op="get_attr"):
+        val = node.meta.get("val")
+        if isinstance(val, torch.Tensor) and val.device.type == _Device.TPU:
+          tpu_attr_devices.setdefault(str(node.target), val.device)
+      for attr_target, tpu_device in tpu_attr_devices.items():
+        # pylint: disable-next=protected-access
+        target = torch.fx.graph_module._get_attr(mod, attr_target)
+        if (
+            isinstance(target, torch.Tensor)
+            and target.device.type == _Device.CPU
+        ):
+          _assign_transferred_tensor_attr(mod, attr_target, target, tpu_device)
+
+
+def _matches_fake_mode(val: Any, fake_mode: FakeTensorMode) -> bool:
+  """Returns whether `val` belongs to `fake_mode` or needs no fake mode."""
+  if isinstance(val, torch.Tensor):
+    return (
+        isinstance(val, torch._subclasses.FakeTensor)  # pylint: disable=protected-access
+        and val.fake_mode is fake_mode
+    )
+  if isinstance(val, (torch.SymInt, torch.SymFloat, torch.SymBool)):
+    return (
+        val.node.shape_env is None or val.node.shape_env is fake_mode.shape_env
+    )
+  return True
 
 
 class _SubmodCompiler(torch.fx.interpreter.Interpreter):
@@ -724,7 +1051,8 @@ class _SubmodCompiler(torch.fx.interpreter.Interpreter):
 
   This class traverses the topologically-sorted split GraphModule sequentially,
   compiles all TPU submodules and propagates input/output shapes from one
-  submodule to the next. CPU submodules are left uncompiled to run eagerly.
+  submodule to the next. CPU and eager-TPU submodules are left uncompiled to
+  run eagerly.
   """
 
   def __init__(
@@ -734,12 +1062,15 @@ class _SubmodCompiler(torch.fx.interpreter.Interpreter):
       fake_mode: torch._subclasses.fake_tensor.FakeTensorMode,
       base_module_name: str | None = None,
       cpu_submods: Collection[str] = frozenset(),
+      eager_tpu_submods: Collection[str] = frozenset(),
   ):
     super().__init__(module)
     self.compiler_fn = compiler_fn
     self.fake_mode = fake_mode
     self.base_module_name = base_module_name
     self.cpu_submods = cpu_submods
+    self.eager_tpu_submods = eager_tpu_submods
+    self.eager_tpu_nodes: set[torch.fx.Node] = set()
     self.has_multiple_submods = (
         sum(1 for n in module.graph.nodes if n.op == "call_module") > 1
     )
@@ -771,6 +1102,9 @@ class _SubmodCompiler(torch.fx.interpreter.Interpreter):
       args: Sequence[InputType],
       kwargs: Any,
       submod_name: str | None = None,
+      eager_tpu_arg_layouts: Sequence[
+          tuple[int, Sequence[int] | None, Sequence[int] | None]
+      ] = (),
   ) -> Any:
     """Compiles a single submodule into a PJRT executable wrapper."""
     if len(kwargs) != 0:
@@ -819,11 +1153,30 @@ class _SubmodCompiler(torch.fx.interpreter.Interpreter):
         torch.empty_like(arg) if i in cpu_arg_indices else arg
         for i, arg in enumerate(args)
     ]
+    cpu_arg_devices: dict[int, torch.device] = {}
+    if cpu_arg_indices:
+      target_device = (
+          next(
+              (
+                  arg.device
+                  for arg in args
+                  if isinstance(arg, torch.Tensor)
+                  and arg.device.type == _Device.TPU
+              ),
+              None,
+          )
+          or torch.accelerator.current_accelerator()
+      )
+      if target_device is not None:
+        cpu_arg_devices = {i: target_device for i in cpu_arg_indices}
     compiled_submod_real = self.compiler_fn(
         input_mod, compile_args, module_name=full_submod_name
     )
     wrapper = _WrapperModule(
-        compiled_submod_real, unwrap_singleton_tuple, cpu_arg_indices
+        compiled_submod_real,
+        unwrap_singleton_tuple,
+        cpu_arg_devices,
+        eager_tpu_arg_layouts,
     )
     return wrapper
 
@@ -843,26 +1196,147 @@ class _SubmodCompiler(torch.fx.interpreter.Interpreter):
       else:
         new_args.append(arg)
 
-    if n.op == "call_module" and n.target in self.cpu_submods:
-      # CPU submodules run eagerly, so only their output shapes are propagated.
+    if n.op == "call_module" and (
+        n.target in self.cpu_submods or n.target in self.eager_tpu_submods
+    ):
+      submod = self.fetch_attr(str(n.target))
+      eager_arg_tpu_devices: dict[int, torch.device] = {}
+      if n.target in self.eager_tpu_submods:
+        self.eager_tpu_nodes.add(n)
+        _restore_eager_tpu_constants(submod)
+        placeholders = [
+            node for node in submod.graph.nodes if node.op == "placeholder"
+        ]
+        for i, (ph, arg) in enumerate(zip(placeholders, new_args)):
+          ph_val = ph.meta.get("val")
+          if (
+              isinstance(arg, torch.Tensor)
+              and arg.device.type == _Device.CPU
+              and isinstance(ph_val, torch.Tensor)
+              and ph_val.device.type == _Device.TPU
+          ):
+            eager_arg_tpu_devices[i] = ph_val.device
+        if eager_arg_tpu_devices:
+          tt_errors.internal_check(
+              not kwargs,
+              "Expected only positional args for eager-TPU modules",
+          )
+          # CPU-moved constants from CPU partitions arrive on CPU at runtime;
+          # wrap the eager-TPU submodule to move them back to TPU.
+          self.module.delete_submodule(str(n.target))
+          self.module.add_submodule(
+              str(n.target),
+              _WrapperModule(
+                  submod,
+                  unwrap_singleton_tuple=False,
+                  cpu_arg_devices=eager_arg_tpu_devices,
+              ),
+          )
+        # Reuse existing AOTAutograd FakeTensor metadata so ops like
+        # `while_loop_stack_output` are not re-traced with fresh unconstrained
+        # unbacked symbols (which would fail bounds checks on downstream
+        # `select`/`slice` and leak symbols into `shape_env`).
+        leaves, spec = pytree.tree_flatten(submod.graph.output_node().args[0])
+        if all(
+            not isinstance(x, torch.fx.Node) or "val" in x.meta for x in leaves
+        ):
+          vals = [
+              x.meta["val"] if isinstance(x, torch.fx.Node) else x
+              for x in leaves
+          ]
+          if all(
+              _matches_fake_mode(v, self.fake_mode)
+              for v in pytree.tree_leaves(vals)
+          ):
+            return pytree.tree_unflatten(vals, spec)
+      eager_new_args = new_args
+      if eager_arg_tpu_devices:
+        with self.fake_mode:
+          eager_new_args = [
+              arg.to(eager_arg_tpu_devices[i])
+              if i in eager_arg_tpu_devices
+              else arg
+              for i, arg in enumerate(new_args)
+          ]
+      # Eager submodules are not compiled, so only their output shapes are
+      # propagated.
       with self.fake_mode, _allow_non_fake_inputs(self.fake_mode):
-        return self.fetch_attr(str(n.target))(*new_args, **kwargs)
+        return submod(*eager_new_args, **kwargs)
+
+    if (
+        n.op == "call_function"
+        and n.target is operator.getitem
+        and n.args
+        and isinstance(n.args[0], torch.fx.Node)
+        and n.args[0] in self.eager_tpu_nodes
+    ):
+      self.eager_tpu_nodes.add(n)
 
     if n.op == "call_module":
       real_mod = self.fetch_attr(str(n.target))
 
+      eager_tpu_arg_indices = {
+          i
+          for i, arg_node in enumerate(n.args)
+          if isinstance(arg_node, torch.fx.Node)
+          and arg_node in self.eager_tpu_nodes
+          and isinstance(new_args[i], torch.Tensor)
+      }
+      eager_tpu_arg_layouts: list[
+          tuple[int, tuple[int, ...] | None, tuple[int, ...] | None]
+      ] = []
+      normalized_eager_tpu_args: dict[int, torch.Tensor] = {}
+      if eager_tpu_arg_indices:
+        with self.fake_mode:
+          submod_args = []
+          for i, arg in enumerate(new_args):
+            if i in eager_tpu_arg_indices:
+              normalized_arg = torch.empty_like(arg)
+              submod_args.append(normalized_arg)
+              normalized_eager_tpu_args[i] = normalized_arg
+              stride = normalized_arg.stride()
+              if any(isinstance(s, torch.SymInt) for s in stride):
+                eager_tpu_arg_layouts.append(
+                    (i, None, tuple(normalized_arg.dim_order()))
+                )
+              else:
+                eager_tpu_arg_layouts.append(
+                    (i, tuple(int(s) for s in stride), None)
+                )
+            else:
+              submod_args.append(arg)
+      else:
+        submod_args = new_args
+
       # Copy the submodule's graph before compiling to prevent compiler-time
       # metadata mutation and structural corruption of nodes/inputs.
       comp_mod = _clone_graph_module(real_mod)
+      if normalized_eager_tpu_args:
+        ph_nodes = [
+            node for node in comp_mod.graph.nodes if node.op == "placeholder"
+        ]
+        for idx, normalized_arg in normalized_eager_tpu_args.items():
+          ph = ph_nodes[idx]
+          ph.meta["val"] = normalized_arg
+          if "example_value" in ph.meta:
+            ph.meta["example_value"] = normalized_arg
+          if "tensor_meta" in ph.meta:
+            ph.meta["tensor_meta"] = shape_prop._extract_tensor_metadata(  # pylint: disable=protected-access
+                normalized_arg
+            )
       compiled_submod_real = self.compile_submod(
-          comp_mod, new_args, kwargs, submod_name=str(n.target)
+          comp_mod,
+          submod_args,
+          kwargs,
+          submod_name=str(n.target),
+          eager_tpu_arg_layouts=eager_tpu_arg_layouts,
       )
 
       # Propagate fake output shapes to downstream submodules. The submodule's
       # sunk-in constants are real (not fake) tensors, so the fake mode is
       # relaxed to accept them.
       with self.fake_mode, _allow_non_fake_inputs(self.fake_mode):
-        fake_out = real_mod(*new_args, **kwargs)
+        fake_out = real_mod(*submod_args, **kwargs)
 
       # Stitch the compiled submodule back into the parent GraphModule
       self.module.delete_submodule(n.target)
@@ -883,6 +1357,7 @@ class _SplitCompiledExecutable(CompiledArtifact):
       pg_to_num_collectives: Mapping[ProcessGroupId, int] | None = None,
       graph_module_str: str | None = None,
       has_tpu_subgraph_rng: bool = False,
+      eager_tpu_uids: Mapping[str, str] | None = None,
   ):
     """Initializes a _SplitCompiledExecutable.
 
@@ -893,8 +1368,11 @@ class _SplitCompiledExecutable(CompiledArtifact):
         this executable.
       graph_module_str: The optional unpartitioned graph module string for
         logging.
-      has_tpu_subgraph_rng: Whether any non-compiled partition contains a HOP
-        subgraph drawing TPU RNG.
+      has_tpu_subgraph_rng: Whether any non-compiled CPU or eager-TPU partition
+        updates TPU RNG (directly or inside a HOP subgraph).
+      eager_tpu_uids: Optional mapping from `_Device.EAGER_TPU` submodule target
+        name to its precomputed unique identifier. If `None`, defaults to an
+        empty mapping.
     """
     super().__init__()
     self.recompile_fn = recompile_fn
@@ -903,6 +1381,7 @@ class _SplitCompiledExecutable(CompiledArtifact):
     )
     self._graph_module_str = graph_module_str
     self._has_tpu_subgraph_rng = has_tpu_subgraph_rng
+    self._eager_tpu_uids = dict(eager_tpu_uids) if eager_tpu_uids else {}
 
     self._split_gm = target
 
@@ -945,7 +1424,8 @@ class _SplitCompiledExecutable(CompiledArtifact):
          recreate the object.
       2. A tuple of arguments containing target (a split `GraphModule` or
          `GraphPickler`-serialized `bytes`), recompile_fn,
-         pg_to_num_collectives, graph_module_str, and has_tpu_subgraph_rng.
+         pg_to_num_collectives, graph_module_str, has_tpu_subgraph_rng, and
+         eager_tpu_uids.
 
     Returns:
       A tuple (callable, args_tuple) used by the pickle module to
@@ -965,6 +1445,7 @@ class _SplitCompiledExecutable(CompiledArtifact):
             self.pg_to_num_collectives,
             self._graph_module_str,
             self._has_tpu_subgraph_rng,
+            self._eager_tpu_uids,
         ),
     )
 
@@ -1014,11 +1495,28 @@ class _SplitCompiledExecutable(CompiledArtifact):
     return all(exe.is_resolved for exe in self.compiled_executables)
 
   def executable_unique_identifier(self) -> str:
-    values = [
-        executable.executable_unique_identifier()
-        for executable in self.compiled_executables
-    ]
+    values: list[str] = []
+    for node in self._split_gm.graph.nodes:
+      if node.op != "call_module":
+        continue
+      target = str(node.target)
+      mod = self._split_gm.get_submodule(target)
+      inner = mod.submod if isinstance(mod, _WrapperModule) else mod
+      if isinstance(inner, CompiledArtifact):
+        values.append(inner.executable_unique_identifier())
+      elif target in self._eager_tpu_uids:
+        values.append(self._eager_tpu_uids[target])
     return ":".join(value for value in values if value)
+
+
+def _fingerprint_graph_module(gm: torch.fx.GraphModule) -> str:
+  """Fingerprints `gm` and all nested `GraphModule`s by generated code."""
+  parts = [
+      f"{path}:{mod.code}"
+      for path, mod in gm.named_modules()
+      if isinstance(mod, torch.fx.GraphModule)
+  ]
+  return str(tpu_torch_compile.fingerprint64("\n".join(parts)))
 
 
 def _has_higher_order_op(module: torch.nn.Module) -> bool:
@@ -1071,6 +1569,7 @@ def _unpickle_split_compiled_executable(
     pg_to_num_collectives: Mapping[ProcessGroupId, int] | None = None,
     graph_module_str: str | None = None,
     has_tpu_subgraph_rng: bool = False,
+    eager_tpu_uids: Mapping[str, str] | None = None,
 ) -> _SplitCompiledExecutable:
   """Reconstructs a _SplitCompiledExecutable from target.
 
@@ -1082,8 +1581,11 @@ def _unpickle_split_compiled_executable(
     recompile_fn: Callable for recompiling the graph.
     pg_to_num_collectives: The mapping of process groups to collective counts.
     graph_module_str: The optional unpartitioned graph module string.
-    has_tpu_subgraph_rng: Whether any non-compiled partition contains a HOP
-      subgraph drawing TPU RNG.
+    has_tpu_subgraph_rng: Whether any non-compiled CPU or eager-TPU partition
+      updates TPU RNG (directly or inside a HOP subgraph).
+    eager_tpu_uids: Optional mapping from `_Device.EAGER_TPU` submodule target
+      name to its precomputed unique identifier. If `None`, defaults to an empty
+      mapping.
 
   Returns:
     A deserialized _SplitCompiledExecutable instance.
@@ -1096,6 +1598,7 @@ def _unpickle_split_compiled_executable(
       pg_to_num_collectives=pg_to_num_collectives,
       graph_module_str=graph_module_str,
       has_tpu_subgraph_rng=has_tpu_subgraph_rng,
+      eager_tpu_uids=eager_tpu_uids,
   )
 
 
@@ -1294,8 +1797,10 @@ class SplitCompiler(compiler.Compiler):
         graph_module, "clone_mutated_returned_placeholders"
     ).apply_graph_pass(clone_mutated_returned_placeholders.apply)
     devices = _assign_devices(graph_module.graph)
-    # Constants used on CPU must stay CPU tensors. TPU partitions using them
-    # still embed them when the base compiler marks its own copy of the graph.
+    # Constants used on CPU stay CPU tensors. Compiled TPU partitions still
+    # embed them when the base compiler marks its own copy of the graph, while
+    # eager-TPU partitions restore skipped TPU-typed constants and transfer
+    # CPU-moved constant inputs back to TPU in `_SubmodCompiler`.
     graph_transform_observer.GraphTransformObserver(
         graph_module, "mark_embedded_constants"
     ).apply_graph_pass(
@@ -1336,10 +1841,11 @@ class SplitCompiler(compiler.Compiler):
       rng_devs = _node_rng_devices(
           graph_module, node, device, subgraph_op_info_cache
       )
-      if device == _Device.CPU and _Device.TPU in rng_devs:
+      if device in (_Device.CPU, _Device.EAGER_TPU) and _Device.TPU in rng_devs:
         has_tpu_subgraph_rng = True
       for rng_dev in rng_devs:
-        # Random ops on each device keep their order to draw the same values.
+        # Random ops on each physical device keep their order across CPU,
+        # compiled-TPU, and eager-TPU partitions.
         inputs.append(last_random_ops.get(rng_dev))
         last_random_ops[rng_dev] = node
       stage = _ScheduledStage.after(stages[n] for n in inputs if n in stages)
@@ -1424,10 +1930,20 @@ class SplitCompiler(compiler.Compiler):
     cpu_submods = {
         f"submod_{i}" for (_, stage), i in partition_ids.items() if stage.is_cpu
     }
-    logging.info(
-        "Split graph into %d partitions, %d of which run on CPU",
+    eager_tpu_submods = {
+        f"submod_{i}"
+        for (_, stage), i in partition_ids.items()
+        if stage.stage.device == _Device.EAGER_TPU
+    }
+    # Warn when falling back to uncompiled eager TPU partitions so users know
+    # part of the compiled function runs op-by-op on TPU.
+    log_fn = logging.warning if eager_tpu_submods else logging.info
+    log_fn(
+        "Split graph into %d partitions, %d of which run on CPU and %d eagerly"
+        " on TPU",
         len(partition_ids),
         len(cpu_submods),
+        len(eager_tpu_submods),
     )
 
     # WARNING: agents tend to fix regressions by falling back to the base_compiler
@@ -1467,7 +1983,16 @@ class SplitCompiler(compiler.Compiler):
 
     fake_mode = detect_fake_mode(example_inputs)
     if fake_mode is None:
-      fake_mode = torch._subclasses.fake_tensor.FakeTensorMode()  # pylint: disable=protected-access
+      fake_mode = detect_fake_mode([
+          node.meta["val"]
+          for node in graph_module.graph.nodes
+          if "val" in node.meta
+      ])
+    if fake_mode is None:
+      fake_mode = torch._subclasses.fake_tensor.FakeTensorMode(  # pylint: disable=protected-access
+          shape_env=symbolic_shapes.ShapeEnv(),
+          static_shapes=True,
+      )
 
     compiler_fn = functools.partial(
         self.base_compiler.__call__, is_fwd=is_fwd, **kwargs
@@ -1478,16 +2003,25 @@ class SplitCompiler(compiler.Compiler):
         fake_mode,
         base_module_name=module_name,
         cpu_submods=cpu_submods,
+        eager_tpu_submods=eager_tpu_submods,
     )
 
     # See NOTE: [Deferring tensor pack/unpack hooks until runtime]
     with torch._dynamo.utils._disable_saved_tensors_hooks_during_tracing():  # pylint: disable=protected-access
       submod_compiler.run(*example_inputs)
     split_gm.recompile()
+    eager_tpu_uids: dict[str, str] = {}
+    for name in eager_tpu_submods:
+      submod = getattr(split_gm, name, None)
+      if isinstance(submod, _WrapperModule):
+        submod = submod.submod
+      if isinstance(submod, torch.fx.GraphModule):
+        eager_tpu_uids[name] = f"eager_tpu:{_fingerprint_graph_module(submod)}"
     return _SplitCompiledExecutable(
         target=split_gm,
         graph_module_str=graph_module.print_readable(print_output=False),
         has_tpu_subgraph_rng=has_tpu_subgraph_rng,
+        eager_tpu_uids=eager_tpu_uids,
     )
 
   def __call__(

@@ -3346,6 +3346,7 @@ torch_tpu_py_test(
         "//src/torch_tpu/_internal/compile:debug",
         "//src/torch_tpu/_internal/compile:split_compiler",
         "//src/torch_tpu/_internal/compile:tpu_torch_compile",
+        "//src/torch_tpu/_internal/compile:while_loop",
         "//src/torch_tpu/_internal/device:_device_ops_backend",
         "//src/torch_tpu/_internal/execution_mode",
         "//src/torch_tpu/_internal/pallas",

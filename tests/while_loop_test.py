@@ -17,6 +17,7 @@
 import gc
 import itertools
 import operator
+import pickle
 import re
 from unittest import mock
 from absl import logging
@@ -36,6 +37,7 @@ from torch_tpu._internal.compile import compiler
 from torch_tpu._internal.compile import debug as tpu_debug
 from torch_tpu._internal.compile import split_compiler
 from torch_tpu._internal.compile import tpu_torch_compile
+from torch_tpu._internal.compile import while_loop as tpu_while_loop
 from torch_tpu._internal.device import _device_ops_backend
 from torch_tpu._internal.utils import test_utils as utils
 from tests import seed_test_utils
@@ -855,23 +857,32 @@ class WhileLoopTest(seed_test_utils.RepeatableTest):
       raise ValueError("simulated cond failure")
 
     # 1. Outside a nested trace, exceptions in body_fn or cond_fn must leave no
-    # export-mode generator override behind.
-    for cond_fn, body_fn, expected_err in (
-        (lambda s, a: s < 2, failing_body, "simulated body failure"),
-        (failing_cond, lambda s, a: (s + 1, a + 1.0), "simulated cond failure"),
+    # export-mode generator override behind for both while_loop and
+    # while_loop_stack_output.
+    for op in (
+        torch.ops.higher_order.while_loop,
+        torch.ops.higher_order.while_loop_stack_output,
     ):
-      tpu_torch_compile.clear_export_mode_default_device_generators()
-      with self.assertRaisesRegex(  # ASSERT_RAISES_OK=testing finally cleanup
-          ValueError, expected_err
+      for cond_fn, body_fn, expected_err in (
+          (lambda s, a: s < 2, failing_body, "simulated body failure"),
+          (
+              failing_cond,
+              lambda s, a: (s + 1, a + 1.0),
+              "simulated cond failure",
+          ),
       ):
-        torch.ops.higher_order.while_loop(cond_fn, body_fn, (step, x), ())
-      with execution_mode.set_eager_mode(
-          execution_mode.EagerMode._INTERNAL_COMPILE_FX_GRAPH
-      ):
-        with self.assertRaisesRegex(  # ASSERT_RAISES_OK=verifying no override leaked
-            RuntimeError, "expected export mode default generator to be set"
+        tpu_torch_compile.clear_export_mode_default_device_generators()
+        with self.assertRaisesRegex(  # ASSERT_RAISES_OK=testing finally cleanup
+            ValueError, expected_err
         ):
-          _ = _device_ops_backend.get_default_generator(0)
+          op(cond_fn, body_fn, (step, x), ())
+        with execution_mode.set_eager_mode(
+            execution_mode.EagerMode._INTERNAL_COMPILE_FX_GRAPH
+        ):
+          with self.assertRaisesRegex(  # ASSERT_RAISES_OK=verifying no override leaked
+              RuntimeError, "expected export mode default generator to be set"
+          ):
+            _ = _device_ops_backend.get_default_generator(0)
 
     # 2. Inside a nested trace with a pre-installed export generator, exceptions
     # in body_fn or cond_fn must restore that exact outer export generator.
@@ -2110,6 +2121,23 @@ class WhileLoopTest(seed_test_utils.RepeatableTest):
       )
       return r1, loop_out
 
+    lim2 = torch.tensor(2, dtype=torch.int32, device=self.device)
+
+    def eager_tpu_between_compiled_rng(x, s0, a0, lim):
+      mid = (x + 1.0).cpu().to(x.device)
+      r1 = torch.rand_like(mid)
+      _, stacked = torch.ops.higher_order.while_loop_stack_output(
+          lambda s, a, m: s < m,
+          lambda s, a, m: (s + 1, a + torch.rand_like(a)),
+          (s0, a0),
+          (lim,),
+      )
+      # Direct non-HOP EAGER_TPU RNG op (`rand_like` on unbacked `stacked`)
+      # between compiled TPU RNG partitions.
+      stacked_noise = torch.rand_like(stacked)
+      r2 = torch.rand((4,), device=x.device)
+      return r1, (stacked + stacked_noise).cpu(), r2
+
     def assert_multi_partition(log_outputs):
       partitions = [
           int(n)
@@ -2143,6 +2171,11 @@ class WhileLoopTest(seed_test_utils.RepeatableTest):
         ("rand_then_loop", rand_then_loop, (x0, step0, acc0)),
         ("loop_then_rand", loop_then_rand, (x0, step0)),
         ("rand_then_nested_loop", rand_then_nested_loop, (x0, step0, acc0)),
+        (
+            "eager_tpu_between_compiled_rng",
+            eager_tpu_between_compiled_rng,
+            (x0, step0, acc0, lim2),
+        ),
     )
     for name, fn, args in cases:
       with self.subTest(case=name):
@@ -2180,6 +2213,1004 @@ class WhileLoopTest(seed_test_utils.RepeatableTest):
       assert_seed_parity(
           const_loop_to_cpu, (x0,), compiled_const, check_logs=False
       )
+
+  @parameterized.product(
+      compiled=[False, True],
+      num_steps=[0, 1, 5, 16, 17, 50],
+  )
+  def test_while_loop_stack_output_trip_counts(
+      self, compiled: bool, num_steps: int
+  ):
+    """Covers 0-trip, partial, exact-chunk (16), multi-chunk, and empty."""
+
+    def fn(step0, x0, empty0, limit, delta):
+      return torch.ops.higher_order.while_loop_stack_output(
+          lambda s, a, e, m, d: s < m,
+          lambda s, a, e, m, d: (s + 1, a + d, e + 1.0),
+          (step0, x0, empty0),
+          (limit, delta),
+      )
+
+    step_cpu = torch.tensor(0, dtype=torch.int32)
+    x_cpu = torch.randn((2, 3), dtype=torch.float32)
+    empty_cpu = torch.empty((0, 3), dtype=torch.float32)
+    lim_cpu = torch.tensor(num_steps, dtype=torch.int32)
+    delta_cpu = torch.randn((2, 3), dtype=torch.float32)
+
+    exp_s, exp_x, exp_e = fn(step_cpu, x_cpu, empty_cpu, lim_cpu, delta_cpu)
+
+    step_tpu = step_cpu.to(self.device)
+    x_tpu = x_cpu.to(self.device)
+    out_s, out_x, out_e = self._run(
+        fn,
+        step_tpu,
+        x_tpu,
+        empty_cpu.to(self.device),
+        lim_cpu.to(self.device),
+        delta_cpu.to(self.device),
+        compiled=compiled,
+    )
+
+    self.assertEqual(out_s.shape, exp_s.shape)
+    self.assertEqual(out_x.shape, exp_x.shape)
+    self.assertEqual(out_e.shape, exp_e.shape)
+    utils.assert_close(out_s.cpu(), exp_s)
+    utils.assert_close(out_x.cpu(), exp_x)
+    # 0-trip must return a fresh clone rather than aliasing the carry input.
+    if num_steps == 0:
+      out_x.add_(100.0)
+      utils.assert_close(x_tpu.cpu(), x_cpu)
+
+  def test_while_loop_stack_output_byte_budget_cap(self):
+    """Tight byte budget forces max_chunk_steps=1 across multiple chunks."""
+
+    def fn(step0, x0):
+      return torch.ops.higher_order.while_loop_stack_output(
+          lambda s, a: s < 5,
+          lambda s, a: (s + 1, a * 2.0 + 1.0),
+          (step0, x0),
+          (),
+      )
+
+    step_cpu = torch.tensor(0, dtype=torch.int32)
+    x_cpu = torch.tensor([1.0, -0.5, 2.0], dtype=torch.float32)
+    exp_s, exp_x = fn(step_cpu, x_cpu)
+
+    chunk_sizes_seen: list[int] = []
+    orig_chunk_op = tpu_torch_compile.create_while_loop_stack_chunk_op
+
+    def _recording_chunk_op(*args, **kwargs):
+      chunk_sizes_seen.append(args[4])
+      return orig_chunk_op(*args, **kwargs)
+
+    with (
+        mock.patch.object(tpu_while_loop, "_MAX_STACK_CHUNK_BYTES", 1),
+        mock.patch.object(
+            tpu_torch_compile,
+            "create_while_loop_stack_chunk_op",
+            autospec=True,
+            side_effect=_recording_chunk_op,
+        ),
+    ):
+      out_s, out_x = fn(step_cpu.to(self.device), x_cpu.to(self.device))
+
+    self.assertEqual(chunk_sizes_seen, [1, 1, 1, 1, 1])
+    utils.assert_close(out_s.cpu(), exp_s)
+    utils.assert_close(out_x.cpu(), exp_x)
+
+    # Under the default byte budget, a 50-step loop exercises power-of-two chunk
+    # doubling: 16 -> 32 (total 48) -> 64 (completes remaining 2 steps).
+    def long_fn(step0, x0):
+      return torch.ops.higher_order.while_loop_stack_output(
+          lambda s, a: s < 50,
+          lambda s, a: (s + 1, a * 0.5 + 1.0),
+          (step0, x0),
+          (),
+      )
+
+    exp_long_s, exp_long_x = long_fn(step_cpu, x_cpu)
+    chunk_sizes_seen.clear()
+    with mock.patch.object(
+        tpu_torch_compile,
+        "create_while_loop_stack_chunk_op",
+        autospec=True,
+        side_effect=_recording_chunk_op,
+    ):
+      out_long_s, out_long_x = long_fn(
+          step_cpu.to(self.device), x_cpu.to(self.device)
+      )
+
+    self.assertEqual(chunk_sizes_seen, [16, 32, 64])
+    utils.assert_close(out_long_s.cpu(), exp_long_s)
+    utils.assert_close(out_long_x.cpu(), exp_long_x)
+
+  @parameterized.product(
+      compiled=[False, True],
+      num_steps=[0, 3, 20],
+  )
+  def test_while_loop_stack_output_rng_determinism(
+      self, compiled: bool, num_steps: int
+  ):
+    """RNG advances identically across chunks and compiled boundaries."""
+
+    def fn(step0, acc0, limit):
+      pre = torch.rand((4,), dtype=torch.float32, device=acc0.device)
+      stacked_s, stacked_a = torch.ops.higher_order.while_loop_stack_output(
+          lambda s, a, m: s < m,
+          lambda s, a, m: (
+              s + 1,
+              a + torch.rand((4,), dtype=torch.float32, device=a.device),
+          ),
+          (step0, acc0 + pre),
+          (limit,),
+      )
+      post = torch.rand((4,), dtype=torch.float32, device=acc0.device)
+      return stacked_s, stacked_a, post
+
+    step_t = torch.tensor(0, dtype=torch.int32, device=self.device)
+    acc_t = torch.zeros((4,), dtype=torch.float32, device=self.device)
+    lim_t = torch.tensor(num_steps, dtype=torch.int32, device=self.device)
+
+    torch.manual_seed(777)
+    ref_a = acc_t + torch.rand((4,), dtype=torch.float32, device=self.device)
+    ref_s = [step_t + k + 1 for k in range(num_steps)]
+    ref_as = [
+        ref_a := ref_a
+        + torch.rand((4,), dtype=torch.float32, device=self.device)
+        for _ in range(num_steps)
+    ]
+    ref_stacked_s = torch.stack(ref_s) if ref_s else step_t.unsqueeze(0)
+    ref_stacked_a = torch.stack(ref_as) if ref_as else ref_a.unsqueeze(0)
+    ref_post = torch.rand((4,), dtype=torch.float32, device=self.device)
+
+    torch.manual_seed(777)
+    out_s, out_a, out_post = self._run(
+        fn, step_t, acc_t, lim_t, compiled=compiled
+    )
+    utils.assert_close(out_s.cpu(), ref_stacked_s.cpu())
+    utils.assert_close(out_a.cpu(), ref_stacked_a.cpu())
+    utils.assert_close(out_post.cpu(), ref_post.cpu())
+
+  @parameterized.named_parameters(
+      dict(testcase_name="eager_strict", compiled=False),
+      dict(testcase_name="compiled", compiled=True),
+  )
+  def test_while_loop_stack_output_non_contiguous_and_no_donation(
+      self, compiled: bool
+  ):
+    """Non-contiguous carries work and donating body ops never consume input."""
+
+    def _add_jax(a: jax.Array, b: jax.Array) -> jax.Array:
+      return a + b
+
+    donating_add = pallas.jax_op(
+        "while_loop_test::stack_output_donating_add",
+        _add_jax,
+        donate_argnums=(0,),
+    )
+
+    def fn(step0, x_t, buf, inc):
+      return torch.ops.higher_order.while_loop_stack_output(
+          lambda s, a, b, d: s < 3,
+          lambda s, a, b, d: (s + 1, a + 1.0, donating_add(b, d)),
+          (step0, x_t, buf),
+          (inc,),
+      )
+
+    step_cpu = torch.tensor(0, dtype=torch.int32)
+    base_cpu = torch.arange(6, dtype=torch.float32).reshape(2, 3)
+    x_t_cpu = base_cpu.t()  # non-contiguous (3, 2)
+    buf_cpu = torch.ones((4,), dtype=torch.float32)
+    inc_cpu = torch.full((4,), 2.0, dtype=torch.float32)
+
+    buf_tpu = buf_cpu.to(self.device)
+    out_s, out_x, out_buf = self._run(
+        fn,
+        step_cpu.to(self.device),
+        x_t_cpu.to(self.device),
+        buf_tpu,
+        inc_cpu.to(self.device),
+        compiled=compiled,
+    )
+    utils.assert_close(out_s.cpu(), torch.tensor([1, 2, 3], dtype=torch.int32))
+    utils.assert_close(
+        out_x.cpu(),
+        torch.stack([x_t_cpu + 1.0, x_t_cpu + 2.0, x_t_cpu + 3.0], dim=0),
+    )
+    utils.assert_close(
+        out_buf.cpu(),
+        torch.stack([buf_cpu + 2.0, buf_cpu + 4.0, buf_cpu + 6.0], dim=0),
+    )
+    # Input carry buffer must remain readable (never donated).
+    utils.assert_close(buf_tpu.cpu(), buf_cpu)
+
+  def test_while_loop_stack_output_compiled_partitions_prefix_and_suffix(self):
+    """Compiled prefix and static suffix compile on TPU around eager stack op."""
+
+    def fn(step0, x0, weight, limit):
+      # Static prefix (compiled TPU).
+      x_in = x0 * weight + 1.0
+      # Unbacked-shape region (eager TPU).
+      _, stacked_x = torch.ops.higher_order.while_loop_stack_output(
+          lambda s, a, w, m: s < m,
+          lambda s, a, w, m: (s + 1, a * 0.5 + w[0]),
+          (step0, x_in),
+          (weight, limit),
+      )
+      last = stacked_x[-1]
+      total = stacked_x.sum()
+      ckpt = torch.cat([x_in.unsqueeze(0), stacked_x[:-1]], dim=0)
+      # Static suffix consuming static `last` and `total` (compiled TPU).
+      out = last * 2.0 + total
+      return out, ckpt
+
+    step_cpu = torch.tensor(0, dtype=torch.int32)
+    x_cpu = torch.randn((3, 3), dtype=torch.float32)
+    w_cpu = torch.randn((3, 3), dtype=torch.float32)
+    lim_cpu = torch.tensor(4, dtype=torch.int32)
+    exp_out, exp_ckpt = fn(step_cpu, x_cpu, w_cpu, lim_cpu)
+
+    debugs: list[tpu_debug.TpuCompileDebug] = []
+    compiled_fn = torch.compile(
+        fn,
+        backend="tpu",
+        fullgraph=True,
+        dynamic=False,
+        options={"serializable": False, "debug_callback": debugs.append},
+    )
+    out, ckpt = compiled_fn(
+        step_cpu.to(self.device),
+        x_cpu.to(self.device),
+        w_cpu.to(self.device),
+        lim_cpu.to(self.device),
+    )
+    utils.assert_close(out.cpu(), exp_out)
+    utils.assert_close(ckpt.cpu(), exp_ckpt)
+
+    # Verify SplitCompiler compiled the static prefix and suffix TPU partitions
+    # while leaving the `while_loop_stack_output` partition eager.
+    self.assertLen(debugs, 1)
+    (executable,) = debugs[0].compiled_executables
+    self.assertGreaterEqual(len(executable.compiled_executables), 2)
+    eager_submods = [
+        m
+        for m in executable._split_gm.children()  # pylint: disable=protected-access
+        if isinstance(m, torch.fx.GraphModule)
+    ]
+    self.assertNotEmpty(eager_submods)
+
+  def test_while_loop_stack_output_lifted_constants(self):
+    """Lifted tensor constants work across CPU, TPU, pickled, and eager."""
+
+    # 1. Mixing a root CPU constant with a body/cond TPU tensor literal under
+    # torch.compile must not let root skip_targets mask child constants.
+    def compiled_mixed_fn(step0, x0, limit):
+      cpu_bias = torch.tensor(10.0, dtype=torch.float32)
+
+      def cond_fn(s, a, lim):
+        del a
+        return s < lim + torch.tensor(0, dtype=torch.int32, device=lim.device)
+
+      def body_fn(s, a, lim):
+        del lim
+        step_delta = torch.tensor([1.0, 2.0], dtype=a.dtype, device=a.device)
+        return s + 1, a + step_delta
+
+      _, stacked = torch.ops.higher_order.while_loop_stack_output(
+          cond_fn, body_fn, (step0, x0), (limit,)
+      )
+      return stacked.sum() + cpu_bias.to(x0.device)
+
+    step_cpu = torch.tensor(0, dtype=torch.int32)
+    x_cpu = torch.tensor([1.0, 2.0], dtype=torch.float32)
+    lim_cpu = torch.tensor(3, dtype=torch.int32)
+    expected_mixed = compiled_mixed_fn(step_cpu, x_cpu, lim_cpu)
+
+    debugs: list[tpu_debug.TpuCompileDebug] = []
+    compiled_fn = torch.compile(
+        compiled_mixed_fn,
+        backend="tpu",
+        fullgraph=True,
+        dynamic=False,
+        options={"serializable": False, "debug_callback": debugs.append},
+    )
+    step_tpu = step_cpu.to(self.device)
+    x_tpu = x_cpu.to(self.device)
+    lim_tpu = lim_cpu.to(self.device)
+    utils.assert_close(
+        compiled_fn(step_tpu, x_tpu, lim_tpu).cpu(), expected_mixed
+    )
+
+    # 2. Pickling a _SplitCompiledExecutable with a `while_loop_stack_output`
+    # lifted constant preserves both the unpickled executable and the live
+    # compiled_fn across subsequent invocations.
+    self.assertLen(debugs, 1)
+    (executable,) = debugs[0].compiled_executables
+    restored = pickle.loads(pickle.dumps(executable))
+    (restored_out,) = restored(step_tpu, x_tpu, lim_tpu)
+    utils.assert_close(restored_out.cpu(), expected_mixed)
+    utils.assert_close(
+        compiled_fn(step_tpu, x_tpu, lim_tpu).cpu(), expected_mixed
+    )
+
+    # 3. Eager `while_loop_stack_output` with FX `GraphModule` subgraphs that
+    # hold lifted tensor constants marks and traces them cleanly.
+    root_cond = torch.nn.Module()
+    root_cond._tensor_constant0 = torch.tensor(  # pylint: disable=protected-access
+        3, dtype=torch.int32, device=self.device
+    )
+    cond_graph = torch.fx.Graph()
+    c_s = cond_graph.placeholder("s")
+    c_a = cond_graph.placeholder("a")
+    del c_a
+    c_lim = cond_graph.get_attr("_tensor_constant0")
+    cond_graph.output(
+        cond_graph.call_function(torch.ops.aten.lt.Tensor, (c_s, c_lim))
+    )
+    cond_gm = torch.fx.GraphModule(root_cond, cond_graph)
+
+    root_body = torch.nn.Module()
+    root_body._tensor_constant0 = torch.tensor(  # pylint: disable=protected-access
+        [1.0, 2.0], dtype=torch.float32, device=self.device
+    )
+    body_graph = torch.fx.Graph()
+    b_s = body_graph.placeholder("s")
+    b_a = body_graph.placeholder("a")
+    b_inc = body_graph.get_attr("_tensor_constant0")
+    b_next_s = body_graph.call_function(torch.ops.aten.add.Scalar, (b_s, 1))
+    b_next_a = body_graph.call_function(torch.ops.aten.add.Tensor, (b_a, b_inc))
+    body_graph.output((b_next_s, b_next_a))
+    body_gm = torch.fx.GraphModule(root_body, body_graph)
+
+    eager_s, eager_stacked = torch.ops.higher_order.while_loop_stack_output(
+        cond_gm, body_gm, (step_tpu, x_tpu), ()
+    )
+    utils.assert_close(
+        eager_s.cpu(), torch.tensor([1, 2, 3], dtype=torch.int32)
+    )
+    utils.assert_close(
+        eager_stacked.cpu(),
+        torch.tensor([[2.0, 4.0], [3.0, 6.0], [4.0, 8.0]], dtype=torch.float32),
+    )
+
+    # 4. Compiled CPU `while_loop_stack_output` whose nested subgraphs hold
+    # lifted CPU tensor constants keeps those CPU constants on CPU when the
+    # parent graph also executes TPU ops.
+    def compiled_cpu_lifted_fn(tpu_x, s0, x0, limit):
+      def cond_fn(s, a, lim):
+        del a
+        return s < lim + torch.tensor(0, dtype=torch.int32)
+
+      def body_fn(s, a, lim):
+        del lim
+        step_delta = torch.tensor([1.0, 2.0], dtype=a.dtype)
+        return s + 1, a + step_delta
+
+      _, stacked = torch.ops.higher_order.while_loop_stack_output(
+          cond_fn, body_fn, (s0, x0), (limit,)
+      )
+      return tpu_x + 1.0, stacked.sum()
+
+    tpu_x_in = torch.tensor([2.0, 3.0], dtype=torch.float32, device=self.device)
+    exp_tpu, exp_cpu_sum = compiled_cpu_lifted_fn(
+        tpu_x_in.cpu(), step_cpu, x_cpu, lim_cpu
+    )
+    compiled_cpu_lifted = torch.compile(
+        compiled_cpu_lifted_fn, backend="tpu", fullgraph=True, dynamic=False
+    )
+    out_tpu, out_cpu_sum = compiled_cpu_lifted(
+        tpu_x_in, step_cpu, x_cpu, lim_cpu
+    )
+    utils.assert_close(out_tpu.cpu(), exp_tpu)
+    utils.assert_close(out_cpu_sum, exp_cpu_sum)
+
+  @parameterized.named_parameters(
+      dict(testcase_name="rect_3x2", rows=3, cols=2),
+      dict(testcase_name="square_3x3", rows=3, cols=3),
+  )
+  def test_while_loop_stack_output_compiled_non_contiguous_suffix(
+      self, rows: int, cols: int
+  ):
+    """Compiled suffixes preserve EAGER_TPU strides and normalize offsets."""
+    base_cpu = (
+        torch.arange(rows * cols, dtype=torch.float32)
+        .reshape(rows, cols)
+        .contiguous()
+    )
+    x_cpu = base_cpu.t()
+    self.assertFalse(x_cpu.is_contiguous())
+    # Re-create transposed view on TPU as well so initial carry is strided.
+    x_tpu = base_cpu.to(self.device).t()
+    self.assertFalse(x_tpu.is_contiguous())
+
+    # N >= 1 with FakeTensor-vs-runtime stride divergence, non-contiguous
+    # view preservation, concrete non-zero storage_offset, and dynamic tail.
+    def fn_multi_trip(s0, a0, lim):
+      def cond_fn(s, a, lim_inner):
+        del a
+        return s < lim_inner
+
+      def body_fn(s, a, lim_inner):
+        del lim_inner
+        return s + 1, a + 1.0
+
+      _, stacked = torch.ops.higher_order.while_loop_stack_output(
+          cond_fn, body_fn, (s0, a0), (lim,)
+      )
+      y = stacked.transpose(1, 2)[0]
+      return (
+          (stacked.transpose(1, 2) + 1.0)[0] * 2.0,
+          y.t().reshape(-1),
+          torch.as_strided(y, (2,), (1,), 0) + 1.0,
+          stacked[:, 1:][0] * 2.0,
+          stacked[:, :, 1:][0] * 2.0,
+          stacked[-1] * 2.0,
+      )
+
+    s_cpu = torch.tensor(0, dtype=torch.int32)
+    lim_cpu = torch.tensor(3, dtype=torch.int32)
+    expected_multi = fn_multi_trip(s_cpu, x_cpu, lim_cpu)
+    debugs_multi: list[tpu_debug.TpuCompileDebug] = []
+    compiled_multi = torch.compile(
+        fn_multi_trip,
+        backend="tpu",
+        fullgraph=True,
+        dynamic=False,
+        options={
+            "serializable": False,
+            "debug_callback": debugs_multi.append,
+        },
+    )
+    actual_multi = compiled_multi(
+        s_cpu.to(self.device), x_tpu, lim_cpu.to(self.device)
+    )
+    for actual, expected in zip(actual_multi, expected_multi, strict=True):
+      utils.assert_close(actual.cpu(), expected)
+    self.assertLen(debugs_multi, 1)
+    (multi_exe,) = debugs_multi[0].compiled_executables
+    self.assertGreaterEqual(len(multi_exe.compiled_executables), 1)
+    self.assertTrue(
+        any(
+            isinstance(m, split_compiler._WrapperModule)
+            and bool(m.eager_tpu_arg_layouts)
+            for m in multi_exe._split_gm.children()  # pylint: disable=protected-access
+        )
+    )
+
+    # N == 0 fast path must also match compiled contiguous stack layout even
+    # when the initial carry is non-contiguous.
+    def fn_zero_trip(s0, a0, lim):
+      def cond_fn(s, a, lim_inner):
+        del a
+        return s < lim_inner
+
+      def body_fn(s, a, lim_inner):
+        del lim_inner
+        return s + 1, a + 1.0
+
+      _, stacked = torch.ops.higher_order.while_loop_stack_output(
+          cond_fn, body_fn, (s0, a0), (lim,)
+      )
+      return stacked[0] * 2.0
+
+    s_zero_cpu = torch.tensor(3, dtype=torch.int32)
+    exp_zero = fn_zero_trip(s_zero_cpu, x_cpu, lim_cpu)
+    debugs_zero: list[tpu_debug.TpuCompileDebug] = []
+    compiled_zero = torch.compile(
+        fn_zero_trip,
+        backend="tpu",
+        fullgraph=True,
+        dynamic=False,
+        options={"serializable": False, "debug_callback": debugs_zero.append},
+    )
+    out_zero = compiled_zero(
+        s_zero_cpu.to(self.device), x_tpu, lim_cpu.to(self.device)
+    )
+    utils.assert_close(out_zero.cpu(), exp_zero)
+    self.assertLen(debugs_zero, 1)
+    (zero_exe,) = debugs_zero[0].compiled_executables
+    self.assertGreaterEqual(len(zero_exe.compiled_executables), 1)
+    self.assertTrue(
+        any(
+            isinstance(m, split_compiler._WrapperModule)
+            and bool(m.eager_tpu_arg_layouts)
+            for m in zero_exe._split_gm.children()  # pylint: disable=protected-access
+        )
+    )
+
+    def eager_zero_body(s, a, lim_inner):
+      del lim_inner
+      return s + 1, a.contiguous() + 1.0
+
+    _, eager_zero_stacked = torch.ops.higher_order.while_loop_stack_output(
+        lambda s, a, lim_inner: s < lim_inner,
+        eager_zero_body,
+        (s_zero_cpu.to(self.device), x_tpu),
+        (lim_cpu.to(self.device),),
+    )
+    self.assertTrue(eager_zero_stacked.is_contiguous())
+    utils.assert_close(eager_zero_stacked.cpu(), x_cpu.unsqueeze(0))
+
+  @parameterized.named_parameters(
+      dict(testcase_name="mul", use_expand=False),
+      dict(testcase_name="expand", use_expand=True),
+  )
+  def test_while_loop_stack_output_compiled_downstream_weight_backward(
+      self, use_expand: bool
+  ):
+    """Backward through unbacked stacked outputs into requires_grad weights."""
+
+    def fn(s0, x0, lim, w):
+      def cond_fn(s, a, lim_inner):
+        del a
+        return s < lim_inner
+
+      def body_fn(s, a, lim_inner):
+        del lim_inner
+        return s + 1, a + 1.0
+
+      _, stacked_x = torch.ops.higher_order.while_loop_stack_output(
+          cond_fn, body_fn, (s0, x0), (lim,)
+      )
+      if use_expand:
+        return w.expand(stacked_x.shape[0], -1).sum()
+      return (stacked_x * w).sum()
+
+    s_cpu = torch.tensor(0, dtype=torch.int32)
+    x_cpu = torch.tensor([1.0, 2.0], dtype=torch.float32)
+    lim_cpu = torch.tensor(3, dtype=torch.int32)
+    w_init = torch.tensor([0.5, -1.5], dtype=torch.float32)
+
+    w_cpu = w_init.clone().detach().requires_grad_(True)
+    exp_loss = fn(s_cpu, x_cpu, lim_cpu, w_cpu)
+    exp_loss.backward()
+
+    w_tpu = w_init.to(self.device).detach().requires_grad_(True)
+    compiled_fn = torch.compile(
+        fn, backend="tpu", fullgraph=True, dynamic=False
+    )
+    loss = compiled_fn(
+        s_cpu.to(self.device),
+        x_cpu.to(self.device),
+        lim_cpu.to(self.device),
+        w_tpu,
+    )
+    loss.backward()
+    utils.assert_close(loss.cpu(), exp_loss)
+    utils.assert_close(w_tpu.grad.cpu(), w_cpu.grad)
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="dims_0_1",
+          init_shape=(4, 4),
+          next_shape=(5, 5),
+          dyn_dims=(0, 1),
+          expect_symbolic_transposed=True,
+      ),
+      dict(
+          testcase_name="dim_1",
+          init_shape=(4, 3),
+          next_shape=(4, 5),
+          dyn_dims=(1,),
+          expect_symbolic_transposed=True,
+      ),
+      dict(
+          testcase_name="dim_0",
+          init_shape=(4, 3),
+          next_shape=(5, 3),
+          dyn_dims=(0,),
+          expect_symbolic_transposed=False,
+      ),
+  )
+  def test_while_loop_stack_output_mark_dynamic_suffix(
+      self,
+      init_shape: tuple[int, int],
+      next_shape: tuple[int, int],
+      dyn_dims: tuple[int, ...],
+      expect_symbolic_transposed: bool,
+  ):
+    """Compiled dynamic suffixes work with sliced and transposed stack views."""
+
+    def fn(s0, x0, lim):
+      def cond_fn(s, a, lim_inner):
+        del a
+        return s < lim_inner
+
+      def body_fn(s, a, lim_inner):
+        del lim_inner
+        return s + 1, a + a.shape[0]
+
+      _, stacked = torch.ops.higher_order.while_loop_stack_output(
+          cond_fn, body_fn, (s0, x0), (lim,)
+      )
+      return (
+          stacked[:, 1:][0] * 2.0,
+          (stacked.transpose(1, 2) + 1.0)[0] * 2.0,
+      )
+
+    s_cpu = torch.tensor(0, dtype=torch.int32)
+    lim_cpu = torch.tensor(3, dtype=torch.int32)
+    x_init_cpu = torch.arange(
+        init_shape[0] * init_shape[1], dtype=torch.float32
+    ).reshape(init_shape)
+    x_init_tpu = x_init_cpu.to(self.device)
+    for dim in dyn_dims:
+      torch._dynamo.mark_dynamic(x_init_tpu, dim, min=3, max=6)
+
+    debugs: list[tpu_debug.TpuCompileDebug] = []
+    compiled_fn = torch.compile(
+        fn,
+        backend="tpu",
+        fullgraph=True,
+        dynamic=None,
+        options={"debug_callback": debugs.append},
+    )
+    exp_sliced, exp_transposed = fn(s_cpu, x_init_cpu, lim_cpu)
+    out_sliced, out_transposed = compiled_fn(
+        s_cpu.to(self.device), x_init_tpu, lim_cpu.to(self.device)
+    )
+    utils.assert_close(out_sliced.cpu(), exp_sliced)
+    utils.assert_close(out_transposed.cpu(), exp_transposed)
+    self.assertLen(debugs, 1)
+    (split_exe,) = debugs[0].compiled_executables
+    self.assertNotEmpty(split_exe.compiled_executables)
+    all_layouts = [
+        layout
+        for child in split_exe._split_gm.children()  # pylint: disable=protected-access
+        if isinstance(child, split_compiler._WrapperModule)  # pylint: disable=protected-access
+        for layout in child.eager_tpu_arg_layouts
+    ]
+    if expect_symbolic_transposed:
+      self.assertTrue(
+          any(
+              stride is None and dim_order == (1, 0)
+              for _, stride, dim_order in all_layouts
+          )
+      )
+
+    x_next_cpu = torch.arange(
+        next_shape[0] * next_shape[1], dtype=torch.float32
+    ).reshape(next_shape)
+    exp_sliced_next, exp_transposed_next = fn(s_cpu, x_next_cpu, lim_cpu)
+    with torch._dynamo.config.patch(error_on_recompile=True):
+      out_sliced_next, out_transposed_next = compiled_fn(
+          s_cpu.to(self.device),
+          x_next_cpu.to(self.device),
+          lim_cpu.to(self.device),
+      )
+    utils.assert_close(out_sliced_next.cpu(), exp_sliced_next)
+    utils.assert_close(out_transposed_next.cpu(), exp_transposed_next)
+
+  @utils.skip_if_torch_lt(
+      (2, 11),
+      require_attr="_functorch._activation_offloading.offload_ops",
+  )
+  def test_while_loop_stack_output_offload_static_view_reload_compiled(self):
+    """Static-view reload of offloaded stack output runs in EAGER_TPU."""
+
+    def fn(s0, x0, lim):
+      _, stacked = torch.ops.higher_order.while_loop_stack_output(
+          lambda s, a, m: s < m,
+          lambda s, a, m: (s + 1, a + 1.0),
+          (s0, x0),
+          (lim,),
+      )
+      offloaded = torch.ops.ao.offload(stacked)
+      head_slice = offloaded[:1]
+      head_elem = offloaded[0]
+      reloaded_slice = torch.ops.ao.reload(head_slice, self.device)
+      reloaded_elem = torch.ops.ao.reload(head_elem, self.device)
+      return reloaded_slice + 1.0, reloaded_elem + 2.0
+
+    step0 = torch.tensor(0, dtype=torch.int32, device=self.device)
+    x0 = torch.arange(6, dtype=torch.float32).reshape(2, 3).to(self.device)
+    for lim_val in (0, 3):
+      with self.subTest(lim=lim_val):
+        lim = torch.tensor(lim_val, dtype=torch.int32, device=self.device)
+        exp_slice, exp_elem = self._run(fn, step0, x0, lim, compiled=False)
+        debugs: list[tpu_debug.TpuCompileDebug] = []
+        compiled_fn = torch.compile(
+            fn,
+            backend="tpu",
+            fullgraph=True,
+            dynamic=False,
+            options={"serializable": False, "debug_callback": debugs.append},
+        )
+        out_slice, out_elem = compiled_fn(step0, x0, lim)
+        utils.assert_close(out_slice.cpu(), exp_slice.cpu())
+        utils.assert_close(out_elem.cpu(), exp_elem.cpu())
+        self.assertLen(debugs, 1)
+        (split_exe,) = debugs[0].compiled_executables
+        self.assertNotEmpty(split_exe.compiled_executables)
+
+  def test_while_loop_stack_output_fp4_nonzero_offset_compiled_suffix(self):
+    """Compiled TPU suffixes accept non-zero-offset 2D FP4 stack slices."""
+
+    def fn(s0, x0):
+      def cond_fn(s, a):
+        del a
+        return s < 3
+
+      def body_fn(s, a):
+        return s + 1, a.clone()
+
+      _, stacked = torch.ops.higher_order.while_loop_stack_output(
+          cond_fn, body_fn, (s0, x0), ()
+      )
+      torch._check(stacked.shape[0] >= 2)
+      return stacked[1].view(torch.uint8) + 1
+
+    raw_u8 = torch.arange(16, dtype=torch.uint8).reshape(4, 4)
+    x_fp4 = raw_u8.view(torch.float4_e2m1fn_x2).to(self.device)
+    step0 = torch.tensor(0, dtype=torch.int32, device=self.device)
+
+    exp_u8 = self._run(fn, step0, x_fp4, compiled=False)
+    debugs: list[tpu_debug.TpuCompileDebug] = []
+    compiled_fn = torch.compile(
+        fn,
+        backend="tpu",
+        fullgraph=True,
+        dynamic=False,
+        options={"serializable": False, "debug_callback": debugs.append},
+    )
+    out_u8 = compiled_fn(step0, x_fp4)
+    self.assertTrue(torch.equal(out_u8.cpu(), exp_u8.cpu()))
+    self.assertTrue(torch.equal(out_u8.cpu(), raw_u8 + 1))
+    self.assertLen(debugs, 1)
+    (split_exe,) = debugs[0].compiled_executables
+    self.assertNotEmpty(split_exe.compiled_executables)
+
+  def test_while_loop_stack_output_fp4_zero_and_multichunk_eager(self):
+    """Covers 0-trip and multi-chunk (>16 steps) on 2D FP4 carries."""
+    raw_u8 = torch.arange(16, dtype=torch.uint8).reshape(4, 4)
+    x_fp4 = raw_u8.view(torch.float4_e2m1fn_x2).to(self.device)
+    step0 = torch.tensor(0, dtype=torch.int32, device=self.device)
+
+    for num_steps in (0, 17):
+      with self.subTest(num_steps=num_steps):
+        out_s, out_x = self._run(
+            torch.ops.higher_order.while_loop_stack_output,
+            lambda s, a, lim=num_steps: s < lim,
+            lambda s, a: (s + 1, a.clone()),
+            (step0, x_fp4),
+            (),
+            compiled=False,
+        )
+        expected_len = max(num_steps, 1)
+        self.assertEqual(out_s.shape, (expected_len,))
+        self.assertEqual(out_x.shape, (expected_len, 4, 4))
+        self.assertEqual(out_x.dtype, torch.float4_e2m1fn_x2)
+        expected_u8 = raw_u8.unsqueeze(0).expand(expected_len, -1, -1)
+        self.assertTrue(torch.equal(out_x.view(torch.uint8).cpu(), expected_u8))
+
+  def test_while_loop_stack_output_python_int_additional_input_eager(self):
+    """Eager while_loop_stack_output accepts Python int additional_inputs."""
+    step0 = torch.tensor(0, dtype=torch.int32, device=self.device)
+    x0 = torch.zeros((2, 3), dtype=torch.float32, device=self.device)
+    out_s, out_x = self._run(
+        torch.ops.higher_order.while_loop_stack_output,
+        lambda s, a, lim: s < lim,
+        lambda s, a, lim: (s + 1, a + lim),
+        (step0, x0),
+        (3,),
+        compiled=False,
+    )
+    utils.assert_close(out_s.cpu(), torch.tensor([1, 2, 3], dtype=torch.int32))
+    utils.assert_close(
+        out_x.cpu(),
+        torch.stack(
+            [torch.full((2, 3), float(v)) for v in (3, 6, 9)],
+            dim=0,
+        ),
+    )
+
+  @parameterized.product(
+      compiled=[False, True],
+      flag=[False, True],
+  )
+  def test_while_loop_bool_additional_inputs(self, compiled: bool, flag: bool):
+    """Python bool additional_inputs match CPU parity in both HOPs."""
+    step0 = torch.tensor(0, dtype=torch.int32, device=self.device)
+    x0 = torch.zeros((2, 3), dtype=torch.float32, device=self.device)
+
+    def cond_fn(s, a, f):
+      del a
+      return s < (3 if f else 1)
+
+    def body_fn(s, a, f):
+      return s + 1, a + (2.0 if f else 0.5)
+
+    for op in (
+        torch.ops.higher_order.while_loop,
+        torch.ops.higher_order.while_loop_stack_output,
+    ):
+      with self.subTest(op=op.__name__):
+        exp_s, exp_x = op(cond_fn, body_fn, (step0.cpu(), x0.cpu()), (flag,))
+        out_s, out_x = self._run(
+            op, cond_fn, body_fn, (step0, x0), (flag,), compiled=compiled
+        )
+        utils.assert_close(out_s.cpu(), exp_s)
+        utils.assert_close(out_x.cpu(), exp_x)
+
+  @parameterized.product(num_steps=[0, 3])
+  def test_while_loop_stack_output_aliased_carries(self, num_steps: int):
+    """Aliased carries and duplicated body outputs match CPU parity."""
+    step0 = torch.tensor(0, dtype=torch.int32, device=self.device)
+    x0 = torch.tensor([1.0, 2.0], dtype=torch.float32, device=self.device)
+    y0 = torch.tensor([3.0, 4.0], dtype=torch.float32, device=self.device)
+    lim = torch.tensor(num_steps, dtype=torch.int32, device=self.device)
+
+    def cond_fn(s, a, b, m):
+      del a, b
+      return s < m
+
+    def body_fn(s, a, b, m):
+      del m
+      return s + 1, a + 1.0, b * 2.0 + a
+
+    # Eager: aliased carry tensors in `carried_inputs` (upstream `torch.compile`
+    # functionalization rejects aliased inputs via `_check_alias_and_mutation`).
+    exp_s, exp_a, exp_b = torch.ops.higher_order.while_loop_stack_output(
+        cond_fn,
+        body_fn,
+        (step0.cpu(), x0.cpu(), x0.cpu()),
+        (lim.cpu(),),
+    )
+    out_s, out_a, out_b = self._run(
+        torch.ops.higher_order.while_loop_stack_output,
+        cond_fn,
+        body_fn,
+        (step0, x0, x0),
+        (lim,),
+        compiled=False,
+    )
+    utils.assert_close(out_s.cpu(), exp_s)
+    utils.assert_close(out_a.cpu(), exp_a)
+    utils.assert_close(out_b.cpu(), exp_b)
+
+    # Eager: unchanged/shared body outputs exercise `_dedupe_result_tensors`
+    # across stacked chunks (Dynamo rejects input/output aliasing at trace time).
+    def dup_body_fn(s, a, b, m):
+      del m
+      return s + 1, a + 1.0, b
+
+    exp_ds, exp_da, exp_db = torch.ops.higher_order.while_loop_stack_output(
+        cond_fn,
+        dup_body_fn,
+        (step0.cpu(), x0.cpu(), y0.cpu()),
+        (lim.cpu(),),
+    )
+    out_ds, out_da, out_db = self._run(
+        torch.ops.higher_order.while_loop_stack_output,
+        cond_fn,
+        dup_body_fn,
+        (step0, x0, y0),
+        (lim,),
+        compiled=False,
+    )
+    utils.assert_close(out_ds.cpu(), exp_ds)
+    utils.assert_close(out_da.cpu(), exp_da)
+    utils.assert_close(out_db.cpu(), exp_db)
+
+  @absltest.skipIf(
+      utils.get_torch_version() < (2, 12),
+      "torch.accelerator.Graph requires PyTorch >= 2.12.",
+  )
+  def test_while_loop_graph_capture_graph_module_lifted_constants(self):
+    """GraphModule subgraphs with lifted CPU/TPU constants capture cleanly."""
+
+    def make_const_cond_gm(limit_tensor: torch.Tensor) -> torch.fx.GraphModule:
+      root = torch.nn.Module()
+      root._tensor_constant0 = limit_tensor  # pylint: disable=protected-access
+      g = torch.fx.Graph()
+      cs = g.placeholder("s")
+      ca = g.placeholder("a")
+      del ca
+      clim = g.get_attr("_tensor_constant0")
+      g.output(g.call_function(torch.ops.aten.lt.Tensor, (cs, clim)))
+      return torch.fx.GraphModule(root, g)
+
+    def make_const_body_gm(delta_tensor: torch.Tensor) -> torch.fx.GraphModule:
+      root = torch.nn.Module()
+      root._tensor_constant0 = delta_tensor  # pylint: disable=protected-access
+      g = torch.fx.Graph()
+      bs = g.placeholder("s")
+      ba = g.placeholder("a")
+      binc = g.get_attr("_tensor_constant0")
+      g.output((
+          g.call_function(torch.ops.aten.add.Scalar, (bs, 1)),
+          g.call_function(torch.ops.aten.add.Tensor, (ba, binc)),
+      ))
+      return torch.fx.GraphModule(root, g)
+
+    with execution_mode.set_eager_mode(execution_mode.EagerMode.DEFER_AND_FUSE):
+      device = torch.device("tpu", torch.accelerator.current_device_index())
+      step = torch.tensor(0, dtype=torch.int32, device=device)
+      x = torch.zeros((2,), dtype=torch.float32, device=device)
+      stream = torch.Stream(device=device)
+
+      # 1. Pre-capture TPU lifted constants in GraphModule subgraphs.
+      cond_tpu = make_const_cond_gm(
+          torch.tensor(3, dtype=torch.int32, device=device)
+      )
+      body_tpu = make_const_body_gm(
+          torch.tensor([1.0, 2.0], dtype=torch.float32, device=device)
+      )
+      g_tpu = torch.accelerator.Graph()
+      self.assertFalse(tpu_torch_compile.is_graph_capture_active())
+      with stream, g_tpu:
+        self.assertTrue(tpu_torch_compile.is_graph_capture_active())
+        cap_s, cap_x = torch.ops.higher_order.while_loop(
+            cond_tpu, body_tpu, (step, x), ()
+        )
+      self.assertFalse(tpu_torch_compile.is_graph_capture_active())
+      g_tpu.replay()
+      utils.assert_close(cap_s.cpu(), torch.tensor(3, dtype=torch.int32))
+      utils.assert_close(cap_x.cpu(), torch.tensor([3.0, 6.0]))
+
+      # 2. Lifted CPU scalar constants in GraphModule subgraphs during capture.
+      cond_cpu = make_const_cond_gm(torch.tensor(2, dtype=torch.int32))
+      body_cpu = make_const_body_gm(torch.tensor(2.5, dtype=torch.float32))
+      g_cpu = torch.accelerator.Graph()
+      with stream, g_cpu:
+        cap_s2, cap_x2 = torch.ops.higher_order.while_loop(
+            cond_cpu, body_cpu, (step, x), ()
+        )
+      g_cpu.replay()
+      utils.assert_close(cap_s2.cpu(), torch.tensor(2, dtype=torch.int32))
+      utils.assert_close(cap_x2.cpu(), torch.tensor([5.0, 5.0]))
+
+      # 3. Outside capture, unmaterialized deferred TPU constants still trace.
+      deferred_inc = (
+          torch.ones((2,), dtype=torch.float32, device=self.device) + 2.0
+      )
+      body_deferred = make_const_body_gm(deferred_inc)
+      cond_deferred = make_const_cond_gm(
+          torch.tensor(3, dtype=torch.int32, device=self.device)
+      )
+      out_s3, out_x3 = torch.ops.higher_order.while_loop(
+          cond_deferred, body_deferred, (step, x), ()
+      )
+      utils.assert_close(out_s3.cpu(), torch.tensor(3, dtype=torch.int32))
+      utils.assert_close(out_x3.cpu(), torch.tensor([9.0, 9.0]))
+
+  def test_while_loop_ignores_non_addressable_device_count(self):
+    addressable_count = _device_ops_backend.get_addressable_device_count()
+    step0 = torch.tensor(0, dtype=torch.int32, device=self.device)
+    x0 = torch.tensor([1.0, 2.0], dtype=torch.float32, device=self.device)
+    with (
+        mock.patch.object(
+            torch.accelerator,
+            "device_count",
+            autospec=True,
+            return_value=addressable_count + 1,
+        ),
+        mock.patch.object(
+            torch.accelerator,
+            "current_stream",
+            autospec=True,
+            side_effect=AssertionError("should not probe accelerator streams"),
+        ),
+    ):
+      out_s, out_x = self._run(
+          torch.ops.higher_order.while_loop,
+          lambda s, a: s < 2,
+          lambda s, a: (s + 1, a + 1.0),
+          (step0, x0),
+          (),
+          compiled=False,
+      )
+      _, out_stack = self._run(
+          torch.ops.higher_order.while_loop_stack_output,
+          lambda s, a: s < 2,
+          lambda s, a: (s + 1, a + 1.0),
+          (step0, x0),
+          (),
+          compiled=False,
+      )
+    utils.assert_close(out_s.cpu(), torch.tensor(2, dtype=torch.int32))
+    utils.assert_close(out_x.cpu(), torch.tensor([3.0, 4.0]))
+    utils.assert_close(out_stack.cpu(), torch.tensor([[2.0, 3.0], [3.0, 4.0]]))
 
 
 if __name__ == "__main__":

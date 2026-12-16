@@ -137,20 +137,18 @@ def _track_while_loop(
     aliases: dict[torch.fx.Node, set[torch.fx.Node]],
     mutated: set[torch.fx.Node],
 ) -> None:
-  """Records aliasing and mutations for `torch.ops.higher_order.while_loop`.
+  """Records aliasing and mutations for `while_loop` and `while_loop_stack_output`.
 
-  `while_loop` produces fresh carry outputs (never aliasing its inputs). When
-  `mutated_arg_indices` is empty, loop-invariant `additional_inputs` are never
-  mutated or donated, whereas `carried_inputs` remain conservatively marked
-  mutated because TPU lowering may donate a carry when `body_fn` marks it
-  `jax.buffer_donor = true`. Falls back conservatively if the call shape is
-  unexpected or `mutated_arg_indices` is non-empty.
+  Both ops produce fresh outputs (never aliasing their inputs) and leave
+  `additional_inputs` unmutated when `mutated_arg_indices` is empty. Plain
+  `while_loop` conservatively marks `carried_inputs` mutated because TPU
+  lowering may donate a carry when `body_fn` marks it `jax.buffer_donor = true`;
+  `while_loop_stack_output` never donates carries. Falls back conservatively if
+  the call shape is unexpected or `mutated_arg_indices` is non-empty.
   """
-  if (
-      len(node.args) != 4
-      or any(k != "mutated_arg_indices" for k in node.kwargs)
-      or node.kwargs.get("mutated_arg_indices", "") != ""
-  ):
+  is_stack = node.target is torch.ops.higher_order.while_loop_stack_output
+  valid_kwargs = ({},) if is_stack else ({}, {"mutated_arg_indices": ""})
+  if len(node.args) != 4 or node.kwargs not in valid_kwargs:
     aliases[node] = _aliased(aliases, node.all_input_nodes)
     mutated |= aliases[node]
     return
@@ -165,8 +163,9 @@ def _track_while_loop(
     return
 
   aliases[node] = set()
-  for carry in carried:
-    mutated.update(_aliased(aliases, carry))
+  if not is_stack:
+    for carry in carried:
+      mutated.update(_aliased(aliases, carry))
 
 
 def _find_mutated_placeholders(
@@ -212,9 +211,9 @@ def _find_mutated_placeholders(
       # `getitem` picks an element of a list or tuple, such as one result of
       # `split`. It shares that element's storage but writes nothing.
       aliases[node] = _aliased(aliases, node.all_input_nodes)
-    elif (
-        node.op == "call_function"
-        and node.target is torch.ops.higher_order.while_loop
+    elif node.op == "call_function" and node.target in (
+        torch.ops.higher_order.while_loop,
+        torch.ops.higher_order.while_loop_stack_output,
     ):
       _track_while_loop(node, aliases, mutated)
     else:
