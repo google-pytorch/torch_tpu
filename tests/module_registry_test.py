@@ -2372,6 +2372,16 @@ class ModuleRegistryTest(seed_test_utils.RepeatableTest):
         }),
         module_registry.Modality.AUDIO,
     )
+    # Audio codecs and BigVGAN resolve to AUDIO, not MULTIMODAL or text.
+    for audio_model_type in (
+        "qwen2_5_omni_bigvgan",
+        "neucodec",
+        "wavtokenizer",
+    ):
+      self.assertEqual(
+          module_registry._determine_modality({"model_type": audio_model_type}),
+          module_registry.Modality.AUDIO,
+      )
 
   def test_determine_modality_asr_and_pe_video(self):
     cases = (

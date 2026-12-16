@@ -199,6 +199,7 @@ _AUDIO_MODEL_TYPES = (
     "audio-spectrogram-transformer",
     "audio_flamingo",
     "bark",
+    "bigvgan",
     "canary",
     "clap",
     "cohere_asr",
@@ -227,6 +228,7 @@ _AUDIO_MODEL_TYPES = (
     "moonshine_streaming",
     "moshi",
     "musicgen",
+    "neucodec",
     "omniasr",
     "omnitoken2wav",
     "parakeet",
@@ -260,6 +262,7 @@ _AUDIO_MODEL_TYPES = (
     "wav2vec2",
     "wav2vec2-conformer",
     "wavlm",
+    "wavtokenizer",
     "whisper",
     "xcodec",
     "xcodec2",
@@ -1458,6 +1461,7 @@ def _is_multimodal(
   if (
       "audio_encoder" in model_type
       or "audioencoder" in model_type
+      or "bigvgan" in model_type
       or model_type in {"audioflamingo3_encoder", "sam3_video"}
   ):
     return False

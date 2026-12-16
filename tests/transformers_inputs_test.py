@@ -393,6 +393,94 @@ class MultimodalInputsTest(seed_test_utils.RepeatableTest):
         self.assertEqual(inputs["pixel_values_videos"].shape, expected_shape)
         self.assertNotIn("pixel_values", inputs)
 
+  def test_audio_codec_and_bigvgan_inputs(self):
+    bigvgan_inputs = transformers_inputs.generate_transformers_inputs(
+        {"model_type": "qwen2_5_omni_bigvgan", "mel_dim": 80}, "audio"
+    )
+    self.assertEqual(bigvgan_inputs["mel_spectrogram"].shape, (1, 80, 32))
+
+    neucodec_inputs = transformers_inputs.generate_transformers_inputs(
+        {
+            "model_type": "neucodec",
+            "semantic_model_config": {"feature_projection_input_dim": 80},
+        },
+        "audio",
+    )
+    self.assertEqual(neucodec_inputs["input_values"].shape, (1, 1, 16000))
+    self.assertEqual(neucodec_inputs["input_features"].shape, (1, 100, 80))
+
+    omniasr_inputs = transformers_inputs.generate_transformers_inputs(
+        {
+            "model_type": "omniasr_ctc",
+            "audio_config": {
+                "conv_kernel": [10, 3, 3, 3, 3, 2, 2],
+                "conv_stride": [5, 2, 2, 2, 2, 2, 2],
+            },
+        },
+        "audio",
+        shape=(1, 64),
+    )
+    self.assertEqual(omniasr_inputs["input_values"].shape, (1, 1, 400))
+
+    granite_inputs = transformers_inputs.generate_transformers_inputs(
+        {"model_type": "granite_speech5_encoder", "frame_stacking": 2}, "audio"
+    )
+    self.assertEqual(granite_inputs["input_features"].shape, (1, 15, 320))
+    self.assertNotIn("input_ids", granite_inputs)
+
+    granite_ctc_inputs = transformers_inputs.generate_transformers_inputs(
+        {
+            "model_type": "granite_speech5_ctc",
+            "encoder_config": {"num_mel_bins": 40},
+        },
+        "audio",
+    )
+    self.assertEqual(granite_ctc_inputs["input_features"].shape, (1, 15, 160))
+    self.assertNotIn("input_ids", granite_ctc_inputs)
+
+    pe_audio_inputs = transformers_inputs.generate_transformers_inputs(
+        {"model_type": "pe_audio_encoder", "dac_config": {"hop_length": 16}},
+        "audio",
+    )
+    self.assertNotIn("input_ids", pe_audio_inputs)
+    self.assertEqual(pe_audio_inputs["input_values"].shape, (1, 1, 256))
+
+    pe_av_inputs = transformers_inputs.generate_transformers_inputs(
+        {
+            "model_type": "pe_audio_video_encoder",
+            "audio_config": {"dac_config": {"hop_length": 16}},
+            "video_config": {"vision_config": {"model_args": {"img_size": 64}}},
+        },
+        "audio",
+    )
+    self.assertNotIn("input_ids", pe_av_inputs)
+    self.assertEqual(pe_av_inputs["input_values"].shape, (1, 1, 64))
+    self.assertEqual(
+        pe_av_inputs["pixel_values_videos"].shape, (1, 4, 3, 64, 64)
+    )
+
+    pe_av_default_inputs = transformers_inputs.generate_transformers_inputs(
+        {
+            "model_type": "pe_audio_video_encoder",
+            "audio_config": {"dac_config": {"hop_length": 16}},
+        },
+        "audio",
+    )
+    self.assertEqual(pe_av_default_inputs["input_values"].shape, (1, 1, 64))
+    self.assertEqual(
+        pe_av_default_inputs["pixel_values_videos"].shape, (1, 4, 3, 336, 336)
+    )
+
+    nemotron_inputs = transformers_inputs.generate_transformers_inputs(
+        {
+            "model_type": "nemotron3_diarization",
+            "audio_config": {"num_mel_bins": 64},
+        },
+        "audio",
+    )
+    self.assertEqual(nemotron_inputs["input_features"].shape[-1], 64)
+    self.assertIn("decoder_input_ids", nemotron_inputs)
+
 
 if __name__ == "__main__":
   absltest.main()
