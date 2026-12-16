@@ -1359,12 +1359,8 @@ def _sample_inputs_scaled_addmm(
   def make_self(shape):
     return torch.randn(*shape, dtype=torch.float32).to(dtype).to(device)
 
-  def make_fp8(shape):
-    return (
-        torch.randn(*shape, dtype=torch.float32)
-        .to(torch.float8_e4m3fn)
-        .to(device)
-    )
+  def make_fp8(shape, fp8_dtype=torch.float8_e4m3fn):
+    return torch.randn(*shape, dtype=torch.float32).to(fp8_dtype).to(device)
 
   def make_scale(shape):
     return (torch.randn(*shape, dtype=torch.float32).abs() + 0.1).to(device)
@@ -1418,16 +1414,19 @@ def _sample_inputs_scaled_addmm(
       kwargs={"beta": 0.5, "alpha": 2.0, "use_fast_accum": True},
   )
 
-  # 4. TensorWise alpha=0 NaN-isolation (mat1/mat2 filled with NaN).
+  # 4. TensorWise alpha=0, beta=0.5 NaN-isolation (mat1/mat2/scales NaN).
   nan_mat1 = torch.full(
       (m, k), float("nan"), dtype=torch.float8_e4m3fn, device=device
   )
   nan_mat2 = torch.full(
       (n, k), float("nan"), dtype=torch.float8_e4m3fn, device=device
   ).t()
+  nan_scale = [
+      torch.full((1,), float("nan"), dtype=torch.float32, device=device)
+  ]
   yield core.SampleInput(
       self_mat,
-      args=(nan_mat1, nan_mat2, scale1, [0], [0], scale2, [0], [0], ()),
+      args=(nan_mat1, nan_mat2, nan_scale, [0], [0], nan_scale, [0], [0], ()),
       kwargs={"beta": 0.5, "alpha": 0.0, "use_fast_accum": False},
   )
 
@@ -1466,6 +1465,168 @@ def _sample_inputs_scaled_addmm(
         ),
         kwargs={"beta": beta_b, "alpha": alpha_b, "use_fast_accum": False},
     )
+
+  # 9. TensorWise mixed FP8 (e4m3 x e5m2).
+  m_mix, n_mix, k_mix = 16, 32, 48
+  yield core.SampleInput(
+      make_self((m_mix, n_mix)),
+      args=(
+          make_fp8((m_mix, k_mix), torch.float8_e4m3fn),
+          make_fp8((n_mix, k_mix), torch.float8_e5m2).t(),
+          [make_scale((1,))],
+          [0],
+          [0],
+          [make_scale((1,))],
+          [0],
+          [0],
+          (),
+      ),
+      kwargs={"beta": -0.5, "alpha": 1.25, "use_fast_accum": False},
+  )
+
+  # 10. TensorWise (alpha=0, beta=0) full NaN-isolation.
+  yield core.SampleInput(
+      nan_self,
+      args=(nan_mat1, nan_mat2, nan_scale, [0], [0], nan_scale, [0], [0], ()),
+      kwargs={"beta": 0.0, "alpha": 0.0, "use_fast_accum": False},
+  )
+
+  # 11. TensorWise (alpha=0, beta=1) NaN-isolation (returns self directly).
+  yield core.SampleInput(
+      self_mat,
+      args=(nan_mat1, nan_mat2, nan_scale, [0], [0], nan_scale, [0], [0], ()),
+      kwargs={"beta": 1.0, "alpha": 0.0, "use_fast_accum": False},
+  )
+
+  # 12. TensorWise K=0 with non-unit promoted alpha=2.5 and NaN scales.
+  empty_mat1 = torch.empty((m, 0), dtype=torch.float8_e4m3fn, device=device)
+  empty_mat2 = torch.empty((n, 0), dtype=torch.float8_e4m3fn, device=device).t()
+  yield core.SampleInput(
+      self_mat,
+      args=(
+          empty_mat1,
+          empty_mat2,
+          nan_scale,
+          [0],
+          [0],
+          nan_scale,
+          [0],
+          [0],
+          (),
+      ),
+      kwargs={"beta": 2.0, "alpha": 2.5, "use_fast_accum": False},
+  )
+
+
+def _sample_inputs_scaled_addmm_rowwise(
+    op_info, device, dtype, requires_grad=False, **kwargs
+):
+  """Generates Hopper/TPU-compatible RowWise sample inputs for _scaled_addmm."""
+  del op_info, requires_grad, kwargs
+
+  def make_self(shape):
+    return torch.randn(*shape, dtype=torch.float32).to(dtype).to(device)
+
+  def make_fp8(shape, fp8_dtype=torch.float8_e4m3fn):
+    return torch.randn(*shape, dtype=torch.float32).to(fp8_dtype).to(device)
+
+  def make_scale(shape):
+    return (torch.randn(*shape, dtype=torch.float32).abs() + 0.1).to(device)
+
+  # 1. RowWise default (beta=1.0, alpha=1.0).
+  m, n, k = 16, 16, 32
+  yield core.SampleInput(
+      make_self((m, n)),
+      args=(
+          make_fp8((m, k)),
+          make_fp8((n, k)).t(),
+          [make_scale((m, 1))],
+          [1],
+          [0],
+          [make_scale((1, n))],
+          [1],
+          [0],
+          (),
+      ),
+      kwargs={"beta": 1.0, "alpha": 1.0, "use_fast_accum": False},
+  )
+
+  # 2. RowWise arbitrary beta/alpha with unaligned M.
+  m1, n1, k1 = 17, 32, 48
+  yield core.SampleInput(
+      make_self((m1, n1)),
+      args=(
+          make_fp8((m1, k1)),
+          make_fp8((n1, k1)).t(),
+          [make_scale((m1, 1))],
+          [1],
+          [0],
+          [make_scale((1, n1))],
+          [1],
+          [0],
+          (),
+      ),
+      kwargs={"beta": -0.5, "alpha": 1.25, "use_fast_accum": False},
+  )
+
+  # 3. RowWise mixed FP8 (e5m2 x e4m3).
+  m2, n2, k2 = 16, 32, 48
+  yield core.SampleInput(
+      make_self((m2, n2)),
+      args=(
+          make_fp8((m2, k2), torch.float8_e5m2),
+          make_fp8((n2, k2), torch.float8_e4m3fn).t(),
+          [make_scale((m2, 1))],
+          [1],
+          [0],
+          [make_scale((1, n2))],
+          [1],
+          [0],
+          (),
+      ),
+      kwargs={"beta": -0.5, "alpha": 1.25, "use_fast_accum": False},
+  )
+
+  # 4. RowWise with use_fast_accum=True.
+  m3, n3, k3 = 32, 32, 64
+  yield core.SampleInput(
+      make_self((m3, n3)),
+      args=(
+          make_fp8((m3, k3)),
+          make_fp8((n3, k3)).t(),
+          [make_scale((m3, 1))],
+          [1],
+          [0],
+          [make_scale((1, n3))],
+          [1],
+          [0],
+          (),
+      ),
+      kwargs={"beta": 0.5, "alpha": 2.0, "use_fast_accum": True},
+  )
+
+  # 5. RowWise beta=0 NaN-isolation (self filled with NaN for float dtypes).
+  m4, n4, k4 = 16, 32, 32
+  nan_self = (
+      torch.full((m4, n4), float("nan"), dtype=dtype, device=device)
+      if dtype.is_floating_point
+      else make_self((m4, n4))
+  )
+  yield core.SampleInput(
+      nan_self,
+      args=(
+          make_fp8((m4, k4)),
+          make_fp8((n4, k4)).t(),
+          [make_scale((m4, 1))],
+          [1],
+          [0],
+          [make_scale((1, n4))],
+          [1],
+          [0],
+          (),
+      ),
+      kwargs={"beta": 0.0, "alpha": 1.5, "use_fast_accum": False},
+  )
 
 
 def _ref_scaled_grouped_mm_v2(
@@ -4260,6 +4421,21 @@ _ADDITIONAL_TORCH_TPU_OPS: Final[Sequence[OpInfo]] = [
                     (torch.bfloat16, torch.float16, torch.float32)
                 ),
                 sample_inputs_func=_sample_inputs_scaled_addmm,
+                supports_out=True,
+                # Quantized primitive without autograd formula.
+                supports_autograd=False,
+            ),
+            OpInfo(
+                "torch._scaled_addmm",
+                variant_test_name="rowwise",
+                op=torch._scaled_addmm,  # pylint: disable=protected-access
+                inplace_variant=torch._scaled_addmm_,  # pylint: disable=protected-access
+                ref=_ref_scaled_addmm,
+                # Accumulator (`self`) dtypes accepted by _scaled_addmm.
+                dtypes=common_dtype._dispatch_dtypes(  # pylint: disable=protected-access
+                    (torch.bfloat16, torch.float16, torch.float32)
+                ),
+                sample_inputs_func=_sample_inputs_scaled_addmm_rowwise,
                 supports_out=True,
                 # Quantized primitive without autograd formula.
                 supports_autograd=False,

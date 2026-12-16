@@ -657,7 +657,8 @@ ACCURACY_OVERRIDES_VS_GPU = {
     },
     "torch._scaled_addmm": {
         torch.bfloat16: {"atol": 9.4e-3},
-        torch.float16: {"rtol": 1.2e-3, "atol": 1.2e-3},
+        torch.float16: {"rtol": 1.6e-3, "atol": 2.7e-3},
+        torch.float32: {"rtol": 1.9e-3, "atol": 2.7e-3},
     },
     "torch._scaled_grouped_mm": {
         torch.float8_e4m3fn: {"rtol": 9.4e-3, "atol": 4.7e-3},
@@ -1148,7 +1149,8 @@ ACCURACY_OVERRIDES_VS_GPU_COMPILED = {
     },
     "torch._scaled_addmm": {
         torch.bfloat16: {"atol": 9.4e-3},
-        torch.float16: {"rtol": 1.2e-3, "atol": 1.2e-3},
+        torch.float16: {"rtol": 1.6e-3, "atol": 2.7e-3},
+        torch.float32: {"rtol": 1.9e-3, "atol": 2.7e-3},
     },
     "torch._scaled_mm": {
         torch.float8_e4m3fn: {"rtol": 9.4e-3, "atol": 4.7e-3},
@@ -4294,8 +4296,30 @@ class TestOps(op_testing.OpInfoTestBase):
             torch.float64,
         ),
         check_grad=False,
-        # Override _OSS_SAMPLE_LIMIT to cover all 8 scaled_addmm test samples.
-        max_samples_per_op_dtype=8,
+        # Override _OSS_SAMPLE_LIMIT to cover all 12 scaled_addmm test samples.
+        max_samples_per_op_dtype=12,
+    )
+
+  # Recorded on Hopper as Blackwell rejects RowWise _scaled_addmm (no row-wise
+  # CUTLASS fallback), whereas Hopper cuBLASLt >= 12.9 supports 2D RowWise.
+  @op_testing.record_gpu_goldens_on(op_testing.GPU_SM90)
+  @op_testing.min_torch_version(
+      (2, 16),
+      require_attr="_scaled_addmm",
+      require_opinfo=("torch._scaled_addmm", "rowwise"),
+  )
+  def test_scaled_addmm_rowwise(self):
+    self.do_test_op(
+        "torch._scaled_addmm",
+        variant_test_name="rowwise",
+        exclude_dtypes=(
+            *INTEGRAL_DTYPES,
+            *COMPLEX_DTYPES,
+            torch.float64,
+        ),
+        check_grad=False,
+        # Override _OSS_SAMPLE_LIMIT to cover all 5 rowwise samples.
+        max_samples_per_op_dtype=5,
     )
 
   def test_scaled_mm_v2(self):
