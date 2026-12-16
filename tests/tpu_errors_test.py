@@ -11094,5 +11094,114 @@ class MedianTpuErrorTest(et.TpuOnlyErrorTestBase):
       tpu_torch_compile.build_mlir([out], [ph], use_stablehlo_bounds=True)
 
 
+@utils.skip_if_torch_lt((2, 14), require_attr="nn.LinearCrossEntropyOptions")
+class LinearCrossEntropyTpuErrorsTest(et.TpuOnlyErrorTestBase):
+  """TPU-only bounded-dynamism error tests for chunked linear_cross_entropy."""
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="static_batch_mismatch_with_dynamic_d",
+          x_shape=(6, 8),
+          w_shape=(10, 8),
+          t_shape=(4,),
+          cw_shape=None,
+          marks={"x": (1, 2, 16), "w": (1, 2, 16)},
+          expected_tpu="""Failed to lower FX graph with dynamic shapes to MLIR with error: linear_cross_entropy_batch_chunked(): failed to compile traversal: expected matching static batch dimensions, got 6 and 4. Please set torch.compile(..., dynamic=False, ...) and try again.""",
+      ),
+      dict(
+          testcase_name="static_class_weight_mismatch_with_dynamic_d",
+          x_shape=(6, 8),
+          w_shape=(10, 8),
+          t_shape=(6,),
+          cw_shape=(5,),
+          marks={"x": (1, 2, 16), "w": (1, 2, 16)},
+          expected_tpu="""Failed to lower FX graph with dynamic shapes to MLIR with error: linear_cross_entropy_batch_chunked(): failed to compile traversal: expected matching static num_classes dimensions, got 10 and 5. Please set torch.compile(..., dynamic=False, ...) and try again.""",
+      ),
+      dict(
+          testcase_name="static_batch_exceeds_dynamic_bound",
+          x_shape=(6, 8),
+          w_shape=(10, 8),
+          t_shape=(20,),
+          cw_shape=None,
+          marks={"x": (0, 2, 12)},
+          expected_tpu="""Failed to lower FX graph with dynamic shapes to MLIR with error: linear_cross_entropy_batch_chunked(): failed to compile traversal: expected static batch dimension <= 12 (dynamic upper bound), got 20. Please set torch.compile(..., dynamic=False, ...) and try again.""",
+      ),
+      dict(
+          testcase_name="static_class_weight_exceeds_dynamic_bound",
+          x_shape=(6, 8),
+          w_shape=(6, 8),
+          t_shape=(6,),
+          cw_shape=(16,),
+          marks={"w": (0, 2, 10)},
+          expected_tpu="""Failed to lower FX graph with dynamic shapes to MLIR with error: linear_cross_entropy_batch_chunked(): failed to compile traversal: expected static num_classes dimension <= 10 (dynamic upper bound), got 16. Please set torch.compile(..., dynamic=False, ...) and try again.""",
+      ),
+  )
+  @et.why_tpu_only("Bounded dynamism is a TorchTPU feature.")
+  def test_linear_cross_entropy_dynamic_incompatible_axis_bounds(
+      self,
+      x_shape: tuple[int, int],
+      w_shape: tuple[int, int],
+      t_shape: tuple[int, ...],
+      cw_shape: tuple[int, ...] | None,
+      marks: Mapping[str, tuple[int, int, int]],
+      expected_tpu: str,
+  ):
+    dev = et.device()
+    x = torch.randn(x_shape, dtype=torch.float32, device=dev)
+    w = torch.randn(w_shape, dtype=torch.float32, device=dev)
+    t = torch.zeros(t_shape, dtype=torch.int64, device=dev)
+    cw = (
+        torch.ones(cw_shape, dtype=torch.float32, device=dev)
+        if cw_shape is not None
+        else None
+    )
+    tensors = {"x": x, "w": w, "t": t}
+    for name, (dim, min_val, max_val) in marks.items():
+      torch._dynamo.mark_dynamic(tensors[name], dim, min=min_val, max=max_val)
+    options = torch.nn.LinearCrossEntropyOptions(
+        batch_chunk_size=4, allow_retain_graph=True
+    )
+
+    def fn(inp, weight, target, class_weight):
+      return torch.nn.functional.linear_cross_entropy(
+          inp, weight, target, weight=class_weight, options=options
+      )
+
+    compiled = torch.compile(fn, backend="tpu", fullgraph=True, dynamic=None)
+    with et.assert_raises_message(NotImplementedError, tpu=expected_tpu):
+      compiled(x, w, t, cw)
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="static_batch_exceeds_int32",
+          n=1 << 31,
+          batch_chunk_size=4,
+          expected_tpu="""linear_cross_entropy_batch_chunked(): expected padded batch size (batch size 2147483648 rounded up to a multiple of chunk size 4) to be <= 2147483647, got 2147483648""",
+      ),
+      dict(
+          testcase_name="padded_batch_rounds_past_int32",
+          n=(1 << 31) - 1,
+          batch_chunk_size=1000,
+          expected_tpu="""linear_cross_entropy_batch_chunked(): expected padded batch size (batch size 2147483647 rounded up to a multiple of chunk size 1000) to be <= 2147483647, got 2147484000""",
+      ),
+  )
+  @et.why_tpu_only(
+      "TPU chunked linear_cross_entropy uses int32 chunk offsets and row-index"
+      " masks."
+  )
+  def test_linear_cross_entropy_padded_batch_exceeds_int32(
+      self, n: int, batch_chunk_size: int, expected_tpu: str
+  ):
+    dev = et.device()
+    x = torch.empty((n, 0), dtype=torch.float32, device=dev)
+    w = torch.empty((2, 0), dtype=torch.float32, device=dev)
+    t = torch.zeros(1, dtype=torch.int64, device=dev).expand(n)
+    options = torch.nn.LinearCrossEntropyOptions(
+        batch_chunk_size=batch_chunk_size, allow_retain_graph=True
+    )
+    with et.assert_raises_message(RuntimeError, tpu=expected_tpu):
+      torch.nn.functional.linear_cross_entropy(x, w, t, options=options)
+
+
 if __name__ == "__main__":
   multiprocessing.handle_test_main(absltest.main)

@@ -117,6 +117,19 @@ def _worker_import_torch_tpu_then_torch(q):
     q.put(traceback.format_exc())
 
 
+def _worker_import_torch_tpu_then_lazy_torch_nn_ops(q):
+  try:
+    import torch
+    import torch_tpu  # pylint: disable=unused-import  # ruff: ignore[unused-import]
+
+    if hasattr(torch.nn, "LinearCrossEntropyOptions"):
+      importlib.import_module("torch.nn.modules.linear_cross_entropy")
+
+    q.put("OK")
+  except Exception:
+    q.put(traceback.format_exc())
+
+
 def _worker_import_all_submodules(q: queue.Queue[str]) -> None:
   try:
     import torch  # pylint: disable=unused-import  # ruff: ignore[unused-import]
@@ -212,6 +225,7 @@ class ImportTest(parameterized.TestCase):  # ABSLTEST_OK=Import test
           _worker_import_torch,
           _worker_import_torch_then_torch_tpu,
           _worker_import_torch_tpu_then_torch,
+          _worker_import_torch_tpu_then_lazy_torch_nn_ops,
           _worker_import_all_submodules,
       ),
       disable_autoload=(False, True),
