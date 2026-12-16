@@ -20,7 +20,6 @@
 #include <cstdint>
 #include <exception>
 #include <fstream>
-#include <memory>
 #include <optional>
 #include <sstream>
 #include <string>
@@ -36,6 +35,7 @@
 #include "absl/strings/str_cat.h"
 #include "absl/synchronization/barrier.h"
 #include "absl/types/span.h"
+#include "c10/core/Allocator.h"
 #include "csrc/common/macro_utils.h"
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
@@ -50,9 +50,10 @@
 #include "c10/util/intrusive_ptr.h"
 #include "csrc/common/cache_key.h"
 #include "csrc/common/compilation_cache.h"
-#include "csrc/common/compile_options_key.h"
+#include "csrc/common/compilation_cache_test_utils.h"
 #include "csrc/common/dimension_types.h"
 #include "csrc/common/error_utils.h"
+#include "csrc/common/fingerprint_utils.h"
 #include "csrc/common/shape.h"
 #include "csrc/common/status_test_utils.h"
 #include "csrc/common/unbounded_dynamic_kernel_registry.h"
@@ -67,7 +68,7 @@
 #include "csrc/eager/structured_log_buffer.h"
 #include "csrc/eager/tensor_to_buffer.h"
 #include "csrc/eager/tpu_hooks.h"
-#include "csrc/eager/traversal.h"
+#include "csrc/experimental/precompiled_kernels/kernel_utils.h"
 #include "csrc/ops/op_builder_utils.h"
 #include "csrc/ops/op_names.h"
 #include "csrc/ops/python_context.h"
@@ -76,8 +77,6 @@
 #include "stablehlo/integrations/cpp/builder/AttrTypeBuilderUtil.h"
 #include "stablehlo/integrations/cpp/builder/MlirBuilder.h"
 #include "stablehlo/integrations/cpp/builder/StablehloBuilder.h"
-#include "xla/pjrt/pjrt_client.h"
-#include "xla/pjrt/pjrt_executable.h"
 
 namespace torch_tpu {
 namespace {
@@ -433,49 +432,38 @@ TEST_F(TpuGraphTest, SingleOpGraphDisallowsUnboundedDynamicKernels) {
     return params;
   };
 
-  // Compute the ExtentlessKey for a single-op traversal using `unique_params`
-  // and register an always-enabled unbounded dynamic kernel that would fail if
-  // `InstantiateLocked()` passed `UnboundedKernelPolicy::kAllow`.
-  TT_ASSERT_OK_AND_ASSIGN(
-      const DeviceBufferRef placeholder_in,
-      DeviceBufferList::CreatePlaceholder({4}, mlir::ElementType::F32));
-  auto probe_builder = [](mlir::MlirBuilder&, absl::Span<mlir::MlirOp> inputs)
-      -> absl::StatusOr<DynamicMlirOpResults> {
-    return DynamicMlirOpResults{mlir::stablehlo::Add(inputs[0], inputs[0])};
+  // Register an always-enabled unbounded dynamic kernel for `OpName::kAdd` that
+  // fails if `InstantiateLocked()` passes `UnboundedKernelPolicy::kAllow`.
+  UnboundedDynamicKernelRegistry registry;
+  bool registry_queried = false;
+  ASSERT_THAT(
+      registry.RegisterKernel(KernelBuilderRegistration{
+          .op_name = OpName::kAdd,
+          .is_compatible =
+              [&registry_queried](const UnboundedDynamicKernelRequest&) {
+                registry_queried = true;
+                return true;
+              },
+          .builder = [](const UnboundedDynamicKernelRequest&)
+              -> std::optional<UnboundedDynamicKernel> {
+            return UnboundedDynamicKernel{
+                .key = MakeUnboundedDynamicKernelCacheKey(
+                    ExtentlessKey(FingerprintCat(
+                        OpName::kAdd,
+                        Fingerprint("tpu_graph_disallows_unbounded_kernel"))),
+                    /*id_key=*/0),
+                .build = CreateFailingExecutable,
+                .make_metadata = MakeDummyDynamicMetadata,
+                .enabled_by_default = true,
+            };
+          },
+      }),
+      absl_testing::IsOk());
+  CompilationCacheTestHelper::RestartWithRegistry(&registry);
+  const absl::Cleanup restore_cache = [] {
+    CompilationCache::Restart();
+    CompilationCache::GetInstance().SetOptions({});
   };
-  TT_ASSERT_OK_AND_ASSIGN(
-      const std::vector<DeviceBufferRef> probe_refs,
-      DeviceBufferList::CreateDeferred(OpName::kAdd, std::move(probe_builder),
-                                       {placeholder_in}, make_unique_params(),
-                                       {Shape({4}, mlir::ElementType::F32)}));
-  TT_ASSERT_OK_AND_ASSIGN(const std::unique_ptr<Traversal> probe_tr,
-                          Traversal::Create({probe_refs[0]}));
-  const ExtentlessKey extentless_key =
-      probe_tr
-          ->GetCacheKey(CompileOptionsKey({}), /*argument_layouts=*/{},
-                        /*donated_inputs=*/{})
-          .graph_key()
-          .extentless_key();
-  const CompilationCacheKey kernel_key(
-      GraphKey(extentless_key, DimensionsKey({})), CompileOptionsKey({}),
-      /*id_key=*/0);
-  const absl::Status reg_status =
-      LegacyUnboundedDynamicKernelRegistry::GetInstance().RegisterKernel(
-          LegacyUnboundedDynamicKernelRegistration{
-              .kernel = LegacyUnboundedDynamicKernel{
-                  .build = [](xla::PjRtClient&,
-                              std::unique_ptr<xla::CompileOptions>)
-                      -> absl::StatusOr<
-                          std::unique_ptr<xla::PjRtLoadedExecutable>> {
-                    return TT_ERROR(error::kInternal)
-                           << "unexpected unbounded dynamic kernel build";
-                  },
-                  .metadata = {},
-                  .key = kernel_key,
-                  .enabled_by_default = true,
-              }});
-  ASSERT_TRUE(reg_status.ok() || absl::IsAlreadyExists(reg_status))
-      << reg_status;
 
   const c10::StreamId capture_stream = NextStreamId(/*device_index=*/0);
   const StreamId prev_stream =
@@ -494,6 +482,7 @@ TEST_F(TpuGraphTest, SingleOpGraphDisallowsUnboundedDynamicKernels) {
   graph.replay();
   TT_ASSERT_OK_AND_ASSIGN(std::vector<float> vals, ReadFloatTensor(out));
   EXPECT_THAT(vals, testing::ElementsAre(2.0f, 4.0f, 6.0f, 8.0f));
+  EXPECT_FALSE(registry_queried);
 }
 
 TEST_F(TpuGraphTest, EagerlyExecuteStreamInvalidatesActiveCapture) {

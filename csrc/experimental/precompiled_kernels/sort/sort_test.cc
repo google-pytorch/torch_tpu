@@ -17,11 +17,17 @@
 #include "csrc/experimental/precompiled_kernels/sort/sort.h"
 
 #include <cstdint>
+#include <optional>
+#include <utility>
 #include <vector>
 
+#include "absl/log/absl_check.h"
+#include "absl/status/statusor.h"
+#include "csrc/common/cache_key.h"
 #include "csrc/common/dimension_types.h"
 #include "csrc/common/shape.h"
 #include "csrc/common/unbounded_dynamic_kernel_registry.h"
+#include "csrc/ops/op_names.h"
 #include "gtest/gtest.h"
 #include "stablehlo/integrations/cpp/builder/AttrTypeBuilderUtil.h"
 
@@ -38,6 +44,17 @@ Shape WithTile(Shape shape, int64_t tile) {
 Shape Keys() { return Shape({1024}, ElementType::I32); }
 Shape Indices() { return Shape({1024}, ElementType::I64); }
 
+OpParamCacheKeys MakeSortParams(std::optional<bool> stable_opt, int64_t dim,
+                                bool descending) {
+  absl::StatusOr<OpParamCacheKeys> params =
+      *OpParamCacheKeysBuilder()
+           .SetParam("stable_opt", stable_opt)
+           .SetParam("dim", dim)
+           .SetParam("descending", descending);
+  ABSL_CHECK_OK(params);  // CRASH_OK=test setup
+  return *std::move(params);
+}
+
 struct TestCase {
   std::vector<Shape> inputs = {Keys()};
   std::vector<Shape> outputs = {Keys(), Indices()};
@@ -47,12 +64,16 @@ struct TestCase {
 using SortTest = ::testing::TestWithParam<TestCase>;
 
 // Serving and dtypes are tested through torch.sort in
-// tests/dynamic_ops_test.py, and the extentless key fixes the number, ranks and
-// dtypes of the operands; this covers the size and layout checks that Python
+// tests/dynamic_ops_test.py; this covers the size and layout checks that Python
 // can't reach.
 TEST_P(SortTest, IsCompatible) {
-  EXPECT_EQ(GetSortUnboundedDynamicKernel().kernel.metadata.is_compatible(
-                GetParam().inputs, GetParam().outputs),
+  const OpParamCacheKeys params =
+      MakeSortParams(/*stable_opt=*/true, /*dim=*/-1, /*descending=*/false);
+  EXPECT_EQ(GetSortUnboundedDynamicKernel().is_compatible(
+                {.op_name = OpName::kSortValuesStable,
+                 .input_shapes = GetParam().inputs,
+                 .output_shapes = GetParam().outputs,
+                 .op_param_cache_keys = &params}),
             GetParam().expected);
 }
 
@@ -76,6 +97,31 @@ INSTANTIATE_TEST_SUITE_P(SortTests, SortTest,
                              {.outputs = {WithTile(Keys(), 512), Indices()}},
                              {.outputs = {Keys(), WithTile(Indices(), 512)}},
                          }));
+
+// torch.sort always traces its op params, one input and two outputs, so Python
+// can't reach these.
+TEST(SortTest, RejectsRequestsThatTorchSortCannotTrace) {
+  const KernelBuilderRegistration registration =
+      GetSortUnboundedDynamicKernel();
+  const auto is_compatible = [&](const std::vector<Shape>& inputs,
+                                 const std::vector<Shape>& outputs,
+                                 const OpParamCacheKeys* params) {
+    return registration.is_compatible({.op_name = OpName::kSortValuesStable,
+                                       .input_shapes = inputs,
+                                       .output_shapes = outputs,
+                                       .op_param_cache_keys = params});
+  };
+  const OpParamCacheKeys params =
+      MakeSortParams(/*stable_opt=*/true, /*dim=*/-1, /*descending=*/false);
+  ASSERT_TRUE(is_compatible({Keys()}, {Keys(), Indices()}, &params));
+
+  EXPECT_FALSE(is_compatible({Keys()}, {Keys(), Indices()}, nullptr));
+  EXPECT_FALSE(is_compatible({}, {Keys(), Indices()}, &params));
+  EXPECT_FALSE(is_compatible({Keys(), Keys()}, {Keys(), Indices()}, &params));
+  EXPECT_FALSE(is_compatible({Keys()}, {Keys()}, &params));
+  EXPECT_FALSE(
+      is_compatible({Keys()}, {Keys(), Indices(), Indices()}, &params));
+}
 
 }  // namespace
 }  // namespace torch_tpu
