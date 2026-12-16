@@ -39,6 +39,7 @@
 #include "csrc/ops/min_max/min_max.h"
 #include "csrc/ops/op_builder_utils.h"
 #include "csrc/ops/op_names.h"
+#include "csrc/ops/python_context.h"
 #include "csrc/ops/reductions/reductions.h"
 #include "csrc/ops/rng_utils.h"
 #include "csrc/ops/topk/topk.h"
@@ -205,6 +206,10 @@ at::Tensor AtenMultinomial(const at::Tensor& self, int64_t num_samples,
                                  GetRngUsage(self, num_samples, replacement));
 
               TT_ASSIGN_OR_THROW(auto* gen, GetDeviceGeneratorImpl(generator));
+              // Capture the traceback before locking `gen->mutex_` so lazy
+              // capture's GIL acquisition preserves `GIL -> gen->mutex_` lock
+              // ordering.
+              CapturePythonTracebackIfNeeded();
               // NOLINTNEXTLINE(build/c++11) - std::mutex required by PyTorch
               std::scoped_lock<std::mutex> lock(gen->mutex_);
               const at::Tensor rng_input_state = gen->DeviceStateTensor();
@@ -238,6 +243,9 @@ at::Tensor& AtenMultinomialOut(const at::Tensor& self, int64_t num_samples,
                            GetRngUsage(self, num_samples, replacement));
 
         TT_ASSIGN_OR_THROW(auto* gen, GetDeviceGeneratorImpl(generator));
+        // Capture the traceback before locking `gen->mutex_` so lazy capture's
+        // GIL acquisition preserves `GIL -> gen->mutex_` lock ordering.
+        CapturePythonTracebackIfNeeded();
         // NOLINTNEXTLINE(build/c++11) - std::mutex required by PyTorch
         std::scoped_lock<std::mutex> lock(gen->mutex_);
         const at::Tensor rng_input_state = gen->DeviceStateTensor();

@@ -192,6 +192,7 @@ torch_tpu_cc_library(
     name = "rng_utils",
     hdrs = ["rng_utils.h"],
     deps = [
+        ":python_context",
         "//csrc/common:dtype",
         "//csrc/common:error_utils",
         "//csrc/eager:device_buffer",

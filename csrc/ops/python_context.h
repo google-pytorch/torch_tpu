@@ -198,9 +198,12 @@ class ScopedPythonContextCapturer {
   // Pushes the current python context onto the singleton context capturer
   // stack for the current thread. `op_name` is the name of the op currently
   // running.
-  // If GetTracebackMode() == kEnabled and this is the root
-  // ScopedPythonContextCapturer for the current thread, then a traceback will
-  // be captured.
+  // Traceback capture is deferred until the first `GetContext()`,
+  // `MaybeGetContext()`, or `CapturePythonTracebackIfNeeded()` call under the
+  // root capturer, and then cached for the rest of the root capturer's
+  // lifetime.
+  // Note: if C++ re-enters Python before the first capture, the cached
+  // traceback reflects that callback's stack rather than the outer call site.
   explicit ScopedPythonContextCapturer(OpName op_name);
 
   // Explicit PythonApiName constructor.
@@ -244,6 +247,10 @@ class ScopedPythonContextCapturer {
  private:
   // Overrides traceback_ in tests. See python_context_testing.h.
   friend class ScopedTracebackForTesting;
+  // Populates the active root capturer's cached traceback on demand.
+  friend void CapturePythonTracebackIfNeeded();
+  // Reads op_names_ directly without triggering lazy traceback capture.
+  friend std::string GetRootOpName(std::optional<OpName> op_name);
 
   // Common initialization logic for the Python context capturer.
   explicit ScopedPythonContextCapturer(std::string_view op_name);
@@ -267,13 +274,22 @@ class ScopedPythonContextCapturer {
                        // thread.
       std::vector<std::string>
           op_names_;
-  // nullptr when the context capturer stack for the current thread is
-  // empty, or when traceback capture is disabled.
-  // Otherwise, the traceback of all contexts in the stack.
+  // std::nullopt when no traceback check has occurred yet for the active root
+  // capturer (or when the context capturer stack is empty); nullptr when
+  // checked while traceback capture was disabled (or overridden to null in
+  // tests); otherwise, the traceback shared by all contexts in the stack.
   static thread_local  // CPP_THREAD_LOCAL_OK=needed only in the dispatching
                        // thread.
-      MaybeSharedTraceback traceback_;
+      std::optional<MaybeSharedTraceback>
+          traceback_;
 };
+
+// Populates the active root `ScopedPythonContextCapturer`'s cached Python
+// traceback if capture has not yet run on this thread (no-op if no capturer is
+// alive or capture already ran). Call before acquiring a C++ mutex that can
+// also be locked under the Python GIL (such as a generator mutex), because
+// traceback capture acquires the GIL.
+void CapturePythonTracebackIfNeeded();
 
 // Manages the stack of active name scope hierarchies (e.g. from
 // `nn_module_stack` or `named_scope`) on the current thread's

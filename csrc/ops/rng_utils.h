@@ -35,6 +35,7 @@
 #include "csrc/eager/device_gen_impl.h"
 #include "csrc/eager/eager_mode.h"
 #include "csrc/eager/tensor_to_buffer.h"
+#include "csrc/ops/python_context.h"
 #include "stablehlo/integrations/cpp/builder/AttrTypeBuilderUtil.h"
 
 namespace torch_tpu {
@@ -67,6 +68,10 @@ absl::StatusOr<std::vector<DeviceBufferRef>> DispatchRngOpGeneral(
     c10::optional<at::Generator> generator, DispatchFunc dispatch_func,
     const std::optional<RngUsage>& usage = std::nullopt) {
   TT_ASSIGN_OR_RETURN(auto* gen, GetDeviceGeneratorImpl(generator));
+
+  // Capture the traceback before locking `gen->mutex_` so lazy capture's GIL
+  // acquisition preserves PyTorch's `GIL -> gen->mutex_` lock ordering.
+  CapturePythonTracebackIfNeeded();
 
   // NOLINTNEXTLINE(build/c++11) - std::mutex required by PyTorch
   std::scoped_lock<std::mutex> lock(gen->mutex_);
@@ -132,6 +137,10 @@ absl::Status DispatchRngOpOut(
     mlir::ElementType out_dtype, DispatchFunc dispatch_func,
     const std::optional<RngUsage>& usage = std::nullopt) {
   TT_ASSIGN_OR_RETURN(auto* gen, GetDeviceGeneratorImpl(generator));
+
+  // Capture the traceback before locking `gen->mutex_` so lazy capture's GIL
+  // acquisition preserves PyTorch's `GIL -> gen->mutex_` lock ordering.
+  CapturePythonTracebackIfNeeded();
 
   std::scoped_lock<std::mutex> lock(gen->mutex_);
   TT_RETURN_IF_ERROR(std::move(dispatch_func)(gen->DeviceStateTensor()));

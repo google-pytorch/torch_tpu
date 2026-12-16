@@ -152,6 +152,96 @@ TEST_F(ScopedPythonContextCapturerTrackebackTest,
   EXPECT_EQ(ScopedPythonContextCapturer::GetContext().traceback(), nullptr);
 }
 
+class ScopedTracebackMode {
+ public:
+  explicit ScopedTracebackMode(const TracebackMode mode) {
+    PushContextState<EnableTracebacksContextState>(mode);
+  }
+  ScopedTracebackMode(const ScopedTracebackMode&) = delete;
+  ScopedTracebackMode& operator=(const ScopedTracebackMode&) = delete;
+  ScopedTracebackMode(ScopedTracebackMode&&) = delete;
+  ScopedTracebackMode& operator=(ScopedTracebackMode&&) = delete;
+  ~ScopedTracebackMode() { PopContextState<EnableTracebacksContextState>(); }
+};
+
+TEST(ScopedPythonContextCapturerLazyTracebackTest,
+     DefersCaptureUntilGetContextAndGetRootOpNameDoesNotCapture) {
+  const ScopedTracebackMode enabled(TracebackMode::kEnabled);
+  const ScopedPythonContextCapturer capturer(OpName::kAdd);
+  EXPECT_EQ(GetRootOpName(OpName::kSub), "add");
+  const ScopedTracebackMode disabled(TracebackMode::kDisabled);
+  EXPECT_EQ(ScopedPythonContextCapturer::GetContext().traceback(), nullptr);
+}
+
+TEST(ScopedPythonContextCapturerLazyTracebackTest,
+     CachesTracebackAcrossNestedAndRepeatedGetContextAndResetsOnDestroy) {
+  const ScopedTracebackMode enabled(TracebackMode::kEnabled);
+  {
+    const ScopedPythonContextCapturer root(OpName::kAdd);
+    const MaybeSharedTraceback first_tb =
+        ScopedPythonContextCapturer::GetContext().traceback();
+    ASSERT_NE(first_tb, nullptr);
+
+    const ScopedTracebackMode disabled(TracebackMode::kDisabled);
+    {
+      const ScopedPythonContextCapturer nested(OpName::kBmm);
+      EXPECT_EQ(ScopedPythonContextCapturer::GetContext().traceback(),
+                first_tb);
+    }
+    EXPECT_EQ(ScopedPythonContextCapturer::GetContext().traceback(), first_tb);
+  }
+  const ScopedTracebackMode disabled(TracebackMode::kDisabled);
+  const ScopedPythonContextCapturer next_root(OpName::kAdd);
+  EXPECT_EQ(ScopedPythonContextCapturer::GetContext().traceback(), nullptr);
+}
+
+TEST(ScopedPythonContextCapturerLazyTracebackTest,
+     CachesDisabledStateAcrossSubsequentGetContext) {
+  const ScopedTracebackMode disabled(TracebackMode::kDisabled);
+  const ScopedPythonContextCapturer root(OpName::kAdd);
+  EXPECT_EQ(ScopedPythonContextCapturer::GetContext().traceback(), nullptr);
+  const ScopedTracebackMode enabled(TracebackMode::kEnabled);
+  EXPECT_EQ(ScopedPythonContextCapturer::GetContext().traceback(), nullptr);
+}
+
+TEST(ScopedPythonContextCapturerLazyTracebackTest,
+     ScopedTracebackForTestingNullptrSuppressesCaptureAndRestoresUncaptured) {
+  const ScopedTracebackMode enabled(TracebackMode::kEnabled);
+  {
+    const ScopedPythonContextCapturer capturer(OpName::kAdd);
+    {
+      const ScopedTracebackForTesting override_null(nullptr);
+      EXPECT_EQ(ScopedPythonContextCapturer::GetContext().traceback(), nullptr);
+    }
+    // Restored to uncaptured state, so lazy capture runs on next GetContext().
+    EXPECT_NE(ScopedPythonContextCapturer::GetContext().traceback(), nullptr);
+  }
+  {
+    const ScopedPythonContextCapturer capturer(OpName::kAdd);
+    {
+      const ScopedTracebackForTesting override_null(nullptr);
+      EXPECT_EQ(ScopedPythonContextCapturer::GetContext().traceback(), nullptr);
+    }
+    // Restored to uncaptured state, so disabling before GetContext() avoids
+    // capture.
+    const ScopedTracebackMode disabled(TracebackMode::kDisabled);
+    EXPECT_EQ(ScopedPythonContextCapturer::GetContext().traceback(), nullptr);
+  }
+}
+
+TEST(ScopedPythonContextCapturerLazyTracebackTest,
+     CapturePythonTracebackIfNeededNoOpsWithoutCapturerAndPreCaptures) {
+  const ScopedTracebackMode enabled(TracebackMode::kEnabled);
+  // Safe no-op when no capturer is alive; must not leave stale traceback state
+  // for the next root capturer.
+  CapturePythonTracebackIfNeeded();
+
+  const ScopedPythonContextCapturer capturer(OpName::kAdd);
+  CapturePythonTracebackIfNeeded();
+  const ScopedTracebackMode disabled(TracebackMode::kDisabled);
+  EXPECT_NE(ScopedPythonContextCapturer::GetContext().traceback(), nullptr);
+}
+
 TEST(ScopedPythonContextProvider, NoObjectIsAlive) {
   const auto& context = ScopedPythonContextProvider::MaybeGetContext();
   EXPECT_FALSE(context.has_value());
