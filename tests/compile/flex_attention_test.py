@@ -118,6 +118,27 @@ def _softcap(score, b, h, q_idx, kv_idx):
   return 2 * torch.tanh(score / 2)
 
 
+def _ignores_score(score, b, h, q_idx, kv_idx):
+  del score, b, h
+  return (q_idx - kv_idx).to(torch.float32) * 0.01
+
+
+def _scaled_by_index(score, b, h, q_idx, kv_idx):
+  # Its derivative uses b, h, q_idx and kv_idx.
+  return score * (1 + 0.1 * h + 0.2 * b + 0.0001 * (q_idx - kv_idx))
+
+
+def _clone(score, b, h, q_idx, kv_idx):
+  del b, h, q_idx, kv_idx
+  return score.clone()
+
+
+def _infinite_slope_where_not_causal(score, b, h, q_idx, kv_idx):
+  # Equal to score where _causal keeps the score.
+  del b, h
+  return score * torch.where(q_idx >= kv_idx, 1.0, torch.inf)
+
+
 def _block_mask(mask_mod, batch, seq, kv_seq=None):
   return fa.create_block_mask(
       mask_mod, batch, 1, seq, kv_seq or seq, device="cpu", BLOCK_SIZE=_BLOCK
@@ -132,16 +153,17 @@ def _reference(q, k, v, block_mask, scale, score_mod):
   return out, lse
 
 
-def _reference_grads(q, k, v, grad_out, block_mask, scale):
+def _reference_grads(q, k, v, grad_out, block_mask, scale, score_mod):
   """dQ, dK and dV on CPU in f32: autograd through PyTorch's math_attention."""
   q, k, v, grad_out = (t.detach().cpu().float() for t in (q, k, v, grad_out))
   for t in (q, k, v):
     t.requires_grad_(True)
   out, _, _ = math_attention(
-      q, k, v, _identity, block_mask.as_tuple(), scale, {}
+      q, k, v, score_mod, block_mask.as_tuple(), scale, {}
   )
   out.backward(grad_out)
-  return q.grad, k.grad, v.grad
+  # q.grad and k.grad are None if the score_mod ignores the score.
+  return [torch.zeros_like(t) if t.grad is None else t.grad for t in (q, k, v)]
 
 
 class FlexAttentionKilnTest(seed_test_utils.RepeatableTest):
@@ -339,17 +361,49 @@ class FlexAttentionKilnTest(seed_test_utils.RepeatableTest):
       self.assertEqual(tuple(args[4:6]), tile)
       self.assertAlmostEqual(args[6], 128**-0.5)  # The default scale.
 
-  def _check_grads(self, q, k, v, mask_mod, *, mask_batch=1):
+  def _check_grads(
+      self,
+      q,
+      k,
+      v,
+      mask_mod,
+      *,
+      mask_batch=1,
+      score_mod=None,
+      reference_score_mod=None,
+  ):
+    """Compares dq, dk and dv of the kernels with a CPU reference.
+
+    The reference uses `reference_score_mod` if it is set, else `score_mod`.
+    """
     scale = q.shape[-1] ** -0.5
     block_mask = _block_mask(mask_mod, mask_batch, q.shape[-2], k.shape[-2])
     out, lse = flex_attention.flex_attention_fwd(
-        q, k, v, block_mask, scale=scale
+        q, k, v, block_mask, scale=scale, score_mod=score_mod
     )
     grad_out = torch.randn_like(out)
-    grads = flex_attention.flex_attention_bwd(
-        q, k, v, out, lse, grad_out, block_mask, scale=scale
+    # PyTorch runs backward functions under no_grad, so the test does too.
+    with torch.no_grad():
+      grads = flex_attention.flex_attention_bwd(
+          q,
+          k,
+          v,
+          out,
+          lse,
+          grad_out,
+          block_mask,
+          scale=scale,
+          score_mod=score_mod,
+      )
+    refs = _reference_grads(
+        q,
+        k,
+        v,
+        grad_out,
+        block_mask,
+        scale,
+        reference_score_mod or score_mod or _identity,
     )
-    refs = _reference_grads(q, k, v, grad_out, block_mask, scale)
     # Measured worst abs error: f32 dQ 2.5e-4, dK 1.7e-4, dV 1.5e-4; bf16
     # 1.8e-2.
     # TODO(b/576669251): Tighten f32 once the forward lse is refined.
@@ -407,6 +461,51 @@ class FlexAttentionKilnTest(seed_test_utils.RepeatableTest):
     ):
       dq, _, _ = self._check_grads(q, k, v, _block_causal_empty_first_row)
     self.assertTrue((dq[:, :, :_BLOCK] == 0).all())
+
+  @parameterized.parameters(_identity, _clone)
+  def test_identity_score_mod(self, score_mod):
+    # The traced module only returns its input.
+    q, k, v = self._inputs(1, 2, 2, 1024, 128, torch.float32)
+    self._check(q, k, v, _causal, score_mod=score_mod)
+
+  @parameterized.product(
+      dtype=[torch.float32, torch.bfloat16], score_mod=[_alibi, _softcap]
+  )
+  def test_grads_score_mod(self, dtype, score_mod):
+    # The derivative of _alibi is 1. The derivative of _softcap is 1 - tanh^2.
+    q, k, v = self._inputs(1, 2, 2, 2048, 128, dtype)
+    self._check_grads(q, k, v, _causal, score_mod=score_mod)
+
+  def test_grads_score_mod_batched_gqa(self):
+    # Each kernel must pass the correct b, h, q_idx and kv_idx to the
+    # derivative.
+    q, k, v = self._inputs(2, 4, 2, 4096, 128, torch.float32)
+    self._check_grads(
+        q,
+        k,
+        v,
+        _first_block_or_batch_1,
+        mask_batch=2,
+        score_mod=_scaled_by_index,
+    )
+
+  def test_grads_score_mod_ignoring_score(self):
+    # The derivative is 0, so dq and dk are 0.
+    q, k, v = self._inputs(1, 2, 2, 2048, 128, torch.float32)
+    self._check_grads(q, k, v, _causal, score_mod=_ignores_score)
+
+  def test_grads_score_mod_with_infinite_slope_where_masked(self):
+    # The derivative is inf where _causal masks the score. The kernels must give
+    # 0 there. PyTorch gives NaN, so the reference uses _identity.
+    q, k, v = self._inputs(1, 2, 2, 2048, 128, torch.float32)
+    self._check_grads(
+        q,
+        k,
+        v,
+        _causal,
+        score_mod=_infinite_slope_where_not_causal,
+        reference_score_mod=_identity,
+    )
 
   def test_rel_pos_score_mod(self):
     q, k, v = self._inputs(1, 2, 2, 1024, 128, torch.float32)
