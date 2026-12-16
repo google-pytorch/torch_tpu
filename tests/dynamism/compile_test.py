@@ -15,7 +15,9 @@
 """Test demonstrating dynamic execution through torch.compile()."""
 
 from collections.abc import Callable, Sequence
+import functools
 import itertools
+import math
 from unittest import mock
 from absl.testing import absltest
 from absl.testing import parameterized
@@ -3313,6 +3315,91 @@ class DynamicScaledAddmmTest(seed_test_utils.RepeatableTest):
             atol=0,
         )
 
+    self.assertEqual(compile_counter.frame_count, 1)
+
+
+class DynamicMedianTest(seed_test_utils.RepeatableTest):
+
+  def setUp(self):
+    super().setUp()
+    if not torch.accelerator.is_available():
+      self.skipTest("TPU accelerator not available in this test environment.")
+    tt_testing.reset_eager_state()
+    self.device = torch.accelerator.current_accelerator()
+
+  @parameterized.named_parameters(
+      ("unary_two_bounded", ((3, 3), (5, 6)), (0, 1), None, False),
+      ("middle_dim_drop", ((3, 5, 3), (5, 5, 6)), (0, 2), 1, False),
+      ("all_three_bounded_drop", ((3, 3, 3), (5, 6, 7)), (0, 1, 2), 2, False),
+      ("all_three_bounded_keep", ((3, 3, 3), (5, 6, 7)), (0, 1, 2), 2, True),
+  )
+  def test_median_multi_bounded_dynamic_dims(
+      self, shapes, dynamic_dims, reduce_dim, keepdim
+  ):
+    if reduce_dim is None:
+      fn = torch.median
+    else:
+      fn = functools.partial(torch.median, dim=reduce_dim, keepdim=keepdim)
+    compile_counter = dynamo_testing.CompileCounterWithBackend("tpu")
+    compiled_fn = torch.compile(fn, backend=compile_counter, fullgraph=True)
+
+    for shape in shapes:
+      x_cpu = (
+          torch.randperm(math.prod(shape), dtype=torch.int64)
+          .to(torch.float32)
+          .reshape(shape)
+      )
+      x_tpu = x_cpu.to(self.device)
+      for dim in dynamic_dims:
+        torch._dynamo.mark_dynamic(x_tpu, dim, min=2, max=8)
+      if reduce_dim is None:
+        utils.assert_close(compiled_fn(x_tpu).cpu(), fn(x_cpu))
+      else:
+        expected_vals, expected_inds = fn(x_cpu)
+        vals_tpu, inds_tpu = compiled_fn(x_tpu)
+        utils.assert_close(vals_tpu.cpu(), expected_vals)
+        utils.assert_close(inds_tpu.cpu(), expected_inds)
+    self.assertEqual(compile_counter.frame_count, 1)
+
+  def test_median_bounded_dynamic_ninf_and_nan(self):
+    nan = float("nan")
+    inf = float("inf")
+    ninf = float("-inf")
+    compile_counter = dynamo_testing.CompileCounterWithBackend("tpu")
+    compiled_fn = torch.compile(
+        functools.partial(torch.median, dim=1),
+        backend=compile_counter,
+        fullgraph=True,
+    )
+    cases = (
+        (
+            [
+                [ninf, ninf, 1.0, 2.0],
+                [1.0, nan, 3.0, 4.0],
+                [ninf, 1.0, inf, 2.0],
+            ],
+            [0, 1, 1],
+        ),
+        (
+            [
+                [ninf, ninf, ninf, 1.0, 2.0],
+                [1.0, 3.0, nan, 4.0, 5.0],
+                [ninf, 0.0, 1.0, inf, 2.0],
+            ],
+            [0, 2, 2],
+        ),
+    )
+    for rows, expected_inds in cases:
+      x_tpu = torch.tensor(rows, dtype=torch.float32, device=self.device)
+      torch._dynamo.mark_dynamic(x_tpu, 1, min=2, max=8)
+      vals_tpu, inds_tpu = compiled_fn(x_tpu)
+      vals_cpu = vals_tpu.cpu()
+      self.assertEqual(vals_cpu[0].item(), ninf)
+      self.assertTrue(torch.isnan(vals_cpu[1]).item())
+      self.assertEqual(vals_cpu[2].item(), 1.0)
+      utils.assert_close(
+          inds_tpu.cpu(), torch.tensor(expected_inds, dtype=torch.int64)
+      )
     self.assertEqual(compile_counter.frame_count, 1)
 
 

@@ -608,6 +608,8 @@ enum class OpName {
   kMaximum,
   kMaximumOut,
   kMeanOut,
+  kMedian,
+  kMedianDimValues,
   kMin,
   kMinDimMin,
   kMinUnaryOut,
@@ -2112,6 +2114,10 @@ ToString(  // NOLINT(google-readability-function-size)
       return "maximum.out";
     case OpName::kMeanOut:
       return "mean.out";
+    case OpName::kMedian:
+      return "median";
+    case OpName::kMedianDimValues:
+      return "median.dim_values";
     case OpName::kMin:
       return "min";
     case OpName::kMinDimMin:

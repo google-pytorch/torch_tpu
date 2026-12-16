@@ -600,6 +600,32 @@ mlir::MlirOp Slice(
   return RestoreDynamicDimSizes(sliced, out_runtime_sizes);
 }
 
+mlir::MlirOp DynamicSlice(mlir::MlirOp input,
+                          absl::Span<const mlir::MlirOp> start_indices,
+                          absl::Span<const int64_t> slice_sizes) {
+  const mlir::RankedTensorType input_type = GetTensorTypeOrDie(input);
+  ABSL_CHECK_EQ(  // CRASH_OK=internal invariant.
+      static_cast<int64_t>(start_indices.size()), input_type.getRank())
+      << "Expected start_indices to match input rank. This is a TorchTPU bug.";
+  ABSL_CHECK_EQ(  // CRASH_OK=internal invariant.
+      static_cast<int64_t>(slice_sizes.size()), input_type.getRank())
+      << "Expected slice_sizes to match input rank. This is a TorchTPU bug.";
+  const llvm::ArrayRef<mlir::MlirOp> starts(start_indices.data(),
+                                            start_indices.size());
+  const llvm::ArrayRef<int64_t> sizes(slice_sizes.data(), slice_sizes.size());
+  mlir::MlirOp sliced = mlir::stablehlo::DynamicSlice(input, starts, sizes);
+  if (input_type.hasStaticShape()) {
+    return sliced;
+  }
+  stablehlo::Dimensions dims = GetDimensions(input);
+  for (int64_t dim = 0; dim < input_type.getRank(); ++dim) {
+    if (slice_sizes[dim] == 1 || slice_sizes[dim] != dims[dim].size) {
+      dims[dim].boundOp = std::nullopt;
+    }
+  }
+  return BoundFromDimensions(sliced, dims);
+}
+
 mlir::MlirOp FillPastRuntimeSizes(
     mlir::MlirOp input, mlir::MlirOp fill_value,
     absl::Span<const std::optional<mlir::MlirOp>> runtime_sizes) {

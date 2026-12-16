@@ -172,6 +172,7 @@
 #include "csrc/ops/masked_fill/masked_fill_aten_kernels.h"  // IWYU pragma: keep for AtenMaskedFill
 #include "csrc/ops/masked_scatter/masked_scatter_aten_kernels.h"
 #include "csrc/ops/masked_select/masked_select_aten_kernels.h"
+#include "csrc/ops/median/median_aten_kernels.h"
 #include "csrc/ops/min_max/min_max_aten_kernels.h"
 #include "csrc/ops/mm/mm_aten_kernels.h"
 #include "csrc/ops/mse_loss/mse_loss_aten_kernels.h"
@@ -919,6 +920,8 @@ TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
   ImplStable<OpName::kMaxUnpool3dOut>(m, AtenMaxUnpool3dOut);
   ImplStable<OpName::kMaximumOut>(m, AtenMaximumOut);
   ImplStable<OpName::kMeanOut>(m, AtenMeanOut);
+  ImplStable<OpName::kMedian>(m, AtenMedian);
+  ImplStable<OpName::kMedianDimValues>(m, AtenMedianDimValues);
   ImplStable<OpName::kMin>(m, AtenMin);
   ImplStable<OpName::kMinDimMin>(m, AtenMinDimMin);
   ImplStable<OpName::kMinUnaryOut>(m, AtenMinUnaryOut);
@@ -1913,7 +1916,7 @@ TORCH_LIBRARY_IMPL(tpu, PrivateUse1, m) {
   ImplInternal<OpName::kDynamicArange>(m, DynamicArange);
   ImplInternal<OpName::kDynamicBroadcast>(m, DynamicBroadcast);
   ImplInternal<OpName::kDynamicReshape>(m, DynamicReshape);
-  ImplInternal<OpName::kDynamicSlice>(m, DynamicSlice);
+  ImplInternal<OpName::kDynamicSlice>(m, DynamicSliceKernel);
   ImplInternal<OpName::kPadRealToStatic>(m, PadRealToStatic);
   ImplInternal<OpName::kSparseDenseMatmul>(m, AtenSparseDenseMatmul);
   ImplInternal<OpName::kSparseDenseMatmulGradWithSgd>(

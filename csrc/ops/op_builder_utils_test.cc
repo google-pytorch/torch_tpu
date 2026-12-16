@@ -1905,6 +1905,61 @@ TEST(Slice, BoundedDynamicInputRestoresRuntimeSizes) {
   EXPECT_EQ(set_size.getDimension(), 1);
 }
 
+TEST(DynamicSlice, StaticInputCallsDynamicSliceDirectly) {
+  OpBuilderUtilsBuilder op_builder_utils_builder;
+  mlir::ModuleBuilder& mb = op_builder_utils_builder.get();
+  mlir::func::FunctionBuilder fb(mb, "main");
+  mlir::MlirOp input = MakeBoundedArg(fb, {4, 6}, /*bound_dims=*/{});
+  mlir::MlirOp zero = MakeScalarConstant(fb, 0, mlir::ElementType::I32);
+  mlir::MlirOp two = MakeScalarConstant(fb, 2, mlir::ElementType::I32);
+  mlir::MlirOp sliced = DynamicSlice(input, /*start_indices=*/{zero, two},
+                                     /*slice_sizes=*/{4, 1});
+  mlir::func::Return(fb, sliced);
+  mlir::OwningOpRef<mlir::ModuleOp> module = mb.build();
+  ASSERT_TRUE(mlir::succeeded(mlir::verify(module.get())))
+      << DebugString(module.get());
+
+  EXPECT_TRUE(GetTensorTypeOrDie(sliced).hasStaticShape());
+  EXPECT_THAT(GetStaticShape(sliced), ElementsAre(4, 1));
+  EXPECT_TRUE(
+      sliced.getValue().getDefiningOp<mlir::stablehlo::DynamicSliceOp>())
+      << DebugString(module.get());
+}
+
+TEST(DynamicSlice, BoundedDynamicInputPreservesFullBoundsAndDropsUnitSlice) {
+  OpBuilderUtilsBuilder op_builder_utils_builder;
+  mlir::ModuleBuilder& mb = op_builder_utils_builder.get();
+  mlir::func::FunctionBuilder fb(mb, "main");
+  mlir::MlirOp input = MakeBoundedArg(fb, {4, 6, 8}, /*bound_dims=*/{0, 1, 2});
+  mlir::MlirOp zero = MakeScalarConstant(fb, 0, mlir::ElementType::I32);
+  mlir::MlirOp idx = MakeScalarConstant(fb, 2, mlir::ElementType::I32);
+  mlir::MlirOp sliced = DynamicSlice(input, /*start_indices=*/{zero, idx, zero},
+                                     /*slice_sizes=*/{4, 1, 8});
+  mlir::func::Return(fb, sliced);
+  mlir::OwningOpRef<mlir::ModuleOp> module = mb.build();
+  ASSERT_TRUE(mlir::succeeded(mlir::verify(module.get())))
+      << DebugString(module.get());
+
+  const mlir::RankedTensorType type = GetTensorTypeOrDie(sliced);
+  EXPECT_TRUE(type.isDynamicDim(0));
+  EXPECT_FALSE(type.isDynamicDim(1));
+  EXPECT_TRUE(type.isDynamicDim(2));
+  EXPECT_THAT(GetStaticShape(sliced), ElementsAre(4, 1, 8));
+
+  auto set_dim2 =
+      sliced.getValue().getDefiningOp<mlir::stablehlo::SetDimensionSizeOp>();
+  ASSERT_TRUE(set_dim2) << DebugString(module.get());
+  EXPECT_EQ(set_dim2.getDimension(), 2);
+  auto set_dim0 = set_dim2.getOperand()
+                      .getDefiningOp<mlir::stablehlo::SetDimensionSizeOp>();
+  ASSERT_TRUE(set_dim0) << DebugString(module.get());
+  EXPECT_EQ(set_dim0.getDimension(), 0);
+  auto dyn_slice =
+      set_dim0.getOperand().getDefiningOp<mlir::stablehlo::DynamicSliceOp>();
+  ASSERT_TRUE(dyn_slice) << DebugString(module.get());
+  EXPECT_EQ(dyn_slice.getOperand(), input.getValue());
+}
+
 TEST(BuildMaybeSlice, StaticDimTruncated) {
   OpBuilderUtilsBuilder op_builder_utils_builder;
   mlir::ModuleBuilder& mb = op_builder_utils_builder.get();

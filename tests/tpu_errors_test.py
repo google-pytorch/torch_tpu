@@ -11073,5 +11073,26 @@ class ScaledMmV2TpuOnlyErrorTest(et.TpuOnlyErrorTestBase):
         ).cpu()
 
 
+class MedianTpuErrorTest(et.TpuOnlyErrorTestBase):
+  """TPU-only error tests for median."""
+
+  @parameterized.named_parameters(
+      ("global", torch.median),
+      ("dim", lambda x: torch.median(x, dim=0)[0]),
+  )
+  @et.why_tpu_only("Bounded dynamism is a TorchTPU feature.")
+  def test_median_dynamic_bound_exceeds_int32(self, fn):
+    ph = tpu_torch_compile.dynamic_placeholder(
+        [2], torch.float32, tpu_torch_compile.TensorBounds(([0], [1 << 31]))
+    )
+    with execution_mode.set_eager_mode(EagerMode._INTERNAL_COMPILE_FX_GRAPH):
+      out = fn(ph)
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""median(): bounded dynamic dimension 0 upper bound 2147483648 exceeds int32 maximum""",
+    ):
+      tpu_torch_compile.build_mlir([out], [ph], use_stablehlo_bounds=True)
+
+
 if __name__ == "__main__":
   multiprocessing.handle_test_main(absltest.main)

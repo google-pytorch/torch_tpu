@@ -242,6 +242,17 @@ mlir::MlirOp Slice(
     absl::Span<const int64_t> limit_indices, absl::Span<const int64_t> strides,
     absl::Span<const std::optional<mlir::MlirOp>> out_runtime_sizes);
 
+// Slices `input` at runtime `start_indices` with static `slice_sizes` directly
+// via `mlir::stablehlo::DynamicSlice` (without lifting `input` to static upper
+// bounds), restoring bounded dynamic dimension sizes for dimensions where the
+// full upper bound (> 1) is retained. Dimensions sliced to size 1 (or smaller
+// than their upper bound) are left static, matching XLA's DynamicSlice
+// dimension inference (note XLA rejects partial slices of size > 1 on bounded
+// dimensions).
+mlir::MlirOp DynamicSlice(mlir::MlirOp input,
+                          absl::Span<const mlir::MlirOp> start_indices,
+                          absl::Span<const int64_t> slice_sizes);
+
 // Replaces elements of static `input` at indices >= `runtime_sizes[dim]`
 // with `fill_value` across every non-nullopt dimension in `runtime_sizes`.
 // `fill_value` may be a scalar tensor or match the shape of `input`.
