@@ -3443,11 +3443,11 @@ Please use clone() or contiguous() to copy the tensor before writing""",
   @parameterized.named_parameters(
       ("non_scalar_int", lambda: torch.zeros((2,), dtype=torch.int64)),
       ("scalar_float", lambda: torch.tensor(0.0, dtype=torch.float32)),
-      ("bool", lambda: torch.tensor(False, dtype=torch.bool)),
+      ("non_scalar_bool", lambda: torch.zeros((2,), dtype=torch.bool)),
   )
   @et.why_tpu_only(
-      "TPU while_loop only promotes 0D integer CPU carries outside compiled"
-      " tracing; non-scalar or non-integer CPU carries are rejected."
+      "TPU while_loop only promotes 0D integer or bool CPU carries outside"
+      " compiled tracing; non-scalar or floating CPU carries are rejected."
   )
   def test_while_loop_cpu_carry_unsupported(self, make_carry):
     bad_carry = make_carry()

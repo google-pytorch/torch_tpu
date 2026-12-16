@@ -3468,6 +3468,35 @@ class WhileLoopTest(seed_test_utils.RepeatableTest):
     utils.assert_close(out_i16, torch.tensor(3, dtype=torch.int16))
     utils.assert_close(out_acc.cpu(), table_tpu.cpu().sum(dim=0))
 
+  def test_while_loop_cpu_bool_carry_and_additional_input(self):
+    """0D bool CPU carries and bool CPU additional inputs promote to TPU."""
+    body_ran = torch.zeros((), dtype=torch.bool)
+    i_tpu = torch.zeros((), dtype=torch.int64, device=self.device)
+    x_tpu = torch.ones((2,), dtype=torch.float32, device=self.device)
+    stacked_ran, stacked_i, stacked_x = (
+        torch.ops.higher_order.while_loop_stack_output(
+            lambda ran, i, a: i < 2,
+            lambda ran, i, a: (torch.ones_like(ran), i + 1, a + 1.0),
+            (body_ran, i_tpu, x_tpu),
+            (),
+        )
+    )
+    self.assertEqual(stacked_ran.device.type, "cpu")
+    self.assertEqual(stacked_i.device.type, "tpu")
+    self.assertEqual(stacked_x.device.type, "tpu")
+    utils.assert_close(stacked_ran, torch.tensor([True, True]))
+    utils.assert_close(stacked_x.cpu(), torch.tensor([[2.0, 2.0], [3.0, 3.0]]))
+
+    out_i, out_x = torch.ops.higher_order.while_loop(
+        lambda i, a, ran: ran & (i < 2),
+        lambda i, a, ran: (i + 1, a + 1.0),
+        (i_tpu, x_tpu),
+        (stacked_ran[-1],),
+    )
+    self.assertEqual(out_i.device.type, "tpu")
+    utils.assert_close(out_i.cpu(), torch.tensor(2, dtype=torch.int64))
+    utils.assert_close(out_x.cpu(), torch.tensor([3.0, 3.0]))
+
   def test_while_loop_compiled_cpu_carry_and_inline_tpu_constants_backward(
       self,
   ):

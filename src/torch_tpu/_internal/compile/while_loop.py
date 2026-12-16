@@ -98,9 +98,9 @@ def _validate_inputs(
 ]:
   """Validates `while_loop` inputs and returns tensors, device, and CPU indices.
 
-  Outside compiled-region tracing, 0D integer CPU carries (returned on CPU) and
-  read-only integer CPU `additional_inputs` are promoted to `first_device`; all
-  other CPU tensors are rejected.
+  Outside compiled-region tracing, 0D integer or `bool` CPU carries (returned
+  on CPU) and read-only integer or `bool` CPU `additional_inputs` are promoted
+  to `first_device`; all other CPU tensors are rejected.
   """
   if mutated_arg_indices:
     raise tt_errors.tt_error(
@@ -119,11 +119,12 @@ def _validate_inputs(
         api_name=_API_NAME,
     )
 
-  # TODO(b/597447470): Outside compiled-region tracing, integer CPU tensors are
-  # copied to the loop's TPU device: 0D carries (such as the CPU `init_idx`
-  # counter in upstream `WhileLoopAutogradOp.backward`, which returns on CPU)
+  # TODO(b/597447470): Outside compiled-region tracing, integer or bool CPU
+  # tensors are copied to the loop's TPU device: 0D carries (such as the CPU
+  # `body_ran` bool marker in upstream `WhileLoopAutogradOp.forward` and the CPU
+  # `init_idx` counter in `WhileLoopAutogradOp.backward`, which return on CPU)
   # and read-only additional inputs of any shape. Drop once upstream creates
-  # backward loop counters on the carry device.
+  # forward/backward loop state tensors on the carry device.
   allow_cpu_promotion = (
       execution_mode.eager_mode
       != execution_mode.EagerMode._INTERNAL_COMPILE_FX_GRAPH
@@ -164,7 +165,10 @@ def _validate_inputs(
             allow_cpu_promotion
             and first_device is not None
             and item.device.type == "cpu"
-            and fx_utils.is_integer_dtype(item.dtype)
+            and (
+                fx_utils.is_integer_dtype(item.dtype)
+                or item.dtype == torch.bool
+            )
             and (group_name == "additional_inputs" or item.ndim == 0)
         ):
           _check_no_dynamic_shape(item, group_name, i, check_deferred=False)
