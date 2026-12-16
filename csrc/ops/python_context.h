@@ -95,13 +95,13 @@ enum class PythonStackLocationOptions {
 [[nodiscard]] SharedTraceback CaptureCurrentPythonTrackback(
     PythonStackLocationOptions opts = PythonStackLocationOptions::kPythonOnly);
 
-// The python context of an op.
+// The python context of an op. Instances can only be created via
+// `ScopedPythonContextCapturer::GetContext()` / `MaybeGetContext()` while a
+// `ScopedPythonContextCapturer` is active on the current thread (or copied via
+// `Copy()`), ensuring that every context has a non-empty `op_call_chain_` and
+// captures tracebacks and name scopes consistently.
 class PythonContext {
  public:
-  PythonContext() = default;
-  PythonContext(std::vector<std::string> op_call_chain,
-                MaybeSharedTraceback traceback,
-                MaybeSharedNameScopes name_scopes = nullptr);
   // This type is move-only.
   PythonContext(PythonContext&& other) = default;
   PythonContext& operator=(PythonContext&& other) = default;
@@ -134,6 +134,12 @@ class PythonContext {
   }
 
  private:
+  friend class ScopedPythonContextCapturer;
+
+  PythonContext(std::vector<std::string> op_call_chain,
+                MaybeSharedTraceback traceback,
+                MaybeSharedNameScopes name_scopes = nullptr);
+
   // Names of the ops in the op call chain leading to the current op (for
   // instance, if op foo is implemented by callingcalls op bar, in the context
   // of bar, this field will be {"foo", "bar"}).
