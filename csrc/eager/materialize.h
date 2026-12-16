@@ -112,6 +112,24 @@ absl::StatusOr<std::vector<DeviceBufferRef>> EnqueueExecutable(
     BufferDonationPolicy donation_policy = BufferDonationPolicy::kAllow,
     absl::flat_hash_set<int> non_donatable_parameters = {});
 
+// Ensures all deferred ops, background materialization/execution tasks, and
+// pending deferred transfer submissions queued on `(device_index, stream_id)`
+// have been host-side enqueued onto PJRT before `TpuGraphImpl` directly
+// enqueues a resident execution graph replay. Does not wait on unrelated
+// blocked streams, and does not device-synchronize already-enqueued compute or
+// transfers, with two exceptions: when a cross-stream wait
+// (`wait_stream`/`wait_event`) or cross-stream data dependency is queued before
+// a pending op or transfer on `(device_index, stream_id)`, or when an inbound
+// D2H transfer (`DeviceToHostTransfer::RunAfter`) is still waiting on a
+// cross-stream source buffer to materialize, it waits until that prerequisite
+// completes so post-wait operations on this stream can submit to PJRT. Transfer
+// failures are not returned synchronously here; they surface asynchronously via
+// stream synchronization/materialization. Returns immediately lock-free when
+// process-wide `pending_tasks_ == 0` and no stream state or pending work exists
+// on `(device_index, stream_id)`.
+absl::Status FlushStreamForGraphReplay(c10::DeviceIndex device_index,
+                                       c10::StreamId stream_id);
+
 // Shuts down the materialization worker and joins its threads.
 void ShutDownMaterializationState();
 
@@ -125,6 +143,12 @@ absl::StatusOr<EventSnapshot> MaterializeStream(
     MaterializationReason reason,
     GraphSplitMode mode = GraphSplitMode::kSplitGraph,
     absl::Span<const SharedDeviceBufferList> must_materialize = {});
+
+// Flushes and synchronizes any pre-capture deferred ops, queued work, and
+// cross-stream waits on an uncaptured stream before enrolling it into an active
+// graph capture.
+absl::Status FlushStreamBeforeGraphCapture(c10::DeviceIndex device_index,
+                                           c10::StreamId stream_id);
 
 // Materializes all live tensors on the current stream.
 // This is an async operation; after the live tensor state has been evaluated,
@@ -160,6 +184,15 @@ absl::Status EagerlyExecuteCurrentStream(
 // Invalidates the active graph capture and returns the error for attempting to
 // materialize tensors or synchronize streams while a graph capture is active.
 absl::Status InvalidateGraphCaptureOnMaterialize();
+
+namespace internal {
+
+// Queries `ref`'s underlying execution ready future for `EventSnapshot`
+// tracking without observing subsequent `RecordInPlaceWrite()` overlays.
+[[nodiscard]] xla::Future<void> GetSnapshotDeviceReadyFuture(
+    const DeviceBufferRef& ref);
+
+}  // namespace internal
 
 }  // namespace torch_tpu
 

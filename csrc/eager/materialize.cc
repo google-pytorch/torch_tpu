@@ -18,9 +18,9 @@
 
 #include <unistd.h>
 
-#include <algorithm>
 #include <atomic>
 #include <cstddef>
+#include <cstdint>
 #include <iterator>
 #include <memory>
 #include <optional>
@@ -31,7 +31,6 @@
 #include <variant>
 #include <vector>
 
-#include "absl/algorithm/container.h"
 #include "absl/base/no_destructor.h"
 #include "absl/base/nullability.h"
 #include "absl/base/optimization.h"
@@ -60,6 +59,7 @@
 #include "csrc/eager/events_queue.h"
 #include "csrc/eager/execution_task.h"
 #include "csrc/eager/graph_capture_state.h"
+#include "csrc/eager/materialization_waker.h"
 #include "csrc/eager/split_traversal.h"
 #include "csrc/eager/structured_log_buffer.h"
 #include "csrc/eager/traversal_utils.h"
@@ -72,151 +72,14 @@
 namespace torch_tpu {
 namespace {
 
-// A task to materialize a stream.
-// This will check the stream state and enqueue all necessary executions to
-// catch the stream up to the most recent snapshot (created by
-// EventSnapshot::Record or RecordDeviceSnapshots)
-struct MaterializationTask {
-  c10::DeviceIndex device_index;
-  c10::StreamId stream_id;
-};
+using ExecutionOrShutdown =
+    std::variant<ShutdownSentinel, ExecutionTask, FlushWorkerTask>;
 
-// Signals that a shutdown has been initiated.
-enum class ShutdownSentinel {};
-
-using MaterializationOrShutdown =
-    std::variant<ShutdownSentinel, MaterializationTask>;
-using ExecutionOrShutdown = std::variant<ShutdownSentinel, ExecutionTask>;
-
-// A waker for materialization tasks.
-// Streams can become blocked while waiting for executions on other streams.
-// If some streams are blocked while others are unblocked, this class will
-// executed the unblocked streams, prioritizing them in order of original
-// insertion.
-// If all streams are blocked (or there are no streams at all) then it will put
-// the thread to sleep until either a new stream is added, or a future signals
-// that a previously blocked stream has been unblocked.
-class MaterializationWaker {
- public:
-  // Initiates a shutdown. After this is called, no new tasks will be accepted;
-  // existing tasks will be executed if they are unblocked, but as soon as they
-  // are all blocked we will stop executing immediately.
-  void Shutdown() {
-    absl::MutexLock lock(mu_);
-    shutdown_ = true;
-    sleeping_ = false;
-  }
-
-  // Pushes a new, unblocked materialization task to the waker.
-  // If a task for the same stream already exists, this is a no-op.
-  void Push(c10::DeviceIndex device_index, c10::StreamId stream_id) {
-    absl::MutexLock lock(mu_);
-    if (shutdown_) {
-      return;
-    }
-    if (FindBlockedMaterializationTask(device_index, stream_id) != nullptr) {
-      return;
-    }
-    tasks_.emplace_back(device_index, stream_id);
-    sleeping_ = false;
-  }
-
-  // Pushes a new, blocked materialization task to the waker.
-  // If this device and stream already exists, then the blocking future is
-  // updated to the new one.
-  void PushBlocked(c10::DeviceIndex device_index, c10::StreamId stream_id,
-                   xla::Future<void> blocked_until) {
-    // Register the callback without holding the mutex.
-    // If blocked_until is already ready, this will be called immediately by
-    // the registering thread, which acquires the mutex; absl::MutexLock is not
-    // re-entry safe, so the callback must be fully registered before we acquire
-    // the mutex below to prevent recursive deadlock.
-    blocked_until.OnReady([this](absl::Status status) mutable {
-      if (!status.ok()) {
-        // Satisfy the status.IgnoreError() linter
-        ABSL_VLOG(1)
-            << "stream-blocking future failed, waking up materialization "
-               "thread anyway. Error: "
-            << status;
-      }
-      absl::MutexLock lock(mu_);
-      if (shutdown_) {
-        return;
-      }
-      sleeping_ = false;
-    });
-
-    absl::MutexLock lock(mu_);
-    if (shutdown_) {
-      return;
-    }
-    if (auto* existing_task =
-            FindBlockedMaterializationTask(device_index, stream_id);
-        existing_task != nullptr) {
-      existing_task->blocked_until = std::move(blocked_until);
-      return;
-    }
-    tasks_.emplace_back(device_index, stream_id, std::move(blocked_until));
-  }
-
-  // Blocks the calling thread until there is unblocked work to be processed.
-  MaterializationOrShutdown Pull() {
-    absl::MutexLock lock(mu_);
-
-    while (true) {
-      // Check if we have an unblocked task; if so, return it.
-      if (auto it = absl::c_find_if(tasks_,
-                                    [](const BlockedMaterializationTask& task) {
-                                      return task.blocked_until.IsReady();
-                                    });
-          it != tasks_.end()) {
-        MaterializationTask task = {
-            .device_index = it->device_index,
-            .stream_id = it->stream_id,
-        };
-        tasks_.erase(it);
-        return task;
-      }
-
-      // No unblocked task. If we're shutting down, do not wait for any to
-      // become unblocked, just exit now.
-      if (shutdown_) {
-        tasks_.clear();
-        return ShutdownSentinel{};
-      }
-
-      // Wait until any blocked task is ready, or we get a new one, or we are
-      // shutting down.
-      sleeping_ = true;
-      mu_.Await(absl::Condition(
-          +[](bool* sleeping) { return !(*sleeping); }, &sleeping_));
-    }
-  }
-
- private:
-  struct BlockedMaterializationTask {
-    c10::DeviceIndex device_index;
-    c10::StreamId stream_id;
-    xla::Future<void> blocked_until = absl::OkStatus();
-  };
-
-  // Convenience function, common between Push and PushBlocked.
-  BlockedMaterializationTask* absl_nullable FindBlockedMaterializationTask(
-      c10::DeviceIndex device_index, c10::StreamId stream_id)
-      ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_) {
-    for (auto& task : tasks_) {
-      if (task.device_index == device_index && task.stream_id == stream_id) {
-        return &task;
-      }
-    }
-    return nullptr;
-  }
-
-  absl::Mutex mu_;
-  std::vector<BlockedMaterializationTask> tasks_ ABSL_GUARDED_BY(mu_);
-  bool shutdown_ ABSL_GUARDED_BY(mu_) = false;
-  bool sleeping_ ABSL_GUARDED_BY(mu_) = false;
-};
+absl::Status MaterializationWorkerShutdownError() {
+  return TT_ERROR(error::kCancelled)  // ERROR_COV_INFEASIBLE=unreachable
+                                      // from Python
+         << "MaterializationWorker is shutting down";
+}
 
 // Checks that all must_materialize nodes in the task have started
 // materializing. If any are not materializing, then those nodes are marked
@@ -242,19 +105,6 @@ enum class DeviceOutputTracking {
   kDeferToSnapshot,
   kRecordReadyFuture,
 };
-
-// Returns a ready future for `ref`, treating a buffer already deleted or
-// donated to a subsequent execution as complete on device.
-xla::Future<void> GetSnapshotDeviceReadyFuture(const DeviceBufferRef& ref) {
-  xla::Future<void> ready = ref.GetReadyFuture();
-  if (ready.IsKnownReady() && !ready.Await().ok() &&
-      ref.GetMaterializationFuture().IsKnownReady()) {
-    if (const auto buf = ref.AwaitBuffer(); buf.ok() && (*buf)->IsDeleted()) {
-      return xla::Future<void>(absl::OkStatus());
-    }
-  }
-  return ready;
-}
 
 // Appends futures for an ExecutionTask's outputs to `futures` and updates
 // `last_device_output` when `output_tracking == kDeferToSnapshot`.
@@ -362,7 +212,7 @@ void ProcessSnapshotRequest(
   if (materialization_error.ok()) {
     if (latest_output.has_value()) {
       snapshot_request.futures.push_back(
-          GetSnapshotDeviceReadyFuture(*latest_output));
+          internal::GetSnapshotDeviceReadyFuture(*latest_output));
     }
     snapshot_request.futures.insert(
         snapshot_request.futures.end(),
@@ -472,11 +322,10 @@ absl::Status MarkPinnedHostOutputs(
 
 class MaterializationWorker {
  public:
-  // This class is move-only.
-  MaterializationWorker(MaterializationWorker&& other) = default;
-  MaterializationWorker& operator=(MaterializationWorker&& other) = default;
   MaterializationWorker(const MaterializationWorker&) = delete;
   MaterializationWorker& operator=(const MaterializationWorker&) = delete;
+  MaterializationWorker(MaterializationWorker&&) = delete;
+  MaterializationWorker& operator=(MaterializationWorker&&) = delete;
 
   MaterializationWorker() { StartThreads(); }
 
@@ -501,6 +350,8 @@ class MaterializationWorker {
       if (execute_thread_.joinable()) {
         execute_thread_.join();
       }
+      materialization_waker_.FailRemainingFlushTasks(
+          MaterializationWorkerShutdownError());
       FailRemainingExecutionTasks();
     }
   }
@@ -510,6 +361,36 @@ class MaterializationWorker {
     ABSL_VLOG(1) << "[MaterializationWorker] Enqueuing stream " << stream_id
                  << " on device " << device_index << " for materialization";
     materialization_waker_.Push(device_index, stream_id);
+  }
+
+  // Blocks until all tasks currently enqueued for `(device_index, stream_id)`
+  // on `materialize_thread_` and prior tasks on `execute_thread_` have
+  // finished host-side PJRT submission. Fast lock-free no-op when workers are
+  // idle.
+  absl::Status FlushEnqueuedTasks(const c10::DeviceIndex device_index,
+                                  const c10::StreamId stream_id) {
+    // Load `pending_tasks_` before `shutdown_` so an idle worker observed
+    // after shutdown discards blocked tasks cannot slip past `shutdown_`.
+    if (pending_tasks_.load(std::memory_order_acquire) == 0) {
+      if (shutdown_.load(std::memory_order_acquire)) {
+        return MaterializationWorkerShutdownError();
+      }
+      return absl::OkStatus();
+    }
+    if (shutdown_.load(std::memory_order_acquire)) {
+      return MaterializationWorkerShutdownError();
+    }
+    auto [promise, future] = xla::MakePromise<void>();
+    switch (materialization_waker_.PushFlush(device_index, stream_id,
+                                             std::move(promise))) {
+      case MaterializationWaker::PushFlushResult::kEnqueued:
+        return future.Await();
+      case MaterializationWaker::PushFlushResult::kIdle:
+        return absl::OkStatus();
+      case MaterializationWaker::PushFlushResult::kShuttingDown:
+        return MaterializationWorkerShutdownError();
+    }
+    ABSL_UNREACHABLE();
   }
 
   // Dequeues an execution task or a shutdown signal.
@@ -537,18 +418,32 @@ class MaterializationWorker {
     if (std::holds_alternative<ShutdownSentinel>(task_or_shutdown)) {
       return false;
     }
+    if (auto* flush_task = std::get_if<FlushWorkerTask>(&task_or_shutdown)) {
+      absl::MutexLock lock(execute_mu_);
+      execute_tasks_.push(std::move(*flush_task));
+      return true;
+    }
     auto& task = std::get<MaterializationTask>(task_or_shutdown);
     ABSL_VLOG(1) << "[MaterializationWorker] Processing MaterializationTask";
     auto execution_tasks =
         ProcessMaterializationTask(task, mlir_context, materialization_waker_);
 
-    // Enqueue as many execution tasks as were successfully created.
+    // Enqueue as many execution tasks as were successfully created,
+    // incrementing `pending_tasks_` before retiring the MaterializationTask so
+    // `pending_tasks_ == 0` never transiently triggers between the two stages.
     ABSL_VLOG(1) << "[MaterializationWorker] Enqueuing "
                  << execution_tasks.size() << " ExecutionTasks";
-    absl::MutexLock lock(execute_mu_);
-    for (auto& execution_task : execution_tasks) {
-      execute_tasks_.push(std::move(execution_task));
+    {
+      absl::MutexLock lock(execute_mu_);
+      if (!execution_tasks.empty()) {
+        pending_tasks_.fetch_add(static_cast<int64_t>(execution_tasks.size()),
+                                 std::memory_order_acq_rel);
+      }
+      for (auto& execution_task : execution_tasks) {
+        execute_tasks_.push(std::move(execution_task));
+      }
     }
+    pending_tasks_.fetch_sub(1, std::memory_order_acq_rel);
     return true;
   }
 
@@ -579,40 +474,59 @@ class MaterializationWorker {
     RouteWarningsOnThisThreadToDispatchThread();
 
     while (true) {
-      auto task_or_shutdown = DequeueExecutionTask();
+      ExecutionOrShutdown task_or_shutdown = DequeueExecutionTask();
       if (std::holds_alternative<ShutdownSentinel>(task_or_shutdown)) {
         break;
       }
-      auto& task = std::get<ExecutionTask>(task_or_shutdown);
-      ABSL_VLOG(1) << "[MaterializationWorker] Processing ExecutionTask";
-      auto status = task.Run();
-      if (!status.ok()) {
-        ABSL_LOG(ERROR) << "[MaterializationWorker] ExecutionTask failed: "
-                        << status;
+      if (auto* flush_task = std::get_if<FlushWorkerTask>(&task_or_shutdown)) {
+        pending_tasks_.fetch_sub(1, std::memory_order_acq_rel);
+        flush_task->promise.Set(absl::OkStatus());
+        continue;
       }
+      {
+        ExecutionTask task =
+            std::move(std::get<ExecutionTask>(task_or_shutdown));
+        task_or_shutdown.emplace<ShutdownSentinel>();
+        ABSL_VLOG(1) << "[MaterializationWorker] Processing ExecutionTask";
+        const absl::Status status = task.Run();
+        if (!status.ok()) {
+          ABSL_LOG(ERROR) << "[MaterializationWorker] ExecutionTask failed: "
+                          << status;
+        }
+      }
+      // Decrement `pending_tasks_` only after `task` (including its buffer
+      // refs and closures) has been destroyed so a lock-free `pending_tasks_`
+      // == 0 flush observer cannot proceed while references are still held.
+      pending_tasks_.fetch_sub(1, std::memory_order_acq_rel);
     }
   }
 
   void FailRemainingExecutionTasks() {
-    absl::MutexLock lock(execute_mu_);
-    if (execute_tasks_.empty()) return;
+    std::queue<ExecutionOrShutdown> remaining_tasks;
+    {
+      absl::MutexLock lock(execute_mu_);
+      if (execute_tasks_.empty()) return;
 
-    // execute_tasks_ should be empty, but we clear it to be safe.
-    ABSL_LOG(WARNING) << "[MaterializationWorker::Shutdown] "
-                      << "execute_tasks_ is not empty after shutdown "
-                         "sentinel. Discarding "
-                      << execute_tasks_.size() << " tasks";
-    auto shutdown_status =
-        TT_ERROR(error::kCancelled)  // ERROR_COV_INFEASIBLE=unreachable
-                                     // from Python
-        << "MaterializationWorker is shutting down";
-    while (!execute_tasks_.empty()) {
-      auto& task_or_shutdown = execute_tasks_.front();
+      // execute_tasks_ should be empty, but we clear it to be safe.
+      ABSL_LOG(WARNING) << "[MaterializationWorker::Shutdown] "
+                        << "execute_tasks_ is not empty after shutdown "
+                           "sentinel. Discarding "
+                        << execute_tasks_.size() << " tasks";
+      remaining_tasks.swap(execute_tasks_);
+    }
+    const absl::Status shutdown_status = MaterializationWorkerShutdownError();
+    while (!remaining_tasks.empty()) {
+      auto& task_or_shutdown = remaining_tasks.front();
       if (auto* execution_task =
               std::get_if<ExecutionTask>(&task_or_shutdown)) {
         execution_task->SetOutputNodesAsError(shutdown_status);
+        pending_tasks_.fetch_sub(1, std::memory_order_acq_rel);
+      } else if (auto* flush_task =
+                     std::get_if<FlushWorkerTask>(&task_or_shutdown)) {
+        flush_task->promise.Set(shutdown_status);
+        pending_tasks_.fetch_sub(1, std::memory_order_acq_rel);
       }
-      execute_tasks_.pop();
+      remaining_tasks.pop();
     }
   }
   std::thread materialize_thread_;
@@ -621,8 +535,11 @@ class MaterializationWorker {
   // Set to true when the MaterializationWorker is undergoing shutdown,
   // preventing concurrent or duplicate shutdown sequences from executing.
   std::atomic<bool> shutdown_{false};
+  // Total in-flight MaterializationTask, ExecutionTask, and FlushWorkerTask
+  // items queued or actively executing across both worker threads.
+  std::atomic<int64_t> pending_tasks_{0};
 
-  MaterializationWaker materialization_waker_;
+  MaterializationWaker materialization_waker_{&pending_tasks_};
 
   absl::Mutex execute_mu_;
   // Queue of execution tasks. Storing std::variant allows enqueuing
@@ -870,6 +787,33 @@ absl::StatusOr<std::vector<DeviceBufferRef>> EnqueueExecutableWithOutputs(
 
 }  // namespace
 
+absl::Status FlushStreamForGraphReplay(const c10::DeviceIndex device_index,
+                                       const c10::StreamId stream_id) {
+  if (ABSL_PREDICT_FALSE(GetEagerMode() ==
+                         EagerMode::kInternalCompileFxGraph)) {
+    return TT_ERROR(  // ERROR_COV_INFEASIBLE=ReplayImpl rejects FX graph
+                      // tracing upfront
+               error::kFailedPrecondition)
+           << "cannot flush stream during an FX trace";
+  }
+  if (ABSL_PREDICT_FALSE(IsGraphCaptureActive())) {
+    return InvalidateGraphCaptureOnMaterialize();
+  }
+  const StreamDirectExecutionBarrier barrier =
+      PrepareStreamForDirectExecution(device_index, stream_id);
+  if (barrier.needs_worker_flush) {
+    GetMaterializationWorker().EnqueueStream(device_index, stream_id);
+  }
+  TT_RETURN_IF_ERROR(
+      GetMaterializationWorker().FlushEnqueuedTasks(device_index, stream_id));
+  for (const xla::Future<void>& wait_future : barrier.wait_futures) {
+    // Wait for readiness/enqueue only; transfer errors surface asynchronously
+    // through stream synchronization/materialization.
+    wait_future.Await().IgnoreError();  // IGNORE_ERROR_OK=see above
+  }
+  return absl::OkStatus();
+}
+
 absl::StatusOr<std::vector<DeviceBufferRef>> EnqueueExecutable(
     SharedLoadedExecutableWithMetadata executable,
     std::vector<DeviceBufferRef> arguments, const std::string_view task_name,
@@ -931,6 +875,26 @@ absl::StatusOr<std::vector<DeviceBufferRef>> EnqueueExecutable(
       std::move(non_donatable_parameters));
 }
 
+namespace {
+
+absl::StatusOr<EventSnapshot> RecordAndEnqueueStream(
+    const c10::DeviceIndex device_index, const c10::StreamId stream_id,
+    std::vector<SharedDeviceBufferList> must_materialize,
+    const MaterializationReason reason, const GraphSplitMode mode) {
+  TT_ASSIGN_OR_RETURN(
+      EventSnapshot snapshot,
+      EventSnapshot::Record(device_index, stream_id,
+                            std::move(must_materialize), reason, mode));
+  if (absl::StatusOr<bool> done = snapshot.Query(); done.ok() && *done) {
+    // Don't need to wake up the materialization thread for no-op events.
+    return snapshot;
+  }
+  GetMaterializationWorker().EnqueueStream(device_index, stream_id);
+  return snapshot;
+}
+
+}  // namespace
+
 absl::StatusOr<EventSnapshot> MaterializeStream(
     c10::DeviceIndex device_index, c10::StreamId stream_id,
     MaterializationReason reason, GraphSplitMode mode,
@@ -942,23 +906,31 @@ absl::StatusOr<EventSnapshot> MaterializeStream(
   for (const auto& node : must_materialize) {
     ABSL_CHECK_EQ(node->device_index(),  // CRASH_OK=not visible to Python
                   device_index);
-    ABSL_CHECK_EQ(node->stream_id(),  // CRASH_OK=not visible to Python
-                  stream_id);
+    if (node->is_deferred()) {
+      // Only deferred nodes enter `GetUniqueDeferredNodes()`; already-
+      // materialized nodes can have their `stream_id_` updated concurrently by
+      // `RecordInPlaceWrite()`.
+      ABSL_CHECK_EQ(node->stream_id(),  // CRASH_OK=not visible to Python
+                    stream_id);
+    }
   }
 #endif
   TT_ASSIGN_OR_RETURN(
       std::vector<SharedDeviceBufferList> must_materialize_vec,
       GetUniqueDeferredNodes(must_materialize, device_index, stream_id));
-  TT_ASSIGN_OR_RETURN(
-      EventSnapshot snapshot,
-      EventSnapshot::Record(device_index, stream_id,
-                            std::move(must_materialize_vec), reason, mode));
-  if (absl::StatusOr<bool> done = snapshot.Query(); done.ok() && *done) {
-    // Don't need to wake up the materialization thread for no-op events.
-    return snapshot;
+  return RecordAndEnqueueStream(device_index, stream_id,
+                                std::move(must_materialize_vec), reason, mode);
+}
+
+absl::Status FlushStreamBeforeGraphCapture(const c10::DeviceIndex device_index,
+                                           const c10::StreamId stream_id) {
+  absl::StatusOr<EventSnapshot> snapshot = RecordAndEnqueueStream(
+      device_index, stream_id, /*must_materialize=*/{},
+      MaterializationReason::kExplicitSync, GraphSplitMode::kSplitGraph);
+  if (!snapshot.ok()) {
+    return std::move(snapshot).status();
   }
-  GetMaterializationWorker().EnqueueStream(device_index, stream_id);
-  return snapshot;
+  return snapshot->Synchronize();
 }
 
 absl::StatusOr<std::vector<EventSnapshot>> MaterializeDevice(
@@ -1037,5 +1009,37 @@ absl::Status InvalidateGraphCaptureOnMaterialize() {
       << "cannot materialize tensors or synchronize streams while capturing a "
          "graph");
 }
+
+namespace internal {
+namespace {
+
+// Queries `buffer`'s underlying execution ready future directly, ignoring any
+// later `RecordInPlaceWrite()` overlay and treating buffers donated or deleted
+// after execution as complete on device (matching `QueryLastDeviceOutput()`).
+xla::Future<void> SnapshotBufferReadyFuture(
+    xla::PjRtBuffer* const absl_nonnull buffer,
+    absl_nullable std::shared_ptr<DeviceBufferList> keepalive) {
+  const xla::Future<void> ready = buffer->GetReadyFuture();
+  // Query `GetReadyFuture()` before `IsDeleted()` so a pending future
+  // acquired before concurrent donation is preserved; only convert
+  // already-failed futures from deleted buffers to `OkStatus()`.
+  if (ready.IsKnownReady() && !ready.Await().ok() && buffer->IsDeleted()) {
+    return xla::Future<void>(absl::OkStatus());
+  }
+  return WrapXlaErrorFuture(ready, "buffer failed to execute",
+                            std::move(keepalive));
+}
+
+}  // namespace
+
+xla::Future<void> GetSnapshotDeviceReadyFuture(const DeviceBufferRef& ref) {
+  return internal::ChainBufferReadyAfterMaterialization(
+      ref, [](xla::PjRtBuffer* const absl_nonnull buffer,
+              SharedDeviceBufferList keepalive) {
+        return SnapshotBufferReadyFuture(buffer, std::move(keepalive));
+      });
+}
+
+}  // namespace internal
 
 }  // namespace torch_tpu

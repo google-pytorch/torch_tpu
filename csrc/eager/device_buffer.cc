@@ -22,9 +22,11 @@
 #include <cstdint>
 #include <cstring>
 #include <memory>
+#include <optional>
 #include <ostream>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -357,25 +359,104 @@ int64_t DeviceBufferList::num_elements(int64_t index) const {
 }
 
 absl::Status DeviceBufferList::Synchronize() const {
-  // Fast path: if all buffers in this list have already completed execution,
-  // avoid looping over buffers and re-awaiting PJRT futures.
-  if (is_synchronized_.load(std::memory_order_acquire)) {
+  // Fast path: if all buffers in this list have already completed execution for
+  // the current write epoch, avoid looping over buffers and re-awaiting PJRT
+  // futures.
+  if (is_synchronized()) {
     return absl::OkStatus();
   }
+  const uint64_t sync_epoch =
+      in_place_write_epoch_.load(std::memory_order_acquire);
   for (auto i = 0; i < size(); ++i) {
     TT_ASSIGN_OR_RETURN(auto* buffer, AwaitBuffer(i));
-    if (buffer->IsDeleted()) {
+    const std::optional<xla::Future<void>> future =
+        GetBufferReadyFutureIfNotDeleted(buffer);
+    if (!future.has_value()) {
       continue;
     }
-    auto future = buffer->GetReadyFuture();
     TT_RETURN_IF_ERROR(
-        WrapXlaError(future.Await(),
+        WrapXlaError(future->Await(),
                      /* context= */ "failed to synchronize device buffer"));
   }
-  // Mark the list synchronized so subsequent callers (or multi-tensor output
-  // synchronization loops sharing this DeviceBufferList) short-circuit.
-  is_synchronized_.store(true, std::memory_order_release);
+  const uint64_t target_synced_epoch = sync_epoch + 1;
+  uint64_t prev = synced_epoch_.load(std::memory_order_acquire);
+  while (prev < target_synced_epoch &&
+         !synced_epoch_.compare_exchange_weak(prev, target_synced_epoch,
+                                              std::memory_order_acq_rel,
+                                              std::memory_order_acquire)) {
+  }
   return absl::OkStatus();
+}
+
+std::optional<xla::Future<void>> DeviceBufferList::GetInPlaceReadyFuture()
+    const {
+  if (in_place_write_epoch_.load(std::memory_order_acquire) == 0) {
+    return std::nullopt;
+  }
+  absl::MutexLock lock(in_place_ready_future_mu_);
+  return in_place_ready_future_;
+}
+
+xla::Future<void> DeviceBufferList::GetBufferReadyFuture(
+    xla::PjRtBuffer* const absl_nonnull buffer) const {
+  // An in-place write (e.g. a resident execution graph replay) supersedes the
+  // initial `PjRtBuffer::GetReadyFuture()`, which `PjRtCApiBuffer` memoizes on
+  // first call and would otherwise retain a stale error from an earlier failed
+  // replay.
+  if (std::optional<xla::Future<void>> in_place_ready = GetInPlaceReadyFuture();
+      in_place_ready.has_value()) {
+    return *std::move(in_place_ready);
+  }
+  return buffer->GetReadyFuture();
+}
+
+std::optional<xla::Future<void>>
+DeviceBufferList::GetBufferReadyFutureIfNotDeleted(xla::PjRtBuffer* const
+                                                   absl_nonnull buffer) const {
+  if (std::optional<xla::Future<void>> in_place_ready = GetInPlaceReadyFuture();
+      in_place_ready.has_value()) {
+    return in_place_ready;
+  }
+  if (buffer->IsDeleted()) {
+    return std::nullopt;
+  }
+  return buffer->GetReadyFuture();
+}
+
+void DeviceBufferList::RecordInPlaceWrite(xla::Future<void> ready_future,
+                                          const c10::StreamId stream_id) {
+  ABSL_CHECK(ready_future.IsValid())  // CRASH_OK=in-place writes must supply
+                                      // a valid completion future
+      << "RecordInPlaceWrite() requires a valid ready future. This is a "
+         "TorchTPU bug.";
+  ABSL_CHECK_EQ(  // CRASH_OK=only single-output buffers allow in-place write
+      size(), 1)
+      << "RecordInPlaceWrite() requires a single-output DeviceBufferList. "
+         "This is a TorchTPU bug.";
+  ABSL_CHECK(is_materialized())  // CRASH_OK=caller must materialize buffer
+                                 // before in-place write
+      << "RecordInPlaceWrite() requires a materialized DeviceBufferList. This "
+         "is a TorchTPU bug.";
+  const absl::StatusOr<xla::PjRtBuffer* absl_nonnull> buffer = AwaitBuffer(0);
+  ABSL_CHECK(buffer.ok())  // CRASH_OK=cannot record in-place write after
+                           // materialization error
+      << "RecordInPlaceWrite() requires a successfully materialized "
+         "DeviceBufferList: "
+      << buffer.status() << ". This is a TorchTPU bug.";
+  ABSL_CHECK(!(*buffer)->IsDeleted())  // CRASH_OK=cannot record an in-place
+                                       // write onto a deleted buffer
+      << "RecordInPlaceWrite() cannot record onto a deleted buffer. This is a "
+         "TorchTPU bug.";
+  // Keep any overwritten future alive until `in_place_ready_future_mu_` is
+  // released so destruction/cleanup runs without holding the mutex.
+  xla::Future<void> previous_future;
+  {
+    absl::MutexLock lock(in_place_ready_future_mu_);
+    in_place_write_epoch_.fetch_add(1, std::memory_order_acq_rel);
+    previous_future =
+        std::exchange(in_place_ready_future_, std::move(ready_future));
+    stream_id_.store(stream_id, std::memory_order_release);
+  }
 }
 
 absl::StatusOr<xla::PjRtBuffer* absl_nonnull> DeviceBufferList::AwaitBuffer(
@@ -853,55 +934,53 @@ void DeviceBufferList::RecordChildOp(uint64_t child_index) const {
   }
 }
 
-xla::Future<void> DeviceBufferRef::GetReadyFuture() const {
-  if (GetMaterializationFuture().IsKnownReady()) {
-    auto buffer_or = AwaitBuffer();
-    if (!buffer_or.ok()) {
-      return xla::Future<void>(buffer_or.status());
-    }
-    auto ready_future = buffer_or.value()->GetReadyFuture();
-    if (ready_future.IsKnownReady()) {
-      absl::Status status = ready_future.Await();
-      if (!status.ok()) {
-        return WrapXlaError(status, "buffer failed to execute");
-      }
-      return ready_future;
-    }
-    auto [promise, future] = xla::MakePromise<void>();
-    ready_future.OnReady([promise = std::move(promise),
-                          device_buffer_list = device_buffer_list_](
-                             const absl::Status& status) mutable {
-      promise.Set(WrapXlaError(status, "buffer failed to execute"));
-    });
-    return future;
+xla::Future<void> WrapXlaErrorFuture(
+    const xla::Future<void>& future, const std::string_view context,
+    absl_nullable std::shared_ptr<DeviceBufferList> keepalive) {
+  if (future.IsKnownReady()) {
+    const absl::Status status = future.Await();
+    return status.ok() ? future
+                       : xla::Future<void>(WrapXlaError(status, context));
   }
+  auto [promise, wrapped] = xla::MakePromise<void>();
+  future.OnReady(
+      [promise = std::move(promise), context = std::string(context),
+       keepalive = std::move(keepalive)](const absl::Status& status) mutable {
+        // Release the buffer keepalive before waking waiters so completion
+        // callbacks and weak-reference checks do not observe a lingering ref.
+        keepalive.reset();
+        promise.Set(WrapXlaError(status, context));
+      });
+  return std::move(wrapped);
+}
 
-  auto [promise, future] = xla::MakePromise<void>();
-  // Capture by value to extend lifetime.
-  auto device_buffer_list = device_buffer_list_;
-  auto index = index_;
-  GetMaterializationFuture().OnReady([promise = std::move(promise),
-                                      device_buffer_list =
-                                          std::move(device_buffer_list),
-                                      index](absl::Status status) mutable {
-    if (!status.ok()) {
-      promise.Set(status);
-      return;
-    }
-    auto buffer_or = device_buffer_list->AwaitBuffer(index);
-    if (!buffer_or.ok()) {
-      promise.Set(buffer_or.status());
-      return;
-    }
-    auto ready_future = buffer_or.value()->GetReadyFuture();
-    ready_future.OnReady([promise = std::move(promise),
-                          device_buffer_list = std::move(device_buffer_list)](
-                             const absl::Status& status) mutable {
-      promise.Set(WrapXlaError(status, "buffer failed to execute"));
-      device_buffer_list.reset();
-    });
-  });
-  return future;
+xla::Future<void> DeviceBufferRef::GetBufferReadyFuture(
+    xla::PjRtBuffer* const absl_nonnull buffer) const {
+#ifndef NDEBUG
+  const absl::StatusOr<xla::PjRtBuffer*> awaited =
+      device_buffer_list_->AwaitBuffer(index_);
+  ABSL_DCHECK(awaited.ok()) << awaited.status();
+  if (awaited.ok()) {
+    ABSL_DCHECK_EQ(*awaited, buffer);
+  }
+#endif
+  return device_buffer_list_->GetBufferReadyFuture(buffer);
+}
+
+xla::Future<void> DeviceBufferRef::GetReadyFuture() const {
+  return internal::ChainBufferReadyAfterMaterialization(
+      *this, [](xla::PjRtBuffer* const absl_nonnull buffer,
+                SharedDeviceBufferList device_buffer_list) {
+        const xla::Future<void> ready =
+            device_buffer_list->GetBufferReadyFuture(buffer);
+        return WrapXlaErrorFuture(ready, "buffer failed to execute",
+                                  std::move(device_buffer_list));
+      });
+}
+
+void DeviceBufferRef::RecordInPlaceWrite(xla::Future<void> ready_future,
+                                         const c10::StreamId stream_id) const {
+  device_buffer_list_->RecordInPlaceWrite(std::move(ready_future), stream_id);
 }
 
 absl::Status DeviceBufferRef::MarkDynamic(int64_t dimension,
