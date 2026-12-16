@@ -170,6 +170,7 @@ struct EndedCaptureSession {
 EndedCaptureSession EndCaptureSessionImpl(DeviceStreamId stream,
                                           uint64_t capture_id) {
   EndedCaptureSession ended;
+  DiscardActiveGraphCaptureGenerators(capture_id);
   ended.captured = EndGraphCaptureStorageTracking(capture_id);
   // Drop captured operations and clear active capture state only if this
   // session is still the active capture (e.g. not cleared by
@@ -714,6 +715,14 @@ void TpuGraphImpl::CaptureEndImpl() {
         TT_ERROR(error::kFailedPrecondition)
         << "graph capture failed because of an earlier error during capture: "
         << capture_error.message());
+  }
+
+  if (const absl::Status rng_status =
+          FinalizeActiveGraphCaptureGenerators(capture_->capture_id);
+      !rng_status.ok()) {
+    AbortGraphCapture(*capture_);
+    capture_.reset();
+    TT_THROW_IF_ERROR(rng_status);
   }
 
   FinishCaptureEndLocked();
