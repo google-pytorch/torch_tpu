@@ -5079,6 +5079,12 @@ class TestOps(op_testing.OpInfoTestBase):
     self.do_test_op("_chunk_cat")
 
   @category("foreach")
+  @op_testing.min_torch_version((2, 17), require_opinfo="_foreach_clamp")
+  @op_testing.unimplemented_on_tpu
+  def test_foreach_clamp(self):
+    self.do_test_op("_foreach_clamp")
+
+  @category("foreach")
   @op_testing.unimplemented_on_tpu
   def test_foreach_clone(self):
     self.do_test_op("_foreach_clone")
