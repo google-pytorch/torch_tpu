@@ -3212,6 +3212,744 @@ class WhileLoopTest(seed_test_utils.RepeatableTest):
     utils.assert_close(out_x.cpu(), torch.tensor([3.0, 4.0]))
     utils.assert_close(out_stack.cpu(), torch.tensor([[2.0, 3.0], [3.0, 4.0]]))
 
+  @parameterized.named_parameters(
+      dict(testcase_name="eager_strict", compiled=False),
+      dict(testcase_name="compiled", compiled=True),
+  )
+  def test_while_loop_autograd_linear_module(self, compiled: bool):
+    """Autograd with nn.Linear weights matches CPU in eager and compile."""
+    old_precision = torch.get_float32_matmul_precision()
+    self.addCleanup(torch.set_float32_matmul_precision, old_precision)
+    torch.set_float32_matmul_precision("highest")
+
+    class LoopLinear(torch.nn.Module):
+
+      def __init__(self):
+        super().__init__()
+        self.linear = torch.nn.Linear(3, 3)
+
+      def forward(self, x):
+        return while_loop(
+            lambda a: a.sum() < 2.0,
+            lambda a: (a * a + 1.0 + self.linear(a),),
+            (x,),
+        )[0]
+
+    mod_ref = LoopLinear()
+    mod_tpu = LoopLinear()
+    mod_tpu.load_state_dict(mod_ref.state_dict())
+    mod_tpu = mod_tpu.to(self.device)
+
+    x_ref = torch.full((3, 3), -0.5, dtype=torch.float32, requires_grad=True)
+    out_ref = mod_ref(x_ref)
+    out_ref.sum().backward()
+
+    x_tpu = x_ref.detach().clone().to(self.device).requires_grad_(True)
+    out_tpu = self._run(mod_tpu, x_tpu, compiled=compiled)
+    out_tpu.sum().backward()
+
+    utils.assert_close(out_tpu.detach().cpu(), out_ref.detach())
+    utils.assert_close(x_tpu.grad.cpu(), x_ref.grad)
+    for name, param_ref in mod_ref.named_parameters():
+      param_tpu = dict(mod_tpu.named_parameters())[name]
+      utils.assert_close(param_tpu.grad.cpu(), param_ref.grad)
+
+  @parameterized.named_parameters(
+      dict(testcase_name="eager_strict", compiled=False),
+      dict(testcase_name="compiled", compiled=True),
+  )
+  def test_while_loop_autograd_trip_counts_and_multichunk(self, compiled: bool):
+    """Autograd across 1, 5, 16, and 20 (multi-chunk) trips matches CPU."""
+
+    def fn(step0, x0, bias, limit):
+      return torch.ops.higher_order.while_loop(
+          lambda s, a, b, m: s < m,
+          lambda s, a, b, m: (
+              s + 1,
+              a * (0.9 + 0.01 * s.to(a.dtype)) + b,
+          ),
+          (step0, x0),
+          (bias, limit),
+      )
+
+    run_fn = (
+        torch.compile(fn, backend="tpu", fullgraph=True, dynamic=False)
+        if compiled
+        else fn
+    )
+
+    def check_trips(trips: int) -> None:
+      step_cpu = torch.tensor(0, dtype=torch.int32)
+      lim_cpu = torch.tensor(trips, dtype=torch.int32)
+      x_ref = torch.randn((2, 3), dtype=torch.float32, requires_grad=True)
+      b_ref = torch.randn((2, 3), dtype=torch.float32, requires_grad=True)
+      ref_s, ref_x = fn(step_cpu, x_ref, b_ref, lim_cpu)
+      ref_x.sum().backward()
+
+      step_tpu = step_cpu.to(self.device)
+      x_tpu = x_ref.detach().clone().to(self.device).requires_grad_(True)
+      b_tpu = b_ref.detach().clone().to(self.device).requires_grad_(True)
+      lim_tpu = lim_cpu.to(self.device)
+      out_s, out_x = run_fn(step_tpu, x_tpu, b_tpu, lim_tpu)
+      out_x.sum().backward()
+
+      utils.assert_close(out_s.cpu(), ref_s)
+      utils.assert_close(out_x.detach().cpu(), ref_x.detach())
+      utils.assert_close(x_tpu.grad.cpu(), x_ref.grad)
+      utils.assert_close(b_tpu.grad.cpu(), b_ref.grad)
+      self.assertIsNone(step_tpu.grad)
+
+    for trips in (1, 5, 16, 20):
+      with self.subTest(trips=trips):
+        check_trips(trips)
+
+    # TODO(b/597447470): Upstream PyTorch `WhileLoopAutogradOp` has a 0-trip
+    # single-iteration backward bug (`torch._check(loop_count >= 1)`). Keep
+    # 0-trip TPU-vs-CPU parity isolated until upstream fixes 0-trip backward.
+    with self.subTest(trips=0):
+      check_trips(0)
+
+  @parameterized.named_parameters(
+      dict(testcase_name="eager_strict", compiled=False),
+      dict(testcase_name="compiled", compiled=True),
+  )
+  def test_while_loop_autograd_cpu_scalar_carry(self, compiled: bool):
+    """Autograd with a 0D integer CPU carry next to a TPU carry matches CPU."""
+
+    def fn(step0, x0):
+      return torch.ops.higher_order.while_loop(
+          lambda s, a: s < 3,
+          lambda s, a: (s + 1, a * (1.0 + s.to(a.dtype))),
+          (step0, x0),
+          (),
+      )
+
+    x_ref = torch.tensor([0.5, -1.0], dtype=torch.float32, requires_grad=True)
+    ref_s, ref_x = fn(torch.tensor(0, dtype=torch.int64), x_ref)
+    ref_x.sum().backward()
+
+    # The backward loop receives the stacked CPU counter as an additional
+    # input and indexes it on TPU to replay each forward step.
+    x_tpu = x_ref.detach().clone().to(self.device).requires_grad_(True)
+    out_s, out_x = self._run(
+        fn, torch.tensor(0, dtype=torch.int64), x_tpu, compiled=compiled
+    )
+    out_x.sum().backward()
+
+    self.assertEqual(out_s.device.type, "cpu")
+    utils.assert_close(out_s, ref_s)
+    utils.assert_close(out_x.detach().cpu(), ref_x.detach())
+    utils.assert_close(x_tpu.grad.cpu(), x_ref.grad)
+
+  def test_while_loop_autograd_compiled_prefix_and_suffix(self):
+    """Compiled autograd compiles static prefix/suffix around eager loops."""
+
+    def fn(step0, x0, w0, b0, lim):
+      x_pre = x0 * w0 + b0
+      _, x_loop = torch.ops.higher_order.while_loop(
+          lambda s, a, w, m: s < m,
+          lambda s, a, w, m: (s + 1, a * 0.5 + w),
+          (step0, x_pre),
+          (w0, lim),
+      )
+      return (x_loop * x_loop + b0).sum()
+
+    step_cpu = torch.tensor(0, dtype=torch.int32)
+    lim_cpu = torch.tensor(4, dtype=torch.int32)
+    x_ref = torch.randn((3, 3), dtype=torch.float32, requires_grad=True)
+    w_ref = torch.randn((3, 3), dtype=torch.float32, requires_grad=True)
+    b_ref = torch.randn((3, 3), dtype=torch.float32, requires_grad=True)
+    loss_ref = fn(step_cpu, x_ref, w_ref, b_ref, lim_cpu)
+    loss_ref.backward()
+
+    debugs: list[tpu_debug.TpuCompileDebug] = []
+    compiled_fn = torch.compile(
+        fn,
+        backend="tpu",
+        fullgraph=True,
+        dynamic=False,
+        options={"serializable": False, "debug_callback": debugs.append},
+    )
+    x_tpu = x_ref.detach().clone().to(self.device).requires_grad_(True)
+    w_tpu = w_ref.detach().clone().to(self.device).requires_grad_(True)
+    b_tpu = b_ref.detach().clone().to(self.device).requires_grad_(True)
+    loss_tpu = compiled_fn(
+        step_cpu.to(self.device), x_tpu, w_tpu, b_tpu, lim_cpu.to(self.device)
+    )
+    loss_tpu.backward()
+
+    utils.assert_close(loss_tpu.detach().cpu(), loss_ref.detach())
+    utils.assert_close(x_tpu.grad.cpu(), x_ref.grad)
+    utils.assert_close(w_tpu.grad.cpu(), w_ref.grad)
+    utils.assert_close(b_tpu.grad.cpu(), b_ref.grad)
+    # Forward and backward each compile static TPU partitions around an eager
+    # TPU loop partition.
+    self.assertLen(debugs, 1)
+    self.assertGreaterEqual(len(debugs[0].compiled_executables), 2)
+    for exe in debugs[0].compiled_executables:
+      self.assertNotEmpty(exe.compiled_executables)
+      eager_submods = [
+          m
+          for m in exe._split_gm.children()  # pylint: disable=protected-access
+          if isinstance(m, torch.fx.GraphModule)
+      ]
+      self.assertNotEmpty(eager_submods)
+
+  @parameterized.named_parameters(
+      dict(testcase_name="eager_strict", compiled=False),
+      dict(testcase_name="compiled", compiled=True),
+  )
+  def test_while_loop_cpu_scalar_carry(self, compiled: bool):
+    """0D integer CPU carries promote to TPU and return on CPU."""
+
+    def fn(cpu_idx, x, table):
+      return torch.ops.higher_order.while_loop(
+          lambda i, a, t: i < 3,
+          lambda i, a, t: (i + 1, a + t.sum()),
+          (cpu_idx, x),
+          (table,),
+      )
+
+    idx_cpu = torch.zeros((), dtype=torch.int64)
+    x_tpu = torch.ones((2,), dtype=torch.float32, device=self.device)
+    table_tpu = torch.arange(6, dtype=torch.float32, device=self.device).view(
+        3, 2
+    )
+    out_idx, out_x = self._run(fn, idx_cpu, x_tpu, table_tpu, compiled=compiled)
+    self.assertEqual(out_idx.device.type, "cpu")
+    self.assertEqual(out_x.device.type, "tpu")
+    utils.assert_close(out_idx, torch.tensor(3, dtype=torch.int64))
+    utils.assert_close(out_x.cpu(), torch.full((2,), 1.0 + 3.0 * 15.0))
+
+  def test_while_loop_stack_output_cpu_carry_and_deferred_select(self):
+    """Eager stack output CPU carry and negative/int16 deferred select.int."""
+    idx_cpu = torch.zeros((), dtype=torch.int64)
+    x_tpu = torch.ones((2,), dtype=torch.float32, device=self.device)
+    stacked_idx, stacked_x = torch.ops.higher_order.while_loop_stack_output(
+        lambda i, a: i < 2,
+        lambda i, a: (i + 1, a + 1.0),
+        (idx_cpu, x_tpu),
+        (),
+    )
+    self.assertEqual(stacked_idx.device.type, "cpu")
+    self.assertEqual(stacked_x.device.type, "tpu")
+    utils.assert_close(stacked_idx, torch.tensor([1, 2], dtype=torch.int64))
+    utils.assert_close(stacked_x.cpu(), torch.tensor([[2.0, 2.0], [3.0, 3.0]]))
+
+    body_graph = torch.fx.Graph()
+    p_i = body_graph.placeholder("i")
+    p_acc = body_graph.placeholder("acc")
+    p_tbl = body_graph.placeholder("tbl")
+    neg_i = body_graph.call_function(
+        torch.ops.aten.sub.Tensor, (p_i, 3)
+    )  # negative index: -3, -2, -1
+    scalar = body_graph.call_function(
+        torch.ops.aten._local_scalar_dense.default, (neg_i,)
+    )
+    row = body_graph.call_function(
+        torch.ops.aten.select.int, (p_tbl, 0, scalar)
+    )
+    next_i = body_graph.call_function(torch.ops.aten.add.Tensor, (p_i, 1))
+    next_acc = body_graph.call_function(torch.ops.aten.add.Tensor, (p_acc, row))
+    body_graph.output((next_i, next_acc))
+    body_gm = torch.fx.GraphModule(torch.nn.Module(), body_graph)
+
+    table_tpu = torch.arange(6, dtype=torch.float32, device=self.device).view(
+        3, 2
+    )
+    i16_cpu = torch.zeros((), dtype=torch.int16)
+    out_i16, out_acc = torch.ops.higher_order.while_loop(
+        lambda i, a, t: i < 3,
+        body_gm,
+        (i16_cpu, torch.zeros((2,), dtype=torch.float32, device=self.device)),
+        (table_tpu,),
+    )
+    self.assertEqual(out_i16.device.type, "cpu")
+    utils.assert_close(out_i16, torch.tensor(3, dtype=torch.int16))
+    utils.assert_close(out_acc.cpu(), table_tpu.cpu().sum(dim=0))
+
+  def test_while_loop_compiled_cpu_carry_and_inline_tpu_constants_backward(
+      self,
+  ):
+    """Compiled autograd handles CPU int64 carry and inline TPU constants."""
+
+    def fn(x0):
+      step0 = torch.tensor(0, dtype=torch.int64)
+
+      def cond_fn(s, a):
+        threshold = torch.tensor(0.0, dtype=a.dtype, device=a.device)
+        return (s < 3) & ((a.sum() + threshold) > -1000.0)
+
+      def body_fn(s, a):
+        delta = torch.tensor([1.0, 2.0], dtype=a.dtype, device=a.device)
+        return s + 1, a * 1.5 + delta
+
+      return torch.ops.higher_order.while_loop(
+          cond_fn, body_fn, (step0, x0), ()
+      )
+
+    x_ref = torch.tensor([0.5, -1.5], dtype=torch.float32, requires_grad=True)
+    _, ref_out = fn(x_ref)
+    ref_out.sum().backward()
+
+    compiled_fn = torch.compile(
+        fn, backend="tpu", fullgraph=True, dynamic=False
+    )
+    x_tpu = x_ref.detach().clone().to(self.device).requires_grad_(True)
+    out_step, out_tpu = compiled_fn(x_tpu)
+    out_tpu.sum().backward()
+
+    self.assertEqual(out_step.device.type, "cpu")
+    utils.assert_close(out_step, torch.tensor(3, dtype=torch.int64))
+    utils.assert_close(out_tpu.detach().cpu(), ref_out.detach())
+    utils.assert_close(x_tpu.grad.cpu(), x_ref.grad)
+
+  def test_while_loop_select_int_unsigned_indices(self):
+    """Deferred aten.select.int lowers to stablehlo.dynamic_slice with unsigned and signed indices."""
+    table_tpu = torch.arange(6, dtype=torch.float32, device=self.device).view(
+        3, 2
+    )
+    body_graph = torch.fx.Graph()
+    p_s = body_graph.placeholder("s")
+    p_acc = body_graph.placeholder("acc")
+    p_tbl = body_graph.placeholder("tbl")
+    p_idx = body_graph.placeholder("idx")
+    row = body_graph.call_function(torch.ops.aten.select.int, (p_tbl, 0, p_idx))
+    next_s = body_graph.call_function(torch.ops.aten.add.Scalar, (p_s, 1))
+    next_acc = body_graph.call_function(torch.ops.aten.add.Tensor, (p_acc, row))
+    body_graph.output((next_s, next_acc))
+    body_gm = torch.fx.GraphModule(torch.nn.Module(), body_graph)
+
+    orig_create = tpu_torch_compile.create_while_loop_op
+    body_mlirs: list[str] = []
+
+    def capture_mlir(carries, additional, cond_mod, body_mod):
+      body_mlirs.append(tpu_torch_compile.serialize_mlir_text(body_mod))
+      return orig_create(carries, additional, cond_mod, body_mod)
+
+    def run_select(idx_tpu):
+      _, acc = torch.ops.higher_order.while_loop(
+          lambda s, a, t, i: s < 1,
+          body_gm,
+          (
+              torch.tensor(0, dtype=torch.int32),
+              torch.zeros((2,), dtype=torch.float32, device=self.device),
+          ),
+          (table_tpu, idx_tpu),
+      )
+      return acc
+
+    # `stablehlo.dynamic_slice` clamps out-of-bounds indices uniformly to
+    # `[0, dim_size - 1]` across TPU hardware revisions; test valid unsigned and
+    # signed indices E2E plus the lowered MLIR `dynamic_slice` start-index types.
+    with mock.patch.object(
+        tpu_torch_compile,
+        "create_while_loop_op",
+        autospec=True,
+        side_effect=capture_mlir,
+    ):
+      for idx_val, dtype, expected_mlir_idx in (
+          (0, torch.uint32, "tensor<i64>"),
+          (1, torch.uint32, "tensor<i64>"),
+          (2, torch.uint64, "tensor<i64>"),
+          (-1, torch.int32, "tensor<i32>"),
+      ):
+        with self.subTest(idx_val=idx_val, dtype=dtype):
+          body_mlirs.clear()
+          idx_tpu = torch.tensor(idx_val, dtype=dtype, device=self.device)
+          utils.assert_close(
+              run_select(idx_tpu).cpu(), table_tpu[idx_val].cpu()
+          )
+          self.assertLen(body_mlirs, 1)
+          self.assertRegex(
+              body_mlirs[0],
+              rf"stablehlo\.dynamic_slice\b.*: \(tensor<3x2xf32>,"
+              rf" {re.escape(expected_mlir_idx)},"
+              rf" {re.escape(expected_mlir_idx)}\)",
+          )
+
+    # Verify negative `dim` selects along columns as well.
+    col_graph = torch.fx.Graph()
+    cp_s = col_graph.placeholder("s")
+    cp_acc = col_graph.placeholder("acc")
+    cp_tbl = col_graph.placeholder("tbl")
+    cp_idx = col_graph.placeholder("idx")
+    col = col_graph.call_function(
+        torch.ops.aten.select.int, (cp_tbl, -1, cp_idx)
+    )
+    col_graph.output((
+        col_graph.call_function(torch.ops.aten.add.Scalar, (cp_s, 1)),
+        col_graph.call_function(torch.ops.aten.add.Tensor, (cp_acc, col)),
+    ))
+    col_gm = torch.fx.GraphModule(torch.nn.Module(), col_graph)
+    col_idx = torch.tensor(-1, dtype=torch.int32, device=self.device)
+    _, col_acc = torch.ops.higher_order.while_loop(
+        lambda s, a, t, i: s < 1,
+        col_gm,
+        (
+            torch.tensor(0, dtype=torch.int32),
+            torch.zeros((3,), dtype=torch.float32, device=self.device),
+        ),
+        (table_tpu, col_idx),
+    )
+    utils.assert_close(col_acc.cpu(), table_tpu[:, -1].cpu())
+
+  def test_while_loop_compiled_with_cpu_float_closure_constant(self):
+    """Compiled while_loop with TPU carries and CPU float constant stays on TPU."""
+    cpu_scale = torch.tensor(0.5, dtype=torch.float32)
+
+    def fn(step0, x0, lim):
+      def cond_fn(s, a, limit):
+        del a
+        return s < limit
+
+      def body_fn(s, a, limit):
+        del limit
+        return s + 1, a * cpu_scale + 1.0
+
+      return torch.ops.higher_order.while_loop(
+          cond_fn, body_fn, (step0, x0), (lim,)
+      )
+
+    step_cpu = torch.tensor(0, dtype=torch.int32)
+    x_cpu = torch.tensor([2.0, -4.0], dtype=torch.float32)
+    lim_cpu = torch.tensor(3, dtype=torch.int32)
+    exp_s, exp_x = fn(step_cpu, x_cpu, lim_cpu)
+
+    debugs: list[tpu_debug.TpuCompileDebug] = []
+    compiled_fn = torch.compile(
+        fn,
+        backend="tpu",
+        fullgraph=True,
+        dynamic=False,
+        options={"serializable": False, "debug_callback": debugs.append},
+    )
+    out_s, out_x = compiled_fn(
+        step_cpu.to(self.device), x_cpu.to(self.device), lim_cpu.to(self.device)
+    )
+    utils.assert_close(out_s.cpu(), exp_s)
+    utils.assert_close(out_x.cpu(), exp_x)
+    self.assertLen(debugs, 1)
+    (split_exe,) = debugs[0].compiled_executables
+    self.assertNotEmpty(split_exe.compiled_executables)
+    self.assertNotIn("eager_tpu:", split_exe.executable_unique_identifier())
+
+    # When routed to EAGER_TPU (autograd `while_loop` with backward +
+    # `while_loop_stack_output`), CPU float closure constants (both unshared
+    # and shared with a CPU output) must also stay on TPU.
+    def autograd_fn(step0, x0, lim):
+      def cond_fn(s, a):
+        del a
+        return s < lim
+
+      def body_fn(s, a):
+        return s + 1, a * cpu_scale + 1.0
+
+      return torch.while_loop(cond_fn, body_fn, (step0, x0))
+
+    x_ref = x_cpu.detach().clone().requires_grad_(True)
+    _, exp_grad_x = autograd_fn(step_cpu, x_ref, lim_cpu)
+    exp_grad_x.sum().backward()
+
+    compiled_autograd = torch.compile(
+        autograd_fn, backend="tpu", fullgraph=True, dynamic=False
+    )
+    x_tpu = x_cpu.to(self.device).detach().requires_grad_(True)
+    _, out_grad_x = compiled_autograd(
+        step_cpu.to(self.device), x_tpu, lim_cpu.to(self.device)
+    )
+    out_grad_x.sum().backward()
+    utils.assert_close(out_grad_x.detach().cpu(), exp_grad_x.detach())
+    utils.assert_close(x_tpu.grad.cpu(), x_ref.grad)
+
+    def shared_stack_fn(step0, x0, lim):
+      def cond_fn(s, a, limit, scale):
+        del a, scale
+        return s < limit
+
+      def body_fn(s, a, limit, scale):
+        del limit
+        return s + 1, a * scale + 1.0
+
+      stacked_s, stacked_a = torch.ops.higher_order.while_loop_stack_output(
+          cond_fn, body_fn, (step0, x0), (lim, cpu_scale)
+      )
+      return cpu_scale + 1.0, stacked_s, stacked_a
+
+    exp_shared_cpu, exp_stacked_s, exp_stacked_a = shared_stack_fn(
+        step_cpu, x_cpu, lim_cpu
+    )
+    compiled_shared = torch.compile(
+        shared_stack_fn, backend="tpu", fullgraph=True, dynamic=False
+    )
+    got_shared_cpu, got_stacked_s, got_stacked_a = compiled_shared(
+        step_cpu.to(self.device), x_cpu.to(self.device), lim_cpu.to(self.device)
+    )
+    self.assertEqual(got_shared_cpu.device.type, "cpu")
+    utils.assert_close(got_shared_cpu, exp_shared_cpu)
+    utils.assert_close(got_stacked_s.cpu(), exp_stacked_s)
+    utils.assert_close(got_stacked_a.cpu(), exp_stacked_a)
+
+    # Also verify autograd `torch.while_loop` when a CPU float closure constant
+    # is shared with a CPU output and passed before TPU inputs.
+    def shared_autograd_fn(scale_const, step0, x0, lim):
+      def cond_fn(s, a):
+        del a
+        return s < lim
+
+      def body_fn(s, a):
+        return s + 1, a * scale_const + 1.0
+
+      _, out_a = torch.while_loop(cond_fn, body_fn, (step0, x0))
+      return scale_const + 1.0, out_a
+
+    x_shared_ref = x_cpu.detach().clone().requires_grad_(True)
+    exp_sa_cpu, exp_sa_out = shared_autograd_fn(
+        cpu_scale, step_cpu, x_shared_ref, lim_cpu
+    )
+    exp_sa_out.sum().backward()
+
+    compiled_shared_autograd = torch.compile(
+        shared_autograd_fn, backend="tpu", fullgraph=True, dynamic=False
+    )
+    x_shared_tpu = x_cpu.to(self.device).detach().requires_grad_(True)
+    got_sa_cpu, got_sa_out = compiled_shared_autograd(
+        cpu_scale,
+        step_cpu.to(self.device),
+        x_shared_tpu,
+        lim_cpu.to(self.device),
+    )
+    got_sa_out.sum().backward()
+    self.assertEqual(got_sa_cpu.device.type, "cpu")
+    utils.assert_close(got_sa_cpu, exp_sa_cpu)
+    utils.assert_close(got_sa_out.detach().cpu(), exp_sa_out.detach())
+    utils.assert_close(x_shared_tpu.grad.cpu(), x_shared_ref.grad)
+
+  @parameterized.named_parameters(
+      dict(testcase_name="eager_strict", compiled=False),
+      dict(testcase_name="compiled", compiled=True),
+  )
+  def test_while_loop_autograd_body_rng(self, compiled: bool):
+    """Autograd while_loop with body RNG runs deterministically in eager & compile."""
+
+    def fn(step0, x0, lim):
+      def cond_fn(s, a, m):
+        del a
+        return s < m
+
+      def body_fn(s, a, m):
+        del m
+        return s + 1, a * (1.0 + torch.rand_like(a))
+
+      return torch.ops.higher_order.while_loop(
+          cond_fn, body_fn, (step0, x0), (lim,)
+      )
+
+    step_tpu = torch.tensor(0, dtype=torch.int32, device=self.device)
+    lim_tpu = torch.tensor(3, dtype=torch.int32, device=self.device)
+    x_init = torch.tensor([1.0, -2.0], dtype=torch.float32)
+
+    def run_once():
+      x = x_init.detach().clone().to(self.device).requires_grad_(True)
+      _, out_x = self._run(fn, step_tpu, x, lim_tpu, compiled=compiled)
+      out_x.sum().backward()
+      post_rand = torch.rand((2,), dtype=torch.float32, device=self.device)
+      return out_x.detach().cpu(), x.grad.cpu(), post_rand.cpu()
+
+    # Upstream `WhileLoopAutogradOp` backward re-traces `body_fn` inside the
+    # backward loop, drawing TPU RNG once per forward step and re-drawing per
+    # backward step; verify repeatability and post-backward generator advance.
+    torch.tpu.manual_seed(123)
+    out1, grad1, post1 = run_once()
+    torch.tpu.manual_seed(123)
+    out2, grad2, post2 = run_once()
+    utils.assert_close(out1, out2)
+    utils.assert_close(grad1, grad2)
+    utils.assert_close(post1, post2)
+
+    # Also match forward outputs and post-forward RNG against unrolled TPU draws.
+    torch.tpu.manual_seed(123)
+    expected_fwd = x_init.to(self.device)
+    for _ in range(3):
+      expected_fwd = expected_fwd * (1.0 + torch.rand_like(expected_fwd))
+    expected_post_fwd = torch.rand(
+        (2,), dtype=torch.float32, device=self.device
+    )
+    utils.assert_close(out1, expected_fwd.cpu())
+
+    torch.tpu.manual_seed(123)
+    x_no_bwd = x_init.detach().clone().to(self.device).requires_grad_(True)
+    _, out_fwd_only = self._run(
+        fn, step_tpu, x_no_bwd, lim_tpu, compiled=compiled
+    )
+    post_fwd_only = torch.rand((2,), dtype=torch.float32, device=self.device)
+    utils.assert_close(out_fwd_only.detach().cpu(), expected_fwd.cpu())
+    utils.assert_close(post_fwd_only.cpu(), expected_post_fwd.cpu())
+
+  def test_while_loop_autograd_aliased_carries(self):
+    """Eager WhileLoopAutogradOp handles aliased carry tensors with CPU parity."""
+
+    def cond_fn(s, a, b, m):
+      del a, b
+      return s < m
+
+    def body_fn(s, a, b, m):
+      del m
+      return s + 1, a * 2.0 + 1.0, b + a * 0.5
+
+    step_cpu = torch.tensor(0, dtype=torch.int32)
+    lim_cpu = torch.tensor(3, dtype=torch.int32)
+    x_ref = torch.tensor([1.0, -2.0], dtype=torch.float32, requires_grad=True)
+    _, ref_a, ref_b = torch.ops.higher_order.while_loop(
+        cond_fn, body_fn, (step_cpu, x_ref, x_ref), (lim_cpu,)
+    )
+    (ref_a * 2.0 + ref_b).sum().backward()
+
+    x_tpu = x_ref.detach().clone().to(self.device).requires_grad_(True)
+    _, out_a, out_b = torch.ops.higher_order.while_loop(
+        cond_fn,
+        body_fn,
+        (step_cpu.to(self.device), x_tpu, x_tpu),
+        (lim_cpu.to(self.device),),
+    )
+    (out_a * 2.0 + out_b).sum().backward()
+    utils.assert_close(out_a.detach().cpu(), ref_a.detach())
+    utils.assert_close(out_b.detach().cpu(), ref_b.detach())
+    utils.assert_close(x_tpu.grad.cpu(), x_ref.grad)
+
+  def test_while_loop_compiled_autograd_mutated_cpu_additional_input(self):
+    """Compiled autograd while_loop observes intervening CPU float mutation."""
+
+    def make_fn(mutate: bool):
+      def fn(step0, x0, scale_init, lim):
+        scale = scale_init.clone()
+
+        def cond_fn(s, a, m, sc):
+          del a, sc
+          return s < m
+
+        def body_fn(s, a, m, sc):
+          del m
+          return s + 1, a * sc
+
+        _, a1 = torch.ops.higher_order.while_loop(
+            cond_fn, body_fn, (step0, x0), (lim, scale)
+        )
+        # Upstream eager WhileLoopAutogradOp aliases ctx.additional_inputs
+        # without snapshotting; use non-mutating addition for the eager CPU
+        # reference so backward reflects pre-mutation loop-1 semantics.
+        if mutate:
+          scale.add_(2.0)
+          next_scale = scale
+        else:
+          next_scale = scale + 2.0
+        _, a2 = torch.ops.higher_order.while_loop(
+            cond_fn, body_fn, (step0, x0 + 1.0), (lim, next_scale)
+        )
+        return a1 + a2
+
+      return fn
+
+    step_cpu = torch.tensor(0, dtype=torch.int32)
+    lim_cpu = torch.tensor(2, dtype=torch.int32)
+    scale_cpu = torch.tensor(1.5, dtype=torch.float32)
+    x_ref = torch.tensor([1.0, -2.0], dtype=torch.float32, requires_grad=True)
+    ref_out = make_fn(mutate=False)(step_cpu, x_ref, scale_cpu, lim_cpu)
+    ref_out.sum().backward()
+
+    x_tpu = x_ref.detach().clone().to(self.device).requires_grad_(True)
+    compiled_fn = torch.compile(
+        make_fn(mutate=True), backend="tpu", fullgraph=True, dynamic=False
+    )
+    got_out = compiled_fn(
+        step_cpu.to(self.device),
+        x_tpu,
+        scale_cpu,
+        lim_cpu.to(self.device),
+    )
+    got_out.sum().backward()
+    utils.assert_close(got_out.detach().cpu(), ref_out.detach())
+    utils.assert_close(x_tpu.grad.cpu(), x_ref.grad)
+
+  def test_while_loop_compiled_autograd_in_graph_grad_mode_transitions(self):
+    """Compiled loops respect in-graph enable_grad/no_grad transitions."""
+
+    def enable_grad_fn(step0, x0, scale, lim):
+      with torch.enable_grad():
+        _, a_out = torch.ops.higher_order.while_loop(
+            lambda s, a, m, sc: s < m,
+            lambda s, a, m, sc: (s + 1, a * sc + 1.0),
+            (step0, x0),
+            (lim, scale),
+        )
+        return a_out
+
+    def no_grad_fn(step0, x0, scale, lim):
+      with torch.no_grad():
+        _, a_out = torch.ops.higher_order.while_loop(
+            lambda s, a, m, sc: s < m,
+            lambda s, a, m, sc: (s + 1, a * sc + 1.0),
+            (step0, x0),
+            (lim, scale),
+        )
+        return a_out
+
+    step_cpu = torch.tensor(0, dtype=torch.int32)
+    lim_cpu = torch.tensor(3, dtype=torch.int32)
+    scale_cpu = torch.tensor(1.5, dtype=torch.float32)
+
+    x_ref = torch.tensor([1.0, -2.0], dtype=torch.float32, requires_grad=True)
+    with torch.no_grad():
+      ref_enabled = enable_grad_fn(step_cpu, x_ref, scale_cpu, lim_cpu)
+    ref_enabled.sum().backward()
+
+    x_tpu = x_ref.detach().clone().to(self.device).requires_grad_(True)
+    compiled_enable = torch.compile(
+        enable_grad_fn, backend="tpu", fullgraph=True, dynamic=False
+    )
+    with torch.no_grad():
+      got_enabled = compiled_enable(
+          step_cpu.to(self.device), x_tpu, scale_cpu, lim_cpu.to(self.device)
+      )
+    got_enabled.sum().backward()
+    utils.assert_close(got_enabled.detach().cpu(), ref_enabled.detach())
+    utils.assert_close(x_tpu.grad.cpu(), x_ref.grad)
+
+    with torch.enable_grad():
+      ref_disabled = no_grad_fn(step_cpu, x_ref, scale_cpu, lim_cpu)
+    compiled_no_grad = torch.compile(
+        no_grad_fn, backend="tpu", fullgraph=True, dynamic=False
+    )
+    x_tpu2 = x_ref.detach().clone().to(self.device).requires_grad_(True)
+    with torch.enable_grad():
+      got_disabled = compiled_no_grad(
+          step_cpu.to(self.device), x_tpu2, scale_cpu, lim_cpu.to(self.device)
+      )
+    self.assertFalse(got_disabled.requires_grad)
+    utils.assert_close(got_disabled.cpu(), ref_disabled)
+
+  def test_validate_inputs_rejects_symint_cpu_additional_input(self):
+    """CPU integer additional_inputs with SymInt dims fail before promotion."""
+    step = torch.tensor(0, dtype=torch.int32, device=self.device)
+    x = torch.ones((4,), dtype=torch.float32, device=self.device)
+    with fake_tensor.FakeTensorMode(
+        shape_env=symbolic_shapes.ShapeEnv()
+    ) as fake_mode:
+      sym_dim = fake_mode.shape_env.create_unbacked_symint()
+      fake_cpu_dyn_int = torch.empty(
+          (sym_dim,), dtype=torch.int32, device="cpu"
+      )
+    with self.assertRaisesRegex(  # ASSERT_RAISES_OK=validates SymInt rejection before CPU promotion
+        NotImplementedError,
+        re.escape(
+            "torch.while_loop(): dynamic shapes are not supported for"
+            " additional_inputs leaf 0"
+        ),
+    ):
+      tpu_while_loop._validate_inputs(  # pylint: disable=protected-access
+          (step, x), (fake_cpu_dyn_int,), mutated_arg_indices=""
+      )
+
 
 if __name__ == "__main__":
   absltest.main()

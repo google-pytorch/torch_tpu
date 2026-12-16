@@ -308,6 +308,23 @@ class FxUtilsTest(seed_test_utils.RepeatableTest):
     self.assertIs(kept[0][2], parent_tensor)
     self.assertIs(kept[1][2], sibling_tensor)
 
+  def test_is_integer_dtype(self):
+    for dtype in (
+        torch.uint8,
+        torch.uint16,
+        torch.uint32,
+        torch.uint64,
+        torch.int8,
+        torch.int16,
+        torch.int32,
+        torch.int64,
+    ):
+      with self.subTest(dtype=dtype):
+        self.assertTrue(fx_utils.is_integer_dtype(dtype))
+    for dtype in (torch.bool, torch.float32, torch.bfloat16, torch.complex64):
+      with self.subTest(dtype=dtype):
+        self.assertFalse(fx_utils.is_integer_dtype(dtype))
+
 
 if __name__ == "__main__":
   absltest.main()

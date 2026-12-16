@@ -35,6 +35,7 @@ import torch
 from torch._dynamo.utils import detect_fake_mode
 from torch._inductor.utils import InputType
 from torch._logging import LazyString
+from torch._subclasses.fake_tensor import FakeTensor
 from torch._subclasses.fake_tensor import FakeTensorMode
 from torch._subclasses.fake_tensor import unset_fake_temporarily
 import torch.distributed as dist
@@ -78,6 +79,10 @@ Handshake = handshake.Handshake
 # determine if a handshake is needed and to submit the handshake message.
 _RANK_COLLECTIVE_COUNTS: RankCollectiveCounts = RankCollectiveCounts()
 _RANK_COLLECTIVE_COUNTS_LOCK = threading.Lock()
+_WHILE_LOOP_TARGETS = (
+    torch.ops.higher_order.while_loop,
+    torch.ops.higher_order.while_loop_stack_output,
+)
 
 
 def _submit_handshake(
@@ -617,16 +622,22 @@ def _is_eager_tpu_node(
 ) -> bool:
   """Returns whether `node` must run eagerly on TPU outside compiled regions.
 
-  Routing invariant: `while_loop_stack_output` on TPU, its tuple unpacks,
-  non-CPU nodes consuming TPU-originated unbacked symbols or eager-TPU
-  pinned-host buffers, and untyped nodes consuming eager-TPU outputs run in
-  `_Device.EAGER_TPU` so static-shape compiled TPU partitions never see
-  unbacked dynamism or host-driven chunk loops, while pure CPU nodes
-  (`outputs == {_Device.CPU}`) stay on CPU.
+  Routing invariant: `while_loop_stack_output` on TPU, mixed CPU/TPU-output
+  `while_loop` ops, their tuple unpacks, non-CPU nodes consuming TPU-originated
+  unbacked symbols or eager-TPU pinned-host buffers, and untyped nodes consuming
+  eager-TPU outputs run in `_Device.EAGER_TPU` so static-shape compiled TPU
+  partitions never see unbacked dynamism, host-driven chunk loops, or CPU
+  counter carries, while pure CPU nodes (`outputs == {_Device.CPU}` without
+  mixed TPU `while_loop` outputs) stay on CPU.
   """
   is_tpu_stack = (
       node.target is torch.ops.higher_order.while_loop_stack_output
       and (_Device.TPU in (outputs | inputs) or "val" not in node.meta)
+  )
+  is_mixed_cpu_tpu_while_loop = (
+      node.target is torch.ops.higher_order.while_loop
+      and _Device.CPU in outputs
+      and _Device.TPU in (outputs | inputs)
   )
   is_eager_tpu_unpack = (
       node.target is operator.getitem
@@ -643,9 +654,11 @@ def _is_eager_tpu_node(
   )
   return (
       is_eager_tpu_unpack
+      or is_tpu_stack
+      or is_mixed_cpu_tpu_while_loop
       or (
           outputs != {_Device.CPU}
-          and (is_tpu_stack or uses_tpu_unbacked or uses_eager_tpu_pinned_host)
+          and (uses_tpu_unbacked or uses_eager_tpu_pinned_host)
       )
       or consumes_eager_tpu_without_val
   )
@@ -783,11 +796,52 @@ def _assign_devices(
   for node in reversed(devices):
     if devices[node] is None and any(
         devices.get(user) == _Device.CPU
+        or (
+            devices.get(user) == _Device.EAGER_TPU
+            and _has_cpu_tensor(node)
+            and _feeds_while_loop_carry_or_cpu_output(node)
+        )
         or (user.op == "output" and _Device.CPU in _tensor_device_types(node))
         for user in node.users
     ):
       devices[node] = _Device.CPU
   return devices
+
+
+def _has_cpu_tensor(node: torch.fx.Node) -> bool:
+  """Returns whether `node` has a CPU tensor in its metadata value."""
+  return any(
+      isinstance(leaf, torch.Tensor) and leaf.device.type == _Device.CPU
+      for leaf in pytree.tree_leaves(node.meta.get("val"))
+  )
+
+
+def _feeds_while_loop_carry_or_cpu_output(start_node: torch.fx.Node) -> bool:
+  """Returns whether `start_node` reaches a while_loop carry or CPU output."""
+  worklist = [start_node]
+  visited = {start_node}
+  while worklist:
+    curr = worklist.pop()
+    for user in curr.users:
+      if user.op == "output":
+        if _has_cpu_tensor(curr):
+          return True
+        continue
+      if user.op == "call_function" and user.target in _WHILE_LOOP_TARGETS:
+        carried_inputs = (
+            user.args[2]
+            if len(user.args) > 2
+            else user.kwargs.get("carried_inputs", ())
+        )
+        if any(leaf is curr for leaf in pytree.tree_leaves(carried_inputs)):
+          return True
+        continue
+      if ("val" not in user.meta or _has_cpu_tensor(user)) and (
+          user not in visited
+      ):
+        visited.add(user)
+        worklist.append(user)
+  return False
 
 
 def _call_partitions_in_order(split_gm: torch.fx.GraphModule) -> None:
@@ -1011,17 +1065,50 @@ def _move_constants_to_cpu(
       _assign_transferred_tensor_attr(gm, attr_target, target, "cpu")
 
 
-def _restore_eager_tpu_constants(submod: torch.fx.GraphModule) -> None:
-  """Restores CPU-moved TPU-typed `get_attr` attributes on an eager submod."""
+def _infer_tpu_device(
+    submod: torch.fx.GraphModule, extra_values: Sequence[Any] = ()
+) -> torch.device | None:
+  """Infers the target TPU device for `submod`, if any."""
+  for val in extra_values:
+    for leaf in pytree.tree_leaves(val):
+      if isinstance(leaf, torch.Tensor) and leaf.device.type == _Device.TPU:
+        return leaf.device
+  for node in submod.graph.nodes:
+    for leaf in pytree.tree_leaves(node.meta.get("val")):
+      if isinstance(leaf, torch.Tensor) and leaf.device.type == _Device.TPU:
+        return leaf.device
+  if torch.accelerator.is_available():
+    return torch.accelerator.current_accelerator()
+  return None
+
+
+def _restore_eager_tpu_constants(
+    submod: torch.fx.GraphModule, extra_values: Sequence[Any] = ()
+) -> None:
+  """Restores CPU-moved TPU and read-only CPU `get_attr`s."""
   with unset_fake_temporarily():
+    fallback_tpu_device = _infer_tpu_device(submod, extra_values)
     for mod in submod.modules():
       if not isinstance(mod, torch.fx.GraphModule):
         continue
       tpu_attr_devices: dict[str, torch.device] = {}
+      blocked_cpu_attr_targets: set[str] = set()
+      cpu_attr_targets: dict[str, torch.device] = {}
       for node in mod.graph.find_nodes(op="get_attr"):
         val = node.meta.get("val")
-        if isinstance(val, torch.Tensor) and val.device.type == _Device.TPU:
-          tpu_attr_devices.setdefault(str(node.target), val.device)
+        if not isinstance(val, torch.Tensor):
+          continue
+        attr_target = str(node.target)
+        if val.device.type == _Device.TPU:
+          tpu_attr_devices.setdefault(attr_target, val.device)
+        elif val.device.type == _Device.CPU and fallback_tpu_device is not None:
+          if _feeds_while_loop_carry_or_cpu_output(node):
+            blocked_cpu_attr_targets.add(attr_target)
+          else:
+            cpu_attr_targets.setdefault(attr_target, fallback_tpu_device)
+      for attr_target, tpu_device in cpu_attr_targets.items():
+        if attr_target not in blocked_cpu_attr_targets:
+          tpu_attr_devices.setdefault(attr_target, tpu_device)
       for attr_target, tpu_device in tpu_attr_devices.items():
         # pylint: disable-next=protected-access
         target = torch.fx.graph_module._get_attr(mod, attr_target)
@@ -1035,10 +1122,7 @@ def _restore_eager_tpu_constants(submod: torch.fx.GraphModule) -> None:
 def _matches_fake_mode(val: Any, fake_mode: FakeTensorMode) -> bool:
   """Returns whether `val` belongs to `fake_mode` or needs no fake mode."""
   if isinstance(val, torch.Tensor):
-    return (
-        isinstance(val, torch._subclasses.FakeTensor)  # pylint: disable=protected-access
-        and val.fake_mode is fake_mode
-    )
+    return isinstance(val, FakeTensor) and val.fake_mode is fake_mode
   if isinstance(val, (torch.SymInt, torch.SymFloat, torch.SymBool)):
     return (
         val.node.shape_env is None or val.node.shape_env is fake_mode.shape_env
@@ -1189,9 +1273,7 @@ class _SubmodCompiler(torch.fx.interpreter.Interpreter):
 
     # Use FakeTensors for tracing.
     for arg in args:
-      if isinstance(arg, torch.Tensor) and not isinstance(
-          arg, torch._subclasses.FakeTensor  # pylint: disable=protected-access
-      ):
+      if isinstance(arg, torch.Tensor) and not isinstance(arg, FakeTensor):
         new_args.append(self._convert_to_fake_tensor(arg))
       else:
         new_args.append(arg)
@@ -1203,19 +1285,33 @@ class _SubmodCompiler(torch.fx.interpreter.Interpreter):
       eager_arg_tpu_devices: dict[int, torch.device] = {}
       if n.target in self.eager_tpu_submods:
         self.eager_tpu_nodes.add(n)
-        _restore_eager_tpu_constants(submod)
+        _restore_eager_tpu_constants(submod, extra_values=new_args)
+        reload_phs = _pinned_host_reload_placeholders(submod.graph)
+        fallback_tpu_device = _infer_tpu_device(submod, new_args)
         placeholders = [
             node for node in submod.graph.nodes if node.op == "placeholder"
         ]
         for i, (ph, arg) in enumerate(zip(placeholders, new_args)):
-          ph_val = ph.meta.get("val")
-          if (
+          if not (
               isinstance(arg, torch.Tensor)
               and arg.device.type == _Device.CPU
-              and isinstance(ph_val, torch.Tensor)
+              and ph not in reload_phs
+              and not compiler.has_is_pinned_host_attr(arg)
+          ):
+            continue
+          ph_val = ph.meta.get("val")
+          if (
+              isinstance(ph_val, torch.Tensor)
               and ph_val.device.type == _Device.TPU
           ):
             eager_arg_tpu_devices[i] = ph_val.device
+          elif (
+              isinstance(ph_val, torch.Tensor)
+              and ph_val.device.type == _Device.CPU
+              and fallback_tpu_device is not None
+              and not _feeds_while_loop_carry_or_cpu_output(ph)
+          ):
+            eager_arg_tpu_devices[i] = fallback_tpu_device
         if eager_arg_tpu_devices:
           tt_errors.internal_check(
               not kwargs,
@@ -1758,6 +1854,182 @@ class _RecompileFn:
     return _RecompileFn, (self._split_compiler, payload)
 
 
+def _node_meta_value(node: torch.fx.Node) -> Any:
+  """Returns the traced example or fake value recorded on `node`."""
+  val = node.meta.get("example_value")
+  return node.meta.get("val") if val is None else val
+
+
+def _copy_cpu_float_to_tpu(
+    graph: torch.fx.Graph,
+    item: Any,
+    tpu_device: torch.device,
+    insert_point: torch.fx.Node,
+    transferred: MutableMapping[
+        tuple[torch.fx.Node, torch.device], torch.fx.Node
+    ],
+) -> Any:
+  """Copies a non-differentiable CPU float FX node to `tpu_device`."""
+  if not isinstance(item, torch.fx.Node):
+    return item
+  val = _node_meta_value(item)
+  if not (
+      isinstance(val, torch.Tensor)
+      and val.device.type == _Device.CPU
+      and val.dtype.is_floating_point
+      and not val.requires_grad
+  ):
+    return item
+  cache_key = (item, tpu_device)
+  if cache_key in transferred:
+    return transferred[cache_key]
+  with graph.inserting_before(insert_point):
+    tpu_node = graph.call_function(
+        torch.ops.aten._to_copy.default,  # pylint: disable=protected-access
+        (item,),
+        {"device": tpu_device},
+    )
+  if isinstance(val, FakeTensor):
+    with val.fake_mode:
+      moved_val = torch.ops.aten._to_copy.default(val, device=tpu_device)  # pylint: disable=protected-access
+  else:
+    moved_val = torch.ops.aten._to_copy.default(val, device=tpu_device)  # pylint: disable=protected-access
+  if "val" in item.meta:
+    tpu_node.meta["val"] = moved_val
+  if "example_value" in item.meta or "val" not in item.meta:
+    tpu_node.meta["example_value"] = moved_val
+  if "tensor_meta" in item.meta:
+    tpu_node.meta["tensor_meta"] = shape_prop._extract_tensor_metadata(  # pylint: disable=protected-access
+        moved_val
+    )
+  transferred[cache_key] = tpu_node
+  return tpu_node
+
+
+def _advance_grad_mode_state(
+    node: torch.fx.Node,
+    grad_mode: bool,
+    inference_mode: bool,
+    inference_stack: MutableMapping[torch.fx.Node, tuple[bool, bool]],
+) -> tuple[bool, bool, bool]:
+  """Updates `(grad_mode, inference_mode)` for FX grad-mode transition ops."""
+  if node.op != "call_function":
+    return False, grad_mode, inference_mode
+  if node.target is torch._C._set_grad_enabled:  # pylint: disable=protected-access
+    enabled = node.args[0] if node.args else node.kwargs.get("mode", True)
+    if not isinstance(enabled, torch.fx.Node):
+      grad_mode = bool(enabled)
+    return True, grad_mode, inference_mode
+  if node.target is torch.autograd.grad_mode._enter_inference_mode:  # pylint: disable=protected-access
+    inference_stack[node] = (grad_mode, inference_mode)
+    mode = node.args[0] if node.args else node.kwargs.get("mode", True)
+    if not isinstance(mode, torch.fx.Node):
+      grad_mode = not bool(mode)
+      inference_mode = bool(mode)
+    return True, grad_mode, inference_mode
+  if node.target is torch.autograd.grad_mode._exit_inference_mode:  # pylint: disable=protected-access
+    if (
+        node.args
+        and isinstance(node.args[0], torch.fx.Node)
+        and node.args[0] in inference_stack
+    ):
+      grad_mode, inference_mode = inference_stack.pop(node.args[0])
+    return True, grad_mode, inference_mode
+  return False, grad_mode, inference_mode
+
+
+def _promote_while_loop_node_cpu_constants(
+    graph: torch.fx.Graph,
+    node: torch.fx.Node,
+) -> bool:
+  """Pre-stages read-only CPU float `additional_inputs` for one autograd loop."""
+  carried_inputs = (
+      node.args[2]
+      if len(node.args) > 2
+      else node.kwargs.get("carried_inputs", ())
+  )
+  additional_inputs = (
+      node.args[3]
+      if len(node.args) > 3
+      else node.kwargs.get("additional_inputs", ())
+  )
+  input_leaves = pytree.tree_leaves((carried_inputs, additional_inputs))
+  tpu_device = next(
+      (
+          leaf_val.device
+          for leaf in input_leaves
+          if isinstance(leaf, torch.fx.Node)
+          and isinstance((leaf_val := _node_meta_value(leaf)), torch.Tensor)
+          and leaf_val.device.type == _Device.TPU
+      ),
+      None,
+  )
+  if tpu_device is None:
+    return False
+  needs_grad = any(
+      isinstance(leaf, torch.fx.Node)
+      and isinstance((leaf_val := _node_meta_value(leaf)), torch.Tensor)
+      and leaf_val.requires_grad
+      for leaf in input_leaves
+  )
+  if not needs_grad:
+    return False
+
+  # Scope `transferred` per loop node so intervening CPU mutations are not
+  # bypassed by stale cached copies.
+  transferred: dict[tuple[torch.fx.Node, torch.device], torch.fx.Node] = {}
+  new_additional = pytree.tree_map(
+      lambda item: _copy_cpu_float_to_tpu(
+          graph, item, tpu_device, node, transferred
+      ),
+      additional_inputs,
+  )
+  old_leaves = pytree.tree_leaves(additional_inputs)
+  new_leaves = pytree.tree_leaves(new_additional)
+  if all(new is old for new, old in zip(new_leaves, old_leaves, strict=True)):
+    return False
+  if len(node.args) > 3:
+    node.update_arg(3, new_additional)
+  else:
+    node.update_kwarg("additional_inputs", new_additional)
+  return True
+
+
+def _promote_autograd_while_loop_cpu_constants(
+    graph_module: torch.fx.GraphModule,
+) -> None:
+  """Stages read-only CPU float additional_inputs on TPU for autograd loops."""
+  # TODO(b/597447470): Upstream `WhileLoopAutogradOp.backward` allocates CPU
+  # float `init_grad_additional_inputs` carries for floating-point
+  # `additional_inputs`. Pre-stage non-differentiable CPU float
+  # `additional_inputs` on TPU before AOTAutograd so backward creates those
+  # carries on TPU while `_SubmodCompiler` keeps invalid CPU carries
+  # unpromoted.
+  changed = False
+  grad_mode = torch.is_grad_enabled()
+  inference_mode = torch.is_inference_mode_enabled()
+  inference_stack: dict[torch.fx.Node, tuple[bool, bool]] = {}
+
+  for node in list(graph_module.graph.nodes):
+    handled, grad_mode, inference_mode = _advance_grad_mode_state(
+        node, grad_mode, inference_mode, inference_stack
+    )
+    if (
+        not handled
+        and grad_mode
+        and not inference_mode
+        and node.op == "call_function"
+        and node.target is torch.ops.higher_order.while_loop
+    ):
+      changed |= _promote_while_loop_node_cpu_constants(
+          graph_module.graph, node
+      )
+
+  if changed:
+    graph_module.graph.lint()
+    graph_module.recompile()
+
+
 class SplitCompiler(compiler.Compiler):
   """Compiler that splits the graph on collectives and compiles submodules."""
 
@@ -1781,6 +2053,7 @@ class SplitCompiler(compiler.Compiler):
     # If the code that Dynamo traced is fully `spmd_safe`, we assume its
     # forward and backward pass are fully `spmd_safe` as well.
     self._fully_spmd_safe = _is_fully_spmd_safe(graph_module)
+    _promote_autograd_while_loop_cpu_constants(graph_module)
     self.base_compiler.execute_pre_grad_passes(graph_module)
 
   def _compile_graph(

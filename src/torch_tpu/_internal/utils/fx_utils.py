@@ -18,6 +18,22 @@ from collections.abc import Collection, Iterator, Set
 
 import torch
 
+_INTEGER_DTYPES: frozenset[torch.dtype] = frozenset({
+    torch.uint8,
+    torch.uint16,
+    torch.uint32,
+    torch.uint64,
+    torch.int8,
+    torch.int16,
+    torch.int32,
+    torch.int64,
+})
+
+
+def is_integer_dtype(dtype: torch.dtype) -> bool:
+  """Returns whether `dtype` is a signed or unsigned integer dtype."""
+  return dtype in _INTEGER_DTYPES
+
 
 def get_subgraph_modules(
     module: torch.fx.GraphModule | None, node: torch.fx.Node

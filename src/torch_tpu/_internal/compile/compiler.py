@@ -192,7 +192,7 @@ def _is_tracing_enabled() -> bool:
   return bool(trace_log.handlers)
 
 
-def _has_is_pinned_host_attr(tensor: torch.Tensor) -> bool:
+def has_is_pinned_host_attr(tensor: torch.Tensor) -> bool:
   """Returns whether `tensor` or its base has `_is_pinned_host` set."""
   current = tensor
   while current is not None:
@@ -207,7 +207,7 @@ def is_pinned_host_tensor(t: Any) -> bool:
   if not isinstance(t, torch.Tensor) or t.device.type != "tpu":
     return False
 
-  if _has_is_pinned_host_attr(t):
+  if has_is_pinned_host_attr(t):
     return True
 
   try:
@@ -230,7 +230,7 @@ def get_non_default_device_layout(t: Any) -> Any | None:
       not isinstance(t, torch.Tensor)
       or t.device.type != "tpu"
       or isinstance(t, FakeTensor)
-      or _has_is_pinned_host_attr(t)
+      or has_is_pinned_host_attr(t)
   ):
     return None
   try:

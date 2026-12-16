@@ -14,7 +14,7 @@
 
 """TPU implementation for torch.ops.higher_order.while_loop."""
 
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence, Set
 import contextlib
 from typing import Any
 
@@ -38,6 +38,13 @@ _API_NAME = "torch.while_loop"
 # continuation, capped by `_MAX_STACK_CHUNK_BYTES` per chunk and
 # `_MAX_STACK_CHUNK_STEPS` to keep per-chunk HBM bounded while maximizing XLA
 # cache hits across variable trip counts.
+#
+# Known limit: cache sharing does not currently extend to `WhileLoopAutogradOp`
+# backward. Upstream autograd builds `(N, ...)` checkpoints directly from exact
+# stacked forward outputs and reads `N` via `fw_carries[0].size(0)` (and `slice`
+# / `torch.cat` to exact `N` before that), so the traced backward loop compiles
+# once per distinct trip count `N`. A follow-up could pad checkpoints to chunk
+# sizes and pass `N` as a runtime scalar (b/597447470).
 _INITIAL_STACK_CHUNK_STEPS = 16
 _MAX_STACK_CHUNK_BYTES = 256 * 1024 * 1024
 _MAX_STACK_CHUNK_STEPS = 1 << 20
@@ -64,12 +71,37 @@ def _has_dense_non_overlapping_strides(
   return True
 
 
+def _check_no_dynamic_shape(
+    item: torch.Tensor,
+    group_name: str,
+    index: int,
+    *,
+    check_deferred: bool,
+) -> None:
+  """Raises `NotImplementedError` if `item` has symbolic or deferred dynamism."""
+  if any(isinstance(dim, torch.SymInt) for dim in item.shape) or (
+      check_deferred and tpu_torch_compile.has_dynamic_shape(item)
+  ):
+    raise tt_errors.tt_error(
+        NotImplementedError,
+        f"dynamic shapes are not supported for {group_name} leaf {index}",
+        api_name=_API_NAME,
+    )
+
+
 def _validate_inputs(
     carried_inputs: Sequence[Any],
     additional_inputs: Sequence[Any],
     mutated_arg_indices: str,
-) -> tuple[list[torch.Tensor], list[torch.Tensor | int], torch.device, int]:
-  """Validates `while_loop` inputs and returns tensors, device, and index."""
+) -> tuple[
+    list[torch.Tensor], list[torch.Tensor | int], torch.device, int, Set[int]
+]:
+  """Validates `while_loop` inputs and returns tensors, device, and CPU indices.
+
+  Outside compiled-region tracing, 0D integer CPU carries (returned on CPU) and
+  read-only integer CPU `additional_inputs` are promoted to `first_device`; all
+  other CPU tensors are rejected.
+  """
   if mutated_arg_indices:
     raise tt_errors.tt_error(
         NotImplementedError,
@@ -87,9 +119,26 @@ def _validate_inputs(
         api_name=_API_NAME,
     )
 
+  # TODO(b/597447470): Outside compiled-region tracing, integer CPU tensors are
+  # copied to the loop's TPU device: 0D carries (such as the CPU `init_idx`
+  # counter in upstream `WhileLoopAutogradOp.backward`, which returns on CPU)
+  # and read-only additional inputs of any shape. Drop once upstream creates
+  # backward loop counters on the carry device.
+  allow_cpu_promotion = (
+      execution_mode.eager_mode
+      != execution_mode.EagerMode._INTERNAL_COMPILE_FX_GRAPH
+  )
+  first_device = next(
+      (
+          tensor.device
+          for tensor in (*carried_list, *additional_list)
+          if isinstance(tensor, torch.Tensor) and tensor.device.type == "tpu"
+      ),
+      None,
+  )
   carried_tensors: list[torch.Tensor] = []
   additional_args: list[torch.Tensor | int] = []
-  first_device: torch.device | None = None
+  cpu_carry_indices: set[int] = set()
   for group_name, items in (
       ("carried_inputs", carried_list),
       ("additional_inputs", additional_list),
@@ -111,14 +160,26 @@ def _validate_inputs(
             api_name=_API_NAME,
         )
       if item.device.type != "tpu":
+        if (
+            allow_cpu_promotion
+            and first_device is not None
+            and item.device.type == "cpu"
+            and fx_utils.is_integer_dtype(item.dtype)
+            and (group_name == "additional_inputs" or item.ndim == 0)
+        ):
+          _check_no_dynamic_shape(item, group_name, i, check_deferred=False)
+          if group_name == "carried_inputs":
+            cpu_carry_indices.add(i)
+            carried_tensors.append(item.to(first_device))
+          else:
+            additional_args.append(item.to(first_device))
+          continue
         raise tt_errors.tt_error(
             ValueError,
             f"expected {group_name} leaf {i} to be on tpu, got {item.device}",
             api_name=_API_NAME,
         )
-      if first_device is None:
-        first_device = item.device
-      elif item.device != first_device:
+      if item.device != first_device:
         raise tt_errors.tt_error(
             # ERROR_COV_INFEASIBLE=single-process tests expose one TPU device
             ValueError,
@@ -126,14 +187,7 @@ def _validate_inputs(
             f"{first_device} and {item.device}",
             api_name=_API_NAME,
         )
-      if any(
-          isinstance(dim, torch.SymInt) for dim in item.shape
-      ) or tpu_torch_compile.has_dynamic_shape(item):
-        raise tt_errors.tt_error(
-            NotImplementedError,
-            f"dynamic shapes are not supported for {group_name} leaf {i}",
-            api_name=_API_NAME,
-        )
+      _check_no_dynamic_shape(item, group_name, i, check_deferred=True)
       if tpu_torch_compile.is_pinned_host(item):
         raise tt_errors.tt_error(
             NotImplementedError,
@@ -156,9 +210,15 @@ def _validate_inputs(
   tt_errors.internal_check(
       device.index is not None,
       "Expected validated TPU while_loop inputs to have a concrete device"
-      " index.",
+      " index",
   )
-  return carried_tensors, additional_args, device, device.index
+  return (
+      carried_tensors,
+      additional_args,
+      device,
+      device.index,
+      cpu_carry_indices,
+  )
 
 
 def _make_traced_placeholders(
@@ -192,6 +252,71 @@ def _make_traced_placeholders(
   return base_placeholders, traced_inputs
 
 
+class _WhileLoopFxInterpreter(export.EagerLikeFxInterpreter):
+  """FX interpreter lowering `_local_scalar_dense` -> `select.int` on TPU."""
+
+  def run_node(self, node: torch.fx.Node) -> Any:
+    # TODO(b/597447470): Remove once upstream `WhileLoopAutogradOp.backward`
+    # avoids `.item()` reverse-checkpoint indexing. Empty `node.users` is
+    # allowed: `WhileLoopAutogradOp` leaves duplicate zero-user
+    # `_local_scalar_dense` nodes due to FakeTensor item memoization.
+    if node.target in (
+        torch.ops.aten._local_scalar_dense.default,  # pylint: disable=protected-access
+        torch.ops.aten.item.default,
+    ) and all(
+        user.target is torch.ops.aten.select.int
+        and len(user.args) == 3
+        and not user.kwargs
+        and user.args[0] is not node
+        and isinstance(user.args[1], int)
+        and user.args[2] is node
+        for user in node.users
+    ):
+      args, _ = self.fetch_args_kwargs_from_env(node)
+      if (
+          len(args) == 1
+          and isinstance(args[0], torch.Tensor)
+          and args[0].device.type == "tpu"
+      ):
+        return args[0]
+    return super().run_node(node)
+
+  def call_function(
+      self, target: Any, args: tuple[Any, ...], kwargs: dict[str, Any]
+  ) -> Any:
+    if (
+        target is torch.ops.aten.select.int
+        and len(args) == 3
+        and not kwargs
+        and isinstance(args[0], torch.Tensor)
+        and args[0].device.type == "tpu"
+        and isinstance(args[1], int)
+        and isinstance(args[2], torch.Tensor)
+        and args[2].device.type == "tpu"
+    ):
+      src, dim, idx = args
+      dim = dim + src.ndim if dim < 0 else dim
+      idx = idx.reshape(())
+      is_signed = idx.dtype.is_signed
+      if idx.dtype in (torch.uint32, torch.uint64):
+        idx = idx.to(torch.int64)
+      elif idx.dtype not in (torch.int32, torch.int64):
+        idx = idx.to(torch.int32)
+      wrapped = (
+          torch.where(idx < 0, idx + src.size(dim), idx) if is_signed else idx
+      )
+      # Lower via `tpu._dynamic_slice` (emits `stablehlo.dynamic_slice`, whose
+      # start indices clamp deterministically to `[0, size - 1]`). Keep zero
+      # scalars in `wrapped.dtype` per `DynamicSlice`'s uniform start-index rule.
+      zero = torch.zeros((), dtype=wrapped.dtype, device=src.device)
+      start_indices = [wrapped if d == dim else zero for d in range(src.ndim)]
+      slice_sizes = [1 if d == dim else src.size(d) for d in range(src.ndim)]
+      return torch.ops.tpu._dynamic_slice(  # pylint: disable=protected-access
+          src, start_indices, slice_sizes
+      ).squeeze(dim)
+    return super().call_function(target, args, kwargs)
+
+
 def _run_subgraph(
     fn: Callable[..., Any],
     args: Sequence[torch.Tensor | int],
@@ -212,7 +337,7 @@ def _run_subgraph(
       )
     fn = fn.module()
   if isinstance(fn, torch.fx.GraphModule):
-    return export.EagerLikeFxInterpreter(fn).run(*args)
+    return _WhileLoopFxInterpreter(fn).run(*args)
   return fn(*args)
 
 
@@ -567,8 +692,8 @@ def _handle_while_loop_impl(
   `csrc/internal/compile/dispatch_while_loop.h` documents exactly when
   donation applies.
   """
-  carried_list, additional_list, device, device_index = _validate_inputs(
-      carried_inputs, additional_inputs, mutated_arg_indices
+  carried_list, additional_list, device, device_index, cpu_carry_indices = (
+      _validate_inputs(carried_inputs, additional_inputs, mutated_arg_indices)
   )
   orig_strides = [t.stride() for t in carried_list]
   orig_is_contiguous = [t.is_contiguous() for t in carried_list]
@@ -623,8 +748,8 @@ def _handle_while_loop_impl(
       )
 
     restored_results: list[torch.Tensor] = []
-    for res, stride, was_contiguous in zip(
-        user_results, orig_strides, orig_is_contiguous, strict=True
+    for i, (res, stride, was_contiguous) in enumerate(
+        zip(user_results, orig_strides, orig_is_contiguous, strict=True)
     ):
       if (
           not was_contiguous
@@ -632,6 +757,8 @@ def _handle_while_loop_impl(
           and _has_dense_non_overlapping_strides(res.shape, stride)
       ):
         res = tpu_torch_compile.force_strides(res, list(stride), 0)
+      if i in cpu_carry_indices:
+        res = res.to("cpu")
       restored_results.append(res)
     return tuple(restored_results)
 
@@ -675,12 +802,15 @@ def _handle_while_loop_stack_output_impl(
   ):
     raise tt_errors.tt_error(
         NotImplementedError,
-        "while_loop_stack_output cannot be traced inside a compiled TPU region",
+        "while_loop_stack_output and nested while_loop autograd cannot run"
+        " inside a compiled TPU region",
         api_name=_API_NAME,
     )
 
-  carried_list, additional_list, device, device_index = _validate_inputs(
-      carried_inputs, additional_inputs, mutated_arg_indices=""
+  carried_list, additional_list, device, device_index, cpu_carry_indices = (
+      _validate_inputs(
+          carried_inputs, additional_inputs, mutated_arg_indices=""
+      )
   )
   num_carries = len(carried_list)
   step_bytes = max(1, sum(t.nbytes for t in carried_list))
@@ -751,18 +881,23 @@ def _handle_while_loop_stack_output_impl(
         )
 
     if not chunk_stacks[0]:
-      return tuple(
+      outputs = tuple(
           c.unsqueeze(0).clone(memory_format=torch.contiguous_format)
           for c in carried_list
       )
-    if len(chunk_stacks[0]) == 1:
+    elif len(chunk_stacks[0]) == 1:
       # Detach from the larger chunk buffer when only a prefix was filled so
       # the unused tail HBM can be released immediately.
-      return tuple(
+      outputs = tuple(
           parts[0] if executed_steps == chunk_steps else parts[0].clone()
           for parts in chunk_stacks
       )
-    return tuple(_cat_stack_chunks(parts) for parts in chunk_stacks)
+    else:
+      outputs = tuple(_cat_stack_chunks(parts) for parts in chunk_stacks)
+    return tuple(
+        out.to("cpu") if i in cpu_carry_indices else out
+        for i, out in enumerate(outputs)
+    )
 
 
 def _register_while_loop_impls() -> None:

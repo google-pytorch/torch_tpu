@@ -576,6 +576,126 @@ class SplitCompileTest(seed_test_utils.RepeatableTest):
         res = torch.compile(f, backend="tpu", fullgraph=True)(x.to("tpu"), arg)
         utils.assert_close(res.cpu(), f(x, arg))
 
+  def test_eager_tpu_index_select_with_integer_cpu_constants(self):
+    # Integer CPU constants and inputs consumed by non-while_loop ops (like
+    # index_select on unbacked EAGER_TPU tensors) must run on TPU without
+    # triggering CPU-vs-TPU device mismatch errors.
+    class _CondMod(torch.nn.Module):
+
+      def forward(self, s, a, lim_inner):
+        del a
+        return s < lim_inner
+
+    class _BodyMod(torch.nn.Module):
+
+      def forward(self, s, a, lim_inner):
+        del lim_inner
+        return s + 1, a + 1.0
+
+    const_idx = torch.tensor([0, 2], dtype=torch.int64, device="cpu")
+    shared_idx = torch.tensor([2, 0], dtype=torch.int64, device="cpu")
+
+    root = torch.nn.Module()
+    root.add_module("cond_fn", torch.fx.symbolic_trace(_CondMod()))
+    root.add_module("body_fn", torch.fx.symbolic_trace(_BodyMod()))
+    root.register_buffer("const_idx", const_idx.clone())
+    root.register_buffer("shared_idx", shared_idx.clone())
+
+    graph = torch.fx.Graph()
+    p_step = graph.placeholder("step0")
+    p_x = graph.placeholder("x0")
+    p_lim = graph.placeholder("lim")
+    p_input_idx = graph.placeholder("input_idx")
+    g_cond = graph.get_attr("cond_fn")
+    g_body = graph.get_attr("body_fn")
+    g_const = graph.get_attr("const_idx")
+    g_shared = graph.get_attr("shared_idx")
+    loop_out = graph.call_function(
+        torch.ops.higher_order.while_loop_stack_output,
+        (g_cond, g_body, (p_step, p_x), (p_lim,)),
+    )
+    stacked_node = graph.call_function(operator.getitem, (loop_out, 1))
+    sel_const = graph.call_function(
+        torch.ops.aten.index_select.default, (stacked_node, 0, g_const)
+    )
+    sel_shared = graph.call_function(
+        torch.ops.aten.index_select.default, (stacked_node, 0, g_shared)
+    )
+    sel_input = graph.call_function(
+        torch.ops.aten.index_select.default, (stacked_node, 0, p_input_idx)
+    )
+    cpu_shared = graph.call_function(torch.ops.aten.add.Tensor, (g_shared, 1))
+    graph.output((sel_const, sel_shared, sel_input, cpu_shared))
+    gm = torch.fx.GraphModule(root, graph)
+
+    step_cpu = torch.tensor(0, dtype=torch.int32)
+    x_cpu = torch.tensor([1.0, 2.0], dtype=torch.float32)
+    lim_cpu = torch.tensor(3, dtype=torch.int32)
+    idx_cpu = torch.tensor([1], dtype=torch.int64, device="cpu")
+    step_tpu = step_cpu.to("tpu")
+    x_tpu = x_cpu.to("tpu")
+    lim_tpu = lim_cpu.to("tpu")
+
+    with fake_tensor_mod.FakeTensorMode(
+        shape_env=symbolic_shapes.ShapeEnv()
+    ) as fake_mode:
+      u0 = fake_mode.shape_env.create_unbacked_symint()
+      fake_step = fake_mode.from_tensor(step_tpu, static_shapes=True)
+      fake_x = fake_mode.from_tensor(x_tpu, static_shapes=True)
+      fake_lim = fake_mode.from_tensor(lim_tpu, static_shapes=True)
+      fake_idx = fake_mode.from_tensor(idx_cpu, static_shapes=True)
+      fake_stacked = torch.empty((u0, 2), dtype=torch.float32, device="tpu")
+      p_step.meta["val"] = fake_step
+      p_x.meta["val"] = fake_x
+      p_lim.meta["val"] = fake_lim
+      p_input_idx.meta["val"] = fake_idx
+      g_const.meta["val"] = fake_mode.from_tensor(const_idx, static_shapes=True)
+      g_shared.meta["val"] = fake_mode.from_tensor(
+          shared_idx, static_shapes=True
+      )
+      loop_out.meta["val"] = (fake_step, fake_stacked)
+      stacked_node.meta["val"] = fake_stacked
+      sel_const.meta["val"] = torch.empty(
+          (2, 2), dtype=torch.float32, device="tpu"
+      )
+      sel_shared.meta["val"] = torch.empty(
+          (2, 2), dtype=torch.float32, device="tpu"
+      )
+      sel_input.meta["val"] = torch.empty(
+          (1, 2), dtype=torch.float32, device="tpu"
+      )
+      cpu_shared.meta["val"] = torch.empty(
+          (2,), dtype=torch.int64, device="cpu"
+      )
+
+      devices = split_compiler._assign_devices(gm.graph)
+      self.assertIsNone(devices[g_const])
+      self.assertEqual(devices[g_shared], split_compiler._Device.CPU)
+      self.assertEqual(devices[sel_const], split_compiler._Device.EAGER_TPU)
+      self.assertEqual(devices[sel_shared], split_compiler._Device.EAGER_TPU)
+      self.assertEqual(devices[sel_input], split_compiler._Device.EAGER_TPU)
+
+      executable = split_compiler.SplitCompiler(compiler.StaticCompiler())(
+          gm, (fake_step, fake_x, fake_lim, fake_idx)
+      )
+
+    _, ref_stacked = torch.ops.higher_order.while_loop_stack_output(
+        _CondMod(), _BodyMod(), (step_cpu, x_cpu), (lim_cpu,)
+    )
+    out_const, out_shared, out_input, out_cpu = executable(
+        step_tpu, x_tpu, lim_tpu, idx_cpu
+    )
+    utils.assert_close(
+        out_const.cpu(), torch.index_select(ref_stacked, 0, const_idx)
+    )
+    utils.assert_close(
+        out_shared.cpu(), torch.index_select(ref_stacked, 0, shared_idx)
+    )
+    utils.assert_close(
+        out_input.cpu(), torch.index_select(ref_stacked, 0, idx_cpu)
+    )
+    utils.assert_close(out_cpu, shared_idx + 1)
+
   def test_split_graph_cross_device_subgraph_rng_ordering(self):
     # A higher-order op returning CPU tensors whose subgraph calls TPU RNG
     # must still chain onto the TPU RNG stream so earlier TPU RNG runs before it
@@ -1869,9 +1989,13 @@ class SplitCompileHermeticTest(seed_test_utils.RepeatableTest):
     with fake_mode:
       u0 = fake_mode.shape_env.create_unbacked_symint()
       tpu_x = torch.empty((3, 3), device="tpu")
+      tpu_step = torch.empty((), dtype=torch.int32, device="tpu")
       tpu_stacked = torch.empty((u0, 3, 3), device="tpu")
       tpu_static = torch.empty((3, 3), device="tpu")
       cpu_x = torch.empty((3, 3), device="cpu")
+      cpu_scalar = torch.empty((), dtype=torch.int64, device="cpu")
+      cpu_float_scalar = torch.empty((), dtype=torch.float32, device="cpu")
+      cpu_bool_scalar = torch.empty((), dtype=torch.bool, device="cpu")
       cpu_stacked = torch.empty((u0, 3, 3), device="cpu")
 
     graph = torch.fx.Graph()
@@ -1995,6 +2119,150 @@ class SplitCompileHermeticTest(seed_test_utils.RepeatableTest):
     self.assertEqual(ph_devices[pure_tpu_sym], split_compiler._Device.EAGER_TPU)
     self.assertEqual(ph_devices[bare_cpu_sym_op], split_compiler._Device.TPU)
     self.assertIsNone(ph_devices[pure_cpu_sym])
+
+    # Backward graph: TPU placeholder with an unbacked symbol propagates
+    # EAGER_TPU to `while_loop` and its `getitem` unpacks, while static ops
+    # stay on TPU and CPU scalar creation stays on CPU.
+    bwd_graph = torch.fx.Graph()
+    p_ckpt = bwd_graph.placeholder("ckpt")
+    p_ckpt.meta["val"] = tpu_stacked
+    p_grad = bwd_graph.placeholder("grad")
+    p_grad.meta["val"] = tpu_static
+    b_cond = bwd_graph.get_attr("bwd_cond")
+    b_body = bwd_graph.get_attr("bwd_body")
+    cpu_lifted = bwd_graph.get_attr("_lifted_cpu_const")
+    cpu_lifted.meta["val"] = cpu_scalar
+    cpu_zero = bwd_graph.call_function(
+        torch.ops.aten.zeros.default,
+        ([],),
+        {"dtype": torch.int64, "device": torch.device("cpu")},
+    )
+    cpu_zero.meta["val"] = cpu_scalar
+    bwd_loop = bwd_graph.call_function(
+        torch.ops.higher_order.while_loop,
+        (b_cond, b_body, (cpu_zero, p_grad), (p_ckpt,)),
+    )
+    bwd_loop.meta["val"] = (cpu_scalar, tpu_static)
+    # Pure-TPU loop consuming the unbacked placeholder `p_ckpt` directly tests
+    # placeholder unbacked-symbol propagation independently of CPU carries.
+    pure_tpu_loop = bwd_graph.call_function(
+        torch.ops.higher_order.while_loop,
+        (b_cond, b_body, (p_grad,), (p_ckpt,)),
+    )
+    pure_tpu_loop.meta["val"] = (tpu_static,)
+    bwd_grad = bwd_graph.call_function(operator.getitem, (bwd_loop, 1))
+    bwd_grad.meta["val"] = tpu_static
+    bwd_post = bwd_graph.call_function(torch.ops.aten.mul.Tensor, (bwd_grad, 2))
+    bwd_post.meta["val"] = tpu_static
+    # Mixed CPU+TPU `while_loop` without unbacked symbols also stays EAGER_TPU,
+    # including when all outputs are CPU and a TPU tensor is in
+    # `additional_inputs`.
+    mixed_loop = bwd_graph.call_function(
+        torch.ops.higher_order.while_loop,
+        (b_cond, b_body, (cpu_lifted, bwd_post), ()),
+    )
+    mixed_loop.meta["val"] = (cpu_scalar, tpu_static)
+    cpu_out_loop = bwd_graph.call_function(
+        torch.ops.higher_order.while_loop,
+        (b_cond, b_body, (cpu_zero,), (bwd_post,)),
+    )
+    cpu_out_loop.meta["val"] = (cpu_scalar,)
+    # TPU carries + CPU float closure constant (read-only CPU `get_attr` in
+    # subgraph, outputs all TPU) compiles purely onto TPU without EAGER_TPU.
+    cpu_float = bwd_graph.get_attr("_lifted_cpu_float")
+    cpu_float.meta["val"] = cpu_float_scalar
+    tpu_only_cpu_const_loop = bwd_graph.call_function(
+        torch.ops.higher_order.while_loop,
+        (b_cond, b_body, (tpu_step, bwd_post), (cpu_float,)),
+    )
+    tpu_only_cpu_const_loop.meta["val"] = (tpu_step, tpu_static)
+    cpu_out_stack_loop = bwd_graph.call_function(
+        torch.ops.higher_order.while_loop_stack_output,
+        (b_cond, b_body, (cpu_zero,), (bwd_post,)),
+    )
+    cpu_out_stack_loop.meta["val"] = (cpu_scalar,)
+    eager_tpu_cpu_float = bwd_graph.get_attr("_lifted_eager_tpu_cpu_float")
+    eager_tpu_cpu_float.meta["val"] = cpu_float_scalar
+    cpu_int_add = bwd_graph.get_attr("_lifted_cpu_int_add")
+    cpu_int_add.meta["val"] = cpu_scalar
+    eager_tpu_cpu_float_loop = bwd_graph.call_function(
+        torch.ops.higher_order.while_loop_stack_output,
+        (
+            b_cond,
+            b_body,
+            (cpu_zero, bwd_post),
+            (eager_tpu_cpu_float, cpu_int_add),
+        ),
+    )
+    eager_tpu_cpu_float_loop.meta["val"] = (cpu_scalar, tpu_static)
+    cpu_int_idx = bwd_graph.get_attr("_lifted_cpu_int_idx")
+    cpu_int_idx.meta["val"] = cpu_scalar.unsqueeze(0)
+    eager_tpu_index_select = bwd_graph.call_function(
+        torch.ops.aten.index_select.default, (p_ckpt, 0, cpu_int_idx)
+    )
+    eager_tpu_index_select.meta["val"] = tpu_stacked
+    ga_float_carry = bwd_graph.get_attr("_lifted_cpu_float_carry")
+    ga_float_carry.meta["val"] = cpu_float_scalar
+    ga_bool_carry = bwd_graph.get_attr("_lifted_cpu_bool_carry")
+    ga_bool_carry.meta["val"] = cpu_bool_scalar
+    lifted_bool_carry = bwd_graph.call_function(
+        torch.ops.aten.lift_fresh_copy.default, (ga_bool_carry,)
+    )
+    lifted_bool_carry.meta["val"] = cpu_bool_scalar
+    const_carry_loop = bwd_graph.call_function(
+        torch.ops.higher_order.while_loop,
+        (b_cond, b_body, (ga_float_carry, lifted_bool_carry, bwd_post), ()),
+    )
+    const_carry_loop.meta["val"] = (
+        cpu_float_scalar,
+        cpu_bool_scalar,
+        tpu_static,
+    )
+    bwd_graph.output((
+        bwd_post,
+        pure_tpu_loop,
+        mixed_loop,
+        cpu_out_loop,
+        tpu_only_cpu_const_loop,
+        cpu_out_stack_loop,
+        eager_tpu_cpu_float_loop,
+        const_carry_loop,
+        eager_tpu_index_select,
+    ))
+
+    bwd_devices = split_compiler._assign_devices(bwd_graph)
+    self.assertIsNone(bwd_devices[b_cond])
+    self.assertEqual(bwd_devices[cpu_lifted], split_compiler._Device.CPU)
+    self.assertIsNone(bwd_devices[cpu_int_add])
+    self.assertIsNone(bwd_devices[cpu_int_idx])
+    self.assertEqual(bwd_devices[cpu_zero], split_compiler._Device.CPU)
+    self.assertIsNone(bwd_devices[cpu_float])
+    self.assertIsNone(bwd_devices[eager_tpu_cpu_float])
+    self.assertEqual(bwd_devices[ga_float_carry], split_compiler._Device.CPU)
+    self.assertEqual(bwd_devices[ga_bool_carry], split_compiler._Device.CPU)
+    self.assertEqual(bwd_devices[lifted_bool_carry], split_compiler._Device.CPU)
+    self.assertEqual(bwd_devices[bwd_loop], split_compiler._Device.EAGER_TPU)
+    self.assertEqual(
+        bwd_devices[pure_tpu_loop], split_compiler._Device.EAGER_TPU
+    )
+    self.assertEqual(bwd_devices[bwd_grad], split_compiler._Device.EAGER_TPU)
+    self.assertEqual(bwd_devices[bwd_post], split_compiler._Device.TPU)
+    self.assertEqual(bwd_devices[mixed_loop], split_compiler._Device.EAGER_TPU)
+    self.assertEqual(
+        bwd_devices[cpu_out_loop], split_compiler._Device.EAGER_TPU
+    )
+    self.assertEqual(
+        bwd_devices[tpu_only_cpu_const_loop], split_compiler._Device.TPU
+    )
+    self.assertEqual(
+        bwd_devices[cpu_out_stack_loop], split_compiler._Device.EAGER_TPU
+    )
+    self.assertEqual(
+        bwd_devices[eager_tpu_cpu_float_loop], split_compiler._Device.EAGER_TPU
+    )
+    self.assertEqual(
+        bwd_devices[const_carry_loop], split_compiler._Device.EAGER_TPU
+    )
 
   def test_submod_compiler_reuses_fake_meta_for_eager_tpu_submod(self):
     fake_mode = torch._subclasses.fake_tensor.FakeTensorMode()
@@ -2439,6 +2707,547 @@ class SplitCompileHermeticTest(seed_test_utils.RepeatableTest):
       self.assertIs(type(out2), _PicklablePairOutput)
       utils.assert_close(out2.sum, x + y)
       utils.assert_close(out2.diff, x - y)
+
+  def test_eager_tpu_non_int_cpu_promotion_respects_carries_and_device(self):
+    fake_mode = torch._subclasses.fake_tensor.FakeTensorMode(
+        shape_env=symbolic_shapes.ShapeEnv()
+    )
+    with fake_mode:
+      tpu1_tensor = torch.empty((2,), dtype=torch.float32, device="tpu:1")
+      tpu0_tensor = torch.empty((2,), dtype=torch.float32, device="tpu:0")
+      cpu_float = torch.empty((), dtype=torch.float32, device="cpu")
+      cpu_bool = torch.empty((), dtype=torch.bool, device="cpu")
+      cpu_int = torch.empty((), dtype=torch.int64, device="cpu")
+
+    # 1. `_SubmodCompiler` propagates `extra_values` TPU device (e.g. `tpu:1`)
+    # onto `get_attr` constants when `submod` lacks TPU `meta["val"]`, alongside
+    # placeholder promotion onto `tpu:1`.
+    no_val_ph_g = torch.fx.Graph()
+    np_x = no_val_ph_g.placeholder("x")
+    np_scale = no_val_ph_g.placeholder("scale_ph")
+    np_scale.meta["val"] = cpu_float
+    np_attr = no_val_ph_g.get_attr("cpu_scale")
+    np_attr.meta["val"] = cpu_float
+    no_val_ph_g.output(
+        no_val_ph_g.call_function(
+            torch.ops.aten.mul.Tensor,
+            (
+                no_val_ph_g.call_function(
+                    torch.ops.aten.add.Tensor, (np_x, np_scale)
+                ),
+                np_attr,
+            ),
+        )
+    )
+    no_val_ph_submod = torch.fx.GraphModule(
+        {"cpu_scale": torch.tensor(0.5, dtype=torch.float32)}, no_val_ph_g
+    )
+    parent_no_val2_g = torch.fx.Graph()
+    p2_x = parent_no_val2_g.placeholder("x")
+    p2_s = parent_no_val2_g.placeholder("s")
+    p2_s.meta["val"] = cpu_float
+    parent_no_val2_g.output(
+        parent_no_val2_g.call_module("submod_0", (p2_x, p2_s))
+    )
+    parent_no_val2 = torch.fx.GraphModule(
+        {"submod_0": no_val_ph_submod}, parent_no_val2_g
+    )
+    recorded_transfers: list[tuple[str, torch.device]] = []
+
+    def fake_transfer(mod, target, tensor, dev):
+      del mod, tensor
+      recorded_transfers.append((target, dev))
+
+    with (
+        unittest.mock.patch.object(
+            split_compiler,
+            "_assign_transferred_tensor_attr",
+            autospec=True,
+            side_effect=fake_transfer,
+        ),
+        unittest.mock.patch.object(
+            no_val_ph_submod,
+            "forward",
+            side_effect=lambda *_args: torch.empty(
+                (2,), dtype=torch.float32, device="tpu:1"
+            ),
+        ),
+    ):
+      sub_compiler = split_compiler._SubmodCompiler(
+          parent_no_val2,
+          lambda gm, args, module_name=None: gm,
+          fake_mode,
+          eager_tpu_submods={"submod_0"},
+      )
+      sub_compiler.run(tpu1_tensor, torch.tensor(0.5, dtype=torch.float32))
+      self.assertEqual(
+          recorded_transfers, [("cpu_scale", torch.device("tpu:1"))]
+      )
+      self.assertIsInstance(
+          parent_no_val2.submod_0, split_compiler._WrapperModule
+      )
+      self.assertEqual(
+          parent_no_val2.submod_0.cpu_arg_devices,
+          ((1, torch.device("tpu:1")),),
+      )
+
+    # 2. Carries and CPU-typed outputs are NOT promoted for placeholders or
+    # `get_attr`s, while read-only `additional_inputs` ARE promoted even when
+    # the loop produces a CPU output from an integer CPU carry.
+    cond_g = torch.fx.Graph()
+    cond_g.output(True)
+    body_g = torch.fx.Graph()
+    body_attr = body_g.get_attr("body_float")
+    body_attr.meta["val"] = cpu_float
+    body_tpu = body_g.placeholder("b_tpu")
+    body_tpu.meta["val"] = tpu0_tensor
+    body_out = body_g.call_function(
+        torch.ops.aten.add.Tensor, (body_tpu, body_attr)
+    )
+    body_out.meta["val"] = tpu0_tensor
+    body_g.output((body_out,))
+
+    loop_g = torch.fx.Graph()
+    ph_tpu = loop_g.placeholder("tpu_x")
+    ph_tpu.meta["val"] = tpu0_tensor
+    ph_float_carry = loop_g.placeholder("float_carry")
+    ph_float_carry.meta["val"] = cpu_float
+    ph_bool_carry = loop_g.placeholder("bool_carry")
+    ph_bool_carry.meta["val"] = cpu_bool
+    ph_int_carry = loop_g.placeholder("int_carry")
+    ph_int_carry.meta["val"] = cpu_int
+    ph_int_add = loop_g.placeholder("int_add")
+    ph_int_add.meta["val"] = cpu_int
+    ph_int_idx = loop_g.placeholder("int_idx")
+    ph_int_idx.meta["val"] = cpu_int.unsqueeze(0)
+    ph_float_add = loop_g.placeholder("float_add")
+    ph_float_add.meta["val"] = cpu_float
+    ph_cpu_out = loop_g.placeholder("cpu_out")
+    ph_cpu_out.meta["val"] = cpu_float
+    ph_pinned_add = loop_g.placeholder("pinned_add")
+    ph_pinned_add.meta["val"] = cpu_float
+    ga_float_carry = loop_g.get_attr("attr_float_carry")
+    ga_float_carry.meta["val"] = cpu_float
+    ga_float_add = loop_g.get_attr("attr_float_add")
+    ga_float_add.meta["val"] = cpu_float
+    ga_int_idx = loop_g.get_attr("attr_int_idx")
+    ga_int_idx.meta["val"] = cpu_int.unsqueeze(0)
+    ga_shared_blocked = loop_g.get_attr("attr_shared")
+    ga_shared_blocked.meta["val"] = cpu_float
+    ga_shared_add = loop_g.get_attr("attr_shared")
+    ga_shared_add.meta["val"] = cpu_float
+    ga_cond = loop_g.get_attr("cond_gm")
+    ga_body = loop_g.get_attr("body_gm")
+    view_bool = loop_g.call_function(
+        torch.ops.aten.view.default, (ph_bool_carry, ())
+    )
+    view_bool.meta["val"] = cpu_bool
+    loop_call = loop_g.call_function(
+        torch.ops.higher_order.while_loop_stack_output,
+        (
+            ga_cond,
+            ga_body,
+            (
+                ph_tpu,
+                ph_float_carry,
+                view_bool,
+                ph_int_carry,
+                ga_float_carry,
+                ga_shared_blocked,
+            ),
+            (
+                ph_int_add,
+                ph_float_add,
+                ga_float_add,
+                ga_shared_add,
+                ph_pinned_add,
+            ),
+        ),
+    )
+    loop_call.meta["val"] = (
+        tpu0_tensor,
+        cpu_float,
+        cpu_bool,
+        cpu_int,
+        cpu_float,
+        cpu_float,
+    )
+    out_tpu = loop_g.call_function(operator.getitem, (loop_call, 0))
+    out_tpu.meta["val"] = tpu0_tensor
+    indexed_attr = loop_g.call_function(
+        torch.ops.aten.index_select.default, (out_tpu, 0, ga_int_idx)
+    )
+    indexed_attr.meta["val"] = tpu0_tensor
+    indexed_ph = loop_g.call_function(
+        torch.ops.aten.index_select.default, (indexed_attr, 0, ph_int_idx)
+    )
+    indexed_ph.meta["val"] = tpu0_tensor
+    out_cpu_view = loop_g.call_function(
+        torch.ops.aten.view.default, (ph_cpu_out, ())
+    )
+    out_cpu_view.meta["val"] = cpu_float
+    loop_g.output((indexed_ph, out_cpu_view))
+
+    class _LoopHolder(torch.nn.Module):
+
+      def __init__(self):
+        super().__init__()
+        self.attr_float_carry = torch.tensor(1.0, dtype=torch.float32)
+        self.attr_float_add = torch.tensor(2.0, dtype=torch.float32)
+        self.attr_int_idx = torch.tensor([0], dtype=torch.int64)
+        self.attr_shared = torch.tensor(3.0, dtype=torch.float32)
+        self.cond_gm = torch.fx.GraphModule(torch.nn.Module(), cond_g)
+        self.body_gm = torch.fx.GraphModule(
+            {"body_float": torch.tensor(4.0, dtype=torch.float32)}, body_g
+        )
+
+    loop_submod = torch.fx.GraphModule(_LoopHolder(), loop_g)
+    parent_loop_g = torch.fx.Graph()
+    lp_args = []
+    for name, val in (
+        ("tpu_x", tpu0_tensor),
+        ("float_carry", cpu_float),
+        ("bool_carry", cpu_bool),
+        ("int_carry", cpu_int),
+        ("int_add", cpu_int),
+        ("int_idx", cpu_int.unsqueeze(0)),
+        ("float_add", cpu_float),
+        ("cpu_out", cpu_float),
+        ("pinned_add", cpu_float),
+    ):
+      p = parent_loop_g.placeholder(name)
+      p.meta["val"] = val
+      lp_args.append(p)
+    p_call = parent_loop_g.call_module("submod_0", tuple(lp_args))
+    p_call.meta["val"] = (tpu0_tensor, cpu_float)
+    parent_loop_g.output(p_call)
+    parent_loop = torch.fx.GraphModule({"submod_0": loop_submod}, parent_loop_g)
+
+    with fake_mode:
+      pinned_base = torch.empty((1,), dtype=torch.float32, device="cpu")
+      pinned_base._is_pinned_host = True  # pylint: disable=protected-access
+      pinned_fake_view = pinned_base.view(())
+
+    attr_transfers: list[tuple[str, torch.device]] = []
+
+    def record_attr_transfer(mod, target, tensor, dev):
+      del mod, tensor
+      attr_transfers.append((target, dev))
+
+    with unittest.mock.patch.object(
+        split_compiler,
+        "_assign_transferred_tensor_attr",
+        autospec=True,
+        side_effect=record_attr_transfer,
+    ):
+      loop_compiler = split_compiler._SubmodCompiler(
+          parent_loop,
+          lambda gm, args, module_name=None: gm,
+          fake_mode,
+          eager_tpu_submods={"submod_0"},
+      )
+      loop_compiler.run(
+          tpu0_tensor,
+          torch.tensor(1.0, dtype=torch.float32),
+          torch.tensor(False, dtype=torch.bool),
+          torch.tensor(1, dtype=torch.int64),
+          torch.tensor(2, dtype=torch.int64),
+          torch.tensor([0], dtype=torch.int64),
+          torch.tensor(3.0, dtype=torch.float32),
+          torch.tensor(4.0, dtype=torch.float32),
+          pinned_fake_view,
+      )
+
+    # Read-only `int_add` (arg 4), `int_idx` (arg 5), and `float_add` (arg 6)
+    # are wrapped for TPU transfer, while carries (args 1, 2, 3), `cpu_out`
+    # (arg 7), and `pinned_add` (arg 8) stay unpromoted.
+    self.assertIsInstance(parent_loop.submod_0, split_compiler._WrapperModule)
+    self.assertEqual(
+        parent_loop.submod_0.cpu_arg_devices,
+        (
+            (4, torch.device("tpu:0")),
+            (5, torch.device("tpu:0")),
+            (6, torch.device("tpu:0")),
+        ),
+    )
+    # `attr_float_add`, `attr_int_idx`, and nested `body_float` are promoted;
+    # carry and shared carry/add attributes stay on CPU.
+    self.assertCountEqual(
+        attr_transfers,
+        [
+            ("attr_float_add", torch.device("tpu:0")),
+            ("attr_int_idx", torch.device("tpu:0")),
+            ("body_float", torch.device("tpu:0")),
+        ],
+    )
+
+  def test_promote_autograd_while_loop_cpu_constants_pre_grad(self):
+    fake_mode = torch._subclasses.fake_tensor.FakeTensorMode(
+        shape_env=symbolic_shapes.ShapeEnv()
+    )
+    with fake_mode:
+      cpu_ph_ro = torch.empty((), dtype=torch.float32, device="cpu")
+      cpu_ph_grad = torch.empty(
+          (), dtype=torch.float32, device="cpu", requires_grad=True
+      )
+      cpu_attr_ro = torch.empty((), dtype=torch.float32, device="cpu")
+      cpu_carry_ro = torch.empty((), dtype=torch.float32, device="cpu")
+      tpu_x = torch.empty(
+          (2,), dtype=torch.float32, device="tpu:1", requires_grad=True
+      )
+      tpu_no_grad = torch.empty((2,), dtype=torch.float32, device="tpu:1")
+
+    g = torch.fx.Graph()
+    # Keep CPU placeholder BEFORE TPU placeholder to verify inserted `_to_copy`
+    # nodes follow all placeholders and pass `graph.lint()`.
+    p_cpu_ro = g.placeholder("cpu_ro")
+    p_cpu_ro.meta["example_value"] = cpu_ph_ro
+    p_cpu_grad = g.placeholder("cpu_grad")
+    p_cpu_grad.meta["example_value"] = cpu_ph_grad
+    p_cpu_carry = g.placeholder("cpu_carry")
+    p_cpu_carry.meta["example_value"] = cpu_carry_ro
+    p_tpu = g.placeholder("tpu_x")
+    p_tpu.meta["example_value"] = tpu_x
+    p_tpu_ng = g.placeholder("tpu_ng")
+    p_tpu_ng.meta["example_value"] = tpu_no_grad
+    a_cpu_ro = g.get_attr("cpu_attr")
+    a_cpu_ro.meta["example_value"] = cpu_attr_ro
+    c_fn = g.get_attr("cond_fn")
+    b_fn = g.get_attr("body_fn")
+
+    cpu_use = g.call_function(torch.ops.aten.add.Scalar, (p_cpu_ro, 1.0))
+    grad_loop = g.call_function(
+        torch.ops.higher_order.while_loop,
+        (
+            c_fn,
+            b_fn,
+            (p_tpu, p_cpu_carry),
+            (p_cpu_ro, p_cpu_ro, a_cpu_ro, p_cpu_grad),
+        ),
+    )
+    mut_cpu = g.call_function(torch.ops.aten.add_.Scalar, (p_cpu_ro, 2.0))
+    mut_cpu.meta["example_value"] = cpu_ph_ro
+    grad_loop_2 = g.call_function(
+        torch.ops.higher_order.while_loop,
+        (c_fn, b_fn, (p_tpu, p_cpu_carry), (p_cpu_ro,)),
+    )
+    no_grad_loop = g.call_function(
+        torch.ops.higher_order.while_loop,
+        (c_fn, b_fn, (p_tpu_ng,), (p_cpu_ro,)),
+    )
+    g.output((cpu_use, grad_loop, grad_loop_2, no_grad_loop))
+    gm = torch.fx.GraphModule(
+        {
+            "cpu_attr": torch.tensor(0.5, dtype=torch.float32),
+            "cond_fn": torch.fx.GraphModule(
+                torch.nn.Module(), torch.fx.Graph()
+            ),
+            "body_fn": torch.fx.GraphModule(
+                torch.nn.Module(), torch.fx.Graph()
+            ),
+        },
+        g,
+    )
+
+    with torch.enable_grad():
+      split_compiler._promote_autograd_while_loop_cpu_constants(gm)
+
+    gm.graph.lint()
+    self.assertIs(cpu_use.args[0], p_cpu_ro)
+    self.assertIs(grad_loop.args[2][1], p_cpu_carry)
+    staged_ro, staged_ro_dup, staged_attr, kept_grad = grad_loop.args[3]
+    self.assertEqual(staged_ro.target, torch.ops.aten._to_copy.default)
+    self.assertIs(staged_ro_dup, staged_ro)
+    self.assertIs(staged_ro.args[0], p_cpu_ro)
+    self.assertEqual(staged_ro.kwargs["device"], torch.device("tpu:1"))
+    self.assertEqual(
+        staged_ro.meta["example_value"].device, torch.device("tpu:1")
+    )
+    self.assertEqual(staged_attr.target, torch.ops.aten._to_copy.default)
+    self.assertIs(staged_attr.args[0], a_cpu_ro)
+    self.assertIs(kept_grad, p_cpu_grad)
+    (staged_ro_2,) = grad_loop_2.args[3]
+    self.assertEqual(staged_ro_2.target, torch.ops.aten._to_copy.default)
+    self.assertIsNot(staged_ro_2, staged_ro)
+    self.assertIs(staged_ro_2.args[0], p_cpu_ro)
+    gm_nodes = list(gm.graph.nodes)
+    self.assertLess(gm_nodes.index(staged_ro), gm_nodes.index(grad_loop))
+    self.assertLess(gm_nodes.index(grad_loop), gm_nodes.index(mut_cpu))
+    self.assertLess(gm_nodes.index(mut_cpu), gm_nodes.index(staged_ro_2))
+    self.assertLess(gm_nodes.index(staged_ro_2), gm_nodes.index(grad_loop_2))
+    self.assertIs(no_grad_loop.args[3][0], p_cpu_ro)
+
+  def test_promote_autograd_while_loop_cpu_constants_grad_mode_transitions(
+      self,
+  ):
+    fake_mode = torch._subclasses.fake_tensor.FakeTensorMode(
+        shape_env=symbolic_shapes.ShapeEnv()
+    )
+    with fake_mode:
+      cpu_ro = torch.empty((), dtype=torch.float32, device="cpu")
+      tpu_x = torch.empty(
+          (2,), dtype=torch.float32, device="tpu:0", requires_grad=True
+      )
+
+    def build_gm():
+      g = torch.fx.Graph()
+      p_cpu = g.placeholder("cpu_ro")
+      p_cpu.meta["example_value"] = cpu_ro
+      p_tpu = g.placeholder("tpu_x")
+      p_tpu.meta["example_value"] = tpu_x
+      c_fn = g.get_attr("cond_fn")
+      b_fn = g.get_attr("body_fn")
+
+      loop_initial = g.call_function(
+          torch.ops.higher_order.while_loop,
+          (c_fn, b_fn, (p_tpu,), (p_cpu,)),
+      )
+      g.call_function(torch._C._set_grad_enabled, (True,))
+      loop_enabled = g.call_function(
+          torch.ops.higher_order.while_loop,
+          (c_fn, b_fn, (p_tpu,), (p_cpu,)),
+      )
+      g.call_function(torch._C._set_grad_enabled, (False,))
+      loop_disabled = g.call_function(
+          torch.ops.higher_order.while_loop,
+          (c_fn, b_fn, (p_tpu,), (p_cpu,)),
+      )
+      inf_false = g.call_function(
+          torch.autograd.grad_mode._enter_inference_mode, (False,)
+      )
+      loop_inf_false = g.call_function(
+          torch.ops.higher_order.while_loop,
+          (c_fn, b_fn, (p_tpu,), (p_cpu,)),
+      )
+      g.call_function(
+          torch.autograd.grad_mode._exit_inference_mode, (inf_false,)
+      )
+      loop_after_inf_false = g.call_function(
+          torch.ops.higher_order.while_loop,
+          (c_fn, b_fn, (p_tpu,), (p_cpu,)),
+      )
+      inf_true = g.call_function(
+          torch.autograd.grad_mode._enter_inference_mode, (True,)
+      )
+      # Inside inference_mode(True), `_set_grad_enabled(True)` alone does not
+      # re-enable autograd until `_exit_inference_mode` restores state.
+      g.call_function(torch._C._set_grad_enabled, (True,))
+      loop_in_inf_true = g.call_function(
+          torch.ops.higher_order.while_loop,
+          (c_fn, b_fn, (p_tpu,), (p_cpu,)),
+      )
+      g.call_function(
+          torch.autograd.grad_mode._exit_inference_mode, (inf_true,)
+      )
+      loop_after_inf_true = g.call_function(
+          torch.ops.higher_order.while_loop,
+          (c_fn, b_fn, (p_tpu,), (p_cpu,)),
+      )
+      g.output((
+          loop_initial,
+          loop_enabled,
+          loop_disabled,
+          loop_inf_false,
+          loop_after_inf_false,
+          loop_in_inf_true,
+          loop_after_inf_true,
+      ))
+      gm = torch.fx.GraphModule(
+          {
+              "cond_fn": torch.fx.GraphModule(
+                  torch.nn.Module(), torch.fx.Graph()
+              ),
+              "body_fn": torch.fx.GraphModule(
+                  torch.nn.Module(), torch.fx.Graph()
+              ),
+          },
+          g,
+      )
+      return (
+          gm,
+          p_cpu,
+          (
+              loop_initial,
+              loop_enabled,
+              loop_disabled,
+              loop_inf_false,
+              loop_after_inf_false,
+              loop_in_inf_true,
+              loop_after_inf_true,
+          ),
+      )
+
+    # 1. Outer `torch.no_grad()`: only in-graph `enable_grad` /
+    # `inference_mode(False)` windows promote CPU floats; exiting restores
+    # `no_grad` (`loop_after_inf_false`, `loop_after_inf_true`).
+    gm_no_grad, p_cpu_ng, loops_ng = build_gm()
+    with torch.no_grad():
+      split_compiler._promote_autograd_while_loop_cpu_constants(gm_no_grad)
+    gm_no_grad.graph.lint()
+    promoted_ng = [
+        node.args[3][0].target == torch.ops.aten._to_copy.default
+        and node.args[3][0].args[0] is p_cpu_ng
+        for node in loops_ng
+    ]
+    self.assertEqual(
+        promoted_ng, [False, True, False, True, False, False, False]
+    )
+
+    # 2. Outer `torch.enable_grad()`: `loop_initial` and exiting
+    # `inference_mode(True)` promote, while `_set_grad_enabled(False)` and
+    # `inference_mode(True)` suppress promotion.
+    gm_grad, p_cpu_g, loops_g = build_gm()
+    with torch.enable_grad():
+      split_compiler._promote_autograd_while_loop_cpu_constants(gm_grad)
+    gm_grad.graph.lint()
+    promoted_g = [
+        node.args[3][0].target == torch.ops.aten._to_copy.default
+        and node.args[3][0].args[0] is p_cpu_g
+        for node in loops_g
+    ]
+    self.assertEqual(promoted_g, [True, True, False, True, False, False, False])
+
+    # Verify `_exit_inference_mode` restores `grad_enabled=True` when entering
+    # `inference_mode(True)` directly from `enable_grad`.
+    g_restore = torch.fx.Graph()
+    pr_cpu = g_restore.placeholder("cpu_ro")
+    pr_cpu.meta["example_value"] = cpu_ro
+    pr_tpu = g_restore.placeholder("tpu_x")
+    pr_tpu.meta["example_value"] = tpu_x
+    rc = g_restore.get_attr("cond_fn")
+    rb = g_restore.get_attr("body_fn")
+    inf_ctx = g_restore.call_function(
+        torch.autograd.grad_mode._enter_inference_mode, (True,)
+    )
+    loop_inside_inf = g_restore.call_function(
+        torch.ops.higher_order.while_loop, (rc, rb, (pr_tpu,), (pr_cpu,))
+    )
+    g_restore.call_function(
+        torch.autograd.grad_mode._exit_inference_mode, (inf_ctx,)
+    )
+    loop_restored = g_restore.call_function(
+        torch.ops.higher_order.while_loop, (rc, rb, (pr_tpu,), (pr_cpu,))
+    )
+    g_restore.output((loop_inside_inf, loop_restored))
+    gm_restore = torch.fx.GraphModule(
+        {
+            "cond_fn": torch.fx.GraphModule(
+                torch.nn.Module(), torch.fx.Graph()
+            ),
+            "body_fn": torch.fx.GraphModule(
+                torch.nn.Module(), torch.fx.Graph()
+            ),
+        },
+        g_restore,
+    )
+    with torch.enable_grad():
+      split_compiler._promote_autograd_while_loop_cpu_constants(gm_restore)
+    gm_restore.graph.lint()
+    self.assertIs(loop_inside_inf.args[3][0], pr_cpu)
+    self.assertEqual(
+        loop_restored.args[3][0].target, torch.ops.aten._to_copy.default
+    )
+    self.assertIs(loop_restored.args[3][0].args[0], pr_cpu)
 
 
 if __name__ == "__main__":

@@ -3418,44 +3418,133 @@ Please use clone() or contiguous() to copy the tensor before writing""",
         loop_mutating_captured(step, x)
 
   @et.why_tpu_only(
-      "TPU while_loop_stack_output uses a host-driven chunk loop that cannot be"
+      "TPU while_loop_stack_output and nested while_loop autograd cannot be"
       " traced inside a compiled TPU region."
   )
   def test_while_loop_stack_output_nested_tracing_unsupported(self):
     step = torch.tensor(0, dtype=torch.int32, device=et.device())
-    x = torch.ones((2,), device=et.device())
-    with et.assert_raises_message(
-        NotImplementedError,
-        tpu="""torch.while_loop(): while_loop_stack_output cannot be traced inside a compiled TPU region""",
-    ):
-      with execution_mode.set_eager_mode(
-          execution_mode.EagerMode._INTERNAL_COMPILE_FX_GRAPH
-      ):
-        torch.ops.higher_order.while_loop_stack_output(
-            lambda s, a: s < 2,
-            lambda s, a: (s + 1, a + 1.0),
-            (step, x),
-            (),
-        )
-
-  @et.why_tpu_only(
-      "TPU while_loop autograd backward passes a CPU scalar counter carry that"
-      " is not yet supported."
-  )
-  def test_while_loop_requires_grad_unsupported(self):
-    step = torch.tensor(0, dtype=torch.int32, device=et.device())
     x = torch.ones((2,), device=et.device(), requires_grad=True)
-    _, out_x = torch.ops.higher_order.while_loop(
+
+    def inner_loop(s_in, a_in):
+      _, out_inner = torch.ops.higher_order.while_loop(
+          lambda si, ai: si < 2,
+          lambda si, ai: (si + 1, ai + 1.0),
+          (s_in, a_in),
+          (),
+      )
+      return out_inner
+
+    _, out_outer = torch.ops.higher_order.while_loop(
         lambda s, a: s < 2,
-        lambda s, a: (s + 1, a + 1.0),
+        lambda s, a: (s + 1, inner_loop(torch.zeros_like(s), a)),
         (step, x),
         (),
     )
     with et.assert_raises_message(
+        NotImplementedError,
+        tpu=re.compile(
+            r"torch\.while_loop\(\): while_loop_stack_output and nested"
+            r" while_loop autograd cannot run inside a compiled TPU region.*",
+            re.DOTALL,
+        ),
+    ):
+      out_outer.sum().backward()
+
+  @parameterized.named_parameters(
+      ("non_scalar_int", lambda: torch.zeros((2,), dtype=torch.int64)),
+      ("scalar_float", lambda: torch.tensor(0.0, dtype=torch.float32)),
+      ("bool", lambda: torch.tensor(False, dtype=torch.bool)),
+  )
+  @et.why_tpu_only(
+      "TPU while_loop only promotes 0D integer CPU carries outside compiled"
+      " tracing; non-scalar or non-integer CPU carries are rejected."
+  )
+  def test_while_loop_cpu_carry_unsupported(self, make_carry):
+    bad_carry = make_carry()
+    x = torch.ones((2,), device=et.device())
+    expected = """torch.while_loop(): expected carried_inputs leaf 0 to be on tpu, got cpu"""
+
+    def loop_fn(c, a):
+      return torch.ops.higher_order.while_loop(
+          lambda ci, ai: ai.sum() < 5,
+          lambda ci, ai: (
+              torch.logical_not(ci) if ci.dtype == torch.bool else ci + 1,
+              ai + 1.0,
+          ),
+          (c, a),
+          (),
+      )
+
+    with et.assert_raises_message(ValueError, tpu=expected):
+      loop_fn(bad_carry, x)
+
+    compiled_loop = torch.compile(
+        loop_fn, backend="tpu", fullgraph=True, dynamic=False
+    )
+    with et.assert_raises_message(ValueError, tpu=expected):
+      compiled_loop(bad_carry, x)
+
+    def compiled_const_loop(a):
+      return loop_fn(bad_carry, a)
+
+    with et.assert_raises_message(ValueError, tpu=expected):
+      torch.compile(
+          compiled_const_loop, backend="tpu", fullgraph=True, dynamic=False
+      )(x)
+
+    def compiled_inline_loop(a):
+      return loop_fn(make_carry(), a)
+
+    with et.assert_raises_message(ValueError, tpu=expected):
+      torch.compile(
+          compiled_inline_loop, backend="tpu", fullgraph=True, dynamic=False
+      )(x)
+
+  # TODO(b/597446891): Support autograd (`requires_grad=True`) with CPU
+  # floating-point `additional_inputs`.
+  @et.why_tpu_only(
+      "TPU while_loop autograd backward rejects non-integer CPU carries"
+      " allocated for floating-point additional_inputs."
+  )
+  def test_while_loop_compiled_autograd_cpu_additional_input_unsupported(self):
+    cpu_w = torch.tensor(0.5, dtype=torch.float32, requires_grad=True)
+    step = torch.tensor(0, dtype=torch.int32, device=et.device())
+    x_grad = torch.ones((2,), dtype=torch.float32, device=et.device())
+
+    def autograd_fn(s0, a0, w):
+      return torch.while_loop(
+          lambda si, ai: si < 2, lambda si, ai: (si + 1, ai * w), (s0, a0)
+      )
+
+    _, out_x = torch.compile(
+        autograd_fn, backend="tpu", fullgraph=True, dynamic=False
+    )(step, x_grad, cpu_w)
+    with et.assert_raises_message(
         ValueError,
-        tpu="""torch.while_loop(): expected carried_inputs leaf 0 to be on tpu, got cpu""",
+        tpu="""torch.while_loop(): expected carried_inputs leaf 2 to be on tpu, got cpu""",
     ):
       out_x.sum().backward()
+
+  @et.why_tpu_only(
+      "TPU while_loop rejects 0D integer CPU carries during compiled graph"
+      " tracing."
+  )
+  def test_while_loop_traced_cpu_scalar_carry_unsupported(self):
+    cpu_zero = torch.zeros((), dtype=torch.int64, device="cpu")
+    with execution_mode.set_eager_mode(
+        execution_mode.EagerMode._INTERNAL_COMPILE_FX_GRAPH
+    ):
+      ph_x = tpu_torch_compile.placeholder([2], torch.float32)
+      with et.assert_raises_message(
+          ValueError,
+          tpu="""torch.while_loop(): expected carried_inputs leaf 0 to be on tpu, got cpu""",
+      ):
+        torch.ops.higher_order.while_loop(
+            lambda c, a: c < 2,
+            lambda c, a: (c + 1, a + 1.0),
+            (cpu_zero, ph_x),
+            (),
+        )
 
   @et.why_tpu_only(
       "TPU while_loop v1 requires tensor carries (Python int carries are not"
@@ -3642,6 +3731,18 @@ Please use clone() or contiguous() to copy the tensor before writing""",
             (step, stack_dyn_x),
             (),
         )
+
+    # Bounded-dynamic `additional_inputs` must also be rejected cleanly.
+    with et.assert_raises_message(
+        NotImplementedError,
+        tpu="""torch.while_loop(): dynamic shapes are not supported for additional_inputs leaf 0""",
+    ):
+      torch.ops.higher_order.while_loop(
+          lambda s, a, extra: s < 2,
+          lambda s, a, extra: (s + 1, a + 1.0),
+          (step, static_x),
+          (dyn_device_x,),
+      )
 
     # The TPU backend rejects bounded dynamic `torch.compile` inputs before
     # they reach `while_loop`, which receives their symbolic sizes as inputs.
