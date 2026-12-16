@@ -336,6 +336,7 @@ common:ci_base --build_tests_only
 common:ci_base --config=resultstore_base
 common:ci_base --remote_download_minimal
 common:ci_base --keep_going
+common:ci_base --experimental_ui_max_stdouterr_bytes=10485760
 test:ci_base --test_output=errors
 
 # Enable ANSI color in CI logs.
