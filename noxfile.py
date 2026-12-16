@@ -162,6 +162,7 @@ def test_ci_tools(session: nox.Session) -> None:
       "ci/tools/oot_impacted_targets_test.py",
       "ci/tools/check_directory_layout_test.py",
       "ci/tools/check_agent_skills_test.py",
+      "ci/tools/check_dependency_caveats_test.py",
       "ci/tools/list_ci_tests_test.py",
       "ci/tools/run_bazel_diff_test.py",
       "ci/tools/gen_torch_tests_test.py",
