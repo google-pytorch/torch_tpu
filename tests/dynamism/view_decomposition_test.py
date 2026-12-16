@@ -29,6 +29,65 @@ from torch_tpu._internal.utils import test_utils as utils
 from tests import seed_test_utils
 
 
+# All 52/54 supported reachable descending-stride (sizes, strides) states from
+# a 10-element 1-D buffer via unflatten/slice/flatten (PyTorch
+# test_as_strided.py), excluding the 2 unsupported layouts pinned below.
+_AS_STRIDED_SIZE10_SUPPORTED_STATES = (
+    ((2,), (1,)),
+    ((2,), (2,)),
+    ((2,), (3,)),
+    ((2,), (4,)),
+    ((2,), (5,)),
+    ((2,), (6,)),
+    ((2,), (7,)),
+    ((2,), (8,)),
+    ((2,), (9,)),
+    ((2, 2), (2, 1)),
+    ((2, 2), (3, 1)),
+    ((2, 2), (3, 2)),
+    ((2, 2), (4, 1)),
+    ((2, 2), (4, 2)),
+    ((2, 2), (4, 3)),
+    ((2, 2), (5, 1)),
+    ((2, 2), (5, 2)),
+    ((2, 2), (5, 3)),
+    ((2, 2), (5, 4)),
+    ((2, 2), (6, 1)),
+    ((2, 2), (6, 2)),
+    ((2, 2), (8, 1)),
+    ((2, 2, 2), (4, 2, 1)),
+    ((2, 3), (3, 1)),
+    ((2, 3), (4, 1)),
+    ((2, 3), (5, 1)),
+    ((2, 3), (5, 2)),
+    ((2, 3), (6, 1)),
+    ((2, 4), (4, 1)),
+    ((2, 4), (5, 1)),
+    ((2, 5), (5, 1)),
+    ((3,), (1,)),
+    ((3,), (2,)),
+    ((3,), (3,)),
+    ((3,), (4,)),
+    ((3, 2), (2, 1)),
+    ((3, 2), (3, 1)),
+    ((3, 2), (3, 2)),
+    ((3, 2), (4, 1)),
+    ((3, 3), (3, 1)),
+    ((4,), (1,)),
+    ((4,), (2,)),
+    ((4,), (3,)),
+    ((4, 2), (2, 1)),
+    ((5,), (1,)),
+    ((5,), (2,)),
+    ((5, 2), (2, 1)),
+    ((6,), (1,)),
+    ((7,), (1,)),
+    ((8,), (1,)),
+    ((9,), (1,)),
+    ((10,), (1,)),
+)
+
+
 class ViewDecompositionTest(seed_test_utils.RepeatableTest):
 
   def _is_dynamic_symint(self, val: Any) -> bool:
@@ -938,16 +997,25 @@ class ViewDecompositionTest(seed_test_utils.RepeatableTest):
   def _assert_view_replay(
       self,
       view: torch.Tensor,
-      expected_base_shape: Sequence[int],
-      expected_view_ops: Sequence[tuple[str, tuple[Any, ...]]],
+      expected_base_shape: Sequence[int] | None = None,
+      expected_view_ops: Sequence[tuple[str, tuple[Any, ...]]] | None = None,
   ) -> None:
-    """Checks decomposition and that replaying it on the runtime base matches."""
-    base_shape, view_ops = view_decomposition.decompose_into_view_sequence(view)
-    self.assertSequenceEqual(base_shape, expected_base_shape)
-    self.assertSequenceEqual(view_ops, expected_view_ops)
+    """Checks decomposition and that replaying it on the runtime base matches.
+
+    Passing `None` for `expected_base_shape` or `expected_view_ops` skips exact
+    equality checks on those fields while still validating base contiguity,
+    storage bounds, and exact runtime replay.
+    """
+    decomp = view_decomposition.decompose_into_view_sequence(view)
+    self.assertIsNotNone(decomp)
+    base_shape, view_ops = decomp
+    if expected_base_shape is not None:
+      self.assertSequenceEqual(base_shape, expected_base_shape)
+    if expected_view_ops is not None:
+      self.assertSequenceEqual(view_ops, expected_view_ops)
 
     base = view_decomposition.get_base_tensor(view)
-    self.assertSequenceEqual(base.shape, expected_base_shape)
+    self.assertSequenceEqual(base.shape, base_shape)
     self.assertTrue(base.is_contiguous())
     self.assertLessEqual(base.numel(), _storage_numel(view))
     replayed = base
@@ -1395,6 +1463,58 @@ class ViewDecompositionTest(seed_test_utils.RepeatableTest):
         expected_base_shape=[5, 2],
         expected_view_ops=[("slice", (1, 0, 1, 1))],
     )
+
+  @parameterized.named_parameters(
+      # Reachable via standard slice + view (PyTorch test_as_strided.py):
+      # shape (2, 2, 2), strides (5, 2, 1), where outer stride 5 is not a
+      # multiple of inner contiguous block stride 2.
+      (
+          "reachable_non_multiple_3d_slice_view",
+          lambda: torch.arange(10.0).view(2, 5)[:, :4].view(2, 2, 2),
+      ),
+      # Reachable via strided slice + unflatten (PyTorch test_as_strided.py):
+      # shape (2, 2), strides (6, 3). Raises on non-unit step before general
+      # view decomposition and thereafter because its inferred [2, 6] 2-D base
+      # exceeds the 10-element storage.
+      # TODO(b/582377587): Support via 1-D strided slice + view follow-up.
+      (
+          "reachable_storage_exceeding_2d_strided",
+          lambda: torch.arange(10.0)[::3].unflatten(0, (2, 2)),
+      ),
+  )
+  def test_decompose_reachable_unsupported_size10_layouts(
+      self, make_view: Callable[[], torch.Tensor]
+  ):
+    """Tests the 2/54 reachable test_as_strided size-10 layouts that raise."""
+    view = make_view()
+    with self.assertRaisesRegex(  # ASSERT_RAISES_OK=Unit test.
+        NotImplementedError, "Unsupported view decomposition"
+    ):
+      view_decomposition.decompose_into_view_sequence(view)
+    with self.assertRaisesRegex(  # ASSERT_RAISES_OK=Unit test.
+        NotImplementedError, "Unsupported view decomposition"
+    ):
+      view_decomposition.get_base_tensor(view)
+
+  @parameterized.named_parameters(*(
+      (
+          f"s{'x'.join(map(str, sizes))}_st{'x'.join(map(str, strides))}",
+          sizes,
+          strides,
+      )
+      for sizes, strides in _AS_STRIDED_SIZE10_SUPPORTED_STATES
+  ))
+  @absltest.skip("TODO(b/582377587): Enable with general view decomposition.")
+  def test_decompose_as_strided_size10_supported_reachable_layouts(
+      self, sizes: tuple[int, ...], strides: tuple[int, ...]
+  ):
+    """Tests all 52/54 supported reachable PyTorch test_as_strided layouts."""
+    view = torch.arange(10.0).as_strided(sizes, strides)
+    if not view_decomposition.needs_view_decomposition(view):
+      self.assertTrue(view.is_contiguous())
+      self.assertIsNone(view_decomposition.decompose_into_view_sequence(view))
+    else:
+      self._assert_view_replay(view)
 
 
 def _storage_numel(tensor: torch.Tensor) -> int:
