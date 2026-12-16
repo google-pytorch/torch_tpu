@@ -17,9 +17,12 @@
 #include "csrc/eager/tpu_graph.h"
 
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <exception>
 #include <fstream>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <sstream>
@@ -43,13 +46,22 @@
 #include "ATen/core/GraphImplInterface.h"
 #endif
 #include "ATen/core/TensorBody.h"
+#include "ATen/ops/zeros.h"
+#include "c10/core/Allocator.h"
+#include "c10/core/DispatchKey.h"
+#include "c10/core/DispatchKeySet.h"
+#include "c10/core/ScalarType.h"
+#include "c10/core/ScalarTypeToTypeMeta.h"
 #include "c10/core/Storage.h"
+#include "c10/core/StorageImpl.h"
 #include "c10/core/Stream.h"
 #include "c10/core/TensorImpl.h"
 #include "c10/util/Exception.h"
 #include "c10/util/intrusive_ptr.h"
 #include "csrc/common/cache_key.h"
+#include "csrc/common/compilation.h"
 #include "csrc/common/compilation_cache.h"
+#include "csrc/common/compilation_spec.h"
 #include "csrc/common/compile_options_key.h"
 #include "csrc/common/dimension_types.h"
 #include "csrc/common/error_utils.h"
@@ -58,10 +70,14 @@
 #include "csrc/common/unbounded_dynamic_kernel_registry.h"
 #include "csrc/common/utils.h"
 #include "csrc/eager/current_stream.h"
+#include "csrc/eager/device_assignment.h"
 #include "csrc/eager/device_buffer.h"
 #include "csrc/eager/device_buffer_utils.h"
+#include "csrc/eager/device_gen_impl.h"
 #include "csrc/eager/eager_mode.h"
 #include "csrc/eager/events_queue.h"
+#include "csrc/eager/graph_capture_storage.h"
+#include "csrc/eager/host_allocator.h"
 #include "csrc/eager/materialize.h"
 #include "csrc/eager/op_dispatcher.h"
 #include "csrc/eager/structured_log_buffer.h"
@@ -116,6 +132,21 @@ absl::StatusOr<at::Tensor> CreateFloatTensor(absl::Span<const float> values) {
   return MakeTensor(std::move(buf), /*device_idx=*/0);
 }
 
+at::Tensor CreatePinnedHostFloatTensor(absl::Span<const float> values) {
+  const size_t nbytes = values.size() * sizeof(float);
+  c10::DataPtr ptr = GetTpuPinnedAllocator()->allocate(nbytes);
+  std::memcpy(ptr.get(), values.data(), nbytes);
+  c10::Storage storage(c10::make_intrusive<c10::StorageImpl>(
+      c10::StorageImpl::use_byte_size_t(), nbytes, std::move(ptr),
+      /*allocator=*/nullptr, /*resizable=*/false));
+  at::Tensor tensor(c10::make_intrusive<c10::TensorImpl>(
+      std::move(storage), c10::DispatchKeySet(c10::DispatchKey::CPU),
+      c10::scalarTypeToTypeMeta(at::kFloat)));
+  tensor.unsafeGetTensorImpl()->set_sizes_contiguous(
+      {static_cast<int64_t>(values.size())});
+  return tensor;
+}
+
 absl::Status AssignFloatTensor(at::Tensor& tensor,
                                absl::Span<const float> values) {
   const auto* raw = reinterpret_cast<const uint8_t*>(values.data());
@@ -141,7 +172,8 @@ absl::StatusOr<std::vector<float>> ReadFloatTensor(const at::Tensor& tensor) {
 
 absl::StatusOr<at::Tensor> CaptureDoubleOp(
     const at::Tensor& input, OpSplitMode split_mode = OpSplitMode::kNone,
-    OpParamCacheKeys param_keys = OpParamCacheKeys::Empty()) {
+    OpParamCacheKeys param_keys = OpParamCacheKeys::Empty(),
+    OpName op_name = OpName::kAdd, DeviceAssignment device_assignment = {}) {
   TT_ASSIGN_OR_RETURN(DeviceBufferRef in_buf, GetBuffer(input));
   Shape out_shape(CopyIntVector(in_buf.dimensions()), in_buf.element_type());
   auto op_builder = [](mlir::MlirBuilder&, absl::Span<mlir::MlirOp> inputs)
@@ -152,12 +184,13 @@ absl::StatusOr<at::Tensor> CaptureDoubleOp(
   };
   TT_ASSIGN_OR_RETURN(std::vector<DeviceBufferRef> results,
                       internal::CreateDeferredDeviceBufferList({
-                          .op_name = OpName::kAdd,
+                          .op_name = op_name,
                           .op_builder = std::move(op_builder),
                           .op_param_cache_keys = std::move(param_keys),
                           .inputs = {std::move(in_buf)},
                           .output_shapes = {std::move(out_shape)},
                           .split_mode = split_mode,
+                          .device_assignment = std::move(device_assignment),
                       }));
   return MakeTensor(std::move(results[0]), /*device_idx=*/0);
 }
@@ -313,6 +346,233 @@ TEST_F(TpuGraphTest,
                   testing::HasSubstr("capture stream state was cleared")));
   TT_ASSERT_OK_AND_ASSIGN(const DeviceBufferRef restored_x, GetBaseBuffer(x));
   EXPECT_EQ(restored_x, init_x);
+}
+
+TEST_F(TpuGraphTest,
+       StaleCaptureCleanupAfterClearAllStreamsPreservesNewCaptureRngSteps) {
+  ScopedPythonContextCapturer capturer(OpName::kAdd);
+  TT_ASSERT_OK_AND_ASSIGN(at::Generator gen_holder,
+                          MakeDeviceGenerator(/*idx=*/0));
+  auto* gen = gen_holder.get<EagerModeDeviceGeneratorImpl>();
+  ASSERT_NE(gen, nullptr);
+  ASSERT_TRUE(gen->DeviceStateTensor().defined());
+
+  const c10::StreamId capture_stream = NextStreamId(/*device_index=*/0);
+  const StreamId prev_stream =
+      ExchangeCurrentStreamId(/*device_index=*/0, capture_stream);
+  const absl::Cleanup restore_stream = [prev_stream] {
+    ExchangeCurrentStreamId(/*device_index=*/0, prev_stream);
+  };
+
+  auto stale_graph = std::make_unique<TpuGraphImpl>();
+  stale_graph->capture_begin(/*pool=*/{0, 0}, at::GraphCaptureMode::Default);
+  ASSERT_EQ(
+      gen->AdvanceDeviceStateTensor(/*num_elements=*/128, /*bit_width=*/32),
+      absl::OkStatus());
+
+  ClearAllStreams();
+
+  TpuGraphImpl fresh_graph;
+  fresh_graph.capture_begin(/*pool=*/{0, 0}, at::GraphCaptureMode::Default);
+  const at::Tensor base_state = gen->DeviceStateTensor();
+  TT_ASSERT_OK_AND_ASSIGN(const DeviceBufferRef base_ref_before,
+                          PeekBaseBuffer(base_state));
+  EXPECT_FALSE(base_ref_before.is_deferred());
+  ASSERT_EQ(
+      gen->AdvanceDeviceStateTensor(/*num_elements=*/128, /*bit_width=*/32),
+      absl::OkStatus());
+  ASSERT_EQ(
+      gen->AdvanceDeviceStateTensor(/*num_elements=*/128, /*bit_width=*/32),
+      absl::OkStatus());
+
+  // Destroying the stale pre-ClearAllStreams graph while `fresh_graph` is
+  // actively capturing must not clear `fresh_graph`'s accumulated RNG steps.
+  stale_graph.reset();
+
+  TT_ASSERT_OK_AND_ASSIGN(const DeviceBufferRef base_ref_after,
+                          PeekBaseBuffer(base_state));
+  EXPECT_NE(base_ref_after, base_ref_before);
+  EXPECT_FALSE(base_ref_after.is_deferred());
+  EXPECT_THAT(base_ref_after.AwaitBuffer().status(),
+              absl_testing::StatusIs(error::kFailedPrecondition));
+
+  TT_ASSERT_OK_AND_ASSIGN(const DeviceBufferRef shifted_after_stale_cleanup,
+                          PeekBaseBuffer(gen->DeviceStateTensor()));
+  EXPECT_NE(shifted_after_stale_cleanup, base_ref_after);
+  EXPECT_TRUE(shifted_after_stale_cleanup.is_deferred());
+  ASSERT_NE(shifted_after_stale_cleanup.deferred_op().get(), nullptr);
+  EXPECT_EQ(shifted_after_stale_cleanup.deferred_op()->split_mode(),
+            OpSplitMode::kNone);
+  EXPECT_TRUE(
+      shifted_after_stale_cleanup.deferred_op()->op_param_cache_keys().empty());
+  ASSERT_THAT(shifted_after_stale_cleanup.deferred_op()->inputs(),
+              testing::SizeIs(2));
+  EXPECT_EQ(shifted_after_stale_cleanup.deferred_op()->inputs()[0],
+            base_ref_after);
+  EXPECT_FALSE(
+      shifted_after_stale_cleanup.deferred_op()->inputs()[1].is_deferred());
+
+  fresh_graph.capture_end();
+  EXPECT_EQ(gen->get_offset(), 0u);
+
+  fresh_graph.replay();
+  // 256 32-bit elements = 8192 bits = 64 Philox steps (distinct from
+  // stale_graph's 128 * 32 / 128 = 32 steps).
+  EXPECT_EQ(gen->get_offset(), 64u);
+}
+
+TEST_F(TpuGraphTest,
+       CrossDeviceDeviceStateTensorDuringCaptureFailsWithoutRecording) {
+  ScopedPythonContextCapturer capturer(OpName::kAdd);
+  TT_ASSERT_OK_AND_ASSIGN(at::Generator gen_holder,
+                          MakeDeviceGenerator(/*idx=*/0));
+  auto* gen = gen_holder.get<EagerModeDeviceGeneratorImpl>();
+  ASSERT_NE(gen, nullptr);
+  ASSERT_TRUE(gen->DeviceStateTensor().defined());
+
+  const c10::StreamId capture_stream = NextStreamId(/*device_index=*/0);
+  const StreamId prev_stream =
+      ExchangeCurrentStreamId(/*device_index=*/0, capture_stream);
+  const absl::Cleanup restore_stream = [prev_stream] {
+    ExchangeCurrentStreamId(/*device_index=*/0, prev_stream);
+  };
+
+  auto expect_cross_device_state_fails = [gen] {
+    const DeviceIndex prev_device = ExchangeCurrentDeviceIndex(1);
+    const absl::Cleanup restore_device = [prev_device] {
+      ExchangeCurrentDeviceIndex(prev_device);
+    };
+    try {
+      [[maybe_unused]] const at::Tensor unused = gen->DeviceStateTensor();
+      FAIL() << "Expected DeviceStateTensor() to fail on non-capturing device";
+    } catch (const TtError& e) {
+      EXPECT_THAT(e.status(),
+                  absl_testing::StatusIs(error::kPythonNotImplementedError,
+                                         testing::HasSubstr("device 1")));
+    }
+  };
+
+  {
+    TpuGraphImpl graph;
+    graph.capture_begin(/*pool=*/{0, 0}, at::GraphCaptureMode::Default);
+    ASSERT_EQ(
+        gen->AdvanceDeviceStateTensor(/*num_elements=*/128, /*bit_width=*/32),
+        absl::OkStatus());
+    expect_cross_device_state_fails();
+    // Drain directly before aborting at scope exit to verify the failed call
+    // queued no captured device work; a fresh capture below then exercises
+    // normal `capture_end()` + `replay()`.
+    const std::vector<StreamWork> drained =
+        DrainCapturedDeviceWork(/*device_index=*/0);
+    ASSERT_EQ(drained.size(), 1u);
+    EXPECT_EQ(drained[0].stream_id, capture_stream);
+    EXPECT_THAT(drained[0].work_items, testing::IsEmpty());
+  }
+  EXPECT_EQ(gen->get_offset(), 0u);
+
+  TpuGraphImpl graph;
+  graph.capture_begin(/*pool=*/{0, 0}, at::GraphCaptureMode::Default);
+  ASSERT_EQ(
+      gen->AdvanceDeviceStateTensor(/*num_elements=*/128, /*bit_width=*/32),
+      absl::OkStatus());
+  expect_cross_device_state_fails();
+  graph.capture_end();
+  graph.replay();
+  EXPECT_EQ(gen->get_offset(), 32u);
+}
+
+TEST_F(TpuGraphTest, CapturedRngStepShiftsShareCompilationAcrossSplitSegments) {
+  ScopedPythonContextCapturer capturer(OpName::kAdd);
+  TT_ASSERT_OK_AND_ASSIGN(at::Generator gen_holder,
+                          MakeDeviceGenerator(/*idx=*/0));
+  auto* gen = gen_holder.get<EagerModeDeviceGeneratorImpl>();
+  ASSERT_NE(gen, nullptr);
+  ASSERT_TRUE(gen->DeviceStateTensor().defined());
+
+  const c10::StreamId capture_stream = NextStreamId(/*device_index=*/0);
+  const StreamId prev_stream =
+      ExchangeCurrentStreamId(/*device_index=*/0, capture_stream);
+  const absl::Cleanup restore_stream = [prev_stream] {
+    ExchangeCurrentStreamId(/*device_index=*/0, prev_stream);
+  };
+
+  auto capture_split_shifts = [&](const int64_t elements_per_step) {
+    TpuGraphImpl graph;
+    std::vector<at::Tensor> retained_outputs;
+    graph.capture_begin(/*pool=*/{0, 0}, at::GraphCaptureMode::Default);
+    ASSERT_EQ(gen->AdvanceDeviceStateTensor(elements_per_step,
+                                            /*bit_width=*/32),
+              absl::OkStatus());
+    TT_ASSERT_OK_AND_ASSIGN(
+        at::Tensor shifted_1,
+        CaptureDoubleOp(gen->DeviceStateTensor(), OpSplitMode::kSplitBoth));
+    retained_outputs.push_back(std::move(shifted_1));
+    ASSERT_EQ(gen->AdvanceDeviceStateTensor(elements_per_step,
+                                            /*bit_width=*/32),
+              absl::OkStatus());
+    TT_ASSERT_OK_AND_ASSIGN(
+        at::Tensor shifted_2,
+        CaptureDoubleOp(gen->DeviceStateTensor(), OpSplitMode::kSplitBoth));
+    retained_outputs.push_back(std::move(shifted_2));
+    ASSERT_EQ(gen->AdvanceDeviceStateTensor(elements_per_step,
+                                            /*bit_width=*/32),
+              absl::OkStatus());
+    graph.capture_end();
+    graph.replay();
+  };
+
+  // Warm up fused and standalone `kRngStateUpdate` executables across split
+  // capture segments (`128` 32-bit elements => 32 Philox steps per op).
+  capture_split_shifts(/*elements_per_step=*/128);
+  const int64_t compilations_after_warmup =
+      CompilationCache::GetInstance().GetCacheStats().num_compilations;
+
+  // Unseen cumulative offsets (`256` 32-bit elements/step => cumulative offsets
+  // 64, 128, and 192) must reuse the cached runtime-delta executables without
+  // recompiling.
+  capture_split_shifts(/*elements_per_step=*/256);
+  EXPECT_EQ(CompilationCache::GetInstance().GetCacheStats().num_compilations,
+            compilations_after_warmup);
+  EXPECT_EQ(gen->get_offset(), 288u);
+}
+
+TEST_F(TpuGraphTest,
+       AdvanceDeviceStateTensorValidatesOverflowBeforeInstallingPlaceholder) {
+  ScopedPythonContextCapturer capturer(OpName::kAdd);
+  TT_ASSERT_OK_AND_ASSIGN(at::Generator gen_holder,
+                          MakeDeviceGenerator(/*idx=*/0));
+  auto* gen = gen_holder.get<EagerModeDeviceGeneratorImpl>();
+  ASSERT_NE(gen, nullptr);
+  const at::Tensor base_state = gen->DeviceStateTensor();
+  ASSERT_TRUE(base_state.defined());
+
+  EXPECT_THAT(gen->AdvanceDeviceStateTensor(std::numeric_limits<int64_t>::max(),
+                                            /*bit_width=*/64),
+              testing::Not(absl_testing::IsOk()));
+
+  const c10::StreamId capture_stream = NextStreamId(/*device_index=*/0);
+  const StreamId prev_stream =
+      ExchangeCurrentStreamId(/*device_index=*/0, capture_stream);
+  const absl::Cleanup restore_stream = [prev_stream] {
+    ExchangeCurrentStreamId(/*device_index=*/0, prev_stream);
+  };
+
+  TpuGraphImpl graph;
+  graph.capture_begin(/*pool=*/{0, 0}, at::GraphCaptureMode::Default);
+  TT_ASSERT_OK_AND_ASSIGN(const DeviceBufferRef ref_before,
+                          PeekBaseBuffer(base_state));
+  EXPECT_THAT(gen->AdvanceDeviceStateTensor(std::numeric_limits<int64_t>::max(),
+                                            /*bit_width=*/64),
+              testing::Not(absl_testing::IsOk()));
+  TT_ASSERT_OK_AND_ASSIGN(const DeviceBufferRef ref_after,
+                          PeekBaseBuffer(base_state));
+  EXPECT_EQ(ref_after, ref_before);
+
+  ASSERT_EQ(gen->AdvanceDeviceStateTensor(/*num_elements=*/0, /*bit_width=*/32),
+            absl::OkStatus());
+  graph.capture_end();
+  graph.replay();
+  EXPECT_EQ(gen->get_offset(), 0u);
 }
 
 TEST_F(TpuGraphTest, ConstantWriteSourcePinnedAgainstAutodonation) {
@@ -756,6 +1016,365 @@ TEST_F(TpuGraphTest, NonZeroPoolWarnsOnceAndExperimentalWarningEmitted) {
                 testing::Contains(testing::StartsWith(
                     "//TorchTpu/ApiStage/ExperimentalApi// ")));
   }
+}
+
+absl::StatusOr<SharedLoadedExecutableWithMetadata> CompileDoubleExecutable() {
+  TT_ASSIGN_OR_RETURN(
+      const DeviceBufferRef placeholder_in,
+      DeviceBufferList::CreatePlaceholder({2}, mlir::ElementType::F32));
+  auto probe_builder = [](mlir::MlirBuilder&, absl::Span<mlir::MlirOp> inputs)
+      -> absl::StatusOr<DynamicMlirOpResults> {
+    return DynamicMlirOpResults{mlir::stablehlo::Add(inputs[0], inputs[0])};
+  };
+  TT_ASSIGN_OR_RETURN(
+      const std::vector<DeviceBufferRef> probe_refs,
+      DeviceBufferList::CreateDeferred(
+          OpName::kAdd, std::move(probe_builder), {placeholder_in},
+          OpParamCacheKeys::Empty(), {Shape({2}, mlir::ElementType::F32)}));
+  TT_ASSIGN_OR_RETURN(const std::unique_ptr<Traversal> probe_tr,
+                      Traversal::Create({probe_refs[0]}));
+  TT_ASSIGN_OR_RETURN(
+      CompiledKernel kernel,
+      probe_tr->Compile(GetCompilationSpec(CompilationMode::kFastCompile),
+                        UnboundedKernelPolicy::kDisallow));
+  return kernel.fixed_shape_kernel.get();
+}
+
+TEST_F(TpuGraphTest,
+       DebugDumpIncludesLiveHostCopyBetweenStagesAndOmitsDeadHostCopy) {
+  ScopedPythonContextCapturer capturer(OpName::kAdd);
+  TT_ASSERT_OK_AND_ASSIGN(at::Tensor x, CreateFloatTensor({1.0f, 2.0f}));
+  at::Tensor live_host = CreatePinnedHostFloatTensor({1.0f, 1.0f});
+  const at::Tensor dead_host =
+      at::zeros({2}, at::TensorOptions().dtype(at::kFloat));
+
+  const c10::StreamId capture_stream = NextStreamId(/*device_index=*/0);
+  const StreamId prev_stream =
+      ExchangeCurrentStreamId(/*device_index=*/0, capture_stream);
+  const absl::Cleanup restore_stream = [prev_stream] {
+    ExchangeCurrentStreamId(/*device_index=*/0, prev_stream);
+  };
+
+  TT_ASSERT_OK_AND_ASSIGN(SharedLoadedExecutableWithMetadata executable,
+                          CompileDoubleExecutable());
+
+  TpuGraphImpl graph;
+  graph.enable_debug_mode();
+  graph.capture_begin(/*pool=*/{0, 0}, at::GraphCaptureMode::Default);
+  TT_ASSERT_OK_AND_ASSIGN(DeviceBufferRef x_buf, GetBaseBuffer(x));
+  TT_ASSERT_OK_AND_ASSIGN(
+      std::vector<DeviceBufferRef> stage0_outs,
+      EnqueueExecutable(std::move(executable), {std::move(x_buf)},
+                        "stage0_precompiled"));
+  ASSERT_EQ(stage0_outs.size(), 1);
+  const at::Tensor stage0_out =
+      MakeTensor(std::move(stage0_outs[0]), /*device_idx=*/0);
+  TT_ASSERT_OK_AND_ASSIGN(
+      DeviceBufferRef live_host_ref,
+      CreateCapturedHostInput(live_host, /*device_index=*/0));
+  TT_ASSERT_OK_AND_ASSIGN(
+      DeviceBufferRef dead_host_ref,
+      CreateCapturedHostInput(dead_host, /*device_index=*/0));
+  (void)dead_host_ref;
+  const at::Tensor live_host_tensor =
+      MakeTensor(std::move(live_host_ref), /*device_idx=*/0);
+  TT_ASSERT_OK_AND_ASSIGN(at::Tensor stage1_out,
+                          CaptureAddOp(stage0_out, live_host_tensor));
+  graph.capture_end();
+
+  const std::string dump_path =
+      absl::StrCat(testing::TempDir(), "/host_copy_timeline_dump.mlir");
+  graph.debug_dump(dump_path);
+  const std::string dump_text = ReadFileContents(dump_path);
+
+  const size_t stage0_pos = dump_text.find("// Stage 0 of 2\n");
+  const size_t host_copy_pos = dump_text.find("// Host copy: input ");
+  const size_t stage1_pos = dump_text.find("\n// -----\n// Stage 1 of 2\n");
+  ASSERT_NE(stage0_pos, std::string::npos) << dump_text;
+  ASSERT_NE(host_copy_pos, std::string::npos) << dump_text;
+  ASSERT_NE(stage1_pos, std::string::npos) << dump_text;
+  EXPECT_LT(stage0_pos, host_copy_pos);
+  EXPECT_LT(host_copy_pos, stage1_pos);
+  EXPECT_EQ(dump_text.find("// Host copy: input ", host_copy_pos + 1),
+            std::string::npos)
+      << dump_text;
+
+  // Replaying also proves dead unpinned `dead_host` was omitted from `inputs_`.
+  graph.replay();
+  TT_ASSERT_OK_AND_ASSIGN(std::vector<float> vals1,
+                          ReadFloatTensor(stage1_out));
+  EXPECT_THAT(vals1, testing::ElementsAre(3.0f, 5.0f));
+
+  ASSERT_EQ(AssignFloatTensor(x, {3.0f, 4.0f}), absl::OkStatus());
+  live_host.fill_(10.0f);
+  graph.replay();
+  TT_ASSERT_OK_AND_ASSIGN(std::vector<float> vals2,
+                          ReadFloatTensor(stage1_out));
+  EXPECT_THAT(vals2, testing::ElementsAre(16.0f, 18.0f));
+}
+
+TEST_F(TpuGraphTest, DeadOpsPrunedWhileSideEffectingChainRetained) {
+  ScopedPythonContextCapturer capturer(OpName::kAdd);
+  TT_ASSERT_OK_AND_ASSIGN(at::Tensor live_in, CreateFloatTensor({1.0f, 2.0f}));
+  TT_ASSERT_OK_AND_ASSIGN(at::Tensor dead_in, CreateFloatTensor({3.0f, 4.0f}));
+  TT_ASSERT_OK_AND_ASSIGN(at::Tensor side_in, CreateFloatTensor({5.0f, 6.0f}));
+
+  const c10::StreamId capture_stream = NextStreamId(/*device_index=*/0);
+  const StreamId prev_stream =
+      ExchangeCurrentStreamId(/*device_index=*/0, capture_stream);
+  const absl::Cleanup restore_stream = [prev_stream] {
+    ExchangeCurrentStreamId(/*device_index=*/0, prev_stream);
+  };
+
+  TT_ASSERT_OK_AND_ASSIGN(SharedLoadedExecutableWithMetadata executable,
+                          CompileDoubleExecutable());
+
+  TpuGraphImpl graph(at::GraphImplArgs{.keep_graph = true});
+  graph.capture_begin(/*pool=*/{0, 0}, at::GraphCaptureMode::Default);
+  std::optional<at::Tensor> stage1_out_tensor;
+  {
+    // Flush Segment 0 while dead ops and unreferenced constant/empty tensors
+    // are still live so `CollectDeferredOpsForGraphBreakLocked` retains them
+    // across the graph break, exercising cross-segment backward pruning and
+    // skipping empty Segment 0 before the PrecompiledCaptureSegment.
+    TT_ASSERT_OK_AND_ASSIGN(at::Tensor dead1,
+                            CaptureDoubleOp(dead_in, OpSplitMode::kSplitAfter));
+    TT_ASSERT_OK_AND_ASSIGN(at::Tensor dead2,
+                            CaptureDoubleOp(dead1, OpSplitMode::kSplitAfter));
+    const std::vector<float> dead_const_vals = {7.0f, 7.0f};
+    const auto* raw_const =
+        reinterpret_cast<const char*>(dead_const_vals.data());
+    std::vector<char> dead_const_bytes(
+        raw_const, raw_const + dead_const_vals.size() * sizeof(float));
+    TT_ASSERT_OK_AND_ASSIGN(
+        DeviceBufferRef dead_const_ref,
+        CreateConstantDeviceBufferRef(std::move(dead_const_bytes), {2},
+                                      mlir::ElementType::F32));
+    const at::Tensor dead_const =
+        MakeTensor(std::move(dead_const_ref), /*device_idx=*/0);
+    TT_ASSERT_OK_AND_ASSIGN(
+        at::Tensor dead_const_op,
+        CaptureDoubleOp(dead_const, OpSplitMode::kSplitAfter));
+    TT_ASSERT_OK_AND_ASSIGN(
+        DeviceBufferRef dead_empty_ref,
+        CreateEmptyDeviceBufferRef({2, 3}, mlir::ElementType::F32));
+    const at::Tensor dead_empty =
+        MakeTensor(std::move(dead_empty_ref), /*device_idx=*/0);
+    TT_ASSERT_OK_AND_ASSIGN(
+        at::Tensor dead_empty_op,
+        CaptureDoubleOp(dead_empty, OpSplitMode::kSplitAfter));
+
+    TT_ASSERT_OK_AND_ASSIGN(DeviceBufferRef live_in_buf,
+                            GetBaseBuffer(live_in));
+    TT_ASSERT_OK_AND_ASSIGN(
+        std::vector<DeviceBufferRef> stage0_outs,
+        EnqueueExecutable(executable, {std::move(live_in_buf)},
+                          "stage0_precompiled"));
+    ASSERT_EQ(stage0_outs.size(), 1);
+    const at::Tensor stage0_out =
+        MakeTensor(std::move(stage0_outs[0]), /*device_idx=*/0);
+
+    // Consume `dead1` in Segment 2 and flush Segment 2 via another
+    // precompiled call while `dead_cross_cons` is live so cross-segment
+    // backward pruning is required to drop `dead1` in Segment 0.
+    TT_ASSERT_OK_AND_ASSIGN(at::Tensor dead_cross_cons,
+                            CaptureDoubleOp(dead1, OpSplitMode::kSplitAfter));
+    TT_ASSERT_OK_AND_ASSIGN(DeviceBufferRef stage0_out_buf,
+                            GetBaseBuffer(stage0_out));
+    TT_ASSERT_OK_AND_ASSIGN(
+        std::vector<DeviceBufferRef> stage1_outs,
+        EnqueueExecutable(std::move(executable), {std::move(stage0_out_buf)},
+                          "stage1_precompiled"));
+    ASSERT_EQ(stage1_outs.size(), 1);
+    stage1_out_tensor = MakeTensor(std::move(stage1_outs[0]), /*device_idx=*/0);
+    (void)dead2;
+    (void)dead_const_op;
+    (void)dead_empty_op;
+    (void)dead_cross_cons;
+  }
+  {
+    TT_ASSERT_OK_AND_ASSIGN(at::Tensor side_dep,
+                            CaptureDoubleOp(side_in, OpSplitMode::kSplitAfter));
+    TT_ASSERT_OK_AND_ASSIGN(at::Tensor side_eff,
+                            CaptureDoubleOp(side_dep, OpSplitMode::kSplitAfter,
+                                            OpParamCacheKeys::Empty(),
+                                            OpName::kDistributedAllReduce));
+    (void)side_eff;
+  }
+  TT_ASSERT_OK_AND_ASSIGN(at::Tensor live_out,
+                          CaptureDoubleOp(*stage1_out_tensor));
+  stage1_out_tensor.reset();
+  graph.capture_end();
+
+  const std::string dump_path =
+      absl::StrCat(testing::TempDir(), "/pruned_dead_ops_graph_dump.mlir");
+  graph.debug_dump(dump_path);
+  const std::string mlir = ReadFileContents(dump_path);
+  EXPECT_THAT(
+      mlir, testing::StartsWith("// Stage 0 of 5\n// Precompiled executable:"));
+  EXPECT_THAT(mlir,
+              testing::HasSubstr(
+                  "\n// -----\n// Stage 1 of 5\n// Precompiled executable:"));
+  EXPECT_THAT(mlir, testing::HasSubstr("\n// -----\n// Stage 2 of 5\n"));
+  EXPECT_THAT(mlir, testing::HasSubstr("\n// -----\n// Stage 3 of 5\n"));
+  EXPECT_THAT(mlir, testing::HasSubstr("\n// -----\n// Stage 4 of 5\n"));
+  EXPECT_THAT(mlir, testing::Not(testing::HasSubstr("Stage 5 of")));
+  EXPECT_THAT(mlir, testing::Not(testing::HasSubstr("2x3xf32")));
+  EXPECT_THAT(mlir, testing::Not(testing::HasSubstr("7.0")));
+
+  // `dead_in` was pruned from captured graph inputs, so marking its buffer as
+  // host-pinned after capture still lets replay succeed.
+  TT_ASSERT_OK_AND_ASSIGN(at::Tensor replacement,
+                          CreateFloatTensor({7.0f, 8.0f}));
+  TT_ASSERT_OK_AND_ASSIGN(DeviceBufferRef pinned_buf,
+                          GetBaseBuffer(replacement));
+  pinned_buf.set_is_pinned_host();
+  ASSERT_EQ(AssignBufferToAtTensor(pinned_buf, dead_in), absl::OkStatus());
+  graph.replay();
+  TT_ASSERT_OK_AND_ASSIGN(std::vector<float> vals, ReadFloatTensor(live_out));
+  EXPECT_THAT(vals, testing::ElementsAre(8.0f, 16.0f));
+
+  // `side_in` stayed live via the retained side-effecting chain.
+  ASSERT_EQ(AssignBufferToAtTensor(pinned_buf, side_in), absl::OkStatus());
+  EXPECT_THAT(
+      [&] { graph.replay(); },
+      testing::ThrowsMessage<std::exception>(testing::HasSubstr(
+          "input tensor's host-pinning placement changed after capture")));
+}
+
+TEST_F(TpuGraphTest,
+       SideEffectingCollectivesAndMultiDeviceOpsRetainedWhenOutputUnused) {
+  ScopedPythonContextCapturer capturer(OpName::kAdd);
+  TT_ASSERT_OK_AND_ASSIGN(at::Tensor ragged_in,
+                          CreateFloatTensor({1.0f, 2.0f}));
+  TT_ASSERT_OK_AND_ASSIGN(at::Tensor pallas_in,
+                          CreateFloatTensor({3.0f, 4.0f}));
+  TT_ASSERT_OK_AND_ASSIGN(at::Tensor local_da_in,
+                          CreateFloatTensor({1.0f, 2.0f, 3.0f, 4.0f}));
+  TT_ASSERT_OK_AND_ASSIGN(at::Tensor global_da_in,
+                          CreateFloatTensor({1.0f, 2.0f, 3.0f, 4.0f, 5.0f}));
+
+  const c10::StreamId capture_stream = NextStreamId(/*device_index=*/0);
+  const StreamId prev_stream =
+      ExchangeCurrentStreamId(/*device_index=*/0, capture_stream);
+  const absl::Cleanup restore_stream = [prev_stream] {
+    ExchangeCurrentStreamId(/*device_index=*/0, prev_stream);
+  };
+
+  TT_ASSERT_OK_AND_ASSIGN(SharedLoadedExecutableWithMetadata executable,
+                          CompileDoubleExecutable());
+  TT_ASSERT_OK_AND_ASSIGN(at::Tensor live_in, CreateFloatTensor({5.0f, 6.0f}));
+
+  // Case 1: Unreferenced `kRaggedAllToAll` and a Pallas custom kernel with a
+  // fixed device assignment dropped before a graph break stay alive across
+  // both `events_queue` and `PropagateEagerSegmentLiveness`, keeping their
+  // inputs live.
+  {
+    TpuGraphImpl graph;
+    graph.capture_begin(/*pool=*/{0, 0}, at::GraphCaptureMode::Default);
+    {
+      TT_ASSERT_OK_AND_ASSIGN(
+          at::Tensor ragged_unused,
+          CaptureDoubleOp(ragged_in, OpSplitMode::kSplitAfter,
+                          OpParamCacheKeys::Empty(), OpName::kRaggedAllToAll));
+      TT_ASSERT_OK_AND_ASSIGN(
+          at::Tensor pallas_unused,
+          CaptureDoubleOp(pallas_in, OpSplitMode::kSplitAfter,
+                          OpParamCacheKeys::Empty(), OpName::kCustomKernel,
+                          DeviceAssignment(/*local=*/{}, /*global=*/{},
+                                           /*contains_pallas_kernel=*/true)));
+      (void)ragged_unused;
+      (void)pallas_unused;
+    }
+    TT_ASSERT_OK_AND_ASSIGN(DeviceBufferRef live_in_buf,
+                            GetBaseBuffer(live_in));
+    TT_ASSERT_OK_AND_ASSIGN(
+        std::vector<DeviceBufferRef> outs,
+        EnqueueExecutable(executable, {std::move(live_in_buf)},
+                          "precompiled_after_side_effects"));
+    ASSERT_EQ(outs.size(), 1);
+    const at::Tensor live_out =
+        MakeTensor(std::move(outs[0]), /*device_idx=*/0);
+    graph.capture_end();
+
+    graph.replay();
+    TT_ASSERT_OK_AND_ASSIGN(std::vector<float> vals, ReadFloatTensor(live_out));
+    EXPECT_THAT(vals, testing::ElementsAre(10.0f, 12.0f));
+
+    TT_ASSERT_OK_AND_ASSIGN(const DeviceBufferRef orig_ragged_buf,
+                            GetBaseBuffer(ragged_in));
+    TT_ASSERT_OK_AND_ASSIGN(at::Tensor replacement,
+                            CreateFloatTensor({7.0f, 8.0f}));
+    TT_ASSERT_OK_AND_ASSIGN(DeviceBufferRef pinned_buf,
+                            GetBaseBuffer(replacement));
+    pinned_buf.set_is_pinned_host();
+    ASSERT_EQ(AssignBufferToAtTensor(pinned_buf, ragged_in), absl::OkStatus());
+    EXPECT_THAT(
+        [&] { graph.replay(); },
+        testing::ThrowsMessage<std::exception>(testing::HasSubstr(
+            "input tensor's host-pinning placement changed after capture")));
+
+    // Restore `ragged_in` and confirm positive replay before pinning
+    // `pallas_in`, so the `pallas_in` check cannot pass on `ragged_in`'s error.
+    ASSERT_EQ(AssignBufferToAtTensor(orig_ragged_buf, ragged_in),
+              absl::OkStatus());
+    graph.replay();
+
+    ASSERT_EQ(AssignBufferToAtTensor(pinned_buf, pallas_in), absl::OkStatus());
+    EXPECT_THAT(
+        [&] { graph.replay(); },
+        testing::ThrowsMessage<std::exception>(testing::HasSubstr(
+            "input tensor's host-pinning placement changed after capture")));
+  }
+
+  // Case 2: Unreferenced multi-device ops (`local.size() > 1` or
+  // `global.size() > 1`) are retained across graph breaks and backward liveness
+  // pruning, while pure single-device dead ops are still pruned.
+  TpuGraphImpl multi_device_graph;
+  multi_device_graph.enable_debug_mode();
+  multi_device_graph.capture_begin(/*pool=*/{0, 0},
+                                   at::GraphCaptureMode::Default);
+  {
+    TT_ASSERT_OK_AND_ASSIGN(
+        DeviceBufferRef dead_empty_ref,
+        CreateEmptyDeviceBufferRef({2, 3}, mlir::ElementType::F32));
+    const at::Tensor dead_empty =
+        MakeTensor(std::move(dead_empty_ref), /*device_idx=*/0);
+    TT_ASSERT_OK_AND_ASSIGN(
+        at::Tensor dead_op,
+        CaptureDoubleOp(dead_empty, OpSplitMode::kSplitAfter));
+    TT_ASSERT_OK_AND_ASSIGN(
+        at::Tensor local_da_unused,
+        CaptureDoubleOp(local_da_in, OpSplitMode::kSplitAfter,
+                        OpParamCacheKeys::Empty(), OpName::kCustomKernel,
+                        DeviceAssignment(/*local=*/{0, 1})));
+    TT_ASSERT_OK_AND_ASSIGN(
+        at::Tensor global_da_unused,
+        CaptureDoubleOp(global_da_in, OpSplitMode::kSplitAfter,
+                        OpParamCacheKeys::Empty(),
+                        OpName::kTorchTpuInternalWhileLoop,
+                        DeviceAssignment(/*local=*/{0}, /*global=*/{0, 1})));
+    (void)dead_op;
+    (void)local_da_unused;
+    (void)global_da_unused;
+  }
+  TT_ASSERT_OK_AND_ASSIGN(DeviceBufferRef live_in_buf, GetBaseBuffer(live_in));
+  TT_ASSERT_OK_AND_ASSIGN(
+      std::vector<DeviceBufferRef> outs,
+      EnqueueExecutable(std::move(executable), {std::move(live_in_buf)},
+                        "precompiled_end"));
+  ASSERT_EQ(outs.size(), 1);
+  const at::Tensor live_out = MakeTensor(std::move(outs[0]), /*device_idx=*/0);
+  (void)live_out;
+  multi_device_graph.capture_end();
+
+  const std::string dump_path =
+      absl::StrCat(testing::TempDir(), "/multi_device_side_effect_dump.mlir");
+  multi_device_graph.debug_dump(dump_path);
+  const std::string mlir = ReadFileContents(dump_path);
+  EXPECT_THAT(mlir, testing::HasSubstr("4xf32"));
+  EXPECT_THAT(mlir, testing::HasSubstr("5xf32"));
+  EXPECT_THAT(mlir, testing::Not(testing::HasSubstr("2x3xf32")));
 }
 
 #else  // !TT_TORCH_VERSION_GE(2, 12)

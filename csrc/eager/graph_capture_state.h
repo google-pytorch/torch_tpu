@@ -101,9 +101,9 @@ void ClearActiveGraphCaptureWithLock(absl::FunctionRef<void()> clear_streams);
 
 // Registers a callback invoked (after releasing the active-capture mutex)
 // whenever `ClearActiveGraphCaptureWithLock()` runs, receiving the capture ID
-// that was active if any. Used by `graph_capture_storage` to reset storage
-// tracking on `ClearAllStreams()` without introducing a BUILD cycle or
-// inverting lock order.
+// that was active if any. Used by subscribers such as `graph_capture_storage`
+// and `device_gen_impl` to reset capture tracking on `ClearAllStreams()`
+// without introducing a BUILD cycle or inverting lock order.
 void RegisterGraphCaptureClearHook(
     void (*hook)(std::optional<uint64_t> cleared_capture_id));
 
