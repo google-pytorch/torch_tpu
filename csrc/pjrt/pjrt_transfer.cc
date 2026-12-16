@@ -582,10 +582,8 @@ absl::StatusOr<PreparedRawDmaBuffer> PreparedRawDmaBuffer::Prepare(
   PJRT_Error* create_error =
       extension->PJRT_RawBuffer_CreateRawAliasOfBuffer(&create_args);
   if (create_error != nullptr) {
-    std::unique_ptr<PJRT_Error, pjrt::PJRT_ErrorDeleter> error_cleanup(
-        create_error, pjrt::MakeErrorDeleter(c_api));
-    return WrapXlaError(pjrt::PjrtErrorToStatus(create_error, c_api),
-                        "Failed to create raw alias of buffer");
+    return PjRtErrorToStatusWithContext(create_error, c_api,
+                                        "Failed to create raw alias of buffer");
   }
 
   return PreparedRawDmaBuffer(std::make_shared<Holder>(
@@ -612,10 +610,8 @@ absl::StatusOr<xla::Future<>> PreparedRawDmaBuffer::CopyDtoH(
   PJRT_Error* error =
       holder_->extension->PJRT_RawBuffer_CopyRawDeviceToHost(&args);
   if (error != nullptr) {
-    std::unique_ptr<PJRT_Error, pjrt::PJRT_ErrorDeleter> error_cleanup(
-        error, pjrt::MakeErrorDeleter(holder_->c_api));
-    return WrapXlaError(pjrt::PjrtErrorToStatus(error, holder_->c_api),
-                        "PJRT CopyRawDeviceToHost invocation failed");
+    return PjRtErrorToStatusWithContext(
+        error, holder_->c_api, "PJRT CopyRawDeviceToHost invocation failed");
   }
 
   auto [promise, future] = xla::MakePromise<void>();
@@ -648,10 +644,8 @@ absl::StatusOr<xla::Future<>> PreparedRawDmaBuffer::CopyHtoD(
   PJRT_Error* error =
       holder_->extension->PJRT_RawBuffer_CopyRawHostToDevice(&args);
   if (error != nullptr) {
-    std::unique_ptr<PJRT_Error, pjrt::PJRT_ErrorDeleter> error_cleanup(
-        error, pjrt::MakeErrorDeleter(holder_->c_api));
-    return WrapXlaError(pjrt::PjrtErrorToStatus(error, holder_->c_api),
-                        "PJRT CopyRawHostToDevice invocation failed");
+    return PjRtErrorToStatusWithContext(
+        error, holder_->c_api, "PJRT CopyRawHostToDevice invocation failed");
   }
 
   auto [promise, future] = xla::MakePromise<void>();
