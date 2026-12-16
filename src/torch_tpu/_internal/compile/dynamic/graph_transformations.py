@@ -226,22 +226,32 @@ class ScanInputsCreatePlaceholdersPass:
         )
 
 
-_LCE_BATCH_CHUNK_SIZE_ARG_INDEX = types.MappingProxyType({
-    "torch_nn._linear_cross_entropy_batch_chunked.default": 8,
-    "torch_nn._linear_cross_entropy_batch_chunked_no_reduction.default": 6,
-    "tpu._linear_cross_entropy_batch_chunked_no_reduction_backward.default": 7,
+_CHUNKED_LINEAR_BATCH_CHUNK_SIZE_ARGS = types.MappingProxyType({
+    "torch_nn._linear_cross_entropy_batch_chunked.default": (
+        8,
+        "batch_chunk_size",
+    ),
+    "torch_nn._linear_cross_entropy_batch_chunked_no_reduction.default": (
+        6,
+        "batch_chunk_size",
+    ),
+    "tpu._linear_cross_entropy_batch_chunked_no_reduction_backward.default": (
+        7,
+        "batch_chunk_size",
+    ),
+    "tpu._linear_cross_entropy.default": (9, "chunk_size"),
+    "tpu._linear_cross_entropy_backward.default": (10, "chunk_size"),
 })
 
 
-class HandleLinearCrossEntropyBatchChunkSizePass:
-  """Replaces symbolic batch_chunk_size in chunked linear_cross_entropy ops.
+class HandleChunkedLinearBatchChunkSizePass:
+  """Replaces symbolic chunk sizes in chunked linear LM-head ops.
 
-  Upstream `LinearCrossEntropyOptions.resolve_batch_chunk_size` derives
-  `batch_chunk_size` from symbolic `N`/`C` under dynamic shapes. Because
-  `batch_chunk_size` only controls the compile-time StableHLO loop tile size
-  (never mathematical outputs), replacing any SymInt `batch_chunk_size` with a
-  concrete positive int upper bound keeps the FX graph compatible with static
-  StableHLO loop bounds.
+  Under dynamic shapes, callers or options helpers can derive `batch_chunk_size`
+  or `chunk_size` from symbolic `N`/`C`. Because the chunk size only controls
+  the compile-time StableHLO loop tile size (never mathematical outputs),
+  replacing any SymInt chunk size with a concrete positive int upper bound keeps
+  the FX graph compatible with static StableHLO loop bounds.
   """
 
   def __init__(self, transform_context: GraphTransformContext):
@@ -254,22 +264,19 @@ class HandleLinearCrossEntropyBatchChunkSizePass:
     for node in graph_module.graph.nodes:
       if node.op != "call_function":
         continue
-      arg_idx = _LCE_BATCH_CHUNK_SIZE_ARG_INDEX.get(str(node.target))
-      if arg_idx is None:
+      spec = _CHUNKED_LINEAR_BATCH_CHUNK_SIZE_ARGS.get(str(node.target))
+      if spec is None:
         continue
+      arg_idx, kwarg_name = spec
       if arg_idx < len(node.args) and sym_utils.is_symint(node.args[arg_idx]):
         new_args = list(node.args)
         new_args[arg_idx] = self._resolve_concrete_chunk_size(
             node.args[arg_idx]
         )
         node.args = tuple(new_args)
-      elif "batch_chunk_size" in node.kwargs and sym_utils.is_symint(
-          node.kwargs["batch_chunk_size"]
-      ):
+      elif sym_utils.is_symint(kwarg_val := node.kwargs.get(kwarg_name)):
         new_kwargs = dict(node.kwargs)
-        new_kwargs["batch_chunk_size"] = self._resolve_concrete_chunk_size(
-            node.kwargs["batch_chunk_size"]
-        )
+        new_kwargs[kwarg_name] = self._resolve_concrete_chunk_size(kwarg_val)
         node.kwargs = new_kwargs
 
 
@@ -497,10 +504,10 @@ def apply_dynamism_transformations(
       view_ops_passes.HandleSliceLikeOpsPass(transform_context)
   )
 
-  # Replaces symbolic batch_chunk_size in chunked linear_cross_entropy ops.
+  # Replaces symbolic chunk sizes in chunked linear LM-head ops.
   GraphTransformObserver(
-      graph_module, "handle_linear_cross_entropy_batch_chunk_size"
-  ).apply_gm_pass(HandleLinearCrossEntropyBatchChunkSizePass(transform_context))
+      graph_module, "handle_chunked_linear_batch_chunk_size"
+  ).apply_gm_pass(HandleChunkedLinearBatchChunkSizePass(transform_context))
 
   # Replaces remaining usages of SymInt nodes in standard tensor operations.
   GraphTransformObserver(graph_module, "handle_symint_usages").apply_gm_pass(

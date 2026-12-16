@@ -127,6 +127,7 @@ torch.tpu.manual_seed: {category: Public Python API, defined_in: runtime, stage:
 torch.tpu.manual_seed_all: {category: Public Python API, defined_in: runtime, stage: Experimental}
 torch.tpu.ops.align_jagged_to_multiple: {category: Public Python API, defined_in: runtime, stage: Experimental}
 torch.tpu.ops.all_gather_dim: {category: Public Python API, defined_in: runtime, stage: Experimental}
+torch.tpu.ops.linear_cross_entropy: {category: Public Python API, defined_in: runtime, stage: Experimental}
 torch.tpu.ops.max_pool1d: {category: Public Python API, defined_in: runtime, stage: Stable}
 torch.tpu.ops.max_pool1d_backward: {category: Public Python API, defined_in: runtime, stage: Stable}
 torch.tpu.ops.max_pool2d: {category: Public Python API, defined_in: runtime, stage: Stable}

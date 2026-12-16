@@ -49,6 +49,7 @@ _internal/distributed/process_group_utils.py: {not_covered: 10, total: 10, infea
 _internal/errors.py: {total: 1, infeasible: 1}
 _internal/export/export.py: {not_covered: 1, total: 1, infeasible: 0}
 _internal/ops/collectives.py: {not_covered: 1, total: 1, infeasible: 0}
+_internal/ops/ops.py: {total: 2, infeasible: 0}
 _internal/ops/scaled_grouped_mm/kernels/rowwise_scaled_grouped_mm_kernel.py: {not_covered: 9, total: 9, infeasible: 0}
 _internal/ops/scaled_grouped_mm/kernels/scaled_grouped_mm_generate.py: {not_covered: 3, total: 3, infeasible: 0}
 _internal/ops/scaled_mm/kernels/blockwise128_scaled_mm_kernel.py: {not_covered: 1, total: 1, infeasible: 0}
@@ -264,7 +265,9 @@ csrc/ops/linalg/qr/linalg_qr_kernels.cc: {total: 4, infeasible: 0}
 csrc/ops/linalg/solve_triangular/linalg_solve_triangular_kernels.cc: {total: 8, infeasible: 0}
 csrc/ops/linalg/vector_norm/aten_vector_norm_kernels.cc: {total: 8, infeasible: 0}
 csrc/ops/linear/linear_aten_kernels.cc: {total: 9, infeasible: 0}
-csrc/ops/linear_cross_entropy/linear_cross_entropy_aten_kernels.cc: {total: 16, infeasible: 0}
+csrc/ops/linear_cross_entropy/chunked_linear_utils.cc: {total: 8, infeasible: 0}
+csrc/ops/linear_cross_entropy/linear_cross_entropy_aten_kernels.cc: {total: 8, infeasible: 0}
+csrc/ops/linear_cross_entropy/tpu_linear_cross_entropy_aten_kernels.cc: {total: 7, infeasible: 0}
 csrc/ops/linspace/linspace_aten_kernels.cc: {total: 2, infeasible: 0}
 csrc/ops/logcumsumexp/logcumsumexp_aten_kernels.cc: {total: 2, infeasible: 0}
 csrc/ops/logit/logit_aten_kernels.cc: {total: 4, infeasible: 0}
