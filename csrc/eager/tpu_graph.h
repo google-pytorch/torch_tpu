@@ -42,10 +42,10 @@
 #include "c10/core/Storage.h"
 #include "csrc/common/cache_key.h"
 #include "csrc/common/compilation.h"
+#include "csrc/common/compilation_spec.h"
 #include "csrc/common/shape.h"
 #include "csrc/eager/current_stream.h"
 #include "csrc/eager/device_buffer.h"
-#include "csrc/eager/events_queue.h"
 #include "csrc/eager/graph_capture_storage.h"
 #include "csrc/eager/traversal.h"
 #include "xla/layout.h"
@@ -57,19 +57,33 @@ namespace torch_tpu {
 // Implements `torch.accelerator.Graph` on TPU.
 //
 // Capture and compilation:
-// - Records deferred ops and precompiled `torch.compile` executables issued
-//   during graph capture on a non-default capture stream in any eager mode and
+// - Records deferred ops, precompiled `torch.compile` executables, and
+//   multi-stream fork-join DAGs issued during graph capture on a non-default
+//   root capture stream (plus secondary streams enrolled via `Event.record()`
+//   / `Stream.wait_event()` / `Stream.wait_stream()`) in any eager mode and
 //   compiles eager segments as full graphs (`GraphSplitMode::kFullGraph`,
-//   splitting only at hard `OpSplitMode` or precompiled executable boundaries).
-//   The capture stream reports `is_capturing() == True` until capture ends.
+//   splitting only at hard `OpSplitMode`, precompiled executable, or
+//   cross-stream synchronization boundaries). Enrolled streams report
+//   `is_capturing() == True` until capture ends.
 // - Capture is process-wide: at most one graph capture may be active per
 //   process, and no other thread may concurrently execute TPU ops while
 //   capture is active (PyTorch's autograd device worker thread runs backward
 //   ops serially on the capture stream while the capturing thread waits).
 //   Non-global capture modes (`ThreadLocal`, `Relaxed`) warn and behave like
-//   global mode. Issuing ops on another stream fails without invalidating
-//   capture; capture must begin and end on the same thread, device, and
-//   stream.
+//   global mode. Issuing ops on an uncaptured stream fails without invalidating
+//   capture; all forked streams must causally join back into the root capture
+//   stream before `capture_end()`, and capture must begin and end on the same
+//   thread, device, and root stream.
+// - Unlike CUDA (which permits unsynchronized cross-stream tensor accesses with
+//   runtime race semantics), TPU graph capture validates causal vector clocks
+//   across all enrolled streams at `capture_end()` and fails if a tensor,
+//   storage, or generator state written on one stream is read or overwritten on
+//   another without a causal `Event.record()` / `Stream.wait_event()` chain.
+// - Replay executes stitched multi-stream segments serialized onto a single
+//   host replay timeline, and cross-stream synchronization boundaries break
+//   eager XLA fusion across the boundary.
+//   TODO(cbasile): Lower multi-queue timelines onto concurrent PJRT execution-
+//   graph queues instead of serializing stitched segments.
 // - Operations incompatible with capture (e.g. materialization, stream/device
 //   synchronization, or replaying another graph) invalidate the capture so
 //   `capture_end()` fails; `reset()` is required before capturing again.
@@ -103,10 +117,15 @@ namespace torch_tpu {
 //   capture.
 // - Accessing a generator during capture isolates its state from other threads
 //   until capture ends and advances its device-resident offset across replays
-//   (unless reseeded outside capture). Helpers that save and restore full RNG
-//   state tensors (such as `torch.utils.checkpoint(...,
-//   preserve_rng_state=True)` and `fork_rng`) are not supported inside capture
-//   because reading or setting generator states raises during capture.
+//   (unless reseeded outside capture). Unlike CUDA, eager RNG ops accumulate
+//   Philox step offsets during capture (applied once on `capture_end()`), so
+//   concurrent eager RNG draws on forked branches do not create cross-stream
+//   tensor dependencies; however, precompiled `@torch.compile` RNG kernels
+//   write updated device RNG state tensors that must be causally synchronized
+//   across streams. Helpers that save and restore full RNG state tensors (such
+//   as `torch.utils.checkpoint(..., preserve_rng_state=True)` and `fork_rng`)
+//   are not supported inside capture because reading or setting generator
+//   states raises during capture.
 //
 // Thread safety:
 // - Methods on a `TpuGraphImpl` instance are serialized by `mu_`.
@@ -174,6 +193,20 @@ class TpuGraphImpl final : public at::GraphImplInterface {
 
   using Input = std::variant<StorageInput, HostInput>;
 
+  // A host-to-device copy from `HostInput` at `input_idx` executed at its
+  // captured timeline position.
+  struct HostCopyTimelineItem {
+    size_t input_idx = 0;
+  };
+
+  // A compiled or eager-traversal execution of `Stage` at `stage_idx`.
+  struct StageTimelineItem {
+    size_t stage_idx = 0;
+  };
+
+  // An ordered replay step (either a pinned host copy or a stage execution).
+  using TimelineItem = std::variant<HostCopyTimelineItem, StageTimelineItem>;
+
   // A tensor storage that every replay overwrites with the buffer from
   // `source`.
   struct StorageWrite {
@@ -222,10 +255,9 @@ class TpuGraphImpl final : public at::GraphImplInterface {
                                         const CapturedGraphStorages& captured,
                                         SourceMap& sources)
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);
-  Stage BuildCapturedStageLocked(size_t stage_idx,
-                                 std::unique_ptr<Traversal> traversal,
-                                 const CapturedGraphStorages& captured,
-                                 SourceMap& sources)
+  [[nodiscard]] Stage BuildCapturedStageLocked(
+      size_t stage_idx, std::unique_ptr<Traversal> traversal,
+      const CapturedGraphStorages& captured, SourceMap& sources)
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);
   [[nodiscard]] Stage BuildPrecompiledCapturedStageLocked(
       size_t stage_idx, SharedLoadedExecutableWithMetadata executable,
@@ -233,41 +265,51 @@ class TpuGraphImpl final : public at::GraphImplInterface {
       absl::Span<const DeviceBufferRef> outputs, std::string_view task_name,
       const CapturedGraphStorages& captured, SourceMap& sources)
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);
-  // Builds `stages_` from the work drained from the capture stream, compiling
-  // eager segments for `core_pinning_mode`, and adds the inputs that the stages
-  // read to `inputs_`.
-  void BuildCapturedStagesLocked(std::vector<StreamWork> drained_streams,
-                                 CorePinningMode core_pinning_mode,
-                                 const CapturedGraphStorages& captured,
-                                 SourceMap& sources)
+  void AppendEagerSegmentStagesLocked(
+      std::vector<SharedDeviceBufferList> deferred_ops,
+      CorePinningMode core_pinning_mode,
+      absl::Span<const SharedDeviceBufferList> must_materialize,
+      const CapturedGraphStorages& captured, SourceMap& sources)
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);
+  void AppendHostCopyTimelineItemLocked(const DeviceBufferRef& placeholder,
+                                        const CapturedGraphStorages& captured,
+                                        SourceMap& sources)
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);
   void FinishCaptureEndLocked() ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);
-  // Reads storage inputs and validates host inputs and write targets before
-  // scheduling any host-to-device transfers, then returns the replay input
-  // buffers.
-  std::vector<DeviceBufferRef> ReadInputsAndValidateTargetsLocked() const
-      ABSL_SHARED_LOCKS_REQUIRED(mu_);
+  // Validates all input and output storages before any host-to-device transfer
+  // or stream flush, returning staged `DeviceBufferRef`s for `StorageInput`s
+  // and `std::nullopt` for `HostInput`s.
+  [[nodiscard]] std::vector<std::optional<DeviceBufferRef>>
+  ValidateAndStageStorageInputsLocked() const ABSL_SHARED_LOCKS_REQUIRED(mu_);
   // Enqueues materialization once for all deferred buffers consumed by stages
   // so multi-stage replays do not insert redundant graph breaks.
-  void MaterializeStageInputsLocked(absl::Span<const DeviceBufferRef> inputs)
-      const ABSL_SHARED_LOCKS_REQUIRED(mu_);
+  void MaterializeStageInputsLocked(
+      absl::Span<const std::optional<DeviceBufferRef>> staged_inputs) const
+      ABSL_SHARED_LOCKS_REQUIRED(mu_);
   static void CollectDeferredArgSource(
-      const ArgSource& source, absl::Span<const DeviceBufferRef> inputs,
+      const ArgSource& source,
+      absl::Span<const std::optional<DeviceBufferRef>> staged_inputs,
       std::vector<bool>& seen_input,
       std::vector<DeviceBufferRef>& deferred_inputs);
   static DeviceBufferRef ResolveSingleArg(
-      const ArgSource& source, absl::Span<const DeviceBufferRef> inputs,
+      const ArgSource& source,
+      absl::Span<const std::optional<DeviceBufferRef>> resolved_inputs,
       const std::vector<std::vector<DeviceBufferRef>>& stage_outputs);
   static std::vector<DeviceBufferRef> ResolveStageArgs(
-      const Stage& stage, absl::Span<const DeviceBufferRef> inputs,
+      const Stage& stage,
+      absl::Span<const std::optional<DeviceBufferRef>> resolved_inputs,
       const std::vector<std::vector<DeviceBufferRef>>& stage_outputs);
   void ApplyWritesLocked(
-      absl::Span<const DeviceBufferRef> inputs,
+      absl::Span<const std::optional<DeviceBufferRef>> resolved_inputs,
       const std::vector<std::vector<DeviceBufferRef>>& stage_outputs) const
       ABSL_SHARED_LOCKS_REQUIRED(mu_);
   void DebugDumpImpl(const std::string& path);
-  // Serializes the StableHLO MLIR of all retained captured eager stages and the
-  // HLO of precompiled stages.
+  static void AppendHostCopyDebugMarker(const HostCopyTimelineItem& host_item,
+                                        std::string& dump);
+  [[nodiscard]] static std::string StageDebugText(
+      const Stage& stage, std::unique_ptr<mlir::MLIRContext>& mlir_context);
+  // Serializes the StableHLO MLIR of all retained captured eager stages, the
+  // HLO of precompiled stages, and interleaved host-copy timeline markers.
   std::string BuildDebugDumpTextLocked() const
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);
 
@@ -286,6 +328,8 @@ class TpuGraphImpl final : public at::GraphImplInterface {
   bool has_attempted_capture_ ABSL_GUARDED_BY(mu_) = false;
   std::shared_ptr<const CompilationContext> compilation_context_
       ABSL_GUARDED_BY(mu_);
+  // Ordered sequence of host copies and stages to execute on replay.
+  std::vector<TimelineItem> timeline_ ABSL_GUARDED_BY(mu_);
   std::vector<Input> inputs_ ABSL_GUARDED_BY(mu_);
   std::vector<StorageWrite> writes_ ABSL_GUARDED_BY(mu_);
   std::vector<Stage> stages_ ABSL_GUARDED_BY(mu_);

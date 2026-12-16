@@ -2810,7 +2810,8 @@ inline std::ostream& operator<<(std::ostream& os, const OpName op_name) {
 
 // Returns true if the op is a side-effecting op.
 [[nodiscard]] inline bool IsSideEffectingOp(OpName op_name) {
-  return IsDistributedOp(op_name);
+  return IsDistributedOp(op_name) || op_name == OpName::kRaggedAllToAll ||
+         op_name == OpName::kRaggedAllToAllOut;
 }
 
 // Returns true if the op is a constant op, i.e. one that creates a tensor

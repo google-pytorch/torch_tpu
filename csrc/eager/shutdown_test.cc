@@ -14,15 +14,26 @@
  * limitations under the License.
  */
 
+#include <utility>
 #include <vector>
 
+#include "absl/cleanup/cleanup.h"
 #include "absl/status/status.h"
+#include "absl/status/status_matchers.h"
 #include "absl/status/statusor.h"
+#include "absl/synchronization/notification.h"
+#include "absl/time/time.h"
 #include "absl/types/span.h"
+#include "c10/core/Device.h"
+#include "c10/core/Stream.h"
 #include "csrc/common/cache_key.h"
+#include "csrc/common/error_utils.h"
 #include "csrc/common/shape.h"
 #include "csrc/common/status_test_utils.h"
+#include "csrc/common/thread_pool.h"
+#include "csrc/eager/current_stream.h"
 #include "csrc/eager/device_buffer.h"
+#include "csrc/eager/events_queue.h"
 #include "csrc/eager/materialize.h"
 #include "csrc/eager/structured_log_buffer.h"
 #include "csrc/eager/tensor_to_buffer.h"
@@ -31,12 +42,18 @@
 #include "csrc/ops/op_names.h"
 #include "csrc/ops/python_context.h"
 #include "csrc/pjrt/pjrt_state.h"
+#include "gmock/gmock.h"
 #include "gtest/gtest.h"
 #include "stablehlo/integrations/cpp/builder/AttrTypeBuilderUtil.h"
 #include "stablehlo/integrations/cpp/builder/MlirBuilder.h"
+#include "xla/future.h"
 
 namespace torch_tpu {
 namespace {
+
+using ::absl_testing::IsOk;
+using ::absl_testing::StatusIs;
+using ::testing::HasSubstr;
 
 TEST(ShutdownTest, E2EShutdownCompletes) {
   // 1. Set up PjrtBackend initialization to run using TPU.
@@ -71,8 +88,72 @@ TEST(ShutdownTest, E2EShutdownCompletes) {
   ASSERT_EQ(Materialize(refs, MaterializationReason::kExplicitSync),
             absl::OkStatus());
 
-  // 4. Call ShutDownMaterializationState().
-  ShutDownMaterializationState();
+  // Verify FlushStreamForGraphReplay succeeds before shutdown and trigger a
+  // fresh unawaited Materialize() right before shutdown so Shutdown() still
+  // races with active worker execution while exercising blocked flush failure.
+  constexpr c10::DeviceIndex kDeviceIndex = 0;
+  constexpr c10::StreamId kStreamId = 0;
+  constexpr c10::StreamId kBlockedStreamId = 1;
+  EXPECT_THAT(FlushStreamForGraphReplay(kDeviceIndex, kStreamId), IsOk());
+
+  TT_ASSERT_OK_AND_ASSIGN(
+      const std::vector<DeviceBufferRef> post_flush_refs,
+      DeviceBufferList::CreateDeferred(OpName::kEmpty, builder,
+                                       /*inputs=*/{}, OpParamCacheKeys::Empty(),
+                                       {shape}));
+  ASSERT_EQ(Materialize(post_flush_refs, MaterializationReason::kExplicitSync),
+            absl::OkStatus());
+
+  // Enqueue a blocked flush on stream 1 so shutdown also exercises
+  // `FailRemainingFlushTasks()`.
+  auto [gate_promise, gate_future] = xla::MakePromise<void>();
+  bool gate_fulfilled = false;
+  EventSnapshot gate_snapshot(kDeviceIndex, kStreamId);
+  gate_snapshot.Start(std::move(gate_future));
+  InsertStreamWait(kDeviceIndex, kBlockedStreamId, gate_snapshot);
+  {
+    const auto [prev_device, prev_stream] = GetCurrentDeviceStreamId();
+    ExchangeCurrentStreamId(kDeviceIndex, kBlockedStreamId);
+    const absl::Cleanup restore_stream = [prev_device, prev_stream] {
+      ExchangeCurrentStreamId(prev_device, prev_stream);
+    };
+    TT_ASSERT_OK_AND_ASSIGN(
+        const std::vector<DeviceBufferRef> blocked_refs,
+        DeviceBufferList::CreateDeferred(OpName::kEmpty, builder,
+                                         /*inputs=*/{},
+                                         OpParamCacheKeys::Empty(), {shape}));
+    RecordDeferredOpCreated(blocked_refs[0].device_buffer_list());
+  }
+  absl::Notification queued_flush_started;
+  absl::Notification queued_flush_done;
+  absl::Status queued_flush_status;
+  {
+    torch_tpu::ThreadPool pool("shut_test", /*num_threads=*/1);
+    const absl::Cleanup fulfill_gate = [&gate_promise, &gate_fulfilled] {
+      if (!gate_fulfilled) {
+        gate_fulfilled = true;
+        gate_promise.Set(absl::OkStatus());
+      }
+    };
+    pool.Schedule(
+        [&queued_flush_started, &queued_flush_done, &queued_flush_status]() {
+          queued_flush_started.Notify();
+          queued_flush_status =
+              FlushStreamForGraphReplay(kDeviceIndex, kBlockedStreamId);
+          queued_flush_done.Notify();
+        });
+    queued_flush_started.WaitForNotification();
+    EXPECT_FALSE(queued_flush_done.WaitForNotificationWithTimeout(
+        absl::Milliseconds(20)));
+
+    // 4. Call ShutDownMaterializationState().
+    ShutDownMaterializationState();
+    queued_flush_done.WaitForNotification();
+    EXPECT_THAT(queued_flush_status,
+                StatusIs(error::kCancelled, HasSubstr("shutting down")));
+  }
+  EXPECT_THAT(FlushStreamForGraphReplay(kDeviceIndex, kStreamId),
+              StatusIs(error::kCancelled, HasSubstr("shutting down")));
 
   // Clean up backend to avoid impacting other tests in the same process.
   PjrtBackend::GetInstance().Shutdown();
