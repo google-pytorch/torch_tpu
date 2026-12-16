@@ -40,7 +40,7 @@
 #      When 0 TPU targets are impacted, TPU VMs are never claimed and
 #      `completed` (`success`, 0 impacted) callbacks are posted to CRCR; if
 #      `compute_impacted` fails at any step (including timeout), `run_tests`
-#      fails closed by falling back to a full run across all TPU jobs.
+#      fails closed by falling back to a full run with nightly-only jobs excluded.
 #   3. Manual `workflow_dispatch` (`auto`, `diff`, or `all`) or `torch_tpu` PRs
 #      labeled `ci:crcr-nightly` (`all`). Manual `workflow_dispatch` runs only
 #      report to CRCR when `ref_name == 'main'` and `effective_scope == 'all'`
@@ -87,7 +87,12 @@ on:
 
 env:
   # Single source of truth for TPU test targets, runners, and Bazel configs.
-  TPU_JOBS_JSON: '[{"name":"TPU v5","runner":"linux-x86-ct5lp-224-8tpu","config":"ci_tpu_v5"},{"name":"TPU v7x","runner":"linux-x86-tpu7x-224-4tpu","config":"ci_tpu_v7"}]'
+  # Jobs with `"nightly_only": true` only run in full-suite executions.
+  TPU_JOBS_JSON: >-
+    [
+    {"name": "TPU v5", "runner": "linux-x86-ct5lp-224-8tpu", "config": "ci_tpu_v5"},
+    {"name": "TPU v7x", "runner": "linux-x86-tpu7x-224-4tpu", "config": "ci_tpu_v7", "nightly_only": true}
+    ]
 
 concurrency:
   # Upstream `push` events (opt-in via `CRCR_DIFF_PUSH_ENABLED=true`) share a
@@ -301,7 +306,14 @@ jobs:
             SHOULD_REPORT_CRCR="false"
           fi
 
-          echo "[INFO] Resolved wheel torch==${WHEEL_VERSION} (wheel_sha=${WHEEL_SHA}, diff_base_sha=${DIFF_BASE_SHA:-none}, target_sha=${PYTORCH_SHA}, checkout_sha=${CHECKOUT_SHA}, scope=${EFFECTIVE_SCOPE}, event_type=${CRCR_EVENT_TYPE:-client_payload}, report_crcr=${SHOULD_REPORT_CRCR})"
+          if [ "${EFFECTIVE_SCOPE}" = "all" ]; then
+            RUN_JOBS_JSON=$(jq -c . <<< "${TPU_JOBS_JSON}")
+          else
+            # Filter out `nightly_only` jobs in per-PR diff runs.
+            RUN_JOBS_JSON=$(jq -c '[.[] | select(.nightly_only != true)]' <<< "${TPU_JOBS_JSON}")
+          fi
+
+          echo "[INFO] Resolved wheel torch==${WHEEL_VERSION} (wheel_sha=${WHEEL_SHA}, diff_base_sha=${DIFF_BASE_SHA:-none}, target_sha=${PYTORCH_SHA}, checkout_sha=${CHECKOUT_SHA}, scope=${EFFECTIVE_SCOPE}, event_type=${CRCR_EVENT_TYPE:-client_payload}, report_crcr=${SHOULD_REPORT_CRCR}, jobs=${RUN_JOBS_JSON})"
           {
             echo "python_version=${PYTHON_VERSION}"
             echo "torch_pip_spec=torch==${WHEEL_VERSION}"
@@ -313,7 +325,7 @@ jobs:
             echo "crcr_event_type=${CRCR_EVENT_TYPE}"
             echo "delivery_id=${DELIVERY_ID}"
             echo "should_report_crcr=${SHOULD_REPORT_CRCR}"
-            echo "all_jobs=${TPU_JOBS_JSON}"
+            echo "all_jobs=${RUN_JOBS_JSON}"
           } >> "$GITHUB_OUTPUT"
 
       - name: Report resolve failure to CRCR
@@ -397,6 +409,7 @@ jobs:
         id: plan
         env:
           DIFF_OUTCOME: ${{ steps.diff.outcome }}
+          ALL_JOBS: ${{ needs.resolve_sha.outputs.all_jobs }}
         run: |
           python3 - << 'EOF' >> "$GITHUB_OUTPUT"
           import json
@@ -404,7 +417,7 @@ jobs:
           import pathlib
           import sys
 
-          all_jobs = json.loads(os.environ["TPU_JOBS_JSON"])
+          all_jobs = json.loads(os.environ["ALL_JOBS"])
           target_file = pathlib.Path(os.environ["GITHUB_WORKSPACE"]) / "impacted_targets.txt"
           if os.environ.get("DIFF_OUTCOME") != "success" or not target_file.is_file():
             print(
