@@ -17,19 +17,16 @@
 #ifndef TORCH_TPU_CSRC_EXPERIMENTAL_PRECOMPILED_KERNELS_NONZERO_INDICES_H_
 #define TORCH_TPU_CSRC_EXPERIMENTAL_PRECOMPILED_KERNELS_NONZERO_INDICES_H_
 
-#include <vector>
-
 #include "csrc/common/unbounded_dynamic_kernel_registry.h"
 
 namespace torch_tpu {
 
-// Returns the Mosaic nonzero indices kernels, each 1-D to 8-D, for
-// registration with `LegacyUnboundedDynamicKernelRegistry`: F32, U8, PRED
-// (torch.bool), S32, U32, BF16, F16, S16, U16, then S8. Each is keyed under the
-// extentless key of the graphs it serves: nonzero graphs with an input of its
-// dtype and rank. The predicate excludes only zeros and negative zeros,
-// matching torch.nonzero, except that BF16 subnormals are zero too, as in the
-// TPU computation that counts K.
+// Returns the registration of the Mosaic nonzero indices kernels, each 1-D to
+// 8-D, with `UnboundedDynamicKernelRegistry`: F32, U8, PRED (torch.bool), S32,
+// U32, BF16, F16, S16, U16 and S8. Each serves the nonzero graphs with an
+// input of its dtype and rank. The predicate excludes only zeros and negative
+// zeros, matching torch.nonzero, except that BF16 subnormals are zero too, as
+// in the TPU computation that counts K.
 //
 // Buffer contracts (all payloads have no dynamic-metadata prefix). The input is
 // the only buffer the caller supplies; `Execute` allocates the destination
@@ -91,8 +88,7 @@ namespace torch_tpu {
 // or S8 to U8) and only differ in the bits that make an element nonzero.
 // Dtypes that require an unbounded dynamic HLO bitcast are gated on libtpu >=
 // 0.0.54.dev20261125 (or in-tree builds).
-std::vector<LegacyUnboundedDynamicKernelRegistration>
-GetNonzeroUnboundedDynamicKernels();
+KernelBuilderRegistration GetNonzeroUnboundedDynamicKernel();
 
 }  // namespace torch_tpu
 
