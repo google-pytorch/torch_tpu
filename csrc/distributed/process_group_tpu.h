@@ -26,6 +26,7 @@
 // "non-functional" ones, but as some point we may want to specialize.
 
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <deque>
 #include <exception>
@@ -48,12 +49,14 @@
 #include "absl/strings/str_format.h"
 #include "absl/synchronization/mutex.h"
 #include "absl/types/span.h"
+#include "c10/util/ArrayRef.h"
 #include "c10/util/intrusive_ptr.h"
 #include "csrc/common/cache_key.h"
 #include "csrc/common/macro_utils.h"
 #include "torch/csrc/distributed/c10d/Backend.hpp"
 #include "torch/csrc/distributed/c10d/Store.hpp"
 #include "torch/csrc/distributed/c10d/Types.hpp"
+#include "torch/csrc/distributed/c10d/Work.hpp"
 #if TT_TORCH_VERSION_GE(2, 14)
 #include "torch/csrc/distributed/c10d/Window.hpp"
 #endif
@@ -63,15 +66,17 @@
 #include "csrc/eager/device_buffer.h"
 #include "csrc/ops/op_names.h"
 #include "csrc/pjrt/pjrt_state.h"
-#include "torch/csrc/distributed/c10d/Work.hpp"
 #include "xla/pjrt/pjrt_client.h"
 #include "xla/shape.h"
 
 namespace torch_tpu {
 
-// Returns global device attributes and rank-to-device-id mapping.
+// Returns global device attributes, rank-to-device-id mapping, and world rank.
 const std::vector<PjRtDeviceAttributes>& GetGlobalDeviceAttributes();
 const std::vector<int64_t>& GetGlobalRankToDeviceId();  // INT_VEC_OK
+// Returns the world rank of this process from the initial world process group,
+// or -1 before any world-sized ProcessGroupTpu has been created.
+[[nodiscard]] int64_t GetGlobalWorldRank();
 
 // Returns the device assignment of the world: the device ids of the world's
 // ranks in rank order, or of every device in device id order before the world
@@ -216,6 +221,26 @@ class ProcessGroupTpu : public c10d::Backend {
   ProcessGroupTpu(c10::intrusive_ptr<c10d::Store> store, int rank,
                   int group_size);
 
+  // Creates a hardware-free ProcessGroupTpu for offline deviceless compilation,
+  // populating `device_assignment()` and `GetReplicaGroups()` from the given
+  // topology mapping without touching PjrtBackend or a c10d Store.
+  //
+  // Parameter contracts:
+  // - `rank`: PG-local rank in `[0, member_world_ranks.size())`.
+  // - `member_world_ranks`: non-empty world ranks in `[0, world_size)`.
+  // - `subgroup_member_world_ranks`: equal-size disjoint partition covering
+  //   `[0, world_size)` that contains `member_world_ranks` in matching PG-rank
+  //   order.
+  // - `global_rank_to_device_id` and `global_rank_to_topo_order`: both
+  // non-empty
+  //   and indexed by `[0, world_size)`.
+  static absl::StatusOr<c10::intrusive_ptr<ProcessGroupTpu>>
+  CreateForDevicelessCompilation(
+      int rank, DeviceGroup member_world_ranks,
+      const DeviceGroupList& subgroup_member_world_ranks,
+      absl::Span<const int64_t> global_rank_to_device_id,
+      absl::Span<const int64_t> global_rank_to_topo_order);
+
   // This class is neither copyable nor movable.
   ProcessGroupTpu(const ProcessGroupTpu&) = delete;
   ProcessGroupTpu& operator=(const ProcessGroupTpu&) = delete;
@@ -226,6 +251,28 @@ class ProcessGroupTpu : public c10d::Backend {
   ~ProcessGroupTpu() override;
 
   const std::string getBackendName() const override { return "tpu_dist"; }
+
+  // Returns whether this process group was created without a live store/device
+  // for offline deviceless compilation.
+  [[nodiscard]] bool is_deviceless() const { return store_ == nullptr; }
+
+  // Snapshot of topology and communicator metadata for a live `ProcessGroupTpu`
+  // instance.
+  struct LiveProcessGroupSnapshot {
+    // Process-local monotonically assigned identifier for this process group.
+    int64_t pg_id = -1;
+    // World rank corresponding to each local rank in `[0, size())`.
+    DeviceGroup member_world_ranks;
+    // Communicator subgroups expressed as sequences of world ranks.
+    DeviceGroupList subgroup_member_world_ranks;
+    DeviceAssignment device_assignment;
+  };
+
+  // Returns snapshots of all currently live `ProcessGroupTpu` instances (from
+  // construction until `shutdown()` or destruction), sorted by `pg_id` in
+  // ascending order.
+  [[nodiscard]] static std::vector<LiveProcessGroupSnapshot>
+  GetLiveProcessGroupSnapshots();
 
   // Device id of each member; the index is the PG rank.
   const std::vector<int64_t>& rank_to_device_id() const {  // INT_VEC_OK
@@ -414,7 +461,15 @@ class ProcessGroupTpu : public c10d::Backend {
 #endif
 
  private:
+  struct DevicelessTag;
+
+ public:
+  ProcessGroupTpu(DevicelessTag, int rank, int group_size);
+
+ private:
   void Init(int rank, int group_size);
+  void InitDeviceAssignment(const DeviceGroupList& subgroup_member_world_ranks,
+                            absl::Span<const int64_t> global_rank_to_device_id);
   c10::intrusive_ptr<c10d::Work> ExperimentalSendImpl(
       std::vector<at::Tensor>& tensors, int dst_rank, int tag);
   c10::intrusive_ptr<c10d::Work> ExperimentalRecvImpl(
@@ -493,6 +548,7 @@ class ProcessGroupTpu : public c10d::Backend {
 
   c10::intrusive_ptr<c10d::Store> store_;
 
+  std::atomic<int64_t> pg_id_{-1};
   int64_t addressable_device_id_;  // The TPU 'assigned' to this process.
 
   // World rank of each member of this process group, indexed by PG rank, in
