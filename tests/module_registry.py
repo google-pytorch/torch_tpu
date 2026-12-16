@@ -555,6 +555,7 @@ _SEQ2SEQ_MODEL_TYPES = (
 )
 _VISION_LANGUAGE_MODEL_TYPES = (
     # go/keep-sorted start
+    "aimv2",
     "align",
     "audio-flamingo",
     "audio_flamingo",

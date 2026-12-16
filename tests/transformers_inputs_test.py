@@ -481,6 +481,40 @@ class MultimodalInputsTest(seed_test_utils.RepeatableTest):
     self.assertEqual(nemotron_inputs["input_features"].shape[-1], 64)
     self.assertIn("decoder_input_ids", nemotron_inputs)
 
+  def test_rf_detr_minicpmv_and_aimv2_inputs(self):
+    self.assertEqual(
+        transformers_inputs.parse_image_size(
+            {"model_type": "rf_detr_dinov2", "patch_size": 16, "num_windows": 2}
+        ),
+        544,
+    )
+    minicpmv_inputs = transformers_inputs.generate_transformers_inputs(
+        {"model_type": "minicpmv4_7_vision", "patch_size": 16}, "vision"
+    )
+    self.assertEqual(minicpmv_inputs["pixel_values"].shape, (1, 3, 64, 64))
+    self.assertEqual(minicpmv_inputs["target_sizes"].tolist(), [[4, 4]])
+
+    minicpmv_batched = transformers_inputs.generate_transformers_inputs(
+        {"model_type": "minicpmv4_7_vision", "patch_size": 16},
+        "vision",
+        shape=(2, 3, 64, 64),
+    )
+    self.assertEqual(minicpmv_batched["pixel_values"].shape, (1, 3, 64, 128))
+    self.assertEqual(
+        minicpmv_batched["target_sizes"].tolist(), [[4, 4], [4, 4]]
+    )
+
+    aimv2_inputs = transformers_inputs.generate_transformers_inputs(
+        {
+            "model_type": "aimv2",
+            "vision_config": {"image_size": 32},
+            "text_config": {"vocab_size": 1000},
+        },
+        "multimodal",
+    )
+    self.assertIn("pixel_values", aimv2_inputs)
+    self.assertIn("input_ids", aimv2_inputs)
+
 
 if __name__ == "__main__":
   absltest.main()

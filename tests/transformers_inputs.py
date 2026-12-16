@@ -41,6 +41,7 @@ _MAX_SEQ_LEN_HEURISTIC_CAP = 1_000_000
 
 _VISION_LANGUAGE_MODEL_TYPES = (
     # go/keep-sorted start
+    "aimv2",
     "align",
     "audio-flamingo",
     "audio_flamingo",
@@ -498,7 +499,14 @@ def parse_image_size(config: Any, default_size: int = 224) -> int:
   ):
     return 640
   if "rf_detr" in str(cfg.get("model_type", "")).lower():
-    return 560
+    patch_size = _cfg_int(
+        cfg, "patch_size", "backbone_config.patch_size", default=14
+    )
+    num_windows = _cfg_int(
+        cfg, "num_windows", "backbone_config.num_windows", default=1
+    )
+    step = max(1, patch_size * num_windows)
+    return max(step * 2, (560 // step) * step)
 
   detector_cfg = cfg.get("detector_config")
   vlm_cfg = cfg.get("vlm_config")
@@ -1792,6 +1800,10 @@ _VISION_EXTRA_BUILDERS: tuple[tuple[_Matcher, _Builder], ...] = (
         _build_gemma4_vision_inputs,
     ),
     (
+        _type_contains("minicpmv"),
+        lambda ctx, kw: _build_minicpmv_multimodal_inputs(ctx, kw),
+    ),
+    (
         _type_contains("safety_checker", "safety-checker"),
         _build_safety_checker_vision_inputs,
     ),
@@ -2844,12 +2856,12 @@ def _build_minicpmv_multimodal_inputs(
     ctx: InputContext, input_kwargs: MutableMapping[str, Any]
 ) -> None:
   num_channels = get_num_channels(ctx.config)
-  vision_cfg = ctx.config.get("vision_config")
+  vision_cfg = ctx.config.get("vision_config") or ctx.config
   patch_size = _cfg_int(vision_cfg, "patch_size", default=14)
   grid_side = 4
   img_size = grid_side * patch_size
   input_kwargs["pixel_values"] = ctx.randn(
-      ctx.batch_size, num_channels, img_size, img_size
+      1, num_channels, img_size, img_size * ctx.batch_size
   )
   input_kwargs["target_sizes"] = torch.tensor(
       [[grid_side, grid_side]] * ctx.batch_size,
