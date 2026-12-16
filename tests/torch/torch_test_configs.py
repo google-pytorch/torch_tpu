@@ -63,24 +63,6 @@ OP_OVERRIDES: Final[
                 "test_hops_in_bwd",
             ),
         ],
-        # `sample_inputs_while_loop` passes a CPU scalar counter `iter_t` with a
-        # TPU tensor, while TorchTPU `while_loop` requires all carried inputs on
-        # TPU.
-        "while_loop.simple": [
-            opinfo_core.DecorateInfo(
-                unittest.expectedFailure,
-                "TestCompiledAutogradOpInfo",
-                "test_hops_in_bwd",
-            ),
-        ],
-        # `while_loop_stack_output` (`stack_output=True`) is not supported on TPU.
-        "while_loop_stack_output.simple": [
-            opinfo_core.DecorateInfo(
-                unittest.expectedFailure,
-                "TestCompiledAutogradOpInfo",
-                "test_hops_in_bwd",
-            ),
-        ],
     },
     # go/keep-sorted end
 }
